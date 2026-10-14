@@ -836,7 +836,7 @@ class CollisionContext:
     sap_sort_index: sorted geom indices from the first SAP pass
                     (nworld, ngeom) or (2 * nworld, ngeom)
     sap_cumulative_sum: sweep work prefix sum       (nworld * ngeom,)
-    nsdf: SDF collision candidate count             (1,)
+    nsdf: SDF and Mesh-SDF candidate counts         (2,)
     sdf_collisionid: SDF candidate collision ids    (naconmax,)
     nccd: CCD collider count per geom pair type     (ngeom_types * (ngeom_types + 1) // 2,)
     epa_vert: vertices in EPA polytope              (naccdmax, 10 + 2 * epa_iterations)
