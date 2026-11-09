@@ -21,6 +21,7 @@ from mujoco_warp._src import collision_driver
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import history
+from mujoco_warp._src import ipc
 from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import passive
@@ -64,6 +65,17 @@ wp.set_module_options({"enable_backward": False})
 
 def check_discrete(m: Model):
   """Validate model configuration for discrete integrator."""
+  if m.opt.enableflags & EnableBit.IPC:
+    if m.opt.integrator != IntegratorType.DISCRETE:
+      raise ValueError("flag ipc requires integrator='discrete'")
+    if m.opt.solver not in (SolverType.CG, SolverType.NEWTON):
+      raise ValueError("flag ipc requires solver='Newton' or 'CG'")
+    if m.opt.enableflags & EnableBit.SLEEP:
+      raise ValueError("flag ipc does not support flag sleep")
+    if m.opt.enableflags & EnableBit.INVDISCRETE:
+      raise ValueError("discrete inverse dynamics is not supported with flag ipc")
+    if m.ipc_flex_error:
+      raise ValueError(m.ipc_flex_error)
   if m.opt.integrator != IntegratorType.DISCRETE:
     if m.has_flex_snh:
       raise ValueError("stable Neo-Hookean elasticity requires integrator='discrete'")
@@ -1393,13 +1405,14 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
   return kernel
 
 
-def _advance(
+def advance(
   m: Model,
   d: Data,
   qacc: wp.array,
   qvel: Optional[wp.array] = None,
   act_dot: Optional[wp.array] = None,
   check_badqacc: bool = True,
+  qvel_end: Optional[wp.array] = None,
 ):
   """Advance state and time given activation derivatives and acceleration."""
   # TODO(team): can we assume static timesteps?
@@ -1469,6 +1482,9 @@ def _advance(
     ],
     outputs=[d.qpos],
   )
+  if qvel_end is not None:
+    wp.copy(d.qvel, qvel_end)
+    qvel_in = qvel_end
 
   # compute whole-flex awake mask once for rod twist transport and flex plasticity
   spring_enabled = not (m.opt.disableflags & DisableBit.SPRING)
@@ -1825,9 +1841,9 @@ def euler(m: Model, d: Data):
       outputs=[M],
     )
     smooth.factor_solve_i(m, d, M, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
-    _advance(m, d, qacc)
+    advance(m, d, qacc)
   else:
-    _advance(m, d, d.qacc)
+    advance(m, d, d.qacc)
 
 
 @wp.kernel
@@ -2113,7 +2129,7 @@ def rungekutta4(m: Model, d: Data):
     if xquat_t0 is not None:
       wp.copy(d.xquat, xquat_t0)
 
-  _advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
+  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
 
   # effective acceleration of the step (RK weighted combination)
   wp.copy(d.qacc, qacc_rk)
@@ -2574,6 +2590,7 @@ def _discrete_free_gyro_kernel(
   has_flex_stiff: bool,
   is_inverse: bool,
   is_sparse: bool,
+  has_skip: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False)
   def _discrete_free_gyro(
@@ -2633,12 +2650,16 @@ def _discrete_free_gyro_kernel(
     efm_con_dof_in: wp.array2d[int],
     efm_con_scale_in: wp.array[float],
     efm_con_nnz_in: wp.array[int],
+    skip_in: wp.array[int],
     # Out:
     out: wp.array2d[float],
   ):
     """One block per free body: the threads scan the couplings, then one thread solves."""
     worldid, freeid, tid = wp.tid()
     nthread = wp.block_dim()
+    if wp.static(has_skip):
+      if skip_in[worldid] != 0:
+        return
     bodyid = body_freeadr[freeid]
     dof_adr = body_dofadr[bodyid]
 
@@ -2778,7 +2799,14 @@ def _discrete_free_gyro_kernel(
   return _discrete_free_gyro
 
 
-def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: wp.array2d[float], is_inverse: bool):
+def launch_discrete_free_gyro(
+  m: Model,
+  d: Data,
+  out: wp.array2d[float],
+  qacc: wp.array2d[float],
+  is_inverse: bool,
+  skip: Optional[wp.array] = None,
+):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
@@ -2788,8 +2816,10 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
     efm_con_dof = wp.empty((0, 0), dtype=int, device=d.qacc.device)
     efm_con_scale = wp.empty(0, dtype=float, device=d.qacc.device)
     efm_con_nnz = wp.empty(0, dtype=int, device=d.qacc.device)
+  has_skip = skip is not None
+  skip_arr = skip if has_skip else d.nefc
   wp.launch_tiled(
-    _discrete_free_gyro_kernel(has_fluid, passive.flex_passive_contact(m), m.has_flex_stiff, is_inverse, m.is_sparse),
+    _discrete_free_gyro_kernel(has_fluid, passive.flex_passive_contact(m), m.has_flex_stiff, is_inverse, m.is_sparse, has_skip),
     dim=(d.nworld, m.body_freeadr.size),
     block_dim=m.block_dim.discrete_free_gyro,
     inputs=[
@@ -2846,6 +2876,7 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
       efm_con_dof,
       efm_con_scale,
       efm_con_nnz,
+      skip_arr,
     ],
     outputs=[out],
   )
@@ -2887,7 +2918,7 @@ def implicit(m: Model, d: Data):
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
     smooth.factor_solve_lu(m, d, d.qLU, qacc, d.efc.Ma)
     implicit_free_body(m, d, free_block, d.efc.Ma, qacc, solve=True)
-    _advance(m, d, qacc)
+    advance(m, d, qacc)
   elif (m.opt.disableflags & (DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER)) != (
     DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
   ):
@@ -2916,9 +2947,9 @@ def implicit(m: Model, d: Data):
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
     smooth.factor_solve_i(m, d, qDeriv, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
     implicit_free_body(m, d, free_block, d.efc.Ma, qacc, solve=True)
-    _advance(m, d, qacc)
+    advance(m, d, qacc)
   else:
-    _advance(m, d, d.qacc)
+    advance(m, d, d.qacc)
 
 
 @event_scope
@@ -3902,6 +3933,22 @@ def _energy_vel(m: Model, d: Data, skip_sensor: bool = False):
       sensor.energy_vel(m, d)
 
 
+def _solve_and_sensor_acc(m: Model, d: Data, skip_sensor: bool = False):
+  if not ipc.ipc_skip_constraint(m):
+    solver.solve(m, d)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+  else:
+    wp.copy(d.qacc, d.qacc_smooth)
+    d.solver_niter.zero_()
+  if m.opt.run_rne_postconstraint or (
+    not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
+  ):
+    smooth.rne_postconstraint(m, d)
+  if not skip_sensor:
+    sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+
+
 def _forward(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
 
@@ -3921,16 +3968,7 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
       m.callback.control(m, d)
   fwd_actuation(m, d)
   fwd_acceleration(m, d, factorize=True)
-
-  solver.solve(m, d)
-  if m.opt.integrator == IntegratorType.DISCRETE:
-    _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
-  if m.opt.run_rne_postconstraint or (
-    not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
-  ):
-    smooth.rne_postconstraint(m, d)
-  if not skip_sensor:
-    sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+  _solve_and_sensor_acc(m, d, skip_sensor=skip_sensor)
 
 
 @event_scope
@@ -3942,7 +3980,10 @@ def forward(m: Model, d: Data):
 @event_scope
 def discrete(m: Model, d: Data):
   """Advance simulation using discrete integrator."""
-  _advance(m, d, d.qacc)
+  if m.opt.enableflags & EnableBit.IPC:
+    ipc.ipc(m, d)
+  else:
+    advance(m, d, d.qacc)
 
 
 @event_scope
@@ -3987,12 +4028,7 @@ def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
   fwd_actuation(m, d)
   fwd_acceleration(m, d)
-  solver.solve(m, d)
-  if m.opt.integrator == IntegratorType.DISCRETE:
-    _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
-  if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
-    smooth.rne_postconstraint(m, d)
-  sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+  _solve_and_sensor_acc(m, d)
 
   # integrate with Euler, implicitfast, or discrete
   if m.opt.integrator in (IntegratorType.IMPLICITFAST, IntegratorType.IMPLICIT):

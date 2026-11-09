@@ -28,6 +28,7 @@ from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
@@ -4926,9 +4927,11 @@ def _add_body_frame_jac(
 
 
 def flex_passive_contact(m: Model) -> bool:
-  """Returns True if passive flex contacts are active."""
+  """Returns True if passive flex contacts are active (IPC owns flex contact when enabled)."""
   return bool(
-    m.has_flex_passive and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
+    m.has_flex_passive
+    and not (m.opt.enableflags & EnableBit.IPC)
+    and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
   )
 
 

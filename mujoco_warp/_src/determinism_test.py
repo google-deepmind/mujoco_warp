@@ -735,6 +735,48 @@ class DeterminismTest(parameterized.TestCase):
     # 3 steps, especially through eff_solve PCG under CG
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
+  @parameterized.parameters("CG", "NEWTON")
+  def test_flex_ipc(self, solver_name):
+    """IPC 2D flex contacts with the discrete integrator, a limit, a tendon and actuators."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" jacobian="sparse">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom size=".2"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09" radius=".005">
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+          <body pos="1 0 1">
+            <joint name="hinge0" axis="0 1 0" damping=".1"/>
+            <geom type="capsule" size=".02" fromto="0 0 0 .2 0 0"/>
+            <body pos=".2 0 0">
+              <joint name="hinge1" axis="0 1 0" damping=".1" range=".1 1"/>
+              <geom type="capsule" size=".02" fromto="0 0 0 .2 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="fixed" stiffness="1" damping=".1">
+            <joint joint="hinge0" coef="1"/>
+            <joint joint="hinge1" coef="-1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position joint="hinge0" kp="10" kv="1"/>
+          <velocity tendon="fixed" kv="1"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_name},
+      nworld=2,
+      qvel_noise=0.1,
+      ctrl_noise=0.5,
+    )
+    self._check_scene(mjm, m, d, (), replay=True, tol=1e-2)
+
   @parameterized.named_parameters(*_CONTACT_CASES)
   def test_contact(self, overrides, covers):
     """Contacts with condim 3, 4 and 6, adhesion, and touch, contact and force sensors."""
