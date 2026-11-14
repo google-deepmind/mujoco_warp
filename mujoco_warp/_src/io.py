@@ -1412,6 +1412,14 @@ def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -
   has_flex = mjm.nflex > 0
   nconmax = max(mjm.nv * 0.35 * (mjm.nhfield > 0) * 10 + 45, 256 * has_flex, 64 * has_sdf, mjd.ncon if mjd else 0)
   collision_sensors = (mujoco.mjtSensor.mjSENS_GEOMDIST, mujoco.mjtSensor.mjSENS_GEOMNORMAL, mujoco.mjtSensor.mjSENS_GEOMFROMTO)
+  sensor_pair_slots = {
+    (mujoco.mjtGeom.mjGEOM_PLANE, mujoco.mjtGeom.mjGEOM_CAPSULE): 2,
+    (mujoco.mjtGeom.mjGEOM_PLANE, mujoco.mjtGeom.mjGEOM_CYLINDER): 4,
+    (mujoco.mjtGeom.mjGEOM_PLANE, mujoco.mjtGeom.mjGEOM_BOX): 8,
+    (mujoco.mjtGeom.mjGEOM_PLANE, mujoco.mjtGeom.mjGEOM_MESH): 4,
+    (mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_CAPSULE): 2,
+    (mujoco.mjtGeom.mjGEOM_CAPSULE, mujoco.mjtGeom.mjGEOM_BOX): 2,
+  }
   sensor_pairs = set()
   for sensorid in np.flatnonzero(np.isin(mjm.sensor_type, collision_sensors)):
     objid, refid = mjm.sensor_objid[sensorid], mjm.sensor_refid[sensorid]
@@ -1423,9 +1431,11 @@ def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -
     if mjm.sensor_reftype[sensorid] == mujoco.mjtObj.mjOBJ_BODY:
       start = mjm.body_geomadr[refid]
       geoms2 = range(start, start + mjm.body_geomnum[refid])
-    sensor_pairs.update((min(g1, g2), max(g1, g2)) for g1 in geoms1 for g2 in geoms2)
-  # shortcut: one slot per sensor pair; raise capacity explicitly for multicontact pairs.
-  nconmax += len(sensor_pairs)
+    sensor_pairs.update((min(g1, g2), max(g1, g2)) for g1 in geoms1 for g2 in geoms2 if g1 != g2)
+  # reserve separated slots per sensor pair; colliding multicontact pairs may need more
+  for g1, g2 in sensor_pairs:
+    t1, t2 = int(mjm.geom_type[g1]), int(mjm.geom_type[g2])
+    nconmax += sensor_pair_slots.get((min(t1, t2), max(t1, t2)), 1)
   if nconmax > valid_sizes[-1]:
     return int(nconmax)
   return int(valid_sizes[np.searchsorted(valid_sizes, nconmax)])
@@ -1881,8 +1891,9 @@ def make_data(
     mjm: The model containing kinematic and dynamic information (host).
     nworld: Number of worlds.
     nconmax: Number of contacts to allocate per world, including collision-sensor entries
-             even beyond their cutoff. The default estimates physical contacts plus one slot
-             per unique sensor geom pair; pairs producing multiple contacts may need more.
+             even beyond their cutoff. The default estimates physical contacts plus the
+             narrowphase slots each unique sensor geom pair writes when separated (up to 8
+             for multicontact primitive pairs); colliding pairs may need more.
              Contacts share a global buffer: one world may have more than nconmax contacts.
              Overflow can drop physical contacts and change the simulation.
     nccdmax: Number of CCD contacts to allocate per world. Same semantics as nconmax.
@@ -2106,8 +2117,9 @@ def put_data(
     mjd: The data object containing current state and output arrays (host).
     nworld: The number of worlds.
     nconmax: Number of contacts to allocate per world, including collision-sensor entries
-             even beyond their cutoff. The default estimates physical contacts plus one slot
-             per unique sensor geom pair; pairs producing multiple contacts may need more.
+             even beyond their cutoff. The default estimates physical contacts plus the
+             narrowphase slots each unique sensor geom pair writes when separated (up to 8
+             for multicontact primitive pairs); colliding pairs may need more.
              Contacts share a global buffer: one world may have more than nconmax contacts.
              Overflow can drop physical contacts and change the simulation.
     nccdmax: Number of CCD contacts to allocate per world. Same semantics as nconmax.

@@ -622,12 +622,12 @@ class IOTest(parameterized.TestCase):
         <worldbody>
           <body name="a" pos="0 5 1">
             <replicate count="8" offset="1 0 0">
-              <geom type="sphere" size=".01" contype="0" conaffinity="0"/>
+              <geom type="capsule" size=".01 .02" contype="0" conaffinity="0"/>
             </replicate>
           </body>
           <body name="b" pos="0 10 1">
             <replicate count="8" offset="1 0 0">
-              <geom type="sphere" size=".01" contype="0" conaffinity="0"/>
+              <geom type="capsule" size=".01 .02" contype="0" conaffinity="0"/>
             </replicate>
           </body>
           <geom type="plane" size="5 5 .1"/>
@@ -636,7 +636,9 @@ class IOTest(parameterized.TestCase):
             <geom type="box" size=".1 .1 .1"/>
           </body>
         </worldbody>
-        <sensor><distance body1="a" body2="b" cutoff=".05"/></sensor>
+        <sensor>
+          <distance body1="a" body2="b" cutoff=".05"/>
+        </sensor>
       </mujoco>
       """,
       nworld=nworld,
@@ -647,6 +649,8 @@ class IOTest(parameterized.TestCase):
     if nworld == 2:
       qpos[1, 2] = 0.08
     d.qpos.assign(qpos)
+    d.ncollision.fill_(-1)
+    d.nacon.fill_(-1)
     d.qacc.fill_(wp.inf)
     d.sensordata.fill_(wp.inf)
     mjwarp.forward(m, d)
@@ -666,33 +670,53 @@ class IOTest(parameterized.TestCase):
   @parameterized.named_parameters(
     ("no_sensor", "", 48),
     ("other_sensor", '<framepos objtype="body" objname="a"/>', 48),
-    ("geom_geom", '<distance geom1="a0" geom2="b0"/>', 48),
+    ("geom_geom", "".join(f'<distance geom1="a{i}" geom2="b{i}"/>' for i in range(4)), 64),
     ("geom_body", '<normal geom1="a0" body2="b"/>', 64),
     ("body_geom", '<fromto body1="a" geom2="b0"/>', 64),
     ("body_body", '<distance body1="a" body2="b"/>', 128),
+    ("capsule_pair", '<distance body1="ca" body2="cb"/>', 192),
+    ("plane_box", '<distance geom1="floor" body2="boxes"/>', 96),
     ("duplicate", '<distance geom1="a0" geom2="b0"/>' * 64, 48),
     ("reversed", '<distance body1="a" body2="b"/><normal body1="b" body2="a"/>', 128),
   )
   def test_collision_sensor_contact_capacity(self, sensors, expected):
-    """Count unique geom pairs, including body expansion."""
+    """Count unique geom pairs and separated narrowphase slots."""
     _, _, _, d = test_data.fixture(
       xml=f"""
       <mujoco>
         <worldbody>
+          <geom name="floor" type="plane" size="5 5 .1" contype="0" conaffinity="0"/>
           <body name="a">
             <replicate count="8" offset="1 0 0">
-              <geom name="a" type="sphere" size=".01" contype="0" conaffinity="0"/>
+              <geom name="a" size=".01" contype="0" conaffinity="0"/>
             </replicate>
           </body>
           <body name="b" pos="0 5 0">
             <replicate count="8" offset="1 0 0">
-              <geom name="b" type="sphere" size=".01" contype="0" conaffinity="0"/>
+              <geom name="b" size=".01" contype="0" conaffinity="0"/>
+            </replicate>
+          </body>
+          <body name="ca" pos="0 10 0">
+            <replicate count="8" offset="1 0 0">
+              <geom type="capsule" size=".01 .02" contype="0" conaffinity="0"/>
+            </replicate>
+          </body>
+          <body name="cb" pos="0 15 0">
+            <replicate count="8" offset="1 0 0">
+              <geom type="capsule" size=".01 .02" contype="0" conaffinity="0"/>
+            </replicate>
+          </body>
+          <body name="boxes" pos="0 20 1">
+            <replicate count="4" offset="1 0 0">
+              <geom type="box" size=".01 .01 .01" contype="0" conaffinity="0"/>
             </replicate>
           </body>
         </worldbody>
-        <sensor>{sensors}</sensor>
+        <sensor>
+          {sensors}
+        </sensor>
       </mujoco>
-    """
+      """
     )
     self.assertEqual(d.naconmax, expected)
 
