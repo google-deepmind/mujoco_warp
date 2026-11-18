@@ -3882,24 +3882,44 @@ _STEP_STATE_FIELDS = (
 
 def _copy_state(m: Model, d: Data, d_out: Data):
   """Copies step inputs and values retained by skipped forward stages."""
+  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  skip_smooth = smooth.skip_qacc_smooth(m, d_out)
   for name in _STEP_STATE_FIELDS:
     src = getattr(d, name)
     if src.size:
       wp.copy(getattr(d_out, name), src)
   if not (m.opt.disableflags & DisableBit.WARMSTART):
     wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
-  if smooth.skip_qacc_smooth(m, d_out):
-    # These outputs retain their previous values when the smooth solve is skipped.
+  if skip_smooth:
     wp.copy(d_out.qacc_smooth, d.qacc_smooth)
+  if skip_smooth or sleep_enabled:
+    # Factorization skips sleeping blocks and disabled smooth solves.
     wp.copy(d_out.qLD, d.qLD)
     wp.copy(d_out.qLDiagInv, d.qLDiagInv)
     if m.opt.integrator == IntegratorType.DISCRETE:
       wp.copy(d_out.qHLD, d.qHLD)
       wp.copy(d_out.qHDiagInv, d.qHDiagInv)
-  if (m.opt.enableflags & EnableBit.SLEEP) and not (m.opt.disableflags & DisableBit.ISLAND):
-    # wake() reads both before update_sleep rebuilds the derived sleep arrays.
-    wp.copy(d_out.tree_asleep, d.tree_asleep)
-    wp.copy(d_out.tree_awake, d.tree_awake)
+  if sleep_enabled:
+    # Sleep bookkeeping is refreshed only on transitions; dynamics skip sleeping trees.
+    for name in (
+      "tree_asleep",
+      "tree_awake",
+      "ntree_awake",
+      "nbody_awake",
+      "nv_awake",
+      "body_awake",
+      "body_awake_ind",
+      "dof_awake_ind",
+      "crb",
+      "M",
+      "cvel",
+      "cdof_dot",
+    ):
+      src = getattr(d, name)
+      if src.size:
+        wp.copy(getattr(d_out, name), src)
+    if m.opt.integrator == IntegratorType.IMPLICIT:
+      wp.copy(d_out.qLU, d.qLU)
   if not m.opt.run_collision_detection:
     # Contacts are caller-provided inputs when collision detection is skipped.
     wp.copy(d_out.nacon, d.nacon)
