@@ -749,7 +749,7 @@ def _implicit_solve(m: Model) -> bool:
 
 @event_scope
 def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
-  """Propagates state cotangents through the selected integrator."""
+  """Propagates state cotangents, using the preserved output velocity for implicit integration."""
   Ma = d_out.efc.Ma
   nworld, nv = d_bwd.nworld, m.nv
   adj_qpos, adj_qvel, adj_qacc = bc.adj_qpos, bc.adj_qvel, bc.adj_qacc
@@ -757,6 +757,24 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
   implicitfast = implicit_solve and m.opt.integrator == IntegratorType.IMPLICITFAST
   eulerdamp = implicit_solve and m.opt.integrator == IntegratorType.EULER
   qacc_advance = d_bwd.qacc
+  qvel = d_bwd.qvel
+
+  if implicit_solve:
+    # The state VJP depends on qvel + dt*qacc only through the next velocity.
+    # Replay it at (d_out.qvel, 0) to use the recorded forward velocity.
+    qvel, qacc_advance = d_out.qvel, bc.qacc_advance
+    qacc_advance.zero_()
+
+  wp.launch(
+    _advance_state,
+    dim=(nworld, m.njnt),
+    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, qvel, qacc_advance],
+    # next_position writes through its output array during the reverse replay.
+    outputs=[bc.scratch.qpos, bc.scratch.qvel],
+    adj_inputs=[None, None, None, None, adj_qpos, adj_qvel, adj_qacc],
+    adj_outputs=[d_out.qpos.grad, d_out.qvel.grad],
+    adjoint=True,
+  )
 
   if implicit_solve:
     wp.launch(
@@ -786,9 +804,6 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
       inputs=[m.body_dofadr, m.body_treeid, m.M_rownnz, m.M_rowadr, m.body_freeadr, d_bwd.M, d_bwd.tree_awake],
       outputs=[bc.qDeriv],
     )
-    qLD, qLDiagInv, qacc_advance = bc.qLD, bc.qLDiagInv, bc.qacc_advance
-    smooth.factor_solve_i(m, d_bwd, bc.qDeriv, qLD, qLDiagInv, qacc_advance, Ma)
-    forward.implicit_free_body(m, d_bwd, Ma, qacc_advance, solve=True)
   elif eulerdamp:
     wp.copy(bc.qDeriv, d_bwd.M)
     wp.launch(
@@ -798,23 +813,13 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
       outputs=[bc.qDeriv],
     )
     support.mul_m(m, d_bwd, bc.Ma, d_bwd.qacc)
-    qLD, qLDiagInv, qacc_advance = bc.qLD, bc.qLDiagInv, bc.qacc_advance
-    smooth.factor_solve_i(m, d_bwd, bc.qDeriv, qLD, qLDiagInv, qacc_advance, bc.Ma)
-
-  wp.launch(
-    _advance_state,
-    dim=(nworld, m.njnt),
-    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, d_bwd.qvel, qacc_advance],
-    # next_position writes through its output array during the reverse replay.
-    outputs=[bc.scratch.qpos, bc.scratch.qvel],
-    adj_inputs=[None, None, None, None, adj_qpos, adj_qvel, adj_qacc],
-    adj_outputs=[d_out.qpos.grad, d_out.qvel.grad],
-    adjoint=True,
-  )
+    Ma = bc.Ma
 
   if implicit_solve:
-    smooth.solve_LD(m, d_bwd, qLD, qLDiagInv, bc.y_remap, adj_qacc)
+    smooth.factor_solve_i(m, d_bwd, bc.qDeriv, bc.qLD, bc.qLDiagInv, qacc_advance, Ma, store_factor=True)
+    smooth.solve_LD(m, d_bwd, bc.qLD, bc.qLDiagInv, bc.y_remap, adj_qacc)
     if implicitfast:
+      forward.implicit_free_body(m, d_bwd, Ma, qacc_advance, solve=True)
       wp.launch(
         _implicit_free_body_backward,
         dim=(nworld, m.body_freeadr.size),
