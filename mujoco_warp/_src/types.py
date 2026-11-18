@@ -79,6 +79,7 @@ class BlockDim:
     cholesky_factorize_solve: block-dense Cholesky factorize+solve block dimension (smooth)
     cholesky_solve: Cholesky solve block dimension (smooth)
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
+    factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     solve_LD_sparse_fused: solve LD sparse fused block dimension (smooth)
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
@@ -90,6 +91,7 @@ class BlockDim:
     solve_search_update_cg: solve search update CG block dimension (solver)
     solve_init_search_cg: solve init search CG block dimension (solver)
     contact_jac_tiled: contact Jacobian tiled block dimension (solver)
+    noslip_solve: noslip solve block dimension, one thread per world (solver)
     contact_jac_sparse: sparse contact Jacobian block dimension (constraint)
     eff_pcg: effective-metric PCG block dimension (derivative)
     render: render block dimension (render)
@@ -114,6 +116,7 @@ class BlockDim:
   cholesky_factorize_solve: int = 32
   cholesky_solve: int = 64
   small_cholesky: int = 64
+  factor_LD_sparse_fused: int = 64
   solve_LD_sparse_fused: int = 128
   # solver
   update_gradient_cholesky: int = 32
@@ -126,6 +129,7 @@ class BlockDim:
   solve_search_update_cg: int = 256
   solve_init_search_cg: int = 256
   contact_jac_tiled: int = 32
+  noslip_solve: int = 32
   # constraint
   contact_jac_sparse: int = 128
   # derivative
@@ -1616,10 +1620,21 @@ class Model:
   warp only fields:
     nefmK: number of non-zeros in effective flex stiffness matrix
     nefmdof: number of covered flex vertex triples
+    nefmL: number of non-zeros in 1D rod effective Cholesky factor
+    nefmBT: number of off-diagonal 3x3 blocks in 1D rod effective Cholesky factor
     efm_K_rownnz: row non-zeros in effective flex stiffness CSR (nv,)
     efm_K_rowadr: row addresses in effective flex stiffness CSR (nv,)
     efm_K_colind: column indices in effective flex stiffness CSR (nefmK,)
     efm_dofid: starting DOF index for each covered flex triple (nefmdof,)
+    efm_L_dofid: global DOF index for each permuted Cholesky row (3*nefmdof,)
+    efm_L_rownnz: row non-zeros in 1D rod effective Cholesky factor (3*nefmdof,)
+    efm_L_rowadr: row addresses in 1D rod effective Cholesky factor (3*nefmdof,)
+    efm_L_colind: column indices in 1D rod effective Cholesky factor (nefmL,)
+    efm_BT_adr: supernodal update block start addresses (nefmdof+1,)
+    efm_BT_row: supernodal update block row indices (nefmBT,)
+    efm_BT_off: supernodal update block column offsets (nefmBT,)
+    efm_L_M_src: M/qH CSR index for each diagonal block entry in efm_L (nefmL,)
+    efm_L_K_src: efm_K CSR index for each entry in efm_L (nefmL,)
     callback: custom physics callbacks
     nbranch: number of branches (leaf-to-root paths)
     nv_pad: number of degrees of freedom + padding
@@ -1654,6 +1669,9 @@ class Model:
     has_actuator_wrap: whether any wrap-eligible rotational actuator is present
     has_actuator_dcmotor: whether any DC motor actuator is present
     efm0_active: whether zero-mass flex Cholesky preconditioner is active
+    efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
+    efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
+    efm_prec_exact: whether eff_prec is exact for the effective metric
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
@@ -1676,8 +1694,6 @@ class Model:
     jnt_limited_slide_hinge_adr: limited/slide/hinge jntadr
     jnt_limited_ball_adr: limited/ball jntadr
     body_isdofancestor: precomputed mask of which DOFs affect each body
-    dof_tri_row: dof upper triangle row (used in solver)
-    dof_tri_col: dof upper triangle col (used in solver)
     nxn_geom_pair: collision pair geom ids [-2, ngeom-1]
     nxn_geom_pair_filtered: valid collision pair geom ids
                             [-1, ngeom - 1]
@@ -1737,6 +1753,10 @@ class Model:
     weld_tactile_id: weld body to tactile weld index         (nbody,)
     taxel_vertadr: tactile sensor vertex address             (nsensortaxel,)
     taxel_sensorid: address for tactile sensors
+    dof_subtreenum: subtree size including the dof itself   (nv,)
+    qLD_fused_level_adr: offsets of each sparse tree's level pointers
+    qLD_fused_pair_adr: offsets of factor entries grouped by tree and depth
+    qLD_fused_pairs: factor entries as (dof, row offset)
     M_tiles: scalar and tiled block-factorization groups
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
@@ -1745,6 +1765,10 @@ class Model:
     M_fullm_j: sparse mass matrix addressing
     M_elemid: (row, col) -> CSR madr addresses; -1 if not a chain ancestor
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
+    M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
+                    sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
+    M_tile_offdiag: per Newton H tile, whether M couples DOFs within it (nv_tile,)
+    M_tile_full: M and its fill-in cover every tile of the Newton H, so no tile can be skipped
     qD_fullm_i: D-structure row indices for RNE derivatives
     qD_fullm_j: D-structure column indices for RNE derivatives
     M_mulm_rowadr: sparse matmul row pointers
@@ -2194,10 +2218,21 @@ class Model:
   # warp only fields:
   nefmK: int
   nefmdof: int
+  nefmL: int
+  nefmBT: int
   efm_K_rownnz: array("nv", int)
   efm_K_rowadr: array("nv", int)
   efm_K_colind: array("nefmK", int)
   efm_dofid: array("nefmdof", int)
+  efm_L_dofid: array("nefm_3dof", int)
+  efm_L_rownnz: array("nefm_3dof", int)
+  efm_L_rowadr: array("nefm_3dof", int)
+  efm_L_colind: array("nefmL", int)
+  efm_BT_adr: array("nefm_bt_adr", int)
+  efm_BT_row: array("nefmBT", int)
+  efm_BT_off: array("nefmBT", int)
+  efm_L_M_src: array("nefmL", int)
+  efm_L_K_src: array("nefmL", int)
   callback: Callback
   nbranch: int
   nv_pad: int
@@ -2230,6 +2265,9 @@ class Model:
   has_actuator_wrap: bool
   has_actuator_dcmotor: bool
   efm0_active: bool
+  efm_chol_active: bool
+  efm_all_covered_or_twist: bool
+  efm_prec_exact: bool
   flex_interp_assemblable: bool
   has_unsupported_flex_interp: bool
   has_ellipsoid_geom: bool
@@ -2252,8 +2290,6 @@ class Model:
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
   body_isdofancestor: array("nbody", "nv_pad", int)
-  dof_tri_row: array("ndof_tri", int)
-  dof_tri_col: array("ndof_tri", int)
   nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
   nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
@@ -2305,6 +2341,10 @@ class Model:
   weld_tactile_id: array("nbody", int)
   taxel_vertadr: array("nsensortaxel", int)
   taxel_sensorid: array("nsensortaxel", int)
+  dof_subtreenum: array("nv", int)
+  qLD_fused_level_adr: array("nqLD_fused_level_adr", int)
+  qLD_fused_pair_adr: array("nqLD_fused_pair_adr", int)
+  qLD_fused_pairs: array("nqLD_fused_pairs", wp.vec2i)
   M_tiles: tuple[TileSet, ...]
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
@@ -2315,6 +2355,9 @@ class Model:
   M_fullm_j: array("nM_fullm", int)
   M_elemid: array("nv", "nv", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
+  M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
+  M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
+  M_tile_full: bool  # M and its fill-in cover every tile of the Newton H, so no tile can be skipped
   qD_fullm_i: array("nqD_fullm", int)  # D-structure (full square) row indices for RNE derivatives
   qD_fullm_j: array("nqD_fullm", int)  # D-structure (full square) column indices for RNE derivatives
   # Gather-based sparse mul_m indices (thread per DOF, no atomics)
@@ -2551,7 +2594,8 @@ class Data:
     crb: com-based composite inertia and mass                   (nworld, nbody, 10)
     M: total inertia, CSR                                       (nworld, nC)
     qLD: per-block factor: packed dense region, then the nC     (nworld, qLD_block_total + nC)
-         L'*D*L region at offset qLD_block_total (nC=0 if no sparse block)
+         L'*D*L region at offset qLD_block_total (nC=0 if no sparse block);
+         forward stores dense blocks only for the CG solver
     qLDiagInv: reciprocal diagonal for compact and sparse blocks (nworld, nv)
     tree_awake: is tree awake; 0: asleep; 1: awake              (nworld, ntree)
     body_awake: body sleep state (SleepState)                   (nworld, nbody)
@@ -2590,6 +2634,7 @@ class Data:
     efm_fluid: fluid drag blocks in M's sparsity pattern        (nworld, nC)
     efm_ca: actuation-stage smooth-force shift                  (nworld, nv)
     efm_K_val: effective flex stiffness CSR values              (nworld, nefmK)
+    efm_L_val: 1D rod effective Cholesky factor values          (nworld, nefmL)
     qHLD: factor of modified mass matrix qH                     (nworld, qld_total)
     efm_ts: tendon metric scale h^2*k + h*b                     (nworld, ntendon)
     efm_as: actuator metric scale h^2*gp + h*gv                 (nworld, nactuator)
@@ -2614,12 +2659,7 @@ class Data:
     ncdof: number of active (compacted) DOFs per world          (nworld,)
     dof_cdof: global DOF -> compacted DOF; -1 if inactive       (nworld, nv)
     cdof_dof: compacted DOF -> global DOF; -1 if unused         (nworld, nvmax_pad)
-    cdof_tri_row: row index of compacted Hessian dof-pairs      (nvmax_pad_sq,)
-    cdof_tri_col: col index of compacted Hessian dof-pairs      (nvmax_pad_sq,)
     cM: compacted dense inertia                                 (nworld, nvmax_pad, nvmax_pad)
-    cqLD: compacted upper Cholesky factor                       (nworld, nvmax_pad, nvmax_pad)
-    crhs: compacted smooth-solve right-hand side                (nworld, nvmax_pad, 1)
-    cx: compacted smooth-solve solution                         (nworld, nvmax_pad, 1)
     cJ: compacted dense constraint Jacobian                     (nworld, njmax_pad, nvmax_pad)
     cMa: compacted M @ qacc workspace                           (nworld, nvmax_pad)
     cqfrc_smooth: compacted net unconstrained force             (nworld, nvmax_pad)
@@ -2767,6 +2807,7 @@ class Data:
   efm_fluid: array("nworld", "nC", float)
   efm_ca: array("nworld", "nv", float)
   efm_K_val: array("nworld", "nefmK", float)
+  efm_L_val: array("nworld", "nefmL", float)
   qHLD: array("nworld", "qld_total", float)
   efm_ts: array("nworld", "ntendon", float)
   efm_as: array("nworld", "nactuator", float)
@@ -2791,12 +2832,7 @@ class Data:
   ncdof: array("nworld", int)
   dof_cdof: array("nworld", "nv", int)
   cdof_dof: array("nworld", "nvmax_pad", int)
-  cdof_tri_row: array("nvmax_pad_sq", int)
-  cdof_tri_col: array("nvmax_pad_sq", int)
   cM: array("nworld", "nvmax_pad", "nvmax_pad", float)
-  cqLD: array("nworld", "nvmax_pad", "nvmax_pad", float)
-  crhs: array("nworld", "nvmax_pad", 1, float)
-  cx: array("nworld", "nvmax_pad", 1, float)
   cJ: array("nworld", "njmax_pad", "nvmax_pad", float)
   cMa: array("nworld", "nvmax_pad", float)
   cqfrc_smooth: array("nworld", "nvmax_pad", float)
@@ -2897,11 +2933,47 @@ class SolverContext:
   flex_scratch: Optional[tuple] = None
   solve_ld_scratch: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
+  # dense elliptic Newton: virtual Hessian rows of cone-state rows (solver._cone_virtual_row)
+  cone_coef: Optional[wp.array] = None
+  cone_weight: Optional[wp.array] = None
+  cone_base: Optional[wp.array] = None
+  # only allocated when the sparse-tile pattern is detected from the values of H
   h_tile_nz: Optional[wp.array3d[int]] = None
   h_row_mask: Optional[wp.array3d[wp.uint64]] = None
   h_col_mask: Optional[wp.array3d[wp.uint64]] = None
+  # holds whether each diagonal tile has off-diagonal entries until the symbolic factorization
   h_tile_is_diag: Optional[wp.array2d[int]] = None
   h_rhs_work: Optional[wp.array3d[float]] = None
+
+
+@dataclasses.dataclass
+class OptixScene:
+  """OptiX acceleration structures of all worlds and the compiled render pipeline.
+
+  Attributes:
+    mesh_traversable: triangle acceleration structure id per mesh
+    hfield_traversable: triangle acceleration structure id per heightfield
+    primitive_traversable: id of the unit-cube custom-primitive acceleration structure that
+                           instances of analytic geoms scale to their bounds (0 if unused)
+    instances: OptiX instance records (nworld, nenabled geom)
+    ias: instance acceleration structure over all worlds (warp_optix.Accel)
+    extent: half-size of the region each world's bounded geometry and rays occupy
+    planes: enabled plane geom ids, which cast_ray intersects without the IAS
+    grid: worlds per axis of the cubic world grid
+    write_instances: kernel writing `instances` from the current geom poses
+    pipeline: render pipeline (warp_optix.Pipeline), compiled with the render context
+  """
+
+  mesh_traversable: wp.array
+  hfield_traversable: wp.array
+  primitive_traversable: int
+  instances: wp.array2d
+  ias: object
+  extent: float
+  planes: tuple
+  grid: int
+  write_instances: wp.Kernel
+  pipeline: object = None
 
 
 @dataclasses.dataclass
@@ -2923,12 +2995,12 @@ class RenderContext:
     mesh_registry: mesh BVH id to warp mesh mapping
     mesh_bvh_id: mesh BVH ids
     mesh_bounds_size: mesh bounds size
+    mesh_bvh_rot: rotation from each mesh's BVH frame to its inertia frame
     mesh_texcoord: mesh texture coordinates
     mesh_texcoord_offsets: mesh texture coordinate offsets
     mesh_facetexcoord: mesh face texture coordinates
     mesh_facenormal: per-face indices into Model.mesh_normal
     samples_per_pixel: sub-pixel samples per axis; 1 disables supersampling
-    aa_accum: colour accumulator, unused when samples_per_pixel is 1
     textures: textures
     textures_registry: texture registry
     hfield_registry: hfield BVH id to warp mesh mapping
@@ -3018,6 +3090,11 @@ class RenderContext:
     splat_bvh_id: Splat BVH id
     splat_group_root: Per-world selected splat BVH root
     splat_count: Number of splats
+    has_reframed_meshes: True iff any mesh BVH uses its authored frame
+    any_rgb: True iff any active camera renders RGB
+    any_seg: True iff any active camera renders segmentation
+    backend: Ray-casting backend, "warp" or "optix"
+    optix: OptiX scene and pipeline when backend is "optix", else None
   """
 
   nrender: int
@@ -3041,12 +3118,12 @@ class RenderContext:
   mesh_registry: dict
   mesh_bvh_id: array("nmesh", wp.uint64)
   mesh_bounds_size: array("nmesh", wp.vec3)
+  mesh_bvh_rot: array("nmesh", wp.mat33)
   mesh_texcoord: array("*", wp.vec2)
   mesh_texcoord_offsets: array("nmesh", int)
   mesh_facetexcoord: array("nmeshface", wp.vec3i)
   mesh_facenormal: array("nmeshface", wp.vec3i)
   samples_per_pixel: int
-  aa_accum: array("*", wp.vec3)
   textures: array("*", wp.Texture2D)
   textures_registry: list[wp.Texture2D]
   hfield_registry: dict
@@ -3100,7 +3177,12 @@ class RenderContext:
   splat_bvh_id: wp.uint64
   splat_group_root: array("nworld", int)
   splat_count: int
+  has_reframed_meshes: bool = False
+  any_rgb: bool = False
+  any_seg: bool = False
   geom_ray_types: tuple = ()
+  backend: str = "warp"
+  optix: Optional[OptixScene] = None
   _megakernel: Optional[wp.Kernel] = None
 
 
