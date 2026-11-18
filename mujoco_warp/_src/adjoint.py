@@ -302,13 +302,15 @@ def solve_backward(m: Model, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContex
   solver_ctx = bc.solver_ctx
   if d_bwd.njmax == 0 or m.nv == 0:
     if m.nv:
-      smooth.solve_m(m, d_bwd, solver_ctx.search, adj_qacc)
+      if any(tile.elemid.size for tile in m.M_tiles):
+        # Newton's forward smooth solve no longer stores dense inertia factors.
+        smooth.factor_solve_i(m, d_bwd, d_bwd.M, bc.qLD, bc.qLDiagInv, solver_ctx.search, adj_qacc, store_factor=False)
+      else:
+        smooth.solve_m(m, d_bwd, solver_ctx.search, adj_qacc)
     return solver_ctx
   # Reuse forward's constraint states and forces instead of recomputing them
   # from J @ qacc via init_context(), which can change the active set at a boundary.
-  solver_ctx.done.zero_()
-  solver._init_jaref(m, d_bwd, solver_ctx)
-  solver._update_hessian(m, d_bwd, solver_ctx)
+  solver._prepare_hessian(m, d_bwd, solver_ctx)
   if m.nv <= H_ONE_TILE_MAX:
     wp.launch_tiled(
       _solve_adjoint_cholesky(m.nv_pad),
@@ -797,7 +799,12 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     smooth.com_pos(m, d_bwd)
   # Keep the force layout before integration modifies qDeriv's free-body blocks.
   derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv)
-  wp.launch(forward._map_m2d, dim=(d_bwd.nworld, m.nD), inputs=[m.mapM2D, bc.qDeriv], outputs=[bc.qLU])
+  wp.launch(
+    forward._map_m2d(),
+    dim=(d_bwd.nworld, m.nD),
+    inputs=[m.dof_treeid, m.mapM2D, m.qD_fullm_i, d_bwd.tree_awake, bc.qDeriv],
+    outputs=[bc.qLU],
+  )
   return d_bwd
 
 

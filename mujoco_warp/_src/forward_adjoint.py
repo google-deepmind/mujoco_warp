@@ -760,11 +760,12 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
 
   if implicit_solve:
     wp.launch(
-      forward._compute_damping_deriv,
+      forward._compute_damping_deriv(),
       dim=(nworld, nv),
       inputs=[
         m.jnt_actuatorid,
         m.dof_jntid,
+        m.dof_treeid,
         m.dof_damping,
         m.dof_dampingpoly,
         m.actuator_trntype,
@@ -773,15 +774,16 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
         m.actuator_dampingpoly,
         m.actuator_gear,
         d_bwd.qvel,
+        d_bwd.tree_awake,
       ],
       outputs=[bc.damp_deriv],
     )
 
   if implicitfast:
     wp.launch(
-      forward._implicit_free_body_reset_m,
+      forward._implicit_free_body_reset_m(),
       dim=(nworld, m.body_freeadr.size),
-      inputs=[m.body_dofadr, m.M_rownnz, m.M_rowadr, m.body_freeadr, d_bwd.M],
+      inputs=[m.body_dofadr, m.body_treeid, m.M_rownnz, m.M_rowadr, m.body_freeadr, d_bwd.M, d_bwd.tree_awake],
       outputs=[bc.qDeriv],
     )
     qLD, qLDiagInv, qacc_advance = bc.qLD, bc.qLDiagInv, bc.qacc_advance
@@ -790,9 +792,9 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
   elif eulerdamp:
     wp.copy(bc.qDeriv, d_bwd.M)
     wp.launch(
-      forward._euler_damp_qfrc,
+      forward._euler_damp_qfrc(),
       dim=(nworld, nv),
-      inputs=[m.opt.timestep, m.M_rownnz, m.M_rowadr, bc.damp_deriv],
+      inputs=[m.opt.timestep, m.dof_treeid, m.M_rownnz, m.M_rowadr, d_bwd.tree_awake, bc.damp_deriv],
       outputs=[bc.qDeriv],
     )
     support.mul_m(m, d_bwd, bc.Ma, d_bwd.qacc)

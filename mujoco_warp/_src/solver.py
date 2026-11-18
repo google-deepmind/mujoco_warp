@@ -27,6 +27,7 @@ from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.block_cholesky import clz64
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
+from mujoco_warp._src.block_cholesky import create_blocked_cholesky_factorize_solve_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_solve_newton_func
@@ -1974,9 +1975,12 @@ def _solve_init_search_cg_tiled(
 
 
 @cache_kernel
-def _update_constraint_efc(track_changes: bool, cone_rows: bool = False, deterministic: bool = False):
+def _update_constraint_efc(
+  track_changes: bool, cone_rows: bool = False, deterministic: bool = False, preserve_state: bool = False
+):
   TRACK_CHANGES = track_changes
   CONE_ROWS = cone_rows
+  PRESERVE_STATE = preserve_state
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2026,6 +2030,10 @@ def _update_constraint_efc(track_changes: bool, cone_rows: bool = False, determi
     if efcid >= nefc_in[worldid]:
       return
 
+    if wp.static(PRESERVE_STATE):
+      if efc_state_out[worldid, efcid] != types.ConstraintState.CONE.value:
+        return
+
     # Read old state before overwriting
     if wp.static(TRACK_CHANGES):
       old_state = efc_state_out[worldid, efcid]
@@ -2057,13 +2065,15 @@ def _update_constraint_efc(track_changes: bool, cone_rows: bool = False, determi
     if is_elliptic:
       conid = efc_id_in[worldid, efcid]
       if conid >= wp.min(nacon_in[0], contact_dim_in.shape[0]):
-        efc_force_out[worldid, efcid] = 0.0
-        efc_state_out[worldid, efcid] = types.ConstraintState.SATISFIED.value
+        if wp.static(not PRESERVE_STATE):
+          efc_force_out[worldid, efcid] = 0.0
+          efc_state_out[worldid, efcid] = types.ConstraintState.SATISFIED.value
         return
       efcid0 = contact_efc_address_in[conid, 0]
       if efcid0 < 0:
-        efc_force_out[worldid, efcid] = 0.0
-        efc_state_out[worldid, efcid] = types.ConstraintState.SATISFIED.value
+        if wp.static(not PRESERVE_STATE):
+          efc_force_out[worldid, efcid] = 0.0
+          efc_state_out[worldid, efcid] = types.ConstraintState.SATISFIED.value
         return
 
       dim = contact_dim_in[conid]
@@ -2075,8 +2085,9 @@ def _update_constraint_efc(track_changes: bool, cone_rows: bool = False, determi
       for j in range(1, dim):
         efcidj = contact_efc_address_in[conid, j]
         if efcidj < 0:
-          efc_force_out[worldid, efcid] = 0.0
-          efc_state_out[worldid, efcid] = types.ConstraintState.SATISFIED.value
+          if wp.static(not PRESERVE_STATE):
+            efc_force_out[worldid, efcid] = 0.0
+            efc_state_out[worldid, efcid] = types.ConstraintState.SATISFIED.value
           return
         frictionj = friction[j - 1]
         uj = ctx_Jaref_in[worldid, efcidj] * frictionj
@@ -2086,25 +2097,28 @@ def _update_constraint_efc(track_changes: bool, cone_rows: bool = False, determi
         if efcid == efcidj:
           ufrictionj = uj * frictionj
 
-    res = _eval_constraint(
-      is_equality,
-      is_friction,
-      is_elliptic,
-      Jaref,
-      efc_D,
-      frictionloss,
-      efcid,
-      efcid0,
-      jaref0,
-      D0,
-      mu,
-      ufrictionj,
-      TT,
-    )
+    if wp.static(PRESERVE_STATE):
+      new_state = efc_state_out[worldid, efcid]
+    else:
+      res = _eval_constraint(
+        is_equality,
+        is_friction,
+        is_elliptic,
+        Jaref,
+        efc_D,
+        frictionloss,
+        efcid,
+        efcid0,
+        jaref0,
+        D0,
+        mu,
+        ufrictionj,
+        TT,
+      )
 
-    new_state = int(res[1])
-    efc_force_out[worldid, efcid] = res[0]
-    efc_state_out[worldid, efcid] = new_state
+      new_state = int(res[1])
+      efc_force_out[worldid, efcid] = res[0]
+      efc_state_out[worldid, efcid] = new_state
 
     if wp.static(CONE_ROWS):
       if new_state == types.ConstraintState.CONE.value:
@@ -2382,12 +2396,18 @@ def _update_constraint(
   stable_fast: bool = False,
 ):
   """Update constraint arrays after each solve iteration."""
-  _update_efc_force(m, d, ctx, track_changes)
+  _update_efc(m, d, ctx, track_changes)
   _update_qfrc_constraint(m, d, ctx, stable_fast)
 
 
-def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, track_changes: bool = False):
-  """Update constraint forces and states, recording state changes if track_changes."""
+def _update_efc(
+  m: types.Model,
+  d: types.Data,
+  ctx: SolverContext | InverseContext,
+  track_changes: bool = False,
+  preserve_state: bool = False,
+):
+  """Update forces, states and cone rows; preserve_state updates only the cone rows."""
   efc_inputs = [
     m.opt.impratio_invsqrt,
     d.ne,
@@ -2408,7 +2428,7 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
 
   cone_rows = isinstance(ctx, SolverContext) and ctx.cone_coef is not None
   wp.launch(
-    _update_constraint_efc(track_changes, cone_rows, bool(m.opt.deterministic & types.DeterminismType.ATOMICS)),
+    _update_constraint_efc(track_changes, cone_rows, bool(m.opt.deterministic & types.DeterminismType.ATOMICS), preserve_state),
     dim=(d.nworld, d.njmax),
     inputs=efc_inputs,
     outputs=[
@@ -3787,6 +3807,31 @@ def _update_gradient_cholesky_blocked(tile_size: int, matrix_size: int, vector_s
 
 
 @cache_kernel
+def _cholesky_factorize_solve_blocked(tile_size: int, matrix_size: int):
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
+  def kernel(
+    # In:
+    A_in: wp.array3d[float],
+    b_in: wp.array3d[float],
+    # Out:
+    U_out: wp.array3d[float],
+    x_out: wp.array3d[float],
+  ):
+    worldid = wp.tid()
+    TILE_SIZE = wp.static(tile_size)
+
+    wp.static(create_blocked_cholesky_factorize_solve_func(TILE_SIZE, matrix_size))(
+      A_in[worldid],
+      b_in[worldid],
+      matrix_size,
+      U_out[worldid],
+      x_out[worldid],
+    )
+
+  return kernel
+
+
+@cache_kernel
 def _update_gradient_cholesky_blocked_skip_unchanged(
   tile_size: int, matrix_size: int, vector_size: int, skip_noflip: bool = False, compact: bool = False
 ):
@@ -4857,7 +4902,7 @@ def _solver_iteration(
       outputs=[ctx.quad_changed_count, ctx.state_changed_count],
     )
 
-  _update_efc_force(m, d, ctx, track_changes=incremental)
+  _update_efc(m, d, ctx, track_changes=incremental)
 
   if incremental:
     # The H update only needs the state changes recorded above, so it can run beside
@@ -4964,6 +5009,15 @@ def _init_jaref(m: types.Model, d: types.Data, ctx: SolverContext | InverseConte
   )
 
 
+def _prepare_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
+  """Build the Hessian from recorded constraint states without recomputing states or forces."""
+  ctx.done.zero_()
+  _init_jaref(m, d, ctx)
+  if ctx.cone_coef is not None:
+    _update_efc(m, d, ctx, preserve_state=True)
+  _update_hessian(m, d, ctx)
+
+
 def init_context(
   m: types.Model,
   d: types.Data,
@@ -5007,7 +5061,7 @@ def init_context(
   _init_jaref(m, d, ctx)
 
   if hessian:
-    _update_efc_force(m, d, ctx)
+    _update_efc(m, d, ctx)
     _update_hessian(m, d, ctx, compact=compact)
     return
 
