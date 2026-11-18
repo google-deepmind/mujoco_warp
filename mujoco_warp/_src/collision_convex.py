@@ -913,7 +913,7 @@ def ccd_kernel_builder(
           )
         wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
         return
-      dist, ncollision, w1, w2, multiccd_idx = epa_phase(
+      dist, ncollision, w1, w2, multiccd_idx, _witness_idx = epa_phase(
         tolerance,
         epa_iterations,
         gjk_result,
