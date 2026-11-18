@@ -20,12 +20,16 @@ from mujoco_warp._src import collision_convex_adjoint
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth_kinematics_adjoint
+from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BackwardContext
+from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
 # adjoint module: backward stays on so AD leaves differentiate through cross-module @wp.funcs
@@ -48,21 +52,21 @@ _SUPPORTED_PAIRS = {
   # (GeomType.HFIELD, GeomType.MESH),
   (GeomType.SPHERE, GeomType.SPHERE),
   (GeomType.SPHERE, GeomType.CAPSULE),
-  # (GeomType.SPHERE, GeomType.ELLIPSOID),
+  (GeomType.SPHERE, GeomType.ELLIPSOID),
   (GeomType.SPHERE, GeomType.CYLINDER),
   (GeomType.SPHERE, GeomType.BOX),
   # (GeomType.SPHERE, GeomType.MESH),
   (GeomType.CAPSULE, GeomType.CAPSULE),
-  # (GeomType.CAPSULE, GeomType.ELLIPSOID),
-  # (GeomType.CAPSULE, GeomType.CYLINDER),
+  (GeomType.CAPSULE, GeomType.ELLIPSOID),
+  (GeomType.CAPSULE, GeomType.CYLINDER),
   (GeomType.CAPSULE, GeomType.BOX),
   # (GeomType.CAPSULE, GeomType.MESH),
-  # (GeomType.ELLIPSOID, GeomType.ELLIPSOID),
-  # (GeomType.ELLIPSOID, GeomType.CYLINDER),
-  # (GeomType.ELLIPSOID, GeomType.BOX),
+  (GeomType.ELLIPSOID, GeomType.ELLIPSOID),
+  (GeomType.ELLIPSOID, GeomType.CYLINDER),
+  (GeomType.ELLIPSOID, GeomType.BOX),
   # (GeomType.ELLIPSOID, GeomType.MESH),
-  # (GeomType.CYLINDER, GeomType.CYLINDER),
-  # (GeomType.CYLINDER, GeomType.BOX),
+  (GeomType.CYLINDER, GeomType.CYLINDER),
+  (GeomType.CYLINDER, GeomType.BOX),
   # (GeomType.CYLINDER, GeomType.MESH),
   (GeomType.BOX, GeomType.BOX),
   # (GeomType.BOX, GeomType.MESH),
@@ -86,6 +90,14 @@ def assert_collision_supported(m: Model):
   box_pair = math.upper_trid_index(len(GeomType), GeomType.BOX.value, GeomType.BOX.value)
   if m.geom_pair_type_count[box_pair] and not (m.opt.disableflags & DisableBit.NATIVECCD):
     raise NotImplementedError("box-box contact gradients require nativeccd disabled; convex box-box replay is not supported")
+  if not (m.opt.disableflags & DisableBit.MULTICCD):
+    for first, second in (
+      (GeomType.CAPSULE, GeomType.CYLINDER),
+      (GeomType.CYLINDER, GeomType.CYLINDER),
+      (GeomType.CYLINDER, GeomType.BOX),
+    ):
+      if m.geom_pair_type_count[math.upper_trid_index(len(GeomType), first.value, second.value)]:
+        raise NotImplementedError(f"{first.name.lower()}-{second.name.lower()} contact gradients require multiccd disabled")
 
 
 @wp.func
@@ -268,73 +280,49 @@ def _box_box_from_witness(
   return point[2], matref @ posc + posref, normal
 
 
-# Recover discrete features from the primal contacts before differentiating their geometry.
-@wp.kernel(enable_backward=False)
-def _narrowphase_witness(
-  # Model:
-  geom_type: wp.array[int],
-  geom_size: wp.array2d[wp.vec3],
-  # Data in:
-  geom_xpos_in: wp.array2d[wp.vec3],
-  geom_xquat_in: wp.array2d[wp.quat],
-  contact_dist_in: wp.array[float],
-  contact_pos_in: wp.array[wp.vec3],
-  contact_frame_in: wp.array[wp.mat33],
-  contact_includemargin_in: wp.array[float],
-  contact_geom_in: wp.array[wp.vec2i],
-  contact_worldid_in: wp.array[int],
-  nacon_in: wp.array[int],
-  # Out:
-  contact_point_out: wp.array[wp.vec3],
-  contact_feature_out: wp.array[wp.vec4i],
-):
-  """Writes the feature buffer consumed by each contact's replay branch."""
-  cid = wp.tid()
-  if cid >= nacon_in[0]:
-    return
-  geoms = contact_geom_in[cid]
-  g0, g1 = geoms[0], geoms[1]
-  if g0 < 0 or g1 < 0:
-    return
-  type0, type1 = geom_type[g0], geom_type[g1]
-  w = contact_worldid_in[cid]
-
+@wp.func
+def _primitive_witness(
+  # In:
+  pos0: wp.vec3,
+  quat0: wp.quat,
+  pos1: wp.vec3,
+  quat1: wp.quat,
+  size0: wp.vec3,
+  size1: wp.vec3,
+  type0: int,
+  type1: int,
+  reference_pos: wp.vec3,
+  reference_dist: float,
+  reference_frame: wp.mat33,
+  margin: float,
+) -> tuple[wp.vec3, wp.vec4i]:
+  """Recover a primitive's discrete feature before differentiating its contact geometry."""
+  point, feature = wp.vec3(), wp.vec4i()
   if type0 == GeomType.PLANE and type1 == GeomType.MESH:
-    # Undo the contact midpoint offset to recover the selected vertex in mesh coordinates.
-    normal = contact_frame_in[cid][0]
-    vertex = contact_pos_in[cid] + 0.5 * contact_dist_in[cid] * normal
-    contact_point_out[cid] = wp.transpose(math.quat_to_mat(geom_xquat_in[w, g1])) @ (vertex - geom_xpos_in[w, g1])
-    return
-
-  if type1 != GeomType.BOX or (type0 != GeomType.CAPSULE and type0 != GeomType.BOX):
-    return
-  gw = w % geom_size.shape[0]
-  p0, p1 = geom_xpos_in[w, g0], geom_xpos_in[w, g1]
-  m0, m1 = math.quat_to_mat(geom_xquat_in[w, g0]), math.quat_to_mat(geom_xquat_in[w, g1])
-  s0, s1 = geom_size[gw, g0], geom_size[gw, g1]
-  if type0 == GeomType.CAPSULE:
-    axis = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
-    _, feature = collision_primitive_core.capsule_box_witness(p0, axis, s0[1], p1, m1, s1)
-    contact_feature_out[cid] = wp.vec4i(feature[0], feature[1], feature[2], 0)
-  else:
-    margin = wp.max(contact_includemargin_in[cid], contact_dist_in[cid])
-    bb_count, bb_dist, bb_pos, bb_normal, candidates, feature = collision_primitive_core.box_box_witness(
-      p0, m0, s0, p1, m1, s1, margin
+    vertex = reference_pos + 0.5 * reference_dist * reference_frame[0]
+    point = wp.transpose(math.quat_to_mat(quat1)) @ (vertex - pos1)
+  elif type0 == GeomType.CAPSULE and type1 == GeomType.BOX:
+    rot0, rot1 = math.quat_to_mat(quat0), math.quat_to_mat(quat1)
+    _, cb_feature = collision_primitive_core.capsule_box_witness(pos0, rot0[:, 2], size0[1], pos1, rot1, size1)
+    feature = wp.vec4i(cb_feature[0], cb_feature[1], cb_feature[2], 0)
+  elif type0 == GeomType.BOX and type1 == GeomType.BOX:
+    rot0, rot1 = math.quat_to_mat(quat0), math.quat_to_mat(quat1)
+    # Gap filtering can shift slots; match the retained contact position.
+    margin = wp.max(margin, reference_dist)
+    count, distances, positions, normal, candidates, bb_feature = collision_primitive_core.box_box_witness(
+      pos0, rot0, size0, pos1, rot1, size1, margin
     )
-    # The forward margin includes gap contacts; filtering them can shift the contact slots.
-    contact_pos = contact_pos_in[cid]
-    slot = int(0)
-    best = float(wp.inf)
-    for i in range(bb_count):
-      error = wp.length_sq(bb_pos[i] - contact_pos)
+    best, slot = float(wp.inf), int(0)
+    for i in range(count):
+      error = wp.length_sq(positions[i] - reference_pos)
       if error < best:
-        best = error
-        slot = i
-    contact_feature_out[cid] = wp.vec4i(feature[0], feature[1], feature[2], candidates[slot])
+        best, slot = error, i
+    feature = wp.vec4i(bb_feature[0], bb_feature[1], bb_feature[2], candidates[slot])
+  return point, feature
 
 
 @wp.func
-def _narrowphase(
+def _primitive_replay(
   # In:
   pos0: wp.vec3,
   quat0: wp.quat,
@@ -438,7 +426,7 @@ def _narrowphase(
 
 
 @wp.func
-def _narrowphase_contract(
+def _primitive_contract(
   # In:
   pos0: wp.vec3,
   quat0: wp.quat,
@@ -455,90 +443,172 @@ def _narrowphase_contract(
   dist_bar: float,
   frame_bar: wp.mat33,
 ):
-  dist, pos, frame = _narrowphase(pos0, quat0, pos1, quat1, size0, size1, type0, type1, slot, point, feature)
+  dist, pos, frame = _primitive_replay(pos0, quat0, pos1, quat1, size0, size1, type0, type1, slot, point, feature)
   phi = wp.dot(pos, pos_bar) + dist * dist_bar
   return phi + wp.ddot(frame, frame_bar)
 
 
-@wp.kernel(enable_backward=False)
-def _narrowphase_vjp(
-  # Model:
-  geom_type: wp.array[int],
-  geom_size: wp.array2d[wp.vec3],
-  # Data in:
-  geom_xpos_in: wp.array2d[wp.vec3],
-  geom_xquat_in: wp.array2d[wp.quat],
-  contact_geom_in: wp.array[wp.vec2i],
-  contact_worldid_in: wp.array[int],
-  contact_geomcollisionid_in: wp.array[int],
-  nacon_in: wp.array[int],
-  # In:
-  contact_point: wp.array[wp.vec3],
-  contact_feature: wp.array[wp.vec4i],
-  adj_contact_pos: wp.array[wp.vec3],
-  adj_contact_dist: wp.array[float],
-  adj_contact_frame: wp.array[wp.mat33],
-  # Out:
-  geom_size_grad_out: wp.array2d[wp.vec3],
-  adj_geom_xpos_out: wp.array2d[wp.vec3],
-  adj_geom_xquat_out: wp.array2d[wp.quat],
-):
-  cid = wp.tid()
-  if cid >= nacon_in[0]:
-    return
-  geoms = contact_geom_in[cid]
-  g0, g1 = geoms[0], geoms[1]
-  if g0 < 0 or g1 < 0:
-    return
-  type0, type1 = geom_type[g0], geom_type[g1]
-  if type0 == GeomType.HFIELD or type1 == GeomType.HFIELD:
-    return
-  worldid = contact_worldid_in[cid]
-  gw = worldid % geom_size.shape[0]
-  derivatives = wp.grad(_narrowphase_contract)(
-    geom_xpos_in[worldid, g0],
-    geom_xquat_in[worldid, g0],
-    geom_xpos_in[worldid, g1],
-    geom_xquat_in[worldid, g1],
-    geom_size[gw, g0],
-    geom_size[gw, g1],
-    type0,
-    type1,
-    contact_geomcollisionid_in[cid],
-    contact_point[cid],
-    contact_feature[cid],
-    adj_contact_pos[cid] if adj_contact_pos else wp.vec3(),
-    adj_contact_dist[cid] if adj_contact_dist else 0.0,
-    adj_contact_frame[cid] if adj_contact_frame else wp.mat33(),
+@cache_kernel
+def _narrowphase_vjp(collision_types: tuple):
+  """Gather contact cotangents and differentiate the model's collision paths in one launch."""
+  hfield = any(pair[0] == GeomType.HFIELD for pair, _ in collision_types)
+  pairs = tuple(pair for pair, _ in collision_types if pair[0] != GeomType.HFIELD)
+  kinds = tuple(kind for pair, kind in collision_types if pair[0] != GeomType.HFIELD)
+  contracts = tuple(
+    collision_convex_adjoint._convex_contract if kind == CollisionType.CONVEX else _primitive_contract for kind in kinds
   )
-  wp.atomic_add(adj_geom_xpos_out, worldid, g0, derivatives[0])  # kernel_analyzer: ignore[atomic]
-  wp.atomic_add(adj_geom_xquat_out, worldid, g0, derivatives[1])  # kernel_analyzer: ignore[atomic]
-  wp.atomic_add(adj_geom_xpos_out, worldid, g1, derivatives[2])  # kernel_analyzer: ignore[atomic]
-  wp.atomic_add(adj_geom_xquat_out, worldid, g1, derivatives[3])  # kernel_analyzer: ignore[atomic]
-  if geom_size_grad_out:
-    wp.atomic_add(geom_size_grad_out, gw, g0, derivatives[4])  # kernel_analyzer: ignore[atomic]
-    wp.atomic_add(geom_size_grad_out, gw, g1, derivatives[5])  # kernel_analyzer: ignore[atomic]
 
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    geom_type: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_size: wp.array2d[wp.vec3],
+    mesh_vertadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    contact_dist_in: wp.array[float],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_frame_in: wp.array[wp.mat33],
+    contact_includemargin_in: wp.array[float],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_efc_address_in: wp.array2d[int],
+    contact_worldid_in: wp.array[int],
+    contact_geomcollisionid_in: wp.array[int],
+    nacon_in: wp.array[int],
+    # In:
+    convex_normal: wp.array[wp.vec3],
+    convex_feature: wp.array[wp.vec4i],
+    hf_case: wp.array[int],
+    hf_prism: wp.array[wp.mat33],
+    hf_top: wp.array[wp.mat33],
+    hf_feature: wp.array[wp.vec4i],
+    hf_direction: wp.array[wp.mat33],
+    hf_reference: wp.array[wp.vec3],
+    adj_contact_pos: wp.array[wp.vec3],
+    adj_contact_frame: wp.array[wp.mat33],
+    res_efc_pos: wp.array2d[float],
+    # Out:
+    geom_size_grad_out: wp.array2d[wp.vec3],
+    adj_geom_xpos_out: wp.array2d[wp.vec3],
+    adj_geom_xquat_out: wp.array2d[wp.quat],
+    adj_contact_includemargin_out: wp.array[float],
+  ):
+    cid = wp.tid()
+    if cid >= nacon_in[0]:
+      return
+    g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
+    if g0 < 0 or g1 < 0:
+      return
+    type0, type1 = geom_type[g0], geom_type[g1]
+    worldid = contact_worldid_in[cid]
+    gw = worldid % geom_size.shape[0]
+    pos_bar = adj_contact_pos[cid] if adj_contact_pos else wp.vec3()
+    frame_bar = adj_contact_frame[cid] if adj_contact_frame else wp.mat33()
+    efc = contact_efc_address_in[cid, 0]
+    dist_bar = float(0.0)
+    if efc >= 0:
+      dist_bar = res_efc_pos[worldid, efc]
+    if dist_bar == 0.0 and pos_bar == wp.vec3() and frame_bar == wp.mat33():
+      return
+    p0, p1 = geom_xpos_in[worldid, g0], geom_xpos_in[worldid, g1]
+    q0, q1 = geom_xquat_in[worldid, g0], geom_xquat_in[worldid, g1]
+    s0, s1 = geom_size[gw, g0], geom_size[gw, g1]
 
-# gather dr/defc_pos (efc-row indexed) to the per-contact normal-row distance adjoint
-@wp.kernel(enable_backward=False)
-def _gather_efc_to_contact(
-  # Data in:
-  contact_efc_address_in: wp.array2d[int],
-  contact_worldid_in: wp.array[int],
-  nacon_in: wp.array[int],
-  # In:
-  res_efc_pos: wp.array2d[float],  # dr/defc_pos * lam (per world, per efc row)
-  # Out:
-  adj_dist_out: wp.array[float],  # per-contact cotangent for dist_out.grad (defc_pos/ddist = 1)
-):
-  cid = wp.tid()
-  if cid >= nacon_in[0]:
-    return
-  e0 = contact_efc_address_in[cid, 0]
-  if e0 < 0:
-    return
-  adj_dist_out[cid] = res_efc_pos[contact_worldid_in[cid], e0]
+    if wp.static(hfield):
+      if type0 == GeomType.HFIELD:
+        if (hf_case[cid] & collision_convex_adjoint._CASE_TAG_MASK) == collision_convex_adjoint._CASE_DEAD:
+          return
+        geom1 = Geom()
+        geom1.pos = p1
+        geom1.size = s1
+        geom1.margin = contact_includemargin_in[cid]
+        geom1.vert = mesh_vert
+        if type1 == GeomType.MESH:
+          dataid = geom_dataid[worldid % geom_dataid.shape[0], g1]
+          if dataid >= 0:
+            geom1.vertadr = mesh_vertadr[dataid]
+        hgrads = wp.grad(collision_convex_adjoint._hfield_contract)(
+          p0,
+          q0,
+          geom1,
+          q1,
+          type1,
+          hf_case[cid],
+          hf_prism[cid],
+          hf_top[cid],
+          hf_feature[cid],
+          hf_direction[cid],
+          hf_reference[cid],
+          pos_bar,
+          dist_bar,
+          frame_bar,
+        )
+        wp.atomic_add(adj_geom_xpos_out, worldid, g0, hgrads[0])  # kernel_analyzer: ignore[atomic]
+        wp.atomic_add(adj_geom_xquat_out, worldid, g0, hgrads[1])  # kernel_analyzer: ignore[atomic]
+        wp.atomic_add(adj_geom_xpos_out, worldid, g1, hgrads[2].pos)  # kernel_analyzer: ignore[atomic]
+        wp.atomic_add(adj_geom_xquat_out, worldid, g1, hgrads[3])  # kernel_analyzer: ignore[atomic]
+        if geom_size_grad_out:
+          wp.atomic_add(geom_size_grad_out, gw, g1, hgrads[2].size)  # kernel_analyzer: ignore[atomic]
+        if adj_contact_includemargin_out:
+          adj_contact_includemargin_out[cid] += hgrads[2].margin
+        return
+
+    for i in range(wp.static(len(pairs))):
+      if type0 == wp.static(pairs[i][0]) and type1 == wp.static(pairs[i][1]):
+        reference = wp.vec3()
+        feature = wp.vec4i()
+        if wp.static(kinds[i] == CollisionType.CONVEX):
+          reference = convex_normal[cid]
+          feature = convex_feature[cid]
+          if feature[2] < 0:
+            return
+        else:
+          reference, feature = _primitive_witness(
+            p0,
+            q0,
+            p1,
+            q1,
+            s0,
+            s1,
+            wp.static(pairs[i][0]),
+            wp.static(pairs[i][1]),
+            contact_pos_in[cid],
+            contact_dist_in[cid],
+            contact_frame_in[cid],
+            contact_includemargin_in[cid],
+          )
+        # Unpack because Warp gives each contract's wp.grad result a distinct tuple type.
+        dp0, dq0, dp1, dq1, ds0, ds1, _dt0, _dt1, _dslot, _dreference, _dfeature, _dpbar, _ddbar, _dfbar = wp.grad(
+          wp.static(contracts[i])
+        )(
+          p0,
+          q0,
+          p1,
+          q1,
+          s0,
+          s1,
+          wp.static(pairs[i][0]),
+          wp.static(pairs[i][1]),
+          contact_geomcollisionid_in[cid],
+          reference,
+          feature,
+          pos_bar,
+          dist_bar,
+          frame_bar,
+        )
+        wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)  # kernel_analyzer: ignore[atomic]
+        wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
+        wp.atomic_add(adj_geom_xpos_out, worldid, g1, dp1)  # kernel_analyzer: ignore[atomic]
+        wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)  # kernel_analyzer: ignore[atomic]
+        if geom_size_grad_out:
+          wp.atomic_add(geom_size_grad_out, gw, g0, ds0)  # kernel_analyzer: ignore[atomic]
+          wp.atomic_add(geom_size_grad_out, gw, g1, ds1)  # kernel_analyzer: ignore[atomic]
+        return
+
+  return kernel
 
 
 @event_scope
@@ -559,22 +629,33 @@ def contact_qpos_vjp(
     from mujoco_warp._src import adjoint
 
     bc = adjoint.create_backward_context(m, d_out)
-  nconmax = d_out.contact.pos.shape[0]
-  contact_point, contact_feature = bc.contact_point, bc.contact_feature
-  contact_adj_dist = bc.contact_adj_dist
-  res_geom_xpos, res_geom_xquat = bc.res_geom_xpos, bc.res_geom_xquat
-  contact_res_dof, contact_ceff = bc.contact_res_dof, bc.contact_ceff
-  # _narrowphase_witness overwrites every feature consumed by _narrowphase_vjp.
-  contact_adj_dist.zero_()
-  res_geom_xpos.zero_()
-  res_geom_xquat.zero_()
-
+  # Mirror forward dispatch, including its primitive box-box override.
+  collision_table = MJ_COLLISION_TABLE
+  if m.opt.disableflags & DisableBit.NATIVECCD:
+    collision_table = {**collision_table, (GeomType.BOX, GeomType.BOX): CollisionType.PRIMITIVE}
+  collision_types = tuple(
+    ((int(type0), int(type1)), int(kind))
+    for (type0, type1), kind in collision_table.items()
+    if m.geom_pair_type_count[math.upper_trid_index(len(GeomType), type0.value, type1.value)]
+  )
+  bc.res_geom_xpos.zero_()
+  bc.res_geom_xquat.zero_()
+  ctx = bc.collision_convex_ctx
+  if ctx is not None:
+    ctx.overflow.zero_()
+    collision_convex_adjoint.hfield_contact_witness(m, d_out, ctx)
+    for (type0, type1), kind in collision_types:
+      if kind == CollisionType.CONVEX and type0 != GeomType.HFIELD:
+        collision_convex_adjoint.convex_contact_witness(m, d_out, ctx, type0, type1)
   wp.launch(
-    _narrowphase_witness,
-    dim=nconmax,
+    _narrowphase_vjp(collision_types),
+    dim=d_out.contact.pos.shape[0],
     inputs=[
       m.geom_type,
+      m.geom_dataid,
       m.geom_size,
+      m.mesh_vertadr,
+      m.mesh_vert,
       d_out.geom_xpos,
       d_out.geom_xquat,
       d_out.contact.dist,
@@ -582,51 +663,34 @@ def contact_qpos_vjp(
       d_out.contact.frame,
       d_out.contact.includemargin,
       d_out.contact.geom,
-      d_out.contact.worldid,
-      d_out.nacon,
-    ],
-    outputs=[contact_point, contact_feature],
-  )
-  wp.launch(
-    _gather_efc_to_contact,
-    dim=nconmax,
-    inputs=[d_out.contact.efc_address, d_out.contact.worldid, d_out.nacon, res_efc_pos],
-    outputs=[contact_adj_dist],
-  )
-  wp.launch(
-    _narrowphase_vjp,
-    dim=nconmax,
-    inputs=[
-      m.geom_type,
-      m.geom_size,
-      d_out.geom_xpos,
-      d_out.geom_xquat,
-      d_out.contact.geom,
+      d_out.contact.efc_address,
       d_out.contact.worldid,
       d_out.contact.geomcollisionid,
       d_out.nacon,
-      contact_point,
-      contact_feature,
+      ctx.normal if ctx else None,
+      ctx.contact_feature if ctx else None,
+      ctx.case if ctx else None,
+      ctx.prism if ctx else None,
+      ctx.top if ctx else None,
+      ctx.feature if ctx else None,
+      ctx.direction if ctx else None,
+      ctx.reference if ctx else None,
       res_contact_pos,
-      contact_adj_dist,
       res_contact_frame,
+      res_efc_pos,
     ],
-    outputs=[m.geom_size.grad, res_geom_xpos, res_geom_xquat],
+    outputs=[m.geom_size.grad, bc.res_geom_xpos, bc.res_geom_xquat, d_out.contact.includemargin.grad],
   )
-  if bc.collision_convex_ctx is not None:
-    collision_convex_adjoint.hfield_contact_pose_vjp(
-      m, d_out, bc.collision_convex_ctx, res_contact_pos, res_contact_frame, contact_adj_dist, res_geom_xpos, res_geom_xquat
-    )
   smooth_kinematics_adjoint.kinematics_qpos_vjp(
     m,
     d_out,
     qpos_in,
-    res_geom_xpos,
-    res_geom_xquat,
+    bc.res_geom_xpos,
+    bc.res_geom_xquat,
     res_cdof,
     res_subtree_com,
-    contact_ceff,
-    contact_res_dof,
+    bc.contact_ceff,
+    bc.contact_res_dof,
     res_qpos,
     contact=True,
   )

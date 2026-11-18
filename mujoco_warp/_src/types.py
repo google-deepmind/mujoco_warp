@@ -3188,9 +3188,14 @@ class RenderContext:
 
 @dataclasses.dataclass
 class CollisionConvexBackwardContext:
-  """Reusable heightfield contact feature-recovery and replay workspace.
+  """Reusable convex feature-recovery and heightfield replay workspace.
+
+  Feature and heightfield arrays are empty when their corresponding pair types are absent.
+  By default, EPA scratch is empty when every convex pair has smooth support maps.
 
   Attributes:
+    normal: refined normal of a non-heightfield convex contact       (naconmax, 3)
+    contact_feature: support features; [2] < 0 marks probe failure    (naconmax, 4)
     case: packed replay tag, GJK dimension, and sign bits           (naconmax,)
     prism: heightfield simplex points or frozen witnesses, as rows  (naconmax, 3, 3)
     top: top vertices of the contact's heightfield prism, as rows   (naconmax, 3, 3)
@@ -3209,7 +3214,10 @@ class CollisionConvexBackwardContext:
     epa_iterations: EPA iteration limit, from opt.ccd_iterations
   """
 
-  # Frozen per-contact features.
+  # Non-heightfield convex contact features.
+  normal: wp.array[wp.vec3]
+  contact_feature: wp.array[wp.vec4i]
+  # Heightfield replay features.
   case: wp.array[int]
   prism: wp.array[wp.mat33]
   top: wp.array[wp.mat33]
@@ -3265,9 +3273,6 @@ class BackwardContext:
     w_dir: qacc - qacc_advance                                             (nworld, nv)
     damp_deriv: velocity derivative of dof and actuator damping            (nworld, nv)
     Ma: M qacc, the Euler damping solve right-hand side                    (nworld, nv)
-    contact_point: plane-mesh contact vertex in mesh coordinates           (naconmax, 3)
-    contact_feature: capsule-box and box-box witness feature ids           (naconmax, 4)
-    contact_adj_dist: contact.dist cotangent from its normal efc row       (naconmax,)
     res_geom_xpos: geom_xpos contact residual VJP                          (nworld, ngeom, 3)
     res_geom_xquat: geom_xquat contact residual VJP                        (nworld, ngeom, 4)
     contact_res_dof: contact residual VJP in dof space                     (nworld, nv)
@@ -3291,7 +3296,7 @@ class BackwardContext:
     smooth_ceff: root COM cotangent for the smooth kinematics VJP          (nworld, nbody, 3)
     res_body_mass: body_mass residual VJP                                  (*, nbody)
     res_body_inertia: body_inertia residual VJP                            (*, nbody, 3)
-    collision_convex_ctx: heightfield contact replay workspace, or None
+    collision_convex_ctx: convex contact feature-recovery workspace, or None
   """
 
   solver_ctx: SolverContext
@@ -3322,9 +3327,6 @@ class BackwardContext:
   w_dir: array("nworld", "nv", float)
   damp_deriv: array("nworld", "nv", float)
   Ma: array("nworld", "nv", float)
-  contact_point: array("naconmax", wp.vec3)
-  contact_feature: array("naconmax", wp.vec4i)
-  contact_adj_dist: array("naconmax", float)
   res_geom_xpos: array("nworld", "ngeom", wp.vec3)
   res_geom_xquat: array("nworld", "ngeom", wp.quat)
   contact_res_dof: array("nworld", "nv", float)

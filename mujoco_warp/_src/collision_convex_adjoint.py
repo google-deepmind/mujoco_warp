@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Heightfield contact adjoints: recover contact features, then replay them differentiably."""
+"""Convex contact adjoints: recover active features, then differentiate contact geometry."""
 
 import warp as wp
 
@@ -20,7 +20,9 @@ from mujoco_warp._src import collision_gjk
 from mujoco_warp._src import collision_gjk_adjoint
 from mujoco_warp._src import math
 from mujoco_warp._src.collision_convex import _hfield_filter
+from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import geom_collision_pair
+from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.collision_gjk import _get_face_verts
 from mujoco_warp._src.collision_gjk import _tri_affine_coord
 from mujoco_warp._src.collision_gjk import support
@@ -31,10 +33,15 @@ from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import CollisionConvexBackwardContext
+from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
+from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
 wp.set_module_options({"enable_backward": True})
@@ -56,37 +63,303 @@ _CASE_DIM_SHIFT = wp.constant(3)
 _CASE_SIGN_SHIFT = wp.constant(5)
 _CASE_NEG_BIT = wp.constant(1 << 11)
 
-# Geometry types with heightfield contact replay.
-_CONVEX_TYPES = (
-  GeomType.SPHERE,
-  GeomType.CAPSULE,
-  GeomType.ELLIPSOID,
-  GeomType.CYLINDER,
-  GeomType.BOX,
-  GeomType.MESH,
-)
+
+def _smooth_convex_pair(geomtype0: int, geomtype1: int) -> bool:
+  """Both support maps have no discrete features to recover."""
+  smooth = (GeomType.SPHERE, GeomType.ELLIPSOID)
+  return geomtype0 in smooth and geomtype1 in smooth
+
+
+@wp.func
+def _smooth_witness_normal(geom: Geom, geomtype: int, point: wp.vec3) -> wp.vec3:
+  """Recover an outward normal where forward's support witnesses coincide."""
+  offset = point - geom.pos
+  if geomtype == GeomType.ELLIPSOID:
+    local = wp.transpose(geom.rot) @ offset
+    return wp.normalize(geom.rot @ collision_gjk_adjoint._ellipsoid_normal(local, geom.size, geom.margin))
+  if geomtype == GeomType.CAPSULE:
+    axis = geom.rot[:, 2]
+    return wp.normalize(offset - axis * wp.clamp(wp.dot(offset, axis), -geom.size[1], geom.size[1]))
+  if geomtype == GeomType.SPHERE:
+    return wp.normalize(offset)
+  return wp.vec3()
+
+
+@cache_kernel
+def _convex_witness(geomtype0: int, geomtype1: int):
+  """Recover support features and refine the forward contact normal."""
+  smooth_pair = _smooth_convex_pair(geomtype0, geomtype1)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_ccd_tolerance: wp.array[float],
+    geom_type: wp.array[int],
+    geom_size: wp.array2d[wp.vec3],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    contact_dist_in: wp.array[float],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_frame_in: wp.array[wp.mat33],
+    contact_includemargin_in: wp.array[float],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_worldid_in: wp.array[int],
+    nacon_in: wp.array[int],
+    # In:
+    epa_vert_in: wp.array2d[wp.vec3],
+    epa_vert_index_in: wp.array2d[int],
+    epa_face_in: wp.array2d[int],
+    epa_pr_in: wp.array2d[wp.vec3],
+    epa_norm2_in: wp.array2d[float],
+    epa_horizon_in: wp.array2d[int],
+    probe_count_in: wp.array[int],
+    gjk_iterations: int,
+    epa_iterations: int,
+    # Data out:
+    overflow_out: wp.array[int],
+    # Out:
+    normal_out: wp.array[wp.vec3],
+    feature_out: wp.array[wp.vec4i],
+  ):
+    cid = wp.tid()
+    if cid >= nacon_in[0]:
+      return
+    g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
+    if g0 < 0 or g1 < 0:
+      return
+    if geom_type[g0] != wp.static(geomtype0) or geom_type[g1] != wp.static(geomtype1):
+      return
+    feature_out[cid] = wp.vec4i(0, 0, -1, 0)
+    worldid = contact_worldid_in[cid]
+    gw = worldid % geom_size.shape[0]
+    margin = contact_includemargin_in[cid]
+    geom0, geom1 = Geom(), Geom()
+    # Match forward CCD's translated origin to preserve its support selection.
+    geom0.pos = wp.vec3()
+    geom0.rot = math.quat_to_mat(geom_xquat_in[worldid, g0])
+    geom0.size = geom_size[gw, g0]
+    geom0.margin = margin
+    geom1.pos = geom_xpos_in[worldid, g1] - geom_xpos_in[worldid, g0]
+    geom1.rot = math.quat_to_mat(geom_xquat_in[worldid, g1])
+    geom1.size = geom_size[gw, g1]
+    geom1.margin = margin
+    normal = contact_frame_in[cid][0]
+    if wp.length_sq(normal) == 0.0:
+      # At exact tangency the forward witnesses coincide. A smooth surface still
+      # determines the signed-distance normal at their common point.
+      point = contact_pos_in[cid] - geom_xpos_in[worldid, g0]
+      normal = _smooth_witness_normal(geom0, wp.static(geomtype0), point)
+      if wp.length_sq(normal) == 0.0:
+        normal = -_smooth_witness_normal(geom1, wp.static(geomtype1), point)
+      if wp.length_sq(normal) == 0.0:
+        return
+    if wp.static(smooth_pair):
+      # Smooth support maps need no GJK/EPA feature search.
+      feature = wp.vec4i()
+      normal_out[cid] = collision_gjk._refine_normal(
+        geom0, geom1, wp.static(geomtype0), wp.static(geomtype1), feature, normal, gjk_iterations
+      )
+      feature_out[cid] = feature
+      return
+    # A retained contact already passed the cutoff, so no gap lookup is needed.
+    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+    needs_epa, dist, count, point0, point1, result, geom0, geom1 = collision_gjk.gjk_phase(
+      tolerance,
+      collision_gjk.FLOAT_MAX,
+      gjk_iterations,
+      geom0,
+      geom1,
+      wp.static(geomtype0),
+      wp.static(geomtype1),
+      geom0.pos,
+      geom1.pos,
+    )
+    points0 = result.simplex1
+    points1 = result.simplex2
+    indices0 = result.simplex_index1
+    indices1 = result.simplex_index2
+    dim = int(result.dim)
+    if needs_epa:
+      rowid = wp.atomic_add(probe_count_in, 0, 1)  # kernel_analyzer: ignore[atomic]
+      if rowid >= epa_vert_in.shape[0]:
+        wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+        return
+      dist, count, point0, point1, _closest_idx, witness_idx = collision_gjk.epa_phase(
+        tolerance,
+        epa_iterations,
+        result,
+        geom0,
+        geom1,
+        wp.static(geomtype0),
+        wp.static(geomtype1),
+        epa_vert_in[rowid],
+        epa_vert_index_in[rowid],
+        epa_face_in[rowid],
+        epa_pr_in[rowid],
+        epa_norm2_in[rowid],
+        epa_horizon_in[rowid],
+        False,
+        worldid,
+        overflow_out,
+      )
+      if witness_idx < 0:
+        return
+      vertices = _get_face_verts(epa_face_in[rowid, witness_idx])
+      points0, points1 = mat43(), mat43()
+      indices0, indices1 = wp.vec4i(), wp.vec4i()
+      dim = 3
+      for i in range(3):
+        vertex = 2 * vertices[i]
+        points0[i] = epa_vert_in[rowid, vertex]
+        points1[i] = epa_vert_in[rowid, vertex + 1]
+        indices0[i] = epa_vert_index_in[rowid, vertex]
+        indices1[i] = epa_vert_index_in[rowid, vertex + 1]
+      tolerance = wp.max(tolerance, collision_gjk.MIN_EPATOL)
+    if count == 0 or dim == 0:
+      return
+    feature = wp.vec4i(
+      collision_gjk._simplex_feature(geom0, wp.static(geomtype0), points0, indices0, dim),
+      collision_gjk._simplex_feature(geom1, wp.static(geomtype1), points1, indices1, dim),
+      0,
+      0,
+    )
+    feature = collision_gjk._cap_features(
+      geom0,
+      geom1,
+      wp.static(geomtype0),
+      wp.static(geomtype1),
+      feature,
+      normal,
+      contact_dist_in[cid],
+      contact_pos_in[cid] - geom_xpos_in[worldid, g0],
+      tolerance,
+    )
+    normal_out[cid] = collision_gjk._refine_normal(
+      geom0, geom1, wp.static(geomtype0), wp.static(geomtype1), feature, normal, gjk_iterations
+    )
+    feature_out[cid] = feature
+
+  return kernel
+
+
+def convex_contact_witness(m: Model, d: Data, ctx: CollisionConvexBackwardContext, geomtype0: int, geomtype1: int):
+  """Recover one convex pair's active features in reusable backward scratch."""
+  if not _smooth_convex_pair(geomtype0, geomtype1):
+    ctx.probe_count.zero_()
+  wp.launch(
+    _convex_witness(geomtype0, geomtype1),
+    dim=d.contact.pos.shape[0],
+    inputs=[
+      m.opt.ccd_tolerance,
+      m.geom_type,
+      m.geom_size,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.contact.dist,
+      d.contact.pos,
+      d.contact.frame,
+      d.contact.includemargin,
+      d.contact.geom,
+      d.contact.worldid,
+      d.nacon,
+      ctx.epa_vert,
+      ctx.epa_vert_index,
+      ctx.epa_face,
+      ctx.epa_pr,
+      ctx.epa_norm2,
+      ctx.epa_horizon,
+      ctx.probe_count,
+      ctx.gjk_iterations,
+      ctx.epa_iterations,
+    ],
+    outputs=[ctx.overflow, ctx.normal, ctx.contact_feature],
+    block_dim=m.block_dim.convex_ccd,
+  )
+
+
+@wp.func
+def _convex_replay(
+  # In:
+  geom0: Geom,
+  geom1: Geom,
+  geomtype0: int,
+  geomtype1: int,
+  reference: wp.vec3,
+  feature: wp.vec4i,
+) -> tuple[float, wp.vec3, wp.mat33]:
+  """Assemble a single convex contact from shared support-feature derivatives."""
+  dist, point0, point1, normal = collision_gjk._contact_geometry(geom0, geom1, geomtype0, geomtype1, feature, reference)
+  # As in forward convex_narrowphase, contact assembly follows GJK/EPA witnesses.
+  # Multiccd face selection and clipping will need their own adjoint at this stage.
+  return dist, 0.5 * (point0 + point1), make_frame(normal)
+
+
+@wp.func
+def _convex_contract(
+  # In:
+  pos0: wp.vec3,
+  quat0: wp.quat,
+  pos1: wp.vec3,
+  quat1: wp.quat,
+  size0: wp.vec3,
+  size1: wp.vec3,
+  type0: int,
+  type1: int,
+  slot: int,
+  normal: wp.vec3,
+  feature: wp.vec4i,
+  pos_bar: wp.vec3,
+  dist_bar: float,
+  frame_bar: wp.mat33,
+):
+  """Convex contact contraction with the driver's common contact-slot interface."""
+  geom0, geom1 = Geom(), Geom()
+  # Use forward CCD's translated origin for the contact geometry as well as its search.
+  geom0.pos = wp.vec3()
+  geom0.rot = math.quat_to_mat(quat0)
+  geom0.size = size0
+  geom1.pos = pos1 - pos0
+  geom1.rot = math.quat_to_mat(quat1)
+  geom1.size = size1
+  dist, pos, frame = _convex_replay(geom0, geom1, type0, type1, normal, feature)
+  return wp.dot(pos + pos0, pos_bar) + dist * dist_bar + wp.ddot(frame, frame_bar)
 
 
 def create_collision_convex_backward_context(
   m: Model, d: Data, nprobe: int | None = None
 ) -> CollisionConvexBackwardContext | None:
-  """Creates heightfield feature-recovery and replay scratch, or None without such pairs."""
+  """Creates convex feature-recovery scratch, or None without convex pairs."""
   pair_counts = m.geom_pair_type_count
-  if not any(pair_counts[upper_trid_index(len(GeomType), GeomType.HFIELD.value, t.value)] for t in _CONVEX_TYPES):
+  pairs = [
+    pair
+    for pair, kind in MJ_COLLISION_TABLE.items()
+    if kind == CollisionType.CONVEX
+    and pair_counts[upper_trid_index(len(GeomType), pair[0].value, pair[1].value)]
+    and not (pair == (GeomType.BOX, GeomType.BOX) and m.opt.disableflags & DisableBit.NATIVECCD)
+  ]
+  if not pairs:
     return None
   naconmax = d.contact.pos.shape[0]
+  nconvex = naconmax if any(pair[0] != GeomType.HFIELD for pair in pairs) else 0
+  nhfield = naconmax if any(pair[0] == GeomType.HFIELD for pair in pairs) else 0
+  needs_convex_probe = any(first != GeomType.HFIELD and not _smooth_convex_pair(first, second) for first, second in pairs)
   gjk_iterations = int(m.opt.ccd_iterations)
   epa_iterations = int(m.opt.ccd_iterations)
   if nprobe is None:
-    maxconpair = 4 if m.opt.hfield_reduce_contacts else MJ_MAXCONPAIR
-    nprobe = min(naconmax, max(maxconpair * d.naccdmax, 1))
+    maxconpair = (4 if m.opt.hfield_reduce_contacts else MJ_MAXCONPAIR) if nhfield else 1
+    nprobe = min(naconmax, max(maxconpair * d.naccdmax, 1)) if nhfield or needs_convex_probe else 0
+  if needs_convex_probe and nprobe < min(naconmax, d.naccdmax):
+    raise ValueError("convex feature recovery requires at least min(naconmax, naccdmax) scratch rows")
   return CollisionConvexBackwardContext(
-    case=wp.zeros(naconmax, dtype=int),
-    prism=wp.zeros(naconmax, dtype=wp.mat33),
-    top=wp.zeros(naconmax, dtype=wp.mat33),
-    feature=wp.zeros(naconmax, dtype=wp.vec4i),
-    direction=wp.zeros(naconmax, dtype=wp.mat33),
-    reference=wp.zeros(naconmax, dtype=wp.vec3),
+    normal=wp.empty(nconvex, dtype=wp.vec3),
+    contact_feature=wp.empty(nconvex, dtype=wp.vec4i),
+    case=wp.zeros(nhfield, dtype=int),
+    prism=wp.zeros(nhfield, dtype=wp.mat33),
+    top=wp.zeros(nhfield, dtype=wp.mat33),
+    feature=wp.zeros(nhfield, dtype=wp.vec4i),
+    direction=wp.zeros(nhfield, dtype=wp.mat33),
+    reference=wp.zeros(nhfield, dtype=wp.vec3),
     epa_vert=wp.empty(shape=(nprobe, 10 + 2 * epa_iterations), dtype=wp.vec3),
     epa_vert_index=wp.empty(shape=(nprobe, 10 + 2 * epa_iterations), dtype=int),
     epa_face=wp.empty(shape=(nprobe, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int),
@@ -700,93 +973,11 @@ def _hfield_contract(
   return phi + wp.ddot(frame, frame_bar)
 
 
-@wp.kernel(enable_backward=False)
-def _hfield_vjp(
-  # Model:
-  geom_type: wp.array[int],
-  geom_dataid: wp.array2d[int],
-  geom_size: wp.array2d[wp.vec3],
-  mesh_vertadr: wp.array[int],
-  mesh_vert: wp.array[wp.vec3],
-  # Data in:
-  geom_xpos_in: wp.array2d[wp.vec3],
-  geom_xquat_in: wp.array2d[wp.quat],
-  contact_includemargin_in: wp.array[float],
-  contact_geom_in: wp.array[wp.vec2i],
-  contact_worldid_in: wp.array[int],
-  nacon_in: wp.array[int],
-  # In:
-  case_in: wp.array[int],
-  prism_in: wp.array[wp.mat33],
-  top_in: wp.array[wp.mat33],
-  feature_in: wp.array[wp.vec4i],
-  direction_in: wp.array[wp.mat33],
-  reference_in: wp.array[wp.vec3],
-  adj_contact_pos: wp.array[wp.vec3],
-  adj_contact_dist: wp.array[float],
-  adj_contact_frame: wp.array[wp.mat33],
-  # Out:
-  geom_size_grad_out: wp.array2d[wp.vec3],
-  adj_geom_xpos_out: wp.array2d[wp.vec3],
-  adj_geom_xquat_out: wp.array2d[wp.quat],
-  adj_contact_includemargin_out: wp.array[float],
-):
-  cid = wp.tid()
-  if cid >= nacon_in[0] or (case_in[cid] & _CASE_TAG_MASK) == _CASE_DEAD:
-    return
-  g1, g2 = contact_geom_in[cid][0], contact_geom_in[cid][1]
-  worldid = contact_worldid_in[cid]
-  gw = worldid % geom_size.shape[0]
-  geom2 = collision_gjk.Geom()
-  geom2.pos = geom_xpos_in[worldid, g2]
-  geom2.size = geom_size[gw, g2]
-  geom2.margin = contact_includemargin_in[cid]
-  geom2.vert = mesh_vert
-  if geom_type[g2] == GeomType.MESH:
-    dataid = geom_dataid[worldid % geom_dataid.shape[0], g2]
-    if dataid >= 0:
-      geom2.vertadr = mesh_vertadr[dataid]
-  derivatives = wp.grad(_hfield_contract)(
-    geom_xpos_in[worldid, g1],
-    geom_xquat_in[worldid, g1],
-    geom2,
-    geom_xquat_in[worldid, g2],
-    geom_type[g2],
-    case_in[cid],
-    prism_in[cid],
-    top_in[cid],
-    feature_in[cid],
-    direction_in[cid],
-    reference_in[cid],
-    adj_contact_pos[cid] if adj_contact_pos else wp.vec3(),
-    adj_contact_dist[cid] if adj_contact_dist else 0.0,
-    adj_contact_frame[cid] if adj_contact_frame else wp.mat33(),
-  )
-  wp.atomic_add(adj_geom_xpos_out, worldid, g1, derivatives[0])  # kernel_analyzer: ignore[atomic]
-  wp.atomic_add(adj_geom_xquat_out, worldid, g1, derivatives[1])  # kernel_analyzer: ignore[atomic]
-  wp.atomic_add(adj_geom_xpos_out, worldid, g2, derivatives[2].pos)  # kernel_analyzer: ignore[atomic]
-  wp.atomic_add(adj_geom_xquat_out, worldid, g2, derivatives[3])  # kernel_analyzer: ignore[atomic]
-  if geom_size_grad_out:
-    wp.atomic_add(geom_size_grad_out, gw, g2, derivatives[2].size)  # kernel_analyzer: ignore[atomic]
-  if adj_contact_includemargin_out:
-    adj_contact_includemargin_out[cid] += derivatives[2].margin
-
-
 @event_scope
-def hfield_contact_pose_vjp(
-  m: Model,
-  d_out: Data,
-  ctx: CollisionConvexBackwardContext,
-  res_contact_pos: wp.array,
-  res_contact_frame: wp.array,
-  adj_contact_dist: wp.array,
-  res_geom_xpos: wp.array,
-  res_geom_xquat: wp.array,
-):
-  """Accumulates height field contact cotangents into geometry pose cotangents."""
-  naconmax = d_out.contact.pos.shape[0]
+def hfield_contact_witness(m: Model, d_out: Data, ctx: CollisionConvexBackwardContext):
+  """Recover heightfield prism features in reusable backward scratch."""
+  naconmax = ctx.case.shape[0]
   ctx.probe_count.zero_()
-  ctx.overflow.zero_()
 
   wp.launch(
     _hfield_witness,
@@ -839,33 +1030,14 @@ def hfield_contact_pose_vjp(
       ctx.gjk_iterations,
       ctx.epa_iterations,
     ],
-    outputs=[ctx.overflow, ctx.case, ctx.prism, ctx.top, ctx.feature, ctx.direction, ctx.reference],
-  )
-
-  wp.launch(
-    _hfield_vjp,
-    dim=naconmax,
-    inputs=[
-      m.geom_type,
-      m.geom_dataid,
-      m.geom_size,
-      m.mesh_vertadr,
-      m.mesh_vert,
-      d_out.geom_xpos,
-      d_out.geom_xquat,
-      d_out.contact.includemargin,
-      d_out.contact.geom,
-      d_out.contact.worldid,
-      d_out.nacon,
+    outputs=[
+      ctx.overflow,
       ctx.case,
       ctx.prism,
       ctx.top,
       ctx.feature,
       ctx.direction,
       ctx.reference,
-      res_contact_pos,
-      adj_contact_dist,
-      res_contact_frame,
     ],
-    outputs=[m.geom_size.grad, res_geom_xpos, res_geom_xquat, d_out.contact.includemargin.grad],
+    block_dim=m.block_dim.convex_ccd,
   )

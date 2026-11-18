@@ -64,30 +64,13 @@ def _ccd_probe(
   overflow_out: wp.array[int],
 ):
   """Recover the forward simplex or EPA face without recording the iterative search."""
-  index1, index2 = geom1.index, geom2.index
   needs_epa, dist, ncontact, x1, x2, result, geom1, geom2 = collision_gjk.gjk_phase(
     tolerance, cutoff, gjk_iterations, geom1, geom2, geomtype1, geomtype2, x_1, x_2
   )
   if not needs_epa:
-    # The forward helper only retains separated simplexes for sphere/capsule inflation.
-    if result.dim == 0 and 0.0 < dist and dist < collision_gjk.FLOAT_MAX:
-      geom1.index = index1
-      geom2.index = index2
-      result = collision_gjk.gjk(
-        tolerance,
-        gjk_iterations,
-        geom1,
-        geom2,
-        x_1,
-        x_2,
-        geomtype1,
-        geomtype2,
-        cutoff,
-        collision_gjk._discrete_geoms(geomtype1, geomtype2) and geom1.margin == 0.0 and geom2.margin == 0.0,
-      )
     tag = wp.where(result.dim > 0, _TAG_GJK_FEATURE, _TAG_NONE)
     return dist, ncontact, x1, x2, tag, result, -1
-  dist, ncontact, x1, x2, idx = collision_gjk.epa_phase(
+  dist, ncontact, x1, x2, idx, _witness_idx = collision_gjk.epa_phase(
     tolerance,
     epa_iterations,
     result,
