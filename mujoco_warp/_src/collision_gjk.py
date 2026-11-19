@@ -19,6 +19,7 @@ from typing import Tuple
 import numpy as np
 import warp as wp
 
+from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import GeomType
@@ -219,15 +220,25 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
 
     sp.point = geom.rot @ sp.point + geom.pos
   elif geomtype == GeomType.HFIELD:
-    max_dist = float(FLOAT_MIN)
-    # TODO(kbayes): Support edge prisms
-    sp.vertex_index = wp.where(dir[2] < 0.0, -2, -3)
-    for i in range(6):
-      vert = geom.polyvert[i]
-      dist = wp.dot(vert, dir)
-      if dist > max_dist:
-        max_dist = dist
-        sp.point = vert
+    if geom.vertnum == 8:
+      # A globally flat heightfield is a finite cuboid. Ties select an actual vertex,
+      # so its support IDs remain unique, as they are for the triangular prisms.
+      corner = wp.vec3(
+        wp.where(dir[0] > 0.0, geom.size[0], -geom.size[0]),
+        wp.where(dir[1] > 0.0, geom.size[1], -geom.size[1]),
+        wp.where(dir[2] > 0.0, geom.size[2], -geom.size[2]),
+      )
+      sp.point = geom.pos + corner
+      sp.vertex_index = int(dir[0] > 0.0) | (int(dir[1] > 0.0) << 1) | (int(dir[2] > 0.0) << 2)
+    else:
+      max_dist = float(FLOAT_MIN)
+      for i in range(6):
+        vert = geom.polyvert[i]
+        dist = wp.dot(vert, dir)
+        if dist > max_dist:
+          max_dist = dist
+          sp.point = vert
+          sp.vertex_index = i
   elif geomtype == GeomType.TRIANGLE:
     t1 = geom.rot[0, :]
     t2 = geom.rot[1, :]
@@ -346,6 +357,24 @@ def _simplex_feature(
 @wp.func
 def _on_support(geom: Geom, geomtype: int, point: wp.vec3, normal: wp.vec3, tolerance: float) -> bool:
   """Check a candidate witness against the physical shape and its support plane."""
+  if geomtype == GeomType.HFIELD:
+    # This Geom contains the retained affine feature, not a six-vertex prism.
+    for i in range(3):
+      if wp.abs(wp.dot(geom.polyvert[i] - point, normal)) > tolerance:
+        return False
+    a, b, c = geom.polyvert[0], geom.polyvert[1], geom.polyvert[2]
+    _axis0, _axis1, _free0, free1 = _prism_axes(wp.matrix_from_rows(a, b, c))
+    if not free1:
+      # Repeated support vertices describe a segment or point, not a triangle.
+      start, edge = a, b - a
+      if wp.length_sq(c - a) > wp.length_sq(edge):
+        edge = c - a
+      if wp.length_sq(c - b) > wp.length_sq(edge):
+        start, edge = b, c - b
+      t = wp.clamp(safe_div(wp.dot(point - start, edge), wp.length_sq(edge)), 0.0, 1.0)
+      return wp.length(start + t * edge - point) <= tolerance
+    weights = collision_primitive_core.tri_weights(point, a, b, c)
+    return wp.length(weights[0] * a + weights[1] * b + weights[2] * c - point) <= tolerance
   query = geom
   query.margin = 0.0
   expected = support(query, geomtype, normal).point
@@ -430,6 +459,8 @@ def _cap_features(
 @wp.func
 def _support_geometry(geom: Geom, geomtype: int, feature: int, normal: wp.vec3) -> Tuple[wp.vec3, wp.mat33]:
   """Support offset and its derivative with respect to the unit support direction."""
+  if geomtype == GeomType.HFIELD:
+    return wp.vec3(), wp.mat33()  # The retained prism feature is affine about geom.pos.
   rotation, size = geom.rot, geom.size
   if geomtype == GeomType.CYLINDER and wp.abs(feature) == 2:
     return 0.5 * float(feature) * size[1] * rotation[:, 2], wp.mat33()
@@ -468,6 +499,11 @@ def _support_geometry(geom: Geom, geomtype: int, feature: int, normal: wp.vec3) 
 @wp.func
 def _feature_projection(geom: Geom, geomtype: int, feature: int) -> Tuple[wp.mat33, int]:
   """Projection and dimension of the free coordinates of the selected support feature."""
+  if geomtype == GeomType.HFIELD:
+    points = wp.matrix_from_rows(geom.polyvert[0], geom.polyvert[1], geom.polyvert[2])
+    axis0, axis1, free0, free1 = _prism_axes(points)
+    projection = wp.where(free0, wp.outer(axis0, axis0), wp.mat33()) + wp.where(free1, wp.outer(axis1, axis1), wp.mat33())
+    return projection, int(free0) + int(free1)
   rotation = geom.rot
   if geomtype == GeomType.BOX:
     free = wp.vec3(float((feature & 3) == 0), float((feature & 12) == 0), float((feature & 48) == 0))
@@ -504,9 +540,16 @@ def _projection_axes(projection: wp.mat33, dimension: int) -> Tuple[wp.vec3, wp.
 
 @wp.func
 def _feature_axes(
-  projection0: wp.mat33, dimension0: int, projection1: wp.mat33, dimension1: int
+  projection0: wp.mat33, dimension0: int, projection1: wp.mat33, dimension1: int, shared: int
 ) -> Tuple[wp.vec3, wp.vec3, int]:
   """Combine feature directions without squaring the condition number of nearly parallel lines."""
+  if shared > 0:
+    # Keep the recovered parallel stratum fixed during replay and differentiation.
+    if dimension0 >= dimension1:
+      axis0, axis1 = _projection_axes(projection0, dimension0)
+      return axis0, axis1, dimension0
+    axis0, axis1 = _projection_axes(projection1, dimension1)
+    return axis0, axis1, dimension1
   if dimension0 == 0:
     axis0, axis1 = _projection_axes(projection1, dimension1)
     return axis0, axis1, dimension1
@@ -564,7 +607,8 @@ def _normal_step(
 ) -> wp.vec3:
   projection0, dimension0 = _feature_projection(geom0, geomtype0, feature[0])
   projection1, dimension1 = _feature_projection(geom1, geomtype1, feature[1])
-  axis0, axis1, dimension = _feature_axes(projection0, dimension0, projection1, dimension1)
+  shared = feature[2] if geomtype0 == GeomType.HFIELD else 0
+  axis0, axis1, dimension = _feature_axes(projection0, dimension0, projection1, dimension1, shared)
   normal = _normal_in_subspace(reference, axis0, axis1, dimension)
   offset0, curvature0 = _support_geometry(geom0, geomtype0, feature[0], normal)
   offset1, curvature1 = _support_geometry(geom1, geomtype1, feature[1], -normal)
@@ -614,7 +658,8 @@ def _contact_geometry(
   delta = point1 - point0
   projection0, dimension0 = _feature_projection(geom0, geomtype0, feature[0])
   projection1, dimension1 = _feature_projection(geom1, geomtype1, feature[1])
-  axis0, axis1, dimension = _feature_axes(projection0, dimension0, projection1, dimension1)
+  shared = feature[2] if geomtype0 == GeomType.HFIELD else 0
+  axis0, axis1, dimension = _feature_axes(projection0, dimension0, projection1, dimension1, shared)
   if dimension == 2 and dimension0 == 1 and dimension1 == 1:
     # Solve two line coordinates directly. Inverting their summed projectors
     # squares the condition number and loses precision for nearly parallel axes.
@@ -631,6 +676,30 @@ def _contact_geometry(
     point0 += projection0 @ coordinate
     point1 -= projection1 @ coordinate
   return wp.dot(delta, normal), point0, point1, normal
+
+
+@wp.func
+def _prism_axes(points: wp.mat33) -> Tuple[wp.vec3, wp.vec3, bool, bool]:
+  """Orthonormal axes spanned by a triangle's edges, and whether each axis is defined."""
+  edge0, edge1 = points[1] - points[0], points[2] - points[0]
+  if wp.length_sq(edge0) < wp.length_sq(edge1):
+    edge0, edge1 = edge1, edge0
+  axis0 = wp.normalize(edge0)
+  cross = wp.cross(axis0, edge1)
+  axis1 = wp.normalize(wp.cross(cross, axis0))
+  # The rank depends on the angle between edges, not the heightfield's length scale.
+  return axis0, axis1, wp.length_sq(edge0) > 0.0, wp.length_sq(cross) > _NORMAL_EPS2 * wp.length_sq(edge1)
+
+
+@wp.func
+def _prism_feature(points: wp.mat33) -> Geom:
+  """Represent a prism vertex, edge, or face as an affine support feature."""
+  geom = Geom()
+  geom.pos = points[0]
+  geom.polyvert[0] = points[0]
+  geom.polyvert[1] = points[1]
+  geom.polyvert[2] = points[2]
+  return geom
 
 
 @wp.func
@@ -1174,45 +1243,18 @@ def _test_tetra(p0: wp.vec3, p1: wp.vec3, p2: wp.vec3, p3: wp.vec3) -> bool:
 
 @wp.func
 def _tri_affine_coord(v1: wp.vec3, v2: wp.vec3, v3: wp.vec3, p: wp.vec3) -> wp.vec3:
-  # compute minors as in S2D
-  M_14 = v2[1] * v3[2] - v2[2] * v3[1] - v1[1] * v3[2] + v1[2] * v3[1] + v1[1] * v2[2] - v1[2] * v2[1]
-  M_24 = v2[0] * v3[2] - v2[2] * v3[0] - v1[0] * v3[2] + v1[2] * v3[0] + v1[0] * v2[2] - v1[2] * v2[0]
-  M_34 = v2[0] * v3[1] - v2[1] * v3[0] - v1[0] * v3[1] + v1[1] * v3[0] + v1[0] * v2[1] - v1[1] * v2[0]
-
-  # exclude one of the axes with the largest projection
-  # of the simplex using the computed minors
-  M_max = 0.0
-  x = 0
-  y = 0
-
-  mu1 = wp.abs(M_14)
-  mu2 = wp.abs(M_24)
-  mu3 = wp.abs(M_34)
-
-  if mu1 >= mu2 and mu1 >= mu3:
-    M_max = M_14
-    x = 1
-    y = 2
-  elif mu2 >= mu3:
-    M_max = M_24
-    x = 0
-    y = 2
-  else:
-    M_max = M_34
-    x = 0
-    y = 1
-
-  # C31 corresponds to the signed area of 2-simplex: (v, s2, s3)
-  C31 = p[x] * v2[y] + p[y] * v3[x] + v2[x] * v3[y] - p[x] * v3[y] - p[y] * v2[x] - v3[x] * v2[y]
-
-  # C32 corresponds to the signed area of 2-simplex: (v, s1, s3)
-  C32 = p[x] * v3[y] + p[y] * v1[x] + v3[x] * v1[y] - p[x] * v1[y] - p[y] * v3[x] - v1[x] * v3[y]
-
-  # C33 corresponds to the signed area of 2-simplex: (v, s1, s2)
-  C33 = p[x] * v1[y] + p[y] * v2[x] + v1[x] * v2[y] - p[x] * v2[y] - p[y] * v1[x] - v2[x] * v1[y]
-
-  # compute affine coordinates
-  return wp.vec3(C31 / M_max, C32 / M_max, C33 / M_max)
+  # Translate before taking products: absolute-coordinate determinants cancel in float32.
+  edge0, edge1, offset = v2 - v1, v3 - v1, p - v1
+  normal = wp.cross(edge0, edge1)
+  x, y = 0, 1
+  if wp.abs(normal[0]) >= wp.abs(normal[1]) and wp.abs(normal[0]) >= wp.abs(normal[2]):
+    x, y = 1, 2
+  elif wp.abs(normal[1]) >= wp.abs(normal[2]):
+    x, y = 0, 2
+  determinant = edge0[x] * edge1[y] - edge0[y] * edge1[x]
+  b = (offset[x] * edge1[y] - offset[y] * edge1[x]) / determinant
+  c = (edge0[x] * offset[y] - edge0[y] * offset[x]) / determinant
+  return wp.vec3(1.0 - b - c, b, c)
 
 
 @wp.func
@@ -1345,9 +1387,7 @@ def _epa_ray_coord(u1: wp.vec3, u2: wp.vec3, u3: wp.vec3, n: wp.vec3) -> Tuple[w
 
 
 @wp.func
-def _epa_witness(
-  pt: Polytope, geom1: Geom, geom2: Geom, geomtype1: int, geomtype2: int, face_idx: int
-) -> Tuple[wp.vec3, wp.vec3, float, int]:
+def _epa_witness(pt: Polytope, face_idx: int) -> Tuple[wp.vec3, wp.vec3, float, int]:
   witness_idx = face_idx
   face = _get_face_verts(pt.face[face_idx])
   # compute affine coordinates for witness points on plane defined by face
@@ -1390,44 +1430,6 @@ def _epa_witness(
   x2[0] = v1[0] * l1 + v2[0] * l2 + v3[0] * l3
   x2[1] = v1[1] * l1 + v2[1] * l2 + v3[1] * l3
   x2[2] = v1[2] * l1 + v2[2] * l2 + v3[2] * l3
-
-  # correct witness points for hfield geoms
-  i1 = pt.vert_index[2 * face[0]]
-  i2 = pt.vert_index[2 * face[1]]
-  i3 = pt.vert_index[2 * face[2]]
-  if geomtype1 == GeomType.HFIELD and (i1 != i2 or i1 != i3):
-    # TODO(kbayes): Fix case where geom2 is near bottom of height field or "extreme" prism heights
-    n = wp.vec3(0.0, 0.0, 1.0)
-
-    # height field prism vertices
-    a = geom1.polyvert[3]
-    b = geom1.polyvert[4]
-    c = geom1.polyvert[5]
-
-    # TODO(kbayes): Support cases where geom2 is larger than the height field
-    if geomtype2 == GeomType.CAPSULE or geomtype2 == GeomType.SPHERE:
-      radius = geom2.size[0]
-      margin = geom2.margin
-      geom2.margin = 0.0
-      geom2.size = wp.vec3(0.0, geom2.size[1], geom2.size[2])
-      sp = support(geom2, geomtype2, x2)
-      x2 = sp.point - (0.5 * margin + radius) * n
-      geom2.size[0] = radius
-      geom2.margin = margin
-    else:
-      x2 = wp.normalize(x2)
-      sp = support(geom2, geomtype2, x2)
-      x2 = sp.point
-
-    coordinates2 = _tri_affine_coord(a, b, c, x2)
-    if coordinates2[0] > 0.0 and coordinates2[1] > 0.0 and coordinates2[2] > 0.0:
-      x1 = coordinates2[0] * a + coordinates2[1] * b + coordinates2[2] * c
-    else:
-      p = c
-      p = wp.where(coordinates2[1] > 0, b, p)
-      p = wp.where(coordinates2[0] > 0, a, p)
-      x1 = x2 - wp.dot(x2 - p, n) * n
-    return x1, x2, -wp.norm_l2(x1 - x2), witness_idx
 
   # face on geom 1
   v1 = pt.vert[2 * face[0]]
@@ -1792,7 +1794,9 @@ def _epa(
     wi = pt.nvert
     face_pr = pt.face_pr[idx]
     i1, i2 = _epa_support(pt, wi, geom1, geom2, geomtype1, geomtype2, face_pr / lower)
-    w = pt.vert[2 * wi] - pt.vert[2 * wi + 1]
+    point1 = pt.vert[2 * wi]
+    point2 = pt.vert[2 * wi + 1]
+    w = point1 - point2
     geom1.index = i1
     geom2.index = i2
     pt.nvert += 1
@@ -1809,8 +1813,10 @@ def _epa(
     # check if vertex wi is a repeated support point
     if is_discrete:
       found_repeated = bool(False)
+      index1 = pt.vert_index[2 * wi]
+      index2 = pt.vert_index[2 * wi + 1]
       for i in range(pt.nvert - 1):
-        if pt.vert_index[2 * i] == pt.vert_index[2 * wi] and pt.vert_index[2 * i + 1] == pt.vert_index[2 * wi + 1]:
+        if pt.vert_index[2 * i] == index1 and pt.vert_index[2 * i + 1] == index2:
           found_repeated = True
           break
       if found_repeated:
@@ -1880,7 +1886,7 @@ def _epa(
 
   # return from valid face
   if idx > -1:
-    x1, x2, dist, witness_idx = _epa_witness(pt, geom1, geom2, geomtype1, geomtype2, idx)
+    x1, x2, dist, witness_idx = _epa_witness(pt, idx)
     return dist, x1, x2, idx, witness_idx
   return 0.0, wp.vec3(), wp.vec3(), -1, -1
 
@@ -2948,41 +2954,10 @@ def multicontact(
 
 
 @wp.func
-def _inflate(
-  result: GJKResult, geom1: Geom, geom2: Geom, geomtype1: int, geomtype2: int, margin1: float, margin2: float
-) -> Tuple[float, wp.vec3, wp.vec3]:
+def _inflate(result: GJKResult, margin1: float, margin2: float) -> Tuple[float, wp.vec3, wp.vec3]:
   dist = result.dist
   x1 = result.x1
   x2 = result.x2
-
-  if geomtype1 == GeomType.HFIELD:
-    v = result.simplex_index1[0]
-    is_side = bool(False)
-    for i in range(result.dim):
-      if result.simplex_index1[i] != v:
-        is_side = True
-        break
-
-    if is_side:
-      n = wp.vec3(0.0, 0.0, 1.0)
-      sp = support(geom2, geomtype2, x2)
-      x2 = sp.point - margin2 * n
-
-      # height field prism vertices
-      a = geom1.polyvert[3]
-      b = geom1.polyvert[4]
-      c = geom1.polyvert[5]
-
-      coordinates = _tri_affine_coord(a, b, c, x2)
-      if coordinates[0] > 0.0 and coordinates[1] > 0.0 and coordinates[2] > 0.0:
-        x1 = coordinates[0] * a + coordinates[1] * b + coordinates[2] * c
-      else:
-        p = c
-        p = wp.where(coordinates[1] > 0.0, b, p)
-        p = wp.where(coordinates[0] > 0.0, a, p)
-        x1 = x2 - wp.dot(x2 - p, n) * n
-      dist = -wp.norm_l2(x1 - x2)
-      return dist, x1, x2
 
   n = wp.normalize(x2 - x1)
   if margin1 > 0.0:
@@ -3084,7 +3059,7 @@ def gjk_phase(
         geom2.margin = orig_margin2
         geom2.size = orig_size2
         return False, result.dist, 1, result.x1, result.x2, result, geom1, geom2
-      dist, x1, x2 = _inflate(result, geom1, geom2, geomtype1, geomtype2, full_margin1, full_margin2)
+      dist, x1, x2 = _inflate(result, full_margin1, full_margin2)
       geom1.margin = orig_margin1
       geom1.size = orig_size1
       geom2.margin = orig_margin2
