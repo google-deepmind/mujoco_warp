@@ -709,14 +709,24 @@ def box_box_witness(
   box2_size: wp.vec3,
   margin: float,
 ) -> Tuple[int, vec8, mat83, wp.vec3, vec8i, wp.vec3i]:
-  """Returns box contacts and discrete features in forward contact order.
+  """Core contact geometry and witness calculation for box-box collision.
 
-  The first four outputs match box_box. The last two record each contact's clipping
-  boundaries and the selected faces or edges. For a face, feature stores the axis code
-  (0-5), reference sign, and signed incident face (2 * axis + positive_sign). Candidate
-  bits 0-3 identify incident edges; bits 4-7 identify reference boundaries (+x,-x,+y,-y).
-  For an edge pair, feature stores 6 + 3 * edge1 + edge2 and two corner sign masks;
-  candidate stores the separating-axis orientation (+1 or -1).
+  Args:
+    box1_pos: Center position of the first box.
+    box1_rot: Rotation matrix of the first box.
+    box1_size: Half-extents of the first box along each axis.
+    box2_pos: Center position of the second box.
+    box2_rot: Rotation matrix of the second box.
+    box2_size: Half-extents of the second box along each axis.
+    margin: Collision tolerance (margin + gap).
+
+  Returns:
+    - Number of contacts.
+    - Vector of contact distances (MJ_MAXVAL for unpopulated contacts).
+    - Matrix of contact positions (one per row).
+    - Contact normal vector, pointing from box1 to box2.
+    - Vector of per-contact clipping masks or edge orientations.
+    - Vector encoding the selected faces or edges.
   """
   contact_dist = vec8(MJ_MAXVAL)
   contact_pos = mat83()
@@ -938,6 +948,7 @@ def box_box_witness(
               corner1 |= 1 << k
             if cc[k] > 0.0:
               corner2 |= 1 << k
+          # Edge feature: separating-axis code and corner sign masks.
           feature = wp.vec3i(code, corner1, corner2)
 
     # signed distance along the axis
@@ -980,6 +991,7 @@ def box_box_witness(
       binc = k
   tinc = wp.where(sgn * rinc[a, binc] > 0.0, -1.0, 1.0)  # sign making the incident normal oppose
 
+  # Face feature: axis code, reference sign, and incident face (2 * axis + positive_sign).
   feature = wp.vec3i(code, int(sgn), 2 * binc + wp.where(tinc > 0.0, 1, 0))
 
   # corners of the incident face in reference frame, cyclic winding; the in-plane
@@ -1129,11 +1141,7 @@ def capsule_box_witness(
   box_rot: wp.mat33,
   box_size: wp.vec3,
 ) -> Tuple[wp.vec2, wp.vec3i]:
-  """Returns the capsule segment coordinate, second-contact offset, and closest feature.
-
-  The feature stores MuJoCo's cltype, clface or clcorner, and cledge. Negative cltype
-  selects a capsule endpoint against a box face; otherwise cltype encodes the closest
-  points' clamping states on the box edge and capsule segment.
+  """Core witness calculation for capsule-box collision.
 
   Args:
     capsule_pos: Center position of the capsule.
@@ -1144,8 +1152,8 @@ def capsule_box_witness(
     box_size: Half-extents of the box along each axis.
 
   Returns:
-    - Primary segment coordinate and second-contact offset (-4 if absent).
-    - Encoded closest-feature type, corner (or face axis), and edge.
+    - Primary segment coordinate and second-contact offset (-4 if absent), in half-length units.
+    - Collision type, box corner or face axis, and box edge axis.
   """
   # Based on the mjc implementation
   boxmatT = wp.transpose(box_rot)
@@ -1158,6 +1166,7 @@ def capsule_box_witness(
   bestsegmentpos = wp.float32(-12)
 
   # cltype: encoded collision configuration
+  # Negative types select the capsule endpoints (-3/-1); -4 marks no witness.
   # cltype / 3 == 0 : lower corner is closest to the capsule
   #            == 2 : upper corner is closest to the capsule
   #            == 1 : middle of the edge is closest to the capsule
