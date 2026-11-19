@@ -19,6 +19,7 @@ from typing import Tuple
 import warp as wp
 
 from mujoco_warp._src import collision_gjk
+from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_gjk import MINVAL
 from mujoco_warp._src.collision_gjk import _linear_combine
 from mujoco_warp._src.collision_gjk import _project_origin_plane
@@ -34,6 +35,9 @@ _TAG_NONE = wp.constant(0)
 _TAG_GJK_FEATURE = wp.constant(1)
 _TAG_EPA = wp.constant(3)
 
+# Added to the cylinder cap index when an axial contact normal leaves its rim azimuth undetermined.
+_CYLINDER_AXIAL_CAP = wp.constant(2)
+
 
 @wp.func
 def _mat43_rows(a: wp.vec3, b: wp.vec3, c: wp.vec3) -> mat43:
@@ -47,8 +51,8 @@ def _ccd_probe(
   cutoff: float,
   gjk_iterations: int,
   epa_iterations: int,
-  geom1: collision_gjk.Geom,
-  geom2: collision_gjk.Geom,
+  geom1: Geom,
+  geom2: Geom,
   geomtype1: int,
   geomtype2: int,
   x_1: wp.vec3,
@@ -69,8 +73,8 @@ def _ccd_probe(
   )
   if not needs_epa:
     tag = wp.where(result.dim > 0, _TAG_GJK_FEATURE, _TAG_NONE)
-    return dist, ncontact, x1, x2, tag, result, -1
-  dist, ncontact, x1, x2, idx, _witness_idx = collision_gjk.epa_phase(
+    return dist, ncontact, x1, x2, tag, result, -1, -1
+  dist, ncontact, x1, x2, idx, witness_idx = collision_gjk.epa_phase(
     tolerance,
     epa_iterations,
     result,
@@ -89,7 +93,7 @@ def _ccd_probe(
     overflow_out,
   )
   tag = wp.where(idx >= 0, _TAG_EPA, _TAG_NONE)
-  return dist, ncontact, x1, x2, tag, result, idx
+  return dist, ncontact, x1, x2, tag, result, idx, witness_idx
 
 
 @wp.func
@@ -157,6 +161,11 @@ def _recover_direction(
       scaled = _ellipsoid_normal(local, size, margin)
     else:
       xy = wp.sqrt(local[0] * local[0] + local[1] * local[1])
+      if vertex >= _CYLINDER_AXIAL_CAP:
+        # Uninflated forward supports lie either at the cap center or on its rim.
+        if xy <= 0.5 * size[0]:
+          return True, wp.vec3()
+        return True, mat @ wp.vec3(local[0] / xy, local[1] / xy, 0.0)
       if margin != 0.0:
         radial = float(0.0)
         if xy > MINVAL:
@@ -174,6 +183,13 @@ def _recover_direction(
     length = wp.norm_l2(scaled)
     if length < 1.0e-12:
       return False, direction
+    if geomtype == GeomType.CYLINDER:
+      if margin != 0.0:
+        # Preserve inflation coefficients; renormalizing them changes the retained point.
+        return True, mat @ scaled
+      # Invert the transpose used by support replay. Float32 relative rotations can lose
+      # orthogonality by more than the radial component of a nearly axial direction.
+      return True, wp.transpose(wp.inverse(mat)) @ (scaled / length)
     return True, mat @ (scaled / length)
 
   if vertex < 0:
@@ -235,6 +251,10 @@ def _support_frozen(
       scl = size[0] / dxy
       res_c = wp.vec3(local_c[0] * scl, local_c[1] * scl, 0.0)
     cap = wp.where(local_c[2] >= 0.0, size[1], -size[1])
+    if vertex >= _CYLINDER_AXIAL_CAP:
+      # The sampled cap points have individual azimuths and share one inflation normal.
+      vertex -= _CYLINDER_AXIAL_CAP
+      direction = wp.where(vertex == 0, 1.0, -1.0) * mat[:, 2]
     if vertex >= 0:
       cap = wp.where(vertex == 0, size[1], -size[1])
     res_c = wp.vec3(res_c[0], res_c[1], cap)
@@ -371,6 +391,26 @@ def _replay_gjk(
 
 
 @wp.func
+def _epa_support_points(
+  # Model:
+  mesh_vert: wp.array[wp.vec3],
+  # In:
+  geomtype: int,
+  features: wp.vec4i,
+  directions: wp.mat33,
+  pos: wp.vec3,
+  mat: wp.mat33,
+  size: wp.vec3,
+  margin: float,
+  vertadr: int,
+) -> wp.mat33:
+  points = wp.mat33()
+  for k in range(3):
+    points[k] = _support_frozen(mesh_vert, geomtype, features[k], directions[k], pos, mat, size, margin, vertadr)
+  return points
+
+
+@wp.func
 def _replay_epa(
   # Model:
   mesh_vert: wp.array[wp.vec3],
@@ -385,22 +425,33 @@ def _replay_epa(
   size: wp.vec3,
   margin: float,
   vertadr: int,
+  use_ray: bool,
+  closest_prism: wp.mat33,
+  closest_direction: wp.mat33,
+  closest_feature: wp.vec4i,
 ) -> Tuple[int, float, wp.vec3, wp.vec3]:
-  """Replay one EPA face in the first shape's frame, with its vertices fixed."""
+  """Replay the closest EPA plane and interpolate the witnesses on their recorded face."""
   zero = wp.vec3(0.0, 0.0, 0.0)
-  geom_a = _support_frozen(mesh_vert, geomtype, features[0], directions[0], pos, mat, size, margin, vertadr)
-  geom_b = _support_frozen(mesh_vert, geomtype, features[1], directions[1], pos, mat, size, margin, vertadr)
-  geom_c = _support_frozen(mesh_vert, geomtype, features[2], directions[2], pos, mat, size, margin, vertadr)
-  delta_a = points1[0] - geom_a
-  delta_b = points1[1] - geom_b
-  delta_c = points1[2] - geom_c
-  projection, degenerate = _project_origin_plane(delta_c, delta_b, delta_a)
+  points2 = _epa_support_points(mesh_vert, geomtype, features, directions, pos, mat, size, margin, vertadr)
+  delta = points1 - points2
+  plane = delta
+  if use_ray:
+    plane = closest_prism - _epa_support_points(
+      mesh_vert, geomtype, closest_feature, closest_direction, pos, mat, size, margin, vertadr
+    )
+  projection, degenerate = _project_origin_plane(plane[2], plane[1], plane[0])
   if degenerate:
     return 0, 0.0, zero, zero
   if wp.dot(projection, reference) < 0.0:
     projection = -projection
   dist = -wp.sqrt(wp.dot(projection, projection))
-  weights = _tri_affine_coord(delta_a, delta_b, delta_c, projection)
+  weights = wp.vec3()
+  if use_ray:
+    weights, hit = collision_gjk._epa_ray_coord(delta[0], delta[1], delta[2], projection)
+    if not hit:
+      return 0, 0.0, zero, zero
+  else:
+    weights = _tri_affine_coord(delta[0], delta[1], delta[2], projection)
   x1 = weights[0] * points1[0] + weights[1] * points1[1] + weights[2] * points1[2]
-  x2 = weights[0] * geom_a + weights[1] * geom_b + weights[2] * geom_c
+  x2 = weights[0] * points2[0] + weights[1] * points2[1] + weights[2] * points2[2]
   return 1, dist, x1, x2

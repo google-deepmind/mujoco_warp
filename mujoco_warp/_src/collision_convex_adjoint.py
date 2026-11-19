@@ -18,14 +18,27 @@ import warp as wp
 
 from mujoco_warp._src import collision_gjk
 from mujoco_warp._src import collision_gjk_adjoint
+from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
+from mujoco_warp._src.collision_convex import _HFIELD_CLIP
+from mujoco_warp._src.collision_convex import _HFIELD_EDGE
+from mujoco_warp._src.collision_convex import _HFIELD_FACE
+from mujoco_warp._src.collision_convex import _hfield_capsule_feature
+from mujoco_warp._src.collision_convex import _hfield_clipped_capsule
+from mujoco_warp._src.collision_convex import _hfield_edge_vertices
+from mujoco_warp._src.collision_convex import _hfield_face_normal
 from mujoco_warp._src.collision_convex import _hfield_filter
+from mujoco_warp._src.collision_convex import _hfield_flat_contact
+from mujoco_warp._src.collision_convex import _hfield_next_prism
+from mujoco_warp._src.collision_convex import _hfield_plane
+from mujoco_warp._src.collision_convex import _hfield_prism_contacts
+from mujoco_warp._src.collision_convex import _hfield_shared_tangents
+from mujoco_warp._src.collision_convex import _hfield_subgrid
+from mujoco_warp._src.collision_convex import _HfieldContacts
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.collision_gjk import _get_face_verts
-from mujoco_warp._src.collision_gjk import _tri_affine_coord
-from mujoco_warp._src.collision_gjk import support
 from mujoco_warp._src.math import make_frame
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
@@ -54,14 +67,18 @@ _JUNK_DIST = 0.5 * MJ_MAXVAL
 _CASE_DEAD = wp.constant(0)
 _CASE_FROZEN = wp.constant(1)
 _CASE_GJK_FEATURE = wp.constant(2)
-_CASE_GJK_SIDE = wp.constant(3)
+_CASE_PLANE = wp.constant(3)
 _CASE_EPA = wp.constant(4)
-_CASE_EPA_HFIELD = wp.constant(5)
+_CASE_FACE = wp.constant(5)
+_CASE_SUPPORT = wp.constant(6)
+_CASE_CAPSULE = wp.constant(7)
 _CASE_TAG_MASK = wp.constant(7)
 _CASE_DIM_MASK = wp.constant(3)
 _CASE_DIM_SHIFT = wp.constant(3)
 _CASE_SIGN_SHIFT = wp.constant(5)
 _CASE_NEG_BIT = wp.constant(1 << 11)
+_CASE_EPA_RAY_BIT = wp.constant(1 << 12)
+_CASE_SURFACE_FACE_BIT = wp.constant(1 << 13)
 
 
 def _smooth_convex_pair(geomtype0: int, geomtype1: int) -> bool:
@@ -360,6 +377,9 @@ def create_collision_convex_backward_context(
     feature=wp.zeros(nhfield, dtype=wp.vec4i),
     direction=wp.zeros(nhfield, dtype=wp.mat33),
     reference=wp.zeros(nhfield, dtype=wp.vec3),
+    closest_prism=wp.empty(nhfield, dtype=wp.mat33),
+    closest_direction=wp.empty(nhfield, dtype=wp.mat33),
+    closest_feature=wp.empty(nhfield, dtype=wp.vec4i),
     epa_vert=wp.empty(shape=(nprobe, 10 + 2 * epa_iterations), dtype=wp.vec3),
     epa_vert_index=wp.empty(shape=(nprobe, 10 + 2 * epa_iterations), dtype=int),
     epa_face=wp.empty(shape=(nprobe, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int),
@@ -371,6 +391,54 @@ def create_collision_convex_backward_context(
     gjk_iterations=gjk_iterations,
     epa_iterations=epa_iterations,
   )
+
+
+@wp.func
+def _hfield_simplex(
+  # In:
+  geom2: Geom,
+  geomtype2: int,
+  reference: wp.vec3,
+  result: collision_gjk.GJKResult,
+  is_gjk: bool,
+  face_vertices: wp.vec3i,
+  epa_vert: wp.array[wp.vec3],
+  epa_vert_index: wp.array[int],
+) -> tuple[bool, wp.mat33, wp.mat33, wp.vec4i]:
+  """Recover prism points, support directions, and support IDs of a GJK simplex or EPA face."""
+  prism = wp.mat33()
+  directions = wp.mat33()
+  features = wp.vec4i(-1, -1, -1, -1)
+  axial_cap = bool(False)
+  if geomtype2 == GeomType.CYLINDER and geom2.margin == 0.0:
+    local_ref = wp.transpose(geom2.rot) @ wp.normalize(reference)
+    axial_cap = local_ref[2] != 0.0 and wp.length_sq(wp.vec2(local_ref[0], local_ref[1])) <= collision_gjk._NORMAL_EPS2
+  for k in range(3):
+    if is_gjk:
+      vertex = wp.min(k, result.dim - 1)
+      point1 = result.simplex1[vertex]
+      point2 = result.simplex2[vertex]
+      feature = result.simplex_index2[vertex]
+    else:
+      vertex = face_vertices[k]
+      point1 = epa_vert[2 * vertex]
+      point2 = epa_vert[2 * vertex + 1]
+      feature = epa_vert_index[2 * vertex + 1]
+    if geomtype2 == GeomType.CAPSULE:
+      axis = wp.vec3(geom2.rot[0, 2], geom2.rot[1, 2], geom2.rot[2, 2])
+      height = wp.dot(point2 - geom2.pos, axis)
+      feature = wp.where(height > 0.0, 0, wp.where(height < 0.0, 1, 2))
+    elif axial_cap:
+      feature += collision_gjk_adjoint._CYLINDER_AXIAL_CAP
+    ok, direction = collision_gjk_adjoint._recover_direction(
+      geom2.vert, geomtype2, point2, feature, geom2.pos, geom2.rot, geom2.size, geom2.margin, geom2.vertadr, reference
+    )
+    if not ok:
+      return False, prism, directions, features
+    prism[k] = point1
+    directions[k] = direction
+    features[k] = feature
+  return True, prism, directions, features
 
 
 # Isolate iterative collision code from replay adjoint code generation.
@@ -414,6 +482,7 @@ def _hfield_witness(
   contact_includemargin_in: wp.array[float],
   contact_geom_in: wp.array[wp.vec2i],
   contact_worldid_in: wp.array[int],
+  contact_geomcollisionid_in: wp.array[int],
   nacon_in: wp.array[int],
   # In:
   epa_vert_in: wp.array2d[wp.vec3],
@@ -434,6 +503,9 @@ def _hfield_witness(
   feature_out: wp.array[wp.vec4i],
   direction_out: wp.array[wp.mat33],
   reference_out: wp.array[wp.vec3],
+  closest_prism_out: wp.array[wp.mat33],
+  closest_direction_out: wp.array[wp.mat33],
+  closest_feature_out: wp.array[wp.vec4i],
 ):
   cid = wp.tid()
   if cid >= nacon_in[0]:
@@ -490,7 +562,6 @@ def _hfield_witness(
 
   # Bound the prism search for this retained contact.
   no_hf_collision, xmin, xmax, ymin, ymax, zmin, zmax = _hfield_filter(
-    geom_type,
     geom_dataid,
     geom_size,
     geom_rbound,
@@ -502,6 +573,7 @@ def _hfield_witness(
     hfield_size,
     geom_xpos_in,
     geom_xquat_in,
+    geomtype2,
     worldid,
     g1,
     g2,
@@ -509,11 +581,6 @@ def _hfield_witness(
   )
   if no_hf_collision:
     return
-
-  # Each contact uses its own scratch row for feature recovery.
-  rowid = wp.atomic_add(probe_count_in, 0, 1)  # kernel_analyzer: ignore[atomic]
-  if rowid >= epa_vert_in.shape[0]:
-    return  # Keep the frozen-witness replay when scratch is exhausted.
 
   geom1, geom2 = geom_collision_pair(
     geom_type,
@@ -550,26 +617,36 @@ def _hfield_witness(
   ncol = hfield_ncol[hfield_id]
   size = hfield_size[hfield_id]
 
-  x_scale = 0.5 * float(ncol - 1) / size[0]
-  y_scale = 0.5 * float(nrow - 1) / size[1]
-  cmin = wp.max(0, int(wp.floor((xmin + size[0]) * x_scale)))
-  cmax = wp.min(ncol - 1, int(wp.ceil((xmax + size[0]) * x_scale)))
-  rmin = wp.max(0, int(wp.floor((ymin + size[1]) * y_scale)))
-  rmax = wp.min(nrow - 1, int(wp.ceil((ymax + size[1]) * y_scale)))
+  planar, plane_face = _hfield_plane(
+    hfield_data,
+    hfield_adr[hfield_id],
+    nrow,
+    ncol,
+    size,
+    wp.vec3(xmin, ymin, zmin),
+    wp.vec3(xmax, ymax, zmax),
+    geom2,
+    geomtype2,
+    margin + gap,
+  )
+  if planar:
+    top_out[cid] = plane_face
+    feature_out[cid] = wp.vec4i(contact_geomcollisionid_in[cid], 0, 0, 0)
+    case_out[cid] = _CASE_PLANE
+    return
 
+  cmin, cmax, rmin, rmax = _hfield_subgrid(nrow, ncol, size, xmin, xmax, ymin, ymax)
   dx = (2.0 * size[0]) / float(ncol - 1)
   dy = (2.0 * size[1]) / float(nrow - 1)
-  dr = wp.vec2i(1, 0)
-
-  hfield_prism = mat63()
-  hfield_prism[0, 2] = -size[3]
-  hfield_prism[1, 2] = -size[3]
-  hfield_prism[2, 2] = -size[3]
-
   adr = hfield_adr[hfield_id]
   geom2.margin = 2.0 * margin
 
   geom2_axis = wp.vec3(geom2.rot[0, 2], geom2.rot[1, 2], geom2.rot[2, 2])
+
+  # Each contact uses its own scratch row for feature recovery.
+  rowid = wp.atomic_add(probe_count_in, 0, 1)  # kernel_analyzer: ignore[atomic]
+  if rowid >= epa_vert_in.shape[0]:
+    return  # Keep the frozen-witness replay when scratch is exhausted.
 
   epa_vert = epa_vert_in[rowid]
   epa_vert_index = epa_vert_index_in[rowid]
@@ -578,67 +655,56 @@ def _hfield_witness(
   epa_norm2 = epa_norm2_in[rowid]
   epa_horizon = epa_horizon_in[rowid]
 
+  radius = geom_rbound[worldid % geom_rbound.shape[0], g2]
+  radius2 = radius * radius
   best_error = float(MJ_MAXVAL)
+  winner = _HfieldContacts()
+  winning_slot = int(-1)
   winning_prism = mat63()
-  winning_center = wp.vec3()
+  clipped_error = float(MJ_MAXVAL)
+  clipped_slot = int(-1)
+  clipped_surface = wp.mat33()
   count = int(0)
+  clipped_count = int(0)
+  hfield_prism = mat63()
+  prism_grid = wp.vec3i()
 
-  # Match among the candidates forward retained before contact reduction.
+  # Match forward's candidates, including make_frame's world-normal normalization.
   for r in range(rmin, rmax):
-    if count >= MJ_MAXCONPAIR:
+    if count >= MJ_MAXCONPAIR or best_error == 0.0:
       break
-    for init_i in range(2):
-      x = dx * float(cmin) - size[0]
-      y = dy * float(r + dr[init_i]) - size[1]
-      z = hfield_data[adr + (r + dr[init_i]) * ncol + cmin] * size[2]
-      hfield_prism[0] = hfield_prism[1]
-      hfield_prism[1] = hfield_prism[2]
-      hfield_prism[3] = hfield_prism[4]
-      hfield_prism[4] = hfield_prism[5]
-      hfield_prism[2, 0] = x
-      hfield_prism[5, 0] = x
-      hfield_prism[2, 1] = y
-      hfield_prism[5, 1] = y
-      hfield_prism[5, 2] = z
+    for i in range(2):
+      hfield_prism, prism_grid = _hfield_next_prism(
+        hfield_data, adr, ncol, size, dx, dy, hfield_prism, prism_grid, r + 1 - i, cmin
+      )
 
     for c in range(cmin + 1, cmax + 1):
-      if count >= MJ_MAXCONPAIR:
+      if count >= MJ_MAXCONPAIR or best_error == 0.0:
         break
       for i in range(2):
-        if count >= MJ_MAXCONPAIR:
+        if count >= MJ_MAXCONPAIR or best_error == 0.0:
           break
-        x = dx * float(c) - size[0]
-        y = dy * float(r + dr[i]) - size[1]
-        z = hfield_data[adr + (r + dr[i]) * ncol + c] * size[2]
-        hfield_prism[0] = hfield_prism[1]
-        hfield_prism[1] = hfield_prism[2]
-        hfield_prism[3] = hfield_prism[4]
-        hfield_prism[4] = hfield_prism[5]
-        hfield_prism[2, 0] = x
-        hfield_prism[5, 0] = x
-        hfield_prism[2, 1] = y
-        hfield_prism[5, 1] = y
-        hfield_prism[5, 2] = z
-
-        if hfield_prism[3, 2] < zmin and hfield_prism[4, 2] < zmin and hfield_prism[5, 2] < zmin:
-          continue
-
-        geom1.polyvert = hfield_prism
-        center = (
-          hfield_prism[0] + hfield_prism[1] + hfield_prism[2] + hfield_prism[3] + hfield_prism[4] + hfield_prism[5]
-        ) * wp.static(1.0 / 6.0)
-
-        dist, ncontact, w1, w2, _multiccd_idx = collision_gjk.ccd(
-          tolerance,
-          gap,
-          gjk_iterations,
-          epa_iterations,
+        hfield_prism, prism_grid = _hfield_next_prism(
+          hfield_data, adr, ncol, size, dx, dy, hfield_prism, prism_grid, r + 1 - i, c
+        )
+        contacts = _hfield_prism_contacts(
+          hfield_data,
+          adr,
+          nrow,
+          ncol,
+          size,
           geom1,
           geom2,
-          GeomType.HFIELD.value,
           geomtype2,
-          center,
-          geom2.pos,
+          hfield_prism,
+          prism_grid,
+          zmin,
+          margin,
+          gap,
+          tolerance,
+          gjk_iterations,
+          epa_iterations,
+          count == 0,
           epa_vert,
           epa_vert_index,
           epa_face,
@@ -649,25 +715,88 @@ def _hfield_witness(
           worldid,
           overflow_out,
         )
-        dist += margin
-        if ncontact == 0 or dist >= margin + gap:
-          continue
-        count += 1
-        frame_local = make_frame(w1 - w2 if dist <= margin else w2 - w1)
-        normal_local = wp.vec3(frame_local[0, 0], frame_local[0, 1], frame_local[0, 2])
-        pos_local = 0.5 * (w1 + w2 + margin * normal_local)
-        pos = geom1_mat @ pos_local + geom1_pos
-        error = wp.length_sq(pos - contact_pos) + (dist - contact_dist) * (dist - contact_dist)
-        if error < best_error:
-          best_error = error
-          winning_prism = hfield_prism
-          winning_center = center
+        for slot in range(8):
+          if (contacts.mask & (1 << slot)) == 0:
+            continue
+          pos = geom1_mat @ contacts.pos[slot] + geom1_pos
+          distance_error = contacts.dist[slot] - contact_dist
+          error = wp.length_sq(pos - contact_pos) + distance_error * distance_error
+          error += radius2 * wp.length_sq(wp.normalize(geom1_mat @ contacts.normal[slot]) - normal)
+          if contacts.source == _HFIELD_CLIP:
+            if clipped_count >= MJ_MAXCONPAIR:
+              break
+            clipped_count += 1
+            if error < clipped_error:
+              clipped_error = error
+              clipped_slot = slot
+              clipped_surface = contacts.surface
+          else:
+            if count >= MJ_MAXCONPAIR or best_error == 0.0:
+              break
+            count += 1
+            if error < best_error:
+              best_error = error
+              winner = contacts
+              winning_slot = slot
+              winning_prism = hfield_prism
 
   if best_error == MJ_MAXVAL:
+    flat, flat_geom, _flat_dist, _flat_pos, _flat_normal, flat_face = _hfield_flat_contact(
+      hfield_data,
+      adr,
+      nrow,
+      ncol,
+      size,
+      cmin,
+      cmax,
+      rmin,
+      rmax,
+      geom2,
+      geomtype2,
+      margin,
+      gap,
+      tolerance,
+      gjk_iterations,
+      epa_iterations,
+      epa_vert,
+      epa_vert_index,
+      epa_face,
+      epa_pr,
+      epa_norm2,
+      epa_horizon,
+      False,
+      worldid,
+      overflow_out,
+    )
+    if not flat:
+      if clipped_slot < 0:
+        return
+      top_out[cid] = clipped_surface
+      # Slots 0..7 belong to the primitive plane manifold.
+      feature_out[cid] = wp.vec4i(8 + clipped_slot, 0, 0, 0)
+      case_out[cid] = _CASE_FACE
+      return
+    geom1 = flat_geom
+    winner.center = flat_geom.pos
+    winner.surface = flat_face
+  elif winner.source == _HFIELD_FACE:
+    top_out[cid] = winner.surface
+    feature_out[cid] = wp.vec4i(winning_slot, 0, 0, 0)
+    case_out[cid] = _CASE_FACE
     return
-
-  geom1.polyvert = winning_prism
-  _probe_dist, ncontact, _probe_point1, _probe_point2, tag, result, face_index = collision_gjk_adjoint._ccd_probe(
+  elif winner.source == _HFIELD_EDGE or winner.sign != 0:
+    if winner.source == _HFIELD_EDGE:
+      vertices = _hfield_edge_vertices(3 + winning_slot // 2)
+      winner.capsule = wp.matrix_from_rows(winning_prism[vertices[0]], winning_prism[vertices[1]], wp.vec3())
+      winner.sign = 1 - 2 * (winning_slot % 2)
+    prism_out[cid] = winner.capsule
+    feature_out[cid] = wp.vec4i(winner.sign, 0, 0, 0)
+    top_out[cid] = wp.mat33()
+    case_out[cid] = _CASE_CAPSULE
+    return
+  else:
+    geom1.polyvert = winning_prism
+  _probe_dist, ncontact, _probe_point1, _probe_point2, tag, result, closest_idx, witness_idx = collision_gjk_adjoint._ccd_probe(
     tolerance,
     gap,
     gjk_iterations,
@@ -676,7 +805,7 @@ def _hfield_witness(
     geom2,
     GeomType.HFIELD.value,
     geomtype2,
-    winning_center,
+    winner.center,
     geom2.pos,
     epa_vert,
     epa_vert_index,
@@ -690,22 +819,13 @@ def _hfield_witness(
   if ncontact == 0:
     return
 
-  prism_top = wp.matrix_from_rows(winning_prism[3], winning_prism[4], winning_prism[5])
+  top_out[cid] = winner.surface
+  surface_case = wp.where(wp.length_sq(winner.surface[1] - winner.surface[0]) > 0.0, int(_CASE_SURFACE_FACE_BIT), 0)
 
   if geomtype2 == GeomType.SPHERE or geomtype2 == GeomType.CAPSULE:
     if tag == collision_gjk_adjoint._TAG_GJK_FEATURE:
       dim = result.dim
       if dim < 1 or dim > 3:
-        return
-      # Forward's heightfield inflation corrects witnesses spanning prism features.
-      is_side = bool(False)
-      for i in range(dim):
-        if result.simplex_index1[i] != result.simplex_index1[0]:
-          is_side = True
-      if is_side:
-        top_out[cid] = prism_top
-        reference_out[cid] = result.x2
-        case_out[cid] = _CASE_GJK_SIDE
         return
       signs = int(0)
       points = wp.mat33()
@@ -716,128 +836,249 @@ def _hfield_witness(
           code = wp.where(height > 0.0, 1, wp.where(height < 0.0, 2, 0))
           signs |= code << (2 * i)
       prism_out[cid] = points
-      top_out[cid] = prism_top
-      case_out[cid] = int(_CASE_GJK_FEATURE) | (dim << _CASE_DIM_SHIFT) | (signs << _CASE_SIGN_SHIFT)
+      case_out[cid] = surface_case | int(_CASE_GJK_FEATURE) | (dim << _CASE_DIM_SHIFT) | (signs << _CASE_SIGN_SHIFT)
       return
 
   is_gjk = tag == collision_gjk_adjoint._TAG_GJK_FEATURE
   face_vertices = wp.vec3i()
   reference = wp.vec3()
-  mixed = bool(False)
   if is_gjk:
     if result.dim < 1 or result.dim > 3:
       return
     reference = result.x2 - result.x1
-  elif tag == collision_gjk_adjoint._TAG_EPA and face_index >= 0:
-    face_vertices = _get_face_verts(epa_face[face_index])
-    marker0 = epa_vert_index[2 * face_vertices[0]]
-    marker1 = epa_vert_index[2 * face_vertices[1]]
-    marker2 = epa_vert_index[2 * face_vertices[2]]
-    mixed = marker0 != marker1 or marker0 != marker2
-    reference = epa_pr[face_index]
+  elif tag == collision_gjk_adjoint._TAG_EPA and witness_idx >= 0:
+    face_vertices = _get_face_verts(epa_face[witness_idx])
+    reference = epa_pr[closest_idx]
   else:
     return
 
-  prism = wp.mat33()
-  directions = wp.mat33()
-  features = wp.vec4i(-1, -1, -1, -1)
-  for k in range(3):
-    point1 = wp.vec3()
-    point2 = wp.vec3()
-    feature = int(-1)
-    if is_gjk:
-      vertex = wp.min(k, result.dim - 1)
-      point1 = result.simplex1[vertex]
-      point2 = result.simplex2[vertex]
-      feature = result.simplex_index2[vertex]
-    else:
-      vertex = face_vertices[k]
-      point1 = epa_vert[2 * vertex]
-      point2 = epa_vert[2 * vertex + 1]
-      feature = epa_vert_index[2 * vertex + 1]
-    if geomtype2 == GeomType.CAPSULE:
-      height = wp.dot(point2 - geom2.pos, geom2_axis)
-      feature = wp.where(height > 0.0, 0, wp.where(height < 0.0, 1, 2))
-    # The direction recovery only uses the reference's sign-independent components.
-    ok, support_direction = collision_gjk_adjoint._recover_direction(
-      mesh_vert, geomtype2, point2, feature, geom2.pos, geom2.rot, geom2.size, geom2.margin, geom2.vertadr, reference
+  ok, prism, directions, features = _hfield_simplex(
+    geom2, geomtype2, reference, result, is_gjk, face_vertices, epa_vert, epa_vert_index
+  )
+  if not ok:
+    return
+  use_ray = witness_idx != closest_idx
+  if use_ray:
+    closest_vertices = _get_face_verts(epa_face[closest_idx])
+    ok, closest_prism, closest_direction, closest_feature = _hfield_simplex(
+      geom2, geomtype2, reference, result, False, closest_vertices, epa_vert, epa_vert_index
     )
     if not ok:
       return
-    prism[k] = point1
-    directions[k] = support_direction
-    features[k] = feature
-
-  if mixed and (geomtype2 == GeomType.BOX or geomtype2 == GeomType.MESH):
-    delta_a = prism[0] - epa_vert[2 * face_vertices[0] + 1]
-    delta_b = prism[1] - epa_vert[2 * face_vertices[1] + 1]
-    delta_c = prism[2] - epa_vert[2 * face_vertices[2] + 1]
-    weights = _tri_affine_coord(delta_a, delta_b, delta_c, epa_pr[face_index])
-    point2 = (
-      weights[0] * epa_vert[2 * face_vertices[0] + 1]
-      + weights[1] * epa_vert[2 * face_vertices[1] + 1]
-      + weights[2] * epa_vert[2 * face_vertices[2] + 1]
-    )
-    length = wp.norm_l2(point2)
-    if length < 1.0e-12:
-      return
-    features[3] = support(geom2, geomtype2, point2 / length).vertex_index
-    if features[3] < 0:
-      return
+    closest_prism_out[cid] = closest_prism
+    closest_direction_out[cid] = closest_direction
+    closest_feature_out[cid] = closest_feature
 
   prism_out[cid] = prism
   direction_out[cid] = directions
   feature_out[cid] = features
+  if geomtype2 == GeomType.ELLIPSOID or geomtype2 == GeomType.CYLINDER or geomtype2 == GeomType.BOX:
+    # Use the shared support derivative against the selected affine prism feature.
+    prism_geom = collision_gjk._prism_feature(prism)
+    analytic_feature = wp.vec4i()
+    unique_witness = bool(True)
+    if geomtype2 == GeomType.BOX:
+      analytic_feature[1] = collision_gjk._simplex_feature(
+        geom2, GeomType.BOX.value, mat43(), features, result.dim if is_gjk else 3
+      )
+      # Overlapping flat features leave tangent coordinates undetermined. Keep
+      # forward's EPA witness there instead of choosing a different point.
+      _projection0, _projection1, shared = _hfield_shared_tangents(prism_geom, geom2, geomtype2, analytic_feature[1])
+      unique_witness = shared == 0
+    elif geomtype2 == GeomType.CYLINDER:
+      cylinder_features = features
+      for i in range(3):
+        cylinder_features[i] = features[i] % 2
+      analytic_feature[1] = collision_gjk._simplex_feature(
+        geom2, GeomType.CYLINDER.value, mat43(), cylinder_features, result.dim if is_gjk else 3
+      )
+      analytic_feature = collision_gjk._cap_features(
+        prism_geom,
+        geom2,
+        GeomType.HFIELD.value,
+        geomtype2,
+        analytic_feature,
+        wp.normalize(reference),
+        contact_dist,
+        hfield_mat_t @ (contact_pos - geom1_pos),
+        tolerance,
+      )
+      # Record the interpolation that selects coordinates along shared tangents.
+      _projection0, _projection1, shared = _hfield_shared_tangents(prism_geom, geom2, geomtype2, analytic_feature[1])
+      analytic_feature[2] = shared
+      if shared > 0:
+        # Retain each sampled cap ID and axial flag in two bits for tangent replay.
+        for i in range(3):
+          analytic_feature[3] |= features[i] << (2 * i)
+    if unique_witness:
+      reference_out[cid] = collision_gjk._refine_normal(
+        prism_geom, geom2, GeomType.HFIELD.value, geomtype2, analytic_feature, reference, gjk_iterations
+      )
+      feature_out[cid] = analytic_feature
+      support_case = surface_case | int(_CASE_SUPPORT)
+      if geomtype2 == GeomType.CYLINDER and analytic_feature[2] > 0:
+        if is_gjk:
+          support_case |= result.dim << _CASE_DIM_SHIFT
+        elif use_ray:
+          support_case |= int(_CASE_EPA_RAY_BIT)
+      case_out[cid] = support_case
+      return
   reference_out[cid] = reference
-  top_out[cid] = prism_top
   if is_gjk:
-    case_out[cid] = int(_CASE_GJK_FEATURE) | (result.dim << _CASE_DIM_SHIFT)
+    case_out[cid] = surface_case | int(_CASE_GJK_FEATURE) | (result.dim << _CASE_DIM_SHIFT)
   else:
-    case_out[cid] = wp.where(mixed, int(_CASE_EPA_HFIELD), int(_CASE_EPA))
+    case_out[cid] = surface_case | int(_CASE_EPA) | wp.where(use_ray, int(_CASE_EPA_RAY_BIT), 0)
 
 
 @wp.func
-def _hfield_project_top(top: wp.mat33, point: wp.vec3) -> wp.vec3:
-  """Match the prism-top correction in collision_gjk._epa_witness and _inflate."""
-  n = wp.vec3(0.0, 0.0, 1.0)
-  a, b, c = top[0], top[1], top[2]
-  coords = _tri_affine_coord(a, b, c, point)
-  if coords[0] > 0.0 and coords[1] > 0.0 and coords[2] > 0.0:
-    return coords[0] * a + coords[1] * b + coords[2] * c
-  p = wp.where(coords[0] > 0.0, a, wp.where(coords[1] > 0.0, b, c))
-  return point - wp.dot(point - p, n) * n
-
-
-@wp.func
-def _hfield_correct_witness(
-  # Model:
-  mesh_vert: wp.array[wp.vec3],
+def _plane_replay(
   # In:
-  geomtype: int,
-  vertex: int,
-  top: wp.mat33,
-  pos: wp.vec3,
-  mat: wp.mat33,
-  size: wp.vec3,
-  margin: float,
-  vertadr: int,
+  normal: wp.vec3,
   point: wp.vec3,
-) -> tuple[int, float, wp.vec3, wp.vec3]:
-  """Replays the heightfield witness correction of collision_gjk._epa_witness and _inflate."""
-  x2 = wp.vec3()
-  if geomtype == GeomType.SPHERE or geomtype == GeomType.CAPSULE:
-    axis = wp.vec3(mat[0, 2], mat[1, 2], mat[2, 2])
-    half_length = wp.where(geomtype == GeomType.CAPSULE, size[1], 0.0)
-    sign = wp.sign(wp.dot(axis, point))
-    x2 = pos + sign * half_length * axis - (0.5 * margin + size[0]) * wp.vec3(0.0, 0.0, 1.0)
+  geom: Geom,
+  geomtype: int,
+  slot: int,
+  mesh_point: wp.vec3,
+) -> tuple[float, wp.vec3, wp.mat33]:
+  """Replay a plane contact with the retained primitive contact slot."""
+  dist, pos = float(0.0), wp.vec3()
+  frame = make_frame(normal)
+  if geomtype == GeomType.SPHERE:
+    dist, pos = collision_primitive_core.plane_sphere(normal, point, geom.pos, geom.size[0])
+  elif geomtype == GeomType.CAPSULE:
+    cap_dist, cap_pos, frame = collision_primitive_core.plane_capsule(
+      normal, point, geom.pos, geom.rot[:, 2], geom.size[0], geom.size[1]
+    )
+    if slot == 0:
+      dist, pos = cap_dist[0], cap_pos[0]
+    else:
+      dist, pos = cap_dist[1], cap_pos[1]
+  elif geomtype == GeomType.ELLIPSOID:
+    dist, pos, _normal = collision_primitive_core.plane_ellipsoid(normal, point, geom.pos, geom.rot, geom.size)
+  elif geomtype == GeomType.CYLINDER:
+    cyl_dist, cyl_pos, _normal = collision_primitive_core.plane_cylinder(
+      normal, point, geom.pos, geom.rot, geom.size[0], geom.size[1]
+    )
+    for i in range(4):
+      if i == slot:
+        dist, pos = cyl_dist[i], cyl_pos[i]
+  elif geomtype == GeomType.BOX:
+    box_dist, box_pos, _normal = collision_primitive_core.plane_box(normal, point, geom.pos, geom.rot, geom.size)
+    for i in range(8):
+      if i == slot:
+        dist, pos = box_dist[i], box_pos[i]
+  elif geomtype == GeomType.MESH:
+    vertex = geom.pos + geom.rot @ mesh_point
+    dist, pos = collision_primitive_core.plane_sphere(normal, point, vertex, 0.0)
+  return dist, pos, frame
+
+
+@wp.func
+def _hfield_contact_geometry(
+  # In:
+  distance: float,
+  point1: wp.vec3,
+  point2: wp.vec3,
+  normal: wp.vec3,
+  margin: float,
+  hfield_pos: wp.vec3,
+  hfield_mat: wp.mat33,
+  surface: wp.mat33,
+  contact_case: int,
+) -> tuple[float, wp.vec3, wp.mat33]:
+  normal = wp.normalize(normal)
+  if (contact_case & _CASE_SURFACE_FACE_BIT) != 0:
+    normal = _hfield_face_normal(surface)
+    distance = wp.dot(point2 - point1, normal)
+  pos = hfield_mat @ (0.5 * (point1 + point2 + margin * normal)) + hfield_pos
+  return distance + margin, pos, make_frame(hfield_mat @ normal)
+
+
+# One contact's recovered heightfield replay inputs, as stored in CollisionConvexBackwardContext.
+@wp.struct
+class _HfieldReplay:
+  contact_case: int
+  prism: wp.mat33
+  top: wp.mat33
+  feature: wp.vec4i
+  direction: wp.mat33
+  reference: wp.vec3
+  closest_prism: wp.mat33
+  closest_direction: wp.mat33
+  closest_feature: wp.vec4i
+
+
+@wp.func
+def _hfield_tangent_point(geom: Geom, replay: _HfieldReplay) -> tuple[int, wp.vec3]:
+  """Retained cylinder support interpolation along a shared contact tangent."""
+  sampled_feature = wp.vec4i()
+  for i in range(3):
+    sampled_feature[i] = (replay.feature[3] >> (2 * i)) & 3
+  dim = (replay.contact_case >> _CASE_DIM_SHIFT) & _CASE_DIM_MASK
+  normal = wp.vec3()
+  point1, point2 = wp.vec3(), wp.vec3()
+  if dim > 0:
+    ok, _distance, point1, point2, normal = collision_gjk_adjoint._replay_gjk(
+      geom.vert,
+      dim,
+      GeomType.CYLINDER.value,
+      sampled_feature,
+      replay.prism,
+      replay.direction,
+      geom.pos,
+      geom.rot,
+      geom.size,
+      2.0 * geom.margin,
+      geom.vertadr,
+    )
   else:
-    length = wp.norm_l2(point)
-    if length < 1.0e-12:
-      return 0, 0.0, wp.vec3(), wp.vec3()
-    x2 = collision_gjk_adjoint._support_frozen(mesh_vert, geomtype, vertex, point / length, pos, mat, size, margin, vertadr)
-  x1 = _hfield_project_top(top, x2)
-  dvec = x1 - x2
-  return 1, -wp.sqrt(wp.dot(dvec, dvec)), x1, x2
+    ok, _distance, point1, point2 = collision_gjk_adjoint._replay_epa(
+      geom.vert,
+      GeomType.CYLINDER.value,
+      sampled_feature,
+      replay.prism,
+      replay.direction,
+      replay.reference,
+      geom.pos,
+      geom.rot,
+      geom.size,
+      2.0 * geom.margin,
+      geom.vertadr,
+      bool(replay.contact_case & _CASE_EPA_RAY_BIT),
+      replay.closest_prism,
+      replay.closest_direction,
+      replay.closest_feature,
+    )
+    normal = wp.normalize(point1 - point2)
+  return ok, 0.5 * (point1 + point2 + geom.margin * normal)
+
+
+@wp.func(inline=False)
+def _hfield_support_geometry(
+  # In:
+  geom: Geom,
+  geomtype: int,
+  replay: _HfieldReplay,
+  interpolation_offset: wp.vec3,
+) -> tuple[float, wp.vec3, wp.vec3, wp.vec3]:
+  """Evaluate retained support features separately from the primitive heightfield paths."""
+  feature = replay.feature
+  prism_geom = collision_gjk._prism_feature(replay.prism)
+  dist, x1, x2, support_normal = collision_gjk._contact_geometry(
+    prism_geom, geom, GeomType.HFIELD.value, geomtype, feature, replay.reference
+  )
+  if geomtype == GeomType.CYLINDER and feature[2] > 0:
+    # Stationarity leaves shared tangent coordinates free. Preserve the
+    # interpolation selected by forward GJK/EPA, including its derivative.
+    ok, tangent_point = _hfield_tangent_point(geom, replay)
+    if ok != 0:
+      projection0, dimension0 = collision_gjk._feature_projection(prism_geom, GeomType.HFIELD.value, feature[0])
+      projection1, dimension1 = collision_gjk._feature_projection(geom, geomtype, feature[1])
+      shared = projection0 if dimension0 <= dimension1 else projection1
+      offset = shared @ (tangent_point - 0.5 * (x1 + x2) + interpolation_offset)
+      x1 += offset
+      x2 += offset
+  return dist, x1, x2, support_normal
 
 
 @wp.func
@@ -845,17 +1086,14 @@ def _hfield_replay(
   # In:
   geom1_pos: wp.vec3,
   geom1_quat: wp.quat,
-  geom2: collision_gjk.Geom,
+  geom2: Geom,
   geom2_quat: wp.quat,
   geomtype2: int,
-  contact_case: int,
-  prism: wp.mat33,
-  top: wp.mat33,
-  feature: wp.vec4i,
-  direction: wp.mat33,
-  reference: wp.vec3,
+  replay: _HfieldReplay,
+  interpolation_offset: wp.vec3,
 ) -> tuple[float, wp.vec3, wp.mat33]:
   """Evaluates heightfield contact geometry with the recovered feature fixed."""
+  contact_case, prism, top, feature = replay.contact_case, replay.prism, replay.top, replay.feature
   tag = contact_case & _CASE_TAG_MASK
   if tag == _CASE_DEAD:
     return 0.0, wp.vec3(), wp.mat33()
@@ -866,6 +1104,19 @@ def _hfield_replay(
   geom2_size = geom2.size
   margin = geom2.margin
   mesh_vert, vertadr = geom2.vert, geom2.vertadr
+
+  if tag == _CASE_PLANE or tag == _CASE_FACE:
+    plane_normal = _hfield_face_normal(top)
+    plane_geom = geom2
+    plane_geom.pos = wp.transpose(geom1_mat) @ (geom2_pos - geom1_pos)
+    plane_geom.rot = wp.transpose(geom1_mat) @ geom2_mat
+    if tag == _CASE_FACE and geomtype2 == GeomType.CAPSULE and feature[0] >= 8:
+      _hit, plane_dist, plane_point, plane_normal = _hfield_clipped_capsule(plane_geom, top, feature[0] - 8)
+      return plane_dist, geom1_mat @ plane_point + geom1_pos, make_frame(geom1_mat @ plane_normal)
+    plane_dist, plane_point, plane_frame = _plane_replay(plane_normal, top[0], plane_geom, geomtype2, feature[0], prism[1])
+    if geomtype2 == GeomType.CYLINDER:
+      plane_point += interpolation_offset - wp.dot(interpolation_offset, plane_normal) * plane_normal
+    return plane_dist, geom1_mat @ plane_point + geom1_pos, make_frame(geom1_mat @ plane_normal)
 
   if tag == _CASE_FROZEN:
     dist0, x1w, x2w = collision_gjk_adjoint._replay_frozen(
@@ -878,12 +1129,27 @@ def _hfield_replay(
   local_mat = hfield_mat_t @ geom2_mat
   shape_margin = 2.0 * margin
 
+  if tag == _CASE_CAPSULE:
+    capsule_geom = geom2
+    capsule_geom.pos = local_pos
+    capsule_geom.rot = local_mat
+    _hit, edge_dist, edge_pos, edge_normal = _hfield_capsule_feature(capsule_geom, prism[0], prism[1], feature[0])
+    return edge_dist, geom1_mat @ edge_pos + geom1_pos, make_frame(geom1_mat @ edge_normal)
+
   ok = int(0)
   dist = float(0.0)
   x1 = wp.vec3(0.0, 0.0, 0.0)
   x2 = wp.vec3(0.0, 0.0, 0.0)
 
-  if tag == _CASE_GJK_FEATURE:
+  if tag == _CASE_SUPPORT:
+    local_geom = geom2
+    local_geom.pos = local_pos
+    local_geom.rot = local_mat
+    dist, x1, x2, support_normal = _hfield_support_geometry(local_geom, geomtype2, replay, interpolation_offset)
+    return _hfield_contact_geometry(
+      dist - margin, x1, x2 - margin * support_normal, support_normal, margin, geom1_pos, geom1_mat, top, contact_case
+    )
+  elif tag == _CASE_GJK_FEATURE:
     dim = (contact_case >> _CASE_DIM_SHIFT) & _CASE_DIM_MASK
     normal_f = wp.vec3()
     if geomtype2 == GeomType.SPHERE or geomtype2 == GeomType.CAPSULE:
@@ -906,7 +1172,7 @@ def _hfield_replay(
         geomtype2,
         feature,
         prism,
-        direction,
+        replay.direction,
         local_pos,
         local_mat,
         geom2_size,
@@ -914,38 +1180,51 @@ def _hfield_replay(
         vertadr,
       )
     if ok != 0:
-      pos = geom1_mat @ (0.5 * (x1 + x2 + margin * wp.normalize(normal_f))) + geom1_pos
-      return dist + margin, pos, make_frame(geom1_mat @ normal_f)
+      return _hfield_contact_geometry(dist, x1, x2, normal_f, margin, geom1_pos, geom1_mat, top, contact_case)
     return 0.0, wp.vec3(), wp.mat33()
-  elif tag == _CASE_GJK_SIDE:
-    ok, dist, x1, x2 = _hfield_correct_witness(
-      mesh_vert, geomtype2, -1, top, local_pos, local_mat, geom2_size, shape_margin, vertadr, reference
-    )
-  elif tag == _CASE_EPA or tag == _CASE_EPA_HFIELD:
+  elif tag == _CASE_EPA:
     ok, dist, x1, x2 = collision_gjk_adjoint._replay_epa(
       mesh_vert,
       geomtype2,
       feature,
       prism,
-      direction,
-      reference,
+      replay.direction,
+      replay.reference,
       local_pos,
       local_mat,
       geom2_size,
       shape_margin,
       vertadr,
+      bool(contact_case & _CASE_EPA_RAY_BIT),
+      replay.closest_prism,
+      replay.closest_direction,
+      replay.closest_feature,
     )
-    if ok != 0 and tag == _CASE_EPA_HFIELD:
-      ok, dist, x1, x2 = _hfield_correct_witness(
-        mesh_vert, geomtype2, feature[3], top, local_pos, local_mat, geom2_size, shape_margin, vertadr, x2
-      )
 
   if ok == 0:
     return 0.0, wp.vec3(), wp.mat33()
 
   normal = x1 - x2 if dist <= 0.0 else x2 - x1
-  pos = geom1_mat @ (0.5 * (x1 + x2 + margin * wp.normalize(normal))) + geom1_pos
-  return dist + margin, pos, make_frame(geom1_mat @ normal)
+  return _hfield_contact_geometry(dist, x1, x2, normal, margin, geom1_pos, geom1_mat, top, contact_case)
+
+
+@wp.func
+def _hfield_interpolation_offset(
+  # In:
+  geom1_pos: wp.vec3,
+  geom1_quat: wp.quat,
+  geom2: Geom,
+  geom2_quat: wp.quat,
+  replay: _HfieldReplay,
+  reference_pos: wp.vec3,
+) -> wp.vec3:
+  """Cylinder replay roundoff to the forward contact, which is held fixed by differentiation."""
+  tag = replay.contact_case & _CASE_TAG_MASK
+  if tag == _CASE_PLANE or tag == _CASE_FACE or (tag == _CASE_SUPPORT and replay.feature[2] > 0):
+    # Retain the forward-selected tangent position and its interpolation derivative.
+    _dist, point, _frame = _hfield_replay(geom1_pos, geom1_quat, geom2, geom2_quat, GeomType.CYLINDER.value, replay, wp.vec3())
+    return wp.transpose(math.quat_to_mat(geom1_quat)) @ (reference_pos - point)
+  return wp.vec3()
 
 
 @wp.func
@@ -953,22 +1232,16 @@ def _hfield_contract(
   # In:
   geom1_pos: wp.vec3,
   geom1_quat: wp.quat,
-  geom2: collision_gjk.Geom,
+  geom2: Geom,
   geom2_quat: wp.quat,
   geomtype2: int,
-  contact_case: int,
-  prism: wp.mat33,
-  top: wp.mat33,
-  feature: wp.vec4i,
-  direction: wp.mat33,
-  reference: wp.vec3,
+  replay: _HfieldReplay,
   pos_bar: wp.vec3,
   dist_bar: float,
   frame_bar: wp.mat33,
+  interpolation_offset: wp.vec3,
 ):
-  dist, pos, frame = _hfield_replay(
-    geom1_pos, geom1_quat, geom2, geom2_quat, geomtype2, contact_case, prism, top, feature, direction, reference
-  )
+  dist, pos, frame = _hfield_replay(geom1_pos, geom1_quat, geom2, geom2_quat, geomtype2, replay, interpolation_offset)
   phi = wp.dot(pos, pos_bar) + dist * dist_bar
   return phi + wp.ddot(frame, frame_bar)
 
@@ -1019,6 +1292,7 @@ def hfield_contact_witness(m: Model, d_out: Data, ctx: CollisionConvexBackwardCo
       d_out.contact.includemargin,
       d_out.contact.geom,
       d_out.contact.worldid,
+      d_out.contact.geomcollisionid,
       d_out.nacon,
       ctx.epa_vert,
       ctx.epa_vert_index,
@@ -1038,6 +1312,9 @@ def hfield_contact_witness(m: Model, d_out: Data, ctx: CollisionConvexBackwardCo
       ctx.feature,
       ctx.direction,
       ctx.reference,
+      ctx.closest_prism,
+      ctx.closest_direction,
+      ctx.closest_feature,
     ],
     block_dim=m.block_dim.convex_ccd,
   )

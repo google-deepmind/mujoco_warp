@@ -46,7 +46,7 @@ _SUPPORTED_PAIRS = {
   (GeomType.PLANE, GeomType.MESH),
   (GeomType.HFIELD, GeomType.SPHERE),
   (GeomType.HFIELD, GeomType.CAPSULE),
-  # (GeomType.HFIELD, GeomType.ELLIPSOID),
+  (GeomType.HFIELD, GeomType.ELLIPSOID),
   (GeomType.HFIELD, GeomType.CYLINDER),
   (GeomType.HFIELD, GeomType.BOX),
   # (GeomType.HFIELD, GeomType.MESH),
@@ -339,27 +339,20 @@ def _primitive_replay(
   """Evaluates primitive contact geometry with the primal slot and features fixed."""
   p0, p1, s0, s1 = pos0, pos1, size0, size1
   m0, m1 = math.quat_to_mat(quat0), math.quat_to_mat(quat1)
-  dist, pos, frame = float(0.0), wp.vec3(), wp.mat33()
-  if type0 == GeomType.PLANE and type1 == GeomType.SPHERE:
+  if type0 == GeomType.PLANE:
+    geom = Geom()
+    geom.pos = p1
+    geom.rot = m1
+    geom.size = s1
     n0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
-    dist, pos = collision_primitive_core.plane_sphere(n0, p0, p1, s1[0])
-    frame = math.make_frame(n0)
-  elif type0 == GeomType.SPHERE and type1 == GeomType.SPHERE:
+    return collision_convex_adjoint._plane_replay(n0, p0, geom, type1, slot, point)
+  dist, pos, frame = float(0.0), wp.vec3(), wp.mat33()
+  if type0 == GeomType.SPHERE and type1 == GeomType.SPHERE:
     dist, pos, n = collision_primitive_core.sphere_sphere(p0, s0[0], p1, s1[0])
     frame = math.make_frame(n)
   elif type0 == GeomType.SPHERE and type1 == GeomType.BOX:
     dist, pos, n = collision_primitive_core.sphere_box(p0, s0[0], p1, m1, s1)
     frame = math.make_frame(n)
-  elif type0 == GeomType.PLANE and type1 == GeomType.CAPSULE:
-    n0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
-    axis = wp.vec3(m1[0, 2], m1[1, 2], m1[2, 2])  # capsule local z-axis
-    dvec, pmat, frame = collision_primitive_core.plane_capsule(n0, p0, p1, axis, s1[0], s1[1])  # two caps, shared frame
-    if slot == 0:
-      dist = dvec[0]
-      pos = wp.vec3(pmat[0, 0], pmat[0, 1], pmat[0, 2])
-    else:
-      dist = dvec[1]
-      pos = wp.vec3(pmat[1, 0], pmat[1, 1], pmat[1, 2])
   elif type0 == GeomType.SPHERE and type1 == GeomType.CAPSULE:
     axis = wp.vec3(m1[0, 2], m1[1, 2], m1[2, 2])  # capsule local z-axis
     dist, pos, n = collision_primitive_core.sphere_capsule(p0, s0[0], p1, axis, s1[0], s1[1])
@@ -367,10 +360,6 @@ def _primitive_replay(
   elif type0 == GeomType.SPHERE and type1 == GeomType.CYLINDER:
     axis = wp.vec3(m1[0, 2], m1[1, 2], m1[2, 2])  # cylinder local z-axis
     dist, pos, n = collision_primitive_core.sphere_cylinder(p0, s0[0], p1, axis, s1[0], s1[1])
-    frame = math.make_frame(n)
-  elif type0 == GeomType.PLANE and type1 == GeomType.ELLIPSOID:
-    n0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
-    dist, pos, n = collision_primitive_core.plane_ellipsoid(n0, p0, p1, m1, s1)  # returns normal = plane normal
     frame = math.make_frame(n)
   elif type0 == GeomType.CAPSULE and type1 == GeomType.CAPSULE:
     axis0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2]) * s0[1]
@@ -382,26 +371,6 @@ def _primitive_replay(
     # Replay one slot directly to avoid differentiating the forward's output component writes.
     dist, pos, n = collision_primitive_core.sphere_sphere(a + weights[0] * (b - a), s0[0], c + weights[1] * (e - c), s1[0])
     frame = math.make_frame(n)
-  elif type0 == GeomType.PLANE and type1 == GeomType.CYLINDER:
-    n0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
-    cyl_dist, cyl_pos, cyl_n = collision_primitive_core.plane_cylinder(
-      n0, p0, p1, m1, s1[0], s1[1]
-    )  # 4 contacts, shared normal
-    for i in range(4):  # static unroll; runtime-compare select (no runtime indexing of the adjoint)
-      if i == slot:
-        dist = cyl_dist[i]
-        pos = wp.vec3(cyl_pos[i, 0], cyl_pos[i, 1], cyl_pos[i, 2])
-    frame = math.make_frame(cyl_n)
-  elif type0 == GeomType.PLANE and type1 == GeomType.BOX:
-    n0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
-    box_dist, box_pos, box_n = collision_primitive_core.plane_box(
-      n0, p0, p1, m1, s1
-    )  # 8 corners (slot = corner id), shared normal
-    for i in range(8):  # static unroll; runtime-compare select (no runtime indexing of the adjoint)
-      if i == slot:
-        dist = box_dist[i]
-        pos = wp.vec3(box_pos[i, 0], box_pos[i, 1], box_pos[i, 2])
-    frame = math.make_frame(box_n)
   elif type0 == GeomType.CAPSULE and type1 == GeomType.BOX:
     axis0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
     cb_dist, cb_pos, cb_n = _capsule_box_from_witness(
@@ -417,11 +386,6 @@ def _primitive_replay(
     dist = bb_dist
     pos = bb_pos
     frame = math.make_frame(bb_n)
-  elif type0 == GeomType.PLANE and type1 == GeomType.MESH:
-    n0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
-    vertex = p1 + m1 @ point
-    dist, pos = collision_primitive_core.plane_sphere(n0, p0, vertex, 0.0)
-    frame = math.make_frame(n0)
   return dist, pos, frame
 
 
@@ -451,7 +415,7 @@ def _primitive_contract(
 @cache_kernel
 def _narrowphase_vjp(collision_types: tuple):
   """Gather contact cotangents and differentiate the model's collision paths in one launch."""
-  hfield = any(pair[0] == GeomType.HFIELD for pair, _ in collision_types)
+  hfield_types = tuple(pair[1] for pair, _ in collision_types if pair[0] == GeomType.HFIELD)
   pairs = tuple(pair for pair, _ in collision_types if pair[0] != GeomType.HFIELD)
   kinds = tuple(kind for pair, kind in collision_types if pair[0] != GeomType.HFIELD)
   contracts = tuple(
@@ -487,6 +451,9 @@ def _narrowphase_vjp(collision_types: tuple):
     hf_feature: wp.array[wp.vec4i],
     hf_direction: wp.array[wp.mat33],
     hf_reference: wp.array[wp.vec3],
+    hf_closest_prism: wp.array[wp.mat33],
+    hf_closest_direction: wp.array[wp.mat33],
+    hf_closest_feature: wp.array[wp.vec4i],
     adj_contact_pos: wp.array[wp.vec3],
     adj_contact_frame: wp.array[wp.mat33],
     res_efc_pos: wp.array2d[float],
@@ -517,10 +484,21 @@ def _narrowphase_vjp(collision_types: tuple):
     q0, q1 = geom_xquat_in[worldid, g0], geom_xquat_in[worldid, g1]
     s0, s1 = geom_size[gw, g0], geom_size[gw, g1]
 
-    if wp.static(hfield):
+    if wp.static(len(hfield_types) > 0):
       if type0 == GeomType.HFIELD:
-        if (hf_case[cid] & collision_convex_adjoint._CASE_TAG_MASK) == collision_convex_adjoint._CASE_DEAD:
+        replay = collision_convex_adjoint._HfieldReplay()
+        replay.contact_case = hf_case[cid]
+        if (replay.contact_case & collision_convex_adjoint._CASE_TAG_MASK) == collision_convex_adjoint._CASE_DEAD:
           return
+        replay.prism = hf_prism[cid]
+        replay.top = hf_top[cid]
+        replay.feature = hf_feature[cid]
+        replay.direction = hf_direction[cid]
+        replay.reference = hf_reference[cid]
+        if replay.contact_case & collision_convex_adjoint._CASE_EPA_RAY_BIT:
+          replay.closest_prism = hf_closest_prism[cid]
+          replay.closest_direction = hf_closest_direction[cid]
+          replay.closest_feature = hf_closest_feature[cid]
         geom1 = Geom()
         geom1.pos = p1
         geom1.size = s1
@@ -530,30 +508,23 @@ def _narrowphase_vjp(collision_types: tuple):
           dataid = geom_dataid[worldid % geom_dataid.shape[0], g1]
           if dataid >= 0:
             geom1.vertadr = mesh_vertadr[dataid]
-        hgrads = wp.grad(collision_convex_adjoint._hfield_contract)(
-          p0,
-          q0,
-          geom1,
-          q1,
-          type1,
-          hf_case[cid],
-          hf_prism[cid],
-          hf_top[cid],
-          hf_feature[cid],
-          hf_direction[cid],
-          hf_reference[cid],
-          pos_bar,
-          dist_bar,
-          frame_bar,
-        )
-        wp.atomic_add(adj_geom_xpos_out, worldid, g0, hgrads[0])  # kernel_analyzer: ignore[atomic]
-        wp.atomic_add(adj_geom_xquat_out, worldid, g0, hgrads[1])  # kernel_analyzer: ignore[atomic]
-        wp.atomic_add(adj_geom_xpos_out, worldid, g1, hgrads[2].pos)  # kernel_analyzer: ignore[atomic]
-        wp.atomic_add(adj_geom_xquat_out, worldid, g1, hgrads[3])  # kernel_analyzer: ignore[atomic]
-        if geom_size_grad_out:
-          wp.atomic_add(geom_size_grad_out, gw, g1, hgrads[2].size)  # kernel_analyzer: ignore[atomic]
-        if adj_contact_includemargin_out:
-          adj_contact_includemargin_out[cid] += hgrads[2].margin
+        for i in range(wp.static(len(hfield_types))):
+          if type1 == wp.static(hfield_types[i]):
+            offset = wp.vec3()
+            if wp.static(hfield_types[i] == GeomType.CYLINDER):
+              offset = collision_convex_adjoint._hfield_interpolation_offset(p0, q0, geom1, q1, replay, contact_pos_in[cid])
+            # Unpack because each static type gets a distinct wp.grad tuple type.
+            dp0, dq0, dgeom1, dq1, _dtype, _dreplay, _dpbar, _ddbar, _dfbar, _doffset = wp.grad(
+              collision_convex_adjoint._hfield_contract
+            )(p0, q0, geom1, q1, wp.static(hfield_types[i]), replay, pos_bar, dist_bar, frame_bar, offset)
+            wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)  # kernel_analyzer: ignore[atomic]
+            wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
+            wp.atomic_add(adj_geom_xpos_out, worldid, g1, dgeom1.pos)  # kernel_analyzer: ignore[atomic]
+            wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)  # kernel_analyzer: ignore[atomic]
+            if geom_size_grad_out:
+              wp.atomic_add(geom_size_grad_out, gw, g1, dgeom1.size)  # kernel_analyzer: ignore[atomic]
+            if adj_contact_includemargin_out:
+              adj_contact_includemargin_out[cid] += dgeom1.margin
         return
 
     for i in range(wp.static(len(pairs))):
@@ -675,6 +646,9 @@ def contact_qpos_vjp(
       ctx.feature if ctx else None,
       ctx.direction if ctx else None,
       ctx.reference if ctx else None,
+      ctx.closest_prism if ctx else None,
+      ctx.closest_direction if ctx else None,
+      ctx.closest_feature if ctx else None,
       res_contact_pos,
       res_contact_frame,
       res_efc_pos,
