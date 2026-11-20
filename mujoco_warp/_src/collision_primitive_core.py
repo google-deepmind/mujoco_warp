@@ -34,6 +34,11 @@ from mujoco_warp._src.types import vec11
 
 wp.set_module_options({"enable_backward": False})
 
+# Plane colliders treat a geom axis as parallel to the normal below this sin^2 (about 1e-6 rad).
+# MuJoCo uses MJ_MINVAL, but float32 rounding alone tilts aligned axes by a few 1e-7 rad.
+# MuJoCo's kFrameEps likewise treats frames within 1e-6 as equal.
+_PLANE_PAREPS = 1e-12
+
 
 # core
 @wp.func
@@ -277,14 +282,19 @@ def plane_capsule(
 
   # Match mju_makeFrame: choose the hint before projecting it onto the plane.
   b = axis
-  if wp.length(b) < 0.5:
+  if wp.dot(b, b) < 0.25:
     if -0.5 < n[1] and n[1] < 0.5:
       b = wp.vec3(0.0, 1.0, 0.0)
     else:
       b = wp.vec3(0.0, 0.0, 1.0)
-  b, b_norm = normalize_with_norm(b - n * wp.dot(n, b))
-  if b_norm < MJ_MINVAL:
-    b = wp.vec3(1.0, 0.0, 0.0)
+  # A double cross product avoids float32 cancellation along n when b is nearly parallel to n.
+  b = wp.cross(n, wp.cross(b, n))
+  if wp.dot(b, b) < _PLANE_PAREPS:
+    # Unlike mju_makeFrame, project the (1, 0, 0) fallback so the frame stays orthonormal.
+    b = wp.cross(n, wp.cross(wp.vec3(1.0, 0.0, 0.0), n))
+    if wp.dot(b, b) < _PLANE_PAREPS:
+      b = wp.cross(n, wp.cross(wp.vec3(0.0, 1.0, 0.0), n))
+  b = wp.normalize(b)
 
   c = wp.cross(n, b)
   frame = wp.mat33(n[0], n[1], n[2], b[0], b[1], b[2], c[0], c[1], c[2])
@@ -487,7 +497,7 @@ def plane_cylinder(
   contact_count = 0
 
   n = plane_normal
-  axis = wp.vec3(cylinder_mat[0, 2], cylinder_mat[1, 2], cylinder_mat[2, 2])
+  axis = cylinder_mat[:, 2]
 
   # Project, make sure axis points toward plane
   prjaxis = wp.dot(n, axis)
@@ -504,10 +514,10 @@ def plane_cylinder(
 
   # If vector is nondegenerate, normalize and scale by radius
   # Otherwise use cylinder's x-axis scaled by radius
-  if len_sqr >= 1e-12:
+  if len_sqr >= _PLANE_PAREPS:
     vec = vec * safe_div(cylinder_radius, wp.sqrt(len_sqr))
   else:
-    vec = wp.vec3(cylinder_mat[0, 0], cylinder_mat[1, 0], cylinder_mat[2, 0]) * cylinder_radius
+    vec = cylinder_mat[:, 0] * cylinder_radius
 
   # Project scaled vector on normal
   prjvec = wp.dot(vec, n)
