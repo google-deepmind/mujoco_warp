@@ -91,7 +91,7 @@ def sphere_sphere(
   if dist < wp.max(MJ_MINVAL, _SPHERE_CENTER_EPS * (radius1 + radius2)):
     # coincident centers: use the cross product of the geom z-axes, as MuJoCo C does
     n, n_norm = normalize_with_norm(wp.cross(axis1, axis2))
-    if n_norm < MJ_MINVAL:
+    if n_norm < 1.0e-4:
       n = wp.vec3(1.0, 0.0, 0.0)
   else:
     n = dir / dist
@@ -1590,10 +1590,14 @@ def sphere_triangle(
   else:
     q = w[1] * u1 + w[2] * u2
 
-  dist, pos, nrm = sphere_sphere(s, sphere_radius, q, tri_radius, wp.vec3(0.0), wp.vec3(0.0))
+  nrm, dist = normalize_with_norm(q - s)
+  if dist < MJ_MINVAL:
+    nrm = wp.vec3(1.0, 0.0, 0.0)
+  dist -= sphere_radius + tri_radius
   if dist > margin:
     return MJ_MAXVAL, wp.vec3(0.0), wp.vec3(0.0)
 
+  pos = s + nrm * (sphere_radius + 0.5 * dist)
   return dist, pos + t1, nrm
 
 
