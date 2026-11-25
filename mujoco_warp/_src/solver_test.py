@@ -4516,6 +4516,109 @@ class CompactSolverTest(parameterized.TestCase):
     self.assertGreater(mjd.nefc, 0)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-2, rtol=1e-3)
 
+  @parameterized.product(
+    nworld=(1, 2),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+  )
+  def test_solve_compact_sparse_model_dense_solve(self, nworld, cone):
+    """Verify sparse CSR efc.J with dense solve_compact under mjJAC_AUTO and dense_compact=True."""
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="50 50 0.1"/>
+          <replicate count="11" offset="2 0 0">
+            <body pos="0 0 0.08">
+              <freejoint/>
+              <geom size="0.1" friction="0.8 0.01 0.01"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.cone": cone, "opt.deterministic": types.DeterminismType.ATOMICS},
+      nworld=nworld,
+      nvmax=6,
+    )
+    self.assertGreater(mjm.nv, 60)
+
+    m = mjw.put_model(mjm)
+    d_default = mjw.make_data(mjm, nworld=nworld)
+    self.assertEqual(d_default.nvmax, mjm.nv)
+    self.assertEqual(d_default.cJ.size, 0)
+
+    # Auto mode with nvmax=6 <= 32: m.is_sparse is True while solve_compact runs dense.
+    mjd_init = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd_init)
+    mjd_init.tree_asleep[1:] = np.arange(1, mjm.ntree, dtype=np.int32)
+    d = mjw.put_data(mjm, mjd_init, nworld=nworld, nvmax=6)
+    self.assertTrue(m.is_sparse)
+    self.assertEqual(d.nvmax, 6)
+    self.assertGreater(d.cJ.size, 0)
+
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    qvel[0, 0] = 0.5
+    if nworld == 2:
+      qpos[1, 2] = 0.5
+      qvel[1, 0] = -0.3
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qacc = d.qacc.numpy()
+    qfrc = d.qfrc_constraint.numpy()
+    self.assertGreater(d.nefc.numpy()[0], 0)
+    if nworld == 2:
+      self.assertEqual(d.nefc.numpy()[1], 0)
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mjd_ref.qvel[:] = 0.0
+      mjd_ref.qvel[:6] = qvel[w, :6]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qacc[w, :6], mjd_ref.qacc[:6], rtol=1e-3, atol=1e-3)
+      np.testing.assert_allclose(qfrc[w, :6], mjd_ref.qfrc_constraint[:6], rtol=1e-3, atol=1e-3)
+      np.testing.assert_array_equal(qacc[w, 6:], 0.0)
+      np.testing.assert_array_equal(qfrc[w, 6:], 0.0)
+
+    # Explicit dense_compact=True override for both single-tile (36) and blocked Cholesky (54).
+    for nactive_trees in (6, 9):
+      nv_active = nactive_trees * 6
+      d_auto = mjw.make_data(mjm, nworld=nworld, nvmax=nv_active)
+      self.assertEqual(d_auto.nvmax, nv_active)
+      self.assertEqual(d_auto.cJ.size, 0)
+
+      mjd_sub = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd_sub)
+      mjd_sub.tree_asleep[nactive_trees:] = np.arange(nactive_trees, mjm.ntree, dtype=np.int32)
+      d_dense = mjw.put_data(mjm, mjd_sub, nworld=nworld, nvmax=nv_active, dense_compact=True)
+      self.assertGreater(d_dense.cJ.size, 0)
+      if nworld == 2:
+        qpos_sub = d_dense.qpos.numpy().copy()
+        qpos_sub[1, 2] = 0.06
+        d_dense.qpos.assign(qpos_sub)
+      d_dense.qacc.fill_(wp.inf)
+      mjw.forward(m, d_dense)
+      qacc_sub = d_dense.qacc.numpy()
+      for w in range(nworld):
+        mjd_ref = mujoco.MjData(mjm)
+        mjd_ref.qpos[:] = d_dense.qpos.numpy()[w]
+        mjd_ref.qvel[:] = 0.0
+        mujoco.mj_forward(mjm, mjd_ref)
+        np.testing.assert_allclose(qacc_sub[w, :nv_active], mjd_ref.qacc[:nv_active], rtol=1e-3, atol=1e-3)
+        np.testing.assert_array_equal(qacc_sub[w, nv_active:], 0.0)
+      if nworld == 2:
+        self.assertFalse(np.allclose(qacc_sub[0], qacc_sub[1]))
+
 
 if __name__ == "__main__":
   wp.init()
