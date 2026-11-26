@@ -2314,6 +2314,21 @@ def _ipc_bvh_edge_edge_kernel(warn_overflow: int):
   return kernel
 
 
+@wp.kernel
+def _record_ipc_nccd(
+  # In:
+  ncand_in: wp.array[int],
+  # Data out:
+  nccd_out: wp.array[int],
+):
+  m = int(0)
+  for i in range(ncand_in.shape[0]):
+    m = wp.max(m, ncand_in[i])
+  # scale per-world peak by nworld (saturating at int32 max) to match naccdmax
+  scaled = int(wp.min(wp.int64(m) * wp.int64(ncand_in.shape[0]), wp.int64(2147483647)))
+  nccd_out[0] = wp.max(nccd_out[0], scaled)
+
+
 def ipc_discover_candidates(
   m: Model,
   d: Data,
@@ -2466,9 +2481,6 @@ def ipc_discover_candidates(
     ],
     outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
   )
-  if not has_flex_flex:
-    return
-
   if run_bvh:
     if bvh_stream is not None:
       wp.wait_stream(bvh_stream)
@@ -2542,7 +2554,7 @@ def ipc_discover_candidates(
       outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
       block_dim=128,
     )
-  else:
+  elif has_flex_flex:
     wp.launch(
       _ipc_cand_vert_tri_kernel(warn_overflow),
       dim=(d.nworld, m.nflexvert, m.nflexelem),
@@ -2593,6 +2605,8 @@ def ipc_discover_candidates(
       ],
       outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
     )
+
+  wp.launch(_record_ipc_nccd, dim=1, inputs=[ws.ncand], outputs=[d.nccd])
 
 
 @wp.kernel

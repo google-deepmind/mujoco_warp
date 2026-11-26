@@ -899,7 +899,7 @@ class CollisionContext:
     spec_pair_table: open-addressed pair hash table (table_size,)
     spec_fast_cid: compacted fast broadphase pairs  (naconmax,)
     spec_pair_state: per-pair speculative state     (naconmax,)
-    spec_state: speculative pass counters           (4,)
+    spec_state: speculative pass counters           (5,)
     sensor_collision_due: per-world due mask        (nworld,)
     packed_candidate_indices: broadphase ids by pair type (naconmax,)
     bucket_offsets: CSR offsets into packed candidates    (npairtype + 1,)
@@ -1110,6 +1110,20 @@ def flex_bvh_refit(
   child2 = adr + child[1]
   bvh_lower_out[worldid, nodeid] = wp.min(bvh_lower_out[worldid, child1], bvh_lower_out[worldid, child2])
   bvh_upper_out[worldid, nodeid] = wp.max(bvh_upper_out[worldid, child1], bvh_upper_out[worldid, child2])
+
+
+@wp.kernel
+def reduce_max_nccd(
+  # In:
+  ccd_count_in: wp.array[int],
+  # Out:
+  ccd_max_out: wp.array[int],
+):
+  """Updates ccd_max_out[0] with the max uncapped CCD count across ccd_count_in."""
+  m = ccd_max_out[0]
+  for i in range(ccd_count_in.shape[0]):
+    m = wp.max(m, ccd_count_in[i])
+  ccd_max_out[0] = m
 
 
 def create_collision_context(naconmax: int) -> CollisionContext:

@@ -687,6 +687,7 @@ class TypesTest(parameterized.TestCase):
       "njmax_nnz",
       "nacon",
       "ncollision",
+      "nccd",
       "flex_aabb_min",
       "flex_aabb_max",
       "flexnode_xpos",
@@ -879,6 +880,7 @@ class TypesTest(parameterized.TestCase):
       "njmax_nnz",
       "nacon",
       "ncollision",
+      "nccd",
       "island_order",
       "island_groups",
     }
