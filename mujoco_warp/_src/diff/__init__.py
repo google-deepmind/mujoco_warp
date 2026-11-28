@@ -133,9 +133,7 @@ def clone_nograd(d: types.Data) -> types.Data:
 
   def clone(value):
     if isinstance(value, wp.array):
-      array = wp.clone(value)
-      array.requires_grad = False
-      return array
+      return wp.clone(value, requires_grad=False)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
       return dataclasses.replace(
         value, **{field.name: clone(getattr(value, field.name)) for field in dataclasses.fields(value)}
