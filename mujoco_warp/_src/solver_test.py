@@ -33,6 +33,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import island
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
 
 # tolerance for difference between MuJoCo and MJWarp solver calculations - mostly
@@ -3979,7 +3980,9 @@ class CompactSolverTest(parameterized.TestCase):
     solver.init_context(m3, d3, ctx3, grad=True)
     # Contact/equality DOFs have larger total diagonal -> strictly smaller 1/diag than qHDiagInv
     self.assertTrue(np.any(ctx3.tw_diag.numpy()[0] < d3.qHDiagInv.numpy()[0] - 1e-6))
-    np.testing.assert_allclose(d3.qacc.numpy()[0], mjd3.qacc, atol=1e-3, rtol=1e-2)
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if util_pkg.check_version("mujoco>=4.0.2"):
+      np.testing.assert_allclose(d3.qacc.numpy()[0], mjd3.qacc, atol=1e-3, rtol=1e-2)
 
   @parameterized.product(nworld=(1, 2), solver_type=(SolverType.CG, SolverType.NEWTON))
   def test_discrete_solve_reused_context_refreshes_efm_con(self, nworld, solver_type):

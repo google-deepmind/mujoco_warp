@@ -2178,9 +2178,14 @@ class DerivativeTest(parameterized.TestCase):
     mjw.forward(m, d)
     _, _, efm_con_scale, _, _ = derivative.build_efm_contact(m, d)
     scales = efm_con_scale.numpy()
-    active_scales = scales[scales > 0]
-    self.assertGreater(len(active_scales), 0)
-    np.testing.assert_allclose(active_scales, 2.0, atol=1e-5)
+    normal_scales = scales[0::3]
+    active_normal_scales = normal_scales[normal_scales > 0]
+    self.assertGreater(len(active_normal_scales), 0)
+    np.testing.assert_allclose(active_normal_scales, 2.0, atol=1e-5)
+    tan_scales = np.concatenate([scales[1::3], scales[2::3]])
+    active_tan_scales = tan_scales[tan_scales > 0]
+    self.assertGreater(len(active_tan_scales), 0)
+    self.assertTrue(np.all(active_tan_scales <= 2.0 + 1e-5))
     if nworld == 2:
       self.assertFalse(np.allclose(d.qfrc_spring.numpy()[0], d.qfrc_spring.numpy()[1]))
 
@@ -2279,7 +2284,7 @@ class DerivativeTest(parameterized.TestCase):
     mjw.forward(m, d)
     nacon = d.nacon.numpy()[0]
     efm_con = derivative.build_efm_contact(m, d)
-    con_dof, con_val, con_scale, con_force, con_nnz = (x.numpy()[:nacon] for x in efm_con)
+    con_dof, con_val, con_scale, con_force, con_nnz = (x.numpy()[: 3 * nacon] for x in efm_con)
     con_pos = d.contact.pos.numpy()[:nacon]
     con_elem = d.contact.elem.numpy()[:nacon]
     con_worldid = d.contact.worldid.numpy()[:nacon]
@@ -2288,19 +2293,24 @@ class DerivativeTest(parameterized.TestCase):
       mjd.qpos[:] = d.qpos.numpy()[worldid]
       mujoco.mj_forward(mjm, mjd)
 
-      # MuJoCo C rows, packed [nnz, conid, colind...] and [scale, force, val...]
+      # MuJoCo C rows, packed [nnz, conid, colind...] and [scale, force, val...];
+      # conid >= 0 is normal row, ~conid (< 0) are tangent friction rows
       rows = {}
+      tan_rows = {}
       adr = 0
       while adr < mjd.nefmcon:
-        nnz, conid = mjd.efm_con_ind[adr], mjd.efm_con_ind[adr + 1]
+        nnz, tag = int(mjd.efm_con_ind[adr]), int(mjd.efm_con_ind[adr + 1])
         row = np.zeros(mjm.nv)
         row[mjd.efm_con_ind[adr + 2 : adr + 2 + nnz]] = mjd.efm_con_val[adr + 2 : adr + 2 + nnz]
-        rows[conid] = (mjd.efm_con_val[adr], mjd.efm_con_val[adr + 1], row)
+        if tag >= 0:
+          rows[tag] = (mjd.efm_con_val[adr], mjd.efm_con_val[adr + 1], row)
+        elif mjd.efm_con_val[adr] > 0:
+          tan_rows.setdefault(~tag, []).append((mjd.efm_con_val[adr], mjd.efm_con_val[adr + 1], row))
         adr += 2 + nnz
 
-      # each MuJoCo Warp row matches the C row of the contact with the same element and position
+      # each MuJoCo Warp contact matches C rows of the contact with same element and position
       nelem = 0
-      for i in np.nonzero((con_worldid == worldid) & (con_nnz > 0))[0]:
+      for i in np.nonzero((con_worldid == worldid) & (con_nnz[0::3] > 0))[0]:
         match = [
           c
           for c in rows
@@ -2308,11 +2318,26 @@ class DerivativeTest(parameterized.TestCase):
         ]
         self.assertLen(match, 1)
         scale, force, row = rows[match[0]]
+        r0 = 3 * i
         row_warp = np.zeros(mjm.nv)
-        row_warp[con_dof[i, : con_nnz[i]]] = con_val[i, : con_nnz[i]]
-        _assert_eq(con_scale[i], scale, "scale")
-        _assert_eq(con_force[i], force, "force")
+        row_warp[con_dof[r0, : con_nnz[r0]]] = con_val[r0, : con_nnz[r0]]
+        _assert_eq(con_scale[r0], scale, "scale")
+        _assert_eq(con_force[r0], force, "force")
         _assert_eq(row_warp, row, "row")
+        # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+        if util_pkg.check_version("mujoco>=4.0.2"):
+          c_tans = tan_rows.get(match[0], [])
+          w_tans = []
+          for r in (r0 + 1, r0 + 2):
+            if con_scale[r] > 0 and con_nnz[r] > 0:
+              rw = np.zeros(mjm.nv)
+              rw[con_dof[r, : con_nnz[r]]] = con_val[r, : con_nnz[r]]
+              w_tans.append((con_scale[r], con_force[r], rw))
+          self.assertLen(w_tans, len(c_tans))
+          for (sw, fw, rw), (sc, fc, rc) in zip(w_tans, c_tans):
+            _assert_eq(sw, sc, "tan_scale")
+            _assert_eq(fw, fc, "tan_force")
+            _assert_eq(rw, rc, "tan_row")
         nelem += (con_elem[i] >= 0).any()
       self.assertGreater(nelem, 0)
 
@@ -2473,6 +2498,157 @@ class DerivativeTest(parameterized.TestCase):
     if count == 6 and not constrained:
       mjw.step(m, d)
       self.assertFalse(np.isnan(d.qpos.numpy()).any())
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(solver=("CG", "Newton"), condim=(1, 3), nworld=(1, 2))
+  def test_passive_flex_contact_friction(self, solver, condim, nworld):
+    """Passive flex contact lagged Coulomb friction matches MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="{solver}" integrator="discrete"/>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1" friction="0.6" condim="{condim}"/>
+          <flexcomp name="cloth" type="grid" dim="2" count="3 3 1" spacing="0.05 0.05 1"
+            pos="0 0 0.004" radius="0.005" mass="0.09">
+            <contact passive="true" selfcollide="none" friction="0.6" condim="{condim}"/>
+            <elasticity young="1e3" poisson="0.3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    # World 0 slides tangentially in persistent contact (dist = -0.001, vel_z = 0).
+    # For nworld == 2, give world 1 downward impact speed (vel_z = -0.6, dist - h*vel_z > 0)
+    # on vertices 0..3 (first-impact gate) and higher tangential slip on vertices 4..8.
+    rng = np.random.default_rng(7)
+    qvel = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel[0, 0::3] = 0.25
+    qvel[0, 1::3] = -0.15 + 0.02 * rng.standard_normal(mjm.nflexvert)
+    if nworld == 2:
+      qvel[1, :] = qvel[0, :] * 1.8
+      qvel[1, 2:12:3] = -0.6
+    d.qvel.assign(qvel)
+
+    mjds = [mjd]
+    mjd.qvel[:] = qvel[0]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = d.qpos.numpy()[1]
+      mjd1.qvel[:] = qvel[1]
+      mjds.append(mjd1)
+
+    d.qfrc_spring.fill_(wp.inf)
+    d.qfrc_damper.fill_(wp.inf)
+    d.qfrc_passive.fill_(wp.inf)
+    d.efm_c.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+
+    mjw.forward(m, d)
+    qfrc_spring = d.qfrc_spring.numpy()
+    qfrc_damper = d.qfrc_damper.numpy()
+    qfrc_passive = d.qfrc_passive.numpy()
+    efm_c = d.efm_c.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qacc = d.qacc.numpy()
+
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjds[w])
+      _assert_eq(qfrc_spring[w], mjds[w].qfrc_spring, f"qfrc_spring_{w}")
+      _assert_eq(qfrc_damper[w], mjds[w].qfrc_damper, f"qfrc_damper_{w}")
+      _assert_eq(qfrc_passive[w], mjds[w].qfrc_passive, f"qfrc_passive_{w}")
+      _assert_eq(efm_c[w], mjds[w].efm_c, f"efm_c_{w}")
+      tol = 5e-4
+      scale = max(1.0, float(np.abs(mjds[w].qacc_smooth).max()))
+      np.testing.assert_allclose(qacc_smooth[w], mjds[w].qacc_smooth, rtol=tol, atol=tol * scale, err_msg=f"qacc_smooth_{w}")
+      np.testing.assert_allclose(qacc[w], mjds[w].qacc, rtol=tol, atol=tol * scale, err_msg=f"qacc_{w}")
+      if condim == 3:
+        self.assertLess(float(np.sum(qfrc_damper[w, 0::3])), 0.0)
+      else:
+        np.testing.assert_allclose(qfrc_damper[w], 0.0, atol=1e-7)
+
+    if condim == 3:
+      self.assertTrue(np.all(qacc[0, 0::3] < -10.0))
+    else:
+      self.assertTrue(np.all(np.abs(qacc[0, 0::3]) < 1e-2))
+
+    self.assertEqual(m.efm_con_stride, 3 if condim >= 3 else 1)
+    efm_con_ref = derivative.build_efm_contact(m, d)
+    nrowmax = m.efm_con_stride * d.naconmax
+    self.assertEqual(efm_con_ref[0].shape[0], nrowmax)
+
+    # Verify _eff_contact_build overwrites stale nnz/scale/force on reused dirty buffers
+    # (including cid >= nacon and first-impact/inactive tangent rows).
+    dirty_dof = wp.full((nrowmax, m.efm_con_max_dof), -1, dtype=int)
+    dirty_val = wp.full((nrowmax, m.efm_con_max_dof), 999.0, dtype=float)
+    dirty_scale = wp.full(nrowmax, 999.0, dtype=float)
+    dirty_force = wp.full(nrowmax, 999.0, dtype=float)
+    dirty_nnz = wp.full(nrowmax, 99, dtype=int)
+    wp.launch(
+      derivative.passive._eff_contact_build,
+      dim=d.naconmax,
+      inputs=[
+        m.opt.timestep,
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.body_simple,
+        m.jnt_dofadr,
+        m.dof_parentid,
+        m.geom_type,
+        m.flex_dim,
+        m.flex_vertadr,
+        m.flex_elemadr,
+        m.flex_elemnum,
+        m.flex_elemdataadr,
+        m.flex_plasticadr,
+        m.flex_vertbodyid,
+        m.flex_elem,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.efm_con_max_dof,
+        m.efm_con_stride,
+        m.flex_rod_has_twist,
+        m.flex_rod_edgeadr,
+        m.flex_rod_edgenum,
+        m.flex_rodedge_jnt,
+        m.flex_elem_rodedge,
+        m.flex_vert_rodelem,
+        d.qvel,
+        d.plastic,
+        d.subtree_com,
+        d.cdof,
+        d.flexvert_xpos,
+        d.M,
+        d.contact.dist,
+        d.contact.pos,
+        d.contact.frame,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.geom,
+        d.contact.flex,
+        d.contact.elem,
+        d.contact.vert,
+        d.contact.worldid,
+        d.contact.type,
+        d.nacon,
+      ],
+      outputs=[dirty_dof, dirty_val, dirty_scale, dirty_force, dirty_nnz],
+    )
+    np.testing.assert_array_equal(dirty_nnz.numpy(), efm_con_ref[4].numpy())
+    np.testing.assert_array_equal(dirty_scale.numpy(), efm_con_ref[2].numpy())
+    np.testing.assert_array_equal(dirty_force.numpy(), efm_con_ref[3].numpy())
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+      if condim == 3:
+        # Vertices 0..3 in world 1 had dist - h*vel_z > 0 (first impact): zero damper force
+        np.testing.assert_allclose(qfrc_damper[1, :12], 0.0, atol=1e-6)
 
   @parameterized.parameters(
     mujoco.mjtJacobian.mjJAC_DENSE,
@@ -3278,7 +3454,9 @@ class DerivativeTest(parameterized.TestCase):
     mjw.forward(m, d)
 
     self.assertEqual(int(d.nefc.numpy()[0]), mjd.nefc)
-    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if util_pkg.check_version("mujoco>=4.0.2"):
+      _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
     if nworld == 2:
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
