@@ -731,8 +731,9 @@ class DeterminismTest(parameterized.TestCase):
       qvel_noise=0.1,
       ctrl_noise=0.5,
     )
-    # stiff passive contacts amplify differences in summation order
-    self._check_scene(mjm, m, d, covers, replay=True, tol=1e-2)
+    # stiff passive contacts (normal + friction) amplify float32 summation-order differences over
+    # 3 steps, especially through eff_solve PCG under CG
+    self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
   @parameterized.named_parameters(*_CONTACT_CASES)
   def test_contact(self, overrides, covers):
