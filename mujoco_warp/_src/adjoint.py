@@ -31,6 +31,7 @@ import warp as wp
 from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import collision_adjoint
 from mujoco_warp._src import collision_convex_adjoint
+from mujoco_warp._src import collision_flex_adjoint
 from mujoco_warp._src import constraint_adjoint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import diff
@@ -40,6 +41,7 @@ from mujoco_warp._src import io
 from mujoco_warp._src import math
 from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import smooth
+from mujoco_warp._src import smooth_flex_adjoint
 from mujoco_warp._src import smooth_kinematics_adjoint
 from mujoco_warp._src import solver
 from mujoco_warp._src.types import H_ONE_TILE_MAX
@@ -96,6 +98,7 @@ _SCRATCH_FIELDS_TO_ZERO = (
   "adj_efc_pos",
   "adj_contact_pos",
   "adj_contact_frame",
+  "res_flexvert_xpos",
   "adj_subtree_com",
   "adj_cdof",
   # Constraint-parameter accumulators.
@@ -135,6 +138,8 @@ def _model_supported(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
 
   reasons = []
   unsupported_parameters = set()
+  if m.nflex:
+    reasons.extend(smooth_flex_adjoint.model_reasons(m))
   if (
     m.nu != m.nactuator
     or np.any(m.actuator_ctrlnum.numpy() != 1)
@@ -235,7 +240,7 @@ def _create_backward_context(m: Model, d: Data) -> BackwardContext:
   return BackwardContext(
     solver_ctx=solver._create_solver_context(m, d),
     scratch=adjoint_util._clone_nograd(d),
-    collision_convex_ctx=collision_convex_adjoint.create_collision_convex_backward_context(m, d),
+    collision_ctx=collision_convex_adjoint.create_collision_backward_context(m, d),
     **arrays,
   )
 
@@ -250,8 +255,6 @@ def _assert_step_supported(m: Model):
     raise NotImplementedError("adjoint.step_backward does not support the noslip solver")
   if m.opt.integrator not in (IntegratorType.EULER, IntegratorType.IMPLICITFAST):
     raise NotImplementedError("adjoint.step_backward supports only Euler and implicitfast")
-  if m.nflex:
-    raise NotImplementedError("adjoint.step_backward does not support flex contacts")
   if m.opt.cone not in (ConeType.ELLIPTIC, ConeType.PYRAMIDAL):
     raise NotImplementedError("adjoint.step_backward supports only elliptic and pyramidal cones")
   if m.flg_adhesion:
@@ -262,8 +265,8 @@ def _assert_step_supported(m: Model):
     raise NotImplementedError("adjoint.step_backward does not support caller-supplied contacts (run_collision_detection=False)")
   if (m.opt.enableflags & EnableBit.SLEEP) and not (m.opt.disableflags & DisableBit.ISLAND):
     raise NotImplementedError("adjoint.step_backward does not support sleep")
-  if m.eq_connect_adr.size or m.eq_wld_adr.size or m.ntendon or m.nflex:
-    raise NotImplementedError("adjoint.step_backward does not support connect/weld equality, tendon, or flex constraint rows")
+  if m.eq_connect_adr.size or m.eq_wld_adr.size or m.ntendon:
+    raise NotImplementedError("adjoint.step_backward does not support connect/weld equality or tendon constraint rows")
   callbacks = []
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     callbacks.append("control")
@@ -365,6 +368,7 @@ def _residual_constraint(
       m.dof_solimp,
       m.dof_frictionloss,
       m.dof_invweight0,
+      m.eq_type,
       m.eq_obj1id,
       m.eq_obj2id,
       m.eq_solref,
@@ -492,6 +496,8 @@ def contact_constraint_backward(
 ):
   """Accumulates the contact residual VJP in input position and velocity space."""
   _residual_contact(m, d, d_bwd, lam, res_qvel, bc)
+  if m.nflex:
+    collision_flex_adjoint.residual(m, d_bwd, lam, bc)
   collision_adjoint.contact_qpos_vjp(
     m,
     d_bwd,
@@ -548,6 +554,8 @@ def forward_backward_ift(m: Model, d: Data, d_bwd: Data, adj_qacc: wp.array, bc:
   forward_adjoint.smooth_qvel_backward(m, d, d_bwd, lam, bc.adj_qvel, bc)
   forward_adjoint.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
   smooth_params_backward(m, d, d_bwd, lam, bc)
+  if m.nflex:
+    smooth_flex_adjoint.backward(m, d_bwd, lam, bc)
 
 
 _STEP_IN_FIELDS = (
@@ -571,27 +579,31 @@ _STEP_USER_FIELDS = (
   "mocap_quat",
 )
 _STEP_MODEL_FIELDS = (
-  "body_mass",
-  "body_inertia",
-  "body_ipos",
-  "body_iquat",
-  "dof_armature",
-  "dof_damping",
-  "jnt_stiffness",
-  "jnt_stiffnesspoly",
-  "qpos_spring",
-  "jnt_solref",
-  "jnt_solimp",
-  "dof_solref",
-  "dof_solimp",
-  "dof_frictionloss",
-  "eq_solref",
-  "eq_solimp",
-  "geom_friction",
-  "pair_friction",
+  (
+    "body_mass",
+    "body_inertia",
+    "body_ipos",
+    "body_iquat",
+    "dof_armature",
+    "dof_damping",
+    "jnt_stiffness",
+    "jnt_stiffnesspoly",
+    "qpos_spring",
+    "jnt_solref",
+    "jnt_solimp",
+    "dof_solref",
+    "dof_solimp",
+    "dof_frictionloss",
+    "eq_solref",
+    "eq_solimp",
+    "geom_friction",
+    "pair_friction",
+  )
+  + smooth_flex_adjoint.PARAMETER_FIELDS
+  + collision_flex_adjoint.PARAMETER_FIELDS
 )
-_KINEMATICS_IN_FIELDS = ("qpos", "mocap_pos", "mocap_quat")
-_KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
+_KINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
+_KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat", "flexvert_xpos", "flexnode_xpos")
 
 
 def _has_kinematics_grad(d: Data) -> bool:
@@ -658,6 +670,8 @@ def _accum_kinematics_adjoints(
   adj_site_xpos_out: wp.array2d[wp.vec3],
   adj_xpos_out: wp.array2d[wp.vec3],
   adj_xquat_out: wp.array2d[wp.quat],
+  adj_flexvert_xpos_out: wp.array2d[wp.vec3],
+  adj_flexnode_xpos_out: wp.array2d[wp.vec3],
 ):
   w, i = wp.tid()
   if adj_qpos_out and i < adj_qpos_out.shape[1]:
@@ -672,6 +686,10 @@ def _accum_kinematics_adjoints(
     adj_xpos_out[w, i] = wp.vec3()
   if adj_xquat_out and i < adj_xquat_out.shape[1]:
     adj_xquat_out[w, i] = wp.quat(0.0, 0.0, 0.0, 0.0)
+  if adj_flexvert_xpos_out and i < adj_flexvert_xpos_out.shape[1]:
+    adj_flexvert_xpos_out[w, i] = wp.vec3()
+  if adj_flexnode_xpos_out and i < adj_flexnode_xpos_out.shape[1]:
+    adj_flexnode_xpos_out[w, i] = wp.vec3()
 
 
 def _write_kinematics_adjoints(d: Data, bc: BackwardContext):
@@ -683,6 +701,8 @@ def _write_kinematics_adjoints(d: Data, bc: BackwardContext):
     d.site_xpos.grad,
     d.xpos.grad,
     d.xquat.grad,
+    d.flexvert_xpos.grad,
+    d.flexnode_xpos.grad,
   ]
   wp.launch(
     _accum_kinematics_adjoints,
@@ -719,6 +739,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     nacon=d_out.nacon,
     qpos=d.qpos,
     qvel=d.qvel,
+    eq_active=d.eq_active,
     ctrl=d.ctrl,
     mocap_pos=d.mocap_pos,
     mocap_quat=d.mocap_quat,
@@ -767,6 +788,9 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
       solimp=d_out.contact.solimp,
       dim=d_out.contact.dim,
       geom=d_out.contact.geom,
+      flex=d_out.contact.flex,
+      elem=d_out.contact.elem,
+      vert=d_out.contact.vert,
       efc_address=d_out.contact.efc_address,
       worldid=d_out.contact.worldid,
       geomcollisionid=d_out.contact.geomcollisionid,
@@ -797,6 +821,8 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     # Step backward needs kinematics and COM values computed from d.qpos.
     smooth.kinematics(m, d_bwd)
     smooth.com_pos(m, d_bwd)
+  if m.nflex:
+    smooth.flex(m, d_bwd)
   # Keep the force layout before integration modifies qDeriv's free-body blocks.
   derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv)
   wp.launch(
@@ -854,7 +880,13 @@ def fwd_kinematics_backward(m: Model, d: Data, bc: BackwardContext | None = None
     return
   bc = bc or _ACTIVE_BACKWARD_CONTEXT.get() or _create_backward_context(m, d)
   d_bwd = fwd_kinematics_backward_scratch(d, bc)
-  smooth.kinematics1(m, d_bwd)
+  if m.nflex:
+    smooth.kinematics(m, d_bwd)
+    smooth.com_pos(m, d_bwd)
+  else:
+    smooth.kinematics1(m, d_bwd)
+  if m.nflex:
+    smooth.flex(m, d_bwd)
   forward_adjoint.kinematics_backward(m, d, d_bwd, bc)
   _write_kinematics_adjoints(d, bc)
 
@@ -872,8 +904,9 @@ def enable_grad() -> None:
 
   Declared Data inputs and outputs receive gradient buffers automatically; Model parameters
   remain opt-in via requires_grad.
-  Kinematic output gradients support site_xpos, xpos, and xquat. Step computes these
-  before integration; call fwd_kinematics on the output to refresh them using the updated qpos.
+  Kinematic output gradients support body/site poses and flex vertex/node
+  positions. Step computes these before integration. Call fwd_kinematics on the output to refresh
+  them at the updated qpos.
 
   Backward reductions are nondeterministic, regardless of forward determinism options.
   """

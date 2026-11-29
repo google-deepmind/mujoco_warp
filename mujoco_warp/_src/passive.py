@@ -1201,6 +1201,12 @@ def stretch_edge_vectors(vert_xpos: mat43, dim: int) -> mat63:
 
 
 @wp.func
+def stretch_elongation_scalar(deformed: float, reference: float) -> float:
+  """Squared-length change without subtracting nearly equal rounded squares."""
+  return (deformed - reference) * (deformed + reference)
+
+
+@wp.func
 def stretch_elongation(
   # Model:
   flex_elemedge: wp.array[int],
@@ -1220,7 +1226,7 @@ def stretch_elongation(
     e_idx = edge_adr + flex_elemedge[elemedge_adr + e]
     deformed = flexedge_length_in[worldid, e_idx]
     reference = flexedge_length0[e_idx]
-    val = deformed * deformed - reference * reference
+    val = stretch_elongation_scalar(deformed, reference)
     if padr >= 0:
       val -= plastic_in[worldid, padr + e]
     elongation[e] = val

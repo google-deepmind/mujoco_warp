@@ -25,6 +25,7 @@ from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ConstraintState
 from mujoco_warp._src.types import ConstraintType
+from mujoco_warp._src.types import EqType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec10
@@ -117,6 +118,7 @@ def _constraint_residual(is_sparse: bool, param_grad: bool):
     dof_solimp: wp.array2d[vec5],
     dof_frictionloss: wp.array2d[float],
     dof_invweight0: wp.array2d[float],
+    eq_type: wp.array[int],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
     eq_solref: wp.array2d[wp.vec2],
@@ -158,6 +160,8 @@ def _constraint_residual(is_sparse: bool, param_grad: bool):
     if row >= nefc_in[w]:
       return
     ty = efc_type_in[w, row]
+    if ty == ConstraintType.EQUALITY and eq_type[efc_id_in[w, row]] != EqType.JOINT:
+      return
     if ty != ConstraintType.EQUALITY and ty != ConstraintType.LIMIT_JOINT and ty != ConstraintType.FRICTION_DOF:
       return
     st = efc_state_in[w, row]

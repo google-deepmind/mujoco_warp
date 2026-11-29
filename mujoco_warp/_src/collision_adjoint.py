@@ -17,6 +17,7 @@
 import warp as wp
 
 from mujoco_warp._src import collision_convex_adjoint
+from mujoco_warp._src import collision_flex_adjoint
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth_kinematics_adjoint
@@ -611,7 +612,7 @@ def contact_qpos_vjp(
   )
   bc.res_geom_xpos.zero_()
   bc.res_geom_xquat.zero_()
-  ctx = bc.collision_convex_ctx
+  ctx = bc.collision_ctx
   if ctx is not None:
     ctx.overflow.zero_()
     collision_convex_adjoint.hfield_contact_witness(m, d_out, ctx)
@@ -655,6 +656,8 @@ def contact_qpos_vjp(
     ],
     outputs=[m.geom_size.grad, bc.res_geom_xpos, bc.res_geom_xquat, d_out.contact.includemargin.grad],
   )
+  if m.nflex:
+    collision_flex_adjoint.geometry(m, d_out, bc)
   smooth_kinematics_adjoint.kinematics_qpos_vjp(
     m,
     d_out,

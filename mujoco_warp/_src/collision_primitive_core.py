@@ -1885,86 +1885,147 @@ def cylinder_triangle(
   ab_len_sq = 4.0 * cylinder_half_height * cylinder_half_height
 
   for vi in range(3):
-    if cnt >= 2:
-      break
+    if cnt < 2:
+      vert = wp.vec3(0.0)
+      if vi == 0:
+        vert = t1
+      elif vi == 1:
+        vert = t2
+      else:
+        vert = t3
 
-    vert = wp.vec3(0.0)
-    if vi == 0:
-      vert = t1
-    elif vi == 1:
-      vert = t2
-    else:
-      vert = t3
+      vec = vert - p1
+      t_param = wp.dot(vec, ab) / wp.max(MJ_MINVAL, ab_len_sq)
 
-    vec = vert - p1
-    t_param = wp.dot(vec, ab) / wp.max(MJ_MINVAL, ab_len_sq)
+      if t_param > MJ_MINVAL and t_param < 1.0 - MJ_MINVAL:
+        closest = p1 + ab * t_param
+        diff = vert - closest
+        dist_raw = wp.length(diff)
 
-    if t_param > MJ_MINVAL and t_param < 1.0 - MJ_MINVAL:
-      closest = p1 + ab * t_param
-      diff = vert - closest
+        if dist_raw < cylinder_radius + tri_radius:
+          if dist_raw > MJ_MINVAL:
+            nrm = diff / dist_raw
+            d = dist_raw - cylinder_radius - tri_radius
+            p = (closest + vert + nrm * (cylinder_radius - tri_radius)) * 0.5
+          else:
+            dist_to_side = cylinder_radius
+            dist_to_p2 = (1.0 - t_param) * wp.sqrt(ab_len_sq)
+            dist_to_p1 = t_param * wp.sqrt(ab_len_sq)
+
+            if dist_to_p2 < dist_to_side and dist_to_p2 < dist_to_p1:
+              nrm = cylinder_axis
+              d = -dist_to_p2 - tri_radius
+              p = vert
+            elif dist_to_p1 < dist_to_side:
+              nrm = -cylinder_axis
+              d = -dist_to_p1 - tri_radius
+              p = vert
+            else:
+              tri_normal = wp.normalize(wp.cross(t2 - t1, t3 - t1))
+              nrm = tri_normal
+              d = -cylinder_radius - tri_radius
+              p = closest
+
+          if cnt == 0:
+            dist1 = d
+            pos1 = p
+            nrm1 = nrm
+          else:
+            dist2 = d
+            pos2 = p
+            nrm2 = nrm
+          cnt += 1
+      elif t_param <= MJ_MINVAL:
+        diff = vert - p1
+        signed_dist = wp.dot(diff, cylinder_axis)
+        perp = diff - cylinder_axis * signed_dist
+        perp_len = wp.length(perp)
+
+        if perp_len < cylinder_radius:
+          d = -signed_dist - tri_radius
+          nrm = -cylinder_axis
+          p = vert - nrm * (tri_radius + d * 0.5)
+          if cnt == 0:
+            dist1 = d
+            pos1 = p
+            nrm1 = nrm
+          else:
+            dist2 = d
+            pos2 = p
+            nrm2 = nrm
+          cnt += 1
+        elif perp_len < cylinder_radius + tri_radius:
+          edge_dir = perp / perp_len
+          edge_point = p1 + edge_dir * cylinder_radius
+          diff_to_edge = vert - edge_point
+          dist_raw = wp.length(diff_to_edge)
+          if dist_raw > MJ_MINVAL:
+            nrm = diff_to_edge / dist_raw
+            d = dist_raw - tri_radius
+            p = vert - nrm * (tri_radius + d * 0.5)
+            if cnt == 0:
+              dist1 = d
+              pos1 = p
+              nrm1 = nrm
+            else:
+              dist2 = d
+              pos2 = p
+              nrm2 = nrm
+            cnt += 1
+      else:
+        diff = vert - p2
+        signed_dist = wp.dot(diff, cylinder_axis)
+        perp = diff - cylinder_axis * signed_dist
+        perp_len = wp.length(perp)
+
+        if perp_len < cylinder_radius:
+          d = signed_dist - tri_radius
+          nrm = cylinder_axis
+          p = vert - nrm * (tri_radius + d * 0.5)
+          if cnt == 0:
+            dist1 = d
+            pos1 = p
+            nrm1 = nrm
+          else:
+            dist2 = d
+            pos2 = p
+            nrm2 = nrm
+          cnt += 1
+        elif perp_len < cylinder_radius + tri_radius:
+          edge_dir = perp / perp_len
+          edge_point = p2 + edge_dir * cylinder_radius
+          diff_to_edge = vert - edge_point
+          dist_raw = wp.length(diff_to_edge)
+          if dist_raw > MJ_MINVAL:
+            nrm = diff_to_edge / dist_raw
+            d = dist_raw - tri_radius
+            p = vert - nrm * (tri_radius + d * 0.5)
+            if cnt == 0:
+              dist1 = d
+              pos1 = p
+              nrm1 = nrm
+            else:
+              dist2 = d
+              pos2 = p
+              nrm2 = nrm
+            cnt += 1
+
+  # edge-vs-segment checks
+  for edge_idx in range(3):
+    if cnt < 2:
+      u = t1 if edge_idx == 0 else (t2 if edge_idx == 1 else t3)
+      v = t2 if edge_idx == 0 else (t3 if edge_idx == 1 else t1)
+
+      closest_axis, closest_edge = closest_segment_to_segment_points(p1, p2, u, v)
+      diff = closest_edge - closest_axis
       dist_raw = wp.length(diff)
 
       if dist_raw < cylinder_radius + tri_radius:
         if dist_raw > MJ_MINVAL:
           nrm = diff / dist_raw
           d = dist_raw - cylinder_radius - tri_radius
-          p = (closest + vert + nrm * (cylinder_radius - tri_radius)) * 0.5
-        else:
-          dist_to_side = cylinder_radius
-          dist_to_p2 = (1.0 - t_param) * wp.sqrt(ab_len_sq)
-          dist_to_p1 = t_param * wp.sqrt(ab_len_sq)
+          p = (closest_axis + closest_edge + nrm * (cylinder_radius - tri_radius)) * 0.5
 
-          if dist_to_p2 < dist_to_side and dist_to_p2 < dist_to_p1:
-            nrm = cylinder_axis
-            d = -dist_to_p2 - tri_radius
-            p = vert
-          elif dist_to_p1 < dist_to_side:
-            nrm = -cylinder_axis
-            d = -dist_to_p1 - tri_radius
-            p = vert
-          else:
-            tri_normal = wp.normalize(wp.cross(t2 - t1, t3 - t1))
-            nrm = tri_normal
-            d = -cylinder_radius - tri_radius
-            p = closest
-
-        if cnt == 0:
-          dist1 = d
-          pos1 = p
-          nrm1 = nrm
-        else:
-          dist2 = d
-          pos2 = p
-          nrm2 = nrm
-        cnt += 1
-    elif t_param <= MJ_MINVAL:
-      diff = vert - p1
-      signed_dist = wp.dot(diff, cylinder_axis)
-      perp = diff - cylinder_axis * signed_dist
-      perp_len = wp.length(perp)
-
-      if perp_len < cylinder_radius:
-        d = -signed_dist - tri_radius
-        nrm = -cylinder_axis
-        p = vert - nrm * (tri_radius + d * 0.5)
-        if cnt == 0:
-          dist1 = d
-          pos1 = p
-          nrm1 = nrm
-        else:
-          dist2 = d
-          pos2 = p
-          nrm2 = nrm
-        cnt += 1
-      elif perp_len < cylinder_radius + tri_radius:
-        edge_dir = perp / perp_len
-        edge_point = p1 + edge_dir * cylinder_radius
-        diff_to_edge = vert - edge_point
-        dist_raw = wp.length(diff_to_edge)
-        if dist_raw > MJ_MINVAL:
-          nrm = diff_to_edge / dist_raw
-          d = dist_raw - tri_radius
-          p = vert - nrm * (tri_radius + d * 0.5)
           if cnt == 0:
             dist1 = d
             pos1 = p
@@ -1974,70 +2035,6 @@ def cylinder_triangle(
             pos2 = p
             nrm2 = nrm
           cnt += 1
-    else:
-      diff = vert - p2
-      signed_dist = wp.dot(diff, cylinder_axis)
-      perp = diff - cylinder_axis * signed_dist
-      perp_len = wp.length(perp)
-
-      if perp_len < cylinder_radius:
-        d = signed_dist - tri_radius
-        nrm = cylinder_axis
-        p = vert - nrm * (tri_radius + d * 0.5)
-        if cnt == 0:
-          dist1 = d
-          pos1 = p
-          nrm1 = nrm
-        else:
-          dist2 = d
-          pos2 = p
-          nrm2 = nrm
-        cnt += 1
-      elif perp_len < cylinder_radius + tri_radius:
-        edge_dir = perp / perp_len
-        edge_point = p2 + edge_dir * cylinder_radius
-        diff_to_edge = vert - edge_point
-        dist_raw = wp.length(diff_to_edge)
-        if dist_raw > MJ_MINVAL:
-          nrm = diff_to_edge / dist_raw
-          d = dist_raw - tri_radius
-          p = vert - nrm * (tri_radius + d * 0.5)
-          if cnt == 0:
-            dist1 = d
-            pos1 = p
-            nrm1 = nrm
-          else:
-            dist2 = d
-            pos2 = p
-            nrm2 = nrm
-          cnt += 1
-
-  # edge-vs-segment checks
-  for edge_idx in range(3):
-    if cnt >= 2:
-      break
-    u = t1 if edge_idx == 0 else (t2 if edge_idx == 1 else t3)
-    v = t2 if edge_idx == 0 else (t3 if edge_idx == 1 else t1)
-
-    closest_axis, closest_edge = closest_segment_to_segment_points(p1, p2, u, v)
-    diff = closest_edge - closest_axis
-    dist_raw = wp.length(diff)
-
-    if dist_raw < cylinder_radius + tri_radius:
-      if dist_raw > MJ_MINVAL:
-        nrm = diff / dist_raw
-        d = dist_raw - cylinder_radius - tri_radius
-        p = (closest_axis + closest_edge + nrm * (cylinder_radius - tri_radius)) * 0.5
-
-        if cnt == 0:
-          dist1 = d
-          pos1 = p
-          nrm1 = nrm
-        else:
-          dist2 = d
-          pos2 = p
-          nrm2 = nrm
-        cnt += 1
 
   return (
     wp.vec2(dist1, dist2),
@@ -2074,18 +2071,20 @@ def _segment_triangle(a: wp.vec3, b: wp.vec3, t1: wp.vec3, t2: wp.vec3, t3: wp.v
 
   # segment endpoints : triangle, a single point for a sphere
   point = a[0] == b[0] and a[1] == b[1] and a[2] == b[2]
-  for i in range(wp.where(point, 1, 2)):
-    end = a if i == 0 else b
-    w = tri_weights(end, t1, t2, t3)
-    y = w[0] * t1 + w[1] * t2 + w[2] * t3
-    dist2 = wp.length_sq(y - end)
-    if dist2 < best:
-      best = dist2
-      p = end
-      q = y
-      feature = 0
-      if w[0] > 0.0 and w[1] > 0.0 and w[2] > 0.0:
-        feature = 1
+  # Fixed bounds keep the selected values available in reverse-mode replay.
+  for i in range(2):
+    if i == 0 or not point:
+      end = a if i == 0 else b
+      w = tri_weights(end, t1, t2, t3)
+      y = w[0] * t1 + w[1] * t2 + w[2] * t3
+      dist2 = wp.length_sq(y - end)
+      if dist2 < best:
+        best = dist2
+        p = end
+        q = y
+        feature = 0
+        if w[0] > 0.0 and w[1] > 0.0 and w[2] > 0.0:
+          feature = 1
 
   # segment : triangle edges, which the triangle query covers for a point
   if point:
@@ -2094,18 +2093,19 @@ def _segment_triangle(a: wp.vec3, b: wp.vec3, t1: wp.vec3, t2: wp.vec3, t3: wp.v
     c = t1 if i == 0 else (t2 if i == 1 else t3)
     e = t2 if i == 0 else (t3 if i == 1 else t1)
     n, w0, w1 = _segment_weights(a, b, c, e)
-    for j in range(n):
-      ws = w0 if j == 0 else w1
-      x = a + ws[0] * (b - a)
-      y = c + ws[1] * (e - c)
-      dist2 = wp.length_sq(y - x)
-      if dist2 < best:
-        best = dist2
-        p = x
-        q = y
-        feature = 0
-        if n == 1 and ws[0] > 0.0 and ws[0] < 1.0 and ws[1] > 0.0 and ws[1] < 1.0:
-          feature = 2 + i
+    for j in range(2):
+      if j < n:
+        ws = w0 if j == 0 else w1
+        x = a + ws[0] * (b - a)
+        y = c + ws[1] * (e - c)
+        dist2 = wp.length_sq(y - x)
+        if dist2 < best:
+          best = dist2
+          p = x
+          q = y
+          feature = 0
+          if n == 1 and ws[0] > 0.0 and ws[0] < 1.0 and ws[1] > 0.0 and ws[1] < 1.0:
+            feature = 2 + i
 
   return best, p, q, feature
 
@@ -2156,29 +2156,28 @@ def _tet_sep_axis(a: wp.vec3, b: wp.vec3, tet: mat43, fnrm: mat43, sa: wp.vec4, 
     e = tet[j1] - tet[j0]
     axis = wp.cross(ab, e)
     norm2 = wp.dot(axis, axis)
-    if norm2 <= MJ_MINVAL * wp.dot(ab, ab) * wp.dot(e, e):
-      continue
-    axis = axis / wp.sqrt(norm2)
+    if not (norm2 <= MJ_MINVAL * wp.dot(ab, ab) * wp.dot(e, e)):
+      axis = axis / wp.sqrt(norm2)
 
-    # overlap of the segment and tetrahedron projections, translating along +axis or -axis
-    proja = wp.dot(axis, a)
-    projb = wp.dot(axis, b)
-    smin = wp.min(proja, projb)
-    smax = wp.max(proja, projb)
-    tmin = float(MJ_MAXVAL)
-    tmax = float(-MJ_MAXVAL)
-    for i in range(4):
-      proj = wp.dot(axis, tet[i])
-      tmin = wp.min(tmin, proj)
-      tmax = wp.max(tmax, proj)
-    if tmax - smin < depth:
-      depth = tmax - smin
-      nrm = -axis
-      edge = k
-    if smax - tmin < depth:
-      depth = smax - tmin
-      nrm = axis
-      edge = k
+      # overlap of the segment and tetrahedron projections, translating along +axis or -axis
+      proja = wp.dot(axis, a)
+      projb = wp.dot(axis, b)
+      smin = wp.min(proja, projb)
+      smax = wp.max(proja, projb)
+      tmin = float(MJ_MAXVAL)
+      tmax = float(-MJ_MAXVAL)
+      for i in range(4):
+        proj = wp.dot(axis, tet[i])
+        tmin = wp.min(tmin, proj)
+        tmax = wp.max(tmax, proj)
+      if tmax - smin < depth:
+        depth = tmax - smin
+        nrm = -axis
+        edge = k
+      if smax - tmin < depth:
+        depth = smax - tmin
+        nrm = axis
+        edge = k
 
   return depth, nrm, edge
 
@@ -2278,15 +2277,14 @@ def capsule_tetrahedron(
     face = int(0)
     feature = int(0)
     for i in range(4):
-      if sa[i] <= 0.0 and sb[i] <= 0.0:
-        continue
-      di2, pi, qi, fi = _segment_triangle(a, b, tet[(i + 1) % 4], tet[(i + 2) % 4], tet[(i + 3) % 4])
-      if di2 < dist2:
-        dist2 = di2
-        p = pi
-        q = qi
-        face = i
-        feature = fi
+      if not (sa[i] <= 0.0 and sb[i] <= 0.0):
+        di2, pi, qi, fi = _segment_triangle(a, b, tet[(i + 1) % 4], tet[(i + 2) % 4], tet[(i + 3) % 4])
+        if di2 < dist2:
+          dist2 = di2
+          p = pi
+          q = qi
+          face = i
+          feature = fi
     dist = wp.sqrt(dist2)
 
     if feature == 1:

@@ -3189,11 +3189,12 @@ class RenderContext:
 
 
 @dataclasses.dataclass
-class CollisionConvexBackwardContext:
-  """Reusable convex feature-recovery and heightfield replay workspace.
+class CollisionBackwardContext:
+  """Reusable collision feature-recovery and replay workspace.
 
   Feature and heightfield arrays are empty when their corresponding pair types are absent.
-  By default, EPA scratch is empty when every convex pair has smooth support maps.
+  EPA scratch is allocated only for pair types that require it.
+  Flex self-contact recovery reuses the same GJK/EPA buffers after rigid contact replay.
 
   For analytic heightfield replay, feature[0:2] are support IDs, feature[2] is the shared
   tangent dimension, and feature[3] packs three sampled cylinder IDs in two bits each.
@@ -3220,6 +3221,12 @@ class CollisionConvexBackwardContext:
     overflow: overflow bitmask (OverflowType)                       (nworld,)
     gjk_iterations: GJK iteration limit, from opt.ccd_iterations
     epa_iterations: EPA iteration limit, from opt.ccd_iterations
+    flex_vertices: temporary element support points                    (nflexcontact * 8, 3)
+    flex_feature0: first mesh/element's active support vertex indices   (nflexcontact, 3)
+    flex_feature1: second element's active support vertex indices       (nflexcontact, 3)
+    flex_weight0: first mesh/element's reference witness barycentrics   (nflexcontact, 4)
+    flex_weight1: second element's reference witness barycentrics       (nflexcontact, 4)
+    flex_valid: whether flex contact feature recovery succeeded        (nflexcontact,)
   """
 
   # Non-heightfield convex contact features.
@@ -3246,6 +3253,13 @@ class CollisionConvexBackwardContext:
   overflow: wp.array[int]
   gjk_iterations: int
   epa_iterations: int
+  # Triangle self-contact features; GJK/EPA scratch above is shared with rigid contacts.
+  flex_vertices: wp.array[wp.vec3]
+  flex_feature0: wp.array[wp.vec3i]
+  flex_feature1: wp.array[wp.vec3i]
+  flex_weight0: wp.array[wp.vec4]
+  flex_weight1: wp.array[wp.vec4]
+  flex_valid: wp.array[bool]
 
 
 @dataclasses.dataclass
@@ -3286,6 +3300,7 @@ class BackwardContext:
     Ma: M qacc, the Euler damping solve right-hand side                    (nworld, nv)
     res_geom_xpos: geom_xpos contact residual VJP                          (nworld, ngeom, 3)
     res_geom_xquat: geom_xquat contact residual VJP                        (nworld, ngeom, 4)
+    res_flexvert_xpos: flex vertex contact residual VJP                    (nworld, nflexvert, 3)
     contact_res_dof: contact residual VJP in dof space                     (nworld, nv)
     contact_ceff: root COM cotangent for the contact kinematics VJP        (nworld, nbody, 3)
     res_dof: non-contact constraint residual VJP in dof space              (nworld, nv)
@@ -3307,7 +3322,7 @@ class BackwardContext:
     smooth_ceff: root COM cotangent for the smooth kinematics VJP          (nworld, nbody, 3)
     res_body_mass: body_mass residual VJP                                  (*, nbody)
     res_body_inertia: body_inertia residual VJP                            (*, nbody, 3)
-    collision_convex_ctx: convex contact feature-recovery workspace, or None
+    collision_ctx: shared rigid and flex contact feature recovery workspace, or None
   """
 
   solver_ctx: SolverContext
@@ -3340,6 +3355,7 @@ class BackwardContext:
   Ma: array("nworld", "nv", float)
   res_geom_xpos: array("nworld", "ngeom", wp.vec3)
   res_geom_xquat: array("nworld", "ngeom", wp.quat)
+  res_flexvert_xpos: array("nworld", "nflexvert", wp.vec3)
   contact_res_dof: array("nworld", "nv", float)
   contact_ceff: array("nworld", "nbody", wp.vec3)
   res_dof: array("nworld", "nv", float)
@@ -3361,4 +3377,4 @@ class BackwardContext:
   smooth_ceff: array("nworld", "nbody", wp.vec3)
   res_body_mass: wp.array
   res_body_inertia: wp.array
-  collision_convex_ctx: Optional[CollisionConvexBackwardContext] = None
+  collision_ctx: Optional[CollisionBackwardContext] = None

@@ -14,6 +14,7 @@
 # ==============================================================================
 """Convex contact adjoints: recover active features, then differentiate contact geometry."""
 
+import numpy as np
 import warp as wp
 
 from mujoco_warp._src import collision_gjk
@@ -45,7 +46,7 @@ from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
-from mujoco_warp._src.types import CollisionConvexBackwardContext
+from mujoco_warp._src.types import CollisionBackwardContext
 from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
@@ -260,7 +261,7 @@ def _convex_witness(geomtype0: int, geomtype1: int):
   return kernel
 
 
-def convex_contact_witness(m: Model, d: Data, ctx: CollisionConvexBackwardContext, geomtype0: int, geomtype1: int):
+def convex_contact_witness(m: Model, d: Data, ctx: CollisionBackwardContext, geomtype0: int, geomtype1: int):
   """Recover one convex pair's active features in reusable backward scratch."""
   if not _smooth_convex_pair(geomtype0, geomtype1):
     ctx.probe_count.zero_()
@@ -343,10 +344,8 @@ def _convex_contract(
   return wp.dot(pos + pos0, pos_bar) + dist * dist_bar + wp.ddot(frame, frame_bar)
 
 
-def create_collision_convex_backward_context(
-  m: Model, d: Data, nprobe: int | None = None
-) -> CollisionConvexBackwardContext | None:
-  """Creates convex feature-recovery scratch, or None without convex pairs."""
+def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = None) -> CollisionBackwardContext | None:
+  """Creates shared feature-recovery scratch for convex rigid and flex contacts."""
   pair_counts = m.geom_pair_type_count
   pairs = [
     pair
@@ -355,10 +354,15 @@ def create_collision_convex_backward_context(
     and pair_counts[upper_trid_index(len(GeomType), pair[0].value, pair[1].value)]
     and not (pair == (GeomType.BOX, GeomType.BOX) and m.opt.disableflags & DisableBit.NATIVECCD)
   ]
-  if not pairs:
+  needs_flex_probe = bool(
+    m.nflex
+    and (m.has_3d_flex or m.has_flex_selfcollide or m.nflex > 1 or m.nmesh or np.any(m.geom_type.numpy() == GeomType.ELLIPSOID))
+  )
+  if not pairs and not needs_flex_probe:
     return None
   naconmax = d.contact.pos.shape[0]
-  nconvex = naconmax if any(pair[0] != GeomType.HFIELD for pair in pairs) else 0
+  nflex = naconmax if needs_flex_probe else 0
+  nconvex = naconmax if needs_flex_probe or any(pair[0] != GeomType.HFIELD for pair in pairs) else 0
   nhfield = naconmax if any(pair[0] == GeomType.HFIELD for pair in pairs) else 0
   needs_convex_probe = any(first != GeomType.HFIELD and not _smooth_convex_pair(first, second) for first, second in pairs)
   gjk_iterations = int(m.opt.ccd_iterations)
@@ -366,9 +370,12 @@ def create_collision_convex_backward_context(
   if nprobe is None:
     maxconpair = (4 if m.opt.hfield_reduce_contacts else MJ_MAXCONPAIR) if nhfield else 1
     nprobe = min(naconmax, max(maxconpair * d.naccdmax, 1)) if nhfield or needs_convex_probe else 0
+    nprobe = max(nprobe, nflex)
+  if nprobe < nflex:
+    raise ValueError("flex feature recovery requires naconmax scratch rows")
   if needs_convex_probe and nprobe < min(naconmax, d.naccdmax):
     raise ValueError("convex feature recovery requires at least min(naconmax, naccdmax) scratch rows")
-  return CollisionConvexBackwardContext(
+  return CollisionBackwardContext(
     normal=wp.empty(nconvex, dtype=wp.vec3),
     contact_feature=wp.empty(nconvex, dtype=wp.vec4i),
     case=wp.zeros(nhfield, dtype=int),
@@ -390,6 +397,12 @@ def create_collision_convex_backward_context(
     overflow=wp.zeros(d.nworld, dtype=int),
     gjk_iterations=gjk_iterations,
     epa_iterations=epa_iterations,
+    flex_vertices=wp.empty(nflex * 8, dtype=wp.vec3),
+    flex_feature0=wp.empty(nflex, dtype=wp.vec3i),
+    flex_feature1=wp.empty(nflex, dtype=wp.vec3i),
+    flex_weight0=wp.empty(nflex, dtype=wp.vec4),
+    flex_weight1=wp.empty(nflex, dtype=wp.vec4),
+    flex_valid=wp.zeros(nflex, dtype=bool),
   )
 
 
@@ -994,7 +1007,7 @@ def _hfield_contact_geometry(
   return distance + margin, pos, make_frame(hfield_mat @ normal)
 
 
-# One contact's recovered heightfield replay inputs, as stored in CollisionConvexBackwardContext.
+# One contact's recovered heightfield replay inputs, as stored in CollisionBackwardContext.
 @wp.struct
 class _HfieldReplay:
   contact_case: int
@@ -1247,7 +1260,7 @@ def _hfield_contract(
 
 
 @event_scope
-def hfield_contact_witness(m: Model, d_out: Data, ctx: CollisionConvexBackwardContext):
+def hfield_contact_witness(m: Model, d_out: Data, ctx: CollisionBackwardContext):
   """Recover heightfield prism features in reusable backward scratch."""
   naconmax = ctx.case.shape[0]
   ctx.probe_count.zero_()

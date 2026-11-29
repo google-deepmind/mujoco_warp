@@ -814,6 +814,38 @@ def _collide_geom_triangle_detect(
 
 
 @wp.func
+def mesh_contact_normal(geom: Geom, witness: wp.vec3, normal: wp.vec3, vertex: int) -> tuple[wp.vec3, int]:
+  """Snap a mesh witness to its nearest adjacent face, retaining the signed face id."""
+  local = wp.transpose(geom.rot) @ (witness - geom.pos)
+  if vertex < 0:
+    vertex = int(0)
+    best = float(1e10)
+    for vi in range(geom.vertnum):
+      distance = wp.length_sq(local - geom.vert[geom.vertadr + vi])
+      if distance < best:
+        best, vertex = distance, vi
+  start = geom.mesh_polymapadr[geom.vertadr + vertex]
+  count = geom.mesh_polymapnum[geom.vertadr + vertex]
+  best_distance, face = float(1e10), int(-1)
+  for k in range(count):
+    candidate = geom.mesh_polymap[start + k]
+    vertex0 = geom.mesh_polyvert[geom.mesh_polyvertadr[candidate]]
+    distance = wp.abs(wp.dot(local - geom.vert[geom.vertadr + vertex0], geom.mesh_polynormal[candidate]))
+    if distance < best_distance:
+      best_distance, face = distance, candidate
+  if face >= 0:
+    start = geom.mesh_polyvertadr[face]
+    a = geom.vert[geom.vertadr + geom.mesh_polyvert[start]]
+    b = geom.vert[geom.vertadr + geom.mesh_polyvert[start + 1]]
+    c = geom.vert[geom.vertadr + geom.mesh_polyvert[start + 2]]
+    if best_distance <= 0.005 and _inside_triangle(local, a, b, c, 0.05):
+      snapped = wp.normalize(geom.rot @ geom.mesh_polynormal[face])
+      sign = 1 if wp.dot(snapped, normal) >= 0.0 else -1
+      return float(sign) * snapped, sign * (face + 1)
+  return normal, 0
+
+
+@wp.func
 def _collide_mesh_convex(
   # Model:
   mesh_vertadr: wp.array[int],
@@ -879,6 +911,12 @@ def _collide_mesh_convex(
   geom1.graphadr = wp.where(did >= 0, mesh_graphadr[did], -1)
   geom1.vert = mesh_vert
   geom1.graph = mesh_graph
+  geom1.mesh_polynormal = mesh_polynormal
+  geom1.mesh_polyvertadr = mesh_polyvertadr
+  geom1.mesh_polyvert = mesh_polyvert
+  geom1.mesh_polymapadr = mesh_polymapadr
+  geom1.mesh_polymapnum = mesh_polymapnum
+  geom1.mesh_polymap = mesh_polymap
 
   geom_center = mesh_geom_pos
   if did >= 0:
@@ -914,56 +952,13 @@ def _collide_mesh_convex(
       if wp.length_sq(diff) < 1e-12:
         gjk_normal = wp.normalize(geom2_pos - geom_center)
 
-      best_normal = gjk_normal
+      normal = gjk_normal
       if did >= 0:
-        w1_local = wp.transpose(geom_rot) @ (w1 - mesh_geom_pos)
-        v_offset = mesh_vertadr[did]
-
-        sv0 = int(0)
+        vertex = int(-1)
         if idx >= 0:
-          f_verts = wp.vec3i(epa_face[idx] & 0x3FF, (epa_face[idx] >> 10) & 0x3FF, (epa_face[idx] >> 20) & 0x3FF)
-          sv0 = epa_vert_index[2 * f_verts[0]]
-        else:
-          min_v_dist = float(1e10)
-          for vi in range(mesh_vertnum[did]):
-            d_v = wp.length_sq(w1_local - mesh_vert[v_offset + vi])
-            if d_v < min_v_dist:
-              min_v_dist = d_v
-              sv0 = vi
+          vertex = epa_vert_index[2 * (epa_face[idx] & 0x3FF)]
+        normal, _face = mesh_contact_normal(geom1, w1, gjk_normal, vertex)
 
-        min_plane_dist = float(1e10)
-        best_normal_local = wp.transpose(geom_rot) @ gjk_normal
-        best_poly_idx = int(-1)
-
-        v_global_idx = v_offset + sv0
-        polymap_start = mesh_polymapadr[v_global_idx]
-        npolygons = mesh_polymapnum[v_global_idx]
-
-        for k in range(npolygons):
-          poly_idx = mesh_polymap[polymap_start + k]
-          normal_local = mesh_polynormal[poly_idx]
-          v0_local_idx = mesh_polyvert[mesh_polyvertadr[poly_idx]]
-          v0_mesh_local = mesh_vert[v_offset + v0_local_idx]
-
-          dist_to_plane = wp.abs(wp.dot(w1_local - v0_mesh_local, normal_local))
-          if dist_to_plane < min_plane_dist:
-            min_plane_dist = dist_to_plane
-            best_normal_local = normal_local
-            best_poly_idx = poly_idx
-
-        if best_poly_idx >= 0:
-          vert_start = mesh_polyvertadr[best_poly_idx]
-          v0_idx = mesh_polyvert[vert_start]
-          v1_idx = mesh_polyvert[vert_start + 1]
-          v2_idx = mesh_polyvert[vert_start + 2]
-          v0_mesh_local = mesh_vert[v_offset + v0_idx]
-          v1_mesh_local = mesh_vert[v_offset + v1_idx]
-          v2_mesh_local = mesh_vert[v_offset + v2_idx]
-
-          if min_plane_dist <= 0.005 and _inside_triangle(w1_local, v0_mesh_local, v1_mesh_local, v2_mesh_local, 0.05):
-            best_normal = wp.normalize(geom_rot @ best_normal_local)
-
-      normal = wp.where(wp.dot(best_normal, gjk_normal) >= 0.0, best_normal, -best_normal)
       contact_pos = 0.5 * (w1 + w2)
 
       _write_candidate(

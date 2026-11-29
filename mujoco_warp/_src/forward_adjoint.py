@@ -23,6 +23,7 @@ from mujoco_warp._src import math
 from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import smooth
 from mujoco_warp._src import smooth_adjoint
+from mujoco_warp._src import smooth_flex_adjoint
 from mujoco_warp._src import smooth_kinematics_adjoint
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
@@ -1087,3 +1088,7 @@ def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext)
     ],
     outputs=[bc.adj_qpos, bc.adj_mocap_pos, bc.adj_mocap_quat],
   )
+  if m.nflex and d_out.flexvert_xpos.grad is not None:
+    smooth_flex_adjoint.scatter_vertex_gradients(m, d_bwd, d_out.flexvert_xpos.grad, bc.adj_qpos, bc=bc)
+  if m.nflexnode and d_out.flexnode_xpos.grad is not None:
+    smooth_flex_adjoint.scatter_vertex_gradients(m, d_bwd, d_out.flexnode_xpos.grad, bc.adj_qpos, bc=bc, nodes=True)

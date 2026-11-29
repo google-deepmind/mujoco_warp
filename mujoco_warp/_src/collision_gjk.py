@@ -248,10 +248,13 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
     d3 = wp.dot(t3, dir)
     if d1 > d2 and d1 > d3:
       sp.point = t1
+      sp.vertex_index = 0
     elif d2 > d3:
       sp.point = t2
+      sp.vertex_index = 1
     else:
       sp.point = t3
+      sp.vertex_index = 2
   elif geomtype == GeomType.FLEX:
     p0 = geom.polyvert[0]
     p1 = geom.polyvert[1]
@@ -263,12 +266,16 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
     d3 = wp.dot(p3, dir)
     if d0 > d1 and d0 > d2 and d0 > d3:
       sp.point = p0
+      sp.vertex_index = 0
     elif d1 > d2 and d1 > d3:
       sp.point = p1
+      sp.vertex_index = 1
     elif d2 > d3:
       sp.point = p2
+      sp.vertex_index = 2
     else:
       sp.point = p3
+      sp.vertex_index = 3
 
   if geom.margin > 0.0:
     sp.point += dir * (0.5 * geom.margin)
