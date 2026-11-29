@@ -17,7 +17,6 @@
 import warp as wp
 
 from mujoco_warp._src import adjoint_util
-from mujoco_warp._src import derivative
 from mujoco_warp._src import forward
 from mujoco_warp._src import math
 from mujoco_warp._src import model_adjoint
@@ -25,13 +24,12 @@ from mujoco_warp._src import smooth
 from mujoco_warp._src import smooth_adjoint
 from mujoco_warp._src import smooth_flex_adjoint
 from mujoco_warp._src import smooth_kinematics_adjoint
+from mujoco_warp._src import smooth_tendon_adjoint
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.types import BackwardContext
-from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
-from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
@@ -105,325 +103,6 @@ def _advance_state(
     qvel_lin = wp.vec3(v, 0.0, 0.0)
 
   forward.next_position(qpos_in, jnttype, qadr, dt, worldid, qvel_lin, qvel_ang, qpos_out)
-
-
-@wp.kernel(enable_backward=False)
-def _smooth_qvel_vjp(
-  # Model:
-  opt_timestep: wp.array[float],
-  mapM2D: wp.array[int],
-  qD_fullm_i: wp.array[int],
-  qD_fullm_j: wp.array[int],
-  # Data in:
-  M_in: wp.array2d[float],
-  qLU_in: wp.array2d[float],
-  # In:
-  lam: wp.array2d[float],
-  # Out:
-  adj_qvel_out: wp.array2d[float],
-):
-  worldid, elemid = wp.tid()
-  dt = opt_timestep[worldid % opt_timestep.shape[0]]
-  i = qD_fullm_i[elemid]
-  j = qD_fullm_j[elemid]
-  mid = mapM2D[elemid]
-  mass = M_in[worldid, mid] if mid >= 0 else 0.0
-  wp.atomic_add(
-    adj_qvel_out[worldid], j, (mass - qLU_in[worldid, elemid]) / dt * lam[worldid, i]
-  )  # kernel_analyzer: ignore[atomic]
-
-
-@wp.kernel(enable_backward=False)
-def _smooth_ctrl_vjp(
-  # Model:
-  opt_timestep: wp.array[float],
-  jnt_dofadr: wp.array[int],
-  jnt_actfrclimited: wp.array[bool],
-  jnt_actfrcrange: wp.array2d[wp.vec2],
-  dof_jntid: wp.array[int],
-  actuator_trntype: wp.array[int],
-  actuator_gaintype: wp.array[int],
-  actuator_actadr: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_gainprm: wp.array2d[vec10],
-  actuator_forcelimited: wp.array[bool],
-  actuator_forcerange: wp.array2d[wp.vec2],
-  actuator_ctrllimited: wp.array[bool],
-  actuator_ctrlrange: wp.array2d[wp.vec2],
-  # Data in:
-  ctrl_in: wp.array2d[float],
-  actuator_length_in: wp.array2d[float],
-  moment_rownnz_in: wp.array2d[int],
-  moment_rowadr_in: wp.array2d[int],
-  moment_colind_in: wp.array2d[int],
-  actuator_moment_in: wp.array2d[float],
-  actuator_velocity_in: wp.array2d[float],
-  actuator_force_in: wp.array2d[float],
-  qfrc_actuator_in: wp.array2d[float],
-  # In:
-  lam: wp.array2d[float],
-  qacc_advance: wp.array2d[float],
-  y_remap: wp.array2d[float],
-  implicitfast: bool,
-  dsbl_clampctrl: int,
-  # Out:
-  adj_ctrl_out: wp.array2d[float],
-):
-  worldid, actuatorid = wp.tid()
-  if actuator_actadr[actuatorid] >= 0:
-    return  # Activation dynamics route force cotangents through _activation_vjp.
-  if actuator_ctrllimited[actuatorid] and not dsbl_clampctrl:
-    bounds = actuator_ctrlrange[worldid % actuator_ctrlrange.shape[0], actuatorid]
-    ctrl = ctrl_in[worldid, actuatorid]
-    # Keep the inward derivative at bounds so projected controls can move off them.
-    if ctrl < bounds[0] or ctrl > bounds[1]:
-      return
-  if actuator_forcelimited[actuatorid]:
-    bounds = actuator_forcerange[worldid % actuator_forcerange.shape[0], actuatorid]
-    force = actuator_force_in[worldid, actuatorid]
-    if force <= bounds[0] or force >= bounds[1]:
-      return
-  rowadr = moment_rowadr_in[worldid, actuatorid]
-  rownnz = moment_rownnz_in[worldid, actuatorid]
-  gainprm = actuator_gainprm[worldid % actuator_gainprm.shape[0], actuatorid]
-  gain = gainprm[0]
-  if actuator_gaintype[actuatorid] == GainType.AFFINE:
-    gain += gainprm[1] * actuator_length_in[worldid, actuatorid] + gainprm[2] * actuator_velocity_in[worldid, actuatorid]
-    if implicitfast and gainprm[2] != 0.0:
-      if derivative._jnt_actfrc_clamped(
-        jnt_dofadr,
-        jnt_actfrclimited,
-        jnt_actfrcrange,
-        actuator_trntype,
-        actuator_trnid,
-        qfrc_actuator_in,
-        worldid,
-        actuatorid,
-      ):
-        return
-      moment_qacc, moment_y = float(0.0), float(0.0)
-      for i in range(rownnz):
-        elemid = rowadr + i
-        dofid = moment_colind_in[worldid, elemid]
-        moment = actuator_moment_in[worldid, elemid]
-        moment_qacc += moment * qacc_advance[worldid, dofid]
-        moment_y += moment * y_remap[worldid, dofid]
-      adj_ctrl_out[worldid, actuatorid] += opt_timestep[worldid % opt_timestep.shape[0]] * gainprm[2] * moment_qacc * moment_y
-  value, _ = smooth_adjoint._actuator_moment_dots(
-    jnt_actfrclimited,
-    jnt_actfrcrange,
-    dof_jntid,
-    moment_colind_in,
-    actuator_moment_in,
-    qfrc_actuator_in,
-    lam,
-    worldid,
-    rowadr,
-    rownnz,
-  )
-  adj_ctrl_out[worldid, actuatorid] += gain * value
-
-
-@wp.func
-def _activation_contract(
-  # In:
-  control: float,
-  activation: float,
-  timestep: float,
-  dyntype: int,
-  dynprm: vec10,
-  actrange: wp.vec2,
-  actlimited: bool,
-  actearly: bool,
-  ctrlrange: wp.vec2,
-  ctrllimited: bool,
-  flags: int,
-  force_bar: float,
-  state_bar: float,
-  rate_bar: float,
-):
-  if ctrllimited and not (flags & DisableBit.CLAMPCTRL):
-    # Match the stateless path's inward derivative at either control bound.
-    if control < ctrlrange[0]:
-      control = ctrlrange[0]
-    elif control > ctrlrange[1]:
-      control = ctrlrange[1]
-  rate = float(0.0)
-  if not (flags & DisableBit.ACTUATION):
-    rate = forward._scalar_act_dot(dyntype, dynprm, control, activation)
-  next_activation = support.next_act(timestep, dyntype, dynprm, actrange, activation, rate, 1.0, actlimited)
-  force_activation = next_activation if actearly else activation
-  return force_bar * force_activation + state_bar * next_activation + rate_bar * rate
-
-
-@wp.kernel(enable_backward=False)
-def _activation_vjp(
-  # Model:
-  opt_timestep: wp.array[float],
-  opt_disableflags: int,
-  jnt_actfrclimited: wp.array[bool],
-  jnt_actfrcrange: wp.array2d[wp.vec2],
-  dof_jntid: wp.array[int],
-  actuator_dyntype: wp.array[int],
-  actuator_actadr: wp.array[int],
-  actuator_dynprm: wp.array2d[vec10],
-  actuator_gainprm: wp.array2d[vec10],
-  actuator_actlimited: wp.array[bool],
-  actuator_actrange: wp.array2d[wp.vec2],
-  actuator_actearly: wp.array[bool],
-  actuator_forcelimited: wp.array[bool],
-  actuator_forcerange: wp.array2d[wp.vec2],
-  actuator_ctrllimited: wp.array[bool],
-  actuator_ctrlrange: wp.array2d[wp.vec2],
-  # Data in:
-  act_in: wp.array2d[float],
-  ctrl_in: wp.array2d[float],
-  moment_rownnz_in: wp.array2d[int],
-  moment_rowadr_in: wp.array2d[int],
-  moment_colind_in: wp.array2d[int],
-  actuator_moment_in: wp.array2d[float],
-  actuator_force_in: wp.array2d[float],
-  qfrc_actuator_in: wp.array2d[float],
-  # In:
-  lam: wp.array2d[float],
-  adj_act: wp.array2d[float],
-  adj_act_dot: wp.array2d[float],
-  # Out:
-  adj_act_out: wp.array2d[float],
-  adj_ctrl_out: wp.array2d[float],
-):
-  w, uid = wp.tid()
-  adr = actuator_actadr[uid]
-  if adr < 0:
-    return
-  force_bar = float(0.0)
-  force_active = not (opt_disableflags & DisableBit.ACTUATION)
-  if actuator_forcelimited[uid]:
-    bounds = actuator_forcerange[w % actuator_forcerange.shape[0], uid]
-    force = actuator_force_in[w, uid]
-    force_active = force_active and force > bounds[0] and force < bounds[1]
-  if force_active:
-    moment_bar, _ = smooth_adjoint._actuator_moment_dots(
-      jnt_actfrclimited,
-      jnt_actfrcrange,
-      dof_jntid,
-      moment_colind_in,
-      actuator_moment_in,
-      qfrc_actuator_in,
-      lam,
-      w,
-      moment_rowadr_in[w, uid],
-      moment_rownnz_in[w, uid],
-    )
-    force_bar = actuator_gainprm[w % actuator_gainprm.shape[0], uid][0] * moment_bar
-  # Force limits suppress force derivatives, but never the activation update itself.
-  gradients = wp.grad(_activation_contract)(
-    ctrl_in[w, uid],
-    act_in[w, adr],
-    opt_timestep[w % opt_timestep.shape[0]],
-    actuator_dyntype[uid],
-    actuator_dynprm[w % actuator_dynprm.shape[0], uid],
-    actuator_actrange[w % actuator_actrange.shape[0], uid],
-    actuator_actlimited[uid],
-    actuator_actearly[uid],
-    actuator_ctrlrange[w % actuator_ctrlrange.shape[0], uid],
-    actuator_ctrllimited[uid],
-    opt_disableflags,
-    force_bar,
-    adj_act[w, adr] if adj_act else 0.0,
-    adj_act_dot[w, adr] if adj_act_dot else 0.0,
-  )
-  if adj_ctrl_out:
-    adj_ctrl_out[w, uid] += gradients[0]
-  if adj_act_out:
-    adj_act_out[w, adr] += gradients[1]
-
-
-@wp.kernel(enable_backward=False)
-def _actuator_limit_qvel_vjp(
-  # Model:
-  jnt_dofadr: wp.array[int],
-  jnt_actfrclimited: wp.array[bool],
-  jnt_actfrcrange: wp.array2d[wp.vec2],
-  dof_jntid: wp.array[int],
-  actuator_trntype: wp.array[int],
-  actuator_gaintype: wp.array[int],
-  actuator_biastype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_gainprm: wp.array2d[vec10],
-  actuator_biasprm: wp.array2d[vec10],
-  actuator_forcelimited: wp.array[bool],
-  actuator_forcerange: wp.array2d[wp.vec2],
-  actuator_ctrllimited: wp.array[bool],
-  actuator_ctrlrange: wp.array2d[wp.vec2],
-  # Data in:
-  ctrl_in: wp.array2d[float],
-  moment_rownnz_in: wp.array2d[int],
-  moment_rowadr_in: wp.array2d[int],
-  moment_colind_in: wp.array2d[int],
-  actuator_moment_in: wp.array2d[float],
-  actuator_force_in: wp.array2d[float],
-  qfrc_actuator_in: wp.array2d[float],
-  # In:
-  lam: wp.array2d[float],
-  dsbl_clampctrl: int,
-  # Out:
-  adj_qvel_out: wp.array2d[float],
-):
-  """Corrects actuator velocity derivatives for joint-force limits."""
-  w, actid = wp.tid()
-  # The upstream derivative already excludes clamped joint transmissions. Other transmissions
-  # can still couple multiple DOFs, only some of which have clamped joint forces.
-  if derivative._jnt_actfrc_clamped(
-    jnt_dofadr,
-    jnt_actfrclimited,
-    jnt_actfrcrange,
-    actuator_trntype,
-    actuator_trnid,
-    qfrc_actuator_in,
-    w,
-    actid,
-  ):
-    return
-  if actuator_forcelimited[actid]:
-    bounds = actuator_forcerange[w % actuator_forcerange.shape[0], actid]
-    force = actuator_force_in[w, actid]
-    if force <= bounds[0] or force >= bounds[1]:
-      return  # deriv_smooth_vel already excludes this actuator.
-  dfdv = float(0.0)
-  if actuator_gaintype[actid] == GainType.AFFINE:
-    gain = actuator_gainprm[w % actuator_gainprm.shape[0], actid][2]
-    ctrl = ctrl_in[w, actid]
-    if actuator_ctrllimited[actid] and not dsbl_clampctrl:
-      bounds = actuator_ctrlrange[w % actuator_ctrlrange.shape[0], actid]
-      ctrl = wp.clamp(ctrl, bounds[0], bounds[1])
-    dfdv += gain * ctrl
-  if actuator_biastype[actid] == BiasType.AFFINE:
-    dfdv += actuator_biasprm[w % actuator_biasprm.shape[0], actid][2]
-  if dfdv == 0.0:
-    return
-  rowadr = moment_rowadr_in[w, actid]
-  rownnz = moment_rownnz_in[w, actid]
-  _, clamped_moment_lam = smooth_adjoint._actuator_moment_dots(
-    jnt_actfrclimited,
-    jnt_actfrcrange,
-    dof_jntid,
-    moment_colind_in,
-    actuator_moment_in,
-    qfrc_actuator_in,
-    lam,
-    w,
-    rowadr,
-    rownnz,
-  )
-  correction = -dfdv * clamped_moment_lam
-  if correction == 0.0:
-    return
-  for i in range(rownnz):
-    elemid = rowadr + i
-    wp.atomic_add(
-      adj_qvel_out[w], moment_colind_in[w, elemid], correction * actuator_moment_in[w, elemid]
-    )  # kernel_analyzer: ignore[atomic]
 
 
 @wp.kernel(enable_backward=False)
@@ -896,116 +575,9 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
 def smooth_qvel_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, adj_qvel: wp.array, bc: BackwardContext):
   """Accumulates smooth-force VJPs for qvel, controls, activations, and applied forces."""
   nworld = d.nworld
-  # bc.qLU holds M - dt * dforce/dqvel; smooth_qpos_backward handles the RNE velocity terms.
-  wp.launch(
-    _smooth_qvel_vjp,
-    dim=(nworld, m.nD),
-    inputs=[m.opt.timestep, m.mapM2D, m.qD_fullm_i, m.qD_fullm_j, d_bwd.M, bc.qLU, lam],
-    outputs=[adj_qvel],
-  )
-  if not (m.opt.disableflags & DisableBit.ACTUATION):
-    # Correct only the multi-DOF joint-force limits not handled by deriv_smooth_vel.
-    wp.launch(
-      _actuator_limit_qvel_vjp,
-      dim=(nworld, m.nu),
-      inputs=[
-        m.jnt_dofadr,
-        m.jnt_actfrclimited,
-        m.jnt_actfrcrange,
-        m.dof_jntid,
-        m.actuator_trntype,
-        m.actuator_gaintype,
-        m.actuator_biastype,
-        m.actuator_trnid,
-        m.actuator_gainprm,
-        m.actuator_biasprm,
-        m.actuator_forcelimited,
-        m.actuator_forcerange,
-        m.actuator_ctrllimited,
-        m.actuator_ctrlrange,
-        d.ctrl,
-        d_bwd.moment_rownnz,
-        d_bwd.moment_rowadr,
-        d_bwd.moment_colind,
-        d_bwd.actuator_moment,
-        d_bwd.actuator_force,
-        d_bwd.qfrc_actuator,
-        lam,
-        int(m.opt.disableflags) & DisableBit.CLAMPCTRL,
-      ],
-      outputs=[adj_qvel],
-    )
-    if d.ctrl.requires_grad:
-      wp.launch(
-        _smooth_ctrl_vjp,
-        dim=(nworld, m.nu),
-        inputs=[
-          m.opt.timestep,
-          m.jnt_dofadr,
-          m.jnt_actfrclimited,
-          m.jnt_actfrcrange,
-          m.dof_jntid,
-          m.actuator_trntype,
-          m.actuator_gaintype,
-          m.actuator_actadr,
-          m.actuator_trnid,
-          m.actuator_gainprm,
-          m.actuator_forcelimited,
-          m.actuator_forcerange,
-          m.actuator_ctrllimited,
-          m.actuator_ctrlrange,
-          d.ctrl,
-          d_bwd.actuator_length,
-          d_bwd.moment_rownnz,
-          d_bwd.moment_rowadr,
-          d_bwd.moment_colind,
-          d_bwd.actuator_moment,
-          d_bwd.actuator_velocity,
-          d_bwd.actuator_force,
-          d_bwd.qfrc_actuator,
-          lam,
-          bc.qacc_advance,
-          bc.y_remap,
-          m.opt.integrator == IntegratorType.IMPLICITFAST,
-          int(m.opt.disableflags) & DisableBit.CLAMPCTRL,
-        ],
-        outputs=[d.ctrl.grad],
-      )
-  if m.na:
-    wp.launch(
-      _activation_vjp,
-      dim=(nworld, m.nactuator),
-      inputs=[
-        m.opt.timestep,
-        m.opt.disableflags,
-        m.jnt_actfrclimited,
-        m.jnt_actfrcrange,
-        m.dof_jntid,
-        m.actuator_dyntype,
-        m.actuator_actadr,
-        m.actuator_dynprm,
-        m.actuator_gainprm,
-        m.actuator_actlimited,
-        m.actuator_actrange,
-        m.actuator_actearly,
-        m.actuator_forcelimited,
-        m.actuator_forcerange,
-        m.actuator_ctrllimited,
-        m.actuator_ctrlrange,
-        d.act,
-        d.ctrl,
-        d_bwd.moment_rownnz,
-        d_bwd.moment_rowadr,
-        d_bwd.moment_colind,
-        d_bwd.actuator_moment,
-        d_bwd.actuator_force,
-        d_bwd.qfrc_actuator,
-        lam,
-        d_bwd.act.grad,
-        d_bwd.act_dot.grad,
-      ],
-      outputs=[d.act.grad, d.ctrl.grad],
-    )
+  smooth_adjoint.damping_velocity_backward(m, d, lam, adj_qvel)
+  smooth_adjoint.actuation_backward(m, d, d_bwd, lam, adj_qvel, bc)
+  smooth_tendon_adjoint.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
   if d.qfrc_applied.requires_grad:
     # fwd_acceleration adds qfrc_applied directly to qfrc_smooth.
     wp.launch(adjoint_util._accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
@@ -1052,11 +624,12 @@ def smooth_qpos_backward(
     smooth_kinematics_adjoint.kinematics_mocap_backward(m, d_bwd, bc)
   model_adjoint.inertia_vjp(m, d_bwd, bc)
   smooth_adjoint.spring_qpos_vjp(m, d_bwd, lam, res_qpos)
-  smooth_adjoint.actuator_qpos_vjp(m, d_bwd, lam, res_qpos, bc)
+  if m.ntendon:
+    smooth_tendon_adjoint.kinematics_backward(m, d_bwd, bc)
 
 
 @event_scope
-def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
+def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, *, tendons: bool = True):
   """Maps kinematic output gradients to qpos and mocap inputs."""
   mocap_grad = d_bwd.mocap_pos.grad is not None or d_bwd.mocap_quat.grad is not None
   ninput = m.njnt + (m.nmocap if mocap_grad else 0)
@@ -1088,6 +661,8 @@ def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext)
     ],
     outputs=[bc.adj_qpos, bc.adj_mocap_pos, bc.adj_mocap_quat],
   )
+  if tendons and m.ntendon:
+    smooth_tendon_adjoint.kinematics_vjp(m, d_bwd, d_out.ten_length.grad, d_out.ten_J.grad, bc.adj_qpos, bc)
   if m.nflex and d_out.flexvert_xpos.grad is not None:
     smooth_flex_adjoint.scatter_vertex_gradients(m, d_bwd, d_out.flexvert_xpos.grad, bc.adj_qpos, bc=bc)
   if m.nflexnode and d_out.flexnode_xpos.grad is not None:

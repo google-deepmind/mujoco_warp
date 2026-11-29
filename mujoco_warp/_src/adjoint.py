@@ -92,6 +92,8 @@ _SCRATCH_FIELDS_TO_ZERO = (
   "adj_mocap_quat",
   "res_qpos",
   "res_qvel",
+  "res_ten_length",
+  "res_ten_J",
   "adj_dof",
   "res_dof",
   # Contact accumulators.
@@ -147,7 +149,13 @@ def _model_supported(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
   ):
     reasons.append("non-identity actuator/control mapping (requires one control per actuator in actuator order)")
   if m.ntendon:
-    reasons.append("tendons (spring/bias/armature/transmission)")
+    if np.any(m.tendon_armature.numpy() != 0.0):
+      reasons.append("tendon armature")
+    if np.any(m.tendon_actfrclimited.numpy()):
+      reasons.append("aggregate tendon actuator force limits")
+    tendon_actuators = m.actuator_trntype.numpy() == TrnType.TENDON
+    if np.any(m.actuator_armature.numpy()[:, tendon_actuators] != 0.0):
+      reasons.append("tendon actuator armature")
   if m.nplastic:
     reasons.append("plastic joint state")
   if m.has_fluid:
@@ -173,18 +181,16 @@ def _model_supported(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
     dyntype = m.actuator_dyntype.numpy()
     stateful = m.actuator_actadr.numpy() >= 0
     jnt_type = m.jnt_type.numpy()
-    if np.any(trntype != TrnType.JOINT):
-      reasons.append("non-JOINT actuator transmission (tendon/site/body/slider-crank/jointinparent)")
+    if not np.isin(trntype, (TrnType.JOINT, TrnType.TENDON)).all():
+      reasons.append("actuator transmission other than joint or tendon")
     if (
-      not ((gaintype == GainType.FIXED) | (gaintype == GainType.AFFINE)).all()
-      or not ((biastype == BiasType.NONE) | (biastype == BiasType.AFFINE)).all()
+      not np.isin(gaintype, (GainType.FIXED, GainType.AFFINE, GainType.MUSCLE)).all()
+      or not np.isin(biastype, (BiasType.NONE, BiasType.AFFINE, BiasType.MUSCLE)).all()
     ):
-      reasons.append("non-affine actuator gain/bias (muscle/DC-motor/user)")
+      reasons.append("unsupported actuator gain/bias (DC-motor/user)")
     jnt_ids = m.actuator_trnid.numpy()[:, 0][trntype == TrnType.JOINT]
     if jnt_ids.size and np.any((jnt_type[jnt_ids] == JointType.FREE) | (jnt_type[jnt_ids] == JointType.BALL)):
       reasons.append("actuator on a FREE/BALL joint (quaternion-dependent transmission length)")
-    if np.any(stateful & (gaintype == GainType.AFFINE)):
-      reasons.append("stateful (na>0) AFFINE-gain actuator (ctrl_act=act not implemented)")
     scalar_dynamics = np.isin(dyntype, (DynType.INTEGRATOR, DynType.FILTER, DynType.FILTEREXACT, DynType.MUSCLE))
     if np.any(stateful & (~scalar_dynamics | (m.actuator_actnum.numpy() != 1))):
       reasons.append("non-scalar or user/DC-motor activation dynamics")
@@ -265,8 +271,8 @@ def _assert_step_supported(m: Model):
     raise NotImplementedError("adjoint.step_backward does not support caller-supplied contacts (run_collision_detection=False)")
   if (m.opt.enableflags & EnableBit.SLEEP) and not (m.opt.disableflags & DisableBit.ISLAND):
     raise NotImplementedError("adjoint.step_backward does not support sleep")
-  if m.eq_connect_adr.size or m.eq_wld_adr.size or m.ntendon:
-    raise NotImplementedError("adjoint.step_backward does not support connect/weld equality or tendon constraint rows")
+  if m.eq_connect_adr.size or m.eq_wld_adr.size:
+    raise NotImplementedError("adjoint.step_backward does not support connect/weld equality")
   callbacks = []
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     callbacks.append("control")
@@ -412,6 +418,8 @@ def noncontact_constraint_backward(
 ):
   """Accumulates non-contact residuals in input position and velocity space."""
   _residual_constraint(m, d, d_bwd, ctx_Jaref, lam, res_qvel, bc.res_dof, bc)
+  if m.ntendon:
+    constraint_adjoint.tendon_constraint_backward(m, d_bwd, lam, ctx_Jaref, bc)
   wp.launch(
     smooth_kinematics_adjoint._dof_to_qpos,
     dim=(d.nworld, m.njnt),
@@ -589,6 +597,16 @@ _STEP_MODEL_FIELDS = (
     "jnt_stiffness",
     "jnt_stiffnesspoly",
     "qpos_spring",
+    "tendon_stiffness",
+    "tendon_stiffnesspoly",
+    "tendon_damping",
+    "tendon_dampingpoly",
+    "tendon_lengthspring",
+    "tendon_solref_lim",
+    "tendon_solimp_lim",
+    "tendon_solref_fri",
+    "tendon_solimp_fri",
+    "tendon_frictionloss",
     "jnt_solref",
     "jnt_solimp",
     "dof_solref",
@@ -603,7 +621,7 @@ _STEP_MODEL_FIELDS = (
   + collision_flex_adjoint.PARAMETER_FIELDS
 )
 _KINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
-_KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat", "flexvert_xpos", "flexnode_xpos")
+_KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
 
 
 def _has_kinematics_grad(d: Data) -> bool:
@@ -670,6 +688,8 @@ def _accum_kinematics_adjoints(
   adj_site_xpos_out: wp.array2d[wp.vec3],
   adj_xpos_out: wp.array2d[wp.vec3],
   adj_xquat_out: wp.array2d[wp.quat],
+  adj_ten_length_out: wp.array2d[float],
+  adj_ten_J_out: wp.array2d[float],
   adj_flexvert_xpos_out: wp.array2d[wp.vec3],
   adj_flexnode_xpos_out: wp.array2d[wp.vec3],
 ):
@@ -686,6 +706,10 @@ def _accum_kinematics_adjoints(
     adj_xpos_out[w, i] = wp.vec3()
   if adj_xquat_out and i < adj_xquat_out.shape[1]:
     adj_xquat_out[w, i] = wp.quat(0.0, 0.0, 0.0, 0.0)
+  if adj_ten_length_out and i < adj_ten_length_out.shape[1]:
+    adj_ten_length_out[w, i] = 0.0
+  if adj_ten_J_out and i < adj_ten_J_out.shape[1]:
+    adj_ten_J_out[w, i] = 0.0
   if adj_flexvert_xpos_out and i < adj_flexvert_xpos_out.shape[1]:
     adj_flexvert_xpos_out[w, i] = wp.vec3()
   if adj_flexnode_xpos_out and i < adj_flexnode_xpos_out.shape[1]:
@@ -701,6 +725,8 @@ def _write_kinematics_adjoints(d: Data, bc: BackwardContext):
     d.site_xpos.grad,
     d.xpos.grad,
     d.xquat.grad,
+    d.ten_length.grad,
+    d.ten_J.grad,
     d.flexvert_xpos.grad,
     d.flexnode_xpos.grad,
   ]
@@ -753,6 +779,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     xanchor=d_kin.xanchor,
     geom_xpos=d_kin.geom_xpos,
     geom_xquat=d_kin.geom_xquat,
+    site_xpos=d_kin.site_xpos,
     subtree_com=d_kin.subtree_com,
     cdof=d_kin.cdof,
     cinert=d_kin.cinert,
@@ -776,6 +803,9 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     dof_frictionadr=d_out.dof_frictionadr,
     dof_cdof=d_out.dof_cdof,
     cdof_dof=d_out.cdof_dof,
+    ten_J=d_kin.ten_J,
+    ten_length=d_kin.ten_length,
+    ten_velocity=d_kin.ten_velocity,
     contact=dataclasses.replace(
       bc.scratch.contact,
       dist=d_out.contact.dist,
@@ -821,16 +851,18 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     # Step backward needs kinematics and COM values computed from d.qpos.
     smooth.kinematics(m, d_bwd)
     smooth.com_pos(m, d_bwd)
+    smooth.tendon(m, d_bwd)
+    wp.launch(
+      forward._tendon_velocity,
+      dim=(d_bwd.nworld, m.ntendon),
+      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d_bwd.ten_J],
+      outputs=[d_bwd.ten_velocity],
+    )
   if m.nflex:
     smooth.flex(m, d_bwd)
-  # Keep the force layout before integration modifies qDeriv's free-body blocks.
-  derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv)
-  wp.launch(
-    forward._map_m2d(),
-    dim=(d_bwd.nworld, m.nD),
-    inputs=[m.dof_treeid, m.mapM2D, m.qD_fullm_i, d_bwd.tree_awake, bc.qDeriv],
-    outputs=[bc.qLU],
-  )
+  if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_adjoint._implicit_solve(m):
+    # Activation in d_out is advanced; the implicit force Jacobian uses the step input.
+    derivative.deriv_smooth_vel(m, dataclasses.replace(d_bwd, act=d.act), bc.qDeriv)
   return d_bwd
 
 
@@ -851,7 +883,12 @@ def _step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = 
   d_bwd = step_backward_scratch(m, d, d_out, bc)
   kinematics_grad = _has_kinematics_grad(d_out)
   if kinematics_grad:
-    forward_adjoint.kinematics_backward(m, d_out, d_bwd, bc)
+    forward_adjoint.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
+  # Combine direct tendon outputs with residual cotangents before the single geometry reverse.
+  # Residual writeback subtracts these buffers, so direct output seeds enter with a minus sign.
+  for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
+    if field.grad is not None:
+      wp.launch(adjoint_util._sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
   _, _, adj_qacc = forward_adjoint.advance_backward(m, d_out, d_bwd, bc)
   forward_backward_ift(m, d, d_bwd, adj_qacc, bc)
   _write_input_adjoints(d, bc)
@@ -874,13 +911,13 @@ def fwd_kinematics_backward_scratch(d: Data, bc: BackwardContext) -> Data:
 
 @event_scope
 def fwd_kinematics_backward(m: Model, d: Data, bc: BackwardContext | None = None):
-  """Maps Cartesian body/site cotangents to qpos and mocap inputs."""
+  """Maps body, site and tendon cotangents to qpos and mocap inputs."""
   kinematics_grad = _has_kinematics_grad(d)
   if not kinematics_grad:
     return
   bc = bc or _ACTIVE_BACKWARD_CONTEXT.get() or _create_backward_context(m, d)
   d_bwd = fwd_kinematics_backward_scratch(d, bc)
-  if m.nflex:
+  if m.ntendon or m.nflex:
     smooth.kinematics(m, d_bwd)
     smooth.com_pos(m, d_bwd)
   else:
@@ -904,7 +941,7 @@ def enable_grad() -> None:
 
   Declared Data inputs and outputs receive gradient buffers automatically; Model parameters
   remain opt-in via requires_grad.
-  Kinematic output gradients support body/site poses and flex vertex/node
+  Kinematic output gradients support body/site poses, tendon lengths/Jacobians and flex vertex/node
   positions. Step computes these before integration. Call fwd_kinematics on the output to refresh
   them at the updated qpos.
 

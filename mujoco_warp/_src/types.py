@@ -3280,6 +3280,8 @@ class BackwardContext:
     adj_mocap_quat: mocap_quat cotangent                                   (nworld, nmocap, 4)
     res_qpos: qpos residual VJP                                            (nworld, nq)
     res_qvel: qvel residual VJP                                            (nworld, nv)
+    res_ten_length: tendon length residual VJP                            (nworld, ntendon)
+    res_ten_J: tendon Jacobian residual VJP                               (nworld, nJten)
     adj_efc_pos: efc.pos cotangent from the contact residual               (nworld, njmax)
     adj_contact_pos: contact.pos cotangent from the contact residual       (naconmax, 3)
     adj_contact_frame: contact.frame cotangent from the contact residual   (naconmax, 3, 3)
@@ -3305,7 +3307,6 @@ class BackwardContext:
     contact_res_dof: contact residual VJP in dof space                     (nworld, nv)
     contact_ceff: root COM cotangent for the contact kinematics VJP        (nworld, nbody, 3)
     res_dof: non-contact constraint residual VJP in dof space              (nworld, nv)
-    qLU: M - dt * dqfrc_smooth/dqvel in D layout, for the qvel VJP         (nworld, nD)
     adj_dof: implicitfast free-body qpos cotangent in dof space            (nworld, nv)
     res_dof_frictionloss: dof_frictionloss residual VJP                    (*, nv)
     res_dof_solref: dof_solref residual VJP                                (*, nv, mjNREF)
@@ -3335,6 +3336,8 @@ class BackwardContext:
   adj_mocap_quat: array("nworld", "nmocap", wp.quat)
   res_qpos: array("nworld", "nq", float)
   res_qvel: array("nworld", "nv", float)
+  res_ten_length: array("nworld", "ntendon", float)
+  res_ten_J: array("nworld", "nJten", float)
   adj_efc_pos: array("nworld", "njmax", float)
   adj_contact_pos: array("naconmax", wp.vec3)
   adj_contact_frame: array("naconmax", wp.mat33)
@@ -3360,7 +3363,6 @@ class BackwardContext:
   contact_res_dof: array("nworld", "nv", float)
   contact_ceff: array("nworld", "nbody", wp.vec3)
   res_dof: array("nworld", "nv", float)
-  qLU: array("nworld", "nD", float)
   adj_dof: array("nworld", "nv", float)
   res_dof_frictionloss: wp.array
   res_dof_solref: wp.array
