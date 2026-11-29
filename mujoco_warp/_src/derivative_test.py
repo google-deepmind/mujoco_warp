@@ -2598,9 +2598,12 @@ class DerivativeTest(parameterized.TestCase):
         m.body_dofnum,
         m.body_dofadr,
         m.body_simple,
+        m.body_subtreemass,
+        m.body_invweight0,
         m.jnt_dofadr,
         m.dof_parentid,
         m.geom_type,
+        m.geom_bodyid,
         m.flex_dim,
         m.flex_vertadr,
         m.flex_elemadr,
@@ -2649,6 +2652,158 @@ class DerivativeTest(parameterized.TestCase):
       if condim == 3:
         # Vertices 0..3 in world 1 had dist - h*vel_z > 0 (first impact): zero damper force
         np.testing.assert_allclose(qfrc_damper[1, :12], 0.0, atol=1e-6)
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(solver=("CG", "Newton"), nworld=(1, 2))
+  def test_passive_flex_contact_moving_partner(self, solver, nworld):
+    """Tests passive flex contact with free, articulated, welded, and mocap geoms."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="{solver}" integrator="discrete" timestep="0.002" iterations="200"/>
+        <worldbody>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1"
+                    pos="0 0 0.2" radius="0.008" mass="0.36" dim="2">
+            <contact selfcollide="none" passive="true" condim="3" friction="0.6"/>
+            <elasticity young="5e3" poisson="0.2" thickness="2e-3" elastic2d="both" damping="0.01"/>
+            <pin id="0 2 6 8"/>
+          </flexcomp>
+          <body name="light_ball" pos="-0.025 -0.025 0.218">
+            <freejoint name="ball_jnt"/>
+            <geom name="ball_geom" type="sphere" size="0.015" mass="0.002" condim="3" friction="0.6"/>
+          </body>
+          <body name="arm" pos="0.08 0.02 0.28">
+            <joint name="hinge" type="hinge" axis="0 1 0" damping="0.01"/>
+            <geom type="capsule" fromto="0 0 0 -0.05 0 -0.058" size="0.006" mass="0.1"
+                  contype="0" conaffinity="0"/>
+            <body name="tip" pos="-0.05 0 -0.058">
+              <geom name="tip_geom" type="sphere" size="0.018" mass="0.0" condim="3" friction="0.6"/>
+            </body>
+          </body>
+          <body name="hinge_bar" pos="0.025 -0.025 0.175">
+            <inertial pos="0 0 0" mass="0.005" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint name="bar_hinge" type="hinge" axis="0 1 0"/>
+            <geom name="bar_geom" type="sphere" pos="0.01 0 0.008" size="0.012" condim="3" friction="0.6"/>
+          </body>
+          <body name="pusher" mocap="true" pos="-0.025 0.025 0.218">
+            <geom name="pusher_geom" type="sphere" size="0.015" condim="3" friction="0.6"/>
+          </body>
+          <body name="gap_ball" pos="-0.035 0.035 0.155">
+            <freejoint name="gap_jnt"/>
+            <geom name="gap_geom" type="sphere" size="0.012" mass="0.05" gap="0.035" condim="3" friction="0.6"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertEqual(m.efm_con_stride, 3)
+
+    bar_body = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "hinge_bar")
+    self.assertEqual(float(mjm.body_invweight0[bar_body, 0]), 0.0)
+
+    ball_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "ball_jnt")
+    ball_dof = int(mjm.jnt_dofadr[ball_jnt])
+    hinge_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "hinge")
+    hinge_dof = int(mjm.jnt_dofadr[hinge_jnt])
+    bar_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "bar_hinge")
+    bar_dof = int(mjm.jnt_dofadr[bar_jnt])
+    gap_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "gap_jnt")
+    gap_dof = int(mjm.jnt_dofadr[gap_jnt])
+
+    qvel_np = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel_np[0, ball_dof + 0] = 0.2
+    qvel_np[0, ball_dof + 4] = 1.0
+    qvel_np[0, hinge_dof] = 0.5
+    qvel_np[0, bar_dof] = -0.4
+    qvel_np[0, gap_dof + 2] = 0.5
+    if nworld == 2:
+      qvel_np[1, ball_dof + 0] = -0.3
+      qvel_np[1, ball_dof + 4] = -0.8
+      qvel_np[1, hinge_dof] = 0.8
+      qvel_np[1, bar_dof] = 0.6
+      qvel_np[1, gap_dof + 2] = -0.4
+    d.qvel.assign(qvel_np)
+
+    qpos_np = d.qpos.numpy()
+    mjds = [mjd]
+    mjd.qvel[:] = qvel_np[0]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = qpos_np[1]
+      mjd1.qvel[:] = qvel_np[1]
+      mjds.append(mjd1)
+
+    for arr in (d.efm_c, d.qfrc_spring, d.qfrc_damper, d.qacc_smooth, d.qacc, d.qfrc_inverse):
+      arr.fill_(wp.inf)
+    for arr in (d.nefc, d.nacon, d.contact.worldid, d.contact.type, d.contact.geom):
+      arr.fill_(-1)
+
+    mjw.forward(m, d)
+    nefc = d.nefc.numpy()
+    nacon = int(d.nacon.numpy()[0])
+    contact_worldid = d.contact.worldid.numpy()[:nacon]
+    contact_type = d.contact.type.numpy()[:nacon]
+    contact_geom = d.contact.geom.numpy()[:nacon]
+    qfrc_spring = d.qfrc_spring.numpy()
+    qfrc_damper = d.qfrc_damper.numpy()
+    efm_c = d.efm_c.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qacc = d.qacc.numpy()
+
+    mjw.inverse(m, d)
+    qfrc_inverse = d.qfrc_inverse.numpy()
+
+    geom_ids = [
+      (name, mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, name))
+      for name in ("ball_geom", "tip_geom", "bar_geom", "pusher_geom")
+    ]
+    gap_gid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "gap_geom")
+    tol = 5e-4
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjds[w])
+      mujoco.mj_inverse(mjm, mjds[w])
+
+      self.assertGreater(mjds[w].ncon, 0)
+      self.assertEqual(mjds[w].nefc, 0)
+      self.assertEqual(int(nefc[w]), 0)
+      c_geoms = mjds[w].contact.geom[: mjds[w].ncon]
+      contact_geoms = set(c_geoms.ravel().tolist())
+      for name, gid in geom_ids:
+        self.assertIn(gid, contact_geoms, f"{name} did not contact cloth in world {w}")
+      self.assertIn(gap_gid, contact_geoms, f"gap_geom did not generate in-gap contact in world {w}")
+      c_is_gap = np.any(c_geoms == gap_gid, axis=1)
+      np.testing.assert_array_equal(mjds[w].contact.exclude[: mjds[w].ncon][c_is_gap], 1)
+      np.testing.assert_array_equal(mjds[w].contact.exclude[: mjds[w].ncon][~c_is_gap], 4)
+
+      w_mask = contact_worldid == w
+      self.assertGreater(int(np.sum(w_mask)), 0)
+      w_is_gap = np.any(contact_geom[w_mask] == gap_gid, axis=1)
+      self.assertTrue(np.any(w_is_gap))
+      np.testing.assert_array_equal(contact_type[w_mask][w_is_gap], int(types.ContactType.CONSTRAINT))
+      np.testing.assert_array_equal(contact_type[w_mask][~w_is_gap], int(types.ContactType.PASSIVE))
+      self.assertGreater(float(np.linalg.norm(mjds[w].qfrc_spring[ball_dof : ball_dof + 6])), 0.0)
+      self.assertNotEqual(float(mjds[w].qfrc_spring[hinge_dof]), 0.0)
+      self.assertNotEqual(float(mjds[w].qfrc_spring[bar_dof]), 0.0)
+      np.testing.assert_array_equal(qfrc_spring[w, gap_dof : gap_dof + 6], 0.0)
+      np.testing.assert_array_equal(qfrc_damper[w, gap_dof : gap_dof + 6], 0.0)
+
+      _assert_eq(qfrc_spring[w], mjds[w].qfrc_spring, f"qfrc_spring_{w}")
+      _assert_eq(qfrc_damper[w], mjds[w].qfrc_damper, f"qfrc_damper_{w}")
+      _assert_eq(efm_c[w], mjds[w].efm_c, f"efm_c_{w}")
+      acc_scale = max(1.0, float(np.abs(mjds[w].qacc_smooth).max()))
+      np.testing.assert_allclose(
+        qacc_smooth[w], mjds[w].qacc_smooth, rtol=tol, atol=tol * acc_scale, err_msg=f"qacc_smooth_{w}"
+      )
+      np.testing.assert_allclose(qacc[w], mjds[w].qacc, rtol=tol, atol=tol * acc_scale, err_msg=f"qacc_{w}")
+      frc_scale = max(1.0, float(np.abs(mjds[w].qfrc_spring).max()))
+      np.testing.assert_allclose(
+        qfrc_inverse[w], mjds[w].qfrc_inverse, rtol=tol, atol=1e-5 * frc_scale, err_msg=f"qfrc_inverse_{w}"
+      )
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
   @parameterized.parameters(
     mujoco.mjtJacobian.mjJAC_DENSE,
