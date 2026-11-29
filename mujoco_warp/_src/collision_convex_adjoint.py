@@ -103,10 +103,138 @@ def _smooth_witness_normal(geom: Geom, geomtype: int, point: wp.vec3) -> wp.vec3
   return wp.vec3()
 
 
+@wp.func
+def _capsule_cap_geometry(
+  # In:
+  capsule: Geom,
+  cylinder: Geom,
+  witness: wp.vec3,
+  cap: int,
+  source: int,
+  margin: float,
+) -> tuple[float, wp.vec3, wp.mat33]:
+  """Replays one retained endpoint or edge intersection of a clipped capsule generator."""
+  axis = capsule.rot[:, 2]
+  center = witness - axis * wp.dot(witness - capsule.pos, axis)
+  start = center - capsule.size[1] * axis
+  end = center + capsule.size[1] * axis
+  normal = cylinder.rot[:, 2] * (1.0 if cap == 0 else -1.0)
+  point = start
+  if source == -2:
+    point = end
+  elif source >= 0:
+    a = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, source)
+    b = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, (source + 1) % 16)
+    offset, plane = collision_gjk._plane_normal(a, b, normal)
+    parameter = wp.clamp(collision_gjk._plane_intersect(plane, offset, start, end), 0.0, 1.0)
+    point = start + parameter * (end - start)
+  origin = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, 0)
+  cylinder_point, capsule_point, distance = collision_gjk._witness_on_face(point, origin, normal, -normal)
+  # The capsule witness already includes its half-margin. The forward clip then inflates
+  # the cylinder and restores the full margin to the reported surface distance.
+  cylinder_point += 0.5 * margin * normal
+  return distance + 0.5 * margin, 0.5 * (capsule_point + cylinder_point), make_frame(-normal)
+
+
+@wp.func
+def _capsule_cap_feature(
+  # In:
+  capsule: Geom,
+  cylinder: Geom,
+  witness0: wp.vec3,
+  witness1: wp.vec3,
+  cap: int,
+  point_ref: wp.vec3,
+  margin: float,
+) -> wp.vec2i:
+  """Clips the capsule generator against the forward cap polygon and retains provenance."""
+  axis = capsule.rot[:, 2]
+  normal = cylinder.rot[:, 2] * (1.0 if cap == 0 else -1.0)
+  if wp.dot(normal, witness1 - witness0) <= collision_gjk.MINVAL or wp.abs(wp.dot(axis, normal)) >= collision_gjk.EDGE_TOL:
+    return wp.vec2i(0, 0)
+  center = witness0 - axis * wp.dot(witness0 - capsule.pos, axis)
+  start, end = center - capsule.size[1] * axis, center + capsule.size[1] * axis
+  lower, upper = float(0.0), float(1.0)
+  lower_source, upper_source = int(-1), int(-2)
+  for edge in range(16):
+    a = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, edge)
+    b = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, (edge + 1) % 16)
+    offset, plane = collision_gjk._plane_normal(a, b, normal)
+    first, second = collision_gjk._halfspace(a, plane, start), collision_gjk._halfspace(a, plane, end)
+    if not first and not second:
+      return wp.vec2i(0, 0)
+    if first != second:
+      t = collision_gjk._plane_intersect(plane, offset, start, end)
+      if t > -collision_gjk.INTERSECT_TOL and t < 1.0 + collision_gjk.INTERSECT_TOL:
+        t = wp.clamp(t, 0.0, 1.0)
+        if not first and t > lower:
+          lower, lower_source = t, edge
+        if not second and t < upper:
+          upper, upper_source = t, edge
+      elif first:
+        upper, upper_source = float(0.0), int(-1)
+      else:
+        lower, lower_source = float(1.0), int(-2)
+  if lower > upper:
+    return wp.vec2i(0, 0)
+  origin = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, 0)
+  source = int(0)
+  best = float(MJ_MAXVAL)
+  found = bool(False)
+  for side in range(2):
+    candidate = lower_source if side == 0 else upper_source
+    point = start + (lower if side == 0 else upper) * (end - start)
+    if wp.dot(point - origin, normal) > 0.5 * margin:
+      continue
+    _dist, position, _frame = _capsule_cap_geometry(capsule, cylinder, witness0, cap, candidate, margin)
+    error = wp.length_sq(position - point_ref)
+    if error < best:
+      best, source, found = error, candidate, True
+  return wp.vec2i(cap + 1, source) if found else wp.vec2i(0, 0)
+
+
+@wp.func
+def _capsule_cylinder_contract(
+  # In:
+  pos0: wp.vec3,
+  quat0: wp.quat,
+  pos1: wp.vec3,
+  quat1: wp.quat,
+  size0: wp.vec3,
+  size1: wp.vec3,
+  reference: wp.vec3,
+  feature: wp.vec4i,
+  margin: float,
+  pos_bar: wp.vec3,
+  dist_bar: float,
+  frame_bar: wp.mat33,
+):
+  capsule, cylinder = Geom(), Geom()
+  capsule.pos = wp.vec3()
+  capsule.rot = math.quat_to_mat(quat0)
+  capsule.size = size0
+  cylinder.pos = pos1 - pos0
+  cylinder.rot = math.quat_to_mat(quat1)
+  cylinder.size = size1
+  if wp.abs(feature[1]) == 2:
+    # Axial witness coordinates cancel in the generator projection. Obtain its radial offset
+    # directly from the cap normal instead of differentiating the underdetermined line/plane solve.
+    normal = -0.5 * float(feature[1]) * cylinder.rot[:, 2]
+    point0 = (size0[0] + 0.5 * margin) * normal
+  else:
+    _distance, point0, _point1, normal = collision_gjk._contact_geometry(
+      capsule, cylinder, GeomType.CAPSULE.value, GeomType.CYLINDER.value, feature, reference
+    )
+    point0 += 0.5 * margin * normal
+  distance, position, frame = _capsule_cap_geometry(capsule, cylinder, point0, feature[2] - 1, feature[3], margin)
+  return wp.dot(pos0 + position, pos_bar) + distance * dist_bar + wp.ddot(frame, frame_bar)
+
+
 @cache_kernel
-def _convex_witness(geomtype0: int, geomtype1: int):
+def _convex_witness(geomtype0: int, geomtype1: int, multiccd: bool = False):
   """Recover support features and refine the forward contact normal."""
   smooth_pair = _smooth_convex_pair(geomtype0, geomtype1)
+  capsule_cap = multiccd and geomtype0 == GeomType.CAPSULE and geomtype1 == GeomType.CYLINDER
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -198,12 +326,13 @@ def _convex_witness(geomtype0: int, geomtype1: int):
     indices0 = result.simplex_index1
     indices1 = result.simplex_index2
     dim = int(result.dim)
+    rowid, closest_idx = int(-1), int(-1)
     if needs_epa:
       rowid = wp.atomic_add(probe_count_in, 0, 1)  # kernel_analyzer: ignore[atomic]
       if rowid >= epa_vert_in.shape[0]:
         wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
         return
-      dist, count, point0, point1, _closest_idx, witness_idx = collision_gjk.epa_phase(
+      dist, count, point0, point1, closest_idx, witness_idx = collision_gjk.epa_phase(
         tolerance,
         epa_iterations,
         result,
@@ -234,6 +363,15 @@ def _convex_witness(geomtype0: int, geomtype1: int):
         indices0[i] = epa_vert_index_in[rowid, vertex]
         indices1[i] = epa_vert_index_in[rowid, vertex + 1]
       tolerance = wp.max(tolerance, collision_gjk.MIN_EPATOL)
+    elif wp.static(capsule_cap):
+      if dist < 0.0 and result.dim > 0:
+        rowid = wp.atomic_add(probe_count_in, 0, 1)  # kernel_analyzer: ignore[atomic]
+        if rowid >= epa_vert_in.shape[0]:
+          wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+          return
+        closest_idx = collision_gjk._gjk_simplex_to_epa(
+          result, epa_vert_in[rowid], epa_vert_index_in[rowid], epa_face_in[rowid]
+        )
     if count == 0 or dim == 0:
       return
     feature = wp.vec4i(
@@ -242,6 +380,14 @@ def _convex_witness(geomtype0: int, geomtype1: int):
       0,
       0,
     )
+    reference_dist = contact_dist_in[cid]
+    reference_point = contact_pos_in[cid] - geom_xpos_in[worldid, g0]
+    if wp.static(capsule_cap):
+      direction = point0 - point1 if dist <= 0.0 else point1 - point0
+      if wp.length_sq(direction) > 0.0:
+        normal = wp.normalize(direction)
+      reference_dist = dist + margin
+      reference_point = 0.5 * (point0 + point1)
     feature = collision_gjk._cap_features(
       geom0,
       geom1,
@@ -249,13 +395,24 @@ def _convex_witness(geomtype0: int, geomtype1: int):
       wp.static(geomtype1),
       feature,
       normal,
-      contact_dist_in[cid],
-      contact_pos_in[cid] - geom_xpos_in[worldid, g0],
-      tolerance,
+      reference_dist,
+      reference_point,
+      wp.max(tolerance, collision_gjk.MIN_EPATOL),
     )
     normal_out[cid] = collision_gjk._refine_normal(
       geom0, geom1, wp.static(geomtype0), wp.static(geomtype1), feature, normal, gjk_iterations
     )
+    if wp.static(capsule_cap):
+      if closest_idx >= 0:
+        cap_dim, cap_index, _vertices = collision_gjk._feature_dim(
+          _get_face_verts(epa_face_in[rowid, closest_idx]), epa_vert_index_in[rowid], epa_vert_in[rowid], 1
+        )
+        if cap_dim == 1:
+          clip = _capsule_cap_feature(
+            geom0, geom1, point0, point1, cap_index[0], contact_pos_in[cid] - geom_xpos_in[worldid, g0], margin
+          )
+          feature[2] = clip[0]
+          feature[3] = clip[1]
     feature_out[cid] = feature
 
   return kernel
@@ -266,7 +423,7 @@ def convex_contact_witness(m: Model, d: Data, ctx: CollisionBackwardContext, geo
   if not _smooth_convex_pair(geomtype0, geomtype1):
     ctx.probe_count.zero_()
   wp.launch(
-    _convex_witness(geomtype0, geomtype1),
+    _convex_witness(geomtype0, geomtype1, not bool(m.opt.disableflags & DisableBit.MULTICCD)),
     dim=d.contact.pos.shape[0],
     inputs=[
       m.opt.ccd_tolerance,
@@ -309,7 +466,7 @@ def _convex_replay(
   """Assemble a single convex contact from shared support-feature derivatives."""
   dist, point0, point1, normal = collision_gjk._contact_geometry(geom0, geom1, geomtype0, geomtype1, feature, reference)
   # As in forward convex_narrowphase, contact assembly follows GJK/EPA witnesses.
-  # Multiccd face selection and clipping will need their own adjoint at this stage.
+  # Capsule/cylinder clipping has a separate replay; other multicontact pairs remain gated.
   return dist, 0.5 * (point0 + point1), make_frame(normal)
 
 
@@ -370,6 +527,8 @@ def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = No
   if nprobe is None:
     maxconpair = (4 if m.opt.hfield_reduce_contacts else MJ_MAXCONPAIR) if nhfield else 1
     nprobe = min(naconmax, max(maxconpair * d.naccdmax, 1)) if nhfield or needs_convex_probe else 0
+    if (GeomType.CAPSULE, GeomType.CYLINDER) in pairs and not (m.opt.disableflags & DisableBit.MULTICCD):
+      nprobe = naconmax  # Each retained clipped point recovers the pair's feature independently.
     nprobe = max(nprobe, nflex)
   if nprobe < nflex:
     raise ValueError("flex feature recovery requires naconmax scratch rows")

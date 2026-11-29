@@ -93,7 +93,6 @@ def assert_collision_supported(m: Model):
     raise NotImplementedError("box-box contact gradients require nativeccd disabled; convex box-box replay is not supported")
   if not (m.opt.disableflags & DisableBit.MULTICCD):
     for first, second in (
-      (GeomType.CAPSULE, GeomType.CYLINDER),
       (GeomType.CYLINDER, GeomType.CYLINDER),
       (GeomType.CYLINDER, GeomType.BOX),
     ):
@@ -552,25 +551,32 @@ def _narrowphase_vjp(collision_types: tuple):
             contact_frame_in[cid],
             contact_includemargin_in[cid],
           )
-        # Unpack because Warp gives each contract's wp.grad result a distinct tuple type.
-        dp0, dq0, dp1, dq1, ds0, ds1, _dt0, _dt1, _dslot, _dreference, _dfeature, _dpbar, _ddbar, _dfbar = wp.grad(
-          wp.static(contracts[i])
-        )(
-          p0,
-          q0,
-          p1,
-          q1,
-          s0,
-          s1,
-          wp.static(pairs[i][0]),
-          wp.static(pairs[i][1]),
-          contact_geomcollisionid_in[cid],
-          reference,
-          feature,
-          pos_bar,
-          dist_bar,
-          frame_bar,
-        )
+        if wp.static(pairs[i] == (GeomType.CAPSULE.value, GeomType.CYLINDER.value)) and feature[2] > 0:
+          dp0, dq0, dp1, dq1, ds0, ds1, _dreference, _dfeature, dmargin, _dpbar, _ddbar, _dfbar = wp.grad(
+            collision_convex_adjoint._capsule_cylinder_contract
+          )(p0, q0, p1, q1, s0, s1, reference, feature, contact_includemargin_in[cid], pos_bar, dist_bar, frame_bar)
+          if adj_contact_includemargin_out:
+            adj_contact_includemargin_out[cid] += dmargin
+        else:
+          # Unpack because Warp gives each contract's wp.grad result a distinct tuple type.
+          dp0, dq0, dp1, dq1, ds0, ds1, _dt0, _dt1, _dslot, _dreference, _dfeature, _dpbar, _ddbar, _dfbar = wp.grad(
+            wp.static(contracts[i])
+          )(
+            p0,
+            q0,
+            p1,
+            q1,
+            s0,
+            s1,
+            wp.static(pairs[i][0]),
+            wp.static(pairs[i][1]),
+            contact_geomcollisionid_in[cid],
+            reference,
+            feature,
+            pos_bar,
+            dist_bar,
+            frame_bar,
+          )
         wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)  # kernel_analyzer: ignore[atomic]
         wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
         wp.atomic_add(adj_geom_xpos_out, worldid, g1, dp1)  # kernel_analyzer: ignore[atomic]

@@ -3202,6 +3202,7 @@ class CollisionBackwardContext:
   Attributes:
     normal: refined normal of a non-heightfield convex contact       (naconmax, 3)
     contact_feature: support features; [2] < 0 marks probe failure    (naconmax, 4)
+                     capsule/cylinder clips use [2]=cap+1 and [3]=endpoint (-1/-2) or edge (0:16)
     case: packed replay tag, GJK dimension, and sign bits           (naconmax,)
     prism: heightfield simplex points or frozen witnesses, as rows  (naconmax, 3, 3)
     top: top vertices of the contact's heightfield prism, as rows   (naconmax, 3, 3)

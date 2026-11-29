@@ -26,6 +26,7 @@ from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
+from mujoco_warp._src.types import vec16
 
 # TODO(team): improve compile time to enable backward pass
 wp.set_module_options({"enable_backward": False})
@@ -66,6 +67,8 @@ _FACE_INVALID_OR_DELETED_MASK = wp.constant(wp.uint32(0xC0000000))
 # Precomputed circle coordinates for 16-gon cylinder face approximation
 _CYLINDER_COS_16 = tuple(math.cos(i * math.pi / 8.0) for i in range(16))
 _CYLINDER_SIN_16 = tuple(math.sin(i * math.pi / 8.0) for i in range(16))
+_CYLINDER_COS_VEC = wp.constant(vec16(_CYLINDER_COS_16))
+_CYLINDER_SIN_VEC = wp.constant(vec16(_CYLINDER_SIN_16))
 
 
 @wp.struct
@@ -2436,6 +2439,16 @@ def _cylinder_edge_normals(
   return 0, v
 
 
+@wp.func
+def _cylinder_face_vertex(mat: wp.mat33, pos: wp.vec3, size: wp.vec3, idx: int, vertex: int) -> wp.vec3:
+  """Returns a vertex of the cylinder cap's polygon used for contact clipping."""
+  sgn = wp.where(idx != 0, -1.0, 1.0)
+  center = mat[:, 2] * (sgn * size[1]) + pos
+  col0 = mat[:, 0] * size[0]
+  col1 = mat[:, 1] * (size[0] * sgn)
+  return col0 * _CYLINDER_COS_VEC[vertex] - col1 * _CYLINDER_SIN_VEC[vertex] + center
+
+
 # recover face of a cylinder (approximated as a 16-gon) from its index
 @wp.func
 def _cylinder_face(
@@ -2447,26 +2460,8 @@ def _cylinder_face(
   # Out:
   face_out: wp.array[wp.vec3],
 ) -> int:
-  sgn = wp.where(idx != 0, -1.0, 1.0)
-  center = mat[:, 2] * (sgn * size[1]) + pos
-  col0 = mat[:, 0] * size[0]
-  col1 = mat[:, 1] * (size[0] * sgn)
-  face_out[0] = col0 * wp.static(_CYLINDER_COS_16[0]) - col1 * wp.static(_CYLINDER_SIN_16[0]) + center
-  face_out[1] = col0 * wp.static(_CYLINDER_COS_16[1]) - col1 * wp.static(_CYLINDER_SIN_16[1]) + center
-  face_out[2] = col0 * wp.static(_CYLINDER_COS_16[2]) - col1 * wp.static(_CYLINDER_SIN_16[2]) + center
-  face_out[3] = col0 * wp.static(_CYLINDER_COS_16[3]) - col1 * wp.static(_CYLINDER_SIN_16[3]) + center
-  face_out[4] = col0 * wp.static(_CYLINDER_COS_16[4]) - col1 * wp.static(_CYLINDER_SIN_16[4]) + center
-  face_out[5] = col0 * wp.static(_CYLINDER_COS_16[5]) - col1 * wp.static(_CYLINDER_SIN_16[5]) + center
-  face_out[6] = col0 * wp.static(_CYLINDER_COS_16[6]) - col1 * wp.static(_CYLINDER_SIN_16[6]) + center
-  face_out[7] = col0 * wp.static(_CYLINDER_COS_16[7]) - col1 * wp.static(_CYLINDER_SIN_16[7]) + center
-  face_out[8] = col0 * wp.static(_CYLINDER_COS_16[8]) - col1 * wp.static(_CYLINDER_SIN_16[8]) + center
-  face_out[9] = col0 * wp.static(_CYLINDER_COS_16[9]) - col1 * wp.static(_CYLINDER_SIN_16[9]) + center
-  face_out[10] = col0 * wp.static(_CYLINDER_COS_16[10]) - col1 * wp.static(_CYLINDER_SIN_16[10]) + center
-  face_out[11] = col0 * wp.static(_CYLINDER_COS_16[11]) - col1 * wp.static(_CYLINDER_SIN_16[11]) + center
-  face_out[12] = col0 * wp.static(_CYLINDER_COS_16[12]) - col1 * wp.static(_CYLINDER_SIN_16[12]) + center
-  face_out[13] = col0 * wp.static(_CYLINDER_COS_16[13]) - col1 * wp.static(_CYLINDER_SIN_16[13]) + center
-  face_out[14] = col0 * wp.static(_CYLINDER_COS_16[14]) - col1 * wp.static(_CYLINDER_SIN_16[14]) + center
-  face_out[15] = col0 * wp.static(_CYLINDER_COS_16[15]) - col1 * wp.static(_CYLINDER_SIN_16[15]) + center
+  for i in range(16):
+    face_out[i] = _cylinder_face_vertex(mat, pos, size, idx, i)
   return 16
 
 
