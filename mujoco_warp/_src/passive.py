@@ -4653,6 +4653,9 @@ def _flex_participant_mass(
   body_weldid: wp.array[int],
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
+  body_subtreemass: wp.array2d[float],
+  body_invweight0: wp.array2d[wp.vec2],
+  geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
@@ -4664,6 +4667,7 @@ def _flex_participant_mass(
   M_in: wp.array2d[float],
   # In:
   worldid: int,
+  geom_id: int,
   flex_id: int,
   elem_id: int,
   vert_id: int,
@@ -4705,6 +4709,14 @@ def _flex_participant_mass(
         )
         if mv > 0.0 and (mmin == 0.0 or mv < mmin):
           mmin = mv
+  elif geom_id >= 0:
+    b = geom_bodyid[geom_id]
+    bw = body_weldid[b]
+    if body_dofnum[bw] > 0:
+      invw = body_invweight0[worldid % body_invweight0.shape[0], b][0]
+      mb = 1.0 / invw if invw > 0.0 else body_subtreemass[worldid % body_subtreemass.shape[0], bw]
+      if mb > 0.0 and (mmin == 0.0 or mb < mmin):
+        mmin = mb
   return mmin
 
 
@@ -4714,6 +4726,9 @@ def _flex_contact_stiffness(
   body_weldid: wp.array[int],
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
+  body_subtreemass: wp.array2d[float],
+  body_invweight0: wp.array2d[wp.vec2],
+  geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
@@ -4725,6 +4740,8 @@ def _flex_contact_stiffness(
   M_in: wp.array2d[float],
   # In:
   worldid: int,
+  geom0: int,
+  geom1: int,
   flex0: int,
   flex1: int,
   elem0: int,
@@ -4736,6 +4753,9 @@ def _flex_contact_stiffness(
     body_weldid,
     body_dofnum,
     body_dofadr,
+    body_subtreemass,
+    body_invweight0,
+    geom_bodyid,
     flex_dim,
     flex_vertadr,
     flex_elemdataadr,
@@ -4745,6 +4765,7 @@ def _flex_contact_stiffness(
     M_rowadr,
     M_in,
     worldid,
+    geom0,
     flex0,
     elem0,
     vert0,
@@ -4754,6 +4775,9 @@ def _flex_contact_stiffness(
     body_weldid,
     body_dofnum,
     body_dofadr,
+    body_subtreemass,
+    body_invweight0,
+    geom_bodyid,
     flex_dim,
     flex_vertadr,
     flex_elemdataadr,
@@ -4763,13 +4787,14 @@ def _flex_contact_stiffness(
     M_rowadr,
     M_in,
     worldid,
+    geom1,
     flex1,
     elem1,
     vert1,
     mmin,
   )
   # 5.0e7 is mjFLEXCONTACT_OMEGA2: squared natural frequency of the passive flex contact law,
-  # scaling the minimum nonzero participant vertex mass to form the pair stiffness.
+  # scaling the minimum nonzero participant mass to form the pair stiffness.
   return 5.0e7 * mmin
 
 
@@ -4905,6 +4930,7 @@ def _build_contact_rows(
   jnt_dofadr: wp.array[int],
   dof_parentid: wp.array[int],
   geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemadr: wp.array[int],
@@ -4947,13 +4973,36 @@ def _build_contact_rows(
   t2 = frame[2]
 
   for side in range(2):
+    sgn = 1.0 if side == 1 else -1.0
     fs = flex_pair[side]
     if fs < 0:
+      gs = geom_pair[side]
+      if gs >= 0:
+        nnz = _add_body_frame_jac(
+          body_rootid,
+          body_weldid,
+          body_dofnum,
+          body_dofadr,
+          body_simple,
+          dof_parentid,
+          efm_con_max_dof,
+          subtree_com_in,
+          cdof_in,
+          worldid,
+          r0,
+          want_tangent,
+          geom_bodyid[gs],
+          pos,
+          frame,
+          sgn,
+          nnz,
+          efm_con_dof_out,
+          efm_con_val_out,
+        )
       continue
     vs = vert_pair[side]
     es = elem_pair[side]
     vert_opp = vert_pair[1 - side] if flex_pair[1 - side] == fs else -1
-    sgn = 1.0 if side == 1 else -1.0
     if vs >= 0:
       gv = flex_vertadr[fs] + vs
       nnz = _add_body_frame_jac(
@@ -5191,9 +5240,12 @@ def _eff_contact_build(
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
   body_simple: wp.array[int],
+  body_subtreemass: wp.array2d[float],
+  body_invweight0: wp.array2d[wp.vec2],
   jnt_dofadr: wp.array[int],
   dof_parentid: wp.array[int],
   geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemadr: wp.array[int],
@@ -5263,6 +5315,9 @@ def _eff_contact_build(
     body_weldid,
     body_dofnum,
     body_dofadr,
+    body_subtreemass,
+    body_invweight0,
+    geom_bodyid,
     flex_dim,
     flex_vertadr,
     flex_elemdataadr,
@@ -5272,6 +5327,8 @@ def _eff_contact_build(
     M_rowadr,
     M_in,
     worldid,
+    geom_pair[0],
+    geom_pair[1],
     flex_pair[0],
     flex_pair[1],
     elem_pair[0],
@@ -5300,6 +5357,7 @@ def _eff_contact_build(
     jnt_dofadr,
     dof_parentid,
     geom_type,
+    geom_bodyid,
     flex_dim,
     flex_vertadr,
     flex_elemadr,
@@ -5399,9 +5457,12 @@ def build_efm_contact(
         m.body_dofnum,
         m.body_dofadr,
         m.body_simple,
+        m.body_subtreemass,
+        m.body_invweight0,
         m.jnt_dofadr,
         m.dof_parentid,
         m.geom_type,
+        m.geom_bodyid,
         m.flex_dim,
         m.flex_vertadr,
         m.flex_elemadr,

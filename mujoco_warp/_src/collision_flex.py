@@ -1073,32 +1073,22 @@ def _fix_ellipsoid_normal(
 def _is_passive_flex_cand(
   # Model:
   opt_integrator: int,
-  body_weldid: wp.array[int],
-  geom_bodyid: wp.array[int],
   flex_passive: wp.array[int],
   flex_dim: wp.array[int],
   flex_interp: wp.array[int],
   flex_rigid: wp.array[bool],
   # In:
-  cand_geom: wp.array[wp.vec2i],
   cand_flex: wp.array[wp.vec2i],
   cid: int,
 ) -> bool:
   if opt_integrator != int(IntegratorType.DISCRETE):
     return False
   flex_pair = cand_flex[cid]
-  geom_pair = cand_geom[cid]
   f0 = flex_pair[0]
   f1 = flex_pair[1]
-  g0 = geom_pair[0]
-  g1 = geom_pair[1]
-  wants = (f0 >= 0 and not flex_rigid[f0] and flex_passive[f0] != 0 and flex_interp[f0] == 0 and flex_dim[f0] >= 2) or (
+  return (f0 >= 0 and not flex_rigid[f0] and flex_passive[f0] != 0 and flex_interp[f0] == 0 and flex_dim[f0] >= 2) or (
     f1 >= 0 and not flex_rigid[f1] and flex_passive[f1] != 0 and flex_interp[f1] == 0 and flex_dim[f1] >= 2
   )
-  ok = (f0 >= 0 or (g0 >= 0 and body_weldid[geom_bodyid[g0]] == 0)) and (
-    f1 >= 0 or (g1 >= 0 and body_weldid[geom_bodyid[g1]] == 0)
-  )
-  return wants and ok
 
 
 @cache_kernel
@@ -2897,8 +2887,6 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool)
   def kernel(
     # Model:
     opt_integrator: int,
-    body_weldid: wp.array[int],
-    geom_bodyid: wp.array[int],
     flex_passive: wp.array[int],
     flex_dim: wp.array[int],
     flex_interp: wp.array[int],
@@ -2911,7 +2899,6 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool)
     cand_dist: wp.array[float],
     cand_pos: wp.array[wp.vec3],
     cand_nrm: wp.array[wp.vec3],
-    cand_geom: wp.array[wp.vec2i],
     cand_flex: wp.array[wp.vec2i],
     cand_elem: wp.array[wp.vec2i],
     cand_vert: wp.array[wp.vec2i],
@@ -2945,13 +2932,10 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool)
     if wp.static(has_passive_flex):
       is_passive = _is_passive_flex_cand(
         opt_integrator,
-        body_weldid,
-        geom_bodyid,
         flex_passive,
         flex_dim,
         flex_interp,
         flex_rigid,
-        cand_geom,
         cand_flex,
         i,
       )
@@ -3025,9 +3009,7 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool):
   def kernel(
     # Model:
     opt_integrator: int,
-    body_weldid: wp.array[int],
     geom_condim: wp.array[int],
-    geom_bodyid: wp.array[int],
     geom_priority: wp.array[int],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
@@ -3183,15 +3165,12 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool):
       contact_efc_address_out[id_, k] = -1
     is_passive = False
     if wp.static(has_passive_flex):
-      is_passive = _is_passive_flex_cand(
+      is_passive = (cand_dist[i] < margin) and _is_passive_flex_cand(
         opt_integrator,
-        body_weldid,
-        geom_bodyid,
         flex_passive,
         flex_dim,
         flex_interp,
         flex_rigid,
-        cand_geom,
         cand_flex,
         i,
       )
@@ -3448,8 +3427,6 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
   def kernel(
     # Model:
     opt_integrator: int,
-    body_weldid: wp.array[int],
-    geom_bodyid: wp.array[int],
     flex_passive: wp.array[int],
     flex_dim: wp.array[int],
     flex_interp: wp.array[int],
@@ -3492,13 +3469,10 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
     if wp.static(has_passive_flex):
       if _is_passive_flex_cand(
         opt_integrator,
-        body_weldid,
-        geom_bodyid,
         flex_passive,
         flex_dim,
         flex_interp,
         flex_rigid,
-        cand_geom,
         cand_flex,
         first_cand,
       ):
@@ -3788,8 +3762,6 @@ def _run_filter_flex_fps(m: Model, ws: FlexWorkspace, has_passive_flex: bool, ca
     dim=ws.flex_group_start_indices.shape[0],
     inputs=[
       m.opt.integrator,
-      m.body_weldid,
-      m.geom_bodyid,
       m.flex_passive,
       m.flex_dim,
       m.flex_interp,
@@ -3848,8 +3820,6 @@ def _filter_and_write_contacts(
     dim=d.naconmax,
     inputs=[
       m.opt.integrator,
-      m.body_weldid,
-      m.geom_bodyid,
       m.flex_passive,
       m.flex_dim,
       m.flex_interp,
@@ -3861,7 +3831,6 @@ def _filter_and_write_contacts(
       ws.dist,
       ws.pos,
       ws.nrm,
-      ws.geom,
       ws.flex,
       ws.elem,
       ws.vert,
@@ -3913,9 +3882,7 @@ def _filter_and_write_contacts(
     dim=d.naconmax,
     inputs=[
       m.opt.integrator,
-      m.body_weldid,
       m.geom_condim,
-      m.geom_bodyid,
       m.geom_priority,
       m.geom_solref,
       m.geom_solimp,
