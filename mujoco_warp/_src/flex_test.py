@@ -6158,6 +6158,60 @@ class FlexFlexCollisionTest(parameterized.TestCase):
     nacon = int(d.nacon.numpy()[0])
     self.assertEqual(nacon, 0, "Expected 0 contacts due to shared body exclusion")
 
+  # TODO(team): remove once mujoco >= 4.0.2 is required (4.0.2.dev* sorts below 4.0.2 in check_version).
+  @absltest.skipIf(not hasattr(mujoco, "mjtFricMix"), "Requires MuJoCo with mjtFricMix.")
+  @parameterized.parameters(
+    ("max", (0.64, 0.64, 0.16, 0.09, 0.09)),
+    ("geometric", (0.32, 0.32, 0.08, 0.03, 0.03)),
+    ("min", (0.16, 0.16, 0.04, 0.01, 0.01)),
+  )
+  def test_flex_fricmix(self, fricmix, expected):
+    """Tests option.fricmix modes for geom-flex and flex-flex contacts."""
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option fricmix="{fricmix}"/>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1" friction="0.16 0.04 0.01"/>
+          <flexcomp name="cloth_bottom" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" pos="0 0 0.004" dim="2" mass="1">
+            <contact selfcollide="none" condim="6" friction="0.64 0.16 0.09"/>
+          </flexcomp>
+          <flexcomp name="cloth_top" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" pos="0 0 0.006" dim="2" mass="1">
+            <contact selfcollide="none" condim="6" friction="0.16 0.04 0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+
+    d.nacon.zero_()
+    d.contact.friction.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    self.assertEqual(int(d.overflow.numpy()[0]), 0)
+
+    w_flex = d.contact.flex.numpy()[:nacon]
+    w_geom = d.contact.geom.numpy()[:nacon]
+    w_fric = d.contact.friction.numpy()[:nacon]
+
+    has_geom_flex = False
+    has_flex_flex = False
+    exp_arr = np.array(expected, dtype=np.float32)
+    for i in range(nacon):
+      if w_geom[i, 0] >= 0 and w_flex[i, 1] == 0:
+        has_geom_flex = True
+        np.testing.assert_allclose(w_fric[i], exp_arr, rtol=1e-5, atol=1e-5)
+      elif w_geom[i, 0] < 0 and tuple(sorted(w_flex[i])) == (0, 1):
+        has_flex_flex = True
+        np.testing.assert_allclose(w_fric[i], exp_arr, rtol=1e-5, atol=1e-5)
+
+    self.assertTrue(has_geom_flex)
+    self.assertTrue(has_flex_flex)
+    for i in range(mjd.ncon):
+      np.testing.assert_allclose(mjd.contact.friction[i], exp_arr, rtol=1e-5, atol=1e-5)
+
 
 class FlexContactNnzTest(parameterized.TestCase):
   """Tests for contact Jacobian non-zero (NNZ) bounds across flex types."""

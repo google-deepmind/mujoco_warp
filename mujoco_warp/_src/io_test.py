@@ -3304,6 +3304,33 @@ class IOTest(parameterized.TestCase):
     _assert_eq(result.moment_colind, mjd.moment_colind, "moment_colind")
     _assert_eq(result.actuator_moment, mjd.actuator_moment, "actuator_moment")
 
+  # TODO(team): remove once mujoco >= 4.0.2 is required (4.0.2.dev* sorts below 4.0.2 in check_version).
+  @absltest.skipIf(not hasattr(mujoco, "mjtFricMix"), "Requires MuJoCo with mjtFricMix.")
+  @parameterized.parameters(
+    ("max", types.FricMix.MAX, "mjFRICMIX_MAX"),
+    ("geometric", types.FricMix.GEOMETRIC, "mjFRICMIX_GEOMETRIC"),
+    ("min", types.FricMix.MIN, "mjFRICMIX_MIN"),
+  )
+  def test_fricmix(self, name, mjw_val, mj_name):
+    """Tests that opt.fricmix matches mjModel and supports override_model."""
+    mj_val = getattr(mujoco.mjtFricMix, mj_name)
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option fricmix="{name}"/>
+        <worldbody>
+          <geom size="0.1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(mjw_val, mj_val)
+    self.assertEqual(m.opt.fricmix, mjw_val)
+    self.assertEqual(m.opt.fricmix, mjm.opt.fricmix)
+    io.override_model(m, {"opt.fricmix": "min"})
+    self.assertEqual(m.opt.fricmix, types.FricMix.MIN)
+
 
 if __name__ == "__main__":
   wp.init()

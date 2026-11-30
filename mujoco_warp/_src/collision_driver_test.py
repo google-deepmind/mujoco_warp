@@ -2213,6 +2213,102 @@ class CollisionTest(parameterized.TestCase):
     _assert_eq(d.contact.includemargin.numpy()[0], mjd.contact.includemargin[0], "includemargin")
     _assert_eq(d.contact.dim.numpy()[0], mjd.contact.dim[0], "dim")
 
+  # TODO(team): remove once mujoco >= 4.0.2 is required (4.0.2.dev* sorts below 4.0.2 in check_version).
+  @absltest.skipIf(not hasattr(mujoco, "mjtFricMix"), "Requires MuJoCo with mjtFricMix.")
+  @parameterized.parameters(
+    ("max", (0.64, 0.64, 0.16, 0.09, 0.09)),
+    ("geometric", (0.32, 0.32, 0.08, 0.03, 0.03)),
+    ("min", (0.16, 0.16, 0.04, 0.01, 0.01)),
+  )
+  def test_contact_fricmix(self, fricmix, expected):
+    """Tests option.fricmix modes across primitive, convex, hfield, and sdf contacts."""
+    # Primitive (plane-sphere), Convex (box-box), HField (hfield-sphere), SDF (sdf-sphere)
+    # plus priority override and explicit pair override in a single collision pass.
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option fricmix="{fricmix}" sdf_iterations="10" sdf_initpoints="40"/>
+        <asset>
+          <hfield name="hf" nrow="5" ncol="5" size="1 1 0.1 0.1"/>
+          <mesh name="cube"
+                vertex="0.1 0.1 0.1  0.1 0.1 -0.1  0.1 -0.1 0.1  0.1 -0.1 -0.1
+                        -0.1 0.1 0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  -0.1 -0.1 -0.1"/>
+        </asset>
+        <worldbody>
+          <!-- Primitive: plane vs sphere -->
+          <geom name="prim1" type="plane" size="10 10 .001" friction="0.16 0.04 0.01"/>
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom name="prim2" size="0.1" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- Convex: box vs box -->
+          <geom name="box1" type="box" pos="5 0 0" size="0.2 0.2 0.2" friction="0.16 0.04 0.01"/>
+          <body pos="5 0 0.38">
+            <freejoint/>
+            <geom name="box2" type="box" size="0.2 0.2 0.2" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- HField: hfield vs sphere -->
+          <geom name="hf1" type="hfield" hfield="hf" pos="10 0 0" friction="0.16 0.04 0.01"/>
+          <body pos="10 0 0.08">
+            <freejoint/>
+            <geom name="hf2" size="0.1" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- SDF: sphere vs sdf -->
+          <geom name="sdf1" type="sphere" pos="15 0 0" size="0.1" friction="0.16 0.04 0.01"/>
+          <body pos="15 0 0.18">
+            <freejoint/>
+            <geom name="sdf2" type="sdf" mesh="cube" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- Priority override -->
+          <geom name="prio1" type="sphere" pos="20 0 0" size="0.1" priority="1" friction="0.16 0.04 0.01"/>
+          <body pos="20 0 0.18">
+            <freejoint/>
+            <geom name="prio2" size="0.1" priority="0" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- Explicit pair override -->
+          <geom name="pair1" type="sphere" pos="25 0 0" size="0.1" friction="0.16 0.04 0.01"/>
+          <body pos="25 0 0.18">
+            <freejoint/>
+            <geom name="pair2" size="0.1" friction="0.64 0.16 0.09"/>
+          </body>
+        </worldbody>
+        <contact>
+          <pair geom1="pair1" geom2="pair2" friction="0.9 0.9 0.3 0.2 0.2"/>
+        </contact>
+      </mujoco>
+      """,
+    )
+
+    d.nacon.zero_()
+    d.contact.friction.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = d.nacon.numpy()[0]
+    self.assertGreater(nacon, 0)
+    self.assertEqual(int(d.overflow.numpy()[0]), 0)
+
+    c_geoms = {tuple(sorted(mjd.contact.geom[i])) for i in range(mjd.ncon)}
+    w_geoms = d.contact.geom.numpy()[:nacon]
+    w_fric = d.contact.friction.numpy()[:nacon]
+    c_fric = {tuple(sorted(mjd.contact.geom[i])): mjd.contact.friction[i] for i in range(mjd.ncon)}
+    expected_map = {
+      ("prim1", "prim2"): expected,
+      ("box1", "box2"): expected,
+      ("hf1", "hf2"): expected,
+      ("sdf1", "sdf2"): expected,
+      ("prio1", "prio2"): (0.16, 0.16, 0.04, 0.01, 0.01),
+      ("pair1", "pair2"): (0.9, 0.9, 0.3, 0.2, 0.2),
+    }
+    name_to_id = {mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_GEOM, i): i for i in range(mjm.ngeom)}
+    for (n1, n2), exp in expected_map.items():
+      key = tuple(sorted((name_to_id[n1], name_to_id[n2])))
+      self.assertIn(key, c_geoms)
+      matches = [i for i in range(nacon) if tuple(sorted(w_geoms[i])) == key]
+      self.assertNotEmpty(matches, f"Missing contact for {n1}-{n2}")
+      for i in matches:
+        _assert_eq(w_fric[i], c_fric[key], f"{n1}-{n2}")
+        _assert_eq(w_fric[i], np.array(exp, dtype=np.float32), f"{n1}-{n2}_expected")
+
   def test_box_box_face_penetration_depth(self):
     """Tests box-box face-to-face penetration depth calculation."""
     _, mjd, m, d = test_data.fixture(

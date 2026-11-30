@@ -61,6 +61,9 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("nflexshelldata") + 1, "nflexcell")
         mj_fields.insert(mj_fields.index("flex_cellnum") + 1, "flex_celladr")
         mj_fields.insert(mj_fields.index("flex_vertcell") + 1, "flex_cellempty")
+    elif mjw_class is Option:
+      if "fricmix" not in mj_fields:
+        mj_fields.insert(mj_fields.index("sdf_iterations") + 1, "fricmix")
     elif mjw_class is Data:
       # TODO(team): remove this reordering after MjData._all_fields order is fixed
       # there's a bug in _all_fields where solver_niter is in the wrong place
