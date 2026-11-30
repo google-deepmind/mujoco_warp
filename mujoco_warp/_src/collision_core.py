@@ -26,6 +26,7 @@ from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
+from mujoco_warp._src.types import FricMix
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import mat63
@@ -495,8 +496,28 @@ def contact_margin_gap(
 
 
 @wp.func
+def mix_friction(
+  # In:
+  f1: wp.vec3,
+  f2: wp.vec3,
+  fricmix: int,
+) -> wp.vec3:
+  """Combine two 3D friction vectors (slide, spin, roll) using the fricmix rule."""
+  if fricmix == int(FricMix.GEOMETRIC.value):
+    return wp.vec3(
+      wp.sqrt(wp.max(0.0, f1[0]) * wp.max(0.0, f2[0])),
+      wp.sqrt(wp.max(0.0, f1[1]) * wp.max(0.0, f2[1])),
+      wp.sqrt(wp.max(0.0, f1[2]) * wp.max(0.0, f2[2])),
+    )
+  if fricmix == int(FricMix.MIN.value):
+    return wp.min(f1, f2)
+  return wp.max(f1, f2)
+
+
+@wp.func
 def contact_material_params(
   # Model:
+  opt_fricmix: int,
   geom_condim: wp.array[int],
   geom_priority: wp.array[int],
   geom_solref: wp.array2d[wp.vec2],
@@ -535,13 +556,13 @@ def contact_material_params(
       condim = geom_condim[g1]
       solref = geom_solref[solref_id, g1]
       solimp = geom_solimp[solimp_id, g1]
-      max_geom_friction = geom_friction[friction_id, g1]
+      mix_geom_friction = geom_friction[friction_id, g1]
       adhesion = geom_adhesion[adhesion_id, g1]
     elif p2 > p1:
       condim = geom_condim[g2]
       solref = geom_solref[solref_id, g2]
       solimp = geom_solimp[solimp_id, g2]
-      max_geom_friction = geom_friction[friction_id, g2]
+      mix_geom_friction = geom_friction[friction_id, g2]
       adhesion = geom_adhesion[adhesion_id, g2]
     else:
       mix = 0.5
@@ -555,15 +576,19 @@ def contact_material_params(
       solimp = mix * geom_solimp[solimp_id, g1] + (1.0 - mix) * geom_solimp[solimp_id, g2]
 
       condim = wp.max(geom_condim[g1], geom_condim[g2])
-      max_geom_friction = wp.max(geom_friction[friction_id, g1], geom_friction[friction_id, g2])
+      mix_geom_friction = mix_friction(
+        geom_friction[friction_id, g1],
+        geom_friction[friction_id, g2],
+        opt_fricmix,
+      )
       adhesion = geom_adhesion[adhesion_id, g1] + geom_adhesion[adhesion_id, g2]
 
     friction = vec5(
-      max_geom_friction[0],
-      max_geom_friction[0],
-      max_geom_friction[1],
-      max_geom_friction[2],
-      max_geom_friction[2],
+      mix_geom_friction[0],
+      mix_geom_friction[0],
+      mix_geom_friction[1],
+      mix_geom_friction[2],
+      mix_geom_friction[2],
     )
     solreffriction = wp.vec2(0.0, 0.0)
 
@@ -582,6 +607,7 @@ def contact_material_params(
 @wp.func
 def contact_params(
   # Model:
+  opt_fricmix: int,
   geom_condim: wp.array[int],
   geom_priority: wp.array[int],
   geom_solref: wp.array2d[wp.vec2],
@@ -614,6 +640,7 @@ def contact_params(
 
   margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, pairid, worldid)
   condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+    opt_fricmix,
     geom_condim,
     geom_priority,
     geom_solref,

@@ -25,6 +25,7 @@ from mujoco_warp._src.collision_continuous import ipc_owns_flex_flex
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_geom
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import flex_bvh_refit
+from mujoco_warp._src.collision_core import mix_friction
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import support as gjk_support
 from mujoco_warp._src.math import make_frame
@@ -321,6 +322,7 @@ def _flex_broadphase_bounds(
 @wp.func
 def _mix_flex_contact_params(
   # In:
+  fricmix: int,
   a_condim: int,
   a_priority: int,
   a_solref: wp.vec2,
@@ -375,12 +377,7 @@ def _mix_flex_contact_params(
       mix * a_solimp[4] + (1.0 - mix) * b_solimp[4],
     )
 
-    # friction: max
-    fri = wp.vec3(
-      wp.max(a_friction[0], b_friction[0]),
-      wp.max(a_friction[1], b_friction[1]),
-      wp.max(a_friction[2], b_friction[2]),
-    )
+    fri = mix_friction(a_friction, b_friction, fricmix)
 
   # unpack 5D friction with MJ_MINMU floor
   friction = vec5(
@@ -3008,6 +3005,7 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
   def kernel(
     # Model:
     opt_integrator: int,
+    opt_fricmix: int,
     body_weldid: wp.array[int],
     geom_type: wp.array[int],
     geom_condim: wp.array[int],
@@ -3095,6 +3093,7 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
       margin = geom_margin_val + tri_margin
 
       condim, gap, solref, solimp, friction = _mix_flex_contact_params(
+        opt_fricmix,
         geom_condim[geomid],
         geom_priority[geomid],
         geom_solref[worldid % geom_solref.shape[0], geomid],
@@ -3121,6 +3120,7 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
         gap1 = flex_gap[flex1]
         gap2 = flex_gap[flex2]
       mixed_condim, gap, solref, solimp, friction = _mix_flex_contact_params(
+        opt_fricmix,
         flex_condim[flex1],
         flex_priority[flex1],
         flex_solref[flex1],
@@ -3894,6 +3894,7 @@ def _filter_and_write_contacts(
     dim=d.naconmax,
     inputs=[
       m.opt.integrator,
+      m.opt.fricmix,
       m.body_weldid,
       m.geom_type,
       m.geom_condim,

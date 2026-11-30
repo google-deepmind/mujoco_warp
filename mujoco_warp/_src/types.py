@@ -567,6 +567,21 @@ class ConeType(enum.IntEnum):
   ELLIPTIC = mujoco.mjtCone.mjCONE_ELLIPTIC
 
 
+class FricMix(enum.IntEnum):
+  """Friction mixing rule for equal-priority contacts.
+
+  Attributes:
+    MAX: element-wise maximum
+    GEOMETRIC: element-wise geometric mean
+    MIN: element-wise minimum
+  """
+
+  # TODO(team): use mujoco.mjtFricMix when mujoco>=4.0.2 is required
+  MAX = 0
+  GEOMETRIC = 1
+  MIN = 2
+
+
 class IntegratorType(enum.IntEnum):
   """Integrator mode.
 
@@ -1116,6 +1131,7 @@ class Option:
     disableactuator: bit flags for disabling actuators by group
     sdf_initpoints: number of starting points for gradient descent
     sdf_iterations: max number of iterations for gradient descent
+    fricmix: friction mixing rule for contact pairs (FricMix)
 
   warp only fields:
     impratio_invsqrt: ratio of friction-to-normal contact impedance (stored as inverse square root)
@@ -1159,6 +1175,7 @@ class Option:
   disableactuator: int
   sdf_initpoints: int
   sdf_iterations: int
+  fricmix: int
   # warp only fields:
   impratio_invsqrt: array("*", float)
   broadphase: BroadphaseType

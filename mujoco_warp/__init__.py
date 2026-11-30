@@ -116,6 +116,7 @@ from mujoco_warp._src.types import DeterminismType as DeterminismType
 from mujoco_warp._src.types import DisableBit as DisableBit
 from mujoco_warp._src.types import DynType as DynType
 from mujoco_warp._src.types import EnableBit as EnableBit
+from mujoco_warp._src.types import FricMix as FricMix
 from mujoco_warp._src.types import GainType as GainType
 from mujoco_warp._src.types import GeomType as GeomType
 from mujoco_warp._src.types import IntegratorType as IntegratorType
