@@ -129,6 +129,7 @@ class BlockDim:
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
   solve_LD_sparse_fused: int = 128
+  # smooth -- spatial tendons
   spatial_geom_tendon: int = 32
   spatial_tendon_wrap: int = 32
   # solver
