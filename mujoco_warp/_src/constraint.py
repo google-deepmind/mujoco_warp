@@ -7154,14 +7154,16 @@ def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool):
 
 
 @cache_kernel
-def _island_discover_sources(ntree: int):
+def _island_discover_sources(ntree: int, chunk: int):
   """Islands from a world's active non-contact constraints, a block per world, without their rows.
 
   As mj_island reads the constraints: each active source's trees are merged and its rows counted
   on a tree, with the row kernels' activity tests. Single-tree sources (most friction and limit
-  rows) count in shared memory, added once per tree.
+  rows) count in shared memory, added once per tree: the trees of the first chunk (the trees past it
+  add theirs at once).
   """
-  NCOUNT = ntree * ROW_CLASSES
+  K = min(ntree, chunk)
+  NCOUNT = K * ROW_CLASSES
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -7320,10 +7322,14 @@ def _island_discover_sources(ntree: int):
       # a second tree is merged in global memory; rows count on the first tree in shared memory
       if active and tree1 >= 0:
         _dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
-      wp.tile_scatter_add(count, wp.where(active, tree0 * ROW_CLASSES + rowclass, 0), nrow, active)
+      shared = active and tree0 < K
+      if active and not shared:
+        wp.atomic_add(tree_nrow_out, worldid, tree0 * ROW_CLASSES + rowclass, nrow)  # kernel_analyzer: ignore[atomic]
+        _dsu_union(island_parent_out, worldid, tree0, -1, tree_island_out)
+      wp.tile_scatter_add(count, wp.where(shared, tree0 * ROW_CLASSES + rowclass, 0), nrow, shared)
     _block_sync()
     # each tree with rows: its counts, and activated (as rows_discover)
-    for tree in range(lane, ntree, lanes):
+    for tree in range(lane, K, lanes):
       rows = int(0)
       for c in range(ROW_CLASSES):
         n = count[tree * ROW_CLASSES + c]
@@ -7381,7 +7387,7 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
       )
   if sum(int(x) for x in sources):
     wp.launch_tiled(
-      _island_discover_sources(m.ntree),
+      _island_discover_sources(m.ntree, island._LAYOUT_CHUNK),
       dim=d.nworld,
       inputs=[
         m.body_treeid,

@@ -3894,7 +3894,7 @@ _COMPACT_CONTACT_XML = """
 class SolverSleepTest(parameterized.TestCase):
   def test_held_inertia_scale(self):
     """Holding sleeping DOFs, the termination scale is the awake DOFs' inverse inertia trace."""
-    self.enterContext(mock.patch.object(island, "MAX_NTREE", 0))
+    self.enterContext(mock.patch.object(island, "island_rows", lambda m: False))
     _, _, m, d = test_data.fixture(xml=_COMPACT_CONTACT_XML, overrides={"opt.enableflags": types.EnableBit.SLEEP})
     d.tree_awake = wp.array([[1, 0, 1]], dtype=int)
     mjw.make_constraint(m, d)

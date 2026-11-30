@@ -184,7 +184,7 @@ def _list_class(ntile: int, ndof: int) -> int:
 
 @wp.func
 def _in_lists_12(ntile: int, ndof: int) -> int:
-  # lists 1 and 2 counted in 16-bit fields (a world has at most MAX_NTREE groups)
+  # lists 1 and 2 counted in 16-bit fields (of a chunk of at most island._LAYOUT_CHUNK groups)
   c = _list_class(ntile, ndof)
   return wp.where(c == 1, 1, wp.where(c == 2, 1 << 16, 0))
 
@@ -195,7 +195,11 @@ def _in_list_3(ntile: int, ndof: int) -> int:
 
 
 @cache_kernel
-def _group_layout(ntree: int, blocked_rows: int):
+def _group_layout(ntree: int, blocked_rows: int, chunk: int):
+  # a chunk of trees or groups at a time in shared memory: larger models take more passes
+  K = min(ntree, chunk)
+  NCH = (ntree + K - 1) // K
+
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -247,24 +251,6 @@ def _group_layout(ntree: int, blocked_rows: int):
     worldid, lane = wp.tid()
     lanes = wp.block_dim()
     ngroup = ngroup_in[worldid]
-    # a group's inertia trace, tree by tree (a group's DOFs are whole trees)
-    trace = wp.tile_zeros(shape=(ntree,), dtype=float, storage="shared")
-    for it in range((ntree + lanes - 1) // lanes):
-      tree = it * lanes + lane
-      tg = int(-1)
-      tsum = float(0.0)
-      if tree < ntree:
-        island = tree_island_in[worldid, tree]
-        if island >= 0:
-          tg = island_group_in[worldid, island]
-        else:
-          tg = tree_group_in[worldid, tree]
-        if tg >= 0:
-          # the diagonal is the last entry of a row of the lower triangle
-          for dof in range(tree_dofadr[tree], tree_dofadr[tree] + tree_dofnum[tree]):
-            tsum += M_in[worldid, M_rowadr[dof] + M_rownnz[dof] - 1]
-      wp.tile_scatter_add(trace, wp.max(tg, 0), tsum, tg >= 0)
-    _sync()
     for g in range(lane, ntree, lanes):
       ntile = int(0)
       # _done sets the island solver's groups'
@@ -280,25 +266,50 @@ def _group_layout(ntree: int, blocked_rows: int):
           niter_out[worldid, g] = 0
           alpha_out[worldid, g] = 0.0
           improvement_out[worldid, g] = 0.0
-          # MuJoCo scales an island's convergence tests by its inertia trace, not meaninertia * nv
-          scale_out[worldid, g] = 1.0 / wp.max(types.MJ_MINVAL, trace[g])
           ntile = _ntile(group_nv_in[worldid, g])
       ntile_out[worldid, g] = ntile
+    # a group's inertia trace, tree by tree (a group's DOFs are whole trees), a chunk of groups at a
+    # time; MuJoCo scales an island's convergence tests by its inertia trace, not meaninertia * nv
+    trace = wp.tile_zeros(shape=(K,), dtype=float, storage="shared")
+    for gc in range(NCH):
+      g0 = gc * K
+      if g0 < ngroup:
+        wp.tile_assign(trace, wp.tile_zeros(shape=(K,), dtype=float))
+        for it in range((ntree + lanes - 1) // lanes):
+          tree = it * lanes + lane
+          k = int(-1)
+          tsum = float(0.0)
+          if tree < ntree:
+            island = tree_island_in[worldid, tree]
+            tg = int(-1)
+            if island >= 0:
+              tg = island_group_in[worldid, island]
+            else:
+              tg = tree_group_in[worldid, tree]
+            if tg >= g0 and tg < g0 + K:
+              k = tg - g0
+              # the diagonal is the last entry of a row of the lower triangle
+              for dof in range(tree_dofadr[tree], tree_dofadr[tree] + tree_dofnum[tree]):
+                tsum += M_in[worldid, M_rowadr[dof] + M_rownnz[dof] - 1]
+          wp.tile_scatter_add(trace, wp.max(k, 0), tsum, k >= 0)
+        _sync()
+        for k in range(lane, wp.min(K, ngroup - g0), lanes):
+          scale_out[worldid, g0 + k] = 1.0 / wp.max(types.MJ_MINVAL, trace[k])
+        _sync()
     _sync()
-    tiles = wp.tile_load(ntile_out[worldid], shape=ntree)
     # the world's groups take consecutive places in the lists: an atomic per list, not per group
-    # (atomics on a counter shared by all worlds serialize)
-    nvs = wp.tile_load(group_nv_in[worldid], shape=ntree)
-    flags12 = wp.tile_map(_in_lists_12, tiles, nvs)
-    flags3 = wp.tile_map(_in_list_3, tiles, nvs)
-    off12 = wp.tile_zeros(shape=(ntree,), dtype=int, storage="shared")
-    off3 = wp.tile_zeros(shape=(ntree,), dtype=int, storage="shared")
-    wp.tile_assign(off12, wp.tile_scan_exclusive(flags12))
-    wp.tile_assign(off3, wp.tile_scan_exclusive(flags3))
-    n12 = wp.tile_sum(flags12)[0]
-    n1 = n12 & 0xFFFF
-    n2 = n12 >> 16
-    n3 = wp.tile_sum(flags3)[0]
+    # (atomics on a counter shared by all worlds serialize); lists 1 and 2 count in 16-bit fields
+    # of a chunk's sums
+    n1 = int(0)
+    n2 = int(0)
+    n3 = int(0)
+    for gc in range(NCH):
+      tiles = wp.tile_load(ntile_out[worldid], shape=K, offset=gc * K)
+      nvs = wp.tile_load(group_nv_in[worldid], shape=K, offset=gc * K)
+      n12 = wp.tile_sum(wp.tile_map(_in_lists_12, tiles, nvs))[0]
+      n1 += n12 & 0xFFFF
+      n2 += n12 >> 16
+      n3 += wp.tile_sum(wp.tile_map(_in_list_3, tiles, nvs))[0]
     # list 0: all; lists 1, 2: factored as one tile; 3: blocked; count 4: groups of more than a tile
     # (one lane: a CPU block is one thread)
     start = wp.vec4i(0)
@@ -313,29 +324,54 @@ def _group_layout(ntree: int, blocked_rows: int):
     for k in range(4):
       wp.tile_scatter_add(base, k, start[k], lane == 0)
     _sync()
-    for g in range(lane, ngroup, lanes):
-      ntile = ntile_out[worldid, g]
-      if ntile > 0:
-        c = _list_class(ntile, group_nv_in[worldid, g])
-        o12 = off12[g]
-        o1 = o12 & 0xFFFF
-        o2 = o12 >> 16
-        o3 = off3[g]
-        oc = wp.where(c == 1, o1, wp.where(c == 2, o2, o3))
-        packed = worldid * ntree + g
-        group_list_out[0, base[0] + o1 + o2 + o3] = packed
-        group_list_out[c, base[c] + oc] = packed
-    wp.tile_store(tilebase_out[worldid], wp.tile_scan_exclusive(wp.tile_map(wp.mul, tiles, tiles)))
-    # blocked_rows as a tile, not captured by a nested func: the kernel cache does not hash captures
-    # of functions passed to tile_map
-    rows = wp.tile_map(
-      _group_rows,
-      tiles,
-      wp.tile_load(group_nv_in[worldid], shape=ntree),
-      wp.tile_full(ntree, wp.static(blocked_rows), dtype=int),
-    )
-    wp.tile_store(vbase_out[worldid], wp.tile_scan_exclusive(rows))
-    nrow = wp.tile_sum(rows)[0]
+    off12 = wp.tile_zeros(shape=(K,), dtype=int, storage="shared")
+    off3 = wp.tile_zeros(shape=(K,), dtype=int, storage="shared")
+    c1 = int(0)
+    c2 = int(0)
+    c3 = int(0)
+    tilebase = int(0)
+    nrow = int(0)
+    for gc in range(NCH):
+      g0 = gc * K
+      tiles = wp.tile_load(ntile_out[worldid], shape=K, offset=g0)
+      nvs = wp.tile_load(group_nv_in[worldid], shape=K, offset=g0)
+      flags12 = wp.tile_map(_in_lists_12, tiles, nvs)
+      flags3 = wp.tile_map(_in_list_3, tiles, nvs)
+      wp.tile_assign(off12, wp.tile_scan_exclusive(flags12))
+      wp.tile_assign(off3, wp.tile_scan_exclusive(flags3))
+      _sync()
+      for k in range(lane, wp.min(K, ngroup - g0), lanes):
+        g = g0 + k
+        ntile = ntile_out[worldid, g]
+        if ntile > 0:
+          c = _list_class(ntile, group_nv_in[worldid, g])
+          o12 = off12[k]
+          o1 = c1 + (o12 & 0xFFFF)
+          o2 = c2 + (o12 >> 16)
+          o3 = c3 + off3[k]
+          oc = wp.where(c == 1, o1, wp.where(c == 2, o2, o3))
+          packed = worldid * ntree + g
+          group_list_out[0, base[0] + o1 + o2 + o3] = packed
+          group_list_out[c, base[c] + oc] = packed
+      n12 = wp.tile_sum(flags12)[0]
+      c1 += n12 & 0xFFFF
+      c2 += n12 >> 16
+      c3 += wp.tile_sum(flags3)[0]
+      sizes = wp.tile_map(wp.mul, tiles, tiles)
+      wp.tile_store(
+        tilebase_out[worldid],
+        wp.tile_map(wp.add, wp.tile_scan_exclusive(sizes), wp.tile_full(K, tilebase, dtype=int)),
+        offset=g0,
+      )
+      tilebase += wp.tile_sum(sizes)[0]
+      # blocked_rows as a tile, not captured by a nested func: the kernel cache does not hash
+      # captures of functions passed to tile_map
+      rows = wp.tile_map(_group_rows, tiles, nvs, wp.tile_full(K, wp.static(blocked_rows), dtype=int))
+      wp.tile_store(
+        vbase_out[worldid], wp.tile_map(wp.add, wp.tile_scan_exclusive(rows), wp.tile_full(K, nrow, dtype=int)), offset=g0
+      )
+      nrow += wp.tile_sum(rows)[0]
+      _sync()
     if lane == 0:
       quad_changed_count_out[worldid] = 0
       world_done_out[worldid] = False
@@ -2036,7 +2072,7 @@ def solve(m: types.Model, d: types.Data) -> IslandContext:
   d.solver_niter.zero_()
   nrow = ctx.qacc.shape[1]
   wp.launch_tiled(
-    _group_layout(m.ntree, _blocked_rows(m.nv)),
+    _group_layout(m.ntree, _blocked_rows(m.nv), island._LAYOUT_CHUNK),
     dim=d.nworld,
     inputs=[
       m.tree_dofadr,

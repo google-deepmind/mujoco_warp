@@ -35,8 +35,8 @@ from mujoco_warp._src import island_solver
 
 
 def _holding(islands: bool):
-  """Unless islands, the sleeping model has too many trees: the world solver holds sleeping DOFs."""
-  return contextlib.nullcontext() if islands else mock.patch.object(island, "MAX_NTREE", 0)
+  """Unless islands, the world solver holds the sleeping model's sleeping DOFs."""
+  return contextlib.nullcontext() if islands else mock.patch.object(island, "island_rows", lambda m: False)
 
 
 def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL):
@@ -562,6 +562,24 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(d.island_nefc.numpy()[0, :nisland].sum(), 6)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
 
+  def test_layout_chunks(self):
+    """A layout in chunks of a few trees (as of models past _LAYOUT_CHUNK trees) is the same."""
+    out = []
+    for chunk in (island._LAYOUT_CHUNK, 3):
+      with mock.patch.object(island, "_LAYOUT_CHUNK", chunk):
+        mjm, mjd, m, d = _fixture()
+        g = island.group_buffers(m, d)
+        fields = [d.nisland, d.tree_island, d.island_nefc, d.island_iefcadr, d.map_dof2idof, d.efc.island, g.ngroup, g.group_nv]
+        fields += [g.group_dense, g.dof_group]
+        layout = [f.numpy().copy() for f in fields]
+        island_solver.solve(m, d)
+        out.append((layout, d.qacc.numpy().copy()))
+    self.assertGreater(m.ntree, 3 * 2)
+    for a, b in zip(out[0][0], out[1][0]):
+      np.testing.assert_array_equal(a, b)
+    # atomic sums are unordered
+    np.testing.assert_allclose(out[0][1], out[1][1], rtol=1e-4, atol=1e-4 * np.abs(out[0][1]).max())
+
   def test_straddling_contact(self):
     """A contact straddling njmax is rejected whole (no rows, no force), as by the world solver."""
     mjm, mjd, m, d = _fixture(cone=ConeType.ELLIPTIC)
@@ -803,16 +821,10 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertTrue((d.dof_island.numpy()[0] < 0).any())
     np.testing.assert_allclose(qacc[1], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
 
-  # small worlds (one group), a dense Jacobian, deterministic rows, too many trees
-  @parameterized.parameters(
-    (2, "sparse", 0, island.MAX_NTREE),
-    (8, "dense", 0, island.MAX_NTREE),
-    (8, "sparse", 1, island.MAX_NTREE),
-    (8, "sparse", 0, 4),
-  )
-  def test_fallback(self, nbox, jacobian, deterministic, max_ntree):
+  # small worlds (one group), a dense Jacobian, deterministic rows
+  @parameterized.parameters((2, "sparse", 0), (8, "dense", 0), (8, "sparse", 1))
+  def test_fallback(self, nbox, jacobian, deterministic):
     """Models the island solver does not apply to are solved by the world solver."""
-    self.enterContext(mock.patch.object(island, "MAX_NTREE", max_ntree))
     results = []
     for island_solve in (True, False):
       _, _, m, d = test_data.fixture(
@@ -836,7 +848,7 @@ class IslandSolverTest(parameterized.TestCase):
       with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         self.assertFalse(island.island_rows(m))
-      self.assertEqual(len(caught), int(island_solve and 2 < nbox <= max_ntree), [str(w.message) for w in caught])
+      self.assertEqual(len(caught), int(island_solve and nbox > 2), [str(w.message) for w in caught])
       mjw.step(m, d)
       results.append(d.qacc.numpy()[0])
     # the same solve up to the order of atomic sums

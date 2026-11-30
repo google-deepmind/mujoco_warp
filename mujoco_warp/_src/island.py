@@ -1561,8 +1561,8 @@ _MERGE = True
 MERGE_NV = 32
 # models of up to MIN_NV DOFs are one group, the world solver's problem
 MIN_NV = MERGE_NV
-# models of more trees are the world solver's: _island_world's shared memory grows with ntree
-MAX_NTREE = 1024
+# trees, islands or groups per pass of the per-world layout (its shared memory)
+_LAYOUT_CHUNK = 1024
 
 
 @wp.func
@@ -1624,6 +1624,7 @@ class GroupBuffers:
     self.island_parent = wp.empty(shape, dtype=int)
     self.tree_nrow = wp.empty((d.nworld, m.ntree * ROW_CLASSES), dtype=int)
     self.island_rowadr = wp.empty((d.nworld, m.ntree * ROW_CLASSES), dtype=int)
+    self.island_count = wp.empty((d.nworld, m.ntree * ROW_CLASSES), dtype=int)
     self.island_cursor = wp.empty((d.nworld, m.ntree * ROW_RECORD), dtype=int)
     self.tree_group = wp.empty(shape, dtype=int)
     self.island_root = wp.empty(shape, dtype=int)
@@ -1689,9 +1690,91 @@ def _island_rows_fit(nrow: int, rowadr: int, rowmax: int) -> int:
   return wp.min(nrow, wp.max(rowmax - rowadr, 0))
 
 
+@wp.struct
+class _GroupRun:
+  """The open group of _island_world's grouping pass."""
+
+  g: int
+  nv: int
+  nvmax: int
+  nefc: int
+  nisland: int
+  asleep: bool
+  idofadr: int
+  iefcadr: int
+
+
+@wp.func
+def _group_close(
+  # In:
+  worldid: int,
+  run: _GroupRun,
+  # Out:
+  group_nv_out: wp.array2d[int],
+  group_nefc_out: wp.array2d[int],
+  group_nisland_out: wp.array2d[int],
+):
+  if run.g >= 0:
+    group_nv_out[worldid, run.g] = run.nv
+    group_nefc_out[worldid, run.g] = run.nefc
+    group_nisland_out[worldid, run.g] = run.nisland
+
+
+@wp.func
+def _group_add(
+  # In:
+  worldid: int,
+  run: _GroupRun,
+  island: bool,
+  islandid: int,
+  n: int,
+  nrow: int,
+  nrow_kept: int,
+  asleep: bool,
+  merge: bool,
+  merge_nv: int,
+  wide: int,
+  nisland_world: int,
+  # Out:
+  group_idofadr_out: wp.array2d[int],
+  group_nv_out: wp.array2d[int],
+  group_nefc_out: wp.array2d[int],
+  group_iefcadr_out: wp.array2d[int],
+  group_island0_out: wp.array2d[int],
+  group_nisland_out: wp.array2d[int],
+  group_asleep_out: wp.array2d[bool],
+) -> _GroupRun:
+  """An island (or a free tree) joins the open group or opens the next one."""
+  cap = wp.where(wide > 0 and wp.max(run.nvmax, n) <= wide, wide, merge_nv)
+  if run.g >= 0 and merge and run.nv + n <= cap and asleep == run.asleep:
+    run.nv += n
+    run.nvmax = wp.max(run.nvmax, n)
+    run.nefc += nrow_kept
+    run.nisland += int(island)
+  else:
+    _group_close(worldid, run, group_nv_out, group_nefc_out, group_nisland_out)
+    run.g += 1
+    run.nv = n
+    run.nvmax = n
+    run.nefc = nrow_kept
+    run.nisland = int(island)
+    run.asleep = asleep
+    group_asleep_out[worldid, run.g] = asleep
+    group_idofadr_out[worldid, run.g] = run.idofadr
+    group_iefcadr_out[worldid, run.g] = run.iefcadr
+    group_island0_out[worldid, run.g] = wp.where(island, islandid, nisland_world)
+  run.idofadr += n
+  run.iefcadr += nrow
+  return run
+
+
 @cache_kernel
-def _island_world(ntree: int):
+def _island_world(ntree: int, chunk: int):
+  # a chunk of trees, islands or groups at a time in shared memory: larger models take more passes
+  K = min(ntree, chunk)
+  NCH = (ntree + K - 1) // K
   NT = ntree * ROW_CLASSES
+  KC = K * ROW_CLASSES
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -1734,6 +1817,7 @@ def _island_world(ntree: int):
     # Out:
     island_parent_out: wp.array2d[int],
     island_rowadr_out: wp.array2d[int],
+    island_count_out: wp.array2d[int],
     island_cursor_out: wp.array2d[int],
     tree_iofs_out: wp.array2d[int],
     tree_group_out: wp.array2d[int],
@@ -1766,15 +1850,19 @@ def _island_world(ntree: int):
         island_parent_out[worldid, t] = _dsu_find(island_parent_out, worldid, t)
     _block_sync()
 
-    # labels: roots numbered in tree order
-    roots = wp.tile_map(
-      _is_root,
-      wp.tile_load(tree_island_out[worldid], shape=ntree),
-      wp.tile_load(island_parent_out[worldid], shape=ntree),
-      wp.tile_arange(ntree, dtype=int),
-    )
-    wp.tile_store(island_acc_out[worldid], wp.tile_scan_exclusive(roots))
-    nisland = wp.tile_sum(roots)[0]
+    # labels: roots numbered in tree order (past the trees, loads are zero: no roots)
+    nisland = int(0)
+    for c in range(NCH):
+      c0 = c * K
+      roots = wp.tile_map(
+        _is_root,
+        wp.tile_load(tree_island_out[worldid], shape=K, offset=c0),
+        wp.tile_load(island_parent_out[worldid], shape=K, offset=c0),
+        wp.tile_map(wp.add, wp.tile_arange(K, dtype=int), wp.tile_full(K, c0, dtype=int)),
+      )
+      labels = wp.tile_map(wp.add, wp.tile_scan_exclusive(roots), wp.tile_full(K, nisland, dtype=int))
+      wp.tile_store(island_acc_out[worldid], labels, offset=c0)
+      nisland += wp.tile_sum(roots)[0]
     _block_sync()
     for t in range(lane, ntree, lanes):
       if tree_island_out[worldid, t] >= 0:
@@ -1785,7 +1873,10 @@ def _island_world(ntree: int):
           island_root_out[worldid, label] = t
     # nefc overflow: one island, whose rows in class order lose the last contacts past njmax as the
     # world solver's do (cutting at an island boundary drops whole islands, limits included)
-    if wp.tile_sum(wp.tile_load(tree_nrow_in[worldid], shape=NT))[0] > njmax_in and nisland > 1:
+    nrow_all = int(0)
+    for c in range(NCH):
+      nrow_all += wp.tile_sum(wp.tile_load(tree_nrow_in[worldid], shape=KC, offset=c * KC))[0]
+    if nrow_all > njmax_in and nisland > 1:
       nisland = 1
       for t in range(lane, ntree, lanes):
         if tree_island_out[worldid, t] >= 0:
@@ -1794,180 +1885,200 @@ def _island_world(ntree: int):
       nisland_out[worldid] = nisland
     _block_sync()
 
-    # rows per island and class, and DOFs per island (every lane takes part in each scatter)
-    counts = wp.tile_zeros(shape=NT, dtype=int, storage="shared")
-    for it in range((NT + lanes - 1) // lanes):
-      e = it * lanes + lane
-      valid = e < NT
-      ec = wp.where(valid, e, 0)
-      islandid = tree_island_out[worldid, ec // ROW_CLASSES]
-      valid = valid and islandid >= 0
-      pos = wp.where(valid, islandid * ROW_CLASSES + ec % ROW_CLASSES, 0)
-      wp.tile_scatter_add(counts, pos, wp.where(valid, tree_nrow_in[worldid, ec], 0), valid)
-    ndof = wp.tile_zeros(shape=ntree, dtype=int, storage="shared")
-    for it in range((ntree + lanes - 1) // lanes):
-      t = it * lanes + lane
-      valid = t < ntree
-      tc = wp.where(valid, t, 0)
-      islandid = tree_island_out[worldid, tc]
-      valid = valid and islandid >= 0
-      wp.tile_scatter_add(ndof, wp.where(valid, islandid, 0), wp.where(valid, tree_dofnum[tc], 0), valid)
-    wp.tile_store(island_rowadr_out[worldid], wp.tile_scan_exclusive(counts))
-    wp.tile_store(island_nv_out[worldid], ndof)
-    wp.tile_store(island_idofadr_out[worldid], wp.tile_scan_exclusive(ndof))
-    nidof = wp.tile_sum(ndof)[0]
-    # rows in island order (overflow past njmax leaves one island)
-    nrows = wp.min(wp.tile_sum(counts)[0], njmax_in)
-    # an island's first row, and its group (-2 - group: asleep)
-    iefc = wp.tile_zeros(shape=ntree, dtype=int, storage="shared")
-    igroup = wp.tile_zeros(shape=ntree, dtype=int, storage="shared")
-    _block_sync()
-    for i in range(lane, ntree, lanes):
-      nefc = counts[i * ROW_CLASSES + ROW_OTHER] + counts[i * ROW_CLASSES + ROW_CONTACT]
-      iefcadr = island_rowadr_out[worldid, i * ROW_CLASSES]
-      # the equality and friction rows' row kernels count them (rows_island_counted)
-      island_ne_out[worldid, i] = 0
-      island_nf_out[worldid, i] = 0
-      island_nefc_out[worldid, i] = _island_rows_fit(nefc, iefcadr, njmax_in)
-      island_iefcadr_out[worldid, i] = iefcadr
-      _tile_set(iefc, i, iefcadr)
-      # each class's rows start where the class before ends
-      cursor = iefcadr
-      for c in range(ROW_CLASSES):
-        island_cursor_out[worldid, i * ROW_RECORD + c] = cursor
-        cursor += counts[i * ROW_CLASSES + c]
-      # the first DOF of each island is set per DOF
-      island_dofadr_out[worldid, i] = nv
-    if lane == 0:
-      nidof_out[worldid] = nidof
-    _block_sync()
-
-    # the serial passes read and write shared memory and registers: global writes followed by reads
-    # would each wait for a round trip
-    tisland = wp.tile_load(tree_island_out[worldid], shape=ntree, storage="shared")
-    tdofnum = wp.tile_load(tree_dofnum, shape=ntree, storage="shared")
-    acc = wp.tile_zeros(shape=ntree, dtype=int, storage="shared")
-    if lane == 0:
-      # each tree's DOF offset in its island (DOFs in tree order), or among the free trees
-      free = int(0)
-      for t in range(ntree):
-        islandid = tisland[t]
-        n = tdofnum[t]
-        if islandid >= 0:
-          a = acc[islandid]
-          tree_iofs_out[worldid, t] = a
-          _tile_set(acc, islandid, a + n)
-        else:
-          tree_iofs_out[worldid, t] = free
-          tree_group_out[worldid, t] = -1
-          free += n
-
-      # groups: runs of consecutive islands, then free trees, up to merge_nv DOFs that sleep
-      # together (an island's trees sleep together: constraints to sleeping trees wake them);
-      # islands of up to wide DOFs merge only up to wide: their group keeps dense rows
-      g = int(-1)
-      gasleep = bool(False)
-      gnv = int(0)
-      gmax = int(0)
-      gnefc = int(0)
-      gnisland = int(0)
-      idofadr = int(0)
-      iefcadr = int(0)
-      for u in range(nisland + wp.where(free_groups, ntree, 0)):
-        island = u < nisland
-        i = wp.where(island, u, 0)
-        t = u - nisland
-        n = int(0)
-        nrow = int(0)
-        nefc = int(0)
-        asleep = bool(False)
-        if island:
-          n = ndof[i]
-          nrow = counts[i * ROW_CLASSES + ROW_OTHER] + counts[i * ROW_CLASSES + ROW_CONTACT]
-          nefc = _island_rows_fit(nrow, iefcadr, njmax_in)
+    # a chunk of islands at a time: their rows per class and DOFs, their trees' DOF offsets (DOFs
+    # in tree order) and their groups, runs of consecutive islands up to merge_nv DOFs that sleep
+    # together (an island's trees sleep together: constraints to sleeping trees wake them); islands
+    # of up to wide DOFs merge only up to wide: their group keeps dense rows
+    counts = wp.tile_zeros(shape=KC, dtype=int, storage="shared")
+    ndof = wp.tile_zeros(shape=K, dtype=int, storage="shared")
+    acc = wp.tile_zeros(shape=K, dtype=int, storage="shared")
+    tisland = wp.tile_zeros(shape=K, dtype=int, storage="shared")
+    tdofnum = wp.tile_zeros(shape=K, dtype=int, storage="shared")
+    rowadr = int(0)
+    nidof = int(0)
+    free = int(0)
+    run = _GroupRun()
+    run.g = -1
+    for lc in range(NCH):
+      l0 = lc * K
+      wp.tile_assign(counts, wp.tile_zeros(shape=KC, dtype=int))
+      wp.tile_assign(ndof, wp.tile_zeros(shape=K, dtype=int))
+      wp.tile_assign(acc, wp.tile_zeros(shape=K, dtype=int))
+      # every lane takes part in each scatter
+      for it in range((NT + lanes - 1) // lanes):
+        e = it * lanes + lane
+        valid = e < NT
+        ec = wp.where(valid, e, 0)
+        k = tree_island_out[worldid, ec // ROW_CLASSES] - l0
+        valid = valid and k >= 0 and k < K
+        pos = wp.where(valid, k * ROW_CLASSES + ec % ROW_CLASSES, 0)
+        wp.tile_scatter_add(counts, pos, wp.where(valid, tree_nrow_in[worldid, ec], 0), valid)
+      for it in range((ntree + lanes - 1) // lanes):
+        t = it * lanes + lane
+        valid = t < ntree
+        tc = wp.where(valid, t, 0)
+        k = tree_island_out[worldid, tc] - l0
+        valid = valid and k >= 0 and k < K
+        wp.tile_scatter_add(ndof, wp.where(valid, k, 0), wp.where(valid, tree_dofnum[tc], 0), valid)
+      wp.tile_store(island_count_out[worldid], counts, offset=l0 * ROW_CLASSES)
+      rowscan = wp.tile_map(wp.add, wp.tile_scan_exclusive(counts), wp.tile_full(KC, rowadr, dtype=int))
+      wp.tile_store(island_rowadr_out[worldid], rowscan, offset=l0 * ROW_CLASSES)
+      wp.tile_store(island_nv_out[worldid], ndof, offset=l0)
+      dofscan = wp.tile_map(wp.add, wp.tile_scan_exclusive(ndof), wp.tile_full(K, nidof, dtype=int))
+      wp.tile_store(island_idofadr_out[worldid], dofscan, offset=l0)
+      rowadr += wp.tile_sum(counts)[0]
+      nidof += wp.tile_sum(ndof)[0]
+      _block_sync()
+      for k in range(lane, wp.min(K, ntree - l0), lanes):
+        i = l0 + k
+        nefc = counts[k * ROW_CLASSES + ROW_OTHER] + counts[k * ROW_CLASSES + ROW_CONTACT]
+        iefcadr = island_rowadr_out[worldid, i * ROW_CLASSES]
+        # the equality and friction rows' row kernels count them (rows_island_counted)
+        island_ne_out[worldid, i] = 0
+        island_nf_out[worldid, i] = 0
+        island_nefc_out[worldid, i] = _island_rows_fit(nefc, iefcadr, njmax_in)
+        island_iefcadr_out[worldid, i] = iefcadr
+        # each class's rows start where the class before ends
+        cursor = iefcadr
+        for c in range(ROW_CLASSES):
+          island_cursor_out[worldid, i * ROW_RECORD + c] = cursor
+          cursor += counts[k * ROW_CLASSES + c]
+        # the first DOF of each island is set per DOF
+        island_dofadr_out[worldid, i] = nv
+      # the serial passes read and write shared memory and registers: global writes followed by
+      # reads would each wait for a round trip
+      for tc in range(NCH):
+        t0 = tc * K
+        wp.tile_assign(tisland, wp.tile_load(tree_island_out[worldid], shape=K, offset=t0))
+        wp.tile_assign(tdofnum, wp.tile_load(tree_dofnum, shape=K, offset=t0))
+        if lane == 0:
+          # each tree's DOF offset in its island, or among the free trees
+          for kt in range(wp.min(K, ntree - t0)):
+            k = tisland[kt] - l0
+            n = tdofnum[kt]
+            if k >= 0 and k < K:
+              a = acc[k]
+              tree_iofs_out[worldid, t0 + kt] = a
+              _tile_set(acc, k, a + n)
+            elif lc == 0 and tisland[kt] < 0:
+              tree_iofs_out[worldid, t0 + kt] = free
+              tree_group_out[worldid, t0 + kt] = -1
+              free += n
+        _block_sync()
+      if lane == 0:
+        for k in range(wp.min(K, nisland - l0)):
+          i = l0 + k
+          nrow = counts[k * ROW_CLASSES + ROW_OTHER] + counts[k * ROW_CLASSES + ROW_CONTACT]
+          asleep = bool(False)
           if tree_awake_in:
             asleep = tree_awake_in[worldid, island_root_out[worldid, i]] == 0
-        else:
-          if tisland[t] >= 0:
-            continue
-          n = tdofnum[t]
-          if tree_awake_in:
-            asleep = tree_awake_in[worldid, t] == 0
-        cap = wp.where(wide > 0 and wp.max(gmax, n) <= wide, wide, merge_nv)
-        if g >= 0 and merge and gnv + n <= cap and asleep == gasleep:
-          gnv += n
-          gmax = wp.max(gmax, n)
-          gnefc += nefc
-          gnisland += int(island)
-        else:
-          if g >= 0:
-            group_nv_out[worldid, g] = gnv
-            group_nefc_out[worldid, g] = gnefc
-            group_nisland_out[worldid, g] = gnisland
-          g += 1
-          gnv = n
-          gmax = n
-          gnefc = nefc
-          gnisland = int(island)
-          gasleep = asleep
-          group_asleep_out[worldid, g] = asleep
-          group_idofadr_out[worldid, g] = idofadr
-          group_iefcadr_out[worldid, g] = iefcadr
-          group_island0_out[worldid, g] = wp.where(island, i, nisland)
-        if island:
-          island_group_out[worldid, i] = g
-          _tile_set(igroup, i, wp.where(asleep, -2 - g, g))
-        else:
-          tree_group_out[worldid, t] = g
-        idofadr += n
-        iefcadr += nrow
-      if g >= 0:
-        group_nv_out[worldid, g] = gnv
-        group_nefc_out[worldid, g] = gnefc
-        group_nisland_out[worldid, g] = gnisland
-      ngroup_out[worldid] = g + 1
-      # the tiled kernels read all ntree entries
-      for k in range(g + 1, ntree):
-        group_nv_out[worldid, k] = 0
-        group_nefc_out[worldid, k] = 0
-        group_idofadr_out[worldid, k] = 0
-        group_iefcadr_out[worldid, k] = 0
-        group_asleep_out[worldid, k] = False
-      for i in range(nisland, ntree):
-        island_group_out[worldid, i] = -1
+          run = _group_add(
+            worldid,
+            run,
+            True,
+            i,
+            ndof[k],
+            nrow,
+            _island_rows_fit(nrow, run.iefcadr, njmax_in),
+            asleep,
+            merge,
+            merge_nv,
+            wide,
+            nisland,
+            group_idofadr_out,
+            group_nv_out,
+            group_nefc_out,
+            group_iefcadr_out,
+            group_island0_out,
+            group_nisland_out,
+            group_asleep_out,
+          )
+          island_group_out[worldid, i] = run.g
+      _block_sync()
+    nrows = wp.min(rowadr, njmax_in)
+    if lane == 0:
+      nidof_out[worldid] = nidof
+    # then the free trees
+    if free_groups:
+      for tc in range(NCH):
+        t0 = tc * K
+        wp.tile_assign(tisland, wp.tile_load(tree_island_out[worldid], shape=K, offset=t0))
+        wp.tile_assign(tdofnum, wp.tile_load(tree_dofnum, shape=K, offset=t0))
+        if lane == 0:
+          for kt in range(wp.min(K, ntree - t0)):
+            if tisland[kt] < 0:
+              t = t0 + kt
+              asleep = bool(False)
+              if tree_awake_in:
+                asleep = tree_awake_in[worldid, t] == 0
+              run = _group_add(
+                worldid,
+                run,
+                False,
+                0,
+                tdofnum[kt],
+                0,
+                0,
+                asleep,
+                merge,
+                merge_nv,
+                wide,
+                nisland,
+                group_idofadr_out,
+                group_nv_out,
+                group_nefc_out,
+                group_iefcadr_out,
+                group_island0_out,
+                group_nisland_out,
+                group_asleep_out,
+              )
+              tree_group_out[worldid, t] = run.g
+        _block_sync()
+    if lane == 0:
+      _group_close(worldid, run, group_nv_out, group_nefc_out, group_nisland_out)
+      ngroup_out[worldid] = run.g + 1
     _block_sync()
+    ngroup = ngroup_out[worldid]
+    # the tiled kernels read all ntree entries
+    for k in range(ngroup + lane, ntree, lanes):
+      group_nv_out[worldid, k] = 0
+      group_nefc_out[worldid, k] = 0
+      group_idofadr_out[worldid, k] = 0
+      group_iefcadr_out[worldid, k] = 0
+      group_asleep_out[worldid, k] = False
+    for i in range(nisland + lane, ntree, lanes):
+      island_group_out[worldid, i] = -1
 
     # dense rows: groups of islands up to wide DOFs (a tile per group gathers their H). A group's
-    # dense rows are a block of efc.J, n (its DOFs) entries a row, ahead of the sparse rows
-    ngroup = ngroup_out[worldid]
-    dsize = wp.tile_zeros(shape=ntree, dtype=int, storage="shared")
-    for i in range(lane, ntree, lanes):
-      if i < ngroup:
+    # dense rows are a block of efc.J, n (its DOFs) entries a row, ahead of the sparse rows, from
+    # the world's first 16-byte boundary in efc.J (rows padded to 4 stay aligned)
+    dsize = acc
+    dbase = tdofnum
+    dadr = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
+    for gc in range(NCH):
+      g0 = gc * K
+      wp.tile_assign(dsize, wp.tile_zeros(shape=K, dtype=int))
+      for k in range(lane, wp.min(K, ngroup - g0), lanes):
+        i = g0 + k
         if _dense_width(group_nv_out[worldid, i], wide) > 0 and group_nisland_out[worldid, i] > 0:
-          _tile_set(dsize, i, group_nefc_out[worldid, i] * dense_stride(group_nv_out[worldid, i]))
-    _block_sync()
-    dbase = wp.tile_zeros(shape=ntree, dtype=int, storage="shared")
-    wp.tile_assign(dbase, wp.tile_scan_exclusive(dsize))
-    # the blocks from the world's first 16-byte boundary in efc.J (rows padded to 4 stay aligned)
-    align = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
-    dtotal = align + wp.tile_sum(dsize)[0]
-    _block_sync()
-    for i in range(lane, ntree, lanes):
-      block = wp.vec4i(0)
-      if i < ngroup and dsize[i] > 0:
-        # a block past the nonzero capacity keeps sparse rows
-        if align + dbase[i] + dsize[i] <= efc_J_out.shape[2]:
-          block = wp.vec4i(
-            group_nv_out[worldid, i], align + dbase[i], group_nefc_out[worldid, i], group_iefcadr_out[worldid, i]
-          )
-      group_dense_out[worldid, i] = block
+          _tile_set(dsize, k, group_nefc_out[worldid, i] * dense_stride(group_nv_out[worldid, i]))
+      _block_sync()
+      wp.tile_assign(dbase, wp.tile_map(wp.add, wp.tile_scan_exclusive(dsize), wp.tile_full(K, dadr, dtype=int)))
+      for k in range(lane, wp.min(K, ntree - g0), lanes):
+        i = g0 + k
+        block = wp.vec4i(0)
+        if i < ngroup and dsize[k] > 0:
+          # a block past the nonzero capacity keeps sparse rows
+          if dbase[k] + dsize[k] <= efc_J_out.shape[2]:
+            block = wp.vec4i(group_nv_out[worldid, i], dbase[k], group_nefc_out[worldid, i], group_iefcadr_out[worldid, i])
+        group_dense_out[worldid, i] = block
+      dadr += wp.tile_sum(dsize)[0]
+      _block_sync()
     if lane == 0:
       # the sparse rows' nonzeros follow the dense blocks
-      efc_nnz_out[worldid] = wp.min(dtotal, efc_J_out.shape[2])
-    _block_sync()
+      efc_nnz_out[worldid] = wp.min(dadr, efc_J_out.shape[2])
     for i in range(lane, nisland, lanes):
-      gi = igroup[i]
-      block = group_dense_out[worldid, wp.where(gi < 0, -2 - gi, gi)]
+      block = group_dense_out[worldid, island_group_out[worldid, i]]
       island_dense_out[worldid, i] = block
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE] = block[0]
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE_BASE] = block[1]
@@ -1978,15 +2089,15 @@ def _island_world(ntree: int):
     for i in range(nisland):
       blk = island_dense_out[worldid, i]
       if blk[0] > 0:
-        r0 = iefc[i]
+        r0 = island_iefcadr_out[worldid, i]
         base = i * ROW_CLASSES
-        rc = r0 + counts[base + ROW_OTHER]
+        rc = r0 + island_count_out[worldid, base + ROW_OTHER]
         stride = dense_stride(blk[0])
         start = blk[1] + (r0 - blk[3]) * stride
         for k in range(start + lane, start + (wp.min(rc, njmax_in) - r0) * stride, lanes):
           efc_J_out[worldid, 0, k] = 0.0
         # dense rows have no sparse entries (the row kernels leave them to this)
-        re = wp.min(rc + counts[base + ROW_CONTACT], njmax_in)
+        re = wp.min(rc + island_count_out[worldid, base + ROW_CONTACT], njmax_in)
         for r in range(r0 + lane, re, lanes):
           efc_J_rownnz_out[worldid, r] = 0
           efc_J_rowadr_out[worldid, r] = 0
@@ -2015,24 +2126,37 @@ def _island_world(ntree: int):
       dof_group_out[worldid, dofid] = g
       dof_densecol_out[worldid, dofid] = col
 
-    # rows in island order: identity maps, each row's island and group; sleeping rows have no force
-    for r in range(lane, nrows, lanes):
-      lo = int(0)
-      hi = nisland
-      while hi - lo > 1:
-        mid = (lo + hi) // 2
-        if iefc[mid] <= r:
-          lo = mid
-        else:
-          hi = mid
-      g = igroup[lo]
-      efc_island_out[worldid, r] = lo
-      map_efc2iefc_out[worldid, r] = r
-      map_iefc2efc_out[worldid, r] = r
-      efc_group_out[worldid, r] = wp.where(g < 0, -2 - g, g)
-      if g < 0:
-        efc_force_out[worldid, r] = 0.0
-        efc_state_out[worldid, r] = types.ConstraintState.SATISFIED
+    # rows in island order, a chunk of islands at a time: identity maps, each row's island and
+    # group; sleeping rows have no force
+    iefc = wp.tile_zeros(shape=K, dtype=int, storage="shared")
+    for lc in range(NCH):
+      l0 = lc * K
+      if l0 < nisland:
+        wp.tile_assign(iefc, wp.tile_load(island_iefcadr_out[worldid], shape=K, offset=l0))
+        _block_sync()
+        nk = wp.min(K, nisland - l0)
+        rend = nrows
+        if l0 + K < nisland:
+          rend = wp.min(island_iefcadr_out[worldid, l0 + K], nrows)
+        for r in range(wp.min(iefc[0], nrows) + lane, rend, lanes):
+          lo = int(0)
+          hi = nk
+          while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if iefc[mid] <= r:
+              lo = mid
+            else:
+              hi = mid
+          i = l0 + lo
+          g = island_group_out[worldid, i]
+          efc_island_out[worldid, r] = i
+          map_efc2iefc_out[worldid, r] = r
+          map_iefc2efc_out[worldid, r] = r
+          efc_group_out[worldid, r] = g
+          if group_asleep_out[worldid, g]:
+            efc_force_out[worldid, r] = 0.0
+            efc_state_out[worldid, r] = types.ConstraintState.SATISFIED
+        _block_sync()
 
   return kernel
 
@@ -2052,7 +2176,7 @@ def island_layout(
 
   buf = group_buffers(m, d)
   wp.launch_tiled(
-    _island_world(m.ntree),
+    _island_world(m.ntree, _LAYOUT_CHUNK),
     dim=d.nworld,
     inputs=[
       m.nv,
@@ -2092,6 +2216,7 @@ def island_layout(
       d.map_iefc2efc,
       island_parent,
       island_rowadr,
+      buf.island_count,
       island_cursor,
       buf.tree_iofs,
       buf.tree_group,
@@ -2139,10 +2264,11 @@ def _island_solve_unsupported(m: types.Model) -> str:
 def island_rows(m: types.Model) -> bool:
   """Whether rows are built in island order for the island solver (opt.island_solve, or sleep).
 
-  Sleep solves the awake islands of models of any size up to MAX_NTREE trees; otherwise the world
-  solver holds the sleeping DOFs. Unsupported features warn if opt.island_solve asks for islands.
+  Sleep solves the awake islands of models of any size; otherwise (an unsupported feature, islands
+  disabled) the world solver holds the sleeping DOFs. Unsupported features warn if
+  opt.island_solve asks for islands.
   """
-  if m.opt.disableflags & types.DisableBit.ISLAND or m.ntree > MAX_NTREE:
+  if m.opt.disableflags & types.DisableBit.ISLAND:
     return False
   sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   if not (m.opt.island_solve or sleep):
