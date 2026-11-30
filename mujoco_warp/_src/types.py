@@ -1367,7 +1367,6 @@ class Model:
     geom_matid: material id for rendering                    (*, ngeom,)
     geom_group: geom group inclusion/exclusion mask          (ngeom,)
     geom_priority: geom contact priority                     (ngeom,)
-    geom_solmix: mixing coef for solref/imp in geom pair     (*, ngeom,)
     geom_solref: constraint solver reference: contact        (*, ngeom, mjNREF)
     geom_solimp: constraint solver impedance: contact        (*, ngeom, mjNIMP)
     geom_size: geom-specific size parameters                 (*, ngeom, 3)
@@ -1421,7 +1420,6 @@ class Model:
     flex_conaffinity: flex contact affinity                  (nflex,)
     flex_condim: contact dimensionality (1, 3, 4, 6)         (nflex,)
     flex_priority: geom contact priority                     (nflex,)
-    flex_solmix: mixing coef for solref/imp in geom pair     (nflex,)
     flex_solref: constraint solver reference: contact        (nflex, mjNREF)
     flex_solimp: constraint solver impedance: contact        (nflex, mjNIMP)
     flex_friction: friction for (slide, spin, roll)          (nflex, 3)
@@ -1636,7 +1634,7 @@ class Model:
     mapM2D: index mapping from M to D                        (nD,)
     mapD2M: index mapping from D to M                        (nC,)
 
-  warp only fields:
+    # warp only fields:
     nefmK: number of non-zeros in effective flex stiffness matrix
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
@@ -1692,6 +1690,8 @@ class Model:
     efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
+    efm_general_csr: whether efm_K CSR uses general articulated Jacobian assembly
+    efm_max_chain: maximum kinematic chain length in general efm_K CSR
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
@@ -1827,6 +1827,7 @@ class Model:
     flex_rodhinge_map: flex id and flex_bending address of each rod hinge   (nflexrodhinge, 2)
     nflexrodedge: number of 1D DER rod chain edges across all flexes
     efm_con_max_dof: maximum DOFs affected by a passive flex contact
+    efm_con_stride: rows per contact in passive flex metric buffers (1 or 3)
     flex_rod_is_chain: whether flex is an open 1D single-hinge DER chain    (nflex,)
     flex_rod_has_twist: whether flex is a 1D DER rod with twist or box      (nflex,)
     flex_rod_is_box: whether flex is a 1D DER rod with box cross-section    (nflex,)
@@ -1981,7 +1982,6 @@ class Model:
   geom_matid: array("*", "ngeom", int)
   geom_group: array("ngeom", int)
   geom_priority: array("ngeom", int)
-  geom_solmix: array("*", "ngeom", float)
   geom_solref: array("*", "ngeom", wp.vec2)
   geom_solimp: array("*", "ngeom", vec5)
   geom_size: array("*", "ngeom", wp.vec3)
@@ -2035,7 +2035,6 @@ class Model:
   flex_conaffinity: array("nflex", int)
   flex_condim: array("nflex", int)
   flex_priority: array("nflex", int)
-  flex_solmix: array("nflex", float)
   flex_solref: array("nflex", wp.vec2)
   flex_solimp: array("nflex", vec5)
   flex_friction: array("nflex", wp.vec3)
@@ -2303,6 +2302,8 @@ class Model:
   efm_chol_active: bool
   efm_all_covered_or_twist: bool
   efm_prec_exact: bool
+  efm_general_csr: bool
+  efm_max_chain: int
   flex_interp_assemblable: bool
   has_unsupported_flex_interp: bool
   has_ellipsoid_geom: bool
@@ -2426,6 +2427,7 @@ class Model:
   flex_rodhinge_map: array("nflexrodhinge", wp.vec2i)
   nflexrodedge: int
   efm_con_max_dof: int
+  efm_con_stride: int
   flex_rod_is_chain: array("nflex", bool)
   flex_rod_has_twist: array("nflex", bool)
   flex_rod_is_box: array("nflex", bool)

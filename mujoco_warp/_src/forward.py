@@ -82,10 +82,11 @@ def check_discrete(m: Model):
     )
   if m.has_unsupported_flex_interp:
     raise NotImplementedError("Discrete integrator: quadratic (abs(flex_interp) >= 2) interpolated flexes are not supported")
-  if m.opt.solver == SolverType.NEWTON and m.has_non_simple_flex:
-    raise ValueError("discrete integrator: flex with general attachments requires solver='CG'")
-  if m.opt.solver == SolverType.NEWTON and not m.flex_interp_assemblable:
-    raise ValueError("discrete integrator: interpolated flex with non-simple nodes not yet supported with the Newton solver")
+  if m.opt.solver == SolverType.NEWTON and (m.has_non_simple_flex or not m.flex_interp_assemblable) and not m.efm_general_csr:
+    raise ValueError(
+      "discrete integrator: switching solver to 'Newton' with articulated flex "
+      "attachments requires re-running put_model and make_data"
+    )
   if m.opt.enableflags & EnableBit.SLEEP:
     if m.opt.disableflags & DisableBit.ISLAND:
       raise ValueError("Discrete integrator: sleep without islands not yet supported")
@@ -2544,6 +2545,7 @@ def _discrete_free_gyro_kernel(
     efm_K_rownnz: wp.array[int],
     body_freeadr: wp.array[int],
     flex_stiff_possible: wp.array[bool],
+    efm_con_stride: int,
     # Data in:
     nefc_in: wp.array[int],
     qvel_in: wp.array2d[float],
@@ -2588,7 +2590,8 @@ def _discrete_free_gyro_kernel(
     if (opt_enableflags & EnableBit.SLEEP) and (tree_awake_in[worldid, treeid] == 0):
       return
 
-    # Decoupling guards (mjd_freeGyroJoints): skip if K, constraints, or rank-1 touch DOFs
+    # Decoupling guards (mjd_freeGyroJoints): skip if K, flex, constraints, or
+    # rank-1 terms touch DOFs.
     for r in range(6):
       if efm_K_rownnz[dof_adr + r] != 0:
         return
@@ -2634,12 +2637,15 @@ def _discrete_free_gyro_kernel(
     if wp.static(has_flex_passive):
       nacon = wp.min(nacon_in[0], contact_worldid_in.shape[0])
       for cid in range(tid, nacon, nthread):
-        if contact_worldid_in[cid] == worldid and efm_con_scale_in[cid] != 0.0:
-          nnz = efm_con_nnz_in[cid]
-          for j in range(nnz):
-            c = efm_con_dof_in[cid, j]
-            if c >= dof_adr and c < dof_adr + 6:
-              coupled = 1
+        if contact_worldid_in[cid] == worldid:
+          for r in range(efm_con_stride):
+            rowid = efm_con_stride * cid + r
+            if efm_con_scale_in[rowid] != 0.0:
+              nnz = efm_con_nnz_in[rowid]
+              for j in range(nnz):
+                c = efm_con_dof_in[rowid, j]
+                if c >= dof_adr and c < dof_adr + 6:
+                  coupled = 1
     if wp.tile_max(wp.tile(coupled))[0] != 0 or tid != 0:
       return
 
@@ -2754,6 +2760,7 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
       m.efm_K_rownnz,
       m.body_freeadr,
       m.flex_stiff_possible,
+      m.efm_con_stride,
       d.nefc,
       d.qvel,
       qacc,
@@ -3799,7 +3806,10 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   if smooth.skip_qacc_smooth(m, d):
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_solve(m, d, d.qacc_smooth)
+    if solver.use_eff_solve_newton(m, d):
+      solver.eff_solve_newton(m, d, d.qacc_smooth)
+    else:
+      derivative.eff_solve(m, d, d.qacc_smooth)
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)

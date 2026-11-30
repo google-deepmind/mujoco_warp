@@ -27,6 +27,7 @@ from mujoco_warp import GeomType
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.collision_primitive import plane_convex
@@ -630,6 +631,28 @@ class CollisionTest(parameterized.TestCase):
           </worldbody>
         </mujoco>
         """,
+    "capsule_box_skewer_face": """
+        <mujoco>
+          <worldbody>
+            <geom type="box" size="0.4 0.3 0.2"/>
+            <body pos="0 0.01 0.05">
+              <geom type="capsule" size="0.1 0.5"/>
+              <freejoint/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+    "capsule_box_skewer_edge": """
+        <mujoco>
+          <worldbody>
+            <geom type="box" size="1 0.1 0.1"/>
+            <body pos="0 0.01 0">
+              <geom type="capsule" size="0.05 1" euler="45 0 0"/>
+              <freejoint/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
   }
 
   @classmethod
@@ -714,6 +737,11 @@ class CollisionTest(parameterized.TestCase):
   @parameterized.parameters(_FIXTURES.keys())
   def test_collision(self, fixture):
     """Tests collisions with different geometries."""
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if fixture in ("capsule_box_edge", "capsule_box_skewer_face", "capsule_box_skewer_edge") and not util_pkg.check_version(
+      "mujoco>=4.0.2.dev0"
+    ):
+      self.skipTest("Requires MuJoCo >= 4.0.2")
     mjm, mjd, m, d = test_data.fixture(xml=self._FIXTURES[fixture])
 
     mujoco.mj_collision(mjm, mjd)
