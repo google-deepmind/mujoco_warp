@@ -112,14 +112,14 @@ A 24×4×4 3D tetrahedral soft body (1,242 tetrahedra) dropping onto a hinged cy
 
 ![flex_floppy](rollout_floppy.webp)
 
-### flex_gripper
+### flex_gripper_trilinear
 
-A parallel gripper with two pinned 3D tetrahedral compliant pads grasping and lifting a rigid box with elliptic friction (`gripper.npz`).
+A parallel gripper with two pinned 3D trilinearly interpolated compliant pads (`dof="trilinear"`) grasping and lifting a rigid box with elliptic friction (`gripper.npz`).
 
 | Property | Value |
 |----------|-------|
-| Bodies | 351 |
-| DoFs | 1047 |
+| Bodies | 13 |
+| DoFs | 33 |
 | Actuators | 2 |
 | Geoms | 5 |
 | Timestep | 0.002s |
@@ -128,7 +128,7 @@ A parallel gripper with two pinned 3D tetrahedral compliant pads grasping and li
 | Integrator | Discrete |
 | Matrix Format | Sparse |
 
-![flex_gripper](rollout_gripper.webp)
+![flex_gripper_trilinear](rollout_gripper_trilinear.webp)
 
 ### flex_hollow_vs_solid
 
@@ -168,7 +168,7 @@ Four pinned 3D trilinearly interpolated soft pads supporting a falling rigid box
 
 ### flex_roller
 
-A spring-driven geared ribbed roller pressing across a pair of 3D trilinearly interpolated slabs (one elastic, one elasto-plastic with yield stress) under CG + discrete integration.
+A spring-driven geared ribbed roller pressing across a pair of 3D trilinearly interpolated slabs (one elastic, one elasto-plastic with yield strain) under CG + discrete integration.
 
 | Property | Value |
 |----------|-------|
@@ -184,10 +184,28 @@ A spring-driven geared ribbed roller pressing across a pair of 3D trilinearly in
 
 ![flex_roller](rollout_roller.webp)
 
+### flex_paper
+
+Two 17×17 2D sheets (one elastic cloth, one elasto-plastic paper with 2D bending yield strain) pulled downward through brass napkin rings by spring-driven pullers.
+
+| Property | Value |
+|----------|-------|
+| Bodies | 581 |
+| DoFs | 1736 |
+| Actuators | 0 |
+| Geoms | 51 |
+| Timestep | 0.004s |
+| Solver | Newton |
+| Friction | Pyramidal |
+| Integrator | Discrete |
+| Matrix Format | Sparse |
+
+![flex_paper](rollout_paper.webp)
+
 ## Creation steps
 
 1. Each benchmark assembles the upstream [`model/flex`](https://github.com/google-deepmind/mujoco/tree/8b76151a21e003925626ffbe3b7d325a35246b50/model/flex) or [`model/plastic`](https://github.com/google-deepmind/mujoco/tree/8b76151a21e003925626ffbe3b7d325a35246b50/model/plastic) directory directly from the pinned [`google-deepmind/mujoco`](https://github.com/google-deepmind/mujoco) revision in `__init__.py` without duplicating MJCF or mesh assets in this repository.
-2. Passive scenes (`flex_curved_rods`, `flex_drape`, `flex_poncho`, `flex_floppy`, `flex_strain`, `flex_roller`) and the self-driving `flex_dipper` mechanism run with zero control input and their upstream XML options (with `opt.iterations=1000` overridden on `flex_drape`).
+2. Passive scenes (`flex_curved_rods`, `flex_drape`, `flex_poncho`, `flex_floppy`, `flex_strain`, `flex_roller`, `flex_paper`) and the self-driving `flex_dipper` mechanism run with zero control input and their upstream XML options (with `opt.iterations=1000` on `flex_drape` and `opt.iterations=400` on `flex_paper`).
 3. Actuated manipulation scenes include open-loop control trajectories: `bunny_shell.npz` lowers and releases the overhead press plate, `gripper.npz` closes the compliant pads and lifts the rigid box, and `hollow_vs_solid.npz` repeatedly squeezes and releases both trilinear blocks.
 
 ## License
