@@ -31,6 +31,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp smooth calculations - mostly
 # due to float precision
@@ -1108,6 +1109,8 @@ class SmoothTest(parameterized.TestCase):
     expected = 20.0 if disablebit == DisableBit.SPRING else 10.0
     np.testing.assert_allclose(frc_disabled, expected, atol=1e-4)
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_rne_postconstraint_external_forces(self):
     """Tests that forces not transmitted through joints are external."""
     xml = """
@@ -2545,6 +2548,101 @@ class SmoothTest(parameterized.TestCase):
       d.qvel.assign(qvel)
       mjd1.qvel[:] = qvel[1]
       mjds.append(mjd1)
+
+    mjw.forward(m, d)
+    d.cfrc_ext.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+
+    cfrc_ext = d.cfrc_ext.numpy()
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjds[w])
+      mujoco.mj_rnePostConstraint(mjm, mjds[w])
+      _assert_eq(cfrc_ext[w], mjds[w].cfrc_ext, f"cfrc_ext_world_{w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(nworld=(1, 2), disableflags=(0, DisableBit.SPRING, DisableBit.DAMPER))
+  def test_rne_postconstraint_tendon_cable(self, nworld, disableflags):
+    """Tests rne_postconstraint spring-damper forces of cables, incl. actuator damping only."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <site name="a0"/>
+          <site name="a1" pos="0 1 0"/>
+          <site name="a2" pos="0 2 0"/>
+          <body pos="1 0 0">
+            <joint type="slide" axis="1 0 0" stiffness="10" springyield="0.05"/>
+            <geom size=".05"/>
+            <site name="s0"/>
+          </body>
+          <body pos="1 1 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="s1"/>
+          </body>
+          <body pos="1 2 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="s2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="100" damping="20" springlength="0 .9" springyield="0.05">
+            <site site="a0"/>
+            <site site="s0"/>
+          </spatial>
+          <spatial name="actuated" stiffness="50" springlength="0 .9">
+            <site site="a1"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial name="damper_only" springlength="0 .9">
+            <site site="a2"/>
+            <site site="s2"/>
+          </spatial>
+          <spatial stiffness="30" damping="4" springlength=".1 .9">
+            <site site="a2"/>
+            <site site="s2"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <general tendon="actuated" damping="5"/>
+          <general tendon="damper_only" damping="3"/>
+        </actuator>
+        <keyframe>
+          <key qpos=".02 .05 .1" qvel="-1 2 .5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.disableflags": disableflags},
+    )
+
+    padr = mjm.tendon_plasticadr[0]
+    self.assertGreater(padr, 0)
+    plastic = np.tile(mjd.plastic, (nworld, 1))
+    plastic[:, 0] = 0.2
+    plastic[0, padr + 1] = 0.94
+    mjd.plastic[:] = plastic[0]
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qvel = d.qvel.numpy()
+      qpos[1] = [0.3, -0.2, 0.2]
+      qvel[1] = [0.4, -3.0, -1.0]
+      plastic[1, padr + 1] = 1.05
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      mjd1.qpos[:] = qpos[1]
+      mjd1.qvel[:] = qvel[1]
+      mjd1.plastic[:] = plastic[1]
+      mjds.append(mjd1)
+    d.plastic.assign(plastic)
 
     mjw.forward(m, d)
     d.cfrc_ext.fill_(wp.inf)

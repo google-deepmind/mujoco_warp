@@ -25,6 +25,7 @@ import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import DisableBit
 from mujoco_warp import test_data
+from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp passive force calculations - mostly
 # due to float precision
@@ -521,6 +522,238 @@ class PassiveTest(parameterized.TestCase):
     d.qfrc_damper.fill_(wp.inf)
     mjw.passive(m, d)
     _assert_eq(d.qfrc_damper.numpy()[0], mjd.qfrc_damper, "qfrc_damper")
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(nworld=(1, 2), disableflags=(0, DisableBit.SPRING, DisableBit.DAMPER))
+  def test_tendon_cable(self, nworld, disableflags):
+    """Tests the pull-only spring-damper of spatial tendons with springlength 0 L."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <site name="a0"/>
+          <site name="a1" pos="0 1 0"/>
+          <site name="a2" pos="0 2 0"/>
+          <body pos="1 0 0">
+            <joint name="j0" type="slide" axis="1 0 0" stiffness="10" springyield="0.05"/>
+            <geom size=".05"/>
+            <site name="s0"/>
+          </body>
+          <body pos="1 1 0">
+            <joint name="j1" type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="s1"/>
+          </body>
+          <body pos="1 2 0">
+            <joint name="j2" type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="s2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="100 300 0" damping="20 4 2" springlength="0 .9" springyield="0.05">
+            <site site="a0"/>
+            <site site="s0"/>
+          </spatial>
+          <spatial stiffness="100 -2000 0" damping="20" springlength="0 .9">
+            <site site="a1"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial name="actuated" stiffness="50" springlength="0 .9">
+            <site site="a2"/>
+            <site site="s2"/>
+          </spatial>
+          <spatial stiffness="100" damping="20" springlength="0 0">
+            <site site="a2"/>
+            <site site="s2"/>
+          </spatial>
+          <fixed stiffness="100" damping="20" springlength="0 .9">
+            <joint joint="j2" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <general tendon="actuated" damping="5"/>
+        </actuator>
+        <keyframe>
+          <key qpos=".02 .2 .05" qvel="-1 .5 2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.disableflags": disableflags},
+    )
+
+    # world 1: slack and lengthening at large velocity; plastic cable with nonzero plasticadr
+    padr = mjm.tendon_plasticadr[0]
+    self.assertGreater(padr, 0)
+    qpos = np.tile(mjd.qpos, (nworld, 1))
+    qvel = np.tile(mjd.qvel, (nworld, 1))
+    plastic = np.tile(mjd.plastic, (nworld, 1))
+    plastic[:, 0] = 0.2
+    plastic[0, padr + 1] = 0.94
+    if nworld == 2:
+      qpos[1] = [-0.2, -0.07, 0.3]
+      qvel[1] = [3.0, 1e6, -0.4]
+      plastic[1, padr + 1] = 0.96
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.plastic.assign(plastic)
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+
+    for arr in (d.qfrc_spring, d.qfrc_damper, d.qfrc_passive):
+      arr.fill_(wp.inf)
+    mjw.passive(m, d)
+
+    qfrc_spring = d.qfrc_spring.numpy()
+    qfrc_damper = d.qfrc_damper.numpy()
+    qfrc_passive = d.qfrc_passive.numpy()
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mjd.qvel[:] = qvel[w]
+      mjd.plastic[:] = plastic[w]
+      mujoco.mj_forward(mjm, mjd)
+      _assert_eq(qfrc_spring[w], mjd.qfrc_spring, f"qfrc_spring_world_{w}")
+      _assert_eq(qfrc_damper[w], mjd.qfrc_damper, f"qfrc_damper_world_{w}")
+      _assert_eq(qfrc_passive[w], mjd.qfrc_passive, f"qfrc_passive_world_{w}")
+    if nworld == 2 and not disableflags & DisableBit.SPRING:
+      self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
+
+  def test_tendon_cable_overflow(self):
+    """Tests that extreme/overflowing cable spring and damper terms produce no NaNs."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <site name="anchor"/>
+          <body pos="1 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="end"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="1" springlength="0 1">
+            <site site="anchor"/>
+            <site site="end"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+    )
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+
+    huge = np.float32(2e38)
+    half_inf = np.float32(1.1e19)
+    scale = np.float32(1e10)
+    gain = np.float32(1e30)
+    inf = np.float32(np.inf)
+
+    cases = [
+      ("sat_dD_inf", 1.0, 1.0, (0.0, 0.0), 1.0, 0.0, (huge, 0.0), -1.0, -2.0),
+      ("sat_D_inf", 1.0, 1.0, (0.0, 0.0), half_inf, 0.0, (0.0, 1.0), -1.0, -2.0),
+      ("sat_neg_dS_inf", 1.0, 0.0, (huge, 0.0), -half_inf, 0.0, (0.0, 1.0), -huge, huge),
+      ("S_inf_D_ninf", scale, gain, (0.0, 0.0), -scale, gain, (0.0, 0.0), -inf, inf),
+      ("S_inf_D_inf", scale, gain, (0.0, 0.0), scale, gain, (0.0, 0.0), -inf, -inf),
+      ("S_inf_D_zero", scale, gain, (0.0, 0.0), 0.0, 0.0, (0.0, 0.0), -inf, 0.0),
+      ("S_inf_D_pos", scale, gain, (0.0, 0.0), 1.0, 10.0, (0.0, 0.0), -inf, -10.0),
+      ("S_inf_D_neg", scale, gain, (0.0, 0.0), -1.0, 10.0, (0.0, 0.0), -inf, 10.0),
+      ("cubic_S_inf_D_zero", half_inf, 0.0, (0.0, 1.0), 0.0, 0.0, (0.0, 0.0), -inf, 0.0),
+      ("undamped_v_inf", 1.0, 10.0, (0.0, 0.0), inf, 0.0, (0.0, 0.0), -10.0, 0.0),
+      ("undamped_v_ninf", 1.0, 10.0, (0.0, 0.0), -inf, 0.0, (0.0, 0.0), -10.0, 0.0),
+      ("S_inf_undamped_v_inf", scale, gain, (0.0, 0.0), inf, 0.0, (0.0, 0.0), -inf, 0.0),
+      ("small_D_pos", 1.0, 1.0, (0.0, 0.0), 1e-6, 1.0, (0.0, 0.0), -1.0, -1e-6),
+      ("small_D_neg", 1.0, 1.0, (0.0, 0.0), -1e-6, 1.0, (0.0, 0.0), -1.0, 1e-6),
+    ]
+    for name, x, k, sp, v, b, dp, exp_fs, exp_fd in cases:
+      d.ten_length.assign(np.array([[np.float32(1.0 + x)]], dtype=np.float32))
+      d.ten_velocity.assign(np.array([[np.float32(v)]], dtype=np.float32))
+      m.tendon_stiffness.assign(np.array([[np.float32(k)]], dtype=np.float32))
+      m.tendon_stiffnesspoly.assign(np.array([[sp]], dtype=np.float32))
+      m.tendon_damping.assign(np.array([[np.float32(b)]], dtype=np.float32))
+      m.tendon_dampingpoly.assign(np.array([[dp]], dtype=np.float32))
+      for arr in (d.qfrc_spring, d.qfrc_damper, d.qfrc_passive):
+        arr.fill_(wp.inf)
+      mjw.passive(m, d)
+      fs = d.qfrc_spring.numpy()[0, 0]
+      fd = d.qfrc_damper.numpy()[0, 0]
+      self.assertFalse(np.isnan(fs), name)
+      self.assertFalse(np.isnan(fd), name)
+      self.assertEqual(fs, np.float32(exp_fs), name)
+      self.assertEqual(fd, np.float32(exp_fd), name)
+
+    # Undamped taut cable with infinite velocity matches MuJoCo C mj_tendonCable
+    for v in (np.inf, -np.inf):
+      mjm.tendon_stiffness[0] = 10.0
+      mjm.tendon_stiffnesspoly[0] = 0.0
+      mjm.tendon_damping[0] = 0.0
+      mjm.tendon_dampingpoly[0] = 0.0
+      mjd.ten_length[0] = 2.0
+      mjd.ten_velocity[0] = v
+      mujoco.mj_passive(mjm, mjd)
+      m.tendon_stiffness.assign(np.array([[10.0]], dtype=np.float32))
+      m.tendon_stiffnesspoly.assign(np.array([[(0.0, 0.0)]], dtype=np.float32))
+      m.tendon_damping.assign(np.array([[0.0]], dtype=np.float32))
+      m.tendon_dampingpoly.assign(np.array([[(0.0, 0.0)]], dtype=np.float32))
+      d.ten_length.assign(np.array([[2.0]], dtype=np.float32))
+      d.ten_velocity.assign(np.array([[np.float32(v)]], dtype=np.float32))
+      for arr in (d.qfrc_spring, d.qfrc_damper, d.qfrc_passive):
+        arr.fill_(wp.inf)
+      mjw.passive(m, d)
+      self.assertEqual(d.qfrc_spring.numpy()[0, 0], np.float32(mjd.qfrc_spring[0]))
+      self.assertEqual(d.qfrc_damper.numpy()[0, 0], np.float32(mjd.qfrc_damper[0]))
+      self.assertEqual(d.qfrc_passive.numpy()[0, 0], np.float32(mjd.qfrc_passive[0]))
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "cable tendons require mujoco>=4.0.2")
+  def test_tendon_cable_runtime_lengthspring(self):
+    """Runtime tendon_lengthspring edits dynamically toggle cable vs non-cable physics."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="a0"/>
+          <body pos="0.4 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size="0.05" mass="0.5"/>
+            <site name="s0"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="200" damping="6" springlength="0.1 0.5">
+            <site site="a0"/>
+            <site site="s0"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=2,
+      batch_sizes={"tendon_lengthspring": 2},
+    )
+    d.qpos.assign(np.array([[-0.1], [-0.1]], dtype=np.float32))
+    d.qvel.assign(np.array([[-2.0], [-2.0]], dtype=np.float32))
+    mjd.qpos[:] = [-0.1]
+    mjd.qvel[:] = [-2.0]
+
+    for w0_ls, w1_ls in (([0.0, 0.5], [0.4, 0.5]), ([0.4, 0.5], [0.0, 0.5])):
+      m.tendon_lengthspring.assign(np.array([[w0_ls], [w1_ls]], dtype=np.float32))
+      for arr in (d.qfrc_spring, d.qfrc_damper, d.qfrc_passive):
+        arr.fill_(wp.inf)
+      mjw.forward(m, d)
+      for w, ls in enumerate((w0_ls, w1_ls)):
+        mjm.tendon_lengthspring[0] = ls
+        mujoco.mj_forward(mjm, mjd)
+        if ls[0] == 0.0:
+          self.assertEqual(d.qfrc_spring.numpy()[w, 0], 0.0)
+          self.assertEqual(d.qfrc_damper.numpy()[w, 0], 0.0)
+        _assert_eq(d.qfrc_spring.numpy()[w], mjd.qfrc_spring, f"qfrc_spring_w{w}_{ls}")
+        _assert_eq(d.qfrc_damper.numpy()[w], mjd.qfrc_damper, f"qfrc_damper_w{w}_{ls}")
+        _assert_eq(d.qfrc_passive.numpy()[w], mjd.qfrc_passive, f"qfrc_passive_w{w}_{ls}")
 
   def test_polynomial_stiffness_energy(self):
     """Tests energy conservation with polynomial stiffness."""
