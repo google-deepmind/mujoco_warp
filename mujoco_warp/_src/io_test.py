@@ -3331,6 +3331,33 @@ class IOTest(parameterized.TestCase):
     io.override_model(m, {"opt.fricmix": "min"})
     self.assertEqual(m.opt.fricmix, types.FricMix.MIN)
 
+  # TODO(team): remove once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not hasattr(mujoco, "mjtSolMix"), "Requires MuJoCo with mjtSolMix.")
+  @parameterized.parameters(
+    ("average", types.SolMix.AVERAGE, "mjSOLMIX_AVERAGE"),
+    ("series", types.SolMix.SERIES, "mjSOLMIX_SERIES"),
+  )
+  def test_solmix(self, name, mjw_val, mj_name):
+    """Tests that opt.solmix matches mjModel and supports override_model."""
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solmix="{name}"/>
+        <worldbody>
+          <geom size="0.1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(mjw_val, getattr(mujoco.mjtSolMix, mj_name))
+    self.assertEqual(m.opt.solmix, mjw_val)
+    self.assertEqual(m.opt.solmix, mjm.opt.solmix)
+    io.override_model(m, {"opt.solmix": "series"})
+    self.assertEqual(m.opt.solmix, types.SolMix.SERIES)
+    io.override_model(m, {"opt.solmix": "average"})
+    self.assertEqual(m.opt.solmix, types.SolMix.AVERAGE)
+
 
 if __name__ == "__main__":
   wp.init()

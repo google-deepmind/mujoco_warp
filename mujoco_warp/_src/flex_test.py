@@ -8300,6 +8300,61 @@ class FlexRodBendingTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(sorted(c_dist_rig[c_world_rig == 0]), sorted(c_dist_rig[c_world_rig == 1])))
 
+  # TODO(team): remove once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not hasattr(mujoco, "mjtSolMix"), "Requires MuJoCo with mjtSolMix.")
+  @parameterized.parameters("average", "series")
+  def test_flex_solmix(self, solmix):
+    """Tests that geom-flex and flex-flex contacts match MuJoCo under option.solmix."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solmix="{solmix}"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.01"
+                solref="0.02 1" solimp="0.9 0.95 0.0 0.5 2"/>
+          <flexcomp name="f1" type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                    pos="0 0 0.005" radius="0.015" dim="2" mass="0.2">
+            <contact selfcollide="none" solref="0.004 0.5" solimp="0.0 0.8 0.01 0.3 3"/>
+          </flexcomp>
+          <flexcomp name="f2" type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                    pos="0 0 0.02" radius="0.015" dim="2" mass="0.2">
+            <contact selfcollide="none" solref="-1000 -20" solimp="0.5 0.9 0.004 0.7 2"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    d.nacon.fill_(-1)
+    d.contact.solref.fill_(wp.inf)
+    d.contact.solimp.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    self.assertGreater(mjd.ncon, 0)
+
+    c_geom = d.contact.geom.numpy()[:nacon]
+    c_flex = d.contact.flex.numpy()[:nacon]
+    c_solref = d.contact.solref.numpy()[:nacon]
+    c_solimp = d.contact.solimp.numpy()[:nacon]
+
+    has_geom_flex = False
+    has_flex_flex = False
+    for g0, f0, f1 in set(zip(c_geom[:, 0], c_flex[:, 0], c_flex[:, 1])):
+      mjw_mask = (c_geom[:, 0] == g0) & (c_flex[:, 0] == f0) & (c_flex[:, 1] == f1)
+      mj_mask = (mjd.contact.geom[:, 0] == g0) & (mjd.contact.flex[:, 0] == f0) & (mjd.contact.flex[:, 1] == f1)
+      self.assertTrue(mj_mask.any())
+      if g0 >= 0:
+        has_geom_flex = True
+      else:
+        has_flex_flex = True
+      np.testing.assert_allclose(c_solref[mjw_mask][0], mjd.contact.solref[mj_mask][0], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(c_solimp[mjw_mask][0], mjd.contact.solimp[mj_mask][0], rtol=1e-5, atol=1e-5)
+    self.assertTrue(has_geom_flex)
+    self.assertTrue(has_flex_flex)
+
 
 if __name__ == "__main__":
   wp.init()
