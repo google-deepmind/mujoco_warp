@@ -392,11 +392,13 @@ def _efm_flex_flags(mjm: mujoco.MjModel) -> tuple[np.ndarray, bool, bool, bool, 
   # interpolated flexes are assemblable only if every node body (after welding) is a 3-DOF slider
   flex_interp_assemblable = _flex_interp_assemblable(mjm)
 
-  # Newton needs the general (ancestor-Jacobian) efm_K CSR if any flex is non-simple or non-assemblable
+  # Newton needs the general (ancestor-Jacobian) efm_K CSR if any flex is
+  # non-simple or non-assemblable.
   efm_general_csr = bool(
     mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON and (has_non_simple_flex or not flex_interp_assemblable)
   )
-  # longest DOF chain (body DOFs plus ancestors) among stiffness-carrying flex bodies, sizing CSR rows
+  # Longest DOF chain (body DOFs plus ancestors) among stiffness-carrying flex
+  # bodies, sizing CSR rows.
   efm_max_chain = 1
   if efm_general_csr:
     # collect welded bodies that carry flex stiffness
@@ -2359,8 +2361,9 @@ def _calculate_max_contact_nnz(
             _body_set_nnz(mjm, {mjm.flex_vertbodyid[vert_start + v]}),
           )
     else:
-      # interpolated flexes index a full 3D node grid (see support.add_interp_point_weights), so take
-      # the max over all cells; shell interior nodes contribute their boundary (Coons TFI) nodes
+      # Interpolated flexes index a full 3D node grid (see
+      # support.add_interp_point_weights), so take the max over all cells;
+      # shell interior nodes contribute their boundary (Coons TFI) nodes.
       order = abs(mjm.flex_interp[fi])
       is_shell = mjm.flex_interp[fi] < 0
       cx, cy, cz = mjm.flex_cellnum[fi]

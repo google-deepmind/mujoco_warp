@@ -14,7 +14,9 @@
 # ==============================================================================
 """Tests for render functions."""
 
+import gc
 import os
+import weakref
 from unittest import mock
 
 import mujoco
@@ -27,6 +29,7 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import bvh
 from mujoco_warp._src import render_optix
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import vec6
 
 warp_optix = render_optix.get_wo()
@@ -1100,6 +1103,34 @@ class RenderTest(parameterized.TestCase):
     self.assertIsNotNone(kernel)
     mjw.render(m, d, rc)
     self.assertIs(rc._megakernel, kernel)
+
+  # TODO(team): remove once warp-lang >= 1.19 is required (Warp 1.18 wp.func leaks caller frame).
+  @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.19"), "Requires warp-lang >= 1.19")
+  @parameterized.product(backend=_BACKENDS)
+  def test_render_context_freed_without_gc(self, backend: str):
+    """RenderContext must be freed by refcounting once dropped (no kernel closure cycle)."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <light pos="0 0 2"/>
+          <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1"/>
+          <geom size="0.2" rgba="1 0 0 1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    gc.collect()
+    self.addCleanup(gc.enable)
+    gc.disable()
+    rc = mjw.create_render_context(mjm, cam_res=(32, 32), render_rgb=True, backend=backend)
+    ref = weakref.ref(rc)
+    optix_ref = weakref.ref(rc.optix) if rc.optix is not None else None
+    mjw.render(m, d, rc)
+    del rc
+    self.assertIsNone(ref())
+    if optix_ref is not None:
+      self.assertIsNone(optix_ref())
 
   @parameterized.product(backend=_BACKENDS, fraction=(0.0, 0.3, 1.0))
   def test_shadow_light_fraction_scales_shadowed_light(self, fraction: float, backend: str):

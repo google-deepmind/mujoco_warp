@@ -4499,6 +4499,8 @@ def _prepare_cholesky_sparse_tiles(
     inputs=[done, rhs, h, h_tile_is_diag, quad_changed, state_changed],
     outputs=[hfactor, h_rhs_work],
   )
+
+
 def _cholesky_factorize_solve(
   m: types.Model,
   d: types.Data,
