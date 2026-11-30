@@ -3313,6 +3313,108 @@ class CollisionTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(belt_sv[0], belt_sv[1]))
 
+  # TODO(team): remove once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not hasattr(mujoco, "mjtSolMix"), "Requires MuJoCo with mjtSolMix.")
+  @parameterized.parameters("average", "series")
+  def test_solmix(self, solmix):
+    """Tests option.solmix across primitive, convex CCD, hfield, and SDF collision paths."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solmix="{solmix}" sdf_iterations="10" sdf_initpoints="40"/>
+        <asset>
+          <hfield name="hf" nrow="2" ncol="2" size="0.5 0.5 0.1 0.1"
+                  elevation="0 0  0 0"/>
+          <mesh name="cube"
+                vertex="0.1 0.1 0.1  0.1 0.1 -0.1  0.1 -0.1 0.1  0.1 -0.1 -0.1
+                        -0.1 0.1 0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  -0.1 -0.1 -0.1"/>
+        </asset>
+        <worldbody>
+          <geom name="floor" type="plane" size="10 10 0.1"
+                solref="0.02 1" solimp="0.9 0.95 0.0 0.5 2"/>
+          <!-- primitive: standard + standard, d0 = 0 differentiability -->
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom name="prim_std" type="sphere" size="0.1"
+                  solref="0.004 0.5" solimp="0.0 0.8 0.01 0.3 3"/>
+          </body>
+          <!-- primitive: direct + standard -->
+          <body pos="0.5 0 0.09">
+            <freejoint/>
+            <geom name="prim_dir" type="sphere" size="0.1"
+                  solref="-1000 0" solimp="0.5 0.85 0.004 0.7 2"/>
+          </body>
+          <!-- primitive: pure damper -->
+          <body pos="1.0 0 0.09">
+            <freejoint/>
+            <geom name="prim_damper" type="sphere" size="0.1"
+                  solref="0 -15" solimp="0.6 0.9 0.002 0.5 2"/>
+          </body>
+          <!-- primitive: priority override -->
+          <body pos="1.5 0 0.09">
+            <freejoint/>
+            <geom name="prim_pri" type="sphere" size="0.1" priority="1"
+                  solref="0.01 0.8" solimp="0.4 0.7 0.003 0.4 2"/>
+          </body>
+          <!-- primitive: explicit pair -->
+          <body pos="2.0 0 0.09">
+            <freejoint/>
+            <geom name="prim_pair" type="sphere" size="0.1"
+                  solref="0.004 1" solimp="0.0 0.8 0.01 0.5 2"/>
+          </body>
+          <!-- convex CCD: ellipsoid-ellipsoid -->
+          <body pos="0 2 0.5">
+            <geom name="ccd1" type="ellipsoid" size="0.12 0.1 0.08"
+                  solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
+          </body>
+          <body pos="0 2 0.64">
+            <freejoint/>
+            <geom name="ccd2" type="ellipsoid" size="0.1 0.12 0.08"
+                  solref="0.005 0.6" solimp="0.0 0.8 0.009 0.4 2"/>
+          </body>
+          <!-- hfield CCD -->
+          <geom name="hf_geom" type="hfield" hfield="hf" pos="2 2 0.05"
+                solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
+          <body pos="2 2 0.14">
+            <freejoint/>
+            <geom name="hf_ball" type="sphere" size="0.1"
+                  solref="0.004 0.5" solimp="0.0 0.8 0.009 0.5 2"/>
+          </body>
+          <!-- SDF narrowphase -->
+          <body pos="-2 2 0.09" euler="45 0 0">
+            <freejoint/>
+            <geom name="sdf_cube" type="sdf" mesh="cube"
+                  solref="0.004 0.5" solimp="0.0 0.8 0.01 0.5 2"/>
+          </body>
+        </worldbody>
+        <contact>
+          <pair geom1="floor" geom2="prim_pair"/>
+        </contact>
+      </mujoco>
+      """,
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.solref.fill_(wp.inf)
+    d.contact.solimp.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    c_geom = d.contact.geom.numpy()[:nacon]
+    c_solref = d.contact.solref.numpy()[:nacon]
+    c_solimp = d.contact.solimp.numpy()[:nacon]
+
+    # Verify every MuJoCo contact pair appears in MJWarp with matching solref and solimp
+    mj_pairs = set(tuple(sorted(g)) for g in mjd.contact.geom)
+    self.assertGreaterEqual(len(mj_pairs), 8)  # 5 prim + ccd + hfield + sdf
+    for g_pair in mj_pairs:
+      mj_idx = [i for i, g in enumerate(mjd.contact.geom) if tuple(sorted(g)) == g_pair]
+      mjw_idx = [i for i, g in enumerate(c_geom) if tuple(sorted(g)) == g_pair]
+      self.assertNotEmpty(mjw_idx, f"Missing contact pair {g_pair}")
+      np.testing.assert_allclose(c_solref[mjw_idx[0]], mjd.contact.solref[mj_idx[0]], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(c_solimp[mjw_idx[0]], mjd.contact.solimp[mj_idx[0]], rtol=1e-5, atol=1e-5)
+
 
 # box-box primitive collider parity with MuJoCo's mjc_BoxBox
 

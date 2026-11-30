@@ -772,6 +772,7 @@ def _speculative_narrowphase(
     opt_ccd_tolerance: wp.array[float],
     opt_ccd_iterations: int,
     opt_fricmix: int,
+    opt_solmix: int,
     body_weldid: wp.array[int],
     geom_type: wp.array[int],
     geom_condim: wp.array[int],
@@ -1108,6 +1109,7 @@ def _speculative_narrowphase(
 
       condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
         opt_fricmix,
+        opt_solmix,
         geom_condim,
         geom_priority,
         geom_solref,
@@ -1414,6 +1416,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.opt.ccd_tolerance,
       m.opt.ccd_iterations,
       m.opt.fricmix,
+      m.opt.solmix,
       m.body_weldid,
       m.geom_type,
       m.geom_condim,
