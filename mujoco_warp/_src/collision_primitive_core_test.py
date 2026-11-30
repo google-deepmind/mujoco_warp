@@ -200,9 +200,7 @@ class SphereTriangleTest(parameterized.TestCase):
     np.testing.assert_allclose(pos, [0.5, -0.01, 0.0], atol=1e-6)
 
     # coincident first two vertices (t1 == t2): tri_weights must not divide 0/0
-    dist, pos, normal = self._run_sphere_triangle(
-      np.array([0.5, 0.08, 0.0]), 0.1, t1, t1, t3, 0.0, margin=0.01
-    )
+    dist, pos, normal = self._run_sphere_triangle(np.array([0.5, 0.08, 0.0]), 0.1, t1, t1, t3, 0.0, margin=0.01)
     self.assertTrue(np.isfinite(dist))
     np.testing.assert_allclose(dist, -0.02, atol=1e-6)
     np.testing.assert_allclose(normal, [0.0, -1.0, 0.0], atol=1e-6)

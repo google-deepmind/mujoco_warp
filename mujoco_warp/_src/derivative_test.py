@@ -5664,6 +5664,8 @@ class DerivativeTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "re-running put_model"):
         forward.check_discrete(m_cg_init)
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
     nworld=(1, 2),
