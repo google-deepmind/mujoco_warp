@@ -5355,6 +5355,8 @@ class FlexContactParityTest(parameterized.TestCase):
       w1 = self._get_sorted_contacts(d, nacon, world_idx=1, is_warp=True)
       self.assertFalse(np.allclose(w0[0]["dist"], w1[0]["dist"]))
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(1, 2)
   def test_passive_flex_shared_vertex_contacts_parity(self, nworld):
     """Test that passive flex contacts on adjacent triangles sharing a vertex are not dropped."""
@@ -5406,6 +5408,8 @@ class FlexContactParityTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(1, 2)
   def test_passive_flex_flex_no_fps_truncation_parity(self, nworld):
     """Test that passive flex-flex collisions exceeding MJ_MAXCONPAIR are not truncated by FPS."""
@@ -5457,6 +5461,8 @@ class FlexContactParityTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(1, 2)
   def test_passive_flex_3d_geom_no_fps_truncation_parity(self, nworld):
     """Test that passive 3D flex-geom collisions exceeding MJ_MAXCONPAIR skip FPS truncation."""

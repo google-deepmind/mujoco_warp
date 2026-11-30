@@ -32,6 +32,7 @@ from mujoco_warp import IntegratorType
 from mujoco_warp import OverflowType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
+from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and mjwarp smooth calculations - mostly
 # due to float precision

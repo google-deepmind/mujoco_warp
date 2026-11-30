@@ -2932,6 +2932,8 @@ class IOTest(parameterized.TestCase):
   def test_kernel_recompilation(self, xml):
     """Test that subsequent steps do not trigger kernel recompilation."""
     _, _, m, d = test_data.fixture(xml)
+    # Warm up twice so models starting with nefc=0 also exercise the solver loop.
+    mjwarp.step(m, d)
     mjwarp.step(m, d)
     wp.synchronize()
 
