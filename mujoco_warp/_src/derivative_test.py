@@ -2947,6 +2947,257 @@ class DerivativeTest(parameterized.TestCase):
     expected_rhs = mjd.qfrc_smooth + mjd.efm_c + mjd.efm_ca
     _assert_eq(res_wp.numpy()[0], expected_rhs, "eff_mul_m")
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(
+    nworld=(1, 2),
+    disableflags=(
+      0,
+      types.DisableBit.SPRING,
+      types.DisableBit.DAMPER,
+      types.DisableBit.SPRING | types.DisableBit.DAMPER,
+    ),
+  )
+  def test_eff_tendon_cable(self, nworld, disableflags):
+    """Tests discrete metric values of pull-only and ordinary tendon spring-dampers."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" gravity="0 0 0"/>
+        <worldbody>
+          <site name="a0"/>
+          <site name="a1" pos="0 1 0"/>
+          <body pos="1 0 0">
+            <joint name="j0" type="slide" axis="1 0 0" stiffness="10" springyield="0.05"/>
+            <geom size=".05"/>
+            <site name="s0"/>
+          </body>
+          <body pos="1 1 0">
+            <joint name="j1" type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="100 300 0" damping="20 4 2" springlength="0 .9" springyield="0.05">
+            <site site="a0"/>
+            <site site="s0"/>
+          </spatial>
+          <spatial name="actuated" stiffness="50" springlength="0 .9">
+            <site site="a1"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial stiffness="100" damping="20" springlength="0 0">
+            <site site="a0"/>
+            <site site="s0"/>
+          </spatial>
+          <fixed stiffness="100" damping="20" springlength="0 .9">
+            <joint joint="j1" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <general tendon="actuated" damping="5"/>
+        </actuator>
+        <keyframe>
+          <key qpos=".02 .05" qvel="-1 2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.disableflags": disableflags},
+    )
+    padr = mjm.tendon_plasticadr[0]
+    self.assertGreater(padr, 0)
+    plastic = np.tile(mjd.plastic, (nworld, 1))
+    plastic[:, 0] = 0.2
+    plastic[0, padr + 1] = 0.94
+    mjd.plastic[:] = plastic[0]
+    mjds = [mjd]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qvel = d.qvel.numpy()
+      qpos[1] = [-0.2, 0.05]
+      qvel[1] = [0.4, -3.0]
+      plastic[1, padr + 1] = 0.96
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_copyData(mjd1, mjm, mjd)
+      mjd1.qpos[:] = qpos[1]
+      mjd1.qvel[:] = qvel[1]
+      mjd1.plastic[:] = plastic[1]
+      mjds.append(mjd1)
+    d.plastic.assign(plastic)
+
+    d.efm_ts.fill_(wp.inf)
+    d.efm_c.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    efm_ts = d.efm_ts.numpy()
+    efm_c = d.efm_c.numpy()
+    for w, mjd_ref in enumerate(mjds):
+      mujoco.mj_forward(mjm, mjd_ref)
+      expected_ts = np.zeros(mjm.ntendon)
+      expected_ts[mjd_ref.efm_tid[: mjd_ref.nefmT]] = mjd_ref.efm_ts[: mjd_ref.nefmT]
+      _assert_eq(efm_ts[w], expected_ts, f"efm_ts_world_{w}")
+      _assert_eq(efm_c[w], mjd_ref.efm_c, f"efm_c_world_{w}")
+    if nworld == 2 and not (disableflags & types.DisableBit.SPRING):
+      self.assertFalse(np.allclose(efm_ts[0], efm_ts[1]))
+
+  def test_eff_tendon_cable_overflow(self):
+    """Tests that overflowing cable partials in _eff_tendon_shift produce no NaNs."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.5" gravity="0 0 0"/>
+        <worldbody>
+          <site name="anchor"/>
+          <body pos="1 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="end"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="1" springlength="0 1">
+            <site site="anchor"/>
+            <site site="end"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+    )
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+
+    huge = np.float32(2e38)
+    half_inf = np.float32(1.1e19)
+    scale = np.float32(1e10)
+    gain = np.float32(1e30)
+    h = np.float32(0.5)
+
+    cases = [
+      ("sat_dD_inf", 1.0, 1.0, (0.0, 0.0), 1.0, 0.0, (huge, 0.0), h * h * 3.0),
+      ("sat_D_inf", 1.0, 1.0, (0.0, 0.0), half_inf, 0.0, (0.0, 1.0), h * h * 3.0),
+      ("sat_neg_dS_inf", 1.0, 0.0, (huge, 0.0), -half_inf, 0.0, (0.0, 1.0), 0.0),
+      ("S_inf_D_ninf", scale, gain, (0.0, 0.0), -scale, gain, (0.0, 0.0), 0.0),
+      ("S_inf_D_inf", scale, gain, (0.0, 0.0), scale, gain, (0.0, 0.0), h * h * np.float32(3.0) * gain),
+      ("S_inf_D_pos", scale, gain, (0.0, 0.0), 1.0, 10.0, (0.0, 0.0), h * h * gain + h * 10.0),
+      ("undamped_v_inf", 1.0, 10.0, (0.0, 0.0), np.inf, 0.0, (0.0, 0.0), h * h * 10.0),
+      ("undamped_v_ninf", 1.0, 10.0, (0.0, 0.0), -np.inf, 0.0, (0.0, 0.0), h * h * 10.0),
+    ]
+    for name, x, k, sp, v, b, dp, exp_ts in cases:
+      d.ten_length.assign(np.array([[np.float32(1.0 + x)]], dtype=np.float32))
+      d.ten_velocity.assign(np.array([[np.float32(v)]], dtype=np.float32))
+      m.tendon_stiffness.assign(np.array([[np.float32(k)]], dtype=np.float32))
+      m.tendon_stiffnesspoly.assign(np.array([[sp]], dtype=np.float32))
+      m.tendon_damping.assign(np.array([[np.float32(b)]], dtype=np.float32))
+      m.tendon_dampingpoly.assign(np.array([[dp]], dtype=np.float32))
+      d.efm_c.fill_(wp.inf)
+      d.efm_ts.fill_(wp.inf)
+      derivative.eff_shift(m, d)
+      ts = d.efm_ts.numpy()[0, 0]
+      self.assertFalse(np.isnan(ts), name)
+      self.assertEqual(ts, np.float32(exp_ts), name)
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(
+    nworld=(1, 2),
+    disableflags=(0, types.DisableBit.SPRING),
+  )
+  def test_smooth_vel_tendon_cable(self, nworld, disableflags):
+    """Tests qDeriv of pull-only and ordinary tendon spring-dampers."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast" timestep="0.005" gravity="0 0 0"/>
+        <worldbody>
+          <site name="a0"/>
+          <site name="a1" pos="0 1 0"/>
+          <body pos="1 0 0">
+            <joint name="j0" type="slide" axis="1 0 0" stiffness="10" springyield="0.05"/>
+            <geom size=".05"/>
+            <site name="s0"/>
+          </body>
+          <body pos="1 1 0">
+            <joint name="j1" type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="100 300 0" damping="20 4 2" springlength="0 .9" springyield="0.05">
+            <site site="a0"/>
+            <site site="s0"/>
+          </spatial>
+          <spatial name="actuated" stiffness="50" springlength="0 .9">
+            <site site="a1"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial stiffness="100" damping="20 4 2" springlength="0 0">
+            <site site="a0"/>
+            <site site="s0"/>
+          </spatial>
+          <fixed stiffness="100" damping="20" springlength="0 .9">
+            <joint joint="j1" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <general tendon="actuated" damping="5"/>
+        </actuator>
+        <keyframe>
+          <key qpos=".02 .05" qvel="-1 2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.disableflags": disableflags},
+    )
+    padr = mjm.tendon_plasticadr[0]
+    self.assertGreater(padr, 0)
+    plastic = np.tile(mjd.plastic, (nworld, 1))
+    plastic[:, 0] = 0.2
+    plastic[0, padr + 1] = 0.94
+    mjd.plastic[:] = plastic[0]
+    mjds = [mjd]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qvel = d.qvel.numpy()
+      qpos[1] = [-0.2, 0.05]
+      qvel[1] = [0.4, -3.0]
+      plastic[1, padr + 1] = 0.96
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_copyData(mjd1, mjm, mjd)
+      mjd1.qpos[:] = qpos[1]
+      mjd1.qvel[:] = qvel[1]
+      mjd1.plastic[:] = plastic[1]
+      mjds.append(mjd1)
+    d.plastic.assign(plastic)
+
+    forward.fwd_position(m, d, factorize=False)
+    forward.fwd_velocity(m, d)
+
+    out_smooth_vel = wp.full((nworld, m.nC), wp.inf, dtype=float)
+    mjw.deriv_smooth_vel(m, d, out_smooth_vel)
+    out_np = out_smooth_vel.numpy()
+
+    for w, mjd_ref in enumerate(mjds):
+      mujoco.mj_step(mjm, mjd_ref)
+      mjw_out = np.zeros((m.nv, m.nv))
+      mujoco.mju_sym2dense(mjw_out, out_np[w].astype(np.float64), mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      mj_qDeriv = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sparse2dense(mj_qDeriv, mjd_ref.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+      mj_M = np.zeros((m.nv, m.nv))
+      mujoco.mju_sym2dense(mj_M, mjd_ref.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      _assert_eq(mjw_out, mj_M - mjm.opt.timestep * mj_qDeriv, f"M - dt * qDeriv (cable world {w})")
+    if nworld == 2:
+      self.assertFalse(np.allclose(out_np[0], out_np[1]))
+
   @parameterized.product(
     scenario=("basic", "inertia_box"),
     nworld=(1, 2),
