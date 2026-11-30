@@ -40,6 +40,7 @@ from mujoco_warp._src import render_util
 from mujoco_warp._src import set_const
 from mujoco_warp._src import sleep
 from mujoco_warp._src import sort
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
 from mujoco_warp._src.io import override_model
 from mujoco_warp._src.types import DeterminismType
@@ -390,6 +391,8 @@ _CONTACT_CASES = (
 )
 
 _SLEEP_CASES = (dict(testcase_name="euler", overrides={}, covers=("sleep._update_sleep_bodies", "sleep._update_sleep_dofs")),)
+
+_CHAIN_CASES = (dict(testcase_name="euler", overrides={}, covers=("smooth._spatial_chain_tendon",)),)
 
 
 class DeterminismTest(parameterized.TestCase):
@@ -919,6 +922,61 @@ class DeterminismTest(parameterized.TestCase):
     np.testing.assert_array_equal(ref["d.dof_awake_ind"][0, :24], range(24))
     np.testing.assert_array_equal(ref["d.dof_awake_ind"][1, :18], [*range(6), *range(12, 24)])
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.named_parameters(*_CHAIN_CASES)
+  def test_chain(self, overrides, covers):
+    """Spatial tendon wrapping a chain of parallel cylinders on moving bodies, with an actuator."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <site name="a" pos="-.8 .3 -.1"/>
+          <body>
+            <joint name="h1" damping=".1"/>
+            <geom name="c1" type="cylinder" pos=".1 0 0" size=".15 .1"/>
+            <site name="side1" pos=".1 -.5 0"/>
+            <body pos=".6 0 0">
+              <joint name="slide2" type="slide" axis="0 1 0" damping=".1"/>
+              <geom name="c2" type="cylinder" size=".1 .1"/>
+              <site name="side2" pos="0 .5 0"/>
+            </body>
+          </body>
+          <body pos="1.2 0 0">
+            <joint name="slide3" type="slide" axis="1 0 0" damping=".1"/>
+            <joint name="h3" damping=".1"/>
+            <geom name="c3" type="cylinder" pos=".1 0 0" size=".12 .1"/>
+            <site name="side3" pos=".1 -.5 0"/>
+            <site name="b" pos=".7 .2 .2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="chain" stiffness="1" damping=".1">
+            <site site="a"/>
+            <geom geom="c1" sidesite="side1"/>
+            <geom geom="c2" sidesite="side2"/>
+            <geom geom="c3" sidesite="side3"/>
+            <site site="b"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <motor tendon="chain"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides=overrides,
+      nworld=2,
+      qvel_noise=0.1,
+      ctrl_noise=0.5,
+    )
+    ref = self._check_scene(mjm, m, d, covers)
+
+    # all cylinders touched
+    np.testing.assert_array_equal(ref["d.ten_wrapnum"][:, 0], [8, 8])
+
   def test_flags(self):
     """DeterminismType has one bit per feature and ALL combines them."""
     self.assertIs(mjw.DeterminismType, DeterminismType)
@@ -1270,6 +1328,7 @@ class DeterminismTest(parameterized.TestCase):
       *_FLEX_IPC_CASES,
       *_CONTACT_CASES,
       *_SLEEP_CASES,
+      *_CHAIN_CASES,
     ):
       covers.update(case["covers"])
     self.assertSetEqual(covers, set(_DET_FACTORIES))

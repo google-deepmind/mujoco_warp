@@ -197,6 +197,45 @@ def _sidesite_wrap_xml(geomtype: str) -> str:
   """
 
 
+def _assert_tendon_parity(mjm, m, d, qpos):
+  """Sets qpos per world, computes tendons with MJWarp and MuJoCo, asserts parity, returns MjDatas."""
+  d.qpos.assign(qpos)
+  mjw.kinematics(m, d)
+  mjw.com_pos(m, d)
+
+  for arr in (d.ten_length, d.ten_J, d.wrap_xpos):
+    arr.fill_(wp.inf)
+  for arr in (d.wrap_obj, d.ten_wrapnum, d.ten_wrapadr):
+    arr.fill_(-1)
+
+  mjw.tendon(m, d)
+
+  ten_length = d.ten_length.numpy()
+  ten_J = d.ten_J.numpy()
+  wrap_xpos = d.wrap_xpos.numpy()
+  wrap_obj = d.wrap_obj.numpy()
+  ten_wrapnum = d.ten_wrapnum.numpy()
+  ten_wrapadr = d.ten_wrapadr.numpy()
+
+  mjds = []
+  for w in range(qpos.shape[0]):
+    mjd = mujoco.MjData(mjm)
+    mjd.qpos[:] = qpos[w]
+    mujoco.mj_kinematics(mjm, mjd)
+    mujoco.mj_comPos(mjm, mjd)
+    mujoco.mj_tendon(mjm, mjd)
+    mjds.append(mjd)
+
+    np.testing.assert_array_equal(ten_wrapnum[w], mjd.ten_wrapnum, f"ten_wrapnum (world {w})")
+    np.testing.assert_array_equal(ten_wrapadr[w], mjd.ten_wrapadr, f"ten_wrapadr (world {w})")
+    np.testing.assert_array_equal(wrap_obj[w], mjd.wrap_obj, f"wrap_obj (world {w})")
+    _assert_eq(ten_length[w], mjd.ten_length, f"ten_length (world {w})")
+    _assert_eq(ten_J[w], mjd.ten_J, f"ten_J (world {w})")
+    _assert_eq(wrap_xpos[w], mjd.wrap_xpos, f"wrap_xpos (world {w})")
+
+  return mjds
+
+
 class SmoothTest(parameterized.TestCase):
   def test_mocap_kinematics(self):
     """Tests that mocap bodies and child bodies are correctly updated after mocap_pos changes.
@@ -2191,6 +2230,209 @@ class SmoothTest(parameterized.TestCase):
 
     expected_res = np.linalg.solve(A_sparse, vec.numpy()[0])
     _assert_eq(res.numpy()[0], expected_res, "qLU \\ 1 (sparse)")
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.named_parameters(
+    (
+      "lift_pinch_moving",
+      """
+      <mujoco>
+        <worldbody>
+          <site name="p0" pos="-1 .3 0"/>
+          <geom name="cyl1" type="cylinder" size=".2 .05"/>
+          <site name="s1" pos="0 -1 0"/>
+          <body pos="1 0 0">
+            <joint name="lift_slide" type="slide" axis="0 1 0"/>
+            <geom name="cyl2" type="cylinder" size=".2 .05"/>
+            <site name="s2" pos="0 -1 0"/>
+          </body>
+          <site name="p1" pos="2 .3 0"/>
+
+          <body name="pinch" pos="0 5 0">
+            <site name="pinch_p0" pos="-1 0 0"/>
+            <geom name="pinch_cyl1" type="cylinder" size=".2 .05"/>
+            <site name="pinch_s1" pos="0 -1 0"/>
+            <body pos=".3 .05 0">
+              <joint name="pinch_slide" type="slide" axis="1 0 0"/>
+              <geom name="pinch_cyl2" type="cylinder" size=".15 .05"/>
+              <site name="pinch_s2" pos="0 1 0"/>
+              <site name="pinch_p1" pos="1 0 .1"/>
+            </body>
+          </body>
+
+          <body name="moving" pos="0 10 0">
+            <site name="a" pos="-.8 .3 -.1"/>
+            <body>
+              <joint name="h1"/>
+              <geom name="c1" type="cylinder" pos=".1 0 0" size=".15 .1"/>
+              <site name="side1" pos=".1 -.5 0"/>
+              <body pos=".6 0 0">
+                <joint name="slide2" type="slide" axis="0 1 0"/>
+                <geom name="c2" type="cylinder" size=".1 .1"/>
+                <site name="side2" pos="0 .5 0"/>
+              </body>
+            </body>
+            <body pos="1.2 0 0">
+              <joint name="slide3" type="slide" axis="1 0 0"/>
+              <joint name="h3"/>
+              <geom name="c3" type="cylinder" pos=".1 0 0" size=".12 .1"/>
+              <site name="side3" pos=".1 -.5 0"/>
+              <site name="b" pos=".7 .2 .2"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="p0"/>
+            <geom geom="cyl1" sidesite="s1"/>
+            <site site="p1"/>
+          </spatial>
+          <spatial>
+            <site site="p0"/>
+            <geom geom="cyl1" sidesite="s1"/>
+            <geom geom="cyl2" sidesite="s2"/>
+            <site site="p1"/>
+          </spatial>
+          <spatial>
+            <site site="pinch_p0"/>
+            <geom geom="pinch_cyl1" sidesite="pinch_s1"/>
+            <geom geom="pinch_cyl2" sidesite="pinch_s2"/>
+            <site site="pinch_p1"/>
+          </spatial>
+          <spatial>
+            <site site="a"/>
+            <site site="side1"/>
+          </spatial>
+          <spatial>
+            <site site="a"/>
+            <geom geom="c1" sidesite="side1"/>
+            <geom geom="c2" sidesite="side2"/>
+            <geom geom="c3" sidesite="side3"/>
+            <site site="b"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      np.array([[-0.3, 0.0, 0.2, -0.05, 0.1, -0.3], [0.5, 0.02, -0.3, 0.1, -0.1, 0.4]]),
+      None,
+    ),
+    (
+      "idlers",
+      """
+      <mujoco>
+        <worldbody>
+          <site name="p0" pos=".2 .05 0"/>
+          <geom name="idler1" type="cylinder" pos="1 0 0" size=".15 .05"/>
+          <site name="s1" pos="1 1 0"/>
+          <body name="link2" pos="1 0 0">
+            <joint name="elbow"/>
+            <geom name="idler2" type="cylinder" pos=".45 0 0" size=".15 .05"/>
+            <site name="s2" pos=".45 1 0"/>
+            <site name="p1" pos=".9 -.1 0"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="p0"/>
+            <geom geom="idler1" sidesite="s1"/>
+            <geom geom="idler2" sidesite="s2"/>
+            <site site="p1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      np.deg2rad(np.array([-80, -60, -30, 0, 5, 10, 30, 50, 65, 70, 80]))[:, None],
+      None,
+    ),
+    (
+      "out_of_order",
+      """
+      <mujoco>
+        <option>
+          <flag gravity="disable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body name="frame" pos="0.131747 0.533146 0.264571" quat="-0.770477 0.247464 -0.222424 -0.543740">
+            <freejoint name="root"/>
+            <geom type="sphere" size=".01" mass="1"/>
+            <body name="b0" pos="0.512794 -0.112931 0">
+              <joint name="x0" type="slide" axis="1 0 0"/>
+              <joint name="y0" type="slide" axis="0 1 0"/>
+              <geom name="g0" type="cylinder" size="0.063056 .05" mass=".1"/>
+              <site name="side0" pos="0.089217 -0.072144 0"/>
+            </body>
+            <body name="b1" pos="0.939215 -0.189728 0">
+              <joint name="x1" type="slide" axis="1 0 0"/>
+              <joint name="y1" type="slide" axis="0 1 0"/>
+              <geom name="g1" type="cylinder" size="0.075788 .05" mass=".1"/>
+              <site name="side1" pos="-0.073000 0.104690 0"/>
+            </body>
+            <body name="ob" pos="-0.612987 -0.097088 0">
+              <joint name="ox" type="slide" axis="1 0 0"/>
+              <joint name="oy" type="slide" axis="0 1 0"/>
+              <geom type="sphere" size=".01" mass=".1"/>
+              <site name="origin"/>
+            </body>
+            <body name="ib" pos="1.267398 -0.005036 0">
+              <joint name="ix" type="slide" axis="1 0 0"/>
+              <joint name="iy" type="slide" axis="0 1 0"/>
+              <geom type="sphere" size=".01" mass=".1"/>
+              <site name="insertion"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t">
+            <site site="origin"/>
+            <geom geom="g0" sidesite="side0"/>
+            <geom geom="g1" sidesite="side1"/>
+            <site site="insertion"/>
+          </spatial>
+        </tendon>
+        <keyframe>
+          <key
+            qpos="0.864391 0.371005 -0.759842 0.024081 0.525930 -0.383882 0.758585 0.364836
+                  0.285669 -0.326605 0.400209 0.300055 0.509420 0.111499 0.010231"
+          />
+        </keyframe>
+      </mujoco>
+      """,
+      None,
+      0,
+    ),
+  )
+  def test_tendon_chain(self, xml, qpos, keyframe):
+    """Tests planar/helical wrapping chains: lift-off, pinch, moving bodies, idlers, and out-of-order."""
+    nworld = 1 if qpos is None else qpos.shape[0]
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, keyframe=keyframe)
+    mjds = _assert_tendon_parity(mjm, m, d, mjd.qpos[None] if qpos is None else qpos)
+
+    if self._testMethodName.endswith("_lift_pinch_moving"):
+      # lift_chain: touched in world 0, lifted off in world 1
+      self.assertEqual([mjd.ten_wrapnum[1] for mjd in mjds], [6, 4])
+      self.assertFalse(np.allclose(d.ten_length.numpy()[0, 1], d.ten_length.numpy()[1, 1]))
+
+      # pinch_chain: both cylinders touched, pinched segment has zero length
+      for w_mjd in mjds:
+        self.assertEqual(w_mjd.ten_wrapnum[2], 6)
+        adr = w_mjd.ten_wrapadr[2]
+        wrap_xpos = w_mjd.wrap_xpos.reshape(-1, 3)
+        np.testing.assert_allclose(wrap_xpos[adr + 2], wrap_xpos[adr + 3])
+      self.assertFalse(np.allclose(d.ten_J.numpy()[0, 2], d.ten_J.numpy()[1, 2]))
+
+      # moving_chain: all three cylinders touched, states differ across worlds
+      for w_mjd in mjds:
+        self.assertEqual(w_mjd.ten_wrapnum[4], 8)
+      self.assertFalse(np.allclose(d.ten_length.numpy()[0, 4], d.ten_length.numpy()[1, 4]))
+      self.assertFalse(np.allclose(d.ten_J.numpy()[0, 4], d.ten_J.numpy()[1, 4]))
+    elif self._testMethodName.endswith("_idlers"):
+      # both idlers touched, then idler1 lifted off (~7.5 deg), then idler2 (~57 deg)
+      self.assertEqual([w_mjd.ten_wrapnum[0] for w_mjd in mjds], [6, 6, 6, 6, 6, 4, 4, 4, 2, 2, 2])
+      angles = np.rad2deg(qpos[:, 0])
+      ten_length = d.ten_length.numpy()[:, 0]
+      for angle, length in ((-60, 1.93175905828621), (0, 1.77467942560672), (30, 1.67365293528029), (70, 1.42274653093137)):
+        np.testing.assert_allclose(ten_length[np.argmin(np.abs(angles - angle))], length, atol=1e-5)
 
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_tendon_armature(self, jacobian):
