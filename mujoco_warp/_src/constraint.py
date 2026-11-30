@@ -301,6 +301,41 @@ def _efc_row(
   id_out[worldid, efcid] = id
 
 
+@wp.func
+def _reject_contact_efc(
+  # Model:
+  is_sparse: bool,
+  # Data in:
+  njmax_in: int,
+  njmax_nnz_in: int,
+  # In:
+  worldid: int,
+  conid: int,
+  base_efcid: int,
+  ndim: int,
+  # Data out:
+  contact_efc_address_out: wp.array2d[int],
+  efc_type_out: wp.array2d[int],
+  efc_id_out: wp.array2d[int],
+  efc_J_rownnz_out: wp.array2d[int],
+  efc_J_rowadr_out: wp.array2d[int],
+  efc_D_out: wp.array2d[float],
+  efc_aref_out: wp.array2d[float],
+):
+  """Reject a contact and clear any efc rows reserved below njmax."""
+  for dim in range(ndim):
+    contact_efc_address_out[conid, dim] = -1
+  for efcid in range(base_efcid, wp.min(base_efcid + ndim, njmax_in)):
+    if is_sparse:
+      efc_J_rownnz_out[worldid, efcid] = 0
+      # place empty rows at the end of CSR storage so row ranges stay non-overlapping
+      efc_J_rowadr_out[worldid, efcid] = njmax_nnz_in
+    efc_D_out[worldid, efcid] = 0.0
+    efc_aref_out[worldid, efcid] = 0.0
+    efc_type_out[worldid, efcid] = -1
+    efc_id_out[worldid, efcid] = -1
+
+
 @cache_kernel
 def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -941,40 +976,23 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     rows_tree1 = int(-1)
     obj1id = eq_obj1id[eqid]
     obj2id = eq_obj2id[eqid]
-
-    data = eq_data[worldid % eq_data.shape[0], eqid]
-    solref = eq_solref[worldid % eq_solref.shape[0], eqid]
-    solimp = eq_solimp[worldid % eq_solimp.shape[0], eqid]
-    tendon_length0_id = worldid % tendon_length0.shape[0]
-    tendon_invweight0_id = worldid % tendon_invweight0.shape[0]
-    pos1 = ten_length_in[worldid, obj1id] - tendon_length0[tendon_length0_id, obj1id]
-
-    if obj2id > -1:
-      invweight = tendon_invweight0[tendon_invweight0_id, obj1id] + tendon_invweight0[tendon_invweight0_id, obj2id]
-
-      pos2 = ten_length_in[worldid, obj2id] - tendon_length0[tendon_length0_id, obj2id]
-
-      dif = pos2
-      dif2 = dif * dif
-      dif3 = dif2 * dif
-      dif4 = dif3 * dif
-
-      pos = pos1 - (data[0] + data[1] * dif + data[2] * dif2 + data[3] * dif3 + data[4] * dif4)
-      deriv = data[1] + 2.0 * data[2] * dif + 3.0 * data[3] * dif2 + 4.0 * data[4] * dif3
-    else:
-      invweight = tendon_invweight0[tendon_invweight0_id, obj1id]
-      pos = pos1 - data[0]
-      deriv = 0.0
-
     rownnz1 = ten_J_rownnz[obj1id]
-    rowadr1 = ten_J_rowadr[obj1id]
-    rownnz2 = 0
-    rowadr2 = 0
-
-    if deriv != 0.0:
+    rownnz2 = int(0)
+    if obj2id > -1:
       rownnz2 = ten_J_rownnz[obj2id]
+
+    # skip constraints with an empty Jacobian, as MuJoCo does in mj_addConstraint; tendon2's
+    # dofs count even when deriv is 0, since MuJoCo's sparse merge keeps them
+    if rownnz1 == 0 and rownnz2 == 0:
+      return
+
+    rowadr1 = ten_J_rowadr[obj1id]
+    rowadr2 = int(0)
+    if rownnz2 > 0:
       rowadr2 = ten_J_rowadr[obj2id]
 
+    # tendon2's columns are reserved even if deriv is 0, so the row is allocated before the
+    # equality parameters are loaded; efc_J_rownnz is set from the nonzeros actually written
     rownnz = int(0)
     rowadr = int(0)
     if wp.static(is_sparse):
@@ -1043,6 +1061,30 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     if wp.static(is_sparse):
       efc_J_rowadr_out[worldid, efcid] = rowadr
 
+    data = eq_data[worldid % eq_data.shape[0], eqid]
+    solref = eq_solref[worldid % eq_solref.shape[0], eqid]
+    solimp = eq_solimp[worldid % eq_solimp.shape[0], eqid]
+    tendon_length0_id = worldid % tendon_length0.shape[0]
+    tendon_invweight0_id = worldid % tendon_invweight0.shape[0]
+    pos1 = ten_length_in[worldid, obj1id] - tendon_length0[tendon_length0_id, obj1id]
+
+    if obj2id > -1:
+      invweight = tendon_invweight0[tendon_invweight0_id, obj1id] + tendon_invweight0[tendon_invweight0_id, obj2id]
+
+      pos2 = ten_length_in[worldid, obj2id] - tendon_length0[tendon_length0_id, obj2id]
+
+      dif = pos2
+      dif2 = dif * dif
+      dif3 = dif2 * dif
+      dif4 = dif3 * dif
+
+      pos = pos1 - (data[0] + data[1] * dif + data[2] * dif2 + data[3] * dif3 + data[4] * dif4)
+      deriv = data[1] + 2.0 * data[2] * dif + 3.0 * data[3] * dif2 + 4.0 * data[4] * dif3
+    else:
+      invweight = tendon_invweight0[tendon_invweight0_id, obj1id]
+      pos = pos1 - data[0]
+      deriv = 0.0
+
     ptr1 = int(0)
     ptr2 = int(0)
 
@@ -1050,22 +1092,18 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     nnz = int(0)
     for i in range(nv):
-      J1 = float(0.0)
+      J = float(0.0)
       if ptr1 < rownnz1:
         sparseid1 = rowadr1 + ptr1
         if ten_J_colind[sparseid1] == i:
-          J1 = ten_J_in[worldid, sparseid1]
+          J = ten_J_in[worldid, sparseid1]
           ptr1 += 1
 
-      J = J1
-      if deriv != 0.0:
-        J2 = float(0.0)
-        if ptr2 < rownnz2:
-          sparseid2 = rowadr2 + ptr2
-          if ten_J_colind[sparseid2] == i:
-            J2 = ten_J_in[worldid, sparseid2]
-            ptr2 += 1
-        J += J2 * -deriv
+      if deriv != 0.0 and ptr2 < rownnz2:
+        sparseid2 = rowadr2 + ptr2
+        if ten_J_colind[sparseid2] == i:
+          J += ten_J_in[worldid, sparseid2] * -deriv
+          ptr2 += 1
 
       if wp.static(is_sparse):
         if J != 0.0:
@@ -2360,7 +2398,11 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     rows_tree0 = int(-1)
     rows_tree1 = int(-1)
+    # skip tendons with an empty Jacobian, as MuJoCo does in mj_addConstraint
     rownnz_tenJ = ten_J_rownnz[tenid]
+    if rownnz_tenJ == 0:
+      return
+
     rowadr_efc = int(0)
     if wp.static(is_sparse):
       if not island_cursor_out:
@@ -2472,11 +2514,9 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @wp.func
-def _limit_dist(value: float, limit_range: wp.vec2, margin: float) -> wp.vec2:
-  """A two-sided limit's distance less its margin (active below zero) and its row's sign."""
-  dist_min = value - limit_range[0]
-  dist_max = limit_range[1] - value
-  return wp.vec2(wp.min(dist_min, dist_max) - margin, float(dist_min < dist_max) * 2.0 - 1.0)
+def _limit_rows(dist_min: float, dist_max: float, margin: float) -> int:
+  """A two-sided limit's rows: one per side within the margin."""
+  return int(dist_min < margin) + int(dist_max < margin)
 
 
 @wp.func
@@ -2574,89 +2614,99 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
     qpos = qpos_in[worldid, jnt_qposadr[jntid]]
     jnt_margin_id = worldid % jnt_margin.shape[0]
     jntmargin = jnt_margin[jnt_margin_id, jntid]
-    lim = _limit_dist(qpos, jntrange, jntmargin)
-    pos = lim[0]
-    active = pos < 0
+    dist_min, dist_max = qpos - jntrange[0], jntrange[1] - qpos
 
-    if active:
-      rows_tree0 = int(-1)
-      rows_tree1 = int(-1)
-      rowadr = int(0)
-      if wp.static(is_sparse):
-        if not island_cursor_out:
-          rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, 1, 1, efc_nnz_out)
-          if rowadr < 0:
-            return
+    # one row per side within the margin, lower side first: both sides when the range is narrower
+    # than twice the margin
+    lower = dist_min < jntmargin
+    nrow = _limit_rows(dist_min, dist_max, jntmargin)
+    if nrow == 0:
+      return
 
-      wp.atomic_add(nl_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-      srow = int(-1)
+    rowadr = int(0)
+    if wp.static(is_sparse):
+      if not island_cursor_out:
+        rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, nrow, 1, efc_nnz_out)
+        if rowadr < 0:
+          return
+
+    wp.atomic_add(nl_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
+    # shared by both rows, so read once
+    dofadr = jnt_dofadr[jntid]
+    srow = int(-1)
+    if island_cursor_out:
+      rows = rows_island(
+        tree_island_out,
+        worldid,
+        island_dof_treeid_in[dofadr],
+        -1,
+        nrow,
+        ROW_OTHER,
+        njmax_in,
+        nefc_out,
+        island_cursor_out,
+      )
+      efcadr = rows[0]
+      srow = rows[1]
+    else:
+      efcadr = wp.atomic_add(nefc_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
+
+    if efcadr >= njmax_in:
+      return
+
+    # rows past njmax are dropped
+    nrow = wp.min(nrow, njmax_in - efcadr)
+
+    # rows of dense row groups have no sparse entries; in island order, rows without storage stay
+    # empty (their force acts on no DOF)
+    empty = srow >= 0
+    if wp.static(is_sparse):
       if island_cursor_out:
-        rows_tree0 = island_dof_treeid_in[jnt_dofadr[jntid]]
-        rows = rows_island(
-          tree_island_out,
-          worldid,
-          rows_tree0,
-          rows_tree1,
-          1,
-          ROW_OTHER,
-          njmax_in,
-          nefc_out,
-          island_cursor_out,
-        )
-        efcid = rows[0]
-        srow = rows[1]
-      else:
-        efcid = wp.atomic_add(nefc_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+        rowadr = rows_reserve(worldid, efcadr, nrow, wp.where(empty, 0, 1), njmax_in, njmax_nnz_in, efc_nnz_out)
+        empty = empty or rowadr < 0
+        rowadr = wp.max(rowadr, 0)
 
-      if efcid >= njmax_in:
-        return
+    if wp.static(is_sparse and newton):
+      if not empty:
+        jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+        efc_jtdaj_adr_out[worldid, jgid] = efcadr
+        efc_jtdaj_nrow_out[worldid, jgid] = nrow
 
-      # rows of dense row groups have no sparse entries; in island order, rows without storage stay
-      # empty (their force acts on no DOF)
-      empty = srow >= 0
-      if wp.static(is_sparse):
-        if island_cursor_out:
-          rowadr = rows_reserve(worldid, efcid, 1, wp.where(empty, 0, 1), njmax_in, njmax_nnz_in, efc_nnz_out)
-          empty = empty or rowadr < 0
-          rowadr = wp.max(rowadr, 0)
+    qvel = qvel_in[worldid, dofadr]
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    invweight0 = dof_invweight0[worldid % dof_invweight0.shape[0], dofadr]
+    solref = jnt_solref[worldid % jnt_solref.shape[0], jntid]
+    solimp = jnt_solimp[worldid % jnt_solimp.shape[0], jntid]
 
-      if wp.static(is_sparse and newton):
-        if not empty:
-          jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-          efc_jtdaj_adr_out[worldid, jgid] = efcid
-          efc_jtdaj_nrow_out[worldid, jgid] = 1
-
-      dofadr = jnt_dofadr[jntid]
-
-      J = lim[1]
+    for k in range(nrow):
+      efcid = efcadr + k
+      J = wp.where(lower and k == 0, 1.0, -1.0)
+      pos = wp.where(lower and k == 0, dist_min, dist_max) - jntmargin
 
       if wp.static(is_sparse):
         efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, 1)
-        efc_J_rowadr_out[worldid, efcid] = rowadr
+        efc_J_rowadr_out[worldid, efcid] = wp.where(empty, rowadr, rowadr + k)
         if not empty:
-          efc_J_colind_out[worldid, 0, rowadr] = dofadr
-          efc_J_out[worldid, 0, rowadr] = J
-        dense_set(worldid, srow, 0, dofadr, J, dof_densecol_in, dense_J_out)
+          efc_J_colind_out[worldid, 0, rowadr + k] = dofadr
+          efc_J_out[worldid, 0, rowadr + k] = J
+        dense_set(worldid, srow, k, dofadr, J, dof_densecol_in, dense_J_out)
       else:
         for i in range(nv):
           efc_J_out[worldid, efcid, i] = 0.0
         efc_J_out[worldid, efcid, dofadr] = J
 
-      Jqvel = J * qvel_in[worldid, dofadr]
+      Jqvel = J * qvel
 
-      dof_invweight0_id = worldid % dof_invweight0.shape[0]
-      jnt_solref_id = worldid % jnt_solref.shape[0]
-      jnt_solimp_id = worldid % jnt_solimp.shape[0]
       _efc_row(
         opt_disableflags,
         worldid,
-        opt_timestep[worldid % opt_timestep.shape[0]],
+        timestep,
         efcid,
         pos,
         pos,
-        dof_invweight0[dof_invweight0_id, dofadr],
-        jnt_solref[jnt_solref_id, jntid],
-        jnt_solimp[jnt_solimp_id, jntid],
+        invweight0,
+        solref,
+        solimp,
         jntmargin,
         Jqvel,
         0.0,
@@ -2918,66 +2968,84 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     tendon_range_id = worldid % tendon_range.shape[0]
     tenrange = tendon_range[tendon_range_id, tenid]
     length = ten_length_in[worldid, tenid]
+    dist_min, dist_max = length - tenrange[0], tenrange[1] - length
     tendon_margin_id = worldid % tendon_margin.shape[0]
     tenmargin = tendon_margin[tendon_margin_id, tenid]
-    lim = _limit_dist(length, tenrange, tenmargin)
-    pos = lim[0]
-    active = pos < 0
 
-    if active:
-      rows_tree0 = int(-1)
-      rows_tree1 = int(-1)
-      rownnz_tenJ = ten_J_rownnz[tenid]
-      rowadr_efc = int(0)
-      if wp.static(is_sparse):
-        if not island_cursor_out:
-          rowadr_efc = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, 1, rownnz_tenJ, efc_nnz_out)
-          if rowadr_efc < 0:
-            return
+    # one row per side within the margin, lower side first: both sides when the range is narrower
+    # than twice the margin
+    lower = dist_min < tenmargin
+    nrow = _limit_rows(dist_min, dist_max, tenmargin)
+    if nrow == 0:
+      return
 
-      wp.atomic_add(nl_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-      srow = int(-1)
+    # skip tendons with an empty Jacobian, as MuJoCo does in mj_addConstraint
+    rownnz_tenJ = ten_J_rownnz[tenid]
+    if rownnz_tenJ == 0:
+      return
+
+    blkadr_efc = int(0)
+    if wp.static(is_sparse):
+      if not island_cursor_out:
+        blkadr_efc = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, nrow, rownnz_tenJ, efc_nnz_out)
+        if blkadr_efc < 0:
+          return
+
+    wp.atomic_add(nl_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
+    srow = int(-1)
+    if island_cursor_out:
+      rows = rows_island(
+        tree_island_out,
+        worldid,
+        rows_tendon_tree(island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tenid),
+        -1,
+        nrow,
+        ROW_OTHER,
+        njmax_in,
+        nefc_out,
+        island_cursor_out,
+      )
+      efcadr = rows[0]
+      srow = rows[1]
+    else:
+      efcadr = wp.atomic_add(nefc_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
+
+    if efcadr >= njmax_in:
+      return
+
+    # rows past njmax are dropped
+    nrow = wp.min(nrow, njmax_in - efcadr)
+
+    # rows of dense row groups have no sparse entries; in island order, rows without storage stay
+    # empty (their force acts on no DOF)
+    empty = srow >= 0
+    if wp.static(is_sparse):
       if island_cursor_out:
-        rows_tree0 = rows_tendon_tree(island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tenid)
-        rows = rows_island(
-          tree_island_out,
-          worldid,
-          rows_tree0,
-          rows_tree1,
-          1,
-          ROW_OTHER,
-          njmax_in,
-          nefc_out,
-          island_cursor_out,
-        )
-        efcid = rows[0]
-        srow = rows[1]
-      else:
-        efcid = wp.atomic_add(nefc_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+        blkadr_efc = rows_reserve(worldid, efcadr, nrow, wp.where(empty, 0, rownnz_tenJ), njmax_in, njmax_nnz_in, efc_nnz_out)
+        empty = empty or blkadr_efc < 0
+        blkadr_efc = wp.max(blkadr_efc, 0)
 
-      if efcid >= njmax_in:
-        return
+    if wp.static(is_sparse and newton):
+      if not empty:
+        jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+        efc_jtdaj_adr_out[worldid, jgid] = efcadr
+        efc_jtdaj_nrow_out[worldid, jgid] = nrow
 
-      # rows of dense row groups have no sparse entries; in island order, rows without storage stay
-      # empty (their force acts on no DOF)
-      empty = srow >= 0
-      if wp.static(is_sparse):
-        if island_cursor_out:
-          rowadr_efc = rows_reserve(worldid, efcid, 1, wp.where(empty, 0, rownnz_tenJ), njmax_in, njmax_nnz_in, efc_nnz_out)
-          empty = empty or rowadr_efc < 0
-          rowadr_efc = wp.max(rowadr_efc, 0)
+    # shared by both rows, so read once
+    rowadr_tenJ = ten_J_rowadr[tenid]
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    invweight0 = tendon_invweight0[worldid % tendon_invweight0.shape[0], tenid]
+    solref_lim = tendon_solref_lim[worldid % tendon_solref_lim.shape[0], tenid]
+    solimp_lim = tendon_solimp_lim[worldid % tendon_solimp_lim.shape[0], tenid]
 
-      if wp.static(is_sparse and newton):
-        if not empty:
-          jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-          efc_jtdaj_adr_out[worldid, jgid] = efcid
-          efc_jtdaj_nrow_out[worldid, jgid] = 1
-
+    for k in range(nrow):
+      efcid = efcadr + k
       Jqvel = float(0.0)
-      scl = lim[1]
+      scl = wp.where(lower and k == 0, 1.0, -1.0)
+      pos = wp.where(lower and k == 0, dist_min, dist_max) - tenmargin
 
-      rowadr_tenJ = ten_J_rowadr[tenid]
       if wp.static(is_sparse):
+        rowadr_efc = wp.where(empty, blkadr_efc, blkadr_efc + k * rownnz_tenJ)
         efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, rownnz_tenJ)
         efc_J_rowadr_out[worldid, efcid] = rowadr_efc
 
@@ -2989,7 +3057,7 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
           if not empty:
             efc_J_colind_out[worldid, 0, sparseid_efc] = colind
             efc_J_out[worldid, 0, sparseid_efc] = J
-          dense_set(worldid, srow, 0, colind, J, dof_densecol_in, dense_J_out)
+          dense_set(worldid, srow, k, colind, J, dof_densecol_in, dense_J_out)
           Jqvel += J * qvel_in[worldid, colind]
       else:
         nnz = int(0)
@@ -3005,19 +3073,16 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
           else:
             efc_J_out[worldid, efcid, i] = 0.0
 
-      tendon_invweight0_id = worldid % tendon_invweight0.shape[0]
-      tendon_solref_lim_id = worldid % tendon_solref_lim.shape[0]
-      tendon_solimp_lim_id = worldid % tendon_solimp_lim.shape[0]
       _efc_row(
         opt_disableflags,
         worldid,
-        opt_timestep[worldid % opt_timestep.shape[0]],
+        timestep,
         efcid,
         pos,
         pos,
-        tendon_invweight0[tendon_invweight0_id, tenid],
-        tendon_solref_lim[tendon_solref_lim_id, tenid],
-        tendon_solimp_lim[tendon_solimp_lim_id, tenid],
+        invweight0,
+        solref_lim,
+        solimp_lim,
         tenmargin,
         Jqvel,
         0.0,
@@ -3102,12 +3167,15 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     # Data out:
     nefc_out: wp.array[int],
     contact_efc_address_out: wp.array2d[int],
+    efc_type_out: wp.array2d[int],
     efc_id_out: wp.array2d[int],
     efc_jtdaj_adr_out: wp.array2d[int],
     efc_jtdaj_nrow_out: wp.array2d[int],
     efc_jtdaj_nblock_out: wp.array[int],
     efc_J_rownnz_out: wp.array2d[int],
     efc_J_rowadr_out: wp.array2d[int],
+    efc_D_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
     efc_Jqvel_out: wp.array2d[float],
     tree_island_out: wp.array2d[int],
     # Out:
@@ -3145,7 +3213,7 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
             contact_efc_address_out[conid, dim] = -1
           return
 
-    # Allocate contiguous block of efcids for all dimids
+    # Allocate contiguous block of efcids; reject the contact as a whole if it straddles njmax
     srow = int(-1)
     if island_cursor_out:
       rows_geom = geom_in[conid]
@@ -3166,18 +3234,34 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
       srow = rows[1]
     else:
       base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
+    if base_efcid + ndim > njmax_in:
+      _reject_contact_efc(
+        IS_SPARSE,
+        njmax_in,
+        njmax_nnz_in,
+        worldid,
+        conid,
+        base_efcid,
+        ndim,
+        contact_efc_address_out,
+        efc_type_out,
+        efc_id_out,
+        efc_J_rownnz_out,
+        efc_J_rowadr_out,
+        efc_D_out,
+        efc_aref_out,
+      )
+      return
+
     for dim in range(ndim):
       efcid = base_efcid + dim
-      if efcid >= njmax_in:
-        contact_efc_address_out[conid, dim] = -1
-      else:
-        contact_efc_address_out[conid, dim] = efcid
-        # This is redundant with the _efc_row call later but needed for the jac calculation
-        efc_id_out[worldid, efcid] = conid
-        if wp.static(IS_SPARSE):
-          # the sparse Jacobian kernel accumulates into this (the dense one writes dense rows')
-          if srow < 0:
-            efc_Jqvel_out[worldid, efcid] = 0.0
+      contact_efc_address_out[conid, dim] = efcid
+      # This is redundant with the _efc_row call later but needed for the jac calculation
+      efc_id_out[worldid, efcid] = conid
+      if wp.static(IS_SPARSE):
+        # the sparse Jacobian kernel accumulates into this (the dense one writes dense rows')
+        if srow < 0:
+          efc_Jqvel_out[worldid, efcid] = 0.0
 
     # rows of dense row groups have no sparse entries; in island order, rows without storage stay
     # empty (their force acts on no DOF)
@@ -3192,20 +3276,18 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
         rowadr = wp.max(rowadr, 0)
 
     if wp.static(is_sparse and newton):
-      if base_efcid < njmax_in:
-        if not empty:
-          jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-          efc_jtdaj_adr_out[worldid, jgid] = base_efcid
-          efc_jtdaj_nrow_out[worldid, jgid] = wp.min(ndim, njmax_in - base_efcid)
+      if not empty:
+        jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+        efc_jtdaj_adr_out[worldid, jgid] = base_efcid
+        efc_jtdaj_nrow_out[worldid, jgid] = ndim
 
     # _island_world writes dense rows' (no sparse entries)
     if wp.static(IS_SPARSE):
       if srow < 0:
         for dim in range(ndim):
           efcid = base_efcid + dim
-          if efcid < njmax_in:
-            efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
-            efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, rownnz)
+          efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
+          efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, rownnz)
 
   return kernel
 
@@ -3386,12 +3468,15 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
     # Data out:
     nefc_out: wp.array[int],
     contact_efc_address_out: wp.array2d[int],
+    efc_type_out: wp.array2d[int],
     efc_id_out: wp.array2d[int],
     efc_jtdaj_adr_out: wp.array2d[int],
     efc_jtdaj_nrow_out: wp.array2d[int],
     efc_jtdaj_nblock_out: wp.array[int],
     efc_J_rownnz_out: wp.array2d[int],
     efc_J_rowadr_out: wp.array2d[int],
+    efc_D_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
     # Out:
     efc_nnz_out: wp.array[int],
   ):
@@ -3590,29 +3675,40 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
           contact_efc_address_out[conid, dim] = -1
         return
 
-    # Allocate contiguous block of efcids for all dimids
+    # Allocate contiguous block of efcids; reject the contact as a whole if it straddles njmax
     base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
+    if base_efcid + ndim > njmax_in:
+      _reject_contact_efc(
+        IS_SPARSE,
+        njmax_in,
+        njmax_nnz_in,
+        worldid,
+        conid,
+        base_efcid,
+        ndim,
+        contact_efc_address_out,
+        efc_type_out,
+        efc_id_out,
+        efc_J_rownnz_out,
+        efc_J_rowadr_out,
+        efc_D_out,
+        efc_aref_out,
+      )
+      return
+
     for dim in range(ndim):
       efcid = base_efcid + dim
-      if efcid >= njmax_in:
-        contact_efc_address_out[conid, dim] = -1
-      else:
-        contact_efc_address_out[conid, dim] = efcid
-        # This is redundant with the _efc_row call later but needed for the jac calculation
-        efc_id_out[worldid, efcid] = conid
+      contact_efc_address_out[conid, dim] = efcid
+      # This is redundant with the _efc_row call later but needed for the jac calculation
+      efc_id_out[worldid, efcid] = conid
+      if wp.static(IS_SPARSE):
+        efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
+        efc_J_rownnz_out[worldid, efcid] = rownnz
 
     if wp.static(is_sparse and newton):
-      if base_efcid < njmax_in:
-        jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-        efc_jtdaj_adr_out[worldid, jgid] = base_efcid
-        efc_jtdaj_nrow_out[worldid, jgid] = wp.min(ndim, njmax_in - base_efcid)
-
-    if wp.static(IS_SPARSE):
-      for dim in range(ndim):
-        efcid = base_efcid + dim
-        if efcid < njmax_in:
-          efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
-          efc_J_rownnz_out[worldid, efcid] = rownnz
+      jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+      efc_jtdaj_adr_out[worldid, jgid] = base_efcid
+      efc_jtdaj_nrow_out[worldid, jgid] = ndim
 
   return kernel
 
@@ -4685,6 +4781,16 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
         efcid_end = wp.min(island_iefcadr_in[worldid, islandid] + island_nefc_in[worldid, islandid], njmax_in)
       for efcid in range(efcid_start, efcid_end):
         conid = efc_id_in[worldid, efcid]
+        if conid < 0:
+          zeros = wp.tile_zeros(shape=TILE_SIZE, dtype=float)
+          if wp.static(ISLAND):
+            stride = dense_stride(dense[0])
+            adr = dense[1] + (efcid - dense[3]) * stride
+            row = wp.array(ptr=efc_J_out[worldid, 0].ptr + wp.uint64(adr * 4), shape=(stride,), dtype=float)
+            wp.tile_store(row, zeros, bounds_check=True)
+          else:
+            wp.tile_store(efc_J_out[worldid, efcid], zeros, bounds_check=True)
+          continue
 
         # Recompute per-contact data only when contact changes
         if conid != prev_conid:
@@ -4854,6 +4960,9 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
 
     for efcid in range(efcid_start, efcid_end):
       conid = efc_id_in[worldid, efcid]
+      if conid < 0:
+        wp.tile_store(efc_J_out[worldid, efcid], wp.tile_zeros(shape=TILE_SIZE, dtype=float), bounds_check=True)
+        continue
 
       # Recompute per-contact data only when contact changes
       if conid != prev_conid:
@@ -5293,6 +5402,8 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
         efcid_end = wp.min(island_iefcadr_in[worldid, seg] + island_nefc_in[worldid, seg], njmax_in)
       for efcid in range(efcid_start, efcid_end, efc_stride_in):
         conid = efc_id_out[worldid, efcid]
+        if conid < 0:
+          continue
         dimid = efcid - contact_efc_address_in[conid, 0]
         condim = condim_in[conid]
 
@@ -6569,12 +6680,15 @@ def _make_rows(
           outputs=[
             d.nefc,
             d.contact.efc_address,
+            d.efc.type,
             d.efc.id,
             d.efc.jtdaj_adr,
             d.efc.jtdaj_nrow,
             d.efc.jtdaj_nblock,
             d.efc.J_rownnz,
             d.efc.J_rowadr,
+            d.efc.D,
+            d.efc.aref,
             efc_nnz,
           ],
         )
@@ -6605,12 +6719,15 @@ def _make_rows(
           outputs=[
             d.nefc,
             d.contact.efc_address,
+            d.efc.type,
             d.efc.id,
             d.efc.jtdaj_adr,
             d.efc.jtdaj_nrow,
             d.efc.jtdaj_nblock,
             d.efc.J_rownnz,
             d.efc.J_rowadr,
+            d.efc.D,
+            d.efc.aref,
             d.efc.Jqvel,
             tree_island,
             efc_nnz,
@@ -7166,12 +7283,10 @@ def _island_discover_sources(ntree: int):
         rowclass = ROW_OTHER
       elif active and kind == 6:
         jntid = jnt_limited_slide_hinge_adr[i]
-        lim = _limit_dist(
-          qpos_in[worldid, jnt_qposadr[jntid]],
-          jnt_range[worldid % jnt_range.shape[0], jntid],
-          jnt_margin[worldid % jnt_margin.shape[0], jntid],
-        )
-        active = lim[0] < 0.0
+        qpos = qpos_in[worldid, jnt_qposadr[jntid]]
+        jntrange = jnt_range[worldid % jnt_range.shape[0], jntid]
+        nrow = _limit_rows(qpos - jntrange[0], jntrange[1] - qpos, jnt_margin[worldid % jnt_margin.shape[0], jntid])
+        active = nrow > 0
         tree0 = dof_treeid[jnt_dofadr[jntid]]
         rowclass = ROW_OTHER
       elif active and kind == 7:
@@ -7188,12 +7303,10 @@ def _island_discover_sources(ntree: int):
         rowclass = ROW_OTHER
       elif active:
         tenid = tendon_limited_adr[i]
-        lim = _limit_dist(
-          ten_length_in[worldid, tenid],
-          tendon_range[worldid % tendon_range.shape[0], tenid],
-          tendon_margin[worldid % tendon_margin.shape[0], tenid],
-        )
-        active = lim[0] < 0.0
+        length = ten_length_in[worldid, tenid]
+        tenrange = tendon_range[worldid % tendon_range.shape[0], tenid]
+        nrow = _limit_rows(length - tenrange[0], tenrange[1] - length, tendon_margin[worldid % tendon_margin.shape[0], tenid])
+        active = nrow > 0
         if active:
           tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tenid)
           rows_discover_tendon(
@@ -7435,7 +7548,7 @@ def regularize_constraint(m: types.Model, d: types.Data):
   """Regularizes constraints against effective metric (discrete integrator)."""
   wp.launch(
     _regularize_constraint(m.is_sparse, m.flg_adhesion),
-    dim=(d.nworld, d.efc.D.shape[1]),
+    dim=(d.nworld, d.njmax),
     inputs=[
       m.nv,
       m.M_rownnz,

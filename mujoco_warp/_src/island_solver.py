@@ -47,6 +47,7 @@ from mujoco_warp._src.solver import _JTDACJ_sparse
 from mujoco_warp._src.solver import _jtdaj_groups_per_world
 from mujoco_warp._src.solver import _linesearch_iterative_kernel
 from mujoco_warp._src.solver import _row_weight
+from mujoco_warp._src.support import mul_m_indices
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import efc_threads_per_world
@@ -550,8 +551,7 @@ def _mul_m_search(
   # Model:
   ntree: int,
   M_mulm_rowadr: wp.array[int],
-  M_mulm_col: wp.array[int],
-  M_mulm_madr: wp.array[int],
+  M_mulm_entry: wp.array[wp.uint64],
   # Data in:
   M_in: wp.array2d[float],
   island_nv_in: wp.array2d[int],
@@ -583,7 +583,8 @@ def _mul_m_search(
       dof = row2dof_in[worldid, row]
       mv = float(0.0)
       for k in range(M_mulm_rowadr[dof], M_mulm_rowadr[dof + 1]):
-        mv += M_in[worldid, M_mulm_madr[k]] * search_in[worldid, row + M_mulm_col[k] - dof]
+        col, madr = mul_m_indices(M_mulm_entry[k])
+        mv += M_in[worldid, madr] * search_in[worldid, row + col - dof]
       mv_out[worldid, row] = mv
 
 
@@ -608,7 +609,6 @@ def _rows(initial: bool, elliptic: bool):
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     efc_island_in: wp.array2d[int],
-    nacon_in: wp.array[int],
     # In:
     done_in: wp.array2d[bool],
     row_jaref_in: wp.array2d[float],
@@ -648,7 +648,6 @@ def _rows(initial: bool, elliptic: bool):
         efc_id_in,
         efc_D_in,
         efc_frictionloss_in,
-        nacon_in,
         worldid,
         row,
         _is_equality(constraint_type),
@@ -660,8 +659,6 @@ def _rows(initial: bool, elliptic: bool):
         cone_weight_out,
         cone_base_out,
       )
-      if state < 0:
-        continue
       if wp.static(not INITIAL):
         if old_state != state:
           state_changed_out[worldid, islandid] = True
@@ -1499,7 +1496,6 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
       d.efc.D,
       d.efc.frictionloss,
       g.efc_group,
-      d.nacon,
       ctx.done,
       ctx.row_jaref,
       rows_lanes,
@@ -1819,8 +1815,7 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
     inputs=[
       m.ntree,
       m.M_mulm_rowadr,
-      m.M_mulm_col,
-      m.M_mulm_madr,
+      m.M_mulm_entry,
       d.M,
       g.group_nv,
       ctx.group_count,
@@ -1854,7 +1849,16 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
   wp.launch_tiled(
     # incremental as the world solver's: a noise-sized step rebuilds the group (_ALPHA_NOISE_EPS)
     _linesearch_iterative_kernel(
-      m.opt.ls_iterations, m.opt.cone, False, True, m.opt.cone != types.ConeType.ELLIPTIC, int(m.opt.warn_overflow), False, True
+      m.opt.ls_iterations,
+      m.opt.cone,
+      False,
+      True,
+      m.opt.cone != types.ConeType.ELLIPTIC,
+      int(m.opt.warn_overflow),
+      False,
+      False,
+      True,
+      True,
     ),
     dim=problems.nblock,
     inputs=[
@@ -1881,6 +1885,8 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
       d.njmax,
       d.nacon,
       ctx.scale.reshape(flat),
+      ctx.grad_scale.reshape(flat),
+      ctx.newton_decrement.reshape(flat),
       None,
       ctx.row_jaref,
       ctx.search.reshape((d.nworld, nrow)),
@@ -1893,6 +1899,8 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
     ],
     outputs=[
       ctx.qacc,
+      None,
+      None,
       ctx.Ma,
       d.overflow,
       ctx.row_jaref,

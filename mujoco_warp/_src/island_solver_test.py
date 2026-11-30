@@ -524,32 +524,65 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertLessEqual((adr + nrow)[nrow > 0].max(), njmax)
     self.assertTrue(np.isfinite(d.qacc.numpy()).all())
 
-  def test_incomplete_cone(self):
-    """A cone cut by nefc overflow is dropped (no force, satisfied), as by the world solver."""
+  @parameterized.parameters(True, False)
+  def test_limit_both_sides(self, dense):
+    """A limit with both sides within its margin has two rows in its island, as in MuJoCo."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    self.enterContext(mock.patch.object(island, "_DENSE", dense))
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"><flag contact="disable"/></option>
+        <worldbody>
+          <site name="anchor" pos="0 0 1"/>
+          <body>
+            <joint axis="0 1 0"/>
+            <joint name="hinge" axis="1 0 0" range="0 0.1" margin="0.2"/>
+            <geom size=".1"/>
+          </body>
+          <body pos="1 0 0">
+            <joint name="slide" type="slide" axis="0 0 1" range="0 0.1" margin="0.2"/>
+            <geom size=".1"/>
+            <site name="end"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial range="1.4 1.42" margin="0.1"><site site="anchor"/><site site="end"/></spatial>
+        </tendon>
+        <keyframe><key qvel="0.1 0.3 -0.2"/></keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.island_solve": True},
+    )
+    self.assertTrue(island.island_rows(m))
+    mjw.forward(m, d)
+    self.assertEqual(d.nefc.numpy()[0], 6)
+    nisland = d.nisland.numpy()[0]
+    self.assertEqual(d.island_nefc.numpy()[0, :nisland].sum(), 6)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
+
+  def test_straddling_contact(self):
+    """A contact straddling njmax is rejected whole (no rows, no force), as by the world solver."""
     mjm, mjd, m, d = _fixture(cone=ConeType.ELLIPTIC)
-    # njmax ends inside a contact's cone (rows drop in class order, so the same in both solvers)
+    # njmax ends inside a contact's cone
     nefc = int(d.nefc.numpy()[0])
     efc_type, efc_id = d.efc.type.numpy()[0, :nefc], d.efc.id.numpy()[0, :nefc]
     rows = np.nonzero(efc_type == mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC)[0]
     conid = efc_id[rows[len(rows) // 2]]
     njmax = int(np.nonzero((efc_type == mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC) & (efc_id == conid))[0][0]) + 2
-    force = []
     for island_solve in (False, True):
       m.opt.island_solve = island_solve
       d = mjw.put_data(mjm, mujoco.MjData(mjm), nconmax=d.naconmax, njmax=njmax)
       d.qpos.assign(mjd.qpos[None])
       d.qvel.assign(mjd.qvel[None])
-      # a stale force and state, which the dropped rows must not keep
+      # a stale force, which the rejected rows must not keep
       d.efc.force.fill_(np.nan)
-      d.efc.state.fill_(int(mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC))
       mjw.step(m, d)
-      t, i, f, st = (a.numpy()[0, :njmax] for a in (d.efc.type, d.efc.id, d.efc.force, d.efc.state))
-      cut = (t == mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC) & (i == i[-1])
-      force.append(f[cut])
-      np.testing.assert_array_equal(st[cut], mujoco.mjtConstraintState.mjCNSTRSTATE_SATISFIED)
-    self.assertEqual(len(force[0]), 2)
-    np.testing.assert_array_equal(force[0], 0.0)
-    np.testing.assert_array_equal(force[1], force[0])
+      t, f = (a.numpy()[0, :njmax] for a in (d.efc.type, d.efc.force))
+      np.testing.assert_array_equal(t[njmax - 2 :], -1)
+      np.testing.assert_array_equal(f[njmax - 2 :], 0.0)
+      self.assertTrue(np.isfinite(d.qacc.numpy()).all())
 
   def test_sleep_islands(self):
     """With sleep, the islands sleep reads are those of the rows the island solver solves."""

@@ -19,7 +19,6 @@ from typing import Any, Tuple
 import warp as wp
 
 from mujoco_warp._src import passive
-from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.types import ConstraintType
@@ -131,7 +130,7 @@ def _reset_dsu(
 
 
 @wp.func
-def _is_repeated_fixed_support_efc(
+def is_repeated_fixed_support_efc(
   # Data in:
   efc_type_in: wp.array2d[int],
   efc_id_in: wp.array2d[int],
@@ -585,7 +584,7 @@ def _island_dsu(
   for efcid in range(chunk_beg + lane, chunk_end, wp.block_dim()):
     efc_type = efc_type_in[worldid, efcid]
     efc_id = efc_id_in[worldid, efcid]
-    repeated = _is_repeated_fixed_support_efc(efc_type_in, efc_id_in, worldid, efcid)
+    repeated = is_repeated_fixed_support_efc(efc_type_in, efc_id_in, worldid, efcid)
     tree0 = int(-1)
     tree1 = int(-1)
     use_generic = int(0)
@@ -2048,6 +2047,9 @@ def island_layout(
   efc_nnz: wp.array[int],
 ) -> GroupBuffers:
   """Islands, their row layout, DOF maps and groups, after the constraints discovered them."""
+  # smooth imports this module
+  from mujoco_warp._src import smooth
+
   buf = group_buffers(m, d)
   wp.launch_tiled(
     _island_world(m.ntree),

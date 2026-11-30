@@ -149,11 +149,10 @@ def create_solver_context(
     alpha=wp.empty((nworld,), dtype=float),
     grad_scale=wp.empty((nworld,), dtype=float),
     improvement=wp.empty((nworld,), dtype=float),
-    ls_exhausted=wp.zeros((nworld,), dtype=bool),
+    ls_exhausted=wp.empty((nworld,), dtype=bool),
     search_unchanged=wp.empty((nworld,), dtype=bool),
     prev_grad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
     prev_Mgrad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
-    beta=wp.empty((nworld,), dtype=float) if alloc_mgrad else wp.empty((0,), dtype=float),
     h=h,
     hfactor=hfactor,
     quad_changed_ids=wp.empty((nworld, njmax), dtype=int) if alloc_incremental else wp.empty((nworld, 0), dtype=int),
@@ -345,6 +344,11 @@ def _eval_pt_direct_shifted_3alphas(
     wp.vec3(hi_alpha * (grad0 + 0.5 * hi_ah) + offset, grad0 + hi_ah, hessian),
     wp.vec3(mid_alpha * (grad0 + 0.5 * mid_ah) + offset, grad0 + mid_ah, hessian),
   )
+
+
+@wp.func
+def _vec4(pt: wp.vec3, w: float) -> wp.vec4:
+  return wp.vec4(pt[0], pt[1], pt[2], w)
 
 
 @wp.func
@@ -690,10 +694,10 @@ def _compute_efc_eval_pt_pyramidal(
   efc_frictionloss: wp.array[float],
   ctx_Jaref: float,
   ctx_jv: float,
-) -> wp.vec3:
+) -> wp.vec4:
   """Compute shifted cost, gradient, and hessian for pyramidal cones.
 
-  Returns (cost(alpha) - cost(0), grad(alpha), hessian(alpha)) summed across the row.
+  Returns (cost(alpha) - cost(0), grad(alpha), hessian(alpha), cost(0)) summed across the row.
   """
   # Limit/other constraint
   if efcid >= ne + nf:
@@ -704,17 +708,20 @@ def _compute_efc_eval_pt_pyramidal(
     # constraint was inactive at alpha=0 (i.e. cost(0) = 0) so we get quad(alpha) - 0.
     offset = quad0 - cost0
     if x < 0.0:
-      return _eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, offset)
-    return wp.vec3(-cost0, 0.0, 0.0)
+      return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, offset), cost0)
+    return wp.vec4(-cost0, 0.0, 0.0, cost0)
 
   # Friction constraint - needs quad for frictionloss computation
   if efcid >= ne:
     f = efc_frictionloss[efcid]
     rf = math.safe_div(f, efc_D)
-    return _eval_frictionloss_shifted(ctx_Jaref, ctx_jv, f, rf, efc_D, alpha)
+    return _vec4(
+      _eval_frictionloss_shifted(ctx_Jaref, ctx_jv, f, rf, efc_D, alpha),
+      _eval_frictionloss_alpha_zero(ctx_Jaref, ctx_jv, f, rf, efc_D)[0],
+    )
 
   # Equality constraint
-  return _eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, 0.0)
+  return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, 0.0), _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D))
 
 
 @wp.func
@@ -742,19 +749,19 @@ def _compute_efc_eval_pt_elliptic(
   efc_address0: int,
   quad1: wp.vec3,
   quad2: wp.vec3,
-) -> wp.vec3:
+) -> wp.vec4:
   """Compute shifted cost, gradient, and hessian for elliptic cones.
 
-  Returns (cost(alpha) - cost(0), grad(alpha), hessian(alpha)) summed across the row.
+  Returns (cost(alpha) - cost(0), grad(alpha), hessian(alpha), cost(0)) summed across the row.
   """
   # Contact/limit/other constraints
   if efcid >= ne + nf:
     if efc_type == types.ConstraintType.CONTACT_ELLIPTIC:
       if efcid != efc_address0:  # Not primary row
-        return wp.vec3(0.0)
+        return wp.vec4(0.0)
       mu = contact_friction[0] * impratio_invsqrt
       cost0, T0, r0, state0 = _eval_elliptic_reference(mu, ctx_quad, quad1, quad2)
-      return _eval_elliptic_shifted(mu, ctx_quad, quad1, quad2, alpha, cost0, T0, r0, state0)
+      return _vec4(_eval_elliptic_shifted(mu, ctx_quad, quad1, quad2, alpha, cost0, T0, r0, state0), cost0)
 
     # Limit/other constraint — direct eval (no quad read)
     x = ctx_Jaref + alpha * ctx_jv
@@ -764,19 +771,22 @@ def _compute_efc_eval_pt_elliptic(
     # See _compute_efc_eval_pt_pyramidal for the offset rationale.
     offset = quad0 - cost0
     if x < 0.0:
-      return _eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, offset)
-    return wp.vec3(-cost0, 0.0, 0.0)
+      return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, offset), cost0)
+    return wp.vec4(-cost0, 0.0, 0.0, cost0)
 
   # Friction constraint - load D and frictionloss only here
   if efcid >= ne:
     efc_D = efc_D_in[efcid]
     f = efc_frictionloss[efcid]
     rf = math.safe_div(f, efc_D)
-    return _eval_frictionloss_shifted(ctx_Jaref, ctx_jv, f, rf, efc_D, alpha)
+    return _vec4(
+      _eval_frictionloss_shifted(ctx_Jaref, ctx_jv, f, rf, efc_D, alpha),
+      _eval_frictionloss_alpha_zero(ctx_Jaref, ctx_jv, f, rf, efc_D)[0],
+    )
 
   # Equality constraint — direct eval (no quad read)
   efc_D = efc_D_in[efcid]
-  return _eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, 0.0)
+  return _vec4(_eval_pt_direct_shifted(ctx_Jaref, ctx_jv, efc_D, alpha, 0.0), _eval_pt_direct_cost_alpha_zero(ctx_Jaref, efc_D))
 
 
 @wp.func
@@ -1027,6 +1037,18 @@ def _compute_efc_eval_pt_3alphas_elliptic(
 # =============================================================================
 
 
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+  return __fdiv_rn(x, y);
+#else
+  return x / y;
+#endif
+"""
+)
+def _div_rn(x: float, y: float) -> float: ...
+
+
 @wp.func
 def _is_equality(constraint_type: int) -> bool:
   """A row's class by its type, where rows are not in class order (island order)."""
@@ -1109,6 +1131,8 @@ def _linesearch_iterative_kernel(
   incremental: bool,
   warn_overflow: int,
   is_discrete: bool,
+  update_efc: bool,
+  newton: bool,
   island: bool = False,
 ):
   """Factory for iterative linesearch kernel.
@@ -1120,10 +1144,12 @@ def _linesearch_iterative_kernel(
     is_sparse: Use sparse matrix representation for constraint Jacobian.
     incremental: Use incremental linesearch updates.
     warn_overflow: Overflow warning bitmask.
+    is_discrete: Discrete integrator (per-contact regularized cone scale).
+    update_efc: Set pyramidal efc force and state with the Jaref update.
+    newton: Newton search direction (slope, curvature and first trial step at alpha = 0 are known).
     island: Problems are the island solver's groups (problem id world * ntree + group, listed in
       ctx_problem_list): a group's rows, classified by type (merged groups are not in class order),
       and its DOFs, a range of a world's island-ordered rows.
-    is_discrete: Discrete integrator (per-contact regularized cone scale).
   """
   LS_ITERATIONS = ls_iterations
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -1131,6 +1157,8 @@ def _linesearch_iterative_kernel(
   INCREMENTAL = incremental
   IS_SPARSE = is_sparse
   IS_DISCRETE = is_discrete
+  UPDATE_EFC = update_efc
+  NEWTON = newton
   ISLAND = island
 
   # Select specialized helper functions based on cone type
@@ -1171,6 +1199,8 @@ def _linesearch_iterative_kernel(
     nacon_in: wp.array[int],
     # In:
     ctx_inertia_scale_in: wp.array[float],
+    ctx_grad_scale_in: wp.array[float],
+    ctx_newton_decrement_in: wp.array[float],
     ctx_search_unchanged_in: wp.array[bool],
     ctx_Jaref_in: wp.array2d[float],
     ctx_search_in: wp.array2d[float],
@@ -1182,6 +1212,8 @@ def _linesearch_iterative_kernel(
     problems: IslandProblems,
     # Data out:
     qacc_out: wp.array2d[float],
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
     efc_Ma_out: wp.array2d[float],
     overflow_out: wp.array[int],
     # Out:
@@ -1207,9 +1239,9 @@ def _linesearch_iterative_kernel(
       if ctx_done_in[worldid]:
         continue
 
-      ne = ne_in[worldid]
-      nf = nf_in[worldid]
       nefc = wp.min(njmax_in, nefc_in[worldid])
+      ne = wp.min(nefc, ne_in[worldid])
+      nf = nf_in[worldid]
       rw = worldid
       ro = int(0)
       # dw: the world of the problem's DOFs [dofadr, dofend) and options
@@ -1235,17 +1267,12 @@ def _linesearch_iterative_kernel(
           recompute_jv = not ctx_search_unchanged_in[worldid]
         if recompute_jv:
           for efcid in range(ro + tid, nefc, wp.block_dim()):
-            jv = float(0.0)
             if wp.static(IS_SPARSE):
-              rownnz = efc_J_rownnz_in[rw, efcid]
-              rowadr = efc_J_rowadr_in[rw, efcid]
-              for k in range(rownnz):
-                sparseid = rowadr + k
-                colind = efc_J_colind_in[rw, 0, sparseid]
-                jv += efc_J_in[rw, 0, sparseid] * ctx_search_in[worldid, colind]
+              jv = _sparse_row_dot(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, rw, efcid, ctx_search_in)
             else:
+              jv = float(0.0)
               for i in range(nv):
-                jv += efc_J_in[rw, efcid, i] * ctx_search_in[worldid, i]
+                jv += efc_J_in[rw, efcid, i] * ctx_search_in[rw, i]
             ctx_jv_out[rw, efcid] = jv
 
         _syncthreads()  # ensure all jv values are written before reading
@@ -1291,28 +1318,27 @@ def _linesearch_iterative_kernel(
                 det = float(0.0)
                 for j in range(1, dim):
                   efcidj = contact_efc_address_in[conid, j]
-                  if efcidj >= 0:
-                    jvj = ctx_jv_in[rw, efcidj]
-                    jarefj = ctx_Jaref_in[rw, efcidj]
-                    dj = efc_D_in[rw, efcidj]
-                    DJj = dj * jarefj
+                  jvj = ctx_jv_in[rw, efcidj]
+                  jarefj = ctx_Jaref_in[rw, efcidj]
+                  dj = efc_D_in[rw, efcidj]
+                  DJj = dj * jarefj
 
-                    quad += wp.vec3(0.5 * jarefj * DJj, jvj * DJj, 0.5 * jvj * dj * jvj)
+                  quad += wp.vec3(0.5 * jarefj * DJj, jvj * DJj, 0.5 * jvj * dj * jvj)
 
-                    # rescale to make primal cone circular
-                    frictionj = friction[j - 1]
-                    uj = jarefj * frictionj
-                    vj = jvj * frictionj
+                  # rescale to make primal cone circular
+                  frictionj = friction[j - 1]
+                  uj = jarefj * frictionj
+                  vj = jvj * frictionj
 
-                    for k in range(j - 1):
-                      djk = uj * v_tan[k] - u_tan[k] * vj
-                      det += djk * djk
-                    u_tan[j - 1] = uj
-                    v_tan[j - 1] = vj
+                  for k in range(j - 1):
+                    djk = uj * v_tan[k] - u_tan[k] * vj
+                    det += djk * djk
+                  u_tan[j - 1] = uj
+                  v_tan[j - 1] = vj
 
-                    uu += uj * uj
-                    uv += uj * vj
-                    vv += vj * vj
+                  uu += uj * uj
+                  uv += uj * vj
+                  vv += vj * vj
 
                 v_norm = float(0.0)
                 u_par = float(0.0)
@@ -1362,8 +1388,18 @@ def _linesearch_iterative_kernel(
           0.5 * jv * jvD,
         )
 
-      # p0 via parallel reduction over non-equality constraints
+      # Newton: H @ search = -grad for the Hessian of the current constraint states, so at
+      # alpha = 0 the slope is -newton_decrement / grad_scale, the curvature is
+      # newton_decrement / grad_scale^2 and the first trial is grad_scale. Only the row cost
+      # for the noise bound is still summed, in the pass that evaluates the trial.
+      grad_scale = float(0.0)
+      if wp.static(NEWTON):
+        grad_scale = ctx_grad_scale_in[worldid]
+      lo_alpha_in = grad_scale
+
+      # p0 (Newton: lo_in and the row cost at alpha = 0) via reduction over non-equality constraints
       local_p0 = wp.vec3(0.0)
+      local_lo_in = wp.vec4(0.0)
       for efcid in range(ne + tid, nefc, wp.block_dim()):
         rne = ne
         rnf = nf
@@ -1396,105 +1432,7 @@ def _linesearch_iterative_kernel(
               if efcid == efc_addr0:
                 mu_scale = _elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
 
-          local_p0 += _compute_efc_eval_pt_alpha_zero(
-            efcid,
-            rne,
-            rnf,
-            mu_scale,
-            efc_type,
-            efc_D_in[rw],
-            efc_frictionloss_in[rw],
-            ctx_Jaref_in[rw, efcid],
-            ctx_jv_in[rw, efcid],
-            ctx_quad,
-            contact_friction,
-            efc_addr0,
-            quad1,
-            quad2,
-          )
-        else:
-          # direct evaluation for pyramidal cones (no intermediate quad)
-          local_p0 += _compute_efc_eval_pt_alpha_zero(
-            efcid,
-            rne,
-            rnf,
-            efc_D_in[rw, efcid],
-            efc_frictionloss_in[rw],
-            ctx_Jaref_in[rw, efcid],
-            ctx_jv_in[rw, efcid],
-          )
-
-      # Pack independent sums to share reduction synchronization.
-      initial = types.vec5(local_gauss[0], local_gauss[1], local_p0[0], local_p0[1], local_p0[2])
-      initial_sum = wp.tile_reduce(wp.add, wp.tile(initial, preserve_type=True))[0]
-      ctx_quad_gauss = wp.vec3(0.0, initial_sum[0], initial_sum[1])
-      rows = wp.vec3(initial_sum[2], initial_sum[3], initial_sum[4])
-
-      # add quad_gauss contribution to p0
-      p0 = wp.vec3(ctx_quad_gauss[0], ctx_quad_gauss[1], 2.0 * ctx_quad_gauss[2]) + rows
-      p0_delta = wp.vec3(0.0, p0[1], p0[2])
-
-      # The bracketing search reads derivative sums whose rounding noise is ~eps
-      # times their gross magnitude, so roots below eps * |q1| / p0[2] (and never
-      # below 8 ulps of the unit ray anchor) are noise, not descent: an accepted
-      # step under this floor means the stale ray is exhausted and the fast path
-      # must rebuild the world. Per quadratic row |q1| = sqrt(2 * cost * hessian),
-      # so Cauchy-Schwarz bounds the row total by sums already reduced for p0; the
-      # smooth term is added exactly. Friction linear rows fall outside the bound,
-      # which only lowers the floor toward the fixed 8-ulp base.
-      q1_abs = wp.sqrt(2.0 * wp.max(rows[0], 0.0) * wp.max(rows[2], 0.0)) + wp.abs(ctx_quad_gauss[1])
-
-      # set acceptance tolerance to avoid exceeding gtol in f32
-      gtol_accept = wp.max(gtol, _ALPHA_NOISE_EPS * q1_abs)
-
-      noise_floor = float(0.0)
-      if wp.static(INCREMENTAL):
-        noise_floor = _ALPHA_NOISE_EPS * wp.max(1.0, math.safe_div(q1_abs, p0[2]))
-
-      alpha = float(0.0)
-      improvement = float(0.0)
-
-      # a slope at alpha = 0 below rounding noise means the start is already the line minimum
-      ls_converged = wp.abs(p0[1]) < _ALPHA_NOISE_EPS * q1_abs
-
-      # lo_in at lo_alpha_in = -p0[1] / p0[2]
-      lo_alpha_in = -math.safe_div(p0[1], p0[2])
-      lo_in = wp.vec3(0.0)
-
-      if not ls_converged:
-        local_lo_in = wp.vec3(0.0)
-        for efcid in range(ne + tid, nefc, wp.block_dim()):
-          rne = ne
-          rnf = nf
-          if wp.static(ISLAND):
-            bounds = _row_bounds(efcid, efc_type_in[rw, efcid])
-            if bounds[0] < 0:
-              continue
-            rne = bounds[0]
-            rnf = bounds[1]
-          if wp.static(IS_ELLIPTIC):
-            efc_type = efc_type_in[rw, efcid]
-            efc_id = 0
-            contact_friction = types.vec5(0.0)
-            efc_addr0 = int(0)
-            mu_scale = impratio_invsqrt
-            ctx_quad = wp.vec3(0.0)
-            quad1 = wp.vec3(0.0)
-            quad2 = wp.vec3(0.0)
-
-            if efc_type == types.ConstraintType.CONTACT_ELLIPTIC:
-              efc_id = efc_id_in[rw, efcid]
-              contact_friction = contact_friction_in[efc_id]
-              efc_addr0 = contact_efc_address_in[efc_id, 0]
-              efc_addr1 = contact_efc_address_in[efc_id, 1]
-              efc_addr2 = contact_efc_address_in[efc_id, 2]
-              ctx_quad = ctx_quad_in[rw, efcid]
-              quad1 = ctx_quad_in[rw, efc_addr1]
-              quad2 = ctx_quad_in[rw, efc_addr2]
-              if wp.static(IS_DISCRETE):
-                if efcid == efc_addr0:
-                  mu_scale = _elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
-
+          if wp.static(NEWTON):
             local_lo_in += _compute_efc_eval_pt(
               efcid,
               lo_alpha_in,
@@ -1513,7 +1451,25 @@ def _linesearch_iterative_kernel(
               quad2,
             )
           else:
-            # direct evaluation for pyramidal cones (no intermediate quad)
+            local_p0 += _compute_efc_eval_pt_alpha_zero(
+              efcid,
+              rne,
+              rnf,
+              mu_scale,
+              efc_type,
+              efc_D_in[rw],
+              efc_frictionloss_in[rw],
+              ctx_Jaref_in[rw, efcid],
+              ctx_jv_in[rw, efcid],
+              ctx_quad,
+              contact_friction,
+              efc_addr0,
+              quad1,
+              quad2,
+            )
+        else:
+          # direct evaluation for pyramidal cones (no intermediate quad)
+          if wp.static(NEWTON):
             local_lo_in += _compute_efc_eval_pt(
               efcid,
               lo_alpha_in,
@@ -1524,11 +1480,145 @@ def _linesearch_iterative_kernel(
               ctx_Jaref_in[rw, efcid],
               ctx_jv_in[rw, efcid],
             )
+          else:
+            local_p0 += _compute_efc_eval_pt_alpha_zero(
+              efcid,
+              rne,
+              rnf,
+              efc_D_in[rw, efcid],
+              efc_frictionloss_in[rw],
+              ctx_Jaref_in[rw, efcid],
+              ctx_jv_in[rw, efcid],
+            )
 
-        lo_in_tile = wp.tile(local_lo_in, preserve_type=True)
-        lo_in_sum = wp.tile_reduce(wp.add, lo_in_tile)
-        lo_in = _eval_pt(ctx_quad_gauss, lo_alpha_in) + lo_in_sum[0]
+      # Pack independent sums to share reduction synchronization.
+      lo_in_rows = wp.vec3(0.0)
+      if wp.static(NEWTON):
+        initial6 = types.vec6(local_gauss[0], local_gauss[1], local_lo_in[0], local_lo_in[1], local_lo_in[2], local_lo_in[3])
+        initial6_sum = wp.tile_reduce(wp.add, wp.tile(initial6, preserve_type=True))[0]
+        ctx_quad_gauss = wp.vec3(0.0, initial6_sum[0], initial6_sum[1])
+        lo_in_rows = wp.vec3(initial6_sum[2], initial6_sum[3], initial6_sum[4])
 
+        newton_decrement = ctx_newton_decrement_in[worldid]
+        if wp.static(ISLAND):
+          # the decrement at the factorization: the gradient is grad_scale times its own since
+          newton_decrement *= grad_scale * grad_scale
+        p0 = wp.vec3(
+          0.0, -math.safe_div(newton_decrement, grad_scale), math.safe_div(newton_decrement, grad_scale * grad_scale)
+        )
+        rows_cost = initial6_sum[5]
+        rows_hessian = p0[2] - 2.0 * ctx_quad_gauss[2]
+      else:
+        initial = types.vec5(local_gauss[0], local_gauss[1], local_p0[0], local_p0[1], local_p0[2])
+        initial_sum = wp.tile_reduce(wp.add, wp.tile(initial, preserve_type=True))[0]
+        ctx_quad_gauss = wp.vec3(0.0, initial_sum[0], initial_sum[1])
+        rows = wp.vec3(initial_sum[2], initial_sum[3], initial_sum[4])
+
+        # add quad_gauss contribution to p0
+        p0 = wp.vec3(ctx_quad_gauss[0], ctx_quad_gauss[1], 2.0 * ctx_quad_gauss[2]) + rows
+        rows_cost = rows[0]
+        rows_hessian = rows[2]
+      p0_delta = wp.vec3(0.0, p0[1], p0[2])
+
+      # The bracketing search reads derivative sums whose rounding noise is ~eps
+      # times their gross magnitude, so roots below eps * |q1| / p0[2] (and never
+      # below 8 ulps of the unit ray anchor) are noise, not descent: an accepted
+      # step under this floor means the stale ray is exhausted and the fast path
+      # must rebuild the world. Per quadratic row |q1| = sqrt(2 * cost * hessian),
+      # so Cauchy-Schwarz bounds the row total by sums already reduced for p0; the
+      # smooth term is added exactly. Friction linear rows fall outside the bound,
+      # which only lowers the floor toward the fixed 8-ulp base. On the Newton path
+      # the row hessian is p0[2] less the smooth term, as exact as the solve.
+      q1_abs = wp.sqrt(2.0 * wp.max(rows_cost, 0.0) * wp.max(rows_hessian, 0.0)) + wp.abs(ctx_quad_gauss[1])
+
+      # set acceptance tolerance to avoid exceeding gtol in f32
+      gtol_accept = wp.max(gtol, _ALPHA_NOISE_EPS * q1_abs)
+
+      noise_floor = float(0.0)
+      if wp.static(INCREMENTAL):
+        noise_floor = _ALPHA_NOISE_EPS * wp.max(1.0, math.safe_div(q1_abs, p0[2]))
+
+      alpha = float(0.0)
+      improvement = float(0.0)
+
+      # a slope at alpha = 0 below rounding noise means the start is already the line minimum
+      ls_converged = wp.abs(p0[1]) < _ALPHA_NOISE_EPS * q1_abs
+
+      if wp.static(NEWTON):
+        lo_in = _eval_pt(ctx_quad_gauss, lo_alpha_in) + lo_in_rows
+      else:
+        # lo_in at lo_alpha_in = -p0[1] / p0[2]
+        lo_alpha_in = -math.safe_div(p0[1], p0[2])
+        lo_in = wp.vec3(0.0)
+
+        if not ls_converged:
+          for efcid in range(ne + tid, nefc, wp.block_dim()):
+            rne = ne
+            rnf = nf
+            if wp.static(ISLAND):
+              bounds = _row_bounds(efcid, efc_type_in[rw, efcid])
+              if bounds[0] < 0:
+                continue
+              rne = bounds[0]
+              rnf = bounds[1]
+            if wp.static(IS_ELLIPTIC):
+              efc_type = efc_type_in[rw, efcid]
+              efc_id = 0
+              contact_friction = types.vec5(0.0)
+              efc_addr0 = int(0)
+              mu_scale = impratio_invsqrt
+              ctx_quad = wp.vec3(0.0)
+              quad1 = wp.vec3(0.0)
+              quad2 = wp.vec3(0.0)
+
+              if efc_type == types.ConstraintType.CONTACT_ELLIPTIC:
+                efc_id = efc_id_in[rw, efcid]
+                contact_friction = contact_friction_in[efc_id]
+                efc_addr0 = contact_efc_address_in[efc_id, 0]
+                efc_addr1 = contact_efc_address_in[efc_id, 1]
+                efc_addr2 = contact_efc_address_in[efc_id, 2]
+                ctx_quad = ctx_quad_in[rw, efcid]
+                quad1 = ctx_quad_in[rw, efc_addr1]
+                quad2 = ctx_quad_in[rw, efc_addr2]
+                if wp.static(IS_DISCRETE):
+                  if efcid == efc_addr0:
+                    mu_scale = _elliptic_mu_scale(efc_D_in[rw, efc_addr0], efc_D_in[rw, efc_addr1])
+
+              local_lo_in += _compute_efc_eval_pt(
+                efcid,
+                lo_alpha_in,
+                rne,
+                rnf,
+                mu_scale,
+                efc_type,
+                efc_D_in[rw],
+                efc_frictionloss_in[rw],
+                ctx_Jaref_in[rw, efcid],
+                ctx_jv_in[rw, efcid],
+                ctx_quad,
+                contact_friction,
+                efc_addr0,
+                quad1,
+                quad2,
+              )
+            else:
+              # direct evaluation for pyramidal cones (no intermediate quad)
+              local_lo_in += _compute_efc_eval_pt(
+                efcid,
+                lo_alpha_in,
+                rne,
+                rnf,
+                efc_D_in[rw, efcid],
+                efc_frictionloss_in[rw],
+                ctx_Jaref_in[rw, efcid],
+                ctx_jv_in[rw, efcid],
+              )
+
+          lo_in_tile = wp.tile(wp.vec3(local_lo_in[0], local_lo_in[1], local_lo_in[2]), preserve_type=True)
+          lo_in_sum = wp.tile_reduce(wp.add, lo_in_tile)
+          lo_in = _eval_pt(ctx_quad_gauss, lo_alpha_in) + lo_in_sum[0]
+
+      if not ls_converged:
         # accept Newton step if derivative is small and cost improved
         if wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0:
           ls_converged = True
@@ -1725,6 +1815,28 @@ def _linesearch_iterative_kernel(
       for efcid in range(ro + tid, nefc, wp.block_dim()):
         ctx_Jaref_out[rw, efcid] += alpha * ctx_jv_in[rw, efcid]
 
+        if wp.static(UPDATE_EFC):
+          jaref = ctx_Jaref_out[rw, efcid]
+          efc_D = efc_D_in[rw, efcid]
+          force = -efc_D * jaref
+          state = int(types.ConstraintState.QUADRATIC.value)
+          if efcid >= ne + nf:
+            if jaref >= 0.0:
+              force = 0.0
+              state = int(types.ConstraintState.SATISFIED.value)
+          elif efcid >= ne:
+            # IEEE division as in _eval_constraint, outside this fast-math module
+            frictionloss = efc_frictionloss_in[rw, efcid]
+            rf = _div_rn(frictionloss, wp.where(efc_D != 0.0, efc_D, types.MJ_MINVAL))
+            if jaref <= -rf:
+              force = frictionloss
+              state = int(types.ConstraintState.LINEARNEG.value)
+            elif jaref >= rf:
+              force = -frictionloss
+              state = int(types.ConstraintState.LINEARPOS.value)
+          efc_force_out[rw, efcid] = force
+          efc_state_out[rw, efcid] = state
+
       if tid == 0:
         ctx_improvement_out[worldid] = improvement
         ctx_alpha_out[worldid] = alpha
@@ -1762,6 +1874,9 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
     ctx: SolverContext.
     fuse_jv: Whether jv is computed in-kernel (True) or pre-computed (False).
   """
+  is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
+  # zeroing the sleeping dofs of the discrete search breaks H @ search = -grad
+  newton = m.opt.solver == types.SolverType.NEWTON and not (is_discrete and (m.opt.enableflags & types.EnableBit.SLEEP))
   wp.launch_tiled(
     _linesearch_iterative_kernel(
       m.opt.ls_iterations,
@@ -1770,7 +1885,9 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
       m.is_sparse,
       _use_incremental(m),
       int(m.opt.warn_overflow),
-      m.opt.integrator == types.IntegratorType.DISCRETE,
+      is_discrete,
+      _linesearch_update_efc(m, d),
+      newton,
     ),
     dim=d.nworld,
     inputs=[
@@ -1796,6 +1913,8 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
       d.njmax,
       d.nacon,
       ctx.inertia_scale,
+      ctx.grad_scale,
+      ctx.newton_decrement,
       ctx.search_unchanged,
       ctx.Jaref,
       ctx.search,
@@ -1808,6 +1927,8 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
     ],
     outputs=[
       d.qacc,
+      d.efc.force,
+      d.efc.state,
       d.efc.Ma,
       d.overflow,
       ctx.Jaref,
@@ -2098,12 +2219,10 @@ def _solve_init_search_cg_tiled(
 
 @cache_kernel
 def _constraint_row(cone_rows: bool = False, is_discrete: bool = False):
-  """A constraint row's force and state at Jaref, the state returned (-1: the row is dropped).
+  """A constraint row's force and state at Jaref, the state returned.
 
-  The rows of an elliptic contact truncated by an overflow are dropped with zero force and the
-  satisfied state, else they keep a stale force and state. cone_rows: a cone-state row's virtual
-  row for the dense Hessian (_cone_virtual_row). The caller classifies the row: by index in class
-  order, by type in island order.
+  cone_rows: a cone-state row's virtual row for the dense Hessian (_cone_virtual_row). The caller
+  classifies the row: by index in class order, by type in island order.
   """
   CONE_ROWS = cone_rows
   IS_DISCRETE = is_discrete
@@ -2120,7 +2239,6 @@ def _constraint_row(cone_rows: bool = False, is_discrete: bool = False):
     efc_id_in: wp.array2d[int],
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
-    nacon_in: wp.array[int],
     # In:
     worldid: int,
     efcid: int,
@@ -2150,45 +2268,27 @@ def _constraint_row(cone_rows: bool = False, is_discrete: bool = False):
       u = types.vec6()
 
     if is_elliptic:
-      dropped = bool(False)
       conid = efc_id_in[worldid, efcid]
-      if conid >= wp.min(nacon_in[0], contact_dim_in.shape[0]):
-        dropped = True
+      efcid0 = contact_efc_address_in[conid, 0]
+      dim = contact_dim_in[conid]
+      friction = contact_friction_in[conid]
+      jaref0 = Jaref_in[worldid, efcid0]
+      D0 = efc_D_in[worldid, efcid0]
+      mu_scale = float(0.0)
+      if wp.static(IS_DISCRETE):
+        mu_scale = _elliptic_mu_scale(D0, efc_D_in[worldid, contact_efc_address_in[conid, 1]])
       else:
-        efcid0 = contact_efc_address_in[conid, 0]
-        if efcid0 < 0:
-          dropped = True
-      if not dropped:
-        dim = contact_dim_in[conid]
-        friction = contact_friction_in[conid]
-        jaref0 = Jaref_in[worldid, efcid0]
-        D0 = efc_D_in[worldid, efcid0]
-        mu_scale = float(0.0)
-        if wp.static(IS_DISCRETE):
-          efcid1 = contact_efc_address_in[conid, 1]
-          if efcid1 < 0:
-            dropped = True
-          else:
-            mu_scale = _elliptic_mu_scale(D0, efc_D_in[worldid, efcid1])
-        else:
-          mu_scale = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
-        mu = friction[0] * mu_scale
-        for j in range(1, dim):
-          efcidj = contact_efc_address_in[conid, j]
-          if efcidj < 0:
-            dropped = True
-            break
-          frictionj = friction[j - 1]
-          uj = Jaref_in[worldid, efcidj] * frictionj
-          if wp.static(CONE_ROWS):
-            u[j] = uj
-          TT += uj * uj
-          if efcid == efcidj:
-            ufrictionj = uj * frictionj
-      if dropped:
-        efc_force_out[worldid, efcid] = 0.0
-        efc_state_out[worldid, efcid] = types.ConstraintState.SATISFIED.value
-        return -1
+        mu_scale = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+      mu = friction[0] * mu_scale
+      for j in range(1, dim):
+        efcidj = contact_efc_address_in[conid, j]
+        frictionj = friction[j - 1]
+        uj = Jaref_in[worldid, efcidj] * frictionj
+        if wp.static(CONE_ROWS):
+          u[j] = uj
+        TT += uj * uj
+        if efcid == efcidj:
+          ufrictionj = uj * frictionj
 
     res = _eval_constraint(
       is_equality,
@@ -2253,7 +2353,6 @@ def _update_constraint_efc(
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     efc_stride: int,
     ctx_Jaref_in: wp.array2d[float],
@@ -2297,7 +2396,6 @@ def _update_constraint_efc(
         efc_id_in,
         efc_D_in,
         efc_frictionloss_in,
-        nacon_in,
         worldid,
         efcid,
         is_equality,
@@ -2309,8 +2407,6 @@ def _update_constraint_efc(
         ctx_cone_weight_out,
         ctx_cone_base_out,
       )
-      if new_state < 0:
-        continue
 
       if wp.static(TRACK_CHANGES):
         if (old_state == types.ConstraintState.QUADRATIC.value) != (new_state == types.ConstraintState.QUADRATIC.value):
@@ -2327,32 +2423,169 @@ def _update_constraint_efc(
   return kernel
 
 
-@wp.kernel
-def _zero_qfrc_constraint_sparse(
-  # In:
-  state_changed_count_in: wp.array[int],
-  ctx_done_in: wp.array[bool],
-  # Data out:
-  qfrc_constraint_out: wp.array2d[float],
-):
-  # Only zero worlds the rebuild will repopulate; done worlds keep their value.
-  worldid, dofid = wp.tid()
+@cache_kernel
+def _init_qfrc_constraint_sparse(dof_friction: bool):
+  DOF_FRICTION = dof_friction
 
-  if ctx_done_in[worldid]:
-    return
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Data in:
+    nf_in: wp.array[int],
+    efc_force_in: wp.array2d[float],
+    dof_frictionadr_in: wp.array2d[int],
+    # In:
+    state_changed_count_in: wp.array[int],
+    ctx_done_in: wp.array[bool],
+    # Data out:
+    qfrc_constraint_out: wp.array2d[float],
+  ):
+    # Only reset worlds the rebuild will repopulate; done worlds keep their value.
+    worldid, dofid = wp.tid()
 
-  if state_changed_count_in[worldid] == 0:
-    return
+    if ctx_done_in[worldid]:
+      return
 
-  qfrc_constraint_out[worldid, dofid] = 0.0
+    if state_changed_count_in[worldid] == 0:
+      return
+
+    qfrc = float(0.0)
+    # a DOF friction row (J = e_dof) has no JTDAJ block: its force lands on the diagonal here
+    if wp.static(DOF_FRICTION):
+      if nf_in[worldid] > 0:
+        efcid = dof_frictionadr_in[worldid, dofid]
+        if efcid >= 0:
+          qfrc = efc_force_in[worldid, efcid]
+    qfrc_constraint_out[worldid, dofid] = qfrc
+
+  return kernel
+
+
+def _scatter_qfrc_blocks():
+  """J' force over JTDAJ blocks: one thread per block column sums its rows into one atomic."""
+
+  @wp.func
+  def scatter(
+    # Data in:
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nrow_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_force_in: wp.array2d[float],
+    njmax_in: int,
+    # In:
+    worldid: int,
+    tid: int,
+    # Data out:
+    qfrc_constraint_out: wp.array2d[float],
+  ):
+    nblock = wp.min(efc_jtdaj_nblock_in[worldid], njmax_in)
+    for pass_start in range(0, nblock, wp.block_dim()):
+      blockid = pass_start + tid
+      head = int(0)
+      nrow = int(0)
+      adr = int(0)
+      ncol = int(0)
+      if blockid < nblock:
+        head = efc_jtdaj_adr_in[worldid, blockid]
+        nrow = efc_jtdaj_nrow_in[worldid, blockid]
+        adr = efc_J_rowadr_in[worldid, head]
+        for row in range(nrow):
+          if efc_force_in[worldid, head + row] != 0.0:
+            ncol = efc_J_rownnz_in[worldid, head]
+            break
+
+      col_end = wp.tile_scan_inclusive(wp.tile(ncol))
+      blocks = wp.tile(wp.vec3i(head, nrow, adr), preserve_type=True)
+
+      # columns are handed out in order, so a thread's owning block only moves forward
+      ncol_pass = col_end[wp.block_dim() - 1]
+      owner = int(0)
+      for entry in range(tid, ncol_pass, wp.block_dim()):
+        while col_end[owner] <= entry:
+          owner += 1
+        col_start = int(0)
+        if owner > 0:
+          col_start = col_end[owner - 1]
+        col = entry - col_start
+        width = col_end[owner] - col_start
+
+        block = blocks[owner]
+        block_head = block[0]
+        block_nrow = block[1]
+        # a block's rows are stored back to back
+        sparseid = block[2] + col
+        colind = efc_J_colind_in[worldid, 0, sparseid]
+
+        qfrc = float(0.0)
+        for row in range(block_nrow):
+          qfrc += efc_J_in[worldid, 0, sparseid + row * width] * efc_force_in[worldid, block_head + row]
+        # the calling kernel's module options decide determinism
+        wp.atomic_add(qfrc_constraint_out[worldid], colind, qfrc)  # kernel_analyzer: ignore[atomic]
+
+  return scatter
 
 
 @cache_kernel
-def _update_constraint_init_qfrc_constraint_sparse(nv: int, deterministic: bool = False):
+def _update_constraint_init_qfrc_constraint_blocks(block_dim: int, max_records: int = 0, deterministic: bool = False):
+  module_options = {"enable_backward": False, "block_dim": block_dim}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+  scatter = _scatter_qfrc_blocks()
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Data in:
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nrow_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_force_in: wp.array2d[float],
+    njmax_in: int,
+    # In:
+    state_changed_count_in: wp.array[int],
+    ctx_done_in: wp.array[bool],
+    # Data out:
+    qfrc_constraint_out: wp.array2d[float],
+  ):
+    worldid, tid = wp.tid()
+
+    if ctx_done_in[worldid]:
+      return
+
+    if state_changed_count_in[worldid] == 0:
+      return
+
+    scatter(
+      efc_jtdaj_adr_in,
+      efc_jtdaj_nrow_in,
+      efc_jtdaj_nblock_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      efc_force_in,
+      njmax_in,
+      worldid,
+      tid,
+      qfrc_constraint_out,
+    )
+
+  return kernel
+
+
+@cache_kernel
+def _update_constraint_init_qfrc_constraint_sparse(max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = nv
+    module_options["deterministic_max_records"] = max_records
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -2396,6 +2629,8 @@ def _update_constraint_init_qfrc_constraint_sparse(nv: int, deterministic: bool 
 
 @cache_kernel
 def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
+  scatter = _scatter_qfrc_blocks()
+
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Data in:
@@ -2403,6 +2638,9 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
     nf_in: wp.array[int],
     nefc_in: wp.array[int],
     qfrc_smooth_in: wp.array2d[float],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nrow_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
     efc_J_rownnz_in: wp.array2d[int],
     efc_J_rowadr_in: wp.array2d[int],
     efc_J_colind_in: wp.array3d[int],
@@ -2410,6 +2648,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     efc_Ma_in: wp.array2d[float],
+    dof_frictionadr_in: wp.array2d[int],
     njmax_in: int,
     # In:
     ctx_Jaref_in: wp.array2d[float],
@@ -2483,22 +2722,30 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
         ctx_grad_scale_out[worldid] = new_sigma
       return
 
+    # a DOF friction row (J = e_dof) has no JTDAJ block: its force lands on the diagonal here
     for dofid in range(tid, wp.static(nv), wp.block_dim()):
-      qfrc_constraint_out[worldid, dofid] = 0.0
-    # All DOFs must be zero before any warp accumulates J^T f.
+      qfrc = float(0.0)
+      if nf > 0:
+        efcid = dof_frictionadr_in[worldid, dofid]
+        if efcid >= 0:
+          qfrc = efc_force_out[worldid, efcid]
+      qfrc_constraint_out[worldid, dofid] = qfrc
+    # All DOFs must be initialized before any warp accumulates J^T f.
     _syncthreads()
-    for efcid in range(tid, nefc, wp.block_dim()):
-      force = efc_force_out[worldid, efcid]
-      if force == 0.0:
-        continue
-      rownnz = efc_J_rownnz_in[worldid, efcid]
-      rowadr = efc_J_rowadr_in[worldid, efcid]
-      for i in range(rownnz):
-        sparseid = rowadr + i
-        colind = efc_J_colind_in[worldid, 0, sparseid]
-        wp.atomic_add(
-          qfrc_constraint_out[worldid], colind, efc_J_in[worldid, 0, sparseid] * force
-        )  # kernel_analyzer: ignore[atomic]
+    scatter(
+      efc_jtdaj_adr_in,
+      efc_jtdaj_nrow_in,
+      efc_jtdaj_nblock_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      efc_force_out,
+      njmax_in,
+      worldid,
+      tid,
+      qfrc_constraint_out,
+    )
     _syncthreads()
 
     local_grad_dot = float(0.0)
@@ -2533,21 +2780,26 @@ def _qfrc_constraint_from_grad(
 
 
 @cache_kernel
-def _update_constraint_init_qfrc_constraint_dense(stable_fast: bool):
+def _update_constraint_init_qfrc_constraint_dense(stable_fast: bool, write_grad: bool = False):
   STABLE_FAST = stable_fast
+  WRITE_GRAD = write_grad
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Data in:
     nefc_in: wp.array[int],
+    qfrc_smooth_in: wp.array2d[float],
     efc_J_in: wp.array3d[float],
     efc_force_in: wp.array2d[float],
+    efc_Ma_in: wp.array2d[float],
     njmax_in: int,
     # In:
     state_changed_count_in: wp.array[int],
     ctx_done_in: wp.array[bool],
     # Data out:
     qfrc_constraint_out: wp.array2d[float],
+    # Out:
+    ctx_grad_out: wp.array2d[float],
   ):
     worldid, dofid = wp.tid()
 
@@ -2566,6 +2818,9 @@ def _update_constraint_init_qfrc_constraint_dense(stable_fast: bool):
       sum_qfrc += efc_J * force
 
     qfrc_constraint_out[worldid, dofid] = sum_qfrc
+
+    if wp.static(WRITE_GRAD):
+      ctx_grad_out[worldid, dofid] = efc_Ma_in[worldid, dofid] - qfrc_smooth_in[worldid, dofid] - sum_qfrc
 
   return kernel
 
@@ -2716,7 +2971,6 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
       d.efc.D,
       d.efc.frictionloss,
       d.njmax,
-      d.nacon,
       efc_stride,
       ctx.Jaref,
       ctx.ls_exhausted,
@@ -2735,45 +2989,97 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
   )
 
 
-def _update_qfrc_constraint(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, stable_fast: bool = False):
-  """Update qfrc_constraint from the constraint forces."""
+def _update_qfrc_constraint_rows(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, changed: wp.array):
+  det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+  # a deterministic launch gives each thread one row, which adds one record per non-zero
+  max_records = min(m.nv, m.max_efc_J_rownnz) if det_atomics else 0
+  kernel = _update_constraint_init_qfrc_constraint_sparse(max_records, det_atomics)
+  efc_stride = d.njmax if det_atomics else efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel)
+  wp.launch(
+    kernel,
+    dim=(d.nworld, efc_stride),
+    inputs=[
+      d.nefc,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.force,
+      d.njmax,
+      efc_stride,
+      changed,
+      ctx.done,
+    ],
+    outputs=[d.qfrc_constraint],
+  )
+
+
+def _update_qfrc_constraint_blocks(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, changed: wp.array):
+  device = d.qacc.device
+  det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+  # one thread block per world, sized for a single resident wave: more waves only add scan barriers
+  block_dim = 1
+  if device.is_cuda:
+    # occupancy follows the registers, which do not depend on the block size
+    probe = _update_constraint_init_qfrc_constraint_blocks(32, 1 if det_atomics else 0, det_atomics)
+    block_size, _ = wp.get_suggested_block_size(probe, device)
+    block_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, device, probe, num_waves=1)))
+  # a pass gives each thread at most one block's worth of columns
+  max_records = ceil(d.njmax / block_dim) * m.max_efc_J_rownnz if det_atomics else 0
+  wp.launch(
+    _update_constraint_init_qfrc_constraint_blocks(block_dim, max_records, det_atomics),
+    dim=(d.nworld, block_dim),
+    inputs=[
+      d.efc.jtdaj_adr,
+      d.efc.jtdaj_nrow,
+      d.efc.jtdaj_nblock,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.force,
+      d.njmax,
+      changed,
+      ctx.done,
+    ],
+    outputs=[d.qfrc_constraint],
+    block_dim=block_dim,
+  )
+
+
+def _update_qfrc_constraint(
+  m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, stable_fast: bool = False, write_grad: bool = False
+):
+  """Update qfrc_constraint from the constraint forces, and ctx.grad if write_grad."""
   # qfrc_constraint = efc_J.T @ efc_force. Fast-path worlds with no state flips
   # skip the rebuild; the public value is recovered after the solve.
   changed = ctx.state_changed_count if stable_fast else d.nefc
   if m.is_sparse:
+    # Newton builds JTDAJ blocks for its Hessian; they cover every row but DOF friction
+    blocks = m.opt.solver == types.SolverType.NEWTON
     wp.launch(
-      _zero_qfrc_constraint_sparse,
+      _init_qfrc_constraint_sparse(blocks),
       dim=(d.nworld, m.nv),
-      inputs=[changed, ctx.done],
+      inputs=[d.nf, d.efc.force, d.dof_frictionadr, changed, ctx.done],
       outputs=[d.qfrc_constraint],
     )
-    det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-    kernel = _update_constraint_init_qfrc_constraint_sparse(m.nv if det_atomics else 0, det_atomics)
-    # a deterministic launch gives each thread one row, within the nv records per thread
-    efc_stride = d.njmax if det_atomics else efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel)
-    wp.launch(
-      kernel,
-      dim=(d.nworld, efc_stride),
-      inputs=[
-        d.nefc,
-        d.efc.J_rownnz,
-        d.efc.J_rowadr,
-        d.efc.J_colind,
-        d.efc.J,
-        d.efc.force,
-        d.njmax,
-        efc_stride,
-        changed,
-        ctx.done,
-      ],
-      outputs=[d.qfrc_constraint],
-    )
+    if blocks:
+      _update_qfrc_constraint_blocks(m, d, ctx, changed)
+    else:
+      _update_qfrc_constraint_rows(m, d, ctx, changed)
+    if write_grad:
+      wp.launch(
+        _update_gradient_grad_cg,
+        dim=(d.nworld, m.nv),
+        inputs=[d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, ctx.done],
+        outputs=[ctx.grad],
+      )
   else:
     wp.launch(
-      _update_constraint_init_qfrc_constraint_dense(stable_fast),
+      _update_constraint_init_qfrc_constraint_dense(stable_fast, write_grad),
       dim=(d.nworld, m.nv),
-      inputs=[d.nefc, d.efc.J, d.efc.force, d.njmax, changed, ctx.done],
-      outputs=[d.qfrc_constraint],
+      inputs=[d.nefc, d.qfrc_smooth, d.efc.J, d.efc.force, d.efc.Ma, d.njmax, changed, ctx.done],
+      outputs=[d.qfrc_constraint, ctx.grad if write_grad else None],
     )
 
   if _hold_sleeping(m, d):
@@ -2869,6 +3175,25 @@ def _update_gradient_grad(stable_fast: bool, deterministic: bool = False):
     wp.atomic_add(ctx_grad_dot_out, worldid, grad * grad)
 
   return kernel
+
+
+@wp.kernel
+def _update_gradient_grad_cg(
+  # Data in:
+  qfrc_smooth_in: wp.array2d[float],
+  qfrc_constraint_in: wp.array2d[float],
+  efc_Ma_in: wp.array2d[float],
+  # In:
+  ctx_done_in: wp.array[bool],
+  # Out:
+  ctx_grad_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+
+  if ctx_done_in[worldid]:
+    return
+
+  ctx_grad_out[worldid, dofid] = efc_Ma_in[worldid, dofid] - qfrc_smooth_in[worldid, dofid] - qfrc_constraint_in[worldid, dofid]
 
 
 @wp.kernel(module="unique")
@@ -3315,11 +3640,10 @@ def _rewrite_cone_rows(
     if enable:
       base = ctx_cone_base_in[worldid, efcid]
       coef = ctx_cone_coef_in[worldid, efcid]
-      # zero past condim; bound rows of contacts truncated by njmax
+      # zero past condim
       for dim in range(6):
-        row = base + dim
-        if (coef[dim] != 0.0) and (row >= 0) and (row < nefc_world):
-          value += coef[dim] * efc_J_in[worldid, row, dofid]
+        if coef[dim] != 0.0:
+          value += coef[dim] * efc_J_in[worldid, base + dim, dofid]
     wp.tile_scatter_masked(J_kj, erow, dofid, value, enable)
 
 
@@ -3645,8 +3969,7 @@ def _mark_h_tile_pattern_efc(nwords: int, skip_unchanged: bool = False, skip_nof
       conid = efc_id_in[worldid, efcid]
       if efcid != contact_efc_address_in[conid, 0]:
         return
-      # a contact that overflows njmax keeps only its leading rows
-      nrow = wp.min(contact_dim_in[conid], efc_J_rownnz_in.shape[1] - efcid)
+      nrow = contact_dim_in[conid]
 
     rownnz = efc_J_rownnz_in[worldid, efcid]
     rowadr = efc_J_rowadr_in[worldid, efcid]
@@ -4272,13 +4595,10 @@ def _JTDACJ_sparse(
       ctx_Jaref_in: wp.array2d[float],
       worldid: int,
       efcid0: int,
-      block_rows: int,
     ) -> types.vec16:
       D0 = efc_D_in[worldid, efcid0]
       mu_scale = float(0.0)
       if wp.static(IS_DISCRETE):
-        if block_rows < 2:
-          return types.vec16()
         mu_scale = _elliptic_mu_scale(D0, efc_D_in[worldid, efcid0 + 1])
       else:
         mu_scale = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
@@ -4293,13 +4613,12 @@ def _JTDACJ_sparse(
       terms[6] = mu
       tt = float(0.0)
       for dim in range(1, wp.static(condim)):
-        if dim < block_rows:
-          efcid = efcid0 + dim
-          scale = fri[dim - 1]
-          u = ctx_Jaref_in[worldid, efcid] * scale
-          terms[dim] = u
-          terms[6 + dim] = scale
-          tt += u * u
+        efcid = efcid0 + dim
+        scale = fri[dim - 1]
+        u = ctx_Jaref_in[worldid, efcid] * scale
+        terms[dim] = u
+        terms[6 + dim] = scale
+        tt += u * u
 
       t = wp.max(wp.sqrt(tt), types.MJ_MINVAL)
       inv_t = math.safe_div(1.0, t)
@@ -4375,18 +4694,17 @@ def _JTDACJ_sparse(
     worldid: int,
     efcid0: int,
     condim: int,
-    block_rows: int,
   ) -> types.vec16:
     if wp.static(MAX_CONDIM == 3):
-      return curvature_terms3(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0, block_rows)
+      return curvature_terms3(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0)
 
     if condim == 3:
-      return curvature_terms3(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0, block_rows)
+      return curvature_terms3(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0)
     if wp.static(MAX_CONDIM == 4):
-      return curvature_terms4(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0, block_rows)
+      return curvature_terms4(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0)
     if condim == 4:
-      return curvature_terms4(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0, block_rows)
-    return curvature_terms6(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0, block_rows)
+      return curvature_terms4(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0)
+    return curvature_terms6(opt_impratio_invsqrt, efc_D_in, fri, ctx_Jaref_in, worldid, efcid0)
 
   @wp.func
   def hessian_entry(
@@ -4466,7 +4784,6 @@ def _JTDACJ_sparse(
       if wp.static(ELLIPTIC):
         is_cone = efc_state_in[worldid, head_row] == types.ConstraintState.CONE
         condim = int(0)
-        # Clipped cone rows retain the safe head address and a zero scale.
         cone_rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
         if is_cone:
           conid = efc_id_in[worldid, head_row]
@@ -4475,8 +4792,7 @@ def _JTDACJ_sparse(
           else:
             condim = contact_dim_in[conid]
           for dim in range(1, wp.static(MAX_CONDIM)):
-            if dim < block_rows:
-              cone_rowadr[dim] = head_adr + dim * support
+            cone_rowadr[dim] = head_adr + dim * support
           local_terms = types.vec16()
           if lane == 0:
             local_terms = curvature_terms(
@@ -4487,7 +4803,6 @@ def _JTDACJ_sparse(
               worldid,
               head_row,
               condim,
-              block_rows,
             )
           cone_terms = wp.tile_zeros(shape=(16,), dtype=float, storage="shared")
           for term_id in range(1, 16):
@@ -4540,16 +4855,17 @@ def _jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min
   return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
 
 
-def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext):
-  # grad = Ma - qfrc_smooth - qfrc_constraint
+def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bool = True):
+  # grad = Ma - qfrc_smooth - qfrc_constraint (CG iterations set it in _update_qfrc_constraint)
   if m.opt.solver == types.SolverType.CG:
-    wp.launch_tiled(
-      _update_gradient_grad_tiled,
-      dim=d.nworld,
-      inputs=[m.nv, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, ctx.done],
-      outputs=[ctx.grad, ctx.grad_dot],
-      block_dim=m.block_dim.update_gradient_grad,
-    )
+    if grad:
+      wp.launch_tiled(
+        _update_gradient_grad_tiled,
+        dim=d.nworld,
+        inputs=[m.nv, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, ctx.done],
+        outputs=[ctx.grad, ctx.grad_dot],
+        block_dim=m.block_dim.update_gradient_grad,
+      )
   else:
     wp.launch(
       _update_gradient_zero_grad_dot(False),
@@ -4609,7 +4925,9 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext):
       jtdaj_kernel = _JTDACJ_sparse(m.opt.cone, max_condim, block_dim, 0, 0, is_discrete)
       groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
       if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
-        entries_per_lane = ceil((m.nv * (m.nv + 1) // 2) / threads_per_group)
+        # a group adds the upper triangle over its row support, not over all dofs
+        support = m.max_efc_J_rownnz
+        entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
         max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
         jtdaj_kernel = _JTDACJ_sparse(m.opt.cone, max_condim, block_dim, 0, max_records, is_discrete, True)
       jtdaj_inputs = [
@@ -4752,7 +5070,8 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
     inc_kernel = _update_gradient_h_incremental_sparse()
     slots = _jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
     if det_atomics:
-      entries_per_lane = ceil((m.nv * (m.nv + 1) // 2) / _JTDAJ_THREADS_PER_GROUP)
+      support = m.max_efc_J_rownnz
+      entries_per_lane = ceil((support * (support + 1) // 2) / _JTDAJ_THREADS_PER_GROUP)
       max_records = ceil(ctx.quad_changed_ids.shape[1] / slots) * entries_per_lane
       inc_kernel = _update_gradient_h_incremental_sparse(max_records, True)
     wp.launch(
@@ -4845,52 +5164,8 @@ def _update_gradient_incremental(
     )
 
 
-@wp.kernel(module="unique")
-def _solve_search_update_cg_tiled(
-  # Model:
-  nv: int,
-  # In:
-  ctx_grad_in: wp.array2d[float],
-  ctx_Mgrad_in: wp.array2d[float],
-  ctx_search_in: wp.array2d[float],
-  ctx_beta_in: wp.array[float],
-  ctx_done_in: wp.array[bool],
-  # Out:
-  ctx_search_out: wp.array2d[float],
-  ctx_search_dot_out: wp.array[float],
-  ctx_prev_grad_out: wp.array2d[float],
-  ctx_prev_Mgrad_out: wp.array2d[float],
-):
-  worldid, tid = wp.tid()
-
-  if ctx_done_in[worldid]:
-    return
-
-  local_search_dot = float(0.0)
-  BLOCK_DIM = wp.block_dim()
-  beta = ctx_beta_in[worldid]
-
-  for dofid in range(tid, nv, BLOCK_DIM):
-    mgrad = ctx_Mgrad_in[worldid, dofid]
-    search = -1.0 * mgrad + beta * ctx_search_in[worldid, dofid]
-
-    ctx_search_out[worldid, dofid] = search
-    local_search_dot += search * search
-
-    ctx_prev_grad_out[worldid, dofid] = ctx_grad_in[worldid, dofid]
-    ctx_prev_Mgrad_out[worldid, dofid] = mgrad
-
-  search_dot_tile = wp.tile(local_search_dot, preserve_type=True)
-  search_dot_sum = wp.tile_reduce(wp.add, search_dot_tile)
-
-  if tid == 0:
-    ctx_search_dot_out[worldid] = search_dot_sum[0]
-
-
 @cache_kernel
-def _solve_beta_finalize_tiled(warn_overflow: int):
-  WARN_OVERFLOW = warn_overflow
-
+def _solve_search_update_cg_tiled(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -4905,14 +5180,16 @@ def _solve_beta_finalize_tiled(warn_overflow: int):
     ctx_prev_Mgrad_in: wp.array2d[float],
     ctx_search_in: wp.array2d[float],
     ctx_improvement_in: wp.array[float],
-    ctx_grad_dot_in: wp.array[float],
     ctx_alpha_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Data out:
     solver_niter_out: wp.array[int],
     overflow_out: wp.array[int],
     # Out:
-    ctx_beta_out: wp.array[float],
+    ctx_search_out: wp.array2d[float],
+    ctx_search_dot_out: wp.array[float],
+    ctx_prev_grad_out: wp.array2d[float],
+    ctx_prev_Mgrad_out: wp.array2d[float],
     nsolving_out: wp.array[int],
     ctx_done_out: wp.array[bool],
   ):
@@ -4921,45 +5198,35 @@ def _solve_beta_finalize_tiled(warn_overflow: int):
     if ctx_done_in[worldid]:
       return
 
-    # Hager-Zhang: d' * y, y' * M * y, y' * Mgrad, d' * grad
-    local_sums = wp.vec4(0.0)
+    niter = solver_niter_out[worldid] + 1
     BLOCK_DIM = wp.block_dim()
 
+    # Hager-Zhang: d' * y, y' * M * y, y' * Mgrad, d' * grad, and grad' * grad
+    local_sums = types.vec5(0.0)
     for dofid in range(tid, nv, BLOCK_DIM):
       grad = ctx_grad_in[worldid, dofid]
       Mgrad = ctx_Mgrad_in[worldid, dofid]
       graddif = grad - ctx_prev_grad_in[worldid, dofid]
       mgraddif = Mgrad - ctx_prev_Mgrad_in[worldid, dofid]
       search = ctx_search_in[worldid, dofid]
-      local_sums += wp.vec4(search * graddif, graddif * mgraddif, graddif * Mgrad, search * grad)
+      local_sums += types.vec5(search * graddif, graddif * mgraddif, graddif * Mgrad, search * grad, grad * grad)
 
+    # also syncs the block before niter, done, search and prev_grad are written
     sums = wp.tile_reduce(wp.add, wp.tile(local_sums, preserve_type=True))[0]
 
+    tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
+    scale = ctx_inertia_scale_in[worldid]
+    alpha = ctx_alpha_in[worldid]
+    improvement = scale * ctx_improvement_in[worldid]
+    gradient = scale * wp.sqrt(sums[4])
+    done = (alpha == 0.0) or (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance)
+    stop = done or niter == opt_iterations
+
     if tid == 0:
-      d_dot_y = sums[0]
-      if d_dot_y < types.MJ_MINVAL:
-        # conjugacy lost: restart to steepest descent
-        ctx_beta_out[worldid] = 0.0
-      else:
-        inv_dy = 1.0 / d_dot_y
-        beta_hz = (sums[2] - 2.0 * sums[1] * inv_dy * sums[3]) * inv_dy
-        # diverge from MuJoCo C (eta_k < 0): clamp beta >= 0 (HZ+) to avoid amplifying 1-ulp
-        # parallel-reduction gradient differences (e.g. tree.xml) and an extra d' * d norm reduction
-        ctx_beta_out[worldid] = wp.max(0.0, beta_hz)
-
-      solver_niter_out[worldid] += 1
-      tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
-      scale = ctx_inertia_scale_in[worldid]
-
-      grad_dot = ctx_grad_dot_in[worldid]
-
-      alpha = ctx_alpha_in[worldid]
-      improvement = scale * ctx_improvement_in[worldid]
-      gradient = scale * wp.sqrt(grad_dot)
-      done = (alpha == 0.0) or (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance)
-      if done or solver_niter_out[worldid] == opt_iterations:
-        if not done and solver_niter_out[worldid] == opt_iterations:
-          if wp.static(bool(WARN_OVERFLOW & OverflowType.ITERATIONS)):
+      solver_niter_out[worldid] = niter
+      if stop:
+        if not done:
+          if wp.static(bool(warn_overflow & OverflowType.ITERATIONS)):
             wp.printf(
               "solver iterations limit reached - please increase iterations beyond %u\n"
               "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS (or = 0 for all)\n",
@@ -4968,6 +5235,36 @@ def _solve_beta_finalize_tiled(warn_overflow: int):
           overflow_out[worldid] = overflow_out[worldid] | OverflowType.ITERATIONS
         ctx_done_out[worldid] = True
         wp.atomic_add(nsolving_out, 0, -1)  # kernel_analyzer: ignore[atomic]
+
+    if stop:
+      return
+
+    d_dot_y = sums[0]
+    if d_dot_y < types.MJ_MINVAL:
+      # conjugacy lost: restart to steepest descent
+      beta = 0.0
+    else:
+      inv_dy = 1.0 / d_dot_y
+      beta_hz = (sums[2] - 2.0 * sums[1] * inv_dy * sums[3]) * inv_dy
+      # diverge from MuJoCo C (eta_k < 0): clamp beta >= 0 (HZ+) to avoid amplifying 1-ulp
+      # parallel-reduction gradient differences (e.g. tree.xml) and an extra d' * d norm reduction
+      beta = wp.max(0.0, beta_hz)
+
+    local_search_dot = float(0.0)
+    for dofid in range(tid, nv, BLOCK_DIM):
+      mgrad = ctx_Mgrad_in[worldid, dofid]
+      search = -1.0 * mgrad + beta * ctx_search_in[worldid, dofid]
+
+      ctx_search_out[worldid, dofid] = search
+      local_search_dot += search * search
+
+      ctx_prev_grad_out[worldid, dofid] = ctx_grad_in[worldid, dofid]
+      ctx_prev_Mgrad_out[worldid, dofid] = mgrad
+
+    search_dot_sum = wp.tile_reduce(wp.add, wp.tile(local_search_dot, preserve_type=True))
+
+    if tid == 0:
+      ctx_search_dot_out[worldid] = search_dot_sum[0]
 
   return kernel
 
@@ -5057,6 +5354,15 @@ def _use_incremental(m: types.Model) -> bool:
   return m.opt.solver == types.SolverType.NEWTON and m.opt.cone != types.ConeType.ELLIPTIC
 
 
+def _linesearch_update_efc(m: types.Model, d: types.Data) -> bool:
+  """Whether the CG linesearch sets pyramidal efc force and state with Jaref."""
+  if m.opt.solver != types.SolverType.CG or m.opt.cone != types.ConeType.PYRAMIDAL:
+    return False
+  # with fewer worlds than SMs, long rows run faster over (nworld, njmax) in _update_efc_force
+  device = d.qacc.device
+  return not device.is_cuda or d.nworld >= device.sm_count or d.njmax <= 8 * m.block_dim.linesearch_iterative
+
+
 @wp.kernel(grid_stride=True)
 def _zero_change_counters(
   # Out:
@@ -5101,6 +5407,9 @@ def _solver_iteration(
         d.nf,
         d.nefc,
         d.qfrc_smooth,
+        d.efc.jtdaj_adr,
+        d.efc.jtdaj_nrow,
+        d.efc.jtdaj_nblock,
         d.efc.J_rownnz,
         d.efc.J_rowadr,
         d.efc.J_colind,
@@ -5108,6 +5417,7 @@ def _solver_iteration(
         d.efc.D,
         d.efc.frictionloss,
         d.efc.Ma,
+        d.dof_frictionadr,
         d.njmax,
         ctx.Jaref,
         ctx.ls_exhausted,
@@ -5154,14 +5464,16 @@ def _solver_iteration(
     _update_qfrc_constraint(m, d, ctx, stable_fast=True)
     _update_gradient_incremental(m, d, ctx, stable_fast=True, h_stream=h_stream)
   else:
-    _update_efc_force(m, d, ctx)
-    _update_qfrc_constraint(m, d, ctx)
-    _update_gradient(m, d, ctx)
+    if not _linesearch_update_efc(m, d):
+      _update_efc_force(m, d, ctx)
+    cg = m.opt.solver == types.SolverType.CG
+    _update_qfrc_constraint(m, d, ctx, write_grad=cg)
+    _update_gradient(m, d, ctx, grad=not cg)
 
   # Hager-Zhang conjugate direction update
   if m.opt.solver == types.SolverType.CG:
     wp.launch_tiled(
-      _solve_beta_finalize_tiled(int(m.opt.warn_overflow)),
+      _solve_search_update_cg_tiled(int(m.opt.warn_overflow)),
       dim=d.nworld,
       inputs=[
         m.nv,
@@ -5174,24 +5486,19 @@ def _solver_iteration(
         ctx.prev_Mgrad,
         ctx.search,
         ctx.improvement,
-        ctx.grad_dot,
         ctx.alpha,
         ctx.done,
       ],
       outputs=[
         d.solver_niter,
         d.overflow,
-        ctx.beta,
+        ctx.search,
+        ctx.search_dot,
+        ctx.prev_grad,
+        ctx.prev_Mgrad,
         nsolving,
         ctx.done,
       ],
-      block_dim=m.block_dim.solve_beta_accumulate,
-    )
-    wp.launch_tiled(
-      _solve_search_update_cg_tiled,
-      dim=d.nworld,
-      inputs=[m.nv, ctx.grad, ctx.Mgrad, ctx.search, ctx.beta, ctx.done],
-      outputs=[ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad],
       block_dim=m.block_dim.solve_search_update_cg,
     )
 
@@ -5629,71 +5936,6 @@ def _mul_m(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, r
 
 
 @cache_kernel
-def _noslip_factor_m(sleep: bool):
-  SLEEP = sleep
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Model:
-    nv: int,
-    dof_treeid: wp.array[int],
-    M_rownnz: wp.array[int],
-    M_rowadr: wp.array[int],
-    M_colind: wp.array[int],
-    # Data in:
-    nefc_in: wp.array[int],
-    M_in: wp.array2d[float],
-    tree_awake_in: wp.array2d[int],
-    # Out:
-    noslip_L_out: wp.array3d[float],
-  ):
-    """Dense lower Cholesky factor of the inertia matrix, M = L L'."""
-    worldid = wp.tid()
-
-    if nefc_in[worldid] == 0:
-      return
-
-    # densify lower triangle, M_colind is lower triangular and trees are decoupled in M
-    for i in range(nv):
-      for j in range(i + 1):
-        noslip_L_out[worldid, i, j] = 0.0
-
-      # inactive (sleeping) dofs: identity
-      if wp.static(SLEEP):
-        if tree_awake_in[worldid, dof_treeid[i]] == 0:
-          noslip_L_out[worldid, i, i] = 1.0
-          continue
-
-      rowadr = M_rowadr[i]
-      for k in range(M_rownnz[i]):
-        sparseid = rowadr + k
-        noslip_L_out[worldid, i, M_colind[sparseid]] = M_in[worldid, sparseid]
-
-    # in-place Cholesky, bounded by the first dof of the kinematic tree (M_colind[M_rowadr[j]])
-    for j in range(nv):
-      jstart = M_colind[M_rowadr[j]]
-      diag = noslip_L_out[worldid, j, j]
-      for k in range(jstart, j):
-        diag -= noslip_L_out[worldid, j, k] * noslip_L_out[worldid, j, k]
-      diag = wp.sqrt(wp.max(diag, types.MJ_MINVAL))
-      noslip_L_out[worldid, j, j] = diag
-      diaginv = 1.0 / diag
-
-      # rows i > j in the same tree
-      i = j + 1
-      while i < nv:
-        if M_colind[M_rowadr[i]] > j:
-          break
-        val = noslip_L_out[worldid, i, j]
-        for k in range(jstart, j):
-          val -= noslip_L_out[worldid, i, k] * noslip_L_out[worldid, j, k]
-        noslip_L_out[worldid, i, j] = val * diaginv
-        i += 1
-
-  return kernel
-
-
-@cache_kernel
 def _noslip_minv_jt(is_sparse: bool, sleep: bool):
   IS_SPARSE = is_sparse
   SLEEP = sleep
@@ -5703,17 +5945,21 @@ def _noslip_minv_jt(is_sparse: bool, sleep: bool):
     # Model:
     nv: int,
     dof_treeid: wp.array[int],
+    tree_dofnum: wp.array[int],
+    M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
     M_colind: wp.array[int],
+    qLD_block_total: int,
+    qLD_block_adr: wp.array[int],
     # Data in:
     nefc_in: wp.array[int],
+    qLD_in: wp.array2d[float],
+    qLDiagInv_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
     efc_J_rownnz_in: wp.array2d[int],
     efc_J_rowadr_in: wp.array2d[int],
     efc_J_colind_in: wp.array3d[int],
     efc_J_in: wp.array3d[float],
-    # In:
-    noslip_L_in: wp.array3d[float],
     # Out:
     noslip_Y_out: wp.array3d[float],
   ):
@@ -5743,24 +5989,61 @@ def _noslip_minv_jt(is_sparse: bool, sleep: bool):
             continue
         noslip_Y_out[worldid, efcid, k] = efc_J_in[worldid, efcid, k]
 
-    # forward substitution: L z = J', bounded by the first dof of the kinematic tree
-    for i in range(nv):
-      val = noslip_Y_out[worldid, efcid, i]
-      for k in range(M_colind[M_rowadr[i]], i):
-        val -= noslip_L_in[worldid, i, k] * noslip_Y_out[worldid, efcid, k]
-      noslip_Y_out[worldid, efcid, i] = val / noslip_L_in[worldid, i, i]
-
-    # backward substitution: L' y = z, rows k > i in the same tree
-    for ii in range(nv):
-      i = nv - 1 - ii
-      val = noslip_Y_out[worldid, efcid, i]
-      k = i + 1
-      while k < nv:
-        if M_colind[M_rowadr[k]] > i:
+    # solve per kinematic tree with its block of qLD, skipping trees where the row is zero
+    y = noslip_Y_out[worldid, efcid]
+    L = qLD_in[worldid]
+    start = int(0)
+    while start < nv:
+      end = start + tree_dofnum[dof_treeid[start]]
+      nonzero = bool(False)
+      for i in range(start, end):
+        if y[i] != 0.0:
+          nonzero = True
           break
-        val -= noslip_L_in[worldid, k, i] * noslip_Y_out[worldid, efcid, k]
-        k += 1
-      noslip_Y_out[worldid, efcid, i] = val / noslip_L_in[worldid, i, i]
+      if not nonzero:
+        start = end
+        continue
+
+      factor_adr = qLD_block_adr[start]
+      if factor_adr == types.Q_LD_BLOCK_COMPACT:
+        # diagonal block: M = D
+        for i in range(start, end):
+          y[i] = y[i] * qLDiagInv_in[worldid, i]
+      elif factor_adr == types.Q_LD_BLOCK_SPARSE:
+        # sparse block, as in mj_solveLD: M = L'DL with L in the sparsity of M
+        # backward substitution: L' z = J'
+        for ii in range(start, end):
+          i = start + end - 1 - ii
+          yi = y[i]
+          if yi != 0.0:
+            rowadr = M_rowadr[i]
+            for k in range(M_rownnz[i] - 1):
+              colind = M_colind[rowadr + k]
+              y[colind] = y[colind] - L[qLD_block_total + rowadr + k] * yi
+        # forward substitution: L y = D^-1 z
+        for i in range(start, end):
+          rowadr = M_rowadr[i]
+          val = y[i] * qLDiagInv_in[worldid, i]
+          for k in range(M_rownnz[i] - 1):
+            val -= L[qLD_block_total + rowadr + k] * y[M_colind[rowadr + k]]
+          y[i] = val
+      else:
+        # dense block: M = L L' with L' row major at factor_adr
+        size = end - start
+        # forward substitution: L z = J'
+        for i in range(size):
+          val = y[start + i]
+          for k in range(i):
+            val -= L[factor_adr + k * size + i] * y[start + k]
+          y[start + i] = val / L[factor_adr + i * size + i]
+        # backward substitution: L' y = z
+        for ii in range(size):
+          i = size - 1 - ii
+          val = y[start + i]
+          for k in range(i + 1, size):
+            val -= L[factor_adr + i * size + k] * y[start + k]
+          y[start + i] = val / L[factor_adr + i * size + i]
+      start = end
 
   return kernel
 
@@ -6266,7 +6549,7 @@ def _noslip_delassus(is_sparse: bool):
     elif efc_type == int(types.ConstraintType.CONTACT_PYRAMIDAL):
       A[0] = _noslip_dot(nv, IS_SPARSE, efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, worldid, efcid, Y[efcid])
       conid = efc_id_in[worldid, efcid]
-      if (efcid - contact_efc_address_in[conid, 0]) % 2 == 0 and efcid + 1 < nefc:
+      if (efcid - contact_efc_address_in[conid, 0]) % 2 == 0:
         Y1 = Y[efcid + 1]
         A[1] = _noslip_dot(nv, IS_SPARSE, efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, worldid, efcid, Y1)
     elif efc_type == int(types.ConstraintType.CONTACT_ELLIPTIC):
@@ -6275,8 +6558,8 @@ def _noslip_delassus(is_sparse: bool):
       n = contact_dim_in[conid] - 1
       k = efcid - adr - 1
 
-      # skip the normal row and contacts that do not fit
-      if k < 0 or adr + n >= nefc:
+      # skip the normal row
+      if k < 0:
         return
 
       for l in range(k, n):
@@ -6638,7 +6921,6 @@ def noslip(m: types.Model, d: types.Data):
   if d.njmax == 0 or m.nv == 0:
     return
 
-  noslip_L = wp.empty((d.nworld, m.nv, m.nv), dtype=float)
   noslip_Y = wp.empty((d.nworld, d.njmax, m.nv), dtype=float)
   noslip_A = wp.empty((d.nworld, d.njmax), dtype=types.vec5)
   inertia_scale = wp.empty((d.nworld,), dtype=float)
@@ -6647,26 +6929,25 @@ def noslip(m: types.Model, d: types.Data):
 
   launch_inertia_scale(m, d.M, inertia_scale, d.tree_awake if sleep else None)
   wp.launch(
-    _noslip_factor_m(sleep),
-    dim=d.nworld,
-    inputs=[m.nv, m.dof_treeid, m.M_rownnz, m.M_rowadr, m.M_colind, d.nefc, d.M, d.tree_awake],
-    outputs=[noslip_L],
-  )
-  wp.launch(
     _noslip_minv_jt(m.is_sparse, sleep),
     dim=(d.nworld, d.njmax),
     inputs=[
       m.nv,
       m.dof_treeid,
+      m.tree_dofnum,
+      m.M_rownnz,
       m.M_rowadr,
       m.M_colind,
+      m.qLD_block_total,
+      m.qLD_block_adr,
       d.nefc,
+      d.qLD,
+      d.qLDiagInv,
       d.tree_awake,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
       d.efc.J_colind,
       d.efc.J,
-      noslip_L,
     ],
     outputs=[noslip_Y],
   )
