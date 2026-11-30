@@ -5431,7 +5431,7 @@ def _spatial_tendon_wrapadr(
     wrapcount += ten_wrapnum_in[worldid, i]
 
 
-@wp.kernel
+@wp.kernel(module="unique", enable_backward=False)
 def _spatial_tendon_wrap(
   # Model:
   tendon_type: wp.array[int],
@@ -5621,6 +5621,7 @@ def tendon(m: Model, d: Data):
       d.cdof,
     ],
     outputs=[d.ten_J, d.ten_length, wrap_geom_xpos],
+    block_dim=m.block_dim.spatial_geom_tendon,
   )
 
   if spatial_site or spatial_geom:
@@ -5648,4 +5649,5 @@ def tendon(m: Model, d: Data):
         wrap_geom_xpos,
       ],
       outputs=[d.wrap_obj, d.wrap_xpos],
+      block_dim=m.block_dim.spatial_tendon_wrap,
     )

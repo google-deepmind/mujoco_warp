@@ -71,7 +71,10 @@ class BlockDim:
     nxn_broadphase: NXN broadphase block dimension (collision_driver)
     convex_ccd: convex CCD kernel block dimension (collision_convex)
     flex_fps: flex contact FPS block dimension (collision_flex)
+    flex_broadphase_bounds: flex bounding box block dimension (collision_flex)
+    flex_bvh_query: flex BVH query block dimension (collision_flex)
     island_dsu: island discovery DSU block dimension (island)
+    flex_elasticity: flex elasticity block dimension (passive)
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
     energy_vel_kinetic: energy velocity kinetic block dimension (sensor)
@@ -81,6 +84,8 @@ class BlockDim:
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     solve_LD_sparse_fused: solve LD sparse fused block dimension (smooth)
+    spatial_geom_tendon: spatial tendon geom wrapping block dimension (smooth)
+    spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
     update_gradient_JTDAJ_sparse: update gradient JTDAJ sparse block dimension (solver)
@@ -106,8 +111,12 @@ class BlockDim:
   convex_ccd: int = 64
   # collision_flex
   flex_fps: int = 256
+  flex_broadphase_bounds: int = 64
+  flex_bvh_query: int = 64
   # island
   island_dsu: int = 32
+  # passive
+  flex_elasticity: int = 32
   # ray
   ray: int = 64
   # sensor
@@ -120,6 +129,8 @@ class BlockDim:
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
   solve_LD_sparse_fused: int = 128
+  spatial_geom_tendon: int = 32
+  spatial_tendon_wrap: int = 32
   # solver
   update_gradient_cholesky: int = 32
   update_gradient_cholesky_blocked: int = 32

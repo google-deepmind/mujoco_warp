@@ -269,7 +269,7 @@ def _triangle_sat_separated(
   return False
 
 
-@wp.kernel
+@wp.kernel(module="unique", enable_backward=False, grid_stride=False)
 def _flex_broadphase_bounds(
   # Model:
   flex_margin: wp.array[float],
@@ -3633,6 +3633,7 @@ def flex_broadphase_aabb(m: Model, d: Data):
       d.flex_aabb_min,
       d.flex_aabb_max,
     ],
+    block_dim=m.block_dim.flex_broadphase_bounds,
   )
 
 
@@ -4329,6 +4330,7 @@ def _flex_bvh_collision(
       ctx.collision_pair,
       ctx.collision_worldid,
     ],
+    block_dim=m.block_dim.flex_bvh_query,
   )
 
   _run_flex_narrowphase(
