@@ -323,40 +323,40 @@ wheels = [
 
 [[package]]
 name = "mujoco-core"
-version = "4.0.2.dev1030078465"
+version = "4.0.2.dev1032532110"
 source = { registry = "https://py.mujoco.org/" }
 dependencies = [
     { name = "numpy" },
 ]
 wheels = [
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp311-cp311-macosx_11_0_universal2.whl", hash = "sha256:d3c20f6c14731b183f59fd003c15faa8630b670078f7557a217e802718f48cb0" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2f44a3718bd4b453e55f0a3e9befa85e38a5b79f310dcf647b038a8a5148b303" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2a1085ff63082857176c9f01f083dff90b66d72ed48b7a18559e073e12f65035" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp311-cp311-win_amd64.whl", hash = "sha256:7c8afed05c0da90468a9d8167514b8c178ec360cd1881c1fad415be683d2eaab" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp312-cp312-macosx_11_0_universal2.whl", hash = "sha256:9e788194b34125dfc6b4003bce090cddb3881f758833b3916acaf696f5607fba" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f4e0f91d1fbdc45a01f6d5fa7c5bc964ca0f83bc1a5c496cb018d021e7e99b39" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a0604ae5e33c82c1dbb02598f6831920cd817bbb94e882813379f993dcd8f57c" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp312-cp312-win_amd64.whl", hash = "sha256:866ac8983cd5e0a09b5850e8a5e23faabe601aa1e3cd1b2aa26ec5d94ba9c42e" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp313-cp313-macosx_11_0_universal2.whl", hash = "sha256:38399f6a0f86a8826dba2ae2600b08e7a5d13855addfda37d9e26035593cc620" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3da6cce2edf8a75eadc23935e2926f865557addaea5a61dc82e5733989e96cc9" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7cbbc1e6212d5d9f7107951bb666b8986fe1b5e1d00cc0cc1c782ce2e44fd83a" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp313-cp313-win_amd64.whl", hash = "sha256:c8570bc76ac235e0af6ff802c28ba9fd785ae1fdab1341aa40fa20a81b820303" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp314-cp314-macosx_11_0_universal2.whl", hash = "sha256:519999717d4bf6ad554788c6c29e1c13cc9bfae11539ed15fa4bd8cf07d3fe9a" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:7016abd12e3b35858c468655b73434548405fc0120723fe338f32f74b01abb28" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:39542a125bf0fa8f62a0cfc6c23d5f67266dc3e2aa44054467f2c2738cbf17cd" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp314-cp314-win_amd64.whl", hash = "sha256:1e7d58af42ed2bb75684e3e9667f5ec56982130a65a47b2447216db06bfb3c8e" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp314-cp314t-macosx_11_0_universal2.whl", hash = "sha256:5ecf58d5e1bc72e695474d0ef4514cacef16ffa110019c4ea14a46c5c2e08f2c" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:32124a16a481e423013db21c2bb275ca3a2c8c10cfbe09e6035107fff0bc8382" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7d6e56786956ff3ea5977f762e54d333fe90141d6c725d7a8b4b2061cb8c9da0" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp314-cp314t-win_amd64.whl", hash = "sha256:e727d2efe3f4135c5db1de0c71597293f59d22bcd0ed4f5839eeb8b854bbe256" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp315-cp315-macosx_11_0_universal2.whl", hash = "sha256:01e55a9b264837c575074eea19b63d5dfd60869cffac51b7931eb4d55c83f9d6" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp315-cp315-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5f351e06428a0281d9e8d5ae8a96d989490964094866cd55a7bbf13bafee83b6" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e401c8eb2c8eeae51edb180dc7bf8466da2c42c32c1d8154f25d9cb546e32e9d" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp315-cp315-win_amd64.whl", hash = "sha256:c95222ab32673f11ae75b63992a4feee4c532a36283d0234a278c16495744a4c" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp315-cp315t-macosx_11_0_universal2.whl", hash = "sha256:6817784941af3a1daaf2ffe0161d439962a4d2d8940679304bb533d67268e4bf" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp315-cp315t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4890d112e6a180d81d13a71ff80a9d2f25c023effb7a792bf6b59f62ae792348" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp315-cp315t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ca47759573ee8c227e97f81e0f29231c254eadff8fdef40e75063bee31e9e286" },
-    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1030078465-cp315-cp315t-win_amd64.whl", hash = "sha256:3e0374d53471503db82f45eb3c18ef24e9d7cb1d45c153bc8dd6d57a727a1563" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp311-cp311-macosx_11_0_universal2.whl", hash = "sha256:b3329b02458bcf5da81f863ca07664a1ef0bbba6793f342da983c63f082aab8b" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1e90b239369a42f4d66778a41a8f38e15e406c3891d697e5af36dfa08e3007d4" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:24a93774138dbe6d43eb5bd07cff009ff62dbc92a168637357e1062fae530998" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp311-cp311-win_amd64.whl", hash = "sha256:3500c460ead60555e792b6517a34a7479471200e186f740b038dd27b73986635" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp312-cp312-macosx_11_0_universal2.whl", hash = "sha256:24a4dd88435d74fb9081239c7a01786cf91c813980748fcafe80ac70b51dfbb4" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:471aaa320b9a24e825d26262b26cb46e0377da6789da61e995c3d0931589139e" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:418fafdfac30bdaee6a66a33cee816a39ea780779a604b660b50e8fa032e6f96" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp312-cp312-win_amd64.whl", hash = "sha256:9a3dfdca3b7eb8f4670653f0e7cc9133a616db01e50eded9cf1b61080920b2ae" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp313-cp313-macosx_11_0_universal2.whl", hash = "sha256:54491a66b817d6924012362929f970dd1bbcc6aca7f90f8b315baf3dbf8c540f" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:48926149c9272db7170d27f4630af648c65e376f9d59fcd3a9007aa5aa765dc7" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ea2ff496be940664a142066ecf5772bdc26eca724277b9b833c2897a68534e40" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp313-cp313-win_amd64.whl", hash = "sha256:b1bde3d105ed11cb0b05a151c64c5f4c08a80c55096aaa89168729ad1cdb92e1" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp314-cp314-macosx_11_0_universal2.whl", hash = "sha256:24db4d61905449f683f4705aa84748a864e36a859d1be34fd49bfe23d840eb89" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:da1f51bd4ff80f9e71378ab1fe237b19861dc60d82f988980a91298d378f16bb" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7ea32aeac6def599553aa1e0aa2a44e59464c1e380521be0af656f974236e053" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp314-cp314-win_amd64.whl", hash = "sha256:276635db1011a03911837b4fc07a2e1ffbf982ca9caf440efe55855021c3474e" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp314-cp314t-macosx_11_0_universal2.whl", hash = "sha256:bd85a11650bdc92d94da99314f000fcc7327693d5003d9ab0a56c84e8cc43c84" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:fafa5642c1cdfe5769a5139d2487285ab3d1d3d1c046357f17446de39a884172" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0c37497f3b39d9961fb23d363e2ae80e979dad0553b41ac6948c1fba521552a6" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp314-cp314t-win_amd64.whl", hash = "sha256:6f7e26b9b9d2ee4968bfc8ffa360af8ec7f16167c7139846942a93c4264f6de9" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp315-cp315-macosx_11_0_universal2.whl", hash = "sha256:e30ddf9bb8a507cd5aee27727e4c4136aa8b4e80157e68c36ae3acbc11ec3513" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp315-cp315-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1524653c558cad0c2022dfc9f657c09262febe2732ac05134bcf3e4bdca13f21" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1fb691e9b23bfd45fb5f299c9bc07b7401c3f365012665c5cff75cb851e531e6" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp315-cp315-win_amd64.whl", hash = "sha256:3b682f4342f958fa405971eddcc23dcc708df19b57a8a3f8ae92b52a4b348ea8" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp315-cp315t-macosx_11_0_universal2.whl", hash = "sha256:33d973c929e9a043b2004e8fca4fedded7a13837398849c483097802b503adff" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp315-cp315t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:142f22c80c171373b9fc79591180ed96bad42ca01635a9b247f3faaa69fae2c5" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp315-cp315t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0dffe1bf2668a423cff3eb73768990ca5035d4e04a9ec906b764358b16c04763" },
+    { url = "https://py.mujoco.org/mujoco-core/mujoco_core-4.0.2.dev1032532110-cp315-cp315t-win_amd64.whl", hash = "sha256:1d158e19a8843fe2901aa7d5efafa1056bb2ff9c5584483391a1ced1d4c2a28a" },
 ]
 
 [package.optional-dependencies]
@@ -367,7 +367,7 @@ rendering = [
 
 [[package]]
 name = "mujoco-studio"
-version = "4.0.2.dev1030078465"
+version = "4.0.2.dev1032532110"
 source = { registry = "https://py.mujoco.org/" }
 dependencies = [
     { name = "mujoco-core" },
@@ -376,42 +376,42 @@ dependencies = [
     { name = "websockets" },
 ]
 wheels = [
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp311-cp311-macosx_11_0_universal2.whl", hash = "sha256:107b7ecb5e9bca62392475c3d8fb2041957d2ad1b8503e50900850c29dd628bc" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d5fa01f3908cf8b095b7aa3b753daf779aa874fb0788e4712bb73d420eda8d95" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1ed9d8a3d7ed607d9f3e96c7550180caf4c57b2e47c78b658fb68926d94f581e" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp311-cp311-win_amd64.whl", hash = "sha256:b3420c62377cc32a01e3fdd13f962628349c8ccc65e5df1661c89a6015372f4e" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp312-cp312-macosx_11_0_universal2.whl", hash = "sha256:4388cdf6944c9c392fec9de7253e19371733299ea9fd36f14e1a181b8c799375" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:42a311273ff3eaff12ab6d7f43de1dc4027dd41fb5fde2998ab8d1344e2c5270" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2b7cb0951afea3381205602d1c336e2641b66cd02f610fc6289db8760dbbef1d" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp312-cp312-win_amd64.whl", hash = "sha256:ebcde8fa9e66e7323dae0b3d4d143d8bcd5a122578275991fa3875aba99345e5" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp313-cp313-macosx_11_0_universal2.whl", hash = "sha256:4f1a2bd2f8fa3934fbde576c10b3e8a267a404cd590847b1233487ce5e2fd0a4" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0e60ca52ce824d7fac56092c7562bca67a9c14993cbcef3e4c620ac4c7ea9281" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:667eb951d9b1a56429fae82a32fcacff60e74eb7cee422f7abd643e0081f7b4e" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp313-cp313-win_amd64.whl", hash = "sha256:65094ab781b882045221e655b9498235d4bf1e9bcb0156ca0b663d852d97515a" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp314-cp314-macosx_11_0_universal2.whl", hash = "sha256:ce11ba11e5d4205d33a988ccf90bcc6ef039cf948d25167ca8d1d578c2bae651" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a92b80d6129f956ce61c1c4548446fae33b257df01cfc932e571d33638c2151e" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:092fca38640a72aeb41029643b71988fa77042e23af9df20848b3965586ee2ae" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp314-cp314-win_amd64.whl", hash = "sha256:2783ffb5cc1b9ba57c2ec0dc9a96bc81af7d22e37f8e84a06c6192bd57429388" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp314-cp314t-macosx_11_0_universal2.whl", hash = "sha256:61216e0833dd299964b80ec09983cf5aadbe33d95f0e063e2d55627003fc9fc3" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:38ecf91c8872bf0b1b65bd53502960c0ea5c27bc6c95cbd0a37ad53103386522" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9de9a4c76434cb5708ad2c38127ba1d379a6665b44faba61d159c457a6887e6a" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp314-cp314t-win_amd64.whl", hash = "sha256:fb28424f9209fdbc29d76480ebc586ad3c1c7388c34a91deffd9514197283cb0" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp315-cp315-macosx_11_0_universal2.whl", hash = "sha256:5903284546db31c55e18f1b7c4d003bf297d7e85d5b31c4e7a0a5559ed25e913" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp315-cp315-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:cb3ed0adc219616d5e4529dd54901cdfb4f0ce102393f009bb5e2be2c4ba6d05" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ccc430b03c23cc40dd55f7fb243a2353ff90ebe254dd438b58beb4ef669d729d" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp315-cp315-win_amd64.whl", hash = "sha256:6f96e7a07c29c75784113c4912b91d3c3e6001bf3668a7d28c4bb440e8672ba3" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp315-cp315t-macosx_11_0_universal2.whl", hash = "sha256:608e7c1fdb6c13f3d9f8590c9ca39da9e4f408b9b289a9b643e93bf06ffdb50c" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp315-cp315t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:acf01228bde4ec1dcc5b11ea560b2003d4b4d1351dac23a3baac15d1160ff1bb" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp315-cp315t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:80cbce837a1cf3de600c8f1df4bc9601fe65688612721e4bd71de0c37bd7cc29" },
-    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1030078465-cp315-cp315t-win_amd64.whl", hash = "sha256:9938d831065ed32e638228e80b9914eaea7dc78c14b4a11eaf6d2e431479d95c" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp311-cp311-macosx_11_0_universal2.whl", hash = "sha256:418153ae3014f24f23bb3f6afceb593c8fc198a04014657d2d45e9bcca4ed6f2" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:40e271cdca7e2992d5c544aba120491a60bc20273f09fb75f493a63229958be5" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bb47996c2bf05c490c0cbe72a3c482fafdc9aa11747b081daec4a016a6e33824" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp311-cp311-win_amd64.whl", hash = "sha256:7d5d75e1c80868379179ab3acfc8a2cfd40728fe9318a85bb51717dec6bc28d5" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp312-cp312-macosx_11_0_universal2.whl", hash = "sha256:fbfb359cf8e69d3885d7227296394dd183568a1c21f0e1f5899448fad064f4af" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a6da02cb9f9bf86762b4764edf353e7f6b11a233a0551c283750082086376a9e" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:acedf71d648b7b33fab1960d29e9cf3f9515dca2c2356269575f11c4ac454fda" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp312-cp312-win_amd64.whl", hash = "sha256:db8a0aa6dfa0da61a2b078bb959949d454656f42e69c11370a7923e8fe44c979" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp313-cp313-macosx_11_0_universal2.whl", hash = "sha256:114fc034a06bb2b57511b1a354264f803b1b31044cc031e3aebd88d67e08b2bc" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0781f9e55121241d3a266afededb39641e0a8ce4db0b82cc68ee1ddc5085dba2" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8c096daad310a141e50d3be7d53e27d7380fbf3d2b2753146881b6e37a38e00a" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp313-cp313-win_amd64.whl", hash = "sha256:b65824d324c630fc2a94400c07cd3a9dd8c60a4dfe11b55dea92c34c9e5a35f1" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp314-cp314-macosx_11_0_universal2.whl", hash = "sha256:15862fe0da04b1a9d4d532dbf3b1495856da96c5572b299eeb25a9ed7567bdc2" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3f2c4082c192bc92bc6bc60b556d7ded18697ff573ad10edfbe9f5abb97f5054" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:229ae00713309afe6b4955e9e80aea1c96592520bf324274198e035a98eedabe" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp314-cp314-win_amd64.whl", hash = "sha256:84c83dec6ed9ac55da2e6ab53e8a02480b3b573241b55bc5d0e1662c868d6fd5" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp314-cp314t-macosx_11_0_universal2.whl", hash = "sha256:021a9eb9eb9b58e539592e604e4e116bceb03ec5c3b4ff37baf7d58c9fa32da1" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2650f5637570efb1b39730fead3ef0a842c1b18b18b1600ce6fd2666c8211850" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:eeb200341e34c7453bb81f0a332bb67e88822860aef5833808cadddaca160a91" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp314-cp314t-win_amd64.whl", hash = "sha256:47b0be1b2d471c56bdf1691f7bb5e4b53d3cef5168f2e5cc7c4f9efd5a15403f" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp315-cp315-macosx_11_0_universal2.whl", hash = "sha256:5a87afcc04a81eed0341a364bc88c6396258bcbd0def317a1752f8c04e681467" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp315-cp315-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:445a9d856955d8fcf3c5f5fc74da14eb032b4f2c2f4bb947fd022af79138a8ca" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:203c8c77489054ce3f4c47fae63493522d6e3acb55c3747d07e189d7ffb84d27" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp315-cp315-win_amd64.whl", hash = "sha256:217e0d0e9d36fb9545f767bd947fb4c0773635c29112f95c3196a2e60b11cc57" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp315-cp315t-macosx_11_0_universal2.whl", hash = "sha256:0eadc9d528287cac6fb7adc35144c7667db65e45d49bda487651c38a812bc4b5" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp315-cp315t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:485ca854ac9078d932d4e777403d58f0e1558ed52de440c07b5cd410a30c4f5c" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp315-cp315t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f58ba6a0497799932c1d9cce6a6b3f66c4ff0f29a63df23d0a30672cce3cae7b" },
+    { url = "https://py.mujoco.org/mujoco-studio/mujoco_studio-4.0.2.dev1032532110-cp315-cp315t-win_amd64.whl", hash = "sha256:ecac2ec60e1962530c6c111b1fda3adbb48dd72a96739592731f33aaaa9d57eb" },
 ]
 
 [[package]]
 name = "mujoco-studio-wasm"
-version = "4.0.2.dev1030078465"
+version = "4.0.2.dev1032532110"
 source = { registry = "https://py.mujoco.org/" }
 wheels = [
-    { url = "https://py.mujoco.org/mujoco-studio-wasm/mujoco_studio_wasm-4.0.2.dev1030078465-py3-none-any.whl", hash = "sha256:d61d873be8e2de33126dddd8af180df9c69ed159d704e10e53c586c99caeb2f1" },
+    { url = "https://py.mujoco.org/mujoco-studio-wasm/mujoco_studio_wasm-4.0.2.dev1032532110-py3-none-any.whl", hash = "sha256:88a02caaeb210ea5cd881cf948ea5e3b8dfa1ae520e66f2bf7fa542b48af0b9a" },
 ]
 
 [[package]]
