@@ -3626,20 +3626,32 @@ class DiscreteIntegratorTest(parameterized.TestCase):
     qpos = d.qpos.numpy()[0]
     self.assertFalse(np.isnan(qpos).any())
 
-  @parameterized.parameters("CG", "Newton")
-  def test_discrete_flex_passive_contact_graph_capture(self, solver):
+  @parameterized.product(solver=("CG", "Newton"), dof=("full", "trilinear"))
+  def test_discrete_flex_passive_contact_graph_capture(self, solver, dof):
     """Discrete integrator with passive flex contacts is compatible with graph capture."""
+    if dof == "full":
+      flex_xml = """
+        <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 0.05" pos="0 0 0.01"
+                  radius="0.02" dim="2" mass="0.5">
+          <contact passive="true" selfcollide="none"/>
+          <elasticity young="1e3" damping="0.1"/>
+        </flexcomp>
+      """
+    else:
+      flex_xml = """
+        <flexcomp name="pad" type="grid" count="3 3 3" cellcount="2 2 2" spacing="0.04 0.04 0.04"
+                  pos="0 0 0.04" radius="0.01" dim="3" mass="0.5" dof="trilinear">
+          <contact passive="true" selfcollide="none"/>
+          <elasticity young="1e3" damping="0.1"/>
+        </flexcomp>
+      """
     _, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
         <option solver="{solver}" integrator="discrete"/>
         <worldbody>
           <geom type="plane" size="1 1 0.1"/>
-          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 0.05" pos="0 0 0.01"
-                    radius="0.02" dim="2" mass="0.5">
-            <contact passive="true" selfcollide="none"/>
-            <elasticity young="1e3" damping="0.1"/>
-          </flexcomp>
+          {flex_xml}
         </worldbody>
       </mujoco>
       """,

@@ -385,11 +385,12 @@ def _flex_island_dsu(enable_sleep: bool = False):
 
 
 @cache_kernel
-def _passive_contact_island_dsu(enable_sleep: bool = False):
+def _passive_contact_island_dsu(has_interp: bool, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
     opt_enableflags: int,
+    body_weldid: wp.array[int],
     body_treeid: wp.array[int],
     jnt_bodyid: wp.array[int],
     geom_bodyid: wp.array[int],
@@ -446,6 +447,101 @@ def _passive_contact_island_dsu(enable_sleep: bool = False):
     if nefc_in[worldid] == 0 and not sleep_metric_flex:
       return
     sleep_enabled = (opt_enableflags & types.EnableBit.SLEEP) != 0
+    if wp.static(has_interp):
+      geom = contact_geom_in[cid]
+      flex = contact_flex_in[cid]
+      elem = contact_elem_in[cid]
+      vert = contact_vert_in[cid]
+      pos = contact_pos_in[cid]
+      tree1 = int(-1)
+      for side in range(2):
+        fs = flex[side]
+        if fs >= 0 and flex_interp[fs] != 0:
+          local_bodies = support.vec_interp_body(-1)
+          local_weights = support.vec_interp_weight(0.0)
+          local_nb = int(0)
+          local_nb, local_bodies, local_weights = support.add_flex_interp_weights(
+            body_weldid,
+            flex_dim,
+            flex_interp,
+            flex_cellnum,
+            flex_celladr,
+            flex_nodeadr,
+            flex_vertadr,
+            flex_elemdataadr,
+            flex_nodebodyid,
+            flex_cellempty,
+            flex_elem,
+            flex_vert0,
+            flexvert_xpos_in,
+            fs,
+            elem[side],
+            vert[side],
+            pos,
+            worldid,
+            1.0,
+            False,
+            local_nb,
+            local_bodies,
+            local_weights,
+          )
+          for k in range(local_nb):
+            body = local_bodies[k]
+            if body < 0:
+              continue
+            tree2 = body_treeid[body]
+            if tree2 < 0 or tree2 == tree1 or (sleep_enabled and tree_awake_in[worldid, tree2] == 0):
+              continue
+            if tree1 < 0:
+              tree1 = tree2
+            else:
+              _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+        else:
+          bodies_s, _weights_s = support.contact_bodies_and_weights(
+            jnt_bodyid,
+            geom_bodyid,
+            flex_dim,
+            flex_interp,
+            flex_cellnum,
+            flex_celladr,
+            flex_nodeadr,
+            flex_vertadr,
+            flex_elemadr,
+            flex_elemnum,
+            flex_elemdataadr,
+            flex_nodebodyid,
+            flex_vertbodyid,
+            flex_cellempty,
+            flex_elem,
+            flex_vert0,
+            flex_rod_has_twist,
+            flex_rod_edgeadr,
+            flex_rod_edgenum,
+            flex_rodedge_jnt,
+            flex_elem_rodedge,
+            flex_vert_rodelem,
+            flexvert_xpos_in,
+            cid,
+            side,
+            geom,
+            flex,
+            elem,
+            vert,
+            pos,
+            worldid,
+          )
+          for k in range(4):
+            body = bodies_s[k]
+            if body < 0:
+              continue
+            tree2 = body_treeid[body]
+            if tree2 < 0 or tree2 == tree1 or (sleep_enabled and tree_awake_in[worldid, tree2] == 0):
+              continue
+            if tree1 < 0:
+              tree1 = tree2
+            else:
+              _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+      return
     bodies0, bodies1 = _flex_contact_bodies(
       jnt_bodyid,
       geom_bodyid,
@@ -875,6 +971,7 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int], sk
         dim=(d.nworld, m.nflex),
         inputs=[
           m.opt.enableflags,
+          m.body_weldid,
           m.body_treeid,
           m.jnt_bodyid,
           m.flex_interp,
@@ -898,10 +995,11 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int], sk
       )
       if m.opt.integrator == types.IntegratorType.DISCRETE and passive.flex_passive_contact(m):
         wp.launch(
-          _passive_contact_island_dsu(skip_worlds),
+          _passive_contact_island_dsu(m.nflexnode > 0, skip_worlds),
           dim=d.naconmax,
           inputs=[
             m.opt.enableflags,
+            m.body_weldid,
             m.body_treeid,
             m.jnt_bodyid,
             m.geom_bodyid,

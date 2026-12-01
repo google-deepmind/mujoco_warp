@@ -1059,7 +1059,6 @@ def _is_passive_flex_cand(
   opt_integrator: int,
   flex_passive: wp.array[int],
   flex_dim: wp.array[int],
-  flex_interp: wp.array[int],
   flex_rigid: wp.array[bool],
   # In:
   cand_flex: wp.array[wp.vec2i],
@@ -1070,8 +1069,8 @@ def _is_passive_flex_cand(
   flex_pair = cand_flex[cid]
   f0 = flex_pair[0]
   f1 = flex_pair[1]
-  return (f0 >= 0 and not flex_rigid[f0] and flex_passive[f0] != 0 and flex_interp[f0] == 0 and flex_dim[f0] >= 2) or (
-    f1 >= 0 and not flex_rigid[f1] and flex_passive[f1] != 0 and flex_interp[f1] == 0 and flex_dim[f1] >= 2
+  return (f0 >= 0 and not flex_rigid[f0] and flex_passive[f0] != 0 and flex_dim[f0] >= 2) or (
+    f1 >= 0 and not flex_rigid[f1] and flex_passive[f1] != 0 and flex_dim[f1] >= 2
   )
 
 
@@ -2867,7 +2866,6 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool,
     opt_integrator: int,
     flex_passive: wp.array[int],
     flex_dim: wp.array[int],
-    flex_interp: wp.array[int],
     flex_rigid: wp.array[bool],
     # In:
     ncand: wp.array[int],
@@ -2912,7 +2910,6 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool,
         opt_integrator,
         flex_passive,
         flex_dim,
-        flex_interp,
         flex_rigid,
         cand_flex,
         i,
@@ -3008,7 +3005,6 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
     flex_gap: wp.array[float],
     flex_passive: wp.array[int],
     flex_dim: wp.array[int],
-    flex_interp: wp.array[int],
     flex_rigid: wp.array[bool],
     # Data in:
     naconmax_in: int,
@@ -3163,7 +3159,6 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
         opt_integrator,
         flex_passive,
         flex_dim,
-        flex_interp,
         flex_rigid,
         cand_flex,
         i,
@@ -3423,7 +3418,6 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
     opt_integrator: int,
     flex_passive: wp.array[int],
     flex_dim: wp.array[int],
-    flex_interp: wp.array[int],
     flex_rigid: wp.array[bool],
     # In:
     flex_group_start_indices_in: wp.array[int],
@@ -3465,7 +3459,6 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
         opt_integrator,
         flex_passive,
         flex_dim,
-        flex_interp,
         flex_rigid,
         cand_flex,
         first_cand,
@@ -3759,7 +3752,6 @@ def _run_filter_flex_fps(m: Model, ws: FlexWorkspace, has_passive_flex: bool, ca
       m.opt.integrator,
       m.flex_passive,
       m.flex_dim,
-      m.flex_interp,
       m.flex_rigid,
       ws.flex_group_start_indices,
       ws.flex_num_groups,
@@ -3818,7 +3810,6 @@ def _filter_and_write_contacts(
       m.opt.integrator,
       m.flex_passive,
       m.flex_dim,
-      m.flex_interp,
       m.flex_rigid,
       ws.ncand,
       _FLEX_CONTACT_DEDUP_TOLERANCE,
@@ -3900,7 +3891,6 @@ def _filter_and_write_contacts(
       m.flex_gap,
       m.flex_passive,
       m.flex_dim,
-      m.flex_interp,
       m.flex_rigid,
       d.naconmax,
       ws.ncand,

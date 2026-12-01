@@ -2446,6 +2446,300 @@ class DerivativeTest(parameterized.TestCase):
     np.testing.assert_allclose(scales[0 * stride], 200.0 * 0.25, rtol=1e-5)
     np.testing.assert_allclose(scales[1 * stride], 200.0 * 0.25, rtol=1e-5)
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(
+    solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
+    nworld=(1, 2),
+  )
+  def test_eff_contact_interp_parity(self, solver, nworld):
+    """Tests trilinear interpolated flex passive contact parity against MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" iterations="200" tolerance="1e-10"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="3" friction="0.6 0.005 0.0001"/>
+          <body name="ball" pos="0.02 -0.01 0.14">
+            <freejoint/>
+            <geom type="sphere" size="0.05" mass="0.5" condim="3" friction="0.6 0.005 0.0001"/>
+          </body>
+          <flexcomp name="pad" type="grid" count="3 3 3" cellcount="2 2 2"
+                    spacing="0.05 0.05 0.05" pos="0 0 0.045" dim="3" radius="0.005"
+                    mass="0.6" dof="trilinear">
+            <contact passive="true" selfcollide="none" condim="3" friction="0.6 0.005 0.0001"/>
+            <elasticity young="5e3" poisson="0.3" damping="0.02"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver},
+      nworld=nworld,
+    )
+    self.assertTrue(m.has_flex_passive)
+    self.assertEqual(int(mjm.flex_interp[0]), 1)
+    # 8 trilinear cell nodes * 3 DOFs + 6 free-joint DOFs on box = 30
+    self.assertEqual(m.efm_con_max_dof, 30)
+
+    qvel = np.tile(0.2 * np.sin(np.arange(mjm.nv, dtype=np.float32)), (nworld, 1))
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] -= 0.003
+      qvel[1] = qvel[0] * 1.4 - 0.1
+      d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    d.qfrc_spring.fill_(wp.inf)
+    d.qfrc_damper.fill_(wp.inf)
+    d.efm_c.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+
+    mjw.forward(m, d)
+    nacon = int(d.nacon.numpy()[0])
+    efm_con = derivative.build_efm_contact(m, d)
+    con_dof, con_val, con_scale, con_force, con_nnz = (x.numpy()[: m.efm_con_stride * nacon] for x in efm_con)
+    con_pos = d.contact.pos.numpy()[:nacon]
+    con_elem = d.contact.elem.numpy()[:nacon]
+    con_vert = d.contact.vert.numpy()[:nacon]
+    con_geom = d.contact.geom.numpy()[:nacon]
+    con_worldid = d.contact.worldid.numpy()[:nacon]
+
+    qfrc_spring = d.qfrc_spring.numpy()
+    qfrc_damper = d.qfrc_damper.numpy()
+    efm_c = d.efm_c.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qacc = d.qacc.numpy()
+
+    for w in range(nworld):
+      mjd.qpos[:] = d.qpos.numpy()[w]
+      mjd.qvel[:] = d.qvel.numpy()[w]
+      mujoco.mj_forward(mjm, mjd)
+      c_ncon = int(mjd.ncon)
+      w_ids = np.nonzero(con_worldid == w)[0]
+      self.assertGreater(c_ncon, 0)
+      self.assertEqual(len(w_ids), c_ncon)
+
+      # Unpack C efm_con rows by contact id
+      c_rows = {}
+      c_tans = {}
+      adr = 0
+      while adr < mjd.nefmcon:
+        nnz, tag = int(mjd.efm_con_ind[adr]), int(mjd.efm_con_ind[adr + 1])
+        row = np.zeros(mjm.nv)
+        row[mjd.efm_con_ind[adr + 2 : adr + 2 + nnz]] = mjd.efm_con_val[adr + 2 : adr + 2 + nnz]
+        if tag >= 0:
+          c_rows[tag] = (mjd.efm_con_val[adr], mjd.efm_con_val[adr + 1], row)
+        elif mjd.efm_con_val[adr] > 0:
+          c_tans.setdefault(~tag, []).append((mjd.efm_con_val[adr], mjd.efm_con_val[adr + 1], row))
+        adr += 2 + nnz
+
+      stride = m.efm_con_stride
+      nvert_con = 0
+      nelem_con = 0
+      for cid in w_ids:
+        r0 = stride * cid
+        if con_nnz[r0] == 0:
+          continue
+        match = [
+          c
+          for c in c_rows
+          if (mjd.contact.geom[c] == con_geom[cid]).all()
+          and (mjd.contact.elem[c] == con_elem[cid]).all()
+          and (mjd.contact.vert[c] == con_vert[cid]).all()
+          and np.allclose(mjd.contact.pos[c], con_pos[cid], atol=5e-4)
+        ]
+        self.assertLen(match, 1)
+        scale_c, force_c, row_c = c_rows[match[0]]
+        row_w = np.zeros(mjm.nv)
+        row_w[con_dof[r0, : con_nnz[r0]]] = con_val[r0, : con_nnz[r0]]
+        np.testing.assert_allclose(con_scale[r0], scale_c, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(con_force[r0], force_c, rtol=5e-3, atol=1e-3 * max(1.0, abs(force_c)))
+        np.testing.assert_allclose(row_w, row_c, rtol=1e-4, atol=5e-4)
+        nvert_con += int((con_vert[cid] >= 0).any())
+        nelem_con += int((con_elem[cid] >= 0).any())
+      self.assertGreater(nvert_con, 0)
+      self.assertGreater(nelem_con, 0)
+
+      for name, w_arr, c_arr in (
+        ("qfrc_spring", qfrc_spring[w], mjd.qfrc_spring),
+        ("qfrc_damper", qfrc_damper[w], mjd.qfrc_damper),
+        ("efm_c", efm_c[w], mjd.efm_c),
+        ("qacc_smooth", qacc_smooth[w], mjd.qacc_smooth),
+        ("qacc", qacc[w], mjd.qacc),
+      ):
+        scale = max(1.0, float(np.abs(c_arr).max()))
+        np.testing.assert_allclose(w_arr, c_arr, rtol=5e-3, atol=2e-3 * scale, err_msg=f"{name} mismatch")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(
+    solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
+    nworld=(1, 2),
+  )
+  def test_eff_contact_interp_shell_and_articulated(self, solver, nworld):
+    """Tests passive contacts on shell-mode (TFI, flex_interp=-1) and hinged interpolated flexes."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" iterations="300" tolerance="1e-10"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="3" friction="0.5 0.005 0.0001"/>
+          <geom name="ball" type="sphere" pos="0.02 0.01 0.04" size="0.06" condim="3"/>
+          <flexcomp name="shell" type="grid" count="4 4 4" cellcount="3 3 3"
+                    spacing="0.04 0.04 0.04" pos="0 0 0.09" dim="3" radius="0.005"
+                    mass="0.8" dof="trilinear">
+            <contact passive="true" selfcollide="none" condim="3"/>
+            <elasticity young="5e3" poisson="0.3" thickness="0.005" elastic2d="stretch" damping="0.01"/>
+          </flexcomp>
+          <body name="arm" pos="0.5 0 0.12">
+            <joint type="hinge" axis="0 1 0" damping="0.05"/>
+            <geom type="sphere" size="0.02" mass="0.2" contype="0" conaffinity="0"/>
+            <flexcomp name="arm_pad" type="grid" count="2 2 2" cellcount="1 1 1"
+                      spacing="0.05 0.05 0.05" pos="0 0 -0.09" dim="3" radius="0.01"
+                      mass="0.3" dof="trilinear">
+              <pin id="4 5 6 7"/>
+              <contact passive="true" selfcollide="none" condim="3"/>
+              <elasticity young="5e3" poisson="0.3" damping="0.01"/>
+            </flexcomp>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver},
+      qvel_noise=0.15,
+      nworld=nworld,
+    )
+    self.assertTrue(m.has_flex_passive)
+    self.assertEqual(int(mjm.flex_interp[0]), -1)
+    self.assertFalse(m.flex_interp_assemblable)
+    # Shell interior TFI cells expand well beyond 4 bodies (>12 DOFs)
+    self.assertGreater(m.efm_con_max_dof, 24)
+
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1] += 0.002 * np.cos(np.arange(mjm.nq))
+      qvel = d.qvel.numpy()
+      qvel[1] = -qvel[0] * 1.2 + 0.05
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+
+    d.qfrc_spring.fill_(wp.inf)
+    d.qfrc_damper.fill_(wp.inf)
+    d.efm_c.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    qfrc_spring = d.qfrc_spring.numpy()
+    qfrc_damper = d.qfrc_damper.numpy()
+    efm_c = d.efm_c.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qacc = d.qacc.numpy()
+
+    for w in range(nworld):
+      mjd.qpos[:] = d.qpos.numpy()[w]
+      mjd.qvel[:] = d.qvel.numpy()[w]
+      mujoco.mj_forward(mjm, mjd)
+      self.assertGreater(mjd.ncon, 0)
+      for name, w_arr, c_arr in (
+        ("qfrc_spring", qfrc_spring[w], mjd.qfrc_spring),
+        ("qfrc_damper", qfrc_damper[w], mjd.qfrc_damper),
+        ("efm_c", efm_c[w], mjd.efm_c),
+        ("qacc_smooth", qacc_smooth[w], mjd.qacc_smooth),
+        ("qacc", qacc[w], mjd.qacc),
+      ):
+        scale = max(1.0, float(np.abs(c_arr).max()))
+        np.testing.assert_allclose(w_arr, c_arr, rtol=5e-3, atol=2e-3 * scale, err_msg=f"{name} mismatch")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.parameters(1, 2)
+  def test_eff_contact_interp_no_fps_cap_and_flex_flex(self, nworld):
+    """Tests no MJ_MAXCONPAIR FPS cap on passive interpolated flexes and mixed flex-flex parity."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="CG" integrator="discrete" iterations="200" tolerance="1e-10"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="1" contype="1" conaffinity="1"/>
+          <flexcomp name="dense_pad" type="grid" count="8 8 2" cellcount="2 2 1"
+                    spacing="0.02 0.02 0.02" pos="0 0 0.008" dim="3" radius="0.005"
+                    mass="0.6" dof="trilinear">
+            <contact passive="true" selfcollide="none" condim="1" contype="1" conaffinity="1"/>
+            <elasticity young="5e3" poisson="0.3" damping="0.01"/>
+          </flexcomp>
+          <flexcomp name="interp_a" type="grid" count="3 3 2" cellcount="1 1 1"
+                    spacing="0.05 0.05 0.04" pos="0.6 0 0.05" dim="3" radius="0.005"
+                    mass="0.4" dof="trilinear">
+            <contact passive="true" selfcollide="none" condim="1" contype="2" conaffinity="2"/>
+            <elasticity young="2e3" poisson="0.3" damping="0.01"/>
+          </flexcomp>
+          <flexcomp name="std_b" type="grid" count="2 2 1" spacing="0.08 0.08 0.08"
+                    pos="0.6 0 0.028" euler="15 10 0" dim="2" radius="0.005" mass="0.2">
+            <contact passive="false" selfcollide="none" condim="1" contype="2" conaffinity="2"/>
+            <elasticity young="2e3" poisson="0.3" thickness="0.002" elastic2d="stretch" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=256,
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2::3] -= 0.001
+      d.qpos.assign(qpos)
+
+    d.qfrc_spring.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    nacon = int(d.nacon.numpy()[0])
+    con_worldid = d.contact.worldid.numpy()[:nacon]
+    con_geom = d.contact.geom.numpy()[:nacon]
+    con_flex = d.contact.flex.numpy()[:nacon]
+    _, _, efm_con_scale, _, _ = derivative.build_efm_contact(m, d)
+    scales = efm_con_scale.numpy()
+    stride = m.efm_con_stride
+
+    for w in range(nworld):
+      mjd.qpos[:] = d.qpos.numpy()[w]
+      mujoco.mj_forward(mjm, mjd)
+      # Bottom face of 8x8x2 pad has 64 > MJ_MAXCONPAIR(50) plane-vertex contacts; none dropped by FPS
+      w_plane_ncon = int(np.sum((con_worldid == w) & (con_geom[:, 0] == 0) & (con_flex[:, 1] == 0)))
+      c_plane_ncon = int(np.sum((mjd.contact.geom[: mjd.ncon, 0] == 0) & (mjd.contact.flex[: mjd.ncon, 1] == 0)))
+      self.assertGreater(c_plane_ncon, 50)
+      self.assertEqual(w_plane_ncon, c_plane_ncon)
+
+      # Mixed passive trilinear vs non-passive standard 2D flex-flex contacts have positive stiffness
+      w_ff_scales = [
+        float(scales[cid * stride])
+        for cid in np.nonzero((con_worldid == w) & (con_flex[:, 0] >= 0) & (con_flex[:, 1] >= 0))[0]
+        if scales[cid * stride] > 0
+      ]
+      c_ff_scales = []
+      adr = 0
+      while adr < mjd.nefmcon:
+        nnz, tag = int(mjd.efm_con_ind[adr]), int(mjd.efm_con_ind[adr + 1])
+        if tag >= 0 and mjd.contact.flex[tag, 0] >= 0 and mjd.contact.flex[tag, 1] >= 0:
+          c_ff_scales.append(float(mjd.efm_con_val[adr]))
+        adr += 2 + nnz
+      self.assertNotEmpty(c_ff_scales)
+      self.assertNotEmpty(w_ff_scales)
+
+      frc_scale = max(1.0, float(np.abs(mjd.qfrc_spring).max()))
+      np.testing.assert_allclose(d.qfrc_spring.numpy()[w], mjd.qfrc_spring, rtol=2e-2, atol=2e-3 * frc_scale)
+      acc_scale = max(1.0, float(np.abs(mjd.qacc_smooth).max()))
+      np.testing.assert_allclose(d.qacc_smooth.numpy()[w], mjd.qacc_smooth, rtol=2e-2, atol=2e-3 * acc_scale)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qfrc_spring.numpy()[0], d.qfrc_spring.numpy()[1]))
+
   @parameterized.parameters(1, 2)
   def test_eff_contact_force_and_jacobian(self, nworld):
     """Verifies passive flex contact normal Jacobian and repulsive forces."""
