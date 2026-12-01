@@ -785,7 +785,7 @@ def _next_plastic_tendon(enable_sleep: bool = False):
     tendon_springyield: wp.array2d[float],
     wrap_type: wp.array[int],
     wrap_objid: wp.array[int],
-    wrap_prm: wp.array[float],
+    wrap_prm: wp.array2d[float],
     # Data in:
     ntree_awake_in: wp.array[int],
     qpos_in: wp.array2d[float],
@@ -820,7 +820,7 @@ def _next_plastic_tendon(enable_sleep: bool = False):
     if wrap_type[adr] == WrapType.JOINT:
       num = tendon_num[tenid]
       for j in range(num):
-        L_next += wrap_prm[adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
+        L_next += wrap_prm[worldid % wrap_prm.shape[0], adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
     else:
       rownnz = ten_J_rownnz[tenid]
       rowadr = ten_J_rowadr[tenid]

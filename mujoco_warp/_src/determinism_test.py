@@ -926,7 +926,7 @@ class DeterminismTest(parameterized.TestCase):
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(*_CHAIN_CASES)
   def test_chain(self, overrides, covers):
-    """Spatial tendon wrapping a chain of parallel cylinders on moving bodies, with an actuator."""
+    """Spatial tendons wrapping chains of parallel cylinders on moving bodies, one after a spool."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -935,6 +935,12 @@ class DeterminismTest(parameterized.TestCase):
         </option>
         <worldbody>
           <site name="a" pos="-.8 .3 -.1"/>
+          <site name="spool_end" pos=".7 .6 0"/>
+          <body pos="-.4 -.7 0">
+            <joint name="drum" damping=".1"/>
+            <geom name="drum" type="cylinder" size=".1 .1"/>
+            <site name="anchor" pos="0 .1 0"/>
+          </body>
           <body>
             <joint name="h1" damping=".1"/>
             <geom name="c1" type="cylinder" pos=".1 0 0" size=".15 .1"/>
@@ -961,9 +967,16 @@ class DeterminismTest(parameterized.TestCase):
             <geom geom="c3" sidesite="side3"/>
             <site site="b"/>
           </spatial>
+          <spatial name="spool" stiffness="1" damping=".1">
+            <site site="anchor"/>
+            <geom geom="drum" turns="1"/>
+            <geom geom="c1" sidesite="side1"/>
+            <site site="spool_end"/>
+          </spatial>
         </tendon>
         <actuator>
           <motor tendon="chain"/>
+          <motor tendon="spool"/>
         </actuator>
       </mujoco>
       """,
@@ -974,8 +987,8 @@ class DeterminismTest(parameterized.TestCase):
     )
     ref = self._check_scene(mjm, m, d, covers)
 
-    # all cylinders touched
-    np.testing.assert_array_equal(ref["d.ten_wrapnum"][:, 0], [8, 8])
+    # all cylinders touched, the spool wound and its idler touched
+    np.testing.assert_array_equal(ref["d.ten_wrapnum"], [[8, 6], [8, 6]])
 
   def test_flags(self):
     """DeterminismType has one bit per feature and ALL combines them."""

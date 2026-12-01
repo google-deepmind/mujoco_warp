@@ -166,6 +166,46 @@ def _wrap_inside(end: np.array, radius: float) -> Tuple[float, np.array, np.arra
   return length.numpy()[0], wpnt0.numpy()[0], wpnt1.numpy()[0]
 
 
+def _wrap_spool(
+  x0: np.array,
+  x1: np.array,
+  xpos: np.array,
+  xmat: np.array,
+  radius: float,
+  wind: float,
+) -> Tuple[float, np.array, np.array]:
+  length = wp.full(1, wp.inf, dtype=float)
+  wpnt0 = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+  wpnt1 = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+
+  @wp.kernel(module="unique")
+  def wrap_spool(
+    # In:
+    x0: wp.vec3,
+    x1: wp.vec3,
+    pos: wp.vec3,
+    mat: wp.mat33,
+    radius: float,
+    wind: float,
+    # Out:
+    length_out: wp.array[float],
+    wpnt0_out: wp.array[wp.vec3],
+    wpnt1_out: wp.array[wp.vec3],
+  ):
+    length_, wpnt0_, wpnt1_ = util_misc.wrap_spool(x0, x1, pos, mat, radius, wind)
+    length_out[0] = length_
+    wpnt0_out[0] = wpnt0_
+    wpnt1_out[0] = wpnt1_
+
+  wp.launch(
+    wrap_spool,
+    dim=(1,),
+    inputs=[wp.vec3(*x0), wp.vec3(*x1), wp.vec3(*xpos), wp.mat33(*xmat.flatten()), radius, wind],
+    outputs=[length, wpnt0, wpnt1],
+  )
+  return length.numpy()[0], wpnt0.numpy()[0], wpnt1.numpy()[0]
+
+
 def _wrap(
   x0: np.array,
   x1: np.array,
@@ -850,6 +890,79 @@ class UtilMiscTest(parameterized.TestCase):
     _assert_eq(wlen, 0.0, "wlen")
     _assert_eq(wpnt0, np.array([0.1, 0.0, 0.0]), "wpnt0")
     _assert_eq(wpnt1, np.array([0.1, 0.0, 0.0]), "wpnt1")
+
+  def test_wrap_spool(self):
+    radius = 1.0
+    dist1 = 2.0
+    liftoff = np.arccos(radius / dist1)
+    tangent = np.sqrt(dist1 * dist1 - radius * radius)
+    xpos = np.zeros(3)
+    xmat = np.eye(3)
+    x1 = np.array([dist1, 0.0, 0.0])
+    nowrap = np.array([MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL])
+
+    # anchor on the surface at 2 rad: from there to x1 the angle is -2 rad, plus any number of
+    # turns; the prediction selects the nearest
+    x0 = radius * np.array([np.cos(2.0), np.sin(2.0), 0.0])
+    for turns in (-10, -1, 0, 1, 7):
+      for offset in (-3.0, 0.0, 3.0):
+        winding = -2.0 + 2 * np.pi * turns
+        wlen, wpnt0, wpnt1 = _wrap_spool(x0, x1, xpos, xmat, radius, winding + offset)
+        _assert_eq(wlen, radius * (np.abs(winding) - liftoff), "wlen")
+
+        # the tendon starts at the anchor and leaves the circle at the tangent point on the side
+        # of the winding
+        sign = -1.0 if winding > 0 else 1.0
+        _assert_eq(wpnt0, x0, "wpnt0")
+        _assert_eq(wpnt1, radius * np.array([np.cos(liftoff), sign * np.sin(liftoff), 0.0]), "wpnt1")
+
+    # anchor on the arc that the other end sees: no wrap
+    for scale in (-0.99, 0.0, 0.99):
+      angle = scale * liftoff
+      x0 = radius * np.array([np.cos(angle), np.sin(angle), 0.0])
+      wlen, wpnt0, wpnt1 = _wrap_spool(x0, x1, xpos, xmat, radius, -angle)
+      _assert_eq(wlen, -1.0, "wlen")
+      _assert_eq(wpnt0, nowrap, "wpnt0")
+      _assert_eq(wpnt1, nowrap, "wpnt1")
+
+    # anchor outside the circle: a tangent segment on each side of the arc
+    dist0 = 1.5
+    x0 = dist0 * np.array([np.cos(2.0), np.sin(2.0), 0.0])
+    wlen, wpnt0, wpnt1 = _wrap_spool(x0, x1, xpos, xmat, radius, -2.0 - 6 * np.pi)
+    angle0 = 2.0 - np.arccos(radius / dist0)
+    _assert_eq(wlen, radius * (2.0 + 6 * np.pi - liftoff - np.arccos(radius / dist0)), "wlen")
+    _assert_eq(wpnt0, radius * np.array([np.cos(angle0), np.sin(angle0), 0.0]), "wpnt0")
+
+    # a first point inside the circle is treated as if on it; a second point inside does not wrap
+    x0 = 0.9 * radius * np.array([np.cos(2.0), np.sin(2.0), 0.0])
+    wlen, wpnt0, wpnt1 = _wrap_spool(x0, x1, xpos, xmat, radius, -2.0 - 6 * np.pi)
+    _assert_eq(wlen, radius * (2.0 + 6 * np.pi - liftoff), "wlen")
+    _assert_eq(wpnt0, x0 / 0.9, "wpnt0")
+    wlen, wpnt0, wpnt1 = _wrap_spool(
+      radius * np.array([np.cos(2.0), np.sin(2.0), 0.0]),
+      0.9 * radius * np.array([1.0, 0.0, 0.0]),
+      xpos,
+      xmat,
+      radius,
+      -2.0 - 6 * np.pi,
+    )
+    _assert_eq(wlen, -1.0, "wlen")
+    _assert_eq(wpnt0, nowrap, "wpnt0")
+    _assert_eq(wpnt1, nowrap, "wpnt1")
+
+    # ends at different heights: a helix, whose height is linear in its length
+    x0 = radius * np.array([np.cos(2.0), np.sin(2.0), 0.0])
+    x1 = np.array([dist1, 0.0, 3.0])
+    wlen, wpnt0, wpnt1 = _wrap_spool(x0, x1, xpos, xmat, radius, -2.0 - 6 * np.pi)
+    planar = radius * (2.0 + 6 * np.pi - liftoff)
+    rise = 3.0 * planar / (planar + tangent)
+    _assert_eq(wlen, np.sqrt(planar * planar + rise * rise), "wlen")
+    _assert_eq(wpnt0[2], 0.0, "wpnt0")
+    _assert_eq(wpnt1[2], rise, "wpnt1")
+
+    # an end on the axis: no wrap
+    wlen, _, _ = _wrap_spool(np.zeros(3), x1, xpos, xmat, radius, 20.0)
+    _assert_eq(wlen, -1.0, "wlen")
 
   @parameterized.product(ctrl=[-0.1, 0.0, 0.4, 0.5, 1.0, 1.1], act=[-0.1, 0.0, 0.4, 0.5, 1.0, 1.1])
   def test_muscle_dynamics_tausmooth0(self, ctrl, act):
