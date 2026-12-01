@@ -116,6 +116,22 @@ class ForwardTest(parameterized.TestCase):
     xml=("actuation/actuation.xml", "actuation/actuators.xml", "actuation/muscle.xml"),
     disableflags=(0, DisableBit.ACTUATION),
   )
+  def test_fwd_velocity_actuator(self, xml, disableflags):
+    mjm, mjd, m, d = test_data.fixture(xml, keyframe=0, qvel_noise=1.0, overrides={"opt.disableflags": disableflags})
+
+    d.actuator_velocity.fill_(wp.inf)
+    mjw.fwd_velocity(m, d)
+
+    _assert_eq(d.actuator_velocity.numpy()[0], mjd.actuator_velocity, "actuator_velocity")
+    if disableflags & DisableBit.ACTUATION:
+      np.testing.assert_array_equal(d.actuator_velocity.numpy()[0], np.zeros(mjm.nu))
+    else:
+      self.assertTrue(np.any(mjd.actuator_velocity != 0.0))
+
+  @parameterized.product(
+    xml=("actuation/actuation.xml", "actuation/actuators.xml", "actuation/muscle.xml"),
+    disableflags=(0, DisableBit.ACTUATION),
+  )
   def test_actuation(self, xml, disableflags):
     mjm, mjd, m, d = test_data.fixture(xml, keyframe=0, overrides={"opt.disableflags": disableflags})
 
