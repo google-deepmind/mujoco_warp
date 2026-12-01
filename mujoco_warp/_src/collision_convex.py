@@ -746,6 +746,7 @@ def ccd_hfield_kernel_builder(
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
 _CCD_MIN_BLOCKS = 8
+_PACK_BLOCK_DIM = 256
 _PAIR_TYPE_COUNT = len(GeomType) * (len(GeomType) + 1) // 2
 
 
@@ -1280,7 +1281,7 @@ def _convex_pair_bucket(geom_type: wp.array[int], candidate: wp.vec2i, eligible:
   return -1
 
 
-@wp.kernel(enable_backward=False)
+@wp.kernel(enable_backward=False, module="unique")
 def _count_convex_pairs(
   # Model:
   geom_type: wp.array[int],
@@ -1292,11 +1293,19 @@ def _count_convex_pairs(
   # Out:
   bucket_offsets_out: wp.array[int],
 ):
-  index = wp.tid()
-  if index < wp.min(ncollision_in[0], candidates_in.shape[0]):
+  block_idx, lane = wp.tid()
+  ncand = wp.min(ncollision_in[0], candidates_in.shape[0])
+  block_start = block_idx * wp.block_dim()
+  if block_start >= ncand:
+    return
+  index = block_start + lane
+  bucket = int(-1)
+  if index < ncand:
     bucket = _convex_pair_bucket(geom_type, candidates_in[index], eligible_in)
-    if bucket >= 0:
-      wp.atomic_add(bucket_offsets_out, bucket + 1, 1)  # kernel_analyzer: ignore[atomic]
+  bins = wp.tile_zeros(shape=_PAIR_TYPE_COUNT, dtype=int, storage="shared")
+  wp.tile_scatter_add(bins, bucket, 1, bucket >= 0)
+  # bucket_offsets_out is in CSR layout, thus offset 1.
+  wp.tile_atomic_add(bucket_offsets_out, bins, offset=1)
 
 
 @wp.kernel(enable_backward=False)
@@ -1319,25 +1328,50 @@ def _convex_bucket_offsets(
     bucket_block_offsets_out[bucket + 1] = block_offset
 
 
-@wp.kernel(enable_backward=False)
-def _scatter_convex_pairs(
-  # Model:
-  geom_type: wp.array[int],
-  # Data in:
-  ncollision_in: wp.array[int],
-  # In:
-  candidates_in: wp.array[wp.vec2i],
-  eligible_in: wp.uint64,
-  # Out:
-  bucket_offsets_out: wp.array[int],
-  packed_out: wp.array[int],
-):
-  index = wp.tid()
-  if index < wp.min(ncollision_in[0], candidates_in.shape[0]):
-    bucket = _convex_pair_bucket(geom_type, candidates_in[index], eligible_in)
-    if bucket >= 0:
-      slot = wp.atomic_add(bucket_offsets_out, bucket + 1, 1)  # kernel_analyzer: ignore[atomic]
-      packed_out[slot] = index
+@cache_kernel
+def _scatter_convex_pairs(active_buckets: tuple[int, ...]):
+  @wp.kernel(enable_backward=False, module="unique")
+  def _scatter_kernel(
+    # Model:
+    geom_type: wp.array[int],
+    # Data in:
+    ncollision_in: wp.array[int],
+    # In:
+    candidates_in: wp.array[wp.vec2i],
+    eligible_in: wp.uint64,
+    # Out:
+    bucket_offsets_out: wp.array[int],
+    packed_out: wp.array[int],
+  ):
+    block_idx, lane = wp.tid()
+    ncand = wp.min(ncollision_in[0], candidates_in.shape[0])
+    block_start = block_idx * wp.block_dim()
+    if block_start >= ncand:
+      return
+    index = block_start + lane
+    bucket = int(-1)
+    if index < ncand:
+      bucket = _convex_pair_bucket(geom_type, candidates_in[index], eligible_in)
+
+    last_lane = wp.block_dim() - 1
+    for i in range(wp.static(len(active_buckets))):
+      b = wp.static(active_buckets[i])
+      is_b = int(bucket == b)
+      ranks = wp.tile_scan_exclusive(wp.tile(is_b))
+      local_rank = wp.untile(ranks)
+
+      # The last lane of a block atomically increments the global bucket offset to find base offset.
+      block_base = int(0)
+      if lane == last_lane:
+        block_count = local_rank + is_b
+        if block_count > 0:
+          block_base = wp.atomic_add(bucket_offsets_out, b + 1, block_count)  # kernel_analyzer: ignore[atomic]
+
+      base = wp.tile_from_thread(shape=1, value=block_base, thread_idx=last_lane, storage="shared")[0]
+      if is_b != 0:
+        packed_out[base + local_rank] = index
+
+  return _scatter_kernel
 
 
 def _active_convex_pair_types(m: Model, collision_table: list[tuple[GeomType, GeomType]]) -> tuple[tuple[int, int, int], ...]:
@@ -1362,17 +1396,27 @@ def _pack_convex_pairs(m: Model, d: Data, ctx: CollisionContext, pair_types: tup
   # and (3) final CSR offsets after scatter advances each cursor to its end.
   ctx.bucket_offsets.zero_()
 
+  block_dim = 1 if d.ncollision.device.is_cpu else _PACK_BLOCK_DIM
+  num_blocks = (d.naconmax + block_dim - 1) // block_dim
   eligible = wp.uint64(sum(1 << bucket for _, _, bucket in pair_types))
   inputs = [m.geom_type, d.ncollision, ctx.collision_pair, eligible]
-  wp.launch(_count_convex_pairs, dim=d.naconmax, inputs=inputs, outputs=[ctx.bucket_offsets])
+  wp.launch_tiled(
+    _count_convex_pairs,
+    dim=num_blocks,
+    inputs=inputs,
+    outputs=[ctx.bucket_offsets],
+    block_dim=block_dim,
+  )
   wp.launch(
     _convex_bucket_offsets, dim=1, inputs=[m.block_dim.convex_ccd], outputs=[ctx.bucket_offsets, ctx.bucket_block_offsets]
   )
-  wp.launch(
-    _scatter_convex_pairs,
-    dim=d.naconmax,
+  active_buckets = tuple(bucket for _, _, bucket in pair_types)
+  wp.launch_tiled(
+    _scatter_convex_pairs(active_buckets),
+    dim=num_blocks,
     inputs=inputs,
     outputs=[ctx.bucket_offsets, ctx.packed_candidate_indices],
+    block_dim=block_dim,
   )
 
 
