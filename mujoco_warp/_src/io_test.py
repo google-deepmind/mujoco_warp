@@ -3098,6 +3098,31 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(
+    '<distance site1="s1" geom2="g1"/>',
+    '<normal geom1="g1" site2="s1"/>',
+    '<fromto site1="s1" site2="s2"/>',
+  )
+  def test_collision_sensor_site_error(self, sensor_xml):
+    """Verify collision sensors with site endpoints raise NotImplementedError."""
+    with self.assertRaises(NotImplementedError):
+      test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            <geom name="g1" size="0.1"/>
+            <site name="s1" size="0.1"/>
+            <site name="s2" pos="1 0 0" size="0.1"/>
+          </worldbody>
+          <sensor>
+            {sensor_xml}
+          </sensor>
+        </mujoco>
+        """
+      )
+
   def test_reset_data_sleep(self):
     """Verify resetting sleep-related fields on a multi-world setup."""
     mjm, _, m, d = test_data.fixture(
