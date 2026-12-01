@@ -228,7 +228,7 @@ class SortTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_flex_candidate_tie_breaking(self, nworld):
-    """Equal-distance flex proximity deduplication and FPS ties do not depend on candidate order."""
+    """Equal-distance flex FPS ties do not depend on candidate order."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -249,28 +249,21 @@ class SortTest(parameterized.TestCase):
       njmax=512,
     )
 
-    # Build per-world candidates covering proximity tie-breakers and >MJ_MAXCONPAIR FPS ties.
+    # Build per-world candidates covering >MJ_MAXCONPAIR FPS ties (dist, elem, vert, pos, nrm).
     cands = []
     for w in range(nworld):
       d_tie = np.float32(-0.015 - 0.002 * w)
-      # Each pair is 0.1 mm apart (< 1 mm dedup), with 200 mm between pairs so FPS keeps all 6.
       pairs = [
-        # Signed-zero distance tie (-0.0 sorts before +0.0).
         (np.float32(-0.0), [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0, 1], [0, 0], [0, -1], w),
         (np.float32(0.0), [1e-4, 0.0, 0.0], [0.0, 0.0, 1.0], [0, 1], [0, 0], [1, -1], w),
-        # Flex pair order tie ((0, 1) vs (1, 0) in the same unordered flex-flex group).
         (d_tie, [0.0, 0.2, 0.0], [0.0, 0.0, 1.0], [0, 1], [2, 2], [2, -1], w),
         (d_tie, [1e-4, 0.2, 0.0], [0.0, 0.0, 1.0], [1, 0], [1, 1], [0, -1], w),
-        # Element tie.
         (d_tie, [0.0, 0.4, 0.0], [0.0, 0.0, 1.0], [0, 1], [1, 2], [5, -1], w),
         (d_tie, [1e-4, 0.4, 0.0], [0.0, 0.0, 1.0], [0, 1], [1, 5], [1, -1], w),
-        # Vertex tie.
         (d_tie, [0.0, 0.6, 0.0], [0.0, 0.0, 1.0], [0, 1], [3, 3], [3, -1], w),
         (d_tie, [1e-4, 0.6, 0.0], [0.0, 0.0, 1.0], [0, 1], [3, 3], [7, -1], w),
-        # Position tie.
         (d_tie, [0.0, 0.8, 0.0], [0.0, 0.0, 1.0], [0, 1], [4, 4], [4, -1], w),
         (d_tie, [1e-4, 0.8, 0.0], [0.0, 0.0, 1.0], [0, 1], [4, 4], [4, -1], w),
-        # Normal tie at identical position.
         (d_tie, [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0, 1], [5, 5], [5, -1], w),
         (d_tie, [0.0, 1.0, 0.0], [0.0, 0.6, -0.8], [0, 1], [5, 5], [5, -1], w),
       ]
@@ -324,14 +317,6 @@ class SortTest(parameterized.TestCase):
         snap = {name: arr.numpy()[:active].copy() for name, arr in vars(d.contact).items() if arr.size}
         if ref_snapshot is None:
           ref_snapshot = snap
-          # Verify canonical winners of proximity tie-breaking pairs in world 0.
-          w0 = snap["worldid"] == 0
-          self.assertIn(np.uint32(0x80000000), snap["dist"][w0].view(np.uint32))
-          self.assertTrue(np.all(snap["flex"][w0][:, 0] == 0))
-          self.assertIn(2, snap["elem"][w0][snap["elem"][w0][:, 0] == 1, 1])
-          self.assertNotIn(5, snap["elem"][w0][snap["elem"][w0][:, 0] == 1, 1])
-          self.assertIn(3, snap["vert"][w0][snap["elem"][w0][:, 0] == 3, 0])
-          self.assertNotIn(7, snap["vert"][w0][snap["elem"][w0][:, 0] == 3, 0])
         else:
           for name, arr in ref_snapshot.items():
             self.assertEqual(snap[name].tobytes(), arr.tobytes(), msg=f"mismatch in {name} (block_dim={block_dim})")

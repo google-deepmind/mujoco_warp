@@ -334,6 +334,103 @@ def _get_nflexrod_counts(mjm: mujoco.MjModel) -> tuple[int, int]:
   return nflexrodhinge, nflexrodedge
 
 
+def _mjm_flex_elemowner(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+  """Per-element ownership bitmask and per-vertex/edge owner element indices.
+
+  Bitmask layout in flex_elemowner[e]:
+    - bits 0..dim: owned local vertices
+    - bits (dim + 1)..(dim + nedge): owned local edges (Stencil2D / Stencil3D)
+    - bits 10..13 (3D): owned local faces opposite local vertices 0..3
+    - FLEX_OWNER_PASSIVE (bit 16): passive-eligible 2D/3D flex
+    - FLEX_OWNER_SHARED_BODY (bit 17): has an unowned vertex/edge whose owner shares a body
+  """
+  elemowner = np.zeros(mjm.nflexelem, dtype=np.int32)
+  vertowner = np.full(mjm.nflexvert, -1, dtype=np.int32)
+  edgeowner = np.full(mjm.nflexedge, -1, dtype=np.int32)
+  for fi in range(mjm.nflex):
+    dim = int(mjm.flex_dim[fi])
+    nvert = dim + 1
+    nedge = 0 if dim == 1 else (3 if dim == 2 else 6)
+    elemadr, elemnum = int(mjm.flex_elemadr[fi]), int(mjm.flex_elemnum[fi])
+    vertadr, vertnum = int(mjm.flex_vertadr[fi]), int(mjm.flex_vertnum[fi])
+    edgeadr = int(mjm.flex_edgeadr[fi])
+    dataadr = int(mjm.flex_elemdataadr[fi])
+    elem = mjm.flex_elem[dataadr : dataadr + elemnum * nvert].reshape(elemnum, nvert)
+    elemedge = None
+    if nedge > 0 and mjm.flex_elemedge.size > 0:
+      eeadr = int(mjm.flex_elemedgeadr[fi])
+      if eeadr >= 0:
+        elemedge = mjm.flex_elemedge[eeadr : eeadr + elemnum * nedge].reshape(elemnum, nedge)
+    vbody = mjm.flex_vertbodyid[vertadr : vertadr + vertnum]
+    active = np.ones(elemnum, dtype=bool)
+    if dim == 3:
+      active = mjm.flex_elemlayer[elemadr : elemadr + elemnum] < mjm.flex_activelayers[fi]
+    # Filter geoms by collision mask so visual-only geoms do not demote element priority.
+    f_ct, f_ca = int(mjm.flex_contype[fi]), int(mjm.flex_conaffinity[fi])
+    geom_bodies = {
+      int(mjm.geom_bodyid[g])
+      for g in range(mjm.ngeom)
+      if mjm.geom_bodyid[g] >= 0 and ((int(mjm.geom_contype[g]) & f_ca) or (f_ct & int(mjm.geom_conaffinity[g])))
+    }
+    # Assign non-shared-body elements first so same-body exclusions do not drop shared features.
+    active_ids = np.nonzero(active)[0]
+    shared = (
+      np.isin(vbody[elem[active_ids]], list(geom_bodies)).any(axis=1)
+      if geom_bodies and len(active_ids) > 0
+      else np.zeros(len(active_ids), dtype=bool)
+    )
+    shared_set = set(int(e) for e in active_ids[shared])
+    is_passive = (
+      types.FLEX_OWNER_PASSIVE
+      if (not mjm.flex_rigid[fi] and mjm.flex_passive[fi] != 0 and mjm.flex_interp[fi] == 0 and dim >= 2)
+      else 0
+    )
+    seen_vert = np.zeros(vertnum, dtype=bool)
+    seen_edge = np.zeros(int(mjm.flex_edgenum[fi]), dtype=bool) if elemedge is not None else None
+    seen_face = set() if dim == 3 else None
+    ordered = np.concatenate((active_ids[~shared], active_ids[shared]))
+    for e in ordered:
+      e_int = int(e)
+      mask = is_passive
+      for k in range(nvert):
+        v = int(elem[e_int, k])
+        if not seen_vert[v]:
+          seen_vert[v] = True
+          vertowner[vertadr + v] = e_int
+          mask |= 1 << k
+      if elemedge is not None:
+        for k in range(nedge):
+          ed = int(elemedge[e_int, k])
+          if not seen_edge[ed]:
+            seen_edge[ed] = True
+            edgeowner[edgeadr + ed] = e_int
+            mask |= 1 << (nvert + k)
+      if seen_face is not None:
+        for k in range(4):
+          face = tuple(sorted(int(elem[e_int, j]) for j in range(4) if j != k))
+          if face not in seen_face:
+            seen_face.add(face)
+            mask |= 1 << (10 + k)
+      elemowner[elemadr + e_int] = mask
+    if shared_set:
+      for e in ordered:
+        e_int = int(e)
+        mask = int(elemowner[elemadr + e_int])
+        has_shared_owner = False
+        for k in range(nvert):
+          if (mask & (1 << k)) == 0 and int(vertowner[vertadr + int(elem[e_int, k])]) in shared_set:
+            has_shared_owner = True
+            break
+        if not has_shared_owner and elemedge is not None:
+          for k in range(nedge):
+            if (mask & (1 << (nvert + k))) == 0 and int(edgeowner[edgeadr + int(elemedge[e_int, k])]) in shared_set:
+              has_shared_owner = True
+              break
+        if has_shared_owner:
+          elemowner[elemadr + e_int] = mask | types.FLEX_OWNER_SHARED_BODY
+  return elemowner, vertowner, edgeowner
+
+
 def _mjm_rod_vert_elems(mjm: mujoco.MjModel, fi: int) -> list[int]:
   """Element of 1D flex `fi` incident to each local vertex, or -1; matches mj_rodVertElem.
 
@@ -2032,6 +2129,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_rodedge_jnt = np.array(rodedge_jnt_list, dtype=np.int32)
   m.flex_elem_rodedge = flex_elem_rodedge
   m.flex_vert_rodelem = flex_vert_rodelem
+
+  m.flex_elemowner, m.flex_vertowner, m.flex_edgeowner = _mjm_flex_elemowner(mjm)
 
   if m.efm_chol_active:
     all_twist_chains_exact = True

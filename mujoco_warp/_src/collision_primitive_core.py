@@ -1547,6 +1547,29 @@ def tri_weights(p: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3) -> wp.vec3:
 
 
 @wp.func
+def owns_tri_point(w: wp.vec3, elem_owner: int, eps: float) -> bool:
+  """Returns True if this triangle owns the vertex, edge, or interior feature at weights w."""
+  if elem_owner < 0:
+    return True
+  z0 = w[0] <= eps
+  z1 = w[1] <= eps
+  z2 = w[2] <= eps
+  if z1 and z2:
+    return (elem_owner & 1) != 0
+  if z0 and z2:
+    return (elem_owner & 2) != 0
+  if z0 and z1:
+    return (elem_owner & 4) != 0
+  if z0:
+    return (elem_owner & 8) != 0
+  if z1:
+    return (elem_owner & 16) != 0
+  if z2:
+    return (elem_owner & 32) != 0
+  return True
+
+
+@wp.func
 def sphere_triangle(
   # In:
   sphere_pos: wp.vec3,
@@ -1556,6 +1579,7 @@ def sphere_triangle(
   t3: wp.vec3,
   tri_radius: float,
   margin: float,
+  elem_owner: int,
 ) -> Tuple[float, wp.vec3, wp.vec3]:
   """Core contact geometry calculation for sphere-triangle collision.
 
@@ -1569,6 +1593,7 @@ def sphere_triangle(
     t3: Triangle vertex positions.
     tri_radius: Triangle (flex element) radius.
     margin: Collision margin for filtering contacts.
+    elem_owner: Per-element vertex and edge ownership bitmask; negative disables filtering.
 
   Returns:
     - Contact distance (MJ_MAXVAL if no collision).
@@ -1579,6 +1604,8 @@ def sphere_triangle(
   u1 = t2 - t1
   u2 = t3 - t1
   w = tri_weights(s, wp.vec3(0.0), u1, u2)
+  if not owns_tri_point(w, elem_owner, 1e-5):
+    return MJ_MAXVAL, wp.vec3(0.0), wp.vec3(0.0)
   if w[0] > 0.0 and w[1] > 0.0 and w[2] > 0.0:
     n = wp.cross(u1, u2)
     n2 = wp.dot(n, n)
@@ -1612,6 +1639,7 @@ def box_triangle(
   t3: wp.vec3,
   tri_radius: float,
   margin: float,
+  elem_owner: int,
 ) -> Tuple[vec11, mat113, mat113]:
   """Core contact geometry calculation for box-triangle collision.
 
@@ -1626,6 +1654,7 @@ def box_triangle(
     t3: Triangle vertex positions.
     tri_radius: Triangle (flex element) radius.
     margin: Collision margin for filtering contacts.
+    elem_owner: Per-element vertex and edge ownership bitmask; negative disables filtering.
 
   Returns:
     - Vector of contact distances (MJ_MAXVAL for unpopulated contacts): triangle
@@ -1640,6 +1669,8 @@ def box_triangle(
   box_rotT = wp.transpose(box_rot)
 
   for vi in range(3):
+    if elem_owner >= 0 and (elem_owner & (1 << vi)) == 0:
+      continue
     vert = wp.vec3(0.0)
     if vi == 0:
       vert = t1
@@ -1685,7 +1716,7 @@ def box_triangle(
     )
     corner = box_rot @ vec + box_pos
 
-    d, p, n = sphere_triangle(corner, 0.0, t1, t2, t3, tri_radius, margin)
+    d, p, n = sphere_triangle(corner, 0.0, t1, t2, t3, tri_radius, margin, elem_owner)
     contact_dist[3 + i] = d
     contact_pos[3 + i] = p
     contact_normal[3 + i] = n
@@ -1709,6 +1740,7 @@ def capsule_triangle(
   nbr0: wp.vec3,
   nbr1: wp.vec3,
   nbr2: wp.vec3,
+  elem_owner: int,
 ) -> Tuple[int, vec8, mat83, mat83]:
   """Core contact geometry calculation for capsule-triangle collision.
 
@@ -1728,6 +1760,7 @@ def capsule_triangle(
     nbr0: Opposite vertex of neighbour across Stencil2D edge 0 (t2, t3).
     nbr1: Opposite vertex of neighbour across Stencil2D edge 1 (t3, t1).
     nbr2: Opposite vertex of neighbour across Stencil2D edge 2 (t1, t2).
+    elem_owner: Per-element vertex and edge ownership bitmask; negative disables filtering.
 
   Returns:
     - Number of active contacts (0 to 8).
@@ -1808,19 +1841,20 @@ def capsule_triangle(
         p_touch = end
         break
       nrm_i = wp.vec3(1.0, 0.0, 0.0) if dst < MJ_MINVAL else dif / dst
-      if dst <= rbound and cnt < 8:
+      if dst <= rbound and cnt < 8 and owns_tri_point(w, elem_owner, 1e-5):
         d_con = dst - capsule_radius - tri_radius
         contact_dist[cnt] = d_con
         contact_pos[cnt] = end + nrm_i * (capsule_radius + 0.5 * d_con) + t1
         contact_normal[cnt] = nrm_i
         cnt += 1
 
-    # triangle vertices and edges against open capsule shaft
+    # triangle vertices and edges against open capsule shaft (float32 interior margin vs C mjMINVAL)
+    seg_eps = 1e-6
     if is_seg and not regime2:
       for i in range(3):
         v = u0 if i == 0 else (u1 if i == 1 else u2)
         t_param = wp.dot(v - a, ab) / ab2
-        if t_param > MJ_MINVAL and t_param < 1.0 - MJ_MINVAL:
+        if t_param > seg_eps and t_param < 1.0 - seg_eps:
           closest = a + ab * t_param
           dif = v - closest
           if wp.dot(dif, dif) > range2:
@@ -1831,7 +1865,7 @@ def capsule_triangle(
             p_touch = closest
             break
           nrm_i = wp.vec3(1.0, 0.0, 0.0) if dst < MJ_MINVAL else dif / dst
-          if dst <= rbound and cnt < 8:
+          if dst <= rbound and cnt < 8 and (elem_owner < 0 or (elem_owner & (1 << i)) != 0):
             d_con = dst - capsule_radius - tri_radius
             contact_dist[cnt] = d_con
             contact_pos[cnt] = 0.5 * (closest + v + nrm_i * (capsule_radius - tri_radius)) + t1
@@ -1845,7 +1879,7 @@ def capsule_triangle(
         c = u1 if k == 0 else (u2 if k == 1 else u0)
         e = u2 if k == 0 else (u0 if k == 1 else u1)
         n_seg, w0, _w1 = _segment_weights(a, b, c, e)
-        if n_seg == 1 and w0[0] > MJ_MINVAL and w0[0] < 1.0 - MJ_MINVAL and w0[1] > MJ_MINVAL and w0[1] < 1.0 - MJ_MINVAL:
+        if n_seg == 1 and w0[0] > seg_eps and w0[0] < 1.0 - seg_eps and w0[1] > seg_eps and w0[1] < 1.0 - seg_eps:
           p_seg = a + ab * w0[0]
           q_seg = c + (e - c) * w0[1]
           dif = q_seg - p_seg
@@ -1866,7 +1900,7 @@ def capsule_triangle(
             regime2 = True
             p_touch = p_seg
             break
-          if dst <= rbound and cnt < 8:
+          if dst <= rbound and cnt < 8 and (elem_owner < 0 or (elem_owner & (1 << (3 + k))) != 0):
             d_con = dst - capsule_radius - tri_radius
             contact_dist[cnt] = d_con
             contact_pos[cnt] = 0.5 * (p_seg + q_seg + nrm_i * (capsule_radius - tri_radius)) + t1
@@ -1932,13 +1966,14 @@ def capsule_triangle(
         q = w[1] * u1 + w[2] * u2
         dif = q - end
         dif = dif - nh * wp.dot(dif, nh)
-        if wp.dot(dif, dif) <= touch * touch and cnt < 8:
-          contact_dist[cnt] = dist
-          contact_pos[cnt] = end + nrm * (capsule_radius + 0.5 * dist) + t1
-          contact_normal[cnt] = nrm
-          cnt += 1
+        if wp.dot(dif, dif) <= touch * touch:
           nend += 1
-      if nend == 0 and cnt < 8:
+          if cnt < 8 and owns_tri_point(w, elem_owner, 1e-5):
+            contact_dist[cnt] = dist
+            contact_pos[cnt] = end + nrm * (capsule_radius + 0.5 * dist) + t1
+            contact_normal[cnt] = nrm
+            cnt += 1
+      if nend == 0 and cnt < 8 and owns_tri_point(tri_weights(p_touch, u0, u1, u2), elem_owner, 1e-5):
         contact_dist[cnt] = dist
         contact_pos[cnt] = p_touch + nrm * (capsule_radius + 0.5 * dist) + t1
         contact_normal[cnt] = nrm
@@ -1955,7 +1990,12 @@ def capsule_triangle(
   else:
     p = a if near_end == 0 else b
 
-  if dist <= margin:
+  owns_regime2 = (
+    (elem_owner < 0 or (elem_owner & (1 << (3 + win_edge))) != 0)
+    if win_edge >= 0
+    else owns_tri_point(tri_weights(p_touch, u0, u1, u2), elem_owner, 1e-5)
+  )
+  if dist <= margin and owns_regime2:
     contact_dist[cnt] = dist
     contact_pos[cnt] = p + nrm * (capsule_radius + 0.5 * dist) + t1
     contact_normal[cnt] = nrm
@@ -1971,7 +2011,7 @@ def capsule_triangle(
     if dst <= rbound:
       # an end cap touching the triangle has no reliable direction: use the exit normal
       nrm_o = dif / dst if dst > touch else nrm
-      if wp.dot(nrm_o, nrm) > 0.0:
+      if wp.dot(nrm_o, nrm) > 0.0 and owns_tri_point(w, elem_owner, 1e-5):
         d_con = dst - capsule_radius - tri_radius
         contact_dist[cnt] = d_con
         contact_pos[cnt] = other + nrm_o * (capsule_radius + 0.5 * d_con) + t1
@@ -2129,7 +2169,7 @@ def capsule_tetrahedron(
   v2: wp.vec3,
   v3: wp.vec3,
   tet_radius: float,
-) -> Tuple[bool, float, wp.vec3, wp.vec3]:
+) -> Tuple[bool, float, wp.vec3, wp.vec3, wp.vec3]:
   """Contact between a capsule (segment pa pb with radius, a sphere if pa = pb) and a tetrahedron.
 
   Port of capsuleTetrahedron from engine_collision_flex.c, the analytic counterpart of GJK/EPA:
@@ -2148,10 +2188,11 @@ def capsule_tetrahedron(
 
   Returns:
     - Whether the tetrahedron is nondegenerate (otherwise the distance is MJ_MAXVAL and the
-      position and normal are zero).
+      position, normal, and witness are zero).
     - Contact distance.
     - Contact position.
     - Contact normal, from the capsule to the tetrahedron.
+    - Closest witness point on the tetrahedron.
   """
   # volume relative to the edge lengths at v0, below which the face orientations are
   # ill-conditioned in single precision; both sides scale as length^3, which does not underflow
@@ -2161,7 +2202,7 @@ def capsule_tetrahedron(
   e3 = v3 - v0
   vol6 = wp.dot(wp.cross(e1, e2), e3)
   if wp.abs(vol6) <= 1.0e-6 * wp.length(e1) * wp.length(e2) * wp.length(e3):
-    return False, MJ_MAXVAL, wp.vec3(0.0), wp.vec3(0.0)
+    return False, MJ_MAXVAL, wp.vec3(0.0), wp.vec3(0.0), wp.vec3(0.0)
 
   # work relative to v0, limiting rounding at large coordinates
   a = pa - v0
@@ -2203,13 +2244,13 @@ def capsule_tetrahedron(
   dist = float(0.0)
   nrm = wp.vec3(0.0)
   p = a
+  q = a
 
   # separated: closest points between segment and tetrahedron faces, skipping the faces with the
   # segment on their inner side, since the closest point on the tetrahedron lies on a face with p on
   # its outer side (at least one, as the segment is outside)
   if t0 > t1:
     dist2 = float(MJ_MAXVAL)
-    q = a
     face = int(0)
     feature = int(0)
     for i in range(4):
@@ -2256,6 +2297,7 @@ def capsule_tetrahedron(
       j0, j1 = _tet_edge(edge)
       nseg, wseg0, wseg1 = _segment_weights(a, b, tet[j0], tet[j1])
       p = a + wp.where(nseg == 2, 0.5 * (wseg0[0] + wseg1[0]), wseg0[0]) * ab
+      q = tet[j0] + wp.where(nseg == 2, 0.5 * (wseg0[1] + wseg1[1]), wseg0[1]) * (tet[j1] - tet[j0])
 
     # face axis: deepest endpoint, or the middle of the clipped segment if parallel
     else:
@@ -2267,6 +2309,7 @@ def capsule_tetrahedron(
         p = b
       else:
         p = a + 0.5 * (t0 + t1) * ab
+      q = p - depth * nrm
 
   dist = dist - radius - tet_radius
-  return True, dist, v0 + p + nrm * (radius + 0.5 * dist), nrm
+  return True, dist, v0 + p + nrm * (radius + 0.5 * dist), nrm, v0 + q

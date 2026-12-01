@@ -2342,7 +2342,7 @@ def dphi2D(s0: float, l0: int, s1: float, l1: int, order: int, direction: int) -
 
 
 @wp.func
-def _tet_weights(p: wp.vec3, x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3) -> wp.vec4:
+def tet_weights(p: wp.vec3, x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3) -> wp.vec4:
   """Barycentric weights of the closest point on tetrahedron x0 x1 x2 x3 to p."""
   # solve p - x0 = sum_i w_i (x_i - x0) with Cramer's rule, done if p is inside
   e1 = x1 - x0
@@ -2442,7 +2442,7 @@ def flex_elem_weights(
   else:
     x2 = flexvert_xpos_in[worldid, vertadr + flex_elem[edata + 2]]
     x3 = flexvert_xpos_in[worldid, vertadr + flex_elem[edata + 3]]
-    w = _tet_weights(pos, x0, x1, x2, x3)
+    w = tet_weights(pos, x0, x1, x2, x3)
 
   # degenerate element: uniform weights
   for i in range(4):

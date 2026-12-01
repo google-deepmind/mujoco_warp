@@ -29,6 +29,8 @@ MJ_MAXCONPAIR = mujoco.mjMAXCONPAIR
 MJ_MINMU = mujoco.mjMINMU  # minimum friction
 MJ_MINAWAKE = mujoco.mjMINAWAKE  # minimum number of timesteps before sleeping
 FLEX_STIFFNESS_3D = 24  # flex_stiffness values per 3D element
+FLEX_OWNER_PASSIVE = 1 << 16  # passive discrete 2D/3D flex flag in flex_elemowner
+FLEX_OWNER_SHARED_BODY = 1 << 17  # unowned feature has owner sharing body with colliding geom/flex
 ROD_HINGE_SIZE = 10  # flex_bending values per 1D rod hinge record
 
 # maximum size (by number of edges) of an horizon in EPA algorithm
@@ -1873,6 +1875,9 @@ class Model:
     efm0_K_s_rowadr: row start address in scalar bending matrix             (nefm0vert,)
     efm0_K_s_colind: first DOF column indices in scalar bending matrix      (nefm0sK,)
     efm0_K_s_val: unscaled scalar bending stiffness entries                 (nefm0sK,)
+    flex_elemowner: bitmask of owned local vertices, edges, and faces       (nflexelem,)
+    flex_vertowner: local element index owning each flex vertex; -1 none    (nflexvert,)
+    flex_edgeowner: local element index owning each flex edge; -1 none      (nflexedge,)
   """
 
   nq: int
@@ -2484,6 +2489,9 @@ class Model:
   efm0_K_s_rowadr: array("nefm0vert", int)
   efm0_K_s_colind: array("nefm0sK", int)
   efm0_K_s_val: array("nefm0sK", float)
+  flex_elemowner: array("nflexelem", int)
+  flex_vertowner: array("nflexvert", int)
+  flex_edgeowner: array("nflexedge", int)
 
 
 class ContactType(enum.IntFlag):

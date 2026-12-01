@@ -40,7 +40,7 @@ def sphere_triangle_kernel(
   pos_out: wp.array[wp.vec3],
   normal_out: wp.array[wp.vec3],
 ):
-  dist, pos, normal = sphere_triangle(sphere_pos, sphere_radius, t1, t2, t3, tri_radius, margin)
+  dist, pos, normal = sphere_triangle(sphere_pos, sphere_radius, t1, t2, t3, tri_radius, margin, -1)
   dist_out[0] = dist
   pos_out[0] = pos
   normal_out[0] = normal
@@ -235,7 +235,7 @@ def box_triangle_kernel(
   pos_out: wp.array[collision_primitive_core.mat113],
   normal_out: wp.array[collision_primitive_core.mat113],
 ):
-  dist, pos, normal = collision_primitive_core.box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius, margin)
+  dist, pos, normal = collision_primitive_core.box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius, margin, -1)
   dist_out[0] = dist
   pos_out[0] = pos
   normal_out[0] = normal
@@ -454,6 +454,7 @@ def capsule_triangle_kernel(
     nbr0,
     nbr1,
     nbr2,
+    -1,
   )
   ncon_out[0] = ncon
   dist_out[0] = dist
@@ -996,7 +997,7 @@ def capsule_tetrahedron_kernel(
   pos_out: wp.array[wp.vec3],
   normal_out: wp.array[wp.vec3],
 ):
-  valid, dist, pos, normal = collision_primitive_core.capsule_tetrahedron(a, b, radius, v0, v1, v2, v3, tet_radius)
+  valid, dist, pos, normal, _ = collision_primitive_core.capsule_tetrahedron(a, b, radius, v0, v1, v2, v3, tet_radius)
   valid_out[0] = valid
   dist_out[0] = dist
   pos_out[0] = pos
