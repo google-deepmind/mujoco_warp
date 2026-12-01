@@ -1469,7 +1469,6 @@ def ccd_hfield_kernel_builder(
   geomtype2: int,
   gjk_iterations: int,
   epa_iterations: int,
-  hfield_reduce_contacts: bool,
   geomgeomid: int,
   warn_overflow: int,
 ):
@@ -1639,29 +1638,16 @@ def ccd_hfield_kernel_builder(
     )
     if planar:
       patch_dist, patch_pos, patch_normal = _hfield_plane_contacts(geom2, geomtype2, plane_face, margin + gap, tolerance)
-      selected_patch = wp.vec4i(-1)
-      patch_count = int(8)
-      if wp.static(hfield_reduce_contacts):
-        for slot in range(8):
-          if patch_dist[slot] >= margin + gap:
-            patch_dist[slot] = MJ_MAXVAL
-        patch_normals = wp.matrix_from_rows(
-          patch_normal, patch_normal, patch_normal, patch_normal, patch_normal, patch_normal, patch_normal, patch_normal
-        )
-        radius = geom_rbound[worldid % geom_rbound.shape[0], g2]
-        selected_patch = _hfield_contact_indices(
-          8,
-          patch_dist,
-          patch_pos,
-          patch_normals,
-          radius,
-          tolerance,
-        )
-        patch_count = 4
-      for k in range(patch_count):
-        slot = k
-        if wp.static(hfield_reduce_contacts):
-          slot = selected_patch[k]
+      for slot in range(8):
+        if patch_dist[slot] >= margin + gap:
+          patch_dist[slot] = MJ_MAXVAL
+      patch_normals = wp.matrix_from_rows(
+        patch_normal, patch_normal, patch_normal, patch_normal, patch_normal, patch_normal, patch_normal, patch_normal
+      )
+      radius = geom_rbound[worldid % geom_rbound.shape[0], g2]
+      selected_patch = _hfield_contact_indices(8, patch_dist, patch_pos, patch_normals, radius, tolerance)
+      for k in range(4):
+        slot = selected_patch[k]
         if slot < 0:
           break
         write_contact(
@@ -1861,19 +1847,11 @@ def ccd_hfield_kernel_builder(
     if count == 0:
       return
 
-    selected = wp.vec4i(-1)
-    output_count = count
-    if wp.static(hfield_reduce_contacts):
-      # Collision tolerance is a length, including when comparing changes in contact normal.
-      radius = geom_rbound[worldid % geom_rbound.shape[0], g2]
-      selected = _hfield_contact_indices(
-        count, hfield_contact_dist, hfield_contact_pos, hfield_contact_normal, radius, tolerance
-      )
-      output_count = wp.min(count, 4)
-    for k in range(output_count):
-      index = k
-      if wp.static(hfield_reduce_contacts):
-        index = selected[k]
+    # Collision tolerance is a length, including when comparing changes in contact normal.
+    radius = geom_rbound[worldid % geom_rbound.shape[0], g2]
+    selected = _hfield_contact_indices(count, hfield_contact_dist, hfield_contact_pos, hfield_contact_normal, radius, tolerance)
+    for k in range(wp.min(count, 4)):
+      index = selected[k]
       if index < 0:
         break
       dist = hfield_contact_dist[index]
@@ -2774,9 +2752,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         _hfield_pair_group, dim=d.naconmax, inputs=[d.ncollision, ctx.hfield_slot, ctx.hfield_offset], outputs=[ctx.hfield_pair]
       )
       wp.launch(
-        ccd_hfield_kernel_builder(
-          g1, g2, m.opt.ccd_iterations, epa_iterations, m.opt.hfield_reduce_contacts, geomgeomid, int(m.opt.warn_overflow)
-        ),
+        ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow)),
         dim=min(d.naconmax, d.nworld * count),
         block_dim=m.block_dim.hfield_ccd,
         inputs=[

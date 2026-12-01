@@ -1754,7 +1754,7 @@ class CollisionTest(parameterized.TestCase):
       nworld=nworld,
       nconmax=64,
       njmax=256,
-      overrides={"hfield_data": heights.ravel(), "opt.hfield_reduce_contacts": False},
+      overrides={"hfield_data": heights.ravel()},
     )
     qpos = np.tile([0.726923525, -0.945993423, 0.017651435, 0.983140528, 0.113058381, -0.006711946, -0.143553033], (nworld, 1))
     if nworld == 2:
@@ -1941,9 +1941,8 @@ class CollisionTest(parameterized.TestCase):
       np.testing.assert_array_equal(total.numpy(), [expected_total])
       np.testing.assert_array_equal(pairs.numpy(), expected_pairs)
 
-  @parameterized.parameters(False, True)
-  def test_hfield_maxconpair(self, reduce_contacts):
-    _, mjd, m, d = test_data.fixture(
+  def test_hfield_maxconpair(self):
+    _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <asset>
@@ -1963,23 +1962,20 @@ class CollisionTest(parameterized.TestCase):
       """,
       keyframe=0,
     )
-    self.assertTrue(m.opt.hfield_reduce_contacts)
-    m.opt.hfield_reduce_contacts = reduce_contacts
-
     d.nacon.fill_(-1)
     mjw.collision(m, d)
 
-    np.testing.assert_equal(d.nacon.numpy()[0], 4 if reduce_contacts else mjd.ncon)
+    np.testing.assert_equal(d.nacon.numpy()[0], 4)
     self.assertTrue(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
 
-  @parameterized.product(nworld=(1, 2), reduce_contacts=(False, True))
-  def test_hfield_sparse_subgrid_contacts(self, nworld, reduce_contacts):
+  @parameterized.parameters(1, 2)
+  def test_hfield_sparse_subgrid_contacts(self, nworld):
     """Tests that non-colliding prisms in the subgrid do not starve active contacts."""
     # The box is rotated 45 deg, so its subgrid is a large square while the box itself only
     # occupies the diagonal: 1458 prisms, of which more than MJ_MAXCONPAIR are in contact.
     # A ridge along the diagonal keeps the terrain non-planar, so every prism is searched.
     x, y = np.meshgrid(np.linspace(-1.0, 1.0, 40), np.linspace(-1.0, 1.0, 40))
-    _, mjd, m, d = test_data.fixture(
+    _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <asset>
@@ -1998,7 +1994,6 @@ class CollisionTest(parameterized.TestCase):
       overrides={"hfield_data": (0.02 - 0.01 * np.abs(x - y)).astype(np.float32).ravel()},
     )
 
-    m.opt.hfield_reduce_contacts = reduce_contacts
     if nworld == 2:
       # Vary world 1 so it does not collide.
       qpos = d.qpos.numpy()
@@ -2012,19 +2007,19 @@ class CollisionTest(parameterized.TestCase):
     mjw.collision(m, d)
 
     nacon = d.nacon.numpy()[0]
-    np.testing.assert_equal(nacon, 4 if reduce_contacts else mjd.ncon)
+    np.testing.assert_equal(nacon, 4)
     np.testing.assert_equal(d.contact.worldid.numpy()[:nacon], 0)
     self.assertTrue(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
 
     if nworld == 2:
       self.assertFalse(d.overflow.numpy()[1] & types.OverflowType.HFIELD)
 
-  @parameterized.product(nworld=(1, 2), reduce_contacts=(False, True))
-  def test_hfield_sparse_subgrid_no_overflow(self, nworld, reduce_contacts):
+  @parameterized.parameters(1, 2)
+  def test_hfield_sparse_subgrid_no_overflow(self, nworld):
     """Tests that non-colliding prisms in the subgrid do not report an overflow."""
     # As above at a coarser resolution: 72 prisms, far fewer than MJ_MAXCONPAIR in contact.
     x, y = np.meshgrid(np.linspace(-1.0, 1.0, 9), np.linspace(-1.0, 1.0, 9))
-    _, mjd, m, d = test_data.fixture(
+    _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <asset>
@@ -2043,7 +2038,6 @@ class CollisionTest(parameterized.TestCase):
       overrides={"hfield_data": (0.02 - 0.01 * np.abs(x - y)).astype(np.float32).ravel()},
     )
 
-    m.opt.hfield_reduce_contacts = reduce_contacts
     if nworld == 2:
       # Vary world 1 so it does not collide.
       qpos = d.qpos.numpy()
@@ -2058,7 +2052,7 @@ class CollisionTest(parameterized.TestCase):
 
     nacon = d.nacon.numpy()[0]
     # The coarse ridge meets the box along a line, which reduction keeps as its two ends.
-    np.testing.assert_equal(nacon, 2 if reduce_contacts else mjd.ncon)
+    np.testing.assert_equal(nacon, 2)
     np.testing.assert_equal(d.contact.worldid.numpy()[:nacon], 0)
     self.assertFalse(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
 

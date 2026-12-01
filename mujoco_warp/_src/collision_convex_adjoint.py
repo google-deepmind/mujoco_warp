@@ -525,7 +525,7 @@ def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = No
   gjk_iterations = int(m.opt.ccd_iterations)
   epa_iterations = int(m.opt.ccd_iterations)
   if nprobe is None:
-    maxconpair = (4 if m.opt.hfield_reduce_contacts else MJ_MAXCONPAIR) if nhfield else 1
+    maxconpair = 4 if nhfield else 1
     nprobe = min(naconmax, max(maxconpair * d.naccdmax, 1)) if nhfield or needs_convex_probe else 0
     if (GeomType.CAPSULE, GeomType.CYLINDER) in pairs and not (m.opt.disableflags & DisableBit.MULTICCD):
       nprobe = naconmax  # Each retained clipped point recovers the pair's feature independently.
