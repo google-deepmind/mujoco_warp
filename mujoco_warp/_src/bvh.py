@@ -232,8 +232,7 @@ def _compute_bvh_bounds(
     did = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
     if did >= 0:
       size = hfield_bounds_size[did]
-      hfield_center = pos + rot[:, 2] * size[2]
-      lower_bound, upper_bound = _compute_box_bounds(hfield_center, rot, size)
+      lower_bound, upper_bound = _compute_box_bounds(pos, rot, size)
     else:
       lower_bound = pos
       upper_bound = pos
@@ -660,6 +659,71 @@ def _optimize_hfield_mesh(
   return np.array(points_list, dtype=np.float32), np.array(indices_list, dtype=np.int32)
 
 
+def _add_hfield_base(
+  points: np.ndarray,
+  indices: np.ndarray,
+  data: np.ndarray,
+  nr: int,
+  nc: int,
+  sz: np.ndarray,
+  width: float,
+  height: float,
+) -> tuple[np.ndarray, np.ndarray]:
+  """Closes the heightfield surface into the solid prism that mj_ray intersects.
+
+  MuJoCo treats a heightfield as a solid: a base box from -size[3] to 0 plus side walls that rise
+  to the elevation profile along the border. Adds those walls and the bottom face with outward
+  winding so that back-face culling keeps them.
+  """
+  base = float(sz[3])
+  if base <= 0.0:
+    return points, indices
+
+  offset = points.shape[0]
+  extra = []
+  tris = [indices]
+
+  def border(rows, cols):
+    top, bot = [], []
+    for r, c in zip(rows, cols):
+      x = sz[0] * (float(c) / width - 1.0)
+      y = sz[1] * (float(r) / height - 1.0)
+      top.append(offset + len(extra))
+      extra.append((x, y, float(data[r, c]) * sz[2]))
+      bot.append(offset + len(extra))
+      extra.append((x, y, -base))
+    return top, bot
+
+  def add_quad(a, b, c, d, outward):
+    for tri in ((a, b, c), (a, c, d)):
+      p0, p1, p2 = (np.array(extra[i - offset], dtype=np.float64) for i in tri)
+      if np.dot(np.cross(p1 - p0, p2 - p0), outward) < 0.0:
+        tri = (tri[0], tri[2], tri[1])
+      tris.append(np.array(tri, dtype=np.int32))
+
+  r_all = np.arange(nr)
+  c_all = np.arange(nc)
+  walls = (
+    (np.zeros(nc, dtype=int), c_all, (0.0, -1.0, 0.0)),
+    (np.full(nc, nr - 1), c_all, (0.0, 1.0, 0.0)),
+    (r_all, np.zeros(nr, dtype=int), (-1.0, 0.0, 0.0)),
+    (r_all, np.full(nr, nc - 1), (1.0, 0.0, 0.0)),
+  )
+  corners = []
+  for rows, cols, outward in walls:
+    top, bot = border(rows, cols)
+    for i in range(len(top) - 1):
+      add_quad(top[i], top[i + 1], bot[i + 1], bot[i], np.array(outward))
+    corners.append((bot[0], bot[-1]))
+
+  # bottom face: corners of the first two walls are (r0 c0, r0 cN) and (rN c0, rN cN)
+  (b00, b0n), (bn0, bnn) = corners[0], corners[1]
+  add_quad(b00, b0n, bnn, bn0, np.array((0.0, 0.0, -1.0)))
+
+  points = np.concatenate([points, np.asarray(extra, dtype=np.float32)])
+  return points, np.concatenate(tris).astype(np.int32)
+
+
 def build_hfield_bvh(
   mjm: mujoco.MjModel,
   hfieldid: int,
@@ -687,9 +751,10 @@ def build_hfield_bvh(
     width,
     height,
   )
-  pmin = np.min(points, axis=0)
-  pmax = np.max(points, axis=0)
-  half = 0.5 * (pmax - pmin)
+  points, indices = _add_hfield_base(points, indices, data, nr, nc, sz, width, height)
+
+  # bounds are centered on the geom frame, see _compute_bvh_bounds
+  half = np.max(np.abs(points), axis=0)
 
   points = wp.array(points, dtype=wp.vec3)
   indices = wp.array(indices, dtype=wp.int32)
