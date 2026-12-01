@@ -7365,8 +7365,9 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
     m.tendon_limited_adr.size if lim else 0,
   )
   outputs = [d.tree_island, island_parent, tree_nrow]
-  contact_stream = side_stream(d.qacc.device)
-  if on and not (flags & DisableBit.CONTACT):
+  contacts = on and not (flags & DisableBit.CONTACT)
+  contact_stream = side_stream(d.qacc.device) if contacts else None
+  if contacts:
     with wp.ScopedStream(contact_stream):
       wp.launch(
         _island_discover_contacts(m.opt.cone, m.flg_adhesion),
@@ -7450,7 +7451,7 @@ def make_constraint(m: types.Model, d: types.Data):
     dense = (groups.island_dense, groups.dof_densecol, d.efc.J)
     # an island's rows of each class take places from its cursor: any launch order; contact rows
     # beside the others (a second stream while capturing)
-    discover_stream = side_stream(d.qacc.device)
+    discover_stream = None if m.opt.disableflags & types.DisableBit.CONTACT else side_stream(d.qacc.device)
     with wp.ScopedStream(discover_stream):
       _make_rows(m, d, efc_nnz, *rows, *dense, contacts=True)
     _make_rows(m, d, efc_nnz, *rows, *dense, contacts=False)
