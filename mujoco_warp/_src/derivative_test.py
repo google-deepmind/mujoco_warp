@@ -27,6 +27,8 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import derivative
 from mujoco_warp._src import forward
+from mujoco_warp._src import passive
+from mujoco_warp._src import solver as solver_mod
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 
@@ -2739,6 +2741,126 @@ class DerivativeTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(d.qfrc_spring.numpy()[0], d.qfrc_spring.numpy()[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(
+    solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
+    nworld=(1, 2),
+  )
+  def test_eff_contact_gpu_aggregation(self, solver, nworld):
+    """Tests GPU support-group passive contact aggregation parity, compression, and mixed worklists."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" iterations="200" tolerance="1e-10"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="3" friction="0.6 0.005 0.0001"/>
+          <body name="ball" pos="0.01 -0.01 0.08">
+            <freejoint/>
+            <geom type="sphere" size="0.055" mass="0.5" condim="3" friction="0.6 0.005 0.0001"/>
+          </body>
+          <flexcomp name="dense_pad" type="grid" count="6 6 2" cellcount="2 2 1"
+                    spacing="0.025 0.025 0.025" pos="0 0 0.014" dim="3" radius="0.005"
+                    mass="0.6" dof="trilinear">
+            <contact passive="true" selfcollide="none" condim="3" friction="0.6 0.005 0.0001"/>
+            <elasticity young="5e3" poisson="0.3" damping="0.02"/>
+          </flexcomp>
+          <flexcomp name="cloth" type="grid" count="2 2 1" spacing="0.08 0.08 0.08"
+                    pos="0.5 0 0.004" euler="10 15 0" dim="2" radius="0.01" mass="0.2">
+            <contact passive="true" selfcollide="none" condim="1"/>
+            <elasticity young="1e3" poisson="0.3" thickness="0.002" elastic2d="stretch" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver},
+      nworld=nworld,
+      nconmax=512,
+    )
+    qvel_init = np.tile(0.2 * np.sin(np.arange(mjm.nv, dtype=np.float32)), (nworld, 1))
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] -= 0.002
+      qvel_init[1] = qvel_init[0] * 1.3 - 0.1
+      d.qpos.assign(qpos)
+    d.qvel.assign(qvel_init)
+
+    for arr in (d.qfrc_spring, d.qfrc_damper, d.efm_c, d.qacc_smooth, d.qacc):
+      arr.fill_(wp.inf)
+    mjw.forward(m, d)
+    efm_con_raw = passive.build_efm_contact(m, d)
+    efm_con_agg = passive.aggregate_efm_contact(m, d, efm_con_raw)
+
+    ndense = int(efm_con_agg.ndense.numpy()[0])
+    nrank1 = int(efm_con_agg.nrank1.numpy()[0])
+    raw_active = int(np.sum((efm_con_raw[2].numpy() > 0.0) & (efm_con_raw[4].numpy() > 0)))
+    # Dense trilinear pad rows collapse into a small number of support blocks while isolated
+    # cloth contacts exercise the rank-1 worklist simultaneously.
+    self.assertGreater(ndense, 0)
+    self.assertGreater(nrank1, 0)
+    self.assertLess(ndense + nrank1, raw_active // 2)
+
+    # 1. eff_mul_m parity: aggregated vs unaggregated raw 5-tuple (with and without world skip)
+    vec_np = np.cos(np.arange(nworld * m.nv, dtype=np.float32)).reshape(nworld, m.nv)
+    vec = wp.array(vec_np, dtype=float)
+    res_agg = wp.zeros((nworld, m.nv), dtype=float)
+    res_raw = wp.zeros((nworld, m.nv), dtype=float)
+    derivative.eff_mul_m(m, d, res_agg, vec, efm_con=efm_con_agg)
+    derivative.eff_mul_m(m, d, res_raw, vec, efm_con=efm_con_raw)
+    mul_scale = max(1.0, float(np.abs(res_raw.numpy()).max()))
+    np.testing.assert_allclose(res_agg.numpy(), res_raw.numpy(), rtol=1e-4, atol=1e-5 * mul_scale)
+
+    if nworld == 2:
+      skip = wp.array([True, False], dtype=bool)
+      res_agg_s = wp.zeros((nworld, m.nv), dtype=float)
+      res_raw_s = wp.zeros((nworld, m.nv), dtype=float)
+      derivative.eff_mul_m(m, d, res_agg_s, vec, skip=skip, efm_con=efm_con_agg)
+      derivative.eff_mul_m(m, d, res_raw_s, vec, skip=skip, efm_con=efm_con_raw)
+      np.testing.assert_allclose(res_agg_s.numpy(), res_raw_s.numpy(), rtol=1e-4, atol=1e-5 * mul_scale)
+
+    # 2. eff_prec_fold parity: aggregated block diagonals vs raw rank-1
+    tw_agg = wp.zeros((nworld, m.nv), dtype=float)
+    tw_raw = wp.zeros((nworld, m.nv), dtype=float)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_agg, efm_con=efm_con_agg)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_raw, efm_con=efm_con_raw)
+    tw_scale = max(1.0, float(np.abs(tw_raw.numpy()).max()))
+    np.testing.assert_allclose(tw_agg.numpy(), tw_raw.numpy(), rtol=1e-4, atol=1e-5 * tw_scale)
+
+    # 3. Newton dense Hessian assembly parity: aggregated blocks vs raw rank-1
+    done = wp.zeros(nworld, dtype=bool)
+    h_agg = wp.zeros((nworld, m.nv_pad, m.nv_pad), dtype=float)
+    h_raw = wp.zeros((nworld, m.nv_pad, m.nv_pad), dtype=float)
+    solver_mod._add_discrete_metric_h(m, d, h_agg, done, efm_con=efm_con_agg)
+    solver_mod._add_discrete_metric_h(m, d, h_raw, done, efm_con=efm_con_raw)
+    h_scale = max(1.0, float(np.abs(h_raw.numpy()).max()))
+    np.testing.assert_allclose(h_agg.numpy(), h_raw.numpy(), rtol=1e-4, atol=1e-5 * h_scale)
+
+    # 4. Full forward dynamics parity against C MuJoCo
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    qfrc_spring = d.qfrc_spring.numpy()
+    qfrc_damper = d.qfrc_damper.numpy()
+    efm_c = d.efm_c.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      mjd.qpos[:] = qpos_np[w]
+      mjd.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd)
+      for name, w_arr, c_arr in (
+        ("qfrc_spring", qfrc_spring[w], mjd.qfrc_spring),
+        ("qfrc_damper", qfrc_damper[w], mjd.qfrc_damper),
+        ("efm_c", efm_c[w], mjd.efm_c),
+        ("qacc_smooth", qacc_smooth[w], mjd.qacc_smooth),
+        ("qacc", qacc[w], mjd.qacc),
+      ):
+        scale = max(1.0, float(np.abs(c_arr).max()))
+        np.testing.assert_allclose(w_arr, c_arr, rtol=5e-3, atol=2e-3 * scale, err_msg=f"{name} mismatch")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+    self.assertIsNotNone(passive.build_efm_con(m, d).B_pool)
 
   @parameterized.parameters(1, 2)
   def test_eff_contact_force_and_jacobian(self, nworld):
