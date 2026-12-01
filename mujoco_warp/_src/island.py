@@ -1674,6 +1674,11 @@ def _is_root(active: int, parent: int, tree: int) -> int:
 
 
 @wp.func
+def _granted(size: int, need: int, cap: int) -> int:
+  return wp.where(need <= cap, size, 0)
+
+
+@wp.func
 def _island_rows_fit(nrow: int, rowadr: int, rowmax: int) -> int:
   """An island's rows below rowmax: nefc overflow drops the rest (its last contacts first)."""
   return wp.min(nrow, wp.max(rowmax - rowadr, 0))
@@ -1772,6 +1777,7 @@ def _island_world(ntree: int, chunk: int):
     dof_treeid: wp.array[int],
     tree_dofadr: wp.array[int],
     tree_dofnum: wp.array[int],
+    max_efc_J_rownnz: int,
     # Data in:
     tree_awake_in: wp.array2d[int],
     njmax_in: int,
@@ -2042,28 +2048,51 @@ def _island_world(ntree: int, chunk: int):
     for i in range(nisland + lane, ntree, lanes):
       island_group_out[worldid, i] = -1
 
-    # dense row blocks, ahead of the sparse rows from the world's first 16-byte boundary in efc.J
+    # dense row blocks, ahead of the sparse rows from the world's first 16-byte boundary in efc.J. A
+    # group's sparse rows take at most nrow * min(nv, max_efc_J_rownnz) nonzeros: blocks are granted
+    # while they fit beside that bound for the rows that stay sparse, so a world whose rows fit
+    # sparse fits; a block takes no fewer nonzeros than its rows would sparse, so the granted blocks
+    # are the first candidates
     dsize = acc
     dbase = tdofnum
-    dadr = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
+    dgrow = ndof
+    dext = tisland
+    cap = efc_J_out.shape[2]
+    sparse = int(0)
     for gc in range(NCH):
       g0 = gc * K
       wp.tile_assign(dsize, wp.tile_zeros(shape=K, dtype=int))
       for k in range(lane, wp.min(K, ngroup - g0), lanes):
         i = g0 + k
-        if _dense_width(group_nv_out[worldid, i], wide) > 0 and group_nisland_out[worldid, i] > 0:
-          _tile_set(dsize, k, group_nefc_out[worldid, i] * dense_stride(group_nv_out[worldid, i]))
+        _tile_set(dsize, k, group_nefc_out[worldid, i] * wp.min(group_nv_out[worldid, i], max_efc_J_rownnz))
+      _block_sync()
+      sparse += wp.tile_sum(dsize)[0]
+      _block_sync()
+    dadr = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
+    need = dadr + sparse
+    for gc in range(NCH):
+      g0 = gc * K
+      wp.tile_assign(dsize, wp.tile_zeros(shape=K, dtype=int))
+      wp.tile_assign(dext, wp.tile_zeros(shape=K, dtype=int))
+      for k in range(lane, wp.min(K, ngroup - g0), lanes):
+        i = g0 + k
+        n = group_nv_out[worldid, i]
+        if _dense_width(n, wide) > 0 and group_nisland_out[worldid, i] > 0:
+          nrow = group_nefc_out[worldid, i]
+          _tile_set(dsize, k, nrow * dense_stride(n))
+          _tile_set(dext, k, nrow * (dense_stride(n) - wp.min(n, max_efc_J_rownnz)))
       _block_sync()
       wp.tile_assign(dbase, wp.tile_map(wp.add, wp.tile_scan_exclusive(dsize), wp.tile_full(K, dadr, dtype=int)))
+      wp.tile_assign(dgrow, wp.tile_map(wp.add, wp.tile_scan_inclusive(dext), wp.tile_full(K, need, dtype=int)))
+      _block_sync()
       for k in range(lane, wp.min(K, ntree - g0), lanes):
         i = g0 + k
         block = wp.vec4i(0)
-        if i < ngroup and dsize[k] > 0:
-          # a block past the nonzero capacity keeps sparse rows
-          if dbase[k] + dsize[k] <= efc_J_out.shape[2]:
-            block = wp.vec4i(group_nv_out[worldid, i], dbase[k], group_nefc_out[worldid, i], group_iefcadr_out[worldid, i])
+        if i < ngroup and dsize[k] > 0 and dgrow[k] <= cap:
+          block = wp.vec4i(group_nv_out[worldid, i], dbase[k], group_nefc_out[worldid, i], group_iefcadr_out[worldid, i])
         group_dense_out[worldid, i] = block
-      dadr += wp.tile_sum(dsize)[0]
+      dadr += wp.tile_sum(wp.tile_map(_granted, dsize, dgrow, wp.tile_full(K, cap, dtype=int)))[0]
+      need += wp.tile_sum(dext)[0]
       _block_sync()
     if lane == 0:
       # the sparse rows' nonzeros follow the dense blocks
@@ -2174,6 +2203,7 @@ def island_layout(
       m.dof_treeid,
       m.tree_dofadr,
       m.tree_dofnum,
+      m.max_efc_J_rownnz,
       d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None,
       d.njmax,
       tree_nrow,

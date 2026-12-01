@@ -841,6 +841,22 @@ class IslandSolverTest(parameterized.TestCase):
     # the same solve up to the order of atomic sums
     np.testing.assert_allclose(results[0], results[1], rtol=1e-5, atol=1e-6)
 
+  def test_dense_rows_budget(self):
+    """Dense rows leave room for the rows staying sparse: no overflow where all-sparse rows fit."""
+    # pairs of 1-DOF trees in contact, groups of 16 DOFs: a dense row takes 16 nonzeros, a sparse
+    # one two
+    bodies = "".join(
+      f'<body pos="{i // 2 * 0.5 + i % 2 * 0.1} 0 0"><joint type="slide"/><geom size=".06"/></body>' for i in range(128)
+    )
+    xml = f'<mujoco><option jacobian="sparse"/><worldbody>{bodies}</worldbody></mujoco>'
+    mjm, mjd, _, _ = test_data.fixture(xml=xml)
+    # exactly the nonzeros of the rows in world order
+    _, _, m, d = test_data.fixture(xml=xml, overrides={"opt.island_solve": True}, njmax_nnz=int(mjd.efc_J_rownnz.sum()))
+    self.assertTrue(island.island_rows(m))
+    mjw.forward(m, d)
+    self.assertEqual(d.overflow.numpy()[0] & int(mjw.OverflowType.NJMAX_NNZ), 0)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-3 * np.abs(mjd.qacc).max())
+
   def test_njmax_nnz_overflow(self):
     """Island rows past their sparse storage stay empty: no stale layout, as rows in world order."""
     self.enterContext(mock.patch.object(island, "MIN_NV", 0))
