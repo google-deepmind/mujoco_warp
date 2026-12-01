@@ -664,7 +664,7 @@ class CollisionContext:
     spec_pair_table: open-addressed pair hash table (table_size,)
     spec_fast_cid: compacted fast broadphase pairs  (naconmax,)
     spec_pair_state: per-pair speculative state     (naconmax,)
-    spec_state: speculative pass counters           (5,)
+    spec_state: speculative pass counters           (4,)
   """
 
   collision_pair: wp.array

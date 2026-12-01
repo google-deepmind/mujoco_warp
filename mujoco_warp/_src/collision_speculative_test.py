@@ -1793,8 +1793,32 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     self.assertTrue(any(set(c["geom"]) == {0, 2} for c in got))
     self.assertTrue(any(set(c["geom"]) == {1, 3} and bool(c["type"] & int(ContactType.SPECULATIVE)) for c in got))
 
+  def test_box_box_yawed_edge_on_face_multicontact(self):
+    """Test speculative BOX-BOX multicontact tests both edge-face orders (yawed edge on slab)."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <compiler eulerseq="zyx"/>
+        <option timestep="0.01" gravity="0 0 0">
+          <flag speculative="enable"/>
+        </option>
+        <worldbody>
+          <geom name="slab" type="box" size="1 1 0.02"/>
+          <body name="tilted_box" pos="0 0 0.25" euler="30 0 45">
+            <freejoint/>
+            <geom name="box_geom" type="box" size="0.04 0.04 0.04" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mjd.qvel[2] = -50.0
+    _sync_state(mjm, mjd, m, d)
+    _assert_contact_parity(self, mjd, d)
+    self.assertEqual(len(_extract_world_contacts(d)), 2)
+
   def test_ccd_overflow_clamping(self):
-    """Test OverflowType.CCD clamping when naccdmax is smaller than multicontact pairs."""
+    """Test per-thread multiccd scratch reuse (naccdmax=1) and CCD overflow (naccdmax=0)."""
     mjm, mjd, m, _ = test_data.fixture(
       xml="""
       <mujoco>
@@ -1818,13 +1842,22 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     )
     mjd.qvel[2] = -50.0
     mjd.qvel[8] = -50.0
-    d = mjw.put_data(mjm, mjd, naccdmax=1)
-    d.overflow.zero_()
-    _fill_contact_outputs(d)
-    mjw.collision(m, d)
-    self.assertTrue(bool(int(d.overflow.numpy()[0]) & int(OverflowType.CCD)))
-    # At least one pair succeeds cleanly without out-of-bounds crash
-    self.assertGreaterEqual(len(_extract_world_contacts(d)), 1)
+
+    # naccdmax=1: grid-stride reuses thread 0's scratch row across both pairs without overflow
+    d_reuse = mjw.put_data(mjm, mjd, naccdmax=1)
+    d_reuse.overflow.zero_()
+    _fill_contact_outputs(d_reuse)
+    mjw.collision(m, d_reuse)
+    self.assertFalse(bool(int(d_reuse.overflow.numpy()[0]) & int(OverflowType.CCD)))
+    self.assertEqual(len(_extract_world_contacts(d_reuse)), 8)
+
+    # naccdmax=0: sets OverflowType.CCD and falls back cleanly to 1-point contacts
+    d_zero = mjw.put_data(mjm, mjd, naccdmax=0)
+    d_zero.overflow.zero_()
+    _fill_contact_outputs(d_zero)
+    mjw.collision(m, d_zero)
+    self.assertTrue(bool(int(d_zero.overflow.numpy()[0]) & int(OverflowType.CCD)))
+    self.assertEqual(len(_extract_world_contacts(d_zero)), 2)
 
   @parameterized.parameters("dense", "sparse")
   def test_elliptic_newton_positive_speculative_dist(self, jacobian: str):

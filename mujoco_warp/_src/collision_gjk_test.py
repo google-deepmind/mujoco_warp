@@ -1937,6 +1937,7 @@ class GJKTest(parameterized.TestCase):
         geom2,
         type1,
         type2,
+        False,
       )
       ncon_out[0] = ncon
       for i in range(ncon):

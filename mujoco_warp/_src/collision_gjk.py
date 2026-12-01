@@ -2496,6 +2496,7 @@ def multicontact_from_features(
   geom2: Geom,
   geomtype1: int,
   geomtype2: int,
+  speculative: bool,
 ) -> Tuple[int, mat43, mat43, wp.vec4]:
   """Recover clipped contacts from precomputed GJK/EPA feature indices.
 
@@ -2546,10 +2547,9 @@ def multicontact_from_features(
     # align with a face
     geom2_first = (nface2 < nface1 or nnorms2 == 0) and nface2 < 3 and nnorms1 > 0
 
-    # box-box pairs test the edges of one box only: MuJoCo collides two boxes with its box-box
-    # collider, which keeps one contact in most poses where the edges of the other box align
-    # with a face
-    ntest = wp.where(geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX, 1, 2)
+    # discrete box-box pairs test one box's edges only (matching mjc_BoxBox); speculative
+    # box-box calls mjc_multicontact directly in MuJoCo C and tests both orders
+    ntest = wp.where(not speculative and geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX, 1, 2)
 
     # the second test also skips faces within the edge tolerance of perpendicular to the
     # collision direction, as _aligned_faces does: the float32 contact normal can be a degree or
@@ -2703,6 +2703,7 @@ def multicontact(
     geom2,
     geomtype1,
     geomtype2,
+    False,
   )
 
 

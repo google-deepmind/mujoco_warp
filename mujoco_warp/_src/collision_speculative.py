@@ -66,10 +66,9 @@ _MAX_CA_ITERATIONS = 16
 
 # Indices into CollisionContext.spec_state
 _SPEC_NFAST = 0
-_SPEC_NCCD = 1
-_SPEC_ANY_HIT = 2
-_SPEC_NACON_START = 3
-_SPEC_NACON_DISCRETE = 4
+_SPEC_ANY_HIT = 1
+_SPEC_NACON_START = 2
+_SPEC_NACON_DISCRETE = 3
 
 # Per-pair state values in CollisionContext.spec_pair_state
 _PAIR_PENDING = 0
@@ -92,7 +91,7 @@ def prepare_speculative_context(
   ctx.spec_pair_table = wp.full(table_size, -1, dtype=int)
   ctx.spec_fast_cid = wp.empty(d.naconmax, dtype=int)
   ctx.spec_pair_state = wp.empty(d.naconmax, dtype=int)
-  ctx.spec_state = wp.zeros(5, dtype=int)
+  ctx.spec_state = wp.zeros(4, dtype=int)
 
   # Ensure multicontact scratch arrays cover both discrete convex and speculative pair types
   npolygonmax, nmeshdegmax = multiccd_scratch_dims(m, convex_pairs, speculative=True)
@@ -489,6 +488,7 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
       else:
         gmat = quat_to_mat(geom_xquat_in[worldid, g3])
         if wp.static(has_mesh) and g3_type == GeomType.MESH:
+          # TODO(team): use mesh BVH traversal instead of linear triangle scan for high-poly meshes
           ray_dist, _ray_n = ray_mesh(
             nmeshface,
             mesh_vertadr,
@@ -642,7 +642,6 @@ def _init_speculative_pass(
 ):
   """Reset per-pass counters and snapshot discrete contact count."""
   spec_state_out[_SPEC_NFAST] = 0
-  spec_state_out[_SPEC_NCCD] = 0
   spec_state_out[_SPEC_ANY_HIT] = 0
   spec_state_out[_SPEC_NACON_DISCRETE] = wp.min(nacon_in[0], naconmax_in)
   if reset_start_in != 0:
@@ -992,7 +991,7 @@ def _speculative_narrowphase(
       dp1 = dx1 + wp.cross(dw1, x1 - obj1.pos) if s1 > 0.0 else wp.vec3(0.0)
       dp2 = dx2 + wp.cross(dw2, x2 - obj2.pos) if s2 > 0.0 else wp.vec3(0.0)
       vn = wp.dot(normal, dp1 - dp2)
-      closing_dist = wp.max(vn, safe_div(dist0 - dist, t))
+      closing_dist = wp.max(vn, (dist0 - dist) / wp.max(t, MJ_MINVAL))
 
       # Linear extrapolation fallback if the iteration cap was reached
       if dist - target > rel_tol:
@@ -1014,7 +1013,8 @@ def _speculative_narrowphase(
         if supports_multiccd(type1, type2):
           do_multiccd = True if wp.static(use_multiccd) else ((type1 == GeomType.PLANE) or (type2 == GeomType.PLANE))
           if do_multiccd and multiccd_polygon_in.shape[1] > 0 and multiccd_n1_in.shape[1] > 0:
-            nccd_slot = wp.atomic_add(spec_state_out, _SPEC_NCCD, 1)  # kernel_analyzer: ignore[atomic]
+            # Reuse one L2-hot scratch row per thread across grid-stride iterations
+            nccd_slot = wp.tid()
             if nccd_slot < naccdmax_in:
               if wp.static(has_mesh):
                 if type1 == GeomType.MESH:
@@ -1080,6 +1080,7 @@ def _speculative_narrowphase(
                 obj2,
                 type1,
                 type2,
+                True,
               )
               for i in range(nx):
                 x1_all[i] = x1_all[i] - 0.5 * pad * normal
@@ -1387,6 +1388,8 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
     int(m.opt.warn_overflow),
   )
   spec_grid = ccd_grid_size(spec_k, d.naconmax, d.ncollision.device)
+  if (use_multiccd or has_plane) and d.naccdmax > 0:
+    spec_grid = min(spec_grid, d.naccdmax)
   wp.launch(
     spec_k,
     dim=spec_grid,
