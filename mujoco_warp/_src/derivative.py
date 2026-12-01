@@ -3933,7 +3933,7 @@ def _eff_mul_efm0_K_scalar(check_skip: bool, is_shift: bool):
     else:
       s1 = 0.0 if (opt_disableflags & DisableBit.SPRING) else timestep * timestep
       s2 = 0.0 if (opt_disableflags & DisableBit.DAMPER) else timestep
-      scale = s1 + s2 * flex_damping[f]
+      scale = s1 + s2 * wp.max(0.0, flex_damping[f])
     if scale == 0.0:
       return
     rownnz = efm0_K_s_rownnz[v]
@@ -5395,7 +5395,9 @@ def eff_actuation(m: Model, d: Data):
 
   # Factor qH into qHLD and qHDiagInv (adding efm_K diagonal into the factor only,
   # keeping d.qH = M + efm_sdiag so regularize_constraint and Newton Hessian assembly
-  # do not double-count efm_K).
+  # do not double-count efm_K). When efm0_active and efm0_disjoint_trees, efm_K diagonal
+  # is intentionally omitted from qHLD/qHDiagInv on efm0 DOFs since eff_prec overwrites
+  # those DOFs and their trees are disjoint.
   if m.nefmK > 0 and not (m.efm0_active and m.efm0_disjoint_trees):
     qH_eff = wp.clone(d.qH)
     wp.launch(

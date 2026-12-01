@@ -3244,6 +3244,16 @@ class DerivativeTest(parameterized.TestCase):
       derivative.eff_prec(m, d, res_all, vec_wp)
       self.assertFalse(np.allclose(res_gemm_np[1, efm0_dofid], res_all.numpy()[1, efm0_dofid]))
 
+    # Verify negative flex_damping is clamped to 0.0 in _eff_mul_efm0_K_scalar
+    m.flex_damping.assign(np.array([-0.05], dtype=np.float32))
+    res_neg = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    derivative.eff_mul_m(m, d, res_neg, vec_wp)
+    m.flex_damping.assign(np.array([0.0], dtype=np.float32))
+    res_zero = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    derivative.eff_mul_m(m, d, res_zero, vec_wp)
+    m.flex_damping.assign(mjm.flex_damping)
+    _assert_eq(res_neg.numpy(), res_zero.numpy(), "efm0_neg_flex_damping_clamped")
+
     # Verify _eff_prec_efm0_solve with cross-coordinate (off-axis) couplings in efm0_L.
     n0 = m.nefm0dof
     L_dense = np.eye(n0, dtype=np.float64) * 2.5
