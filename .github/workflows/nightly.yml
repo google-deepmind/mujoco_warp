@@ -15,6 +15,7 @@ jobs:
     # Early warning: tests against latest upstream versions to catch breaking changes
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         branch: [main, deepmind]
         python-version: ["3.11", "3.14"]

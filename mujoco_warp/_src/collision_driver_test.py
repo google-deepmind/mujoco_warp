@@ -27,6 +27,7 @@ from mujoco_warp import GeomType
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.collision_primitive import plane_convex
@@ -630,6 +631,28 @@ class CollisionTest(parameterized.TestCase):
           </worldbody>
         </mujoco>
         """,
+    "capsule_box_skewer_face": """
+        <mujoco>
+          <worldbody>
+            <geom type="box" size="0.4 0.3 0.2"/>
+            <body pos="0 0.01 0.05">
+              <geom type="capsule" size="0.1 0.5"/>
+              <freejoint/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+    "capsule_box_skewer_edge": """
+        <mujoco>
+          <worldbody>
+            <geom type="box" size="1 0.1 0.1"/>
+            <body pos="0 0.01 0">
+              <geom type="capsule" size="0.05 1" euler="45 0 0"/>
+              <freejoint/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
   }
 
   @classmethod
@@ -655,7 +678,7 @@ class CollisionTest(parameterized.TestCase):
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
     kernel = collision_convex.ccd_kernel_builder(GeomType.BOX.value, GeomType.BOX.value, 35, 16, True, 0, block_dim, 0)
-    collision_convex._ccd_grid_size(kernel, 1, device)
+    collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
     self.assertIs(occupancy_module, launch_module)
@@ -714,6 +737,11 @@ class CollisionTest(parameterized.TestCase):
   @parameterized.parameters(_FIXTURES.keys())
   def test_collision(self, fixture):
     """Tests collisions with different geometries."""
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if fixture in ("capsule_box_edge", "capsule_box_skewer_face", "capsule_box_skewer_edge") and not util_pkg.check_version(
+      "mujoco>=4.0.2.dev0"
+    ):
+      self.skipTest("Requires MuJoCo >= 4.0.2")
     mjm, mjd, m, d = test_data.fixture(xml=self._FIXTURES[fixture])
 
     mujoco.mj_collision(mjm, mjd)
@@ -903,6 +931,111 @@ class CollisionTest(parameterized.TestCase):
       np.testing.assert_allclose(contact_frame[rows], ref_frame, rtol=1e-5, atol=2e-6)
     if nworld == 2:
       self.assertFalse(np.allclose(contact_dist[worldid == 0], contact_dist[worldid == 1]))
+
+  @parameterized.named_parameters(
+    (
+      "sphere_sphere_coincident",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.1" euler="90 0 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.1" euler="0 90 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_sphere_coincident_parallel_axes",
+      """
+      <mujoco>
+        <worldbody>
+          <body euler="30 45 60">
+            <joint type="slide"/>
+            <geom size="0.1"/>
+          </body>
+          <body euler="30 0 0">
+            <body euler="0 45 60">
+              <joint type="slide"/>
+              <geom size="0.1"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_capsule_on_axis",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05" pos="0 0.1 0" euler="0 90 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="90 0 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "capsule_capsule_crossing_axes",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="0 90 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="90 0 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_cylinder_side_on_axis",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05" euler="90 0 0"/>
+          </body>
+          <body>
+            <geom size="0.1 0.3" type="cylinder" euler="0 90 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+  )
+  def test_coincident_sphere_contacts(self, xml):
+    """Coincident sphere centers take the normal from the geom z-axes, as in MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mujoco.mj_collision(mjm, mjd)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    self.assertEqual(mjd.ncon, 1)
+    self.assertEqual(d.nacon.numpy()[0], 1)
+    np.testing.assert_allclose(d.contact.dist.numpy()[0], mjd.contact.dist[0], atol=1e-5)
+    np.testing.assert_allclose(d.contact.pos.numpy()[0], mjd.contact.pos[0], atol=1e-5)
+    np.testing.assert_allclose(d.contact.frame.numpy()[0].flatten(), mjd.contact.frame[0], atol=1e-5)
 
   @parameterized.named_parameters((fixture, fixture) for fixture in _FIXTURES if fixture.startswith("mesh_plane"))
   def test_plane_mesh_contact_selection(self, fixture):

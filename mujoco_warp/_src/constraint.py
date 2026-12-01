@@ -22,6 +22,7 @@ from mujoco_warp._src import math
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
 from mujoco_warp._src import types
+from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.island import ROW_CLASSES
 from mujoco_warp._src.island import ROW_CONTACT
 from mujoco_warp._src.island import ROW_OTHER
@@ -2527,7 +2528,7 @@ def _limit_ball_dist(quat: wp.quat, limit_range: wp.vec2, margin: float):
 
 
 @cache_kernel
-def _contact_ndim(cone_type: types.ConeType, flg_adhesion: bool):
+def _contact_ndim(cone_type: types.ConeType, flg_adhesion: bool, flg_speculative: bool):
   """A contact's number of rows, 0 if it is no constraint or inactive."""
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
 
@@ -2541,10 +2542,13 @@ def _contact_ndim(cone_type: types.ConeType, flg_adhesion: bool):
     adhesion_in: wp.array[float],
     conid: int,
   ) -> int:
-    if not (type_in[conid] & ContactType.CONSTRAINT):
+    ctype = type_in[conid]
+    if not (ctype & ContactType.CONSTRAINT):
       return 0
     pos = dist_in[conid] - includemargin_in[conid]
     active = pos < 0.0
+    if wp.static(flg_speculative):
+      active = active or bool(ctype & ContactType.SPECULATIVE)
     if wp.static(flg_adhesion):
       active = active or (adhesion_in[conid] != 0.0)
     if not active:
@@ -3136,7 +3140,7 @@ def _contact_rownnz(
 
 
 @cache_kernel
-def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool):
+def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   IS_SPARSE = is_sparse
 
@@ -3189,7 +3193,9 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
       return
 
     # Reused contact slots may contain addresses from a different contact dimension.
-    ndim = wp.static(_contact_ndim(cone_type, flg_adhesion))(type_in, condim_in, dist_in, includemargin_in, adhesion_in, conid)
+    ndim = wp.static(_contact_ndim(cone_type, flg_adhesion, flg_speculative))(
+      type_in, condim_in, dist_in, includemargin_in, adhesion_in, conid
+    )
     _clear_contact_efc_address(conid, ndim, contact_efc_address_out)
     if ndim == 0:
       return
@@ -3297,7 +3303,9 @@ def _flex_interp_rownnz(
   # Model:
   body_weldid: wp.array[int],
   body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
   jnt_bodyid: wp.array[int],
+  dof_parentid: wp.array[int],
   geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_interp: wp.array[int],
@@ -3405,15 +3413,33 @@ def _flex_interp_rownnz(
             b = body_weldid[body_ids[vi]]
             local_nb, local_bodies, local_weights = support.add_interp_weight(local_nb, local_bodies, local_weights, b, 1.0)
 
-  # sum dofnums for unique bodies
-  rownnz = int(0)
+  # count unique DOFs across the kinematic tree union of contributing bodies
+  cur_dof = support.vec_interp_body(-1)
   for i in range(local_nb):
-    rownnz += body_dofnum[local_bodies[i]]
+    b = local_bodies[i]
+    if b > 0:
+      dofnum = body_dofnum[b]
+      if dofnum > 0:
+        cur_dof[i] = body_dofadr[b] + dofnum - 1
+
+  rownnz = int(0)
+  while True:
+    da = int(-1)
+    for i in range(local_nb):
+      cd = cur_dof[i]
+      if cd > da:
+        da = cd
+    if da < 0:
+      break
+    for i in range(local_nb):
+      if cur_dof[i] == da:
+        cur_dof[i] = dof_parentid[da]
+    rownnz += 1
   return rownnz
 
 
 @cache_kernel
-def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool):
+def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   IS_SPARSE = is_sparse
   HAS_FLEX = True
@@ -3486,7 +3512,9 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
       return
 
     # Reused contact slots may contain addresses from a different contact dimension.
-    ndim = wp.static(_contact_ndim(cone_type, flg_adhesion))(type_in, condim_in, dist_in, includemargin_in, adhesion_in, conid)
+    ndim = wp.static(_contact_ndim(cone_type, flg_adhesion, flg_speculative))(
+      type_in, condim_in, dist_in, includemargin_in, adhesion_in, conid
+    )
     _clear_contact_efc_address(conid, ndim, contact_efc_address_out)
     if ndim == 0:
       return
@@ -3520,7 +3548,9 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
         rownnz = _flex_interp_rownnz(
           body_weldid,
           body_dofnum,
+          body_dofadr,
           jnt_bodyid,
+          dof_parentid,
           geom_bodyid,
           flex_dim,
           flex_interp,
@@ -3978,6 +4008,7 @@ def _flex_interp_jac(
   body_dofadr: wp.array[int],
   jnt_bodyid: wp.array[int],
   dof_bodyid: wp.array[int],
+  dof_parentid: wp.array[int],
   geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_interp: wp.array[int],
@@ -4114,54 +4145,81 @@ def _flex_interp_jac(
               local_nb, local_bodies, local_weights, b, weights[vi] * sign
             )
 
-  # Evaluate Jacobians for unique bodies and write to sparse J
+  # Evaluate Jacobians across the kinematic tree union of unique bodies and write to sparse J
+  cur_dof = support.vec_interp_body(-1)
+  for i in range(local_nb):
+    b = local_bodies[i]
+    if b > 0:
+      dofnum = body_dofnum[b]
+      if dofnum > 0:
+        cur_dof[i] = body_dofadr[b] + dofnum - 1
+
   nnz = int(0)
   Jqvel = float(0.0)
 
-  for i in range(local_nb):
-    b = local_bodies[i]
-    w_sign = local_weights[i]
+  while nnz < rownnz:
+    da = int(-1)
+    for i in range(local_nb):
+      cd = cur_dof[i]
+      if cd > da:
+        da = cd
+    if da < 0:
+      break
 
-    dof_start = body_dofadr[b]
-    ndof = body_dofnum[b]
-    for di in range(ndof):
-      dofid = dof_start + di
-      jacp, jacr = support.jac_dof(
-        body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b, dofid, worldid
-      )
+    jacp_dif = wp.vec3(0.0)
+    jacr_dif = wp.vec3(0.0)
+    for i in range(local_nb):
+      if cur_dof[i] == da:
+        w_sign = local_weights[i]
+        if w_sign != 0.0:
+          b = local_bodies[i]
+          jp, jr = support.jac_dof(
+            body_parentid,
+            body_rootid,
+            dof_bodyid,
+            body_isdofancestor,
+            subtree_com_in,
+            cdof_in,
+            con_pos,
+            b,
+            da,
+            worldid,
+          )
+          jacp_dif += jp * w_sign
+          jacr_dif += jr * w_sign
+        cur_dof[i] = dof_parentid[da]
 
-      if is_elliptic:
-        J = float(0.0)
-        if dimid < 3:
-          frame_row = frame_in[conid, dimid]
-          for xyz in range(3):
-            J += frame_row[xyz] * jacp[xyz] * w_sign
-        else:
-          frame_row = frame_in[conid, dimid - 3]
-          for xyz in range(3):
-            J += frame_row[xyz] * jacr[xyz] * w_sign
-      else:
-        J = float(0.0)
-        Ji = float(0.0)
+    if is_elliptic:
+      J = float(0.0)
+      if dimid < 3:
+        frame_row = frame_in[conid, dimid]
         for xyz in range(3):
-          J += frame_0[xyz] * jacp[xyz] * w_sign
-          if condim > 1:
-            if dimid2 < 3:
-              Ji += frame_in[conid, dimid2][xyz] * jacp[xyz] * w_sign
-            else:
-              Ji += frame_in[conid, dimid2 - 3][xyz] * jacr[xyz] * w_sign
+          J += frame_row[xyz] * jacp_dif[xyz]
+      else:
+        frame_row = frame_in[conid, dimid - 3]
+        for xyz in range(3):
+          J += frame_row[xyz] * jacr_dif[xyz]
+    else:
+      J = float(0.0)
+      Ji = float(0.0)
+      for xyz in range(3):
+        J += frame_0[xyz] * jacp_dif[xyz]
         if condim > 1:
-          if dimid % 2 == 0:
-            J += Ji * frii
+          if dimid2 < 3:
+            Ji += frame_in[conid, dimid2][xyz] * jacp_dif[xyz]
           else:
-            J -= Ji * frii
+            Ji += frame_in[conid, dimid2 - 3][xyz] * jacr_dif[xyz]
+      if condim > 1:
+        if dimid % 2 == 0:
+          J += Ji * frii
+        else:
+          J -= Ji * frii
 
-      if nnz < rownnz:
-        sparseid = rowadr + nnz
-        efc_J_colind_out[worldid, 0, sparseid] = dofid
-        efc_J_out[worldid, 0, sparseid] = J
-        Jqvel += J * qvel_in[worldid, dofid]
-        nnz += 1
+    sparseid = rowadr + nnz
+    efc_J_colind_out[worldid, 0, sparseid] = da
+    efc_J_out[worldid, 0, sparseid] = J
+    Jqvel += J * qvel_in[worldid, da]
+    nnz += 1
 
   return Jqvel
 
@@ -4272,6 +4330,7 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
         body_dofadr,
         jnt_bodyid,
         dof_bodyid,
+        dof_parentid,
         geom_bodyid,
         flex_dim,
         flex_interp,
@@ -6629,9 +6688,10 @@ def _make_rows(
       )
 
       has_flex = m.nflex > 0
+      flg_speculative = speculative_enabled(m)
       if has_flex:
         wp.launch(
-          _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion),
+          _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
           dim=d.naconmax,
           inputs=[
             m.body_parentid,
@@ -6694,7 +6754,7 @@ def _make_rows(
         )
       else:
         wp.launch(
-          _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion),
+          _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
           dim=d.naconmax,
           inputs=[
             m.body_weldid,
@@ -7115,9 +7175,9 @@ _vec9i = wp.types.vector(length=9, dtype=int)
 
 
 @cache_kernel
-def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool):
+def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool, flg_speculative: bool):
   """The contacts' trees and rows for island discovery (_island_discover_sources: the others)."""
-  NDIM = _contact_ndim(cone_type, flg_adhesion)
+  NDIM = _contact_ndim(cone_type, flg_adhesion, flg_speculative)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -7370,7 +7430,7 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
   if contacts:
     with wp.ScopedStream(contact_stream):
       wp.launch(
-        _island_discover_contacts(m.opt.cone, m.flg_adhesion),
+        _island_discover_contacts(m.opt.cone, m.flg_adhesion, speculative_enabled(m)),
         dim=d.naconmax,
         inputs=[
           m.body_treeid,

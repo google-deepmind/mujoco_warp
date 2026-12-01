@@ -860,6 +860,33 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(d.overflow.numpy()[0] & int(mjw.OverflowType.NJMAX_NNZ), 0)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-3 * np.abs(mjd.qacc).max())
 
+  def test_speculative_contacts(self):
+    """Speculative contacts (before the bodies touch) are island rows, as in the world solver."""
+    xml = """
+    <mujoco>
+      <option timestep="0.01"><flag speculative="enable"/></option>
+      <worldbody>
+        <geom type="plane" size="10 10 .1"/>
+        <replicate count="8" offset=".5 0 0">
+          <body pos="0 0 .3"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+        </replicate>
+      </worldbody>
+    </mujoco>
+    """
+    out = []
+    for on in (True, False):
+      mjm, mjd, m, d = test_data.fixture(xml=xml)
+      _islands(m, on)
+      self.assertEqual(island.island_rows(m), on)
+      qvel = d.qvel.numpy()
+      qvel[0, 2::6] = -30.0
+      d.qvel.assign(qvel)
+      mjw.forward(m, d)
+      out.append((d.nefc.numpy()[0], d.qacc.numpy()[0]))
+    self.assertGreater(out[0][0], 0)
+    self.assertEqual(out[0][0], out[1][0])
+    np.testing.assert_allclose(out[0][1], out[1][1], rtol=1e-3, atol=1e-3 * np.abs(out[1][1]).max())
+
   def test_njmax_nnz_overflow(self):
     """Island rows past their sparse storage stay empty: no stale layout, as rows in world order."""
     self.enterContext(mock.patch.object(island, "MIN_NV", 0))
