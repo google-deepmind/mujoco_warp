@@ -33,6 +33,7 @@ from mujoco_warp import OverflowType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import util_pkg
+from mujoco_warp._src.types import MJ_MAXVAL
 
 # tolerance for difference between MuJoCo and mjwarp smooth calculations - mostly
 # due to float precision
@@ -4345,6 +4346,59 @@ class ActuatorDampingTest(parameterized.TestCase):
 
     overflow = d.overflow.numpy()
     self.assertTrue(bool(overflow[0] & OverflowType.BADQACC))
+    if nworld == 2:
+      self.assertFalse(bool(overflow[1] & OverflowType.BADQACC))
+
+  @parameterized.product(
+    case=(
+      ("Euler", 'damping="100"', 100.0, True),
+      ("RK4", 'damping="100"', 100.0, True),
+      ("implicit", 'damping="100"', 100.0, True),
+      ("implicitfast", 'damping="100"', 100.0, True),
+      ("RK4", 'stiffness="100"', 1.0, False),
+    ),
+    nworld=(1, 2),
+  )
+  def test_overflow_badqacc_preintegration(self, case, nworld):
+    """Tests that OverflowType.BADQACC checks pre-integration d.qacc, matching MuJoCo C."""
+    integrator, joint_attr, qvel0, expect_badqacc = case
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.002" integrator="{integrator}"/>
+        <worldbody>
+          <body>
+            <joint name="j" type="hinge" axis="0 1 0" {joint_attr}/>
+            <geom type="sphere" size="0.001" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjd.qvel[0] = qvel0
+    mujoco.mj_step(mjm, mjd)
+    if expect_badqacc:
+      self.assertGreater(mjd.warning[mujoco.mjtWarning.mjWARN_BADQACC].number, 0)
+    else:
+      self.assertEqual(mjd.warning[mujoco.mjtWarning.mjWARN_BADQACC].number, 0)
+
+    qvel = np.zeros((nworld, m.nv), dtype=float)
+    qvel[0, 0] = qvel0
+    d.qvel.assign(qvel)
+    d.overflow.zero_()
+    m.opt.warn_overflow &= ~OverflowType.BADQACC
+
+    mjw.step(m, d)
+
+    overflow = d.overflow.numpy()
+    if expect_badqacc:
+      self.assertTrue(bool(overflow[0] & OverflowType.BADQACC))
+    else:
+      # RK-weighted qacc exceeds MJ_MAXVAL from later stages, but t0 d.qacc is finite
+      self.assertGreater(abs(d.qacc.numpy()[0, 0]), MJ_MAXVAL)
+      self.assertFalse(bool(overflow[0] & OverflowType.BADQACC))
     if nworld == 2:
       self.assertFalse(bool(overflow[1] & OverflowType.BADQACC))
 
