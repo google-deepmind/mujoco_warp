@@ -3139,12 +3139,15 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
   ``fwd_position``. Keep it false when equality waking may have changed the active trees.
   """
-  wp.launch(
-    _actuator_velocity,
-    dim=(d.nworld, m.nactuator),
-    inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
-    outputs=[d.actuator_velocity],
-  )
+  if m.opt.disableflags & DisableBit.ACTUATION:
+    d.actuator_velocity.zero_()
+  else:
+    wp.launch(
+      _actuator_velocity,
+      dim=(d.nworld, m.nactuator),
+      inputs=[d.qvel, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
+      outputs=[d.actuator_velocity],
+    )
 
   wp.launch(
     _tendon_velocity,
