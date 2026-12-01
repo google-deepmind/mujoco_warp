@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Newton constraint solver over islands (opt.island_solve).
+"""Newton constraint solver over islands (unless mjDSBL_ISLAND).
 
 make_constraint writes an island's rows contiguously. Single trees of up to island.dense_width(m)
 DOFs store their Jacobian as dense rows (island-local columns) and are solved by the dense world

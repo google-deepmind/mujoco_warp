@@ -42,10 +42,10 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       xml=f"<mujoco><worldbody>{bodies}</worldbody><equality>{welds}</equality></mujoco>",
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
-
+    # make_constraint finds them for the island solver, island() otherwise
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
+    mjwarp.fwd_position(m, d)
     island.island(m, d)
 
     np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))

@@ -17,7 +17,6 @@
 import contextlib
 import dataclasses
 import itertools
-import warnings
 from unittest import mock
 
 import mujoco
@@ -28,6 +27,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import ConeType
+from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import io
 from mujoco_warp._src import island
@@ -37,6 +37,14 @@ from mujoco_warp._src import island_solver
 def _holding(islands: bool):
   """Unless islands, the world solver holds the sleeping model's sleeping DOFs."""
   return contextlib.nullcontext() if islands else mock.patch.object(island, "island_rows", lambda m: False)
+
+
+def _islands(m, on: bool):
+  """Islands on (the default) or off (mjDSBL_ISLAND)."""
+  if on:
+    m.opt.disableflags &= ~int(DisableBit.ISLAND)
+  else:
+    m.opt.disableflags |= int(DisableBit.ISLAND)
 
 
 def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL):
@@ -90,7 +98,7 @@ def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMI
   mjd.qvel[-3:] = (1.0, 2.0, 3.0)
   mujoco.mj_forward(mjm, mjd)
   d = mjw.put_data(mjm, mjd)
-  m.opt.island_solve = True
+  _islands(m, True)
   # rows in island order, dense rows for small groups if dense; no stale Jacobian entry may be
   # used
   d.efc.J.fill_(np.nan)
@@ -198,7 +206,7 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertTrue(m.is_sparse)
 
     def rows(island_solve):
-      m.opt.island_solve = island_solve
+      _islands(m, island_solve)
       # without slots, so islands can be rediscovered from the sparse rows
       with mock.patch.object(island, "_DENSE", False):
         mjw.make_constraint(m, d)
@@ -245,7 +253,7 @@ class IslandSolverTest(parameterized.TestCase):
     widths = set()
     multi_tree = False
     for merge, (_, _, m, d) in itertools.product((True, False), (rows_fixture, _fixture())):
-      m.opt.island_solve = True
+      _islands(m, True)
       self.enterContext(mock.patch.object(island, "_MERGE", merge))
 
       def rows():
@@ -316,7 +324,7 @@ class IslandSolverTest(parameterized.TestCase):
     )
     # trees: the chain (18 DOFs, padded to 20) and the box (6)
     self.assertEqual(m.island_tree_nv, 20)
-    m.opt.island_solve = True
+    _islands(m, True)
     self.assertTrue(island.island_rows(m))
     mjw.make_constraint(m, d)
     d.qacc_warmstart.zero_()
@@ -444,7 +452,7 @@ class IslandSolverTest(parameterized.TestCase):
       qvel_noise=1.0,
       nworld=16,
     )
-    m.opt.island_solve = True
+    _islands(m, True)
     mjw.forward(m, d)
     ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
@@ -511,7 +519,7 @@ class IslandSolverTest(parameterized.TestCase):
     njmax = int(np.nonzero((efc_type == mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC) & (efc_id == conid))[0][0]) + 2
     kept = []
     for island_solve in (False, True):
-      m.opt.island_solve = island_solve
+      _islands(m, island_solve)
       # put_data checks njmax against mjd's rows: start from fresh data with the same state
       d = mjw.put_data(mjm, mujoco.MjData(mjm), nconmax=d.naconmax, njmax=njmax)
       d.qpos.assign(mjd.qpos[None])
@@ -562,7 +570,6 @@ class IslandSolverTest(parameterized.TestCase):
       </mujoco>
       """,
       keyframe=0,
-      overrides={"opt.island_solve": True},
     )
     self.assertTrue(island.island_rows(m))
     mjw.forward(m, d)
@@ -751,7 +758,7 @@ class IslandSolverTest(parameterized.TestCase):
     qacc = []
     for island_solve in (False, True):
       _, _, m, d = test_data.fixture(xml=xml, qvel_noise=0.1)
-      m.opt.island_solve = island_solve
+      _islands(m, island_solve)
       d.qacc.fill_(np.nan)
       mjw.forward(m, d)
       qacc.append(d.qacc.numpy()[0])
@@ -763,7 +770,7 @@ class IslandSolverTest(parameterized.TestCase):
   def test_put_data_rows(self):
     """put_data loads MuJoCo's rows, in type order: the world solver solves them."""
     _, mjd, m, d = test_data.fixture(xml=_ROWS_XML, keyframe=0)
-    m.opt.island_solve = True
+    _islands(m, True)
     self.assertTrue(island.island_rows(m))
     d.qacc.fill_(np.nan)
     mjw.solve(m, d)
@@ -827,15 +834,11 @@ class IslandSolverTest(parameterized.TestCase):
         """,
         overrides={"opt.jacobian": jacobian},
       )
-      m.opt.island_solve = island_solve
+      _islands(m, island_solve)
       if deterministic:
         self.assertEqual(island.island_rows(m), island_solve)
         m.opt.deterministic = int(mjw.DeterminismType.CONSTRAINT)
-      # only unsupported features warn
-      with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        self.assertFalse(island.island_rows(m))
-      self.assertEqual(len(caught), int(island_solve and nbox > 2), [str(w.message) for w in caught])
+      self.assertFalse(island.island_rows(m))
       mjw.step(m, d)
       results.append(d.qacc.numpy()[0])
     # the same solve up to the order of atomic sums
@@ -851,7 +854,7 @@ class IslandSolverTest(parameterized.TestCase):
     xml = f'<mujoco><option jacobian="sparse"/><worldbody>{bodies}</worldbody></mujoco>'
     mjm, mjd, _, _ = test_data.fixture(xml=xml)
     # exactly the nonzeros of the rows in world order
-    _, _, m, d = test_data.fixture(xml=xml, overrides={"opt.island_solve": True}, njmax_nnz=int(mjd.efc_J_rownnz.sum()))
+    _, _, m, d = test_data.fixture(xml=xml, njmax_nnz=int(mjd.efc_J_rownnz.sum()))
     self.assertTrue(island.island_rows(m))
     mjw.forward(m, d)
     self.assertEqual(d.overflow.numpy()[0] & int(mjw.OverflowType.NJMAX_NNZ), 0)
@@ -873,9 +876,7 @@ class IslandSolverTest(parameterized.TestCase):
     </mujoco>
     """
     for cone, overflow in itertools.product((ConeType.PYRAMIDAL, ConeType.ELLIPTIC), (True, False)):
-      mjm, mjd, m, d = test_data.fixture(
-        xml=xml, overrides={"opt.cone": cone, "opt.island_solve": True}, njmax_nnz=30 if overflow else None
-      )
+      mjm, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.cone": cone}, njmax_nnz=30 if overflow else None)
       self.assertTrue(island.island_rows(m))
       mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
       d.qpos.assign(mjd.qpos[None])
@@ -906,7 +907,7 @@ class IslandSolverTest(parameterized.TestCase):
     results = []
     for island_solve in (True, False):
       mjm, mjd, m, d = test_data.fixture(xml=_ROWS_XML, keyframe=0, overrides={"opt.noslip_iterations": 5})
-      m.opt.island_solve = island_solve
+      _islands(m, island_solve)
       self.assertFalse(island.island_rows(m))
       mjw.step(m, d)
       results.append(d.qacc.numpy()[0])
@@ -949,7 +950,7 @@ class IslandSolverTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      overrides={"opt.island_solve": True, "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
     )
     self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     mjw.make_constraint(m, d)

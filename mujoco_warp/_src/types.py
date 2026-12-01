@@ -1100,8 +1100,6 @@ class Option:
       CG, disabled warmstart, noslip, or zero njmax or iterations
     contact_sensor_maxmatch: max number of contacts considered by contact sensor matching criteria
                              contacts matched after this value is exceded will be ignored
-    island_solve: solve each constraint island as its own Newton problem (island_solver); models
-                  it does not apply to take the world solver
     warn_overflow: overflow warning bitmask (OverflowType)
     deterministic: determinism bitmask (DeterminismType)
   """
@@ -1137,7 +1135,6 @@ class Option:
   run_rne_postconstraint: bool
   run_qacc_smooth: bool
   contact_sensor_maxmatch: int
-  island_solve: bool
   warn_overflow: int
   deterministic: int
 

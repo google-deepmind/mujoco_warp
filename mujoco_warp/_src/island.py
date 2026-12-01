@@ -13,7 +13,6 @@
 # limitations under the License.
 # ==============================================================================
 
-import warnings
 from typing import Any, Tuple
 
 import warp as wp
@@ -2266,40 +2265,29 @@ def island_layout(
   return buf
 
 
-def _island_solve_unsupported(m: types.Model) -> str:
-  """The first feature of m the island solver does not support, or ''."""
-  unsupported = (
-    (m.opt.solver != types.SolverType.NEWTON, "the CG solver"),
-    (not m.is_sparse, "a dense Jacobian"),
-    (m.nflex > 0, "flex"),
-    (m.opt.integrator == types.IntegratorType.DISCRETE, "the discrete integrator"),
-    # these read the sparse Jacobian, which groups with dense rows leave empty
-    (m.actuator_trntype_body_adr.shape[0] > 0, "body transmissions"),
-    (m.opt.noslip_iterations > 0, "noslip"),
-    # the island solver's atomic sums are not ordered, and sorted rows lose island order
-    (m.opt.deterministic, "opt.deterministic"),
-  )
-  return next((name for cond, name in unsupported if cond), "")
-
-
 def island_rows(m: types.Model) -> bool:
-  """Whether rows are built in island order for the island solver (opt.island_solve, or sleep).
+  """Whether rows are built in island order for the island solver (unless mjDSBL_ISLAND).
 
-  Sleep solves the awake islands of models of any size; otherwise (an unsupported feature, islands
-  disabled) the world solver holds the sleeping DOFs. Unsupported features warn if
-  opt.island_solve asks for islands.
+  Sleep solves the awake islands of models of any size; otherwise the world solver holds the
+  sleeping DOFs.
   """
   if m.opt.disableflags & types.DisableBit.ISLAND:
     return False
   sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
-  if not (m.opt.island_solve or sleep):
-    return False
   if not sleep and (m.nv <= MIN_NV or m.ntree <= 1):
     return False
-  unsupported = _island_solve_unsupported(m)
-  if unsupported and m.opt.island_solve:
-    warnings.warn(f"opt.island_solve does not support {unsupported}: the world solver solves this model.")
-  return not unsupported
+  # the world solver takes the models the island solver does not support
+  return not (
+    m.opt.solver != types.SolverType.NEWTON
+    or not m.is_sparse
+    or m.nflex > 0
+    or m.opt.integrator == types.IntegratorType.DISCRETE
+    # these read the sparse Jacobian, which groups with dense rows leave empty
+    or m.actuator_trntype_body_adr.shape[0] > 0
+    or m.opt.noslip_iterations > 0
+    # the island solver's atomic sums are not ordered, and sorted rows lose island order
+    or m.opt.deterministic
+  )
 
 
 @wp.func

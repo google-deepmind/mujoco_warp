@@ -2068,7 +2068,9 @@ class SolverTest(parameterized.TestCase):
     d = mjw.put_data(mjm, mjd)
 
     def run(island_solve):
-      m.opt.island_solve = island_solve
+      m.opt.disableflags = (m.opt.disableflags & ~int(types.DisableBit.ISLAND)) | (
+        0 if island_solve else int(types.DisableBit.ISLAND)
+      )
       # island solve builds its rows in island order
       mjw.make_constraint(m, d)
       # the fixture warmstarts at the solution; start elsewhere so the solver has to iterate
@@ -2097,7 +2099,9 @@ class SolverTest(parameterized.TestCase):
     # DOFs; the stacks are left out: their aligned box contacts flicker with rounding)
     qpos = []
     for island_solve in (False, True):
-      m.opt.island_solve = island_solve
+      m.opt.disableflags = (m.opt.disableflags & ~int(types.DisableBit.ISLAND)) | (
+        0 if island_solve else int(types.DisableBit.ISLAND)
+      )
       d2 = mjw.put_data(mjm, mjd)
       for _ in range(30):
         mjw.step(m, d2)
@@ -4119,6 +4123,7 @@ class SolverSleepTest(parameterized.TestCase):
   )
   def test_newton_sparse_tiles_blocked_cholesky(self, nworld, cone, integrator):
     """Verifies Newton blocked Cholesky with sparse-tile and diagonal-tile awareness (nv > 96)."""
+    # the world solver's (islands disabled)
     # 20 free spheres (nv = 120, ntiles = 8): first 3 spheres in ground contact + equality
     # constraint, the others in free fall.
     # Parameterized over pyramidal (incremental skip_unchanged path), elliptic (non-incremental
@@ -4138,7 +4143,7 @@ class SolverSleepTest(parameterized.TestCase):
     xml = f"""
     <mujoco>
       <option integrator="{integrator}" solver="Newton" cone="{cone}" timestep="0.005" iterations="20" tolerance="1e-10">
-        <flag warmstart="disable"/>
+        <flag warmstart="disable" island="disable"/>
       </option>
       <worldbody>
         <geom type="plane" size="5 5 0.1"/>
