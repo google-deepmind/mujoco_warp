@@ -230,7 +230,9 @@ def _model_xml():
   bodies = "".join(_body_xml(index, pose) for index, pose in enumerate(_poses()))
   return f"""
 <mujoco>
-  <option gravity="0 0 -9.81" iterations="50"/>
+  <option gravity="0 0 -9.81" iterations="50">
+    <flag nativeccd="disable"/>
+  </option>
   <visual>
     {_demo.MENAGERIE_VISUAL}
   </visual>
