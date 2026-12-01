@@ -1881,6 +1881,21 @@ def _launch_done(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Gr
   )
 
 
+def _linesearch(m: types.Model) -> wp.Kernel:
+  # incremental as the world solver's: a noise-sized step rebuilds the group (_ALPHA_NOISE_EPS)
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  return _linesearch_iterative_kernel(
+    m.opt.ls_iterations, m.opt.cone, False, True, not elliptic, int(m.opt.warn_overflow), False, False, True, True
+  )
+
+
+def _iteration_kernels(m: types.Model):
+  """The kernels only the iterations launch: a step may run none, a later one not compile them."""
+  _jv(island.dense_width(m))
+  _rows(False, m.opt.cone == types.ConeType.ELLIPTIC)
+  _linesearch(m)
+
+
 def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers):
   """A Newton iteration, as the world solver's: linesearch, constraints, direction, done test."""
   nrow = ctx.qacc.shape[1]
@@ -1946,19 +1961,7 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
   problems.changed = ctx.changed.reshape(flat)
   problems.state_changed = ctx.state_changed.reshape(flat)
   wp.launch_tiled(
-    # incremental as the world solver's: a noise-sized step rebuilds the group (_ALPHA_NOISE_EPS)
-    _linesearch_iterative_kernel(
-      m.opt.ls_iterations,
-      m.opt.cone,
-      False,
-      True,
-      m.opt.cone != types.ConeType.ELLIPTIC,
-      int(m.opt.warn_overflow),
-      False,
-      False,
-      True,
-      True,
-    ),
+    _linesearch(m),
     dim=problems.nblock,
     inputs=[
       0,
@@ -2047,6 +2050,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
   _launch_done(m, d, ctx, g)
 
   # each iteration ends with ctx.nsolving = the number of islands still iterating
+  _iteration_kernels(m)
   if m.opt.graph_conditional:
     wp.capture_while(ctx.nsolving, while_body=_iteration, m=m, d=d, ctx=ctx, g=g)
   else:
