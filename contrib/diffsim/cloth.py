@@ -65,7 +65,6 @@ def _update(
 
 def optimize(size=8, steps=100, iterations=20, timestep=0.001, view=False):
   """Optimizes a free cloth's launch velocities and returns the terminal loss history."""
-  mjw.enable_grad()
   model = mujoco.MjModel.from_xml_string(f"""
     <mujoco>
       <option integrator="Euler" solver="Newton" timestep="{timestep}">

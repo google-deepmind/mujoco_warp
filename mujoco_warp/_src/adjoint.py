@@ -217,7 +217,12 @@ def _assert_model_supported(m: Model):
 
 
 def create_backward_context(m: Model, d: Data) -> BackwardContext:
-  """Preallocates the reusable backward workspace for ``(m, d)``."""
+  """Initializes analytic differentiation and allocates backward workspace for ``(m, d)``.
+
+  Create the context before recording a tape or capturing a CUDA graph. Declared Data fields
+  receive gradient buffers automatically; Model parameters remain opt-in via requires_grad.
+  """
+  _register_adjoints()
   # Cache fixed model metadata before CUDA capture.
   _model_supported(m)
   return _create_backward_context(m, d)
@@ -928,25 +933,9 @@ def fwd_kinematics_backward(m: Model, d: Data, bc: BackwardContext | None = None
   _write_kinematics_adjoints(d, bc)
 
 
-# TODO(etaoxing): Deprecate enable_grad() once the upstream Warp gradient fixes and tape APIs land.
-def enable_grad() -> None:
-  """Installs numerical derivatives and registers analytic rules with the diff API.
-
-  Replaces ``wp.sqrt`` with ``adjoint_util.safe_sqrt``, whose float32 and float64 adjoints
-  contribute zero at zero, and registers custom quaternion gradients. Step and forward
-  kinematics use the diff API for validation, gradient allocation, and tape recording.
-
-  Call before building kernels that need these rules. The numerical rules apply process-wide,
-  independently of tapes and adjoint-rule registration.
-
-  Declared Data inputs and outputs receive gradient buffers automatically; Model parameters
-  remain opt-in via requires_grad.
-  Kinematic output gradients support body/site poses, tendon lengths/Jacobians and flex vertex/node
-  positions. Step computes these before integration. Call fwd_kinematics on the output to refresh
-  them at the updated qpos.
-
-  Backward reductions are nondeterministic, regardless of forward determinism options.
-  """
+def _register_adjoints() -> None:
+  """Installs numerical gradient rules and analytic step/kinematics adjoints."""
+  # TODO(etaoxing): Remove the numerical workarounds once the upstream Warp fixes land.
   wp.sqrt = adjoint_util.safe_sqrt
   wp.func_grad(math.quat_integrate)(adjoint_util._adj_quat_integrate)
   wp.func_grad(math.quat_to_vel)(adjoint_util._adj_quat_to_vel)

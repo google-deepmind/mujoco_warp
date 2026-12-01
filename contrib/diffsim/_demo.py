@@ -31,8 +31,6 @@ import warp.optim
 
 import mujoco_warp as mjw
 
-mjw.enable_grad()
-
 MENAGERIE_VISUAL = """
 <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0"/>
 <rgba haze="0.15 0.25 0.35 1"/>
