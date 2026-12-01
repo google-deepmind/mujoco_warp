@@ -49,10 +49,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 # Limit each BVH traversal pass so splat compositing uses bounded local storage.
 _MAX_SPLAT_HITS = 32
-# Stop compositing once remaining light cannot affect an 8-bit output pixel.
-_MIN_SPLAT_TRANSMITTANCE = 0.005
-# Record splat surface depth once accumulated opacity exceeds 90%.
-_SPLAT_DEPTH_TRANSMITTANCE = 0.1
 # Cull splats whose alpha contribution rounds to zero in the 8-bit framebuffer.
 _MIN_SPLAT_ALPHA = 1.0 / 255.0
 
@@ -86,78 +82,96 @@ def ray_splat(
   return distance, alpha
 
 
-@wp.func
-def shade_splats(
-  # In:
-  splat_position: wp.array[wp.vec3],
-  splat_rotation: wp.array[wp.quat],
-  splat_scale: wp.array[wp.vec3],
-  splat_rgba: wp.array[wp.vec4],
-  bvh_id: wp.uint64,
-  group_root: int,
-  ray_origin: wp.vec3,
-  ray_direction: wp.vec3,
-  max_distance: float,
-) -> tuple[wp.vec3, float, float]:
-  min_distance = float(0.0)
-  transmittance = float(1.0)
-  color = wp.vec3(0.0)
-  depth = float(-1.0)
+def _make_shade_splats(
+  min_transmittance: float,
+  depth_transmittance_threshold: float,
+  any_rgb: bool,
+  any_depth: bool,
+) -> wp.Function:
+  @wp.func
+  def shade_splats(
+    # In:
+    splat_position: wp.array[wp.vec3],
+    splat_rotation: wp.array[wp.quat],
+    splat_scale: wp.array[wp.vec3],
+    splat_rgba: wp.array[wp.vec4],
+    bvh_id: wp.uint64,
+    group_root: int,
+    ray_origin: wp.vec3,
+    ray_direction: wp.vec3,
+    max_distance: float,
+  ) -> tuple[wp.vec3, float, float]:
+    min_distance = float(0.0)
+    transmittance = float(1.0)
+    color = wp.vec3(0.0)
+    depth = float(-1.0)
+    done = bool(False)
 
-  hit_distances = wp.vector(MJ_MAXVAL, length=_MAX_SPLAT_HITS, dtype=float)
-  hit_indices = wp.vector(-1, length=_MAX_SPLAT_HITS, dtype=int)
-  hit_alphas = wp.vector(0.0, length=_MAX_SPLAT_HITS, dtype=float)
+    hit_distances = wp.vector(MJ_MAXVAL, length=_MAX_SPLAT_HITS, dtype=float)
+    hit_indices = wp.vector(-1, length=_MAX_SPLAT_HITS, dtype=int)
+    hit_alphas = wp.vector(0.0, length=_MAX_SPLAT_HITS, dtype=float)
 
-  while transmittance > wp.static(_MIN_SPLAT_TRANSMITTANCE):
-    num_hits = int(0)
-    for i in range(wp.static(_MAX_SPLAT_HITS)):
-      hit_distances[i] = max_distance
-      hit_indices[i] = -1
-      hit_alphas[i] = 0.0
+    while not done:
+      num_hits = int(0)
+      for i in range(wp.static(_MAX_SPLAT_HITS)):
+        hit_distances[i] = max_distance
+        hit_indices[i] = -1
+        hit_alphas[i] = 0.0
 
-    index = int(0)
-    query = wp.bvh_query_ray(bvh_id, ray_origin, ray_direction, group_root)
-    while wp.bvh_query_next(query, index, hit_distances[_MAX_SPLAT_HITS - 1]):
-      distance, alpha = ray_splat(
-        splat_position[index],
-        splat_rotation[index],
-        splat_scale[index],
-        splat_rgba[index][3],
-        ray_origin,
-        ray_direction,
-        min_distance,
-        max_distance,
-      )
-      if distance > 0.0:
-        if num_hits < wp.static(_MAX_SPLAT_HITS):
-          num_hits += 1
-        for i in range(num_hits):
-          if distance < hit_distances[i]:
-            for j in range(num_hits - 1, i, -1):
-              hit_distances[j] = hit_distances[j - 1]
-              hit_indices[j] = hit_indices[j - 1]
-              hit_alphas[j] = hit_alphas[j - 1]
-            hit_distances[i] = distance
-            hit_indices[i] = index
-            hit_alphas[i] = alpha
-            break
+      index = int(0)
+      query = wp.bvh_query_ray(bvh_id, ray_origin, ray_direction, group_root)
+      while wp.bvh_query_next(query, index, hit_distances[_MAX_SPLAT_HITS - 1]):
+        distance, alpha = ray_splat(
+          splat_position[index],
+          splat_rotation[index],
+          splat_scale[index],
+          splat_rgba[index][3],
+          ray_origin,
+          ray_direction,
+          min_distance,
+          max_distance,
+        )
+        if distance > 0.0:
+          if num_hits < wp.static(_MAX_SPLAT_HITS):
+            num_hits += 1
+          for i in range(num_hits):
+            if distance < hit_distances[i]:
+              for j in range(num_hits - 1, i, -1):
+                hit_distances[j] = hit_distances[j - 1]
+                hit_indices[j] = hit_indices[j - 1]
+                hit_alphas[j] = hit_alphas[j - 1]
+              hit_distances[i] = distance
+              hit_indices[i] = index
+              hit_alphas[i] = alpha
+              break
 
-    if num_hits == 0:
-      break
+      if num_hits == 0:
+        break
 
-    for i in range(num_hits):
-      index = hit_indices[i]
-      alpha = hit_alphas[i]
-      color += wp.vec3(splat_rgba[index][0], splat_rgba[index][1], splat_rgba[index][2]) * alpha * transmittance
-      transmittance *= 1.0 - alpha
-      if depth < 0.0 and transmittance < wp.static(_SPLAT_DEPTH_TRANSMITTANCE):
-        depth = hit_distances[i]
+      for i in range(num_hits):
+        index = hit_indices[i]
+        alpha = hit_alphas[i]
+        if wp.static(any_rgb):
+          rgba = splat_rgba[index]
+          color += wp.vec3(rgba[0], rgba[1], rgba[2]) * alpha * transmittance
+        transmittance *= 1.0 - alpha
+        if wp.static(any_depth):
+          if depth < 0.0 and transmittance < wp.static(depth_transmittance_threshold):
+            depth = hit_distances[i]
+        done = transmittance <= wp.static(min_transmittance)
+        if wp.static(not any_rgb):
+          # Match the strict depth test, including equality at a BVH pass boundary.
+          done = done or transmittance < wp.static(depth_transmittance_threshold)
+        if done:
+          break
 
-    if num_hits < wp.static(_MAX_SPLAT_HITS):
-      break
-    min_distance = hit_distances[_MAX_SPLAT_HITS - 1] + 1.0e-6
+      if num_hits < wp.static(_MAX_SPLAT_HITS):
+        break
+      min_distance = hit_distances[_MAX_SPLAT_HITS - 1] + 1.0e-6
 
-  return color, transmittance, depth
+    return color, transmittance, depth
+
+  return shade_splats
 
 
 # Default value for mat_shininess in MuJoCo is 0.5
@@ -580,6 +594,10 @@ def _make_cast_ray(
 ) -> wp.Function:
   """Build closest-hit or shadow-ray traversal specialized to the scene and backend."""
   ray_primitive = make_ray_primitive(geom_ray_types)
+  # Extract scalar fields so cast_ray's closure does not retain OptixScene.
+  optix_extent, optix_grid, optix_planes, has_optix_flexes = (
+    (optix.extent, optix.grid, optix.planes, len(optix.flexes) > 0) if optix is not None else (0.0, 0, (), False)
+  )
   wo = render_optix.get_wo() if optix is not None else None
 
   @wp.func
@@ -626,11 +644,11 @@ def _make_cast_ray(
     face_idx = int(-1)
     geom_mesh_id = int(-1)
 
-    if wp.static(optix is not None):
+    if wp.static(wo is not None):
       # Intersect the world's cell before traversing, including rays from cameras outside it.
-      intersects_cell, tmin, tmax = render_optix.cell_range(ray_origin_world, ray_dir_world, max_dist, wp.static(optix.extent))
+      intersects_cell, tmin, tmax = render_optix.cell_range(ray_origin_world, ray_dir_world, max_dist, wp.static(optix_extent))
 
-      origin = ray_origin_world + world_offset(worldid, wp.static(optix.grid), wp.static(3.0 * optix.extent))
+      origin = ray_origin_world + world_offset(worldid, wp.static(optix_grid), wp.static(3.0 * optix_extent))
 
       if intersects_cell:
         if wp.static(first_hit):
@@ -648,7 +666,7 @@ def _make_cast_ray(
             dist = query.t
             # Custom normals use three attributes; the query holds the first two.
             is_triangle = False
-            if wp.static(len(optix.flexes) > 0):
+            if wp.static(has_optix_flexes):
               # Flex instances follow every world's geoms; their faces are in world space.
               flexid = int(query.instance_id) - geom_xpos_in.shape[0] * geom_type.shape[0]
               if flexid >= 0:
@@ -683,8 +701,8 @@ def _make_cast_ray(
 
       # Planes are unbounded, so they cannot live in a world cell; intersect them directly.
       # ray_plane only reports front-face hits, so planes need no separate backface cull.
-      for i in range(wp.static(len(optix.planes))):
-        gi = wp.static(optix.planes[i])
+      for i in range(wp.static(len(optix_planes))):
+        gi = wp.static(optix_planes[i])
         rgba, _ = geom_color(geom_matid, geom_rgba, mat_rgba, worldid, gi)
         if rgba[3] != 0.0:
           d, n = ray_plane(
@@ -995,7 +1013,7 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
 
 def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   """Construct the specialised megakernel for this context."""
-  has_splats = rc.splat_count > 0
+  has_splats = rc.splat_count > 0 and (rc.any_rgb or rc.any_depth)
 
   # Specialize the ray-cast helpers to the geom types present in the scene so the
   # compiler eliminates intersection branches for absent types.
@@ -1004,6 +1022,16 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   cast_ray_first_hit = _make_cast_ray(geom_ray_types, True, rc.has_reframed_meshes, rc.optix)
   compute_lighting = _make_compute_lighting(cast_ray_first_hit)
   sample_texture = _make_sample_texture(geom_ray_types)
+  shade_splats = (
+    _make_shade_splats(
+      rc.splat_min_transmittance,
+      rc.splat_depth_transmittance_threshold,
+      rc.any_rgb,
+      rc.any_depth,
+    )
+    if has_splats
+    else None
+  )
 
   # Static parameters extracted for JAX FFI closure.
   rc_static = {f.name: getattr(rc, f.name) for f in dataclasses.fields(rc) if f.type in (int, wp.uint32, bool, float, wp.vec3)}
@@ -1018,6 +1046,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   nsamples = rc.samples_per_pixel * rc.samples_per_pixel
   hoist_skybox = rc.any_rgb and rc.render_skybox and rc.backend == "warp"
   n_aa = rc.samples_per_pixel
+  # Hoist tile_rows before defining _render_megakernel so its closure does not retain rc.
+  tile_rows = TILE_ROWS[rc.backend]
   has_mesh_bvh = bool({int(GeomType.MESH), int(GeomType.SDF), int(GeomType.HFIELD), int(GeomType.FLEX)} & set(geom_ray_types))
   # OptiX caps registers in its pipeline instead.
   cap_registers = block_dim > 0 and nsamples == 1 and not has_mesh_bvh and not has_splats and not rc.use_shadows and nlight <= 2
@@ -1133,7 +1163,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       return
 
     do_rgb = render_rgb[camid] if wp.static(rc_static["any_rgb"]) else False
-    do_depth = render_depth[camid]
+    do_depth = render_depth[camid] if wp.static(rc_static["any_depth"]) else False
     do_seg = render_seg[camid] if wp.static(rc_static["any_seg"]) else False
     if not do_rgb and not do_depth and not do_seg:
       return
@@ -1142,7 +1172,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     mujoco_cam_id = cam_id_map[camid]
     img_w = cam_res[camid][0]
     img_h = cam_res[camid][1]
-    px, py, pixelid = tile_pixel(rayid_local, img_w, img_h, wp.static(TILE_ROWS[rc.backend]))
+    px, py, pixelid = tile_pixel(rayid_local, img_w, img_h, wp.static(tile_rows))
 
     rgb_out_idx = rgb_adr[camid] + pixelid if do_rgb else 0
     depth_out_idx = depth_adr[camid] + pixelid if do_depth else 0

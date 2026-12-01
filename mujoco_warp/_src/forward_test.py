@@ -32,6 +32,8 @@ from mujoco_warp import IntegratorType
 from mujoco_warp import OverflowType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
+from mujoco_warp._src import util_pkg
+from mujoco_warp._src.types import MJ_MAXVAL
 
 # tolerance for difference between MuJoCo and mjwarp smooth calculations - mostly
 # due to float precision
@@ -109,6 +111,22 @@ class ForwardTest(parameterized.TestCase):
     mjw.fwd_velocity(m, d)
 
     _assert_eq(d.ten_velocity.numpy()[0], mjd.ten_velocity, "ten_velocity")
+
+  @parameterized.product(
+    xml=("actuation/actuation.xml", "actuation/actuators.xml", "actuation/muscle.xml"),
+    disableflags=(0, DisableBit.ACTUATION),
+  )
+  def test_fwd_velocity_actuator(self, xml, disableflags):
+    mjm, mjd, m, d = test_data.fixture(xml, keyframe=0, qvel_noise=1.0, overrides={"opt.disableflags": disableflags})
+
+    d.actuator_velocity.fill_(wp.inf)
+    mjw.fwd_velocity(m, d)
+
+    _assert_eq(d.actuator_velocity.numpy()[0], mjd.actuator_velocity, "actuator_velocity")
+    if disableflags & DisableBit.ACTUATION:
+      np.testing.assert_array_equal(d.actuator_velocity.numpy()[0], np.zeros(mjm.nu))
+    else:
+      self.assertTrue(np.any(mjd.actuator_velocity != 0.0))
 
   @parameterized.product(
     xml=("actuation/actuation.xml", "actuation/actuators.xml", "actuation/muscle.xml"),
@@ -3880,6 +3898,69 @@ class DiscreteIntegratorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(efm_fluid[0], efm_fluid[1]))
 
+  def test_discrete_fluid_metric_slender_ellipsoid(self):
+    """Discrete metric keeps the dissipative part of the ellipsoid drag derivative.
+
+    The symmetrized drag derivative of a slender ellipsoid at a small angle of
+    attack is indefinite; efm_fluid holds its projection, as in MuJoCo C.
+    """
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" density="1000"/>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="ellipsoid" size="0.5 0.05 0.05" pos="0.2 0 0" fluidshape="ellipsoid"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    qvel = np.array([[-1.0, 0.006, 0.018, 0.0, 0.0, 0.0]], dtype=np.float32)
+    d.qvel = wp.array(qvel, dtype=float, device=d.qvel.device)
+    mjd.qvel[:] = qvel[0]
+
+    d.efm_fluid.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    efm_fluid = d.efm_fluid.numpy()[0]
+    self.assertTrue(np.all(np.isfinite(efm_fluid)))
+    self.assertGreater(np.linalg.norm(efm_fluid), 0.0)
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if util_pkg.check_version("mujoco>=4.0.2"):
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(efm_fluid, mjd.efm_fluid, atol=1e-4, rtol=1e-3)
+      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-3, rtol=1e-3)
+
+  def test_discrete_flex_negative_damping(self):
+    """Negative flex damping is clamped in the discrete metric, as in MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="rod" type="grid" count="8 1 1" spacing="0.05 0.05 0.05" radius="0.01" dim="1" mass="0.1">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e7" damping="-0.01"/>
+            <pin id="0 1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.1,
+    )
+
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    self.assertTrue(np.all(np.isfinite(d.qacc.numpy()[0])))
+
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if util_pkg.check_version("mujoco>=4.0.2"):
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=0.1, rtol=0.005)
+
   @parameterized.parameters(1, 2)
   def test_discrete_free_gyro_weak_constraint(self, nworld):
     """Verifies discrete free-body gyro solve skips bodies touched by weak constraints."""
@@ -4281,6 +4362,59 @@ class ActuatorDampingTest(parameterized.TestCase):
 
     overflow = d.overflow.numpy()
     self.assertTrue(bool(overflow[0] & OverflowType.BADQACC))
+    if nworld == 2:
+      self.assertFalse(bool(overflow[1] & OverflowType.BADQACC))
+
+  @parameterized.product(
+    case=(
+      ("Euler", 'damping="100"', 100.0, True),
+      ("RK4", 'damping="100"', 100.0, True),
+      ("implicit", 'damping="100"', 100.0, True),
+      ("implicitfast", 'damping="100"', 100.0, True),
+      ("RK4", 'stiffness="100"', 1.0, False),
+    ),
+    nworld=(1, 2),
+  )
+  def test_overflow_badqacc_preintegration(self, case, nworld):
+    """Tests that OverflowType.BADQACC checks pre-integration d.qacc, matching MuJoCo C."""
+    integrator, joint_attr, qvel0, expect_badqacc = case
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.002" integrator="{integrator}"/>
+        <worldbody>
+          <body>
+            <joint name="j" type="hinge" axis="0 1 0" {joint_attr}/>
+            <geom type="sphere" size="0.001" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjd.qvel[0] = qvel0
+    mujoco.mj_step(mjm, mjd)
+    if expect_badqacc:
+      self.assertGreater(mjd.warning[mujoco.mjtWarning.mjWARN_BADQACC].number, 0)
+    else:
+      self.assertEqual(mjd.warning[mujoco.mjtWarning.mjWARN_BADQACC].number, 0)
+
+    qvel = np.zeros((nworld, m.nv), dtype=float)
+    qvel[0, 0] = qvel0
+    d.qvel.assign(qvel)
+    d.overflow.zero_()
+    m.opt.warn_overflow &= ~OverflowType.BADQACC
+
+    mjw.step(m, d)
+
+    overflow = d.overflow.numpy()
+    if expect_badqacc:
+      self.assertTrue(bool(overflow[0] & OverflowType.BADQACC))
+    else:
+      # RK-weighted qacc exceeds MJ_MAXVAL from later stages, but t0 d.qacc is finite
+      self.assertGreater(abs(d.qacc.numpy()[0, 0]), MJ_MAXVAL)
+      self.assertFalse(bool(overflow[0] & OverflowType.BADQACC))
     if nworld == 2:
       self.assertFalse(bool(overflow[1] & OverflowType.BADQACC))
 
