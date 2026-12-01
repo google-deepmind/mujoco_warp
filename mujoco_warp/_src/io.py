@@ -2163,7 +2163,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nefm_3dof": len(m.efm_L_dofid),
       "nefm_bt_adr": len(m.efm_BT_adr),
       "nefm0vert": len(m.efm0_s_dofid),
-      "nefm0vert_pad": m.efm0_A_inv.shape[0],
+      "nefm0pad": m.efm0_A_inv.shape[0],
       "nefm0sK": len(m.efm0_K_s_val),
     }
   )

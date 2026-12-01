@@ -1853,7 +1853,7 @@ class Model:
     efm0_disjoint_trees: whether efm0 DOFs occupy trees disjoint from other DOFs
     efm0_s_dofid: first DOF id of each decoupled efm0 vertex                (nefm0vert,)
     efm0_s_flexid: flex id of each decoupled efm0 vertex                    (nefm0vert,)
-    efm0_A_inv: padded dense (L^T L)^-1 for GEMM solve         (nefm0vert_pad, nefm0vert_pad)
+    efm0_A_inv: padded dense (L^T L)^-1 for GEMM solve                      (nefm0pad, nefm0pad)
     efm0_K_s_rownnz: number of non-zeros per row in scalar bending matrix   (nefm0vert,)
     efm0_K_s_rowadr: row start address in scalar bending matrix             (nefm0vert,)
     efm0_K_s_colind: first DOF column indices in scalar bending matrix      (nefm0sK,)
@@ -2463,7 +2463,7 @@ class Model:
   efm0_disjoint_trees: bool
   efm0_s_dofid: array("nefm0vert", int)
   efm0_s_flexid: array("nefm0vert", int)
-  efm0_A_inv: array("nefm0vert_pad", "nefm0vert_pad", float)
+  efm0_A_inv: array("nefm0pad", "nefm0pad", float)
   efm0_K_s_rownnz: array("nefm0vert", int)
   efm0_K_s_rowadr: array("nefm0vert", int)
   efm0_K_s_colind: array("nefm0sK", int)
