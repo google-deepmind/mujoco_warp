@@ -27,6 +27,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.set_const import set_length_range
 
 
@@ -97,6 +98,106 @@ class SetConstTest(parameterized.TestCase):
     _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
     _assert_eq(m.tendon_invweight0.numpy()[0], mjm.tendon_invweight0, "tendon_invweight0")
     _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  def test_set_const_spool(self):
+    """Test set_const refreshes the winding constant of a spool after its anchor moves."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body name="drum">
+          <joint axis="0 1 0"/>
+          <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+          <site name="anchor" pos="0 0 .04"/>
+        </body>
+        <site name="load" pos=".3 0 -.2"/>
+      </worldbody>
+      <tendon>
+        <spatial>
+          <site site="anchor"/>
+          <geom geom="drum" turns="3"/>
+          <site site="load"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+    )
+
+    # rotate the anchor about the axis of the drum
+    angle = 0.4
+    pos = [0.04 * np.sin(angle), 0, 0.04 * np.cos(angle)]
+    anchor = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_SITE, "anchor")
+    mjm.site_pos[anchor] = pos
+    site_pos = m.site_pos.numpy()
+    site_pos[0, anchor] = pos
+    m.site_pos.assign(site_pos)
+    wrap_prm = mjm.wrap_prm.copy()
+
+    mujoco.mj_setConst(mjm, mjd)
+    mjwarp.set_const(m, d)
+
+    self.assertNotAlmostEqual(mjm.wrap_prm[1], wrap_prm[1])
+    _assert_eq(m.wrap_prm.numpy()[0], mjm.wrap_prm, "wrap_prm")
+    _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(nworld=(1, 2), idler=(False, True))
+  def test_set_const_spool_batched(self, nworld, idler):
+    """Test set_const sets the winding constant of a spool in each world, from its anchor.
+
+    With an idler after the drum, the winding is measured to the center of the idler.
+    """
+    idler_geom = '<geom geom="idler" sidesite="side"/>' if idler else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <worldbody>
+        <body name="drum">
+          <joint axis="0 1 0"/>
+          <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+          <site name="anchor" pos="0 0 .04"/>
+        </body>
+        <geom name="idler" type="cylinder" size=".02 .02" pos=".15 0 .08" zaxis="0 1 0"/>
+        <site name="side" pos=".15 0 .11"/>
+        <site name="load" pos=".3 0 -.2"/>
+      </worldbody>
+      <tendon>
+        <spatial>
+          <site site="anchor"/>
+          <geom geom="drum" turns="3"/>
+          {idler_geom}
+          <site site="load"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """,
+      nworld=nworld,
+      batch_sizes={"site_pos": nworld, "wrap_prm": nworld, "tendon_length0": nworld},
+    )
+
+    # rotate the anchor about the axis of the drum, by a different angle in each world
+    anchor = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_SITE, "anchor")
+    angles = np.array([0.4, -1.1])[:nworld]
+    site_pos = m.site_pos.numpy()
+    for w in range(nworld):
+      site_pos[w, anchor] = [0.04 * np.sin(angles[w]), 0, 0.04 * np.cos(angles[w])]
+    m.site_pos.assign(site_pos)
+    mjwarp.set_const(m, d)
+
+    wrap_prm = m.wrap_prm.numpy()
+    tendon_length0 = m.tendon_length0.numpy()
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.site_pos[anchor] = site_pos[w, anchor]
+      mujoco.mj_setConst(mjm_w, mjd)
+      _assert_eq(wrap_prm[w], mjm_w.wrap_prm, f"wrap_prm_world_{w}")
+      _assert_eq(tendon_length0[w], mjm_w.tendon_length0, f"tendon_length0_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(wrap_prm[0], wrap_prm[1]))
 
   def test_set_const_body_mass_modification(self):
     """Test set_const recomputes fields after body_mass modification."""
@@ -1279,7 +1380,8 @@ class SetConstTest(parameterized.TestCase):
         for w in range(nworld):
           mjm_val = getattr(mjms[w], f)
           _assert_eq(m_val[w].reshape(mjm_val.shape), mjm_val, f"{group_name}:{f}_w{w}")
-        if nworld == 2:
+        # wrap_prm only changes for spools, which this model does not have
+        if nworld == 2 and f != "wrap_prm":
           self.assertFalse(np.allclose(m_val[0], m_val[1]), f"{group_name}:{f} should differ across worlds")
 
       for f in sorted(poisoned_other_outputs):

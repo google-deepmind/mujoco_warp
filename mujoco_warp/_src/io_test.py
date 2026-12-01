@@ -1738,6 +1738,38 @@ class IOTest(parameterized.TestCase):
         """
       )
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  def test_spool_idler_chain(self):
+    """A spool followed by an idler is a chain that starts at the drum."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0"/>
+            <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+            <site name="anchor" pos="0 0 .04"/>
+          </body>
+          <geom name="idler" type="cylinder" size=".02 .02" pos=".15 0 .08" zaxis="0 1 0"/>
+          <site name="side" pos=".15 0 .11"/>
+          <site name="load" pos=".3 0 -.1"/>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="anchor"/>
+            <geom geom="drum" turns="2"/>
+            <geom geom="idler" sidesite="side"/>
+            <site site="load"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """
+    )
+    # the drum is the first geom of the chain
+    np.testing.assert_array_equal(m.wrap_chain_adr.numpy(), [0])
+    self.assertEqual(m.max_wrap_chain, 2)
+
   def test_noslip_options(self):
     _, _, m, _ = test_data.fixture(
       xml="""

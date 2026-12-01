@@ -1689,6 +1689,322 @@ class SmoothTest(parameterized.TestCase):
     tendon = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, "fullwrap")
     self.assertGreater(d.ten_length.numpy()[0, tendon], 2 * np.pi - 1e-3)
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(nworld=(1, 2), floating=(False, True))
+  def test_tendon_spool_idler(self, nworld, floating):
+    """Tests a spool followed by two idlers: wound, paid out, reversed, with idlers lifted off."""
+    # floating: the housing of the drum and the idlers is on a free joint, and the anchor is off the
+    # plane of the idlers, so the path is a helix
+    housing = '<freejoint name="housing"/>' if floating else ""
+    anchor = ".02 .01 .06" if floating else "0 0 .04"
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <body name="housing" pos=".1 .2 .3">
+            {housing}
+            <geom type="box" size=".05 .02 .05" pos="0 .1 0"/>
+            <body name="drum">
+              <joint name="drum" axis="0 1 0"/>
+              <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+              <site name="anchor" pos="{anchor}"/>
+            </body>
+            <body name="idler1" pos=".15 0 .08">
+              <joint name="idler1" type="slide" axis="0 0 1"/>
+              <geom name="idler1" type="cylinder" size=".02 .02" zaxis="0 1 0"/>
+              <site name="side1" pos="0 0 .03"/>
+            </body>
+            <geom name="idler2" type="cylinder" size=".025 .02" pos=".3 0 .12" zaxis="0 1 0"/>
+            <site name="side2" pos=".33 0 .15"/>
+          </body>
+          <body name="load" pos=".55 .2 .2">
+            <joint name="x" type="slide" axis="1 0 0"/>
+            <joint name="y" type="slide" axis="0 1 0"/>
+            <joint name="z" type="slide"/>
+            <geom size=".02"/>
+            <site name="load"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="anchor"/>
+            <geom geom="drum" turns="2"/>
+            <geom geom="idler1" sidesite="side1"/>
+            <geom geom="idler2" sidesite="side2"/>
+            <site site="load"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    # drum angle, idler slide and load position: wound with both, one and no idlers touched, an
+    # axial offset, paid out with both, the second and no idler touched, wound the other way
+    poses = np.array(
+      [
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.3],
+        [0.0, 0.0, -0.2, 0.0, 0.8],
+        [0.0, 0.0, 0.1, 0.05, -0.1],
+        [-12.3, 0.0, 0.0, 0.0, 0.0],
+        [-12.4, -0.01, 0.05, 0.03, 0.0],
+        [-12.4, 0.01, 0.0, 0.0, 0.6],
+        [-15.0, 0.0, 0.0, 0.0, 0.0],
+        [-16.0, 0.0, 0.0, 0.0, 0.6],
+      ]
+    )
+    qpos = np.tile(mjm.qpos0, (len(poses), 1))
+    qpos[:, [mjm.joint(name).qposadr[0] for name in ("drum", "idler1", "x", "y", "z")]] = poses
+    if floating:
+      quat = np.zeros(4)
+      mujoco.mju_axisAngle2Quat(quat, np.array([0.3, 0.5, 0.8]) / np.linalg.norm([0.3, 0.5, 0.8]), 0.7)
+      qpos[:, 0] += 0.05
+      qpos[:, 3:7] = quat
+
+    # each regime is hit: drum wound in both senses or paid out, each idler touched or lifted off
+    drum, idler1, idler2 = (mjm.geom(name).id for name in ("drum", "idler1", "idler2"))
+    rowadr, rownnz = mjm.ten_J_rowadr[0], mjm.ten_J_rownnz[0]
+    dofadr = list(mjm.ten_J_colind[rowadr : rowadr + rownnz]).index(mjm.joint("drum").dofadr[0])
+    seen = set()
+    for i in range(len(poses)):
+      mjds = _assert_tendon_parity(mjm, m, d, qpos[[(i + w) % len(poses) for w in range(nworld)]])
+      for mjd in mjds:
+        obj = mjd.wrap_obj[mjd.ten_wrapadr[0] : mjd.ten_wrapadr[0] + mjd.ten_wrapnum[0]]
+        moment = np.sign(mjd.ten_J[rowadr + dofadr]) if drum in obj else 0
+        seen.add((moment, idler1 in obj, idler2 in obj))
+      if nworld == 2:
+        self.assertFalse(np.allclose(d.ten_length.numpy()[0], d.ten_length.numpy()[1]))
+
+    regimes = {(1, True, True), (1, False, False), (0, True, True), (0, False, True), (0, False, False), (-1, True, True)}
+    self.assertEqual(regimes - seen, set())
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  def test_tendon_spool_inside_drum(self):
+    """Tests spool+idler when end site moves inside the drum cylinder: skip only if no idler wraps."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="drum">
+            <joint name="drum" axis="0 0 1"/>
+            <geom name="drum" type="cylinder" size=".1 .05"/>
+            <site name="anchor" pos=".1 0 0"/>
+          </body>
+          <geom name="idler" type="cylinder" pos=".3 .2 0" size=".05 .05"/>
+          <site name="side" pos=".3 .28 0"/>
+          <body name="end" pos=".5 0 0">
+            <joint name="sx" type="slide" axis="1 0 0"/>
+            <joint name="sy" type="slide" axis="0 1 0"/>
+            <joint name="sz" type="slide"/>
+            <geom size=".01" contype="0" conaffinity="0"/>
+            <site name="end"/>
+          </body>
+
+          <body pos="0 2 0">
+            <body name="drum2">
+              <joint name="drum2" axis="0 0 1"/>
+              <geom name="drum2" type="cylinder" size=".1 .05"/>
+              <site name="anchor2" pos=".1 0 0"/>
+            </body>
+            <geom name="idler1" type="cylinder" pos=".25 .12 0" size=".04 .05"/>
+            <site name="side1" pos=".30 .20 0"/>
+            <geom name="idler2" type="cylinder" pos=".25 -.12 0" size=".04 .05"/>
+            <site name="side2" pos=".30 -.20 0"/>
+            <body name="end2" pos=".04 0 .1">
+              <joint name="sx2" type="slide" axis="1 0 0"/>
+              <joint name="sy2" type="slide" axis="0 1 0"/>
+              <joint name="sz2" type="slide"/>
+              <geom size=".01" contype="0" conaffinity="0"/>
+              <site name="end2"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="rope">
+            <site site="anchor"/>
+            <geom geom="drum" turns="2"/>
+            <geom geom="idler" sidesite="side"/>
+            <site site="end"/>
+          </spatial>
+          <spatial name="direct">
+            <site site="anchor"/>
+            <geom geom="drum" turns="2"/>
+            <site site="end"/>
+          </spatial>
+          <spatial name="u_turn">
+            <site site="anchor2"/>
+            <geom geom="drum2" turns="2"/>
+            <geom geom="idler1" sidesite="side1"/>
+            <geom geom="idler2" sidesite="side2"/>
+            <site site="end2"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=7,
+    )
+
+    qpos = np.zeros((7, mjm.nq))
+    # idler touched outside, lifted outside, inside (planar, off-axis, rotated, helical, on-axis)
+    qpos[:, :4] = [
+      [0.0, 0.00, 0.00, 0.0],
+      [0.0, -0.35, 0.00, 0.0],
+      [0.0, -0.45, 0.00, 0.0],
+      [0.0, -0.47, 0.04, 0.0],
+      [0.7, -0.45, 0.02, 0.0],
+      [0.0, -0.45, 0.00, 0.2],
+      [0.0, -0.50, 0.00, 0.0],
+    ]
+    mjds = _assert_tendon_parity(mjm, m, d, qpos)
+
+    expected = [6, 4, 2, 2, 2, 2, 2]
+    for w, (mjd, exp_num) in enumerate(zip(mjds, expected)):
+      self.assertEqual(mjd.ten_wrapnum[0], exp_num, f"world {w}")
+      if exp_num < 6:
+        self.assertAlmostEqual(mjd.ten_length[0], mjd.ten_length[1], places=5)
+      self.assertEqual(mjd.ten_wrapnum[2], 8, f"world {w}")
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  def test_tendon_spool(self):
+    """Tests tendons wound around spools: many turns in both directions and through payout."""
+    # drum1 has the hinge pointing against the cylinder axis and off its center, the anchor of rope2
+    # is outside its cylinder, rope3 is wound on drum0 the other way, ordinary wraps are in between
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="post" type="cylinder" size=".03 .1" pos=".6 1 .1" zaxis="0 1 0"/>
+          <site name="side" pos=".6 1 .3"/>
+          <site name="end" pos=".9 1 .1"/>
+          <site name="fixed" pos="-.3 0 -.1"/>
+          <body name="drum0">
+            <joint axis="0 1 0"/>
+            <geom name="drum0" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+            <site name="anchor0" pos="0 0 .04"/>
+            <site name="anchor3" pos="0 .01 -.04"/>
+          </body>
+          <body name="drum1" pos="0 1 0">
+            <joint axis="0 -1 0"/>
+            <geom name="drum1" type="cylinder" size=".04 .03" pos=".01 0 .005" zaxis="0 1 0"/>
+            <site name="anchor1" pos=".01 0 .045"/>
+          </body>
+          <body name="drum2" pos="0 2 0">
+            <joint axis="0 1 0"/>
+            <geom name="drum2" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+            <site name="anchor2" pos=".02 .01 .06"/>
+          </body>
+          <body pos=".3 0 .1">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <geom size=".02"/>
+            <site name="load0"/>
+          </body>
+          <body pos=".3 1 .1">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide"/>
+            <geom size=".02"/>
+            <site name="load1"/>
+          </body>
+          <body pos=".3 2 .1">
+            <joint type="slide" axis="0 1 0"/>
+            <geom size=".02"/>
+            <site name="load2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="rope0">
+            <site site="anchor0"/>
+            <geom geom="drum0" turns="0"/>
+            <site site="load0"/>
+          </spatial>
+          <spatial name="wrap">
+            <site site="load1"/>
+            <geom geom="post" sidesite="side"/>
+            <site site="end"/>
+          </spatial>
+          <spatial name="rope1">
+            <site site="anchor1"/>
+            <geom geom="drum1" turns="2"/>
+            <site site="load1"/>
+            <geom geom="post" sidesite="side"/>
+            <site site="end"/>
+          </spatial>
+          <spatial name="rope2">
+            <site site="anchor2"/>
+            <geom geom="drum2" turns="-3"/>
+            <site site="load2"/>
+          </spatial>
+          <spatial name="rope3">
+            <site site="anchor3"/>
+            <geom geom="drum0" turns="-1.5"/>
+            <site site="fixed"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=9,
+    )
+
+    # the three drum angles, and the positions of the loads
+    qpos = np.array(
+      [
+        [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 3.0, -4.0, 0.05, 0.02, -0.03, 0.04, 0.02, 0.03],
+        [2.2, -5.0, 6.0, -0.04, -0.03, 0.05, -0.05, 0.04, -0.02],
+        [5.0, -13.8, 19.8, 0.03, 0.01, 0.02, 0.02, -0.03, 0.01],
+        [-5.0, -20.0, 26.0, -0.02, 0.03, -0.04, 0.03, 0.05, -0.03],
+        [30.0, 25.0, -25.0, 0.05, -0.02, 0.04, -0.04, -0.02, 0.02],
+        [-30.0, -30.0, 35.0, 0.01, 0.04, -0.01, 0.05, 0.01, -0.01],
+        [12.0, 8.0, 15.0, -0.05, -0.01, 0.03, -0.02, 0.03, 0.03],
+        [7.5, 1.0, 3.0, 0.02, 0.02, -0.05, 0.01, -0.05, -0.02],
+      ]
+    )
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+
+    for arr in (d.ten_length, d.ten_J, d.wrap_xpos):
+      arr.fill_(wp.inf)
+    for arr in (d.wrap_obj, d.ten_wrapnum, d.ten_wrapadr):
+      arr.fill_(-1)
+
+    mjw.tendon(m, d)
+
+    ten_length = d.ten_length.numpy()
+    ten_J = d.ten_J.numpy()
+    wrap_xpos = d.wrap_xpos.numpy()
+    wrap_obj = d.wrap_obj.numpy()
+    ten_wrapnum = d.ten_wrapnum.numpy()
+    ten_wrapadr = d.ten_wrapadr.numpy()
+
+    for w in range(qpos.shape[0]):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_comPos(mjm, mjd)
+      mujoco.mj_tendon(mjm, mjd)
+      _assert_eq(ten_length[w], mjd.ten_length, f"ten_length (world {w})")
+      _assert_eq(ten_J[w], mjd.ten_J, f"ten_J (world {w})")
+      _assert_eq(wrap_xpos[w], mjd.wrap_xpos, f"wrap_xpos (world {w})")
+      _assert_eq(wrap_obj[w], mjd.wrap_obj, f"wrap_obj (world {w})")
+      _assert_eq(ten_wrapnum[w], mjd.ten_wrapnum, f"ten_wrapnum (world {w})")
+      _assert_eq(ten_wrapadr[w], mjd.ten_wrapadr, f"ten_wrapadr (world {w})")
+
+    # every spool is wound in some worlds and paid out in others; a wound spool adds two points
+    for name, straight in (("rope0", 2), ("rope1", 5), ("rope2", 2), ("rope3", 2)):
+      num = ten_wrapnum[:, mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, name)]
+      self.assertGreater(np.sum(num == straight), 0, name)
+      self.assertGreater(np.sum(num == straight + 2), 2, name)
+
+    # more than 4 turns in either direction
+    self.assertGreater(ten_length[5, 0], 4 * 2 * np.pi * 0.04)
+    self.assertGreater(ten_length[6, 0], 4 * 2 * np.pi * 0.04)
+
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_factor_solve_i(self, jacobian):
     mjm, mjd, m, d = test_data.fixture(
