@@ -665,6 +665,9 @@ class CollisionContext:
     spec_fast_cid: compacted fast broadphase pairs  (naconmax,)
     spec_pair_state: per-pair speculative state     (naconmax,)
     spec_state: speculative pass counters           (4,)
+    packed_candidate_indices: broadphase ids by pair type (naconmax,)
+    bucket_offsets: CSR offsets into packed candidates    (npairtype + 1,)
+    bucket_block_offsets: starting CCD block per bucket   (npairtype + 1,)
   """
 
   collision_pair: wp.array
@@ -701,6 +704,9 @@ class CollisionContext:
   spec_fast_cid: wp.array = None
   spec_pair_state: wp.array = None
   spec_state: wp.array = None
+  packed_candidate_indices: wp.array = None
+  bucket_offsets: wp.array = None
+  bucket_block_offsets: wp.array = None
 
 
 @wp.func

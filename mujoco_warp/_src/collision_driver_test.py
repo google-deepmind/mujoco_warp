@@ -30,6 +30,7 @@ from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
+from mujoco_warp._src.collision_driver import prepare_collision_context
 from mujoco_warp._src.collision_primitive import plane_convex
 from mujoco_warp._src.collision_sdf import MeshData
 from mujoco_warp._src.collision_sdf import OptimizationParams
@@ -3163,6 +3164,121 @@ class CollisionTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(belt_sv[0], belt_sv[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_bucketed_convex_ccd_context_reuse(self, nworld):
+    """Bucketed convex CCD replays cleanly across reused contexts."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <asset>
+          <mesh name="hull" scale=".2 .2 .2"
+            vertex="-1 -1 -1  1 -1 -1  -1 1 -1  1 1 -1
+                    -1 -1  1  1 -1  1  -1 1  1  1 1  1"/>
+        </asset>
+        <worldbody>
+          <geom type="box" size=".2 .2 .2"/>
+          <body pos=".28 0 0" euler="0 8 13">
+            <freejoint/>
+            <geom type="cylinder" size=".2 .2"/>
+          </body>
+          <body pos="-.28 0 0" euler="0 8 13">
+            <freejoint/>
+            <geom type="mesh" mesh="hull"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=16,
+    )
+    near_qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      near_qpos[1, 0] += 0.04
+      near_qpos[1, 7] -= 0.03
+    far_qpos = near_qpos.copy()
+    far_qpos[:, 1::7] += 10.0
+
+    ctx = prepare_collision_context(m, d)
+    self.assertIsNotNone(ctx.packed_candidate_indices)
+
+    def _run_collision(qpos):
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+      d.nacon.fill_(-1)
+      d.contact.dist.fill_(wp.inf)
+      d.contact.pos.fill_(wp.inf)
+      d.contact.geom.fill_(-1)
+      d.contact.worldid.fill_(-1)
+      d.overflow.zero_()
+      mjw.collision(m, d, ctx=ctx)
+      nacon = int(d.nacon.numpy()[0])
+      worldid = d.contact.worldid.numpy()[:nacon].copy()
+      geom = d.contact.geom.numpy()[:nacon].copy()
+      dist = d.contact.dist.numpy()[:nacon].copy()
+      pos = d.contact.pos.numpy()[:nacon].copy()
+      order = np.lexsort((pos[:, 2], pos[:, 1], pos[:, 0], geom[:, 1], geom[:, 0], worldid))
+      return nacon, worldid[order], geom[order], dist[order], pos[order]
+
+    first = _run_collision(near_qpos)
+    self.assertGreater(first[0], 0)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    if nworld == 2:
+      w0_dist = first[3][first[1] == 0]
+      w1_dist = first[3][first[1] == 1]
+      self.assertGreater(len(w0_dist), 0)
+      self.assertGreater(len(w1_dist), 0)
+      self.assertFalse(len(w0_dist) == len(w1_dist) and np.allclose(w0_dist, w1_dist))
+
+    far = _run_collision(far_qpos)
+    self.assertEqual(far[0], 0)
+    self.assertFalse(np.any(d.overflow.numpy()))
+
+    replayed = _run_collision(near_qpos)
+    self.assertEqual(replayed[0], first[0])
+    self.assertFalse(np.any(d.overflow.numpy()))
+    np.testing.assert_array_equal(replayed[1], first[1])
+    np.testing.assert_array_equal(replayed[2], first[2])
+    np.testing.assert_allclose(replayed[3], first[3], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(replayed[4], first[4], rtol=1e-6, atol=1e-6)
+
+  def test_bucketed_convex_ccd_shared_scratch_overflow(self):
+    """Packed convex CCD shares naccdmax across active pair types and reports CCD overflow."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0">
+          <flag nativeccd="enable"/>
+        </option>
+        <asset>
+          <mesh name="hull" scale=".2 .2 .2"
+            vertex="-1 -1 -1  1 -1 -1  -1 1 -1  1 1 -1
+                    -1 -1  1  1 -1  1  -1 1  1  1 1  1"/>
+        </asset>
+        <worldbody>
+          <geom type="box" size=".2 .2 .2"/>
+          <body pos=".28 0 0" euler="0 8 13">
+            <freejoint/>
+            <geom type="box" size=".2 .2 .2"/>
+          </body>
+          <body pos="-.28 0 0" euler="0 8 13">
+            <freejoint/>
+            <geom type="mesh" mesh="hull"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    m.opt.warn_overflow = 0
+    # Each pair type fits 2 rows in isolation across 2 worlds, but concurrent packed
+    # dispatch shares slot 0 and exhausts the 2-row scratch pool.
+    d = mjw.put_data(mjm, mjd, nworld=2, naconmax=32, naccdmax=2)
+    mjw.kinematics(m, d)
+    d.overflow.zero_()
+    mjw.collision(m, d)
+    self.assertTrue(np.any(d.overflow.numpy() & int(mjw.OverflowType.CCD)))
 
 
 # box-box primitive collider parity with MuJoCo's mjc_BoxBox

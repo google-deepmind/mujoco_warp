@@ -27,6 +27,7 @@ from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import multiccd_scratch_dims
+from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_gjk import _gjk_simplex_to_epa
 from mujoco_warp._src.collision_gjk import ccd
@@ -745,20 +746,20 @@ def ccd_hfield_kernel_builder(
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
 _CCD_MIN_BLOCKS = 8
+_PAIR_TYPE_COUNT = len(GeomType) * (len(GeomType) + 1) // 2
 
 
 @cache_kernel
-def ccd_kernel_builder(
+def _ccd_contact_evaluator(
   geomtype1: int,
   geomtype2: int,
   gjk_iterations: int,
   epa_iterations: int,
   use_multiccd: bool,
-  geomgeomid: int,
-  block_dim: int,
+  nccd_counter_slot: int,
   warn_overflow: int,
 ):
-  """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
+  """Build the contact evaluator for one convex geom type pair."""
 
   @wp.func
   def eval_ccd_write_contact(
@@ -853,7 +854,7 @@ def ccd_kernel_builder(
     multiccd_idx = int(-1)
 
     if needs_epa:
-      ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)  # kernel_analyzer: ignore[atomic]
+      ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
       if ccdid >= naccdmax_in:
         if wp.static(bool(warn_overflow & OverflowType.CCD)):
           wp.printf(
@@ -908,7 +909,7 @@ def ccd_kernel_builder(
       or (use_multiccd and ((has_face1 and has_face2) or (has_edge1 and has_face2) or (has_face1 and has_edge2)))
     ):
       if not needs_epa and dist < margin and gjk_result.dim > 0:
-        ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)  # kernel_analyzer: ignore[atomic]
+        ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
         if ccdid >= naccdmax_in:
           if wp.static(bool(warn_overflow & OverflowType.CCD)):
             wp.printf(
@@ -1019,7 +1020,29 @@ def ccd_kernel_builder(
         nacon_out,
       )
 
-  # runs convex collision on a set of geom pairs to recover contact info (non-heightfield)
+  return eval_ccd_write_contact
+
+
+@cache_kernel
+def ccd_kernel_builder(
+  geomtype1: int,
+  geomtype2: int,
+  gjk_iterations: int,
+  epa_iterations: int,
+  use_multiccd: bool,
+  geomgeomid: int,
+  block_dim: int,
+  warn_overflow: int,
+  packed_pair_types: tuple[tuple[int, int, int], ...] = (),
+):
+  """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
+  packed = bool(packed_pair_types)
+  pair_types = packed_pair_types or ((geomtype1, geomtype2, geomgeomid),)
+  evaluators = tuple(
+    _ccd_contact_evaluator(g1, g2, gjk_iterations, epa_iterations, use_multiccd, 0 if packed else bucket, warn_overflow)
+    for g1, g2, bucket in pair_types
+  )
+
   # Compile occupancy queries and launches with the same block dimension.
   @wp.kernel(
     module="unique",
@@ -1094,6 +1117,9 @@ def ccd_kernel_builder(
     multiccd_face1_in: wp.array2d[wp.vec3],
     multiccd_face2_in: wp.array2d[wp.vec3],
     nccd_in: wp.array[int],
+    packed_candidate_indices_in: wp.array[int],
+    bucket_offsets_in: wp.array[int],
+    bucket_block_offsets_in: wp.array[int],
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -1115,13 +1141,32 @@ def ccd_kernel_builder(
     overflow_out: wp.array[int],
   ):
     tid = wp.tid()
-    for collisionid in range(tid, wp.min(ncollision_in[0], naconmax_in), grid_stride_in):
-      geoms = collision_pair_in[collisionid]
-      g1 = geoms[0]
-      g2 = geoms[1]
+    start = tid
+    stride = grid_stride_in
+    stop = int(0)
+    if wp.static(packed):
+      start = tid // wp.static(block_dim)
+      stride = grid_stride_in // wp.static(block_dim)
+      stop = bucket_block_offsets_in[_PAIR_TYPE_COUNT]
+    else:
+      stop = wp.min(ncollision_in[0], naconmax_in)
 
-      if geom_type[g1] != geomtype1 or geom_type[g2] != geomtype2:
-        continue
+    for work_index in range(start, stop, stride):
+      collisionid = work_index
+      bucket = int(geomgeomid)
+      if wp.static(packed):
+        bucket = sap_binary_search(bucket_block_offsets_in, work_index, 1, _PAIR_TYPE_COUNT + 1) - 1
+        block_in_bucket = work_index - bucket_block_offsets_in[bucket]
+        index_in_bucket = block_in_bucket * wp.static(block_dim) + tid % wp.static(block_dim)
+        bucket_start = bucket_offsets_in[bucket]
+        if index_in_bucket >= bucket_offsets_in[bucket + 1] - bucket_start:
+          continue
+        collisionid = packed_candidate_indices_in[bucket_start + index_in_bucket]
+
+      geoms = collision_pair_in[collisionid]
+      if wp.static(not packed):
+        if geom_type[geoms[0]] != geomtype1 or geom_type[geoms[1]] != geomtype2:
+          continue
 
       worldid = collision_worldid_in[collisionid]
       pairid = collision_pairid_in[collisionid]
@@ -1135,93 +1180,200 @@ def ccd_kernel_builder(
         worldid,
       )
 
-      geom1, geom2 = geom_collision_pair_from_types(
-        geom_dataid,
-        geom_size,
-        mesh_vertadr,
-        mesh_vertnum,
-        mesh_graphadr,
-        mesh_vert,
-        mesh_graph,
-        mesh_polynum,
-        mesh_polyadr,
-        mesh_polynormal,
-        mesh_polyvertadr,
-        mesh_polyvertnum,
-        mesh_polyvert,
-        mesh_polymapadr,
-        mesh_polymapnum,
-        mesh_polymap,
-        geom_xpos_in,
-        geom_xquat_in,
-        geomtype1,
-        geomtype2,
-        geoms,
-        worldid,
-      )
+      for i in range(wp.static(len(pair_types))):
+        if bucket == wp.static(pair_types[i][2]):
+          geom1, geom2 = geom_collision_pair_from_types(
+            geom_dataid,
+            geom_size,
+            mesh_vertadr,
+            mesh_vertnum,
+            mesh_graphadr,
+            mesh_vert,
+            mesh_graph,
+            mesh_polynum,
+            mesh_polyadr,
+            mesh_polynormal,
+            mesh_polyvertadr,
+            mesh_polyvertnum,
+            mesh_polyvert,
+            mesh_polymapadr,
+            mesh_polymapnum,
+            mesh_polymap,
+            geom_xpos_in,
+            geom_xquat_in,
+            wp.static(pair_types[i][0]),
+            wp.static(pair_types[i][1]),
+            geoms,
+            worldid,
+          )
 
-      eval_ccd_write_contact(
-        opt_ccd_tolerance,
-        geom_condim,
-        geom_priority,
-        geom_solref,
-        geom_solimp,
-        geom_friction,
-        geom_adhesion,
-        pair_dim,
-        pair_solref,
-        pair_solreffriction,
-        pair_solimp,
-        pair_adhesion,
-        pair_friction,
-        naconmax_in,
-        naccdmax_in,
-        epa_vert_in,
-        epa_vert_index_in,
-        epa_face_in,
-        epa_pr_in,
-        epa_norm2_in,
-        epa_horizon_in,
-        multiccd_polygon_in,
-        multiccd_clipped_in,
-        multiccd_pnormal_in,
-        multiccd_pdist_in,
-        multiccd_idx1_in,
-        multiccd_idx2_in,
-        multiccd_n1_in,
-        multiccd_n2_in,
-        multiccd_edge_in,
-        multiccd_endvert_in,
-        multiccd_face1_in,
-        multiccd_face2_in,
-        geom1,
-        geom2,
-        geoms,
-        worldid,
-        nccd_in,
-        margin,
-        gap,
-        pairid,
-        contact_dist_out,
-        contact_pos_out,
-        contact_frame_out,
-        contact_includemargin_out,
-        contact_friction_out,
-        contact_solref_out,
-        contact_solreffriction_out,
-        contact_solimp_out,
-        contact_dim_out,
-        contact_geom_out,
-        contact_efc_address_out,
-        contact_worldid_out,
-        contact_type_out,
-        contact_geomcollisionid_out,
-        contact_adhesion_out,
-        nacon_out,
-        overflow_out,
-      )
+          wp.static(evaluators[i])(
+            opt_ccd_tolerance,
+            geom_condim,
+            geom_priority,
+            geom_solref,
+            geom_solimp,
+            geom_friction,
+            geom_adhesion,
+            pair_dim,
+            pair_solref,
+            pair_solreffriction,
+            pair_solimp,
+            pair_adhesion,
+            pair_friction,
+            naconmax_in,
+            naccdmax_in,
+            epa_vert_in,
+            epa_vert_index_in,
+            epa_face_in,
+            epa_pr_in,
+            epa_norm2_in,
+            epa_horizon_in,
+            multiccd_polygon_in,
+            multiccd_clipped_in,
+            multiccd_pnormal_in,
+            multiccd_pdist_in,
+            multiccd_idx1_in,
+            multiccd_idx2_in,
+            multiccd_n1_in,
+            multiccd_n2_in,
+            multiccd_edge_in,
+            multiccd_endvert_in,
+            multiccd_face1_in,
+            multiccd_face2_in,
+            geom1,
+            geom2,
+            geoms,
+            worldid,
+            nccd_in,
+            margin,
+            gap,
+            pairid,
+            contact_dist_out,
+            contact_pos_out,
+            contact_frame_out,
+            contact_includemargin_out,
+            contact_friction_out,
+            contact_solref_out,
+            contact_solreffriction_out,
+            contact_solimp_out,
+            contact_dim_out,
+            contact_geom_out,
+            contact_efc_address_out,
+            contact_worldid_out,
+            contact_type_out,
+            contact_geomcollisionid_out,
+            contact_adhesion_out,
+            nacon_out,
+            overflow_out,
+          )
 
   return ccd_kernel
+
+
+@wp.func
+def _convex_pair_bucket(geom_type: wp.array[int], candidate: wp.vec2i, eligible: wp.uint64) -> int:
+  # Broadphase has already ordered the candidate by geom type.
+  bucket = upper_trid_index(wp.static(len(GeomType)), geom_type[candidate[0]], geom_type[candidate[1]])
+  if (eligible & (wp.uint64(1) << wp.uint64(bucket))) != wp.uint64(0):
+    return bucket
+  return -1
+
+
+@wp.kernel(enable_backward=False)
+def _count_convex_pairs(
+  # Model:
+  geom_type: wp.array[int],
+  # Data in:
+  ncollision_in: wp.array[int],
+  # In:
+  candidates_in: wp.array[wp.vec2i],
+  eligible_in: wp.uint64,
+  # Out:
+  bucket_offsets_out: wp.array[int],
+):
+  index = wp.tid()
+  if index < wp.min(ncollision_in[0], candidates_in.shape[0]):
+    bucket = _convex_pair_bucket(geom_type, candidates_in[index], eligible_in)
+    if bucket >= 0:
+      wp.atomic_add(bucket_offsets_out, bucket + 1, 1)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel(enable_backward=False)
+def _convex_bucket_offsets(
+  # In:
+  block_size_in: int,
+  # Out:
+  bucket_offsets_out: wp.array[int],
+  bucket_block_offsets_out: wp.array[int],
+):
+  # Serial exclusive scan.
+  offset = int(0)
+  block_offset = int(0)
+  bucket_block_offsets_out[0] = 0
+  for bucket in range(_PAIR_TYPE_COUNT):
+    count = bucket_offsets_out[bucket + 1]
+    bucket_offsets_out[bucket + 1] = offset
+    offset += count
+    block_offset += (count + block_size_in - 1) // block_size_in
+    bucket_block_offsets_out[bucket + 1] = block_offset
+
+
+@wp.kernel(enable_backward=False)
+def _scatter_convex_pairs(
+  # Model:
+  geom_type: wp.array[int],
+  # Data in:
+  ncollision_in: wp.array[int],
+  # In:
+  candidates_in: wp.array[wp.vec2i],
+  eligible_in: wp.uint64,
+  # Out:
+  bucket_offsets_out: wp.array[int],
+  packed_out: wp.array[int],
+):
+  index = wp.tid()
+  if index < wp.min(ncollision_in[0], candidates_in.shape[0]):
+    bucket = _convex_pair_bucket(geom_type, candidates_in[index], eligible_in)
+    if bucket >= 0:
+      slot = wp.atomic_add(bucket_offsets_out, bucket + 1, 1)  # kernel_analyzer: ignore[atomic]
+      packed_out[slot] = index
+
+
+def _active_convex_pair_types(m: Model, collision_table: list[tuple[GeomType, GeomType]]) -> tuple[tuple[int, int, int], ...]:
+  types = []
+  for first, second in collision_table:
+    if GeomType.HFIELD in (first, second):
+      continue
+    bucket = upper_trid_index(len(GeomType), first.value, second.value)
+    if m.geom_pair_type_count[bucket]:
+      types.append((first.value, second.value, bucket))
+  return tuple(types)
+
+
+def _pack_convex_pairs(m: Model, d: Data, ctx: CollisionContext, pair_types: tuple[tuple[int, int, int], ...]) -> None:
+  if ctx.packed_candidate_indices is None:
+    ctx.packed_candidate_indices = wp.empty(d.naconmax, dtype=int)
+    ctx.bucket_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
+    ctx.bucket_block_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
+
+  # Zero on every call because ctx is reused across steps; bucket_offsets is
+  # reused in place as (1) per-bucket counts, (2) exclusive-scan write cursors,
+  # and (3) final CSR offsets after scatter advances each cursor to its end.
+  ctx.bucket_offsets.zero_()
+
+  eligible = wp.uint64(sum(1 << bucket for _, _, bucket in pair_types))
+  inputs = [m.geom_type, d.ncollision, ctx.collision_pair, eligible]
+  wp.launch(_count_convex_pairs, dim=d.naconmax, inputs=inputs, outputs=[ctx.bucket_offsets])
+  wp.launch(
+    _convex_bucket_offsets, dim=1, inputs=[m.block_dim.convex_ccd], outputs=[ctx.bucket_offsets, ctx.bucket_block_offsets]
+  )
+  wp.launch(
+    _scatter_convex_pairs,
+    dim=d.naconmax,
+    inputs=inputs,
+    outputs=[ctx.bucket_offsets, ctx.packed_candidate_indices],
+  )
 
 
 def ccd_grid_size(kernel, naconmax: int, device) -> int:
@@ -1256,12 +1408,16 @@ def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomTyp
 
 
 def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
-  """Allocates EPA and multiccd scratch arrays on ctx for convex_narrowphase."""
+  """Allocates EPA, multiccd, and bucket scratch arrays on ctx for convex_narrowphase."""
   ncollision, epa_iterations, _, npolygonmax, nmeshdegmax = _convex_scratch_dims(m, collision_table)
   if ncollision == 0:
     return
 
-  ctx.nccd = wp.empty(len(GeomType) * (len(GeomType) + 1) // 2, dtype=int)
+  # Atomic row allocators into the EPA/multiccd scratch pool, indexed by geomgeomid
+  # (the upper-triangular geom pair type index). Serial convex and heightfield kernels
+  # each use their own geomgeomid slot; packed convex CCD runs all pair types together
+  # so it shares slot 0 (unused PLANE-PLANE).
+  ctx.nccd = wp.empty(_PAIR_TYPE_COUNT, dtype=int)
   ctx.epa_vert = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=wp.vec3)
   ctx.epa_vert_index = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=int)
   ctx.epa_face = wp.empty(shape=(d.naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
@@ -1269,6 +1425,10 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   ctx.epa_norm2 = wp.empty(shape=(d.naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
   ctx.epa_horizon = wp.empty(shape=(d.naccdmax, MJ_MAX_EPAHORIZON), dtype=int)
   allocate_multiccd_scratch(ctx, d.naccdmax, npolygonmax, nmeshdegmax)
+  if len(_active_convex_pair_types(m, collision_table)) > 1:
+    ctx.packed_candidate_indices = wp.empty(d.naconmax, dtype=int)
+    ctx.bucket_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
+    ctx.bucket_block_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
 
 
 @event_scope
@@ -1283,9 +1443,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   The convex geom types handled by this function are `SPHERE`, `CAPSULE`, `ELLIPSOID`, `CYLINDER`,
   `BOX`, `MESH`, `HFIELD`.
 
-  To optimize performance, this function dynamically builds and launches a specialized
-  kernel for each type of convex collision pair present in the model, avoiding unnecessary
-  computations for non-existent pair types.
+  When multiple convex pair types are active, candidates are grouped into block-aligned buckets
+  and processed in a single kernel launch where each logical block handles one pair type. Models
+  with at most one active pair type launch directly to avoid packing overhead.
   """
 
   def _pair_count(p1: int, p2: int) -> Tuple[int, int]:
@@ -1391,6 +1551,12 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         outputs=contact_outputs + [d.overflow],
       )
 
+  packed_pair_types = ()
+  convex_types = _active_convex_pair_types(m, collision_table)
+  if len(convex_types) > 1:
+    packed_pair_types = convex_types
+    _pack_convex_pairs(m, d, ctx, convex_types)
+
   # Launch non-heightfield collision kernels (no hfield args)
   for geom_pair in collision_table:
     g1 = geom_pair[0].value
@@ -1406,8 +1572,12 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         geomgeomid,
         m.block_dim.convex_ccd,
         int(m.opt.warn_overflow),
+        packed_pair_types,
       )
       ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
+      if packed_pair_types:
+        block_size = m.block_dim.convex_ccd
+        ccd_grid = ((ccd_grid + block_size - 1) // block_size) * block_size
       wp.launch(
         ccd_k,
         dim=ccd_grid,
@@ -1475,6 +1645,11 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ctx.multiccd_face1,
           ctx.multiccd_face2,
           ctx.nccd,
+          ctx.packed_candidate_indices if packed_pair_types else ctx.nccd,
+          ctx.bucket_offsets if packed_pair_types else ctx.nccd,
+          ctx.bucket_block_offsets if packed_pair_types else ctx.nccd,
         ],
         outputs=contact_outputs + [d.overflow],
       )
+      if packed_pair_types:
+        break  # The dispatcher covered every eligible convex pair type.
