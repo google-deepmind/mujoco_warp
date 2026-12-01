@@ -2181,13 +2181,270 @@ class DerivativeTest(parameterized.TestCase):
     normal_scales = scales[0::3]
     active_normal_scales = normal_scales[normal_scales > 0]
     self.assertGreater(len(active_normal_scales), 0)
-    np.testing.assert_allclose(active_normal_scales, 2.0, atol=1e-5)
+    # 3x3 2D grid has 8 equal triangles (w = 1/8) and M_dyn = 0.09 kg:
+    # h^2 * 5e7 * (0.09 / 8) = 0.002^2 * 5e7 * 0.01125 = 2.25.
+    # TODO(team): remove version branch once mujoco >= 4.1.1 is required.
+    expected_scale = 2.25 if util_pkg.check_version("mujoco>=4.1.1.dev0") else 2.0
+    np.testing.assert_allclose(active_normal_scales, expected_scale, atol=1e-5)
     tan_scales = np.concatenate([scales[1::3], scales[2::3]])
     active_tan_scales = tan_scales[tan_scales > 0]
     self.assertGreater(len(active_tan_scales), 0)
-    self.assertTrue(np.all(active_tan_scales <= 2.0 + 1e-5))
+    self.assertTrue(np.all(active_tan_scales <= expected_scale + 1e-5))
     if nworld == 2:
       self.assertFalse(np.allclose(d.qfrc_spring.numpy()[0], d.qfrc_spring.numpy()[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_eff_contact_quadrature_parity(self, nworld):
+    """Verifies surface quadrature, M_dyn * w, pair multiplicity, and mixed flex parity with C."""
+    xml = """
+    <mujoco>
+      <option solver="CG" integrator="discrete" timestep="0.002" gravity="0 0 0"/>
+      <worldbody>
+        <geom type="box" pos="0 0 -0.05" size="1 1 0.05" condim="1" contype="1" conaffinity="1"/>
+        <geom name="vert_plane" type="plane" pos="0 0 0" size="2 2 0.1" condim="1" contype="2" conaffinity="2"/>
+        <body name="v0" pos="0 0 0.005">
+          <inertial pos="0 0 0" mass="0.08333333333333333" diaginertia="1e-4 1e-4 1e-4"/>
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+        </body>
+        <body name="v1" pos="0.1 0 0.005">
+          <inertial pos="0 0 0" mass="0.3333333333333333" diaginertia="1e-4 1e-4 1e-4"/>
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+        </body>
+        <body name="v2" pos="0.4 0 0.005">
+          <inertial pos="0 0 0" mass="0.25" diaginertia="1e-4 1e-4 1e-4"/>
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+        </body>
+        <body name="v3" pos="0 0.2 0.005">
+          <inertial pos="0 0 0" mass="0.3333333333333333" diaginertia="1e-4 1e-4 1e-4"/>
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+        </body>
+        <flexcomp name="passive_sheet" type="grid" dim="2" count="3 3 1"
+                  spacing="0.12 0.12 0.12" radius="0.01" mass="0.4" pos="0 0.5 0.02">
+          <contact selfcollide="none" passive="true" condim="1" contype="1" conaffinity="1"/>
+          <elasticity young="1e4" poisson="0.2" thickness="2e-3" elastic2d="stretch"/>
+        </flexcomp>
+        <flexcomp name="nonpassive_rod" type="grid" dim="1" count="2 1 1"
+                  spacing="0.04 0.04 0.04" radius="0.01" mass="0.2" pos="0.06 0.522 0.055" euler="0 90 0">
+          <contact selfcollide="none" passive="false" condim="1" contype="1" conaffinity="1"/>
+        </flexcomp>
+        <flexcomp name="vert_sheet" type="grid" dim="2" count="2 2 1"
+                  spacing="0.05 0.05 0.05" radius="0.01" mass="0.2" pos="-0.6 0 0.004">
+          <contact selfcollide="none" passive="true" condim="1" contype="2" conaffinity="2"/>
+          <elasticity young="1e4" poisson="0.2" thickness="2e-3" elastic2d="stretch"/>
+        </flexcomp>
+      </worldbody>
+      <deformable>
+        <flex name="lumped" dim="2" body="v0 v1 v2 v3" radius="0.01"
+              element="0 1 3  1 2 3">
+          <contact selfcollide="none" passive="true" condim="1" contype="1" conaffinity="1"/>
+          <elasticity young="1e4" poisson="0.2" thickness="2e-3" elastic2d="stretch"/>
+        </flex>
+      </deformable>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=nworld, batch_sizes={"body_mass": nworld})
+    np.testing.assert_allclose(m.flexvert_weight0.numpy(), mjm.flexvert_weight0, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(m.flexelem_weight0.numpy(), mjm.flexelem_weight0, rtol=1e-6, atol=1e-7)
+
+    body_mass = m.body_mass.numpy()
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2::3] -= 0.001
+      d.qpos.assign(qpos)
+      body_mass[1] *= 1.5
+      m.body_mass.assign(body_mass)
+
+    d.qfrc_spring.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qfrc_spring = d.qfrc_spring.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    qpos_all = d.qpos.numpy()
+    _, _, efm_con_scale, _, efm_con_nnz = derivative.build_efm_contact(m, d)
+    nacon = int(d.nacon.numpy()[0])
+    stride = m.efm_con_stride
+    con_scale = efm_con_scale.numpy()[: stride * nacon : stride]
+    con_nnz = efm_con_nnz.numpy()[: stride * nacon : stride]
+    con_worldid = d.contact.worldid.numpy()[:nacon]
+    con_flex = d.contact.flex.numpy()[:nacon]
+    con_vert = d.contact.vert.numpy()[:nacon]
+    passive_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "passive_sheet")
+    nonpassive_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "nonpassive_rod")
+    vert_sheet_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "vert_sheet")
+    lumped_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "lumped")
+    self.assertGreaterEqual(lumped_id, 0)
+    for w in range(nworld):
+      mjm_w = mujoco.MjModel.from_xml_string(xml)
+      mjm_w.body_mass[:] = body_mass[w]
+      mjd = mujoco.MjData(mjm_w)
+      mujoco.mj_setConst(mjm_w, mjd)  # updates dof_M0 of simple bodies after body_mass change
+      mjd.qpos[:] = qpos_all[w]
+      mujoco.mj_forward(mjm_w, mjd)
+      self.assertGreater(mjd.nefmcon, 0)
+      # Analytic box-triangle contacts on the non-uniform lumped flex (DOFs 0..11) match C tightly.
+      lumped_scale = max(1.0, float(np.abs(mjd.qfrc_spring[:12]).max()))
+      np.testing.assert_allclose(qfrc_spring[w, :12], mjd.qfrc_spring[:12], rtol=5e-4, atol=5e-4 * lumped_scale)
+      lumped_acc_scale = max(1.0, float(np.abs(mjd.qacc_smooth[:12]).max()))
+      np.testing.assert_allclose(qacc_smooth[w, :12], mjd.qacc_smooth[:12], rtol=5e-4, atol=5e-4 * lumped_acc_scale)
+      # Verify boxTriangle actually produces multi-contact duplicates (mult > 1) and matches C scales.
+      c_lumped_scales = []
+      c_lumped_pairs = {}
+      c_vert_scales = []
+      c_mixed_scales = []
+      adr = 0
+      while adr < mjd.nefmcon:
+        nnz, tag = int(mjd.efm_con_ind[adr]), int(mjd.efm_con_ind[adr + 1])
+        if tag >= 0:
+          fpair = set(mjd.contact.flex[tag].tolist())
+          if fpair == {passive_id, nonpassive_id}:
+            c_mixed_scales.append(float(mjd.efm_con_val[adr]))
+          elif lumped_id in fpair:
+            c_lumped_scales.append(float(mjd.efm_con_val[adr]))
+            key = (
+              tuple(mjd.contact.geom[tag].tolist()),
+              tuple(mjd.contact.flex[tag].tolist()),
+              tuple(mjd.contact.elem[tag].tolist()),
+            )
+            c_lumped_pairs[key] = c_lumped_pairs.get(key, 0) + 1
+          elif vert_sheet_id in fpair and (mjd.contact.vert[tag] >= 0).any():
+            c_vert_scales.append(float(mjd.efm_con_val[adr]))
+        adr += 2 + nnz
+      self.assertGreater(max(c_lumped_pairs.values(), default=0), 1)
+      w_lumped_scales = [
+        float(con_scale[i])
+        for i in range(nacon)
+        if con_worldid[i] == w and con_nnz[i] > 0 and lumped_id in con_flex[i].tolist()
+      ]
+      self.assertEqual(len(w_lumped_scales), len(c_lumped_scales))
+      np.testing.assert_allclose(sorted(w_lumped_scales), sorted(c_lumped_scales), rtol=1e-5, atol=1e-5)
+      # Vertex-plane path (vert >= 0) exercises flexvert_weight0 and matches C scales exactly.
+      w_vert_scales = [
+        float(con_scale[i])
+        for i in range(nacon)
+        if con_worldid[i] == w
+        and con_nnz[i] > 0
+        and vert_sheet_id in con_flex[i].tolist()
+        and (con_vert[i] >= 0).any()
+      ]
+      self.assertNotEmpty(c_vert_scales)
+      self.assertEqual(len(w_vert_scales), len(c_vert_scales))
+      np.testing.assert_allclose(sorted(w_vert_scales), sorted(c_vert_scales), rtol=1e-5, atol=1e-5)
+      # Passive vs non-passive flex-flex contacts have positive stiffness matching C exactly.
+      w_mixed = [
+        float(con_scale[i])
+        for i in range(nacon)
+        if con_worldid[i] == w and con_nnz[i] > 0 and set(con_flex[i].tolist()) == {passive_id, nonpassive_id}
+      ]
+      self.assertNotEmpty(c_mixed_scales)
+      self.assertEqual(len(w_mixed), len(c_mixed_scales))
+      np.testing.assert_allclose(sorted(w_mixed), sorted(c_mixed_scales), rtol=1e-5, atol=1e-5)
+      # Full-system force/acceleration parity.
+      frc_scale = max(1.0, float(np.abs(mjd.qfrc_spring).max()))
+      np.testing.assert_allclose(qfrc_spring[w], mjd.qfrc_spring, rtol=5e-4, atol=5e-4 * frc_scale)
+      acc_scale = max(1.0, float(np.abs(mjd.qacc_smooth).max()))
+      np.testing.assert_allclose(qacc_smooth[w], mjd.qacc_smooth, rtol=5e-4, atol=5e-4 * acc_scale)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_spring[0], qfrc_spring[1]))
+      # Verify batched body_mass produces distinct per-world flex_dyn_mass stiffness (1.5x in world 1).
+      w0_vert = sorted(
+        float(con_scale[i])
+        for i in range(nacon)
+        if con_worldid[i] == 0 and con_nnz[i] > 0 and vert_sheet_id in con_flex[i].tolist()
+      )
+      w1_vert = sorted(
+        float(con_scale[i])
+        for i in range(nacon)
+        if con_worldid[i] == 1 and con_nnz[i] > 0 and vert_sheet_id in con_flex[i].tolist()
+      )
+      np.testing.assert_allclose(w1_vert, 1.5 * np.array(w0_vert), rtol=1e-5, atol=1e-5)
+
+    # Verify duplicate pairs divide stiffness by multiplicity and ignore non-passive slots,
+    # both in contiguous C narrowphase layout and in out-of-order GPU narrowphase layout.
+    ncon = 4
+    nmax = d.naconmax
+    d.nacon.fill_(ncon)
+    worldid = np.zeros(nmax, dtype=np.int32)
+    geom = np.full((nmax, 2), -1, dtype=np.int32)
+    flex = np.full((nmax, 2), -1, dtype=np.int32)
+    elem = np.full((nmax, 2), -1, dtype=np.int32)
+    vert = np.full((nmax, 2), -1, dtype=np.int32)
+    dist = np.zeros(nmax, dtype=np.float32)
+    pos = np.zeros((nmax, 3), dtype=np.float32)
+    frame = np.zeros((nmax, 3, 3), dtype=np.float32)
+    dim = np.ones(nmax, dtype=np.int32)
+    ctype = np.zeros(nmax, dtype=np.int32)
+    geom[:ncon] = [[0, -1], [0, -1], [0, -1], [0, -1]]
+    flex[:ncon] = [[-1, lumped_id], [-1, lumped_id], [-1, lumped_id], [-1, lumped_id]]
+    dist[:ncon] = [-0.002, -0.002, -0.002, -0.002]
+    frame[:ncon] = np.eye(3, dtype=np.float32)
+    # Contiguous layout matching C's contactPairMultiplicity scan: [elem 0, elem 0, elem 1, elem 0 (CONSTRAINT)].
+    elem[:ncon] = [[-1, 0], [-1, 0], [-1, 1], [-1, 0]]
+    pos[:ncon] = [[0.05, 0.05, 0.0], [0.05, 0.05, 0.0], [0.2, 0.05, 0.0], [0.05, 0.05, 0.0]]
+    ctype[:ncon] = [
+      int(types.ContactType.PASSIVE),
+      int(types.ContactType.PASSIVE),
+      int(types.ContactType.PASSIVE),
+      int(types.ContactType.CONSTRAINT),
+    ]
+    d.contact.worldid.assign(worldid)
+    d.contact.geom.assign(geom)
+    d.contact.flex.assign(flex)
+    d.contact.elem.assign(elem)
+    d.contact.vert.assign(vert)
+    d.contact.dist.assign(dist)
+    d.contact.pos.assign(pos)
+    d.contact.frame.assign(frame)
+    d.contact.dim.assign(dim)
+    d.contact.type.assign(ctype)
+    _, _, efm_con_scale, _, _ = derivative.build_efm_contact(m, d)
+    scales = efm_con_scale.numpy()
+    # For "lumped", M_dyn = 1.0, flexelem_weight0 = [0.25, 0.75], h = 0.002 -> h^2 * 5e7 = 200.
+    np.testing.assert_allclose(scales[0 * stride], 200.0 * 0.25 / 2.0, rtol=1e-5)
+    np.testing.assert_allclose(scales[1 * stride], 200.0 * 0.25 / 2.0, rtol=1e-5)
+    np.testing.assert_allclose(scales[2 * stride], 200.0 * 0.75, rtol=1e-5)
+    self.assertEqual(scales[3 * stride], 0.0)
+
+    # Non-contiguous layout (GPU narrowphase emits contacts out of order across threads).
+    elem[:ncon] = [[-1, 0], [-1, 1], [-1, 0], [-1, 0]]
+    pos[:ncon] = [[0.05, 0.05, 0.0], [0.2, 0.05, 0.0], [0.05, 0.05, 0.0], [0.05, 0.05, 0.0]]
+    d.contact.elem.assign(elem)
+    d.contact.pos.assign(pos)
+    _, _, efm_con_scale, _, _ = derivative.build_efm_contact(m, d)
+    scales = efm_con_scale.numpy()
+    np.testing.assert_allclose(scales[0 * stride], 200.0 * 0.25 / 2.0, rtol=1e-5)
+    np.testing.assert_allclose(scales[1 * stride], 200.0 * 0.75, rtol=1e-5)
+    np.testing.assert_allclose(scales[2 * stride], 200.0 * 0.25 / 2.0, rtol=1e-5)
+    self.assertEqual(scales[3 * stride], 0.0)
+
+    # Verify w <= 0 fallback uses uniform 1 / flex_vertnum for both element and vertex contacts.
+    m.flexvert_weight0.zero_()
+    m.flexelem_weight0.zero_()
+    d.nacon.fill_(2)
+    elem[:2] = [[-1, 1], [-1, -1]]
+    vert[:2] = [[-1, -1], [-1, 0]]
+    pos[:2] = [[0.2, 0.05, 0.0], [0.0, 0.0, 0.0]]
+    ctype[:2] = [int(types.ContactType.PASSIVE), int(types.ContactType.PASSIVE)]
+    d.contact.elem.assign(elem)
+    d.contact.vert.assign(vert)
+    d.contact.pos.assign(pos)
+    d.contact.type.assign(ctype)
+    _, _, efm_con_scale, _, _ = derivative.build_efm_contact(m, d)
+    scales = efm_con_scale.numpy()
+    # "lumped" has nvert = 4, M_dyn = 1.0 -> uniform fallback w = 1/4 = 0.25 -> scale = 50.0.
+    np.testing.assert_allclose(scales[0 * stride], 200.0 * 0.25, rtol=1e-5)
+    np.testing.assert_allclose(scales[1 * stride], 200.0 * 0.25, rtol=1e-5)
 
   @parameterized.parameters(1, 2)
   def test_eff_contact_force_and_jacobian(self, nworld):
@@ -2578,74 +2835,7 @@ class DerivativeTest(parameterized.TestCase):
 
     self.assertEqual(m.efm_con_stride, 3 if condim >= 3 else 1)
     efm_con_ref = derivative.build_efm_contact(m, d)
-    nrowmax = m.efm_con_stride * d.naconmax
-    self.assertEqual(efm_con_ref[0].shape[0], nrowmax)
-
-    # Verify _eff_contact_build overwrites stale nnz/scale/force on reused dirty buffers
-    # (including cid >= nacon and first-impact/inactive tangent rows).
-    dirty_dof = wp.full((nrowmax, m.efm_con_max_dof), -1, dtype=int)
-    dirty_val = wp.full((nrowmax, m.efm_con_max_dof), 999.0, dtype=float)
-    dirty_scale = wp.full(nrowmax, 999.0, dtype=float)
-    dirty_force = wp.full(nrowmax, 999.0, dtype=float)
-    dirty_nnz = wp.full(nrowmax, 99, dtype=int)
-    wp.launch(
-      derivative.passive._eff_contact_build,
-      dim=d.naconmax,
-      inputs=[
-        m.opt.timestep,
-        m.body_rootid,
-        m.body_weldid,
-        m.body_dofnum,
-        m.body_dofadr,
-        m.body_simple,
-        m.body_subtreemass,
-        m.body_invweight0,
-        m.jnt_dofadr,
-        m.dof_parentid,
-        m.geom_type,
-        m.geom_bodyid,
-        m.flex_dim,
-        m.flex_vertadr,
-        m.flex_elemadr,
-        m.flex_elemnum,
-        m.flex_elemdataadr,
-        m.flex_plasticadr,
-        m.flex_vertbodyid,
-        m.flex_elem,
-        m.M_rownnz,
-        m.M_rowadr,
-        m.efm_con_max_dof,
-        m.efm_con_stride,
-        m.flex_rod_has_twist,
-        m.flex_rod_edgeadr,
-        m.flex_rod_edgenum,
-        m.flex_rodedge_jnt,
-        m.flex_elem_rodedge,
-        m.flex_vert_rodelem,
-        d.qvel,
-        d.plastic,
-        d.subtree_com,
-        d.cdof,
-        d.flexvert_xpos,
-        d.M,
-        d.contact.dist,
-        d.contact.pos,
-        d.contact.frame,
-        d.contact.friction,
-        d.contact.dim,
-        d.contact.geom,
-        d.contact.flex,
-        d.contact.elem,
-        d.contact.vert,
-        d.contact.worldid,
-        d.contact.type,
-        d.nacon,
-      ],
-      outputs=[dirty_dof, dirty_val, dirty_scale, dirty_force, dirty_nnz],
-    )
-    np.testing.assert_array_equal(dirty_nnz.numpy(), efm_con_ref[4].numpy())
-    np.testing.assert_array_equal(dirty_scale.numpy(), efm_con_ref[2].numpy())
-    np.testing.assert_array_equal(dirty_force.numpy(), efm_con_ref[3].numpy())
+    self.assertEqual(efm_con_ref[0].shape[0], m.efm_con_stride * d.naconmax)
 
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))

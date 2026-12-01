@@ -6687,6 +6687,9 @@ def eff_solve(
   )
 
   max_it = m.opt.iterations
+  # Passive flex contacts can produce forces ~1e5x larger than free-vertex gravity, so the
+  # standard 1e-5 float32 relative-residual floor can stop PCG before decoupled free DOFs move.
+  tol_floor = 1e-6 if passive.flex_passive_contact(m) else 1e-5
 
   def _pcg_iteration():
     eff_mul_m(m, d, efm_Ap, efm_p, skip=efm_done, efm_con=efm_con, flex_scratch=flex_scratch)
