@@ -158,6 +158,9 @@ def _capsule_box_from_witness(
   feature: wp.vec3i,
 ) -> tuple[float, wp.vec3, wp.vec3]:
   """Replays one capsule-box contact with the closest feature fixed."""
+  capsule_pos, shift, back = collision_primitive_core.capsule_box_shift(
+    capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size
+  )
   coords = _capsule_box_coordinates(capsule_pos, capsule_axis, capsule_half_length, box_pos, box_rot, box_size, feature)
   segment = coords[0]
   if slot == 1:
@@ -167,9 +170,11 @@ def _capsule_box_from_witness(
     segment += collision_primitive_core._capsule_box_secondary(
       pos, axis, axis * capsule_half_length, box_size, coords[0], coords[1], feature
     )
-  return collision_primitive_core._capsule_box_contact(
+  distance, point, normal = collision_primitive_core._capsule_box_contact(
     capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size, segment
   )
+
+  return distance - shift, point - back, normal
 
 
 @wp.func
@@ -303,7 +308,10 @@ def _primitive_witness(
     point = wp.transpose(math.quat_to_mat(quat1)) @ (vertex - pos1)
   elif type0 == GeomType.CAPSULE and type1 == GeomType.BOX:
     rot0, rot1 = math.quat_to_mat(quat0), math.quat_to_mat(quat1)
-    _, cb_feature = collision_primitive_core.capsule_box_witness(pos0, rot0[:, 2], size0[1], pos1, rot1, size1)
+    shifted_pos, _shift, _back = collision_primitive_core.capsule_box_shift(
+      pos0, rot0[:, 2], size0[0], size0[1], pos1, rot1, size1
+    )
+    _, cb_feature = collision_primitive_core.capsule_box_witness(shifted_pos, rot0[:, 2], size0[1], pos1, rot1, size1)
     feature = wp.vec4i(cb_feature[0], cb_feature[1], cb_feature[2], 0)
   elif type0 == GeomType.BOX and type1 == GeomType.BOX:
     rot0, rot1 = math.quat_to_mat(quat0), math.quat_to_mat(quat1)
@@ -348,18 +356,18 @@ def _primitive_replay(
     return collision_convex_adjoint._plane_replay(n0, p0, geom, type1, slot, point)
   dist, pos, frame = float(0.0), wp.vec3(), wp.mat33()
   if type0 == GeomType.SPHERE and type1 == GeomType.SPHERE:
-    dist, pos, n = collision_primitive_core.sphere_sphere(p0, s0[0], p1, s1[0])
+    dist, pos, n = collision_primitive_core.sphere_sphere(p0, s0[0], p1, s1[0], m0[:, 2], m1[:, 2])
     frame = math.make_frame(n)
   elif type0 == GeomType.SPHERE and type1 == GeomType.BOX:
     dist, pos, n = collision_primitive_core.sphere_box(p0, s0[0], p1, m1, s1)
     frame = math.make_frame(n)
   elif type0 == GeomType.SPHERE and type1 == GeomType.CAPSULE:
     axis = wp.vec3(m1[0, 2], m1[1, 2], m1[2, 2])  # capsule local z-axis
-    dist, pos, n = collision_primitive_core.sphere_capsule(p0, s0[0], p1, axis, s1[0], s1[1])
+    dist, pos, n = collision_primitive_core.sphere_capsule(p0, m0[:, 2], s0[0], p1, axis, s1[0], s1[1])
     frame = math.make_frame(n)
   elif type0 == GeomType.SPHERE and type1 == GeomType.CYLINDER:
     axis = wp.vec3(m1[0, 2], m1[1, 2], m1[2, 2])  # cylinder local z-axis
-    dist, pos, n = collision_primitive_core.sphere_cylinder(p0, s0[0], p1, axis, s1[0], s1[1])
+    dist, pos, n = collision_primitive_core.sphere_cylinder(p0, m0[:, 2], s0[0], p1, axis, s1[0], s1[1])
     frame = math.make_frame(n)
   elif type0 == GeomType.CAPSULE and type1 == GeomType.CAPSULE:
     axis0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2]) * s0[1]
@@ -369,7 +377,9 @@ def _primitive_replay(
     _, weights0, weights1 = collision_primitive_core._segment_weights(a, b, c, e)
     weights = weights0 if slot == 0 else weights1
     # Replay one slot directly to avoid differentiating the forward's output component writes.
-    dist, pos, n = collision_primitive_core.sphere_sphere(a + weights[0] * (b - a), s0[0], c + weights[1] * (e - c), s1[0])
+    dist, pos, n = collision_primitive_core.sphere_sphere(
+      a + weights[0] * (b - a), s0[0], c + weights[1] * (e - c), s1[0], m0[:, 2], m1[:, 2]
+    )
     frame = math.make_frame(n)
   elif type0 == GeomType.CAPSULE and type1 == GeomType.BOX:
     axis0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])

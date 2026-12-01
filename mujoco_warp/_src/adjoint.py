@@ -244,7 +244,7 @@ def _create_backward_context(m: Model, d: Data) -> BackwardContext:
     res_body_inertia=wp.zeros_like(m.body_inertia, requires_grad=False),
   )
   return BackwardContext(
-    solver_ctx=solver._create_solver_context(m, d),
+    solver_ctx=solver.create_solver_context(m, d),
     scratch=adjoint_util._clone_nograd(d),
     collision_ctx=collision_convex_adjoint.create_collision_backward_context(m, d),
     **arrays,

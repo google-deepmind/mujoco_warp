@@ -28,6 +28,7 @@ from mujoco_warp._src import support
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.math import make_frame
 from mujoco_warp._src.types import MJ_MAXVAL
+from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ConstraintState
@@ -42,14 +43,16 @@ from mujoco_warp._src.warp_util import cache_kernel
 
 wp.set_module_options({"enable_backward": True})
 
-PARAMETER_FIELDS = ("flex_radius", "flex_friction", "flex_solref", "flex_solimp", "flex_solmix", "flex_margin")
+PARAMETER_FIELDS = ("flex_radius", "flex_friction", "flex_solref", "flex_solimp", "flex_margin")
 
 
 @wp.func
 def _interpolation_coordinate_bar(
   # Model:
   flex_nodebodyid: wp.array[int],
+  flex_cellempty: wp.array[bool],
   # In:
+  celladr: int,
   coord: wp.vec3,
   cells: wp.vec3i,
   node_start: int,
@@ -61,8 +64,20 @@ def _interpolation_coordinate_bar(
   ci = wp.clamp(int(wp.floor(grid[0])), 0, cells[0] - 1)
   cj = wp.clamp(int(wp.floor(grid[1])), 0, cells[1] - 1)
   ck = wp.clamp(int(wp.floor(grid[2])), 0, cells[2] - 1)
+  lo, hi = float(0.0), float(1.0)
+  if celladr >= 0:
+    if flex_cellempty[celladr + (ci * cells[1] + cj) * cells[2] + ck]:
+      best = float(MJ_MAXVAL)
+      for cell in range(cells[0] * cells[1] * cells[2]):
+        if not flex_cellempty[celladr + cell]:
+          cx, cy, cz = cell // (cells[1] * cells[2]), (cell // cells[2]) % cells[1], cell % cells[2]
+          lower = wp.vec3(float(cx), float(cy), float(cz))
+          delta = grid - wp.max(lower, wp.min(grid, lower + wp.vec3(1.0)))
+          if wp.length_sq(delta) < best:
+            best, ci, cj, ck = wp.length_sq(delta), cx, cy, cz
+            lo, hi = -0.02, 1.02
   raw = grid - wp.vec3(float(ci), float(cj), float(ck))
-  local = wp.vec3(wp.clamp(raw[0], 0.0, 1.0), wp.clamp(raw[1], 0.0, 1.0), wp.clamp(raw[2], 0.0, 1.0))
+  local = wp.vec3(wp.clamp(raw[0], lo, hi), wp.clamp(raw[1], lo, hi), wp.clamp(raw[2], lo, hi))
   result = wp.vec3()
   for corner in range(8):
     if support.eval_basis_trilinear(local, corner) != 0.0:
@@ -84,7 +99,7 @@ def _interpolation_coordinate_bar(
       bits = wp.vec3i(corner >> 2, (corner >> 1) & 1, corner & 1)
       phi = wp.vec3(support._phi(local[0], bits[0]), support._phi(local[1], bits[1]), support._phi(local[2], bits[2]))
       for axis in range(3):
-        if raw[axis] >= 0.0 and raw[axis] <= 1.0:
+        if raw[axis] >= lo and raw[axis] <= hi:
           result[axis] += corner_bar * float(cells[axis] * (2 * bits[axis] - 1)) * phi[(axis + 1) % 3] * phi[(axis + 2) % 3]
   return result
 
@@ -239,7 +254,7 @@ def _uses_ccd(kind: int, dim: int, element: mat43) -> bool:
   if kind == GeomType.PLANE:
     return False
   if dim == 2:
-    return kind == GeomType.ELLIPSOID or kind == GeomType.MESH
+    return kind == GeomType.CYLINDER or kind == GeomType.ELLIPSOID or kind == GeomType.MESH
   if kind == GeomType.SPHERE or kind == GeomType.CAPSULE:
     a, b, c = element[1] - element[0], element[2] - element[0], element[3] - element[0]
     return wp.abs(wp.dot(wp.cross(a, b), c)) <= 1.0e-6 * wp.length(a) * wp.length(b) * wp.length(c)
@@ -280,6 +295,7 @@ def _prepare_features(rigid: bool):
     geom_type: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_size: wp.array2d[wp.vec3],
+    geom_rbound: wp.array2d[float],
     flex_margin: wp.array[float],
     flex_gap: wp.array[float],
     flex_dim: wp.array[int],
@@ -292,8 +308,10 @@ def _prepare_features(rigid: bool):
     mesh_graphadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
     mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
     mesh_polyvert: wp.array[int],
     mesh_polymapadr: wp.array[int],
     mesh_polymapnum: wp.array[int],
@@ -375,6 +393,8 @@ def _prepare_features(rigid: bool):
         g0.graphadr = mesh_graphadr[mesh]
         g0.vert = mesh_vert
         g0.graph = mesh_graph
+        g0.mesh_polyadr = mesh_polyadr[mesh]
+        g0.mesh_polyvertnum = mesh_polyvertnum
         g0.mesh_polynormal = mesh_polynormal
         g0.mesh_polyvertadr = mesh_polyvertadr
         g0.mesh_polyvert = mesh_polyvert
@@ -384,7 +404,7 @@ def _prepare_features(rigid: bool):
       g1 = Geom()
       g1.rot = wp.matrix_from_rows(b[0], b[1], b[2])
       g1.polyvert = wp.matrix_from_rows(b[0], b[1], b[2], b[3], wp.vec3(), wp.vec3())
-      g1.margin = 2.0 * radius1 if dim1 == 3 else 0.0
+      g1.margin = 2.0 * radius1
       g1.index = -1
       kind1 = int(GeomType.FLEX) if dim1 == 3 else int(GeomType.TRIANGLE)
       center0 = g0.pos
@@ -453,9 +473,11 @@ def _prepare_features(rigid: bool):
       feature0_out[cid] = feature0
     else:
       normal = wp.normalize(p0 - p1 if dist < 0.0 else p1 - p0)
-      if wp.length_sq(p0 - p1) < 1e-12:
-        normal = wp.normalize(center1 - g0.pos)
-      anchor = p1 + (radius1 * normal if dim1 == 3 else wp.vec3())
+      threshold = MJ_MINVAL * MJ_MINVAL if kind0 == GeomType.MESH else 1e-12
+      if wp.length_sq(p0 - p1) < threshold:
+        fallback = center1 - g0.pos
+        normal = wp.normalize(fallback) if wp.length(fallback) >= MJ_MINVAL else wp.vec3(1.0, 0.0, 0.0)
+      anchor = p1 + radius1 * normal
       weights = _feature_weights(b, anchor, dim1, feature1)
       affine = _affine_element(b, feature1, weights)
       feature = wp.vec4i(collision_gjk._simplex_feature(g0, kind0, simplex0, indices0, size), 0, 0, 0)
@@ -466,8 +488,7 @@ def _prepare_features(rigid: bool):
         w0 = collision_primitive_core.tri_weights(p0, mesh_points[0], mesh_points[1], mesh_points[2])
         weights0 = wp.vec4(w0[0], w0[1], w0[2], 0.0)
         affine0 = _affine_element(mesh_points, wp.vec3i(0, 1, 2), weights0)
-        vertex = epa_vert_index_out[cid, 2 * (epa_face_out[cid, closest] & 0x3FF)] if closest >= 0 else -1
-        _snapped, face = collision_flex.mesh_contact_normal(g0, p0, normal, vertex)
+        _snapped, face = collision_flex.mesh_contact_normal(g0, p0, normal, geom_rbound[world % geom_rbound.shape[0], geom[0]])
         feature[3] = face
         normal_out[cid] = collision_gjk._refine_normal(
           affine0, affine, int(GeomType.HFIELD), int(GeomType.HFIELD), feature, normal, iterations
@@ -482,7 +503,7 @@ def _prepare_features(rigid: bool):
           int(GeomType.HFIELD),
           feature,
           normal,
-          dist + (radius1 if dim1 == 3 else 0.0),
+          dist + radius1,
           0.5 * (p0 + anchor),
           collision_gjk.MIN_EPATOL,
         )
@@ -507,6 +528,7 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
         m.geom_type,
         m.geom_dataid,
         m.geom_size,
+        m.geom_rbound,
         m.flex_margin,
         m.flex_gap,
         m.flex_dim,
@@ -519,8 +541,10 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
         m.mesh_graphadr,
         m.mesh_vert,
         m.mesh_graph,
+        m.mesh_polyadr,
         m.mesh_polynormal,
         m.mesh_polyvertadr,
+        m.mesh_polyvertnum,
         m.mesh_polyvert,
         m.mesh_polymapadr,
         m.mesh_polymapnum,
@@ -567,12 +591,10 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
 def _material_contract(
   # Model:
   geom_priority: wp.array[int],
-  geom_solmix: wp.array2d[float],
   geom_solref: wp.array2d[wp.vec2],
   geom_solimp: wp.array2d[vec5],
   geom_friction: wp.array2d[wp.vec3],
   flex_priority: wp.array[int],
-  flex_solmix: wp.array[float],
   flex_solref: wp.array[wp.vec2],
   flex_solimp: wp.array[vec5],
   flex_friction: wp.array[wp.vec3],
@@ -598,14 +620,12 @@ def _material_contract(
   margin = float(0.0)
   if geom >= 0:
     priority = geom_priority[geom]
-    mix = geom_solmix[world % geom_solmix.shape[0], geom]
     ref = geom_solref[world % geom_solref.shape[0], geom]
     imp = geom_solimp[world % geom_solimp.shape[0], geom]
     friction = geom_friction[world % geom_friction.shape[0], geom]
     margin = flex_margin[f]
   else:
     priority = flex_priority[flex[0]]
-    mix = flex_solmix[flex[0]]
     ref = flex_solref[flex[0]]
     imp = flex_solimp[flex[0]]
     friction = flex_friction[flex[0]]
@@ -614,14 +634,12 @@ def _material_contract(
   _dim, _gap, mixed_ref, mixed_imp, mixed_friction = collision_flex._mix_flex_contact_params(
     3,
     priority,
-    mix,
     ref,
     imp,
     friction,
     0.0,
     3,
     flex_priority[f],
-    flex_solmix[f],
     flex_solref[f],
     flex_solimp[f],
     flex_friction[f],
@@ -660,11 +678,13 @@ def _residual(interpolated: bool, sparse: bool):
     flex_dim: wp.array[int],
     flex_interp: wp.array[int],
     flex_cellnum: wp.array[wp.vec3i],
+    flex_celladr: wp.array[int],
     flex_nodeadr: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_elemdataadr: wp.array[int],
     flex_nodebodyid: wp.array[int],
     flex_vertbodyid: wp.array[int],
+    flex_cellempty: wp.array[bool],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
     # Data in:
@@ -762,10 +782,12 @@ def _residual(interpolated: bool, sparse: bool):
             flex_dim,
             flex_interp,
             flex_cellnum,
+            flex_celladr,
             flex_nodeadr,
             flex_vertadr,
             flex_elemdataadr,
             flex_nodebodyid,
+            flex_cellempty,
             flex_elem,
             flex_vert0,
             flexvert_xpos_in,
@@ -916,7 +938,15 @@ def _residual(interpolated: bool, sparse: bool):
               if ids[k] >= 0:
                 coord += bary[k] * flex_vert0[ids[k]]
             coord_bar = _interpolation_coordinate_bar(
-              flex_nodebodyid, coord, flex_cellnum[f], flex_nodeadr[f], flex_interp[f] < 0, bodies[side], weight_bar
+              flex_nodebodyid,
+              flex_cellempty,
+              flex_celladr[f],
+              coord,
+              flex_cellnum[f],
+              flex_nodeadr[f],
+              flex_interp[f] < 0,
+              bodies[side],
+              weight_bar,
             )
             for k in range(4):
               element_bar[k] = wp.dot(coord_bar, flex_vert0[ids[k]]) if ids[k] >= 0 else 0.0
@@ -954,11 +984,13 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
       m.flex_dim,
       m.flex_interp,
       m.flex_cellnum,
+      m.flex_celladr,
       m.flex_nodeadr,
       m.flex_vertadr,
       m.flex_elemdataadr,
       m.flex_nodebodyid,
       m.flex_vertbodyid,
+      m.flex_cellempty,
       m.flex_elem,
       m.flex_vert0,
       d.qvel,
@@ -1001,12 +1033,10 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
   if material_grad:
     names = (
       "geom_priority",
-      "geom_solmix",
       "geom_solref",
       "geom_solimp",
       "geom_friction",
       "flex_priority",
-      "flex_solmix",
       "flex_solref",
       "flex_solimp",
       "flex_friction",
@@ -1032,6 +1062,8 @@ def _primitive_geometry(
   radius: float,
   margin: float,
   reference: wp.vec3,
+  nbr_mask: int,
+  neighbors: wp.mat33,
 ) -> tuple[float, wp.vec3, wp.vec3]:
   rotation = math.quat_to_mat(quat)
   a, b, c = element[0], element[1], element[2]
@@ -1051,7 +1083,7 @@ def _primitive_geometry(
   if kind == GeomType.SPHERE:
     return collision_primitive_core.sphere_triangle(pos, size[0], a, b, c, radius, margin)
   if kind == GeomType.CAPSULE:
-    distances, points, normals = collision_primitive_core.capsule_triangle(
+    count, distances, points, normals = collision_primitive_core.capsule_triangle(
       pos,
       rotation[:, 2],
       size[0],
@@ -1061,11 +1093,15 @@ def _primitive_geometry(
       c,
       radius,
       margin,
+      nbr_mask,
+      neighbors[0],
+      neighbors[1],
+      neighbors[2],
     )
     chosen = int(0)
     best = float(1.0e30)
-    for i in range(5):
-      if distances[i] < margin:
+    for i in range(8):
+      if i < count and distances[i] <= margin:
         error = wp.length_sq(points[i] - reference)
         if error < best:
           chosen, best = i, error
@@ -1079,20 +1115,7 @@ def _primitive_geometry(
         if error < best:
           chosen, best = i, error
     return box_distances[chosen], box_points[chosen], box_normals[chosen]
-  cyl_distances, cyl_points, cyl_normals = collision_primitive_core.cylinder_triangle(
-    pos,
-    rotation[:, 2],
-    size[0],
-    size[1],
-    a,
-    b,
-    c,
-    radius,
-  )
-  chosen = int(0)
-  if cyl_distances[1] < margin and wp.length_sq(cyl_points[1] - reference) < wp.length_sq(cyl_points[0] - reference):
-    chosen = 1
-  return cyl_distances[chosen], cyl_points[chosen], cyl_normals[chosen]
+  return wp.nan, wp.vec3(wp.nan), wp.vec3(wp.nan)
 
 
 @wp.kernel
@@ -1103,8 +1126,12 @@ def _geometry_contract(
   geom_size: wp.array2d[wp.vec3],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
+  flex_edgeadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
+  flex_elemedgeadr: wp.array[int],
+  flex_edgeflap: wp.array[wp.vec2i],
   flex_elem: wp.array[int],
+  flex_elemedge: wp.array[int],
   flex_radius: wp.array[float],
   mesh_vertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
@@ -1180,12 +1207,30 @@ def _geometry_contract(
         g0, g1, replay_kind, int(GeomType.HFIELD), convex_feature[cid], convex_normal[cid]
       )
       distance = core_distance - radius1
-      # The mesh/triangle forward uses its uninflated witnesses for the contact position.
-      point = 0.5 * (p0 + p1 - (radius1 * normal if dim == 3 or kind != GeomType.MESH else wp.vec3()))
+      point = 0.5 * (p0 + p1 - radius1 * normal)
+      if dim == 2:
+        if kind == GeomType.CYLINDER:
+          normal = collision_flex._fix_cylinder_normal(g0.pos, rotation, g0.size, point, normal)
+        elif kind == GeomType.ELLIPSOID:
+          normal = collision_flex._fix_ellipsoid_normal(g0.pos, rotation, g0.size, point, normal)
       if kind == GeomType.MESH and convex_feature[cid][3] != 0:
         face = convex_feature[cid][3]
         normal = wp.sign(float(face)) * wp.normalize(rotation * mesh_polynormal[wp.abs(face) - 1])
     else:
+      nbr_mask, neighbors = int(0), wp.mat33()
+      if dim == 2 and kind == GeomType.CAPSULE:
+        flexid = flex[1]
+        ee_adr = flex_elemedgeadr[flexid]
+        if ee_adr >= 0 and flex_elemedge.shape[0] > 0 and flex_edgeflap.shape[0] > 0:
+          vertadr = flex_vertadr[flexid]
+          indices = _element_indices(flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flexid, elem[1], -1)
+          for k in range(3):
+            flap = flex_edgeflap[flex_edgeadr[flexid] + flex_elemedge[ee_adr + elem[1] * 3 + k]]
+            if flap[0] >= 0 and flap[1] >= 0:
+              vertex = indices[k] - vertadr
+              opposite = flap[1] if flap[0] == vertex else flap[0]
+              neighbors[k] = flexvert_xpos_in[world, vertadr + opposite]
+              nbr_mask = nbr_mask | (1 << k)
       distance, point, normal = _primitive_geometry(
         kind,
         geom_xpos_in[world, geom[0]],
@@ -1196,6 +1241,8 @@ def _geometry_contract(
         radius1,
         contact_includemargin_in[cid],
         contact_pos_in[cid],
+        nbr_mask,
+        neighbors,
       )
   else:
     a = _element_points(
@@ -1232,8 +1279,12 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
       m.geom_size,
       m.flex_dim,
       m.flex_vertadr,
+      m.flex_edgeadr,
       m.flex_elemdataadr,
+      m.flex_elemedgeadr,
+      m.flex_edgeflap,
       m.flex_elem,
+      m.flex_elemedge,
       m.flex_radius,
       m.mesh_vertadr,
       m.mesh_vert,

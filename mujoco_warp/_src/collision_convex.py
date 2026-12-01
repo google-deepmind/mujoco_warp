@@ -1482,7 +1482,6 @@ def ccd_hfield_kernel_builder(
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_size: wp.array2d[wp.vec3],
@@ -1563,7 +1562,6 @@ def ccd_hfield_kernel_builder(
     condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
       geom_condim,
       geom_priority,
-      geom_solmix,
       geom_solref,
       geom_solimp,
       geom_friction,
@@ -1899,7 +1897,6 @@ def ccd_hfield_kernel_builder(
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_size: wp.array2d[wp.vec3],
@@ -2014,7 +2011,6 @@ def ccd_hfield_kernel_builder(
       geom_condim,
       geom_dataid,
       geom_priority,
-      geom_solmix,
       geom_solref,
       geom_solimp,
       geom_size,
@@ -2113,7 +2109,6 @@ def ccd_kernel_builder(
     opt_ccd_tolerance: wp.array[float],
     geom_condim: wp.array[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_friction: wp.array2d[wp.vec3],
@@ -2142,6 +2137,7 @@ def ccd_kernel_builder(
     multiccd_idx2_in: wp.array2d[int],
     multiccd_n1_in: wp.array2d[wp.vec3],
     multiccd_n2_in: wp.array2d[wp.vec3],
+    multiccd_edge_in: wp.array2d[wp.vec3],
     multiccd_endvert_in: wp.array2d[wp.vec3],
     multiccd_face1_in: wp.array2d[wp.vec3],
     multiccd_face2_in: wp.array2d[wp.vec3],
@@ -2287,6 +2283,7 @@ def ccd_kernel_builder(
           multiccd_idx2_in[ccdid],
           multiccd_n1_in[ccdid],
           multiccd_n2_in[ccdid],
+          multiccd_edge_in[ccdid],
           multiccd_endvert_in[ccdid],
           multiccd_face1_in[ccdid],
           multiccd_face2_in[ccdid],
@@ -2305,7 +2302,6 @@ def ccd_kernel_builder(
     condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
       geom_condim,
       geom_priority,
-      geom_solmix,
       geom_solref,
       geom_solimp,
       geom_friction,
@@ -2383,7 +2379,6 @@ def ccd_kernel_builder(
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_size: wp.array2d[wp.vec3],
@@ -2438,6 +2433,7 @@ def ccd_kernel_builder(
     multiccd_idx2_in: wp.array2d[int],
     multiccd_n1_in: wp.array2d[wp.vec3],
     multiccd_n2_in: wp.array2d[wp.vec3],
+    multiccd_edge_in: wp.array2d[wp.vec3],
     multiccd_endvert_in: wp.array2d[wp.vec3],
     multiccd_face1_in: wp.array2d[wp.vec3],
     multiccd_face2_in: wp.array2d[wp.vec3],
@@ -2512,7 +2508,6 @@ def ccd_kernel_builder(
         opt_ccd_tolerance,
         geom_condim,
         geom_priority,
-        geom_solmix,
         geom_solref,
         geom_solimp,
         geom_friction,
@@ -2539,6 +2534,7 @@ def ccd_kernel_builder(
         multiccd_idx2_in,
         multiccd_n1_in,
         multiccd_n2_in,
+        multiccd_edge_in,
         multiccd_endvert_in,
         multiccd_face1_in,
         multiccd_face2_in,
@@ -2657,6 +2653,7 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   ctx.multiccd_idx2 = wp.empty(shape=(d.naccdmax, nmeshdegmax), dtype=int)
   ctx.multiccd_n1 = wp.empty(shape=(d.naccdmax, nmeshdegmax), dtype=wp.vec3)
   ctx.multiccd_n2 = wp.empty(shape=(d.naccdmax, nmeshdegmax), dtype=wp.vec3)
+  ctx.multiccd_edge = wp.empty(shape=(d.naccdmax, nmeshdegmax), dtype=wp.vec3)
   ctx.multiccd_endvert = wp.empty(shape=(d.naccdmax, nmeshdegmax), dtype=wp.vec3)
   ctx.multiccd_face1 = wp.empty(shape=(d.naccdmax, npolygonmax), dtype=wp.vec3)
   ctx.multiccd_face2 = wp.empty(shape=(d.naccdmax, npolygonmax), dtype=wp.vec3)
@@ -2760,7 +2757,6 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.geom_condim,
           m.geom_dataid,
           m.geom_priority,
-          m.geom_solmix,
           m.geom_solref,
           m.geom_solimp,
           m.geom_size,
@@ -2843,7 +2839,6 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.geom_condim,
           m.geom_dataid,
           m.geom_priority,
-          m.geom_solmix,
           m.geom_solref,
           m.geom_solimp,
           m.geom_size,
@@ -2896,6 +2891,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ctx.multiccd_idx2,
           ctx.multiccd_n1,
           ctx.multiccd_n2,
+          ctx.multiccd_edge,
           ctx.multiccd_endvert,
           ctx.multiccd_face1,
           ctx.multiccd_face2,

@@ -54,7 +54,7 @@
     "url": "git+https://http://github.com/google-deepmind/mujoco_warp.git"
   },
   "devDependencies": {
-    "@vscode/vsce": "^3.9.2",
+    "@vscode/vsce": "^4.1.1",
     "@types/node": "^18.17.0",
     "@types/vscode": "^1.75.0",
     "typescript": "^5.3.3"
