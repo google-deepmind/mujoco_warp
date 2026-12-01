@@ -872,15 +872,6 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
 
 
 @event_scope
-def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = None):
-  """Maps ``d_out`` state gradients to ``d`` with an analytic backward."""
-  reasons = step_supported(m, d, d_out, bc=bc)
-  if reasons:
-    raise NotImplementedError(", ".join(reasons))
-  _step_backward(m, d, d_out, bc)
-
-
-@event_scope
 def _step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = None):
   """Computes the step adjoint after support validation."""
   bc = bc or _create_backward_context(m, d)
