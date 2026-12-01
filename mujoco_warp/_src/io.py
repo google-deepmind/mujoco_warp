@@ -1015,18 +1015,23 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_K_colind = efm_d.efm_K_colind if (efm_d and efm_d.efm_K_colind is not None) else np.zeros(0, dtype=np.int32)
   has_stretch_or_interp = any(
     not mjm.flex_rigid[f]
-    and mjm.flex_edgeequality[f] != 3
     and (
-      _flex_has_stiffness(mjm, f)
-      if mjm.flex_interp[f] != 0
-      else (
-        mjm.flex_stiffnessadr[f] >= 0
-        and np.any(
-          mjm.flex_stiffness[
-            mjm.flex_stiffnessadr[f] : mjm.flex_stiffnessadr[f]
-            + (types.FLEX_STIFFNESS_3D if mjm.flex_dim[f] == 3 else 21) * mjm.flex_elemnum[f]
-          ]
-          != 0
+      (mjm.flex_dim[f] == 1 and mjm.flex_bendingadr[f] >= 0)
+      or (
+        mjm.flex_edgeequality[f] != 3
+        and (
+          _flex_has_stiffness(mjm, f)
+          if mjm.flex_interp[f] != 0
+          else (
+            mjm.flex_stiffnessadr[f] >= 0
+            and np.any(
+              mjm.flex_stiffness[
+                mjm.flex_stiffnessadr[f] : mjm.flex_stiffnessadr[f]
+                + (types.FLEX_STIFFNESS_3D if mjm.flex_dim[f] == 3 else 21) * mjm.flex_elemnum[f]
+              ]
+              != 0
+            )
+          )
         )
       )
     )
@@ -1144,6 +1149,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
                       ok_k = False
                       break
                     vids[idx4] = vk
+                    if s_flexid[vk] != -1 and s_flexid[vk] != f:
+                      ok_k = False
+                      break
                     s_flexid[vk] = f
                 if not ok_k:
                   break
