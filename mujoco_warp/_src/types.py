@@ -73,6 +73,8 @@ class BlockDim:
     flex_fps: flex contact FPS block dimension (collision_flex)
     island_dsu: island discovery DSU block dimension (island)
     island_scan_sizes: island size scan block dimension (island)
+    island_group: per-group kernel block dimension (island_solver)
+    island_group_tile: one-tile group factorization block dimension (island_solver)
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
     energy_vel_kinetic: energy velocity kinetic block dimension (sensor)
@@ -110,6 +112,8 @@ class BlockDim:
   # island
   island_dsu: int = 32
   island_scan_sizes: int = 64
+  island_group: int = 64
+  island_group_tile: int = 32
   # ray
   ray: int = 64
   # sensor
@@ -1096,12 +1100,8 @@ class Option:
       CG, disabled warmstart, noslip, or zero njmax or iterations
     contact_sensor_maxmatch: max number of contacts considered by contact sensor matching criteria
                              contacts matched after this value is exceded will be ignored
-    island_solve: solve each constraint island as its own Newton problem (island_solver). Pays off
-                  for many independent bodies; a few interacting robots of up to 48 DOFs are often
-                  faster as one problem (the world solver factors them as one tile). The world
-                  solver takes models of a single tree, up to 32 DOFs or over 1024 trees, and,
-                  with a warning, models with CG, a dense Jacobian, flex, the discrete
-                  integrator, body transmissions, noslip or opt.deterministic
+    island_solve: solve each constraint island as its own Newton problem (island_solver); models
+                  it does not apply to take the world solver
     warn_overflow: overflow warning bitmask (OverflowType)
     deterministic: determinism bitmask (DeterminismType)
   """

@@ -975,7 +975,7 @@ def _island_count_dofs(
     wp.atomic_add(island_nv_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
 
 
-# Islands per tile of the island size scans: any number of trees is scanned in chunks.
+# trees, islands or groups per shared-memory pass of the per-world scans and layout
 _SCAN_CHUNK = 1024
 
 
@@ -1532,37 +1532,26 @@ def compute_island_mapping(m: types.Model, d: types.Data):
   )
 
 
-# make_constraint's row kernels write rows in class order per world, or with the island layout
-# (opt.island_solve) at their island's address, an island's rows contiguous: its other rows, then
-# its contacts (nefc overflow drops the last contacts, as in the world order; the contact update and
-# dense contact rows walk an island's contact rows). The solver classifies rows by type. The layout
-# comes from constraint._island_discover, which merges each active constraint's trees and counts its
-# rows per tree and class without writing them.
+# island order: an island's rows are contiguous, other rows then contacts (the solver classifies
+# rows by type)
 ROW_CLASSES = 2
 ROW_OTHER = 0
 ROW_CONTACT = 1
-# an island's row record in island_cursor: the next row of each class, then the dense row width (a
-# 32-byte sector: a constraint takes its rows and finds their kind in one place)
+# an island's record in island_cursor (a 32-byte sector): the next row of each class, its dense
+# width, and its group's dense block
 ROW_RECORD = 8
 ROW_DENSE = ROW_CLASSES
-# a dense group's block in efc.J (its rows of n entries each, from its first row on)
 ROW_DENSE_BASE = ROW_CLASSES + 1
 ROW_DENSE_ROW0 = ROW_CLASSES + 2
 
-# Groups of up to dense_width(m) DOFs (a humanoid, a few resting boxes) write their Jacobian rows
-# dense: a block of efc.J ahead of the sparse rows, a row of the group's DOFs in group order
-# each (padded to 4), so kernels address them without row or column indices. They have no sparse
-# row fields (J_rownnz 0): readers of efc.J add them from the blocks (io._island_dense_rows).
-# _DENSE: a test switch.
+# groups of up to dense_width(m) DOFs keep their rows as a dense block of efc.J, without sparse
+# row fields (io._island_dense_rows reads them); a test switch
 _DENSE = True
-# Groups are runs of consecutive islands of up to MERGE_NV DOFs (e.g. resting boxes); their rows
-# are not in class order, so the island solver classifies rows by type. _MERGE: a test switch.
+# groups: runs of consecutive islands of up to MERGE_NV DOFs; a test switch
 _MERGE = True
 MERGE_NV = 32
 # models of up to MIN_NV DOFs are one group, the world solver's problem
 MIN_NV = MERGE_NV
-# trees, islands or groups per pass of the per-world layout (its shared memory)
-_LAYOUT_CHUNK = 1024
 
 
 @wp.func
@@ -1885,15 +1874,14 @@ def _island_world(ntree: int, chunk: int):
       nisland_out[worldid] = nisland
     _block_sync()
 
-    # a chunk of islands at a time: their rows per class and DOFs, their trees' DOF offsets (DOFs
-    # in tree order) and their groups, runs of consecutive islands up to merge_nv DOFs that sleep
-    # together (an island's trees sleep together: constraints to sleeping trees wake them); islands
-    # of up to wide DOFs merge only up to wide: their group keeps dense rows
+    # a chunk of islands at a time: their rows and DOFs, their trees' DOF offsets and their groups
+    # (consecutive islands of up to merge_nv DOFs that sleep together; up to wide if dense)
     counts = wp.tile_zeros(shape=KC, dtype=int, storage="shared")
     ndof = wp.tile_zeros(shape=K, dtype=int, storage="shared")
     acc = wp.tile_zeros(shape=K, dtype=int, storage="shared")
     tisland = wp.tile_zeros(shape=K, dtype=int, storage="shared")
     tdofnum = wp.tile_zeros(shape=K, dtype=int, storage="shared")
+    iawake = wp.tile_zeros(shape=K, dtype=int, storage="shared")
     rowadr = int(0)
     nidof = int(0)
     free = int(0)
@@ -1965,13 +1953,18 @@ def _island_world(ntree: int, chunk: int):
               tree_group_out[worldid, t0 + kt] = -1
               free += n
         _block_sync()
+      # the chunk's islands awake, loaded in parallel for the serial pass
+      for k in range(lane, wp.min(K, nisland - l0), lanes):
+        awake = int(1)
+        if tree_awake_in:
+          awake = tree_awake_in[worldid, island_root_out[worldid, l0 + k]]
+        _tile_set(iawake, k, awake)
+      _block_sync()
       if lane == 0:
         for k in range(wp.min(K, nisland - l0)):
           i = l0 + k
           nrow = counts[k * ROW_CLASSES + ROW_OTHER] + counts[k * ROW_CLASSES + ROW_CONTACT]
-          asleep = bool(False)
-          if tree_awake_in:
-            asleep = tree_awake_in[worldid, island_root_out[worldid, i]] == 0
+          asleep = iawake[k] == 0
           run = _group_add(
             worldid,
             run,
@@ -2049,9 +2042,7 @@ def _island_world(ntree: int, chunk: int):
     for i in range(nisland + lane, ntree, lanes):
       island_group_out[worldid, i] = -1
 
-    # dense rows: groups of islands up to wide DOFs (a tile per group gathers their H). A group's
-    # dense rows are a block of efc.J, n (its DOFs) entries a row, ahead of the sparse rows, from
-    # the world's first 16-byte boundary in efc.J (rows padded to 4 stay aligned)
+    # dense row blocks, ahead of the sparse rows from the world's first 16-byte boundary in efc.J
     dsize = acc
     dbase = tdofnum
     dadr = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
@@ -2176,7 +2167,7 @@ def island_layout(
 
   buf = group_buffers(m, d)
   wp.launch_tiled(
-    _island_world(m.ntree, _LAYOUT_CHUNK),
+    _island_world(m.ntree, _SCAN_CHUNK),
     dim=d.nworld,
     inputs=[
       m.nv,

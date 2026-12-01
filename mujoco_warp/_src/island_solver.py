@@ -70,10 +70,8 @@ def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
   return ntile, nrow
 
 
-# threads per group of the per-group kernels (factorization as _update_gradient_cholesky)
-_ISLAND_THREADS = 64
-# threads per group factored as one tile: more groups stay resident than with _ISLAND_THREADS
-_TILE_THREADS = 32
+# persistent blocks per SM of the group kernels
+_BLOCKS_PER_SM = 32
 
 
 @dataclasses.dataclass
@@ -184,7 +182,7 @@ def _list_class(ntile: int, ndof: int) -> int:
 
 @wp.func
 def _in_lists_12(ntile: int, ndof: int) -> int:
-  # lists 1 and 2 counted in 16-bit fields (of a chunk of at most island._LAYOUT_CHUNK groups)
+  # lists 1 and 2 counted in 16-bit fields (of a chunk of at most island._SCAN_CHUNK groups)
   c = _list_class(ntile, ndof)
   return wp.where(c == 1, 1, wp.where(c == 2, 1 << 16, 0))
 
@@ -297,9 +295,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
           scale_out[worldid, g0 + k] = 1.0 / wp.max(types.MJ_MINVAL, trace[k])
         _sync()
     _sync()
-    # the world's groups take consecutive places in the lists: an atomic per list, not per group
-    # (atomics on a counter shared by all worlds serialize); lists 1 and 2 count in 16-bit fields
-    # of a chunk's sums
+    # an atomic per list and world, not per group (a counter shared by all worlds serializes)
     n1 = int(0)
     n2 = int(0)
     n3 = int(0)
@@ -1532,7 +1528,7 @@ def _reset_counts(
 def _nblock(per_sm: int = 1) -> int:
   """Persistent blocks for the group kernels (they stride over the groups that exist)."""
   # at least one: a CPU device has no SMs
-  return max(1, wp.get_device().sm_count * 32 * per_sm)
+  return max(1, wp.get_device().sm_count * _BLOCKS_PER_SM * per_sm)
 
 
 def _seed_pool(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers, skip_done: bool = False):
@@ -1566,7 +1562,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
       g.group_dense,
     ],
     outputs=[ctx.H],
-    block_dim=_ISLAND_THREADS,
+    block_dim=m.block_dim.island_group,
   )
 
 
@@ -1677,7 +1673,7 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
         d.efc.J,
       ],
       outputs=[ctx.H],
-      block_dim=_ISLAND_THREADS,
+      block_dim=m.block_dim.island_group,
     )
 
   def flips():
@@ -1705,9 +1701,8 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
       outputs=[ctx.H],
     )
 
-  # H is assembled initially and, for elliptic cones (curvature depends on jaref), at every point;
-  # else the rows that flipped update it. It needs only the row states: it runs beside J'force and
-  # the gradient (a second stream while capturing), joined before the factorization.
+  # H: assembled initially and at every elliptic point, else updated by the flipped rows; on a
+  # second stream beside J'force and the gradient
   h_stream = side_stream(d.qacc.device)
   with wp.ScopedStream(h_stream):
     if initial or elliptic:
@@ -1820,7 +1815,7 @@ def _direction(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
         ctx.H,
       ],
       outputs=[ctx.search.reshape((d.nworld, nrow)), ctx.search_dot, ctx.newton_decrement, ctx.grad_scale],
-      block_dim=_TILE_THREADS,
+      block_dim=m.block_dim.island_group_tile,
     )
 
   def blocked_factor():
@@ -2072,7 +2067,7 @@ def solve(m: types.Model, d: types.Data) -> IslandContext:
   d.solver_niter.zero_()
   nrow = ctx.qacc.shape[1]
   wp.launch_tiled(
-    _group_layout(m.ntree, _blocked_rows(m.nv), island._LAYOUT_CHUNK),
+    _group_layout(m.ntree, _blocked_rows(m.nv), island._SCAN_CHUNK),
     dim=d.nworld,
     inputs=[
       m.tree_dofadr,

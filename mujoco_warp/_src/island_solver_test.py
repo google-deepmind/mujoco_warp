@@ -501,10 +501,14 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertGreaterEqual(d.solver_niter.numpy()[0], niter.max())
 
   def test_nefc_overflow(self):
-    """On nefc overflow the islands keep the world solver's rows (the last contacts drop)."""
-    mjm, mjd, m, d = _fixture()
+    """Rows past njmax drop as in the world solver: the last contacts, one straddling it whole."""
+    mjm, mjd, m, d = _fixture(cone=ConeType.ELLIPTIC)
+    # njmax ends inside a contact's cone
     nefc = int(d.nefc.numpy()[0])
-    njmax = nefc // 2
+    efc_type, efc_id = d.efc.type.numpy()[0, :nefc], d.efc.id.numpy()[0, :nefc]
+    rows = np.nonzero(efc_type == mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC)[0]
+    conid = efc_id[rows[len(rows) // 2]]
+    njmax = int(np.nonzero((efc_type == mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC) & (efc_id == conid))[0][0]) + 2
     kept = []
     for island_solve in (False, True):
       m.opt.island_solve = island_solve
@@ -512,8 +516,14 @@ class IslandSolverTest(parameterized.TestCase):
       d = mjw.put_data(mjm, mujoco.MjData(mjm), nconmax=d.naconmax, njmax=njmax)
       d.qpos.assign(mjd.qpos[None])
       d.qvel.assign(mjd.qvel[None])
+      # a stale force, which the rejected rows must not keep
+      d.efc.force.fill_(np.nan)
       mjw.forward(m, d)
-      kept.append(np.unique(d.efc.type.numpy()[0, :njmax], return_counts=True))
+      t, f = (a.numpy()[0, :njmax] for a in (d.efc.type, d.efc.force))
+      np.testing.assert_array_equal(t[njmax - 2 :], -1)
+      np.testing.assert_array_equal(f[njmax - 2 :], 0.0)
+      self.assertTrue(np.isfinite(d.qacc.numpy()).all())
+      kept.append(np.unique(t, return_counts=True))
     self.assertGreater(d.nefc.numpy()[0], njmax)
     for k1, k0 in zip(kept[1], kept[0]):
       np.testing.assert_array_equal(k1, k0)
@@ -522,7 +532,6 @@ class IslandSolverTest(parameterized.TestCase):
     for adr, nrow in ((d.island_iefcadr, d.island_nefc), (g.group_iefcadr, g.group_nefc)):
       adr, nrow = adr.numpy()[0, : max(n, ng)], nrow.numpy()[0, : max(n, ng)]
       self.assertLessEqual((adr + nrow)[nrow > 0].max(), njmax)
-    self.assertTrue(np.isfinite(d.qacc.numpy()).all())
 
   @parameterized.parameters(True, False)
   def test_limit_both_sides(self, dense):
@@ -563,10 +572,10 @@ class IslandSolverTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
 
   def test_layout_chunks(self):
-    """A layout in chunks of a few trees (as of models past _LAYOUT_CHUNK trees) is the same."""
+    """A layout in chunks of a few trees (as of models past _SCAN_CHUNK trees) is the same."""
     out = []
-    for chunk in (island._LAYOUT_CHUNK, 3):
-      with mock.patch.object(island, "_LAYOUT_CHUNK", chunk):
+    for chunk in (island._SCAN_CHUNK, 3):
+      with mock.patch.object(island, "_SCAN_CHUNK", chunk):
         mjm, mjd, m, d = _fixture()
         g = island.group_buffers(m, d)
         fields = [d.nisland, d.tree_island, d.island_nefc, d.island_iefcadr, d.map_dof2idof, d.efc.island, g.ngroup, g.group_nv]
@@ -579,28 +588,6 @@ class IslandSolverTest(parameterized.TestCase):
       np.testing.assert_array_equal(a, b)
     # atomic sums are unordered
     np.testing.assert_allclose(out[0][1], out[1][1], rtol=1e-4, atol=1e-4 * np.abs(out[0][1]).max())
-
-  def test_straddling_contact(self):
-    """A contact straddling njmax is rejected whole (no rows, no force), as by the world solver."""
-    mjm, mjd, m, d = _fixture(cone=ConeType.ELLIPTIC)
-    # njmax ends inside a contact's cone
-    nefc = int(d.nefc.numpy()[0])
-    efc_type, efc_id = d.efc.type.numpy()[0, :nefc], d.efc.id.numpy()[0, :nefc]
-    rows = np.nonzero(efc_type == mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC)[0]
-    conid = efc_id[rows[len(rows) // 2]]
-    njmax = int(np.nonzero((efc_type == mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC) & (efc_id == conid))[0][0]) + 2
-    for island_solve in (False, True):
-      m.opt.island_solve = island_solve
-      d = mjw.put_data(mjm, mujoco.MjData(mjm), nconmax=d.naconmax, njmax=njmax)
-      d.qpos.assign(mjd.qpos[None])
-      d.qvel.assign(mjd.qvel[None])
-      # a stale force, which the rejected rows must not keep
-      d.efc.force.fill_(np.nan)
-      mjw.step(m, d)
-      t, f = (a.numpy()[0, :njmax] for a in (d.efc.type, d.efc.force))
-      np.testing.assert_array_equal(t[njmax - 2 :], -1)
-      np.testing.assert_array_equal(f[njmax - 2 :], 0.0)
-      self.assertTrue(np.isfinite(d.qacc.numpy()).all())
 
   def test_sleep_islands(self):
     """With sleep, the islands sleep reads are those of the rows the island solver solves."""
@@ -909,8 +896,29 @@ class IslandSolverTest(parameterized.TestCase):
       results.append(d.qacc.numpy()[0])
     np.testing.assert_allclose(results[0], results[1], rtol=1e-4, atol=1e-3)
 
-  def test_dense_island_groups(self):
-    """Islands of up to the dense width merge only up to it: their groups keep dense rows."""
+  def test_island_groups(self):
+    """Consecutive islands share a group up to MERGE_NV DOFs (dense ones up to the dense width)."""
+    mjm, mjd, m, d = _fixture()
+    g = island.group_buffers(m, d)
+    nv, group = d.island_nv.numpy()[0], g.island_group.numpy()[0]
+    nisland, ngroup = d.nisland.numpy()[0], g.ngroup.numpy()[0]
+    self.assertLess(ngroup, nisland)
+    group_nv = g.group_nv.numpy()[0, :ngroup]
+    for k in range(ngroup):
+      members = nv[:nisland][group[:nisland] == k]
+      self.assertEqual(members.sum(), group_nv[k])
+      if len(members) > 1:
+        # islands that could have dense rows keep them
+        wide = island.dense_width(m)
+        self.assertLessEqual(group_nv[k], wide if members.max() <= wide else island.MERGE_NV)
+    # islands with equality or friction rows join groups too (the arm, the welded pair)
+    ne_nf = d.island_ne.numpy()[0, :nisland] + d.island_nf.numpy()[0, :nisland]
+    first = np.r_[True, group[1:nisland] != group[: nisland - 1]]
+    self.assertTrue(np.any((ne_nf > 0) & ~first))
+    island_solver.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-3)
+
+    # islands of up to the dense width merge only up to it: their groups keep dense rows
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -935,28 +943,6 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(island.dense_width(m), 16)
     self.assertEqual(list(g.group_nv.numpy()[0, :ngroup]), [12, 6])
     self.assertEqual(list(g.group_dense.numpy()[0, :ngroup, 0]), [12, 6])
-
-  def test_island_groups(self):
-    """Consecutive islands share a group up to MERGE_NV DOFs; the solution is unchanged."""
-    mjm, mjd, m, d = _fixture()
-    g = island.group_buffers(m, d)
-    nv, group = d.island_nv.numpy()[0], g.island_group.numpy()[0]
-    nisland, ngroup = d.nisland.numpy()[0], g.ngroup.numpy()[0]
-    self.assertLess(ngroup, nisland)
-    group_nv = g.group_nv.numpy()[0, :ngroup]
-    for k in range(ngroup):
-      members = nv[:nisland][group[:nisland] == k]
-      self.assertEqual(members.sum(), group_nv[k])
-      if len(members) > 1:
-        # islands that could have dense rows keep them
-        wide = island.dense_width(m)
-        self.assertLessEqual(group_nv[k], wide if members.max() <= wide else island.MERGE_NV)
-    # islands with equality or friction rows join groups too (the arm, the welded pair)
-    ne_nf = d.island_ne.numpy()[0, :nisland] + d.island_nf.numpy()[0, :nisland]
-    first = np.r_[True, group[1:nisland] != group[: nisland - 1]]
-    self.assertTrue(np.any((ne_nf > 0) & ~first))
-    island_solver.solve(m, d)
-    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-3)
 
 
 if __name__ == "__main__":
