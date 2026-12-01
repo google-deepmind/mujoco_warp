@@ -689,43 +689,99 @@ def _rows(initial: bool, elliptic: bool):
   return kernel
 
 
-@wp.kernel
-def _frc_rows(
-  # Data in:
-  nefc_in: wp.array[int],
-  efc_J_rownnz_in: wp.array2d[int],
-  efc_J_rowadr_in: wp.array2d[int],
-  efc_J_colind_in: wp.array3d[int],
-  efc_J_in: wp.array3d[float],
-  efc_force_in: wp.array2d[float],
-  efc_island_in: wp.array2d[int],
-  # In:
-  island_dense_in: wp.array2d[wp.vec4i],
-  done_in: wp.array2d[bool],
-  niter_in: wp.array2d[int],
-  state_changed_in: wp.array2d[bool],
-  dof2row_in: wp.array2d[int],
-  lanes: int,
-  # Out:
-  frc_out: wp.array2d[float],
-):
-  """J'force of the sparse rows of changed groups (the final _grad recovers the rest)."""
-  worldid, lane = wp.tid()
-  for row in range(lane, wp.min(nefc_in[worldid], efc_island_in.shape[1]), lanes):
-    g = efc_island_in[worldid, row]
-    if done_in[worldid, g] or island_dense_in[worldid, g][0] > 0:
-      continue
-    if _stable(niter_in[worldid, g], state_changed_in[worldid, g]):
-      continue
-    force = efc_force_in[worldid, row]
-    if force != 0.0:
-      rowadr = efc_J_rowadr_in[worldid, row]
-      dof2row = dof2row_in[worldid]
-      colind = efc_J_colind_in[worldid, 0]
-      for k in range(efc_J_rownnz_in[worldid, row]):
+@cache_kernel
+def _frc_blocks(block_dim: int):
+  """J'force of changed groups' sparse rows over their JTDAJ blocks (_grad recovers the rest).
+
+  As solver._scatter_qfrc_blocks: a scan of the blocks' columns gives each thread a column, whose
+  rows sum into one atomic. DOF friction rows have no block.
+  """
+
+  @wp.kernel(module="unique", enable_backward=False, module_options={"block_dim": block_dim})
+  def kernel(
+    # Model:
+    nv: int,
+    # Data in:
+    nf_in: wp.array[int],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nrow_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_force_in: wp.array2d[float],
+    efc_island_in: wp.array2d[int],
+    dof_frictionadr_in: wp.array2d[int],
+    njmax_in: int,
+    # In:
+    island_dense_in: wp.array2d[wp.vec4i],
+    done_in: wp.array2d[bool],
+    niter_in: wp.array2d[int],
+    state_changed_in: wp.array2d[bool],
+    dof2row_in: wp.array2d[int],
+    # Out:
+    frc_out: wp.array2d[float],
+  ):
+    worldid, tid = wp.tid()
+    nblock = wp.min(efc_jtdaj_nblock_in[worldid], njmax_in)
+    for pass_start in range(0, nblock, wp.block_dim()):
+      blockid = pass_start + tid
+      head = int(0)
+      nrow = int(0)
+      adr = int(0)
+      ncol = int(0)
+      if blockid < nblock:
+        head = efc_jtdaj_adr_in[worldid, blockid]
+        g = efc_island_in[worldid, head]
+        if not done_in[worldid, g] and not _stable(niter_in[worldid, g], state_changed_in[worldid, g]):
+          nrow = efc_jtdaj_nrow_in[worldid, blockid]
+          adr = efc_J_rowadr_in[worldid, head]
+          for row in range(nrow):
+            if efc_force_in[worldid, head + row] != 0.0:
+              ncol = efc_J_rownnz_in[worldid, head]
+              break
+
+      col_end = wp.tile_scan_inclusive(wp.tile(ncol))
+      blocks = wp.tile(wp.vec3i(head, nrow, adr), preserve_type=True)
+
+      # columns are handed out in order, so a thread's owning block only moves forward
+      ncol_pass = col_end[wp.block_dim() - 1]
+      owner = int(0)
+      for entry in range(tid, ncol_pass, wp.block_dim()):
+        while col_end[owner] <= entry:
+          owner += 1
+        col_start = int(0)
+        if owner > 0:
+          col_start = col_end[owner - 1]
+        col = entry - col_start
+        width = col_end[owner] - col_start
+        block = blocks[owner]
+        # a block's rows are stored back to back
+        sparseid = block[2] + col
+        frc = float(0.0)
+        for row in range(block[1]):
+          frc += efc_J_in[worldid, 0, sparseid + row * width] * efc_force_in[worldid, block[0] + row]
         wp.atomic_add(
-          frc_out[worldid], dof2row[colind[rowadr + k]], efc_J_in[worldid, 0, rowadr + k] * force
+          frc_out[worldid], dof2row_in[worldid, efc_J_colind_in[worldid, 0, sparseid]], frc
         )  # kernel_analyzer: ignore[atomic]
+
+    # a DOF friction row (J = e_dof) has no JTDAJ block
+    if nf_in[worldid] == 0:
+      return
+    for dofid in range(tid, nv, wp.block_dim()):
+      efcid = dof_frictionadr_in[worldid, dofid]
+      if efcid >= 0 and efcid < njmax_in:
+        g = efc_island_in[worldid, efcid]
+        if done_in[worldid, g] or island_dense_in[worldid, g][0] > 0:
+          continue
+        if _stable(niter_in[worldid, g], state_changed_in[worldid, g]):
+          continue
+        force = efc_force_in[worldid, efcid]
+        if force != 0.0:
+          wp.atomic_add(frc_out[worldid], dof2row_in[worldid, dofid], force)  # kernel_analyzer: ignore[atomic]
+
+  return kernel
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -1625,26 +1681,38 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
     else:
       flips()
 
-  frc_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, _frc_rows)
+  # J'force: a block per world, sized for one resident wave (more waves only add scan barriers)
+  device = d.qacc.device
+  block_dim = 1
+  if device.is_cuda:
+    probe = _frc_blocks(32)
+    block_size, _ = wp.get_suggested_block_size(probe, device)
+    block_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, device, probe, num_waves=1)))
   wp.launch(
-    _frc_rows,
-    dim=(d.nworld, frc_lanes),
+    _frc_blocks(block_dim),
+    dim=(d.nworld, block_dim),
     inputs=[
-      d.nefc,
+      m.nv,
+      d.nf,
+      d.efc.jtdaj_adr,
+      d.efc.jtdaj_nrow,
+      d.efc.jtdaj_nblock,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
       d.efc.J_colind,
       d.efc.J,
       d.efc.force,
       g.efc_group,
+      d.dof_frictionadr,
+      d.njmax,
       g.group_dense,
       ctx.done,
       ctx.niter,
       ctx.state_changed,
       ctx.dof2row,
-      frc_lanes,
     ],
     outputs=[ctx.frc],
+    block_dim=block_dim,
   )
   return h_stream
 
