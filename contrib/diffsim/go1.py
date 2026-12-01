@@ -198,7 +198,7 @@ class Go1(_demo.Demo):
 
   def prepare_step(self, data):
     if self.task.uses_sites:
-      mjw.fwd_kinematics(self.m, data)
+      mjw.fwd_kinematics(self.m, data, bc=self.bc)
     wp.launch(
       _set_ctrl,
       dim=(self.args.num_envs, self.m.nu),
@@ -208,7 +208,7 @@ class Go1(_demo.Demo):
 
   def step_loss(self, data, data_out):
     if self.task.uses_sites:
-      mjw.fwd_kinematics(self.m, data_out)
+      mjw.fwd_kinematics(self.m, data_out, bc=self.bc)
     self.task.loss(
       data,
       data_out,

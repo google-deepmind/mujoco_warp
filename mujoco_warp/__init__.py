@@ -29,7 +29,6 @@ from mujoco_warp._src.types import Data as Data
 # isort: on
 
 
-from mujoco_warp._src.adjoint import backward_context as backward_context
 from mujoco_warp._src.adjoint import create_backward_context as create_backward_context
 from mujoco_warp._src.bvh import refit_bvh as refit_bvh
 from mujoco_warp._src.bvh import refit_splat_bvh as refit_splat_bvh

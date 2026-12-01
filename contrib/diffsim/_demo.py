@@ -210,7 +210,7 @@ def graph(function, enabled=True):
   return lambda: launch(function, captured)
 
 
-def value_and_grad(function, loss, context=None, enabled=True):
+def value_and_grad(function, loss, enabled=True):
   """Builds scalar-value and analytic-gradient callables with a captured forward."""
   tape = None
   forward = function
@@ -219,11 +219,7 @@ def value_and_grad(function, loss, context=None, enabled=True):
     assert tape is not None
     tape.zero()
     loss.grad.fill_(1.0)
-    if context is None:
-      tape.backward()
-    else:
-      with mjw.backward_context(context):
-        tape.backward()
+    tape.backward()
 
   def value():
     forward()
@@ -278,6 +274,7 @@ class Demo:
     batch_sizes = {name: args.num_envs for name in self.model_fields}
     self.m = mjw.put_model(mjm, batch_sizes=batch_sizes)
     self.datas = [mjw.put_data(mjm, self.mjd, nworld=args.num_envs, **self.data_kwargs) for _ in range(2)]
+    self.bc = None
     for d in self.datas:
       d.qpos.requires_grad = True
       d.qvel.requires_grad = True
@@ -435,10 +432,10 @@ class Demo:
       metric_mjm=self.mjm,
     )
 
-  def _physics_step(self):
+  def _physics_step(self, bc=None):
     d, d_out = self.datas
     self.prepare_step(d)
-    mjw.step(self.m, d, d_out)
+    mjw.step(self.m, d, d_out, bc=bc)
     self.step_loss(d, d_out)
 
   def forward(self, tape):

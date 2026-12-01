@@ -95,17 +95,16 @@ def optimize(size=8, steps=100, iterations=20, timestep=0.001, view=False):
   history = []
   for iteration in range(iterations + 1):
     loss.zero_()
-    with mjw.backward_context(bc):
-      with wp.Tape() as tape:
-        for before, after in zip(states, states[1:]):
-          mjw.step(m, before, after)
-        wp.launch(
-          _loss,
-          dim=1,
-          inputs=[m.body_dofadr, m.flex_vertbodyid, states[-1].qpos, rest_device, target_device, 1 / m.nflexvert],
-          outputs=[loss],
-        )
-      tape.backward(loss)
+    with wp.Tape() as tape:
+      for before, after in zip(states, states[1:]):
+        mjw.step(m, before, after, bc=bc)
+      wp.launch(
+        _loss,
+        dim=1,
+        inputs=[m.body_dofadr, m.flex_vertbodyid, states[-1].qpos, rest_device, target_device, 1 / m.nflexvert],
+        outputs=[loss],
+      )
+    tape.backward(loss)
     value = float(loss.numpy()[0])
     history.append(value)
     print(f"Iteration {iteration:3d}: loss={value:.8f}")

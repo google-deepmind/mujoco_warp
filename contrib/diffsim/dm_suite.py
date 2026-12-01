@@ -204,7 +204,7 @@ class DmSuite(_demo.Demo):
 
   def step_loss(self, d, d_out):
     if self.task.uses_sites:
-      mjw.fwd_kinematics(self.m, d_out)
+      mjw.fwd_kinematics(self.m, d_out, bc=self.bc)
     self.task.loss(self.m, d, d_out, self.step_index, self.horizon, self.loss_scale, self.loss)
 
   def project(self):

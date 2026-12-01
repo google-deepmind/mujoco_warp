@@ -19,8 +19,6 @@ derivatives to compute analytic gradients. For the stationarity residual r(qacc,
 reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^T * lam.
 """
 
-import contextlib
-import contextvars
 import dataclasses
 import weakref
 from typing import Any
@@ -65,22 +63,6 @@ from mujoco_warp._src.warp_util import is_array_spec
 
 # These kernels differentiate through @wp.funcs defined in other modules.
 wp.set_module_options({"enable_backward": True})
-
-_ACTIVE_BACKWARD_CONTEXT: contextvars.ContextVar[BackwardContext | None] = contextvars.ContextVar(
-  "mjw_active_backward_context",
-  default=None,
-)
-
-
-@contextlib.contextmanager
-def backward_context(bc: BackwardContext):
-  """Uses ``bc`` for backward calls in this block."""
-  token = _ACTIVE_BACKWARD_CONTEXT.set(bc)
-  try:
-    yield bc
-  finally:
-    _ACTIVE_BACKWARD_CONTEXT.reset(token)
-
 
 # BackwardContext scratch accumulators; helper-local buffers are initialized by their producers.
 _SCRATCH_FIELDS_TO_ZERO = (
@@ -639,13 +621,31 @@ def _shares_memory(a: wp.array, b: wp.array) -> bool:
   return bool(a.size and b.size) and a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
 
 
-def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
+def _context_supported(m: Model, d: Data, *, bc: BackwardContext | None = None) -> tuple[str, ...]:
+  """Checks that an explicitly supplied workspace fits the model and data."""
+  if bc is None:
+    return ()
+  if bc.qDeriv.shape != (d.nworld, m.nC):
+    return ("backward context has an incompatible velocity-matrix shape",)
+  for name in ("qpos", "qvel", "act", "xpos", "geom_xpos", "site_xpos", "qLD"):
+    if getattr(bc.scratch, name).shape != getattr(d, name).shape:
+      return (f"backward context has an incompatible {name} shape",)
+  for name in ("naconmax", "njmax"):
+    if getattr(bc.scratch, name) != getattr(d, name):
+      return (f"backward context has an incompatible {name}",)
+  return ()
+
+
+def step_supported(m: Model, d: Data, d_out: Data | None = None, *, bc: BackwardContext | None = None) -> tuple[str, ...]:
   """Returns unsupported-step reasons using the diff API's callback signature."""
   if d_out is None or d_out is d:
     return ("step() differentiation requires distinct input and output Data; in-place is unsupported",)
   for name in ("nworld", "naconmax", "njmax"):
     if getattr(d, name) != getattr(d_out, name):
       return (f"step() differentiation expected matching {name}",)
+  reasons = _context_supported(m, d, bc=bc)
+  if reasons:
+    return reasons
   # The backward linearizes at the input state, so the step must not overwrite it.
   for name in _STEP_IN_FIELDS:
     if any(_shares_memory(getattr(d, name), getattr(d_out, out)) for out in _STEP_OUT_FIELDS):
@@ -874,7 +874,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
 @event_scope
 def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = None):
   """Maps ``d_out`` state gradients to ``d`` with an analytic backward."""
-  reasons = step_supported(m, d, d_out)
+  reasons = step_supported(m, d, d_out, bc=bc)
   if reasons:
     raise NotImplementedError(", ".join(reasons))
   _step_backward(m, d, d_out, bc)
@@ -883,7 +883,7 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = N
 @event_scope
 def _step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = None):
   """Computes the step adjoint after support validation."""
-  bc = bc or _ACTIVE_BACKWARD_CONTEXT.get() or _create_backward_context(m, d)
+  bc = bc or _create_backward_context(m, d)
   _reset_backward_context(bc)
   d_bwd = step_backward_scratch(m, d, d_out, bc)
   kinematics_grad = _has_kinematics_grad(d_out)
@@ -920,7 +920,7 @@ def fwd_kinematics_backward(m: Model, d: Data, bc: BackwardContext | None = None
   kinematics_grad = _has_kinematics_grad(d)
   if not kinematics_grad:
     return
-  bc = bc or _ACTIVE_BACKWARD_CONTEXT.get() or _create_backward_context(m, d)
+  bc = bc or _create_backward_context(m, d)
   d_bwd = fwd_kinematics_backward_scratch(d, bc)
   if m.ntendon or m.nflex:
     smooth.kinematics(m, d_bwd)
@@ -954,4 +954,5 @@ def _register_adjoints() -> None:
     out_fields=_KINEMATICS_OUT_FIELDS,
     # These fields affect inertial caches, but not the differentiated body and site poses.
     model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
+    supported=_context_supported,
   )

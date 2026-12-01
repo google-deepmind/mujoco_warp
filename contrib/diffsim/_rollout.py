@@ -141,16 +141,15 @@ class Rollout:
   def _backward_step(self):
     _, d_out = self.demo.datas
     tape = wp.Tape()
-    with mjw.backward_context(self.demo.bc):
-      with tape:
-        self.demo._physics_step()
-      tape.zero()
-      for param in (*self.demo.params, *self.demo.model_params):
-        param.grad.zero_()
-      self.demo.loss.grad.fill_(1.0)
-      wp.copy(d_out.qpos.grad, self.state_grads[0])
-      wp.copy(d_out.qvel.grad, self.state_grads[1])
-      tape.backward()
+    with tape:
+      self.demo._physics_step(bc=self.demo.bc)
+    tape.zero()
+    for param in (*self.demo.params, *self.demo.model_params):
+      param.grad.zero_()
+    self.demo.loss.grad.fill_(1.0)
+    wp.copy(d_out.qpos.grad, self.state_grads[0])
+    wp.copy(d_out.qvel.grad, self.state_grads[1])
+    tape.backward()
     for param, grad in zip(self.demo.params, self.param_grads):
       wp.launch(_accumulate_grad, dim=param.size, inputs=[param.grad], outputs=[grad])
     return tape

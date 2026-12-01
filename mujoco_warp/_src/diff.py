@@ -103,6 +103,8 @@ def get(obj: object, path: str) -> object:
 
 def _snapshot(obj: object, memo: dict[int, object]) -> object:
   """Retains dataclass bindings for backward without copying array storage."""
+  if isinstance(obj, types.BackwardContext):
+    return obj  # Mutable scratch is shared by recorded calls, not saved forward state.
   if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
     return obj
   if id(obj) not in memo:

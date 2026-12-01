@@ -37,6 +37,7 @@ from mujoco_warp._src.support import next_act
 from mujoco_warp._src.support import xfrc_accumulate
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
+from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import BroadphaseType
 from mujoco_warp._src.types import CtrlInput
@@ -3005,12 +3006,13 @@ def implicit(m: Model, d: Data):
 
 
 @event_scope
-def fwd_kinematics(m: Model, d: Data):
+def fwd_kinematics(m: Model, d: Data, *, bc: Optional[BackwardContext] = None):
   """Kinematics-dependent computations.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
+    bc: Optional workspace retained for the recorded backward call.
   """
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
   if sleep_enabled:
@@ -4109,12 +4111,12 @@ def _copy_state(m: Model, d: Data, d_out: Data):
 
 
 @event_scope
-def step(m: Model, d: Data, d_out: Optional[Data] = None):
+def step(m: Model, d: Data, d_out: Optional[Data] = None, *, bc: Optional[BackwardContext] = None):
   """Advance simulation: in place (d_out=None) or out-of-place d -> d_out, leaving d untouched.
 
   Under a wp.Tape, requires distinct input/output Data and records one analytic adjoint
   (d_out.grad -> d.grad). Preserve input state and output intermediates until backward,
-  or restore them before backward.
+  or restore them before backward. Pass bc to reuse a preallocated backward workspace.
   """
   inplace = d_out is None
   if inplace:
