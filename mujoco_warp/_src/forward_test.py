@@ -1065,9 +1065,8 @@ class ForwardTest(parameterized.TestCase):
   def test_standalone_free_body_actuator_tendon_damping(self, integrator, nworld, dense):
     """Verify a standalone free body keeps actuator and tendon damping implicit, as MuJoCo does.
 
-    The free-body block is mjd_freeMhat's M - h * qDeriv: the site/refsite actuators' velocity
-    bias and the spatial tendon's damping act on the body's own DOFs (h * c / I ~ 120 about x),
-    which an explicit treatment turns unstable within a few steps.
+    The site/refsite actuators' velocity bias and the spatial tendon's damping contribute to
+    the free-body block M - h * qDeriv. Explicit damping would make this system unstable.
     """
     mjm, mjd, m_warp, d_warp = test_data.fixture(
       xml=f"""
@@ -1141,9 +1140,14 @@ class ForwardTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option><flag sleep="enable" actuation="disable" damper="disable"/></option>
+        <option>
+          <flag sleep="enable" actuation="disable" damper="disable"/>
+        </option>
         <worldbody>
-          <body><freejoint/><geom type="sphere" size=".1" mass="1"/></body>
+          <body>
+            <freejoint/>
+            <geom type="sphere" size=".1" mass="1"/>
+          </body>
         </worldbody>
       </mujoco>
       """,
