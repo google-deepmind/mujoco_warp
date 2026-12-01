@@ -5742,6 +5742,7 @@ def passive(m: Model, d: Data):
         flex_spring_body_force,
         flex_damper_body_force,
       ],
+      block_dim=m.block_dim.flex_elasticity,
     )
 
     wp.launch(
