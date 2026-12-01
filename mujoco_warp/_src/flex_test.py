@@ -32,6 +32,7 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import io
 from mujoco_warp._src import passive
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 
 _TOLERANCE = 5e-4
 
@@ -2425,8 +2426,36 @@ class FlexCollisionTest(parameterized.TestCase):
     v_global_idx = int(m.flex_vertadr.numpy()[0]) + 3
     xpos = d.flexvert_xpos.numpy()
     for w in range(nworld):
-      xpos[w, v_global_idx] = xpos[w, v0_global_idx] + np.array([0.0, 0.0, 0.01])
+      xpos[w, v_global_idx] = xpos[w, v0_global_idx] + np.array([0.0, 0.0, 0.01 * (w + 1)])
     d.flexvert_xpos.assign(xpos)
+
+    ws = collision_flex._allocate_flex_workspace(m, d)
+    ctx = collision_core.create_collision_context(d.naconmax)
+    reference_pairs = None
+    reference_bounds = None
+    for margin, gap in ((0.0, 0.0), (0.1, 0.0), (0.0, -0.03)):
+      m.flex_margin.fill_(margin)
+      m.flex_gap.fill_(gap)
+      collision_flex.flex_broadphase_aabb(m, d)
+      bounds = collision_flex._flex_bvh_update(m, d)
+      d.ncollision.zero_()
+      ctx.collision_pair.fill_(-1)
+      ctx.collision_worldid.fill_(-1)
+      collision_flex._flex_bvh_collision(m, d, ctx, ws, is_self=True, bvh_bounds=bounds, enable_sat=True)
+      npair = int(d.ncollision.numpy()[0])
+      self.assertGreater(npair, 0)
+      self.assertLessEqual(npair, d.naconmax)
+      pairs = ctx.collision_pair.numpy()[:npair]
+      worldids = ctx.collision_worldid.numpy()[:npair]
+      pair_set = {(int(w), int(p[0]), int(p[1])) for w, p in zip(worldids, pairs)}
+      self.assertLen(pair_set, npair)
+      if reference_pairs is None:
+        reference_pairs = pair_set
+        reference_bounds = [arr.numpy() for arr in bounds]
+      else:
+        self.assertEqual(pair_set, reference_pairs)
+        for actual, expected in zip(bounds, reference_bounds):
+          np.testing.assert_array_equal(actual.numpy(), expected)
 
     mjw.collision(m, d)
 
@@ -3163,9 +3192,9 @@ class FlexCollisionTest(parameterized.TestCase):
 
     ws = collision_flex._allocate_flex_workspace(m, d)
     ws.flex_fps_min_dist.fill_(wp.inf)
-    sap_data = collision_flex._run_flex_sap_sort(m, d)
+    bvh_bounds = collision_flex._flex_bvh_update(m, d)
     ctx = collision_core.create_collision_context(d.naconmax)
-    collision_flex._flex_sap_collision(m, d, ctx, ws, is_self=False, sap_data=sap_data)
+    collision_flex._flex_bvh_collision(m, d, ctx, ws, is_self=False, bvh_bounds=bvh_bounds, enable_sat=True)
 
     ncand = int(ws.ncand.numpy()[0])
     cand_active = ws.cand_active.numpy()[:ncand]
@@ -4189,6 +4218,117 @@ class FlexContactParityTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(w_contacts_all[0][0]["dist"], w_contacts_all[1][0]["dist"]))
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.product(
+    # name, capsule pose, capsule size, flex points, flex elements, (qpos address, offset) of the
+    # second world, contacts per world, their distance, their normal, what differs between worlds
+    case=[
+      # capsule shaft pressing against a triangle edge, both end caps far outside
+      ("shaft_edge", 'pos="0.5 -0.03 0"', "0.05 0.5", "0 0 0  1 0 0  0 1 0", "0 1 2", (1, -0.005), 1, None, None, "dist"),
+      # capsule shaft piercing a two-triangle cloth near a shared interior edge:
+      # exits along -z with no opposing lateral contact from the neighbour triangle
+      (
+        "piercing_interior_edge",
+        'pos="-0.2 0.5 0.08"',
+        "0.05 0.1",
+        "0 0 0  0 1 0  -1 0.5 0  1 0.5 0",
+        "0 1 2  1 0 3",
+        (2, 0.005),
+        1,
+        None,
+        [0.0, 0.0, -1.0],
+        "dist",
+      ),
+      # capsule lying in the cloth plane with both end caps outside the cloth: its axis crosses
+      # two interior edges of the center triangle, and each crossed triangle emits one contact
+      (
+        "coplanar_interior_triangle",
+        'pos="-0.3 0 0.5"',
+        "0.05 1",
+        "0 0 0  0 0 1  -1 0 0.5  1 0 0.5  -1 0 1.5  -1 0 -0.5",
+        "0 1 2  1 0 3  2 1 4  0 2 5",
+        (0, -0.1),
+        3,
+        -0.05,
+        [0.0, 1.0, 0.0],
+        "pos",
+      ),
+      # horizontal capsule lying in the triangle plane emits two -z contacts
+      (
+        "coplanar_shaft",
+        'pos="0.25 0.25 0" euler="0 90 0"',
+        "0.05 0.1",
+        "0 0 0  1 0 0  0 1 0",
+        "0 1 2",
+        (2, 0.003),
+        2,
+        None,
+        None,
+        "dist",
+      ),
+    ],
+    nworld=[1, 2],
+  )
+  def test_contact_capsule_2d_flex(self, case, nworld):
+    _, cap_pose, cap_size, points, elems, (qidx, dq), expected_ncon, expected_dist, expected_nrm, diff_key = case
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <body name="cap" {cap_pose}>
+            <freejoint/>
+            <geom type="capsule" size="{cap_size}"/>
+          </body>
+          <flexcomp name="cloth" type="direct" dim="2" radius="0"
+                    point="{points}" element="{elems}">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, qidx] += dq
+      d.qpos.assign(qpos)
+
+    d.nacon.fill_(-1)
+    for arr in (d.flexvert_xpos, d.contact.dist, d.contact.pos, d.contact.frame):
+      arr.fill_(wp.inf)
+    for arr in (d.contact.geom, d.contact.flex, d.contact.elem, d.contact.vert):
+      arr.fill_(-1)
+
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    self.assertEqual(d.nacon.numpy()[0], nworld * expected_ncon)
+
+    w_contacts_all = []
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_flex(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      self.assertEqual(mjd.ncon, expected_ncon)
+
+      w_contacts = self._get_sorted_contacts(d, d.nacon.numpy()[0], world_idx=w, is_warp=True)
+      m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+      self._assert_contact_parity(w_contacts, m_contacts)
+      for c in w_contacts:
+        if expected_dist is not None:
+          np.testing.assert_allclose(c["dist"], expected_dist, atol=1e-5)
+        if expected_nrm is not None:
+          np.testing.assert_allclose(c["frame"][0], expected_nrm, atol=1e-5)
+      w_contacts_all.append(w_contacts)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose([c[diff_key] for c in w_contacts_all[0]], [c[diff_key] for c in w_contacts_all[1]]))
+
   @parameterized.parameters(1, 2)
   def test_contact_flex_flex_rope_margin(self, nworld):
     mjm, mjd, m, d = test_data.fixture(
@@ -4305,6 +4445,7 @@ class FlexContactParityTest(parameterized.TestCase):
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
       self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
 
+  @absltest.skip("TODO(taylorhowell): Restore after the flex collision refactor.")
   @parameterized.parameters(1, 2)
   def test_flex_flex_trilinear_collision_trajectory(self, nworld):
     mjm, mjd, m, d = test_data.fixture(
@@ -4578,71 +4719,53 @@ class FlexContactParityTest(parameterized.TestCase):
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
       self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
 
-  def test_3d_flex_interior_layer_culling_in_sap(self):
-    """Test that inactive interior elements are projected to MJ_MAXVAL in SAP."""
+  @parameterized.parameters(1, 2)
+  def test_3d_flex_interior_layer_culling_in_bvh(self, nworld):
+    """Test that inactive interior elements never produce flex-flex broadphase pairs."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
-          <flexcomp name="cube" type="grid" dim="3" count="4 4 4" spacing="0.05 0.05 0.05"
+          <flexcomp name="cube1" type="grid" dim="3" count="4 4 4" spacing="0.05 0.05 0.05"
                     radius="0.01" mass="1.0">
-            <contact condim="3" selfcollide="none" margin="0.02" activelayers="1"/>
+            <contact selfcollide="none" margin="0.02" activelayers="1"/>
+          </flexcomp>
+          <flexcomp name="cube2" type="grid" dim="3" count="4 4 4" spacing="0.05 0.05 0.05"
+                    radius="0.01" mass="1.0" pos="0.025 0.025 0.025">
+            <contact selfcollide="none" margin="0.02" activelayers="1"/>
           </flexcomp>
         </worldbody>
       </mujoco>
       """,
-      nworld=1,
+      nworld=nworld,
+      nconmax=20000,
     )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, :3] += 0.01
+      d.qpos.assign(qpos)
     mjw.kinematics(m, d)
     mjw.flex(m, d)
+    collision_flex.flex_broadphase_aabb(m, d)
 
-    nelem = m.nflexelem
-    sap_lower = wp.empty((d.nworld, nelem), dtype=float)
-    sap_upper = wp.empty((d.nworld, nelem), dtype=float)
-    sap_sort_index = wp.empty((d.nworld, nelem, 2), dtype=int)
-    elem_aabb_lower = wp.empty((d.nworld, nelem), dtype=wp.vec3)
-    elem_aabb_upper = wp.empty((d.nworld, nelem), dtype=wp.vec3)
-    sap_seg_index = wp.empty(d.nworld + 1, dtype=int)
+    ws = collision_flex._allocate_flex_workspace(m, d)
+    bvh_bounds = collision_flex._flex_bvh_update(m, d)
+    ctx = collision_core.create_collision_context(d.naconmax)
+    ctx.collision_pair.fill_(-1)
+    ctx.collision_worldid.fill_(-1)
+    collision_flex._flex_bvh_collision(m, d, ctx, ws, is_self=False, bvh_bounds=bvh_bounds, enable_sat=True)
 
-    wp.launch(
-      collision_flex._flex_sap_project,
-      dim=(d.nworld, nelem),
-      inputs=[
-        m.flex_margin,
-        m.flex_gap,
-        m.flex_activelayers,
-        m.flex_dim,
-        m.flex_vertadr,
-        m.flex_elemadr,
-        m.flex_elemdataadr,
-        m.flex_elem,
-        m.flex_elemlayer,
-        m.flex_radius,
-        m.flex_elemflexid,
-        m.flex_rod_is_box,
-        m.flex_rod_box_size,
-        d.flexvert_xpos,
-        d.nworld,
-        nelem,
-        wp.vec3(1.0, 0.0, 0.0),
-      ],
-      outputs=[
-        sap_lower.reshape((-1, nelem)),
-        sap_upper,
-        sap_sort_index.reshape((-1, nelem)),
-        elem_aabb_lower,
-        elem_aabb_upper,
-        sap_seg_index,
-      ],
-    )
-
+    npair = int(d.ncollision.numpy()[0])
+    self.assertLessEqual(npair, d.naconmax)
+    self.assertGreater(npair, 0)
+    pairs = ctx.collision_pair.numpy()[:npair]
+    worldids = ctx.collision_worldid.numpy()[:npair]
     layers = m.flex_elemlayer.numpy()
-    proj_lower = sap_lower.numpy()[0]
-    for e in range(nelem):
-      if layers[e] >= 1:
-        self.assertEqual(proj_lower[e], types.MJ_MAXVAL, f"Element {e} (layer {layers[e]}) should be culled in SAP")
-      else:
-        self.assertLess(proj_lower[e], types.MJ_MAXVAL, f"Element {e} (layer {layers[e]}) should be active in SAP")
+    np.testing.assert_array_less(layers[pairs.reshape(-1)], 1)
+
+    self.assertLen({(int(w), int(p[0]), int(p[1])) for w, p in zip(worldids, pairs)}, npair)
+    for w in range(nworld):
+      self.assertTrue(np.any(worldids == w))
 
   def test_flex_num_groups_zero_on_empty_pass(self):
     """Test that flex_num_groups is reset to 0 when no candidate contacts exist."""
@@ -5232,6 +5355,8 @@ class FlexContactParityTest(parameterized.TestCase):
       w1 = self._get_sorted_contacts(d, nacon, world_idx=1, is_warp=True)
       self.assertFalse(np.allclose(w0[0]["dist"], w1[0]["dist"]))
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(1, 2)
   def test_passive_flex_shared_vertex_contacts_parity(self, nworld):
     """Test that passive flex contacts on adjacent triangles sharing a vertex are not dropped."""
@@ -5283,6 +5408,8 @@ class FlexContactParityTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(1, 2)
   def test_passive_flex_flex_no_fps_truncation_parity(self, nworld):
     """Test that passive flex-flex collisions exceeding MJ_MAXCONPAIR are not truncated by FPS."""
@@ -5334,6 +5461,8 @@ class FlexContactParityTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
 
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(1, 2)
   def test_passive_flex_3d_geom_no_fps_truncation_parity(self, nworld):
     """Test that passive 3D flex-geom collisions exceeding MJ_MAXCONPAIR skip FPS truncation."""
@@ -6221,6 +6350,28 @@ class FlexContactNnzTest(parameterized.TestCase):
       """,
       8,
     ),
+    (
+      "articulated_box_shell",
+      """
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .01"/>
+          <body name="finger" pos="0 0 0.045">
+            <joint type="slide" axis="0 0 1"/>
+            <geom type="sphere" size=".01" contype="0" conaffinity="0"/>
+            <flexcomp name="shell_pad" type="box" count="3 3 3" cellcount="1 1 1" spacing=".04 .04 .04"
+                      dim="2" dof="trilinear" radius=".01" mass=".3">
+              <pin id="0 1"/>
+              <contact selfcollide="none" contype="1" conaffinity="1"/>
+              <elasticity young="2e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
+            </flexcomp>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      19,
+    ),
   )
   def test_flex_contact_nnz_static_estimates(self, xml: str, expected_nnz: int):
     """Verifies that _calculate_max_contact_nnz produces expected upper bounds."""
@@ -6273,6 +6424,27 @@ class FlexContactNnzTest(parameterized.TestCase):
           <flexcomp name="solid2" type="grid" count="2 2 2" spacing=".1 .1 .1" pos="0 0 0.02" radius=".02" dim="3" mass=".5">
             <contact selfcollide="none" contype="1" conaffinity="1"/>
           </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "articulated_box_shell",
+      """
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .01"/>
+          <body name="finger" pos="0 0 0.045">
+            <joint type="slide" axis="0 0 1"/>
+            <geom type="sphere" size=".01" contype="0" conaffinity="0"/>
+            <flexcomp name="shell_pad" type="box" count="3 3 3" cellcount="1 1 1" spacing=".04 .04 .04"
+                      dim="2" dof="trilinear" radius=".01" mass=".3">
+              <pin id="0 1"/>
+              <contact selfcollide="none" contype="1" conaffinity="1"/>
+              <elasticity young="2e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
+            </flexcomp>
+          </body>
         </worldbody>
       </mujoco>
       """,

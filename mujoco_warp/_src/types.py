@@ -189,6 +189,7 @@ class OverflowType(enum.IntFlag):
     ITERATIONS: solver iteration limit reached
     LS_ITERATIONS: linesearch iteration limit reached
     TACTILE: tactile sensor collision pair overflow
+    BADQACC: bad number in qacc (NaN, Inf, or |qacc| > MJ_MAXVAL)
     ALL: all overflows
   """
 
@@ -205,6 +206,7 @@ class OverflowType(enum.IntFlag):
   ITERATIONS = 1 << 9
   LS_ITERATIONS = 1 << 10
   TACTILE = 1 << 11
+  BADQACC = 1 << 12
   ALL = (
     NEFC
     | NJMAX_NNZ
@@ -218,6 +220,7 @@ class OverflowType(enum.IntFlag):
     | ITERATIONS
     | LS_ITERATIONS
     | TACTILE
+    | BADQACC
   )
 
 
@@ -1235,6 +1238,9 @@ class Model:
     nactuator: number of actuators
     na: number of activation states
     nbody: number of bodies
+    nbvh: number of total bounding volumes in all bodies
+    nbvhstatic: number of static bounding volumes (aabb stored in Model)
+    nbvhdynamic: number of dynamic bounding volumes (aabb computed per step)
     noct: number of total octree cells in all meshes
     njnt: number of joints
     ntree: number of kinematic trees
@@ -1313,6 +1319,8 @@ class Model:
     body_gravcomp: antigravity force, units of body weight   (*, nbody)
     body_contype: OR over all geom contypes                  (nbody,)
     body_conaffinity: OR over all geom conaffinities         (nbody,)
+    bvh_child: left and right children in tree               (nbvh, 2)
+    bvh_nodeid: geom or elem id of node; -1: non-leaf        (nbvh,)
     oct_child: octree children                               (noct, 8)
     oct_aabb: octree axis-aligned bounding boxes             (noct, 2, 3)
     oct_coeff: octree interpolation coefficients             (noct, 8)
@@ -1361,7 +1369,6 @@ class Model:
     geom_matid: material id for rendering                    (*, ngeom,)
     geom_group: geom group inclusion/exclusion mask          (ngeom,)
     geom_priority: geom contact priority                     (ngeom,)
-    geom_solmix: mixing coef for solref/imp in geom pair     (*, ngeom,)
     geom_solref: constraint solver reference: contact        (*, ngeom, mjNREF)
     geom_solimp: constraint solver impedance: contact        (*, ngeom, mjNIMP)
     geom_size: geom-specific size parameters                 (*, ngeom, 3)
@@ -1415,7 +1422,6 @@ class Model:
     flex_conaffinity: flex contact affinity                  (nflex,)
     flex_condim: contact dimensionality (1, 3, 4, 6)         (nflex,)
     flex_priority: geom contact priority                     (nflex,)
-    flex_solmix: mixing coef for solref/imp in geom pair     (nflex,)
     flex_solref: constraint solver reference: contact        (nflex, mjNREF)
     flex_solimp: constraint solver impedance: contact        (nflex, mjNIMP)
     flex_friction: friction for (slide, spin, roll)          (nflex, 3)
@@ -1477,6 +1483,8 @@ class Model:
     flex_rigid: flex is rigid (all vertices on same body)    (nflex,)
     flexedge_rigid: edge is rigid (e.g. vertices welded to same body) (nflexedge,)
     flex_centered: flex vertices are centered at body origin (nflex,)
+    flex_bvhadr: address of bvh root; -1: no bvh             (nflex,)
+    flex_bvhnum: number of bounding volumes                  (nflex,)
     flexedge_J_rownnz: number of nonzeros in Jacobian row    (nflexedge,)
     flexedge_J_rowadr: row start address in colind array     (nflexedge,)
     flexedge_J_colind: column indices in sparse Jacobian     (nJfe,)
@@ -1538,6 +1546,8 @@ class Model:
     tendon_num: number of objects in tendon's path           (ntendon,)
     tendon_actuatorid: actuator adding damping/armature      (ntendon,)
     tendon_plasticadr: start addr in plastic state (-1: none) (ntendon,)
+    tendon_treenum: number of trees along tendon's path      (ntendon,)
+    tendon_treeid: first two tree ids along tendon's path    (ntendon, 2)
     ten_J_rownnz: number of non-zeros in each tendon row     (ntendon,)
     ten_J_rowadr: row start address for sparse ten_J         (ntendon,)
     ten_J_colind: column indices in sparse ten_J             (nJten,)
@@ -1629,7 +1639,7 @@ class Model:
     mapM2D: index mapping from M to D                        (nD,)
     mapD2M: index mapping from D to M                        (nC,)
 
-  warp only fields:
+    # warp only fields:
     nefmK: number of non-zeros in effective flex stiffness matrix
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
@@ -1685,6 +1695,8 @@ class Model:
     efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
+    efm_general_csr: whether efm_K CSR uses general articulated Jacobian assembly
+    efm_max_chain: maximum kinematic chain length in general efm_K CSR
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
@@ -1729,11 +1741,15 @@ class Model:
     tendon_geom_adr: geom tendon address
     tendon_limited_adr: addresses for limited tendons
     max_ten_J_rownnz: maximum number of non-zeros in a tendon row
+    max_efc_J_rownnz: upper bound on the number of non-zeros in a constraint Jacobian row
     tendon_geom_wrapadr: first geom wrap index per tendon (into wrap_geom_adr)
     wrap_jnt_adr: addresses for joint tendon wrap object
     wrap_site_adr: addresses for site tendon wrap object
     wrap_site_pair_adr: first address for site wrap pair
+    wrap_site_pair_lca: lowest common ancestor body of each site pair
     wrap_geom_adr: addresses for geom tendon wrap object
+    wrap_geom_lca: lowest common ancestor body of each geom wrap's
+                   (site0, geom), (geom, site1), (site0, site1) pairs
     wrap_pulley_scale: pulley scaling                        (nwrap,)
     actuator_trntype_body_adr: addresses for actuators
                                with body transmission
@@ -1785,6 +1801,8 @@ class Model:
     M_mulm_rowadr: sparse matmul row pointers
     M_mulm_entry: sparse matmul column (low 32 bits) and matrix address (high 32 bits)
     flex_elemflexid: maps each element index directly to its flexid         (nflexelem,)
+    flex_bvhflexid: maps each dynamic bvh node to its flexid                (nbvhdynamic,)
+    flex_bvh_tree: internal flex bvh node ids by tree depth
     flex_edgeflexid: maps each edge index directly to its flexid            (nflexedge,)
     flex_shellflexid: maps each shell index directly to its flexid          (nflexshelldata,)
     flex_vertflexid: maps each vertex index directly to its flexid          (nflexvert,)
@@ -1814,6 +1832,7 @@ class Model:
     flex_rodhinge_map: flex id and flex_bending address of each rod hinge   (nflexrodhinge, 2)
     nflexrodedge: number of 1D DER rod chain edges across all flexes
     efm_con_max_dof: maximum DOFs affected by a passive flex contact
+    efm_con_stride: rows per contact in passive flex metric buffers (1 or 3)
     flex_rod_is_chain: whether flex is an open 1D single-hinge DER chain    (nflex,)
     flex_rod_has_twist: whether flex is a 1D DER rod with twist or box      (nflex,)
     flex_rod_is_box: whether flex is a 1D DER rod with box cross-section    (nflex,)
@@ -1836,6 +1855,9 @@ class Model:
   nactuator: int
   na: int
   nbody: int
+  nbvh: int
+  nbvhstatic: int
+  nbvhdynamic: int
   noct: int
   njnt: int
   ntree: int
@@ -1915,6 +1937,8 @@ class Model:
   body_gravcomp: array("*", "nbody", float)
   body_contype: array("nbody", int)
   body_conaffinity: array("nbody", int)
+  bvh_child: array("nbvh", wp.vec2i)
+  bvh_nodeid: array("nbvh", int)
   oct_child: array("noct", vec8i)
   oct_aabb: array("noct", 2, wp.vec3)
   oct_coeff: array("noct", vec8)
@@ -1963,7 +1987,6 @@ class Model:
   geom_matid: array("*", "ngeom", int)
   geom_group: array("ngeom", int)
   geom_priority: array("ngeom", int)
-  geom_solmix: array("*", "ngeom", float)
   geom_solref: array("*", "ngeom", wp.vec2)
   geom_solimp: array("*", "ngeom", vec5)
   geom_size: array("*", "ngeom", wp.vec3)
@@ -2017,7 +2040,6 @@ class Model:
   flex_conaffinity: array("nflex", int)
   flex_condim: array("nflex", int)
   flex_priority: array("nflex", int)
-  flex_solmix: array("nflex", float)
   flex_solref: array("nflex", wp.vec2)
   flex_solimp: array("nflex", vec5)
   flex_friction: array("nflex", wp.vec3)
@@ -2079,6 +2101,8 @@ class Model:
   flex_rigid: array("nflex", bool)
   flexedge_rigid: array("nflexedge", bool)
   flex_centered: array("nflex", bool)
+  flex_bvhadr: array("nflex", int)
+  flex_bvhnum: array("nflex", int)
   flexedge_J_rownnz: array("nflexedge", int)
   flexedge_J_rowadr: array("nflexedge", int)
   flexedge_J_colind: array("nJfe", int)
@@ -2140,6 +2164,8 @@ class Model:
   tendon_num: array("ntendon", int)
   tendon_actuatorid: array("ntendon", int)
   tendon_plasticadr: array("ntendon", int)
+  tendon_treenum: array("ntendon", int)
+  tendon_treeid: array("ntendon", wp.vec2i)
   ten_J_rownnz: array("ntendon", int)
   ten_J_rowadr: array("ntendon", int)
   ten_J_colind: array("nJten", int)
@@ -2284,6 +2310,8 @@ class Model:
   efm_chol_active: bool
   efm_all_covered_or_twist: bool
   efm_prec_exact: bool
+  efm_general_csr: bool
+  efm_max_chain: int
   flex_interp_assemblable: bool
   has_unsupported_flex_interp: bool
   has_ellipsoid_geom: bool
@@ -2324,11 +2352,14 @@ class Model:
   tendon_geom_adr: array("ntendon_geom", int)
   tendon_limited_adr: array("ntendon_limited", int)
   max_ten_J_rownnz: int
+  max_efc_J_rownnz: int
   tendon_geom_wrapadr: array("ntendon", int)
   wrap_jnt_adr: array("nwrap_jnt", int)
   wrap_site_adr: array("nwrap_site", int)
   wrap_site_pair_adr: array("nwrap_site_pair", int)
+  wrap_site_pair_lca: array("nwrap_site_pair", int)
   wrap_geom_adr: array("nwrap_geom", int)
+  wrap_geom_lca: array("nwrap_geom", wp.vec3i)
   wrap_pulley_scale: array("nwrap", float)
   actuator_trntype_body_adr: array("nacttrnbody", int)
   sensor_pos_adr: array("nsensor_pos", int)
@@ -2376,6 +2407,8 @@ class Model:
   M_mulm_rowadr: array("nv_plus_1", int)  # start address for each row [nv+1]
   M_mulm_entry: array("nM_mulm", wp.uint64)
   flex_elemflexid: array("nflexelem", int)
+  flex_bvhflexid: array("nbvhdynamic", int)
+  flex_bvh_tree: tuple[array("nbvhdynamic", int), ...]
   flex_edgeflexid: array("nflexedge", int)
   flex_shellflexid: array("nflexshelldata", int)
   flex_vertflexid: array("nflexvert", int)
@@ -2402,6 +2435,7 @@ class Model:
   flex_rodhinge_map: array("nflexrodhinge", wp.vec2i)
   nflexrodedge: int
   efm_con_max_dof: int
+  efm_con_stride: int
   flex_rod_is_chain: array("nflex", bool)
   flex_rod_has_twist: array("nflex", bool)
   flex_rod_is_box: array("nflex", bool)
@@ -2974,7 +3008,11 @@ class OptixScene:
     planes: enabled plane geom ids, which cast_ray intersects without the IAS
     grid: worlds per axis of the cubic world grid
     write_instances: kernel writing `instances` from the current geom poses
+    flexes: (flex id, surface points, vertex and side of each point) of each 2D and 3D flex
+    flex_accels: acceleration structure over each flex's surface points in all worlds
+    flexvert_norm: vertex normals the 2D flex surfaces are offset along (nworld, nflexvert)
     pipeline: render pipeline (warp_optix.Pipeline), compiled with the render context
+    ray_pipeline: ray pipeline (warp_optix.Pipeline) for rays(), compiled on first use
   """
 
   mesh_traversable: wp.array
@@ -2986,7 +3024,11 @@ class OptixScene:
   planes: tuple
   grid: int
   write_instances: wp.Kernel
+  flexes: tuple = ()
+  flex_accels: tuple = ()
+  flexvert_norm: Optional[wp.array2d] = None
   pipeline: object = None
+  ray_pipeline: object = None
 
 
 @dataclasses.dataclass

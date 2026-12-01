@@ -1145,6 +1145,16 @@ def com_pos(m: Model, d: Data):
   )
 
 
+@wp.func
+def _normalize3(vec: wp.vec3) -> wp.vec3:
+  length = wp.length(vec)
+  if length < MJ_MINVAL:
+    vec = wp.vec3(1.0, 0.0, 0.0)
+  else:
+    vec /= length
+  return vec
+
+
 @wp.kernel
 def _cam_local_to_global(
   # Model:
@@ -1193,10 +1203,10 @@ def _cam_local_to_global(
     if cam_mode[camid] == CamLightType.TARGETBODYCOM:
       pos = subtree_com_in[worldid, cam_targetbodyid[camid]]
     # zaxis = -desired camera direction, in global frame
-    mat_3 = wp.normalize(cam_xpos_out[worldid, camid] - pos)
+    mat_3 = _normalize3(cam_xpos_out[worldid, camid] - pos)
     # xaxis: orthogonal to zaxis and to (0,0,1)
-    mat_1 = wp.normalize(wp.cross(wp.vec3(0.0, 0.0, 1.0), mat_3))
-    mat_2 = wp.normalize(wp.cross(mat_3, mat_1))
+    mat_1 = _normalize3(wp.cross(wp.vec3(0.0, 0.0, 1.0), mat_3))
+    mat_2 = _normalize3(wp.cross(mat_3, mat_1))
     # fmt: off
     cam_xmat_out[worldid, camid] = wp.mat33(
       mat_1[0], mat_2[0], mat_3[0],
@@ -1268,7 +1278,7 @@ def _light_local_to_global(
     light_xpos_out[worldid, lightid] = xpos + math.rot_vec_quat(light_pos[light_pos_id, lightid], xquat)
     light_xdir_out[worldid, lightid] = math.rot_vec_quat(light_dir[light_dir_id, lightid], xquat)
 
-  light_xdir_out[worldid, lightid] = wp.normalize(light_xdir_out[worldid, lightid])
+  light_xdir_out[worldid, lightid] = _normalize3(light_xdir_out[worldid, lightid])
 
 
 @event_scope
@@ -2251,7 +2261,6 @@ def _cfrc_ext_contact(deterministic: bool = False):
     contact_worldid_in: wp.array[int],
     contact_adhesion_in: wp.array[float],
     efc_force_in: wp.array2d[float],
-    njmax_in: int,
     nacon_in: wp.array[int],
     # Data out:
     cfrc_ext_out: wp.array2d[wp.spatial_vector],
@@ -2279,7 +2288,6 @@ def _cfrc_ext_contact(deterministic: bool = False):
       contact_efc_address_in,
       contact_adhesion_in,
       efc_force_in,
-      njmax_in,
       nacon_in,
       worldid,
       contactid,
@@ -2680,7 +2688,6 @@ def rne_postconstraint(m: Model, d: Data):
       d.contact.worldid,
       d.contact.adhesion,
       d.efc.force,
-      d.njmax,
       d.nacon,
     ],
     outputs=[d.cfrc_ext],
@@ -3778,6 +3785,8 @@ def _transmission_body_moment(nmaxpyramid: int, deterministic: bool = False):
       return
 
     contact_exclude = int(contact_dist_in[conid] >= contact_includemargin_in[conid])
+    if contact_exclude == 0 and contact_efc_address_in[conid, 0] < 0:
+      return
 
     if dofid == 0:
       wp.atomic_add(actuator_trntype_body_ncon_out[worldid], trnbodyid, 1)
@@ -4979,6 +4988,7 @@ def _accumulate_jac_chain(
   offset: wp.vec3,
   vec: wp.vec3,
   bodyid: int,
+  stop_bodyid: int,
   rowadr: int,
   rownnz: int,
   scale: float,
@@ -4986,10 +4996,10 @@ def _accumulate_jac_chain(
   # Data out:
   ten_J_out: wp.array2d[float],
 ):
-  """Walk body chain from bodyid to root, accumulate Jacobian contributions."""
+  """Walk body chain from bodyid up to stop_bodyid (exclusive), accumulate Jacobian entries."""
   ptr = rownnz - 1
   bid = bodyid
-  while bid > 0:
+  while bid > 0 and bid != stop_bodyid:
     bdofadr = body_dofadr[bid]
     bdofnum = body_dofnum[bid]
     # iterate DOFs in this body in descending order
@@ -5033,6 +5043,7 @@ def _spatial_site_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     wrap_objid: wp.array[int],
     tendon_site_pair_adr: wp.array[int],
     wrap_site_pair_adr: wp.array[int],
+    wrap_site_pair_lca: wp.array[int],
     wrap_pulley_scale: wp.array[float],
     # Data in:
     site_xpos_in: wp.array2d[wp.vec3],
@@ -5068,38 +5079,43 @@ def _spatial_site_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     if body0 != body1:
       rownnz = ten_J_rownnz[tenid]
       rowadr = ten_J_rowadr[tenid]
-      offset0 = pnt0 - subtree_com_in[worldid, body_rootid[body0]]
-      offset1 = pnt1 - subtree_com_in[worldid, body_rootid[body1]]
-      _accumulate_jac_chain(
-        body_parentid,
-        body_dofnum,
-        body_dofadr,
-        ten_J_colind,
-        cdof_in,
-        offset0,
-        vec,
-        body0,
-        rowadr,
-        rownnz,
-        -pulley_scale,
-        worldid,
-        ten_J_out,
-      )
-      _accumulate_jac_chain(
-        body_parentid,
-        body_dofnum,
-        body_dofadr,
-        ten_J_colind,
-        cdof_in,
-        offset1,
-        vec,
-        body1,
-        rowadr,
-        rownnz,
-        pulley_scale,
-        worldid,
-        ten_J_out,
-      )
+      ancestor = wrap_site_pair_lca[elementid]
+      if body0 != ancestor:
+        offset0 = pnt0 - subtree_com_in[worldid, body_rootid[body0]]
+        _accumulate_jac_chain(
+          body_parentid,
+          body_dofnum,
+          body_dofadr,
+          ten_J_colind,
+          cdof_in,
+          offset0,
+          vec,
+          body0,
+          ancestor,
+          rowadr,
+          rownnz,
+          -pulley_scale,
+          worldid,
+          ten_J_out,
+        )
+      if body1 != ancestor:
+        offset1 = pnt1 - subtree_com_in[worldid, body_rootid[body1]]
+        _accumulate_jac_chain(
+          body_parentid,
+          body_dofnum,
+          body_dofadr,
+          ten_J_colind,
+          cdof_in,
+          offset1,
+          vec,
+          body1,
+          ancestor,
+          rowadr,
+          rownnz,
+          pulley_scale,
+          worldid,
+          ten_J_out,
+        )
 
   return kernel
 
@@ -5129,6 +5145,7 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     wrap_prm: wp.array[float],
     tendon_geom_adr: wp.array[int],
     wrap_geom_adr: wp.array[int],
+    wrap_geom_lca: wp.array[wp.vec3i],
     wrap_pulley_scale: wp.array[float],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -5168,6 +5185,7 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     bodyid_site0 = site_bodyid[wrap_objid_site0]
     bodyid_geom = geom_bodyid[wrap_objid_geom]
     bodyid_site1 = site_bodyid[wrap_objid_site1]
+    lca = wrap_geom_lca[elementid]
 
     # find wrap object sidesite (if it exists)
     sideid = int(wp.round(wrap_prm[wrap_adr]))
@@ -5211,73 +5229,83 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
 
       # site-geom segment
       if dif_body_sitegeom:
-        offset_site0 = site_pnt0 - subtree_com_in[worldid, body_rootid[bodyid_site0]]
-        offset_geom0 = geom_pnt0 - subtree_com_in[worldid, body_rootid[bodyid_geom]]
-        _accumulate_jac_chain(
-          body_parentid,
-          body_dofnum,
-          body_dofadr,
-          ten_J_colind,
-          cdof_in,
-          offset_site0,
-          vec_sitegeom,
-          bodyid_site0,
-          rowadr,
-          rownnz,
-          -pulley_scale,
-          worldid,
-          ten_J_out,
-        )
-        _accumulate_jac_chain(
-          body_parentid,
-          body_dofnum,
-          body_dofadr,
-          ten_J_colind,
-          cdof_in,
-          offset_geom0,
-          vec_sitegeom,
-          bodyid_geom,
-          rowadr,
-          rownnz,
-          pulley_scale,
-          worldid,
-          ten_J_out,
-        )
+        ancestor_sitegeom = lca[0]
+        if bodyid_site0 != ancestor_sitegeom:
+          offset_site0 = site_pnt0 - subtree_com_in[worldid, body_rootid[bodyid_site0]]
+          _accumulate_jac_chain(
+            body_parentid,
+            body_dofnum,
+            body_dofadr,
+            ten_J_colind,
+            cdof_in,
+            offset_site0,
+            vec_sitegeom,
+            bodyid_site0,
+            ancestor_sitegeom,
+            rowadr,
+            rownnz,
+            -pulley_scale,
+            worldid,
+            ten_J_out,
+          )
+        if bodyid_geom != ancestor_sitegeom:
+          offset_geom0 = geom_pnt0 - subtree_com_in[worldid, body_rootid[bodyid_geom]]
+          _accumulate_jac_chain(
+            body_parentid,
+            body_dofnum,
+            body_dofadr,
+            ten_J_colind,
+            cdof_in,
+            offset_geom0,
+            vec_sitegeom,
+            bodyid_geom,
+            ancestor_sitegeom,
+            rowadr,
+            rownnz,
+            pulley_scale,
+            worldid,
+            ten_J_out,
+          )
 
       # geom-site segment
       if dif_body_geomsite:
-        offset_geom1 = geom_pnt1 - subtree_com_in[worldid, body_rootid[bodyid_geom]]
-        offset_site1 = site_pnt1 - subtree_com_in[worldid, body_rootid[bodyid_site1]]
-        _accumulate_jac_chain(
-          body_parentid,
-          body_dofnum,
-          body_dofadr,
-          ten_J_colind,
-          cdof_in,
-          offset_geom1,
-          vec_geomsite,
-          bodyid_geom,
-          rowadr,
-          rownnz,
-          -pulley_scale,
-          worldid,
-          ten_J_out,
-        )
-        _accumulate_jac_chain(
-          body_parentid,
-          body_dofnum,
-          body_dofadr,
-          ten_J_colind,
-          cdof_in,
-          offset_site1,
-          vec_geomsite,
-          bodyid_site1,
-          rowadr,
-          rownnz,
-          pulley_scale,
-          worldid,
-          ten_J_out,
-        )
+        ancestor_geomsite = lca[1]
+        if bodyid_geom != ancestor_geomsite:
+          offset_geom1 = geom_pnt1 - subtree_com_in[worldid, body_rootid[bodyid_geom]]
+          _accumulate_jac_chain(
+            body_parentid,
+            body_dofnum,
+            body_dofadr,
+            ten_J_colind,
+            cdof_in,
+            offset_geom1,
+            vec_geomsite,
+            bodyid_geom,
+            ancestor_geomsite,
+            rowadr,
+            rownnz,
+            -pulley_scale,
+            worldid,
+            ten_J_out,
+          )
+        if bodyid_site1 != ancestor_geomsite:
+          offset_site1 = site_pnt1 - subtree_com_in[worldid, body_rootid[bodyid_site1]]
+          _accumulate_jac_chain(
+            body_parentid,
+            body_dofnum,
+            body_dofadr,
+            ten_J_colind,
+            cdof_in,
+            offset_site1,
+            vec_geomsite,
+            bodyid_site1,
+            ancestor_geomsite,
+            rowadr,
+            rownnz,
+            pulley_scale,
+            worldid,
+            ten_J_out,
+          )
     else:
       dif_sitesite = site_pnt1 - site_pnt0
       vec_sitesite, length_sitesite = math.normalize_with_norm(dif_sitesite)
@@ -5291,38 +5319,43 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
         vec_sitesite = wp.vec3(1.0, 0.0, 0.0)
 
       if bodyid_site0 != bodyid_site1:
-        offset_site0 = site_pnt0 - subtree_com_in[worldid, body_rootid[bodyid_site0]]
-        offset_site1 = site_pnt1 - subtree_com_in[worldid, body_rootid[bodyid_site1]]
-        _accumulate_jac_chain(
-          body_parentid,
-          body_dofnum,
-          body_dofadr,
-          ten_J_colind,
-          cdof_in,
-          offset_site0,
-          vec_sitesite,
-          bodyid_site0,
-          rowadr,
-          rownnz,
-          -pulley_scale,
-          worldid,
-          ten_J_out,
-        )
-        _accumulate_jac_chain(
-          body_parentid,
-          body_dofnum,
-          body_dofadr,
-          ten_J_colind,
-          cdof_in,
-          offset_site1,
-          vec_sitesite,
-          bodyid_site1,
-          rowadr,
-          rownnz,
-          pulley_scale,
-          worldid,
-          ten_J_out,
-        )
+        ancestor_sitesite = lca[2]
+        if bodyid_site0 != ancestor_sitesite:
+          offset_site0 = site_pnt0 - subtree_com_in[worldid, body_rootid[bodyid_site0]]
+          _accumulate_jac_chain(
+            body_parentid,
+            body_dofnum,
+            body_dofadr,
+            ten_J_colind,
+            cdof_in,
+            offset_site0,
+            vec_sitesite,
+            bodyid_site0,
+            ancestor_sitesite,
+            rowadr,
+            rownnz,
+            -pulley_scale,
+            worldid,
+            ten_J_out,
+          )
+        if bodyid_site1 != ancestor_sitesite:
+          offset_site1 = site_pnt1 - subtree_com_in[worldid, body_rootid[bodyid_site1]]
+          _accumulate_jac_chain(
+            body_parentid,
+            body_dofnum,
+            body_dofadr,
+            ten_J_colind,
+            cdof_in,
+            offset_site1,
+            vec_sitesite,
+            bodyid_site1,
+            ancestor_sitesite,
+            rowadr,
+            rownnz,
+            pulley_scale,
+            worldid,
+            ten_J_out,
+          )
 
   return kernel
 
@@ -5550,6 +5583,7 @@ def tendon(m: Model, d: Data):
       m.wrap_objid,
       m.tendon_site_pair_adr,
       m.wrap_site_pair_adr,
+      m.wrap_site_pair_lca,
       m.wrap_pulley_scale,
       d.site_xpos,
       d.subtree_com,
@@ -5578,6 +5612,7 @@ def tendon(m: Model, d: Data):
       m.wrap_prm,
       m.tendon_geom_adr,
       m.wrap_geom_adr,
+      m.wrap_geom_lca,
       m.wrap_pulley_scale,
       d.geom_xpos,
       d.geom_xquat,
