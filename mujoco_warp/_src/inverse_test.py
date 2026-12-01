@@ -389,6 +389,8 @@ class InverseTest(parameterized.TestCase):
     mujoco.mj_inverse(mjm, mjd)
     self.assertGreater(mjd.sensordata[0], 0.0)
 
+    d.sensordata.fill_(wp.inf)
+
     for _ in range(2):
       mjw.inverse(m, d)
       _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")

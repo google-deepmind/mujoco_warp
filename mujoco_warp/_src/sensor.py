@@ -1092,6 +1092,14 @@ def sensor_pos(m: Model, d: Data):
     outputs=[d.sensordata],
   )
 
+  # limit position sensors only write when a limit constraint is active, clear them first
+  wp.launch(
+    _zero_sensor,
+    dim=(d.nworld, m.sensor_limitpos_adr.size),
+    inputs=[m.sensor_adr, m.sensor_limitpos_adr],
+    outputs=[d.sensordata],
+  )
+
   # jointlimitpos and tendonlimitpos
   wp.launch(
     _limit_pos,
@@ -1643,6 +1651,14 @@ def sensor_vel(m: Model, d: Data):
       d.subtree_linvel,
       d.subtree_angmom,
     ],
+    outputs=[d.sensordata],
+  )
+
+  # limit velocity sensors only write when a limit constraint is active, clear them first
+  wp.launch(
+    _zero_sensor,
+    dim=(d.nworld, m.sensor_limitvel_adr.size),
+    inputs=[m.sensor_adr, m.sensor_limitvel_adr],
     outputs=[d.sensordata],
   )
 
@@ -3010,8 +3026,8 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
-  # touch and tendon actuator force sensors accumulate into sensordata, clear them first
-  for sensorid in (m.sensor_touch_adr, m.sensor_tendonactfrc_adr):
+  # clear sensors that accumulate or only write when active
+  for sensorid in (m.sensor_touch_adr, m.sensor_tendonactfrc_adr, m.sensor_limitfrc_adr):
     wp.launch(_zero_sensor, dim=(d.nworld, sensorid.size), inputs=[m.sensor_adr, sensorid], outputs=[d.sensordata])
 
   wp.launch(
