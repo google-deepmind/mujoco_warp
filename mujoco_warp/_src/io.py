@@ -4070,7 +4070,7 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
     opt.cone = pyramidal
     opt.disableflags = contact | spring
 
-  Dictionary values for array-backed options can be numeric scalars or sequences.
+  Array-backed Warp fields accept shared values or batches with matching item shapes.
   """
   enum_fields = {
     "opt.broadphase": types.BroadphaseType,
@@ -4170,12 +4170,43 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
         val = val.upper() == "TRUE"
       elif typ is wp.array:
         arr = getattr(obj, attr)
-        if isinstance(val, str):
-          floats = [float(p) for p in val.strip("[]").split()]
-          val = [arr.dtype(*floats)]
-        elif np.isscalar(val):
-          val = [val]
-        val = wp.array(val, dtype=arr.dtype, device=arr.device)
+        if val is None or (isinstance(val, wp.array) and val.device is None):
+          raise ValueError(f"Override for {key} requires an array value")
+        requires_grad = arr.requires_grad or (isinstance(val, wp.array) and val.requires_grad)
+        if isinstance(val, wp.array) and val.dtype == arr.dtype:
+          if val.device != arr.device or val.requires_grad != requires_grad:
+            val = wp.clone(val, device=arr.device, requires_grad=requires_grad)
+        else:
+          try:
+            if isinstance(val, wp.array):
+              # Convert values instead of reinterpreting the source array's bytes.
+              val = val.numpy()
+            elif isinstance(val, str):
+              parts = val.strip().strip("[]").split()
+              if not parts:
+                raise ValueError("empty override")
+              val = [arr.dtype(*(float(p) for p in parts))]
+            elif np.isscalar(val):
+              val = [val]
+            if component_shape := getattr(arr.dtype, "_shape_", ()):
+              val = np.asarray(val)
+              if val.shape[-len(component_shape) :] != component_shape:
+                raise ValueError(f"expected trailing component shape {component_shape}, got {val.shape}")
+            val = wp.array(val, dtype=arr.dtype, device=arr.device, requires_grad=requires_grad)
+          except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid override for {key}: {exc}") from exc
+
+        spec = type(obj).__annotations__.get(attr)
+        if getattr(spec, "shape", ())[:1] in (("*",), ("nworld",)):
+          # A value without a leading batch dimension is shared across worlds.
+          if val.shape == arr.shape[1:]:
+            val = val.contiguous().reshape((1, *val.shape))
+          if val.ndim != arr.ndim or val.shape[0] == 0 or val.shape[1:] != arr.shape[1:]:
+            raise ValueError(
+              f"Invalid shape for {key}: expected a nonempty batch with item shape {arr.shape[1:]}, got {val.shape}"
+            )
+        elif val.shape != arr.shape:
+          raise ValueError(f"Invalid shape for {key}: expected {arr.shape}, got {val.shape}")
       elif typ is np.ndarray and isinstance(val, str):
         arr = getattr(obj, attr)
         val = np.array([float(p) for p in val.strip("[]").split()], dtype=arr.dtype)
