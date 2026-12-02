@@ -1968,7 +1968,7 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     # edge-edge: crossed bars
     (
       '<body euler="0 0 3"><geom type="box" euler="45 0 0" size="0.2 0.02 0.02"/></body>',
-      '<body pos="0 0 0.0572" euler="0 0 93"><freejoint/><geom type="box" euler="45 0 0" size="0.2 0.02 0.02"/></body>',
+      '<body pos="0.06 0.02 0.0572" euler="0 0 93"><freejoint/><geom type="box" euler="45 0 0" size="0.2 0.02 0.02"/></body>',
       -20.0,
     ),
     # smooth geom: a cylinder's face on a box
