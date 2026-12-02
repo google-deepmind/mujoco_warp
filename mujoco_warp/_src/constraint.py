@@ -5445,16 +5445,20 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
     efc_frictionloss_out: wp.array2d[float],
   ):
     worldid, tid = wp.tid()
-    efcid_start = ne_in[worldid] + nf_in[worldid] + nl_in[worldid] + tid
-    efcid_end = wp.min(nefc_in[worldid], njmax_in)
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
     impratio_invsqrt = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
     body_invweight0_id = worldid % body_invweight0.shape[0]
 
-    # island order (island_rowadr_in): an island's contact rows end its rows
+    # island order (island_rowadr_in): an island's contact rows end its rows; the world's counts
+    # are still being added to beside this kernel
+    efcid_start = int(0)
+    efcid_end = int(0)
     nseg = int(1)
     if island_rowadr_in:
       nseg = nisland_in[worldid]
+    else:
+      efcid_start = ne_in[worldid] + nf_in[worldid] + nl_in[worldid] + tid
+      efcid_end = wp.min(nefc_in[worldid], njmax_in)
     for seg in range(nseg):
       if island_rowadr_in:
         efcid_start = island_rowadr_in[worldid, seg * ROW_CLASSES + ROW_CONTACT] + tid
@@ -7490,6 +7494,7 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
     wp.wait_stream(contact_stream)
 
 
+@event_scope
 def make_constraint(m: types.Model, d: types.Data):
   """Creates constraint jacobians and other supporting data."""
   efc_nnz = wp.empty((d.nworld,), dtype=int)
