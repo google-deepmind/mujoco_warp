@@ -18,6 +18,7 @@ from typing import Optional, Tuple
 
 import warp as wp
 
+from mujoco_warp._src import constraint
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
@@ -2353,7 +2354,7 @@ def _cfrc_ext_tendon_constraint(deterministic: bool = False):
       if obj2 >= 0:
         dif = ten_length_in[worldid, obj2] - tendon_length0[worldid % tendon_length0.shape[0], obj2]
         eq_data_ = eq_data[worldid % eq_data.shape[0], eqid]
-        deriv = eq_data_[1] + 2.0 * eq_data_[2] * dif + 3.0 * eq_data_[3] * dif * dif + 4.0 * eq_data_[4] * dif * dif * dif
+        _, deriv = constraint.equality_polynomial(eq_data_, dif)
         wp.atomic_sub(ten_frc_out[worldid], obj2, deriv * efc_force)
       return
 
