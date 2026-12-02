@@ -17,6 +17,7 @@ from typing import Optional
 
 import warp as wp
 
+from mujoco_warp._src import island
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.types import ContactType
@@ -218,6 +219,67 @@ def _update_sleep_dofs(has_woke: bool = False, deterministic: bool = False):
   return kernel
 
 
+@cache_kernel
+def _update_awake_treepairs(has_woke: bool = False, if_uninitialized: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    nxn_treepair_body: wp.array[wp.vec2i],
+    nxn_treepair_adr: wp.array[int],
+    # Data in:
+    body_awake_in: wp.array2d[int],
+    # In:
+    woke_in: wp.array[int],
+    # Data out:
+    nxn_awake_tp_count_out: wp.array[int],
+    nxn_awake_tp_id_out: wp.array2d[int],
+    nxn_awake_tp_prefix_out: wp.array2d[int],
+  ):
+    worldid = wp.tid()
+    if wp.static(has_woke):
+      if woke_in[0] == 0:
+        return
+    if wp.static(if_uninitialized):
+      if nxn_awake_tp_count_out[worldid] >= 0:
+        return
+    ntreepair = nxn_treepair_body.shape[0]
+    count = int(0)
+    total = int(0)
+    nxn_awake_tp_prefix_out[worldid, 0] = 0
+    for tp in range(ntreepair):
+      bodies = nxn_treepair_body[tp]
+      if body_awake_in[worldid, bodies[0]] == SleepState.AWAKE or body_awake_in[worldid, bodies[1]] == SleepState.AWAKE:
+        nxn_awake_tp_id_out[worldid, count] = tp
+        total += nxn_treepair_adr[tp + 1] - nxn_treepair_adr[tp]
+        count += 1
+        nxn_awake_tp_prefix_out[worldid, count] = total
+    nxn_awake_tp_count_out[worldid] = count
+
+  return kernel
+
+
+@event_scope
+def update_awake_treepairs(
+  m: types.Model,
+  d: types.Data,
+  woke: Optional[wp.array] = None,
+  if_uninitialized: bool = False,
+):
+  """Compacts awake NxN tree-pair slices into per-world prefix sums."""
+  if d.nxn_awake_tp_id.shape[1] == 0 or m.nxn_treepair_body.shape[0] == 0:
+    return
+  if m.nxn_treepair_body.shape[0] > d.nxn_awake_tp_id.shape[1]:
+    return
+  has_woke = woke is not None
+  woke_arr = woke if woke is not None else d.nacon
+  wp.launch(
+    _update_awake_treepairs(has_woke, if_uninitialized),
+    dim=d.nworld,
+    inputs=[m.nxn_treepair_body, m.nxn_treepair_adr, d.body_awake, woke_arr],
+    outputs=[d.nxn_awake_tp_count, d.nxn_awake_tp_id, d.nxn_awake_tp_prefix],
+  )
+
+
 @event_scope
 def update_sleep(
   m: types.Model,
@@ -274,6 +336,10 @@ def update_sleep(
     ],
     outputs=[d.nv_awake, d.dof_awake_ind],
   )
+
+  if m.nv > 0:
+    island.update_active_dofs(m, d, woke=woke)
+  update_awake_treepairs(m, d, woke=woke)
 
 
 @wp.func

@@ -2553,6 +2553,90 @@ class ActiveDofTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
+  @parameterized.parameters(1, 2)
+  def test_static_base_smooth_sleep_skip(self, nworld):
+    """Static-base sleeping chains are skipped by branch and subtree smooth kernels."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body name="base0" pos="0 0 0">
+            <geom size="0.05"/>
+            <body name="link0" pos="0 0 0.2">
+              <joint name="j0" type="hinge" axis="0 1 0"/>
+              <geom pos="0.1 0 0" size="0.05" mass="1"/>
+            </body>
+          </body>
+          <body name="base1" pos="1 0 0">
+            <geom size="0.05"/>
+            <body name="link1" pos="0 0 0.2">
+              <joint name="j1" type="hinge" axis="0 1 0"/>
+              <geom pos="0.1 0 0" size="0.05" mass="1"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    # Static bases map to their unique child tree in body_subtree_treeid.
+    base0 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "base0")
+    base1 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "base1")
+    link1 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "link1")
+    subtree_treeid = m.body_subtree_treeid.numpy()
+    self.assertEqual(subtree_treeid[base0], 0)
+    self.assertEqual(subtree_treeid[base1], 1)
+
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.tree_asleep[1] = 1
+    d = mjwarp.put_data(mjm, mjd, nworld=nworld)
+
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    qpos[0, 0] = 0.3
+    qvel[0, 0] = 1.5
+    if nworld == 2:
+      qpos[1, 0] = -0.6
+      qvel[1, 0] = -2.0
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    # Sentinel values on sleeping static base and dynamic link should remain untouched.
+    crb_init = d.crb.numpy().copy()
+    cvel_init = d.cvel.numpy().copy()
+    crb_sentinel = crb_init.copy()
+    crb_sentinel[:, base1, 0] = 123.0
+    crb_sentinel[:, link1, 0] = 456.0
+    cvel_sentinel = cvel_init.copy()
+    cvel_sentinel[:, link1, 0] = 789.0
+    d.crb.assign(crb_sentinel)
+    d.cvel.assign(cvel_sentinel)
+
+    mjwarp.kinematics(m, d)
+    mjwarp.com_pos(m, d)
+    mjwarp.crb(m, d)
+    mjwarp.com_vel(m, d)
+    mjwarp.rne(m, d)
+
+    np.testing.assert_array_equal(d.crb.numpy()[:, base1, 0], 123.0)
+    np.testing.assert_array_equal(d.crb.numpy()[:, link1, 0], 456.0)
+    np.testing.assert_array_equal(d.cvel.numpy()[:, link1, 0], 789.0)
+
+    # Awake branch matches MuJoCo CPU.
+    qfrc_bias = d.qfrc_bias.numpy()
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[0] = qpos[w, 0]
+      mjd_ref.qvel[0] = qvel[w, 0]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qfrc_bias[w, 0], mjd_ref.qfrc_bias[0], rtol=1e-4, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_bias[0, 0], qfrc_bias[1, 0]))
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -17,6 +17,7 @@ from typing import Tuple
 
 import warp as wp
 
+from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
@@ -4446,7 +4447,7 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
 
 
 @cache_kernel
-def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int):
+def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int, compact: bool = False):
   # one tile spans the DOFs (dense Jacobians have at most 60); without DOFs it still writes Jqvel
   TILE_SIZE = max(nv_pad, 1)
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -4467,6 +4468,7 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
     cdof_in: wp.array2d[wp.spatial_vector],
     contact_efc_address_in: wp.array2d[int],
     efc_id_in: wp.array2d[int],
+    cdof_dof_in: wp.array2d[int],
     njmax_in: int,
     # In:
     condim_in: wp.array[int],
@@ -4480,8 +4482,13 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
   ):
     worldid = wp.tid()
 
-    cdof_tile = wp.tile_load(cdof_in[worldid], shape=TILE_SIZE, bounds_check=True)
-    qvel_tile = wp.tile_load(qvel_in[worldid], shape=TILE_SIZE, bounds_check=True)
+    if wp.static(compact):
+      cdof_dof_tile = wp.tile_load(cdof_dof_in[worldid], shape=(TILE_SIZE,), storage="shared", bounds_check=True)
+      cdof_tile = wp.tile_load_indexed(cdof_in[worldid], cdof_dof_tile, shape=(TILE_SIZE,))
+      qvel_tile = wp.tile_load_indexed(qvel_in[worldid], cdof_dof_tile, shape=(TILE_SIZE,))
+    else:
+      cdof_tile = wp.tile_load(cdof_in[worldid], shape=TILE_SIZE, bounds_check=True)
+      qvel_tile = wp.tile_load(qvel_in[worldid], shape=TILE_SIZE, bounds_check=True)
 
     efcid_start = ne_in[worldid] + nf_in[worldid] + nl_in[worldid]
     efcid_end = wp.min(nefc_in[worldid], njmax_in)
@@ -4507,12 +4514,18 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
 
         con_pos = pos_in[conid]
         offset1 = con_pos - subtree_com_in[worldid, body_rootid[body1]]
-        affects1_tile = wp.tile_load(body_isdofancestor[body1], shape=TILE_SIZE, bounds_check=True)
+        if wp.static(compact):
+          affects1_tile = wp.tile_load_indexed(body_isdofancestor[body1], cdof_dof_tile, shape=(TILE_SIZE,))
+        else:
+          affects1_tile = wp.tile_load(body_isdofancestor[body1], shape=TILE_SIZE, bounds_check=True)
         jacp1_tile = wp.tile_map(support._compute_jacp, cdof_tile, offset1, affects1_tile)
         jacr1_tile = wp.tile_map(support._compute_jacr, cdof_tile, affects1_tile)
 
         offset2 = con_pos - subtree_com_in[worldid, body_rootid[body2]]
-        affects2_tile = wp.tile_load(body_isdofancestor[body2], shape=TILE_SIZE, bounds_check=True)
+        if wp.static(compact):
+          affects2_tile = wp.tile_load_indexed(body_isdofancestor[body2], cdof_dof_tile, shape=(TILE_SIZE,))
+        else:
+          affects2_tile = wp.tile_load(body_isdofancestor[body2], shape=TILE_SIZE, bounds_check=True)
         jacp2_tile = wp.tile_map(support._compute_jacp, cdof_tile, offset2, affects2_tile)
         jacr2_tile = wp.tile_map(support._compute_jacr, cdof_tile, affects2_tile)
 
@@ -4569,6 +4582,14 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
       Jqvel_tile = wp.tile_map(wp.mul, J_tile, qvel_tile)
       Jqvel_sum = wp.tile_reduce(wp.add, Jqvel_tile)
       wp.tile_store(efc_Jqvel_out[worldid], Jqvel_sum, offset=efcid)
+
+    if wp.static(compact):
+      # Zero only the tile-padding tail rows [efcid_end, nefc_pad) required by dense tiled JTDAJ.
+      tile_jtdaj = wp.static(types.TILE_SIZE_JTDAJ_DENSE)
+      nefc_pad = ((efcid_end + tile_jtdaj - 1) // tile_jtdaj) * tile_jtdaj
+      zero_tile = wp.tile_zeros(shape=TILE_SIZE, dtype=float)
+      for efcid in range(efcid_end, nefc_pad):
+        wp.tile_store(efc_J_out[worldid, efcid], zero_tile, bounds_check=True)
 
   return kernel
 
@@ -5651,8 +5672,24 @@ def _add_surface_vel(is_pyramidal: bool):
   return kernel
 
 
+def use_direct_compact_contact_j(m: types.Model, d: types.Data) -> bool:
+  """Whether contact Jacobians write directly into d.cJ, bypassing sparse d.efc.J."""
+  return (
+    bool(m.opt.enableflags & EnableBit.SLEEP)
+    and d.cJ.size > 0
+    and m.is_sparse
+    and m.nflex == 0
+    and d.naconmax > 0
+    and not bool(m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT))
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and m.opt.noslip_iterations == 0
+    and m.nacttrnbody == 0
+    and not bool(m.opt.deterministic & types.DeterminismType.CONSTRAINT)
+  )
+
+
 @event_scope
-def make_constraint(m: types.Model, d: types.Data):
+def make_constraint(m: types.Model, d: types.Data, update_active_dofs: bool = True):
   """Creates constraint jacobians and other supporting data."""
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
@@ -6333,8 +6370,17 @@ def make_constraint(m: types.Model, d: types.Data):
           ],
         )
       else:
+        direct_compact_contact = use_direct_compact_contact_j(m, d)
+        if direct_compact_contact and update_active_dofs:
+          island.update_active_dofs(m, d)
         wp.launch(
-          _efc_contact_init(m.opt.cone, m.is_sparse, newton and d.cJ.size == 0, m.flg_adhesion, flg_speculative),
+          _efc_contact_init(
+            m.opt.cone,
+            m.is_sparse and not direct_compact_contact,
+            newton and d.cJ.size == 0,
+            m.flg_adhesion,
+            flg_speculative,
+          ),
           dim=d.naconmax,
           inputs=[
             m.body_weldid,
@@ -6371,7 +6417,8 @@ def make_constraint(m: types.Model, d: types.Data):
         )
 
       det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-      if m.is_sparse:
+      direct_compact_contact = use_direct_compact_contact_j(m, d)
+      if m.is_sparse and not direct_compact_contact:
         if has_flex:
           wp.launch(
             _efc_contact_jac_sparse_flex(m.opt.cone),
@@ -6540,7 +6587,12 @@ def make_constraint(m: types.Model, d: types.Data):
           )
         else:
           wp.launch_tiled(
-            _efc_contact_jac_dense(m.nv_pad, m.opt.cone, int(m.nmaxcondim)),
+            _efc_contact_jac_dense(
+              d.nvmax_pad if direct_compact_contact else m.nv_pad,
+              m.opt.cone,
+              int(m.nmaxcondim),
+              direct_compact_contact,
+            ),
             dim=d.nworld,
             inputs=[
               m.body_rootid,
@@ -6555,6 +6607,7 @@ def make_constraint(m: types.Model, d: types.Data):
               d.cdof,
               d.contact.efc_address,
               d.efc.id,
+              d.cdof_dof,
               d.njmax,
               d.contact.dim,
               d.contact.geom,
@@ -6563,7 +6616,7 @@ def make_constraint(m: types.Model, d: types.Data):
               contact_friction_2d,
             ],
             outputs=[
-              d.efc.J,
+              d.cJ if direct_compact_contact else d.efc.J,
               d.efc.Jqvel,
             ],
             block_dim=m.block_dim.contact_jac_tiled,

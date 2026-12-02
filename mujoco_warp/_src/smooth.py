@@ -107,7 +107,7 @@ def _kinematics_branch(enable_sleep: bool = False):
     end = body_branch_start[branchid + 1]
 
     if wp.static(enable_sleep):
-      if _tree_asleep(tree_awake_in, worldid, body_treeid[body_branches[start]]):
+      if body_mocapid[body_branches[start]] < 0 and _tree_asleep(tree_awake_in, worldid, body_treeid[body_branches[end - 1]]):
         return
 
     qpos = qpos_in[worldid]
@@ -1196,7 +1196,7 @@ def com_pos(m: Model, d: Data):
   wp.launch(
     _subtree_com(enable_sleep),
     dim=(d.nworld, m.nbody),
-    inputs=[m.body_treeid, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.tree_awake],
+    inputs=[m.body_subtree_treeid, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.tree_awake],
     outputs=[d.subtree_com],
   )
   if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
@@ -1519,7 +1519,7 @@ def crb(m: Model, d: Data):
   wp.launch(
     _crb_subtree(enable_sleep),
     dim=(d.nworld, m.nbody),
-    inputs=[m.body_treeid, m.body_subtreenum, d.cinert, d.tree_awake],
+    inputs=[m.body_subtree_treeid, m.body_subtreenum, d.cinert, d.tree_awake],
     outputs=[d.crb],
   )
 
@@ -1982,7 +1982,7 @@ def _cacc_branch(enable_sleep: bool = False):
 
     bodyid = body_branches[start]
     if wp.static(enable_sleep):
-      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[body_branches[end - 1]]):
         return
 
     pid = body_parentid[bodyid]
@@ -2144,7 +2144,7 @@ def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional
   wp.launch(
     _cfrc_subtree(enable_sleep),
     dim=(d.nworld, m.nbody),
-    inputs=[m.body_treeid, m.body_subtreenum, d.tree_awake, cfrc_body],
+    inputs=[m.body_subtree_treeid, m.body_subtreenum, d.tree_awake, cfrc_body],
     outputs=[d.cfrc_int],
   )
   if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
@@ -3336,7 +3336,7 @@ def _comvel_branch(enable_sleep: bool = False):
     end = body_branch_start[branchid + 1]
 
     if wp.static(enable_sleep):
-      if _tree_asleep(tree_awake_in, worldid, body_treeid[body_branches[start]]):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[body_branches[end - 1]]):
         return
 
     qvel = qvel_in[worldid]

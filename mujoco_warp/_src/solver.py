@@ -20,6 +20,7 @@ from typing import Any, Optional
 
 import warp as wp
 
+from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import math
@@ -7694,13 +7695,14 @@ def solve(
   ctx: SolverContext | None = None,
   skip: wp.array | None = None,
   qfrc_smooth_eff_ready: bool = False,
+  update_active_dofs: bool = True,
 ):
   if m.nv == 0:
     d.solver_niter.fill_(0)
     return
 
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
-  if enable_sleep:
+  if enable_sleep and update_active_dofs:
     island.update_active_dofs(m, d)
 
   if d.njmax == 0:
@@ -8037,23 +8039,6 @@ def _scatter_dof_vecs(
 
 
 @wp.kernel
-def _zero_cJ(
-  # Data in:
-  nefc_in: wp.array[int],
-  njmax_in: int,
-  # Data out:
-  cJ_out: wp.array3d[float],
-):
-  worldid, efcid, cj = wp.tid()
-  nefc = wp.min(nefc_in[worldid], njmax_in)
-  tile = wp.static(types.TILE_SIZE_JTDAJ_DENSE)
-  nefc_pad = ((nefc + tile - 1) // tile) * tile
-  if efcid >= nefc_pad:
-    return
-  cJ_out[worldid, efcid, cj] = 0.0
-
-
-@wp.kernel
 def _gather_J_dense(
   # Data in:
   nefc_in: wp.array[int],
@@ -8076,29 +8061,51 @@ def _gather_J_dense(
     cJ_out[worldid, efcid, cj] = 0.0
 
 
-@wp.kernel
-def _gather_J_sparse(
-  # Data in:
-  nefc_in: wp.array[int],
-  efc_J_rownnz_in: wp.array2d[int],
-  efc_J_rowadr_in: wp.array2d[int],
-  efc_J_colind_in: wp.array3d[int],
-  efc_J_in: wp.array3d[float],
-  dof_cdof_in: wp.array2d[int],
-  njmax_in: int,
-  # Data out:
-  cJ_out: wp.array3d[float],
-):
-  worldid, efcid = wp.tid()
-  if efcid >= wp.min(nefc_in[worldid], njmax_in):
-    return
-  rowadr = efc_J_rowadr_in[worldid, efcid]
-  rownnz = efc_J_rownnz_in[worldid, efcid]
-  for k in range(rownnz):
-    col = efc_J_colind_in[worldid, 0, rowadr + k]
-    cj = dof_cdof_in[worldid, col]
-    if cj >= 0:
-      cJ_out[worldid, efcid, cj] = efc_J_in[worldid, 0, rowadr + k]
+@cache_kernel
+def _gather_J_sparse(prefix_only: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Data in:
+    ne_in: wp.array[int],
+    nf_in: wp.array[int],
+    nl_in: wp.array[int],
+    nefc_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    dof_cdof_in: wp.array2d[int],
+    njmax_in: int,
+    nvmax_pad_in: int,
+    # Data out:
+    cJ_out: wp.array3d[float],
+  ):
+    worldid, efcid = wp.tid()
+    if wp.static(prefix_only):
+      n_rows = wp.min(ne_in[worldid] + nf_in[worldid] + nl_in[worldid], njmax_in)
+      if efcid >= n_rows:
+        return
+      for cj in range(nvmax_pad_in):
+        cJ_out[worldid, efcid, cj] = 0.0
+    else:
+      nefc = wp.min(nefc_in[worldid], njmax_in)
+      tile = wp.static(types.TILE_SIZE_JTDAJ_DENSE)
+      nefc_pad = ((nefc + tile - 1) // tile) * tile
+      if efcid >= nefc_pad:
+        return
+      for cj in range(nvmax_pad_in):
+        cJ_out[worldid, efcid, cj] = 0.0
+      if efcid >= nefc:
+        return
+    rowadr = efc_J_rowadr_in[worldid, efcid]
+    rownnz = efc_J_rownnz_in[worldid, efcid]
+    for k in range(rownnz):
+      col = efc_J_colind_in[worldid, 0, rowadr + k]
+      cj = dof_cdof_in[worldid, col]
+      if cj >= 0:
+        cJ_out[worldid, efcid, cj] = efc_J_in[worldid, 0, rowadr + k]
+
+  return kernel
 
 
 @event_scope
@@ -8191,16 +8198,23 @@ def _compact_gather(m: types.Model, d: types.Data):
   )
   if dense_compact:
     if m.is_sparse:
+      direct_contact = constraint.use_direct_compact_contact_j(m, d)
       wp.launch(
-        _zero_cJ,
-        dim=(d.nworld, d.njmax_pad, nvp),
-        inputs=[d.nefc, d.njmax],
-        outputs=[d.cJ],
-      )
-      wp.launch(
-        _gather_J_sparse,
-        dim=(d.nworld, d.njmax),
-        inputs=[d.nefc, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind, d.efc.J, d.dof_cdof, d.njmax],
+        _gather_J_sparse(direct_contact),
+        dim=(d.nworld, d.njmax if direct_contact else d.njmax_pad),
+        inputs=[
+          d.ne,
+          d.nf,
+          d.nl,
+          d.nefc,
+          d.efc.J_rownnz,
+          d.efc.J_rowadr,
+          d.efc.J_colind,
+          d.efc.J,
+          d.dof_cdof,
+          d.njmax,
+          nvp,
+        ],
         outputs=[d.cJ],
       )
     else:

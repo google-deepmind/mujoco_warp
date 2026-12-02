@@ -1747,6 +1747,7 @@ class Model:
     block_dim: block dim options
     body_tree: list of body ids by tree level
     body_subtreenum: number of bodies in subtree, including self (nbody,)
+    body_subtree_treeid: tree id for subtree sleep checks (-1 if mixed/static) (nbody,)
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
     mocap_bodyid: id of body for mocap                       (nmocap,)
@@ -1765,6 +1766,7 @@ class Model:
                   -2 if skipped
                 collision id, else -1
     nxn_pairid_filtered: active subset of nxn_pairid
+    nxn_geom_pair_body: representative body pair per filtered geom pair for sleep culling
     nxn_treepair_body: representative body pair per sleep tree-pair group
     nxn_treepair_adr: start offsets into nxn_geom_pair_filtered per tree-pair group
     geom_pair_type_count: count of max number of each
@@ -2376,6 +2378,7 @@ class Model:
   block_dim: BlockDim
   body_tree: tuple[array("nbody", int), ...]
   body_subtreenum: array("nbody", int)
+  body_subtree_treeid: array("nbody", int)
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
   mocap_bodyid: array("nmocap", int)
@@ -2391,6 +2394,7 @@ class Model:
   nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
   nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
+  nxn_geom_pair_body: array("nnxn_geom_pair_body", wp.vec2i)
   nxn_treepair_body: array("nnxn_treepair", wp.vec2i)
   nxn_treepair_adr: array("nnxn_treepair_adr", int)
   geom_pair_type_count: tuple[int, ...]
@@ -2779,6 +2783,9 @@ class Data:
     cqacc_warmstart: compacted warmstart acceleration           (nworld, nvmax_pad)
     cqacc: compacted acceleration (solve output)                (nworld, nvmax_pad)
     cqfrc_constraint: compacted constraint force                (nworld, nvmax_pad)
+    nxn_awake_tp_count: awake NxN tree-pair count per world     (nworld,)
+    nxn_awake_tp_id: awake NxN tree-pair ids per world          (nworld, nnxn_awake_tp)
+    nxn_awake_tp_prefix: awake NxN geom-pair prefix sums        (nworld, nnxn_awake_tp_prefix)
 
   warp only fields:
     nworld: number of worlds
@@ -2954,6 +2961,9 @@ class Data:
   cqacc_warmstart: array("nworld", "nvmax_pad", float)
   cqacc: array("nworld", "nvmax_pad", float)
   cqfrc_constraint: array("nworld", "nvmax_pad", float)
+  nxn_awake_tp_count: array("nworld", int)
+  nxn_awake_tp_id: array("nworld", "nnxn_awake_tp", int)
+  nxn_awake_tp_prefix: array("nworld", "nnxn_awake_tp_prefix", int)
 
   # warp only fields:
   nworld: int

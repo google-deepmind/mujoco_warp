@@ -4623,6 +4623,78 @@ class CompactSolverTest(parameterized.TestCase):
       if nworld == 2:
         self.assertFalse(np.allclose(qacc_sub[0], qacc_sub[1]))
 
+  @parameterized.parameters(1, 2)
+  def test_solve_compact_direct_contact_j_and_get_data_into(self, nworld):
+    """Direct compact contact J matches CPU for mixed constraints and get_data_into."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton" jacobian="auto" iterations="20" ls_iterations="20">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.045">
+            <freejoint/>
+            <geom size="0.05" mass="1"/>
+          </body>
+          <body pos="1 0 0.5">
+            <joint name="jlim" type="slide" axis="0 0 1" limited="true" range="0 1"/>
+            <geom size="0.05" mass="1"/>
+          </body>
+          <body pos="2 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="3 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="4 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="5 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="6 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m.is_sparse)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.tree_asleep[2:] = np.arange(2, mjm.ntree, dtype=np.int32)
+    d = mjw.put_data(mjm, mjd, nworld=nworld, nvmax=7)
+    self.assertGreater(d.cJ.size, 0)
+
+    qpos = d.qpos.numpy().copy()
+    qpos[0, 7] = -0.05  # trigger slide joint limit alongside box-plane contacts
+    if nworld == 2:
+      qpos[1, 2] = 0.042
+      qpos[1, 7] = -0.10
+    d.qpos.assign(qpos)
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    self.assertGreater(d.nl.numpy()[0], 0)
+    self.assertGreater(d.nefc.numpy()[0], d.nl.numpy()[0])
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qacc[w, :7], mjd_ref.qacc[:7], rtol=1e-3, atol=1e-3)
+      np.testing.assert_array_equal(qacc[w, 7:], 0.0)
+
+      mjd_out = mujoco.MjData(mjm)
+      mjw.get_data_into(mjd_out, mjm, d, world_id=w)
+      self.assertEqual(mjd_out.nefc, mjd_ref.nefc)
+      if mujoco.mj_isSparse(mjm):
+        J_out = np.zeros((mjd_out.nefc, mjm.nv))
+        J_ref = np.zeros((mjd_ref.nefc, mjm.nv))
+        mujoco.mju_sparse2dense(J_out, mjd_out.efc_J, mjd_out.efc_J_rownnz, mjd_out.efc_J_rowadr, mjd_out.efc_J_colind)
+        mujoco.mju_sparse2dense(J_ref, mjd_ref.efc_J, mjd_ref.efc_J_rownnz, mjd_ref.efc_J_rowadr, mjd_ref.efc_J_colind)
+      else:
+        J_out = mjd_out.efc_J.reshape(mjd_out.nefc, mjm.nv)
+        J_ref = mjd_ref.efc_J.reshape(mjd_ref.nefc, mjm.nv)
+      self.assertTrue(np.any(J_ref != 0.0))
+      np.testing.assert_allclose(J_out, J_ref, rtol=1e-4, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
 
 if __name__ == "__main__":
   wp.init()
