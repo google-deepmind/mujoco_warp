@@ -41,7 +41,20 @@ class ConstraintAdjointTest(parameterized.TestCase):
     bc = mjw.create_backward_context(m, d)
     with wp.Tape() as tape:
       mjw.step(m, d, out, bc=bc)
-    tape.backward(grads={out.qvel: wp.array(seed)})
+    forces, states = out.efc.force.numpy().copy(), out.efc.state.numpy().copy()
+    grads = {out.qvel: wp.array(seed)}
+
+    def backward():
+      tape.zero()
+      tape.backward(grads=grads)
+
+    backward()
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as capture:
+        backward()
+      wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(out.efc.force.numpy(), forces)
+    np.testing.assert_array_equal(out.efc.state.numpy(), states)
     actual = getattr(d, field).grad.numpy()
     qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
     expected = np.zeros_like(actual)
@@ -64,12 +77,14 @@ class ConstraintAdjointTest(parameterized.TestCase):
       self.assertFalse(np.allclose(*actual))
       self.assertFalse(np.allclose(*out.qvel.numpy()))
 
-  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), cone=("pyramidal", "elliptic"))
-  def test_contact_velocity(self, nworld, integrator, cone):
+  @parameterized.product(
+    nworld=(1, 2), integrator=("Euler", "implicitfast"), cone=("pyramidal", "elliptic"), jacobian=("dense", "sparse")
+  )
+  def test_contact_velocity(self, nworld, integrator, cone, jacobian):
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option timestep=".005" solver="Newton" integrator="{integrator}" cone="{cone}"
+        <option timestep=".005" solver="Newton" integrator="{integrator}" cone="{cone}" jacobian="{jacobian}"
                 iterations="100" tolerance="1e-12"/>
         <worldbody>
           <geom type="plane" size="1 1 .1" friction=".6"/>

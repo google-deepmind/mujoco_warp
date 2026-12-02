@@ -2134,12 +2134,10 @@ def _update_constraint_efc(
   cone_rows: bool = False,
   is_discrete: bool = False,
   deterministic: bool = False,
-  preserve_state: bool = False,
 ):
   TRACK_CHANGES = track_changes
   CONE_ROWS = cone_rows
   IS_DISCRETE = is_discrete
-  PRESERVE_STATE = preserve_state
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2192,10 +2190,6 @@ def _update_constraint_efc(
         changed = 1
 
     for efcid in range(tid, wp.min(nefc_in[worldid], njmax_in), efc_stride):
-      if wp.static(PRESERVE_STATE):
-        if efc_state_out[worldid, efcid] != types.ConstraintState.CONE.value:
-          continue
-
       # Read old state before overwriting
       if wp.static(TRACK_CHANGES):
         old_state = efc_state_out[worldid, efcid]
@@ -2257,11 +2251,9 @@ def _update_constraint_efc(
         TT,
       )
 
-      new_state = efc_state_out[worldid, efcid]
-      if wp.static(not PRESERVE_STATE):
-        new_state = int(res[1])
-        efc_force_out[worldid, efcid] = res[0]
-        efc_state_out[worldid, efcid] = new_state
+      new_state = int(res[1])
+      efc_force_out[worldid, efcid] = res[0]
+      efc_state_out[worldid, efcid] = new_state
 
       if wp.static(CONE_ROWS):
         if new_state == types.ConstraintState.CONE.value:
@@ -2845,15 +2837,11 @@ def _update_constraint(
   _update_qfrc_constraint(m, d, ctx, stable_fast)
 
 
-def _update_efc_force(
-  m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, track_changes: bool = False, preserve_state: bool = False
-):
+def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, track_changes: bool = False):
   """Update constraint forces and states, recording state changes if track_changes."""
   cone_rows = isinstance(ctx, SolverContext) and ctx.cone_coef is not None
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  kernel = _update_constraint_efc(
-    track_changes, cone_rows, m.opt.integrator == types.IntegratorType.DISCRETE, det_atomics, preserve_state
-  )
+  kernel = _update_constraint_efc(track_changes, cone_rows, m.opt.integrator == types.IntegratorType.DISCRETE, det_atomics)
   sparse = m.is_sparse or _sparse_compact(ctx)
   efc_stride = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel) if sparse and not det_atomics else d.njmax
   wp.launch(
@@ -5187,7 +5175,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
 
 
 def _update_hessian(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
-  """Assembles Newton's Hessian using the recorded constraint states."""
+  """Assembles Newton's Hessian using the current constraint states."""
   if m.opt.solver != types.SolverType.NEWTON:
     raise ValueError("Hessian assembly requires the Newton solver")
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
@@ -5987,11 +5975,10 @@ def _get_qfrc_smooth_eff(m: types.Model, d: types.Data, ctx: SolverContext | Inv
 
 
 def _prepare_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
-  """Build the Hessian without recomputing recorded constraint states or forces."""
+  """Builds the Hessian using constraint forces and states in backward scratch."""
   ctx.done.zero_()
   _init_jaref(m, d, ctx)
-  if ctx.cone_coef is not None:
-    _update_efc_force(m, d, ctx, preserve_state=True)
+  _update_efc_force(m, d, ctx)
   _update_hessian(m, d, ctx)
 
 
