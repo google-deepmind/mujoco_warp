@@ -89,7 +89,8 @@ class BlockDim:
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
     update_gradient_JTDAJ_sparse: update gradient JTDAJ sparse block dimension (solver)
-    update_gradient_JTDAJ_dense: update gradient JTDAJ dense block dimension (solver)
+    update_gradient_JTDAJ_dense: update gradient JTDAJ dense block dimension (solver); the largest
+      block of the upper-triangle product, which is launched with one lane per register block
     linesearch_iterative: linesearch iterative block dimension (solver)
     update_constraint_qfrc_gradient_sparse_tiled: sparse gradient block dimension (solver)
     update_gradient_grad: update gradient grad block dimension (solver)

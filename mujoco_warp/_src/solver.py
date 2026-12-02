@@ -3598,9 +3598,20 @@ def _jtdaj_upper_nblock(nv_pad: int) -> int:
   return sum(nv_pad // _JTDAJ_BN - (r * _JTDAJ_BM) // _JTDAJ_BN for r in range(nv_pad // _JTDAJ_BM))
 
 
-def _jtdaj_dense_upper(m: types.Model) -> bool:
-  """Whether the dense Hessian kernel sums only the upper triangle, one lane per register block."""
-  return wp.get_device().is_cuda and _jtdaj_upper_nblock(m.nv_pad) <= m.block_dim.update_gradient_JTDAJ_dense
+def _jtdaj_dense_launch(m: types.Model) -> tuple[bool, int]:
+  """Whether the dense Hessian kernel sums only the upper triangle, and its block dimension.
+
+  The upper-triangle path needs one lane per register block. It is launched with the warps that
+  hold the blocks if block_dim.update_gradient_JTDAJ_dense allows that many lanes.
+  """
+  block_dim = m.block_dim.update_gradient_JTDAJ_dense
+  lanes = ((_jtdaj_upper_nblock(m.nv_pad) + 31) // 32) * 32
+  # every lane of the block takes part in rewriting the elliptic cone rows
+  if m.opt.cone == types.ConeType.ELLIPTIC:
+    lanes = max(lanes, 64)
+  if wp.get_device().is_cuda and lanes <= block_dim:
+    return True, lanes
+  return False, block_dim
 
 
 @wp.func
@@ -5373,7 +5384,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
     else:
       m_mat = d.qH if is_discrete else d.M
       elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-      upper = _jtdaj_dense_upper(m)
+      upper, block_dim = _jtdaj_dense_launch(m)
       if compact:
         # compact path: d.M is the dense 3D compact inertia block (nworld, nv_pad, nv_pad)
         wp.launch_tiled(
@@ -5391,7 +5402,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
             ctx.cone_base,
           ],
           outputs=[ctx.h],
-          block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+          block_dim=block_dim,
         )
       else:
         wp.launch_tiled(
@@ -5414,7 +5425,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
             ctx.cone_base,
           ],
           outputs=[ctx.h],
-          block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+          block_dim=block_dim,
         )
 
     if is_discrete:

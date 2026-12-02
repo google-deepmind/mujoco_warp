@@ -1882,6 +1882,8 @@ class SolverTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
+    use_upper, upper_block_dim = solver._jtdaj_dense_launch(m)
+
     def dense_hessian(elliptic, upper=False):
       ctx.h.fill_(wp.inf)
       kernel = solver._update_gradient_JTDAJ_dense_tiled(
@@ -1905,7 +1907,7 @@ class SolverTest(parameterized.TestCase):
           ctx.cone_base,
         ],
         outputs=[ctx.h],
-        block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+        block_dim=upper_block_dim if upper else m.block_dim.update_gradient_JTDAJ_dense,
       )
       # a second block dimension would compile the kernel again
       self.assertEqual(len(kernel.module.execs), 1)
@@ -1916,10 +1918,12 @@ class SolverTest(parameterized.TestCase):
     for worldid in range(nworld):
       self.assertTrue(np.any(cone[worldid] != 0.0))
     np.testing.assert_allclose(cone, _elliptic_dense_hessian_reference(m, d, ctx), rtol=1e-5, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(cone[0], cone[1]))
 
     # summing only the register blocks of the upper triangle gives the same Hessian
-    self.assertEqual(solver._jtdaj_dense_upper(m), wp.get_device().is_cuda)
-    if solver._jtdaj_dense_upper(m):
+    self.assertEqual(use_upper, wp.get_device().is_cuda)
+    if use_upper:
       full = dense_hessian(True)
       self.assertTrue(np.all(np.isfinite(full)))
       np.testing.assert_allclose(dense_hessian(True, True), full, rtol=1e-5, atol=1e-6)
