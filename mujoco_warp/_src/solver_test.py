@@ -1882,7 +1882,10 @@ class SolverTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
+    # block dimensions the solver launches the upper-triangle kernels with
+    pyramidal = dataclasses.replace(m, opt=dataclasses.replace(m.opt, cone=types.ConeType.PYRAMIDAL))
     use_upper, upper_block_dim = solver._jtdaj_dense_launch(m)
+    upper_block_dim = {True: upper_block_dim, False: solver._jtdaj_dense_launch(pyramidal)[1]}
 
     def dense_hessian(elliptic, upper=False):
       ctx.h.fill_(wp.inf)
@@ -1907,7 +1910,7 @@ class SolverTest(parameterized.TestCase):
           ctx.cone_base,
         ],
         outputs=[ctx.h],
-        block_dim=upper_block_dim if upper else m.block_dim.update_gradient_JTDAJ_dense,
+        block_dim=upper_block_dim[elliptic] if upper else m.block_dim.update_gradient_JTDAJ_dense,
       )
       # a second block dimension would compile the kernel again
       self.assertEqual(len(kernel.module.execs), 1)
