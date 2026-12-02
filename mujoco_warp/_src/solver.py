@@ -3605,7 +3605,7 @@ def _jtdaj_dense_launch(m: types.Model) -> tuple[bool, int]:
   # one lane per register block if block_dim holds them
   if wp.get_device().is_cuda and nblock <= block_dim:
     lanes = ((nblock + 31) // 32) * 32
-    # all lanes of the block rewrite the elliptic cone rows; otherwise only the warps with blocks work
+    # every lane of the block takes part in rewriting the elliptic cone rows
     if m.opt.cone == types.ConeType.ELLIPTIC:
       lanes = min(block_dim, max(lanes, 64))
     return True, lanes
