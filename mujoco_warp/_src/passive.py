@@ -447,9 +447,10 @@ def _gravity_force(
   # Data out:
   qfrc_gravcomp_out: wp.array2d[float],
 ):
-  if flg_gravcomp[0] == 0:
-    return
   worldid, dofid = wp.tid()
+  if flg_gravcomp[0] == 0:
+    qfrc_gravcomp_out[worldid, dofid] = 0.0
+    return
   gravity = opt_gravity[worldid % opt_gravity.shape[0]]
 
   # the dof's subtree is the contiguous body range [b, b + body_subtreenum[b])

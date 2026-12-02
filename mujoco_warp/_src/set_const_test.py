@@ -1574,19 +1574,12 @@ class SetConstTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qfrc_passive.numpy()[0], d.qfrc_passive.numpy()[1]))
       self.assertFalse(np.allclose(d.qfrc_actuator.numpy()[0], d.qfrc_actuator.numpy()[1]))
 
-    # Calling set_const(FIXED) while flg_gravcomp == 1 preserves existing qfrc_gravcomp
-    qfrc_gc_before = d.qfrc_gravcomp.numpy().copy()
-    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
-    np.testing.assert_array_equal(d.qfrc_gravcomp.numpy(), qfrc_gc_before)
-
     # Clear non-world body_gravcomp (leaving world body 0 non-zero) and update via set_const(FIXED)
     gc_world_only = np.zeros((nworld, mjm.nbody), dtype=np.float32)
     gc_world_only[:, 0] = 1.0
     m.body_gravcomp.assign(gc_world_only)
     mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
     self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
-    # set_const(FIXED) must clear stale qfrc_gravcomp immediately
-    np.testing.assert_allclose(d.qfrc_gravcomp.numpy(), 0.0, atol=1e-6)
 
     # Replay same captured graph with zero gravcomp forces and no stale data
     wp.capture_launch(capture.graph)

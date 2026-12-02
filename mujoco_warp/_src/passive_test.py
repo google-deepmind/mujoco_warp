@@ -406,15 +406,18 @@ class PassiveTest(parameterized.TestCase):
     with wp.ScopedCapture() as capture:
       mjw.forward(m, d)
 
-    # Poison outputs; use a finite sentinel in qfrc_gravcomp to verify it is untouched
+    # Poison outputs and set non-zero body_gravcomp while flg_gravcomp == 0 to verify
+    # the early exit writes 0.0 to qfrc_gravcomp and skips gravcomp force computation
+    m.body_gravcomp.fill_(1.0)
     d.qfrc_passive.fill_(wp.inf)
     d.qfrc_actuator.fill_(wp.inf)
-    d.qfrc_gravcomp.fill_(123.0)
+    d.qfrc_gravcomp.fill_(wp.inf)
 
     wp.capture_launch(capture.graph)
+    m.body_gravcomp.zero_()
 
-    # qfrc_gravcomp must remain untouched when flg_gravcomp == 0
-    np.testing.assert_array_equal(d.qfrc_gravcomp.numpy(), np.full((nworld, m.nv), 123.0, dtype=np.float32))
+    # qfrc_gravcomp must be zeroed on early exit when flg_gravcomp == 0
+    np.testing.assert_array_equal(d.qfrc_gravcomp.numpy(), np.zeros((nworld, m.nv), dtype=np.float32))
 
     for w in range(nworld):
       mjd.qpos[:] = qpos_np[w]
