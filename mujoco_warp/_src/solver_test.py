@@ -1882,15 +1882,12 @@ class SolverTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
-    # block dimensions the solver launches the upper-triangle kernels with
-    pyramidal = dataclasses.replace(m, opt=dataclasses.replace(m.opt, cone=types.ConeType.PYRAMIDAL))
-    use_upper, upper_block_dim = solver._jtdaj_dense_launch(m)
-    upper_block_dim = {True: upper_block_dim, False: solver._jtdaj_dense_launch(pyramidal)[1]}
+    block_dim = solver._jtdaj_dense_block_dim(m)
 
-    def dense_hessian(elliptic, upper=False):
+    def dense_hessian(elliptic, block_dim=block_dim):
       ctx.h.fill_(wp.inf)
       kernel = solver._update_gradient_JTDAJ_dense_tiled(
-        m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic, upper
+        m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic
       )
       wp.launch_tiled(
         kernel,
@@ -1910,10 +1907,11 @@ class SolverTest(parameterized.TestCase):
           ctx.cone_base,
         ],
         outputs=[ctx.h],
-        block_dim=upper_block_dim[elliptic] if upper else m.block_dim.update_gradient_JTDAJ_dense,
+        block_dim=block_dim,
       )
-      # a second block dimension would compile the kernel again
-      self.assertEqual(len(kernel.module.execs), 1)
+      if elliptic:
+        # the solver launched this kernel: another block dimension would compile it again
+        self.assertEqual(len(kernel.module.execs), 1)
       return np.triu(ctx.h.numpy()[:, : m.nv, : m.nv])
 
     # the elliptic variant adds exactly the cone curvature to M + J'DJ
@@ -1924,15 +1922,17 @@ class SolverTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(cone[0], cone[1]))
 
-    # summing only the register blocks of the upper triangle gives the same Hessian
-    self.assertEqual(use_upper, wp.get_device().is_cuda)
-    if use_upper:
-      full = dense_hessian(True)
-      self.assertTrue(np.all(np.isfinite(full)))
-      np.testing.assert_allclose(dense_hessian(True, True), full, rtol=1e-5, atol=1e-6)
-      # quadratic rows for the pyramidal branch
-      d.efc.state.fill_(types.ConstraintState.QUADRATIC.value)
-      np.testing.assert_allclose(dense_hessian(False, True), dense_hessian(False), rtol=1e-5, atol=1e-6)
+    # J'DJ over quadratic rows, with one register block per lane and with several
+    d.efc.state.fill_(types.ConstraintState.SATISFIED.value)
+    inertia = dense_hessian(False)
+    d.efc.state.fill_(types.ConstraintState.QUADRATIC.value)
+    efc_J = d.efc.J.numpy()[:, :, : m.nv].astype(np.float64)
+    efc_D = d.efc.D.numpy().astype(np.float64)
+    efc_D[np.arange(efc_D.shape[1])[None, :] >= d.nefc.numpy()[:, None]] = 0.0
+    jtdaj = np.triu(np.einsum("wki,wk,wkj->wij", efc_J, efc_D, efc_J))
+    self.assertTrue(np.any(jtdaj != 0.0))
+    for lanes in (block_dim, 8):
+      np.testing.assert_allclose(dense_hessian(False, lanes), inertia + jtdaj, rtol=1e-5, atol=1e-6)
 
   def test_elliptic_dense_njmax_below_chunk(self):
     """Dense elliptic Newton matches MuJoCo with njmax below the Hessian row chunk size."""
