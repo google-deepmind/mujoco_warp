@@ -97,6 +97,7 @@ class BlockDim:
     solve_init_search_cg: solve init search CG block dimension (solver)
     contact_jac_tiled: contact Jacobian tiled block dimension (solver)
     noslip_solve: noslip solve block dimension, one thread per world (solver)
+    solve_megakernel: Newton iteration loop per world block dimension (solver)
     warmstart_cost: discrete warmstart cost comparison block dimension (solver)
     contact_jac_sparse: sparse contact Jacobian block dimension (constraint)
     eff_pcg: effective-metric PCG block dimension (derivative)
@@ -146,6 +147,7 @@ class BlockDim:
   solve_init_search_cg: int = 256
   contact_jac_tiled: int = 32
   noslip_solve: int = 32
+  solve_megakernel: int = 32
   warmstart_cost: int = 256
   # constraint
   contact_jac_sparse: int = 128
