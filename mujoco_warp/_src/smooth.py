@@ -21,6 +21,7 @@ import warp as wp
 from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
+from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.island import is_repeated_fixed_support_efc
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
@@ -30,6 +31,7 @@ from mujoco_warp._src.types import ROD_HINGE_SIZE
 from mujoco_warp._src.types import CamLightType
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ConstraintType
+from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
@@ -2261,7 +2263,6 @@ def _cfrc_ext_contact(deterministic: bool = False):
     contact_worldid_in: wp.array[int],
     contact_adhesion_in: wp.array[float],
     efc_force_in: wp.array2d[float],
-    njmax_in: int,
     nacon_in: wp.array[int],
     # Data out:
     cfrc_ext_out: wp.array2d[wp.spatial_vector],
@@ -2289,7 +2290,6 @@ def _cfrc_ext_contact(deterministic: bool = False):
       contact_efc_address_in,
       contact_adhesion_in,
       efc_force_in,
-      njmax_in,
       nacon_in,
       worldid,
       contactid,
@@ -2690,7 +2690,6 @@ def rne_postconstraint(m: Model, d: Data):
       d.contact.worldid,
       d.contact.adhesion,
       d.efc.force,
-      d.njmax,
       d.nacon,
     ],
     outputs=[d.cfrc_ext],
@@ -3720,7 +3719,12 @@ def _transmission(deterministic: bool = False):
 
 
 @cache_kernel
-def _transmission_body_moment(nmaxpyramid: int, deterministic: bool = False):
+def _transmission_body_moment(
+  nmaxpyramid: int,
+  flg_adhesion: bool = False,
+  flg_speculative: bool = False,
+  deterministic: bool = False,
+):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3749,6 +3753,8 @@ def _transmission_body_moment(nmaxpyramid: int, deterministic: bool = False):
     contact_geom_in: wp.array[wp.vec2i],
     contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
+    contact_type_in: wp.array[int],
+    contact_adhesion_in: wp.array[float],
     efc_J_rownnz_in: wp.array2d[int],
     efc_J_rowadr_in: wp.array2d[int],
     efc_J_colind_in: wp.array3d[int],
@@ -3766,6 +3772,10 @@ def _transmission_body_moment(nmaxpyramid: int, deterministic: bool = False):
     bodyid = actuator_trnid[actid][0]
 
     if conid >= nacon_in[0]:
+      return
+
+    ctype = contact_type_in[conid]
+    if not (ctype & ContactType.CONSTRAINT):
       return
 
     worldid = contact_worldid_in[conid]
@@ -3787,7 +3797,14 @@ def _transmission_body_moment(nmaxpyramid: int, deterministic: bool = False):
     if b1 != bodyid and b2 != bodyid:
       return
 
-    contact_exclude = int(contact_dist_in[conid] >= contact_includemargin_in[conid])
+    exclude = contact_dist_in[conid] >= contact_includemargin_in[conid]
+    if wp.static(flg_adhesion):
+      exclude = exclude and (contact_adhesion_in[conid] == 0.0)
+    if wp.static(flg_speculative):
+      exclude = exclude and not (ctype & ContactType.SPECULATIVE)
+    contact_exclude = int(exclude)
+    if contact_exclude == 0 and contact_efc_address_in[conid, 0] < 0:
+      return
 
     if dofid == 0:
       wp.atomic_add(actuator_trntype_body_ncon_out[worldid], trnbodyid, 1)
@@ -3937,8 +3954,14 @@ def transmission(m: Model, d: Data):
     ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+    flg_speculative = speculative_enabled(m)
     wp.launch(
-      _transmission_body_moment(m.nmaxpyramid if det_atomics else 0, det_atomics),
+      _transmission_body_moment(
+        m.nmaxpyramid if det_atomics else 0,
+        m.flg_adhesion,
+        flg_speculative,
+        det_atomics,
+      ),
       dim=(m.nacttrnbody, d.naconmax, m.nv),
       inputs=[
         m.opt.cone,
@@ -3960,6 +3983,8 @@ def transmission(m: Model, d: Data):
         d.contact.geom,
         d.contact.efc_address,
         d.contact.worldid,
+        d.contact.type,
+        d.contact.adhesion,
         d.efc.J_rownnz,
         d.efc.J_rowadr,
         d.efc.J_colind,
@@ -5432,7 +5457,7 @@ def _spatial_tendon_wrapadr(
     wrapcount += ten_wrapnum_in[worldid, i]
 
 
-@wp.kernel
+@wp.kernel(module="unique", enable_backward=False)
 def _spatial_tendon_wrap(
   # Model:
   tendon_type: wp.array[int],
@@ -5622,6 +5647,7 @@ def tendon(m: Model, d: Data):
       d.cdof,
     ],
     outputs=[d.ten_J, d.ten_length, wrap_geom_xpos],
+    block_dim=m.block_dim.spatial_geom_tendon,
   )
 
   if spatial_site or spatial_geom:
@@ -5649,4 +5675,5 @@ def tendon(m: Model, d: Data):
         wrap_geom_xpos,
       ],
       outputs=[d.wrap_obj, d.wrap_xpos],
+      block_dim=m.block_dim.spatial_tendon_wrap,
     )

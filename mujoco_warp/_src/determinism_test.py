@@ -249,7 +249,7 @@ _TREE_CASES = (
       "solver._JTDACJ_sparse",
       "solver._mul_jac_vec_kernel",
       "solver._update_constraint_efc",
-      "solver._update_constraint_init_qfrc_constraint_sparse",
+      "solver._update_constraint_init_qfrc_constraint_blocks",
       "solver._update_gradient_grad",
       "solver._update_gradient_h_incremental_sparse",
       "support._apply_ft_scatter",
@@ -262,6 +262,7 @@ _TREE_CASES = (
       "derivative._qderiv_actuator_passive_actuation_sparse",
       "derivative._qderiv_box_fluid",
       "derivative._qderiv_ellipsoid_fluid",
+      "derivative._qderiv_tendon_damping",
       "derivative.deriv_rne_body2jnt_sparse",
       "derivative.deriv_rne_cfrcbody_backward",
     ),
@@ -285,7 +286,7 @@ _TREE_CASES = (
   dict(
     testcase_name="discrete_cg",
     overrides={"opt.integrator": "DISCRETE", "opt.solver": "CG", "opt.tolerance": "1e-10"},
-    covers=(),
+    covers=("solver._update_constraint_init_qfrc_constraint_sparse",),
   ),
   dict(
     testcase_name="dense_blocks",
@@ -629,12 +630,16 @@ class DeterminismTest(parameterized.TestCase):
     )
     self._check_scene(mjm, m, d, covers)
 
-  def test_flex_attached(self):
-    """Interpolated flex attached to a hinged body with the discrete CG solver."""
+  @parameterized.parameters(
+    ("CG", ("derivative._eff_flex_interp_mul",)),
+    ("Newton", ("derivative._eff_flex_interp_stiff",)),
+  )
+  def test_flex_attached(self, solver, covers):
+    """Interpolated flex attached to a hinged body with the discrete solver."""
     mjm, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <option integrator="discrete" solver="CG">
+        <option integrator="discrete" solver="{solver}">
           <flag contact="disable"/>
         </option>
         <worldbody>
@@ -653,7 +658,7 @@ class DeterminismTest(parameterized.TestCase):
       nworld=2,
       qvel_noise=0.1,
     )
-    self._check_scene(mjm, m, d, ("derivative._eff_flex_interp_mul",))
+    self._check_scene(mjm, m, d, covers)
 
   @parameterized.named_parameters(*_FLEX_CONTACT_CASES)
   def test_flex_contact(self, overrides, covers):
@@ -726,8 +731,9 @@ class DeterminismTest(parameterized.TestCase):
       qvel_noise=0.1,
       ctrl_noise=0.5,
     )
-    # stiff passive contacts amplify differences in summation order
-    self._check_scene(mjm, m, d, covers, replay=True, tol=1e-2)
+    # stiff passive contacts (normal + friction) amplify float32 summation-order differences over
+    # 3 steps, especially through eff_solve PCG under CG
+    self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
   @parameterized.named_parameters(*_CONTACT_CASES)
   def test_contact(self, overrides, covers):
@@ -769,6 +775,32 @@ class DeterminismTest(parameterized.TestCase):
       ctrl_noise=0.5,
     )
     self._check_scene(mjm, m, d, covers, replay=True)
+
+  def test_sparse_hessian_records(self):
+    """Hessian records are bounded by the Jacobian row support, not by the number of dofs."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="0 0 .1"/>
+          <replicate count="100" offset=".09 0 0">
+            <body pos="0 0 .05">
+              <freejoint/>
+              <geom size=".05"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.deterministic": "ATOMICS"},
+      nworld=2,
+      njmax=8000,  # far more rows than the scene has: nv * (nv + 1) / 2 records per row would not fit
+    )
+    d.qacc.fill_(wp.inf)
+    mjw.step(m, d)
+    # neighboring spheres overlap: their contact rows span the dofs of two free bodies
+    self.assertEqual(d.efc.J_rownnz.numpy()[0, : d.nefc.numpy()[0]].max(), m.max_efc_J_rownnz)
+    self.assertTrue(np.isfinite(d.qacc.numpy()).all())
 
   @parameterized.named_parameters(*_SLEEP_CASES)
   def test_sleep(self, overrides, covers):
