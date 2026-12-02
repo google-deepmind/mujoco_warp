@@ -573,21 +573,21 @@ class IslandSolverTest(parameterized.TestCase):
     mjm.opt.disableflags = disableflags
     m = mjw.put_model(mjm)
     self.assertTrue(island.island_rows(m))
-    for njmax in (128, 24):
+    for njmax, overflow in ((128, False), (24, True)):
       # the hinge (the first tree, and the first island) sleeps
       mjd.tree_asleep[0] = 0
       d = mjw.put_data(mjm, mjd, njmax=njmax)
       mjw.forward(m, d)
       self.assertEqual(d.tree_awake.numpy()[0, 0], 0)
-      if d.nefc.numpy()[0] <= njmax:
+      self.assertEqual(d.nefc.numpy()[0] > njmax, overflow)
+      if overflow:
+        self.assertEqual(d.nisland.numpy()[0], 1)
+        self.assertGreater(np.abs(d.efc.force.numpy()[0]).max(), 0.0)
+      else:
         g = island.group_buffers(m, d)
         ngroup = g.ngroup.numpy()[0]
         asleep = g.group_asleep.numpy()[0, :ngroup]
         self.assertFalse(g.group_dense.numpy()[0, :ngroup][asleep, 0].any())
-      else:
-        self.assertEqual(d.nisland.numpy()[0], 1)
-        self.assertGreater(np.abs(d.efc.force.numpy()[0]).max(), 0.0)
-    self.assertGreater(d.nefc.numpy()[0], njmax)
 
   @parameterized.parameters(True, False)
   def test_limit_both_sides(self, dense):
