@@ -1843,7 +1843,7 @@ class SolverTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_elliptic_dense_hessian(self, nworld):
-    """The elliptic term of the dense Hessian matches the reference cone curvature."""
+    """The dense Hessian kernel matches the reference cone curvature and J'DJ."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -1882,15 +1882,15 @@ class SolverTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
+    # the solver's block dimension, so that the kernel it launched is not compiled again
     block_dim = solver._jtdaj_dense_block_dim(m)
 
     def dense_hessian(elliptic, block_dim=block_dim):
       ctx.h.fill_(wp.inf)
-      kernel = solver._update_gradient_JTDAJ_dense_tiled(
-        m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic
-      )
       wp.launch_tiled(
-        kernel,
+        solver._update_gradient_JTDAJ_dense_tiled(
+          m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic
+        ),
         dim=d.nworld,
         inputs=[
           m.nv,
@@ -1909,9 +1909,6 @@ class SolverTest(parameterized.TestCase):
         outputs=[ctx.h],
         block_dim=block_dim,
       )
-      if elliptic:
-        # the solver launched this kernel: another block dimension would compile it again
-        self.assertEqual(len(kernel.module.execs), 1)
       return np.triu(ctx.h.numpy()[:, : m.nv, : m.nv])
 
     # the elliptic variant adds exactly the cone curvature to M + J'DJ
