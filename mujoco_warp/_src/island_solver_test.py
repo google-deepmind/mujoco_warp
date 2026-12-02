@@ -541,6 +541,41 @@ class IslandSolverTest(parameterized.TestCase):
       adr, nrow = adr.numpy()[0, : max(n, ng)], nrow.numpy()[0, : max(n, ng)]
       self.assertLessEqual((adr + nrow)[nrow > 0].max(), njmax)
 
+  def test_nefc_overflow_sleep(self):
+    """The island that nefc overflow merges the others into sleeps only if all its trees do."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <body pos="0 2 1">
+            <joint type="hinge" axis="0 0 1" frictionloss=".05"/>
+            <geom type="capsule" fromto="0 0 0 .5 0 0" size=".05"/>
+          </body>
+          <replicate count="4" offset="1 0 0">
+            <body pos="0 0 .3">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      njmax=24,
+    )
+    self.assertTrue(island.island_rows(m))
+    # the hinge (the first tree) falls asleep before the boxes land
+    for _ in range(130):
+      mjw.step(m, d)
+    self.assertEqual(d.tree_awake.numpy()[0, 0], 0)
+    self.assertGreater(d.nefc.numpy()[0], d.njmax)
+    self.assertEqual(d.nisland.numpy()[0], 1)
+    self.assertGreater(np.abs(d.efc.force.numpy()[0]).max(), 0.0)
+
   @parameterized.parameters(True, False)
   def test_limit_both_sides(self, dense):
     """A limit with both sides within its margin has two rows in its island, as in MuJoCo."""

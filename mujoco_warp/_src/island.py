@@ -1865,6 +1865,7 @@ def _island_world(ntree: int, chunk: int):
         tree_island_out[worldid, t] = label
         if root == t:
           island_root_out[worldid, label] = t
+    _block_sync()
     # nefc overflow: one island, whose rows in class order lose the last contacts past njmax as the
     # world solver's do (cutting at an island boundary drops whole islands, limits included)
     nrow_all = int(0)
@@ -1875,6 +1876,10 @@ def _island_world(ntree: int, chunk: int):
       for t in range(lane, ntree, lanes):
         if tree_island_out[worldid, t] >= 0:
           tree_island_out[worldid, t] = 0
+          # the island sleeps only if all its trees do: any awake tree stands for it
+          if tree_awake_in:
+            if tree_awake_in[worldid, t] != 0:
+              island_root_out[worldid, 0] = t
     if lane == 0:
       nisland_out[worldid] = nisland
     _block_sync()
