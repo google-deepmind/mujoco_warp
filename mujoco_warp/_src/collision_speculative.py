@@ -31,6 +31,7 @@ from mujoco_warp._src.collision_core import set_mesh_poly
 from mujoco_warp._src.collision_core import write_contact_entry
 from mujoco_warp._src.collision_gjk import GJKResult
 from mujoco_warp._src.collision_gjk import gjk
+from mujoco_warp._src.collision_gjk import gjk_direction
 from mujoco_warp._src.collision_gjk import gjk_simplex_features
 from mujoco_warp._src.collision_gjk import multicontact_from_features
 from mujoco_warp._src.collision_gjk import support
@@ -226,7 +227,7 @@ def _eval_geom_pair_dist(
       diff = x2 - x1
       dnorm = wp.norm_l2(diff)
       if dnorm > MJ_MINVAL:
-        normal = diff / dnorm
+        normal = gjk_direction(diff, dnorm, res.simplex, res.dim)
     x1 = x1 + r1 * normal
     x2 = x2 - r2 * normal
 

@@ -1958,6 +1958,47 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     _assert_body_moment_parity(self, mjm_g, mjd_g, d_g)
     np.testing.assert_allclose(d_g.qacc.numpy()[0], mjd_g.qacc, atol=5e-2, rtol=1e-2)
 
+  @parameterized.parameters(
+    # vertex-face: a card on a pad
+    (
+      '<geom type="box" euler="7 -3 0" size="0.026 0.014 0.0032"/>',
+      '<body pos="0 0 0.00385" euler="7.2 -2.9 0"><freejoint/><geom type="box" size="0.032 0.047 0.00035"/></body>',
+      -2.0,
+    ),
+    # edge-edge: crossed bars
+    (
+      '<body euler="0 0 3"><geom type="box" euler="45 0 0" size="0.2 0.02 0.02"/></body>',
+      '<body pos="0.06 0.02 0.0572" euler="0 0 93"><freejoint/><geom type="box" euler="45 0 0" size="0.2 0.02 0.02"/></body>',
+      -20.0,
+    ),
+    # smooth geom: a cylinder's face on a box
+    (
+      '<geom type="box" euler="7 -3 0" size="0.3 0.3 0.01"/>',
+      '<body pos="0.003 0.002 0.061" euler="7 -3 0"><freejoint/><geom type="cylinder" size="0.03 0.05"/></body>',
+      -2.0,
+    ),
+  )
+  def test_triangle_simplex_normal(self, geom, body, vel):
+    """Test speculative normals match MuJoCo C when GJK ends on a triangle simplex."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.008" gravity="0 0 0">
+          <flag speculative="enable"/>
+        </option>
+        <worldbody>
+          {geom}
+          {body}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mjd.qvel[2] = vel
+    _sync_forward(mjm, mjd, m, d)
+    self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
+    normals = d.contact.frame.numpy()[: mjd.ncon, 0]
+    np.testing.assert_allclose(normals, mjd.contact.frame[: mjd.ncon, :3], atol=1e-6)
+
   def test_large_world_offset_invariance(self):
     """Test pair-local translation invariance at large world offsets for box-box and plane-box."""
     # Thin tilted card vs box pad at (200, 200, 200) vs origin and MuJoCo C
@@ -1976,7 +2017,12 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     for c0, cf in zip(got0, got_far):
       np.testing.assert_allclose(cf["dist"], c0["dist"], atol=1e-4, rtol=1e-3)
       np.testing.assert_allclose(cf["pos"] - offset, c0["pos"], atol=5e-4, rtol=1e-3)
-    np.testing.assert_allclose(d_far.qacc.numpy()[0], d0.qacc.numpy()[0], atol=5e-2, rtol=1e-2)
+    # normals match MuJoCo C at either offset
+    for d in (d0, d_far):
+      normals = d.contact.frame.numpy()[: d.nacon.numpy()[0], 0]
+      np.testing.assert_allclose(normals, np.broadcast_to(mjd_far.contact.frame[0, :3], normals.shape), atol=1e-5)
+    # angular qacc reads lever arms at the float32 spacing of 200 m: compare translation
+    np.testing.assert_allclose(d_far.qacc.numpy()[0, :3], d0.qacc.numpy()[0, :3], atol=5e-2, rtol=1e-2)
 
     # Tilted plane vs thin box far along the plane at ~(200, 200, 200)
     mjm_pl, mjd_pl, m_pl, d_pl = test_data.fixture(
