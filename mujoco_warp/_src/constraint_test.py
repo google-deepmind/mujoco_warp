@@ -26,8 +26,10 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import ConeType
+from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import constraint
+from mujoco_warp._src import island
 from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp constraint calculations,
@@ -343,6 +345,8 @@ class ConstraintTest(parameterized.TestCase):
       qvel_noise=0.1,
       overrides={"opt.cone": cone, "opt.jacobian": jacobian},
     )
+    # the rows in world order (islands disabled)
+    m.opt.disableflags |= int(DisableBit.ISLAND)
     qpos = np.tile(mjm.qpos0, (nworld, 1))
     qvel = d.qvel.numpy()
     if nworld == 2:
@@ -513,6 +517,8 @@ class ConstraintTest(parameterized.TestCase):
       self.skipTest("flex/floppy.xml with dense jacobian not supported")
     for key in range(3):
       mjm, mjd, m, d = test_data.fixture(xml, keyframe=key, overrides={"opt.cone": cone, "opt.jacobian": jacobian})
+      # the rows in world order (islands disabled)
+      m.opt.disableflags |= int(DisableBit.ISLAND)
       for arr in (d.ne, d.nefc, d.nf, d.nl, d.efc.type):
         arr.fill_(-1)
       for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos, d.efc.margin):
@@ -550,6 +556,8 @@ class ConstraintTest(parameterized.TestCase):
     overrides = {"opt.cone": cone, "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE, "opt.solver": mujoco.mjtSolver.mjSOL_NEWTON}
     for key in keys:
       mjm, _, m, d = test_data.fixture(xml, keyframe=key, overrides=overrides)
+      # the rows in world order (islands disabled)
+      m.opt.disableflags |= int(DisableBit.ISLAND)
       d.efc.jtdaj_nblock.fill_(-1)
       if mjm.nflex > 0:
         mjw.fwd_position(m, d)
@@ -1804,8 +1812,12 @@ class ConstraintTest(parameterized.TestCase):
     if m.is_sparse:
       self.assertTrue(np.all((d.overflow.numpy() & int(mjw.OverflowType.NJMAX_NNZ)) == 0))
       self.assertTrue(np.all(d.efc.J_rownnz.numpy()[:, tail] == 0))
-      self.assertTrue(np.all(d.efc.jtdaj_nblock.numpy() == 1))
-      self.assertTrue(np.all(d.efc.jtdaj_nrow.numpy()[:, 0] == ndim))
+      if island.island_rows(m):
+        # sleep solves islands: the kept contact's rows are dense rows, which have no JTDAJ block
+        self.assertTrue(np.all(d.efc.jtdaj_nblock.numpy() == 0))
+      else:
+        self.assertTrue(np.all(d.efc.jtdaj_nblock.numpy() == 1))
+        self.assertTrue(np.all(d.efc.jtdaj_nrow.numpy()[:, 0] == ndim))
     else:
       self.assertTrue(np.all(d.efc.J.numpy()[:, tail, : m.nv] == 0.0))
 
