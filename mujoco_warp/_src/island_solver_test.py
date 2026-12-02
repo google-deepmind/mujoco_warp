@@ -894,14 +894,37 @@ class IslandSolverTest(parameterized.TestCase):
       island_solver.solve(m, d)
       np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-4, atol=1e-4 * np.abs(qacc).max())
 
-  def test_worlds(self):
-    """The worlds of a batch solve alike."""
-    mjm, mjd, m, _ = _fixture()
-    mjd.qacc_warmstart[:] = 0.0
-    d = mjw.put_data(mjm, mjd, nworld=3)
-    mjw.step(m, d)
-    qacc = d.qacc.numpy()
-    np.testing.assert_allclose(qacc[1:], qacc[:1].repeat(2, axis=0), rtol=1e-4, atol=1e-4 * np.abs(qacc[0]).max())
+  @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
+  def test_worlds(self, cone):
+    """Worlds in different states solve as each does alone."""
+    mjm, mjd, m, _ = _fixture(cone=cone)
+    free = mjm.jnt_qposadr[mjm.jnt_type == mujoco.mjtJoint.mjJNT_FREE]
+    qpos, qvel = np.tile(mjd.qpos, (4, 1)), np.tile(mjd.qvel, (4, 1))
+    # the fixture; no contacts; other velocities; every other body off its stack
+    qpos[1, free + 2] += 3.0 + 0.5 * np.arange(free.size)
+    qvel[2] += 0.5 * np.random.default_rng(0).standard_normal(mjm.nv)
+    qpos[3, free[::2] + 2] += 3.0
+
+    def solve(worlds):
+      d = mjw.put_data(mjm, mjd, nworld=len(worlds), njmax=1024)
+      d.qpos.assign(qpos[worlds])
+      d.qvel.assign(qvel[worlds])
+      d.qacc_warmstart.zero_()
+      for out in (d.qacc, d.qfrc_constraint, d.efc.force):
+        out.fill_(wp.inf)
+      d.solver_niter.fill_(-1)
+      mjw.forward(m, d)
+      return [a.numpy() for a in (d.nefc, d.solver_niter, d.qacc, d.qfrc_constraint)]
+
+    nefc, niter, qacc, qfrc = solve([0, 1, 2, 3])
+    # the worlds' rows differ (but for the two that differ in velocity)
+    self.assertEqual(len(set(nefc)), 3)
+    self.assertTrue((niter > 0).all())
+    for w in range(4):
+      nefc1, _, qacc1, qfrc1 = solve([w])
+      self.assertEqual(nefc[w], nefc1[0])
+      for name, a, b in (("qacc", qacc[w], qacc1[0]), ("qfrc_constraint", qfrc[w], qfrc1[0])):
+        np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4 * np.abs(b).max(), err_msg=f"{name}, world {w}")
 
   def test_run_qacc_smooth(self):
     """Without qacc_smooth, the trees outside all islands are groups without rows, solved alike."""
