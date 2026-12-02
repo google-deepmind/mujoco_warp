@@ -3607,8 +3607,8 @@ def _jtdaj_dense_launch(m: types.Model) -> tuple[bool, int]:
     lanes = ((nblock + 31) // 32) * 32
     # every lane of the block takes part in rewriting the elliptic cone rows
     if m.opt.cone == types.ConeType.ELLIPTIC:
-      lanes = min(block_dim, max(lanes, 64))
-    return True, lanes
+      lanes = max(lanes, 64)
+    return True, min(block_dim, lanes)
   return False, block_dim
 
 
