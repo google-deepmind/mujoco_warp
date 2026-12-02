@@ -437,6 +437,7 @@ def _gravity_force(
   body_mass: wp.array2d[float],
   body_gravcomp: wp.array2d[float],
   dof_bodyid: wp.array[int],
+  flg_gravcomp: wp.array[int],
   body_subtreenum: wp.array[int],
   body_isdofancestor: wp.array2d[int],
   # Data in:
@@ -447,6 +448,9 @@ def _gravity_force(
   qfrc_gravcomp_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
+  if flg_gravcomp[0] == 0:
+    qfrc_gravcomp_out[worldid, dofid] = 0.0
+    return
   gravity = opt_gravity[worldid % opt_gravity.shape[0]]
 
   # the dof's subtree is the contiguous body range [b, b + body_subtreenum[b])
@@ -764,13 +768,16 @@ def _qfrc_adhesion(nv: int, deterministic: bool = False):
     contact_frame_in: wp.array[wp.mat33],
     contact_geom_in: wp.array[wp.vec2i],
     contact_worldid_in: wp.array[int],
+    contact_type_in: wp.array[int],
     contact_adhesion_in: wp.array[float],
     nacon_in: wp.array[int],
     # Data out:
     qfrc_adhesion_out: wp.array2d[float],
   ):
     cid = wp.tid()
-    if cid >= nacon_in[0]:
+    if cid >= wp.min(nacon_in[0], contact_type_in.shape[0]):
+      return
+    if not (contact_type_in[cid] & ContactType.CONSTRAINT):
       return
 
     adhesion = contact_adhesion_in[cid]
@@ -841,6 +848,7 @@ def _qfrc_passive_kernel(has_fluid: bool, flg_adhesion: bool, gravity_enabled: b
     # Model:
     jnt_actgravcomp: wp.array[int],
     dof_jntid: wp.array[int],
+    flg_gravcomp: wp.array[int],
     # Data in:
     qfrc_spring_in: wp.array2d[float],
     qfrc_damper_in: wp.array2d[float],
@@ -856,8 +864,9 @@ def _qfrc_passive_kernel(has_fluid: bool, flg_adhesion: bool, gravity_enabled: b
 
     # add gravcomp unless added by actuators
     if wp.static(gravity_enabled):
-      if not jnt_actgravcomp[dof_jntid[dofid]]:
-        qfrc_passive += qfrc_gravcomp_in[worldid, dofid]
+      if flg_gravcomp[0] != 0:
+        if not jnt_actgravcomp[dof_jntid[dofid]]:
+          qfrc_passive += qfrc_gravcomp_in[worldid, dofid]
 
     # add fluid force
     if wp.static(has_fluid):
@@ -5739,6 +5748,7 @@ def passive(m: Model, d: Data):
         flex_spring_body_force,
         flex_damper_body_force,
       ],
+      block_dim=m.block_dim.flex_elasticity,
     )
 
     wp.launch(
@@ -5814,6 +5824,7 @@ def passive(m: Model, d: Data):
         m.body_mass,
         m.body_gravcomp,
         m.dof_bodyid,
+        m.flg_gravcomp,
         m.body_subtreenum,
         m.body_isdofancestor,
         d.xipos,
@@ -5923,6 +5934,7 @@ def passive(m: Model, d: Data):
         d.contact.frame,
         d.contact.geom,
         d.contact.worldid,
+        d.contact.type,
         d.contact.adhesion,
         d.nacon,
       ],
@@ -5937,6 +5949,7 @@ def passive(m: Model, d: Data):
     inputs=[
       m.jnt_actgravcomp,
       m.dof_jntid,
+      m.flg_gravcomp,
       d.qfrc_spring,
       d.qfrc_damper,
       d.qfrc_gravcomp,

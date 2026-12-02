@@ -71,7 +71,10 @@ class BlockDim:
     nxn_broadphase: NXN broadphase block dimension (collision_driver)
     convex_ccd: convex CCD kernel block dimension (collision_convex)
     flex_fps: flex contact FPS block dimension (collision_flex)
+    flex_broadphase_bounds: flex bounding box block dimension (collision_flex)
+    flex_bvh_query: flex BVH query block dimension (collision_flex)
     island_dsu: island discovery DSU block dimension (island)
+    flex_elasticity: flex elasticity block dimension (passive)
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
     energy_vel_kinetic: energy velocity kinetic block dimension (sensor)
@@ -81,6 +84,8 @@ class BlockDim:
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     solve_LD_sparse_fused: solve LD sparse fused block dimension (smooth)
+    spatial_geom_tendon: spatial tendon geom wrapping block dimension (smooth)
+    spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
     update_gradient_JTDAJ_sparse: update gradient JTDAJ sparse block dimension (solver)
@@ -95,6 +100,8 @@ class BlockDim:
     warmstart_cost: discrete warmstart cost comparison block dimension (solver)
     contact_jac_sparse: sparse contact Jacobian block dimension (constraint)
     eff_pcg: effective-metric PCG block dimension (derivative)
+    eff_prec_efm0: effective-metric efm0 preconditioner block dimension (derivative)
+    eff_prec_efm0_gemm: effective-metric efm0 GEMM preconditioner block dimension (derivative)
     discrete_free_gyro: discrete free-body gyroscopic solve block dimension (forward)
     render: render block dimension (render)
   """
@@ -106,8 +113,12 @@ class BlockDim:
   convex_ccd: int = 64
   # collision_flex
   flex_fps: int = 256
+  flex_broadphase_bounds: int = 64
+  flex_bvh_query: int = 64
   # island
   island_dsu: int = 32
+  # passive
+  flex_elasticity: int = 32
   # ray
   ray: int = 64
   # sensor
@@ -120,6 +131,9 @@ class BlockDim:
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
   solve_LD_sparse_fused: int = 128
+  # smooth -- spatial tendons
+  spatial_geom_tendon: int = 32
+  spatial_tendon_wrap: int = 32
   # solver
   update_gradient_cholesky: int = 32
   update_gradient_cholesky_blocked: int = 32
@@ -137,6 +151,8 @@ class BlockDim:
   contact_jac_sparse: int = 128
   # derivative
   eff_pcg: int = 128
+  eff_prec_efm0: int = 64
+  eff_prec_efm0_gemm: int = 64
   discrete_free_gyro: int = 128
   # render
   render: int = 64
@@ -351,11 +367,13 @@ class EnableBit(enum.IntFlag):
     ENERGY: energy computation
     INVDISCRETE: discrete-time inverse dynamics
     SLEEP: sleeping
+    SPECULATIVE: speculative contact detection
   """
 
   ENERGY = mujoco.mjtEnableBit.mjENBL_ENERGY
   INVDISCRETE = mujoco.mjtEnableBit.mjENBL_INVDISCRETE
   SLEEP = mujoco.mjtEnableBit.mjENBL_SLEEP
+  SPECULATIVE = mujoco.mjtEnableBit.mjENBL_SPECULATIVE
   # unsupported: OVERRIDE, FWDINV, ISLAND, DIAGEXACT
 
 
@@ -1674,6 +1692,7 @@ class Model:
     Minv_block_adr: offset of the dof's tree block in the packed inverse inertia (nv,)
     Minv_block_dofmax: number of dofs of the largest tree
     flg_adhesion: flag indicating if model has passive adhesion
+    flg_gravcomp: whether any body has non-zero gravcomp
     has_fluid: True if wind, density, or viscosity are non-zero at put_model time
     flg_surfacevel: whether model has non-zero surfacevel
     has_sdf_geom: whether the model contains SDF geoms
@@ -1844,6 +1863,14 @@ class Model:
     flex_rodedge_jnt: twist hinge joint id of each DER chain edge; -1 none  (nflexrodedge,)
     flex_elem_rodedge: (chain edge index, orientation sign) per flex elem   (nflexelem, 2)
     flex_vert_rodelem: incident local element index per flex vertex         (nflexvert,)
+    efm0_disjoint_trees: whether efm0 DOFs occupy trees disjoint from other DOFs
+    efm0_s_dofid: first DOF id of each decoupled efm0 vertex                (nefm0vert,)
+    efm0_s_flexid: flex id of each decoupled efm0 vertex                    (nefm0vert,)
+    efm0_A_inv: padded dense (L^T L)^-1 for GEMM solve                      (nefm0pad, nefm0pad)
+    efm0_K_s_rownnz: number of non-zeros per row in scalar bending matrix   (nefm0vert,)
+    efm0_K_s_rowadr: row start address in scalar bending matrix             (nefm0vert,)
+    efm0_K_s_colind: first DOF column indices in scalar bending matrix      (nefm0sK,)
+    efm0_K_s_val: unscaled scalar bending stiffness entries                 (nefm0sK,)
   """
 
   nq: int
@@ -2288,6 +2315,7 @@ class Model:
   Minv_block_adr: array("nv", int)
   Minv_block_dofmax: int
   flg_adhesion: bool
+  flg_gravcomp: array(1, int)
   has_fluid: bool
   flg_surfacevel: bool
   has_sdf_geom: bool
@@ -2446,6 +2474,14 @@ class Model:
   flex_rodedge_jnt: array("nflexrodedge", int)
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
+  efm0_disjoint_trees: bool
+  efm0_s_dofid: array("nefm0vert", int)
+  efm0_s_flexid: array("nefm0vert", int)
+  efm0_A_inv: array("nefm0pad", "nefm0pad", float)
+  efm0_K_s_rownnz: array("nefm0vert", int)
+  efm0_K_s_rowadr: array("nefm0vert", int)
+  efm0_K_s_colind: array("nefm0sK", int)
+  efm0_K_s_val: array("nefm0sK", float)
 
 
 class ContactType(enum.IntFlag):
@@ -2455,11 +2491,13 @@ class ContactType(enum.IntFlag):
     CONSTRAINT: contact for constraint solver
     SENSOR: contact for collision sensor (GEOMDIST, GEOMNORMAL, GEOMFROMTO)
     PASSIVE: passive contact for effective metric
+    SPECULATIVE: speculative contact active even when dist >= includemargin
   """
 
   CONSTRAINT = 1 << 0
   SENSOR = 1 << 1
   PASSIVE = 1 << 2
+  SPECULATIVE = 1 << 3
 
 
 @dataclasses.dataclass
@@ -2975,6 +3013,8 @@ class SolverContext:
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
   solve_ld_scratch: Optional[wp.array] = None
+  efm0_buf_in: Optional[wp.array] = None
+  efm0_buf_out: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
   # dense elliptic Newton: virtual Hessian rows of cone-state rows (solver._cone_virtual_row)
   cone_coef: Optional[wp.array] = None
@@ -3141,8 +3181,13 @@ class RenderContext:
     splat_bvh_id: Splat BVH id
     splat_group_root: Per-world selected splat BVH root
     splat_count: Number of splats
+    splat_min_transmittance: Remaining transmittance below which Gaussian splat
+      compositing stops
+    splat_depth_transmittance_threshold: Remaining transmittance below which
+      Gaussian splat depth is recorded
     has_reframed_meshes: True iff any mesh BVH uses its authored frame
     any_rgb: True iff any active camera renders RGB
+    any_depth: True iff any active camera renders depth
     any_seg: True iff any active camera renders segmentation
     backend: Ray-casting backend, "warp" or "optix"
     optix: OptiX scene and pipeline when backend is "optix", else None
@@ -3228,8 +3273,11 @@ class RenderContext:
   splat_bvh_id: wp.uint64
   splat_group_root: array("nworld", int)
   splat_count: int
+  splat_min_transmittance: float
+  splat_depth_transmittance_threshold: float
   has_reframed_meshes: bool = False
   any_rgb: bool = False
+  any_depth: bool = False
   any_seg: bool = False
   geom_ray_types: tuple = ()
   backend: str = "warp"
