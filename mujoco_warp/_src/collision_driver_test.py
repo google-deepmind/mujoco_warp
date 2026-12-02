@@ -722,6 +722,8 @@ class CollisionTest(parameterized.TestCase):
     for sm_count in (device.sm_count, 1):
       with mock.patch.object(device, "sm_count", sm_count):
         nrow = collision_convex._ccd_scratch_rows(m, d)
+        d.contact.pos.fill_(wp.inf)
+        d.contact.dist.fill_(wp.inf)
         mjw.collision(m, d)
       nacon = d.nacon.numpy()[0]
       worldid, pos, dist = d.contact.worldid.numpy()[:nacon], d.contact.pos.numpy()[:nacon], d.contact.dist.numpy()[:nacon]
