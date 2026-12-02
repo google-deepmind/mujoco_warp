@@ -55,10 +55,10 @@ from datetime import timezone
 from pathlib import Path
 from typing import Iterable
 
+from common import benchmark_outputs
 from common import clone_if_needed
 from common import ensure_pinned_clone
 from common import git
-from common import uv_run
 
 _ARGS = None  # module level variable that gets populated with argparse results
 
@@ -154,7 +154,10 @@ def _run_benchmark(bm: dict, input_dir: Path, *, mock: bool) -> dict:
       else:
         cmd.append(f"--{field}={value}")
 
-  return json.loads(uv_run(*cmd, cwd=input_dir).stdout)
+  metrics = {}
+  for output in benchmark_outputs(cmd, input_dir):
+    metrics.update(json.loads(output))
+  return metrics
 
 
 def _sweep(input_dir: str, output_dir: str):
