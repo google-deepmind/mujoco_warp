@@ -1643,6 +1643,82 @@ class ForwardTest(parameterized.TestCase):
 
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse")
 
+  @parameterized.parameters(IntegratorType.EULER, IntegratorType.DISCRETE)
+  def test_step_out_of_place_sleep(self, integrator):
+    """Out-of-place step matches in-place across sleep and wake transitions."""
+    mjm, _, m, d_in = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01" sleep_tolerance="0.05">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1"/>
+          <body name="sleeper" pos="0 0 0.1">
+            <freejoint/>
+            <geom type="sphere" size="0.1" mass="1"/>
+          </body>
+          <body name="striker" pos="0 0 0.42">
+            <freejoint/>
+            <geom type="sphere" size="0.08" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.integrator": integrator},
+    )
+    d_fresh = mjw.make_data(mjm)
+    d_pp = [mjw.make_data(mjm), mjw.make_data(mjm)]
+    for d in (d_in, d_fresh, d_pp[0]):
+      d.qpos.assign(mjm.qpos0[None])
+      d.qvel.zero_()
+      mjw.forward(m, d)
+
+    fields = (
+      "qpos",
+      "qvel",
+      "qacc",
+      "nacon",
+      "tree_asleep",
+      "tree_awake",
+      "ntree_awake",
+      "body_awake",
+      "nbody_awake",
+      "nv_awake",
+      "M",
+      "qLD",
+      "qHLD",
+    )
+    saw_asleep = False
+    saw_woken = False
+    for step_idx in range(21):
+      mjw.step(m, d_in)
+      d_next = mjw.make_data(mjm)
+      mjw.step(m, d_fresh, d_next)
+      d_fresh = d_next
+      d_cur = d_pp[(step_idx + 1) & 1]
+      mjw.step(m, d_pp[step_idx & 1], d_cur)
+
+      sleeper_awake = int(d_in.tree_awake.numpy()[0, 0])
+      if sleeper_awake == 0:
+        saw_asleep = True
+      elif saw_asleep:
+        saw_woken = True
+
+      for name in fields:
+        ref = getattr(d_in, name).numpy()
+        np.testing.assert_array_equal(getattr(d_fresh, name).numpy(), ref, err_msg=f"fresh {name} at step {step_idx}")
+        np.testing.assert_array_equal(getattr(d_cur, name).numpy(), ref, err_msg=f"ping-pong {name} at step {step_idx}")
+
+    self.assertTrue(saw_asleep, "expected sleeper tree to fall asleep")
+    self.assertTrue(saw_woken, "expected sleeper tree to wake on impact")
+
+  def test_testspeed_includes_step(self):
+    """step() must remain discoverable by testspeed despite its optional d_out parameter."""
+    import mujoco_warp.testspeed as testspeed
+
+    self.assertIn("step", testspeed._FUNCS)
+
 
 class DCMotorTest(parameterized.TestCase):
   def test_dcmotor_stateless_steady_state(self):
