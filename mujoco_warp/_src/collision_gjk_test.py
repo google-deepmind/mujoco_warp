@@ -1310,10 +1310,12 @@ class GJKTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <asset>
+          <mesh name="tetrahedron" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
           <mesh name="antiprism" vertex="0 0 1  .9165 0 .4  0 .9165 .4  -.9165 0 .4  0 -.9165 .4
                                          0 0 -1  .6481 .6481 -.4  -.6481 .6481 -.4  -.6481 -.6481 -.4  .6481 -.6481 -.4"/>
         </asset>
         <worldbody>
+          <geom type="mesh" mesh="tetrahedron"/>
           <geom type="mesh" mesh="antiprism"/>
         </worldbody>
       </mujoco>
@@ -1322,7 +1324,9 @@ class GJKTest(parameterized.TestCase):
 
     @wp.kernel(module="unique", enable_backward=False)
     def _support_kernel(
+      mesh_vertadr: wp.array[int],
       mesh_vertnum: wp.array[int],
+      mesh_graphadr: wp.array[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_graphvert: wp.array[wp.vec3],
@@ -1332,22 +1336,22 @@ class GJKTest(parameterized.TestCase):
       geom = Geom()
       geom.pos = wp.vec3(0.0)
       geom.rot = wp.identity(n=3, dtype=float)
-      geom.vertadr = 0
-      geom.vertnum = mesh_vertnum[0]
+      geom.vertadr = mesh_vertadr[1]
+      geom.vertnum = mesh_vertnum[1]
       geom.vert = mesh_vert
-      geom.graphadr = 0
+      geom.graphadr = mesh_graphadr[1]
       geom.graph = mesh_graph
       geom.graphvert = mesh_graphvert
       geom.index = index - 1  # -1: no warm start
-      sp = support(geom, GeomType.MESH, wp.normalize(mesh_vert[vertid]))
+      sp = support(geom, GeomType.MESH, wp.normalize(mesh_vert[geom.vertadr + vertid]))
       vertex_index_out[vertid, index] = sp.vertex_index
 
-    nvert = m.mesh_vert.shape[0]
+    nvert = m.mesh_vertnum.numpy()[1]
     vertex_index = wp.empty((nvert, nvert + 1), dtype=int)
     wp.launch(
       _support_kernel,
       dim=vertex_index.shape,
-      inputs=[m.mesh_vertnum, m.mesh_vert, m.mesh_graph, m.mesh_graphvert],
+      inputs=[m.mesh_vertadr, m.mesh_vertnum, m.mesh_graphadr, m.mesh_vert, m.mesh_graph, m.mesh_graphvert],
       outputs=[vertex_index],
     )
     np.testing.assert_array_equal(vertex_index.numpy(), np.tile(np.arange(nvert)[:, None], (1, nvert + 1)))
