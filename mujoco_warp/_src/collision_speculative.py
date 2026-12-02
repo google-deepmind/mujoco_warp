@@ -31,6 +31,7 @@ from mujoco_warp._src.collision_core import set_mesh_poly
 from mujoco_warp._src.collision_core import write_contact_entry
 from mujoco_warp._src.collision_gjk import GJKResult
 from mujoco_warp._src.collision_gjk import gjk
+from mujoco_warp._src.collision_gjk import gjk_direction
 from mujoco_warp._src.collision_gjk import gjk_simplex_features
 from mujoco_warp._src.collision_gjk import multicontact_from_features
 from mujoco_warp._src.collision_gjk import support
@@ -157,39 +158,6 @@ def _eval_plane_dist(
 
 
 @wp.func
-def _feature_normal(normal: wp.vec3, res: GJKResult) -> wp.vec3:
-  """The normal of the closest features: a face, or two edges, of a triangle simplex, else normal.
-
-  The witness points' difference loses precision at the small distances the advancement reaches;
-  the features' geometry does not.
-  """
-  if res.dim != 3:
-    return normal
-  i1 = res.simplex_index1
-  i2 = res.simplex_index2
-  # smooth geoms have no vertex indices
-  if i1[0] < 0 or i1[1] < 0 or i1[2] < 0 or i2[0] < 0 or i2[1] < 0 or i2[2] < 0:
-    return normal
-  n1 = 1 + int(i1[1] != i1[0]) + int(i1[2] != i1[0] and i1[2] != i1[1])
-  n2 = 1 + int(i2[1] != i2[0]) + int(i2[2] != i2[0] and i2[2] != i2[1])
-  n = wp.vec3(0.0)
-  if n1 == 3:
-    n = wp.cross(res.simplex1[1] - res.simplex1[0], res.simplex1[2] - res.simplex1[0])
-  elif n2 == 3:
-    n = wp.cross(res.simplex2[1] - res.simplex2[0], res.simplex2[2] - res.simplex2[0])
-  elif n1 == 2 and n2 == 2:
-    # the second vertex of each edge: the simplex entry that differs from the first
-    e1 = wp.where(i1[1] != i1[0], res.simplex1[1], res.simplex1[2]) - res.simplex1[0]
-    e2 = wp.where(i2[1] != i2[0], res.simplex2[1], res.simplex2[2]) - res.simplex2[0]
-    n = wp.cross(e1, e2)
-  nn = wp.norm_l2(n)
-  if nn <= MJ_MINVAL:
-    return normal
-  n = n / nn
-  return wp.where(wp.dot(n, normal) < 0.0, -n, n)
-
-
-@wp.func
 def _eval_geom_pair_dist(
   # In:
   obj1: Geom,
@@ -259,7 +227,7 @@ def _eval_geom_pair_dist(
       diff = x2 - x1
       dnorm = wp.norm_l2(diff)
       if dnorm > MJ_MINVAL:
-        normal = _feature_normal(diff / dnorm, res)
+        normal = gjk_direction(diff, dnorm, res.simplex, res.dim)
     x1 = x1 + r1 * normal
     x2 = x2 - r2 * normal
 
