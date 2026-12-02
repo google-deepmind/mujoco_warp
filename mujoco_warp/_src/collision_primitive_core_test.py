@@ -892,6 +892,23 @@ class BoxBoxTest(parameterized.TestCase):
     # Each clipped vertex combines one incident edge (bits 0-3) and one reference edge.
     self.assertCountEqual(candidates, [1 | 32, 1 | 64, 2 | 32, 2 | 128, 4 | 16, 4 | 128, 8 | 16, 8 | 64])
 
+  def test_box_box_vertex_on_clip_plane(self):
+    """Perpendicular clips retain both boundary bits when an input vertex is on a plane."""
+    # The incident square has vertices at (+/-.25, -/+1.75) and (+/-1.75, +/-.25).
+    # Two vertices lie exactly on x = +/-.25, next to vertices outside those clip planes.
+    rot2 = np.array([[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]])
+    dist, pos, normal, candidates, feature = self._run_box_box(
+      np.zeros(3), np.eye(3), np.array([0.25, 1.0, 0.1]), np.array([0.0, 0.0, 0.19]), rot2, np.array([1.25, 1.25, 0.1])
+    )
+
+    np.testing.assert_allclose(dist, [-0.01] * 4, atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, 0.0, 1.0], atol=1e-6)
+    np.testing.assert_array_equal(feature, [2, 1, 4])
+    order = np.lexsort((pos[:, 1], pos[:, 0]))
+    np.testing.assert_allclose(pos[order], [[x, y, 0.095] for x in (-0.25, 0.25) for y in (-1.0, 1.0)], atol=1e-6)
+    # Each point is now at the intersection of two reference boundaries.
+    np.testing.assert_array_equal(candidates[order], [32 | 128, 32 | 64, 16 | 128, 16 | 64])
+
   @parameterized.parameters(-1, 1)
   def test_box_box_edge_edge(self, side):
     """Crossed edges have a single contact at the midpoint of the closest points."""

@@ -665,10 +665,10 @@ def _box_box_clip(
     dp = d[k]
     dq = d[k1]
 
-    # emit p if inside
+    # emit p if inside, retaining its boundary for subsequent clips
     if dp <= 0.0 and nout < _BOXBOX_MAXVERT:
       out[nout] = poly[k]
-      out_candidates[nout] = candidates[k]
+      out_candidates[nout] = candidates[k] | wp.where(dp == 0.0, boundary, 0)
       nout += 1
 
     # emit intersection if the edge strictly crosses the plane
