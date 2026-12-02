@@ -543,40 +543,51 @@ class IslandSolverTest(parameterized.TestCase):
       adr, nrow = adr.numpy()[0, : max(n, ng)], nrow.numpy()[0, : max(n, ng)]
       self.assertLessEqual((adr + nrow)[nrow > 0].max(), njmax)
 
-  def test_nefc_overflow_sleep(self):
-    """The island that nefc overflow merges the others into sleeps only if all its trees do."""
-    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
-    _, _, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option jacobian="sparse">
-          <flag sleep="enable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="5 5 .1"/>
-          <body pos="0 2 1">
-            <joint type="hinge" axis="0 0 1" frictionloss=".05"/>
-            <geom type="capsule" fromto="0 0 0 .5 0 0" size=".05"/>
+  def test_sleeping_island(self):
+    """A sleeping island keeps sparse rows; merged with awake ones by nefc overflow, it's solved."""
+    mjm = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <option jacobian="sparse">
+        <flag sleep="enable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="5 5 .1"/>
+        <body pos="0 2 1">
+          <joint type="hinge" axis="0 0 1" frictionloss=".05"/>
+          <geom type="capsule" fromto="0 0 0 .5 0 0" size=".05"/>
+        </body>
+        <replicate count="4" offset="1 0 0">
+          <body pos="0 0 .099">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
           </body>
-          <replicate count="4" offset="1 0 0">
-            <body pos="0 0 .3">
-              <freejoint/>
-              <geom type="box" size=".1 .1 .1"/>
-            </body>
-          </replicate>
-        </worldbody>
-      </mujoco>
-      """,
-      njmax=24,
-    )
+        </replicate>
+      </worldbody>
+    </mujoco>
+    """)
+    mjd = mujoco.MjData(mjm)
+    # put_data checks njmax against MuJoCo's rows: its state without the boxes' contacts
+    disableflags = mjm.opt.disableflags
+    mjm.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT
+    mujoco.mj_forward(mjm, mjd)
+    mjm.opt.disableflags = disableflags
+    m = mjw.put_model(mjm)
     self.assertTrue(island.island_rows(m))
-    # the hinge (the first tree) falls asleep before the boxes land
-    for _ in range(130):
-      mjw.step(m, d)
-    self.assertEqual(d.tree_awake.numpy()[0, 0], 0)
-    self.assertGreater(d.nefc.numpy()[0], d.njmax)
-    self.assertEqual(d.nisland.numpy()[0], 1)
-    self.assertGreater(np.abs(d.efc.force.numpy()[0]).max(), 0.0)
+    for njmax in (128, 24):
+      # the hinge (the first tree, and the first island) sleeps
+      mjd.tree_asleep[0] = 0
+      d = mjw.put_data(mjm, mjd, njmax=njmax)
+      mjw.forward(m, d)
+      self.assertEqual(d.tree_awake.numpy()[0, 0], 0)
+      if d.nefc.numpy()[0] <= njmax:
+        g = island.group_buffers(m, d)
+        ngroup = g.ngroup.numpy()[0]
+        asleep = g.group_asleep.numpy()[0, :ngroup]
+        self.assertFalse(g.group_dense.numpy()[0, :ngroup][asleep, 0].any())
+      else:
+        self.assertEqual(d.nisland.numpy()[0], 1)
+        self.assertGreater(np.abs(d.efc.force.numpy()[0]).max(), 0.0)
+    self.assertGreater(d.nefc.numpy()[0], njmax)
 
   @parameterized.parameters(True, False)
   def test_limit_both_sides(self, dense):
@@ -860,7 +871,7 @@ class IslandSolverTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
     mjw.forward(m, d)
     np.testing.assert_array_equal(d.tree_island.numpy()[0], (0, 0, 1))
-    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-5, atol=1e-3)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-5, atol=1e-5)
 
   def test_no_trees(self):
     """A sleeping model without trees has no islands to solve."""
