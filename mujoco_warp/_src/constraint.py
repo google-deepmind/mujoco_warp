@@ -658,6 +658,15 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
   return kernel
 
 
+@wp.func
+def _joint_polynomial(data: vec12, x: float) -> tuple[float, float]:
+  """Returns a joint equality's polynomial value and slope."""
+  # Horner's method for polynomials
+  value = data[0] + x * (data[1] + x * (data[2] + x * (data[3] + x * data[4])))
+  slope = data[1] + x * (2.0 * data[2] + x * (3.0 * data[3] + x * 4.0 * data[4]))
+  return value, slope
+
+
 @cache_kernel
 def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -753,9 +762,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
       dofadr2 = jnt_dofadr[jntid_2]
       dif = qpos_in[worldid, qposadr2] - qpos0[qpos0_id, qposadr2]
 
-      # Horner's method for polynomials
-      rhs = data[0] + dif * (data[1] + dif * (data[2] + dif * (data[3] + dif * data[4])))
-      deriv_2 = data[1] + dif * (2.0 * data[2] + dif * (3.0 * data[3] + dif * 4.0 * data[4]))
+      rhs, deriv_2 = _joint_polynomial(data, dif)
 
       pos = qpos_in[worldid, qposadr1] - qpos0[qpos0_id, qposadr1] - rhs
       Jqvel = qvel_in[worldid, dofadr1] - qvel_in[worldid, dofadr2] * deriv_2

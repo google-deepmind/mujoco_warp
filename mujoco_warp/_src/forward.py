@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import dataclasses
 from typing import Optional, Tuple
 
 import warp as wp
@@ -36,6 +37,7 @@ from mujoco_warp._src.support import next_act
 from mujoco_warp._src.support import xfrc_accumulate
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
+from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import BroadphaseType
 from mujoco_warp._src.types import CtrlInput
@@ -60,6 +62,76 @@ from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
 wp.set_module_options({"enable_backward": False})
+
+
+@wp.func
+def next_position(
+  # Data in:
+  qpos_in: wp.array2d[float],
+  # In:
+  jnttype: int,
+  qpos_adr: int,
+  timestep: float,
+  worldid: int,
+  qvel_lin: wp.vec3,
+  qvel_ang: wp.vec3,
+  # Data out:
+  qpos_out: wp.array2d[float],
+):
+  """Per-joint semi-implicit position integration from velocity values."""
+  if jnttype == JointType.FREE:
+    qpos_pos = wp.vec3(qpos_in[worldid, qpos_adr], qpos_in[worldid, qpos_adr + 1], qpos_in[worldid, qpos_adr + 2])
+    qpos_new = qpos_pos + timestep * qvel_lin
+
+    qpos_quat = wp.quat(
+      qpos_in[worldid, qpos_adr + 3],
+      qpos_in[worldid, qpos_adr + 4],
+      qpos_in[worldid, qpos_adr + 5],
+      qpos_in[worldid, qpos_adr + 6],
+    )
+    qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
+
+    qpos_out[worldid, qpos_adr + 0] = qpos_new[0]
+    qpos_out[worldid, qpos_adr + 1] = qpos_new[1]
+    qpos_out[worldid, qpos_adr + 2] = qpos_new[2]
+    qpos_out[worldid, qpos_adr + 3] = qpos_quat_new[0]
+    qpos_out[worldid, qpos_adr + 4] = qpos_quat_new[1]
+    qpos_out[worldid, qpos_adr + 5] = qpos_quat_new[2]
+    qpos_out[worldid, qpos_adr + 6] = qpos_quat_new[3]
+
+  elif jnttype == JointType.BALL:
+    qpos_quat = wp.quat(
+      qpos_in[worldid, qpos_adr + 0],
+      qpos_in[worldid, qpos_adr + 1],
+      qpos_in[worldid, qpos_adr + 2],
+      qpos_in[worldid, qpos_adr + 3],
+    )
+    qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
+
+    qpos_out[worldid, qpos_adr + 0] = qpos_quat_new[0]
+    qpos_out[worldid, qpos_adr + 1] = qpos_quat_new[1]
+    qpos_out[worldid, qpos_adr + 2] = qpos_quat_new[2]
+    qpos_out[worldid, qpos_adr + 3] = qpos_quat_new[3]
+
+  else:  # HINGE / SLIDE
+    qpos_out[worldid, qpos_adr] = qpos_in[worldid, qpos_adr] + timestep * qvel_lin[0]
+
+
+@wp.func
+def next_velocity(
+  # Model:
+  opt_timestep: wp.array[float],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  qacc_in: wp.array2d[float],
+  # In:
+  worldid: int,
+  dofid: int,
+  qacc_scale_in: float,
+) -> float:
+  """Returns the next velocity for one dof (value only, not written to qvel)."""
+  timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+  return qvel_in[worldid, dofid] + qacc_scale_in * qacc_in[worldid, dofid] * timestep
 
 
 def check_discrete(m: Model):
@@ -126,51 +198,20 @@ def _next_position(enable_sleep: bool = False):
         return
 
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-
     jnttype = jnt_type[jntid]
     qpos_adr = jnt_qposadr[jntid]
     dof_adr = jnt_dofadr[jntid]
-    qpos = qpos_in[worldid]
-    qpos_next = qpos_out[worldid]
     qvel = qvel_in[worldid]
-
+    qvel_lin, qvel_ang = wp.vec3(), wp.vec3()
     if jnttype == JointType.FREE:
-      qpos_pos = wp.vec3(qpos[qpos_adr], qpos[qpos_adr + 1], qpos[qpos_adr + 2])
       qvel_lin = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
-
-      qpos_new = qpos_pos + timestep * qvel_lin
-
-      qpos_quat = wp.quat(
-        qpos[qpos_adr + 3],
-        qpos[qpos_adr + 4],
-        qpos[qpos_adr + 5],
-        qpos[qpos_adr + 6],
-      )
       qvel_ang = wp.vec3(qvel[dof_adr + 3], qvel[dof_adr + 4], qvel[dof_adr + 5]) * qvel_scale_in
-
-      qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
-
-      qpos_next[qpos_adr + 0] = qpos_new[0]
-      qpos_next[qpos_adr + 1] = qpos_new[1]
-      qpos_next[qpos_adr + 2] = qpos_new[2]
-      qpos_next[qpos_adr + 3] = qpos_quat_new[0]
-      qpos_next[qpos_adr + 4] = qpos_quat_new[1]
-      qpos_next[qpos_adr + 5] = qpos_quat_new[2]
-      qpos_next[qpos_adr + 6] = qpos_quat_new[3]
-
     elif jnttype == JointType.BALL:
-      qpos_quat = wp.quat(qpos[qpos_adr + 0], qpos[qpos_adr + 1], qpos[qpos_adr + 2], qpos[qpos_adr + 3])
       qvel_ang = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
-
-      qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
-
-      qpos_next[qpos_adr + 0] = qpos_quat_new[0]
-      qpos_next[qpos_adr + 1] = qpos_quat_new[1]
-      qpos_next[qpos_adr + 2] = qpos_quat_new[2]
-      qpos_next[qpos_adr + 3] = qpos_quat_new[3]
-
-    else:  # if jnt_type in (JointType.HINGE, JointType.SLIDE):
-      qpos_next[qpos_adr] = qpos[qpos_adr] + timestep * qvel[dof_adr] * qvel_scale_in
+    else:
+      qpos_out[worldid, qpos_adr] = qpos_in[worldid, qpos_adr] + timestep * qvel[dof_adr] * qvel_scale_in
+      return
+    next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
 
   return kernel
 
@@ -204,7 +245,6 @@ def _next_velocity(
       if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
         return
 
-    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
     qacc = qacc_step_in[worldid, dofid] if wp.static(separate_qacc) else qacc_in[worldid, dofid]
     if wp.static(check_badqacc):
       # check pre-integration d.qacc for bad values (NaN, Inf, or > MJ_MAXVAL)
@@ -218,7 +258,10 @@ def _next_velocity(
             worldid,
             dofid,
           )
-    qvel_out[worldid, dofid] = qvel_in[worldid, dofid] + qacc_scale_in * qacc * timestep
+    if wp.static(separate_qacc):
+      qvel_out[worldid, dofid] = next_velocity(opt_timestep, qvel_in, qacc_step_in, worldid, dofid, qacc_scale_in)
+    else:
+      qvel_out[worldid, dofid] = next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofid, qacc_scale_in)
 
   return kernel
 
@@ -2922,12 +2965,13 @@ def implicit(m: Model, d: Data):
 
 
 @event_scope
-def fwd_kinematics(m: Model, d: Data):
+def fwd_kinematics(m: Model, d: Data, *, bc: Optional[BackwardContext] = None):
   """Kinematics-dependent computations.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
+    bc: Optional workspace retained for the recorded backward call.
   """
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
   if sleep_enabled:
@@ -3124,6 +3168,18 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
     derivative.eff_shift(m, d)
 
 
+@wp.func
+def _scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float) -> float:
+  """Returns the rate for scalar actuator dynamics."""
+  if dyntype == DynType.INTEGRATOR:
+    return control
+  if dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
+    return (control - activation) / wp.max(dynprm[0], MJ_MINVAL)
+  if dyntype == DynType.MUSCLE:
+    return util_misc.muscle_dynamics(control, activation, dynprm)
+  return 0.0
+
+
 @wp.kernel
 def _actuator_force(
   # Model:
@@ -3200,19 +3256,14 @@ def _actuator_force(
     act_last = act_first + actuator_actnum[uid] - 1
     dynprm = actuator_dynprm[worldid % actuator_dynprm.shape[0], uid]
 
-    if dyntype == DynType.INTEGRATOR:
-      act_dot = ctrl
-    elif dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
+    if (
+      dyntype == DynType.INTEGRATOR or dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT or dyntype == DynType.MUSCLE
+    ):
       act = act_in[worldid, act_last]
-      # rotational setpoint: filter toward the representative nearest the current act
-      u_filter = ctrl
-      if period > 0.0:
-        u_filter -= period * wp.round((u_filter - act) / period)
-      act_dot = (u_filter - act) / wp.max(dynprm[0], MJ_MINVAL)
-    elif dyntype == DynType.MUSCLE:
-      dynprm = actuator_dynprm[worldid % actuator_dynprm.shape[0], uid]
-      act = act_in[worldid, act_last]
-      act_dot = util_misc.muscle_dynamics(ctrl, act, dynprm)
+      # Rotational filters use the setpoint representative nearest the current activation.
+      if (dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT) and period > 0.0:
+        ctrl -= period * wp.round((ctrl - act) / period)
+      act_dot = _scalar_act_dot(dyntype, dynprm, ctrl, act)
     elif dyntype == DynType.DCMOTOR:
       slots = util_misc.dcmotor_slots(dynprm, gainprm)
       adr = act_first
@@ -3945,19 +3996,109 @@ def discrete(m: Model, d: Data):
   _advance(m, d, d.qacc)
 
 
-@event_scope
-def step(m: Model, d: Data):
-  """Advance simulation."""
-  forward(m, d)
+# Persistent inputs copied out of place; forward(m, d_out) normally recomputes the rest.
+_STEP_STATE_FIELDS = (
+  "qpos",
+  "qvel",
+  "act",
+  "history",
+  "plastic",
+  "ctrl",
+  "qfrc_applied",
+  "xfrc_applied",
+  "mocap_pos",
+  "mocap_quat",
+  "eq_active",
+  "userdata",
+  "time",
+  # Other fields copied by _copy_state for warmstarting, sleeping, or skipped forward stages:
+  # "qacc_warmstart",
+  # "qacc_smooth",
+  # "qLD",
+  # "qLDiagInv",
+  # "qHLD",
+  # "qHDiagInv",
+  # "tree_asleep",
+  # "tree_awake",
+  # "nacon",
+  # "ncollision",
+  # "contact",
+)
 
+
+def _copy_state(m: Model, d: Data, d_out: Data):
+  """Copies step inputs and values retained by skipped forward stages."""
+  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  skip_smooth = smooth.skip_qacc_smooth(m, d_out)
+  for name in _STEP_STATE_FIELDS:
+    src = getattr(d, name)
+    if src.size:
+      wp.copy(getattr(d_out, name), src)
+  if not (m.opt.disableflags & DisableBit.WARMSTART):
+    wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
+  if skip_smooth:
+    wp.copy(d_out.qacc_smooth, d.qacc_smooth)
+  if skip_smooth or sleep_enabled:
+    # Factorization skips sleeping blocks and disabled smooth solves.
+    wp.copy(d_out.qLD, d.qLD)
+    wp.copy(d_out.qLDiagInv, d.qLDiagInv)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      wp.copy(d_out.qHLD, d.qHLD)
+      wp.copy(d_out.qHDiagInv, d.qHDiagInv)
+  if sleep_enabled:
+    # Sleep bookkeeping is refreshed only on transitions; dynamics skip sleeping trees.
+    for name in (
+      "tree_asleep",
+      "tree_awake",
+      "ntree_awake",
+      "nbody_awake",
+      "nv_awake",
+      "body_awake",
+      "body_awake_ind",
+      "dof_awake_ind",
+      "crb",
+      "M",
+      "cvel",
+      "cdof_dot",
+    ):
+      src = getattr(d, name)
+      if src.size:
+        wp.copy(getattr(d_out, name), src)
+    if m.opt.integrator == IntegratorType.IMPLICIT:
+      wp.copy(d_out.qLU, d.qLU)
+  if not m.opt.run_collision_detection:
+    # Contacts are caller-provided inputs when collision detection is skipped.
+    wp.copy(d_out.nacon, d.nacon)
+    wp.copy(d_out.ncollision, d.ncollision)
+    for field in dataclasses.fields(d.contact):
+      src = getattr(d.contact, field.name)
+      if src.size:
+        wp.copy(getattr(d_out.contact, field.name), src)
+
+
+@event_scope
+def step(m: Model, d: Data, d_out: Optional[Data] = None, *, bc: Optional[BackwardContext] = None):
+  """Advance simulation: in place (d_out=None) or out-of-place d -> d_out, leaving d untouched.
+
+  Under a wp.Tape, requires distinct input/output Data and records one analytic adjoint
+  (d_out.grad -> d.grad). Preserve input state and output intermediates until backward,
+  or restore them before backward. Pass bc to reuse a preallocated backward workspace.
+  """
+  inplace = d_out is None
+  if inplace:
+    d_out = d
+
+  if not inplace:
+    _copy_state(m, d, d_out)
+  forward(m, d_out)
   if m.opt.integrator == IntegratorType.EULER:
-    euler(m, d)
+    euler(m, d_out)
   elif m.opt.integrator == IntegratorType.RK4:
-    rungekutta4(m, d)
+    rungekutta4(m, d_out)
   elif m.opt.integrator in (IntegratorType.IMPLICITFAST, IntegratorType.IMPLICIT):
-    implicit(m, d)
+    implicit(m, d_out)
   elif m.opt.integrator == IntegratorType.DISCRETE:
-    discrete(m, d)
+    discrete(m, d_out)
   else:
     raise NotImplementedError(f"integrator {m.opt.integrator} not implemented.")
 

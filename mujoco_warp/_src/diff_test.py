@@ -1036,7 +1036,7 @@ class DiffApiTest(parameterized.TestCase):
         np.testing.assert_allclose(grad[i], (loss_plus - loss_minus) / (2.0 * eps), rtol=1e-3, atol=1e-4)
 
   def test_graph_capture(self):
-    # Native and custom rules can be captured in a CUDA graph with their backward, skipping
+    # Native and custom rules can be captured in a CUDA graph with their backward, validating
     # supported while capturing, whether the gradients were allocated by a warm-up or by the first
     # promotion inside the capture; the captured tape.zero() keeps replays from accumulating:
     calls = []
@@ -1076,7 +1076,7 @@ class DiffApiTest(parameterized.TestCase):
         wp.capture_launch(capture.graph)
       np.testing.assert_allclose(d_new.qvel.numpy(), 1.0)
       np.testing.assert_allclose(d_new.qpos.grad.numpy(), 6.0)
-    self.assertLen(calls, 2)
+    self.assertLen(calls, 6)
 
     # Nonlinear checkpoint replay in eager mode and inside a captured CUDA graph:
     def square_fn(x, y):

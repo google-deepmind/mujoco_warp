@@ -3285,3 +3285,117 @@ class RenderContext:
   backend: str = "warp"
   optix: Optional[OptixScene] = None
   _megakernel: Optional[wp.Kernel] = None
+
+
+@dataclasses.dataclass
+class BackwardContext:
+  """Reusable solver, replay data, and array workspace for a step backward.
+
+  adj_* fields hold cotangents. res_* fields hold residual VJPs (dr/dx)^T lam, which enter input
+  gradients with a minus sign. Cotangent arrays are named adj_x and local cotangent values x_bar.
+
+  Attributes:
+    solver_ctx: Newton workspace that factors H and solves H lam = adj_qacc
+    scratch: private Data for replayed kinematics and backward intermediates
+    adj_qpos: qpos cotangent from integration and kinematics               (nworld, nq)
+    adj_qvel: qvel cotangent from integration and smooth forces            (nworld, nv)
+    adj_qacc: cotangent of the acceleration that advances the state        (nworld, nv)
+    adj_mocap_pos: mocap_pos cotangent                                     (nworld, nmocap, 3)
+    adj_mocap_quat: mocap_quat cotangent                                   (nworld, nmocap, 4)
+    res_qpos: qpos residual VJP                                            (nworld, nq)
+    res_qvel: qvel residual VJP                                            (nworld, nv)
+    adj_efc_pos: efc.pos cotangent from the contact residual               (nworld, njmax)
+    adj_contact_pos: contact.pos cotangent from the contact residual       (naconmax, 3)
+    adj_contact_frame: contact.frame cotangent from the contact residual   (naconmax, 3, 3)
+    adj_xipos: xipos cotangent                                             (nworld, nbody, 3)
+    adj_xiquat: xiquat cotangent                                           (nworld, nbody, 4)
+    adj_subtree_com: subtree_com cotangent                                 (nworld, nbody, 3)
+    adj_cinert: cinert cotangent                                           (nworld, nbody, 10)
+    adj_cvel: cvel cotangent                                               (nworld, nbody, 6)
+    adj_cdof: cdof cotangent                                               (nworld, nv, 6)
+    adj_cdof_dot: cdof_dot cotangent                                       (nworld, nv, 6)
+    qDeriv: M - dt * dqfrc_smooth/dqvel, then the integrator matrix Q      (nworld, nC)
+    qLD: factor of Q                                                       (nworld, qld_total)
+    qLDiagInv: reciprocal diagonal of the Q factor                         (nworld, nv)
+    qacc_advance: Q^-1 M qacc, the acceleration that advances the state    (nworld, nv)
+    y_remap: Q^-1 adj_qacc                                                 (nworld, nv)
+    adj_qacc_root: M y_remap, the constraint solver qacc cotangent         (nworld, nv)
+    w_dir: qacc - qacc_advance                                             (nworld, nv)
+    damp_deriv: velocity derivative of dof and actuator damping            (nworld, nv)
+    Ma: M qacc, the Euler damping solve right-hand side                    (nworld, nv)
+    res_geom_xpos: geom_xpos contact residual VJP                          (nworld, ngeom, 3)
+    res_geom_xquat: geom_xquat contact residual VJP                        (nworld, ngeom, 4)
+    contact_res_dof: contact residual VJP in dof space                     (nworld, nv)
+    contact_ceff: root COM cotangent for the contact kinematics VJP        (nworld, nbody, 3)
+    res_dof: non-contact constraint residual VJP in dof space              (nworld, nv)
+    qLU: M - dt * dqfrc_smooth/dqvel in D layout, for the qvel VJP         (nworld, nD)
+    adj_dof: implicitfast free-body qpos cotangent in dof space            (nworld, nv)
+    res_dof_frictionloss: dof_frictionloss residual VJP                    (*, nv)
+    res_dof_solref: dof_solref residual VJP                                (*, nv, mjNREF)
+    res_dof_solimp: dof_solimp residual VJP                                (*, nv, mjNIMP)
+    res_eq_solref: eq_solref residual VJP                                  (*, neq, mjNREF)
+    res_eq_solimp: eq_solimp residual VJP                                  (*, neq, mjNIMP)
+    res_jnt_solref: jnt_solref residual VJP                                (*, njnt, mjNREF)
+    res_jnt_solimp: jnt_solimp residual VJP                                (*, njnt, mjNIMP)
+    smooth_res_dof: smooth-force residual VJP in dof space                 (nworld, nv)
+    smooth_cv_adj_cdof: standalone com-velocity reverse cdof cotangent     (nworld, nv, 6)
+    smooth_h: com-velocity reverse cotangent of a dof's pre-joint velocity (nworld, nv, 6)
+    smooth_k: com-velocity reverse direct cdof cotangent                   (nworld, nv, 6)
+    smooth_H: per-body sum of smooth_h                                     (nworld, nbody, 6)
+    smooth_W: subtree sum of cvel cotangents plus descendant smooth_H      (nworld, nbody, 6)
+    smooth_ceff: root COM cotangent for the smooth kinematics VJP          (nworld, nbody, 3)
+    res_body_mass: body_mass residual VJP                                  (*, nbody)
+    res_body_inertia: body_inertia residual VJP                            (*, nbody, 3)
+  """
+
+  solver_ctx: SolverContext
+  scratch: Data
+  adj_qpos: array("nworld", "nq", float)
+  adj_qvel: array("nworld", "nv", float)
+  adj_qacc: array("nworld", "nv", float)
+  adj_mocap_pos: array("nworld", "nmocap", wp.vec3)
+  adj_mocap_quat: array("nworld", "nmocap", wp.quat)
+  res_qpos: array("nworld", "nq", float)
+  res_qvel: array("nworld", "nv", float)
+  adj_efc_pos: array("nworld", "njmax", float)
+  adj_contact_pos: array("naconmax", wp.vec3)
+  adj_contact_frame: array("naconmax", wp.mat33)
+  adj_xipos: array("nworld", "nbody", wp.vec3)
+  adj_xiquat: array("nworld", "nbody", wp.quat)
+  adj_subtree_com: array("nworld", "nbody", wp.vec3)
+  adj_cinert: array("nworld", "nbody", vec10)
+  adj_cvel: array("nworld", "nbody", wp.spatial_vector)
+  adj_cdof: array("nworld", "nv", wp.spatial_vector)
+  adj_cdof_dot: array("nworld", "nv", wp.spatial_vector)
+  qDeriv: array("nworld", "nC", float)
+  qLD: array("nworld", "qld_total", float)
+  qLDiagInv: array("nworld", "nv", float)
+  qacc_advance: array("nworld", "nv", float)
+  y_remap: array("nworld", "nv", float)
+  adj_qacc_root: array("nworld", "nv", float)
+  w_dir: array("nworld", "nv", float)
+  damp_deriv: array("nworld", "nv", float)
+  Ma: array("nworld", "nv", float)
+  res_geom_xpos: array("nworld", "ngeom", wp.vec3)
+  res_geom_xquat: array("nworld", "ngeom", wp.quat)
+  contact_res_dof: array("nworld", "nv", float)
+  contact_ceff: array("nworld", "nbody", wp.vec3)
+  res_dof: array("nworld", "nv", float)
+  qLU: array("nworld", "nD", float)
+  adj_dof: array("nworld", "nv", float)
+  res_dof_frictionloss: wp.array
+  res_dof_solref: wp.array
+  res_dof_solimp: wp.array
+  res_eq_solref: wp.array
+  res_eq_solimp: wp.array
+  res_jnt_solref: wp.array
+  res_jnt_solimp: wp.array
+  smooth_res_dof: array("nworld", "nv", float)
+  smooth_cv_adj_cdof: array("nworld", "nv", wp.spatial_vector)
+  smooth_h: array("nworld", "nv", wp.spatial_vector)
+  smooth_k: array("nworld", "nv", wp.spatial_vector)
+  smooth_H: array("nworld", "nbody", wp.spatial_vector)
+  smooth_W: array("nworld", "nbody", wp.spatial_vector)
+  smooth_ceff: array("nworld", "nbody", wp.vec3)
+  res_body_mass: wp.array
+  res_body_inertia: wp.array
