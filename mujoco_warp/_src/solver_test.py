@@ -4550,7 +4550,11 @@ class CompactSolverTest(parameterized.TestCase):
     self.assertEqual(d_default.nvmax, mjm.nv)
     self.assertEqual(d_default.cJ.size, 0)
 
-    # Auto mode with nvmax=6 <= 32: m.is_sparse is True while solve_compact runs dense.
+    # Auto mode with nvmax=28 > 16 defaults to sparse compact.
+    d_auto_sparse = mjw.make_data(mjm, nworld=nworld, nvmax=28)
+    self.assertEqual(d_auto_sparse.cJ.size, 0)
+
+    # Auto mode with nvmax=6 <= 16: m.is_sparse is True while solve_compact runs dense.
     mjd_init = mujoco.MjData(mjm)
     mujoco.mj_forward(mjm, mjd_init)
     mjd_init.tree_asleep[1:] = np.arange(1, mjm.ntree, dtype=np.int32)

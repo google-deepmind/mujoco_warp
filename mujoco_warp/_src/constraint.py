@@ -6334,7 +6334,7 @@ def make_constraint(m: types.Model, d: types.Data):
         )
       else:
         wp.launch(
-          _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
+          _efc_contact_init(m.opt.cone, m.is_sparse, newton and d.cJ.size == 0, m.flg_adhesion, flg_speculative),
           dim=d.naconmax,
           inputs=[
             m.body_weldid,

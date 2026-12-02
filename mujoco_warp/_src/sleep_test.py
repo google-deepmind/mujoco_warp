@@ -1000,6 +1000,7 @@ class SleepTest(parameterized.TestCase):
     qpos[1, 7:10] = [0.15, 0.0, 0.1]
 
     d.qpos = wp.array(qpos, dtype=float)
+    smooth.kinematics(m, d)
 
     # Manually put box2 (tree 1) to sleep in both worlds.
     # box1 (tree 0) is awake.
@@ -1092,6 +1093,10 @@ class SleepTest(parameterized.TestCase):
     )
     d_ref.qvel = wp.array(qvel, dtype=float)
 
+    # Populate float32 kinematics/com_pos while awake before putting tree 1 to sleep.
+    smooth.kinematics(m, d)
+    smooth.com_pos(m, d)
+
     # Put the 65-DOF chain (tree 1) to sleep; step1 wakes the sparse-block tree via wake_equality.
     tree_asleep = d.tree_asleep.numpy()
     tree_asleep[:, 1] = 1
@@ -1165,6 +1170,10 @@ class SleepTest(parameterized.TestCase):
     if nworld == 2:
       qvel[1, 0] = 3.5
     d.qvel.assign(qvel)
+
+    # Populate float32 kinematics/com_pos while awake before putting tree 1 to sleep.
+    smooth.kinematics(m, d)
+    smooth.com_pos(m, d)
 
     tree_asleep = d.tree_asleep.numpy()
     tree_asleep[:, 1] = 1

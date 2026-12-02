@@ -1765,6 +1765,8 @@ class Model:
                   -2 if skipped
                 collision id, else -1
     nxn_pairid_filtered: active subset of nxn_pairid
+    nxn_treepair_body: representative body pair per sleep tree-pair group
+    nxn_treepair_adr: start offsets into nxn_geom_pair_filtered per tree-pair group
     geom_pair_type_count: count of max number of each
                           potential collision
     geom_plugin_index: geom index in plugin array            (ngeom,)
@@ -2389,6 +2391,8 @@ class Model:
   nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
   nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
+  nxn_treepair_body: array("nnxn_treepair", wp.vec2i)
+  nxn_treepair_adr: array("nnxn_treepair_adr", int)
   geom_pair_type_count: tuple[int, ...]
   geom_plugin_index: array("ngeom", int)
   eq_connect_adr: array("neq_connect", int)

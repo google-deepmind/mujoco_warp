@@ -3063,7 +3063,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     smooth.factor_m(m, d)
 
   if sleep_enabled and not (m.opt.disableflags & DisableBit.ISLAND):
-    island.island(m, d)
+    island.island(m, d, skip_no_sleep=True)
   smooth.transmission(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_build(m, d)

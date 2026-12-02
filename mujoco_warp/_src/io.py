@@ -622,9 +622,11 @@ def _is_dense_compact(mjm: mujoco.MjModel, nvmax: int, dense_compact: Optional[b
   """Whether the compacted solver builds/factors dense cM and cJ at nvmax_pad."""
   if dense_compact is not None:
     return dense_compact
+  if not is_sparse(mjm):
+    return True
   if mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_AUTO:
-    return nvmax <= 32
-  return not mujoco.mj_isSparse(mjm)
+    return nvmax <= types.TILE_SIZE_JTDAJ_DENSE
+  return False
 
 
 def _resolve_compact_options(
@@ -1517,11 +1519,24 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_geom_pair_filtered.shape[0] > 0:
     b1 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 0]]
     b2 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 1]]
-    t1 = mjm.body_treeid[b1]
-    t2 = mjm.body_treeid[b2]
-    order = np.lexsort((np.maximum(t1, t2), np.minimum(t1, t2)))
+    # Group dynamic trees (>= 0), mocap (-2), and static (-1) so each group shares body_awake.
+    k1 = np.where(mjm.body_treeid[b1] >= 0, mjm.body_treeid[b1], np.where(mjm.body_mocapid[mjm.body_rootid[b1]] >= 0, -2, -1))
+    k2 = np.where(mjm.body_treeid[b2] >= 0, mjm.body_treeid[b2], np.where(mjm.body_mocapid[mjm.body_rootid[b2]] >= 0, -2, -1))
+    kmin = np.minimum(k1, k2)
+    kmax = np.maximum(k1, k2)
+    order = np.lexsort((kmax, kmin))
     m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
     m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+    kmin = kmin[order]
+    kmax = kmax[order]
+    b1 = b1[order]
+    b2 = b2[order]
+    starts = np.concatenate(([0], np.nonzero((kmin[1:] != kmin[:-1]) | (kmax[1:] != kmax[:-1]))[0] + 1))
+    m.nxn_treepair_body = np.stack((b1[starts], b2[starts]), axis=1).astype(np.int32)
+    m.nxn_treepair_adr = np.append(starts, len(order)).astype(np.int32)
+  else:
+    m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
+    m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
 
   # count contact pair types
   def geom_trid_index(i, j):
@@ -2259,6 +2274,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
       "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
+      "nnxn_treepair": len(m.nxn_treepair_body),
+      "nnxn_treepair_adr": len(m.nxn_treepair_adr),
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),
       "neq_jnt": len(m.eq_jnt_adr),
@@ -3087,7 +3104,7 @@ def make_data(
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
     dense_compact: Override whether the compacted solver uses dense linear algebra. Defaults to
-                   nvmax <= 32 for mjJAC_AUTO, True for mjJAC_DENSE, and False for mjJAC_SPARSE.
+                   nvmax <= 16 for mjJAC_AUTO, True for mjJAC_DENSE, and False for mjJAC_SPARSE.
                    Setting False requires a sparse Jacobian model (is_sparse=True).
 
   Returns:
@@ -3306,7 +3323,7 @@ def put_data(
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
     dense_compact: Override whether the compacted solver uses dense linear algebra. Defaults to
-                   nvmax <= 32 for mjJAC_AUTO, True for mjJAC_DENSE, and False for mjJAC_SPARSE.
+                   nvmax <= 16 for mjJAC_AUTO, True for mjJAC_DENSE, and False for mjJAC_SPARSE.
                    Setting False requires a sparse Jacobian model (is_sparse=True).
 
   Returns:
