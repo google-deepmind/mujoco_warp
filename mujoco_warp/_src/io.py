@@ -1006,6 +1006,15 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   if mjm.nv > 500:
     m.block_dim.linesearch_iterative = 256
   m.is_sparse = is_sparse(mjm)
+  # Dense Newton Hessian: one thread per 4x2 block on or above the diagonal, in whole warps, while
+  # the default block holds them (solver._jtdaj_dense_upper). Elliptic cone rows are rewritten by
+  # every thread of the block, which keeps two warps.
+  _jtdaj_nblock = (m.nv_pad // 4) * (m.nv_pad // 4 + 1)
+  if not m.is_sparse and _jtdaj_nblock <= m.block_dim.update_gradient_JTDAJ_dense:
+    _jtdaj_block = ((_jtdaj_nblock + 31) // 32) * 32
+    if mjm.opt.cone == mujoco.mjtCone.mjCONE_ELLIPTIC:
+      _jtdaj_block = max(_jtdaj_block, 64)
+    m.block_dim.update_gradient_JTDAJ_dense = _jtdaj_block
   m.has_fluid = bool(mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0)
   m.nflexintcell = _get_nflexintcell(mjm)
   efm_d = _get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
