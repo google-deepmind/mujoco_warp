@@ -1496,7 +1496,8 @@ def _create_context(m: types.Model, d: types.Data) -> IslandContext:
     cone_weight=wp.empty((nworld, njmax + _TILE) if elliptic else (0, 0), dtype=float),
     cone_base=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=int),
     H=wp.empty(pool, dtype=float),
-    U=wp.empty(pool, dtype=float),
+    # only groups factored blocked have a factor apart from H
+    U=wp.empty(pool if m.nv > _ONE_TILE_NV else (0, 0, 0), dtype=float),
     scale=wp.empty((nworld, ntree), dtype=float),
     done=wp.empty((nworld, ntree), dtype=bool),
     niter=wp.empty((nworld, ntree), dtype=int),
