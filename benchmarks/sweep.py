@@ -49,6 +49,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 from datetime import datetime
 from datetime import timezone
@@ -154,7 +155,22 @@ def _run_benchmark(bm: dict, input_dir: Path, *, mock: bool) -> dict:
       else:
         cmd.append(f"--{field}={value}")
 
-  return json.loads(uv_run(*cmd, cwd=input_dir).stdout)
+  commands = [cmd]
+  if any(arg.startswith("--diff=") for arg in cmd):
+    from diff import DIFF_FLAGS
+
+    commands[0] = [arg for arg in cmd if not (arg.startswith("--") and arg.split("=", 1)[0][2:] in DIFF_FLAGS)]
+    commands.append(["benchmarks/run.py", "--diff_worker", *cmd[1:]])
+  metrics = {}
+  for command in commands:
+    try:
+      result = uv_run(*command, cwd=input_dir)
+    except subprocess.CalledProcessError as e:
+      if e.returncode != 1 or '"diff.failed"' not in (e.stdout or ""):
+        raise
+      result = e
+    metrics.update(json.loads(result.stdout))
+  return metrics
 
 
 def _sweep(input_dir: str, output_dir: str):
