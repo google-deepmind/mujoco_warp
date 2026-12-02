@@ -819,6 +819,7 @@ def _collide_mesh_convex(
   mesh_polymapadr: wp.array[int],
   mesh_polymapnum: wp.array[int],
   mesh_polymap: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # In:
   max_candidates: int,
   mesh_geom_pos: wp.vec3,
@@ -869,6 +870,7 @@ def _collide_mesh_convex(
   geom1.graphadr = wp.where(did >= 0, mesh_graphadr[did], -1)
   geom1.vert = mesh_vert
   geom1.graph = mesh_graph
+  geom1.graphvert = mesh_graphvert
 
   dist, ncontact, w1, w2, _ = ccd(
     tolerance,
@@ -2199,6 +2201,7 @@ def _flex_narrowphase_elem_detect(warn_overflow: int, has_cylinder_geom: bool, h
     mesh_polymapadr: wp.array[int],
     mesh_polymapnum: wp.array[int],
     mesh_polymap: wp.array[int],
+    mesh_graphvert: wp.array[wp.vec3],
     flex_elemflexid: wp.array[int],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
@@ -2514,6 +2517,7 @@ def _flex_narrowphase_elem_detect(warn_overflow: int, has_cylinder_geom: bool, h
           mesh_polymapadr,
           mesh_polymapnum,
           mesh_polymap,
+          mesh_graphvert,
           max_candidates,
           geom_pos,
           geom_rot,
@@ -4098,6 +4102,7 @@ def _detect_elem_geom_candidates(
       m.mesh_polymapadr,
       m.mesh_polymapnum,
       m.mesh_polymap,
+      m.mesh_graphvert,
       m.flex_elemflexid,
       d.geom_xpos,
       d.geom_xquat,

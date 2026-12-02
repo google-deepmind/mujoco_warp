@@ -1325,6 +1325,7 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
+      mesh_graphvert: wp.array[wp.vec3],
       vertex_index_out: wp.array2d[int],
     ):
       vertid, index = wp.tid()
@@ -1336,6 +1337,7 @@ class GJKTest(parameterized.TestCase):
       geom.vert = mesh_vert
       geom.graphadr = 0
       geom.graph = mesh_graph
+      geom.graphvert = mesh_graphvert
       geom.index = index - 1  # -1: no warm start
       sp = support(geom, GeomType.MESH, wp.normalize(mesh_vert[vertid]))
       vertex_index_out[vertid, index] = sp.vertex_index
@@ -1345,7 +1347,7 @@ class GJKTest(parameterized.TestCase):
     wp.launch(
       _support_kernel,
       dim=vertex_index.shape,
-      inputs=[m.mesh_vertnum, m.mesh_vert, m.mesh_graph],
+      inputs=[m.mesh_vertnum, m.mesh_vert, m.mesh_graph, m.mesh_graphvert],
       outputs=[vertex_index],
     )
     np.testing.assert_array_equal(vertex_index.numpy(), np.tile(np.arange(nvert)[:, None], (1, nvert + 1)))
@@ -1672,6 +1674,7 @@ class GJKTest(parameterized.TestCase):
       mesh_graphadr: wp.array[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
+      mesh_graphvert: wp.array[wp.vec3],
       # Data in:
       geom_xpos_in: wp.array2d[wp.vec3],
       geom_xquat_in: wp.array2d[wp.quat],
@@ -1699,6 +1702,7 @@ class GJKTest(parameterized.TestCase):
         mesh_graphadr,
         mesh_vert,
         mesh_graph,
+        mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
         type1,
@@ -1713,6 +1717,7 @@ class GJKTest(parameterized.TestCase):
         mesh_graphadr,
         mesh_vert,
         mesh_graph,
+        mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
         type2,
@@ -1777,6 +1782,7 @@ class GJKTest(parameterized.TestCase):
           m.mesh_graphadr,
           m.mesh_vert,
           m.mesh_graph,
+          m.mesh_graphvert,
           d.geom_xpos,
           d.geom_xquat,
           gid1,
@@ -1842,6 +1848,7 @@ class GJKTest(parameterized.TestCase):
       mesh_polymapadr: wp.array[int],
       mesh_polymapnum: wp.array[int],
       mesh_polymap: wp.array[int],
+      mesh_graphvert: wp.array[wp.vec3],
       # Data in:
       geom_xpos_in: wp.array2d[wp.vec3],
       geom_xquat_in: wp.array2d[wp.quat],
@@ -1886,6 +1893,7 @@ class GJKTest(parameterized.TestCase):
         mesh_polymapadr,
         mesh_polymapnum,
         mesh_polymap,
+        mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
         wp.vec2i(gid1, gid2),
@@ -2009,6 +2017,7 @@ class GJKTest(parameterized.TestCase):
             m.mesh_polymapadr,
             m.mesh_polymapnum,
             m.mesh_polymap,
+            m.mesh_graphvert,
             d.geom_xpos,
             d.geom_xquat,
             g1,
