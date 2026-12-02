@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests the collision driver."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -682,6 +684,41 @@ class CollisionTest(parameterized.TestCase):
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
     self.assertIs(occupancy_module, launch_module)
+
+  def test_ccd_scratch_row_per_thread(self):
+    """Threads that reuse their scratch row find the contacts of a row per candidate."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <replicate count="6" offset=".15 0 0" euler="0 0 10">
+            <body>
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    qpos = d.qpos.numpy()
+    qpos[1, 2::7] += np.linspace(0.0, 0.05, 6)
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+
+    contact = []
+    for nrow in (d.naccdmax, 2):
+      with mock.patch.object(collision_convex, "_ccd_scratch_rows", return_value=nrow):
+        mjw.collision(m, d)
+      nacon = d.nacon.numpy()[0]
+      worldid, pos, dist = d.contact.worldid.numpy()[:nacon], d.contact.pos.numpy()[:nacon], d.contact.dist.numpy()[:nacon]
+      order = np.lexsort((*pos.T, worldid))
+      contact.append((worldid[order], pos[order], dist[order]))
+
+    self.assertGreater(len(contact[0][0]), 16)
+    for expected, actual in zip(*contact):
+      np.testing.assert_array_equal(actual, expected)
 
   def test_native_ccd_disable_does_not_mutate_global_table(self):
     initial_type = MJ_COLLISION_TABLE[(GeomType.BOX, GeomType.BOX)]
