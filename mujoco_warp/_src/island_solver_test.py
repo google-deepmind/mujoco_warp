@@ -776,6 +776,55 @@ class IslandSolverTest(parameterized.TestCase):
     mjw.solve(m, d)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
 
+  def test_tendon_equality_second_tendon(self):
+    """A tendon equality whose first tendon spans no DOF couples the second tendon's trees."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <site name="a" pos="0 0 1"/>
+          <site name="b" pos="1 0 1"/>
+          <body pos="0 0 .5">
+            <joint name="j0" type="slide" axis="0 0 1"/>
+            <geom size=".1"/>
+          </body>
+          <body pos="1 0 .5">
+            <joint name="j1" type="slide" axis="0 0 1"/>
+            <geom size=".1"/>
+          </body>
+          <body pos="2 0 .5">
+            <joint type="slide" axis="0 0 1" range="0 1"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="fixed">
+            <site site="a"/>
+            <site site="b"/>
+          </spatial>
+          <fixed name="joints">
+            <joint joint="j0" coef="1"/>
+            <joint joint="j1" coef="-1"/>
+          </fixed>
+        </tendon>
+        <equality>
+          <tendon tendon1="fixed" tendon2="joints"/>
+        </equality>
+        <keyframe>
+          <key qpos=".1 -.2 -.05" qvel="1 -2 .5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    self.assertTrue(island.island_rows(m))
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_array_equal(d.tree_island.numpy()[0], (0, 0, 1))
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-5, atol=1e-3)
+
   def test_reused_context(self):
     """A solve reads nothing stale from the previous step's context (cached per Data)."""
     for cone in (ConeType.PYRAMIDAL, ConeType.ELLIPTIC):

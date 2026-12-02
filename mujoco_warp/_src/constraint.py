@@ -7308,7 +7308,10 @@ def _island_discover_sources(ntree: int, chunk: int):
         eqid = eq_ten_adr[i]
         active = eq_active_in[worldid, eqid]
         if active:
+          # as _equality_tendon: the second tendon's tree if the first spans no DOF
           tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, eq_obj1id[eqid])
+          if tree0 < 0:
+            tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, eq_obj2id[eqid])
           rows_discover_tendon(
             dof_treeid,
             ten_J_rownnz,
