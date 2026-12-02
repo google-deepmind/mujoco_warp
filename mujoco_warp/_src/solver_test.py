@@ -1883,7 +1883,19 @@ class SolverTest(parameterized.TestCase):
     wp.launch(
       solver._update_gradient_init_h_sparse(False),
       dim=(d.nworld, m.nv_pad, solver._INIT_H_SECTOR),
-      inputs=[m.nv, m.M_elemid, d.nf, d.M, d.efc.D, d.efc.state, d.dof_frictionadr, d.cdof_dof, ctx.done],
+      inputs=[
+        m.nv,
+        m.dof_treeid,
+        m.M_elemid,
+        d.nf,
+        d.M,
+        d.tree_awake,
+        d.efc.D,
+        d.efc.state,
+        d.dof_frictionadr,
+        d.cdof_dof,
+        ctx.done,
+      ],
       outputs=[ctx.h],
     )
     jtdaj_kernel = solver._JTDACJ_sparse(False, ConeType.PYRAMIDAL, 3, m.block_dim.update_gradient_JTDAJ_sparse)
@@ -2009,10 +2021,12 @@ class SolverTest(parameterized.TestCase):
         dim=d.nworld,
         inputs=[
           m.nv,
+          m.dof_treeid,
           m.M_colind,
           m.M_hinit_i,
           d.nefc,
           d.M,
+          d.tree_awake,
           d.efc.J,
           d.efc.D,
           d.efc.state,
@@ -4709,6 +4723,198 @@ class CompactSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(J_out, J_ref, rtol=1e-4, atol=1e-4)
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.product(
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    sleep=(False, True),
+    field=("J", "D"),
+  )
+  def test_dense_newton_stale_efc_padding(self, cone, sleep, field):
+    """Stale NaN in efc.J or efc.D padding rows >= nefc must not poison dense Newton."""
+    mjm, mjd, m, d_ref = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option jacobian="dense"/>
+          <worldbody>
+            <geom type="plane" size="5 5 0.1"/>
+            <body pos="0 0 0.09">
+              <freejoint/>
+              <geom size="0.1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      overrides={"opt.cone": cone, "opt.enableflags": mjw.EnableBit.SLEEP if sleep else 0},
+    )
+    d_tst = mjw.put_data(mjm, mjd)
+
+    # Populate nefc and poison stale padding rows >= nefc.
+    mjw.forward(m, d_tst)
+    nefc = int(d_tst.nefc.numpy()[0])
+    self.assertGreater(nefc, 0)
+    self.assertLess(nefc, d_tst.efc.J.shape[1])
+    if field == "J":
+      J_np = d_tst.efc.J.numpy()
+      J_np[:, nefc:, :] = np.nan
+      d_tst.efc.J.assign(J_np)
+      if sleep:
+        d_tst.cJ.fill_(np.nan)
+    else:
+      D_np = d_tst.efc.D.numpy()
+      state_np = d_tst.efc.state.numpy()
+      D_np[:, nefc:] = np.nan
+      state_np[:, nefc:] = int(types.ConstraintState.QUADRATIC)
+      d_tst.efc.D.assign(D_np)
+      d_tst.efc.state.assign(state_np)
+
+    mjw.step(m, d_ref)
+    mjw.step(m, d_tst)
+    np.testing.assert_allclose(d_tst.qacc.numpy(), d_ref.qacc.numpy(), atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(d_tst.qvel.numpy(), d_ref.qvel.numpy(), atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(d_tst.qpos.numpy(), d_ref.qpos.numpy(), atol=1e-6, rtol=1e-6)
+
+  @parameterized.named_parameters(
+    (
+      "discrete_dense_pyramidal",
+      mujoco.mjtIntegrator.mjINT_DISCRETE,
+      mujoco.mjtJacobian.mjJAC_DENSE,
+      ConeType.PYRAMIDAL,
+      False,
+    ),
+    ("discrete_dense_elliptic", mujoco.mjtIntegrator.mjINT_DISCRETE, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.ELLIPTIC, False),
+    (
+      "discrete_sparse_pyramidal",
+      mujoco.mjtIntegrator.mjINT_DISCRETE,
+      mujoco.mjtJacobian.mjJAC_SPARSE,
+      ConeType.PYRAMIDAL,
+      False,
+    ),
+    (
+      "discrete_sparse_elliptic",
+      mujoco.mjtIntegrator.mjINT_DISCRETE,
+      mujoco.mjtJacobian.mjJAC_SPARSE,
+      ConeType.ELLIPTIC,
+      False,
+    ),
+    (
+      "discrete_sparse_blocked_cholesky",
+      mujoco.mjtIntegrator.mjINT_DISCRETE,
+      mujoco.mjtJacobian.mjJAC_SPARSE,
+      ConeType.PYRAMIDAL,
+      True,
+    ),
+    ("euler_dense_pyramidal", mujoco.mjtIntegrator.mjINT_EULER, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.PYRAMIDAL, False),
+    ("euler_sparse_pyramidal", mujoco.mjtIntegrator.mjINT_EULER, mujoco.mjtJacobian.mjJAC_SPARSE, ConeType.PYRAMIDAL, False),
+  )
+  def test_sleep_asleep_M_nan(self, integrator, jacobian, cone, blocked_cholesky):
+    """NaN in frozen M of asleep trees under sleep must not poison awake or asleep DOFs."""
+    if blocked_cholesky:
+      # 97 asleep DOFs (> _SPARSE_BLOCK_CHOLESKY_DIM, not a multiple of TILE_SIZE_JTDAJ_DENSE=16)
+      # force an asleep DOF to share a diagonal tile with the awake ball on sparse-tile Cholesky.
+      asleep_bodies = "\n".join(
+        f'          <body name="p{i}" pos="{i * 0.5} 0 2">'
+        f'<joint axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02"/></body>'
+        for i in range(97)
+      )
+      mjm, mjd, m, _ = test_data.fixture(
+        xml=f"""
+          <mujoco>
+            <option sleep_tolerance="1e-1">
+              <flag sleep="enable"/>
+            </option>
+            <worldbody>
+              <geom type="plane" size="50 50 0.1"/>
+              {asleep_bodies}
+              <body name="ball" pos="-2 0 0.09">
+                <freejoint/>
+                <geom size="0.1"/>
+              </body>
+            </worldbody>
+          </mujoco>
+        """,
+        overrides={"opt.integrator": integrator, "opt.jacobian": jacobian, "opt.cone": cone},
+      )
+      self.assertGreater(m.nv, solver._SPARSE_BLOCK_CHOLESKY_DIM)
+    else:
+      mjm, mjd, m, _ = test_data.fixture(
+        xml="""
+          <mujoco>
+            <option sleep_tolerance="1e-1">
+              <flag sleep="enable"/>
+            </option>
+            <worldbody>
+              <geom type="plane" size="5 5 0.1"/>
+              <body name="pend" pos="0 0 2">
+                <joint name="pj0" axis="0 1 0"/>
+                <geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.05"/>
+                <body pos="0 0 -0.5">
+                  <joint name="pj1" axis="0 1 0"/>
+                  <geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.05"/>
+                </body>
+              </body>
+              <body name="ball" pos="2 0 0.09">
+                <freejoint/>
+                <geom size="0.1"/>
+              </body>
+            </worldbody>
+            <tendon>
+              <fixed name="t_sleep" stiffness="5.0" damping="1.0">
+                <joint joint="pj0" coef="1.0"/>
+                <joint joint="pj1" coef="-1.0"/>
+              </fixed>
+            </tendon>
+          </mujoco>
+        """,
+        overrides={"opt.integrator": integrator, "opt.jacobian": jacobian, "opt.cone": cone},
+      )
+
+    awake_tree = mjm.ntree - 1
+    asleep_dofs = [dof for dof in range(mjm.nv) if mjm.dof_treeid[dof] < awake_tree]
+    awake_dofs = [dof for dof in range(mjm.nv) if mjm.dof_treeid[dof] == awake_tree]
+    asleep_qpos = slice(0, len(asleep_dofs))
+    awake_qpos = slice(len(asleep_dofs), mjm.nq)
+
+    # Advance until sleeping trees are asleep while the contacting ball stays awake.
+    for _ in range(100):
+      mjd.qvel[awake_dofs] = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+      mujoco.mj_step(mjm, mjd)
+      if np.all(mjd.tree_asleep[:awake_tree] >= 0) and mjd.tree_asleep[awake_tree] < 0:
+        break
+    d_ref = mjw.put_data(mjm, mjd)
+    d_tst = mjw.put_data(mjm, mjd)
+    self.assertTrue(np.all(d_ref.tree_awake.numpy()[0, :awake_tree] == 0))
+    self.assertEqual(int(d_ref.tree_awake.numpy()[0, awake_tree]), 1)
+
+    qvel_asleep_init = d_tst.qvel.numpy()[:, asleep_dofs].copy()
+    qpos_asleep_init = d_tst.qpos.numpy()[:, asleep_qpos].copy()
+
+    # Poison frozen M entries belonging to asleep trees.
+    M_np = d_tst.M.numpy()
+    for dof in asleep_dofs:
+      rowadr = int(mjm.M_rowadr[dof])
+      rownnz = int(mjm.M_rownnz[dof])
+      M_np[:, rowadr : rowadr + rownnz] = np.nan
+    d_tst.M.assign(M_np)
+
+    mjw.step(m, d_ref)
+    mjw.step(m, d_tst)
+    self.assertGreater(int(d_ref.nefc.numpy()[0]), 0)
+    np.testing.assert_array_equal(d_tst.solver_niter.numpy(), d_ref.solver_niter.numpy())
+    # Awake DOFs match reference.
+    np.testing.assert_allclose(
+      d_tst.qacc.numpy()[:, awake_dofs], d_ref.qacc.numpy()[:, awake_dofs], atol=1e-6, rtol=1e-6, equal_nan=False
+    )
+    np.testing.assert_allclose(
+      d_tst.qvel.numpy()[:, awake_dofs], d_ref.qvel.numpy()[:, awake_dofs], atol=1e-6, rtol=1e-6, equal_nan=False
+    )
+    np.testing.assert_allclose(
+      d_tst.qpos.numpy()[:, awake_qpos], d_ref.qpos.numpy()[:, awake_qpos], atol=1e-6, rtol=1e-6, equal_nan=False
+    )
+    # Asleep DOFs stay finite and unchanged.
+    np.testing.assert_array_equal(d_tst.qacc.numpy()[:, asleep_dofs], np.zeros((d_tst.nworld, len(asleep_dofs))))
+    np.testing.assert_array_equal(d_tst.efc.Ma.numpy()[:, asleep_dofs], np.zeros((d_tst.nworld, len(asleep_dofs))))
+    np.testing.assert_array_equal(d_tst.qvel.numpy()[:, asleep_dofs], qvel_asleep_init)
+    np.testing.assert_array_equal(d_tst.qpos.numpy()[:, asleep_qpos], qpos_asleep_init)
 
 
 if __name__ == "__main__":

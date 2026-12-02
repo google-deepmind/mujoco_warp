@@ -2182,10 +2182,18 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext):
 
 
 @cache_kernel
-def _solve_init_dof(warmstart: bool, sparse: bool, run_qacc_smooth: bool):
+def _solve_init_dof(
+  warmstart: bool,
+  sparse: bool,
+  run_qacc_smooth: bool,
+  zero_efc_J_pad: bool = False,
+  tile_size: int = types.TILE_SIZE_JTDAJ_DENSE,
+):
   WARMSTART = warmstart
   SPARSE = sparse
   RUN_QACC_SMOOTH = run_qacc_smooth
+  ZERO_EFC_J_PAD = zero_efc_J_pad
+  TILE_SIZE = tile_size
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -2193,26 +2201,38 @@ def _solve_init_dof(warmstart: bool, sparse: bool, run_qacc_smooth: bool):
     nefc_in: wp.array[int],
     qacc_warmstart_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
+    njmax_in: int,
     # Data out:
     qacc_out: wp.array2d[float],
     qfrc_constraint_out: wp.array2d[float],
+    efc_J_out: wp.array3d[float],
   ):
     worldid, dofid = wp.tid()
 
-    if wp.static(not RUN_QACC_SMOOTH):
-      # without constraint rows, Newton reaches qacc_smooth in one step from the warmstart
-      qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
-    elif wp.static(WARMSTART):
-      if nefc_in[worldid] > 0:
+    if wp.static(not ZERO_EFC_J_PAD) or dofid < qacc_out.shape[1]:
+      if wp.static(not RUN_QACC_SMOOTH):
+        # without constraint rows, Newton reaches qacc_smooth in one step from the warmstart
         qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
+      elif wp.static(WARMSTART):
+        if nefc_in[worldid] > 0:
+          qacc_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
+        else:
+          qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
       else:
         qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
-    else:
-      qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
 
-    if wp.static(SPARSE):
-      if nefc_in[worldid] == 0:
-        qfrc_constraint_out[worldid, dofid] = 0.0
+      if wp.static(SPARSE):
+        if nefc_in[worldid] == 0:
+          qfrc_constraint_out[worldid, dofid] = 0.0
+
+    if wp.static(ZERO_EFC_J_PAD):
+      # Zero tile-padding rows [nefc, nefc_pad) once so dense tiled JTDAJ avoids stale NaNs.
+      nefc = wp.min(nefc_in[worldid], njmax_in)
+      rem = nefc % TILE_SIZE
+      if rem != 0:
+        nefc_pad = wp.min(nefc + (TILE_SIZE - rem), efc_J_out.shape[1])
+        for r in range(nefc, nefc_pad):
+          efc_J_out[worldid, r, dofid] = 0.0
 
   return kernel
 
@@ -3742,19 +3762,27 @@ def _update_gradient_grad_tiled(
 _INIT_H_SECTOR = 8
 
 
+@wp.func
+def _is_dof_asleep(dof_treeid: wp.array[int], tree_awake_in: wp.array2d[int], worldid: int, dofid: int) -> bool:
+  return tree_awake_in[worldid, dof_treeid[dofid]] == 0
+
+
 @cache_kernel
-def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
+def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True, enable_sleep: bool = False):
   COMPACT = compact
   HAS_FRICTION = has_friction
+  ENABLE_SLEEP = enable_sleep
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
     nv: int,
+    dof_treeid: wp.array[int],
     M_elemid: wp.array2d[int],
     # Data in:
     nf_in: wp.array[int],
     M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     efc_D_in: wp.array2d[float],
     efc_state_in: wp.array2d[int],
     dof_frictionadr_in: wp.array2d[int],
@@ -3787,6 +3815,12 @@ def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
       dof_next = i + 1
       padded_i = i >= nv
       padded_next = i + 1 >= nv
+      if wp.static(ENABLE_SLEEP):
+        # Treat sleeping DOFs as identity rows so frozen/stale M entries cannot poison Cholesky.
+        if not padded_i and _is_dof_asleep(dof_treeid, tree_awake_in, worldid, dof_i):
+          padded_i = True
+        if not padded_next and _is_dof_asleep(dof_treeid, tree_awake_in, worldid, dof_next):
+          padded_next = True
 
     # the sectors starting in row i, from the one holding its diagonal (the block starts on a
     # sector, n being a multiple of 4)
@@ -3809,6 +3843,9 @@ def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
         else:
           dof_c = c
           padded = c >= nv
+          if wp.static(ENABLE_SLEEP):
+            if not padded and _is_dof_asleep(dof_treeid, tree_awake_in, worldid, dof_c):
+              padded = True
         if padded_row:
           # identity on padded dofs keeps the factorization well conditioned
           h = wp.where(r == c, 1.0, 0.0)
@@ -3831,7 +3868,8 @@ def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
 
 
 @cache_kernel
-def _add_tendon_metric_dense(max_ten_J_rownnz: int, deterministic: bool = False):
+def _add_tendon_metric_dense(max_ten_J_rownnz: int, enable_sleep: bool = False, deterministic: bool = False):
+  ENABLE_SLEEP = enable_sleep
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3840,11 +3878,13 @@ def _add_tendon_metric_dense(max_ten_J_rownnz: int, deterministic: bool = False)
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    dof_treeid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
     # Data in:
     ten_J_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     efm_ts_in: wp.array2d[float],
     # In:
     ctx_done_in: wp.array[bool],
@@ -3860,11 +3900,17 @@ def _add_tendon_metric_dense(max_ten_J_rownnz: int, deterministic: bool = False)
       rnnz = ten_J_rownnz[t]
       for i in range(rnnz):
         c1 = ten_J_colind[radr + i]
+        if wp.static(ENABLE_SLEEP):
+          if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1):
+            continue
         v1 = ten_J_in[worldid, radr + i]
         ts_v1 = ts * v1
         for j in range(rnnz):
           c2 = ten_J_colind[radr + j]
           if c2 > c1:
+            if wp.static(ENABLE_SLEEP):
+              if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2):
+                continue
             v2 = ten_J_in[worldid, radr + j]
             wp.atomic_add(h_out, worldid, c1, c2, ts_v1 * v2)
 
@@ -3872,7 +3918,8 @@ def _add_tendon_metric_dense(max_ten_J_rownnz: int, deterministic: bool = False)
 
 
 @cache_kernel
-def _add_actuator_metric_dense(nv: int, deterministic: bool = False):
+def _add_actuator_metric_dense(nv: int, enable_sleep: bool = False, deterministic: bool = False):
+  ENABLE_SLEEP = enable_sleep
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3880,11 +3927,14 @@ def _add_actuator_metric_dense(nv: int, deterministic: bool = False):
 
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
+    # Model:
+    dof_treeid: wp.array[int],
     # Data in:
     moment_rownnz_in: wp.array2d[int],
     moment_rowadr_in: wp.array2d[int],
     moment_colind_in: wp.array2d[int],
     actuator_moment_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     efm_as_in: wp.array2d[float],
     # In:
     ctx_done_in: wp.array[bool],
@@ -3900,11 +3950,17 @@ def _add_actuator_metric_dense(nv: int, deterministic: bool = False):
       rnnz = moment_rownnz_in[worldid, a]
       for i in range(rnnz):
         c1 = moment_colind_in[worldid, radr + i]
+        if wp.static(ENABLE_SLEEP):
+          if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1):
+            continue
         v1 = actuator_moment_in[worldid, radr + i]
         as_v1 = as_val * v1
         for j in range(rnnz):
           c2 = moment_colind_in[worldid, radr + j]
           if c2 > c1:
+            if wp.static(ENABLE_SLEEP):
+              if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2):
+                continue
             v2 = actuator_moment_in[worldid, radr + j]
             wp.atomic_add(h_out, worldid, c1, c2, as_v1 * v2)
 
@@ -3912,7 +3968,8 @@ def _add_actuator_metric_dense(nv: int, deterministic: bool = False):
 
 
 @cache_kernel
-def _add_efmK_metric_dense(nv: int, deterministic: bool = False):
+def _add_efmK_metric_dense(nv: int, enable_sleep: bool = False, deterministic: bool = False):
+  ENABLE_SLEEP = enable_sleep
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3921,10 +3978,12 @@ def _add_efmK_metric_dense(nv: int, deterministic: bool = False):
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    dof_treeid: wp.array[int],
     efm_K_rownnz: wp.array[int],
     efm_K_rowadr: wp.array[int],
     efm_K_colind: wp.array[int],
     # Data in:
+    tree_awake_in: wp.array2d[int],
     efm_K_val_in: wp.array2d[float],
     # In:
     ctx_done_in: wp.array[bool],
@@ -3934,18 +3993,25 @@ def _add_efmK_metric_dense(nv: int, deterministic: bool = False):
     worldid, r = wp.tid()
     if ctx_done_in[worldid]:
       return
+    if wp.static(ENABLE_SLEEP):
+      if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, r):
+        return
     radr = efm_K_rowadr[r]
     rnnz = efm_K_rownnz[r]
     for k in range(rnnz):
       c = efm_K_colind[radr + k]
       if c >= r:
+        if wp.static(ENABLE_SLEEP):
+          if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c):
+            continue
         wp.atomic_add(h_out, worldid, r, c, efm_K_val_in[worldid, radr + k])
 
   return kernel
 
 
 @cache_kernel
-def _add_flexcon_metric_dense_blocks(max_records: int, deterministic: bool = False):
+def _add_flexcon_metric_dense_blocks(max_records: int, enable_sleep: bool = False, deterministic: bool = False):
+  ENABLE_SLEEP = enable_sleep
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3954,8 +4020,10 @@ def _add_flexcon_metric_dense_blocks(max_records: int, deterministic: bool = Fal
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    dof_treeid: wp.array[int],
     efm_con_stride: int,
     # Data in:
+    tree_awake_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     # In:
     efm_con_dof_in: wp.array2d[int],
@@ -3990,7 +4058,13 @@ def _add_flexcon_metric_dense_blocks(max_records: int, deterministic: bool = Fal
             # efm_con_dof is sorted ascending and q <= p, so c1 <= c2 (upper triangle of h_out)
             c1 = efm_con_dof_in[rep, q]
             c2 = efm_con_dof_in[rep, p]
-            wp.atomic_add(h_out, worldid, c1, c2, val)
+            if wp.static(ENABLE_SLEEP):
+              if not (
+                _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1) or _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2)
+              ):
+                wp.atomic_add(h_out, worldid, c1, c2, val)
+            else:
+              wp.atomic_add(h_out, worldid, c1, c2, val)
           idx += wp.static(passive.CON_THREADS_PER_GROUP)
       d_idx += slots
 
@@ -3998,7 +4072,8 @@ def _add_flexcon_metric_dense_blocks(max_records: int, deterministic: bool = Fal
 
 
 @cache_kernel
-def _add_flexcon_metric_dense(use_list: bool, max_records: int, deterministic: bool = False):
+def _add_flexcon_metric_dense(use_list: bool, max_records: int, enable_sleep: bool = False, deterministic: bool = False):
+  ENABLE_SLEEP = enable_sleep
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -4007,8 +4082,10 @@ def _add_flexcon_metric_dense(use_list: bool, max_records: int, deterministic: b
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    dof_treeid: wp.array[int],
     efm_con_stride: int,
     # Data in:
+    tree_awake_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     nacon_in: wp.array[int],
     # In:
@@ -4043,7 +4120,14 @@ def _add_flexcon_metric_dense(use_list: bool, max_records: int, deterministic: b
               if val != 0.0:
                 c1 = efm_con_dof_in[rowid, q]
                 c2 = efm_con_dof_in[rowid, p]
-                wp.atomic_add(h_out, worldid, c1, c2, val)
+                if wp.static(ENABLE_SLEEP):
+                  if not (
+                    _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1)
+                    or _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2)
+                  ):
+                    wp.atomic_add(h_out, worldid, c1, c2, val)
+                else:
+                  wp.atomic_add(h_out, worldid, c1, c2, val)
               idx += wp.static(passive.CON_THREADS_PER_GROUP)
         k += slots
       return
@@ -4061,68 +4145,88 @@ def _add_flexcon_metric_dense(use_list: bool, max_records: int, deterministic: b
     if scale != 0.0 and nnz > 0:
       for i in range(nnz):
         c1 = efm_con_dof_in[rowid, i]
+        if wp.static(ENABLE_SLEEP):
+          if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1):
+            continue
         s_v1 = scale * efm_con_val_in[rowid, i]
         for j in range(i, nnz):
           c2 = efm_con_dof_in[rowid, j]
+          if wp.static(ENABLE_SLEEP):
+            if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2):
+              continue
           wp.atomic_add(h_out, worldid, c1, c2, s_v1 * efm_con_val_in[rowid, j])
 
   return kernel
 
 
-@wp.kernel
-def _add_rod_twist_metric_dense(
-  # Model:
-  opt_timestep: wp.array[float],
-  opt_disableflags: int,
-  jnt_dofadr: wp.array[int],
-  flex_bendingadr: wp.array[int],
-  flex_bending: wp.array[float],
-  flex_damping: wp.array[float],
-  flex_rigid: wp.array[bool],
-  flex_rod_has_twist: wp.array[bool],
-  flex_rod_edgeadr: wp.array[int],
-  flex_rod_edgenum: wp.array[int],
-  flex_rodedge_jnt: wp.array[int],
-  # In:
-  ctx_done_in: wp.array[bool],
-  # Out:
-  h_out: wp.array3d[float],
-):
-  worldid, flexid = wp.tid()
-  if ctx_done_in[worldid]:
-    return
-  if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
-    return
-  h_dt = opt_timestep[worldid % opt_timestep.shape[0]]
-  s1 = 0.0 if (opt_disableflags & types.DisableBit.SPRING) else h_dt * h_dt
-  s2 = 0.0 if (opt_disableflags & types.DisableBit.DAMPER) else h_dt
-  scale_f = s1 + s2 * wp.max(0.0, flex_damping[flexid])
-  b_adr = flex_bendingadr[flexid]
-  nhinge = int(flex_bending[b_adr])
-  if scale_f <= 0.0 or nhinge <= 0:
-    return
-  eadr = flex_rod_edgeadr[flexid]
-  for hi in range(nhinge):
-    kt = flex_bending[b_adr + 1 + types.ROD_HINGE_SIZE * hi + 8]
-    if kt <= 0.0:
-      continue
-    jnt0 = flex_rodedge_jnt[eadr + hi]
-    jnt1 = flex_rodedge_jnt[eadr + hi + 1]
-    dof0 = jnt_dofadr[jnt0] if jnt0 >= 0 else -1
-    dof1 = jnt_dofadr[jnt1] if jnt1 >= 0 else -1
-    if dof0 < 0 or dof1 < 0 or dof0 == dof1:
-      continue
-    r = wp.min(dof0, dof1)
-    c = wp.max(dof0, dof1)
-    h_out[worldid, r, c] -= scale_f * 2.0 * kt
+@cache_kernel
+def _add_rod_twist_metric_dense(enable_sleep: bool = False):
+  ENABLE_SLEEP = enable_sleep
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableflags: int,
+    jnt_dofadr: wp.array[int],
+    dof_treeid: wp.array[int],
+    flex_bendingadr: wp.array[int],
+    flex_bending: wp.array[float],
+    flex_damping: wp.array[float],
+    flex_rigid: wp.array[bool],
+    flex_rod_has_twist: wp.array[bool],
+    flex_rod_edgeadr: wp.array[int],
+    flex_rod_edgenum: wp.array[int],
+    flex_rodedge_jnt: wp.array[int],
+    # Data in:
+    tree_awake_in: wp.array2d[int],
+    # In:
+    ctx_done_in: wp.array[bool],
+    # Out:
+    h_out: wp.array3d[float],
+  ):
+    worldid, flexid = wp.tid()
+    if ctx_done_in[worldid]:
+      return
+    if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
+      return
+    h_dt = opt_timestep[worldid % opt_timestep.shape[0]]
+    s1 = 0.0 if (opt_disableflags & types.DisableBit.SPRING) else h_dt * h_dt
+    s2 = 0.0 if (opt_disableflags & types.DisableBit.DAMPER) else h_dt
+    scale_f = s1 + s2 * wp.max(0.0, flex_damping[flexid])
+    b_adr = flex_bendingadr[flexid]
+    nhinge = int(flex_bending[b_adr])
+    if scale_f <= 0.0 or nhinge <= 0:
+      return
+    eadr = flex_rod_edgeadr[flexid]
+    for hi in range(nhinge):
+      kt = flex_bending[b_adr + 1 + types.ROD_HINGE_SIZE * hi + 8]
+      if kt <= 0.0:
+        continue
+      jnt0 = flex_rodedge_jnt[eadr + hi]
+      jnt1 = flex_rodedge_jnt[eadr + hi + 1]
+      dof0 = jnt_dofadr[jnt0] if jnt0 >= 0 else -1
+      dof1 = jnt_dofadr[jnt1] if jnt1 >= 0 else -1
+      if dof0 < 0 or dof1 < 0 or dof0 == dof1:
+        continue
+      if wp.static(ENABLE_SLEEP):
+        if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, dof0) or _is_dof_asleep(dof_treeid, tree_awake_in, worldid, dof1):
+          continue
+      r = wp.min(dof0, dof1)
+      c = wp.max(dof0, dof1)
+      h_out[worldid, r, c] -= scale_f * 2.0 * kt
+
+  return kernel
 
 
 @wp.func
-def _state_check(D: float, state: int) -> float:
+def _state_check(D: float, state: int, active: float) -> float:
+  # rows past nefc have stale states and weights
+  if active == 0.0:
+    return 0.0
   if state == types.ConstraintState.QUADRATIC.value:
     return D
-  else:
-    return 0.0
+  return 0.0
 
 
 @wp.func
@@ -4389,15 +4493,10 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
 
         D_k = wp.tile_load(efc_D_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         state = wp.tile_load(efc_state_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
-
-        D_k = wp.tile_map(_state_check, D_k, state)
-
-        # force unused elements to be zero
-        tid_tile = wp.tile_arange(TILE_SIZE_K, dtype=int)
-        threshold_tile = wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
-
-        active_tile = wp.tile_map(_active_check, tid_tile, threshold_tile)
-        D_k = wp.tile_map(wp.mul, active_tile, D_k)
+        active = wp.tile_map(
+          _active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
+        )
+        D_k = wp.tile_map(_state_check, D_k, state, active)
 
       # only the upper triangle of h is read
       wp.tile_assign(D_shared, D_k)
@@ -4409,23 +4508,28 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
 
 
 @functools.lru_cache(maxsize=None)
-def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: int, nC: int, elliptic: bool = False):
+def _update_gradient_JTDAJ_dense_tiled_func(
+  nv_pad: int, tile_size: int, njmax: int, nC: int, elliptic: bool = False, enable_sleep: bool = False
+):
   """Upper triangle of the dense Hessian h = M + J' D J of one world, for its block of threads."""
   if njmax < tile_size:
     tile_size = njmax
   TILE_SIZE_K = tile_size
   ELLIPTIC = elliptic
   NBLOCK = _jtdaj_upper_nblock(nv_pad)
+  ENABLE_SLEEP = enable_sleep
 
   @wp.func
   def update_gradient_JTDAJ_dense_tiled_fn(
     # Model:
     nv: int,
+    dof_treeid: wp.array[int],
     M_colind: wp.array[int],  # column index of each CSR entry
     M_hinit_i: wp.array[int],  # row index of each CSR entry
     # Data in:
     nefc_in: wp.array[int],
     M_in: wp.array2d[float],  # CSR M (nworld, nC)
+    tree_awake_in: wp.array2d[int],
     efc_J_in: wp.array3d[float],
     efc_D_in: wp.array2d[float],
     efc_state_in: wp.array2d[int],
@@ -4457,8 +4561,19 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
       e = it * lanes + rank
       enable = e < nC
       ec = wp.where(enable, e, 0)
-      pos = M_colind[ec] * nv_pad + M_hinit_i[ec]
-      wp.tile_scatter_masked(m_tile, pos, M_in[worldid, ec], enable)
+      row = M_hinit_i[ec]
+      col = M_colind[ec]
+      pos = col * nv_pad + row
+      if wp.static(ENABLE_SLEEP):
+        # Put identity on sleeping DOFs so frozen/stale M entries cannot poison Cholesky.
+        if _is_dof_asleep(dof_treeid, tree_awake_in, worldid, row):
+          val = 1.0
+          enable = enable and (col == row)
+        else:
+          val = M_in[worldid, ec]
+      else:
+        val = M_in[worldid, ec]
+      wp.tile_scatter_masked(m_tile, pos, val, enable)
     # identity on padded dofs keeps the factorization well conditioned
     for it in range((nv_pad - nv + lanes - 1) // lanes):
       dofid = nv + it * lanes + rank
@@ -4496,15 +4611,10 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
         # state check
         D_k = wp.tile_load(efc_D_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         state = wp.tile_load(efc_state_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
-
-        D_k = wp.tile_map(_state_check, D_k, state)
-
-        # force unused elements to be zero
-        tid_tile = wp.tile_arange(TILE_SIZE_K, dtype=int)
-        threshold_tile = wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
-
-        active_tile = wp.tile_map(_active_check, tid_tile, threshold_tile)
-        D_k = wp.tile_map(wp.mul, active_tile, D_k)
+        active = wp.tile_map(
+          _active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
+        )
+        D_k = wp.tile_map(_state_check, D_k, state, active)
 
       # only the upper triangle of h is read
       wp.tile_assign(D_shared, D_k)
@@ -4516,18 +4626,24 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
 
 
 @cache_kernel
-def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, nC: int, elliptic: bool = False):
-  update_gradient_JTDAJ_dense_tiled_fn = _update_gradient_JTDAJ_dense_tiled_func(nv_pad, tile_size, njmax, nC, elliptic)
+def _update_gradient_JTDAJ_dense_tiled(
+  nv_pad: int, tile_size: int, njmax: int, nC: int, elliptic: bool = False, enable_sleep: bool = False
+):
+  update_gradient_JTDAJ_dense_tiled_fn = _update_gradient_JTDAJ_dense_tiled_func(
+    nv_pad, tile_size, njmax, nC, elliptic, enable_sleep
+  )
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
+    dof_treeid: wp.array[int],
     M_colind: wp.array[int],  # column index of each CSR entry
     M_hinit_i: wp.array[int],  # row index of each CSR entry
     # Data in:
     nefc_in: wp.array[int],
     M_in: wp.array2d[float],  # CSR M (nworld, nC)
+    tree_awake_in: wp.array2d[int],
     efc_J_in: wp.array3d[float],
     efc_D_in: wp.array2d[float],
     efc_state_in: wp.array2d[int],
@@ -4542,10 +4658,12 @@ def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, 
     worldid, rank = wp.tid()
     update_gradient_JTDAJ_dense_tiled_fn(
       nv,
+      dof_treeid,
       M_colind,
       M_hinit_i,
       nefc_in,
       M_in,
+      tree_awake_in,
       efc_J_in,
       efc_D_in,
       efc_state_in,
@@ -5624,33 +5742,44 @@ def _add_discrete_metric_h(
 ):
   """Accumulates discrete effective-metric terms into the upper triangle of h."""
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+  enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   wp.launch(
-    _add_tendon_metric_dense(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+    _add_tendon_metric_dense(m.max_ten_J_rownnz if det_atomics else 0, enable_sleep, det_atomics),
     dim=(d.nworld, m.ntendon),
-    inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J, d.efm_ts, done],
+    inputs=[m.dof_treeid, m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.ten_J, d.tree_awake, d.efm_ts, done],
     outputs=[h],
   )
   wp.launch(
-    _add_actuator_metric_dense(m.nv if det_atomics else 0, det_atomics),
+    _add_actuator_metric_dense(m.nv if det_atomics else 0, enable_sleep, det_atomics),
     dim=(d.nworld, m.nactuator),
-    inputs=[d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment, d.efm_as, done],
+    inputs=[
+      m.dof_treeid,
+      d.moment_rownnz,
+      d.moment_rowadr,
+      d.moment_colind,
+      d.actuator_moment,
+      d.tree_awake,
+      d.efm_as,
+      done,
+    ],
     outputs=[h],
   )
   if m.nefmK > 0:
     wp.launch(
-      _add_efmK_metric_dense(m.nv if det_atomics else 0, det_atomics),
+      _add_efmK_metric_dense(m.nv if det_atomics else 0, enable_sleep, det_atomics),
       dim=(d.nworld, m.nv),
-      inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.efm_K_val, done],
+      inputs=[m.dof_treeid, m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.tree_awake, d.efm_K_val, done],
       outputs=[h],
     )
   if m.nflexrodedge > 0 and _has_passive(m):
     wp.launch(
-      _add_rod_twist_metric_dense,
+      _add_rod_twist_metric_dense(enable_sleep),
       dim=(d.nworld, m.nflex),
       inputs=[
         m.opt.timestep,
         m.opt.disableflags,
         m.jnt_dofadr,
+        m.dof_treeid,
         m.flex_bendingadr,
         m.flex_bending,
         m.flex_damping,
@@ -5659,6 +5788,7 @@ def _add_discrete_metric_h(
         m.flex_rod_edgeadr,
         m.flex_rod_edgenum,
         m.flex_rodedge_jnt,
+        d.tree_awake,
         done,
       ],
       outputs=[h],
@@ -5667,7 +5797,7 @@ def _add_discrete_metric_h(
     con_data = efm_con if efm_con is not None else passive.build_efm_con(m, d)
     if isinstance(con_data, passive.EfmCon) and con_data.B_pool is not None:
       if con_data.max_dense_groups > 0:
-        base_blk = _add_flexcon_metric_dense_blocks(0, False)
+        base_blk = _add_flexcon_metric_dense_blocks(0, enable_sleep, False)
         slots_blk = passive.con_group_slots(con_data.max_dense_groups, passive.CON_THREADS_PER_GROUP, base_blk)
         blk_rec = 0
         if det_atomics:
@@ -5675,10 +5805,12 @@ def _add_discrete_metric_h(
           tri_per_lane = ceil((m.efm_con_max_dof * (m.efm_con_max_dof + 1) // 2) / passive.CON_THREADS_PER_GROUP)
           blk_rec = grp_per_slot * tri_per_lane
         wp.launch(
-          _add_flexcon_metric_dense_blocks(blk_rec, det_atomics),
+          _add_flexcon_metric_dense_blocks(blk_rec, enable_sleep, det_atomics),
           dim=(slots_blk, passive.CON_THREADS_PER_GROUP),
           inputs=[
+            m.dof_treeid,
             m.efm_con_stride,
+            d.tree_awake,
             d.contact.worldid,
             con_data.dof,
             con_data.nnz,
@@ -5695,17 +5827,19 @@ def _add_discrete_metric_h(
         )
       nrowmax = con_data.nnz.shape[0]
       if nrowmax > 0:
-        base_r1 = _add_flexcon_metric_dense(True, 0, False)
+        base_r1 = _add_flexcon_metric_dense(True, 0, enable_sleep, False)
         slots_r1 = passive.con_group_slots(nrowmax, passive.CON_THREADS_PER_GROUP, base_r1)
         r1_rec = 0
         if det_atomics:
           tri_per_lane = ceil((m.efm_con_max_dof * (m.efm_con_max_dof + 1) // 2) / passive.CON_THREADS_PER_GROUP)
           r1_rec = ceil(nrowmax / slots_r1) * tri_per_lane
         wp.launch(
-          _add_flexcon_metric_dense(True, r1_rec, det_atomics),
+          _add_flexcon_metric_dense(True, r1_rec, enable_sleep, det_atomics),
           dim=slots_r1 * passive.CON_THREADS_PER_GROUP,
           inputs=[
+            m.dof_treeid,
             m.efm_con_stride,
+            d.tree_awake,
             d.contact.worldid,
             d.nacon,
             con_data.dof,
@@ -5725,10 +5859,12 @@ def _add_discrete_metric_h(
       )
       max_rec = (con_max_dof * (con_max_dof + 1) // 2) if det_atomics else 0
       wp.launch(
-        _add_flexcon_metric_dense(False, max_rec, det_atomics),
+        _add_flexcon_metric_dense(False, max_rec, enable_sleep, det_atomics),
         dim=con_dim,
         inputs=[
+          m.dof_treeid,
           con_stride,
+          d.tree_awake,
           con_worldid,
           con_count,
           efm_con_dof,
@@ -5786,7 +5922,7 @@ def eff_solve_newton(
   wp.launch(
     _update_gradient_init_h_sparse(False, False),
     dim=(nworld, nv_pad, _INIT_H_SECTOR),
-    inputs=[nv, m.M_elemid, d.nf, d.qH, d.efc.D, d.efc.state, d.dof_frictionadr, d.cdof_dof, done],
+    inputs=[nv, m.dof_treeid, m.M_elemid, d.nf, d.qH, d.tree_awake, d.efc.D, d.efc.state, d.dof_frictionadr, d.cdof_dof, done],
     outputs=[h],
   )
   _add_discrete_metric_h(m, d, h, done, efm_con=efm_con)
@@ -6171,19 +6307,22 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
       smooth.solve_m(m, d, ctx.Mgrad, ctx.grad, x_scratch=ctx.solve_ld_scratch)
   elif m.opt.solver == types.SolverType.NEWTON:
     # h = M + (efc_J.T * efc_D * active) @ efc_J
+    enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
     sc = _sparse_compact(ctx)
     if m.is_sparse or sc:
       mj = ctx.compact_m_full if sc else m
       dj = ctx.compact_d_full if sc else d
       m_mat = dj.qH if is_discrete else dj.M
       wp.launch(
-        _update_gradient_init_h_sparse(sc),
+        _update_gradient_init_h_sparse(sc, True, enable_sleep and not sc),
         dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
         inputs=[
           mj.nv,
+          mj.dof_treeid,
           mj.M_elemid,
           d.nf,
           m_mat,
+          dj.tree_awake,
           d.efc.D,
           d.efc.state,
           d.dof_frictionadr,
@@ -6258,14 +6397,18 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
         )
       else:
         wp.launch_tiled(
-          _update_gradient_JTDAJ_dense_tiled(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic),
+          _update_gradient_JTDAJ_dense_tiled(
+            m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic, enable_sleep
+          ),
           dim=d.nworld,
           inputs=[
             m.nv,
+            m.dof_treeid,
             m.M_colind,
             m.M_hinit_i,
             d.nefc,
             m_mat,
+            d.tree_awake,
             d.efc.J,
             d.efc.D,
             d.efc.state,
@@ -6749,6 +6892,8 @@ def _megakernel_supported(m: types.Model, compact: bool) -> bool:
     and not (m.is_sparse and m.opt.cone == types.ConeType.ELLIPTIC)
     and not compact
     and m.opt.integrator != types.IntegratorType.DISCRETE
+    # the megakernel reads full M and does not mask sleeping DOFs
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
     # the megakernel runs the phases' unordered atomics and has no deterministic variant
     and not (m.opt.deterministic & types.DeterminismType.ATOMICS)
   )
@@ -7020,9 +7165,11 @@ def _solve_megakernel(
         jtdaj_dense(
           wp.static(NV),
           M_colind,
+          M_colind,
           M_hinit_i,
           nefc_in,
           M_in,
+          efc_state_out,
           efc_J_in,
           efc_D_in,
           efc_state_out,
@@ -7969,6 +8116,8 @@ def _solve(
 
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
+  zero_efc_J_pad = m.opt.solver == types.SolverType.NEWTON and not m.is_sparse and not compact and d.njmax > 0 and m.nv > 0
+  tile_size = min(d.njmax, types.TILE_SIZE_JTDAJ_DENSE) if zero_efc_J_pad else types.TILE_SIZE_JTDAJ_DENSE
   if skip is not None:
     wp.launch(
       _solve_init_dof_skip(warmstart, m.is_sparse or _sparse_compact(ctx), run_qacc_smooth),
@@ -7978,10 +8127,10 @@ def _solve(
     )
   else:
     wp.launch(
-      _solve_init_dof(warmstart, m.is_sparse or _sparse_compact(ctx), run_qacc_smooth),
-      dim=(d.nworld, m.nv),
-      inputs=[d.nefc, d.qacc_warmstart, d.qacc_smooth],
-      outputs=[d.qacc, d.qfrc_constraint],
+      _solve_init_dof(warmstart, m.is_sparse or _sparse_compact(ctx), run_qacc_smooth, zero_efc_J_pad, tile_size),
+      dim=(d.nworld, m.nv_pad if zero_efc_J_pad else m.nv),
+      inputs=[d.nefc, d.qacc_warmstart, d.qacc_smooth, d.njmax],
+      outputs=[d.qacc, d.qfrc_constraint, d.efc.J],
     )
   if is_discrete and (m.opt.enableflags & types.EnableBit.SLEEP):
     wp.launch(
