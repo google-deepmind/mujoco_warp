@@ -3602,9 +3602,13 @@ def _jtdaj_dense_launch(m: types.Model) -> tuple[bool, int]:
   """Whether the dense Hessian kernel sums only the upper triangle, and its block dimension."""
   block_dim = m.block_dim.update_gradient_JTDAJ_dense
   nblock = _jtdaj_upper_nblock(m.nv_pad)
-  # one lane per register block, in whole warps, if block_dim holds them
+  # one lane per register block if block_dim holds them
   if wp.get_device().is_cuda and nblock <= block_dim:
-    return True, ((nblock + 31) // 32) * 32
+    lanes = ((nblock + 31) // 32) * 32
+    # all lanes of the block rewrite the elliptic cone rows; otherwise only the warps with blocks work
+    if m.opt.cone == types.ConeType.ELLIPTIC:
+      lanes = min(block_dim, max(lanes, 64))
+    return True, lanes
   return False, block_dim
 
 
