@@ -1884,6 +1884,110 @@ class ConstraintTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(efc_aref[0, :4], efc_aref[1, :4]))
 
+  @parameterized.product(
+    deterministic=(mjw.DeterminismType.NONE, mjw.DeterminismType.CONSTRAINT),
+    flex=(False, True),
+  )
+  def test_dense_efc_J_padding_zeroed(self, deterministic, flex):
+    """Non-contact dense Jacobian rows must zero nv..nv_pad padding columns."""
+    if flex:
+      # Flex edge equality + flex strain equality with an extra hinge so nv = 37 (nv_pad = 40).
+      mjm, mjd, m, d_ref = test_data.fixture(
+        xml="""
+          <mujoco>
+            <option jacobian="dense"/>
+            <worldbody>
+              <body pos="0 0 2">
+                <joint/>
+                <geom size="0.05"/>
+              </body>
+              <flexcomp name="fc_edge" type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                        pos="0 0 1" dim="2" radius="0.01" mass="1">
+                <contact selfcollide="none"/>
+                <edge equality="true"/>
+              </flexcomp>
+              <flexcomp name="fc_strain" type="grid" count="2 2 2" spacing="0.1 0.1 0.1"
+                        pos="1 0 1" dim="3" radius="0.01" mass="1" dof="trilinear">
+                <contact selfcollide="none"/>
+                <edge equality="strain"/>
+              </flexcomp>
+            </worldbody>
+          </mujoco>
+        """,
+        overrides={"opt.deterministic": deterministic},
+      )
+    else:
+      # Rigid non-contact constraints: connect, weld, joint/tendon eq, dof/tendon friction,
+      # slide/hinge/ball/tendon limits, with nv = 13 (nv_pad = 16); keyframe violates all limits.
+      mjm, mjd, m, d_ref = test_data.fixture(
+        xml="""
+          <mujoco>
+            <option jacobian="dense"/>
+            <worldbody>
+              <body name="b1" pos="0 0 1">
+                <joint name="j1" range="-0.1 0.1" limited="true" frictionloss="0.5"/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b2" pos="0.5 0 1">
+                <joint name="j2" type="slide" axis="1 0 0" range="-0.05 0.05" limited="true"/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b3" pos="1.0 0 1">
+                <joint name="jb" type="ball" range="0 0.1" limited="true"/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b4" pos="1.5 0 1">
+                <joint name="j4"/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b5" pos="2.0 0 1">
+                <freejoint/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b6" pos="2.5 0 1">
+                <joint name="j6"/>
+                <geom size="0.1"/>
+              </body>
+            </worldbody>
+            <tendon>
+              <fixed name="t1" range="-0.05 0.05" limited="true" frictionloss="0.3">
+                <joint joint="j1" coef="1.0"/>
+                <joint joint="j4" coef="1.0"/>
+              </fixed>
+              <fixed name="t2">
+                <joint joint="j2" coef="1.0"/>
+                <joint joint="j6" coef="1.0"/>
+              </fixed>
+            </tendon>
+            <equality>
+              <connect body1="b1" body2="b4" anchor="0 0 0"/>
+              <weld body1="b5" body2="b6"/>
+              <joint joint1="j1" joint2="j4"/>
+              <tendon tendon1="t1" tendon2="t2"/>
+            </equality>
+            <keyframe>
+              <key qpos="0.2 0.1 0.9800666 0.1986693 0 0 0 2 0 1 1 0 0 0 0"/>
+            </keyframe>
+          </mujoco>
+        """,
+        keyframe=0,
+        overrides={"opt.deterministic": deterministic},
+      )
+
+    self.assertFalse(m.is_sparse)
+    self.assertLess(m.nv, m.nv_pad)
+
+    d_tst = mjw.put_data(mjm, mjd)
+    d_tst.efc.J.fill_(np.nan)
+
+    mjw.step(m, d_ref)
+    mjw.step(m, d_tst)
+
+    nefc = int(d_tst.nefc.numpy()[0])
+    self.assertGreater(nefc, 0)
+    self.assertTrue(np.all(d_tst.efc.J.numpy()[:, :nefc, m.nv :] == 0.0))
+    np.testing.assert_allclose(d_tst.qacc.numpy(), d_ref.qacc.numpy(), atol=1e-5, rtol=1e-5)
+
 
 if __name__ == "__main__":
   absltest.main()
