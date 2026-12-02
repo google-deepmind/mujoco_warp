@@ -697,26 +697,41 @@ class CollisionTest(parameterized.TestCase):
               <geom type="box" size=".1 .1 .1"/>
             </body>
           </replicate>
+          <replicate count="6" offset=".205 0 0">
+            <body pos="0 1 0">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" margin=".01"/>
+            </body>
+          </replicate>
         </worldbody>
       </mujoco>
       """,
-      nworld=2,
+      nworld=128,
+      nconmax=64,
     )
+    device = d.ncollision.device
+    if not device.is_cuda:
+      self.skipTest("the CPU keeps a scratch row per candidate")
+
     qpos = d.qpos.numpy()
-    qpos[1, 2::7] += np.linspace(0.0, 0.05, 6)
+    qpos[:, 2::7] += np.linspace(0.0, 0.05, d.nworld)[:, None]
     d.qpos.assign(qpos)
     mjw.kinematics(m, d)
 
     contact = []
-    for nrow in (d.naccdmax, 2):
-      with mock.patch.object(collision_convex, "_ccd_scratch_rows", return_value=nrow):
+    for sm_count in (device.sm_count, 1):
+      with mock.patch.object(device, "sm_count", sm_count):
+        nrow = collision_convex._ccd_scratch_rows(m, d)
         mjw.collision(m, d)
       nacon = d.nacon.numpy()[0]
       worldid, pos, dist = d.contact.worldid.numpy()[:nacon], d.contact.pos.numpy()[:nacon], d.contact.dist.numpy()[:nacon]
       order = np.lexsort((*pos.T, worldid))
       contact.append((worldid[order], pos[order], dist[order]))
 
-    self.assertGreater(len(contact[0][0]), 16)
+    # fewer rows than candidates, some penetrating and some within the margin
+    self.assertLess(nrow, d.ncollision.numpy()[0])
+    self.assertLess(contact[0][2].min(), 0.0)
+    self.assertGreater(contact[0][2].max(), 0.0)
     for expected, actual in zip(*contact):
       np.testing.assert_array_equal(actual, expected)
 
