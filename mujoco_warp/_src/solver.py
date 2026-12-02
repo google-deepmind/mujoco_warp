@@ -3599,7 +3599,7 @@ def _jtdaj_upper_nblock(nv_pad: int) -> int:
 
 
 @wp.func
-def _jtdaj_upper_block(blockid: int, nv_pad: int) -> wp.vec2i:
+def _jtdaj_upper_block(nv_pad: int, blockid: int) -> wp.vec2i:
   """First row and column of a register block; blocks run along each block row from its diagonal."""
   ncol = nv_pad // _JTDAJ_BN
   rowblock = int(0)
@@ -3698,7 +3698,7 @@ def _update_gradient_JTDAJ_dense_tiled_compact(
     if wp.static(UPPER):
       # Only the upper triangle of H is read: each lane sums one register block on or above the
       # diagonal, in registers over all row chunks.
-      block = _jtdaj_upper_block(wp.min(rank, NBLOCK - 1), nv_pad)
+      block = _jtdaj_upper_block(nv_pad, wp.min(rank, NBLOCK - 1))
       acc = _jtdaj_blockmat()
       DJ = wp.tile_empty(shape=(TILE_SIZE_K, nv_pad), dtype=float, storage="shared")
 
@@ -3824,7 +3824,7 @@ def _update_gradient_JTDAJ_dense_tiled(
     if wp.static(UPPER):
       # Only the upper triangle of H is read: each lane sums one register block on or above the
       # diagonal, in registers over all row chunks.
-      block = _jtdaj_upper_block(wp.min(rank, NBLOCK - 1), nv_pad)
+      block = _jtdaj_upper_block(nv_pad, wp.min(rank, NBLOCK - 1))
       acc = _jtdaj_blockmat()
       DJ = wp.tile_empty(shape=(TILE_SIZE_K, nv_pad), dtype=float, storage="shared")
 
