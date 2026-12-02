@@ -140,14 +140,13 @@ def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin
 
     prev = int(-1)
     imax = int(0)
-    max_support = wp.dot(local_dir, convex.vert[convex.vertadr + convex.graph[vert_globalid + 0]])
+    max_support = wp.dot(local_dir, convex.graphvert[convex.vertadr])
     while imax != prev:
       prev = imax
       i = convex.graph[vert_edgeadr + imax]
       while convex.graph[edge_localid + i] >= 0:
         subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(local_dir, convex.vert[convex.vertadr + idx])
+        support = wp.dot(local_dir, convex.graphvert[convex.vertadr + subidx])
         if support > max_support:
           max_support = support
           imax = int(subidx)
