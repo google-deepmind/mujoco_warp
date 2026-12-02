@@ -1076,6 +1076,62 @@ class CapsuleBoxWitnessTest(parameterized.TestCase):
 
 
 @wp.kernel
+def capsule_box_kernel(
+  # In:
+  capsule_pos: wp.vec3,
+  capsule_axis: wp.vec3,
+  capsule_radius: float,
+  capsule_half_length: float,
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
+  # Out:
+  dist_out: wp.array[wp.vec2],
+  pos_out: wp.array[mat23],
+  normal_out: wp.array[mat23],
+):
+  dist, pos, normal = collision_primitive_core.capsule_box(
+    capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size
+  )
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+
+
+class CapsuleBoxTest(parameterized.TestCase):
+  """Tests for capsule-box contact geometry."""
+
+  @parameterized.named_parameters(("origin", [0.0, 0.0, 0.0]), ("far", [1024.0, -512.0, 1024.0]))
+  def test_tip_on_edge(self, offset):
+    """A capsule tip pressed into a box edge gives the same contact anywhere in the world."""
+    offset = np.array(offset)
+    box_rot = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    dist = wp.full(1, wp.inf, dtype=wp.vec2)
+    pos = wp.full(1, wp.inf, dtype=mat23)
+    normal = wp.full(1, wp.inf, dtype=mat23)
+    # In the box frame the tip is 0.125 from the edge x = 0.5, y = 0.75, along (0.6, 0.8, 0).
+    wp.launch(
+      capsule_box_kernel,
+      dim=1,
+      inputs=[
+        wp.vec3(offset + box_rot @ np.array([0.875, 1.25, 0.0])),
+        wp.vec3(box_rot @ np.array([0.6, 0.8, 0.0])),
+        0.15625,
+        0.5,
+        wp.vec3(offset),
+        wp.mat33(box_rot.astype(np.float32)),
+        wp.vec3(0.5, 0.75, 1.0),
+      ],
+      outputs=[dist, pos, normal],
+    )
+
+    np.testing.assert_allclose(dist.numpy()[0, 0], -0.03125, atol=1e-6)
+    np.testing.assert_allclose(normal.numpy()[0, 0], box_rot @ np.array([-0.6, -0.8, 0.0]), atol=1e-6)
+    # float32 positions are about 1e-4 apart this far from the origin
+    np.testing.assert_allclose(pos.numpy()[0, 0] - offset, box_rot @ np.array([0.490625, 0.7375, 0.0]), atol=1e-4)
+
+
+@wp.kernel
 def capsule_capsule_kernel(
   # In:
   cap1_pos: wp.vec3,
