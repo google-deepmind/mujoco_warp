@@ -283,14 +283,16 @@ def _contact_dist(
   return margin - delta
 
 
+# Written inline, Warp emits these literals as int32 and Clang warns on every CPU compile.
+_HASH_WORLD = wp.constant(wp.uint32(0x9E3779B1))
+_HASH_GEOM1 = wp.constant(wp.uint32(0x85EBCA77))
+_HASH_GEOM2 = wp.constant(wp.uint32(0xC2B2AE3D))
+
+
 @wp.func
 def _pair_hash(worldid: int, g1: int, g2: int, mask: int) -> int:
   """Hash a (worldid, geom1, geom2) key into [0, mask]."""
-  h = (
-    (wp.uint32(worldid) * wp.uint32(0x9E3779B1))
-    ^ (wp.uint32(g1) * wp.uint32(0x85EBCA77))
-    ^ (wp.uint32(g2) * wp.uint32(0xC2B2AE3D))
-  )
+  h = (wp.uint32(worldid) * _HASH_WORLD) ^ (wp.uint32(g1) * _HASH_GEOM1) ^ (wp.uint32(g2) * _HASH_GEOM2)
   h ^= h >> wp.uint32(16)
   return int(h & wp.uint32(mask))
 
