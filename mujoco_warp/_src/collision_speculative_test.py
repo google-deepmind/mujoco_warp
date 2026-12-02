@@ -1976,7 +1976,13 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     for c0, cf in zip(got0, got_far):
       np.testing.assert_allclose(cf["dist"], c0["dist"], atol=1e-4, rtol=1e-3)
       np.testing.assert_allclose(cf["pos"] - offset, c0["pos"], atol=5e-4, rtol=1e-3)
-    np.testing.assert_allclose(d_far.qacc.numpy()[0], d0.qacc.numpy()[0], atol=5e-2, rtol=1e-2)
+    # the card's face normal, at either offset (the closest features' normal, not their witnesses')
+    for d in (d0, d_far):
+      normals = d.contact.frame.numpy()[: d.nacon.numpy()[0], 0]
+      np.testing.assert_allclose(normals, np.broadcast_to(mjd_far.contact.frame[0, :3], normals.shape), atol=1e-5)
+    # the card's rotation reads its lever arms at the float32 spacing of 200 m (1.5e-5 m), which a
+    # 2 g card turns into angular accelerations of order 0.1: compare its translation
+    np.testing.assert_allclose(d_far.qacc.numpy()[0, :3], d0.qacc.numpy()[0, :3], atol=5e-2, rtol=1e-2)
 
     # Tilted plane vs thin box far along the plane at ~(200, 200, 200)
     mjm_pl, mjd_pl, m_pl, d_pl = test_data.fixture(
