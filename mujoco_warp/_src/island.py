@@ -1829,6 +1829,7 @@ def _island_world(ntree: int, chunk: int):
     island_dense_out: wp.array2d[wp.vec4i],
     group_asleep_out: wp.array2d[bool],
     idof_islandid_out: wp.array2d[int],
+    iefc_islandid_out: wp.array2d[int],
     dof_group_out: wp.array2d[int],
     dof_densecol_out: wp.array2d[int],
     efc_group_out: wp.array2d[int],
@@ -2176,6 +2177,7 @@ def _island_world(ntree: int, chunk: int):
           efc_island_out[worldid, r] = i
           map_efc2iefc_out[worldid, r] = r
           map_iefc2efc_out[worldid, r] = r
+          iefc_islandid_out[worldid, r] = i
           efc_group_out[worldid, r] = g
           if group_asleep_out[worldid, g]:
             efc_force_out[worldid, r] = 0.0
@@ -2259,6 +2261,7 @@ def island_layout(
       buf.island_dense,
       buf.group_asleep,
       d.dof_islandid,
+      d.efc_islandid,
       buf.dof_group,
       buf.dof_densecol,
       buf.efc_group,

@@ -218,6 +218,7 @@ class IslandSolverTest(parameterized.TestCase):
       return [f[order] for f in fields]
 
     world = rows(False)
+    d.efc_islandid.fill_(-1)
     island_rows = rows(True)
     for name, a, b in zip(("type", "id", "D", "aref", "J"), island_rows, world):
       np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-6, err_msg=name)
@@ -235,6 +236,7 @@ class IslandSolverTest(parameterized.TestCase):
     nefc = d.nefc.numpy()[0]
     row_island = d.efc.island.numpy()[0, :nefc]
     self.assertTrue(np.all(np.diff(row_island) >= 0))
+    np.testing.assert_array_equal(d.efc_islandid.numpy()[0, :nefc], row_island)
     etype = d.efc.type.numpy()[0, :nefc]
     for i in range(nisland[0]):
       types_i = etype[row_island == i]
