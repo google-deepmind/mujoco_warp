@@ -381,7 +381,6 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     njmax_nnz_in: int,
     # In:
     island_body_treeid_in: wp.array[int],
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     ne_out: wp.array[int],
@@ -746,7 +745,6 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
@@ -939,7 +937,6 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
@@ -1406,7 +1403,6 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     njmax_nnz_in: int,
     # In:
     island_body_treeid_in: wp.array[int],
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     ne_out: wp.array[int],
@@ -2213,7 +2209,6 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
@@ -2361,7 +2356,6 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
@@ -2583,7 +2577,6 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
@@ -2753,7 +2746,6 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
@@ -2939,7 +2931,6 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
@@ -3166,8 +3157,6 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     type_in: wp.array[int],
     # In:
     island_body_treeid_in: wp.array[int],
-    island_dof_treeid_in: wp.array[int],
-    dof_densecol_in: wp.array2d[int],
     # Data out:
     nefc_out: wp.array[int],
     contact_efc_address_out: wp.array2d[int],
@@ -3185,7 +3174,6 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
   ):
     conid = wp.tid()
 
@@ -6101,7 +6089,6 @@ def _make_rows(
           d.njmax,
           d.njmax_nnz,
           m.body_treeid,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6171,7 +6158,6 @@ def _make_rows(
           d.njmax,
           d.njmax_nnz,
           m.body_treeid,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6221,7 +6207,6 @@ def _make_rows(
           d.eq_active,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           m.dof_treeid,
           dof_densecol,
         ],
@@ -6274,7 +6259,6 @@ def _make_rows(
           d.ten_length,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           m.dof_treeid,
           dof_densecol,
         ],
@@ -6447,7 +6431,6 @@ def _make_rows(
           d.qvel,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           m.dof_treeid,
           dof_densecol,
         ],
@@ -6493,7 +6476,6 @@ def _make_rows(
           d.ten_J,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           m.dof_treeid,
           dof_densecol,
         ],
@@ -6544,7 +6526,6 @@ def _make_rows(
           d.qvel,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           m.dof_treeid,
           dof_densecol,
         ],
@@ -6592,7 +6573,6 @@ def _make_rows(
           d.qvel,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           m.dof_treeid,
           dof_densecol,
         ],
@@ -6642,7 +6622,6 @@ def _make_rows(
           d.ten_length,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           m.dof_treeid,
           dof_densecol,
         ],
@@ -6777,8 +6756,6 @@ def _make_rows(
             d.contact.geom,
             d.contact.type,
             m.body_treeid,
-            m.dof_treeid,
-            dof_densecol,
           ],
           outputs=[
             d.nefc,
@@ -6796,7 +6773,6 @@ def _make_rows(
             tree_island,
             efc_nnz,
             island_cursor,
-            dense_J,
           ],
         )
 

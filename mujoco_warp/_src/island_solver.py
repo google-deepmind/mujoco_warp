@@ -211,7 +211,6 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
     # In:
     ngroup_in: wp.array[int],
     group_nv_in: wp.array2d[int],
-    group_dense_in: wp.array2d[wp.vec4i],
     group_asleep_in: wp.array2d[bool],
     tree_group_in: wp.array2d[int],
     island_group_in: wp.array2d[int],
@@ -2088,7 +2087,6 @@ def solve(m: types.Model, d: types.Data) -> IslandContext:
       d.tree_island,
       g.ngroup,
       g.group_nv,
-      g.group_dense,
       g.group_asleep,
       g.tree_group,
       g.island_group,
