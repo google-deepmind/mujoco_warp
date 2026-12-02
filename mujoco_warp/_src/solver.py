@@ -3585,8 +3585,72 @@ def _rewrite_cone_rows(
     wp.tile_scatter_masked(J_kj, erow, dofid, value, enable)
 
 
+# Register block (rows, columns) each lane sums in the upper-triangle Hessian product.
+_JTDAJ_BM = 4
+_JTDAJ_BN = 2
+_jtdaj_blockrow = wp.types.vector(_JTDAJ_BM, float)
+_jtdaj_blockcol = wp.types.vector(_JTDAJ_BN, float)
+_jtdaj_blockmat = wp.types.matrix((_JTDAJ_BM, _JTDAJ_BN), float)
+
+
+def _jtdaj_upper_nblock(nv_pad: int) -> int:
+  """Number of register blocks that touch the upper triangle of the nv_pad x nv_pad Hessian."""
+  return sum(nv_pad // _JTDAJ_BN - (r * _JTDAJ_BM) // _JTDAJ_BN for r in range(nv_pad // _JTDAJ_BM))
+
+
+@wp.func
+def _jtdaj_upper_block(blockid: int, nv_pad: int) -> wp.vec2i:
+  """First row and column of a register block; blocks run along each block row from its diagonal."""
+  ncol = nv_pad // _JTDAJ_BN
+  rowblock = int(0)
+  colblock = blockid
+  while colblock >= ncol:
+    colblock -= ncol
+    ncol -= wp.static(_JTDAJ_BM // _JTDAJ_BN)
+    rowblock += 1
+  return wp.vec2i(rowblock * _JTDAJ_BM, rowblock * _JTDAJ_BM + colblock * _JTDAJ_BN)
+
+
+@wp.func
+def _jtdaj_block_dot(
+  # In:
+  DJ: Any,
+  J: Any,
+  nrow: int,
+  block: wp.vec2i,
+) -> _jtdaj_blockmat:
+  """Block of DJ' J over the rows of two shared tiles."""
+  acc = _jtdaj_blockmat()
+  for row in range(nrow):
+    x = _jtdaj_blockrow()
+    y = _jtdaj_blockcol()
+    for i in range(_JTDAJ_BM):
+      x[i] = wp.tile_extract(DJ, row, block[0] + i)
+    for j in range(_JTDAJ_BN):
+      y[j] = wp.tile_extract(J, row, block[1] + j)
+    acc += wp.outer(x, y)
+  return acc
+
+
+@wp.func
+def _jtdaj_block_add(
+  # In:
+  block: wp.vec2i,
+  acc: _jtdaj_blockmat,
+  enable: bool,
+  # Out:
+  h_out: Any,
+):
+  """Adds a lane's block to the shared Hessian tile; every lane must call it."""
+  for i in range(_JTDAJ_BM):
+    for j in range(_JTDAJ_BN):
+      wp.tile_scatter_add(h_out, block[0] + i, block[1] + j, acc[i, j], enable, atomic=False)
+
+
 @cache_kernel
-def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njmax: int, elliptic: bool = False):
+def _update_gradient_JTDAJ_dense_tiled_compact(
+  nv_pad: int, tile_size: int, njmax: int, elliptic: bool = False, upper: bool = False
+):
   """Compact-path variant of _update_gradient_JTDAJ_dense_tiled.
 
   Takes M_in as a dense 3D array (nworld, nv_pad, nv_pad) -- the compacted active-DOF
@@ -3599,6 +3663,8 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
 
   TILE_SIZE_K = tile_size
   ELLIPTIC = elliptic
+  UPPER = upper
+  NBLOCK = _jtdaj_upper_nblock(nv_pad)
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
   def kernel(
@@ -3624,8 +3690,17 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
     nefc = wp.min(nefc_in[worldid], njmax)
 
     # Load full symmetric compact inertia tile (Cholesky only reads upper triangle).
-    sum_val = wp.tile_load(M_in[worldid], shape=(wp.static(nv_pad), wp.static(nv_pad)), bounds_check=True)
+    if wp.static(UPPER):
+      sum_val = wp.tile_load(M_in[worldid], shape=(wp.static(nv_pad), wp.static(nv_pad)), bounds_check=True, storage="shared")
+    else:
+      sum_val = wp.tile_load(M_in[worldid], shape=(wp.static(nv_pad), wp.static(nv_pad)), bounds_check=True)
     lanes = wp.block_dim()
+    if wp.static(UPPER):
+      # Only the upper triangle of H is read: each lane sums one register block on or above the
+      # diagonal, in registers over all row chunks.
+      block = _jtdaj_upper_block(wp.min(rank, NBLOCK - 1), nv_pad)
+      acc = _jtdaj_blockmat()
+      DJ = wp.tile_empty(shape=(TILE_SIZE_K, nv_pad), dtype=float, storage="shared")
 
     for k in range(0, njmax, TILE_SIZE_K):
       if k >= nefc:
@@ -3646,7 +3721,7 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
             efc_J_in, efc_state_in, ctx_cone_coef_in, ctx_cone_base_in, worldid, rank, lanes, nefc, k, TILE_SIZE_K, nv_pad, J_kj
           )
       else:
-        J_kj = wp.tile_load(efc_J_in[worldid], shape=(TILE_SIZE_K, nv_pad), offset=(k, 0), bounds_check=False)
+        J_kj = wp.tile_load(efc_J_in[worldid], shape=(TILE_SIZE_K, nv_pad), offset=(k, 0), bounds_check=False, storage="shared")
 
         D_k = wp.tile_load(efc_D_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         state = wp.tile_load(efc_state_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
@@ -3660,9 +3735,21 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
         active_tile = wp.tile_map(_active_check, tid_tile, threshold_tile)
         D_k = wp.tile_map(wp.mul, active_tile, D_k)
 
-      J_ki = wp.tile_map(wp.mul, wp.tile_transpose(J_kj), wp.tile_broadcast(D_k, shape=(nv_pad, TILE_SIZE_K)))
+      if wp.static(UPPER):
+        wp.tile_assign(
+          DJ,
+          wp.tile_map(
+            wp.mul, J_kj, wp.tile_broadcast(wp.tile_reshape(D_k, shape=(TILE_SIZE_K, 1)), shape=(TILE_SIZE_K, nv_pad))
+          ),
+        )
+        acc += _jtdaj_block_dot(DJ, J_kj, TILE_SIZE_K, block)
+      else:
+        J_ki = wp.tile_map(wp.mul, wp.tile_transpose(J_kj), wp.tile_broadcast(D_k, shape=(nv_pad, TILE_SIZE_K)))
 
-      sum_val += wp.tile_matmul(J_ki, J_kj)
+        sum_val += wp.tile_matmul(J_ki, J_kj)
+
+    if wp.static(UPPER):
+      _jtdaj_block_add(block, acc, rank < NBLOCK, sum_val)
 
     wp.tile_store(ctx_h_out[worldid], sum_val, bounds_check=False)
 
@@ -3670,12 +3757,21 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
 
 
 @cache_kernel
-def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, nC: int, elliptic: bool = False):
+def _update_gradient_JTDAJ_dense_tiled(
+  nv_pad: int, tile_size: int, njmax: int, nC: int, elliptic: bool = False, upper: bool = False
+):
+  """Dense Hessian h = M + J' D J, one block of threads per world.
+
+  upper: sum only the register blocks that touch the upper triangle, one per lane, instead of the
+    full product. Needs a block of at least _jtdaj_upper_nblock(nv_pad) threads.
+  """
   if njmax < tile_size:
     tile_size = njmax
 
   TILE_SIZE_K = tile_size
   ELLIPTIC = elliptic
+  UPPER = upper
+  NBLOCK = _jtdaj_upper_nblock(nv_pad)
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
   def kernel(
@@ -3725,6 +3821,12 @@ def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, 
       enable = dofid < nv_pad
       wp.tile_scatter_masked(m_tile, wp.where(enable, dofid * (nv_pad + 1), 0), 1.0, enable)
     sum_val = wp.tile_reshape(m_tile, (nv_pad, nv_pad))
+    if wp.static(UPPER):
+      # Only the upper triangle of H is read: each lane sums one register block on or above the
+      # diagonal, in registers over all row chunks.
+      block = _jtdaj_upper_block(wp.min(rank, NBLOCK - 1), nv_pad)
+      acc = _jtdaj_blockmat()
+      DJ = wp.tile_empty(shape=(TILE_SIZE_K, nv_pad), dtype=float, storage="shared")
 
     # Each tile processes one output tile by looping over all constraints
     for k in range(0, njmax, TILE_SIZE_K):
@@ -3749,7 +3851,7 @@ def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, 
         # AD: leaving bounds-check disabled here because I'm not entirely sure that
         # everything always hits the fast path. The padding takes care of any
         #  potential OOB accesses.
-        J_kj = wp.tile_load(efc_J_in[worldid], shape=(TILE_SIZE_K, nv_pad), offset=(k, 0), bounds_check=False)
+        J_kj = wp.tile_load(efc_J_in[worldid], shape=(TILE_SIZE_K, nv_pad), offset=(k, 0), bounds_check=False, storage="shared")
 
         # state check
         D_k = wp.tile_load(efc_D_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
@@ -3764,9 +3866,21 @@ def _update_gradient_JTDAJ_dense_tiled(nv_pad: int, tile_size: int, njmax: int, 
         active_tile = wp.tile_map(_active_check, tid_tile, threshold_tile)
         D_k = wp.tile_map(wp.mul, active_tile, D_k)
 
-      J_ki = wp.tile_map(wp.mul, wp.tile_transpose(J_kj), wp.tile_broadcast(D_k, shape=(nv_pad, TILE_SIZE_K)))
+      if wp.static(UPPER):
+        wp.tile_assign(
+          DJ,
+          wp.tile_map(
+            wp.mul, J_kj, wp.tile_broadcast(wp.tile_reshape(D_k, shape=(TILE_SIZE_K, 1)), shape=(TILE_SIZE_K, nv_pad))
+          ),
+        )
+        acc += _jtdaj_block_dot(DJ, J_kj, TILE_SIZE_K, block)
+      else:
+        J_ki = wp.tile_map(wp.mul, wp.tile_transpose(J_kj), wp.tile_broadcast(D_k, shape=(nv_pad, TILE_SIZE_K)))
 
-      sum_val += wp.tile_matmul(J_ki, J_kj)
+        sum_val += wp.tile_matmul(J_ki, J_kj)
+
+    if wp.static(UPPER):
+      _jtdaj_block_add(block, acc, rank < NBLOCK, sum_val)
 
     wp.tile_store(ctx_h_out[worldid], sum_val, bounds_check=False)
 
@@ -5242,10 +5356,16 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
     else:
       m_mat = d.qH if is_discrete else d.M
       elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+      # one lane per register block of the upper triangle, in whole warps, if block_dim holds them
+      block_dim = m.block_dim.update_gradient_JTDAJ_dense
+      nblock = _jtdaj_upper_nblock(m.nv_pad)
+      upper = wp.get_device().is_cuda and nblock <= block_dim
+      if upper:
+        block_dim = ((nblock + 31) // 32) * 32
       if compact:
         # compact path: d.M is the dense 3D compact inertia block (nworld, nv_pad, nv_pad)
         wp.launch_tiled(
-          _update_gradient_JTDAJ_dense_tiled_compact(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, elliptic),
+          _update_gradient_JTDAJ_dense_tiled_compact(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, elliptic, upper),
           dim=d.nworld,
           inputs=[
             d.nefc,
@@ -5259,11 +5379,13 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
             ctx.cone_base,
           ],
           outputs=[ctx.h],
-          block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+          block_dim=block_dim,
         )
       else:
         wp.launch_tiled(
-          _update_gradient_JTDAJ_dense_tiled(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic),
+          _update_gradient_JTDAJ_dense_tiled(
+            m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic, upper
+          ),
           dim=d.nworld,
           inputs=[
             m.nv,
@@ -5280,7 +5402,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
             ctx.cone_base,
           ],
           outputs=[ctx.h],
-          block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+          block_dim=block_dim,
         )
 
     if is_discrete:

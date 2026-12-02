@@ -1882,11 +1882,11 @@ class SolverTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
-    def dense_hessian(elliptic):
+    def dense_hessian(elliptic, upper=False):
       ctx.h.fill_(wp.inf)
       wp.launch_tiled(
         solver._update_gradient_JTDAJ_dense_tiled(
-          m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic
+          m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic, upper
         ),
         dim=d.nworld,
         inputs=[
@@ -1913,6 +1913,16 @@ class SolverTest(parameterized.TestCase):
     for worldid in range(nworld):
       self.assertTrue(np.any(cone[worldid] != 0.0))
     np.testing.assert_allclose(cone, _elliptic_dense_hessian_reference(m, d, ctx), rtol=1e-5, atol=1e-6)
+
+    # summing only the register blocks of the upper triangle gives the same Hessian
+    if wp.get_device().is_cuda:
+      self.assertLessEqual(solver._jtdaj_upper_nblock(m.nv_pad), m.block_dim.update_gradient_JTDAJ_dense)
+      for elliptic in (True, False):
+        full = dense_hessian(elliptic)
+        self.assertTrue(np.all(np.isfinite(full)))
+        np.testing.assert_allclose(dense_hessian(elliptic, True), full, rtol=1e-5, atol=1e-6)
+        # quadratic rows for the pyramidal branch
+        d.efc.state.fill_(types.ConstraintState.QUADRATIC.value)
     if nworld == 2:
       self.assertFalse(np.allclose(cone[0], cone[1]))
 
