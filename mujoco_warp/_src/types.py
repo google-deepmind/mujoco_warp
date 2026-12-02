@@ -324,6 +324,14 @@ class DeterminismType(enum.IntFlag):
   ALL = CONTACTS | CONSTRAINT | ATOMICS
 
 
+IPC_FLEX_ERRORS = (
+  "",
+  "IPC mode: flex has free vertices under a jointed body; pin them or attach the flex to a static body",
+  "IPC mode: flex is pinned to a body whose chain moves on a joint that is not a slide; "
+  "pin flexes to static bodies or to bodies on slide joints only",
+)
+
+
 class DisableBit(enum.IntFlag):
   """Disable default feature bitflags.
 
@@ -1726,7 +1734,8 @@ class Model:
     efm_max_chain: maximum kinematic chain length in general efm_K CSR
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
-    ipc_flex_error: IPC 2D flex topology validation error message, or empty string if valid
+    ipc_flex_error: IPC 2D flex topology validation error code (0 if valid)
+    ipc_max_pin_dofs: maximum carrier-chain DOFs on any pinned 2D flex vertex
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
     has_cylinder_geom: whether the model contains cylinder geoms
     has_plane_geom: whether the model contains plane geoms
@@ -2350,7 +2359,8 @@ class Model:
   efm_max_chain: int
   flex_interp_assemblable: bool
   has_unsupported_flex_interp: bool
-  ipc_flex_error: str
+  ipc_flex_error: int
+  ipc_max_pin_dofs: int
   has_ellipsoid_geom: bool
   has_cylinder_geom: bool
   has_plane_geom: bool
@@ -3025,7 +3035,6 @@ class SolverContext:
   compact_d_full: Optional["Data"] = None
   nsolving: Optional[wp.array] = None
   qfrc_smooth_eff: Optional[wp.array] = None
-  qfrc_smooth_eff_ready: bool = False
   # discrete integrator effective-metric scratch built before the solver loop, which may run
   # inside wp.capture_while where memory cannot be allocated (None otherwise)
   efm_con: Optional[tuple] = None

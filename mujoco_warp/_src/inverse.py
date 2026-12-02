@@ -189,6 +189,8 @@ def discrete_acc(m: Model, d: Data, qacc: wp.array2d[float]):
     # including the bias (gyroscopic) derivative
     forward.implicit_free_body(m, d, free_block, d.qacc, qfrc, solve=False)
   elif m.opt.integrator == IntegratorType.DISCRETE:
+    if m.opt.enableflags & EnableBit.IPC:
+      raise ValueError("discrete inverse dynamics is not supported with flag ipc")
     # Under discrete, qacc is already the discrete step map: INVDISCRETE is implied.
     wp.copy(qacc, d.qacc)
     return

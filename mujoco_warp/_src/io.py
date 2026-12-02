@@ -883,7 +883,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   )
   m.nrangefinder = int(rf_nrays.sum())
   condim_arrays = [np.array([0]), mjm.geom_condim, mjm.pair_dim]
-  ipc_flex_error = ""
+  ipc_flex_error = 0
+  ipc_max_pin_dofs = 0
   is_ipc = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_IPC)
   if mjm.nflex > 0:
     condim_arrays.append(mjm.flex_condim)
@@ -940,27 +941,26 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
           t = int(mjm.body_treeid[b]) if b > 0 else -1
           if free_vert[vg]:
             if t >= 0 and isartictree[t]:
-              ipc_flex_error = (
-                "IPC mode: flex has free vertices under a jointed body; pin them or attach the flex to a static body"
-              )
+              ipc_flex_error = 1
               break
           elif b > 0 and t >= 0 and isartictree[t]:
             curr = b
+            chain_dofs = 0
             while curr > 0:
               ja = int(mjm.body_jntadr[curr])
               jn = int(mjm.body_jntnum[curr])
               if np.any(mjm.jnt_type[ja : ja + jn] != mujoco.mjtJoint.mjJNT_SLIDE):
-                ipc_flex_error = (
-                  "IPC mode: flex is pinned to a body whose chain moves on a joint that is not a slide; "
-                  "pin flexes to static bodies or to bodies on slide joints only"
-                )
+                ipc_flex_error = 2
                 break
+              chain_dofs += int(mjm.body_dofnum[curr])
               curr = int(mjm.body_parentid[curr])
+            ipc_max_pin_dofs = max(ipc_max_pin_dofs, chain_dofs)
             if ipc_flex_error:
               break
       if is_ipc and ipc_flex_error:
-        raise ValueError(ipc_flex_error)
+        raise ValueError(types.IPC_FLEX_ERRORS[ipc_flex_error])
   m.ipc_flex_error = ipc_flex_error
+  m.ipc_max_pin_dofs = ipc_max_pin_dofs
   m.nmaxcondim = np.concatenate(condim_arrays).max()
   m.nmaxpyramid = np.maximum(1, 2 * (m.nmaxcondim - 1))
   m.has_sdf_geom = (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any()
@@ -2284,13 +2284,7 @@ def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -
   has_flex = mjm.nflex > 0
   has_ipc = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_IPC)
   has_2d_flex = bool(has_flex and np.any(mjm.flex_dim == 2))
-  is_discrete = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
-  has_flex_passive = bool(
-    has_flex
-    and not has_ipc
-    and np.any((mjm.flex_passive != 0) & (mjm.flex_rigid == 0) & (mjm.flex_interp == 0) & (mjm.flex_dim >= 2))
-  )
-  if (has_ipc and has_2d_flex) or (is_discrete and has_flex_passive):
+  if has_ipc and has_2d_flex:
     flex_ncon = max(4096, int(mjm.nflexelem * 24))
   else:
     flex_ncon = 256 * has_flex

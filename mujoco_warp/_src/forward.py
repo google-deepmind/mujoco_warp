@@ -35,6 +35,7 @@ from mujoco_warp._src import util_misc
 from mujoco_warp._src.support import mat33_to_quat_polar
 from mujoco_warp._src.support import next_act
 from mujoco_warp._src.support import xfrc_accumulate
+from mujoco_warp._src.types import IPC_FLEX_ERRORS
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BiasType
@@ -72,10 +73,8 @@ def check_discrete(m: Model):
       raise ValueError("flag ipc requires solver='Newton' or 'CG'")
     if m.opt.enableflags & EnableBit.SLEEP:
       raise ValueError("flag ipc does not support flag sleep")
-    if m.opt.enableflags & EnableBit.INVDISCRETE:
-      raise ValueError("discrete inverse dynamics is not supported with flag ipc")
     if m.ipc_flex_error:
-      raise ValueError(m.ipc_flex_error)
+      raise ValueError(IPC_FLEX_ERRORS[m.ipc_flex_error])
   if m.opt.integrator != IntegratorType.DISCRETE:
     if m.has_flex_snh:
       raise ValueError("stable Neo-Hookean elasticity requires integrator='discrete'")

@@ -3587,7 +3587,7 @@ class IOTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_flexvert_lambda_io_sync(self, nworld):
-    """Test that get_data copies flexvert_lambda and flexvert_conage to host MjData."""
+    """Test that get_data and reset_data_keyframe handle flexvert_lambda and flexvert_conage."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -3596,6 +3596,9 @@ class IOTest(parameterized.TestCase):
             <contact selfcollide="none"/>
           </flexcomp>
         </worldbody>
+        <keyframe>
+          <key time="0"/>
+        </keyframe>
       </mujoco>
       """,
       nworld=nworld,
@@ -3613,23 +3616,10 @@ class IOTest(parameterized.TestCase):
       np.testing.assert_allclose(mjd.flexvert_lambda, test_lambda[w], atol=1e-5)
       np.testing.assert_array_equal(mjd.flexvert_conage, test_conage[w])
 
-  def test_put_data_passive_flex_nconmax(self):
-    """Verifies discrete passive 2D flex models scale default naconmax."""
-    _, _, _, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete"/>
-        <worldbody>
-          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".05 .05 .05" radius=".005" dim="2" mass=".1">
-            <contact passive="true" selfcollide="auto"/>
-            <elasticity young="1e3"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    self.assertEqual(d.naconmax, 4096)
-    self.assertEqual(d.njmax, 512)
+    # Keyframe reset clears flexvert_lambda and flexvert_conage
+    mjwarp.reset_data_keyframe(m, d, 0)
+    np.testing.assert_array_equal(d.flexvert_lambda.numpy(), np.zeros_like(test_lambda))
+    np.testing.assert_array_equal(d.flexvert_conage.numpy(), np.zeros_like(test_conage))
 
 
 if __name__ == "__main__":

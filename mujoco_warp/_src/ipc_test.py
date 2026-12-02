@@ -2247,6 +2247,215 @@ class IpcTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
+  @parameterized.product(
+    solver_name=("CG", "Newton"),
+    nworld=(1, 2),
+  )
+  def test_ipc_friction_sliding_cloth_parity(self, solver_name, nworld):
+    """Verifies lagged Coulomb friction on a sliding 2D cloth matches MuJoCo C."""
+    xml_template = """
+      <mujoco>
+        <option timestep="0.004" gravity="4 0 -9.81" integrator="discrete" solver="{solver}" iterations="400">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="{condim}" friction="0.8 0.005 0.0001"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1" radius="0.004" mass="0.09" pos="0 0 0.0045">
+            <contact selfcollide="none" condim="{condim}" friction="0.8 0.005 0.0001"/>
+            <elasticity young="1e3" poisson="0.3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml_template.format(solver=solver_name, condim=3), nworld=nworld)
+    _, _, m_nf, d_nf = test_data.fixture(xml=xml_template.format(solver=solver_name, condim=1), nworld=nworld)
+    if nworld == 2:
+      qvel = d.qvel.numpy()
+      qvel[1, 0::3] = 0.5
+      d.qvel.assign(qvel)
+      d_nf.qvel.assign(qvel)
+
+    # Verify step-start capture and multi-step execution with active friction
+    d.overflow.zero_()
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(25):
+      mujoco.mj_step(mjm, mjd)
+      wp.capture_launch(capture.graph)
+      mjw.step(m_nf, d_nf)
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
+    np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=5e-2)
+    np.testing.assert_allclose(d.flexvert_lambda.numpy()[0], mjd.flexvert_lambda, rtol=5e-2, atol=1e-2)
+    np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, rtol=5e-2, atol=5e-2)
+    # Verify efm_c and qacc_smooth are restored to pre-friction values
+    np.testing.assert_allclose(d.qacc_smooth.numpy()[0], mjd.qacc_smooth, rtol=1e-3, atol=5e-3)
+    # Friction must substantially resist tangential sliding compared to condim=1
+    x_fric = float(d.flexvert_xpos.numpy()[0, :, 0].mean())
+    x_nofric = float(d_nf.flexvert_xpos.numpy()[0, :, 0].mean())
+    self.assertLess(x_fric, 0.5 * x_nofric)
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_ipc_friction_flex_flex_and_seed_lambda_parity(self, nworld):
+    """Verifies flex-flex and flex-geom friction and seed_lambda partitioning match MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.004" gravity="0 0 -9.81" integrator="discrete" solver="CG" iterations="400">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="3" friction="0.9 0.005 0.0001"/>
+          <flexcomp name="lower" type="grid" count="3 3 1" spacing="0.05 0.05 1" radius="0.004" mass="0.09" pos="0 0 0.0045">
+            <contact condim="3" friction="0.9 0.005 0.0001"/>
+            <elasticity young="1e3" poisson="0.3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+          <flexcomp name="upper" type="grid" count="2 2 1" spacing="0.05 0.05 1" radius="0.004" mass="0.04" pos="0 0 0.0135">
+            <contact condim="3" friction="0.9 0.005 0.0001"/>
+            <elasticity young="1e3" poisson="0.3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    # Give upper cloth tangential velocity so two-sided flex-flex friction engages
+    upper_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "upper")
+    v0 = int(mjm.flex_vertadr[upper_id])
+    vn = int(mjm.flex_vertnum[upper_id])
+    qvel_w = d.qvel.numpy()
+    for i in range(v0, v0 + vn):
+      da = int(mjm.body_dofadr[mjm.flex_vertbodyid[i]])
+      mjd.qvel[da] = 0.6
+      qvel_w[0, da] = 0.6
+      if nworld == 2:
+        qvel_w[1, da] = -0.4
+    d.qvel.assign(qvel_w)
+
+    d.overflow.zero_()
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(12):
+      mujoco.mj_step(mjm, mjd)
+      wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=3e-3)
+    np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=5e-2)
+    np.testing.assert_allclose(d.flexvert_lambda.numpy()[0], mjd.flexvert_lambda, rtol=1e-1, atol=2e-2)
+    self.assertGreater(float(d.flexvert_lambda.numpy()[0].sum()), 0.0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_ipc_friction_priority_mixing(self, nworld):
+    """Verifies priority-based condim and friction mixing in IPC matches MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.004" gravity="4 0 -9.81" integrator="discrete" solver="CG" iterations="400">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" priority="2" condim="1" friction="0 0 0"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1" radius="0.004" mass="0.09" pos="0 0 0.0045">
+            <contact selfcollide="none" priority="0" condim="3" friction="0.9 0.005 0.0001"/>
+            <elasticity young="1e3" poisson="0.3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    if nworld == 2:
+      qvel = d.qvel.numpy()
+      qvel[1, 0::3] = 0.3
+      d.qvel.assign(qvel)
+    for _ in range(10):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+    # Higher-priority condim=1 floor overrides cloth condim=3, leaving contact frictionless
+    np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
+    np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=2e-2)
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_ipc_dynamic_toggle(self, nworld):
+    """Verifies toggling EnableBit.IPC switches cleanly between IPC and passive flex contact."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.004" integrator="discrete" solver="CG" iterations="400">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1" radius="0.004" mass="0.09" pos="0 0 0.0045">
+            <contact passive="true" selfcollide="none"/>
+            <elasticity young="1e3" poisson="0.3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2::3] += 0.005
+      d.qpos.assign(qpos)
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+    np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
+
+    # Toggle IPC off: passive flex contact takes over
+    mjm.opt.enableflags &= ~int(mujoco.mjtEnableBit.mjENBL_IPC)
+    m.opt.enableflags &= ~int(mjw.EnableBit.IPC)
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+    np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
+
+    # Toggle IPC back on
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_IPC
+    m.opt.enableflags |= mjw.EnableBit.IPC
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+    np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=3e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
+
+  def test_ipc_working_set_rounds_while_cap(self):
+    """Verifies dynamic while-loop working-set round cap exceeds static unroll cap."""
+    ws_nadd = wp.array([2, 0], dtype=int)
+    overflow = wp.zeros(2, dtype=int)
+    ws_done = wp.zeros(2, dtype=int)
+    ws_iter = wp.array([ipc.IPC_WS_ROUNDS - 1], dtype=int)
+    ws_cond = wp.full(1, -1, dtype=int)
+    wp.launch(
+      ipc.ipc_update_and_check_ws_done_kernel(0, ipc.IPC_WS_ROUNDS_WHILE),
+      dim=2,
+      inputs=[ws_nadd],
+      outputs=[overflow, ws_done, ws_iter, ws_cond],
+    )
+    np.testing.assert_array_equal(overflow.numpy(), [0, 0])
+    self.assertEqual(int(ws_cond.numpy()[0]), 1)
+
+    ws_iter.fill_(ipc.IPC_WS_ROUNDS_WHILE - 1)
+    wp.launch(
+      ipc.ipc_update_and_check_ws_done_kernel(0, ipc.IPC_WS_ROUNDS_WHILE),
+      dim=2,
+      inputs=[ws_nadd],
+      outputs=[overflow, ws_done, ws_iter, ws_cond],
+    )
+    np.testing.assert_array_equal(overflow.numpy(), [int(OverflowType.ITERATIONS), 0])
+    self.assertEqual(int(ws_cond.numpy()[0]), 0)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -5407,17 +5407,17 @@ def _add_discrete_metric_h(
       ],
       outputs=[h],
     )
-  if passive.flex_passive_contact(m):
-    if efm_con is None:
-      efm_con = derivative.build_efm_contact(m, d)
-    efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = efm_con
+  if derivative.has_efm_con(m, efm_con):
+    efm_con_dof, efm_con_val, efm_con_scale, efm_con_nnz, con_stride, con_max_dof, con_worldid, con_count, con_dim = (
+      derivative.unpack_efm_con(m, d, efm_con)
+    )
     wp.launch(
-      _add_flexcon_metric_dense(m.efm_con_max_dof if det_atomics else 0, det_atomics),
-      dim=m.efm_con_stride * d.naconmax,
+      _add_flexcon_metric_dense(con_max_dof if det_atomics else 0, det_atomics),
+      dim=con_dim,
       inputs=[
-        m.efm_con_stride,
-        d.contact.worldid,
-        d.nacon,
+        con_stride,
+        con_worldid,
+        con_count,
         efm_con_dof,
         efm_con_val,
         efm_con_scale,
@@ -5428,21 +5428,39 @@ def _add_discrete_metric_h(
     )
 
 
-def use_eff_solve_newton(m: types.Model, d: types.Data) -> bool:
+def use_eff_solve_newton(m: types.Model, d: types.Data, has_efm_con: bool = False) -> bool:
   """Whether direct Cholesky can solve the unconstrained effective-metric system."""
   return (
     m.opt.solver == types.SolverType.NEWTON
-    and passive.flex_passive_contact(m)
+    and (has_efm_con or (passive.flex_passive_contact(m) and d.naconmax > 0))
     and not m.has_non_simple_flex
     and m.flex_interp_assemblable
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and m.nv > 0
-    and d.naconmax > 0
   )
 
 
+@wp.kernel
+def _copy_unskipped(
+  # In:
+  src: wp.array2d[float],
+  skip: wp.array[bool],
+  # Out:
+  dst_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  if not skip[worldid]:
+    dst_out[worldid, dofid] = src[worldid, dofid]
+
+
 @event_scope
-def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
+def eff_solve_newton(
+  m: types.Model,
+  d: types.Data,
+  qacc: wp.array2d[float],
+  efm_con: Optional[tuple] = None,
+  skip: Optional[wp.array] = None,
+):
   """Solves (M + S) qacc = qfrc_eff via direct Cholesky factorization."""
   nworld = d.nworld
   nv = m.nv
@@ -5455,7 +5473,7 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
     inputs=[nv, m.M_elemid, d.nf, d.qH, d.efc.D, d.efc.state, d.dof_frictionadr, d.cdof_dof, done],
     outputs=[h],
   )
-  _add_discrete_metric_h(m, d, h, done)
+  _add_discrete_metric_h(m, d, h, done, efm_con=efm_con)
 
   # the one-tile and blocked solvers read a zero-padded right-hand side
   if nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full:
@@ -5469,12 +5487,13 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
     outputs=[rhs],
   )
 
+  qacc_out = wp.empty((nworld, nv), dtype=float) if skip is not None else qacc
   if nv <= types.H_ONE_TILE_MAX:
     wp.launch_tiled(
       _eff_cholesky_solve(nv_pad),
       dim=nworld,
       inputs=[rhs, h],
-      outputs=[qacc],
+      outputs=[qacc_out],
       block_dim=m.block_dim.update_gradient_cholesky,
     )
   elif nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full:
@@ -5482,7 +5501,7 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
       _cholesky_factorize_solve_blocked(types.TILE_SIZE_JTDAJ_DENSE, nv_pad, nv),
       dim=nworld,
       inputs=[h, rhs.reshape(shape=(nworld, nv_pad, 1))],
-      outputs=[h, qacc.reshape(shape=(nworld, nv, 1))],
+      outputs=[h, qacc_out.reshape(shape=(nworld, nv, 1))],
       block_dim=m.block_dim.update_gradient_cholesky_blocked,
     )
   else:
@@ -5499,9 +5518,11 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
       _eff_cholesky_blocked_sparse_tiles(tile_size, nv_pad, nv),
       dim=nworld,
       inputs=[h_rhs_work, h, h_row_mask, h_col_mask, h_tile_is_diag],
-      outputs=[h, qacc.reshape(shape=(nworld, nv, 1))],
+      outputs=[h, qacc_out.reshape(shape=(nworld, nv, 1))],
       block_dim=m.block_dim.update_gradient_cholesky_blocked,
     )
+  if skip is not None:
+    wp.launch(_copy_unskipped, dim=(nworld, nv), inputs=[qacc_out, skip], outputs=[qacc])
 
 
 # ---------------------------------------------------------------------------
@@ -7357,6 +7378,7 @@ def _warmstart_best(m: types.Model, d: types.Data, ctx: SolverContext, skip: wp.
   search_unchanged for the per-world choice.
   """
   # jar at qacc_smooth (into ctx.jv) and at qacc_warmstart (into ctx.Jaref, d.qacc = warmstart)
+  ctx.done.zero_()
   _init_jaref(m, dataclasses.replace(d, qacc=d.qacc_smooth), dataclasses.replace(ctx, Jaref=ctx.jv))
   _init_jaref(m, d, ctx)
   wp.launch(_warmstart_diff, dim=(d.nworld, m.nv), inputs=[d.qacc, d.qacc_smooth], outputs=[ctx.search])
@@ -7391,8 +7413,7 @@ def _warmstart_best(m: types.Model, d: types.Data, ctx: SolverContext, skip: wp.
 
 def _init_jaref(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext):
   """Computes ctx.Jaref = d.efc.J @ d.qacc - d.efc.aref."""
-  # ctx.done may be stale from a previous solve here, so no world is skipped
-  _mul_jac_vec(m, d, ctx, d.qacc, ctx.Jaref, wp.zeros(d.nworld, dtype=bool, device=d.qacc.device), subtract_aref=True)
+  _mul_jac_vec(m, d, ctx, d.qacc, ctx.Jaref, ctx.done, subtract_aref=True)
 
 
 def update_constraint(m: types.Model, d: types.Data, ctx: SolverContext):
@@ -7403,12 +7424,14 @@ def update_constraint(m: types.Model, d: types.Data, ctx: SolverContext):
   _update_constraint(m, d, ctx)
 
 
-def _get_qfrc_smooth_eff(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext) -> wp.array2d[float]:
+def _get_qfrc_smooth_eff(
+  m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, ready: bool = False
+) -> wp.array2d[float]:
   is_solver_ctx = isinstance(ctx, types.SolverContext)
   qfrc_smooth_eff = ctx.qfrc_smooth_eff if is_solver_ctx else None
   if qfrc_smooth_eff is None:
     qfrc_smooth_eff = wp.zeros((d.nworld, m.nv_pad), dtype=float, device=d.qacc.device)
-  if not (is_solver_ctx and ctx.qfrc_smooth_eff_ready):
+  if not (is_solver_ctx and ready and ctx.qfrc_smooth_eff is not None):
     wp.launch(
       _add_qfrc_smooth_eff,
       dim=(d.nworld, m.nv),
@@ -7418,12 +7441,10 @@ def _get_qfrc_smooth_eff(m: types.Model, d: types.Data, ctx: SolverContext | Inv
   return qfrc_smooth_eff
 
 
-def prepare_solver_context(m: types.Model, d: types.Data, ctx: SolverContext):
-  """Precomputes step-invariant effective smooth forces on SolverContext."""
+def update_qfrc_smooth_eff(m: types.Model, d: types.Data, ctx: SolverContext):
+  """Computes step-invariant effective smooth forces into ctx.qfrc_smooth_eff."""
   if m.opt.integrator == types.IntegratorType.DISCRETE and ctx.qfrc_smooth_eff is not None:
-    ctx.qfrc_smooth_eff_ready = False
-    _get_qfrc_smooth_eff(m, d, ctx)
-    ctx.qfrc_smooth_eff_ready = True
+    _get_qfrc_smooth_eff(m, d, ctx, ready=False)
 
 
 def init_context(
@@ -7477,7 +7498,13 @@ def init_context(
 
 
 @event_scope
-def solve(m: types.Model, d: types.Data, ctx: SolverContext | None = None, skip: wp.array | None = None):
+def solve(
+  m: types.Model,
+  d: types.Data,
+  ctx: SolverContext | None = None,
+  skip: wp.array | None = None,
+  qfrc_smooth_eff_ready: bool = False,
+):
   if m.nv == 0:
     d.solver_niter.fill_(0)
     return
@@ -7505,7 +7532,7 @@ def solve(m: types.Model, d: types.Data, ctx: SolverContext | None = None, skip:
 
   if ctx is None:
     ctx = create_solver_context(m, d, inplace_cholesky=True)
-  _solve(m, d, ctx, skip=skip)
+  _solve(m, d, ctx, skip=skip, qfrc_smooth_eff_ready=qfrc_smooth_eff_ready)
   if m.opt.noslip_iterations > 0:
     noslip(m, d)
 
@@ -7513,11 +7540,18 @@ def solve(m: types.Model, d: types.Data, ctx: SolverContext | None = None, skip:
     island.compute_island_mapping(m, d)
 
 
-def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False, skip: wp.array | None = None):
+def _solve(
+  m: types.Model,
+  d: types.Data,
+  ctx: SolverContext,
+  compact: bool = False,
+  skip: wp.array | None = None,
+  qfrc_smooth_eff_ready: bool = False,
+):
   """Finds forces that satisfy constraints."""
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   if is_discrete:
-    d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx))
+    d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx, ready=qfrc_smooth_eff_ready))
 
     # effective-metric scratch for the solver iterations, which may run inside wp.capture_while
     if passive.flex_passive_contact(m):

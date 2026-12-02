@@ -353,6 +353,22 @@ _FLEX_PASSIVE_CASES = (
   dict(testcase_name="newton", overrides={}, covers=("solver._add_flexcon_metric_dense",)),
 )
 
+_FLEX_IPC_CASES = (
+  dict(
+    testcase_name="cg",
+    overrides={"opt.solver": "CG"},
+    covers=(
+      "ipc._ipc_add_friction_force_kernel",
+      "ipc._ipc_merge_claimed_kernel",
+      "ipc._ipc_seed_lambda_engage_kernel",
+      "ipc._ipc_seed_lambda_one_sided_wsum_kernel",
+      "ipc._ipc_seed_lambda_two_sided_kernel",
+      "ipc._ipc_update_lambda_kernel",
+    ),
+  ),
+  dict(testcase_name="newton", overrides={"opt.solver": "NEWTON"}, covers=()),
+)
+
 _CONTACT_CASES = (
   dict(
     testcase_name="sparse",
@@ -735,9 +751,9 @@ class DeterminismTest(parameterized.TestCase):
     # 3 steps, especially through eff_solve PCG under CG
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
-  @parameterized.parameters("CG", "NEWTON")
-  def test_flex_ipc(self, solver_name):
-    """IPC 2D flex contacts with the discrete integrator, a limit, a tendon and actuators."""
+  @parameterized.named_parameters(*_FLEX_IPC_CASES)
+  def test_flex_ipc(self, overrides, covers):
+    """IPC 2D flex contacts with friction, self/flex-flex contact, limit, tendon, and actuators."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -745,8 +761,13 @@ class DeterminismTest(parameterized.TestCase):
           <flag ipc="enable"/>
         </option>
         <worldbody>
-          <geom size=".2"/>
+          <geom size=".2" friction=".8 .005 .0001"/>
           <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09" radius=".005">
+            <contact condim="3" friction=".8 .005 .0001"/>
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+          <flexcomp name="cloth2" type="grid" count="2 2 1" spacing=".1 .1 .1" pos="0 0 .201" mass=".04" radius=".005">
+            <contact condim="3" friction=".8 .005 .0001"/>
             <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
           </flexcomp>
           <body pos="1 0 1">
@@ -770,12 +791,12 @@ class DeterminismTest(parameterized.TestCase):
         </actuator>
       </mujoco>
       """,
-      overrides={"opt.solver": solver_name},
+      overrides=overrides,
       nworld=2,
       qvel_noise=0.1,
       ctrl_noise=0.5,
     )
-    self._check_scene(mjm, m, d, (), replay=True, tol=1e-2)
+    self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
   @parameterized.named_parameters(*_CONTACT_CASES)
   def test_contact(self, overrides, covers):
@@ -1245,6 +1266,7 @@ class DeterminismTest(parameterized.TestCase):
       *_FLEX_SHELL_CASES,
       *_FLEX_CONTACT_CASES,
       *_FLEX_PASSIVE_CASES,
+      *_FLEX_IPC_CASES,
       *_CONTACT_CASES,
       *_SLEEP_CASES,
     ):
