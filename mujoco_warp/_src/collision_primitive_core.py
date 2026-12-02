@@ -1107,7 +1107,7 @@ def _segment_box_depth(p: wp.vec3, u: wp.vec3, half_length: float, h: wp.vec3) -
   """
   depth = float(MJ_MAXVAL)
   n = wp.vec3()
-  for k in range(6):
+  for k in range(wp.static(6)):
     c = wp.vec3()
     c[k % 3] = 1.0
     norm = float(1.0)
@@ -1122,7 +1122,7 @@ def _segment_box_depth(p: wp.vec3, u: wp.vec3, half_length: float, h: wp.vec3) -
 
 
 @wp.func
-def capsule_box(
+def capsule_box_shift(
   # In:
   capsule_pos: wp.vec3,
   capsule_axis: wp.vec3,
@@ -1131,41 +1131,53 @@ def capsule_box(
   box_pos: wp.vec3,
   box_rot: wp.mat33,
   box_size: wp.vec3,
-) -> Tuple[wp.vec2, mat23, mat23]:
-  """Core contact geometry calculation for capsule-box collision.
+) -> Tuple[wp.vec3, float, wp.vec3]:
+  """Shift an intersecting capsule centerline outside the box before finding witnesses."""
+  pos = wp.transpose(box_rot) @ (capsule_pos - box_pos)
+  axis = wp.transpose(box_rot) @ capsule_axis
+  depth, normal = _segment_box_depth(pos, axis, capsule_half_length, box_size)
+  shift = wp.where(depth > 0.0, depth + capsule_radius, 0.0)
+  offset = box_rot @ normal * shift
+  return capsule_pos + offset, shift, 0.5 * offset
+
+
+@wp.func
+def capsule_box_witness(
+  # In:
+  capsule_pos: wp.vec3,
+  capsule_axis: wp.vec3,
+  capsule_half_length: float,
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
+) -> Tuple[wp.vec2, wp.vec3i]:
+  """Core witness calculation for capsule-box collision.
 
   Args:
     capsule_pos: Center position of the capsule.
     capsule_axis: Axis direction of the capsule.
-    capsule_radius: Radius of the capsule.
     capsule_half_length: Half length of the capsule.
     box_pos: Center position of the box.
     box_rot: Rotation matrix of the box.
     box_size: Half-extents of the box along each axis.
 
   Returns:
-    - Vector of contact distances (MJ_MAXVAL for unpopulated contacts).
-    - Matrix of contact positions (one per row).
-    - Matrix of contact normal vectors (one per row).
+    - Primary segment coordinate and second-contact offset (-4 if absent), in half-length units.
+    - Collision type, box corner or face axis, and box edge axis.
   """
   # Based on the mjc implementation
   boxmatT = wp.transpose(box_rot)
   pos = boxmatT @ (capsule_pos - box_pos)
   axis = boxmatT @ capsule_axis
 
-  # centerline inside the box: shift out until touching, collide, shift contacts back
-  shift, out = _segment_box_depth(pos, axis, capsule_half_length, box_size)
-  shift = wp.where(shift > 0.0, shift + capsule_radius, 0.0)
-  pos += out * shift
-
   halfaxis = axis * capsule_half_length  # halfaxis is the capsule direction
-  axisdir = wp.int32(halfaxis[0] > 0.0) + 2 * wp.int32(halfaxis[1] > 0.0) + 4 * wp.int32(halfaxis[2] > 0.0)
 
   # keep track of closest point
   bestdist = wp.float32(1.0e32)
   bestsegmentpos = wp.float32(-12)
 
   # cltype: encoded collision configuration
+  # Negative types select the capsule endpoints (-3/-1); -4 marks no witness.
   # cltype / 3 == 0 : lower corner is closest to the capsule
   #            == 2 : upper corner is closest to the capsule
   #            == 1 : middle of the edge is closest to the capsule
@@ -1297,32 +1309,31 @@ def capsule_box(
         cledge = j  # axis index of closest box edge
         cltype = ct  # encoded collision configuration
 
-  best = wp.float32(0.0)
-
-  p = wp.vec2(pos.x, pos.y)
-  dd = wp.vec2(halfaxis.x, halfaxis.y)
-  s = wp.vec2(box_size[0], box_size[1])
   secondpos = wp.float32(-4.0)
-
-  uu = dd.x * s.y
-  vv = dd.y * s.x
-  w_neg = dd.x * p.y - dd.y * p.x < 0
-
-  best = wp.float32(-1.0)
-
-  ee1 = uu - vv
-  ee2 = uu + vv
-
-  if wp.abs(ee1) > best:
-    best = wp.abs(ee1)
-    c1 = wp.where((ee1 < 0) == w_neg, 0, 3)
-
-  if wp.abs(ee2) > best:
-    best = wp.abs(ee2)
-    c1 = wp.where((ee2 > 0) == w_neg, 1, 2)
-
   if cltype == -4:  # invalid type
-    return wp.vec2(MJ_MAXVAL), mat23(), mat23()
+    return wp.vec2(0.0, secondpos), wp.vec3i(-4, 0, 0)
+
+  feature = wp.vec3i(cltype, wp.where(cltype < 0, clface, clcorner), wp.max(cledge, 0))
+  secondpos = _capsule_box_secondary(pos, axis, halfaxis, box_size, bestsegmentpos, bestboxpos, feature)
+  return wp.vec2(bestsegmentpos, secondpos), feature
+
+
+@wp.func
+def _capsule_box_secondary(
+  # In:
+  pos: wp.vec3,
+  axis: wp.vec3,
+  halfaxis: wp.vec3,
+  box_size: wp.vec3,
+  bestsegmentpos: float,
+  bestboxpos: float,
+  feature: wp.vec3i,
+) -> float:
+  """Computes the second-contact offset for the selected capsule-box feature."""
+  cltype, clcorner, cledge = feature[0], feature[1], feature[2]
+  clface = clcorner  # For face contacts, feature[1] stores the face axis.
+  axisdir = wp.int32(halfaxis[0] > 0.0) + 2 * wp.int32(halfaxis[1] > 0.0) + 4 * wp.int32(halfaxis[2] > 0.0)
+  secondpos = wp.float32(-4.0)
 
   if cltype >= 0 and cltype // 3 != 1:  # closest to a corner of the box
     c1 = axisdir ^ clcorner
@@ -1337,21 +1348,15 @@ def capsule_box(
         mul = -1
         c1 = 7 - c1
 
-      # "de" and "dp" distance from first closest point on the capsule to both ends of it
-      # mul is a direction along the capsule's axis
-
+      # c1 has one set bit; it identifies the axis relative to this corner.
       if c1 == 1:
         ax = 0
-        ax1 = 1
-        ax2 = 2
       elif c1 == 2:
         ax = 1
-        ax1 = 2
-        ax2 = 0
-      elif c1 == 4:
+      else:
         ax = 2
-        ax1 = 0
-        ax2 = 1
+      ax1 = (ax + 1) % 3
+      ax2 = (ax + 2) % 3
 
       if axis[ax] * axis[ax] > 0.5:  # second point along the edge of the box
         m = 2.0 * safe_div(box_size[ax], wp.abs(halfaxis[ax]))
@@ -1365,7 +1370,7 @@ def capsule_box(
         secondpos = -min(1.0 + wp.float32(mul) * bestsegmentpos, m)
       secondpos *= wp.float32(mul)
 
-  elif cltype >= 0 and cltype // 3 == 1:  # we are on box's edge
+  elif cltype >= 0:  # we are on box's edge
     # Calculate relative orientation between capsule and edge
     # Two possible configurations:
     # - T configuration: c1 = 2^n (no additional contacts)
@@ -1374,16 +1379,9 @@ def capsule_box(
     c1 &= 7 - (1 << cledge)  # mask out edge axis to determine configuration
 
     if c1 == 1 or c1 == 2 or c1 == 4:  # create second contact point
-      if cledge == 0:
-        ax1 = 1
-        ax2 = 2
-      if cledge == 1:
-        ax1 = 2
-        ax2 = 0
-      if cledge == 2:
-        ax1 = 0
-        ax2 = 1
       ax = cledge
+      ax1 = (ax + 1) % 3
+      ax2 = (ax + 2) % 3
 
       # find which face the capsule has a lower angle, and switch the axis
       if wp.abs(axis[ax1]) > wp.abs(axis[ax2]):
@@ -1439,31 +1437,71 @@ def capsule_box(
 
       secondpos *= wp.float32(mul)
 
-  # create sphere in original orientation at first contact point
-  s1_pos_l = pos + halfaxis * bestsegmentpos
-  s1_pos_g = box_rot @ s1_pos_l + box_pos
+  return secondpos
 
-  # collide with sphere using core function
-  dist1, pos1, normal1 = sphere_box(s1_pos_g, capsule_radius, box_pos, box_rot, box_size)
 
-  # shift contacts back from the shifted capsule
-  back = box_rot @ out * (0.5 * shift)
+@wp.func
+def _capsule_box_contact(
+  # In:
+  capsule_pos: wp.vec3,
+  capsule_axis: wp.vec3,
+  capsule_radius: float,
+  capsule_half_length: float,
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
+  segment: float,
+) -> Tuple[float, wp.vec3, wp.vec3]:
+  """Evaluates sphere-box contact at one coordinate along the capsule segment."""
+  boxmatT = wp.transpose(box_rot)
+  pos = boxmatT @ (capsule_pos - box_pos)
+  halfaxis = (boxmatT @ capsule_axis) * capsule_half_length
+  center = box_rot @ (pos + halfaxis * segment) + box_pos
+  return sphere_box(center, capsule_radius, box_pos, box_rot, box_size)
+
+
+@wp.func
+def capsule_box(
+  # In:
+  capsule_pos: wp.vec3,
+  capsule_axis: wp.vec3,
+  capsule_radius: float,
+  capsule_half_length: float,
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
+) -> Tuple[wp.vec2, mat23, mat23]:
+  """Core contact geometry calculation for capsule-box collision."""
+  capsule_pos, shift, back = capsule_box_shift(
+    capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size
+  )
+  segment, feature = capsule_box_witness(capsule_pos, capsule_axis, capsule_half_length, box_pos, box_rot, box_size)
+  if feature[0] == -4:
+    return wp.vec2(MJ_MAXVAL), mat23(), mat23()
+
+  dist1, pos1, normal1 = _capsule_box_contact(
+    capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size, segment[0]
+  )
+  dist2 = float(MJ_MAXVAL)
+  pos2 = wp.vec3()
+  normal2 = wp.vec3()
+  if segment[1] > -3.0:
+    dist2, pos2, normal2 = _capsule_box_contact(
+      capsule_pos,
+      capsule_axis,
+      capsule_radius,
+      capsule_half_length,
+      box_pos,
+      box_rot,
+      box_size,
+      segment[0] + segment[1],
+    )
+
   dist1 -= shift
   pos1 -= back
-
-  if secondpos > -3:  # secondpos was modified
-    s2_pos_l = pos + halfaxis * (secondpos + bestsegmentpos)
-    s2_pos_g = box_rot @ s2_pos_l + box_pos
-
-    # collide with sphere using core function
-    dist2, pos2, normal2 = sphere_box(s2_pos_g, capsule_radius, box_pos, box_rot, box_size)
+  if segment[1] > -3.0:
     dist2 -= shift
     pos2 -= back
-  else:
-    # no second contact: keep the unpopulated sentinel values
-    dist2 = MJ_MAXVAL
-    pos2 = wp.vec3()
-    normal2 = wp.vec3()
 
   return (
     wp.vec2(dist1, dist2),
