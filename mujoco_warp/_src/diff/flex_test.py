@@ -1062,6 +1062,23 @@ class FlexDiffTest(parameterized.TestCase):
           mjw.step(m_bad, d_b, d_b_out)
         self.assertEmpty(tape_b.launches)
 
+    # Default-law model (has_flex_snh=False) with flex_stiffness.requires_grad=True re-runs the
+    # survey so enabling SNH in place (writing slot 21) after the first taped step is rejected:
+    spec.flexes[0].elastic3d = 0
+    mjm_def = spec.compile()
+    m_def = mjw.put_model(mjm_def)
+    self.assertFalse(m_def.has_flex_snh)
+    m_def.flex_stiffness.requires_grad = True
+    d_def, d_def_out = mjw.make_data(mjm_def), mjw.make_data(mjm_def)
+    with wp.Tape() as tape_def:
+      mjw.step(m_def, d_def, d_def_out)
+      self.assertLen(tape_def.launches, 1)
+      with self.subTest(case="default_enables_snh_in_place"):
+        m_def.flex_stiffness.assign(stiffness.reshape(m_def.flex_stiffness.shape))
+        with self.assertRaisesRegex(NotImplementedError, r"enabled after put_model \(m\.has_flex_snh is False\)"):
+          mjw.step(m_def, d_def, d_def_out)
+        self.assertLen(tape_def.launches, 1)
+
   @parameterized.parameters(1, 2)
   def test_rigid_unaffected(self, nworld):
     """Rigid Euler models match MuJoCo C untaped and reject taped differentiation cleanly."""
@@ -1286,6 +1303,112 @@ class FlexDiffTest(parameterized.TestCase):
         rollout_n.mjc.flex_stiffness[:] = stiff
         terms = (rollout_n.grad_param("flex_stiffness") * direction).ravel()
         self.assertLess(abs(terms.sum() - (l_plus - l_minus) / (2.0 * eps)) / np.linalg.norm(terms), _REL_TOL)
+
+  @parameterized.parameters("CG", "NEWTON")
+  def test_cotangent_scale_linearity(self, solver):
+    """Adjoint normalisation stays linear across extreme float32 scales without NaN poisoning."""
+    xml = """
+      <mujoco>
+        <option integrator="discrete" timestep="0.002" iterations="200" tolerance="1e-10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="solid" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0 0 1" dim="3" mass="1"
+                    radius="0.001">
+            <elasticity young="5e3" poisson="0.3" damping="0.02"/><contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="edges" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0.4 0 1" dim="3" mass="1"
+                    radius="0.001">
+            <edge equality="true" solref="0.02 1" solimp="0.8 0.95 0.05 0.5 2"/><contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """
+    params = ("flex_stiffness", "flex_damping", "flexedge_length0", "eq_solref", "eq_solimp")
+    mjm, _, m, d0 = test_data.fixture(xml=xml, qpos_noise=0.01, qvel_noise=0.2, overrides={"opt.solver": solver}, nworld=1)
+    # Uniform pre-strain avoids near-complete cancellation across the 38 edges in eq_solref.grad.
+    m.flexedge_length0.assign((0.95 * m.flexedge_length0.numpy()).astype(np.float32))
+    for name in params:
+      vars(m)[name].requires_grad = True
+    d0.qpos.requires_grad = True
+    d0.qvel.requires_grad = True
+    d1 = mjw.make_data(mjm, nworld=1)
+    d1.qpos.requires_grad = True
+    d1.qacc.requires_grad = True
+    with wp.Tape() as tape:
+      mjw.step(m, d0, d1)
+
+    rng = np.random.default_rng(17)
+    wq = rng.standard_normal(d1.qpos.shape).astype(np.float32)
+    wa = rng.standard_normal(d1.qacc.shape).astype(np.float32)
+
+    def run_bwd(q_seed, a_seed):
+      tape.zero()
+      d1.overflow.zero_()
+      if q_seed is not None:
+        d1.qpos.grad.assign(q_seed)
+      if a_seed is not None:
+        d1.qacc.grad.assign(a_seed)
+      tape.backward()
+      out = {
+        "qpos": d0.qpos.grad.numpy().astype(np.float64),
+        "qvel": d0.qvel.grad.numpy().astype(np.float64),
+      }
+      for name in params:
+        out[name] = vars(m)[name].grad.numpy().astype(np.float64)
+      return out, int(d1.overflow.numpy()[0])
+
+    # State and parameter linearity across tiny (1e-18) and huge (1e+18, 1e+19) cotangent scales:
+    ref_q, ovf_q = run_bwd(wq, None)
+    self.assertEqual(ovf_q & int(OverflowType.ITERATIONS), 0)
+    for scale in (1e-18, 1e18):
+      with self.subTest(seed="qpos", scale=scale):
+        got, ovf = run_bwd((scale * wq).astype(np.float32), None)
+        self.assertEqual(ovf & int(OverflowType.ITERATIONS), 0)
+        for key, ref in ref_q.items():
+          self.assertTrue(np.isfinite(got[key]).all(), msg=key)
+          rel = np.linalg.norm(got[key] / scale - ref) / np.linalg.norm(ref)
+          self.assertLess(rel, 1e-4, msg=f"{key} at scale={scale}")
+
+    ref_a, ovf_a = run_bwd(None, wa)
+    self.assertEqual(ovf_a & int(OverflowType.ITERATIONS), 0)
+    with self.subTest(seed="qacc", scale=1e19):
+      got, ovf = run_bwd(None, (1e19 * wa).astype(np.float32))
+      self.assertEqual(ovf & int(OverflowType.ITERATIONS), 0)
+      for key, ref in ref_a.items():
+        self.assertTrue(np.isfinite(got[key]).all(), msg=key)
+        rel = np.linalg.norm(got[key] / 1e19 - ref) / np.linalg.norm(ref)
+        self.assertLess(rel, 1e-4, msg=f"{key} at qacc scale=1e19")
+
+    # Two-world batch: a huge finite cotangent in world 0 must not poison world 1 or shared params:
+    mjm2, _, m2, d2_0 = test_data.fixture(xml=xml, qpos_noise=0.01, qvel_noise=0.2, overrides={"opt.solver": solver}, nworld=2)
+    m2.flexedge_length0.assign((0.95 * m2.flexedge_length0.numpy()).astype(np.float32))
+    q2 = d2_0.qpos.numpy()
+    v2 = d2_0.qvel.numpy()
+    q2[1] = d0.qpos.numpy()[0]
+    v2[1] = d0.qvel.numpy()[0]
+    d2_0.qpos.assign(q2)
+    d2_0.qvel.assign(v2)
+    for name in params:
+      vars(m2)[name].requires_grad = True
+    d2_0.qpos.requires_grad = True
+    d2_0.qvel.requires_grad = True
+    d2_1 = mjw.make_data(mjm2, nworld=2)
+    d2_1.qacc.requires_grad = True
+    with wp.Tape() as tape2:
+      mjw.step(m2, d2_0, d2_1)
+    tape2.zero()
+    wa2 = np.concatenate([(1e20 * wa).astype(np.float32), wa], axis=0)
+    d2_1.qacc.grad.assign(wa2)
+    tape2.backward()
+    for name in params:
+      self.assertTrue(np.isfinite(vars(m2)[name].grad.numpy()).all(), msg=f"shared {name} poisoned")
+    dq2 = d2_0.qpos.grad.numpy().astype(np.float64)
+    dv2 = d2_0.qvel.grad.numpy().astype(np.float64)
+    self.assertTrue(np.isfinite(dq2).all())
+    self.assertTrue(np.isfinite(dv2).all())
+    self.assertLess(np.linalg.norm(dq2[1] - ref_a["qpos"][0]) / np.linalg.norm(ref_a["qpos"][0]), 1e-4)
+    self.assertLess(np.linalg.norm(dv2[1] - ref_a["qvel"][0]) / np.linalg.norm(ref_a["qvel"][0]), 1e-4)
 
 
 if __name__ == "__main__":

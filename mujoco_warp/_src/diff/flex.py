@@ -48,10 +48,10 @@ Limits:
     flexes only along a uniform scale of the rest shape (per-edge edits make the projected Hessian
     anisotropic and discontinuous at repeated singular values, including the rest state).
     Anisotropic SNH metrics, non-uniform SNH rest lengths, mismatched k23 volume factors,
-    non-finite entries, and flexes mixing the two laws are rejected when first recorded, and on
-    every eager recorded step while flex_stiffness or flexedge_length0 requires a gradient on an
-    SNH model (not during CUDA graph capture or replay). In-place edits when neither array is
-    differentiated, or on a model compiled without SNH elements, are not re-checked.
+    non-finite entries, flexes mixing the two laws, and SNH elements enabled after put_model are
+    rejected when first recorded, and on every eager recorded step while flex_stiffness requires a
+    gradient (on any model) or flexedge_length0 requires a gradient on an SNH model (not during
+    CUDA graph capture or replay). In-place edits outside those cases are not re-checked.
   - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits
     or gravity compensation written in place after the first recorded step are not re-checked and
     give wrong gradients. Replace the array (or the Model) instead.
@@ -1343,15 +1343,15 @@ def _check_pcg_convergence(warn_overflow: int):
     # Model:
     opt_tolerance: wp.array[float],
     # In:
-    rhs_squares: wp.array[float],
+    rhs_norms: wp.array[float],
     res_squares: wp.array[float],
     scale_squares: wp.array[float],
     # Data out:
     overflow_out: wp.array[int],
   ):
     worldid = wp.tid()
-    rhs_sq = rhs_squares[worldid]
-    if not wp.isfinite(rhs_sq) or rhs_sq <= 0.0:
+    rhs_norm = rhs_norms[worldid]
+    if not wp.isfinite(rhs_norm) or rhs_norm <= 0.0:
       return
     tol = wp.max(opt_tolerance[worldid % opt_tolerance.shape[0]], _PCG_CONV_TOL_FLOOR)
     res_sq = res_squares[worldid]
@@ -1368,8 +1368,21 @@ def _check_pcg_convergence(warn_overflow: int):
   return kernel
 
 
+@wp.kernel(enable_backward=False)
+def _max_abs_world(
+  # In:
+  vec: wp.array2d[float],
+  # Out:
+  max_abs_out: wp.array[float],
+):
+  worldid, dofid = wp.tid()
+  v = vec[worldid, dofid]
+  val = wp.abs(v) if wp.isfinite(v) else wp.inf
+  wp.atomic_max(max_abs_out, worldid, val)  # kernel_analyzer: ignore[atomic]
+
+
 @cache_kernel
-def _sum_squares(deterministic: bool = False):
+def _sum_scaled_squares(deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -1378,12 +1391,15 @@ def _sum_squares(deterministic: bool = False):
   def kernel(
     # In:
     vec: wp.array2d[float],
+    max_abs: wp.array[float],
     # Out:
     sum_out: wp.array[float],
   ):
     worldid, dofid = wp.tid()
-    v = vec[worldid, dofid]
-    wp.atomic_add(sum_out, worldid, v * v)
+    m = max_abs[worldid]
+    if wp.isfinite(m) and m > 0.0:
+      scaled = vec[worldid, dofid] / m
+      wp.atomic_add(sum_out, worldid, scaled * scaled)
 
   return kernel
 
@@ -1392,14 +1408,30 @@ def _sum_squares(deterministic: bool = False):
 def _normalize(
   # In:
   vec: wp.array2d[float],
-  sum_squares: wp.array[float],
+  max_abs: wp.array[float],
+  sum_scaled: wp.array[float],
   # Out:
   vec_out: wp.array2d[float],
+  norms_out: wp.array[float],
 ):
   worldid, dofid = wp.tid()
-  sq = sum_squares[worldid]
-  if wp.isfinite(sq) and sq > 0.0:
-    vec_out[worldid, dofid] = vec[worldid, dofid] / wp.sqrt(sq)
+  m = max_abs[worldid]
+  if not wp.isfinite(m):
+    vec_out[worldid, dofid] = 0.0
+    if dofid == 0:
+      norms_out[worldid] = wp.nan
+    return
+  if m <= 0.0:
+    vec_out[worldid, dofid] = 0.0
+    if dofid == 0:
+      norms_out[worldid] = 0.0
+    return
+  s = wp.sqrt(sum_scaled[worldid])
+  norm = m * s
+  if dofid == 0:
+    norms_out[worldid] = norm
+  if wp.isfinite(norm) and norm > 0.0:
+    vec_out[worldid, dofid] = (vec[worldid, dofid] / m) / s
   else:
     vec_out[worldid, dofid] = 0.0
 
@@ -1419,36 +1451,40 @@ def _residual(
 def _add_scaled(
   # In:
   vec: wp.array2d[float],
-  sum_squares: wp.array[float],
+  norms: wp.array[float],
   # Out:
   vec_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
-  vec_out[worldid, dofid] += wp.sqrt(sum_squares[worldid]) * vec[worldid, dofid]
+  vec_out[worldid, dofid] += norms[worldid] * vec[worldid, dofid]
 
 
 @wp.kernel(enable_backward=False)
 def _scale(
   # In:
-  sum_squares: wp.array[float],
+  norms: wp.array[float],
   # Out:
   vec_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
-  sq = sum_squares[worldid]
-  if not wp.isfinite(sq):
+  norm = norms[worldid]
+  if not wp.isfinite(norm):
     vec_out[worldid, dofid] = wp.nan
   else:
-    vec_out[worldid, dofid] *= wp.sqrt(sq)
+    vec_out[worldid, dofid] *= norm
 
 
 def _normalized(vec: wp.array, vec_out: wp.array, deterministic: bool = False) -> wp.array:
-  """Writes vec scaled to unit norm per world and returns the squared norms."""
+  """Writes vec scaled to unit norm per world and returns the L2 norms."""
   device = vec.device
-  sum_squares = wp.zeros(vec.shape[0], dtype=float, device=device)
-  wp.launch(_sum_squares(deterministic), dim=vec.shape, inputs=[vec], outputs=[sum_squares], device=device)
-  wp.launch(_normalize, dim=vec.shape, inputs=[vec, sum_squares], outputs=[vec_out], device=device)
-  return sum_squares
+  nworld = vec.shape[0]
+  max_abs = wp.zeros(nworld, dtype=float, device=device)
+  sum_scaled = wp.zeros(nworld, dtype=float, device=device)
+  norms = wp.zeros(nworld, dtype=float, device=device)
+  wp.launch(_max_abs_world, dim=vec.shape, inputs=[vec], outputs=[max_abs], device=device)
+  wp.launch(_sum_scaled_squares(deterministic), dim=vec.shape, inputs=[vec, max_abs], outputs=[sum_scaled], device=device)
+  wp.launch(_normalize, dim=vec.shape, inputs=[vec, max_abs, sum_scaled], outputs=[vec_out, norms], device=device)
+  return norms
 
 
 @event_scope
@@ -1456,8 +1492,9 @@ def metric_solve(m: Model, d: Data, x: wp.array, rhs: wp.array, overflow_out: wp
   """Solves the effective-metric system A x = rhs with the forward's matrix-free PCG.
 
   derivative.eff_solve returns zero for a right-hand side below MJ_MINVAL and stops at a relative
-  residual of 1e-5. Cotangents can be arbitrarily small and need more digits, so the right-hand
-  side is normalised per world and the solution is refined on the true residual.
+  residual of 1e-5. Cotangents can span most of the finite float32 range and need more digits, so
+  the right-hand side is normalised per world with max-abs prescaling to avoid squaring underflow
+  or overflow, and the solution is refined on the true residual.
   """
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   unit = wp.empty_like(rhs)
@@ -1468,14 +1505,14 @@ def metric_solve(m: Model, d: Data, x: wp.array, rhs: wp.array, overflow_out: wp
     m,
     opt=dataclasses.replace(m.opt, warn_overflow=m.opt.warn_overflow & ~int(OverflowType.ITERATIONS)),
   )
-  rhs_squares = _normalized(rhs, unit, det_atomics)
+  rhs_norms = _normalized(rhs, unit, det_atomics)
   derivative.eff_solve(m_inner, d, x, unit)
   for _ in range(_SOLVE_REFINEMENTS):
     derivative.eff_mul_m(m, d, work, x, efm_con=efm_con, flex_scratch=flex_scratch)
     wp.launch(_residual, dim=rhs.shape, inputs=[unit], outputs=[work])
-    res_squares = _normalized(work, work, det_atomics)
+    res_norms = _normalized(work, work, det_atomics)
     derivative.eff_solve(m_inner, d, delta, work)
-    wp.launch(_add_scaled, dim=rhs.shape, inputs=[delta, res_squares], outputs=[x])
+    wp.launch(_add_scaled, dim=rhs.shape, inputs=[delta, res_norms], outputs=[x])
   if overflow_out is not None:
     derivative.eff_mul_m(m, d, work, x, efm_con=efm_con, flex_scratch=flex_scratch)
     res_squares = wp.zeros(rhs.shape[0], dtype=float, device=rhs.device)
@@ -1490,11 +1527,11 @@ def metric_solve(m: Model, d: Data, x: wp.array, rhs: wp.array, overflow_out: wp
     wp.launch(
       _check_pcg_convergence(int(m.opt.warn_overflow)),
       dim=rhs.shape[0],
-      inputs=[m.opt.tolerance, rhs_squares, res_squares, scale_squares],
+      inputs=[m.opt.tolerance, rhs_norms, res_squares, scale_squares],
       outputs=[overflow_out],
       device=rhs.device,
     )
-  wp.launch(_scale, dim=rhs.shape, inputs=[rhs_squares], outputs=[x])
+  wp.launch(_scale, dim=rhs.shape, inputs=[rhs_norms], outputs=[x])
 
 
 @cache_kernel
@@ -1574,16 +1611,16 @@ def _dot_worlds(deterministic: bool = False):
 @wp.kernel(enable_backward=False)
 def _cg_scale_factors(
   # In:
-  norm_squares: wp.array[float],
+  norms: wp.array[float],
   unit_dot_z: wp.array[float],
   inertia_scale: wp.array[float],
   # Out:
   scale_out: wp.array[float],
 ):
   worldid = wp.tid()
-  sq = norm_squares[worldid]
+  norm = norms[worldid]
   udz = unit_dot_z[worldid]
-  if not wp.isfinite(sq) or sq <= 0.0 or not wp.isfinite(udz):
+  if not wp.isfinite(norm) or norm <= 0.0 or not wp.isfinite(udz):
     scale_out[worldid] = 0.0
     return
   isc = inertia_scale[worldid]
@@ -1620,16 +1657,16 @@ def _div_scale(
 def _copy_scaled(
   # In:
   vec: wp.array2d[float],
-  sum_squares: wp.array[float],
+  norms: wp.array[float],
   # Out:
   vec_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
-  sq = sum_squares[worldid]
-  if not wp.isfinite(sq):
+  norm = norms[worldid]
+  if not wp.isfinite(norm):
     vec_out[worldid, dofid] = wp.nan
   else:
-    vec_out[worldid, dofid] = wp.sqrt(sq) * vec[worldid, dofid]
+    vec_out[worldid, dofid] = norm * vec[worldid, dofid]
 
 
 @event_scope
@@ -1679,14 +1716,14 @@ def _cg_constrained_solve(
   m_lin = dataclasses.replace(m, opt=opt_lin)
   d_bwd.overflow.zero_()
 
-  def _cg_pass(b_unit: wp.array, b_squares: wp.array, x_out: wp.array):
+  def _cg_pass(b_unit: wp.array, b_norms: wp.array, x_out: wp.array):
     if m.nefmK > 0 or m.nflexrodhinge > 0 or m.efm0_active:
       derivative.eff_prec(m, d_bwd, z, b_unit, x_scratch=solve_ld_scratch, tw_diag=tw_diag)
     else:
       smooth.solve_LD(m, d_bwd, d_bwd.qHLD, d_bwd.qHDiagInv, z, b_unit, x_scratch=solve_ld_scratch)
     unit_dot_z.zero_()
     wp.launch(_dot_worlds(det_atomics), dim=rhs.shape, inputs=[b_unit, z], outputs=[unit_dot_z])
-    wp.launch(_cg_scale_factors, dim=nworld, inputs=[b_squares, unit_dot_z, inertia_scale], outputs=[scale])
+    wp.launch(_cg_scale_factors, dim=nworld, inputs=[b_norms, unit_dot_z, inertia_scale], outputs=[scale])
     wp.launch(_mul_scale, dim=rhs.shape, inputs=[b_unit, scale], outputs=[scaled_rhs])
     # solver.solve skips CG on worlds with nefc == 0 and returns qacc_smooth; solve those worlds
     # with eff_solve (0 PCG iterations when every world has nefc > 0).
@@ -1707,8 +1744,8 @@ def _cg_constrained_solve(
     wp.launch(_div_scale, dim=rhs.shape, inputs=[scale], outputs=[x_out])
 
   max_records = (min(nv, m.max_efc_J_rownnz) if m.is_sparse else nv) if det_atomics else 0
-  rhs_squares = _normalized(rhs, unit, det_atomics)
-  _cg_pass(unit, rhs_squares, x)
+  rhs_norms = _normalized(rhs, unit, det_atomics)
+  _cg_pass(unit, rhs_norms, x)
   for _ in range(_SOLVE_REFINEMENTS):
     derivative.eff_mul_m(m, d_bwd, work, x, efm_con=efm_con, flex_scratch=flex_scratch)
     wp.launch(
@@ -1727,12 +1764,12 @@ def _cg_constrained_solve(
       outputs=[work],
     )
     wp.launch(_residual, dim=rhs.shape, inputs=[unit], outputs=[work])
-    res_squares = _normalized(work, work, det_atomics)
-    _cg_pass(work, res_squares, delta)
-    wp.launch(_add_scaled, dim=rhs.shape, inputs=[delta, res_squares], outputs=[x])
+    res_norms = _normalized(work, work, det_atomics)
+    _cg_pass(work, res_norms, delta)
+    wp.launch(_add_scaled, dim=rhs.shape, inputs=[delta, res_norms], outputs=[x])
   if overflow_out is not None:
     wp.launch(_or_overflow, dim=nworld, inputs=[d_bwd.overflow], outputs=[overflow_out])
-  wp.launch(_scale, dim=rhs.shape, inputs=[rhs_squares], outputs=[x])
+  wp.launch(_scale, dim=rhs.shape, inputs=[rhs_norms], outputs=[x])
 
 
 @event_scope
@@ -1746,7 +1783,7 @@ def _newton_constrained_solve(
   nworld, nv = rhs.shape
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   unit = wp.empty_like(rhs)
-  rhs_squares = _normalized(rhs, unit, det_atomics)
+  rhs_norms = _normalized(rhs, unit, det_atomics)
 
   solver_ctx = solver.create_solver_context(m, d_bwd)
   solver_ctx.efm_con, solver_ctx.flex_scratch = derivative.eff_mul_m_scratch(m, d_bwd)
@@ -1763,7 +1800,7 @@ def _newton_constrained_solve(
     efc=dataclasses.replace(d_bwd.efc, aref=zero_efc),
   )
   solver.init_context(m, d_lin, solver_ctx, grad=True)
-  wp.launch(_copy_scaled, dim=rhs.shape, inputs=[solver_ctx.search, rhs_squares], outputs=[x])
+  wp.launch(_copy_scaled, dim=rhs.shape, inputs=[solver_ctx.search, rhs_norms], outputs=[x])
 
 
 @event_scope
@@ -2240,9 +2277,10 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
 def _stiffness_reasons(m: Model) -> list[str]:
   """Checks SNH law mix, isotropy, rest-length uniformity, and k23 consistency.
 
-  Models without SNH elements and SNH models where neither flex_stiffness nor flexedge_length0 is
-  differentiated are checked once. Otherwise the survey re-runs on every eager recorded step
-  reading back six scalars per flex; during CUDA graph capture it returns the cached verdict.
+  The survey re-runs on every eager recorded step when flex_stiffness requires a gradient (on any
+  model, to catch SNH elements enabled after put_model) or when flexedge_length0 requires a
+  gradient on an SNH model, reading back six scalars per flex. Otherwise it runs once per array
+  identity; during CUDA graph capture it returns the cached verdict.
   """
   key = _cache_key(m, _STIFFNESS_SURVEY_SCALARS, _STIFFNESS_SURVEY_ARRAYS)
   cached = _STIFFNESS_CACHE.get(key)
@@ -2250,7 +2288,7 @@ def _stiffness_reasons(m: Model) -> list[str]:
     cached_reasons = cached[1]
     if m.flex_stiffness.device.is_capturing:
       return list(cached_reasons)
-    if not cached_reasons and (not m.has_flex_snh or not (m.flex_stiffness.requires_grad or m.flexedge_length0.requires_grad)):
+    if not cached_reasons and not (m.flex_stiffness.requires_grad or (m.has_flex_snh and m.flexedge_length0.requires_grad)):
       return []
   reasons = []
   mixed, anisotropy, len0_dev, k23_dev, nonfinite, has_snh = _stiffness_survey(m)
