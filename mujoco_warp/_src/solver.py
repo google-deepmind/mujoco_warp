@@ -3598,6 +3598,16 @@ def _jtdaj_upper_nblock(nv_pad: int) -> int:
   return sum(nv_pad // _JTDAJ_BN - (r * _JTDAJ_BM) // _JTDAJ_BN for r in range(nv_pad // _JTDAJ_BM))
 
 
+def _jtdaj_dense_launch(m: types.Model) -> tuple[bool, int]:
+  """Whether the dense Hessian kernel sums only the upper triangle, and its block dimension."""
+  block_dim = m.block_dim.update_gradient_JTDAJ_dense
+  nblock = _jtdaj_upper_nblock(m.nv_pad)
+  # one lane per register block, in whole warps, if block_dim holds them
+  if wp.get_device().is_cuda and nblock <= block_dim:
+    return True, ((nblock + 31) // 32) * 32
+  return False, block_dim
+
+
 @wp.func
 def _jtdaj_upper_block(nv_pad: int, blockid: int) -> wp.vec2i:
   """First row and column of a register block; blocks run along each block row from its diagonal."""
@@ -5356,12 +5366,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
     else:
       m_mat = d.qH if is_discrete else d.M
       elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-      # one lane per register block of the upper triangle, in whole warps, if block_dim holds them
-      block_dim = m.block_dim.update_gradient_JTDAJ_dense
-      nblock = _jtdaj_upper_nblock(m.nv_pad)
-      upper = wp.get_device().is_cuda and nblock <= block_dim
-      if upper:
-        block_dim = ((nblock + 31) // 32) * 32
+      upper, block_dim = _jtdaj_dense_launch(m)
       if compact:
         # compact path: d.M is the dense 3D compact inertia block (nworld, nv_pad, nv_pad)
         wp.launch_tiled(

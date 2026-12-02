@@ -1882,12 +1882,15 @@ class SolverTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
+    use_upper, upper_block_dim = solver._jtdaj_dense_launch(m)
+
     def dense_hessian(elliptic, upper=False):
       ctx.h.fill_(wp.inf)
+      kernel = solver._update_gradient_JTDAJ_dense_tiled(
+        m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic, upper
+      )
       wp.launch_tiled(
-        solver._update_gradient_JTDAJ_dense_tiled(
-          m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic, upper
-        ),
+        kernel,
         dim=d.nworld,
         inputs=[
           m.nv,
@@ -1904,8 +1907,10 @@ class SolverTest(parameterized.TestCase):
           ctx.cone_base,
         ],
         outputs=[ctx.h],
-        block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+        block_dim=upper_block_dim if upper else m.block_dim.update_gradient_JTDAJ_dense,
       )
+      # a second block dimension would compile the kernel again
+      self.assertEqual(len(kernel.module.execs), 1)
       return np.triu(ctx.h.numpy()[:, : m.nv, : m.nv])
 
     # the elliptic variant adds exactly the cone curvature to M + J'DJ
@@ -1915,8 +1920,8 @@ class SolverTest(parameterized.TestCase):
     np.testing.assert_allclose(cone, _elliptic_dense_hessian_reference(m, d, ctx), rtol=1e-5, atol=1e-6)
 
     # summing only the register blocks of the upper triangle gives the same Hessian
-    if wp.get_device().is_cuda:
-      self.assertLessEqual(solver._jtdaj_upper_nblock(m.nv_pad), m.block_dim.update_gradient_JTDAJ_dense)
+    self.assertEqual(use_upper, wp.get_device().is_cuda)
+    if use_upper:
       for elliptic in (True, False):
         full = dense_hessian(elliptic)
         self.assertTrue(np.all(np.isfinite(full)))
