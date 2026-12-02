@@ -20,10 +20,20 @@ from absl.testing import parameterized
 
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src.collision_primitive_core import sphere_triangle
+from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import mat23
 from mujoco_warp._src.types import mat83
 from mujoco_warp._src.types import vec8
 from mujoco_warp._src.types import vec8i
+
+
+def _rot(axis: int, angle_deg: float) -> np.ndarray:
+  """Returns the rotation matrix for angle_deg about coordinate axis."""
+  c, s = np.cos(np.deg2rad(angle_deg)), np.sin(np.deg2rad(angle_deg))
+  i, j = (axis + 1) % 3, (axis + 2) % 3
+  rot = np.eye(3)
+  rot[i, i], rot[i, j], rot[j, i], rot[j, j] = c, -s, s, c
+  return rot
 
 
 @wp.kernel
@@ -231,15 +241,113 @@ def box_triangle_kernel(
   t3: wp.vec3,
   tri_radius: float,
   margin: float,
+  nbr_mask: int,
+  nbr0: wp.vec3,
+  nbr1: wp.vec3,
+  nbr2: wp.vec3,
   # Out:
-  dist_out: wp.array[collision_primitive_core.vec11],
-  pos_out: wp.array[collision_primitive_core.mat113],
-  normal_out: wp.array[collision_primitive_core.mat113],
+  ncon_out: wp.array[int],
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
 ):
-  dist, pos, normal = collision_primitive_core.box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius, margin)
-  dist_out[0] = dist
-  pos_out[0] = pos
-  normal_out[0] = normal
+  # same sequence as collision_flex: SAT, then the regime 2 manifold or every candidate of the
+  # separated regime (3 vertices, 8 corners, 9 edge pairs with up to 2 contacts each)
+  box_rot_t = wp.transpose(box_rot)
+  v0 = box_rot_t @ (t1 - box_pos)
+  v1 = box_rot_t @ (t2 - box_pos)
+  v2 = box_rot_t @ (t3 - box_pos)
+
+  separated, regime2, valid_tri, plane_straddles, touch, best_gap, best_axis, best_kind, best_idx = (
+    collision_primitive_core.box_triangle_sat(v0, v1, v2, box_size, tri_radius, margin, nbr_mask)
+  )
+  cnt = int(0)
+  if separated:
+    ncon_out[0] = cnt
+    return
+
+  if regime2:
+    ncon, r2_d, r2_p, r2_n = collision_primitive_core.box_triangle_regime2(
+      v0, v1, v2, t1, t2, t3, box_pos, box_rot, box_size, tri_radius, margin, touch, best_gap, best_axis, best_kind, best_idx
+    )
+    for i in range(ncon):
+      dist_out[cnt] = r2_d[i]
+      pos_out[cnt] = r2_p[i]
+      normal_out[cnt] = r2_n
+      cnt += 1
+    ncon_out[0] = cnt
+    return
+
+  rbound = tri_radius + margin
+  for i in range(3):
+    v_i = v0 if i == 0 else (v1 if i == 1 else v2)
+    t_i = t1 if i == 0 else (t2 if i == 1 else t3)
+    d, p, n = collision_primitive_core.box_triangle_vertex(v_i, t_i, box_rot, box_size, tri_radius, rbound)
+    if d < MJ_MAXVAL:
+      dist_out[cnt] = d
+      pos_out[cnt] = p
+      normal_out[cnt] = n
+      cnt += 1
+
+  for i in range(8):
+    d, p, n = collision_primitive_core.box_triangle_corner(i, box_pos, box_rot, box_size, v0, v1, v2, tri_radius, rbound)
+    if d < MJ_MAXVAL:
+      dist_out[cnt] = d
+      pos_out[cnt] = p
+      normal_out[cnt] = n
+      cnt += 1
+
+  for ak in range(9):
+    a = ak // 3
+    k = ak % 3
+    has_nbr = (nbr_mask & (1 << k)) != 0
+    nbr_k = nbr0 if k == 0 else (nbr1 if k == 1 else nbr2)
+    n_e, ed, ep, en = collision_primitive_core.box_triangle_edge_pair(
+      a,
+      k,
+      box_pos,
+      box_rot,
+      box_rot_t,
+      box_size,
+      v0,
+      v1,
+      v2,
+      tri_radius,
+      rbound,
+      touch,
+      valid_tri,
+      plane_straddles,
+      has_nbr,
+      nbr_k,
+    )
+    for m in range(n_e):
+      dist_out[cnt] = ed[m]
+      pos_out[cnt] = ep[m]
+      normal_out[cnt] = en[m]
+      cnt += 1
+
+  ncon_out[0] = cnt
+
+
+# most candidates of the separated regime: 3 vertices, 8 corners and 9 edge pairs with 2 contacts
+_BOX_TRIANGLE_MAXCON = 29
+
+_SQRT2 = np.sqrt(2.0)
+_COS20, _SIN20 = np.cos(np.deg2rad(20.0)), np.sin(np.deg2rad(20.0))
+
+# large triangle in the plane z = 0
+_TRI_GROUND = [[-3.0, -3.0, 0.0], [3.0, -3.0, 0.0], [0.0, 3.0, 0.0]]
+
+# triangle in the plane x + y = 0.22: the edge (0.4, 0.2, z) of a box of size (0.4, 0.2, 0.3)
+# pierces it 0.38 / sqrt(2) deep, the deepest corner (0.4, 0.2, 0.3) is not under the triangle,
+# and the only corner that is, (0.4, -0.2, 0.3), is 0.02 / sqrt(2) on the near side; the part
+# of the piercing edge under the triangle is centered at z = _Z_PIERCED
+_TRI_PIERCED_BY_EDGE = np.array([[0.16, 0.06, -0.2], [-0.09, 0.31, 0.15], [0.56, -0.34, 0.38]])
+_Z_PIERCED = 0.5 * (-0.1275 + 0.15 + 0.23 * 0.6 / 1.3)
+
+# triangle perpendicular to the +z face of a box of size (1, 1, 0.5), with two of its vertices
+# above each other, 0.05 and 0.5 below the face
+_TRI_UPRIGHT = np.array([[0.0, 0.0, 0.45], [0.0, 0.0, 0.0], [0.5, 0.0, 0.2]])
 
 
 class BoxTriangleTest(parameterized.TestCase):
@@ -247,47 +355,48 @@ class BoxTriangleTest(parameterized.TestCase):
 
   def _run_box_triangle(
     self,
-    box_pos: np.ndarray,
-    box_rot: np.ndarray,
-    box_size: np.ndarray,
-    t1: np.ndarray,
-    t2: np.ndarray,
-    t3: np.ndarray,
+    tri,
     tri_radius: float,
     margin: float = 1.0,
+    box_pos=(0.0, 0.0, 0.0),
+    box_rot=None,
+    box_size=(1.0, 1.0, 1.0),
+    nbr_mask: int = 0,
+    nbrs=None,
   ):
-    """Helper to run the box_triangle kernel and return results."""
-    dist = wp.zeros(1, dtype=collision_primitive_core.vec11)
-    pos = wp.zeros(1, dtype=collision_primitive_core.mat113)
-    normal = wp.zeros(1, dtype=collision_primitive_core.mat113)
+    """Runs the box_triangle_* functions on triangle tri and returns every contact.
 
+    nbrs are the opposite vertices of the triangles across the edges set in nbr_mask.
+    """
+    ncon = wp.full(1, -1, dtype=int)
+    dist = wp.full(_BOX_TRIANGLE_MAXCON, wp.inf, dtype=float)
+    pos = wp.full(_BOX_TRIANGLE_MAXCON, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(_BOX_TRIANGLE_MAXCON, wp.vec3(wp.inf), dtype=wp.vec3)
+
+    box_rot = np.eye(3) if box_rot is None else box_rot
+    nbrs = np.zeros((3, 3)) if nbrs is None else nbrs
     wp.launch(
       box_triangle_kernel,
       dim=1,
       inputs=[
         wp.vec3(box_pos),
-        wp.mat33(
-          box_rot[0, 0],
-          box_rot[0, 1],
-          box_rot[0, 2],
-          box_rot[1, 0],
-          box_rot[1, 1],
-          box_rot[1, 2],
-          box_rot[2, 0],
-          box_rot[2, 1],
-          box_rot[2, 2],
-        ),
+        wp.mat33(np.asarray(box_rot, dtype=np.float32)),
         wp.vec3(box_size),
-        wp.vec3(t1),
-        wp.vec3(t2),
-        wp.vec3(t3),
+        wp.vec3(tri[0]),
+        wp.vec3(tri[1]),
+        wp.vec3(tri[2]),
         tri_radius,
         margin,
+        nbr_mask,
+        wp.vec3(nbrs[0]),
+        wp.vec3(nbrs[1]),
+        wp.vec3(nbrs[2]),
       ],
-      outputs=[dist, pos, normal],
+      outputs=[ncon, dist, pos, normal],
     )
 
-    return dist.numpy()[0], pos.numpy()[0], normal.numpy()[0]
+    n = int(ncon.numpy()[0])
+    return dist.numpy()[:n], pos.numpy()[:n], normal.numpy()[:n]
 
   def test_box_above_triangle(self):
     """Box positioned above a triangle."""
@@ -299,8 +408,9 @@ class BoxTriangleTest(parameterized.TestCase):
     box_size = np.array([0.1, 0.1, 0.1])
     tri_radius = 0.0
 
-    dist, pos, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], tri_radius, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
+    self.assertGreaterEqual(len(dist), 1)
     self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
 
   def test_box_penetrating_triangle(self):
@@ -314,10 +424,10 @@ class BoxTriangleTest(parameterized.TestCase):
     box_size = np.array([0.2, 0.2, 0.2])
     tri_radius = 0.0
 
-    dist, pos, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], tri_radius, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
-    # Vertex t1 is inside the box, so we should get a contact
-    self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
+    self.assertGreaterEqual(len(dist), 1)
+    self.assertLess(dist[0], 0.0)
 
   def test_with_triangle_radius(self):
     """Triangle with non-zero radius (flex element)."""
@@ -329,8 +439,9 @@ class BoxTriangleTest(parameterized.TestCase):
     box_size = np.array([0.1, 0.1, 0.1])
     tri_radius = 0.05
 
-    dist, pos, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], tri_radius, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
+    self.assertGreaterEqual(len(dist), 1)
     self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
 
   @parameterized.parameters(
@@ -346,15 +457,12 @@ class BoxTriangleTest(parameterized.TestCase):
     box_pos = np.array([0.0, 0.0, 0.1005])  # bottom face 0.5 mm above the triangle
     box_size = np.array([0.1, 0.1, 0.1])
 
-    dist, pos, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, 0.0, margin=0.002)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], 0.0, 0.002, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
-    # the four bottom corners, as in MuJoCo
-    hit = dist < collision_primitive_core.MJ_MAXVAL
-    self.assertEqual(hit.sum(), 4)
-    self.assertFalse(hit[:3].any())  # no triangle vertex is near the box
-    np.testing.assert_allclose(dist[hit], [0.0005] * 4, atol=1e-6)
-    np.testing.assert_allclose(normal[hit, 2], [-1.0] * 4, atol=1e-6)
-    np.testing.assert_allclose(pos[hit, 2], [0.00025] * 4, atol=1e-6)
+    self.assertEqual(len(dist), 4)
+    np.testing.assert_allclose(dist, [0.0005] * 4, atol=1e-6)
+    np.testing.assert_allclose(normal[:, 2], [-1.0] * 4, atol=1e-6)
+    np.testing.assert_allclose(pos[:, 2], [0.00025] * 4, atol=1e-6)
 
   def test_box_beyond_margin(self):
     """Candidates farther than margin are discarded."""
@@ -364,33 +472,29 @@ class BoxTriangleTest(parameterized.TestCase):
     box_pos = np.array([0.0, 0.0, 0.3])  # bottom face 0.2 above the triangle
     box_size = np.array([0.1, 0.1, 0.1])
 
-    dist, _, _ = self._run_box_triangle(box_pos, np.eye(3), box_size, t1, t2, t3, 0.0, margin=0.01)
+    dist, _, _ = self._run_box_triangle([t1, t2, t3], 0.0, 0.01, box_pos=box_pos, box_size=box_size)
 
-    np.testing.assert_equal(dist, [collision_primitive_core.MJ_MAXVAL] * 11)
+    self.assertEqual(len(dist), 0)
 
   def test_box_returns_all_corners_within_margin(self):
-    """Every corner within margin is returned, in its MuJoCo corner slot."""
+    """Every corner within margin is returned."""
     t1 = np.array([-1.0, -1.0, 0.0])
     t2 = np.array([1.0, -1.0, 0.0])
     t3 = np.array([0.0, 1.5, 0.0])
-    cx, sx = np.cos(0.1), np.sin(0.1)
-    cy, sy = np.cos(0.05), np.sin(0.05)
-    rot_x = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
-    rot_y = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
-    box_rot = rot_x @ rot_y @ np.diag([1.0, -1.0, -1.0])
+    box_rot = _rot(0, np.rad2deg(0.1)) @ _rot(1, np.rad2deg(0.05)) @ np.diag([1.0, -1.0, -1.0])
     box_size = np.array([0.1, 0.2, 0.05])
     signs = np.array([[kx, ky, kz] for kz in (-1, 1) for ky in (-1, 1) for kx in (-1, 1)])
     corner_offset_z = ((signs * box_size) @ box_rot.T)[:, 2]
     box_pos = np.array([0.0, 0.0, 0.001 - corner_offset_z.min()])  # lowest corner 1 mm above
 
-    dist, _, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, 0.0, margin=0.1)
+    dist, _, normal = self._run_box_triangle([t1, t2, t3], 0.0, 0.1, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
-    corner_z = box_pos[2] + corner_offset_z  # corner i has signs[i], i.e. MuJoCo's bit order
+    corner_z = box_pos[2] + corner_offset_z
     near = corner_z <= 0.1
     self.assertBetween(near.sum(), 3, 7, "test setup: need more than two, but not all, corners")
-    np.testing.assert_equal(dist[:3], [collision_primitive_core.MJ_MAXVAL] * 3)  # triangle vertices are far away
-    np.testing.assert_allclose(dist[3:], np.where(near, corner_z, collision_primitive_core.MJ_MAXVAL), rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(normal[3:][near, 2], [-1.0] * near.sum(), atol=1e-6)
+    self.assertEqual(len(dist), int(near.sum()))
+    np.testing.assert_allclose(np.sort(dist), np.sort(corner_z[near]), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(normal[:, 2], [-1.0] * len(dist), atol=1e-6)
 
   def test_box_triangle_vertex_within_margin(self):
     """A triangle vertex just outside a box face but within margin yields a face contact."""
@@ -398,12 +502,12 @@ class BoxTriangleTest(parameterized.TestCase):
     t2 = np.array([0.05, 0.0, 0.2])
     t3 = np.array([0.0, 0.05, 0.2])
 
-    dist, pos, normal = self._run_box_triangle(np.zeros(3), np.eye(3), np.array([0.1, 0.1, 0.1]), t1, t2, t3, 0.0, margin=0.002)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], 0.0, 0.002, box_size=[0.1, 0.1, 0.1])
 
+    self.assertEqual(len(dist), 1)
     np.testing.assert_allclose(dist[0], 0.001, atol=1e-6)
     np.testing.assert_allclose(normal[0], [0.0, 0.0, 1.0], atol=1e-6)
     np.testing.assert_allclose(pos[0], [0.0, 0.0, 0.1005], atol=1e-6)
-    np.testing.assert_equal(dist[1:], [collision_primitive_core.MJ_MAXVAL] * 10)
 
   def test_box_triangle_vertex_at_box_center(self):
     """A triangle vertex at the box center uses MuJoCo's face normal sign (-1 for zero)."""
@@ -411,12 +515,250 @@ class BoxTriangleTest(parameterized.TestCase):
     t2 = np.array([0.0, 1.0, 2.0])  # triangle in the x = 0 plane, box corners at |x| = 0.1
     t3 = np.array([0.0, -1.0, 2.0])
 
-    dist, pos, normal = self._run_box_triangle(np.zeros(3), np.eye(3), np.array([0.1, 0.1, 0.1]), t1, t2, t3, 0.0, margin=0.01)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], 0.0, 0.01, box_size=[0.1, 0.1, 0.1])
 
-    np.testing.assert_allclose(dist[0], -0.1, atol=1e-6)
-    np.testing.assert_allclose(normal[0], [-1.0, 0.0, 0.0], atol=1e-6)
+    self.assertEqual(len(dist), 3)
+    np.testing.assert_allclose(dist, [-0.1] * 3, atol=1e-6)
+    np.testing.assert_allclose(normal, [[-1.0, 0.0, 0.0]] * 3, atol=1e-6)
     np.testing.assert_allclose(pos[0], [-0.05, 0.0, 0.0], atol=1e-6)
-    np.testing.assert_equal(dist[1:], [collision_primitive_core.MJ_MAXVAL] * 10)
+
+  @parameterized.named_parameters(
+    # box edge crossing a triangle edge with vertices and corners far away: one edge contact
+    dict(
+      testcase_name="edge_crossing_triangle_edge",
+      tri=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+      tri_radius=0.03,
+      box_pos=[0.5, -0.1 * _SQRT2 - 0.02, 0.0],
+      box_rot=_rot(2, 45.0),
+      box_size=[0.1, 0.1, 0.5],
+      expected_dist=[-0.01],
+      expected_normal=[0.0, 1.0, 0.0],
+      expected_pos=[[0.5, -0.025, 0.0]],
+      atol=1e-5,
+    ),
+    # box piercing the interior of a triangle with three neighbours: exits along -z, not flipped
+    dict(
+      testcase_name="piercing_triangle_interior_no_flip",
+      tri=[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.5, 0.0]],
+      tri_radius=0.005,
+      box_pos=[-0.2, 0.5, 0.08],
+      box_size=[0.05, 0.05, 0.1],
+      nbr_mask=0b111,
+      nbrs=[[-1.0, 1.5, 0.0], [-1.0, -0.5, 0.0], [1.0, 0.5, 0.0]],
+      expected_dist=[-0.025] * 4,
+      expected_normal=[0.0, 0.0, -1.0],
+      expected_pos=[[-0.25, 0.45, -0.0075], [-0.15, 0.45, -0.0075], [-0.15, 0.55, -0.0075], [-0.25, 0.55, -0.0075]],
+      atol=1e-5,
+    ),
+    # thin box pushed deeper than its thickness: exits along -z, not through its thin faces
+    dict(
+      testcase_name="thin_piercing_triangle",
+      tri=_TRI_GROUND,
+      tri_radius=0.005,
+      box_pos=[0.0, 0.0, 0.08],
+      box_size=[0.005, 0.1, 0.1],
+      expected_dist=[-0.025] * 4,
+      expected_normal=[0.0, 0.0, -1.0],
+      expected_pos=[[-0.005, -0.1, -0.0075], [0.005, -0.1, -0.0075], [0.005, 0.1, -0.0075], [-0.005, 0.1, -0.0075]],
+    ),
+    # thin plate tilted by 20 degrees, its lowest edge 0.03 below the plane: exits along the
+    # triangle normal with the four corners of its lowest side face, which all penetrate
+    dict(
+      testcase_name="tilted_plate_piercing_triangle",
+      tri=_TRI_GROUND,
+      tri_radius=0.005,
+      box_pos=[0.0, 0.0, 0.5 * _SIN20 + 0.01 * _COS20 - 0.03],
+      box_rot=_rot(1, 20.0),
+      box_size=[0.5, 0.5, 0.01],
+      expected_dist=[-0.035] * 2 + [-0.035 + 0.02 * _COS20] * 2,
+      expected_normal=[0.0, 0.0, -1.0],
+      expected_pos=[
+        [0.5 * _COS20 - 0.01 * _SIN20, -0.5, -0.0125],
+        [0.5 * _COS20 - 0.01 * _SIN20, 0.5, -0.0125],
+        [0.5 * _COS20 + 0.01 * _SIN20, -0.5, 0.01 * _COS20 - 0.0125],
+        [0.5 * _COS20 + 0.01 * _SIN20, 0.5, 0.01 * _COS20 - 0.0125],
+      ],
+    ),
+    # the edge axis (0.3658 deep) beats the +x face of the SAT (0.5 deep), but not the +x face
+    # refined to its lateral prism (0.3667 deep) by more than 5%: two-point patch on +x
+    dict(
+      testcase_name="prefers_refined_face_over_parallel_edge",
+      tri=[[0.5, -3.0, 0.0], [0.9, 3.0, 0.0], [3.0, 0.0, 0.0]],
+      expected_dist=[-11.0 / 30.0 - 0.001, -7.0 / 30.0 - 0.001],
+      expected_normal=[1.0, 0.0, 0.0],
+      expected_pos=[[49.0 / 60.0 - 0.0005, -1.0, 0.0], [53.0 / 60.0 - 0.0005, 1.0, 0.0]],
+      atol=1e-5,
+    ),
+    # the boundary edge axis (0, -0.6, -0.8) is 1.05 deep; the best face axis is the triangle
+    # normal, 1.0912 deep and within 8 degrees of the opposite direction: no substitute
+    dict(
+      testcase_name="opposite_face_does_not_replace_edge",
+      tri=[[1.75, -0.25, 0.0], [-1.0, 1.75, -1.25], [0.25, -1.25, 1.0]],
+      box_size=[1.0, 1.0, 0.5],
+      expected_dist=[-1.051],
+      expected_normal=[0.0, -0.6, -0.8],
+      atol=1e-5,
+    ),
+    # vertices above each other on the winning face +z are one contact, the deeper one, for
+    # every order of the vertices
+    *(
+      dict(
+        testcase_name=f"perpendicular_triangle_keeps_deepest_vertex_{shift}",
+        tri=np.roll(_TRI_UPRIGHT, -shift, axis=0),
+        box_size=[1.0, 1.0, 0.5],
+        expected_dist=[-0.501, -0.301],
+        expected_normal=[0.0, 0.0, 1.0],
+        expected_pos=[[0.0, 0.0, 0.2495], [0.5, 0.0, 0.3495]],
+      )
+      for shift in range(3)
+    ),
+    # the edge axis within 8 degrees of +x is 0.10166 deep, the refined +x face 0.1020 and the
+    # refined +y face 0.1018: +x is preferred to the edge axis, which +y does not beat
+    dict(
+      testcase_name="refined_face_x_not_replaced_by_y",
+      tri=[[2.0, 0.95, 0.0], [0.9063, 0.8982, 0.0], [0.898, 1.0, 0.0]],
+      expected_dist=[-0.103, -0.0947],
+      expected_normal=[1.0, 0.0, 0.0],
+    ),
+    # same triangle mirrored about x = y: +y is preferred in the same way
+    dict(
+      testcase_name="refined_face_y_not_replaced_by_x",
+      tri=[[0.95, 2.0, 0.0], [0.8982, 0.9063, 0.0], [1.0, 0.898, 0.0]],
+      expected_dist=[-0.103, -0.0947],
+      expected_normal=[0.0, 1.0, 0.0],
+    ),
+    # sliver in a vertical plane, 2000 long: its clipped vertices above each other are rounded
+    # relative to its size, not to the size of the box, and are still one contact
+    dict(
+      testcase_name="large_triangle_stacked_clip_vertices",
+      tri=[[-800.0, -600.0, 0.9], [800.0, 600.0, 0.9], [800.0, 600.0, 1.0]],
+      expected_dist=[-0.101] * 2,
+      expected_normal=[0.0, 0.0, 1.0],
+      expected_pos=[[-1.0, -0.75, 0.9495], [1.0, 0.75, 0.9495]],
+      pos_atol=1e-3,
+    ),
+    # vertex outside two box faces, farther than the radius from the box edge: no contact
+    dict(
+      testcase_name="no_phantom_vertex_near_edge",
+      tri=[[0.1045, 0.1045, 0.0], [0.5, 0.5, 0.0], [0.5, 0.1045, 0.0]],
+      tri_radius=0.005,
+      box_size=[0.1, 0.1, 0.1],
+      expected_dist=[],
+    ),
+    # triangle normal exit with a box edge deeper than the only corner under the triangle: the
+    # corner, here within the margin, and the middle of the edge part under the triangle
+    dict(
+      testcase_name="normal_exit_edge_deeper_than_corner_in_margin",
+      tri=_TRI_PIERCED_BY_EDGE,
+      tri_radius=0.0,
+      margin=0.05,
+      box_size=[0.4, 0.2, 0.3],
+      expected_dist=[-0.38 / _SQRT2, 0.02 / _SQRT2],
+      expected_normal=[1.0 / _SQRT2, 1.0 / _SQRT2, 0.0],
+      expected_pos=[[0.305, 0.105, _Z_PIERCED], [0.405, -0.195, 0.3]],
+      atol=1e-5,
+    ),
+    # same with a triangle radius that brings the corner into contact
+    dict(
+      testcase_name="normal_exit_edge_deeper_than_corner_in_radius",
+      tri=_TRI_PIERCED_BY_EDGE,
+      tri_radius=0.02,
+      box_size=[0.4, 0.2, 0.3],
+      expected_dist=[-0.38 / _SQRT2 - 0.02, 0.02 / _SQRT2 - 0.02],
+      expected_normal=[1.0 / _SQRT2, 1.0 / _SQRT2, 0.0],
+      expected_pos=[
+        [0.305 - 0.01 / _SQRT2, 0.105 - 0.01 / _SQRT2, _Z_PIERCED],
+        [0.405 - 0.01 / _SQRT2, -0.195 - 0.01 / _SQRT2, 0.3],
+      ],
+      atol=1e-5,
+    ),
+    # same in the plane x + y = 0.18, where the corner penetrates
+    dict(
+      testcase_name="normal_exit_edge_deeper_than_penetrating_corner",
+      tri=_TRI_PIERCED_BY_EDGE - np.array([0.02, 0.02, 0.0]),
+      tri_radius=0.0,
+      box_size=[0.4, 0.2, 0.3],
+      expected_dist=[-0.42 / _SQRT2, -0.02 / _SQRT2],
+      expected_normal=[1.0 / _SQRT2, 1.0 / _SQRT2, 0.0],
+      expected_pos=[[0.295, 0.095, _Z_PIERCED], [0.395, -0.205, 0.3]],
+      atol=1e-5,
+    ),
+    # triangle normal exit in the plane 10 x + 9 y + 9 z = 25, the deepest box corner (1, 1, 1)
+    # being across the interior edge x = 0.88: the deepest box point under the triangle,
+    # (0.88 + 1 / 9, 1, 1), is on the faces +y and +z, and nothing of the face +x, which the
+    # normal is most aligned with, is under the triangle
+    dict(
+      testcase_name="normal_exit_deepest_on_less_aligned_face",
+      tri=[[0.88, 0.6, 1.2], [0.88, 1.2, 0.6], [0.25, 1.25, 1.25]],
+      tri_radius=0.0,
+      nbr_mask=0b100,
+      nbrs=[[0.0] * 3, [0.0] * 3, [1.6, 0.5, 0.5]],
+      expected_dist=[-0.1 * np.sqrt(262.0) / 9.0],
+      expected_normal=np.array([10.0, 9.0, 9.0]) / np.sqrt(262.0),
+      expected_pos=[[0.88 + 1.0 / 18.0, 0.95, 0.95]],
+      atol=1e-5,
+    ),
+  )
+  def test_box_triangle_cases(
+    self,
+    tri,
+    expected_dist,
+    expected_normal=None,
+    expected_pos=None,
+    tri_radius=0.001,
+    margin=0.0,
+    box_pos=(0.0, 0.0, 0.0),
+    box_rot=None,
+    box_size=(1.0, 1.0, 1.0),
+    nbr_mask=0,
+    nbrs=None,
+    atol=1e-6,
+    pos_atol=None,
+  ):
+    """Contacts of a box and a triangle in one configuration, in any order."""
+    dist, pos, normal = self._run_box_triangle(tri, tri_radius, margin, box_pos, box_rot, box_size, nbr_mask, nbrs)
+
+    self.assertEqual(len(dist), len(expected_dist))
+    if not expected_dist:
+      return
+    np.testing.assert_allclose(np.sort(dist), np.sort(expected_dist), atol=atol)
+    np.testing.assert_allclose(normal, np.broadcast_to(expected_normal, normal.shape), atol=atol)
+    if expected_pos is not None:
+      # expected_pos[i] goes with expected_dist[i]: pair every expected contact with the closest
+      gap = np.linalg.norm(pos[:, None] - np.asarray(expected_pos)[None], axis=2)
+      gap += np.abs(dist[:, None] - np.asarray(expected_dist)[None])
+      match = gap.argmin(axis=0)
+      self.assertCountEqual(match, range(len(dist)))
+      np.testing.assert_allclose(dist[match], expected_dist, atol=atol)
+      np.testing.assert_allclose(pos[match], expected_pos, atol=atol if pos_atol is None else pos_atol)
+
+  def test_box_grazing_triangle_keeps_contact(self):
+    """Cores within the touching tolerance: a prism part clear of its face is not an exit."""
+    # triangle leaning over the box edge x = z = 1, its core eps away from the edge; the part
+    # above the +z face clears that face by 0.005 > radius
+    eps = 1e-6
+    slope = 200.0 * eps
+    tri = [[1.0 + slope + eps, -0.5, 0.0], [1.0 + slope + eps, 0.5, 0.0], [1.0 - slope + eps, 0.0, 2.0]]
+
+    dist, _, normal = self._run_box_triangle(tri, 0.001, 0.0)
+
+    self.assertGreaterEqual(len(dist), 1)
+    np.testing.assert_allclose(dist, [-0.001] * len(dist), atol=2 * slope + 1e-5)
+    np.testing.assert_allclose(normal, [[1.0, 0.0, 0.0]] * len(dist), atol=2 * slope + 1e-5)
+
+  def test_box_interior_edge_separating_cores(self):
+    """An interior edge that separates the cores is the contact, although it is not an exit."""
+    # ridge passing the box edge x = z = 1 at delta / sqrt(2), around the touching tolerance:
+    # the exits of the triangle are deep (0.34 along its normal), but the cores do not intersect
+    touch = 3e-6
+    for delta in np.linspace(0.8, 1.6, 17) * touch:
+      tri = [[0.5, -1.0, 1.5 + delta], [1.5 + delta, 1.0, 0.5], [3.0, 0.0, 0.5]]
+
+      dist, _, _ = self._run_box_triangle(tri, 0.001, 0.0, nbr_mask=0b100, nbrs=[[0.0] * 3, [0.0] * 3, [0.5, 0.0, 3.0]])
+
+      with self.subTest(delta=delta):
+        self.assertEqual(len(dist), 1)
+        np.testing.assert_allclose(dist, [-0.001], atol=1e-5)
 
 
 @wp.kernel
@@ -790,15 +1132,6 @@ def box_box_witness_kernel(
   normal_out[0] = normal
   candidates_out[0] = candidates
   feature_out[0] = feature
-
-
-def _rot(axis: int, angle_deg: float) -> np.ndarray:
-  """Returns the rotation matrix for angle_deg about coordinate axis."""
-  c, s = np.cos(np.deg2rad(angle_deg)), np.sin(np.deg2rad(angle_deg))
-  i, j = (axis + 1) % 3, (axis + 2) % 3
-  rot = np.eye(3)
-  rot[i, i], rot[i, j], rot[j, i], rot[j, j] = c, -s, s, c
-  return rot
 
 
 class BoxBoxTest(parameterized.TestCase):
