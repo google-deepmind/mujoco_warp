@@ -27,16 +27,15 @@ from mujoco_warp._src import math
 from mujoco_warp._src import sensor
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
-from mujoco_warp._src.collision_continuous import BP_CELL_MAX
 from mujoco_warp._src.collision_continuous import FlexPairType
 from mujoco_warp._src.collision_continuous import eval_pair_gap
 from mujoco_warp._src.collision_continuous import ipc_advance
 from mujoco_warp._src.collision_continuous import ipc_discover_candidates
-from mujoco_warp._src.collision_continuous import ipc_flex_grid
 from mujoco_warp._src.collision_continuous import ipc_init_geom_features_kernel
 from mujoco_warp._src.collision_continuous import ipc_update_geom_features
 from mujoco_warp._src.collision_continuous import pair_vert_range
 from mujoco_warp._src.collision_continuous import standoff
+from mujoco_warp._src.collision_core import mix_priority_condim_friction
 from mujoco_warp._src.types import ConstraintState
 from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import Data
@@ -208,25 +207,9 @@ class IpcWorkspace:
   init_ncand: wp.array  # (nworld,) int
   dl: wp.array2d  # (nworld, nfv) float
   fsweep: wp.array2d  # (nworld, nflex) float
-  bp_bound: wp.array3d  # (nworld, 2, 7) float, flex broadphase grid min, max, largest box per family
-  bp_edge_lo: wp.array2d  # (nworld, nflexedge) vec3
-  bp_edge_hi: wp.array2d  # (nworld, nflexedge) vec3
-  bp_edge_count: wp.array  # (nworld * nbucket_edge,) int, zero between builds
-  bp_edge_end: wp.array  # (nworld * nbucket_edge,) int, inclusive bucket ends
-  bp_edge_item: wp.array  # (nworld * nflexedge * BP_CELL_MAX,) int
-  bp_edge_key: wp.array  # (nworld * nflexedge * BP_CELL_MAX,) vec3i cell
-  bp_tri_lo: wp.array2d  # (nworld, nflexelem) vec3
-  bp_tri_hi: wp.array2d  # (nworld, nflexelem) vec3
-  bp_tri_count: wp.array  # (nworld * nbucket_tri,) int, zero between builds
-  bp_tri_end: wp.array  # (nworld * nbucket_tri,) int, inclusive bucket ends
-  bp_tri_item: wp.array  # (nworld * nflexelem * BP_CELL_MAX,) int
-  bp_tri_key: wp.array  # (nworld * nflexelem * BP_CELL_MAX,) vec3i cell
-  bp_vert_lo: wp.array2d  # (nworld, nflexvert) vec3
-  bp_vert_hi: wp.array2d  # (nworld, nflexvert) vec3
-  bp_vert_count: wp.array  # (nworld * nbucket_tri,) int, zero between builds
-  bp_vert_end: wp.array  # (nworld * nbucket_tri,) int, inclusive bucket ends
-  bp_vert_item: wp.array  # (nworld * nflexvert * BP_CELL_MAX,) int
-  bp_vert_key: wp.array  # (nworld * nflexvert * BP_CELL_MAX,) vec3i cell
+  bvh_lower: wp.array2d  # (nworld, max(nbvhdynamic, 1)) vec3
+  bvh_upper: wp.array2d  # (nworld, max(nbvhdynamic, 1)) vec3
+  edge_elem: wp.array  # (max(nflexedge, 1),) int, canonical owning triangle per edge
   solver_ctx: SolverContext
 
 
@@ -328,30 +311,24 @@ def _ipc_pair_friction(
   f1 = flex_vertflexid[idx[off]]
   if pt == int(FlexPairType.FLEX_VERT_TRI) or pt == int(FlexPairType.FLEX_EDGE_EDGE):
     f2 = flex_vertflexid[idx[off + nv - 1]]
-    p1 = flex_priority[f1]
-    c1 = flex_condim[f1]
-    fr1 = flex_friction[f1][0]
-    p2 = flex_priority[f2]
-    c2 = flex_condim[f2]
-    fr2 = flex_friction[f2][0]
+    condim, fri = mix_priority_condim_friction(
+      flex_priority[f1],
+      flex_condim[f1],
+      flex_friction[f1],
+      flex_priority[f2],
+      flex_condim[f2],
+      flex_friction[f2],
+    )
   else:
-    p1 = geom_priority[gi]
-    c1 = geom_condim[gi]
-    fr1 = geom_friction[worldid % geom_friction.shape[0], gi][0]
-    p2 = flex_priority[f1]
-    c2 = flex_condim[f1]
-    fr2 = flex_friction[f1][0]
-
-  if p1 > p2:
-    condim = c1
-    mu = fr1
-  elif p1 < p2:
-    condim = c2
-    mu = fr2
-  else:
-    condim = wp.max(c1, c2)
-    mu = wp.max(fr1, fr2)
-  return mu if condim >= 3 else 0.0
+    condim, fri = mix_priority_condim_friction(
+      geom_priority[gi],
+      geom_condim[gi],
+      geom_friction[worldid % geom_friction.shape[0], gi],
+      flex_priority[f1],
+      flex_condim[f1],
+      flex_friction[f1],
+    )
+  return fri[0] if condim >= 3 else 0.0
 
 
 @wp.func
@@ -495,23 +472,6 @@ def _idx_cmp(idx_a: wp.vec4i, idx_b: wp.vec4i) -> int:
 
 
 @wp.func
-def _efc_row_cost(t: int, D: float, fl: float, jar: float) -> float:
-  """Evaluates primal constraint cost for a native EFC row."""
-  if t == int(ConstraintType.EQUALITY):
-    return 0.5 * D * jar * jar
-  if t == int(ConstraintType.FRICTION_DOF) or t == int(ConstraintType.FRICTION_TENDON):
-    R = 1.0 / wp.max(D, 1e-12)
-    if jar <= -R * fl:
-      return -0.5 * R * fl * fl - fl * jar
-    if jar >= R * fl:
-      return -0.5 * R * fl * fl + fl * jar
-    return 0.5 * D * jar * jar
-  if jar < 0.0:
-    return 0.5 * D * jar * jar
-  return 0.0
-
-
-@wp.func
 def _efc_jar_dense(
   # Model:
   nv: int,
@@ -550,26 +510,6 @@ def _efc_jar_sparse(
     val = efc_J_in[worldid, 0, adr + k]
     jar += val * qacc_eval[worldid, col]
   return jar
-
-
-@wp.func
-def _efc_elliptic_cost(
-  # In:
-  jar0: float,
-  D0: float,
-  mu: float,
-  TT: float,
-  quad_tan: float,
-) -> float:
-  N = jar0 * mu
-  T = wp.sqrt(TT) if TT > 0.0 else 0.0
-  if (N >= mu * T) or ((T <= 0.0) and (N >= 0.0)):
-    return 0.0
-  if (mu * N + T <= 0.0) or ((T <= 0.0) and (N < 0.0)):
-    return 0.5 * D0 * jar0 * jar0 + quad_tan
-  dm = math.safe_div(D0, mu * mu * (1.0 + mu * mu))
-  nmt = N - mu * T
-  return 0.5 * dm * nmt * nmt
 
 
 @wp.func
@@ -861,6 +801,32 @@ def _ipc_init_fric_meta_kernel(
     fric_nworld_out[0] = nworld_in
 
 
+@wp.kernel
+def _ipc_init_edge_elem_kernel(
+  # Model:
+  flex_dim: wp.array[int],
+  flex_edgeadr: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemedgeadr: wp.array[int],
+  flex_elemedge: wp.array[int],
+  flex_elemflexid: wp.array[int],
+  # Out:
+  edge_elem_out: wp.array[int],
+):
+  """Records the minimum-index incident 2D flex triangle owning each flex edge."""
+  elemid = wp.tid()
+  f = flex_elemflexid[elemid]
+  if flex_dim[f] != 2:
+    return
+  ee_adr = flex_elemedgeadr[f]
+  if ee_adr < 0 or flex_elemedge.shape[0] == 0:
+    return
+  ebase = flex_edgeadr[f]
+  ee_base = ee_adr + 3 * (elemid - flex_elemadr[f])
+  for k in range(3):
+    wp.atomic_min(edge_elem_out, ebase + flex_elemedge[ee_base + k], elemid)  # kernel_analyzer: ignore[atomic]
+
+
 def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
   """Populates IPC vertex, DOF, pinned-chain, and static geom topology arrays on GPU."""
   ws.nvertbody.zero_()
@@ -1003,6 +969,21 @@ def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
     inputs=[d.nworld],
     outputs=[ws.fric_worldid, ws.fric_nworld],
   )
+  ws.edge_elem.fill_(1 << 30)
+  if m.nflexelem > 0 and m.flex_elemedge.shape[0] > 0:
+    wp.launch(
+      _ipc_init_edge_elem_kernel,
+      dim=m.nflexelem,
+      inputs=[
+        m.flex_dim,
+        m.flex_edgeadr,
+        m.flex_elemadr,
+        m.flex_elemedgeadr,
+        m.flex_elemedge,
+        m.flex_elemflexid,
+      ],
+      outputs=[ws.edge_elem],
+    )
 
 
 # upper bound on slide joints in the carrier chain of a pinned flex vertex
@@ -1024,13 +1005,8 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
   ngeom = max(m.ngeom, 1)
   nfv = max(m.nflexvert, 1)
   nflex = max(m.nflex, 1)
-  # flex broadphase hash grids (when used): power-of-two bucket counts, two buckets per element
-  grid = ipc_flex_grid(m, nworld)
-  nedge = max(m.nflexedge, 1) if grid else 1
-  nelem = max(m.nflexelem, 1) if grid else 1
-  nvert = nfv if grid else 1
-  nbucket_edge = 1 << max(5, (2 * nedge - 1).bit_length()) if grid else 1
-  nbucket_tri = 1 << max(5, (2 * nelem - 1).bit_length()) if grid else 1
+  nbvh_dyn = max(m.nbvhdynamic, 1)
+  nedge = max(m.nflexedge, 1)
   nconmax = max(d.naconmax // nworld, 1)
   nccdmax = max(d.naccdmax // nworld, 1)
   max_pin_dofs = max(m.nflexvert * min(m.njnt, IPC_MAX_PIN_CHAIN), 1)
@@ -1188,25 +1164,9 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
     init_ncand=int_nworld(),
     dl=dl,
     fsweep=wp.empty((nworld, nflex), dtype=float, device=device),
-    bp_bound=wp.empty((nworld, 2, 7), dtype=float, device=device),
-    bp_edge_lo=wp.empty((nworld, nedge), dtype=wp.vec3, device=device),
-    bp_edge_hi=wp.empty((nworld, nedge), dtype=wp.vec3, device=device),
-    bp_edge_count=wp.zeros(nworld * nbucket_edge, dtype=int, device=device),
-    bp_edge_end=wp.empty(nworld * nbucket_edge, dtype=int, device=device),
-    bp_edge_item=wp.empty(nworld * nedge * BP_CELL_MAX, dtype=int, device=device),
-    bp_edge_key=wp.empty(nworld * nedge * BP_CELL_MAX, dtype=wp.vec3i, device=device),
-    bp_tri_lo=wp.empty((nworld, nelem), dtype=wp.vec3, device=device),
-    bp_tri_hi=wp.empty((nworld, nelem), dtype=wp.vec3, device=device),
-    bp_tri_count=wp.zeros(nworld * nbucket_tri, dtype=int, device=device),
-    bp_tri_end=wp.empty(nworld * nbucket_tri, dtype=int, device=device),
-    bp_tri_item=wp.empty(nworld * nelem * BP_CELL_MAX, dtype=int, device=device),
-    bp_tri_key=wp.empty(nworld * nelem * BP_CELL_MAX, dtype=wp.vec3i, device=device),
-    bp_vert_lo=wp.empty((nworld, nvert), dtype=wp.vec3, device=device),
-    bp_vert_hi=wp.empty((nworld, nvert), dtype=wp.vec3, device=device),
-    bp_vert_count=wp.zeros(nworld * nbucket_tri, dtype=int, device=device),
-    bp_vert_end=wp.empty(nworld * nbucket_tri, dtype=int, device=device),
-    bp_vert_item=wp.empty(nworld * nvert * BP_CELL_MAX, dtype=int, device=device),
-    bp_vert_key=wp.empty(nworld * nvert * BP_CELL_MAX, dtype=wp.vec3i, device=device),
+    bvh_lower=wp.empty((nworld, nbvh_dyn), dtype=wp.vec3, device=device),
+    bvh_upper=wp.empty((nworld, nbvh_dyn), dtype=wp.vec3, device=device),
+    edge_elem=wp.empty(nedge, dtype=int, device=device),
     solver_ctx=solver.create_solver_context(m, d, inplace_cholesky=True),
   )
   ipc_init_topology(m, d, ws)
@@ -2901,7 +2861,14 @@ def _ipc_eval_merit_native_efc_kernel(is_sparse: bool):
           if r == efcid0:
             dim = contact_dim_in[conid]
             friction = contact_friction_in[conid]
-            mu = friction[0] * opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+            D0 = efc_D_in[worldid, efcid0]
+            efcid1 = contact_efc_address_in[conid, 1]
+            mu_scale = (
+              solver.elliptic_mu_scale(D0, efc_D_in[worldid, efcid1])
+              if efcid1 >= 0
+              else opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+            )
+            mu = friction[0] * mu_scale
             jar0 = (
               _efc_jar_sparse(
                 efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, efc_aref_in, worldid, efcid0, qacc_eval
@@ -2909,7 +2876,6 @@ def _ipc_eval_merit_native_efc_kernel(is_sparse: bool):
               if wp.static(is_sparse)
               else _efc_jar_dense(nv, efc_J_in, efc_aref_in, worldid, efcid0, qacc_eval)
             )
-            D0 = efc_D_in[worldid, efcid0]
             TT = float(0.0)
             quad_tan = float(0.0)
             for j in range(1, dim):
@@ -2925,14 +2891,14 @@ def _ipc_eval_merit_native_efc_kernel(is_sparse: bool):
                 uj = jarj * friction[j - 1]
                 TT += uj * uj
                 quad_tan += 0.5 * efc_D_in[worldid, efcidj] * jarj * jarj
-            c = _efc_elliptic_cost(jar0, D0, mu, TT, quad_tan)
+            c = solver.elliptic_cone_cost(jar0, D0, mu, TT, quad_tan)
       else:
         jar = (
           _efc_jar_sparse(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, efc_aref_in, worldid, r, qacc_eval)
           if wp.static(is_sparse)
           else _efc_jar_dense(nv, efc_J_in, efc_aref_in, worldid, r, qacc_eval)
         )
-        c = _efc_row_cost(t, efc_D_in[worldid, r], efc_frictionloss_in[worldid, r], jar)
+        c = solver.efc_row_cost(t, efc_D_in[worldid, r], efc_frictionloss_in[worldid, r], jar)
       local_val += h2 * c
 
     val_tile = wp.tile(local_val, preserve_type=True)
@@ -3170,31 +3136,6 @@ def _ipc_eval_pairs_kernel(
     aset_ld0_out[worldid, s] = dd
     return
 
-  iv0 = liv[0]
-  xt0 = xtil[worldid, iv0]
-  dx0 = x[worldid, iv0] - xf0
-
-  xt1 = wp.vec3(0.0, 0.0, 0.0)
-  dx1 = wp.vec3(0.0, 0.0, 0.0)
-  if lniv >= 2:
-    iv1 = liv[1]
-    xt1 = xtil[worldid, iv1]
-    dx1 = x[worldid, iv1] - xf1
-
-  xt2 = wp.vec3(0.0, 0.0, 0.0)
-  dx2 = wp.vec3(0.0, 0.0, 0.0)
-  if lniv >= 3:
-    iv2 = liv[2]
-    xt2 = xtil[worldid, iv2]
-    dx2 = x[worldid, iv2] - xf2
-
-  xt3 = wp.vec3(0.0, 0.0, 0.0)
-  dx3 = wp.vec3(0.0, 0.0, 0.0)
-  if lniv >= 4:
-    iv3 = liv[3]
-    xt3 = xtil[worldid, iv3]
-    dx3 = x[worldid, iv3] - xf3
-
   aset_ld0_out[worldid, s] = dd
   pair_ln_out[worldid, s] = n
   pair_lcw_out[worldid, s] = lcw
@@ -3202,19 +3143,8 @@ def _ipc_eval_pairs_kernel(
   pair_lniv_out[worldid, s] = lniv
 
   lam_over_mu = aset_lam[worldid, s] / wp.max(mu, 1e-12)
-  acc_til = lcw[0] * (xt0 - xf0)
-  acc_x = lcw[0] * dx0
-  if lniv >= 2:
-    acc_til += lcw[1] * (xt1 - xf1)
-    acc_x += lcw[1] * dx1
-  if lniv >= 3:
-    acc_til += lcw[2] * (xt2 - xf2)
-    acc_x += lcw[2] * dx2
-  if lniv >= 4:
-    acc_til += lcw[3] * (xt3 - xf3)
-    acc_x += lcw[3] * dx3
-  r_til = (dd - delta) + wp.dot(n, acc_til) - lam_over_mu
-  r_x = (dd - delta) + wp.dot(n, acc_x) - lam_over_mu
+  r_til = _pair_linear_gap(dd, delta, n, liv, lcw, lniv, xtil, xfree, worldid) - lam_over_mu
+  r_x = _pair_linear_gap(dd, delta, n, liv, lcw, lniv, x, xfree, worldid) - lam_over_mu
   pair_in_ws_out[worldid, s] = 1 if (r_til < 0.0 or r_x < 0.0) else 0
 
 
@@ -3471,241 +3401,145 @@ def _ipc_zero_dense_efc_rows_kernel(
   efc_J_out[worldid, r, c] = 0.0
 
 
-@wp.kernel
-def _ipc_publish_dense_pairs_kernel(
-  # Data in:
-  qvel_in: wp.array2d[float],
-  xquat_in: wp.array2d[wp.quat],
-  # In:
-  naset: wp.array[int],
-  ws_done: wp.array[int],
-  aset_standoff: wp.array2d[float],
-  aset_mu: wp.array2d[float],
-  aset_ld0: wp.array2d[float],
-  aset_lam: wp.array2d[float],
-  aset_cnt: wp.array2d[int],
-  pair_ln: wp.array2d[wp.vec3],
-  pair_lcw: wp.array2d[wp.vec4],
-  pair_liv: wp.array2d[wp.vec4i],
-  pair_lniv: wp.array2d[int],
-  xold: wp.array2d[wp.vec3],
-  xfree: wp.array2d[wp.vec3],
-  pvel: wp.array2d[wp.vec3],
-  dofadr: wp.array[int],
-  pbody: wp.array[int],
-  timestep: wp.array[float],
-  pin_has_chain: wp.array[bool],
-  pin_num_chain: wp.array[int],
-  pin_chain_adr: wp.array[int],
-  pin_chain_dof: wp.array[int],
-  pin_dof_axis: wp.array2d[wp.vec3],
-  # Data out:
-  efc_type_out: wp.array2d[int],
-  efc_id_out: wp.array2d[int],
-  efc_J_out: wp.array3d[float],
-  efc_D_out: wp.array2d[float],
-  efc_aref_out: wp.array2d[float],
-  efc_frictionloss_out: wp.array2d[float],
-  efc_force_out: wp.array2d[float],
-  efc_state_out: wp.array2d[int],
-  # Out:
-  pair_in_ws_out: wp.array2d[int],
-):
-  worldid, s = wp.tid()
-  if ws_done[worldid] != 0 or s >= wp.min(naset[worldid], pair_in_ws_out.shape[1]):
-    return
-  pws = pair_in_ws_out[worldid, s]
-  if pws >= 0:
-    return
-  r = -pws - 1
-  pair_in_ws_out[worldid, s] = 2
+@cache_kernel
+def _ipc_publish_pairs_kernel(is_sparse: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Data in:
+    qvel_in: wp.array2d[float],
+    xquat_in: wp.array2d[wp.quat],
+    efc_J_rowadr_in: wp.array2d[int],
+    # In:
+    naset: wp.array[int],
+    ws_done: wp.array[int],
+    aset_standoff: wp.array2d[float],
+    aset_mu: wp.array2d[float],
+    aset_ld0: wp.array2d[float],
+    aset_lam: wp.array2d[float],
+    aset_cnt: wp.array2d[int],
+    pair_ln: wp.array2d[wp.vec3],
+    pair_lcw: wp.array2d[wp.vec4],
+    pair_liv: wp.array2d[wp.vec4i],
+    pair_lniv: wp.array2d[int],
+    xold: wp.array2d[wp.vec3],
+    xfree: wp.array2d[wp.vec3],
+    pvel: wp.array2d[wp.vec3],
+    dofadr: wp.array[int],
+    pbody: wp.array[int],
+    timestep: wp.array[float],
+    pin_has_chain: wp.array[bool],
+    pin_num_chain: wp.array[int],
+    pin_chain_adr: wp.array[int],
+    pin_chain_dof: wp.array[int],
+    pin_dof_axis: wp.array2d[wp.vec3],
+    # Data out:
+    efc_type_out: wp.array2d[int],
+    efc_id_out: wp.array2d[int],
+    efc_J_rownnz_out: wp.array2d[int],
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+    efc_D_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
+    efc_frictionloss_out: wp.array2d[float],
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    # Out:
+    pair_in_ws_out: wp.array2d[int],
+  ):
+    worldid, s = wp.tid()
+    if ws_done[worldid] != 0 or s >= wp.min(naset[worldid], pair_in_ws_out.shape[1]):
+      return
+    pws = pair_in_ws_out[worldid, s]
+    if pws >= 0:
+      return
+    r = -pws - 1
+    pair_in_ws_out[worldid, s] = 2
 
-  h, h2, refc = _init_published_efc_row(
-    worldid,
-    s,
-    r,
-    timestep,
-    aset_mu,
-    aset_ld0,
-    aset_standoff,
-    aset_lam,
-    aset_cnt,
-    efc_type_out,
-    efc_id_out,
-    efc_D_out,
-    efc_frictionloss_out,
-    efc_force_out,
-    efc_state_out,
-  )
+    h, h2, refc = _init_published_efc_row(
+      worldid,
+      s,
+      r,
+      timestep,
+      aset_mu,
+      aset_ld0,
+      aset_standoff,
+      aset_lam,
+      aset_cnt,
+      efc_type_out,
+      efc_id_out,
+      efc_D_out,
+      efc_frictionloss_out,
+      efc_force_out,
+      efc_state_out,
+    )
 
-  lniv = pair_lniv[worldid, s]
-  ln = pair_ln[worldid, s]
-  liv = pair_liv[worldid, s]
-  lcw = pair_lcw[worldid, s]
+    lniv = pair_lniv[worldid, s]
+    ln = pair_ln[worldid, s]
+    liv = pair_liv[worldid, s]
+    lcw = pair_lcw[worldid, s]
+    rowadr = efc_J_rowadr_in[worldid, r] if wp.static(is_sparse) else 0
+    cur = int(0)
 
-  for k in range(lniv):
-    vk = liv[k]
-    cwk = lcw[k]
-    cwk_h2 = cwk * h2
-    xo_minus_xf = xold[worldid, vk] - xfree[worldid, vk]
-    da = dofadr[vk]
-    if da >= 0:
-      R = math.quat_to_mat(xquat_in[worldid, pbody[vk]])
-      qv = wp.vec3(qvel_in[worldid, da], qvel_in[worldid, da + 1], qvel_in[worldid, da + 2])
-      refc -= cwk * wp.dot(ln, xo_minus_xf + (R * qv) * h)
-      rtn = wp.transpose(R) * ln
-      efc_J_out[worldid, r, da] += cwk_h2 * rtn[0]
-      efc_J_out[worldid, r, da + 1] += cwk_h2 * rtn[1]
-      efc_J_out[worldid, r, da + 2] += cwk_h2 * rtn[2]
-    elif pin_has_chain[vk]:
-      refc -= cwk * wp.dot(ln, xo_minus_xf + pvel[worldid, vk] * h)
-      nchain = pin_num_chain[vk]
-      adr = pin_chain_adr[vk]
-      for j in range(nchain):
-        jdof = pin_chain_dof[adr + j]
-        ax = pin_dof_axis[worldid, jdof]
-        efc_J_out[worldid, r, jdof] += cwk_h2 * wp.dot(ln, ax)
+    for k in range(lniv):
+      vk = liv[k]
+      cwk = lcw[k]
+      cwk_h2 = cwk * h2
+      xo_minus_xf = xold[worldid, vk] - xfree[worldid, vk]
+      da = dofadr[vk]
+      if da >= 0:
+        R = math.quat_to_mat(xquat_in[worldid, pbody[vk]])
+        qv = wp.vec3(qvel_in[worldid, da], qvel_in[worldid, da + 1], qvel_in[worldid, da + 2])
+        refc -= cwk * wp.dot(ln, xo_minus_xf + (R * qv) * h)
+        rtn = wp.transpose(R) * ln
+        if wp.static(is_sparse):
+          for a in range(3):
+            efc_J_colind_out[worldid, 0, rowadr + cur] = da + a
+            efc_J_out[worldid, 0, rowadr + cur] = cwk_h2 * rtn[a]
+            cur += 1
+        else:
+          for a in range(3):
+            efc_J_out[worldid, r, da + a] += cwk_h2 * rtn[a]
+      elif pin_has_chain[vk]:
+        refc -= cwk * wp.dot(ln, xo_minus_xf + pvel[worldid, vk] * h)
+        nchain = pin_num_chain[vk]
+        adr = pin_chain_adr[vk]
+        for j in range(nchain):
+          jdof = pin_chain_dof[adr + j]
+          val = cwk_h2 * wp.dot(ln, pin_dof_axis[worldid, jdof])
+          if wp.static(is_sparse):
+            efc_J_colind_out[worldid, 0, rowadr + cur] = jdof
+            efc_J_out[worldid, 0, rowadr + cur] = val
+            cur += 1
+          else:
+            efc_J_out[worldid, r, jdof] += val
 
-  efc_aref_out[worldid, r] = refc
+    efc_aref_out[worldid, r] = refc
 
+    if wp.static(is_sparse):
+      # Insertion sort by column index and merge duplicate column entries
+      for i in range(1, cur):
+        ci = efc_J_colind_out[worldid, 0, rowadr + i]
+        ji = efc_J_out[worldid, 0, rowadr + i]
+        j = i - 1
+        while j >= 0 and efc_J_colind_out[worldid, 0, rowadr + j] > ci:
+          efc_J_colind_out[worldid, 0, rowadr + j + 1] = efc_J_colind_out[worldid, 0, rowadr + j]
+          efc_J_out[worldid, 0, rowadr + j + 1] = efc_J_out[worldid, 0, rowadr + j]
+          j -= 1
+        efc_J_colind_out[worldid, 0, rowadr + j + 1] = ci
+        efc_J_out[worldid, 0, rowadr + j + 1] = ji
 
-@wp.kernel
-def _ipc_publish_sparse_pairs_kernel(
-  # Data in:
-  qvel_in: wp.array2d[float],
-  xquat_in: wp.array2d[wp.quat],
-  efc_J_rowadr_in: wp.array2d[int],
-  # In:
-  naset: wp.array[int],
-  ws_done: wp.array[int],
-  aset_standoff: wp.array2d[float],
-  aset_mu: wp.array2d[float],
-  aset_ld0: wp.array2d[float],
-  aset_lam: wp.array2d[float],
-  aset_cnt: wp.array2d[int],
-  pair_ln: wp.array2d[wp.vec3],
-  pair_lcw: wp.array2d[wp.vec4],
-  pair_liv: wp.array2d[wp.vec4i],
-  pair_lniv: wp.array2d[int],
-  xold: wp.array2d[wp.vec3],
-  xfree: wp.array2d[wp.vec3],
-  pvel: wp.array2d[wp.vec3],
-  dofadr: wp.array[int],
-  pbody: wp.array[int],
-  timestep: wp.array[float],
-  pin_has_chain: wp.array[bool],
-  pin_num_chain: wp.array[int],
-  pin_chain_adr: wp.array[int],
-  pin_chain_dof: wp.array[int],
-  pin_dof_axis: wp.array2d[wp.vec3],
-  # Data out:
-  efc_type_out: wp.array2d[int],
-  efc_id_out: wp.array2d[int],
-  efc_J_rownnz_out: wp.array2d[int],
-  efc_J_colind_out: wp.array3d[int],
-  efc_J_out: wp.array3d[float],
-  efc_D_out: wp.array2d[float],
-  efc_aref_out: wp.array2d[float],
-  efc_frictionloss_out: wp.array2d[float],
-  efc_force_out: wp.array2d[float],
-  efc_state_out: wp.array2d[int],
-  # Out:
-  pair_in_ws_out: wp.array2d[int],
-):
-  worldid, s = wp.tid()
-  if ws_done[worldid] != 0 or s >= wp.min(naset[worldid], pair_in_ws_out.shape[1]):
-    return
-  pws = pair_in_ws_out[worldid, s]
-  if pws >= 0:
-    return
-  r = -pws - 1
-  pair_in_ws_out[worldid, s] = 2
+      w = int(0)
+      for i in range(cur):
+        if w > 0 and efc_J_colind_out[worldid, 0, rowadr + w - 1] == efc_J_colind_out[worldid, 0, rowadr + i]:
+          efc_J_out[worldid, 0, rowadr + w - 1] += efc_J_out[worldid, 0, rowadr + i]
+        else:
+          if w != i:
+            efc_J_colind_out[worldid, 0, rowadr + w] = efc_J_colind_out[worldid, 0, rowadr + i]
+            efc_J_out[worldid, 0, rowadr + w] = efc_J_out[worldid, 0, rowadr + i]
+          w += 1
+      efc_J_rownnz_out[worldid, r] = w
 
-  liv = pair_liv[worldid, s]
-  lniv = pair_lniv[worldid, s]
-  rowadr = efc_J_rowadr_in[worldid, r]
-
-  h, h2, refc = _init_published_efc_row(
-    worldid,
-    s,
-    r,
-    timestep,
-    aset_mu,
-    aset_ld0,
-    aset_standoff,
-    aset_lam,
-    aset_cnt,
-    efc_type_out,
-    efc_id_out,
-    efc_D_out,
-    efc_frictionloss_out,
-    efc_force_out,
-    efc_state_out,
-  )
-
-  ln = pair_ln[worldid, s]
-  lcw = pair_lcw[worldid, s]
-
-  cur = int(0)
-  for k in range(lniv):
-    vk = liv[k]
-    cwk = lcw[k]
-    cwk_h2 = cwk * h2
-    xo_minus_xf = xold[worldid, vk] - xfree[worldid, vk]
-    da = dofadr[vk]
-    if da >= 0:
-      R = math.quat_to_mat(xquat_in[worldid, pbody[vk]])
-      qv = wp.vec3(qvel_in[worldid, da], qvel_in[worldid, da + 1], qvel_in[worldid, da + 2])
-      refc -= cwk * wp.dot(ln, xo_minus_xf + (R * qv) * h)
-      rtn = wp.transpose(R) * ln
-      efc_J_colind_out[worldid, 0, rowadr + cur] = da
-      efc_J_out[worldid, 0, rowadr + cur] = cwk_h2 * rtn[0]
-      cur += 1
-
-      efc_J_colind_out[worldid, 0, rowadr + cur] = da + 1
-      efc_J_out[worldid, 0, rowadr + cur] = cwk_h2 * rtn[1]
-      cur += 1
-
-      efc_J_colind_out[worldid, 0, rowadr + cur] = da + 2
-      efc_J_out[worldid, 0, rowadr + cur] = cwk_h2 * rtn[2]
-      cur += 1
-    elif pin_has_chain[vk]:
-      refc -= cwk * wp.dot(ln, xo_minus_xf + pvel[worldid, vk] * h)
-      nchain = pin_num_chain[vk]
-      adr = pin_chain_adr[vk]
-      for j in range(nchain):
-        jdof = pin_chain_dof[adr + j]
-        ax = pin_dof_axis[worldid, jdof]
-        efc_J_colind_out[worldid, 0, rowadr + cur] = jdof
-        efc_J_out[worldid, 0, rowadr + cur] = cwk_h2 * wp.dot(ln, ax)
-        cur += 1
-
-  efc_aref_out[worldid, r] = refc
-
-  # Insertion sort by column index
-  for i in range(1, cur):
-    ci = efc_J_colind_out[worldid, 0, rowadr + i]
-    ji = efc_J_out[worldid, 0, rowadr + i]
-    j = i - 1
-    while j >= 0 and efc_J_colind_out[worldid, 0, rowadr + j] > ci:
-      efc_J_colind_out[worldid, 0, rowadr + j + 1] = efc_J_colind_out[worldid, 0, rowadr + j]
-      efc_J_out[worldid, 0, rowadr + j + 1] = efc_J_out[worldid, 0, rowadr + j]
-      j -= 1
-    efc_J_colind_out[worldid, 0, rowadr + j + 1] = ci
-    efc_J_out[worldid, 0, rowadr + j + 1] = ji
-
-  # Merge duplicate column entries
-  w = int(0)
-  for i in range(cur):
-    if w > 0 and efc_J_colind_out[worldid, 0, rowadr + w - 1] == efc_J_colind_out[worldid, 0, rowadr + i]:
-      efc_J_out[worldid, 0, rowadr + w - 1] += efc_J_out[worldid, 0, rowadr + i]
-    else:
-      if w != i:
-        efc_J_colind_out[worldid, 0, rowadr + w] = efc_J_colind_out[worldid, 0, rowadr + i]
-        efc_J_out[worldid, 0, rowadr + w] = efc_J_out[worldid, 0, rowadr + i]
-      w += 1
-
-  efc_J_rownnz_out[worldid, r] = w
+  return kernel
 
 
 def _efc_publish(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
@@ -3737,52 +3571,7 @@ def _efc_publish(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
       ws.pair_in_ws,
     ],
   )
-  if m.is_sparse:
-    wp.launch(
-      _ipc_publish_sparse_pairs_kernel,
-      dim=(nworld, max_aset),
-      inputs=[
-        d.qvel,
-        d.xquat,
-        d.efc.J_rowadr,
-        ws.naset,
-        ws.ws_done,
-        ws.aset_standoff,
-        ws.aset_mu,
-        ws.aset_ld0,
-        ws.aset_lam,
-        ws.aset_cnt,
-        ws.pair_ln,
-        ws.pair_lcw,
-        ws.pair_liv,
-        ws.pair_lniv,
-        ws.xold,
-        ws.xfree,
-        ws.pvel,
-        ws.dofadr,
-        ws.pbody,
-        m.opt.timestep,
-        ws.pin_has_chain,
-        ws.pin_num_chain,
-        ws.pin_chain_adr,
-        ws.pin_chain_dof,
-        ws.pin_dof_axis,
-      ],
-      outputs=[
-        d.efc.type,
-        d.efc.id,
-        d.efc.J_rownnz,
-        d.efc.J_colind,
-        d.efc.J,
-        d.efc.D,
-        d.efc.aref,
-        d.efc.frictionloss,
-        d.efc.force,
-        d.efc.state,
-        ws.pair_in_ws,
-      ],
-    )
-  else:
+  if not m.is_sparse:
     wp.launch(
       _ipc_zero_dense_efc_rows_kernel,
       dim=(nworld, max_aset, d.efc.J.shape[2]),
@@ -3793,47 +3582,50 @@ def _efc_publish(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
       ],
       outputs=[d.efc.J],
     )
-    wp.launch(
-      _ipc_publish_dense_pairs_kernel,
-      dim=(nworld, max_aset),
-      inputs=[
-        d.qvel,
-        d.xquat,
-        ws.naset,
-        ws.ws_done,
-        ws.aset_standoff,
-        ws.aset_mu,
-        ws.aset_ld0,
-        ws.aset_lam,
-        ws.aset_cnt,
-        ws.pair_ln,
-        ws.pair_lcw,
-        ws.pair_liv,
-        ws.pair_lniv,
-        ws.xold,
-        ws.xfree,
-        ws.pvel,
-        ws.dofadr,
-        ws.pbody,
-        m.opt.timestep,
-        ws.pin_has_chain,
-        ws.pin_num_chain,
-        ws.pin_chain_adr,
-        ws.pin_chain_dof,
-        ws.pin_dof_axis,
-      ],
-      outputs=[
-        d.efc.type,
-        d.efc.id,
-        d.efc.J,
-        d.efc.D,
-        d.efc.aref,
-        d.efc.frictionloss,
-        d.efc.force,
-        d.efc.state,
-        ws.pair_in_ws,
-      ],
-    )
+  wp.launch(
+    _ipc_publish_pairs_kernel(m.is_sparse),
+    dim=(nworld, max_aset),
+    inputs=[
+      d.qvel,
+      d.xquat,
+      d.efc.J_rowadr,
+      ws.naset,
+      ws.ws_done,
+      ws.aset_standoff,
+      ws.aset_mu,
+      ws.aset_ld0,
+      ws.aset_lam,
+      ws.aset_cnt,
+      ws.pair_ln,
+      ws.pair_lcw,
+      ws.pair_liv,
+      ws.pair_lniv,
+      ws.xold,
+      ws.xfree,
+      ws.pvel,
+      ws.dofadr,
+      ws.pbody,
+      m.opt.timestep,
+      ws.pin_has_chain,
+      ws.pin_num_chain,
+      ws.pin_chain_adr,
+      ws.pin_chain_dof,
+      ws.pin_dof_axis,
+    ],
+    outputs=[
+      d.efc.type,
+      d.efc.id,
+      d.efc.J_rownnz,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      d.efc.force,
+      d.efc.state,
+      ws.pair_in_ws,
+    ],
+  )
 
 
 @wp.kernel

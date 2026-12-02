@@ -767,9 +767,37 @@ def _compute_efc_eval_pt_pyramidal(
 
 
 @wp.func
-def _elliptic_mu_scale(D0: float, D1: float) -> float:
+def elliptic_mu_scale(D0: float, D1: float) -> float:
   """Regularized cone scale sqrt(R1/R0) from the normal and first friction rows."""
   return wp.sqrt(math.safe_div(D0, D1))
+
+
+@wp.func
+def efc_row_cost(efc_type: int, D: float, fl: float, jar: float) -> float:
+  """Primal cost contribution of a non-elliptic EFC row."""
+  if efc_type == int(types.ConstraintType.EQUALITY):
+    return 0.5 * D * jar * jar
+  if efc_type == int(types.ConstraintType.FRICTION_DOF) or efc_type == int(types.ConstraintType.FRICTION_TENDON):
+    if jar <= -math.safe_div(fl, D):
+      return fl * (-0.5 * math.safe_div(fl, D) - jar)
+    if jar >= math.safe_div(fl, D):
+      return fl * (-0.5 * math.safe_div(fl, D) + jar)
+    return 0.5 * D * jar * jar
+  return 0.5 * D * jar * jar if jar < 0.0 else 0.0
+
+
+@wp.func
+def elliptic_cone_cost(jar0: float, D0: float, mu: float, TT: float, quad_tan: float) -> float:
+  """Primal cost contribution of an elliptic friction cone contact."""
+  N = jar0 * mu
+  T = wp.sqrt(TT) if TT > 0.0 else 0.0
+  if N >= mu * T or (T <= 0.0 and N >= 0.0):
+    return 0.0
+  if mu * N + T <= 0.0 or (T <= 0.0 and N < 0.0):
+    return 0.5 * D0 * jar0 * jar0 + quad_tan
+  Dm = math.safe_div(D0, mu * mu * (1.0 + mu * mu))
+  NmT = N - mu * T
+  return 0.5 * Dm * NmT * NmT
 
 
 @wp.func
@@ -1267,7 +1295,7 @@ def _linesearch_iterative_kernel_func(
               friction = contact_friction_in[conid]
               mu_scale = impratio_invsqrt
               if wp.static(IS_DISCRETE):
-                mu_scale = _elliptic_mu_scale(efc_D, efc_D_in[worldid, contact_efc_address_in[conid, 1]])
+                mu_scale = elliptic_mu_scale(efc_D, efc_D_in[worldid, contact_efc_address_in[conid, 1]])
               mu = friction[0] * mu_scale
 
               u0 = Jaref * mu
@@ -1379,7 +1407,7 @@ def _linesearch_iterative_kernel_func(
           quad2 = ctx_quad_in[worldid, efc_addr2]
           if wp.static(IS_DISCRETE):
             if efcid == efc_addr0:
-              mu_scale = _elliptic_mu_scale(efc_D_in[worldid, efc_addr0], efc_D_in[worldid, efc_addr1])
+              mu_scale = elliptic_mu_scale(efc_D_in[worldid, efc_addr0], efc_D_in[worldid, efc_addr1])
 
         if wp.static(NEWTON):
           local_lo_in += _compute_efc_eval_pt(
@@ -1518,7 +1546,7 @@ def _linesearch_iterative_kernel_func(
               quad2 = ctx_quad_in[worldid, efc_addr2]
               if wp.static(IS_DISCRETE):
                 if efcid == efc_addr0:
-                  mu_scale = _elliptic_mu_scale(efc_D_in[worldid, efc_addr0], efc_D_in[worldid, efc_addr1])
+                  mu_scale = elliptic_mu_scale(efc_D_in[worldid, efc_addr0], efc_D_in[worldid, efc_addr1])
 
             local_lo_in += _compute_efc_eval_pt(
               efcid,
@@ -1601,7 +1629,7 @@ def _linesearch_iterative_kernel_func(
               quad2 = ctx_quad_in[worldid, efc_addr2]
               if wp.static(IS_DISCRETE):
                 if efcid == efc_addr0:
-                  mu_scale = _elliptic_mu_scale(efc_D_in[worldid, efc_addr0], efc_D_in[worldid, efc_addr1])
+                  mu_scale = elliptic_mu_scale(efc_D_in[worldid, efc_addr0], efc_D_in[worldid, efc_addr1])
 
             r_lo, r_hi, r_mid = _compute_efc_eval_pt_3alphas(
               efcid,
@@ -2447,7 +2475,7 @@ def _update_constraint_efc_func(track_changes: bool, cone_rows: bool = False, is
         D0 = efc_D_in[worldid, efcid0]
         mu_scale = float(0.0)
         if wp.static(IS_DISCRETE):
-          mu_scale = _elliptic_mu_scale(D0, efc_D_in[worldid, contact_efc_address_in[conid, 1]])
+          mu_scale = elliptic_mu_scale(D0, efc_D_in[worldid, contact_efc_address_in[conid, 1]])
         else:
           mu_scale = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
         mu = friction[0] * mu_scale
@@ -5568,7 +5596,7 @@ def _JTDACJ_sparse(
       D0 = efc_D_in[worldid, efcid0]
       mu_scale = float(0.0)
       if wp.static(IS_DISCRETE):
-        mu_scale = _elliptic_mu_scale(D0, efc_D_in[worldid, efcid0 + 1])
+        mu_scale = elliptic_mu_scale(D0, efc_D_in[worldid, efcid0 + 1])
       else:
         mu_scale = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
       mu = fri[0] * mu_scale
@@ -7195,29 +7223,21 @@ def _elliptic_row_cost(
   friction: types.vec5,
   mu: float,
   dim: int,
-  Dm: float,
+  D0: float,
   conid: int,
   worldid: int,
   jar: float,
   jar_in: wp.array2d[float],
 ) -> float:
-  N = jar * mu
   T2 = float(0.0)
+  quad_tan = float(0.0)
   for j in range(1, dim):
-    uj = jar_in[worldid, contact_efc_address_in[conid, j]] * friction[j - 1]
+    rowj = contact_efc_address_in[conid, j]
+    jarj = jar_in[worldid, rowj]
+    uj = jarj * friction[j - 1]
     T2 += uj * uj
-  T = wp.sqrt(T2)
-  if N >= mu * T or (T <= 0.0 and N >= 0.0):
-    return 0.0
-  if mu * N + T <= 0.0 or (T <= 0.0 and N < 0.0):
-    cost = float(0.0)
-    for j in range(dim):
-      rowj = contact_efc_address_in[conid, j]
-      jarj = jar_in[worldid, rowj]
-      cost += 0.5 * efc_D_in[worldid, rowj] * jarj * jarj
-    return cost
-  NmT = N - mu * T
-  return 0.5 * Dm * NmT * NmT
+    quad_tan += 0.5 * efc_D_in[worldid, rowj] * jarj * jarj
+  return elliptic_cone_cost(jar, D0, mu, T2, quad_tan)
 
 
 @wp.func
@@ -7262,15 +7282,14 @@ def _constraint_row_cost_diff(
   friction = contact_friction_in[conid]
   efcid1 = contact_efc_address_in[conid, 1]
   if efcid1 >= 0:
-    mu_scale = _elliptic_mu_scale(D, efc_D_in[worldid, efcid1])
+    mu_scale = elliptic_mu_scale(D, efc_D_in[worldid, efcid1])
   else:
     mu_scale = impratio_invsqrt
   mu = friction[0] * mu_scale
   dim = contact_dim_in[conid]
-  Dm = math.safe_div(D, mu * mu * (1.0 + mu * mu))
   return _elliptic_row_cost(
-    contact_efc_address_in, efc_D_in, friction, mu, dim, Dm, conid, worldid, jar_w, jar_warmstart_in
-  ) - _elliptic_row_cost(contact_efc_address_in, efc_D_in, friction, mu, dim, Dm, conid, worldid, jar_s, jar_smooth_in)
+    contact_efc_address_in, efc_D_in, friction, mu, dim, D, conid, worldid, jar_w, jar_warmstart_in
+  ) - _elliptic_row_cost(contact_efc_address_in, efc_D_in, friction, mu, dim, D, conid, worldid, jar_s, jar_smooth_in)
 
 
 @cache_kernel

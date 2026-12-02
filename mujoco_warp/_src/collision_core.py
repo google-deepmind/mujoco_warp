@@ -34,6 +34,31 @@ from mujoco_warp._src.types import vec5
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
+@wp.kernel
+def flex_bvh_refit(
+  # Model:
+  nbvhstatic: int,
+  bvh_child: wp.array[wp.vec2i],
+  flex_bvhadr: wp.array[int],
+  flex_bvhflexid: wp.array[int],
+  # In:
+  level: wp.array[int],
+  # Out:
+  bvh_lower_out: wp.array2d[wp.vec3],
+  bvh_upper_out: wp.array2d[wp.vec3],
+):
+  worldid, levelid = wp.tid()
+
+  bvhid = level[levelid]
+  nodeid = bvhid - nbvhstatic
+  child = bvh_child[bvhid]
+  adr = flex_bvhadr[flex_bvhflexid[nodeid]] - nbvhstatic
+  child1 = adr + child[0]
+  child2 = adr + child[1]
+  bvh_lower_out[worldid, nodeid] = wp.min(bvh_lower_out[worldid, child1], bvh_lower_out[worldid, child2])
+  bvh_upper_out[worldid, nodeid] = wp.max(bvh_upper_out[worldid, child1], bvh_upper_out[worldid, child2])
+
+
 def speculative_enabled(m: Model) -> bool:
   """Return True when speculative contacts are enabled on the model."""
   return bool(m.opt.enableflags & EnableBit.SPECULATIVE) and not bool(m.opt.disableflags & DisableBit.NATIVECCD)
@@ -487,6 +512,64 @@ def contact_margin_gap(
 
 
 @wp.func
+def mix_priority_condim_friction(
+  # In:
+  p1: int,
+  c1: int,
+  f1: wp.vec3,
+  p2: int,
+  c2: int,
+  f2: wp.vec3,
+) -> tuple[int, wp.vec3]:
+  """Mixes contact condim and 3D friction by priority (mj_contactParam)."""
+  if p1 > p2:
+    return c1, f1
+  if p1 < p2:
+    return c2, f2
+  return wp.max(c1, c2), wp.max(f1, f2)
+
+
+@wp.func
+def mix_contact_params(
+  # In:
+  p1: int,
+  c1: int,
+  sref1: wp.vec2,
+  simp1: vec5,
+  f1: wp.vec3,
+  p2: int,
+  c2: int,
+  sref2: wp.vec2,
+  simp2: vec5,
+  f2: wp.vec3,
+) -> tuple[int, wp.vec2, vec5, vec5]:
+  """Mixes condim, solref, solimp, and 5D friction by priority (mj_contactParam)."""
+  condim, fri = mix_priority_condim_friction(p1, c1, f1, p2, c2, f2)
+  if p1 > p2:
+    solref = sref1
+    solimp = simp1
+  elif p1 < p2:
+    solref = sref2
+    solimp = simp2
+  else:
+    mix = 0.5
+    if sref1[0] > 0.0 and sref2[0] > 0.0:
+      solref = mix * sref1 + (1.0 - mix) * sref2
+    else:
+      solref = wp.min(sref1, sref2)
+    solimp = mix * simp1 + (1.0 - mix) * simp2
+
+  friction = vec5(
+    wp.max(MJ_MINMU, fri[0]),
+    wp.max(MJ_MINMU, fri[0]),
+    wp.max(MJ_MINMU, fri[1]),
+    wp.max(MJ_MINMU, fri[2]),
+    wp.max(MJ_MINMU, fri[2]),
+  )
+  return condim, solref, solimp, friction
+
+
+@wp.func
 def contact_material_params(
   # Model:
   geom_condim: wp.array[int],
@@ -511,7 +594,14 @@ def contact_material_params(
     solref = pair_solref[worldid % pair_solref.shape[0], pairid]
     solreffriction = pair_solreffriction[worldid % pair_solreffriction.shape[0], pairid]
     solimp = pair_solimp[worldid % pair_solimp.shape[0], pairid]
-    friction = pair_friction[worldid % pair_friction.shape[0], pairid]
+    raw_friction = pair_friction[worldid % pair_friction.shape[0], pairid]
+    friction = vec5(
+      wp.max(MJ_MINMU, raw_friction[0]),
+      wp.max(MJ_MINMU, raw_friction[1]),
+      wp.max(MJ_MINMU, raw_friction[2]),
+      wp.max(MJ_MINMU, raw_friction[3]),
+      wp.max(MJ_MINMU, raw_friction[4]),
+    )
     adhesion = pair_adhesion[worldid % pair_adhesion.shape[0], pairid]
   else:
     g1 = geoms[0]
@@ -523,49 +613,25 @@ def contact_material_params(
 
     p1 = geom_priority[g1]
     p2 = geom_priority[g2]
+    condim, solref, solimp, friction = mix_contact_params(
+      p1,
+      geom_condim[g1],
+      geom_solref[solref_id, g1],
+      geom_solimp[solimp_id, g1],
+      geom_friction[friction_id, g1],
+      p2,
+      geom_condim[g2],
+      geom_solref[solref_id, g2],
+      geom_solimp[solimp_id, g2],
+      geom_friction[friction_id, g2],
+    )
     if p1 > p2:
-      condim = geom_condim[g1]
-      solref = geom_solref[solref_id, g1]
-      solimp = geom_solimp[solimp_id, g1]
-      max_geom_friction = geom_friction[friction_id, g1]
       adhesion = geom_adhesion[adhesion_id, g1]
     elif p2 > p1:
-      condim = geom_condim[g2]
-      solref = geom_solref[solref_id, g2]
-      solimp = geom_solimp[solimp_id, g2]
-      max_geom_friction = geom_friction[friction_id, g2]
       adhesion = geom_adhesion[adhesion_id, g2]
     else:
-      mix = 0.5
-
-      sref1 = geom_solref[solref_id, g1]
-      sref2 = geom_solref[solref_id, g2]
-      if sref1[0] > 0.0 and sref2[0] > 0.0:
-        solref = mix * sref1 + (1.0 - mix) * sref2
-      else:
-        solref = wp.min(sref1, sref2)
-      solimp = mix * geom_solimp[solimp_id, g1] + (1.0 - mix) * geom_solimp[solimp_id, g2]
-
-      condim = wp.max(geom_condim[g1], geom_condim[g2])
-      max_geom_friction = wp.max(geom_friction[friction_id, g1], geom_friction[friction_id, g2])
       adhesion = geom_adhesion[adhesion_id, g1] + geom_adhesion[adhesion_id, g2]
-
-    friction = vec5(
-      max_geom_friction[0],
-      max_geom_friction[0],
-      max_geom_friction[1],
-      max_geom_friction[2],
-      max_geom_friction[2],
-    )
     solreffriction = wp.vec2(0.0, 0.0)
-
-  friction = vec5(
-    wp.max(MJ_MINMU, friction[0]),
-    wp.max(MJ_MINMU, friction[1]),
-    wp.max(MJ_MINMU, friction[2]),
-    wp.max(MJ_MINMU, friction[3]),
-    wp.max(MJ_MINMU, friction[4]),
-  )
 
   return condim, friction, solref, solreffriction, solimp, adhesion
 

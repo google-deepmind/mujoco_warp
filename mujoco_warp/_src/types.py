@@ -106,7 +106,6 @@ class BlockDim:
     discrete_free_gyro: discrete free-body gyroscopic solve block dimension (forward)
     ipc_merit: IPC merit function reduction block dimension (ipc)
     ipc_publish: IPC working-set row assignment block dimension (ipc)
-    ipc_bp_scan: IPC flex broadphase grid bucket scan block dimension (collision_continuous)
     render: render block dimension (render)
   """
 
@@ -162,7 +161,6 @@ class BlockDim:
   # ipc
   ipc_merit: int = 64
   ipc_publish: int = 256
-  ipc_bp_scan: int = 256
   # render
   render: int = 64
 

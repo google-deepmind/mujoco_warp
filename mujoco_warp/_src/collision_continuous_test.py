@@ -1048,8 +1048,8 @@ class ContinuousCollisionTest(parameterized.TestCase):
       self.assertEqual(int(ws.ncand.numpy()[1]), 0)
 
   @parameterized.parameters(1, 2)
-  def test_flex_grid_matches_all_pairs(self, nworld):
-    """Verifies the flex hash grid finds exactly the all-pairs flex-flex candidates."""
+  def test_flex_bvh_matches_all_pairs(self, nworld):
+    """Verifies the flex BVH broadphase finds exactly the all-pairs flex-flex candidates."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -1072,10 +1072,19 @@ class ContinuousCollisionTest(parameterized.TestCase):
     d.flexvert_xpos.assign(fv)
     flexflex = (int(cc.FlexPairType.FLEX_VERT_TRI), int(cc.FlexPairType.FLEX_EDGE_EDGE))
 
-    def candidates(min_pairs, ws):
-      cc.BP_GRID_MIN_PAIRS = min_pairs
+    def candidates(use_bvh, ws):
       ws.ncand.fill_(-1)
-      cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, 3.0 * ipc.IPC_GHAT, ipc.IPC_GHAT)
+      cc.ipc_discover_candidates(
+        m,
+        d,
+        ws,
+        d.flexvert_xpos,
+        d.flexvert_xpos,
+        d.flexvert_xpos,
+        3.0 * ipc.IPC_GHAT,
+        ipc.IPC_GHAT,
+        use_bvh=use_bvh,
+      )
       ncand = ws.ncand.numpy()
       types = ws.cand_type.numpy()
       idxs = ws.cand_idx.numpy()
@@ -1085,24 +1094,19 @@ class ContinuousCollisionTest(parameterized.TestCase):
         for w in range(nworld)
       ]
 
-    default_min_pairs = cc.BP_GRID_MIN_PAIRS
-    try:
-      cc.BP_GRID_MIN_PAIRS = 0
-      ws = ipc.get_ipc_workspace(m, d)
-      ws.world_done.zero_()
-      cc.ipc_update_geom_features(m, d, ws)
-      grid = candidates(0, ws)
-      all_pairs = candidates(1 << 62, ws)
-    finally:
-      cc.BP_GRID_MIN_PAIRS = default_min_pairs
+    ws = ipc.get_ipc_workspace(m, d)
+    ws.world_done.zero_()
+    cc.ipc_update_geom_features(m, d, ws)
+    bvh = candidates(True, ws)
+    all_pairs = candidates(False, ws)
 
     for w in range(nworld):
-      self.assertGreater(len(grid[w]), 0)
-      self.assertEqual(grid[w], all_pairs[w])
+      self.assertGreater(len(bvh[w]), 0)
+      self.assertEqual(bvh[w], all_pairs[w])
     for t in flexflex:
-      self.assertTrue(any(c[0] == t for c in grid[0]))
+      self.assertTrue(any(c[0] == t for c in bvh[0]))
     if nworld == 2:
-      self.assertNotEqual(len(grid[0]), len(grid[1]))
+      self.assertNotEqual(len(bvh[0]), len(bvh[1]))
 
   @parameterized.parameters(1, 2)
   def test_capsule_box_feature_partial_overflow(self, nworld):
