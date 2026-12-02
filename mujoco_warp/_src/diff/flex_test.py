@@ -370,6 +370,126 @@ class FlexDiffTest(parameterized.TestCase):
       self._check_inputs(r_dense)
       self._check_params(r_dense)
 
+  @parameterized.parameters("default_law", "eq_flex", "snh_uniform_scale", "mixed_snh_and_eq")
+  def test_perturbed_rest_lengths(self, case):
+    """Multi-step C-FD gradients away from compiled flexedge_length0 across admitted models."""
+    rng = np.random.default_rng(11)
+    if case == "default_law":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete" timestep="0.005" solver="CG"><flag contact="disable"/></option>
+          <worldbody>
+            <flexcomp name="soft" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0 0 1" dim="3" mass="1" radius="0.001">
+              <elasticity young="5e3" poisson="0.3" damping="0.02"/><contact selfcollide="none"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """,
+        qpos_noise=0.02,
+        qvel_noise=0.2,
+        nworld=2,
+      )
+      len0 = (mjm.flexedge_length0 * (1.0 + 0.05 * rng.uniform(-1.0, 1.0, mjm.nflexedge))).astype(np.float32)
+      mjm.flexedge_length0[:] = len0
+      m.flexedge_length0.assign(len0)
+      rollout = _Rollout(mjm, mjd, m, d, nstep=4, params=("flex_stiffness", "flex_damping", "flexedge_length0"))
+      rollout.backward()
+      self._check_inputs(rollout)
+      self._check_stiffness(rollout, snh=False)
+      self._check_params(rollout)
+      return
+
+    if case == "eq_flex":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete" timestep="0.005" solver="CG"><flag contact="disable"/></option>
+          <worldbody>
+            <flexcomp name="edges" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0 0 1" dim="3" mass="1" radius="0.001">
+              <edge equality="true" solref="0.02 1" solimp="0.8 0.95 0.05 0.5 2"/><contact selfcollide="none"/><pin id="0"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """,
+        qpos_noise=0.01,
+        qvel_noise=0.2,
+        nworld=2,
+      )
+      # Override put_model's 1e-6 float32 clamp so multi-step CG eq_solref matches C FD:
+      m.opt.tolerance.fill_(1e-10)
+      len0 = (mjm.flexedge_length0 * (1.0 + 0.05 * rng.uniform(-1.0, 1.0, mjm.nflexedge))).astype(np.float32)
+      mjm.flexedge_length0[:] = len0
+      m.flexedge_length0.assign(len0)
+      rollout = _Rollout(mjm, mjd, m, d, nstep=4, params=("flexedge_length0", "eq_solref", "eq_solimp"))
+      rollout.backward()
+      self._check_inputs(rollout)
+      self._check_params(rollout)
+      return
+
+    if case == "snh_uniform_scale":
+      spec = mujoco.MjSpec.from_string(
+        """
+        <mujoco>
+          <option integrator="discrete" timestep="0.005" solver="Newton"><flag contact="disable"/></option>
+          <worldbody>
+            <flexcomp name="soft" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0 0 1" dim="3" mass="1" radius="0.001">
+              <elasticity young="5e3" poisson="0.3" damping="0.02"/><contact selfcollide="none"/><pin id="0"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """
+      )
+      spec.flexes[0].elastic3d = 1
+      mjm = spec.compile()
+      len0 = (mjm.flexedge_length0 * 1.05).astype(np.float32)
+      mjm.flexedge_length0[:] = len0
+      mjd = mujoco.MjData(mjm)
+      mjd.qpos[:] = 0.01 * rng.standard_normal(mjm.nq)
+      mjd.qvel[:] = 0.2 * rng.standard_normal(mjm.nv)
+      m = mjw.put_model(mjm)
+      d = mjw.put_data(mjm, mjd, nworld=2)
+      rollout = _Rollout(mjm, mjd, m, d, nstep=4, params=("flex_stiffness", "flex_damping", "flexedge_length0"))
+      rollout.backward()
+      self._check_inputs(rollout)
+      self._check_stiffness(rollout, snh=True)
+      self._check_params(rollout)
+      return
+
+    spec = mujoco.MjSpec.from_string(
+      """
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="Newton"><flag contact="disable"/></option>
+        <worldbody>
+          <flexcomp name="solid" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0 0 1" dim="3" mass="1" radius="0.001">
+            <elasticity young="5e3" poisson="0.3" damping="0.02"/><contact selfcollide="none"/><pin id="0"/>
+          </flexcomp>
+          <flexcomp name="edges" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0.4 0 1" dim="3" mass="1" radius="0.001">
+            <edge equality="true" solref="0.02 1" solimp="0.8 0.95 0.05 0.5 2"/><contact selfcollide="none"/><pin id="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    spec.flexes[0].elastic3d = 1
+    mjm = spec.compile()
+    # Keep SNH flex 0 at its compiled rest lengths and perturb equality-only flex 1 per edge:
+    len0 = mjm.flexedge_length0.astype(np.float32)
+    adr1, num1 = int(mjm.flex_edgeadr[1]), int(mjm.flex_edgenum[1])
+    len0[adr1 : adr1 + num1] *= (1.0 + 0.05 * rng.uniform(-1.0, 1.0, num1)).astype(np.float32)
+    mjm.flexedge_length0[:] = len0
+    mjd = mujoco.MjData(mjm)
+    mjd.qpos[:] = 0.01 * rng.standard_normal(mjm.nq)
+    mjd.qvel[:] = 0.2 * rng.standard_normal(mjm.nv)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=2)
+    params = ("flex_stiffness", "flex_damping", "flexedge_length0", "eq_solref", "eq_solimp")
+    rollout = _Rollout(mjm, mjd, m, d, nstep=4, params=params)
+    rollout.backward()
+    self._check_inputs(rollout)
+    self._check_stiffness(rollout, snh=True)
+    self._check_params(rollout)
+
   def test_mixed_eq_active_cg(self):
     """CG with one unconstrained world (eq_active=False, nefc=0) and one active world."""
     mjm, mjd, m, d = test_data.fixture(
@@ -853,7 +973,7 @@ class FlexDiffTest(parameterized.TestCase):
       np.testing.assert_array_equal(d_out.qpos.numpy(), np.inf)
 
   def test_stable_neo_hookean_isotropy(self):
-    """SNH flex_stiffness is checked as it is optimised; isotropic passes, others fail."""
+    """SNH stiffness, k23, and length0 are checked statically and during eager steps."""
     spec = mujoco.MjSpec.from_string(
       """
       <mujoco>
@@ -871,7 +991,8 @@ class FlexDiffTest(parameterized.TestCase):
     m = mjw.put_model(mjm)
     m.flex_stiffness.requires_grad = True
     d, d_out = mjw.make_data(mjm), mjw.make_data(mjm)
-    stiffness = m.flex_stiffness.numpy().reshape(-1, FLEX_STIFFNESS_3D)
+    stiffness = m.flex_stiffness.numpy().copy().reshape(-1, FLEX_STIFFNESS_3D)
+    length0 = m.flexedge_length0.numpy().copy()
 
     with wp.Tape() as tape:
       # Scaling the metric and the Lame terms of every element (Young's modulus) stays isotropic:
@@ -883,6 +1004,7 @@ class FlexDiffTest(parameterized.TestCase):
 
       for label, patch, reason in (
         ("anisotropic", lambda s: s.__setitem__((0, 1), s[0, 1] * 1.001), "anisotropic"),
+        ("k23_mismatch", lambda s: s.__setitem__((0, 23), s[0, 23] * 1.01), r"flex_stiffness\[\.\.\., 23\] volume factor"),
         ("nonfinite", lambda s: s.__setitem__((1, 1), np.nan), "non-finite"),
         ("mixed_law", lambda s: s.__setitem__((0, 21), 0.0), "mixing default and stable Neo-Hookean"),
       ):
@@ -893,6 +1015,52 @@ class FlexDiffTest(parameterized.TestCase):
           with self.assertRaisesRegex(NotImplementedError, reason):
             mjw.step(m, d, d_out)
           self.assertLen(tape.launches, 1)
+
+    # Eager loop with only flexedge_length0.requires_grad=True re-runs the survey after an edit:
+    rng = np.random.default_rng(0)
+    per_edge_1pct = (length0 * (1.0 + 0.01 * rng.uniform(-1.0, 1.0, length0.size))).astype(np.float32)
+    m_len = mjw.put_model(mjm)
+    m_len.flexedge_length0.requires_grad = True
+    d_len, d_len_out = mjw.make_data(mjm), mjw.make_data(mjm)
+    with wp.Tape() as tape_len:
+      m_len.flexedge_length0.assign((length0 * 1.05).astype(np.float32))
+      mjw.step(m_len, d_len, d_len_out)
+      self.assertLen(tape_len.launches, 1)
+
+      for label, bad_len, reason in (
+        ("length0_per_edge_1pct", per_edge_1pct, "flexedge_length0 is not a uniform scale"),
+        ("length0_nonfinite", np.where(np.arange(length0.size) == 0, np.nan, length0).astype(np.float32), "non-finite"),
+      ):
+        with self.subTest(case=label):
+          m_len.flexedge_length0.assign(bad_len)
+          with self.assertRaisesRegex(NotImplementedError, reason):
+            mjw.step(m_len, d_len, d_len_out)
+          self.assertLen(tape_len.launches, 1)
+
+    # State-only models (neither stiffness nor length0 requires_grad) also reject on the first step:
+    for label, setup, reason in (
+      (
+        "static_length0_1pct",
+        lambda mod: mod.flexedge_length0.assign(per_edge_1pct),
+        "flexedge_length0 is not a uniform scale",
+      ),
+      (
+        "static_k23_1pct",
+        lambda mod: mod.flex_stiffness.assign(
+          np.where(np.arange(stiffness.size) == 23, stiffness.ravel() * 1.01, stiffness.ravel()).reshape(
+            mod.flex_stiffness.shape
+          )
+        ),
+        r"flex_stiffness\[\.\.\., 23\] volume factor",
+      ),
+    ):
+      with self.subTest(case=label):
+        m_bad = mjw.put_model(mjm)
+        setup(m_bad)
+        d_b, d_b_out = mjw.make_data(mjm), mjw.make_data(mjm)
+        with wp.Tape() as tape_b, self.assertRaisesRegex(NotImplementedError, reason):
+          mjw.step(m_bad, d_b, d_b_out)
+        self.assertEmpty(tape_b.launches)
 
   @parameterized.parameters(1, 2)
   def test_rigid_unaffected(self, nworld):
