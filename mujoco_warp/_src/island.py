@@ -2271,7 +2271,7 @@ def island_rows(m: types.Model) -> bool:
   Sleep solves the awake islands of models of any size; otherwise the world solver holds the
   sleeping DOFs.
   """
-  if m.opt.disableflags & types.DisableBit.ISLAND:
+  if m.opt.disableflags & types.DisableBit.ISLAND or m.ntree == 0:
     return False
   sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   if not sleep and (m.nv <= MIN_NV or m.ntree <= 1):

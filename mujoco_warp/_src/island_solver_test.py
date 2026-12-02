@@ -825,6 +825,23 @@ class IslandSolverTest(parameterized.TestCase):
     np.testing.assert_array_equal(d.tree_island.numpy()[0], (0, 0, 1))
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-5, atol=1e-3)
 
+  def test_no_trees(self):
+    """A sleeping model without trees has no islands to solve."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom size=".1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertFalse(island.island_rows(m))
+    mjw.step(m, d)
+
   def test_reused_context(self):
     """A solve reads nothing stale from the previous step's context (cached per Data)."""
     for cone in (ConeType.PYRAMIDAL, ConeType.ELLIPTIC):
