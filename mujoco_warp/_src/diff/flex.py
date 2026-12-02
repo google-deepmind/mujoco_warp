@@ -41,12 +41,17 @@ Limits:
     flex compiled with edge Jacobians, where kD > 0 is False), it returns the one-sided derivative
     of the taken branch.
   - The position derivative of the SNH projection uses the analytic eigensystem of
-    passive.snh_project, which is exact for an isotropic element metric only. Anisotropic SNH
-    models and non-finite SNH metrics are rejected, as are flexes mixing the two laws: when
-    first recorded, and on every eager recorded step while flex_stiffness requires a gradient
-    on an SNH model (not during CUDA graph capture or replay). In-place edits of a
-    flex_stiffness that is not differentiated, or on a model compiled without SNH elements, are
-    not re-checked.
+    passive.snh_project, which is exact only when the element metric is isotropic, flexedge_length0
+    is a uniform scale of the rest edge lengths implied by flex_vert0 and flex_size, and the volume
+    factor flex_stiffness[..., 23] equals 1 / det(rest0, rest1, rest2). Thus flexedge_length0 is
+    freely differentiable per edge on default-law flexes and EqType.FLEX equalities, and on SNH
+    flexes only along a uniform scale of the rest shape (per-edge edits make the projected Hessian
+    anisotropic and discontinuous at repeated singular values, including the rest state).
+    Anisotropic SNH metrics, non-uniform SNH rest lengths, mismatched k23 volume factors,
+    non-finite entries, and flexes mixing the two laws are rejected when first recorded, and on
+    every eager recorded step while flex_stiffness or flexedge_length0 requires a gradient on an
+    SNH model (not during CUDA graph capture or replay). In-place edits when neither array is
+    differentiated, or on a model compiled without SNH elements, are not re-checked.
   - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits
     or gravity compensation written in place after the first recorded step are not re-checked and
     give wrong gradients. Replace the array (or the Model) instead.
@@ -112,6 +117,20 @@ _SNH_MODES = 9
 # a regular grid, but float32 storage of flex_stiffness and flex_vert0 alone reaches 4e-5 on
 # millimetre elements in a decimetre bounding box, so the tolerance sits above that.
 _SNH_ISOTROPY_TOL = 1.0e-4
+# Relative residual of squared rest lengths l0^2 against a uniform scale c^2 * ||r_e||^2 of the
+# flex_vert0 / flex_size rest edges above which an SNH flex is rejected. Float32 compilation noise
+# is <= 3.5e-7 on ordinary meshes (<= 3.0e-5 even on a 0.1 mm tet in a 10 cm offset box), while
+# per-edge perturbation causes ~0.8x qpos gradient error per step (~2x over 20 steps). At 1e-4
+# (<= 5e-5 length error), ordinary and 1e-3-ratio offset meshes pass and admitted error stays near
+# float32 solver noise; only extreme offset slivers losing >3 digits in float32 flex_vert0
+# subtraction (where the forward's own rest edges already degrade) can exceed this tolerance.
+_SNH_LENGTH0_TOL = 1.0e-4
+# Relative mismatch |k23 * det(rest0, rest1, rest2) - 1| above which an SNH element is rejected.
+# Float32 compilation noise is <= 7.9e-7 on ordinary meshes (<= 8.1e-5 on a 0.1 mm tet in a 10 cm
+# offset box), while perturbing k23 causes ~4.5x Hessian mismatch (4.5e-2 at 1%). At 1e-4, ordinary
+# and 1e-3-ratio offset meshes pass while 1% k23 edits are 100x over threshold; extreme offset
+# slivers with >3 digits of float32 cancellation in flex_vert0 can exceed this tolerance.
+_SNH_VOLUME_TOL = 1.0e-4
 
 _PARAMETER_FIELDS = (
   "flex_stiffness",
@@ -127,6 +146,10 @@ _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
 _UNSUPPORTED_USER_FIELDS = ("ctrl", "mocap_pos", "mocap_quat")
 
 _T = TypeVar("_T")
+
+
+class vec6d(wp.types.vector(length=6, dtype=wp.float64)):
+  pass
 
 
 class vec9f(wp.types.vector(length=9, dtype=float)):
@@ -1812,8 +1835,12 @@ _MODEL_REASON_ARRAYS = (
 _STIFFNESS_SURVEY_SCALARS = ("nflex", "nflexelem", "nflexstiffness", "has_flex_snh")
 _STIFFNESS_SURVEY_ARRAYS = (
   "flex_stiffness",
+  "flexedge_length0",
   "flex_dim",
+  "flex_edgeadr",
+  "flex_elemedgeadr",
   "flex_elem",
+  "flex_elemedge",
   "flex_vert0",
   "flex_size",
   "flex_stiffnessadr",
@@ -1875,18 +1902,22 @@ def _snh_stiffness_survey(
   # Model:
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
+  flex_edgeadr: wp.array[int],
   flex_elemadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
   flex_stiffnessadr: wp.array[int],
+  flex_elemedgeadr: wp.array[int],
   flex_elem: wp.array[int],
+  flex_elemedge: wp.array[int],
   flex_vert0: wp.array[wp.vec3],
+  flexedge_length0: wp.array[float],
   flex_size: wp.array[wp.vec3],
   flex_stiffness: wp.array[float],
   flex_elemflexid: wp.array[int],
   # Out:
   survey_out: wp.array2d[float],
 ):
-  """Per-element SNH law mix and isotropic-metric residual survey in float64."""
+  """Per-element SNH law mix, metric isotropy, rest-length scale, and k23 survey in float64."""
   elemid = wp.tid()
   f = flex_elemflexid[elemid]
   if flex_dim[f] != 3:
@@ -1941,6 +1972,16 @@ def _snh_stiffness_survey(
   for c in range(3):
     if not (wp.isfinite(r0[c]) and wp.isfinite(r1[c]) and wp.isfinite(r2[c]) and wp.isfinite(r3[c])):
       nonfinite = True
+
+  edge_adr = flex_edgeadr[f]
+  elemedge_adr = flex_elemedgeadr[f] + local_elemid * 6
+  l0_sq = vec6d()
+  for e in range(6):
+    l0_val = wp.float64(flexedge_length0[edge_adr + flex_elemedge[elemedge_adr + e]])
+    if not wp.isfinite(l0_val):
+      nonfinite = True
+    l0_sq[e] = l0_val * l0_val
+
   if nonfinite:
     if survey_out[3, f] == 0.0:
       wp.atomic_max(survey_out, 3, f, 1.0)  # kernel_analyzer: ignore[atomic]
@@ -1948,6 +1989,10 @@ def _snh_stiffness_survey(
 
   # Elongation of edge e is 2 r_e^T E r_e, in passive.stretch_edge_endpoints(3) order.
   strain = mat66d()
+  r_sq = vec6d()
+  num_c = wp.float64(0.0)
+  den_c = wp.float64(0.0)
+  norm_l0_sq = wp.float64(0.0)
   for e in range(6):
     if e == 0:
       re = r0 - r1
@@ -1961,12 +2006,35 @@ def _snh_stiffness_survey(
       re = r0 - r3
     else:
       re = r1 - r3
+    rsq = wp.dot(re, re)
+    r_sq[e] = rsq
+    num_c += l0_sq[e] * rsq
+    den_c += rsq * rsq
+    norm_l0_sq += l0_sq[e] * l0_sq[e]
     strain[e, 0] = wp.float64(2.0) * re[0] * re[0]
     strain[e, 1] = wp.float64(2.0) * re[1] * re[1]
     strain[e, 2] = wp.float64(2.0) * re[2] * re[2]
     strain[e, 3] = wp.float64(4.0) * re[0] * re[1]
     strain[e, 4] = wp.float64(4.0) * re[0] * re[2]
     strain[e, 5] = wp.float64(4.0) * re[1] * re[2]
+
+  # Rest-length uniform-scale check: l0_e^2 = c^2 * ||r_e||^2 keeps elongation isotropic in F.
+  if norm_l0_sq == wp.float64(0.0):
+    len0_dev = wp.float64(0.0)
+  elif den_c <= wp.float64(MJ_MINVAL) * wp.float64(MJ_MINVAL):
+    len0_dev = wp.float64(1.0)
+  else:
+    c2 = num_c / den_c
+    diff_l0_sq = wp.float64(0.0)
+    for e in range(6):
+      d_e = l0_sq[e] - c2 * r_sq[e]
+      diff_l0_sq += d_e * d_e
+    len0_denom = wp.max(wp.sqrt(norm_l0_sq), wp.float64(MJ_MINVAL))
+    len0_dev = wp.sqrt(diff_l0_sq) / len0_denom
+
+  # Volume factor check: passive.snh_project requires k23 == 1 / det(rest0, rest1, rest2).
+  det_dm = wp.dot(r1 - r0, wp.cross(r2 - r0, r3 - r0))
+  k23_dev = wp.abs(wp.float64(flex_stiffness[k_adr + 23]) * det_dm - wp.float64(1.0))
 
   # Quadratic part of an isotropic energy in Green strain (E00, E11, E22, E01, E02, E12):
   # orthogonal projection of T = S^T M S onto span(B0, B1), where B0 = diag(1, 1, 1, 2, 2, 2)
@@ -2005,38 +2073,49 @@ def _snh_stiffness_survey(
   denom = wp.max(wp.sqrt(norm_t_sq), wp.float64(MJ_MINVAL))
   dev = wp.sqrt(norm_diff_sq) / denom
   dev_f32 = float(dev)
-  if not wp.isfinite(dev_f32):
+  len0_dev_f32 = float(len0_dev)
+  k23_dev_f32 = float(k23_dev)
+  if not (wp.isfinite(dev_f32) and wp.isfinite(len0_dev_f32) and wp.isfinite(k23_dev_f32)):
     if survey_out[3, f] == 0.0:
       wp.atomic_max(survey_out, 3, f, 1.0)  # kernel_analyzer: ignore[atomic]
     return
   if dev_f32 > survey_out[2, f]:
     wp.atomic_max(survey_out, 2, f, dev_f32)  # kernel_analyzer: ignore[atomic]
+  if len0_dev_f32 > survey_out[4, f]:
+    wp.atomic_max(survey_out, 4, f, len0_dev_f32)  # kernel_analyzer: ignore[atomic]
+  if k23_dev_f32 > survey_out[5, f]:
+    wp.atomic_max(survey_out, 5, f, k23_dev_f32)  # kernel_analyzer: ignore[atomic]
 
 
-def _stiffness_survey(m: Model) -> tuple[bool, float, bool, bool]:
-  """Inspects flex_stiffness on device with a tiny per-flex readback.
+def _stiffness_survey(m: Model) -> tuple[bool, float, float, float, bool, bool]:
+  """Inspects SNH flex_stiffness and flexedge_length0 on device with a tiny per-flex readback.
 
   Returns whether a flex mixes default and SNH elements, the largest finite relative deviation of
-  an SNH element metric from an isotropic material, whether any SNH element has a non-finite
-  metric or rest geometry, and whether any element uses SNH.
+  an SNH element metric from an isotropic material, the largest rest-length non-uniformity against
+  flex_vert0 / flex_size, the largest |k23 * det(Dm) - 1| volume-factor mismatch, whether any SNH
+  element has a non-finite metric, rest length, or rest geometry, and whether any element uses SNH.
   """
   if m.nflex == 0 or m.nflexelem == 0 or m.nflexstiffness == 0:
-    return False, 0.0, False, False
+    return False, 0.0, 0.0, 0.0, False, False
   device = m.flex_stiffness.device
   if device.is_capturing:
     raise NotImplementedError("record a supported step before CUDA graph capture")
-  survey = wp.zeros((4, m.nflex), dtype=float, device=device)
+  survey = wp.zeros((6, m.nflex), dtype=float, device=device)
   wp.launch(
     _snh_stiffness_survey,
     dim=m.nflexelem,
     inputs=[
       m.flex_dim,
       m.flex_vertadr,
+      m.flex_edgeadr,
       m.flex_elemadr,
       m.flex_elemdataadr,
       m.flex_stiffnessadr,
+      m.flex_elemedgeadr,
       m.flex_elem,
+      m.flex_elemedge,
       m.flex_vert0,
+      m.flexedge_length0,
       m.flex_size,
       m.flex_stiffness,
       m.flex_elemflexid,
@@ -2053,7 +2132,9 @@ def _stiffness_survey(m: Model) -> tuple[bool, float, bool, bool]:
   pure_snh = has_snh & ~has_default
   worst = float(out[2, pure_snh].max()) if np.any(pure_snh) else 0.0
   nonfinite = bool(np.any(out[3, pure_snh] != 0.0)) if np.any(pure_snh) else False
-  return mixed, worst, nonfinite, bool(np.any(has_snh))
+  worst_len0 = float(out[4, pure_snh].max()) if np.any(pure_snh) else 0.0
+  worst_k23 = float(out[5, pure_snh].max()) if np.any(pure_snh) else 0.0
+  return mixed, worst, worst_len0, worst_k23, nonfinite, bool(np.any(has_snh))
 
 
 # Cache by all inspected scalar values and array identities (weakref-validated per array) so
@@ -2157,11 +2238,11 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
 
 
 def _stiffness_reasons(m: Model) -> list[str]:
-  """Checks element laws and SNH metrics, re-checking while SNH flex_stiffness is optimised.
+  """Checks SNH law mix, isotropy, rest-length uniformity, and k23 consistency.
 
-  Models without SNH elements and models whose stiffness is not differentiated are checked once.
-  The survey reads back four scalars per flex, so during CUDA graph capture it returns the cached
-  verdict instead of launching a readback.
+  Models without SNH elements and SNH models where neither flex_stiffness nor flexedge_length0 is
+  differentiated are checked once. Otherwise the survey re-runs on every eager recorded step
+  reading back six scalars per flex; during CUDA graph capture it returns the cached verdict.
   """
   key = _cache_key(m, _STIFFNESS_SURVEY_SCALARS, _STIFFNESS_SURVEY_ARRAYS)
   cached = _STIFFNESS_CACHE.get(key)
@@ -2169,20 +2250,31 @@ def _stiffness_reasons(m: Model) -> list[str]:
     cached_reasons = cached[1]
     if m.flex_stiffness.device.is_capturing:
       return list(cached_reasons)
-    if not cached_reasons and (not m.has_flex_snh or not m.flex_stiffness.requires_grad):
+    if not cached_reasons and (not m.has_flex_snh or not (m.flex_stiffness.requires_grad or m.flexedge_length0.requires_grad)):
       return []
   reasons = []
-  mixed, anisotropy, nonfinite, has_snh = _stiffness_survey(m)
+  mixed, anisotropy, len0_dev, k23_dev, nonfinite, has_snh = _stiffness_survey(m)
   if mixed:
     reasons.append("flexes mixing default and stable Neo-Hookean elements")
   if has_snh and not m.has_flex_snh:
     reasons.append("stable Neo-Hookean elements enabled after put_model (m.has_flex_snh is False)")
   if nonfinite:
-    reasons.append("stable Neo-Hookean elements with a non-finite stiffness metric or rest geometry")
+    reasons.append("stable Neo-Hookean elements with a non-finite stiffness metric, rest lengths, or rest geometry")
   if anisotropy > _SNH_ISOTROPY_TOL:
     reasons.append(
       f"stable Neo-Hookean elements with an anisotropic stiffness metric (relative deviation {anisotropy:.1e}); "
       "the analytic eigensystem of the projected Hessian is only differentiable for isotropic materials"
+    )
+  if len0_dev > _SNH_LENGTH0_TOL:
+    reasons.append(
+      "stable Neo-Hookean elements whose flexedge_length0 is not a uniform scale of the flex_vert0 rest edge "
+      f"lengths (relative deviation {len0_dev:.1e}); per-edge rest-length edits make the projected Hessian "
+      "anisotropic and discontinuous at repeated singular values"
+    )
+  if k23_dev > _SNH_VOLUME_TOL:
+    reasons.append(
+      "stable Neo-Hookean elements whose flex_stiffness[..., 23] volume factor differs from 1 / det(rest0, "
+      f"rest1, rest2) (relative deviation {k23_dev:.1e}); k23 is tied to the rest shape in passive.snh_project"
     )
   refs = _cache_refs(m, _STIFFNESS_SURVEY_ARRAYS, _STIFFNESS_CACHE, key)
   _STIFFNESS_CACHE[key] = (refs, tuple(reasons))
@@ -2190,7 +2282,12 @@ def _stiffness_reasons(m: Model) -> list[str]:
 
 
 def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
-  """Returns the reasons step() has no analytic backward for this model and data."""
+  """Returns the reasons step() has no analytic backward for this model and data.
+
+  flexedge_length0 is freely differentiable per edge on default-law flexes and EqType.FLEX
+  equalities. On SNH flexes, flexedge_length0 (up to a uniform scale) and flex_stiffness[..., 23]
+  are tied to the flex_vert0 / flex_size rest shape and are checked on device.
+  """
   if d_out is None or d_out is d:
     return ("step() differentiation requires distinct input and output Data; in-place is unsupported",)
   for name in ("nworld", "naconmax", "njmax"):
@@ -2364,7 +2461,9 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
 
   Reads d.qpos, d.qvel, d.eq_active and d_out.qacc. Position-dependent quantities are recomputed
   from d on inline scratch storage, so d_out may have been refreshed by fwd_kinematics since the
-  step.
+  step. On SNH flexes, flexedge_length0 (up to a uniform scale) and flex_stiffness[..., 23] are
+  tied to the rest shape; flexedge_length0 is freely differentiable per edge on default-law flexes
+  and EqType.FLEX equalities.
 
   Body and site poses of d_out are step outputs computed before integration, as for the other
   integrators: their gradients map to d.qpos through the kinematics at d.qpos and are consumed.
