@@ -405,6 +405,7 @@ def _init_rows(width: int):
     dof2row_in: wp.array2d[int],
     iJ_in: wp.array3d[float],
     iqacc_in: wp.array2d[float],
+    done_in: wp.array2d[bool],
     lanes: int,
     # Out:
     row_jaref_out: wp.array2d[float],
@@ -413,6 +414,9 @@ def _init_rows(width: int):
     worldid, lane = wp.tid()
     for row in range(lane, wp.min(nefc_in[worldid], efc_aref_in.shape[1]), lanes):
       islandid = efc_island_in[worldid, row]
+      # sleeping groups have no rows in the pool
+      if done_in[worldid, islandid]:
+        continue
       block = island_dense_in[worldid, islandid]
       jaref = -efc_aref_in[worldid, row]
       if block[0] > 0:
@@ -2040,6 +2044,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
       ctx.dof2row,
       d.efc.J,
       ctx.qacc,
+      ctx.done,
       init_lanes,
     ],
     outputs=[ctx.row_jaref],

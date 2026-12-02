@@ -2082,7 +2082,8 @@ def _island_world(ntree: int, chunk: int):
       for k in range(lane, wp.min(K, ngroup - g0), lanes):
         i = g0 + k
         n = group_nv_out[worldid, i]
-        if _dense_width(n, wide) > 0 and group_nisland_out[worldid, i] > 0:
+        # sleeping groups are not solved: their rows stay sparse
+        if _dense_width(n, wide) > 0 and group_nisland_out[worldid, i] > 0 and not group_asleep_out[worldid, i]:
           nrow = group_nefc_out[worldid, i]
           _tile_set(dsize, k, nrow * dense_stride(n))
           _tile_set(dext, k, nrow * (dense_stride(n) - wp.min(n, max_efc_J_rownnz)))
