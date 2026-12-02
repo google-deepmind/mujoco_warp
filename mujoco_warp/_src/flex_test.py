@@ -3884,14 +3884,26 @@ class FlexContactParityTest(parameterized.TestCase):
           }
         )
     # Sort by (flex, elem, vert, pos) to ensure matching order
-    contacts.sort(
-      key=lambda c: (
-        tuple(c["flex"]),
-        tuple(c["elem"]),
-        tuple(c["vert"]),
-        tuple(c["pos"]),
-      )
-    )
+    contacts.sort(key=self._contact_sort_key)
+    return contacts
+
+  @staticmethod
+  def _contact_sort_key(c):
+    return tuple(c["flex"]), tuple(c["elem"]), tuple(c["vert"]), tuple(c["pos"])
+
+  def _get_sorted_contacts_per_world(self, d, nworld):
+    """Returns the sorted Warp contacts of every world, copied to the host once."""
+    nacon = d.nacon.numpy()[0]
+    worldid = d.contact.worldid.numpy()[:nacon]
+    fields = {
+      name: getattr(d.contact, name).numpy()[:nacon]
+      for name in ("dist", "includemargin", "pos", "frame", "geom", "flex", "elem", "vert")
+    }
+    contacts = [[] for _ in range(nworld)]
+    for i in range(nacon):
+      contacts[worldid[i]].append({name: field[i] for name, field in fields.items()})
+    for world_contacts in contacts:
+      world_contacts.sort(key=self._contact_sort_key)
     return contacts
 
   def _assert_contact_parity(self, w_contacts, m_contacts, atol=1e-5, *, frame_atol=None):
@@ -4083,7 +4095,10 @@ class FlexContactParityTest(parameterized.TestCase):
     for w in range(nworld):
       w_contacts = self._get_sorted_contacts(d, d.nacon.numpy()[0], world_idx=w, is_warp=True)
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
-      self._assert_contact_parity(w_contacts, m_contacts)
+      # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+      if util_pkg.check_version("mujoco>=4.1.1"):
+        self._assert_contact_parity(w_contacts, m_contacts)
+      np.testing.assert_allclose(w_contacts[0]["frame"][0], [0.0, 0.0, -1.0], atol=1e-5)
 
   @parameterized.parameters(1, 2)
   def test_contact_capsule_localized(self, nworld):
@@ -4160,7 +4175,8 @@ class FlexContactParityTest(parameterized.TestCase):
 
       w_contacts = self._get_sorted_contacts(d, d.nacon.numpy()[0], world_idx=w, is_warp=True)
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
-      self._assert_contact_parity(w_contacts, m_contacts)
+      # the normals span a gap of about 1 mm, where float32 rounding tilts them by about 1e-5
+      self._assert_contact_parity(w_contacts, m_contacts, frame_atol=1e-4)
       w_contacts_all.append(w_contacts)
 
     if nworld == 2:
@@ -4328,6 +4344,264 @@ class FlexContactParityTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose([c[diff_key] for c in w_contacts_all[0]], [c[diff_key] for c in w_contacts_all[1]]))
+
+  def _check_box_contact_parity(self, xml, nworld, qpos_adr, qpos_delta, ncon, normal=None):
+    """Checks box vs. 2D flex contacts against MuJoCo, the second world is offset along a qpos."""
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld)
+
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, qpos_adr] += qpos_delta
+      d.qpos.assign(qpos)
+
+    d.nacon.fill_(-1)
+    for arr in (d.flexvert_xpos, d.contact.dist, d.contact.includemargin, d.contact.pos, d.contact.frame):
+      arr.fill_(wp.inf)
+    for arr in (d.contact.geom, d.contact.flex, d.contact.elem, d.contact.vert):
+      arr.fill_(-1)
+
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    self.assertEqual(d.nacon.numpy()[0], nworld * ncon)
+
+    w_contacts_all = self._get_sorted_contacts_per_world(d, nworld)
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_flex(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      self.assertEqual(mjd.ncon, ncon)
+
+      m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+      self._assert_contact_parity(w_contacts_all[w], m_contacts)
+      if normal is not None:
+        for c in w_contacts_all[w]:
+          np.testing.assert_allclose(c["frame"][0], normal, atol=1e-5)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose([c["dist"] for c in w_contacts_all[0]], [c["dist"] for c in w_contacts_all[1]]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_contact_box_edge_crossing(self, nworld):
+    # rotated box vertical edge crossing a triangle edge with all vertices and corners far away
+    xml = """
+      <mujoco>
+        <worldbody>
+          <body name="box" pos="0.5 -0.1614213562 0" euler="0 0 45">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.5"/>
+          </body>
+          <flexcomp name="tri" type="direct" dim="2" radius="0.03"
+                    point="0 0 0  1 0 0  0 1 0" element="0 1 2">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    self._check_box_contact_parity(xml, nworld, 1, -0.005, 1)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_contact_box_piercing_interior_edge(self, nworld):
+    # box piercing a two-triangle cloth near a shared interior edge exits along -z only
+    xml = """
+      <mujoco>
+        <worldbody>
+          <body name="box" pos="-0.2 0.5 0.08">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.1"/>
+          </body>
+          <flexcomp name="cloth" type="direct" dim="2" radius="0.005"
+                    point="0 0 0  0 1 0  -1 0.5 0  1 0.5 0"
+                    element="0 1 2  1 0 3">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    self._check_box_contact_parity(xml, nworld, 2, 0.005, 4, normal=[0.0, 0.0, -1.0])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_contact_box_thin_piercing(self, nworld):
+    # thin box pushed into a triangle deeper than its thickness exits along -z with its four
+    # bottom corners, not sideways through its thin faces
+    xml = """
+      <mujoco>
+        <worldbody>
+          <body name="box" pos="0 0 0.08">
+            <freejoint/>
+            <geom type="box" size="0.005 0.1 0.1"/>
+          </body>
+          <flexcomp name="tri" type="direct" dim="2" radius="0.005"
+                    point="-3 -3 0  3 -3 0  0 3 0" element="0 1 2">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    self._check_box_contact_parity(xml, nworld, 2, 0.005, 4, normal=[0.0, 0.0, -1.0])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_contact_box_normal_exit_less_aligned_face(self, nworld):
+    # box corner piercing a flat sheet next to an interior edge: the triangle that the corner is
+    # under exits through the +x face with two points, the other one along the normal with the
+    # deepest box point under it, on the box edge between the two faces that the normal is less
+    # aligned with
+    xml = """
+      <mujoco>
+        <worldbody>
+          <body name="box">
+            <freejoint/>
+            <geom type="box" size="1 1 1"/>
+          </body>
+          <flexcomp name="sheet" type="direct" dim="2" radius="0.001"
+                    point="0.88 0.6 1.2  0.88 1.2 0.6  0.25 1.25 1.25  1.6 0.5 0.5"
+                    element="0 1 2  1 0 3">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    self._check_box_contact_parity(xml, nworld, 0, -0.003, 3)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_contact_box_refined_face_preference(self, nworld):
+    # boundary edge crossing the +x face at a shallow angle: the +x face refined to its lateral
+    # prism is within 5% of the edge axis and is preferred, yielding a two-point patch
+    xml = """
+      <mujoco>
+        <worldbody>
+          <body name="box">
+            <freejoint/>
+            <geom type="box" size="1 1 1"/>
+          </body>
+          <flexcomp name="tri" type="direct" dim="2" radius="0.001"
+                    point="0.5 -3 0  0.9 3 0  3 0 0" element="0 1 2">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    self._check_box_contact_parity(xml, nworld, 0, 0.005, 2, normal=[1.0, 0.0, 0.0])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.product(
+    case=[
+      # the boundary edge axis (0, -0.6, -0.8) wins over the triangle normal, which is within 8
+      # degrees of the opposite direction and is not substituted for it
+      ("1.75 -0.25 0  -1 1.75 -1.25  0.25 -1.25 1", 1, 0.005, 1, [0.0, -0.6, -0.8]),
+      # triangle perpendicular to the +z face: its two vertices above each other are one contact
+      ("0 0 0.45  0 0 0  0.5 0 0.2", 2, 0.005, 2, [0.0, 0.0, 1.0]),
+      # the refined +x face is preferred to the edge axis within 8 degrees of it, and is not
+      # replaced by the refined +y face, which is shallower than +x but not than the edge axis
+      ("2 0.95 0  0.9063 0.8982 0  0.898 1 0", 0, -0.005, 2, [1.0, 0.0, 0.0]),
+    ],
+    nworld=[1, 2],
+  )
+  def test_contact_box_exit_selection(self, case, nworld):
+    points, qpos_adr, qpos_delta, ncon, normal = case
+    xml = f"""
+      <mujoco>
+        <worldbody>
+          <body name="box">
+            <freejoint/>
+            <geom type="box" size="1 1 0.5"/>
+          </body>
+          <flexcomp name="tri" type="direct" dim="2" radius="0.001"
+                    point="{points}" element="0 1 2">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    self._check_box_contact_parity(xml, nworld, qpos_adr, qpos_delta, ncon, normal=normal)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_contact_box_random_triangles(self):
+    # one random triangle per world around a thin box: piercing, touching and within margin
+    nworld = 96
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="box">
+            <freejoint/>
+            <geom type="box" size="0.02 0.1 0.2" margin="0.03"/>
+          </body>
+          <flexcomp name="tri" type="direct" dim="2" radius="0.005"
+                    point="0 0 0  1 0 0  0 1 0" element="0 1 2">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=32,
+    )
+
+    rng = np.random.default_rng(0)
+    quat = rng.normal(size=(nworld, 4))
+    quat /= np.linalg.norm(quat, axis=1, keepdims=True)
+    # triangle around a point near the box, in a random plane
+    frame, _ = np.linalg.qr(rng.normal(size=(nworld, 3, 3)))
+    angle = 2 * np.pi * np.arange(3) / 3 + rng.uniform(-0.8, 0.8, size=(nworld, 3))
+    radius = 0.05 + 1.45 * rng.uniform(size=(nworld, 3)) ** 2
+    vert = rng.uniform(-0.2, 0.2, size=(nworld, 1, 3)) + radius[..., None] * (
+      np.cos(angle)[..., None] * frame[:, None, :, 0] + np.sin(angle)[..., None] * frame[:, None, :, 1]
+    )
+    qpos = np.zeros((nworld, mjm.nq), dtype=np.float32)
+    qpos[:, 3:7] = quat
+    qpos[:, 7:] = (vert - np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])).reshape(nworld, 9)
+    d.qpos.assign(qpos)
+
+    d.nacon.fill_(-1)
+    for arr in (d.flexvert_xpos, d.contact.dist, d.contact.includemargin, d.contact.pos, d.contact.frame):
+      arr.fill_(wp.inf)
+    for arr in (d.contact.geom, d.contact.flex, d.contact.elem, d.contact.vert):
+      arr.fill_(-1)
+
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    nacon = d.nacon.numpy()[0]
+    w_contacts_all = self._get_sorted_contacts_per_world(d, nworld)
+    ncon = 0
+    nworld_hit = 0
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_flex(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      ncon += mjd.ncon
+      nworld_hit += mjd.ncon > 0
+
+      m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+      with self.subTest(world=w):
+        self._assert_contact_parity(w_contacts_all[w], m_contacts)
+
+    self.assertEqual(nacon, ncon)
+    self.assertGreater(nworld_hit, nworld // 2)
 
   @parameterized.parameters(1, 2)
   def test_contact_flex_flex_rope_margin(self, nworld):
