@@ -507,9 +507,12 @@ class ForwardTest(parameterized.TestCase):
       keyframe=0,
     )
 
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
     for _ in range(3):
       mujoco.mj_step(mjm, mjd)
-      mjw.step(m, d)
+      wp.capture_launch(capture.graph)
 
     _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
     _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
