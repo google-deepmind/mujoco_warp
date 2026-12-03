@@ -1164,8 +1164,8 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
     init_ncand=int_nworld(),
     dl=dl,
     fsweep=wp.empty((nworld, nflex), dtype=float, device=device),
-    bvh_lower=wp.empty((nworld, nbvh_dyn), dtype=wp.vec3, device=device),
-    bvh_upper=wp.empty((nworld, nbvh_dyn), dtype=wp.vec3, device=device),
+    bvh_lower=wp.zeros((nworld, nbvh_dyn), dtype=wp.vec3, device=device),
+    bvh_upper=wp.zeros((nworld, nbvh_dyn), dtype=wp.vec3, device=device),
     edge_elem=wp.empty(nedge, dtype=int, device=device),
     solver_ctx=solver.create_solver_context(m, d, inplace_cholesky=True),
   )

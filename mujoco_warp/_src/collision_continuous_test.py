@@ -1049,8 +1049,8 @@ class ContinuousCollisionTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_flex_bvh_matches_all_pairs(self, nworld):
-    """Verifies the flex BVH broadphase finds exactly the all-pairs flex-flex candidates."""
-    _, _, m, d = test_data.fixture(
+    """Verifies flex BVH broadphase matches all-pairs for intra/inter-flex and mixed-dim models."""
+    mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <option integrator="discrete" solver="CG">
@@ -1058,17 +1058,23 @@ class ContinuousCollisionTest(parameterized.TestCase):
         </option>
         <worldbody>
           <flexcomp name="cloth" type="grid" count="7 7 1" spacing="0.01 0.01 1" radius="0.001" mass="0.05"/>
+          <flexcomp name="patch" type="grid" count="4 4 1" spacing="0.01 0.01 1" radius="0.001" mass="0.02" pos="0.005 0.005 0.003"/>
+          <flexcomp name="rod" type="grid" dim="1" count="3 1 1" spacing="0.02 1 1" radius="0.001" mass="0.01" pos="0.5 0 0"/>
         </worldbody>
       </mujoco>
       """,
       nworld=nworld,
     )
-    # Fold the cloth's right half over its left half, 2 mm above (4 mm in the second world)
+    # Fold cloth right half over left (intra-flex) and shift patch in world 1 (inter-flex)
     fv = d.flexvert_xpos.numpy()
+    va_cloth, vn_cloth = int(mjm.flex_vertadr[0]), int(mjm.flex_vertnum[0])
+    va_patch, vn_patch = int(mjm.flex_vertadr[1]), int(mjm.flex_vertnum[1])
     for w in range(nworld):
-      right = fv[w, :, 0] > 1e-6
-      fv[w, right, 0] *= -1.0
-      fv[w, right, 2] += 0.002 * (w + 1)
+      cloth_v = fv[w, va_cloth : va_cloth + vn_cloth]
+      right = cloth_v[:, 0] > 1e-6
+      cloth_v[right, 0] *= -1.0
+      cloth_v[right, 2] += 0.002 * (w + 1)
+      fv[w, va_patch : va_patch + vn_patch, 2] += 0.002 * w
     d.flexvert_xpos.assign(fv)
     flexflex = (int(cc.FlexPairType.FLEX_VERT_TRI), int(cc.FlexPairType.FLEX_EDGE_EDGE))
 
@@ -1100,11 +1106,22 @@ class ContinuousCollisionTest(parameterized.TestCase):
     bvh = candidates(True, ws)
     all_pairs = candidates(False, ws)
 
+    # Non-2D flex BVH leaf slots must remain finite after refit
+    self.assertTrue(np.all(np.isfinite(ws.bvh_lower.numpy())))
+    self.assertTrue(np.all(np.isfinite(ws.bvh_upper.numpy())))
+
     for w in range(nworld):
       self.assertGreater(len(bvh[w]), 0)
       self.assertEqual(bvh[w], all_pairs[w])
     for t in flexflex:
       self.assertTrue(any(c[0] == t for c in bvh[0]))
+    # Verify both intra-flex (cloth-cloth) and inter-flex (cloth-patch) candidates are discovered
+    v_flex = np.full(mjm.nflexvert, -1, dtype=int)
+    for f in range(mjm.nflex):
+      v_flex[mjm.flex_vertadr[f] : mjm.flex_vertadr[f] + mjm.flex_vertnum[f]] = f
+    for t in flexflex:
+      self.assertTrue(any(c[0] == t and v_flex[c[1][0]] == v_flex[c[1][2]] for c in bvh[0]))
+      self.assertTrue(any(c[0] == t and v_flex[c[1][0]] != v_flex[c[1][2]] for c in bvh[0]))
     if nworld == 2:
       self.assertNotEqual(len(bvh[0]), len(bvh[1]))
 
