@@ -43,6 +43,17 @@ def _assert_eq(a, b, name):
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
 
 
+@wp.kernel
+def _drag_dissipative_kernel(
+  # In:
+  deriv: wp.array[wp.mat33],
+  # Out:
+  out: wp.array[wp.mat33],
+):
+  i = wp.tid()
+  out[i] = derivative._drag_dissipative(deriv[i])
+
+
 class DerivativeTest(parameterized.TestCase):
   @parameterized.product(nworld=(1, 2), control=(-2.0, 0.2, 2.0), disable_clamp=(False, True))
   def test_smooth_vel_mapped_clamped_control(self, nworld, control, disable_clamp):
@@ -3838,6 +3849,45 @@ class DerivativeTest(parameterized.TestCase):
     derivative.eff_mul_m(m, d, res_wp, d.qacc_smooth)
     expected_rhs = mjd.qfrc_smooth + mjd.efm_c
     _assert_eq(res_wp.numpy()[0], expected_rhs, f"eff_mul_m ({scenario})")
+
+  def test_drag_dissipative(self):
+    """Tests _drag_dissipative LDL^T fast path and eig3 fallback branches."""
+    cases = np.array(
+      [
+        # strictly negative-definite (asymmetric input -> LDL^T fast path)
+        [[-4.0, 1.5, -0.5], [0.5, -3.0, 0.4], [-1.5, -0.4, -2.0]],
+        # zero matrix (trace == 0 -> fallback)
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        # rank-2 negative semidefinite (p2 <= 0 -> fallback returns sym)
+        [[-1.0, -1.0, 0.0], [-1.0, -2.0, -1.0], [0.0, -1.0, -1.0]],
+        # near-singular NSD inside tol = trace * 1e-4 margin (fallback returns sym)
+        [[-2.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0e-5]],
+        # indefinite failing at b00 <= 0
+        [[0.5, 0.1, -0.2], [0.1, -3.0, 0.3], [-0.2, 0.3, -2.0]],
+        # indefinite failing at p1 <= 0
+        [[-1.0, 2.0, 0.0], [2.0, -1.0, 0.0], [0.0, 0.0, -2.0]],
+        # indefinite failing at p2 <= 0
+        [[-2.0, 0.5, 1.5], [0.5, -2.0, 1.5], [1.5, 1.5, -1.0]],
+        # positive definite (trace < 0 -> clamped to zero)
+        [[2.0, 0.3, -0.1], [0.3, 1.5, 0.2], [-0.1, 0.2, 1.0]],
+      ],
+      dtype=np.float32,
+    )
+    deriv_wp = wp.array(cases, dtype=wp.mat33)
+    out_wp = wp.array(np.full_like(cases, np.inf), dtype=wp.mat33)
+    wp.launch(_drag_dissipative_kernel, dim=len(cases), inputs=[deriv_wp], outputs=[out_wp])
+    actual = out_wp.numpy()
+
+    # fast path, zero and diagonal NSD cases return sym unchanged
+    for i in (0, 1, 3):
+      np.testing.assert_array_equal(actual[i], 0.5 * (cases[i] + cases[i].T), err_msg=f"case {i}")
+
+    cases64 = cases.astype(np.float64)
+    for i, mat in enumerate(cases64):
+      sym = 0.5 * (mat + mat.T)
+      eigval, eigvec = np.linalg.eigh(sym)
+      expected = eigvec @ np.diag(np.minimum(eigval, 0.0)) @ eigvec.T
+      np.testing.assert_allclose(actual[i], expected, atol=1e-5, rtol=1e-5, err_msg=f"case {i}")
 
   @parameterized.parameters(1, 2)
   def test_discrete_muscle_and_actuator_damping(self, nworld):
