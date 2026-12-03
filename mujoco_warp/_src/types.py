@@ -1734,6 +1734,8 @@ class Model:
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
     ipc_flex_error: IPC 2D flex topology validation error code (0 if valid)
     ipc_max_pin_dofs: maximum carrier-chain DOFs on any pinned 2D flex vertex
+    ipc_max_ngv: upper bound on static geom corner features per world for IPC
+    ipc_max_nge: upper bound on static geom edge features per world for IPC
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
     has_cylinder_geom: whether the model contains cylinder geoms
     has_plane_geom: whether the model contains plane geoms
@@ -2359,6 +2361,8 @@ class Model:
   has_unsupported_flex_interp: bool
   ipc_flex_error: int
   ipc_max_pin_dofs: int
+  ipc_max_ngv: int
+  ipc_max_nge: int
   has_ellipsoid_geom: bool
   has_cylinder_geom: bool
   has_plane_geom: bool

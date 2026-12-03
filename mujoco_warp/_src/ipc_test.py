@@ -2063,8 +2063,8 @@ class IpcTest(parameterized.TestCase):
     wp.launch(
       ipc._ipc_init_ws_kernel,
       dim=(2, 1),
-      inputs=[True, rownnz, rowadr, saved_nefc, world_done],
-      outputs=[qacc_warmstart, ws_entry, ws_done, active_count, active_nnz, ws_cond, ws_iter],
+      inputs=[True, qacc_warmstart, rownnz, rowadr, saved_nefc, world_done],
+      outputs=[ws_entry, ws_done, active_count, active_nnz, ws_cond, ws_iter],
     )
     np.testing.assert_array_equal(active_nnz.numpy(), [9, 8])
 

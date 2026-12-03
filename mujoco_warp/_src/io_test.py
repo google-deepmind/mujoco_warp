@@ -3621,6 +3621,31 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(d.flexvert_lambda.numpy(), np.zeros_like(test_lambda))
     np.testing.assert_array_equal(d.flexvert_conage.numpy(), np.zeros_like(test_conage))
 
+  def test_ipc_static_geom_feature_bounds(self):
+    """Test that put_model computes tight static-geom IPC corner/edge bounds."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
+        </asset>
+        <worldbody>
+          <geom type="box" size=".1 .1 .1"/>
+          <geom type="capsule" size=".05 .1"/>
+          <geom type="mesh" mesh="tet"/>
+          <geom type="box" size=".1 .1 .1" contype="0" conaffinity="0"/>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom type="mesh" mesh="tet"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    # Only static colliding geoms count: box (8, 12) + capsule (2, 1) + tet mesh (4, 12)
+    self.assertEqual(m.ipc_max_ngv, 8 + 2 + 4)
+    self.assertEqual(m.ipc_max_nge, 12 + 1 + 12)
+
 
 if __name__ == "__main__":
   wp.init()

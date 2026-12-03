@@ -359,6 +359,7 @@ _FLEX_IPC_CASES = (
     overrides={"opt.solver": "CG"},
     covers=(
       "ipc._ipc_add_friction_force_kernel",
+      "ipc._ipc_eval_row_force_sparse_kernel",
       "ipc._ipc_merge_claimed_kernel",
       "ipc._ipc_seed_lambda_engage_kernel",
       "ipc._ipc_seed_lambda_one_sided_wsum_kernel",

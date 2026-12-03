@@ -961,6 +961,30 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         raise ValueError(types.IPC_FLEX_ERRORS[ipc_flex_error])
   m.ipc_flex_error = ipc_flex_error
   m.ipc_max_pin_dofs = ipc_max_pin_dofs
+  ipc_max_ngv = 0
+  ipc_max_nge = 0
+  for gi in range(mjm.ngeom):
+    if int(mjm.body_weldid[int(mjm.geom_bodyid[gi])]) != 0:
+      continue
+    if (int(mjm.geom_contype[gi]) | int(mjm.geom_conaffinity[gi])) == 0:
+      continue
+    gt = int(mjm.geom_type[gi])
+    if gt == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
+      ipc_max_ngv += 2
+      ipc_max_nge += 1
+    elif gt == int(mujoco.mjtGeom.mjGEOM_BOX):
+      ipc_max_ngv += 8
+      ipc_max_nge += 12
+    elif gt == int(mujoco.mjtGeom.mjGEOM_MESH):
+      mid = int(mjm.geom_dataid[gi])
+      if mid >= 0:
+        ipc_max_ngv += int(mjm.mesh_vertnum[mid])
+        pa = int(mjm.mesh_polyadr[mid])
+        pn = int(mjm.mesh_polynum[mid])
+        if pn > 0:
+          ipc_max_nge += int(mjm.mesh_polyvertnum[pa : pa + pn].sum())
+  m.ipc_max_ngv = ipc_max_ngv
+  m.ipc_max_nge = ipc_max_nge
   m.nmaxcondim = np.concatenate(condim_arrays).max()
   m.nmaxpyramid = np.maximum(1, 2 * (m.nmaxcondim - 1))
   m.has_sdf_geom = (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any()

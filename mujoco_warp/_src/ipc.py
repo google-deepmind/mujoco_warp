@@ -245,15 +245,10 @@ def _pair_standoff_and_mu(
 
 
 @wp.func
-def _cnt_exp(cnt: int) -> int:
-  """Maps signed contact age counter to decay exponent (ipc_cntExp)."""
-  return cnt if cnt >= 0 else wp.max(0, -cnt - 6)
-
-
-@wp.func
 def _ipc_penalty_scale(mu: float, cnt: int) -> float:
   """Computes decayed augmented-Lagrangian penalty stiffness mu * IPC_DECAY^cexp."""
-  return mu * wp.pow(IPC_DECAY, float(_cnt_exp(cnt)))
+  cexp = cnt if cnt >= 0 else wp.max(0, -cnt - 6)
+  return mu * wp.pow(IPC_DECAY, float(cexp))
 
 
 @wp.func
@@ -1003,10 +998,6 @@ def _ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
     )
 
 
-# upper bound on slide joints in the carrier chain of a pinned flex vertex
-IPC_MAX_PIN_CHAIN = 16
-
-
 def _get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
   """Allocates GPU workspace arrays for IPC and initializes static topology.
 
@@ -1024,9 +1015,9 @@ def _get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
   nedge = max(m.nflexedge, 1)
   nconmax = max(d.naconmax // d.nworld, 1)
   nccdmax = max(d.naccdmax // d.nworld, 1)
-  max_pin_dofs = max(m.nflexvert * min(m.njnt, IPC_MAX_PIN_CHAIN), 1)
-  max_ngv = max(m.ngeom * max(8, m.nmeshvert), 1)
-  max_nge = max(m.ngeom * max(12, m.nmeshpolyvert), 1)
+  max_pin_dofs = max(m.nflexvert * m.ipc_max_pin_dofs, 1)
+  max_ngv = max(m.ipc_max_ngv, 1)
+  max_nge = max(m.ipc_max_nge, 1)
   max_aset = nconmax if m.nflexvert > 0 else 1
   max_cand = nccdmax if m.nflexvert > 0 else 1
   fric_max_dof = max(min(m.nv, 4 * max(3, m.ipc_max_pin_dofs)), 1)
@@ -1196,6 +1187,8 @@ _SORT_IDX2 = 3
 _SORT_IDX1 = 4
 _SORT_IDX0 = 5
 _SORT_WORLD_TYPE_GEOM = 6
+_SORT_GEOM = 7
+_SORT_WORLD_TYPE = 8
 _SORT_PAD = 2147483647
 
 
@@ -1234,6 +1227,14 @@ def _ipc_sort_aset_key_kernel(
     key = (w * 8 + 7) * geom_base
     if i < n:
       key = (w * 8 + ret_type[w, i]) * geom_base + ret_geom[w, i] + 1
+  elif mode == _SORT_GEOM:
+    if i < n:
+      key = ret_geom[w, i] + 1
+  elif mode == _SORT_WORLD_TYPE:
+    # world most significant, so each world's cap slots return in place
+    key = w * 8 + 7
+    if i < n:
+      key = w * 8 + ret_type[w, i]
   elif i < n:
     idx = _canon_idx(ret_type[w, i], ret_idx[w, i])
     if mode == _SORT_IDX23:
@@ -1336,10 +1337,14 @@ def _ipc_sort_aset(m: Model, d: Data, ws: IpcWorkspace):
   idx_base = max(m.nflexvert, m.nflexedge, m.nflexelem, ws.max_ngv, ws.max_nge) + 1
   geom_base = m.ngeom + 2
   if idx_base * idx_base < _SORT_PAD:
-    modes = [_SORT_IDX23, _SORT_IDX01, _SORT_WORLD_TYPE_GEOM]
+    modes = [_SORT_IDX23, _SORT_IDX01]
   else:
-    modes = [_SORT_IDX3, _SORT_IDX2, _SORT_IDX1, _SORT_IDX0, _SORT_WORLD_TYPE_GEOM]
+    modes = [_SORT_IDX3, _SORT_IDX2, _SORT_IDX1, _SORT_IDX0]
     idx_base = 0
+  if d.nworld * 8 * geom_base < _SORT_PAD:
+    modes.append(_SORT_WORLD_TYPE_GEOM)
+  else:
+    modes.extend([_SORT_GEOM, _SORT_WORLD_TYPE])
   for mode in modes:
     wp.launch(
       _ipc_sort_aset_key_kernel,
@@ -2612,11 +2617,14 @@ def _ipc_clear_flexvert_lambda_kernel(
   world_done: wp.array[int],
   # Data out:
   flexvert_lambda_out: wp.array2d[float],
+  # Out:
+  vert_loaded_out: wp.array2d[int],
 ):
   worldid, v = wp.tid()
   if world_done[worldid] != 0:
     return
   flexvert_lambda_out[worldid, v] = 0.0
+  vert_loaded_out[worldid, v] = 0
 
 
 @wp.kernel
@@ -2957,44 +2965,72 @@ def _ipc_eval_row_force_dense_kernel(
 
 
 @wp.kernel
-def _ipc_eval_row_force_sparse_kernel(
-  # Data in:
-  nefc_in: wp.array[int],
-  efc_J_rownnz_in: wp.array2d[int],
-  efc_J_rowadr_in: wp.array2d[int],
-  efc_J_colind_in: wp.array3d[int],
-  efc_J_in: wp.array3d[float],
-  efc_force_in: wp.array2d[float],
+def _ipc_zero_qfrc_rows_kernel(
   # In:
-  saved_nefc: wp.array[int],
   ws_done: wp.array[int],
   # Out:
   qfrc_rows_out: wp.array2d[float],
 ):
-  worldid = wp.tid()
+  worldid, dofid = wp.tid()
   if ws_done[worldid] != 0:
     return
-  for i in range(qfrc_rows_out.shape[1]):
-    qfrc_rows_out[worldid, i] = 0.0
-  njmax = efc_force_in.shape[1]
-  nefc0 = wp.min(saved_nefc[worldid], njmax)
-  nefc1 = wp.min(nefc_in[worldid], njmax)
-  for r in range(nefc0, nefc1):
+  qfrc_rows_out[worldid, dofid] = 0.0
+
+
+@cache_kernel
+def _ipc_eval_row_force_sparse_kernel(max_records: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Data in:
+    nefc_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_force_in: wp.array2d[float],
+    # In:
+    saved_nefc: wp.array[int],
+    ws_done: wp.array[int],
+    # Out:
+    qfrc_rows_out: wp.array2d[float],
+  ):
+    worldid, r = wp.tid()
+    if ws_done[worldid] != 0:
+      return
+    njmax = efc_force_in.shape[1]
+    nefc0 = wp.min(saved_nefc[worldid], njmax)
+    nefc1 = wp.min(nefc_in[worldid], njmax)
+    if r < nefc0 or r >= nefc1:
+      return
     f = efc_force_in[worldid, r]
     if f == 0.0:
-      continue
+      return
     adr = efc_J_rowadr_in[worldid, r]
     for a in range(efc_J_rownnz_in[worldid, r]):
       col = efc_J_colind_in[worldid, 0, adr + a]
-      qfrc_rows_out[worldid, col] += efc_J_in[worldid, 0, adr + a] * f
+      wp.atomic_add(qfrc_rows_out, worldid, col, efc_J_in[worldid, 0, adr + a] * f)
+
+  return kernel
 
 
 def _efc_row_force(m: Model, d: Data, ws: IpcWorkspace):
   """Accumulates generalized constraint forces from published IPC rows (ipc_efcRowForce)."""
   if m.is_sparse:
+    det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     wp.launch(
-      _ipc_eval_row_force_sparse_kernel,
-      dim=d.nworld,
+      _ipc_zero_qfrc_rows_kernel,
+      dim=(d.nworld, m.nv),
+      inputs=[ws.ws_done],
+      outputs=[ws.qfrc_rows],
+    )
+    wp.launch(
+      _ipc_eval_row_force_sparse_kernel(ws.fric_max_dof if det_atomics else 0, det_atomics),
+      dim=(d.nworld, d.njmax),
       inputs=[
         d.nefc,
         d.efc.J_rownnz,
@@ -3038,9 +3074,8 @@ def _ipc_flexvert_age_step_kernel(
   # Model:
   flex_dim: wp.array[int],
   flex_vertflexid: wp.array[int],
-  # Data in:
-  flexvert_lambda_in: wp.array2d[float],
   # In:
+  vert_loaded_in: wp.array2d[int],
   world_done: wp.array[int],
   # Data out:
   flexvert_conage_out: wp.array2d[int],
@@ -3052,7 +3087,7 @@ def _ipc_flexvert_age_step_kernel(
     return
   flexvert_conage_out[worldid, v] = _ipc_age_step(
     flexvert_conage_out[worldid, v],
-    flexvert_lambda_in[worldid, v] > 0.0,
+    vert_loaded_in[worldid, v] != 0,
   )
 
 
@@ -3219,13 +3254,12 @@ def _ipc_init_ws_kernel(
   # Model:
   is_sparse: bool,
   # Data in:
+  qacc_warmstart_in: wp.array2d[float],
   efc_J_rownnz_in: wp.array2d[int],
   efc_J_rowadr_in: wp.array2d[int],
   # In:
   saved_nefc: wp.array[int],
   world_done_in: wp.array[int],
-  # Data out:
-  qacc_warmstart_out: wp.array2d[float],
   # Out:
   ws_entry_out: wp.array2d[float],
   ws_done_out: wp.array[int],
@@ -3235,7 +3269,7 @@ def _ipc_init_ws_kernel(
   ws_iter_out: wp.array[int],
 ):
   worldid, dofid = wp.tid()
-  ws_entry_out[worldid, dofid] = qacc_warmstart_out[worldid, dofid]
+  ws_entry_out[worldid, dofid] = qacc_warmstart_in[worldid, dofid]
   if dofid == 0:
     ws_done_out[worldid] = world_done_in[worldid]
     active_count_out[worldid] = 0
@@ -3793,6 +3827,7 @@ def _ipc_update_lambda_kernel(deterministic: bool = False):
     # Data out:
     flexvert_lambda_out: wp.array2d[float],
     # Out:
+    vert_loaded_out: wp.array2d[int],
     aset_lam_out: wp.array2d[float],
     aset_cnt_out: wp.array2d[int],
   ):
@@ -3826,6 +3861,7 @@ def _ipc_update_lambda_kernel(deterministic: bool = False):
       liv = pair_liv[worldid, s]
       lcw = pair_lcw[worldid, s]
       for p in range(lniv):
+        vert_loaded_out[worldid, liv[p]] = 1
         wp.atomic_add(flexvert_lambda_out, worldid, liv[p], lam * wp.abs(lcw[p]))
 
   return kernel
@@ -3838,7 +3874,7 @@ def _flex_lam_update(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
     _ipc_clear_flexvert_lambda_kernel,
     dim=(d.nworld, m.nflexvert),
     inputs=[ws.world_done],
-    outputs=[d.flexvert_lambda],
+    outputs=[d.flexvert_lambda, ws.vert_nnew],
   )
   wp.launch(
     _ipc_update_lambda_kernel(det_atomics),
@@ -3857,7 +3893,7 @@ def _flex_lam_update(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
       ws.xfree,
       ws.world_done,
     ],
-    outputs=[d.flexvert_lambda, ws.aset_lam, ws.aset_cnt],
+    outputs=[d.flexvert_lambda, ws.vert_nnew, ws.aset_lam, ws.aset_cnt],
   )
   wp.launch(
     _ipc_flexvert_age_step_kernel,
@@ -3865,7 +3901,7 @@ def _flex_lam_update(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
     inputs=[
       m.flex_dim,
       m.flex_vertflexid,
-      d.flexvert_lambda,
+      ws.vert_nnew,
       ws.world_done,
     ],
     outputs=[d.flexvert_conage],
@@ -4003,73 +4039,6 @@ def _ipc_check_outer_done_kernel(
     outer_cond_out[0] = 0 if (all_done == 1 or it >= outer_cap) else 1
 
 
-def _eval_efc_energy(
-  m: Model,
-  d: Data,
-  nefc_in: wp.array[int],
-  qacc_in: wp.array2d[float],
-  skip_world: wp.array[int],
-  out_energy: wp.array[float],
-):
-  """Accumulates scaled EFC primal cost over rows [0, nefc_in) into out_energy."""
-  wp.launch_tiled(
-    _ipc_eval_merit_native_efc_kernel(m.is_sparse),
-    dim=d.nworld,
-    inputs=[
-      m.nv,
-      m.opt.impratio_invsqrt,
-      d.contact.friction,
-      d.contact.dim,
-      d.contact.efc_address,
-      d.efc.type,
-      d.efc.id,
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.efc.D,
-      d.efc.aref,
-      d.efc.frictionloss,
-      d.nacon,
-      nefc_in,
-      m.opt.timestep,
-      qacc_in,
-      skip_world,
-    ],
-    outputs=[out_energy],
-    block_dim=m.block_dim.ipc_merit,
-  )
-
-
-def _eval_gauss_and_efc_energy(
-  m: Model,
-  d: Data,
-  ws: IpcWorkspace,
-  nefc_in: wp.array[int],
-  qacc_in: wp.array2d[float],
-  skip_world: wp.array[int],
-  out_energy: wp.array[float],
-):
-  """Evaluates M*da, Gauss energy, and scaled EFC primal energy over [0, nefc_in)."""
-  sctx = ws.solver_ctx
-  derivative.eff_mul_m(
-    m,
-    d,
-    ws.M_da,
-    ws.da,
-    efm_con=sctx.efm_con,
-    flex_scratch=sctx.flex_scratch,
-  )
-  wp.launch_tiled(
-    _ipc_eval_gauss_energy_kernel,
-    dim=d.nworld,
-    inputs=[m.nv, m.opt.timestep, ws.da, ws.M_da, skip_world],
-    outputs=[out_energy],
-    block_dim=m.block_dim.ipc_merit,
-  )
-  _eval_efc_energy(m, d, nefc_in, qacc_in, skip_world, out_energy)
-
-
 @event_scope
 def _eval_merit_energy(
   m: Model,
@@ -4096,7 +4065,48 @@ def _eval_merit_energy(
     ],
     outputs=[ws.da, qacc_eval],
   )
-  _eval_gauss_and_efc_energy(m, d, ws, ws.saved_nefc, qacc_eval, skip_world, out_energy)
+  derivative.eff_mul_m(
+    m,
+    d,
+    ws.M_da,
+    ws.da,
+    efm_con=ws.solver_ctx.efm_con,
+    flex_scratch=ws.solver_ctx.flex_scratch,
+  )
+  wp.launch_tiled(
+    _ipc_eval_gauss_energy_kernel,
+    dim=d.nworld,
+    inputs=[m.nv, m.opt.timestep, ws.da, ws.M_da, skip_world],
+    outputs=[out_energy],
+    block_dim=m.block_dim.ipc_merit,
+  )
+  wp.launch_tiled(
+    _ipc_eval_merit_native_efc_kernel(m.is_sparse),
+    dim=d.nworld,
+    inputs=[
+      m.nv,
+      m.opt.impratio_invsqrt,
+      d.contact.friction,
+      d.contact.dim,
+      d.contact.efc_address,
+      d.efc.type,
+      d.efc.id,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      d.nacon,
+      ws.saved_nefc,
+      m.opt.timestep,
+      qacc_eval,
+      skip_world,
+    ],
+    outputs=[out_energy],
+    block_dim=m.block_dim.ipc_merit,
+  )
   wp.launch_tiled(
     _ipc_eval_merit_contact_kernel,
     dim=d.nworld,
@@ -4368,13 +4378,13 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       dim=(d.nworld, m.nv),
       inputs=[
         m.is_sparse,
+        d.qacc_warmstart,
         d.efc.J_rownnz,
         d.efc.J_rowadr,
         ws.saved_nefc,
         ws.world_done,
       ],
       outputs=[
-        d.qacc_warmstart,
         ws.ws_entry,
         ws.ws_done,
         ws.active_count,
