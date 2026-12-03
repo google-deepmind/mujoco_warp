@@ -778,10 +778,11 @@ def efc_row_cost(efc_type: int, D: float, fl: float, jar: float) -> float:
   if efc_type == int(types.ConstraintType.EQUALITY):
     return 0.5 * D * jar * jar
   if efc_type == int(types.ConstraintType.FRICTION_DOF) or efc_type == int(types.ConstraintType.FRICTION_TENDON):
-    if jar <= -math.safe_div(fl, D):
-      return fl * (-0.5 * math.safe_div(fl, D) - jar)
-    if jar >= math.safe_div(fl, D):
-      return fl * (-0.5 * math.safe_div(fl, D) + jar)
+    fl_over_D = math.safe_div(fl, D)
+    if jar <= -fl_over_D:
+      return fl * (-0.5 * fl_over_D - jar)
+    if jar >= fl_over_D:
+      return fl * (-0.5 * fl_over_D + jar)
     return 0.5 * D * jar * jar
   return 0.5 * D * jar * jar if jar < 0.0 else 0.0
 

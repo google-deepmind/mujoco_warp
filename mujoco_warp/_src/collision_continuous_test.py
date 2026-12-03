@@ -1203,16 +1203,19 @@ class ContinuousCollisionTest(parameterized.TestCase):
     cc.ipc_update_geom_features(m, d, ws)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, 3.0 * ipc.IPC_GHAT, ipc.IPC_GHAT)
 
+    ngv_np = ws.ngv.numpy()
+    nge_np = ws.nge.numpy()
+    ncand_np = ws.ncand.numpy()
     for w in range(nworld):
-      self.assertEqual(int(ws.ngv.numpy()[w]), 8)
-      self.assertEqual(int(ws.nge.numpy()[w]), 0)
-    ncand0 = int(ws.ncand.numpy()[0])
+      self.assertEqual(int(ngv_np[w]), 8)
+      self.assertEqual(int(nge_np[w]), 0)
+    ncand0 = int(ncand_np[0])
     types0 = ws.cand_type.numpy()[0, :ncand0]
     self.assertGreater(int((types0 == int(cc.FlexPairType.GEOM_CORNER_TRI)).sum()), 0)
     self.assertEqual(int((types0 == int(cc.FlexPairType.FLEX_VERT_GEOM)).sum()), 0)
     self.assertEqual(int((types0 == int(cc.FlexPairType.FLEX_EDGE_EDGE)).sum()), 0)
     if nworld == 2:
-      self.assertEqual(int(ws.ncand.numpy()[1]), 0)
+      self.assertEqual(int(ncand_np[1]), 0)
 
 
 if __name__ == "__main__":

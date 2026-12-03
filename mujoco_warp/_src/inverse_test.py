@@ -493,6 +493,7 @@ class InverseTest(parameterized.TestCase):
     mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_INVDISCRETE
     m.opt.enableflags |= mjw.EnableBit.INVDISCRETE
     mujoco.mj_forward(mjm, mjd)
+    d.qacc.fill_(wp.inf)
     mjw.forward(m, d)
     _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
     with self.assertRaisesRegex(ValueError, "discrete inverse dynamics is not supported with flag ipc"):

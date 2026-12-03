@@ -34,31 +34,6 @@ from mujoco_warp._src.types import vec5
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
-@wp.kernel
-def flex_bvh_refit(
-  # Model:
-  nbvhstatic: int,
-  bvh_child: wp.array[wp.vec2i],
-  flex_bvhadr: wp.array[int],
-  flex_bvhflexid: wp.array[int],
-  # In:
-  level: wp.array[int],
-  # Out:
-  bvh_lower_out: wp.array2d[wp.vec3],
-  bvh_upper_out: wp.array2d[wp.vec3],
-):
-  worldid, levelid = wp.tid()
-
-  bvhid = level[levelid]
-  nodeid = bvhid - nbvhstatic
-  child = bvh_child[bvhid]
-  adr = flex_bvhadr[flex_bvhflexid[nodeid]] - nbvhstatic
-  child1 = adr + child[0]
-  child2 = adr + child[1]
-  bvh_lower_out[worldid, nodeid] = wp.min(bvh_lower_out[worldid, child1], bvh_lower_out[worldid, child2])
-  bvh_upper_out[worldid, nodeid] = wp.max(bvh_upper_out[worldid, child1], bvh_upper_out[worldid, child2])
-
-
 def speculative_enabled(m: Model) -> bool:
   """Return True when speculative contacts are enabled on the model."""
   return bool(m.opt.enableflags & EnableBit.SPECULATIVE) and not bool(m.opt.disableflags & DisableBit.NATIVECCD)
@@ -867,6 +842,31 @@ def allocate_multiccd_scratch(ctx: CollisionContext, naccdmax: int, npolygonmax:
   ctx.multiccd_endvert = wp.empty(shape=(naccdmax, nmeshdegmax), dtype=wp.vec3)
   ctx.multiccd_face1 = wp.empty(shape=(naccdmax, npolygonmax), dtype=wp.vec3)
   ctx.multiccd_face2 = wp.empty(shape=(naccdmax, npolygonmax), dtype=wp.vec3)
+
+
+@wp.kernel
+def flex_bvh_refit(
+  # Model:
+  nbvhstatic: int,
+  bvh_child: wp.array[wp.vec2i],
+  flex_bvhadr: wp.array[int],
+  flex_bvhflexid: wp.array[int],
+  # In:
+  level: wp.array[int],
+  # Out:
+  bvh_lower_out: wp.array2d[wp.vec3],
+  bvh_upper_out: wp.array2d[wp.vec3],
+):
+  worldid, levelid = wp.tid()
+
+  bvhid = level[levelid]
+  nodeid = bvhid - nbvhstatic
+  child = bvh_child[bvhid]
+  adr = flex_bvhadr[flex_bvhflexid[nodeid]] - nbvhstatic
+  child1 = adr + child[0]
+  child2 = adr + child[1]
+  bvh_lower_out[worldid, nodeid] = wp.min(bvh_lower_out[worldid, child1], bvh_lower_out[worldid, child2])
+  bvh_upper_out[worldid, nodeid] = wp.max(bvh_upper_out[worldid, child1], bvh_upper_out[worldid, child2])
 
 
 def create_collision_context(naconmax: int) -> CollisionContext:

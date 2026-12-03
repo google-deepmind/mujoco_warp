@@ -970,7 +970,7 @@ def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
     outputs=[ws.fric_worldid, ws.fric_nworld],
   )
   ws.edge_elem.fill_(1 << 30)
-  if m.nflexelem > 0 and m.flex_elemedge.shape[0] > 0:
+  if m.flex_elemedge.shape[0] > 0:
     wp.launch(
       _ipc_init_edge_elem_kernel,
       dim=m.nflexelem,
@@ -3797,7 +3797,7 @@ def _ipc_update_lambda_kernel(deterministic: bool = False):
         xfree,
         worldid,
       )
-      active = craw - lam / mu <= 0.0
+      active = craw - math.safe_div(lam, mu) <= 0.0
       lam = wp.max(0.0, lam - craw * mu) if active else 0.0
       aset_lam_out[worldid, s] = lam
       aset_cnt_out[worldid, s] = _ipc_age_step(aset_cnt_out[worldid, s], active)

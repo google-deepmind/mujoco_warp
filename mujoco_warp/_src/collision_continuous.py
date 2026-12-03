@@ -1496,39 +1496,6 @@ def ipc_cand_vert_geom_kernel(warn_overflow: int):
   return kernel
 
 
-@wp.func
-def _geom_feat_pair_setup(
-  # Model:
-  geom_type: wp.array[int],
-  geom_contype: wp.array[int],
-  geom_conaffinity: wp.array[int],
-  geom_size: wp.array2d[wp.vec3],
-  # In:
-  pt: int,
-  idx: wp.vec4i,
-  gi: int,
-  fc: int,
-  fa: int,
-  worldid: int,
-  rad: wp.array[float],
-  ghat: float,
-  feat_lo: wp.vec3,
-  feat_hi: wp.vec3,
-  flex_lo: wp.vec3,
-  flex_hi: wp.vec3,
-  reach: float,
-) -> wp.vec3:
-  """Filters a static geom-feature vs flex pair; returns (bo, band, fr) or (-1, 0, 0) on reject."""
-  if _mask_filtered(fc, fa, geom_contype[gi], geom_conaffinity[gi]):
-    return wp.vec3(-1.0, 0.0, 0.0)
-  bo_band = _pair_bo_and_band(pt, idx, rad, ghat)
-  bo = bo_band[0]
-  fr = _feat_radius(geom_type[gi], geom_size[worldid % geom_size.shape[0], gi])
-  if _aabb_separated(feat_lo, feat_hi, flex_lo, flex_hi, bo + reach + fr):
-    return wp.vec3(-1.0, 0.0, 0.0)
-  return wp.vec3(bo, bo_band[1], fr)
-
-
 @cache_kernel
 def ipc_cand_corner_tri_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
@@ -1588,44 +1555,28 @@ def ipc_cand_corner_tri_kernel(warn_overflow: int):
     tri_min = wp.min(wp.min(p1, p2), p3)
     tri_max = wp.max(wp.max(p1, p2), p3)
     reach = thresh_geom + fsweep[worldid, f]
+    bo = rad[v0]
+    band = wp.min(ghat, bo)
 
     nc = wp.min(ngv[worldid], geom_corners.shape[1])
     for c_i in range(nc):
       gi = corner_geom[worldid, c_i]
-      idx = wp.vec4i(c_i, v0, v1, v2)
+      if _mask_filtered(fc, fa, geom_contype[gi], geom_conaffinity[gi]):
+        continue
+      fr = _feat_radius(geom_type[gi], geom_size[worldid % geom_size.shape[0], gi])
       corner = geom_corners[worldid, c_i]
-      params = _geom_feat_pair_setup(
-        geom_type,
-        geom_contype,
-        geom_conaffinity,
-        geom_size,
-        int(FlexPairType.GEOM_CORNER_TRI),
-        idx,
-        gi,
-        fc,
-        fa,
-        worldid,
-        rad,
-        ghat,
-        corner,
-        corner,
-        tri_min,
-        tri_max,
-        reach,
-      )
-      if params[0] < 0.0:
+      if _aabb_separated(corner, corner, tri_min, tri_max, bo + reach + fr):
         continue
 
       d_val, _cp, _w = pt_tri_dist(corner, p1, p2, p3)
-
       _add_cand_geom(
         worldid,
         int(FlexPairType.GEOM_CORNER_TRI),
-        idx,
+        wp.vec4i(c_i, v0, v1, v2),
         gi,
-        d_val - params[2],
-        params[0],
-        params[1],
+        d_val - fr,
+        bo,
+        band,
         reach,
         dl,
         wp.static(bool(warn_overflow & OverflowType.BROADPHASE)),
@@ -1696,45 +1647,29 @@ def ipc_cand_geom_edge_edge_kernel(warn_overflow: int):
     seg_min = wp.min(p1, p2)
     seg_max = wp.max(p1, p2)
     reach = thresh_geom + fsweep[worldid, f]
+    bo = rad[v0]
+    band = wp.min(ghat, bo)
 
     ne = wp.min(nge[worldid], geom_edges.shape[1])
     for e_i in range(ne):
       gi = edge_geom[worldid, e_i]
-      idx = wp.vec4i(e_i, v0, v1, 0)
+      if _mask_filtered(fc, fa, geom_contype[gi], geom_conaffinity[gi]):
+        continue
+      fr = _feat_radius(geom_type[gi], geom_size[worldid % geom_size.shape[0], gi])
       eg0 = geom_edges[worldid, e_i, 0]
       eg1 = geom_edges[worldid, e_i, 1]
-      params = _geom_feat_pair_setup(
-        geom_type,
-        geom_contype,
-        geom_conaffinity,
-        geom_size,
-        int(FlexPairType.GEOM_EDGE_EDGE),
-        idx,
-        gi,
-        fc,
-        fa,
-        worldid,
-        rad,
-        ghat,
-        wp.min(eg0, eg1),
-        wp.max(eg0, eg1),
-        seg_min,
-        seg_max,
-        reach,
-      )
-      if params[0] < 0.0:
+      if _aabb_separated(wp.min(eg0, eg1), wp.max(eg0, eg1), seg_min, seg_max, bo + reach + fr):
         continue
 
       d_val, _cp1, _cp2, _s, _t = seg_seg_dist(eg0, eg1, p1, p2)
-
       _add_cand_geom(
         worldid,
         int(FlexPairType.GEOM_EDGE_EDGE),
-        idx,
+        wp.vec4i(e_i, v0, v1, 0),
         gi,
-        d_val - params[2],
-        params[0],
-        params[1],
+        d_val - fr,
+        bo,
+        band,
         reach,
         dl,
         wp.static(bool(warn_overflow & OverflowType.BROADPHASE)),

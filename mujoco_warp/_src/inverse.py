@@ -126,10 +126,10 @@ def discrete_acc(m: Model, d: Data, qacc: wp.array2d[float]):
     d: The data object containing the current state and output arrays.
     qacc: Acceleration.
   """
-  qfrc = wp.empty((d.nworld, m.nv), dtype=float)
-
   if m.opt.enableflags & EnableBit.IPC:
     raise ValueError("discrete inverse dynamics is not supported with flag ipc")
+
+  qfrc = wp.empty((d.nworld, m.nv), dtype=float)
 
   if m.opt.integrator == IntegratorType.RK4:
     raise NotImplementedError("discrete inverse dynamics is not supported by RK4 integrator")
@@ -189,8 +189,6 @@ def discrete_acc(m: Model, d: Data, qacc: wp.array2d[float]):
     # including the bias (gyroscopic) derivative
     forward.implicit_free_body(m, d, free_block, d.qacc, qfrc, solve=False)
   elif m.opt.integrator == IntegratorType.DISCRETE:
-    if m.opt.enableflags & EnableBit.IPC:
-      raise ValueError("discrete inverse dynamics is not supported with flag ipc")
     # Under discrete, qacc is already the discrete step map: INVDISCRETE is implied.
     wp.copy(qacc, d.qacc)
     return

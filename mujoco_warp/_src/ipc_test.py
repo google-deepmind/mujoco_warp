@@ -1624,8 +1624,10 @@ class IpcTest(parameterized.TestCase):
       qpos[1, 2] += 0.001
       d.qpos.assign(qpos)
 
-    for _ in range(5):
+    with wp.ScopedCapture() as capture:
       mjw.step(m, d)
+    for _ in range(5):
+      wp.capture_launch(capture.graph)
 
     ws = ipc.get_ipc_workspace(m, d)
     ws.naset.fill_(-1)
@@ -2304,7 +2306,7 @@ class IpcTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option timestep="0.004" gravity="0 0 -9.81" integrator="discrete" solver="CG" iterations="400">
+        <option timestep="0.004" integrator="discrete" solver="CG" iterations="400">
           <flag ipc="enable"/>
         </option>
         <worldbody>
@@ -2374,9 +2376,11 @@ class IpcTest(parameterized.TestCase):
       qvel = d.qvel.numpy()
       qvel[1, 0::3] = 0.3
       d.qvel.assign(qvel)
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
     for _ in range(10):
       mujoco.mj_step(mjm, mjd)
-      mjw.step(m, d)
+      wp.capture_launch(capture.graph)
     # Higher-priority condim=1 floor overrides cloth condim=3, leaving contact frictionless
     np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
     np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=2e-2)
@@ -2407,25 +2411,31 @@ class IpcTest(parameterized.TestCase):
       qpos = d.qpos.numpy()
       qpos[1, 2::3] += 0.005
       d.qpos.assign(qpos)
+    with wp.ScopedCapture() as capture_on:
+      mjw.step(m, d)
     for _ in range(3):
       mujoco.mj_step(mjm, mjd)
-      mjw.step(m, d)
+      wp.capture_launch(capture_on.graph)
     np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
 
     # Toggle IPC off: passive flex contact takes over
     mjm.opt.enableflags &= ~int(mujoco.mjtEnableBit.mjENBL_IPC)
     m.opt.enableflags &= ~int(mjw.EnableBit.IPC)
+    with wp.ScopedCapture() as capture_off:
+      mjw.step(m, d)
     for _ in range(3):
       mujoco.mj_step(mjm, mjd)
-      mjw.step(m, d)
+      wp.capture_launch(capture_off.graph)
     np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
 
     # Toggle IPC back on
     mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_IPC
     m.opt.enableflags |= mjw.EnableBit.IPC
+    with wp.ScopedCapture() as capture_on2:
+      mjw.step(m, d)
     for _ in range(3):
       mujoco.mj_step(mjm, mjd)
-      mjw.step(m, d)
+      wp.capture_launch(capture_on2.graph)
     np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=3e-3)
     if nworld == 2:
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
