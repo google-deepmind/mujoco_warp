@@ -26,6 +26,7 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import render_util
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 
 
 def _assert_eq(a, b, name):
@@ -44,6 +45,16 @@ _CAMERA_TEST_XML = """
     <camera name="cam3" pos="3 0 2" xyaxes="0 1 0 -0.6 0 0.8" resolution="16 16" output="rgb depth"/>
     <geom type="plane" size="5 5 0.1"/>
     <geom type="sphere" size="0.5" pos="0 0 1"/>
+  </worldbody>
+</mujoco>
+"""
+
+# A camera with Kannala-Brandt lens distortion at the origin, looking along +y.
+_LENS_DISTORTION_XML = """
+<mujoco>
+  <worldbody>
+    <camera pos="0 0 0" xyaxes="1 0 0 0 0 1" fovy="{fovy}" projection="fisheye" distortion="{coef}"/>
+    <geom type="sphere" size="0.1" pos="0 2 0"/>
   </worldbody>
 </mujoco>
 """
@@ -111,6 +122,83 @@ class RenderUtilTest(parameterized.TestCase):
       np.allclose(np.array(ortho_offset), [0.0, 0.0, 0.0]),
       "orthographic offset should vary with pixel position",
     )
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  @parameterized.named_parameters(
+    ("equidistant", 90.0, "0 0 0 0", False),
+    ("barrel", 90.0, "-0.05 0.01 -0.002 0.0005", False),
+    ("pincushion", 90.0, "0.1 0.02 0 0", False),
+    ("behind_image_plane", 120.0, "0 0 0 0", False),
+    ("fold_over", 90.0, "-0.5 0 0 0", True),
+  )
+  def test_kannala_brandt_rays(self, fovy: float, coef: str, fold_over: bool):
+    """Rays of a Kannala-Brandt camera are imaged at the centers of their pixels."""
+    width, height = 16, 12
+    mjm = mujoco.MjModel.from_xml_string(_LENS_DISTORTION_XML.format(fovy=fovy, coef=coef))
+    rc = mjw.create_render_context(mjm, cam_res=(width, height))
+    self.assertTrue(rc.has_lens_distortion)
+    ray_tiled = rc.ray.numpy().astype(np.float64)
+    ray = np.zeros((height, width, 3), dtype=np.float64)
+    tile_rows = render_util.TILE_ROWS[rc.backend]
+    for rayid_local in range(width * height):
+      px, py, _ = render_util.tile_pixel(rayid_local, width, height, tile_rows)
+      ray[py, px] = ray_tiled[rayid_local]
+
+    # normalized image coordinates of the pixel centers, with y up
+    half_height = np.tan(0.5 * np.deg2rad(fovy))
+    half_width = half_height * width / height
+    x, y = np.meshgrid(
+      half_width * (2.0 * (np.arange(width) + 0.5) / width - 1.0),
+      half_height * (1.0 - 2.0 * (np.arange(height) + 0.5) / height),
+    )
+
+    def kannala_brandt_radius(theta):
+      k = mjm.cam_distortion[0].astype(np.float64)
+      theta2 = theta * theta
+      return theta * (1.0 + theta2 * (k[0] + theta2 * (k[1] + theta2 * (k[2] + theta2 * k[3]))))
+
+    # pixels see a ray up to the radius where the image folds over itself: the
+    # largest radius reached while the radius increases with the angle
+    radius = kannala_brandt_radius(np.linspace(0.0, np.pi, 100001))
+    decreasing = np.nonzero(np.diff(radius) <= 0.0)[0]
+    self.assertEqual(decreasing.size > 0, fold_over)
+    radius_max = radius[decreasing[0]] if fold_over else radius[-1]
+    valid = np.hypot(x, y) < radius_max
+    self.assertEqual(bool(np.all(valid)), not fold_over)
+    self.assertTrue(np.any(valid))
+    np.testing.assert_array_equal(ray[~valid], 0.0)
+    ray = ray[valid]
+    np.testing.assert_allclose(np.linalg.norm(ray, axis=-1), 1.0, atol=1e-6)
+
+    # image the rays with the Kannala-Brandt model
+    ray_xy = np.linalg.norm(ray[:, :2], axis=-1)
+    radius = kannala_brandt_radius(np.arctan2(ray_xy, -ray[:, 2]))
+    np.testing.assert_allclose(radius * ray[:, 0] / ray_xy, x[valid], atol=1e-5, err_msg="x")
+    np.testing.assert_allclose(radius * ray[:, 1] / ray_xy, y[valid], atol=1e-5, err_msg="y")
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  def test_lens_distortion_context(self):
+    """The render context flags lens distortion for the active cameras only."""
+    mjm = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <camera name="pinhole"/>
+        <camera name="fisheye" projection="fisheye" distortion="0.1"/>
+        <geom type="sphere" size="0.1" pos="0 0 -1"/>
+      </worldbody>
+    </mujoco>
+    """)
+    self.assertTrue(mjw.create_render_context(mjm, cam_res=(8, 8)).has_lens_distortion)
+    self.assertTrue(mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["fisheye"]).has_lens_distortion)
+    self.assertFalse(mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["pinhole"]).has_lens_distortion)
+
+    # perspective lens distortion is not implemented yet
+    mjm.cam_projection[1] = int(types.ProjectionType.PERSPECTIVE)
+    mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["pinhole"])
+    with self.assertRaisesRegex(NotImplementedError, "perspective lens distortion"):
+      mjw.create_render_context(mjm, cam_res=(8, 8))
 
   def test_get_segmentation(self):
     """Tests that get_segmentation extracts MuJoCo-style typed IDs."""

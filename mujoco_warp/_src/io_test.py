@@ -3085,19 +3085,22 @@ class IOTest(parameterized.TestCase):
   # TODO(team): remove version check once mujoco >= 4.0.2 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(
-    '<camera name="c" projection="fisheye"/>',
-    '<camera name="c" projection="perspective" distortion="0.1"/>',
+    ('<worldbody><camera name="c" projection="perspective" distortion="0.1"/></worldbody>', False),
+    (
+      '<worldbody><camera name="c" resolution="4 4"/></worldbody><sensor><rangefinder camera="c"/></sensor>',
+      True,
+    ),
+    (
+      '<worldbody><camera name="c" resolution="4 4"/><site name="s"/></worldbody><sensor><camprojection site="s" camera="c"/></sensor>',
+      True,
+    ),
   )
-  def test_camera_lens_distortion_error(self, camera_xml):
-    """Verify unsupported fisheye projection or distortion raises NotImplementedError."""
-    xml = f"""
-    <mujoco>
-      <worldbody>
-        {camera_xml}
-      </worldbody>
-    </mujoco>
-    """
+  def test_camera_lens_distortion_error(self, body_xml, set_fisheye):
+    """Verify unsupported perspective distortion or fisheye camera sensors raise NotImplementedError."""
+    xml = f"<mujoco>{body_xml}</mujoco>"
     mjm = mujoco.MjModel.from_xml_string(xml)
+    if set_fisheye:
+      mjm.cam_projection[0] = mujoco.mjtProjection.mjPROJ_FISHEYE
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
