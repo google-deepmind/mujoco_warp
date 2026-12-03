@@ -1410,6 +1410,98 @@ class FlexDiffTest(parameterized.TestCase):
     self.assertLess(np.linalg.norm(dq2[1] - ref_a["qpos"][0]) / np.linalg.norm(ref_a["qpos"][0]), 1e-4)
     self.assertLess(np.linalg.norm(dv2[1] - ref_a["qvel"][0]) / np.linalg.norm(ref_a["qvel"][0]), 1e-4)
 
+  @parameterized.parameters(False, True)
+  def test_damping_gate_and_zero_damping_right_hand(self, snh):
+    """Negative/non-finite flex_damping is rejected; flex_damping == 0 returns right-hand D_+."""
+    spec = mujoco.MjSpec.from_string(
+      """
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="CG"><flag contact="disable"/></option>
+        <worldbody>
+          <flexcomp name="soft" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0 0 1" dim="3" mass="1" radius="0.001">
+            <elasticity young="5e3" poisson="0.3" damping="0.02"/><contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    spec.flexes[0].elastic3d = 1 if snh else 0
+    mjm = spec.compile()
+
+    # Static gate (flex_damping.requires_grad=False): rejects negative/non-finite on first step.
+    for label, bad_val, reason in (
+      ("neg_mild", -0.001, "negative flex_damping"),
+      ("neg_strong", -0.05, "negative flex_damping"),
+      ("nan", np.nan, "non-finite flex_damping"),
+      ("neg_inf", -np.inf, "non-finite flex_damping"),
+    ):
+      with self.subTest(case=f"static_{label}"):
+        m_bad = mjw.put_model(mjm)
+        m_bad.flex_damping.assign(np.array([bad_val], dtype=np.float32))
+        d_b, d_b_out = mjw.make_data(mjm), mjw.make_data(mjm)
+        with wp.Tape() as tape_b, self.assertRaisesRegex(NotImplementedError, reason):
+          mjw.step(m_bad, d_b, d_b_out)
+        self.assertEmpty(tape_b.launches)
+
+    # Eager re-check while flex_damping.requires_grad=True rejects post-step-1 edits and recovers.
+    m_opt = mjw.put_model(mjm)
+    m_opt.flex_damping.requires_grad = True
+    d_o, d_o_out = mjw.make_data(mjm), mjw.make_data(mjm)
+    with wp.Tape() as tape_o:
+      mjw.step(m_opt, d_o, d_o_out)
+      self.assertLen(tape_o.launches, 1)
+      for label, bad_val, reason in (
+        ("inplace_neg", -0.001, "negative flex_damping"),
+        ("inplace_nan", np.nan, "non-finite flex_damping"),
+      ):
+        with self.subTest(case=label):
+          m_opt.flex_damping.assign(np.array([bad_val], dtype=np.float32))
+          with self.assertRaisesRegex(NotImplementedError, reason):
+            mjw.step(m_opt, d_o, d_o_out)
+          self.assertLen(tape_o.launches, 1)
+      m_opt.flex_damping.assign(np.array([0.02], dtype=np.float32))
+      mjw.step(m_opt, d_o, d_o_out)
+      self.assertLen(tape_o.launches, 2)
+
+    # At flex_damping == 0: state grads match central C-FD; flex_damping.grad matches D_+.
+    mjm_z = spec.compile()
+    mjm_z.flex_damping[:] = 0.0
+    mjd_z = mujoco.MjData(mjm_z)
+    rng = np.random.default_rng(29)
+    mjd_z.qpos[:] = mjm_z.qpos0 + 0.01 * rng.standard_normal(mjm_z.nq)
+    mjd_z.qvel[:] = 0.2 * rng.standard_normal(mjm_z.nv)
+    m_z = mjw.put_model(mjm_z)
+    d_z = mjw.put_data(mjm_z, mjd_z, nworld=1, nvmax=mjm_z.nv)
+    rollout = _Rollout(mjm_z, mjd_z, m_z, d_z, nstep=1, params=("flex_damping",), perturb=False)
+    rollout.backward()
+    self._check_inputs(rollout)
+    eps = 1e-6
+
+    def _loss_d(val):
+      rollout.mjc.flex_damping[:] = val
+      return rollout.loss(0)
+
+    fd_plus = (-3.0 * _loss_d(0.0) + 4.0 * _loss_d(eps) - _loss_d(2.0 * eps)) / (2.0 * eps)
+    rollout.mjc.flex_damping[:] = 0.0
+    grad_d = float(rollout.grad_param("flex_damping")[0])
+    self.assertGreater(abs(fd_plus), 1e-3)
+    self.assertLess(abs(grad_d - fd_plus) / abs(fd_plus), _REL_TOL)
+
+    # Negative or non-finite opt.timestep (scalar or batched across worlds) is rejected.
+    for label, ts_vals, reason in (
+      ("neg_scalar", [-0.005], "negative opt.timestep"),
+      ("neg_batched", [0.005, -0.005], "negative opt.timestep"),
+      ("nan_scalar", [np.nan], "non-finite opt.timestep"),
+    ):
+      with self.subTest(case=f"timestep_{label}"):
+        nw = len(ts_vals)
+        m_ts = mjw.put_model(mjm)
+        m_ts.opt.timestep = wp.array(ts_vals, dtype=float)
+        d_ts, d_ts_out = mjw.make_data(mjm, nworld=nw), mjw.make_data(mjm, nworld=nw)
+        with wp.Tape() as tape_ts, self.assertRaisesRegex(NotImplementedError, reason):
+          mjw.step(m_ts, d_ts, d_ts_out)
+        self.assertEmpty(tape_ts.launches)
+
 
 if __name__ == "__main__":
   wp.init()

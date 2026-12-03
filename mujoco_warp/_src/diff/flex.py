@@ -37,9 +37,12 @@ Limits:
     (passive._flex_elasticity applies the explicit damper force only when
     kD = flex_damping / timestep > 0, unlike MuJoCo C which has no kD > 0 gate) make the step map
     piecewise smooth. The reverse differentiates the exact branch the forward takes at the
-    evaluation point: on a boundary (including rest states and flex_damping == 0 for a 3D default
-    flex compiled with edge Jacobians, where kD > 0 is False), it returns the one-sided derivative
-    of the taken branch.
+    evaluation point and returns a one-sided derivative on a boundary; specifically, at
+    flex_damping == 0, both the default law and SNH return the inward right-hand derivative D_+
+    for flex_damping while leaving state and non-damping parameter gradients at 0 unaffected.
+  - Negative and non-finite flex_damping entries are rejected when first recorded and on every
+    eager recorded step while flex_damping requires a gradient (not during CUDA graph capture or
+    replay); in-place edits with flex_damping.requires_grad=False are not re-checked.
   - The position derivative of the SNH projection uses the analytic eigensystem of
     passive.snh_project, which is exact only when the element metric is isotropic, flexedge_length0
     is a uniform scale of the rest edge lengths implied by flex_vert0 and flex_size, and the volume
@@ -52,9 +55,9 @@ Limits:
     rejected when first recorded, and on every eager recorded step while flex_stiffness requires a
     gradient (on any model) or flexedge_length0 requires a gradient on an SNH model (not during
     CUDA graph capture or replay). In-place edits outside those cases are not re-checked.
-  - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits
-    or gravity compensation written in place after the first recorded step are not re-checked and
-    give wrong gradients. Replace the array (or the Model) instead.
+  - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits,
+    gravity compensation, or opt.timestep written in place after the first recorded step are not
+    re-checked and give wrong gradients. Replace the array (or the Model) instead.
   - Accuracy follows the forward: float32 and iterative solves (eff_solve / CG) stopped at their
     respective tolerances, so gradients degrade with the stiffness to mass ratio like the step does.
   - With default opt.run_qacc_smooth=True and SolverType.NEWTON, worlds with no active equality
@@ -63,7 +66,7 @@ Limits:
     opt.iterations converges the forward (forward OverflowType.ITERATIONS clear), or with
     opt.run_qacc_smooth=False so both forward and backward use direct Newton Cholesky.
   - During CUDA graph capture diff skips step_supported, so a model captured cold without an eager
-    recorded step is not checked by the model or stiffness gate.
+    recorded step is not checked by the model, stiffness, or damping gate.
   - Backward scratch buffers and solver workspaces are allocated inline on device.
 """
 
@@ -631,9 +634,10 @@ def _phi_default(
   glam = _edge_dot(g, dlam)
 
   # damper of passive._flex_elasticity: elongation rate d * ldot * (2 l - h * ldot) per edge.
-  # passive._flex_elasticity gates the explicit damper force strictly on kD = d / h > 0.
+  # Using damping >= 0 gives the inward right-hand derivative D_+ at flex_damping == 0 while
+  # keeping stretch_rate == 0 (leaving state and non-damping gradients at 0 unaffected).
   stretch_rate = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-  if damping > 0.0 and timestep > 0.0:
+  if damping >= 0.0 and timestep > 0.0:
     rate = wp.cw_mul(_edge_dot(g, dv), rate_mask)
     lsq = _edge_dot(g, g)
     stretch_rate = damping * (2.0 * rate - timestep * wp.cw_div(wp.cw_mul(rate, rate), _max_minval(lsq)))
@@ -1886,6 +1890,8 @@ _STIFFNESS_SURVEY_ARRAYS = (
   "flex_vertadr",
   "flex_elemdataadr",
 )
+_DAMPING_SURVEY_SCALARS = ("nflex",)
+_DAMPING_SURVEY_ARRAYS = ("flex_damping",)
 
 
 class _HostArrays:
@@ -1932,6 +1938,24 @@ def _refs_match(m: Model, arrays: tuple[str, ...], refs: tuple[weakref.Reference
 def _shares_memory(a: wp.array, b: wp.array) -> bool:
   """Returns whether two nonempty arrays share any memory."""
   return bool(a.size and b.size) and a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _flex_damping_survey(
+  # Model:
+  flex_damping: wp.array[float],
+  # Out:
+  survey_out: wp.array[int],
+):
+  """Checks all flexes for non-finite or negative flex_damping."""
+  f = wp.tid()
+  d = flex_damping[f]
+  if not wp.isfinite(d):
+    # Order-independent monotonic flag (0 -> 1).
+    wp.atomic_max(survey_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+  elif d < 0.0:
+    # Order-independent monotonic flag (0 -> 1).
+    wp.atomic_max(survey_out, 1, 1)  # kernel_analyzer: ignore[atomic]
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -2184,6 +2208,14 @@ _STIFFNESS_CACHE: dict[
   tuple[int, ...],
   tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...]],
 ] = {}
+_DAMPING_CACHE: dict[
+  tuple[int, ...],
+  tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...]],
+] = {}
+_TIMESTEP_CACHE: dict[
+  tuple[int, int],
+  tuple[weakref.ReferenceType[wp.array], tuple[str, ...]],
+] = {}
 
 
 def _model_reasons(m: Model) -> tuple[list[str], int, int]:
@@ -2319,6 +2351,69 @@ def _stiffness_reasons(m: Model) -> list[str]:
   return reasons
 
 
+def _damping_reasons(m: Model) -> list[str]:
+  """Checks all flexes for non-finite or negative flex_damping.
+
+  Re-runs on every eager recorded step while flex_damping requires a gradient, reading back two
+  ints. Otherwise runs once per array identity; during CUDA graph capture returns the cached
+  verdict.
+  """
+  if m.nflex == 0:
+    return []
+  key = _cache_key(m, _DAMPING_SURVEY_SCALARS, _DAMPING_SURVEY_ARRAYS)
+  cached = _DAMPING_CACHE.get(key)
+  if cached is not None and _refs_match(m, _DAMPING_SURVEY_ARRAYS, cached[0]):
+    cached_reasons = cached[1]
+    if m.flex_damping.device.is_capturing:
+      return list(cached_reasons)
+    if not cached_reasons and not m.flex_damping.requires_grad:
+      return []
+  device = m.flex_damping.device
+  if device.is_capturing:
+    raise NotImplementedError("record a supported step before CUDA graph capture")
+  survey = wp.zeros(2, dtype=int, device=device)
+  wp.launch(
+    _flex_damping_survey,
+    dim=m.nflex,
+    inputs=[m.flex_damping],
+    outputs=[survey],
+    device=device,
+    record_tape=False,
+  )
+  out = survey.numpy()
+  reasons: list[str] = []
+  if out[0] != 0:
+    reasons.append("non-finite flex_damping")
+  if out[1] != 0:
+    reasons.append("negative flex_damping")
+  refs = _cache_refs(m, _DAMPING_SURVEY_ARRAYS, _DAMPING_CACHE, key)
+  _DAMPING_CACHE[key] = (refs, tuple(reasons))
+  return reasons
+
+
+def _timestep_reasons(m: Model) -> list[str]:
+  """Rejects negative or non-finite opt.timestep across all worlds, cached per array identity."""
+  ts_arr = m.opt.timestep
+  if ts_arr.size == 0:
+    return []
+  key = (ts_arr.size, id(ts_arr))
+  cached = _TIMESTEP_CACHE.get(key)
+  if cached is not None and cached[0]() is ts_arr:
+    if not cached[1] or ts_arr.device.is_capturing:
+      return list(cached[1])
+  if ts_arr.device.is_capturing:
+    raise NotImplementedError("record a supported step before CUDA graph capture")
+  ts = ts_arr.numpy()
+  reasons: list[str] = []
+  if not np.all(np.isfinite(ts)):
+    reasons.append("non-finite opt.timestep")
+  elif np.any(ts < 0.0):
+    reasons.append("negative opt.timestep")
+  ref = weakref.ref(ts_arr, lambda _r, _k=key: _TIMESTEP_CACHE.pop(_k, None))
+  _TIMESTEP_CACHE[key] = (ref, tuple(reasons))
+  return reasons
+
+
 def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
   """Returns the reasons step() has no analytic backward for this model and data.
 
@@ -2341,6 +2436,8 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
   reasons, need_rows, need_nnz = _model_reasons(m)
   if not reasons:
     reasons = _stiffness_reasons(m)
+    reasons.extend(_damping_reasons(m))
+    reasons.extend(_timestep_reasons(m))
   # Option flags can change between steps and are never cached.
   if m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER):
     reasons.append("disabled springs or dampers")
