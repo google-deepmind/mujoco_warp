@@ -39,7 +39,7 @@ def _eval_pt_tri_kernel(
   cp_out: wp.array[wp.vec3],
   w_out: wp.array[wp.vec3],
 ):
-  d, cp, w = cc.pt_tri_dist(p, a, b, c)
+  d, cp, w = cc._pt_tri_dist(p, a, b, c)
   d_out[0] = d
   cp_out[0] = cp
   w_out[0] = w
@@ -58,7 +58,7 @@ def _eval_seg_seg_kernel(
   cp2_out: wp.array[wp.vec3],
   st_out: wp.array[wp.vec2],
 ):
-  d, cp1, cp2, s, t = cc.seg_seg_dist(p1, p2, q1, q2)
+  d, cp1, cp2, s, t = cc._seg_seg_dist(p1, p2, q1, q2)
   d_out[0] = d
   cp1_out[0] = cp1
   cp2_out[0] = cp2
@@ -79,7 +79,7 @@ def _eval_geom_dist_kernel(
   # Out:
   gap_out: wp.array[float],
 ):
-  gap, _n, _liv, _lcw, _lniv = cc.pair_gap(
+  gap, _n, _liv, _lcw, _lniv = cc._pair_gap(
     empty_v,
     empty_vn,
     empty_i,
@@ -129,7 +129,7 @@ def _eval_geom_point_dist_kernel(
   normal_out: wp.array[wp.vec3],
 ):
   i = wp.tid()
-  dist, n = cc.geom_point_dist_normal(
+  dist, n = cc._geom_point_dist_normal(
     mesh_vert,
     mesh_polynormal,
     mesh_polyvertadr,
@@ -388,7 +388,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
     if nworld == 2:
       xfree[1, :, 2] += 1.0
       x[1, :, 2] = xfree[1, :, 2] - 0.01
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.world_done.zero_()
     ws.xfree.assign(xfree)
     ws.x.assign(x)
@@ -431,7 +431,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
       fv = d.flexvert_xpos.numpy()
       fv[1, 4:, 2] += 1.0
       d.flexvert_xpos.assign(fv)
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.world_done.zero_()
     ws.ncand.fill_(-1)
     cc.ipc_update_geom_features(m, d, ws)
@@ -471,13 +471,13 @@ class ContinuousCollisionTest(parameterized.TestCase):
       fv = d.flexvert_xpos.numpy()
       fv[1, :, 2] += 1.0
       d.flexvert_xpos.assign(fv)
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.fidx.fill_(-1)
     ws.aset_type.fill_(-1)
-    ipc.ipc_init_topology(m, d, ws)
+    ipc._ipc_init_topology(m, d, ws)
     cc.ipc_update_geom_features(m, d, ws)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, 1e30, 1e30)
-    ipc.ipc_seed_active_set(m, d, ws)
+    ipc._ipc_seed_active_set(m, d, ws)
 
     self.assertTrue(m.has_2d_flex)
     self.assertEqual(m.nflexvert, 9)
@@ -504,13 +504,13 @@ class ContinuousCollisionTest(parameterized.TestCase):
     stall = wp.full(nworld, -1, dtype=int)
 
     wp.launch(
-      ipc.ipc_advance_wfree_kernel,
+      ipc._ipc_advance_wfree_kernel,
       dim=(nworld, nv),
       inputs=[own, is_throttled, alpha_min, w, world_done],
       outputs=[wfree],
     )
     wp.launch(
-      ipc.ipc_advance_world_state_kernel,
+      ipc._ipc_advance_world_state_kernel,
       dim=nworld,
       inputs=[alpha_min, last_ls_alpha, newton_converged],
       outputs=[beta, world_done, stall],
@@ -614,13 +614,13 @@ class ContinuousCollisionTest(parameterized.TestCase):
       """,
       nworld=nworld,
     )
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     cc.ipc_update_geom_features(m, d, ws)
 
     # Zero displacement prunes cloths 1.0m apart
     ws.aset_type.fill_(-1)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, 0.08, 0.08)
-    ipc.ipc_seed_active_set(m, d, ws)
+    ipc._ipc_seed_active_set(m, d, ws)
     naset_np = ws.naset.numpy()
     for w in range(nworld):
       self.assertEqual(int(naset_np[w]), 0)
@@ -631,7 +631,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
     dto = wp.array(dto_np, dtype=wp.vec3, device=d.flexvert_xpos.device)
     ws.aset_type.fill_(-1)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, dto, 1e30, 1e30)
-    ipc.ipc_seed_active_set(m, d, ws)
+    ipc._ipc_seed_active_set(m, d, ws)
     self.assertGreater(int(ws.naset.numpy()[0]), 0)
     if nworld == 2:
       self.assertEqual(int(ws.naset.numpy()[1]), 0)
@@ -667,11 +667,11 @@ class ContinuousCollisionTest(parameterized.TestCase):
       fv = d.flexvert_xpos.numpy()
       fv[1, :, 2] += 1.0
       d.flexvert_xpos.assign(fv)
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.naset.fill_(-1)
     cc.ipc_update_geom_features(m, d, ws)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, 3.0 * ipc.IPC_GHAT, ipc.IPC_GHAT)
-    ipc.ipc_seed_active_set(m, d, ws)
+    ipc._ipc_seed_active_set(m, d, ws)
     self.assertGreater(int(ws.naset.numpy()[0]), 0)
     if nworld == 2:
       self.assertEqual(int(ws.naset.numpy()[1]), 0)
@@ -695,14 +695,14 @@ class ContinuousCollisionTest(parameterized.TestCase):
       """,
       nworld=nworld,
     )
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.aset_type.fill_(-1)
     cc.ipc_update_geom_features(m, d, ws)
     dto_np = d.flexvert_xpos.numpy().copy()
     dto_np[0, :, 2] -= 0.30
     dto = wp.array(dto_np, dtype=wp.vec3, device=d.flexvert_xpos.device)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, dto, 0.08, 0.08)
-    ipc.ipc_seed_active_set(m, d, ws)
+    ipc._ipc_seed_active_set(m, d, ws)
     naset = int(ws.naset.numpy()[0])
     pair_type = ws.aset_type.numpy()[0, :naset]
     # 4 vertices vs 1 static sphere = 4 FLEX_VERT_GEOM pairs plus 2 GEOM_CORNER_TRI pairs
@@ -736,12 +736,12 @@ class ContinuousCollisionTest(parameterized.TestCase):
       fv = d.flexvert_xpos.numpy()
       fv[1, :, 2] += 0.001
       d.flexvert_xpos.assign(fv)
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.aset_type.fill_(-1)
     ws.aset_standoff.fill_(wp.inf)
     cc.ipc_update_geom_features(m, d, ws)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, -1e30, -1e30)
-    ipc.ipc_seed_active_set(m, d, ws)
+    ipc._ipc_seed_active_set(m, d, ws)
 
     naset_np = ws.naset.numpy()
     types_np = ws.aset_type.numpy()
@@ -780,12 +780,12 @@ class ContinuousCollisionTest(parameterized.TestCase):
       gxpos[1, 0] = np.array([1.0, 2.0, 3.0], dtype=np.float32)
       d.geom_xpos.assign(gxpos)
 
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.ngv.fill_(-1)
     ws.nge.fill_(-1)
     ws.geom_corners.fill_(wp.vec3(wp.inf, wp.inf, wp.inf))
     ws.geom_edges.fill_(wp.vec3(wp.inf, wp.inf, wp.inf))
-    ipc.ipc_init_topology(m, d, ws)
+    ipc._ipc_init_topology(m, d, ws)
     cc.ipc_update_geom_features(m, d, ws)
 
     ngv_np = ws.ngv.numpy()
@@ -822,8 +822,8 @@ class ContinuousCollisionTest(parameterized.TestCase):
       """,
       nworld=nworld,
     )
-    ws = ipc.get_ipc_workspace(m, d)
-    ipc.ipc_init_topology(m, d, ws)
+    ws = ipc._get_ipc_workspace(m, d)
+    ipc._ipc_init_topology(m, d, ws)
     cc.ipc_update_geom_features(m, d, ws)
 
     x = d.flexvert_xpos
@@ -831,7 +831,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
     ws.ncand.fill_(-1)
     ws.naset.fill_(-1)
     cc.ipc_discover_candidates(m, d, ws, x, x, x, -1e30, -1e30)
-    ipc.ipc_seed_active_set(m, d, ws)
+    ipc._ipc_seed_active_set(m, d, ws)
     self.assertEqual(int(ws.naset.numpy().sum()), 0)
 
     # With dto moving vertices by -0.046m in world 0, dl/fsweep expands bound in world 0
@@ -912,7 +912,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
       fv = d.flexvert_xpos.numpy()
       fv[1, :, 2] += 1.0
       d.flexvert_xpos.assign(fv)
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     self.assertEqual(ws.max_aset, 2)
     self.assertEqual(ws.max_cand, 2)
     d.overflow.zero_()
@@ -956,7 +956,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
       """,
       nworld=nworld,
     )
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     d.overflow.zero_()
     ws.geom_corners.fill_(wp.vec3(wp.inf))
     ws.geom_edges.fill_(wp.vec3(wp.inf))
@@ -987,7 +987,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
     ws.edge_geom = wp.empty((nworld, 132), dtype=int, device=d.qpos.device)
 
     d.overflow.zero_()
-    ipc.ipc_init_topology(m, d, ws)
+    ipc._ipc_init_topology(m, d, ws)
     cc.ipc_update_geom_features(m, d, ws)
     ngv_np = ws.ngv.numpy()
     nge_np = ws.nge.numpy()
@@ -1024,7 +1024,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
       fv = d.flexvert_xpos.numpy()
       fv[1, 4:, 2] += 1.0
       d.flexvert_xpos.assign(fv)
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.ncand.fill_(-1)
     cc.ipc_update_geom_features(m, d, ws)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, -1e30, -1e30)
@@ -1100,7 +1100,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
         for w in range(nworld)
       ]
 
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.world_done.zero_()
     cc.ipc_update_geom_features(m, d, ws)
     bvh = candidates(True, ws)
@@ -1145,7 +1145,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
       """,
       nworld=nworld,
     )
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     # 1 capsule (2 corners, 1 edge) + 1 box (8 corners, 12 edges) = 10 corners, 13 edges
     for max_c, max_e in [(1, 1), (5, 6)]:
       ws.max_ngv = max_c
@@ -1158,7 +1158,7 @@ class ContinuousCollisionTest(parameterized.TestCase):
       ws.edge_geom = wp.full((nworld, max_e), -1, dtype=int, device=d.qpos.device)
 
       d.overflow.zero_()
-      ipc.ipc_init_topology(m, d, ws)
+      ipc._ipc_init_topology(m, d, ws)
       cc.ipc_update_geom_features(m, d, ws)
       ngv_np = ws.ngv.numpy()
       nge_np = ws.nge.numpy()
@@ -1212,11 +1212,11 @@ class ContinuousCollisionTest(parameterized.TestCase):
     elemnum[1] = 0
     m.flex_elemnum.assign(elemnum)
 
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.ngv.fill_(-1)
     ws.nge.fill_(-1)
     ws.ncand.fill_(-1)
-    ipc.ipc_init_topology(m, d, ws)
+    ipc._ipc_init_topology(m, d, ws)
     cc.ipc_update_geom_features(m, d, ws)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, 3.0 * ipc.IPC_GHAT, ipc.IPC_GHAT)
 

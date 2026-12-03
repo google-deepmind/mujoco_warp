@@ -35,7 +35,6 @@ from mujoco_warp._src.collision_continuous import ipc_init_geom_features_kernel
 from mujoco_warp._src.collision_continuous import ipc_update_geom_features
 from mujoco_warp._src.collision_continuous import pair_vert_range
 from mujoco_warp._src.collision_continuous import standoff
-from mujoco_warp._src.collision_core import mix_priority_condim_friction
 from mujoco_warp._src.types import ConstraintState
 from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import Data
@@ -291,6 +290,24 @@ def _con_age(
 
 
 @wp.func
+def _mix_priority_condim_friction(
+  # In:
+  p1: int,
+  c1: int,
+  f1: wp.vec3,
+  p2: int,
+  c2: int,
+  f2: wp.vec3,
+) -> tuple[int, wp.vec3]:
+  """Mixes contact condim and 3D friction by priority (mj_contactParam)."""
+  if p1 > p2:
+    return c1, f1
+  if p1 < p2:
+    return c2, f2
+  return wp.max(c1, c2), wp.max(f1, f2)
+
+
+@wp.func
 def _ipc_pair_friction(
   # Model:
   geom_condim: wp.array[int],
@@ -311,7 +328,7 @@ def _ipc_pair_friction(
   f1 = flex_vertflexid[idx[off]]
   if pt == int(FlexPairType.FLEX_VERT_TRI) or pt == int(FlexPairType.FLEX_EDGE_EDGE):
     f2 = flex_vertflexid[idx[off + nv - 1]]
-    condim, fri = mix_priority_condim_friction(
+    condim, fri = _mix_priority_condim_friction(
       flex_priority[f1],
       flex_condim[f1],
       flex_friction[f1],
@@ -320,7 +337,7 @@ def _ipc_pair_friction(
       flex_friction[f2],
     )
   else:
-    condim, fri = mix_priority_condim_friction(
+    condim, fri = _mix_priority_condim_friction(
       geom_priority[gi],
       geom_condim[gi],
       geom_friction[worldid % geom_friction.shape[0], gi],
@@ -552,7 +569,7 @@ def _init_published_efc_row(
 
 
 @wp.kernel
-def ipc_count_body_verts_kernel(
+def _ipc_count_body_verts_kernel(
   # Model:
   flex_vertbodyid: wp.array[int],
   # Out:
@@ -566,7 +583,7 @@ def ipc_count_body_verts_kernel(
 
 
 @wp.kernel
-def ipc_init_verts_and_bodies_kernel(
+def _ipc_init_verts_and_bodies_kernel(
   # Model:
   body_jntnum: wp.array[int],
   body_jntadr: wp.array[int],
@@ -642,7 +659,7 @@ def ipc_init_verts_and_bodies_kernel(
 
 
 @wp.kernel
-def ipc_init_trees_kernel(
+def _ipc_init_trees_kernel(
   # Model:
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
@@ -668,7 +685,7 @@ def ipc_init_trees_kernel(
 
 
 @cache_kernel
-def ipc_init_pins_kernel(warn_overflow: int):
+def _ipc_init_pins_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -755,7 +772,7 @@ def ipc_init_pins_kernel(warn_overflow: int):
 
 
 @wp.kernel
-def ipc_finalize_meta_kernel(
+def _ipc_finalize_meta_kernel(
   # Model:
   nv: int,
   nflexvert: int,
@@ -827,7 +844,7 @@ def _ipc_init_edge_elem_kernel(
     wp.atomic_min(edge_elem_out, ebase + flex_elemedge[ee_base + k], elemid)  # kernel_analyzer: ignore[atomic]
 
 
-def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
+def _ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
   """Populates IPC vertex, DOF, pinned-chain, and static geom topology arrays on GPU."""
   ws.nvertbody.zero_()
   ws.isflexvert_body.zero_()
@@ -841,13 +858,13 @@ def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
   ws.npin_dofs.zero_()
 
   wp.launch(
-    ipc_count_body_verts_kernel,
+    _ipc_count_body_verts_kernel,
     dim=m.nflexvert,
     inputs=[m.flex_vertbodyid],
     outputs=[ws.nvertbody],
   )
   wp.launch(
-    ipc_init_verts_and_bodies_kernel,
+    _ipc_init_verts_and_bodies_kernel,
     dim=m.nflexvert,
     inputs=[
       m.body_jntnum,
@@ -877,7 +894,7 @@ def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
     ],
   )
   wp.launch(
-    ipc_init_trees_kernel,
+    _ipc_init_trees_kernel,
     dim=m.nbody,
     inputs=[
       m.body_dofnum,
@@ -890,7 +907,7 @@ def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
     outputs=[ws.isartictree, ws.own],
   )
   wp.launch(
-    ipc_init_pins_kernel(int(m.opt.warn_overflow)),
+    _ipc_init_pins_kernel(int(m.opt.warn_overflow)),
     dim=m.nflexvert,
     inputs=[
       m.body_parentid,
@@ -918,7 +935,7 @@ def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
     ],
   )
   wp.launch(
-    ipc_finalize_meta_kernel,
+    _ipc_finalize_meta_kernel,
     dim=max(m.nv, m.nflexvert, 1),
     inputs=[
       m.nv,
@@ -990,15 +1007,13 @@ def ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
 IPC_MAX_PIN_CHAIN = 16
 
 
-def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
+def _get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
   """Allocates GPU workspace arrays for IPC and initializes static topology.
 
   Each array is allocated once per call; arrays with disjoint lifetimes within a step share
   storage (ret_* alias pair_* and aset_ld0, vmin aliases dl, and the free-flight velocity wtil
   is reused for the merit acceleration and the committed velocity).
   """
-  device = d.qacc.device
-  nworld = d.nworld
   nv = max(m.nv, 1)
   nbody = max(m.nbody, 1)
   ntree = max(m.ntree, 1)
@@ -1007,8 +1022,8 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
   nflex = max(m.nflex, 1)
   nbvh_dyn = max(m.nbvhdynamic, 1)
   nedge = max(m.nflexedge, 1)
-  nconmax = max(d.naconmax // nworld, 1)
-  nccdmax = max(d.naccdmax // nworld, 1)
+  nconmax = max(d.naconmax // d.nworld, 1)
+  nccdmax = max(d.naccdmax // d.nworld, 1)
   max_pin_dofs = max(m.nflexvert * min(m.njnt, IPC_MAX_PIN_CHAIN), 1)
   max_ngv = max(m.ngeom * max(8, m.nmeshvert), 1)
   max_nge = max(m.ngeom * max(12, m.nmeshpolyvert), 1)
@@ -1017,33 +1032,33 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
   fric_max_dof = max(min(m.nv, 4 * max(3, m.ipc_max_pin_dofs)), 1)
 
   def vec_nv():
-    return wp.empty((nworld, nv), dtype=float, device=device)
+    return wp.empty((d.nworld, nv), dtype=float, device=d.qacc.device)
 
   def vec3_nfv():
-    return wp.empty((nworld, nfv), dtype=wp.vec3, device=device)
+    return wp.empty((d.nworld, nfv), dtype=wp.vec3, device=d.qacc.device)
 
   def int_nworld():
-    return wp.zeros(nworld, dtype=int, device=device)
+    return wp.zeros(d.nworld, dtype=int, device=d.qacc.device)
 
   def float_nworld():
-    return wp.zeros(nworld, dtype=float, device=device)
+    return wp.zeros(d.nworld, dtype=float, device=d.qacc.device)
 
   def aset(dtype):
-    return wp.empty((nworld, max_aset), dtype=dtype, device=device)
+    return wp.empty((d.nworld, max_aset), dtype=dtype, device=d.qacc.device)
 
   def cand(dtype):
-    return wp.empty((nworld, max_cand), dtype=dtype, device=device)
+    return wp.empty((d.nworld, max_cand), dtype=dtype, device=d.qacc.device)
 
   def cond():
-    return wp.zeros(1, dtype=int, device=device)
+    return wp.zeros(1, dtype=int, device=d.qacc.device)
 
   aset_ld0 = aset(float)
   pair_liv = aset(wp.vec4i)
-  pair_lniv = wp.zeros((nworld, max_aset), dtype=int, device=device)
+  pair_lniv = wp.zeros((d.nworld, max_aset), dtype=int, device=d.qacc.device)
   pair_rownnz = aset(int)
   pair_in_ws = aset(int)
-  dl = wp.empty((nworld, nfv), dtype=float, device=device)
-  fric_nrows = nworld * 2 * max_aset
+  dl = wp.empty((d.nworld, nfv), dtype=float, device=d.qacc.device)
+  fric_nrows = d.nworld * 2 * max_aset
 
   ws = IpcWorkspace(
     w=vec_nv(),
@@ -1073,37 +1088,37 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
     ls_accept=int_nworld(),
     merit_energy=float_nworld(),
     merit_energy_trial=float_nworld(),
-    nvertbody=wp.empty(nbody, dtype=int, device=device),
-    isflexvert_body=wp.empty(nbody, dtype=int, device=device),
-    npin=wp.empty(nbody, dtype=int, device=device),
-    apinned=wp.empty(ntree, dtype=int, device=device),
-    dofadr=wp.empty(nfv, dtype=int, device=device),
-    fidx=wp.empty(nfv, dtype=int, device=device),
-    mass=wp.empty((nworld, nfv), dtype=float, device=device),
-    rad=wp.empty(nfv, dtype=float, device=device),
-    pbody=wp.empty(nfv, dtype=int, device=device),
-    own=wp.empty(nv, dtype=bool, device=device),
-    isflexdof=wp.empty(nv, dtype=bool, device=device),
-    isartictree=wp.empty(ntree, dtype=bool, device=device),
-    is_throttled=wp.empty(nv, dtype=bool, device=device),
-    pin_has_chain=wp.empty(nfv, dtype=bool, device=device),
-    pin_num_chain=wp.empty(nfv, dtype=int, device=device),
-    pin_chain_adr=wp.empty(nfv, dtype=int, device=device),
-    pin_chain_dof=wp.empty(max_pin_dofs, dtype=int, device=device),
-    npin_dofs=wp.empty(1, dtype=int, device=device),
-    pin_dof_axis=wp.empty((nworld, nv), dtype=wp.vec3, device=device),
+    nvertbody=wp.empty(nbody, dtype=int, device=d.qacc.device),
+    isflexvert_body=wp.empty(nbody, dtype=int, device=d.qacc.device),
+    npin=wp.empty(nbody, dtype=int, device=d.qacc.device),
+    apinned=wp.empty(ntree, dtype=int, device=d.qacc.device),
+    dofadr=wp.empty(nfv, dtype=int, device=d.qacc.device),
+    fidx=wp.empty(nfv, dtype=int, device=d.qacc.device),
+    mass=wp.empty((d.nworld, nfv), dtype=float, device=d.qacc.device),
+    rad=wp.empty(nfv, dtype=float, device=d.qacc.device),
+    pbody=wp.empty(nfv, dtype=int, device=d.qacc.device),
+    own=wp.empty(nv, dtype=bool, device=d.qacc.device),
+    isflexdof=wp.empty(nv, dtype=bool, device=d.qacc.device),
+    isartictree=wp.empty(ntree, dtype=bool, device=d.qacc.device),
+    is_throttled=wp.empty(nv, dtype=bool, device=d.qacc.device),
+    pin_has_chain=wp.empty(nfv, dtype=bool, device=d.qacc.device),
+    pin_num_chain=wp.empty(nfv, dtype=int, device=d.qacc.device),
+    pin_chain_adr=wp.empty(nfv, dtype=int, device=d.qacc.device),
+    pin_chain_dof=wp.empty(max_pin_dofs, dtype=int, device=d.qacc.device),
+    npin_dofs=wp.empty(1, dtype=int, device=d.qacc.device),
+    pin_dof_axis=wp.empty((d.nworld, nv), dtype=wp.vec3, device=d.qacc.device),
     max_ngv=max_ngv,
     max_nge=max_nge,
     ngv=int_nworld(),
     nge=int_nworld(),
-    geom_corner_loc=wp.empty((nworld, max_ngv), dtype=wp.vec3, device=device),
-    geom_corners=wp.empty((nworld, max_ngv), dtype=wp.vec3, device=device),
-    corner_geom=wp.empty((nworld, max_ngv), dtype=int, device=device),
-    geom_edge_loc=wp.empty((nworld, max_nge, 2), dtype=wp.vec3, device=device),
-    geom_edges=wp.empty((nworld, max_nge, 2), dtype=wp.vec3, device=device),
-    edge_geom=wp.empty((nworld, max_nge), dtype=int, device=device),
-    geom_aabb_min=wp.empty((nworld, ngeom), dtype=wp.vec3, device=device),
-    geom_aabb_max=wp.empty((nworld, ngeom), dtype=wp.vec3, device=device),
+    geom_corner_loc=wp.empty((d.nworld, max_ngv), dtype=wp.vec3, device=d.qacc.device),
+    geom_corners=wp.empty((d.nworld, max_ngv), dtype=wp.vec3, device=d.qacc.device),
+    corner_geom=wp.empty((d.nworld, max_ngv), dtype=int, device=d.qacc.device),
+    geom_edge_loc=wp.empty((d.nworld, max_nge, 2), dtype=wp.vec3, device=d.qacc.device),
+    geom_edges=wp.empty((d.nworld, max_nge, 2), dtype=wp.vec3, device=d.qacc.device),
+    edge_geom=wp.empty((d.nworld, max_nge), dtype=int, device=d.qacc.device),
+    geom_aabb_min=wp.empty((d.nworld, ngeom), dtype=wp.vec3, device=d.qacc.device),
+    geom_aabb_max=wp.empty((d.nworld, ngeom), dtype=wp.vec3, device=d.qacc.device),
     max_aset=max_aset,
     max_cand=max_cand,
     naset=int_nworld(),
@@ -1121,8 +1136,8 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
     ret_geom=pair_rownnz,
     ret_lam=aset_ld0,
     ret_cnt=pair_in_ws,
-    sort_key=wp.empty(2 * nworld * max_aset, dtype=int, device=device),
-    sort_val=wp.empty(2 * nworld * max_aset, dtype=int, device=device),
+    sort_key=wp.empty(2 * d.nworld * max_aset, dtype=int, device=d.qacc.device),
+    sort_val=wp.empty(2 * d.nworld * max_aset, dtype=int, device=d.qacc.device),
     ncand=int_nworld(),
     cand_type=cand(int),
     cand_idx=cand(wp.vec4i),
@@ -1135,25 +1150,25 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
     pair_lniv=pair_lniv,
     pair_rownnz=pair_rownnz,
     pair_in_ws=pair_in_ws,
-    vert_rem=wp.empty((nworld, nfv), dtype=float, device=device),
-    vert_wsum=wp.empty((nworld, nfv), dtype=float, device=device),
-    vert_nnew=wp.empty((nworld, nfv), dtype=int, device=device),
+    vert_rem=wp.empty((d.nworld, nfv), dtype=float, device=d.qacc.device),
+    vert_wsum=wp.empty((d.nworld, nfv), dtype=float, device=d.qacc.device),
+    vert_nnew=wp.empty((d.nworld, nfv), dtype=int, device=d.qacc.device),
     pair_eng=aset(int),
     fric_max_dof=fric_max_dof,
-    fric_dof=wp.empty((fric_nrows, fric_max_dof), dtype=int, device=device),
-    fric_val=wp.empty((fric_nrows, fric_max_dof), dtype=float, device=device),
-    fric_scale=wp.zeros(fric_nrows, dtype=float, device=device),
-    fric_nnz=wp.zeros(fric_nrows, dtype=int, device=device),
-    fric_worldid=wp.empty(nworld, dtype=int, device=device),
-    fric_nworld=wp.empty(1, dtype=int, device=device),
-    fric_world_skip=wp.empty(nworld, dtype=bool, device=device),
-    efm_c_saved=wp.empty((nworld, m.nv), dtype=float, device=device),
-    qacc_smooth_saved=wp.empty((nworld, m.nv), dtype=float, device=device),
+    fric_dof=wp.empty((fric_nrows, fric_max_dof), dtype=int, device=d.qacc.device),
+    fric_val=wp.empty((fric_nrows, fric_max_dof), dtype=float, device=d.qacc.device),
+    fric_scale=wp.zeros(fric_nrows, dtype=float, device=d.qacc.device),
+    fric_nnz=wp.zeros(fric_nrows, dtype=int, device=d.qacc.device),
+    fric_worldid=wp.empty(d.nworld, dtype=int, device=d.qacc.device),
+    fric_nworld=wp.empty(1, dtype=int, device=d.qacc.device),
+    fric_world_skip=wp.empty(d.nworld, dtype=bool, device=d.qacc.device),
+    efm_c_saved=wp.empty((d.nworld, m.nv), dtype=float, device=d.qacc.device),
+    qacc_smooth_saved=wp.empty((d.nworld, m.nv), dtype=float, device=d.qacc.device),
     alpha_min=float_nworld(),
     vmin=dl,
     ws_nadd=int_nworld(),
     ws_done=int_nworld(),
-    qfrc_rows=wp.zeros((nworld, nv), dtype=float, device=device),
+    qfrc_rows=wp.zeros((d.nworld, nv), dtype=float, device=d.qacc.device),
     outer_cond=cond(),
     outer_iter=cond(),
     ws_cond=cond(),
@@ -1163,13 +1178,13 @@ def get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
     ws_entry=vec_nv(),
     init_ncand=int_nworld(),
     dl=dl,
-    fsweep=wp.empty((nworld, nflex), dtype=float, device=device),
-    bvh_lower=wp.zeros((nworld, nbvh_dyn), dtype=wp.vec3, device=device),
-    bvh_upper=wp.zeros((nworld, nbvh_dyn), dtype=wp.vec3, device=device),
-    edge_elem=wp.empty(nedge, dtype=int, device=device),
+    fsweep=wp.empty((d.nworld, nflex), dtype=float, device=d.qacc.device),
+    bvh_lower=wp.zeros((d.nworld, nbvh_dyn), dtype=wp.vec3, device=d.qacc.device),
+    bvh_upper=wp.zeros((d.nworld, nbvh_dyn), dtype=wp.vec3, device=d.qacc.device),
+    edge_elem=wp.empty(nedge, dtype=int, device=d.qacc.device),
     solver_ctx=solver.create_solver_context(m, d, inplace_cholesky=True),
   )
-  ipc_init_topology(m, d, ws)
+  _ipc_init_topology(m, d, ws)
   return ws
 
 
@@ -1312,12 +1327,11 @@ def _ipc_sort_aset_write_kernel(
     dst += 1
 
 
-def ipc_sort_aset(m: Model, d: Data, ws: IpcWorkspace):
+def _ipc_sort_aset(m: Model, d: Data, ws: IpcWorkspace):
   """Sorts and deduplicates active-set scratch into canonical (type, geom, _canon_idx) order.
 
   Index pairs share a pass when their key fits in 32 bits.
   """
-  nworld = d.nworld
   cap = ws.max_aset
   idx_base = max(m.nflexvert, m.nflexedge, m.nflexelem, ws.max_ngv, ws.max_nge) + 1
   geom_base = m.ngeom + 2
@@ -1326,20 +1340,30 @@ def ipc_sort_aset(m: Model, d: Data, ws: IpcWorkspace):
   else:
     modes = [_SORT_IDX3, _SORT_IDX2, _SORT_IDX1, _SORT_IDX0, _SORT_WORLD_TYPE_GEOM]
     idx_base = 0
-  ret = [ws.nret, ws.ret_type, ws.ret_idx, ws.ret_geom]
   for mode in modes:
     wp.launch(
       _ipc_sort_aset_key_kernel,
-      dim=(nworld, cap),
-      inputs=[mode, idx_base, geom_base] + ret,
+      dim=(d.nworld, cap),
+      inputs=[mode, idx_base, geom_base, ws.nret, ws.ret_type, ws.ret_idx, ws.ret_geom],
       outputs=[ws.sort_key, ws.sort_val],
     )
-    wp.utils.radix_sort_pairs(ws.sort_key, ws.sort_val, nworld * cap)
+    wp.utils.radix_sort_pairs(ws.sort_key, ws.sort_val, d.nworld * cap)
   wp.launch_tiled(
     _ipc_sort_aset_write_kernel,
-    dim=nworld,
+    dim=d.nworld,
     block_dim=m.block_dim.ipc_publish,
-    inputs=[ws.rad, ws.mass] + ret + [ws.ret_lam, ws.ret_cnt, ws.sort_val, ws.world_done],
+    inputs=[
+      ws.rad,
+      ws.mass,
+      ws.nret,
+      ws.ret_type,
+      ws.ret_idx,
+      ws.ret_geom,
+      ws.ret_lam,
+      ws.ret_cnt,
+      ws.sort_val,
+      ws.world_done,
+    ],
     outputs=[
       ws.naset,
       ws.aset_type,
@@ -1354,7 +1378,7 @@ def ipc_sort_aset(m: Model, d: Data, ws: IpcWorkspace):
 
 
 @cache_kernel
-def ipc_seed_active_set_kernel(warn_overflow: int):
+def _ipc_seed_active_set_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Data in:
@@ -1413,10 +1437,10 @@ def ipc_seed_active_set_kernel(warn_overflow: int):
   return kernel
 
 
-def ipc_seed_active_set(m: Model, d: Data, ws: IpcWorkspace):
+def _ipc_seed_active_set(m: Model, d: Data, ws: IpcWorkspace):
   """Seeds ws.ret from step-start candidates in ws.cand and rank-sorts into ws.aset."""
   wp.launch(
-    ipc_seed_active_set_kernel(int(m.opt.warn_overflow)),
+    _ipc_seed_active_set_kernel(int(m.opt.warn_overflow)),
     dim=(d.nworld, ws.max_aset),
     inputs=[
       d.flexvert_conage,
@@ -1437,7 +1461,7 @@ def ipc_seed_active_set(m: Model, d: Data, ws: IpcWorkspace):
       ws.ret_cnt,
     ],
   )
-  ipc_sort_aset(m, d, ws)
+  _ipc_sort_aset(m, d, ws)
 
 
 @wp.kernel
@@ -1449,7 +1473,7 @@ def _ipc_seed_lambda_init_kernel(
   vert_wsum_out: wp.array2d[float],
   vert_claimed_out: wp.array2d[float],
 ):
-  """Initializes per-vertex load partitioning buffers for ipc_seed_lambda."""
+  """Initializes per-vertex load partitioning buffers for _ipc_seed_lambda."""
   worldid, v = wp.tid()
   vert_rem_out[worldid, v] = flexvert_lambda_in[worldid, v]
   vert_wsum_out[worldid, v] = 0.0
@@ -1663,20 +1687,18 @@ def _ipc_seed_lambda_one_sided_kernel(
   aset_lam_out[worldid, s] = fn
 
 
-def ipc_seed_lambda(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
+def _ipc_seed_lambda(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   """Warm-starts seeded pair multipliers from flexvert_lambda after linearization at xfree."""
-  nworld = d.nworld
-  nfv = m.nflexvert
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
     _ipc_seed_lambda_init_kernel,
-    dim=(nworld, nfv),
+    dim=(d.nworld, m.nflexvert),
     inputs=[d.flexvert_lambda],
     outputs=[ws.vert_rem, ws.vert_wsum, ws.dl],
   )
   wp.launch(
     _ipc_seed_lambda_engage_kernel(det_atomics),
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[
       ws.naset,
       ws.aset_type,
@@ -1693,7 +1715,7 @@ def ipc_seed_lambda(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   )
   wp.launch(
     _ipc_seed_lambda_two_sided_kernel(det_atomics),
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[
       ws.naset,
       ws.aset_type,
@@ -1708,13 +1730,13 @@ def ipc_seed_lambda(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   )
   wp.launch(
     _ipc_seed_lambda_sub_claimed_kernel,
-    dim=(nworld, nfv),
+    dim=(d.nworld, m.nflexvert),
     inputs=[ws.dl],
     outputs=[ws.vert_rem, ws.vert_wsum],
   )
   wp.launch(
     _ipc_seed_lambda_one_sided_wsum_kernel(det_atomics),
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[
       ws.naset,
       ws.aset_type,
@@ -1727,7 +1749,7 @@ def ipc_seed_lambda(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   )
   wp.launch(
     _ipc_seed_lambda_one_sided_kernel,
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[
       ws.naset,
       ws.aset_type,
@@ -1949,7 +1971,7 @@ def _ipc_add_friction_force_kernel(max_records: int, deterministic: bool = False
 
 
 @wp.kernel
-def ipc_compute_vmin_kernel(
+def _ipc_compute_vmin_kernel(
   # In:
   ncand: wp.array[int],
   cand_type: wp.array2d[int],
@@ -1973,7 +1995,7 @@ def ipc_compute_vmin_kernel(
 
 
 @cache_kernel
-def ipc_retain_active_set_kernel(warn_overflow: int):
+def _ipc_retain_active_set_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # In:
@@ -2132,7 +2154,7 @@ def _ipc_merge_assign_new_lam_kernel(
 
 
 @cache_kernel
-def ipc_admit_candidates_kernel(warn_overflow: int):
+def _ipc_admit_candidates_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Data in:
@@ -2237,9 +2259,8 @@ def ipc_admit_candidates_kernel(warn_overflow: int):
   return kernel
 
 
-def ipc_merge_active_set(m: Model, d: Data, ws: IpcWorkspace):
+def _ipc_merge_active_set(m: Model, d: Data, ws: IpcWorkspace):
   """Filters earliest-ToI candidates, retains contacts, and merges pairs (ipc_mergeActiveSet)."""
-  nworld = d.nworld
   max_aset = ws.max_aset
   warn_overflow = int(m.opt.warn_overflow)
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
@@ -2248,7 +2269,7 @@ def ipc_merge_active_set(m: Model, d: Data, ws: IpcWorkspace):
   ws.vert_wsum.zero_()
   wp.launch(
     _ipc_merge_claimed_kernel(det_atomics),
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[
       ws.naset,
       ws.aset_lam,
@@ -2262,15 +2283,15 @@ def ipc_merge_active_set(m: Model, d: Data, ws: IpcWorkspace):
   )
   wp.launch(
     _ipc_merge_init_rem_kernel,
-    dim=(nworld, m.nflexvert),
+    dim=(d.nworld, m.nflexvert),
     inputs=[d.flexvert_lambda, ws.vert_wsum, ws.world_done],
     outputs=[ws.vert_rem, ws.vert_nnew],
   )
 
   ws.vmin.fill_(2.0)
   wp.launch(
-    ipc_compute_vmin_kernel,
-    dim=(nworld, ws.max_cand),
+    _ipc_compute_vmin_kernel,
+    dim=(d.nworld, ws.max_cand),
     inputs=[
       ws.ncand,
       ws.cand_type,
@@ -2282,8 +2303,8 @@ def ipc_merge_active_set(m: Model, d: Data, ws: IpcWorkspace):
   )
   ws.nret.zero_()
   wp.launch(
-    ipc_retain_active_set_kernel(warn_overflow),
-    dim=(nworld, max_aset),
+    _ipc_retain_active_set_kernel(warn_overflow),
+    dim=(d.nworld, max_aset),
     inputs=[
       ws.naset,
       ws.aset_type,
@@ -2304,8 +2325,8 @@ def ipc_merge_active_set(m: Model, d: Data, ws: IpcWorkspace):
     ],
   )
   wp.launch(
-    ipc_admit_candidates_kernel(warn_overflow),
-    dim=(nworld, ws.max_cand),
+    _ipc_admit_candidates_kernel(warn_overflow),
+    dim=(d.nworld, ws.max_cand),
     inputs=[
       d.flexvert_conage,
       ws.ncand,
@@ -2333,16 +2354,16 @@ def ipc_merge_active_set(m: Model, d: Data, ws: IpcWorkspace):
       ws.ret_cnt,
     ],
   )
-  ipc_sort_aset(m, d, ws)
+  _ipc_sort_aset(m, d, ws)
   wp.launch(
     _ipc_merge_count_new_kernel,
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[ws.naset, ws.aset_type, ws.aset_idx, ws.aset_lam, ws.world_done],
     outputs=[ws.vert_nnew],
   )
   wp.launch(
     _ipc_merge_assign_new_lam_kernel,
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[ws.naset, ws.aset_type, ws.aset_idx, ws.vert_rem, ws.vert_nnew, ws.world_done],
     outputs=[ws.aset_lam],
   )
@@ -3149,7 +3170,7 @@ def _ipc_eval_pairs_kernel(
 
 
 @wp.kernel
-def ipc_check_omitted_pairs_kernel(
+def _ipc_check_omitted_pairs_kernel(
   # In:
   naset: wp.array[int],
   aset_standoff: wp.array2d[float],
@@ -3194,7 +3215,7 @@ def ipc_check_omitted_pairs_kernel(
 
 
 @wp.kernel
-def ipc_init_ws_kernel(
+def _ipc_init_ws_kernel(
   # Model:
   is_sparse: bool,
   # Data in:
@@ -3544,10 +3565,9 @@ def _ipc_publish_pairs_kernel(is_sparse: bool):
 
 def _efc_publish(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   """Assigns and populates EFC rows for newly added working-set pairs (ipc_efcPublish)."""
-  nworld = d.nworld
   wp.launch_tiled(
     _ipc_publish_assign_rows_kernel(int(m.opt.warn_overflow)),
-    dim=nworld,
+    dim=d.nworld,
     block_dim=m.block_dim.ipc_publish,
     inputs=[
       m.is_sparse,
@@ -3574,7 +3594,7 @@ def _efc_publish(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   if not m.is_sparse:
     wp.launch(
       _ipc_zero_dense_efc_rows_kernel,
-      dim=(nworld, max_aset, d.efc.J.shape[2]),
+      dim=(d.nworld, max_aset, d.efc.J.shape[2]),
       inputs=[
         ws.naset,
         ws.ws_done,
@@ -3584,7 +3604,7 @@ def _efc_publish(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
     )
   wp.launch(
     _ipc_publish_pairs_kernel(m.is_sparse),
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[
       d.qvel,
       d.xquat,
@@ -3712,7 +3732,7 @@ def _ipc_post_solve_kernel(
 
 
 @cache_kernel
-def ipc_update_and_check_ws_done_kernel(warn_overflow: int, ws_rounds: int = IPC_WS_ROUNDS):
+def _ipc_update_and_check_ws_done_kernel(warn_overflow: int, ws_rounds: int = IPC_WS_ROUNDS):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # In:
@@ -3813,18 +3833,16 @@ def _ipc_update_lambda_kernel(deterministic: bool = False):
 
 def _flex_lam_update(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   """Updates AL multipliers and contact ages across pairs and vertices (ipc_flexLamUpdate)."""
-  nworld = d.nworld
-  nfv = m.nflexvert
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
     _ipc_clear_flexvert_lambda_kernel,
-    dim=(nworld, nfv),
+    dim=(d.nworld, m.nflexvert),
     inputs=[ws.world_done],
     outputs=[d.flexvert_lambda],
   )
   wp.launch(
     _ipc_update_lambda_kernel(det_atomics),
-    dim=(nworld, max_aset),
+    dim=(d.nworld, max_aset),
     inputs=[
       ws.naset,
       ws.aset_type,
@@ -3843,7 +3861,7 @@ def _flex_lam_update(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   )
   wp.launch(
     _ipc_flexvert_age_step_kernel,
-    dim=(nworld, nfv),
+    dim=(d.nworld, m.nflexvert),
     inputs=[
       m.flex_dim,
       m.flex_vertflexid,
@@ -3855,7 +3873,7 @@ def _flex_lam_update(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
 
 
 @wp.kernel
-def ipc_advance_wfree_kernel(
+def _ipc_advance_wfree_kernel(
   # In:
   own: wp.array[bool],
   is_throttled: wp.array[bool],
@@ -3879,7 +3897,7 @@ def ipc_advance_wfree_kernel(
 
 
 @wp.kernel
-def ipc_advance_world_state_kernel(
+def _ipc_advance_world_state_kernel(
   # In:
   alpha_min: wp.array[float],
   last_ls_alpha: wp.array[float],
@@ -4110,10 +4128,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     return
 
   if ws is None:
-    ws = get_ipc_workspace(m, d)
-  nworld = d.nworld
-  nv = m.nv
-  nfv = m.nflexvert
+    ws = _get_ipc_workspace(m, d)
   max_aset = 0 if bool(m.opt.disableflags & (DisableBit.CONTACT | DisableBit.CONSTRAINT)) else ws.max_aset
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
 
@@ -4124,7 +4139,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   # Initialize step
   wp.launch(
     _ipc_init_step_kernel,
-    dim=(nworld, nv),
+    dim=(d.nworld, m.nv),
     inputs=[
       d.qvel,
       d.qacc_smooth,
@@ -4152,7 +4167,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   # Update pinned chain axes, carrier velocity, initial vertex positions, and xtil = points(wtil)
   wp.launch(
     _ipc_init_verts_step_kernel,
-    dim=(nworld, nfv),
+    dim=(d.nworld, m.nflexvert),
     inputs=[
       m.jnt_bodyid,
       m.jnt_axis,
@@ -4188,20 +4203,20 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
 
   # Step-start candidate query at xold over xold -> xtil and seed active set
   ipc_discover_candidates(m, d, ws, ws.xold, ws.xold, ws.xtil, 3.0 * IPC_GHAT, IPC_GHAT, IPC_GHAT)
-  ipc_seed_active_set(m, d, ws)
+  _ipc_seed_active_set(m, d, ws)
 
   # When a world has zero initial candidates, initialize flex DOFs to wtil (free flight)
   wp.launch(
     _ipc_free_flight_init_wx_kernel,
-    dim=(nworld, max(nv, nfv)),
-    inputs=[nv, nfv, ws.isflexdof, ws.fidx, ws.init_ncand, ws.wtil, ws.xtil],
+    dim=(d.nworld, max(m.nv, m.nflexvert)),
+    inputs=[m.nv, m.nflexvert, ws.isflexdof, ws.fidx, ws.init_ncand, ws.wtil, ws.xtil],
     outputs=[ws.w, ws.x],
   )
 
   def _eval_pairs():
     wp.launch(
       _ipc_eval_pairs_kernel,
-      dim=(nworld, max_aset),
+      dim=(d.nworld, max_aset),
       inputs=[
         m.geom_type,
         m.geom_dataid,
@@ -4248,13 +4263,13 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   # lagged Coulomb friction rows into the discrete effective metric before preparing smooth forces
   if max_aset > 0:
     _eval_pairs()
-    ipc_seed_lambda(m, d, ws, max_aset)
+    _ipc_seed_lambda(m, d, ws, max_aset)
     wp.copy(ws.efm_c_saved, d.efm_c)
     wp.copy(ws.qacc_smooth_saved, d.qacc_smooth)
     ws.fric_world_skip.fill_(True)
     wp.launch(
       _ipc_build_friction_kernel,
-      dim=(nworld, max_aset),
+      dim=(d.nworld, max_aset),
       inputs=[
         m.opt.timestep,
         m.geom_condim,
@@ -4296,7 +4311,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     )
     wp.launch(
       _ipc_add_friction_force_kernel(ws.fric_max_dof if det_atomics else 0, det_atomics),
-      dim=nworld * 2 * max_aset,
+      dim=d.nworld * 2 * max_aset,
       inputs=[
         m.opt.timestep,
         2 * max_aset,
@@ -4325,7 +4340,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       derivative.eff_solve(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, tol_floor=1e-6)
     wp.launch(
       _ipc_update_wtil_friction_kernel,
-      dim=(nworld, nv),
+      dim=(d.nworld, m.nv),
       inputs=[d.qvel, d.qacc_smooth, ws.own, m.opt.timestep, ws.fric_world_skip],
       outputs=[ws.wtil],
     )
@@ -4338,8 +4353,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   # Outer loop
   # wp.capture_while exits on convergence when eager (host readback) or captured with graph
   # conditionals; a capture without graph conditionals requires static loops
-  device = d.qacc.device
-  use_while = bool(m.opt.graph_conditional or not (device.is_cuda and device.is_capturing))
+  use_while = bool(m.opt.graph_conditional or not (d.qacc.device.is_cuda and d.qacc.device.is_capturing))
   outer_cap = IPC_OUTER_ITERATIONS if use_while else IPC_STATIC_OUTER_ITERATIONS
   ws_rounds = IPC_WS_ROUNDS_WHILE if use_while else IPC_WS_ROUNDS
   warn_overflow = int(m.opt.warn_overflow)
@@ -4350,8 +4364,8 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
 
     # Initialize working-set rounds, warmstart, and incremental EFC publishing state
     wp.launch(
-      ipc_init_ws_kernel,
-      dim=(nworld, nv),
+      _ipc_init_ws_kernel,
+      dim=(d.nworld, m.nv),
       inputs=[
         m.is_sparse,
         d.efc.J_rownnz,
@@ -4381,7 +4395,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       # Post solve: compute proposal velocity in ws.wn, ddw, and update qacc_warmstart
       wp.launch(
         _ipc_post_solve_kernel,
-        dim=(nworld, nv),
+        dim=(d.nworld, m.nv),
         inputs=[
           d.solver_niter,
           d.qvel,
@@ -4397,8 +4411,8 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       _points(m, d, ws, ws.wn, ws.xn, ws.ws_done)
       ws.ws_nadd.zero_()
       wp.launch(
-        ipc_check_omitted_pairs_kernel,
-        dim=(nworld, max_aset),
+        _ipc_check_omitted_pairs_kernel,
+        dim=(d.nworld, max_aset),
         inputs=[
           ws.naset,
           ws.aset_standoff,
@@ -4416,8 +4430,8 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
         outputs=[ws.pair_in_ws, ws.ws_nadd],
       )
       wp.launch(
-        ipc_update_and_check_ws_done_kernel(warn_overflow, ws_rounds),
-        dim=nworld,
+        _ipc_update_and_check_ws_done_kernel(warn_overflow, ws_rounds),
+        dim=d.nworld,
         inputs=[ws.ws_nadd],
         outputs=[d.overflow, ws.ws_done, ws.ws_iter, ws.ws_cond],
       )
@@ -4434,9 +4448,9 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     # Check convergence of the solved direction
     wp.launch_tiled(
       _ipc_check_convergence_kernel,
-      dim=nworld,
+      dim=d.nworld,
       inputs=[
-        nv,
+        m.nv,
         ws.own,
         ws.ddw,
       ],
@@ -4450,7 +4464,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     def _ipc_ls_round():
       wp.launch(
         _ipc_trial_w_kernel,
-        dim=(nworld, nv),
+        dim=(d.nworld, m.nv),
         inputs=[ws.own, ws.world_done, ws.ls_done, ws.ls_iter, ws.w, ws.ddw],
         outputs=[ws.wn],
       )
@@ -4459,7 +4473,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
 
       wp.launch(
         _ipc_linesearch_eval_trial_kernel(warn_overflow),
-        dim=nworld,
+        dim=d.nworld,
         inputs=[
           ws.world_done,
           ws.ls_done,
@@ -4477,11 +4491,11 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       )
       wp.launch(
         _ipc_linesearch_commit_wx_kernel,
-        dim=(nworld, max(nv, nfv)),
+        dim=(d.nworld, max(m.nv, m.nflexvert)),
         inputs=[
-          nv,
-          nworld,
-          nfv,
+          m.nv,
+          d.nworld,
+          m.nflexvert,
           ws.world_done,
           ws.ls_done,
           ws.ls_accept,
@@ -4512,12 +4526,12 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     ipc_advance(m, d, ws)
 
     # Earliest-ToI vertex filter and active-set (aset) merge (ipc_mergeActiveSet)
-    ipc_merge_active_set(m, d, ws)
+    _ipc_merge_active_set(m, d, ws)
 
     # Advance wfree, beta, and check completion
     wp.launch(
-      ipc_advance_wfree_kernel,
-      dim=(nworld, nv),
+      _ipc_advance_wfree_kernel,
+      dim=(d.nworld, m.nv),
       inputs=[
         ws.own,
         ws.is_throttled,
@@ -4528,8 +4542,8 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       outputs=[ws.wfree],
     )
     wp.launch(
-      ipc_advance_world_state_kernel,
-      dim=nworld,
+      _ipc_advance_world_state_kernel,
+      dim=d.nworld,
       inputs=[
         ws.alpha_min,
         ws.last_ls_alpha,
@@ -4549,7 +4563,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       _ipc_check_outer_done_kernel,
       dim=1,
       inputs=[
-        nworld,
+        d.nworld,
         outer_cap,
         ws.world_done,
       ],
@@ -4568,7 +4582,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   # Prepare committed accelerations and velocities
   wp.launch(
     _ipc_prepare_commit_kernel(warn_overflow),
-    dim=(nworld, nv),
+    dim=(d.nworld, m.nv),
     inputs=[
       d.qvel,
       d.qacc_smooth,
@@ -4591,14 +4605,14 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   solver.update_constraint(m, d, ctx)
   wp.launch(
     _ipc_add_qfrc_rows_kernel,
-    dim=(nworld, nv),
+    dim=(d.nworld, m.nv),
     inputs=[ws.qfrc_rows],
     outputs=[d.qfrc_constraint],
   )
   if max_aset > 0:
     wp.launch(
       _ipc_add_friction_force_kernel(ws.fric_max_dof if det_atomics else 0, det_atomics),
-      dim=nworld * 2 * max_aset,
+      dim=d.nworld * 2 * max_aset,
       inputs=[
         m.opt.timestep,
         2 * max_aset,

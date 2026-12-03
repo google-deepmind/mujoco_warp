@@ -25,7 +25,6 @@ from mujoco_warp._src.collision_continuous import ipc_owns_flex_flex
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_geom
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import flex_bvh_refit
-from mujoco_warp._src.collision_core import mix_contact_params
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import support as gjk_support
 from mujoco_warp._src.math import make_frame
@@ -36,6 +35,7 @@ from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
+from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
@@ -316,6 +316,8 @@ def _flex_broadphase_bounds(
   flex_aabb_max_out[worldid, flexid] = max_bound + inflate
 
 
+# TODO(team): generalize into a shared contact parameter mixing function
+#   (mj_contactParam) that works for both geom-geom and geom-flex contacts.
 @wp.func
 def _mix_flex_contact_params(
   # In:
@@ -333,10 +335,63 @@ def _mix_flex_contact_params(
   b_gap: float,
 ) -> tuple[int, float, wp.vec2, vec5, vec5]:
   """Mix contact parameters between geom and flex, matching mj_contactParam."""
-  condim, solref, solimp, friction = mix_contact_params(
-    a_priority, a_condim, a_solref, a_solimp, a_friction, b_priority, b_condim, b_solref, b_solimp, b_friction
+  gap = a_gap + b_gap
+
+  if a_priority > b_priority:
+    condim = a_condim
+    solref = a_solref
+    solimp = a_solimp
+    fri = a_friction
+  elif a_priority < b_priority:
+    condim = b_condim
+    solref = b_solref
+    solimp = b_solimp
+    fri = b_friction
+  else:
+    # same priority
+    condim = wp.max(a_condim, b_condim)
+
+    # compute solver mix factor
+    mix = 0.5
+
+    # solref: mix if both standard, min if either direct
+    if a_solref[0] > 0.0 and b_solref[0] > 0.0:
+      solref = wp.vec2(
+        mix * a_solref[0] + (1.0 - mix) * b_solref[0],
+        mix * a_solref[1] + (1.0 - mix) * b_solref[1],
+      )
+    else:
+      solref = wp.vec2(
+        wp.min(a_solref[0], b_solref[0]),
+        wp.min(a_solref[1], b_solref[1]),
+      )
+
+    # solimp: mix
+    solimp = vec5(
+      mix * a_solimp[0] + (1.0 - mix) * b_solimp[0],
+      mix * a_solimp[1] + (1.0 - mix) * b_solimp[1],
+      mix * a_solimp[2] + (1.0 - mix) * b_solimp[2],
+      mix * a_solimp[3] + (1.0 - mix) * b_solimp[3],
+      mix * a_solimp[4] + (1.0 - mix) * b_solimp[4],
+    )
+
+    # friction: max
+    fri = wp.vec3(
+      wp.max(a_friction[0], b_friction[0]),
+      wp.max(a_friction[1], b_friction[1]),
+      wp.max(a_friction[2], b_friction[2]),
+    )
+
+  # unpack 5D friction with MJ_MINMU floor
+  friction = vec5(
+    wp.max(MJ_MINMU, fri[0]),
+    wp.max(MJ_MINMU, fri[0]),
+    wp.max(MJ_MINMU, fri[1]),
+    wp.max(MJ_MINMU, fri[2]),
+    wp.max(MJ_MINMU, fri[2]),
   )
-  return condim, a_gap + b_gap, solref, solimp, friction
+
+  return condim, gap, solref, solimp, friction
 
 
 @wp.func

@@ -3932,22 +3932,6 @@ def _energy_vel(m: Model, d: Data, skip_sensor: bool = False):
       sensor.energy_vel(m, d)
 
 
-def _solve_and_sensor_acc(m: Model, d: Data, skip_sensor: bool = False):
-  if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d)
-    if m.opt.integrator == IntegratorType.DISCRETE:
-      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
-  else:
-    wp.copy(d.qacc, d.qacc_smooth)
-    d.solver_niter.zero_()
-  if m.opt.run_rne_postconstraint or (
-    not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
-  ):
-    smooth.rne_postconstraint(m, d)
-  if not skip_sensor:
-    sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
-
-
 def _forward(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
 
@@ -3967,7 +3951,20 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
       m.callback.control(m, d)
   fwd_actuation(m, d)
   fwd_acceleration(m, d, factorize=True)
-  _solve_and_sensor_acc(m, d, skip_sensor=skip_sensor)
+
+  if not ipc.ipc_skip_constraint(m):
+    solver.solve(m, d)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+  else:
+    wp.copy(d.qacc, d.qacc_smooth)
+    d.solver_niter.zero_()
+  if m.opt.run_rne_postconstraint or (
+    not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
+  ):
+    smooth.rne_postconstraint(m, d)
+  if not skip_sensor:
+    sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
 
 
 @event_scope
@@ -4027,7 +4024,16 @@ def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
   fwd_actuation(m, d)
   fwd_acceleration(m, d)
-  _solve_and_sensor_acc(m, d)
+  if not ipc.ipc_skip_constraint(m):
+    solver.solve(m, d)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+  else:
+    wp.copy(d.qacc, d.qacc_smooth)
+    d.solver_niter.zero_()
+  if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
+    smooth.rne_postconstraint(m, d)
+  sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
 
   # integrate with Euler, implicitfast, or discrete
   if m.opt.integrator in (IntegratorType.IMPLICITFAST, IntegratorType.IMPLICIT):

@@ -1629,7 +1629,7 @@ class IpcTest(parameterized.TestCase):
     for _ in range(5):
       wp.capture_launch(capture.graph)
 
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.naset.fill_(-1)
     ws.aset_lam.fill_(wp.inf)
     mjw.forward(m, d)
@@ -1821,9 +1821,9 @@ class IpcTest(parameterized.TestCase):
     )
     # Mark mesh as unhulled (mesh_polynum = 0)
     m.mesh_polynum.zero_()
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.ncand.fill_(-1)
-    ipc.ipc_init_topology(m, d, ws)
+    ipc._ipc_init_topology(m, d, ws)
     cc.ipc_update_geom_features(m, d, ws)
     cc.ipc_discover_candidates(m, d, ws, d.flexvert_xpos, d.flexvert_xpos, d.flexvert_xpos, 1e30, 1e30)
     for w in range(nworld):
@@ -1906,7 +1906,7 @@ class IpcTest(parameterized.TestCase):
     )
 
     d_sized = mjw.make_data(mjm, nworld=nworld, nconmax=16, nccdmax=8)
-    ws_sized = ipc.get_ipc_workspace(m, d_sized)
+    ws_sized = ipc._get_ipc_workspace(m, d_sized)
     self.assertEqual(ws_sized.max_aset, 16)
     self.assertEqual(ws_sized.max_cand, 8)
 
@@ -1929,13 +1929,13 @@ class IpcTest(parameterized.TestCase):
       fv[1, :, 2] += 1.0
       d_np.flexvert_xpos.assign(fv)
     d_np.naconmax = 2 * nworld
-    ws_np = ipc.get_ipc_workspace(m, d_np)
+    ws_np = ipc._get_ipc_workspace(m, d_np)
     self.assertEqual(ws_np.max_aset, 2)
     self.assertEqual(ws_np.max_cand, 4)
     d_np.overflow.zero_()
     cc.ipc_update_geom_features(m, d_np, ws_np)
     cc.ipc_discover_candidates(m, d_np, ws_np, d_np.flexvert_xpos, d_np.flexvert_xpos, d_np.flexvert_xpos, 1e30, 1e30)
-    ipc.ipc_seed_active_set(m, d_np, ws_np)
+    ipc._ipc_seed_active_set(m, d_np, ws_np)
     self.assertTrue(bool(int(d_np.overflow.numpy()[0]) & int(OverflowType.NARROWPHASE)))
     if nworld == 2:
       self.assertEqual(int(d_np.overflow.numpy()[1]), 0)
@@ -1980,7 +1980,7 @@ class IpcTest(parameterized.TestCase):
       """,
       nworld=2,
     )
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     cap = ws.max_aset
     typ = np.zeros((2, cap), dtype=np.int32)
     geom = np.full((2, cap), -1, dtype=np.int32)
@@ -2020,7 +2020,7 @@ class IpcTest(parameterized.TestCase):
     ws.ret_lam.assign(lam)
     ws.world_done.zero_()
     ws.aset_lam.fill_(wp.inf)
-    ipc.ipc_sort_aset(m, d, ws)
+    ipc._ipc_sort_aset(m, d, ws)
 
     naset_np = ws.naset.numpy()
     aset_type_np = ws.aset_type.numpy()
@@ -2061,7 +2061,7 @@ class IpcTest(parameterized.TestCase):
     ws_cond = wp.full(1, -1, dtype=int)
     ws_iter = wp.full(1, -1, dtype=int)
     wp.launch(
-      ipc.ipc_init_ws_kernel,
+      ipc._ipc_init_ws_kernel,
       dim=(2, 1),
       inputs=[True, rownnz, rowadr, saved_nefc, world_done],
       outputs=[qacc_warmstart, ws_entry, ws_done, active_count, active_nnz, ws_cond, ws_iter],
@@ -2076,7 +2076,7 @@ class IpcTest(parameterized.TestCase):
     ws_iter = wp.array([ipc.IPC_WS_ROUNDS - 1], dtype=int)
     ws_cond = wp.full(1, -1, dtype=int)
     wp.launch(
-      ipc.ipc_update_and_check_ws_done_kernel(0),
+      ipc._ipc_update_and_check_ws_done_kernel(0),
       dim=2,
       inputs=[ws_nadd],
       outputs=[overflow, ws_done, ws_iter, ws_cond],
@@ -2111,7 +2111,7 @@ class IpcTest(parameterized.TestCase):
       """,
       nworld=nworld,
     )
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     self.assertEqual(int(ws.npin_dofs.numpy()[0]), 12)
     np.testing.assert_array_equal(ws.pin_num_chain.numpy(), [3, 3, 3, 3])
     adr = ws.pin_chain_adr.numpy()
@@ -2122,7 +2122,7 @@ class IpcTest(parameterized.TestCase):
 
     ws.pin_chain_dof = wp.empty(5, dtype=int, device=d.qpos.device)
     d.overflow.zero_()
-    ipc.ipc_init_topology(m, d, ws)
+    ipc._ipc_init_topology(m, d, ws)
     overflow_np = d.overflow.numpy()
     for w in range(nworld):
       self.assertTrue(int(overflow_np[w]) & int(OverflowType.BROADPHASE))
@@ -2157,7 +2157,7 @@ class IpcTest(parameterized.TestCase):
     mjw.fwd_actuation(m, d)
     mjw.fwd_acceleration(m, d)
 
-    ws = ipc.get_ipc_workspace(m, d)
+    ws = ipc._get_ipc_workspace(m, d)
     ws.last_ls_alpha.fill_(wp.inf)
     d.overflow.zero_()
     ipc.ipc(m, d, ws)
@@ -2448,7 +2448,7 @@ class IpcTest(parameterized.TestCase):
     ws_iter = wp.array([ipc.IPC_WS_ROUNDS - 1], dtype=int)
     ws_cond = wp.full(1, -1, dtype=int)
     wp.launch(
-      ipc.ipc_update_and_check_ws_done_kernel(0, ipc.IPC_WS_ROUNDS_WHILE),
+      ipc._ipc_update_and_check_ws_done_kernel(0, ipc.IPC_WS_ROUNDS_WHILE),
       dim=2,
       inputs=[ws_nadd],
       outputs=[overflow, ws_done, ws_iter, ws_cond],
@@ -2458,7 +2458,7 @@ class IpcTest(parameterized.TestCase):
 
     ws_iter.fill_(ipc.IPC_WS_ROUNDS_WHILE - 1)
     wp.launch(
-      ipc.ipc_update_and_check_ws_done_kernel(0, ipc.IPC_WS_ROUNDS_WHILE),
+      ipc._ipc_update_and_check_ws_done_kernel(0, ipc.IPC_WS_ROUNDS_WHILE),
       dim=2,
       inputs=[ws_nadd],
       outputs=[overflow, ws_done, ws_iter, ws_cond],

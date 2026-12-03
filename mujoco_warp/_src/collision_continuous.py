@@ -195,7 +195,7 @@ def _aabb_separated(a_min: wp.vec3, a_max: wp.vec3, b_min: wp.vec3, b_max: wp.ve
 
 
 @wp.func
-def pt_tri_dist(p: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3):
+def _pt_tri_dist(p: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3):
   """Computes point-triangle distance, closest point, and barycentric weights (mjc_PtTri)."""
   w = tri_weights(p, a, b, c)
   cp = a * w[0] + b * w[1] + c * w[2]
@@ -203,7 +203,7 @@ def pt_tri_dist(p: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3):
 
 
 @wp.func
-def seg_seg_dist(p1: wp.vec3, p2: wp.vec3, q1: wp.vec3, q2: wp.vec3):
+def _seg_seg_dist(p1: wp.vec3, p2: wp.vec3, q1: wp.vec3, q2: wp.vec3):
   """Computes segment-segment distance and closest points (mjc_SegSeg)."""
   d1 = p2 - p1
   d2 = q2 - q1
@@ -420,7 +420,7 @@ def _geom_dist_ellipsoid(p: wp.vec3, gsz: wp.vec3, distmax: float) -> tuple[floa
 
 
 @wp.func
-def geom_point_dist_normal(
+def _geom_point_dist_normal(
   # Model:
   mesh_vert: wp.array[wp.vec3],
   mesh_polynormal: wp.array[wp.vec3],
@@ -502,7 +502,7 @@ def geom_point_dist_normal(
 
 
 @wp.func
-def pair_gap(
+def _pair_gap(
   # Model:
   mesh_vert: wp.array[wp.vec3],
   mesh_polynormal: wp.array[wp.vec3],
@@ -530,7 +530,7 @@ def pair_gap(
 ) -> tuple[float, wp.vec3, wp.vec4i, wp.vec4, int]:
   """Evaluates midsurface gap, outward normal, participant vertices, and weights (mjc_pairGap)."""
   if pt == int(FlexPairType.FLEX_VERT_TRI):
-    d_val, cp, w_bary = pt_tri_dist(p0, p1, p2, p3)
+    d_val, cp, w_bary = _pt_tri_dist(p0, p1, p2, p3)
     return (
       d_val,
       _gap_normal(p0 - cp, d_val),
@@ -539,7 +539,7 @@ def pair_gap(
       4,
     )
   if pt == int(FlexPairType.FLEX_EDGE_EDGE):
-    d_val, cp1, cp2, s_val, t_val = seg_seg_dist(p0, p1, p2, p3)
+    d_val, cp1, cp2, s_val, t_val = _seg_seg_dist(p0, p1, p2, p3)
     return (
       d_val,
       _gap_normal(cp1 - cp2, d_val),
@@ -548,7 +548,7 @@ def pair_gap(
       4,
     )
   if pt == int(FlexPairType.GEOM_CORNER_TRI):
-    d_val, cp, w_bary = pt_tri_dist(corner, p0, p1, p2)
+    d_val, cp, w_bary = _pt_tri_dist(corner, p0, p1, p2)
     return (
       d_val - feat_rad,
       _gap_normal(corner - cp, d_val),
@@ -557,7 +557,7 @@ def pair_gap(
       3,
     )
   if pt == int(FlexPairType.GEOM_EDGE_EDGE):
-    d_val, cp1, cp2, _s_val, t_val = seg_seg_dist(eg0, eg1, p0, p1)
+    d_val, cp1, cp2, _s_val, t_val = _seg_seg_dist(eg0, eg1, p0, p1)
     return (
       d_val - feat_rad,
       _gap_normal(cp1 - cp2, d_val),
@@ -566,7 +566,7 @@ def pair_gap(
       2,
     )
   if pt == int(FlexPairType.FLEX_VERT_GEOM):
-    dd, n = geom_point_dist_normal(
+    dd, n = _geom_point_dist_normal(
       mesh_vert,
       mesh_polynormal,
       mesh_polyvertadr,
@@ -678,7 +678,7 @@ def eval_pair_gap(
     idx,
     gi,
   )
-  return pair_gap(
+  return _pair_gap(
     mesh_vert,
     mesh_polynormal,
     mesh_polyvertadr,
@@ -947,7 +947,7 @@ def _flex_vert_tri_pair(
   if _aabb_separated(p0, p0, wp.min(wp.min(p1, p2), p3), wp.max(wp.max(p1, p2), p3), bo + reach):
     return
 
-  dd, _cp, _w = pt_tri_dist(p0, p1, p2, p3)
+  dd, _cp, _w = _pt_tri_dist(p0, p1, p2, p3)
 
   _add_cand(
     worldid,
@@ -1054,7 +1054,7 @@ def _flex_edge_edge_pair(
   if _aabb_separated(wp.min(p0, p1), wp.max(p0, p1), wp.min(p2, p3), wp.max(p2, p3), bo + reach):
     return
 
-  dd, _cp1, _cp2, _s, _t = seg_seg_dist(p0, p1, p2, p3)
+  dd, _cp1, _cp2, _s, _t = _seg_seg_dist(p0, p1, p2, p3)
 
   _add_cand(
     worldid,
@@ -1202,7 +1202,7 @@ def ipc_init_geom_features_kernel(
 
 
 @cache_kernel
-def ipc_update_geom_features_kernel(warn_overflow: int):
+def _ipc_update_geom_features_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -1282,7 +1282,7 @@ def ipc_update_geom_features_kernel(warn_overflow: int):
 
 
 @wp.kernel
-def ipc_update_geom_aabbs_kernel(
+def _ipc_update_geom_aabbs_kernel(
   # Model:
   geom_aabb: wp.array3d[wp.vec3],
   # Data in:
@@ -1312,7 +1312,7 @@ def ipc_update_geom_aabbs_kernel(
 def ipc_update_geom_features(m: Model, d: Data, ws: "IpcWorkspace"):
   """Updates world-space static geom corners, edges, and AABBs across all worlds."""
   wp.launch(
-    ipc_update_geom_features_kernel(int(m.opt.warn_overflow)),
+    _ipc_update_geom_features_kernel(int(m.opt.warn_overflow)),
     dim=(d.nworld, max(ws.max_ngv, ws.max_nge)),
     inputs=[
       m.geom_type,
@@ -1333,7 +1333,7 @@ def ipc_update_geom_features(m: Model, d: Data, ws: "IpcWorkspace"):
     ],
   )
   wp.launch(
-    ipc_update_geom_aabbs_kernel,
+    _ipc_update_geom_aabbs_kernel,
     dim=(d.nworld, m.ngeom),
     inputs=[
       m.geom_aabb,
@@ -1345,7 +1345,7 @@ def ipc_update_geom_features(m: Model, d: Data, ws: "IpcWorkspace"):
 
 
 @wp.kernel
-def ipc_compute_fsweep_kernel(
+def _ipc_compute_fsweep_kernel(
   # Model:
   flex_dim: wp.array[int],
   flex_vertflexid: wp.array[int],
@@ -1371,7 +1371,7 @@ def ipc_compute_fsweep_kernel(
 
 
 @cache_kernel
-def ipc_cand_vert_geom_kernel(warn_overflow: int):
+def _ipc_cand_vert_geom_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -1457,7 +1457,7 @@ def ipc_cand_vert_geom_kernel(warn_overflow: int):
     gsz = geom_size[worldid % geom_size.shape[0], gi]
     gp = geom_xpos_in[worldid, gi]
     gR = quat_to_mat(geom_xquat_in[worldid, gi])
-    dd, _n = geom_point_dist_normal(
+    dd, _n = _geom_point_dist_normal(
       mesh_vert,
       mesh_polynormal,
       mesh_polyvertadr,
@@ -1497,7 +1497,7 @@ def ipc_cand_vert_geom_kernel(warn_overflow: int):
 
 
 @cache_kernel
-def ipc_cand_corner_tri_kernel(warn_overflow: int):
+def _ipc_cand_corner_tri_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -1568,7 +1568,7 @@ def ipc_cand_corner_tri_kernel(warn_overflow: int):
       if _aabb_separated(corner, corner, tri_min, tri_max, bo + reach + fr):
         continue
 
-      d_val, _cp, _w = pt_tri_dist(corner, p1, p2, p3)
+      d_val, _cp, _w = _pt_tri_dist(corner, p1, p2, p3)
       _add_cand_geom(
         worldid,
         int(FlexPairType.GEOM_CORNER_TRI),
@@ -1592,7 +1592,7 @@ def ipc_cand_corner_tri_kernel(warn_overflow: int):
 
 
 @cache_kernel
-def ipc_cand_geom_edge_edge_kernel(warn_overflow: int):
+def _ipc_cand_geom_edge_edge_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -1661,7 +1661,7 @@ def ipc_cand_geom_edge_edge_kernel(warn_overflow: int):
       if _aabb_separated(wp.min(eg0, eg1), wp.max(eg0, eg1), seg_min, seg_max, bo + reach + fr):
         continue
 
-      d_val, _cp1, _cp2, _s, _t = seg_seg_dist(eg0, eg1, p1, p2)
+      d_val, _cp1, _cp2, _s, _t = _seg_seg_dist(eg0, eg1, p1, p2)
       _add_cand_geom(
         worldid,
         int(FlexPairType.GEOM_EDGE_EDGE),
@@ -1685,7 +1685,7 @@ def ipc_cand_geom_edge_edge_kernel(warn_overflow: int):
 
 
 @cache_kernel
-def ipc_cand_vert_tri_kernel(warn_overflow: int):
+def _ipc_cand_vert_tri_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -1757,7 +1757,7 @@ def ipc_cand_vert_tri_kernel(warn_overflow: int):
 
 
 @cache_kernel
-def ipc_cand_flex_edge_edge_kernel(warn_overflow: int):
+def _ipc_cand_flex_edge_edge_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -1858,7 +1858,7 @@ def _ipc_bvh_leaf_kernel(
 
 
 @cache_kernel
-def ipc_bvh_vert_tri_kernel(warn_overflow: int):
+def _ipc_bvh_vert_tri_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -1978,7 +1978,7 @@ def ipc_bvh_vert_tri_kernel(warn_overflow: int):
 
 
 @cache_kernel
-def ipc_bvh_edge_edge_kernel(warn_overflow: int):
+def _ipc_bvh_edge_edge_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -2131,27 +2131,18 @@ def ipc_discover_candidates(
   if bool(m.opt.disableflags & (DisableBit.CONTACT | DisableBit.CONSTRAINT)):
     return
 
-  nworld = d.nworld
   wp.launch(
-    ipc_compute_fsweep_kernel,
-    dim=(nworld, m.nflexvert),
+    _ipc_compute_fsweep_kernel,
+    dim=(d.nworld, m.nflexvert),
     inputs=[m.flex_dim, m.flex_vertflexid, dfrom, dto, ws.world_done],
     outputs=[ws.dl, ws.fsweep],
   )
 
   warn_overflow = int(m.opt.warn_overflow)
-  common_outputs = [
-    d.overflow,
-    ws.ncand,
-    ws.cand_type,
-    ws.cand_idx,
-    ws.cand_geom,
-    ws.cand_ld0,
-  ]
 
   wp.launch(
-    ipc_cand_vert_geom_kernel(warn_overflow),
-    dim=(nworld, m.nflexvert, m.ngeom),
+    _ipc_cand_vert_geom_kernel(warn_overflow),
+    dim=(d.nworld, m.nflexvert, m.ngeom),
     inputs=[
       m.body_weldid,
       m.geom_type,
@@ -2185,11 +2176,11 @@ def ipc_discover_candidates(
       thresh,
       ghat,
     ],
-    outputs=common_outputs,
+    outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
   )
   wp.launch(
-    ipc_cand_corner_tri_kernel(warn_overflow),
-    dim=(nworld, m.nflexelem),
+    _ipc_cand_corner_tri_kernel(warn_overflow),
+    dim=(d.nworld, m.nflexelem),
     inputs=[
       m.geom_type,
       m.geom_contype,
@@ -2214,11 +2205,11 @@ def ipc_discover_candidates(
       thresh_geom,
       ghat,
     ],
-    outputs=common_outputs,
+    outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
   )
   wp.launch(
-    ipc_cand_geom_edge_edge_kernel(warn_overflow),
-    dim=(nworld, m.nflexedge),
+    _ipc_cand_geom_edge_edge_kernel(warn_overflow),
+    dim=(d.nworld, m.nflexedge),
     inputs=[
       m.geom_type,
       m.geom_contype,
@@ -2242,7 +2233,7 @@ def ipc_discover_candidates(
       thresh_geom,
       ghat,
     ],
-    outputs=common_outputs,
+    outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
   )
   if not (m.has_flex_selfcollide or m.nflex > 1):
     return
@@ -2250,7 +2241,7 @@ def ipc_discover_candidates(
   if use_bvh and m.nbvhdynamic > 0 and m.flex_elemedge.shape[0] > 0:
     wp.launch(
       _ipc_bvh_leaf_kernel,
-      dim=(nworld, m.nbvhdynamic),
+      dim=(d.nworld, m.nbvhdynamic),
       inputs=[
         m.nbvhstatic,
         m.bvh_nodeid,
@@ -2266,14 +2257,13 @@ def ipc_discover_candidates(
     for level in reversed(m.flex_bvh_tree):
       wp.launch(
         flex_bvh_refit,
-        dim=(nworld, level.size),
+        dim=(d.nworld, level.size),
         inputs=[m.nbvhstatic, m.bvh_child, m.flex_bvhadr, m.flex_bvhflexid, level],
         outputs=[ws.bvh_lower, ws.bvh_upper],
       )
-    bvh_inputs = [ws.rad, ws.world_done, x, dfrom, dto, ws.dl, ws.fsweep, ghat, ws.bvh_lower, ws.bvh_upper]
     wp.launch(
-      ipc_bvh_vert_tri_kernel(warn_overflow),
-      dim=(nworld, m.nflexvert),
+      _ipc_bvh_vert_tri_kernel(warn_overflow),
+      dim=(d.nworld, m.nflexvert),
       inputs=[
         m.nbvhstatic,
         m.nflex,
@@ -2292,13 +2282,22 @@ def ipc_discover_candidates(
         m.flex_bvhadr,
         m.flex_elemflexid,
         m.flex_vertflexid,
-      ]
-      + bvh_inputs,
-      outputs=common_outputs,
+        ws.rad,
+        ws.world_done,
+        x,
+        dfrom,
+        dto,
+        ws.dl,
+        ws.fsweep,
+        ghat,
+        ws.bvh_lower,
+        ws.bvh_upper,
+      ],
+      outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
     )
     wp.launch(
-      ipc_bvh_edge_edge_kernel(warn_overflow),
-      dim=(nworld, m.nflexedge),
+      _ipc_bvh_edge_edge_kernel(warn_overflow),
+      dim=(d.nworld, m.nflexedge),
       inputs=[
         m.nbvhstatic,
         m.nflex,
@@ -2319,16 +2318,24 @@ def ipc_discover_candidates(
         m.flex_radius,
         m.flex_bvhadr,
         m.flex_edgeflexid,
-      ]
-      + bvh_inputs
-      + [ws.edge_elem],
-      outputs=common_outputs,
+        ws.rad,
+        ws.world_done,
+        x,
+        dfrom,
+        dto,
+        ws.dl,
+        ws.fsweep,
+        ghat,
+        ws.bvh_lower,
+        ws.bvh_upper,
+        ws.edge_elem,
+      ],
+      outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
     )
   else:
-    brute_inputs = [ws.rad, ws.world_done, x, dfrom, dto, ws.dl, ws.fsweep, ghat]
     wp.launch(
-      ipc_cand_vert_tri_kernel(warn_overflow),
-      dim=(nworld, m.nflexvert, m.nflexelem),
+      _ipc_cand_vert_tri_kernel(warn_overflow),
+      dim=(d.nworld, m.nflexvert, m.nflexelem),
       inputs=[
         m.flex_contype,
         m.flex_conaffinity,
@@ -2341,13 +2348,20 @@ def ipc_discover_candidates(
         m.flex_elem,
         m.flex_elemflexid,
         m.flex_vertflexid,
-      ]
-      + brute_inputs,
-      outputs=common_outputs,
+        ws.rad,
+        ws.world_done,
+        x,
+        dfrom,
+        dto,
+        ws.dl,
+        ws.fsweep,
+        ghat,
+      ],
+      outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
     )
     wp.launch(
-      ipc_cand_flex_edge_edge_kernel(warn_overflow),
-      dim=(nworld, m.nflexedge, m.nflexedge),
+      _ipc_cand_flex_edge_edge_kernel(warn_overflow),
+      dim=(d.nworld, m.nflexedge, m.nflexedge),
       inputs=[
         m.flex_contype,
         m.flex_conaffinity,
@@ -2358,14 +2372,21 @@ def ipc_discover_candidates(
         m.flex_vertbodyid,
         m.flex_edge,
         m.flex_edgeflexid,
-      ]
-      + brute_inputs,
-      outputs=common_outputs,
+        ws.rad,
+        ws.world_done,
+        x,
+        dfrom,
+        dto,
+        ws.dl,
+        ws.fsweep,
+        ghat,
+      ],
+      outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
     )
 
 
 @wp.kernel
-def ipc_eval_toi_kernel(
+def _ipc_eval_toi_kernel(
   # Model:
   geom_type: wp.array[int],
   geom_dataid: wp.array2d[int],
@@ -2496,7 +2517,7 @@ def ipc_eval_toi_kernel(
     p1_t = xf1 + dx1 * t
     p2_t = xf2 + dx2 * t
     p3_t = xf3 + dx3 * t
-    g, _n, _liv, _lcw, _lniv = pair_gap(
+    g, _n, _liv, _lcw, _lniv = _pair_gap(
       mesh_vert,
       mesh_polynormal,
       mesh_polyvertadr,
@@ -2538,7 +2559,7 @@ def ipc_advance(m: Model, d: Data, ws: "IpcWorkspace"):
   """Evaluates conservative advancement time-of-impact and reduces alpha_min (mjc_advance)."""
   ws.alpha_min.fill_(1.0)
   wp.launch(
-    ipc_eval_toi_kernel,
+    _ipc_eval_toi_kernel,
     dim=(d.nworld, ws.cand_type.shape[1]),
     inputs=[
       m.geom_type,
