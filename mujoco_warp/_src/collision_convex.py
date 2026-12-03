@@ -57,6 +57,8 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 vec_maxconpair = wp.types.vector(length=MJ_MAXCONPAIR, dtype=float)
 mat_maxconpair = wp.types.matrix(shape=(MJ_MAXCONPAIR, 3), dtype=float)
+vec8 = wp.types.vector(length=8, dtype=float)
+vec8i = wp.types.vector(length=8, dtype=int)
 
 
 @wp.func
@@ -406,11 +408,7 @@ def ccd_hfield_kernel_builder(
 
     # process all prisms in subgrid
     count = int(0)
-    noverflow = int(0)
     for r in range(rmin, rmax):
-      if noverflow > 0:
-        break
-
       # pre-initialize first 2 vertices
       for init_i in range(2):
         x = dx * float(cmin) - size[0]
@@ -429,14 +427,12 @@ def ccd_hfield_kernel_builder(
         prism[5, 2] = z
 
       for c in range(cmin + 1, cmax + 1):
-        if noverflow > 0:
-          break
-
         # add both triangles from this cell
-        for i in range(2):
-          if count >= MJ_MAXCONPAIR:
-            noverflow = 1
-            break
+        # use while instead of for range(2) so Warp does not unroll ccd 2x
+        tri = int(0)
+        while tri < 2:
+          i = tri
+          tri += 1
 
           # add vert
           x = dx * float(c) - size[0]
@@ -489,6 +485,40 @@ def ccd_hfield_kernel_builder(
           if ncontact == 0 or dist >= margin + gap:
             continue
 
+          # full cache: keep the deepest contact and the contacts furthest along 8 directions
+          # of the height field plane, so that the contacts selected below come from every
+          # prism in contact
+          if count >= MJ_MAXCONPAIR:
+            hf_x = wp.vec3(hf_mat[0, 0], hf_mat[1, 0], hf_mat[2, 0])
+            hf_y = wp.vec3(hf_mat[0, 1], hf_mat[1, 1], hf_mat[2, 1])
+            ext_val = vec8(-MJ_MAXVAL)
+            ext_id = vec8i(-1)
+            for j in range(count):
+              u = wp.dot(wp.vec3(hfield_contact_pos[j, 0], hfield_contact_pos[j, 1], hfield_contact_pos[j, 2]), hf_x)
+              v = wp.dot(wp.vec3(hfield_contact_pos[j, 0], hfield_contact_pos[j, 1], hfield_contact_pos[j, 2]), hf_y)
+              proj = vec8(u, -u, v, -v, u + v, -u - v, u - v, v - u)
+              for k in range(8):
+                if proj[k] > ext_val[k]:
+                  ext_val[k] = proj[k]
+                  ext_id[k] = j
+
+            nkeep = int(0)
+            keep_min_id = int(-1)
+            for j in range(count):
+              keep = j == min_id
+              for k in range(8):
+                keep = keep or ext_id[k] == j
+              if keep:
+                if j == min_id:
+                  keep_min_id = nkeep
+                hfield_contact_dist[nkeep] = hfield_contact_dist[j]
+                for d in range(3):
+                  hfield_contact_pos[nkeep, d] = hfield_contact_pos[j, d]
+                  hfield_contact_normal[nkeep, d] = hfield_contact_normal[j, d]
+                nkeep += 1
+            count = nkeep
+            min_id = keep_min_id
+
           # cache contact information
           hfield_contact_dist[count] = dist
 
@@ -514,17 +544,6 @@ def ccd_hfield_kernel_builder(
             min_id = count
 
           count += 1
-
-    # warn once per pair rather than once per prism that did not fit
-    if noverflow > 0:
-      if wp.static(bool(warn_overflow & OverflowType.HFIELD)):
-        wp.printf(
-          "height field collision overflow, number of collisions >= %u - please adjust resolution: \n"
-          "decrease the number of hfield rows/cols or modify size of colliding geom\n"
-          "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.HFIELD (or = 0 for all)\n",
-          MJ_MAXCONPAIR,
-        )
-      wp.atomic_or(overflow_out, worldid, OverflowType.HFIELD)
 
     # skip write when no prisms collide
     if count == 0:
