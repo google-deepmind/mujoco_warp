@@ -937,6 +937,34 @@ class FlexPassiveForcesTest(parameterized.TestCase):
         """,
         _TOLERANCE,
       ),
+      # 2D Cloth with orthotropic shear modulus (elastic2d=both, shear < G_iso)
+      (
+        """
+        <mujoco>
+          <worldbody>
+            <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" dim="2" mass="1">
+              <elasticity young="3e3" poisson="0.3" shear="2e2" thickness="1e-2" damping="1e-3" elastic2d="both"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """,
+        _TOLERANCE,
+      ),
+      # Interpolated trilinear shell with orthotropic shear modulus
+      (
+        """
+        <mujoco>
+          <worldbody>
+            <flexcomp name="shell" type="grid" count="3 3 3" cellcount="1 1 1" spacing="0.1 0.1 0.1"
+                      dim="3" mass="1" dof="trilinear">
+              <elasticity young="3e3" poisson="0.3" shear="2e2" thickness="1e-2" damping="1e-3" elastic2d="both"/>
+              <contact selfcollide="none"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """,
+        _TOLERANCE,
+      ),
       # 2D Cloth with dof=2d (elastic2d=stretch only)
       (
         """
