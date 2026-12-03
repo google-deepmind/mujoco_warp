@@ -126,6 +126,9 @@ def discrete_acc(m: Model, d: Data, qacc: wp.array2d[float]):
     d: The data object containing the current state and output arrays.
     qacc: Acceleration.
   """
+  if m.opt.enableflags & EnableBit.IPC:
+    raise ValueError("discrete inverse dynamics is not supported with flag ipc")
+
   qfrc = wp.empty((d.nworld, m.nv), dtype=float)
 
   if m.opt.integrator == IntegratorType.RK4:
@@ -273,7 +276,7 @@ def inverse(m: Model, d: Data):
 
   if is_discrete:
     derivative.eff_mul_m(m, d, d.qfrc_inverse, d.qacc)
-    forward._launch_discrete_free_gyro(m, d, d.qfrc_inverse, d.qacc, True)
+    forward.launch_discrete_free_gyro(m, d, d.qfrc_inverse, d.qacc, True)
     wp.launch(
       _qfrc_inverse_discrete,
       dim=(d.nworld, m.nv),
