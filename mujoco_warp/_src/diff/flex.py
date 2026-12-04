@@ -2443,6 +2443,8 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
     reasons.append("disabled springs or dampers")
   if m.opt.enableflags & EnableBit.SLEEP:
     reasons.append("sleep")
+  if m.opt.enableflags & EnableBit.IPC:
+    reasons.append("IPC")
   if m.opt.solver not in (SolverType.CG, SolverType.NEWTON):
     reasons.append("solvers other than CG and NEWTON")
   if m.opt.iterations <= 0:

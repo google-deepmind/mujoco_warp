@@ -873,6 +873,7 @@ class FlexDiffTest(parameterized.TestCase):
     dict(testcase_name="no_iterations", reason="opt.iterations <= 0", option='integrator="discrete" iterations="0"'),
     dict(testcase_name="damper_disabled", reason="disabled springs or dampers", flag='contact="disable" damper="disable"'),
     dict(testcase_name="sleep", reason="sleep", edits={"opt.enableflags": int(EnableBit.SLEEP)}),
+    dict(testcase_name="ipc", reason="IPC", edits={"opt.enableflags": int(EnableBit.IPC)}),
     dict(testcase_name="joint_damping", reason="joint damping", edits={"dof_damping": 0.5}),
     dict(testcase_name="joint_stiffness", reason="joint stiffness", edits={"jnt_stiffness": 0.5}),
     dict(testcase_name="joint_limits", reason="joint limits", edits={"jnt_limited": 1}),
