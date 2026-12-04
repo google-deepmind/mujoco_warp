@@ -4516,6 +4516,185 @@ class CompactSolverTest(parameterized.TestCase):
     self.assertGreater(mjd.nefc, 0)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-2, rtol=1e-3)
 
+  @parameterized.product(
+    nworld=(1, 2),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+  )
+  def test_solve_compact_sparse_model_dense_solve(self, nworld, cone):
+    """Verify sparse CSR efc.J with dense solve_compact under mjJAC_AUTO and dense_compact=True."""
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="50 50 0.1"/>
+          <replicate count="11" offset="2 0 0">
+            <body pos="0 0 0.08">
+              <freejoint/>
+              <geom size="0.1" friction="0.8 0.01 0.01"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.cone": cone, "opt.deterministic": types.DeterminismType.ATOMICS},
+      nworld=nworld,
+      nvmax=6,
+    )
+    self.assertGreater(mjm.nv, 60)
+
+    m = mjw.put_model(mjm)
+    d_default = mjw.make_data(mjm, nworld=nworld)
+    self.assertEqual(d_default.nvmax, mjm.nv)
+    self.assertEqual(d_default.cJ.size, 0)
+
+    # Auto mode with nvmax=28 > 16 defaults to sparse compact.
+    d_auto_sparse = mjw.make_data(mjm, nworld=nworld, nvmax=28)
+    self.assertEqual(d_auto_sparse.cJ.size, 0)
+
+    # Auto mode with nvmax=6 <= 16: m.is_sparse is True while solve_compact runs dense.
+    mjd_init = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd_init)
+    mjd_init.tree_asleep[1:] = np.arange(1, mjm.ntree, dtype=np.int32)
+    d = mjw.put_data(mjm, mjd_init, nworld=nworld, nvmax=6)
+    self.assertTrue(m.is_sparse)
+    self.assertEqual(d.nvmax, 6)
+    self.assertGreater(d.cJ.size, 0)
+
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    qvel[0, 0] = 0.5
+    if nworld == 2:
+      qpos[1, 2] = 0.5
+      qvel[1, 0] = -0.3
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qacc = d.qacc.numpy()
+    qfrc = d.qfrc_constraint.numpy()
+    self.assertGreater(d.nefc.numpy()[0], 0)
+    if nworld == 2:
+      self.assertEqual(d.nefc.numpy()[1], 0)
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mjd_ref.qvel[:] = 0.0
+      mjd_ref.qvel[:6] = qvel[w, :6]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qacc[w, :6], mjd_ref.qacc[:6], rtol=1e-3, atol=1e-3)
+      np.testing.assert_allclose(qfrc[w, :6], mjd_ref.qfrc_constraint[:6], rtol=1e-3, atol=1e-3)
+      np.testing.assert_array_equal(qacc[w, 6:], 0.0)
+      np.testing.assert_array_equal(qfrc[w, 6:], 0.0)
+
+    # Explicit dense_compact=True override for both single-tile (36) and blocked Cholesky (54).
+    for nactive_trees in (6, 9):
+      nv_active = nactive_trees * 6
+      d_auto = mjw.make_data(mjm, nworld=nworld, nvmax=nv_active)
+      self.assertEqual(d_auto.nvmax, nv_active)
+      self.assertEqual(d_auto.cJ.size, 0)
+
+      mjd_sub = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd_sub)
+      mjd_sub.tree_asleep[nactive_trees:] = np.arange(nactive_trees, mjm.ntree, dtype=np.int32)
+      d_dense = mjw.put_data(mjm, mjd_sub, nworld=nworld, nvmax=nv_active, dense_compact=True)
+      self.assertGreater(d_dense.cJ.size, 0)
+      if nworld == 2:
+        qpos_sub = d_dense.qpos.numpy().copy()
+        qpos_sub[1, 2] = 0.06
+        d_dense.qpos.assign(qpos_sub)
+      d_dense.qacc.fill_(wp.inf)
+      mjw.forward(m, d_dense)
+      qacc_sub = d_dense.qacc.numpy()
+      for w in range(nworld):
+        mjd_ref = mujoco.MjData(mjm)
+        mjd_ref.qpos[:] = d_dense.qpos.numpy()[w]
+        mjd_ref.qvel[:] = 0.0
+        mujoco.mj_forward(mjm, mjd_ref)
+        np.testing.assert_allclose(qacc_sub[w, :nv_active], mjd_ref.qacc[:nv_active], rtol=1e-3, atol=1e-3)
+        np.testing.assert_array_equal(qacc_sub[w, nv_active:], 0.0)
+      if nworld == 2:
+        self.assertFalse(np.allclose(qacc_sub[0], qacc_sub[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_solve_compact_direct_contact_j_and_get_data_into(self, nworld):
+    """Direct compact contact J matches CPU for mixed constraints and get_data_into."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton" jacobian="auto" iterations="20" ls_iterations="20">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.045">
+            <freejoint/>
+            <geom size="0.05" mass="1"/>
+          </body>
+          <body pos="1 0 0.5">
+            <joint name="jlim" type="slide" axis="0 0 1" limited="true" range="0 1"/>
+            <geom size="0.05" mass="1"/>
+          </body>
+          <body pos="2 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="3 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="4 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="5 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="6 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m.is_sparse)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.tree_asleep[2:] = np.arange(2, mjm.ntree, dtype=np.int32)
+    d = mjw.put_data(mjm, mjd, nworld=nworld, nvmax=7)
+    self.assertGreater(d.cJ.size, 0)
+
+    qpos = d.qpos.numpy().copy()
+    qpos[0, 7] = -0.05  # trigger slide joint limit alongside box-plane contacts
+    if nworld == 2:
+      qpos[1, 2] = 0.042
+      qpos[1, 7] = -0.10
+    d.qpos.assign(qpos)
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    self.assertGreater(d.nl.numpy()[0], 0)
+    self.assertGreater(d.nefc.numpy()[0], d.nl.numpy()[0])
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qacc[w, :7], mjd_ref.qacc[:7], rtol=1e-3, atol=1e-3)
+      np.testing.assert_array_equal(qacc[w, 7:], 0.0)
+
+      mjd_out = mujoco.MjData(mjm)
+      mjw.get_data_into(mjd_out, mjm, d, world_id=w)
+      self.assertEqual(mjd_out.nefc, mjd_ref.nefc)
+      if mujoco.mj_isSparse(mjm):
+        J_out = np.zeros((mjd_out.nefc, mjm.nv))
+        J_ref = np.zeros((mjd_ref.nefc, mjm.nv))
+        mujoco.mju_sparse2dense(J_out, mjd_out.efc_J, mjd_out.efc_J_rownnz, mjd_out.efc_J_rowadr, mjd_out.efc_J_colind)
+        mujoco.mju_sparse2dense(J_ref, mjd_ref.efc_J, mjd_ref.efc_J_rownnz, mjd_ref.efc_J_rowadr, mjd_ref.efc_J_colind)
+      else:
+        J_out = mjd_out.efc_J.reshape(mjd_out.nefc, mjm.nv)
+        J_ref = mjd_ref.efc_J.reshape(mjd_ref.nefc, mjm.nv)
+      self.assertTrue(np.any(J_ref != 0.0))
+      np.testing.assert_allclose(J_out, J_ref, rtol=1e-4, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
 
 if __name__ == "__main__":
   wp.init()

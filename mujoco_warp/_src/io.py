@@ -16,6 +16,7 @@
 import copy
 import dataclasses
 import warnings
+from math import lcm
 from typing import Any, Optional, Sequence
 
 import mujoco
@@ -617,6 +618,41 @@ def is_sparse(mjm: mujoco.MjModel) -> bool:
     return bool(mujoco.mj_isSparse(mjm))
 
 
+def _is_dense_compact(mjm: mujoco.MjModel, nvmax: int, dense_compact: Optional[bool] = None) -> bool:
+  """Whether the compacted solver builds/factors dense cM and cJ at nvmax_pad."""
+  if dense_compact is not None:
+    return dense_compact
+  if not is_sparse(mjm):
+    return True
+  if mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_AUTO:
+    return nvmax <= types.TILE_SIZE_JTDAJ_DENSE
+  return False
+
+
+def _resolve_compact_options(
+  mjm: mujoco.MjModel,
+  nvmax: Optional[int],
+  dense_compact: Optional[bool],
+) -> tuple[bool, bool, int, bool]:
+  """Resolves and validates compact solver allocation options."""
+  sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+  compact_alloc = sleep_enabled or (nvmax is not None) or (dense_compact is not None)
+
+  if nvmax is None:
+    nvmax = mjm.nv
+
+  if nvmax < 0 or nvmax > mjm.nv:
+    raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
+
+  use_dense_compact = _is_dense_compact(mjm, nvmax, dense_compact)
+  if compact_alloc and not use_dense_compact and not is_sparse(mjm):
+    raise ValueError("dense_compact=False requires a sparse Jacobian model (is_sparse=True).")
+  if compact_alloc and use_dense_compact and nvmax > 60 and mjm.opt.integrator != mujoco.mjtIntegrator.mjINT_DISCRETE:
+    raise ValueError(f"Dense compact solver is unsupported for nvmax > 60 (nvmax = {nvmax}).")
+
+  return sleep_enabled, compact_alloc, nvmax, use_dense_compact
+
+
 def _m_blocks(mjm: mujoco.MjModel):
   """The (start, size) diagonal blocks of M: the kinematic trees, each a contiguous dof range.
 
@@ -783,12 +819,18 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # TODO(team): remove after _update_gradient for Newton uses tile operations for islands
   nv_max = 60
-  if mjm.nv > nv_max and mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_DENSE:
+  if (
+    mjm.nv > nv_max
+    and mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_DENSE
+    and (
+      not (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) or mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+    )
+  ):
     raise ValueError(f"Dense is unsupported for nv > {nv_max} (nv = {mjm.nv}).")
 
-  # sleeping is supported via a dof-compaction approach.  awake dofs are compacted into dense
+  # sleeping is supported via a dof-compaction approach.  awake dofs are compacted into
   # nvmax-sized arrays.  nvmax is chosen to fit the worst-case active dof set. sleeping is only
-  # supported for Newton solver and requires nv <= nvmax.
+  # supported for Newton solver and requires nvmax <= nv.
   if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and mjm.opt.solver != mujoco.mjtSolver.mjSOL_NEWTON:
     raise ValueError(f"sleeping requires the Newton solver (got solver={types.SolverType(mjm.opt.solver).name})")
 
@@ -1355,6 +1397,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   for i in reversed(range(1, mjm.nbody)):
     m.body_subtreenum[mjm.body_parentid[i]] += m.body_subtreenum[i]
 
+  # Tree id controlling a body's subtree sleep state: body_treeid for dynamic bodies, or the
+  # unique dynamic descendant tree id for static ancestor bodies (-1 if none or multiple trees).
+  body_subtree_treeid = mjm.body_treeid.copy()
+  for i in range(1, mjm.nbody):
+    if body_subtree_treeid[i] < 0 and m.body_subtreenum[i] > 1:
+      desc = mjm.body_treeid[i + 1 : i + m.body_subtreenum[i]]
+      dyn = desc[desc >= 0]
+      if dyn.size > 0 and np.all(dyn == dyn[0]):
+        body_subtree_treeid[i] = int(dyn[0])
+  m.body_subtree_treeid = body_subtree_treeid
+
   # branch-based traversal data
   children_count = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody)
   ancestor_chain = lambda b: ancestor_chain(mjm.body_parentid[b]) + [b] if b else []
@@ -1474,14 +1527,35 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
   m.nxn_pairid_filtered = m.nxn_pairid[nxn_include]
 
-  if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_geom_pair_filtered.shape[0] > 0:
+  if m.nxn_geom_pair_filtered.shape[0] > 0:
     b1 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 0]]
     b2 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 1]]
-    t1 = mjm.body_treeid[b1]
-    t2 = mjm.body_treeid[b2]
-    order = np.lexsort((np.maximum(t1, t2), np.minimum(t1, t2)))
-    m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
-    m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+    if mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP:
+      # Group dynamic trees (>= 0), mocap (-2), and static (-1) so each group shares body_awake.
+      k1 = np.where(mjm.body_treeid[b1] >= 0, mjm.body_treeid[b1], np.where(mjm.body_mocapid[mjm.body_rootid[b1]] >= 0, -2, -1))
+      k2 = np.where(mjm.body_treeid[b2] >= 0, mjm.body_treeid[b2], np.where(mjm.body_mocapid[mjm.body_rootid[b2]] >= 0, -2, -1))
+      kmin = np.minimum(k1, k2)
+      kmax = np.maximum(k1, k2)
+      order = np.lexsort((kmax, kmin))
+      m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
+      m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+      kmin = kmin[order]
+      kmax = kmax[order]
+      b1 = b1[order]
+      b2 = b2[order]
+      starts = np.concatenate(([0], np.nonzero((kmin[1:] != kmin[:-1]) | (kmax[1:] != kmax[:-1]))[0] + 1))
+      group_id = np.searchsorted(starts, np.arange(len(order)), side="right") - 1
+      m.nxn_geom_pair_body = np.stack((b1[starts][group_id], b2[starts][group_id]), axis=1).astype(np.int32)
+      m.nxn_treepair_body = np.stack((b1[starts], b2[starts]), axis=1).astype(np.int32)
+      m.nxn_treepair_adr = np.append(starts, len(order)).astype(np.int32)
+    else:
+      m.nxn_geom_pair_body = np.stack((b1, b2), axis=1).astype(np.int32)
+      m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
+      m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
+  else:
+    m.nxn_geom_pair_body = np.empty((0, 2), dtype=np.int32)
+    m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
+    m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
 
   # count contact pair types
   def geom_trid_index(i, j):
@@ -2227,6 +2301,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
       "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
+      "nnxn_geom_pair_body": len(m.nxn_geom_pair_body),
+      "nnxn_treepair": len(m.nxn_treepair_body),
+      "nnxn_treepair_adr": len(m.nxn_treepair_adr),
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),
       "neq_jnt": len(m.eq_jnt_adr),
@@ -2281,11 +2358,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   return m
 
 
-def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int):
+def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = False):
   def round_up(x, multiple):
     return ((x + multiple - 1) // multiple) * multiple
 
-  tile_size = types.TILE_SIZE_JTDAJ_SPARSE if is_sparse(mjm) else types.TILE_SIZE_JTDAJ_DENSE
+  if is_sparse(mjm):
+    tile_size = (
+      lcm(types.TILE_SIZE_JTDAJ_SPARSE, types.TILE_SIZE_JTDAJ_DENSE) if dense_compact else types.TILE_SIZE_JTDAJ_SPARSE
+    )
+  else:
+    tile_size = types.TILE_SIZE_JTDAJ_DENSE
   njmax_padded = round_up(njmax, tile_size)
   nv = mjm.nv
   if nv > types.H_ONE_TILE_MAX:
@@ -2305,7 +2387,7 @@ def _nvmax_pad(nvmax: int) -> int:
   return ((n + t - 1) // t) * t if n <= types.H_ONE_TILE_MAX else ((n + t) // t) * t
 
 
-def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -> int:
+def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None, nv: Optional[int] = None) -> int:
   """Returns a default guess for an ideal nconmax given a Model and optional Data.
 
   This guess is based off a very simple heuristic, and may need to be manually raised if MJWarp
@@ -2320,13 +2402,14 @@ def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -
     flex_ncon = max(4096, int(mjm.nflexelem * 24))
   else:
     flex_ncon = 256 * has_flex
-  nconmax = max(mjm.nv * 0.35 * (mjm.nhfield > 0) * 10 + 45, flex_ncon, 64 * has_sdf, mjd.ncon if mjd else 0)
+  nv_eff = mjm.nv if nv is None else nv
+  nconmax = max(nv_eff * 0.35 * (mjm.nhfield > 0) * 10 + 45, flex_ncon, 64 * has_sdf, mjd.ncon if mjd else 0)
   if nconmax > valid_sizes[-1]:
     return int(nconmax)
   return int(valid_sizes[np.searchsorted(valid_sizes, nconmax)])
 
 
-def _default_njmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -> int:
+def _default_njmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None, nv: Optional[int] = None) -> int:
   """Returns a default guess for an ideal njmax given a Model and optional Data.
 
   This guess is based off a very simple heuristic, and may need to be manually raised if MJWarp
@@ -2341,7 +2424,8 @@ def _default_njmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -> 
     flex_nj = max(2048, int(mjm.nflexelem * 8))
   else:
     flex_nj = 512 * has_flex
-  njmax = max(mjm.nv * 2.26 * (mjm.nhfield > 0) * 18 + 53, flex_nj, 256 * has_sdf, mjd.nefc if mjd else 0)
+  nv_eff = mjm.nv if nv is None else nv
+  njmax = max(nv_eff * 2.26 * (mjm.nhfield > 0) * 18 + 53, flex_nj, 256 * has_sdf, mjd.nefc if mjd else 0)
   if njmax > valid_sizes[-1]:
     return int(njmax)
   return int(valid_sizes[np.searchsorted(valid_sizes, njmax)])
@@ -2919,6 +3003,9 @@ _COMPACT_DATA_FIELDS: tuple[str, ...] = (
   "cqacc_warmstart",
   "cqacc",
   "cqfrc_constraint",
+  "nxn_awake_tp_count",
+  "nxn_awake_tp_id",
+  "nxn_awake_tp_prefix",
 )
 
 
@@ -2929,13 +3016,13 @@ def _allocate_compact_arrays(
   nvmax_pad: int,
   njmax_pad: int,
   compact: bool,
+  dense_compact: bool,
 ):
-  """Allocate workspace for the compacted dense factor/solve (when nvmax is requested).
+  """Allocate workspace for the compacted factor/solve (when nvmax or sleeping is used).
 
   Mirrors the island-local ``i*`` Data fields with a ``c*`` (compact) prefix. The workspace
   shadows are sized by nvmax_pad so the blocked Cholesky never reads out of bounds on its
-  partial tile. When the user does not request compaction (nvmax is None) everything is
-  allocated empty.
+  partial tile. When compaction is unused everything is allocated empty.
 
   TODO(team): once the compact path replaces the island solver, the whole forward
   pipeline can run in compacted space and ``d.M`` / ``d.qacc`` etc. become nvmax-sized
@@ -2945,7 +3032,7 @@ def _allocate_compact_arrays(
   nvp = nvmax_pad if compact else 0
   njp = njmax_pad if compact else 0
 
-  alloc_dense_compact = compact and not is_sparse(mjm)
+  alloc_dense_compact = compact and dense_compact
 
   d.cM = wp.empty((nw, nvp, nvp), dtype=float) if alloc_dense_compact else wp.empty((0, 0, 0), dtype=float)
   d.cJ = wp.empty((nw, njp, nvp), dtype=float) if alloc_dense_compact else wp.empty((0, 0, 0), dtype=float)
@@ -2955,6 +3042,41 @@ def _allocate_compact_arrays(
   d.cqacc_warmstart = wp.empty((nw, nvp), dtype=float)
   d.cqacc = wp.empty((nw, nvp), dtype=float)
   d.cqfrc_constraint = wp.empty((nw, nvp), dtype=float)
+
+  # Compact per-world awake NxN tree-pair prefix sums (bounded to <= 256 groups).
+  max_tp = (mjm.ntree + 2) * (mjm.ntree + 3) // 2
+  alloc_awake_tp = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and 0 < max_tp <= 256
+  if alloc_awake_tp:
+    d.nxn_awake_tp_count = wp.full((nworld,), -1, dtype=int)
+    d.nxn_awake_tp_id = wp.empty((nworld, max_tp), dtype=int)
+    d.nxn_awake_tp_prefix = wp.empty((nworld, max_tp + 1), dtype=int)
+  else:
+    d.nxn_awake_tp_count = wp.empty((0,), dtype=int)
+    d.nxn_awake_tp_id = wp.empty((0, 0), dtype=int)
+    d.nxn_awake_tp_prefix = wp.empty((0, 0), dtype=int)
+
+
+def _init_compact_maps(mjm: mujoco.MjModel, d: types.Data, nworld: int):
+  """Initialize dof_cdof, cdof_dof, and ncdof from initial uniform tree_awake."""
+  if mjm.nv == 0:
+    d.ncdof.zero_()
+    return
+  tree_awake_1d = d.tree_awake.numpy()[0]
+  dof_cdof_1d = np.full(mjm.nv, -1, dtype=np.int32)
+  cdof_dof_1d = np.full(d.nvmax_pad, -1, dtype=np.int32)
+  count = 0
+  for t in range(mjm.ntree):
+    if tree_awake_1d[t] == 1:
+      adr = int(mjm.tree_dofadr[t])
+      num = int(mjm.tree_dofnum[t])
+      take = min(num, max(0, d.nvmax - count))
+      if take > 0:
+        dof_cdof_1d[adr : adr + take] = np.arange(count, count + take, dtype=np.int32)
+        cdof_dof_1d[count : count + take] = np.arange(adr, adr + take, dtype=np.int32)
+      count += num
+  d.ncdof.fill_(min(count, d.nvmax))
+  d.dof_cdof.assign(np.broadcast_to(dof_cdof_1d, (nworld, mjm.nv)).copy())
+  d.cdof_dof.assign(np.broadcast_to(cdof_dof_1d, (nworld, d.nvmax_pad)).copy())
 
 
 def _sleep_arrays(mjm: mujoco.MjModel, tree_asleep: np.ndarray, nworld: int) -> dict[str, wp.array]:
@@ -3032,6 +3154,7 @@ def make_data(
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
   nvmax: Optional[int] = None,
+  dense_compact: Optional[bool] = None,
 ) -> types.Data:
   """Creates a data object on device.
 
@@ -3047,31 +3170,28 @@ def make_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
+    dense_compact: Override whether the compacted solver uses dense linear algebra. Defaults to
+                   nvmax <= 16 for mjJAC_AUTO, True for mjJAC_DENSE, and False for mjJAC_SPARSE.
+                   Setting False requires a sparse Jacobian model (is_sparse=True).
 
   Returns:
     The data object containing the current state and output arrays (device).
   """
   # TODO(team): move nconmax, njmax to Model?
+  sleep_enabled, compact_alloc, nvmax, use_dense_compact = _resolve_compact_options(mjm, nvmax, dense_compact)
+
+  nv_eff = nvmax if sleep_enabled else mjm.nv
   if nconmax is None:
-    nconmax = _default_nconmax(mjm)
+    nconmax = _default_nconmax(mjm, nv=nv_eff)
 
   if njmax is None:
-    njmax = _default_njmax(mjm)
-
-  sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
-  compact_alloc = sleep_enabled or (nvmax is not None)
-
-  if nvmax is None:
-    nvmax = mjm.nv
+    njmax = _default_njmax(mjm, nv=nv_eff)
 
   if nconmax < 0:
     raise ValueError("nconmax must be >= 0")
 
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
-
-  if nvmax < 0 or nvmax > mjm.nv:
-    raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
 
   if nworld < 1:
     raise ValueError(f"nworld must be >= 1")
@@ -3105,7 +3225,7 @@ def make_data(
     condim_arrays.append(mjm.flex_condim)
   sizes["nmaxcondim"] = np.concatenate(condim_arrays).max()
   sizes["nmaxpyramid"] = np.maximum(1, 2 * (sizes["nmaxcondim"] - 1))
-  sizes["njmax_pad"], sizes["nv_pad"] = _get_padded_sizes(mjm, njmax)
+  sizes["njmax_pad"], sizes["nv_pad"] = _get_padded_sizes(mjm, njmax, dense_compact=compact_alloc and use_dense_compact)
   sizes["nworld"] = nworld
   sizes["naconmax"] = naconmax
   sizes["njmax"] = njmax
@@ -3232,10 +3352,8 @@ def make_data(
   d = types.Data(**d_kwargs)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
-  _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc)
-  d.ncdof.zero_()
-  d.dof_cdof.fill_(-1)
-  d.cdof_dof.fill_(-1)
+  _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc, use_dense_compact)
+  _init_compact_maps(mjm, d, nworld)
 
   warp_util.mark_batched(d)
   return d
@@ -3252,6 +3370,7 @@ def put_data(
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
   nvmax: Optional[int] = None,
+  dense_compact: Optional[bool] = None,
 ) -> types.Data:
   """Moves data from host to a device.
 
@@ -3268,6 +3387,9 @@ def put_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
+    dense_compact: Override whether the compacted solver uses dense linear algebra. Defaults to
+                   nvmax <= 16 for mjJAC_AUTO, True for mjJAC_DENSE, and False for mjJAC_SPARSE.
+                   Setting False requires a sparse Jacobian model (is_sparse=True).
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -3276,26 +3398,20 @@ def put_data(
   # TODO(team): decide what to do about uninitialized warp-only fields created by put_data
   #             we need to ensure these are only workspace fields and don't carry state
 
+  sleep_enabled, compact_alloc, nvmax, use_dense_compact = _resolve_compact_options(mjm, nvmax, dense_compact)
+
+  nv_eff = nvmax if sleep_enabled else mjm.nv
   if nconmax is None:
-    nconmax = _default_nconmax(mjm, mjd)
+    nconmax = _default_nconmax(mjm, mjd, nv=nv_eff)
 
   if njmax is None:
-    njmax = _default_njmax(mjm, mjd)
-
-  sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
-  compact_alloc = sleep_enabled or (nvmax is not None)
-
-  if nvmax is None:
-    nvmax = mjm.nv
+    njmax = _default_njmax(mjm, mjd, nv=nv_eff)
 
   if nconmax < 0:
     raise ValueError("nconmax must be >= 0")
 
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
-
-  if nvmax < 0 or nvmax > mjm.nv:
-    raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
 
   if nworld < 1:
     raise ValueError(f"nworld must be >= 1")
@@ -3339,7 +3455,7 @@ def put_data(
     condim_arrays.append(mjm.flex_condim)
   sizes["nmaxcondim"] = np.concatenate(condim_arrays).max()
   sizes["nmaxpyramid"] = np.maximum(1, 2 * (sizes["nmaxcondim"] - 1))
-  sizes["njmax_pad"], sizes["nv_pad"] = _get_padded_sizes(mjm, njmax)
+  sizes["njmax_pad"], sizes["nv_pad"] = _get_padded_sizes(mjm, njmax, dense_compact=compact_alloc and use_dense_compact)
   sizes["nworld"] = nworld
   sizes["naconmax"] = naconmax
   sizes["njmax"] = njmax
@@ -3573,10 +3689,8 @@ def put_data(
   d.qLD = wp.array(np.full((nworld, qld_total), qLD), dtype=float)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
-  _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc)
-  d.ncdof.zero_()
-  d.dof_cdof.fill_(-1)
-  d.cdof_dof.fill_(-1)
+  _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc, use_dense_compact)
+  _init_compact_maps(mjm, d, nworld)
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
   warp_util.mark_batched(d)
@@ -3800,13 +3914,37 @@ def get_data_into(
   if nefc > 0:
     if is_sparse(mjm):
       efc_J = np.zeros((nefc_raw, mjm.nv))
-      mujoco.mju_sparse2dense(
-        efc_J,
-        d.efc.J.numpy()[world_id, 0],
-        d.efc.J_rownnz.numpy()[world_id, :nefc_raw],
-        d.efc.J_rowadr.numpy()[world_id, :nefc_raw],
-        d.efc.J_colind.numpy()[world_id, 0],
+      n_non_contact = int(d.ne.numpy()[world_id] + d.nf.numpy()[world_id] + d.nl.numpy()[world_id])
+      use_direct_cJ = (
+        d.cJ.size > 0
+        and n_non_contact < nefc_raw
+        and bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+        and mjm.nflex == 0
+        and mjm.opt.integrator != mujoco.mjtIntegrator.mjINT_DISCRETE
+        and mjm.opt.noslip_iterations == 0
+        and not np.any(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)
       )
+      if use_direct_cJ:
+        # Unpack non-contact rows from sparse d.efc.J and contact rows written directly to d.cJ.
+        if n_non_contact > 0:
+          mujoco.mju_sparse2dense(
+            efc_J[:n_non_contact],
+            d.efc.J.numpy()[world_id, 0],
+            d.efc.J_rownnz.numpy()[world_id, :n_non_contact],
+            d.efc.J_rowadr.numpy()[world_id, :n_non_contact],
+            d.efc.J_colind.numpy()[world_id, 0],
+          )
+        cdof_dof = d.cdof_dof.numpy()[world_id]
+        valid = cdof_dof >= 0
+        efc_J[n_non_contact:, cdof_dof[valid]] = d.cJ.numpy()[world_id, n_non_contact:nefc_raw][:, valid]
+      else:
+        mujoco.mju_sparse2dense(
+          efc_J,
+          d.efc.J.numpy()[world_id, 0],
+          d.efc.J_rownnz.numpy()[world_id, :nefc_raw],
+          d.efc.J_rowadr.numpy()[world_id, :nefc_raw],
+          d.efc.J_colind.numpy()[world_id, 0],
+        )
     else:
       efc_J = d.efc.J.numpy()[world_id, :nefc_raw, : mjm.nv]
 
@@ -4333,7 +4471,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     )
 
   if sleep_enabled:
-    sleep.update_sleep(m, d)
+    sleep.update_sleep(m, d, check_overflow=False)
 
 
 def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):

@@ -20,6 +20,7 @@ from typing import Any, Optional
 
 import warp as wp
 
+from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import math
@@ -3637,7 +3638,7 @@ def _update_gradient_grad_func(stable_fast: bool):
 
 
 @cache_kernel
-def _update_gradient_grad(stable_fast: bool, deterministic: bool = False):
+def _update_gradient_grad(stable_fast: bool, enable_sleep: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3645,7 +3646,10 @@ def _update_gradient_grad(stable_fast: bool, deterministic: bool = False):
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
+    # Model:
+    dof_treeid: wp.array[int],
     # Data in:
+    tree_awake_in: wp.array2d[int],
     qfrc_smooth_in: wp.array2d[float],
     qfrc_constraint_in: wp.array2d[float],
     efc_Ma_in: wp.array2d[float],
@@ -3657,6 +3661,15 @@ def _update_gradient_grad(stable_fast: bool, deterministic: bool = False):
     ctx_grad_dot_out: wp.array[float],
   ):
     worldid, dofid = wp.tid()
+    if wp.static(enable_sleep):
+      if ctx_done_in[worldid]:
+        return
+      if wp.static(stable_fast):
+        if state_changed_count_in[worldid] == 0:
+          return
+      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+        ctx_grad_out[worldid, dofid] = 0.0
+        return
     update_gradient_grad_fn(
       qfrc_smooth_in,
       qfrc_constraint_in,
@@ -5221,6 +5234,42 @@ def _prepare_cholesky_sparse_tiles(
   )
 
 
+@cache_kernel
+def _mask_sleeping_h(skip_unchanged: bool = False, skip_noflip: bool = False):
+  """Sets sleeping DOF rows and columns in the upper triangle of ctx.h to identity."""
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    dof_treeid: wp.array[int],
+    # Data in:
+    tree_awake_in: wp.array2d[int],
+    # In:
+    ctx_done_in: wp.array[bool],
+    quad_changed_count_in: wp.array[int],
+    state_changed_count_in: wp.array[int],
+    # Out:
+    ctx_h_out: wp.array3d[float],
+  ):
+    worldid, r, c = wp.tid()
+    if c < r or ctx_done_in[worldid]:
+      return
+    if wp.static(skip_noflip):
+      if state_changed_count_in[worldid] == 0:
+        return
+    if wp.static(skip_unchanged):
+      if quad_changed_count_in[worldid] == 0:
+        return
+    if tree_awake_in[worldid, dof_treeid[r]] == 0 or tree_awake_in[worldid, dof_treeid[c]] == 0:
+      ctx_h_out[worldid, r, c] = 1.0 if r == c else 0.0
+
+  return kernel
+
+
+def _mask_discrete_sleep(m: types.Model, compact: bool) -> bool:
+  return not compact and m.opt.integrator == types.IntegratorType.DISCRETE and bool(m.opt.enableflags & types.EnableBit.SLEEP)
+
+
 def _cholesky_factorize_solve(
   m: types.Model,
   d: types.Data,
@@ -5234,6 +5283,16 @@ def _cholesky_factorize_solve(
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
   """
+  if _mask_discrete_sleep(m, compact):
+    quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
+    state_changed = ctx.state_changed_count if skip_noflip else quad_changed
+    wp.launch(
+      _mask_sleeping_h(skip_unchanged, skip_noflip),
+      dim=(d.nworld, m.nv, m.nv),
+      inputs=[m.dof_treeid, d.tree_awake, ctx.done, quad_changed, state_changed],
+      outputs=[ctx.h],
+    )
+
   if m.nv <= types.H_ONE_TILE_MAX:
     wp.launch_tiled(
       _update_gradient_cholesky(m.nv_pad, skip_noflip),
@@ -5871,10 +5930,11 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
       inputs=[d.nefc, ctx.alpha, ctx.done],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
+    mask_sleep = _mask_discrete_sleep(m, compact)
     wp.launch(
-      _update_gradient_grad(False, bool(m.opt.deterministic & types.DeterminismType.ATOMICS)),
+      _update_gradient_grad(False, mask_sleep, bool(m.opt.deterministic & types.DeterminismType.ATOMICS)),
       dim=(d.nworld, m.nv),
-      inputs=[d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, d.nefc, ctx.done],
+      inputs=[m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, d.nefc, ctx.done],
       outputs=[ctx.grad, ctx.grad_dot],
     )
 
@@ -6104,10 +6164,11 @@ def _update_gradient_incremental(
     )
 
     det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+    mask_sleep = _mask_discrete_sleep(m, compact)
     wp.launch(
-      _update_gradient_grad(stable_fast, det_atomics),
+      _update_gradient_grad(stable_fast, mask_sleep, det_atomics),
       dim=(d.nworld, m.nv),
-      inputs=[d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, changed, ctx.done],
+      inputs=[m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, changed, ctx.done],
       outputs=[ctx.grad, ctx.grad_dot],
     )
 
@@ -7634,13 +7695,14 @@ def solve(
   ctx: SolverContext | None = None,
   skip: wp.array | None = None,
   qfrc_smooth_eff_ready: bool = False,
+  update_active_dofs: bool = True,
 ):
   if m.nv == 0:
     d.solver_niter.fill_(0)
     return
 
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
-  if enable_sleep:
+  if enable_sleep and update_active_dofs:
     island.update_active_dofs(m, d)
 
   if d.njmax == 0:
@@ -7838,20 +7900,6 @@ def _solve(
 
 
 @wp.kernel
-def _init_compact_inertia(
-  # Data in:
-  ncdof_in: wp.array[int],
-  # Out:
-  M_c_out: wp.array3d[float],
-):
-  worldid, i, j = wp.tid()
-  val = 0.0
-  if i == j and i >= ncdof_in[worldid]:
-    val = 1.0
-  M_c_out[worldid, i, j] = val
-
-
-@wp.kernel
 def _mul_m_sparse_compact(
   # Model:
   M_mulm_rowadr: wp.array[int],
@@ -7891,8 +7939,8 @@ def _mul_m_sparse_compact(
 
 
 def _sparse_compact(ctx: SolverContext | InverseContext) -> bool:
-  """Whether this solve is compact over a sparse full model (full J structures exist)."""
-  return ctx.compact_d_full is not None and ctx.compact_m_full.is_sparse
+  """Whether this solve is compact with sparse Hessian/Jacobian kernels (no gathered cM/cJ)."""
+  return ctx.compact_d_full is not None and ctx.compact_d_full.cJ.size == 0
 
 
 def _mul_m_compact_aware(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, res, vec, skip):
@@ -7921,54 +7969,48 @@ def _mul_m_compact_aware(m: types.Model, d: types.Data, ctx: SolverContext | Inv
     support.mul_m(m, d, res, vec, skip=skip)
 
 
-@wp.kernel
-def _gather_M_sparse(
-  # Model:
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
-  M_colind: wp.array[int],
-  # Data in:
-  M_in: wp.array2d[float],
-  dof_cdof_in: wp.array2d[int],
-  # Out:
-  M_c_out: wp.array3d[float],
-):
-  worldid, i = wp.tid()
-  ci = dof_cdof_in[worldid, i]
-  if ci < 0:
-    return
-  rowadr = M_rowadr[i]
-  for k in range(M_rownnz[i]):
-    adr = rowadr + k
-    cj = dof_cdof_in[worldid, M_colind[adr]]
-    if cj >= 0:
-      val = M_in[worldid, adr]
-      M_c_out[worldid, ci, cj] = val
-      M_c_out[worldid, cj, ci] = val
+@cache_kernel
+def _gather_dof_compact(gather_m: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    qacc_warmstart_in: wp.array2d[float],
+    M_in: wp.array2d[float],
+    qfrc_smooth_in: wp.array2d[float],
+    qacc_smooth_in: wp.array2d[float],
+    dof_cdof_in: wp.array2d[int],
+    cdof_dof_in: wp.array2d[int],
+    nvmax_pad_in: int,
+    # Data out:
+    cM_out: wp.array3d[float],
+    cqfrc_smooth_out: wp.array2d[float],
+    cqacc_smooth_out: wp.array2d[float],
+    cqacc_warmstart_out: wp.array2d[float],
+  ):
+    worldid, ci = wp.tid()
+    dof = cdof_dof_in[worldid, ci]
+    if wp.static(gather_m):
+      for cj in range(nvmax_pad_in):
+        cM_out[worldid, ci, cj] = 1.0 if (dof < 0 and ci == cj) else 0.0
+    if dof >= 0:
+      cqfrc_smooth_out[worldid, ci] = qfrc_smooth_in[worldid, dof]
+      cqacc_smooth_out[worldid, ci] = qacc_smooth_in[worldid, dof]
+      cqacc_warmstart_out[worldid, ci] = qacc_warmstart_in[worldid, dof]
+      if wp.static(gather_m):
+        for k in range(M_mulm_rowadr[dof], M_mulm_rowadr[dof + 1]):
+          col, madr = support.mul_m_indices(M_mulm_entry[k])
+          cj = dof_cdof_in[worldid, col]
+          if cj >= 0:
+            cM_out[worldid, ci, cj] = M_in[worldid, madr]
+    else:
+      cqfrc_smooth_out[worldid, ci] = 0.0
+      cqacc_smooth_out[worldid, ci] = 0.0
+      cqacc_warmstart_out[worldid, ci] = 0.0
 
-
-@wp.kernel
-def _gather_dof_vecs_compact(
-  # Data in:
-  qacc_warmstart_in: wp.array2d[float],
-  qfrc_smooth_in: wp.array2d[float],
-  qacc_smooth_in: wp.array2d[float],
-  cdof_dof_in: wp.array2d[int],
-  # Out:
-  qfrc_smooth_c_out: wp.array2d[float],
-  qacc_smooth_c_out: wp.array2d[float],
-  qacc_warmstart_c_out: wp.array2d[float],
-):
-  worldid, ci = wp.tid()
-  dof = cdof_dof_in[worldid, ci]
-  if dof >= 0:
-    qfrc_smooth_c_out[worldid, ci] = qfrc_smooth_in[worldid, dof]
-    qacc_smooth_c_out[worldid, ci] = qacc_smooth_in[worldid, dof]
-    qacc_warmstart_c_out[worldid, ci] = qacc_warmstart_in[worldid, dof]
-  else:
-    qfrc_smooth_c_out[worldid, ci] = 0.0
-    qacc_smooth_c_out[worldid, ci] = 0.0
-    qacc_warmstart_c_out[worldid, ci] = 0.0
+  return kernel
 
 
 @wp.kernel
@@ -8000,31 +8042,79 @@ def _scatter_dof_vecs(
 def _gather_J_dense(
   # Data in:
   nefc_in: wp.array[int],
-  dof_cdof_in: wp.array2d[int],
-  # In:
-  J_in: wp.array3d[float],
-  # Out:
-  J_c_out: wp.array3d[float],
+  efc_J_in: wp.array3d[float],
+  cdof_dof_in: wp.array2d[int],
+  njmax_in: int,
+  # Data out:
+  cJ_out: wp.array3d[float],
 ):
-  worldid, efcid = wp.tid()
-  if efcid >= nefc_in[worldid]:
+  worldid, efcid, cj = wp.tid()
+  nefc = wp.min(nefc_in[worldid], njmax_in)
+  tile = wp.static(types.TILE_SIZE_JTDAJ_DENSE)
+  nefc_pad = ((nefc + tile - 1) // tile) * tile
+  if efcid >= nefc_pad:
     return
-  nv = dof_cdof_in.shape[1]
-  for j in range(nv):
-    cj = dof_cdof_in[worldid, j]
-    if cj >= 0:
-      J_c_out[worldid, efcid, cj] = J_in[worldid, efcid, j]
+  dof = cdof_dof_in[worldid, cj]
+  if efcid < nefc and dof >= 0:
+    cJ_out[worldid, efcid, cj] = efc_J_in[worldid, efcid, dof]
+  else:
+    cJ_out[worldid, efcid, cj] = 0.0
+
+
+@cache_kernel
+def _gather_J_sparse(prefix_only: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Data in:
+    ne_in: wp.array[int],
+    nf_in: wp.array[int],
+    nl_in: wp.array[int],
+    nefc_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    dof_cdof_in: wp.array2d[int],
+    njmax_in: int,
+    nvmax_pad_in: int,
+    # Data out:
+    cJ_out: wp.array3d[float],
+  ):
+    worldid, efcid = wp.tid()
+    if wp.static(prefix_only):
+      n_rows = wp.min(ne_in[worldid] + nf_in[worldid] + nl_in[worldid], njmax_in)
+      if efcid >= n_rows:
+        return
+      for cj in range(nvmax_pad_in):
+        cJ_out[worldid, efcid, cj] = 0.0
+    else:
+      nefc = wp.min(nefc_in[worldid], njmax_in)
+      tile = wp.static(types.TILE_SIZE_JTDAJ_DENSE)
+      nefc_pad = ((nefc + tile - 1) // tile) * tile
+      if efcid >= nefc_pad:
+        return
+      for cj in range(nvmax_pad_in):
+        cJ_out[worldid, efcid, cj] = 0.0
+      if efcid >= nefc:
+        return
+    rowadr = efc_J_rowadr_in[worldid, efcid]
+    rownnz = efc_J_rownnz_in[worldid, efcid]
+    for k in range(rownnz):
+      col = efc_J_colind_in[worldid, 0, rowadr + k]
+      cj = dof_cdof_in[worldid, col]
+      if cj >= 0:
+        cJ_out[worldid, efcid, cj] = efc_J_in[worldid, 0, rowadr + k]
+
+  return kernel
 
 
 @event_scope
 def solve_compact(m: types.Model, d: types.Data):
-  """Run the dense Newton constraint solver in compacted DOF space.
+  """Run the Newton constraint solver in compacted DOF space.
 
-  Gathers the active-DOF inertia, constraint Jacobian, and smooth/warmstart vectors
-  into nvmax_pad-sized dense workspaces, runs the stock dense Newton solver on a
-  shallow-replaced (m, d) at nvmax_pad, then scatters qacc/qfrc_constraint back.
-  Inactive DOFs are frozen to 0. On the incremental Newton path the solver
-  kernels read the sparse M and J directly through the compaction maps.
+  Gathers active-DOF smooth/warmstart vectors (and dense inertia/Jacobian when cJ is
+  allocated) into nvmax_pad-sized workspaces, runs the Newton solver on a shallow-replaced
+  (m, d) at nvmax_pad, then scatters qacc/qfrc_constraint back. Inactive DOFs are frozen to 0.
   """
   _compact_gather(m, d)
 
@@ -8032,11 +8122,27 @@ def solve_compact(m: types.Model, d: types.Data):
   # Keep graph-conditional early-exit on CUDA (matches baseline: stops at convergence
   # instead of running all iterations); fall back to the plain loop on CPU.
   nvp = d.nvmax_pad
+  dense_compact = d.cJ.size > 0
   gc = m.opt.graph_conditional and wp.get_device().is_cuda
   opt2 = dataclasses.replace(m.opt, graph_conditional=gc)
+  # Rescale default solver block_dim from full m.nv to compacted nvmax_pad unless overridden
+  nv_block_full = max(32, min(256, ((m.nv + 31) // 32) * 32))
+  ls_block_full = 256 if m.nv > 500 else 32
+  block_dim2 = dataclasses.replace(
+    m.block_dim,
+    update_gradient_grad=(
+      max(32, min(256, ((nvp + 31) // 32) * 32))
+      if m.block_dim.update_gradient_grad == nv_block_full
+      else m.block_dim.update_gradient_grad
+    ),
+    linesearch_iterative=(
+      (256 if nvp > 500 else 32) if m.block_dim.linesearch_iterative == ls_block_full else m.block_dim.linesearch_iterative
+    ),
+  )
   m2 = dataclasses.replace(
     m,
     opt=opt2,
+    block_dim=block_dim2,
     nv=nvp,
     nv_pad=nvp,
     is_sparse=False,
@@ -8054,7 +8160,7 @@ def solve_compact(m: types.Model, d: types.Data):
     efc=efc2,
   )
 
-  sctx = create_solver_context(m2, d2, inplace_cholesky=True, dense_hessian=not m.is_sparse)
+  sctx = create_solver_context(m2, d2, inplace_cholesky=True, dense_hessian=dense_compact)
   # compact kernels read the full-coordinate sparse structures (M, J) through
   # the compaction maps instead of dense products on gathered blocks
   sctx.compact_m_full = m
@@ -8067,44 +8173,57 @@ def solve_compact(m: types.Model, d: types.Data):
 @event_scope
 def _compact_gather(m: types.Model, d: types.Data):
   nvp = d.nvmax_pad
-  # gather compacted dense inertia and Jacobian only for dense models;
-  # sparse models read sparse M and J directly through compaction maps
-  if not m.is_sparse:
-    wp.launch(
-      _init_compact_inertia,
-      dim=(d.nworld, nvp, nvp),
-      inputs=[d.ncdof],
-      outputs=[d.cM],
-    )
-    wp.launch(
-      _gather_M_sparse,
-      dim=(d.nworld, m.nv),
-      inputs=[m.M_rownnz, m.M_rowadr, m.M_colind, d.M, d.dof_cdof],
-      outputs=[d.cM],
-    )
-    d.cJ.zero_()
-    wp.launch(
-      _gather_J_dense,
-      dim=(d.nworld, d.njmax),
-      inputs=[d.nefc, d.dof_cdof, d.efc.J],
-      outputs=[d.cJ],
-    )
-  # gather compacted DOF-space vectors in a single launch
+  dense_compact = d.cJ.size > 0
+  # gather compacted DOF vectors (and dense inertia cM when dense_compact) in one launch
   wp.launch(
-    _gather_dof_vecs_compact,
+    _gather_dof_compact(dense_compact),
     dim=(d.nworld, nvp),
     inputs=[
+      m.M_mulm_rowadr,
+      m.M_mulm_entry,
       d.qacc_warmstart,
+      d.M,
       d.qfrc_smooth,
       d.qacc_smooth,
+      d.dof_cdof,
       d.cdof_dof,
+      nvp,
     ],
     outputs=[
+      d.cM,
       d.cqfrc_smooth,
       d.cqacc_smooth,
       d.cqacc_warmstart,
     ],
   )
+  if dense_compact:
+    if m.is_sparse:
+      direct_contact = constraint.use_direct_compact_contact_j(m, d)
+      wp.launch(
+        _gather_J_sparse(direct_contact),
+        dim=(d.nworld, d.njmax if direct_contact else d.njmax_pad),
+        inputs=[
+          d.ne,
+          d.nf,
+          d.nl,
+          d.nefc,
+          d.efc.J_rownnz,
+          d.efc.J_rowadr,
+          d.efc.J_colind,
+          d.efc.J,
+          d.dof_cdof,
+          d.njmax,
+          nvp,
+        ],
+        outputs=[d.cJ],
+      )
+    else:
+      wp.launch(
+        _gather_J_dense,
+        dim=(d.nworld, d.njmax_pad, nvp),
+        inputs=[d.nefc, d.efc.J, d.cdof_dof, d.njmax],
+        outputs=[d.cJ],
+      )
 
 
 @event_scope
