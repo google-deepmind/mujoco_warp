@@ -1120,8 +1120,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     float(bg & 0xFF) / 255.0,
   )
   M_NLIGHT = nlight
-  # OptiX runs unrolled lights fastest. The Warp BVH inlines its traversal at every trace call
-  # site, so a runtime loop over the lights keeps the kernel small.
+  # The lights share one shadow ray call site. OptiX runs them fastest unrolled; the Warp BVH
+  # inlines its traversal at every call site, so it loops over them at runtime instead.
   unroll_lights = rc.backend == "optix"
   nlight_shade_static = nlight + int(rc.headlight_active)
   nsamples = rc.samples_per_pixel * rc.samples_per_pixel
@@ -1292,7 +1292,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       direct_accum = wp.vec3(0.0)
       albedo_accum = wp.vec3(0.0)
 
-    # The lights, then the headlight, share one shadow ray call site.
+    # The lights, then the headlight
     if wp.static(unroll_lights):
       nlight_shade = wp.static(nlight_shade_static)
     else:
@@ -1386,10 +1386,9 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           wp.static(rc_static["enable_backface_culling"]),
         )
         if wp.static(rc_static["zfar"] > 0.0):
-          if (
-            bounce == 0 and geom_id != -1 and (dist * -ray_dir_local_cam[2]) > wp.static(rc_static["zfar"] - rc_static["znear"])
-          ):
-            geom_id = -1
+          if bounce == 0:
+            if geom_id != -1 and (dist * -ray_dir_local_cam[2]) > wp.static(rc_static["zfar"] - rc_static["znear"]):
+              geom_id = -1
 
         splat_color = wp.vec3(0.0)
         splat_transmittance = float(1.0)
@@ -1613,6 +1612,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         view_dir = -ray_dir_world
 
         for light_index in range(nlight_shade):
+          # Loading light parameters here rather than before the loop keeps fewer registers live
+          # across the Warp BVH traversal (Franka: 16.6 vs 24.2 ms).
           if light_index < wp.static(M_NLIGHT):
             active = light_active[worldid % light_active.shape[0], light_index]
             lighttype = light_type[worldid % light_type.shape[0], light_index]

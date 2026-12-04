@@ -2370,7 +2370,7 @@ class RenderTest(parameterized.TestCase):
     mjm, _, m, d = test_data.fixture(
       xml="""
     <mujoco>
-      <visual><headlight active="0"/></visual>
+      <visual><headlight diffuse="0.3 0.3 0.3" ambient="0 0 0"/></visual>
       <asset>
         <material name="matte" specular="0" rgba="0.8 0.6 0.4 1"/>
       </asset>
@@ -2490,13 +2490,13 @@ class RenderTest(parameterized.TestCase):
     noisy = render(samples_per_pixel=2)
     denoised = render(samples_per_pixel=2, path_denoise=True)
 
+    def rmse(image, world, cam):
+      return np.sqrt(np.mean((image[world, cam] - reference[world, cam]) ** 2))
+
     self.assertGreater(np.abs(reference[0] - reference[1]).mean(), 1.0)
     for world, cam in np.ndindex(2, 2):
-      ref = reference[world, cam]
-      self.assertLess(
-        np.sqrt(np.mean((denoised[world, cam] - ref) ** 2)), 0.6 * np.sqrt(np.mean((noisy[world, cam] - ref) ** 2))
-      )
-      np.testing.assert_allclose(denoised[world, cam].mean(), ref.mean(), rtol=0.05)
+      self.assertLess(rmse(denoised, world, cam), 0.6 * rmse(noisy, world, cam))
+      np.testing.assert_allclose(denoised[world, cam].mean(), reference[world, cam].mean(), rtol=0.05)
 
   def test_path_tracing_invalid(self):
     mjm, _, _, _ = test_data.fixture(xml="<mujoco><worldbody><camera/></worldbody></mujoco>")
