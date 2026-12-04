@@ -331,14 +331,15 @@ def _next_activation(
   actnum = actuator_actnum[uid]
   dyntype = actuator_dyntype[uid]
 
-  if dyntype == DynType.DCMOTOR:
-    if not limit:
-      # rk4 stage: explicit euler with the stage-scaled timestep, as in mj_RungeKutta
-      h = act_dot_scale * opt_timestep[opt_timestep_id]
-      for j in range(actadr, actadr + actnum):
-        act_out[worldid, j] = act_in[worldid, j] + act_dot_in[worldid, j] * h
-      return
+  if not limit and dyntype != DynType.USER:
+    # rk4 stage: explicit euler with the stage-scaled timestep, as in mj_RungeKutta; the exact
+    # integration of filterexact and dcmotor states only applies to the final advance
+    h = act_dot_scale * opt_timestep[opt_timestep_id]
+    for j in range(actadr, actadr + actnum):
+      act_out[worldid, j] = act_in[worldid, j] + act_dot_in[worldid, j] * h
+    return
 
+  if dyntype == DynType.DCMOTOR:
     dynprm = actuator_dynprm[actuator_dynprm_id, uid]
     gainprm = actuator_gainprm[actuator_gainprm_id, uid]
     biasprm = actuator_biasprm[actuator_biasprm_id, uid]
