@@ -3114,11 +3114,12 @@ class RenderContext:
     path_tracing: whether to shade with Monte Carlo path tracing instead of ray tracing
     path_max_bounces: indirect bounces per path tracing sample
     path_denoise: whether to filter path traced RGB with an edge-aware denoiser
-    denoise_light: light after the first hit over albedo, and the hit distance (-1 if none)
+    denoise_light: light after the first hit over albedo
     denoise_swap: scratch for denoise_light between filter passes
     denoise_direct: first hit emission and light, which the denoiser keeps
     denoise_albedo: first hit albedo, the mean over samples
-    denoise_normal: first hit normal, zero where the denoiser keeps the pixel
+    denoise_normal: first hit normal, zero where the denoiser keeps the pixel, and distance
+      (-1 if none)
     denoise_views: (rgb address, width, height) of each camera rendering RGB
     use_ambient_lighting: top-level switch for ambient contributions
     background_color: color used for missed rays when no skybox is rendered
@@ -3244,11 +3245,11 @@ class RenderContext:
   path_tracing: bool
   path_max_bounces: int
   path_denoise: bool
-  denoise_light: array("nworld", "*", wp.vec4)
-  denoise_swap: array("nworld", "*", wp.vec4)
+  denoise_light: array("nworld", "*", wp.vec3)
+  denoise_swap: array("nworld", "*", wp.vec3)
   denoise_direct: array("nworld", "*", wp.vec3)
   denoise_albedo: array("nworld", "*", wp.vec3)
-  denoise_normal: array("nworld", "*", wp.vec3)
+  denoise_normal: array("nworld", "*", wp.vec4)
   denoise_views: tuple
   use_ambient_lighting: bool
   background_color: wp.uint32

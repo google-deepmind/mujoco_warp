@@ -825,11 +825,11 @@ def create_render_context(
     path_tracing=path_tracing,
     path_max_bounces=path_max_bounces,
     path_denoise=path_denoise,
-    denoise_light=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec4),
-    denoise_swap=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec4),
+    denoise_light=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_swap=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
     denoise_direct=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
     denoise_albedo=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
-    denoise_normal=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_normal=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec4),
     denoise_views=tuple((int(rgb_adr[i]), int(cam_res_np[i][0]), int(cam_res_np[i][1])) for i in range(ncam) if render_rgb[i]),
     use_ambient_lighting=use_ambient_lighting,
     background_color=pack_rgba_to_uint32(
@@ -923,7 +923,9 @@ def create_render_context(
 
     render_optix.build_scene_bvh(mjm, mjd, rc, nworld)
     rc._megakernel = render._build_megakernel(mjm.nlight, rc)
-    rc.optix.pipeline = render_optix.create_pipeline(rc.optix, rc._megakernel, rc.geom_ray_types, rc.enable_backface_culling)
+    rc.optix.pipeline = render_optix.create_pipeline(
+      rc.optix, rc._megakernel, rc.geom_ray_types, rc.enable_backface_culling, cap_registers=not rc.path_tracing
+    )
   else:
     bvh.build_scene_bvh(mjm, mjd, rc, nworld)
 

@@ -443,7 +443,9 @@ def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
     scene.ias.refit()
 
 
-def create_pipeline(scene: OptixScene, megakernel: wp.Kernel, geom_ray_types: Tuple[int, ...], cull_backfaces: bool):
+def create_pipeline(
+  scene: OptixScene, megakernel: wp.Kernel, geom_ray_types: Tuple[int, ...], cull_backfaces: bool, cap_registers: bool = True
+):
   """Compile the render megakernel into an OptiX pipeline over `scene`."""
   wo = get_wo()
   ray_primitive = make_ray_primitive(geom_ray_types)
@@ -486,7 +488,8 @@ def create_pipeline(scene: OptixScene, megakernel: wp.Kernel, geom_ray_types: Tu
     megakernel,
     sbt=wo.SbtLayout(hit_groups={"triangles": wo.HitGroup(), "primitives": wo.HitGroup(intersection=intersect_primitive)}),
     attribute_words=3,
-    max_registers=_MAX_REGISTERS,
+    # Path tracing keeps more state across traces, so it lets OptiX choose (0) instead.
+    max_registers=_MAX_REGISTERS if cap_registers else 0,
     module_options={name: megakernel.module.options[name] for name in ("fast_math", "max_unroll")},
     graph_flags=wo.TraversableGraphFlags.ALLOW_SINGLE_LEVEL_INSTANCING,
   )

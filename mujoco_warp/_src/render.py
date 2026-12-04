@@ -602,9 +602,11 @@ def vertex_normal(n: wp.vec3, face: wp.vec3) -> wp.vec3:
 
 @wp.func
 def _specular_probability(diffuse: wp.vec3, f0: wp.vec3) -> float:
+  """Returns the probability of sampling the specular lobe."""
   spec = wp.max(f0[0], wp.max(f0[1], f0[2]))
   if spec <= 0.0:
     return 0.0
+
   diff = wp.max(diffuse[0], wp.max(diffuse[1], diffuse[2]))
   return wp.clamp(spec / wp.max(spec + diff, 1.0e-6), 0.1, 1.0)
 
@@ -616,24 +618,29 @@ def _bsdf_eval(n: wp.vec3, wo: wp.vec3, wi: wp.vec3, diffuse: wp.vec3, f0: wp.ve
   ndotv = wp.dot(n, wo)
   if ndotl <= 0.0 or ndotv <= 0.0:
     return wp.vec3(0.0), 0.0
+
   h = wp.normalize(wo + wi)
   ndoth = wp.max(wp.dot(n, h), 0.0)
-  # clamp keeps the Schlick base non-negative
-  vdoth = wp.clamp(wp.dot(wo, h), 1.0e-6, 1.0)
+  vdoth = wp.clamp(wp.dot(wo, h), 1.0e-6, 1.0)  # keeps the Schlick base non-negative
   alpha = wp.max(roughness * roughness, 1.0e-3)
   a2 = alpha * alpha
-  x = 1.0 - vdoth
-  # Filament fades grazing reflection out below f0 = 0.02, so specular="0" reflects nothing.
-  f90 = wp.min(f0 * 50.0, wp.vec3(1.0))
-  fresnel = f0 + (f90 - f0) * (x * x * x * x * x)
+
+  # GGX distribution
   dd = ndoth * ndoth * (a2 - 1.0) + 1.0
   d = a2 / (wp.pi * dd * dd)
-  # Smith visibility, G / (4 ndotl ndotv) with the cosines cancelled.
+
+  # Schlick Fresnel: Filament fades grazing reflection out below f0 = 0.02, so specular="0"
+  # reflects nothing.
+  x = 1.0 - vdoth
+  f90 = wp.min(f0 * 50.0, wp.vec3(1.0))
+  fresnel = f0 + (f90 - f0) * (x * x * x * x * x)
+
+  # Smith visibility, G / (4 ndotl ndotv) with the cosines cancelled
   vis = 1.0 / ((ndotl + wp.sqrt(a2 + (1.0 - a2) * ndotl * ndotl)) * (ndotv + wp.sqrt(a2 + (1.0 - a2) * ndotv * ndotv)))
-  specular = fresnel * (d * vis)
+
   p_spec = _specular_probability(diffuse, f0)
   pdf = p_spec * d * ndoth / (4.0 * vdoth) + (1.0 - p_spec) * ndotl / wp.pi
-  return diffuse / wp.pi + specular, pdf
+  return diffuse / wp.pi + fresnel * (d * vis), pdf
 
 
 @wp.func
@@ -641,12 +648,16 @@ def _bsdf_sample(n: wp.vec3, wo: wp.vec3, diffuse: wp.vec3, f0: wp.vec3, roughne
   """Returns an incident direction from the GGX lobe or the cosine hemisphere."""
   t, b = orthogonal_basis(n)
   phi = 2.0 * wp.pi * u[2]
+
+  # GGX half vector, reflected
   if u[0] < _specular_probability(diffuse, f0):
     alpha = wp.max(roughness * roughness, 1.0e-3)
     cos_theta = wp.sqrt((1.0 - u[1]) / (1.0 + (alpha * alpha - 1.0) * u[1]))
     sin_theta = wp.sqrt(wp.max(0.0, 1.0 - cos_theta * cos_theta))
     h = t * (sin_theta * wp.cos(phi)) + b * (sin_theta * wp.sin(phi)) + n * cos_theta
     return 2.0 * wp.dot(wo, h) * h - wo
+
+  # Cosine-weighted hemisphere
   r = wp.sqrt(u[1])
   return t * (r * wp.cos(phi)) + b * (r * wp.sin(phi)) + n * wp.sqrt(wp.max(0.0, 1.0 - u[1]))
 
@@ -1109,6 +1120,10 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     float(bg & 0xFF) / 255.0,
   )
   M_NLIGHT = nlight
+  # OptiX runs unrolled lights fastest. The Warp BVH inlines its traversal at every trace call
+  # site, so a runtime loop over the lights keeps the kernel small.
+  unroll_lights = rc.backend == "optix"
+  nlight_shade_static = nlight + int(rc.headlight_active)
   nsamples = rc.samples_per_pixel * rc.samples_per_pixel
   hoist_skybox = rc.any_rgb and rc.render_skybox and rc.backend == "warp"
   n_aa = rc.samples_per_pixel
@@ -1224,10 +1239,10 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     rgb_out: wp.array2d[wp.uint32],
     depth_out: wp.array2d[float],
     seg_out: wp.array2d[wp.vec2i],
-    denoise_light_out: wp.array2d[wp.vec4],
+    denoise_light_out: wp.array2d[wp.vec3],
     denoise_direct_out: wp.array2d[wp.vec3],
     denoise_albedo_out: wp.array2d[wp.vec3],
-    denoise_normal_out: wp.array2d[wp.vec3],
+    denoise_normal_out: wp.array2d[wp.vec4],
   ):
     worldid, rayid = wp.tid()
 
@@ -1276,9 +1291,12 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       # The denoiser filters light after the first hit and keeps the rest.
       direct_accum = wp.vec3(0.0)
       albedo_accum = wp.vec3(0.0)
-      hits = int(0)
-      first_normal = wp.vec3(0.0)
-      first_dist = float(-1.0)
+
+    # The lights, then the headlight, share one shadow ray call site.
+    if wp.static(unroll_lights):
+      nlight_shade = wp.static(nlight_shade_static)
+    else:
+      nlight_shade = light_type.shape[1] + wp.static(int(rc_static["headlight_active"]))
 
     if wp.static(not rc_static["use_precomputed_rays"]):
       cam_proj = cam_projection[mujoco_cam_id]
@@ -1425,22 +1443,29 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
         if geom_id == -1:
           if wp.static(path_tracing):
+            # The path leaves the scene and sees the environment.
             env = wp.static(rc_static["background_color_vec3"])
             if wp.static(rc_static["render_skybox"]):
               if wp.static(not hoist_skybox):
                 skybox_tex = textures[skybox_tex_id[worldid % skybox_tex_id.shape[0]]]
                 skybox_face_width_inv = 1.0 / float(skybox_face_width[worldid % skybox_face_width.shape[0]])
               env = sample_skybox(skybox_tex, skybox_face_width_inv, ray_dir_world)
+
             sky = wp.cw_mul(throughput, env)
             peak = wp.max(sky[0], wp.max(sky[1], sky[2]))
             if bounce > 0 and peak > PATH_MAX_INDIRECT:
               sky *= PATH_MAX_INDIRECT / peak
+
             if wp.static(denoise):
               if bounce == 0:
                 direct_accum += sky
                 sky = wp.vec3(0.0)
+                # Missed and silhouette pixels stay unfiltered.
+                denoise_normal_out[worldid, rgb_out_idx] = wp.vec4(0.0, 0.0, 0.0, -1.0)
+
             color_accum += sky
             break
+
           if wp.static(rc_static["render_skybox"]):
             if wp.static(not hoist_skybox):
               skybox_tex = textures[skybox_tex_id[worldid % skybox_tex_id.shape[0]]]
@@ -1587,17 +1612,31 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
         view_dir = -ray_dir_world
 
-        light_cutoff_worldid = light_cutoff[worldid % light_cutoff.shape[0]]
-        light_type_worldid = light_type[worldid % light_type.shape[0]]
-        light_castshadow_worldid = light_castshadow[worldid % light_castshadow.shape[0]]
-        light_xpos_in_worldid = light_xpos_in[worldid]
-        light_xdir_in_worldid = light_xdir_in[worldid]
-        light_attenuation_worldid = light_attenuation[worldid % light_attenuation.shape[0]]
-        light_exponent_worldid = light_exponent[worldid % light_exponent.shape[0]]
-        light_diffuse_worldid = light_diffuse[worldid % light_diffuse.shape[0]]
-        light_specular_worldid = light_specular[worldid % light_specular.shape[0]]
-        # Apply Lighting for each light
-        for light_index in range(wp.static(M_NLIGHT)):
+        for light_index in range(nlight_shade):
+          if light_index < wp.static(M_NLIGHT):
+            active = light_active[worldid % light_active.shape[0], light_index]
+            lighttype = light_type[worldid % light_type.shape[0], light_index]
+            castshadow = light_castshadow[worldid % light_castshadow.shape[0], light_index]
+            lightpos = light_xpos_in[worldid, light_index]
+            lightdir = light_xdir_in[worldid, light_index]
+            attenuation = light_attenuation[worldid % light_attenuation.shape[0], light_index]
+            cutoff = light_cutoff[worldid % light_cutoff.shape[0], light_index] * wp.static(wp.pi / 180.0)
+            exponent = light_exponent[worldid % light_exponent.shape[0], light_index]
+            lightdiff = light_diffuse[worldid % light_diffuse.shape[0], light_index]
+            lightspec = light_specular[worldid % light_specular.shape[0], light_index]
+          else:
+            # The headlight is a directional light along the camera axis.
+            active = True
+            lighttype = 1
+            castshadow = False
+            lightpos = ray_origin_world
+            lightdir = -cam_mat_world[:, 2]
+            attenuation = wp.vec3(1.0, 0.0, 0.0)
+            cutoff = 0.0
+            exponent = 0.0
+            lightdiff = wp.static(rc_static["headlight_diffuse"])
+            lightspec = wp.static(rc_static["headlight_specular"])
+
           diff_rgb, spec_rgb, light_dir = compute_lighting(
             geom_type,
             geom_dataid,
@@ -1626,16 +1665,16 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             flex_geom_edgeid,
             flex_bvh_id,
             flex_group_root,
-            light_active_worldid[light_index],
-            light_type_worldid[light_index],
-            light_castshadow_worldid[light_index],
-            light_xpos_in_worldid[light_index],
-            light_xdir_in_worldid[light_index],
-            light_attenuation_worldid[light_index],
-            light_cutoff_worldid[light_index] * wp.static(wp.pi / 180.0),
-            light_exponent_worldid[light_index],
-            light_diffuse_worldid[light_index],
-            light_specular_worldid[light_index],
+            active,
+            lighttype,
+            castshadow,
+            lightpos,
+            lightdir,
+            attenuation,
+            cutoff,
+            exponent,
+            lightdiff,
+            lightspec,
             normal,
             hit_point,
             view_dir,
@@ -1647,6 +1686,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             wp.static(rc_static["light_attenuation_is_default"]),
             wp.static(rc_static["has_spot_lights"]),
           )
+
           if wp.static(path_tracing):
             if wp.length_sq(diff_rgb) > 0.0:
               brdf, _ = _bsdf_eval(normal, view_dir, light_dir, diffuse, f0, roughness)
@@ -1654,96 +1694,43 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           else:
             result = result + wp.cw_mul(base_color, diff_rgb) + spec_rgb
 
-        # Apply Headlight
-        if wp.static(rc_static["headlight_active"]):
-          cam_pos = ray_origin_world
-          cam_fwd = -cam_mat_world[:, 2]
-          hl_diff, hl_spec, hl_dir = compute_lighting(
-            geom_type,
-            geom_dataid,
-            geom_matid,
-            geom_size,
-            geom_rgba,
-            flex_vertadr,
-            flex_edge,
-            flex_radius,
-            mat_rgba,
-            geom_xpos_in,
-            geom_xquat_in,
-            flexvert_xpos_in,
-            use_shadows,
-            bvh_id,
-            world_bvh_root,
-            bvh_ngeom,
-            bvh_nflexgeom,
-            enabled_geom_ids,
-            worldid,
-            mesh_bvh_id,
-            mesh_bvh_rot,
-            hfield_bvh_id,
-            flex_rgba,
-            flex_geom_flexid,
-            flex_geom_edgeid,
-            flex_bvh_id,
-            flex_group_root,
-            True,
-            1,
-            False,
-            cam_pos,
-            cam_fwd,
-            wp.vec3(1.0, 0.0, 0.0),
-            0.0,
-            0.0,
-            wp.static(rc_static["headlight_diffuse"]),
-            wp.static(rc_static["headlight_specular"]),
-            normal,
-            hit_point,
-            view_dir,
-            mat_spec,
-            mat_shin_exp,
-            wp.static(rc_static["enable_backface_culling"]),
-            wp.static(0.0 if path_tracing else rc_static["shadow_light_fraction"]),
-            wp.static(rc_static["enable_specular"] and not path_tracing),
-            True,
-            False,
-          )
-          if wp.static(path_tracing):
-            if wp.length_sq(hl_diff) > 0.0:
-              brdf, _ = _bsdf_eval(normal, view_dir, hl_dir, diffuse, f0, roughness)
-              result = result + wp.pi * wp.cw_mul(brdf, hl_diff)
-          else:
-            result = result + wp.cw_mul(base_color, hl_diff) + hl_spec
-
         if wp.static(path_tracing):
+          # Light this vertex adds, clamped after the first hit to remove fireflies
           radiance = wp.cw_mul(throughput, result)
           peak = wp.max(radiance[0], wp.max(radiance[1], radiance[2]))
           if bounce > 0 and peak > PATH_MAX_INDIRECT:
             radiance *= PATH_MAX_INDIRECT / peak
+
           if wp.static(denoise):
             if bounce == 0:
               direct_accum += radiance
               radiance = wp.vec3(0.0)
               albedo_accum += base_color
-              hits += 1
               if sample == 0:
-                first_dist = dist
-                if roughness >= DENOISE_MIN_ROUGHNESS or _specular_probability(diffuse, f0) < 0.5:
-                  first_normal = normal
+                # Glossy, mostly specular hits (mirrors) stay unfiltered.
+                n = normal
+                if roughness < DENOISE_MIN_ROUGHNESS and _specular_probability(diffuse, f0) >= 0.5:
+                  n = wp.vec3(0.0)
+                denoise_normal_out[worldid, rgb_out_idx] = wp.vec4(n[0], n[1], n[2], dist)
+
           color_accum += radiance
           if bounce + 1 == path_bounces_in:
             break
+
+          # Next bounce from the BRDF, with Russian roulette from the second
           u3 = wp.vec3(wp.randf(rng), wp.randf(rng), wp.randf(rng))
           wi = _bsdf_sample(normal, view_dir, diffuse, f0, roughness, u3)
           brdf, pdf = _bsdf_eval(normal, view_dir, wi, diffuse, f0, roughness)
           if pdf <= 1.0e-8:
             break
+
           throughput = wp.cw_mul(throughput, brdf * (wp.dot(normal, wi) / pdf))
-          # Russian roulette from the second bounce
           if bounce > 0:
             keep = wp.clamp(wp.max(throughput[0], wp.max(throughput[1], throughput[2])), 0.05, 1.0)
             if wp.randf(rng) >= keep:
               break
-            throughput = throughput / keep
+            throughput = throughput * (1.0 / keep)
+
           ray_origin_world = hit_point + normal * 1.0e-4
           ray_dir_world = wi
           max_cam_dist = float(MJ_MAXVAL)
@@ -1763,15 +1750,12 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
     if wp.static(denoise):
       inv_nsamples = 1.0 / float(nsamples_in)
-      albedo = albedo_accum / float(wp.max(hits, 1))
-      # Pixels on a silhouette keep their color.
-      if hits < nsamples_in:
-        first_normal = wp.vec3(0.0)
-      light = wp.cw_div(color_accum * inv_nsamples, wp.max(albedo, wp.vec3(DENOISE_MIN_ALBEDO)))
-      denoise_light_out[worldid, rgb_out_idx] = wp.vec4(light[0], light[1], light[2], first_dist)
+      albedo = albedo_accum * inv_nsamples
+      denoise_light_out[worldid, rgb_out_idx] = wp.cw_div(
+        color_accum * inv_nsamples, wp.max(albedo, wp.vec3(DENOISE_MIN_ALBEDO))
+      )
       denoise_direct_out[worldid, rgb_out_idx] = direct_accum * inv_nsamples
       denoise_albedo_out[worldid, rgb_out_idx] = albedo
-      denoise_normal_out[worldid, rgb_out_idx] = first_normal
     elif wp.static(rc_static["any_rgb"] and (nsamples > 1 or path_tracing)):
       c = color_accum * wp.static((255.0 if path_tracing else 1.0) / float(nsamples))
       rgb_out[worldid, rgb_out_idx] = pack_rgba_to_uint32(
@@ -1799,23 +1783,25 @@ def _denoise(
   height: int,
   step: int,
   final: bool,
-  denoise_light_in: wp.array2d[wp.vec4],
+  denoise_light_in: wp.array2d[wp.vec3],
   denoise_direct_in: wp.array2d[wp.vec3],
   denoise_albedo_in: wp.array2d[wp.vec3],
-  denoise_normal_in: wp.array2d[wp.vec3],
+  denoise_normal_in: wp.array2d[wp.vec4],
   # Out:
-  denoise_light_out: wp.array2d[wp.vec4],
+  denoise_light_out: wp.array2d[wp.vec3],
   rgb_out: wp.array2d[wp.uint32],
 ):
   """One a-trous wavelet pass (Dammertz et al. 2010) over the light of one camera's pixels."""
   worldid, pixelid = wp.tid()
   i = adr + pixelid
-  center = denoise_light_in[worldid, i]
-  dist = center[3]
-  n = denoise_normal_in[worldid, i]
-  filtered = wp.vec3(center[0], center[1], center[2])
+  filtered = denoise_light_in[worldid, i]
 
-  if dist >= 0.0 and wp.length_sq(n) > 0.0:
+  geometry = denoise_normal_in[worldid, i]
+  n = wp.vec3(geometry[0], geometry[1], geometry[2])
+  dist = geometry[3]
+
+  # A zero normal marks a pixel the denoiser keeps.
+  if wp.length_sq(n) > 0.0:
     x = pixelid % width
     y = pixelid // width
 
@@ -1824,11 +1810,11 @@ def _denoise(
     slope = float(0.0)
     for axis in range(2):
       axis_slope = float(MJ_MAXVAL)
-      for s in range(-1, 2, 2):
-        tx = x + wp.where(axis == 0, s, 0)
-        ty = y + wp.where(axis == 1, s, 0)
+      for side in range(-1, 2, 2):
+        tx = x + wp.where(axis == 0, side, 0)
+        ty = y + wp.where(axis == 1, side, 0)
         if tx >= 0 and tx < width and ty >= 0 and ty < height:
-          tap_dist = denoise_light_in[worldid, adr + ty * width + tx][3]
+          tap_dist = denoise_normal_in[worldid, adr + ty * width + tx][3]
           if tap_dist >= 0.0:
             axis_slope = wp.min(axis_slope, wp.abs(tap_dist - dist))
       if axis_slope < MJ_MAXVAL:
@@ -1841,26 +1827,28 @@ def _denoise(
       ty = y + dy * step
       if ty < 0 or ty >= height:
         continue
+
       row = adr + ty * width
       wy = _denoise_tap(dy)
       for dx in range(-2, 3):
         tx = x + dx * step
         if tx < 0 or tx >= width:
           continue
+
         j = row + tx
-        c = wp.dot(n, denoise_normal_in[worldid, j])
+        tap = denoise_normal_in[worldid, j]
+        c = wp.dot(n, wp.vec3(tap[0], tap[1], tap[2]))
         if c > 0.0:
-          tap = denoise_light_in[worldid, j]
-          if tap[3] >= 0.0:
-            # cos^16 by squaring: steeper powers leave curved surfaces noisy
-            c = c * c
-            c = c * c
-            c = c * c
-            inv_reach = wp.where(dx == 2 or dx == -2 or dy == 2 or dy == -2, 0.5, 1.0)
-            w = _denoise_tap(dx) * wy * c * c * wp.exp(-wp.abs(tap[3] - dist) * inv_tolerance * inv_reach)
-            total += wp.vec3(tap[0], tap[1], tap[2]) * w
-            weight_sum += w
-    filtered = total / weight_sum  # the center tap always counts
+          # cos^16 by squaring: steeper powers leave curved surfaces noisy
+          c = c * c
+          c = c * c
+          c = c * c
+          inv_reach = wp.where(dx == 2 or dx == -2 or dy == 2 or dy == -2, 0.5, 1.0)
+          w = _denoise_tap(dx) * wy * c * c * wp.exp(-wp.abs(tap[3] - dist) * inv_tolerance * inv_reach)
+          total += denoise_light_in[worldid, j] * w
+          weight_sum += w
+
+    filtered = total * (1.0 / weight_sum)  # the center tap always counts
 
   if final:
     albedo = wp.max(denoise_albedo_in[worldid, i], wp.vec3(DENOISE_MIN_ALBEDO))
@@ -1869,7 +1857,7 @@ def _denoise(
       wp.clamp(color[0], 0.0, 255.0), wp.clamp(color[1], 0.0, 255.0), wp.clamp(color[2], 0.0, 255.0), 255.0
     )
   else:
-    denoise_light_out[worldid, i] = wp.vec4(filtered[0], filtered[1], filtered[2], dist)
+    denoise_light_out[worldid, i] = filtered
 
 
 @event_scope
