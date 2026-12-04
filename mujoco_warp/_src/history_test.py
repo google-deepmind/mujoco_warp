@@ -21,22 +21,30 @@ import warp as wp
 from absl.testing import absltest
 from absl.testing import parameterized
 
+from mujoco_warp import BroadphaseType
 from mujoco_warp import CtrlChart
+from mujoco_warp import DisableBit
 from mujoco_warp import GainType
 from mujoco_warp import State
+from mujoco_warp import forward
 from mujoco_warp import get_data_into
 from mujoco_warp import get_state
 from mujoco_warp import init_ctrl_history
 from mujoco_warp import init_sensor_history
+from mujoco_warp import inverse
 from mujoco_warp import read_ctrl
 from mujoco_warp import read_sensor
 from mujoco_warp import reset_data
 from mujoco_warp import reset_history
 from mujoco_warp import set_state
 from mujoco_warp import step
+from mujoco_warp import step1
+from mujoco_warp import step2
 from mujoco_warp import test_data
 from mujoco_warp._src.history import _reset_actuator_history_kernel
 from mujoco_warp._src.history import read_ctrl_delayed
+from mujoco_warp._src.types import SleepState
+from mujoco_warp._src.types import Stage
 
 _TOLERANCE = 1e-8
 
@@ -2152,6 +2160,497 @@ class BatchedDelayTest(parameterized.TestCase):
       np.testing.assert_allclose(hist[w], mjds[w].history, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(qpos[0], qpos[1]))
+
+
+class SensorDelayRefactorTest(parameterized.TestCase):
+  """Tests for MuJoCo C parity of sensor history/delay lifecycle and skipping."""
+
+  def _assert_step_parity(
+    self,
+    mjms,
+    m,
+    d,
+    mjds,
+    nsteps=10,
+    rtol=1e-4,
+    atol=1e-4,
+    ctrl_fn=None,
+    check_history=True,
+    fill_inf=True,
+    assert_distinct=True,
+    on_step=None,
+  ):
+    """Capture step(m, d) and verify sensordata/history parity with MuJoCo C across worlds."""
+    nworld = len(mjds)
+    if not isinstance(mjms, list):
+      mjms = [mjms] * nworld
+
+    with wp.ScopedCapture() as capture:
+      step(m, d)
+
+    for k in range(nsteps):
+      if on_step is not None:
+        on_step(k)
+      if fill_inf:
+        d.sensordata.fill_(wp.inf)
+      if ctrl_fn is not None:
+        ctrl = ctrl_fn(k)
+        d.ctrl.assign(ctrl)
+        for w in range(nworld):
+          mjds[w].ctrl[:] = ctrl[w]
+      wp.capture_launch(capture.graph)
+      sensordata = d.sensordata.numpy()
+      history = d.history.numpy() if check_history else None
+      for w in range(nworld):
+        mujoco.mj_step(mjms[w], mjds[w])
+        np.testing.assert_allclose(sensordata[w], mjds[w].sensordata, rtol=rtol, atol=atol)
+        if check_history:
+          np.testing.assert_allclose(history[w], mjds[w].history, rtol=rtol, atol=atol)
+
+    if assert_distinct and nworld == 2:
+      sensordata = d.sensordata.numpy()
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_forward_idempotent_and_step1_step2_parity(self, nworld):
+    """forward() is read-only on d.history, and step1/step2 match MuJoCo C across all regimes."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01"/>
+        <worldbody>
+          <body>
+            <joint name="j0" axis="0 1 0"/>
+            <geom type="capsule" size="0.05 0.2" mass="1"/>
+            <site name="s0" pos="0 0 -0.2"/>
+          </body>
+        </worldbody>
+        <actuator><motor joint="j0"/></actuator>
+        <sensor>
+          <jointpos joint="j0"/>
+          <jointpos joint="j0" nsample="4"/>
+          <jointpos joint="j0" interval="0.03 0" nsample="4"/>
+          <jointpos joint="j0" delay="0.02" nsample="5" interp="linear"/>
+          <jointpos joint="j0" delay="0.02" interval="0.03 0" nsample="5" interp="linear"/>
+          <jointvel joint="j0" delay="0.02" interval="0.03 0" nsample="5"/>
+          <accelerometer site="s0" delay="0.02" interval="0.03 0" nsample="5"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mujoco.MjData(mjm) for _ in range(nworld)]
+    qpos_init = np.array([[0.3 + 0.4 * w] for w in range(nworld)], dtype=np.float32)
+    qvel_init = np.array([[0.2 - 0.5 * w] for w in range(nworld)], dtype=np.float32)
+    d.qpos.assign(qpos_init)
+    d.qvel.assign(qvel_init)
+    for w in range(nworld):
+      mjds[w].qpos[:] = qpos_init[w]
+      mjds[w].qvel[:] = qvel_init[w]
+
+    # Repeated forward() calls must not mutate d.history
+    hist_before = d.history.numpy().copy()
+    for _ in range(2):
+      d.sensordata.fill_(wp.inf)
+      forward(m, d)
+      sensordata = d.sensordata.numpy()
+      for w in range(nworld):
+        mujoco.mj_forward(mjm, mjds[w])
+        np.testing.assert_allclose(sensordata[w], mjds[w].sensordata, rtol=1e-5, atol=1e-5)
+      np.testing.assert_array_equal(d.history.numpy(), hist_before)
+
+    with wp.ScopedCapture() as cap_step1:
+      step1(m, d)
+    with wp.ScopedCapture() as cap_step2:
+      step2(m, d)
+
+    for k in range(10):
+      d.sensordata.fill_(wp.inf)
+      wp.capture_launch(cap_step1.graph)
+      ctrl = np.array([[0.5 * (k + 1) * (1.0 if w == 0 else -1.0)] for w in range(nworld)], dtype=np.float32)
+      d.ctrl.assign(ctrl)
+      history = d.history.numpy()
+      for w in range(nworld):
+        mujoco.mj_step1(mjm, mjds[w])
+        mjds[w].ctrl[:] = ctrl[w]
+        np.testing.assert_allclose(history[w], mjds[w].history, rtol=1e-5, atol=1e-5)
+      wp.capture_launch(cap_step2.graph)
+      sensordata = d.sensordata.numpy()
+      history = d.history.numpy()
+      for w in range(nworld):
+        mujoco.mj_step2(mjm, mjds[w])
+        np.testing.assert_allclose(sensordata[w], mjds[w].sensordata, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(history[w], mjds[w].history, rtol=1e-4, atol=1e-4)
+
+    if nworld == 2:
+      sensordata = d.sensordata.numpy()
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_rk4_delayed_and_interval_sensors(self, nworld):
+    """RK4 pre-evaluates due delayed sensors at stage 0 matching MuJoCo C."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01" integrator="RK4"/>
+        <worldbody>
+          <geom type="plane" size="5 5 0.01"/>
+          <body pos="0 0 0.5">
+            <joint name="j0" axis="0 1 0"/>
+            <geom type="capsule" size="0.05 0.2" mass="1"/>
+            <site name="s0" pos="0 0 -0.2"/>
+            <camera name="depth_cam" pos="0 0 0.5" resolution="8 8" fovy="60"/>
+          </body>
+        </worldbody>
+        <actuator><motor joint="j0"/></actuator>
+        <sensor>
+          <rangefinder camera="depth_cam" data="dist" delay="0.02" interval="0.03 0" nsample="5" interp="linear"/>
+          <jointpos joint="j0" delay="0.02" nsample="5" interp="linear"/>
+          <jointvel joint="j0" delay="0.02" interval="0.03 0" nsample="5"/>
+          <accelerometer site="s0" delay="0.02" interval="0.03 0" nsample="5"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    mjds = [mujoco.MjData(mjm) for _ in range(nworld)]
+    qpos_init = np.array([[0.4 + 0.5 * w] for w in range(nworld)], dtype=np.float32)
+    d.qpos.assign(qpos_init)
+    for w in range(nworld):
+      mjds[w].qpos[:] = qpos_init[w]
+
+    self._assert_step_parity(
+      mjm,
+      m,
+      d,
+      mjds,
+      ctrl_fn=lambda k: np.array([[0.3 * np.sin(k + 1.0 + w)] for w in range(nworld)], dtype=np.float32),
+    )
+
+  @parameterized.product(nworld=(1, 2), graph_conditional=(True, False), interp=("zoh", "linear", "cubic"))
+  def test_expensive_sensors_interval_delay_capture(self, nworld, graph_conditional, interp):
+    """Expensive sensors with interval and delay match C inside captured CUDA graphs."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.01"/>
+        <asset>
+          <mesh name="pad_mesh" builtin="plate" params="4 4"/>
+        </asset>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 0.01"/>
+          <body name="box1" pos="0 0 0.12">
+            <freejoint/>
+            <geom name="g1" type="box" size="0.1 0.1 0.1" mass="1"/>
+            <geom name="pad" type="mesh" mesh="pad_mesh" pos="0 0 -0.1" size="0.08 0.08 0.01" mass="0.01" contype="0" conaffinity="0"/>
+            <site name="s1" size="0.15"/>
+            <camera name="depth_cam" pos="0 0 0.5" resolution="8 8" fovy="60"/>
+          </body>
+          <body name="pend" pos="1 0 0.5">
+            <joint name="p_jnt" axis="0 1 0" limited="true" range="-0.1 0.1"/>
+            <geom name="g2" size="0.1" pos="0 0 -0.2" mass="1"/>
+            <site name="s_pend" pos="0 0 -0.2"/>
+          </body>
+          <body name="link2" pos="1 0 0.3">
+            <freejoint/>
+            <geom name="g3" size="0.05" mass="0.5"/>
+          </body>
+        </worldbody>
+        <equality><connect body1="pend" body2="link2" anchor="0 0 -0.2"/></equality>
+        <tendon>
+          <spatial name="ten0" stiffness="5">
+            <site site="s1"/>
+            <site site="s_pend"/>
+          </spatial>
+        </tendon>
+        <actuator><motor tendon="ten0"/></actuator>
+        <sensor>
+          <rangefinder camera="depth_cam" data="dist" interval="0.04 0" nsample="4" interp="{interp}"/>
+          <rangefinder camera="depth_cam" data="dist" delay="0.02" interval="0.04 0" nsample="4" interp="{interp}"/>
+          <tactile mesh="pad_mesh" geom="pad" delay="0.02" interval="0.04 0" nsample="4" interp="{interp}"/>
+          <contact geom1="g1" geom2="floor" data="found dist" num="2" delay="0.02" interval="0.04 0" nsample="4"/>
+          <contact geom1="g1" geom2="floor" data="found linvel" num="2" delay="0.02" interval="0.04 0" nsample="4"/>
+          <contact geom1="g1" geom2="floor" data="found force dist" num="2" delay="0.02" interval="0.04 0" nsample="4"/>
+          <distance geom1="g1" geom2="floor" cutoff="1.0" delay="0.02" interval="0.04 0" nsample="4"/>
+          <e_potential delay="0.02" interval="0.04 0" nsample="4"/>
+          <e_kinetic delay="0.02" interval="0.04 0" nsample="4"/>
+          <jointlimitpos joint="p_jnt" delay="0.02" interval="0.04 0" nsample="4"/>
+          <jointlimitvel joint="p_jnt" delay="0.02" interval="0.04 0" nsample="4"/>
+          <jointlimitfrc joint="p_jnt" delay="0.02" interval="0.04 0" nsample="4"/>
+          <subtreelinvel body="pend" delay="0.02" interval="0.04 0" nsample="4"/>
+          <accelerometer site="s_pend" delay="0.02" interval="0.04 0" nsample="4"/>
+          <force site="s_pend" delay="0.02" interval="0.04 0" nsample="4"/>
+          <torque site="s_pend" delay="0.02" interval="0.04 0" nsample="4"/>
+          <touch site="s1" cutoff="1.0" delay="0.02" interval="0.04 0" nsample="4"/>
+          <tendonactuatorfrc tendon="ten0" cutoff="2.0" delay="0.02" interval="0.04 0" nsample="4"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.graph_conditional": graph_conditional},
+    )
+    mjds = [mujoco.MjData(mjm) for _ in range(nworld)]
+    ctrl = np.array([[0.8 + 0.5 * w] for w in range(nworld)], dtype=np.float32)
+    d.ctrl.assign(ctrl)
+    for w in range(nworld):
+      mjds[w].ctrl[:] = ctrl[w]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] = 0.095  # penetrate floor earlier in world 1
+      qpos[1, 7] = 0.15  # beyond joint limit in world 1
+      d.qpos.assign(qpos)
+      mjds[1].qpos[:] = qpos[1]
+
+    self._assert_step_parity(mjm, m, d, mjds, nsteps=12, rtol=1e-3, atol=2e-3, check_history=False)
+
+  @parameterized.parameters(1, 2)
+  def test_mixed_plain_and_delayed_same_stage(self, nworld):
+    """Plain camera + delayed jointpos in the same stage matches MuJoCo C."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01"/>
+        <worldbody>
+          <geom type="plane" size="5 5 0.01"/>
+          <body pos="0 0 0.5">
+            <joint name="j0" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="1"/>
+            <camera name="cam" pos="0 0 0.2" resolution="8 8" fovy="60"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <rangefinder camera="cam" data="dist"/>
+          <jointpos joint="j0" delay="0.02" interval="0.03 0" nsample="4"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    mjds = [mujoco.MjData(mjm) for _ in range(nworld)]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.25
+      d.qpos.assign(qpos)
+      mjds[1].qpos[:] = qpos[1]
+
+    self._assert_step_parity(mjm, m, d, mjds, nsteps=8, check_history=False)
+
+  @parameterized.product(nworld=(1, 2), enable_energy=(False, True))
+  def test_disable_sensor_and_energy_parity(self, nworld, enable_energy):
+    """DisableBit.SENSOR preserves sensordata and advances history; ENERGY runs on skip."""
+    energy_flag = "enable" if enable_energy else "disable"
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.01"><flag energy="{energy_flag}"/></option>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint name="j0" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <e_potential delay="0.02" interval="0.05 0" nsample="4"/>
+          <e_kinetic delay="0.02" interval="0.05 0" nsample="4"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    mjds = [mujoco.MjData(mjm) for _ in range(nworld)]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qvel = d.qvel.numpy()
+      qpos[1, 0] = 0.5
+      qvel[1, 0] = -1.2
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      mjds[1].qpos[:] = qpos[1]
+      mjds[1].qvel[:] = qvel[1]
+
+    # Verify forward & inverse energy when sensors are skipped (delay > 0)
+    checks = [(forward, mujoco.mj_forward)]
+    if enable_energy:
+      checks.append((inverse, mujoco.mj_inverse))
+    for fn, mj_fn in checks:
+      d.energy.fill_(wp.inf)
+      fn(m, d)
+      energy = d.energy.numpy()
+      for w in range(nworld):
+        mj_fn(mjm, mjds[w])
+        np.testing.assert_allclose(energy[w], mjds[w].energy, rtol=1e-5, atol=1e-5)
+
+    # Verify DisableBit.SENSOR preserves sensordata in forward() and advances history in step()
+    mjm.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_SENSOR
+    m.opt.disableflags |= DisableBit.SENSOR
+    sentinel = np.full((nworld, m.nsensordata), 123.45, dtype=np.float32)
+    d.sensordata.assign(sentinel)
+    for w in range(nworld):
+      mjds[w].sensordata[:] = sentinel[w]
+
+    self._assert_step_parity(mjm, m, d, mjds, nsteps=6, fill_inf=False, assert_distinct=False)
+
+  def test_heterogeneous_worlds_batched_delay_and_selective_reset(self):
+    """Per-world batched delay (0 vs >0) and desynchronized clocks after selective reset match C."""
+    xml_template = """
+      <mujoco>
+        <option timestep="0.01"/>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <jointpos joint="j0" delay="{delay}" interval="0.03 0" nsample="5" interp="linear"/>
+        </sensor>
+      </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml_template.format(delay=0.02), nworld=2, batch_sizes={"sensor_delay": 2})
+    mjm0 = mujoco.MjModel.from_xml_string(xml_template.format(delay=0.0))
+    mjds = [mujoco.MjData(mjm0), mujoco.MjData(mjm)]
+    m.sensor_delay.assign(np.array([[0.0], [0.02]], dtype=np.float32))
+
+    def on_step(k):
+      if k == 5:
+        reset_data(m, d, reset=wp.array([False, True], dtype=bool))
+        mujoco.mj_resetData(mjm, mjds[1])
+
+    self._assert_step_parity([mjm0, mjm], m, d, mjds, nsteps=12, on_step=on_step)
+
+  @parameterized.parameters(BroadphaseType.NXN, BroadphaseType.SAP_TILE)
+  def test_sensor_collision_only_skip(self, broadphase):
+    """Non-due sensor-only collision pairs are skipped in broadphase while matching C."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01"/>
+        <worldbody>
+          <geom name="g0" type="sphere" pos="0 0 0" size="0.1" contype="0" conaffinity="0"/>
+          <body pos="0 0 0.5">
+            <joint name="j0" type="slide" axis="0 0 1"/>
+            <geom name="g1" type="sphere" size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance geom1="g0" geom2="g1" cutoff="2.0" interval="0.04 0" nsample="4"/>
+          <distance geom1="g0" geom2="g1" cutoff="2.0" delay="0.02" interval="0.04 0" nsample="4"/>
+        </sensor>
+      </mujoco>
+      """,
+      overrides={"opt.broadphase": broadphase},
+    )
+    mjd = mujoco.MjData(mjm)
+    with wp.ScopedCapture() as capture:
+      step(m, d)
+
+    for k in range(9):
+      mujoco.mj_step(mjm, mjd)
+      wp.capture_launch(capture.graph)
+      expected_nacon = 1 if k % 4 == 0 else 0
+      self.assertEqual(int(d.nacon.numpy()[0]), expected_nacon, msg=f"step {k}")
+      np.testing.assert_allclose(d.sensordata.numpy()[0], mjd.sensordata, rtol=1e-4, atol=1e-4, err_msg=f"step {k}")
+
+  def test_user_sensor_and_sleep_history_parity(self):
+    """USER sensor zeroing/cutoff and SLEEP plain/history filtering match C."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <user datatype="real" needstage="vel" dim="2" cutoff="2.5"/>
+          <user datatype="positive" needstage="acc" dim="2" cutoff="3.0"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+    seen = {}
+
+    def cb(model, data, stage):
+      sdata = data.sensordata.numpy()
+      if stage == Stage.VEL:
+        seen["vel_zero"] = sdata[0, :2].copy()
+        seen["subtree_vel"] = bool(data.subtree_linvel.numpy().any())
+        sdata[0, :2] = [-10.0, 10.0]
+        data.sensordata.assign(sdata)
+      elif stage == Stage.ACC:
+        seen["acc_zero"] = sdata[0, 2:4].copy()
+        seen["cacc"] = bool(data.cacc.numpy().any())
+        sdata[0, 2:4] = [-5.0, 10.0]
+        data.sensordata.assign(sdata)
+
+    m.callback.sensor = cb
+    d.qvel.assign(np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    d.sensordata.fill_(99.0)
+    d.subtree_linvel.zero_()
+    d.cacc.zero_()
+    forward(m, d)
+    np.testing.assert_array_equal(seen["vel_zero"], [0.0, 0.0])
+    self.assertTrue(seen["subtree_vel"])
+    np.testing.assert_array_equal(seen["acc_zero"], [0.0, 0.0])
+    self.assertTrue(seen["cacc"])
+    np.testing.assert_allclose(d.sensordata.numpy()[0], [-2.5, 2.5, -5.0, 3.0], atol=1e-6)
+
+    mjm_s, _, m_s, d_s = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.0078125" sleep_tolerance="0.01"><flag sleep="enable" island="enable"/></option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.01"/>
+          <body name="b_sleep" pos="0 0 0.1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+          <body name="b_awake" pos="2 0 1.5">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <framepos objtype="body" objname="b_sleep"/>
+          <framepos objtype="body" objname="b_awake"/>
+          <framepos objtype="body" objname="b_sleep" delay="0.015625" interval="0.0234375 0" nsample="4"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    mjds_s = [mujoco.MjData(mjm_s) for _ in range(2)]
+    qpos = d_s.qpos.numpy()
+    qpos[1, 9] = 1.75  # b_awake z in world 1
+    d_s.qpos.assign(qpos)
+    mjds_s[1].qpos[:] = qpos[1]
+
+    # Step until b_sleep is asleep while b_awake is still falling
+    for _ in range(20):
+      step(m_s, d_s)
+      for w in range(2):
+        mujoco.mj_step(mjm_s, mjds_s[w])
+
+    body_awake = d_s.body_awake.numpy()
+    for w in range(2):
+      self.assertEqual(body_awake[w, 1], SleepState.ASLEEP)
+      self.assertEqual(body_awake[w, 2], SleepState.AWAKE)
+
+    # Sleeping plain sensor keeps sentinel; awake plain and sleeping history sensors match C
+    sentinel = np.full((2, m_s.nsensordata), 42.0, dtype=np.float32)
+    d_s.sensordata.assign(sentinel)
+    for w in range(2):
+      mjds_s[w].sensordata[:] = sentinel[w]
+      mujoco.mj_forward(mjm_s, mjds_s[w])
+    forward(m_s, d_s)
+    sdata = d_s.sensordata.numpy()
+    for w in range(2):
+      np.testing.assert_allclose(sdata[w, :3], 42.0, atol=1e-6)
+      np.testing.assert_allclose(sdata[w], mjds_s[w].sensordata, rtol=1e-4, atol=1e-4)
+
+    self._assert_step_parity(mjm_s, m_s, d_s, mjds_s, nsteps=6, fill_inf=False, assert_distinct=False)
 
 
 if __name__ == "__main__":

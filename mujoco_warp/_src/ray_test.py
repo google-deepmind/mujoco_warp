@@ -893,6 +893,41 @@ class RayTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.array_equal(dist[0], dist[1]))
 
+    # Verify mask / mask_id leaves masked-out rays untouched and matches warp BVH
+    mask_np = np.array([[True, False] if w == 0 else [False, True] for w in range(nworld)], dtype=bool)
+    mask_id_np = np.array([0 if i < nray // 2 else 1 for i in range(nray)], dtype=np.int32)
+    mask = wp.array(mask_np, dtype=bool)
+    mask_id = wp.array(mask_id_np, dtype=int)
+    bodyexclude = wp.full(nray, -1, dtype=int)
+    masked_outputs = []
+    for ctx in (rc_warp, rc):
+      dist_m = wp.full((nworld, nray), 99.0, dtype=float)
+      geomid_m = wp.full((nworld, nray), -99, dtype=int)
+      normal_m = wp.full((nworld, nray), wp.vec3(9.0, 9.0, 9.0), dtype=wp.vec3)
+      mjw.rays(
+        m,
+        d,
+        pnt,
+        vec,
+        vec6(-1, -1, -1, -1, -1, -1),
+        True,
+        bodyexclude,
+        dist_m,
+        geomid_m,
+        normal_m,
+        rc=ctx,
+        mask=mask,
+        mask_id=mask_id,
+      )
+      masked_outputs.append((dist_m.numpy(), geomid_m.numpy(), normal_m.numpy()))
+
+    (dist_mw, geomid_mw, normal_mw), (dist_mo, geomid_mo, normal_mo) = masked_outputs
+    _assert_eq(geomid_mo, geomid_mw, "masked geomid")
+    np.testing.assert_allclose(dist_mo, dist_mw, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(normal_mo, normal_mw, rtol=1e-3, atol=1e-3)
+    np.testing.assert_array_equal(dist_mo[0, nray // 2 :], 99.0)
+    np.testing.assert_array_equal(geomid_mo[0, nray // 2 :], -99)
+
   def test_ray_module_is_unique(self):
     """Ensure _ray does not share a module with _ray_bvh."""
     self.assertNotEqual(mjw._src.ray._ray.module, mjw._src.ray._ray_bvh.module)

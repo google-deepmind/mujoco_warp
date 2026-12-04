@@ -886,7 +886,10 @@ class ObjType(enum.IntEnum):
     FLEX: flex
     SITE: site
     CAMERA: camera
+    LIGHT: light
+    MESH: mesh
     TENDON: tendon
+    ACTUATOR: actuator
   """
 
   UNKNOWN = mujoco.mjtObj.mjOBJ_UNKNOWN
@@ -897,7 +900,10 @@ class ObjType(enum.IntEnum):
   FLEX = mujoco.mjtObj.mjOBJ_FLEX
   SITE = mujoco.mjtObj.mjOBJ_SITE
   CAMERA = mujoco.mjtObj.mjOBJ_CAMERA
+  LIGHT = mujoco.mjtObj.mjOBJ_LIGHT
+  MESH = mujoco.mjtObj.mjOBJ_MESH
   TENDON = mujoco.mjtObj.mjOBJ_TENDON
+  ACTUATOR = mujoco.mjtObj.mjOBJ_ACTUATOR
 
 
 class EqType(enum.IntEnum):

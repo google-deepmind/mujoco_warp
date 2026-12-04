@@ -18,6 +18,7 @@ from typing import Optional
 
 import warp as wp
 
+from mujoco_warp._src import history
 from mujoco_warp._src import sleep
 from mujoco_warp._src import sort
 from mujoco_warp._src.collision_convex import convex_narrowphase
@@ -49,6 +50,7 @@ from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import mat23
 from mujoco_warp._src.types import mat63
@@ -673,6 +675,7 @@ def _sap_broadphase(
   incremental: bool = False,
   check_woke: bool = False,
   enable_speculative: bool = False,
+  check_sensor_collision: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -702,6 +705,7 @@ def _sap_broadphase(
     woke_in: wp.array[int],
     geom_dx_in: wp.array2d[wp.vec3],
     geom_sweep_in: wp.array2d[float],
+    sensor_collision_due_in: wp.array[bool],
     # Data out:
     ncollision_out: wp.array[int],
     # Out:
@@ -751,6 +755,9 @@ def _sap_broadphase(
       else:
         idx = upper_tri_index(ngeom, geom1, geom2)
       pairid = nxn_pairid[idx]
+      if wp.static(check_sensor_collision):
+        if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
+          pairid = wp.vec2i(pairid[0], -1)
       if pairid[0] < -1 and pairid[1] < 0:
         continue
 
@@ -991,6 +998,7 @@ def sap_broadphase(
       incremental,
       check_woke,
       enable_speculative,
+      ctx.sensor_collision_due is not None,
     ),
     dim=nsweep,
     inputs=[
@@ -1017,6 +1025,7 @@ def sap_broadphase(
       woke_in,
       geom_dx_in,
       geom_sweep_in,
+      ctx.sensor_collision_due if ctx.sensor_collision_due is not None else wp.empty(0, dtype=bool),
     ],
     outputs=[
       d.ncollision,
@@ -1041,6 +1050,7 @@ def _nxn_broadphase(
   incremental: bool = False,
   check_woke: bool = False,
   enable_speculative: bool = False,
+  check_sensor_collision: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
   def kernel(
@@ -1066,6 +1076,7 @@ def _nxn_broadphase(
     woke_in: wp.array[int],
     geom_dx_in: wp.array2d[wp.vec3],
     geom_sweep_in: wp.array2d[float],
+    sensor_collision_due_in: wp.array[bool],
     # Data out:
     ncollision_out: wp.array[int],
     # Out:
@@ -1102,6 +1113,11 @@ def _nxn_broadphase(
         return
 
     pairid = nxn_pairid[elementid]
+    if wp.static(check_sensor_collision):
+      if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
+        if pairid[0] < -1:
+          return
+        pairid = wp.vec2i(pairid[0], -1)
     if (
       wp.static(
         _broadphase_filter(
@@ -1440,6 +1456,7 @@ def nxn_broadphase(
     incremental,
     check_woke,
     enable_speculative,
+    ctx.sensor_collision_due is not None,
   )
   block_size, min_grid_size = wp.get_suggested_block_size(kernel, d.geom_xpos.device)
   wp.launch(
@@ -1467,6 +1484,7 @@ def nxn_broadphase(
       woke_in,
       geom_dx_in,
       geom_sweep_in,
+      ctx.sensor_collision_due if ctx.sensor_collision_due is not None else wp.empty(0, dtype=bool),
     ],
     outputs=[
       d.ncollision,
@@ -1523,12 +1541,45 @@ def _accum_ncollision(
   ncollision_out[0] += ncollision_inc_in[0]
 
 
+@wp.kernel
+def _collision_sensor_due_kernel(
+  # Model:
+  sensor_type: wp.array[int],
+  sensor_history: wp.array2d[wp.vec2i],
+  sensor_historyadr: wp.array2d[int],
+  sensor_interval: wp.array2d[wp.vec2],
+  # Data in:
+  time_in: wp.array[float],
+  history_in: wp.array2d[float],
+  # Out:
+  sensor_collision_due_out: wp.array[bool],
+):
+  """Mark worlds where any collision sensor is due at the current time."""
+  worldid, sid = wp.tid()
+  st = sensor_type[sid]
+  if st != SensorType.GEOMDIST and st != SensorType.GEOMNORMAL and st != SensorType.GEOMFROMTO:
+    return
+  nsample = sensor_history[worldid % sensor_history.shape[0], sid][0]
+  if nsample <= 0:
+    sensor_collision_due_out[worldid] = True
+    return
+  period = sensor_interval[worldid % sensor_interval.shape[0], sid][0]
+  if period <= 0.0:
+    sensor_collision_due_out[worldid] = True
+    return
+  buf_offset = sensor_historyadr[worldid % sensor_historyadr.shape[0], sid]
+  if history.interval_due(history_in[worldid, buf_offset], period, time_in[worldid]):
+    sensor_collision_due_out[worldid] = True
+
+
 def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
   """Creates a CollisionContext with broadphase and narrowphase scratch buffers pre-allocated."""
   ctx = create_collision_context(d.naconmax)
   if m.opt.enableflags & EnableBit.SLEEP:
     ctx.woke = wp.empty(1, dtype=int)
     ctx.awake_prev = wp.empty_like(d.body_awake)
+  if m.nsensorcollision > 0 and m.nhistory > 0:
+    ctx.sensor_collision_due = wp.empty(d.nworld, dtype=bool)
   if d.naconmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
     convex_pairs, _ = _collision_table_pairs(m)
     if speculative_enabled(m):
@@ -1622,6 +1673,15 @@ def collision(
       d.contact.flex.fill_(wp.vec2i(-1, -1))
       d.contact.elem.fill_(wp.vec2i(-1, -1))
       d.contact.vert.fill_(wp.vec2i(-1, -1))
+
+  if ctx.sensor_collision_due is not None and not incremental:
+    ctx.sensor_collision_due.zero_()
+    wp.launch(
+      _collision_sensor_due_kernel,
+      dim=(d.nworld, m.nsensor),
+      inputs=[m.sensor_type, m.sensor_history, m.sensor_historyadr, m.sensor_interval, d.time, d.history],
+      outputs=[ctx.sensor_collision_due],
+    )
 
   if m.opt.broadphase == BroadphaseType.NXN:
     nxn_broadphase(m, d_col, ctx, awake_prev, woke=woke, update_awake_treepairs=update_awake_treepairs)

@@ -978,12 +978,19 @@ def _ray(
   geomgroup: vec6,
   flg_static: bool,
   bodyexclude: wp.array[int],
+  mask: wp.array2d[bool],
+  mask_id: wp.array[int],
   # Out:
   dist_out: wp.array2d[float],
   geomid_out: wp.array2d[int],
   normal_out: wp.array2d[wp.vec3],
 ):
   worldid, rayid, tid = wp.tid()
+
+  if mask.shape[0] > 0:
+    idx = mask_id[rayid] if mask_id.shape[0] > 0 else rayid
+    if not mask[worldid, idx]:
+      return
 
   num_threads = wp.block_dim()
 
@@ -1159,12 +1166,19 @@ def _ray_bvh(
   mesh_bvh_id: wp.array[wp.uint64],
   mesh_bvh_rot: wp.array[wp.mat33],
   hfield_bvh_id: wp.array[wp.uint64],
+  mask: wp.array2d[bool],
+  mask_id: wp.array[int],
   # Out:
   dist_out: wp.array2d[float],
   geomid_out: wp.array2d[int],
   normal_out: wp.array2d[wp.vec3],
 ):
   worldid, rayid = wp.tid()
+
+  if mask.shape[0] > 0:
+    idx = mask_id[rayid] if mask_id.shape[0] > 0 else rayid
+    if not mask[worldid, idx]:
+      return
 
   ray_origin = pnt[worldid % pnt.shape[0], rayid]
   ray_dir = vec[worldid % vec.shape[0], rayid]
@@ -1279,6 +1293,8 @@ def rays(
   geomid: wp.array2d[int],
   normal: wp.array2d[wp.vec3],
   rc: RenderContext | None = None,
+  mask: wp.array2d[bool] | None = None,
+  mask_id: wp.array[int] | None = None,
 ):
   """Ray intersection for multiple worlds and multiple rays.
 
@@ -1299,6 +1315,9 @@ def rays(
     rc: Optional Render context containing BVH information for BVH accelerated ray
       intersections. With the "optix" backend, rays are cast with OptiX, which cannot be
       recorded into CUDA graphs.
+    mask: Optional boolean active mask of shape (nworld, nray) or (nworld, ngroup) when
+      paired with mask_id. Inactive rays return immediately without modifying outputs.
+    mask_id: Optional index array of shape (nray,) mapping each ray to a column in mask.
   """
   assert pnt.shape[0] in (1, d.nworld), f"pnt.shape[0] must be 1 or d.nworld ({d.nworld}), got {pnt.shape[0]}"
   assert pnt.shape == vec.shape, f"pnt.shape {pnt.shape} != vec.shape {vec.shape}"
@@ -1306,6 +1325,8 @@ def rays(
   assert dist.shape == (d.nworld, pnt.shape[1]), f"dist shape {dist.shape} != {(d.nworld, pnt.shape[1])}"
   assert geomid.shape == (d.nworld, pnt.shape[1]), f"geomid shape {geomid.shape} != {(d.nworld, pnt.shape[1])}"
   assert normal.shape == (d.nworld, pnt.shape[1]), f"normal shape {normal.shape} != {(d.nworld, pnt.shape[1])}"
+  mask_in = mask if mask is not None else wp.empty((0, 0), dtype=bool)
+  mask_id_in = mask_id if mask_id is not None else wp.empty(0, dtype=int)
   # TODO: Investigate building rc if none and removing the non-accelerated path
   if rc is None:
     wp.launch_tiled(
@@ -1339,6 +1360,8 @@ def rays(
         geomgroup,
         flg_static,
         bodyexclude,
+        mask_in,
+        mask_id_in,
         dist,
         geomid,
         normal,
@@ -1376,6 +1399,8 @@ def rays(
           rc.mesh_bvh_id,
           rc.mesh_bvh_rot,
           rc.hfield_bvh_id,
+          mask_in,
+          mask_id_in,
         ],
         outputs=[dist, geomid, normal],
       )
@@ -1408,6 +1433,8 @@ def rays(
         rc.mesh_bvh_id,
         rc.mesh_bvh_rot,
         rc.hfield_bvh_id,
+        mask_in,
+        mask_id_in,
       ],
       outputs=[dist, geomid, normal],
     )
