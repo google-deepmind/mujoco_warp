@@ -2446,6 +2446,48 @@ class RenderTest(parameterized.TestCase):
     self.assertEqual(floor[0], 0.0)
     np.testing.assert_allclose(floor[1], 255.0 * 2.0 * 0.5**2, rtol=0.05)
 
+  @parameterized.product(backend=_BACKENDS)
+  def test_path_tracing_denoise(self, backend: str):
+    # At a few samples, the denoiser cuts the error against a converged render and keeps its mean.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <visual><headlight active="0"/></visual>
+      <asset>
+        <material name="matte" metallic="0" roughness="1" rgba="0.8 0.8 0.8 1"/>
+        <material name="lamp" emission="3" rgba="1 0.8 0.6 1"/>
+      </asset>
+      <worldbody>
+        <light pos="1 -1 2" dir="-1 1 -2" diffuse="0.5 0.5 0.5" castshadow="true"/>
+        <camera pos="0 -1.5 1" xyaxes="1 0 0 0 0.55 0.85" fovy="60"/>
+        <geom type="plane" size="2 2 0.1" material="matte"/>
+        <geom type="box" pos="0.2 0.2 0.2" size="0.2 0.2 0.2" material="matte"/>
+        <geom type="sphere" pos="-0.4 0 0.15" size="0.15" material="lamp"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+
+    def render(**kwargs):
+      rc = mjw.create_render_context(
+        mjm, cam_res=(48, 48), render_rgb=True, use_shadows=True, path_tracing=True, backend=backend, **kwargs
+      )
+      mjw.render(m, d, rc)
+      return _unpack_rgb(rc.rgb_data.numpy()[0]).astype(float)
+
+    reference = render(samples_per_pixel=16)
+    noisy = render(samples_per_pixel=2)
+    denoised = render(samples_per_pixel=2, path_denoise=True)
+
+    def error(image):
+      return np.sqrt(np.mean((image - reference) ** 2))
+
+    self.assertLess(error(denoised), 0.6 * error(noisy))
+    np.testing.assert_allclose(denoised.mean(), reference.mean(), rtol=0.05)
+
+    with self.assertRaises(ValueError):
+      mjw.create_render_context(mjm, render_rgb=True, path_denoise=True, backend=backend)
+
 
 if __name__ == "__main__":
   wp.init()

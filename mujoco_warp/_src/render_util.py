@@ -371,6 +371,7 @@ def create_render_context(
   samples_per_pixel: int = 1,
   path_tracing: bool = False,
   path_max_bounces: int = 4,
+  path_denoise: bool = False,
   enable_vertex_normals: bool = True,
   enable_specular: bool = True,
   enable_emission: bool = True,
@@ -421,6 +422,8 @@ def create_render_context(
       full shadows when use_shadows is True, and ambient lighting is not added. Depth
       and segmentation are unchanged.
     path_max_bounces: Indirect bounces per path; 0 shades direct light only.
+    path_denoise: Filter the light after each pixel's first hit with an edge-aware
+      a-trous filter. Light reaching the first hit from model lights stays sharp.
     enable_vertex_normals: Shade meshes from their authored vertex normals,
       matching mjr_uploadMesh. When False, use the face normal.
     enable_backface_culling: Drop primitive-ray hits whose normal faces away from
@@ -749,6 +752,8 @@ def create_render_context(
   nsamples = samples_per_pixel * samples_per_pixel
   if path_max_bounces < 0:
     raise ValueError("path_max_bounces must be non-negative.")
+  if path_denoise and not path_tracing:
+    raise ValueError("path_denoise requires path_tracing.")
   if path_tracing and splat_count > 0:
     raise ValueError("path_tracing does not support Gaussian splats.")
   if use_precomputed_rays:
@@ -819,6 +824,13 @@ def create_render_context(
     use_shadows=use_shadows,
     path_tracing=path_tracing,
     path_max_bounces=path_max_bounces,
+    path_denoise=path_denoise,
+    denoise_light=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec4),
+    denoise_swap=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec4),
+    denoise_direct=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_albedo=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_normal=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_views=tuple((int(rgb_adr[i]), int(cam_res_np[i][0]), int(cam_res_np[i][1])) for i in range(ncam) if render_rgb[i]),
     use_ambient_lighting=use_ambient_lighting,
     background_color=pack_rgba_to_uint32(
       background_color[0] * 255.0, background_color[1] * 255.0, background_color[2] * 255.0, background_color[3] * 255.0

@@ -193,6 +193,16 @@ NO_LIGHT_AMBIENT_FALLBACK = 0.3
 PHONG_SPECULAR_SCALE = 0.2
 PHONG_SHININESS_SCALE = 0.1
 
+# Largest radiance a path tracing bounce may add, which removes fireflies from caustics
+PATH_MAX_INDIRECT = 10.0
+
+# Roughness below which the denoiser keeps a mostly specular first hit, so mirrors stay sharp
+DENOISE_MIN_ROUGHNESS = 0.2
+# Depth difference, in units of the local depth slope, at which a denoiser tap falls to 1/e
+DENOISE_DEPTH_TOLERANCE = 1.0
+# Darkest albedo the denoiser divides light by
+DENOISE_MIN_ALBEDO = 0.02
+
 
 @wp.func
 def _texture_plane(
@@ -1111,6 +1121,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   has_mesh_bvh = bool({int(GeomType.MESH), int(GeomType.SDF), int(GeomType.HFIELD), int(GeomType.FLEX)} & set(geom_ray_types))
   # OptiX caps registers in its pipeline instead.
   path_tracing = rc.path_tracing
+  denoise = rc.path_denoise
   cap_registers = (
     block_dim > 0
     and nsamples == 1
@@ -1217,6 +1228,10 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     rgb_out: wp.array2d[wp.uint32],
     depth_out: wp.array2d[float],
     seg_out: wp.array2d[wp.vec2i],
+    denoise_light_out: wp.array2d[wp.vec4],
+    denoise_direct_out: wp.array2d[wp.vec3],
+    denoise_albedo_out: wp.array2d[wp.vec3],
+    denoise_normal_out: wp.array2d[wp.vec3],
   ):
     worldid, rayid = wp.tid()
 
@@ -1261,6 +1276,13 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     cam_pos_world = cam_xpos_in[worldid, mujoco_cam_id]
     world_bvh_root = group_root[worldid]
     color_accum = wp.vec3(0.0)
+    if wp.static(denoise):
+      # The denoiser filters light after the first hit and keeps the rest.
+      direct_accum = wp.vec3(0.0)
+      albedo_accum = wp.vec3(0.0)
+      hits = int(0)
+      first_normal = wp.vec3(0.0)
+      first_dist = float(-1.0)
 
     if wp.static(not rc_static["use_precomputed_rays"]):
       cam_proj = cam_projection[mujoco_cam_id]
@@ -1414,7 +1436,12 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
                 1.0 / float(skybox_face_width[worldid % skybox_face_width.shape[0]]),
                 ray_dir_world,
               )
-            color_accum += wp.cw_mul(throughput, env) * 255.0
+            sky = wp.cw_mul(throughput, env)
+            if wp.static(denoise):
+              if bounce == 0:
+                direct_accum += sky
+                sky = wp.vec3(0.0)
+            color_accum += sky
             break
           if wp.static(rc_static["render_skybox"]):
             if wp.static(not hoist_skybox):
@@ -1681,7 +1708,21 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             result = result + wp.cw_mul(base_color, hl_diff) + hl_spec
 
         if wp.static(path_tracing):
-          color_accum += wp.cw_mul(throughput, result) * 255.0
+          radiance = wp.cw_mul(throughput, result)
+          peak = wp.max(radiance[0], wp.max(radiance[1], radiance[2]))
+          if bounce > 0 and peak > PATH_MAX_INDIRECT:
+            radiance *= PATH_MAX_INDIRECT / peak
+          if wp.static(denoise):
+            if bounce == 0:
+              direct_accum += radiance
+              radiance = wp.vec3(0.0)
+              albedo_accum += base_color
+              hits += 1
+              if sample == 0:
+                first_dist = dist
+                if roughness >= DENOISE_MIN_ROUGHNESS or _specular_probability(diffuse, f0) < 0.5:
+                  first_normal = normal
+          color_accum += radiance
           if bounce + 1 == path_bounces_in:
             break
           u3 = wp.vec3(wp.randf(rng), wp.randf(rng), wp.randf(rng))
@@ -1713,13 +1754,104 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             hit_color[0] * 255.0, hit_color[1] * 255.0, hit_color[2] * 255.0, 255.0
           )
 
-    if wp.static(rc_static["any_rgb"] and (nsamples > 1 or path_tracing)):
-      c = color_accum * wp.static(1.0 / float(nsamples))
+    if wp.static(denoise):
+      inv_nsamples = 1.0 / float(nsamples_in)
+      albedo = albedo_accum / float(wp.max(hits, 1))
+      # Pixels on a silhouette keep their color.
+      if hits < nsamples_in:
+        first_normal = wp.vec3(0.0)
+      light = wp.cw_div(color_accum * inv_nsamples, wp.max(albedo, wp.vec3(DENOISE_MIN_ALBEDO)))
+      denoise_light_out[worldid, rgb_out_idx] = wp.vec4(light[0], light[1], light[2], first_dist)
+      denoise_direct_out[worldid, rgb_out_idx] = direct_accum * inv_nsamples
+      denoise_albedo_out[worldid, rgb_out_idx] = albedo
+      denoise_normal_out[worldid, rgb_out_idx] = first_normal
+    elif wp.static(rc_static["any_rgb"] and (nsamples > 1 or path_tracing)):
+      c = color_accum * wp.static((255.0 if path_tracing else 1.0) / float(nsamples))
       rgb_out[worldid, rgb_out_idx] = pack_rgba_to_uint32(
         wp.clamp(c[0], 0.0, 255.0), wp.clamp(c[1], 0.0, 255.0), wp.clamp(c[2], 0.0, 255.0), 255.0
       )
 
   return _render_megakernel
+
+
+@wp.func
+def _denoise_tap(dx: int) -> float:
+  """Returns the B3-spline weight (1, 4, 6, 4, 1) / 16 at offset dx in [-2, 2]."""
+  if dx == 0:
+    return 0.375
+  if dx == 1 or dx == -1:
+    return 0.25
+  return 0.0625
+
+
+@wp.kernel
+def _denoise(
+  # In:
+  adr: int,
+  width: int,
+  height: int,
+  step: int,
+  final: bool,
+  denoise_light_in: wp.array2d[wp.vec4],
+  denoise_direct_in: wp.array2d[wp.vec3],
+  denoise_albedo_in: wp.array2d[wp.vec3],
+  denoise_normal_in: wp.array2d[wp.vec3],
+  # Out:
+  denoise_light_out: wp.array2d[wp.vec4],
+  rgb_out: wp.array2d[wp.uint32],
+):
+  """One a-trous wavelet pass (Dammertz et al. 2010) over the light of one camera's pixels."""
+  worldid, pixelid = wp.tid()
+  i = adr + pixelid
+  center = denoise_light_in[worldid, i]
+  dist = center[3]
+  n = denoise_normal_in[worldid, i]
+  filtered = wp.vec3(center[0], center[1], center[2])
+
+  if dist >= 0.0 and wp.length_sq(n) > 0.0:
+    x = pixelid % width
+    y = pixelid // width
+
+    # The steepest depth change to a neighbor scales the depth tolerance, so slanted surfaces blend.
+    slope = float(0.0)
+    for k in range(4):
+      tx = x + wp.where(k == 0, -1, wp.where(k == 1, 1, 0))
+      ty = y + wp.where(k == 2, -1, wp.where(k == 3, 1, 0))
+      if tx >= 0 and tx < width and ty >= 0 and ty < height:
+        tap_dist = denoise_light_in[worldid, adr + ty * width + tx][3]
+        if tap_dist >= 0.0:
+          slope = wp.max(slope, wp.abs(tap_dist - dist))
+    inv_tolerance = 1.0 / (DENOISE_DEPTH_TOLERANCE * slope * float(step) + 1.0e-3 * dist)
+
+    total = wp.vec3(0.0)
+    weight_sum = float(0.0)
+    for dy in range(-2, 3):
+      ty = y + dy * step
+      for dx in range(-2, 3):
+        tx = x + dx * step
+        if tx >= 0 and tx < width and ty >= 0 and ty < height:
+          j = adr + ty * width + tx
+          tap = denoise_light_in[worldid, j]
+          if tap[3] >= 0.0:
+            # cos^16 by squaring: steeper powers leave curved surfaces noisy
+            c = wp.max(wp.dot(n, denoise_normal_in[worldid, j]), 0.0)
+            c = c * c
+            c = c * c
+            c = c * c
+            reach = float(wp.max(wp.max(wp.abs(dx), wp.abs(dy)), 1))
+            w = _denoise_tap(dx) * _denoise_tap(dy) * c * c * wp.exp(-wp.abs(tap[3] - dist) * inv_tolerance / reach)
+            total += wp.vec3(tap[0], tap[1], tap[2]) * w
+            weight_sum += w
+    filtered = total / weight_sum  # the center tap always counts
+
+  if final:
+    albedo = wp.max(denoise_albedo_in[worldid, i], wp.vec3(DENOISE_MIN_ALBEDO))
+    color = (denoise_direct_in[worldid, i] + wp.cw_mul(albedo, filtered)) * 255.0
+    rgb_out[worldid, i] = pack_rgba_to_uint32(
+      wp.clamp(color[0], 0.0, 255.0), wp.clamp(color[1], 0.0, 255.0), wp.clamp(color[2], 0.0, 255.0), 255.0
+    )
+  else:
+    denoise_light_out[worldid, i] = wp.vec4(filtered[0], filtered[1], filtered[2], dist)
 
 
 @event_scope
@@ -1826,9 +1958,26 @@ def render(m: Model, d: Data, rc: RenderContext):
     rc.rgb_data,
     rc.depth_data,
     rc.seg_data,
+    rc.denoise_light,
+    rc.denoise_direct,
+    rc.denoise_albedo,
+    rc.denoise_normal,
   ]
   dim = (d.nworld, rc.total_rays)
   if rc.backend == "warp":
     wp.launch(_render_megakernel, dim=dim, inputs=inputs, outputs=outputs, block_dim=m.block_dim.render)
   elif dim[0] and dim[1]:  # OptiX rejects empty launches
     render_optix.get_wo().launch(rc.optix.pipeline, dim, inputs=inputs, outputs=outputs)
+
+  if rc.path_denoise:
+    # Passes with taps 1, 2 and 4 pixels apart: a 29 pixel footprint.
+    for adr, width, height in rc.denoise_views:
+      src, dst = rc.denoise_light, rc.denoise_swap
+      for step in (1, 2, 4):
+        wp.launch(
+          _denoise,
+          dim=(d.nworld, width * height),
+          inputs=[adr, width, height, step, step == 4, src, rc.denoise_direct, rc.denoise_albedo, rc.denoise_normal],
+          outputs=[dst, rc.rgb_data],
+        )
+        src, dst = dst, src
