@@ -4014,9 +4014,24 @@ _STEP_STATE_FIELDS = (
 )
 
 
+def _copy_arrays(src, dst):
+  """Copies every array of a (nested) dataclass."""
+  for field in dataclasses.fields(src):
+    value = getattr(src, field.name)
+    if isinstance(value, wp.array):
+      if value.size:
+        wp.copy(getattr(dst, field.name), value)
+    elif dataclasses.is_dataclass(value):
+      _copy_arrays(value, getattr(dst, field.name))
+
+
 def _copy_state(m: Model, d: Data, d_out: Data):
   """Copies step inputs and values retained by skipped forward stages."""
-  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  if m.opt.enableflags & EnableBit.SLEEP:
+    # Forward stages skip sleeping trees and refresh sleep bookkeeping only on transitions, so any
+    # per-tree value can be carried over from the previous step: copy everything.
+    _copy_arrays(d, d_out)
+    return
   skip_smooth = smooth.skip_qacc_smooth(m, d_out)
   for name in _STEP_STATE_FIELDS:
     src = getattr(d, name)
@@ -4025,35 +4040,13 @@ def _copy_state(m: Model, d: Data, d_out: Data):
   if not (m.opt.disableflags & DisableBit.WARMSTART):
     wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
   if skip_smooth:
+    # Disabled smooth solves keep the previous solution and factorization.
     wp.copy(d_out.qacc_smooth, d.qacc_smooth)
-  if skip_smooth or sleep_enabled:
-    # Factorization skips sleeping blocks and disabled smooth solves.
     wp.copy(d_out.qLD, d.qLD)
     wp.copy(d_out.qLDiagInv, d.qLDiagInv)
     if m.opt.integrator == IntegratorType.DISCRETE:
       wp.copy(d_out.qHLD, d.qHLD)
       wp.copy(d_out.qHDiagInv, d.qHDiagInv)
-  if sleep_enabled:
-    # Sleep bookkeeping is refreshed only on transitions; dynamics skip sleeping trees.
-    for name in (
-      "tree_asleep",
-      "tree_awake",
-      "ntree_awake",
-      "nbody_awake",
-      "nv_awake",
-      "body_awake",
-      "body_awake_ind",
-      "dof_awake_ind",
-      "crb",
-      "M",
-      "cvel",
-      "cdof_dot",
-    ):
-      src = getattr(d, name)
-      if src.size:
-        wp.copy(getattr(d_out, name), src)
-    if m.opt.integrator == IntegratorType.IMPLICIT:
-      wp.copy(d_out.qLU, d.qLU)
   if not m.opt.run_collision_detection:
     # Contacts are caller-provided inputs when collision detection is skipped.
     wp.copy(d_out.nacon, d.nacon)

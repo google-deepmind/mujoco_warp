@@ -1890,6 +1890,8 @@ class ForwardTest(parameterized.TestCase):
       "qpos",
       "qvel",
       "qacc",
+      "xpos",
+      "geom_xpos",
       "nacon",
       "tree_asleep",
       "tree_awake",
