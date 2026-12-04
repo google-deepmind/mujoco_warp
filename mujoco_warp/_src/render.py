@@ -25,6 +25,7 @@ from mujoco_warp._src.ray import RAY_TOL_ABS
 from mujoco_warp._src.ray import RAY_TOL_REL
 from mujoco_warp._src.ray import geom_color
 from mujoco_warp._src.ray import make_ray_primitive
+from mujoco_warp._src.ray import orthogonal_basis
 from mujoco_warp._src.ray import ray_capsule
 from mujoco_warp._src.ray import ray_flex_with_bvh
 from mujoco_warp._src.ray import ray_flex_with_bvh_anyhit
@@ -600,24 +601,17 @@ def vertex_normal(n: wp.vec3, face: wp.vec3) -> wp.vec3:
 
 
 @wp.func
-def _basis(n: wp.vec3) -> Tuple[wp.vec3, wp.vec3]:
-  """Returns a tangent and bitangent completing n (Duff et al. 2017)."""
-  sign = wp.where(n[2] >= 0.0, 1.0, -1.0)
-  a = -1.0 / (sign + n[2])
-  b = n[0] * n[1] * a
-  return wp.vec3(1.0 + sign * n[0] * n[0] * a, sign * b, -sign * n[0]), wp.vec3(b, sign + n[1] * n[1] * a, -n[1])
-
-
-@wp.func
 def _specular_probability(diffuse: wp.vec3, f0: wp.vec3) -> float:
   spec = wp.max(f0[0], wp.max(f0[1], f0[2]))
+  if spec <= 0.0:
+    return 0.0
   diff = wp.max(diffuse[0], wp.max(diffuse[1], diffuse[2]))
   return wp.clamp(spec / wp.max(spec + diff, 1.0e-6), 0.1, 1.0)
 
 
 @wp.func
-def bsdf_eval(n: wp.vec3, wo: wp.vec3, wi: wp.vec3, diffuse: wp.vec3, f0: wp.vec3, roughness: float) -> Tuple[wp.vec3, float]:
-  """Returns the Lambert plus GGX BRDF and the pdf of bsdf_sample choosing wi."""
+def _bsdf_eval(n: wp.vec3, wo: wp.vec3, wi: wp.vec3, diffuse: wp.vec3, f0: wp.vec3, roughness: float) -> Tuple[wp.vec3, float]:
+  """Returns the Lambert plus GGX BRDF and the pdf of _bsdf_sample choosing wi."""
   ndotl = wp.dot(n, wi)
   ndotv = wp.dot(n, wo)
   if ndotl <= 0.0 or ndotv <= 0.0:
@@ -629,21 +623,23 @@ def bsdf_eval(n: wp.vec3, wo: wp.vec3, wi: wp.vec3, diffuse: wp.vec3, f0: wp.vec
   alpha = wp.max(roughness * roughness, 1.0e-3)
   a2 = alpha * alpha
   x = 1.0 - vdoth
-  fresnel = f0 + (wp.vec3(1.0) - f0) * (x * x * x * x * x)
+  # Filament fades grazing reflection out below f0 = 0.02, so specular="0" reflects nothing.
+  f90 = wp.min(f0 * 50.0, wp.vec3(1.0))
+  fresnel = f0 + (f90 - f0) * (x * x * x * x * x)
   dd = ndoth * ndoth * (a2 - 1.0) + 1.0
   d = a2 / (wp.pi * dd * dd)
-  gl = 2.0 * ndotl / (ndotl + wp.sqrt(a2 + (1.0 - a2) * ndotl * ndotl))
-  gv = 2.0 * ndotv / (ndotv + wp.sqrt(a2 + (1.0 - a2) * ndotv * ndotv))
-  specular = fresnel * (d * gl * gv / (4.0 * ndotl * ndotv))
+  # Smith visibility, G / (4 ndotl ndotv) with the cosines cancelled.
+  vis = 1.0 / ((ndotl + wp.sqrt(a2 + (1.0 - a2) * ndotl * ndotl)) * (ndotv + wp.sqrt(a2 + (1.0 - a2) * ndotv * ndotv)))
+  specular = fresnel * (d * vis)
   p_spec = _specular_probability(diffuse, f0)
   pdf = p_spec * d * ndoth / (4.0 * vdoth) + (1.0 - p_spec) * ndotl / wp.pi
   return diffuse / wp.pi + specular, pdf
 
 
 @wp.func
-def bsdf_sample(n: wp.vec3, wo: wp.vec3, diffuse: wp.vec3, f0: wp.vec3, roughness: float, u: wp.vec3) -> wp.vec3:
+def _bsdf_sample(n: wp.vec3, wo: wp.vec3, diffuse: wp.vec3, f0: wp.vec3, roughness: float, u: wp.vec3) -> wp.vec3:
   """Returns an incident direction from the GGX lobe or the cosine hemisphere."""
-  t, b = _basis(n)
+  t, b = orthogonal_basis(n)
   phi = 2.0 * wp.pi * u[2]
   if u[0] < _specular_probability(diffuse, f0):
     alpha = wp.max(roughness * roughness, 1.0e-3)
@@ -1105,7 +1101,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
   # Static parameters extracted for JAX FFI closure.
   rc_static = {f.name: getattr(rc, f.name) for f in dataclasses.fields(rc) if f.type in (int, wp.uint32, bool, float, wp.vec3)}
-  rc_static["enable_specular_or_emission"] = rc.enable_specular or rc.enable_emission
+  rc_static["enable_specular_or_emission"] = (rc.enable_specular and not rc.path_tracing) or rc.enable_emission
   bg = int(rc.background_color)
   rc_static["background_color_vec3"] = wp.vec3(
     float((bg >> 16) & 0xFF) / 255.0,
@@ -1431,12 +1427,14 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           if wp.static(path_tracing):
             env = wp.static(rc_static["background_color_vec3"])
             if wp.static(rc_static["render_skybox"]):
-              env = sample_skybox(
-                textures[skybox_tex_id[worldid % skybox_tex_id.shape[0]]],
-                1.0 / float(skybox_face_width[worldid % skybox_face_width.shape[0]]),
-                ray_dir_world,
-              )
+              if wp.static(not hoist_skybox):
+                skybox_tex = textures[skybox_tex_id[worldid % skybox_tex_id.shape[0]]]
+                skybox_face_width_inv = 1.0 / float(skybox_face_width[worldid % skybox_face_width.shape[0]])
+              env = sample_skybox(skybox_tex, skybox_face_width_inv, ray_dir_world)
             sky = wp.cw_mul(throughput, env)
+            peak = wp.max(sky[0], wp.max(sky[1], sky[2]))
+            if bounce > 0 and peak > PATH_MAX_INDIRECT:
+              sky *= PATH_MAX_INDIRECT / peak
             if wp.static(denoise):
               if bounce == 0:
                 direct_accum += sky
@@ -1486,7 +1484,13 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
               + vertex_normal(mesh_normal[adr + tri[1]], face) * v
               + vertex_normal(mesh_normal[adr + tri[2]], face) * (1.0 - u - v)
             )
-            normal = wp.normalize(mat @ vec)
+            shaded = wp.normalize(mat @ vec)
+            if wp.static(path_tracing):
+              # A shading normal facing away from the ray would black out grazing rims.
+              if wp.dot(shaded, ray_dir_world) * wp.dot(normal, ray_dir_world) > 0.0:
+                normal = shaded
+            else:
+              normal = shaded
 
         if wp.static(not rc_static["enable_backface_culling"]):
           # Two-sided shading: light a back-facing hit as if it faced the viewer.
@@ -1536,7 +1540,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         mat_emis = DEFAULT_MAT_EMISSION
         if wp.static(rc_static["enable_specular_or_emission"]):
           if mat_id >= 0:
-            if wp.static(rc_static["enable_specular"]):
+            if wp.static(rc_static["enable_specular"] and not path_tracing):
               mat_spec = mat_specular[worldid % mat_specular.shape[0], mat_id]
               mat_shin_exp = mat_shininess[worldid % mat_shininess.shape[0], mat_id] * MAX_SHININESS
             if wp.static(rc_static["enable_emission"]):
@@ -1547,19 +1551,20 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           # otherwise specular-glossiness from scaled mat_specular and mat_shininess.
           pbr_metallic = float(-1.0)
           pbr_roughness = float(-1.0)
-          spec = DEFAULT_MAT_SPECULAR
-          gloss = 0.5
           if mat_id >= 0:
             pbr_metallic = mat_metallic[worldid % mat_metallic.shape[0], mat_id]
             pbr_roughness = mat_roughness[worldid % mat_roughness.shape[0], mat_id]
-            spec = mat_specular[worldid % mat_specular.shape[0], mat_id]
-            gloss = mat_shininess[worldid % mat_shininess.shape[0], mat_id]
           if pbr_metallic >= 0.0 or pbr_roughness >= 0.0:
             metallic = wp.where(pbr_metallic >= 0.0, pbr_metallic, 1.0)
             roughness = wp.where(pbr_roughness >= 0.0, pbr_roughness, 1.0)
             diffuse = base_color * (1.0 - metallic)
             f0 = wp.lerp(wp.vec3(0.04), base_color, metallic)
           else:
+            spec = DEFAULT_MAT_SPECULAR
+            gloss = 0.5
+            if mat_id >= 0:
+              spec = mat_specular[worldid % mat_specular.shape[0], mat_id]
+              gloss = mat_shininess[worldid % mat_shininess.shape[0], mat_id]
             spec = spec * PHONG_SPECULAR_SCALE
             roughness = 1.0 - gloss * PHONG_SHININESS_SCALE
             diffuse = base_color * (1.0 - spec)
@@ -1643,8 +1648,9 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             wp.static(rc_static["has_spot_lights"]),
           )
           if wp.static(path_tracing):
-            brdf, _ = bsdf_eval(normal, view_dir, light_dir, diffuse, f0, roughness)
-            result = result + wp.pi * wp.cw_mul(brdf, diff_rgb)
+            if wp.length_sq(diff_rgb) > 0.0:
+              brdf, _ = _bsdf_eval(normal, view_dir, light_dir, diffuse, f0, roughness)
+              result = result + wp.pi * wp.cw_mul(brdf, diff_rgb)
           else:
             result = result + wp.cw_mul(base_color, diff_rgb) + spec_rgb
 
@@ -1702,8 +1708,9 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             False,
           )
           if wp.static(path_tracing):
-            brdf, _ = bsdf_eval(normal, view_dir, hl_dir, diffuse, f0, roughness)
-            result = result + wp.pi * wp.cw_mul(brdf, hl_diff)
+            if wp.length_sq(hl_diff) > 0.0:
+              brdf, _ = _bsdf_eval(normal, view_dir, hl_dir, diffuse, f0, roughness)
+              result = result + wp.pi * wp.cw_mul(brdf, hl_diff)
           else:
             result = result + wp.cw_mul(base_color, hl_diff) + hl_spec
 
@@ -1726,8 +1733,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           if bounce + 1 == path_bounces_in:
             break
           u3 = wp.vec3(wp.randf(rng), wp.randf(rng), wp.randf(rng))
-          wi = bsdf_sample(normal, view_dir, diffuse, f0, roughness, u3)
-          brdf, pdf = bsdf_eval(normal, view_dir, wi, diffuse, f0, roughness)
+          wi = _bsdf_sample(normal, view_dir, diffuse, f0, roughness, u3)
+          brdf, pdf = _bsdf_eval(normal, view_dir, wi, diffuse, f0, roughness)
           if pdf <= 1.0e-8:
             break
           throughput = wp.cw_mul(throughput, brdf * (wp.dot(normal, wi) / pdf))
@@ -1812,34 +1819,45 @@ def _denoise(
     x = pixelid % width
     y = pixelid // width
 
-    # The steepest depth change to a neighbor scales the depth tolerance, so slanted surfaces blend.
+    # The depth slope scales the depth tolerance, so slanted surfaces blend. Each axis takes the
+    # smaller one-sided difference, so a depth cliff on one side does not count.
     slope = float(0.0)
-    for k in range(4):
-      tx = x + wp.where(k == 0, -1, wp.where(k == 1, 1, 0))
-      ty = y + wp.where(k == 2, -1, wp.where(k == 3, 1, 0))
-      if tx >= 0 and tx < width and ty >= 0 and ty < height:
-        tap_dist = denoise_light_in[worldid, adr + ty * width + tx][3]
-        if tap_dist >= 0.0:
-          slope = wp.max(slope, wp.abs(tap_dist - dist))
-    inv_tolerance = 1.0 / (DENOISE_DEPTH_TOLERANCE * slope * float(step) + 1.0e-3 * dist)
+    for axis in range(2):
+      axis_slope = float(MJ_MAXVAL)
+      for s in range(-1, 2, 2):
+        tx = x + wp.where(axis == 0, s, 0)
+        ty = y + wp.where(axis == 1, s, 0)
+        if tx >= 0 and tx < width and ty >= 0 and ty < height:
+          tap_dist = denoise_light_in[worldid, adr + ty * width + tx][3]
+          if tap_dist >= 0.0:
+            axis_slope = wp.min(axis_slope, wp.abs(tap_dist - dist))
+      if axis_slope < MJ_MAXVAL:
+        slope = wp.max(slope, axis_slope)
+    inv_tolerance = math.safe_div(1.0, DENOISE_DEPTH_TOLERANCE * slope * float(step) + 1.0e-3 * dist)
 
     total = wp.vec3(0.0)
     weight_sum = float(0.0)
     for dy in range(-2, 3):
       ty = y + dy * step
+      if ty < 0 or ty >= height:
+        continue
+      row = adr + ty * width
+      wy = _denoise_tap(dy)
       for dx in range(-2, 3):
         tx = x + dx * step
-        if tx >= 0 and tx < width and ty >= 0 and ty < height:
-          j = adr + ty * width + tx
+        if tx < 0 or tx >= width:
+          continue
+        j = row + tx
+        c = wp.dot(n, denoise_normal_in[worldid, j])
+        if c > 0.0:
           tap = denoise_light_in[worldid, j]
           if tap[3] >= 0.0:
             # cos^16 by squaring: steeper powers leave curved surfaces noisy
-            c = wp.max(wp.dot(n, denoise_normal_in[worldid, j]), 0.0)
             c = c * c
             c = c * c
             c = c * c
-            reach = float(wp.max(wp.max(wp.abs(dx), wp.abs(dy)), 1))
-            w = _denoise_tap(dx) * _denoise_tap(dy) * c * c * wp.exp(-wp.abs(tap[3] - dist) * inv_tolerance / reach)
+            inv_reach = wp.where(dx == 2 or dx == -2 or dy == 2 or dy == -2, 0.5, 1.0)
+            w = _denoise_tap(dx) * wy * c * c * wp.exp(-wp.abs(tap[3] - dist) * inv_tolerance * inv_reach)
             total += wp.vec3(tap[0], tap[1], tap[2]) * w
             weight_sum += w
     filtered = total / weight_sum  # the center tap always counts
