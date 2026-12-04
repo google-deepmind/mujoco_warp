@@ -103,12 +103,9 @@ class IslandContext:
   row_jaref: wp.array2d[float]
   row_jv: wp.array2d[float]
   # whether a row's curvature is in H (H is updated only where this flips), and the weight of
-  # its J'J term in the next H update (D or -D where it flipped, else 0)
+  # its J'J term in the megakernel's next H update (D or -D where it flipped, else 0)
   row_quad: wp.array2d[bool]
   row_w: wp.array2d[float]
-  # a world's rows that flipped at the last evaluation (_h_flips applies them)
-  quad_changed_ids: wp.array2d[int]
-  quad_changed_count: wp.array[int]
   # elliptic cones: per-contact quadratics along the search (see _cone_quad), and the virtual
   # rows of cone-state rows (_cone_virtual_row: coefficients, weight, contact's first row)
   row_cone: wp.array2d[wp.vec3]
@@ -241,7 +238,6 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
     changed_out: wp.array2d[bool],
     state_changed_out: wp.array2d[bool],
     grad_scale_out: wp.array2d[float],
-    quad_changed_count_out: wp.array[int],
     world_done_out: wp.array[bool],
   ):
     """A world's awake groups by path (all, one tile, blocked), with their pool tiles and rows.
@@ -371,7 +367,6 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
       nrow += wp.tile_sum(rows)[0]
       _sync()
     if lane == 0:
-      quad_changed_count_out[worldid] = 0
       world_done_out[worldid] = False
       nrow_used_out[worldid] = nrow
     for row in range(lane, nrow, lanes):
@@ -460,12 +455,8 @@ def _jv(width: int):
     search_unchanged_in: wp.array2d[bool],
     # Out:
     row_jv_out: wp.array2d[float],
-    quad_changed_count_out: wp.array[int],
   ):
     worldid, row = wp.tid()
-    # the flips _rows lists next (_h_flips has applied the last, which may run beside _grad)
-    if row == 0:
-      quad_changed_count_out[worldid] = 0
     if row >= wp.min(nefc_in[worldid], row_jv_out.shape[1]):
       return
     g = efc_island_in[worldid, row]
@@ -657,15 +648,15 @@ def _rows(initial: bool, elliptic: bool):
     # Out:
     row_quad_out: wp.array2d[bool],
     row_w_out: wp.array2d[float],
-    quad_changed_ids_out: wp.array2d[int],
-    quad_changed_count_out: wp.array[int],
     changed_out: wp.array2d[bool],
     state_changed_out: wp.array2d[bool],
     cone_coef_out: wp.array2d[types.vec6],
     cone_weight_out: wp.array2d[float],
     cone_base_out: wp.array2d[int],
   ):
-    """Force and state of a row; rows whose quadratic state flips are listed for _h_flips.
+    """Force and state of a row, initially or at an elliptic model's next point.
+
+    The megakernel evaluates the rows of pyramidal models after the first round.
 
     Elliptic: a cone-state row's curvature is a weighted virtual row over its contact's rows
     (_cone_virtual_row), which _dense_rows_h folds into the dense groups' tile product.
@@ -712,17 +703,7 @@ def _rows(initial: bool, elliptic: bool):
       elif wp.static(INITIAL):
         row_quad_out[worldid, row] = quad
         w = wp.where(quad, D, 0.0)
-      elif quad != row_quad_out[worldid, row]:
-        row_quad_out[worldid, row] = quad
-        changed_out[worldid, islandid] = True
-        w = wp.where(quad, D, -D)
       row_w_out[worldid, row] = w
-
-      # a flipped row's rank-1 update of H is listed for _h_flips, as in the world solver
-      if wp.static(not INITIAL):
-        if w != 0.0:
-          flip = wp.atomic_add(quad_changed_count_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-          quad_changed_ids_out[worldid, flip] = row
 
   return kernel
 
@@ -820,66 +801,6 @@ def _frc_blocks(block_dim: int):
           wp.atomic_add(frc_out[worldid], dof2row_in[worldid, dofid], force)  # kernel_analyzer: ignore[atomic]
 
   return kernel
-
-
-@wp.kernel(module="unique", enable_backward=False)
-def _h_flips(
-  # Data in:
-  efc_J_rownnz_in: wp.array2d[int],
-  efc_J_rowadr_in: wp.array2d[int],
-  efc_J_colind_in: wp.array3d[int],
-  efc_J_in: wp.array3d[float],
-  efc_island_in: wp.array2d[int],
-  # In:
-  island_dense_in: wp.array2d[wp.vec4i],
-  tilebase_in: wp.array2d[int],
-  ntile_in: wp.array2d[int],
-  vbase_in: wp.array2d[int],
-  dof2row_in: wp.array2d[int],
-  iJ_in: wp.array3d[float],
-  row_w_in: wp.array2d[float],
-  quad_changed_ids_in: wp.array2d[int],
-  quad_changed_count_in: wp.array[int],
-  slots: int,
-  # Out:
-  H_out: wp.array3d[float],
-):
-  """A flipped row's rank-1 update w J'J of its group's H, as _update_gradient_h_incremental_sparse.
-
-  A warp per listed row: the lanes split the upper triangle of the row's dense or sparse entries.
-  """
-  worldid, slot, lane = wp.tid()
-  for c in range(slot, quad_changed_count_in[worldid], slots):
-    row = quad_changed_ids_in[worldid, c]
-    g = efc_island_in[worldid, row]
-    w = row_w_in[worldid, row]
-    block = island_dense_in[worldid, g]
-    width = block[0]
-    if width > 0:
-      # a dense group is one pool tile; its rows are its block of efc.J
-      row0 = _TILE * tilebase_in[worldid, g]
-      adr = block[1] + (row - block[3]) * island.dense_stride(width)
-      for entry in range(lane, width * (width + 1) // 2, wp.static(JTDAJ_THREADS_PER_GROUP)):
-        i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
-        j = entry - i * (i + 1) // 2
-        h = w * iJ_in[worldid, 0, adr + i] * iJ_in[worldid, 0, adr + j]
-        if h != 0.0:
-          wp.atomic_add(H_out[worldid, row0 + j], i, h)  # kernel_analyzer: ignore[atomic]
-    else:
-      rowadr = efc_J_rowadr_in[worldid, row]
-      rownnz = efc_J_rownnz_in[worldid, row]
-      tilebase = tilebase_in[worldid, g]
-      ntile = ntile_in[worldid, g]
-      vbase = vbase_in[worldid, g]
-      for entry in range(lane, rownnz * (rownnz + 1) // 2, wp.static(JTDAJ_THREADS_PER_GROUP)):
-        i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
-        j = entry - i * (i + 1) // 2
-        h = w * efc_J_in[worldid, 0, rowadr + i] * efc_J_in[worldid, 0, rowadr + j]
-        if h != 0.0:
-          rowi = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]]
-          rowj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]]
-          rc = _pool_rc(tilebase, ntile, rowi - vbase, rowj - vbase)
-          wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
 
 
 @wp.func
@@ -1494,8 +1415,6 @@ def _create_context(m: types.Model, d: types.Data) -> IslandContext:
     row_jv=wp.empty((nworld, njmax), dtype=float),
     row_quad=wp.empty((nworld, njmax), dtype=bool),
     row_w=wp.empty((nworld, njmax), dtype=float),
-    quad_changed_ids=wp.empty((nworld, njmax), dtype=int),
-    quad_changed_count=wp.empty(nworld, dtype=int),
     row_cone=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=wp.vec3),
     # weights are tile-loaded in whole row chunks, as the dense rows
     cone_coef=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=types.vec6),
@@ -1604,8 +1523,6 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
       d.efc.state,
       ctx.row_quad,
       ctx.row_w,
-      ctx.quad_changed_ids,
-      ctx.quad_changed_count,
       ctx.changed,
       ctx.state_changed,
       ctx.cone_coef,
@@ -1687,41 +1604,13 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
       block_dim=m.block_dim.island_group,
     )
 
-  def flips():
-    slots = jtdaj_groups_per_world(d.nworld, d.njmax, _h_flips)
-    wp.launch(
-      _h_flips,
-      dim=(d.nworld, slots, JTDAJ_THREADS_PER_GROUP),
-      inputs=[
-        d.efc.J_rownnz,
-        d.efc.J_rowadr,
-        d.efc.J_colind,
-        d.efc.J,
-        g.efc_group,
-        g.group_dense,
-        ctx.tilebase,
-        ctx.ntile,
-        ctx.vbase,
-        ctx.dof2row,
-        d.efc.J,
-        ctx.row_w,
-        ctx.quad_changed_ids,
-        ctx.quad_changed_count,
-        slots,
-      ],
-      outputs=[ctx.H],
-    )
-
-  # H: assembled initially and at every elliptic point, else updated by the flipped rows; on a
-  # second stream beside J'force and the gradient
+  # H: assembled initially and at every elliptic point (the megakernel updates a pyramidal model's
+  # by the flipped rows); on a second stream beside J'force and the gradient
   h_stream = side_stream(d.qacc.device)
   with wp.ScopedStream(h_stream):
-    if initial or elliptic:
-      _seed_pool(m, d, ctx, g, skip_done=not initial)
-      sparse_h()
-      dense_h()
-    else:
-      flips()
+    _seed_pool(m, d, ctx, g, skip_done=not initial)
+    sparse_h()
+    dense_h()
 
   # J'force: a block per world, sized for one resident wave (more waves only add scan barriers)
   device = d.qacc.device
@@ -1893,17 +1782,16 @@ def _launch_done(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Gr
 
 
 def _linesearch(m: types.Model) -> wp.Kernel:
-  # incremental as the world solver's: a noise-sized step rebuilds the group (_ALPHA_NOISE_EPS)
-  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  """The world solver's linesearch over the groups of an elliptic model."""
   return linesearch_iterative_kernel(
-    m.opt.ls_iterations, m.opt.cone, False, True, not elliptic, int(m.opt.warn_overflow), False, False, True, True
+    m.opt.ls_iterations, types.ConeType.ELLIPTIC, False, True, False, int(m.opt.warn_overflow), False, False, True, True
   )
 
 
 def _iteration_kernels(m: types.Model):
   """The kernels only the iterations launch: a step may run none, a later one not compile them."""
   _jv(island.dense_width(m))
-  _rows(False, m.opt.cone == types.ConeType.ELLIPTIC)
+  _rows(False, True)
   _linesearch(m)
 
 
@@ -1925,12 +1813,6 @@ def _problems(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
   problems.changed = ctx.changed.reshape(flat)
   problems.state_changed = ctx.state_changed.reshape(flat)
   return problems
-
-
-def _megakernel_supported(m: types.Model) -> bool:
-  """Whether the groups run their Newton iterations in one block each."""
-  # elliptic cones rebuild H at every point (_seed_pool, _dense_rows_h), which the loop does not do
-  return m.opt.cone == types.ConeType.PYRAMIDAL and m.opt.iterations > 0
 
 
 @cache_kernel
@@ -2183,7 +2065,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
             problems.changed[u] = True
         _sync()
 
-        # a flipped row's rank-1 update of H (as _h_flips): the lanes split its upper triangle
+        # a flipped row's rank-1 update of H: the lanes split its upper triangle
         if flips[0] > 0:
           for r in range(nrow):
             w = row_w_out[worldid, row0 + r]
@@ -2395,7 +2277,7 @@ def _launch_megakernels(m: types.Model, d: types.Data, ctx: IslandContext, g: is
 
 
 def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers):
-  """A Newton iteration, as the world solver's: linesearch, constraints, direction, done test."""
+  """A Newton iteration of an elliptic model: linesearch, constraints, direction, done test."""
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups (a warp per possible group would mostly exit at once)
   nslot = min(d.nworld * m.ntree, _nblock(4))
@@ -2419,7 +2301,7 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
         ctx.search.reshape((d.nworld, nrow)),
         ctx.search_unchanged,
       ],
-      outputs=[ctx.row_jv, ctx.quad_changed_count],
+      outputs=[ctx.row_jv],
     )
   wp.launch(
     _mul_m_search,
@@ -2535,8 +2417,11 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
   _direction(m, d, ctx, g, h_stream)
   _launch_done(m, d, ctx, g)
 
-  # the Newton iterations: a block per group, or each iteration's phases as launches
-  if _megakernel_supported(m):
+  # the Newton iterations: a block per group for pyramidal cones; elliptic cones rebuild H at every
+  # point (_seed_pool, _dense_rows_h), with each iteration's phases as launches
+  if m.opt.iterations == 0:
+    pass
+  elif m.opt.cone == types.ConeType.PYRAMIDAL:
     _launch_megakernels(m, d, ctx, g)
   else:
     # each iteration ends with ctx.nsolving = the number of islands still iterating
@@ -2600,7 +2485,6 @@ def solve(m: types.Model, d: types.Data) -> IslandContext:
       ctx.changed,
       ctx.state_changed,
       ctx.grad_scale,
-      ctx.quad_changed_count,
       ctx.world_done,
     ],
     block_dim=m.block_dim.island_scan_sizes,

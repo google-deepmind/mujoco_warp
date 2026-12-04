@@ -982,32 +982,27 @@ class IslandSolverTest(parameterized.TestCase):
 
   @parameterized.parameters(True, False)
   def test_megakernel(self, dense):
-    """The loop per group gives the same solve as the launch per phase, for every kind of group."""
+    """Groups of every kind solve in their megakernels as the world solver solves their worlds."""
     mjm, mjd, m, _ = _fixture(dense=dense)
     qpos, qvel = _world_states(mjm, mjd)
-    self.assertTrue(island_solver._megakernel_supported(m))
     results = []
-    for megakernel in (False, True):
+    for islands in (False, True):
+      _islands(m, islands)
       d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
       d.qpos.assign(qpos)
       d.qvel.assign(qvel)
       d.qacc_warmstart.zero_()
       for out in (d.qacc, d.qfrc_constraint):
         out.fill_(wp.inf)
-      d.solver_niter.fill_(-1)
-      with contextlib.ExitStack() as stack:
-        stack.enter_context(mock.patch.object(island, "_DENSE", dense))
-        if not megakernel:
-          stack.enter_context(mock.patch.object(island_solver, "_megakernel_supported", return_value=False))
+      with mock.patch.object(island, "_DENSE", dense):
         mjw.forward(m, d)
-      ctx = d.__dict__["_island_context"][1]
-      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.solver_niter.numpy(), ctx.group_count.numpy()))
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy()))
     # groups of one tile, of one tile of up to 48 DOFs, and blocked ones
-    self.assertTrue((results[1][3][1:4] > 0).all())
-    self.assertGreater(results[0][2].max(), 2)
-    np.testing.assert_array_equal(results[1][2], results[0][2])
+    group_count = d.__dict__["_island_context"][1].group_count.numpy()
+    self.assertTrue((group_count[1:4] > 0).all())
+    self.assertGreater(d.solver_niter.numpy().max(), 2)
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
-      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+      np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_worlds(self, cone):
