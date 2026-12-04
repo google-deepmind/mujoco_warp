@@ -881,8 +881,10 @@ class IslandSolverTest(parameterized.TestCase):
       </mujoco>
       """,
       qvel_noise=0.3,
+      nworld=2,
     )
-    mujoco.mj_rnePostConstraint(mjm, mjd)
+    # the forward results, before mj_inverse recomputes them
+    qacc, cfrc_ext, sensordata = mjd.qacc.copy(), mjd.cfrc_ext.copy(), mjd.sensordata.copy()
     mujoco.mj_inverse(mjm, mjd)
     _islands(m, True)
     self.assertTrue(island.island_rows(m))
@@ -890,14 +892,17 @@ class IslandSolverTest(parameterized.TestCase):
       out.fill_(wp.inf)
     mjw.forward(m, d)
     self.assertTrue(island.rows_in_island_order(d))
-    # the weld of bodies without a tree makes no rows, as in MuJoCo
-    self.assertEqual(d.nefc.numpy()[0], mjd.nefc)
-    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-2)
     mjw.rne_postconstraint(m, d)
-    np.testing.assert_allclose(d.cfrc_ext.numpy()[0], mjd.cfrc_ext, rtol=1e-3, atol=1e-2)
-    np.testing.assert_allclose(d.sensordata.numpy()[0], mjd.sensordata, rtol=1e-3, atol=1e-2)
+    for w in range(d.nworld):
+      # the weld of bodies without a tree makes no rows, as in MuJoCo
+      self.assertEqual(d.nefc.numpy()[w], mjd.nefc)
+      np.testing.assert_allclose(d.qacc.numpy()[w], qacc, rtol=1e-4, atol=1e-3)
+      # forces to the solvers' tolerance
+      np.testing.assert_allclose(d.cfrc_ext.numpy()[w], cfrc_ext, rtol=1e-3, atol=1e-2)
+      np.testing.assert_allclose(d.sensordata.numpy()[w], sensordata, rtol=1e-3, atol=1e-2)
     mjw.inverse(m, d)
-    np.testing.assert_allclose(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, atol=1e-2)
+    for w in range(d.nworld):
+      np.testing.assert_allclose(d.qfrc_inverse.numpy()[w], mjd.qfrc_inverse, atol=1e-2)
 
   def test_tendon_equality_second_tendon(self):
     """A tendon equality whose first tendon spans no DOF couples the second tendon's trees."""

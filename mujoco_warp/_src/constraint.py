@@ -7481,14 +7481,16 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
 
 
 @event_scope
-def make_constraint(m: types.Model, d: types.Data, island_rows: bool = True):
-  """Creates constraint jacobians and other supporting data.
+def make_constraint(m: types.Model, d: types.Data):
+  """Creates constraint jacobians and other supporting data."""
+  make_constraint_rows(m, d, True)
 
-  Args:
-    m: The model containing kinematic and dynamic information.
-    d: The data object containing the current state and output arrays.
-    island_rows: Whether the rows may be in island order, for the island solver; consumers that
-      read the rows by constraint type take them in world order.
+
+def make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool):
+  """make_constraint; island_rows: the rows may be in island order, for the island solver.
+
+  Inverse dynamics evaluates the rows with the world solver's kernels and takes them in world
+  order.
   """
   efc_nnz = wp.empty((d.nworld,), dtype=int)
 

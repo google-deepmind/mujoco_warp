@@ -2991,15 +2991,19 @@ def needs_eq_com_vel(m: Model) -> bool:
 
 
 @event_scope
-def fwd_position(m: Model, d: Data, factorize: bool = True, island_rows: bool = True):
+def fwd_position(m: Model, d: Data, factorize: bool = True):
   """Position-dependent computations.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
-    island_rows: Whether the constraint rows may be in island order (see make_constraint).
   """
+  fwd_position_rows(m, d, factorize, True)
+
+
+def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool):
+  """fwd_position; island_rows: see constraint.make_constraint_rows."""
   fwd_kinematics(m, d)
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
@@ -3039,7 +3043,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True, island_rows: bool = 
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
-  constraint.make_constraint(m, d, island_rows)
+  constraint.make_constraint_rows(m, d, island_rows)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
   wp.launch(

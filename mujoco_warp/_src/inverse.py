@@ -254,7 +254,7 @@ def inverse(m: Model, d: Data):
   """Inverse dynamics."""
   forward.check_discrete(m)
   # inv_constraint reads the rows in world order
-  forward.fwd_position(m, d, island_rows=False)
+  forward.fwd_position_rows(m, d, True, False)
   sensor.sensor_pos(m, d)
   forward.fwd_velocity(m, d, skip_com_vel=forward.needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)

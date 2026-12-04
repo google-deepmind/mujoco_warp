@@ -619,6 +619,8 @@ def _mul_m_search(
 
 @cache_kernel
 def _rows(initial: bool, elliptic: bool):
+  # the megakernel evaluates the rows of pyramidal models after the first round
+  assert initial or elliptic
   INITIAL = initial
   ELLIPTIC = elliptic
   # the world solver's row evaluation; elliptic: the virtual rows of the dense groups' H
@@ -2419,11 +2421,9 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
 
   # the Newton iterations: a block per group for pyramidal cones; elliptic cones rebuild H at every
   # point (_seed_pool, _dense_rows_h), with each iteration's phases as launches
-  if m.opt.iterations == 0:
-    pass
-  elif m.opt.cone == types.ConeType.PYRAMIDAL:
+  if m.opt.iterations > 0 and m.opt.cone == types.ConeType.PYRAMIDAL:
     _launch_megakernels(m, d, ctx, g)
-  else:
+  elif m.opt.iterations > 0:
     # each iteration ends with ctx.nsolving = the number of islands still iterating
     _iteration_kernels(m)
     if m.opt.graph_conditional:
