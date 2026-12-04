@@ -101,7 +101,7 @@ def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMI
   _islands(m, True)
   # rows in island order, dense rows for small groups if dense; no stale Jacobian entry may be
   # used
-  d.efc.J.fill_(np.nan)
+  d.efc.J.fill_(wp.inf)
   with mock.patch.object(island, "_DENSE", dense), mock.patch.object(island, "_MERGE", merge):
     mjw.make_constraint(m, d)
   # start away from the solution so every island iterates
@@ -268,7 +268,7 @@ class IslandSolverTest(parameterized.TestCase):
         mjw.make_constraint(m, d)
       expect = rows()
       # every dense entry must be written (stale values from other steps are not zero)
-      d.efc.J.fill_(np.nan)
+      d.efc.J.fill_(wp.inf)
       mjw.make_constraint(m, d)
       np.testing.assert_allclose(rows(), expect, atol=1e-6)
 
@@ -331,9 +331,9 @@ class IslandSolverTest(parameterized.TestCase):
     mjw.make_constraint(m, d)
     d.qacc_warmstart.zero_()
     # every DOF must be written, the box's too
-    d.qacc.fill_(np.nan)
-    d.qfrc_constraint.fill_(np.nan)
-    d.efc.Ma.fill_(np.nan)
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    d.efc.Ma.fill_(wp.inf)
     island_solver.solve(m, d)
     g = island.group_buffers(m, d)
     # one dense group, its rows as long as its DOFs
@@ -355,7 +355,7 @@ class IslandSolverTest(parameterized.TestCase):
     ):
       with self.subTest(dense=dense, merge=merge, cone=cone.name):
         mjm, mjd, m, d = _fixture(dense, merge, cone)
-        d.efc.Ma.fill_(np.nan)
+        d.efc.Ma.fill_(wp.inf)
         island_solver.solve(m, d)
         # the chain's accelerations end within about 1e-3 of MuJoCo's (atomic sums are unordered)
         np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=2e-3)
@@ -527,7 +527,7 @@ class IslandSolverTest(parameterized.TestCase):
       d.qpos.assign(mjd.qpos[None])
       d.qvel.assign(mjd.qvel[None])
       # a stale force, which the rejected rows must not keep
-      d.efc.force.fill_(np.nan)
+      d.efc.force.fill_(wp.inf)
       mjw.forward(m, d)
       t, f = (a.numpy()[0, :njmax] for a in (d.efc.type, d.efc.force))
       np.testing.assert_array_equal(t[njmax - 2 :], -1)
@@ -807,7 +807,7 @@ class IslandSolverTest(parameterized.TestCase):
     for island_solve in (False, True):
       _, _, m, d = test_data.fixture(xml=xml, qvel_noise=0.1)
       _islands(m, island_solve)
-      d.qacc.fill_(np.nan)
+      d.qacc.fill_(wp.inf)
       mjw.forward(m, d)
       qacc.append(d.qacc.numpy()[0])
     self.assertEqual(m.nv, n + 2)
@@ -820,7 +820,7 @@ class IslandSolverTest(parameterized.TestCase):
     _, mjd, m, d = test_data.fixture(xml=_ROWS_XML, keyframe=0)
     _islands(m, True)
     self.assertTrue(island.island_rows(m))
-    d.qacc.fill_(np.nan)
+    d.qacc.fill_(wp.inf)
     mjw.solve(m, d)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
 
@@ -900,7 +900,7 @@ class IslandSolverTest(parameterized.TestCase):
       for f in dataclasses.fields(ctx):
         arr = getattr(ctx, f.name)
         if isinstance(arr, wp.array) and arr.size and arr.dtype == wp.float32:
-          arr.fill_(np.nan)
+          arr.fill_(wp.inf)
       d.qacc_warmstart.zero_()
       island_solver.solve(m, d)
       np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-4, atol=1e-4 * np.abs(qacc).max())
@@ -945,9 +945,9 @@ class IslandSolverTest(parameterized.TestCase):
       m.opt.run_qacc_smooth = run_qacc_smooth
       self.assertTrue(island.island_rows(m))
       d = mjw.put_data(mjm, mjd)
-      d.qacc_smooth.fill_(np.nan)
+      d.qacc_smooth.fill_(wp.inf)
       mjw.forward(m, d)
-      self.assertEqual(np.isnan(d.qacc_smooth.numpy()).all(), not run_qacc_smooth)
+      self.assertEqual(np.isinf(d.qacc_smooth.numpy()).all(), not run_qacc_smooth)
       qacc.append(d.qacc.numpy()[0])
     self.assertTrue((d.dof_island.numpy()[0] < 0).any())
     np.testing.assert_allclose(qacc[1], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
