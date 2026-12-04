@@ -279,7 +279,7 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, inertial: bool,
           mocapid = body_mocapid[bodyid]
           if mocapid >= 0:
             pos = mocap_pos_in[worldid, mocapid]
-            quat = mocap_quat_in[worldid, mocapid]
+            quat = wp.normalize(mocap_quat_in[worldid, mocapid])
           else:
             pos = body_pos[worldid % body_pos.shape[0], bodyid]
             quat = body_quat[worldid % body_quat.shape[0], bodyid]
@@ -294,8 +294,9 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, inertial: bool,
         if jntid >= 0:
           qadr = jnt_qposadr[jntid]
           jnt_pos_ = jnt_pos[worldid % jnt_pos.shape[0], jntid]
+          jnt_axis_ = jnt_axis[worldid % jnt_axis.shape[0], jntid]
           xanchor = math.rot_vec_quat(jnt_pos_, quat) + pos
-          xaxis = math.rot_vec_quat(jnt_axis[worldid % jnt_axis.shape[0], jntid], quat)
+          xaxis = math.rot_vec_quat(jnt_axis_, quat)
 
           if jnt_type_ == JointType.BALL:
             qloc = wp.quat(
@@ -308,7 +309,7 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, inertial: bool,
             pos += xaxis * (qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr])
           elif jnt_type_ == JointType.HINGE:
             angle = qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr]
-            quat = math.mul_quat(quat, math.axis_angle_to_quat(jnt_axis[worldid % jnt_axis.shape[0], jntid], angle))
+            quat = math.mul_quat(quat, math.axis_angle_to_quat(jnt_axis_, angle))
             # correct for off-center rotation
             pos = xanchor - math.rot_vec_quat(jnt_pos_, quat)
 

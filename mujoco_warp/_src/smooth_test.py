@@ -435,6 +435,9 @@ class SmoothTest(parameterized.TestCase):
       rng = np.random.default_rng(0)
       qpos = (mjm.qpos0 + 0.3 * rng.standard_normal((nworld, mjm.nq))).astype(np.float32)
       d.qpos.assign(qpos)
+      # a mocap quat is normalized before the bodies below it use it
+      mocap_quat = np.tile(np.array([[1.4, 0.2, -0.6, 0.8]], dtype=np.float32), (nworld, 1, 1))
+      d.mocap_quat.assign(mocap_quat)
 
       # the last tree is asleep and keeps its frames
       tree_awake = np.ones((nworld, mjm.ntree), dtype=np.int32)
@@ -458,6 +461,7 @@ class SmoothTest(parameterized.TestCase):
       for world in range(nworld):
         ref = mujoco.MjData(mjm)
         ref.qpos[:] = qpos[world]
+        ref.mocap_quat[:] = mocap_quat[world]
         mujoco.mj_kinematics(mjm, ref)
         for arr, expected in ((xpos, ref.xpos), (xquat, ref.xquat), (xipos, ref.xipos), (xiquat, ref.xiquat)):
           np.testing.assert_allclose(arr[world][body_awake], expected[body_awake], rtol=1e-5, atol=1e-5)
