@@ -1125,6 +1125,139 @@ class SupportTest(parameterized.TestCase):
       _assert_eq(np.sum(weight[w]), 1.0, f"weight sum world {w}")
       _assert_eq(point, np.array(closest) + (offset if w == 1 else 0.0), f"closest point world {w}")
 
+  def test_add_flex_interp_weights_stays_in_element_cells(self):
+    """Tests that interpolated-flex element contact weights stay in cells touched by the element."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="blob" type="grid" dim="3" count="3 6 2"
+                    spacing="0.04 0.02 0.04" cellcount="1 5 1" mass="0.4"
+                    radius="0.005" dof="trilinear">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+
+    # node layer along y of each node body (1 x 5 x 1 cells, 2 x 6 x 2 nodes)
+    f, cy = 0, 5
+    vadr = int(mjm.flex_vertadr[f])
+    nadr = int(mjm.flex_nodeadr[f])
+    layer = {int(mjm.flex_nodebodyid[nadr + n]): (n // 2) % (cy + 1) for n in range(mjm.flex_nodenum[f])}
+
+    vert_xpos = d.flexvert_xpos.numpy()[0]
+    elems = []
+    positions = []
+    allowed_by_elem = []
+    for e in range(mjm.flex_elemnum[f]):
+      edata = mjm.flex_elem[mjm.flex_elemdataadr[f] + 4 * e : mjm.flex_elemdataadr[f] + 4 * (e + 1)]
+      allowed = np.zeros(cy + 1, dtype=bool)
+      for v in edata:
+        c = int(np.clip(np.floor(mjm.flex_vert0[vadr + v, 1] * cy), 0, cy - 1))
+        allowed[c] = allowed[c + 1] = True
+      allowed_by_elem.append(allowed)
+
+      # sweep interior points on each face of the element
+      for skip in range(4):
+        face_verts = [vert_xpos[vadr + edata[k]] for k in range(4) if k != skip]
+        for i in range(1, 8):
+          for j in range(1, 8 - i):
+            lam = (i / 8.0, j / 8.0, (8 - i - j) / 8.0)
+            elems.append(e)
+            positions.append(lam[0] * face_verts[0] + lam[1] * face_verts[1] + lam[2] * face_verts[2])
+
+    @wp.kernel
+    def interp_weights_kernel(
+      # Model:
+      body_weldid: wp.array[int],
+      flex_dim: wp.array[int],
+      flex_interp: wp.array[int],
+      flex_cellnum: wp.array[wp.vec3i],
+      flex_celladr: wp.array[int],
+      flex_nodeadr: wp.array[int],
+      flex_vertadr: wp.array[int],
+      flex_elemdataadr: wp.array[int],
+      flex_nodebodyid: wp.array[int],
+      flex_cellempty: wp.array[bool],
+      flex_elem: wp.array[int],
+      flex_vert0: wp.array[wp.vec3],
+      # Data in:
+      flexvert_xpos_in: wp.array2d[wp.vec3],
+      # In:
+      elem_in: wp.array[int],
+      pos_in: wp.array[wp.vec3],
+      # Out:
+      nb_out: wp.array[int],
+      bodies_out: wp.array2d[int],
+    ):
+      tid = wp.tid()
+      local_nb, local_bodies, _ = support.add_flex_interp_weights(
+        body_weldid,
+        flex_dim,
+        flex_interp,
+        flex_cellnum,
+        flex_celladr,
+        flex_nodeadr,
+        flex_vertadr,
+        flex_elemdataadr,
+        flex_nodebodyid,
+        flex_cellempty,
+        flex_elem,
+        flex_vert0,
+        flexvert_xpos_in,
+        0,
+        elem_in[tid],
+        -1,
+        pos_in[tid],
+        0,
+        1.0,
+        False,
+        int(0),
+        support.vec_interp_body(-1),
+        support.vec_interp_weight(0.0),
+      )
+      nb_out[tid] = local_nb
+      for k in range(local_nb):
+        bodies_out[tid, k] = local_bodies[k]
+
+    nquery = len(elems)
+    nb_out = wp.full(nquery, -1, dtype=int)
+    bodies_out = wp.full((nquery, support.MAX_INTERP_BODIES), -1, dtype=int)
+    wp.launch(
+      interp_weights_kernel,
+      dim=nquery,
+      inputs=[
+        m.body_weldid,
+        m.flex_dim,
+        m.flex_interp,
+        m.flex_cellnum,
+        m.flex_celladr,
+        m.flex_nodeadr,
+        m.flex_vertadr,
+        m.flex_elemdataadr,
+        m.flex_nodebodyid,
+        m.flex_cellempty,
+        m.flex_elem,
+        m.flex_vert0,
+        d.flexvert_xpos,
+        wp.array(elems, dtype=int),
+        wp.array(positions, dtype=wp.vec3),
+      ],
+      outputs=[nb_out, bodies_out],
+    )
+
+    nbs = nb_out.numpy()
+    bodies = bodies_out.numpy()
+    self.assertTrue(np.all(nbs > 0))
+    nfar = 0
+    for q in range(nquery):
+      allowed = allowed_by_elem[elems[q]]
+      for b in bodies[q, : nbs[q]]:
+        nfar += not allowed[layer[int(b)]]
+    self.assertEqual(nfar, 0)
+
   def test_rod_support_lookups(self):
     """Tests precomputed 1D DER rod lookups: twist joints and incident elements."""
     mjm, _, m, _ = test_data.fixture(
