@@ -31,6 +31,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp smooth calculations - mostly
 # due to float precision
@@ -380,6 +381,7 @@ class SmoothTest(parameterized.TestCase):
       self.assertFalse(np.allclose(xquat[0], xquat[1]))
       self.assertFalse(np.allclose(site_xpos[0], site_xpos[1]))
 
+  @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.18"), "Requires warp-lang >= 1.18")
   @parameterized.parameters(1, 2)
   def test_kinematics_lanes(self, nworld):
     """Tests kinematics with lanes on the CPU, where lanes only cooperate with blocks enabled."""

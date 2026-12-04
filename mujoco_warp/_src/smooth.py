@@ -46,7 +46,6 @@ from mujoco_warp._src.types import TileSet
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import vec5
-from mujoco_warp._src.types import vec7
 from mujoco_warp._src.types import vec10
 from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
@@ -193,9 +192,8 @@ def _lane_pose(
 ):
   """Returns the pos and quat that lane laneid of the thread block passes to this call."""
   # the gather goes through shared memory, which is released when this function returns
-  pose = vec7(pos[0], pos[1], pos[2], quat[0], quat[1], quat[2], quat[3])
-  pose = wp.untile(wp.tile(pose, preserve_type=True)[wp.tile(laneid)])
-  return wp.vec3(pose[0], pose[1], pose[2]), wp.quat(pose[3], pose[4], pose[5], pose[6])
+  pose = wp.untile(wp.tile(wp.transform(pos, quat), preserve_type=True)[wp.tile(laneid)])
+  return wp.transform_get_translation(pose), wp.transform_get_rotation(pose)
 
 
 @cache_kernel
@@ -664,8 +662,11 @@ def _kinematics_lanes_launch(m: Model, d: Data):
   """Computes body poses and joint anchors and axes with one thread per joint."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   for lanes in m.kinematics_lanes:
-    # a thread block holds whole groups
+    # a thread block holds whole groups, and the launch fills every block
+    ngroup = d.nworld * lanes.lane.shape[0] // lanes.group
     nblockgroup = max(m.block_dim.kinematics_lanes // lanes.group, 1)
+    while ngroup % nblockgroup:
+      nblockgroup -= 1
     wp.launch(
       _kinematics_lanes(lanes.group, nblockgroup, lanes.ancestorid.shape[0], enable_sleep),
       dim=(d.nworld, lanes.lane.shape[0]),
