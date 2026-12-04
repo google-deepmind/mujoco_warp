@@ -685,6 +685,7 @@ class CollisionTest(parameterized.TestCase):
     launch_module = kernel.module.load(device, block_dim=block_dim)
     self.assertIs(occupancy_module, launch_module)
 
+  @absltest.skipIf(not wp.get_device().is_cuda, "the CPU keeps a scratch row per candidate")
   def test_ccd_scratch_row_per_thread(self):
     """Threads that reuse their scratch row find the contacts of a row per candidate."""
     _, _, m, d = test_data.fixture(
@@ -710,8 +711,6 @@ class CollisionTest(parameterized.TestCase):
       nconmax=64,
     )
     device = d.ncollision.device
-    if not device.is_cuda:
-      self.skipTest("the CPU keeps a scratch row per candidate")
 
     qpos = d.qpos.numpy()
     qpos[:, 2::7] += np.linspace(0.0, 0.05, d.nworld)[:, None]
