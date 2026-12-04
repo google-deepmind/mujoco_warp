@@ -3043,7 +3043,10 @@ def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool):
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
-  constraint.make_constraint_rows(m, d, island_rows)
+  if island_rows:
+    constraint.make_constraint(m, d)
+  else:
+    constraint.make_constraint_rows(m, d, False)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
   wp.launch(
