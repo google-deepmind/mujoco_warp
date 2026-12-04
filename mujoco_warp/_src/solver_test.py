@@ -4244,12 +4244,16 @@ class CompactSolverTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
       self.assertFalse(np.allclose(qfrc_constraint[0], qfrc_constraint[1]))
 
-  def test_discrete_cg_init_context_prec_fold(self):
+  @parameterized.parameters(False, True)
+  def test_discrete_cg_init_context_prec_fold(self, enable_ipc):
     """Verifies solver.init_context folds constraint/contact metric into ctx.tw_diag for 1D rods."""
+    flag_xml = '<flag ipc="enable"/>' if enable_ipc else ""
     _, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <option integrator="discrete" solver="CG" timestep="0.005"/>
+        <option integrator="discrete" solver="CG" timestep="0.005">
+          {flag_xml}
+        </option>
         <worldbody>
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="rod" type="grid" dim="1" count="3 1 1" spacing="0.05 0.05 1"
@@ -4277,9 +4281,11 @@ class CompactSolverTest(parameterized.TestCase):
     # Also verify covered 3D flex triples fold passive-contact + efc diagonals
     # into 1 / total_diag and match C MuJoCo qacc under solver="CG".
     mjm3, mjd3, m3, d3 = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <option integrator="discrete" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200"/>
+        <option integrator="discrete" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200">
+          {flag_xml}
+        </option>
         <worldbody>
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"

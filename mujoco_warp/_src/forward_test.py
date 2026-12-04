@@ -497,6 +497,47 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
     self.assertEqual(mjd.warning[mujoco.mjtWarning.mjWARN_BADQPOS].number, 0)
 
+  def test_rungekutta4_filterexact(self):
+    """Rk4 stages integrate filterexact activations with explicit euler, as in mj_RungeKutta."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="RK4" timestep=".005"/>
+        <worldbody>
+          <body>
+            <joint name="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 0 0 -.5"/>
+          </body>
+          <body pos=".2 0 0">
+            <joint name="slide" type="slide"/>
+            <geom size=".03"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <position joint="hinge" kp="20" timeconst=".05"/>
+          <general joint="slide" dyntype="filterexact" dynprm=".02" actearly="true"/>
+        </actuator>
+        <keyframe>
+          <key qpos=".3 .1" qvel="-1 .5" act=".2 -.4" ctrl="1 .5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+      wp.capture_launch(capture.graph)
+
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
+    _assert_eq(d.act.numpy()[0], mjd.act, "act")
+    _assert_eq(d.act_dot.numpy()[0], mjd.act_dot, "act_dot")
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+
   def test_rungekutta4(self):
     mjm, mjd, m, d = test_data.fixture(
       xml="""

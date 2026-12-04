@@ -283,14 +283,16 @@ def _contact_dist(
   return margin - delta
 
 
+# Written inline, Warp emits these literals as int32 and Clang warns on every CPU compile.
+_HASH_WORLD = wp.constant(wp.uint32(0x9E3779B1))
+_HASH_GEOM1 = wp.constant(wp.uint32(0x85EBCA77))
+_HASH_GEOM2 = wp.constant(wp.uint32(0xC2B2AE3D))
+
+
 @wp.func
 def _pair_hash(worldid: int, g1: int, g2: int, mask: int) -> int:
   """Hash a (worldid, geom1, geom2) key into [0, mask]."""
-  h = (
-    (wp.uint32(worldid) * wp.uint32(0x9E3779B1))
-    ^ (wp.uint32(g1) * wp.uint32(0x85EBCA77))
-    ^ (wp.uint32(g2) * wp.uint32(0xC2B2AE3D))
-  )
+  h = (wp.uint32(worldid) * _HASH_WORLD) ^ (wp.uint32(g1) * _HASH_GEOM1) ^ (wp.uint32(g2) * _HASH_GEOM2)
   h ^= h >> wp.uint32(16)
   return int(h & wp.uint32(mask))
 
@@ -330,6 +332,7 @@ def _is_geom_pair_within_margin(
   mesh_graphadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -355,6 +358,7 @@ def _is_geom_pair_within_margin(
     mesh_graphadr,
     mesh_vert,
     mesh_graph,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     type1,
@@ -369,6 +373,7 @@ def _is_geom_pair_within_margin(
     mesh_graphadr,
     mesh_vert,
     mesh_graph,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     type2,
@@ -409,6 +414,7 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
     mesh_graph: wp.array[int],
     pair_margin: wp.array2d[float],
     nxn_pairid: wp.array[wp.vec2i],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -518,6 +524,7 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
           mesh_graphadr,
           mesh_vert,
           mesh_graph,
+          mesh_graphvert,
           geom_xpos_in,
           geom_xquat_in,
           g1,
@@ -801,6 +808,7 @@ def _speculative_narrowphase(
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
     nxn_pairid: wp.array[wp.vec2i],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -897,6 +905,7 @@ def _speculative_narrowphase(
         mesh_graphadr,
         mesh_vert,
         mesh_graph,
+        mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
         type1,
@@ -911,6 +920,7 @@ def _speculative_narrowphase(
         mesh_graphadr,
         mesh_vert,
         mesh_graph,
+        mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
         type2,
@@ -1185,6 +1195,7 @@ def _speculative_narrowphase(
             mesh_graph,
             pair_margin,
             nxn_pairid,
+            mesh_graphvert,
             geom_xpos_in,
             geom_xquat_in,
             ga,
@@ -1437,6 +1448,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.pair_adhesion,
       m.pair_friction,
       m.nxn_pairid,
+      m.mesh_graphvert,
       d.geom_xpos,
       d.geom_xquat,
       d.naconmax,

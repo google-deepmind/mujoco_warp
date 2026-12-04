@@ -395,6 +395,44 @@ class InverseTest(parameterized.TestCase):
       mjw.inverse(m, d)
       _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
+  @parameterized.product(
+    sensors=("", "<e_potential/>", "<e_kinetic/>", "<e_potential/><e_kinetic/>"),
+    disable_sensor=(False, True),
+  )
+  def test_inverse_energy(self, sensors, disable_sensor):
+    """Tests that inverse dynamics computes energy when the energy flag is enabled."""
+    sensor_flag = 'sensor="disable"' if disable_sensor else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag energy="enable" {sensor_flag}/>
+        </option>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint type="hinge" axis="0 1 0" stiffness="3"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .3 0 0"/>
+          </body>
+        </worldbody>
+        <sensor>
+          {sensors}
+        </sensor>
+        <keyframe>
+          <key qpos=".4" qvel="2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    mujoco.mj_inverse(mjm, mjd)
+    self.assertNotEqual(mjd.energy[0], 0.0)
+    self.assertNotEqual(mjd.energy[1], 0.0)
+
+    d.energy.fill_(wp.inf)
+    mjw.inverse(m, d)
+    _assert_eq(d.energy.numpy()[0], mjd.energy, "energy")
+
   @parameterized.product(integrator=(IntegratorType.EULER, IntegratorType.IMPLICITFAST), invdiscrete=(True, False))
   def test_inverse_actuator_damping(self, integrator, invdiscrete):
     """Tests inverse dynamics with actuator damping and armature."""
@@ -470,6 +508,34 @@ class InverseTest(parameterized.TestCase):
     mjw.inverse(m, d)
 
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse")
+
+  def test_inverse_ipc_unsupported(self):
+    """Verifies discrete inverse rejects IPC while forward/step allow IPC with INVDISCRETE."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    with self.assertRaisesRegex(ValueError, "discrete inverse dynamics is not supported with flag ipc"):
+      mjw.inverse(m, d)
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_INVDISCRETE
+    m.opt.enableflags |= mjw.EnableBit.INVDISCRETE
+    mujoco.mj_forward(mjm, mjd)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    with self.assertRaisesRegex(ValueError, "discrete inverse dynamics is not supported with flag ipc"):
+      mjw.inverse(m, d)
 
 
 if __name__ == "__main__":
