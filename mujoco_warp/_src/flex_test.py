@@ -8534,7 +8534,7 @@ class FlexRodBendingTest(parameterized.TestCase):
     self.assertTrue(np.all(d2.tree_awake.numpy()[0, trees_c] == 1))
     self.assertEqual(int(d2.ntree_awake.numpy()[0]), int(mjd2.ntree_awake))
 
-  @parameterized.parameters('stiffness="10"', 'damping="1"')
+  @parameterized.parameters('stiffness="10"', 'damping="1"', 'stiffness="-10"', 'damping="-1"')
   def test_edge_stiffness_damping_disallowed_in_discrete(self, edge_attr):
     """Flex edge stiffness and damping are disallowed under the discrete integrator."""
     _, _, m, d = test_data.fixture(
