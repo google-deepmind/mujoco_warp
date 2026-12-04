@@ -1554,6 +1554,8 @@ class Model:
     mat_emission: emission scalar (self-illumination)        (*, nmat)
     mat_specular: specular reflection scalar                 (*, nmat)
     mat_shininess: shininess in [0, 1], mapped to GL [0, 128](*, nmat)
+    mat_metallic: metallic coefficient, -1 if unset          (*, nmat)
+    mat_roughness: roughness coefficient, -1 if unset        (*, nmat)
     mat_rgba: rgba                                           (*, nmat, 4)
     pair_dim: contact dimensionality                         (npair,)
     pair_geom1: id of geom1                                  (npair,)
@@ -2184,6 +2186,8 @@ class Model:
   mat_emission: array("*", "nmat", float)
   mat_specular: array("*", "nmat", float)
   mat_shininess: array("*", "nmat", float)
+  mat_metallic: array("*", "nmat", float)
+  mat_roughness: array("*", "nmat", float)
   mat_rgba: array("*", "nmat", wp.vec4)
   pair_dim: array("npair", int)
   pair_geom1: array("npair", int)
@@ -3107,6 +3111,8 @@ class RenderContext:
     use_textures: whether to use textures
     use_fast_math: whether to enable fast math for the render kernel
     use_shadows: whether to use shadows
+    path_tracing: whether to shade with Monte Carlo path tracing instead of ray tracing
+    path_max_bounces: indirect bounces per path tracing sample
     use_ambient_lighting: top-level switch for ambient contributions
     background_color: color used for missed rays when no skybox is rendered
     use_precomputed_rays: whether to use precomputed rays
@@ -3228,6 +3234,8 @@ class RenderContext:
   use_textures: bool
   use_fast_math: bool
   use_shadows: bool
+  path_tracing: bool
+  path_max_bounces: int
   use_ambient_lighting: bool
   background_color: wp.uint32
   use_precomputed_rays: bool

@@ -2362,6 +2362,90 @@ class RenderTest(parameterized.TestCase):
     seg = outputs[0][2][0].reshape(height, width, 2)
     np.testing.assert_array_equal(seg[..., 0], ref_geomid.numpy()[0].reshape(height, width))
 
+  @parameterized.product(backend=_BACKENDS)
+  def test_path_tracing_direct_light_matches_ray_tracing(self, backend: str):
+    # Without bounces a matte scene sees only its lights, which ray tracing shades the same.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <visual><headlight active="0"/></visual>
+      <asset>
+        <material name="matte" specular="0" rgba="0.8 0.6 0.4 1"/>
+      </asset>
+      <worldbody>
+        <light pos="0 0 3" dir="0 0 -1" directional="true" diffuse="0.9 0.9 0.9" castshadow="true"/>
+        <light type="spot" pos="1 -1 2" dir="-1 1 -2" cutoff="40" diffuse="0.5 0.3 0.3" castshadow="true"/>
+        <camera pos="0 -1.2 1.2" xyaxes="1 0 0 0 0.7 0.7" fovy="60"/>
+        <geom type="plane" size="2 2 0.1" material="matte"/>
+        <geom type="box" pos="0 0 0.5" size="0.25 0.25 0.02" material="matte"/>
+        <geom type="sphere" pos="0.4 0.2 0.2" size="0.2" material="matte"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    outputs = []
+    for path_tracing in (False, True):
+      rc = mjw.create_render_context(
+        mjm,
+        cam_res=(64, 64),
+        render_rgb=True,
+        render_depth=True,
+        render_seg=True,
+        use_shadows=True,
+        use_ambient_lighting=False,
+        shadow_light_fraction=0.0,
+        path_tracing=path_tracing,
+        path_max_bounces=0,
+        backend=backend,
+      )
+      mjw.render(m, d, rc)
+      outputs.append((_unpack_rgb(rc.rgb_data.numpy()[0]), rc.depth_data.numpy(), rc.seg_data.numpy()))
+
+    (rt_rgb, rt_depth, rt_seg), (pt_rgb, pt_depth, pt_seg) = outputs
+    self.assertGreater(int(rt_rgb.max()), 0)
+    np.testing.assert_allclose(pt_rgb, rt_rgb, atol=1)
+    np.testing.assert_array_equal(pt_depth, rt_depth)
+    np.testing.assert_array_equal(pt_seg, rt_seg)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_path_tracing_emissive_geom_lights_floor(self, backend: str):
+    # A sphere of radiance L subtending sin(theta) = r / d lights a white Lambertian floor to
+    # radiance L (r / d)^2; ray tracing has no light to shade the floor with.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <visual><headlight active="0"/></visual>
+      <asset>
+        <material name="floor" specular="0" rgba="1 1 1 1"/>
+        <material name="lamp" emission="2" rgba="1 1 1 1"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -2 0.3" xyaxes="1 0 0 0 0.3 2" fovy="10"/>
+        <geom type="plane" size="5 5 0.1" material="floor"/>
+        <geom type="sphere" pos="0 0 1" size="0.5" material="lamp"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    floor = []
+    for path_tracing in (False, True):
+      rc = mjw.create_render_context(
+        mjm,
+        cam_res=(32, 32),
+        render_rgb=True,
+        use_ambient_lighting=False,
+        samples_per_pixel=32,
+        path_tracing=path_tracing,
+        path_max_bounces=1,
+        backend=backend,
+      )
+      mjw.render(m, d, rc)
+      red = _unpack_rgb(rc.rgb_data.numpy()[0])[..., 0].reshape(32, 32).astype(float)
+      floor.append(red[14:18, 14:18].mean())
+
+    self.assertEqual(floor[0], 0.0)
+    np.testing.assert_allclose(floor[1], 255.0 * 2.0 * 0.5**2, rtol=0.05)
+
 
 if __name__ == "__main__":
   wp.init()
