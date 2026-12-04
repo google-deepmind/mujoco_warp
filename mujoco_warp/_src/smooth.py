@@ -199,7 +199,7 @@ def _lane_pose(
 
 
 @cache_kernel
-def _kinematics_lanes(group: int, nblockgroup: int, nround: int, inertial: bool, enable_sleep: bool = False):
+def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -209,8 +209,6 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, inertial: bool,
     body_treeid: wp.array[int],
     body_pos: wp.array2d[wp.vec3],
     body_quat: wp.array2d[wp.quat],
-    body_ipos: wp.array2d[wp.vec3],
-    body_iquat: wp.array2d[wp.quat],
     jnt_type: wp.array[int],
     jnt_qposadr: wp.array[int],
     jnt_pos: wp.array2d[wp.vec3],
@@ -227,8 +225,6 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, inertial: bool,
     # Data out:
     xpos_out: wp.array2d[wp.vec3],
     xquat_out: wp.array2d[wp.quat],
-    xipos_out: wp.array2d[wp.vec3],
-    xiquat_out: wp.array2d[wp.quat],
     xanchor_out: wp.array2d[wp.vec3],
     xaxis_out: wp.array2d[wp.vec3],
   ):
@@ -245,13 +241,10 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, inertial: bool,
 
     # lanes that pad a group, or whose tree is asleep, only take part in the exchanges
     active = bodyid >= 0
-    asleep = False
     if wp.static(enable_sleep):
       if active:
-        asleep = _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid])
-        if asleep:
-          if body_mocapid[body_rootid[bodyid]] < 0:
-            active = False
+        if body_mocapid[body_rootid[bodyid]] < 0 and _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+          active = False
 
     # pose of the lane relative to its parent lane
     pos = wp.vec3(0.0, 0.0, 0.0)
@@ -346,10 +339,6 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, inertial: bool,
         # the lane ends its body
         xpos_out[worldid, bodyid] = pos
         xquat_out[worldid, bodyid] = quat
-        if wp.static(inertial):
-          if not asleep:
-            xipos_out[worldid, bodyid] = pos + math.rot_vec_quat(body_ipos[worldid % body_ipos.shape[0], bodyid], quat)
-            xiquat_out[worldid, bodyid] = math.mul_quat(quat, body_iquat[worldid % body_iquat.shape[0], bodyid])
 
   return kernel
 
@@ -671,16 +660,14 @@ def _flex_edges(
   flexedge_velocity_out[worldid, edgeid] = vel
 
 
-def _kinematics_lanes_launch(m: Model, d: Data, inertial: bool):
-  """Computes body poses and joint anchors and axes, and optionally body inertial frames."""
+def _kinematics_lanes_launch(m: Model, d: Data):
+  """Computes body poses and joint anchors and axes with one thread per joint."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   for lanes in m.kinematics_lanes:
-    # a power of two of groups per thread block
-    nblockgroup = 1
-    while 2 * nblockgroup * lanes.group <= m.block_dim.kinematics_lanes:
-      nblockgroup *= 2
+    # a thread block holds whole groups
+    nblockgroup = max(m.block_dim.kinematics_lanes // lanes.group, 1)
     wp.launch(
-      _kinematics_lanes(lanes.group, nblockgroup, lanes.ancestorid.shape[0], inertial, enable_sleep),
+      _kinematics_lanes(lanes.group, nblockgroup, lanes.ancestorid.shape[0], enable_sleep),
       dim=(d.nworld, lanes.lane.shape[0]),
       inputs=[
         m.qpos0,
@@ -689,8 +676,6 @@ def _kinematics_lanes_launch(m: Model, d: Data, inertial: bool):
         m.body_treeid,
         m.body_pos,
         m.body_quat,
-        m.body_ipos,
-        m.body_iquat,
         m.jnt_type,
         m.jnt_qposadr,
         m.jnt_pos,
@@ -703,7 +688,7 @@ def _kinematics_lanes_launch(m: Model, d: Data, inertial: bool):
         lanes.parentid,
         lanes.ancestorid,
       ],
-      outputs=[d.xpos, d.xquat, d.xipos, d.xiquat, d.xanchor, d.xaxis],
+      outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],
       block_dim=nblockgroup * lanes.group,
     )
 
@@ -712,7 +697,7 @@ def _kinematics_lanes_launch(m: Model, d: Data, inertial: bool):
 def kinematics1(m: Model, d: Data):
   """Computes body poses and joint anchors and axes."""
   if m.kinematics_lanes and d.qpos.device.is_cuda:
-    _kinematics_lanes_launch(m, d, False)
+    _kinematics_lanes_launch(m, d)
     return
 
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
@@ -753,12 +738,7 @@ def kinematics2(m: Model, d: Data):
     inputs=[m.body_treeid, m.body_ipos, m.body_iquat, d.xpos, d.xquat, d.tree_awake],
     outputs=[d.xipos, d.xiquat],
   )
-  _geom_site_local_to_global(m, d)
 
-
-def _geom_site_local_to_global(m: Model, d: Data):
-  """Computes global geom and site frames from body poses."""
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   wp.launch(
     _geom_local_to_global(enable_sleep),
     dim=(d.nworld, m.ngeom),
@@ -788,12 +768,6 @@ def _geom_site_local_to_global(m: Model, d: Data):
 @event_scope
 def kinematics(m: Model, d: Data):
   """Computes forward kinematics for bodies, inertial frames, geoms, and sites."""
-  if m.kinematics_lanes and d.qpos.device.is_cuda:
-    # the lanes that store a body's pose also store its inertial frame
-    _kinematics_lanes_launch(m, d, True)
-    _geom_site_local_to_global(m, d)
-    return
-
   kinematics1(m, d)
   kinematics2(m, d)
 

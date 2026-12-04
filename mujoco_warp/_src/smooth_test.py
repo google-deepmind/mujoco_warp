@@ -446,24 +446,20 @@ class SmoothTest(parameterized.TestCase):
       body_awake = mjm.body_treeid != mjm.ntree - 1
       jnt_awake = body_awake[mjm.jnt_bodyid]
 
-      for arr in (d.xpos, d.xquat, d.xipos, d.xiquat):
+      for arr in (d.xpos, d.xquat):
         arr[:, 1:].fill_(wp.inf)
       for arr in (d.xanchor, d.xaxis):
         arr.fill_(wp.inf)
 
-      smooth._kinematics_lanes_launch(m, d, False)
-      self.assertTrue(np.isinf(d.xipos.numpy()[:, 1:]).all())
-      self.assertTrue(np.isinf(d.xiquat.numpy()[:, 1:]).all())
-      smooth._kinematics_lanes_launch(m, d, True)
+      smooth._kinematics_lanes_launch(m, d)
 
-      xpos, xquat, xipos, xiquat = d.xpos.numpy(), d.xquat.numpy(), d.xipos.numpy(), d.xiquat.numpy()
-      xanchor, xaxis = d.xanchor.numpy(), d.xaxis.numpy()
+      xpos, xquat, xanchor, xaxis = d.xpos.numpy(), d.xquat.numpy(), d.xanchor.numpy(), d.xaxis.numpy()
       for world in range(nworld):
         ref = mujoco.MjData(mjm)
         ref.qpos[:] = qpos[world]
         ref.mocap_quat[:] = mocap_quat[world]
         mujoco.mj_kinematics(mjm, ref)
-        for arr, expected in ((xpos, ref.xpos), (xquat, ref.xquat), (xipos, ref.xipos), (xiquat, ref.xiquat)):
+        for arr, expected in ((xpos, ref.xpos), (xquat, ref.xquat)):
           np.testing.assert_allclose(arr[world][body_awake], expected[body_awake], rtol=1e-5, atol=1e-5)
           self.assertTrue(np.isinf(arr[world][~body_awake]).all())
         for arr, expected in ((xanchor, ref.xanchor), (xaxis, ref.xaxis)):
