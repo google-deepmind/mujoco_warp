@@ -39,6 +39,11 @@ CONTACT_EXCLUDE_INCLUDE = 0
 CONTACT_EXCLUDE_GAP = 1
 CONTACT_EXCLUDE_PASSIVE = 4
 
+# kinematics lanes: most lanes of a subtree that share a thread block, and the group size that
+# small subtrees are packed into
+_KINEMATICS_LANES_CHUNK = 256
+_KINEMATICS_LANES_GROUP = 32
+
 
 def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -> wp.array | None:
   """Creates a warp array and populates it with data.
@@ -1426,6 +1431,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   m.body_branches = np.array(body_branches, dtype=int)
   m.body_branch_start = np.array(body_branch_start, dtype=int)
+  m.kinematics_lanes = _kinematics_lanes(mjm)
 
   m.mocap_bodyid = np.arange(mjm.nbody)[mjm.body_mocapid >= 0]
   m.mocap_bodyid = m.mocap_bodyid[mjm.body_mocapid[mjm.body_mocapid >= 0].argsort()]
@@ -2356,6 +2362,86 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   warp_util.mark_batched(m)
   return m
+
+
+def _kinematics_lanes(mjm: mujoco.MjModel) -> tuple[types.LaneSet, ...]:
+  """Lays out the kinematic tree as lanes: one per joint, and one per body without joints.
+
+  The parent of a lane is the lane of the previous joint of its body, or the last lane of the
+  parent body. A subtree with more lanes than _KINEMATICS_LANES_CHUNK is cut into chunks, and a
+  chunk whose root has a parent body runs in a later launch than that body. Within a launch,
+  chunks are packed into groups of equal size.
+  """
+  nbody, parentid = mjm.nbody, mjm.body_parentid
+  nlane = np.maximum(mjm.body_jntnum, 1)
+  if nbody == 1 or nlane[1:].max() > _KINEMATICS_LANES_CHUNK:
+    return ()
+
+  # cut the largest child subtrees off a body until what is left fits in a chunk
+  children = [[] for _ in range(nbody)]
+  for i in range(1, nbody):
+    children[parentid[i]].append(i)
+  size, ischunk = nlane.copy(), np.zeros(nbody, dtype=bool)
+  ischunk[children[0]] = True
+  for i in reversed(range(1, nbody)):
+    for child in sorted(children[i], key=lambda c: -size[c]):
+      if size[i] + size[child] > _KINEMATICS_LANES_CHUNK:
+        ischunk[child] = True
+      else:
+        size[i] += size[child]
+
+  chunkid, launchid = np.zeros(nbody, dtype=int), np.zeros(nbody, dtype=int)
+  for i in range(1, nbody):
+    chunkid[i] = i if ischunk[i] else chunkid[parentid[i]]
+    launchid[i] = launchid[parentid[i]] + (ischunk[i] and parentid[i] > 0)
+
+  lanes = []
+  for launch in range(launchid.max() + 1):
+    roots = np.nonzero(ischunk & (launchid == launch))[0]
+    group = max(_KINEMATICS_LANES_GROUP, size[roots].max())
+    groups = [[]]
+    for root in roots:
+      if sum(size[groups[-1]]) + size[root] > group:
+        groups.append([])
+      groups[-1].append(root)
+    group = max(sum(size[g]) for g in groups)
+
+    lane = np.full((len(groups) * group, 4), -1, dtype=np.int32)
+    lane_parentid = np.full(len(groups) * group, -1, dtype=np.int32)
+    depth = np.zeros(len(groups) * group, dtype=int)
+    for g, chunks in enumerate(groups):
+      adr, last = g * group, {}
+      for i in np.nonzero(np.isin(chunkid, chunks))[0]:
+        for j in range(nlane[i]):
+          jntid = mjm.body_jntadr[i] + j if j < mjm.body_jntnum[i] else -1
+          lane[adr] = (i, jntid, (j == 0) + 2 * (j == nlane[i] - 1), -1)
+          if j:
+            lane_parentid[adr] = adr - g * group - 1
+          elif not ischunk[i]:
+            lane_parentid[adr] = last[parentid[i]]
+          elif parentid[i]:
+            lane[adr, 3] = parentid[i]
+          if lane_parentid[adr] >= 0:
+            depth[adr] = depth[g * group + lane_parentid[adr]] + 1
+          adr += 1
+        last[i] = adr - g * group - 1
+
+    # lane of the ancestor 2**i lanes up: one round of pointer jumping each
+    nround = int(np.ceil(np.log2(depth.max() + 1)))
+    lane_ancestorid = np.full((nround, len(lane)), -1, dtype=np.int32)
+    groupadr = np.arange(len(lane)) // group * group
+    for i in range(nround):
+      up = lane_ancestorid[i - 1] if i else lane_parentid
+      lane_ancestorid[i] = np.where(up >= 0, up[groupadr + up], -1) if i else up
+    lanes.append(
+      types.LaneSet(
+        lane=wp.array(lane, dtype=wp.vec4i),
+        parentid=wp.array(lane_parentid, dtype=int),
+        ancestorid=wp.array(lane_ancestorid, dtype=int, ndim=2),
+        group=int(group),
+      )
+    )
+  return tuple(lanes)
 
 
 def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = False):

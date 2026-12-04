@@ -83,6 +83,7 @@ class BlockDim:
     cholesky_solve: Cholesky solve block dimension (smooth)
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
+    kinematics_lanes: kinematics lanes block dimension (smooth)
     solve_LD_sparse_fused: solve LD sparse fused block dimension (smooth)
     spatial_geom_tendon: spatial tendon geom wrapping block dimension (smooth)
     spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
@@ -133,6 +134,7 @@ class BlockDim:
   cholesky_solve: int = 64
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
+  kinematics_lanes: int = 64
   solve_LD_sparse_fused: int = 128
   # smooth -- spatial tendons
   spatial_geom_tendon: int = 32
@@ -990,6 +992,10 @@ class vec6i(wp.types.vector(length=6, dtype=int)):
   pass
 
 
+class vec7f(wp.types.vector(length=7, dtype=float)):
+  pass
+
+
 class vec8f(wp.types.vector(length=8, dtype=float)):
   pass
 
@@ -1056,6 +1062,7 @@ class mat113f(wp.types.matrix(shape=(11, 3), dtype=float)):
 
 vec5 = vec5f
 vec6 = vec6f
+vec7 = vec7f
 vec8 = vec8f
 vec10 = vec10f
 vec11 = vec11f
@@ -1209,6 +1216,27 @@ class Option:
   @ls_parallel_min_step.setter
   def ls_parallel_min_step(self, value: float):
     raise AttributeError("ls_parallel_min_step was removed in MuJoCo Warp 3.9.1.")
+
+
+@dataclasses.dataclass
+class LaneSet:
+  """Lanes of one kinematics launch.
+
+  A lane is one thread. It computes one joint of a body, or a body without joints, and reads the
+  poses of its ancestors from the other lanes of its group.
+
+  Attributes:
+    lane: (body id, joint id or -1, 1 if the lane starts its body | 2 if it ends it,
+      id of a parent body whose pose an earlier launch stored or -1); body id -1 pads a group
+    parentid: lane of the parent within the group, -1 if none
+    ancestorid: lane of the ancestor 2**i lanes up within the group, -1 if none (nround, nlane)
+    group: number of lanes per group
+  """
+
+  lane: wp.array[wp.vec4i]
+  parentid: wp.array[int]
+  ancestorid: wp.array2d[int]
+  group: int
 
 
 @dataclasses.dataclass
@@ -1750,6 +1778,7 @@ class Model:
     body_subtree_treeid: tree id for subtree sleep checks (-1 if mixed/static) (nbody,)
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
+    kinematics_lanes: lanes of each kinematics launch; empty selects the branch traversal
     mocap_bodyid: id of body for mocap                       (nmocap,)
     body_fluid_ellipsoid: does body use ellipsoid fluid      (nbody,)
     body_is_free: is body root of a free rigid subtree       (nbody,)
@@ -2382,6 +2411,7 @@ class Model:
   body_subtree_treeid: array("nbody", int)
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
+  kinematics_lanes: tuple[LaneSet, ...]
   mocap_bodyid: array("nmocap", int)
   body_fluid_ellipsoid: array("nbody", bool)
   body_is_free: array("nbody", bool)

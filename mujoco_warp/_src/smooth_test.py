@@ -380,6 +380,94 @@ class SmoothTest(parameterized.TestCase):
       self.assertFalse(np.allclose(xquat[0], xquat[1]))
       self.assertFalse(np.allclose(site_xpos[0], site_xpos[1]))
 
+  @parameterized.parameters(1, 2)
+  def test_kinematics_lanes(self, nworld):
+    """Tests kinematics with lanes on the CPU, where lanes only cooperate with blocks enabled."""
+    with wp.ScopedDevice("cpu"), mock.patch.object(wp.config, "enable_cpu_blocks", True):
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option>
+            <flag sleep="enable"/>
+          </option>
+          <worldbody>
+            <body mocap="true" pos=".1 .2 .3">
+              <body pos=".1 0 0">
+                <joint axis="0 1 0"/>
+                <geom size=".05"/>
+              </body>
+            </body>
+            <body pos="0 0 1">
+              <freejoint/>
+              <geom size=".1"/>
+              <body pos=".2 0 0" euler="10 20 30">
+                <joint type="slide" axis="1 0 0"/>
+                <joint pos=".01 .02 .03" axis="0 1 0"/>
+                <joint axis="0 0 1"/>
+                <geom size=".05" pos=".1 0 0"/>
+                <body pos="0 .2 0">
+                  <joint type="ball" pos=".03 0 0"/>
+                  <geom size=".05"/>
+                </body>
+                <body pos="0 -.2 0">
+                  <geom size=".05"/>
+                  <replicate count="260" offset="0 0 .01">
+                    <body pos=".1 0 0">
+                      <joint axis="1 0 0"/>
+                      <geom size=".01"/>
+                    </body>
+                  </replicate>
+                </body>
+              </body>
+            </body>
+            <body pos="1 0 1">
+              <freejoint/>
+              <geom size=".1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+      # the replicated bodies overflow a chunk of lanes, which in turn overflows its parent's chunk
+      self.assertLen(m.kinematics_lanes, 3)
+
+      rng = np.random.default_rng(0)
+      qpos = (mjm.qpos0 + 0.3 * rng.standard_normal((nworld, mjm.nq))).astype(np.float32)
+      d.qpos.assign(qpos)
+
+      # the last tree is asleep and keeps its frames
+      tree_awake = np.ones((nworld, mjm.ntree), dtype=np.int32)
+      tree_awake[:, -1] = 0
+      d.tree_awake.assign(tree_awake)
+      body_awake = mjm.body_treeid != mjm.ntree - 1
+      jnt_awake = body_awake[mjm.jnt_bodyid]
+
+      for arr in (d.xpos, d.xquat, d.xipos, d.xiquat):
+        arr[:, 1:].fill_(wp.inf)
+      for arr in (d.xanchor, d.xaxis):
+        arr.fill_(wp.inf)
+
+      smooth._kinematics_lanes_launch(m, d, False)
+      self.assertTrue(np.isinf(d.xipos.numpy()[:, 1:]).all())
+      self.assertTrue(np.isinf(d.xiquat.numpy()[:, 1:]).all())
+      smooth._kinematics_lanes_launch(m, d, True)
+
+      xpos, xquat, xipos, xiquat = d.xpos.numpy(), d.xquat.numpy(), d.xipos.numpy(), d.xiquat.numpy()
+      xanchor, xaxis = d.xanchor.numpy(), d.xaxis.numpy()
+      for world in range(nworld):
+        ref = mujoco.MjData(mjm)
+        ref.qpos[:] = qpos[world]
+        mujoco.mj_kinematics(mjm, ref)
+        for arr, expected in ((xpos, ref.xpos), (xquat, ref.xquat), (xipos, ref.xipos), (xiquat, ref.xiquat)):
+          np.testing.assert_allclose(arr[world][body_awake], expected[body_awake], rtol=1e-5, atol=1e-5)
+          self.assertTrue(np.isinf(arr[world][~body_awake]).all())
+        for arr, expected in ((xanchor, ref.xanchor), (xaxis, ref.xaxis)):
+          np.testing.assert_allclose(arr[world][jnt_awake], expected[jnt_awake], rtol=1e-5, atol=1e-5)
+          self.assertTrue(np.isinf(arr[world][~jnt_awake]).all())
+      if nworld == 2:
+        self.assertFalse(np.allclose(xquat[0][body_awake], xquat[1][body_awake]))
+
   @parameterized.named_parameters(_tree_cases())
   def test_com_pos(self, model):
     """Tests com_pos."""
