@@ -26,7 +26,7 @@ The pot and lid are sourced from [PartNet](https://partnet.cs.stanford.edu/).
 
 ### aloha_sdf
 
-An SDF cow on the table.  This benchmark exercises [SDF](https://en.wikipedia.org/wiki/Signed_distance_function) queries in a simple, single-object manipulation scenario.
+Picking up an SDF cow and passing it between grippers.  This benchmark exercises [SDF](https://en.wikipedia.org/wiki/Signed_distance_function) queries (including Mesh–SDF gripper contacts) in a bimanual manipulation scenario.
 
 | Property | Value |
 |----------|-------|
