@@ -58,6 +58,7 @@ class Geom:
   vert: wp.array[wp.vec3]
   graphadr: int
   graph: wp.array[int]
+  graphvert: wp.array[wp.vec3]
   mesh_polynum: int
   mesh_polyadr: int
   mesh_polynormal: wp.array[wp.vec3]
@@ -80,6 +81,7 @@ def make_gjk_geom(
   mesh_graphadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -105,6 +107,7 @@ def make_gjk_geom(
     geom.graphadr = wp.where(dataid >= 0, mesh_graphadr[dataid], -1)
     geom.vert = mesh_vert
     geom.graph = mesh_graph
+    geom.graphvert = mesh_graphvert
 
   return geom
 
@@ -160,6 +163,7 @@ def geom_collision_pair_from_types(
   mesh_polymapadr: wp.array[int],
   mesh_polymapnum: wp.array[int],
   mesh_polymap: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -180,6 +184,7 @@ def geom_collision_pair_from_types(
     mesh_graphadr,
     mesh_vert,
     mesh_graph,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geom_type1,
@@ -194,6 +199,7 @@ def geom_collision_pair_from_types(
     mesh_graphadr,
     mesh_vert,
     mesh_graph,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geom_type2,
@@ -258,6 +264,7 @@ def geom_collision_pair(
   mesh_polymapadr: wp.array[int],
   mesh_polymapnum: wp.array[int],
   mesh_polymap: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -282,6 +289,7 @@ def geom_collision_pair(
     mesh_polymapadr,
     mesh_polymapnum,
     mesh_polymap,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geom_type[geoms[0]],

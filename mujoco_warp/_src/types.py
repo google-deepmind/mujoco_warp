@@ -1767,6 +1767,7 @@ class Model:
     geom_pair_type_count: count of max number of each
                           potential collision
     geom_plugin_index: geom index in plugin array            (ngeom,)
+    mesh_graphvert: mesh_vert in convex graph order          (nmeshvert, 3)
     eq_connect_adr: eq_* addresses of type `CONNECT`
     eq_wld_adr: eq_* addresses of type `WELD`
     eq_jnt_adr: eq_* addresses of type `JOINT`
@@ -2390,6 +2391,7 @@ class Model:
   nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   geom_pair_type_count: tuple[int, ...]
   geom_plugin_index: array("ngeom", int)
+  mesh_graphvert: array("nmeshvert", wp.vec3)
   eq_connect_adr: array("neq_connect", int)
   eq_wld_adr: array("neq_wld", int)
   eq_jnt_adr: array("neq_jnt", int)
