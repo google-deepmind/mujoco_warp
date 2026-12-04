@@ -1637,6 +1637,34 @@ class SensorTest(parameterized.TestCase):
     mjw.forward(m, d)
     np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
 
+  def test_tactile_sensor_hfield_skipped(self):
+    """Test tactile sensor gracefully skips colliding heightfields."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="sensor_mesh" builtin="sphere" params="0"/>
+          <hfield name="terrain" nrow="4" ncol="4" size=".5 .5 .02 .05"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="terrain"/>
+          <body pos="0 0 .005">
+            <freejoint/>
+            <geom name="pad" type="box" size=".03 .03 .01"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <tactile geom="pad" mesh="sensor_mesh"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+
+    self.assertGreater(mjd.ncon, 0)
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
+
   @parameterized.parameters(1, 2)
   def test_tactile_sensor_dynamic_parity(self, nworld):
     """Test tactile sensor 3-axis output against MuJoCo C with non-zero velocities."""
