@@ -1413,9 +1413,14 @@ def advance(
   act_dot: Optional[wp.array] = None,
   check_badqacc: bool = True,
   qvel_end: Optional[wp.array] = None,
+  sensordata_delay: Optional[wp.array] = None,
 ):
   """Advance state and time given activation derivatives and acceleration."""
   # TODO(team): can we assume static timesteps?
+
+  # advance history buffers at pre-step state before integration
+  history.insert_ctrl_history(m, d)
+  sensor.advance_sensor_history(m, d, sensordata_delay=sensordata_delay)
 
   # advance activations
   if m.na:
@@ -1698,9 +1703,6 @@ def advance(
       ],
       outputs=[d.plastic],
     )
-
-  # advance history buffers before time advance
-  history.insert_ctrl_history(m, d)
 
   wp.launch(_next_time, dim=d.nworld, inputs=[m.opt.timestep, d.time], outputs=[d.time])
 
@@ -2081,6 +2083,9 @@ def rungekutta4(m: Model, d: Data):
     subtree_com_t0 = None
     xquat_t0 = None
 
+  # pre-evaluate due delayed sensors at stage 0 before sub-stages overwrite d
+  sensordata_delay = sensor.eval_delayed_sensors(m, d)
+
   # stage velocities with the RKMK correction (rates of the rotation vectors of ball and
   # free joints); the first stage has a zero rotation vector, so it needs no correction
   qvel_stage = wp.clone(d.qvel)
@@ -2129,7 +2134,7 @@ def rungekutta4(m: Model, d: Data):
     if xquat_t0 is not None:
       wp.copy(d.xquat, xquat_t0)
 
-  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
+  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False, sensordata_delay=sensordata_delay)
 
   # effective acceleration of the step (RK weighted combination)
   wp.copy(d.qacc, qacc_rk)
@@ -3919,33 +3924,26 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
     smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
 
 
-def _energy_pos(m: Model, d: Data, skip_sensor: bool = False):
-  if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_potential == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
-      sensor.energy_pos(m, d)
-  else:
-    d.energy.zero_()
-
-
-def _energy_vel(m: Model, d: Data, skip_sensor: bool = False):
-  if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_kinetic == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
-      sensor.energy_vel(m, d)
-
-
 def _forward(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
+  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
+  e_kinetic_in_pos = energy and not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_e_kinetic
 
   fwd_position(m, d, factorize=False)
+  if energy:
+    sensor.energy_pos(m, d)
+    if e_kinetic_in_pos:
+      sensor.energy_vel(m, d)
+  else:
+    d.energy.zero_()
   if not skip_sensor:
-    d.sensordata.zero_()
-    sensor.sensor_pos(m, d)
-  _energy_pos(m, d, skip_sensor)
+    sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos)
 
   fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   if not skip_sensor:
     sensor.sensor_vel(m, d)
-  _energy_vel(m, d, skip_sensor)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
 
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     if m.callback.control:
@@ -3960,12 +3958,10 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
-  if m.opt.run_rne_postconstraint or (
-    not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
-  ):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
   if not skip_sensor:
-    sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+    sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
 
 @event_scope
@@ -4004,16 +4000,22 @@ def step(m: Model, d: Data):
 def step1(m: Model, d: Data):
   """Advance simulation in two phases: before input is set by user."""
   check_discrete(m)
-  fwd_position(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
-  d.sensordata.zero_()
-  sensor.sensor_pos(m, d)
+  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
+  e_kinetic_in_pos = energy and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_e_kinetic
 
-  _energy_pos(m, d)
+  fwd_position(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
+  if energy:
+    sensor.energy_pos(m, d)
+    if e_kinetic_in_pos:
+      sensor.energy_vel(m, d)
+  else:
+    d.energy.zero_()
+  sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos)
 
   fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)
-
-  _energy_vel(m, d)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
 
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     if m.callback.control:
@@ -4032,9 +4034,9 @@ def step2(m: Model, d: Data):
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
-  if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
-  sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+  sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
   # integrate with Euler, implicitfast, or discrete
   if m.opt.integrator in (IntegratorType.IMPLICITFAST, IntegratorType.IMPLICIT):
