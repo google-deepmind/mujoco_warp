@@ -3007,7 +3007,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   if m.opt.run_collision_detection:
     if sleep_enabled:
       ctx = collision_driver.prepare_collision_context(m, d)
-      collision_driver.collision(m, d, ctx=ctx, sort_contacts=False)
+      collision_driver.collision(m, d, ctx=ctx, sort_contacts=False, update_awake_treepairs=False)
 
       ctx.woke.zero_()
       sleep.wake_collision(m, d, woke=ctx.woke)
@@ -3036,19 +3036,6 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     else:
       collision_driver.collision(m, d)
 
-  # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
-  if needs_eq_com_vel(m):
-    smooth.com_vel(m, d)
-  constraint.make_constraint(m, d)
-
-  # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
-  wp.launch(
-    _check_overflow_builder(int(m.opt.warn_overflow)),
-    dim=d.nworld,
-    inputs=[d.nefc, d.nworld, d.naconmax, d.njmax, d.nacon, d.ncollision],
-    outputs=[d.overflow],
-  )
-
   if sleep_enabled:
     if m.neq > 0:
       woke_eq = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
@@ -3058,13 +3045,26 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
       else:
         sleep.update_sleep(m, d)
 
+  # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
+  if needs_eq_com_vel(m):
+    smooth.com_vel(m, d)
+  constraint.make_constraint(m, d, update_active_dofs=False)
+
+  # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
+  wp.launch(
+    _check_overflow_builder(int(m.opt.warn_overflow)),
+    dim=d.nworld,
+    inputs=[d.nefc, d.nworld, d.naconmax, d.njmax, d.nacon, d.ncollision],
+    outputs=[d.overflow],
+  )
+
   smooth.crb(m, d)
   smooth.tendon_armature(m, d)
   if factorize:
     smooth.factor_m(m, d)
 
   if sleep_enabled and not (m.opt.disableflags & DisableBit.ISLAND):
-    island.island(m, d)
+    island.island(m, d, skip_no_sleep=True)
   smooth.transmission(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_build(m, d)
@@ -3954,7 +3954,7 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   fwd_acceleration(m, d, factorize=True)
 
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d)
+    solver.solve(m, d, update_active_dofs=False)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
@@ -4026,7 +4026,7 @@ def step2(m: Model, d: Data):
   fwd_actuation(m, d)
   fwd_acceleration(m, d)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d)
+    solver.solve(m, d, update_active_dofs=False)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:

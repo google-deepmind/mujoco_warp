@@ -15,6 +15,7 @@
 
 """Tests for io functions."""
 
+import copy
 import dataclasses
 import tempfile
 import warnings
@@ -3645,6 +3646,79 @@ class IOTest(parameterized.TestCase):
     # Only static colliding geoms count: box (8, 12) + capsule (2, 1) + tet mesh (4, 12)
     self.assertEqual(m.ipc_max_ngv, 8 + 2 + 4)
     self.assertEqual(m.ipc_max_nge, 12 + 1 + 12)
+
+  @parameterized.parameters(1, 2)
+  def test_dense_jacobian_nv_above_60_sleep(self, nworld):
+    """Verify dense Jacobian is allowed for nv > 60 when sleeping compacts active DOFs <= 60."""
+    mjm, mjd, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="dense">
+          <flag sleep="enable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="50 50 0.1"/>
+          <replicate count="11" offset="2 0 0">
+            <body pos="0 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nvmax=6,
+    )
+    self.assertGreater(mjm.nv, 60)
+
+    # Without sleeping enabled, nv > 60 with dense Jacobian raises ValueError.
+    mjm_ref = copy.deepcopy(mjm)
+    mjd_ref = mujoco.MjData(mjm_ref)
+    mjm.opt.enableflags &= ~int(mujoco.mjtEnableBit.mjENBL_SLEEP)
+    with self.assertRaises(ValueError):
+      mjwarp.put_model(mjm)
+
+    # With sleeping enabled, nvmax defaults to nv (> 60) and rejects dense compact > 60.
+    mjm.opt.enableflags |= int(mujoco.mjtEnableBit.mjENBL_SLEEP)
+    m = mjwarp.put_model(mjm)
+    with self.assertRaises(ValueError):
+      mjwarp.make_data(mjm, nworld=nworld)
+    with self.assertRaises(ValueError):
+      mjwarp.make_data(mjm, nworld=nworld, nvmax=66)
+    with self.assertRaises(ValueError):
+      mjwarp.make_data(mjm, nworld=nworld, nvmax=6, dense_compact=False)
+    with self.assertRaises(ValueError):
+      mjwarp.put_data(mjm, mjd, nworld=nworld, nvmax=6, dense_compact=False)
+
+    # Explicit nvmax <= 60 enables dense compact solving when only tree 0 is awake.
+    mjd_asleep = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd_asleep)
+    mjd_asleep.tree_asleep[1:] = np.arange(1, mjm.ntree, dtype=np.int32)
+    d = mjwarp.put_data(mjm, mjd_asleep, nworld=nworld, nvmax=6)
+    self.assertEqual(d.nvmax, 6)
+    self.assertFalse(m.is_sparse)
+    self.assertGreater(d.cJ.size, 0)
+
+    if nworld == 2:
+      qpos = d.qpos.numpy().copy()
+      qpos[1, 2] = 0.06
+      d.qpos.assign(qpos)
+
+    d.qacc.fill_(wp.inf)
+    mjwarp.forward(m, d)
+
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm_ref)
+      mjd_ref.qpos[:] = d.qpos.numpy()[w]
+      mjd_ref.qvel[:] = 0.0
+      mujoco.mj_forward(mjm_ref, mjd_ref)
+      np.testing.assert_allclose(qacc[w, :6], mjd_ref.qacc[:6], rtol=1e-4, atol=1e-3)
+      np.testing.assert_array_equal(qacc[w, 6:], 0.0)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
 
 if __name__ == "__main__":
