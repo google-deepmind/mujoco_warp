@@ -36,6 +36,7 @@ from mujoco_warp._src.collision_primitive import plane_convex
 from mujoco_warp._src.collision_sdf import MeshData
 from mujoco_warp._src.collision_sdf import OptimizationParams
 from mujoco_warp._src.collision_sdf import VolumeData
+from mujoco_warp._src.collision_sdf import box_project
 from mujoco_warp._src.collision_sdf import ellipsoid
 from mujoco_warp._src.collision_sdf import grad_box
 from mujoco_warp._src.collision_sdf import grad_ellipsoid
@@ -84,6 +85,22 @@ def primitive_sdf_singularities_test(
   ellipsoid_grad_out[0] = grad_ellipsoid(wp.vec3(0.0), size)
   for i in range(box_pts.shape[0]):
     box_grads_out[i] = grad_box(box_pts[i], size)
+
+
+@wp.kernel
+def box_project_test(
+  # In:
+  center: wp.vec3,
+  half_size: wp.vec3,
+  pts: wp.array[wp.vec3],
+  # Out:
+  dists_out: wp.array[float],
+  projected_out: wp.array[wp.vec3],
+):
+  tid = wp.tid()
+  dist, projected = box_project(center, half_size, pts[tid])
+  dists_out[tid] = dist
+  projected_out[tid] = projected
 
 
 def _assert_eq(a, b, name):
@@ -2768,6 +2785,37 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(ellipsoid_dist_out.numpy()[0], -1.0, rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(ellipsoid_grad_out.numpy()[0], [0.0, 0.0, 0.0], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(box_grads_out.numpy(), expected_box_grads, rtol=1e-6, atol=1e-6)
+
+  def test_sdf_box_project_far_point(self):
+    """box_project clamps far points inside the box despite float32 cancellation."""
+    center = np.array([0.1, -0.2, 0.3], dtype=np.float32)
+    half_size = np.array([0.05, 0.05, 0.05], dtype=np.float32)
+    pts = np.array(
+      [
+        [400.0, -400.0, 400.0],
+        [-10000.0, 10000.0, -10000.0],
+        [10000.0, -10000.0, 10000.0],
+        [0.11, -10000.0, 0.29],
+        [0.11, -0.19, 0.31],
+      ],
+      dtype=np.float32,
+    )
+    pts_wp = wp.array(pts, dtype=wp.vec3)
+    dists_out = wp.full(len(pts), wp.inf, dtype=float)
+    projected_out = wp.full(len(pts), wp.vec3(wp.inf), dtype=wp.vec3)
+    wp.launch(
+      box_project_test,
+      dim=len(pts),
+      inputs=[wp.vec3(*center), wp.vec3(*half_size), pts_wp],
+      outputs=[dists_out, projected_out],
+    )
+    lo = center - half_size
+    hi = center + half_size
+    projected = projected_out.numpy()
+    self.assertTrue(np.all(projected >= lo))
+    self.assertTrue(np.all(projected <= hi))
+    np.testing.assert_array_equal(projected[-1], pts[-1])
+    self.assertEqual(dists_out.numpy()[-1], 0.0)
 
   @parameterized.parameters(1, 2)
   def test_sdf_disjoint_bounds_with_candidate_gap(self, nworld):
