@@ -1914,7 +1914,7 @@ def _linesearch_iterative_kernel_func(
 
 
 @cache_kernel
-def _linesearch_iterative_kernel(
+def linesearch_iterative_kernel(
   ls_iterations: int,
   cone_type: types.ConeType,
   fuse_jv: bool,
@@ -2060,7 +2060,7 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
   # zeroing the sleeping dofs of the discrete search breaks H @ search = -grad
   newton = m.opt.solver == types.SolverType.NEWTON and not (is_discrete and (m.opt.enableflags & types.EnableBit.SLEEP))
   wp.launch_tiled(
-    _linesearch_iterative_kernel(
+    linesearch_iterative_kernel(
       m.opt.ls_iterations,
       m.opt.cone,
       fuse_jv,
@@ -2473,7 +2473,7 @@ def _solve_init_search_cg_tiled(
 
 
 @cache_kernel
-def _constraint_row(cone_rows: bool = False, is_discrete: bool = False):
+def constraint_row(cone_rows: bool = False, is_discrete: bool = False):
   """A constraint row's force and state at Jaref, the state returned.
 
   cone_rows: a cone-state row's virtual row for the dense Hessian (_cone_virtual_row). The caller
@@ -2603,7 +2603,7 @@ def _solve_init_done_newton(
 @functools.lru_cache(maxsize=None)
 def _update_constraint_efc_func(track_changes: bool, cone_rows: bool = False, is_discrete: bool = False):
   TRACK_CHANGES = track_changes
-  ROW = _constraint_row(cone_rows, is_discrete)
+  ROW = constraint_row(cone_rows, is_discrete)
 
   @wp.func
   def update_constraint_efc_fn(
@@ -3403,7 +3403,7 @@ def _update_gradient_h_incremental_sparse_func():
     """Incrementally update upper triangle of H for changed constraints (sparse J).
 
     One warp per changed constraint row: the lanes split the row's upper-triangular
-    entries (same sqrt triangular-number decode as _JTDACJ_sparse), replacing the
+    entries (same sqrt triangular-number decode as JTDACJ_sparse), replacing the
     serial nnz^2 loop that dominated this kernel.
     """
     n_changes = quad_changed_count_in[worldid]
@@ -3420,7 +3420,7 @@ def _update_gradient_h_incremental_sparse_func():
       rowadr = efc_J_rowadr_in[worldid, efcid]
       n_entries = rownnz * (rownnz + 1) // 2
 
-      for entry in range(lane, n_entries, wp.static(_JTDAJ_THREADS_PER_GROUP)):
+      for entry in range(lane, n_entries, wp.static(JTDAJ_THREADS_PER_GROUP)):
         ii = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
         jj = entry - ii * (ii + 1) // 2
         Ji = efc_J_in[worldid, 0, rowadr + ii]
@@ -5553,7 +5553,7 @@ def eff_solve_newton(
 # Constraint groups contain consecutive rows with identical sparse support. Each thread group
 # accumulates their upper-triangular Hessian block, including elliptic cone curvature.
 # ---------------------------------------------------------------------------
-_JTDAJ_THREADS_PER_GROUP = 32
+JTDAJ_THREADS_PER_GROUP = 32
 _JTDAJ_OVERSUBSCRIBE_WAVES = 6
 
 
@@ -5578,7 +5578,7 @@ def _island_pool_add(
 
 
 @cache_kernel
-def _JTDACJ_sparse(
+def JTDACJ_sparse(
   cone_type: types.ConeType,
   max_condim: int,
   block_dim: int = types.BlockDim.update_gradient_JTDAJ_sparse,
@@ -5776,7 +5776,7 @@ def _JTDACJ_sparse(
     if wp.static(ELLIPTIC):
       lanes = wp.block_dim()
     else:
-      lanes = wp.static(_JTDAJ_THREADS_PER_GROUP)
+      lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
     if ctx_done_in[worldid]:
       return
     count = efc_jtdaj_nblock_in[worldid]
@@ -5862,10 +5862,10 @@ def _JTDACJ_sparse(
   return kernel
 
 
-def _jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min_groups: int = 1) -> int:
+def jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min_groups: int = 1) -> int:
   # Per-world work is sized for capacity and often idle, so cap groups at a few resident waves.
   block_size, min_grid_size = wp.get_suggested_block_size(kernel)
-  device_warps = max(1, block_size * min_grid_size // _JTDAJ_THREADS_PER_GROUP)
+  device_warps = max(1, block_size * min_grid_size // JTDAJ_THREADS_PER_GROUP)
   return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
 
 
@@ -5936,16 +5936,16 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bo
       if m.opt.cone == types.ConeType.ELLIPTIC and m.nmaxcondim > 3:
         max_condim = int(m.nmaxcondim)
       elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-      threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
+      threads_per_group = 1 if elliptic and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
       block_dim = threads_per_group if elliptic else m.block_dim.update_gradient_JTDAJ_sparse
-      jtdaj_kernel = _JTDACJ_sparse(m.opt.cone, max_condim, block_dim, 0, 0, is_discrete)
-      groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
+      jtdaj_kernel = JTDACJ_sparse(m.opt.cone, max_condim, block_dim, 0, 0, is_discrete)
+      groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
       if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
         # a group adds the upper triangle over its row support, not over all dofs
         support = m.max_efc_J_rownnz
         entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
         max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
-        jtdaj_kernel = _JTDACJ_sparse(m.opt.cone, max_condim, block_dim, 0, max_records, is_discrete, True)
+        jtdaj_kernel = JTDACJ_sparse(m.opt.cone, max_condim, block_dim, 0, max_records, is_discrete, True)
       jtdaj_inputs = [
         m.opt.impratio_invsqrt,
         d.contact.friction,
@@ -6026,15 +6026,15 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
   if m.is_sparse:
     inc_kernel = _update_gradient_h_incremental_sparse()
-    slots = _jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
+    slots = jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
     if det_atomics:
       support = m.max_efc_J_rownnz
-      entries_per_lane = ceil((support * (support + 1) // 2) / _JTDAJ_THREADS_PER_GROUP)
+      entries_per_lane = ceil((support * (support + 1) // 2) / JTDAJ_THREADS_PER_GROUP)
       max_records = ceil(ctx.quad_changed_ids.shape[1] / slots) * entries_per_lane
       inc_kernel = _update_gradient_h_incremental_sparse(max_records, True)
     wp.launch(
       inc_kernel,
-      dim=(d.nworld, slots, _JTDAJ_THREADS_PER_GROUP),
+      dim=(d.nworld, slots, JTDAJ_THREADS_PER_GROUP),
       inputs=[
         d.efc.J_rownnz,
         d.efc.J_rowadr,
@@ -6051,8 +6051,8 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
   else:
     # two groups per world keep busy iterations at large nworld as fast as one thread per element
     ntri = m.nv * (m.nv + 1) // 2
-    groups = _jtdaj_groups_per_world(d.nworld, ceil(ntri / _JTDAJ_THREADS_PER_GROUP), _update_gradient_h_incremental, 2)
-    threads_per_world = min(groups * _JTDAJ_THREADS_PER_GROUP, ntri)
+    groups = jtdaj_groups_per_world(d.nworld, ceil(ntri / JTDAJ_THREADS_PER_GROUP), _update_gradient_h_incremental, 2)
+    threads_per_world = min(groups * JTDAJ_THREADS_PER_GROUP, ntri)
     wp.launch(
       _update_gradient_h_incremental,
       dim=(d.nworld, threads_per_world),
@@ -6349,7 +6349,7 @@ def _solve_done(warn_overflow: int, record_iter_overflow: bool = True):
 
 # The linesearch runs in ray units anchored at the last gradient rebuild, and
 # its bracketing arithmetic cannot resolve steps below ~eps times the gross
-# derivative-term magnitude over the curvature (see _linesearch_iterative_kernel).
+# derivative-term magnitude over the curvature (see linesearch_iterative_kernel).
 # A world whose tolerance sits below that floor could never terminate on the
 # stale ray; rebuilding re-anchors the arithmetic at the current (much smaller)
 # gradient scale. The 8 is an allowance for the reduction depth of the sums.
@@ -6805,9 +6805,9 @@ def _solve_megakernel(
         )
         _syncthreads()
         # a group of lanes per changed row, as in the separate launch; a block has one group or more
-        groups = wp.max(wp.block_dim() // wp.static(_JTDAJ_THREADS_PER_GROUP), 1)
-        lane_stride = wp.min(wp.block_dim(), wp.static(_JTDAJ_THREADS_PER_GROUP))
-        for lane in range(tid % wp.static(_JTDAJ_THREADS_PER_GROUP), wp.static(_JTDAJ_THREADS_PER_GROUP), lane_stride):
+        groups = wp.max(wp.block_dim() // wp.static(JTDAJ_THREADS_PER_GROUP), 1)
+        lane_stride = wp.min(wp.block_dim(), wp.static(JTDAJ_THREADS_PER_GROUP))
+        for lane in range(tid % wp.static(JTDAJ_THREADS_PER_GROUP), wp.static(JTDAJ_THREADS_PER_GROUP), lane_stride):
           h_incremental_sparse(
             efc_J_rownnz_in,
             efc_J_rowadr_in,
@@ -6816,7 +6816,7 @@ def _solve_megakernel(
             efc_D_in,
             efc_state_out,
             worldid,
-            tid // wp.static(_JTDAJ_THREADS_PER_GROUP),
+            tid // wp.static(JTDAJ_THREADS_PER_GROUP),
             lane,
             quad_changed_ids_out,
             quad_changed_count_out,

@@ -1893,11 +1893,11 @@ class SolverTest(parameterized.TestCase):
       inputs=[m.nv, m.M_elemid, d.nf, d.M, d.efc.D, d.efc.state, d.dof_frictionadr, ctx.done],
       outputs=[ctx.h],
     )
-    jtdaj_kernel = solver._JTDACJ_sparse(ConeType.PYRAMIDAL, 3, m.block_dim.update_gradient_JTDAJ_sparse)
-    groups_per_world = solver._jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
+    jtdaj_kernel = solver.JTDACJ_sparse(ConeType.PYRAMIDAL, 3, m.block_dim.update_gradient_JTDAJ_sparse)
+    groups_per_world = solver.jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
     wp.launch(
       jtdaj_kernel,
-      dim=(d.nworld, groups_per_world, solver._JTDAJ_THREADS_PER_GROUP),
+      dim=(d.nworld, groups_per_world, solver.JTDAJ_THREADS_PER_GROUP),
       inputs=[
         m.opt.impratio_invsqrt,
         d.contact.friction,
@@ -1944,8 +1944,8 @@ class SolverTest(parameterized.TestCase):
     """The occupancy query and JTDAJ launch must share one compiled module."""
     device = wp.get_device()
 
-    kernel = solver._JTDACJ_sparse(cone, max_condim, block_dim)
-    solver._jtdaj_groups_per_world(1, 100, kernel)
+    kernel = solver.JTDACJ_sparse(cone, max_condim, block_dim)
+    solver.jtdaj_groups_per_world(1, 100, kernel)
     self.assertIn((device.context, block_dim), kernel.module.execs)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
@@ -1953,7 +1953,7 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(len(kernel.module.execs), 1)
 
     inc_kernel = solver._update_gradient_h_incremental_sparse()
-    solver._jtdaj_groups_per_world(1, 100, inc_kernel)
+    solver.jtdaj_groups_per_world(1, 100, inc_kernel)
     occupancy_inc_module = inc_kernel.module.load(device)
     launch_inc_module = inc_kernel.module.load(device, block_dim=inc_kernel.module.options["block_dim"])
     self.assertIs(occupancy_inc_module, launch_inc_module)
@@ -3040,7 +3040,7 @@ class SolverTest(parameterized.TestCase):
   @parameterized.parameters(1, 2)
   def test_dense_hessian_incremental_strided(self, nworld):
     """Strided dense incremental H update matches exact rank-1 updates."""
-    self.assertEqual(solver._jtdaj_groups_per_world(10**7, 12, solver._update_gradient_h_incremental, 2), 2)
+    self.assertEqual(solver.jtdaj_groups_per_world(10**7, 12, solver._update_gradient_h_incremental, 2), 2)
 
     mjm, mjd, m, d = test_data.fixture(
       xml="""

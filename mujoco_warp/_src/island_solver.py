@@ -35,18 +35,18 @@ from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_fa
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_newton_tile_func
 from mujoco_warp._src.block_cholesky import solve_search_sums
-from mujoco_warp._src.solver import _JTDAJ_THREADS_PER_GROUP
+from mujoco_warp._src.solver import JTDAJ_THREADS_PER_GROUP
 from mujoco_warp._src.solver import IslandProblems
+from mujoco_warp._src.solver import JTDACJ_sparse
 from mujoco_warp._src.solver import _active_check
-from mujoco_warp._src.solver import _constraint_row
 from mujoco_warp._src.solver import _converged
 from mujoco_warp._src.solver import _is_cone
 from mujoco_warp._src.solver import _is_equality
 from mujoco_warp._src.solver import _is_friction
-from mujoco_warp._src.solver import _JTDACJ_sparse
-from mujoco_warp._src.solver import _jtdaj_groups_per_world
-from mujoco_warp._src.solver import _linesearch_iterative_kernel
 from mujoco_warp._src.solver import _row_weight
+from mujoco_warp._src.solver import constraint_row
+from mujoco_warp._src.solver import jtdaj_groups_per_world
+from mujoco_warp._src.solver import linesearch_iterative_kernel
 from mujoco_warp._src.support import mul_m_indices
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import cache_kernel
@@ -628,7 +628,7 @@ def _rows(initial: bool, elliptic: bool):
   INITIAL = initial
   ELLIPTIC = elliptic
   # the world solver's row evaluation; elliptic: the virtual rows of the dense groups' H
-  ROW = _constraint_row(elliptic)
+  ROW = constraint_row(elliptic)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -701,7 +701,7 @@ def _rows(initial: bool, elliptic: bool):
       quad = state == types.ConstraintState.QUADRATIC.value
       w = float(0.0)
       if wp.static(ELLIPTIC):
-        # H is assembled again at every point (_JTDACJ_sparse): no incremental update and no
+        # H is assembled again at every point (JTDACJ_sparse): no incremental update and no
         # stable-state shortcut
         if wp.static(not INITIAL):
           changed_out[worldid, islandid] = True
@@ -856,7 +856,7 @@ def _h_flips(
       # a dense group is one pool tile; its rows are its block of efc.J
       row0 = _TILE * tilebase_in[worldid, g]
       adr = block[1] + (row - block[3]) * island.dense_stride(width)
-      for entry in range(lane, width * (width + 1) // 2, wp.static(_JTDAJ_THREADS_PER_GROUP)):
+      for entry in range(lane, width * (width + 1) // 2, wp.static(JTDAJ_THREADS_PER_GROUP)):
         i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
         j = entry - i * (i + 1) // 2
         h = w * iJ_in[worldid, 0, adr + i] * iJ_in[worldid, 0, adr + j]
@@ -868,7 +868,7 @@ def _h_flips(
       tilebase = tilebase_in[worldid, g]
       ntile = ntile_in[worldid, g]
       vbase = vbase_in[worldid, g]
-      for entry in range(lane, rownnz * (rownnz + 1) // 2, wp.static(_JTDAJ_THREADS_PER_GROUP)):
+      for entry in range(lane, rownnz * (rownnz + 1) // 2, wp.static(JTDAJ_THREADS_PER_GROUP)):
         i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
         j = entry - i * (i + 1) // 2
         h = w * efc_J_in[worldid, 0, rowadr + i] * efc_J_in[worldid, 0, rowadr + j]
@@ -1612,10 +1612,10 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
   def sparse_h():
     # dense rows have no constraint groups; elliptic: a block per constraint group (a CPU block is
     # one thread, as in _update_gradient)
-    threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
+    threads_per_group = 1 if elliptic and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
     block_dim = threads_per_group if elliptic else m.block_dim.update_gradient_JTDAJ_sparse
-    kernel = _JTDACJ_sparse(m.opt.cone, max(3, int(m.nmaxcondim)) if elliptic else 3, block_dim, _TILE)
-    groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
+    kernel = JTDACJ_sparse(m.opt.cone, max(3, int(m.nmaxcondim)) if elliptic else 3, block_dim, _TILE)
+    groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
     wp.launch(
       kernel,
       dim=(d.nworld, groups_per_world, threads_per_group),
@@ -1681,10 +1681,10 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
     )
 
   def flips():
-    slots = _jtdaj_groups_per_world(d.nworld, d.njmax, _h_flips)
+    slots = jtdaj_groups_per_world(d.nworld, d.njmax, _h_flips)
     wp.launch(
       _h_flips,
-      dim=(d.nworld, slots, _JTDAJ_THREADS_PER_GROUP),
+      dim=(d.nworld, slots, JTDAJ_THREADS_PER_GROUP),
       inputs=[
         d.efc.J_rownnz,
         d.efc.J_rowadr,
@@ -1888,7 +1888,7 @@ def _launch_done(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Gr
 def _linesearch(m: types.Model) -> wp.Kernel:
   # incremental as the world solver's: a noise-sized step rebuilds the group (_ALPHA_NOISE_EPS)
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-  return _linesearch_iterative_kernel(
+  return linesearch_iterative_kernel(
     m.opt.ls_iterations, m.opt.cone, False, True, not elliptic, int(m.opt.warn_overflow), False, False, True, True
   )
 
@@ -1948,7 +1948,7 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
   )
   if jv_stream is not None:
     wp.wait_stream(jv_stream)
-  # the world solver's linesearch over the groups (_linesearch_iterative_kernel, island mode)
+  # the world solver's linesearch over the groups (linesearch_iterative_kernel, island mode)
   flat = d.nworld * m.ntree
   problems = IslandProblems()
   problems.ntree = m.ntree
