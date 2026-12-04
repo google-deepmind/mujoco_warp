@@ -1343,17 +1343,6 @@ def _gjk_pair_evaluator(
     pairid: wp.vec2i,
     margin: float,
     gap: float,
-    # Out (Stage 2 SoA queue):
-    nepa_out: wp.array[int],
-    epa_collisionid_out: wp.array[int],
-    epa_meta_out: wp.array[wp.vec4i],
-    epa_dist_out: wp.array[float],
-    epa_x1_out: wp.array[wp.vec3],
-    epa_x2_out: wp.array[wp.vec3],
-    epa_simplex1_out: wp.array2d[wp.vec3],
-    epa_simplex2_out: wp.array2d[wp.vec3],
-    epa_simplex_index1_out: wp.array[wp.vec4i],
-    epa_simplex_index2_out: wp.array[wp.vec4i],
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -1372,6 +1361,17 @@ def _gjk_pair_evaluator(
     contact_adhesion_out: wp.array[float],
     nacon_out: wp.array[int],
     overflow_out: wp.array[int],
+    # Out:
+    nepa_out: wp.array[int],
+    epa_collisionid_out: wp.array[int],
+    epa_meta_out: wp.array[wp.vec4i],
+    epa_dist_out: wp.array[float],
+    epa_x1_out: wp.array[wp.vec3],
+    epa_x2_out: wp.array[wp.vec3],
+    epa_simplex1_out: wp.array2d[wp.vec3],
+    epa_simplex2_out: wp.array2d[wp.vec3],
+    epa_simplex_index1_out: wp.array[wp.vec4i],
+    epa_simplex_index2_out: wp.array[wp.vec4i],
   ):
     geom1, geom2 = geom_collision_pair_from_types(
       geom_dataid,
@@ -1595,17 +1595,6 @@ def gjk_kernel_builder(
     packed_candidate_indices_in: wp.array[int],
     bucket_offsets_in: wp.array[int],
     bucket_block_offsets_in: wp.array[int],
-    # Out (Stage 2 SoA queue):
-    nepa_out: wp.array[int],
-    epa_collisionid_out: wp.array[int],
-    epa_meta_out: wp.array[wp.vec4i],
-    epa_dist_out: wp.array[float],
-    epa_x1_out: wp.array[wp.vec3],
-    epa_x2_out: wp.array[wp.vec3],
-    epa_simplex1_out: wp.array2d[wp.vec3],
-    epa_simplex2_out: wp.array2d[wp.vec3],
-    epa_simplex_index1_out: wp.array[wp.vec4i],
-    epa_simplex_index2_out: wp.array[wp.vec4i],
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -1624,6 +1613,17 @@ def gjk_kernel_builder(
     contact_adhesion_out: wp.array[float],
     nacon_out: wp.array[int],
     overflow_out: wp.array[int],
+    # Out:
+    nepa_out: wp.array[int],
+    epa_collisionid_out: wp.array[int],
+    epa_meta_out: wp.array[wp.vec4i],
+    epa_dist_out: wp.array[float],
+    epa_x1_out: wp.array[wp.vec3],
+    epa_x2_out: wp.array[wp.vec3],
+    epa_simplex1_out: wp.array2d[wp.vec3],
+    epa_simplex2_out: wp.array2d[wp.vec3],
+    epa_simplex_index1_out: wp.array[wp.vec4i],
+    epa_simplex_index2_out: wp.array[wp.vec4i],
   ):
     tid = wp.tid()
     start = tid
@@ -1708,16 +1708,6 @@ def gjk_kernel_builder(
             pairid,
             margin,
             gap,
-            nepa_out,
-            epa_collisionid_out,
-            epa_meta_out,
-            epa_dist_out,
-            epa_x1_out,
-            epa_x2_out,
-            epa_simplex1_out,
-            epa_simplex2_out,
-            epa_simplex_index1_out,
-            epa_simplex_index2_out,
             contact_dist_out,
             contact_pos_out,
             contact_frame_out,
@@ -1735,6 +1725,16 @@ def gjk_kernel_builder(
             contact_adhesion_out,
             nacon_out,
             overflow_out,
+            nepa_out,
+            epa_collisionid_out,
+            epa_meta_out,
+            epa_dist_out,
+            epa_x1_out,
+            epa_x2_out,
+            epa_simplex1_out,
+            epa_simplex2_out,
+            epa_simplex_index1_out,
+            epa_simplex_index2_out,
           )
 
   return gjk_kernel
@@ -2450,7 +2450,7 @@ def _allocate_split_queue(d: Data, ctx: CollisionContext) -> None:
 
 
 def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
-  """Allocates EPA, multiccd, bucket, and Stage 2 queue scratch arrays on ctx for convex_narrowphase."""
+  """Allocates EPA, multiccd, bucket, and Stage 2 scratch arrays on ctx for convex_narrowphase."""
   ncollision, epa_iterations, _, npolygonmax, nmeshdegmax = _convex_scratch_dims(m, collision_table)
   if ncollision == 0:
     return
@@ -2673,7 +2673,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         ctx.bucket_offsets if use_packed else ctx.nccd,
         ctx.bucket_block_offsets if use_packed else ctx.nccd,
       ],
-      outputs=[
+      outputs=contact_outputs
+      + [
+        d.overflow,
         ctx.nepa,
         ctx.epa_collisionid,
         ctx.epa_meta,
@@ -2684,9 +2686,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         ctx.epa_simplex2,
         ctx.epa_simplex_index1,
         ctx.epa_simplex_index2,
-      ]
-      + contact_outputs
-      + [d.overflow],
+      ],
     )
     if d.naccdmax > 0:
       epa_k = epa_kernel_builder(
