@@ -75,6 +75,7 @@ def _hfield_filter(
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   hfield_size: wp.array[wp.vec4],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -128,6 +129,7 @@ def _hfield_filter(
     mesh_graphadr,
     mesh_vert,
     mesh_graph,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geomtype2,
@@ -214,6 +216,7 @@ def ccd_hfield_kernel_builder(
     pair_gap: wp.array2d[float],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -277,6 +280,7 @@ def ccd_hfield_kernel_builder(
       mesh_vert,
       mesh_graph,
       hfield_size,
+      mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
       worldid,
@@ -338,6 +342,7 @@ def ccd_hfield_kernel_builder(
       mesh_polymapadr,
       mesh_polymapnum,
       mesh_polymap,
+      mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
       geoms,
@@ -831,6 +836,7 @@ def _ccd_contact_evaluator(
     margin: float,
     gap: float,
     pairid: wp.vec2i,
+    tid: int,
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -875,6 +881,7 @@ def _ccd_contact_evaluator(
     )
 
     ccdid = int(-1)
+    row = int(-1)
     multiccd_idx = int(-1)
 
     if needs_epa:
@@ -888,6 +895,8 @@ def _ccd_contact_evaluator(
           )
         wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
         return
+      # the thread's own scratch row when there are fewer rows than candidates
+      row = wp.where(epa_vert_in.shape[0] < naccdmax_in, tid, ccdid)
       dist, ncollision, w1, w2, multiccd_idx = epa_phase(
         tolerance,
         epa_iterations,
@@ -896,12 +905,12 @@ def _ccd_contact_evaluator(
         geom2,
         geomtype1,
         geomtype2,
-        epa_vert_in[ccdid],
-        epa_vert_index_in[ccdid],
-        epa_face_in[ccdid],
-        epa_pr_in[ccdid],
-        epa_norm2_in[ccdid],
-        epa_horizon_in[ccdid],
+        epa_vert_in[row],
+        epa_vert_index_in[row],
+        epa_face_in[row],
+        epa_pr_in[row],
+        epa_norm2_in[row],
+        epa_horizon_in[row],
         wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
         worldid,
         overflow_out,
@@ -936,7 +945,8 @@ def _ccd_contact_evaluator(
             )
           wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
           return
-        multiccd_idx = _gjk_simplex_to_epa(gjk_result, epa_vert_in[ccdid], epa_vert_index_in[ccdid], epa_face_in[ccdid])
+        row = wp.where(epa_vert_in.shape[0] < naccdmax_in, tid, ccdid)
+        multiccd_idx = _gjk_simplex_to_epa(gjk_result, epa_vert_in[row], epa_vert_index_in[row], epa_face_in[row])
 
       if wp.static(geomtype1 == GeomType.MESH):
         # verify that geom1 mesh data is present for multicontact
@@ -950,20 +960,20 @@ def _ccd_contact_evaluator(
 
       if multiccd_idx > -1:
         ncollision, witness1, witness2, dists = multicontact(
-          multiccd_polygon_in[ccdid],
-          multiccd_clipped_in[ccdid],
-          multiccd_pnormal_in[ccdid],
-          multiccd_pdist_in[ccdid],
-          multiccd_idx1_in[ccdid],
-          multiccd_idx2_in[ccdid],
-          multiccd_n1_in[ccdid],
-          multiccd_n2_in[ccdid],
-          multiccd_edge_in[ccdid],
-          multiccd_endvert_in[ccdid],
-          multiccd_face1_in[ccdid],
-          multiccd_face2_in[ccdid],
-          epa_vert_index_in[ccdid],
-          epa_face_in[ccdid, multiccd_idx],
+          multiccd_polygon_in[row],
+          multiccd_clipped_in[row],
+          multiccd_pnormal_in[row],
+          multiccd_pdist_in[row],
+          multiccd_idx1_in[row],
+          multiccd_idx2_in[row],
+          multiccd_n1_in[row],
+          multiccd_n2_in[row],
+          multiccd_edge_in[row],
+          multiccd_endvert_in[row],
+          multiccd_face1_in[row],
+          multiccd_face2_in[row],
+          epa_vert_index_in[row],
+          epa_face_in[row, multiccd_idx],
           w1,
           w2,
           dists[0],
@@ -1104,6 +1114,7 @@ def ccd_kernel_builder(
     pair_gap: wp.array2d[float],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1216,6 +1227,7 @@ def ccd_kernel_builder(
             mesh_polymapadr,
             mesh_polymapnum,
             mesh_polymap,
+            mesh_graphvert,
             geom_xpos_in,
             geom_xquat_in,
             wp.static(pair_types[i][0]),
@@ -1266,6 +1278,7 @@ def ccd_kernel_builder(
             margin,
             gap,
             pairid,
+            tid,
             contact_dist_out,
             contact_pos_out,
             contact_frame_out,
@@ -1330,6 +1343,7 @@ def _gjk_pair_evaluator(
     pair_solimp: wp.array2d[vec5],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1390,6 +1404,7 @@ def _gjk_pair_evaluator(
       mesh_polymapadr,
       mesh_polymapnum,
       mesh_polymap,
+      mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
       wp.static(geomtype1),
@@ -1581,6 +1596,7 @@ def gjk_kernel_builder(
     pair_gap: wp.array2d[float],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1697,6 +1713,7 @@ def gjk_kernel_builder(
             pair_solimp,
             pair_adhesion,
             pair_friction,
+            mesh_graphvert,
             geom_xpos_in,
             geom_xquat_in,
             naconmax_in,
@@ -1786,6 +1803,7 @@ def _epa_pair_evaluator(
     pair_gap: wp.array2d[float],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1892,6 +1910,7 @@ def _epa_pair_evaluator(
       mesh_polymapadr,
       mesh_polymapnum,
       mesh_polymap,
+      mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
       wp.static(geomtype1),
@@ -2093,6 +2112,7 @@ def epa_kernel_builder(
     pair_gap: wp.array2d[float],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -2199,6 +2219,7 @@ def epa_kernel_builder(
             pair_gap,
             pair_adhesion,
             pair_friction,
+            mesh_graphvert,
             geom_xpos_in,
             geom_xquat_in,
             naconmax_in,
@@ -2417,6 +2438,17 @@ def ccd_grid_size(kernel, naconmax: int, device) -> int:
   return max(1, min(naconmax, _CCD_OVERSUBSCRIBE_WAVES * block_size * min_grid_size))
 
 
+def _ccd_scratch_rows(m: Model, d: Data) -> int:
+  """Returns the number of EPA and multiccd scratch rows."""
+  device = d.ncollision.device
+  # the height field kernel runs a thread per candidate
+  if device.is_cpu or m.nhfield:
+    return d.naccdmax
+  # a thread of the CCD kernel finishes a candidate before it takes the next, so a row per thread
+  # of the grid its launch bounds guarantee is enough
+  return min(d.naccdmax, _CCD_OVERSUBSCRIBE_WAVES * m.block_dim.convex_ccd * _CCD_MIN_BLOCKS * device.sm_count)
+
+
 def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomType]]) -> Tuple[int, int, bool, int, int]:
   def _pair_count(p1: int, p2: int) -> Tuple[int, int]:
     idx = upper_trid_index(len(GeomType), p1, p2)
@@ -2460,13 +2492,14 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   # each use their own geomgeomid slot; packed convex CCD runs all pair types together
   # so it shares slot 0 (unused PLANE-PLANE).
   ctx.nccd = wp.empty(_PAIR_TYPE_COUNT, dtype=int)
-  ctx.epa_vert = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=wp.vec3)
-  ctx.epa_vert_index = wp.empty(shape=(d.naccdmax, 10 + 2 * epa_iterations), dtype=int)
-  ctx.epa_face = wp.empty(shape=(d.naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
-  ctx.epa_pr = wp.empty(shape=(d.naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3)
-  ctx.epa_norm2 = wp.empty(shape=(d.naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
-  ctx.epa_horizon = wp.empty(shape=(d.naccdmax, MJ_MAX_EPAHORIZON), dtype=int)
-  allocate_multiccd_scratch(ctx, d.naccdmax, npolygonmax, nmeshdegmax)
+  nrow = _ccd_scratch_rows(m, d)
+  ctx.epa_vert = wp.empty(shape=(nrow, 10 + 2 * epa_iterations), dtype=wp.vec3)
+  ctx.epa_vert_index = wp.empty(shape=(nrow, 10 + 2 * epa_iterations), dtype=int)
+  ctx.epa_face = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
+  ctx.epa_pr = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3)
+  ctx.epa_norm2 = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
+  ctx.epa_horizon = wp.empty(shape=(nrow, MJ_MAX_EPAHORIZON), dtype=int)
+  allocate_multiccd_scratch(ctx, nrow, npolygonmax, nmeshdegmax)
   convex_types = _active_convex_pair_types(m, collision_table)
   use_packed, use_split = _ccd_mode(m, d, convex_types)
   if use_packed:
@@ -2578,6 +2611,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.pair_gap,
           m.pair_adhesion,
           m.pair_friction,
+          m.mesh_graphvert,
           d.geom_xpos,
           d.geom_xquat,
           d.naconmax,
@@ -2660,6 +2694,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         m.pair_gap,
         m.pair_adhesion,
         m.pair_friction,
+        m.mesh_graphvert,
         d.geom_xpos,
         d.geom_xquat,
         d.naconmax,
@@ -2696,7 +2731,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         int(m.opt.warn_overflow),
         convex_types,
       )
-      epa_grid = min(ccd_grid_size(epa_k, d.naccdmax, d.ncollision.device), d.naccdmax)
+      epa_grid = min(ccd_grid_size(epa_k, d.naccdmax, d.ncollision.device), ctx.epa_vert.shape[0])
       wp.launch(
         epa_k,
         dim=epa_grid,
@@ -2735,6 +2770,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.pair_gap,
           m.pair_adhesion,
           m.pair_friction,
+          m.mesh_graphvert,
           d.geom_xpos,
           d.geom_xquat,
           d.naconmax,
@@ -2794,6 +2830,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
     if use_packed:
       ccd_grid = ((ccd_grid + block_size - 1) // block_size) * block_size
+    if ctx.epa_vert.shape[0] < d.naccdmax:
+      # a scratch row per thread
+      ccd_grid = min(ccd_grid, ctx.epa_vert.shape[0])
     wp.launch(
       ccd_k,
       dim=ccd_grid,
@@ -2833,6 +2872,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         m.pair_gap,
         m.pair_adhesion,
         m.pair_friction,
+        m.mesh_graphvert,
         d.geom_xpos,
         d.geom_xquat,
         d.naconmax,

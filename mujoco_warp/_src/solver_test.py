@@ -359,6 +359,36 @@ def _eval_elliptic_delta(
   result_out[0] = wp.vec3(pt[0], pt[1], pt[2])
 
 
+def _megakernel_fixture(cone, jacobian, nbox):
+  """Boxes on a plane, in four worlds that need different numbers of iterations."""
+  nworld = 4
+  _, _, m, d = test_data.fixture(
+    xml=f"""
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="10 5 .1"/>
+        <replicate count="{nbox}" offset=".5 0 0">
+          <body pos="0 0 .095">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </replicate>
+      </worldbody>
+    </mujoco>
+    """,
+    qvel_noise=0.5,
+    nworld=nworld,
+    njmax=40 * nbox,
+    overrides={"opt.cone": cone, "opt.jacobian": jacobian},
+  )
+  qvel = d.qvel.numpy()
+  qvel *= np.array([1.0, 0.5, 2.0, -1.0])[:, None]
+  d.qvel.assign(qvel)
+  d.qacc_warmstart.zero_()
+  mjw.forward(m, d)
+  return m, d
+
+
 class SolverTest(parameterized.TestCase):
   @absltest.skipIf(not wp.get_device().is_cuda, "Deterministic scatter buffers require CUDA.")
   def test_deterministic_sparse_row_stride(self):
@@ -718,6 +748,84 @@ class SolverTest(parameterized.TestCase):
       _assert_eq(efc_sorted_force, mjd_sorted_force, "efc_force")
       _assert_eq(qfrc_constraint, mjd.qfrc_constraint, "qfrc_constraint")
 
+  @parameterized.parameters(
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 3),
+    (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
+    # a Hessian above one tile, in the wider blocks of few and of many worlds
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 10),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 10, None, 0),
+    # where the loop does not start: rounds per phase until at most one world is left
+    (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, 1),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 2, 1),
+  )
+  def test_megakernel(self, cone, jacobian, nbox, capacity=None, sm_count=None):
+    """The loop per world gives the same solve as the launch per phase."""
+    m, d = _megakernel_fixture(cone, jacobian, nbox)
+    if sm_count is not None and d.qacc.device.is_cuda:
+      self.enter_context(mock.patch.object(d.qacc.device, "sm_count", sm_count))
+      # more worlds than fit the device with the widest block
+      self.assertEqual(solver._megakernel_block_dim(m, d), 2 * m.block_dim.solve_megakernel)
+
+    self.assertTrue(solver._megakernel_supported(m, False))
+    one_tile_spills = m.nv <= types.H_ONE_TILE_MAX and not solver._CHOLESKY_KEEP_OPPOSITE
+    self.assertEqual(solver._megakernel_from_start(m), cone == ConeType.PYRAMIDAL and nbox > 2 and not one_tile_spills)
+    results = []
+    for megakernel in (False, True):
+      for arr in (d.qacc, d.qfrc_constraint, d.efc.force):
+        arr.fill_(wp.inf)
+      d.solver_niter.fill_(-1)
+      with contextlib.ExitStack() as stack:
+        if not megakernel:
+          stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+        elif capacity is not None:
+          stack.enter_context(mock.patch.object(solver, "_megakernel_capacity", return_value=capacity))
+        solver.solve(m, d)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
+
+    niter0, niter1 = results[0][3], results[1][3]
+    self.assertGreater(niter0.max(), 1)
+    # the loop sums the Hessian updates in another order and has no fast math in the line search
+    np.testing.assert_array_less(np.abs(niter1 - niter0), 2)
+    active = np.arange(d.njmax) < d.nefc.numpy()[:, None]
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc_force"), results[0], results[1]):
+      if name == "efc_force":
+        x0, x1 = x0[active], x1[active]
+      self.assertLess(np.abs(x1 - x0).max(), 1e-5 * np.abs(x0).max(), name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The hand-over is a graph conditional on CUDA")
+  def test_megakernel_graph_capture(self):
+    """A captured hand-over by capacity replays to the eager solve."""
+    m, d = _megakernel_fixture(ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3)
+    with mock.patch.object(solver, "_megakernel_capacity", return_value=1):
+      solver.solve(m, d)
+      qacc, niter = d.qacc.numpy(), d.solver_niter.numpy()
+      # started at the solution, the first round finishes every world and leaves the loop none
+      d.qacc_warmstart.assign(qacc)
+      solver.solve(m, d)
+      qacc_warm = d.qacc.numpy()
+      self.assertEqual(d.solver_niter.numpy().max(), 1)
+      with wp.ScopedCapture() as capture:
+        solver.solve(m, d)
+    self.assertGreater(niter.max(), 1)
+
+    def replay():
+      d.qacc.fill_(wp.inf)
+      d.solver_niter.fill_(-1)
+      wp.capture_launch(capture.graph)
+      return d.qacc.numpy(), d.solver_niter.numpy()
+
+    # twice: a replay starts its list of solving worlds anew
+    d.qacc_warmstart.zero_()
+    for _ in range(2):
+      qacc_replay, niter_replay = replay()
+      np.testing.assert_array_less(np.abs(niter_replay - niter), 2)
+      np.testing.assert_allclose(qacc_replay, qacc, rtol=1e-5, atol=1e-5 * np.abs(qacc).max())
+    d.qacc_warmstart.assign(qacc)
+    qacc_replay, niter_replay = replay()
+    self.assertEqual(niter_replay.max(), 1)
+    np.testing.assert_allclose(qacc_replay, qacc_warm, rtol=1e-5, atol=1e-5 * np.abs(qacc).max())
+
   @parameterized.product(nworld=(1, 2), compact=(False, True))
   def test_sparse_efc_threads(self, nworld, compact):
     """Strided sparse rows preserve full and compact solves with different contacts per world."""
@@ -770,6 +878,8 @@ class SolverTest(parameterized.TestCase):
         arr.fill_(-1)
       # Cross the CUDA fusion threshold with a small fixture; compact solves stay unfused.
       with (
+        # the launch per phase, whose strided launches this compares
+        mock.patch.object(solver, "_megakernel_supported", return_value=False),
         mock.patch.object(solver, "efc_threads_per_world", return_value=width),
         mock.patch.object(d.qacc.device, "sm_count", 0 if width == 32 else 1),
         mock.patch.object(
@@ -1679,33 +1789,38 @@ class SolverTest(parameterized.TestCase):
 
       mujoco.mj_forward(mjm, mjd)
 
-      d.qacc.fill_(wp.inf)
-      d.qfrc_constraint.fill_(wp.inf)
-      d.efc.force.fill_(wp.inf)
-      d.efc.state.fill_(-1)
+      # with the loop per world where it applies, and with the launch per phase
+      for megakernel in (True, False) if solver._megakernel_supported(m, False) else (True,):
+        d.qacc.fill_(wp.inf)
+        d.qfrc_constraint.fill_(wp.inf)
+        d.efc.force.fill_(wp.inf)
+        d.efc.state.fill_(-1)
 
-      if solver_ == mujoco.mjtSolver.mjSOL_CG:
-        mjw.factor_m(m, d)
-      mjw.solve(m, d)
+        if solver_ == mujoco.mjtSolver.mjSOL_CG:
+          mjw.factor_m(m, d)
+        with contextlib.ExitStack() as stack:
+          if not megakernel:
+            stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+          mjw.solve(m, d)
 
-      def cost(qacc):
-        jaref = np.zeros(mjd.nefc, dtype=float)
-        cost = np.zeros(1)
-        mujoco.mj_mulJacVec(mjm, mjd, jaref, qacc)
-        _mj_constraint_update(mjm, mjd, jaref - mjd.efc_aref, cost)
-        return cost
+        def cost(qacc):
+          jaref = np.zeros(mjd.nefc, dtype=float)
+          cost = np.zeros(1)
+          mujoco.mj_mulJacVec(mjm, mjd, jaref, qacc)
+          _mj_constraint_update(mjm, mjd, jaref - mjd.efc_aref, cost)
+          return cost
 
-      mj_cost = cost(mjd.qacc)
-      mjwarp_cost = cost(d.qacc.numpy()[0])
-      self.assertLessEqual(mjwarp_cost, mj_cost * 1.025)
+        mj_cost = cost(mjd.qacc)
+        mjwarp_cost = cost(d.qacc.numpy()[0])
+        self.assertLessEqual(mjwarp_cost, mj_cost * 1.025)
 
-      # mjd holds the constraint update at the mjwarp solution
-      _assert_eq(d.efc.force.numpy()[0, : mjd.nefc], mjd.efc_force, "efc_force")
-      np.testing.assert_array_equal(d.efc.state.numpy()[0, : mjd.nefc], mjd.efc_state)
+        # mjd holds the constraint update at the mjwarp solution
+        _assert_eq(d.efc.force.numpy()[0, : mjd.nefc], mjd.efc_force, "efc_force")
+        np.testing.assert_array_equal(d.efc.state.numpy()[0, : mjd.nefc], mjd.efc_state)
 
-      if m.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
-        _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
-        _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "qfrc_constraint")
+        if m.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
+          _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+          _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "qfrc_constraint")
 
   @absltest.skipIf(not wp.get_device().is_cuda, "Side streams only fork during CUDA graph capture")
   def test_solve_graph_capture_sparse(self):
@@ -4114,12 +4229,16 @@ class CompactSolverTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
       self.assertFalse(np.allclose(qfrc_constraint[0], qfrc_constraint[1]))
 
-  def test_discrete_cg_init_context_prec_fold(self):
+  @parameterized.parameters(False, True)
+  def test_discrete_cg_init_context_prec_fold(self, enable_ipc):
     """Verifies solver.init_context folds constraint/contact metric into ctx.tw_diag for 1D rods."""
+    flag_xml = '<flag ipc="enable"/>' if enable_ipc else ""
     _, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <option integrator="discrete" solver="CG" timestep="0.005"/>
+        <option integrator="discrete" solver="CG" timestep="0.005">
+          {flag_xml}
+        </option>
         <worldbody>
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="rod" type="grid" dim="1" count="3 1 1" spacing="0.05 0.05 1"
@@ -4147,9 +4266,11 @@ class CompactSolverTest(parameterized.TestCase):
     # Also verify covered 3D flex triples fold passive-contact + efc diagonals
     # into 1 / total_diag and match C MuJoCo qacc under solver="CG".
     mjm3, mjd3, m3, d3 = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <option integrator="discrete" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200"/>
+        <option integrator="discrete" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200">
+          {flag_xml}
+        </option>
         <worldbody>
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"

@@ -71,7 +71,10 @@ class BlockDim:
     nxn_broadphase: NXN broadphase block dimension (collision_driver)
     convex_ccd: convex CCD kernel block dimension (collision_convex)
     flex_fps: flex contact FPS block dimension (collision_flex)
+    flex_broadphase_bounds: flex bounding box block dimension (collision_flex)
+    flex_bvh_query: flex BVH query block dimension (collision_flex)
     island_dsu: island discovery DSU block dimension (island)
+    flex_elasticity: flex elasticity block dimension (passive)
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
     energy_vel_kinetic: energy velocity kinetic block dimension (sensor)
@@ -81,6 +84,8 @@ class BlockDim:
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     solve_LD_sparse_fused: solve LD sparse fused block dimension (smooth)
+    spatial_geom_tendon: spatial tendon geom wrapping block dimension (smooth)
+    spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
     update_gradient_JTDAJ_sparse: update gradient JTDAJ sparse block dimension (solver)
@@ -92,10 +97,15 @@ class BlockDim:
     solve_init_search_cg: solve init search CG block dimension (solver)
     contact_jac_tiled: contact Jacobian tiled block dimension (solver)
     noslip_solve: noslip solve block dimension, one thread per world (solver)
+    solve_megakernel: Newton iteration loop per world block dimension (solver)
     warmstart_cost: discrete warmstart cost comparison block dimension (solver)
     contact_jac_sparse: sparse contact Jacobian block dimension (constraint)
     eff_pcg: effective-metric PCG block dimension (derivative)
+    eff_prec_efm0: effective-metric efm0 preconditioner block dimension (derivative)
+    eff_prec_efm0_gemm: effective-metric efm0 GEMM preconditioner block dimension (derivative)
     discrete_free_gyro: discrete free-body gyroscopic solve block dimension (forward)
+    ipc_merit: IPC merit function reduction block dimension (ipc)
+    ipc_publish: IPC working-set row assignment block dimension (ipc)
     render: render block dimension (render)
   """
 
@@ -106,8 +116,12 @@ class BlockDim:
   convex_ccd: int = 64
   # collision_flex
   flex_fps: int = 256
+  flex_broadphase_bounds: int = 64
+  flex_bvh_query: int = 64
   # island
   island_dsu: int = 32
+  # passive
+  flex_elasticity: int = 32
   # ray
   ray: int = 64
   # sensor
@@ -120,6 +134,9 @@ class BlockDim:
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
   solve_LD_sparse_fused: int = 128
+  # smooth -- spatial tendons
+  spatial_geom_tendon: int = 32
+  spatial_tendon_wrap: int = 32
   # solver
   update_gradient_cholesky: int = 32
   update_gradient_cholesky_blocked: int = 32
@@ -132,12 +149,18 @@ class BlockDim:
   solve_init_search_cg: int = 256
   contact_jac_tiled: int = 32
   noslip_solve: int = 32
+  solve_megakernel: int = 32
   warmstart_cost: int = 256
   # constraint
   contact_jac_sparse: int = 128
   # derivative
   eff_pcg: int = 128
+  eff_prec_efm0: int = 64
+  eff_prec_efm0_gemm: int = 64
   discrete_free_gyro: int = 128
+  # ipc
+  ipc_merit: int = 64
+  ipc_publish: int = 256
   # render
   render: int = 64
 
@@ -299,6 +322,14 @@ class DeterminismType(enum.IntFlag):
   ALL = CONTACTS | CONSTRAINT | ATOMICS
 
 
+IPC_FLEX_ERRORS = (
+  "",
+  "IPC mode: flex has free vertices under a jointed body; pin them or attach the flex to a static body",
+  "IPC mode: flex is pinned to a body whose chain moves on a joint that is not a slide; "
+  "pin flexes to static bodies or to bodies on slide joints only",
+)
+
+
 class DisableBit(enum.IntFlag):
   """Disable default feature bitflags.
 
@@ -352,12 +383,14 @@ class EnableBit(enum.IntFlag):
     INVDISCRETE: discrete-time inverse dynamics
     SLEEP: sleeping
     SPECULATIVE: speculative contact detection
+    IPC: IPC flex contact mode of the discrete integrator
   """
 
   ENERGY = mujoco.mjtEnableBit.mjENBL_ENERGY
   INVDISCRETE = mujoco.mjtEnableBit.mjENBL_INVDISCRETE
   SLEEP = mujoco.mjtEnableBit.mjENBL_SLEEP
   SPECULATIVE = mujoco.mjtEnableBit.mjENBL_SPECULATIVE
+  IPC = mujoco.mjtEnableBit.mjENBL_IPC
   # unsupported: OVERRIDE, FWDINV, ISLAND, DIAGEXACT
 
 
@@ -1676,6 +1709,7 @@ class Model:
     Minv_block_adr: offset of the dof's tree block in the packed inverse inertia (nv,)
     Minv_block_dofmax: number of dofs of the largest tree
     flg_adhesion: flag indicating if model has passive adhesion
+    flg_gravcomp: whether any body has non-zero gravcomp
     has_fluid: True if wind, density, or viscosity are non-zero at put_model time
     flg_surfacevel: whether model has non-zero surfacevel
     has_sdf_geom: whether the model contains SDF geoms
@@ -1698,6 +1732,10 @@ class Model:
     efm_max_chain: maximum kinematic chain length in general efm_K CSR
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
+    ipc_flex_error: IPC 2D flex topology validation error code (0 if valid)
+    ipc_max_pin_dofs: maximum carrier-chain DOFs on any pinned 2D flex vertex
+    ipc_max_ngv: upper bound on static geom corner features per world for IPC
+    ipc_max_nge: upper bound on static geom edge features per world for IPC
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
     has_cylinder_geom: whether the model contains cylinder geoms
     has_plane_geom: whether the model contains plane geoms
@@ -1729,6 +1767,7 @@ class Model:
     geom_pair_type_count: count of max number of each
                           potential collision
     geom_plugin_index: geom index in plugin array            (ngeom,)
+    mesh_graphvert: mesh_vert in convex graph order          (nmeshvert, 3)
     eq_connect_adr: eq_* addresses of type `CONNECT`
     eq_wld_adr: eq_* addresses of type `WELD`
     eq_jnt_adr: eq_* addresses of type `JOINT`
@@ -1846,6 +1885,14 @@ class Model:
     flex_rodedge_jnt: twist hinge joint id of each DER chain edge; -1 none  (nflexrodedge,)
     flex_elem_rodedge: (chain edge index, orientation sign) per flex elem   (nflexelem, 2)
     flex_vert_rodelem: incident local element index per flex vertex         (nflexvert,)
+    efm0_disjoint_trees: whether efm0 DOFs occupy trees disjoint from other DOFs
+    efm0_s_dofid: first DOF id of each decoupled efm0 vertex                (nefm0vert,)
+    efm0_s_flexid: flex id of each decoupled efm0 vertex                    (nefm0vert,)
+    efm0_A_inv: padded dense (L^T L)^-1 for GEMM solve                      (nefm0pad, nefm0pad)
+    efm0_K_s_rownnz: number of non-zeros per row in scalar bending matrix   (nefm0vert,)
+    efm0_K_s_rowadr: row start address in scalar bending matrix             (nefm0vert,)
+    efm0_K_s_colind: first DOF column indices in scalar bending matrix      (nefm0sK,)
+    efm0_K_s_val: unscaled scalar bending stiffness entries                 (nefm0sK,)
   """
 
   nq: int
@@ -2290,6 +2337,7 @@ class Model:
   Minv_block_adr: array("nv", int)
   Minv_block_dofmax: int
   flg_adhesion: bool
+  flg_gravcomp: array(1, int)
   has_fluid: bool
   flg_surfacevel: bool
   has_sdf_geom: bool
@@ -2312,6 +2360,10 @@ class Model:
   efm_max_chain: int
   flex_interp_assemblable: bool
   has_unsupported_flex_interp: bool
+  ipc_flex_error: int
+  ipc_max_pin_dofs: int
+  ipc_max_ngv: int
+  ipc_max_nge: int
   has_ellipsoid_geom: bool
   has_cylinder_geom: bool
   has_plane_geom: bool
@@ -2339,6 +2391,7 @@ class Model:
   nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   geom_pair_type_count: tuple[int, ...]
   geom_plugin_index: array("ngeom", int)
+  mesh_graphvert: array("nmeshvert", wp.vec3)
   eq_connect_adr: array("neq_connect", int)
   eq_wld_adr: array("neq_wld", int)
   eq_jnt_adr: array("neq_jnt", int)
@@ -2448,6 +2501,14 @@ class Model:
   flex_rodedge_jnt: array("nflexrodedge", int)
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
+  efm0_disjoint_trees: bool
+  efm0_s_dofid: array("nefm0vert", int)
+  efm0_s_flexid: array("nefm0vert", int)
+  efm0_A_inv: array("nefm0pad", "nefm0pad", float)
+  efm0_K_s_rownnz: array("nefm0vert", int)
+  efm0_K_s_rowadr: array("nefm0vert", int)
+  efm0_K_s_colind: array("nefm0sK", int)
+  efm0_K_s_val: array("nefm0sK", float)
 
 
 class ContactType(enum.IntFlag):
@@ -2626,6 +2687,8 @@ class Data:
     flexedge_hessian: off-diagonal 3x3 blocks of stretch Hessian (nworld, nflexedge, 3, 3)
     flexedge_J: edge length Jacobian                            (nworld, nJfe)
     flexedge_length: flex edge lengths                          (nworld, nflexedge)
+    flexvert_lambda: flex contact multiplier                    (nworld, nflexvert)
+    flexvert_conage: flex contact age                           (nworld, nflexvert)
     ten_wrapadr: start address of tendon's path                 (nworld, ntendon)
     ten_wrapnum: number of wrap points in path                  (nworld, ntendon)
     ten_J: tendon Jacobian                                      (nworld, nJten)
@@ -2803,6 +2866,8 @@ class Data:
   flexedge_hessian: array("nworld", "nflexedge", wp.mat33)
   flexedge_J: array("nworld", "nJfe", float)
   flexedge_length: array("nworld", "nflexedge", float)
+  flexvert_lambda: array("nworld", "nflexvert", float)
+  flexvert_conage: array("nworld", "nflexvert", int)
   ten_wrapadr: array("nworld", "ntendon", int)
   ten_wrapnum: array("nworld", "ntendon", int)
   ten_J: array("nworld", "nJten", float)
@@ -2979,6 +3044,8 @@ class SolverContext:
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
   solve_ld_scratch: Optional[wp.array] = None
+  efm0_buf_in: Optional[wp.array] = None
+  efm0_buf_out: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
   # dense elliptic Newton: virtual Hessian rows of cone-state rows (solver._cone_virtual_row)
   cone_coef: Optional[wp.array] = None

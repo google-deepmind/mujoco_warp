@@ -2355,7 +2355,7 @@ def _cfrc_ext_tendon_constraint(deterministic: bool = False):
       if obj2 >= 0:
         dif = ten_length_in[worldid, obj2] - tendon_length0[worldid % tendon_length0.shape[0], obj2]
         eq_data_ = eq_data[worldid % eq_data.shape[0], eqid]
-        deriv = eq_data_[1] + 2.0 * eq_data_[2] * dif + 3.0 * eq_data_[3] * dif * dif + 4.0 * eq_data_[4] * dif * dif * dif
+        _, deriv = util_misc.equality_polynomial(eq_data_, dif)
         wp.atomic_sub(ten_frc_out[worldid], obj2, deriv * efc_force)
       return
 
@@ -5457,7 +5457,7 @@ def _spatial_tendon_wrapadr(
     wrapcount += ten_wrapnum_in[worldid, i]
 
 
-@wp.kernel
+@wp.kernel(module="unique", enable_backward=False)
 def _spatial_tendon_wrap(
   # Model:
   tendon_type: wp.array[int],
@@ -5647,6 +5647,7 @@ def tendon(m: Model, d: Data):
       d.cdof,
     ],
     outputs=[d.ten_J, d.ten_length, wrap_geom_xpos],
+    block_dim=m.block_dim.spatial_geom_tendon,
   )
 
   if spatial_site or spatial_geom:
@@ -5674,4 +5675,5 @@ def tendon(m: Model, d: Data):
         wrap_geom_xpos,
       ],
       outputs=[d.wrap_obj, d.wrap_xpos],
+      block_dim=m.block_dim.spatial_tendon_wrap,
     )

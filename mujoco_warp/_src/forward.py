@@ -21,6 +21,7 @@ from mujoco_warp._src import collision_driver
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import history
+from mujoco_warp._src import ipc
 from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import passive
@@ -34,6 +35,7 @@ from mujoco_warp._src import util_misc
 from mujoco_warp._src.support import mat33_to_quat_polar
 from mujoco_warp._src.support import next_act
 from mujoco_warp._src.support import xfrc_accumulate
+from mujoco_warp._src.types import IPC_FLEX_ERRORS
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BiasType
@@ -48,7 +50,6 @@ from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
-from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import SolverType
@@ -65,6 +66,15 @@ wp.set_module_options({"enable_backward": False})
 
 def check_discrete(m: Model):
   """Validate model configuration for discrete integrator."""
+  if m.opt.enableflags & EnableBit.IPC:
+    if m.opt.integrator != IntegratorType.DISCRETE:
+      raise ValueError("flag ipc requires integrator='discrete'")
+    if m.opt.solver not in (SolverType.CG, SolverType.NEWTON):
+      raise ValueError("flag ipc requires solver='Newton' or 'CG'")
+    if m.opt.enableflags & EnableBit.SLEEP:
+      raise ValueError("flag ipc does not support flag sleep")
+    if m.ipc_flex_error:
+      raise ValueError(IPC_FLEX_ERRORS[m.ipc_flex_error])
   if m.opt.integrator != IntegratorType.DISCRETE:
     if m.has_flex_snh:
       raise ValueError("stable Neo-Hookean elasticity requires integrator='discrete'")
@@ -321,14 +331,15 @@ def _next_activation(
   actnum = actuator_actnum[uid]
   dyntype = actuator_dyntype[uid]
 
-  if dyntype == DynType.DCMOTOR:
-    if not limit:
-      # rk4 stage: explicit euler with the stage-scaled timestep, as in mj_RungeKutta
-      h = act_dot_scale * opt_timestep[opt_timestep_id]
-      for j in range(actadr, actadr + actnum):
-        act_out[worldid, j] = act_in[worldid, j] + act_dot_in[worldid, j] * h
-      return
+  if not limit and dyntype != DynType.USER:
+    # rk4 stage: explicit euler with the stage-scaled timestep, as in mj_RungeKutta; the exact
+    # integration of filterexact and dcmotor states only applies to the final advance
+    h = act_dot_scale * opt_timestep[opt_timestep_id]
+    for j in range(actadr, actadr + actnum):
+      act_out[worldid, j] = act_in[worldid, j] + act_dot_in[worldid, j] * h
+    return
 
+  if dyntype == DynType.DCMOTOR:
     dynprm = actuator_dynprm[actuator_dynprm_id, uid]
     gainprm = actuator_gainprm[actuator_gainprm_id, uid]
     biasprm = actuator_biasprm[actuator_biasprm_id, uid]
@@ -1394,13 +1405,14 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
   return kernel
 
 
-def _advance(
+def advance(
   m: Model,
   d: Data,
   qacc: wp.array,
   qvel: Optional[wp.array] = None,
   act_dot: Optional[wp.array] = None,
   check_badqacc: bool = True,
+  qvel_end: Optional[wp.array] = None,
 ):
   """Advance state and time given activation derivatives and acceleration."""
   # TODO(team): can we assume static timesteps?
@@ -1470,6 +1482,9 @@ def _advance(
     ],
     outputs=[d.qpos],
   )
+  if qvel_end is not None:
+    wp.copy(d.qvel, qvel_end)
+    qvel_in = qvel_end
 
   # compute whole-flex awake mask once for rod twist transport and flex plasticity
   spring_enabled = not (m.opt.disableflags & DisableBit.SPRING)
@@ -1826,9 +1841,9 @@ def euler(m: Model, d: Data):
       outputs=[M],
     )
     smooth.factor_solve_i(m, d, M, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
-    _advance(m, d, qacc)
+    advance(m, d, qacc)
   else:
-    _advance(m, d, d.qacc)
+    advance(m, d, d.qacc)
 
 
 @wp.kernel
@@ -2114,7 +2129,7 @@ def rungekutta4(m: Model, d: Data):
     if xquat_t0 is not None:
       wp.copy(d.xquat, xquat_t0)
 
-  _advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
+  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
 
   # effective acceleration of the step (RK weighted combination)
   wp.copy(d.qacc, qacc_rk)
@@ -2292,7 +2307,6 @@ def _implicit_free_body(
   opt_density: wp.array[float],
   opt_viscosity: wp.array[float],
   opt_integrator: int,
-  opt_disableflags: int,
   opt_enableflags: int,
   body_rootid: wp.array[int],
   body_dofadr: wp.array[int],
@@ -2300,22 +2314,10 @@ def _implicit_free_body(
   body_geomadr: wp.array[int],
   body_mass: wp.array2d[float],
   body_inertia: wp.array2d[wp.vec3],
-  jnt_actuatorid: wp.array[int],
-  dof_jntid: wp.array[int],
   dof_treeid: wp.array[int],
-  dof_damping: wp.array2d[float],
-  dof_dampingpoly: wp.array2d[wp.vec2],
   geom_type: wp.array[int],
   geom_size: wp.array2d[wp.vec3],
   geom_fluid: wp.array2d[float],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_damping: wp.array2d[float],
-  actuator_dampingpoly: wp.array2d[wp.vec2],
-  actuator_gear: wp.array2d[wp.spatial_vector],
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
-  M_colind: wp.array[int],
   body_fluid_ellipsoid: wp.array[bool],
   body_freeadr: wp.array[int],
   # Data in:
@@ -2329,10 +2331,10 @@ def _implicit_free_body(
   subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
   crb_in: wp.array2d[vec10],
-  M_in: wp.array2d[float],
   tree_awake_in: wp.array2d[int],
   cvel_in: wp.array2d[wp.spatial_vector],
   # In:
+  block_in: wp.array2d[mat66],
   solve: bool,
   vec_in: wp.array2d[float],
   # Out:
@@ -2350,40 +2352,11 @@ def _implicit_free_body(
 
   timestep = opt_timestep[worldid % opt_timestep.shape[0]]
 
-  # 1. A = M block (gather from sparse lower triangle)
-  A = mat66(0.0)
-  for r in range(6):
-    row = dof_adr + r
-    start = M_rowadr[row]
-    nnz = M_rownnz[row]
-    for k in range(nnz):
-      c = M_colind[start + k] - dof_adr
-      val = M_in[worldid, start + k]
-      A[r, c] = val
-      A[c, r] = val
+  # 1. A = block of M - h * (joint, actuator and tendon damping derivatives) from deriv_smooth_vel,
+  # i.e. the qDeriv block of MuJoCo's mjd_freeMhat without the fluid terms added below
+  A = block_in[worldid, freeid]
 
-  # 2. Add joint damping (with damper disable check and polynomial damping)
-  if not (opt_disableflags & DisableBit.DAMPER):
-    jntid = dof_jntid[dof_adr]
-    act_damp, act_dpoly = util_misc.actuator_target_damping(
-      actuator_trntype,
-      actuator_trnid,
-      actuator_damping,
-      actuator_dampingpoly,
-      actuator_gear,
-      worldid,
-      ObjType.JOINT,
-      jntid,
-      jnt_actuatorid[jntid],
-    )
-    for r in range(6):
-      dof = dof_adr + r
-      damp = dof_damping[worldid % dof_damping.shape[0], dof] + act_damp
-      dpoly = dof_dampingpoly[worldid % dof_dampingpoly.shape[0], dof] + act_dpoly
-      v = qvel_in[worldid, dof]
-      A[r, r] += timestep * util_misc._poly_force_deriv(damp, dpoly, v, 1)
-
-  # 3. Add gyroscopic bias velocity derivative
+  # 2. Add gyroscopic bias velocity derivative
   crb = crb_in[worldid, bodyid]
   subtree_mass = crb[9]
   R = math.quat_to_mat(xquat_in[worldid, bodyid])
@@ -2411,7 +2384,7 @@ def _implicit_free_body(
       A[r, 3 + c] += h_mass * lin[r, c]
       A[3 + r, 3 + c] += timestep * rot[r, c]
 
-  # 4. Fluid force derivatives
+  # 3. Fluid force derivatives (unsymmetrized; deriv_smooth_vel's block excludes them)
   density = opt_density[worldid % opt_density.shape[0]]
   viscosity = opt_viscosity[worldid % opt_viscosity.shape[0]]
   wind = opt_wind[worldid % opt_wind.shape[0]]
@@ -2552,11 +2525,20 @@ def _implicit_free_body(
     vec_out[worldid, dof_adr + r] = Ax
 
 
-def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp.array2d[float], solve: bool):
+def implicit_free_body(
+  m: Model,
+  d: Data,
+  block: wp.array2d[mat66],
+  vec_in: wp.array2d[float],
+  vec_out: wp.array2d[float],
+  solve: bool,
+):
   """Solves or multiplies by the implicit mass matrix of standalone free bodies.
 
   Overwrites the free-body rows of vec_out with A^-1 * vec_in (solve) or A * vec_in, where A is
-  the free-body block of M - h * D including the gyroscopic bias derivative.
+  the free-body block of M - h * D (MuJoCo's mjd_freeMhat): block is deriv_smooth_vel's free_block
+  (joint, actuator and tendon damping derivatives); the gyroscopic and unsymmetrized fluid
+  derivatives are added here.
   """
   wp.launch(
     _implicit_free_body,
@@ -2568,7 +2550,6 @@ def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp
       m.opt.density,
       m.opt.viscosity,
       m.opt.integrator,
-      m.opt.disableflags,
       m.opt.enableflags,
       m.body_rootid,
       m.body_dofadr,
@@ -2576,22 +2557,10 @@ def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp
       m.body_geomadr,
       m.body_mass,
       m.body_inertia,
-      m.jnt_actuatorid,
-      m.dof_jntid,
       m.dof_treeid,
-      m.dof_damping,
-      m.dof_dampingpoly,
       m.geom_type,
       m.geom_size,
       m.geom_fluid,
-      m.actuator_trntype,
-      m.actuator_trnid,
-      m.actuator_damping,
-      m.actuator_dampingpoly,
-      m.actuator_gear,
-      m.M_rownnz,
-      m.M_rowadr,
-      m.M_colind,
       m.body_fluid_ellipsoid,
       m.body_freeadr,
       d.qvel,
@@ -2604,9 +2573,9 @@ def implicit_free_body(m: Model, d: Data, vec_in: wp.array2d[float], vec_out: wp
       d.subtree_com,
       d.cdof,
       d.crb,
-      d.M,
       d.tree_awake,
       d.cvel,
+      block,
       solve,
       vec_in,
     ],
@@ -2621,6 +2590,7 @@ def _discrete_free_gyro_kernel(
   has_flex_stiff: bool,
   is_inverse: bool,
   is_sparse: bool,
+  has_skip: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False)
   def _discrete_free_gyro(
@@ -2680,12 +2650,16 @@ def _discrete_free_gyro_kernel(
     efm_con_dof_in: wp.array2d[int],
     efm_con_scale_in: wp.array[float],
     efm_con_nnz_in: wp.array[int],
+    skip_in: wp.array[int],
     # Out:
     out: wp.array2d[float],
   ):
     """One block per free body: the threads scan the couplings, then one thread solves."""
     worldid, freeid, tid = wp.tid()
     nthread = wp.block_dim()
+    if wp.static(has_skip):
+      if skip_in[worldid] != 0:
+        return
     bodyid = body_freeadr[freeid]
     dof_adr = body_dofadr[bodyid]
 
@@ -2825,7 +2799,14 @@ def _discrete_free_gyro_kernel(
   return _discrete_free_gyro
 
 
-def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: wp.array2d[float], is_inverse: bool):
+def launch_discrete_free_gyro(
+  m: Model,
+  d: Data,
+  out: wp.array2d[float],
+  qacc: wp.array2d[float],
+  is_inverse: bool,
+  skip: Optional[wp.array] = None,
+):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
@@ -2835,8 +2816,10 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
     efm_con_dof = wp.empty((0, 0), dtype=int, device=d.qacc.device)
     efm_con_scale = wp.empty(0, dtype=float, device=d.qacc.device)
     efm_con_nnz = wp.empty(0, dtype=int, device=d.qacc.device)
+  has_skip = skip is not None
+  skip_arr = skip if has_skip else d.nefc
   wp.launch_tiled(
-    _discrete_free_gyro_kernel(has_fluid, passive.flex_passive_contact(m), m.has_flex_stiff, is_inverse, m.is_sparse),
+    _discrete_free_gyro_kernel(has_fluid, passive.flex_passive_contact(m), m.has_flex_stiff, is_inverse, m.is_sparse, has_skip),
     dim=(d.nworld, m.body_freeadr.size),
     block_dim=m.block_dim.discrete_free_gyro,
     inputs=[
@@ -2893,18 +2876,22 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
       efm_con_dof,
       efm_con_scale,
       efm_con_nnz,
+      skip_arr,
     ],
     outputs=[out],
   )
 
 
-def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None):
-  """Sets qLU (d.qLU if None) = M - dt * qDeriv in D-structure, including RNE derivatives."""
+def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None, free_block: Optional[wp.array2d[mat66]] = None):
+  """Sets qLU (d.qLU if None) = M - dt * qDeriv in D-structure, including RNE derivatives.
+
+  free_block: optional (nworld, nfree) output of deriv_smooth_vel's standalone free-body blocks.
+  """
   qLU = d.qLU if qLU is None else qLU
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   # Smooth velocity derivatives into M-structure
   qH_M = wp.empty((d.nworld, m.nC), dtype=float)
-  derivative.deriv_smooth_vel(m, d, qH_M)
+  derivative.deriv_smooth_vel(m, d, qH_M, free_block)
 
   # Map qH_M (M-structure) to qLU (D-structure) via mapM2D.
   wp.launch(
@@ -2924,13 +2911,14 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None):
 def implicit(m: Model, d: Data):
   """Integrates fully implicit in velocity."""
   if m.opt.integrator == IntegratorType.IMPLICIT:
-    implicit_qlu(m, d)
+    free_block = wp.empty((d.nworld, m.body_freeadr.size), dtype=mat66)
+    implicit_qlu(m, d, free_block=free_block)
 
     # Factorize and solve: qacc = qLU \ Ma
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
     smooth.factor_solve_lu(m, d, d.qLU, qacc, d.efc.Ma)
-    implicit_free_body(m, d, d.efc.Ma, qacc, solve=True)
-    _advance(m, d, qacc)
+    implicit_free_body(m, d, free_block, d.efc.Ma, qacc, solve=True)
+    advance(m, d, qacc)
   elif (m.opt.disableflags & (DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER)) != (
     DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
   ):
@@ -2939,7 +2927,9 @@ def implicit(m: Model, d: Data):
     qDeriv = wp.empty((d.nworld, m.nC), dtype=float)
     qLD = wp.empty_like(d.qLD)
     qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
-    derivative.deriv_smooth_vel(m, d, qDeriv)
+    # free-body blocks keep their damping derivatives; their rows of qDeriv are reset to M below
+    free_block = wp.empty((d.nworld, m.body_freeadr.size), dtype=mat66)
+    derivative.deriv_smooth_vel(m, d, qDeriv, free_block)
     wp.launch(
       _implicit_free_body_reset_m(enable_sleep),
       dim=(d.nworld, m.body_freeadr.size),
@@ -2956,10 +2946,10 @@ def implicit(m: Model, d: Data):
     )
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
     smooth.factor_solve_i(m, d, qDeriv, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
-    implicit_free_body(m, d, d.efc.Ma, qacc, solve=True)
-    _advance(m, d, qacc)
+    implicit_free_body(m, d, free_block, d.efc.Ma, qacc, solve=True)
+    advance(m, d, qacc)
   else:
-    _advance(m, d, d.qacc)
+    advance(m, d, d.qacc)
 
 
 @event_scope
@@ -3686,36 +3676,40 @@ def _qfrc_actuator(nv: int, deterministic: bool = False):
   return kernel
 
 
-@wp.kernel
-def _qfrc_actuator_gravcomp_limits(
-  # Model:
-  jnt_actfrclimited: wp.array[bool],
-  jnt_actgravcomp: wp.array[int],
-  jnt_actfrcrange: wp.array2d[wp.vec2],
-  dof_jntid: wp.array[int],
-  # Data in:
-  qfrc_gravcomp_in: wp.array2d[float],
-  qfrc_actuator_in: wp.array2d[float],
-  # In:
-  gravity_enabled: bool,
-  # Data out:
-  qfrc_actuator_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  jntid = dof_jntid[dofid]
+@cache_kernel
+def _qfrc_actuator_gravcomp_limits(gravity_enabled: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    jnt_actfrclimited: wp.array[bool],
+    jnt_actgravcomp: wp.array[int],
+    jnt_actfrcrange: wp.array2d[wp.vec2],
+    dof_jntid: wp.array[int],
+    flg_gravcomp: wp.array[int],
+    # Data in:
+    qfrc_gravcomp_in: wp.array2d[float],
+    qfrc_actuator_in: wp.array2d[float],
+    # Data out:
+    qfrc_actuator_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    jntid = dof_jntid[dofid]
 
-  qfrc = qfrc_actuator_in[worldid, dofid]
+    qfrc = qfrc_actuator_in[worldid, dofid]
 
-  # actuator-level gravity compensation, skip if added as passive force
-  if gravity_enabled and jnt_actgravcomp[jntid]:
-    qfrc += qfrc_gravcomp_in[worldid, dofid]
+    # actuator-level gravity compensation, skip if added as passive force
+    if wp.static(gravity_enabled):
+      if flg_gravcomp[0] != 0 and jnt_actgravcomp[jntid]:
+        qfrc += qfrc_gravcomp_in[worldid, dofid]
 
-  # limits
-  if jnt_actfrclimited[jntid]:
-    frcrange = jnt_actfrcrange[worldid % jnt_actfrcrange.shape[0], jntid]
-    qfrc = wp.clamp(qfrc, frcrange[0], frcrange[1])
+    # limits
+    if jnt_actfrclimited[jntid]:
+      frcrange = jnt_actfrcrange[worldid % jnt_actfrcrange.shape[0], jntid]
+      qfrc = wp.clamp(qfrc, frcrange[0], frcrange[1])
 
-  qfrc_actuator_out[worldid, dofid] = qfrc
+    qfrc_actuator_out[worldid, dofid] = qfrc
+
+  return kernel
 
 
 @event_scope
@@ -3831,16 +3825,16 @@ def fwd_actuation(m: Model, d: Data):
     )
     gravity_enabled = not (m.opt.disableflags & DisableBit.GRAVITY)
     wp.launch(
-      _qfrc_actuator_gravcomp_limits,
+      _qfrc_actuator_gravcomp_limits(gravity_enabled),
       dim=(d.nworld, m.nv),
       inputs=[
         m.jnt_actfrclimited,
         m.jnt_actgravcomp,
         m.jnt_actfrcrange,
         m.dof_jntid,
+        m.flg_gravcomp,
         d.qfrc_gravcomp,
         d.qfrc_actuator,
-        gravity_enabled,
       ],
       outputs=[d.qfrc_actuator],
     )
@@ -3959,9 +3953,13 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   fwd_actuation(m, d)
   fwd_acceleration(m, d, factorize=True)
 
-  solver.solve(m, d)
-  if m.opt.integrator == IntegratorType.DISCRETE:
-    _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+  if not ipc.ipc_skip_constraint(m):
+    solver.solve(m, d)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+  else:
+    wp.copy(d.qacc, d.qacc_smooth)
+    d.solver_niter.zero_()
   if m.opt.run_rne_postconstraint or (
     not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
   ):
@@ -3979,7 +3977,10 @@ def forward(m: Model, d: Data):
 @event_scope
 def discrete(m: Model, d: Data):
   """Advance simulation using discrete integrator."""
-  _advance(m, d, d.qacc)
+  if m.opt.enableflags & EnableBit.IPC:
+    ipc.ipc(m, d)
+  else:
+    advance(m, d, d.qacc)
 
 
 @event_scope
@@ -4024,9 +4025,13 @@ def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
   fwd_actuation(m, d)
   fwd_acceleration(m, d)
-  solver.solve(m, d)
-  if m.opt.integrator == IntegratorType.DISCRETE:
-    _launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+  if not ipc.ipc_skip_constraint(m):
+    solver.solve(m, d)
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+  else:
+    wp.copy(d.qacc, d.qacc_smooth)
+    d.solver_niter.zero_()
   if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
     smooth.rne_postconstraint(m, d)
   sensor.sensor_acc(m, d, skip_rne_postconstraint=True)

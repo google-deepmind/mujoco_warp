@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests the collision driver."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -683,6 +685,57 @@ class CollisionTest(parameterized.TestCase):
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
     self.assertIs(occupancy_module, launch_module)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "the CPU keeps a scratch row per candidate")
+  def test_ccd_scratch_row_per_thread(self):
+    """Threads that reuse their scratch row find the contacts of a row per candidate."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <replicate count="6" offset=".15 0 0" euler="0 0 10">
+            <body>
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+          <replicate count="6" offset=".205 0 0">
+            <body pos="0 1 0">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" margin=".01"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=128,
+      nconmax=64,
+    )
+    device = d.ncollision.device
+
+    qpos = d.qpos.numpy()
+    qpos[:, 2::7] += np.linspace(0.0, 0.05, d.nworld)[:, None]
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+
+    contact = []
+    for sm_count in (device.sm_count, 1):
+      with mock.patch.object(device, "sm_count", sm_count):
+        nrow = collision_convex._ccd_scratch_rows(m, d)
+        d.contact.pos.fill_(wp.inf)
+        d.contact.dist.fill_(wp.inf)
+        mjw.collision(m, d)
+      nacon = d.nacon.numpy()[0]
+      worldid, pos, dist = d.contact.worldid.numpy()[:nacon], d.contact.pos.numpy()[:nacon], d.contact.dist.numpy()[:nacon]
+      order = np.lexsort((*pos.T, worldid))
+      contact.append((worldid[order], pos[order], dist[order]))
+
+    # fewer rows than candidates, some penetrating and some within the margin
+    self.assertLess(nrow, d.ncollision.numpy()[0])
+    self.assertLess(contact[0][2].min(), 0.0)
+    self.assertGreater(contact[0][2].max(), 0.0)
+    for expected, actual in zip(*contact):
+      np.testing.assert_array_equal(actual, expected)
 
   def test_native_ccd_disable_does_not_mutate_global_table(self):
     initial_type = MJ_COLLISION_TABLE[(GeomType.BOX, GeomType.BOX)]

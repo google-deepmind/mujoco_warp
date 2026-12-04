@@ -181,7 +181,7 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
       edge_localid = geom.graphadr + 2 + 2 * numvert
       prev = int(-1)
       imax = wp.where(geom.index > -1, geom.index, 0)
-      max_dist = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + imax]])
+      max_dist = wp.dot(local_dir, geom.graphvert[geom.vertadr + imax])
 
       # hillclimb until no change
       while imax != prev:
@@ -202,7 +202,7 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
               near[k] = -1
           near_dist = wp.vec4()
           for k in range(4):
-            near_dist[k] = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + wp.max(near[k], 0)]])
+            near_dist[k] = wp.dot(local_dir, geom.graphvert[geom.vertadr + wp.max(near[k], 0)])
           for k in range(4):
             if near[k] >= 0 and near_dist[k] > max_dist:
               imax = near[k]
@@ -211,7 +211,7 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
 
       sp.cached_index = imax
       sp.vertex_index = geom.graph[vert_globalid + imax]
-      sp.point = geom.vert[geom.vertadr + sp.vertex_index]
+      sp.point = geom.graphvert[geom.vertadr + imax]
 
     sp.point = geom.rot @ sp.point + geom.pos
   elif geomtype == GeomType.HFIELD:
@@ -630,6 +630,29 @@ def _S1D(s1: wp.vec3, s2: wp.vec3) -> wp.vec2:
 
 
 @wp.func
+def gjk_direction(x_k: wp.vec3, x_norm: float, simplex: mat43, n: int) -> wp.vec3:
+  """Returns x_k's direction from the simplex's edges, which don't cancel as a short x_k does."""
+  dir = x_k / x_norm
+  if n == 2:
+    edge = simplex[1] - simplex[0]
+    edge_norm2 = wp.dot(edge, edge)
+    if edge_norm2 > MINVAL2:
+      proj = wp.dot(dir, edge) / edge_norm2
+      dir_edge = dir - proj * edge
+      dir_norm = wp.length(dir_edge)
+      if dir_norm > MINVAL:
+        return dir_edge / dir_norm
+  elif n == 3:
+    e1 = simplex[1] - simplex[0]
+    e2 = simplex[2] - simplex[0]
+    normal = wp.cross(e1, e2)
+    normal_norm = wp.length(normal)
+    if normal_norm > MINVAL:
+      return wp.sign(wp.dot(dir, normal)) * normal / normal_norm
+  return dir
+
+
+@wp.func
 def _gjk_support(
   # In:
   geom1: Geom,
@@ -647,25 +670,9 @@ def _gjk_support(
   x_dir = x_k
 
   # tuning for discrete geoms when direction is noisy
-  if is_discrete and x_norm < 1e-4:
-    if n == 2:
-      edge = simplex[1] - simplex[0]
-      edge_norm2 = wp.dot(edge, edge)
-      if edge_norm2 > MINVAL2:
-        proj = wp.dot(dir_neg, edge) / edge_norm2
-        dir_neg = dir_neg - proj * edge
-        dir_norm = wp.length(dir_neg)
-        if dir_norm > MINVAL:
-          dir_neg = dir_neg / dir_norm
-          x_dir = x_norm * dir_neg
-    elif n == 3:
-      e1 = simplex[1] - simplex[0]
-      e2 = simplex[2] - simplex[0]
-      normal = wp.cross(e1, e2)
-      normal_norm = wp.length(normal)
-      if normal_norm > MINVAL:
-        dir_neg = wp.sign(wp.dot(dir_neg, normal)) * normal / normal_norm
-        x_dir = x_norm * dir_neg
+  if is_discrete and x_norm < 1e-4 and (n == 2 or n == 3):
+    dir_neg = gjk_direction(x_k, x_norm, simplex, n)
+    x_dir = x_norm * dir_neg
 
   sp1 = support(geom1, geomtype1, -dir_neg)
   sp2 = support(geom2, geomtype2, dir_neg)
