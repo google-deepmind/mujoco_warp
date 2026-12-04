@@ -89,9 +89,7 @@ class BlockDim:
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
     update_gradient_JTDAJ_sparse: update gradient JTDAJ sparse block dimension (solver)
-    update_gradient_JTDAJ_dense: largest update gradient JTDAJ dense block dimension (solver);
-      smaller Hessians are launched with one lane per 4x2 block of their upper triangle, in whole
-      warps, and with at least 64 lanes for elliptic cones
+    update_gradient_JTDAJ_dense: largest update gradient JTDAJ dense block dimension (solver)
     linesearch_iterative: linesearch iterative block dimension (solver)
     update_constraint_qfrc_gradient_sparse_tiled: sparse gradient block dimension (solver)
     update_gradient_grad: update gradient grad block dimension (solver)
