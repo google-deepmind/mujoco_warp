@@ -395,6 +395,44 @@ class InverseTest(parameterized.TestCase):
       mjw.inverse(m, d)
       _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
+  @parameterized.product(
+    sensors=("", "<e_potential/>", "<e_kinetic/>", "<e_potential/><e_kinetic/>"),
+    disable_sensor=(False, True),
+  )
+  def test_inverse_energy(self, sensors, disable_sensor):
+    """Tests that inverse dynamics computes energy when the energy flag is enabled."""
+    sensor_flag = 'sensor="disable"' if disable_sensor else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag energy="enable" {sensor_flag}/>
+        </option>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint type="hinge" axis="0 1 0" stiffness="3"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .3 0 0"/>
+          </body>
+        </worldbody>
+        <sensor>
+          {sensors}
+        </sensor>
+        <keyframe>
+          <key qpos=".4" qvel="2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    mujoco.mj_inverse(mjm, mjd)
+    self.assertNotEqual(mjd.energy[0], 0.0)
+    self.assertNotEqual(mjd.energy[1], 0.0)
+
+    d.energy.fill_(wp.inf)
+    mjw.inverse(m, d)
+    _assert_eq(d.energy.numpy()[0], mjd.energy, "energy")
+
   @parameterized.product(integrator=(IntegratorType.EULER, IntegratorType.IMPLICITFAST), invdiscrete=(True, False))
   def test_inverse_actuator_damping(self, integrator, invdiscrete):
     """Tests inverse dynamics with actuator damping and armature."""

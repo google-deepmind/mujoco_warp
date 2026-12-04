@@ -253,10 +253,18 @@ def inv_constraint(m: Model, d: Data):
 def inverse(m: Model, d: Data):
   """Inverse dynamics."""
   forward.check_discrete(m)
+  energy = m.opt.enableflags & EnableBit.ENERGY
+  sensor_disabled = m.opt.disableflags & DisableBit.SENSOR
+
   forward.fwd_position(m, d)
   sensor.sensor_pos(m, d)
+  if energy and (m.sensor_e_potential == 0 or sensor_disabled):  # not computed by sensor
+    sensor.energy_pos(m, d)
+
   forward.fwd_velocity(m, d, skip_com_vel=forward.needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)
+  if energy and (m.sensor_e_kinetic == 0 or sensor_disabled):  # not computed by sensor
+    sensor.energy_vel(m, d)
 
   is_discrete = m.opt.integrator == IntegratorType.DISCRETE
   invdiscrete = (m.opt.enableflags & EnableBit.INVDISCRETE) or is_discrete
