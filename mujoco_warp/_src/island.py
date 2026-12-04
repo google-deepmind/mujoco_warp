@@ -26,6 +26,7 @@ from mujoco_warp._src.types import EqType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import SleepPolicy
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
@@ -111,6 +112,56 @@ def _union_tendon_trees(
       tree1 = tree2
     elif tree1 != tree2:
       _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+
+
+@wp.kernel
+def _world_can_sleep(
+  # Model:
+  ntree: int,
+  tree_sleep_policy: wp.array2d[int],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  # Data out:
+  nisland_out: wp.array[int],
+  tree_island_out: wp.array2d[int],
+  # Out:
+  world_can_sleep_out: wp.array[int],
+  any_can_sleep_out: wp.array[int],
+):
+  """Mark worlds that have at least one awake tree allowed to transition to sleep."""
+  worldid = wp.tid()
+  policy_id = worldid % tree_sleep_policy.shape[0]
+  can_sleep = int(0)
+  for t in range(ntree):
+    if tree_awake_in[worldid, t] == 1:
+      policy = tree_sleep_policy[policy_id, t]
+      if policy == SleepPolicy.AUTO or policy == SleepPolicy.AUTO_ALLOWED:
+        can_sleep = 1
+        break
+  world_can_sleep_out[worldid] = can_sleep
+  if can_sleep != 0:
+    any_can_sleep_out[0] = 1
+  elif nisland_out[worldid] != 0:
+    nisland_out[worldid] = 0
+    for t in range(ntree):
+      tree_island_out[worldid, t] = -1
+
+
+@wp.kernel
+def _any_island(
+  # Data in:
+  nisland_in: wp.array[int],
+  # Data out:
+  nidof_out: wp.array[int],
+  # Out:
+  any_island_out: wp.array[int],
+):
+  """Set any_island_out[0] = 1 if any world has active islands; clear nidof otherwise."""
+  worldid = wp.tid()
+  if nisland_in[worldid] != 0:
+    any_island_out[0] = 1
+  else:
+    nidof_out[worldid] = 0
 
 
 @wp.kernel
@@ -262,61 +313,177 @@ def _flex_contact_bodies(
   return bodies0, bodies1
 
 
-@wp.kernel
-def _flex_island_dsu(
-  # Model:
-  opt_enableflags: int,
-  body_treeid: wp.array[int],
-  jnt_bodyid: wp.array[int],
-  flex_interp: wp.array[int],
-  flex_nodeadr: wp.array[int],
-  flex_nodenum: wp.array[int],
-  flex_vertadr: wp.array[int],
-  flex_vertnum: wp.array[int],
-  flex_nodebodyid: wp.array[int],
-  flex_vertbodyid: wp.array[int],
-  flex_rod_has_twist: wp.array[bool],
-  flex_eff_possible: wp.array[bool],
-  flex_rod_edgeadr: wp.array[int],
-  flex_rod_edgenum: wp.array[int],
-  flex_rodedge_jnt: wp.array[int],
-  # Data in:
-  nefc_in: wp.array[int],
-  tree_awake_in: wp.array2d[int],
-  # In:
-  sleep_metric_flex: bool,
-  # Data out:
-  tree_island_out: wp.array2d[int],
-  # Out:
-  island_parent_out: wp.array2d[int],
-):
-  """Unions awake dynamic trees of each metric-coupled flex (vertices, nodes, twist joints)."""
-  worldid, f = wp.tid()
-  if not flex_eff_possible[f]:
-    return
-  if nefc_in[worldid] == 0 and not sleep_metric_flex:
-    return
-  sleep_enabled = (opt_enableflags & types.EnableBit.SLEEP) != 0
-  use_interp = flex_interp[f] != 0
-  num = flex_nodenum[f] if use_interp else flex_vertnum[f]
-  adr = flex_nodeadr[f] if use_interp else flex_vertadr[f]
-  tree1 = int(-1)
-  for j in range(num):
-    b = flex_nodebodyid[adr + j] if use_interp else flex_vertbodyid[adr + j]
-    tree2 = body_treeid[b]
-    if tree2 < 0 or tree2 == tree1 or (sleep_enabled and tree_awake_in[worldid, tree2] == 0):
-      continue
-    if tree1 < 0:
-      tree1 = tree2
-    else:
-      _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
-  if flex_rod_has_twist[f]:
-    eadr = flex_rod_edgeadr[f]
-    for e in range(flex_rod_edgenum[f]):
-      jnt = flex_rodedge_jnt[eadr + e]
-      if jnt < 0:
+@cache_kernel
+def _flex_island_dsu(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_enableflags: int,
+    body_treeid: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_nodenum: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_vertnum: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_vertbodyid: wp.array[int],
+    flex_rod_has_twist: wp.array[bool],
+    flex_eff_possible: wp.array[bool],
+    flex_rod_edgeadr: wp.array[int],
+    flex_rod_edgenum: wp.array[int],
+    flex_rodedge_jnt: wp.array[int],
+    # Data in:
+    nefc_in: wp.array[int],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    sleep_metric_flex: bool,
+    world_can_sleep_in: wp.array[int],
+    # Data out:
+    tree_island_out: wp.array2d[int],
+    # Out:
+    island_parent_out: wp.array2d[int],
+  ):
+    """Unions awake dynamic trees of each metric-coupled flex (vertices, nodes, twist joints)."""
+    worldid, f = wp.tid()
+    if wp.static(enable_sleep):
+      if world_can_sleep_in[worldid] == 0:
+        return
+    if not flex_eff_possible[f]:
+      return
+    if nefc_in[worldid] == 0 and not sleep_metric_flex:
+      return
+    sleep_enabled = (opt_enableflags & types.EnableBit.SLEEP) != 0
+    use_interp = flex_interp[f] != 0
+    num = flex_nodenum[f] if use_interp else flex_vertnum[f]
+    adr = flex_nodeadr[f] if use_interp else flex_vertadr[f]
+    tree1 = int(-1)
+    for j in range(num):
+      b = flex_nodebodyid[adr + j] if use_interp else flex_vertbodyid[adr + j]
+      tree2 = body_treeid[b]
+      if tree2 < 0 or tree2 == tree1 or (sleep_enabled and tree_awake_in[worldid, tree2] == 0):
         continue
-      tree2 = body_treeid[jnt_bodyid[jnt]]
+      if tree1 < 0:
+        tree1 = tree2
+      else:
+        _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+    if flex_rod_has_twist[f]:
+      eadr = flex_rod_edgeadr[f]
+      for e in range(flex_rod_edgenum[f]):
+        jnt = flex_rodedge_jnt[eadr + e]
+        if jnt < 0:
+          continue
+        tree2 = body_treeid[jnt_bodyid[jnt]]
+        if tree2 < 0 or tree2 == tree1 or (sleep_enabled and tree_awake_in[worldid, tree2] == 0):
+          continue
+        if tree1 < 0:
+          tree1 = tree2
+        else:
+          _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+
+  return kernel
+
+
+@cache_kernel
+def _passive_contact_island_dsu(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_enableflags: int,
+    body_treeid: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_cellnum: wp.array[wp.vec3i],
+    flex_celladr: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_elemadr: wp.array[int],
+    flex_elemnum: wp.array[int],
+    flex_elemdataadr: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_vertbodyid: wp.array[int],
+    flex_cellempty: wp.array[bool],
+    flex_elem: wp.array[int],
+    flex_vert0: wp.array[wp.vec3],
+    flex_rod_has_twist: wp.array[bool],
+    flex_rod_edgeadr: wp.array[int],
+    flex_rod_edgenum: wp.array[int],
+    flex_rodedge_jnt: wp.array[int],
+    flex_elem_rodedge: wp.array[wp.vec2i],
+    flex_vert_rodelem: wp.array[int],
+    # Data in:
+    nefc_in: wp.array[int],
+    flexvert_xpos_in: wp.array2d[wp.vec3],
+    tree_awake_in: wp.array2d[int],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_flex_in: wp.array[wp.vec2i],
+    contact_elem_in: wp.array[wp.vec2i],
+    contact_vert_in: wp.array[wp.vec2i],
+    contact_worldid_in: wp.array[int],
+    contact_type_in: wp.array[int],
+    nacon_in: wp.array[int],
+    # In:
+    sleep_metric_flex: bool,
+    world_can_sleep_in: wp.array[int],
+    # Data out:
+    tree_island_out: wp.array2d[int],
+    # Out:
+    island_parent_out: wp.array2d[int],
+  ):
+    """Unions awake dynamic trees coupled by passive flex contacts under the discrete integrator."""
+    cid = wp.tid()
+    if cid >= nacon_in[0]:
+      return
+    if (contact_type_in[cid] & int(types.ContactType.PASSIVE)) == 0:
+      return
+    worldid = contact_worldid_in[cid]
+    if wp.static(enable_sleep):
+      if world_can_sleep_in[worldid] == 0:
+        return
+    if nefc_in[worldid] == 0 and not sleep_metric_flex:
+      return
+    sleep_enabled = (opt_enableflags & types.EnableBit.SLEEP) != 0
+    bodies0, bodies1 = _flex_contact_bodies(
+      jnt_bodyid,
+      geom_bodyid,
+      flex_dim,
+      flex_interp,
+      flex_cellnum,
+      flex_celladr,
+      flex_nodeadr,
+      flex_vertadr,
+      flex_elemadr,
+      flex_elemnum,
+      flex_elemdataadr,
+      flex_nodebodyid,
+      flex_vertbodyid,
+      flex_cellempty,
+      flex_elem,
+      flex_vert0,
+      flex_rod_has_twist,
+      flex_rod_edgeadr,
+      flex_rod_edgenum,
+      flex_rodedge_jnt,
+      flex_elem_rodedge,
+      flex_vert_rodelem,
+      flexvert_xpos_in,
+      contact_pos_in,
+      contact_geom_in,
+      contact_flex_in,
+      contact_elem_in,
+      contact_vert_in,
+      worldid,
+      cid,
+    )
+    tree1 = int(-1)
+    for k in range(8):
+      body = bodies0[k % 4] if k < 4 else bodies1[k % 4]
+      if body < 0:
+        continue
+      tree2 = body_treeid[body]
       if tree2 < 0 or tree2 == tree1 or (sleep_enabled and tree_awake_in[worldid, tree2] == 0):
         continue
       if tree1 < 0:
@@ -324,172 +491,61 @@ def _flex_island_dsu(
       else:
         _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
 
-
-@wp.kernel
-def _passive_contact_island_dsu(
-  # Model:
-  opt_enableflags: int,
-  body_treeid: wp.array[int],
-  jnt_bodyid: wp.array[int],
-  geom_bodyid: wp.array[int],
-  flex_dim: wp.array[int],
-  flex_interp: wp.array[int],
-  flex_cellnum: wp.array[wp.vec3i],
-  flex_celladr: wp.array[int],
-  flex_nodeadr: wp.array[int],
-  flex_vertadr: wp.array[int],
-  flex_elemadr: wp.array[int],
-  flex_elemnum: wp.array[int],
-  flex_elemdataadr: wp.array[int],
-  flex_nodebodyid: wp.array[int],
-  flex_vertbodyid: wp.array[int],
-  flex_cellempty: wp.array[bool],
-  flex_elem: wp.array[int],
-  flex_vert0: wp.array[wp.vec3],
-  flex_rod_has_twist: wp.array[bool],
-  flex_rod_edgeadr: wp.array[int],
-  flex_rod_edgenum: wp.array[int],
-  flex_rodedge_jnt: wp.array[int],
-  flex_elem_rodedge: wp.array[wp.vec2i],
-  flex_vert_rodelem: wp.array[int],
-  # Data in:
-  nefc_in: wp.array[int],
-  flexvert_xpos_in: wp.array2d[wp.vec3],
-  tree_awake_in: wp.array2d[int],
-  contact_pos_in: wp.array[wp.vec3],
-  contact_geom_in: wp.array[wp.vec2i],
-  contact_flex_in: wp.array[wp.vec2i],
-  contact_elem_in: wp.array[wp.vec2i],
-  contact_vert_in: wp.array[wp.vec2i],
-  contact_worldid_in: wp.array[int],
-  contact_type_in: wp.array[int],
-  nacon_in: wp.array[int],
-  # In:
-  sleep_metric_flex: bool,
-  # Data out:
-  tree_island_out: wp.array2d[int],
-  # Out:
-  island_parent_out: wp.array2d[int],
-):
-  """Unions awake dynamic trees coupled by passive flex contacts under the discrete integrator."""
-  cid = wp.tid()
-  if cid >= nacon_in[0]:
-    return
-  if (contact_type_in[cid] & int(types.ContactType.PASSIVE)) == 0:
-    return
-  worldid = contact_worldid_in[cid]
-  if nefc_in[worldid] == 0 and not sleep_metric_flex:
-    return
-  sleep_enabled = (opt_enableflags & types.EnableBit.SLEEP) != 0
-  bodies0, bodies1 = _flex_contact_bodies(
-    jnt_bodyid,
-    geom_bodyid,
-    flex_dim,
-    flex_interp,
-    flex_cellnum,
-    flex_celladr,
-    flex_nodeadr,
-    flex_vertadr,
-    flex_elemadr,
-    flex_elemnum,
-    flex_elemdataadr,
-    flex_nodebodyid,
-    flex_vertbodyid,
-    flex_cellempty,
-    flex_elem,
-    flex_vert0,
-    flex_rod_has_twist,
-    flex_rod_edgeadr,
-    flex_rod_edgenum,
-    flex_rodedge_jnt,
-    flex_elem_rodedge,
-    flex_vert_rodelem,
-    flexvert_xpos_in,
-    contact_pos_in,
-    contact_geom_in,
-    contact_flex_in,
-    contact_elem_in,
-    contact_vert_in,
-    worldid,
-    cid,
-  )
-  tree1 = int(-1)
-  for k in range(8):
-    body = bodies0[k % 4] if k < 4 else bodies1[k % 4]
-    if body < 0:
-      continue
-    tree2 = body_treeid[body]
-    if tree2 < 0 or tree2 == tree1 or (sleep_enabled and tree_awake_in[worldid, tree2] == 0):
-      continue
-    if tree1 < 0:
-      tree1 = tree2
-    else:
-      _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+  return kernel
 
 
-@wp.kernel
-def _island_dsu_metric_couplings(
-  # Model:
-  nactuator: int,
-  ntendon: int,
-  opt_disableflags: int,
-  opt_enableflags: int,
-  body_treeid: wp.array[int],
-  dof_treeid: wp.array[int],
-  site_bodyid: wp.array[int],
-  tendon_actuatorid: wp.array[int],
-  ten_J_rownnz: wp.array[int],
-  ten_J_rowadr: wp.array[int],
-  ten_J_colind: wp.array[int],
-  tendon_stiffness: wp.array2d[float],
-  tendon_stiffnesspoly: wp.array2d[wp.vec2],
-  tendon_damping: wp.array2d[float],
-  tendon_dampingpoly: wp.array2d[wp.vec2],
-  actuator_trntype: wp.array[int],
-  actuator_gaintype: wp.array[int],
-  actuator_biastype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  # Data in:
-  nefc_in: wp.array[int],
-  tree_awake_in: wp.array2d[int],
-  # Data out:
-  tree_island_out: wp.array2d[int],
-  # Out:
-  island_parent_out: wp.array2d[int],
-):
-  worldid, idx = wp.tid()
-  if nefc_in[worldid] == 0:
-    return
+@cache_kernel
+def _island_dsu_metric_couplings(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    nactuator: int,
+    ntendon: int,
+    opt_disableflags: int,
+    opt_enableflags: int,
+    body_treeid: wp.array[int],
+    dof_treeid: wp.array[int],
+    site_bodyid: wp.array[int],
+    tendon_actuatorid: wp.array[int],
+    ten_J_rownnz: wp.array[int],
+    ten_J_rowadr: wp.array[int],
+    ten_J_colind: wp.array[int],
+    tendon_stiffness: wp.array2d[float],
+    tendon_stiffnesspoly: wp.array2d[wp.vec2],
+    tendon_damping: wp.array2d[float],
+    tendon_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_gaintype: wp.array[int],
+    actuator_biastype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    # Data in:
+    nefc_in: wp.array[int],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    world_can_sleep_in: wp.array[int],
+    # Data out:
+    tree_island_out: wp.array2d[int],
+    # Out:
+    island_parent_out: wp.array2d[int],
+  ):
+    worldid, idx = wp.tid()
+    if wp.static(enable_sleep):
+      if world_can_sleep_in[worldid] == 0:
+        return
+    if nefc_in[worldid] == 0:
+      return
 
-  if idx < ntendon:
-    if support.eff_tendon_possible(
-      opt_disableflags,
-      tendon_actuatorid,
-      tendon_stiffness,
-      tendon_stiffnesspoly,
-      tendon_damping,
-      tendon_dampingpoly,
-      worldid,
-      idx,
-    ):
-      _union_tendon_trees(
-        opt_enableflags,
-        dof_treeid,
-        ten_J_rownnz,
-        ten_J_rowadr,
-        ten_J_colind,
-        tree_awake_in,
+    if idx < ntendon:
+      if support.eff_tendon_possible(
+        opt_disableflags,
+        tendon_actuatorid,
+        tendon_stiffness,
+        tendon_stiffnesspoly,
+        tendon_damping,
+        tendon_dampingpoly,
         worldid,
         idx,
-        tree_island_out,
-        island_parent_out,
-      )
-
-  if idx < nactuator:
-    if support.eff_actuator_possible(opt_disableflags, actuator_gaintype, actuator_biastype, idx):
-      trntype = actuator_trntype[idx]
-      trnid = actuator_trnid[idx]
-      if trntype == TrnType.TENDON:
+      ):
         _union_tendon_trees(
           opt_enableflags,
           dof_treeid,
@@ -498,242 +554,278 @@ def _island_dsu_metric_couplings(
           ten_J_colind,
           tree_awake_in,
           worldid,
-          trnid[0],
+          idx,
           tree_island_out,
           island_parent_out,
         )
-      elif trntype == TrnType.SITE or trntype == TrnType.SLIDERCRANK:
-        if trnid[1] >= 0:
-          tree1 = body_treeid[site_bodyid[trnid[0]]]
-          tree2 = body_treeid[site_bodyid[trnid[1]]]
-          if tree1 >= 0 and tree2 >= 0 and tree1 != tree2:
-            sleep_enabled = bool(opt_enableflags & EnableBit.SLEEP)
-            if not sleep_enabled or (tree_awake_in[worldid, tree1] != 0 and tree_awake_in[worldid, tree2] != 0):
-              _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+
+    if idx < nactuator:
+      if support.eff_actuator_possible(opt_disableflags, actuator_gaintype, actuator_biastype, idx):
+        trntype = actuator_trntype[idx]
+        trnid = actuator_trnid[idx]
+        if trntype == TrnType.TENDON:
+          _union_tendon_trees(
+            opt_enableflags,
+            dof_treeid,
+            ten_J_rownnz,
+            ten_J_rowadr,
+            ten_J_colind,
+            tree_awake_in,
+            worldid,
+            trnid[0],
+            tree_island_out,
+            island_parent_out,
+          )
+        elif trntype == TrnType.SITE or trntype == TrnType.SLIDERCRANK:
+          if trnid[1] >= 0:
+            tree1 = body_treeid[site_bodyid[trnid[0]]]
+            tree2 = body_treeid[site_bodyid[trnid[1]]]
+            if tree1 >= 0 and tree2 >= 0 and tree1 != tree2:
+              sleep_enabled = bool(opt_enableflags & EnableBit.SLEEP)
+              if not sleep_enabled or (tree_awake_in[worldid, tree1] != 0 and tree_awake_in[worldid, tree2] != 0):
+                _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+
+  return kernel
 
 
-@wp.kernel(module="unique", enable_backward=False)
-def _island_dsu(
-  # Model:
-  nv: int,
-  opt_enableflags: int,
-  body_treeid: wp.array[int],
-  jnt_dofadr: wp.array[int],
-  jnt_bodyid: wp.array[int],
-  dof_treeid: wp.array[int],
-  geom_bodyid: wp.array[int],
-  site_bodyid: wp.array[int],
-  flex_dim: wp.array[int],
-  flex_interp: wp.array[int],
-  flex_cellnum: wp.array[wp.vec3i],
-  flex_celladr: wp.array[int],
-  flex_nodeadr: wp.array[int],
-  flex_vertadr: wp.array[int],
-  flex_elemadr: wp.array[int],
-  flex_elemnum: wp.array[int],
-  flex_elemdataadr: wp.array[int],
-  flex_nodebodyid: wp.array[int],
-  flex_vertbodyid: wp.array[int],
-  flex_cellempty: wp.array[bool],
-  flex_elem: wp.array[int],
-  flex_vert0: wp.array[wp.vec3],
-  eq_type: wp.array[int],
-  eq_obj1id: wp.array[int],
-  eq_obj2id: wp.array[int],
-  eq_objtype: wp.array[int],
-  is_sparse: bool,
-  flex_rod_has_twist: wp.array[bool],
-  flex_rod_edgeadr: wp.array[int],
-  flex_rod_edgenum: wp.array[int],
-  flex_rodedge_jnt: wp.array[int],
-  flex_elem_rodedge: wp.array[wp.vec2i],
-  flex_vert_rodelem: wp.array[int],
-  # Data in:
-  nefc_in: wp.array[int],
-  flexvert_xpos_in: wp.array2d[wp.vec3],
-  tree_awake_in: wp.array2d[int],
-  contact_pos_in: wp.array[wp.vec3],
-  contact_geom_in: wp.array[wp.vec2i],
-  contact_flex_in: wp.array[wp.vec2i],
-  contact_elem_in: wp.array[wp.vec2i],
-  contact_vert_in: wp.array[wp.vec2i],
-  efc_type_in: wp.array2d[int],
-  efc_id_in: wp.array2d[int],
-  efc_J_rownnz_in: wp.array2d[int],
-  efc_J_rowadr_in: wp.array2d[int],
-  efc_J_colind_in: wp.array3d[int],
-  efc_J_in: wp.array3d[float],
-  njmax_in: int,
-  # In:
-  chunk_size: int,
-  # Data out:
-  tree_island_out: wp.array2d[int],
-  # Out:
-  island_parent_out: wp.array2d[int],
-):
-  """Process one chunk of one world's active EFC prefix with one strided CUDA warp.
+@cache_kernel
+def _island_dsu(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    nv: int,
+    opt_enableflags: int,
+    body_treeid: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    dof_treeid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    site_bodyid: wp.array[int],
+    flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_cellnum: wp.array[wp.vec3i],
+    flex_celladr: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_elemadr: wp.array[int],
+    flex_elemnum: wp.array[int],
+    flex_elemdataadr: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_vertbodyid: wp.array[int],
+    flex_cellempty: wp.array[bool],
+    flex_elem: wp.array[int],
+    flex_vert0: wp.array[wp.vec3],
+    eq_type: wp.array[int],
+    eq_obj1id: wp.array[int],
+    eq_obj2id: wp.array[int],
+    eq_objtype: wp.array[int],
+    is_sparse: bool,
+    flex_rod_has_twist: wp.array[bool],
+    flex_rod_edgeadr: wp.array[int],
+    flex_rod_edgenum: wp.array[int],
+    flex_rodedge_jnt: wp.array[int],
+    flex_elem_rodedge: wp.array[wp.vec2i],
+    flex_vert_rodelem: wp.array[int],
+    # Data in:
+    nefc_in: wp.array[int],
+    flexvert_xpos_in: wp.array2d[wp.vec3],
+    tree_awake_in: wp.array2d[int],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_flex_in: wp.array[wp.vec2i],
+    contact_elem_in: wp.array[wp.vec2i],
+    contact_vert_in: wp.array[wp.vec2i],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    njmax_in: int,
+    # In:
+    chunk_size: int,
+    world_can_sleep_in: wp.array[int],
+    # Data out:
+    tree_island_out: wp.array2d[int],
+    # Out:
+    island_parent_out: wp.array2d[int],
+  ):
+    """Process one chunk of one world's active EFC prefix with one strided CUDA warp.
 
-  Blocks are laid out over (world, chunk) rather than world alone, so resident
-  parallelism tracks total constraint capacity instead of batch size. A single world
-  with a long prefix fills the device the same way a large batch of short ones does.
-  """
-  worldid, chunkid, lane = wp.tid()
-  sleep_enabled = (opt_enableflags & types.EnableBit.SLEEP) != 0
-  chunk_beg = chunkid * chunk_size
-  chunk_end = wp.min(chunk_beg + chunk_size, wp.min(njmax_in, nefc_in[worldid]))
-  for efcid in range(chunk_beg + lane, chunk_end, wp.block_dim()):
-    efc_type = efc_type_in[worldid, efcid]
-    efc_id = efc_id_in[worldid, efcid]
-    repeated = is_repeated_fixed_support_efc(efc_type_in, efc_id_in, worldid, efcid)
-    tree0 = int(-1)
-    tree1 = int(-1)
-    use_generic = int(0)
+    Blocks are laid out over (world, chunk) rather than world alone, so resident
+    parallelism tracks total constraint capacity instead of batch size. A single world
+    with a long prefix fills the device the same way a large batch of short ones does.
+    """
+    worldid, chunkid, lane = wp.tid()
+    if wp.static(enable_sleep):
+      if world_can_sleep_in[worldid] == 0:
+        return
+    sleep_enabled = (opt_enableflags & types.EnableBit.SLEEP) != 0
+    chunk_beg = chunkid * chunk_size
+    chunk_end = wp.min(chunk_beg + chunk_size, wp.min(njmax_in, nefc_in[worldid]))
+    for efcid in range(chunk_beg + lane, chunk_end, wp.block_dim()):
+      efc_type = efc_type_in[worldid, efcid]
+      efc_id = efc_id_in[worldid, efcid]
+      repeated = is_repeated_fixed_support_efc(efc_type_in, efc_id_in, worldid, efcid)
+      tree0 = int(-1)
+      tree1 = int(-1)
+      use_generic = int(0)
 
-    if efc_type == ConstraintType.EQUALITY:
-      eq_t = eq_type[efc_id]
-      if eq_t == EqType.CONNECT or eq_t == EqType.WELD:
+      if efc_type == ConstraintType.EQUALITY:
+        eq_t = eq_type[efc_id]
+        if eq_t == EqType.CONNECT or eq_t == EqType.WELD:
+          if repeated:
+            continue
+          body0 = eq_obj1id[efc_id]
+          body1 = eq_obj2id[efc_id]
+          if eq_objtype[efc_id] == ObjType.SITE:
+            body0 = site_bodyid[body0]
+            body1 = site_bodyid[body1]
+          tree0 = body_treeid[body0]
+          tree1 = body_treeid[body1]
+        else:
+          use_generic = 1
+      elif efc_type == ConstraintType.FRICTION_DOF:
         if repeated:
           continue
-        body0 = eq_obj1id[efc_id]
-        body1 = eq_obj2id[efc_id]
-        if eq_objtype[efc_id] == ObjType.SITE:
-          body0 = site_bodyid[body0]
-          body1 = site_bodyid[body1]
-        tree0 = body_treeid[body0]
-        tree1 = body_treeid[body1]
+        tree0 = dof_treeid[efc_id]
+      elif efc_type == ConstraintType.LIMIT_JOINT:
+        if repeated:
+          continue
+        tree0 = dof_treeid[jnt_dofadr[efc_id]]
+      elif (
+        efc_type == ConstraintType.CONTACT_FRICTIONLESS
+        or efc_type == ConstraintType.CONTACT_PYRAMIDAL
+        or efc_type == ConstraintType.CONTACT_ELLIPTIC
+      ):
+        if repeated:
+          continue
+        geom_pair = contact_geom_in[efc_id]
+        if geom_pair[0] >= 0 and geom_pair[1] >= 0:
+          tree0 = body_treeid[geom_bodyid[geom_pair[0]]]
+          tree1 = body_treeid[geom_bodyid[geom_pair[1]]]
+        else:
+          # flex: union the trees of the bodies of both sides
+          bodies0, bodies1 = _flex_contact_bodies(
+            jnt_bodyid,
+            geom_bodyid,
+            flex_dim,
+            flex_interp,
+            flex_cellnum,
+            flex_celladr,
+            flex_nodeadr,
+            flex_vertadr,
+            flex_elemadr,
+            flex_elemnum,
+            flex_elemdataadr,
+            flex_nodebodyid,
+            flex_vertbodyid,
+            flex_cellempty,
+            flex_elem,
+            flex_vert0,
+            flex_rod_has_twist,
+            flex_rod_edgeadr,
+            flex_rod_edgenum,
+            flex_rodedge_jnt,
+            flex_elem_rodedge,
+            flex_vert_rodelem,
+            flexvert_xpos_in,
+            contact_pos_in,
+            contact_geom_in,
+            contact_flex_in,
+            contact_elem_in,
+            contact_vert_in,
+            worldid,
+            efc_id,
+          )
+          first_tree = int(-1)
+          for k in range(8):
+            body = bodies0[k % 4]
+            if k >= 4:
+              body = bodies1[k % 4]
+            if body < 0:
+              continue
+            tree = body_treeid[body]
+            if tree < 0 or (sleep_enabled and tree_awake_in[worldid, tree] == 0):
+              continue
+            if first_tree < 0:
+              first_tree = tree
+              _dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
+            elif tree != first_tree:
+              _dsu_union(island_parent_out, worldid, first_tree, tree, tree_island_out)
+          continue
       else:
         use_generic = 1
-    elif efc_type == ConstraintType.FRICTION_DOF:
-      if repeated:
-        continue
-      tree0 = dof_treeid[efc_id]
-    elif efc_type == ConstraintType.LIMIT_JOINT:
-      if repeated:
-        continue
-      tree0 = dof_treeid[jnt_dofadr[efc_id]]
-    elif (
-      efc_type == ConstraintType.CONTACT_FRICTIONLESS
-      or efc_type == ConstraintType.CONTACT_PYRAMIDAL
-      or efc_type == ConstraintType.CONTACT_ELLIPTIC
-    ):
-      if repeated:
-        continue
-      geom_pair = contact_geom_in[efc_id]
-      if geom_pair[0] >= 0 and geom_pair[1] >= 0:
-        tree0 = body_treeid[geom_bodyid[geom_pair[0]]]
-        tree1 = body_treeid[geom_bodyid[geom_pair[1]]]
-      else:
-        # flex: union the trees of the bodies of both sides
-        bodies0, bodies1 = _flex_contact_bodies(
-          jnt_bodyid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          contact_pos_in,
-          contact_geom_in,
-          contact_flex_in,
-          contact_elem_in,
-          contact_vert_in,
-          worldid,
-          efc_id,
-        )
-        first_tree = int(-1)
-        for k in range(8):
-          body = bodies0[k % 4]
-          if k >= 4:
-            body = bodies1[k % 4]
-          if body < 0:
-            continue
-          tree = body_treeid[body]
-          if tree < 0 or (sleep_enabled and tree_awake_in[worldid, tree] == 0):
-            continue
-          if first_tree < 0:
-            first_tree = tree
-            _dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
-          elif tree != first_tree:
-            _dsu_union(island_parent_out, worldid, first_tree, tree, tree_island_out)
-        continue
-    else:
-      use_generic = 1
 
-    if use_generic == 0:
-      if sleep_enabled:
-        if tree0 >= 0 and tree_awake_in[worldid, tree0] == 0:
-          tree0 = -1
-        if tree1 >= 0 and tree_awake_in[worldid, tree1] == 0:
-          tree1 = -1
-      _dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
-      continue
+      if use_generic == 0:
+        if sleep_enabled:
+          if tree0 >= 0 and tree_awake_in[worldid, tree0] == 0:
+            tree0 = -1
+          if tree1 >= 0 and tree_awake_in[worldid, tree1] == 0:
+            tree1 = -1
+        _dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
+        continue
 
-    first_tree = int(-1)
-    count = nv
-    rowadr = int(0)
-    if is_sparse:
-      count = efc_J_rownnz_in[worldid, efcid]
-      rowadr = efc_J_rowadr_in[worldid, efcid]
-
-    for index in range(count):
-      dof = index
+      first_tree = int(-1)
+      count = nv
+      rowadr = int(0)
       if is_sparse:
-        dof = efc_J_colind_in[worldid, 0, rowadr + index]
-      elif efc_J_in[worldid, efcid, dof] == 0.0:
-        continue
-      tree = dof_treeid[dof]
-      if tree < 0 or (sleep_enabled and tree_awake_in[worldid, tree] == 0):
-        continue
-      if first_tree < 0:
-        first_tree = tree
-        _dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
-      else:
-        _dsu_union(island_parent_out, worldid, first_tree, tree, tree_island_out)
+        count = efc_J_rownnz_in[worldid, efcid]
+        rowadr = efc_J_rowadr_in[worldid, efcid]
+
+      for index in range(count):
+        dof = index
+        if is_sparse:
+          dof = efc_J_colind_in[worldid, 0, rowadr + index]
+        elif efc_J_in[worldid, efcid, dof] == 0.0:
+          continue
+        tree = dof_treeid[dof]
+        if tree < 0 or (sleep_enabled and tree_awake_in[worldid, tree] == 0):
+          continue
+        if first_tree < 0:
+          first_tree = tree
+          _dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
+        else:
+          _dsu_union(island_parent_out, worldid, first_tree, tree, tree_island_out)
+
+  return kernel
 
 
-@wp.kernel
-def _finalize_dsu(
-  # Model:
-  ntree: int,
-  # In:
-  island_parent_in: wp.array2d[int],
-  # Data out:
-  nisland_out: wp.array[int],
-  tree_island_out: wp.array2d[int],
-):
-  """Number islands in ascending tree order and propagate labels in one pass.
+@cache_kernel
+def _finalize_dsu(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    ntree: int,
+    # In:
+    island_parent_in: wp.array2d[int],
+    world_can_sleep_in: wp.array[int],
+    # Data out:
+    nisland_out: wp.array[int],
+    tree_island_out: wp.array2d[int],
+  ):
+    """Number islands in ascending tree order and propagate labels in one pass.
 
-  Because _dsu_union hooks higher roots to lower roots, parent(treeid) <= treeid. Therefore
-  by the time the loop visits treeid, its parent has already been visited and assigned its
-  final island label in tree_island_out[worldid, parent].
-  """
-  worldid = wp.tid()
-  nisland = int(0)
-  for treeid in range(ntree):
-    if tree_island_out[worldid, treeid] >= 0:
-      parent = island_parent_in[worldid, treeid]
-      if parent == treeid:
-        tree_island_out[worldid, treeid] = nisland
-        nisland += 1
-      else:
-        tree_island_out[worldid, treeid] = tree_island_out[worldid, parent]
-  nisland_out[worldid] = nisland
+    Because _dsu_union hooks higher roots to lower roots, parent(treeid) <= treeid. Therefore
+    by the time the loop visits treeid, its parent has already been visited and assigned its
+    final island label in tree_island_out[worldid, parent].
+    """
+    worldid = wp.tid()
+    if wp.static(enable_sleep):
+      if world_can_sleep_in[worldid] == 0:
+        return
+    nisland = int(0)
+    for treeid in range(ntree):
+      if tree_island_out[worldid, treeid] >= 0:
+        parent = island_parent_in[worldid, treeid]
+        if parent == treeid:
+          tree_island_out[worldid, treeid] = nisland
+          nisland += 1
+        else:
+          tree_island_out[worldid, treeid] = tree_island_out[worldid, parent]
+    nisland_out[worldid] = nisland
+
+  return kernel
 
 
 # Smallest EFC chunk worth its own block, and the resident-block count worth reaching for.
@@ -742,7 +834,7 @@ _DSU_TARGET_BLOCKS = 2048
 
 
 @event_scope
-def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int]):
+def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int], skip_no_sleep: bool = False):
   """Discover islands with EFC-parallel atomic minimum-root hooks.
 
   `island_parent` is the (nworld, ntree) disjoint-set workspace, owned by the caller.
@@ -753,179 +845,203 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int]):
   max_chunks = max(1, -(-d.njmax // _DSU_MIN_CHUNK))
   nchunk = min(max(1, -(-_DSU_TARGET_BLOCKS // d.nworld)), max_chunks)
   chunk_size = -(-d.njmax // nchunk)
-  wp.launch(
-    _reset_dsu,
-    dim=(d.nworld, m.ntree),
-    inputs=[d.nisland, d.tree_island, island_parent],
-  )
-  if m.nflex > 0:
-    has_passive = not ((m.opt.disableflags & types.DisableBit.SPRING) and (m.opt.disableflags & types.DisableBit.DAMPER))
-    sleep_metric_flex = (
-      bool(m.opt.enableflags & types.EnableBit.SLEEP) and m.opt.integrator == types.IntegratorType.DISCRETE and has_passive
-    )
+  skip_worlds = skip_no_sleep and bool(m.opt.enableflags & EnableBit.SLEEP)
+  if skip_worlds:
+    world_can_sleep = wp.empty(d.nworld, dtype=int)
+    any_can_sleep = wp.zeros(1, dtype=int)
     wp.launch(
-      _flex_island_dsu,
-      dim=(d.nworld, m.nflex),
-      inputs=[
-        m.opt.enableflags,
-        m.body_treeid,
-        m.jnt_bodyid,
-        m.flex_interp,
-        m.flex_nodeadr,
-        m.flex_nodenum,
-        m.flex_vertadr,
-        m.flex_vertnum,
-        m.flex_nodebodyid,
-        m.flex_vertbodyid,
-        m.flex_rod_has_twist,
-        m.flex_eff_possible,
-        m.flex_rod_edgeadr,
-        m.flex_rod_edgenum,
-        m.flex_rodedge_jnt,
-        d.nefc,
-        d.tree_awake,
-        sleep_metric_flex,
-      ],
-      outputs=[d.tree_island, island_parent],
+      _world_can_sleep,
+      dim=d.nworld,
+      inputs=[m.ntree, m.tree_sleep_policy, d.tree_awake],
+      outputs=[d.nisland, d.tree_island, world_can_sleep, any_can_sleep],
     )
-    if m.opt.integrator == types.IntegratorType.DISCRETE and passive.flex_passive_contact(m):
+  else:
+    world_can_sleep = d.nisland
+    any_can_sleep = None
+
+  def _run_dsu():
+    wp.launch(
+      _reset_dsu,
+      dim=(d.nworld, m.ntree),
+      inputs=[d.nisland, d.tree_island, island_parent],
+    )
+    if m.nflex > 0:
+      has_passive = not ((m.opt.disableflags & types.DisableBit.SPRING) and (m.opt.disableflags & types.DisableBit.DAMPER))
+      sleep_metric_flex = (
+        bool(m.opt.enableflags & types.EnableBit.SLEEP) and m.opt.integrator == types.IntegratorType.DISCRETE and has_passive
+      )
       wp.launch(
-        _passive_contact_island_dsu,
-        dim=d.naconmax,
+        _flex_island_dsu(skip_worlds),
+        dim=(d.nworld, m.nflex),
         inputs=[
           m.opt.enableflags,
           m.body_treeid,
           m.jnt_bodyid,
-          m.geom_bodyid,
-          m.flex_dim,
           m.flex_interp,
-          m.flex_cellnum,
-          m.flex_celladr,
           m.flex_nodeadr,
+          m.flex_nodenum,
           m.flex_vertadr,
-          m.flex_elemadr,
-          m.flex_elemnum,
-          m.flex_elemdataadr,
+          m.flex_vertnum,
           m.flex_nodebodyid,
           m.flex_vertbodyid,
-          m.flex_cellempty,
-          m.flex_elem,
-          m.flex_vert0,
           m.flex_rod_has_twist,
+          m.flex_eff_possible,
           m.flex_rod_edgeadr,
           m.flex_rod_edgenum,
           m.flex_rodedge_jnt,
-          m.flex_elem_rodedge,
-          m.flex_vert_rodelem,
           d.nefc,
-          d.flexvert_xpos,
           d.tree_awake,
-          d.contact.pos,
-          d.contact.geom,
-          d.contact.flex,
-          d.contact.elem,
-          d.contact.vert,
-          d.contact.worldid,
-          d.contact.type,
-          d.nacon,
           sleep_metric_flex,
+          world_can_sleep,
         ],
         outputs=[d.tree_island, island_parent],
       )
+      if m.opt.integrator == types.IntegratorType.DISCRETE and passive.flex_passive_contact(m):
+        wp.launch(
+          _passive_contact_island_dsu(skip_worlds),
+          dim=d.naconmax,
+          inputs=[
+            m.opt.enableflags,
+            m.body_treeid,
+            m.jnt_bodyid,
+            m.geom_bodyid,
+            m.flex_dim,
+            m.flex_interp,
+            m.flex_cellnum,
+            m.flex_celladr,
+            m.flex_nodeadr,
+            m.flex_vertadr,
+            m.flex_elemadr,
+            m.flex_elemnum,
+            m.flex_elemdataadr,
+            m.flex_nodebodyid,
+            m.flex_vertbodyid,
+            m.flex_cellempty,
+            m.flex_elem,
+            m.flex_vert0,
+            m.flex_rod_has_twist,
+            m.flex_rod_edgeadr,
+            m.flex_rod_edgenum,
+            m.flex_rodedge_jnt,
+            m.flex_elem_rodedge,
+            m.flex_vert_rodelem,
+            d.nefc,
+            d.flexvert_xpos,
+            d.tree_awake,
+            d.contact.pos,
+            d.contact.geom,
+            d.contact.flex,
+            d.contact.elem,
+            d.contact.vert,
+            d.contact.worldid,
+            d.contact.type,
+            d.nacon,
+            sleep_metric_flex,
+            world_can_sleep,
+          ],
+          outputs=[d.tree_island, island_parent],
+        )
 
-  wp.launch_tiled(
-    _island_dsu,
-    dim=(d.nworld, nchunk),
-    inputs=[
-      m.nv,
-      m.opt.enableflags,
-      m.body_treeid,
-      m.jnt_dofadr,
-      m.jnt_bodyid,
-      m.dof_treeid,
-      m.geom_bodyid,
-      m.site_bodyid,
-      m.flex_dim,
-      m.flex_interp,
-      m.flex_cellnum,
-      m.flex_celladr,
-      m.flex_nodeadr,
-      m.flex_vertadr,
-      m.flex_elemadr,
-      m.flex_elemnum,
-      m.flex_elemdataadr,
-      m.flex_nodebodyid,
-      m.flex_vertbodyid,
-      m.flex_cellempty,
-      m.flex_elem,
-      m.flex_vert0,
-      m.eq_type,
-      m.eq_obj1id,
-      m.eq_obj2id,
-      m.eq_objtype,
-      m.is_sparse,
-      m.flex_rod_has_twist,
-      m.flex_rod_edgeadr,
-      m.flex_rod_edgenum,
-      m.flex_rodedge_jnt,
-      m.flex_elem_rodedge,
-      m.flex_vert_rodelem,
-      d.nefc,
-      d.flexvert_xpos,
-      d.tree_awake,
-      d.contact.pos,
-      d.contact.geom,
-      d.contact.flex,
-      d.contact.elem,
-      d.contact.vert,
-      d.efc.type,
-      d.efc.id,
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.njmax,
-      chunk_size,
-      d.tree_island,
-      island_parent,
-    ],
-    block_dim=types.BlockDim.island_dsu,
-  )
-  if m.opt.integrator == IntegratorType.DISCRETE and (m.has_tendon_stiffness or m.has_tendon_damping or m.has_efm_actuator):
-    wp.launch(
-      _island_dsu_metric_couplings,
-      dim=(d.nworld, max(m.ntendon, m.nactuator)),
+    wp.launch_tiled(
+      _island_dsu(skip_worlds),
+      dim=(d.nworld, nchunk),
       inputs=[
-        m.nactuator,
-        m.ntendon,
-        m.opt.disableflags,
+        m.nv,
         m.opt.enableflags,
         m.body_treeid,
+        m.jnt_dofadr,
+        m.jnt_bodyid,
         m.dof_treeid,
+        m.geom_bodyid,
         m.site_bodyid,
-        m.tendon_actuatorid,
-        m.ten_J_rownnz,
-        m.ten_J_rowadr,
-        m.ten_J_colind,
-        m.tendon_stiffness,
-        m.tendon_stiffnesspoly,
-        m.tendon_damping,
-        m.tendon_dampingpoly,
-        m.actuator_trntype,
-        m.actuator_gaintype,
-        m.actuator_biastype,
-        m.actuator_trnid,
+        m.flex_dim,
+        m.flex_interp,
+        m.flex_cellnum,
+        m.flex_celladr,
+        m.flex_nodeadr,
+        m.flex_vertadr,
+        m.flex_elemadr,
+        m.flex_elemnum,
+        m.flex_elemdataadr,
+        m.flex_nodebodyid,
+        m.flex_vertbodyid,
+        m.flex_cellempty,
+        m.flex_elem,
+        m.flex_vert0,
+        m.eq_type,
+        m.eq_obj1id,
+        m.eq_obj2id,
+        m.eq_objtype,
+        m.is_sparse,
+        m.flex_rod_has_twist,
+        m.flex_rod_edgeadr,
+        m.flex_rod_edgenum,
+        m.flex_rodedge_jnt,
+        m.flex_elem_rodedge,
+        m.flex_vert_rodelem,
         d.nefc,
+        d.flexvert_xpos,
         d.tree_awake,
+        d.contact.pos,
+        d.contact.geom,
+        d.contact.flex,
+        d.contact.elem,
+        d.contact.vert,
+        d.efc.type,
+        d.efc.id,
+        d.efc.J_rownnz,
+        d.efc.J_rowadr,
+        d.efc.J_colind,
+        d.efc.J,
+        d.njmax,
+        chunk_size,
+        world_can_sleep,
+        d.tree_island,
+        island_parent,
       ],
-      outputs=[d.tree_island, island_parent],
+      block_dim=types.BlockDim.island_dsu,
     )
-  wp.launch(
-    _finalize_dsu,
-    dim=d.nworld,
-    inputs=[m.ntree, island_parent],
-    outputs=[d.nisland, d.tree_island],
-  )
+    if m.opt.integrator == IntegratorType.DISCRETE and (m.has_tendon_stiffness or m.has_tendon_damping or m.has_efm_actuator):
+      wp.launch(
+        _island_dsu_metric_couplings(skip_worlds),
+        dim=(d.nworld, max(m.ntendon, m.nactuator)),
+        inputs=[
+          m.nactuator,
+          m.ntendon,
+          m.opt.disableflags,
+          m.opt.enableflags,
+          m.body_treeid,
+          m.dof_treeid,
+          m.site_bodyid,
+          m.tendon_actuatorid,
+          m.ten_J_rownnz,
+          m.ten_J_rowadr,
+          m.ten_J_colind,
+          m.tendon_stiffness,
+          m.tendon_stiffnesspoly,
+          m.tendon_damping,
+          m.tendon_dampingpoly,
+          m.actuator_trntype,
+          m.actuator_gaintype,
+          m.actuator_biastype,
+          m.actuator_trnid,
+          d.nefc,
+          d.tree_awake,
+          world_can_sleep,
+        ],
+        outputs=[d.tree_island, island_parent],
+      )
+    wp.launch(
+      _finalize_dsu(skip_worlds),
+      dim=d.nworld,
+      inputs=[m.ntree, island_parent, world_can_sleep],
+      outputs=[d.nisland, d.tree_island],
+    )
+
+  if any_can_sleep is not None and m.opt.graph_conditional and wp.get_device().is_cuda:
+    wp.capture_if(any_can_sleep, on_true=_run_dsu)
+  else:
+    _run_dsu()
 
 
 @wp.kernel
@@ -940,7 +1056,7 @@ def _zero_island_counts(
 
 
 @event_scope
-def island(m: types.Model, d: types.Data):
+def island(m: types.Model, d: types.Data, skip_no_sleep: bool = False):
   """Discover constraint islands."""
   if m.ntree == 0:
     wp.launch(
@@ -950,7 +1066,7 @@ def island(m: types.Model, d: types.Data):
     )
     return
 
-  direct_dsu(m, d, wp.empty((d.nworld, m.ntree), dtype=int))
+  direct_dsu(m, d, wp.empty((d.nworld, m.ntree), dtype=int), skip_no_sleep=skip_no_sleep)
 
 
 @wp.kernel
@@ -958,12 +1074,15 @@ def _island_count_dofs(
   # Model:
   dof_treeid: wp.array[int],
   # Data in:
+  nisland_in: wp.array[int],
   tree_island_in: wp.array2d[int],
   # Data out:
   dof_island_out: wp.array2d[int],
   island_nv_out: wp.array2d[int],
 ):
   worldid, dofid = wp.tid()
+  if nisland_in[worldid] == 0:
+    return
 
   island_id = tree_island_in[worldid, dof_treeid[dofid]]
   dof_island_out[worldid, dofid] = island_id
@@ -1011,6 +1130,7 @@ def _island_map_dofs(
   tree_dofadr: wp.array[int],
   tree_dofnum: wp.array[int],
   # Data in:
+  nisland_in: wp.array[int],
   nidof_in: wp.array[int],
   tree_island_in: wp.array2d[int],
   island_idofadr_in: wp.array2d[int],
@@ -1029,6 +1149,11 @@ def _island_map_dofs(
   without a serial per-world scan.
   """
   worldid, dofid = wp.tid()
+
+  if nisland_in[worldid] == 0:
+    map_dof2idof_out[worldid, dofid] = dofid
+    map_idof2dof_out[worldid, dofid] = dofid
+    return
 
   tree = dof_treeid[dofid]
   island_id = tree_island_in[worldid, tree]
@@ -1148,6 +1273,7 @@ def _island_count_constraints(
   flex_vert_rodelem: wp.array[int],
   # Data in:
   nefc_in: wp.array[int],
+  nisland_in: wp.array[int],
   flexvert_xpos_in: wp.array2d[wp.vec3],
   contact_pos_in: wp.array[wp.vec3],
   contact_geom_in: wp.array[wp.vec2i],
@@ -1171,7 +1297,7 @@ def _island_count_constraints(
   """Compute the first non-negative tree for each constraint and count constraints per island."""
   worldid, efcid = wp.tid()
 
-  if efcid >= wp.min(njmax_in, nefc_in[worldid]):
+  if nisland_in[worldid] == 0 or efcid >= wp.min(njmax_in, nefc_in[worldid]):
     return
 
   efc_type = efc_type_in[worldid, efcid]
@@ -1370,27 +1496,7 @@ def _init_efc_arrays(
   iefc_islandid_out[worldid, efcid] = -1
 
 
-@event_scope
-def compute_island_mapping(m: types.Model, d: types.Data):
-  """Compute DOF/constraint island mappings after island discovery.
-
-  Populates d.dof_island, d.efc.island, d.island_idofadr, d.island_dofadr,
-  d.island_nv, d.island_nefc, d.island_ne, d.island_nf, d.island_iefcadr,
-  d.nidof, d.map_dof2idof, d.map_idof2dof, d.dof_islandid, d.map_efc2iefc,
-  d.map_iefc2efc, d.efc_islandid.
-
-  Args:
-    m: Model.
-    d: Data.
-  """
-  # Ensure dof_islandid / efc_islandid are allocated at the right shape
-  if d.dof_islandid.shape[1] != m.nv:
-    d.dof_islandid = wp.empty((d.nworld, m.nv), dtype=int)
-  if d.efc_islandid.shape[1] != d.njmax:
-    d.efc_islandid = wp.empty((d.nworld, d.njmax), dtype=int)
-  if d.island_idofadr.shape[1] != m.ntree:
-    d.island_idofadr = wp.empty((d.nworld, m.ntree), dtype=int)
-
+def _compute_island_mapping_body(m: types.Model, d: types.Data):
   wp.launch(
     _init_island_arrays,
     dim=(d.nworld, m.ntree),
@@ -1423,7 +1529,7 @@ def compute_island_mapping(m: types.Model, d: types.Data):
   wp.launch(
     _island_count_dofs,
     dim=(d.nworld, m.nv),
-    inputs=[m.dof_treeid, d.tree_island],
+    inputs=[m.dof_treeid, d.nisland, d.tree_island],
     outputs=[d.dof_island, d.island_nv],
   )
 
@@ -1465,6 +1571,7 @@ def compute_island_mapping(m: types.Model, d: types.Data):
       m.flex_elem_rodedge,
       m.flex_vert_rodelem,
       d.nefc,
+      d.nisland,
       d.flexvert_xpos,
       d.contact.pos,
       d.contact.geom,
@@ -1495,7 +1602,7 @@ def compute_island_mapping(m: types.Model, d: types.Data):
   wp.launch(
     _island_map_dofs,
     dim=(d.nworld, m.nv),
-    inputs=[m.dof_treeid, m.tree_dofadr, m.tree_dofnum, d.nidof, d.tree_island, d.island_idofadr],
+    inputs=[m.dof_treeid, m.tree_dofadr, m.tree_dofnum, d.nisland, d.nidof, d.tree_island, d.island_idofadr],
     outputs=[d.island_dofadr, d.map_dof2idof, d.map_idof2dof, d.dof_islandid],
   )
 
@@ -1508,6 +1615,41 @@ def compute_island_mapping(m: types.Model, d: types.Data):
   )
 
 
+@event_scope
+def compute_island_mapping(m: types.Model, d: types.Data):
+  """Compute DOF/constraint island mappings after island discovery.
+
+  Populates d.dof_island, d.efc.island, d.island_idofadr, d.island_dofadr,
+  d.island_nv, d.island_nefc, d.island_ne, d.island_nf, d.island_iefcadr,
+  d.nidof, d.map_dof2idof, d.map_idof2dof, d.dof_islandid, d.map_efc2iefc,
+  d.map_iefc2efc, d.efc_islandid.
+
+  Args:
+    m: Model.
+    d: Data.
+  """
+  # Ensure dof_islandid / efc_islandid are allocated at the right shape
+  if d.dof_islandid.shape[1] != m.nv:
+    d.dof_islandid = wp.empty((d.nworld, m.nv), dtype=int)
+  if d.efc_islandid.shape[1] != d.njmax:
+    d.efc_islandid = wp.empty((d.nworld, d.njmax), dtype=int)
+  if d.island_idofadr.shape[1] != m.ntree:
+    d.island_idofadr = wp.empty((d.nworld, m.ntree), dtype=int)
+
+  if m.opt.graph_conditional and wp.get_device().is_cuda:
+    any_island = wp.zeros(1, dtype=int)
+    wp.launch(
+      _any_island,
+      dim=d.nworld,
+      inputs=[d.nisland],
+      outputs=[d.nidof, any_island],
+    )
+    wp.capture_if(any_island, on_true=_compute_island_mapping_body, m=m, d=d)
+    return
+
+  _compute_island_mapping_body(m, d)
+
+
 # Active-DOF compaction (nvmax < nv).
 #
 # The active set is tracked per kinematic tree (the unit of coupling in the mass matrix)
@@ -1516,27 +1658,8 @@ def compute_island_mapping(m: types.Model, d: types.Data):
 # size nvmax instead of nv. This is the active-set analog of compute_island_mapping.
 
 
-@wp.kernel
-def _reset_compact_maps(
-  # Model:
-  nv: int,
-  # Data in:
-  nvmax_pad_in: int,
-  # Data out:
-  dof_cdof_out: wp.array2d[int],
-  cdof_dof_out: wp.array2d[int],
-):
-  worldid, idx = wp.tid()
-  if idx < nv:
-    dof_cdof_out[worldid, idx] = -1
-  # cdof_dof is nvmax_pad-wide: clear the whole row so the padded tail [ncdof, nvmax_pad)
-  # reads as -1 (the gather/solve run over nvmax_pad, not just the active ncdof).
-  if idx < nvmax_pad_in:
-    cdof_dof_out[worldid, idx] = -1
-
-
 @cache_kernel
-def _compact_dofs_builder(warn_overflow: int):
+def _compact_dofs_builder(warn_overflow: int, has_woke: bool = False, check_overflow: bool = True):
   @wp.kernel(module="unique", enable_backward=False)
   def _compact_dofs(
     # Model:
@@ -1546,6 +1669,9 @@ def _compact_dofs_builder(warn_overflow: int):
     # Data in:
     tree_awake_in: wp.array2d[int],
     nvmax_in: int,
+    nvmax_pad_in: int,
+    # In:
+    woke_in: wp.array[int],
     # Data out:
     ncdof_out: wp.array[int],
     dof_cdof_out: wp.array2d[int],
@@ -1553,47 +1679,60 @@ def _compact_dofs_builder(warn_overflow: int):
     overflow_out: wp.array[int],
   ):
     worldid = wp.tid()
+    if wp.static(has_woke):
+      if woke_in[0] == 0:
+        return
     count = int(0)
     for t in range(ntree):
+      adr = tree_dofadr[t]
+      num = tree_dofnum[t]
       if tree_awake_in[worldid, t] == 1:
-        adr = tree_dofadr[t]
-        num = tree_dofnum[t]
         for j in range(num):
           dof = adr + j
           if count < nvmax_in:
             dof_cdof_out[worldid, dof] = count
             cdof_dof_out[worldid, count] = dof
+          else:
+            dof_cdof_out[worldid, dof] = -1
           count += 1
+      else:
+        for j in range(num):
+          dof_cdof_out[worldid, adr + j] = -1
 
-    if count > nvmax_in:
-      if wp.static(bool(warn_overflow & OverflowType.NVMAX)):
-        wp.printf(
-          "nvmax overflow: world %d needs %d active DOFs but nvmax = %d (behavior undefined)\n"
-          "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NVMAX (or = 0 for all)\n",
-          worldid,
-          count,
-          nvmax_in,
-        )
-      overflow_out[worldid] = overflow_out[worldid] | OverflowType.NVMAX
-      ncdof_out[worldid] = nvmax_in
-    else:
-      ncdof_out[worldid] = count
+    # clear padded tail [ncdof, nvmax_pad) since gather/solve run over nvmax_pad
+    ncdof = wp.min(count, nvmax_in)
+    for cj in range(ncdof, nvmax_pad_in):
+      cdof_dof_out[worldid, cj] = -1
+
+    if wp.static(check_overflow):
+      if count > nvmax_in:
+        if wp.static(bool(warn_overflow & OverflowType.NVMAX)):
+          wp.printf(
+            "nvmax overflow: world %d needs %d active DOFs but nvmax = %d (behavior undefined)\n"
+            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NVMAX (or = 0 for all)\n",
+            worldid,
+            count,
+            nvmax_in,
+          )
+        overflow_out[worldid] = overflow_out[worldid] | OverflowType.NVMAX
+    ncdof_out[worldid] = ncdof
 
   return _compact_dofs
 
 
 @event_scope
-def update_active_dofs(m: types.Model, d: types.Data):
+def update_active_dofs(
+  m: types.Model,
+  d: types.Data,
+  woke: wp.array | None = None,
+  check_overflow: bool = True,
+):
   """Rebuild the compaction maps (dof_cdof / cdof_dof) from tree_awake."""
+  has_woke = woke is not None
+  woke_arr = woke if woke is not None else d.nacon
   wp.launch(
-    _reset_compact_maps,
-    dim=(d.nworld, max(m.nv, d.nvmax_pad)),
-    inputs=[m.nv, d.nvmax_pad],
-    outputs=[d.dof_cdof, d.cdof_dof],
-  )
-  wp.launch(
-    _compact_dofs_builder(int(m.opt.warn_overflow)),
+    _compact_dofs_builder(int(m.opt.warn_overflow), has_woke, check_overflow),
     dim=(d.nworld,),
-    inputs=[m.ntree, m.tree_dofadr, m.tree_dofnum, d.tree_awake, d.nvmax],
+    inputs=[m.ntree, m.tree_dofadr, m.tree_dofnum, d.tree_awake, d.nvmax, d.nvmax_pad, woke_arr],
     outputs=[d.ncdof, d.dof_cdof, d.cdof_dof, d.overflow],
   )

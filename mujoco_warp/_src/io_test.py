@@ -15,6 +15,7 @@
 
 """Tests for io functions."""
 
+import copy
 import dataclasses
 import tempfile
 import warnings
@@ -1798,6 +1799,8 @@ class IOTest(parameterized.TestCase):
       "ntree_awake",
       "nbody_awake",
       "nv_awake",
+      "flexvert_lambda",
+      "flexvert_conage",
     ]
 
     mjm, mjd, m, d = test_data.fixture(xml)
@@ -3506,6 +3509,216 @@ class IOTest(parameterized.TestCase):
       t1_adr = int(mjm.tendon_plasticadr[1])
       _assert_eq(p_batched[1, t1_adr : t1_adr + 2], np.array([0.15, 0.25]), "batched_reset_ten1_w1")
       self.assertFalse(np.allclose(p_batched[0], p_batched[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_speculative_enable_and_contact_roundtrip(self, nworld):
+    """Tests EnableBit.SPECULATIVE mapping and put_data/get_data_into contact round-trip."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01" gravity="0 0 0">
+          <flag speculative="enable"/>
+        </option>
+        <worldbody>
+          <geom name="wall" type="box" size="1 1 0.02"/>
+          <body pos="-0.3 0 0.25">
+            <freejoint/>
+            <geom size="0.04"/>
+          </body>
+          <body pos="0.3 0 0.15">
+            <freejoint/>
+            <geom size="0.04" gap="0.20"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(bool(m.opt.enableflags & int(types.EnableBit.SPECULATIVE)))
+
+    # World 0: ball 0 approaches wall (speculative, dist > margin), ball 1 is in gap (exclude 1)
+    # World 1: ball 0 moves away (only ball 1 in-gap contact)
+    qvel = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel[0, 2] = -50.0
+    if nworld == 2:
+      qvel[1, 2] = 50.0
+    d.qvel.assign(qvel)
+    d.qacc.fill_(wp.inf)
+    d.nacon.zero_()
+    d.contact.dist.fill_(wp.inf)
+    d.contact.type.fill_(-1)
+    mjwarp.forward(m, d)
+
+    # Verify get_data_into sets exclude == 0 for speculative and exclude == 1 for in-gap contact
+    mjd_out = mujoco.MjData(mjm)
+    mjwarp.get_data_into(mjd_out, mjm, d)
+    self.assertEqual(mjd_out.ncon, 2)
+    excludes = {
+      tuple(sorted((int(mjd_out.contact[i].geom[0]), int(mjd_out.contact[i].geom[1])))): int(mjd_out.contact[i].exclude)
+      for i in range(mjd_out.ncon)
+    }
+    self.assertEqual(excludes[(0, 1)], 0)
+    self.assertEqual(excludes[(0, 2)], 1)
+
+    # Verify put_data preserves ContactType.SPECULATIVE from MjData and omits it for in-gap contacts
+    mjd.qvel[:] = qvel[0]
+    mujoco.mj_forward(mjm, mjd)
+    d_round = mjwarp.put_data(mjm, mjd, nworld=nworld)
+    nacon_r = int(d_round.nacon.numpy()[0])
+    self.assertEqual(nacon_r, 2 * nworld)
+    geoms_r = d_round.contact.geom.numpy()[:nacon_r]
+    types_r = d_round.contact.type.numpy()[:nacon_r]
+    worlds_r = d_round.contact.worldid.numpy()[:nacon_r]
+    for w in range(nworld):
+      w_types = {
+        tuple(sorted((int(geoms_r[i, 0]), int(geoms_r[i, 1])))): int(types_r[i])
+        for i in range(nacon_r)
+        if int(worlds_r[i]) == w
+      }
+      self.assertTrue(bool(w_types[(0, 1)] & int(types.ContactType.SPECULATIVE)))
+      self.assertFalse(bool(w_types[(0, 2)] & int(types.ContactType.SPECULATIVE)))
+
+    if nworld == 2:
+      # World 0 has 2 contacts (speculative + in-gap), world 1 has 1 contact (in-gap only)
+      nacon = int(d.nacon.numpy()[0])
+      worldids = d.contact.worldid.numpy()[:nacon]
+      self.assertEqual(int(np.sum(worldids == 0)), 2)
+      self.assertEqual(int(np.sum(worldids == 1)), 1)
+      self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_flexvert_lambda_io_sync(self, nworld):
+    """Test that get_data and reset_data_keyframe handle flexvert_lambda and flexvert_conage."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="cloth" type="grid" count="2 2 1" spacing=".1 .1 .1" radius=".01" dim="2" mass=".1">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+        <keyframe>
+          <key time="0"/>
+        </keyframe>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    test_lambda = np.array([[1.5 + w, 2.5 + w, 3.5 + w, 4.5 + w] for w in range(nworld)], dtype=np.float32)
+    test_conage = np.array([[-1 + w, 0 + w, 2 + w, 5 + w] for w in range(nworld)], dtype=np.int32)
+    d.flexvert_lambda.assign(test_lambda)
+    d.flexvert_conage.assign(test_conage)
+
+    for w in range(nworld):
+      mjd.flexvert_lambda.fill(np.inf)
+      mjd.flexvert_conage.fill(-1)
+      io.get_data_into(mjd, mjm, d, world_id=w)
+      np.testing.assert_allclose(mjd.flexvert_lambda, test_lambda[w], atol=1e-5)
+      np.testing.assert_array_equal(mjd.flexvert_conage, test_conage[w])
+
+    # Keyframe reset clears flexvert_lambda and flexvert_conage
+    mjwarp.reset_data_keyframe(m, d, 0)
+    np.testing.assert_array_equal(d.flexvert_lambda.numpy(), np.zeros_like(test_lambda))
+    np.testing.assert_array_equal(d.flexvert_conage.numpy(), np.zeros_like(test_conage))
+
+  def test_ipc_static_geom_feature_bounds(self):
+    """Test that put_model computes tight static-geom IPC corner/edge bounds."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
+        </asset>
+        <worldbody>
+          <geom type="box" size=".1 .1 .1"/>
+          <geom type="capsule" size=".05 .1"/>
+          <geom type="mesh" mesh="tet"/>
+          <geom type="box" size=".1 .1 .1" contype="0" conaffinity="0"/>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom type="mesh" mesh="tet"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    # Only static colliding geoms count: box (8, 12) + capsule (2, 1) + tet mesh (4, 12)
+    self.assertEqual(m.ipc_max_ngv, 8 + 2 + 4)
+    self.assertEqual(m.ipc_max_nge, 12 + 1 + 12)
+
+  @parameterized.parameters(1, 2)
+  def test_dense_jacobian_nv_above_60_sleep(self, nworld):
+    """Verify dense Jacobian is allowed for nv > 60 when sleeping compacts active DOFs <= 60."""
+    mjm, mjd, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="dense">
+          <flag sleep="enable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="50 50 0.1"/>
+          <replicate count="11" offset="2 0 0">
+            <body pos="0 0 0.08">
+              <freejoint/>
+              <geom size="0.1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nvmax=6,
+    )
+    self.assertGreater(mjm.nv, 60)
+
+    # Without sleeping enabled, nv > 60 with dense Jacobian raises ValueError.
+    mjm_ref = copy.deepcopy(mjm)
+    mjd_ref = mujoco.MjData(mjm_ref)
+    mjm.opt.enableflags &= ~int(mujoco.mjtEnableBit.mjENBL_SLEEP)
+    with self.assertRaises(ValueError):
+      mjwarp.put_model(mjm)
+
+    # With sleeping enabled, nvmax defaults to nv (> 60) and rejects dense compact > 60.
+    mjm.opt.enableflags |= int(mujoco.mjtEnableBit.mjENBL_SLEEP)
+    m = mjwarp.put_model(mjm)
+    with self.assertRaises(ValueError):
+      mjwarp.make_data(mjm, nworld=nworld)
+    with self.assertRaises(ValueError):
+      mjwarp.make_data(mjm, nworld=nworld, nvmax=66)
+    with self.assertRaises(ValueError):
+      mjwarp.make_data(mjm, nworld=nworld, nvmax=6, dense_compact=False)
+    with self.assertRaises(ValueError):
+      mjwarp.put_data(mjm, mjd, nworld=nworld, nvmax=6, dense_compact=False)
+
+    # Explicit nvmax <= 60 enables dense compact solving when only tree 0 is awake.
+    mjd_asleep = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd_asleep)
+    mjd_asleep.tree_asleep[1:] = np.arange(1, mjm.ntree, dtype=np.int32)
+    d = mjwarp.put_data(mjm, mjd_asleep, nworld=nworld, nvmax=6)
+    self.assertEqual(d.nvmax, 6)
+    self.assertFalse(m.is_sparse)
+    self.assertGreater(d.cJ.size, 0)
+
+    if nworld == 2:
+      qpos = d.qpos.numpy().copy()
+      qpos[1, 2] = 0.06
+      d.qpos.assign(qpos)
+
+    d.qacc.fill_(wp.inf)
+    mjwarp.forward(m, d)
+
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm_ref)
+      mjd_ref.qpos[:] = d.qpos.numpy()[w]
+      mjd_ref.qvel[:] = 0.0
+      mujoco.mj_forward(mjm_ref, mjd_ref)
+      np.testing.assert_allclose(qacc[w, :6], mjd_ref.qacc[:6], rtol=1e-4, atol=1e-3)
+      np.testing.assert_array_equal(qacc[w, 6:], 0.0)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
 
 if __name__ == "__main__":

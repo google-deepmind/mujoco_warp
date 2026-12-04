@@ -3186,17 +3186,28 @@ class DerivativeTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      qpos_noise=0.005,
-      qvel_noise=0.1,
       nworld=nworld,
     )
+    # Deterministic non-zero initial state (distinct across worlds when nworld == 2)
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    qpos_idx = np.arange(mjm.nq, dtype=np.float32)
+    qvel_idx = np.arange(mjm.nv, dtype=np.float32)
+    qpos_np[0] += 0.005 * np.sin(0.7 * qpos_idx + 0.2)
+    qvel_np[0] = 0.1 * np.cos(0.5 * qvel_idx + 0.3)
     if nworld == 2:
-      qvel_np = d.qvel.numpy()
+      qpos_np[1] += 0.005 * np.cos(0.7 * qpos_idx + 0.4)
       qvel_np[1] = qvel_np[0] * 1.5 + 0.05
-      d.qvel = wp.array(qvel_np, dtype=float)
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    mjd.qpos[:] = qpos_np[0]
+    mjd.qvel[:] = qvel_np[0]
 
     self.assertTrue(m.efm0_active)
+    self.assertTrue(m.efm0_disjoint_trees)
     self.assertGreater(m.nefm0dof, 0)
+    self.assertGreater(m.efm0_A_inv.shape[0], 0)
+    self.assertGreater(m.efm0_K_s_val.shape[0], 0)
 
     d.efm_c.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
@@ -3211,9 +3222,40 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
+    # Verify GEMM path vs tiled triangular fallback and skip mask handling.
+    vec_idx = np.arange(nworld * mjm.nv, dtype=np.float32).reshape(nworld, mjm.nv)
+    vec_np = np.sin(0.37 * vec_idx + 0.1)
+    vec_wp = wp.array(vec_np, dtype=float)
+    res_gemm = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    skip_np = np.array([False, True][:nworld], dtype=bool)
+    derivative.eff_prec(m, d, res_gemm, vec_wp, skip=wp.array(skip_np, dtype=bool))
+    res_gemm_np = res_gemm.numpy()
+    efm0_dofid = m.efm0_dofid.numpy()
+    # Compare GEMM path against tiled triangular solve fallback (active and skipped worlds)
+    saved_a_inv = m.efm0_A_inv
+    m.efm0_A_inv = wp.zeros((0, 0), dtype=float)
+    res_tri = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    derivative.eff_prec(m, d, res_tri, vec_wp, skip=wp.array(skip_np, dtype=bool))
+    m.efm0_A_inv = saved_a_inv
+    _assert_eq(res_gemm_np, res_tri.numpy(), "efm0_gemm_vs_tri")
+    if nworld == 2:
+      # Verify world 1 was actually skipped (differs from an unskipped solve)
+      res_all = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+      derivative.eff_prec(m, d, res_all, vec_wp)
+      self.assertFalse(np.allclose(res_gemm_np[1, efm0_dofid], res_all.numpy()[1, efm0_dofid]))
+
+    # Verify negative flex_damping is clamped to 0.0 in _eff_mul_efm0_K_scalar
+    m.flex_damping.assign(np.array([-0.05], dtype=np.float32))
+    res_neg = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    derivative.eff_mul_m(m, d, res_neg, vec_wp)
+    m.flex_damping.assign(np.array([0.0], dtype=np.float32))
+    res_zero = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    derivative.eff_mul_m(m, d, res_zero, vec_wp)
+    m.flex_damping.assign(mjm.flex_damping)
+    _assert_eq(res_neg.numpy(), res_zero.numpy(), "efm0_neg_flex_damping_clamped")
+
     # Verify _eff_prec_efm0_solve with cross-coordinate (off-axis) couplings in efm0_L.
     n0 = m.nefm0dof
-    efm0_dofid = m.efm0_dofid.numpy()
     L_dense = np.eye(n0, dtype=np.float64) * 2.5
     rownnz = []
     rowadr = []
@@ -3231,14 +3273,12 @@ class DerivativeTest(parameterized.TestCase):
       vals.append(L_dense[i, i])
       rownnz.append(len(colind) - rowadr[-1])
 
+    m.efm0_A_inv = wp.zeros((0, 0), dtype=float)
     m.efm0_L_rownnz = wp.array(rownnz, dtype=int)
     m.efm0_L_rowadr = wp.array(rowadr, dtype=int)
     m.efm0_L_colind = wp.array(colind, dtype=int)
     m.efm0_L = wp.array(vals, dtype=float)
 
-    rng = np.random.default_rng(123)
-    vec_np = rng.uniform(-1.0, 1.0, size=(nworld, mjm.nv)).astype(np.float32)
-    vec_wp = wp.array(vec_np, dtype=float)
     res_wp = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
 
     derivative.eff_prec(m, d, res_wp, vec_wp)
@@ -3248,6 +3288,162 @@ class DerivativeTest(parameterized.TestCase):
     for w in range(nworld):
       expected_efm0 = np.linalg.solve(A_efm0, vec_np[w, efm0_dofid])
       _assert_eq(res_np[w, efm0_dofid], expected_efm0, f"efm0_cross_coord_world_{w}")
+
+  @parameterized.parameters(1, 2)
+  def test_discrete_flex_bend_only_with_1d_rod(self, nworld):
+    """Tests that combining a 2D bend-only cloth with an active 1D rod disables efm0_active."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="CG" integrator="discrete" timestep="0.002"/>
+        <worldbody>
+          <flexcomp name="bend_cloth" type="grid" count="3 3 1" spacing="0.05 0.05 0.05"
+                    pos="0 0 0.4" dim="2" radius="0.005" mass="0.2" dof="full">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e3" poisson="0.2" damping="0.05" elastic2d="bend" thickness="0.02"/>
+          </flexcomp>
+          <flexcomp name="elastic_rod" type="grid" count="5 1 1" spacing="0.04 0.04 0.04"
+                    pos="0.5 0 0.4" dim="1" radius="0.006" mass="0.1">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5e5" poisson="0.3" damping="0.02"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertFalse(m.efm0_active)
+
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    qpos_idx = np.arange(mjm.nq, dtype=np.float32)
+    qvel_idx = np.arange(mjm.nv, dtype=np.float32)
+    qpos_np[0] += 0.005 * np.sin(0.7 * qpos_idx + 0.2)
+    qvel_np[0] = 0.1 * np.cos(0.5 * qvel_idx + 0.3)
+    if nworld == 2:
+      qpos_np[1] += 0.005 * np.cos(0.7 * qpos_idx + 0.4)
+      qvel_np[1] = qvel_np[0] * 1.5 + 0.05
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    mjd.qpos[:] = qpos_np[0]
+    mjd.qvel[:] = qvel_np[0]
+
+    d.qHDiagInv.fill_(wp.inf)
+    d.efm_c.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d)
+
+    _assert_eq(d.qHDiagInv.numpy()[0], mjd.qHDiagInv, "qHDiagInv")
+    _assert_eq(d.efm_c.numpy()[0], mjd.efm_c, "efm_c")
+    _assert_eq(d.qacc_smooth.numpy()[0], mjd.qacc_smooth, "qacc_smooth")
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_discrete_flex_bend_only_shared_vertex_body(self, nworld):
+    """Tests that two 2D bend-only flexes sharing a vertex body fall back from scalar K."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="CG" integrator="discrete" timestep="0.002"/>
+        <worldbody>
+          <body name="v0" pos="0 0 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v1" pos="0.1 0 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v2" pos="0 0.1 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v3" pos="0.1 0.1 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v4" pos="0 0.2 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v5" pos="0.1 0.2 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="patch_a" dim="2" body="v0 v1 v2 v3" element="0 1 2 1 3 2">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e4" poisson="0.2" thickness="0.01" elastic2d="bend" damping="0.01"/>
+          </flex>
+          <flex name="patch_b" dim="2" body="v2 v3 v4 v5" element="0 1 2 1 3 2">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e4" poisson="0.2" thickness="0.01" elastic2d="bend" damping="0.2"/>
+          </flex>
+        </deformable>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m.efm0_active)
+    self.assertEqual(m.efm0_K_s_val.shape[0], 0)
+
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    qpos_idx = np.arange(mjm.nq, dtype=np.float32)
+    qvel_idx = np.arange(mjm.nv, dtype=np.float32)
+    qpos_np[0] += 0.005 * np.sin(0.7 * qpos_idx + 0.2)
+    qvel_np[0] = 0.1 * np.cos(0.5 * qvel_idx + 0.3)
+    if nworld == 2:
+      qpos_np[1] += 0.005 * np.cos(0.7 * qpos_idx + 0.4)
+      qvel_np[1] = qvel_np[0] * 1.5 + 0.05
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    mjd.qpos[:] = qpos_np[0]
+    mjd.qvel[:] = qvel_np[0]
+
+    d.efm_c.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d)
+
+    _assert_eq(d.efm_c.numpy()[0], mjd.efm_c, "efm_c")
+    _assert_eq(d.qacc_smooth.numpy()[0], mjd.qacc_smooth, "qacc_smooth")
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
+
+    # Verify eff_mul_m is symmetric on the shared-vertex flexes
+    vec_a = np.sin(0.37 * np.arange(nworld * mjm.nv, dtype=np.float32) + 0.1).reshape(nworld, mjm.nv)
+    vec_b = np.cos(0.53 * np.arange(nworld * mjm.nv, dtype=np.float32) + 0.2).reshape(nworld, mjm.nv)
+    ma = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    mb = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    derivative.eff_mul_m(m, d, ma, wp.array(vec_a, dtype=float))
+    derivative.eff_mul_m(m, d, mb, wp.array(vec_b, dtype=float))
+    ma_np = ma.numpy()
+    mb_np = mb.numpy()
+    for w in range(nworld):
+      _assert_eq(np.dot(vec_b[w], ma_np[w]), np.dot(vec_a[w], mb_np[w]), f"eff_mul_m_sym_world_{w}")
 
   @parameterized.parameters(1, 2)
   def test_discrete_flex_nonconvex_bend_stencil(self, nworld):

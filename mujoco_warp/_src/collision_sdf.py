@@ -826,6 +826,7 @@ def _sdf_narrowphase(
   plugin: wp.array[int],
   plugin_attr: wp.array[vec_pluginattr],
   geom_plugin_index: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -906,6 +907,7 @@ def _sdf_narrowphase(
     mesh_polymapadr,
     mesh_polymapnum,
     mesh_polymap,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geoms,
@@ -1127,6 +1129,7 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.plugin,
       m.plugin_attr,
       m.geom_plugin_index,
+      m.mesh_graphvert,
       d.geom_xpos,
       d.geom_xquat,
       d.naconmax,

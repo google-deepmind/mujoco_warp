@@ -528,6 +528,71 @@ class SensorTest(parameterized.TestCase):
 
       _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
+  @parameterized.parameters(1, 2)
+  def test_accumulated_sensors_reset(self, nworld):
+    """Tests that touch and tendon actuator force sensors overwrite stale sensordata."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .099">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+            <site name="touch" type="box" size=".11 .11 .11"/>
+          </body>
+          <body pos="1 0 1">
+            <joint name="slide" type="slide" axis="1 0 0"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="tendon">
+            <joint joint="slide" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor tendon="tendon"/>
+          <motor tendon="tendon" gear="2"/>
+        </actuator>
+        <sensor>
+          <touch site="touch"/>
+          <tendonactuatorfrc tendon="tendon"/>
+        </sensor>
+        <keyframe>
+          <key qpos="0 0 .099 1 0 0 0 0" ctrl=".5 .25"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+    )
+    self.assertTrue(np.all(mjd.sensordata > 0.0))
+
+    mjds = [mjd]
+    if nworld == 2:
+      # second world gets different actuator forces so a per-world mixup would show
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      ctrl = d.ctrl.numpy()
+      ctrl[1] *= 2.0
+      d.ctrl.assign(ctrl)
+      mjd1.ctrl[:] = ctrl[1]
+      mujoco.mj_forward(mjm, mjd1)
+      d.actuator_force.assign(np.stack([mjd.actuator_force, mjd1.actuator_force]))
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+
+    for _ in range(2):
+      mjw.sensor_acc(m, d)
+      sensordata = d.sensordata.numpy()
+      for w in range(nworld):
+        _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
   def test_acc_sensors_dofless_body(self):
     """Test acceleration sensors on static and mocap bodies match MuJoCo."""
     _, mjd, m, d = test_data.fixture(
