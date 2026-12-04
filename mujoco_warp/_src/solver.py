@@ -50,7 +50,7 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _SPARSE_BLOCK_CHOLESKY_DIM = 96
 # Warp 1.21 can leave the triangle that the solves do not read as it is. The imported module's
 # version decides: the installed distribution can be another Warp than the one on the path.
-_CHOLESKY_KEEP_OPPOSITE = util_pkg.check_version("warp-lang>=1.21.0.dev20261121", installed=wp.__version__)
+CHOLESKY_KEEP_OPPOSITE = util_pkg.check_version("warp-lang>=1.21.0.dev20261121", installed=wp.__version__)
 
 
 def _has_passive(m: types.Model) -> bool:
@@ -1184,7 +1184,7 @@ def _sparse_row_dot(
 
 
 @functools.lru_cache(maxsize=None)
-def _linesearch_iterative_kernel_func(
+def linesearch_iterative_kernel_func(
   ls_iterations: int,
   cone_type: types.ConeType,
   fuse_jv: bool,
@@ -1927,7 +1927,7 @@ def linesearch_iterative_kernel(
   island: bool = False,
 ):
   ISLAND = island
-  linesearch_iterative_kernel_fn = _linesearch_iterative_kernel_func(
+  linesearch_iterative_kernel_fn = linesearch_iterative_kernel_func(
     ls_iterations, cone_type, fuse_jv, is_sparse, incremental, warn_overflow, is_discrete, update_efc, newton, island
   )
 
@@ -4437,7 +4437,7 @@ def _elliptic_hessian_entry_from_projections(
 @functools.lru_cache(maxsize=None)
 def _update_gradient_cholesky_func(tile_size: int, skip_noflip: bool = False):
   SKIP_NOFLIP = skip_noflip
-  newton_tile = create_newton_tile_func(tile_size, _CHOLESKY_KEEP_OPPOSITE)
+  newton_tile = create_newton_tile_func(tile_size, CHOLESKY_KEEP_OPPOSITE)
 
   @wp.func
   def update_gradient_cholesky_fn(
@@ -6422,7 +6422,7 @@ def _megakernel_from_start(m: types.Model) -> bool:
   return (
     m.opt.cone == types.ConeType.PYRAMIDAL
     and 2 * m.nv > m.block_dim.solve_megakernel
-    and (m.nv > types.H_ONE_TILE_MAX or _CHOLESKY_KEEP_OPPOSITE)
+    and (m.nv > types.H_ONE_TILE_MAX or CHOLESKY_KEEP_OPPOSITE)
   )
 
 
@@ -6505,7 +6505,7 @@ def _solve_megakernel(
   INCREMENTAL = cone_type != types.ConeType.ELLIPTIC
   mul_m = support.mul_m_kernel_func(True)
   # no CG, and no discrete integrator, whose sleeping dofs break the Newton direction's known slope
-  linesearch = _linesearch_iterative_kernel_func(
+  linesearch = linesearch_iterative_kernel_func(
     ls_iterations, cone_type, True, is_sparse, INCREMENTAL, warn_overflow, False, False, True
   )
   constraint_gradient = _update_constraint_qfrc_gradient_sparse_tiled_func(nv)

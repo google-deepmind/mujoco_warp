@@ -774,7 +774,7 @@ class SolverTest(parameterized.TestCase):
       self.assertEqual(solver._megakernel_block_dim(m, d), 2 * m.block_dim.solve_megakernel)
 
     self.assertTrue(solver._megakernel_supported(m, d))
-    one_tile_spills = m.nv <= types.H_ONE_TILE_MAX and not solver._CHOLESKY_KEEP_OPPOSITE
+    one_tile_spills = m.nv <= types.H_ONE_TILE_MAX and not solver.CHOLESKY_KEEP_OPPOSITE
     self.assertEqual(solver._megakernel_from_start(m), cone == ConeType.PYRAMIDAL and nbox > 2 and not one_tile_spills)
     results = []
     for megakernel in (False, True):

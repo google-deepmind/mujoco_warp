@@ -35,7 +35,7 @@ from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_fa
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_newton_tile_func
 from mujoco_warp._src.block_cholesky import solve_search_sums
-from mujoco_warp._src.solver import _CHOLESKY_KEEP_OPPOSITE
+from mujoco_warp._src.solver import CHOLESKY_KEEP_OPPOSITE
 from mujoco_warp._src.solver import JTDAJ_THREADS_PER_GROUP
 from mujoco_warp._src.solver import MEGAKERNEL_THREADS_PER_SM
 from mujoco_warp._src.solver import IslandProblems
@@ -45,11 +45,11 @@ from mujoco_warp._src.solver import _converged
 from mujoco_warp._src.solver import _is_cone
 from mujoco_warp._src.solver import _is_equality
 from mujoco_warp._src.solver import _is_friction
-from mujoco_warp._src.solver import _linesearch_iterative_kernel_func
 from mujoco_warp._src.solver import _row_weight
 from mujoco_warp._src.solver import constraint_row
 from mujoco_warp._src.solver import jtdaj_groups_per_world
 from mujoco_warp._src.solver import linesearch_iterative_kernel
+from mujoco_warp._src.solver import linesearch_iterative_kernel_func
 from mujoco_warp._src.support import mul_m_indices
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import cache_kernel
@@ -1297,7 +1297,7 @@ def _factor(rows: int):
 
 def _tile_newton(n: int, ntile: int):
   """Newton direction of a group factored as one n x n tile, refactored every time."""
-  newton_tile = create_newton_tile_func(n, _CHOLESKY_KEEP_OPPOSITE)
+  newton_tile = create_newton_tile_func(n, CHOLESKY_KEEP_OPPOSITE)
 
   if ntile == 1:
     return newton_tile
@@ -1320,7 +1320,7 @@ def _tile_newton(n: int, ntile: int):
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(row0, 0)))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(row0 + _TILE, 0)), offset=(0, _TILE))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(row0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
-    if wp.static(_CHOLESKY_KEEP_OPPOSITE):
+    if wp.static(CHOLESKY_KEEP_OPPOSITE):
       # as create_newton_tile_func: the megakernel would hoist and spill the zeroing
       wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
     else:
@@ -1934,7 +1934,7 @@ def _megakernel_supported(m: types.Model) -> bool:
 
 
 @cache_kernel
-def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, blocked_rows: int):
+def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, blocked_rows: int, block_dim: int):
   """Newton iterations of a group in one block: _iteration's phases in a loop.
 
   wide: the groups of more than one tile (sparse rows; one tile of up to 48 DOFs or blocked), else
@@ -1944,7 +1944,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
   WIDE = wide
   HALF = _TILE // 2
   BS = types.TILE_SIZE_JTDAJ_DENSE
-  linesearch = _linesearch_iterative_kernel_func(
+  linesearch = linesearch_iterative_kernel_func(
     ls_iterations, types.ConeType.PYRAMIDAL, False, True, True, warn_overflow, False, False, True, True
   )
   ROW = constraint_row(False)
@@ -1959,9 +1959,9 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
   @wp.kernel(
     module="unique",
     enable_backward=False,
-    module_options={"enable_mathdx_gemm": False, "max_unroll": width},
+    module_options={"enable_mathdx_gemm": False, "max_unroll": width, "block_dim": block_dim},
     # the register bound of the world solver's megakernel
-    launch_bounds=(_TILE, MEGAKERNEL_THREADS_PER_SM // _TILE),
+    launch_bounds=(block_dim, max(1, MEGAKERNEL_THREADS_PER_SM // block_dim)),
   )
   def kernel(
     # Model:
@@ -2116,7 +2116,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
           scale_in,
           problems.grad_scale,
           newton_decrement_out,
-          done_out,
+          search_unchanged_out,
           row_jaref_out,
           search_out,
           search_dot_out,
@@ -2135,7 +2135,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
           row_cone_out,
           improvement_out,
           alpha_out,
-          done_out,
+          search_unchanged_out,
         )
         _sync()
 
@@ -2206,7 +2206,8 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                     li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
                     lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
                     rc = _pool_rc(tilebase, ntile, li, lj)
-                    H_out[worldid, rc[0], rc[1]] += h
+                    # an entry of H belongs to other lanes in other rows, which run beside this one
+                    wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
           _sync()
 
         niter = problems.niter[u]
@@ -2309,10 +2310,11 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
 def _launch_megakernel(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers, wide: bool):
   nrow = ctx.qacc.shape[1]
   flat = d.nworld * m.ntree
-  nblock = min(flat, _nblock())
+  problems = _problems(m, d, ctx, g)
+  block_dim = m.block_dim.island_megakernel
   wp.launch_tiled(
-    _megakernel(island.dense_width(m), m.opt.ls_iterations, int(m.opt.warn_overflow), wide, _blocked_rows(m.nv)),
-    dim=nblock,
+    _megakernel(island.dense_width(m), m.opt.ls_iterations, int(m.opt.warn_overflow), wide, _blocked_rows(m.nv), block_dim),
+    dim=problems.nblock,
     inputs=[
       m.ntree,
       m.opt.tolerance,
@@ -2337,7 +2339,7 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: IslandContext, g: isl
       d.nacon,
       ctx.group_count,
       ctx.group_list,
-      nblock,
+      problems.nblock,
       g.group_nefc.reshape(flat),
       g.group_dense.reshape(flat),
       ctx.tilebase.reshape(flat),
@@ -2346,7 +2348,7 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: IslandContext, g: isl
       ctx.dof2row,
       ctx.scale.reshape(flat),
       ctx.qfrc_smooth,
-      _problems(m, d, ctx, g),
+      problems,
     ],
     outputs=[
       d.solver_niter,
@@ -2375,7 +2377,7 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: IslandContext, g: isl
       ctx.newton_decrement.reshape(flat),
       ctx.search_unchanged.reshape(flat),
     ],
-    block_dim=m.block_dim.island_group_tile,
+    block_dim=block_dim,
   )
 
 

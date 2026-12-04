@@ -77,6 +77,7 @@ class BlockDim:
     island_scan_sizes: island size scan block dimension (island)
     island_group: per-group kernel block dimension (island_solver)
     island_group_tile: one-tile group factorization block dimension (island_solver)
+    island_megakernel: Newton iteration loop per group block dimension (island_solver)
     flex_elasticity: flex elasticity block dimension (passive)
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
@@ -126,6 +127,7 @@ class BlockDim:
   island_scan_sizes: int = 64
   island_group: int = 64
   island_group_tile: int = 32
+  island_megakernel: int = 32
   # passive
   flex_elasticity: int = 32
   # ray
