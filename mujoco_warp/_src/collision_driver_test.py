@@ -3219,13 +3219,13 @@ class CollisionTest(parameterized.TestCase):
     order = np.lexsort((dists, geoms[:, 1], geoms[:, 0], worldids))
     return worldids[order], geoms[order], dists[order]
 
-  @parameterized.parameters(1, 2)
-  def test_bucketed_convex_ccd_context_reuse(self, nworld):
-    """Bucketed 1-stage convex CCD replays cleanly and matches MuJoCo CPU."""
+  @parameterized.product(nworld=(1, 2), nconmax=(16, 128))
+  def test_bucketed_convex_ccd_context_reuse(self, nworld, nconmax):
+    """Bucketed 1-stage and 2-stage split convex CCD replay cleanly and match MuJoCo CPU."""
     mjm, _, m, d = test_data.fixture(
       xml=self._bucketed_convex_ccd_xml(),
       nworld=nworld,
-      nconmax=16,
+      nconmax=nconmax,
     )
     near_qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
     if nworld == 2:
@@ -3237,7 +3237,10 @@ class CollisionTest(parameterized.TestCase):
 
     ctx = prepare_collision_context(m, d)
     self.assertIsNotNone(ctx.packed_candidate_indices)
-    self.assertIsNone(ctx.nepa)
+    if nconmax == 16:
+      self.assertIsNone(ctx.nepa)
+    else:
+      self.assertIsNotNone(ctx.nepa)
 
     def _run_collision(qpos):
       d.qpos.assign(qpos)
@@ -3302,72 +3305,6 @@ class CollisionTest(parameterized.TestCase):
     d.overflow.zero_()
     mjw.collision(m, d, ctx=ctx)
     self.assertTrue(np.any(d.overflow.numpy() & int(mjw.OverflowType.CCD)))
-
-  @parameterized.parameters(1, 2)
-  def test_split_convex_ccd_context_reuse_and_parity(self, nworld):
-    """2-stage split convex CCD replays cleanly and matches MuJoCo CPU."""
-    mjm, _, m, d = test_data.fixture(
-      xml=self._bucketed_convex_ccd_xml(),
-      nworld=nworld,
-      nconmax=128,
-    )
-    near_qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
-    if nworld == 2:
-      near_qpos[1, 0] += 0.04
-      near_qpos[1, 7] -= 0.03
-    far_qpos = near_qpos.copy()
-    far_qpos[:, 1] += 10.0
-    far_qpos[:, 8] += 10.0
-
-    ctx = prepare_collision_context(m, d)
-    self.assertIsNotNone(ctx.packed_candidate_indices)
-    self.assertIsNotNone(ctx.nepa)
-
-    def _run_collision(qpos):
-      d.qpos.assign(qpos)
-      mjw.kinematics(m, d)
-      d.nacon.fill_(-1)
-      d.contact.dist.fill_(wp.inf)
-      d.contact.pos.fill_(wp.inf)
-      d.contact.geom.fill_(-1)
-      d.contact.worldid.fill_(-1)
-      d.overflow.zero_()
-      mjw.collision(m, d, ctx=ctx)
-      nacon = int(d.nacon.numpy()[0])
-      worldid = d.contact.worldid.numpy()[:nacon].copy()
-      geom = d.contact.geom.numpy()[:nacon].copy()
-      dist = d.contact.dist.numpy()[:nacon].copy()
-      pos = d.contact.pos.numpy()[:nacon].copy()
-      order = np.lexsort((dist, pos[:, 2], pos[:, 1], pos[:, 0], geom[:, 1], geom[:, 0], worldid))
-      return nacon, worldid[order], geom[order], dist[order], pos[order]
-
-    first = _run_collision(near_qpos)
-    self.assertGreater(first[0], 0)
-    self.assertFalse(np.any(d.overflow.numpy()))
-    for w in range(nworld):
-      pairs = {tuple(row) for row in first[2][first[1] == w]}
-      self.assertEqual(pairs, {(1, 0), (0, 2)})
-    if nworld == 2:
-      w0_dist = first[3][first[1] == 0]
-      w1_dist = first[3][first[1] == 1]
-      self.assertFalse(len(w0_dist) == len(w1_dist) and np.allclose(w0_dist, w1_dist))
-
-    cpu_wid, cpu_geom, cpu_dist = self._cpu_collision_contacts(mjm, near_qpos)
-    np.testing.assert_array_equal(first[1], cpu_wid)
-    np.testing.assert_array_equal(first[2], cpu_geom)
-    np.testing.assert_allclose(first[3], cpu_dist, rtol=1e-4, atol=1e-4)
-
-    far = _run_collision(far_qpos)
-    self.assertEqual(far[0], 0)
-    self.assertFalse(np.any(d.overflow.numpy()))
-
-    replayed = _run_collision(near_qpos)
-    self.assertEqual(replayed[0], first[0])
-    self.assertFalse(np.any(d.overflow.numpy()))
-    np.testing.assert_array_equal(replayed[1], first[1])
-    np.testing.assert_array_equal(replayed[2], first[2])
-    np.testing.assert_allclose(replayed[3], first[3], rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(replayed[4], first[4], rtol=1e-6, atol=1e-6)
 
   def test_split_convex_ccd_overflow(self):
     """2-stage split convex CCD reports CCD overflow when naccdmax is too small."""
