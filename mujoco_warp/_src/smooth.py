@@ -2074,36 +2074,6 @@ def _cfrc_ext(
     cfrc_ext_out[worldid, bodyid] = support.transform_force(xfrc_applied, subtree_com - xipos)
 
 
-@wp.kernel
-def _count_equality_constraints(
-  # Model:
-  eq_type: wp.array[int],
-  # Data in:
-  ne_in: wp.array[int],
-  efc_type_in: wp.array2d[int],
-  efc_id_in: wp.array2d[int],
-  # Out:
-  ne_connect_out: wp.array[int],
-  ne_weld_out: wp.array[int],
-):
-  """Counts connect and weld equality constraints from efc data."""
-  worldid, efcid = wp.tid()
-
-  # Only process rows within the equality constraint range
-  if efcid >= ne_in[worldid]:
-    return
-
-  # Get the equality constraint ID and its type
-  eq_id = efc_id_in[worldid, efcid]
-  eq_constraint_type = eq_type[eq_id]
-
-  # Count by type (each connect has 3 rows, each weld has 6 rows)
-  if eq_constraint_type == EqType.CONNECT:
-    wp.atomic_add(ne_connect_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-  elif eq_constraint_type == EqType.WELD:
-    wp.atomic_add(ne_weld_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-
-
 @cache_kernel
 def _cfrc_ext_equality(deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -2115,38 +2085,40 @@ def _cfrc_ext_equality(deterministic: bool = False):
     # Model:
     body_rootid: wp.array[int],
     site_bodyid: wp.array[int],
+    eq_type: wp.array[int],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
     eq_objtype: wp.array[int],
     eq_data: wp.array2d[vec12],
     # Data in:
+    nefc_in: wp.array[int],
     xpos_in: wp.array2d[wp.vec3],
     xquat_in: wp.array2d[wp.quat],
     site_xpos_in: wp.array2d[wp.vec3],
     site_xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
+    efc_type_in: wp.array2d[int],
     efc_id_in: wp.array2d[int],
     efc_force_in: wp.array2d[float],
-    # In:
-    ne_connect_in: wp.array[int],
-    ne_weld_in: wp.array[int],
     # Data out:
     cfrc_ext_out: wp.array2d[wp.spatial_vector],
   ):
-    worldid, eqid = wp.tid()
+    worldid, efcid = wp.tid()
 
-    ne_connect = ne_connect_in[worldid]
-    ne_weld = ne_weld_in[worldid]
-    num_connect = ne_connect // 3
-
-    if eqid >= num_connect + ne_weld // 6:
+    # connects and welds are found by their first row: rows may be in island order, not by type
+    nefc = wp.min(nefc_in[worldid], efc_force_in.shape[1])
+    if efcid >= nefc or efc_type_in[worldid, efcid] != ConstraintType.EQUALITY:
       return
-
-    is_connect = eqid < num_connect
-    if is_connect:
-      efcid = 3 * eqid
-    else:
-      efcid = 6 * eqid - ne_connect
+    id = efc_id_in[worldid, efcid]
+    if efcid > 0:
+      if efc_type_in[worldid, efcid - 1] == ConstraintType.EQUALITY and efc_id_in[worldid, efcid - 1] == id:
+        return
+    is_connect = eq_type[id] == EqType.CONNECT
+    if not is_connect and eq_type[id] != EqType.WELD:
+      return
+    # rows past njmax are dropped
+    if efcid + wp.where(is_connect, 3, 6) > nefc:
+      return
 
     cfrc_force = wp.vec3(
       efc_force_in[worldid, efcid + 0],
@@ -2154,7 +2126,6 @@ def _cfrc_ext_equality(deterministic: bool = False):
       efc_force_in[worldid, efcid + 2],
     )
 
-    id = efc_id_in[worldid, efcid]
     eq_data_ = eq_data[worldid % eq_data.shape[0], id]
     body_semantic = eq_objtype[id] == ObjType.BODY
 
@@ -2638,36 +2609,26 @@ def rne_postconstraint(m: Model, d: Data):
 
   # Equality constraint forces - only if model has equality constraints
   if m.neq > 0:
-    # Allocate inline counters and count from efc data
-    ne_connect = wp.zeros((d.nworld,), dtype=int)
-    ne_weld = wp.zeros((d.nworld,), dtype=int)
-
-    wp.launch(
-      _count_equality_constraints,
-      dim=(d.nworld, d.njmax),  # TODO(team): launch over max equality constraints
-      inputs=[m.eq_type, d.ne, d.efc.type, d.efc.id],
-      outputs=[ne_connect, ne_weld],
-    )
-
     wp.launch(
       _cfrc_ext_equality(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-      dim=(d.nworld, m.neq),
+      dim=(d.nworld, d.njmax),  # TODO(team): launch over max equality constraints
       inputs=[
         m.body_rootid,
         m.site_bodyid,
+        m.eq_type,
         m.eq_obj1id,
         m.eq_obj2id,
         m.eq_objtype,
         m.eq_data,
+        d.nefc,
         d.xpos,
         d.xquat,
         d.site_xpos,
         d.site_xquat,
         d.subtree_com,
+        d.efc.type,
         d.efc.id,
         d.efc.force,
-        ne_connect,
-        ne_weld,
       ],
       outputs=[d.cfrc_ext],
     )
