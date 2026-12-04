@@ -834,6 +834,71 @@ class IslandSolverTest(parameterized.TestCase):
     mjw.solve(m, d)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
 
+  def test_equality_rows_consumers(self):
+    """Consumers that find equality rows by type, and inverse dynamics, hold in island order."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <body name="mocap" mocap="true" pos="0 3 1">
+            <geom size=".05" contype="0" conaffinity="0"/>
+          </body>
+          <replicate count="5" offset="1 0 0">
+            <body pos="0 0 .099">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+          <body name="w0" pos="0 2 1">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+          <body name="w1" pos=".3 2 1">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+            <site name="s"/>
+          </body>
+          <body pos="0 4 1">
+            <joint axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 .3 0 0" size=".03"/>
+            <body name="c1" pos=".3 0 0">
+              <joint axis="0 1 0"/>
+              <geom type="capsule" fromto="0 0 0 .3 0 0" size=".03"/>
+            </body>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="w0" body2="w1"/>
+          <connect body1="c1" body2="world" anchor=".3 0 0"/>
+          <weld body1="mocap" body2="world"/>
+        </equality>
+        <sensor>
+          <force site="s"/>
+          <torque site="s"/>
+        </sensor>
+      </mujoco>
+      """,
+      qvel_noise=0.3,
+    )
+    mujoco.mj_rnePostConstraint(mjm, mjd)
+    mujoco.mj_inverse(mjm, mjd)
+    _islands(m, True)
+    self.assertTrue(island.island_rows(m))
+    for out in (d.qacc, d.cfrc_ext, d.sensordata, d.qfrc_inverse):
+      out.fill_(wp.inf)
+    mjw.forward(m, d)
+    self.assertTrue(island.rows_in_island_order(d))
+    # the weld of bodies without a tree makes no rows, as in MuJoCo
+    self.assertEqual(d.nefc.numpy()[0], mjd.nefc)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-2)
+    mjw.rne_postconstraint(m, d)
+    np.testing.assert_allclose(d.cfrc_ext.numpy()[0], mjd.cfrc_ext, rtol=1e-3, atol=1e-2)
+    np.testing.assert_allclose(d.sensordata.numpy()[0], mjd.sensordata, rtol=1e-3, atol=1e-2)
+    mjw.inverse(m, d)
+    np.testing.assert_allclose(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, atol=1e-2)
+
   def test_tendon_equality_second_tendon(self):
     """A tendon equality whose first tendon spans no DOF couples the second tendon's trees."""
     self.enterContext(mock.patch.object(island, "MIN_NV", 0))

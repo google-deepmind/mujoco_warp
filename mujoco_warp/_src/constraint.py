@@ -7481,8 +7481,15 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
 
 
 @event_scope
-def make_constraint(m: types.Model, d: types.Data):
-  """Creates constraint jacobians and other supporting data."""
+def make_constraint(m: types.Model, d: types.Data, island_rows: bool = True):
+  """Creates constraint jacobians and other supporting data.
+
+  Args:
+    m: The model containing kinematic and dynamic information.
+    d: The data object containing the current state and output arrays.
+    island_rows: Whether the rows may be in island order, for the island solver; consumers that
+      read the rows by constraint type take them in world order.
+  """
   efc_nnz = wp.empty((d.nworld,), dtype=int)
 
   wp.launch(
@@ -7491,7 +7498,7 @@ def make_constraint(m: types.Model, d: types.Data):
     inputs=[d.ne, d.nf, d.nl, d.nefc, d.efc.jtdaj_nblock, efc_nnz],
   )
 
-  island_order = island.island_rows(m)
+  island_order = island_rows and island.island_rows(m)
   d.__dict__["_island_rows"] = island_order
   if island_order:
     # islands from the active constraints' trees, then rows written in island order
