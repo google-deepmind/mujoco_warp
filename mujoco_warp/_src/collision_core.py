@@ -638,6 +638,9 @@ def contact_params(
 class CollisionContext:
   """Collision driver intermediate arrays.
 
+  The EPA and multiccd scratch has fewer than naccdmax rows when the CCD kernel has fewer threads,
+  see collision_convex.prepare_convex_context.
+
   Attributes:
     collision_pair: collision pairs from broadphase (naconmax, 2)
     collision_pairid: ids from broadphase           (naconmax, 2)
