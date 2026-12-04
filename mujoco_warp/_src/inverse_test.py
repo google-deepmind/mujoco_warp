@@ -471,6 +471,34 @@ class InverseTest(parameterized.TestCase):
 
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse")
 
+  def test_inverse_ipc_unsupported(self):
+    """Verifies discrete inverse rejects IPC while forward/step allow IPC with INVDISCRETE."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    with self.assertRaisesRegex(ValueError, "discrete inverse dynamics is not supported with flag ipc"):
+      mjw.inverse(m, d)
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_INVDISCRETE
+    m.opt.enableflags |= mjw.EnableBit.INVDISCRETE
+    mujoco.mj_forward(mjm, mjd)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    with self.assertRaisesRegex(ValueError, "discrete inverse dynamics is not supported with flag ipc"):
+      mjw.inverse(m, d)
+
 
 if __name__ == "__main__":
   wp.init()

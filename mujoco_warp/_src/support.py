@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import functools
 from typing import Optional, Tuple
 
 import warp as wp
@@ -914,24 +915,24 @@ def mul_m_indices(entry: wp.uint64):
   return wp.int32(entry), wp.int32(entry >> wp.uint64(32))
 
 
-@cache_kernel
-def mul_m_kernel(check_skip: bool):
-  @wp.kernel(module="unique", grid_stride=False)
-  def _mul_m(
+@functools.lru_cache(maxsize=None)
+def mul_m_kernel_func(check_skip: bool):
+  @wp.func
+  def mul_m_kernel_fn(
     # Model:
     M_mulm_rowadr: wp.array[int],
     M_mulm_entry: wp.array[wp.uint64],
     # Data in:
     M_in: wp.array2d[float],
     # In:
+    worldid: int,
+    dofid: int,
     vec: wp.array2d[float],
     skip: wp.array[bool],
     # Out:
     res: wp.array2d[float],
   ):
     """Sparse matmul: one thread per DOF, gather-based (no atomics)."""
-    worldid, dofid = wp.tid()
-
     if wp.static(check_skip):
       if skip[worldid]:
         return
@@ -945,6 +946,29 @@ def mul_m_kernel(check_skip: bool):
       acc += M_in[worldid, madr] * vec[worldid, col]
 
     res[worldid, dofid] = acc
+
+  return mul_m_kernel_fn
+
+
+@cache_kernel
+def mul_m_kernel(check_skip: bool):
+  mul_m_kernel_fn = mul_m_kernel_func(check_skip)
+
+  @wp.kernel(module="unique", grid_stride=False)
+  def _mul_m(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    M_in: wp.array2d[float],
+    # In:
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    # Out:
+    res: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    mul_m_kernel_fn(M_mulm_rowadr, M_mulm_entry, M_in, worldid, dofid, vec, skip, res)
 
   return _mul_m
 

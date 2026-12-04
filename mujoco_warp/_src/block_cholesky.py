@@ -24,11 +24,11 @@ def solve_search_sums(grad: float, solution: float):
 
 
 @lru_cache(maxsize=None)
-def create_newton_tile_func(tile_size: int):
+def create_newton_tile_func(tile_size: int, keep_opposite: bool = False):
   """Newton direction from H factored as one tile: search = -H^-1 grad, and solve_search_sums.
 
   H is the tile at row row0 of h; grad and search are at offset (the store drops the entries past
-  search's end).
+  search's end). keep_opposite: leave the factor's lower triangle as it is (Warp >= 1.21).
   """
 
   @wp.func
@@ -42,7 +42,12 @@ def create_newton_tile_func(tile_size: int):
     search_out: wp.array[float],
   ) -> wp.vec2:
     mat_tile = wp.tile_load(h, shape=(tile_size, tile_size), offset=(row0, 0))
-    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    if wp.static(keep_opposite):
+      # Zeroing the lower triangle costs an unrolled pass over the tile, which the megakernel
+      # would also hoist out of its iterations and spill.
+      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
+    else:
+      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
     input_tile = wp.tile_load(grad, shape=tile_size, offset=offset)
     output_tile = wp.tile_cholesky_solve(mat_tile, input_tile, fill_mode="upper")
     wp.tile_store(search_out, wp.tile_map(wp.mul, output_tile, -1.0), offset=offset)

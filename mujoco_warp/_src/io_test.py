@@ -1802,6 +1802,8 @@ class IOTest(parameterized.TestCase):
       "ntree_awake",
       "nbody_awake",
       "nv_awake",
+      "flexvert_lambda",
+      "flexvert_conage",
     ]
 
     mjm, mjd, m, d = test_data.fixture(xml)
@@ -3586,6 +3588,67 @@ class IOTest(parameterized.TestCase):
       self.assertEqual(int(np.sum(worldids == 0)), 2)
       self.assertEqual(int(np.sum(worldids == 1)), 1)
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_flexvert_lambda_io_sync(self, nworld):
+    """Test that get_data and reset_data_keyframe handle flexvert_lambda and flexvert_conage."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="cloth" type="grid" count="2 2 1" spacing=".1 .1 .1" radius=".01" dim="2" mass=".1">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+        <keyframe>
+          <key time="0"/>
+        </keyframe>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    test_lambda = np.array([[1.5 + w, 2.5 + w, 3.5 + w, 4.5 + w] for w in range(nworld)], dtype=np.float32)
+    test_conage = np.array([[-1 + w, 0 + w, 2 + w, 5 + w] for w in range(nworld)], dtype=np.int32)
+    d.flexvert_lambda.assign(test_lambda)
+    d.flexvert_conage.assign(test_conage)
+
+    for w in range(nworld):
+      mjd.flexvert_lambda.fill(np.inf)
+      mjd.flexvert_conage.fill(-1)
+      io.get_data_into(mjd, mjm, d, world_id=w)
+      np.testing.assert_allclose(mjd.flexvert_lambda, test_lambda[w], atol=1e-5)
+      np.testing.assert_array_equal(mjd.flexvert_conage, test_conage[w])
+
+    # Keyframe reset clears flexvert_lambda and flexvert_conage
+    mjwarp.reset_data_keyframe(m, d, 0)
+    np.testing.assert_array_equal(d.flexvert_lambda.numpy(), np.zeros_like(test_lambda))
+    np.testing.assert_array_equal(d.flexvert_conage.numpy(), np.zeros_like(test_conage))
+
+  def test_ipc_static_geom_feature_bounds(self):
+    """Test that put_model computes tight static-geom IPC corner/edge bounds."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
+        </asset>
+        <worldbody>
+          <geom type="box" size=".1 .1 .1"/>
+          <geom type="capsule" size=".05 .1"/>
+          <geom type="mesh" mesh="tet"/>
+          <geom type="box" size=".1 .1 .1" contype="0" conaffinity="0"/>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom type="mesh" mesh="tet"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    # Only static colliding geoms count: box (8, 12) + capsule (2, 1) + tet mesh (4, 12)
+    self.assertEqual(m.ipc_max_ngv, 8 + 2 + 4)
+    self.assertEqual(m.ipc_max_nge, 12 + 1 + 12)
 
 
 if __name__ == "__main__":
