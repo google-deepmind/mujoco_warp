@@ -109,6 +109,16 @@ def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMI
   return mjm, mjd, m, d
 
 
+def _world_states(mjm, mjd):
+  """Four states of the fixture: itself; no contacts; other velocities; every other body lifted."""
+  free = mjm.jnt_qposadr[mjm.jnt_type == mujoco.mjtJoint.mjJNT_FREE]
+  qpos, qvel = np.tile(mjd.qpos, (4, 1)), np.tile(mjd.qvel, (4, 1))
+  qpos[1, free + 2] += 3.0 + 0.5 * np.arange(free.size)
+  qvel[2] += 0.5 * np.random.default_rng(0).standard_normal(mjm.nv)
+  qpos[3, free[::2] + 2] += 3.0
+  return qpos, qvel
+
+
 def _assert_Ma(mjm, mjd, d):
   """efc.Ma is M qacc at the solution, as the world solver leaves it."""
   M = np.zeros((mjm.nv, mjm.nv))
@@ -905,16 +915,40 @@ class IslandSolverTest(parameterized.TestCase):
       island_solver.solve(m, d)
       np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-4, atol=1e-4 * np.abs(qacc).max())
 
+  @parameterized.parameters(True, False)
+  def test_megakernel(self, dense):
+    """The loop per group gives the same solve as the launch per phase, for every kind of group."""
+    mjm, mjd, m, _ = _fixture(dense=dense)
+    qpos, qvel = _world_states(mjm, mjd)
+    self.assertTrue(island_solver._megakernel_supported(m))
+    results = []
+    for megakernel in (False, True):
+      d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      d.qacc_warmstart.zero_()
+      for out in (d.qacc, d.qfrc_constraint):
+        out.fill_(wp.inf)
+      d.solver_niter.fill_(-1)
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(island, "_DENSE", dense))
+        if not megakernel:
+          stack.enter_context(mock.patch.object(island_solver, "_megakernel_supported", return_value=False))
+        mjw.forward(m, d)
+      ctx = d.__dict__["_island_context"][1]
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.solver_niter.numpy(), ctx.group_count.numpy()))
+    # groups of one tile, of one tile of up to 48 DOFs, and blocked ones
+    self.assertTrue((results[1][3][1:4] > 0).all())
+    self.assertGreater(results[0][2].max(), 2)
+    np.testing.assert_array_equal(results[1][2], results[0][2])
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_worlds(self, cone):
     """Worlds in different states solve as each does alone."""
     mjm, mjd, m, _ = _fixture(cone=cone)
-    free = mjm.jnt_qposadr[mjm.jnt_type == mujoco.mjtJoint.mjJNT_FREE]
-    qpos, qvel = np.tile(mjd.qpos, (4, 1)), np.tile(mjd.qvel, (4, 1))
-    # the fixture; no contacts; other velocities; every other body off its stack
-    qpos[1, free + 2] += 3.0 + 0.5 * np.arange(free.size)
-    qvel[2] += 0.5 * np.random.default_rng(0).standard_normal(mjm.nv)
-    qpos[3, free[::2] + 2] += 3.0
+    qpos, qvel = _world_states(mjm, mjd)
 
     def solve(worlds):
       d = mjw.put_data(mjm, mjd, nworld=len(worlds), njmax=1024)
