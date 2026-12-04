@@ -2392,12 +2392,12 @@ def rows_island(
 ) -> wp.vec2i:
   """A constraint's rows in island order (counted in nefc): its first row and first dense row.
 
-  Without a tree, nrow_max; the first dense row is -1 for sparse rows.
+  Without a tree, nrow_max and no rows; the first dense row is -1 for sparse rows.
   """
-  wp.atomic_add(nefc_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
   tree = wp.where(tree0 >= 0, tree0, tree1)
   if tree < 0:
     return wp.vec2i(nrow_max, -1)
+  wp.atomic_add(nefc_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
   island = tree_island_in[worldid, tree]
   efcid = rows_write(worldid, island, nrow, rowclass, island_cursor_out)
   rec = island * ROW_RECORD

@@ -460,8 +460,6 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
         if rowadr < 0:
           return
 
-    wp.atomic_add(ne_out, worldid, 3)  # kernel_analyzer: ignore[atomic]
-    srow = int(-1)
     if island_cursor_out:
       rows_body0 = eq_obj1id[eqid]
       rows_body1 = eq_obj2id[eqid]
@@ -470,6 +468,13 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
         rows_body1 = site_bodyid[rows_body1]
       rows_tree0 = island_body_treeid_in[rows_body0]
       rows_tree1 = island_body_treeid_in[rows_body1]
+      # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
+      if rows_tree0 < 0 and rows_tree1 < 0:
+        return
+
+    wp.atomic_add(ne_out, worldid, 3)  # kernel_analyzer: ignore[atomic]
+    srow = int(-1)
+    if island_cursor_out:
       rows = rows_island_counted(
         tree_island_out,
         worldid,
@@ -1516,8 +1521,6 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         if rowadr < 0:
           return
 
-    wp.atomic_add(ne_out, worldid, 6)  # kernel_analyzer: ignore[atomic]
-    srow = int(-1)
     if island_cursor_out:
       rows_body0 = eq_obj1id[eqid]
       rows_body1 = eq_obj2id[eqid]
@@ -1526,6 +1529,13 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
         rows_body1 = site_bodyid[rows_body1]
       rows_tree0 = island_body_treeid_in[rows_body0]
       rows_tree1 = island_body_treeid_in[rows_body1]
+      # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
+      if rows_tree0 < 0 and rows_tree1 < 0:
+        return
+
+    wp.atomic_add(ne_out, worldid, 6)  # kernel_analyzer: ignore[atomic]
+    srow = int(-1)
+    if island_cursor_out:
       rows = rows_island_counted(
         tree_island_out,
         worldid,
