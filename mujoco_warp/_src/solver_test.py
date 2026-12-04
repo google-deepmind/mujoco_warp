@@ -1846,6 +1846,25 @@ class SolverTest(parameterized.TestCase):
     self.assertIs(occupancy_inc_module, launch_inc_module)
     self.assertEqual(len(inc_kernel.module.execs), 1)
 
+  @absltest.skipIf(not wp.get_device().is_cuda, "CUDA occupancy queries are not used on CPU")
+  def test_update_qfrc_constraint_blocks_large_njmax(self):
+    """Sparse Newton solve with large njmax and nworld=1 must launch within CUDA register limits."""
+    _, mjd, m, d = test_data.fixture(
+      "humanoid/humanoid.xml",
+      overrides={"opt.solver": SolverType.NEWTON, "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+      nworld=1,
+      njmax=1024,
+    )
+
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    with wp.ScopedCapture() as capture:
+      mjw.solve(m, d)
+    wp.capture_launch(capture.graph)
+    wp.synchronize()
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "qfrc_constraint")
+
   def test_cg_tiled_kernels_are_unique(self):
     """Ensure CG tiled kernels with custom block_dim do not share solver.py's module."""
     shared_module = solver._solve_init_efc.module
