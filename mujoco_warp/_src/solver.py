@@ -6394,7 +6394,7 @@ def _zero_change_counters(
 
 # Threads of the megakernel that must fit an SM: 16 blocks of 32 bound it at 128 registers per
 # thread. Unbounded it takes 255 and half as many blocks are resident.
-_MEGAKERNEL_THREADS_PER_SM = 512
+MEGAKERNEL_THREADS_PER_SM = 512
 # Changed Jacobian rows that the megakernel stages in shared memory at a time for the dense Hessian
 # update, so a lane loads each row once instead of once per Hessian element.
 _MEGAKERNEL_STAGE_ROWS = 4
@@ -6408,7 +6408,7 @@ def _megakernel_block_dim(m: types.Model, d: types.Data) -> int:
     return block_dim
   # The blocked factorization above one tile uses more threads: four times as many while such
   # blocks of all worlds are resident at once, twice as many beyond that.
-  if 4 * block_dim * d.nworld <= device.sm_count * _MEGAKERNEL_THREADS_PER_SM:
+  if 4 * block_dim * d.nworld <= device.sm_count * MEGAKERNEL_THREADS_PER_SM:
     return 4 * block_dim
   return 2 * block_dim
 
@@ -6532,7 +6532,7 @@ def _solve_megakernel(
     grid_stride=False,
     # block_dim: the occupancy query of _megakernel_capacity loads the build that is launched
     module_options={"enable_mathdx_gemm": False, "block_dim": block_dim},
-    launch_bounds=(block_dim, max(1, _MEGAKERNEL_THREADS_PER_SM // block_dim)),
+    launch_bounds=(block_dim, max(1, MEGAKERNEL_THREADS_PER_SM // block_dim)),
   )
   def kernel(
     # Model:

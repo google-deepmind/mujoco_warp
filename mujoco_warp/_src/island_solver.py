@@ -24,7 +24,6 @@ DOFs, islands and the tile pairs of each island's Hessian.
 """
 
 import dataclasses
-import os
 from typing import Any
 
 import warp as wp
@@ -36,7 +35,9 @@ from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_fa
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_newton_tile_func
 from mujoco_warp._src.block_cholesky import solve_search_sums
+from mujoco_warp._src.solver import _CHOLESKY_KEEP_OPPOSITE
 from mujoco_warp._src.solver import JTDAJ_THREADS_PER_GROUP
+from mujoco_warp._src.solver import MEGAKERNEL_THREADS_PER_SM
 from mujoco_warp._src.solver import IslandProblems
 from mujoco_warp._src.solver import JTDACJ_sparse
 from mujoco_warp._src.solver import _active_check
@@ -1296,7 +1297,7 @@ def _factor(rows: int):
 
 def _tile_newton(n: int, ntile: int):
   """Newton direction of a group factored as one n x n tile, refactored every time."""
-  newton_tile = create_newton_tile_func(n)
+  newton_tile = create_newton_tile_func(n, _CHOLESKY_KEEP_OPPOSITE)
 
   if ntile == 1:
     return newton_tile
@@ -1319,7 +1320,11 @@ def _tile_newton(n: int, ntile: int):
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(row0, 0)))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(row0 + _TILE, 0)), offset=(0, _TILE))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(row0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
-    wp.tile_cholesky_inplace(U, fill_mode="upper")
+    if wp.static(_CHOLESKY_KEEP_OPPOSITE):
+      # as create_newton_tile_func: the megakernel would hoist and spill the zeroing
+      wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
+    else:
+      wp.tile_cholesky_inplace(U, fill_mode="upper")
     b = wp.tile_load(grad_in, shape=n, offset=vbase)
     x = wp.tile_cholesky_solve(U, b, fill_mode="upper")
     wp.tile_store(search_out, wp.tile_map(wp.neg, x), offset=vbase)
@@ -1922,15 +1927,10 @@ def _problems(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
   return problems
 
 
-# the megakernel runs the iterations after the first round (experiment switches)
-_MEGAKERNEL = os.environ.get("MJW_ISLAND_MEGAKERNEL", "1") != "0"
-_MEGAKERNEL_BLOCKS_PER_SM = int(os.environ.get("MJW_ISLAND_MK_BLOCKS", "0"))
-
-
 def _megakernel_supported(m: types.Model) -> bool:
   """Whether the groups run their Newton iterations in one block each."""
   # elliptic cones rebuild H at every point (_seed_pool, _dense_rows_h), which the loop does not do
-  return _MEGAKERNEL and m.opt.cone == types.ConeType.PYRAMIDAL and m.opt.iterations > 0
+  return m.opt.cone == types.ConeType.PYRAMIDAL and m.opt.iterations > 0
 
 
 @cache_kernel
@@ -1955,12 +1955,13 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
   else:
     full = _tile_newton(_TILE, 1)
     half = _tile_newton(HALF, 1)
-  bounds = {}
-  if _MEGAKERNEL_BLOCKS_PER_SM > 0:
-    bounds["launch_bounds"] = (_TILE, _MEGAKERNEL_BLOCKS_PER_SM)
 
   @wp.kernel(
-    module="unique", enable_backward=False, module_options={"enable_mathdx_gemm": False, "max_unroll": width}, **bounds
+    module="unique",
+    enable_backward=False,
+    module_options={"enable_mathdx_gemm": False, "max_unroll": width},
+    # the register bound of the world solver's megakernel
+    launch_bounds=(_TILE, MEGAKERNEL_THREADS_PER_SM // _TILE),
   )
   def kernel(
     # Model:
