@@ -66,6 +66,9 @@ _GEOM_MASK = 0x01
 _FLEX_MASK = 0x02
 # Capping raygen registers raises occupancy, which outweighs the extra spills.
 _MAX_REGISTERS = 72
+# Path tracing keeps more state across traces: a higher cap halves its spills, which is worth the
+# lower occupancy in heavy scenes and costs little in light ones.
+_PATH_MAX_REGISTERS = 96
 
 
 @wp.func
@@ -444,7 +447,7 @@ def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
 
 
 def create_pipeline(
-  scene: OptixScene, megakernel: wp.Kernel, geom_ray_types: Tuple[int, ...], cull_backfaces: bool, cap_registers: bool = True
+  scene: OptixScene, megakernel: wp.Kernel, geom_ray_types: Tuple[int, ...], cull_backfaces: bool, path_tracing: bool = False
 ):
   """Compile the render megakernel into an OptiX pipeline over `scene`."""
   wo = get_wo()
@@ -488,8 +491,7 @@ def create_pipeline(
     megakernel,
     sbt=wo.SbtLayout(hit_groups={"triangles": wo.HitGroup(), "primitives": wo.HitGroup(intersection=intersect_primitive)}),
     attribute_words=3,
-    # Path tracing keeps more state across traces, so it lets OptiX choose (0) instead.
-    max_registers=_MAX_REGISTERS if cap_registers else 0,
+    max_registers=_PATH_MAX_REGISTERS if path_tracing else _MAX_REGISTERS,
     module_options={name: megakernel.module.options[name] for name in ("fast_math", "max_unroll")},
     graph_flags=wo.TraversableGraphFlags.ALLOW_SINGLE_LEVEL_INSTANCING,
   )

@@ -924,7 +924,7 @@ def create_render_context(
     render_optix.build_scene_bvh(mjm, mjd, rc, nworld)
     rc._megakernel = render._build_megakernel(mjm.nlight, rc)
     rc.optix.pipeline = render_optix.create_pipeline(
-      rc.optix, rc._megakernel, rc.geom_ray_types, rc.enable_backface_culling, cap_registers=not rc.path_tracing
+      rc.optix, rc._megakernel, rc.geom_ray_types, rc.enable_backface_culling, rc.path_tracing
     )
   else:
     bvh.build_scene_bvh(mjm, mjd, rc, nworld)
