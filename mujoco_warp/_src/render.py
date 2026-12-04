@@ -1120,10 +1120,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     float(bg & 0xFF) / 255.0,
   )
   M_NLIGHT = nlight
-  # The lights share one shadow ray call site. OptiX runs them fastest unrolled; the Warp BVH
-  # inlines its traversal at every call site, so it loops over them at runtime instead.
-  unroll_lights = rc.backend == "optix"
-  nlight_shade_static = nlight + int(rc.headlight_active)
   nsamples = rc.samples_per_pixel * rc.samples_per_pixel
   hoist_skybox = rc.any_rgb and rc.render_skybox and rc.backend == "warp"
   n_aa = rc.samples_per_pixel
@@ -1292,12 +1288,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       direct_accum = wp.vec3(0.0)
       albedo_accum = wp.vec3(0.0)
 
-    # The lights, then the headlight
-    if wp.static(unroll_lights):
-      nlight_shade = wp.static(nlight_shade_static)
-    else:
-      nlight_shade = light_type.shape[1] + wp.static(int(rc_static["headlight_active"]))
-
     if wp.static(not rc_static["use_precomputed_rays"]):
       cam_proj = cam_projection[mujoco_cam_id]
       cam_fovy_val = cam_fovy[worldid % cam_fovy.shape[0], mujoco_cam_id]
@@ -1353,6 +1343,13 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
       # Path tracing follows the camera ray through bounces; ray tracing shades the first hit.
       for bounce in range(1 if wp.static(not path_tracing) else path_bounces_in):
+        # Ray tracing knows the first hit at compile time. Reading bounce in wp.static also has Warp
+        # unroll its loop, which it otherwise refuses for a loop with the path tracing breaks.
+        if wp.static(path_tracing):
+          first_hit = bounce == 0
+        else:
+          first_hit = wp.static(bounce == 0)
+
         geom_id, dist, normal, u, v, f, mesh_id = cast_ray(
           geom_type,
           geom_dataid,
@@ -1386,7 +1383,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           wp.static(rc_static["enable_backface_culling"]),
         )
         if wp.static(rc_static["zfar"] > 0.0):
-          if bounce == 0:
+          if first_hit:
             if geom_id != -1 and (dist * -ray_dir_local_cam[2]) > wp.static(rc_static["zfar"] - rc_static["znear"]):
               geom_id = -1
 
@@ -1407,7 +1404,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           )
 
         # Depth and seg are single-sample outputs: only the first sample writes them.
-        if sample == 0 and bounce == 0:
+        if sample == 0 and first_hit:
           if wp.static(rc_static["any_seg"]):
             if do_seg:
               if geom_id == -1:
@@ -1611,32 +1608,19 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
         view_dir = -ray_dir_world
 
-        for light_index in range(nlight_shade):
+        for light_index in range(wp.static(M_NLIGHT)):
           # Loading light parameters here rather than before the loop keeps fewer registers live
-          # across the Warp BVH traversal (Franka: 16.6 vs 24.2 ms).
-          if light_index < wp.static(M_NLIGHT):
-            active = light_active[worldid % light_active.shape[0], light_index]
-            lighttype = light_type[worldid % light_type.shape[0], light_index]
-            castshadow = light_castshadow[worldid % light_castshadow.shape[0], light_index]
-            lightpos = light_xpos_in[worldid, light_index]
-            lightdir = light_xdir_in[worldid, light_index]
-            attenuation = light_attenuation[worldid % light_attenuation.shape[0], light_index]
-            cutoff = light_cutoff[worldid % light_cutoff.shape[0], light_index] * wp.static(wp.pi / 180.0)
-            exponent = light_exponent[worldid % light_exponent.shape[0], light_index]
-            lightdiff = light_diffuse[worldid % light_diffuse.shape[0], light_index]
-            lightspec = light_specular[worldid % light_specular.shape[0], light_index]
-          else:
-            # The headlight is a directional light along the camera axis.
-            active = True
-            lighttype = 1
-            castshadow = False
-            lightpos = ray_origin_world
-            lightdir = -cam_mat_world[:, 2]
-            attenuation = wp.vec3(1.0, 0.0, 0.0)
-            cutoff = 0.0
-            exponent = 0.0
-            lightdiff = wp.static(rc_static["headlight_diffuse"])
-            lightspec = wp.static(rc_static["headlight_specular"])
+          # across the shadow ray traversal.
+          active = light_active[worldid % light_active.shape[0], light_index]
+          lighttype = light_type[worldid % light_type.shape[0], light_index]
+          castshadow = light_castshadow[worldid % light_castshadow.shape[0], light_index]
+          lightpos = light_xpos_in[worldid, light_index]
+          lightdir = light_xdir_in[worldid, light_index]
+          attenuation = light_attenuation[worldid % light_attenuation.shape[0], light_index]
+          cutoff = light_cutoff[worldid % light_cutoff.shape[0], light_index] * wp.static(wp.pi / 180.0)
+          exponent = light_exponent[worldid % light_exponent.shape[0], light_index]
+          lightdiff = light_diffuse[worldid % light_diffuse.shape[0], light_index]
+          lightspec = light_specular[worldid % light_specular.shape[0], light_index]
 
           diff_rgb, spec_rgb, light_dir = compute_lighting(
             geom_type,
@@ -1686,6 +1670,65 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             wp.static(rc_static["enable_specular"] and not path_tracing),
             wp.static(rc_static["light_attenuation_is_default"]),
             wp.static(rc_static["has_spot_lights"]),
+          )
+
+          if wp.static(path_tracing):
+            if wp.length_sq(diff_rgb) > 0.0:
+              brdf, _ = _bsdf_eval(normal, view_dir, light_dir, diffuse, f0, roughness)
+              result = result + wp.pi * wp.cw_mul(brdf, diff_rgb)
+          else:
+            result = result + wp.cw_mul(base_color, diff_rgb) + spec_rgb
+
+        # The headlight is a directional light along the camera axis.
+        if wp.static(rc_static["headlight_active"]):
+          diff_rgb, spec_rgb, light_dir = compute_lighting(
+            geom_type,
+            geom_dataid,
+            geom_matid,
+            geom_size,
+            geom_rgba,
+            flex_vertadr,
+            flex_edge,
+            flex_radius,
+            mat_rgba,
+            geom_xpos_in,
+            geom_xquat_in,
+            flexvert_xpos_in,
+            use_shadows,
+            bvh_id,
+            world_bvh_root,
+            bvh_ngeom,
+            bvh_nflexgeom,
+            enabled_geom_ids,
+            worldid,
+            mesh_bvh_id,
+            mesh_bvh_rot,
+            hfield_bvh_id,
+            flex_rgba,
+            flex_geom_flexid,
+            flex_geom_edgeid,
+            flex_bvh_id,
+            flex_group_root,
+            True,
+            1,
+            False,
+            ray_origin_world,
+            -cam_mat_world[:, 2],
+            wp.vec3(1.0, 0.0, 0.0),
+            0.0,
+            0.0,
+            wp.static(rc_static["headlight_diffuse"]),
+            wp.static(rc_static["headlight_specular"]),
+            normal,
+            hit_point,
+            view_dir,
+            mat_spec,
+            mat_shin_exp,
+            wp.static(rc_static["enable_backface_culling"]),
+            wp.static(0.0 if path_tracing else rc_static["shadow_light_fraction"]),
+            wp.static(rc_static["enable_specular"] and not path_tracing),
+            True,
+            False,
           )
 
           if wp.static(path_tracing):
