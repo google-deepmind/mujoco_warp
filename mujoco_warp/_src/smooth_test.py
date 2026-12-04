@@ -403,7 +403,7 @@ class SmoothTest(parameterized.TestCase):
               <body pos=".2 0 0" euler="10 20 30">
                 <joint type="slide" axis="1 0 0"/>
                 <joint pos=".01 .02 .03" axis="0 1 0"/>
-                <joint axis="0 0 1"/>
+                <joint/>
                 <geom size=".05" pos=".1 0 0"/>
                 <body pos="0 .2 0">
                   <joint type="ball" pos=".03 0 0"/>

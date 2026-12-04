@@ -2436,7 +2436,6 @@ def _kinematics_lanes(mjm: mujoco.MjModel) -> tuple[types.LaneSet, ...]:
     lanes.append(
       types.LaneSet(
         lane=wp.array(lane, dtype=wp.vec4i),
-        parentid=wp.array(lane_parentid, dtype=int),
         ancestorid=wp.array(lane_ancestorid, dtype=int, ndim=2),
         group=int(group),
       )

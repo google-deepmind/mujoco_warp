@@ -220,7 +220,6 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
     tree_awake_in: wp.array2d[int],
     # In:
     lane_in: wp.array[wp.vec4i],
-    lane_parentid_in: wp.array[int],
     lane_ancestorid_in: wp.array2d[int],
     # Data out:
     xpos_out: wp.array2d[wp.vec3],
@@ -249,10 +248,12 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
     # pose of the lane relative to its parent lane
     pos = wp.vec3(0.0, 0.0, 0.0)
     quat = wp.quat(1.0, 0.0, 0.0, 0.0)
-    xanchor = wp.vec3(0.0, 0.0, 0.0)
-    xaxis = wp.vec3(0.0, 0.0, 0.0)
+    jnt_type_ = -1
+    jnt_pos_ = wp.vec3(0.0, 0.0, 0.0)
+    jnt_axis_ = wp.vec3(0.0, 0.0, 0.0)
+    qloc = wp.quat(1.0, 0.0, 0.0, 0.0)
+    slide = 0.0
     if active:
-      jnt_type_ = -1
       if jntid >= 0:
         jnt_type_ = jnt_type[jntid]
 
@@ -262,9 +263,6 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
         quat = wp.quat(
           qpos_in[worldid, qadr + 3], qpos_in[worldid, qadr + 4], qpos_in[worldid, qadr + 5], qpos_in[worldid, qadr + 6]
         )
-        quat = wp.normalize(quat)
-        xanchor = pos
-        xaxis = jnt_axis[worldid % jnt_axis.shape[0], jntid]
       else:
         if lane[2] & 1:
           # the lane starts its body: apply fixed translation and rotation relative to parent
@@ -272,7 +270,7 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
           mocapid = body_mocapid[bodyid]
           if mocapid >= 0:
             pos = mocap_pos_in[worldid, mocapid]
-            quat = wp.normalize(mocap_quat_in[worldid, mocapid])
+            quat = mocap_quat_in[worldid, mocapid]
           else:
             pos = body_pos[worldid % body_pos.shape[0], bodyid]
             quat = body_quat[worldid % body_quat.shape[0], bodyid]
@@ -288,23 +286,25 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
           qadr = jnt_qposadr[jntid]
           jnt_pos_ = jnt_pos[worldid % jnt_pos.shape[0], jntid]
           jnt_axis_ = jnt_axis[worldid % jnt_axis.shape[0], jntid]
-          xanchor = math.rot_vec_quat(jnt_pos_, quat) + pos
-          xaxis = math.rot_vec_quat(jnt_axis_, quat)
 
-          if jnt_type_ == JointType.BALL:
-            qloc = wp.quat(
-              qpos_in[worldid, qadr], qpos_in[worldid, qadr + 1], qpos_in[worldid, qadr + 2], qpos_in[worldid, qadr + 3]
-            )
-            quat = math.mul_quat(quat, wp.normalize(qloc))
-            # correct for off-center rotation
-            pos = xanchor - math.rot_vec_quat(jnt_pos_, quat)
-          elif jnt_type_ == JointType.SLIDE:
-            pos += xaxis * (qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr])
-          elif jnt_type_ == JointType.HINGE:
-            angle = qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr]
-            quat = math.mul_quat(quat, math.axis_angle_to_quat(jnt_axis_, angle))
-            # correct for off-center rotation
-            pos = xanchor - math.rot_vec_quat(jnt_pos_, quat)
+          if jnt_type_ == JointType.SLIDE:
+            slide = qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr]
+            pos += math.rot_vec_quat(jnt_axis_, quat) * slide
+          else:
+            if jnt_type_ == JointType.BALL:
+              qloc = wp.quat(
+                qpos_in[worldid, qadr], qpos_in[worldid, qadr + 1], qpos_in[worldid, qadr + 2], qpos_in[worldid, qadr + 3]
+              )
+              qloc = wp.normalize(qloc)
+            else:
+              qloc = math.axis_angle_to_quat(jnt_axis_, qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr])
+            # rotate about the joint anchor
+            pos += math.rot_vec_quat(jnt_pos_, quat)
+            quat = math.mul_quat(quat, qloc)
+            pos -= math.rot_vec_quat(jnt_pos_, quat)
+
+    # the lanes below use the pose as that of their parent
+    quat = wp.normalize(quat)
 
     # pointer jumping: each round composes the pose with that of the ancestor 2**i lanes up,
     # which by then is relative to its own ancestor 2**i lanes up
@@ -320,18 +320,18 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
 
     quat = wp.normalize(quat)
 
-    # the joint frame was computed relative to the parent lane
-    parentid = lane_parentid_in[laneid]
-    srcid = selfid
-    if parentid >= 0:
-      srcid = groupadr + parentid
-    pos_parent, quat_parent = _lane_pose(pos, quat, srcid)
-
     if active:
-      if jntid >= 0:
-        if parentid >= 0:
-          xanchor = math.rot_vec_quat(xanchor, quat_parent) + pos_parent
-          xaxis = math.rot_vec_quat(xaxis, quat_parent)
+      if jnt_type_ == JointType.FREE:
+        xanchor_out[worldid, jntid] = pos
+        xaxis_out[worldid, jntid] = jnt_axis[worldid % jnt_axis.shape[0], jntid]
+      elif jntid >= 0:
+        # the joint frame, from the pose after the joint
+        xanchor = pos + math.rot_vec_quat(jnt_pos_, quat)
+        xaxis = math.rot_vec_quat(jnt_axis_, quat)
+        if jnt_type_ == JointType.BALL:
+          xaxis = math.rot_vec_quat(jnt_axis_, math.mul_quat(quat, math.quat_inv(qloc)))
+        elif jnt_type_ == JointType.SLIDE:
+          xanchor -= xaxis * slide
         xanchor_out[worldid, jntid] = xanchor
         xaxis_out[worldid, jntid] = xaxis
 
@@ -685,7 +685,6 @@ def _kinematics_lanes_launch(m: Model, d: Data):
         d.mocap_quat,
         d.tree_awake,
         lanes.lane,
-        lanes.parentid,
         lanes.ancestorid,
       ],
       outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],

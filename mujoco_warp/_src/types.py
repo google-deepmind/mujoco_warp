@@ -1228,13 +1228,11 @@ class LaneSet:
   Attributes:
     lane: (body id, joint id or -1, 1 if the lane starts its body | 2 if it ends it,
       id of a parent body whose pose an earlier launch stored or -1); body id -1 pads a group
-    parentid: lane of the parent within the group, -1 if none
     ancestorid: lane of the ancestor 2**i lanes up within the group, -1 if none (nround, nlane)
     group: number of lanes per group
   """
 
   lane: wp.array[wp.vec4i]
-  parentid: wp.array[int]
   ancestorid: wp.array2d[int]
   group: int
 
