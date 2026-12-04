@@ -25,6 +25,7 @@ import mujoco_warp as mjw
 from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import sort
+from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import OverflowType
@@ -2075,6 +2076,54 @@ class SensorTest(parameterized.TestCase):
     np.testing.assert_allclose(sdata, expected, rtol=1e-5)
     if nworld == 2:
       self.assertNotAlmostEqual(float(sdata[0]), float(sdata[1]), places=4)
+
+  @parameterized.product(nworld=(1, 2), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC))
+  def test_touch_sensor_cutoff(self, nworld, cone):
+    """Tests touch sensor applies sensor_cutoff after accumulating contacts."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.08">
+            <freejoint/>
+            <geom type="sphere" size="0.1" pos="-0.2 0 0"/>
+            <geom type="sphere" size="0.1" pos="0.2 0 0"/>
+            <site name="site_all" type="box" size="0.3 0.2 0.2" pos="0 0 -0.05"/>
+            <site name="site_empty" type="sphere" size="0.05" pos="0 0 0.5"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="site_all" cutoff="300.0"/>
+          <touch site="site_all" cutoff="0.5"/>
+          <touch site="site_all" cutoff="0"/>
+          <touch site="site_empty" cutoff="0.5"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.cone": cone},
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] = 0.095
+      d.qpos.assign(qpos)
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    sensordata = d.sensordata.numpy()
+    for w in range(nworld):
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
 
 if __name__ == "__main__":
