@@ -438,6 +438,43 @@ class RayTest(parameterized.TestCase):
         _assert_eq(dist.numpy()[0, 0], mj_dist, f"dist {name}")
         _assert_eq(normal.numpy()[0, 0], mj_normal, f"normal {name}")
 
+  def test_ray_hfield_bvh_passes_over_low_wall(self):
+    """Tests BVH ray<>hfield side walls follow the border elevation, not the full size[2]."""
+    # border elevation is 0, so the walls end at z = 0 and the ray passes over them
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <hfield name="hf" nrow="3" ncol="3" size="1 1 1 0.2" elevation="0 0 0 0 1 0 0 0 0"/>
+      </asset>
+      <worldbody>
+        <geom type="hfield" hfield="hf"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(mjm)
+
+    # over the wall onto the slope, and over the wall past a low corner
+    pnt_vec = (
+      ((3.0, -0.3, 0.3), (-1.0, 0.0, 0.0)),
+      ((3.0, 0.9, 0.5), (-1.0, 0.0, 0.0)),
+    )
+    for pnt_np, vec_np in pnt_vec:
+      vec_np = np.array(vec_np)
+      pnt = wp.array([wp.vec3(*pnt_np)], dtype=wp.vec3).reshape((1, 1))
+      vec = wp.array([wp.vec3(*vec_np)], dtype=wp.vec3).reshape((1, 1))
+
+      mj_geomid = np.zeros(1, dtype=np.int32)
+      mj_normal = np.zeros(3, dtype=np.float64)
+      mj_dist = mujoco.mj_ray(mjm, mjd, np.array(pnt_np), vec_np, None, 1, -1, mj_geomid, mj_normal)
+
+      dist, geomid, normal = mjw.ray(m, d, pnt, vec, rc=rc)
+      _assert_eq(geomid.numpy()[0, 0], mj_geomid[0], f"geom_id {pnt_np}")
+      _assert_eq(dist.numpy()[0, 0], mj_dist, f"dist {pnt_np}")
+      if mj_geomid[0] >= 0:
+        _assert_eq(normal.numpy()[0, 0], mj_normal, f"normal {pnt_np}")
+
   def test_ray_mesh_hfield_unnormalized_vec(self):
     """Tests ray<>mesh and ray<>hfield match MuJoCo when vec is not unit length."""
     mjm, mjd, m, d = test_data.fixture("ray.xml")

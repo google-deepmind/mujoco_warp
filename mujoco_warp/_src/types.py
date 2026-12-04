@@ -3057,6 +3057,7 @@ class RenderContext:
     hfield_registry: hfield BVH id to warp mesh mapping
     hfield_bvh_id: hfield BVH ids
     hfield_bounds_size: hfield bounds half-extents
+    hfield_bounds_zcenter: hfield bounds center z in the geom frame
     flex_mesh_registry: per-flex mesh BVH registry (prevents garbage collection)
     flex_rgba: flex rgba
     flex_bvh_id: per-flex BVH ids
@@ -3180,6 +3181,7 @@ class RenderContext:
   hfield_registry: dict
   hfield_bvh_id: array("nhfield", wp.uint64)
   hfield_bounds_size: array("nhfield", wp.vec3)
+  hfield_bounds_zcenter: array("nhfield", float)
   flex_mesh_registry: dict
   flex_rgba: array("nflex", wp.vec4)
   flex_bvh_id: array("*", wp.uint64)
