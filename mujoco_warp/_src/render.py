@@ -189,6 +189,10 @@ DEFAULT_MAT_EMISSION = 0.0
 
 NO_LIGHT_AMBIENT_FALLBACK = 0.3
 
+# Path tracing scales classic materials as MuJoCo's Filament renderer does
+PHONG_SPECULAR_SCALE = 0.2
+PHONG_SHININESS_SCALE = 0.1
+
 
 @wp.func
 def _texture_plane(
@@ -1513,7 +1517,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
         if wp.static(path_tracing):
           # Materials as in MuJoCo's Filament renderer: metallic-roughness when either is set,
-          # otherwise specular-glossiness from mat_specular and mat_shininess.
+          # otherwise specular-glossiness from scaled mat_specular and mat_shininess.
           pbr_metallic = float(-1.0)
           pbr_roughness = float(-1.0)
           spec = DEFAULT_MAT_SPECULAR
@@ -1529,7 +1533,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             diffuse = base_color * (1.0 - metallic)
             f0 = wp.lerp(wp.vec3(0.04), base_color, metallic)
           else:
-            roughness = 1.0 - gloss
+            spec = spec * PHONG_SPECULAR_SCALE
+            roughness = 1.0 - gloss * PHONG_SHININESS_SCALE
             diffuse = base_color * (1.0 - spec)
             f0 = wp.vec3(spec)
 
