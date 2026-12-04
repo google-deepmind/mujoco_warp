@@ -4201,20 +4201,21 @@ def _jtdaj_upper_block(nv_pad: int, blockid: int) -> wp.vec2i:
 @wp.func
 def _jtdaj_block_dot(
   # In:
-  DJ: Any,
+  D: Any,
   J: Any,
   nrow: int,
   block: wp.vec2i,
 ) -> _jtdaj_blockmat:
-  """Block of DJ' J over the rows of two shared tiles."""
+  """Block of J' D J over the rows of a shared Jacobian chunk and its shared row weights."""
   acc = _jtdaj_blockmat()
   for row in range(nrow):
     x = _jtdaj_blockrow()
     y = _jtdaj_blockcol()
     for i in range(_JTDAJ_BM):
-      x[i] = wp.tile_extract(DJ, row, block[0] + i)
+      x[i] = wp.tile_extract(J, row, block[0] + i)
+    weight = wp.tile_extract(D, row)
     for j in range(_JTDAJ_BN):
-      y[j] = wp.tile_extract(J, row, block[1] + j)
+      y[j] = weight * wp.tile_extract(J, row, block[1] + j)
     acc += wp.outer(x, y)
   return acc
 
@@ -4239,7 +4240,7 @@ def _jtdaj_upper_chunk(
   # Model:
   nv_pad: int,
   # In:
-  DJ: Any,
+  D: Any,
   J: Any,
   nrow: int,
   nblock: int,
@@ -4250,14 +4251,14 @@ def _jtdaj_upper_chunk(
   # Out:
   h_out: Any,
 ) -> _jtdaj_blockmat:
-  """Adds a row chunk's DJ' J for the register blocks of a lane; every lane must call it.
+  """Adds a row chunk's J' D J for the register blocks of a lane; every lane must call it.
 
   A lane with a single block returns its sums, to keep them in registers over all row chunks.
   A lane with several, as on the CPU, adds them to the shared Hessian tile.
   """
   if nblock <= lanes:
     if rank < nblock:
-      return acc + _jtdaj_block_dot(DJ, J, nrow, block)
+      return acc + _jtdaj_block_dot(D, J, nrow, block)
     return acc
 
   for it in range((nblock + lanes - 1) // lanes):
@@ -4265,7 +4266,7 @@ def _jtdaj_upper_chunk(
     chunk_block = _jtdaj_upper_block(nv_pad, wp.min(blockid, nblock - 1))
     chunk_acc = _jtdaj_blockmat()
     if blockid < nblock:
-      chunk_acc = _jtdaj_block_dot(DJ, J, nrow, chunk_block)
+      chunk_acc = _jtdaj_block_dot(D, J, nrow, chunk_block)
     _jtdaj_block_add(chunk_block, chunk_acc, blockid < nblock, h_out)
   return acc
 
@@ -4315,7 +4316,7 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
     # Only the upper triangle of H is read: each lane sums register blocks on or above the diagonal.
     block = _jtdaj_upper_block(nv_pad, wp.min(rank, NBLOCK - 1))
     acc = _jtdaj_blockmat()
-    DJ = wp.tile_empty(shape=(TILE_SIZE_K, nv_pad), dtype=float, storage="shared")
+    D_shared = wp.tile_empty(shape=TILE_SIZE_K, dtype=float, storage="shared")
 
     for k in range(0, njmax, TILE_SIZE_K):
       if k >= nefc:
@@ -4350,11 +4351,8 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
         active_tile = wp.tile_map(_active_check, tid_tile, threshold_tile)
         D_k = wp.tile_map(wp.mul, active_tile, D_k)
 
-      wp.tile_assign(
-        DJ,
-        wp.tile_map(wp.mul, J_kj, wp.tile_broadcast(wp.tile_reshape(D_k, shape=(TILE_SIZE_K, 1)), shape=(TILE_SIZE_K, nv_pad))),
-      )
-      acc = _jtdaj_upper_chunk(nv_pad, DJ, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, block, acc, sum_val)
+      wp.tile_assign(D_shared, D_k)
+      acc = _jtdaj_upper_chunk(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, block, acc, sum_val)
 
     if NBLOCK <= lanes:
       _jtdaj_block_add(block, acc, rank < NBLOCK, sum_val)
@@ -4424,7 +4422,7 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
     # Only the upper triangle of H is read: each lane sums register blocks on or above the diagonal.
     block = _jtdaj_upper_block(nv_pad, wp.min(rank, NBLOCK - 1))
     acc = _jtdaj_blockmat()
-    DJ = wp.tile_empty(shape=(TILE_SIZE_K, nv_pad), dtype=float, storage="shared")
+    D_shared = wp.tile_empty(shape=TILE_SIZE_K, dtype=float, storage="shared")
 
     # Each block of threads sums one world's Hessian over all row chunks
     for k in range(0, njmax, TILE_SIZE_K):
@@ -4464,11 +4462,8 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
         active_tile = wp.tile_map(_active_check, tid_tile, threshold_tile)
         D_k = wp.tile_map(wp.mul, active_tile, D_k)
 
-      wp.tile_assign(
-        DJ,
-        wp.tile_map(wp.mul, J_kj, wp.tile_broadcast(wp.tile_reshape(D_k, shape=(TILE_SIZE_K, 1)), shape=(TILE_SIZE_K, nv_pad))),
-      )
-      acc = _jtdaj_upper_chunk(nv_pad, DJ, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, block, acc, sum_val)
+      wp.tile_assign(D_shared, D_k)
+      acc = _jtdaj_upper_chunk(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, block, acc, sum_val)
 
     if NBLOCK <= lanes:
       _jtdaj_block_add(block, acc, rank < NBLOCK, sum_val)

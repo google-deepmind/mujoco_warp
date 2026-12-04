@@ -1997,7 +1997,7 @@ class SolverTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
-    # the solver's block dimension, so that the kernel it launched is not compiled again
+    # the block dimension the solver launches the kernel with
     block_dim = solver._jtdaj_dense_block_dim(m)
 
     def dense_hessian(elliptic, block_dim=block_dim):
