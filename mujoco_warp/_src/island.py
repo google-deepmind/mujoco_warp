@@ -1659,7 +1659,7 @@ def compute_island_mapping(m: types.Model, d: types.Data):
 
 
 @cache_kernel
-def _compact_dofs_builder(warn_overflow: int, has_woke: bool = False):
+def _compact_dofs_builder(warn_overflow: int, has_woke: bool = False, check_overflow: bool = True):
   @wp.kernel(module="unique", enable_backward=False)
   def _compact_dofs(
     # Model:
@@ -1704,30 +1704,34 @@ def _compact_dofs_builder(warn_overflow: int, has_woke: bool = False):
     for cj in range(ncdof, nvmax_pad_in):
       cdof_dof_out[worldid, cj] = -1
 
-    if count > nvmax_in:
-      if wp.static(bool(warn_overflow & OverflowType.NVMAX)):
-        wp.printf(
-          "nvmax overflow: world %d needs %d active DOFs but nvmax = %d (behavior undefined)\n"
-          "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NVMAX (or = 0 for all)\n",
-          worldid,
-          count,
-          nvmax_in,
-        )
-      overflow_out[worldid] = overflow_out[worldid] | OverflowType.NVMAX
-      ncdof_out[worldid] = nvmax_in
-    else:
-      ncdof_out[worldid] = count
+    if wp.static(check_overflow):
+      if count > nvmax_in:
+        if wp.static(bool(warn_overflow & OverflowType.NVMAX)):
+          wp.printf(
+            "nvmax overflow: world %d needs %d active DOFs but nvmax = %d (behavior undefined)\n"
+            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NVMAX (or = 0 for all)\n",
+            worldid,
+            count,
+            nvmax_in,
+          )
+        overflow_out[worldid] = overflow_out[worldid] | OverflowType.NVMAX
+    ncdof_out[worldid] = ncdof
 
   return _compact_dofs
 
 
 @event_scope
-def update_active_dofs(m: types.Model, d: types.Data, woke: wp.array | None = None):
+def update_active_dofs(
+  m: types.Model,
+  d: types.Data,
+  woke: wp.array | None = None,
+  check_overflow: bool = True,
+):
   """Rebuild the compaction maps (dof_cdof / cdof_dof) from tree_awake."""
   has_woke = woke is not None
   woke_arr = woke if woke is not None else d.nacon
   wp.launch(
-    _compact_dofs_builder(int(m.opt.warn_overflow), has_woke),
+    _compact_dofs_builder(int(m.opt.warn_overflow), has_woke, check_overflow),
     dim=(d.nworld,),
     inputs=[m.ntree, m.tree_dofadr, m.tree_dofnum, d.tree_awake, d.nvmax, d.nvmax_pad, woke_arr],
     outputs=[d.ncdof, d.dof_cdof, d.cdof_dof, d.overflow],

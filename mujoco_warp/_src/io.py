@@ -3069,8 +3069,6 @@ def _init_compact_maps(mjm: mujoco.MjModel, d: types.Data, nworld: int):
   d.ncdof.fill_(min(count, d.nvmax))
   d.dof_cdof.assign(np.broadcast_to(dof_cdof_1d, (nworld, mjm.nv)).copy())
   d.cdof_dof.assign(np.broadcast_to(cdof_dof_1d, (nworld, d.nvmax_pad)).copy())
-  if count > d.nvmax:
-    d.overflow.fill_(int(types.OverflowType.NVMAX))
 
 
 def _sleep_arrays(mjm: mujoco.MjModel, tree_asleep: np.ndarray, nworld: int) -> dict[str, wp.array]:
@@ -4465,7 +4463,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     )
 
   if sleep_enabled:
-    sleep.update_sleep(m, d)
+    sleep.update_sleep(m, d, check_overflow=False)
 
 
 def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):
