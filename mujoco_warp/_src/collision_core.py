@@ -648,7 +648,7 @@ class CollisionContext:
     ncollision_inc: incremental pass pair count     (1,)
     woke: wake flag for incremental collision pass  (1,)
     awake_prev: body awake snapshot before wake     (nworld, nbody)
-    nsdf: SDF collision candidate count             (1,)
+    nsdf: SDF and Mesh-SDF candidate counts         (2,)
     sdf_collisionid: SDF candidate collision ids    (naconmax,)
     nccd: CCD collider count per geom pair type     (ngeom_types * (ngeom_types + 1) // 2,)
     epa_vert: vertices in EPA polytope              (naccdmax, 10 + 2 * epa_iterations)
