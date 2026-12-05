@@ -409,6 +409,52 @@ class ForwardTest(parameterized.TestCase):
 
     _assert_eq(d.energy.numpy()[0], mjd.energy, "energy")
 
+  @parameterized.product(
+    integrator=("RK4", "Euler"),
+    sensors=("<e_potential/>", "<e_potential/><e_kinetic/>", "<e_kinetic/>"),
+  )
+  def test_energy_sensor_energy_disabled(self, integrator, sensors):
+    """With the energy flag disabled, d.energy keeps what the potential energy sensor computed."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}">
+          <flag constraint="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint stiffness="3"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .3 0 0"/>
+          </body>
+        </worldbody>
+        <sensor>
+          {sensors}
+        </sensor>
+        <keyframe>
+          <key qpos=".1" qvel="2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    # without a kinetic energy sensor, the potential energy sensor leaves energy[1] untouched
+    n = 1 if sensors == "<e_potential/>" else 2
+
+    d.energy.fill_(wp.inf)
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d)
+
+    if "e_potential" in sensors:
+      self.assertNotEqual(mjd.energy[0], 0.0)
+    _assert_eq(d.energy.numpy()[0][:n], mjd.energy[:n], "energy after forward")
+
+    d.energy.fill_(wp.inf)
+    mujoco.mj_step(mjm, mjd)
+    mjw.step(m, d)
+
+    _assert_eq(d.energy.numpy()[0][:n], mjd.energy[:n], "energy after step")
+
   def test_rungekutta4_stage_time(self):
     """Intermediate rk4 stages read delayed controls at t0 + a_i * h."""
     mjm, mjd, m, d = test_data.fixture(
