@@ -1872,20 +1872,21 @@ def _tendon_actuator_force(deterministic: bool = False):
 
 
 @wp.kernel
-def _tendon_actuator_force_cutoff(
+def _sensor_scalar_cutoff(
   # Model:
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_adr: wp.array[int],
   sensor_cutoff: wp.array[float],
-  sensor_tendonactfrc_adr: wp.array[int],
   # Data in:
   sensordata_in: wp.array2d[float],
+  # In:
+  sensorid_in: wp.array[int],
   # Data out:
   sensordata_out: wp.array2d[float],
 ):
-  worldid, tenactfrcid = wp.tid()
-  sensorid = sensor_tendonactfrc_adr[tenactfrcid]
+  worldid, i = wp.tid()
+  sensorid = sensorid_in[i]
   adr = sensor_adr[sensorid]
   val = sensordata_in[worldid, adr]
 
@@ -3094,19 +3095,20 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
     ],
   )
 
-  wp.launch(
-    _tendon_actuator_force_cutoff,
-    dim=(d.nworld, m.sensor_tendonactfrc_adr.size),
-    inputs=[
-      m.sensor_type,
-      m.sensor_datatype,
-      m.sensor_adr,
-      m.sensor_cutoff,
-      m.sensor_tendonactfrc_adr,
-      d.sensordata,
-    ],
-    outputs=[d.sensordata],
-  )
+  for sensorid in (m.sensor_touch_adr, m.sensor_tendonactfrc_adr):
+    wp.launch(
+      _sensor_scalar_cutoff,
+      dim=(d.nworld, sensorid.size),
+      inputs=[
+        m.sensor_type,
+        m.sensor_datatype,
+        m.sensor_adr,
+        m.sensor_cutoff,
+        d.sensordata,
+        sensorid,
+      ],
+      outputs=[d.sensordata],
+    )
 
   wp.launch(
     _limit_frc,
