@@ -369,6 +369,9 @@ def create_render_context(
   enable_backface_culling: bool = True,
   shadow_light_fraction: float = 0.3,
   samples_per_pixel: int = 1,
+  path_tracing: bool = False,
+  path_max_bounces: int = 4,
+  path_denoise: bool = False,
   enable_vertex_normals: bool = True,
   enable_specular: bool = True,
   enable_emission: bool = True,
@@ -413,6 +416,14 @@ def create_render_context(
     shadow_light_fraction: Fraction of a light's direct contribution reaching an
       occluded point. 0 is a true shadow.
     samples_per_pixel: Sub-pixel samples per axis, averaged over n*n rays per pixel.
+    path_tracing: Shade RGB with Monte Carlo path tracing, one path per sub-pixel sample.
+      Materials follow MuJoCo's Filament renderer: metallic-roughness when either is
+      set, otherwise specular-glossiness. Emissive geoms light the scene, lights cast
+      full shadows when use_shadows is True, and ambient lighting is not added. Depth
+      and segmentation are unchanged.
+    path_max_bounces: Indirect bounces per path; 0 shades direct light only.
+    path_denoise: Filter the light after each pixel's first hit with an edge-aware
+      a-trous filter. Light reaching the first hit from model lights stays sharp.
     enable_vertex_normals: Shade meshes from their authored vertex normals,
       matching mjr_uploadMesh. When False, use the face normal.
     enable_backface_culling: Drop primitive-ray hits whose normal faces away from
@@ -739,6 +750,12 @@ def create_render_context(
   if samples_per_pixel > 1 and ri == 0:
     raise ValueError("samples_per_pixel > 1 requires at least one camera with render_rgb=True.")
   nsamples = samples_per_pixel * samples_per_pixel
+  if path_max_bounces < 0:
+    raise ValueError("path_max_bounces must be non-negative.")
+  if path_denoise and not path_tracing:
+    raise ValueError("path_denoise requires path_tracing.")
+  if path_tracing and splat_count > 0:
+    raise ValueError("path_tracing does not support Gaussian splats.")
   if use_precomputed_rays:
     ray = wp.zeros(int(total) * nsamples, dtype=wp.vec3)
     ray_offset = wp.zeros(int(total) * nsamples, dtype=wp.vec3)
@@ -805,6 +822,15 @@ def create_render_context(
     use_textures=use_textures,
     use_fast_math=use_fast_math,
     use_shadows=use_shadows,
+    path_tracing=path_tracing,
+    path_max_bounces=path_max_bounces,
+    path_denoise=path_denoise,
+    denoise_light=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_swap=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_direct=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_albedo=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec3),
+    denoise_normal=wp.zeros((nworld, ri if path_denoise else 0), dtype=wp.vec4),
+    denoise_views=tuple((int(rgb_adr[i]), int(cam_res_np[i][0]), int(cam_res_np[i][1])) for i in range(ncam) if render_rgb[i]),
     use_ambient_lighting=use_ambient_lighting,
     background_color=pack_rgba_to_uint32(
       background_color[0] * 255.0, background_color[1] * 255.0, background_color[2] * 255.0, background_color[3] * 255.0
@@ -897,7 +923,9 @@ def create_render_context(
 
     render_optix.build_scene_bvh(mjm, mjd, rc, nworld)
     rc._megakernel = render._build_megakernel(mjm.nlight, rc)
-    rc.optix.pipeline = render_optix.create_pipeline(rc.optix, rc._megakernel, rc.geom_ray_types, rc.enable_backface_culling)
+    rc.optix.pipeline = render_optix.create_pipeline(
+      rc.optix, rc._megakernel, rc.geom_ray_types, rc.enable_backface_culling, rc.path_tracing
+    )
   else:
     bvh.build_scene_bvh(mjm, mjd, rc, nworld)
 

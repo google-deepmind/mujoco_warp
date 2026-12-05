@@ -376,13 +376,15 @@ class RenderTest(parameterized.TestCase):
     self.assertNotEqual(np.unique(rgb[0]).shape[0], 1)
     np.testing.assert_array_equal(rgb[0], rgb[1])
 
-  def test_render_graph_capture(self):
+  @parameterized.parameters({}, {"path_tracing": True, "path_denoise": True})
+  def test_render_graph_capture(self, **kwargs):
     mjm, mjd, m, d = test_data.fixture("humanoid/humanoid.xml")
     rc = mjw.create_render_context(
       mjm,
       cam_res=(32, 32),
       render_rgb=True,
       render_depth=True,
+      **kwargs,
     )
 
     mjw.render(m, d, rc)
@@ -2361,6 +2363,151 @@ class RenderTest(parameterized.TestCase):
 
     seg = outputs[0][2][0].reshape(height, width, 2)
     np.testing.assert_array_equal(seg[..., 0], ref_geomid.numpy()[0].reshape(height, width))
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_path_tracing_direct_light_matches_ray_tracing(self, backend: str):
+    # Without bounces a matte scene sees only its lights, which ray tracing shades the same.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <visual><headlight diffuse="0.3 0.3 0.3" ambient="0 0 0"/></visual>
+      <asset>
+        <material name="matte" specular="0" rgba="0.8 0.6 0.4 1"/>
+      </asset>
+      <worldbody>
+        <light pos="0 0 3" dir="0 0 -1" directional="true" diffuse="0.9 0.9 0.9" castshadow="true"/>
+        <light type="spot" pos="1 -1 2" dir="-1 1 -2" cutoff="40" diffuse="0.5 0.3 0.3" castshadow="true"/>
+        <camera pos="0 -1.2 1.2" xyaxes="1 0 0 0 0.7 0.7" fovy="60"/>
+        <geom type="plane" size="2 2 0.1" material="matte"/>
+        <geom type="box" pos="0 0 0.5" size="0.25 0.25 0.02" material="matte"/>
+        <geom type="sphere" pos="0.4 0.2 0.2" size="0.2" material="matte"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    outputs = []
+    for path_tracing in (False, True):
+      rc = mjw.create_render_context(
+        mjm,
+        cam_res=(64, 64),
+        render_rgb=True,
+        render_depth=True,
+        render_seg=True,
+        use_shadows=True,
+        use_ambient_lighting=False,
+        shadow_light_fraction=0.0,
+        path_tracing=path_tracing,
+        path_max_bounces=0,
+        backend=backend,
+      )
+      mjw.render(m, d, rc)
+      outputs.append((_unpack_rgb(rc.rgb_data.numpy()[0]), rc.depth_data.numpy(), rc.seg_data.numpy()))
+
+    (rt_rgb, rt_depth, rt_seg), (pt_rgb, pt_depth, pt_seg) = outputs
+    self.assertGreater(int(rt_rgb.max()), 0)
+    np.testing.assert_allclose(pt_rgb, rt_rgb, atol=1)
+    np.testing.assert_array_equal(pt_depth, rt_depth)
+    np.testing.assert_array_equal(pt_seg, rt_seg)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_path_tracing_emissive_geom_lights_floor(self, backend: str):
+    # A sphere of radiance L subtending sin(theta) = r / d lights a white Lambertian floor to
+    # radiance L (r / d)^2; ray tracing has no light to shade the floor with.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <visual><headlight active="0"/></visual>
+      <asset>
+        <material name="floor" specular="0" rgba="1 1 1 1"/>
+        <material name="lamp" emission="2" rgba="1 1 1 1"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -2 0.3" xyaxes="1 0 0 0 0.3 2" fovy="10"/>
+        <geom type="plane" size="5 5 0.1" material="floor"/>
+        <geom type="sphere" pos="0 0 1" size="0.5" material="lamp"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    floor = []
+    for path_tracing in (False, True):
+      rc = mjw.create_render_context(
+        mjm,
+        cam_res=(32, 32),
+        render_rgb=True,
+        use_ambient_lighting=False,
+        samples_per_pixel=32,
+        path_tracing=path_tracing,
+        path_max_bounces=1,
+        backend=backend,
+      )
+      mjw.render(m, d, rc)
+      red = _unpack_rgb(rc.rgb_data.numpy()[0])[..., 0].reshape(32, 32).astype(float)
+      floor.append(red[14:18, 14:18].mean())
+
+    self.assertEqual(floor[0], 0.0)
+    np.testing.assert_allclose(floor[1], 255.0 * 2.0 * 0.5**2, rtol=0.05)
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_path_tracing_denoise(self, backend: str):
+    # At a few samples, the denoiser cuts the error against a converged render and keeps its mean,
+    # in every world and camera.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <visual><headlight active="0"/></visual>
+      <asset>
+        <material name="matte" metallic="0" roughness="1" rgba="0.8 0.8 0.8 1"/>
+        <material name="lamp" emission="3" rgba="1 0.8 0.6 1"/>
+      </asset>
+      <worldbody>
+        <light pos="1 -1 2" dir="-1 1 -2" diffuse="0.5 0.5 0.5" castshadow="true"/>
+        <camera pos="0 -1.5 1" xyaxes="1 0 0 0 0.55 0.85" fovy="60"/>
+        <camera pos="1.5 0 1" xyaxes="0 1 0 -0.55 0 0.85" fovy="60"/>
+        <geom type="plane" size="2 2 0.1" material="matte"/>
+        <body pos="0.2 0.2 0.2">
+          <joint type="slide" axis="1 0 0"/>
+          <geom type="box" size="0.2 0.2 0.2" material="matte"/>
+        </body>
+        <geom type="sphere" pos="-0.4 0 0.15" size="0.15" material="lamp"/>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=2,
+    )
+    d.qpos.assign(np.array([[0.0], [-0.5]], dtype=np.float32))
+    mjw.forward(m, d)
+
+    def render(**kwargs):
+      rc = mjw.create_render_context(
+        mjm, nworld=2, cam_res=(48, 48), render_rgb=True, use_shadows=True, path_tracing=True, backend=backend, **kwargs
+      )
+      mjw.refit_bvh(m, d, rc)
+      mjw.render(m, d, rc)
+      return _unpack_rgb(rc.rgb_data.numpy()).astype(float).reshape(2, 2, -1, 3)
+
+    reference = render(samples_per_pixel=16)
+    noisy = render(samples_per_pixel=2)
+    denoised = render(samples_per_pixel=2, path_denoise=True)
+
+    def rmse(image, world, cam):
+      return np.sqrt(np.mean((image[world, cam] - reference[world, cam]) ** 2))
+
+    self.assertGreater(np.abs(reference[0] - reference[1]).mean(), 1.0)
+    for world, cam in np.ndindex(2, 2):
+      self.assertLess(rmse(denoised, world, cam), 0.6 * rmse(noisy, world, cam))
+      np.testing.assert_allclose(denoised[world, cam].mean(), reference[world, cam].mean(), rtol=0.05)
+
+  def test_path_tracing_invalid(self):
+    mjm, _, _, _ = test_data.fixture(xml="<mujoco><worldbody><camera/></worldbody></mujoco>")
+    with self.assertRaisesRegex(ValueError, "path_denoise requires path_tracing"):
+      mjw.create_render_context(mjm, render_rgb=True, path_denoise=True)
+    with self.assertRaisesRegex(ValueError, "path_max_bounces must be non-negative"):
+      mjw.create_render_context(mjm, render_rgb=True, path_tracing=True, path_max_bounces=-1)
+    with self.assertRaisesRegex(ValueError, "path_tracing does not support Gaussian splats"):
+      mjw.create_render_context(
+        mjm, render_rgb=True, path_tracing=True, **_sample_splats([0.0, 0.0, 0.0], [0.1, 0.1, 0.1], [1.0, 0.0, 0.0, 1.0])
+      )
 
 
 if __name__ == "__main__":

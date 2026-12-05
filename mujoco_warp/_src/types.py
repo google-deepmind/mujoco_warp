@@ -1554,6 +1554,8 @@ class Model:
     mat_emission: emission scalar (self-illumination)        (*, nmat)
     mat_specular: specular reflection scalar                 (*, nmat)
     mat_shininess: shininess in [0, 1], mapped to GL [0, 128](*, nmat)
+    mat_metallic: metallic coefficient, -1 if unset          (*, nmat)
+    mat_roughness: roughness coefficient, -1 if unset        (*, nmat)
     mat_rgba: rgba                                           (*, nmat, 4)
     pair_dim: contact dimensionality                         (npair,)
     pair_geom1: id of geom1                                  (npair,)
@@ -2190,6 +2192,8 @@ class Model:
   mat_emission: array("*", "nmat", float)
   mat_specular: array("*", "nmat", float)
   mat_shininess: array("*", "nmat", float)
+  mat_metallic: array("*", "nmat", float)
+  mat_roughness: array("*", "nmat", float)
   mat_rgba: array("*", "nmat", wp.vec4)
   pair_dim: array("npair", int)
   pair_geom1: array("npair", int)
@@ -3124,6 +3128,16 @@ class RenderContext:
     use_textures: whether to use textures
     use_fast_math: whether to enable fast math for the render kernel
     use_shadows: whether to use shadows
+    path_tracing: whether to shade with Monte Carlo path tracing instead of ray tracing
+    path_max_bounces: indirect bounces per path tracing sample
+    path_denoise: whether to filter path traced RGB with an edge-aware denoiser
+    denoise_light: light after the first hit over albedo
+    denoise_swap: scratch for denoise_light between filter passes
+    denoise_direct: first hit emission and light, which the denoiser keeps
+    denoise_albedo: first hit albedo, the mean over samples
+    denoise_normal: first hit normal, zero where the denoiser keeps the pixel, and distance
+      (-1 if none)
+    denoise_views: (rgb address, width, height) of each camera rendering RGB
     use_ambient_lighting: top-level switch for ambient contributions
     background_color: color used for missed rays when no skybox is rendered
     use_precomputed_rays: whether to use precomputed rays
@@ -3245,6 +3259,15 @@ class RenderContext:
   use_textures: bool
   use_fast_math: bool
   use_shadows: bool
+  path_tracing: bool
+  path_max_bounces: int
+  path_denoise: bool
+  denoise_light: array("nworld", "*", wp.vec3)
+  denoise_swap: array("nworld", "*", wp.vec3)
+  denoise_direct: array("nworld", "*", wp.vec3)
+  denoise_albedo: array("nworld", "*", wp.vec3)
+  denoise_normal: array("nworld", "*", wp.vec4)
+  denoise_views: tuple
   use_ambient_lighting: bool
   background_color: wp.uint32
   use_precomputed_rays: bool
