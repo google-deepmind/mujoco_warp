@@ -32,6 +32,7 @@ from mujoco_warp import ConeType
 from mujoco_warp import IntegratorType
 from mujoco_warp import test_data
 from mujoco_warp._src import io
+from mujoco_warp._src import smooth
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
@@ -515,6 +516,108 @@ class IOTest(parameterized.TestCase):
       """
     )
     self.assertEqual(m.nv_pad, expected)
+
+  @parameterized.named_parameters(("empty", "empty"), ("dense", "dense"), ("branched", "branched"), ("chain140", "chain140"))
+  def test_sparse_factor_schedule(self, case):
+    def chain(n):
+      return '<body pos=".01 0 0"><joint axis="0 1 0"/><geom size=".02" mass="1"/>' * n + "</body>" * n
+
+    def branch(lengths):
+      return '<body><joint/><geom size=".02" mass="1"/>' + "".join(chain(n) for n in lengths) + "</body>"
+
+    bodies = {
+      "empty": "",
+      "dense": chain(7),
+      "branched": chain(2) + branch((12, 12, 16, 18, 19)) + chain(7) + branch((8, 11, 14, 16, 20)),
+      "chain140": chain(140),
+    }[case]
+    mjm = mujoco.MjModel.from_xml_string(
+      f'<mujoco><default><joint armature="1"/><geom contype="0" conaffinity="0"/></default>'
+      f"<worldbody>{bodies}</worldbody></mujoco>"
+    )
+    m = put_model(mjm)
+    block_adr = m.qLD_block_adr.numpy()
+    blocks = [
+      (int(start), int(size))
+      for start, size in zip(mjm.tree_dofadr, mjm.tree_dofnum)
+      if size and block_adr[start] == types.Q_LD_BLOCK_SPARSE
+    ]
+    self.assertEqual(len(blocks), {"empty": 0, "dense": 0, "branched": 2, "chain140": 1}[case])
+
+    level_adr, pair_adr, pairs = [0], [], []
+    for start, size in blocks:
+      for depth in range(int(max(mjm.M_rownnz[start : start + size]))):
+        pair_adr.append(len(pairs))
+        for row in range(start, start + size):
+          if mjm.M_rownnz[row] == depth + 1:
+            pairs.extend((row, j) for j in range(mjm.M_rownnz[row]))
+      pair_adr.append(len(pairs))
+      level_adr.append(len(pair_adr))
+    np.testing.assert_array_equal(m.qLD_fused_level_adr.numpy(), level_adr)
+    np.testing.assert_array_equal(m.qLD_fused_pair_adr.numpy(), pair_adr)
+    np.testing.assert_array_equal(m.qLD_fused_pairs.numpy(), np.asarray(pairs, dtype=np.int32).reshape(-1, 2))
+
+    updates = {}
+    for start, size in blocks:
+      for k in range(start, start + size):
+        i = int(mjm.dof_parentid[k])
+        adr = int(mjm.M_rowadr[k] + mjm.M_rownnz[k] - 2)
+        while i >= 0:
+          updates.setdefault(int(mjm.M_rownnz[i]) - 2, []).append((i, k, adr))
+          i, adr = int(mjm.dof_parentid[i]), adr - 1
+    flat, offsets = [], [0]
+    for level in sorted(updates):
+      flat.extend(updates[level])
+      offsets.append(len(flat))
+    np.testing.assert_array_equal(m.qLD_level_offsets.numpy(), offsets)
+    np.testing.assert_array_equal(m.qLD_all_updates.numpy(), np.asarray(flat or [(0, 0, 0)], dtype=np.int32).reshape(-1, 3))
+    self.assertEqual(len(m.qLD_updates), len(updates))
+    for actual, level in zip(m.qLD_updates, sorted(updates)):
+      np.testing.assert_array_equal(actual.numpy(), updates[level])
+
+  def test_sparse_factor_schedule_chunk_boundary(self):
+    rownnz = np.arange(1, 725, dtype=np.int32)
+    level_adr, pair_adr, pairs = io._sparse_fused_schedule(rownnz, [(0, len(rownnz))])
+    starts = np.concatenate(([0], np.cumsum(rownnz, dtype=np.int64)))
+    np.testing.assert_array_equal(level_adr, [0, len(rownnz) + 1])
+    np.testing.assert_array_equal(pair_adr, starts)
+    np.testing.assert_array_equal(pairs[:, 0], np.repeat(np.arange(len(rownnz)), rownnz))
+    np.testing.assert_array_equal(pairs[:, 1], np.arange(starts[-1]) - np.repeat(starts[:-1], rownnz))
+
+  @parameterized.named_parameters(("chain", False), ("branched", True))
+  def test_make_put_data_sparse_factor_solve(self, branched):
+    def chain(n):
+      return '<body pos=".01 0 0"><joint axis="0 1 0"/><geom size=".02" mass="1"/>' * n + "</body>" * n
+
+    if branched:
+      links = (
+        '<body><joint/><geom size=".02" mass="1"/>' + "".join(chain(n) for n in (12, 12, 16, 18, 19)) + "</body>" + chain(7)
+      )
+    else:
+      links = chain(70)
+    mjm = mujoco.MjModel.from_xml_string(
+      '<mujoco><default><joint armature="1"/><geom contype="0" conaffinity="0"/></default>'
+      f"<worldbody>{links}</worldbody></mujoco>"
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    m = put_model(mjm)
+    self.assertEqual(m.qLD_block_adr.numpy()[0], types.Q_LD_BLOCK_SPARSE)
+    rhs = np.random.default_rng(42).normal(size=(2, mjm.nv))
+    expected = np.empty_like(rhs)
+    mujoco.mj_solveM(mjm, mjd, expected, rhs)
+    b = wp.array(rhs.astype(np.float32))
+    for d in (mjwarp.make_data(mjm, nworld=2), mjwarp.put_data(mjm, mjd, nworld=2)):
+      d.M.assign(np.broadcast_to(mjd.M, d.M.shape).astype(np.float32))
+      x = wp.zeros_like(b)
+      for deterministic in (0, types.DeterminismType.ATOMICS):
+        m.opt.deterministic = deterministic
+        mjwarp.factor_m(m, d)
+        mjwarp.solve_m(m, d, x, b)
+        np.testing.assert_allclose(x.numpy(), expected, rtol=5e-4, atol=5e-4)
+        x.zero_()
+        smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, x, b)
+        np.testing.assert_allclose(x.numpy(), expected, rtol=5e-4, atol=5e-4)
 
   def test_M_tile_pattern(self):
     """Two 24-DOF chains: tile 1 holds DOFs of both, tile 2 only couples to the second chain."""
