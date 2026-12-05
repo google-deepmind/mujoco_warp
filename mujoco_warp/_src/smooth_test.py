@@ -2769,6 +2769,56 @@ class SmoothTest(parameterized.TestCase):
     mjw._src.smooth.tendon_bias(m, d, d.qfrc_bias)
     _assert_eq(d.qfrc_bias.numpy()[0], mjd.qfrc_bias, "qfrc_bias")
 
+  def test_tendon_dot_zero_length_segment(self):
+    """Tests tendon_bias matches MuJoCo sparse when a spatial segment has zero length."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <site name="s0" pos="0.1 0.2 1.0"/>
+          <body name="c1" pos="0 0 0.5">
+            <joint name="h1"/>
+            <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.02" mass="0.3" contype="0" conaffinity="0"/>
+            <site name="s1" pos="0.25 0.125 0"/>
+            <body name="c2" pos="0.5 0 0">
+              <joint name="h2" axis="0 1 1"/>
+              <geom type="capsule" fromto="0 0 0 -0.25 0 0" size="0.02" mass="0.3" contype="0" conaffinity="0"/>
+              <site name="s2" pos="-0.25 0.125 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t" armature="5">
+            <site site="s0"/>
+            <site site="s1"/>
+            <site site="s2"/>
+          </spatial>
+          <spatial name="t_rev" armature="5">
+            <site site="s2"/>
+            <site site="s1"/>
+            <site site="s0"/>
+          </spatial>
+        </tendon>
+        <keyframe>
+          <key qpos="0.3 0" qvel="0.7 -0.5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    for h2 in (0.0, 1e-3, -1e-3, 0.4):
+      if h2 != 0.0:
+        mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+        mjd.qpos[1] = h2
+        mujoco.mj_forward(mjm, mjd)
+        d = mjw.put_data(mjm, mjd)
+      d.qfrc_bias.fill_(wp.inf)
+      mjw._src.smooth.rne(m, d)
+      mjw._src.smooth.tendon_bias(m, d, d.qfrc_bias)
+      _assert_eq(d.qfrc_bias.numpy()[0], mjd.qfrc_bias, f"qfrc_bias (h2={h2})")
+
   @parameterized.product(jacobian=(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE), nworld=(1, 2))
   def test_actuator_armature(self, jacobian, nworld):
     """Tests actuator armature contribution to joint and tendon armature."""
