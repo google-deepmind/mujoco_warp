@@ -135,10 +135,14 @@ def _mul_m(mjm, mjd, vec):
 def _qcqp_reference(A, b, d, r):
   """Port of mju_QCQP: min 0.5 x' A x + x' b s.t. sum (x_i / d_i)^2 <= r^2."""
   n = b.size
+  if not (r > 0.0):
+    return np.zeros(n), False
   A = A * np.outer(d, d)
   b = b * d
+  r2 = r * r
   res = np.zeros(n)
   la = 0.0
+  active = False
   for _ in range(20):
     Ala = A + la * np.eye(n)
 
@@ -153,16 +157,21 @@ def _qcqp_reference(A, b, d, r):
         L[i, j] = (Ala[i, j] - L[i, :j] @ L[j, :j]) / L[j, j]
 
     res = -np.linalg.solve(Ala, b)
-    val = res @ res - r * r
-    if val < 1e-10:
+    nrm2 = res @ res
+    if nrm2 <= r2:
       break
-    deriv = -2.0 * res @ np.linalg.solve(Ala, res)
-    delta = -val / deriv
-    if delta < 1e-10:
+    active = True
+    if nrm2 <= r2 * (1 + 1e-10):
       break
-    la += delta
+    vPv = res @ np.linalg.solve(Ala, res)
+    if not (vPv > 0.0):
+      break
+    la_new = la + (nrm2 / vPv) * ((np.sqrt(nrm2) - r) / r)
+    if not (la_new > la) or not np.isfinite(la_new):
+      break
+    la = la_new
 
-  return res * d, la != 0.0
+  return res * d, active
 
 
 @wp.kernel
@@ -2950,6 +2959,86 @@ class SolverTest(parameterized.TestCase):
         _assert_eq(np.linalg.norm(res[case, :n] / d[case][:n]), r[case], f"norm{case}", tol=1e-3)
       else:
         self.assertFalse(active[case])
+
+  @parameterized.parameters(2, 3, 5)
+  def test_qcqp_ill_conditioned_and_degenerate(self, n):
+    """Tests QCQP solvers on tiny radius, anisotropic scaling, and r <= 0."""
+    # case 0: tiny radius (absolute 1e-10 tolerance would leave v far outside cone)
+    A_tiny = np.eye(n)
+    b_tiny = np.zeros(n)
+    b_tiny[0] = -5e-6
+    d_tiny = np.ones(n)
+    r_tiny = 1e-6
+
+    # case 1: anisotropic scaling (condim=6 rolling friction / ill-conditioned d)
+    if n == 2:
+      A_ill = np.array([[1.0, 0.05], [0.05, 0.02]])
+      b_ill = np.array([-2.0, -50.0])
+      d_ill = np.array([1.0, 1e-4])
+      r_ill = 1.0
+    elif n == 3:
+      A_ill = np.array([[1.0, 0.05, -0.02], [0.05, 0.8, 0.03], [-0.02, 0.03, 0.05]])
+      b_ill = np.array([-2.0, 1.5, -50.0])
+      d_ill = np.array([1.0, 1.0, 1e-4])
+      r_ill = 1.0
+    else:
+      A_ill = np.array([
+        [0.80, 0.12, -0.05, 0.02, -0.01],
+        [0.12, 0.65, 0.08, -0.01, 0.03],
+        [-0.05, 0.08, 2.50, 0.10, -0.08],
+        [0.02, -0.01, 0.10, 1.20, 0.15],
+        [-0.01, 0.03, -0.08, 0.15, 0.0365],
+      ])
+      b_ill = np.array([15.0, -8.0, 12.0, -5.0, 18.0])
+      d_ill = np.array([1.0, 1.0, 0.005, 1e-4, 1e-4])
+      r_ill = 95.5
+
+    # case 2, 3: non-positive radii return zero, inactive
+    # case 4: float32 r * vPv underflow stays finite and flags active
+    A_uf = np.eye(n)
+    b_uf = np.zeros(n)
+    b_uf[0] = -1e-13
+    d_uf = np.ones(n)
+    r_uf = 1e-14
+
+    cases = [
+      (A_tiny, b_tiny, d_tiny, r_tiny),
+      (A_ill, b_ill, d_ill, r_ill),
+      (A_tiny, b_tiny, d_tiny, 0.0),
+      (A_tiny, b_tiny, d_tiny, -1.0),
+      (A_uf, b_uf, d_uf, r_uf),
+    ]
+    A_in = wp.array(np.array([np.pad(c[0], (0, 5 - n)) for c in cases]), dtype=types.mat55)
+    b_in = wp.array(np.array([np.pad(c[1], (0, 5 - n)) for c in cases]), dtype=types.vec5)
+    d_in = wp.array(np.array([np.pad(c[2], (0, 5 - n)) for c in cases]), dtype=types.vec5)
+    r_in = wp.array(np.array([c[3] for c in cases]), dtype=float)
+    res_out = wp.zeros(len(cases), dtype=types.vec5)
+    active_out = wp.full(len(cases), -1, dtype=int)
+    wp.launch(_qcqp_kernel, dim=len(cases), inputs=[n, A_in, b_in, d_in, r_in], outputs=[res_out, active_out])
+
+    res = res_out.numpy()
+    active = active_out.numpy()
+
+    # tiny radius: constrained at [r_tiny, 0, ...]
+    self.assertEqual(active[0], 1)
+    _assert_eq(res[0, 0], r_tiny, "tiny_r0", tol=1e-10)
+    _assert_eq(res[0, 1:n], np.zeros(n - 1), "tiny_rest", tol=1e-10)
+
+    # anisotropic scaling: constrained, matches reference and lies on cone boundary
+    res_ref, active_ref = _qcqp_reference(A_ill, b_ill, d_ill, r_ill)
+    self.assertEqual(active[1], int(active_ref))
+    self.assertTrue(active[1])
+    _assert_eq(np.linalg.norm(res[1, :n] / d_ill), r_ill, "ill_norm", tol=1e-3 * r_ill)
+    _assert_eq(res[1, :n], res_ref, "ill_res", tol=1e-2 * r_ill)
+
+    # non-positive radii
+    for idx in (2, 3):
+      self.assertEqual(active[idx], 0)
+      np.testing.assert_array_equal(res[idx], 0.0)
+
+    # r * vPv underflow: finite and active
+    self.assertEqual(active[4], 1)
+    self.assertTrue(np.all(np.isfinite(res[4])))
 
   def test_incremental_vs_full_hessian(self):
     """Tests that incremental Hessian updates produce same result as full recomputation."""
