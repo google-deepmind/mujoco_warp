@@ -111,7 +111,6 @@ def _tendon_actfrc_clamped(
       ten_force = float(0.0)
       for j in range(actuator_force_in.shape[1]):
         if actuator_trntype[j] == TrnType.TENDON and actuator_trnid[j][0] == tenid:
-          # disabled actuators add no force, mechanical or otherwise (dcmotorPreMechForce)
           if opt_disableactuator != 0:
             if util_misc.actuator_disabled(opt_disableactuator, actuator_group[j]):
               continue
@@ -388,7 +387,6 @@ def _qderiv_actuator_passive_vel(disable_actuator: bool = False):
   ):
     worldid, actid = wp.tid()
 
-    # disabled actuators contribute no derivative
     if wp.static(disable_actuator):
       if util_misc.actuator_disabled(opt_disableactuator, actuator_group[actid]):
         vel_out[worldid, actid] = 0.0
