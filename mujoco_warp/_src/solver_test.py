@@ -1958,7 +1958,7 @@ class SolverTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_elliptic_dense_hessian(self, nworld):
-    """The elliptic term of the dense Hessian matches the reference cone curvature."""
+    """The dense Hessian kernel matches the reference cone curvature and J'DJ."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -1997,7 +1997,10 @@ class SolverTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     ctx.done.fill_(False)
 
-    def dense_hessian(elliptic):
+    # the block dimension the solver launches the kernel with
+    block_dim = solver._jtdaj_dense_block_dim(m)
+
+    def dense_hessian(elliptic, block_dim=block_dim):
       ctx.h.fill_(wp.inf)
       wp.launch_tiled(
         solver._update_gradient_JTDAJ_dense_tiled(
@@ -2019,7 +2022,7 @@ class SolverTest(parameterized.TestCase):
           ctx.cone_base,
         ],
         outputs=[ctx.h],
-        block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+        block_dim=block_dim,
       )
       return np.triu(ctx.h.numpy()[:, : m.nv, : m.nv])
 
@@ -2030,6 +2033,18 @@ class SolverTest(parameterized.TestCase):
     np.testing.assert_allclose(cone, _elliptic_dense_hessian_reference(m, d, ctx), rtol=1e-5, atol=1e-6)
     if nworld == 2:
       self.assertFalse(np.allclose(cone[0], cone[1]))
+
+    # J'DJ over quadratic rows, with one register block per lane and with several
+    d.efc.state.fill_(types.ConstraintState.SATISFIED.value)
+    inertia = dense_hessian(False)
+    d.efc.state.fill_(types.ConstraintState.QUADRATIC.value)
+    efc_J = d.efc.J.numpy()[:, :, : m.nv].astype(np.float64)
+    efc_D = d.efc.D.numpy().astype(np.float64)
+    efc_D[np.arange(efc_D.shape[1])[None, :] >= d.nefc.numpy()[:, None]] = 0.0
+    jtdaj = np.triu(np.einsum("wki,wk,wkj->wij", efc_J, efc_D, efc_J))
+    self.assertTrue(np.any(jtdaj != 0.0))
+    for lanes in (block_dim, 8):
+      np.testing.assert_allclose(dense_hessian(False, lanes), inertia + jtdaj, rtol=1e-5, atol=1e-6)
 
   def test_elliptic_dense_njmax_below_chunk(self):
     """Dense elliptic Newton matches MuJoCo with njmax below the Hessian row chunk size."""
