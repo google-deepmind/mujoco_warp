@@ -311,6 +311,75 @@ def _box_elem_kernel(
   size_out[e] = size
 
 
+def _mul_m_branch_fixture(nv, nworld):
+  def chain(length):
+    return '<body pos="0 0 .05"><joint axis="0 1 0"/><geom size=".02" mass="1"/>' * length + "</body>" * length
+
+  branches = "".join(chain(length) for length in (64, 31, nv - 97, 1))
+  return test_data.fixture(
+    xml=f"""
+    <mujoco>
+      <option jacobian="sparse"/>
+      <default>
+        <joint armature=".1"/>
+        <geom contype="0" conaffinity="0"/>
+      </default>
+      <worldbody>
+        <body>
+          <joint axis="0 1 0"/>
+          <geom size=".02" mass="1"/>
+          {branches}
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+    nworld=nworld,
+  )
+
+
+def _mul_m_forest_fixture(lengths, nworld):
+  bodies = "".join(
+    '<body pos="0 0 .05"><joint axis="0 1 0"/><geom size=".02" mass="1"/>' * length + "</body>" * length for length in lengths
+  )
+  return test_data.fixture(
+    xml=f"""
+    <mujoco>
+      <option jacobian="sparse"/>
+      <default>
+        <joint armature=".1"/>
+        <geom contype="0" conaffinity="0"/>
+      </default>
+      <worldbody>{bodies}</worldbody>
+    </mujoco>
+    """,
+    nworld=nworld,
+  )
+
+
+def _mul_m_world_inputs(mjm, mjd, nworld, phase=0):
+  """Return distinct real mass matrices and vectors with independent dense references."""
+  matrices = []
+  dense = []
+  for world in range(nworld):
+    mjd.qpos[:] = 0.15 * np.sin(0.1 * np.arange(mjm.nv) + world + phase)
+    mujoco.mj_forward(mjm, mjd)
+    matrices.append(mjd.M.copy())
+    full = np.empty((mjm.nv, mjm.nv), dtype=np.float64)
+    mujoco.mj_fullM(mjm, mjd, full)
+    dense.append(full)
+  vec = np.random.default_rng(421 + phase).uniform(-1, 1, (nworld, mjm.nv)).astype(np.float32)
+  return np.asarray(matrices, dtype=np.float32), np.asarray(dense), vec
+
+
+def _assert_mul_m_oracle(actual, dense, vec, skipped, sentinel):
+  expected = np.einsum("wij,wj->wi", dense, vec.astype(np.float64))
+  magnitude = np.einsum("wij,wj->wi", np.abs(dense), np.abs(vec).astype(np.float64))
+  active = ~skipped
+  # Bound accumulated float32 roundoff even for rows with cancellation.
+  np.testing.assert_array_less(np.abs(actual[active] - expected[active]), 1e-6 + 1e-5 * magnitude[active])
+  np.testing.assert_array_equal(actual[skipped], sentinel[skipped])
+
+
 class SupportTest(parameterized.TestCase):
   def setUp(self):
     super().setUp()
@@ -334,6 +403,133 @@ class SupportTest(parameterized.TestCase):
     mjwarp.mul_m(m, d, res, vec)
 
     _assert_eq(res.numpy()[0], mj_res, f"mul_m ({jacobian})")
+
+  @parameterized.parameters((127, 1), (128, 3), (129, 3))
+  def test_mul_m_sparse_row_oracle(self, nv, nworld):
+    """Check sparse short and wide rows, skipped worlds, and both sides of the CUDA cutover."""
+    mjm, mjd, m, d = _mul_m_branch_fixture(nv, nworld)
+    matrices, dense, vectors = _mul_m_world_inputs(mjm, mjd, nworld)
+    d.M.assign(matrices)
+    row_lengths = np.diff(m.M_mulm_rowadr.numpy())
+    self.assertEqual(row_lengths.max(), nv)
+    self.assertIn(2, row_lengths)
+    self.assertIn(32, row_lengths)
+    self.assertIn(65, row_lengths)
+
+    vec = wp.array(vectors, dtype=float)
+    alternate = wp.array(matrices * np.float32(0.5), dtype=float)
+    mask = np.arange(nworld) % 2 == 1
+    skip = wp.array(mask, dtype=bool)
+    sentinel = np.full((nworld, nv), -12345.0, dtype=np.float32)
+    for deterministic in (mjwarp.DeterminismType.NONE, mjwarp.DeterminismType.ALL):
+      m.opt.deterministic = deterministic
+      for use_skip in (False, True):
+        res = wp.array(sentinel, dtype=float)
+        mjwarp.mul_m(m, d, res, vec, skip=skip if use_skip else None)
+        actual = res.numpy()
+        skipped = mask if use_skip else np.zeros(nworld, dtype=bool)
+        _assert_mul_m_oracle(actual, dense, vectors, skipped, sentinel)
+
+        if deterministic == mjwarp.DeterminismType.ALL:
+          # The deterministic mode retains the original serial row order.
+          serial = wp.array(sentinel, dtype=float)
+          wp.launch(
+            support.mul_m_kernel(use_skip),
+            dim=(nworld, nv),
+            inputs=[m.M_mulm_rowadr, m.M_mulm_entry, d.M, vec, skip],
+            outputs=[serial],
+          )
+          np.testing.assert_array_equal(actual, serial.numpy())
+
+      res = wp.array(sentinel, dtype=float)
+      mjwarp.mul_m(m, d, res, vec, skip=skip, M=alternate)
+      _assert_mul_m_oracle(res.numpy(), dense * 0.5, vectors, mask, sentinel)
+
+  @parameterized.named_parameters(
+    ("short_rows", (4,) * 32, 512, False),
+    ("below_nv_cutover", (63, 64), 8065, False),
+    ("below_density_cutover", (1, 25, 34, 34, 34), 4094, False),
+    ("at_density_cutover", (32, 32, 32, 32), 4096, True),
+    ("above_density_cutover", (31, 32, 32, 33), 4098, True),
+    ("small_deep", (64, 64), 8192, True),
+  )
+  def test_mul_m_sparse_density_oracle(self, lengths, expected_nnz, warp_eligible):
+    """Sparse layout boundaries preserve the oracle and select the appropriate reduction."""
+    nworld = 3
+    mjm, mjd, m, d = _mul_m_forest_fixture(lengths, nworld)
+    self.assertEqual(m.nv, sum(lengths))
+    self.assertEqual(m.M_mulm_entry.shape[0], expected_nnz)
+    matrices, dense, vectors = _mul_m_world_inputs(mjm, mjd, nworld)
+    d.M.assign(matrices)
+    mask = np.array([False, True, False])
+    skip = wp.array(mask, dtype=bool)
+    sentinel = np.full((nworld, m.nv), -12345.0, dtype=np.float32)
+    vec = wp.array(vectors, dtype=float)
+    res = wp.array(sentinel, dtype=float)
+    mjwarp.mul_m(m, d, res, vec, skip=skip)
+    _assert_mul_m_oracle(res.numpy(), dense, vectors, mask, sentinel)
+
+    # A cancellation-sensitive sparse override distinguishes serial and warp summation.
+    # This also exercises the documented M override rather than changing d.M.
+    rowadr = m.M_mulm_rowadr.numpy()
+    row = int(np.argmax(np.diff(rowadr)))
+    entries = m.M_mulm_entry.numpy()[rowadr[row] : rowadr[row] + 3]
+    addresses = (entries >> np.uint64(32)).astype(np.int64)
+    override = np.zeros_like(matrices)
+    override[:, addresses] = np.array([1e8, 1.0, -1e8], dtype=np.float32)
+    override = wp.array(override, dtype=float)
+    ones = wp.array(np.ones((nworld, m.nv), dtype=np.float32), dtype=float)
+    for deterministic in (mjwarp.DeterminismType.NONE, mjwarp.DeterminismType.ALL):
+      m.opt.deterministic = deterministic
+      res = wp.array(sentinel, dtype=float)
+      mjwarp.mul_m(m, d, res, ones, M=override)
+      parallel = wp.get_device().is_cuda and warp_eligible and deterministic == mjwarp.DeterminismType.NONE
+      np.testing.assert_array_equal(res.numpy()[:, row], np.full(nworld, 1.0 if parallel else 0.0))
+
+  def test_mul_m_dense_oracle(self):
+    """A compact dense matrix still multiplies correctly with and without a skip mask."""
+    _, _, m, d = _mul_m_branch_fixture(129, 3)
+    rng = np.random.default_rng(8)
+    dense = rng.normal(size=(3, m.nv, m.nv)).astype(np.float32)
+    vectors = rng.normal(size=(3, m.nv)).astype(np.float32)
+    matrix = wp.array(dense, dtype=float)
+    vec = wp.array(vectors, dtype=float)
+    mask = np.array([False, True, False])
+    skip = wp.array(mask, dtype=bool)
+    sentinel = np.full((3, m.nv), -12345.0, dtype=np.float32)
+    for deterministic in (mjwarp.DeterminismType.NONE, mjwarp.DeterminismType.ALL):
+      m.opt.deterministic = deterministic
+      for use_skip in (False, True):
+        res = wp.array(sentinel, dtype=float)
+        mjwarp.mul_m(m, d, res, vec, skip=skip if use_skip else None, M=matrix)
+        skipped = mask if use_skip else np.zeros(3, dtype=bool)
+        _assert_mul_m_oracle(res.numpy(), dense.astype(np.float64), vectors, skipped, sentinel)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "CUDA graph replay requires CUDA")
+  def test_mul_m_sparse_graph_replay(self):
+    """Graph replay reads updated per-world matrices, vectors, and skip masks."""
+    mjm, mjd, m, d = _mul_m_branch_fixture(129, 3)
+    matrices, dense, vectors = _mul_m_world_inputs(mjm, mjd, 3)
+    d.M.assign(matrices)
+    vec = wp.array(vectors, dtype=float)
+    skip = wp.array(np.array([False, True, False]), dtype=bool)
+    sentinel = np.full((3, m.nv), -12345.0, dtype=np.float32)
+    res = wp.array(sentinel, dtype=float)
+
+    # Compile before capture, then replay with distinct matrices and masks.
+    mjwarp.mul_m(m, d, res, vec, skip=skip)
+    with wp.ScopedCapture() as capture:
+      mjwarp.mul_m(m, d, res, vec, skip=skip)
+    for phase, mask in enumerate(
+      (np.array([False, True, False]), np.array([True, False, False]), np.array([False, False, False]))
+    ):
+      matrices, dense, vectors = _mul_m_world_inputs(mjm, mjd, 3, phase)
+      d.M.assign(matrices)
+      vec.assign(vectors)
+      skip.assign(mask)
+      res.assign(sentinel)
+      wp.capture_launch(capture.graph)
+      _assert_mul_m_oracle(res.numpy(), dense, vectors, mask, sentinel)
 
   def test_xfrc_accumulated(self):
     """Tests that xfrc_accumulate output matches mj_xfrcAccumulate."""
