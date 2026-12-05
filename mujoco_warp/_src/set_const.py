@@ -463,29 +463,34 @@ def _set_length_range(
   tendon_limited: wp.array[int],
   tendon_range: wp.array2d[wp.vec2],
   ntendon: int,
+  index: int,
   actuator_lengthrange_out: wp.array2d[wp.vec2],
 ):
   worldid, actid = wp.tid()
+  if index >= 0 and actid != index:
+    return
+
   trntype = actuator_trntype[actid]
   id0 = actuator_trnid[actid][0]
   gear0 = actuator_gear[worldid % actuator_gear.shape[0], actid][0]
 
-  lr = wp.vec2(0.0, 0.0)
-
+  rng = wp.vec2(0.0, 0.0)
   if trntype == TrnType.JOINT or trntype == TrnType.JOINTINPARENT:
-    if jnt_limited[id0]:
-      rng = jnt_range[worldid % jnt_range.shape[0], id0]
-      if gear0 > 0.0:
-        lr = wp.vec2(rng[0] * gear0, rng[1] * gear0)
-      else:
-        lr = wp.vec2(rng[1] * gear0, rng[0] * gear0)
+    if not jnt_limited[id0]:
+      return
+    rng = jnt_range[worldid % jnt_range.shape[0], id0]
   elif trntype == TrnType.TENDON:
-    if ntendon > 0 and tendon_limited[id0]:
-      rng = tendon_range[worldid % tendon_range.shape[0], id0]
-      if gear0 > 0.0:
-        lr = wp.vec2(rng[0] * gear0, rng[1] * gear0)
-      else:
-        lr = wp.vec2(rng[1] * gear0, rng[0] * gear0)
+    if ntendon == 0 or not tendon_limited[id0]:
+      return
+    rng = tendon_range[worldid % tendon_range.shape[0], id0]
+  else:
+    # no limit to copy: keep the existing range (for example, the compiled range of a muscle)
+    return
+
+  if gear0 > 0.0:
+    lr = wp.vec2(rng[0] * gear0, rng[1] * gear0)
+  else:
+    lr = wp.vec2(rng[1] * gear0, rng[0] * gear0)
 
   actuator_lengthrange_out[worldid, actid] = lr
 
@@ -811,8 +816,9 @@ def set_length_range(m: types.Model, d: types.Data, index: int = -1):
   """Compute feasible actuator length ranges from joint/tendon limits.
 
   For joint and tendon transmissions with limits, copies the range directly
-  from jnt_range or tendon_range scaled by gear. Actuators without limits
-  keep (0, 0). This covers the common robotics use case; simulation-based
+  from jnt_range or tendon_range scaled by gear. Other actuators keep their
+  current actuator_lengthrange (for example, the range the compiler computed
+  for a muscle). This covers the common robotics use case; simulation-based
   computation for general transmissions is not yet implemented.
 
   Args:
@@ -820,9 +826,13 @@ def set_length_range(m: types.Model, d: types.Data, index: int = -1):
     d: The data object (unused, kept for API compatibility with MuJoCo C).
     index: Actuator index to compute for, or -1 for all actuators.
   """
+  if index < -1 or index >= m.nactuator:
+    raise ValueError(f"index {index} out of range for nactuator {m.nactuator}.")
+
+  # launch over the batch of actuator_lengthrange, which can be smaller than nworld
   wp.launch(
     _set_length_range,
-    dim=(d.nworld, m.nactuator),
+    dim=(m.actuator_lengthrange.shape[0], m.nactuator),
     inputs=[
       m.actuator_trntype,
       m.actuator_trnid,
@@ -832,6 +842,7 @@ def set_length_range(m: types.Model, d: types.Data, index: int = -1):
       m.tendon_limited,
       m.tendon_range,
       m.ntendon,
+      index,
     ],
     outputs=[m.actuator_lengthrange],
   )
