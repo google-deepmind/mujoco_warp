@@ -686,7 +686,186 @@ class IOTest(parameterized.TestCase):
       if a > 0:  # maximal: the preceding row belongs to a different instance
         self.assertTrue(etype[a - 1] != etype[a] or eid[a - 1] != eid[a])
 
-  def test_put_data_dense_mujoco_jacobian_sparse_blocks(self):
+  @parameterized.product(nworld=(1, 3), jacobian=("dense", "sparse"), cone=("pyramidal", "elliptic"))
+  def test_put_data_batched_contact_and_constraint_values(self, nworld, jacobian, cone):
+    """Loaded worlds preserve native contact and constraint values, including padding."""
+    mjm, mjd, _, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body pos="0 0 .09">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+            <body pos=".15 0 .12">
+              <joint type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size=".02 .07" contype="0" conaffinity="0"/>
+            </body>
+          </body>
+          <body pos=".6 0 .08">
+            <freejoint/>
+            <geom type="sphere" size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={
+        "opt.jacobian": getattr(mujoco.mjtJacobian, f"mjJAC_{jacobian.upper()}"),
+        "opt.cone": getattr(mujoco.mjtCone, f"mjCONE_{cone.upper()}"),
+      },
+      qvel_noise=0.05,
+      nworld=nworld,
+      nconmax=12,
+      njmax=64,
+    )
+    self.assertGreater(mjd.ncon, 1)
+    self.assertGreater(mjd.nefc, 0)
+    made = mjwarp.make_data(mjm, nworld=nworld, nconmax=12, njmax=64, njmax_nnz=d.njmax_nnz)
+    self.assertEqual(d.efc.J.shape, made.efc.J.shape)
+    self.assertEqual(d.contact.efc_address.shape, made.contact.efc_address.shape)
+    np.testing.assert_array_equal(made.contact.efc_address.numpy(), -1)
+    np.testing.assert_array_equal(made.qpos.numpy(), np.broadcast_to(mjm.qpos0.astype(np.float32), (nworld, mjm.nq)))
+
+    active = nworld * mjd.ncon
+    for field in dataclasses.fields(types.Contact):
+      if field.name in ("flex", "elem", "vert", "efc_address", "worldid", "type", "geomcollisionid"):
+        continue
+      actual = getattr(d.contact, field.name).numpy()
+      expected = np.zeros_like(actual)
+      row = getattr(mjd.contact, field.name).reshape((mjd.ncon,) + actual.shape[1:])
+      for world in range(nworld):
+        expected[world * mjd.ncon : (world + 1) * mjd.ncon] = row
+      np.testing.assert_array_equal(actual, expected, err_msg=field.name)
+
+    addresses = np.full(d.contact.efc_address.shape, -1, dtype=np.int32)
+    for world in range(nworld):
+      for i in range(mjd.ncon):
+        adr = mjd.contact.efc_address[i]
+        if adr >= 0:
+          condim = mjd.contact.dim[i]
+          ndim = max(1, 2 * (condim - 1)) if mjm.opt.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL else condim
+          addresses[world * mjd.ncon + i, :ndim] = adr + np.arange(ndim)
+    np.testing.assert_array_equal(d.contact.efc_address.numpy(), addresses)
+    np.testing.assert_array_equal(
+      d.contact.worldid.numpy(), np.pad(np.repeat(np.arange(nworld), mjd.ncon), (0, d.naconmax - active))
+    )
+    np.testing.assert_array_equal(d.contact.type.numpy(), int(types.ContactType.CONSTRAINT))
+    np.testing.assert_array_equal(d.contact.geomcollisionid.numpy(), 0)
+
+    for name in ("type", "id", "pos", "margin", "D", "vel", "aref", "frictionloss", "force", "island"):
+      actual = getattr(d.efc, name).numpy()
+      expected = np.full_like(actual, -1 if name == "island" else 0)
+      expected[:, : mjd.nefc] = getattr(mjd, "efc_" + name)[: mjd.nefc]
+      np.testing.assert_array_equal(actual, expected, err_msg=name)
+    for name in ("qpos", "qvel", "xquat", "geom_xpos"):
+      actual = getattr(d, name).numpy()
+      expected = np.broadcast_to(getattr(mjd, name).reshape(actual.shape[1:]), actual.shape)
+      np.testing.assert_array_equal(actual, expected.astype(actual.dtype), err_msg=name)
+
+    if jacobian == "sparse":
+      nnz = int(mjd.efc_J_rownnz[: mjd.nefc].sum())
+      for name, source, size in (
+        ("J_rownnz", mjd.efc_J_rownnz, mjd.nefc),
+        ("J_rowadr", mjd.efc_J_rowadr, mjd.nefc),
+        ("J_colind", mjd.efc_J_colind, nnz),
+        ("J", mjd.efc_J, nnz),
+      ):
+        actual = getattr(d.efc, name).numpy().reshape(nworld, -1)
+        expected = np.zeros_like(actual)
+        expected[:, :size] = source[:size]
+        np.testing.assert_array_equal(actual, expected, err_msg=name)
+    else:
+      actual = d.efc.J.numpy()
+      expected = np.zeros_like(actual)
+      expected[:, : mjd.nefc, : mjm.nv] = mjd.efc_J.reshape(mjd.nefc, mjm.nv)
+      np.testing.assert_array_equal(actual, expected)
+
+    qld = d.qLD.numpy()
+    self.assertTrue(np.any(qld))
+    np.testing.assert_array_equal(qld, np.broadcast_to(qld[0], qld.shape))
+    if nworld > 1:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] += 0.25
+      d.qpos.assign(qpos)
+      np.testing.assert_array_equal(d.qpos.numpy()[0], mjd.qpos.astype(qpos.dtype))
+      self.assertNotEqual(d.qpos.numpy()[0, 0], d.qpos.numpy()[1, 0])
+
+  def test_put_data_batched_speculative_and_gap_contacts(self):
+    """Speculative and gap contacts retain their types and addresses in every world."""
+    mjm, mjd, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01" gravity="0 0 0"><flag speculative="enable"/></option>
+        <worldbody>
+          <geom name="wall" type="box" size="1 1 0.02"/>
+          <body pos="-0.3 0 0.25"><freejoint/><geom size="0.04"/></body>
+          <body pos="0.3 0 0.15"><freejoint/><geom size="0.04" gap="0.20"/></body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mjd.qvel[2] = -50.0
+    mujoco.mj_forward(mjm, mjd)
+    self.assertEqual(mjd.ncon, 2)
+    d = mjwarp.put_data(mjm, mjd, nworld=3, nconmax=4)
+    geoms = d.contact.geom.numpy()
+    contact_types = d.contact.type.numpy()
+    addresses = d.contact.efc_address.numpy()
+    for world in range(3):
+      start = world * mjd.ncon
+      by_pair = {tuple(sorted(geoms[start + i])): contact_types[start + i] for i in range(mjd.ncon)}
+      self.assertTrue(by_pair[(0, 1)] & int(types.ContactType.SPECULATIVE))
+      self.assertFalse(by_pair[(0, 2)] & int(types.ContactType.SPECULATIVE))
+      for i in range(mjd.ncon):
+        if mjd.contact.efc_address[i] < 0:
+          np.testing.assert_array_equal(addresses[start + i], -1)
+    np.testing.assert_array_equal(contact_types[3 * mjd.ncon :], int(types.ContactType.CONSTRAINT))
+
+  def test_put_data_batched_passive_flex_contacts(self):
+    """Passive flex contact indices and types are copied without activating constraints."""
+    mjm, mjd, _, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"><flag spring="disable"/></option>
+        <worldbody>
+          <geom type="plane" size="1 1 0.1"/>
+          <body pos="0 0 0.02"><freejoint/><geom size="0.05" mass="1"/></body>
+          <flexcomp name="f" type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                    pos="0 0 0.01" radius="0.02" mass="1" dim="2">
+            <contact passive="true" selfcollide="none"/>
+            <elasticity young="100" damping="1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=3,
+      nconmax=64,
+      njmax=128,
+    )
+    passive = mjd.contact.exclude[: mjd.ncon] == io.CONTACT_EXCLUDE_PASSIVE
+    self.assertTrue(passive.any())
+    for world in range(3):
+      active = slice(world * mjd.ncon, (world + 1) * mjd.ncon)
+      contact_types = d.contact.type.numpy()[active]
+      np.testing.assert_array_equal(contact_types[passive], int(types.ContactType.PASSIVE))
+      np.testing.assert_array_equal(d.contact.efc_address.numpy()[active][passive], -1)
+      for name in ("flex", "elem", "vert"):
+        np.testing.assert_array_equal(getattr(d.contact, name).numpy()[active], getattr(mjd.contact, name))
+
+  @parameterized.parameters(1, 3)
+  def test_make_put_data_zero_capacity(self, nworld):
+    """Empty models retain zero-sized contact, constraint and factor arrays."""
+    mjm, mjd, _, _ = test_data.fixture(xml="<mujoco/>")
+    made = mjwarp.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    loaded = mjwarp.put_data(mjm, mjd, nworld=nworld, nconmax=0, njmax=0)
+    for data in (made, loaded):
+      self.assertEqual(data.contact.efc_address.shape[0], 0)
+      self.assertEqual(data.efc.type.shape, (nworld, 0))
+      self.assertEqual(data.qpos.shape, (nworld, 0))
+      self.assertEqual(data.qLD.shape, (nworld, 0))
+
+  @parameterized.parameters(1, 2)
+  def test_put_data_dense_mujoco_jacobian_sparse_blocks(self, nworld):
     """MuJoCo's dense efc_J loads as sparse rows that share their JTDAJ block's support."""
     # MuJoCo is dense below 60 DOFs, MJWarp sparse above 32; the spinning box has DOF friction rows
     mjm, mjd, m, d = test_data.fixture(
@@ -728,27 +907,29 @@ class IOTest(parameterized.TestCase):
       </mujoco>
       """,
       keyframe=0,
+      nworld=nworld,
     )
     self.assertFalse(mujoco.mj_isSparse(mjm))
     self.assertTrue(m.is_sparse)
     self.assertIn(mujoco.mjtConstraint.mjCNSTR_FRICTION_DOF, mjd.efc_type[: mjd.nefc])
 
-    rownnz, rowadr = d.efc.J_rownnz.numpy()[0], d.efc.J_rowadr.numpy()[0]
-    colind, J = d.efc.J_colind.numpy()[0, 0], d.efc.J.numpy()[0, 0]
-    for r in range(mjd.nefc):
-      row = np.zeros(mjm.nv)
-      row[colind[rowadr[r] : rowadr[r] + rownnz[r]]] = J[rowadr[r] : rowadr[r] + rownnz[r]]
-      np.testing.assert_allclose(row, mjd.efc_J.reshape((mjd.nefc, mjm.nv))[r], atol=1e-6)
-    nblock = d.efc.jtdaj_nblock.numpy()[0]
-    for a, n in zip(d.efc.jtdaj_adr.numpy()[0, :nblock], d.efc.jtdaj_nrow.numpy()[0, :nblock]):
-      for r in range(a + 1, a + n):
-        np.testing.assert_array_equal(colind[rowadr[r] : rowadr[r] + rownnz[r]], colind[rowadr[a] : rowadr[a] + rownnz[a]])
+    for world in range(nworld):
+      rownnz, rowadr = d.efc.J_rownnz.numpy()[world], d.efc.J_rowadr.numpy()[world]
+      colind, J = d.efc.J_colind.numpy()[world, 0], d.efc.J.numpy()[world, 0]
+      for r in range(mjd.nefc):
+        row = np.zeros(mjm.nv)
+        row[colind[rowadr[r] : rowadr[r] + rownnz[r]]] = J[rowadr[r] : rowadr[r] + rownnz[r]]
+        np.testing.assert_allclose(row, mjd.efc_J.reshape((mjd.nefc, mjm.nv))[r], atol=1e-6)
+      nblock = d.efc.jtdaj_nblock.numpy()[world]
+      for a, n in zip(d.efc.jtdaj_adr.numpy()[world, :nblock], d.efc.jtdaj_nrow.numpy()[world, :nblock]):
+        for r in range(a + 1, a + n):
+          np.testing.assert_array_equal(colind[rowadr[r] : rowadr[r] + rownnz[r]], colind[rowadr[a] : rowadr[a] + rownnz[a]])
 
     # solving the loaded state from a cold start reaches MuJoCo's solution
     d.qacc.fill_(wp.inf)
     d.qacc_warmstart.zero_()
     mjwarp.solve(m, d)
-    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(d.qacc.numpy(), np.broadcast_to(mjd.qacc, (nworld, mjm.nv)), rtol=1e-4, atol=1e-4)
 
     with self.assertRaises(ValueError):
       mjwarp.put_data(mjm, mjd, njmax_nnz=1)
