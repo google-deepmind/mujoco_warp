@@ -3917,7 +3917,7 @@ class FlexContactParityTest(parameterized.TestCase):
 
   @staticmethod
   def _contact_sort_key(c):
-    return tuple(c["flex"]), tuple(c["elem"]), tuple(c["vert"]), tuple(c["pos"])
+    return tuple(c["flex"]), tuple(c["elem"]), tuple(c["vert"]), tuple(np.round(c["pos"], 4))
 
   def _get_sorted_contacts_per_world(self, d, nworld):
     """Returns the sorted Warp contacts of every world, copied to the host once."""
