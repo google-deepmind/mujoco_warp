@@ -446,7 +446,140 @@ _MESH_RANDOMIZE_XML = """
 """
 
 
+@wp.kernel
+def _square_timestep(timestep_in: wp.array[float], result_out: wp.array[float]):
+  result_out[0] = timestep_in[0] * timestep_in[0]
+
+
 class IOTest(parameterized.TestCase):
+  @parameterized.parameters(1, 2)
+  def test_numeric_model_option_overrides(self, nworld):
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="slide"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.gravity": [0.0, 0.0, -3.0], "opt.timestep": 0.005},
+    )
+    if nworld == 2:
+      io.override_model(
+        m,
+        {"opt.gravity": np.array([[0.0, 0.0, -3.0], [0.0, 0.0, -5.0]]), "opt.timestep": [0.005, 0.01]},
+      )
+
+    self.assertEqual(m.opt.gravity.dtype, wp.vec3)
+    self.assertEqual(m.opt.timestep.dtype, wp.float32)
+    self.assertEqual(m.opt.gravity.device, d.qvel.device)
+    self.assertEqual(m.opt.timestep.device, d.qvel.device)
+
+    d.qvel.fill_(0.25)
+    d.time.fill_(0.5)
+    mjwarp.step(m, d)
+    qvel_expected = []
+    time_expected = []
+    for worldid in range(nworld):
+      if worldid == 1:
+        mjm.opt.gravity[:] = [0.0, 0.0, -5.0]
+        mjm.opt.timestep = 0.01
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qvel[:] = 0.25
+      mjd.time = 0.5
+      mujoco.mj_step(mjm, mjd)
+      qvel_expected.append(mjd.qvel.copy())
+      time_expected.append(mjd.time)
+
+    got_qvel = d.qvel.numpy()
+    np.testing.assert_allclose(got_qvel, qvel_expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(d.time.numpy(), time_expected, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(got_qvel[0], got_qvel[1]))
+
+  @parameterized.named_parameters(("cli", True), ("typed_array", False))
+  def test_vector_model_option_overrides(self, cli):
+    _, _, m, _ = test_data.fixture(xml="<mujoco/>")
+    gravity_device = m.opt.gravity.device
+    if cli:
+      io.override_model(m, ["opt.gravity=[0 0 -7]"])
+    else:
+      gravity = wp.array([[0.0, 0.0, -7.0]], dtype=wp.vec3, device=gravity_device)
+      io.override_model(m, {"opt.gravity": gravity})
+    self.assertEqual(m.opt.gravity.dtype, wp.vec3)
+    self.assertEqual(m.opt.gravity.device, gravity_device)
+    np.testing.assert_array_equal(m.opt.gravity.numpy(), [[0.0, 0.0, -7.0]])
+
+  @parameterized.named_parameters(
+    ("scalar", "opt.timestep", wp.float64, [0.005], wp.float32),
+    ("vector", "opt.gravity", wp.vec3d, [[0.0, 0.0, -7.0]], wp.vec3),
+  )
+  def test_model_override_casts_warp_array(self, key, source_dtype, values, target_dtype):
+    _, _, m, _ = test_data.fixture(xml="<mujoco/>")
+    source = wp.array(values, dtype=source_dtype, device=m.opt.gravity.device)
+    io.override_model(m, {key: source})
+    result = getattr(m.opt, key.split(".")[1])
+    self.assertEqual(result.dtype, target_dtype)
+    self.assertEqual(result.device, source.device)
+    np.testing.assert_allclose(result.numpy(), values)
+
+  @parameterized.named_parameters(("input", True, False), ("target", False, True), ("numeric", False, False))
+  def test_model_override_preserves_gradients(self, input_grad, typed_input):
+    _, _, m, _ = test_data.fixture(xml="<mujoco/>")
+    device = m.opt.timestep.device
+    m.opt.timestep.requires_grad = not input_grad
+    if input_grad:
+      value = wp.array([0.005], dtype=wp.float32, device=device, requires_grad=True)
+    elif typed_input:
+      value = wp.array([0.005], dtype=wp.float32, device=device)
+    else:
+      value = 0.005
+    io.override_model(m, {"opt.timestep": value})
+    self.assertTrue(m.opt.timestep.requires_grad)
+    result = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+    with wp.Tape() as tape:
+      wp.launch(_square_timestep, dim=1, inputs=[m.opt.timestep], outputs=[result], device=device)
+    tape.backward(loss=result)
+    np.testing.assert_allclose(m.opt.timestep.grad.numpy(), [0.01])
+
+  @parameterized.named_parameters(
+    ("shared", [0.0, 1.5], False), ("batched", [[0.0, 1.5], [0.0, 2.5]], False), ("shared_warp", [0.0, 1.5], True)
+  )
+  def test_model_override_preserves_batch_shape(self, masses, typed):
+    _, _, m, _ = test_data.fixture(xml='<mujoco><worldbody><body><geom size="0.1"/></body></worldbody></mujoco>', nworld=2)
+    value = wp.array(masses, dtype=wp.float32, device=m.body_mass.device, requires_grad=True) if typed else masses
+    io.override_model(m, {"body_mass": value})
+    expected = np.atleast_2d(masses)
+    self.assertEqual(m.body_mass.shape, expected.shape)
+    np.testing.assert_array_equal(m.body_mass.numpy(), expected)
+    if typed:
+      self.assertTrue(m.body_mass.requires_grad)
+
+  def test_model_override_preserves_unbatched_shape(self):
+    _, _, m, _ = test_data.fixture(xml="<mujoco/>")
+    io.override_model(m, {"body_parentid": [0]})
+    np.testing.assert_array_equal(m.body_parentid.numpy(), [0])
+    with self.assertRaisesRegex(ValueError, "body_parentid"):
+      io.override_model(m, {"body_parentid": [0, 0]})
+
+  @parameterized.named_parameters(
+    ("none", "opt.timestep", None),
+    ("empty_cli", "opt.gravity", "[ ]"),
+    ("empty_batch", "opt.gravity", []),
+    ("nested_scalar", "opt.timestep", [[0.005]]),
+    ("nested_vector", "opt.gravity", [[[0.0, 0.0, -7.0]]]),
+    ("wrong_vector_components", "opt.gravity", [[0.0, -7.0]]),
+    ("wrong_model_width", "body_mass", [[0.0, 1.0]]),
+  )
+  def test_model_override_rejects_invalid_warp_values(self, key, value):
+    _, _, m, _ = test_data.fixture(xml="<mujoco/>")
+    with self.assertRaisesRegex(ValueError, key):
+      io.override_model(m, {key: value})
+
   @parameterized.named_parameters(
     dict(
       testcase_name="control_timestamps",
