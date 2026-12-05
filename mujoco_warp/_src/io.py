@@ -16,6 +16,7 @@
 import copy
 import dataclasses
 import warnings
+from math import lcm
 from typing import Any, Optional, Sequence
 
 import mujoco
@@ -27,6 +28,7 @@ from mujoco_warp._src import math
 from mujoco_warp._src import sleep
 from mujoco_warp._src import support
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
 
 wp.set_module_options({"default_grid_stride": False})
@@ -34,6 +36,7 @@ wp.set_module_options({"default_grid_stride": False})
 # MuJoCo contact exclusion flags (mjdata.h):
 # 0: include, 1: in gap, 2: fused, 3: no dofs, 4: passive.
 CONTACT_EXCLUDE_INCLUDE = 0
+CONTACT_EXCLUDE_GAP = 1
 CONTACT_EXCLUDE_PASSIVE = 4
 
 
@@ -287,7 +290,10 @@ def _flex_interp_assemblable(mjm: mujoco.MjModel) -> bool:
       if not mjm.flex_rigid[fi] and mjm.flex_edgeequality[fi] != 3 and _flex_has_stiffness(mjm, fi):
         nodeadr = int(mjm.flex_nodeadr[fi])
         for n in range(int(mjm.flex_nodenum[fi])):
-          bid = int(mjm.body_weldid[mjm.flex_nodebodyid[nodeadr + n]])
+          nid = int(mjm.flex_nodebodyid[nodeadr + n])
+          if nid < 0:
+            continue
+          bid = int(mjm.body_weldid[nid])
           dofnum = int(mjm.body_dofnum[bid])
           if dofnum != 0 and (int(mjm.body_simple[bid]) != 2 or dofnum != 3):
             return False
@@ -376,7 +382,64 @@ def _mjm_rod_vert_elems(mjm: mujoco.MjModel, fi: int) -> list[int]:
   return res
 
 
-def _get_efm_data(mjm: mujoco.MjModel) -> mujoco.MjData | None:
+def _efm_flex_flags(mjm: mujoco.MjModel) -> tuple[np.ndarray, bool, bool, bool, int]:
+  """Computes flex assemblability and general effective-metric CSR flags."""
+  # simple flexes: every vertex body is world-welded or a 3-slide (x, y, z) body on a static parent
+  flex_simple = np.array([_flex_simple(mjm, f) for f in range(mjm.nflex)], dtype=bool)
+  # non-simple vertex flexes that contribute elastic stiffness (mj_effFlexStiffPossible)
+  has_non_simple_flex = bool(
+    mjm.nflex > 0
+    and any(mjm.flex_interp[f] == 0 and not flex_simple[f] and _eff_flex_stiff_possible(mjm, f) for f in range(mjm.nflex))
+  )
+  # interpolated flexes are assemblable only if every node body (after welding) is a 3-DOF slider
+  flex_interp_assemblable = _flex_interp_assemblable(mjm)
+
+  # Newton needs the general (ancestor-Jacobian) efm_K CSR if any flex is
+  # non-simple or non-assemblable.
+  efm_general_csr = bool(
+    mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON and (has_non_simple_flex or not flex_interp_assemblable)
+  )
+  # Longest DOF chain (body DOFs plus ancestors) among stiffness-carrying flex
+  # bodies, sizing CSR rows.
+  efm_max_chain = 1
+  if efm_general_csr:
+    # collect welded bodies that carry flex stiffness
+    participating = set()
+    for fi in range(mjm.nflex):
+      if mjm.flex_rigid[fi]:
+        continue
+      if mjm.flex_interp[fi] != 0:
+        if mjm.flex_edgeequality[fi] != 3 and _flex_has_stiffness(mjm, fi):
+          nodeadr = int(mjm.flex_nodeadr[fi])
+          for n in range(int(mjm.flex_nodenum[fi])):
+            bid = int(mjm.flex_nodebodyid[nodeadr + n])
+            if bid >= 0:
+              participating.add(int(mjm.body_weldid[bid]))
+      elif _eff_flex_stiff_possible(mjm, fi):
+        vertadr = int(mjm.flex_vertadr[fi])
+        for v in range(int(mjm.flex_vertnum[fi])):
+          bid = int(mjm.flex_vertbodyid[vertadr + v])
+          if bid >= 0:
+            participating.add(int(mjm.body_weldid[bid]))
+    # walk dof_parentid from each body's last DOF to the root to count its chain length
+    for b in participating:
+      if mjm.body_dofnum[b] > 0:
+        cnt = 0
+        d_idx = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
+        while d_idx >= 0:
+          cnt += 1
+          d_idx = int(mjm.dof_parentid[d_idx])
+        if cnt > efm_max_chain:
+          efm_max_chain = cnt
+
+  return flex_simple, has_non_simple_flex, flex_interp_assemblable, efm_general_csr, efm_max_chain
+
+
+def _get_efm_data(
+  mjm: mujoco.MjModel,
+  efm_general_csr: bool,
+  flex_interp_assemblable: bool,
+) -> mujoco.MjData | None:
   """Runs position kinematics under discrete integrator on a temp MjData for flex stiffness."""
   if mjm.nflex == 0:
     return None
@@ -390,17 +453,17 @@ def _get_efm_data(mjm: mujoco.MjModel) -> mujoco.MjData | None:
   )
   mjm_tmp.flex_edgestiffness[:] = 0.0
   mjm_tmp.flex_edgedamping[:] = 0.0
-  if mjm_tmp.nflexvert > 0:
-    mjm_tmp.flex_vertbodyid[:] = np.where(
-      mjm_tmp.flex_vertbodyid >= 0, mjm_tmp.body_weldid[mjm_tmp.flex_vertbodyid], mjm_tmp.flex_vertbodyid
-    )
-  interp_assemblable = _flex_interp_assemblable(mjm_tmp)
-  for f in range(mjm_tmp.nflex):
-    if mjm_tmp.flex_interp[f] != 0:
-      if not interp_assemblable:
+  if not efm_general_csr:
+    if mjm_tmp.nflexvert > 0:
+      mjm_tmp.flex_vertbodyid[:] = np.where(
+        mjm_tmp.flex_vertbodyid >= 0, mjm_tmp.body_weldid[mjm_tmp.flex_vertbodyid], mjm_tmp.flex_vertbodyid
+      )
+    for f in range(mjm_tmp.nflex):
+      if mjm_tmp.flex_interp[f] != 0:
+        if not flex_interp_assemblable:
+          mjm_tmp.flex_rigid[f] = True
+      elif not _flex_simple(mjm_tmp, f):
         mjm_tmp.flex_rigid[f] = True
-    elif not _flex_simple(mjm_tmp, f):
-      mjm_tmp.flex_rigid[f] = True
   d = mujoco.MjData(mjm_tmp)
   mujoco.mj_fwdPosition(mjm_tmp, d)
   return d
@@ -555,6 +618,41 @@ def is_sparse(mjm: mujoco.MjModel) -> bool:
     return bool(mujoco.mj_isSparse(mjm))
 
 
+def _is_dense_compact(mjm: mujoco.MjModel, nvmax: int, dense_compact: Optional[bool] = None) -> bool:
+  """Whether the compacted solver builds/factors dense cM and cJ at nvmax_pad."""
+  if dense_compact is not None:
+    return dense_compact
+  if not is_sparse(mjm):
+    return True
+  if mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_AUTO:
+    return nvmax <= types.TILE_SIZE_JTDAJ_DENSE
+  return False
+
+
+def _resolve_compact_options(
+  mjm: mujoco.MjModel,
+  nvmax: Optional[int],
+  dense_compact: Optional[bool],
+) -> tuple[bool, bool, int, bool]:
+  """Resolves and validates compact solver allocation options."""
+  sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+  compact_alloc = sleep_enabled or (nvmax is not None) or (dense_compact is not None)
+
+  if nvmax is None:
+    nvmax = mjm.nv
+
+  if nvmax < 0 or nvmax > mjm.nv:
+    raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
+
+  use_dense_compact = _is_dense_compact(mjm, nvmax, dense_compact)
+  if compact_alloc and not use_dense_compact and not is_sparse(mjm):
+    raise ValueError("dense_compact=False requires a sparse Jacobian model (is_sparse=True).")
+  if compact_alloc and use_dense_compact and nvmax > 60 and mjm.opt.integrator != mujoco.mjtIntegrator.mjINT_DISCRETE:
+    raise ValueError(f"Dense compact solver is unsupported for nvmax > 60 (nvmax = {nvmax}).")
+
+  return sleep_enabled, compact_alloc, nvmax, use_dense_compact
+
+
 def _m_blocks(mjm: mujoco.MjModel):
   """The (start, size) diagonal blocks of M: the kinematic trees, each a contiguous dof range.
 
@@ -652,11 +750,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     (mjm.sensor_type, types.SensorType, mujoco.mjtSensor),
     (mjm.wrap_type, types.WrapType, mujoco.mjtWrap),
     (mjm.tree_sleep_policy, types.SleepPolicy, mujoco.mjtSleepPolicy),
+    (mjm.cam_projection, types.ProjectionType, mujoco.mjtProjection),
   ):
     missing = ~np.isin(field, field_type)
     if missing.any():
       names = [mj_type(v).name for v in field[missing]]
       raise NotImplementedError(f"{names} not supported.")
+
+  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+  if util_pkg.check_version("mujoco>=4.0.2") and (mjm.cam_distortion != 0).any():
+    raise NotImplementedError("Camera lens distortion coefficients are not supported.")
 
   # opt: check supported features in scalar types
   for field, field_type, mj_type in (
@@ -716,12 +819,18 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # TODO(team): remove after _update_gradient for Newton uses tile operations for islands
   nv_max = 60
-  if mjm.nv > nv_max and mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_DENSE:
+  if (
+    mjm.nv > nv_max
+    and mjm.opt.jacobian == mujoco.mjtJacobian.mjJAC_DENSE
+    and (
+      not (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) or mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+    )
+  ):
     raise ValueError(f"Dense is unsupported for nv > {nv_max} (nv = {mjm.nv}).")
 
-  # sleeping is supported via a dof-compaction approach.  awake dofs are compacted into dense
+  # sleeping is supported via a dof-compaction approach.  awake dofs are compacted into
   # nvmax-sized arrays.  nvmax is chosen to fit the worst-case active dof set. sleeping is only
-  # supported for Newton solver and requires nv <= nvmax.
+  # supported for Newton solver and requires nvmax <= nv.
   if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and mjm.opt.solver != mujoco.mjtSolver.mjSOL_NEWTON:
     raise ValueError(f"sleeping requires the Newton solver (got solver={types.SolverType(mjm.opt.solver).name})")
 
@@ -816,6 +925,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   )
   m.nrangefinder = int(rf_nrays.sum())
   condim_arrays = [np.array([0]), mjm.geom_condim, mjm.pair_dim]
+  ipc_flex_error = 0
+  ipc_max_pin_dofs = 0
+  is_ipc = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_IPC)
   if mjm.nflex > 0:
     condim_arrays.append(mjm.flex_condim)
     if (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any():
@@ -829,13 +941,98 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       if ((mjm.flex_dim[collides != 0] != 2) | (mjm.flex_interp[collides != 0] != 0)).any():
         raise NotImplementedError("Flex-HField collision requires full-DOF 2D flexes.")
     is_discrete = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
-    if np.any((mjm.flex_rigid != 0) & ~(is_discrete & (mjm.flex_dim == 2))):
+    if np.any((mjm.flex_rigid != 0) & ~((is_ipc or is_discrete) & (mjm.flex_dim == 2))):
       raise NotImplementedError("Rigid flexes are not implemented.")
     # TODO(team): skip element pairs driven by a common grid node, as in mjc_ElemSharedNode
     if np.any((mjm.flex_interp != 0) & (mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0)):
       raise NotImplementedError("Self-collision of interpolated flexes (dof=trilinear or quadratic) is not implemented.")
     if np.any((mjm.flex_interp != 0) & (mjm.flex_passive != 0) & (mjm.flex_dim >= 2)):
       raise NotImplementedError("Passive contact of interpolated flexes (dof=trilinear or quadratic) is not implemented.")
+    if np.any(mjm.flex_dim == 2):
+      nvertbody = np.bincount(mjm.flex_vertbodyid[mjm.flex_vertbodyid >= 0], minlength=mjm.nbody)
+      isflexvert_body = np.zeros(mjm.nbody, dtype=bool)
+      free_vert = np.zeros(mjm.nflexvert, dtype=bool)
+      flex_vert_3d = mjm.flex_vert.reshape(-1, 3) if mjm.flex_vert.size >= 3 * mjm.nflexvert else None
+      for fi in range(mjm.nflex):
+        if mjm.flex_dim[fi] != 2:
+          continue
+        va = int(mjm.flex_vertadr[fi])
+        vn = int(mjm.flex_vertnum[fi])
+        centered = bool(mjm.flex_centered[fi])
+        for vg in range(va, va + vn):
+          bid = int(mjm.flex_vertbodyid[vg])
+          if bid < 0:
+            continue
+          ja = int(mjm.body_jntadr[bid])
+          at_origin = centered or (flex_vert_3d is not None and np.all(flex_vert_3d[vg] == 0.0))
+          if (
+            int(mjm.body_jntnum[bid]) == 3
+            and np.all(mjm.jnt_type[ja : ja + 3] == mujoco.mjtJoint.mjJNT_SLIDE)
+            and nvertbody[bid] == 1
+            and at_origin
+          ):
+            free_vert[vg] = True
+            isflexvert_body[bid] = True
+      isartictree = np.zeros(mjm.ntree, dtype=bool)
+      for b in range(1, mjm.nbody):
+        if int(mjm.body_dofnum[b]) > 0 and not isflexvert_body[b]:
+          isartictree[int(mjm.dof_treeid[int(mjm.body_dofadr[b])])] = True
+      for fi in range(mjm.nflex):
+        if mjm.flex_dim[fi] != 2 or ipc_flex_error:
+          continue
+        va = int(mjm.flex_vertadr[fi])
+        vn = int(mjm.flex_vertnum[fi])
+        for vg in range(va, va + vn):
+          b = int(mjm.flex_vertbodyid[vg])
+          if b < 0:
+            continue
+          t = int(mjm.body_treeid[b]) if b > 0 else -1
+          if free_vert[vg]:
+            if t >= 0 and isartictree[t]:
+              ipc_flex_error = 1
+              break
+          elif b > 0 and t >= 0 and isartictree[t]:
+            curr = b
+            chain_dofs = 0
+            while curr > 0:
+              ja = int(mjm.body_jntadr[curr])
+              jn = int(mjm.body_jntnum[curr])
+              if np.any(mjm.jnt_type[ja : ja + jn] != mujoco.mjtJoint.mjJNT_SLIDE):
+                ipc_flex_error = 2
+                break
+              chain_dofs += int(mjm.body_dofnum[curr])
+              curr = int(mjm.body_parentid[curr])
+            ipc_max_pin_dofs = max(ipc_max_pin_dofs, chain_dofs)
+            if ipc_flex_error:
+              break
+      if is_ipc and ipc_flex_error:
+        raise ValueError(types.IPC_FLEX_ERRORS[ipc_flex_error])
+  m.ipc_flex_error = ipc_flex_error
+  m.ipc_max_pin_dofs = ipc_max_pin_dofs
+  ipc_max_ngv = 0
+  ipc_max_nge = 0
+  for gi in range(mjm.ngeom):
+    if int(mjm.body_weldid[int(mjm.geom_bodyid[gi])]) != 0:
+      continue
+    if (int(mjm.geom_contype[gi]) | int(mjm.geom_conaffinity[gi])) == 0:
+      continue
+    gt = int(mjm.geom_type[gi])
+    if gt == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
+      ipc_max_ngv += 2
+      ipc_max_nge += 1
+    elif gt == int(mujoco.mjtGeom.mjGEOM_BOX):
+      ipc_max_ngv += 8
+      ipc_max_nge += 12
+    elif gt == int(mujoco.mjtGeom.mjGEOM_MESH):
+      mid = int(mjm.geom_dataid[gi])
+      if mid >= 0:
+        ipc_max_ngv += int(mjm.mesh_vertnum[mid])
+        pa = int(mjm.mesh_polyadr[mid])
+        pn = int(mjm.mesh_polynum[mid])
+        if pn > 0:
+          ipc_max_nge += int(mjm.mesh_polyvertnum[pa : pa + pn].sum())
+  m.ipc_max_ngv = ipc_max_ngv
+  m.ipc_max_nge = ipc_max_nge
   m.nmaxcondim = np.concatenate(condim_arrays).max()
   m.nmaxpyramid = np.maximum(1, 2 * (m.nmaxcondim - 1))
   m.has_sdf_geom = (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any()
@@ -858,23 +1055,18 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   )
   if m.has_flex_snh and mjm.opt.integrator != mujoco.mjtIntegrator.mjINT_DISCRETE:
     raise ValueError("stable Neo-Hookean elasticity requires integrator='discrete'")
-  flex_simple = np.array([_flex_simple(mjm, f) for f in range(mjm.nflex)], dtype=bool)
+  flex_simple, has_non_simple_flex, flex_interp_assemblable, efm_general_csr, efm_max_chain = _efm_flex_flags(mjm)
   m.flex_simple = flex_simple
   flex_stiff_possible = np.array([_eff_flex_stiff_possible(mjm, f) for f in range(mjm.nflex)], dtype=bool)
   m.flex_stiff_possible = flex_stiff_possible
   m.has_flex_stiff = bool(flex_stiff_possible.any())
-  m.has_non_simple_flex = bool(
-    mjm.nflex > 0 and any(mjm.flex_interp[f] == 0 and flex_stiff_possible[f] and not flex_simple[f] for f in range(mjm.nflex))
-  )
+  m.has_non_simple_flex = has_non_simple_flex
+  m.flex_interp_assemblable = flex_interp_assemblable
+  m.efm_general_csr = efm_general_csr
+  m.efm_max_chain = efm_max_chain
   m.has_flex_edge_stiff_damp = bool(
     any(not mjm.flex_rigid[f] and (mjm.flex_edgestiffness[f] > 0 or mjm.flex_edgedamping[f] > 0) for f in range(mjm.nflex))
   )
-  if (
-    mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
-    and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON
-    and m.has_non_simple_flex
-  ):
-    raise ValueError("discrete integrator: flex with general attachments requires solver='CG'")
   m.has_tendon_stiffness = bool(mjm.ntendon > 0 and (np.any(m.tendon_stiffness != 0) or np.any(m.tendon_stiffnesspoly != 0)))
   tendon_actuator = mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_TENDON
   m.has_tendon_damping = bool(
@@ -951,32 +1143,210 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     m.block_dim.linesearch_iterative = 256
   m.is_sparse = is_sparse(mjm)
   m.has_fluid = bool(mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0)
+  m.flg_gravcomp = np.array([int(np.any(mjm.body_gravcomp[1:] != 0))], dtype=np.int32)
   m.nflexintcell = _get_nflexintcell(mjm)
-  efm_d = _get_efm_data(mjm)
+  efm_d = _get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
   m.nefmK = int(efm_d.nefmK) if efm_d else 0
   m.efm_K_rownnz = efm_d.efm_K_rownnz if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_rowadr = efm_d.efm_K_rowadr if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_colind = efm_d.efm_K_colind if (efm_d and efm_d.efm_K_colind is not None) else np.zeros(0, dtype=np.int32)
   has_stretch_or_interp = any(
     not mjm.flex_rigid[f]
-    and mjm.flex_edgeequality[f] != 3
     and (
-      _flex_has_stiffness(mjm, f)
-      if mjm.flex_interp[f] != 0
-      else (
-        mjm.flex_stiffnessadr[f] >= 0
-        and np.any(
-          mjm.flex_stiffness[
-            mjm.flex_stiffnessadr[f] : mjm.flex_stiffnessadr[f]
-            + (types.FLEX_STIFFNESS_3D if mjm.flex_dim[f] == 3 else 21) * mjm.flex_elemnum[f]
-          ]
-          != 0
+      (mjm.flex_dim[f] == 1 and mjm.flex_bendingadr[f] >= 0)
+      or (
+        mjm.flex_edgeequality[f] != 3
+        and (
+          _flex_has_stiffness(mjm, f)
+          if mjm.flex_interp[f] != 0
+          else (
+            mjm.flex_stiffnessadr[f] >= 0
+            and np.any(
+              mjm.flex_stiffness[
+                mjm.flex_stiffnessadr[f] : mjm.flex_stiffnessadr[f]
+                + (types.FLEX_STIFFNESS_3D if mjm.flex_dim[f] == 3 else 21) * mjm.flex_elemnum[f]
+              ]
+              != 0
+            )
+          )
         )
       )
     )
     for f in range(mjm.nflex)
   )
-  m.efm0_active = bool(mjm.nefm0dof > 0 and not has_stretch_or_interp and not m.has_flex_passive and not m.has_non_simple_flex)
+  m.efm0_active = bool(
+    mjm.nefm0dof > 0
+    and not has_stretch_or_interp
+    and not m.has_flex_passive
+    and not m.has_non_simple_flex
+    and not m.efm_general_csr
+  )
+  m.efm0_disjoint_trees = False
+  m.efm0_s_dofid = np.zeros(0, dtype=np.int32)
+  m.efm0_s_flexid = np.zeros(0, dtype=np.int32)
+  m.efm0_A_inv = np.zeros((0, 0), dtype=np.float32)
+  m.efm0_K_s_rownnz = np.zeros(0, dtype=np.int32)
+  m.efm0_K_s_rowadr = np.zeros(0, dtype=np.int32)
+  m.efm0_K_s_colind = np.zeros(0, dtype=np.int32)
+  m.efm0_K_s_val = np.zeros(0, dtype=np.float32)
+  if m.efm0_active:
+    efm0_dofs = np.asarray(mjm.efm0_dofid, dtype=np.int32)
+    efm0_mask = np.zeros(mjm.nv, dtype=bool)
+    efm0_mask[efm0_dofs] = True
+    efm0_trees = set(mjm.dof_treeid[efm0_mask].tolist())
+    other_trees = set(mjm.dof_treeid[~efm0_mask].tolist())
+    m.efm0_disjoint_trees = efm0_trees.isdisjoint(other_trees)
+    # Detect decoupled, axis-identical 3-DOF vertex blocks in efm0_L for tiled GEMM solve
+    n0 = int(mjm.nefm0dof)
+    if n0 > 0 and n0 % 3 == 0:
+      nvert = n0 // 3
+      d0 = efm0_dofs[0::3]
+      if np.array_equal(efm0_dofs[1::3], d0 + 1) and np.array_equal(efm0_dofs[2::3], d0 + 2):
+        L_dense = np.zeros((nvert, nvert), dtype=np.float64) if nvert <= 2048 else None
+        ok_scalar = True
+        for k in range(nvert):
+          rows_c = []
+          for c in range(3):
+            row = 3 * k + c
+            adr = int(mjm.efm0_L_rowadr[row])
+            nnz = int(mjm.efm0_L_rownnz[row])
+            cols = mjm.efm0_L_colind[adr : adr + nnz]
+            vals = mjm.efm0_L[adr : adr + nnz].astype(np.float32)
+            # Keep non-zero off-diagonals and always keep the diagonal (last entry)
+            keep = vals != 0.0
+            keep[-1] = True
+            kcols = cols[keep]
+            kvals = vals[keep]
+            if np.any((kcols % 3) != c):
+              ok_scalar = False
+              break
+            rows_c.append((kcols // 3, kvals, mjm.efm0_L[adr : adr + nnz][keep]))
+          if not ok_scalar:
+            break
+          c0, v0, v0_f64 = rows_c[0]
+          if not (
+            np.array_equal(c0, rows_c[1][0])
+            and np.array_equal(c0, rows_c[2][0])
+            and np.array_equal(v0, rows_c[1][1])
+            and np.array_equal(v0, rows_c[2][1])
+          ):
+            ok_scalar = False
+            break
+          if L_dense is not None:
+            L_dense[k, c0] = v0_f64
+        if ok_scalar:
+          m.efm0_s_dofid = d0.copy()
+          # Precompute dense inverse A_inv = (L^T L)^-1 = L^-1 L^-T for tiled GEMM solve
+          if L_dense is not None:
+            L_inv = np.linalg.inv(L_dense)
+            A_inv = (L_inv @ L_inv.T).astype(np.float32)
+            nvert_pad = ((nvert + 31) // 32) * 32
+            A_inv_pad = np.zeros((nvert_pad, nvert_pad), dtype=np.float32)
+            A_inv_pad[:nvert, :nvert] = A_inv
+            m.efm0_A_inv = A_inv_pad
+          # Assemble compact constant scalar bending matrix Q when all efm_K comes from efm0_s_dofid
+          dof_to_vert = {int(d): k for k, d in enumerate(d0)}
+          s_flexid = np.full(nvert, -1, dtype=np.int32)
+          Q_rows: list[dict[int, float]] = [{} for _ in range(nvert)]
+          has_flex_bend = any(
+            not mjm.flex_rigid[f] and mjm.flex_interp[f] == 0 and mjm.flex_dim[f] == 2 and mjm.flex_bendingadr[f] >= 0
+            for f in range(mjm.nflex)
+          )
+          ok_k = bool(m.nefmK > 0 and has_flex_bend and m.nflexintcell == 0)
+          if ok_k:
+            for f in range(mjm.nflex):
+              if mjm.flex_rigid[f] or mjm.flex_interp[f] != 0:
+                continue
+              if mjm.flex_dim[f] != 2 or mjm.flex_bendingadr[f] < 0:
+                ok_k = False
+                break
+              vbase = int(mjm.flex_vertadr[f])
+              ebase = int(mjm.flex_edgeadr[f])
+              enum = int(mjm.flex_edgenum[f])
+              badr = int(mjm.flex_bendingadr[f])
+              for le in range(enum):
+                eid = ebase + le
+                flap = mjm.flex_edgeflap[eid]
+                if flap[1] == -1:
+                  continue
+                boff = badr + 17 * le
+                bmat = mjm.flex_bending[boff : boff + 16]
+                if bmat[0] + bmat[5] + bmat[10] + bmat[15] < 0.0:
+                  continue
+                verts = (int(mjm.flex_edge[eid, 0]), int(mjm.flex_edge[eid, 1]), int(flap[0]), int(flap[1]))
+                vids = [-1, -1, -1, -1]
+                bids = [-1, -1, -1, -1]
+                for idx4 in range(4):
+                  bk = int(mjm.body_weldid[mjm.flex_vertbodyid[vbase + verts[idx4]]])
+                  bids[idx4] = bk
+                  if int(mjm.body_dofnum[bk]) == 3:
+                    dk = int(mjm.body_dofadr[bk])
+                    vk = dof_to_vert.get(dk, -1)
+                    if vk < 0:
+                      ok_k = False
+                      break
+                    vids[idx4] = vk
+                    if s_flexid[vk] != -1 and s_flexid[vk] != f:
+                      ok_k = False
+                      break
+                    s_flexid[vk] = f
+                if not ok_k:
+                  break
+                for ii in range(4):
+                  vi = vids[ii]
+                  if vi < 0:
+                    continue
+                  qi = mjm.body_quat[bids[ii]]
+                  row_dict = Q_rows[vi]
+                  for jj in range(4):
+                    vj = vids[jj]
+                    if vj < 0:
+                      continue
+                    qval = float(bmat[4 * ii + jj])
+                    if qval == 0.0:
+                      continue
+                    if bids[ii] != bids[jj] and (
+                      mjm.body_parentid[bids[ii]] != mjm.body_parentid[bids[jj]]
+                      or not np.array_equal(qi, mjm.body_quat[bids[jj]])
+                    ):
+                      ok_k = False
+                      break
+                    row_dict[vj] = row_dict.get(vj, 0.0) + qval
+                  if not ok_k:
+                    break
+                if not ok_k:
+                  break
+              if not ok_k:
+                break
+          if ok_k:
+            k_rownnz = np.empty(nvert, dtype=np.int32)
+            k_rowadr = np.empty(nvert, dtype=np.int32)
+            k_cols = []
+            k_vals = []
+            k_off = 0
+            for k in range(nvert):
+              items = sorted((c, v) for c, v in Q_rows[k].items() if v != 0.0)
+              k_rowadr[k] = k_off
+              k_rownnz[k] = len(items)
+              k_off += len(items)
+              for c, v in items:
+                k_cols.append(int(d0[c]))
+                k_vals.append(v)
+            m.efm0_s_flexid = s_flexid
+            m.efm0_K_s_rownnz = k_rownnz
+            m.efm0_K_s_rowadr = k_rowadr
+            m.efm0_K_s_colind = np.array(k_cols, dtype=np.int32)
+            m.efm0_K_s_val = np.array(k_vals, dtype=np.float32)
+          else:
+            m.efm0_s_flexid = np.full(nvert, -1, dtype=np.int32)
+            m.efm0_K_s_rownnz = np.zeros(nvert, dtype=np.int32)
+            m.efm0_K_s_rowadr = np.zeros(nvert, dtype=np.int32)
+    if m.efm0_A_inv.shape[0] == 0 and n0 > 0:
+      max_nnz = int(np.max(mjm.efm0_L_rownnz))
+      if max_nnz > 128:
+        m.block_dim.eff_prec_efm0 = 256
+      elif max_nnz > 64:
+        m.block_dim.eff_prec_efm0 = 128
   m.nefmdof = int(efm_d.nefmdof) if (efm_d and not m.efm0_active) else 0
   m.efm_dofid = (
     efm_d.efm_dofid if (efm_d and not m.efm0_active and efm_d.efm_dofid is not None) else np.zeros(0, dtype=np.int32)
@@ -995,7 +1365,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_L_M_src = chol_info["L_M_src"]
   m.efm_L_K_src = chol_info["L_K_src"]
 
-  m.flex_interp_assemblable = _flex_interp_assemblable(mjm)
   m.has_unsupported_flex_interp = bool(any(int(x) < -1 or int(x) >= 2 for x in mjm.flex_interp))
 
   # Precompute flex_cell_map
@@ -1033,6 +1402,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.body_subtreenum = np.ones(mjm.nbody, dtype=int)
   for i in reversed(range(1, mjm.nbody)):
     m.body_subtreenum[mjm.body_parentid[i]] += m.body_subtreenum[i]
+
+  # Tree id controlling a body's subtree sleep state: body_treeid for dynamic bodies, or the
+  # unique dynamic descendant tree id for static ancestor bodies (-1 if none or multiple trees).
+  body_subtree_treeid = mjm.body_treeid.copy()
+  for i in range(1, mjm.nbody):
+    if body_subtree_treeid[i] < 0 and m.body_subtreenum[i] > 1:
+      desc = mjm.body_treeid[i + 1 : i + m.body_subtreenum[i]]
+      dyn = desc[desc >= 0]
+      if dyn.size > 0 and np.all(dyn == dyn[0]):
+        body_subtree_treeid[i] = int(dyn[0])
+  m.body_subtree_treeid = body_subtree_treeid
 
   # branch-based traversal data
   children_count = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody)
@@ -1153,14 +1533,35 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
   m.nxn_pairid_filtered = m.nxn_pairid[nxn_include]
 
-  if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_geom_pair_filtered.shape[0] > 0:
+  if m.nxn_geom_pair_filtered.shape[0] > 0:
     b1 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 0]]
     b2 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 1]]
-    t1 = mjm.body_treeid[b1]
-    t2 = mjm.body_treeid[b2]
-    order = np.lexsort((np.maximum(t1, t2), np.minimum(t1, t2)))
-    m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
-    m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+    if mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP:
+      # Group dynamic trees (>= 0), mocap (-2), and static (-1) so each group shares body_awake.
+      k1 = np.where(mjm.body_treeid[b1] >= 0, mjm.body_treeid[b1], np.where(mjm.body_mocapid[mjm.body_rootid[b1]] >= 0, -2, -1))
+      k2 = np.where(mjm.body_treeid[b2] >= 0, mjm.body_treeid[b2], np.where(mjm.body_mocapid[mjm.body_rootid[b2]] >= 0, -2, -1))
+      kmin = np.minimum(k1, k2)
+      kmax = np.maximum(k1, k2)
+      order = np.lexsort((kmax, kmin))
+      m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
+      m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+      kmin = kmin[order]
+      kmax = kmax[order]
+      b1 = b1[order]
+      b2 = b2[order]
+      starts = np.concatenate(([0], np.nonzero((kmin[1:] != kmin[:-1]) | (kmax[1:] != kmax[:-1]))[0] + 1))
+      group_id = np.searchsorted(starts, np.arange(len(order)), side="right") - 1
+      m.nxn_geom_pair_body = np.stack((b1[starts][group_id], b2[starts][group_id]), axis=1).astype(np.int32)
+      m.nxn_treepair_body = np.stack((b1[starts], b2[starts]), axis=1).astype(np.int32)
+      m.nxn_treepair_adr = np.append(starts, len(order)).astype(np.int32)
+    else:
+      m.nxn_geom_pair_body = np.stack((b1, b2), axis=1).astype(np.int32)
+      m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
+      m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
+  else:
+    m.nxn_geom_pair_body = np.empty((0, 2), dtype=np.int32)
+    m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
+    m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
 
   # count contact pair types
   def geom_trid_index(i, j):
@@ -1173,6 +1574,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
     )
   )
+
+  # hull vertices in convex graph order, so the support hill climb reads a neighbor by its graph id
+  m.mesh_graphvert = np.zeros_like(mjm.mesh_vert)
+  for i in np.nonzero(mjm.mesh_graphadr >= 0)[0]:
+    graphadr, vertadr = mjm.mesh_graphadr[i], mjm.mesh_vertadr[i]
+    numvert = mjm.mesh_graph[graphadr]
+    vert_globalid = mjm.mesh_graph[graphadr + 2 + numvert : graphadr + 2 + 2 * numvert]
+    m.mesh_graphvert[vertadr : vertadr + numvert] = mjm.mesh_vert[vertadr + vert_globalid]
 
   # filter plugins for only geom plugins, drop the rest
   m.plugin, m.plugin_attr = [], []
@@ -1783,6 +2192,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   m.nflexrodedge = nflexrodedge
   m.efm_con_max_dof = _calculate_efm_con_max_dof(mjm)
+  m.efm_con_stride = _calculate_efm_con_stride(mjm)
   m.flex_rod_is_chain = flex_rod_is_chain
   m.flex_rod_has_twist = flex_rod_has_twist
   m.flex_rod_is_box = flex_rod_is_box
@@ -1897,6 +2307,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
       "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
+      "nnxn_geom_pair_body": len(m.nxn_geom_pair_body),
+      "nnxn_treepair": len(m.nxn_treepair_body),
+      "nnxn_treepair_adr": len(m.nxn_treepair_adr),
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),
       "neq_jnt": len(m.eq_jnt_adr),
@@ -1937,6 +2350,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nM_mulm": len(m.M_mulm_entry),
       "nefm_3dof": len(m.efm_L_dofid),
       "nefm_bt_adr": len(m.efm_BT_adr),
+      "nefm0vert": len(m.efm0_s_dofid),
+      "nefm0pad": m.efm0_A_inv.shape[0],
+      "nefm0sK": len(m.efm0_K_s_val),
     }
   )
   for f in dataclasses.fields(types.Model):
@@ -1948,11 +2364,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   return m
 
 
-def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int):
+def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = False):
   def round_up(x, multiple):
     return ((x + multiple - 1) // multiple) * multiple
 
-  tile_size = types.TILE_SIZE_JTDAJ_SPARSE if is_sparse(mjm) else types.TILE_SIZE_JTDAJ_DENSE
+  if is_sparse(mjm):
+    tile_size = (
+      lcm(types.TILE_SIZE_JTDAJ_SPARSE, types.TILE_SIZE_JTDAJ_DENSE) if dense_compact else types.TILE_SIZE_JTDAJ_SPARSE
+    )
+  else:
+    tile_size = types.TILE_SIZE_JTDAJ_DENSE
   njmax_padded = round_up(njmax, tile_size)
   nv = mjm.nv
   if nv > types.H_ONE_TILE_MAX:
@@ -1972,7 +2393,7 @@ def _nvmax_pad(nvmax: int) -> int:
   return ((n + t - 1) // t) * t if n <= types.H_ONE_TILE_MAX else ((n + t) // t) * t
 
 
-def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -> int:
+def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None, nv: Optional[int] = None) -> int:
   """Returns a default guess for an ideal nconmax given a Model and optional Data.
 
   This guess is based off a very simple heuristic, and may need to be manually raised if MJWarp
@@ -1981,13 +2402,20 @@ def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -
   valid_sizes = (2 + (np.arange(19) % 2)) * (2 ** (np.arange(19) // 2 + 3))  # 16, 24, 32, 48, ... 8192
   has_sdf = (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any()
   has_flex = mjm.nflex > 0
-  nconmax = max(mjm.nv * 0.35 * (mjm.nhfield > 0) * 10 + 45, 256 * has_flex, 64 * has_sdf, mjd.ncon if mjd else 0)
+  has_ipc = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_IPC)
+  has_2d_flex = bool(has_flex and np.any(mjm.flex_dim == 2))
+  if has_ipc and has_2d_flex:
+    flex_ncon = max(4096, int(mjm.nflexelem * 24))
+  else:
+    flex_ncon = 256 * has_flex
+  nv_eff = mjm.nv if nv is None else nv
+  nconmax = max(nv_eff * 0.35 * (mjm.nhfield > 0) * 10 + 45, flex_ncon, 64 * has_sdf, mjd.ncon if mjd else 0)
   if nconmax > valid_sizes[-1]:
     return int(nconmax)
   return int(valid_sizes[np.searchsorted(valid_sizes, nconmax)])
 
 
-def _default_njmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -> int:
+def _default_njmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None, nv: Optional[int] = None) -> int:
   """Returns a default guess for an ideal njmax given a Model and optional Data.
 
   This guess is based off a very simple heuristic, and may need to be manually raised if MJWarp
@@ -1996,7 +2424,14 @@ def _default_njmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None) -> 
   valid_sizes = (2 + (np.arange(19) % 2)) * (2 ** (np.arange(19) // 2 + 3))  # 16, 24, 32, 48, ... 8192
   has_sdf = (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any()
   has_flex = mjm.nflex > 0
-  njmax = max(mjm.nv * 2.26 * (mjm.nhfield > 0) * 18 + 53, 512 * has_flex, 256 * has_sdf, mjd.nefc if mjd else 0)
+  has_ipc = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_IPC)
+  has_2d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 2))
+  if has_ipc and has_2d_flex:
+    flex_nj = max(2048, int(mjm.nflexelem * 8))
+  else:
+    flex_nj = 512 * has_flex
+  nv_eff = mjm.nv if nv is None else nv
+  njmax = max(nv_eff * 2.26 * (mjm.nhfield > 0) * 18 + 53, flex_nj, 256 * has_sdf, mjd.nefc if mjd else 0)
   if njmax > valid_sizes[-1]:
     return int(njmax)
   return int(valid_sizes[np.searchsorted(valid_sizes, njmax)])
@@ -2154,6 +2589,54 @@ def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np
   return geom1, geom2, nxn_pairid_contact
 
 
+def _mix_condim(a_condim: int, a_priority: int, b_condim: int, b_priority: int) -> int:
+  if a_priority > b_priority:
+    return a_condim
+  if a_priority < b_priority:
+    return b_condim
+  return max(a_condim, b_condim)
+
+
+def _calculate_efm_con_stride(mjm: mujoco.MjModel) -> int:
+  """Returns row stride (1 or 3) for passive flex contact metric buffers.
+
+  Returns 3 if any passive-capable flex pair can produce a contact with
+  condim >= 3, and 1 otherwise. Does not filter on friction values because
+  geom_friction is per-world batchable and may be mutated after put_model.
+  """
+  if mjm.nflex == 0:
+    return 1
+  passive_flexes = [
+    f
+    for f in range(mjm.nflex)
+    if mjm.flex_passive[f] != 0 and mjm.flex_rigid[f] == 0 and mjm.flex_interp[f] == 0 and mjm.flex_dim[f] >= 2
+  ]
+  if not passive_flexes:
+    return 1
+  for f in passive_flexes:
+    fc = int(mjm.flex_condim[f])
+    fp = int(mjm.flex_priority[f])
+    ft = int(mjm.flex_contype[f])
+    fa = int(mjm.flex_conaffinity[f])
+    if mjm.flex_selfcollide[f] != 0 and (ft & fa) != 0 and fc >= 3:
+      return 3
+    for f2 in range(mjm.nflex):
+      if f2 == f:
+        continue
+      ft2 = int(mjm.flex_contype[f2])
+      fa2 = int(mjm.flex_conaffinity[f2])
+      if (ft & fa2) != 0 or (ft2 & fa) != 0:
+        if _mix_condim(fc, fp, int(mjm.flex_condim[f2]), int(mjm.flex_priority[f2])) >= 3:
+          return 3
+    for g in range(mjm.ngeom):
+      gt = int(mjm.geom_contype[g])
+      ga = int(mjm.geom_conaffinity[g])
+      if (ft & ga) != 0 or (gt & fa) != 0:
+        if _mix_condim(fc, fp, int(mjm.geom_condim[g]), int(mjm.geom_priority[g])) >= 3:
+          return 3
+  return 1
+
+
 def _body_pair_nnz(mjm: mujoco.MjModel, body1: int, body2: int) -> int:
   """Returns the number of unique DOFs in the kinematic tree union of two bodies."""
   body1 = mjm.body_weldid[body1]
@@ -2252,50 +2735,38 @@ def _calculate_max_contact_nnz(
             _body_set_nnz(mjm, {mjm.flex_vertbodyid[vert_start + v]}),
           )
     else:
+      # Interpolated flexes index a full 3D node grid (see
+      # support.add_interp_point_weights), so take the max over all cells;
+      # shell interior nodes contribute their boundary (Coons TFI) nodes.
       order = abs(mjm.flex_interp[fi])
       is_shell = mjm.flex_interp[fi] < 0
       cx, cy, cz = mjm.flex_cellnum[fi]
       nstart = mjm.flex_nodeadr[fi]
-      dim = mjm.flex_dim[fi]
       nx = cx * order + 1
-      ny = cy * order + 1 if dim > 1 else 1
-      nz = cz * order + 1 if dim > 2 else 1
+      ny = cy * order + 1
+      nz = cz * order + 1
 
-      ci, cj, ck = cx // 2, cy // 2, cz // 2
-      cell_bodies = set()
-
-      for li in range(order + 1):
-        for lj in range(order + 1 if dim > 1 else 1):
-          for lk in range(order + 1 if dim > 2 else 1):
-            gi = ci + li
-            gj = cj + lj
-            gk = ck + lk
-
-            is_interior = False
-            if is_shell:
-              is_interior = (
-                (gi > 0 and gi < cx * order)
-                and (gj > 0 and gj < cy * order if dim > 1 else True)
-                and (gk > 0 and gk < cz * order if dim > 2 else True)
-              )
-
-            if is_interior:
-              for bi in (0, gi, nx - 1):
-                for bj in (0, gj, ny - 1 if dim > 1 else 0):
-                  for bk in (0, gk, nz - 1 if dim > 2 else 0):
-                    if (
-                      bi == 0
-                      or bi == nx - 1
-                      or (dim > 1 and (bj == 0 or bj == ny - 1))
-                      or (dim > 2 and (bk == 0 or bk == nz - 1))
-                    ):
-                      node_idx = bi * ny * nz + bj * nz + bk
-                      cell_bodies.add(mjm.flex_nodebodyid[nstart + node_idx])
-            else:
-              node_idx = gi * ny * nz + gj * nz + gk
-              cell_bodies.add(mjm.flex_nodebodyid[nstart + node_idx])
-
-      flex_nnz[fi] = _body_set_nnz(mjm, cell_bodies)
+      for ci in range(cx):
+        for cj in range(cy):
+          for ck in range(cz):
+            cell_bodies = set()
+            for li in range(order + 1):
+              for lj in range(order + 1):
+                for lk in range(order + 1):
+                  gi, gj, gk = ci * order + li, cj * order + lj, ck * order + lk
+                  if is_shell and 0 < gi < nx - 1 and 0 < gj < ny - 1 and 0 < gk < nz - 1:
+                    for bi in (0, gi, nx - 1):
+                      for bj in (0, gj, ny - 1):
+                        for bk in (0, gk, nz - 1):
+                          if bi in (0, nx - 1) or bj in (0, ny - 1) or bk in (0, nz - 1):
+                            bid = int(mjm.flex_nodebodyid[nstart + (bi * ny + bj) * nz + bk])
+                            if bid >= 0:
+                              cell_bodies.add(bid)
+                  else:
+                    bid = int(mjm.flex_nodebodyid[nstart + (gi * ny + gj) * nz + gk])
+                    if bid >= 0:
+                      cell_bodies.add(bid)
+            flex_nnz[fi] = max(flex_nnz[fi], _body_set_nnz(mjm, cell_bodies))
 
   geom_nnz = [_body_set_nnz(mjm, {mjm.geom_bodyid[g]}) for g in range(mjm.ngeom)]
 
@@ -2538,6 +3009,9 @@ _COMPACT_DATA_FIELDS: tuple[str, ...] = (
   "cqacc_warmstart",
   "cqacc",
   "cqfrc_constraint",
+  "nxn_awake_tp_count",
+  "nxn_awake_tp_id",
+  "nxn_awake_tp_prefix",
 )
 
 
@@ -2548,13 +3022,13 @@ def _allocate_compact_arrays(
   nvmax_pad: int,
   njmax_pad: int,
   compact: bool,
+  dense_compact: bool,
 ):
-  """Allocate workspace for the compacted dense factor/solve (when nvmax is requested).
+  """Allocate workspace for the compacted factor/solve (when nvmax or sleeping is used).
 
   Mirrors the island-local ``i*`` Data fields with a ``c*`` (compact) prefix. The workspace
   shadows are sized by nvmax_pad so the blocked Cholesky never reads out of bounds on its
-  partial tile. When the user does not request compaction (nvmax is None) everything is
-  allocated empty.
+  partial tile. When compaction is unused everything is allocated empty.
 
   TODO(team): once the compact path replaces the island solver, the whole forward
   pipeline can run in compacted space and ``d.M`` / ``d.qacc`` etc. become nvmax-sized
@@ -2564,7 +3038,7 @@ def _allocate_compact_arrays(
   nvp = nvmax_pad if compact else 0
   njp = njmax_pad if compact else 0
 
-  alloc_dense_compact = compact and not is_sparse(mjm)
+  alloc_dense_compact = compact and dense_compact
 
   d.cM = wp.empty((nw, nvp, nvp), dtype=float) if alloc_dense_compact else wp.empty((0, 0, 0), dtype=float)
   d.cJ = wp.empty((nw, njp, nvp), dtype=float) if alloc_dense_compact else wp.empty((0, 0, 0), dtype=float)
@@ -2574,6 +3048,41 @@ def _allocate_compact_arrays(
   d.cqacc_warmstart = wp.empty((nw, nvp), dtype=float)
   d.cqacc = wp.empty((nw, nvp), dtype=float)
   d.cqfrc_constraint = wp.empty((nw, nvp), dtype=float)
+
+  # Compact per-world awake NxN tree-pair prefix sums (bounded to <= 256 groups).
+  max_tp = (mjm.ntree + 2) * (mjm.ntree + 3) // 2
+  alloc_awake_tp = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and 0 < max_tp <= 256
+  if alloc_awake_tp:
+    d.nxn_awake_tp_count = wp.full((nworld,), -1, dtype=int)
+    d.nxn_awake_tp_id = wp.empty((nworld, max_tp), dtype=int)
+    d.nxn_awake_tp_prefix = wp.empty((nworld, max_tp + 1), dtype=int)
+  else:
+    d.nxn_awake_tp_count = wp.empty((0,), dtype=int)
+    d.nxn_awake_tp_id = wp.empty((0, 0), dtype=int)
+    d.nxn_awake_tp_prefix = wp.empty((0, 0), dtype=int)
+
+
+def _init_compact_maps(mjm: mujoco.MjModel, d: types.Data, nworld: int):
+  """Initialize dof_cdof, cdof_dof, and ncdof from initial uniform tree_awake."""
+  if mjm.nv == 0:
+    d.ncdof.zero_()
+    return
+  tree_awake_1d = d.tree_awake.numpy()[0]
+  dof_cdof_1d = np.full(mjm.nv, -1, dtype=np.int32)
+  cdof_dof_1d = np.full(d.nvmax_pad, -1, dtype=np.int32)
+  count = 0
+  for t in range(mjm.ntree):
+    if tree_awake_1d[t] == 1:
+      adr = int(mjm.tree_dofadr[t])
+      num = int(mjm.tree_dofnum[t])
+      take = min(num, max(0, d.nvmax - count))
+      if take > 0:
+        dof_cdof_1d[adr : adr + take] = np.arange(count, count + take, dtype=np.int32)
+        cdof_dof_1d[count : count + take] = np.arange(adr, adr + take, dtype=np.int32)
+      count += num
+  d.ncdof.fill_(min(count, d.nvmax))
+  d.dof_cdof.assign(np.broadcast_to(dof_cdof_1d, (nworld, mjm.nv)).copy())
+  d.cdof_dof.assign(np.broadcast_to(cdof_dof_1d, (nworld, d.nvmax_pad)).copy())
 
 
 def _sleep_arrays(mjm: mujoco.MjModel, tree_asleep: np.ndarray, nworld: int) -> dict[str, wp.array]:
@@ -2651,6 +3160,7 @@ def make_data(
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
   nvmax: Optional[int] = None,
+  dense_compact: Optional[bool] = None,
 ) -> types.Data:
   """Creates a data object on device.
 
@@ -2666,31 +3176,28 @@ def make_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
+    dense_compact: Override whether the compacted solver uses dense linear algebra. Defaults to
+                   nvmax <= 16 for mjJAC_AUTO, True for mjJAC_DENSE, and False for mjJAC_SPARSE.
+                   Setting False requires a sparse Jacobian model (is_sparse=True).
 
   Returns:
     The data object containing the current state and output arrays (device).
   """
   # TODO(team): move nconmax, njmax to Model?
+  sleep_enabled, compact_alloc, nvmax, use_dense_compact = _resolve_compact_options(mjm, nvmax, dense_compact)
+
+  nv_eff = nvmax if sleep_enabled else mjm.nv
   if nconmax is None:
-    nconmax = _default_nconmax(mjm)
+    nconmax = _default_nconmax(mjm, nv=nv_eff)
 
   if njmax is None:
-    njmax = _default_njmax(mjm)
-
-  sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
-  compact_alloc = sleep_enabled or (nvmax is not None)
-
-  if nvmax is None:
-    nvmax = mjm.nv
+    njmax = _default_njmax(mjm, nv=nv_eff)
 
   if nconmax < 0:
     raise ValueError("nconmax must be >= 0")
 
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
-
-  if nvmax < 0 or nvmax > mjm.nv:
-    raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
 
   if nworld < 1:
     raise ValueError(f"nworld must be >= 1")
@@ -2724,7 +3231,7 @@ def make_data(
     condim_arrays.append(mjm.flex_condim)
   sizes["nmaxcondim"] = np.concatenate(condim_arrays).max()
   sizes["nmaxpyramid"] = np.maximum(1, 2 * (sizes["nmaxcondim"] - 1))
-  sizes["njmax_pad"], sizes["nv_pad"] = _get_padded_sizes(mjm, njmax)
+  sizes["njmax_pad"], sizes["nv_pad"] = _get_padded_sizes(mjm, njmax, dense_compact=compact_alloc and use_dense_compact)
   sizes["nworld"] = nworld
   sizes["naconmax"] = naconmax
   sizes["njmax"] = njmax
@@ -2733,7 +3240,8 @@ def make_data(
   sizes["nflexintcell"] = _get_nflexintcell(mjm)
   sizes["nflexface"] = _get_nflexface(mjm)
   sizes["nflexrodhinge"], sizes["nflexrodedge"] = _get_nflexrod_counts(mjm)
-  efm_d = _get_efm_data(mjm)
+  _, _, flex_interp_assemblable, efm_general_csr, _ = _efm_flex_flags(mjm)
+  efm_d = _get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
   sizes["nefmK"] = int(efm_d.nefmK) if efm_d else 0
   chol_info = _get_efm_chol_info(mjm, efm_d)
   sizes["nefmL"] = int(chol_info["nefmL"])
@@ -2850,10 +3358,8 @@ def make_data(
   d = types.Data(**d_kwargs)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
-  _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc)
-  d.ncdof.zero_()
-  d.dof_cdof.fill_(-1)
-  d.cdof_dof.fill_(-1)
+  _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc, use_dense_compact)
+  _init_compact_maps(mjm, d, nworld)
 
   warp_util.mark_batched(d)
   return d
@@ -2870,6 +3376,7 @@ def put_data(
   naconmax: Optional[int] = None,
   naccdmax: Optional[int] = None,
   nvmax: Optional[int] = None,
+  dense_compact: Optional[bool] = None,
 ) -> types.Data:
   """Moves data from host to a device.
 
@@ -2886,6 +3393,9 @@ def put_data(
     naconmax: Number of contacts to allocate for all worlds. Overrides nconmax.
     naccdmax: Maximum number of CCD contacts. Defaults to naconmax.
     nvmax: Capacity for compacted active DOFs per world. Defaults to nv.
+    dense_compact: Override whether the compacted solver uses dense linear algebra. Defaults to
+                   nvmax <= 16 for mjJAC_AUTO, True for mjJAC_DENSE, and False for mjJAC_SPARSE.
+                   Setting False requires a sparse Jacobian model (is_sparse=True).
 
   Returns:
     The data object containing the current state and output arrays (device).
@@ -2894,26 +3404,20 @@ def put_data(
   # TODO(team): decide what to do about uninitialized warp-only fields created by put_data
   #             we need to ensure these are only workspace fields and don't carry state
 
+  sleep_enabled, compact_alloc, nvmax, use_dense_compact = _resolve_compact_options(mjm, nvmax, dense_compact)
+
+  nv_eff = nvmax if sleep_enabled else mjm.nv
   if nconmax is None:
-    nconmax = _default_nconmax(mjm, mjd)
+    nconmax = _default_nconmax(mjm, mjd, nv=nv_eff)
 
   if njmax is None:
-    njmax = _default_njmax(mjm, mjd)
-
-  sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
-  compact_alloc = sleep_enabled or (nvmax is not None)
-
-  if nvmax is None:
-    nvmax = mjm.nv
+    njmax = _default_njmax(mjm, mjd, nv=nv_eff)
 
   if nconmax < 0:
     raise ValueError("nconmax must be >= 0")
 
   if njmax < 0:
     raise ValueError("njmax must be >= 0")
-
-  if nvmax < 0 or nvmax > mjm.nv:
-    raise ValueError(f"nvmax ({nvmax}) must be in [0, nv ({mjm.nv})]")
 
   if nworld < 1:
     raise ValueError(f"nworld must be >= 1")
@@ -2957,7 +3461,7 @@ def put_data(
     condim_arrays.append(mjm.flex_condim)
   sizes["nmaxcondim"] = np.concatenate(condim_arrays).max()
   sizes["nmaxpyramid"] = np.maximum(1, 2 * (sizes["nmaxcondim"] - 1))
-  sizes["njmax_pad"], sizes["nv_pad"] = _get_padded_sizes(mjm, njmax)
+  sizes["njmax_pad"], sizes["nv_pad"] = _get_padded_sizes(mjm, njmax, dense_compact=compact_alloc and use_dense_compact)
   sizes["nworld"] = nworld
   sizes["naconmax"] = naconmax
   sizes["njmax"] = njmax
@@ -2965,7 +3469,8 @@ def put_data(
   sizes["nvmax_pad"] = _nvmax_pad(nvmax)
   sizes["nflexface"] = _get_nflexface(mjm)
   sizes["nflexrodhinge"], sizes["nflexrodedge"] = _get_nflexrod_counts(mjm)
-  efm_d = _get_efm_data(mjm)
+  _, _, flex_interp_assemblable, efm_general_csr, _ = _efm_flex_flags(mjm)
+  efm_d = _get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
   sizes["nefmK"] = int(efm_d.nefmK) if efm_d else 0
   chol_info = _get_efm_chol_info(mjm, efm_d)
   sizes["nefmL"] = int(chol_info["nefmL"])
@@ -3028,9 +3533,16 @@ def put_data(
   contact.efc_address = wp.array(contact.efc_address, dtype=int)
   contact.worldid = np.pad(np.repeat(np.arange(nworld), mjd.ncon), (0, naconmax - nworld * mjd.ncon))
   contact.worldid = wp.array(contact.worldid, dtype=int)
-  con_type = np.ones(mjd.ncon, dtype=int)
+  con_type = np.full(mjd.ncon, int(types.ContactType.CONSTRAINT), dtype=int)
   if mjd.ncon > 0:
-    con_type[mjd.contact.exclude[: mjd.ncon] == CONTACT_EXCLUDE_PASSIVE] = int(types.ContactType.PASSIVE)
+    exclude = mjd.contact.exclude[: mjd.ncon]
+    con_type[exclude == CONTACT_EXCLUDE_PASSIVE] = int(types.ContactType.PASSIVE)
+    is_speculative = (
+      (exclude == CONTACT_EXCLUDE_INCLUDE)
+      & (mjd.contact.dist[: mjd.ncon] >= mjd.contact.includemargin[: mjd.ncon])
+      & (mjd.contact.adhesion[: mjd.ncon] == 0.0)
+    )
+    con_type[is_speculative] |= int(types.ContactType.SPECULATIVE)
   contact.type = wp.array(
     np.pad(np.tile(con_type, nworld), (0, naconmax - nworld * mjd.ncon), constant_values=1),
     dtype=int,
@@ -3183,10 +3695,8 @@ def put_data(
   d.qLD = wp.array(np.full((nworld, qld_total), qLD), dtype=float)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
-  _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc)
-  d.ncdof.zero_()
-  d.dof_cdof.fill_(-1)
-  d.cdof_dof.fill_(-1)
+  _allocate_compact_arrays(mjm, d, nworld, sizes["nvmax_pad"], sizes["njmax_pad"], compact_alloc, use_dense_compact)
+  _init_compact_maps(mjm, d, nworld)
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
   warp_util.mark_batched(d)
@@ -3209,7 +3719,7 @@ def get_data_into(
   """
   # nacon and nefc can overflow.  in that case, only pull up to the max contacts and constraints
   nacon = min(d.nacon.numpy()[0], d.naconmax)
-  nefc = min(d.nefc.numpy()[world_id], d.njmax)
+  nefc_raw = min(d.nefc.numpy()[world_id], d.njmax)
 
   contact_worldid = d.contact.worldid.numpy()
   contact_type = d.contact.type.numpy()
@@ -3218,20 +3728,6 @@ def get_data_into(
   is_exported = (contact_type[:nacon] & exported_type) != 0
   ncon_filter[:nacon] = (contact_worldid[:nacon] == world_id) & is_exported
   ncon = ncon_filter.sum()
-
-  if ncon != result.ncon or nefc != result.nefc:
-    # TODO(team): if sparse, set nJ based on sparse efc_J
-    mujoco._functions._realloc_con_efc(result, ncon=ncon, nefc=nefc, nJ=nefc * mjm.nv)
-
-  # Check island compatibility between MjModel and Data
-  nisland = int(d.nisland.numpy()[world_id])
-  nidof = int(d.nidof.numpy()[world_id]) if nisland > 0 else 0
-  if nisland > 0:
-    needs_realloc = (
-      result.island_idofadr.shape[0] < nisland or result.ifrc_smooth.shape[0] < nidof or result.map_efc2iefc.shape[0] < nefc
-    )
-    if needs_realloc:
-      mujoco._functions._realloc_island(result, nisland=nisland, nidof=nidof)
 
   ne = d.ne.numpy()[world_id]
   nf = d.nf.numpy()[world_id]
@@ -3264,10 +3760,28 @@ def get_data_into(
     efc_idx = np.concatenate((efc_idx_efl, *efc_idx_c)) if efc_idx_c else efc_idx_efl
     contact_efc_address_ordered = np.array(contact_efc_address_ordered)
   else:
-    efc_idx = np.array(np.arange(nefc))
+    efc_idx = np.array(np.arange(nefc_raw))
     contact_efc_address_ordered = np.empty(0)
 
-  efc_idx = efc_idx[:nefc]  # dont emit indices for overflow constraints
+  efc_idx = efc_idx[:nefc_raw]  # dont emit indices for overflow constraints
+  nefc = len(efc_idx)
+  ne = min(ne, nefc)
+  nf = min(nf, nefc - ne)
+  nl = min(nl, nefc - ne - nf)
+
+  if ncon != result.ncon or nefc != result.nefc:
+    # TODO(team): if sparse, set nJ based on sparse efc_J
+    mujoco._functions._realloc_con_efc(result, ncon=ncon, nefc=nefc, nJ=nefc * mjm.nv)
+
+  # Check island compatibility between MjModel and Data
+  nisland = int(d.nisland.numpy()[world_id])
+  nidof = int(d.nidof.numpy()[world_id]) if nisland > 0 else 0
+  if nisland > 0:
+    needs_realloc = (
+      result.island_idofadr.shape[0] < nisland or result.ifrc_smooth.shape[0] < nidof or result.map_efc2iefc.shape[0] < nefc
+    )
+    if needs_realloc:
+      mujoco._functions._realloc_island(result, nisland=nisland, nidof=nidof)
 
   result.solver_niter[0] = d.solver_niter.numpy()[world_id]
   result.ncon = ncon
@@ -3314,6 +3828,8 @@ def get_data_into(
   result.cdof[:] = d.cdof.numpy()[world_id]
   result.cinert[:] = d.cinert.numpy()[world_id]
   result.flexvert_xpos[:] = d.flexvert_xpos.numpy()[world_id]
+  result.flexvert_lambda[:] = d.flexvert_lambda.numpy()[world_id]
+  result.flexvert_conage[:] = d.flexvert_conage.numpy()[world_id]
   if mjm.nflexedge > 0:
     result.flexedge_J[:] = d.flexedge_J.numpy()[world_id].reshape(-1)
   result.flexedge_length[:] = d.flexedge_length.numpy()[world_id]
@@ -3373,7 +3889,18 @@ def get_data_into(
   result.contact.dim[:ncon] = d.contact.dim.numpy()[ncon_filter]
   result.contact.geom[:ncon] = d.contact.geom.numpy()[ncon_filter]
   is_passive = (contact_type[ncon_filter] & types.ContactType.PASSIVE) != 0
-  result.contact.exclude[:ncon] = np.where(is_passive, CONTACT_EXCLUDE_PASSIVE, CONTACT_EXCLUDE_INCLUDE)
+  is_speculative = (contact_type[ncon_filter] & types.ContactType.SPECULATIVE) != 0
+  is_gap = (
+    ~is_passive
+    & ~is_speculative
+    & (result.contact.dist[:ncon] >= result.contact.includemargin[:ncon])
+    & (result.contact.adhesion[:ncon] == 0.0)
+  )
+  result.contact.exclude[:ncon] = np.where(
+    is_passive,
+    CONTACT_EXCLUDE_PASSIVE,
+    np.where(is_gap, CONTACT_EXCLUDE_GAP, CONTACT_EXCLUDE_INCLUDE),
+  )
   if mjm.nflex > 0:
     result.contact.flex[:ncon] = d.contact.flex.numpy()[ncon_filter]
     result.contact.elem[:ncon] = d.contact.elem.numpy()[ncon_filter]
@@ -3392,16 +3919,40 @@ def get_data_into(
 
   if nefc > 0:
     if is_sparse(mjm):
-      efc_J = np.zeros((nefc, mjm.nv))
-      mujoco.mju_sparse2dense(
-        efc_J,
-        d.efc.J.numpy()[world_id, 0],
-        d.efc.J_rownnz.numpy()[world_id, :nefc],
-        d.efc.J_rowadr.numpy()[world_id, :nefc],
-        d.efc.J_colind.numpy()[world_id, 0],
+      efc_J = np.zeros((nefc_raw, mjm.nv))
+      n_non_contact = int(d.ne.numpy()[world_id] + d.nf.numpy()[world_id] + d.nl.numpy()[world_id])
+      use_direct_cJ = (
+        d.cJ.size > 0
+        and n_non_contact < nefc_raw
+        and bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+        and mjm.nflex == 0
+        and mjm.opt.integrator != mujoco.mjtIntegrator.mjINT_DISCRETE
+        and mjm.opt.noslip_iterations == 0
+        and not np.any(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)
       )
+      if use_direct_cJ:
+        # Unpack non-contact rows from sparse d.efc.J and contact rows written directly to d.cJ.
+        if n_non_contact > 0:
+          mujoco.mju_sparse2dense(
+            efc_J[:n_non_contact],
+            d.efc.J.numpy()[world_id, 0],
+            d.efc.J_rownnz.numpy()[world_id, :n_non_contact],
+            d.efc.J_rowadr.numpy()[world_id, :n_non_contact],
+            d.efc.J_colind.numpy()[world_id, 0],
+          )
+        cdof_dof = d.cdof_dof.numpy()[world_id]
+        valid = cdof_dof >= 0
+        efc_J[n_non_contact:, cdof_dof[valid]] = d.cJ.numpy()[world_id, n_non_contact:nefc_raw][:, valid]
+      else:
+        mujoco.mju_sparse2dense(
+          efc_J,
+          d.efc.J.numpy()[world_id, 0],
+          d.efc.J_rownnz.numpy()[world_id, :nefc_raw],
+          d.efc.J_rowadr.numpy()[world_id, :nefc_raw],
+          d.efc.J_colind.numpy()[world_id, 0],
+        )
     else:
-      efc_J = d.efc.J.numpy()[world_id, :nefc, : mjm.nv]
+      efc_J = d.efc.J.numpy()[world_id, :nefc_raw, : mjm.nv]
 
     # write to mujoco result (format depends on mj_isSparse)
     if mujoco.mj_isSparse(mjm):
@@ -3474,8 +4025,13 @@ def get_data_into(
     result.map_dof2idof[:nv] = d.map_dof2idof.numpy()[world_id, :nv]
     result.map_idof2dof[:nv] = d.map_idof2dof.numpy()[world_id, :nv]
     result.efc_island[:] = d.efc.island.numpy()[world_id, efc_idx]
-    result.map_efc2iefc[:nefc] = d.map_efc2iefc.numpy()[world_id, :nefc]
-    result.map_iefc2efc[:nefc] = d.map_iefc2efc.numpy()[world_id, :nefc]
+    result.map_efc2iefc[:nefc] = d.map_efc2iefc.numpy()[world_id, efc_idx]
+    # remap island-to-efc indices to match compacted/reordered efc_idx
+    old_to_new = np.full(nefc_raw, -1, dtype=np.int32)
+    old_to_new[efc_idx] = np.arange(nefc, dtype=np.int32)
+    niefc = min(int(result.island_nefc[:nisland].sum()), nefc)
+    result.map_iefc2efc[:nefc] = 0
+    result.map_iefc2efc[:niefc] = old_to_new[d.map_iefc2efc.numpy()[world_id, :niefc]]
 
 
 def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
@@ -3522,6 +4078,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     nbody: int,
     ntree: int,
     nflex: int,
+    nflexvert: int,
     neq: int,
     nuserdata: int,
     nsensordata: int,
@@ -3554,6 +4111,8 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     userdata_out: wp.array2d[float],
     sensordata_out: wp.array2d[float],
     flex_hessian_valid_out: wp.array2d[bool],
+    flexvert_lambda_out: wp.array2d[float],
+    flexvert_conage_out: wp.array2d[int],
     nacon_out: wp.array[int],
     overflow_out: wp.array[int],
   ):
@@ -3592,6 +4151,9 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       eq_active_out[worldid, i] = eq_active0[i]
     for i in range(nflex):
       flex_hessian_valid_out[worldid, i] = False
+    for i in range(nflexvert):
+      flexvert_lambda_out[worldid, i] = 0.0
+      flexvert_conage_out[worldid, i] = 0
     for i in range(nsensordata):
       sensordata_out[worldid, i] = 0.0
     for i in range(nuserdata):
@@ -3853,6 +4415,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       m.nbody,
       m.ntree,
       m.nflex,
+      m.nflexvert,
       m.neq,
       m.nuserdata,
       m.nsensordata,
@@ -3884,6 +4447,8 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       d.userdata,
       d.sensordata,
       d.flex_hessian_valid,
+      d.flexvert_lambda,
+      d.flexvert_conage,
       d.nacon,
       d.overflow,
     ],
@@ -3912,7 +4477,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     )
 
   if sleep_enabled:
-    sleep.update_sleep(m, d)
+    sleep.update_sleep(m, d, check_overflow=False)
 
 
 def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):

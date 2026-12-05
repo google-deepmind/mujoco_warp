@@ -140,14 +140,13 @@ def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin
 
     prev = int(-1)
     imax = int(0)
-    max_support = wp.dot(local_dir, convex.vert[convex.vertadr + convex.graph[vert_globalid + 0]])
+    max_support = wp.dot(local_dir, convex.graphvert[convex.vertadr])
     while imax != prev:
       prev = imax
       i = convex.graph[vert_edgeadr + imax]
       while convex.graph[edge_localid + i] >= 0:
         subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(local_dir, convex.vert[convex.vertadr + idx])
+        support = wp.dot(local_dir, convex.graphvert[convex.vertadr + subidx])
         if support > max_support:
           max_support = support
           imax = int(subidx)
@@ -322,7 +321,9 @@ def sphere_sphere_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contact between two spheres."""
-  dist, pos, normal = sphere_sphere(sphere1.pos, sphere1.size[0], sphere2.pos, sphere2.size[0])
+  dist, pos, normal = sphere_sphere(
+    sphere1.pos, sphere1.size[0], sphere2.pos, sphere2.size[0], sphere1.rot[:, 2], sphere2.rot[:, 2]
+  )
 
   write_contact(
     naconmax_in,
@@ -397,10 +398,9 @@ def sphere_capsule_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates one contact between a sphere and a capsule."""
-  # capsule axis
-  axis = wp.vec3(cap.rot[0, 2], cap.rot[1, 2], cap.rot[2, 2])
-
-  dist, pos, normal = sphere_capsule(sphere.pos, sphere.size[0], cap.pos, axis, cap.size[0], cap.size[1])
+  dist, pos, normal = sphere_capsule(
+    sphere.pos, sphere.rot[:, 2], sphere.size[0], cap.pos, cap.rot[:, 2], cap.size[0], cap.size[1]
+  )
 
   write_contact(
     naconmax_in,
@@ -879,11 +879,13 @@ def sphere_cylinder_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a sphere and a cylinder."""
-  # cylinder axis
-  cylinder_axis = wp.vec3(cylinder.rot[0, 2], cylinder.rot[1, 2], cylinder.rot[2, 2])
+  # sphere and cylinder axes
+  sphere_axis = sphere.rot[:, 2]
+  cylinder_axis = cylinder.rot[:, 2]
 
   dist, pos, normal = sphere_cylinder(
     sphere.pos,
+    sphere_axis,
     sphere.size[0],  # sphere radius
     cylinder.pos,
     cylinder_axis,
@@ -1290,7 +1292,6 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_size: wp.array2d[wp.vec3],
@@ -1320,6 +1321,7 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     pair_gap: wp.array2d[float],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1358,7 +1360,6 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
       geom_condim,
       geom_priority,
-      geom_solmix,
       geom_solref,
       geom_solimp,
       geom_friction,
@@ -1397,6 +1398,7 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
       mesh_polymapadr,
       mesh_polymapnum,
       mesh_polymap,
+      mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
       geoms,
@@ -1484,7 +1486,6 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       m.geom_condim,
       m.geom_dataid,
       m.geom_priority,
-      m.geom_solmix,
       m.geom_solref,
       m.geom_solimp,
       m.geom_size,
@@ -1514,6 +1515,7 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       m.pair_gap,
       m.pair_adhesion,
       m.pair_friction,
+      m.mesh_graphvert,
       d.geom_xpos,
       d.geom_xquat,
       d.naconmax,

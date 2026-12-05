@@ -905,7 +905,7 @@ class SleepTest(parameterized.TestCase):
     )
 
     # Policy should be AUTO_NEVER (1)
-    self.assertEqual(m.tree_sleep_policy.numpy()[0], int(types.SleepPolicy.AUTO_NEVER))
+    self.assertEqual(m.tree_sleep_policy.numpy()[0, 0], int(types.SleepPolicy.AUTO_NEVER))
 
     with wp.ScopedCapture() as capture:
       mjwarp.step(m, d)
@@ -1000,6 +1000,7 @@ class SleepTest(parameterized.TestCase):
     qpos[1, 7:10] = [0.15, 0.0, 0.1]
 
     d.qpos = wp.array(qpos, dtype=float)
+    smooth.kinematics(m, d)
 
     # Manually put box2 (tree 1) to sleep in both worlds.
     # box1 (tree 0) is awake.
@@ -1092,6 +1093,10 @@ class SleepTest(parameterized.TestCase):
     )
     d_ref.qvel = wp.array(qvel, dtype=float)
 
+    # Populate float32 kinematics/com_pos while awake before putting tree 1 to sleep.
+    smooth.kinematics(m, d)
+    smooth.com_pos(m, d)
+
     # Put the 65-DOF chain (tree 1) to sleep; step1 wakes the sparse-block tree via wake_equality.
     tree_asleep = d.tree_asleep.numpy()
     tree_asleep[:, 1] = 1
@@ -1165,6 +1170,10 @@ class SleepTest(parameterized.TestCase):
     if nworld == 2:
       qvel[1, 0] = 3.5
     d.qvel.assign(qvel)
+
+    # Populate float32 kinematics/com_pos while awake before putting tree 1 to sleep.
+    smooth.kinematics(m, d)
+    smooth.com_pos(m, d)
 
     tree_asleep = d.tree_asleep.numpy()
     tree_asleep[:, 1] = 1
@@ -1812,6 +1821,331 @@ class SleepTest(parameterized.TestCase):
     sleep.update_sleep(m, d)
     self.assertEqual(int(d.tree_awake.numpy()[0, 1]), 0)
 
+  @parameterized.parameters(1, 2)
+  def test_plastic_sleep_joints_and_tendons(self, nworld):
+    """Verify sleep filtering parity for plastic joints and 0/1/2/3-tree tendons."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep="0.005">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <site name="sw"/>
+          <body name="m0" mocap="true">
+            <site name="sm"/>
+          </body>
+          <body name="b0">
+            <joint name="j0" type="slide" axis="1 0 0" stiffness="20" springyield="0.05"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b1" pos="0 1 0">
+            <joint name="j1" type="slide" axis="1 0 0" stiffness="20" springyield="0.05"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b2" pos="0 2 0">
+            <joint name="j2" type="slide" axis="1 0 0" stiffness="20" springyield="0.05"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t0" stiffness="20" springlength="0 0.05" springyield="0.02">
+            <site site="sw"/>
+            <site site="sm"/>
+          </spatial>
+          <fixed name="t1" stiffness="20" springlength="0 0.05" springyield="0.02">
+            <joint joint="j0" coef="1"/>
+          </fixed>
+          <fixed name="t2" stiffness="20" springlength="0 0.05" springyield="0.02">
+            <joint joint="j0" coef="1"/>
+            <joint joint="j1" coef="1"/>
+          </fixed>
+          <fixed name="t3" stiffness="20" springlength="0 0.05" springyield="0.02">
+            <joint joint="j0" coef="1"/>
+            <joint joint="j1" coef="1"/>
+            <joint joint="j2" coef="1"/>
+          </fixed>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    np.testing.assert_array_equal(m.tendon_treenum.numpy(), [0, 1, 2, 3])
+    np.testing.assert_array_equal(m.tendon_treeid.numpy(), mjm.tendon_treeid)
+
+    # Displace joints and mocap site past yield.
+    mjd.qpos[:] = [0.3, 0.3, 0.3]
+    mjd.mocap_pos[0] = [0.3, 0.0, 0.0]
+    mujoco.mj_forward(mjm, mjd)
+    d = mjwarp.put_data(mjm, mjd, nworld=nworld)
+    mjwarp.forward(m, d)
+
+    # World 0: all 3 trees asleep -> j0..j2 and t0..t2 frozen, 3-tree tendon t3 still yields.
+    # World 1: tree 0 awake, trees 1 & 2 asleep -> j0, t1, t2, t3 yield; j1, j2, t0 frozen.
+    mjds = [copy.deepcopy(mjd) for _ in range(nworld)]
+    tree_asleep = np.zeros((nworld, mjm.ntree), dtype=np.int32)
+    tree_asleep[0] = [0, 1, 2]
+    if nworld == 2:
+      tree_asleep[1] = [sleep.K_AWAKE_VAL, 1, 2]
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    tree_awake = d.tree_awake.numpy()
+    body_awake = d.body_awake.numpy()
+    ntree_awake = d.ntree_awake.numpy()
+    nbody_awake = d.nbody_awake.numpy()
+    nv_awake = d.nv_awake.numpy()
+    body_awake_ind = d.body_awake_ind.numpy()
+    dof_awake_ind = d.dof_awake_ind.numpy()
+    for w in range(nworld):
+      mjds[w].tree_asleep[:] = tree_asleep[w]
+      mjds[w].tree_awake[:] = tree_awake[w]
+      mjds[w].body_awake[:] = body_awake[w]
+      mjds[w].ntree_awake = int(ntree_awake[w])
+      mjds[w].nbody_awake = int(nbody_awake[w])
+      mjds[w].nv_awake = int(nv_awake[w])
+      mjds[w].body_awake_ind[:] = body_awake_ind[w]
+      mjds[w].dof_awake_ind[:] = dof_awake_ind[w]
+      mujoco.mj_Euler(mjm, mjds[w])
+    forward.euler(m, d)
+
+    plastic_before = mjd.plastic.copy()
+    p_out = d.plastic.numpy()
+    p0 = p_out[0]
+    np.testing.assert_allclose(p0, mjds[0].plastic, atol=5e-4, rtol=5e-4)
+    # Joints (0..2) and 0/1/2-tree tendons (3..8) stay frozen; 3-tree tendon (9..10) yields.
+    np.testing.assert_allclose(p0[:9], plastic_before[:9], atol=1e-6)
+    self.assertGreater(p0[10], plastic_before[10] + 0.1)
+    if nworld == 2:
+      p1 = p_out[1]
+      np.testing.assert_allclose(p1, mjds[1].plastic, atol=5e-4, rtol=5e-4)
+      self.assertGreater(p1[0], plastic_before[0] + 0.1)
+      np.testing.assert_allclose(p1[1:5], plastic_before[1:5], atol=1e-6)
+      self.assertGreater(p1[6], plastic_before[6] + 0.1)
+      self.assertGreater(p1[8], plastic_before[8] + 0.1)
+      self.assertGreater(p1[10], plastic_before[10] + 0.1)
+      self.assertFalse(np.allclose(p0, p1))
+
+    # All trees awake (ntree_awake == ntree): sleep filter bypassed, so 0-tree tendon t0 yields.
+    mjd_all = copy.deepcopy(mjd)
+    d_all = mjwarp.put_data(mjm, mjd_all, nworld=nworld)
+    mjwarp.forward(m, d_all)
+    mujoco.mj_Euler(mjm, mjd_all)
+    forward.euler(m, d_all)
+    p_all = d_all.plastic.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(p_all[w], mjd_all.plastic, atol=5e-4, rtol=5e-4)
+      self.assertGreater(p_all[w, 4], plastic_before[4] + 0.1)
+
+    # Natural multi-step rollout with sleeping body vs awake yielding body.
+    mjm_nat, mjd_nat, m_nat, d_nat = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep="0.005" sleep_tolerance="0.05">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body name="b_sleep">
+            <joint name="j_sleep" type="slide" axis="1 0 0" stiffness="10" springyield="0.05" damping="1"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b_awake" pos="0 1 0">
+            <joint name="j_awake" type="slide" axis="1 0 0" stiffness="10" springyield="0.05" damping="0.1"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="0.0 0.25" qvel="0.0 0.5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+    )
+    mjds_nat = [copy.deepcopy(mjd_nat) for _ in range(nworld)]
+    asleep_nat = np.tile(np.array([[0, sleep.K_AWAKE_VAL]], dtype=np.int32), (nworld, 1))
+    if nworld == 2:
+      qvel_nat = d_nat.qvel.numpy().copy()
+      mjds_nat[1].qvel[1] = -0.7
+      qvel_nat[1] = mjds_nat[1].qvel
+      d_nat.qvel.assign(qvel_nat)
+      mjwarp.forward(m_nat, d_nat)
+    d_nat.tree_asleep.assign(asleep_nat)
+    sleep.update_sleep(m_nat, d_nat)
+    for w in range(nworld):
+      mjds_nat[w].tree_asleep[:] = asleep_nat[w]
+      mujoco.mj_forward(mjm_nat, mjds_nat[w])
+    with wp.ScopedCapture() as capture:
+      mjwarp.step(m_nat, d_nat)
+    for _ in range(10):
+      wp.capture_launch(capture.graph)
+    p_nat = d_nat.plastic.numpy()
+    ta_nat = d_nat.tree_awake.numpy()
+    for w in range(nworld):
+      mujoco.mj_step(mjm_nat, mjds_nat[w], 10)
+      np.testing.assert_allclose(p_nat[w], mjds_nat[w].plastic, atol=5e-4, rtol=5e-4)
+      self.assertEqual(ta_nat[w, 0], 0)
+      self.assertEqual(ta_nat[w, 1], 1)
+    if nworld == 2:
+      self.assertFalse(np.allclose(p_nat[0], p_nat[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_plastic_sleep_flex(self, nworld):
+    """Verify whole-flex sleep parity for 2D/3D stretch+bend, interp, mocap, and 1D rod twist."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep="0.005">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="shell" type="direct" dim="2" mass="1"
+                    point="0 0 0  1 0 0  0.5 0.5 0  0.5 -0.5 0  1.5 -0.5 0"
+                    element="0 1 2  0 3 1  1 3 4">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="500" poisson="0.3" thickness="0.02" elastic2d="both" damping="0.05" yield="0.002"/>
+            <pin id="0"/>
+          </flexcomp>
+          <flexcomp name="tet" type="direct" dim="3" mass="1"
+                    point="3 0 0  4 0 0  3 1 0  3 0 1" element="0 1 2 3">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="500" poisson="0.25" damping="0.05" yield="0.04"/>
+            <pin id="0 1 2"/>
+          </flexcomp>
+          <flexcomp name="box" type="grid" dim="3" pos="6 0 0" dof="trilinear"
+                    count="2 2 2" cellcount="1 1 1" spacing="0.5 0.5 0.5" mass="1">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="500" poisson="0.25" damping="0.05" yield="0.02"/>
+            <pin id="0 1 2 3"/>
+          </flexcomp>
+          <flexcomp name="rod" type="grid" count="4 1 1" spacing="0.1 0.1 0.1" pos="0 2 0"
+                    radius="0.008" dim="1" mass="0.08">
+            <pin id="0 1"/>
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="5e5" damping="0.05"/>
+          </flexcomp>
+          <flexcomp name="elastic_tet" type="direct" dim="3" mass="1"
+                    point="9 0 0  10 0 0  9 1 0  9 0 1" element="0 1 2 3">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="500" poisson="0.25" damping="0.05"/>
+            <pin id="0 1 2"/>
+          </flexcomp>
+          <body name="mocap_root" mocap="true" pos="0 4 0">
+            <flexcomp name="mocap_rod" type="grid" count="4 1 1" spacing="0.1 0.1 0.1"
+                      radius="0.008" dim="1" mass="0.08">
+              <pin id="0"/>
+              <contact contype="0" conaffinity="0" selfcollide="none"/>
+              <elasticity young="1e5"/>
+            </flexcomp>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    shell_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "shell")
+    tet_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "tet")
+    box_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "box")
+    rod_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "rod")
+    elastic_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "elastic_tet")
+    mocap_rod_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "mocap_rod")
+    self.assertEqual(mjm.flex_plasticadr[elastic_id], -1)
+    self.assertGreaterEqual(mjm.flex_plasticadr[mocap_rod_id], 0)
+
+    # Deform every flex past yield and rotate the 1D rod vertices so rod twist updates when awake.
+    for v_local, disp in ((1, [0.1, 0.05, 0.0]), (2, [0.0, 0.15, 0.0]), (3, [0.05, -0.15, 0.25])):
+      b = mjm.flex_vertbodyid[mjm.flex_vertadr[shell_id] + v_local]
+      mjd.qpos[mjm.body_dofadr[b] : mjm.body_dofadr[b] + 3] = disp
+    tet_b = mjm.flex_vertbodyid[mjm.flex_vertadr[tet_id] + 3]
+    mjd.qpos[mjm.body_dofadr[tet_b] : mjm.body_dofadr[tet_b] + 3] = [0.15, -0.15, 0.25]
+    for i in range(4, 8):
+      nb = mjm.flex_nodebodyid[mjm.flex_nodeadr[box_id] + i]
+      mjd.qpos[mjm.body_dofadr[nb] : mjm.body_dofadr[nb] + 3] = [0.2, 0.1, 0.15]
+    rod_b = mjm.flex_vertbodyid[mjm.flex_vertadr[rod_id] + 3]
+    mjd.qpos[mjm.body_dofadr[rod_b] : mjm.body_dofadr[rod_b] + 3] = [0.0, 0.05, 0.06]
+    mjd.qvel[mjm.body_dofadr[rod_b] : mjm.body_dofadr[rod_b] + 3] = [0.0, 1.0, 1.5]
+    # Also move mocap_root so mocap_rod would transport if mocap body erroneously woke the flex.
+    mjd.mocap_pos[0] = [0.0, 4.03, 0.04]
+    mujoco.mj_forward(mjm, mjd)
+    d = mjwarp.put_data(mjm, mjd, nworld=nworld)
+    mjwarp.forward(m, d)
+
+    # Identify trees: shell vertex 4, tet vertex 3, box node 7, and rod twist joint.
+    shell_v4_tree = int(mjm.body_treeid[mjm.flex_vertbodyid[mjm.flex_vertadr[shell_id] + 4]])
+    tet_v3_tree = int(mjm.body_treeid[mjm.flex_vertbodyid[mjm.flex_vertadr[tet_id] + 3]])
+    box_n7_tree = int(mjm.body_treeid[mjm.flex_nodebodyid[mjm.flex_nodeadr[box_id] + 7]])
+    rod_eadr = int(m.flex_rod_edgeadr.numpy()[rod_id])
+    rod_nedge = int(m.flex_rod_edgenum.numpy()[rod_id])
+    rod_jnts = m.flex_rodedge_jnt.numpy()[rod_eadr : rod_eadr + rod_nedge]
+    rod_twist_jnt = int(rod_jnts[rod_jnts >= 0][0])
+    rod_twist_tree = int(mjm.body_treeid[mjm.jnt_bodyid[rod_twist_jnt]])
+
+    # World 0: all dynamic trees asleep (mocap_root has body_treeid == -1 and body_awake == AWAKE).
+    # World 1: only one vertex/node/twist tree awake per flex -> whole flex wakes (mjOBJ_FLEX).
+    mjds = [copy.deepcopy(mjd) for _ in range(nworld)]
+    tree_asleep = np.tile(np.arange(mjm.ntree, dtype=np.int32), (nworld, 1))
+    if nworld == 2:
+      for t in (shell_v4_tree, tet_v3_tree, box_n7_tree, rod_twist_tree):
+        tree_asleep[1, t] = sleep.K_AWAKE_VAL
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    tree_awake = d.tree_awake.numpy()
+    body_awake = d.body_awake.numpy()
+    ntree_awake = d.ntree_awake.numpy()
+    nbody_awake = d.nbody_awake.numpy()
+    nv_awake = d.nv_awake.numpy()
+    body_awake_ind = d.body_awake_ind.numpy()
+    dof_awake_ind = d.dof_awake_ind.numpy()
+    for w in range(nworld):
+      mjds[w].tree_asleep[:] = tree_asleep[w]
+      mjds[w].tree_awake[:] = tree_awake[w]
+      mjds[w].body_awake[:] = body_awake[w]
+      mjds[w].ntree_awake = int(ntree_awake[w])
+      mjds[w].nbody_awake = int(nbody_awake[w])
+      mjds[w].nv_awake = int(nv_awake[w])
+      mjds[w].body_awake_ind[:] = body_awake_ind[w]
+      mjds[w].dof_awake_ind[:] = dof_awake_ind[w]
+      mujoco.mj_Euler(mjm, mjds[w])
+    forward.euler(m, d)
+
+    # World 0: all flexes stay completely frozen (including mocap-attached rod).
+    plastic_before = mjd.plastic.copy()
+    p_out = d.plastic.numpy()
+    np.testing.assert_allclose(p_out[0], mjds[0].plastic, atol=5e-4, rtol=5e-4)
+    np.testing.assert_allclose(p_out[0], plastic_before, atol=1e-6)
+    mocap_body = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "mocap_root")
+    self.assertEqual(mjm.body_treeid[mocap_body], -1)
+    self.assertEqual(body_awake[0, mocap_body], SleepState.AWAKE)
+    madr = int(mjm.flex_plasticadr[mocap_rod_id])
+    np.testing.assert_allclose(p_out[0, madr:], plastic_before[madr:], atol=1e-6)
+
+    if nworld == 2:
+      p1 = p_out[1]
+      np.testing.assert_allclose(p1, mjds[1].plastic, atol=5e-4, rtol=5e-4)
+      # Shell element 0 (vertices 0, 1, 2 all asleep) still yields because vertex 4 is awake.
+      shell_adr = int(mjm.flex_plasticadr[shell_id])
+      self.assertGreater(np.linalg.norm(p1[shell_adr : shell_adr + 3]), 1e-3)
+      # Tet, box, and rod (woken solely by its twist joint) all update.
+      tet_adr = int(mjm.flex_plasticadr[tet_id])
+      box_adr = int(mjm.flex_plasticadr[box_id])
+      rod_adr = int(mjm.flex_plasticadr[rod_id])
+      self.assertGreater(np.linalg.norm(p1[tet_adr : tet_adr + 6]), 1e-3)
+      self.assertGreater(np.linalg.norm(p1[box_adr : box_adr + 6]), 1e-3)
+      self.assertGreater(madr, rod_adr)
+      self.assertFalse(np.allclose(p1[rod_adr:madr], plastic_before[rod_adr:madr]))
+      self.assertFalse(np.allclose(p_out[0], p1))
+
+    # All trees awake (ntree_awake == ntree): fast-skip path updates all flexes matching C.
+    mjd_all = copy.deepcopy(mjd)
+    d_all = mjwarp.put_data(mjm, mjd_all, nworld=nworld)
+    mjwarp.forward(m, d_all)
+    mujoco.mj_Euler(mjm, mjd_all)
+    forward.euler(m, d_all)
+    p_all = d_all.plastic.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(p_all[w], mjd_all.plastic, atol=5e-4, rtol=5e-4)
+
 
 # An actuated 2-hinge arm (tree 0, dofs 0-1) plus two free bodies
 # (tree 1, dofs 2-7 and tree 2, dofs 8-13).
@@ -1838,7 +2172,14 @@ _ARM_XML = """
 """
 
 
-class ActiveDofTest(absltest.TestCase):
+def _step_captured(m: types.Model, d: types.Data, nstep: int):
+  with wp.ScopedCapture() as capture:
+    mjwarp.step(m, d)
+  for _ in range(nstep):
+    wp.capture_launch(capture.graph)
+
+
+class ActiveDofTest(parameterized.TestCase):
   """Tests that the sleep/wake state drives island.update_active_dofs (the active-DOF maps)."""
 
   def test_actuated_tree_seeded(self):
@@ -1884,6 +2225,9 @@ class ActiveDofTest(absltest.TestCase):
     geom[0] = (g0, g1)
     d.contact.geom = wp.array(geom, dtype=wp.vec2i)
     d.contact.worldid = wp.array(np.zeros(d.naconmax, dtype=int), dtype=int)
+    ctype = d.contact.type.numpy()
+    ctype[0] = int(types.ContactType.CONSTRAINT)
+    d.contact.type = wp.array(ctype, dtype=int)
 
   def _set_body_moving(self, m, d, geomid, speed=1.0):
     bodyid = m.geom_bodyid.numpy()[geomid]
@@ -1966,6 +2310,332 @@ class ActiveDofTest(absltest.TestCase):
     island.update_active_dofs(m, d)
 
     self.assertEqual(d.ncdof.numpy()[0], 4)
+
+  @parameterized.parameters(1, 2)
+  def test_wake_equality_before_make_constraint(self, nworld):
+    """Verify waking sleeping AUTO trees via equalities creates their constraints immediately."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" sleep_tolerance="100">
+          <flag sleep="enable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body name="mocap_anchor" mocap="true" pos="0 0 1"/>
+          <body name="b0" pos="0 0 1">
+            <joint name="j0" type="slide" range="-0.05 0.05" frictionloss="1.0"/>
+            <geom size="0.1" mass="1.0"/>
+          </body>
+          <body name="b1" pos="0.5 0 1">
+            <joint name="j1" type="slide" frictionloss="1.5"/>
+            <geom size="0.1" mass="1.0"/>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="mocap_anchor" body2="b0" active="false"/>
+          <joint joint1="j0" joint2="j1" polycoef="0.1 1 0 0 0" active="false"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    # Let both independent trees settle to sleep before activating any equality.
+    _step_captured(m, d, 1 + types.MJ_MINAWAKE)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), 0)
+
+    eq_active = np.zeros((nworld, 2), dtype=bool)
+    mocap_pos = d.mocap_pos.numpy().copy()
+
+    # World 0 wakes sleeping b0 through a mocap weld.
+    eq_active[0, 0] = True
+    mocap_pos[0, 0] = [0.0, 0.0, 1.2]
+    if nworld == 2:
+      # World 1 wakes both sleeping b0 and b1 (in distinct sleep cycles) through a joint equality.
+      eq_active[1, 1] = True
+
+    d.eq_active.assign(eq_active)
+    d.mocap_pos.assign(mocap_pos)
+
+    d.ne.fill_(-1)
+    d.nf.fill_(-1)
+    d.nl.fill_(-1)
+    d.nefc.fill_(-1)
+    d.qacc.fill_(wp.inf)
+    mjwarp.forward(m, d)
+
+    ne = d.ne.numpy()
+    nf = d.nf.numpy()
+    nl = d.nl.numpy()
+    nefc = d.nefc.numpy()
+    tree_awake = d.tree_awake.numpy()
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      for _ in range(1 + types.MJ_MINAWAKE):
+        mujoco.mj_step(mjm, mjd_ref)
+      mjd_ref.eq_active[:] = eq_active[w]
+      mjd_ref.mocap_pos[:] = mocap_pos[w]
+      mujoco.mj_forward(mjm, mjd_ref)
+
+      self.assertGreater(mjd_ref.ne, 0)
+      self.assertGreater(mjd_ref.nf, 0)
+      self.assertEqual(ne[w], mjd_ref.ne)
+      self.assertEqual(nf[w], mjd_ref.nf)
+      self.assertEqual(nl[w], mjd_ref.nl)
+      self.assertEqual(nefc[w], mjd_ref.nefc)
+      np.testing.assert_array_equal(tree_awake[w], mjd_ref.tree_awake)
+      np.testing.assert_allclose(qacc[w], mjd_ref.qacc, atol=1e-4, rtol=1e-4)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_batched_tree_sleep_policy(self, nworld):
+    """Verify batched tree_sleep_policy applies AUTO vs AUTO_NEVER per world."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" sleep_tolerance="100">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body pos="-1 0 1">
+            <joint type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+          <body pos="1 0 1">
+            <joint type="slide"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"tree_sleep_policy": nworld},
+    )
+    policy = np.array(
+      [
+        [int(types.SleepPolicy.AUTO), int(types.SleepPolicy.AUTO_NEVER)],
+        [int(types.SleepPolicy.AUTO_NEVER), int(types.SleepPolicy.AUTO)],
+      ][:nworld],
+      dtype=np.int32,
+    )
+    m.tree_sleep_policy.assign(policy)
+    self.assertEqual(m.tree_sleep_policy.shape, (nworld, 2))
+
+    _step_captured(m, d, 1 + types.MJ_MINAWAKE)
+    tree_awake = d.tree_awake.numpy()
+    np.testing.assert_array_equal(tree_awake[0], [0, 1])
+    if nworld == 2:
+      np.testing.assert_array_equal(tree_awake[1], [1, 0])
+
+  @parameterized.parameters(1, 2)
+  def test_sleeping_constraint_culling(self, nworld):
+    """Verify sleeping AUTO trees emit zero equality, friction, and limit constraint rows."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" sleep_tolerance="100">
+          <flag sleep="enable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint name="j0" type="slide" limited="true" range="-0.05 0.05" frictionloss="1.0"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+          <body pos="1 0 1">
+            <joint name="j1" type="slide" limited="true" range="-0.05 0.05" frictionloss="1.0"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0" limited="true" range="-0.02 0.02" frictionloss="0.5">
+            <joint joint="j0" coef="1"/>
+          </fixed>
+          <fixed name="t1" limited="true" range="-0.02 0.02" frictionloss="0.5">
+            <joint joint="j1" coef="1"/>
+          </fixed>
+        </tendon>
+        <equality>
+          <joint joint1="j0" polycoef="0.1 0 0 0 0"/>
+          <joint joint1="j1" polycoef="0.1 0 0 0 0"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"tree_sleep_policy": nworld},
+    )
+    # Keep tree 1 awake in world 0 and both trees asleep in world 1.
+    policy = np.array(
+      [
+        [int(types.SleepPolicy.AUTO), int(types.SleepPolicy.AUTO_NEVER)],
+        [int(types.SleepPolicy.AUTO), int(types.SleepPolicy.AUTO)],
+      ][:nworld],
+      dtype=np.int32,
+    )
+    m.tree_sleep_policy.assign(policy)
+    _step_captured(m, d, 1 + types.MJ_MINAWAKE)
+
+    # Displace joints past limits so awake trees emit equality, friction, and limit rows.
+    qpos = d.qpos.numpy().copy()
+    qpos[:, :] = 0.08
+    d.qpos.assign(qpos)
+    d.ne.fill_(-1)
+    d.nf.fill_(-1)
+    d.nl.fill_(-1)
+    d.nefc.fill_(-1)
+    mjwarp.forward(m, d)
+
+    ne = d.ne.numpy()
+    nf = d.nf.numpy()
+    nl = d.nl.numpy()
+    nefc = d.nefc.numpy()
+    # World 0: only awake tree 1 emits rows (1 eq + 2 friction + 2 limit = 5).
+    self.assertEqual(ne[0], 1)
+    self.assertEqual(nf[0], 2)
+    self.assertEqual(nl[0], 2)
+    self.assertEqual(nefc[0], 5)
+    if nworld == 2:
+      # World 1: both trees are asleep -> zero constraint rows.
+      self.assertEqual(ne[1], 0)
+      self.assertEqual(nf[1], 0)
+      self.assertEqual(nl[1], 0)
+      self.assertEqual(nefc[1], 0)
+
+  @parameterized.product(
+    nworld=(1, 2),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+  )
+  def test_discrete_sleep_solver(self, nworld, jacobian):
+    """Verify DISCRETE + SLEEP solves without NaN when some trees are asleep."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" sleep_tolerance="100">
+          <flag sleep="enable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.08">
+            <joint name="j0" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+          <body pos="1 0 0.5">
+            <joint name="j1" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.jacobian": jacobian},
+    )
+    # Put tree 1 asleep after initializing kinematics while keeping tree 0 awake in floor contact.
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.tree_asleep[1] = 1
+    d = mjwarp.put_data(mjm, mjd, nworld=nworld)
+    if nworld == 2:
+      qpos = d.qpos.numpy().copy()
+      qpos[1, 0] = -0.02
+      d.qpos.assign(qpos)
+
+    d.qacc.fill_(wp.inf)
+    mjwarp.forward(m, d)
+    qacc = d.qacc.numpy()
+    self.assertTrue(np.all(np.isfinite(qacc)))
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = d.qpos.numpy()[w]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qacc[w, 0], mjd_ref.qacc[0], atol=1e-3, rtol=1e-3)
+      self.assertEqual(qacc[w, 1], 0.0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_static_base_smooth_sleep_skip(self, nworld):
+    """Static-base sleeping chains are skipped by branch and subtree smooth kernels."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body name="base0" pos="0 0 0">
+            <geom size="0.05"/>
+            <body name="link0" pos="0 0 0.2">
+              <joint name="j0" type="hinge" axis="0 1 0"/>
+              <geom pos="0.1 0 0" size="0.05" mass="1"/>
+            </body>
+          </body>
+          <body name="base1" pos="1 0 0">
+            <geom size="0.05"/>
+            <body name="link1" pos="0 0 0.2">
+              <joint name="j1" type="hinge" axis="0 1 0"/>
+              <geom pos="0.1 0 0" size="0.05" mass="1"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    # Static bases map to their unique child tree in body_subtree_treeid.
+    base0 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "base0")
+    base1 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "base1")
+    link1 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "link1")
+    subtree_treeid = m.body_subtree_treeid.numpy()
+    self.assertEqual(subtree_treeid[base0], 0)
+    self.assertEqual(subtree_treeid[base1], 1)
+
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.tree_asleep[1] = 1
+    d = mjwarp.put_data(mjm, mjd, nworld=nworld)
+
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    qpos[0, 0] = 0.3
+    qvel[0, 0] = 1.5
+    if nworld == 2:
+      qpos[1, 0] = -0.6
+      qvel[1, 0] = -2.0
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    # Sentinel values on sleeping static base and dynamic link should remain untouched.
+    crb_init = d.crb.numpy().copy()
+    cvel_init = d.cvel.numpy().copy()
+    crb_sentinel = crb_init.copy()
+    crb_sentinel[:, base1, 0] = 123.0
+    crb_sentinel[:, link1, 0] = 456.0
+    cvel_sentinel = cvel_init.copy()
+    cvel_sentinel[:, link1, 0] = 789.0
+    d.crb.assign(crb_sentinel)
+    d.cvel.assign(cvel_sentinel)
+
+    mjwarp.kinematics(m, d)
+    mjwarp.com_pos(m, d)
+    mjwarp.crb(m, d)
+    mjwarp.com_vel(m, d)
+    mjwarp.rne(m, d)
+
+    np.testing.assert_array_equal(d.crb.numpy()[:, base1, 0], 123.0)
+    np.testing.assert_array_equal(d.crb.numpy()[:, link1, 0], 456.0)
+    np.testing.assert_array_equal(d.cvel.numpy()[:, link1, 0], 789.0)
+
+    # Awake branch matches MuJoCo CPU.
+    qfrc_bias = d.qfrc_bias.numpy()
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[0] = qpos[w, 0]
+      mjd_ref.qvel[0] = qvel[w, 0]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qfrc_bias[w, 0], mjd_ref.qfrc_bias[0], rtol=1e-4, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_bias[0, 0], qfrc_bias[1, 0]))
 
 
 if __name__ == "__main__":

@@ -17,14 +17,19 @@ from typing import Tuple
 
 import warp as wp
 
+from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
 from mujoco_warp._src import types
+from mujoco_warp._src import util_misc
+from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
@@ -32,6 +37,89 @@ from mujoco_warp._src.warp_util import efc_threads_per_world
 from mujoco_warp._src.warp_util import event_scope
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+
+
+@wp.func
+def _tendon_awake(
+  # Model:
+  dof_treeid: wp.array[int],
+  ten_J_colind: wp.array[int],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  rowadr: int,
+  rownnz: int,
+) -> bool:
+  for i in range(rownnz):
+    t = dof_treeid[ten_J_colind[rowadr + i]]
+    if t >= 0 and tree_awake_in[worldid, t] == 1:
+      return True
+  return False
+
+
+@wp.func
+def _body_pair_awake(
+  # Model:
+  body_treeid: wp.array[int],
+  # Data in:
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  body1: int,
+  body2: int,
+) -> bool:
+  awake1 = body_treeid[body1] >= 0 and body_awake_in[worldid, body1] == SleepState.AWAKE
+  awake2 = body_treeid[body2] >= 0 and body_awake_in[worldid, body2] == SleepState.AWAKE
+  return awake1 or awake2
+
+
+@wp.func
+def _flex_nodes_awake(
+  # Model:
+  body_treeid: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_nodenum: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  # Data in:
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  flexid: int,
+) -> bool:
+  nadr = flex_nodeadr[flexid]
+  for j in range(flex_nodenum[flexid]):
+    b = flex_nodebodyid[nadr + j]
+    if body_treeid[b] >= 0 and body_awake_in[worldid, b] == SleepState.AWAKE:
+      return True
+  return False
+
+
+@wp.func
+def _flex_awake(
+  # Model:
+  body_treeid: wp.array[int],
+  flex_interp: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_nodenum: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_vertnum: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  # Data in:
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  flexid: int,
+) -> bool:
+  if flex_interp[flexid] != 0:
+    return _flex_nodes_awake(body_treeid, flex_nodeadr, flex_nodenum, flex_nodebodyid, body_awake_in, worldid, flexid)
+  vadr = flex_vertadr[flexid]
+  for j in range(flex_vertnum[flexid]):
+    b = flex_vertbodyid[vadr + j]
+    if body_treeid[b] >= 0 and body_awake_in[worldid, b] == SleepState.AWAKE:
+      return True
+  return False
 
 
 @wp.kernel
@@ -285,8 +373,43 @@ def _efc_row(
   id_out[worldid, efcid] = id
 
 
+@wp.func
+def _reject_contact_efc(
+  # Model:
+  is_sparse: bool,
+  # Data in:
+  njmax_in: int,
+  njmax_nnz_in: int,
+  # In:
+  worldid: int,
+  conid: int,
+  base_efcid: int,
+  ndim: int,
+  # Data out:
+  contact_efc_address_out: wp.array2d[int],
+  efc_type_out: wp.array2d[int],
+  efc_id_out: wp.array2d[int],
+  efc_J_rownnz_out: wp.array2d[int],
+  efc_J_rowadr_out: wp.array2d[int],
+  efc_D_out: wp.array2d[float],
+  efc_aref_out: wp.array2d[float],
+):
+  """Reject a contact and clear any efc rows reserved below njmax."""
+  for dim in range(ndim):
+    contact_efc_address_out[conid, dim] = -1
+  for efcid in range(base_efcid, wp.min(base_efcid + ndim, njmax_in)):
+    if is_sparse:
+      efc_J_rownnz_out[worldid, efcid] = 0
+      # place empty rows at the end of CSR storage so row ranges stay non-overlapping
+      efc_J_rowadr_out[worldid, efcid] = njmax_nnz_in
+    efc_D_out[worldid, efcid] = 0.0
+    efc_aref_out[worldid, efcid] = 0.0
+    efc_type_out[worldid, efcid] = -1
+    efc_id_out[worldid, efcid] = -1
+
+
 @cache_kernel
-def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -299,6 +422,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     body_weldid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_treeid: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
     jnt_type: wp.array[int],
     jnt_dofadr: wp.array[int],
@@ -322,6 +446,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     site_xpos_in: wp.array2d[wp.vec3],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
+    body_awake_in: wp.array2d[int],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
     subtree_linvel_in: wp.array2d[wp.vec3],
@@ -355,21 +480,24 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     if not eq_active_in[worldid, eqid]:
       return
 
+    obj1id = eq_obj1id[eqid]
+    obj2id = eq_obj2id[eqid]
+    is_site = nsite > 0 and eq_objtype[eqid] == types.ObjType.SITE
+    body1 = site_bodyid[obj1id] if is_site else obj1id
+    body2 = site_bodyid[obj2id] if is_site else obj2id
+
+    if wp.static(enable_sleep):
+      if not _body_pair_awake(body_treeid, body_awake_in, worldid, body1, body2):
+        return
+
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3f(data[0], data[1], data[2])
     anchor2 = wp.vec3f(data[3], data[4], data[5])
 
-    obj1id = eq_obj1id[eqid]
-    obj2id = eq_obj2id[eqid]
-
-    if nsite > 0 and eq_objtype[eqid] == types.ObjType.SITE:
-      body1 = site_bodyid[obj1id]
-      body2 = site_bodyid[obj2id]
+    if is_site:
       pos1 = site_xpos_in[worldid, obj1id]
       pos2 = site_xpos_in[worldid, obj2id]
     else:
-      body1 = obj1id
-      body2 = obj2id
       pos1 = xpos_in[worldid, body1] + math.quat_to_mat(xquat_in[worldid, body1]) @ anchor1
       pos2 = xpos_in[worldid, body2] + math.quat_to_mat(xquat_in[worldid, body2]) @ anchor2
 
@@ -623,7 +751,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -633,6 +761,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
     qpos0: wp.array2d[float],
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     dof_invweight0: wp.array2d[float],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
@@ -644,6 +773,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -675,6 +805,12 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     jntid_1 = eq_obj1id[eqid]
     jntid_2 = eq_obj2id[eqid]
+
+    if wp.static(enable_sleep):
+      s1 = body_awake_in[worldid, jnt_bodyid[jntid_1]]
+      s2 = body_awake_in[worldid, jnt_bodyid[jntid_2]] if jntid_2 >= 0 else SleepState.STATIC
+      if s1 != SleepState.AWAKE and s2 != SleepState.AWAKE:
+        return
 
     rownnz = int(0)
     rowadr = int(0)
@@ -717,9 +853,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
       dofadr2 = jnt_dofadr[jntid_2]
       dif = qpos_in[worldid, qposadr2] - qpos0[qpos0_id, qposadr2]
 
-      # Horner's method for polynomials
-      rhs = data[0] + dif * (data[1] + dif * (data[2] + dif * (data[3] + dif * data[4])))
-      deriv_2 = data[1] + dif * (2.0 * data[2] + dif * (3.0 * data[3] + dif * 4.0 * data[4]))
+      rhs, deriv_2 = util_misc.equality_polynomial(data, dif)
 
       pos = qpos_in[worldid, qposadr1] - qpos0[qpos0_id, qposadr1] - rhs
       Jqvel = qvel_in[worldid, dofadr1] - qvel_in[worldid, dofadr2] * deriv_2
@@ -769,13 +903,14 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_treeid: wp.array[int],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
     eq_solref: wp.array2d[wp.vec2],
@@ -792,6 +927,7 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     eq_active_in: wp.array2d[bool],
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -837,6 +973,13 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     rowadr2 = int(0)
     if rownnz2 > 0:
       rowadr2 = ten_J_rowadr[obj2id]
+
+    if wp.static(enable_sleep):
+      awake = _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, rowadr1, rownnz1)
+      if not awake and rownnz2 > 0:
+        awake = _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, rowadr2, rownnz2)
+      if not awake:
+        return
 
     # tendon2's columns are reserved even if deriv is 0, so the row is allocated before the
     # equality parameters are loaded; efc_J_rownnz is set from the nonzeros actually written
@@ -889,13 +1032,8 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
       pos2 = ten_length_in[worldid, obj2id] - tendon_length0[tendon_length0_id, obj2id]
 
-      dif = pos2
-      dif2 = dif * dif
-      dif3 = dif2 * dif
-      dif4 = dif3 * dif
-
-      pos = pos1 - (data[0] + data[1] * dif + data[2] * dif2 + data[3] * dif3 + data[4] * dif4)
-      deriv = data[1] + 2.0 * data[2] * dif + 3.0 * data[3] * dif2 + 4.0 * data[4] * dif3
+      rhs, deriv = util_misc.equality_polynomial(data, pos2)
+      pos = pos1 - rhs
     else:
       invweight = tendon_invweight0[tendon_invweight0_id, obj1id]
       pos = pos1 - data[0]
@@ -966,12 +1104,20 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_flex_alloc(is_sparse: bool, newton: bool):
+def _equality_flex_alloc(is_sparse: bool, newton: bool, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
+    body_treeid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_nodenum: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_vertnum: wp.array[int],
     flex_edgeadr: wp.array[int],
     flex_edgenum: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_vertbodyid: wp.array[int],
     flexedge_J_rownnz: wp.array[int],
     eq_obj1id: wp.array[int],
     eq_flex_adr: wp.array[int],
@@ -980,6 +1126,7 @@ def _equality_flex_alloc(is_sparse: bool, newton: bool):
     flexedge_efcadr: wp.array[int],
     # Data in:
     eq_active_in: wp.array2d[bool],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -1003,6 +1150,21 @@ def _equality_flex_alloc(is_sparse: bool, newton: bool):
       return
 
     flexid = eq_obj1id[eqid]
+    if wp.static(enable_sleep):
+      if not _flex_awake(
+        body_treeid,
+        flex_interp,
+        flex_nodeadr,
+        flex_nodenum,
+        flex_vertadr,
+        flex_vertnum,
+        flex_nodebodyid,
+        flex_vertbodyid,
+        body_awake_in,
+        worldid,
+        flexid,
+      ):
+        return
     nrow = flex_efcnum[flexid]
     if nrow == 0:
       return
@@ -1175,7 +1337,7 @@ def _equality_flex(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -1188,6 +1350,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     body_weldid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_treeid: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
     jnt_type: wp.array[int],
     jnt_dofadr: wp.array[int],
@@ -1212,6 +1375,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     site_xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
+    body_awake_in: wp.array2d[int],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
     subtree_linvel_in: wp.array2d[wp.vec3],
@@ -1248,6 +1412,12 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     obj1id = eq_obj1id[eqid]
     obj2id = eq_obj2id[eqid]
+    body1 = site_bodyid[obj1id] if is_site else obj1id
+    body2 = site_bodyid[obj2id] if is_site else obj2id
+
+    if wp.static(enable_sleep):
+      if not _body_pair_awake(body_treeid, body_awake_in, worldid, body1, body2):
+        return
 
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3(data[0], data[1], data[2])
@@ -1256,8 +1426,6 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     torquescale = data[10]
 
     if is_site:
-      body1 = site_bodyid[obj1id]
-      body2 = site_bodyid[obj2id]
       pos1 = site_xpos_in[worldid, obj1id]
       pos2 = site_xpos_in[worldid, obj2id]
 
@@ -1266,8 +1434,6 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
       quat1 = math.quat_inv(qfull1)
 
     else:
-      body1 = obj1id
-      body2 = obj2id
       xquat1 = xquat_in[worldid, body1]
       xquat2 = xquat_in[worldid, body2]
       pos1 = xpos_in[worldid, body1] + math.quat_to_mat(xquat1) @ anchor2
@@ -1626,7 +1792,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -1637,6 +1803,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     body_rootid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_treeid: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
     dof_bodyid: wp.array[int],
     flex_interp: wp.array[int],
@@ -1663,6 +1830,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     eq_active_in: wp.array2d[bool],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     flexnode_xpos_in: wp.array2d[wp.vec3],
@@ -1699,6 +1867,11 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     if order == 0:
       return
 
+    nstart = flex_nodeadr[f]
+    if wp.static(enable_sleep):
+      if not _flex_nodes_awake(body_treeid, flex_nodeadr, flex_nodenum, flex_nodebodyid, body_awake_in, worldid, f):
+        return
+
     # nodes per cell
     npc = wp.where(order < 0, 4, 8)
 
@@ -1712,7 +1885,6 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     cx = cellnum[0]
     cy = cellnum[1]
     cz = cellnum[2]
-    nstart = flex_nodeadr[f]
     ny_g = cy + 1
     nz_g = cz + 1
 
@@ -1959,7 +2131,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
 
 
 @cache_kernel
-def _friction_dof(is_sparse: bool, is_discrete: bool = False):
+def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool = False):
   # sparse Newton adds these rows to the Hessian diagonal directly, so they get no JTDAJ block
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -1967,12 +2139,14 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_bodyid: wp.array[int],
     dof_solref: wp.array2d[wp.vec2],
     dof_solimp: wp.array2d[vec5],
     dof_frictionloss: wp.array2d[float],
     dof_invweight0: wp.array2d[float],
     # Data in:
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -2001,6 +2175,11 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
     if dof_frictionloss[dof_frictionloss_id, dofid] <= 0.0:
       dof_frictionadr_out[worldid, dofid] = -1
       return
+
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, dof_bodyid[dofid]] == SleepState.ASLEEP:
+        dof_frictionadr_out[worldid, dofid] = -1
+        return
 
     rowadr = int(0)
     if wp.static(is_sparse):
@@ -2064,13 +2243,14 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_treeid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
@@ -2081,6 +2261,7 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qvel_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -2117,6 +2298,10 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     if rownnz_tenJ == 0:
       return
 
+    rowadr_tenJ = ten_J_rowadr[tenid]
+    if wp.static(enable_sleep):
+      if not _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, rowadr_tenJ, rownnz_tenJ):
+        return
     rowadr_efc = int(0)
     if wp.static(is_sparse):
       rowadr_efc = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, 1, rownnz_tenJ, efc_nnz_out)
@@ -2136,7 +2321,6 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     Jqvel = float(0.0)
 
-    rowadr_tenJ = ten_J_rowadr[tenid]
     if wp.static(is_sparse):
       efc_J_rownnz_out[worldid, efcid] = rownnz_tenJ
       efc_J_rowadr_out[worldid, efcid] = rowadr_efc
@@ -2197,7 +2381,7 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2206,6 +2390,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
     opt_disableflags: int,
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     jnt_solref: wp.array2d[wp.vec2],
     jnt_solimp: wp.array2d[vec5],
     jnt_range: wp.array2d[wp.vec2],
@@ -2215,6 +2400,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -2240,6 +2426,9 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
   ):
     worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_slide_hinge_adr[jntlimitedid]
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, jnt_bodyid[jntid]] == SleepState.ASLEEP:
+        return
     jnt_range_id = worldid % jnt_range.shape[0]
     jntrange = jnt_range[jnt_range_id, jntid]
 
@@ -2331,7 +2520,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
 
 
 @cache_kernel
-def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2340,6 +2529,7 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
     opt_disableflags: int,
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     jnt_solref: wp.array2d[wp.vec2],
     jnt_solimp: wp.array2d[vec5],
     jnt_range: wp.array2d[wp.vec2],
@@ -2349,6 +2539,7 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -2374,6 +2565,9 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
   ):
     worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_ball_adr[jntlimitedid]
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, jnt_bodyid[jntid]] == SleepState.ASLEEP:
+        return
     qposadr = jnt_qposadr[jntid]
 
     qpos = qpos_in[worldid]
@@ -2472,13 +2666,14 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_treeid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
@@ -2492,6 +2687,7 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     qvel_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -2536,6 +2732,10 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     rownnz_tenJ = ten_J_rownnz[tenid]
     if rownnz_tenJ == 0:
       return
+
+    if wp.static(enable_sleep):
+      if not _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, ten_J_rowadr[tenid], rownnz_tenJ):
+        return
 
     blkadr_efc = int(0)
     if wp.static(is_sparse):
@@ -2628,7 +2828,7 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool):
+def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   IS_SPARSE = is_sparse
 
@@ -2655,12 +2855,15 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     # Data out:
     nefc_out: wp.array[int],
     contact_efc_address_out: wp.array2d[int],
+    efc_type_out: wp.array2d[int],
     efc_id_out: wp.array2d[int],
     efc_jtdaj_adr_out: wp.array2d[int],
     efc_jtdaj_nrow_out: wp.array2d[int],
     efc_jtdaj_nblock_out: wp.array[int],
     efc_J_rownnz_out: wp.array2d[int],
     efc_J_rowadr_out: wp.array2d[int],
+    efc_D_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
     efc_Jqvel_out: wp.array2d[float],
     # Out:
     efc_nnz_out: wp.array[int],
@@ -2671,7 +2874,8 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
       return
 
     # Reused contact slots may contain addresses from a different contact dimension.
-    if not (type_in[conid] & ContactType.CONSTRAINT):
+    ctype = type_in[conid]
+    if not (ctype & ContactType.CONSTRAINT):
       _clear_contact_efc_address(conid, 0, contact_efc_address_out)
       return
 
@@ -2679,10 +2883,11 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
 
     includemargin = includemargin_in[conid]
     pos = dist_in[conid] - includemargin
+    active = pos < 0.0
+    if wp.static(flg_speculative):
+      active = active or bool(ctype & ContactType.SPECULATIVE)
     if wp.static(flg_adhesion):
-      active = (pos < 0.0) or (adhesion_in[conid] != 0.0)
-    else:
-      active = pos < 0.0
+      active = active or (adhesion_in[conid] != 0.0)
 
     if not active:
       _clear_contact_efc_address(conid, 0, contact_efc_address_out)
@@ -2728,32 +2933,42 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
           contact_efc_address_out[conid, dim] = -1
         return
 
-    # Allocate contiguous block of efcids for all dimids
+    # Allocate contiguous block of efcids; reject the contact as a whole if it straddles njmax
     base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
+    if base_efcid + ndim > njmax_in:
+      _reject_contact_efc(
+        IS_SPARSE,
+        njmax_in,
+        njmax_nnz_in,
+        worldid,
+        conid,
+        base_efcid,
+        ndim,
+        contact_efc_address_out,
+        efc_type_out,
+        efc_id_out,
+        efc_J_rownnz_out,
+        efc_J_rowadr_out,
+        efc_D_out,
+        efc_aref_out,
+      )
+      return
+
     for dim in range(ndim):
       efcid = base_efcid + dim
-      if efcid >= njmax_in:
-        contact_efc_address_out[conid, dim] = -1
-      else:
-        contact_efc_address_out[conid, dim] = efcid
-        # This is redundant with the _efc_row call later but needed for the jac calculation
-        efc_id_out[worldid, efcid] = conid
-        if wp.static(IS_SPARSE):
-          # the sparse Jacobian kernel accumulates into this
-          efc_Jqvel_out[worldid, efcid] = 0.0
+      contact_efc_address_out[conid, dim] = efcid
+      # This is redundant with the _efc_row call later but needed for the jac calculation
+      efc_id_out[worldid, efcid] = conid
+      if wp.static(IS_SPARSE):
+        # the sparse Jacobian kernel accumulates into this
+        efc_Jqvel_out[worldid, efcid] = 0.0
+        efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
+        efc_J_rownnz_out[worldid, efcid] = rownnz
 
     if wp.static(is_sparse and newton):
-      if base_efcid < njmax_in:
-        jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-        efc_jtdaj_adr_out[worldid, jgid] = base_efcid
-        efc_jtdaj_nrow_out[worldid, jgid] = wp.min(ndim, njmax_in - base_efcid)
-
-    if wp.static(IS_SPARSE):
-      for dim in range(ndim):
-        efcid = base_efcid + dim
-        if efcid < njmax_in:
-          efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
-          efc_J_rownnz_out[worldid, efcid] = rownnz
+      jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+      efc_jtdaj_adr_out[worldid, jgid] = base_efcid
+      efc_jtdaj_nrow_out[worldid, jgid] = ndim
 
   return kernel
 
@@ -2763,7 +2978,9 @@ def _flex_interp_rownnz(
   # Model:
   body_weldid: wp.array[int],
   body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
   jnt_bodyid: wp.array[int],
+  dof_parentid: wp.array[int],
   geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_interp: wp.array[int],
@@ -2871,15 +3088,33 @@ def _flex_interp_rownnz(
             b = body_weldid[body_ids[vi]]
             local_nb, local_bodies, local_weights = support.add_interp_weight(local_nb, local_bodies, local_weights, b, 1.0)
 
-  # sum dofnums for unique bodies
-  rownnz = int(0)
+  # count unique DOFs across the kinematic tree union of contributing bodies
+  cur_dof = support.vec_interp_body(-1)
   for i in range(local_nb):
-    rownnz += body_dofnum[local_bodies[i]]
+    b = local_bodies[i]
+    if b > 0:
+      dofnum = body_dofnum[b]
+      if dofnum > 0:
+        cur_dof[i] = body_dofadr[b] + dofnum - 1
+
+  rownnz = int(0)
+  while True:
+    da = int(-1)
+    for i in range(local_nb):
+      cd = cur_dof[i]
+      if cd > da:
+        da = cd
+    if da < 0:
+      break
+    for i in range(local_nb):
+      if cur_dof[i] == da:
+        cur_dof[i] = dof_parentid[da]
+    rownnz += 1
   return rownnz
 
 
 @cache_kernel
-def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool):
+def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   IS_SPARSE = is_sparse
   HAS_FLEX = True
@@ -2934,12 +3169,15 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
     # Data out:
     nefc_out: wp.array[int],
     contact_efc_address_out: wp.array2d[int],
+    efc_type_out: wp.array2d[int],
     efc_id_out: wp.array2d[int],
     efc_jtdaj_adr_out: wp.array2d[int],
     efc_jtdaj_nrow_out: wp.array2d[int],
     efc_jtdaj_nblock_out: wp.array[int],
     efc_J_rownnz_out: wp.array2d[int],
     efc_J_rowadr_out: wp.array2d[int],
+    efc_D_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
     # Out:
     efc_nnz_out: wp.array[int],
   ):
@@ -2949,7 +3187,8 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
       return
 
     # Reused contact slots may contain addresses from a different contact dimension.
-    if not (type_in[conid] & ContactType.CONSTRAINT):
+    ctype = type_in[conid]
+    if not (ctype & ContactType.CONSTRAINT):
       _clear_contact_efc_address(conid, 0, contact_efc_address_out)
       return
 
@@ -2959,6 +3198,8 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
     includemargin = includemargin_in[conid]
     pos = dist_in[conid] - includemargin
     active = pos < 0.0
+    if wp.static(flg_speculative):
+      active = active or bool(ctype & ContactType.SPECULATIVE)
     if wp.static(flg_adhesion):
       active = active or (adhesion_in[conid] != 0.0)
 
@@ -3000,7 +3241,9 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
         rownnz = _flex_interp_rownnz(
           body_weldid,
           body_dofnum,
+          body_dofadr,
           jnt_bodyid,
+          dof_parentid,
           geom_bodyid,
           flex_dim,
           flex_interp,
@@ -3155,29 +3398,40 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
           contact_efc_address_out[conid, dim] = -1
         return
 
-    # Allocate contiguous block of efcids for all dimids
+    # Allocate contiguous block of efcids; reject the contact as a whole if it straddles njmax
     base_efcid = wp.atomic_add(nefc_out, worldid, ndim)  # kernel_analyzer: ignore[atomic]
+    if base_efcid + ndim > njmax_in:
+      _reject_contact_efc(
+        IS_SPARSE,
+        njmax_in,
+        njmax_nnz_in,
+        worldid,
+        conid,
+        base_efcid,
+        ndim,
+        contact_efc_address_out,
+        efc_type_out,
+        efc_id_out,
+        efc_J_rownnz_out,
+        efc_J_rowadr_out,
+        efc_D_out,
+        efc_aref_out,
+      )
+      return
+
     for dim in range(ndim):
       efcid = base_efcid + dim
-      if efcid >= njmax_in:
-        contact_efc_address_out[conid, dim] = -1
-      else:
-        contact_efc_address_out[conid, dim] = efcid
-        # This is redundant with the _efc_row call later but needed for the jac calculation
-        efc_id_out[worldid, efcid] = conid
+      contact_efc_address_out[conid, dim] = efcid
+      # This is redundant with the _efc_row call later but needed for the jac calculation
+      efc_id_out[worldid, efcid] = conid
+      if wp.static(IS_SPARSE):
+        efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
+        efc_J_rownnz_out[worldid, efcid] = rownnz
 
     if wp.static(is_sparse and newton):
-      if base_efcid < njmax_in:
-        jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-        efc_jtdaj_adr_out[worldid, jgid] = base_efcid
-        efc_jtdaj_nrow_out[worldid, jgid] = wp.min(ndim, njmax_in - base_efcid)
-
-    if wp.static(IS_SPARSE):
-      for dim in range(ndim):
-        efcid = base_efcid + dim
-        if efcid < njmax_in:
-          efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
-          efc_J_rownnz_out[worldid, efcid] = rownnz
+      jgid = wp.atomic_add(efc_jtdaj_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+      efc_jtdaj_adr_out[worldid, jgid] = base_efcid
+      efc_jtdaj_nrow_out[worldid, jgid] = ndim
 
   return kernel
 
@@ -3447,6 +3701,7 @@ def _flex_interp_jac(
   body_dofadr: wp.array[int],
   jnt_bodyid: wp.array[int],
   dof_bodyid: wp.array[int],
+  dof_parentid: wp.array[int],
   geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_interp: wp.array[int],
@@ -3583,54 +3838,81 @@ def _flex_interp_jac(
               local_nb, local_bodies, local_weights, b, weights[vi] * sign
             )
 
-  # Evaluate Jacobians for unique bodies and write to sparse J
+  # Evaluate Jacobians across the kinematic tree union of unique bodies and write to sparse J
+  cur_dof = support.vec_interp_body(-1)
+  for i in range(local_nb):
+    b = local_bodies[i]
+    if b > 0:
+      dofnum = body_dofnum[b]
+      if dofnum > 0:
+        cur_dof[i] = body_dofadr[b] + dofnum - 1
+
   nnz = int(0)
   Jqvel = float(0.0)
 
-  for i in range(local_nb):
-    b = local_bodies[i]
-    w_sign = local_weights[i]
+  while nnz < rownnz:
+    da = int(-1)
+    for i in range(local_nb):
+      cd = cur_dof[i]
+      if cd > da:
+        da = cd
+    if da < 0:
+      break
 
-    dof_start = body_dofadr[b]
-    ndof = body_dofnum[b]
-    for di in range(ndof):
-      dofid = dof_start + di
-      jacp, jacr = support.jac_dof(
-        body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b, dofid, worldid
-      )
+    jacp_dif = wp.vec3(0.0)
+    jacr_dif = wp.vec3(0.0)
+    for i in range(local_nb):
+      if cur_dof[i] == da:
+        w_sign = local_weights[i]
+        if w_sign != 0.0:
+          b = local_bodies[i]
+          jp, jr = support.jac_dof(
+            body_parentid,
+            body_rootid,
+            dof_bodyid,
+            body_isdofancestor,
+            subtree_com_in,
+            cdof_in,
+            con_pos,
+            b,
+            da,
+            worldid,
+          )
+          jacp_dif += jp * w_sign
+          jacr_dif += jr * w_sign
+        cur_dof[i] = dof_parentid[da]
 
-      if is_elliptic:
-        J = float(0.0)
-        if dimid < 3:
-          frame_row = frame_in[conid, dimid]
-          for xyz in range(3):
-            J += frame_row[xyz] * jacp[xyz] * w_sign
-        else:
-          frame_row = frame_in[conid, dimid - 3]
-          for xyz in range(3):
-            J += frame_row[xyz] * jacr[xyz] * w_sign
-      else:
-        J = float(0.0)
-        Ji = float(0.0)
+    if is_elliptic:
+      J = float(0.0)
+      if dimid < 3:
+        frame_row = frame_in[conid, dimid]
         for xyz in range(3):
-          J += frame_0[xyz] * jacp[xyz] * w_sign
-          if condim > 1:
-            if dimid2 < 3:
-              Ji += frame_in[conid, dimid2][xyz] * jacp[xyz] * w_sign
-            else:
-              Ji += frame_in[conid, dimid2 - 3][xyz] * jacr[xyz] * w_sign
+          J += frame_row[xyz] * jacp_dif[xyz]
+      else:
+        frame_row = frame_in[conid, dimid - 3]
+        for xyz in range(3):
+          J += frame_row[xyz] * jacr_dif[xyz]
+    else:
+      J = float(0.0)
+      Ji = float(0.0)
+      for xyz in range(3):
+        J += frame_0[xyz] * jacp_dif[xyz]
         if condim > 1:
-          if dimid % 2 == 0:
-            J += Ji * frii
+          if dimid2 < 3:
+            Ji += frame_in[conid, dimid2][xyz] * jacp_dif[xyz]
           else:
-            J -= Ji * frii
+            Ji += frame_in[conid, dimid2 - 3][xyz] * jacr_dif[xyz]
+      if condim > 1:
+        if dimid % 2 == 0:
+          J += Ji * frii
+        else:
+          J -= Ji * frii
 
-      if nnz < rownnz:
-        sparseid = rowadr + nnz
-        efc_J_colind_out[worldid, 0, sparseid] = dofid
-        efc_J_out[worldid, 0, sparseid] = J
-        Jqvel += J * qvel_in[worldid, dofid]
-        nnz += 1
+    sparseid = rowadr + nnz
+    efc_J_colind_out[worldid, 0, sparseid] = da
+    efc_J_out[worldid, 0, sparseid] = J
+    Jqvel += J * qvel_in[worldid, da]
+    nnz += 1
 
   return Jqvel
 
@@ -3741,6 +4023,7 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
         body_dofadr,
         jnt_bodyid,
         dof_bodyid,
+        dof_parentid,
         geom_bodyid,
         flex_dim,
         flex_interp,
@@ -4158,7 +4441,7 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
 
 
 @cache_kernel
-def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int):
+def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int, compact: bool = False):
   # one tile spans the DOFs (dense Jacobians have at most 60); without DOFs it still writes Jqvel
   TILE_SIZE = max(nv_pad, 1)
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -4179,6 +4462,7 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
     cdof_in: wp.array2d[wp.spatial_vector],
     contact_efc_address_in: wp.array2d[int],
     efc_id_in: wp.array2d[int],
+    cdof_dof_in: wp.array2d[int],
     njmax_in: int,
     # In:
     condim_in: wp.array[int],
@@ -4192,8 +4476,13 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
   ):
     worldid = wp.tid()
 
-    cdof_tile = wp.tile_load(cdof_in[worldid], shape=TILE_SIZE, bounds_check=True)
-    qvel_tile = wp.tile_load(qvel_in[worldid], shape=TILE_SIZE, bounds_check=True)
+    if wp.static(compact):
+      cdof_dof_tile = wp.tile_load(cdof_dof_in[worldid], shape=(TILE_SIZE,), storage="shared", bounds_check=True)
+      cdof_tile = wp.tile_load_indexed(cdof_in[worldid], cdof_dof_tile, shape=(TILE_SIZE,))
+      qvel_tile = wp.tile_load_indexed(qvel_in[worldid], cdof_dof_tile, shape=(TILE_SIZE,))
+    else:
+      cdof_tile = wp.tile_load(cdof_in[worldid], shape=TILE_SIZE, bounds_check=True)
+      qvel_tile = wp.tile_load(qvel_in[worldid], shape=TILE_SIZE, bounds_check=True)
 
     efcid_start = ne_in[worldid] + nf_in[worldid] + nl_in[worldid]
     efcid_end = wp.min(nefc_in[worldid], njmax_in)
@@ -4203,6 +4492,9 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
 
     for efcid in range(efcid_start, efcid_end):
       conid = efc_id_in[worldid, efcid]
+      if conid < 0:
+        wp.tile_store(efc_J_out[worldid, efcid], wp.tile_zeros(shape=TILE_SIZE, dtype=float), bounds_check=True)
+        continue
 
       # Recompute per-contact data only when contact changes
       if conid != prev_conid:
@@ -4216,12 +4508,18 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
 
         con_pos = pos_in[conid]
         offset1 = con_pos - subtree_com_in[worldid, body_rootid[body1]]
-        affects1_tile = wp.tile_load(body_isdofancestor[body1], shape=TILE_SIZE, bounds_check=True)
+        if wp.static(compact):
+          affects1_tile = wp.tile_load_indexed(body_isdofancestor[body1], cdof_dof_tile, shape=(TILE_SIZE,))
+        else:
+          affects1_tile = wp.tile_load(body_isdofancestor[body1], shape=TILE_SIZE, bounds_check=True)
         jacp1_tile = wp.tile_map(support._compute_jacp, cdof_tile, offset1, affects1_tile)
         jacr1_tile = wp.tile_map(support._compute_jacr, cdof_tile, affects1_tile)
 
         offset2 = con_pos - subtree_com_in[worldid, body_rootid[body2]]
-        affects2_tile = wp.tile_load(body_isdofancestor[body2], shape=TILE_SIZE, bounds_check=True)
+        if wp.static(compact):
+          affects2_tile = wp.tile_load_indexed(body_isdofancestor[body2], cdof_dof_tile, shape=(TILE_SIZE,))
+        else:
+          affects2_tile = wp.tile_load(body_isdofancestor[body2], shape=TILE_SIZE, bounds_check=True)
         jacp2_tile = wp.tile_map(support._compute_jacp, cdof_tile, offset2, affects2_tile)
         jacr2_tile = wp.tile_map(support._compute_jacr, cdof_tile, affects2_tile)
 
@@ -4278,6 +4576,14 @@ def _efc_contact_jac_dense(nv_pad: int, cone_type: types.ConeType, nmaxcondim: i
       Jqvel_tile = wp.tile_map(wp.mul, J_tile, qvel_tile)
       Jqvel_sum = wp.tile_reduce(wp.add, Jqvel_tile)
       wp.tile_store(efc_Jqvel_out[worldid], Jqvel_sum, offset=efcid)
+
+    if wp.static(compact):
+      # Zero only the tile-padding tail rows [efcid_end, nefc_pad) required by dense tiled JTDAJ.
+      tile_jtdaj = wp.static(types.TILE_SIZE_JTDAJ_DENSE)
+      nefc_pad = ((efcid_end + tile_jtdaj - 1) // tile_jtdaj) * tile_jtdaj
+      zero_tile = wp.tile_zeros(shape=TILE_SIZE, dtype=float)
+      for efcid in range(efcid_end, nefc_pad):
+        wp.tile_store(efc_J_out[worldid, efcid], zero_tile, bounds_check=True)
 
   return kernel
 
@@ -4359,6 +4665,9 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
 
     for efcid in range(efcid_start, efcid_end):
       conid = efc_id_in[worldid, efcid]
+      if conid < 0:
+        wp.tile_store(efc_J_out[worldid, efcid], wp.tile_zeros(shape=TILE_SIZE, dtype=float), bounds_check=True)
+        continue
 
       # Recompute per-contact data only when contact changes
       if conid != prev_conid:
@@ -4786,6 +5095,8 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
 
     for efcid in range(efcid_start, efcid_end, efc_stride_in):
       conid = efc_id_out[worldid, efcid]
+      if conid < 0:
+        continue
       dimid = efcid - contact_efc_address_in[conid, 0]
       condim = condim_in[conid]
 
@@ -5355,11 +5666,28 @@ def _add_surface_vel(is_pyramidal: bool):
   return kernel
 
 
+def use_direct_compact_contact_j(m: types.Model, d: types.Data) -> bool:
+  """Whether contact Jacobians write directly into d.cJ, bypassing sparse d.efc.J."""
+  return (
+    bool(m.opt.enableflags & EnableBit.SLEEP)
+    and d.cJ.size > 0
+    and m.is_sparse
+    and m.nflex == 0
+    and d.naconmax > 0
+    and not bool(m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT))
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and m.opt.noslip_iterations == 0
+    and m.nacttrnbody == 0
+    and not bool(m.opt.deterministic & types.DeterminismType.CONSTRAINT)
+  )
+
+
 @event_scope
-def make_constraint(m: types.Model, d: types.Data):
+def make_constraint(m: types.Model, d: types.Data, update_active_dofs: bool = True):
   """Creates constraint jacobians and other supporting data."""
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   efc_nnz = wp.empty((d.nworld,), dtype=int)
 
   wp.launch(
@@ -5371,7 +5699,7 @@ def make_constraint(m: types.Model, d: types.Data):
   if not (m.opt.disableflags & types.DisableBit.CONSTRAINT):
     if not (m.opt.disableflags & types.DisableBit.EQUALITY):
       wp.launch(
-        _equality_connect(m.is_sparse, newton, is_discrete),
+        _equality_connect(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.eq_connect_adr.size),
         inputs=[
           m.nv,
@@ -5383,6 +5711,7 @@ def make_constraint(m: types.Model, d: types.Data):
           m.body_weldid,
           m.body_dofnum,
           m.body_dofadr,
+          m.body_treeid,
           m.body_invweight0,
           m.jnt_type,
           m.jnt_dofadr,
@@ -5405,6 +5734,7 @@ def make_constraint(m: types.Model, d: types.Data):
           d.site_xpos,
           d.subtree_com,
           d.cdof,
+          d.body_awake,
           d.cvel,
           d.cdof_dot,
           d.subtree_linvel,
@@ -5433,7 +5763,7 @@ def make_constraint(m: types.Model, d: types.Data):
         ],
       )
       wp.launch(
-        _equality_weld(m.is_sparse, newton, is_discrete),
+        _equality_weld(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.eq_wld_adr.size),
         inputs=[
           m.nv,
@@ -5445,6 +5775,7 @@ def make_constraint(m: types.Model, d: types.Data):
           m.body_weldid,
           m.body_dofnum,
           m.body_dofadr,
+          m.body_treeid,
           m.body_invweight0,
           m.jnt_type,
           m.jnt_dofadr,
@@ -5468,6 +5799,7 @@ def make_constraint(m: types.Model, d: types.Data):
           d.site_xquat,
           d.subtree_com,
           d.cdof,
+          d.body_awake,
           d.cvel,
           d.cdof_dot,
           d.subtree_linvel,
@@ -5496,7 +5828,7 @@ def make_constraint(m: types.Model, d: types.Data):
         ],
       )
       wp.launch(
-        _equality_joint(m.is_sparse, newton, is_discrete),
+        _equality_joint(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.eq_jnt_adr.size),
         inputs=[
           m.nv,
@@ -5505,6 +5837,7 @@ def make_constraint(m: types.Model, d: types.Data):
           m.qpos0,
           m.jnt_qposadr,
           m.jnt_dofadr,
+          m.jnt_bodyid,
           m.dof_invweight0,
           m.eq_obj1id,
           m.eq_obj2id,
@@ -5515,6 +5848,7 @@ def make_constraint(m: types.Model, d: types.Data):
           d.qpos,
           d.qvel,
           d.eq_active,
+          d.body_awake,
           d.njmax,
           d.njmax_nnz,
         ],
@@ -5540,12 +5874,13 @@ def make_constraint(m: types.Model, d: types.Data):
         ],
       )
       wp.launch(
-        _equality_tendon(m.is_sparse, newton, is_discrete),
+        _equality_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.eq_ten_adr.size),
         inputs=[
           m.nv,
           m.opt.timestep,
           m.opt.disableflags,
+          m.dof_treeid,
           m.eq_obj1id,
           m.eq_obj2id,
           m.eq_solref,
@@ -5561,6 +5896,7 @@ def make_constraint(m: types.Model, d: types.Data):
           d.eq_active,
           d.ten_J,
           d.ten_length,
+          d.tree_awake,
           d.njmax,
           d.njmax_nnz,
         ],
@@ -5589,11 +5925,19 @@ def make_constraint(m: types.Model, d: types.Data):
       if m.nflex > 0:
         flex_block = wp.empty((d.nworld, m.eq_flex_adr.size), dtype=wp.vec3i)
         wp.launch(
-          _equality_flex_alloc(m.is_sparse, newton),
+          _equality_flex_alloc(m.is_sparse, newton, enable_sleep),
           dim=(d.nworld, m.eq_flex_adr.size),
           inputs=[
+            m.body_treeid,
+            m.flex_interp,
+            m.flex_nodeadr,
+            m.flex_nodenum,
+            m.flex_vertadr,
+            m.flex_vertnum,
             m.flex_edgeadr,
             m.flex_edgenum,
+            m.flex_nodebodyid,
+            m.flex_vertbodyid,
             m.flexedge_J_rownnz,
             m.eq_obj1id,
             m.eq_flex_adr,
@@ -5601,6 +5945,7 @@ def make_constraint(m: types.Model, d: types.Data):
             m.flex_efcnnz,
             m.flexedge_efcadr,
             d.eq_active,
+            d.body_awake,
             d.njmax,
             d.njmax_nnz,
           ],
@@ -5652,7 +5997,7 @@ def make_constraint(m: types.Model, d: types.Data):
 
         if m.eq_flexstrain_adr.size:
           wp.launch(
-            _equality_flexstrain(m.is_sparse, newton, is_discrete),
+            _equality_flexstrain(m.is_sparse, newton, is_discrete, enable_sleep),
             dim=(d.nworld, m.eq_flexstrain_adr.size),
             inputs=[
               m.nv,
@@ -5662,6 +6007,7 @@ def make_constraint(m: types.Model, d: types.Data):
               m.body_rootid,
               m.body_dofnum,
               m.body_dofadr,
+              m.body_treeid,
               m.body_invweight0,
               m.dof_bodyid,
               m.flex_interp,
@@ -5687,6 +6033,7 @@ def make_constraint(m: types.Model, d: types.Data):
               d.eq_active,
               d.subtree_com,
               d.cdof,
+              d.body_awake,
               d.njmax,
               d.njmax_nnz,
               d.flexnode_xpos,
@@ -5716,17 +6063,19 @@ def make_constraint(m: types.Model, d: types.Data):
 
     if not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
       wp.launch(
-        _friction_dof(m.is_sparse, is_discrete),
+        _friction_dof(m.is_sparse, is_discrete, enable_sleep),
         dim=(d.nworld, m.nv),
         inputs=[
           m.nv,
           m.opt.timestep,
           m.opt.disableflags,
+          m.dof_bodyid,
           m.dof_solref,
           m.dof_solimp,
           m.dof_frictionloss,
           m.dof_invweight0,
           d.qvel,
+          d.body_awake,
           d.njmax,
           d.njmax_nnz,
         ],
@@ -5751,12 +6100,13 @@ def make_constraint(m: types.Model, d: types.Data):
       )
 
       wp.launch(
-        _friction_tendon(m.is_sparse, newton, is_discrete),
+        _friction_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.ntendon),
         inputs=[
           m.nv,
           m.opt.timestep,
           m.opt.disableflags,
+          m.dof_treeid,
           m.ten_J_rownnz,
           m.ten_J_rowadr,
           m.ten_J_colind,
@@ -5766,6 +6116,7 @@ def make_constraint(m: types.Model, d: types.Data):
           m.tendon_invweight0,
           d.qvel,
           d.ten_J,
+          d.tree_awake,
           d.njmax,
           d.njmax_nnz,
         ],
@@ -5794,7 +6145,7 @@ def make_constraint(m: types.Model, d: types.Data):
     # limit
     if not (m.opt.disableflags & types.DisableBit.LIMIT):
       wp.launch(
-        _limit_ball(m.is_sparse, newton, is_discrete),
+        _limit_ball(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.jnt_limited_ball_adr.size),
         inputs=[
           m.nv,
@@ -5802,6 +6153,7 @@ def make_constraint(m: types.Model, d: types.Data):
           m.opt.disableflags,
           m.jnt_qposadr,
           m.jnt_dofadr,
+          m.jnt_bodyid,
           m.jnt_solref,
           m.jnt_solimp,
           m.jnt_range,
@@ -5810,6 +6162,7 @@ def make_constraint(m: types.Model, d: types.Data):
           m.jnt_limited_ball_adr,
           d.qpos,
           d.qvel,
+          d.body_awake,
           d.njmax,
           d.njmax_nnz,
         ],
@@ -5836,7 +6189,7 @@ def make_constraint(m: types.Model, d: types.Data):
       )
 
       wp.launch(
-        _limit_slide_hinge(m.is_sparse, newton, is_discrete),
+        _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.jnt_limited_slide_hinge_adr.size),
         inputs=[
           m.nv,
@@ -5844,6 +6197,7 @@ def make_constraint(m: types.Model, d: types.Data):
           m.opt.disableflags,
           m.jnt_qposadr,
           m.jnt_dofadr,
+          m.jnt_bodyid,
           m.jnt_solref,
           m.jnt_solimp,
           m.jnt_range,
@@ -5852,6 +6206,7 @@ def make_constraint(m: types.Model, d: types.Data):
           m.jnt_limited_slide_hinge_adr,
           d.qpos,
           d.qvel,
+          d.body_awake,
           d.njmax,
           d.njmax_nnz,
         ],
@@ -5878,12 +6233,13 @@ def make_constraint(m: types.Model, d: types.Data):
       )
 
       wp.launch(
-        _limit_tendon(m.is_sparse, newton, is_discrete),
+        _limit_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.tendon_limited_adr.size),
         inputs=[
           m.nv,
           m.opt.timestep,
           m.opt.disableflags,
+          m.dof_treeid,
           m.ten_J_rownnz,
           m.ten_J_rowadr,
           m.ten_J_colind,
@@ -5896,6 +6252,7 @@ def make_constraint(m: types.Model, d: types.Data):
           d.qvel,
           d.ten_J,
           d.ten_length,
+          d.tree_awake,
           d.njmax,
           d.njmax_nnz,
         ],
@@ -5942,9 +6299,10 @@ def make_constraint(m: types.Model, d: types.Data):
       )
 
       has_flex = m.nflex > 0
+      flg_speculative = speculative_enabled(m)
       if has_flex:
         wp.launch(
-          _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion),
+          _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
           dim=d.naconmax,
           inputs=[
             m.body_parentid,
@@ -5993,18 +6351,30 @@ def make_constraint(m: types.Model, d: types.Data):
           outputs=[
             d.nefc,
             d.contact.efc_address,
+            d.efc.type,
             d.efc.id,
             d.efc.jtdaj_adr,
             d.efc.jtdaj_nrow,
             d.efc.jtdaj_nblock,
             d.efc.J_rownnz,
             d.efc.J_rowadr,
+            d.efc.D,
+            d.efc.aref,
             efc_nnz,
           ],
         )
       else:
+        direct_compact_contact = use_direct_compact_contact_j(m, d)
+        if direct_compact_contact and update_active_dofs:
+          island.update_active_dofs(m, d)
         wp.launch(
-          _efc_contact_init(m.opt.cone, m.is_sparse, newton, m.flg_adhesion),
+          _efc_contact_init(
+            m.opt.cone,
+            m.is_sparse and not direct_compact_contact,
+            newton and d.cJ.size == 0,
+            m.flg_adhesion,
+            flg_speculative,
+          ),
           dim=d.naconmax,
           inputs=[
             m.body_weldid,
@@ -6026,19 +6396,23 @@ def make_constraint(m: types.Model, d: types.Data):
           outputs=[
             d.nefc,
             d.contact.efc_address,
+            d.efc.type,
             d.efc.id,
             d.efc.jtdaj_adr,
             d.efc.jtdaj_nrow,
             d.efc.jtdaj_nblock,
             d.efc.J_rownnz,
             d.efc.J_rowadr,
+            d.efc.D,
+            d.efc.aref,
             d.efc.Jqvel,
             efc_nnz,
           ],
         )
 
       det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-      if m.is_sparse:
+      direct_compact_contact = use_direct_compact_contact_j(m, d)
+      if m.is_sparse and not direct_compact_contact:
         if has_flex:
           wp.launch(
             _efc_contact_jac_sparse_flex(m.opt.cone),
@@ -6207,7 +6581,12 @@ def make_constraint(m: types.Model, d: types.Data):
           )
         else:
           wp.launch_tiled(
-            _efc_contact_jac_dense(m.nv_pad, m.opt.cone, int(m.nmaxcondim)),
+            _efc_contact_jac_dense(
+              d.nvmax_pad if direct_compact_contact else m.nv_pad,
+              m.opt.cone,
+              int(m.nmaxcondim),
+              direct_compact_contact,
+            ),
             dim=d.nworld,
             inputs=[
               m.body_rootid,
@@ -6222,6 +6601,7 @@ def make_constraint(m: types.Model, d: types.Data):
               d.cdof,
               d.contact.efc_address,
               d.efc.id,
+              d.cdof_dof,
               d.njmax,
               d.contact.dim,
               d.contact.geom,
@@ -6230,7 +6610,7 @@ def make_constraint(m: types.Model, d: types.Data):
               contact_friction_2d,
             ],
             outputs=[
-              d.efc.J,
+              d.cJ if direct_compact_contact else d.efc.J,
               d.efc.Jqvel,
             ],
             block_dim=m.block_dim.contact_jac_tiled,
@@ -6372,16 +6752,18 @@ def make_constraint(m: types.Model, d: types.Data):
 
 
 @cache_kernel
-def _regularize_constraint(is_sparse: bool, flg_adhesion: bool):
+def _regularize_constraint(is_sparse: bool, flg_adhesion: bool, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
     nv: int,
+    dof_treeid: wp.array[int],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
     # Data in:
     nefc_in: wp.array[int],
     M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     qH_in: wp.array2d[float],
     # In:
     type_in: wp.array2d[int],
@@ -6421,6 +6803,9 @@ def _regularize_constraint(is_sparse: bool, flg_adhesion: bool):
       if J == 0.0:
         continue
       c = J_colind_in[worldid, 0, rowadr + a] if wp.static(is_sparse) else a
+      if wp.static(enable_sleep):
+        if tree_awake_in[worldid, dof_treeid[c]] == 0:
+          continue
       diag_adr = M_rowadr[c] + M_rownnz[c] - 1
       Mdiag = M_in[worldid, diag_adr]
       qHdiag = qH_in[worldid, diag_adr]
@@ -6453,14 +6838,16 @@ def _regularize_constraint(is_sparse: bool, flg_adhesion: bool):
 def regularize_constraint(m: types.Model, d: types.Data):
   """Regularizes constraints against effective metric (discrete integrator)."""
   wp.launch(
-    _regularize_constraint(m.is_sparse, m.flg_adhesion),
-    dim=(d.nworld, d.efc.D.shape[1]),
+    _regularize_constraint(m.is_sparse, m.flg_adhesion, bool(m.opt.enableflags & types.EnableBit.SLEEP)),
+    dim=(d.nworld, d.njmax),
     inputs=[
       m.nv,
+      m.dof_treeid,
       m.M_rownnz,
       m.M_rowadr,
       d.nefc,
       d.M,
+      d.tree_awake,
       d.qH,
       d.efc.type,
       d.efc.id,

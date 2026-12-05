@@ -29,8 +29,13 @@ from mujoco_warp import DynType
 from mujoco_warp import EnableBit
 from mujoco_warp import GainType
 from mujoco_warp import IntegratorType
+from mujoco_warp import OverflowType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
+from mujoco_warp._src import derivative
+from mujoco_warp._src import util_pkg
+from mujoco_warp._src.types import MJ_MAXVAL
+from mujoco_warp._src.types import mat66
 
 # tolerance for difference between MuJoCo and mjwarp smooth calculations - mostly
 # due to float precision
@@ -108,6 +113,22 @@ class ForwardTest(parameterized.TestCase):
     mjw.fwd_velocity(m, d)
 
     _assert_eq(d.ten_velocity.numpy()[0], mjd.ten_velocity, "ten_velocity")
+
+  @parameterized.product(
+    xml=("actuation/actuation.xml", "actuation/actuators.xml", "actuation/muscle.xml"),
+    disableflags=(0, DisableBit.ACTUATION),
+  )
+  def test_fwd_velocity_actuator(self, xml, disableflags):
+    mjm, mjd, m, d = test_data.fixture(xml, keyframe=0, qvel_noise=1.0, overrides={"opt.disableflags": disableflags})
+
+    d.actuator_velocity.fill_(wp.inf)
+    mjw.fwd_velocity(m, d)
+
+    _assert_eq(d.actuator_velocity.numpy()[0], mjd.actuator_velocity, "actuator_velocity")
+    if disableflags & DisableBit.ACTUATION:
+      np.testing.assert_array_equal(d.actuator_velocity.numpy()[0], np.zeros(mjm.nu))
+    else:
+      self.assertTrue(np.any(mjd.actuator_velocity != 0.0))
 
   @parameterized.product(
     xml=("actuation/actuation.xml", "actuation/actuators.xml", "actuation/muscle.xml"),
@@ -475,6 +496,47 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.act_dot.numpy()[0], mjd.act_dot, "act_dot")
     _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
     self.assertEqual(mjd.warning[mujoco.mjtWarning.mjWARN_BADQPOS].number, 0)
+
+  def test_rungekutta4_filterexact(self):
+    """Rk4 stages integrate filterexact activations with explicit euler, as in mj_RungeKutta."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="RK4" timestep=".005"/>
+        <worldbody>
+          <body>
+            <joint name="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 0 0 -.5"/>
+          </body>
+          <body pos=".2 0 0">
+            <joint name="slide" type="slide"/>
+            <geom size=".03"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <position joint="hinge" kp="20" timeconst=".05"/>
+          <general joint="slide" dyntype="filterexact" dynprm=".02" actearly="true"/>
+        </actuator>
+        <keyframe>
+          <key qpos=".3 .1" qvel="-1 .5" act=".2 -.4" ctrl="1 .5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+      wp.capture_launch(capture.graph)
+
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
+    _assert_eq(d.act.numpy()[0], mjd.act, "act")
+    _assert_eq(d.act_dot.numpy()[0], mjd.act_dot, "act_dot")
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
 
   def test_rungekutta4(self):
     mjm, mjd, m, d = test_data.fixture(
@@ -1040,6 +1102,107 @@ class ForwardTest(parameterized.TestCase):
       energy = float(d.energy.numpy()[0, 1])
       self.assertLess(energy, 1.01 * initial_energy, f"step {i}")
 
+  @parameterized.product(integrator=(IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST), nworld=(1, 2), dense=(False, True))
+  def test_standalone_free_body_actuator_tendon_damping(self, integrator, nworld, dense):
+    """Verify a standalone free body keeps actuator and tendon damping implicit, as MuJoCo does.
+
+    The site/refsite actuators' velocity bias and the spatial tendon's damping contribute to
+    the free-body block M - h * qDeriv. Explicit damping would make this system unstable.
+    """
+    mjm, mjd, m_warp, d_warp = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <site name="anchor" pos="0 .1 1.2"/>
+          <site name="ref" pos="0 0 1" euler="10 0 0"/>
+          <body pos="0 0 1" euler="5 -10 15">
+            <freejoint/>
+            <geom type="box" size=".05 .02 .01" mass=".05"/>
+            <site name="base"/>
+            <site name="tip" pos=".05 0 0"/>
+            {'<body pos=".02 .01 0"><geom type="sphere" size=".01" mass=".01"/></body>' if dense else ""}
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial damping="2">
+            <site site="anchor"/>
+            <site site="tip"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <general site="base" refsite="ref" gear="0 0 0 1 0 0" biastype="affine" biasprm="0 -1 -.5"/>
+          <general site="base" refsite="ref" gear="0 0 0 0 1 0" biastype="affine" biasprm="0 -1 -.5"/>
+          <general site="base" refsite="ref" gear="1 0 0 0 0 0" biastype="affine" biasprm="0 0 -5"/>
+        </actuator>
+        <keyframe>
+          <key qpos="0 0 1 1 0 0 0" qvel=".3 -.2 .1 2 -1 .5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.integrator": integrator},
+    )
+    self.assertEqual(m_warp.body_freeadr.size, 1)
+    rownnz = m_warp.M_rownnz.numpy()
+    self.assertEqual(rownnz[5], 6 if dense else 1)
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      qvel = d_warp.qvel.numpy()
+      qvel[1] *= -0.5
+      d_warp.qvel.assign(qvel)
+      mjd1.qvel[:] = qvel[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m_warp, d_warp)
+
+    for i in range(10):
+      wp.capture_launch(capture.graph)
+      qvel = d_warp.qvel.numpy()
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjds[w])
+        np.testing.assert_allclose(qvel[w], mjds[w].qvel, atol=1e-5, rtol=1e-5, err_msg=f"step {i} world {w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(qvel[0], qvel[1]))
+
+    mjm.opt.enableflags |= EnableBit.INVDISCRETE
+    m_warp.opt.enableflags |= EnableBit.INVDISCRETE
+    d_warp.qfrc_inverse.fill_(wp.inf)
+    mjw.inverse(m_warp, d_warp)
+    for w in range(nworld):
+      mujoco.mj_inverse(mjm, mjds[w])
+      np.testing.assert_allclose(d_warp.qfrc_inverse.numpy()[w], mjds[w].qfrc_inverse, atol=1e-4, rtol=1e-4)
+
+  def test_free_body_block_skips_sleeping_tree(self):
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable" actuation="disable" damper="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="sphere" size=".1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    d.tree_awake.assign(np.array([[1], [0]], dtype=np.int32))
+    out = wp.empty((2, m.nC), dtype=float)
+    block = wp.empty((2, m.body_freeadr.size), dtype=mat66)
+    block.fill_(wp.inf)
+    derivative.deriv_smooth_vel(m, d, out, block)
+    result = block.numpy()
+    self.assertTrue(np.isfinite(result[0]).all())
+    self.assertTrue(np.isinf(result[1]).all())
+
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_implicit_tendon_damping(self, jacobian):
     mjm, mjd, m, d = test_data.fixture(
@@ -1424,6 +1587,55 @@ class ForwardTest(parameterized.TestCase):
     )
     mjw.step(m, d)
     self.assertGreater(d.time.numpy()[0], 0.0)
+
+  @parameterized.product(
+    capacity=((2, 64, mjw.OverflowType.BROADPHASE), (4, 4, mjw.OverflowType.NEFC)),
+    falling=(False, True),
+  )
+  def test_overflow_every_pass(self, capacity, falling):
+    """Tests that contacts and rows dropped by any forward pass set the overflow flags."""
+    nconmax, njmax, overflow = capacity
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <option timestep=".002" integrator="RK4"/>
+      <worldbody>
+        <geom type="box" size="1 1 .001"/>
+        <body pos="0 0 .02">
+          <freejoint/>
+          <geom size=".005"/>
+        </body>
+        <body pos=".1 0 .02">
+          <freejoint/>
+          <geom size=".005"/>
+        </body>
+        <body pos=".2 0 .02">
+          <freejoint/>
+          <geom size=".005"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+      nconmax=nconmax,
+      njmax=njmax,
+    )
+    m.opt.warn_overflow = 0
+    d.overflow.zero_()
+
+    if falling:
+      # spheres falling through the plate: only RK4 stages 2 and 3 are inside it
+      qvel = d.qvel.numpy()
+      qvel[0, 2::6] = -20.0
+      d.qvel.assign(qvel)
+      mjw.step(m, d)
+    else:
+      # spheres inside the plate: 3 contacts and 12 rows
+      qpos = d.qpos.numpy()
+      qpos[0, 2::7] = 0.0
+      d.qpos.assign(qpos)
+      mjw.forward(m, d)
+
+    self.assertEqual(d.overflow.numpy()[0] & overflow, overflow)
 
   def test_control_callback(self):
     """Tests control_callback is called during forward and skipped when actuation disabled."""
@@ -3830,6 +4042,69 @@ class DiscreteIntegratorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(efm_fluid[0], efm_fluid[1]))
 
+  def test_discrete_fluid_metric_slender_ellipsoid(self):
+    """Discrete metric keeps the dissipative part of the ellipsoid drag derivative.
+
+    The symmetrized drag derivative of a slender ellipsoid at a small angle of
+    attack is indefinite; efm_fluid holds its projection, as in MuJoCo C.
+    """
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" density="1000"/>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="ellipsoid" size="0.5 0.05 0.05" pos="0.2 0 0" fluidshape="ellipsoid"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    qvel = np.array([[-1.0, 0.006, 0.018, 0.0, 0.0, 0.0]], dtype=np.float32)
+    d.qvel = wp.array(qvel, dtype=float, device=d.qvel.device)
+    mjd.qvel[:] = qvel[0]
+
+    d.efm_fluid.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    efm_fluid = d.efm_fluid.numpy()[0]
+    self.assertTrue(np.all(np.isfinite(efm_fluid)))
+    self.assertGreater(np.linalg.norm(efm_fluid), 0.0)
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if util_pkg.check_version("mujoco>=4.0.2"):
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(efm_fluid, mjd.efm_fluid, atol=1e-4, rtol=1e-3)
+      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-3, rtol=1e-3)
+
+  def test_discrete_flex_negative_damping(self):
+    """Negative flex damping is clamped in the discrete metric, as in MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="rod" type="grid" count="8 1 1" spacing="0.05 0.05 0.05" radius="0.01" dim="1" mass="0.1">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e7" damping="-0.01"/>
+            <pin id="0 1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.1,
+    )
+
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    self.assertTrue(np.all(np.isfinite(d.qacc.numpy()[0])))
+
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if util_pkg.check_version("mujoco>=4.0.2"):
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=0.1, rtol=0.005)
+
   @parameterized.parameters(1, 2)
   def test_discrete_free_gyro_weak_constraint(self, nworld):
     """Verifies discrete free-body gyro solve skips bodies touched by weak constraints."""
@@ -4184,6 +4459,108 @@ class ActuatorDampingTest(parameterized.TestCase):
       _assert_eq(qvel[world], mjd.qvel, f"qvel_world_{world}")
     if nworld == 2:
       self.assertFalse(np.allclose(qvel[0], qvel[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_overflow_badqacc(self, nworld):
+    """Tests that numerical acceleration instability sets OverflowType.BADQACC."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.002" integrator="Euler"/>
+        <worldbody>
+          <body>
+            <joint name="j" axis="0 1 0"/>
+            <geom type="cylinder" size="0.06 0.02" density="900" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <velocity joint="j" kv="2"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    qvel = np.zeros((nworld, m.nv), dtype=float)
+    qvel[0, 0] = 1.0
+    d.qvel.assign(qvel)
+    d.overflow.zero_()
+
+    # suppress print warning on second pass while still recording OverflowType.BADQACC
+    for _ in range(15):
+      mjw.step(m, d)
+
+    overflow = d.overflow.numpy()
+    self.assertTrue(bool(overflow[0] & OverflowType.BADQACC))
+    if nworld == 2:
+      self.assertFalse(bool(overflow[1] & OverflowType.BADQACC))
+
+    # reset unstable worlds and verify warning-suppressed detection
+    mjw.reset_data(m, d, reset=wp.array((overflow & int(OverflowType.BADQACC)) != 0, dtype=bool))
+    self.assertEqual(d.overflow.numpy()[0], 0)
+
+    m.opt.warn_overflow &= ~OverflowType.BADQACC
+    d.qvel.assign(qvel)
+    for _ in range(15):
+      mjw.step(m, d)
+
+    overflow = d.overflow.numpy()
+    self.assertTrue(bool(overflow[0] & OverflowType.BADQACC))
+    if nworld == 2:
+      self.assertFalse(bool(overflow[1] & OverflowType.BADQACC))
+
+  @parameterized.product(
+    case=(
+      ("Euler", 'damping="100"', 100.0, True),
+      ("RK4", 'damping="100"', 100.0, True),
+      ("implicit", 'damping="100"', 100.0, True),
+      ("implicitfast", 'damping="100"', 100.0, True),
+      ("RK4", 'stiffness="100"', 1.0, False),
+    ),
+    nworld=(1, 2),
+  )
+  def test_overflow_badqacc_preintegration(self, case, nworld):
+    """Tests that OverflowType.BADQACC checks pre-integration d.qacc, matching MuJoCo C."""
+    integrator, joint_attr, qvel0, expect_badqacc = case
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.002" integrator="{integrator}"/>
+        <worldbody>
+          <body>
+            <joint name="j" type="hinge" axis="0 1 0" {joint_attr}/>
+            <geom type="sphere" size="0.001" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjd.qvel[0] = qvel0
+    mujoco.mj_step(mjm, mjd)
+    if expect_badqacc:
+      self.assertGreater(mjd.warning[mujoco.mjtWarning.mjWARN_BADQACC].number, 0)
+    else:
+      self.assertEqual(mjd.warning[mujoco.mjtWarning.mjWARN_BADQACC].number, 0)
+
+    qvel = np.zeros((nworld, m.nv), dtype=float)
+    qvel[0, 0] = qvel0
+    d.qvel.assign(qvel)
+    d.overflow.zero_()
+    m.opt.warn_overflow &= ~OverflowType.BADQACC
+
+    mjw.step(m, d)
+
+    overflow = d.overflow.numpy()
+    if expect_badqacc:
+      self.assertTrue(bool(overflow[0] & OverflowType.BADQACC))
+    else:
+      # RK-weighted qacc exceeds MJ_MAXVAL from later stages, but t0 d.qacc is finite
+      self.assertGreater(abs(d.qacc.numpy()[0, 0]), MJ_MAXVAL)
+      self.assertFalse(bool(overflow[0] & OverflowType.BADQACC))
+    if nworld == 2:
+      self.assertFalse(bool(overflow[1] & OverflowType.BADQACC))
 
 
 class PIDTest(parameterized.TestCase):

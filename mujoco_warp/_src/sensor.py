@@ -1078,6 +1078,14 @@ def sensor_pos(m: Model, d: Data):
     outputs=[d.sensordata],
   )
 
+  # limit position sensors only write when a limit constraint is active, clear them first
+  wp.launch(
+    _zero_sensor,
+    dim=(d.nworld, m.sensor_limitpos_adr.size),
+    inputs=[m.sensor_adr, m.sensor_limitpos_adr],
+    outputs=[d.sensordata],
+  )
+
   # jointlimitpos and tendonlimitpos
   wp.launch(
     _limit_pos,
@@ -1632,6 +1640,14 @@ def sensor_vel(m: Model, d: Data):
     outputs=[d.sensordata],
   )
 
+  # limit velocity sensors only write when a limit constraint is active, clear them first
+  wp.launch(
+    _zero_sensor,
+    dim=(d.nworld, m.sensor_limitvel_adr.size),
+    inputs=[m.sensor_adr, m.sensor_limitvel_adr],
+    outputs=[d.sensordata],
+  )
+
   wp.launch(
     _limit_vel,
     dim=(d.nworld, d.njmax, m.sensor_limitvel_adr.size),
@@ -1668,6 +1684,7 @@ def sensor_vel(m: Model, d: Data):
         m.weld_tactile_id,
         d.contact.geom,
         d.contact.worldid,
+        d.contact.type,
         d.nacon,
       ],
       outputs=[weld_geom_seen],
@@ -2084,6 +2101,19 @@ def _sensor_acc(
     _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
 
 
+@wp.kernel
+def _zero_sensor(
+  # Model:
+  sensor_adr: wp.array[int],
+  # In:
+  sensorid_in: wp.array[int],
+  # Data out:
+  sensordata_out: wp.array2d[float],
+):
+  worldid, i = wp.tid()
+  sensordata_out[worldid, sensor_adr[sensorid_in[i]]] = 0.0
+
+
 @cache_kernel
 def _sensor_touch(deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -2185,12 +2215,15 @@ def _mark_tactile_contacts(
   # Data in:
   contact_geom_in: wp.array[wp.vec2i],
   contact_worldid_in: wp.array[int],
+  contact_type_in: wp.array[int],
   nacon_in: wp.array[int],
   # Out:
   weld_geom_seen_out: wp.array3d[wp.uint32],
 ):
   conid = wp.tid()
   if conid >= wp.min(nacon_in[0], contact_geom_in.shape[0]):
+    return
+  if not (contact_type_in[conid] & (ContactType.CONSTRAINT | ContactType.PASSIVE)):
     return
 
   contact_geom = contact_geom_in[conid]
@@ -2469,7 +2502,6 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     contact_type_in: wp.array[int],
     contact_adhesion_in: wp.array[float],
     efc_force_in: wp.array2d[float],
-    njmax_in: int,
     nacon_in: wp.array[int],
     # In:
     sensor_contact_adr_in: wp.array[int],
@@ -2576,7 +2608,6 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
         contact_efc_address_in,
         contact_adhesion_in,
         efc_force_in,
-        njmax_in,
         nacon_in,
         worldid,
         contactid,
@@ -2647,7 +2678,6 @@ def _sensor_contact(
   contact_efc_address_in: wp.array2d[int],
   contact_adhesion_in: wp.array[float],
   efc_force_in: wp.array2d[float],
-  njmax_in: int,
   nacon_in: wp.array[int],
   # In:
   sensor_contact_adr_in: wp.array[int],
@@ -2717,7 +2747,6 @@ def _sensor_contact(
         contact_efc_address_in,
         contact_adhesion_in,
         efc_force_in,
-        njmax_in,
         nacon_in,
         worldid,
         cid,
@@ -2812,7 +2841,6 @@ def _sensor_contact(
           contact_efc_address_in,
           contact_adhesion_in,
           efc_force_in,
-          njmax_in,
           nacon_in,
           worldid,
           cid,
@@ -2923,7 +2951,6 @@ def _eval_sensor_contact(m: Model, d: Data, sensor_contact_adr: wp.array[int]):
       d.contact.type,
       d.contact.adhesion,
       d.efc.force,
-      d.njmax,
       d.nacon,
       sensor_contact_adr,
     ],
@@ -2967,7 +2994,6 @@ def _eval_sensor_contact(m: Model, d: Data, sensor_contact_adr: wp.array[int]):
       d.contact.efc_address,
       d.contact.adhesion,
       d.efc.force,
-      d.njmax,
       d.nacon,
       sensor_contact_adr,
       sensor_contact_nmatch,
@@ -2982,6 +3008,10 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
   """Compute acceleration-dependent sensor values."""
   if m.opt.disableflags & DisableBit.SENSOR:
     return
+
+  # clear sensors that accumulate or only write when active
+  for sensorid in (m.sensor_touch_adr, m.sensor_tendonactfrc_adr, m.sensor_limitfrc_adr):
+    wp.launch(_zero_sensor, dim=(d.nworld, sensorid.size), inputs=[m.sensor_adr, sensorid], outputs=[d.sensordata])
 
   wp.launch(
     _sensor_touch(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
