@@ -546,15 +546,18 @@ def create_render_context(
   hfield_registry = {}
   hfield_bvh_id = [wp.uint64(0) for _ in range(nhfield)]
   hfield_bounds_size = [wp.vec3(0.0, 0.0, 0.0) for _ in range(nhfield)]
+  hfield_bounds_zcenter = [0.0 for _ in range(nhfield)]
 
   for hid in used_hfield_id:
-    hmesh, hhalf = bvh.build_hfield_bvh(mjm, hid, constructor=constructor)
+    hmesh, hhalf, hzcenter = bvh.build_hfield_bvh(mjm, hid, constructor=constructor)
     hfield_registry[hmesh.id] = hmesh
     hfield_bvh_id[hid] = hmesh.id
     hfield_bounds_size[hid] = hhalf
+    hfield_bounds_zcenter[hid] = hzcenter
 
   hfield_bvh_id_arr = wp.array(hfield_bvh_id, dtype=wp.uint64)
   hfield_bounds_size_arr = wp.array(hfield_bounds_size, dtype=wp.vec3)
+  hfield_bounds_zcenter_arr = wp.array(hfield_bounds_zcenter, dtype=float)
 
   if backend not in ("warp", "optix"):
     raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
@@ -833,6 +836,7 @@ def create_render_context(
     hfield_registry=hfield_registry,
     hfield_bvh_id=hfield_bvh_id_arr,
     hfield_bounds_size=hfield_bounds_size_arr,
+    hfield_bounds_zcenter=hfield_bounds_zcenter_arr,
     flex_mesh_registry=flex_registry,
     flex_rgba=wp.array(mjm.flex_rgba, dtype=wp.vec4),
     flex_bvh_id=wp.array(flex_bvh_id, dtype=wp.uint64),
