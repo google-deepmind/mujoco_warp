@@ -125,7 +125,7 @@ If you prefer the [JAX](https://github.com/jax-ml/jax) ecosystem, you can use MJ
 MuJoCo Warp supports the same features as MuJoCo with the following exceptions:
 
 - **Integrator**: `IMPLICITFAST` midpoint integrator feature is not supported
-- **Solver**: `PGS` not yet supported (`noslip` not supported with `discrete` integrator)
+- **Solver**: `PGS` not yet supported (dual `noslip` post-pass not supported with `discrete` integrator; opt-in `primalnoslip` works with `Newton` and `CG` across all integrators)
 - **Actuator / Sensors**: `PLUGIN` types and sites in collision sensors (`distance`, `normal`, `fromto`) not yet supported
 - **Flex**: experimental — not all features are implemented or optimized yet
 

@@ -19,6 +19,9 @@ import contextlib
 import copy
 import dataclasses
 from unittest import mock
+import os
+import re
+import tempfile
 
 import mujoco
 import numpy as np
@@ -5023,6 +5026,1498 @@ class CompactSolverTest(parameterized.TestCase):
     np.testing.assert_array_equal(d_tst.efc.Ma.numpy()[:, asleep_dofs], np.zeros((d_tst.nworld, len(asleep_dofs))))
     np.testing.assert_array_equal(d_tst.qvel.numpy()[:, asleep_dofs], qvel_asleep_init)
     np.testing.assert_array_equal(d_tst.qpos.numpy()[:, asleep_qpos], qpos_asleep_init)
+
+
+# TODO(team): remove once mujoco >= 4.1.1 is required (4.1.1.dev* sorts below 4.1.1 in check_version).
+_SKIP_PRIMALNOSLIP = absltest.skipIf(
+  not util_pkg.check_version("mujoco>=4.1.1.dev0"),
+  "Requires MuJoCo >= 4.1.1",
+)
+
+
+class ProximalSolverTest(parameterized.TestCase):
+  """Tests for opt-in proximal primal NoSlip solver (EnableBit.PRIMALNOSLIP)."""
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    case_name=("jnt_floss", "spatial_stiff", "tendon_floss", "contact_pyr", "contact_ell"),
+    solver_type=(SolverType.NEWTON, SolverType.CG),
+  )
+  def test_proximal_discrete_coupled(self, case_name, solver_type):
+    """Tests proximal primal NoSlip on discrete coupled reproducers vs C."""
+    if case_name == "jnt_floss":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete" noslip_iterations="10" noslip_tolerance="1e-6">
+            <flag energy="enable" primalnoslip="enable"/>
+          </option>
+          <worldbody>
+            <body name="block">
+              <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+              <joint name="jz" type="slide" axis="0 0 1" frictionloss="2"/>
+              <joint name="jx" type="slide" axis="1 0 0"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed damping="500">
+              <joint joint="jz" coef="1"/>
+              <joint joint="jx" coef="1"/>
+            </fixed>
+          </tendon>
+        </mujoco>
+        """,
+        overrides={"opt.solver": solver_type},
+      )
+    elif case_name == "spatial_stiff":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete" noslip_iterations="10" noslip_tolerance="1e-6">
+            <flag energy="enable" primalnoslip="enable"/>
+          </option>
+          <worldbody>
+            <site name="anchor" pos="-1 0 -1"/>
+            <body name="block">
+              <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+              <joint name="jz" type="slide" axis="0 0 1" frictionloss="3"/>
+              <joint name="jx" type="slide" axis="1 0 0"/>
+              <site name="attach"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="80000" springlength="1.4142">
+              <site site="anchor"/>
+              <site site="attach"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+        overrides={"opt.solver": solver_type},
+      )
+    elif case_name == "tendon_floss":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete" noslip_iterations="10" noslip_tolerance="1e-6">
+            <flag energy="enable" primalnoslip="enable"/>
+          </option>
+          <worldbody>
+            <body name="block">
+              <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+              <joint name="jz" type="slide" axis="0 0 1"/>
+              <joint name="jx" type="slide" axis="1 0 0"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed name="t_fric" frictionloss="2">
+              <joint joint="jz" coef="1"/>
+            </fixed>
+            <fixed name="t_couple" stiffness="40000" damping="500">
+              <joint joint="jz" coef="1"/>
+              <joint joint="jx" coef="1"/>
+            </fixed>
+          </tendon>
+        </mujoco>
+        """,
+        overrides={"opt.solver": solver_type},
+      )
+    elif case_name == "contact_pyr":
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete" cone="pyramidal" noslip_iterations="10" noslip_tolerance="1e-6">
+            <flag energy="enable" primalnoslip="enable"/>
+          </option>
+          <worldbody>
+            <frame euler="0 20 0">
+              <geom type="plane" size="2 2 0.01" friction="0.8 0.8 0.01"/>
+              <site name="anchor" pos="-1 -1 0.025"/>
+              <body name="box" pos="0 0 0.025">
+                <freejoint/>
+                <geom type="box" size="0.05 0.05 0.025" mass="0.1" friction="0.8 0.8 0.01"/>
+                <site name="attach"/>
+              </body>
+            </frame>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="20000" damping="40" springlength="1.4142">
+              <site site="anchor"/>
+              <site site="attach"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+        overrides={"opt.solver": solver_type},
+      )
+    else:
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="discrete" cone="elliptic" noslip_iterations="10" noslip_tolerance="1e-6">
+            <flag energy="enable" primalnoslip="enable"/>
+          </option>
+          <worldbody>
+            <frame euler="0 20 0">
+              <geom type="plane" size="2 2 0.01" friction="0.8 0.8 0.01"/>
+              <site name="anchor" pos="-1 -1 0.025"/>
+              <body name="box" pos="0 0 0.025">
+                <freejoint/>
+                <geom type="box" size="0.05 0.05 0.025" mass="0.1" friction="0.8 0.8 0.01"/>
+                <site name="attach"/>
+              </body>
+            </frame>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="20000" damping="40" springlength="1.4142">
+              <site site="anchor"/>
+              <site site="attach"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+        overrides={"opt.solver": solver_type},
+      )
+    mujoco.mj_forward(mjm, mjd)
+    E0 = float(mjd.energy[0] + mjd.energy[1])
+    q0 = mjd.qpos.copy()
+
+    nstep = 50
+    for _ in range(nstep):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, f"{case_name}.qpos", tol=5e-4)
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, f"{case_name}.qvel", tol=2e-3)
+    self.assertLess(np.abs(d.qpos.numpy()[0] - q0).max(), 5e-4)
+    self.assertLess(np.abs(d.qvel.numpy()[0]).max(), 2e-3)
+    dE = float((d.energy.numpy()[0, 0] + d.energy.numpy()[0, 1]) - E0)
+    self.assertLessEqual(dE, 1e-4)
+
+  @_SKIP_PRIMALNOSLIP
+  def test_proximal_cone_edge(self):
+    """Tests proximal primal NoSlip holding just inside the elliptic friction cone edge."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="discrete" solver="Newton"
+                cone="elliptic" impratio="1"
+                noslip_iterations="10" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="50 50 0.1" friction="0.501 0.501 0.01"/>
+          <body pos="0 0 0.0499">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1.0" friction="0.501 0.501 0.01"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    for _ in range(60):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+
+    mjm.opt.gravity[0] = 4.905
+    m.opt.gravity.assign(np.array([[4.905, 0.0, -9.81]], dtype=np.float32))
+    x_mid = None
+    for s in range(100):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+      if s == 49:
+        x_mid = float(d.qpos.numpy()[0, 0])
+
+    self.assertLess(abs(float(d.qpos.numpy()[0, 0]) - x_mid), 5e-4)
+    self.assertLess(abs(float(d.qvel.numpy()[0, 0])), 5e-3)
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "cone_edge.qpos", tol=5e-4)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    solver_type=(SolverType.NEWTON, SolverType.CG),
+    cone=(ConeType.ELLIPTIC, ConeType.PYRAMIDAL),
+  )
+  def test_proximal_sliding_consistency(self, solver_type, cone):
+    """Sliding contacts match C (with islands) and elliptic sliding normal force is impratio-invariant."""
+    # 2-island sliding + sticking scene: Warp matches C (default islands ON).
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="discrete" impratio="1" tolerance="1e-6"
+                noslip_iterations="10" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="20 20 0.1" friction="0.4 0.1 0.01"/>
+          <body pos="-3 0 0.199">
+            <freejoint/>
+            <geom size="0.2" mass="1.0" friction="0.4 0.1 0.01"/>
+          </body>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1.0" friction="0.8 0.1 0.01"/>
+            <site name="s0"/>
+          </body>
+          <body pos="0.3 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1.0" friction="0.8 0.1 0.01"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="20" damping="2" springlength="0.25">
+            <site site="s0"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_type, "opt.cone": cone},
+    )
+    qvel0 = np.zeros((1, mjm.nv), dtype=np.float32)
+    qvel0[0, 0] = 10.0
+    qvel0[0, 1] = 7.0
+    xfrc0 = np.zeros((1, mjm.nbody, 6), dtype=np.float32)
+    xfrc0[0, 2, 0] = 2.0
+    d.qvel.assign(qvel0)
+    d.xfrc_applied.assign(xfrc0)
+    mjw.forward(m, d)
+
+    mjd.qvel[:2] = [10.0, 7.0]
+    mjd.xfrc_applied[2, 0] = 2.0
+    mujoco.mj_forward(mjm, mjd)
+
+    tol = 5e-3 if solver_type == SolverType.CG else 1e-3
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "sliding_2isl.qacc", tol=tol)
+
+    if cone == ConeType.ELLIPTIC:
+      fns = []
+      for ir in (0.1, 1.0, 10.0, 100.0):
+        _, _, ms, ds = test_data.fixture(
+          xml=f"""
+          <mujoco>
+            <option timestep="0.005" integrator="discrete" impratio="{ir}" tolerance="1e-6"
+                    noslip_iterations="10" noslip_tolerance="1e-6">
+              <flag primalnoslip="enable"/>
+            </option>
+            <worldbody>
+              <geom type="plane" size="50 50 0.1" friction="0.4 0.4 0.001"/>
+              <body pos="0 0 0.199">
+                <freejoint/>
+                <geom size="0.2" mass="1.0" friction="0.4 0.4 0.001"/>
+              </body>
+            </worldbody>
+          </mujoco>
+          """,
+          overrides={"opt.solver": solver_type, "opt.cone": cone},
+        )
+        qv = np.zeros((1, 6), dtype=np.float32)
+        qv[0, 0] = 10.0
+        qv[0, 1] = 7.0
+        ds.qvel.assign(qv)
+        mjw.forward(ms, ds)
+        fns.append(float(ds.efc.force.numpy()[0, 0]))
+      self.assertLess(max(fns) - min(fns), 5e-2)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    solver_type=(SolverType.NEWTON, SolverType.CG),
+    use_discrete=(False, True),
+    cap=(0, 1, 2, 5, 10, 20),
+  )
+  def test_proximal_iteration_cap_and_consistency(self, solver_type, use_discrete, cap):
+    """opt.iterations strictly caps inner iterations and preserves qfrc_constraint == J^T * f."""
+    integ = mujoco.mjtIntegrator.mjINT_DISCRETE if use_discrete else mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" cone="elliptic" impratio="1"
+                noslip_iterations="10" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
+            <site name="s0" pos="0 0 0.05"/>
+          </body>
+          <body pos="0 0 0.148">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="0.8"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="200" damping="10" frictionloss="2">
+            <site site="s0"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      overrides={"opt.integrator": integ, "opt.solver": solver_type, "opt.iterations": cap},
+    )
+    xfrc = np.zeros_like(d.xfrc_applied.numpy())
+    xfrc[0, 1, 0] = 4.0
+    qvel = np.zeros_like(d.qvel.numpy())
+    qvel[0, 0] = 0.2
+    qvel[0, 6] = -0.3
+    qws0 = d.qacc_warmstart.numpy().copy()
+    d.xfrc_applied.assign(xfrc)
+    d.qvel.assign(qvel)
+    mjw.forward(m, d)
+
+    mjd.xfrc_applied[1, 0] = 4.0
+    mjd.qvel[0] = 0.2
+    mjd.qvel[6] = -0.3
+    mujoco.mj_forward(mjm, mjd)
+
+    niter = int(d.solver_niter.numpy()[0])
+    self.assertLessEqual(niter, cap)
+    nefc = int(d.nefc.numpy()[0])
+    self.assertEqual(nefc, mjd.nefc)
+
+    # qfrc_constraint == J^T * efc_force
+    aref_prox = d.efc.aref.numpy()[0, :nefc].copy()
+    J = d.efc.J.numpy()[0, :nefc, : mjm.nv]
+    f = d.efc.force.numpy()[0, :nefc]
+    jtf = J.T @ f
+    self.assertTrue(np.all(np.isfinite(d.qacc.numpy()[0])))
+    _assert_eq(d.qfrc_constraint.numpy()[0], jtf, "qfrc_constraint == J^T*f", tol=1e-4)
+
+    # efc_aref untouched vs noslip_iterations=0
+    m0 = dataclasses.replace(m, opt=dataclasses.replace(m.opt, noslip_iterations=0))
+    d.xfrc_applied.assign(xfrc)
+    d.qvel.assign(qvel)
+    d.qacc_warmstart.assign(qws0)
+    mjw.forward(m0, d)
+    np.testing.assert_allclose(aref_prox, d.efc.aref.numpy()[0, :nefc], atol=1e-6)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    integ=(mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtIntegrator.mjINT_DISCRETE),
+  )
+  def test_proximal_sleep_compact_and_sparse(self, cone, jacobian, integ):
+    """Tests proximal solver with sleep (both compact and discrete), dense, and sparse vs C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.004" tolerance="1e-6" noslip_iterations="5" noslip_tolerance="1e-6" sleep_tolerance="0.1">
+          <flag sleep="enable" primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="-2 0 0.0499">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="0.2"/>
+          </body>
+          <body pos="0 0 0.0499">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="0.2"/>
+            <site name="s0"/>
+          </body>
+          <body pos="0.3 0 0.0499">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="0.2"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="1000" damping="10" springlength="0.25">
+            <site site="s0"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+        <keyframe>
+          <key qvel="0 0 0 0 0 0 0.5 0 0 0 0 0 -0.5 0 0 0 0 0"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.solver": SolverType.NEWTON, "opt.cone": cone, "opt.jacobian": jacobian, "opt.integrator": integ},
+    )
+    qws0 = d.qacc_warmstart.numpy().copy()
+    mjw.forward(m, d)
+    mujoco.mj_forward(mjm, mjd)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "sleep.step0.qacc", tol=2e-4)
+
+    mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+    d.qacc_warmstart.assign(qws0)
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(30):
+      mujoco.mj_step(mjm, mjd)
+      wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(d.tree_awake.numpy()[0], mjd.tree_awake)
+    self.assertEqual(int(d.tree_awake.numpy()[0, 0]), 0)
+    self.assertEqual(int(d.tree_awake.numpy()[0, 1]), 1)
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "sleep.qpos", tol=1.5e-3)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC), nbody=(10, 20))
+  def test_proximal_sleep_compact_large_nv(self, cone, nbody):
+    """Tests compacted proximal solves with nvmax_pad > H_ONE_TILE_MAX in a mixed awake/asleep batch."""
+    resting = "".join(
+      f'<body pos="{0.3 * (i % 6) - 0.75} {0.4 + 0.3 * (i // 6)} 0.0499"><freejoint/>'
+      '<geom type="box" size="0.05 0.05 0.05" mass="0.2"/></body>'
+      for i in range(nbody - 2)
+    )
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option timestep="0.004" tolerance="1e-6" noslip_iterations="5" noslip_tolerance="1e-6" sleep_tolerance="0.1">
+          <flag sleep="enable" primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 0 0.0499">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="0.2"/>
+            <site name="s0"/>
+          </body>
+          <body pos="0.3 0 0.0499">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="0.2"/>
+            <site name="s1"/>
+          </body>
+          {resting}
+        </worldbody>
+        <tendon>
+          <spatial stiffness="1000" damping="10" springlength="0.25">
+            <site site="s0"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+    """)
+    mjm.opt.cone = cone
+    mjm.opt.jacobian = mujoco.mjtJacobian.mjJAC_DENSE if nbody == 10 else mujoco.mjtJacobian.mjJAC_SPARSE
+    mjm.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    m = mjw.put_model(mjm)
+    m.opt.deterministic = types.DeterminismType.ALL
+
+    # world 0: every box pushed above static friction stays awake; world 1: the resting boxes sleep
+    mjds = []
+    for push in (True, False):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[0], mjd.qvel[6] = 0.5, -0.5
+      if push:
+        mjd.xfrc_applied[1:, 0] = 1.4
+      mjds.append(mjd)
+
+    create_ctx = solver.create_solver_context
+
+    def run(worlds, poison):
+      d = mjw.make_data(mjm, nworld=len(worlds), nconmax=8 * nbody, njmax=48 * nbody)
+      if nbody == 10:
+        self.assertGreater(d.nvmax_pad, types.H_ONE_TILE_MAX)
+        self.assertLessEqual(d.nvmax_pad, solver._SPARSE_BLOCK_CHOLESKY_DIM)
+      else:
+        self.assertGreater(d.nvmax_pad, solver._SPARSE_BLOCK_CHOLESKY_DIM)
+
+      def reset():
+        for name in ("qpos", "qvel", "xfrc_applied"):
+          arr = getattr(d, name)
+          arr.assign(np.stack([getattr(mjds[w], name) for w in worlds]).astype(arr.numpy().dtype))
+        d.qacc_warmstart.zero_()
+
+      def poisoned_ctx(*args, **kwargs):
+        # factor tiles the compacted solve does not write must never be read
+        ctx = create_ctx(*args, **kwargs)
+        if poison and ctx.hfactor.shape[1] and ctx.hfactor.ptr != ctx.h.ptr:
+          ctx.hfactor.fill_(float("nan"))
+        return ctx
+
+      reset()
+      with mock.patch.object(solver, "create_solver_context", side_effect=poisoned_ctx):
+        mjw.forward(m, d)
+        with wp.ScopedCapture() as capture:
+          mjw.step(m, d)
+      reset()
+      for _ in range(60):
+        wp.capture_launch(capture.graph)
+      return d
+
+    d = run((0, 1), poison=False)
+    d_poison = run((0, 1), poison=True)
+    np.testing.assert_array_equal(d_poison.qpos.numpy(), d.qpos.numpy())
+    np.testing.assert_array_equal(d_poison.qacc.numpy(), d.qacc.numpy())
+    for w in (0, 1):
+      d1 = run((w,), poison=False)
+      np.testing.assert_array_equal(d.qpos.numpy()[w], d1.qpos.numpy()[0])
+
+    for _ in range(60):
+      mujoco.mj_step(mjm, mjds[1])
+    awake = d.tree_awake.numpy()
+    self.assertEqual(int(awake[0].sum()), mjm.ntree)
+    np.testing.assert_array_equal(awake[1], mjds[1].tree_awake)
+    self.assertLess(int(d.ncdof.numpy()[1]), types.H_ONE_TILE_MAX)
+    self.assertTrue(np.all(np.isfinite(d.qacc.numpy())))
+    _assert_eq(d.qpos.numpy()[1], mjds[1].qpos, "sleep_large_nv.qpos", tol=1.5e-3)
+
+  @_SKIP_PRIMALNOSLIP
+  def test_proximal_sleep_compact_linear_flip(self):
+    """Tests a compacted proximal solve whose first iteration flips rows between linear states."""
+    resting = "".join(
+      f'<body pos="{0.4 * (i % 5) - 0.8} {0.5 + 0.4 * (i // 5)} 0.0499"><freejoint/>'
+      '<geom type="box" size="0.05 0.05 0.05" mass="0.2"/></body>'
+      for i in range(9)
+    )
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option timestep="0.004" tolerance="1e-8" noslip_iterations="5" noslip_tolerance="1e-8" sleep_tolerance="0.1">
+          <flag sleep="enable" primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 -0.5 0.5">
+            <joint type="slide" axis="1 0 0" frictionloss="1.0" damping="0.1"/>
+            <geom type="sphere" size="0.05" mass="0.5"/>
+            <body pos="0.2 0 0">
+              <joint type="hinge" axis="0 1 0" frictionloss="0.5" damping="0.05"/>
+              <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02" mass="0.3"/>
+            </body>
+          </body>
+          {resting}
+        </worldbody>
+      </mujoco>
+    """)
+    mjm.opt.cone = ConeType.PYRAMIDAL
+    mjm.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    m = mjw.put_model(mjm)
+    m.opt.deterministic = types.DeterminismType.ALL
+    d = mjw.make_data(mjm, nconmax=120, njmax=640)
+    self.assertGreater(d.nvmax_pad, types.H_ONE_TILE_MAX)
+    self.assertLessEqual(d.nvmax_pad, solver._SPARSE_BLOCK_CHOLESKY_DIM)
+
+    # the boxes fall asleep; then wake the 2-dof tree with both frictionloss rows warmstarted at
+    # one linear side and pushed to the other, before any quadratic change refactorizes
+    for _ in range(25):
+      mjw.step(m, d)
+    qpos = d.qpos.numpy().copy()
+    tree_asleep = d.tree_asleep.numpy().copy()
+    qvel = np.zeros_like(d.qvel.numpy())
+    qvel[0, 0] = -0.5
+    xfrc = np.zeros_like(d.xfrc_applied.numpy())
+    xfrc[0, 1, 0] = -10.0
+    qacc_warmstart = np.zeros_like(d.qacc_warmstart.numpy())
+    qacc_warmstart[0, :2] = 100.0
+
+    create_ctx = solver.create_solver_context
+
+    def run(poison):
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      d.tree_asleep.assign(tree_asleep)
+      d.xfrc_applied.assign(xfrc)
+      d.qacc_warmstart.assign(qacc_warmstart)
+
+      def poisoned_ctx(*args, **kwargs):
+        ctx = create_ctx(*args, **kwargs)
+        if poison is not None and ctx.hfactor.shape[1] and ctx.hfactor.ptr != ctx.h.ptr:
+          ctx.hfactor.fill_(poison)
+        return ctx
+
+      with mock.patch.object(solver, "create_solver_context", side_effect=poisoned_ctx):
+        mjw.forward(m, d)
+      return d.qacc.numpy().copy()
+
+    qacc = run(None)
+    self.assertEqual(int(d.ncdof.numpy()[0]), 2)
+    self.assertTrue(np.all(np.isfinite(qacc)))
+    for poison in (float("nan"), 0.5, 1.0e-20):
+      np.testing.assert_array_equal(run(poison), qacc)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.parameters(SolverType.NEWTON, SolverType.CG)
+  def test_proximal_discrete_flex(self, solver_type):
+    """Tests proximal primal NoSlip with flex + discrete + elliptic vs C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="discrete" cone="elliptic" noslip_iterations="2" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1"/>
+          <flexcomp name="box" type="grid" count="3 3 3" spacing="0.08 0.08 0.08"
+                    dim="3" radius="0.01" mass="0.2" pos="0 0 0.12">
+            <elasticity young="5e3" poisson="0.2"/>
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_type},
+    )
+    for _ in range(10):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+    self.assertTrue(np.all(np.isfinite(d.qacc.numpy()[0])))
+    tol = 5e-3 if solver_type == SolverType.CG else 1e-3
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "flex.qpos", tol=tol)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.parameters(SolverType.CG, SolverType.NEWTON)
+  def test_proximal_zero_step_force_balance(self, solver_type):
+    """Shifted pass with zero inner iterations reverts shift cleanly and preserves force balance."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast" gravity="0 0 0"
+                noslip_iterations="8" noslip_tolerance="0">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j0" frictionloss="20"
+                   solimpfriction="0.9 0.9 0.001 0.5 2"/>
+            <geom type="capsule" fromto="0 0 0 2 0 0" size="0.05" mass="100"/>
+            <body pos="2 0 0">
+              <joint name="j1"/>
+              <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02" mass="0.01"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_type},
+    )
+    qfrc_app = np.zeros_like(d.qfrc_applied.numpy())
+    qfrc_app[0, 0] = 10.0
+    d.qfrc_applied.assign(qfrc_app)
+    mjw.forward(m, d)
+
+    mjd.qfrc_applied[0] = 10.0
+    mujoco.mj_forward(mjm, mjd)
+
+    self.assertEqual(int(d.nefc.numpy()[0]), 1)
+    Ma = d.efc.Ma.numpy()[0]
+    qfrc_s = d.qfrc_smooth.numpy()[0]
+    qfrc_c = d.qfrc_constraint.numpy()[0]
+    bal = Ma - qfrc_s - qfrc_c
+    self.assertLess(np.abs(bal).max(), 1e-2)
+    self.assertLessEqual(abs(float(d.efc.force.numpy()[0, 0])), 10.001)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "zero_step.qacc", tol=1e-3)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    solver_type=(SolverType.NEWTON, SolverType.CG),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+  )
+  def test_proximal_mixed_batch_independence(self, solver_type, cone):
+    """Per-world convergence and shift state stay isolated across heterogeneous worlds."""
+    nworld = 4
+    det = types.DeterminismType.ALL
+    _, _, m, d_batch = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="discrete" noslip_iterations="8" noslip_tolerance="1e-6" impratio="1">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1" friction="0.6 0.1 0.01"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_type, "opt.cone": cone, "opt.deterministic": det},
+      nworld=nworld,
+    )
+    # World 0: already equilibrium/resting; World 1: free fall (nefc=0);
+    # World 2: pure sliding; World 3: sticking with lateral force.
+    qpos_b = d_batch.qpos.numpy().copy()
+    qvel_b = d_batch.qvel.numpy().copy()
+    xfrc_b = d_batch.xfrc_applied.numpy().copy()
+    qpos_b[1, 2] = 2.0
+    qvel_b[2, 0] = 8.0
+    qvel_b[2, 1] = -3.0
+    xfrc_b[3, 1, 0] = 3.0
+    d_batch.qpos.assign(qpos_b)
+    d_batch.qvel.assign(qvel_b)
+    d_batch.xfrc_applied.assign(xfrc_b)
+
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d_batch)
+    wp.capture_launch(capture.graph)
+
+    _, _, m1, d1 = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="discrete" noslip_iterations="8" noslip_tolerance="1e-6" impratio="1">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1" friction="0.6 0.1 0.01"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_type, "opt.cone": cone, "opt.deterministic": det},
+      nworld=1,
+    )
+    qws0 = d1.qacc_warmstart.numpy().copy()
+    for w in range(nworld):
+      d1.qpos.assign(qpos_b[w : w + 1])
+      d1.qvel.assign(qvel_b[w : w + 1])
+      d1.xfrc_applied.assign(xfrc_b[w : w + 1])
+      d1.qacc_warmstart.assign(qws0)
+      mjw.forward(m1, d1)
+
+      _assert_eq(d_batch.qacc.numpy()[w], d1.qacc.numpy()[0], f"batch_w{w}.qacc", tol=1e-6)
+      _assert_eq(d_batch.qfrc_constraint.numpy()[w], d1.qfrc_constraint.numpy()[0], f"batch_w{w}.qfrc_c", tol=1e-6)
+      nefc = int(d_batch.nefc.numpy()[w])
+      self.assertEqual(nefc, int(d1.nefc.numpy()[0]))
+      _assert_eq(d_batch.efc.force.numpy()[w, :nefc], d1.efc.force.numpy()[0, :nefc], f"batch_w{w}.efc_force", tol=1e-6)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    condim=(4, 6),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    solver_type=(SolverType.NEWTON, SolverType.CG),
+  )
+  def test_proximal_condim46(self, condim, cone, solver_type):
+    """Tests proximal primal NoSlip on condim 4 and 6 contacts (tangential, torsional, rolling) vs C."""
+    xml = f"""
+    <mujoco>
+      <option timestep="0.002" integrator="discrete" iterations="200" tolerance="1e-6"
+              noslip_iterations="10" noslip_tolerance="0">
+        <flag primalnoslip="enable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="5 5 0.1" condim="{condim}" friction="0.6 0.1 0.02"/>
+        <body pos="0 0 0.1">
+          <freejoint/>
+          <geom type="sphere" size="0.1" mass="1" condim="{condim}" friction="0.6 0.1 0.02"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.cone": cone, "opt.solver": solver_type})
+
+    def run_warp(model_w):
+      dw = mjw.make_data(mjm)
+      for _ in range(5):
+        mjw.step(model_w, dw)
+      dw.qvel.zero_()
+      dw.qacc_warmstart.zero_()
+      xfrc = np.zeros_like(dw.xfrc_applied.numpy())
+      xfrc[0, 1] = [0.2, 0.15, 0.0, 0.0, 0.0, 0.1]
+      dw.xfrc_applied.assign(xfrc)
+      for _ in range(5):
+        mjw.step(model_w, dw)
+      return dw
+
+    m_soft = dataclasses.replace(m, opt=dataclasses.replace(m.opt, noslip_iterations=0))
+    d_soft = run_warp(m_soft)
+    d_prox = run_warp(m)
+
+    for _ in range(5):
+      mujoco.mj_step(mjm, mjd)
+    mjd.qvel[:] = 0.0
+    mjd.qacc_warmstart[:] = 0.0
+    mjd.xfrc_applied[1] = [0.2, 0.15, 0.0, 0.0, 0.0, 0.1]
+    for _ in range(5):
+      mujoco.mj_step(mjm, mjd)
+
+    expected_rows = condim if cone == ConeType.ELLIPTIC else 2 * (condim - 1)
+    nefc = int(d_prox.nefc.numpy()[0])
+    self.assertEqual(nefc, expected_rows)
+    self.assertEqual(nefc, mjd.nefc)
+
+    v_soft = d_soft.qvel.numpy()[0]
+    v_prox = d_prox.qvel.numpy()[0]
+    r = 0.1
+    tan_soft = np.hypot(v_soft[0] - r * v_soft[4], v_soft[1] + r * v_soft[3])
+    tan_prox = np.hypot(v_prox[0] - r * v_prox[4], v_prox[1] + r * v_prox[3])
+    self.assertLess(tan_prox, 0.1 * tan_soft)
+    self.assertLess(abs(float(v_prox[5])), 0.5 * abs(float(v_soft[5])))
+    if condim == 6:
+      roll_soft = np.hypot(v_soft[3], v_soft[4])
+      roll_prox = np.hypot(v_prox[3], v_prox[4])
+      self.assertLess(roll_prox, 0.7 * roll_soft)
+
+    _assert_eq(d_prox.qpos.numpy()[0], mjd.qpos, "condim46.qpos", tol=5e-4)
+    _assert_eq(v_prox, mjd.qvel, "condim46.qvel", tol=1e-3)
+    _assert_eq(d_prox.efc.force.numpy()[0, :nefc], mjd.efc_force, "condim46.efc_force", tol=5e-3)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    solver_type=(SolverType.NEWTON, SolverType.CG),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    nbody=(9, 18),
+  )
+  def test_proximal_large_nv(self, solver_type, cone, nbody):
+    """Exercises blocked-dense (32 < nv <= 96) and sparse-tile (> 96) Newton Cholesky paths."""
+    bodies = "".join(
+      f'<body name="b{i}" pos="{i * 0.15} 0 {0.049 if i < 4 else 0.5}"><freejoint/>'
+      f'<geom type="box" size="0.04 0.04 0.05" mass="0.5" friction="0.6 0.2 0.01"/></body>'
+      for i in range(nbody)
+    )
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.004" tolerance="1e-6" noslip_iterations="4" noslip_tolerance="1e-6" impratio="2">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.2 0.01"/>
+          {bodies}
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_type, "opt.cone": cone, "opt.integrator": mujoco.mjtIntegrator.mjINT_DISCRETE},
+      nconmax=32,
+      njmax=128,
+    )
+    if nbody == 9:
+      self.assertGreater(m.nv, types.H_ONE_TILE_MAX)
+      self.assertLessEqual(m.nv, solver._SPARSE_BLOCK_CHOLESKY_DIM)
+    else:
+      self.assertGreater(m.nv, solver._SPARSE_BLOCK_CHOLESKY_DIM)
+    xfrc = np.zeros_like(d.xfrc_applied.numpy())
+    xfrc[0, 1:5, 0] = 1.5
+    d.xfrc_applied.assign(xfrc)
+    mjw.forward(m, d)
+
+    mjd.xfrc_applied[1:5, 0] = 1.5
+    mujoco.mj_forward(mjm, mjd)
+    # float32 CG reaches ~1.5% variance vs float64 C on stiff pyramidal contacts even without proximal
+    tol = 2e-2 if solver_type == SolverType.CG else 1.5e-3
+    _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "large_nv.qfrc_c", tol=tol)
+    qa = d.qacc.numpy()[0]
+    dt = mjm.opt.timestep
+    for b in range(4):
+      self.assertLess(abs((float(qa[6 * b]) - 0.05 * float(qa[6 * b + 4])) * dt), 1e-5)
+    if solver_type == SolverType.NEWTON and cone == ConeType.PYRAMIDAL:
+      # Back corners sit on the pyramidal facet (f3 == 0), so Warp without predictor exits at outer=2
+      # with smaller contact slip than C (outer=4); at noslip_tolerance=0 both reach the same fixed point.
+      mjm0, mjd0, m0, d0 = test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <option timestep="0.004" tolerance="1e-6" noslip_iterations="20" noslip_tolerance="0"
+                  impratio="2" solver="Newton" cone="pyramidal" integrator="discrete">
+            <flag primalnoslip="enable"/>
+          </option>
+          <worldbody>
+            <geom type="plane" size="5 5 0.1" friction="0.6 0.2 0.01"/>
+            {bodies}
+          </worldbody>
+        </mujoco>
+        """,
+        nconmax=32,
+        njmax=128,
+      )
+      mjd0.xfrc_applied[1:5, 0] = 1.5
+      mujoco.mj_forward(mjm0, mjd0)
+      d0.xfrc_applied.assign(xfrc)
+      mjw.forward(m0, d0)
+      _assert_eq(d0.qacc.numpy()[0], mjd0.qacc, "large_nv.noslip_tol0.qacc", tol=1e-4)
+    else:
+      _assert_eq(qa, mjd.qacc, "large_nv.qacc", tol=tol)
+
+  def test_proximal_flag_clear_unchanged(self):
+    """When EnableBit.PRIMALNOSLIP is clear, captured graph has zero proximal kernels."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.004" integrator="implicitfast" noslip_iterations="3" solver="Newton" cone="elliptic"/>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertFalse(m.opt.enableflags & types.EnableBit.PRIMALNOSLIP)
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    wp.capture_launch(capture.graph)
+    mujoco.mj_step(mjm, mjd)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "flag_clear.qacc", tol=_NOSLIP_TOLERANCE)
+
+    with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
+      dot_path = tf.name
+    try:
+      wp.capture_debug_dot_print(capture.graph, dot_path, verbose=True)
+      with open(dot_path) as f:
+        dot_text = f.read()
+      self.assertNotIn("_prox_", dot_text)
+    finally:
+      if os.path.exists(dot_path):
+        os.remove(dot_path)
+
+    # Incremental Newton (pyramidal): verify exact solver graph node/edge counts match stock.
+    _, _, m_inc, d_inc = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.004" integrator="implicitfast" noslip_iterations="3" solver="Newton" cone="pyramidal"/>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertTrue(solver._use_incremental(m_inc))
+    mjw.forward(m_inc, d_inc)
+    with wp.ScopedCapture() as capture_inc:
+      mjw.solve(m_inc, d_inc)
+    with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
+      dot_path_inc = tf.name
+    try:
+      wp.capture_debug_dot_print(capture_inc.graph, dot_path_inc, verbose=True)
+      with open(dot_path_inc) as f:
+        dot_inc = f.read()
+      self.assertNotIn("_prox_", dot_inc)
+      self.assertEqual(len(re.findall(r'label="([^"]+)"', dot_inc)), 89)
+      self.assertEqual(len(re.findall(r"->", dot_inc)), 86)
+    finally:
+      if os.path.exists(dot_path_inc):
+        os.remove(dot_path_inc)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    noslip_iterations=(1, 2, 5),
+    iterations=(2, 100),
+  )
+  def test_proximal_repro_cap2_newton(self, jacobian, noslip_iterations, iterations):
+    """Post-shift Newton solve keeps qfrc_constraint == J^T f, respects iteration cap, and matches C solution."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.005" integrator="implicitfast" solver="Newton" cone="pyramidal"
+                tolerance="1e-6" iterations="{iterations}" noslip_iterations="{noslip_iterations}" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide" axis="1 0 0" frictionloss="5.0" solimpfriction="0.8 0.8 0.001 0.5 2"/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1.0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian},
+    )
+    d.qfrc_applied.assign(np.array([[4.8]], dtype=np.float32))
+    mjd.qfrc_applied[0] = 4.8
+    mjw.forward(m, d)
+    mujoco.mj_forward(mjm, mjd)
+
+    nefc = int(d.nefc.numpy()[0])
+    self.assertGreater(nefc, 0)
+    if m.is_sparse:
+      J = np.zeros((nefc, m.nv), dtype=np.float64)
+      rownnz = d.efc.J_rownnz.numpy()[0]
+      rowadr = d.efc.J_rowadr.numpy()[0]
+      colind = d.efc.J_colind.numpy()[0, 0]
+      jval = d.efc.J.numpy()[0, 0]
+      for r in range(nefc):
+        adr = int(rowadr[r])
+        for k in range(int(rownnz[r])):
+          J[r, int(colind[adr + k])] = float(jval[adr + k])
+    else:
+      J = d.efc.J.numpy()[0, :nefc, : m.nv].astype(np.float64)
+    qfrc_jtf = J.T @ d.efc.force.numpy()[0, :nefc].astype(np.float64)
+    _assert_eq(d.qfrc_constraint.numpy()[0], qfrc_jtf, "repro.qfrc_jtf", tol=5e-4)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "repro.qacc", tol=5e-4)
+    _assert_eq(d.efc.force.numpy()[0, :nefc], mjd.efc_force[:nefc], "repro.efc_force", tol=5e-4)
+    self.assertEqual(int(d.efc.state.numpy()[0, 0]), types.ConstraintState.QUADRATIC.value)
+    self.assertLessEqual(int(d.solver_niter.numpy()[0]), iterations)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
+  def test_proximal_graph_conditional_false_cap(self, jacobian):
+    """graph_conditional=False matches graph_conditional=True and respects iterations=1 cap."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="implicitfast" solver="Newton" cone="pyramidal"
+                tolerance="1e-6" iterations="1" noslip_iterations="5" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide" axis="1 0 0" frictionloss="5.0" solimpfriction="0.5 0.5 0.001 0.5 2"/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1.0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian, "opt.graph_conditional": False},
+    )
+    d.qfrc_applied.assign(np.array([[4.5]], dtype=np.float32))
+    mjd.qfrc_applied[0] = 4.5
+    mjw.forward(m, d)
+    mujoco.mj_forward(mjm, mjd)
+
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "gc_false.qacc", tol=5e-4)
+    _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "gc_false.qfrc_c", tol=5e-4)
+    nefc = int(d.nefc.numpy()[0])
+    _assert_eq(d.efc.force.numpy()[0, :nefc], mjd.efc_force[:nefc], "gc_false.efc_force", tol=5e-4)
+    self.assertEqual(int(d.efc.state.numpy()[0, 0]), types.ConstraintState.QUADRATIC.value)
+    self.assertLessEqual(int(d.solver_niter.numpy()[0]), 1)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.parameters(SolverType.NEWTON, SolverType.CG)
+  def test_proximal_alpha_zero_no_niter_increment(self, solver_type):
+    """alpha == 0.0 does not falsely increment solver_niter at opt.iterations=1."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast" gravity="0 0 0"
+                iterations="1" noslip_iterations="5" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide" axis="1 0 0" frictionloss="10"/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_type},
+    )
+    d.qfrc_applied.assign(np.array([[100.0]], dtype=np.float32))
+    mjd.qfrc_applied[0] = 100.0
+    mjw.forward(m, d)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertLessEqual(int(d.solver_niter.numpy()[0]), 1)
+    self.assertEqual(int(d.solver_niter.numpy()[0]), int(mjd.solver_niter[0]))
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "alpha0.qacc", tol=1e-3)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
+  def test_proximal_need_polish_incremental_and_search_unchanged(self, jacobian):
+    """Incremental Newton need_polish rebuilds qfrc/grad/search and leaves converged worlds untouched."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="discrete" solver="Newton" cone="pyramidal"
+                impratio="1" tolerance="1e-6" noslip_iterations="5" noslip_tolerance="1e-4">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.6 0.01"/>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1.0" friction="0.6 0.6 0.01"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian},
+      nworld=2,
+    )
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    d.solver_niter.fill_(-1)
+    xfrc = np.zeros_like(d.xfrc_applied.numpy())
+    xfrc[1, 1, 0] = 5.0
+    d.xfrc_applied.assign(xfrc)
+    mjw.forward(m, d)
+
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.xfrc_applied[1, 0] = 5.0 if w == 1 else 0.0
+      mujoco.mj_forward(mjm, mjd_w)
+      _assert_eq(d.qacc.numpy()[w], mjd_w.qacc, f"polish_w{w}.qacc", tol=1e-3)
+      _assert_eq(d.qfrc_constraint.numpy()[w], mjd_w.qfrc_constraint, f"polish_w{w}.qfrc_c", tol=1e-3)
+
+  @_SKIP_PRIMALNOSLIP
+  def test_proximal_cg_box_stack_stability(self):
+    """Hager-Zhang CG keeps stacked boxes on an incline settled across noslip_iterations=5."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="discrete" solver="CG" cone="elliptic"
+                impratio="1" tolerance="1e-6" noslip_iterations="5" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" euler="0 15 0" friction="0.6 0.6 0.01"/>
+          <body pos="0 0 0.055" euler="0 15 0">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1.0" friction="0.6 0.6 0.01"/>
+          </body>
+          <body pos="0.026 0 0.150" euler="0 15 0">
+            <freejoint/>
+            <geom type="box" size="0.045 0.045 0.045" mass="1.0" friction="0.6 0.6 0.01"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=5,
+    )
+    # World 0: exact flat drop; worlds 1-4: small deterministic horizontal offsets (+-2.5e-4 m).
+    qpos_init = d.qpos.numpy().copy()
+    rng = np.random.default_rng(0)
+    for w in range(1, 5):
+      qpos_init[w, :2] += rng.uniform(-2.5e-4, 2.5e-4, size=2)
+      qpos_init[w, 7:9] += rng.uniform(-2.5e-4, 2.5e-4, size=2)
+    d.qpos.assign(qpos_init)
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    d.qpos.assign(qpos_init)
+    d.qvel.zero_()
+    d.qacc_warmstart.zero_()
+
+    pos50 = None
+    v_window = []
+    max_niter = 0
+    for step in range(250):
+      wp.capture_launch(capture.graph)
+      niter = int(d.solver_niter.numpy().max())
+      if niter > max_niter:
+        max_niter = niter
+      if step == 49:
+        q = d.qpos.numpy()
+        pos50 = np.concatenate([q[:, :3], q[:, 7:10]], axis=1).copy()
+      if step >= 150:
+        v_window.append(d.qvel.numpy().copy())
+    q_end = d.qpos.numpy()
+    pos250 = np.concatenate([q_end[:, :3], q_end[:, 7:10]], axis=1)
+    drift = np.max(np.abs(pos250 - pos50), axis=1)
+    v_arr = np.stack(v_window, axis=0)
+    rms_v = np.sqrt(np.mean(np.max(np.abs(v_arr), axis=2) ** 2, axis=0))
+    self.assertTrue(np.all(np.isfinite(q_end)))
+    self.assertTrue(np.all(np.isfinite(v_arr)))
+    self.assertLess(max_niter, mjm.opt.iterations)
+    for w in range(5):
+      self.assertLess(float(drift[w]), 2e-4, f"world {w} post-settle drift")
+      self.assertLess(float(rms_v[w]), 5e-4, f"world {w} windowed rms |qvel|")
+
+  @_SKIP_PRIMALNOSLIP
+  def test_proximal_cg_shared_update(self):
+    """Shared CG update (proximal=True) uses HZ+ beta >= 0 and skips niter increment on alpha == 0."""
+    solver_niter = wp.zeros(3, dtype=int)
+    nsolving = wp.array([3], dtype=int)
+    done = wp.zeros(3, dtype=bool)
+    overflow = wp.zeros(3, dtype=int)
+    search_dot = wp.full(3, wp.inf, dtype=float)
+
+    grad = wp.array([[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]], dtype=float)
+    prev_grad = wp.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]], dtype=float)
+    Mgrad = wp.array([[4.0, 4.0], [4.0, 4.0], [4.0, 4.0]], dtype=float)
+    prev_Mgrad = wp.array([[2.0, 4.0], [2.0, 4.0], [2.0, 4.0]], dtype=float)
+    search = wp.array([[2.0, -1.5], [2.0, 1.0], [2.0, 1.0]], dtype=float)
+    alpha = wp.array([1.0, 1.0, 0.0], dtype=float)
+
+    wp.launch_tiled(
+      solver._solve_search_update_cg_tiled(types.OverflowType.NONE, True),
+      dim=3,
+      inputs=[
+        2,
+        wp.array([1.0e-6], dtype=float),
+        100,
+        wp.ones(3, dtype=float),
+        grad,
+        Mgrad,
+        prev_grad,
+        prev_Mgrad,
+        search,
+        wp.ones(3, dtype=float),
+        alpha,
+        done,
+      ],
+      outputs=[solver_niter, overflow, search, search_dot, prev_grad, prev_Mgrad, nsolving, done],
+      block_dim=32,
+    )
+
+    # World 0: HZ beta = 1.0; World 1: negative beta_hz = -4.0 clamped to 0 (HZ+); World 2: alpha == 0 exits without niter++
+    np.testing.assert_allclose(search.numpy()[0], [-2.0, -5.5], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(search.numpy()[1], [-4.0, -4.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(solver_niter.numpy(), [1, 1, 0])
+    np.testing.assert_array_equal(done.numpy(), [False, False, True])
+    self.assertEqual(int(nsolving.numpy()[0]), 2)
+
+  @_SKIP_PRIMALNOSLIP
+  def test_proximal_sparse_tiles_zero_change_polish(self):
+    """Sparse-tile (nv > 96, not tile-full) zero-change polish reuses hfactor and leaves skipped worlds untouched."""
+    bodies = "".join(
+      f'<body name="b{i}" pos="{i * 0.15} 0 {0.049 if i < 4 else 0.5}"><freejoint/>'
+      f'<geom type="box" size="0.04 0.04 0.05" mass="0.5" friction="0.6 0.2 0.01"/></body>'
+      for i in range(18)
+    )
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.004" jacobian="sparse" solver="Newton" cone="pyramidal"
+                noslip_iterations="2">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.2 0.01"/>
+          {bodies}
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=64,
+      njmax=256,
+    )
+    self.assertGreater(m.nv, solver._SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m.M_tile_full)
+
+    ctx = solver.create_solver_context(m, d, inplace_cholesky=True)
+    solver.init_context(m, d, ctx, grad=False)
+    solver._update_gradient(m, d, ctx)
+    expected_search0 = ctx.search.numpy()[0].copy()
+
+    # Poison world 0's ctx.h (must NOT be refactorized when quad_changed_count[0] == 0)
+    h_np = ctx.h.numpy()
+    h_np[0] = np.nan
+    ctx.h.assign(h_np)
+
+    # Perturb skipped world 1's grad and search so removing ctx_done_in guards in
+    # _prepare_h_rhs_work or the sparse-tile solve is detected.
+    grad_np = ctx.grad.numpy()
+    grad_np[1] = 123.0
+    ctx.grad.assign(grad_np)
+    s_np = ctx.search.numpy()
+    s_np[1] = -99.0
+    ctx.search.assign(s_np)
+
+    # Snapshot world 1's sparse-tile buffers (must NOT be clobbered when done[1] == True)
+    hf_before = ctx.hfactor.numpy()[1].copy()
+    rm_before = ctx.h_row_mask.numpy()[1].copy()
+    cm_before = ctx.h_col_mask.numpy()[1].copy()
+    td_before = ctx.h_tile_is_diag.numpy()[1].copy()
+    rhs_before = ctx.h_rhs_work.numpy()[1].copy()
+    s1_before = ctx.search.numpy()[1].copy()
+
+    done_mask = wp.array([False, True], dtype=bool)
+    zero_qc = wp.zeros(2, dtype=int)
+    polish_ctx = dataclasses.replace(ctx, done=done_mask, quad_changed_count=zero_qc)
+    solver._cholesky_factorize_solve(m, d, polish_ctx, skip_unchanged=True, skip_noflip=False)
+
+    np.testing.assert_allclose(ctx.search.numpy()[0], expected_search0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(ctx.hfactor.numpy()[1], hf_before)
+    np.testing.assert_array_equal(ctx.h_row_mask.numpy()[1], rm_before)
+    np.testing.assert_array_equal(ctx.h_col_mask.numpy()[1], cm_before)
+    np.testing.assert_array_equal(ctx.h_tile_is_diag.numpy()[1], td_before)
+    np.testing.assert_array_equal(ctx.h_rhs_work.numpy()[1], rhs_before)
+    np.testing.assert_array_equal(ctx.search.numpy()[1], s1_before)
+
+  @_SKIP_PRIMALNOSLIP
+  def test_proximal_newton_zero_tol_negative_decrement(self):
+    """Negative float32 newton_decrement roundoff is clamped to 0 so tolerance == 0 does not stop early."""
+    done = wp.zeros(1, dtype=bool)
+    nsolving = wp.array([1], dtype=int)
+    wp.launch(
+      solver._solve_done(0, True),
+      dim=1,
+      inputs=[
+        wp.array([0.0], dtype=float),
+        100,
+        wp.array([1.0], dtype=float),
+        wp.array([1.0], dtype=float),
+        wp.array([-1e-7], dtype=float),
+        wp.array([1.0], dtype=float),
+        wp.array([1.0], dtype=float),
+        done,
+      ],
+      outputs=[
+        wp.zeros(1, dtype=int),
+        wp.zeros(1, dtype=int),
+        nsolving,
+        done,
+      ],
+    )
+    self.assertFalse(bool(done.numpy()[0]))
+    self.assertEqual(int(nsolving.numpy()[0]), 1)
+
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" cone="elliptic" noslip_iterations="2" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1" friction="0.6 0.1 0.01"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m.opt.tolerance.fill_(0.0)
+    xfrc = np.zeros_like(d.xfrc_applied.numpy())
+    xfrc[0, 1, 0] = 2.0
+    d.xfrc_applied.assign(xfrc)
+    mjw.forward(m, d)
+    mjd.xfrc_applied[1, 0] = 2.0
+    mujoco.mj_forward(mjm, mjd)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "zero_tol.qacc", tol=1e-3)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    sleep=(False, True),
+  )
+  def test_proximal_stale_efc_padding_nan(self, cone, sleep):
+    """Stale NaNs in efc.J/D/force/state padding rows >= nefc must not poison primal NoSlip."""
+    mjm, mjd, m, d_ref = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="dense" noslip_iterations="5" noslip_tolerance="1e-6" gravity="2 0 -9.81">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body pos="0 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={
+        "opt.cone": cone,
+        "opt.enableflags": int(types.EnableBit.PRIMALNOSLIP | (types.EnableBit.SLEEP if sleep else 0)),
+      },
+    )
+    d_tst = mjw.put_data(mjm, mjd)
+    mjw.forward(m, d_tst)
+    nefc = int(d_tst.nefc.numpy()[0])
+    self.assertGreater(nefc, 0)
+    self.assertLess(nefc, d_tst.efc.J.shape[1])
+
+    J_np = d_tst.efc.J.numpy()
+    J_np[:, nefc:, :] = np.nan
+    d_tst.efc.J.assign(J_np)
+    if sleep:
+      d_tst.cJ.fill_(np.nan)
+    D_np = d_tst.efc.D.numpy()
+    D_np[:, nefc:] = np.nan
+    d_tst.efc.D.assign(D_np)
+    f_np = d_tst.efc.force.numpy()
+    f_np[:, nefc:] = np.nan
+    d_tst.efc.force.assign(f_np)
+    st_np = d_tst.efc.state.numpy()
+    st_np[:, nefc:] = int(types.ConstraintState.QUADRATIC)
+    d_tst.efc.state.assign(st_np)
+
+    mjw.step(m, d_ref)
+    mjw.step(m, d_tst)
+    np.testing.assert_allclose(d_tst.qacc.numpy(), d_ref.qacc.numpy(), atol=1e-6, rtol=1e-6, equal_nan=False)
+    np.testing.assert_allclose(d_tst.qpos.numpy(), d_ref.qpos.numpy(), atol=1e-6, rtol=1e-6, equal_nan=False)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.named_parameters(
+    ("discrete_dense_pyr", mujoco.mjtIntegrator.mjINT_DISCRETE, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.PYRAMIDAL, False),
+    ("discrete_dense_ell", mujoco.mjtIntegrator.mjINT_DISCRETE, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.ELLIPTIC, False),
+    ("discrete_sparse_tile", mujoco.mjtIntegrator.mjINT_DISCRETE, mujoco.mjtJacobian.mjJAC_SPARSE, ConeType.PYRAMIDAL, True),
+    ("ifast_compact_pyr", mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.PYRAMIDAL, False),
+  )
+  def test_proximal_sleep_asleep_M_nan(self, integrator, jacobian, cone, blocked_cholesky):
+    """NaN in frozen M of asleep trees under sleep + primalnoslip must not poison awake or asleep DOFs."""
+    if blocked_cholesky:
+      asleep_bodies = "\n".join(
+        f'<body name="p{i}" pos="{i * 0.5} 0 2"><joint axis="0 1 0"/>'
+        f'<geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.02"/></body>'
+        for i in range(97)
+      )
+      xml = f"""
+      <mujoco>
+        <option sleep_tolerance="1e-1" noslip_iterations="5" noslip_tolerance="1e-6" gravity="2 0 -9.81">
+          <flag sleep="enable" primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="50 50 0.1" friction="0.6 0.1 0.01"/>
+          {asleep_bodies}
+          <body name="box" pos="-2 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    else:
+      xml = """
+      <mujoco>
+        <option sleep_tolerance="1e-1" noslip_iterations="5" noslip_tolerance="1e-6" gravity="2 0 -9.81">
+          <flag sleep="enable" primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
+          <body name="pend" pos="0 0 2">
+            <joint name="pj0" axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.05"/>
+            <body pos="0 0 -0.5">
+              <joint name="pj1" axis="0 1 0"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.05"/>
+            </body>
+          </body>
+          <body name="box" pos="2 0 0.049">
+            <freejoint/>
+            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t_sleep" stiffness="5.0" damping="1.0">
+            <joint joint="pj0" coef="1.0"/>
+            <joint joint="pj1" coef="-1.0"/>
+          </fixed>
+        </tendon>
+      </mujoco>
+      """
+    mjm, mjd, m, _ = test_data.fixture(
+      xml=xml,
+      overrides={"opt.integrator": integrator, "opt.jacobian": jacobian, "opt.cone": cone},
+    )
+    if blocked_cholesky:
+      self.assertGreater(m.nv, solver._SPARSE_BLOCK_CHOLESKY_DIM)
+
+    awake_tree = mjm.ntree - 1
+    asleep_dofs = [dof for dof in range(mjm.nv) if mjm.dof_treeid[dof] < awake_tree]
+    awake_dofs = [dof for dof in range(mjm.nv) if mjm.dof_treeid[dof] == awake_tree]
+    for _ in range(100):
+      mjd.qvel[awake_dofs[0]] = 0.5
+      mujoco.mj_step(mjm, mjd)
+      if np.all(mjd.tree_asleep[:awake_tree] >= 0) and mjd.tree_asleep[awake_tree] < 0 and mjd.nefc > 0:
+        break
+
+    d_ref = mjw.put_data(mjm, mjd)
+    d_tst = mjw.put_data(mjm, mjd)
+    self.assertTrue(np.all(d_ref.tree_awake.numpy()[0, :awake_tree] == 0))
+    self.assertEqual(int(d_ref.tree_awake.numpy()[0, awake_tree]), 1)
+
+    M_np = d_tst.M.numpy()
+    for dof in asleep_dofs:
+      rowadr = int(mjm.M_rowadr[dof])
+      rownnz = int(mjm.M_rownnz[dof])
+      M_np[:, rowadr : rowadr + rownnz] = np.nan
+    d_tst.M.assign(M_np)
+
+    mjw.step(m, d_ref)
+    mjw.step(m, d_tst)
+    self.assertGreater(int(d_ref.nefc.numpy()[0]), 0)
+    self.assertGreater(int(d_ref.solver_niter.numpy()[0]), 0)
+    np.testing.assert_allclose(
+      d_tst.qacc.numpy()[:, awake_dofs], d_ref.qacc.numpy()[:, awake_dofs], atol=1e-6, rtol=1e-6, equal_nan=False
+    )
+    np.testing.assert_array_equal(d_tst.qacc.numpy()[:, asleep_dofs], np.zeros((d_tst.nworld, len(asleep_dofs))))
 
 
 if __name__ == "__main__":

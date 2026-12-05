@@ -389,6 +389,7 @@ class EnableBit(enum.IntFlag):
     SLEEP: sleeping
     SPECULATIVE: speculative contact detection
     IPC: IPC flex contact mode of the discrete integrator
+    PRIMALNOSLIP: primal NoSlip solver for Newton and CG
   """
 
   ENERGY = mujoco.mjtEnableBit.mjENBL_ENERGY
@@ -396,6 +397,8 @@ class EnableBit(enum.IntFlag):
   SLEEP = mujoco.mjtEnableBit.mjENBL_SLEEP
   SPECULATIVE = mujoco.mjtEnableBit.mjENBL_SPECULATIVE
   IPC = mujoco.mjtEnableBit.mjENBL_IPC
+  # TODO(team): use mujoco.mjtEnableBit.mjENBL_PRIMALNOSLIP when mujoco>=4.1.1 is required
+  PRIMALNOSLIP = 1 << 8
   # unsupported: OVERRIDE, FWDINV, ISLAND, DIAGEXACT
 
 

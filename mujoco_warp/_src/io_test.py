@@ -1771,6 +1771,25 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.wrap_chain_adr.numpy(), [0])
     self.assertEqual(m.max_wrap_chain, 2)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required (4.1.1.dev* sorts below 4.1.1 in check_version).
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0"),
+    "Requires MuJoCo >= 4.1.1",
+  )
+  def test_primalnoslip_enableflag(self):
+    self.assertEqual(types.EnableBit.PRIMALNOSLIP, mujoco.mjtEnableBit.mjENBL_PRIMALNOSLIP)
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option noslip_iterations="1" integrator="discrete">
+          <flag primalnoslip="enable"/>
+        </option>
+      </mujoco>
+      """
+    )
+    self.assertTrue(m.opt.enableflags & types.EnableBit.PRIMALNOSLIP)
+    self.assertEqual(m.opt.noslip_iterations, 1)
+
   def test_noslip_options(self):
     _, _, m, _ = test_data.fixture(
       xml="""
