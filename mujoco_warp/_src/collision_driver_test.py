@@ -2198,6 +2198,7 @@ class CollisionTest(parameterized.TestCase):
     self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
 
   def test_hfield_maxconpair(self):
+    """Tests that contacts are selected from every prism when more than MJ_MAXCONPAIR collide."""
     _XML = """
     <mujoco>
       <asset>
@@ -2218,10 +2219,54 @@ class CollisionTest(parameterized.TestCase):
 
     _, _, m, d = test_data.fixture(xml=_XML, keyframe=0)
 
+    d.contact.pos.fill_(wp.inf)
+
     mjw.collision(m, d)
 
     np.testing.assert_equal(d.nacon.numpy()[0], 4)
-    self.assertTrue(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+    self.assertFalse(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+
+    # the box covers the height field: the contacts reach all of its sides, not only its first rows
+    pos = d.contact.pos.numpy()[:4, :2]
+    cell = 0.2 / 9
+    np.testing.assert_allclose(pos.min(axis=0), -0.1, atol=cell)
+    np.testing.assert_allclose(pos.max(axis=0), 0.1, atol=cell)
+
+  def test_hfield_fine_box(self):
+    """Tests that a box on a fine height field gets contacts at all of its sides."""
+    # 2 cm cells: the box rests on about 1800 prisms, far more than MJ_MAXCONPAIR.
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <hfield name="hfield" nrow="101" ncol="101" size="1 1 .1 .1"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="hfield"/>
+          <body pos="0 0 .2995">
+            <freejoint/>
+            <geom type="box" size=".3 .3 .3"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    d.nacon.fill_(-1)
+    d.overflow.zero_()
+    d.contact.pos.fill_(wp.inf)
+
+    mjw.collision(m, d)
+
+    nacon = d.nacon.numpy()[0]
+    np.testing.assert_equal(nacon, 4)
+    self.assertFalse(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+
+    # contacts at every side of the box, so that it rests flat instead of tipping over one edge
+    pos = d.contact.pos.numpy()[:nacon, :2]
+    cell = 2.0 / 100
+    np.testing.assert_allclose(pos.min(axis=0), -0.3, atol=2 * cell)
+    np.testing.assert_allclose(pos.max(axis=0), 0.3, atol=2 * cell)
 
   @parameterized.parameters(1, 2)
   def test_hfield_sparse_subgrid_contacts(self, nworld):
@@ -2255,13 +2300,21 @@ class CollisionTest(parameterized.TestCase):
 
     d.nacon.fill_(-1)
     d.overflow.zero_()
+    d.contact.pos.fill_(wp.inf)
 
     mjw.collision(m, d)
 
     nacon = d.nacon.numpy()[0]
     np.testing.assert_equal(nacon, 4)
     np.testing.assert_equal(d.contact.worldid.numpy()[:nacon], 0)
-    self.assertTrue(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+    self.assertFalse(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
+
+    # the contacts reach both ends of the box, not only the end that is scanned first
+    pos = d.contact.pos.numpy()[:nacon, :2]
+    end = 0.9 * np.sqrt(0.5)
+    cell = 2.0 / 39
+    np.testing.assert_allclose(pos.min(axis=0), -end, atol=cell)
+    np.testing.assert_allclose(pos.max(axis=0), end, atol=cell)
 
     if nworld == 2:
       self.assertFalse(d.overflow.numpy()[1] & types.OverflowType.HFIELD)
