@@ -30,6 +30,11 @@ from mujoco_warp import test_data
 from mujoco_warp._src.set_const import set_length_range
 
 
+@wp.kernel
+def _workspace_set_condition(control: wp.array[int], condition: wp.array[int]):
+  condition[0] = control[0]
+
+
 def _assert_eq(a, b, name):
   tol = 5e-4
   err_msg = f"mismatch: {name}"
@@ -59,6 +64,86 @@ def _setconst_output_fields(*groups: str, pure_only: bool = False) -> frozenset[
     and any(access[i] == mujoco.mjSC_OUT if pure_only else (access[i] & mujoco.mjSC_OUT) for i in indices)
     and _is_batched_model_field(name)
   )
+
+
+def _workspace_fixture(sparse=False):
+  branches = '<body pos=".15 0 .2"><joint axis="0 1 0"/><geom size=".02" mass=".1" contype="0" conaffinity="0"/></body>' * (
+    59 if sparse else 0
+  )
+  batch_sizes = {name: 2 for name in mujoco.MjModel._setconst_fields if _is_batched_model_field(name)}
+  _, _, m, d = test_data.fixture(
+    xml=f"""
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="2 2 .1"/>
+        <body name="mocap" mocap="true" pos=".2 0 .5"><site name="a"/></body>
+        <body name="root" pos="0 0 .09">
+          <freejoint/>
+          <geom name="wrap" type="sphere" size=".1" mass="1"/>
+          <site name="side" pos=".2 0 0"/>
+          <camera pos=".1 .2 .3"/>
+          <light pos=".1 .2 .4"/>
+          <body name="tip" pos="0 0 .25">
+            <joint name="hinge" axis="0 1 0"/>
+            <geom size=".04" mass=".5"/>
+            <site name="b" pos=".1 0 .1"/>
+          </body>
+          {branches}
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial name="rope">
+          <site site="a"/><geom geom="wrap" sidesite="side"/><site site="b"/>
+        </spatial>
+        <spatial armature=".01"><site site="a"/><site site="b"/></spatial>
+      </tendon>
+      <equality><connect body1="root" body2="tip" anchor="0 0 .2"/></equality>
+      <actuator><motor joint="hinge"/><motor tendon="rope"/><adhesion body="root" ctrlrange="0 1"/></actuator>
+    </mujoco>
+    """,
+    nworld=2,
+    batch_sizes=batch_sizes,
+  )
+  return m, d
+
+
+def _workspace_set_inputs(m, d, phase):
+  qpos0 = m.qpos0.numpy().copy()
+  qpos0[:, 0] = [0.02 * phase, -0.03 * phase]
+  qpos0[:, 7:] = np.array([0.1 * phase, -0.15 * phase], dtype=np.float32)[:, None]
+  m.qpos0.assign(qpos0)
+  m.dof_armature.assign(np.full(m.dof_armature.shape, 0.05 * phase, dtype=np.float32))
+  mass = m.body_mass.numpy().copy()
+  mass[:, 1:] *= np.array([1.1, 1.2], dtype=np.float32)[:, None]
+  m.body_mass.assign(mass)
+  inertia = m.body_inertia.numpy().copy()
+  inertia[:, 1:] *= np.array([1.05, 1.08], dtype=np.float32)[:, None, None]
+  m.body_inertia.assign(inertia)
+  tendon_armature = m.tendon_armature.numpy().copy()
+  tendon_armature[:, 1] = [0.01 * phase, 0.02 * phase]
+  m.tendon_armature.assign(tendon_armature)
+  gear = m.actuator_gear.numpy().copy()
+  gear[:, 0, 0] = [1.0 + 0.1 * phase, 1.0 + 0.2 * phase]
+  m.actuator_gear.assign(gear)
+  size = m.geom_size.numpy().copy()
+  size[:, 1:] *= np.array([1.02, 1.03], dtype=np.float32)[:, None, None]
+  m.geom_size.assign(size)
+  qpos = qpos0.copy()
+  qpos[:, 0] += 0.04
+  qpos[:, 7:] += 0.07
+  d.qpos.assign(qpos)
+  mocap = d.mocap_pos.numpy().copy()
+  mocap[:, 0, 1] = [0.1 * phase, -0.1 * phase]
+  d.mocap_pos.assign(mocap)
+
+
+def _workspace_outputs(m):
+  return {name: getattr(m, name).numpy().copy() for name in _setconst_output_fields() | {"flg_gravcomp"}}
+
+
+def _workspace_state(d):
+  names = ("qpos", "mocap_pos", "mocap_quat", "nacon", "xpos", "xquat", "subtree_com", "ten_length")
+  return {name: getattr(d, name).numpy().copy() for name in names}
 
 
 class SetConstTest(parameterized.TestCase):
@@ -781,6 +866,194 @@ class SetConstTest(parameterized.TestCase):
       mjm_val = getattr(mjm, f)
       _assert_eq(getattr(m, f).numpy()[0].reshape(mjm_val.shape), mjm_val, f)
     _assert_eq(m.tendon_lengthspring.numpy()[0], mjm.tendon_lengthspring, "tendon_lengthspring")
+
+  @parameterized.product(
+    groups=(
+      0,
+      mjwarp.SetConstGroup.ALL,
+      mjwarp.SetConstGroup.FIXED,
+      mjwarp.SetConstGroup.KIN0,
+      mjwarp.SetConstGroup.INERT0,
+      mjwarp.SetConstGroup.FIXED | mjwarp.SetConstGroup.KIN0,
+      mjwarp.SetConstGroup.FIXED | mjwarp.SetConstGroup.INERT0,
+      mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0,
+    ),
+    restore=(False, True),
+  )
+  def test_set_const_workspace_matches_allocating(self, groups, restore):
+    reference_m, reference_d = _workspace_fixture()
+    m, d = _workspace_fixture()
+    workspace = mjwarp.SetConstWorkspace(m, d, groups=groups)
+    self.assertGreater(d.nacon.numpy()[0], 0)
+    mjwarp.set_const(m, d, groups=groups, restore=restore, workspace=workspace)
+    mjwarp.set_const(reference_m, reference_d, groups=groups, restore=restore)
+    selected_names = [name for name, flag in _GROUPS if groups & flag]
+    selected = _setconst_output_fields(*selected_names) if selected_names else frozenset()
+    untouched = _setconst_output_fields(pure_only=True) - selected
+
+    for phase in (1, 2):
+      before = _workspace_outputs(reference_m)
+      _workspace_set_inputs(reference_m, reference_d, phase)
+      _workspace_set_inputs(m, d, phase)
+      saved = {
+        name: value for name, value in _workspace_state(d).items() if name in ("qpos", "mocap_pos", "mocap_quat", "nacon")
+      }
+      mjwarp.set_const(reference_m, reference_d, groups=groups, restore=restore)
+      expected = _workspace_outputs(reference_m)
+      if groups & mjwarp.SetConstGroup.FIXED:
+        for name in ("body_subtreemass", "geom_rbound"):
+          self.assertFalse(np.array_equal(before[name], expected[name]), name)
+      if groups & mjwarp.SetConstGroup.KIN0:
+        self.assertFalse(np.array_equal(before["tendon_length0"], expected["tendon_length0"]))
+      if groups & mjwarp.SetConstGroup.INERT0:
+        for name in ("dof_invweight0", "body_invweight0", "tendon_invweight0", "actuator_acc0"):
+          self.assertFalse(np.array_equal(before[name], expected[name]), name)
+      for name in untouched:
+        np.testing.assert_array_equal(expected[name], before[name], err_msg=f"unselected {name}")
+
+      with (
+        mock.patch.object(wp, "empty", side_effect=AssertionError("unexpected empty")),
+        mock.patch.object(wp, "empty_like", side_effect=AssertionError("unexpected empty_like")),
+        mock.patch.object(wp, "zeros", side_effect=AssertionError("unexpected zeros")),
+        mock.patch.object(wp, "clone", side_effect=AssertionError("unexpected clone")),
+      ):
+        mjwarp.set_const(m, d, groups=groups, restore=restore, workspace=workspace)
+      for name, value in expected.items():
+        np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=name)
+      for name, value in _workspace_state(reference_d).items():
+        np.testing.assert_array_equal(getattr(d, name).numpy(), value, err_msg=name)
+      for name, value in saved.items():
+        np.testing.assert_array_equal(getattr(d, name).numpy(), value, err_msg=f"restored {name}")
+
+  def test_set_const_workspace_rejects_unprepared_calls(self):
+    m, d = _workspace_fixture()
+    _, other_d = _workspace_fixture()
+    workspace = mjwarp.SetConstWorkspace(m, d, groups=mjwarp.SetConstGroup.KIN0)
+    before = _workspace_outputs(m)
+    with self.assertRaisesRegex(ValueError, "requested groups"):
+      mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.INERT0, workspace=workspace)
+    with self.assertRaisesRegex(ValueError, "original model and data"):
+      mjwarp.set_const(m, other_d, groups=mjwarp.SetConstGroup.KIN0, workspace=workspace)
+    for name, value in before.items():
+      np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=name)
+
+  def test_set_const_workspace_without_tendons(self):
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco><worldbody><body><joint/><geom size=".1" mass="1"/></body></worldbody></mujoco>
+      """
+    )
+    workspace = mjwarp.SetConstWorkspace(m, d, groups=mjwarp.SetConstGroup.INERT0)
+    before = m.dof_invweight0.numpy().copy()
+    m.dof_armature.fill_(0.1)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.INERT0)
+    expected = _workspace_outputs(m)
+    self.assertFalse(np.array_equal(before, expected["dof_invweight0"]))
+    m.dof_invweight0.fill_(wp.inf)
+    with (
+      mock.patch.object(wp, "empty", side_effect=AssertionError("unexpected empty")),
+      mock.patch.object(wp, "empty_like", side_effect=AssertionError("unexpected empty_like")),
+      mock.patch.object(wp, "zeros", side_effect=AssertionError("unexpected zeros")),
+      mock.patch.object(wp, "clone", side_effect=AssertionError("unexpected clone")),
+    ):
+      mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.INERT0, workspace=workspace)
+    for name, value in expected.items():
+      np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=name)
+
+  @parameterized.parameters(False, True)
+  def test_set_const_workspace_without_dofs(self, with_tendon):
+    tendon = (
+      '<tendon><spatial><site site="a"/><site site="b"/></spatial></tendon>'
+      '<actuator><adhesion body="static" ctrlrange="0 1"/></actuator>'
+      if with_tendon
+      else ""
+    )
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco><worldbody>
+        <site name="a"/>
+        <body name="static" pos="1 0 0"><geom size=".1"/><site name="b" pos=".1 0 0"/></body>
+      </worldbody>{tendon}</mujoco>
+      """
+    )
+    self.assertEqual(m.nv, 0)
+    workspace = mjwarp.SetConstWorkspace(m, d)
+    size = m.geom_size.numpy().copy()
+    size[:, 0] *= 1.5
+    m.geom_size.assign(size)
+    mjwarp.set_const(m, d)
+    expected = _workspace_outputs(m)
+    for name in ("geom_rbound", "body_invweight0", "tendon_invweight0", "actuator_acc0"):
+      getattr(m, name).fill_(wp.inf)
+    with (
+      mock.patch.object(wp, "empty", side_effect=AssertionError("unexpected empty")),
+      mock.patch.object(wp, "empty_like", side_effect=AssertionError("unexpected empty_like")),
+      mock.patch.object(wp, "zeros", side_effect=AssertionError("unexpected zeros")),
+      mock.patch.object(wp, "clone", side_effect=AssertionError("unexpected clone")),
+    ):
+      mjwarp.set_const(m, d, workspace=workspace)
+    for name, value in expected.items():
+      np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=name)
+
+  def test_set_const_workspace_sparse_deterministic(self):
+    m, d = _workspace_fixture(sparse=True)
+    self.assertGreater(d.qLD.shape[1], m.qLD_block_total)
+    m.opt.deterministic |= mjwarp.DeterminismType.ATOMICS
+    workspace = mjwarp.SetConstWorkspace(m, d)
+    for phase in (1, 2):
+      _workspace_set_inputs(m, d, phase)
+      mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.INERT0)
+      expected = _workspace_outputs(m)
+      with (
+        mock.patch.object(wp, "empty", side_effect=AssertionError("unexpected empty")),
+        mock.patch.object(wp, "empty_like", side_effect=AssertionError("unexpected empty_like")),
+        mock.patch.object(wp, "zeros", side_effect=AssertionError("unexpected zeros")),
+        mock.patch.object(wp, "clone", side_effect=AssertionError("unexpected clone")),
+      ):
+        mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.INERT0, workspace=workspace)
+      for name, value in expected.items():
+        np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=name)
+
+  @parameterized.parameters(False, True)
+  def test_set_const_workspace_conditional_graph(self, sparse):
+    if not wp.is_cuda_available() or not wp.is_conditional_graph_supported():
+      self.skipTest("CUDA conditional graphs are unavailable")
+    with wp.ScopedDevice("cuda:0"):
+      reference_m, reference_d = _workspace_fixture(sparse=sparse)
+      m, d = _workspace_fixture(sparse=sparse)
+      if sparse:
+        self.assertGreater(d.qLD.shape[1], m.qLD_block_total)
+        reference_m.opt.deterministic |= mjwarp.DeterminismType.ATOMICS
+        m.opt.deterministic |= mjwarp.DeterminismType.ATOMICS
+      workspace = mjwarp.SetConstWorkspace(m, d)
+      control = wp.ones(1, dtype=int)
+      condition = wp.zeros(1, dtype=int)
+      mjwarp.set_const(reference_m, reference_d)
+      mjwarp.set_const(m, d, workspace=workspace)
+      wp.launch(_workspace_set_condition, dim=1, inputs=[control], outputs=[condition])
+      with wp.ScopedCapture() as capture:
+        wp.launch(_workspace_set_condition, dim=1, inputs=[control], outputs=[condition])
+        wp.capture_if(condition, lambda: mjwarp.set_const(m, d, workspace=workspace))
+
+      for phase in (1, 2):
+        _workspace_set_inputs(reference_m, reference_d, phase)
+        _workspace_set_inputs(m, d, phase)
+        mjwarp.set_const(reference_m, reference_d)
+        expected = _workspace_outputs(reference_m)
+        before = _workspace_outputs(m)
+        before_state = _workspace_state(d)
+        control.zero_()
+        wp.capture_launch(capture.graph)
+        for name, value in before.items():
+          np.testing.assert_array_equal(getattr(m, name).numpy(), value, err_msg=f"disabled {name}")
+        for name, value in before_state.items():
+          np.testing.assert_array_equal(getattr(d, name).numpy(), value, err_msg=f"disabled {name}")
+        control.fill_(1)
+        wp.capture_launch(capture.graph)
+        for name, value in expected.items():
+          np.testing.assert_allclose(getattr(m, name).numpy(), value, rtol=1e-6, atol=1e-6, err_msg=name)
+        for name, value in _workspace_state(reference_d).items():
+          np.testing.assert_allclose(getattr(d, name).numpy(), value, rtol=1e-6, atol=1e-6, err_msg=name)
 
   @parameterized.parameters(
     (mjwarp.SetConstGroup.ALL,),
