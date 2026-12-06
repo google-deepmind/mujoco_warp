@@ -3674,14 +3674,24 @@ def put_data(
   # its sparse-block entries are read by the solve).
   qLD = np.zeros(qld_total, dtype=np.float32)
   if lay["total"]:
-    Mfull = np.zeros((mjm.nv, mjm.nv))
-    mujoco.mju_sym2dense(Mfull, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
     for size, starts in list(lay["scalar_tiles"].items()) + list(lay["gather_tiles"].items()):
       for start in starts:
         off = lay["dof_adr"][start]
         if off < 0:
           continue
-        blk = Mfull[start : start + size, start : start + size]
+        # mju_sym2dense reads the lower triangle of the symmetric CSR matrix.
+        # Extract only this block instead of materializing the whole nv-by-nv matrix.
+        blk = np.zeros((size, size), dtype=np.float64)
+        for r in range(size):
+          row = start + r
+          adr = mjm.M_rowadr[row]
+          nnz = mjm.M_rownnz[row]
+          cols = mjm.M_colind[adr : adr + nnz]
+          inside = (cols >= start) & (cols <= row)
+          cols = cols[inside] - start
+          vals = mjd.M[adr : adr + nnz][inside]
+          blk[r, cols] = vals
+          blk[cols, r] = vals
         if blk.any():
           qLD[off : off + size * size] = np.linalg.cholesky(blk).T.reshape(-1)
   if lay["has_sparse"]:

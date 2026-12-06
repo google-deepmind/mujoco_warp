@@ -17,6 +17,7 @@
 
 import copy
 import dataclasses
+import functools
 import tempfile
 import warnings
 from unittest import mock
@@ -645,6 +646,150 @@ class IOTest(parameterized.TestCase):
     for attr, val in md.__dict__.items():
       if isinstance(val, wp.array):
         self.assertEqual(val.shape, getattr(d, attr).shape, f"{attr} shape mismatch")
+
+  def test_put_data_mixed_mass_factors(self):
+    """Loaded compact, dense, and sparse factors reproduce native solves in different worlds."""
+
+    def chain(n, name):
+      axes = ("1 0 0", "0 1 0", "0 0 1")
+      return (
+        "".join(
+          f'<body pos=".08 .03 .1"><joint name="{name}{i}" axis="{axes[i % 3]}" armature=".05"/>'
+          '<geom type="capsule" fromto="0 0 0 .04 .02 .09" size=".02" mass=".2" '
+          'contype="0" conaffinity="0"/>'
+          for i in range(n)
+        )
+        + "</body>" * n
+      )
+
+    mjm = mujoco.MjModel.from_xml_string(
+      f"""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <body pos="-2 0 1">
+            <joint name="compact" armature=".05"/><geom size=".04"/>
+          </body>
+          <body pos="2 0 1">
+            <freejoint name="free"/>
+            <geom type="box" pos=".02 .03 .01" size=".04 .06 .08" mass="1"/>
+          </body>
+          <body pos="-1 0 1">
+            <joint name="branch" armature=".05"/><geom size=".04"/>
+            {chain(4, "left")}{chain(3, "right")}
+          </body>
+          {chain(65, "long")}
+          <body pos="3 0 1">
+            <freejoint/><geom type="box" pos="-.03 .04 .05" size=".03 .04 .08" mass=".7"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    lay = io.m_block_layout(mjm)
+    self.assertEqual(lay["scalar_tiles"][1], [0])
+    self.assertEqual(len(lay["scalar_tiles"][6]), 2)
+    self.assertEqual(len(lay["gather_tiles"][8]), 1)
+    self.assertTrue(lay["has_sparse"])
+
+    native = [mujoco.MjData(mjm), mujoco.MjData(mjm)]
+    for i, joint_type in enumerate(mjm.jnt_type):
+      if joint_type == mujoco.mjtJoint.mjJNT_HINGE:
+        native[1].qpos[mjm.jnt_qposadr[i]] = 0.25 * np.sin(i)
+    free_qpos = mjm.jnt_qposadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "free")]
+    native[1].qpos[free_qpos + 3 : free_qpos + 7] = [np.cos(0.3), np.sin(0.3), 0, 0]
+    for mjd in native:
+      mujoco.mj_forward(mjm, mjd)
+
+    # Independent dense reference follows the previous conversion, including the entire nC tail.
+    expected = []
+    for mjd in native:
+      full = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sym2dense(full, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      qld = np.zeros(lay["total"] + mjm.nC, dtype=np.float32)
+      for size, starts in list(lay["scalar_tiles"].items()) + list(lay["gather_tiles"].items()):
+        for start in starts:
+          offset = lay["dof_adr"][start]
+          if offset < 0:
+            continue
+          factor = np.linalg.cholesky(full[start : start + size, start : start + size]).T
+          self.assertTrue(np.any(np.triu(factor, 1)))
+          np.testing.assert_array_equal(np.tril(factor, -1), 0)
+          qld[offset : offset + size * size] = factor.reshape(-1)
+      qld[lay["total"] :] = mjd.qLD
+      expected.append(qld)
+    self.assertFalse(np.array_equal(expected[0], expected[1]))
+
+    m = mjwarp.put_model(mjm)
+    d = mjwarp.put_data(mjm, native[0], nworld=3)
+    other = mjwarp.put_data(mjm, native[1])
+    for world in range(3):
+      np.testing.assert_array_equal(d.qLD.numpy()[world], expected[0])
+      np.testing.assert_array_equal(d.qLDiagInv.numpy()[world], native[0].qLDiagInv.astype(np.float32))
+    np.testing.assert_array_equal(other.qLD.numpy()[0], expected[1])
+    np.testing.assert_array_equal(other.qLDiagInv.numpy()[0], native[1].qLDiagInv.astype(np.float32))
+    fresh = mjwarp.put_data(mjm, mujoco.MjData(mjm))
+    np.testing.assert_array_equal(fresh.qLD.numpy()[0], expected[0])
+
+    # Alternate native states in a single batch; each world also gets a distinct right-hand side.
+    for field in ("M", "qLD", "qLDiagInv"):
+      values = getattr(d, field).numpy()
+      values[1] = getattr(other, field).numpy()[0]
+      getattr(d, field).assign(values)
+    np.testing.assert_array_equal(d.qLD.numpy(), np.stack((expected[0], expected[1], expected[0])))
+    rhs = np.random.default_rng(12).normal(size=(3, mjm.nv)).astype(np.float32)
+    result = wp.zeros((3, mjm.nv), dtype=float)
+    mjwarp.solve_m(m, d, result, wp.array(rhs, dtype=float))
+    actual = result.numpy()
+    for world, state in enumerate((native[0], native[1], native[0])):
+      reference = np.zeros((1, mjm.nv))
+      mujoco.mj_solveM(mjm, state, reference, rhs[world : world + 1].astype(np.float64))
+      np.testing.assert_allclose(actual[world], reference[0], rtol=5e-4, atol=5e-4)
+
+    # A CSR row may contain upper entries: mju_sym2dense ignores them rather than mirroring them.
+    start = lay["scalar_tiles"][6][0]
+    row = start + 1
+    adr = mjm.M_rowadr[row]
+    self.assertEqual(mjm.M_colind[adr], start)
+    self.assertEqual(native[0].M[adr], 0)
+    old_col, old_value = mjm.M_colind[adr], native[0].M[adr]
+    try:
+      mjm.M_colind[adr] = row + 1
+      native[0].M[adr] = 123.0
+      upper = mjwarp.put_data(mjm, native[0])
+      np.testing.assert_array_equal(upper.qLD.numpy()[0], expected[0])
+    finally:
+      mjm.M_colind[adr] = old_col
+      native[0].M[adr] = old_value
+
+  def test_put_data_small_block_does_not_allocate_full_mass_matrix(self):
+    """A free body among many independent trees needs only its small dense factor."""
+    compact = "".join(
+      f'<body pos="{i * 0.05} 0 1"><joint type="slide" armature=".1"/>'
+      '<inertial pos="0 0 0" mass=".1" diaginertia=".001 .001 .001"/></body>'
+      for i in range(256)
+    )
+    mjm = mujoco.MjModel.from_xml_string(
+      '<mujoco><option jacobian="sparse"/><worldbody>'
+      '<body pos="0 1 1"><freejoint/><geom type="box" pos=".03 .02 .01" '
+      'size=".02 .03 .04" mass="1" contype="0" conaffinity="0"/></body>' + compact + "</worldbody></mujoco>"
+    )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    full = np.zeros((mjm.nv, mjm.nv))
+    mujoco.mju_sym2dense(full, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+    expected = np.linalg.cholesky(full[:6, :6]).T.astype(np.float32).reshape(-1)
+    zeros = np.zeros
+
+    @functools.wraps(zeros)
+    def bounded_zeros(shape, *args, **kwargs):
+      if isinstance(shape, tuple) and shape == (mjm.nv, mjm.nv):
+        raise AssertionError("put_data allocated a full dense mass matrix")
+      return zeros(shape, *args, **kwargs)
+
+    with mock.patch.object(np, "zeros", bounded_zeros):
+      d = mjwarp.put_data(mjm, mjd, nconmax=0, njmax=0)
+    np.testing.assert_array_equal(d.qLD.numpy()[0], expected)
 
   def test_put_data_builds_jtdaj_block_list(self):
     """put_data builds the sparse-Newton JTDAJ block list straight from the loaded efc.
