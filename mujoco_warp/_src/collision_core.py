@@ -32,6 +32,7 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolMix
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec5
+from mujoco_warp._src.types import vec12
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -61,6 +62,10 @@ class Geom:
   graphadr: int
   graph: wp.array[int]
   graphvert: wp.array[wp.vec3]
+  hullvertadr: int
+  hullblk: wp.array[wp.vec2i]
+  hulledge_vert: wp.array[vec12]
+  hulledge_id: wp.array[wp.vec4i]
   mesh_polynum: int
   mesh_polyadr: int
   mesh_polynormal: wp.array[wp.vec3]
@@ -74,6 +79,28 @@ class Geom:
 
 
 @wp.func
+def hillclimb_hull(geom: Geom, local_dir: wp.vec3, imax: int, max_dist: float) -> int:
+  """Returns the local id of the hull vertex furthest along local_dir, starting from imax.
+
+  Walks 4-wide SoA neighbor blocks (x0..3, y0..3, z0..3); tail lanes repeat the owner vertex,
+  which never beats max_dist.
+  """
+  prev = int(-1)
+  while imax != prev:
+    prev = imax
+    blk = geom.hullblk[geom.hullvertadr + imax]
+    for b in range(blk[0], blk[1]):
+      ev = geom.hulledge_vert[b]
+      ids = geom.hulledge_id[b]
+      for k in range(4):
+        dist = wp.dot(local_dir, wp.vec3(ev[k], ev[4 + k], ev[8 + k]))
+        if dist > max_dist:
+          max_dist = dist
+          imax = ids[k]
+  return imax
+
+
+@wp.func
 def make_gjk_geom(
   # Model:
   geom_dataid: wp.array2d[int],
@@ -81,8 +108,12 @@ def make_gjk_geom(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
@@ -107,8 +138,12 @@ def make_gjk_geom(
     geom.vertadr = wp.where(dataid >= 0, mesh_vertadr[dataid], -1)
     geom.vertnum = wp.where(dataid >= 0, mesh_vertnum[dataid], -1)
     geom.graphadr = wp.where(dataid >= 0, mesh_graphadr[dataid], -1)
+    geom.hullvertadr = wp.where(dataid >= 0, mesh_hullvertadr[dataid], -1)
     geom.vert = mesh_vert
     geom.graph = mesh_graph
+    geom.hullblk = mesh_hullblk
+    geom.hulledge_vert = mesh_hulledge_vert
+    geom.hulledge_id = mesh_hulledge_id
     geom.graphvert = mesh_graphvert
 
   return geom
@@ -154,8 +189,12 @@ def geom_collision_pair_from_types(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_polynum: wp.array[int],
   mesh_polyadr: wp.array[int],
   mesh_polynormal: wp.array[wp.vec3],
@@ -184,8 +223,12 @@ def geom_collision_pair_from_types(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
@@ -199,8 +242,12 @@ def geom_collision_pair_from_types(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
@@ -255,8 +302,12 @@ def geom_collision_pair(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_polynum: wp.array[int],
   mesh_polyadr: wp.array[int],
   mesh_polynormal: wp.array[wp.vec3],
@@ -280,8 +331,12 @@ def geom_collision_pair(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_polynum,
     mesh_polyadr,
     mesh_polynormal,

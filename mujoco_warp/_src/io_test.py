@@ -516,6 +516,45 @@ class IOTest(parameterized.TestCase):
     )
     self.assertEqual(m.nv_pad, expected)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_mesh_hull_blocks(self):
+    """Tests put_model hull blocks and the fallback packing match the MuJoCo compiler."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
+          <mesh name="ico" vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618
+                                   1 1.618 0  -1 1.618 0  1 -1.618 0  -1 -1.618 0
+                                   1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1"/>
+          <mesh name="antiprism" vertex="0 0 1  .9165 0 .4  0 .9165 .4  -.9165 0 .4  0 -.9165 .4
+                                         0 0 -1  .6481 .6481 -.4  -.6481 .6481 -.4  -.6481 -.6481 -.4  .6481 -.6481 -.4"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="tet"/>
+          <geom type="mesh" mesh="ico" pos="3 0 0"/>
+          <geom type="mesh" mesh="antiprism" pos="6 0 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertEqual(mjm.mesh_hullvertadr[0], -1)
+    self.assertGreater(mjm.mesh_hullvertadr[2], 0)
+
+    hullvertadr, hullblk, edge_vert, edge_id = io._mesh_hull_blocks(mjm)
+    np.testing.assert_array_equal(hullvertadr, mjm.mesh_hullvertadr)
+    np.testing.assert_array_equal(hullblk, mjm.mesh_hullblk)
+    np.testing.assert_array_equal(edge_vert, mjm.mesh_hulledge_vert)
+    np.testing.assert_array_equal(edge_id, mjm.mesh_hulledge_id)
+
+    self.assertEqual(m.nmeshhullvert, mjm.nmeshhullvert)
+    self.assertEqual(m.nmeshhullblk, mjm.nmeshhullblk)
+    np.testing.assert_array_equal(m.mesh_hullvertadr.numpy(), mjm.mesh_hullvertadr)
+    np.testing.assert_array_equal(m.mesh_hullblk.numpy(), mjm.mesh_hullblk)
+    np.testing.assert_array_equal(m.mesh_hulledge_vert.numpy(), mjm.mesh_hulledge_vert)
+    np.testing.assert_array_equal(m.mesh_hulledge_id.numpy(), mjm.mesh_hulledge_id)
+
   def test_M_tile_pattern(self):
     """Two 24-DOF chains: tile 1 holds DOFs of both, tile 2 only couples to the second chain."""
     links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(24)) + "</body>" * 24
