@@ -61,6 +61,14 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("nflexshelldata") + 1, "nflexcell")
         mj_fields.insert(mj_fields.index("flex_cellnum") + 1, "flex_celladr")
         mj_fields.insert(mj_fields.index("flex_vertcell") + 1, "flex_cellempty")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
+      if "mesh_hullvertadr" not in mj_fields:
+        mj_fields.insert(mj_fields.index("nmeshgraph") + 1, "nmeshhullvert")
+        mj_fields.insert(mj_fields.index("nmeshhullvert") + 1, "nmeshhullblk")
+        mj_fields.insert(mj_fields.index("mesh_graphadr") + 1, "mesh_hullvertadr")
+        mj_fields.insert(mj_fields.index("mesh_graph") + 1, "mesh_hullblk")
+        mj_fields.insert(mj_fields.index("mesh_hullblk") + 1, "mesh_hulledge_vert")
+        mj_fields.insert(mj_fields.index("mesh_hulledge_vert") + 1, "mesh_hulledge_id")
     elif mjw_class is Option:
       if "fricmix" not in mj_fields:
         mj_fields.insert(mj_fields.index("sdf_iterations") + 1, "fricmix")

@@ -31,6 +31,7 @@ from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat63
+from mujoco_warp._src.types import vec12
 
 
 def _geom_dist(
@@ -1319,9 +1320,14 @@ class GJKTest(parameterized.TestCase):
 
     @wp.kernel(module="unique", enable_backward=False)
     def _support_kernel(
+      # Model:
       mesh_vertnum: wp.array[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
+      mesh_hullblk: wp.array[wp.vec2i],
+      mesh_hulledge_vert: wp.array[vec12],
+      mesh_hulledge_id: wp.array[wp.vec4i],
+      # Out:
       vertex_index_out: wp.array2d[int],
     ):
       vertid, index = wp.tid()
@@ -1333,6 +1339,10 @@ class GJKTest(parameterized.TestCase):
       geom.vert = mesh_vert
       geom.graphadr = 0
       geom.graph = mesh_graph
+      geom.hullvertadr = 0
+      geom.hullblk = mesh_hullblk
+      geom.hulledge_vert = mesh_hulledge_vert
+      geom.hulledge_id = mesh_hulledge_id
       geom.index = index - 1  # -1: no warm start
       sp = support(geom, GeomType.MESH, wp.normalize(mesh_vert[vertid]))
       vertex_index_out[vertid, index] = sp.vertex_index
@@ -1342,7 +1352,7 @@ class GJKTest(parameterized.TestCase):
     wp.launch(
       _support_kernel,
       dim=vertex_index.shape,
-      inputs=[m.mesh_vertnum, m.mesh_vert, m.mesh_graph],
+      inputs=[m.mesh_vertnum, m.mesh_vert, m.mesh_graph, m.mesh_hullblk, m.mesh_hulledge_vert, m.mesh_hulledge_id],
       outputs=[vertex_index],
     )
     np.testing.assert_array_equal(vertex_index.numpy(), np.tile(np.arange(nvert)[:, None], (1, nvert + 1)))

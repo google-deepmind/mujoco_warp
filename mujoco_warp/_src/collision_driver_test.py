@@ -1006,6 +1006,73 @@ class CollisionTest(parameterized.TestCase):
       self.assertGreater(max(mjd.contact.dist), margin)
       self.assertLess(max(mjd.contact.dist), margin + gap)
 
+  @parameterized.named_parameters(("hull_blocks", False), ("exhaustive", True))
+  def test_mesh_hull_blocks(self, exhaustive):
+    """Matches MuJoCo mesh contacts using hull blocks, with an 8-vertex mesh and without a graph."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-1 -1 -1  1 -1 -1  -1 1 -1  1 1 -1  -1 -1 1  1 -1 1  -1 1 1  1 1 1" scale=".1 .1 .1"/>
+          <mesh name="ico" vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618
+                                   1 1.618 0  -1 1.618 0  1 -1.618 0  -1 -1.618 0
+                                   1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1" scale=".06 .06 .06"/>
+          <mesh name="ico2" vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618
+                                    1 1.618 0  -1 1.618 0  1 -1.618 0  -1 -1.618 0
+                                    1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1" scale=".06 .06 .06"/>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="0 0 1"/>
+          <body pos="0 0 .08" euler="10 20 30">
+            <freejoint/>
+            <geom type="mesh" mesh="ico"/>
+          </body>
+          <body pos=".02 .01 .25" euler="40 10 70">
+            <freejoint/>
+            <geom type="mesh" mesh="ico2"/>
+          </body>
+          <body pos="-.17 .03 .09" euler="5 15 25">
+            <freejoint/>
+            <geom type="mesh" mesh="cube"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertEqual(mjm.mesh_vertnum[mjm.mesh("cube").id], 8)
+    self.assertGreaterEqual(mjm.mesh_graphadr[mjm.mesh("ico").id], 0)
+    self.assertGreater(m.mesh_hullvertadr.numpy()[mjm.mesh("ico2").id], 0)
+    if exhaustive:
+      m.mesh_graphadr.fill_(-1)
+
+    mujoco.mj_collision(mjm, mjd)
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    mjw.collision(m, d)
+
+    # the scene has plane-mesh, mesh-mesh and small mesh contacts
+    pairs = {tuple(sorted(g)) for g in mjd.contact.geom[: mjd.ncon]}
+    self.assertContainsSubset({(0, 1), (0, 3), (1, 2), (1, 3)}, pairs)
+
+    nacon = d.nacon.numpy()[0]
+    self.assertEqual(nacon, mjd.ncon)
+    geom = d.contact.geom.numpy()[:nacon]
+    dist = d.contact.dist.numpy()[:nacon]
+    pos = d.contact.pos.numpy()[:nacon]
+    normal = d.contact.frame.numpy()[:nacon, 0]
+    for pair in pairs:
+      ref = [i for i in range(mjd.ncon) if tuple(sorted(mjd.contact.geom[i])) == pair]
+      act = [i for i in range(nacon) if tuple(sorted(geom[i])) == pair]
+      self.assertLen(act, len(ref), f"geom pair {pair}")
+      ref = sorted(ref, key=lambda i: mjd.contact.dist[i])
+      act = sorted(act, key=lambda i: dist[i])
+      np.testing.assert_allclose(dist[act], mjd.contact.dist[ref], atol=1e-4, err_msg=f"{pair}")
+      np.testing.assert_allclose(pos[act], mjd.contact.pos[ref], atol=1e-4, err_msg=f"{pair}")
+      np.testing.assert_allclose(normal[act], mjd.contact.frame[ref, :3], atol=1e-4, err_msg=f"{pair}")
+
   def _assert_plane_mesh_contacts(self, mjm, mjd, m, d):
     """Compares contact geometry in order with MuJoCo's independent C implementation."""
     mujoco.mj_collision(mjm, mjd)
