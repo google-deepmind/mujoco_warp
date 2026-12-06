@@ -5610,6 +5610,7 @@ class ProximalSolverTest(parameterized.TestCase):
     else:
       _assert_eq(qa, mjd.qacc, "large_nv.qacc", tol=tol)
 
+  @absltest.skipIf(not wp.get_device().is_cuda, "capture_debug_dot_print requires a CUDA graph.")
   def test_proximal_flag_clear_unchanged(self):
     """When EnableBit.PRIMALNOSLIP is clear, captured graph has zero proximal kernels."""
     mjm, mjd, m, d = test_data.fixture(
