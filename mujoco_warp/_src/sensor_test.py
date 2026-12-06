@@ -2039,6 +2039,52 @@ class SensorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertNotAlmostEqual(float(sdata[0]), float(sdata[1]), places=4)
 
+  @parameterized.parameters(1, 2)
+  def test_touch_sensor_cutoff(self, nworld):
+    """Tests that touch sensors apply sensor_cutoff clamping."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 0.1"/>
+          <body pos="0 0 0.08">
+            <freejoint/>
+            <geom size="0.1" mass="2"/>
+            <site name="s0" size="0.2"/>
+            <site name="s1" size="0.2"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="s0"/>
+          <touch site="s1" cutoff="1.5"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 2] -= 0.02
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    sensordata = d.sensordata.numpy()
+
+    for w in range(nworld):
+      # Unclamped touch force exceeds cutoff so the clamped sensor exercises cutoff.
+      self.assertGreater(sensordata[w, 0], 1.5)
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"touch_cutoff_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
 
 if __name__ == "__main__":
   wp.init()
