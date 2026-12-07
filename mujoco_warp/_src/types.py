@@ -2603,6 +2603,10 @@ class Contact:
 class Constraint:
   """Constraint data.
 
+  With Data.island_order the rows are grouped by island, not by type, and the rows of an island
+  group with dense rows (Data.island_groups.group_dense) have J_rownnz 0: their entries are the
+  group's block of J, a row of the group's DOFs each. get_data_into restores MuJoCo's rows.
+
   Attributes:
     type: constraint type (ConstraintType)            (nworld, njmax)
     id: id of object of specific type                 (nworld, njmax)
