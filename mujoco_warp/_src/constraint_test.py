@@ -78,9 +78,14 @@ def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, tol=_TOLERANCE):
   mjd_efc_aref = mjd.efc_aref[:nefc]
   mjd_efc_d = mjd.efc_D[:nefc]
 
-  # Create sorting keys using lexsort
-  d_sort_indices = np.lexsort((efc_pos, efc_vel, efc_aref, efc_d, efc_id, efc_type))
-  mjd_sort_indices = np.lexsort((mjd_efc_pos, mjd_efc_vel, mjd_efc_aref, mjd_efc_d, mjd_efc_id, mjd_efc_type))
+  # Snap sub-1e-10 numerical zeros in sort keys so float64 noise does not shuffle tied rows
+  def _snap(a):
+    return np.where(np.abs(a) < 1e-10, 0.0, a)
+
+  d_sort_indices = np.lexsort((_snap(efc_pos), _snap(efc_vel), _snap(efc_aref), efc_d, efc_id, efc_type))
+  mjd_sort_indices = np.lexsort(
+    (_snap(mjd_efc_pos), _snap(mjd_efc_vel), _snap(mjd_efc_aref), mjd_efc_d, mjd_efc_id, mjd_efc_type)
+  )
 
   # convert sparse to dense if necessary
   if m.is_sparse:
