@@ -23,7 +23,6 @@ and convergence test, as MuJoCo's island solver does. Kernels run over the work 
 DOFs, islands and the tile pairs of each island's Hessian.
 """
 
-import dataclasses
 from typing import Any
 
 import warp as wp
@@ -77,67 +76,7 @@ def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
 _BLOCKS_PER_SM = 32
 
 
-@dataclasses.dataclass
-class IslandContext:
-  """Per-step island-ordered solver state (see the module docstring)."""
-
-  # the sizes and cone the arrays are allocated for
-  key: tuple
-  # layout: tiles per side of the groups this solver solves (0 for dense and sleeping groups), and
-  # the aligned DOF rows a world uses
-  tilebase: wp.array2d[int]
-  ntile: wp.array2d[int]
-  nrow_used: wp.array[int]
-  vbase: wp.array2d[int]
-  row2dof: wp.array2d[int]
-  dof2row: wp.array2d[int]
-  dof_poolrow: wp.array2d[int]
-  dof_local: wp.array2d[int]
-  # DOFs in tile-aligned island rows (padding is zero)
-  qacc: wp.array2d[float]
-  Ma: wp.array2d[float]
-  qfrc_smooth: wp.array2d[float]
-  frc: wp.array2d[float]
-  grad: wp.array3d[float]
-  search: wp.array3d[float]
-  mv: wp.array2d[float]
-  # per constraint row (make_constraint writes rows in island order)
-  row_jaref: wp.array2d[float]
-  row_jv: wp.array2d[float]
-  # whether a row's curvature is in H (H is updated only where this flips), and the weight of
-  # its J'J term in the megakernel's next H update (D or -D where it flipped, else 0)
-  row_quad: wp.array2d[bool]
-  row_w: wp.array2d[float]
-  # elliptic cones: per-contact quadratics along the search (see _cone_quad), and the virtual
-  # rows of cone-state rows (_cone_virtual_row: coefficients, weight, contact's first row)
-  row_cone: wp.array2d[wp.vec3]
-  cone_coef: wp.array2d[types.vec6]
-  cone_weight: wp.array2d[float]
-  cone_base: wp.array2d[int]
-  # per-island dense blocks: Hessian and its factor
-  H: wp.array3d[float]
-  U: wp.array3d[float]
-  # per-island solver state
-  scale: wp.array2d[float]
-  done: wp.array2d[bool]
-  niter: wp.array2d[int]
-  alpha: wp.array2d[float]
-  improvement: wp.array2d[float]
-  search_dot: wp.array2d[float]
-  newton_decrement: wp.array2d[float]
-  # whether a row of an island flipped at the last evaluation (its H and factor are updated)
-  changed: wp.array2d[bool]
-  # a row of the group changed state at the last evaluation (else the search direction is kept, as
-  # the world solver's stable-state fast path)
-  state_changed: wp.array2d[bool]
-  # the search direction is unchanged: the group is done or stable (as the world solver's)
-  search_unchanged: wp.array2d[bool]
-  grad_scale: wp.array2d[float]
-  # compacted lists of (world * ntree + group), see _group_layout
-  group_count: wp.array[int]
-  group_list: wp.array2d[int]
-  nsolving: wp.array[int]
-  world_done: wp.array[bool] = None  # all False: the initial J'DJ of every world
+IslandContext = types.IslandContext
 
 
 @wp.func
@@ -1395,7 +1334,11 @@ def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> I
   elliptic = cone == types.ConeType.ELLIPTIC
   pool = (nworld, ntile_pool * _TILE, _TILE)
   return IslandContext(
-    key=(nworld, nv, ntree, njmax, int(cone)),
+    nworld=nworld,
+    nv=nv,
+    ntree=ntree,
+    njmax=njmax,
+    cone=int(cone),
     tilebase=wp.empty((nworld, ntree), dtype=int),
     ntile=wp.empty((nworld, ntree), dtype=int),
     nrow_used=wp.empty(nworld, dtype=int),
@@ -1445,7 +1388,7 @@ def _create_context(m: types.Model, d: types.Data) -> IslandContext:
   """D's solver state (allocated by make_data; again if the model's sizes or cone changed since)."""
   key = (d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
   ctx = d.island_context
-  if ctx is None or ctx.key != key:
+  if (ctx.nworld, ctx.nv, ctx.ntree, ctx.njmax, ctx.cone) != key:
     ctx = create_context(*key)
     d.island_context = ctx
   return ctx

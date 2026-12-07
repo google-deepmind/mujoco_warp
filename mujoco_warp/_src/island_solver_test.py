@@ -165,9 +165,8 @@ def _dense_J(d):
   out = np.zeros((nefc, nv))
   for r in range(nefc):
     out[r, colind[rowadr[r] : rowadr[r] + rownnz[r]]] = J[rowadr[r] : rowadr[r] + rownnz[r]]
-  slots = d.island_groups
-  if slots is not None:
-    io._island_dense_rows(out, d, slots, 0)
+  if d.island_order:
+    io._island_dense_rows(out, d, d.island_groups, 0)
   return out
 
 

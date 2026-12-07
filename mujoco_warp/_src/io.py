@@ -2968,12 +2968,14 @@ def _allocate_island_solver(mjm: mujoco.MjModel, d: types.Data):
   from mujoco_warp._src import island_solver
 
   sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
-  if not is_sparse(mjm) or mjm.nflex > 0 or mjm.ntree == 0 or d.njmax == 0:
-    return
-  if not sleep_enabled and (mjm.nv <= island.MIN_NV or mjm.ntree <= 1):
-    return
-  d.island_groups = island.GroupBuffers(d.nworld, mjm.ntree, mjm.nv, d.njmax, _island_tree_nv(mjm.tree_dofnum))
-  d.island_context = island_solver.create_context(d.nworld, mjm.nv, mjm.ntree, d.njmax, int(mjm.opt.cone))
+  islands = is_sparse(mjm) and mjm.nflex == 0 and mjm.ntree > 0 and d.njmax > 0
+  islands = islands and (sleep_enabled or (mjm.nv > island.MIN_NV and mjm.ntree > 1))
+  if islands:
+    d.island_groups = island.create_groups(d.nworld, mjm.ntree, mjm.nv, d.njmax, _island_tree_nv(mjm.tree_dofnum))
+    d.island_context = island_solver.create_context(d.nworld, mjm.nv, mjm.ntree, d.njmax, int(mjm.opt.cone))
+  else:
+    d.island_groups = island.create_groups(0, 0, 0, 0, 0)
+    d.island_context = island_solver.create_context(0, 0, 0, 0, int(mjm.opt.cone))
 
 
 def _allocate_awake_treepairs(mjm: mujoco.MjModel, d: types.Data, nworld: int):
@@ -3840,7 +3842,7 @@ def get_data_into(
       )
       # groups with dense rows (see island.dense_width) keep them only there, in group-local columns
       groups = d.island_groups
-      if groups is not None and d.island_order:
+      if d.island_order:
         _island_dense_rows(efc_J, d, groups, world_id)
     else:
       efc_J = d.efc.J.numpy()[world_id, :nefc_raw, : mjm.nv]

@@ -15,7 +15,7 @@
 import dataclasses
 import enum
 import operator
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 import mujoco
 import numpy as np
@@ -2654,6 +2654,120 @@ class Constraint:
 
 
 @dataclasses.dataclass
+class IslandGroups:
+  """Island groups and their dense rows, shared by make_constraint and the island solve.
+
+  Warp only. The arrays are empty unless the model can take island rows (see island.island_rows);
+  nworld, ntree, nv, njmax and width are the sizes they are allocated for.
+  """
+
+  nworld: int
+  ntree: int
+  nv: int
+  njmax: int
+  width: int
+  ngroup: array("nworld", int)
+  island_group: array("nworld", "*", int)
+  group_idofadr: array("nworld", "*", int)
+  group_nv: array("nworld", "*", int)
+  group_nefc: array("nworld", "*", int)
+  group_iefcadr: array("nworld", "*", int)
+  group_island0: array("nworld", "*", int)
+  group_nisland: array("nworld", "*", int)
+  group_dense: array("nworld", "*", wp.vec4i)
+  group_asleep: array("nworld", "*", bool)
+  island_dense: array("nworld", "*", wp.vec4i)
+  dof_group: array("nworld", "*", int)
+  dof_densecol: array("nworld", "*", int)
+  efc_group: array("nworld", "*", int)
+  # per world scratch of _island_world
+  tree_iofs: array("nworld", "*", int)
+  # make_constraint's discovery and island layout (allocated once: in a graph capture,
+  # allocations and frees are nodes)
+  island_parent: array("nworld", "*", int)
+  tree_nrow: array("nworld", "*", int)
+  island_rowadr: array("nworld", "*", int)
+  island_count: array("nworld", "*", int)
+  island_cursor: array("nworld", "*", int)
+  tree_group: array("nworld", "*", int)
+  island_root: array("nworld", "*", int)
+  island_acc: array("nworld", "*", int)
+  # dense rows by world row, plus a tile of rows tile kernels read past the last; not zeroed (in a
+  # graph capture a fill would run every step)
+
+
+@dataclasses.dataclass
+class IslandContext:
+  """Per-step island-ordered solver state (see island_solver's module docstring).
+
+  Warp only. The arrays are empty unless the model can take island rows (see island.island_rows).
+  """
+
+  # the sizes and cone the arrays are allocated for
+  nworld: int
+  nv: int
+  ntree: int
+  njmax: int
+  cone: int
+  # layout: tiles per side of the groups this solver solves (0 for dense and sleeping groups), and
+  # the aligned DOF rows a world uses
+  tilebase: array("nworld", "*", int)
+  ntile: array("nworld", "*", int)
+  nrow_used: array("nworld", int)
+  vbase: array("nworld", "*", int)
+  row2dof: array("nworld", "*", int)
+  dof2row: array("nworld", "*", int)
+  dof_poolrow: array("nworld", "*", int)
+  dof_local: array("nworld", "*", int)
+  # DOFs in tile-aligned island rows (padding is zero)
+  qacc: array("nworld", "*", float)
+  Ma: array("nworld", "*", float)
+  qfrc_smooth: array("nworld", "*", float)
+  frc: array("nworld", "*", float)
+  grad: array("nworld", "*", "*", float)
+  search: array("nworld", "*", "*", float)
+  mv: array("nworld", "*", float)
+  # per constraint row (make_constraint writes rows in island order)
+  row_jaref: array("nworld", "*", float)
+  row_jv: array("nworld", "*", float)
+  # whether a row's curvature is in H (H is updated only where this flips), and the weight of
+  # its J'J term in the megakernel's next H update (D or -D where it flipped, else 0)
+  row_quad: array("nworld", "*", bool)
+  row_w: array("nworld", "*", float)
+  # elliptic cones: per-contact quadratics along the search (see _cone_quad), and the virtual
+  # rows of cone-state rows (_cone_virtual_row: coefficients, weight, contact's first row)
+  row_cone: array("nworld", "*", wp.vec3)
+  cone_coef: array("nworld", "*", vec6)
+  cone_weight: array("nworld", "*", float)
+  cone_base: array("nworld", "*", int)
+  # per-island dense blocks: Hessian and its factor
+  H: array("nworld", "*", "*", float)
+  U: array("nworld", "*", "*", float)
+  # per-island solver state
+  scale: array("nworld", "*", float)
+  done: array("nworld", "*", bool)
+  niter: array("nworld", "*", int)
+  alpha: array("nworld", "*", float)
+  improvement: array("nworld", "*", float)
+  search_dot: array("nworld", "*", float)
+  newton_decrement: array("nworld", "*", float)
+  # whether a row of an island flipped at the last evaluation (its H and factor are updated)
+  changed: array("nworld", "*", bool)
+  # a row of the group changed state at the last evaluation (else the search direction is kept, as
+  # the world solver's stable-state fast path)
+  state_changed: array("nworld", "*", bool)
+  # the search direction is unchanged: the group is done or stable (as the world solver's)
+  search_unchanged: array("nworld", "*", bool)
+  grad_scale: array("nworld", "*", float)
+  # compacted lists of (world * ntree + group), see _group_layout
+  group_count: array("*", int)
+  group_list: array(4, "*", int)
+  nsolving: array("*", int)
+  # all False: the initial J'DJ of every world
+  world_done: array("nworld", bool)
+
+
+@dataclasses.dataclass
 class Data:
   """Dynamic state that updates each step.
 
@@ -2794,8 +2908,8 @@ class Data:
 
   warp only fields:
     island_order: efc rows are in island order, as the island solver takes them
-    island_groups: island groups and their dense rows (island.GroupBuffers), if allocated
-    island_context: island solver state (island_solver.IslandContext), if allocated
+    island_groups: island groups and their dense rows
+    island_context: island solver state
     nworld: number of worlds
     naconmax: maximum number of contacts (shared across all worlds)
     naccdmax: maximum number of contacts for CCD (all worlds)
@@ -2962,8 +3076,8 @@ class Data:
 
   # warp only fields:
   island_order: bool
-  island_groups: Any
-  island_context: Any
+  island_groups: IslandGroups
+  island_context: IslandContext
   nworld: int
   naconmax: int
   naccdmax: int
