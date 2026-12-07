@@ -327,15 +327,14 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
         pos = math.rot_vec_quat(pos, quat_ancestor) + pos_ancestor
         quat = math.mul_quat(quat_ancestor, quat)
 
-    quat = wp.normalize(quat)
-
     if wp.static(nround > 0):
+      quat = wp.normalize(quat)
       # the joint anchor and axis are relative to the parent lane
       srcid = selfid
       if parentid >= 0:
         srcid = groupadr + parentid
       pos_parent, quat_parent = _lane_pose(pos, quat, srcid)
-      if parentid >= 0:
+      if parentid >= 0 and jntid >= 0:
         xanchor = math.rot_vec_quat(xanchor, quat_parent) + pos_parent
         xaxis = math.rot_vec_quat(xaxis, quat_parent)
 
