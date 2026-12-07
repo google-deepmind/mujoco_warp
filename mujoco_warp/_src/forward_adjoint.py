@@ -522,12 +522,13 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
         outputs=[bc.y_remap, adj_qvel, bc.adj_dof],
       )
       model_adjoint.free_gyro_vjp(m, d_bwd, qacc_advance, bc.y_remap)
-      wp.launch(
-        smooth_kinematics_adjoint.dof_to_qpos,
-        dim=(nworld, m.njnt),
-        inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
-        outputs=[adj_qpos],
-      )
+      if m.body_freeadr.size:
+        wp.launch(
+          smooth_kinematics_adjoint.dof_to_qpos,
+          dim=(nworld, m.njnt),
+          inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
+          outputs=[adj_qpos],
+        )
     support.mul_m(m, d_bwd, bc.adj_qacc_root, bc.y_remap)
 
     # For a_int = Q^-1 M a, the direct mass VJP is y.T @ dM @ (a - a_int).
