@@ -108,11 +108,11 @@ def _advance_state(
 @wp.kernel(enable_backward=False)
 def _xfrc_applied_vjp(
   # Model:
-  nv: int,
-  body_parentid: wp.array[int],
   body_rootid: wp.array[int],
-  dof_bodyid: wp.array[int],
-  body_isdofancestor: wp.array2d[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  dof_parentid: wp.array[int],
   # Data in:
   xipos_in: wp.array2d[wp.vec3],
   subtree_com_in: wp.array2d[wp.vec3],
@@ -123,23 +123,21 @@ def _xfrc_applied_vjp(
   adj_xfrc_applied_out: wp.array2d[wp.spatial_vector],
 ):
   worldid, bodyid = wp.tid()
+  weldid = body_weldid[bodyid]
+  dofnum = body_dofnum[weldid]
+  if dofnum == 0:
+    return
+  offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
   force = wp.vec3(0.0)
   torque = wp.vec3(0.0)
-  for dofid in range(nv):
-    jacp, jacr = support.jac_dof(
-      body_parentid,
-      body_rootid,
-      dof_bodyid,
-      body_isdofancestor,
-      subtree_com_in,
-      cdof_in,
-      xipos_in[worldid, bodyid],
-      bodyid,
-      dofid,
-      worldid,
-    )
-    force += lam[worldid, dofid] * jacp
-    torque += lam[worldid, dofid] * jacr
+  dofid = body_dofadr[weldid] + dofnum - 1
+  while dofid >= 0:
+    cdof = cdof_in[worldid, dofid]
+    weight = lam[worldid, dofid]
+    force += weight * wp.spatial_bottom(cdof)
+    torque += weight * wp.spatial_top(cdof)
+    dofid = dof_parentid[dofid]
+  force += wp.cross(torque, offset)
   # xfrc_applied stores force followed by torque, unlike motion-space spatial vectors.
   adj_xfrc_applied_out[worldid, bodyid] += wp.spatial_vector(force, torque)
 
@@ -585,11 +583,11 @@ def smooth_qvel_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, adj_qvel
       _xfrc_applied_vjp,
       dim=(nworld, m.nbody),
       inputs=[
-        m.nv,
-        m.body_parentid,
         m.body_rootid,
-        m.dof_bodyid,
-        m.body_isdofancestor,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.dof_parentid,
         d_bwd.xipos,
         d_bwd.subtree_com,
         d_bwd.cdof,

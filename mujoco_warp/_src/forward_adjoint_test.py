@@ -35,6 +35,107 @@ class ForwardAdjointTest(parameterized.TestCase):
     self.addCleanup(diff.RULES.update, diff.RULES.copy())
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), forces=("zero", "sparse", "dense"))
+  def test_applied_wrench_gradients(self, nworld, integrator, forces):
+    """Wrench and pose VJPs include welded descendants and stay within each body tree."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".003" gravity="0 0 0" solver="Newton" integrator="{integrator}"/>
+        <default>
+          <geom size=".05" mass="1" contype="0" conaffinity="0"/>
+          <joint damping=".03"/>
+        </default>
+        <worldbody>
+          <body pos=".2 -.1 .3" euler="15 -20 10">
+            <joint axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 .3 .1 0"/>
+            <body name="fixed" pos=".3 .1 0">
+              <geom pos=".05 -.02 .03"/>
+              <body pos=".2 -.1 .1">
+                <joint type="ball"/>
+                <geom type="box" size=".07 .05 .09"/>
+              </body>
+            </body>
+            <body pos="-.1 .2 .1">
+              <joint type="slide" axis="1 0 0"/>
+              <geom/>
+            </body>
+          </body>
+          <body name="free" pos="1 0 .5" euler="20 10 -15">
+            <freejoint/>
+            <geom type="box" size=".08 .1 .12"/>
+          </body>
+          <body pos="-1 0 0"><geom/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    rng = np.random.default_rng(19)
+    qpos = d.qpos.numpy()
+    for world in range(nworld):
+      position = qpos[world].astype(float)
+      mujoco.mj_integratePos(mjm, position, rng.normal(size=m.nv), 0.2)
+      qpos[world] = position
+    qvel = rng.normal(size=(nworld, m.nv)).astype(np.float32) * 0.2
+    wrench = rng.normal(size=(nworld, m.nbody, 6)).astype(np.float32) * 0.3
+    if forces == "zero":
+      wrench.fill(0.0)
+    elif forces == "sparse":
+      keep = [mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, name) for name in ("fixed", "free")]
+      wrench[:, [body for body in range(m.nbody) if body not in keep]] = 0.0
+    seed = rng.normal(size=(nworld, m.nv)).astype(np.float32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.xfrc_applied.assign(wrench)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.qvel.fill_(wp.inf)
+    bc = mjw.create_backward_context(m, d)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out, bc=bc)
+    d.xfrc_applied.grad.fill_(wp.spatial_vector(0.25))
+    d.qpos.grad.fill_(0.125)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    wrench_grad = d.xfrc_applied.grad.numpy() - 0.25
+    position_grad = d.qpos.grad.numpy() - 0.125
+    for world in range(nworld):
+      native = mujoco.MjData(mjm)
+
+      def evaluate(position, applied):
+        mujoco.mj_resetData(mjm, native)
+        native.qpos[:], native.qvel[:], native.xfrc_applied[:] = position, qvel[world], applied
+        mujoco.mj_step(mjm, native)
+        return seed[world] @ native.qvel
+
+      evaluate(qpos[world], wrench[world])
+      np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
+      expected = np.empty((m.nbody, 6))
+      for index in np.ndindex(expected.shape):
+        values = []
+        for sign in (-1, 1):
+          applied = wrench[world].astype(float)
+          applied[index] += sign * 1e-6
+          values.append(evaluate(qpos[world], applied))
+        expected[index] = (values[1] - values[0]) / 2e-6
+      np.testing.assert_allclose(wrench_grad[world], expected, rtol=1e-5, atol=1e-5)
+      for direction in np.eye(m.nv):
+        values, positions = [], []
+        for sign in (-1, 1):
+          position = qpos[world].astype(float)
+          mujoco.mj_integratePos(mjm, position, direction, sign * 1e-6)
+          positions.append(position)
+          values.append(evaluate(position, wrench[world]))
+        tangent = (positions[1] - positions[0]) / 2e-6
+        np.testing.assert_allclose(position_grad[world] @ tangent, (values[1] - values[0]) / 2e-6, rtol=1e-5, atol=1e-5)
+    # Force derivatives remain meaningful even when no force is currently applied.
+    self.assertGreater(np.linalg.norm(wrench_grad), 1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*wrench_grad))
+      self.assertFalse(np.allclose(*out.qvel.numpy()))
+
   @parameterized.product(
     nworld=(1, 2),
     integrator=("Euler", "implicitfast"),
