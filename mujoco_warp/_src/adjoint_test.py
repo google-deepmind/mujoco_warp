@@ -31,8 +31,20 @@ class AdjointTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    self.addCleanup(diff.RULES.update, diff.RULES.copy())
+    saved_rules = diff.RULES.copy()
+    self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
+
+  def test_rule_registry_cleanup(self):
+    saved_rules = diff.RULES.copy()
+    case = AdjointTest("test_rule_registry_cleanup")
+    case.setUp()
+    try:
+      diff.RULES.clear()
+      diff.RULES["temporary_test_rule"] = diff.AdjointRule()
+    finally:
+      case.doCleanups()
+    self.assertEqual(diff.RULES, saved_rules)
 
   @parameterized.parameters(1, 2)
   def test_create_backward_context(self, nworld):

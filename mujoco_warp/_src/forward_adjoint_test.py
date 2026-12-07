@@ -32,7 +32,8 @@ class ForwardAdjointTest(parameterized.TestCase):
 
   def setUp(self):
     super().setUp()
-    self.addCleanup(diff.RULES.update, diff.RULES.copy())
+    saved_rules = diff.RULES.copy()
+    self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
   @parameterized.product(
