@@ -88,7 +88,6 @@ def create_solver_context(
   d: types.Data,
   inplace_cholesky: bool = False,
   dense_hessian: bool = True,
-  compact: bool = False,
 ) -> SolverContext:
   """Create a SolverContext with allocated workspace arrays.
 
@@ -98,7 +97,6 @@ def create_solver_context(
     inplace_cholesky: If True, alias hfactor to h for non-incremental Newton
       solves where blocked Cholesky overwrites h in-place each iteration.
     dense_hessian: False for the compact solve of a sparse model (sparse Hessian kernels).
-    compact: True for the compact solve, which rebuilds an elliptic Hessian in every iteration.
 
   Returns:
     SolverContext with allocated arrays.
@@ -112,7 +110,7 @@ def create_solver_context(
   alloc_hfactor = alloc_h and nv > types.H_ONE_TILE_MAX
   alloc_sparse_tiles = alloc_h and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
   alloc_mgrad = m.opt.solver == types.SolverType.CG
-  elliptic_incremental = _incremental_elliptic(m) and not compact
+  elliptic_incremental = _incremental_elliptic(m)
   alloc_incremental = alloc_h and (m.opt.cone != types.ConeType.ELLIPTIC or elliptic_incremental)
   alloc_cone_rows = alloc_h and m.opt.cone == types.ConeType.ELLIPTIC and not m.is_sparse and dense_hessian
   alloc_solve_ld_scratch = (
@@ -3387,7 +3385,7 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
   """Update constraint forces and states, recording state changes if track_changes."""
   cone_rows = isinstance(ctx, SolverContext) and ctx.cone_coef is not None
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  cone_changes = isinstance(ctx, SolverContext) and ctx.cone_ids is not None
+  cone_changes = track_changes and isinstance(ctx, SolverContext) and ctx.cone_ids is not None
   kernel = _update_constraint_efc(
     track_changes, cone_rows, m.opt.integrator == types.IntegratorType.DISCRETE, cone_changes, det_atomics
   )
@@ -8486,7 +8484,7 @@ def solve_compact(m: types.Model, d: types.Data):
     efc=efc2,
   )
 
-  sctx = create_solver_context(m2, d2, inplace_cholesky=True, dense_hessian=dense_compact, compact=True)
+  sctx = create_solver_context(m2, d2, inplace_cholesky=True, dense_hessian=dense_compact)
   # compact kernels read the full-coordinate sparse structures (M, J) through
   # the compaction maps instead of dense products on gathered blocks
   sctx.compact_m_full = m
