@@ -144,7 +144,7 @@ tape.backward(grads={d_out.qvel: wp.ones_like(d_out.qvel)})
 
 Create the context before entering `with wp.Tape()` (or CUDA graph capture, if used). Keep the input and output data separate and alive until `tape.backward()` finishes.
 
-Gradients currently require the Newton solver and either the Euler or implicitfast integrator. Unsupported configurations raise an error. See [benchmark diff checks](benchmarks/README.md#diff-checks) for validation.
+Gradients currently require the Newton solver and either the Euler or implicitfast integrator. Unsupported configurations raise an error.
 
 # Batch Rendering
 
