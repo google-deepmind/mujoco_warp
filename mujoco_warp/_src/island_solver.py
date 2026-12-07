@@ -47,6 +47,8 @@ from mujoco_warp._src.solver import _is_friction
 from mujoco_warp._src.solver import _row_weight
 from mujoco_warp._src.solver import constraint_row
 from mujoco_warp._src.solver import jtdaj_groups_per_world
+from mujoco_warp._src.solver import jtdaj_upper_add
+from mujoco_warp._src.solver import jtdaj_upper_nblock
 from mujoco_warp._src.solver import linesearch_iterative_kernel
 from mujoco_warp._src.solver import linesearch_iterative_kernel_func
 from mujoco_warp._src.support import mul_m_indices
@@ -794,15 +796,17 @@ def _rewrite_cone_rows_block(
 
 @cache_kernel
 def _dense_rows_h(width: int, elliptic: bool):
-  """H = M + J'DJ over a group's dense rows, as _update_gradient_JTDAJ_dense_tiled.
+  """Upper triangle of H = M + J'DJ over a group's dense rows (_update_gradient_JTDAJ_dense_tiled).
 
   Elliptic: cone-state rows enter as their virtual rows (_rows), as in the world solver.
   """
-  W = width
+  # padded to the 4x2 blocks of jtdaj_upper_add
+  W = island.dense_stride(width)
   K = 16
   ELLIPTIC = elliptic
+  NBLOCK = jtdaj_upper_nblock(W)
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"enable_mathdx_gemm": False})
+  @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
     ntree: int,
@@ -881,6 +885,8 @@ def _dense_rows_h(width: int, elliptic: bool):
         enable = i >= ndof and i < W
         wp.tile_scatter_add(m_tile, wp.where(enable, i * W + i, 0), 1.0, enable)
       h = wp.tile_reshape(m_tile, (W, W))
+      # row weights of a chunk, shared so that every thread can read them
+      D_shared = wp.tile_empty(shape=K, dtype=float, storage="shared")
       for k in range(0, nrow, K):
         if wp.static(ELLIPTIC):
           J_k = wp.tile_load(J, shape=(K, W), offset=(k, 0), bounds_check=True, storage="shared")
@@ -899,14 +905,14 @@ def _dense_rows_h(width: int, elliptic: bool):
               iJ_in, efc_state_in, block, cone_coef_in, cone_base_in, worldid, lane, lanes, rowadr + nrow, rowadr + k, K, W, J_k
             )
         else:
-          J_k = wp.tile_load(J, shape=(K, W), offset=(k, 0), bounds_check=True)
+          J_k = wp.tile_load(J, shape=(K, W), offset=(k, 0), bounds_check=True, storage="shared")
           D_k = wp.tile_map(
             _quad_weight,
             wp.tile_load(D, shape=K, offset=rowadr + k, bounds_check=True),
             wp.tile_load(state, shape=K, offset=rowadr + k, bounds_check=True),
           )
-        JD = wp.tile_map(wp.mul, wp.tile_transpose(J_k), wp.tile_broadcast(D_k, shape=(W, K)))
-        h += wp.tile_matmul(JD, J_k)
+        wp.tile_assign(D_shared, D_k)
+        jtdaj_upper_add(W, D_shared, J_k, K, NBLOCK, lane, lanes, h)
       wp.tile_store(H_out[worldid], h, offset=(row0, 0))
       # the rest of the tile: identity on the padding diagonal (groups of up to half a tile factor
       # at half size and read only their corner)

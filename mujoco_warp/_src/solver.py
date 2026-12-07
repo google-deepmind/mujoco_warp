@@ -4275,7 +4275,7 @@ def _rewrite_cone_rows(
     wp.tile_scatter_masked(J_kj, erow, dofid, value, enable)
 
 
-def _jtdaj_upper_nblock(nv_pad: int) -> int:
+def jtdaj_upper_nblock(nv_pad: int) -> int:
   """Number of 4x2 blocks that cover the upper triangle of the nv_pad x nv_pad Hessian."""
   assert nv_pad % 4 == 0
   return sum(nv_pad // 2 - 2 * blockrow for blockrow in range(nv_pad // 4))
@@ -4283,7 +4283,7 @@ def _jtdaj_upper_nblock(nv_pad: int) -> int:
 
 def _jtdaj_dense_block_dim(m: types.Model) -> int:
   """Block dimension of the dense Hessian kernel: the warps for one thread per 4x2 block."""
-  block_dim = ((_jtdaj_upper_nblock(m.nv_pad) + 31) // 32) * 32
+  block_dim = ((jtdaj_upper_nblock(m.nv_pad) + 31) // 32) * 32
   # every thread of the block takes part in rewriting the elliptic cone rows
   if m.opt.cone == types.ConeType.ELLIPTIC:
     block_dim = max(block_dim, 64)
@@ -4291,7 +4291,7 @@ def _jtdaj_dense_block_dim(m: types.Model) -> int:
 
 
 @wp.func
-def _jtdaj_upper_add(
+def jtdaj_upper_add(
   # Model:
   nv_pad: int,
   # In:
@@ -4348,7 +4348,7 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
     tile_size = njmax
   TILE_SIZE_K = tile_size
   ELLIPTIC = elliptic
-  NBLOCK = _jtdaj_upper_nblock(nv_pad)
+  NBLOCK = jtdaj_upper_nblock(nv_pad)
 
   @wp.func
   def update_gradient_JTDAJ_dense_tiled_fn(
@@ -4441,7 +4441,7 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
 
       # only the upper triangle of h is read
       wp.tile_assign(D_shared, D_k)
-      _jtdaj_upper_add(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, sum_val)
+      jtdaj_upper_add(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, sum_val)
 
     wp.tile_store(ctx_h_out[worldid], sum_val, bounds_check=False)
 
