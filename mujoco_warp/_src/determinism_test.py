@@ -309,6 +309,7 @@ _FLEX_CASES = (
       "passive._flex_rod_bending",
       "passive._spring_damper_flexedge_passive",
       "sensor._energy_pos_passive_flex",
+      "sensor._energy_pos_passive_flex_rod",
     ),
   ),
   dict(
