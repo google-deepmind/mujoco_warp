@@ -479,7 +479,6 @@ def _narrowphase_vjp(collision_types: tuple):
     adj_contact_frame: wp.array[wp.mat33],
     res_efc_pos: wp.array2d[float],
     # Out:
-    geom_size_grad_out: wp.array2d[wp.vec3],
     adj_geom_xpos_out: wp.array2d[wp.vec3],
     adj_geom_xquat_out: wp.array2d[wp.quat],
     adj_contact_includemargin_out: wp.array[float],
@@ -542,8 +541,6 @@ def _narrowphase_vjp(collision_types: tuple):
             wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
             wp.atomic_add(adj_geom_xpos_out, worldid, g1, dgeom1.pos)  # kernel_analyzer: ignore[atomic]
             wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)  # kernel_analyzer: ignore[atomic]
-            if geom_size_grad_out:
-              wp.atomic_add(geom_size_grad_out, gw, g1, dgeom1.size)  # kernel_analyzer: ignore[atomic]
             if adj_contact_includemargin_out:
               adj_contact_includemargin_out[cid] += dgeom1.margin
         return
@@ -573,14 +570,14 @@ def _narrowphase_vjp(collision_types: tuple):
             contact_includemargin_in[cid],
           )
         if wp.static(pairs[i] == (GeomType.CAPSULE.value, GeomType.CYLINDER.value)) and feature[2] > 0:
-          dp0, dq0, dp1, dq1, ds0, ds1, _dreference, _dfeature, dmargin, _dpbar, _ddbar, _dfbar = wp.grad(
+          dp0, dq0, dp1, dq1, _ds0, _ds1, _dreference, _dfeature, dmargin, _dpbar, _ddbar, _dfbar = wp.grad(
             collision_convex_adjoint._capsule_cylinder_contract
           )(p0, q0, p1, q1, s0, s1, reference, feature, contact_includemargin_in[cid], pos_bar, dist_bar, frame_bar)
           if adj_contact_includemargin_out:
             adj_contact_includemargin_out[cid] += dmargin
         else:
           # Unpack because Warp gives each contract's wp.grad result a distinct tuple type.
-          dp0, dq0, dp1, dq1, ds0, ds1, _dt0, _dt1, _dslot, _dreference, _dfeature, _dpbar, _ddbar, _dfbar = wp.grad(
+          dp0, dq0, dp1, dq1, _ds0, _ds1, _dt0, _dt1, _dslot, _dreference, _dfeature, _dpbar, _ddbar, _dfbar = wp.grad(
             wp.static(contracts[i])
           )(
             p0,
@@ -602,9 +599,6 @@ def _narrowphase_vjp(collision_types: tuple):
         wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
         wp.atomic_add(adj_geom_xpos_out, worldid, g1, dp1)  # kernel_analyzer: ignore[atomic]
         wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)  # kernel_analyzer: ignore[atomic]
-        if geom_size_grad_out:
-          wp.atomic_add(geom_size_grad_out, gw, g0, ds0)  # kernel_analyzer: ignore[atomic]
-          wp.atomic_add(geom_size_grad_out, gw, g1, ds1)  # kernel_analyzer: ignore[atomic]
         return
 
   return kernel
@@ -681,7 +675,7 @@ def contact_qpos_vjp(
       res_contact_frame,
       res_efc_pos,
     ],
-    outputs=[m.geom_size.grad, bc.res_geom_xpos, bc.res_geom_xquat, d_out.contact.includemargin.grad],
+    outputs=[bc.res_geom_xpos, bc.res_geom_xquat, d_out.contact.includemargin.grad],
   )
   if m.nflex:
     collision_flex_adjoint.geometry(m, d_out, bc)

@@ -334,6 +334,7 @@ class CollisionAdjointTest(parameterized.TestCase):
       nworld=nworld,
       nconmax=2,
       njmax=2,
+      batch_sizes={"geom_size": nworld},
     )
     qpos = d.qpos.numpy()
     if nworld == 2:
@@ -356,6 +357,9 @@ class CollisionAdjointTest(parameterized.TestCase):
       frames[cid] = (world + 1) * frame_seed
       distances[world, addresses[cid]] = 0.7 * (world + 1)
     result = wp.full_like(d.qpos, 0.25)
+    # Pose residuals must not write an unregistered model-parameter gradient.
+    m.geom_size.requires_grad = True
+    m.geom_size.grad.fill_(wp.vec3(0.25))
     bc.contact_ceff.fill_(wp.inf)
     bc.contact_res_dof.fill_(wp.inf)
     collision_adjoint.contact_qpos_vjp(
@@ -395,6 +399,11 @@ class CollisionAdjointTest(parameterized.TestCase):
         np.testing.assert_allclose(actual[world] @ tangent, (values[1] - values[0]) / 2e-6, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
+    np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=2, njmax=2)
+    with self.assertRaisesRegex(NotImplementedError, "geom_size"), wp.Tape():
+      mjw.step(m, d, out, bc=bc)
+    np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
 
 
 if __name__ == "__main__":
