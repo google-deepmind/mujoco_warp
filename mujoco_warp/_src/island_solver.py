@@ -420,21 +420,17 @@ def _init_rows(width: int, evaluate: bool):
       # sleeping groups have no rows in the pool
       if done_in[worldid, islandid]:
         continue
+      block = island_dense_in[worldid, islandid]
+      # sparse rows find their DOFs' rows through dof2row
+      vbase = int(0)
+      if block[0] > 0:
+        vbase = vbase_in[worldid, islandid]
       jv = wp.static(row_dot)(
-        efc_J_rownnz_in,
-        efc_J_rowadr_in,
-        efc_J_colind_in,
-        efc_J_in,
-        dof2row_in,
-        iqacc_in,
-        worldid,
-        row,
-        island_dense_in[worldid, islandid],
-        vbase_in[worldid, islandid],
+        efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, dof2row_in, iqacc_in, worldid, row, block, vbase
       )
       row_jaref_out[worldid, row] = jv - efc_aref_in[worldid, row]
       if wp.static(EVALUATE):
-        # as _rows at the start point
+        # the row's force and state at the start point
         constraint_type = efc_type_in[worldid, row]
         state = wp.static(ROW)(
           opt_impratio_invsqrt,
@@ -492,17 +488,12 @@ def _jv(width: int):
       return
     if search_unchanged_in[worldid, g]:
       return
+    block = island_dense_in[worldid, g]
+    vbase = int(0)
+    if block[0] > 0:
+      vbase = vbase_in[worldid, g]
     row_jv_out[worldid, row] = wp.static(row_dot)(
-      efc_J_rownnz_in,
-      efc_J_rowadr_in,
-      efc_J_colind_in,
-      efc_J_in,
-      dof2row_in,
-      search_in,
-      worldid,
-      row,
-      island_dense_in[worldid, g],
-      vbase_in[worldid, g],
+      efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, dof2row_in, search_in, worldid, row, block, vbase
     )
 
   return kernel
@@ -1721,8 +1712,7 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
     ],
   )
 
-  # H: assembled initially and at every elliptic point (the megakernel updates a pyramidal model's
-  # by the flipped rows); on a second stream beside J'force and the gradient
+  # H is assembled again at every point, on a second stream beside J'force and the gradient
   h_stream = side_stream(d.qacc.device)
   with wp.ScopedStream(h_stream):
     _assemble_h(m, d, ctx, g, initial)
@@ -1939,7 +1929,6 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
   wide: the groups of more than one tile (sparse rows; one tile of up to 48 DOFs or blocked), else
   those of one tile (dense or sparse rows).
   """
-  W = width
   WIDE = wide
   STAGE = MEGAKERNEL_STAGE_ROWS
   # every lane stages an entry of a row: the tile assignments of a block are collective
@@ -2306,6 +2295,8 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
         if first:
           if lane == 0:
             search_unchanged_out[u] = False
+            if opt_iterations == 0:
+              done_out[u] = True
           _sync()
           continue
 

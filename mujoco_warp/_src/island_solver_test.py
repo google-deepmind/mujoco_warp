@@ -831,22 +831,37 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertEqual(niter[i], niter[0])
       np.testing.assert_allclose(qacc[i], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
 
-  def test_no_iterations(self):
-    """Without iterations, islands keep the warmstart; DOFs outside all islands take qacc_smooth."""
-    mjm, mjd, m, d = _fixture()
+  @parameterized.parameters(True, False)
+  def test_no_iterations(self, dense):
+    """Without iterations, islands keep the warmstart; DOFs outside all islands take qacc_smooth.
+
+    The constraint forces at the warmstart are the world solver's.
+    """
+    mjm, mjd, m, d = _fixture(dense=dense)
     mjd.qacc_warmstart[:] = np.linspace(-1.0, 1.0, mjm.nv)
     m.opt.iterations = 0
     # without iterations, qacc_smooth is not skipped
     m.opt.run_qacc_smooth = False
     self.assertTrue(island.island_rows(m))
-    d = mjw.put_data(mjm, mjd)
-    mjw.forward(m, d)
+    results = []
+    for islands in (False, True):
+      _islands(m, islands)
+      d = mjw.put_data(mjm, mjd)
+      for out in (d.qacc, d.qfrc_constraint, d.efc.force):
+        out.fill_(wp.inf)
+      with mock.patch.object(island, "_DENSE", dense):
+        mjw.forward(m, d)
+      nefc = d.nefc.numpy()[0]
+      results.append((d.qfrc_constraint.numpy()[0], np.sort(d.efc.force.numpy()[0, :nefc])))
     free = d.dof_island.numpy()[0] < 0
     self.assertTrue(free.any() and not free.all())
     qacc = d.qacc.numpy()[0]
     np.testing.assert_allclose(qacc[~free], mjd.qacc_warmstart[~free], rtol=1e-6)
     np.testing.assert_allclose(qacc[free], d.qacc_smooth.numpy()[0, free], rtol=1e-6)
     self.assertEqual(d.solver_niter.numpy()[0], 0)
+    self.assertGreater(np.abs(results[0][0]).max(), 0.0)
+    for name, x0, x1 in zip(("qfrc_constraint", "efc_force"), results[0], results[1]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
 
   def test_wide_tree(self):
     """A group with a tree over two tiles wide (blocked) matches the world solver."""
