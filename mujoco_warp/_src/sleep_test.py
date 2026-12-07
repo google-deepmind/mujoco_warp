@@ -29,6 +29,7 @@ from mujoco_warp._src import forward
 from mujoco_warp._src import island
 from mujoco_warp._src import sleep
 from mujoco_warp._src import smooth
+from mujoco_warp._src import solver
 from mujoco_warp._src import types
 from mujoco_warp._src.types import SleepState
 
@@ -2636,6 +2637,83 @@ class ActiveDofTest(parameterized.TestCase):
       np.testing.assert_allclose(qfrc_bias[w, 0], mjd_ref.qfrc_bias[0], rtol=1e-4, atol=1e-4)
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_bias[0, 0], qfrc_bias[1, 0]))
+
+  def test_sleep_wake_per_world_forces_and_tolerance(self):
+    """Velocity, forces and batched policies affect only their own tree and world."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" sleep_tolerance="0.5"><flag sleep="enable"/></option>
+        <worldbody>
+          <body name="first"><joint type="slide"/><geom size=".1" mass="1"/>
+            <body name="child" pos=".3 0 0"><geom size=".1" mass="1"/></body>
+          </body>
+          <body name="second" pos="2 0 0"><joint type="slide"/><geom size=".1" mass="1"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=3,
+      batch_sizes={"tree_sleep_policy": 3},
+    )
+    child = 2
+    policies = np.full((3, 2), int(types.SleepPolicy.AUTO), dtype=np.int32)
+    policies[2, 1] = int(types.SleepPolicy.AUTO_NEVER)
+    m.tree_sleep_policy.assign(policies)
+
+    # All awake: one tree per world is prevented from advancing its sleep counter.
+    d.tree_asleep.fill_(sleep.K_AWAKE_VAL)
+    d.tree_awake.fill_(1)
+    xfrc = d.xfrc_applied.numpy()
+    xfrc[0, child, 5] = 1.0
+    d.xfrc_applied.assign(xfrc)
+    qfrc = d.qfrc_applied.numpy()
+    qfrc[1, 1] = 1.0
+    d.qfrc_applied.assign(qfrc)
+    sleep.sleep(m, d)
+    np.testing.assert_array_equal(
+      d.tree_asleep.numpy(),
+      [
+        [sleep.K_AWAKE_VAL, sleep.K_AWAKE_VAL + 1],
+        [sleep.K_AWAKE_VAL + 1, sleep.K_AWAKE_VAL],
+        [sleep.K_AWAKE_VAL + 1, sleep.K_AWAKE_VAL],
+      ],
+    )
+
+    # All asleep: an arbitrarily small velocity wakes its tree, as does a force
+    # on a welded child. A batched AUTO_NEVER policy also wakes its own tree.
+    d.tree_asleep.assign(np.tile(np.arange(2, dtype=np.int32), (3, 1)))
+    d.tree_awake.zero_()
+    d.qfrc_applied.zero_()
+    qvel = d.qvel.numpy()
+    qvel[1, 0] = 1.0e-9
+    d.qvel.assign(qvel)
+    woke = wp.zeros(1, dtype=int)
+    sleep.wake(m, d, woke=woke)
+    sleep.update_sleep(m, d)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[1, 0], [1, 0], [0, 1]])
+    self.assertEqual(int(woke.numpy()[0]), 1)
+
+  def test_tiled_sleep_inertia_scale_preserves_serial_order(self):
+    """Large active subsets use the same float32 trace and stopping scale as the serial path."""
+    bodies = "".join(f'<body pos="{i} 0 0"><freejoint/><geom size=".1" mass="{1 + i * 0.01}"/></body>' for i in range(24))
+    _, _, m, d = test_data.fixture(
+      xml=f'<mujoco><option><flag sleep="enable"/></option><worldbody>{bodies}</worldbody></mujoco>',
+      nworld=3,
+    )
+    dofs = np.tile(np.arange(m.nv, dtype=np.int32), (3, 1))
+    dofs[1] = dofs[1, ::-1]
+    d.cdof_dof.assign(dofs)
+    d.ncdof.assign(np.array([0, 73, m.nv], dtype=np.int32))
+    serial = wp.empty(3, dtype=float)
+    tiled = wp.empty(3, dtype=float)
+    wp.launch(
+      solver._inertia_scale(True),
+      dim=3,
+      inputs=[m.nv, m.M_rownnz, m.M_rowadr, d.M, d.ncdof, d.cdof_dof],
+      outputs=[serial],
+    )
+    solver.launch_inertia_scale(m, d.M, tiled, d)
+    np.testing.assert_array_equal(tiled.numpy(), serial.numpy())
 
 
 if __name__ == "__main__":

@@ -382,73 +382,88 @@ def _wake_tree(
   return nwoke
 
 
-@wp.func
-def _tree_can_sleep(
-  # Model:
-  nbody: int,
-  body_treeid: wp.array[int],
-  dof_length: wp.array[float],
-  tree_dofadr: wp.array[int],
-  tree_dofnum: wp.array[int],
-  tree_sleep_policy: wp.array2d[int],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  qfrc_applied_in: wp.array2d[float],
-  xfrc_applied_in: wp.array2d[wp.spatial_vector],
-  # In:
-  worldid: int,
-  treeid: int,
-  sleep_tolerance: float,
-) -> bool:
-  policy = tree_sleep_policy[worldid % tree_sleep_policy.shape[0], treeid]
-  if policy == SleepPolicy.AUTO_NEVER:
-    return False
+@cache_kernel
+def _mark_cannot_sleep_body(for_asleep: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    body_treeid: wp.array[int],
+    xfrc_applied_in: wp.array2d[wp.spatial_vector],
+    tree_asleep_in: wp.array2d[int],
+    cannot_sleep_out: wp.array2d[int],
+  ):
+    worldid, bodyid = wp.tid()
+    treeid = body_treeid[bodyid]
+    if treeid < 0:
+      return
+    asleep = tree_asleep_in[worldid, treeid] >= 0
+    if asleep != wp.static(for_asleep):
+      return
+    xfrc = xfrc_applied_in[worldid, bodyid]
+    for i in range(6):
+      if xfrc[i] != 0.0:
+        wp.atomic_max(cannot_sleep_out, worldid, treeid, 1)  # kernel_analyzer: ignore[atomic]
+        return
 
-  # check xfrc_applied
-  for b in range(nbody):
-    if body_treeid[b] == treeid:
-      xfrc = xfrc_applied_in[worldid, b]
-      for i in range(6):
-        if xfrc[i] != 0.0:
-          return False
+  return kernel
 
-  # check qfrc_applied
-  dofadr = tree_dofadr[treeid]
-  dofnum = tree_dofnum[treeid]
-  for d in range(dofnum):
-    if qfrc_applied_in[worldid, dofadr + d] != 0.0:
-      return False
 
-  # check qvel
-  for d in range(dofnum):
-    dof_idx = dofadr + d
-    v = qvel_in[worldid, dof_idx]
-    weight = dof_length[dof_idx]
-    if sleep_tolerance > 0.0:
-      if wp.abs(weight * v) >= sleep_tolerance:
-        return False
-    else:
-      if v != 0.0:
-        return False
+@cache_kernel
+def _mark_cannot_sleep_dof(for_asleep: bool):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    dof_treeid: wp.array[int],
+    dof_length: wp.array[float],
+    qvel_in: wp.array2d[float],
+    qfrc_applied_in: wp.array2d[float],
+    opt_sleep_tolerance: wp.array[float],
+    tree_asleep_in: wp.array2d[int],
+    cannot_sleep_out: wp.array2d[int],
+  ):
+    worldid, dofid = wp.tid()
+    treeid = dof_treeid[dofid]
+    if treeid < 0:
+      return
+    asleep = tree_asleep_in[worldid, treeid] >= 0
+    if asleep != wp.static(for_asleep):
+      return
+    velocity = qvel_in[worldid, dofid]
+    tolerance = float(0.0)
+    if not wp.static(for_asleep):
+      tolerance = opt_sleep_tolerance[worldid % opt_sleep_tolerance.shape[0]]
+    moving = velocity != 0.0
+    if tolerance > 0.0:
+      moving = wp.abs(dof_length[dofid] * velocity) >= tolerance
+    if qfrc_applied_in[worldid, dofid] != 0.0 or moving:
+      wp.atomic_max(cannot_sleep_out, worldid, treeid, 1)  # kernel_analyzer: ignore[atomic]
 
-  return True
+  return kernel
+
+
+def _mark_cannot_sleep(m: types.Model, d: types.Data, for_asleep: bool) -> wp.array:
+  cannot_sleep = wp.zeros((d.nworld, m.ntree), dtype=int)
+  wp.launch(
+    _mark_cannot_sleep_body(for_asleep),
+    dim=(d.nworld, m.nbody),
+    inputs=[m.body_treeid, d.xfrc_applied, d.tree_asleep],
+    outputs=[cannot_sleep],
+  )
+  wp.launch(
+    _mark_cannot_sleep_dof(for_asleep),
+    dim=(d.nworld, m.nv),
+    inputs=[m.dof_treeid, m.dof_length, d.qvel, d.qfrc_applied, m.opt.sleep_tolerance, d.tree_asleep],
+    outputs=[cannot_sleep],
+  )
+  return cannot_sleep
 
 
 @wp.kernel
 def _wake_kernel(
   # Model:
-  nbody: int,
   ntree: int,
-  body_treeid: wp.array[int],
-  dof_length: wp.array[float],
-  tree_dofadr: wp.array[int],
-  tree_dofnum: wp.array[int],
   tree_sleep_policy: wp.array2d[int],
   # Data in:
-  qvel_in: wp.array2d[float],
-  qfrc_applied_in: wp.array2d[float],
-  xfrc_applied_in: wp.array2d[wp.spatial_vector],
   tree_awake_in: wp.array2d[int],
+  cannot_sleep_in: wp.array2d[int],
   # Data out:
   tree_asleep_out: wp.array2d[int],  # kernel_analyzer: ignore
   # Out:
@@ -463,20 +478,8 @@ def _wake_kernel(
     return
 
   # if tree_awake mismatch or cannot sleep: wake up
-  if tree_awake_in[worldid, treeid] == 1 or not _tree_can_sleep(
-    nbody,
-    body_treeid,
-    dof_length,
-    tree_dofadr,
-    tree_dofnum,
-    tree_sleep_policy,
-    qvel_in,
-    qfrc_applied_in,
-    xfrc_applied_in,
-    worldid,
-    treeid,
-    0.0,  # zero tolerance
-  ):
+  policy = tree_sleep_policy[worldid % tree_sleep_policy.shape[0], treeid]
+  if tree_awake_in[worldid, treeid] == 1 or policy == SleepPolicy.AUTO_NEVER or cannot_sleep_in[worldid, treeid] != 0:
     if _wake_tree(ntree, worldid, treeid, K_AWAKE_VAL, tree_asleep_out) > 0:
       woke_out[0] = 1
 
@@ -1245,24 +1248,14 @@ def wake(m: types.Model, d: types.Data, woke: Optional[wp.array] = None):
   """Wakes sleeping trees due to user changes/perturbations."""
   if woke is None:
     woke = wp.empty(1, dtype=int)
-  wp.launch(
-    _wake_kernel,
-    dim=(d.nworld, m.ntree),
-    inputs=[
-      m.nbody,
-      m.ntree,
-      m.body_treeid,
-      m.dof_length,
-      m.tree_dofadr,
-      m.tree_dofnum,
-      m.tree_sleep_policy,
-      d.qvel,
-      d.qfrc_applied,
-      d.xfrc_applied,
-      d.tree_awake,
-    ],
-    outputs=[d.tree_asleep, woke],
-  )
+  if m.ntree > 0:
+    cannot_sleep = _mark_cannot_sleep(m, d, for_asleep=True)
+    wp.launch(
+      _wake_kernel,
+      dim=(d.nworld, m.ntree),
+      inputs=[m.ntree, m.tree_sleep_policy, d.tree_awake, cannot_sleep],
+      outputs=[d.tree_asleep, woke],
+    )
   if m.nflex > 0 and m.opt.integrator != IntegratorType.DISCRETE:
     wp.launch(
       _wake_non_metric_flex,
@@ -1416,20 +1409,11 @@ def wake_equality(m: types.Model, d: types.Data, woke: Optional[wp.array] = None
 @wp.kernel
 def _sweep_awake_trees(  # kernel_analyzer: ignore
   # Model:
-  nbody: int,
-  body_treeid: wp.array[int],
-  dof_length: wp.array[float],
-  tree_dofadr: wp.array[int],
-  tree_dofnum: wp.array[int],
   tree_sleep_policy: wp.array2d[int],
   # Data in:
   nefc_in: wp.array[int],
   nisland_in: wp.array[int],
-  qvel_in: wp.array2d[float],
-  qfrc_applied_in: wp.array2d[float],
-  xfrc_applied_in: wp.array2d[wp.spatial_vector],
-  # In:
-  opt_sleep_tolerance: wp.array[float],
+  cannot_sleep_in: wp.array2d[int],
   # Data out:
   tree_asleep_out: wp.array2d[int],  # kernel_analyzer: ignore
   # Out:
@@ -1439,25 +1423,12 @@ def _sweep_awake_trees(  # kernel_analyzer: ignore
   # Constrained worlds without island discovery cannot sleep
   if nefc_in[worldid] > 0 and nisland_in[worldid] == 0:
     return
-  sleep_tolerance = opt_sleep_tolerance[worldid % opt_sleep_tolerance.shape[0]]
   as_val = tree_asleep_out[worldid, treeid]
   if as_val >= 0:
     return
 
-  if _tree_can_sleep(
-    nbody,
-    body_treeid,
-    dof_length,
-    tree_dofadr,
-    tree_dofnum,
-    tree_sleep_policy,
-    qvel_in,
-    qfrc_applied_in,
-    xfrc_applied_in,
-    worldid,
-    treeid,
-    sleep_tolerance,
-  ):
+  policy = tree_sleep_policy[worldid % tree_sleep_policy.shape[0], treeid]
+  if policy != SleepPolicy.AUTO_NEVER and cannot_sleep_in[worldid, treeid] == 0:
     next_asleep = as_val + 1 if as_val < -1 else as_val
     if as_val < -1:
       tree_asleep_out[worldid, treeid] = next_asleep
@@ -1566,24 +1537,12 @@ def sleep(m: types.Model, d: types.Data) -> wp.array:
   has_sleep_candidate = wp.zeros(1, dtype=int)
   nslept = wp.zeros(1, dtype=int)
 
+  cannot_sleep = _mark_cannot_sleep(m, d, for_asleep=False)
   # Sweep over awake trees and increment counter if they can sleep
   wp.launch(
     _sweep_awake_trees,
     dim=(d.nworld, m.ntree),
-    inputs=[
-      m.nbody,
-      m.body_treeid,
-      m.dof_length,
-      m.tree_dofadr,
-      m.tree_dofnum,
-      m.tree_sleep_policy,
-      d.nefc,
-      d.nisland,
-      d.qvel,
-      d.qfrc_applied,
-      d.xfrc_applied,
-      m.opt.sleep_tolerance,
-    ],
+    inputs=[m.tree_sleep_policy, d.nefc, d.nisland, cannot_sleep],
     outputs=[d.tree_asleep, has_sleep_candidate],
   )
 

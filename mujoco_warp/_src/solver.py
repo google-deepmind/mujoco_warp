@@ -298,9 +298,50 @@ def _inertia_scale_tiled(
     inertia_scale_out[worldid] = 1.0 / wp.max(types.MJ_MINVAL, trace)
 
 
+@wp.func
+def _nonnegative_dof(dof: int) -> int:
+  return wp.max(dof, 0)
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _inertia_scale_sleep_tiled(
+  M_rownnz: wp.array[int],
+  M_rowadr: wp.array[int],
+  M_in: wp.array2d[float],
+  ncdof_in: wp.array[int],
+  cdof_dof_in: wp.array2d[int],
+  inertia_scale_out: wp.array[float],
+):
+  worldid, lane = wp.tid()
+  ncdof = ncdof_in[worldid]
+  trace = float(0.0)
+  for start in range(0, ncdof, smooth.WORLD_SUM_CHUNK):
+    dofs = wp.tile_load(cdof_dof_in[worldid], shape=(smooth.WORLD_SUM_CHUNK,), offset=(start,))
+    dofs = wp.tile_map(_nonnegative_dof, dofs)
+    rowadr = wp.tile_load_indexed(M_rowadr, dofs, shape=(smooth.WORLD_SUM_CHUNK,))
+    rownnz = wp.tile_load_indexed(M_rownnz, dofs, shape=(smooth.WORLD_SUM_CHUNK,))
+    diag = wp.tile_load_indexed(
+      M_in[worldid], wp.tile_map(_diag_adr, rowadr, rownnz), shape=(smooth.WORLD_SUM_CHUNK,), storage="shared"
+    )
+    # Keep the serial accumulation order: this value controls solver termination.
+    if lane == 0:
+      for i in range(wp.min(smooth.WORLD_SUM_CHUNK, ncdof - start)):
+        trace += diag[i]
+  if lane == 0:
+    inertia_scale_out[worldid] = 1.0 / wp.max(types.MJ_MINVAL, trace)
+
+
 def launch_inertia_scale(m: types.Model, M: wp.array2d[float], inertia_scale: wp.array[float], d: types.Data | None = None):
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP) and d is not None
-  if not enable_sleep and m.nv > smooth.WORLD_SUM_BLOCK:
+  if enable_sleep and m.nv > smooth.WORLD_SUM_BLOCK:
+    wp.launch_tiled(
+      _inertia_scale_sleep_tiled,
+      dim=M.shape[0],
+      inputs=[m.M_rownnz, m.M_rowadr, M, d.ncdof, d.cdof_dof],
+      outputs=[inertia_scale],
+      block_dim=smooth.WORLD_SUM_BLOCK,
+    )
+  elif not enable_sleep and m.nv > smooth.WORLD_SUM_BLOCK:
     wp.launch_tiled(
       _inertia_scale_tiled,
       dim=M.shape[0],
