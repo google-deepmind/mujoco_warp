@@ -422,6 +422,13 @@ class SmoothTest(parameterized.TestCase):
                 </body>
               </body>
             </body>
+            <replicate count="16" offset="0 .1 0">
+              <body>
+                <joint type="slide"/>
+                <joint/>
+                <geom size=".01"/>
+              </body>
+            </replicate>
             <body pos="1 0 1">
               <freejoint/>
               <geom size=".1"/>
@@ -431,8 +438,12 @@ class SmoothTest(parameterized.TestCase):
         """,
         nworld=nworld,
       )
-      # the replicated bodies overflow a chunk of lanes, which in turn overflows its parent's chunk
+      # the 260 replicated bodies overflow a chunk of lanes, which then overflows its parent's chunk
       self.assertLen(m.kinematics_lanes, 3)
+      # the root bodies need two groups, which share a thread block and are padded
+      lanes = m.kinematics_lanes[0]
+      self.assertEqual(lanes.lane.shape[0], 2 * lanes.group)
+      self.assertTrue((lanes.lane.numpy()[:, 0] == -1).any())
 
       rng = np.random.default_rng(0)
       qpos = (mjm.qpos0 + 0.3 * rng.standard_normal((nworld, mjm.nq))).astype(np.float32)
