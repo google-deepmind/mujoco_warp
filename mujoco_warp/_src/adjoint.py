@@ -543,7 +543,8 @@ def forward_backward_ift(m: Model, d: Data, d_bwd: Data, adj_qacc: wp.array, bc:
   solver_ctx = solve_backward(m, d_bwd, adj_qacc, bc)
   lam = solver_ctx.search
   if d_bwd.njmax and m.nv:
-    contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
+    if d_bwd.naconmax:
+      contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
     noncontact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, solver_ctx.Jaref, bc)
   forward_adjoint.smooth_qvel_backward(m, d, d_bwd, lam, bc.adj_qvel, bc)
   forward_adjoint.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)

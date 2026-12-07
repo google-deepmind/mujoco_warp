@@ -102,8 +102,10 @@ class ConstraintAdjointTest(parameterized.TestCase):
     d.qvel.assign(np.array([[0.6, 0.2, -0.3, 0.1, 0.2, 0.3], [-0.4, 0.3, -0.2, -0.2, 0.1, -0.1]], np.float32)[:nworld])
     self._check_gradient(mjm, m, d, "qvel")
 
-  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
-  def test_joint_equality(self, nworld, integrator):
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), unsupported_collision=(False, True))
+  def test_joint_equality(self, nworld, integrator, unsupported_collision):
+    collision = 'contype="1" conaffinity="1"' if unsupported_collision else 'contype="0" conaffinity="0"'
+    first_geom, second_geom = ("capsule", "cylinder") if unsupported_collision else ("sphere", "sphere")
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -112,11 +114,11 @@ class ConstraintAdjointTest(parameterized.TestCase):
         <worldbody>
           <body>
             <joint name="j0" type="slide"/>
-            <geom size=".1" mass="1" contype="0" conaffinity="0"/>
+            <geom type="{first_geom}" size=".1 .2" mass="1" {collision}/>
           </body>
           <body pos="1 0 0">
             <joint name="j1" type="slide"/>
-            <geom size=".1" mass="1.4" contype="0" conaffinity="0"/>
+            <geom type="{second_geom}" size=".1 .2" mass="1.4" {collision}/>
           </body>
         </worldbody>
         <equality>
@@ -130,6 +132,9 @@ class ConstraintAdjointTest(parameterized.TestCase):
     )
     d.qpos.assign(np.array([[0.2, -0.1], [-0.1, 0.3]], np.float32)[:nworld])
     d.qvel.assign(np.array([[0.3, -0.2], [-0.4, 0.2]], np.float32)[:nworld])
+    # Unsupported contact pairs cannot participate when contact capacity is zero.
+    self.assertEqual(d.naconmax, 0)
+    self.assertGreater(d.njmax, 0)
     self._check_gradient(mjm, m, d, "qpos")
 
 
