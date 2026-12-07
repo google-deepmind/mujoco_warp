@@ -233,7 +233,7 @@ def _create_backward_context(m: Model, d: Data) -> BackwardContext:
   )
   return BackwardContext(
     solver_ctx=solver.create_solver_context(m, d),
-    scratch=adjoint_util._clone_nograd(d),
+    scratch=adjoint_util.clone_nograd(d),
     collision_ctx=collision_convex_adjoint.create_collision_backward_context(m, d),
     **arrays,
   )
@@ -343,9 +343,9 @@ def _residual_constraint(
   bc: BackwardContext,
 ):
   """Contracts active non-contact rows and scatters their state and parameter cotangents."""
-  params = model_adjoint._constraint_param_pairs(m, bc)
+  params = model_adjoint.constraint_param_pairs(m, bc)
   wp.launch(
-    constraint_adjoint._constraint_residual(m.is_sparse, any(param.requires_grad for param, _ in params)),
+    constraint_adjoint.constraint_residual(m.is_sparse, any(param.requires_grad for param, _ in params)),
     dim=(d_bwd.nworld, d_bwd.efc.type.shape[1]),
     inputs=[
       m.nv,
@@ -408,7 +408,7 @@ def noncontact_constraint_backward(
   if m.ntendon:
     constraint_adjoint.tendon_constraint_backward(m, d_bwd, lam, ctx_Jaref, bc)
   wp.launch(
-    smooth_kinematics_adjoint._dof_to_qpos,
+    smooth_kinematics_adjoint.dof_to_qpos,
     dim=(d.nworld, m.njnt),
     inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d.qpos, bc.res_dof],
     outputs=[res_qpos],
@@ -425,7 +425,7 @@ def _residual_contact(
 ):
   """Accumulates contact residual VJPs without staging per-contact spatial adjoints."""
   wp.launch(
-    constraint_adjoint._contact_residual(int(m.opt.cone), m.geom_friction.requires_grad, m.pair_friction.requires_grad),
+    constraint_adjoint.contact_residual(int(m.opt.cone), m.geom_friction.requires_grad, m.pair_friction.requires_grad),
     dim=d_bwd.naconmax,
     # A warp per block spreads sparse contact batches across more SMs.
     block_dim=32,
@@ -514,7 +514,7 @@ def smooth_params_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, bc: Ba
   """Accumulates smooth Model parameter gradients."""
   if m.dof_armature.requires_grad or m.dof_damping.requires_grad:
     wp.launch(
-      model_adjoint._smooth_param_vjp,
+      model_adjoint.smooth_param_vjp,
       dim=(d.nworld, m.nv),
       inputs=[m.opt.disableflags, m.dof_armature, m.dof_damping, d.qvel, d_bwd.qacc, lam, bc.y_remap, bc.w_dir],
       outputs=[
@@ -850,7 +850,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     )
   if m.nflex:
     smooth.flex(m, d_bwd)
-  if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_adjoint._implicit_solve(m):
+  if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_adjoint.implicit_solve(m):
     derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv)
   return d_bwd
 
@@ -868,7 +868,7 @@ def _step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = 
   # Residual writeback subtracts these buffers, so direct output seeds enter with a minus sign.
   for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
     if field.grad is not None:
-      wp.launch(adjoint_util._sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
+      wp.launch(adjoint_util.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
   _, _, adj_qacc = forward_adjoint.advance_backward(m, d_out, d_bwd, bc)
   solver_ctx = solve_backward(m, d_bwd, adj_qacc, bc)
   lam = solver_ctx.search
@@ -923,8 +923,8 @@ def _register_adjoints() -> None:
   """Installs numerical gradient rules and analytic step/kinematics adjoints."""
   # TODO(etaoxing): Remove the numerical workarounds once the upstream Warp fixes land.
   wp.sqrt = adjoint_util.safe_sqrt
-  wp.func_grad(math.quat_integrate)(adjoint_util._adj_quat_integrate)
-  wp.func_grad(math.quat_to_vel)(adjoint_util._adj_quat_to_vel)
+  wp.func_grad(math.quat_integrate)(adjoint_util.adj_quat_integrate)
+  wp.func_grad(math.quat_to_vel)(adjoint_util.adj_quat_to_vel)
   diff.register_adjoint(
     "step",
     _step_backward,

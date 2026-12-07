@@ -189,7 +189,7 @@ def _point_vjp(
 ):
   moment = torque + wp.cross(point - xipos_in[worldid, body], force)
   wp.atomic_add(adj_pos_out, worldid, body, force)
-  wp.atomic_add(adj_quat_out, worldid, body, smooth_kinematics_adjoint._mocap_quat_vjp(xiquat_in[worldid, body], moment))
+  wp.atomic_add(adj_quat_out, worldid, body, smooth_kinematics_adjoint.mocap_quat_vjp(xiquat_in[worldid, body], moment))
 
 
 @wp.kernel(enable_backward=False)
@@ -347,7 +347,7 @@ def _spatial_vjp(wrapped: bool):
         bodyg,
         pos,
         grads[2],
-        adjoint_util._adj_quat_rotation(quat, grads[3]),
+        adjoint_util.adj_quat_rotation(quat, grads[3]),
         adj_pos_out,
         adj_quat_out,
       )  # kernel_analyzer: ignore[atomic]

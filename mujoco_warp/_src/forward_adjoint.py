@@ -296,14 +296,14 @@ def _body_wrench(
   if adj_xpos:
     force = adj_xpos[worldid, bodyid]
   if adj_xquat:
-    torque = adjoint_util._adj_quat_rotation(rotation, adj_xquat[worldid, bodyid])
+    torque = adjoint_util.adj_quat_rotation(rotation, adj_xquat[worldid, bodyid])
   return wp.spatial_vector(torque, force)
 
 
 @cache_kernel
 def _kinematics_vjp(nbody: int):
   """Projects joint and mocap subtree wrenches in bounded body chunks."""
-  tile_size = adjoint_util._body_tile_size(nbody, smooth.WORLD_SUM_CHUNK)
+  tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_CHUNK)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -389,7 +389,7 @@ def _kinematics_vjp(nbody: int):
               qpos_in[worldid, qposadr + 2],
               qpos_in[worldid, qposadr + 3],
             )
-            quat_grad = smooth_kinematics_adjoint._joint_quat_vjp(qpos_quat, torque_local)
+            quat_grad = smooth_kinematics_adjoint.joint_quat_vjp(qpos_quat, torque_local)
             for i in range(4):
               value = quat_grad[i]
               if body_start > 0:
@@ -404,7 +404,7 @@ def _kinematics_vjp(nbody: int):
             adj_qpos_out[worldid, qposadr] = value
         else:
           mocapid = inputid - njnt
-          quat_grad = smooth_kinematics_adjoint._mocap_quat_vjp(mocap_quat_in[worldid, mocapid], torque)
+          quat_grad = smooth_kinematics_adjoint.mocap_quat_vjp(mocap_quat_in[worldid, mocapid], torque)
           if body_start > 0:
             force += adj_mocap_pos_out[worldid, mocapid]
             quat_grad += adj_mocap_quat_out[worldid, mocapid]
@@ -417,7 +417,7 @@ def _kinematics_vjp(nbody: int):
   return kernel
 
 
-def _implicit_solve(m: Model) -> bool:
+def implicit_solve(m: Model) -> bool:
   """Returns whether the integrator advances with Q^-1 M qacc for Q = M - dt * dforce/dqvel."""
   if m.opt.integrator == IntegratorType.EULER:
     return not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER))
@@ -433,13 +433,13 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
   Ma = d_out.efc.Ma
   nworld, nv = d_bwd.nworld, m.nv
   adj_qpos, adj_qvel, adj_qacc = bc.adj_qpos, bc.adj_qvel, bc.adj_qacc
-  implicit_solve = _implicit_solve(m)
-  implicitfast = implicit_solve and m.opt.integrator == IntegratorType.IMPLICITFAST
-  eulerdamp = implicit_solve and m.opt.integrator == IntegratorType.EULER
+  use_implicit_solve = implicit_solve(m)
+  implicitfast = use_implicit_solve and m.opt.integrator == IntegratorType.IMPLICITFAST
+  eulerdamp = use_implicit_solve and m.opt.integrator == IntegratorType.EULER
   qacc_advance = d_bwd.qacc
   qvel = d_bwd.qvel
 
-  if implicit_solve:
+  if use_implicit_solve:
     # The state VJP depends on qvel + dt*qacc only through the next velocity.
     # Replay it at (d_out.qvel, 0) to use the recorded forward velocity.
     qvel, qacc_advance = d_out.qvel, bc.qacc_advance
@@ -456,7 +456,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     adjoint=True,
   )
 
-  if implicit_solve:
+  if use_implicit_solve:
     wp.launch(
       forward._compute_damping_deriv(),
       dim=(nworld, nv),
@@ -495,7 +495,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     support.mul_m(m, d_bwd, bc.Ma, d_bwd.qacc)
     Ma = bc.Ma
 
-  if implicit_solve:
+  if use_implicit_solve:
     smooth.factor_solve_i(m, d_bwd, bc.qDeriv, bc.qLD, bc.qLDiagInv, qacc_advance, Ma, store_factor=True)
     smooth.solve_LD(m, d_bwd, bc.qLD, bc.qLDiagInv, bc.y_remap, adj_qacc)
     if implicitfast:
@@ -525,7 +525,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
       )
       model_adjoint.free_gyro_vjp(m, d_bwd, qacc_advance, bc.y_remap)
       wp.launch(
-        smooth_kinematics_adjoint._dof_to_qpos,
+        smooth_kinematics_adjoint.dof_to_qpos,
         dim=(nworld, m.njnt),
         inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
         outputs=[adj_qpos],
@@ -534,7 +534,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
 
     # For a_int = Q^-1 M a, the direct mass VJP is y.T @ dM @ (a - a_int).
     # Position and parameter reverses consume this for both implicitfast and Euler damping.
-    wp.launch(adjoint_util._sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_advance], outputs=[bc.w_dir])
+    wp.launch(adjoint_util.sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_advance], outputs=[bc.w_dir])
 
     if not (m.opt.disableflags & DisableBit.DAMPER):
       # Q = M + dt*D, where D = -d(force_damper)/dv. Its VJP affects velocity and,
@@ -567,7 +567,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     bc.w_dir.zero_()
 
   if d_out.qacc.grad is not None:
-    wp.launch(adjoint_util._accum_cols, dim=(nworld, nv), inputs=[d_out.qacc.grad], outputs=[adj_qacc])
+    wp.launch(adjoint_util.accum_cols, dim=(nworld, nv), inputs=[d_out.qacc.grad], outputs=[adj_qacc])
   return adj_qpos, adj_qvel, adj_qacc
 
 
@@ -579,7 +579,7 @@ def smooth_qvel_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, adj_qvel
   smooth_tendon_adjoint.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
   if d.qfrc_applied.requires_grad:
     # fwd_acceleration adds qfrc_applied directly to qfrc_smooth.
-    wp.launch(adjoint_util._accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
+    wp.launch(adjoint_util.accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
   if d.xfrc_applied.requires_grad:
     wp.launch(
       _xfrc_applied_vjp,
@@ -605,14 +605,14 @@ def smooth_qpos_backward(
 ):
   """Accumulates RNE, spring, and actuator residual VJPs, with inertial and mocap gradients."""
   mocap_grad = d.mocap_pos.grad is not None or d.mocap_quat.grad is not None
-  implicit_solve = _implicit_solve(m)
+  use_implicit_solve = implicit_solve(m)
   passive_enabled = (m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER)) != (DisableBit.SPRING | DisableBit.DAMPER)
   smooth_adjoint.rne_backward(
     m,
     d_bwd,
     lam,
-    bc.y_remap if implicit_solve else None,
-    bc.w_dir if implicit_solve else None,
+    bc.y_remap if use_implicit_solve else None,
+    bc.w_dir if use_implicit_solve else None,
     res_qpos,
     res_qvel,
     bc,
@@ -632,7 +632,7 @@ def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext,
   """Maps kinematic output gradients to qpos and mocap inputs."""
   mocap_grad = d_bwd.mocap_pos.grad is not None or d_bwd.mocap_quat.grad is not None
   ninput = m.njnt + (m.nmocap if mocap_grad else 0)
-  block_dim = adjoint_util._body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
+  block_dim = adjoint_util.body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
   wp.launch_tiled(
     _kinematics_vjp(m.nbody),
     dim=d_bwd.nworld,

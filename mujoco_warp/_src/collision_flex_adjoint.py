@@ -847,8 +847,8 @@ def _residual(interpolated: bool, sparse: bool):
               dof = dof_parentid[dof]
     frame, friction = contact_frame_in[cid], contact_friction_in[cid]
     # Differentiate both factors of -lambda.T J.T force at the saved solver solution.
-    jacobian_grad = wp.grad(constraint_adjoint._contact_jacobian_contract)(frame, friction, z, force_ref, dim, elliptic)
-    force_grad = wp.grad(constraint_adjoint._contact_force_contract)(
+    jacobian_grad = wp.grad(constraint_adjoint.contact_jacobian_contract)(frame, friction, z, force_ref, dim, elliptic)
+    force_grad = wp.grad(constraint_adjoint.contact_force_contract)(
       frame,
       friction,
       velocity,
@@ -1047,7 +1047,7 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
     ]
     pairs += [(value, None) for value in (d.contact.geom, d.contact.flex, d.contact.worldid, d.nacon, *material_bars)]
     phi = wp.empty(d.naconmax, dtype=float)
-    adjoint_util._launch_vjp(_material_contract, d.naconmax, pairs, [phi], [wp.full(d.naconmax, -1.0)])
+    adjoint_util.launch_vjp(_material_contract, d.naconmax, pairs, [phi], [wp.full(d.naconmax, -1.0)])
 
 
 @wp.func
@@ -1317,8 +1317,8 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
     (bc.adj_efc_pos, None),
   ]
   phi = wp.empty(d.naconmax, dtype=float)
-  adjoint_util._launch_vjp(_geometry_contract, d.naconmax, pairs, [phi], [wp.ones_like(phi)])
+  adjoint_util.launch_vjp(_geometry_contract, d.naconmax, pairs, [phi], [wp.ones_like(phi)])
   if radius_bar is not None:
     target, residual = m.flex_radius.grad.reshape((1, -1)), radius_bar.reshape((1, -1))
-    wp.launch(adjoint_util._sub_cols, dim=target.shape, inputs=[target, residual], outputs=[target])
+    wp.launch(adjoint_util.sub_cols, dim=target.shape, inputs=[target, residual], outputs=[target])
   smooth_flex_adjoint.scatter_vertex_gradients(m, d, bc.res_flexvert_xpos, bc.res_qpos, bc=bc, mocap_scale=-1.0)

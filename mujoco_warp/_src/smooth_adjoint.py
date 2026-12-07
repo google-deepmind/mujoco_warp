@@ -304,7 +304,7 @@ def _rne_body_inputs(
 
 @cache_kernel
 def _rne_vjp(nbody: int, with_mass: bool, mass_grad: bool, inertia_grad: bool):
-  tile_size = adjoint_util._body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+  tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -510,7 +510,7 @@ def rne_backward(
     bc.res_body_mass.zero_()
   if inertia_grad:
     bc.res_body_inertia.zero_()
-  block_dim = adjoint_util._body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK)
+  block_dim = adjoint_util.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK)
   wp.launch_tiled(
     _rne_vjp(m.nbody, mass_y is not None, mass_grad, inertia_grad),
     dim=d.nworld,
@@ -1149,7 +1149,7 @@ def actuation_backward(m: Model, d: Data, d_out: Data, replay: Data, lam: wp.arr
     outputs=[d.act.grad, d.ctrl.grad, adj_qvel, bc.smooth_res_dof, bc.res_ten_length, bc.res_ten_J],
   )
   wp.launch(
-    smooth_kinematics_adjoint._dof_to_qpos,
+    smooth_kinematics_adjoint.dof_to_qpos,
     (d.nworld, m.njnt),
     inputs=[
       m.jnt_type,

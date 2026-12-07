@@ -144,7 +144,7 @@ def _inertia_vjp(body_mass_grad: bool, body_inertia_grad: bool, body_ipos_grad: 
 # Constraint parameters.
 
 
-def _constraint_param_pairs(m: Model, bc: BackwardContext):
+def constraint_param_pairs(m: Model, bc: BackwardContext):
   """Returns constraint parameters paired with their residual cotangents."""
   return (
     (m.jnt_solref, bc.res_jnt_solref),
@@ -159,7 +159,7 @@ def _constraint_param_pairs(m: Model, bc: BackwardContext):
 
 def constraint_params_backward(m: Model, bc: BackwardContext):
   """Applies the IFT sign to constraint parameter residuals."""
-  params = _constraint_param_pairs(m, bc)
+  params = constraint_param_pairs(m, bc)
   param_grads = [param.requires_grad for param, _ in params]
   enabled = [param for param, _ in params if param.requires_grad]
   if not enabled:
@@ -389,7 +389,7 @@ def _smooth_param_contract(
 
 
 @wp.kernel(enable_backward=False)
-def _smooth_param_vjp(
+def smooth_param_vjp(
   # Model:
   opt_disableflags: int,
   dof_armature: wp.array2d[float],

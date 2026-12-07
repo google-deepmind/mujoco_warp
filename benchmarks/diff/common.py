@@ -106,7 +106,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
   """Compare full-rollout velocity VJPs using compact checkpoints and exact applied controls."""
   if not 0 <= world_id < initial.nworld:
     raise ValueError(f"diff_world={world_id} must be between 0 and {initial.nworld - 1}")
-  source, output = (adjoint_util._clone_nograd(initial) for _ in range(2))
+  source, output = (adjoint_util.clone_nograd(initial) for _ in range(2))
   bc = mjw.create_backward_context(m, source)
   worlds = np.arange(initial.nworld) if backend == "warp" else np.array([world_id])
   selected = world_id if backend == "warp" else 0
@@ -246,7 +246,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
 def benchmark_adjoints(m, d, *, steps=4, samples, trace=False, atol=1e-4, rtol=1e-2):
   """Time a fixed held-control window with retained states and independently captured operations."""
   device, total_steps = d.qvel.device, d.nworld * steps
-  states = [adjoint_util._clone_nograd(d) for _ in range(steps + 1)]
+  states = [adjoint_util.clone_nograd(d) for _ in range(steps + 1)]
   bc = mjw.create_backward_context(m, states[0])
   started = time.perf_counter()
 

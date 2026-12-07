@@ -105,7 +105,7 @@ def _ball_jacobian_contract(delta: wp.vec3, quat: wp.quat, axis_bar: wp.vec3):
 
 
 @cache_kernel
-def _constraint_residual(is_sparse: bool, param_grad: bool):
+def constraint_residual(is_sparse: bool, param_grad: bool):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -586,7 +586,7 @@ def _proj_edge_spatial(Vsp: wp.spatial_vector, fm: wp.mat33, fric: vec5, e: int,
 
 
 @wp.func
-def _contact_force_contract(
+def contact_force_contract(
   # In:
   fm: wp.mat33,
   fric: vec5,
@@ -671,7 +671,7 @@ def _contact_force_contract(
 
 
 @wp.func
-def _contact_jacobian_contract(
+def contact_jacobian_contract(
   # In:
   fm: wp.mat33,
   fric: vec5,
@@ -762,7 +762,7 @@ def _contact_dof(
 
 
 @cache_kernel
-def _contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_grad: bool):
+def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_grad: bool):
   """Gathers, differentiates and scatters one contact with scalar generated adjoints."""
   IS_ELLIPTIC = cone_type == ConeType.ELLIPTIC
 
@@ -875,8 +875,8 @@ def _contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gr
       row = contact_efc_address_in[cid, i]
       if row >= 0:
         force_ref[i] = efc_force_in[w, row]
-    jacobian_derivatives = wp.grad(_contact_jacobian_contract)(frame, friction, Z, force_ref, condim, wp.static(IS_ELLIPTIC))
-    force_derivatives = wp.grad(_contact_force_contract)(
+    jacobian_derivatives = wp.grad(contact_jacobian_contract)(frame, friction, Z, force_ref, condim, wp.static(IS_ELLIPTIC))
+    force_derivatives = wp.grad(contact_force_contract)(
       frame,
       friction,
       V,

@@ -293,7 +293,7 @@ def _run_diff(argv):
       warn_overflow = m.opt.warn_overflow
       strict = forward_benchmark._OVERFLOW_BEHAVIOR.value == "error"
       m.opt.warn_overflow = 0 if strict else warn_overflow
-      initial = adjoint_util._clone_nograd(d) if backend.value != "speed" else None
+      initial = adjoint_util.clone_nograd(d) if backend.value != "speed" else None
       controls = []
 
       def record(step, _trace, _latency):

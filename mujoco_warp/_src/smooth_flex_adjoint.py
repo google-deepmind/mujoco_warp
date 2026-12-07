@@ -176,7 +176,7 @@ def _scatter_vertex_gradients(
   # Form the offset in local coordinates to avoid subtracting large world positions.
   offset = math.rot_vec_quat(flex_vert[vertex] - body_ipos[world % body_ipos.shape[0], body], xquat_in[world, body])
   torque = wp.cross(offset, position)
-  quat_bar = smooth_kinematics_adjoint._mocap_quat_vjp(xiquat_in[world, body], torque)
+  quat_bar = smooth_kinematics_adjoint.mocap_quat_vjp(xiquat_in[world, body], torque)
   wp.atomic_add(xpos_bar_out, world, body, position)  # kernel_analyzer: ignore[atomic]
   wp.atomic_add(xquat_bar_out, world, body, quat_bar)  # kernel_analyzer: ignore[atomic]
 
@@ -236,7 +236,7 @@ def _project_kinematics(m: Model, d: Data, kinematic_grads, qpos_bar, bc=None, m
   smooth_kinematics_adjoint.kinematics_qpos_vjp(m, d, d.qpos, pose, rotation, cdof, com, ceff, dof, qpos_bar)
   if bc is not None:
     wp.launch(
-      smooth_kinematics_adjoint._kinematics_mocap_vjp,
+      smooth_kinematics_adjoint.kinematics_mocap_vjp,
       dim=(d.nworld, m.nmocap),
       inputs=[
         m.nv,
@@ -936,7 +936,7 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
       pairs.append((acceleration, acceleration_bar))
     pairs.append((rotations, rotation_bar))
     phi = wp.empty(dim, dtype=float)
-    adjoint_util._launch_vjp(kernel, dim, pairs, [phi], [wp.full(dim, -1.0)])
+    adjoint_util.launch_vjp(kernel, dim, pairs, [phi], [wp.full(dim, -1.0)])
 
   launch(
     _interp_elasticity_contract,
@@ -988,7 +988,7 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
       with_acceleration=True,
     )
   pairs = [(value, None) for value in rotation_inputs[:-1]] + [(d.flexnode_xpos, position_bar)]
-  adjoint_util._launch_vjp(_interp_rotations, rotations.shape, pairs, [rotations], [rotation_bar])
+  adjoint_util.launch_vjp(_interp_rotations, rotations.shape, pairs, [rotations], [rotation_bar])
 
 
 @event_scope
@@ -1009,7 +1009,7 @@ def backward(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
       pairs.append((xacc, xacc_grad))
     phi = wp.empty(dim, dtype=float)
     seed = wp.full(dim, -1.0, dtype=float)
-    adjoint_util._launch_vjp(kernel, dim, pairs, [phi], [seed])
+    adjoint_util.launch_vjp(kernel, dim, pairs, [phi], [seed])
 
   launch(
     _stretch_contract,

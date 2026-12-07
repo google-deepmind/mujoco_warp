@@ -30,14 +30,14 @@ wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
-def _joint_quat_vjp(quat: wp.quat, tangent: wp.vec3) -> wp.quat:
+def joint_quat_vjp(quat: wp.quat, tangent: wp.vec3) -> wp.quat:
   """Lifts a joint-local angular cotangent into quaternion coordinates."""
   norm2 = wp.dot(quat, quat)
   return (2.0 / norm2) * math.quat_mul_axis(quat, tangent) if norm2 > 0.0 else wp.quat()
 
 
 @wp.func
-def _mocap_quat_vjp(quat: wp.quat, torque: wp.vec3) -> wp.quat:
+def mocap_quat_vjp(quat: wp.quat, torque: wp.vec3) -> wp.quat:
   """Lifts a world angular cotangent through normalization of the wxyz mocap quaternion."""
   norm2 = wp.dot(quat, quat)
   if norm2 > 0.0:
@@ -46,7 +46,7 @@ def _mocap_quat_vjp(quat: wp.quat, torque: wp.vec3) -> wp.quat:
 
 
 @wp.kernel
-def _kinematics_mocap_vjp(
+def kinematics_mocap_vjp(
   # Model:
   nv: int,
   ngeom: int,
@@ -85,7 +85,7 @@ def _kinematics_mocap_vjp(
       pos_bar = adj_xipos[w, body]
       force += pos_bar
       torque += wp.cross(xipos_in[w, body] - origin, pos_bar)
-      torque += adjoint_util._adj_quat_rotation(xiquat_in[w, body], adj_xiquat[w, body])
+      torque += adjoint_util.adj_quat_rotation(xiquat_in[w, body], adj_xiquat[w, body])
     if adj_subtree_com:
       pos_bar = adj_subtree_com[w, body]
       force += pos_bar
@@ -96,7 +96,7 @@ def _kinematics_mocap_vjp(
         pos_bar = adj_geom_xpos[w, geom]
         force += pos_bar
         torque += wp.cross(geom_xpos_in[w, geom] - origin, pos_bar)
-        torque += adjoint_util._adj_quat_rotation(geom_xquat_in[w, geom], adj_geom_xquat[w, geom])
+        torque += adjoint_util.adj_quat_rotation(geom_xquat_in[w, geom], adj_geom_xquat[w, geom])
   if adj_cdof:
     for dof in range(nv):
       if body_rootid[dof_bodyid[dof]] == root:
@@ -104,13 +104,13 @@ def _kinematics_mocap_vjp(
         torque += wp.cross(wp.spatial_top(value), wp.spatial_top(cdof_bar))
         torque += wp.cross(wp.spatial_bottom(value), wp.spatial_bottom(cdof_bar))
   adj_mocap_pos_out[w, mocapid] += scale * force
-  adj_mocap_quat_out[w, mocapid] += scale * _mocap_quat_vjp(mocap_quat_in[w, mocapid], torque)
+  adj_mocap_quat_out[w, mocapid] += scale * mocap_quat_vjp(mocap_quat_in[w, mocapid], torque)
 
 
 def kinematics_mocap_backward(m: Model, d_bwd: Data, bc: BackwardContext, *, contact: bool = False, scale: float = -1.0):
   """Accumulates kinematic cotangents from contact and smooth dynamics into mocap inputs."""
   wp.launch(
-    _kinematics_mocap_vjp,
+    kinematics_mocap_vjp,
     dim=(d_bwd.nworld, m.nmocap),
     inputs=[
       m.nv,
@@ -166,7 +166,7 @@ def _build_ceff(
 
 
 @wp.kernel
-def _dof_to_qpos(
+def dof_to_qpos(
   # Model:
   jnt_type: wp.array[int],
   jnt_qposadr: wp.array[int],
@@ -191,7 +191,7 @@ def _dof_to_qpos(
       dadr += 3
     q = wp.quat(qpos_in[w, qadr + 0], qpos_in[w, qadr + 1], qpos_in[w, qadr + 2], qpos_in[w, qadr + 3])
     grad = wp.vec3(adj_dof[w, dadr + 0], adj_dof[w, dadr + 1], adj_dof[w, dadr + 2])
-    q_bar = _joint_quat_vjp(q, grad)
+    q_bar = joint_quat_vjp(q, grad)
     adj_qpos_out[w, qadr + 0] += q_bar[0]
     adj_qpos_out[w, qadr + 1] += q_bar[1]
     adj_qpos_out[w, qadr + 2] += q_bar[2]
@@ -203,7 +203,7 @@ def _dof_to_qpos(
 @cache_kernel
 def _kinematics_qpos_vjp(nbody: int, contact: bool):
   """Shares body wrenches across joint projections in bounded chunks."""
-  tile_size = adjoint_util._body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+  tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -278,7 +278,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
             if force == wp.vec3() and quat_bar == wp.quat():
               continue
             point = pose_xpos_in[w, item]
-            torque = adjoint_util._adj_quat_rotation(pose_xquat_in[w, item], quat_bar)
+            torque = adjoint_util.adj_quat_rotation(pose_xquat_in[w, item], quat_bar)
             pose += smooth.transform_force(force, torque, position - point)
             if free_root:
               local_point = wp.vec3()
@@ -286,7 +286,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
                 local_point = geom_pos[w % geom_pos.shape[0], item]
               for axis in range(3):
                 s = cdof_in[w, root_dadr + 3 + axis]
-                jacp = adjoint_util._jac_dof_pos(
+                jacp = adjoint_util.jac_dof_pos(
                   wp.spatial_bottom(s),
                   wp.spatial_top(s),
                   point,
@@ -414,7 +414,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
       if jnttype == JointType.FREE or jnttype == JointType.BALL:
         q = wp.quat(qpos_in[w, qadr], qpos_in[w, qadr + 1], qpos_in[w, qadr + 2], qpos_in[w, qadr + 3])
         tangent = wp.vec3(adj_dof_out[w, dadr], adj_dof_out[w, dadr + 1], adj_dof_out[w, dadr + 2])
-        quat_grad = _joint_quat_vjp(q, tangent)
+        quat_grad = joint_quat_vjp(q, tangent)
         for axis in range(4):
           adj_qpos_out[w, qadr + axis] += quat_grad[axis]
       else:
@@ -482,5 +482,5 @@ def kinematics_qpos_vjp(
       ceff,
     ],
     outputs=[adj_dof, adj_qpos],
-    block_dim=adjoint_util._body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
+    block_dim=adjoint_util.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
   )

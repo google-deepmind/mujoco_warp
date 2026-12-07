@@ -24,7 +24,7 @@ from mujoco_warp._src.types import Data
 wp.set_module_options({"enable_backward": False})
 
 
-def _launch_vjp(kernel, dim, pairs, outputs, adj_outputs):
+def launch_vjp(kernel, dim, pairs, outputs, adj_outputs):
   """Launches a generated reverse with inputs paired to their cotangents."""
   wp.launch(
     kernel,
@@ -37,7 +37,7 @@ def _launch_vjp(kernel, dim, pairs, outputs, adj_outputs):
   )
 
 
-def _clone_nograd(d: Data) -> Data:
+def clone_nograd(d: Data) -> Data:
   """Deep-clone a Data's wp.arrays, grads off, so replay never mutates the tape-tracked d_out."""
 
   def clone(value):
@@ -56,18 +56,18 @@ def _clone_nograd(d: Data) -> Data:
 
 # Elementwise (world, column) kernels.
 @wp.kernel
-def _sub_cols(a: wp.array2d[float], b: wp.array2d[float], out: wp.array2d[float]):
+def sub_cols(a: wp.array2d[float], b: wp.array2d[float], out: wp.array2d[float]):
   w, i = wp.tid()
   out[w, i] = a[w, i] - b[w, i]
 
 
 @wp.kernel
-def _accum_cols(a: wp.array2d[float], out: wp.array2d[float]):
+def accum_cols(a: wp.array2d[float], out: wp.array2d[float]):
   w, i = wp.tid()
   out[w, i] = out[w, i] + a[w, i]
 
 
-def _body_tile_size(nbody: int, max_size: int) -> int:
+def body_tile_size(nbody: int, max_size: int) -> int:
   """Returns the power-of-two body tile used by tiled tree reductions, from 32 to max_size."""
   return min(max_size, max(32, 1 << (nbody - 1).bit_length()))
 
@@ -121,7 +121,7 @@ def _dsinc_x(x: float) -> float:
   return (x * wp.cos(x) - wp.sin(x)) / (x * x * x)
 
 
-def _adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
+def adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   # smooth-form recompute: out = normalize(qn*r), qn = normalize(q), r = (cos(x), (dt/2)*sinc(x)*v)
   nq2 = wp.dot(q, q)
   if nq2 == 0.0:
@@ -150,7 +150,7 @@ def _adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   # NOTE: dt adjoint intentionally not propagated (opt_timestep is not a differentiated parameter)
 
 
-def _adj_quat_to_vel(quat: wp.quat, adj_ret: wp.vec3):
+def adj_quat_to_vel(quat: wp.quat, adj_ret: wp.vec3):
   axis = wp.vec3(quat[1], quat[2], quat[3])
   s2 = wp.dot(axis, axis)
   w = quat[0]
@@ -179,7 +179,7 @@ def _adj_quat_to_vel(quat: wp.quat, adj_ret: wp.vec3):
 
 
 @wp.func
-def _jac_dof_pos(
+def jac_dof_pos(
   # In:
   jacp: wp.vec3,
   jacr: wp.vec3,
@@ -199,7 +199,7 @@ def _jac_dof_pos(
 
 
 @wp.func
-def _adj_quat_rotation(rotation: wp.quat, rotation_bar: wp.quat) -> wp.vec3:
+def adj_quat_rotation(rotation: wp.quat, rotation_bar: wp.quat) -> wp.vec3:
   """Maps a wxyz quaternion cotangent to its world angular tangent cotangent."""
   angular_bar = math.mul_quat(rotation_bar, math.quat_inv(rotation))
   return 0.5 * wp.vec3(angular_bar[1], angular_bar[2], angular_bar[3])
