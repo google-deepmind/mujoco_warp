@@ -1783,7 +1783,7 @@ def _flex_narrowphase(warn_overflow: int):
     v1_indices = _get_element_vertices(flex_elem, dim1, elem_data_idx1)
     v2_indices = _get_element_vertices(flex_elem, dim2, elem_data_idx2)
 
-    # Workspace for this pair (8 slots per pair)
+    # the thread's workspace (8 slots)
     offset1 = slot * 8
     for idx in range(dim1 + 1):
       workspace_verts_out[offset1 + idx] = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[idx]]
@@ -3728,6 +3728,12 @@ def _elem_detect_grid(m: Model, d: Data) -> tuple[int | None, int, int]:
   return _flex_grid(kernel, d.nworld * m.nflexelem, d.nacon.device)
 
 
+def _flex_flex_runs(m: Model) -> bool:
+  """Whether self or flex-flex collision may run: _flex_narrowphase's rows are sized by it."""
+  ipc = bool(m.opt.enableflags & EnableBit.IPC)
+  return (m.has_flex_selfcollide or m.nflex > 1) and (not ipc or m.has_1d_flex or m.has_3d_flex)
+
+
 def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
   epa_iterations = m.opt.ccd_iterations
   # cylinder : triangle uses the general convex collider (MuJoCo C mjc_ConvexElem)
@@ -3747,10 +3753,7 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
   if has_epa:
     capacity = d.naccdmax
     if not d.nacon.device.is_cpu:
-      flex_flex = (m.has_flex_selfcollide or m.nflex > 1) and not (
-        (m.opt.enableflags & EnableBit.IPC) and not (m.has_1d_flex or m.has_3d_flex)
-      )
-      nthread = _narrowphase_grid(m, d)[2] if flex_flex else 0
+      nthread = _narrowphase_grid(m, d)[2] if _flex_flex_runs(m) else 1
       if needs_nccd:
         nthread = max(nthread, _elem_detect_grid(m, d)[2])
       capacity = min(capacity, nthread)
@@ -4361,7 +4364,7 @@ def _flex_bvh_collision(
     return
   if not is_self and m.nflex <= 1:
     return
-  if bool(m.opt.enableflags & EnableBit.IPC) and not (m.has_1d_flex or m.has_3d_flex):
+  if not _flex_flex_runs(m):
     return
 
   ws.ncand.zero_()
