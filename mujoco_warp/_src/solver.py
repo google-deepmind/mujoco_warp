@@ -4188,81 +4188,23 @@ def _rewrite_cone_rows(
     wp.tile_scatter_masked(J_kj, erow, dofid, value, enable)
 
 
-# Register block (rows, columns) each lane sums in the upper-triangle Hessian product.
-_JTDAJ_BM = 4
-_JTDAJ_BN = 2
-_jtdaj_blockrow = wp.types.vector(_JTDAJ_BM, float)
-_jtdaj_blockcol = wp.types.vector(_JTDAJ_BN, float)
-_jtdaj_blockmat = wp.types.matrix((_JTDAJ_BM, _JTDAJ_BN), float)
-
-
 def _jtdaj_upper_nblock(nv_pad: int) -> int:
-  """Number of register blocks that touch the upper triangle of the nv_pad x nv_pad Hessian."""
-  assert nv_pad % _JTDAJ_BM == 0
-  return sum(nv_pad // _JTDAJ_BN - (r * _JTDAJ_BM) // _JTDAJ_BN for r in range(nv_pad // _JTDAJ_BM))
+  """Number of 4x2 blocks that cover the upper triangle of the nv_pad x nv_pad Hessian."""
+  assert nv_pad % 4 == 0
+  return sum(nv_pad // 2 - 2 * blockrow for blockrow in range(nv_pad // 4))
 
 
 def _jtdaj_dense_block_dim(m: types.Model) -> int:
-  """Block dimension of the dense Hessian kernel: the warps for one lane per register block."""
-  lanes = ((_jtdaj_upper_nblock(m.nv_pad) + 31) // 32) * 32
-  # every lane of the block takes part in rewriting the elliptic cone rows
+  """Block dimension of the dense Hessian kernel: the warps for one thread per 4x2 block."""
+  block_dim = ((_jtdaj_upper_nblock(m.nv_pad) + 31) // 32) * 32
+  # every thread of the block takes part in rewriting the elliptic cone rows
   if m.opt.cone == types.ConeType.ELLIPTIC:
-    lanes = max(lanes, 64)
-  return min(m.block_dim.update_gradient_JTDAJ_dense, lanes)
+    block_dim = max(block_dim, 64)
+  return min(m.block_dim.update_gradient_JTDAJ_dense, block_dim)
 
 
 @wp.func
-def _jtdaj_upper_block(nv_pad: int, blockid: int) -> wp.vec2i:
-  """First row and column of a register block; blocks run along each block row from its diagonal."""
-  ncol = nv_pad // _JTDAJ_BN
-  rowblock = int(0)
-  colblock = blockid
-  while colblock >= ncol:
-    colblock -= ncol
-    ncol -= wp.static(_JTDAJ_BM // _JTDAJ_BN)
-    rowblock += 1
-  return wp.vec2i(rowblock * _JTDAJ_BM, rowblock * _JTDAJ_BM + colblock * _JTDAJ_BN)
-
-
-@wp.func
-def _jtdaj_block_dot(
-  # In:
-  D: Any,
-  J: Any,
-  nrow: int,
-  block: wp.vec2i,
-) -> _jtdaj_blockmat:
-  """Block of J' D J over the rows of a shared Jacobian chunk and its shared row weights."""
-  acc = _jtdaj_blockmat()
-  for row in range(nrow):
-    x = _jtdaj_blockrow()
-    y = _jtdaj_blockcol()
-    for i in range(_JTDAJ_BM):
-      x[i] = wp.tile_extract(J, row, block[0] + i)
-    weight = wp.tile_extract(D, row)
-    for j in range(_JTDAJ_BN):
-      y[j] = weight * wp.tile_extract(J, row, block[1] + j)
-    acc += wp.outer(x, y)
-  return acc
-
-
-@wp.func
-def _jtdaj_block_add(
-  # In:
-  block: wp.vec2i,
-  acc: _jtdaj_blockmat,
-  enable: bool,
-  # Out:
-  h_out: Any,
-):
-  """Adds a lane's block to the shared Hessian tile; every lane must call it."""
-  for i in range(_JTDAJ_BM):
-    for j in range(_JTDAJ_BN):
-      wp.tile_scatter_add(h_out, block[0] + i, block[1] + j, acc[i, j], enable, atomic=False)
-
-
-@wp.func
-def _jtdaj_upper_chunk(
+def _jtdaj_upper_add(
   # Model:
   nv_pad: int,
   # In:
@@ -4272,29 +4214,44 @@ def _jtdaj_upper_chunk(
   nblock: int,
   rank: int,
   lanes: int,
-  block: wp.vec2i,
-  acc: _jtdaj_blockmat,
   # Out:
   h_out: Any,
-) -> _jtdaj_blockmat:
-  """Adds a row chunk's J' D J for the register blocks of a lane; every lane must call it.
+):
+  """Adds J' D J of a chunk of rows to the upper triangle of h; every thread must call it.
 
-  A lane with a single block returns its sums, to keep them in registers over all row chunks.
-  A lane with several, as on the CPU, adds them to the shared Hessian tile.
+  D, J and h are shared tiles. Thread `rank` sums the 4x2 blocks rank, rank + lanes, ... in
+  registers.
   """
-  if nblock <= lanes:
-    if rank < nblock:
-      return acc + _jtdaj_block_dot(D, J, nrow, block)
-    return acc
-
   for it in range((nblock + lanes - 1) // lanes):
     blockid = it * lanes + rank
-    chunk_block = _jtdaj_upper_block(nv_pad, wp.min(blockid, nblock - 1))
-    chunk_acc = _jtdaj_blockmat()
-    if blockid < nblock:
-      chunk_acc = _jtdaj_block_dot(D, J, nrow, chunk_block)
-    _jtdaj_block_add(chunk_block, chunk_acc, blockid < nblock, h_out)
-  return acc
+    active = blockid < nblock
+    # first row and column dof of a 4x2 block; blocks of a block row start at its diagonal
+    # found before the branch (faster); a thread without a block takes block 0 and skips the loop
+    ncol = nv_pad // 2
+    blockrow = int(0)
+    blockcol = wp.where(active, blockid, 0)
+    while blockcol >= ncol:
+      blockcol -= ncol
+      ncol -= 2
+      blockrow += 1
+    dofi = 4 * blockrow
+    dofj = dofi + 2 * blockcol
+    sum0 = wp.vec4()
+    sum1 = wp.vec4()
+    if active:
+      for row in range(nrow):
+        J_i = wp.vec4(
+          wp.tile_extract(J, row, dofi),
+          wp.tile_extract(J, row, dofi + 1),
+          wp.tile_extract(J, row, dofi + 2),
+          wp.tile_extract(J, row, dofi + 3),
+        )
+        D_row = wp.tile_extract(D, row)
+        sum0 += J_i * (D_row * wp.tile_extract(J, row, dofj))
+        sum1 += J_i * (D_row * wp.tile_extract(J, row, dofj + 1))
+    for i in range(4):
+      wp.tile_scatter_add(h_out, dofi + i, dofj, sum0[i], active, atomic=False)
+      wp.tile_scatter_add(h_out, dofi + i, dofj + 1, sum1[i], active, atomic=False)
 
 
 @cache_kernel
@@ -4339,9 +4296,7 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
     # Load full symmetric compact inertia tile (Cholesky only reads upper triangle).
     sum_val = wp.tile_load(M_in[worldid], shape=(wp.static(nv_pad), wp.static(nv_pad)), bounds_check=True, storage="shared")
     lanes = wp.block_dim()
-    # Only the upper triangle of H is read: each lane sums register blocks on or above the diagonal.
-    block = _jtdaj_upper_block(nv_pad, wp.min(rank, NBLOCK - 1))
-    acc = _jtdaj_blockmat()
+    # row weights of a chunk, shared so that every thread can read them
     D_shared = wp.tile_empty(shape=TILE_SIZE_K, dtype=float, storage="shared")
 
     for k in range(0, njmax, TILE_SIZE_K):
@@ -4377,11 +4332,9 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
         active_tile = wp.tile_map(_active_check, tid_tile, threshold_tile)
         D_k = wp.tile_map(wp.mul, active_tile, D_k)
 
+      # only the upper triangle of h is read
       wp.tile_assign(D_shared, D_k)
-      acc = _jtdaj_upper_chunk(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, block, acc, sum_val)
-
-    if NBLOCK <= lanes:
-      _jtdaj_block_add(block, acc, rank < NBLOCK, sum_val)
+      _jtdaj_upper_add(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, sum_val)
 
     wp.tile_store(ctx_h_out[worldid], sum_val, bounds_check=False)
 
@@ -4445,9 +4398,7 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
       enable = dofid < nv_pad
       wp.tile_scatter_masked(m_tile, wp.where(enable, dofid * (nv_pad + 1), 0), 1.0, enable)
     sum_val = wp.tile_reshape(m_tile, (nv_pad, nv_pad))
-    # Only the upper triangle of H is read: each lane sums register blocks on or above the diagonal.
-    block = _jtdaj_upper_block(nv_pad, wp.min(rank, NBLOCK - 1))
-    acc = _jtdaj_blockmat()
+    # row weights of a chunk, shared so that every thread can read them
     D_shared = wp.tile_empty(shape=TILE_SIZE_K, dtype=float, storage="shared")
 
     # Each block of threads sums one world's Hessian over all row chunks
@@ -4488,11 +4439,9 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
         active_tile = wp.tile_map(_active_check, tid_tile, threshold_tile)
         D_k = wp.tile_map(wp.mul, active_tile, D_k)
 
+      # only the upper triangle of h is read
       wp.tile_assign(D_shared, D_k)
-      acc = _jtdaj_upper_chunk(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, block, acc, sum_val)
-
-    if NBLOCK <= lanes:
-      _jtdaj_block_add(block, acc, rank < NBLOCK, sum_val)
+      _jtdaj_upper_add(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, sum_val)
 
     wp.tile_store(ctx_h_out[worldid], sum_val, bounds_check=False)
 
