@@ -4212,21 +4212,20 @@ def _jtdaj_upper_add(
   for it in range((nblock + lanes - 1) // lanes):
     blockid = it * lanes + rank
     active = blockid < nblock
-    dofi = int(0)
-    dofj = int(0)
+    # first row and column dof of a 4x2 block; blocks of a block row start at its diagonal
+    # found before the branch (faster); a thread without a block takes block 0 and skips the loop
+    ncol = nv_pad // 2
+    blockrow = int(0)
+    blockcol = wp.where(active, blockid, 0)
+    while blockcol >= ncol:
+      blockcol -= ncol
+      ncol -= 2
+      blockrow += 1
+    dofi = 4 * blockrow
+    dofj = dofi + 2 * blockcol
     sum0 = wp.vec4()
     sum1 = wp.vec4()
     if active:
-      # first row and column dof of a 4x2 block; blocks of a block row start at its diagonal
-      ncol = nv_pad // 2
-      blockrow = int(0)
-      blockcol = blockid
-      while blockcol >= ncol:
-        blockcol -= ncol
-        ncol -= 2
-        blockrow += 1
-      dofi = 4 * blockrow
-      dofj = dofi + 2 * blockcol
       for row in range(nrow):
         J_i = wp.vec4(
           wp.tile_extract(J, row, dofi),
