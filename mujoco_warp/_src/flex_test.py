@@ -4451,25 +4451,28 @@ class FlexContactParityTest(parameterized.TestCase):
   @absltest.skipIf(not wp.get_device().is_cuda, "the CPU keeps a scratch row per candidate")
   def test_contact_flex_thread_scratch(self):
     """Fewer EPA scratch rows than candidates: a thread strides over candidates on its own row."""
-    xml = """
-    <mujoco>
-      <worldbody>
-        <geom type="box" size=".03 .03 .03" pos=".03 .03 .02"/>
-        <flexcomp name="tet1" type="direct" dim="3" radius="0.01" mass="0.5"
-                  point="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1"
-                  element="0 1 2 3">
-          <contact selfcollide="none"/>
-        </flexcomp>
-        <flexcomp name="tet2" type="direct" dim="3" radius="0.01" mass="0.5"
-                  point="0.02 0.02 0.03  0.12 0.02 0.03  0.02 0.12 0.03  0.02 0.02 -0.07"
-                  element="0 1 2 3">
-          <contact selfcollide="none"/>
-        </flexcomp>
-      </worldbody>
-    </mujoco>
-    """
     nworld = 8
-    mjm, _, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=16)
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="box" size=".03 .03 .03" pos=".03 .03 .02"/>
+          <flexcomp name="tet1" type="direct" dim="3" radius="0.01" mass="0.5"
+                    point="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1"
+                    element="0 1 2 3">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="tet2" type="direct" dim="3" radius="0.01" mass="0.5"
+                    point="0.02 0.02 0.03  0.12 0.02 0.03  0.02 0.12 0.03  0.02 0.02 -0.07"
+                    element="0 1 2 3">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=16,
+    )
     qpos = d.qpos.numpy() + np.random.default_rng(0).uniform(-0.01, 0.01, (nworld, mjm.nq)).astype(np.float32)
     out = []
     for thread_rows in (False, True):
@@ -5584,7 +5587,8 @@ class FlexContactParityTest(parameterized.TestCase):
     )
 
     ws = collision_flex._allocate_flex_workspace(m, d)
-    self.assertGreater(ws.epa_vert.shape[0], 1)  # (EPA scratch for the cylinder elements)
+    nrow = d.naccdmax if d.nacon.device.is_cpu else min(d.naccdmax, collision_flex._elem_detect_grid(m, d)[2])
+    self.assertEqual(ws.epa_vert.shape[0], nrow)  # (a row per element detection thread)
 
     qpos = d.qpos.numpy().copy()
     qvel = d.qvel.numpy().copy()

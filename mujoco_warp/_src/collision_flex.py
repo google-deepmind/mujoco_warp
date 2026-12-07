@@ -4445,9 +4445,7 @@ def flex_collision(m: Model, d: Data, ctx, enable_sat: bool | None = None):
   _flex_geom_collision(m, d, ws)
 
   # Refit the flex BVHs once for self and flex-flex collision
-  enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
-  has_non_ipc_flex = not enable_ipc or m.has_1d_flex or m.has_3d_flex
-  if m.nbvhdynamic == 0 or not (m.has_flex_selfcollide or m.nflex > 1) or not has_non_ipc_flex:
+  if m.nbvhdynamic == 0 or not _flex_flex_runs(m):
     return
   bvh_bounds = _flex_bvh_update(m, d)
 
