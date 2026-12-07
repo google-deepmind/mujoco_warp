@@ -4124,7 +4124,7 @@ def _detect_elem_geom_candidates(
     )
 
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
-  block_dim, max_blocks, nthread = _elem_detect_grid(m, d)
+  block_dim, max_blocks, nthread = _elem_detect_grid(m, d) if ws.epa_vert.shape[0] < d.naccdmax else (None, 0, 1)
   wp.launch(
     _flex_narrowphase_elem_detect(int(m.opt.warn_overflow), bool(m.has_cylinder_geom), bool(m.has_ellipsoid_geom), enable_ipc),
     dim=(d.nworld, m.nflexelem),
@@ -4255,7 +4255,8 @@ def _run_flex_narrowphase(
 ):
   """Executes narrowphase collision detection for element pairs."""
   epa_iterations = m.opt.ccd_iterations
-  block_dim, max_blocks, nthread = _narrowphase_grid(m, d)
+  # (a thread per index unless the EPA rows are per thread: the hardware balances uneven indices)
+  block_dim, max_blocks, nthread = _narrowphase_grid(m, d) if ws.epa_vert.shape[0] < d.naccdmax else (None, 0, d.naconmax)
   workspace_verts = wp.empty(nthread * 8, dtype=wp.vec3)
   wp.launch(
     _flex_narrowphase(int(m.opt.warn_overflow)),
