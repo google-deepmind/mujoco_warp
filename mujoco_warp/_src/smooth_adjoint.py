@@ -225,10 +225,13 @@ def _xfrc_kinematics_vjp(
     rot_bar += qfrc_bar * (torque + wp.cross(offset, force))
     lin_bar += qfrc_bar * force
     offset_bar = qfrc_bar * wp.cross(force, rotational_cdof)
-    wp.atomic_add(adj_xipos_out, worldid, bodyid, offset_bar)  # kernel_analyzer: ignore[atomic]
+    if not (offset_bar == wp.vec3()):
+      wp.atomic_add(adj_xipos_out, worldid, bodyid, offset_bar)  # kernel_analyzer: ignore[atomic]
     com_bar -= offset_bar
-  wp.atomic_add(adj_subtree_com_out, worldid, rootid, com_bar)  # kernel_analyzer: ignore[atomic]
-  adj_cdof_out[worldid, dofid] += wp.spatial_vector(rot_bar, lin_bar)
+  if not (com_bar == wp.vec3()):
+    wp.atomic_add(adj_subtree_com_out, worldid, rootid, com_bar)  # kernel_analyzer: ignore[atomic]
+  if not (rot_bar == wp.vec3() and lin_bar == wp.vec3()):
+    adj_cdof_out[worldid, dofid] += wp.spatial_vector(rot_bar, lin_bar)
 
 
 def xfrc_kinematics_backward(m: Model, d: Data, lam: wp.array2d, xfrc_applied: wp.array2d, bc: BackwardContext):

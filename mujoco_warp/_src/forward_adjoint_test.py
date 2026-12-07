@@ -35,7 +35,9 @@ class ForwardAdjointTest(parameterized.TestCase):
     self.addCleanup(diff.RULES.update, diff.RULES.copy())
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
-  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), forces=("zero", "sparse", "dense"))
+  @parameterized.product(
+    nworld=(1, 2), integrator=("Euler", "implicitfast"), forces=("zero", "sparse", "dense", "force", "torque")
+  )
   def test_applied_wrench_gradients(self, nworld, integrator, forces):
     """Wrench and pose VJPs include welded descendants and stay within each body tree."""
     mjm, _, m, d = test_data.fixture(
@@ -87,6 +89,10 @@ class ForwardAdjointTest(parameterized.TestCase):
     elif forces == "sparse":
       keep = [mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, name) for name in ("fixed", "free")]
       wrench[:, [body for body in range(m.nbody) if body not in keep]] = 0.0
+    elif forces == "force":
+      wrench[:, :, 3:] = 0.0
+    elif forces == "torque":
+      wrench[:, :, :3] = 0.0
     seed = rng.normal(size=(nworld, m.nv)).astype(np.float32)
     d.qpos.assign(qpos)
     d.qvel.assign(qvel)
