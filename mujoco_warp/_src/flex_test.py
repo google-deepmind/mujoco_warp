@@ -15,7 +15,6 @@
 
 """Tests for flex features."""
 
-import contextlib
 from unittest import mock
 
 import mujoco
@@ -4477,10 +4476,9 @@ class FlexContactParityTest(parameterized.TestCase):
     out = []
     for thread_rows in (False, True):
       d.qpos.assign(qpos)
-      with contextlib.ExitStack() as stack:
-        if thread_rows:  # (a block of 2 threads, a row each, striding over the flex pairs and elements)
-          for grid in ("_narrowphase_grid", "_elem_detect_grid"):
-            stack.enter_context(mock.patch.object(collision_flex, grid, lambda m, d: (2, 1, 2)))
+      with mock.patch.object(collision_flex, "_flex_threads", lambda d: 2 if thread_rows else d.naccdmax):
+        # (a block of 2 threads, a row each, striding over the flex pairs and elements)
+        if thread_rows:
           self.assertLess(collision_flex._allocate_flex_workspace(m, d).epa_vert.shape[0], d.naccdmax)
         mjw.kinematics(m, d)
         mjw.flex(m, d)
@@ -5587,8 +5585,7 @@ class FlexContactParityTest(parameterized.TestCase):
     )
 
     ws = collision_flex._allocate_flex_workspace(m, d)
-    nrow = d.naccdmax if d.nacon.device.is_cpu else min(d.naccdmax, collision_flex._elem_detect_grid(m, d)[2])
-    self.assertEqual(ws.epa_vert.shape[0], nrow)  # (a row per element detection thread)
+    self.assertEqual(ws.epa_vert.shape[0], min(d.naccdmax, collision_flex._flex_threads(d)))
 
     qpos = d.qpos.numpy().copy()
     qvel = d.qvel.numpy().copy()
