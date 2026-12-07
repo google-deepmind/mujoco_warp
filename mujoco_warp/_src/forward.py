@@ -4118,7 +4118,7 @@ def step(m: Model, d: Data, d_out: Optional[Data] = None, *, bc: Optional[Backwa
   (d_out.grad -> d.grad). Preserve input state and output intermediates until backward,
   or restore them before backward. Pass bc to reuse a preallocated backward workspace.
   """
-  inplace = d_out is None
+  inplace = d_out is None or d_out is d
   if inplace:
     d_out = d
 
