@@ -5974,7 +5974,7 @@ def _get_qfrc_smooth_eff(m: types.Model, d: types.Data, ctx: SolverContext | Inv
   return qfrc_smooth_eff
 
 
-def _prepare_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
+def prepare_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
   """Builds the Hessian using constraint forces and states in backward scratch."""
   ctx.done.zero_()
   _init_jaref(m, d, ctx)
@@ -5988,14 +5988,7 @@ def init_context(
   ctx: SolverContext | InverseContext,
   grad: bool = True,
   compact: bool = False,
-  *,
-  hessian: bool = False,
 ):
-  if grad and hessian:
-    raise ValueError("grad and hessian are mutually exclusive")
-  if hessian and m.opt.solver != types.SolverType.NEWTON:
-    raise ValueError("Hessian-only preparation requires the Newton solver")
-
   if m.opt.integrator == types.IntegratorType.DISCRETE:
     if isinstance(ctx, types.SolverContext):
       if passive.flex_passive_contact(m) and ctx.efm_con is None:
@@ -6006,7 +5999,7 @@ def init_context(
       d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx))
 
   # inverse trace of the active inertia matrix, of the full model in a compacted solve
-  if isinstance(ctx, SolverContext) and not hessian:
+  if isinstance(ctx, SolverContext):
     mf = m if ctx.compact_m_full is None else ctx.compact_m_full
     df = d if ctx.compact_d_full is None else ctx.compact_d_full
     launch_inertia_scale(mf, df.M, ctx.inertia_scale, df)
@@ -6020,11 +6013,6 @@ def init_context(
 
   # jaref = d.efc_J @ d.qacc - d.efc_aref
   _init_jaref(m, d, ctx)
-
-  if hessian:
-    _update_efc_force(m, d, ctx)
-    _update_hessian(m, d, ctx, compact=compact)
-    return
 
   # Ma = M @ qacc
   _mul_m_compact_aware(m, d, ctx, d.efc.Ma, d.qacc, ctx.done)

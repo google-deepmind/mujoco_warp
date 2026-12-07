@@ -306,7 +306,7 @@ def solve_backward(m: Model, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContex
         smooth.solve_m(m, d_bwd, solver_ctx.search, adj_qacc)
     return solver_ctx
   # Recompute constraint forces and states in private scratch, leaving the forward data intact.
-  solver._prepare_hessian(m, d_bwd, solver_ctx)
+  solver.prepare_hessian(m, d_bwd, solver_ctx)
   if m.nv <= H_ONE_TILE_MAX:
     wp.launch_tiled(
       _solve_adjoint_cholesky(m.nv_pad),
