@@ -4191,19 +4191,6 @@ def _jtdaj_dense_block_dim(m: types.Model) -> int:
 
 
 @wp.func
-def _jtdaj_upper_block(nv_pad: int, blockid: int):
-  """First row and column dof of a 4x2 block; the blocks of a block row start at its diagonal."""
-  ncol = nv_pad // 2
-  blockrow = int(0)
-  blockcol = blockid
-  while blockcol >= ncol:
-    blockcol -= ncol
-    ncol -= 2
-    blockrow += 1
-  return 4 * blockrow, 4 * blockrow + 2 * blockcol
-
-
-@wp.func
 def _jtdaj_upper_add(
   # Model:
   nv_pad: int,
@@ -4225,10 +4212,21 @@ def _jtdaj_upper_add(
   for it in range((nblock + lanes - 1) // lanes):
     blockid = it * lanes + rank
     active = blockid < nblock
-    dofi, dofj = _jtdaj_upper_block(nv_pad, wp.min(blockid, nblock - 1))
+    dofi = int(0)
+    dofj = int(0)
     sum0 = wp.vec4()
     sum1 = wp.vec4()
     if active:
+      # first row and column dof of a 4x2 block; blocks of a block row start at its diagonal
+      ncol = nv_pad // 2
+      blockrow = int(0)
+      blockcol = blockid
+      while blockcol >= ncol:
+        blockcol -= ncol
+        ncol -= 2
+        blockrow += 1
+      dofi = 4 * blockrow
+      dofj = dofi + 2 * blockcol
       for row in range(nrow):
         J_i = wp.vec4(
           wp.tile_extract(J, row, dofi),
