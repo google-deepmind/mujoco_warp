@@ -48,11 +48,10 @@ def mocap_quat_vjp(quat: wp.quat, torque: wp.vec3) -> wp.quat:
 @wp.kernel
 def kinematics_mocap_vjp(
   # Model:
-  nv: int,
-  ngeom: int,
-  body_rootid: wp.array[int],
-  dof_bodyid: wp.array[int],
-  geom_bodyid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  body_geomnum: wp.array[int],
+  body_geomadr: wp.array[int],
   body_subtreenum: wp.array[int],
   mocap_bodyid: wp.array[int],
   # Data in:
@@ -78,9 +77,10 @@ def kinematics_mocap_vjp(
 ):
   w, mocapid = wp.tid()
   root = mocap_bodyid[mocapid]
+  end = root + body_subtreenum[root]
   origin = mocap_pos_in[w, mocapid]
   force, torque = wp.vec3(), wp.vec3()
-  for body in range(root, root + body_subtreenum[root]):
+  for body in range(root, end):
     if adj_xipos:
       pos_bar = adj_xipos[w, body]
       force += pos_bar
@@ -91,15 +91,17 @@ def kinematics_mocap_vjp(
       force += pos_bar
       torque += wp.cross(subtree_com_in[w, body] - origin, pos_bar)
   if adj_geom_xpos:
-    for geom in range(ngeom):
-      if body_rootid[geom_bodyid[geom]] == root:
+    for body in range(root, end):
+      start = body_geomadr[body]
+      for geom in range(start, start + body_geomnum[body]):
         pos_bar = adj_geom_xpos[w, geom]
         force += pos_bar
         torque += wp.cross(geom_xpos_in[w, geom] - origin, pos_bar)
         torque += adjoint_util.adj_quat_rotation(geom_xquat_in[w, geom], adj_geom_xquat[w, geom])
   if adj_cdof:
-    for dof in range(nv):
-      if body_rootid[dof_bodyid[dof]] == root:
+    for body in range(root, end):
+      start = body_dofadr[body]
+      for dof in range(start, start + body_dofnum[body]):
         value, cdof_bar = cdof_in[w, dof], adj_cdof[w, dof]
         torque += wp.cross(wp.spatial_top(value), wp.spatial_top(cdof_bar))
         torque += wp.cross(wp.spatial_bottom(value), wp.spatial_bottom(cdof_bar))
@@ -113,11 +115,10 @@ def kinematics_mocap_backward(m: Model, d_bwd: Data, bc: BackwardContext, *, con
     kinematics_mocap_vjp,
     dim=(d_bwd.nworld, m.nmocap),
     inputs=[
-      m.nv,
-      m.ngeom,
-      m.body_rootid,
-      m.dof_bodyid,
-      m.geom_bodyid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.body_geomnum,
+      m.body_geomadr,
       m.body_subtreenum,
       m.mocap_bodyid,
       d_bwd.mocap_pos,
@@ -143,9 +144,10 @@ def kinematics_mocap_backward(m: Model, d_bwd: Data, bc: BackwardContext, *, con
 @wp.kernel
 def _build_ceff(
   # Model:
-  nv: int,
   body_rootid: wp.array[int],
-  dof_bodyid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  body_subtreenum: wp.array[int],
   # Data in:
   cdof_in: wp.array2d[wp.spatial_vector],
   # In:
@@ -157,9 +159,13 @@ def _build_ceff(
   w, b = wp.tid()
   origin = wp.vec3()
   if b > 0 and body_rootid[b] == b:
-    for index in range(nv):
-      i = nv - 1 - index
-      if body_rootid[dof_bodyid[i]] == b:
+    count = body_subtreenum[b]
+    # Preserve the reverse DOF accumulation order within this root's subtree.
+    for index in range(count):
+      body = b + count - 1 - index
+      start, num = body_dofadr[body], body_dofnum[body]
+      for offset in range(num):
+        i = start + num - 1 - offset
         cdof_bar = adj_cdof[w, i]
         origin += wp.cross(wp.spatial_top(cdof_in[w, i]), wp.spatial_bottom(cdof_bar))
   ceff_out[w, b] = adj_subtree_com[w, b] - origin
@@ -445,7 +451,7 @@ def kinematics_qpos_vjp(
   wp.launch(
     _build_ceff,
     dim=(d.nworld, m.nbody),
-    inputs=[m.nv, m.body_rootid, m.dof_bodyid, d.cdof, adj_cdof, adj_com],
+    inputs=[m.body_rootid, m.body_dofnum, m.body_dofadr, m.body_subtreenum, d.cdof, adj_cdof, adj_com],
     outputs=[ceff],
   )
   wp.launch_tiled(
