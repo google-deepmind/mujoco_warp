@@ -2414,7 +2414,8 @@ def _kinematics_lanes(mjm: mujoco.MjModel) -> tuple[types.LaneSet, ...]:
       for i in np.nonzero(np.isin(chunkid, chunks))[0]:
         for j in range(nlane[i]):
           jntid = mjm.body_jntadr[i] + j if j < mjm.body_jntnum[i] else -1
-          lane[adr] = (i, jntid, (j == 0) + 2 * (j == nlane[i] - 1), -1)
+          free = jntid >= 0 and mjm.jnt_type[jntid] == mujoco.mjtJoint.mjJNT_FREE
+          lane[adr] = (i, jntid, (j == 0) + 2 * (j == nlane[i] - 1) + 4 * free, -1)
           if j:
             lane_parentid[adr] = adr - g * group - 1
           elif not ischunk[i]:

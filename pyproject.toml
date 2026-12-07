@@ -30,7 +30,7 @@ dependencies = [
     "etils[epath]",
     "mujoco-core>=4.0.0",
     "numpy",
-    "warp-lang>=1.16",
+    "warp-lang>=1.15",
 ]
 
 [[tool.uv.index]]
@@ -69,7 +69,7 @@ dev = [
     "pygls>=1.0.0,<2.0.0",
     "lsprotocol>=2023.0.1,<2024.0.0",
     "mujoco-warp[viewer]",
-    "warp-lang>=1.16",
+    "warp-lang>=1.15",
 ]
 # TODO(team): cpu and cuda JAX optional dependencies are temporary, remove after we land MJX:Warp
 cpu = [

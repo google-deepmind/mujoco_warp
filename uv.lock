@@ -475,8 +475,8 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest-xdist", marker = "extra == 'dev'" },
     { name = "ruff", marker = "extra == 'dev'" },
-    { name = "warp-lang", specifier = ">=1.16", index = "https://pypi.nvidia.com/" },
-    { name = "warp-lang", marker = "extra == 'dev'", specifier = ">=1.16", index = "https://pypi.nvidia.com/" },
+    { name = "warp-lang", specifier = ">=1.15", index = "https://pypi.nvidia.com/" },
+    { name = "warp-lang", marker = "extra == 'dev'", specifier = ">=1.15", index = "https://pypi.nvidia.com/" },
     { name = "warp-optix", marker = "python_full_version == '3.12.*' and extra == 'optix'", specifier = ">=0.3.0" },
 ]
 provides-extras = ["viewer", "dev", "cpu", "cuda", "optix"]

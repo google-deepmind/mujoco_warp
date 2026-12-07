@@ -1221,8 +1221,9 @@ class LaneSet:
   poses of its ancestors from the other lanes of its group.
 
   Attributes:
-    lane: (body id, joint id or -1, 1 if the lane starts its body | 2 if it ends it,
-      id of a parent body whose pose an earlier launch stored or -1); body id -1 pads a group
+    lane: (body id, joint id or -1, 1 if the lane starts its body | 2 if it ends it | 4 if its
+      joint is free, id of a parent body whose pose an earlier launch stored or -1); body id -1
+      pads a group
     ancestorid: lane of the ancestor 2**i lanes up within the group, -1 if none (nround, nlane)
     group: number of lanes per group
   """
