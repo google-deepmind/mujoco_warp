@@ -23,6 +23,7 @@ and convergence test, as MuJoCo's island solver does. Kernels run over the work 
 DOFs, islands and the tile pairs of each island's Hessian.
 """
 
+import functools
 from typing import Any
 
 import warp as wp
@@ -326,15 +327,55 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
   return kernel
 
 
+@functools.lru_cache(maxsize=None)
+def _row_dot(width: int):
+  """J of a row times a vector over its group's DOF rows.
+
+  width: of the dense rows, whose loop unrolls (past max_unroll) so its loads overlap.
+  """
+
+  @wp.func
+  def row_dot(
+    # Data in:
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    # In:
+    dof2row_in: wp.array2d[int],
+    vec_in: wp.array2d[float],
+    worldid: int,
+    row: int,
+    block: wp.vec4i,
+    vbase: int,
+  ) -> float:
+    res = float(0.0)
+    if block[0] > 0:
+      # the row in its group's block of efc.J (see island._island_world)
+      adr = block[1] + (row - block[3]) * island.dense_stride(block[0])
+      for c in range(wp.static(width)):
+        if c < block[0]:
+          res += efc_J_in[worldid, 0, adr + c] * vec_in[worldid, vbase + c]
+    else:
+      rowadr = efc_J_rowadr_in[worldid, row]
+      for k in range(efc_J_rownnz_in[worldid, row]):
+        adr = rowadr + k
+        res += efc_J_in[worldid, 0, adr] * vec_in[worldid, dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]]]
+    return res
+
+  return row_dot
+
+
 @cache_kernel
 def _init_rows(width: int, evaluate: bool):
-  """width: of the dense rows; the row loop unrolls (past max_unroll) so its loads overlap.
+  """width: of the dense rows.
 
   evaluate: also the force and state of the row (pyramidal cones, whose rows are independent;
   _rows evaluates those of elliptic cones).
   """
   EVALUATE = evaluate
   ROW = constraint_row(False)
+  row_dot = _row_dot(width)
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"max_unroll": width})
   def kernel(
@@ -359,7 +400,6 @@ def _init_rows(width: int, evaluate: bool):
     island_dense_in: wp.array2d[wp.vec4i],
     vbase_in: wp.array2d[int],
     dof2row_in: wp.array2d[int],
-    iJ_in: wp.array3d[float],
     iqacc_in: wp.array2d[float],
     done_in: wp.array2d[bool],
     lanes: int,
@@ -380,21 +420,19 @@ def _init_rows(width: int, evaluate: bool):
       # sleeping groups have no rows in the pool
       if done_in[worldid, islandid]:
         continue
-      block = island_dense_in[worldid, islandid]
-      jaref = -efc_aref_in[worldid, row]
-      if block[0] > 0:
-        vbase = vbase_in[worldid, islandid]
-        # the row in its group's block of efc.J (see island._island_world)
-        adr = block[1] + (row - block[3]) * island.dense_stride(block[0])
-        for c in range(wp.static(width)):
-          if c < block[0]:
-            jaref += iJ_in[worldid, 0, adr + c] * iqacc_in[worldid, vbase + c]
-      else:
-        rowadr = efc_J_rowadr_in[worldid, row]
-        for k in range(efc_J_rownnz_in[worldid, row]):
-          adr = rowadr + k
-          jaref += efc_J_in[worldid, 0, adr] * iqacc_in[worldid, dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]]]
-      row_jaref_out[worldid, row] = jaref
+      jv = wp.static(row_dot)(
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        dof2row_in,
+        iqacc_in,
+        worldid,
+        row,
+        island_dense_in[worldid, islandid],
+        vbase_in[worldid, islandid],
+      )
+      row_jaref_out[worldid, row] = jv - efc_aref_in[worldid, row]
       if wp.static(EVALUATE):
         # as _rows at the start point
         constraint_type = efc_type_in[worldid, row]
@@ -426,6 +464,7 @@ def _init_rows(width: int, evaluate: bool):
 @cache_kernel
 def _jv(width: int):
   """J search per row, as _linesearch_jv_fused_kernel; groups with an unchanged search keep it."""
+  row_dot = _row_dot(width)
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"max_unroll": width})
   def kernel(
@@ -440,7 +479,6 @@ def _jv(width: int):
     island_dense_in: wp.array2d[wp.vec4i],
     vbase_in: wp.array2d[int],
     dof2row_in: wp.array2d[int],
-    iJ_in: wp.array3d[float],
     search_in: wp.array2d[float],
     search_unchanged_in: wp.array2d[bool],
     # Out:
@@ -454,20 +492,18 @@ def _jv(width: int):
       return
     if search_unchanged_in[worldid, g]:
       return
-    jv = float(0.0)
-    if island_dense_in[worldid, g][0] > 0:
-      vbase = vbase_in[worldid, g]
-      block = island_dense_in[worldid, g]
-      adr = block[1] + (row - block[3]) * island.dense_stride(block[0])
-      for c in range(wp.static(width)):
-        if c < block[0]:
-          jv += iJ_in[worldid, 0, adr + c] * search_in[worldid, vbase + c]
-    else:
-      rowadr = efc_J_rowadr_in[worldid, row]
-      for k in range(efc_J_rownnz_in[worldid, row]):
-        adr = rowadr + k
-        jv += efc_J_in[worldid, 0, adr] * search_in[worldid, dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]]]
-    row_jv_out[worldid, row] = jv
+    row_jv_out[worldid, row] = wp.static(row_dot)(
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      dof2row_in,
+      search_in,
+      worldid,
+      row,
+      island_dense_in[worldid, g],
+      vbase_in[worldid, g],
+    )
 
   return kernel
 
@@ -565,6 +601,36 @@ def _pool_seed(
     _sync()
 
 
+@wp.func
+def _mul_m_rows(
+  # Model:
+  M_mulm_rowadr: wp.array[int],
+  M_mulm_entry: wp.array[wp.uint64],
+  # Data in:
+  M_in: wp.array2d[float],
+  # In:
+  row2dof_in: wp.array2d[int],
+  search_in: wp.array2d[float],
+  worldid: int,
+  vbase: int,
+  n: int,
+  lane: int,
+  lanes: int,
+  # Out:
+  mv_out: wp.array2d[float],
+):
+  """M search of a group's DOFs; every lane of the group calls it."""
+  for la in range(lane, n, lanes):
+    # sparse M: a group's DOFs are whole trees in order (column col of DOF dof: row + col - dof)
+    row = vbase + la
+    dof = row2dof_in[worldid, row]
+    mv = float(0.0)
+    for k in range(M_mulm_rowadr[dof], M_mulm_rowadr[dof + 1]):
+      col, madr = mul_m_indices(M_mulm_entry[k])
+      mv += M_in[worldid, madr] * search_in[worldid, row + col - dof]
+    mv_out[worldid, row] = mv
+
+
 @wp.kernel
 def _mul_m_search(
   # Model:
@@ -595,16 +661,19 @@ def _mul_m_search(
     g = group_list_in[0, e] % ntree
     if search_unchanged_in[worldid, g]:
       continue
-    vbase = vbase_in[worldid, g]
-    for la in range(lane, island_nv_in[worldid, g], _TILE):
-      # sparse M: a group's DOFs are whole trees in order (column col of DOF dof: row + col - dof)
-      row = vbase + la
-      dof = row2dof_in[worldid, row]
-      mv = float(0.0)
-      for k in range(M_mulm_rowadr[dof], M_mulm_rowadr[dof + 1]):
-        col, madr = mul_m_indices(M_mulm_entry[k])
-        mv += M_in[worldid, madr] * search_in[worldid, row + col - dof]
-      mv_out[worldid, row] = mv
+    _mul_m_rows(
+      M_mulm_rowadr,
+      M_mulm_entry,
+      M_in,
+      row2dof_in,
+      search_in,
+      worldid,
+      vbase_in[worldid, g],
+      island_nv_in[worldid, g],
+      lane,
+      _TILE,
+      mv_out,
+    )
 
 
 @cache_kernel
@@ -954,8 +1023,38 @@ def _dense_rows_h(width: int, elliptic: bool):
   return kernel
 
 
+@functools.lru_cache(maxsize=None)
+def _record_done(warn_overflow: int):
+  @wp.func
+  def record_done(
+    # Model:
+    opt_iterations: int,
+    # In:
+    worldid: int,
+    niter: int,
+    converged: bool,
+    # Data out:
+    solver_niter_out: wp.array[int],
+    overflow_out: wp.array[int],
+  ):
+    """A finished group's iterations in its world's count, with the warning if it ran out."""
+    if not converged and opt_iterations > 0:
+      if wp.static(bool(warn_overflow & OverflowType.ITERATIONS)):
+        wp.printf(
+          "solver iterations limit reached - please increase iterations beyond %u\n"
+          "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS (or = 0 for all)\n",
+          opt_iterations,
+        )
+      wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.ITERATIONS))
+    wp.atomic_max(solver_niter_out, worldid, niter)  # kernel_analyzer: ignore[atomic]
+
+  return record_done
+
+
 @cache_kernel
 def _done(warn_overflow: int):
+  record_done = _record_done(warn_overflow)
+
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -1012,20 +1111,45 @@ def _done(warn_overflow: int):
     search_unchanged_out[worldid, g] = True
     if converged or niter >= opt_iterations:
       done_out[worldid, g] = True
-      if not converged and opt_iterations > 0:
-        if wp.static(bool(warn_overflow & OverflowType.ITERATIONS)):
-          wp.printf(
-            "solver iterations limit reached - please increase iterations beyond %u\n"
-            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS (or = 0 for all)\n",
-            opt_iterations,
-          )
-        wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.ITERATIONS))
-      wp.atomic_max(solver_niter_out, worldid, niter)  # kernel_analyzer: ignore[atomic]
+      wp.static(record_done)(opt_iterations, worldid, niter, converged, solver_niter_out, overflow_out)
     else:
       wp.atomic_add(nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
       search_unchanged_out[worldid, g] = _stable(niter, state_changed_in[worldid, g])
 
   return kernel
+
+
+@wp.func
+def _group_gradient(
+  # Data in:
+  efc_J_in: wp.array3d[float],
+  efc_force_in: wp.array2d[float],
+  # In:
+  Ma_in: wp.array2d[float],
+  iqfrc_smooth_in: wp.array2d[float],
+  worldid: int,
+  block: wp.vec4i,
+  vbase: int,
+  ncol: int,
+  lane: int,
+  lanes: int,
+  # Out:
+  frc_out: wp.array2d[float],
+  grad_out: wp.array2d[float],
+):
+  """J'force of a group's dense rows (sparse rows' is in frc) and its gradient; for every lane."""
+  for col in range(lane, ncol, lanes):
+    row = vbase + col
+    frc = float(0.0)
+    if block[0] > 0:
+      if col < block[0]:
+        # independent loads (no test of the force first): the row loop is latency bound
+        for r in range(block[2]):
+          frc += efc_J_in[worldid, 0, block[1] + r * island.dense_stride(block[0]) + col] * efc_force_in[worldid, block[3] + r]
+      frc_out[worldid, row] = frc
+    else:
+      frc = frc_out[worldid, row]
+    grad_out[worldid, row] = Ma_in[worldid, row] - iqfrc_smooth_in[worldid, row] - frc
 
 
 @cache_kernel
@@ -1079,7 +1203,6 @@ def _grad(final: bool):
       if wp.static(not FINAL):
         if done_in[worldid, g] or _stable(niter_in[worldid, g], state_changed_in[worldid, g]):
           continue
-      block = group_dense_in[worldid, g]
       vbase = vbase_in[worldid, g]
       if wp.static(FINAL):
         # J'force is at the solution unless the last iteration was stable (it skips J'force)
@@ -1099,21 +1222,20 @@ def _grad(final: bool):
             qfrc_constraint_out[worldid, dofid] = frc
             efc_Ma_out[worldid, dofid] = ma
         continue
-      for col in range(lane, ntile_in[worldid, g] * _TILE, _TILE):
-        row = vbase + col
-        frc = float(0.0)
-        if block[0] > 0:
-          if col < block[0]:
-            # independent loads (no test of the force first): the row loop is latency bound
-            for r in range(block[3], block[3] + block[2]):
-              frc += (
-                iJ_in[worldid, 0, block[1] + (r - block[3]) * island.dense_stride(block[0]) + col] * efc_force_in[worldid, r]
-              )
-          frc_out[worldid, row] = frc
-        else:
-          frc = frc_out[worldid, row]
-        if wp.static(not FINAL):
-          grad_out[worldid, row] = Ma_in[worldid, row] - iqfrc_smooth_in[worldid, row] - frc
+      _group_gradient(
+        iJ_in,
+        efc_force_in,
+        Ma_in,
+        iqfrc_smooth_in,
+        worldid,
+        group_dense_in[worldid, g],
+        vbase,
+        ntile_in[worldid, g] * _TILE,
+        lane,
+        _TILE,
+        frc_out,
+        grad_out,
+      )
 
   return kernel
 
@@ -1828,6 +1950,8 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
     ls_iterations, types.ConeType.PYRAMIDAL, False, True, True, warn_overflow, False, False, True, True
   )
   ROW = constraint_row(False)
+  row_dot = _row_dot(width)
+  record_done = _record_done(warn_overflow)
   if wide:
     newton48 = _tile_newton(_ONE_TILE_NV, 2)
     factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(BS, blocked_rows, blocked_rows, _TILE)
@@ -1952,27 +2076,20 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
         if not first:
           # M search and J search, unless the search direction is kept
           if not search_unchanged_out[u]:
-            for la in range(lane, n, lanes):
-              row = vbase + la
-              dof = row2dof_in[worldid, row]
-              mv = float(0.0)
-              for k in range(M_mulm_rowadr[dof], M_mulm_rowadr[dof + 1]):
-                col, madr = mul_m_indices(M_mulm_entry[k])
-                mv += M_in[worldid, madr] * search_out[worldid, row + col - dof]
-              mv_out[worldid, row] = mv
+            _mul_m_rows(M_mulm_rowadr, M_mulm_entry, M_in, row2dof_in, search_out, worldid, vbase, n, lane, lanes, mv_out)
             for r in range(lane, nrow, lanes):
-              jv = float(0.0)
-              if dense:
-                adr = block[1] + r * stride
-                for c in range(wp.static(W)):
-                  if c < n:
-                    jv += efc_J_in[worldid, 0, adr + c] * search_out[worldid, vbase + c]
-              else:
-                rowadr = efc_J_rowadr_in[worldid, row0 + r]
-                for k in range(efc_J_rownnz_in[worldid, row0 + r]):
-                  adr = rowadr + k
-                  jv += efc_J_in[worldid, 0, adr] * search_out[worldid, dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]]]
-              row_jv_out[worldid, row0 + r] = jv
+              row_jv_out[worldid, row0 + r] = wp.static(row_dot)(
+                efc_J_rownnz_in,
+                efc_J_rowadr_in,
+                efc_J_colind_in,
+                efc_J_in,
+                dof2row_in,
+                search_out,
+                worldid,
+                row0 + r,
+                block,
+                vbase,
+              )
           _sync()
 
           linesearch(
@@ -2121,8 +2238,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
         niter = problems.niter[u]
         stable = _stable(niter, state_changed)
         if not stable:
-          # J'force (zeroed by _group_layout and the linesearch) and the gradient (as _frc_blocks
-          # and _grad)
+          # J'force of sparse rows (zeroed by _group_layout and the linesearch; as _frc_blocks)
           if not dense:
             for r in range(lane, nrow, lanes):
               force = efc_force_out[worldid, row0 + r]
@@ -2136,19 +2252,22 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                     efc_J_in[worldid, 0, adr] * force,
                   )  # kernel_analyzer: ignore[atomic]
             _sync()
-          for col in range(lane, ntile * _TILE, lanes):
-            row = vbase + col
-            frc = float(0.0)
-            if dense:
-              if col < n:
-                for r in range(nrow):
-                  frc += efc_J_in[worldid, 0, block[1] + r * stride + col] * efc_force_out[worldid, row0 + r]
-              problems.frc[worldid, row] = frc
-            else:
-              frc = problems.frc[worldid, row]
-            grad_out[worldid, row] = iMa_out[worldid, row] - iqfrc_smooth_in[worldid, row] - frc
+          _group_gradient(
+            efc_J_in,
+            efc_force_out,
+            iMa_out,
+            iqfrc_smooth_in,
+            worldid,
+            block,
+            vbase,
+            ntile * _TILE,
+            lane,
+            lanes,
+            problems.frc,
+            grad_out,
+          )
           _sync()
-          # the Newton direction (as _dense_factor and _factor)
+          # the Newton direction, as _dense_factor and _factor (slower in a function of its own)
           sums = wp.vec2(0.0)
           hrow0 = _TILE * tilebase
           if wp.static(not WIDE):
@@ -2208,15 +2327,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
         if lane == 0:
           search_unchanged_out[u] = finished or stable
           if finished:
-            if not converged:
-              if wp.static(bool(warn_overflow & OverflowType.ITERATIONS)):
-                wp.printf(
-                  "solver iterations limit reached - please increase iterations beyond %u\n"
-                  "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS (or = 0 for all)\n",
-                  opt_iterations,
-                )
-              wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.ITERATIONS))
-            wp.atomic_max(solver_niter_out, worldid, niter)  # kernel_analyzer: ignore[atomic]
+            wp.static(record_done)(opt_iterations, worldid, niter, converged, solver_niter_out, overflow_out)
             done_out[u] = True
         _sync()
 
@@ -2331,7 +2442,6 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
         g.group_dense,
         ctx.vbase,
         ctx.dof2row,
-        d.efc.J,
         ctx.search.reshape((d.nworld, nrow)),
         ctx.search_unchanged,
       ],
@@ -2449,7 +2559,6 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
       g.group_dense,
       ctx.vbase,
       ctx.dof2row,
-      d.efc.J,
       ctx.qacc,
       ctx.done,
       init_lanes,
