@@ -353,6 +353,23 @@ _FLEX_PASSIVE_CASES = (
   dict(testcase_name="newton", overrides={}, covers=("solver._add_flexcon_metric_dense",)),
 )
 
+_FLEX_IPC_CASES = (
+  dict(
+    testcase_name="cg",
+    overrides={"opt.solver": "CG"},
+    covers=(
+      "ipc._ipc_add_friction_force_kernel",
+      "ipc._ipc_eval_row_force_sparse_kernel",
+      "ipc._ipc_merge_claimed_kernel",
+      "ipc._ipc_seed_lambda_engage_kernel",
+      "ipc._ipc_seed_lambda_one_sided_wsum_kernel",
+      "ipc._ipc_seed_lambda_two_sided_kernel",
+      "ipc._ipc_update_lambda_kernel",
+    ),
+  ),
+  dict(testcase_name="newton", overrides={"opt.solver": "NEWTON"}, covers=()),
+)
+
 _CONTACT_CASES = (
   dict(
     testcase_name="sparse",
@@ -630,12 +647,16 @@ class DeterminismTest(parameterized.TestCase):
     )
     self._check_scene(mjm, m, d, covers)
 
-  def test_flex_attached(self):
-    """Interpolated flex attached to a hinged body with the discrete CG solver."""
+  @parameterized.parameters(
+    ("CG", ("derivative._eff_flex_interp_mul",)),
+    ("Newton", ("derivative._eff_flex_interp_stiff",)),
+  )
+  def test_flex_attached(self, solver, covers):
+    """Interpolated flex attached to a hinged body with the discrete solver."""
     mjm, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <option integrator="discrete" solver="CG">
+        <option integrator="discrete" solver="{solver}">
           <flag contact="disable"/>
         </option>
         <worldbody>
@@ -654,7 +675,7 @@ class DeterminismTest(parameterized.TestCase):
       nworld=2,
       qvel_noise=0.1,
     )
-    self._check_scene(mjm, m, d, ("derivative._eff_flex_interp_mul",))
+    self._check_scene(mjm, m, d, covers)
 
   @parameterized.named_parameters(*_FLEX_CONTACT_CASES)
   def test_flex_contact(self, overrides, covers):
@@ -727,8 +748,56 @@ class DeterminismTest(parameterized.TestCase):
       qvel_noise=0.1,
       ctrl_noise=0.5,
     )
-    # stiff passive contacts amplify differences in summation order
-    self._check_scene(mjm, m, d, covers, replay=True, tol=1e-2)
+    # stiff passive contacts (normal + friction) amplify float32 summation-order differences over
+    # 3 steps, especially through eff_solve PCG under CG
+    self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
+
+  @parameterized.named_parameters(*_FLEX_IPC_CASES)
+  def test_flex_ipc(self, overrides, covers):
+    """IPC 2D flex contacts with friction, self/flex-flex contact, limit, tendon, and actuators."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" jacobian="sparse">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom size=".2" friction=".8 .005 .0001"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09" radius=".005">
+            <contact condim="3" friction=".8 .005 .0001"/>
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+          <flexcomp name="cloth2" type="grid" count="2 2 1" spacing=".1 .1 .1" pos="0 0 .201" mass=".04" radius=".005">
+            <contact condim="3" friction=".8 .005 .0001"/>
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+          <body pos="1 0 1">
+            <joint name="hinge0" axis="0 1 0" damping=".1"/>
+            <geom type="capsule" size=".02" fromto="0 0 0 .2 0 0"/>
+            <body pos=".2 0 0">
+              <joint name="hinge1" axis="0 1 0" damping=".1" range=".1 1"/>
+              <geom type="capsule" size=".02" fromto="0 0 0 .2 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="fixed" stiffness="1" damping=".1">
+            <joint joint="hinge0" coef="1"/>
+            <joint joint="hinge1" coef="-1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position joint="hinge0" kp="10" kv="1"/>
+          <velocity tendon="fixed" kv="1"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides=overrides,
+      nworld=2,
+      qvel_noise=0.1,
+      ctrl_noise=0.5,
+    )
+    self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
   @parameterized.named_parameters(*_CONTACT_CASES)
   def test_contact(self, overrides, covers):
@@ -1198,6 +1267,7 @@ class DeterminismTest(parameterized.TestCase):
       *_FLEX_SHELL_CASES,
       *_FLEX_CONTACT_CASES,
       *_FLEX_PASSIVE_CASES,
+      *_FLEX_IPC_CASES,
       *_CONTACT_CASES,
       *_SLEEP_CASES,
     ):
