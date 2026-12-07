@@ -4074,8 +4074,8 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
   @parameterized.parameters(1, 2)
-  def test_discrete_flex_bend_only_efm0_and_rotated(self, nworld):
-    """Tests 2D bending-only flex with efm0_L sparse Cholesky preconditioner and rotated bodies."""
+  def test_discrete_flex_bend_only_and_rotated(self, nworld):
+    """Tests 2D bending-only flex with assembled efm_K and rotated bodies."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -4102,8 +4102,8 @@ class DerivativeTest(parameterized.TestCase):
       qvel_np[1] = qvel_np[0] * 1.5 + 0.05
       d.qvel = wp.array(qvel_np, dtype=float)
 
-    self.assertTrue(m.efm0_active)
-    self.assertGreater(m.nefm0dof, 0)
+    self.assertGreater(m.nefmK, 0)
+    self.assertGreater(m.nefmdof, 0)
 
     d.efm_c.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
@@ -4117,44 +4117,6 @@ class DerivativeTest(parameterized.TestCase):
     _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
     if nworld == 2:
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
-
-    # Verify _eff_prec_efm0_solve with cross-coordinate (off-axis) couplings in efm0_L.
-    n0 = m.nefm0dof
-    efm0_dofid = m.efm0_dofid.numpy()
-    L_dense = np.eye(n0, dtype=np.float64) * 2.5
-    rownnz = []
-    rowadr = []
-    colind = []
-    vals = []
-    for i in range(n0):
-      rowadr.append(len(colind))
-      for c in range(max(0, i - 5), i):
-        # Include cross-coordinate couplings where (i - c) % 3 != 0
-        val = 0.15 * ((i + 1) / (n0 + 1)) * (-1.0 if (i + c) % 2 else 1.0)
-        L_dense[i, c] = val
-        colind.append(c)
-        vals.append(val)
-      colind.append(i)
-      vals.append(L_dense[i, i])
-      rownnz.append(len(colind) - rowadr[-1])
-
-    m.efm0_L_rownnz = wp.array(rownnz, dtype=int)
-    m.efm0_L_rowadr = wp.array(rowadr, dtype=int)
-    m.efm0_L_colind = wp.array(colind, dtype=int)
-    m.efm0_L = wp.array(vals, dtype=float)
-
-    rng = np.random.default_rng(123)
-    vec_np = rng.uniform(-1.0, 1.0, size=(nworld, mjm.nv)).astype(np.float32)
-    vec_wp = wp.array(vec_np, dtype=float)
-    res_wp = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
-
-    derivative.eff_prec(m, d, res_wp, vec_wp)
-    res_np = res_wp.numpy()
-
-    A_efm0 = L_dense.T @ L_dense
-    for w in range(nworld):
-      expected_efm0 = np.linalg.solve(A_efm0, vec_np[w, efm0_dofid])
-      _assert_eq(res_np[w, efm0_dofid], expected_efm0, f"efm0_cross_coord_world_{w}")
 
   @parameterized.parameters(1, 2)
   def test_discrete_flex_nonconvex_bend_stencil(self, nworld):
