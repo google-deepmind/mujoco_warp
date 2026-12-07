@@ -330,7 +330,8 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
 def _init_rows(width: int, evaluate: bool):
   """width: of the dense rows; the row loop unrolls (past max_unroll) so its loads overlap.
 
-  evaluate: also the force and state of the row (pyramidal cones, whose rows are independent).
+  evaluate: also the force and state of the row (pyramidal cones, whose rows are independent;
+  _rows evaluates those of elliptic cones).
   """
   EVALUATE = evaluate
   ROW = constraint_row(False)
@@ -368,7 +369,6 @@ def _init_rows(width: int, evaluate: bool):
     # Out:
     row_jaref_out: wp.array2d[float],
     row_quad_out: wp.array2d[bool],
-    row_w_out: wp.array2d[float],
     cone_coef_out: wp.array2d[types.vec6],
     cone_weight_out: wp.array2d[float],
     cone_base_out: wp.array2d[int],
@@ -418,9 +418,7 @@ def _init_rows(width: int, evaluate: bool):
           cone_weight_out,
           cone_base_out,
         )
-        quad = state == types.ConstraintState.QUADRATIC.value
-        row_quad_out[worldid, row] = quad
-        row_w_out[worldid, row] = wp.where(quad, efc_D_in[worldid, row], 0.0)
+        row_quad_out[worldid, row] = state == types.ConstraintState.QUADRATIC.value
 
   return kernel
 
@@ -610,13 +608,10 @@ def _mul_m_search(
 
 
 @cache_kernel
-def _rows(initial: bool, elliptic: bool):
-  # pyramidal models that iterate evaluate their rows in _init_rows and the megakernel
-  assert initial or elliptic
+def _rows(initial: bool):
   INITIAL = initial
-  ELLIPTIC = elliptic
-  # the world solver's row evaluation; elliptic: the virtual rows of the dense groups' H
-  ROW = constraint_row(elliptic)
+  # the world solver's row evaluation, with the virtual rows of the dense groups' H
+  ROW = constraint_row(True)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -640,19 +635,15 @@ def _rows(initial: bool, elliptic: bool):
     efc_force_out: wp.array2d[float],
     efc_state_out: wp.array2d[int],
     # Out:
-    row_quad_out: wp.array2d[bool],
-    row_w_out: wp.array2d[float],
     changed_out: wp.array2d[bool],
     state_changed_out: wp.array2d[bool],
     cone_coef_out: wp.array2d[types.vec6],
     cone_weight_out: wp.array2d[float],
     cone_base_out: wp.array2d[int],
   ):
-    """Force and state of a row, initially or at an elliptic model's next point.
+    """Force and state of a row of an elliptic model, initially or at its next point.
 
-    Pyramidal models that iterate evaluate their rows in _init_rows and the megakernel.
-
-    Elliptic: a cone-state row's curvature is a weighted virtual row over its contact's rows
+    A cone-state row's curvature is a weighted virtual row over its contact's rows
     (_cone_virtual_row), which _dense_rows_h folds into the dense groups' H.
     """
     worldid, lane = wp.tid()
@@ -661,8 +652,7 @@ def _rows(initial: bool, elliptic: bool):
       if done_in[worldid, islandid]:
         continue
       constraint_type = efc_type_in[worldid, row]
-      old_state = efc_state_out[worldid, row]
-      state = wp.static(ROW)(
+      wp.static(ROW)(
         opt_impratio_invsqrt,
         contact_friction_in,
         contact_dim_in,
@@ -683,21 +673,10 @@ def _rows(initial: bool, elliptic: bool):
         cone_base_out,
       )
       if wp.static(not INITIAL):
-        if old_state != state:
-          state_changed_out[worldid, islandid] = True
-      D = efc_D_in[worldid, row]
-      quad = state == types.ConstraintState.QUADRATIC.value
-      w = float(0.0)
-      if wp.static(ELLIPTIC):
         # H is assembled again at every point (JTDACJ_sparse): no incremental update and no
         # stable-state shortcut
-        if wp.static(not INITIAL):
-          changed_out[worldid, islandid] = True
-          state_changed_out[worldid, islandid] = True
-      elif wp.static(INITIAL):
-        row_quad_out[worldid, row] = quad
-        w = wp.where(quad, D, 0.0)
-      row_w_out[worldid, row] = w
+        changed_out[worldid, islandid] = True
+        state_changed_out[worldid, islandid] = True
 
   return kernel
 
@@ -1588,8 +1567,8 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Gro
 
 
 def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers, initial: bool) -> wp.Stream | None:
-  """Constraint state at the current point, J'force of sparse islands and the H updates."""
-  rows_kernel = _rows(initial, m.opt.cone == types.ConeType.ELLIPTIC)
+  """An elliptic model's constraint state at the current point, J'force of sparse islands and H."""
+  rows_kernel = _rows(initial)
   rows_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, rows_kernel)
   wp.launch(
     rows_kernel,
@@ -1612,8 +1591,6 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
     outputs=[
       d.efc.force,
       d.efc.state,
-      ctx.row_quad,
-      ctx.row_w,
       ctx.changed,
       ctx.state_changed,
       ctx.cone_coef,
@@ -1807,7 +1784,7 @@ def _linesearch(m: types.Model) -> wp.Kernel:
 def _iteration_kernels(m: types.Model):
   """The kernels only the iterations launch: a step may run none, a later one not compile them."""
   _jv(island.dense_width(m))
-  _rows(False, True)
+  _rows(False)
   _linesearch(m)
 
 
@@ -2445,8 +2422,9 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
 
 def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers):
   """Solve the awake groups: one-tile groups whole, wider ones on the block path."""
-  # pyramidal cones: a block per group from the direction at the start point on
-  megakernel = m.opt.iterations > 0 and m.opt.cone == types.ConeType.PYRAMIDAL
+  # pyramidal cones: a block per group from the direction at the start point on; elliptic cones:
+  # each phase a launch
+  megakernel = m.opt.cone == types.ConeType.PYRAMIDAL
   init_kernel = _init_rows(island.dense_width(m), megakernel)
   init_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, init_kernel)
   wp.launch(
@@ -2481,7 +2459,6 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
       d.efc.state,
       ctx.row_jaref,
       ctx.row_quad,
-      ctx.row_w,
       ctx.cone_coef,
       ctx.cone_weight,
       ctx.cone_base,
@@ -2496,8 +2473,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
     h_stream = _evaluate(m, d, ctx, g, initial=True)
     _direction(m, d, ctx, g, h_stream)
     _launch_done(m, d, ctx, g)
-    # the Newton iterations of elliptic cones, which rebuild H at every point (_seed_pool,
-    # _dense_rows_h): each iteration's phases as launches
+    # the Newton iterations, which rebuild H at every point (_seed_pool, _dense_rows_h)
     if m.opt.iterations > 0:
       # each iteration ends with ctx.nsolving = the number of islands still iterating
       _iteration_kernels(m)
