@@ -15,7 +15,6 @@
 
 import dataclasses
 import math
-from typing import Optional, Tuple
 
 import warp as wp
 
@@ -3703,7 +3702,7 @@ class FlexWorkspace:
 _GRID_WAVES = 4  # (fewer: a tail of uneven pairs; more: memory)
 
 
-def _flex_grid(kernel, dim: int, device) -> Tuple[Optional[int], int, int]:
+def _flex_grid(kernel, dim: int, device) -> tuple[int | None, int, int]:
   """Returns block_dim, max_blocks and the thread count of a grid-stride launch of a few waves.
 
   A thread takes the indices congruent to its own modulo the thread count, one after another:
@@ -3712,15 +3711,16 @@ def _flex_grid(kernel, dim: int, device) -> Tuple[Optional[int], int, int]:
   if device.is_cpu:
     return None, 0, dim
   block_size, min_grid_size = wp.get_suggested_block_size(kernel, device)
-  max_blocks = _GRID_WAVES * min_grid_size
-  return block_size, max_blocks, max(1, min(dim, max_blocks * block_size))
+  block_dim = kernel.module.options["block_dim"]  # (the module the query loaded)
+  max_blocks = max(1, _GRID_WAVES * block_size * min_grid_size // block_dim)
+  return block_dim, max_blocks, max(1, min(dim, max_blocks * block_dim))
 
 
-def _narrowphase_grid(m: Model, d: Data) -> Tuple[Optional[int], int, int]:
+def _narrowphase_grid(m: Model, d: Data) -> tuple[int | None, int, int]:
   return _flex_grid(_flex_narrowphase(int(m.opt.warn_overflow)), d.naconmax, d.nacon.device)
 
 
-def _elem_detect_grid(m: Model, d: Data) -> Tuple[Optional[int], int, int]:
+def _elem_detect_grid(m: Model, d: Data) -> tuple[int | None, int, int]:
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
   kernel = _flex_narrowphase_elem_detect(
     int(m.opt.warn_overflow), bool(m.has_cylinder_geom), bool(m.has_ellipsoid_geom), enable_ipc
@@ -3747,7 +3747,10 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
   if has_epa:
     capacity = d.naccdmax
     if not d.nacon.device.is_cpu:
-      nthread = _narrowphase_grid(m, d)[2]
+      flex_flex = (m.has_flex_selfcollide or m.nflex > 1) and not (
+        (m.opt.enableflags & EnableBit.IPC) and not (m.has_1d_flex or m.has_3d_flex)
+      )
+      nthread = _narrowphase_grid(m, d)[2] if flex_flex else 0
       if needs_nccd:
         nthread = max(nthread, _elem_detect_grid(m, d)[2])
       capacity = min(capacity, nthread)

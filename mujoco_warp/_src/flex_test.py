@@ -15,6 +15,9 @@
 
 """Tests for flex features."""
 
+import contextlib
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -4445,11 +4448,13 @@ class FlexContactParityTest(parameterized.TestCase):
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
       self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
 
-  def test_contact_flex_flex_thread_scratch(self):
-    """Fewer EPA scratch rows than candidates: a thread strides over pairs on its own rows."""
+  @absltest.skipIf(not wp.get_device().is_cuda, "the CPU keeps a scratch row per candidate")
+  def test_contact_flex_thread_scratch(self):
+    """Fewer EPA scratch rows than candidates: a thread strides over candidates on its own row."""
     xml = """
     <mujoco>
       <worldbody>
+        <geom type="box" size=".03 .03 .03" pos=".03 .03 .02"/>
         <flexcomp name="tet1" type="direct" dim="3" radius="0.01" mass="0.5"
                   point="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1"
                   element="0 1 2 3">
@@ -4464,29 +4469,24 @@ class FlexContactParityTest(parameterized.TestCase):
     </mujoco>
     """
     nworld = 8
-    mjm = mujoco.MjModel.from_xml_string(xml)
-    mjd = mujoco.MjData(mjm)
-    m = mjw.put_model(mjm)
-    qpos = np.tile(mjd.qpos, (nworld, 1)) + np.random.default_rng(0).uniform(-0.01, 0.01, (nworld, mjm.nq))
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=16)
+    qpos = d.qpos.numpy() + np.random.default_rng(0).uniform(-0.01, 0.01, (nworld, mjm.nq)).astype(np.float32)
     out = []
-    grid = collision_flex._narrowphase_grid
-    for thread_rows in (False, True):  # (a row per candidate; 2 threads striding over the 8 pairs, a row each)
-      d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=64, njmax=64, nccdmax=64)
-      d.qpos.assign(qpos.astype(np.float32))
-      try:
-        if thread_rows:
-          collision_flex._narrowphase_grid = lambda m, d: (1, 2, 2)  # (block_dim, max_blocks, threads)
+    for thread_rows in (False, True):
+      d.qpos.assign(qpos)
+      with contextlib.ExitStack() as stack:
+        if thread_rows:  # (a block of 2 threads, a row each, striding over the flex pairs and elements)
+          for grid in ("_narrowphase_grid", "_elem_detect_grid"):
+            stack.enter_context(mock.patch.object(collision_flex, grid, lambda m, d: (2, 1, 2)))
           self.assertLess(collision_flex._allocate_flex_workspace(m, d).epa_vert.shape[0], d.naccdmax)
         mjw.kinematics(m, d)
         mjw.flex(m, d)
         mjw.collision(m, d)
-      finally:
-        collision_flex._narrowphase_grid = grid
       n = d.nacon.numpy()[0]
-      dist, w = d.contact.dist.numpy()[:n], d.contact.worldid.numpy()[:n]
+      geom, dist, w = d.contact.geom.numpy()[:n], d.contact.dist.numpy()[:n], d.contact.worldid.numpy()[:n]
       self.assertTrue(np.all(dist < 0.0))  # (penetrating: EPA)
-      out.append(sorted(zip(w.tolist(), np.round(dist, 5).tolist())))
-    self.assertEqual(len(out[0]), nworld)
+      out.append(sorted(zip(w.tolist(), geom[:, 0].tolist(), np.round(dist, 5).tolist())))
+    self.assertEqual({g for _, g, _ in out[0]}, {-1, 0})  # (flex-flex and box-element contacts)
     self.assertEqual(out[1], out[0])
 
   @absltest.skip("TODO(taylorhowell): Restore after the flex collision refactor.")
