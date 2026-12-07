@@ -1197,8 +1197,9 @@ def capsule_box_shift(
   box_size: wp.vec3,
 ) -> Tuple[wp.vec3, float, wp.vec3]:
   """Shift an intersecting capsule centerline outside the box before finding witnesses."""
-  pos = wp.transpose(box_rot) @ (capsule_pos - box_pos)
-  axis = wp.transpose(box_rot) @ capsule_axis
+  boxmatT = wp.transpose(box_rot)
+  pos = boxmatT @ (capsule_pos - box_pos)
+  axis = boxmatT @ capsule_axis
   depth, normal = _segment_box_depth(pos, axis, capsule_half_length, box_size)
   shift = wp.where(depth > 0.0, depth + capsule_radius, 0.0)
   offset = box_rot @ normal * shift
