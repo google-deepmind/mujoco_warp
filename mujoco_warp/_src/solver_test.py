@@ -3003,9 +3003,18 @@ class SolverTest(parameterized.TestCase):
     qvel[1] = -0.5 * qvel[1]
     wp.copy(d.qvel, wp.array(qvel, dtype=float))
     mjw.forward(m, d)
-    state = d.efc.state.numpy()
+    state, nefc = d.efc.state.numpy(), d.nefc.numpy()
     for worldid in range(2):
-      self.assertGreater((state[worldid, : d.nefc.numpy()[worldid]] == types.ConstraintState.CONE).sum(), 0)
+      self.assertGreater((state[worldid, : nefc[worldid]] == types.ConstraintState.CONE).sum(), 0)
+
+    # the direction of the first solve against a Hessian assembled in numpy
+    with mock.patch.object(solver, "_incremental_elliptic", return_value=True):
+      ctx = solver.create_solver_context(m, d)
+      solver.init_context(m, d, ctx, grad=True)
+    h = ctx.h.numpy()[:, : m.nv, : m.nv] + _elliptic_sparse_hessian_reference(m, d, ctx)
+    h = np.triu(h) + np.triu(h, 1).transpose(0, 2, 1)
+    search_ref = -np.linalg.solve(h.astype(np.float64), ctx.grad.numpy()[:, : m.nv, None])[..., 0]
+    np.testing.assert_allclose(ctx.search.numpy()[:, : m.nv], search_ref, rtol=1e-3, atol=1e-3 * np.abs(search_ref).max())
 
     def iterate(incremental):
       """Newton direction after two iterations, and the rows that changed the base Hessian."""
@@ -3027,7 +3036,7 @@ class SolverTest(parameterized.TestCase):
             solver._update_gradient_incremental(m, d, ctx)
           else:
             solver._update_gradient(m, d, ctx)
-      return ctx.search.numpy(), sum(int(f.numpy().sum()) for f in flips)
+      return ctx.search.numpy(), int(np.sum([f.numpy() for f in flips]))
 
     search_full, _ = iterate(False)
     search_inc, flips = iterate(True)
@@ -3064,6 +3073,41 @@ class SolverTest(parameterized.TestCase):
       fused_mock.assert_called_with(m.nv, True)
       np.testing.assert_array_equal(niter_inc, niter_full)
       np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
+
+  def test_elliptic_incremental_stable_skip(self):
+    """A sparse elliptic world with no contact in the cone's middle zone skips the factorization."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="10 5 .1"/>
+          <body pos="0 0 .095">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    self.assertTrue(solver._incremental_elliptic(m))
+    d.qacc_warmstart.zero_()
+    d.qacc.zero_()
+    ctx = solver.create_solver_context(m, d)
+    solver.init_context(m, d, ctx, grad=True)
+    nsolving = wp.ones(1, dtype=int)
+    changed, done = [], []
+    for _ in range(4):
+      done.append(wp.clone(ctx.done))
+      solver._solver_iteration(m, d, ctx, nsolving)
+      changed.append(wp.clone(ctx.state_changed_count))
+    changed = np.array([c.numpy()[0] for c in changed])
+    done = np.array([c.numpy()[0] for c in done])
+    # an iteration of a world that was still solving found no state change
+    self.assertTrue(np.any((changed == 0) & ~done))
+    state = d.efc.state.numpy()[0, : d.nefc.numpy()[0]]
+    self.assertFalse(np.any(state == types.ConstraintState.CONE))
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
 
   @parameterized.parameters(1, 2)
   def test_dense_hessian_incremental_strided(self, nworld):

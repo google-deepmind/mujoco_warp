@@ -6882,7 +6882,6 @@ def _incremental_elliptic(m: types.Model) -> bool:
     and m.is_sparse
     and m.nv <= types.H_ONE_TILE_MAX
     and m.opt.integrator != types.IntegratorType.DISCRETE
-    and not (m.opt.enableflags & types.EnableBit.SLEEP)
   )
 
 
@@ -7029,6 +7028,7 @@ def _solve_megakernel(
   nC: int,
   cone_rows: bool,
   block_dim: int,
+  cone_sparse: bool = False,
   max_condim: int = 3,
 ):
   """Newton iterations of a world in one block: the phases of _solver_iteration in a loop."""
@@ -7037,8 +7037,8 @@ def _solve_megakernel(
   STAGE_WIDTH = -(-nv // block_dim) * block_dim
   IS_SPARSE = is_sparse
   # elliptic cones with a sparse Jacobian: an incremental base Hessian, the cone contacts on top
-  CONE_SPARSE = cone_type == types.ConeType.ELLIPTIC and is_sparse
-  INCREMENTAL = cone_type != types.ConeType.ELLIPTIC or is_sparse
+  CONE_SPARSE = cone_sparse
+  INCREMENTAL = cone_type != types.ConeType.ELLIPTIC or cone_sparse
   mul_m = support.mul_m_kernel_func(True)
   # no CG, and no discrete integrator, whose sleeping dofs break the Newton direction's known slope
   linesearch = _linesearch_iterative_kernel_func(
@@ -7553,8 +7553,10 @@ def _solve_megakernel(
 
 def _megakernel_kernel(m: types.Model, d: types.Data, ctx: SolverContext) -> wp.Kernel:
   """The megakernel of a model."""
-  # only the elliptic Hessian rebuild is sized by njmax and nC
-  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  # only the dense elliptic Hessian rebuild is sized by njmax and nC
+  rebuild = m.opt.cone == types.ConeType.ELLIPTIC and ctx.cone_ids is None
+  # as the launches per phase: the context says whether the Hessian is an incremental base
+  cone_sparse = ctx.cone_ids is not None
   return _solve_megakernel(
     m.nv,
     m.nv_pad,
@@ -7562,11 +7564,12 @@ def _megakernel_kernel(m: types.Model, d: types.Data, ctx: SolverContext) -> wp.
     m.opt.cone,
     m.is_sparse,
     int(m.opt.warn_overflow),
-    d.njmax if elliptic else 0,
-    m.M_colind.shape[0] if elliptic else 0,
+    d.njmax if rebuild else 0,
+    m.M_colind.shape[0] if rebuild else 0,
     ctx.cone_coef is not None,
     _megakernel_block_dim(m, d),
-    max(3, int(m.nmaxcondim)) if ctx.cone_ids is not None else 3,
+    cone_sparse,
+    max(3, int(m.nmaxcondim)) if cone_sparse else 3,
   )
 
 
