@@ -734,7 +734,7 @@ def _sap_broadphase(
       geom2 = sort_index_in[worldid, j]
 
       worldgeomid += nsweep_in
-      if wp.static(enable_sleep):
+      if wp.static(enable_sleep and incremental):
         if wp.static(_skip_sleep_pair(incremental))(
           geom_bodyid,
           body_awake_in,
@@ -760,6 +760,17 @@ def _sap_broadphase(
       if wp.static(ngeom_dataid > 1):
         dataid_id = worldid % ngeom_dataid
         if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
+          continue
+
+      if wp.static(enable_sleep and not incremental):
+        if wp.static(_skip_sleep_pair(incremental))(
+          geom_bodyid,
+          body_awake_in,
+          body_awake_prev_in,
+          worldid,
+          geom1,
+          geom2,
+        ):
           continue
 
       if (
@@ -857,6 +868,7 @@ def sap_broadphase(
   ctx: CollisionContext,
   awake_prev: Optional[wp.array] = None,
   woke: Optional[wp.array] = None,
+  sap_reuse: bool = False,
 ):
   """Runs broadphase collision detection using a sweep-and-prune (SAP) algorithm.
 
@@ -874,8 +886,8 @@ def sap_broadphase(
   - `SAP_TILE`: Uses a tile-based sort.
   - `SAP_SEGMENTED`: Uses a segmented sort.
 
-  When the collision driver owns both sleeping passes and their geometric inputs
-  are unchanged, it reuses the first pass's sorted sweep for the second pass.
+  Set `sap_reuse=True` only when projection inputs remain unchanged between the full and
+  incremental passes. A full pass without reuse clears any saved sweep.
   """
   nworldgeom = d.nworld * m.ngeom
   incremental = awake_prev is not None
@@ -885,16 +897,17 @@ def sap_broadphase(
   woke_in = woke if woke is not None else d.nacon
   enable_speculative, geom_dx_in, geom_sweep_in = _ensure_speculative_motion(m, d, ctx, incremental)
 
-  if incremental and ctx.sap_reuse and ctx.sap_sort_index is not None:
+  if incremental and sap_reuse and ctx.sap_sort_index is not None:
     sort_index_2d = ctx.sap_sort_index
     cumulative_sum_1d = ctx.sap_cumulative_sum
   else:
     # Random fixed direction.
     direction = wp.normalize(wp.vec3(0.5935, 0.7790, 0.1235))
 
-    projection_lower = wp.empty((d.nworld, m.ngeom, 2), dtype=float)
+    nrows = 2 * d.nworld if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else d.nworld
+    projection_lower = wp.empty((nrows, m.ngeom), dtype=float)
     projection_upper = wp.empty((d.nworld, m.ngeom), dtype=float)
-    sort_index = wp.empty((d.nworld, m.ngeom, 2), dtype=int)
+    sort_index_2d = wp.empty((nrows, m.ngeom), dtype=int)
     range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
     cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
     segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
@@ -929,9 +942,9 @@ def sap_broadphase(
         geom_sweep_in,
       ],
       outputs=[
-        projection_lower.reshape((-1, m.ngeom)),
+        projection_lower,
         projection_upper,
-        sort_index.reshape((-1, m.ngeom)),
+        sort_index_2d,
         segmented_index,
       ],
     )
@@ -940,29 +953,26 @@ def sap_broadphase(
       wp.launch_tiled(
         kernel=_segmented_sort(m.ngeom),
         dim=d.nworld,
-        inputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
-        outputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
+        inputs=[projection_lower, sort_index_2d],
+        outputs=[projection_lower, sort_index_2d],
         block_dim=m.block_dim.segmented_sort,
       )
     else:
-      wp.utils.segmented_sort_pairs(
-        projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom)), nworldgeom, segmented_index
-      )
+      wp.utils.segmented_sort_pairs(projection_lower, sort_index_2d, nworldgeom, segmented_index)
 
     wp.launch(
       kernel=sap_range,
       dim=(d.nworld, m.ngeom),
-      inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
+      inputs=[m.ngeom, projection_lower, projection_upper, sort_index_2d],
       outputs=[range_],
     )
 
     # Scan is used for load balancing among the threads.
     wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
-    sort_index_2d = sort_index.reshape((-1, m.ngeom))
     cumulative_sum_1d = cumulative_sum.reshape(-1)
-    if ctx.sap_reuse and not incremental:
-      ctx.sap_sort_index = sort_index_2d
-      ctx.sap_cumulative_sum = cumulative_sum_1d
+    if not incremental:
+      ctx.sap_sort_index = sort_index_2d if sap_reuse else None
+      ctx.sap_cumulative_sum = cumulative_sum_1d if sap_reuse else None
 
   # estimate number of overlap checks
   # assumes each geom has 5 other geoms (batched over all worlds)
@@ -1557,6 +1567,7 @@ def collision(
   woke: Optional[wp.array] = None,
   sort_contacts: bool = True,
   update_awake_treepairs: bool = True,
+  sap_reuse: bool = False,
 ):
   """Runs the full collision detection pipeline.
 
@@ -1581,7 +1592,14 @@ def collision(
   Set `sort_contacts=False` to defer deterministic contact sorting to the caller, e.g. to sort
   once after both sleeping passes, outside the graph conditional body where the sorting
   workspace cannot be allocated.
+
+  Set `sap_reuse=True` only when SAP projection inputs remain unchanged between the full and
+  incremental passes; otherwise the incremental pass must reproject.
   """
+  if ctx is not None and awake_prev is None:
+    ctx.sap_sort_index = None
+    ctx.sap_cumulative_sum = None
+
   if d.naconmax == 0 or m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT):
     d.nacon.zero_()
     return
@@ -1608,7 +1626,7 @@ def collision(
   if m.opt.broadphase == BroadphaseType.NXN:
     nxn_broadphase(m, d_col, ctx, awake_prev, woke=woke, update_awake_treepairs=update_awake_treepairs)
   else:
-    sap_broadphase(m, d_col, ctx, awake_prev, woke=woke)
+    sap_broadphase(m, d_col, ctx, awake_prev, woke=woke, sap_reuse=sap_reuse)
 
   _narrowphase(m, d_col, ctx, incremental=incremental)
 
