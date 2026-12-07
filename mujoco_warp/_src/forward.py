@@ -3022,12 +3022,15 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   if m.opt.run_collision_detection:
     if sleep_enabled:
       ctx = collision_driver.prepare_collision_context(m, d)
+      # Contact callbacks may change geometry between passes; only the internal
+      # callback-free path guarantees identical SAP projections.
+      ctx.sap_reuse = m.callback.contactfilter is None
       collision_driver.collision(m, d, ctx=ctx, sort_contacts=False, update_awake_treepairs=False)
 
       ctx.woke.zero_()
       sleep.wake_collision(m, d, woke=ctx.woke)
 
-      if m.opt.graph_conditional and m.opt.broadphase == BroadphaseType.NXN:
+      if m.opt.graph_conditional and (m.opt.broadphase == BroadphaseType.NXN or ctx.sap_reuse):
 
         def finish_wake():
           wp.copy(ctx.awake_prev, d.body_awake)

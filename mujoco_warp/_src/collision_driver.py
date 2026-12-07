@@ -733,13 +733,23 @@ def _sap_broadphase(
       geom1 = sort_index_in[worldid, i]
       geom2 = sort_index_in[worldid, j]
 
-      # find linear index of (geom1, geom2) in upper triangular nxn_pairid
+      worldgeomid += nsweep_in
+      if wp.static(enable_sleep):
+        if wp.static(_skip_sleep_pair(incremental))(
+          geom_bodyid,
+          body_awake_in,
+          body_awake_prev_in,
+          worldid,
+          geom1,
+          geom2,
+        ):
+          continue
+
+      # Find the contact and sensor pair indices only for bodies eligible to collide.
       if geom2 < geom1:
         idx = upper_tri_index(ngeom, geom2, geom1)
       else:
         idx = upper_tri_index(ngeom, geom1, geom2)
-
-      worldgeomid += nsweep_in
       pairid = nxn_pairid[idx]
       if pairid[0] < -1 and pairid[1] < 0:
         continue
@@ -750,17 +760,6 @@ def _sap_broadphase(
       if wp.static(ngeom_dataid > 1):
         dataid_id = worldid % ngeom_dataid
         if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
-          continue
-
-      if wp.static(enable_sleep):
-        if wp.static(_skip_sleep_pair(incremental))(
-          geom_bodyid,
-          body_awake_in,
-          body_awake_prev_in,
-          worldid,
-          geom1,
-          geom2,
-        ):
           continue
 
       if (
@@ -875,10 +874,8 @@ def sap_broadphase(
   - `SAP_TILE`: Uses a tile-based sort.
   - `SAP_SEGMENTED`: Uses a segmented sort.
 
-  Unlike `nxn_broadphase`, SAP cannot be wrapped in a CUDA graph conditional to skip the
-  incremental sleeping pass: its sort/scan utilities allocate scratch internally, which is
-  not allowed inside a conditional body. The incremental filter in the sweep kernel still
-  restricts the emitted pairs to those involving newly-awakened bodies.
+  When the collision driver owns both sleeping passes and their geometric inputs
+  are unchanged, it reuses the first pass's sorted sweep for the second pass.
   """
   nworldgeom = d.nworld * m.ngeom
   incremental = awake_prev is not None
@@ -888,79 +885,84 @@ def sap_broadphase(
   woke_in = woke if woke is not None else d.nacon
   enable_speculative, geom_dx_in, geom_sweep_in = _ensure_speculative_motion(m, d, ctx, incremental)
 
-  # TODO(team): direction
-
-  # random fixed direction
-  direction = wp.vec3(0.5935, 0.7790, 0.1235)
-  direction = wp.normalize(direction)
-
-  projection_lower = wp.empty((d.nworld, m.ngeom, 2), dtype=float)
-  projection_upper = wp.empty((d.nworld, m.ngeom), dtype=float)
-  sort_index = wp.empty((d.nworld, m.ngeom, 2), dtype=int)
-  range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
-  cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
-  segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
-
-  # largest margin + gap of the explicit contact pairs containing each geom, per world only if the
-  # pair margins or gaps are batched
-  npair_margin, npair_gap = m.pair_margin.shape[0], m.pair_gap.shape[0]
-  ngeom_pair_margin = d.nworld if max(npair_margin, npair_gap) > 1 else 1
-  geom_pair_margin = wp.zeros((ngeom_pair_margin, m.ngeom), dtype=float)
-  wp.launch(
-    _sap_pair_margin(npair_margin, npair_gap),
-    dim=(ngeom_pair_margin, m.npair),
-    inputs=[m.pair_geom1, m.pair_geom2, m.pair_margin, m.pair_gap],
-    outputs=[geom_pair_margin],
-  )
-
-  wp.launch(
-    kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0], ngeom_pair_margin, check_woke, enable_speculative),
-    dim=(d.nworld, m.ngeom),
-    inputs=[
-      m.ngeom,
-      m.geom_type,
-      m.geom_dataid,
-      m.geom_rbound,
-      m.geom_margin,
-      m.geom_gap,
-      d.geom_xpos,
-      d.nworld,
-      direction,
-      geom_pair_margin,
-      woke_in,
-      geom_dx_in,
-      geom_sweep_in,
-    ],
-    outputs=[
-      projection_lower.reshape((-1, m.ngeom)),
-      projection_upper,
-      sort_index.reshape((-1, m.ngeom)),
-      segmented_index,
-    ],
-  )
-
-  if m.opt.broadphase == BroadphaseType.SAP_TILE:
-    wp.launch_tiled(
-      kernel=_segmented_sort(m.ngeom),
-      dim=d.nworld,
-      inputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
-      outputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
-      block_dim=m.block_dim.segmented_sort,
-    )
+  if incremental and ctx.sap_reuse and ctx.sap_sort_index is not None:
+    sort_index_2d = ctx.sap_sort_index
+    cumulative_sum_1d = ctx.sap_cumulative_sum
   else:
-    wp.utils.segmented_sort_pairs(
-      projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom)), nworldgeom, segmented_index
+    # Random fixed direction.
+    direction = wp.normalize(wp.vec3(0.5935, 0.7790, 0.1235))
+
+    projection_lower = wp.empty((d.nworld, m.ngeom, 2), dtype=float)
+    projection_upper = wp.empty((d.nworld, m.ngeom), dtype=float)
+    sort_index = wp.empty((d.nworld, m.ngeom, 2), dtype=int)
+    range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
+    cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
+    segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
+
+    # Largest margin + gap of explicit pairs containing each geom.
+    npair_margin, npair_gap = m.pair_margin.shape[0], m.pair_gap.shape[0]
+    ngeom_pair_margin = d.nworld if max(npair_margin, npair_gap) > 1 else 1
+    geom_pair_margin = wp.zeros((ngeom_pair_margin, m.ngeom), dtype=float)
+    wp.launch(
+      _sap_pair_margin(npair_margin, npair_gap),
+      dim=(ngeom_pair_margin, m.npair),
+      inputs=[m.pair_geom1, m.pair_geom2, m.pair_margin, m.pair_gap],
+      outputs=[geom_pair_margin],
     )
 
-  wp.launch(
-    kernel=sap_range,
-    dim=(d.nworld, m.ngeom),
-    inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
-    outputs=[range_],
-  )
+    wp.launch(
+      kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0], ngeom_pair_margin, check_woke, enable_speculative),
+      dim=(d.nworld, m.ngeom),
+      inputs=[
+        m.ngeom,
+        m.geom_type,
+        m.geom_dataid,
+        m.geom_rbound,
+        m.geom_margin,
+        m.geom_gap,
+        d.geom_xpos,
+        d.nworld,
+        direction,
+        geom_pair_margin,
+        woke_in,
+        geom_dx_in,
+        geom_sweep_in,
+      ],
+      outputs=[
+        projection_lower.reshape((-1, m.ngeom)),
+        projection_upper,
+        sort_index.reshape((-1, m.ngeom)),
+        segmented_index,
+      ],
+    )
 
-  # scan is used for load balancing among the threads
-  wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
+    if m.opt.broadphase == BroadphaseType.SAP_TILE:
+      wp.launch_tiled(
+        kernel=_segmented_sort(m.ngeom),
+        dim=d.nworld,
+        inputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
+        outputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
+        block_dim=m.block_dim.segmented_sort,
+      )
+    else:
+      wp.utils.segmented_sort_pairs(
+        projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom)), nworldgeom, segmented_index
+      )
+
+    wp.launch(
+      kernel=sap_range,
+      dim=(d.nworld, m.ngeom),
+      inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
+      outputs=[range_],
+    )
+
+    # Scan is used for load balancing among the threads.
+    wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
+    sort_index_2d = sort_index.reshape((-1, m.ngeom))
+    cumulative_sum_1d = cumulative_sum.reshape(-1)
+    if ctx.sap_reuse and not incremental:
+      ctx.sap_sort_index = sort_index_2d
+      ctx.sap_cumulative_sum = cumulative_sum_1d
 
   # estimate number of overlap checks
   # assumes each geom has 5 other geoms (batched over all worlds)
@@ -998,8 +1000,8 @@ def sap_broadphase(
       d.body_awake,
       d.nworld,
       d.naconmax,
-      sort_index.reshape((-1, m.ngeom)),
-      cumulative_sum.reshape(-1),
+      sort_index_2d,
+      cumulative_sum_1d,
       nsweep,
       awake_prev_in,
       woke_in,

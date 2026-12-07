@@ -25,6 +25,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import collision_driver
 from mujoco_warp._src import forward
 from mujoco_warp._src import island
 from mujoco_warp._src import sleep
@@ -819,8 +820,13 @@ class SleepTest(parameterized.TestCase):
     for w in range(nworld):
       self.assertEqual(d.tree_awake.numpy()[w, 0], 1, f"Tree 0 in world {w} should have woken up because of non-zero velocity")
 
-  @parameterized.product(nworld=(1, 2), deterministic=(False, True))
-  def test_sleep_rerun_collision(self, nworld, deterministic):
+  @parameterized.product(
+    nworld=(1, 2),
+    deterministic=(False, True),
+    broadphase=(types.BroadphaseType.NXN, types.BroadphaseType.SAP_TILE, types.BroadphaseType.SAP_SEGMENTED),
+    graph_conditional=(False, True),
+  )
+  def test_sleep_rerun_collision(self, nworld, deterministic, broadphase, graph_conditional):
     """Verify that newly awakened bodies detect collisions in the same step."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -842,7 +848,11 @@ class SleepTest(parameterized.TestCase):
       </mujoco>
       """,
       nworld=nworld,
-      overrides={"opt.deterministic": types.DeterminismType.ALL if deterministic else types.DeterminismType.NONE},
+      overrides={
+        "opt.deterministic": types.DeterminismType.ALL if deterministic else types.DeterminismType.NONE,
+        "opt.broadphase": broadphase,
+        "opt.graph_conditional": graph_conditional,
+      },
     )
 
     # Put box (tree 0) to sleep manually
@@ -879,6 +889,36 @@ class SleepTest(parameterized.TestCase):
     if deterministic:
       expected = np.tile([[0, 1]] * 4 + [[2, 1]], (nworld, 1))
       np.testing.assert_array_equal(d.contact.geom.numpy()[:nacon], expected)
+
+  @parameterized.parameters(types.BroadphaseType.SAP_TILE, types.BroadphaseType.SAP_SEGMENTED)
+  def test_incremental_sap_reprojects_after_external_pose_change(self, broadphase):
+    """Independent collision calls must see geometry moved between passes."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"><flag sleep="enable"/></option>
+        <worldbody>
+          <body pos="-2 0 0"><freejoint/><geom size=".1" mass="1"/></body>
+          <body pos="2 0 0"><freejoint/><geom size=".1" mass="1"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.broadphase": broadphase},
+    )
+    d.tree_asleep.assign(np.array([[0, 1]], dtype=np.int32))
+    sleep.update_sleep(m, d)
+    awake_prev = wp.clone(d.body_awake)
+    ctx = collision_driver.prepare_collision_context(m, d)
+    collision_driver.collision(m, d, ctx=ctx)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+
+    positions = d.geom_xpos.numpy()
+    positions[0, 1] = positions[0, 0] + np.array([0.15, 0, 0])
+    d.geom_xpos.assign(positions)
+    d.tree_asleep.assign(np.array([[sleep.K_AWAKE_VAL, 1]], dtype=np.int32))
+    sleep.update_sleep(m, d)
+    collision_driver.collision(m, d, ctx=ctx, awake_prev=awake_prev)
+    self.assertEqual(int(d.nacon.numpy()[0]), 1)
 
   @parameterized.parameters(1, 2)
   def test_sleep_policy_auto_never(self, nworld):
