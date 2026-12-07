@@ -4380,6 +4380,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qfrc_constraint.fill_(wp.inf)
 
     mujoco.mj_forward(mjm, mjd)
+    mujoco.mj_fwdAcceleration(mjm, mjd)
     mjw.forward(m, d)
 
     self.assertEqual(int(d.tree_awake.numpy()[0, 1]), 0)
