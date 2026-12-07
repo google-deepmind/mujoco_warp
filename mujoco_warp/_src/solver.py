@@ -4213,17 +4213,17 @@ def _jtdaj_upper_add(
   nrow: int,
   nblock: int,
   rank: int,
+  lanes: int,
   # Out:
   h_out: Any,
 ):
   """Adds J' D J of a chunk of rows to the upper triangle of h; every thread must call it.
 
-  D, J and h are shared tiles. Thread `rank` sums the 4x2 blocks rank, rank + block_dim, ...
-  in registers.
+  D, J and h are shared tiles. Thread `rank` sums the 4x2 blocks rank, rank + lanes, ... in
+  registers.
   """
-  block_dim = wp.block_dim()
-  for i in range((nblock + block_dim - 1) // block_dim):
-    blockid = i * block_dim + rank
+  for it in range((nblock + lanes - 1) // lanes):
+    blockid = it * lanes + rank
     active = blockid < nblock
     dofi, dofj = _jtdaj_upper_block(nv_pad, wp.min(blockid, nblock - 1))
     sum0 = wp.vec4()
@@ -4239,9 +4239,9 @@ def _jtdaj_upper_add(
         D_row = wp.tile_extract(D, row)
         sum0 += J_i * (D_row * wp.tile_extract(J, row, dofj))
         sum1 += J_i * (D_row * wp.tile_extract(J, row, dofj + 1))
-    for j in range(4):
-      wp.tile_scatter_add(h_out, dofi + j, dofj, sum0[j], active, atomic=False)
-      wp.tile_scatter_add(h_out, dofi + j, dofj + 1, sum1[j], active, atomic=False)
+    for i in range(4):
+      wp.tile_scatter_add(h_out, dofi + i, dofj, sum0[i], active, atomic=False)
+      wp.tile_scatter_add(h_out, dofi + i, dofj + 1, sum1[i], active, atomic=False)
 
 
 @cache_kernel
@@ -4324,7 +4324,7 @@ def _update_gradient_JTDAJ_dense_tiled_compact(nv_pad: int, tile_size: int, njma
 
       # only the upper triangle of h is read
       wp.tile_assign(D_shared, D_k)
-      _jtdaj_upper_add(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, sum_val)
+      _jtdaj_upper_add(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, sum_val)
 
     wp.tile_store(ctx_h_out[worldid], sum_val, bounds_check=False)
 
@@ -4431,7 +4431,7 @@ def _update_gradient_JTDAJ_dense_tiled_func(nv_pad: int, tile_size: int, njmax: 
 
       # only the upper triangle of h is read
       wp.tile_assign(D_shared, D_k)
-      _jtdaj_upper_add(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, sum_val)
+      _jtdaj_upper_add(nv_pad, D_shared, J_kj, TILE_SIZE_K, NBLOCK, rank, lanes, sum_val)
 
     wp.tile_store(ctx_h_out[worldid], sum_val, bounds_check=False)
 
