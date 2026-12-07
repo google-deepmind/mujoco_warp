@@ -872,7 +872,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
 
   def test_island_dsu_module_is_unique(self):
     """Ensure _island_dsu does not trigger shared module recompilation."""
-    self.assertNotEqual(island._island_dsu.module, island._finalize_dsu.module)
+    self.assertNotEqual(island._island_dsu(False).module, island._finalize_dsu(False).module)
 
 
 class IslandMappingTest(absltest.TestCase):
@@ -965,6 +965,49 @@ class IslandMappingTest(absltest.TestCase):
       np.testing.assert_array_equal(d.map_iefc2efc.numpy()[w, : len(order)], order)
       np.testing.assert_array_equal(d.map_efc2iefc.numpy()[w, order], np.arange(len(order)))
       np.testing.assert_array_equal(d.efc_islandid.numpy()[w, : len(order)], efc_island[order])
+
+  def test_skip_discovery_when_no_tree_can_sleep(self):
+    """Worlds where no awake tree can sleep skip island discovery while AUTO worlds still run."""
+    xml = """
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+          <body pos="1 0 0.09">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2)
+    # World 0: both trees AUTO (can sleep); World 1: both trees AUTO_NEVER (cannot sleep).
+    policy = np.array(
+      [
+        [int(mjwarp.SleepPolicy.AUTO), int(mjwarp.SleepPolicy.AUTO)],
+        [int(mjwarp.SleepPolicy.AUTO_NEVER), int(mjwarp.SleepPolicy.AUTO_NEVER)],
+      ],
+      dtype=np.int32,
+    )
+    m.tree_sleep_policy = wp.array(policy, dtype=int)
+
+    mjwarp.fwd_position(m, d)
+    island.compute_island_mapping(m, d)
+
+    nisland = d.nisland.numpy()
+    self.assertEqual(int(nisland[0]), mjd.nisland)
+    self.assertEqual(int(nisland[1]), 0)
+    np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
+    np.testing.assert_array_equal(d.tree_island.numpy()[1], np.full(mjm.ntree, -1, dtype=np.int32))
+    np.testing.assert_array_equal(d.dof_island.numpy()[1], np.full(mjm.nv, -1, dtype=np.int32))
+    np.testing.assert_array_equal(d.map_dof2idof.numpy()[1], np.arange(mjm.nv, dtype=np.int32))
+    np.testing.assert_array_equal(d.map_idof2dof.numpy()[1], np.arange(mjm.nv, dtype=np.int32))
 
 
 if __name__ == "__main__":

@@ -93,7 +93,7 @@ class BlockDim:
     update_gradient_cholesky: update gradient Cholesky block dimension (solver)
     update_gradient_cholesky_blocked: update gradient Cholesky blocked block dimension (solver)
     update_gradient_JTDAJ_sparse: update gradient JTDAJ sparse block dimension (solver)
-    update_gradient_JTDAJ_dense: update gradient JTDAJ dense block dimension (solver)
+    update_gradient_JTDAJ_dense: largest update gradient JTDAJ dense block dimension (solver)
     linesearch_iterative: linesearch iterative block dimension (solver)
     update_constraint_qfrc_gradient_sparse_tiled: sparse gradient block dimension (solver)
     update_gradient_grad: update gradient grad block dimension (solver)
@@ -1119,6 +1119,7 @@ class Option:
     ccd_iterations: number of iterations in convex collision detection
     disableflags: bit flags for disabling standard features
     enableflags: bit flags for enabling optional features
+    disableactuator: bit flags for disabling actuators by group
     sdf_initpoints: number of starting points for gradient descent
     sdf_iterations: max number of iterations for gradient descent
 
@@ -1161,6 +1162,7 @@ class Option:
   ccd_iterations: int
   disableflags: int
   enableflags: int
+  disableactuator: int
   sdf_initpoints: int
   sdf_iterations: int
   # warp only fields:
@@ -1400,7 +1402,7 @@ class Model:
     tree_bodynum: number of bodies in tree (incl. root)      (ntree,)
     tree_dofadr: start address of tree's dofs                (ntree,)
     tree_dofnum: number of dofs in tree                      (ntree,)
-    tree_sleep_policy: tree sleep policy (SleepPolicy)       (ntree,)
+    tree_sleep_policy: tree sleep policy (SleepPolicy)       (*, ntree)
     geom_type: geometric type (GeomType)                     (ngeom,)
     geom_contype: geom contact type                          (ngeom,)
     geom_conaffinity: geom contact affinity                  (ngeom,)
@@ -1637,6 +1639,7 @@ class Model:
     actuator_damping: linear damping coefficient             (*, nactuator)
     actuator_dampingpoly: high-order damping coefficients    (*, nactuator, 2)
     actuator_armature: armature added to target              (*, nactuator)
+    actuator_group: group for visibility and disabling       (nactuator,)
     actuator_forcelimited: is force limited                  (nactuator,)
     actuator_forcerange: range of forces                     (*, nactuator, 2)
     actuator_ctrllimited: is control limited                 (nu,)
@@ -1756,6 +1759,7 @@ class Model:
     block_dim: block dim options
     body_tree: list of body ids by tree level
     body_subtreenum: number of bodies in subtree, including self (nbody,)
+    body_subtree_treeid: tree id for subtree sleep checks (-1 if mixed/static) (nbody,)
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
     mocap_bodyid: id of body for mocap                       (nmocap,)
@@ -1774,9 +1778,13 @@ class Model:
                   -2 if skipped
                 collision id, else -1
     nxn_pairid_filtered: active subset of nxn_pairid
+    nxn_geom_pair_body: representative body pair per filtered geom pair for sleep culling
+    nxn_treepair_body: representative body pair per sleep tree-pair group
+    nxn_treepair_adr: start offsets into nxn_geom_pair_filtered per tree-pair group
     geom_pair_type_count: count of max number of each
                           potential collision
     geom_plugin_index: geom index in plugin array            (ngeom,)
+    mesh_graphvert: mesh_vert in convex graph order          (nmeshvert, 3)
     eq_connect_adr: eq_* addresses of type `CONNECT`
     eq_wld_adr: eq_* addresses of type `WELD`
     eq_jnt_adr: eq_* addresses of type `JOINT`
@@ -2032,7 +2040,7 @@ class Model:
   tree_bodynum: array("ntree", int)
   tree_dofadr: array("ntree", int)
   tree_dofnum: array("ntree", int)
-  tree_sleep_policy: array("ntree", int)
+  tree_sleep_policy: array("*", "ntree", int)
   geom_type: array("ngeom", int)
   geom_contype: array("ngeom", int)
   geom_conaffinity: array("ngeom", int)
@@ -2269,6 +2277,7 @@ class Model:
   actuator_damping: array("*", "nactuator", float)
   actuator_dampingpoly: array("*", "nactuator", wp.vec2)
   actuator_armature: array("*", "nactuator", float)
+  actuator_group: array("nactuator", int)
   actuator_forcelimited: array("nactuator", bool)
   actuator_forcerange: array("*", "nactuator", wp.vec2)
   actuator_ctrllimited: array("nu", bool)
@@ -2384,6 +2393,7 @@ class Model:
   block_dim: BlockDim
   body_tree: tuple[array("nbody", int), ...]
   body_subtreenum: array("nbody", int)
+  body_subtree_treeid: array("nbody", int)
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
   mocap_bodyid: array("nmocap", int)
@@ -2399,8 +2409,12 @@ class Model:
   nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
   nxn_pairid: array("nnxn_geom_pair", wp.vec2i)
   nxn_pairid_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
+  nxn_geom_pair_body: array("nnxn_geom_pair_body", wp.vec2i)
+  nxn_treepair_body: array("nnxn_treepair", wp.vec2i)
+  nxn_treepair_adr: array("nnxn_treepair_adr", int)
   geom_pair_type_count: tuple[int, ...]
   geom_plugin_index: array("ngeom", int)
+  mesh_graphvert: array("nmeshvert", wp.vec3)
   eq_connect_adr: array("neq_connect", int)
   eq_wld_adr: array("neq_wld", int)
   eq_jnt_adr: array("neq_jnt", int)
@@ -2774,6 +2788,9 @@ class Data:
     map_iefc2efc: island-local EFC -> global EFC                (nworld, njmax)
     dof_islandid: island ID per island-DOF                      (nworld, nv)
     efc_islandid: island ID per island-EFC                      (nworld, njmax)
+    nxn_awake_tp_count: awake NxN tree-pair count per world     (nworld,)
+    nxn_awake_tp_id: awake NxN tree-pair ids per world          (nworld, nnxn_awake_tp)
+    nxn_awake_tp_prefix: awake NxN geom-pair prefix sums        (nworld, nnxn_awake_tp_prefix)
 
   warp only fields:
     nworld: number of worlds
@@ -2936,6 +2953,9 @@ class Data:
   map_iefc2efc: array("nworld", "njmax", int)
   dof_islandid: array("nworld", "nv", int)
   efc_islandid: array("nworld", "njmax", int)
+  nxn_awake_tp_count: array("nworld", int)
+  nxn_awake_tp_id: array("nworld", "nnxn_awake_tp", int)
+  nxn_awake_tp_prefix: array("nworld", "nnxn_awake_tp_prefix", int)
 
   # warp only fields:
   nworld: int
@@ -3105,6 +3125,7 @@ class RenderContext:
     hfield_registry: hfield BVH id to warp mesh mapping
     hfield_bvh_id: hfield BVH ids
     hfield_bounds_size: hfield bounds half-extents
+    hfield_bounds_zcenter: hfield bounds center z in the geom frame
     flex_mesh_registry: per-flex mesh BVH registry (prevents garbage collection)
     flex_rgba: flex rgba
     flex_bvh_id: per-flex BVH ids
@@ -3233,6 +3254,7 @@ class RenderContext:
   hfield_registry: dict
   hfield_bvh_id: array("nhfield", wp.uint64)
   hfield_bounds_size: array("nhfield", wp.vec3)
+  hfield_bounds_zcenter: array("nhfield", float)
   flex_mesh_registry: dict
   flex_rgba: array("nflex", wp.vec4)
   flex_bvh_id: array("*", wp.uint64)

@@ -1354,6 +1354,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   for i in reversed(range(1, mjm.nbody)):
     m.body_subtreenum[mjm.body_parentid[i]] += m.body_subtreenum[i]
 
+  # Tree id controlling a body's subtree sleep state: body_treeid for dynamic bodies, or the
+  # unique dynamic descendant tree id for static ancestor bodies (-1 if none or multiple trees).
+  body_subtree_treeid = mjm.body_treeid.copy()
+  for i in range(1, mjm.nbody):
+    if body_subtree_treeid[i] < 0 and m.body_subtreenum[i] > 1:
+      desc = mjm.body_treeid[i + 1 : i + m.body_subtreenum[i]]
+      dyn = desc[desc >= 0]
+      if dyn.size > 0 and np.all(dyn == dyn[0]):
+        body_subtree_treeid[i] = int(dyn[0])
+  m.body_subtree_treeid = body_subtree_treeid
+
   # branch-based traversal data
   children_count = np.bincount(mjm.body_parentid[1:], minlength=mjm.nbody)
   ancestor_chain = lambda b: ancestor_chain(mjm.body_parentid[b]) + [b] if b else []
@@ -1473,14 +1484,35 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.nxn_pairid = np.hstack([nxn_pairid_contact.reshape((-1, 1)), nxn_pairid_collision.reshape((-1, 1))])
   m.nxn_pairid_filtered = m.nxn_pairid[nxn_include]
 
-  if (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and m.nxn_geom_pair_filtered.shape[0] > 0:
+  if m.nxn_geom_pair_filtered.shape[0] > 0:
     b1 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 0]]
     b2 = mjm.geom_bodyid[m.nxn_geom_pair_filtered[:, 1]]
-    t1 = mjm.body_treeid[b1]
-    t2 = mjm.body_treeid[b2]
-    order = np.lexsort((np.maximum(t1, t2), np.minimum(t1, t2)))
-    m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
-    m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+    if mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP:
+      # Group dynamic trees (>= 0), mocap (-2), and static (-1) so each group shares body_awake.
+      k1 = np.where(mjm.body_treeid[b1] >= 0, mjm.body_treeid[b1], np.where(mjm.body_mocapid[mjm.body_rootid[b1]] >= 0, -2, -1))
+      k2 = np.where(mjm.body_treeid[b2] >= 0, mjm.body_treeid[b2], np.where(mjm.body_mocapid[mjm.body_rootid[b2]] >= 0, -2, -1))
+      kmin = np.minimum(k1, k2)
+      kmax = np.maximum(k1, k2)
+      order = np.lexsort((kmax, kmin))
+      m.nxn_geom_pair_filtered = m.nxn_geom_pair_filtered[order]
+      m.nxn_pairid_filtered = m.nxn_pairid_filtered[order]
+      kmin = kmin[order]
+      kmax = kmax[order]
+      b1 = b1[order]
+      b2 = b2[order]
+      starts = np.concatenate(([0], np.nonzero((kmin[1:] != kmin[:-1]) | (kmax[1:] != kmax[:-1]))[0] + 1))
+      group_id = np.searchsorted(starts, np.arange(len(order)), side="right") - 1
+      m.nxn_geom_pair_body = np.stack((b1[starts][group_id], b2[starts][group_id]), axis=1).astype(np.int32)
+      m.nxn_treepair_body = np.stack((b1[starts], b2[starts]), axis=1).astype(np.int32)
+      m.nxn_treepair_adr = np.append(starts, len(order)).astype(np.int32)
+    else:
+      m.nxn_geom_pair_body = np.stack((b1, b2), axis=1).astype(np.int32)
+      m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
+      m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
+  else:
+    m.nxn_geom_pair_body = np.empty((0, 2), dtype=np.int32)
+    m.nxn_treepair_body = np.empty((0, 2), dtype=np.int32)
+    m.nxn_treepair_adr = np.empty((0,), dtype=np.int32)
 
   # count contact pair types
   def geom_trid_index(i, j):
@@ -1493,6 +1525,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
     )
   )
+
+  # hull vertices in convex graph order, so the support hill climb reads a neighbor by its graph id
+  m.mesh_graphvert = np.zeros_like(mjm.mesh_vert)
+  for i in np.nonzero(mjm.mesh_graphadr >= 0)[0]:
+    graphadr, vertadr = mjm.mesh_graphadr[i], mjm.mesh_vertadr[i]
+    numvert = mjm.mesh_graph[graphadr]
+    vert_globalid = mjm.mesh_graph[graphadr + 2 + numvert : graphadr + 2 + 2 * numvert]
+    m.mesh_graphvert[vertadr : vertadr + numvert] = mjm.mesh_vert[vertadr + vert_globalid]
 
   # filter plugins for only geom plugins, drop the rest
   m.plugin, m.plugin_attr = [], []
@@ -2218,6 +2258,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
       "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
+      "nnxn_geom_pair_body": len(m.nxn_geom_pair_body),
+      "nnxn_treepair": len(m.nxn_treepair_body),
+      "nnxn_treepair_adr": len(m.nxn_treepair_adr),
       "neq_connect": len(m.eq_connect_adr),
       "neq_wld": len(m.eq_wld_adr),
       "neq_jnt": len(m.eq_jnt_adr),
@@ -2907,6 +2950,27 @@ def _allocate_island_arrays(
   d.efc_islandid = wp.array(efc_islandid, dtype=int)
 
 
+_AWAKE_TREEPAIR_FIELDS: tuple[str, ...] = (
+  "nxn_awake_tp_count",
+  "nxn_awake_tp_id",
+  "nxn_awake_tp_prefix",
+)
+
+
+def _allocate_awake_treepairs(mjm: mujoco.MjModel, d: types.Data, nworld: int):
+  """Allocate the per-world awake NxN tree-pair prefix sums (bounded to <= 256 groups)."""
+  max_tp = (mjm.ntree + 2) * (mjm.ntree + 3) // 2
+  alloc_awake_tp = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP) and 0 < max_tp <= 256
+  if alloc_awake_tp:
+    d.nxn_awake_tp_count = wp.full((nworld,), -1, dtype=int)
+    d.nxn_awake_tp_id = wp.empty((nworld, max_tp), dtype=int)
+    d.nxn_awake_tp_prefix = wp.empty((nworld, max_tp + 1), dtype=int)
+  else:
+    d.nxn_awake_tp_count = wp.empty((0,), dtype=int)
+    d.nxn_awake_tp_id = wp.empty((0, 0), dtype=int)
+    d.nxn_awake_tp_prefix = wp.empty((0, 0), dtype=int)
+
+
 def _sleep_arrays(mjm: mujoco.MjModel, tree_asleep: np.ndarray, nworld: int) -> dict[str, wp.array]:
   """Computes initial sleeping Data arrays from 1D tree_asleep (matching mj_updateSleep)."""
   tree_asleep_1d = np.asarray(tree_asleep, dtype=np.int32)
@@ -3157,6 +3221,8 @@ def make_data(
     "map_iefc2efc": None,
     "dof_islandid": None,
     "efc_islandid": None,
+    # allocated by _allocate_awake_treepairs
+    **{name: None for name in _AWAKE_TREEPAIR_FIELDS},
     **_sleep_arrays(mjm, np.full(mjm.ntree, -(1 + types.MJ_MINAWAKE), dtype=np.int32), nworld),
   }
   for f in dataclasses.fields(types.Data):
@@ -3167,6 +3233,7 @@ def make_data(
   d = types.Data(**d_kwargs)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
+  _allocate_awake_treepairs(mjm, d, nworld)
 
   warp_util.mark_batched(d)
   return d
@@ -3431,6 +3498,8 @@ def put_data(
     "map_iefc2efc": None,
     "dof_islandid": None,
     "efc_islandid": None,
+    # allocated by _allocate_awake_treepairs
+    **{name: None for name in _AWAKE_TREEPAIR_FIELDS},
     **_sleep_arrays(mjm, tree_asleep_init, nworld),
     # plastic
     "plastic": (
@@ -3489,6 +3558,7 @@ def put_data(
   d.qLD = wp.array(np.full((nworld, qld_total), qLD), dtype=float)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
+  _allocate_awake_treepairs(mjm, d, nworld)
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
   warp_util.mark_batched(d)
@@ -4269,7 +4339,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     )
 
   if sleep_enabled:
-    sleep.update_sleep(m, d)
+    sleep.update_sleep(m, d, check_overflow=False)
 
 
 def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):

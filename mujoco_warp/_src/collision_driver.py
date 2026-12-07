@@ -18,6 +18,7 @@ from typing import Optional
 
 import warp as wp
 
+from mujoco_warp._src import sleep
 from mujoco_warp._src import sort
 from mujoco_warp._src.collision_convex import convex_narrowphase
 from mujoco_warp._src.collision_convex import prepare_convex_context
@@ -612,6 +613,32 @@ def _sap_project(
   return sap_project
 
 
+def _skip_sleep_pair_body(incremental: bool):
+  @wp.func
+  def func(
+    # Data in:
+    body_awake_in: wp.array2d[int],
+    # In:
+    body_awake_prev_in: wp.array2d[int],
+    worldid: int,
+    b1: int,
+    b2: int,
+  ) -> bool:
+    s1 = body_awake_in[worldid, b1]
+    s2 = body_awake_in[worldid, b2]
+    if s1 != SleepState.AWAKE and s2 != SleepState.AWAKE:
+      return True
+    if wp.static(incremental):
+      # Only re-emit pairs that pass 1 skipped (both bodies non-awake in pass 1).
+      p1 = body_awake_prev_in[worldid, b1]
+      p2 = body_awake_prev_in[worldid, b2]
+      if p1 == SleepState.AWAKE or p2 == SleepState.AWAKE:
+        return True
+    return False
+
+  return func
+
+
 def _skip_sleep_pair(incremental: bool):
   @wp.func
   def func(
@@ -625,19 +652,9 @@ def _skip_sleep_pair(incremental: bool):
     geom1: int,
     geom2: int,
   ) -> bool:
-    b1 = geom_bodyid[geom1]
-    b2 = geom_bodyid[geom2]
-    s1 = body_awake_in[worldid, b1]
-    s2 = body_awake_in[worldid, b2]
-    if s1 != SleepState.AWAKE and s2 != SleepState.AWAKE:
-      return True
-    if wp.static(incremental):
-      # Only re-emit pairs that pass 1 skipped (both bodies non-awake in pass 1).
-      p1 = body_awake_prev_in[worldid, b1]
-      p2 = body_awake_prev_in[worldid, b2]
-      if p1 == SleepState.AWAKE or p2 == SleepState.AWAKE:
-        return True
-    return False
+    return wp.static(_skip_sleep_pair_body(incremental))(
+      body_awake_in, body_awake_prev_in, worldid, geom_bodyid[geom1], geom_bodyid[geom2]
+    )
 
   return func
 
@@ -1017,7 +1034,6 @@ def _nxn_broadphase(
   def kernel(
     # Model:
     geom_type: wp.array[int],
-    geom_bodyid: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_aabb: wp.array3d[wp.vec3],
     geom_rbound: wp.array2d[float],
@@ -1027,6 +1043,7 @@ def _nxn_broadphase(
     pair_gap: wp.array2d[float],
     nxn_geom_pair: wp.array[wp.vec2i],
     nxn_pairid: wp.array[wp.vec2i],
+    nxn_geom_pair_body: wp.array[wp.vec2i],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1049,26 +1066,27 @@ def _nxn_broadphase(
       if woke_in[0] == 0:
         return
 
+    if wp.static(enable_sleep):
+      bodies = nxn_geom_pair_body[elementid]
+      if wp.static(_skip_sleep_pair_body(incremental))(
+        body_awake_in,
+        body_awake_prev_in,
+        worldid,
+        bodies[0],
+        bodies[1],
+      ):
+        return
+
     geom = nxn_geom_pair[elementid]
     geom1 = geom[0]
     geom2 = geom[1]
+
     type1 = geom_type[geom1]
     type2 = geom_type[geom2]
 
     if wp.static(ngeom_dataid > 1):
       dataid_id = worldid % ngeom_dataid
       if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
-        return
-
-    if wp.static(enable_sleep):
-      if wp.static(_skip_sleep_pair(incremental))(
-        geom_bodyid,
-        body_awake_in,
-        body_awake_prev_in,
-        worldid,
-        geom1,
-        geom2,
-      ):
         return
 
     pairid = nxn_pairid[elementid]
@@ -1117,6 +1135,130 @@ def _nxn_broadphase(
         collision_pairid_out,
         collision_worldid_out,
       )
+
+  return kernel
+
+
+@cache_kernel
+def _nxn_broadphase_awake(
+  opt_broadphase_filter: int,
+  ngeom_aabb: int,
+  ngeom_rbound: int,
+  ngeom_margin: int,
+  ngeom_gap: int,
+  npair_margin: int,
+  npair_gap: int,
+  ngeom_dataid: int,
+  enable_speculative: bool = False,
+):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    geom_type: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_aabb: wp.array3d[wp.vec3],
+    geom_rbound: wp.array2d[float],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    nxn_geom_pair: wp.array[wp.vec2i],
+    nxn_pairid: wp.array[wp.vec2i],
+    nxn_treepair_adr: wp.array[int],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    nxn_awake_tp_count_in: wp.array[int],
+    nxn_awake_tp_id_in: wp.array2d[int],
+    nxn_awake_tp_prefix_in: wp.array2d[int],
+    naconmax_in: int,
+    # In:
+    geom_dx_in: wp.array2d[wp.vec3],
+    geom_sweep_in: wp.array2d[float],
+    nchunk_in: int,
+    # Data out:
+    ncollision_out: wp.array[int],
+    # Out:
+    collision_pair_out: wp.array[wp.vec2i],
+    collision_pairid_out: wp.array[wp.vec2i],
+    collision_worldid_out: wp.array[int],
+  ):
+    worldid, chunkid, lane = wp.tid()
+    n_tp = nxn_awake_tp_count_in[worldid]
+    if n_tp <= 0:
+      return
+    total = nxn_awake_tp_prefix_in[worldid, n_tp]
+    stride = nchunk_in * wp.block_dim()
+    offset = chunkid * wp.block_dim() + lane
+    for idx in range(offset, total, stride):
+      # Binary search per-world awake tree-pair prefix sums to map flat idx -> elementid.
+      lo = int(0)
+      hi = n_tp - 1
+      while lo < hi:
+        mid = (lo + hi + 1) >> 1
+        if nxn_awake_tp_prefix_in[worldid, mid] <= idx:
+          lo = mid
+        else:
+          hi = mid - 1
+      tp = nxn_awake_tp_id_in[worldid, lo]
+      elementid = nxn_treepair_adr[tp] + (idx - nxn_awake_tp_prefix_in[worldid, lo])
+      geom = nxn_geom_pair[elementid]
+      geom1 = geom[0]
+      geom2 = geom[1]
+      type1 = geom_type[geom1]
+      type2 = geom_type[geom2]
+
+      if wp.static(ngeom_dataid > 1):
+        dataid_id = worldid % ngeom_dataid
+        if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
+          continue
+
+      pairid = nxn_pairid[elementid]
+      if (
+        wp.static(
+          _broadphase_filter(
+            opt_broadphase_filter,
+            ngeom_aabb,
+            ngeom_rbound,
+            ngeom_margin,
+            ngeom_gap,
+            npair_margin,
+            npair_gap,
+            enable_speculative,
+          )
+        )(
+          geom_aabb,
+          geom_rbound,
+          geom_margin,
+          geom_gap,
+          pair_margin,
+          pair_gap,
+          geom_xpos_in,
+          geom_xquat_in,
+          geom_dx_in,
+          geom_sweep_in,
+          geom1,
+          geom2,
+          type1,
+          type2,
+          pairid[0],
+          worldid,
+        )
+        or pairid[1] >= 0
+      ):
+        _add_geom_pair(
+          naconmax_in,
+          geom1,
+          geom2,
+          type1,
+          type2,
+          worldid,
+          pairid,
+          ncollision_out,
+          collision_pair_out,
+          collision_pairid_out,
+          collision_worldid_out,
+        )
 
   return kernel
 
@@ -1199,6 +1341,7 @@ def nxn_broadphase(
   ctx: CollisionContext,
   awake_prev: Optional[wp.array] = None,
   woke: Optional[wp.array] = None,
+  update_awake_treepairs: bool = True,
 ):
   """Runs broadphase collision detection using a brute-force N-squared approach.
 
@@ -1222,6 +1365,56 @@ def nxn_broadphase(
   woke_in = woke if woke is not None else d.nacon
   enable_speculative, geom_dx_in, geom_sweep_in = _ensure_speculative_motion(m, d, ctx, incremental)
 
+  ntreepair = m.nxn_treepair_body.shape[0]
+  npair = m.nxn_geom_pair_filtered.shape[0]
+  if enable_sleep and not incremental and ntreepair > 0 and ntreepair <= d.nxn_awake_tp_id.shape[1] and npair > 0:
+    sleep.update_awake_treepairs(m, d, if_uninitialized=not update_awake_treepairs)
+    nchunk = max(1, min(-(-1024 // d.nworld), -(-npair // m.block_dim.nxn_broadphase)))
+    wp.launch_tiled(
+      _nxn_broadphase_awake(
+        m.opt.broadphase_filter,
+        m.geom_aabb.shape[0],
+        m.geom_rbound.shape[0],
+        m.geom_margin.shape[0],
+        m.geom_gap.shape[0],
+        m.pair_margin.shape[0],
+        m.pair_gap.shape[0],
+        m.geom_dataid.shape[0],
+        enable_speculative,
+      ),
+      dim=(d.nworld, nchunk),
+      block_dim=m.block_dim.nxn_broadphase,
+      inputs=[
+        m.geom_type,
+        m.geom_dataid,
+        m.geom_aabb,
+        m.geom_rbound,
+        m.geom_margin,
+        m.geom_gap,
+        m.pair_margin,
+        m.pair_gap,
+        m.nxn_geom_pair_filtered,
+        m.nxn_pairid_filtered,
+        m.nxn_treepair_adr,
+        d.geom_xpos,
+        d.geom_xquat,
+        d.nxn_awake_tp_count,
+        d.nxn_awake_tp_id,
+        d.nxn_awake_tp_prefix,
+        d.naconmax,
+        geom_dx_in,
+        geom_sweep_in,
+        nchunk,
+      ],
+      outputs=[
+        d.ncollision,
+        ctx.collision_pair,
+        ctx.collision_pairid,
+        ctx.collision_worldid,
+      ],
+    )
+    return
+
   kernel = _nxn_broadphase(
     m.opt.broadphase_filter,
     m.geom_aabb.shape[0],
@@ -1244,7 +1437,6 @@ def nxn_broadphase(
     max_blocks=8 * block_size * min_grid_size // m.block_dim.nxn_broadphase,
     inputs=[
       m.geom_type,
-      m.geom_bodyid,
       m.geom_dataid,
       m.geom_aabb,
       m.geom_rbound,
@@ -1254,6 +1446,7 @@ def nxn_broadphase(
       m.pair_gap,
       m.nxn_geom_pair_filtered,
       m.nxn_pairid_filtered,
+      m.nxn_geom_pair_body,
       d.geom_xpos,
       d.geom_xquat,
       d.body_awake,
@@ -1361,6 +1554,7 @@ def collision(
   awake_prev: Optional[wp.array] = None,
   woke: Optional[wp.array] = None,
   sort_contacts: bool = True,
+  update_awake_treepairs: bool = True,
 ):
   """Runs the full collision detection pipeline.
 
@@ -1410,7 +1604,7 @@ def collision(
       d.contact.vert.fill_(wp.vec2i(-1, -1))
 
   if m.opt.broadphase == BroadphaseType.NXN:
-    nxn_broadphase(m, d_col, ctx, awake_prev, woke=woke)
+    nxn_broadphase(m, d_col, ctx, awake_prev, woke=woke, update_awake_treepairs=update_awake_treepairs)
   else:
     sap_broadphase(m, d_col, ctx, awake_prev, woke=woke)
 

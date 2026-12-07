@@ -181,7 +181,7 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
       edge_localid = geom.graphadr + 2 + 2 * numvert
       prev = int(-1)
       imax = wp.where(geom.index > -1, geom.index, 0)
-      max_dist = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + imax]])
+      max_dist = wp.dot(local_dir, geom.graphvert[geom.vertadr + imax])
 
       # hillclimb until no change
       while imax != prev:
@@ -202,7 +202,7 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
               near[k] = -1
           near_dist = wp.vec4()
           for k in range(4):
-            near_dist[k] = wp.dot(local_dir, geom.vert[geom.vertadr + geom.graph[vert_globalid + wp.max(near[k], 0)]])
+            near_dist[k] = wp.dot(local_dir, geom.graphvert[geom.vertadr + wp.max(near[k], 0)])
           for k in range(4):
             if near[k] >= 0 and near_dist[k] > max_dist:
               imax = near[k]
@@ -211,7 +211,7 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
 
       sp.cached_index = imax
       sp.vertex_index = geom.graph[vert_globalid + imax]
-      sp.point = geom.vert[geom.vertadr + sp.vertex_index]
+      sp.point = geom.graphvert[geom.vertadr + imax]
 
     sp.point = geom.rot @ sp.point + geom.pos
   elif geomtype == GeomType.HFIELD:

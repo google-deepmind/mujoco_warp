@@ -22,6 +22,7 @@ from mujoco_warp._src import math
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
 from mujoco_warp._src import types
+from mujoco_warp._src import util_misc
 from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.island import ROW_CLASSES
 from mujoco_warp._src.island import ROW_CONTACT
@@ -39,8 +40,10 @@ from mujoco_warp._src.island import rows_tendon_tree
 from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
@@ -49,6 +52,89 @@ from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import side_stream
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
+
+
+@wp.func
+def _tendon_awake(
+  # Model:
+  dof_treeid: wp.array[int],
+  ten_J_colind: wp.array[int],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  rowadr: int,
+  rownnz: int,
+) -> bool:
+  for i in range(rownnz):
+    t = dof_treeid[ten_J_colind[rowadr + i]]
+    if t >= 0 and tree_awake_in[worldid, t] == 1:
+      return True
+  return False
+
+
+@wp.func
+def _body_pair_awake(
+  # Model:
+  body_treeid: wp.array[int],
+  # Data in:
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  body1: int,
+  body2: int,
+) -> bool:
+  awake1 = body_treeid[body1] >= 0 and body_awake_in[worldid, body1] == SleepState.AWAKE
+  awake2 = body_treeid[body2] >= 0 and body_awake_in[worldid, body2] == SleepState.AWAKE
+  return awake1 or awake2
+
+
+@wp.func
+def _flex_nodes_awake(
+  # Model:
+  body_treeid: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_nodenum: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  # Data in:
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  flexid: int,
+) -> bool:
+  nadr = flex_nodeadr[flexid]
+  for j in range(flex_nodenum[flexid]):
+    b = flex_nodebodyid[nadr + j]
+    if body_treeid[b] >= 0 and body_awake_in[worldid, b] == SleepState.AWAKE:
+      return True
+  return False
+
+
+@wp.func
+def _flex_awake(
+  # Model:
+  body_treeid: wp.array[int],
+  flex_interp: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_nodenum: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_vertnum: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  # Data in:
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  flexid: int,
+) -> bool:
+  if flex_interp[flexid] != 0:
+    return _flex_nodes_awake(body_treeid, flex_nodeadr, flex_nodenum, flex_nodebodyid, body_awake_in, worldid, flexid)
+  vadr = flex_vertadr[flexid]
+  for j in range(flex_vertnum[flexid]):
+    b = flex_vertbodyid[vadr + j]
+    if body_treeid[b] >= 0 and body_awake_in[worldid, b] == SleepState.AWAKE:
+      return True
+  return False
 
 
 @wp.kernel
@@ -338,7 +424,7 @@ def _reject_contact_efc(
 
 
 @cache_kernel
-def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -351,6 +437,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     body_weldid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_treeid: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
     jnt_type: wp.array[int],
     jnt_dofadr: wp.array[int],
@@ -374,6 +461,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     site_xpos_in: wp.array2d[wp.vec3],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
+    body_awake_in: wp.array2d[int],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
     subtree_linvel_in: wp.array2d[wp.vec3],
@@ -414,23 +502,26 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
     if not eq_active_in[worldid, eqid]:
       return
 
+    obj1id = eq_obj1id[eqid]
+    obj2id = eq_obj2id[eqid]
+    is_site = nsite > 0 and eq_objtype[eqid] == types.ObjType.SITE
+    body1 = site_bodyid[obj1id] if is_site else obj1id
+    body2 = site_bodyid[obj2id] if is_site else obj2id
+
+    if wp.static(enable_sleep):
+      if not _body_pair_awake(body_treeid, body_awake_in, worldid, body1, body2):
+        return
+
     rows_tree0 = int(-1)
     rows_tree1 = int(-1)
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3f(data[0], data[1], data[2])
     anchor2 = wp.vec3f(data[3], data[4], data[5])
 
-    obj1id = eq_obj1id[eqid]
-    obj2id = eq_obj2id[eqid]
-
-    if nsite > 0 and eq_objtype[eqid] == types.ObjType.SITE:
-      body1 = site_bodyid[obj1id]
-      body2 = site_bodyid[obj2id]
+    if is_site:
       pos1 = site_xpos_in[worldid, obj1id]
       pos2 = site_xpos_in[worldid, obj2id]
     else:
-      body1 = obj1id
-      body2 = obj2id
       pos1 = xpos_in[worldid, body1] + math.quat_to_mat(xquat_in[worldid, body1]) @ anchor1
       pos2 = xpos_in[worldid, body2] + math.quat_to_mat(xquat_in[worldid, body2]) @ anchor2
 
@@ -726,7 +817,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -736,6 +827,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
     qpos0: wp.array2d[float],
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     dof_invweight0: wp.array2d[float],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
@@ -747,6 +839,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
@@ -787,6 +880,12 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
     rows_tree1 = int(-1)
     jntid_1 = eq_obj1id[eqid]
     jntid_2 = eq_obj2id[eqid]
+
+    if wp.static(enable_sleep):
+      s1 = body_awake_in[worldid, jnt_bodyid[jntid_1]]
+      s2 = body_awake_in[worldid, jnt_bodyid[jntid_2]] if jntid_2 >= 0 else SleepState.STATIC
+      if s1 != SleepState.AWAKE and s2 != SleepState.AWAKE:
+        return
 
     rownnz = int(0)
     rowadr = int(0)
@@ -862,9 +961,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
       dofadr2 = jnt_dofadr[jntid_2]
       dif = qpos_in[worldid, qposadr2] - qpos0[qpos0_id, qposadr2]
 
-      # Horner's method for polynomials
-      rhs = data[0] + dif * (data[1] + dif * (data[2] + dif * (data[3] + dif * data[4])))
-      deriv_2 = data[1] + dif * (2.0 * data[2] + dif * (3.0 * data[3] + dif * 4.0 * data[4]))
+      rhs, deriv_2 = util_misc.equality_polynomial(data, dif)
 
       pos = qpos_in[worldid, qposadr1] - qpos0[qpos0_id, qposadr1] - rhs
       Jqvel = qvel_in[worldid, dofadr1] - qvel_in[worldid, dofadr2] * deriv_2
@@ -916,13 +1013,14 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_treeid: wp.array[int],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
     eq_solref: wp.array2d[wp.vec2],
@@ -939,6 +1037,7 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     eq_active_in: wp.array2d[bool],
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
@@ -993,6 +1092,13 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     rowadr2 = int(0)
     if rownnz2 > 0:
       rowadr2 = ten_J_rowadr[obj2id]
+
+    if wp.static(enable_sleep):
+      awake = _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, rowadr1, rownnz1)
+      if not awake and rownnz2 > 0:
+        awake = _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, rowadr2, rownnz2)
+      if not awake:
+        return
 
     # tendon2's columns are reserved even if deriv is 0, so the row is allocated before the
     # equality parameters are loaded; efc_J_rownnz is set from the nonzeros actually written
@@ -1076,13 +1182,8 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
       pos2 = ten_length_in[worldid, obj2id] - tendon_length0[tendon_length0_id, obj2id]
 
-      dif = pos2
-      dif2 = dif * dif
-      dif3 = dif2 * dif
-      dif4 = dif3 * dif
-
-      pos = pos1 - (data[0] + data[1] * dif + data[2] * dif2 + data[3] * dif3 + data[4] * dif4)
-      deriv = data[1] + 2.0 * data[2] * dif + 3.0 * data[3] * dif2 + 4.0 * data[4] * dif3
+      rhs, deriv = util_misc.equality_polynomial(data, pos2)
+      pos = pos1 - rhs
     else:
       invweight = tendon_invweight0[tendon_invweight0_id, obj1id]
       pos = pos1 - data[0]
@@ -1155,12 +1256,20 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_flex_alloc(is_sparse: bool, newton: bool):
+def _equality_flex_alloc(is_sparse: bool, newton: bool, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
+    body_treeid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_nodenum: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_vertnum: wp.array[int],
     flex_edgeadr: wp.array[int],
     flex_edgenum: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_vertbodyid: wp.array[int],
     flexedge_J_rownnz: wp.array[int],
     eq_obj1id: wp.array[int],
     eq_flex_adr: wp.array[int],
@@ -1169,6 +1278,7 @@ def _equality_flex_alloc(is_sparse: bool, newton: bool):
     flexedge_efcadr: wp.array[int],
     # Data in:
     eq_active_in: wp.array2d[bool],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # Data out:
@@ -1192,6 +1302,21 @@ def _equality_flex_alloc(is_sparse: bool, newton: bool):
       return
 
     flexid = eq_obj1id[eqid]
+    if wp.static(enable_sleep):
+      if not _flex_awake(
+        body_treeid,
+        flex_interp,
+        flex_nodeadr,
+        flex_nodenum,
+        flex_vertadr,
+        flex_vertnum,
+        flex_nodebodyid,
+        flex_vertbodyid,
+        body_awake_in,
+        worldid,
+        flexid,
+      ):
+        return
     nrow = flex_efcnum[flexid]
     if nrow == 0:
       return
@@ -1364,7 +1489,7 @@ def _equality_flex(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -1377,6 +1502,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     body_weldid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_treeid: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
     jnt_type: wp.array[int],
     jnt_dofadr: wp.array[int],
@@ -1401,6 +1527,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     site_xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
+    body_awake_in: wp.array2d[int],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
     subtree_linvel_in: wp.array2d[wp.vec3],
@@ -1446,6 +1573,12 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     obj1id = eq_obj1id[eqid]
     obj2id = eq_obj2id[eqid]
+    body1 = site_bodyid[obj1id] if is_site else obj1id
+    body2 = site_bodyid[obj2id] if is_site else obj2id
+
+    if wp.static(enable_sleep):
+      if not _body_pair_awake(body_treeid, body_awake_in, worldid, body1, body2):
+        return
 
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3(data[0], data[1], data[2])
@@ -1454,8 +1587,6 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
     torquescale = data[10]
 
     if is_site:
-      body1 = site_bodyid[obj1id]
-      body2 = site_bodyid[obj2id]
       pos1 = site_xpos_in[worldid, obj1id]
       pos2 = site_xpos_in[worldid, obj2id]
 
@@ -1464,8 +1595,6 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
       quat1 = math.quat_inv(qfull1)
 
     else:
-      body1 = obj1id
-      body2 = obj2id
       xquat1 = xquat_in[worldid, body1]
       xquat2 = xquat_in[worldid, body2]
       pos1 = xpos_in[worldid, body1] + math.quat_to_mat(xquat1) @ anchor2
@@ -1868,7 +1997,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -1879,6 +2008,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     body_rootid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_treeid: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
     dof_bodyid: wp.array[int],
     flex_interp: wp.array[int],
@@ -1905,6 +2035,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     eq_active_in: wp.array2d[bool],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     flexnode_xpos_in: wp.array2d[wp.vec3],
@@ -1941,6 +2072,11 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     if order == 0:
       return
 
+    nstart = flex_nodeadr[f]
+    if wp.static(enable_sleep):
+      if not _flex_nodes_awake(body_treeid, flex_nodeadr, flex_nodenum, flex_nodebodyid, body_awake_in, worldid, f):
+        return
+
     # nodes per cell
     npc = wp.where(order < 0, 4, 8)
 
@@ -1954,7 +2090,6 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     cx = cellnum[0]
     cy = cellnum[1]
     cz = cellnum[2]
-    nstart = flex_nodeadr[f]
     ny_g = cy + 1
     nz_g = cz + 1
 
@@ -2201,7 +2336,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
 
 
 @cache_kernel
-def _friction_dof(is_sparse: bool, is_discrete: bool = False):
+def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool = False):
   # sparse Newton adds these rows to the Hessian diagonal directly, so they get no JTDAJ block
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -2210,12 +2345,14 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_bodyid: wp.array[int],
     dof_solref: wp.array2d[wp.vec2],
     dof_solimp: wp.array2d[vec5],
     dof_frictionloss: wp.array2d[float],
     dof_invweight0: wp.array2d[float],
     # Data in:
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
@@ -2251,6 +2388,11 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
     if dof_frictionloss[dof_frictionloss_id, dofid] <= 0.0:
       dof_frictionadr_out[worldid, dofid] = -1
       return
+
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, dof_bodyid[dofid]] == SleepState.ASLEEP:
+        dof_frictionadr_out[worldid, dofid] = -1
+        return
 
     rows_tree0 = int(-1)
     rows_tree1 = int(-1)
@@ -2346,13 +2488,14 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_treeid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
@@ -2363,6 +2506,7 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qvel_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
@@ -2408,6 +2552,10 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     if rownnz_tenJ == 0:
       return
 
+    rowadr_tenJ = ten_J_rowadr[tenid]
+    if wp.static(enable_sleep):
+      if not _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, rowadr_tenJ, rownnz_tenJ):
+        return
     rowadr_efc = int(0)
     if wp.static(is_sparse):
       if not island_cursor_out:
@@ -2456,7 +2604,6 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
     Jqvel = float(0.0)
 
-    rowadr_tenJ = ten_J_rowadr[tenid]
     if wp.static(is_sparse):
       efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, rownnz_tenJ)
       efc_J_rowadr_out[worldid, efcid] = rowadr_efc
@@ -2566,7 +2713,7 @@ def _contact_ndim(cone_type: types.ConeType, flg_adhesion: bool, flg_speculative
 
 
 @cache_kernel
-def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2575,6 +2722,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
     opt_disableflags: int,
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     jnt_solref: wp.array2d[wp.vec2],
     jnt_solimp: wp.array2d[vec5],
     jnt_range: wp.array2d[wp.vec2],
@@ -2584,6 +2732,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
@@ -2615,6 +2764,9 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
   ):
     worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_slide_hinge_adr[jntlimitedid]
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, jnt_bodyid[jntid]] == SleepState.ASLEEP:
+        return
     jnt_range_id = worldid % jnt_range.shape[0]
     jntrange = jnt_range[jnt_range_id, jntid]
 
@@ -2735,7 +2887,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False)
 
 
 @cache_kernel
-def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2744,6 +2896,7 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
     opt_disableflags: int,
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     jnt_solref: wp.array2d[wp.vec2],
     jnt_solimp: wp.array2d[vec5],
     jnt_range: wp.array2d[wp.vec2],
@@ -2753,6 +2906,7 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
+    body_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
@@ -2784,6 +2938,9 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
   ):
     worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_ball_adr[jntlimitedid]
+    if wp.static(enable_sleep):
+      if body_awake_in[worldid, jnt_bodyid[jntid]] == SleepState.ASLEEP:
+        return
     qposadr = jnt_qposadr[jntid]
 
     qpos = qpos_in[worldid]
@@ -2918,13 +3075,14 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False):
 
 
 @cache_kernel
-def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
+def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     nv: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_treeid: wp.array[int],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
@@ -2938,6 +3096,7 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     qvel_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
@@ -2988,6 +3147,10 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False):
     rownnz_tenJ = ten_J_rownnz[tenid]
     if rownnz_tenJ == 0:
       return
+
+    if wp.static(enable_sleep):
+      if not _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, ten_J_rowadr[tenid], rownnz_tenJ):
+        return
 
     blkadr_efc = int(0)
     if wp.static(is_sparse):
@@ -6053,13 +6216,14 @@ def _make_rows(
   """
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   # island order: the equality and friction rows' counts per island (MuJoCo's island_ne, island_nf)
   island_ne = d.island_ne if island_cursor is not None else None
   island_nf = d.island_nf if island_cursor is not None else None
   if not (m.opt.disableflags & types.DisableBit.CONSTRAINT):
     if contacts is not True and not (m.opt.disableflags & types.DisableBit.EQUALITY):
       wp.launch(
-        _equality_connect(m.is_sparse, newton, is_discrete),
+        _equality_connect(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.eq_connect_adr.size),
         inputs=[
           m.nv,
@@ -6071,6 +6235,7 @@ def _make_rows(
           m.body_weldid,
           m.body_dofnum,
           m.body_dofadr,
+          m.body_treeid,
           m.body_invweight0,
           m.jnt_type,
           m.jnt_dofadr,
@@ -6093,6 +6258,7 @@ def _make_rows(
           d.site_xpos,
           d.subtree_com,
           d.cdof,
+          d.body_awake,
           d.cvel,
           d.cdof_dot,
           d.subtree_linvel,
@@ -6127,7 +6293,7 @@ def _make_rows(
         ],
       )
       wp.launch(
-        _equality_weld(m.is_sparse, newton, is_discrete),
+        _equality_weld(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.eq_wld_adr.size),
         inputs=[
           m.nv,
@@ -6139,6 +6305,7 @@ def _make_rows(
           m.body_weldid,
           m.body_dofnum,
           m.body_dofadr,
+          m.body_treeid,
           m.body_invweight0,
           m.jnt_type,
           m.jnt_dofadr,
@@ -6162,6 +6329,7 @@ def _make_rows(
           d.site_xquat,
           d.subtree_com,
           d.cdof,
+          d.body_awake,
           d.cvel,
           d.cdof_dot,
           d.subtree_linvel,
@@ -6196,7 +6364,7 @@ def _make_rows(
         ],
       )
       wp.launch(
-        _equality_joint(m.is_sparse, newton, is_discrete),
+        _equality_joint(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.eq_jnt_adr.size),
         inputs=[
           m.nv,
@@ -6205,6 +6373,7 @@ def _make_rows(
           m.qpos0,
           m.jnt_qposadr,
           m.jnt_dofadr,
+          m.jnt_bodyid,
           m.dof_invweight0,
           m.eq_obj1id,
           m.eq_obj2id,
@@ -6215,6 +6384,7 @@ def _make_rows(
           d.qpos,
           d.qvel,
           d.eq_active,
+          d.body_awake,
           d.njmax,
           d.njmax_nnz,
           m.dof_treeid,
@@ -6246,12 +6416,13 @@ def _make_rows(
         ],
       )
       wp.launch(
-        _equality_tendon(m.is_sparse, newton, is_discrete),
+        _equality_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.eq_ten_adr.size),
         inputs=[
           m.nv,
           m.opt.timestep,
           m.opt.disableflags,
+          m.dof_treeid,
           m.eq_obj1id,
           m.eq_obj2id,
           m.eq_solref,
@@ -6267,6 +6438,7 @@ def _make_rows(
           d.eq_active,
           d.ten_J,
           d.ten_length,
+          d.tree_awake,
           d.njmax,
           d.njmax_nnz,
           m.dof_treeid,
@@ -6301,11 +6473,19 @@ def _make_rows(
       if m.nflex > 0:
         flex_block = wp.empty((d.nworld, m.eq_flex_adr.size), dtype=wp.vec3i)
         wp.launch(
-          _equality_flex_alloc(m.is_sparse, newton),
+          _equality_flex_alloc(m.is_sparse, newton, enable_sleep),
           dim=(d.nworld, m.eq_flex_adr.size),
           inputs=[
+            m.body_treeid,
+            m.flex_interp,
+            m.flex_nodeadr,
+            m.flex_nodenum,
+            m.flex_vertadr,
+            m.flex_vertnum,
             m.flex_edgeadr,
             m.flex_edgenum,
+            m.flex_nodebodyid,
+            m.flex_vertbodyid,
             m.flexedge_J_rownnz,
             m.eq_obj1id,
             m.eq_flex_adr,
@@ -6313,6 +6493,7 @@ def _make_rows(
             m.flex_efcnnz,
             m.flexedge_efcadr,
             d.eq_active,
+            d.body_awake,
             d.njmax,
             d.njmax_nnz,
           ],
@@ -6364,7 +6545,7 @@ def _make_rows(
 
         if m.eq_flexstrain_adr.size:
           wp.launch(
-            _equality_flexstrain(m.is_sparse, newton, is_discrete),
+            _equality_flexstrain(m.is_sparse, newton, is_discrete, enable_sleep),
             dim=(d.nworld, m.eq_flexstrain_adr.size),
             inputs=[
               m.nv,
@@ -6374,6 +6555,7 @@ def _make_rows(
               m.body_rootid,
               m.body_dofnum,
               m.body_dofadr,
+              m.body_treeid,
               m.body_invweight0,
               m.dof_bodyid,
               m.flex_interp,
@@ -6399,6 +6581,7 @@ def _make_rows(
               d.eq_active,
               d.subtree_com,
               d.cdof,
+              d.body_awake,
               d.njmax,
               d.njmax_nnz,
               d.flexnode_xpos,
@@ -6428,17 +6611,19 @@ def _make_rows(
 
     if contacts is not True and not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
       wp.launch(
-        _friction_dof(m.is_sparse, is_discrete),
+        _friction_dof(m.is_sparse, is_discrete, enable_sleep),
         dim=(d.nworld, m.nv),
         inputs=[
           m.nv,
           m.opt.timestep,
           m.opt.disableflags,
+          m.dof_bodyid,
           m.dof_solref,
           m.dof_solimp,
           m.dof_frictionloss,
           m.dof_invweight0,
           d.qvel,
+          d.body_awake,
           d.njmax,
           d.njmax_nnz,
           m.dof_treeid,
@@ -6469,12 +6654,13 @@ def _make_rows(
       )
 
       wp.launch(
-        _friction_tendon(m.is_sparse, newton, is_discrete),
+        _friction_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.ntendon),
         inputs=[
           m.nv,
           m.opt.timestep,
           m.opt.disableflags,
+          m.dof_treeid,
           m.ten_J_rownnz,
           m.ten_J_rowadr,
           m.ten_J_colind,
@@ -6484,6 +6670,7 @@ def _make_rows(
           m.tendon_invweight0,
           d.qvel,
           d.ten_J,
+          d.tree_awake,
           d.njmax,
           d.njmax_nnz,
           m.dof_treeid,
@@ -6518,7 +6705,7 @@ def _make_rows(
     # limit
     if contacts is not True and not (m.opt.disableflags & types.DisableBit.LIMIT):
       wp.launch(
-        _limit_ball(m.is_sparse, newton, is_discrete),
+        _limit_ball(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.jnt_limited_ball_adr.size),
         inputs=[
           m.nv,
@@ -6526,6 +6713,7 @@ def _make_rows(
           m.opt.disableflags,
           m.jnt_qposadr,
           m.jnt_dofadr,
+          m.jnt_bodyid,
           m.jnt_solref,
           m.jnt_solimp,
           m.jnt_range,
@@ -6534,6 +6722,7 @@ def _make_rows(
           m.jnt_limited_ball_adr,
           d.qpos,
           d.qvel,
+          d.body_awake,
           d.njmax,
           d.njmax_nnz,
           m.dof_treeid,
@@ -6565,7 +6754,7 @@ def _make_rows(
       )
 
       wp.launch(
-        _limit_slide_hinge(m.is_sparse, newton, is_discrete),
+        _limit_slide_hinge(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.jnt_limited_slide_hinge_adr.size),
         inputs=[
           m.nv,
@@ -6573,6 +6762,7 @@ def _make_rows(
           m.opt.disableflags,
           m.jnt_qposadr,
           m.jnt_dofadr,
+          m.jnt_bodyid,
           m.jnt_solref,
           m.jnt_solimp,
           m.jnt_range,
@@ -6581,6 +6771,7 @@ def _make_rows(
           m.jnt_limited_slide_hinge_adr,
           d.qpos,
           d.qvel,
+          d.body_awake,
           d.njmax,
           d.njmax_nnz,
           m.dof_treeid,
@@ -6612,12 +6803,13 @@ def _make_rows(
       )
 
       wp.launch(
-        _limit_tendon(m.is_sparse, newton, is_discrete),
+        _limit_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
         dim=(d.nworld, m.tendon_limited_adr.size),
         inputs=[
           m.nv,
           m.opt.timestep,
           m.opt.disableflags,
+          m.dof_treeid,
           m.ten_J_rownnz,
           m.ten_J_rowadr,
           m.ten_J_colind,
@@ -6630,6 +6822,7 @@ def _make_rows(
           d.qvel,
           d.ten_J,
           d.ten_length,
+          d.tree_awake,
           d.njmax,
           d.njmax_nnz,
           m.dof_treeid,
@@ -7204,7 +7397,7 @@ def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool, flg
 
 
 @cache_kernel
-def _island_discover_sources(ntree: int, chunk: int):
+def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
   """Islands from a world's active non-contact constraints, a block per world, without their rows.
 
   As mj_island reads the constraints: each active source's trees are merged and its rows counted
@@ -7221,8 +7414,10 @@ def _island_discover_sources(ntree: int, chunk: int):
     body_treeid: wp.array[int],
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
     jnt_range: wp.array2d[wp.vec2],
     jnt_margin: wp.array2d[float],
+    dof_bodyid: wp.array[int],
     dof_treeid: wp.array[int],
     dof_frictionloss: wp.array2d[float],
     site_bodyid: wp.array[int],
@@ -7246,6 +7441,8 @@ def _island_discover_sources(ntree: int, chunk: int):
     qpos_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
     ten_length_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    body_awake_in: wp.array2d[int],
     # In:
     sources: _vec9i,
     # Data out:
@@ -7288,15 +7485,31 @@ def _island_discover_sources(ntree: int, chunk: int):
         tree0 = body_treeid[body0]
         tree1 = body_treeid[body1]
         nrow = wp.where(kind == 0, 3, 6)
+        # the row kernels' tests: MuJoCo makes no rows of constraints whose trees all sleep
+        if wp.static(enable_sleep):
+          active = active and _body_pair_awake(body_treeid, body_awake_in, worldid, body0, body1)
       elif active and kind == 2:
         eqid = eq_jnt_adr[i]
         active = eq_active_in[worldid, eqid]
         tree0 = dof_treeid[jnt_dofadr[eq_obj1id[eqid]]]
         if eq_obj2id[eqid] >= 0:
           tree1 = dof_treeid[jnt_dofadr[eq_obj2id[eqid]]]
+        if wp.static(enable_sleep):
+          s1 = body_awake_in[worldid, jnt_bodyid[eq_obj1id[eqid]]]
+          s2 = body_awake_in[worldid, jnt_bodyid[eq_obj2id[eqid]]] if eq_obj2id[eqid] >= 0 else SleepState.STATIC
+          active = active and (s1 == SleepState.AWAKE or s2 == SleepState.AWAKE)
       elif active and kind == 3:
         eqid = eq_ten_adr[i]
         active = eq_active_in[worldid, eqid]
+        if wp.static(enable_sleep):
+          ten1 = eq_obj1id[eqid]
+          ten2 = eq_obj2id[eqid]
+          awake = _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, ten_J_rowadr[ten1], ten_J_rownnz[ten1])
+          if ten2 >= 0:
+            awake = awake or _tendon_awake(
+              dof_treeid, ten_J_colind, tree_awake_in, worldid, ten_J_rowadr[ten2], ten_J_rownnz[ten2]
+            )
+          active = active and awake
         if active:
           # as _equality_tendon: the second tendon's tree if the first spans no DOF
           tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, eq_obj1id[eqid])
@@ -7326,10 +7539,14 @@ def _island_discover_sources(ntree: int, chunk: int):
           )
       elif active and kind == 4:
         active = dof_frictionloss[worldid % dof_frictionloss.shape[0], i] > 0.0
+        if wp.static(enable_sleep):
+          active = active and body_awake_in[worldid, dof_bodyid[i]] != SleepState.ASLEEP
         tree0 = dof_treeid[i]
         rowclass = ROW_OTHER
       elif active and kind == 5:
         active = tendon_frictionloss[worldid % tendon_frictionloss.shape[0], i] > 0.0
+        if wp.static(enable_sleep):
+          active = active and _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, ten_J_rowadr[i], ten_J_rownnz[i])
         if active:
           tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, i)
           rows_discover_tendon(
@@ -7338,14 +7555,18 @@ def _island_discover_sources(ntree: int, chunk: int):
         rowclass = ROW_OTHER
       elif active and kind == 6:
         jntid = jnt_limited_slide_hinge_adr[i]
+        if wp.static(enable_sleep):
+          active = body_awake_in[worldid, jnt_bodyid[jntid]] != SleepState.ASLEEP
         qpos = qpos_in[worldid, jnt_qposadr[jntid]]
         jntrange = jnt_range[worldid % jnt_range.shape[0], jntid]
         nrow = _limit_rows(qpos - jntrange[0], jntrange[1] - qpos, jnt_margin[worldid % jnt_margin.shape[0], jntid])
-        active = nrow > 0
+        active = active and nrow > 0
         tree0 = dof_treeid[jnt_dofadr[jntid]]
         rowclass = ROW_OTHER
       elif active and kind == 7:
         jntid = jnt_limited_ball_adr[i]
+        if wp.static(enable_sleep):
+          active = body_awake_in[worldid, jnt_bodyid[jntid]] != SleepState.ASLEEP
         qposadr = jnt_qposadr[jntid]
         quat = wp.quat(
           qpos_in[worldid, qposadr], qpos_in[worldid, qposadr + 1], qpos_in[worldid, qposadr + 2], qpos_in[worldid, qposadr + 3]
@@ -7353,7 +7574,7 @@ def _island_discover_sources(ntree: int, chunk: int):
         axis, pos = _limit_ball_dist(
           quat, jnt_range[worldid % jnt_range.shape[0], jntid], jnt_margin[worldid % jnt_margin.shape[0], jntid]
         )
-        active = pos < 0.0
+        active = active and pos < 0.0
         tree0 = dof_treeid[jnt_dofadr[jntid]]
         rowclass = ROW_OTHER
       elif active:
@@ -7362,6 +7583,10 @@ def _island_discover_sources(ntree: int, chunk: int):
         tenrange = tendon_range[worldid % tendon_range.shape[0], tenid]
         nrow = _limit_rows(length - tenrange[0], tenrange[1] - length, tendon_margin[worldid % tendon_margin.shape[0], tenid])
         active = nrow > 0
+        if wp.static(enable_sleep):
+          active = active and _tendon_awake(
+            dof_treeid, ten_J_colind, tree_awake_in, worldid, ten_J_rowadr[tenid], ten_J_rownnz[tenid]
+          )
         if active:
           tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tenid)
           rows_discover_tendon(
@@ -7441,14 +7666,16 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
       )
   if sum(int(x) for x in sources):
     wp.launch_tiled(
-      _island_discover_sources(m.ntree, island._SCAN_CHUNK),
+      _island_discover_sources(m.ntree, island._SCAN_CHUNK, bool(m.opt.enableflags & EnableBit.SLEEP)),
       dim=d.nworld,
       inputs=[
         m.body_treeid,
         m.jnt_qposadr,
         m.jnt_dofadr,
+        m.jnt_bodyid,
         m.jnt_range,
         m.jnt_margin,
+        m.dof_bodyid,
         m.dof_treeid,
         m.dof_frictionloss,
         m.site_bodyid,
@@ -7471,6 +7698,8 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
         d.qpos,
         d.eq_active,
         d.ten_length,
+        d.tree_awake,
+        d.body_awake,
         sources,
       ],
       outputs=outputs,
@@ -7536,16 +7765,18 @@ def make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool):
 
 
 @cache_kernel
-def _regularize_constraint(is_sparse: bool, flg_adhesion: bool):
+def _regularize_constraint(is_sparse: bool, flg_adhesion: bool, enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
     nv: int,
+    dof_treeid: wp.array[int],
     M_rownnz: wp.array[int],
     M_rowadr: wp.array[int],
     # Data in:
     nefc_in: wp.array[int],
     M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     qH_in: wp.array2d[float],
     # In:
     type_in: wp.array2d[int],
@@ -7585,6 +7816,9 @@ def _regularize_constraint(is_sparse: bool, flg_adhesion: bool):
       if J == 0.0:
         continue
       c = J_colind_in[worldid, 0, rowadr + a] if wp.static(is_sparse) else a
+      if wp.static(enable_sleep):
+        if tree_awake_in[worldid, dof_treeid[c]] == 0:
+          continue
       diag_adr = M_rowadr[c] + M_rownnz[c] - 1
       Mdiag = M_in[worldid, diag_adr]
       qHdiag = qH_in[worldid, diag_adr]
@@ -7617,14 +7851,16 @@ def _regularize_constraint(is_sparse: bool, flg_adhesion: bool):
 def regularize_constraint(m: types.Model, d: types.Data):
   """Regularizes constraints against effective metric (discrete integrator)."""
   wp.launch(
-    _regularize_constraint(m.is_sparse, m.flg_adhesion),
+    _regularize_constraint(m.is_sparse, m.flg_adhesion, bool(m.opt.enableflags & types.EnableBit.SLEEP)),
     dim=(d.nworld, d.njmax),
     inputs=[
       m.nv,
+      m.dof_treeid,
       m.M_rownnz,
       m.M_rowadr,
       d.nefc,
       d.M,
+      d.tree_awake,
       d.qH,
       d.efc.type,
       d.efc.id,
