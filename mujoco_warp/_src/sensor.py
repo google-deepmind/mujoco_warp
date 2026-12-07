@@ -1365,7 +1365,7 @@ def sensor_pos(m: Model, d: Data, skip_energy_pos: bool = False, skip_energy_vel
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
-  if (m.nhistory > 0 or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_pos_adr.size > 0:
+  if (m.has_sensor_history or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_pos_adr.size > 0:
     sensor_compute, sensor_active = history.schedule_sensor_stage(m, d, m.sensor_stage_pos_adr)
   else:
     sensor_compute = wp.empty((0, 0), dtype=bool)
@@ -1889,28 +1889,32 @@ def _compute_sensor_vel(
   out_adr: wp.array2d[int],
   sensordata_out: wp.array2d[float],
   sensor_active: wp.array[int],
+  skip_subtree_vel: bool = False,
   force_subtree_vel: bool = False,
+  body_mom: Optional[wp.array] = None,
 ):
-  if force_subtree_vel:
-    smooth.subtree_vel(m, d)
-  elif m.sensor_subtree_vel:
-    body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+  if not skip_subtree_vel:
+    if force_subtree_vel:
+      smooth.subtree_vel(m, d)
+    elif m.sensor_subtree_vel:
+      if body_mom is None:
+        body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
 
-    def _run_subtree_vel():
-      smooth.subtree_vel(m, d, body_mom=body_mom)
+      def _run_subtree_vel():
+        smooth.subtree_vel(m, d, body_mom=body_mom)
 
-    if m.opt.graph_conditional and sensor_active.size > 0:
-      cond = wp.zeros(1, dtype=int)
-      subtree_mask = wp.uint64((1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM)))
-      wp.launch(
-        _any_active_type,
-        dim=m.nsensor,
-        inputs=[m.sensor_type, subtree_mask, sensor_active],
-        outputs=[cond],
-      )
-      wp.capture_if(cond, on_true=_run_subtree_vel)
-    else:
-      _run_subtree_vel()
+      if m.opt.graph_conditional and sensor_active.size > 0:
+        cond = wp.zeros(1, dtype=int)
+        subtree_mask = wp.uint64((1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM)))
+        wp.launch(
+          _any_active_type,
+          dim=m.nsensor,
+          inputs=[m.sensor_type, subtree_mask, sensor_active],
+          outputs=[cond],
+        )
+        wp.capture_if(cond, on_true=_run_subtree_vel)
+      else:
+        _run_subtree_vel()
 
   wp.launch(
     _sensor_vel,
@@ -2076,7 +2080,7 @@ def sensor_vel(m: Model, d: Data):
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
-  if (m.nhistory > 0 or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_vel_adr.size > 0:
+  if (m.has_sensor_history or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_vel_adr.size > 0:
     sensor_compute, sensor_active = history.schedule_sensor_stage(m, d, m.sensor_stage_vel_adr)
   else:
     sensor_compute = wp.empty((0, 0), dtype=bool)
@@ -2089,7 +2093,7 @@ def sensor_vel(m: Model, d: Data):
     m.sensor_adr.reshape((1, m.nsensor)),
     d.sensordata,
     sensor_active,
-    force_subtree_vel=bool(m.callback.sensor),
+    force_subtree_vel=bool(m.callback.sensor) and m.sensor_user_vel,
   )
 
   if m.callback.sensor:
@@ -3428,6 +3432,10 @@ def _compute_sensor_acc(
   sensor_active: wp.array[int],
   skip_rne_postconstraint: bool = False,
   force_rne_postconstraint: bool = False,
+  ne_connect: Optional[wp.array] = None,
+  ne_weld: Optional[wp.array] = None,
+  ten_frc: Optional[wp.array] = None,
+  cfrc_body: Optional[wp.array] = None,
 ):
   if m.sensor_touch_adr.size > 0:
 
@@ -3497,8 +3505,10 @@ def _compute_sensor_acc(
     if force_rne_postconstraint:
       smooth.rne_postconstraint(m, d)
     elif m.sensor_rne_postconstraint:
-      ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float) if m.ntendon > 0 else None
-      cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+      if ten_frc is None and m.ntendon > 0:
+        ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float)
+      if cfrc_body is None:
+        cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
 
       def _run_rne():
         smooth.rne_postconstraint(m, d, ten_frc=ten_frc, cfrc_body=cfrc_body)
@@ -3623,7 +3633,7 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
-  if (m.nhistory > 0 or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_acc_adr.size > 0:
+  if (m.has_sensor_history or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_acc_adr.size > 0:
     sensor_compute, sensor_active = history.schedule_sensor_stage(m, d, m.sensor_stage_acc_adr)
   else:
     sensor_compute = wp.empty((0, 0), dtype=bool)
@@ -3637,7 +3647,7 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
     d.sensordata,
     sensor_active,
     skip_rne_postconstraint=skip_rne_postconstraint,
-    force_rne_postconstraint=bool(m.callback.sensor),
+    force_rne_postconstraint=bool(m.callback.sensor) and m.sensor_user_acc,
   )
 
   if m.callback.sensor:
@@ -3658,15 +3668,33 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
     )
 
 
+def _forward_prereq_skip_flags(m: Model) -> Tuple[bool, bool, bool, bool]:
+  """Return skip flags for sensor prerequisites already computed by forward()."""
+  sensor_enabled = not (m.opt.disableflags & DisableBit.SENSOR)
+  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  energy_enabled = bool(m.opt.enableflags & EnableBit.ENERGY)
+  skip_energy_pos = energy_enabled or (sensor_enabled and m.sensor_e_potential_plain)
+  # When EnableBit.ENERGY is off and no e_potential ran, forward() clears d.energy after sensor_pos.
+  skip_energy_vel = energy_enabled or (sensor_enabled and m.sensor_e_potential_plain and m.sensor_e_kinetic_plain)
+  skip_subtree_vel = sensor_enabled and (
+    (bool(m.callback.sensor) and m.sensor_user_vel) or (not sleep_enabled and m.sensor_subtree_vel_plain)
+  )
+  skip_rne = m.opt.run_rne_postconstraint or (
+    sensor_enabled
+    and ((bool(m.callback.sensor) and m.sensor_user_acc) or (not sleep_enabled and m.sensor_rne_postconstraint_plain))
+  )
+  return skip_energy_pos, skip_energy_vel, skip_subtree_vel, skip_rne
+
+
 def eval_delayed_sensors(m: Model, d: Data) -> Optional[wp.array]:
   """Pre-evaluate due delayed sensors at stage 0 (for RK4 before sub-stages overwrite d)."""
-  if m.nhistory == 0 or m.nsensor == 0:
+  if not m.has_sensor_delay:
     return None
 
   sensor_compute, sensor_active = history.schedule_delayed_sensors_rk4(m, d)
   sensordata_delay = wp.empty_like(d.sensordata)
   out_adr = m.sensor_adr.reshape((1, m.nsensor))
-  energy_enabled = bool(m.opt.enableflags & EnableBit.ENERGY)
+  skip_energy_pos, skip_energy_vel, skip_subtree_vel, skip_rne = _forward_prereq_skip_flags(m)
   _compute_sensor_pos(
     m,
     d,
@@ -3674,10 +3702,10 @@ def eval_delayed_sensors(m: Model, d: Data) -> Optional[wp.array]:
     out_adr,
     sensordata_delay,
     sensor_active,
-    skip_energy_pos=energy_enabled,
-    skip_energy_vel=energy_enabled,
+    skip_energy_pos=skip_energy_pos,
+    skip_energy_vel=skip_energy_vel,
   )
-  _compute_sensor_vel(m, d, sensor_compute, out_adr, sensordata_delay, sensor_active)
+  _compute_sensor_vel(m, d, sensor_compute, out_adr, sensordata_delay, sensor_active, skip_subtree_vel=skip_subtree_vel)
   _compute_sensor_acc(
     m,
     d,
@@ -3685,7 +3713,7 @@ def eval_delayed_sensors(m: Model, d: Data) -> Optional[wp.array]:
     out_adr,
     sensordata_delay,
     sensor_active,
-    skip_rne_postconstraint=m.opt.run_rne_postconstraint,
+    skip_rne_postconstraint=skip_rne,
   )
   return sensordata_delay
 
@@ -3696,14 +3724,14 @@ def advance_sensor_history(
   sensordata_delay: Optional[wp.array] = None,
 ):
   """Advance sensor history buffers at pre-step state before integration."""
-  if m.nhistory == 0 or m.nsensor == 0:
+  if not m.has_sensor_history:
     return
 
   sensor_compute, sensor_active, slot_adr = history.advance_sensor_history_schedule(m, d, sensordata_delay)
-  if sensordata_delay is not None:
+  if sensordata_delay is not None or not m.has_sensor_delay:
     return
 
-  energy_enabled = bool(m.opt.enableflags & EnableBit.ENERGY)
+  skip_energy_pos, skip_energy_vel, skip_subtree_vel, skip_rne = _forward_prereq_skip_flags(m)
   _compute_sensor_pos(
     m,
     d,
@@ -3711,10 +3739,10 @@ def advance_sensor_history(
     slot_adr,
     d.history,
     sensor_active,
-    skip_energy_pos=energy_enabled,
-    skip_energy_vel=energy_enabled,
+    skip_energy_pos=skip_energy_pos,
+    skip_energy_vel=skip_energy_vel,
   )
-  _compute_sensor_vel(m, d, sensor_compute, slot_adr, d.history, sensor_active)
+  _compute_sensor_vel(m, d, sensor_compute, slot_adr, d.history, sensor_active, skip_subtree_vel=skip_subtree_vel)
   _compute_sensor_acc(
     m,
     d,
@@ -3722,8 +3750,41 @@ def advance_sensor_history(
     slot_adr,
     d.history,
     sensor_active,
-    skip_rne_postconstraint=m.opt.run_rne_postconstraint,
+    skip_rne_postconstraint=skip_rne,
   )
+
+
+def refresh_slept_sensors(
+  m: Model,
+  d: Data,
+  world_slept: wp.array,
+  sensor_compute: wp.array,
+  empty_active: wp.array,
+  body_mom: Optional[wp.array] = None,
+  ne_connect: Optional[wp.array] = None,
+  ne_weld: Optional[wp.array] = None,
+  ten_frc: Optional[wp.array] = None,
+  cfrc_body: Optional[wp.array] = None,
+):
+  """Refresh awake plain vel/acc sensors in worlds where a tree just fell asleep."""
+  history.schedule_slept_sensors(m, d, world_slept, sensor_compute)
+  out_adr = m.sensor_adr.reshape((1, m.nsensor))
+  if m.sensor_stage_vel_adr.size > 0:
+    _compute_sensor_vel(m, d, sensor_compute, out_adr, d.sensordata, empty_active, body_mom=body_mom)
+  if m.sensor_stage_acc_adr.size > 0:
+    _compute_sensor_acc(
+      m,
+      d,
+      sensor_compute,
+      out_adr,
+      d.sensordata,
+      empty_active,
+      skip_rne_postconstraint=False,
+      ne_connect=ne_connect,
+      ne_weld=ne_weld,
+      ten_frc=ten_frc,
+      cfrc_body=cfrc_body,
+    )
 
 
 @wp.kernel

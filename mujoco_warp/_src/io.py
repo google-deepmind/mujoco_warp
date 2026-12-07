@@ -1671,15 +1671,27 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.sensor_touch_adr = np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TOUCH)[0]
   limitfrc_sensors = (mujoco.mjtSensor.mjSENS_JOINTLIMITFRC, mujoco.mjtSensor.mjSENS_TENDONLIMITFRC)
   m.sensor_limitfrc_adr = np.nonzero(np.isin(mjm.sensor_type, limitfrc_sensors))[0]
-  m.sensor_e_potential = (mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_POTENTIAL).any()
-  m.sensor_e_kinetic = (mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_KINETIC).any()
+  has_hist = mjm.sensor_history[:, 0] > 0
+  is_plain = ~has_hist & ("sensor_history" not in batch_sizes)
+  m.has_sensor_history = bool(mjm.nhistory > 0 and (has_hist.any() or "sensor_history" in batch_sizes))
+  m.has_sensor_delay = bool(
+    m.has_sensor_history and ((has_hist & (mjm.sensor_delay > 0)).any() or "sensor_delay" in batch_sizes)
+  )
+  is_epot = mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_POTENTIAL
+  is_ekin = mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_KINETIC
+  m.sensor_e_potential = bool(is_epot.any())
+  m.sensor_e_potential_plain = bool((is_epot & is_plain).any())
+  m.sensor_e_kinetic = bool(is_ekin.any())
+  m.sensor_e_kinetic_plain = bool((is_ekin & is_plain).any())
   m.sensor_tendonactfrc_adr = np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TENDONACTFRC)[0]
   subtreevel_sensors = (mujoco.mjtSensor.mjSENS_SUBTREELINVEL, mujoco.mjtSensor.mjSENS_SUBTREEANGMOM)
-  m.sensor_subtree_vel = np.isin(mjm.sensor_type, subtreevel_sensors).any()
+  is_subtreevel = np.isin(mjm.sensor_type, subtreevel_sensors)
+  m.sensor_subtree_vel = bool(is_subtreevel.any())
+  m.sensor_subtree_vel_plain = bool((is_subtreevel & is_plain).any())
   m.sensor_contact_pos_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS))[0]
   m.sensor_contact_vel_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL))[0]
   m.sensor_contact_acc_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC))[0]
-  m.sensor_rne_postconstraint = np.isin(
+  is_rne_post = np.isin(
     mjm.sensor_type,
     [
       mujoco.mjtSensor.mjSENS_ACCELEROMETER,
@@ -1688,7 +1700,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       mujoco.mjtSensor.mjSENS_FRAMELINACC,
       mujoco.mjtSensor.mjSENS_FRAMEANGACC,
     ],
-  ).any()
+  )
+  m.sensor_rne_postconstraint = bool(is_rne_post.any())
+  m.sensor_rne_postconstraint_plain = bool((is_rne_post & is_plain).any())
+  is_user = mjm.sensor_type == mujoco.mjtSensor.mjSENS_USER
+  m.sensor_user_vel = bool((is_user & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL)).any())
+  m.sensor_user_acc = bool((is_user & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC)).any())
   # exclude attached site or camera body from ray intersection
   rf_bodyids = np.array(
     [

@@ -1578,7 +1578,7 @@ def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
   if m.opt.enableflags & EnableBit.SLEEP:
     ctx.woke = wp.empty(1, dtype=int)
     ctx.awake_prev = wp.empty_like(d.body_awake)
-  if m.nsensorcollision > 0 and m.nhistory > 0:
+  if m.nsensorcollision > 0 and m.has_sensor_history:
     ctx.sensor_collision_due = wp.empty(d.nworld, dtype=bool)
   if d.naconmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
     convex_pairs, _ = _collision_table_pairs(m)

@@ -927,6 +927,11 @@ class RayTest(parameterized.TestCase):
     np.testing.assert_allclose(normal_mo, normal_mw, rtol=1e-3, atol=1e-3)
     np.testing.assert_array_equal(dist_mo[0, nray // 2 :], 99.0)
     np.testing.assert_array_equal(geomid_mo[0, nray // 2 :], -99)
+    np.testing.assert_array_equal(normal_mo[0, nray // 2 :], 9.0)
+    if nworld == 2:
+      np.testing.assert_array_equal(dist_mo[1, : nray // 2], 99.0)
+      np.testing.assert_array_equal(geomid_mo[1, : nray // 2], -99)
+      np.testing.assert_array_equal(normal_mo[1, : nray // 2], 9.0)
 
   def test_ray_module_is_unique(self):
     """Ensure _ray does not share a module with _ray_bvh."""

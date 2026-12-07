@@ -1763,6 +1763,7 @@ def _obj_sleep_state(
       )
     if trntype == int(TrnType.BODY):
       return body_awake_in[worldid, trnid[0]]
+  # ObjType.FLEX (no flex sensors currently supported) conservatively falls through to AWAKE.
   return int(SleepState.AWAKE)
 
 
