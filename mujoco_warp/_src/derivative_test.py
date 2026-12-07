@@ -4074,8 +4074,8 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
   @parameterized.parameters(1, 2)
-  def test_discrete_flex_bend_only_efm0_and_rotated(self, nworld):
-    """Tests 2D bending-only flex with efm0_L sparse Cholesky preconditioner and rotated bodies."""
+  def test_discrete_flex_bend_only_and_rotated(self, nworld):
+    """Tests 2D bending-only flex with assembled efm_K and rotated bodies."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -4110,11 +4110,8 @@ class DerivativeTest(parameterized.TestCase):
     mjd.qpos[:] = qpos_np[0]
     mjd.qvel[:] = qvel_np[0]
 
-    self.assertTrue(m.efm0_active)
-    self.assertTrue(m.efm0_disjoint_trees)
-    self.assertGreater(m.nefm0dof, 0)
-    self.assertGreater(m.efm0_A_inv.shape[0], 0)
-    self.assertGreater(m.efm0_K_s_val.shape[0], 0)
+    self.assertGreater(m.nefmK, 0)
+    self.assertGreater(m.nefmdof, 0)
 
     d.efm_c.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
@@ -4129,76 +4126,9 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
-    # Verify GEMM path vs tiled triangular fallback and skip mask handling.
-    vec_idx = np.arange(nworld * mjm.nv, dtype=np.float32).reshape(nworld, mjm.nv)
-    vec_np = np.sin(0.37 * vec_idx + 0.1)
-    vec_wp = wp.array(vec_np, dtype=float)
-    res_gemm = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
-    skip_np = np.array([False, True][:nworld], dtype=bool)
-    derivative.eff_prec(m, d, res_gemm, vec_wp, skip=wp.array(skip_np, dtype=bool))
-    res_gemm_np = res_gemm.numpy()
-    efm0_dofid = m.efm0_dofid.numpy()
-    # Compare GEMM path against tiled triangular solve fallback (active and skipped worlds)
-    saved_a_inv = m.efm0_A_inv
-    m.efm0_A_inv = wp.zeros((0, 0), dtype=float)
-    res_tri = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
-    derivative.eff_prec(m, d, res_tri, vec_wp, skip=wp.array(skip_np, dtype=bool))
-    m.efm0_A_inv = saved_a_inv
-    _assert_eq(res_gemm_np, res_tri.numpy(), "efm0_gemm_vs_tri")
-    if nworld == 2:
-      # Verify world 1 was actually skipped (differs from an unskipped solve)
-      res_all = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
-      derivative.eff_prec(m, d, res_all, vec_wp)
-      self.assertFalse(np.allclose(res_gemm_np[1, efm0_dofid], res_all.numpy()[1, efm0_dofid]))
-
-    # Verify negative flex_damping is clamped to 0.0 in _eff_mul_efm0_K_scalar
-    m.flex_damping.assign(np.array([-0.05], dtype=np.float32))
-    res_neg = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
-    derivative.eff_mul_m(m, d, res_neg, vec_wp)
-    m.flex_damping.assign(np.array([0.0], dtype=np.float32))
-    res_zero = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
-    derivative.eff_mul_m(m, d, res_zero, vec_wp)
-    m.flex_damping.assign(mjm.flex_damping)
-    _assert_eq(res_neg.numpy(), res_zero.numpy(), "efm0_neg_flex_damping_clamped")
-
-    # Verify _eff_prec_efm0_solve with cross-coordinate (off-axis) couplings in efm0_L.
-    n0 = m.nefm0dof
-    L_dense = np.eye(n0, dtype=np.float64) * 2.5
-    rownnz = []
-    rowadr = []
-    colind = []
-    vals = []
-    for i in range(n0):
-      rowadr.append(len(colind))
-      for c in range(max(0, i - 5), i):
-        # Include cross-coordinate couplings where (i - c) % 3 != 0
-        val = 0.15 * ((i + 1) / (n0 + 1)) * (-1.0 if (i + c) % 2 else 1.0)
-        L_dense[i, c] = val
-        colind.append(c)
-        vals.append(val)
-      colind.append(i)
-      vals.append(L_dense[i, i])
-      rownnz.append(len(colind) - rowadr[-1])
-
-    m.efm0_A_inv = wp.zeros((0, 0), dtype=float)
-    m.efm0_L_rownnz = wp.array(rownnz, dtype=int)
-    m.efm0_L_rowadr = wp.array(rowadr, dtype=int)
-    m.efm0_L_colind = wp.array(colind, dtype=int)
-    m.efm0_L = wp.array(vals, dtype=float)
-
-    res_wp = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
-
-    derivative.eff_prec(m, d, res_wp, vec_wp)
-    res_np = res_wp.numpy()
-
-    A_efm0 = L_dense.T @ L_dense
-    for w in range(nworld):
-      expected_efm0 = np.linalg.solve(A_efm0, vec_np[w, efm0_dofid])
-      _assert_eq(res_np[w, efm0_dofid], expected_efm0, f"efm0_cross_coord_world_{w}")
-
   @parameterized.parameters(1, 2)
   def test_discrete_flex_bend_only_with_1d_rod(self, nworld):
-    """Tests that combining a 2D bend-only cloth with an active 1D rod disables efm0_active."""
+    """Tests discrete CG with a 2D bend-only cloth combined with an active 1D rod."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -4220,7 +4150,6 @@ class DerivativeTest(parameterized.TestCase):
       """,
       nworld=nworld,
     )
-    self.assertFalse(m.efm0_active)
 
     qpos_np = d.qpos.numpy()
     qvel_np = d.qvel.numpy()
@@ -4253,7 +4182,7 @@ class DerivativeTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_discrete_flex_bend_only_shared_vertex_body(self, nworld):
-    """Tests that two 2D bend-only flexes sharing a vertex body fall back from scalar K."""
+    """Tests discrete CG when two 2D bend-only flexes share a vertex body."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -4310,8 +4239,6 @@ class DerivativeTest(parameterized.TestCase):
       """,
       nworld=nworld,
     )
-    self.assertTrue(m.efm0_active)
-    self.assertEqual(m.efm0_K_s_val.shape[0], 0)
 
     qpos_np = d.qpos.numpy()
     qvel_np = d.qvel.numpy()

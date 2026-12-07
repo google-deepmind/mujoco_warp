@@ -102,8 +102,6 @@ class BlockDim:
     warmstart_cost: discrete warmstart cost comparison block dimension (solver)
     contact_jac_sparse: sparse contact Jacobian block dimension (constraint)
     eff_pcg: effective-metric PCG block dimension (derivative)
-    eff_prec_efm0: effective-metric efm0 preconditioner block dimension (derivative)
-    eff_prec_efm0_gemm: effective-metric efm0 GEMM preconditioner block dimension (derivative)
     discrete_free_gyro: discrete free-body gyroscopic solve block dimension (forward)
     ipc_merit: IPC merit function reduction block dimension (ipc)
     ipc_publish: IPC working-set row assignment block dimension (ipc)
@@ -157,8 +155,6 @@ class BlockDim:
   contact_jac_sparse: int = 128
   # derivative
   eff_pcg: int = 128
-  eff_prec_efm0: int = 64
-  eff_prec_efm0_gemm: int = 64
   discrete_free_gyro: int = 128
   # ipc
   ipc_merit: int = 64
@@ -1381,8 +1377,6 @@ class Model:
     nflexelemdata: number of element vertex ids in all flexes
     nflexstiffness: number of stiffness parameters in all flexes
     nflexbending: number of bending parameters in all flexes
-    nefm0dof: number of zero-mass flex DOFs
-    nefm0L: number of non-zeros in zero-mass flex Cholesky factor
     nflexelemedge: number of element edge ids in all flexes
     nflexshelldata: number of shell fragment vertex ids in all flexes
     nflexcell: number of finite cells in all interpolated flexes
@@ -1597,11 +1591,6 @@ class Model:
     flex_size: vertex bounding box half sizes in qpos0       (nflex, 3)
     flex_stiffness: finite element stiffness matrix          (nflexstiffness,)
     flex_bending: bending stiffness                          (nflexbending,)
-    efm0_dofid: zero-mass flex DOF indices                   (nefm0dof,)
-    efm0_L_rownnz: row non-zeros in zero-mass flex factor    (nefm0dof,)
-    efm0_L_rowadr: row addresses in zero-mass flex factor    (nefm0dof,)
-    efm0_L_colind: column indices in zero-mass flex factor   (nefm0L,)
-    efm0_L: zero-mass flex Cholesky factor                   (nefm0L,)
     flex_damping: Rayleigh's damping coefficient             (nflex,)
     flex_yield: plastic yield strain (stretch, bend; 0: elastic) (nflex, 2)
     flex_edgestiffness: edge stiffness                       (nflex,)
@@ -1824,7 +1813,6 @@ class Model:
     has_efm_actuator: whether any actuator contributes effective metric coupling
     has_actuator_wrap: whether any wrap-eligible rotational actuator is present
     has_actuator_dcmotor: whether any DC motor actuator is present
-    efm0_active: whether zero-mass flex Cholesky preconditioner is active
     efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
@@ -1993,14 +1981,6 @@ class Model:
     flex_rodedge_jnt: twist hinge joint id of each DER chain edge; -1 none  (nflexrodedge,)
     flex_elem_rodedge: (chain edge index, orientation sign) per flex elem   (nflexelem, 2)
     flex_vert_rodelem: incident local element index per flex vertex         (nflexvert,)
-    efm0_disjoint_trees: whether efm0 DOFs occupy trees disjoint from other DOFs
-    efm0_s_dofid: first DOF id of each decoupled efm0 vertex                (nefm0vert,)
-    efm0_s_flexid: flex id of each decoupled efm0 vertex                    (nefm0vert,)
-    efm0_A_inv: padded dense (L^T L)^-1 for GEMM solve                      (nefm0pad, nefm0pad)
-    efm0_K_s_rownnz: number of non-zeros per row in scalar bending matrix   (nefm0vert,)
-    efm0_K_s_rowadr: row start address in scalar bending matrix             (nefm0vert,)
-    efm0_K_s_colind: first DOF column indices in scalar bending matrix      (nefm0sK,)
-    efm0_K_s_val: unscaled scalar bending stiffness entries                 (nefm0sK,)
   """
 
   nq: int
@@ -2031,8 +2011,6 @@ class Model:
   nflexstiffness: int
   nflexbending: int
 
-  nefm0dof: int
-  nefm0L: int
   nflexelemedge: int
   nflexshelldata: int
   nflexcell: int
@@ -2247,11 +2225,6 @@ class Model:
   flex_size: array("nflex", wp.vec3)
   flex_stiffness: array("nflexstiffness", float)
   flex_bending: array("nflexbending", float)
-  efm0_dofid: array("nefm0dof", int)
-  efm0_L_rownnz: array("nefm0dof", int)
-  efm0_L_rowadr: array("nefm0dof", int)
-  efm0_L_colind: array("nefm0L", int)
-  efm0_L: array("nefm0L", float)
   flex_damping: array("nflex", float)
   flex_yield: array("nflex", wp.vec2)
   flex_edgestiffness: array("nflex", float)
@@ -2470,7 +2443,6 @@ class Model:
   has_efm_actuator: bool
   has_actuator_wrap: bool
   has_actuator_dcmotor: bool
-  efm0_active: bool
   efm_chol_active: bool
   efm_all_covered_or_twist: bool
   efm_prec_exact: bool
@@ -2626,14 +2598,6 @@ class Model:
   flex_rodedge_jnt: array("nflexrodedge", int)
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
-  efm0_disjoint_trees: bool
-  efm0_s_dofid: array("nefm0vert", int)
-  efm0_s_flexid: array("nefm0vert", int)
-  efm0_A_inv: array("nefm0pad", "nefm0pad", float)
-  efm0_K_s_rownnz: array("nefm0vert", int)
-  efm0_K_s_rowadr: array("nefm0vert", int)
-  efm0_K_s_colind: array("nefm0sK", int)
-  efm0_K_s_val: array("nefm0sK", float)
 
 
 class ContactType(enum.IntFlag):
@@ -3175,8 +3139,6 @@ class SolverContext:
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
   solve_ld_scratch: Optional[wp.array] = None
-  efm0_buf_in: Optional[wp.array] = None
-  efm0_buf_out: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
   # dense elliptic Newton: virtual Hessian rows of cone-state rows (solver._cone_virtual_row)
   cone_coef: Optional[wp.array] = None
