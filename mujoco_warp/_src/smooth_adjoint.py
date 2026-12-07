@@ -340,7 +340,6 @@ def _rne_vjp(nbody: int, with_mass: bool, mass_grad: bool, inertia_grad: bool):
     adj_cdof_out: wp.array2d[wp.spatial_vector],
     adj_cdof_dot_out: wp.array2d[wp.spatial_vector],
     adj_cvel_out: wp.array2d[wp.spatial_vector],
-    adj_cinert_out: wp.array2d[vec10],
     adj_xipos_out: wp.array2d[wp.vec3],
     adj_xiquat_out: wp.array2d[wp.quat],
     adj_subtree_com_out: wp.array2d[wp.vec3],
@@ -434,7 +433,6 @@ def _rne_vjp(nbody: int, with_mass: bool, mass_grad: bool, inertia_grad: bool):
             )
           else:
             ci_bar, cv_bar, ca_bar, force = wp.grad(_rne_force_contract)(ci, cv, ca, force_bar)
-          adj_cinert_out[w, body] = ci_bar
           adj_cvel_out[w, body] = cv_bar
           root = body_rootid[body]
           mass_bar, inertia_bar, orientation_bar, offset_bar, _ = wp.grad(_cinert_contract)(
@@ -452,7 +450,6 @@ def _rne_vjp(nbody: int, with_mass: bool, mass_grad: bool, inertia_grad: bool):
           if wp.static(inertia_grad):
             wp.atomic_add(res_body_inertia_out, w % body_inertia.shape[0], body, inertia_bar)  # kernel_analyzer: ignore[atomic]
         elif body == 0:
-          adj_cinert_out[w, 0] = vec10()
           adj_cvel_out[w, 0] = wp.spatial_vector()
           adj_xipos_out[w, 0] = wp.vec3()
           adj_xiquat_out[w, 0] = wp.quat()
@@ -546,7 +543,6 @@ def rne_backward(
       bc.adj_cdof,
       bc.adj_cdof_dot,
       bc.adj_cvel,
-      bc.adj_cinert,
       bc.adj_xipos,
       bc.adj_xiquat,
       bc.adj_subtree_com,
