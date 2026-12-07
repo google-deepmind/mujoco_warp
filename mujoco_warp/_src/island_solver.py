@@ -1841,6 +1841,10 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
   """
   W = width
   WIDE = wide
+  # flipped dense rows staged in shared memory at a time
+  STAGE = 4
+  # every lane stages an entry of a row: the tile assignments of a block are collective
+  STAGE_W = -(-width // block_dim) * block_dim
   HALF = _TILE // 2
   BS = types.TILE_SIZE_JTDAJ_DENSE
   linesearch = linesearch_iterative_kernel_func(
@@ -1932,6 +1936,9 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
     nunit = group_count_in[1]
     if wp.static(WIDE):
       nunit = group_count_in[2] + group_count_in[3]
+    else:
+      stage_rows = wp.tile_zeros(shape=(wp.static(STAGE), wp.static(STAGE_W)), dtype=float, storage="shared")
+      stage_sign = wp.tile_zeros(shape=(wp.static(STAGE),), dtype=float, storage="shared")
     # persistent blocks stride over the listed groups
     for p in range(slot, nunit, nblock):
       for _iter in range(opt_iterations + 1):
@@ -2085,31 +2092,53 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
               problems.changed[u] = True
           _sync()
 
-          # a flipped row's rank-1 update of H: the lanes split its upper triangle
-          if flips[0] > 0:
-            for r in range(nrow):
-              w = row_w_out[worldid, row0 + r]
-              if w != 0.0:
-                if dense:
+          # the flipped rows' rank-1 updates of H: the lanes split its upper triangle
+          if flips[0] > 0 and dense:
+            # dense rows go through shared memory once, a few at a time (solver._solve_megakernel)
+            if wp.static(not WIDE):
+              nstage = int(0)
+              for r in range(nrow):
+                w = row_w_out[worldid, row0 + r]
+                if w != 0.0:
                   adr = block[1] + r * stride
+                  # every thread makes the same tile assignments
+                  stage_sign[nstage] = w
+                  for c in range(lane, wp.static(STAGE_W), lanes):
+                    value = float(0.0)
+                    if c < n:
+                      value = efc_J_in[worldid, 0, adr + c]
+                    stage_rows[nstage, c] = value
+                  nstage += 1
+                if nstage == wp.static(STAGE) or (r == nrow - 1 and nstage > 0):
+                  for k in range(nstage, wp.static(STAGE)):
+                    stage_sign[k] = 0.0
+                  _sync()
                   for entry in range(lane, n * (n + 1) // 2, lanes):
                     i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
                     j = entry - i * (i + 1) // 2
+                    delta = float(0.0)
+                    for k in range(wp.static(STAGE)):
+                      delta += stage_sign[k] * stage_rows[k, i] * stage_rows[k, j]
                     rc = _pool_rc(tilebase, ntile, i, j)
-                    H_out[worldid, rc[0], rc[1]] += w * efc_J_in[worldid, 0, adr + i] * efc_J_in[worldid, 0, adr + j]
-                else:
-                  rowadr = efc_J_rowadr_in[worldid, row0 + r]
-                  rownnz = efc_J_rownnz_in[worldid, row0 + r]
-                  for entry in range(lane, rownnz * (rownnz + 1) // 2, lanes):
-                    i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
-                    j = entry - i * (i + 1) // 2
-                    h = w * efc_J_in[worldid, 0, rowadr + i] * efc_J_in[worldid, 0, rowadr + j]
-                    if h != 0.0:
-                      li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
-                      lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
-                      rc = _pool_rc(tilebase, ntile, li, lj)
-                      # an entry of H belongs to other lanes in other rows, which run beside this
-                      wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
+                    H_out[worldid, rc[0], rc[1]] += delta
+                  _sync()
+                  nstage = 0
+          elif flips[0] > 0:
+            for r in range(nrow):
+              w = row_w_out[worldid, row0 + r]
+              if w != 0.0:
+                rowadr = efc_J_rowadr_in[worldid, row0 + r]
+                rownnz = efc_J_rownnz_in[worldid, row0 + r]
+                for entry in range(lane, rownnz * (rownnz + 1) // 2, lanes):
+                  i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+                  j = entry - i * (i + 1) // 2
+                  h = w * efc_J_in[worldid, 0, rowadr + i] * efc_J_in[worldid, 0, rowadr + j]
+                  if h != 0.0:
+                    li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
+                    lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
+                    rc = _pool_rc(tilebase, ntile, li, lj)
+                    # an entry of H belongs to other lanes in other rows, which run beside this
+                    wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
             _sync()
 
         niter = problems.niter[u]
