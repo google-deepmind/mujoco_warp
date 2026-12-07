@@ -2962,6 +2962,59 @@ class SolverTest(parameterized.TestCase):
 
     self.assertTrue(total_any_changes, "no state changes detected across any keyframe")
 
+  def test_elliptic_incremental_hessian(self):
+    """The incremental base Hessian plus the cone contacts gives the rebuild's Newton direction."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 5 .1"/>
+          <replicate count="3" offset=".5 0 0">
+            <body pos="0 0 .095">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.5,
+      overrides={"opt.cone": ConeType.ELLIPTIC, "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+    )
+    self.assertTrue(solver._incremental_elliptic(m))
+
+    def run(incremental):
+      """Newton iterations; returns the last Newton direction and what changed."""
+      d = mjw.put_data(mjm, mjd, nworld=2)
+      d.qacc_warmstart.zero_()
+      d.qacc.zero_()
+      with mock.patch.object(solver, "_incremental_elliptic", return_value=incremental):
+        ctx = solver.create_solver_context(m, d)
+        solver.init_context(m, d, ctx, grad=True)
+        ctx.search_unchanged.fill_(False)
+        flips, cone_rows = 0, 0
+        for _ in range(3):
+          solver._linesearch(m, d, ctx)
+          if incremental:
+            ctx.quad_changed_count.zero_()
+            ctx.state_changed_count.zero_()
+          solver._update_constraint(m, d, ctx, track_changes=incremental)
+          if incremental:
+            flips += int(ctx.quad_changed_count.numpy().sum())
+            cone_rows += int((d.efc.state.numpy()[0, : d.nefc.numpy()[0]] == types.ConstraintState.CONE).sum())
+            solver._update_gradient_incremental(m, d, ctx)
+          else:
+            solver._update_gradient(m, d, ctx)
+      return ctx.search.numpy(), d.qacc.numpy(), flips, cone_rows
+
+    search_full, qacc_full, _, _ = run(False)
+    search_inc, qacc_inc, flips, cone_rows = run(True)
+    # rows that entered or left the base Hessian, and rows in the cone's middle zone on top of it
+    self.assertGreater(flips, 0)
+    self.assertGreater(cone_rows, 0)
+    np.testing.assert_allclose(search_inc, search_full, rtol=2e-2, atol=2e-2 * np.abs(search_full).max())
+    _assert_eq(qacc_inc, qacc_full, "qacc")
+
   @parameterized.parameters(1, 2)
   def test_dense_hessian_incremental_strided(self, nworld):
     """Strided dense incremental H update matches exact rank-1 updates."""

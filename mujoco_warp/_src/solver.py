@@ -88,6 +88,7 @@ def create_solver_context(
   d: types.Data,
   inplace_cholesky: bool = False,
   dense_hessian: bool = True,
+  compact: bool = False,
 ) -> SolverContext:
   """Create a SolverContext with allocated workspace arrays.
 
@@ -97,6 +98,7 @@ def create_solver_context(
     inplace_cholesky: If True, alias hfactor to h for non-incremental Newton
       solves where blocked Cholesky overwrites h in-place each iteration.
     dense_hessian: False for the compact solve of a sparse model (sparse Hessian kernels).
+    compact: True for the compact solve, which rebuilds an elliptic Hessian in every iteration.
 
   Returns:
     SolverContext with allocated arrays.
@@ -110,7 +112,8 @@ def create_solver_context(
   alloc_hfactor = alloc_h and nv > types.H_ONE_TILE_MAX
   alloc_sparse_tiles = alloc_h and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
   alloc_mgrad = m.opt.solver == types.SolverType.CG
-  alloc_incremental = _use_incremental(m)
+  elliptic_incremental = _incremental_elliptic(m) and not compact
+  alloc_incremental = alloc_h and (m.opt.cone != types.ConeType.ELLIPTIC or elliptic_incremental)
   alloc_cone_rows = alloc_h and m.opt.cone == types.ConeType.ELLIPTIC and not m.is_sparse and dense_hessian
   alloc_solve_ld_scratch = (
     alloc_mgrad and d.qLD.shape[1] > m.qLD_block_total and bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
@@ -171,6 +174,7 @@ def create_solver_context(
     prev_Mgrad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
     h=h,
     hfactor=hfactor,
+    cone_ids=wp.empty((nworld, njmax), dtype=int) if elliptic_incremental else None,
     quad_changed_ids=wp.empty((nworld, njmax), dtype=int) if alloc_incremental else wp.empty((nworld, 0), dtype=int),
     quad_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
@@ -1947,7 +1951,7 @@ def _linesearch_iterative(m: types.Model, d: types.Data, ctx: SolverContext, fus
       m.opt.cone,
       fuse_jv,
       m.is_sparse,
-      _use_incremental(m),
+      _use_incremental(m, ctx),
       int(m.opt.warn_overflow),
       is_discrete,
       _linesearch_update_efc(m, d),
@@ -2160,7 +2164,7 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext):
   # mv and jv are pure functions of the search direction, and M and J are
   # constant within a solve, so worlds whose search was kept reuse last
   # iteration's values.
-  skip = ctx.search_unchanged if _use_incremental(m) else ctx.done
+  skip = ctx.search_unchanged if _use_incremental(m, ctx) else ctx.done
 
   # Fuse small dense models, or sparse models with enough CUDA worlds.
   # Sparse compact solves retain the full model's sparse J traversal.
@@ -2397,9 +2401,12 @@ def _solve_init_done_newton(
 
 
 @functools.lru_cache(maxsize=None)
-def _update_constraint_efc_func(track_changes: bool, cone_rows: bool = False, is_discrete: bool = False):
+def _update_constraint_efc_func(
+  track_changes: bool, cone_rows: bool = False, is_discrete: bool = False, cone_changes: bool = False
+):
   TRACK_CHANGES = track_changes
   CONE_ROWS = cone_rows
+  CONE_CHANGES = cone_changes
   IS_DISCRETE = is_discrete
 
   @wp.func
@@ -2528,6 +2535,10 @@ def _update_constraint_efc_func(track_changes: bool, cone_rows: bool = False, is
         # changing the quadratic flag (or H); the fast path must still see them.
         if old_state != new_state:
           changed += 1
+        elif wp.static(CONE_CHANGES):
+          # the curvature of a contact in the cone's middle zone changes with every iterate
+          if new_state == types.ConstraintState.CONE.value:
+            changed += 1
 
     if wp.static(TRACK_CHANGES):
       if changed:
@@ -2541,6 +2552,7 @@ def _update_constraint_efc(
   track_changes: bool,
   cone_rows: bool = False,
   is_discrete: bool = False,
+  cone_changes: bool = False,
   deterministic: bool = False,
 ):
   module_options = {"enable_backward": False}
@@ -2549,7 +2561,7 @@ def _update_constraint_efc(
     # a deterministic launch gives each thread one row (see _update_efc_force): one atomic per row
     # for the quadratic change list, one for the state change count
     module_options["deterministic_max_records"] = 2
-  update_constraint_efc_fn = _update_constraint_efc_func(track_changes, cone_rows, is_discrete)
+  update_constraint_efc_fn = _update_constraint_efc_func(track_changes, cone_rows, is_discrete, cone_changes)
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -3375,7 +3387,10 @@ def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | Invers
   """Update constraint forces and states, recording state changes if track_changes."""
   cone_rows = isinstance(ctx, SolverContext) and ctx.cone_coef is not None
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  kernel = _update_constraint_efc(track_changes, cone_rows, m.opt.integrator == types.IntegratorType.DISCRETE, det_atomics)
+  cone_changes = isinstance(ctx, SolverContext) and ctx.cone_ids is not None
+  kernel = _update_constraint_efc(
+    track_changes, cone_rows, m.opt.integrator == types.IntegratorType.DISCRETE, cone_changes, det_atomics
+  )
   sparse = m.is_sparse or _sparse_compact(ctx)
   efc_stride = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel) if sparse and not det_atomics else d.njmax
   wp.launch(
@@ -5760,24 +5775,11 @@ _JTDAJ_THREADS_PER_GROUP = 32
 _JTDAJ_OVERSUBSCRIBE_WAVES = 6
 
 
-@cache_kernel
-def _JTDACJ_sparse(
-  compact: bool,
-  cone_type: types.ConeType,
-  max_condim: int,
-  block_dim: int = types.BlockDim.update_gradient_JTDAJ_sparse,
-  max_records: int = 0,
-  is_discrete: bool = False,
-  deterministic: bool = False,
-):
-  COMPACT = compact
+@functools.lru_cache(maxsize=None)
+def _elliptic_curvature_funcs(max_condim: int, is_discrete: bool):
+  """Curvature terms of a contact in the cone's middle zone, and its Hessian entry from them."""
   IS_DISCRETE = is_discrete
-  ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   MAX_CONDIM = max_condim
-  module_options = {"enable_backward": False, "block_dim": block_dim}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
 
   def make_curvature_terms(condim: int):
     @wp.func
@@ -5925,6 +5927,30 @@ def _JTDACJ_sparse(
       return hessian_entry4(efc_J_in, terms, rowadr, worldid, pos1, pos2)
     return hessian_entry6(efc_J_in, terms, rowadr, worldid, pos1, pos2)
 
+  return curvature_terms, hessian_entry
+
+
+@cache_kernel
+def _JTDACJ_sparse(
+  compact: bool,
+  cone_type: types.ConeType,
+  max_condim: int,
+  block_dim: int = types.BlockDim.update_gradient_JTDAJ_sparse,
+  max_records: int = 0,
+  is_discrete: bool = False,
+  deterministic: bool = False,
+):
+  COMPACT = compact
+  IS_DISCRETE = is_discrete
+  ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
+  MAX_CONDIM = max_condim
+  module_options = {"enable_backward": False, "block_dim": block_dim}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  curvature_terms, hessian_entry = _elliptic_curvature_funcs(MAX_CONDIM, IS_DISCRETE)
+
   @wp.kernel(module="unique", module_options=module_options, grid_stride=True)
   def kernel(
     # Model:
@@ -6036,6 +6062,152 @@ def _jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min
   return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
 
 
+@cache_kernel
+def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_condim: int):
+  """Newton direction with elliptic cones, sparse Jacobian: cone contacts on the base Hessian."""
+  NV_PAD = nv_pad
+  SKIP_NOFLIP = skip_noflip
+  MAX_CONDIM = max_condim
+  curvature_terms, hessian_entry = _elliptic_curvature_funcs(max_condim, False)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    efc_id_in: wp.array2d[int],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    # In:
+    ctx_Jaref_in: wp.array2d[float],
+    ctx_grad_in: wp.array2d[float],
+    ctx_h_in: wp.array3d[float],
+    state_changed_count_in: wp.array[int],
+    ctx_done_in: wp.array[bool],
+    # Out:
+    ctx_cone_ids_out: wp.array2d[int],
+    ctx_search_out: wp.array2d[float],
+    ctx_search_dot_out: wp.array[float],
+    ctx_newton_decrement_out: wp.array[float],
+  ):
+    worldid, rank = wp.tid()
+
+    if ctx_done_in[worldid]:
+      return
+
+    # a world with contacts in the cone's middle zone counts their rows as changes: it never skips
+    if wp.static(SKIP_NOFLIP):
+      if state_changed_count_in[worldid] == 0:
+        return
+
+    # list the contacts in the cone's middle zone, each lane after the lanes before it
+    lanes = wp.block_dim()
+    nblock = efc_jtdaj_nblock_in[worldid]
+    ncone_lane = int(0)
+    for blockid in range(rank, nblock, lanes):
+      if efc_state_in[worldid, efc_jtdaj_adr_in[worldid, blockid]] == types.ConstraintState.CONE.value:
+        ncone_lane += 1
+    counts = wp.tile(ncone_lane)
+    ncone = wp.tile_reduce(wp.add, counts)[0]
+    if ncone > 0:
+      slot = wp.untile(wp.tile_scan_exclusive(counts))
+      for blockid in range(rank, nblock, lanes):
+        head_row = efc_jtdaj_adr_in[worldid, blockid]
+        if efc_state_in[worldid, head_row] == types.ConstraintState.CONE.value:
+          ctx_cone_ids_out[worldid, slot] = head_row
+          slot += 1
+    _syncthreads()
+
+    # A contact adds its curvature over the dofs it touches, straight into the tile that is
+    # factored: the base Hessian in ctx.h stays without the cone terms.
+    mat_tile = wp.tile_load(ctx_h_in[worldid], shape=(wp.static(NV_PAD), wp.static(NV_PAD)), storage="shared")
+    for c in range(ncone):
+      head_row = ctx_cone_ids_out[worldid, c]
+      head_adr = efc_J_rowadr_in[worldid, head_row]
+      support = efc_J_rownnz_in[worldid, head_row]
+      conid = efc_id_in[worldid, head_row]
+      if wp.static(MAX_CONDIM == 3):
+        condim = int(3)
+      else:
+        condim = contact_dim_in[conid]
+      # the rows of a contact are stored one after the other over the same columns
+      rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
+      for dim in range(1, wp.static(MAX_CONDIM)):
+        rowadr[dim] = head_adr + dim * support
+      terms = curvature_terms(
+        opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], ctx_Jaref_in, worldid, head_row, condim
+      )
+      n_entries = support * (support + 1) // 2
+      for it in range((n_entries + lanes - 1) // lanes):
+        entry = it * lanes + rank
+        has_entry = entry < n_entries
+        hrow = int(0)
+        hcol = int(0)
+        hval = float(0.0)
+        if has_entry:
+          block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+          block_row = entry - block_col * (block_col + 1) // 2
+          dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
+          dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
+          hrow = wp.min(dof_row, dof_col)
+          hcol = wp.max(dof_row, dof_col)
+          hval = hessian_entry(efc_J_in, terms, rowadr, worldid, block_row, block_col, condim)
+        # every lane has an entry of its own
+        wp.tile_scatter_add(mat_tile, hrow, hcol, hval, has_entry, False)
+
+    if wp.static(_CHOLESKY_KEEP_OPPOSITE):
+      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
+    else:
+      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    input_tile = wp.tile_load(ctx_grad_in[worldid], shape=wp.static(NV_PAD))
+    output_tile = wp.tile_cholesky_solve(mat_tile, input_tile, fill_mode="upper")
+    sums = wp.tile_reduce(wp.add, wp.tile_map(solve_search_sums, input_tile, output_tile))[0]
+    ctx_search_dot_out[worldid] = sums[0]
+    ctx_newton_decrement_out[worldid] = sums[1]
+    # search has nv entries: the bounds-checked store drops the padding
+    wp.tile_store(ctx_search_out[worldid], wp.tile_map(wp.mul, output_tile, -1.0))
+
+  return kernel
+
+
+def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: SolverContext, skip_noflip: bool):
+  """Newton direction from the base Hessian in ctx.h plus the cone contacts (sparse Jacobian)."""
+  max_condim = max(3, int(m.nmaxcondim))
+  wp.launch_tiled(
+    _update_gradient_newton_elliptic_sparse(m.nv_pad, skip_noflip, max_condim),
+    dim=d.nworld,
+    inputs=[
+      m.opt.impratio_invsqrt,
+      d.contact.friction,
+      d.contact.dim,
+      d.efc.id,
+      d.efc.jtdaj_adr,
+      d.efc.jtdaj_nblock,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.state,
+      ctx.Jaref,
+      ctx.grad,
+      ctx.h,
+      ctx.state_changed_count if skip_noflip else d.nefc,
+      ctx.done,
+    ],
+    outputs=[ctx.cone_ids, ctx.search, ctx.search_dot, ctx.newton_decrement],
+    block_dim=m.block_dim.update_gradient_cholesky,
+  )
+
+
 def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False, grad: bool = True):
   # grad = Ma - qfrc_smooth - qfrc_constraint (CG iterations set it in _update_qfrc_constraint)
   if m.opt.solver == types.SolverType.CG:
@@ -6104,20 +6276,22 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
         outputs=[ctx.h],
       )
 
+      # an incremental base Hessian holds no cone terms: they are added for the factorization
+      elliptic = m.opt.cone == types.ConeType.ELLIPTIC and ctx.cone_ids is None
+      cone = types.ConeType.ELLIPTIC if elliptic else types.ConeType.PYRAMIDAL
       max_condim = 3
-      if m.opt.cone == types.ConeType.ELLIPTIC and m.nmaxcondim > 3:
+      if elliptic and m.nmaxcondim > 3:
         max_condim = int(m.nmaxcondim)
-      elliptic = m.opt.cone == types.ConeType.ELLIPTIC
       threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
       block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
-      jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, block_dim, 0, is_discrete, False)
+      jtdaj_kernel = _JTDACJ_sparse(sc, cone, max_condim, block_dim, 0, is_discrete, False)
       groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
       if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
         # a group adds the upper triangle over its row support, not over all dofs
         support = mj.max_efc_J_rownnz
         entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
         max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
-        jtdaj_kernel = _JTDACJ_sparse(sc, m.opt.cone, max_condim, block_dim, max_records, is_discrete, True)
+        jtdaj_kernel = _JTDACJ_sparse(sc, cone, max_condim, block_dim, max_records, is_discrete, True)
       jtdaj_inputs = [
         m.opt.impratio_invsqrt,
         d.contact.friction,
@@ -6192,7 +6366,10 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
     if is_discrete:
       _add_discrete_metric_h(m, d, ctx.h, ctx.done, ctx.efm_con)
 
-    _cholesky_factorize_solve(m, d, ctx, compact=compact)
+    if ctx.cone_ids is not None:
+      _newton_direction_elliptic_sparse(m, d, ctx, False)
+    else:
+      _cholesky_factorize_solve(m, d, ctx, compact=compact)
   else:
     raise ValueError(f"Unknown solver type: {m.opt.solver}")
 
@@ -6302,7 +6479,10 @@ def _update_gradient_incremental(
   else:
     wp.wait_stream(h_stream)
 
-  _cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=stable_fast, compact=compact)
+  if ctx.cone_ids is not None:
+    _newton_direction_elliptic_sparse(m, d, ctx, stable_fast)
+  else:
+    _cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=stable_fast, compact=compact)
   if m.opt.integrator == types.IntegratorType.DISCRETE and (m.opt.enableflags & types.EnableBit.SLEEP):
     wp.launch(
       derivative.zero_sleeping_dofs,
@@ -6538,9 +6718,26 @@ def _solve_done(warn_overflow: int, record_iter_overflow: bool = True):
 _ALPHA_NOISE_EPS = 8.0 * 1.1920929e-07  # 8 * float32 eps
 
 
-def _use_incremental(m: types.Model) -> bool:
+def _incremental_elliptic(m: types.Model) -> bool:
+  """Whether elliptic cones keep an incremental base Hessian, with the cone terms added on top.
+
+  The base holds M and the quadratic rows, which change when a row changes state. The curvature of
+  a contact in the cone's middle zone changes with every iterate; it is added to the tile that is
+  factored.
+  """
+  return (
+    m.opt.solver == types.SolverType.NEWTON
+    and m.opt.cone == types.ConeType.ELLIPTIC
+    and m.is_sparse
+    and m.nv <= types.H_ONE_TILE_MAX
+    and m.opt.integrator != types.IntegratorType.DISCRETE
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+  )
+
+
+def _use_incremental(m: types.Model, ctx: SolverContext) -> bool:
   """Whether constraint state changes are tracked for incremental H updates."""
-  return m.opt.solver == types.SolverType.NEWTON and m.opt.cone != types.ConeType.ELLIPTIC
+  return m.opt.solver == types.SolverType.NEWTON and (m.opt.cone != types.ConeType.ELLIPTIC or ctx.cone_ids is not None)
 
 
 @wp.func
@@ -6655,8 +6852,11 @@ def _megakernel_supported(m: types.Model, compact: bool) -> bool:
   """Whether the Newton iterations run as one launch with a loop per world."""
   return (
     m.opt.solver == types.SolverType.NEWTON
-    and (m.nv <= types.H_ONE_TILE_MAX or (_use_incremental(m) and (m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full)))
-    # every iteration rebuilds a sparse elliptic Hessian, which is faster with a launch of its own
+    and (
+      m.nv <= types.H_ONE_TILE_MAX
+      or (m.opt.cone != types.ConeType.ELLIPTIC and (m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full))
+    )
+    # the megakernel's constraint update for a sparse Jacobian is pyramidal only
     and not (m.is_sparse and m.opt.cone == types.ConeType.ELLIPTIC)
     and not compact
     and m.opt.integrator != types.IntegratorType.DISCRETE
@@ -7278,10 +7478,11 @@ def _solver_iteration(
   # generalized forces, and the gradient together in one block per world.
   _linesearch(m, d, ctx)
 
-  incremental = _use_incremental(m)
+  incremental = _use_incremental(m, ctx)
   fuse_constraint_update = (
     incremental
     and m.is_sparse
+    and m.opt.cone != types.ConeType.ELLIPTIC
     and not compact
     and m.nv <= 50
     # The fused kernel accumulates qfrc_constraint and the gradient with unordered atomics.
@@ -7927,7 +8128,7 @@ def _solve(
     )
   _update_gradient(m, d, ctx, compact=compact)
 
-  if skip is not None and _use_incremental(m):
+  if skip is not None and _use_incremental(m, ctx):
     # A new solve computes a new search direction: invalidate the mv/jv reuse
     # left over from the previous solve.
     ctx.search_unchanged.zero_()
@@ -7984,7 +8185,7 @@ def _solve(
   # Recover qfrc_constraint (the compacted buffer when run under solve_compact):
   # the fast path leaves it stale, and the per-iteration zeroing wiped it for
   # worlds that converged early.
-  if _use_incremental(m):
+  if _use_incremental(m, ctx):
     if skip is not None:
       wp.launch(
         _qfrc_constraint_from_grad_skip,
@@ -8285,7 +8486,7 @@ def solve_compact(m: types.Model, d: types.Data):
     efc=efc2,
   )
 
-  sctx = create_solver_context(m2, d2, inplace_cholesky=True, dense_hessian=dense_compact)
+  sctx = create_solver_context(m2, d2, inplace_cholesky=True, dense_hessian=dense_compact, compact=True)
   # compact kernels read the full-coordinate sparse structures (M, J) through
   # the compaction maps instead of dense products on gathered blocks
   sctx.compact_m_full = m
