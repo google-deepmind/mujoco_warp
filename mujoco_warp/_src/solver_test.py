@@ -1029,10 +1029,16 @@ class SolverTest(parameterized.TestCase):
       solver._update_constraint_qfrc_gradient_sparse_tiled(m.nv),
       dim=d.nworld,
       inputs=[
+        m.opt.impratio_invsqrt,
         d.ne,
         d.nf,
         d.nefc,
         d.qfrc_smooth,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.efc_address,
+        d.efc.type,
+        d.efc.id,
         d.efc.jtdaj_adr,
         d.efc.jtdaj_nrow,
         d.efc.jtdaj_nblock,
@@ -3029,18 +3035,35 @@ class SolverTest(parameterized.TestCase):
     self.assertGreater(flips, 0)
     np.testing.assert_allclose(search_inc, search_full, rtol=1e-3, atol=1e-3 * np.abs(search_full).max())
 
-    def solve(incremental):
+    def solve(d, incremental, megakernel=True):
       """A whole solve: worlds without a state change skip, worlds with a cone contact never do."""
       d.qacc_warmstart.zero_()
       d.qacc.fill_(wp.inf)
-      with mock.patch.object(solver, "_incremental_elliptic", return_value=incremental):
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(solver, "_incremental_elliptic", return_value=incremental))
+        if not megakernel:
+          stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
         mjw.solve(m, d)
       return d.qacc.numpy(), d.solver_niter.numpy()
 
-    qacc_full, niter_full = solve(False)
-    qacc_inc, niter_inc = solve(True)
-    np.testing.assert_array_equal(niter_inc, niter_full)
-    np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
+    qacc_full, niter_full = solve(d, False)
+    # the megakernel, and one launch per phase with a thread per constraint row
+    for megakernel in (True, False):
+      qacc_inc, niter_inc = solve(d, True, megakernel)
+      np.testing.assert_array_equal(niter_inc, niter_full)
+      np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
+
+    # enough worlds for the launch that fuses the constraint update with the gradient
+    if wp.get_device().is_cuda:
+      d = mjw.put_data(mjm, mjd, nworld=4 * wp.get_device().sm_count)
+      mjw.forward(m, d)
+      qacc_full, niter_full = solve(d, False)
+      fused = solver._update_constraint_qfrc_gradient_sparse_tiled
+      with mock.patch.object(solver, "_update_constraint_qfrc_gradient_sparse_tiled", wraps=fused) as fused_mock:
+        qacc_inc, niter_inc = solve(d, True, megakernel=False)
+      fused_mock.assert_called_with(m.nv, True)
+      np.testing.assert_array_equal(niter_inc, niter_full)
+      np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
 
   @parameterized.parameters(1, 2)
   def test_dense_hessian_incremental_strided(self, nworld):

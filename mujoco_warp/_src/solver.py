@@ -2399,13 +2399,66 @@ def _solve_init_done_newton(
 
 
 @functools.lru_cache(maxsize=None)
+def _elliptic_row_terms_func(is_discrete: bool):
+  IS_DISCRETE = is_discrete
+
+  @wp.func
+  def elliptic_row_terms_fn(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    efc_D_in: wp.array2d[float],
+    # In:
+    worldid: int,
+    efcid: int,
+    ctx_Jaref_in: wp.array2d[float],
+  ):
+    """What _eval_constraint needs of the contact of an elliptic row.
+
+    Returns the contact's first row with its Jaref and D, mu, this row's u * friction, |u|^2,
+    u, and the contact's dimension and friction.
+    """
+    conid = efc_id_in[worldid, efcid]
+    efcid0 = contact_efc_address_in[conid, 0]
+    dim = contact_dim_in[conid]
+    friction = contact_friction_in[conid]
+    jaref0 = ctx_Jaref_in[worldid, efcid0]
+    D0 = efc_D_in[worldid, efcid0]
+    mu_scale = float(0.0)
+    if wp.static(IS_DISCRETE):
+      mu_scale = elliptic_mu_scale(D0, efc_D_in[worldid, contact_efc_address_in[conid, 1]])
+    else:
+      mu_scale = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+    mu = friction[0] * mu_scale
+
+    u = types.vec6()
+    ufrictionj = float(0.0)
+    TT = float(0.0)
+    for j in range(1, dim):
+      efcidj = contact_efc_address_in[conid, j]
+      frictionj = friction[j - 1]
+      uj = ctx_Jaref_in[worldid, efcidj] * frictionj
+      u[j] = uj
+      TT += uj * uj
+      if efcid == efcidj:
+        ufrictionj = uj * frictionj
+    return efcid0, jaref0, D0, mu, ufrictionj, TT, u, dim, friction
+
+  return elliptic_row_terms_fn
+
+
+@functools.lru_cache(maxsize=None)
 def _update_constraint_efc_func(
   track_changes: bool, cone_rows: bool = False, is_discrete: bool = False, cone_changes: bool = False
 ):
   TRACK_CHANGES = track_changes
   CONE_ROWS = cone_rows
   CONE_CHANGES = cone_changes
-  IS_DISCRETE = is_discrete
+  elliptic_row_terms = _elliptic_row_terms_func(is_discrete)
 
   @wp.func
   def update_constraint_efc_fn(
@@ -2468,34 +2521,22 @@ def _update_constraint_efc_func(
       mu = float(0.0)
       ufrictionj = float(0.0)
       TT = float(0.0)
-      if wp.static(CONE_ROWS):
-        dim = int(0)
-        friction = types.vec5()
-        u = types.vec6()
+      dim = int(0)
+      friction = types.vec5()
+      u = types.vec6()
 
       if is_elliptic:
-        conid = efc_id_in[worldid, efcid]
-        efcid0 = contact_efc_address_in[conid, 0]
-        dim = contact_dim_in[conid]
-        friction = contact_friction_in[conid]
-        jaref0 = ctx_Jaref_in[worldid, efcid0]
-        D0 = efc_D_in[worldid, efcid0]
-        mu_scale = float(0.0)
-        if wp.static(IS_DISCRETE):
-          mu_scale = elliptic_mu_scale(D0, efc_D_in[worldid, contact_efc_address_in[conid, 1]])
-        else:
-          mu_scale = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
-        mu = friction[0] * mu_scale
-
-        for j in range(1, dim):
-          efcidj = contact_efc_address_in[conid, j]
-          frictionj = friction[j - 1]
-          uj = ctx_Jaref_in[worldid, efcidj] * frictionj
-          if wp.static(CONE_ROWS):
-            u[j] = uj
-          TT += uj * uj
-          if efcid == efcidj:
-            ufrictionj = uj * frictionj
+        efcid0, jaref0, D0, mu, ufrictionj, TT, u, dim, friction = elliptic_row_terms(
+          opt_impratio_invsqrt,
+          contact_friction_in,
+          contact_dim_in,
+          contact_efc_address_in,
+          efc_id_in,
+          efc_D_in,
+          worldid,
+          efcid,
+          ctx_Jaref_in,
+        )
 
       res = _eval_constraint(
         is_equality,
@@ -2852,16 +2893,25 @@ def _update_constraint_init_qfrc_constraint_sparse(compact: bool, max_records: i
 
 
 @functools.lru_cache(maxsize=None)
-def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int):
+def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool = False):
+  ELLIPTIC = elliptic
+  elliptic_row_terms = _elliptic_row_terms_func(False)
   scatter = _scatter_qfrc_blocks(False)
 
   @wp.func
   def update_constraint_qfrc_gradient_sparse_tiled_fn(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
     # Data in:
     ne_in: wp.array[int],
     nf_in: wp.array[int],
     nefc_in: wp.array[int],
     qfrc_smooth_in: wp.array2d[float],
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
     efc_jtdaj_adr_in: wp.array2d[int],
     efc_jtdaj_nrow_in: wp.array2d[int],
     efc_jtdaj_nblock_in: wp.array[int],
@@ -2920,7 +2970,30 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int):
       frictionloss = efc_frictionloss_in[worldid, efcid] if is_friction else 0.0
       Jaref = ctx_Jaref_in[worldid, efcid]
       D = efc_D_in[worldid, efcid]
-      res = _eval_constraint(is_equality, is_friction, False, Jaref, D, frictionloss, efcid, -1, 0.0, 0.0, 0.0, 0.0, 0.0)
+      is_elliptic = False
+      efcid0 = -1
+      jaref0 = float(0.0)
+      D0 = float(0.0)
+      mu = float(0.0)
+      ufrictionj = float(0.0)
+      TT = float(0.0)
+      if wp.static(ELLIPTIC):
+        is_elliptic = efc_type_in[worldid, efcid] == types.ConstraintType.CONTACT_ELLIPTIC
+        if is_elliptic:
+          efcid0, jaref0, D0, mu, ufrictionj, TT, _u, _dim, _friction = elliptic_row_terms(
+            opt_impratio_invsqrt,
+            contact_friction_in,
+            contact_dim_in,
+            contact_efc_address_in,
+            efc_id_in,
+            efc_D_in,
+            worldid,
+            efcid,
+            ctx_Jaref_in,
+          )
+      res = _eval_constraint(
+        is_equality, is_friction, is_elliptic, Jaref, D, frictionloss, efcid, efcid0, jaref0, D0, mu, ufrictionj, TT
+      )
       new_state = int(res[1])
       efc_force_out[worldid, efcid] = res[0]
       efc_state_out[worldid, efcid] = new_state
@@ -2929,6 +3002,10 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int):
         quad_changed_ids_out[worldid, slot] = efcid
       if old_state != new_state:
         changed += 1
+      elif wp.static(ELLIPTIC):
+        # the curvature of a contact in the cone's middle zone changes with every iterate
+        if new_state == types.ConstraintState.CONE.value:
+          changed += 1
 
     changed_sum = wp.tile_reduce(wp.add, wp.tile(changed, preserve_type=True))[0]
     if tid == 0:
@@ -2990,16 +3067,23 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int):
 
 
 @cache_kernel
-def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
-  update_constraint_qfrc_gradient_sparse_tiled_fn = _update_constraint_qfrc_gradient_sparse_tiled_func(nv)
+def _update_constraint_qfrc_gradient_sparse_tiled(nv: int, elliptic: bool = False):
+  update_constraint_qfrc_gradient_sparse_tiled_fn = _update_constraint_qfrc_gradient_sparse_tiled_func(nv, elliptic)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
     # Data in:
     ne_in: wp.array[int],
     nf_in: wp.array[int],
     nefc_in: wp.array[int],
     qfrc_smooth_in: wp.array2d[float],
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
     efc_jtdaj_adr_in: wp.array2d[int],
     efc_jtdaj_nrow_in: wp.array2d[int],
     efc_jtdaj_nblock_in: wp.array[int],
@@ -3034,10 +3118,16 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int):
   ):
     worldid, tid = wp.tid()
     update_constraint_qfrc_gradient_sparse_tiled_fn(
+      opt_impratio_invsqrt,
       ne_in,
       nf_in,
       nefc_in,
       qfrc_smooth_in,
+      contact_friction_in,
+      contact_dim_in,
+      contact_efc_address_in,
+      efc_type_in,
+      efc_id_in,
       efc_jtdaj_adr_in,
       efc_jtdaj_nrow_in,
       efc_jtdaj_nblock_in,
@@ -6855,8 +6945,9 @@ def _megakernel_block_dim(m: types.Model, d: types.Data) -> int:
 
 def _megakernel_from_start(m: types.Model) -> bool:
   """Whether the megakernel also runs the first iterations, in which every world is solving."""
-  # Not for dense elliptic cones, whose Hessian is rebuilt every iteration: that is faster as a
-  # launch of its own while most worlds solve. Not for worlds with dofs for less than half the
+  # Not for elliptic cones: a dense Hessian is rebuilt every iteration, and with a sparse Jacobian a
+  # world with contacts in the cone's middle zone factors every iteration; both measured faster as
+  # launches of their own while most worlds solve. Not for worlds with dofs for less than half the
   # lanes of a block, which then mostly idle. And not for a Hessian in one tile on a Warp that
   # zeroes its lower triangle, where the megakernel spills (see _update_gradient_cholesky_func).
   return (
@@ -6917,8 +7008,8 @@ def _megakernel_supported(m: types.Model, compact: bool) -> bool:
       m.nv <= types.H_ONE_TILE_MAX
       or (m.opt.cone != types.ConeType.ELLIPTIC and (m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full))
     )
-    # the megakernel's constraint update for a sparse Jacobian is pyramidal only
-    and not (m.is_sparse and m.opt.cone == types.ConeType.ELLIPTIC)
+    # a sparse elliptic Hessian rebuilt in every iteration is faster with a launch of its own
+    and not (m.is_sparse and m.opt.cone == types.ConeType.ELLIPTIC and not _incremental_elliptic(m))
     and not compact
     and m.opt.integrator != types.IntegratorType.DISCRETE
     # the megakernel runs the phases' unordered atomics and has no deterministic variant
@@ -6938,19 +7029,23 @@ def _solve_megakernel(
   nC: int,
   cone_rows: bool,
   block_dim: int,
+  max_condim: int = 3,
 ):
   """Newton iterations of a world in one block: the phases of _solver_iteration in a loop."""
   NV = nv
   STAGE_ROWS = _MEGAKERNEL_STAGE_ROWS
   STAGE_WIDTH = -(-nv // block_dim) * block_dim
   IS_SPARSE = is_sparse
-  INCREMENTAL = cone_type != types.ConeType.ELLIPTIC
+  # elliptic cones with a sparse Jacobian: an incremental base Hessian, the cone contacts on top
+  CONE_SPARSE = cone_type == types.ConeType.ELLIPTIC and is_sparse
+  INCREMENTAL = cone_type != types.ConeType.ELLIPTIC or is_sparse
   mul_m = support.mul_m_kernel_func(True)
   # no CG, and no discrete integrator, whose sleeping dofs break the Newton direction's known slope
   linesearch = _linesearch_iterative_kernel_func(
     ls_iterations, cone_type, True, is_sparse, INCREMENTAL, warn_overflow, False, False, True
   )
-  constraint_gradient = _update_constraint_qfrc_gradient_sparse_tiled_func(nv)
+  constraint_gradient = _update_constraint_qfrc_gradient_sparse_tiled_func(nv, CONE_SPARSE)
+  cone_cholesky_sparse = _update_gradient_cone_cholesky_sparse_func(nv_pad, True, max_condim)
   h_incremental_sparse = _update_gradient_h_incremental_sparse_func(False)
   constraint_efc = _update_constraint_efc_func(True, False, False)
   qfrc_dense = _update_constraint_init_qfrc_constraint_dense_func(True, False)
@@ -7048,6 +7143,7 @@ def _solve_megakernel(
     ctx_cone_coef_out: wp.array2d[types.vec6],
     ctx_cone_weight_out: wp.array2d[float],
     ctx_cone_base_out: wp.array2d[int],
+    ctx_cone_ids_out: wp.array2d[int],
     nsolving_out: wp.array[int],
     ctx_done_out: wp.array[bool],
   ):
@@ -7212,10 +7308,16 @@ def _solve_megakernel(
         )
       elif wp.static(IS_SPARSE):
         constraint_gradient(
+          opt_impratio_invsqrt,
           ne_in,
           nf_in,
           nefc_in,
           qfrc_smooth_in,
+          contact_friction_in,
+          contact_dim_in,
+          contact_efc_address_in,
+          efc_type_in,
+          efc_id_in,
           efc_jtdaj_adr_in,
           efc_jtdaj_nrow_in,
           efc_jtdaj_nblock_in,
@@ -7373,7 +7475,33 @@ def _solve_megakernel(
       _syncthreads()
 
       # Newton direction; without tracked state changes the rebuild above ends with it
-      if wp.static(INCREMENTAL and ONE_TILE):
+      if wp.static(CONE_SPARSE):
+        cone_cholesky_sparse(
+          opt_impratio_invsqrt,
+          contact_friction_in,
+          contact_dim_in,
+          efc_id_in,
+          efc_jtdaj_adr_in,
+          efc_jtdaj_nblock_in,
+          efc_J_rownnz_in,
+          efc_J_rowadr_in,
+          efc_J_colind_in,
+          efc_J_in,
+          efc_D_in,
+          efc_state_out,
+          worldid,
+          tid,
+          ctx_Jaref_out,
+          ctx_grad_out,
+          ctx_h_out,
+          state_changed_count_out,
+          ctx_done_out,
+          ctx_cone_ids_out,
+          ctx_search_out,
+          ctx_search_dot_out,
+          ctx_newton_decrement_out,
+        )
+      elif wp.static(INCREMENTAL and ONE_TILE):
         cholesky(
           worldid,
           ctx_grad_out,
@@ -7438,6 +7566,7 @@ def _megakernel_kernel(m: types.Model, d: types.Data, ctx: SolverContext) -> wp.
     m.M_colind.shape[0] if elliptic else 0,
     ctx.cone_coef is not None,
     _megakernel_block_dim(m, d),
+    max(3, int(m.nmaxcondim)) if ctx.cone_ids is not None else 3,
   )
 
 
@@ -7520,6 +7649,7 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
       ctx.cone_coef,
       ctx.cone_weight,
       ctx.cone_base,
+      ctx.cone_ids,
       nsolving,
       ctx.done,
     ],
@@ -7535,7 +7665,7 @@ def _solver_iteration(
   nsolving: wp.array[int],
   compact: bool = False,
 ):
-  # Small sparse pyramidal Newton models can evaluate constraint states,
+  # Small sparse Newton models with an incremental Hessian can evaluate constraint states,
   # generalized forces, and the gradient together in one block per world.
   _linesearch(m, d, ctx)
 
@@ -7543,7 +7673,6 @@ def _solver_iteration(
   fuse_constraint_update = (
     incremental
     and m.is_sparse
-    and m.opt.cone != types.ConeType.ELLIPTIC
     and not compact
     and m.nv <= 50
     # The fused kernel accumulates qfrc_constraint and the gradient with unordered atomics.
@@ -7556,13 +7685,19 @@ def _solver_iteration(
 
   if fuse_constraint_update:
     wp.launch_tiled(
-      _update_constraint_qfrc_gradient_sparse_tiled(m.nv),
+      _update_constraint_qfrc_gradient_sparse_tiled(m.nv, m.opt.cone == types.ConeType.ELLIPTIC),
       dim=d.nworld,
       inputs=[
+        m.opt.impratio_invsqrt,
         d.ne,
         d.nf,
         d.nefc,
         d.qfrc_smooth,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.efc_address,
+        d.efc.type,
+        d.efc.id,
         d.efc.jtdaj_adr,
         d.efc.jtdaj_nrow,
         d.efc.jtdaj_nblock,
