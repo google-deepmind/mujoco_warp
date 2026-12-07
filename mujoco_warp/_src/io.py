@@ -2377,7 +2377,7 @@ def _kinematics_lanes(mjm: mujoco.MjModel) -> tuple[types.LaneSet, ...]:
   if nbody == 1 or nlane[1:].max() > _KINEMATICS_LANES_CHUNK:
     return ()
 
-  # cut the largest child subtrees off a body until what is left fits in a chunk
+  # keep the largest child subtrees that fit in a chunk and cut the rest
   children = [[] for _ in range(nbody)]
   for i in range(1, nbody):
     children[parentid[i]].append(i)
