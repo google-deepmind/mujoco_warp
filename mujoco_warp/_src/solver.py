@@ -6009,16 +6009,14 @@ def _jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min
   return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
 
 
-@cache_kernel
-def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_condim: int):
-  """Newton direction with elliptic cones, sparse Jacobian: cone contacts on the base Hessian."""
-  NV_PAD = nv_pad
-  SKIP_NOFLIP = skip_noflip
+@functools.lru_cache(maxsize=None)
+def _add_cone_contacts_func(max_condim: int):
+  """Adds the curvature of the contacts in the cone's middle zone to a Hessian tile (sparse J)."""
   MAX_CONDIM = max_condim
   curvature_terms, hessian_entry = _elliptic_curvature_funcs(max_condim, False)
 
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
-  def kernel(
+  @wp.func
+  def add_cone_contacts_fn(
     # Model:
     opt_impratio_invsqrt: wp.array[float],
     # Data in:
@@ -6034,27 +6032,13 @@ def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_
     efc_D_in: wp.array2d[float],
     efc_state_in: wp.array2d[int],
     # In:
+    worldid: int,
+    rank: int,
     ctx_Jaref_in: wp.array2d[float],
-    ctx_grad_in: wp.array2d[float],
-    ctx_h_in: wp.array3d[float],
-    state_changed_count_in: wp.array[int],
-    ctx_done_in: wp.array[bool],
+    mat_tile: Any,
     # Out:
     ctx_cone_ids_out: wp.array2d[int],
-    ctx_search_out: wp.array2d[float],
-    ctx_search_dot_out: wp.array[float],
-    ctx_newton_decrement_out: wp.array[float],
   ):
-    worldid, rank = wp.tid()
-
-    if ctx_done_in[worldid]:
-      return
-
-    # a world with contacts in the cone's middle zone counts their rows as changes: it never skips
-    if wp.static(SKIP_NOFLIP):
-      if state_changed_count_in[worldid] == 0:
-        return
-
     # list the contacts in the cone's middle zone, each lane after the lanes before it
     lanes = wp.block_dim()
     nblock = efc_jtdaj_nblock_in[worldid]
@@ -6073,9 +6057,7 @@ def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_
           slot += 1
     _syncthreads()
 
-    # A contact adds its curvature over the dofs it touches, straight into the tile that is
-    # factored: the base Hessian in ctx.h stays without the cone terms.
-    mat_tile = wp.tile_load(ctx_h_in[worldid], shape=(wp.static(NV_PAD), wp.static(NV_PAD)), storage="shared")
+    # a contact adds its curvature over the dofs it touches
     for c in range(ncone):
       head_row = ctx_cone_ids_out[worldid, c]
       head_adr = efc_J_rowadr_in[worldid, head_row]
@@ -6110,6 +6092,76 @@ def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_
         # every lane has an entry of its own
         wp.tile_scatter_add(mat_tile, hrow, hcol, hval, has_entry, False)
 
+  return add_cone_contacts_fn
+
+
+@functools.lru_cache(maxsize=None)
+def _update_gradient_cone_cholesky_sparse_func(nv_pad: int, skip_noflip: bool, max_condim: int):
+  """Newton direction with elliptic cones, sparse Jacobian: cone contacts on the base Hessian."""
+  NV_PAD = nv_pad
+  SKIP_NOFLIP = skip_noflip
+  add_cone_contacts = _add_cone_contacts_func(max_condim)
+
+  @wp.func
+  def update_gradient_cone_cholesky_sparse_fn(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    efc_id_in: wp.array2d[int],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    # In:
+    worldid: int,
+    rank: int,
+    ctx_Jaref_in: wp.array2d[float],
+    ctx_grad_in: wp.array2d[float],
+    ctx_h_in: wp.array3d[float],
+    state_changed_count_in: wp.array[int],
+    ctx_done_in: wp.array[bool],
+    # Out:
+    ctx_cone_ids_out: wp.array2d[int],
+    ctx_search_out: wp.array2d[float],
+    ctx_search_dot_out: wp.array[float],
+    ctx_newton_decrement_out: wp.array[float],
+  ):
+    if ctx_done_in[worldid]:
+      return
+
+    # a world with contacts in the cone's middle zone counts their rows as changes: it never skips
+    if wp.static(SKIP_NOFLIP):
+      if state_changed_count_in[worldid] == 0:
+        return
+
+    # the base Hessian in ctx.h stays without the cone terms: they go into the tile that is factored
+    mat_tile = wp.tile_load(ctx_h_in[worldid], shape=(wp.static(NV_PAD), wp.static(NV_PAD)), storage="shared")
+    add_cone_contacts(
+      opt_impratio_invsqrt,
+      contact_friction_in,
+      contact_dim_in,
+      efc_id_in,
+      efc_jtdaj_adr_in,
+      efc_jtdaj_nblock_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      efc_D_in,
+      efc_state_in,
+      worldid,
+      rank,
+      ctx_Jaref_in,
+      mat_tile,
+      ctx_cone_ids_out,
+    )
+    # as _update_gradient_cholesky_func: Warp cannot factor in place a tile passed to a function
     if wp.static(_CHOLESKY_KEEP_OPPOSITE):
       wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
     else:
@@ -6121,6 +6173,68 @@ def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_
     ctx_newton_decrement_out[worldid] = sums[1]
     # search has nv entries: the bounds-checked store drops the padding
     wp.tile_store(ctx_search_out[worldid], wp.tile_map(wp.mul, output_tile, -1.0))
+
+  return update_gradient_cone_cholesky_sparse_fn
+
+
+@cache_kernel
+def _update_gradient_newton_elliptic_sparse(nv_pad: int, skip_noflip: bool, max_condim: int):
+  update_gradient_cone_cholesky_sparse_fn = _update_gradient_cone_cholesky_sparse_func(nv_pad, skip_noflip, max_condim)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    efc_id_in: wp.array2d[int],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    # In:
+    ctx_Jaref_in: wp.array2d[float],
+    ctx_grad_in: wp.array2d[float],
+    ctx_h_in: wp.array3d[float],
+    state_changed_count_in: wp.array[int],
+    ctx_done_in: wp.array[bool],
+    # Out:
+    ctx_cone_ids_out: wp.array2d[int],
+    ctx_search_out: wp.array2d[float],
+    ctx_search_dot_out: wp.array[float],
+    ctx_newton_decrement_out: wp.array[float],
+  ):
+    worldid, rank = wp.tid()
+    update_gradient_cone_cholesky_sparse_fn(
+      opt_impratio_invsqrt,
+      contact_friction_in,
+      contact_dim_in,
+      efc_id_in,
+      efc_jtdaj_adr_in,
+      efc_jtdaj_nblock_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      efc_D_in,
+      efc_state_in,
+      worldid,
+      rank,
+      ctx_Jaref_in,
+      ctx_grad_in,
+      ctx_h_in,
+      state_changed_count_in,
+      ctx_done_in,
+      ctx_cone_ids_out,
+      ctx_search_out,
+      ctx_search_dot_out,
+      ctx_newton_decrement_out,
+    )
 
   return kernel
 
