@@ -665,10 +665,10 @@ def _box_box_clip(
     dp = d[k]
     dq = d[k1]
 
-    # emit p if inside
+    # emit p if inside, retaining its boundary for subsequent clips
     if dp <= 0.0 and nout < _BOXBOX_MAXVERT:
       out[nout] = poly[k]
-      out_candidates[nout] = candidates[k]
+      out_candidates[nout] = candidates[k] | wp.where(dp == 0.0, boundary, 0)
       nout += 1
 
     # emit intersection if the edge strictly crosses the plane
@@ -1127,7 +1127,13 @@ def sphere_box(
     - Contact normal vectors.
   """
   center = wp.transpose(box_rot) @ (sphere_pos - box_pos)
+  dist, pos, normal = _sphere_box_local(center, sphere_radius, box_size)
+  return dist, box_pos + box_rot @ pos, box_rot @ normal
 
+
+@wp.func
+def _sphere_box_local(center: wp.vec3, sphere_radius: float, box_size: wp.vec3) -> Tuple[float, wp.vec3, wp.vec3]:
+  """Sphere-box contact with the sphere center, position and normal in the box frame."""
   clamped = wp.max(-box_size, wp.min(box_size, center))
   clamped_dir, dist = normalize_with_norm(clamped - center)
 
@@ -1144,18 +1150,16 @@ def sphere_box(
     nearest = wp.vec3(0.0)
     nearest[k // 2] = wp.where(k % 2, -1.0, 1.0)
     pos = center + nearest * (sphere_radius - closest) / 2.0
-    contact_normal = box_rot @ nearest
+    contact_normal = nearest
     contact_distance = -closest - sphere_radius
 
   else:
     deepest = center + clamped_dir * sphere_radius
     pos = 0.5 * (clamped + deepest)
-    contact_normal = box_rot @ clamped_dir
+    contact_normal = clamped_dir
     contact_distance = dist - sphere_radius
 
-  contact_position = box_pos + box_rot @ pos
-
-  return contact_distance, contact_position, contact_normal
+  return contact_distance, pos, contact_normal
 
 
 @wp.func
@@ -1193,8 +1197,9 @@ def capsule_box_shift(
   box_size: wp.vec3,
 ) -> Tuple[wp.vec3, float, wp.vec3]:
   """Shift an intersecting capsule centerline outside the box before finding witnesses."""
-  pos = wp.transpose(box_rot) @ (capsule_pos - box_pos)
-  axis = wp.transpose(box_rot) @ capsule_axis
+  boxmatT = wp.transpose(box_rot)
+  pos = boxmatT @ (capsule_pos - box_pos)
+  axis = boxmatT @ capsule_axis
   depth, normal = _segment_box_depth(pos, axis, capsule_half_length, box_size)
   shift = wp.where(depth > 0.0, depth + capsule_radius, 0.0)
   offset = box_rot @ normal * shift
@@ -1516,8 +1521,10 @@ def _capsule_box_contact(
   boxmatT = wp.transpose(box_rot)
   pos = boxmatT @ (capsule_pos - box_pos)
   halfaxis = (boxmatT @ capsule_axis) * capsule_half_length
-  center = box_rot @ (pos + halfaxis * segment) + box_pos
-  return sphere_box(center, capsule_radius, box_pos, box_rot, box_size)
+  # Stay in the box frame: a sphere center built in world coordinates rounds at the scale of
+  # the world position, so contacts would lose precision away from the origin.
+  dist, position, normal = _sphere_box_local(pos + halfaxis * segment, capsule_radius, box_size)
+  return dist, box_pos + box_rot @ position, box_rot @ normal
 
 
 @wp.func

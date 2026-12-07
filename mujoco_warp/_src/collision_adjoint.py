@@ -158,6 +158,8 @@ def _capsule_box_from_witness(
   feature: wp.vec3i,
 ) -> tuple[float, wp.vec3, wp.vec3]:
   """Replays one capsule-box contact with the closest feature fixed."""
+  if feature[0] == -4:
+    return float(0.0), wp.vec3(), wp.vec3()
   capsule_pos, shift, back = collision_primitive_core.capsule_box_shift(
     capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size
   )
@@ -191,6 +193,8 @@ def _box_box_from_witness(
 ) -> tuple[float, wp.vec3, wp.vec3]:
   """Replays one box contact with its separating axis and clipping boundaries fixed."""
   code = feature[0]
+  if code < 0:
+    return float(0.0), wp.vec3(), wp.vec3()
   rot = wp.transpose(box1_rot) @ box2_rot
   pos21 = wp.transpose(box1_rot) @ (box2_pos - box1_pos)
   if code >= 6:
@@ -243,37 +247,40 @@ def _box_box_from_witness(
   du = wp.vec3(sizeinc[bu] * rinc[ax, bu], sizeinc[bu] * rinc[ay, bu], sizeinc[bu] * rinc[a, bu] * sgn)
   dv = wp.vec3(sizeinc[bv] * rinc[ax, bv], sizeinc[bv] * rinc[ay, bv], sizeinc[bv] * rinc[a, bv] * sgn)
 
-  if (candidate & 15) == 0:  # Intersection of two reference boundaries.
+  incident = candidate & 15
+  if (incident & (incident - 1)) != 0:  # Original incident corner, possibly also on a clip plane.
+    corner = int(0)
+    for k in range(4):
+      if incident == ((1 << k) | (1 << ((k + 3) % 4))):
+        corner = k
+    su = wp.where(corner == 0 or corner == 3, 1.0, -1.0)
+    sv = wp.where(corner < 2, 1.0, -1.0)
+    point = cx + su * du + sv * dv
+  elif (candidate & 48) != 0 and (candidate & 192) != 0:  # Intersection of two reference boundaries.
     x = wp.where((candidate & 16) != 0, sizeref[ax], -sizeref[ax])
     y = wp.where((candidate & 64) != 0, sizeref[ay], -sizeref[ay])
     det = du[0] * dv[1] - du[1] * dv[0]
     u = ((x - cx[0]) * dv[1] - (y - cx[1]) * dv[0]) / det
     v = (du[0] * (y - cx[1]) - du[1] * (x - cx[0])) / det
     point = wp.vec3(x, y, cx[2] + u * du[2] + v * dv[2])
-  else:
+  else:  # Incident edge intersecting a reference boundary.
     corner = int(0)
     for k in range(4):
-      if (candidate & (1 << k)) != 0:
+      if (incident & (1 << k)) != 0:
         corner = k
-    if (candidate & 240) == 0:  # Original incident corner.
-      for k in range(4):
-        if candidate == ((1 << k) | (1 << ((k + 3) % 4))):
-          corner = k
     su = wp.where(corner == 0 or corner == 3, 1.0, -1.0)
     sv = wp.where(corner < 2, 1.0, -1.0)
     p = cx + su * du + sv * dv
-    point = p
-    if (candidate & 240) != 0:  # Incident edge intersecting a reference boundary.
-      next_corner = (corner + 1) % 4
-      qu = wp.where(next_corner == 0 or next_corner == 3, 1.0, -1.0)
-      qv = wp.where(next_corner < 2, 1.0, -1.0)
-      q = cx + qu * du + qv * dv
-      coord = wp.where((candidate & 48) != 0, 0, 1)
-      sign = wp.where((candidate & (16 | 64)) != 0, 1.0, -1.0)
-      limit = wp.where(coord == 0, sizeref[ax], sizeref[ay])
-      dp, dq = sign * p[coord] - limit, sign * q[coord] - limit
-      t = dp / (dp - dq)
-      point = wp.vec3(p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2] + t * (q[2] - p[2]))
+    next_corner = (corner + 1) % 4
+    qu = wp.where(next_corner == 0 or next_corner == 3, 1.0, -1.0)
+    qv = wp.where(next_corner < 2, 1.0, -1.0)
+    q = cx + qu * du + qv * dv
+    coord = wp.where((candidate & 48) != 0, 0, 1)
+    sign = wp.where((candidate & (16 | 64)) != 0, 1.0, -1.0)
+    limit = wp.where(coord == 0, sizeref[ax], sizeref[ay])
+    dp, dq = sign * p[coord] - limit, sign * q[coord] - limit
+    t = dp / (dp - dq)
+    point = wp.vec3(p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), p[2] + t * (q[2] - p[2]))
 
   height = sgn * (sizeref[a] + 0.5 * point[2])
   posc = wp.vec3(
@@ -315,11 +322,15 @@ def _primitive_witness(
     feature = wp.vec4i(cb_feature[0], cb_feature[1], cb_feature[2], 0)
   elif type0 == GeomType.BOX and type1 == GeomType.BOX:
     rot0, rot1 = math.quat_to_mat(quat0), math.quat_to_mat(quat1)
-    # Gap filtering can shift slots; match the retained contact position.
-    margin = wp.max(margin, reference_dist)
+    # Reconstructed rotations can round a contact just outside the retained margin.
+    scale = wp.max(wp.length(pos1 - pos0), wp.max(wp.length(size0), wp.length(size1)))
+    margin = wp.max(margin, reference_dist) + 1.0e-6 * scale
     count, distances, positions, normal, candidates, bb_feature = collision_primitive_core.box_box_witness(
       pos0, rot0, size0, pos1, rot1, size1, margin
     )
+    if count == 0:
+      return point, wp.vec4i(-1, 0, 0, -1)
+    # Gap filtering can shift slots; match the retained contact position.
     best, slot = float(wp.inf), int(0)
     for i in range(count):
       error = wp.length_sq(positions[i] - reference_pos)

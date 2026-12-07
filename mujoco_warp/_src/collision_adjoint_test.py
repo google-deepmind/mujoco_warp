@@ -24,7 +24,138 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_adjoint
+from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import diff
+from mujoco_warp._src import math
+from mujoco_warp._src.types import GeomType
+from mujoco_warp._src.types import vec8i
+
+
+@wp.kernel(enable_backward=False)
+def _box_box_boundary_witness(
+  # In:
+  positions_in: wp.array[wp.vec3],
+  rotations_in: wp.array[wp.mat33],
+  sizes_in: wp.array[wp.vec3],
+  margin: float,
+  # Out:
+  count_out: wp.array[int],
+  candidates_out: wp.array[vec8i],
+  feature_out: wp.array[wp.vec3i],
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  count, dist, pos, normal, candidates, feature = collision_primitive_core.box_box_witness(
+    positions_in[0], rotations_in[0], sizes_in[0], positions_in[1], rotations_in[1], sizes_in[1], margin
+  )
+  count_out[0] = count
+  candidates_out[0] = candidates
+  feature_out[0] = feature
+  for i in range(count):
+    dist_out[i] = dist[i]
+    pos_out[i] = pos[i]
+    normal_out[i] = normal
+
+
+@wp.kernel(enable_backward=True)
+def _box_box_boundary_replay(
+  # In:
+  positions_in: wp.array[wp.vec3],
+  rotations_in: wp.array[wp.mat33],
+  sizes_in: wp.array[wp.vec3],
+  candidates_in: wp.array[vec8i],
+  feature_in: wp.array[wp.vec3i],
+  # Out:
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  i = wp.tid()
+  dist, pos, normal = collision_adjoint._box_box_from_witness(
+    positions_in[0],
+    rotations_in[0],
+    sizes_in[0],
+    positions_in[1],
+    rotations_in[1],
+    sizes_in[1],
+    feature_in[0],
+    candidates_in[0][i],
+  )
+  dist_out[i] = dist
+  pos_out[i] = pos
+  normal_out[i] = normal
+
+
+@wp.kernel(enable_backward=False)
+def _box_box_recover_witness(
+  # In:
+  positions_in: wp.array[wp.vec3],
+  quaternions_in: wp.array[wp.quat],
+  sizes_in: wp.array[wp.vec3],
+  reference_pos: wp.vec3,
+  reference_dist: float,
+  margin: float,
+  # Out:
+  feature_out: wp.array[wp.vec4i],
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  _, feature = collision_adjoint._primitive_witness(
+    positions_in[0],
+    quaternions_in[0],
+    positions_in[1],
+    quaternions_in[1],
+    sizes_in[0],
+    sizes_in[1],
+    GeomType.BOX,
+    GeomType.BOX,
+    reference_pos,
+    reference_dist,
+    wp.mat33(),
+    margin,
+  )
+  dist, pos, normal = collision_adjoint._box_box_from_witness(
+    positions_in[0],
+    math.quat_to_mat(quaternions_in[0]),
+    sizes_in[0],
+    positions_in[1],
+    math.quat_to_mat(quaternions_in[1]),
+    sizes_in[1],
+    wp.vec3i(feature[0], feature[1], feature[2]),
+    feature[3],
+  )
+  feature_out[0] = feature
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+
+
+@wp.kernel(enable_backward=True)
+def _capsule_box_miss_replay(
+  # In:
+  capsule_pos_in: wp.array[wp.vec3],
+  # Out:
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  slot = wp.tid()
+  dist, pos, normal = collision_adjoint._capsule_box_from_witness(
+    capsule_pos_in[0],
+    wp.vec3(0.0, 0.0, 1.0),
+    0.125,
+    0.5,
+    wp.vec3(),
+    wp.identity(n=3, dtype=float),
+    wp.vec3(1.0),
+    slot,
+    wp.vec3i(-4, 0, 0),
+  )
+  dist_out[slot] = dist
+  pos_out[slot] = pos
+  normal_out[slot] = normal
 
 
 class CollisionAdjointTest(parameterized.TestCase):
@@ -34,6 +165,153 @@ class CollisionAdjointTest(parameterized.TestCase):
     super().setUp()
     self.addCleanup(diff.RULES.update, diff.RULES.copy())
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
+
+  @parameterized.named_parameters(
+    ("reference_corners", 1.0, False, [96, 160, 144, 80]),
+    ("incident_corners", 2.0, False, [41, 34, 22, 24]),
+    ("parallel_boundary", 0.1, True, [19, 22]),
+  )
+  def test_box_box_boundary_witness(self, half_y, parallel, expected_candidates):
+    """Boundary witnesses reproduce primal contacts and their fixed-feature derivatives."""
+    if parallel:
+      positions = [[0.0, 0.0, 0.0], [0.2, 0.0, 0.205]]
+      rotations = [np.eye(3), np.eye(3)]
+      sizes = [[0.1, half_y, 0.1], [0.1, 0.1, 0.1]]
+      margin = 0.01
+    else:
+      positions = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.19]]
+      rotations = [np.eye(3), np.array([[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]])]
+      sizes = [[0.25, half_y, 0.1], [1.25, 1.25, 0.1]]
+      margin = 0.0
+    inputs = [
+      wp.array(positions, dtype=wp.vec3),
+      wp.array(rotations, dtype=wp.mat33),
+      wp.array(sizes, dtype=wp.vec3),
+    ]
+    count = wp.full(1, -1, dtype=int)
+    candidates = wp.full(1, -1, dtype=vec8i)
+    feature = wp.full(1, -1, dtype=wp.vec3i)
+    forward = [wp.full(8, wp.inf, dtype=dtype) for dtype in (float, wp.vec3, wp.vec3)]
+    wp.launch(
+      _box_box_boundary_witness,
+      dim=1,
+      inputs=[*inputs, margin],
+      outputs=[count, candidates, feature, *forward],
+    )
+    n = int(count.numpy()[0])
+    self.assertEqual(n, len(expected_candidates))
+    np.testing.assert_array_equal(candidates.numpy()[0][:n], expected_candidates)
+    np.testing.assert_array_equal(feature.numpy()[0], [2, 1, 4])
+    replay = [wp.full(n, wp.inf, dtype=dtype) for dtype in (float, wp.vec3, wp.vec3)]
+    wp.launch(_box_box_boundary_replay, dim=n, inputs=[*inputs, candidates, feature], outputs=replay)
+    for actual, expected in zip(replay, forward):
+      np.testing.assert_allclose(actual.numpy(), expected.numpy()[:n], rtol=1e-5, atol=1e-5)
+
+    seeds = [
+      np.linspace(0.2, 0.7, n, dtype=np.float32),
+      np.linspace(-0.4, 0.6, 3 * n, dtype=np.float32).reshape(n, 3),
+      np.linspace(0.3, -0.2, 3 * n, dtype=np.float32).reshape(n, 3),
+    ]
+    gradients = [wp.zeros_like(array) for array in inputs]
+    wp.launch(
+      _box_box_boundary_replay,
+      dim=n,
+      inputs=[*inputs, candidates, feature],
+      outputs=replay,
+      adjoint=True,
+      adj_inputs=[*gradients, None, None],
+      adj_outputs=[wp.array(seed, dtype=out.dtype) for out, seed in zip(replay, seeds)],
+    )
+    # Feature selection is nonsmooth at exact ties; differentiate the selected witness.
+    step = 1e-3
+    for array, gradient in zip(inputs, gradients):
+      actual = gradient.numpy().copy()
+      base = array.numpy().copy()
+      expected = np.empty_like(base)
+      for index in np.ndindex(base.shape):
+        values = []
+        for sign in (-1, 1):
+          perturbed = base.copy()
+          perturbed[index] += sign * step
+          array.assign(perturbed)
+          wp.launch(_box_box_boundary_replay, dim=n, inputs=[*inputs, candidates, feature], outputs=replay)
+          values.append(sum(np.sum(out.numpy().astype(float) * seed) for out, seed in zip(replay, seeds)))
+        expected[index] = (values[1] - values[0]) / (2 * step)
+      array.assign(base)
+      self.assertTrue(np.isfinite(actual).all())
+      np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=2e-4)
+
+  @parameterized.parameters(False, True)
+  def test_box_box_witness_recovery(self, separated):
+    """A rounded margin retains a witness; a real miss replays zero outputs."""
+    positions = wp.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0 if separated else 0.205]], dtype=wp.vec3)
+    sizes = wp.full(2, 0.1, dtype=wp.vec3)
+    rotations = wp.array([np.eye(3), np.eye(3)], dtype=wp.mat33)
+    quaternions = wp.array([[1.0, 0.0, 0.0, 0.0]] * 2, dtype=wp.quat)
+    count = wp.full(1, -1, dtype=int)
+    candidates = wp.full(1, -1, dtype=vec8i)
+    feature = wp.full(1, -1, dtype=wp.vec3i)
+    forward = [wp.full(8, wp.inf, dtype=dtype) for dtype in (float, wp.vec3, wp.vec3)]
+    wp.launch(
+      _box_box_boundary_witness,
+      dim=1,
+      inputs=[positions, rotations, sizes, 1.0],
+      outputs=[count, candidates, feature, *forward],
+    )
+    self.assertEqual(count.numpy()[0], 4)
+    reference_pos = wp.vec3(forward[1].numpy()[0])
+    # One ULP models the margin discrepancy from recomputing a rotation in float32.
+    margin = 0.0 if separated else float(np.nextafter(forward[0].numpy()[0], np.float32(-np.inf)))
+    recovered_feature = wp.full(1, -2, dtype=wp.vec4i)
+    replay = [wp.full(1, wp.inf, dtype=dtype) for dtype in (float, wp.vec3, wp.vec3)]
+    wp.launch(
+      _box_box_recover_witness,
+      dim=1,
+      inputs=[positions, quaternions, sizes, reference_pos, margin, margin],
+      outputs=[recovered_feature, *replay],
+    )
+    if separated:
+      self.assertEqual(recovered_feature.numpy()[0, 0], -1)
+      for output in replay:
+        np.testing.assert_array_equal(output.numpy(), 0.0)
+      candidates.fill_(-1)
+      feature.assign([[-1, 0, 0]])
+      inputs = [positions, rotations, sizes]
+      gradients = [wp.zeros_like(array) for array in inputs]
+      wp.launch(
+        _box_box_boundary_replay,
+        dim=1,
+        inputs=[*inputs, candidates, feature],
+        outputs=replay,
+        adjoint=True,
+        adj_inputs=[*gradients, None, None],
+        adj_outputs=[wp.ones_like(output) for output in replay],
+      )
+      for gradient in gradients:
+        np.testing.assert_array_equal(gradient.numpy(), 0.0)
+    else:
+      np.testing.assert_array_equal(recovered_feature.numpy()[0], [2, 1, 4, candidates.numpy()[0, 0]])
+      for actual, expected in zip(replay, forward):
+        np.testing.assert_allclose(actual.numpy()[0], expected.numpy()[0], rtol=1e-5, atol=1e-5)
+
+  def test_capsule_box_missing_witness(self):
+    """The capsule-box miss sentinel has zero outputs and no pose derivative."""
+    position = wp.array([[2.0, 0.0, 0.0]], dtype=wp.vec3)
+    outputs = [wp.full(2, wp.inf, dtype=dtype) for dtype in (float, wp.vec3, wp.vec3)]
+    wp.launch(_capsule_box_miss_replay, dim=2, inputs=[position], outputs=outputs)
+    for output in outputs:
+      np.testing.assert_array_equal(output.numpy(), 0.0)
+    gradient = wp.zeros_like(position)
+    wp.launch(
+      _capsule_box_miss_replay,
+      dim=2,
+      inputs=[position],
+      outputs=outputs,
+      adjoint=True,
+      adj_inputs=[gradient],
+      adj_outputs=[wp.ones_like(output) for output in outputs],
+    )
+    np.testing.assert_array_equal(gradient.numpy(), 0.0)
 
   @parameterized.product(nworld=(1, 2), first=("plane", "sphere"))
   def test_contact_geometry(self, nworld, first):
