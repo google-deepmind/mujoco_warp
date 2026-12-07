@@ -693,6 +693,59 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(partitions[0], [(0,), (1,)])
     self.assertEqual(partitions[1], partitions[0])
 
+  def test_sleeping_rows(self):
+    """As MuJoCo, constraints whose trees all sleep get no rows, in island and world order."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+
+    def kit(k):
+      return f"""
+      <body name="a{k}" pos="0 {3 * k} 1"><freejoint/><geom size=".1"/></body>
+      <body name="b{k}" pos="1 {3 * k} 1">
+        <joint name="ball{k}" type="ball" range="0 20"/><geom size=".1"/>
+        <body pos=".3 0 0"><joint name="s{k}" type="slide" range="-.05 .05" frictionloss="1"/><geom size=".1"/></body>
+      </body>
+      <body name="c{k}" pos="2 {3 * k} 1"><joint name="h{k}" range="-.1 .1" frictionloss="1"/><geom size=".1"/></body>
+      """
+
+    def eq(k):
+      return f'<connect body1="a{k}" body2="b{k}" anchor="0 0 0"/><weld body1="a{k}" body2="c{k}"/><joint joint1="h{k}" joint2="s{k}"/>'
+
+    def ten(k):
+      return f'<fixed range="-.02 .02" frictionloss=".5"><joint joint="s{k}" coef="1"/><joint joint="h{k}" coef="1"/></fixed>'
+
+    mjm = mujoco.MjModel.from_xml_string(f"""
+    <mujoco>
+      <option jacobian="sparse" gravity="0 0 0" sleep_tolerance="100"><flag sleep="enable"/></option>
+      <worldbody>{kit(0)}{kit(1)}</worldbody>
+      <tendon>{ten(0)}{ten(1)}</tendon>
+      <equality>{eq(0)}{eq(1)}</equality>
+    </mujoco>
+    """)
+    mjd = mujoco.MjData(mjm)
+    for k in range(2):
+      ball = mjm.jnt_qposadr[mjm.joint(f"ball{k}").id]
+      mjd.qpos[ball : ball + 4] = [np.cos(0.3), 0, np.sin(0.3), 0]
+      mjd.qpos[mjm.jnt_qposadr[mjm.joint(f"s{k}").id]] = 0.08
+      mjd.qpos[mjm.jnt_qposadr[mjm.joint(f"h{k}").id]] = 0.2
+    # kit 0 falls asleep past its limits (MuJoCo wakes trees whose qpos is set); kit 1 is kept awake
+    awake = [mjm.jnt_dofadr[mjm.joint(f"{name}1").id] for name in ("s", "h")]
+    for _ in range(2 * mujoco.mjMINAWAKE):
+      mjd.qvel[awake] = 1000.0
+      mujoco.mj_step(mjm, mjd)
+    mujoco.mj_forward(mjm, mjd)
+    np.testing.assert_array_equal(mjd.tree_asleep[:3] >= 0, True)
+    np.testing.assert_array_equal(mjd.tree_asleep[3:] < 0, True)
+
+    for island_solve in (False, True):
+      m = mjw.put_model(mjm)
+      _islands(m, island_solve)
+      d = mjw.put_data(mjm, mjd)
+      self.assertEqual(island.island_rows(m), island_solve)
+      mjw.forward(m, d)
+      counts = [x.numpy()[0] for x in (d.ne, d.nf, d.nl, d.nefc)]
+      self.assertEqual(counts, [mjd.ne, mjd.nf, mjd.nl, mjd.nefc])
+      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-5, atol=0.1)
+
   def test_sleep(self):
     """Sleeping islands are skipped as the world solver holds them: same states, no force."""
     self.enterContext(mock.patch.object(island, "MIN_NV", 0))
