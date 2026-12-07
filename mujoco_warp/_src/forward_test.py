@@ -137,6 +137,35 @@ class ForwardTest(parameterized.TestCase):
 
     # TODO(team): test actearly
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(0, DisableBit.ACTUATION)
+  def test_actuator_gravcomp_no_actuators(self, disableflags):
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body gravcomp="1">
+          <joint type="hinge" axis="0 1 0" actuatorfrcrange="-0.5 0.5" actuatorgravcomp="true"/>
+          <geom type="capsule" fromto="0 0 0 .3 0 0" size=".05"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+      overrides={"opt.disableflags": disableflags},
+    )
+
+    for arr in (d.qfrc_actuator, d.qacc):
+      arr.fill_(wp.inf)
+
+    mjw.forward(m, d)
+
+    self.assertNotEqual(mjd.qfrc_gravcomp[0], 0.0)
+    _assert_eq(d.qfrc_actuator.numpy()[0], mjd.qfrc_actuator, "qfrc_actuator")
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    if not disableflags:
+      self.assertEqual(abs(mjd.qfrc_actuator[0]), 0.5)
+
   @parameterized.parameters(IntegratorType.EULER, IntegratorType.RK4)
   def test_rotational_setpoint_wrapping(self, integrator):
     mjm, mjd, m, d = test_data.fixture(
