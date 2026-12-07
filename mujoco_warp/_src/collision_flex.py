@@ -2006,7 +2006,9 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
 
       tol = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
 
-      row = wp.where(epa_vert_out.shape[0] < naccdmax_in, slot, pairid)
+      row = pairid
+      if wp.static(grid_stride):
+        row = slot
       dist, ncontact, w1, w2, _ = ccd(
         tol,
         radius1 + radius2 + mix_margin,
@@ -2497,8 +2499,9 @@ def _flex_narrowphase_elem_detect(
             )
           wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.CCD))
           continue
-        # the thread's EPA row when there are fewer rows than candidates (_flex_threads)
-        row = wp.where(epa_vert.shape[0] < naccdmax_in, (worldid * flex_elemflexid.shape[0] + elemid) % nthread_in, ccdid)
+        row = ccdid
+        if wp.static(grid_stride):  # (the thread's row, _flex_threads)
+          row = (worldid * flex_elemflexid.shape[0] + elemid) % nthread_in
 
         did = geom_dataid[worldid % geom_dataid.shape[0], geomid]
         tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
@@ -2686,8 +2689,9 @@ def _flex_narrowphase_elem_detect(
             )
           wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.CCD))
           continue
-        # the thread's EPA row when there are fewer rows than candidates (_flex_threads)
-        row = wp.where(epa_vert.shape[0] < naccdmax_in, (worldid * flex_elemflexid.shape[0] + elemid) % nthread_in, ccdid)
+        row = ccdid
+        if wp.static(grid_stride):  # (the thread's row, _flex_threads)
+          row = (worldid * flex_elemflexid.shape[0] + elemid) % nthread_in
 
         tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
 
@@ -3697,6 +3701,7 @@ class FlexWorkspace:
   flex_fps_min_dist: wp.array | None = None
   flex_num_groups: wp.array | None = None
   nccd: wp.array | None = None
+  nthread: int = 0  # the EPA kernels' threads when they stride with a row each, else 0
 
 
 _GRID_BLOCKS = 16  # (blocks of _GRID_BLOCK_DIM per SM: fewer, a tail of uneven indices; more, memory)
@@ -3733,8 +3738,9 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
     or m.has_3d_flex
   )
   needs_nccd = m.nmesh > 0 or m.has_ellipsoid_geom or cylinder_elem or m.has_1d_flex or m.has_3d_flex
-  # a row per thread of the kernels running EPA (or per candidate, if fewer)
-  capacity = min(d.naccdmax, _flex_threads(d)) if has_epa else 1
+  # a row per thread of the kernels running EPA, if they have fewer threads than candidates
+  nthread = _flex_threads(d) if has_epa and _flex_threads(d) < d.naccdmax else 0
+  capacity = nthread or (d.naccdmax if has_epa else 1)
 
   nccd = wp.zeros(1, dtype=int) if needs_nccd else None
 
@@ -3792,6 +3798,7 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
     epa_norm2=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
     epa_horizon=wp.empty(shape=(capacity, MJ_MAX_EPAHORIZON), dtype=int),
     nccd=nccd,
+    nthread=nthread,
   )
 
 
@@ -4102,13 +4109,10 @@ def _detect_elem_geom_candidates(
     )
 
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
-  # strided over the threads with a row each, if the rows don't cover the candidates
-  stride = ws.epa_vert.shape[0] < d.naccdmax
-  nthread = ws.epa_vert.shape[0]
-  block_dim, max_blocks = _flex_grid(nthread) if stride else (None, 0)
+  block_dim, max_blocks = _flex_grid(ws.nthread) if ws.nthread else (None, 0)
   wp.launch(
     _flex_narrowphase_elem_detect(
-      int(m.opt.warn_overflow), bool(m.has_cylinder_geom), bool(m.has_ellipsoid_geom), enable_ipc, stride
+      int(m.opt.warn_overflow), bool(m.has_cylinder_geom), bool(m.has_ellipsoid_geom), enable_ipc, ws.nthread > 0
     ),
     dim=(d.nworld, m.nflexelem),
     max_blocks=max_blocks,
@@ -4178,7 +4182,7 @@ def _detect_elem_geom_candidates(
       ws.nccd,
       epa_iterations,
       d.naconmax,
-      nthread,
+      ws.nthread or 1,
     ],
     outputs=[
       d.overflow,
@@ -4238,13 +4242,11 @@ def _run_flex_narrowphase(
 ):
   """Executes narrowphase collision detection for element pairs."""
   epa_iterations = m.opt.ccd_iterations
-  # strided over the threads with a row each, if the rows don't cover the candidates
-  stride = ws.epa_vert.shape[0] < d.naccdmax
-  nthread = ws.epa_vert.shape[0] if stride else d.naconmax
-  block_dim, max_blocks = _flex_grid(nthread) if stride else (None, 0)
+  nthread = ws.nthread or d.naconmax
+  block_dim, max_blocks = _flex_grid(ws.nthread) if ws.nthread else (None, 0)
   workspace_verts = wp.empty(nthread * 8, dtype=wp.vec3)
   wp.launch(
-    _flex_narrowphase(int(m.opt.warn_overflow), stride),
+    _flex_narrowphase(int(m.opt.warn_overflow), ws.nthread > 0),
     dim=d.naconmax,
     max_blocks=max_blocks,
     block_dim=block_dim,
