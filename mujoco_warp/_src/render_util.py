@@ -28,6 +28,9 @@ from mujoco_warp._src.types import RenderContext
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
+_DEFAULT_MIN_SPLAT_TRANSMITTANCE = 0.005
+_DEFAULT_SPLAT_DEPTH_TRANSMITTANCE_THRESHOLD = 0.1
+
 
 @wp.kernel
 def _convert_texture_data(
@@ -378,6 +381,8 @@ def create_render_context(
   splat_group_id: np.ndarray | None = None,
   deterministic: bool = False,
   backend: str = "warp",
+  splat_min_transmittance: float = _DEFAULT_MIN_SPLAT_TRANSMITTANCE,
+  splat_depth_transmittance_threshold: float = _DEFAULT_SPLAT_DEPTH_TRANSMITTANCE_THRESHOLD,
 ) -> RenderContext:
   """Creates a render context on device.
 
@@ -441,10 +446,24 @@ def create_render_context(
              and an OptiX-capable GPU). If "optix" is unavailable for the device or
              model, a warning explains why and "warp" is used. OptiX launches cannot be
              recorded into CUDA graphs.
+    splat_min_transmittance: Remaining transmittance below which Gaussian splat
+      compositing stops. Must be strictly between 0 and 1.
+    splat_depth_transmittance_threshold: Remaining transmittance below which
+      Gaussian splat depth is recorded. Must be strictly between 0 and 1 and
+      greater than or equal to splat_min_transmittance.
 
   Returns:
     The render context containing rendering fields and output arrays on device.
   """
+  splat_min_transmittance = float(splat_min_transmittance)
+  splat_depth_transmittance_threshold = float(splat_depth_transmittance_threshold)
+  if not 0.0 < splat_min_transmittance < 1.0:
+    raise ValueError("splat_min_transmittance must be strictly between 0 and 1")
+  if not 0.0 < splat_depth_transmittance_threshold < 1.0:
+    raise ValueError("splat_depth_transmittance_threshold must be strictly between 0 and 1")
+  if splat_depth_transmittance_threshold < splat_min_transmittance:
+    raise ValueError("splat_depth_transmittance_threshold must be greater than or equal to splat_min_transmittance")
+
   mjd = mujoco.MjData(mjm)
   mujoco.mj_forward(mjm, mjd)
 
@@ -527,15 +546,42 @@ def create_render_context(
   hfield_registry = {}
   hfield_bvh_id = [wp.uint64(0) for _ in range(nhfield)]
   hfield_bounds_size = [wp.vec3(0.0, 0.0, 0.0) for _ in range(nhfield)]
+  hfield_bounds_zcenter = [0.0 for _ in range(nhfield)]
 
   for hid in used_hfield_id:
-    hmesh, hhalf = bvh.build_hfield_bvh(mjm, hid, constructor=constructor)
+    hmesh, hhalf, hzcenter = bvh.build_hfield_bvh(mjm, hid, constructor=constructor)
     hfield_registry[hmesh.id] = hmesh
     hfield_bvh_id[hid] = hmesh.id
     hfield_bounds_size[hid] = hhalf
+    hfield_bounds_zcenter[hid] = hzcenter
 
   hfield_bvh_id_arr = wp.array(hfield_bvh_id, dtype=wp.uint64)
   hfield_bounds_size_arr = wp.array(hfield_bounds_size, dtype=wp.vec3)
+  hfield_bounds_zcenter_arr = wp.array(hfield_bounds_zcenter, dtype=float)
+
+  if backend not in ("warp", "optix"):
+    raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
+  if backend == "optix":
+    reason = ""
+    wo = render_optix.get_wo()
+    if wo is None:
+      reason = "warp-optix is not installed (pip install mujoco-warp[optix])"
+    elif splat_count or np.any(mjm.flex_dim == 1):
+      reason = "the OptiX backend does not support 1D flexes or splats yet"
+    elif not flex_render_smooth and np.any(mjm.flex_dim == 2):
+      reason = "the OptiX backend renders 2D flexes smooth only"
+    elif nworld * mjm.ngeom + mjm.nflex >= 1 << 24:
+      reason = "OptiX instance ids hold 24 bits, so nworld * ngeom + nflex must be below 2**24"
+    else:
+      device = wp.get_device()
+      try:
+        # OptiX raises device-specific errors when it cannot create a context.
+        wo.get_context(device)
+      except Exception as e:
+        reason = f"OptiX is not supported on device {device.alias} ({e})"
+    if reason:
+      warnings.warn(f"backend='optix' is unavailable, using backend='warp': {reason}")
+      backend = "warp"
 
   # Flex BVHs
   nflex = mjm.nflex
@@ -556,10 +602,12 @@ def create_render_context(
     else:
       flex_geom_flexid.append(f)
       flex_geom_edgeid.append(-1)
-      fmesh, group_root = bvh.build_flex_bvh(mjm, mjd, nworld, f, deterministic=bool(deterministic))
-      flex_registry[f] = fmesh
-      flex_bvh_id[f] = fmesh.id
-      flex_group_root[:, f] = group_root.numpy()
+      # The OptiX backend builds its own flex surfaces.
+      if backend == "warp":
+        fmesh, group_root = bvh.build_flex_bvh(mjm, mjd, nworld, f, deterministic=bool(deterministic))
+        flex_registry[f] = fmesh
+        flex_bvh_id[f] = fmesh.id
+        flex_group_root[:, f] = group_root.numpy()
 
   # Locate skybox texture
   skybox_tex_ids = np.nonzero(mjm.tex_type == mujoco.mjtTexture.mjTEXTURE_SKYBOX)[0] if mjm.ntex else np.array([], dtype=int)
@@ -689,28 +737,6 @@ def create_render_context(
   znear = float(mjm.vis.map.znear * mjm.stat.extent)
   zfar = float(mjm.vis.map.zfar * mjm.stat.extent)
 
-  if backend not in ("warp", "optix"):
-    raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
-  if backend == "optix":
-    reason = ""
-    wo = render_optix.get_wo()
-    if wo is None:
-      reason = "warp-optix is not installed (pip install mujoco-warp[optix])"
-    elif flex_geom_flexid or splat_count:
-      reason = "the OptiX backend does not support flexes or splats yet"
-    elif nworld * mjm.ngeom >= 1 << 24:
-      reason = "OptiX instance ids hold 24 bits, so nworld * ngeom must be below 2**24"
-    else:
-      device = wp.get_device()
-      try:
-        # OptiX raises device-specific errors when it cannot create a context.
-        wo.get_context(device)
-      except Exception as e:
-        reason = f"OptiX is not supported on device {device.alias} ({e})"
-    if reason:
-      warnings.warn(f"backend='optix' is unavailable, using backend='warp': {reason}")
-      backend = "warp"
-
   if samples_per_pixel < 1:
     raise ValueError("samples_per_pixel must be at least 1.")
   if samples_per_pixel > 1 and ri == 0:
@@ -810,6 +836,7 @@ def create_render_context(
     hfield_registry=hfield_registry,
     hfield_bvh_id=hfield_bvh_id_arr,
     hfield_bounds_size=hfield_bounds_size_arr,
+    hfield_bounds_zcenter=hfield_bounds_zcenter_arr,
     flex_mesh_registry=flex_registry,
     flex_rgba=wp.array(mjm.flex_rgba, dtype=wp.vec4),
     flex_bvh_id=wp.array(flex_bvh_id, dtype=wp.uint64),
@@ -851,6 +878,7 @@ def create_render_context(
     has_spot_lights=has_spot_lights,
     has_orthographic_camera=has_orthographic_camera,
     any_rgb=any(render_rgb),
+    any_depth=any(render_depth),
     any_seg=any(render_seg),
     splat_position=splat_position,
     splat_rotation=splat_rotation,
@@ -862,6 +890,8 @@ def create_render_context(
     splat_upper=splat_upper,
     splat_group_root=splat_group_root,
     splat_count=splat_count,
+    splat_min_transmittance=splat_min_transmittance,
+    splat_depth_transmittance_threshold=splat_depth_transmittance_threshold,
     backend=backend,
   )
 

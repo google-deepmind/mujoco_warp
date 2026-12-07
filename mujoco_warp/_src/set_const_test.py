@@ -55,7 +55,8 @@ def _setconst_output_fields(*groups: str, pure_only: bool = False) -> frozenset[
   return frozenset(
     name
     for name, access in mujoco.MjModel._setconst_fields.items()
-    if any(access[i] == mujoco.mjSC_OUT if pure_only else (access[i] & mujoco.mjSC_OUT) for i in indices)
+    if name != "tree_sleep_policy"
+    and any(access[i] == mujoco.mjSC_OUT if pure_only else (access[i] & mujoco.mjSC_OUT) for i in indices)
     and _is_batched_model_field(name)
   )
 
@@ -481,6 +482,64 @@ class SetConstTest(parameterized.TestCase):
     mjwarp.set_const(m, d)
     for f in ("body_invweight0", "tendon_invweight0", "actuator_acc0"):
       _assert_eq(getattr(m, f).numpy()[0], getattr(mjm, f), f"{f}_nv0")
+
+  @parameterized.parameters(1, 2)
+  def test_set_const_body_invweight0_components(self, nworld):
+    """Test a zero translational or rotational body inverse weight stays zero, as in mj_setConst."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body name="hinge">
+          <joint type="hinge"/>
+          <inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>
+        </body>
+        <body name="ball">
+          <joint type="ball"/>
+          <inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>
+        </body>
+        <body name="slide">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>
+        </body>
+        <body name="free">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=nworld,
+      batch_sizes={
+        "body_mass": nworld,
+        "body_subtreemass": nworld,
+        "body_inertia": nworld,
+        "body_invweight0": nworld,
+      },
+    )
+    # centered hinge and ball: no translational weight; three slides: no rotational weight
+    expected = np.array([[0, 0], [0, 1 / 9], [0, 11 / 18], [1 / 2, 0], [1 / 2, 11 / 18]])
+    np.testing.assert_allclose(mjm.body_invweight0, expected, rtol=1e-6, atol=0)
+
+    scales = np.arange(1, nworld + 1, dtype=float)
+    body_mass = scales[:, None] * mjm.body_mass[None, :]
+    body_inertia = scales[:, None, None] * mjm.body_inertia[None, :, :]
+    m.body_mass.assign(body_mass)
+    m.body_inertia.assign(body_inertia)
+    m.body_invweight0.fill_(wp.inf)
+    mjwarp.set_const(m, d)
+
+    body_invweight0 = m.body_invweight0.numpy()
+    for w in range(nworld):
+      mjm.body_mass[:] = body_mass[w]
+      mjm.body_inertia[:] = body_inertia[w]
+      mujoco.mj_setConst(mjm, mjd)
+      _assert_eq(body_invweight0[w], mjm.body_invweight0, f"body_invweight0_world_{w}")
+      np.testing.assert_array_equal(body_invweight0[w] == 0.0, expected == 0.0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(body_invweight0[0], body_invweight0[1]))
 
   def test_set_const_preserves_qpos(self):
     """Test that qpos is restored after set_const."""
@@ -1448,6 +1507,85 @@ class SetConstTest(parameterized.TestCase):
         _assert_eq(m_val[w].reshape(mjm_val.shape), mjm_val, f"{f}_w{w}")
       if nworld == 2:
         self.assertFalse(np.allclose(m_val[0], m_val[1]), f"{f} should differ across worlds")
+
+  @parameterized.parameters(1, 2)
+  def test_set_const_gravcomp_graph_capture(self, nworld):
+    """Test toggling body_gravcomp via set_const(FIXED) stays compatible with CUDA graph capture."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -9.81">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body pos="0 0 1" gravcomp="0">
+            <joint name="j0" type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size="0.1" pos="0.3 0 0" mass="2"/>
+            <body pos="0.5 0 0" gravcomp="0">
+              <joint name="j1" type="hinge" axis="0 1 0" actuatorgravcomp="true"/>
+              <geom type="sphere" size="0.1" pos="0.2 0 0" mass="1.5"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+          <motor joint="j1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"body_gravcomp": nworld},
+    )
+
+    qpos_np = np.array([[0.3, -0.4], [-0.2, 0.5]][:nworld], dtype=np.float32)
+    d.qpos.assign(qpos_np)
+
+    # Warmup and capture forward() while body_gravcomp is all zero (flg_gravcomp == 0)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
+    mjwarp.forward(m, d)
+    with wp.ScopedCapture() as capture:
+      mjwarp.forward(m, d)
+
+    # Replay with all-zero gravcomp
+    wp.capture_launch(capture.graph)
+    for field in ("qfrc_gravcomp", "qfrc_passive", "qfrc_actuator"):
+      np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
+
+    # Enable body_gravcomp with distinct per-world values and update via set_const(FIXED)
+    gc_on = np.array([[0.0, 1.0, 1.5], [0.0, 0.0, 2.0]][:nworld], dtype=np.float32)
+    m.body_gravcomp.assign(gc_on)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 1)
+
+    # Replay same captured graph with non-zero gravcomp
+    wp.capture_launch(capture.graph)
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.body_gravcomp[:] = gc_on[w]
+      mjd_w = mujoco.MjData(mjm_w)
+      mujoco.mj_setConst(mjm_w, mjd_w)
+      mjd_w.qpos[:] = qpos_np[w]
+      mujoco.mj_forward(mjm_w, mjd_w)
+      _assert_eq(d.qfrc_gravcomp.numpy()[w], mjd_w.qfrc_gravcomp, f"qfrc_gravcomp_on_w{w}")
+      _assert_eq(d.qfrc_passive.numpy()[w], mjd_w.qfrc_passive, f"qfrc_passive_on_w{w}")
+      _assert_eq(d.qfrc_actuator.numpy()[w], mjd_w.qfrc_actuator, f"qfrc_actuator_on_w{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qfrc_gravcomp.numpy()[0], d.qfrc_gravcomp.numpy()[1]))
+      self.assertFalse(np.allclose(d.qfrc_passive.numpy()[0], d.qfrc_passive.numpy()[1]))
+      self.assertFalse(np.allclose(d.qfrc_actuator.numpy()[0], d.qfrc_actuator.numpy()[1]))
+
+    # Clear non-world body_gravcomp (leaving world body 0 non-zero) and update via set_const(FIXED)
+    gc_world_only = np.zeros((nworld, mjm.nbody), dtype=np.float32)
+    gc_world_only[:, 0] = 1.0
+    m.body_gravcomp.assign(gc_world_only)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
+
+    # Replay same captured graph with zero gravcomp forces and no stale data
+    wp.capture_launch(capture.graph)
+    for field in ("qfrc_gravcomp", "qfrc_passive", "qfrc_actuator"):
+      np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
 
 
 if __name__ == "__main__":

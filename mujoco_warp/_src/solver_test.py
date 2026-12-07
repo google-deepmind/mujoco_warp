@@ -15,6 +15,7 @@
 
 """Tests for solver functions."""
 
+import contextlib
 import copy
 import dataclasses
 from unittest import mock
@@ -32,6 +33,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import island
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
 
 # tolerance for difference between MuJoCo and MJWarp solver calculations - mostly
@@ -47,9 +49,36 @@ def _assert_eq(a, b, name, tol=_TOLERANCE * 20):
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
 
 
+def _mj_constraint_update(m, d, jar, cost):
+  # TODO(team): call mj_constraintUpdate directly once minimum supported mujoco drops
+  # flg_coneHessian.
+  try:
+    mujoco.mj_constraintUpdate(m, d, jar, cost)
+  except TypeError:
+    mujoco.mj_constraintUpdate(m, d, jar, cost, 0)
+
+
 def _set_inertia_scale(m, d, ctx):
   """Set the inverse trace of M, as init_context does, for tests which skip it."""
   solver.launch_inertia_scale(m, d.M, ctx.inertia_scale, d)
+
+
+def _set_newton_ray(m, d, ctx, grad_scale=1.0):
+  """Set grad_scale and the decrement, -grad_scale * slope at alpha = 0, of a hand-built ray."""
+  ctx.grad_scale.assign(np.broadcast_to(np.float32(grad_scale), ctx.grad_scale.shape))
+  search = ctx.search.numpy().astype(np.float64)
+  slope = np.sum(search * (d.efc.Ma.numpy() - d.qfrc_smooth.numpy()), axis=1)
+  efc_J, efc_D, frictionloss = d.efc.J.numpy(), d.efc.D.numpy(), d.efc.frictionloss.numpy()
+  jaref, ne, nf, nefc = ctx.Jaref.numpy(), d.ne.numpy(), d.nf.numpy(), d.nefc.numpy()
+  for worldid in range(d.nworld):
+    for efcid in range(nefc[worldid]):
+      jv = efc_J[worldid, efcid, : m.nv] @ search[worldid]
+      x, D, f = jaref[worldid, efcid], efc_D[worldid, efcid], frictionloss[worldid, efcid]
+      if ne[worldid] <= efcid < ne[worldid] + nf[worldid] and abs(x) >= f / D:
+        slope[worldid] += np.sign(x) * f * jv
+      elif efcid < ne[worldid] + nf[worldid] or x < 0:
+        slope[worldid] += D * x * jv
+  ctx.newton_decrement.assign((-slope * ctx.grad_scale.numpy()).astype(np.float32))
 
 
 def _noslip_model(mjm, noslip_iterations):
@@ -310,7 +339,7 @@ def _eval_elliptic_delta(
   # Out:
   result_out: wp.array[wp.vec3],
 ):
-  result_out[0] = solver._compute_efc_eval_pt_elliptic(
+  pt = solver._compute_efc_eval_pt_elliptic(
     0,
     alpha,
     0,
@@ -327,6 +356,37 @@ def _eval_elliptic_delta(
     quad1,
     quad2,
   )
+  result_out[0] = wp.vec3(pt[0], pt[1], pt[2])
+
+
+def _megakernel_fixture(cone, jacobian, nbox):
+  """Boxes on a plane, in four worlds that need different numbers of iterations."""
+  nworld = 4
+  _, _, m, d = test_data.fixture(
+    xml=f"""
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="10 5 .1"/>
+        <replicate count="{nbox}" offset=".5 0 0">
+          <body pos="0 0 .095">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </replicate>
+      </worldbody>
+    </mujoco>
+    """,
+    qvel_noise=0.5,
+    nworld=nworld,
+    njmax=40 * nbox,
+    overrides={"opt.cone": cone, "opt.jacobian": jacobian},
+  )
+  qvel = d.qvel.numpy()
+  qvel *= np.array([1.0, 0.5, 2.0, -1.0])[:, None]
+  d.qvel.assign(qvel)
+  d.qacc_warmstart.zero_()
+  mjw.forward(m, d)
+  return m, d
 
 
 class SolverTest(parameterized.TestCase):
@@ -654,7 +714,7 @@ class SolverTest(parameterized.TestCase):
         jaref = np.zeros(mjd.nefc, dtype=float)
         cost = np.zeros(1)
         mujoco.mj_mulJacVec(mjm, mjd, jaref, qacc)
-        mujoco.mj_constraintUpdate(mjm, mjd, jaref - mjd.efc_aref, cost, 0)
+        _mj_constraint_update(mjm, mjd, jaref - mjd.efc_aref, cost)
 
       update_constraints(mjd.qacc)
 
@@ -687,6 +747,84 @@ class SolverTest(parameterized.TestCase):
       _assert_eq(efc_sorted_state, mjd_sorted_state, "efc_state")
       _assert_eq(efc_sorted_force, mjd_sorted_force, "efc_force")
       _assert_eq(qfrc_constraint, mjd.qfrc_constraint, "qfrc_constraint")
+
+  @parameterized.parameters(
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 3),
+    (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
+    # a Hessian above one tile, in the wider blocks of few and of many worlds
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 10),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 10, None, 0),
+    # where the loop does not start: rounds per phase until at most one world is left
+    (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, 1),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 2, 1),
+  )
+  def test_megakernel(self, cone, jacobian, nbox, capacity=None, sm_count=None):
+    """The loop per world gives the same solve as the launch per phase."""
+    m, d = _megakernel_fixture(cone, jacobian, nbox)
+    if sm_count is not None and d.qacc.device.is_cuda:
+      self.enter_context(mock.patch.object(d.qacc.device, "sm_count", sm_count))
+      # more worlds than fit the device with the widest block
+      self.assertEqual(solver._megakernel_block_dim(m, d), 2 * m.block_dim.solve_megakernel)
+
+    self.assertTrue(solver._megakernel_supported(m, False))
+    one_tile_spills = m.nv <= types.H_ONE_TILE_MAX and not solver._CHOLESKY_KEEP_OPPOSITE
+    self.assertEqual(solver._megakernel_from_start(m), cone == ConeType.PYRAMIDAL and nbox > 2 and not one_tile_spills)
+    results = []
+    for megakernel in (False, True):
+      for arr in (d.qacc, d.qfrc_constraint, d.efc.force):
+        arr.fill_(wp.inf)
+      d.solver_niter.fill_(-1)
+      with contextlib.ExitStack() as stack:
+        if not megakernel:
+          stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+        elif capacity is not None:
+          stack.enter_context(mock.patch.object(solver, "_megakernel_capacity", return_value=capacity))
+        solver.solve(m, d)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
+
+    niter0, niter1 = results[0][3], results[1][3]
+    self.assertGreater(niter0.max(), 1)
+    # the loop sums the Hessian updates in another order and has no fast math in the line search
+    np.testing.assert_array_less(np.abs(niter1 - niter0), 2)
+    active = np.arange(d.njmax) < d.nefc.numpy()[:, None]
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc_force"), results[0], results[1]):
+      if name == "efc_force":
+        x0, x1 = x0[active], x1[active]
+      self.assertLess(np.abs(x1 - x0).max(), 1e-5 * np.abs(x0).max(), name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The hand-over is a graph conditional on CUDA")
+  def test_megakernel_graph_capture(self):
+    """A captured hand-over by capacity replays to the eager solve."""
+    m, d = _megakernel_fixture(ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3)
+    with mock.patch.object(solver, "_megakernel_capacity", return_value=1):
+      solver.solve(m, d)
+      qacc, niter = d.qacc.numpy(), d.solver_niter.numpy()
+      # started at the solution, the first round finishes every world and leaves the loop none
+      d.qacc_warmstart.assign(qacc)
+      solver.solve(m, d)
+      qacc_warm = d.qacc.numpy()
+      self.assertEqual(d.solver_niter.numpy().max(), 1)
+      with wp.ScopedCapture() as capture:
+        solver.solve(m, d)
+    self.assertGreater(niter.max(), 1)
+
+    def replay():
+      d.qacc.fill_(wp.inf)
+      d.solver_niter.fill_(-1)
+      wp.capture_launch(capture.graph)
+      return d.qacc.numpy(), d.solver_niter.numpy()
+
+    # twice: a replay starts its list of solving worlds anew
+    d.qacc_warmstart.zero_()
+    for _ in range(2):
+      qacc_replay, niter_replay = replay()
+      np.testing.assert_array_less(np.abs(niter_replay - niter), 2)
+      np.testing.assert_allclose(qacc_replay, qacc, rtol=1e-5, atol=1e-5 * np.abs(qacc).max())
+    d.qacc_warmstart.assign(qacc)
+    qacc_replay, niter_replay = replay()
+    self.assertEqual(niter_replay.max(), 1)
+    np.testing.assert_allclose(qacc_replay, qacc_warm, rtol=1e-5, atol=1e-5 * np.abs(qacc).max())
 
   @parameterized.product(nworld=(1, 2), compact=(False, True))
   def test_sparse_efc_threads(self, nworld, compact):
@@ -740,6 +878,8 @@ class SolverTest(parameterized.TestCase):
         arr.fill_(-1)
       # Cross the CUDA fusion threshold with a small fixture; compact solves stay unfused.
       with (
+        # the launch per phase, whose strided launches this compares
+        mock.patch.object(solver, "_megakernel_supported", return_value=False),
         mock.patch.object(solver, "efc_threads_per_world", return_value=width),
         mock.patch.object(d.qacc.device, "sm_count", 0 if width == 32 else 1),
         mock.patch.object(
@@ -847,6 +987,14 @@ class SolverTest(parameterized.TestCase):
     columns = np.arange(d.njmax) % m.nv
     d.efc.J_colind.assign(np.tile(columns, (d.nworld, 1, 1)))
     d.efc.J.fill_(1.0)
+    # row 1 is a DOF friction row, which has no JTDAJ block; every other row is its own block
+    block_rows = np.delete(np.arange(d.njmax), 1)
+    d.efc.jtdaj_adr.assign(np.tile(np.append(block_rows, 0), (d.nworld, 1)))
+    d.efc.jtdaj_nrow.fill_(1)
+    d.efc.jtdaj_nblock.fill_(block_rows.size)
+    frictionadr = np.full(m.nv, -1)
+    frictionadr[columns[1]] = 1
+    d.dof_frictionadr.assign(np.tile(frictionadr, (d.nworld, 1)))
     d.efc.D.fill_(2.0)
     d.efc.frictionloss.fill_(1.0)
     jaref = np.full((d.nworld, d.njmax), -1.0)
@@ -899,6 +1047,9 @@ class SolverTest(parameterized.TestCase):
         d.qfrc_smooth,
         d.efc.type,
         d.efc.id,
+        d.efc.jtdaj_adr,
+        d.efc.jtdaj_nrow,
+        d.efc.jtdaj_nblock,
         d.efc.J_rownnz,
         d.efc.J_rowadr,
         d.efc.J_colind,
@@ -906,6 +1057,8 @@ class SolverTest(parameterized.TestCase):
         d.efc.D,
         d.efc.frictionloss,
         d.efc.Ma,
+        d.dof_frictionadr,
+        d.dof_cdof,
         d.njmax,
         ctx.Jaref,
         ctx.ls_exhausted,
@@ -1104,6 +1257,7 @@ class SolverTest(parameterized.TestCase):
     ctx.search_dot = wp.array([1.0], dtype=float)
     ctx.done = wp.array([False], dtype=bool)
     ctx.search_unchanged.fill_(False)
+    _set_newton_ray(m, d, ctx)
 
     solver._linesearch(m, d, ctx)
 
@@ -1125,6 +1279,7 @@ class SolverTest(parameterized.TestCase):
     ctx.search_dot = wp.array([4.0], dtype=float)
     ctx.done = wp.array([False], dtype=bool)
     ctx.search_unchanged.fill_(False)
+    _set_newton_ray(m, d, ctx)
 
     solver._linesearch(m, d, ctx)
 
@@ -1174,6 +1329,7 @@ class SolverTest(parameterized.TestCase):
     ctx.search_dot.fill_(1.0)
     ctx.done.fill_(False)
     ctx.search_unchanged.fill_(False)
+    _set_newton_ray(m, d, ctx)
 
     solver._linesearch(m, d, ctx)
 
@@ -1264,6 +1420,7 @@ class SolverTest(parameterized.TestCase):
     ctx.done.fill_(False)
     d.overflow.zero_()
     ctx.alpha.fill_(wp.inf)
+    _set_newton_ray(m, d, ctx)
 
     solver._linesearch(m, d, ctx)
 
@@ -1402,10 +1559,64 @@ class SolverTest(parameterized.TestCase):
     ctx.search_dot.fill_(1.0)
     ctx.done.fill_(False)
     ctx.search_unchanged.fill_(False)
+    _set_newton_ray(m, d, ctx, 0.5 * (targets + 1.0))
 
     solver._linesearch(m, d, ctx)
 
     np.testing.assert_allclose(d.qacc.numpy()[:, 0], targets, rtol=1e-6)
+
+  @parameterized.parameters(
+    # without bracket rounds only the trial at the minimizer converges
+    (0, (4.0, 0.0, 0.0), (False, True, True)),
+    (50, (4.0, 4.0, 4.0), (False, False, False)),
+  )
+  def test_linesearch_newton_first_trial(self, ls_iterations, alpha, overflow):
+    """Newton linesearch takes its first trial at grad_scale and recovers from a wrong one."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="slide"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_DENSE, "opt.ls_iterations": ls_iterations},
+      nworld=3,
+      njmax=1,
+    )
+    ctx = solver.create_solver_context(m, d)
+    _set_inertia_scale(m, d, ctx)
+
+    # cost 0.5 * (alpha - 4)^2 from one equality row
+    d.ne.fill_(1)
+    d.nf.fill_(0)
+    d.nefc.fill_(1)
+    d.nacon.fill_(0)
+    d.M.zero_()
+    d.qacc.zero_()
+    d.efc.Ma.zero_()
+    d.qfrc_smooth.zero_()
+    d.efc.J.fill_(1.0)
+    d.efc.D.fill_(1.0)
+    d.efc.frictionloss.zero_()
+    ctx.search.fill_(1.0)
+    ctx.Jaref.fill_(-4.0)
+    ctx.search_dot.fill_(1.0)
+    ctx.done.fill_(False)
+    ctx.search_unchanged.fill_(False)
+    d.overflow.zero_()
+    ctx.alpha.fill_(wp.inf)
+
+    # first trial at, short of and past the minimizer
+    _set_newton_ray(m, d, ctx, [4.0, 1.0, 16.0])
+
+    solver._linesearch(m, d, ctx)
+
+    np.testing.assert_allclose(ctx.alpha.numpy(), alpha, rtol=1e-6)
+    np.testing.assert_array_equal((d.overflow.numpy() & types.OverflowType.LS_ITERATIONS) != 0, overflow)
 
   @parameterized.product(
     case=(
@@ -1522,6 +1733,7 @@ class SolverTest(parameterized.TestCase):
     ctx.search_dot.fill_(1.0)
     ctx.done.fill_(False)
     ctx.search_unchanged.fill_(False)
+    _set_newton_ray(m, d, ctx)
 
     solver._linesearch(m, d, ctx)
 
@@ -1554,6 +1766,23 @@ class SolverTest(parameterized.TestCase):
       _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
       _assert_eq(d.efc.force.numpy()[0, : mjd.nefc], mjd.efc_force, "efc_force")
 
+  @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
+  def test_newton_decrement_is_search_slope(self, cone):
+    """The Newton linesearch takes its slope at alpha = 0 from the decrement of the solve."""
+    _, _, m, d = test_data.fixture(
+      "humanoid/humanoid.xml",
+      keyframe=2,
+      overrides={"opt.cone": cone},
+      nworld=2,
+    )
+    ctx = solver.create_solver_context(m, d)
+    ctx.newton_decrement.fill_(wp.inf)
+    solver.init_context(m, d, ctx, grad=True)
+
+    slope = np.sum(ctx.search.numpy() * ctx.grad.numpy()[:, : m.nv], axis=1)
+    np.testing.assert_array_less(slope, 0.0)
+    np.testing.assert_allclose(-ctx.newton_decrement.numpy() / ctx.grad_scale.numpy(), slope, rtol=1e-5)
+
   @parameterized.parameters(
     (ConeType.PYRAMIDAL, SolverType.CG, 10, 5, mujoco.mjtJacobian.mjJAC_DENSE),
     (ConeType.ELLIPTIC, SolverType.CG, 10, 5, mujoco.mjtJacobian.mjJAC_DENSE),
@@ -1581,29 +1810,38 @@ class SolverTest(parameterized.TestCase):
 
       mujoco.mj_forward(mjm, mjd)
 
-      d.qacc.fill_(wp.inf)
-      d.qfrc_constraint.fill_(wp.inf)
-      d.efc.force.fill_(wp.inf)
+      # with the loop per world where it applies, and with the launch per phase
+      for megakernel in (True, False) if solver._megakernel_supported(m, False) else (True,):
+        d.qacc.fill_(wp.inf)
+        d.qfrc_constraint.fill_(wp.inf)
+        d.efc.force.fill_(wp.inf)
+        d.efc.state.fill_(-1)
 
-      if solver_ == mujoco.mjtSolver.mjSOL_CG:
-        mjw.factor_m(m, d)
-      mjw.solve(m, d)
+        if solver_ == mujoco.mjtSolver.mjSOL_CG:
+          mjw.factor_m(m, d)
+        with contextlib.ExitStack() as stack:
+          if not megakernel:
+            stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+          mjw.solve(m, d)
 
-      def cost(qacc):
-        jaref = np.zeros(mjd.nefc, dtype=float)
-        cost = np.zeros(1)
-        mujoco.mj_mulJacVec(mjm, mjd, jaref, qacc)
-        mujoco.mj_constraintUpdate(mjm, mjd, jaref - mjd.efc_aref, cost, 0)
-        return cost
+        def cost(qacc):
+          jaref = np.zeros(mjd.nefc, dtype=float)
+          cost = np.zeros(1)
+          mujoco.mj_mulJacVec(mjm, mjd, jaref, qacc)
+          _mj_constraint_update(mjm, mjd, jaref - mjd.efc_aref, cost)
+          return cost
 
-      mj_cost = cost(mjd.qacc)
-      mjwarp_cost = cost(d.qacc.numpy()[0])
-      self.assertLessEqual(mjwarp_cost, mj_cost * 1.025)
+        mj_cost = cost(mjd.qacc)
+        mjwarp_cost = cost(d.qacc.numpy()[0])
+        self.assertLessEqual(mjwarp_cost, mj_cost * 1.025)
 
-      if m.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
-        _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
-        _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "qfrc_constraint")
+        # mjd holds the constraint update at the mjwarp solution
         _assert_eq(d.efc.force.numpy()[0, : mjd.nefc], mjd.efc_force, "efc_force")
+        np.testing.assert_array_equal(d.efc.state.numpy()[0, : mjd.nefc], mjd.efc_state)
+
+        if m.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
+          _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+          _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "qfrc_constraint")
 
   @absltest.skipIf(not wp.get_device().is_cuda, "Side streams only fork during CUDA graph capture")
   def test_solve_graph_capture_sparse(self):
@@ -1742,7 +1980,7 @@ class SolverTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_elliptic_dense_hessian(self, nworld):
-    """The elliptic term of the dense Hessian matches the reference cone curvature."""
+    """The dense Hessian kernel matches the reference cone curvature and J'DJ."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -1792,7 +2030,10 @@ class SolverTest(parameterized.TestCase):
     weight[:, 0] = 0.5 * d.efc.D.numpy()[:, 0]
     ctx.hessian_weight.assign(weight)
 
-    def dense_hessian(elliptic):
+    # the block dimension the solver launches the kernel with
+    block_dim = solver._jtdaj_dense_block_dim(m)
+
+    def dense_hessian(elliptic, block_dim=block_dim):
       ctx.h.fill_(wp.inf)
       wp.launch_tiled(
         solver._update_gradient_JTDAJ_dense_tiled(
@@ -1813,7 +2054,7 @@ class SolverTest(parameterized.TestCase):
           ctx.cone_base,
         ],
         outputs=[ctx.h],
-        block_dim=m.block_dim.update_gradient_JTDAJ_dense,
+        block_dim=block_dim,
       )
       return np.triu(ctx.h.numpy()[:, : m.nv, : m.nv])
 
@@ -1827,6 +2068,18 @@ class SolverTest(parameterized.TestCase):
     np.testing.assert_allclose(cone, _elliptic_dense_hessian_reference(m, d, ctx), rtol=1e-5, atol=1e-6)
     if nworld == 2:
       self.assertFalse(np.allclose(cone[0], cone[1]))
+
+    # J'DJ with every row weighted by D, with one 4x2 block per thread and with several
+    ctx.hessian_weight.zero_()
+    inertia = dense_hessian(False)
+    wp.copy(ctx.hessian_weight, d.efc.D)
+    efc_J = d.efc.J.numpy()[:, :, : m.nv].astype(np.float64)
+    efc_D = d.efc.D.numpy().astype(np.float64)
+    efc_D[np.arange(efc_D.shape[1])[None, :] >= d.nefc.numpy()[:, None]] = 0.0
+    jtdaj = np.triu(np.einsum("wki,wk,wkj->wij", efc_J, efc_D, efc_J))
+    self.assertTrue(np.any(jtdaj != 0.0))
+    for lanes in (block_dim, 8):
+      np.testing.assert_allclose(dense_hessian(False, lanes), inertia + jtdaj, rtol=1e-5, atol=1e-6)
 
   def test_elliptic_dense_njmax_below_chunk(self):
     """Dense elliptic Newton matches MuJoCo with njmax below the Hessian row chunk size."""
@@ -1891,7 +2144,11 @@ class SolverTest(parameterized.TestCase):
     self.assertGreater(d.nefc.numpy()[0], d.njmax)
     efc_address = d.contact.efc_address.numpy()[: d.nacon.numpy()[0], :3]
     truncated = efc_address[(efc_address < 0).any(axis=1)]
-    rows = truncated[truncated >= 0]
+    self.assertEqual(truncated.shape[0], 1)
+    np.testing.assert_array_equal(truncated, -1)
+    # Unused rows reserved by the rejected contact get zero force and SATISFIED state.
+    valid_rows = set(efc_address[efc_address >= 0].tolist())
+    rows = np.array([r for r in range(d.njmax) if r not in valid_rows], dtype=np.int32)
     self.assertGreater(rows.size, 0)
     np.testing.assert_array_equal(d.efc.state.numpy()[0, rows], types.ConstraintState.SATISFIED)
     np.testing.assert_array_equal(d.efc.force.numpy()[0, rows], 0.0)
@@ -2087,7 +2344,7 @@ class SolverTest(parameterized.TestCase):
       jaref = np.zeros(d.nefc, dtype=float)
       cost = np.zeros(1)
       mujoco.mj_mulJacVec(m, d, jaref, qacc)
-      mujoco.mj_constraintUpdate(m, d, jaref - d.efc_aref, cost, 0)
+      _mj_constraint_update(m, d, jaref - d.efc_aref, cost)
       return cost
 
     mj_cost0 = cost(mjm0, mjd0, mjd0.qacc)
@@ -2479,6 +2736,77 @@ class SolverTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(d.qpos.numpy()[0], d.qpos.numpy()[1]))
+
+  @parameterized.product(
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    nworld=(1, 2),
+    sparse_blocks=(False, True),
+  )
+  def test_noslip_inertia_blocks(self, jacobian, nworld, sparse_blocks):
+    """Tests noslip solver for each inertia block kind with per-world masses against MuJoCo."""
+    # the 7-dof tree exceeds the patched dense block size and joins the sparse LDL region
+    blocks = mock.patch.multiple("mujoco_warp._src.types", M_BLOCK_DENSE_MAX=6)
+    with blocks if sparse_blocks else contextlib.nullcontext():
+      mjm, mjd, m, d = test_data.fixture(
+        xml="""
+      <mujoco>
+        <option noslip_iterations="3" noslip_tolerance="0">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint frictionloss=".5"/>
+            <geom pos=".2 0 0" size=".1" mass="1"/>
+          </body>
+          <body pos="1 0 0">
+            <joint axis="1 0 0" frictionloss=".5"/>
+            <joint axis="0 1 0" frictionloss=".5"/>
+            <geom pos=".1 .1 .1" type="box" size=".1 .2 .1" mass=".7"/>
+          </body>
+          <body pos="2 0 0">
+            <freejoint/>
+            <geom type="box" size=".1 .2 .3" mass="2"/>
+            <body pos=".2 0 0">
+              <joint axis="0 1 0" frictionloss=".5"/>
+              <geom pos=".1 0 0" size=".05" mass=".5"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+        qpos_noise=0.3,
+        qvel_noise=1.0,
+        # three sweeps do not converge, so the result depends on the row order: use MuJoCo's
+        overrides={"opt.jacobian": jacobian, "opt.deterministic": types.DeterminismType.CONSTRAINT},
+        nworld=nworld,
+        batch_sizes={"body_mass": nworld},
+      )
+    block_adr = m.qLD_block_adr.numpy()[mjm.tree_dofadr]
+    # the 2-dof scalar block takes the first 4 entries of qLD, ahead of the 7-dof tile block
+    expected_blocks = [types.Q_LD_BLOCK_COMPACT, 0, types.Q_LD_BLOCK_SPARSE if sparse_blocks else 4]
+    self.assertEqual(sorted(block_adr), sorted(expected_blocks))
+
+    # main solver forces without noslip, used to check that noslip has an effect
+    mjd_slip = copy.copy(mjd)
+    mujoco.mj_forward(_noslip_model(mjm, noslip_iterations=0), mjd_slip)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertGreater(np.abs(mjd.qacc - mjd_slip.qacc).max(), 1e-6)
+
+    body_mass = m.body_mass.numpy()
+    body_mass[nworld - 1] *= 1.0 + np.arange(mjm.nbody) / mjm.nbody
+    m.body_mass.assign(body_mass)
+    d.qacc.fill_(wp.inf)
+    d.efc.force.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qacc, efc_force = d.qacc.numpy(), d.efc.force.numpy()
+    for w in range(nworld):
+      mjm.body_mass[:] = body_mass[w]
+      mujoco.mj_forward(mjm, mjd)
+      _assert_eq(qacc[w], mjd.qacc, f"qacc{w}", tol=_NOSLIP_TOLERANCE)
+      _assert_eq(efc_force[w, : mjd.nefc], mjd.efc_force, f"efc_force{w}", tol=_NOSLIP_TOLERANCE)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
   @parameterized.parameters(1, 2)
   def test_noslip_tolerance(self, nworld):
@@ -3458,6 +3786,76 @@ class SolverTest(parameterized.TestCase):
       np.testing.assert_array_equal(d.qfrc_constraint.numpy()[:, : m.nv], qfrc_sep[:, : m.nv])
       np.testing.assert_array_equal(d.efc.force.numpy()[0, :nefc0], force_sep[0, :nefc0])
 
+  @parameterized.product(
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    solver_type=(SolverType.CG, SolverType.NEWTON),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+  )
+  def test_solve_njmax_overflow(self, cone, solver_type, jacobian):
+    """Tests solve linesearch when ne > njmax_pad across cones and solvers."""
+    xml = """
+      <mujoco>
+        <option iterations="5" ls_iterations="5"/>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body name="b1" pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1" friction="0.8 0.8 0.01"/>
+          </body>
+          <body name="b2" pos="0.5 0 1">
+            <freejoint/>
+            <geom size="0.1" friction="0.8 0.8 0.01"/>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="b1" body2="b2" active="false"/>
+          <weld body1="b1" active="false"/>
+          <weld body1="b2" active="false"/>
+        </equality>
+      </mujoco>
+    """
+    overrides = {"opt.cone": cone, "opt.solver": solver_type, "opt.jacobian": jacobian}
+
+    qacc_by_nworld = {}
+    for nworld in (1, 2):
+      _, _, m, d = test_data.fixture(
+        xml=xml,
+        nworld=nworld,
+        njmax=5,
+        # Reserve enough sparse nnz so parallel equality threads overflow njmax first.
+        njmax_nnz=200,
+        overrides=overrides,
+      )
+
+      qpos = d.qpos.numpy()
+      qvel = d.qvel.numpy()
+      qpos[:, 2] = 0.05 if nworld == 1 else [0.05, 0.04]
+      qpos[:, 9] = 0.06 if nworld == 1 else [0.06, 0.03]
+      qvel[:, 0] = 1.0 if nworld == 1 else [1.0, 2.0]
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      d.eq_active.fill_(True)
+
+      mjw.fwd_position(m, d)
+      mjw.fwd_velocity(m, d)
+      mjw.fwd_actuation(m, d)
+      self.assertTrue(np.all(d.ne.numpy() > d.njmax_pad))
+
+      d.qacc.fill_(wp.inf)
+      d.qfrc_constraint.fill_(wp.inf)
+      d.efc.force.fill_(wp.inf)
+      d.efc.state.fill_(int(types.ConstraintState.QUADRATIC))
+      mjw.solve(m, d)
+
+      qacc = d.qacc.numpy()
+      self.assertTrue(np.all(np.isfinite(qacc)))
+      self.assertTrue(np.all(np.isfinite(d.qfrc_constraint.numpy())))
+      qacc_by_nworld[nworld] = qacc
+
+    # Without clamping ne to nefc in linesearch, world 0 reads into world 1's rows.
+    np.testing.assert_array_equal(qacc_by_nworld[2][0], qacc_by_nworld[1][0])
+    self.assertFalse(np.allclose(qacc_by_nworld[2][0], qacc_by_nworld[2][1]))
+
 
 _FRICTION_CHAIN_XML = """
 <mujoco>
@@ -3821,6 +4219,9 @@ class CompactSolverTest(parameterized.TestCase):
       """,
       overrides={"opt.cone": cone},
     )
+    # distinct DOF friction forces, so a friction row read at the wrong DOF changes qfrc_constraint
+    qvel = 0.01 * np.array([1.0, -2.0, 3.0, -1.0, 2.0, -3.0])
+    d_ref.qvel.assign(qvel[None])
     mjw.forward(m_ref, d_ref)
     ctx_ref = solver.create_solver_context(m_ref, d_ref)
     ctx_ref.h.fill_(wp.inf)
@@ -3846,6 +4247,7 @@ class CompactSolverTest(parameterized.TestCase):
       """,
       overrides={"opt.cone": cone},
     )
+    d.qvel.assign(np.append(0.0, qvel)[None])
     mjw.forward(m, d)
     d.tree_awake.assign(np.array([[0, 1]], dtype=int))
     island.update_active_dofs(m, d)
@@ -3870,6 +4272,7 @@ class CompactSolverTest(parameterized.TestCase):
     ctx.compact_m_full = m
     ctx.compact_d_full = d
     ctx.h.fill_(wp.inf)
+    d2.qfrc_constraint.fill_(wp.inf)
     solver.init_context(m2, d2, ctx, grad=True, compact=True)
     h = ctx.h.numpy()[0]
 
@@ -3880,6 +4283,7 @@ class CompactSolverTest(parameterized.TestCase):
     dof_friction = d_ref.efc.type.numpy()[0, :nefc] == types.ConstraintType.FRICTION_DOF
     self.assertTrue((quadratic & dof_friction).any())
     np.testing.assert_allclose(np.triu(h[:nv, :nv]), np.triu(href[:nv, :nv]), rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(d2.qfrc_constraint.numpy()[0, :nv], d_ref.qfrc_constraint.numpy()[0], rtol=1e-4, atol=1e-5)
 
   def test_solve_compact_populates_islands(self):
     """When using the compact solver via mjw.solve, island mapping fields are updated."""
@@ -3947,12 +4351,86 @@ class CompactSolverTest(parameterized.TestCase):
       f"qfrc_constraint should be zeroed, but got max abs: {np.max(np.abs(qfrc_constraint_post))}",
     )
 
-  def test_discrete_cg_init_context_prec_fold(self):
-    """Verifies solver.init_context folds constraint/contact metric into ctx.tw_diag for 1D rods."""
-    _, _, m, d = test_data.fixture(
+  @parameterized.product(
+    nworld=(1, 2),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+  )
+  def test_solve_compact_sparse_qfrc_constraint(self, nworld, cone):
+    """The compact solve of a sparse model zeroes qfrc_constraint in worlds without constraints."""
+    mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option integrator="discrete" solver="CG" timestep="0.005"/>
+        <option jacobian="sparse">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <body>
+            <joint name="j0"/>
+            <geom type="capsule" fromto="0 0 .5 .3 0 .5" size=".05"/>
+          </body>
+          <body pos="1 0 1">
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+        </actuator>
+        <keyframe>
+          <key qvel=".1 .2 -.1 .3 -.2 .1 .4" ctrl="1"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.cone": cone},
+      nworld=nworld,
+    )
+    self.assertTrue(m.is_sparse)
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      mjd1.qpos[mjm.jnt_qposadr[1] + 2] = 0.08  # world 1: sphere in contact with floor
+      mujoco.mj_forward(mjm, mjd1)
+      qpos = d.qpos.numpy()
+      qpos[1] = mjd1.qpos
+      d.qpos.assign(qpos)
+      mjds.append(mjd1)
+
+    d.nefc.fill_(-1)
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    d.cqfrc_constraint.fill_(wp.inf)
+
+    mjw.forward(m, d)
+
+    nefc = d.nefc.numpy()
+    qacc = d.qacc.numpy()
+    qfrc_constraint = d.qfrc_constraint.numpy()
+    self.assertEqual(nefc[0], 0)
+    if nworld == 2:
+      self.assertGreater(nefc[1], 0)
+
+    for w in range(nworld):
+      np.testing.assert_allclose(qacc[w], mjds[w].qacc, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qfrc_constraint[w], mjds[w].qfrc_constraint, rtol=1e-4, atol=1e-4)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+      self.assertFalse(np.allclose(qfrc_constraint[0], qfrc_constraint[1]))
+
+  @parameterized.parameters(False, True)
+  def test_discrete_cg_init_context_prec_fold(self, enable_ipc):
+    """Verifies solver.init_context folds constraint/contact metric into ctx.tw_diag for 1D rods."""
+    flag_xml = '<flag ipc="enable"/>' if enable_ipc else ""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="discrete" solver="CG" timestep="0.005">
+          {flag_xml}
+        </option>
         <worldbody>
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="rod" type="grid" dim="1" count="3 1 1" spacing="0.05 0.05 1"
@@ -3980,9 +4458,11 @@ class CompactSolverTest(parameterized.TestCase):
     # Also verify covered 3D flex triples fold passive-contact + efc diagonals
     # into 1 / total_diag and match C MuJoCo qacc under solver="CG".
     mjm3, mjd3, m3, d3 = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
-        <option integrator="discrete" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200"/>
+        <option integrator="discrete" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200">
+          {flag_xml}
+        </option>
         <worldbody>
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"
@@ -4005,7 +4485,9 @@ class CompactSolverTest(parameterized.TestCase):
     solver.init_context(m3, d3, ctx3, grad=True)
     # Contact/equality DOFs have larger total diagonal -> strictly smaller 1/diag than qHDiagInv
     self.assertTrue(np.any(ctx3.tw_diag.numpy()[0] < d3.qHDiagInv.numpy()[0] - 1e-6))
-    np.testing.assert_allclose(d3.qacc.numpy()[0], mjd3.qacc, atol=1e-3, rtol=1e-2)
+    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
+    if util_pkg.check_version("mujoco>=4.0.2"):
+      np.testing.assert_allclose(d3.qacc.numpy()[0], mjd3.qacc, atol=1e-3, rtol=1e-2)
 
   @parameterized.product(nworld=(1, 2), solver_type=(SolverType.CG, SolverType.NEWTON))
   def test_discrete_solve_reused_context_refreshes_efm_con(self, nworld, solver_type):
@@ -4226,6 +4708,185 @@ class CompactSolverTest(parameterized.TestCase):
     mujoco.mj_forward(mjm, mjd)
     self.assertGreater(mjd.nefc, 0)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-2, rtol=1e-3)
+
+  @parameterized.product(
+    nworld=(1, 2),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+  )
+  def test_solve_compact_sparse_model_dense_solve(self, nworld, cone):
+    """Verify sparse CSR efc.J with dense solve_compact under mjJAC_AUTO and dense_compact=True."""
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable" warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="50 50 0.1"/>
+          <replicate count="11" offset="2 0 0">
+            <body pos="0 0 0.08">
+              <freejoint/>
+              <geom size="0.1" friction="0.8 0.01 0.01"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.cone": cone, "opt.deterministic": types.DeterminismType.ATOMICS},
+      nworld=nworld,
+      nvmax=6,
+    )
+    self.assertGreater(mjm.nv, 60)
+
+    m = mjw.put_model(mjm)
+    d_default = mjw.make_data(mjm, nworld=nworld)
+    self.assertEqual(d_default.nvmax, mjm.nv)
+    self.assertEqual(d_default.cJ.size, 0)
+
+    # Auto mode with nvmax=28 > 16 defaults to sparse compact.
+    d_auto_sparse = mjw.make_data(mjm, nworld=nworld, nvmax=28)
+    self.assertEqual(d_auto_sparse.cJ.size, 0)
+
+    # Auto mode with nvmax=6 <= 16: m.is_sparse is True while solve_compact runs dense.
+    mjd_init = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd_init)
+    mjd_init.tree_asleep[1:] = np.arange(1, mjm.ntree, dtype=np.int32)
+    d = mjw.put_data(mjm, mjd_init, nworld=nworld, nvmax=6)
+    self.assertTrue(m.is_sparse)
+    self.assertEqual(d.nvmax, 6)
+    self.assertGreater(d.cJ.size, 0)
+
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    qvel[0, 0] = 0.5
+    if nworld == 2:
+      qpos[1, 2] = 0.5
+      qvel[1, 0] = -0.3
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qacc = d.qacc.numpy()
+    qfrc = d.qfrc_constraint.numpy()
+    self.assertGreater(d.nefc.numpy()[0], 0)
+    if nworld == 2:
+      self.assertEqual(d.nefc.numpy()[1], 0)
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mjd_ref.qvel[:] = 0.0
+      mjd_ref.qvel[:6] = qvel[w, :6]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qacc[w, :6], mjd_ref.qacc[:6], rtol=1e-3, atol=1e-3)
+      np.testing.assert_allclose(qfrc[w, :6], mjd_ref.qfrc_constraint[:6], rtol=1e-3, atol=1e-3)
+      np.testing.assert_array_equal(qacc[w, 6:], 0.0)
+      np.testing.assert_array_equal(qfrc[w, 6:], 0.0)
+
+    # Explicit dense_compact=True override for both single-tile (36) and blocked Cholesky (54).
+    for nactive_trees in (6, 9):
+      nv_active = nactive_trees * 6
+      d_auto = mjw.make_data(mjm, nworld=nworld, nvmax=nv_active)
+      self.assertEqual(d_auto.nvmax, nv_active)
+      self.assertEqual(d_auto.cJ.size, 0)
+
+      mjd_sub = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd_sub)
+      mjd_sub.tree_asleep[nactive_trees:] = np.arange(nactive_trees, mjm.ntree, dtype=np.int32)
+      d_dense = mjw.put_data(mjm, mjd_sub, nworld=nworld, nvmax=nv_active, dense_compact=True)
+      self.assertGreater(d_dense.cJ.size, 0)
+      if nworld == 2:
+        qpos_sub = d_dense.qpos.numpy().copy()
+        qpos_sub[1, 2] = 0.06
+        d_dense.qpos.assign(qpos_sub)
+      d_dense.qacc.fill_(wp.inf)
+      mjw.forward(m, d_dense)
+      qacc_sub = d_dense.qacc.numpy()
+      for w in range(nworld):
+        mjd_ref = mujoco.MjData(mjm)
+        mjd_ref.qpos[:] = d_dense.qpos.numpy()[w]
+        mjd_ref.qvel[:] = 0.0
+        mujoco.mj_forward(mjm, mjd_ref)
+        np.testing.assert_allclose(qacc_sub[w, :nv_active], mjd_ref.qacc[:nv_active], rtol=1e-3, atol=1e-3)
+        np.testing.assert_array_equal(qacc_sub[w, nv_active:], 0.0)
+      if nworld == 2:
+        self.assertFalse(np.allclose(qacc_sub[0], qacc_sub[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_solve_compact_direct_contact_j_and_get_data_into(self, nworld):
+    """Direct compact contact J matches CPU for mixed constraints and get_data_into."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton" jacobian="auto" iterations="20" ls_iterations="20">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.045">
+            <freejoint/>
+            <geom size="0.05" mass="1"/>
+          </body>
+          <body pos="1 0 0.5">
+            <joint name="jlim" type="slide" axis="0 0 1" limited="true" range="0 1"/>
+            <geom size="0.05" mass="1"/>
+          </body>
+          <body pos="2 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="3 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="4 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="5 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+          <body pos="6 0 1"><freejoint/><geom size="0.05" mass="1"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m.is_sparse)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.tree_asleep[2:] = np.arange(2, mjm.ntree, dtype=np.int32)
+    d = mjw.put_data(mjm, mjd, nworld=nworld, nvmax=7)
+    self.assertGreater(d.cJ.size, 0)
+
+    qpos = d.qpos.numpy().copy()
+    qpos[0, 7] = -0.05  # trigger slide joint limit alongside box-plane contacts
+    if nworld == 2:
+      qpos[1, 2] = 0.042
+      qpos[1, 7] = -0.10
+    d.qpos.assign(qpos)
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    self.assertGreater(d.nl.numpy()[0], 0)
+    self.assertGreater(d.nefc.numpy()[0], d.nl.numpy()[0])
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(qacc[w, :7], mjd_ref.qacc[:7], rtol=1e-3, atol=1e-3)
+      np.testing.assert_array_equal(qacc[w, 7:], 0.0)
+
+      mjd_out = mujoco.MjData(mjm)
+      mjw.get_data_into(mjd_out, mjm, d, world_id=w)
+      self.assertEqual(mjd_out.nefc, mjd_ref.nefc)
+      if mujoco.mj_isSparse(mjm):
+        J_out = np.zeros((mjd_out.nefc, mjm.nv))
+        J_ref = np.zeros((mjd_ref.nefc, mjm.nv))
+        mujoco.mju_sparse2dense(J_out, mjd_out.efc_J, mjd_out.efc_J_rownnz, mjd_out.efc_J_rowadr, mjd_out.efc_J_colind)
+        mujoco.mju_sparse2dense(J_ref, mjd_ref.efc_J, mjd_ref.efc_J_rownnz, mjd_ref.efc_J_rowadr, mjd_ref.efc_J_colind)
+      else:
+        J_out = mjd_out.efc_J.reshape(mjd_out.nefc, mjm.nv)
+        J_ref = mjd_ref.efc_J.reshape(mjd_ref.nefc, mjm.nv)
+      self.assertTrue(np.any(J_ref != 0.0))
+      np.testing.assert_allclose(J_out, J_ref, rtol=1e-4, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
 
 if __name__ == "__main__":

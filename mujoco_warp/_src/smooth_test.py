@@ -456,6 +456,60 @@ class SmoothTest(parameterized.TestCase):
     _assert_eq(d.light_xpos.numpy()[0], mjd.light_xpos, "light_xpos")
     _assert_eq(d.light_xdir.numpy()[0], mjd.light_xdir, "light_xdir")
 
+  @parameterized.parameters(1, 2)
+  def test_camlight_normalization_fallback(self, nworld):
+    """Tests target camera and light normalization fallbacks."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="target">
+            <joint type="slide" axis="0 1 0"/>
+            <geom size=".1"/>
+          </body>
+          <camera mode="targetbody" target="target" pos="0 0 1"/>
+          <camera mode="targetbody" target="target"/>
+          <light mode="targetbody" target="target"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.25
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_kinematics(mjm, mjd1)
+      mujoco.mj_comPos(mjm, mjd1)
+      mujoco.mj_camlight(mjm, mjd1)
+      mjds.append(mjd1)
+      mjw.kinematics(m, d)
+      mjw.com_pos(m, d)
+
+    d.cam_xpos.fill_(wp.inf)
+    d.cam_xmat.fill_(wp.inf)
+    d.light_xpos.fill_(wp.inf)
+    d.light_xdir.fill_(wp.inf)
+    mjw.camlight(m, d)
+
+    cam_xpos = d.cam_xpos.numpy()
+    cam_xmat = d.cam_xmat.numpy()
+    light_xpos = d.light_xpos.numpy()
+    light_xdir = d.light_xdir.numpy()
+    for w in range(nworld):
+      _assert_eq(cam_xpos[w], mjds[w].cam_xpos, f"cam_xpos_world_{w}")
+      _assert_eq(cam_xmat[w], mjds[w].cam_xmat.reshape((-1, 3, 3)), f"cam_xmat_world_{w}")
+      _assert_eq(light_xpos[w], mjds[w].light_xpos, f"light_xpos_world_{w}")
+      _assert_eq(light_xdir[w], mjds[w].light_xdir, f"light_xdir_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(cam_xmat[0], cam_xmat[1]))
+      self.assertFalse(np.allclose(light_xdir[0], light_xdir[1]))
+
   @parameterized.named_parameters(
     _tree_cases(("sparse", mujoco.mjtJacobian.mjJAC_SPARSE), ("dense", mujoco.mjtJacobian.mjJAC_DENSE))
   )
@@ -2155,6 +2209,295 @@ class SmoothTest(parameterized.TestCase):
       self.assertFalse(np.allclose(M[0], M[1]))
       self.assertFalse(np.allclose(qfrc_bias[0], qfrc_bias[1]))
 
+  @parameterized.parameters(1, 2)
+  def test_spatial_tendon_wrap_parallel(self, nworld):
+    """Tests parallel spatial tendon wrap path across mixed tendon types and worlds."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="wrap_sphere" size="0.3"/>
+          <site name="s_left" pos="-0.6 0.1 0"/>
+          <site name="s_mid" pos="0 0.5 0"/>
+          <body>
+            <joint name="j0" type="slide" axis="0 1 0"/>
+            <geom size="0.05"/>
+            <site name="s_right" pos="0.6 0.1 0"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed>
+            <joint joint="j0" coef="1"/>
+          </fixed>
+          <spatial>
+            <pulley divisor="2"/>
+            <site site="s_left"/>
+            <site site="s_mid"/>
+          </spatial>
+          <spatial>
+            <site site="s_left"/>
+            <geom geom="wrap_sphere"/>
+            <site site="s_right"/>
+          </spatial>
+          <spatial>
+            <site site="s_mid"/>
+            <site site="s_right"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.8
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_kinematics(mjm, mjd1)
+      mujoco.mj_comPos(mjm, mjd1)
+      mujoco.mj_tendon(mjm, mjd1)
+      mjds.append(mjd1)
+      mjw.kinematics(m, d)
+      mjw.com_pos(m, d)
+
+    for arr in (d.ten_length, d.ten_J, d.wrap_xpos):
+      arr.fill_(wp.inf)
+    for arr in (d.wrap_obj, d.ten_wrapnum, d.ten_wrapadr):
+      arr.fill_(-1)
+
+    mjw.tendon(m, d)
+
+    ten_length = d.ten_length.numpy()
+    ten_J = d.ten_J.numpy()
+    wrap_xpos = d.wrap_xpos.numpy()
+    wrap_obj = d.wrap_obj.numpy()
+    ten_wrapnum = d.ten_wrapnum.numpy()
+    ten_wrapadr = d.ten_wrapadr.numpy()
+    for w in range(nworld):
+      _assert_eq(ten_length[w], mjds[w].ten_length, f"ten_length_world_{w}")
+      _assert_eq(ten_J[w], mjds[w].ten_J, f"ten_J_world_{w}")
+      _assert_eq(wrap_xpos[w], mjds[w].wrap_xpos, f"wrap_xpos_world_{w}")
+      _assert_eq(wrap_obj[w], mjds[w].wrap_obj, f"wrap_obj_world_{w}")
+      _assert_eq(ten_wrapnum[w], mjds[w].ten_wrapnum, f"ten_wrapnum_world_{w}")
+      _assert_eq(ten_wrapadr[w], mjds[w].ten_wrapadr, f"ten_wrapadr_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.array_equal(ten_wrapnum[0], ten_wrapnum[1]))
+      self.assertFalse(np.array_equal(ten_wrapadr[0], ten_wrapadr[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_spatial_tendon_shared_ancestors(self, nworld):
+    """Tests tendon Jacobians with shared ancestor dofs; catches walks that stop early."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="base" pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1"/>
+            <body name="upper">
+              <joint type="hinge" axis="0 1 0"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.03"/>
+              <site name="s_upper" pos="0.05 0 0"/>
+              <body name="lower" pos="0 0 -0.3">
+                <joint type="hinge" axis="1 0 0"/>
+                <geom name="wrap_cylinder" type="cylinder" size="0.08 0.05" zaxis="0 1 0"/>
+                <site name="side" pos="0.15 0 0"/>
+                <body name="hand" pos="0 0 -0.3">
+                  <joint type="ball"/>
+                  <geom size="0.03"/>
+                  <site name="s_hand" pos="0.05 0 0"/>
+                </body>
+              </body>
+            </body>
+            <body name="other" pos="0.2 0 0">
+              <joint type="hinge" axis="0 0 1"/>
+              <geom name="wrap_far" size="0.01" pos="0 0.5 0"/>
+              <site name="s_other" pos="0 0.1 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="s_upper"/>
+            <site site="s_hand"/>
+          </spatial>
+          <spatial>
+            <site site="s_hand"/>
+            <site site="s_other"/>
+          </spatial>
+          <spatial>
+            <site site="s_upper"/>
+            <geom geom="wrap_cylinder" sidesite="side"/>
+            <site site="s_hand"/>
+          </spatial>
+          <spatial>
+            <site site="s_upper"/>
+            <geom geom="wrap_far"/>
+            <site site="s_hand"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      qpos_noise=0.3,
+      nworld=nworld,
+    )
+
+    # the third tendon wraps its cylinder and the fourth misses its sphere
+    self.assertGreater(mjd.ten_wrapnum[2], 2)
+    self.assertEqual(mjd.ten_wrapnum[3], 2)
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      # move the base and bend the elbow so world 1's Jacobians differ from world 0's
+      qpos[1, 3:7] = np.array([0.9, 0.3, -0.2, 0.25]) / np.linalg.norm([0.9, 0.3, -0.2, 0.25])
+      qpos[1, 8] += 0.4
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_kinematics(mjm, mjd1)
+      mujoco.mj_comPos(mjm, mjd1)
+      mujoco.mj_tendon(mjm, mjd1)
+      mjds.append(mjd1)
+      mjw.kinematics(m, d)
+      mjw.com_pos(m, d)
+
+    d.ten_length.fill_(wp.inf)
+    d.ten_J.fill_(wp.inf)
+
+    mjw.tendon(m, d)
+
+    ten_length = d.ten_length.numpy()
+    ten_J = d.ten_J.numpy()
+    for w in range(nworld):
+      _assert_eq(ten_length[w], mjds[w].ten_length, f"ten_length_world_{w}")
+      _assert_eq(ten_J[w], mjds[w].ten_J, f"ten_J_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_J[0], ten_J[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_tendon_armature_runtime_update(self, nworld):
+    """Tests runtime updates to tendon_armature and actuator_armature inside a captured graph."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <site name="s0" pos="0 0 .5"/>
+          <body>
+            <joint name="j0" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .3 0 0"/>
+            <site name="s1" pos=".2 0 .05"/>
+            <body pos=".3 0 0">
+              <joint type="ball"/>
+              <joint name="j2" type="slide" axis="1 0 0"/>
+              <geom size=".05"/>
+              <site name="s2" pos=".1 .05 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t0">
+            <joint joint="j0" coef="1"/>
+            <joint joint="j2" coef="-.5"/>
+          </fixed>
+          <spatial name="t1">
+            <site site="s0"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial name="t2">
+            <pulley divisor="2"/>
+            <site site="s0"/>
+            <site site="s2"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <motor tendon="t1" gear="2" damping=".1"/>
+        </actuator>
+        <keyframe>
+          <key qpos=".3 1 .1 -.2 0 .05" qvel="1.2 -.8 .5 -.4 .6"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      batch_sizes={
+        "tendon_armature": nworld,
+        "actuator_armature": nworld,
+        "dof_invweight0": nworld,
+        "body_invweight0": nworld,
+        "tendon_invweight0": nworld,
+        "actuator_acc0": nworld,
+      },
+    )
+
+    with wp.ScopedCapture() as capture:
+      mjw.set_const(m, d)
+      mjw.forward(m, d)
+      mjw.rne_postconstraint(m, d)
+
+    for arr in (d.M, d.qfrc_bias, d.qacc, d.cacc, d.cfrc_int, d.cfrc_ext):
+      arr.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+    M_zero = d.M.numpy().copy()
+    bias_zero = d.qfrc_bias.numpy().copy()
+    _assert_eq(M_zero[0], mjd.M, "M_zero")
+    _assert_eq(bias_zero[0], mjd.qfrc_bias, "qfrc_bias_zero")
+
+    ten_arm = np.tile(np.array([0.2, 0.0, 0.3], dtype=np.float32), (nworld, 1))
+    act_arm = np.tile(np.array([0.15], dtype=np.float32), (nworld, 1))
+    if nworld == 2:
+      ten_arm[1] = [0.4, 0.1, 0.5]
+      act_arm[1] = [0.35]
+    m.tendon_armature.assign(ten_arm)
+    m.actuator_armature.assign(act_arm)
+
+    for arr in (d.M, d.qfrc_bias, d.qacc, d.cacc, d.cfrc_int, d.cfrc_ext):
+      arr.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
+
+    M = d.M.numpy()
+    qfrc_bias = d.qfrc_bias.numpy()
+    qacc = d.qacc.numpy()
+    cacc = d.cacc.numpy()
+    cfrc_int = d.cfrc_int.numpy()
+    cfrc_ext = d.cfrc_ext.numpy()
+    dof_invweight0 = m.dof_invweight0.numpy()
+    body_invweight0 = m.body_invweight0.numpy()
+    tendon_invweight0 = m.tendon_invweight0.numpy()
+    actuator_acc0 = m.actuator_acc0.numpy()
+    self.assertFalse(np.allclose(M[0], M_zero[0]))
+    self.assertFalse(np.allclose(qfrc_bias[0], bias_zero[0]))
+
+    for w in range(nworld):
+      mjm.tendon_armature[:] = ten_arm[w]
+      mjm.actuator_armature[:] = act_arm[w]
+      mujoco.mj_setConst(mjm, mjd)
+      mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+      mujoco.mj_forward(mjm, mjd)
+      mujoco.mj_rnePostConstraint(mjm, mjd)
+      _assert_eq(dof_invweight0[w], mjm.dof_invweight0, f"dof_invweight0_world_{w}")
+      _assert_eq(body_invweight0[w], mjm.body_invweight0, f"body_invweight0_world_{w}")
+      _assert_eq(tendon_invweight0[w], mjm.tendon_invweight0, f"tendon_invweight0_world_{w}")
+      _assert_eq(actuator_acc0[w], mjm.actuator_acc0, f"actuator_acc0_world_{w}")
+      _assert_eq(M[w], mjd.M, f"M_world_{w}")
+      _assert_eq(qfrc_bias[w], mjd.qfrc_bias, f"qfrc_bias_world_{w}")
+      _assert_eq(qacc[w], mjd.qacc, f"qacc_world_{w}")
+      _assert_eq(cacc[w], mjd.cacc, f"cacc_world_{w}")
+      _assert_eq(cfrc_int[w], mjd.cfrc_int, f"cfrc_int_world_{w}")
+      _assert_eq(cfrc_ext[w], mjd.cfrc_ext, f"cfrc_ext_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(M[0], M[1]))
+      self.assertFalse(np.allclose(qfrc_bias[0], qfrc_bias[1]))
+
   @parameterized.product(
     nworld=(1, 2),
     actuator=(
@@ -2214,6 +2557,77 @@ class SmoothTest(parameterized.TestCase):
       _assert_eq(cfrc_ext[w], mjds[w].cfrc_ext, f"cfrc_ext_world_{w}")
     if nworld == 2:
       self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  @parameterized.product(
+    nworld=(1, 2),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+  )
+  def test_transmission_body_moment_njmax_overflow(self, nworld, cone):
+    """Tests body adhesion transmission when a contact overflows njmax."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body name="b1" pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1" pos="-0.1 0 0"/>
+            <geom size="0.1" pos="0.1 0 0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <adhesion name="adhere" body="b1" ctrlrange="0 1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=5,
+      overrides={"opt.cone": cone},
+    )
+
+    qpos = d.qpos.numpy()
+    qpos[:, 2] = 0.05
+    if nworld == 2:
+      qpos[1, 2] = 0.04
+      qpos[1, 4] = 0.1
+    d.qpos.assign(qpos)
+
+    d.actuator_length.fill_(wp.inf)
+    d.actuator_moment.fill_(wp.inf)
+    mjw.fwd_position(m, d)
+
+    moment = d.actuator_moment.numpy()
+    moment_rownnz = d.moment_rownnz.numpy()
+    moment_rowadr = d.moment_rowadr.numpy()
+    moment_colind = d.moment_colind.numpy()
+    self.assertTrue(np.all(np.isfinite(moment)))
+
+    # Compare against MuJoCo C where the same contact has efc_address == -1.
+    efc_addr = d.contact.efc_address.numpy()[: 2 * nworld, 0]
+    worldids = d.contact.worldid.numpy()[: 2 * nworld]
+    geoms = d.contact.geom.numpy()[: 2 * nworld]
+    dense_moments = []
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mujoco.mj_fwdPosition(mjm, mjd_ref)
+      dropped = geoms[(worldids == w) & (efc_addr < 0)]
+      self.assertEqual(len(dropped), 1)
+      for ci in range(mjd_ref.ncon):
+        if np.array_equal(mjd_ref.contact.geom[ci], dropped[0]):
+          mjd_ref.contact.efc_address[ci] = -1
+      mujoco.mj_transmission(mjm, mjd_ref)
+      ref_dense = np.zeros((mjm.nu, mjm.nv))
+      wp_dense = np.zeros((mjm.nu, mjm.nv))
+      mujoco.mju_sparse2dense(
+        ref_dense, mjd_ref.actuator_moment, mjd_ref.moment_rownnz, mjd_ref.moment_rowadr, mjd_ref.moment_colind
+      )
+      mujoco.mju_sparse2dense(wp_dense, moment[w], moment_rownnz[w], moment_rowadr[w], moment_colind[w])
+      _assert_eq(wp_dense, ref_dense, f"actuator_moment_world_{w}")
+      dense_moments.append(wp_dense)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(dense_moments[0], dense_moments[1]))
 
 
 if __name__ == "__main__":

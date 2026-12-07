@@ -321,12 +321,6 @@ def _compute_body_invweight0(
   inv_trans = wp.static(1.0 / 3.0) * (A_trans[0] + A_trans[1] + A_trans[2])
   inv_rot = wp.static(1.0 / 3.0) * (A_rot[0] + A_rot[1] + A_rot[2])
 
-  # Prevent degenerate constraints: if one component is near zero, use the other as fallback
-  if inv_trans < types.MJ_MINVAL and inv_rot > types.MJ_MINVAL:
-    inv_trans = inv_rot  # use rotation as fallback for translation
-  elif inv_rot < types.MJ_MINVAL and inv_trans > types.MJ_MINVAL:
-    inv_rot = inv_trans  # use translation as fallback for rotation
-
   body_invweight0_out[body_invweight0_id, bodyid] = wp.vec2(inv_trans, inv_rot)
 
 
@@ -496,6 +490,16 @@ def _set_length_range(
   actuator_lengthrange_out[worldid, actid] = lr
 
 
+@wp.kernel
+def _flg_gravcomp(
+  body_gravcomp: wp.array2d[float],
+  flg_gravcomp_out: wp.array[int],
+):
+  worldid, bodyid = wp.tid()
+  if body_gravcomp[worldid % body_gravcomp.shape[0], bodyid + 1] != 0.0:
+    flg_gravcomp_out[0] = 1
+
+
 # kernel_analyzer: on
 
 
@@ -518,6 +522,13 @@ def _set_fixed(m: types.Model):
     dim=(nworld_subtreemass, m.nbody),
     inputs=[m.body_subtreenum, m.body_mass],
     outputs=[m.body_subtreemass],
+  )
+  m.flg_gravcomp.zero_()
+  wp.launch(
+    _flg_gravcomp,
+    dim=(m.body_gravcomp.shape[0], m.nbody - 1),
+    inputs=[m.body_gravcomp],
+    outputs=[m.flg_gravcomp],
   )
 
 
@@ -679,6 +690,7 @@ def set_const(
   body_mass, body_inertia,            Mass and inertia are usually scaled together
   body_ipos, body_iquat               since inertia is sum(m * r^2).
   body_pos, body_quat                 Unsafe for static bodies (invalidates BVH).
+  body_gravcomp                       Recomputes flg_gravcomp.
   dof_armature, tendon_armature
   actuator_armature, actuator_gear    Actuator armature is added to joint and tendon
                                       armature. Not if changing from/to zero, since
@@ -697,6 +709,7 @@ def set_const(
   Modified Field        Groups
   ====================  =================================================
   body_mass             SetConstGroup.ALL
+  body_gravcomp         SetConstGroup.FIXED
   geom_size             SetConstGroup.FIXED (or ALL if tendon wraps geom)
   cam_pos, cam_quat     SetConstGroup.KIN0
   light_pos, light_dir  SetConstGroup.KIN0
@@ -709,6 +722,7 @@ def set_const(
   Computes:
     - Fixed quantities (SetConstGroup.FIXED):
       - body_subtreemass: mass of body and all descendants
+      - flg_gravcomp: whether any body has non-zero gravcomp
       - geom_aabb, geom_rbound, geom_size (hfield): geom bounds
     - Kinematic qpos0 quantities (SetConstGroup.KIN0):
       - tendon_length0: tendon resting lengths
