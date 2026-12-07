@@ -36,6 +36,7 @@ from mujoco_warp._src.block_cholesky import create_newton_tile_func
 from mujoco_warp._src.block_cholesky import solve_search_sums
 from mujoco_warp._src.solver import CHOLESKY_KEEP_OPPOSITE
 from mujoco_warp._src.solver import JTDAJ_THREADS_PER_GROUP
+from mujoco_warp._src.solver import MEGAKERNEL_STAGE_ROWS
 from mujoco_warp._src.solver import MEGAKERNEL_THREADS_PER_SM
 from mujoco_warp._src.solver import IslandProblems
 from mujoco_warp._src.solver import JTDACJ_sparse
@@ -652,7 +653,7 @@ def _rows(initial: bool, elliptic: bool):
     Pyramidal models that iterate evaluate their rows in _init_rows and the megakernel.
 
     Elliptic: a cone-state row's curvature is a weighted virtual row over its contact's rows
-    (_cone_virtual_row), which _dense_rows_h folds into the dense groups' tile product.
+    (_cone_virtual_row), which _dense_rows_h folds into the dense groups' H.
     """
     worldid, lane = wp.tid()
     for row in range(lane, wp.min(nefc_in[worldid], efc_island_in.shape[1]), lanes):
@@ -848,8 +849,8 @@ def _dense_rows_h(width: int, elliptic: bool):
 
   Elliptic: cone-state rows enter as their virtual rows (_rows), as in the world solver.
   """
-  # padded to the 4x2 blocks of jtdaj_upper_add
-  W = island.dense_stride(width)
+  # a multiple of 4 (io._island_tree_nv), as the 4x2 blocks of jtdaj_upper_add need
+  W = width
   K = 16
   ELLIPTIC = elliptic
   NBLOCK = jtdaj_upper_nblock(W)
@@ -1841,8 +1842,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
   """
   W = width
   WIDE = wide
-  # flipped dense rows staged in shared memory at a time
-  STAGE = 4
+  STAGE = MEGAKERNEL_STAGE_ROWS
   # every lane stages an entry of a row: the tile assignments of a block are collective
   STAGE_W = -(-width // block_dim) * block_dim
   HALF = _TILE // 2

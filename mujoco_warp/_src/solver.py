@@ -6524,7 +6524,7 @@ def _zero_change_counters(
 MEGAKERNEL_THREADS_PER_SM = 512
 # Changed Jacobian rows that the megakernel stages in shared memory at a time for the dense Hessian
 # update, so a lane loads each row once instead of once per Hessian element.
-_MEGAKERNEL_STAGE_ROWS = 4
+MEGAKERNEL_STAGE_ROWS = 4
 
 
 def _megakernel_block_dim(m: types.Model, d: types.Data) -> int:
@@ -6626,7 +6626,7 @@ def _solve_megakernel(
 ):
   """Newton iterations of a world in one block: the phases of _solver_iteration in a loop."""
   NV = nv
-  STAGE_ROWS = _MEGAKERNEL_STAGE_ROWS
+  STAGE_ROWS = MEGAKERNEL_STAGE_ROWS
   STAGE_WIDTH = -(-nv // block_dim) * block_dim
   IS_SPARSE = is_sparse
   INCREMENTAL = cone_type != types.ConeType.ELLIPTIC
