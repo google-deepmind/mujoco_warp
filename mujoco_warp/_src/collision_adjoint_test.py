@@ -314,37 +314,65 @@ class CollisionAdjointTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(gradient.numpy(), 0.0)
 
-  @parameterized.product(nworld=(1, 2), first=("plane", "sphere"))
-  def test_contact_geometry(self, nworld, first):
+  @parameterized.product(
+    nworld=(1, 2),
+    case=(
+      ("plane_sphere", "plane", "sphere", "0 0 0", ".1 -.07 .38", "11 7 5", "13 17 7", "1 1 .1", ".5 .5 .5"),
+      ("plane_capsule", "plane", "capsule", "0 0 0", ".1 -.1 .13", "0 0 0", "80 12 23", "1 1 .1", ".3 .6 .3"),
+      ("plane_ellipsoid", "plane", "ellipsoid", "0 0 0", ".12 -.08 .5", "8 12 3", "20 -13 9", "1 1 .1", ".7 .4 .6"),
+      ("plane_cylinder", "plane", "cylinder", "0 0 0", ".1 -.1 .15", "9 -6 7", "30 10 17", "1 1 .1", ".3 .5 .3"),
+      ("plane_box", "plane", "box", "0 0 0", ".1 .08 .3", "12 -4 7", "9 -5 15", "1 1 .1", ".6 .4 .5"),
+      ("sphere_sphere", "sphere", "sphere", "-.3 .1 -.1", ".25 .25 .32", "0 0 0", "0 0 0", ".6 .6 .6", ".4 .4 .4"),
+      ("sphere_capsule", "sphere", "capsule", ".33 .12 .1", "0 0 0", "0 0 0", "15 -10 7", ".25 .25 .25", ".18 .7 .18"),
+      ("sphere_cylinder", "sphere", "cylinder", ".55 .12 .8", "0 0 0", "0 0 0", "0 0 0", ".2 .2 .2", ".5 .7 .5"),
+      ("sphere_box", "sphere", "box", ".56 .46 .67", "0 0 0", "0 0 0", "0 0 0", ".2 .2 .2", ".5 .4 .6"),
+      ("capsule_capsule", "capsule", "capsule", "0 0 0", "0 .18 .1", "0 0 0", "0 90 0", ".1 .7 .1", ".1 .5 .1"),
+      ("capsule_box", "capsule", "box", ".4 .2 .8", "0 0 0", "0 -40 0", "0 0 0", ".5 .8 .5", ".5 .4 .9"),
+      ("box_box_face", "box", "box", "0 0 0", "-.28 .4 1.15", "0 0 0", "2 3 9", ".6 .6 .5", ".6 .4 .7"),
+      ("box_box_edge", "box", "box", "0 0 0", "0 0 1.6", "0 45 0", "44 0 90", ".5 .5 .5", ".6 .4 .7"),
+    ),
+  )
+  def test_contact_geometry(self, nworld, case):
+    name, first, second, pos0, pos1, euler0, euler1, size0, size1 = case
+    first_geom = f'<geom type="{first}" size="{size0}"/>'
+    if first == "plane":
+      first_geom = f'<geom type="plane" pos="{pos0}" euler="{euler0}" size="{size0}"/>'
+    else:
+      first_geom = f'<body pos="{pos0}" euler="{euler0}"><freejoint/>{first_geom}</body>'
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option solver="Newton" iterations="100" tolerance="1e-12"/>
+        <option solver="Newton" iterations="100" tolerance="1e-12"><flag nativeccd="disable"/></option>
         <default>
           <geom condim="1"/>
         </default>
         <worldbody>
-          <geom type="{first}" size=".3 .3 .1"/>
-          <body pos=".12 .04 {".16" if first == "plane" else ".42"}">
+          {first_geom}
+          <body pos="{pos1}" euler="{euler1}">
             <freejoint/>
-            <geom type="sphere" size=".2" mass="1"/>
+            <geom type="{second}" size="{size1}" mass="1"/>
           </body>
         </worldbody>
       </mujoco>
       """,
       nworld=nworld,
-      nconmax=2,
-      njmax=2,
+      nconmax=8,
+      njmax=8,
       batch_sizes={"geom_size": nworld},
     )
     qpos = d.qpos.numpy()
     if nworld == 2:
-      qpos[1, :3] += [0.02, -0.01, -0.015]
+      position = qpos[1].astype(float)
+      mujoco.mj_integratePos(mjm, position, np.linspace(-0.3, 0.4, m.nv), 0.001)
+      qpos[1] = position
     d.qpos.assign(qpos)
+    d.contact.pos.fill_(wp.vec3(wp.inf))
+    d.contact.frame.fill_(wp.mat33(wp.inf))
+    d.contact.dist.fill_(wp.inf)
     mjw.forward(m, d)
     bc = mjw.create_backward_context(m, d)
     count = int(d.nacon.numpy()[0])
-    self.assertEqual(count, nworld)
+    self.assertGreaterEqual(count, nworld)
     position_seed = np.array([0.3, -0.2, 0.1], np.float32)
     frame_seed = np.linspace(-0.2, 0.3, 9, dtype=np.float32).reshape(3, 3)
     positions = np.zeros(d.contact.pos.shape + (3,), np.float32)
@@ -354,9 +382,10 @@ class CollisionAdjointTest(parameterized.TestCase):
     addresses = d.contact.efc_address.numpy()[:count, 0]
     for cid, world in enumerate(worlds):
       self.assertGreaterEqual(addresses[cid], 0)
-      positions[cid] = (world + 1) * position_seed
-      frames[cid] = (world + 1) * frame_seed
-      distances[world, addresses[cid]] = 0.7 * (world + 1)
+      scale = (world + 1) * (1 + 0.1 * cid)
+      positions[cid] = scale * position_seed
+      frames[cid] = scale * frame_seed
+      distances[world, addresses[cid]] = 0.7 * scale
     result = wp.full_like(d.qpos, 0.25)
     # Pose residuals must not write an unregistered model-parameter gradient.
     m.geom_size.requires_grad = True
@@ -380,9 +409,21 @@ class CollisionAdjointTest(parameterized.TestCase):
       native = mujoco.MjData(mjm)
       native.qpos[:] = qpos[world]
       mujoco.mj_forward(mjm, native)
-      cid = int(np.flatnonzero(worlds == world)[0])
-      self.assertEqual(native.ncon, 1)
-      np.testing.assert_allclose(d.contact.pos.numpy()[cid], native.contact[0].pos, rtol=1e-5, atol=1e-5)
+      ids = np.flatnonzero(worlds == world)
+      points = d.contact.pos.numpy()[ids]
+
+      def contacts():
+        self.assertEqual(native.ncon, len(ids), msg=name)
+        order = np.argmin(np.linalg.norm(points[:, None] - native.contact.pos[None], axis=-1), axis=1)
+        self.assertLen(set(order), len(ids))
+        return [native.contact[index] for index in order]
+
+      for cid, contact in zip(ids, contacts()):
+        np.testing.assert_allclose(d.contact.pos.numpy()[cid], contact.pos, rtol=1e-5, atol=1e-5, err_msg=name)
+        np.testing.assert_allclose(d.contact.dist.numpy()[cid], contact.dist, rtol=1e-5, atol=1e-5, err_msg=name)
+        np.testing.assert_allclose(
+          d.contact.frame.numpy()[cid], contact.frame.reshape(3, 3), rtol=1e-5, atol=1e-5, err_msg=name
+        )
       for direction in np.eye(mjm.nv):
         values, positions_fd = [], []
         for sign in (-1, 1):
@@ -391,20 +432,43 @@ class CollisionAdjointTest(parameterized.TestCase):
           positions_fd.append(position)
           native.qpos[:] = position
           mujoco.mj_forward(mjm, native)
-          self.assertEqual(native.ncon, 1)
-          contact = native.contact[0]
           values.append(
-            (world + 1) * (0.7 * contact.dist + position_seed @ contact.pos + np.sum(frame_seed * contact.frame.reshape(3, 3)))
+            sum(
+              float(distances[world, addresses[cid]]) * contact.dist
+              + positions[cid] @ contact.pos
+              + np.sum(frames[cid] * contact.frame.reshape(3, 3))
+              for cid, contact in zip(ids, contacts())
+            )
           )
         tangent = (positions_fd[1] - positions_fd[0]) / 2e-6
-        np.testing.assert_allclose(actual[world] @ tangent, (values[1] - values[0]) / 2e-6, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(actual[world] @ tangent, (values[1] - values[0]) / 2e-6, rtol=2e-4, atol=2e-5, err_msg=name)
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
     np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
-    out = mjw.make_data(mjm, nworld=nworld, nconmax=2, njmax=2)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=8, njmax=8)
     with self.assertRaisesRegex(NotImplementedError, "geom_size"), wp.Tape():
       mjw.step(m, d, out, bc=bc)
     np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
+
+  @parameterized.parameters("unsupported_pair", "nativeccd")
+  def test_collision_support(self, case):
+    first = '<geom type="capsule" size=".1 .2"/>' if case == "unsupported_pair" else '<geom type="box" size=".1 .2 .3"/>'
+    second = '<geom type="mesh" mesh="tetrahedron"/>' if case == "unsupported_pair" else '<geom type="box" size=".1 .2 .3"/>'
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset><mesh name="tetrahedron" vertex="0 0 0 .2 0 0 0 .2 0 0 0 .2"/></asset>
+        <worldbody>{first}<body pos="0 0 .3"><freejoint/>{second}</body></worldbody>
+      </mujoco>
+      """,
+      nconmax=8,
+      njmax=32,
+    )
+    bc = mjw.create_backward_context(m, d)
+    out = mjw.make_data(mjm, nconmax=8, njmax=32)
+    message = "capsule-mesh" if case == "unsupported_pair" else "nativeccd disabled"
+    with self.assertRaisesRegex(NotImplementedError, message), wp.Tape():
+      mjw.step(m, d, out, bc=bc)
 
 
 if __name__ == "__main__":

@@ -225,6 +225,131 @@ class ForwardAdjointTest(parameterized.TestCase):
     self.assertFalse(np.allclose(states[1].act.numpy(), activation))
     np.testing.assert_array_equal(replay.act.numpy(), activation)
 
+  @parameterized.product(nworld=(1, 2), integration=("Euler", "Euler_explicit", "implicitfast"))
+  def test_small_damping_velocity_gradient(self, nworld, integration):
+    """Small force derivatives survive when their timestep-scaled value rounds out of M."""
+    integrator = "Euler" if integration == "Euler_explicit" else integration
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".001" gravity="0 0 0" solver="Newton" integrator="{integrator}"/>
+        <worldbody>
+          <body>
+            <joint type="slide" damping=".003"/>
+            <geom size=".1" mass="100" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"dof_damping": nworld},
+    )
+    if integration == "Euler_explicit":
+      m.opt.disableflags |= mjw.DisableBit.EULERDAMP
+    damping = np.array([[0.003], [0.005]], np.float32)[:nworld]
+    m.dof_damping.assign(damping)
+    d.qvel.assign(np.array([[0.4], [-0.3]], np.float32)[:nworld])
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.qacc.fill_(wp.inf)
+    bc = mjw.create_backward_context(m, d)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out, bc=bc)
+    tape.backward(grads={out.qacc: wp.ones_like(out.qacc)})
+    # Seed acceleration so the small derivative is not hidden by an identity state update.
+    np.testing.assert_allclose(d.qvel.grad.numpy(), -damping / 100.0, rtol=1e-5, atol=1e-9)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qvel.grad.numpy()))
+
+  @parameterized.product(
+    nworld=(1, 2),
+    integrator=("Euler", "implicitfast"),
+    mode=(
+      "affine",
+      "control",
+      "unclamped_control",
+      "force",
+      "joint",
+      "actuation_disabled",
+      "damper_disabled",
+      "actuator_damping",
+      "stateful_bias",
+    ),
+  )
+  def test_affine_velocity_gradient(self, nworld, integrator, mode):
+    """Direct velocity derivatives include damping, multiple actuators, and force clamps."""
+    ctrl_limit = 'ctrlrange="-.3 .3"' if mode in ("control", "unclamped_control") else ""
+    force_limit = 'forcerange="-.1 .1"' if mode == "force" else ""
+    joint_limit = 'actuatorfrcrange="-.1 .1"' if mode == "joint" else ""
+    damping = 'damping=".0004 .0002 .0001"' if mode == "actuator_damping" else ""
+    gain_type = "fixed" if mode == "stateful_bias" else "affine"
+    dynamics = 'dyntype="filter" dynprm=".1" actearly="true"' if mode == "stateful_bias" else ""
+    second_actuator = (
+      '<general joint="slide" gear="-1" gainprm=".7" biastype="affine" biasprm="0 0 -.0005"/>'
+      if mode != "actuator_damping"
+      else ""
+    )
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".001" gravity="0 0 0" solver="Newton" integrator="{integrator}"/>
+        <worldbody>
+          <body>
+            <joint name="slide" type="slide" damping=".003 .002 .001" {joint_limit}/>
+            <geom size=".1" mass="100" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <general joint="slide" gear="2" gaintype="{gain_type}" gainprm="1 0 .0007"
+                   biastype="affine" biasprm="0 0 -.0009" {ctrl_limit} {force_limit} {damping} {dynamics}/>
+          {second_actuator}
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"actuator_gainprm": nworld},
+    )
+    flags = {
+      "unclamped_control": mjw.DisableBit.CLAMPCTRL,
+      "actuation_disabled": mjw.DisableBit.ACTUATION,
+      "damper_disabled": mjw.DisableBit.DAMPER,
+    }
+    m.opt.disableflags |= flags.get(mode, 0)
+    mjm.opt.disableflags = int(m.opt.disableflags)
+    gain = m.actuator_gainprm.numpy()
+    if nworld == 2:
+      gain[1, 0, 2] *= 1.5
+      m.actuator_gainprm.assign(gain)
+    velocity = np.array([[0.4], [-0.3]], np.float32)[:nworld]
+    control = np.array([[0.6, 0.1], [-0.8, -0.2]], np.float32)[:nworld, : m.nu]
+    d.qvel.assign(velocity)
+    d.ctrl.assign(control)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.qacc.fill_(wp.inf)
+    bc = mjw.create_backward_context(m, d)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out, bc=bc)
+    tape.backward(grads={out.qacc: wp.ones_like(out.qacc)})
+    expected = np.empty((nworld, 1))
+    for world in range(nworld):
+      mjm.actuator_gainprm[:] = gain[world]
+      native = mujoco.MjData(mjm)
+      native.qvel[:], native.ctrl[:] = velocity[world], control[world]
+      mujoco.mj_forward(mjm, native)
+      np.testing.assert_allclose(out.qacc.numpy()[world], native.qacc, rtol=1e-5, atol=1e-7)
+      values = []
+      for sign in (-1, 1):
+        native.qvel[:] = velocity[world].astype(float) + sign * 1e-6
+        mujoco.mj_forward(mjm, native)
+        values.append(native.qacc.copy())
+      expected[world] = (values[1] - values[0]) / 2e-6
+    np.testing.assert_allclose(d.qvel.grad.numpy(), expected, rtol=1e-4, atol=1e-9)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qacc.numpy()))
+
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), limit=("control", "force"))
   def test_damped_control(self, nworld, integrator, limit):
     limits = 'ctrlrange="-.5 .5"' if limit == "control" else 'forcerange="-.5 .5"'

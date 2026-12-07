@@ -15,6 +15,7 @@
 
 """Tests for numerical gradient rules used by analytic adjoints."""
 
+import mujoco
 import numpy as np
 import warp as wp
 from absl.testing import absltest
@@ -49,6 +50,17 @@ def _integrate_quat(
 ):
   i = wp.tid()
   rotation_out[i] = math.quat_integrate(rotation[i], velocity[i], timestep)
+
+
+@wp.kernel(enable_backward=True)
+def _quat_to_vel(
+  # In:
+  rotation: wp.array[wp.quat],
+  # Out:
+  velocity_out: wp.array[wp.vec3],
+):
+  i = wp.tid()
+  velocity_out[i] = math.quat_to_vel(rotation[i])
 
 
 class AdjointUtilTest(parameterized.TestCase):
@@ -88,6 +100,32 @@ class AdjointUtilTest(parameterized.TestCase):
     np.testing.assert_allclose(out.numpy(), rotation.numpy(), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(rotation.grad.numpy(), seed, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(velocity.grad.numpy(), 0.05 * seed[:, 1:], rtol=1e-5, atol=1e-5)
+
+  @parameterized.parameters((0.0, 1), (1e-4, 1), (0.8, -1), (3.5, 1))
+  def test_quaternion_to_velocity(self, angle, sign):
+    _, _, m, d = test_data.fixture(xml="<mujoco/>", nconmax=0, njmax=0)
+    mjw.create_backward_context(m, d)
+    axis = np.array([0.3, -0.4, 0.5])
+    q = sign * np.r_[np.cos(angle / 2), np.sin(angle / 2) * axis / np.linalg.norm(axis)].astype(np.float32)
+    rotation = wp.array([q], dtype=wp.quat, requires_grad=True)
+    out = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3, requires_grad=True)
+    seed = np.array([[0.3, -0.2, 0.4]], np.float32)
+    with wp.Tape() as tape:
+      wp.launch(_quat_to_vel, dim=1, inputs=[rotation], outputs=[out])
+    tape.backward(grads={out: wp.array(seed, dtype=wp.vec3)})
+    native = np.zeros(3)
+    mujoco.mju_quat2Vel(native, q.astype(float), 1.0)
+    np.testing.assert_allclose(out.numpy()[0], native, rtol=1e-5, atol=1e-5)
+    expected = np.zeros(4)
+    for column in range(4):
+      values = []
+      for direction in (-1, 1):
+        perturbed = q.astype(float)
+        perturbed[column] += direction * 1e-6
+        mujoco.mju_quat2Vel(native, perturbed, 1.0)
+        values.append(seed[0] @ native)
+      expected[column] = (values[1] - values[0]) / 2e-6
+    np.testing.assert_allclose(rotation.grad.numpy()[0], expected, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

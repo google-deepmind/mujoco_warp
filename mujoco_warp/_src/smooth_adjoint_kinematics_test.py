@@ -36,10 +36,10 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
-  @parameterized.product(nworld=(1, 2), contact=(False, True))
-  def test_pose_projection(self, nworld, contact):
+  @parameterized.product(nworld=(1, 2), contact=(False, True), fixed_bodies=(0, 129))
+  def test_pose_projection(self, nworld, contact, fixed_bodies):
     mjm, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
         <worldbody>
           <body pos=".2 -.1 1" euler="15 -20 10">
@@ -48,6 +48,7 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
             <body pos=".2 .1 0">
               <joint axis="0 1 0"/>
               <geom type="capsule" fromto="0 0 0 .2 .1 0" size=".03" mass=".7" contype="0" conaffinity="0"/>
+              {'<body pos=".1 -.03 .02"><geom size=".01" mass=".002" contype="0" conaffinity="0"/></body>' * fixed_bodies}
             </body>
           </body>
           <body pos="-.8 .2 .5">

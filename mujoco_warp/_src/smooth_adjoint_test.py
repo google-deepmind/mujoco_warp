@@ -36,11 +36,11 @@ class SmoothAdjointTest(parameterized.TestCase):
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
-  @parameterized.parameters(1, 2)
-  def test_rne(self, nworld):
+  @parameterized.product(nworld=(1, 2), fixed_bodies=(0, 129))
+  def test_rne(self, nworld, fixed_bodies):
     """Check derivatives of the RNE force residual at fixed acceleration."""
     mjm, _, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
         <worldbody>
           <body pos="0 0 1">
@@ -49,6 +49,7 @@ class SmoothAdjointTest(parameterized.TestCase):
             <body pos=".3 0 0">
               <joint axis="0 1 0"/>
               <geom type="capsule" fromto="0 0 0 .2 0 .1" size=".03" mass=".7" contype="0" conaffinity="0"/>
+              {'<body pos=".1 -.03 .02"><geom size=".01" mass=".002" contype="0" conaffinity="0"/></body>' * fixed_bodies}
             </body>
           </body>
         </worldbody>
@@ -90,6 +91,48 @@ class SmoothAdjointTest(parameterized.TestCase):
       np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
       if nworld == 2:
         self.assertFalse(np.allclose(*actual))
+
+  @parameterized.product(nworld=(1, 2), joint=("hinge", "slide", "ball", "free"))
+  def test_spring_qpos(self, nworld, joint):
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody><body>
+          <joint type="{joint}" stiffness="2"/>
+          <geom type="box" size=".1 .2 .3" mass="1" contype="0" conaffinity="0"/>
+        </body></worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    qpos = d.qpos.numpy()
+    for world in range(nworld):
+      position = qpos[world].astype(float)
+      mujoco.mj_integratePos(mjm, position, np.linspace(0.3, 0.8, m.nv), 0.4 * (world + 1))
+      qpos[world] = position
+    d.qpos.assign(qpos)
+    mjw.create_backward_context(m, d)
+    seed = np.linspace(-0.7, 0.4, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
+    result = wp.full_like(d.qpos, 0.25)
+    smooth_adjoint.spring_qpos_vjp(m, d, wp.array(seed), result)
+    actual = result.numpy() - 0.25
+    for world in range(nworld):
+      native = mujoco.MjData(mjm)
+      for direction in np.eye(m.nv):
+        values, perturbed = [], []
+        for sign in (-1, 1):
+          native.qpos[:] = qpos[world]
+          mujoco.mj_integratePos(mjm, native.qpos, direction, sign * 1e-6)
+          perturbed.append(native.qpos.copy())
+          mujoco.mj_forward(mjm, native)
+          values.append(-seed[world] @ native.qfrc_passive)
+        tangent = (perturbed[1] - perturbed[0]) / 2e-6
+        np.testing.assert_allclose(actual[world] @ tangent, (values[1] - values[0]) / 2e-6, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
 
 
 if __name__ == "__main__":
