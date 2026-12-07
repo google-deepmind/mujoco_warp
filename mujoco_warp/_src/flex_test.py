@@ -7301,6 +7301,79 @@ class FlexRodBendingTest(parameterized.TestCase):
       if not damper:
         self.assertFalse(np.allclose(qfrc_damper[0], qfrc_damper[1]))
 
+  # TODO(team): remove skip once minimum mujoco version includes 1D rod energy in mj_energyPos.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.product(
+    xml=[
+      _ROD_XML,
+      _ROD_CURVED_XML,
+      """
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <flexcomp name="seg" type="direct" dim="1" radius="0.01" mass="0.06"
+                    point="0 0 0  0.1 0 0  0.2 0 0  0 0.3 0  0.1 0.3 0  0.18 0.36 0.02"
+                    element="0 1  1 2  3 4  4 5">
+            <elasticity young="1e6"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    ],
+    nworld=[1, 2],
+    spring=(0, DisableBit.SPRING),
+  )
+  def test_rod_energy_pos_parity(self, xml, nworld, spring):
+    """1D rod bending and twist potential energy matches MuJoCo C, including plastic state."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=xml,
+      qpos_noise=0.02,
+      qvel_noise=0.2,
+      overrides={"opt.disableflags": spring | DisableBit.GRAVITY},
+      nworld=nworld,
+    )
+    self.assertGreater(m.nflexrodhinge, 0)
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.plastic[:] = mjd.plastic
+      qpos = d.qpos.numpy()
+      qpos[1] += 0.01 * np.cos(np.arange(mjm.nq))
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mjd1.qvel[:] = d.qvel.numpy()[1]
+      mjds.append(mjd1)
+
+    # advance 1 step when rods carry time-parallel director state so d.plastic is populated
+    if m.nplastic > 0 and not spring:
+      mjw.step(m, d)
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjds[w])
+      # sync CPU pose into Warp to isolate energy_pos roundoff from step drift
+      d.qpos.assign(np.stack([mjds[w].qpos for w in range(nworld)]).astype(np.float32))
+      d.plastic.assign(np.stack([mjds[w].plastic for w in range(nworld)]).astype(np.float32))
+
+    d.energy.fill_(wp.inf)
+    mjw.fwd_position(m, d)
+    mjw.energy_pos(m, d)
+    energy = d.energy.numpy()
+    for w in range(nworld):
+      mujoco.mj_fwdPosition(mjm, mjds[w])
+      mujoco.mj_energyPos(mjm, mjds[w])
+      if spring:
+        self.assertEqual(energy[w, 0], 0.0)
+        self.assertEqual(mjds[w].energy[0], 0.0)
+      else:
+        self.assertGreater(mjds[w].energy[0], 0.0)
+        np.testing.assert_allclose(
+          energy[w, 0], mjds[w].energy[0], rtol=1e-4, atol=1e-5, err_msg=f"energy world {w}"
+        )
+
+    if nworld == 2 and not spring:
+      self.assertFalse(np.allclose(energy[0, 0], energy[1, 0]))
+
   @parameterized.product(xml=[_ROD_XML, _ROD_CURVED_XML], nworld=[1, 2])
   def test_rod_effective_metric(self, xml, nworld):
     """Rod hinge stiffness in efm_K_val, the velocity shift efm_c and qacc_smooth match MuJoCo C."""
