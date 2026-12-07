@@ -138,7 +138,7 @@ class AdjointTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*states[-1].qpos.numpy()))
 
-  @parameterized.parameters("inplace", "alias", "solver", "context")
+  @parameterized.parameters("inplace", "alias", "solver", "context", "sleep", "sleep_no_islands")
   def test_invalid_step(self, case):
     mjm, _, m, d = test_data.fixture(
       xml="""
@@ -164,6 +164,11 @@ class AdjointTest(parameterized.TestCase):
     elif case == "solver":
       m.opt.solver = mjw.SolverType.CG
       reason = "Newton"
+    elif case in ("sleep", "sleep_no_islands"):
+      m.opt.enableflags |= mjw.EnableBit.SLEEP
+      if case == "sleep_no_islands":
+        m.opt.disableflags |= mjw.DisableBit.ISLAND
+      reason = "sleep"
     else:
       bc = mjw.create_backward_context(m, mjw.make_data(mjm, nworld=2, nconmax=0, njmax=0))
       reason = "backward context"
@@ -173,6 +178,110 @@ class AdjointTest(parameterized.TestCase):
     self.assertEmpty(tape.launches)
     self.assertIsNone(d.qpos.grad)
     np.testing.assert_array_equal(out.qpos.numpy(), before)
+
+  @parameterized.parameters("active", "zero_capacity", "contact_disabled", "constraint_disabled")
+  def test_contactfilter_support(self, case):
+    """Contact filters are rejected only when the forward collision stage can call them."""
+    nconmax = 0 if case == "zero_capacity" else 2
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" solver="Newton"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 1">
+            <joint type="slide"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=nconmax,
+      njmax=2,
+    )
+    bc = mjw.create_backward_context(m, d)
+    out = mjw.make_data(mjm, nconmax=nconmax, njmax=2)
+    out.qpos.fill_(wp.inf)
+    d.qvel.fill_(0.3)
+    called = []
+
+    def contactfilter(model, data):
+      called.append((model, data))
+
+    # Install the callback after fixed model metadata has been cached.
+    m.callback.contactfilter = contactfilter
+    if case == "active":
+      with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, "contactfilter"):
+        mjw.step(m, d, out, bc=bc)
+      self.assertEmpty(tape.launches)
+      self.assertIsNone(d.qpos.grad)
+      np.testing.assert_array_equal(out.qpos.numpy(), wp.inf)
+    else:
+      if case == "contact_disabled":
+        m.opt.disableflags |= mjw.DisableBit.CONTACT
+      elif case == "constraint_disabled":
+        m.opt.disableflags |= mjw.DisableBit.CONSTRAINT
+      with wp.Tape() as tape:
+        mjw.step(m, d, out, bc=bc)
+      tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+      np.testing.assert_allclose(d.qvel.grad.numpy(), 1.0, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(out.qvel.numpy(), 0.3, rtol=1e-5, atol=1e-5)
+      if case != "zero_capacity":
+        m.opt.disableflags = 0
+        with wp.Tape(), self.assertRaisesRegex(NotImplementedError, "contactfilter"):
+          mjw.step(m, d, out, bc=bc)
+    self.assertEmpty(called)
+
+  @parameterized.parameters("actuator_zero", "actuator_changed", "passive_changed")
+  def test_gravcomp_support(self, case):
+    """Actuator-routed gravcomp is rejected independently of mutable body parameters."""
+    actuator = case != "passive_changed"
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton"/>
+        <worldbody>
+          <body gravcomp="1">
+            <joint name="slide" type="slide" actuatorgravcomp="{str(actuator).lower()}"/>
+            <geom size=".1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="slide" forcerange="-.5 .5"/>
+        </actuator>
+      </mujoco>
+      """,
+      nconmax=0,
+      njmax=0,
+    )
+    # Retain MuJoCo's compiled gravcomp bookkeeping, but warm the cache at zero compensation.
+    m.body_gravcomp.zero_()
+    mjm.body_gravcomp[:] = 0.0
+    bc = mjw.create_backward_context(m, d)
+    if case != "actuator_zero":
+      gravcomp = m.body_gravcomp.numpy()
+      gravcomp[0, 1] = 1.0
+      m.body_gravcomp.assign(gravcomp)
+      mjm.body_gravcomp[1] = 1.0
+    out = mjw.make_data(mjm, nconmax=0, njmax=0)
+    out.qpos.fill_(wp.inf)
+    if actuator:
+      with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, "jnt_actgravcomp"):
+        mjw.step(m, d, out, bc=bc)
+      self.assertEmpty(tape.launches)
+      self.assertIsNone(d.qpos.grad)
+      np.testing.assert_array_equal(out.qpos.numpy(), wp.inf)
+    else:
+      d.qvel.fill_(0.3)
+      d.ctrl.fill_(0.2)
+      with wp.Tape() as tape:
+        mjw.step(m, d, out, bc=bc)
+      tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+      np.testing.assert_allclose(d.qvel.grad.numpy(), 1.0, rtol=1e-5, atol=1e-5)
+      native = mujoco.MjData(mjm)
+      native.qvel[:], native.ctrl[:] = d.qvel.numpy()[0], d.ctrl.numpy()[0]
+      mujoco.mj_step(mjm, native)
+      np.testing.assert_allclose(out.qvel.numpy()[0], native.qvel, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

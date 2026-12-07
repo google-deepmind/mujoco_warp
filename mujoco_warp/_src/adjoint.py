@@ -144,7 +144,7 @@ def _model_supported(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
     reasons.append("fluid-capable models")
   if m.flg_adhesion:
     reasons.append("passive adhesion (m.flg_adhesion: qpos-dependent qfrc_adhesion has no VJP leaf)")
-  if np.any(m.body_gravcomp.numpy() != 0.0) and np.any(m.jnt_actgravcomp.numpy() != 0):
+  if np.any(m.jnt_actgravcomp.numpy() != 0):
     reasons.append("gravcomp routed to an actuator (jnt_actgravcomp; force-limit clamp); passive-bucket gravcomp is supported")
   if m.body_freeadr.size:
     dofadr = m.body_dofadr.numpy()[m.body_freeadr.numpy()]
@@ -256,7 +256,7 @@ def _assert_step_supported(m: Model):
     raise NotImplementedError("adjoint.step_backward does not support surface velocity")
   if not m.opt.run_collision_detection:
     raise NotImplementedError("adjoint.step_backward does not support caller-supplied contacts (run_collision_detection=False)")
-  if (m.opt.enableflags & EnableBit.SLEEP) and not (m.opt.disableflags & DisableBit.ISLAND):
+  if m.opt.enableflags & EnableBit.SLEEP:
     raise NotImplementedError("adjoint.step_backward does not support sleep")
   if m.eq_connect_adr.size or m.eq_wld_adr.size:
     raise NotImplementedError("adjoint.step_backward does not support connect/weld equality")
@@ -653,7 +653,9 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None, *, bc: Backward
   try:
     _assert_step_supported(m)
     _assert_model_supported(m)
-    if d.naconmax:
+    if d.naconmax and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
+      if m.callback.contactfilter:
+        raise NotImplementedError("adjoint.step_backward does not support the contactfilter callback")
       collision_adjoint.assert_collision_supported(m)
   except NotImplementedError as error:
     return (str(error),)
