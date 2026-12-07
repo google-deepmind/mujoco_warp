@@ -20,6 +20,7 @@ from mujoco_warp._src import constraint
 from mujoco_warp._src import math
 from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import solver
+from mujoco_warp._src import util_misc
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BackwardContext
@@ -87,7 +88,7 @@ def _constraint_contract(
 
 @wp.func
 def _joint_jacobian_contract(x: float, data: vec12, jacobian_bar: float):
-  _, slope = constraint._joint_polynomial(data, x)
+  _, slope = util_misc.equality_polynomial(data, x)
   return -jacobian_bar * slope
 
 
@@ -389,7 +390,7 @@ def _tendon_constraint_residual(is_sparse: bool):
       if tendon2 >= 0:
         length_delta = ten_length_in[w, tendon2] - tendon_length0[w % tendon_length0.shape[0], tendon2]
         polynomial = eq_data[w % eq_data.shape[0], cid]
-        _, slope = constraint._joint_polynomial(polynomial, length_delta)
+        _, slope = util_misc.equality_polynomial(polynomial, length_delta)
     elif kind == ConstraintType.LIMIT_TENDON:
       bounds = tendon_range[w % tendon_range.shape[0], cid]
       length = ten_length_in[w, cid]

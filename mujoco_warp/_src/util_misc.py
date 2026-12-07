@@ -29,6 +29,7 @@ from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import vec10
+from mujoco_warp._src.types import vec12
 
 
 @wp.func
@@ -993,6 +994,15 @@ def inside_geom(pos: wp.vec3, mat: wp.mat33, size: wp.vec3, geomtype: int, point
     return plocal[2] < 0.0
 
   return False
+
+
+@wp.func
+def equality_polynomial(data: vec12, x: float) -> tuple[float, float]:
+  """Returns a joint or tendon equality's polynomial value and slope."""
+  # Horner's method for polynomials
+  value = data[0] + x * (data[1] + x * (data[2] + x * (data[3] + x * data[4])))
+  slope = data[1] + x * (2.0 * data[2] + x * (3.0 * data[3] + x * 4.0 * data[4]))
+  return value, slope
 
 
 @wp.func
