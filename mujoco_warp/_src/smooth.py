@@ -214,7 +214,7 @@ def _lane_pose(
   pos: wp.vec3,
   quat: wp.quat,
   laneid: int,
-):
+) -> Tuple[wp.vec3, wp.quat]:
   """Returns the pos and quat that lane laneid of the thread block passes to this call."""
   # the poses go through shared memory, which is released when this function returns
   pose = wp.tile_extract(wp.tile(wp.transform(pos, quat), preserve_type=True), laneid)

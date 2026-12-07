@@ -384,8 +384,8 @@ class SmoothTest(parameterized.TestCase):
   @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.18"), "Requires warp-lang >= 1.18")
   @parameterized.parameters(1, 2)
   def test_kinematics_lanes(self, nworld):
-    """Tests kinematics with lanes on the CPU, where lanes only cooperate with blocks enabled."""
-    with wp.ScopedDevice("cpu"), mock.patch.object(wp.config, "enable_cpu_blocks", True):
+    """Tests kinematics with lanes; on the CPU, lanes only cooperate with blocks enabled."""
+    with mock.patch.object(wp.config, "enable_cpu_blocks", True):
       mjm, _, m, d = test_data.fixture(
         xml="""
         <mujoco>
