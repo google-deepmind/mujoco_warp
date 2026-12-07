@@ -4445,6 +4445,50 @@ class FlexContactParityTest(parameterized.TestCase):
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
       self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
 
+  def test_contact_flex_flex_thread_scratch(self):
+    """Fewer EPA scratch rows than candidates: a thread strides over pairs on its own rows."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <flexcomp name="tet1" type="direct" dim="3" radius="0.01" mass="0.5"
+                  point="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1"
+                  element="0 1 2 3">
+          <contact selfcollide="none" contype="1" conaffinity="1"/>
+        </flexcomp>
+        <flexcomp name="tet2" type="direct" dim="3" radius="0.01" mass="0.5"
+                  point="0.02 0.02 0.03  0.12 0.02 0.03  0.02 0.12 0.03  0.02 0.02 -0.07"
+                  element="0 1 2 3">
+          <contact selfcollide="none" contype="1" conaffinity="1"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    nworld = 8
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    m = mjw.put_model(mjm)
+    qpos = np.tile(mjd.qpos, (nworld, 1)) + np.random.default_rng(0).uniform(-0.01, 0.01, (nworld, mjm.nq))
+    out = []
+    grid = collision_flex._narrowphase_grid
+    for thread_rows in (False, True):  # (a row per candidate; 2 threads striding over the 8 pairs, a row each)
+      d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=64, njmax=64, nccdmax=64)
+      d.qpos.assign(qpos.astype(np.float32))
+      try:
+        if thread_rows:
+          collision_flex._narrowphase_grid = lambda m, d: (1, 2, 2)  # (block_dim, max_blocks, threads)
+          self.assertLess(collision_flex._allocate_flex_workspace(m, d).epa_vert.shape[0], d.naccdmax)
+        mjw.kinematics(m, d)
+        mjw.flex(m, d)
+        mjw.collision(m, d)
+      finally:
+        collision_flex._narrowphase_grid = grid
+      n = d.nacon.numpy()[0]
+      dist, w = d.contact.dist.numpy()[:n], d.contact.worldid.numpy()[:n]
+      self.assertTrue(np.all(dist < 0.0))  # (penetrating: EPA)
+      out.append(sorted(zip(w.tolist(), np.round(dist, 5).tolist())))
+    self.assertEqual(len(out[0]), nworld)
+    self.assertEqual(out[1], out[0])
+
   @absltest.skip("TODO(taylorhowell): Restore after the flex collision refactor.")
   @parameterized.parameters(1, 2)
   def test_flex_flex_trilinear_collision_trajectory(self, nworld):
