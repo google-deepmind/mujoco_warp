@@ -26,6 +26,7 @@ from absl.testing import parameterized
 from mujoco_warp._src.io import override_model
 from mujoco_warp._src.io import put_model
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import LaneSet
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import Option
 from mujoco_warp._src.types import OverflowType
@@ -42,6 +43,17 @@ class TypesTest(parameterized.TestCase):
     self.assertEqual(tile_a, tile_b)
     self.assertEqual(hash(tile_a), hash(tile_b))
     self.assertNotEqual(tile_a, tile_c)
+
+  def test_laneset_structural_equality_and_hash(self):
+    def laneset(parentid):
+      lane = wp.array(np.array([[1, 0, 3, -1], [2, 1, 3, -1]]), dtype=wp.vec4i)
+      return LaneSet(lane, wp.array(np.array([[-1, parentid]]), dtype=int), 2)
+
+    lanes_a, lanes_b, lanes_c = laneset(0), laneset(0), laneset(-1)
+
+    self.assertEqual(lanes_a, lanes_b)
+    self.assertEqual(hash(lanes_a), hash(lanes_b))
+    self.assertNotEqual(lanes_a, lanes_c)
 
   @parameterized.parameters((mujoco.MjOption, Option), (mujoco.MjModel, Model), (mujoco.MjData, Data))
   def test_field_order(self, mj_class, mjw_class):

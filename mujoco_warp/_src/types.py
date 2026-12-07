@@ -1232,6 +1232,30 @@ class LaneSet:
   ancestorid: wp.array2d[int]
   group: int
 
+  def __eq__(self, other) -> bool:
+    if self.__class__ is not other.__class__:
+      return NotImplemented
+    return (
+      self.group == other.group
+      and np.array_equal(np.asarray(self.lane.numpy()), np.asarray(other.lane.numpy()))
+      and np.array_equal(np.asarray(self.ancestorid.numpy()), np.asarray(other.ancestorid.numpy()))
+    )
+
+  def __hash__(self) -> int:
+    lane = np.asarray(self.lane.numpy())
+    ancestorid = np.asarray(self.ancestorid.numpy())
+    return hash(
+      (
+        self.group,
+        lane.dtype.str,
+        lane.shape,
+        lane.tobytes(),
+        ancestorid.dtype.str,
+        ancestorid.shape,
+        ancestorid.tobytes(),
+      )
+    )
+
 
 @dataclasses.dataclass
 class TileSet:
