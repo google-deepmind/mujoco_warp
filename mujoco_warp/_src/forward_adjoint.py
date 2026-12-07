@@ -573,10 +573,9 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
 
 @event_scope
 def smooth_qvel_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, adj_qvel: wp.array, bc: BackwardContext):
-  """Accumulates smooth-force VJPs for qvel, controls, activations, and applied forces."""
+  """Accumulates damping, passive-force and applied-force VJPs."""
   nworld = d.nworld
   smooth_adjoint.damping_velocity_backward(m, d, lam, adj_qvel)
-  smooth_adjoint.actuation_backward(m, d, d_bwd, lam, adj_qvel, bc)
   smooth_tendon_adjoint.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
   if d.qfrc_applied.requires_grad:
     # fwd_acceleration adds qfrc_applied directly to qfrc_smooth.

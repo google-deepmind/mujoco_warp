@@ -1092,7 +1092,7 @@ def damping_velocity_backward(m: Model, d: Data, lam: wp.array, adj_qvel: wp.arr
   )
 
 
-def actuation_backward(m: Model, d: Data, replay: Data, lam: wp.array, adj_qvel: wp.array, bc: BackwardContext):
+def actuation_backward(m: Model, d: Data, d_out: Data, replay: Data, lam: wp.array, adj_qvel: wp.array, bc: BackwardContext):
   """Differentiates actuator force, activation dynamics and the implicit velocity matrix."""
   implicitfast = m.opt.integrator == IntegratorType.IMPLICITFAST
   bc.smooth_res_dof.zero_()
@@ -1142,8 +1142,8 @@ def actuation_backward(m: Model, d: Data, replay: Data, lam: wp.array, adj_qvel:
       lam,
       bc.qacc_advance,
       bc.y_remap,
-      replay.act.grad,
-      replay.act_dot.grad,
+      d_out.act.grad,
+      d_out.act_dot.grad,
       implicitfast,
     ],
     outputs=[d.act.grad, d.ctrl.grad, adj_qvel, bc.smooth_res_dof, bc.res_ten_length, bc.res_ten_J],

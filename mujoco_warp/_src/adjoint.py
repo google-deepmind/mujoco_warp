@@ -39,6 +39,7 @@ from mujoco_warp._src import io
 from mujoco_warp._src import math
 from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import smooth
+from mujoco_warp._src import smooth_adjoint
 from mujoco_warp._src import smooth_flex_adjoint
 from mujoco_warp._src import smooth_kinematics_adjoint
 from mujoco_warp._src import solver
@@ -537,22 +538,6 @@ def _write_input_adjoints(d: Data, bc: BackwardContext):
     wp.launch(_accum_input_adjoint, dim=d.qvel.shape, inputs=[bc.adj_qvel, bc.res_qvel], outputs=[d.qvel.grad])
 
 
-@event_scope
-def forward_backward_ift(m: Model, d: Data, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
-  """Differentiates forward dynamics at the converged acceleration."""
-  solver_ctx = solve_backward(m, d_bwd, adj_qacc, bc)
-  lam = solver_ctx.search
-  if d_bwd.njmax and m.nv:
-    if d_bwd.naconmax:
-      contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
-    noncontact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, solver_ctx.Jaref, bc)
-  forward_adjoint.smooth_qvel_backward(m, d, d_bwd, lam, bc.adj_qvel, bc)
-  forward_adjoint.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
-  smooth_params_backward(m, d, d_bwd, lam, bc)
-  if m.nflex:
-    smooth_flex_adjoint.backward(m, d_bwd, lam, bc)
-
-
 _STEP_IN_FIELDS = (
   "qpos",
   "qvel",
@@ -776,7 +761,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     ctrl=d.ctrl,
     mocap_pos=d.mocap_pos,
     mocap_quat=d.mocap_quat,
-    act=d_out.act,
+    act=d.act,
     act_dot=d_out.act_dot,
     qacc=d_out.qacc,
     xpos=d_kin.xpos,
@@ -866,8 +851,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
   if m.nflex:
     smooth.flex(m, d_bwd)
   if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_adjoint._implicit_solve(m):
-    # Activation in d_out is advanced; the implicit force Jacobian uses the step input.
-    derivative.deriv_smooth_vel(m, dataclasses.replace(d_bwd, act=d.act), bc.qDeriv)
+    derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv)
   return d_bwd
 
 
@@ -886,7 +870,18 @@ def _step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = 
     if field.grad is not None:
       wp.launch(adjoint_util._sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
   _, _, adj_qacc = forward_adjoint.advance_backward(m, d_out, d_bwd, bc)
-  forward_backward_ift(m, d, d_bwd, adj_qacc, bc)
+  solver_ctx = solve_backward(m, d_bwd, adj_qacc, bc)
+  lam = solver_ctx.search
+  if d_bwd.njmax and m.nv:
+    if d_bwd.naconmax:
+      contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
+    noncontact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, solver_ctx.Jaref, bc)
+  forward_adjoint.smooth_qvel_backward(m, d, d_bwd, lam, bc.adj_qvel, bc)
+  smooth_adjoint.actuation_backward(m, d, d_out, d_bwd, lam, bc.adj_qvel, bc)
+  forward_adjoint.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
+  smooth_params_backward(m, d, d_bwd, lam, bc)
+  if m.nflex:
+    smooth_flex_adjoint.backward(m, d_bwd, lam, bc)
   _write_input_adjoints(d, bc)
   _write_user_adjoints(d, d_out, bc)
   if kinematics_grad:
