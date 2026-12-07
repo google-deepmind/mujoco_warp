@@ -1732,10 +1732,10 @@ def _dense_width(ndof: int, wide: int) -> int:
 class GroupBuffers:
   """Island groups and their dense rows, shared by make_constraint and the island solve."""
 
-  def __init__(self, m: types.Model, d: types.Data):
-    self.key = (d.nworld, m.ntree, m.nv, d.njmax, dense_width(m))
-    shape = (d.nworld, m.ntree)
-    self.ngroup = wp.empty(d.nworld, dtype=int)
+  def __init__(self, nworld: int, ntree: int, nv: int, njmax: int, width: int):
+    self.key = (nworld, ntree, nv, njmax, width)
+    shape = (nworld, ntree)
+    self.ngroup = wp.empty(nworld, dtype=int)
     self.island_group = wp.empty(shape, dtype=int)
     self.group_idofadr = wp.empty(shape, dtype=int)
     self.group_nv = wp.empty(shape, dtype=int)
@@ -1746,18 +1746,18 @@ class GroupBuffers:
     self.group_dense = wp.empty(shape, dtype=wp.vec4i)
     self.group_asleep = wp.empty(shape, dtype=bool)
     self.island_dense = wp.empty(shape, dtype=wp.vec4i)
-    self.dof_group = wp.empty((d.nworld, m.nv), dtype=int)
-    self.dof_densecol = wp.empty((d.nworld, m.nv), dtype=int)
-    self.efc_group = wp.empty((d.nworld, d.njmax), dtype=int)
+    self.dof_group = wp.empty((nworld, nv), dtype=int)
+    self.dof_densecol = wp.empty((nworld, nv), dtype=int)
+    self.efc_group = wp.empty((nworld, njmax), dtype=int)
     # per world scratch of _island_world
     self.tree_iofs = wp.empty(shape, dtype=int)
     # make_constraint's discovery and island layout (allocated once: in a graph capture,
     # allocations and frees are nodes)
     self.island_parent = wp.empty(shape, dtype=int)
-    self.tree_nrow = wp.empty((d.nworld, m.ntree * ROW_CLASSES), dtype=int)
-    self.island_rowadr = wp.empty((d.nworld, m.ntree * ROW_CLASSES), dtype=int)
-    self.island_count = wp.empty((d.nworld, m.ntree * ROW_CLASSES), dtype=int)
-    self.island_cursor = wp.empty((d.nworld, m.ntree * ROW_RECORD), dtype=int)
+    self.tree_nrow = wp.empty((nworld, ntree * ROW_CLASSES), dtype=int)
+    self.island_rowadr = wp.empty((nworld, ntree * ROW_CLASSES), dtype=int)
+    self.island_count = wp.empty((nworld, ntree * ROW_CLASSES), dtype=int)
+    self.island_cursor = wp.empty((nworld, ntree * ROW_RECORD), dtype=int)
     self.tree_group = wp.empty(shape, dtype=int)
     self.island_root = wp.empty(shape, dtype=int)
     self.island_acc = wp.empty(shape, dtype=int)
@@ -1772,14 +1772,16 @@ def dense_width(m: types.Model) -> int:
 
 def rows_in_island_order(d: types.Data) -> bool:
   """Whether make_constraint last wrote d's rows in island order (put_data loads MuJoCo's)."""
-  return d.__dict__.get("_island_rows", False)
+  return d.island_order
 
 
 def group_buffers(m: types.Model, d: types.Data) -> GroupBuffers:
-  buf = d.__dict__.get("_island_groups")
-  if buf is None or buf.key != (d.nworld, m.ntree, m.nv, d.njmax, dense_width(m)):
-    buf = GroupBuffers(m, d)
-    d.__dict__["_island_groups"] = buf
+  """D's group buffers (allocated by make_data; again if the model's sizes changed since)."""
+  key = (d.nworld, m.ntree, m.nv, d.njmax, dense_width(m))
+  buf = d.island_groups
+  if buf is None or buf.key != key:
+    buf = GroupBuffers(*key)
+    d.island_groups = buf
   return buf
 
 

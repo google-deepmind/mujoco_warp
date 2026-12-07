@@ -15,7 +15,7 @@
 import dataclasses
 import enum
 import operator
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import mujoco
 import numpy as np
@@ -2793,6 +2793,9 @@ class Data:
     nxn_awake_tp_prefix: awake NxN geom-pair prefix sums        (nworld, nnxn_awake_tp_prefix)
 
   warp only fields:
+    island_order: efc rows are in island order, as the island solver takes them
+    island_groups: island groups and their dense rows (island.GroupBuffers), if allocated
+    island_context: island solver state (island_solver.IslandContext), if allocated
     nworld: number of worlds
     naconmax: maximum number of contacts (shared across all worlds)
     naccdmax: maximum number of contacts for CCD (all worlds)
@@ -2958,6 +2961,9 @@ class Data:
   nxn_awake_tp_prefix: array("nworld", "nnxn_awake_tp_prefix", int)
 
   # warp only fields:
+  island_order: bool
+  island_groups: Any
+  island_context: Any
   nworld: int
   naconmax: int
   naccdmax: int

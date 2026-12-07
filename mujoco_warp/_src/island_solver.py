@@ -81,6 +81,8 @@ _BLOCKS_PER_SM = 32
 class IslandContext:
   """Per-step island-ordered solver state (see the module docstring)."""
 
+  # the sizes and cone the arrays are allocated for
+  key: tuple
   # layout: tiles per side of the groups this solver solves (0 for dense and sleeping groups), and
   # the aligned DOF rows a world uses
   tilebase: wp.array2d[int]
@@ -1387,25 +1389,21 @@ def _dofs(
     efc_Ma_out[worldid, dofid] = qfrc_smooth_in[worldid, dofid]
 
 
-def _create_context(m: types.Model, d: types.Data) -> IslandContext:
-  """The solver's state, allocated once per Data (in a graph capture, allocations are nodes)."""
-  key = (d.nworld, m.nv, m.ntree, d.njmax, m.opt.cone)
-  ctx = d.__dict__.get("_island_context")
-  if ctx is not None and ctx[0] == key:
-    return ctx[1]
-  ntile_pool, nrow = _island_pool_size(m.nv, m.ntree, _TILE)
-  nworld, njmax, ntree = d.nworld, d.njmax, m.ntree
-  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> IslandContext:
+  """The solver's state for these sizes and cone."""
+  ntile_pool, nrow = _island_pool_size(nv, ntree, _TILE)
+  elliptic = cone == types.ConeType.ELLIPTIC
   pool = (nworld, ntile_pool * _TILE, _TILE)
-  ctx = IslandContext(
+  return IslandContext(
+    key=(nworld, nv, ntree, njmax, int(cone)),
     tilebase=wp.empty((nworld, ntree), dtype=int),
     ntile=wp.empty((nworld, ntree), dtype=int),
     nrow_used=wp.empty(nworld, dtype=int),
     vbase=wp.empty((nworld, ntree), dtype=int),
     row2dof=wp.empty((nworld, nrow), dtype=int),
-    dof2row=wp.empty((nworld, m.nv), dtype=int),
-    dof_poolrow=wp.empty((nworld, m.nv), dtype=int),
-    dof_local=wp.empty((nworld, m.nv), dtype=int),
+    dof2row=wp.empty((nworld, nv), dtype=int),
+    dof_poolrow=wp.empty((nworld, nv), dtype=int),
+    dof_local=wp.empty((nworld, nv), dtype=int),
     qacc=wp.empty((nworld, nrow), dtype=float),
     Ma=wp.empty((nworld, nrow), dtype=float),
     qfrc_smooth=wp.empty((nworld, nrow), dtype=float),
@@ -1424,7 +1422,7 @@ def _create_context(m: types.Model, d: types.Data) -> IslandContext:
     cone_base=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=int),
     H=wp.empty(pool, dtype=float),
     # only groups factored blocked have a factor apart from H
-    U=wp.empty(pool if m.nv > _ONE_TILE_NV else (0, 0, 0), dtype=float),
+    U=wp.empty(pool if nv > _ONE_TILE_NV else (0, 0, 0), dtype=float),
     scale=wp.empty((nworld, ntree), dtype=float),
     done=wp.empty((nworld, ntree), dtype=bool),
     niter=wp.empty((nworld, ntree), dtype=int),
@@ -1441,7 +1439,15 @@ def _create_context(m: types.Model, d: types.Data) -> IslandContext:
     group_list=wp.empty((4, nworld * ntree), dtype=int),
     nsolving=wp.empty(1, dtype=int),
   )
-  d.__dict__["_island_context"] = (key, ctx)
+
+
+def _create_context(m: types.Model, d: types.Data) -> IslandContext:
+  """D's solver state (allocated by make_data; again if the model's sizes or cone changed since)."""
+  key = (d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
+  ctx = d.island_context
+  if ctx is None or ctx.key != key:
+    ctx = create_context(*key)
+    d.island_context = ctx
   return ctx
 
 

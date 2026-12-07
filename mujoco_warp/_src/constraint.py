@@ -7730,7 +7730,7 @@ def make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool):
   )
 
   island_order = island_rows and island.island_rows(m)
-  d.__dict__["_island_rows"] = island_order
+  d.island_order = island_order
   if island_order:
     # islands from the active constraints' trees, then rows written in island order
     g = island.group_buffers(m, d)

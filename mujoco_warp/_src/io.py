@@ -2957,6 +2957,25 @@ _AWAKE_TREEPAIR_FIELDS: tuple[str, ...] = (
 )
 
 
+def _allocate_island_solver(mjm: mujoco.MjModel, d: types.Data):
+  """Allocate the island solver's buffers for models that can take island rows (island.island_rows).
+
+  Options that the Model can change later (the solver, cone, disable flags) are not tested here:
+  the island solver allocates again if the sizes or the cone differ when it runs.
+  """
+  # island_solver builds on solver, which imports late
+  from mujoco_warp._src import island
+  from mujoco_warp._src import island_solver
+
+  sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
+  if not is_sparse(mjm) or mjm.nflex > 0 or mjm.ntree == 0 or d.njmax == 0:
+    return
+  if not sleep_enabled and (mjm.nv <= island.MIN_NV or mjm.ntree <= 1):
+    return
+  d.island_groups = island.GroupBuffers(d.nworld, mjm.ntree, mjm.nv, d.njmax, _island_tree_nv(mjm.tree_dofnum))
+  d.island_context = island_solver.create_context(d.nworld, mjm.nv, mjm.ntree, d.njmax, int(mjm.opt.cone))
+
+
 def _allocate_awake_treepairs(mjm: mujoco.MjModel, d: types.Data, nworld: int):
   """Allocate the per-world awake NxN tree-pair prefix sums (bounded to <= 256 groups)."""
   max_tp = (mjm.ntree + 2) * (mjm.ntree + 3) // 2
@@ -3223,6 +3242,10 @@ def make_data(
     "efc_islandid": None,
     # allocated by _allocate_awake_treepairs
     **{name: None for name in _AWAKE_TREEPAIR_FIELDS},
+    # allocated by _allocate_island_solver
+    "island_order": False,
+    "island_groups": None,
+    "island_context": None,
     **_sleep_arrays(mjm, np.full(mjm.ntree, -(1 + types.MJ_MINAWAKE), dtype=np.int32), nworld),
   }
   for f in dataclasses.fields(types.Data):
@@ -3234,6 +3257,7 @@ def make_data(
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
   _allocate_awake_treepairs(mjm, d, nworld)
+  _allocate_island_solver(mjm, d)
 
   warp_util.mark_batched(d)
   return d
@@ -3500,6 +3524,10 @@ def put_data(
     "efc_islandid": None,
     # allocated by _allocate_awake_treepairs
     **{name: None for name in _AWAKE_TREEPAIR_FIELDS},
+    # allocated by _allocate_island_solver
+    "island_order": False,
+    "island_groups": None,
+    "island_context": None,
     **_sleep_arrays(mjm, tree_asleep_init, nworld),
     # plastic
     "plastic": (
@@ -3559,6 +3587,7 @@ def put_data(
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
   _allocate_awake_treepairs(mjm, d, nworld)
+  _allocate_island_solver(mjm, d)
   d.nacon = wp.array([mjd.ncon * nworld], dtype=int)
 
   warp_util.mark_batched(d)
@@ -3810,8 +3839,8 @@ def get_data_into(
         d.efc.J_colind.numpy()[world_id, 0],
       )
       # groups with dense rows (see island.dense_width) keep them only there, in group-local columns
-      groups = d.__dict__.get("_island_groups")
-      if groups is not None and d.__dict__.get("_island_rows"):
+      groups = d.island_groups
+      if groups is not None and d.island_order:
         _island_dense_rows(efc_J, d, groups, world_id)
     else:
       efc_J = d.efc.J.numpy()[world_id, :nefc_raw, : mjm.nv]

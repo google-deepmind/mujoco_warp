@@ -165,7 +165,7 @@ def _dense_J(d):
   out = np.zeros((nefc, nv))
   for r in range(nefc):
     out[r, colind[rowadr[r] : rowadr[r] + rownnz[r]]] = J[rowadr[r] : rowadr[r] + rownnz[r]]
-  slots = d.__dict__.get("_island_groups")
+  slots = d.island_groups
   if slots is not None:
     io._island_dense_rows(out, d, slots, 0)
   return out
@@ -1023,13 +1023,25 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertFalse(island.island_rows(m))
     mjw.step(m, d)
 
+  def test_buffers_allocated_with_data(self):
+    """make_data and put_data allocate the island solver's buffers; a step keeps them."""
+    mjm, mjd, m, d = _fixture()
+    for data in (d, mjw.make_data(mjm)):
+      groups, ctx = data.island_groups, data.island_context
+      self.assertIsNotNone(groups)
+      self.assertIsNotNone(ctx)
+      mjw.step(m, data)
+      self.assertTrue(data.island_order)
+      self.assertIs(data.island_groups, groups)
+      self.assertIs(data.island_context, ctx)
+
   def test_reused_context(self):
     """A solve reads nothing stale from the previous step's context (cached per Data)."""
     for cone in (ConeType.PYRAMIDAL, ConeType.ELLIPTIC):
       mjm, mjd, m, d = _fixture(cone=cone)
       island_solver.solve(m, d)
       qacc = d.qacc.numpy()[0].copy()
-      ctx = d.__dict__["_island_context"][1]
+      ctx = d.island_context
       for f in dataclasses.fields(ctx):
         arr = getattr(ctx, f.name)
         if isinstance(arr, wp.array) and arr.size and arr.dtype == wp.float32:
@@ -1056,7 +1068,7 @@ class IslandSolverTest(parameterized.TestCase):
         mjw.forward(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy()))
     # groups of one tile, of one tile of up to 48 DOFs, and blocked ones
-    group_count = d.__dict__["_island_context"][1].group_count.numpy()
+    group_count = d.island_context.group_count.numpy()
     self.assertTrue((group_count[1:4] > 0).all())
     self.assertGreater(d.solver_niter.numpy().max(), 2)
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
