@@ -2044,7 +2044,7 @@ class SolverTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(cone[0], cone[1]))
 
-    # J'DJ over quadratic rows, with one register block per lane and with several
+    # J'DJ over quadratic rows, with one 4x2 block per thread and with several
     d.efc.state.fill_(types.ConstraintState.SATISFIED.value)
     inertia = dense_hessian(False)
     d.efc.state.fill_(types.ConstraintState.QUADRATIC.value)
