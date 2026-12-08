@@ -83,6 +83,7 @@ class BlockDim:
     cholesky_solve: Cholesky solve block dimension (smooth)
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
+    kinematics_lanes: most kinematics lanes of a block that holds several groups (smooth)
     solve_LD_sparse_fused: solve LD sparse fused block dimension (smooth)
     spatial_geom_tendon: spatial tendon geom wrapping block dimension (smooth)
     spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
@@ -133,6 +134,7 @@ class BlockDim:
   cholesky_solve: int = 64
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
+  kinematics_lanes: int = 64
   solve_LD_sparse_fused: int = 128
   # smooth -- spatial tendons
   spatial_geom_tendon: int = 32
@@ -1214,6 +1216,50 @@ class Option:
 
 
 @dataclasses.dataclass
+class LaneSet:
+  """Lanes of one kinematics launch.
+
+  A lane is one thread. It computes one joint of a body, or a body without joints, and reads the
+  poses of its ancestors from the other lanes of its group.
+
+  Attributes:
+    lane: (body id, joint id or -1, 1 if the lane starts its body | 2 if it ends it | 4 if its
+      joint is free, id of a parent body whose pose an earlier launch stored or -1); body id -1
+      pads a group
+    ancestorid: lane of the ancestor 2**i lanes up within the group, -1 if none (nround, nlane)
+    group: number of lanes per group
+  """
+
+  lane: wp.array[wp.vec4i]
+  ancestorid: wp.array2d[int]
+  group: int
+
+  def __eq__(self, other) -> bool:
+    if self.__class__ is not other.__class__:
+      return NotImplemented
+    return (
+      self.group == other.group
+      and np.array_equal(np.asarray(self.lane.numpy()), np.asarray(other.lane.numpy()))
+      and np.array_equal(np.asarray(self.ancestorid.numpy()), np.asarray(other.ancestorid.numpy()))
+    )
+
+  def __hash__(self) -> int:
+    lane = np.asarray(self.lane.numpy())
+    ancestorid = np.asarray(self.ancestorid.numpy())
+    return hash(
+      (
+        self.group,
+        lane.dtype.str,
+        lane.shape,
+        lane.tobytes(),
+        ancestorid.dtype.str,
+        ancestorid.shape,
+        ancestorid.tobytes(),
+      )
+    )
+
+
+@dataclasses.dataclass
 class TileSet:
   """Tiling configuration for decomposable block diagonal matrix.
 
@@ -1753,6 +1799,7 @@ class Model:
     body_subtree_treeid: tree id for subtree sleep checks (-1 if mixed/static) (nbody,)
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
+    kinematics_lanes: lanes of each kinematics launch; empty selects the branch traversal
     mocap_bodyid: id of body for mocap                       (nmocap,)
     body_fluid_ellipsoid: does body use ellipsoid fluid      (nbody,)
     body_is_free: is body root of a free rigid subtree       (nbody,)
@@ -2386,6 +2433,7 @@ class Model:
   body_subtree_treeid: array("nbody", int)
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
+  kinematics_lanes: tuple[LaneSet, ...]
   mocap_bodyid: array("nmocap", int)
   body_fluid_ellipsoid: array("nbody", bool)
   body_is_free: array("nbody", bool)
