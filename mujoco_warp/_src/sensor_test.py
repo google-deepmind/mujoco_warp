@@ -22,6 +22,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp import BroadphaseType
 from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import sort
@@ -1273,6 +1274,44 @@ class SensorTest(parameterized.TestCase):
     mjw.sensor_pos(m, d)
 
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
+  @parameterized.product(flag=(DisableBit.CONTACT, DisableBit.CONSTRAINT), broadphase=list(BroadphaseType))
+  def test_sensor_collision_contacts_disabled(self, flag, broadphase):
+    """Collision sensors read the geom distance when contacts are disabled, as in MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="plane" type="plane" size="10 10 .01"/>
+          <body pos="0 0 .05">
+            <freejoint/>
+            <geom name="sphere" type="sphere" size=".1"/>
+          </body>
+          <body pos=".5 .2 .3" euler="10 20 30">
+            <freejoint/>
+            <geom name="box" type="box" size=".1 .2 .1"/>
+          </body>
+        </worldbody>
+        <contact>
+          <pair geom1="sphere" geom2="box"/>
+        </contact>
+        <sensor>
+          <distance geom1="sphere" geom2="box" cutoff="2"/>
+          <normal geom1="plane" geom2="box" cutoff="2"/>
+          <fromto geom1="sphere" geom2="plane" cutoff="2"/>
+        </sensor>
+      </mujoco>
+      """,
+      overrides={"opt.disableflags": flag, "opt.broadphase": broadphase},
+    )
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+    # the sphere penetrates the plane, but the sensor queries must not create contact rows
+    self.assertEqual(mjd.nefc, 0)
+    self.assertEqual(d.nefc.numpy()[0], 0)
 
   @parameterized.product(dist=(1e-6, -1e-6), nworld=(1, 2))
   def test_sensor_collision_shallow(self, dist, nworld):
