@@ -756,7 +756,7 @@ class BoxTriangleTest(parameterized.TestCase):
 
       dist, _, _ = self._run_box_triangle(tri, 0.001, 0.0, nbr_mask=0b100, nbrs=[[0.0] * 3, [0.0] * 3, [0.5, 0.0, 3.0]])
 
-      with self.subTest(delta=delta):
+      with self.subTest(delta=float(delta)):
         self.assertEqual(len(dist), 1)
         np.testing.assert_allclose(dist, [-0.001], atol=1e-5)
 

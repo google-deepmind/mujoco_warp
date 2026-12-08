@@ -2117,10 +2117,11 @@ def box_triangle_regime2(
     poly[1] = v1
     poly[2] = v2
     npoly = int(3)
-    npoly, poly = _box_box_clip(npoly, poly, ax0, 1.0, box_size[ax0])
-    npoly, poly = _box_box_clip(npoly, poly, ax0, -1.0, box_size[ax0])
-    npoly, poly = _box_box_clip(npoly, poly, ay0, 1.0, box_size[ay0])
-    npoly, poly = _box_box_clip(npoly, poly, ay0, -1.0, box_size[ay0])
+    clip_candidates = vec8i(0)
+    npoly, poly, _ = _box_box_clip(npoly, poly, clip_candidates, ax0, 1.0, box_size[ax0])
+    npoly, poly, _ = _box_box_clip(npoly, poly, clip_candidates, ax0, -1.0, box_size[ax0])
+    npoly, poly, _ = _box_box_clip(npoly, poly, clip_candidates, ay0, 1.0, box_size[ay0])
+    npoly, poly, _ = _box_box_clip(npoly, poly, clip_candidates, ay0, -1.0, box_size[ay0])
     if npoly > 0:
       si = int(0)
       while si < 2:

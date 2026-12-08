@@ -6570,10 +6570,10 @@ def _update_gradient_incremental(
 
 
 @cache_kernel
-def _solve_search_update_cg_tiled(warn_overflow: int, record_iter_overflow: bool = True, proximal: bool = False):
+def _solve_search_update_cg_tiled(warn_overflow: int, proximal: bool = False, record_iter_overflow: bool = True):
   WARN_OVERFLOW = warn_overflow
-  RECORD_ITER_OVERFLOW = record_iter_overflow
   PROXIMAL = proximal
+  RECORD_ITER_OVERFLOW = record_iter_overflow
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -6691,9 +6691,9 @@ def _solve_search_update_cg_tiled(warn_overflow: int, record_iter_overflow: bool
 
 
 @functools.lru_cache(maxsize=None)
-def _solve_done_func(warn_overflow: int, record_iter_overflow: bool = True, proximal: bool = False):
-  RECORD_ITER_OVERFLOW = record_iter_overflow
+def _solve_done_func(warn_overflow: int, proximal: bool = False, record_iter_overflow: bool = True):
   PROXIMAL = proximal
+  RECORD_ITER_OVERFLOW = record_iter_overflow
 
   @wp.func
   def solve_done_fn(
@@ -6763,8 +6763,8 @@ def _solve_done_func(warn_overflow: int, record_iter_overflow: bool = True, prox
 
 
 @cache_kernel
-def _solve_done(warn_overflow: int, record_iter_overflow: bool = True, proximal: bool = False):
-  solve_done_fn = _solve_done_func(warn_overflow, record_iter_overflow, proximal)
+def _solve_done(warn_overflow: int, proximal: bool = False, record_iter_overflow: bool = True):
+  solve_done_fn = _solve_done_func(warn_overflow, proximal, record_iter_overflow)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -7652,7 +7652,7 @@ def _solver_iteration(
   tol = m.opt.tolerance if tolerance is None else tolerance
   if m.opt.solver == types.SolverType.CG:
     wp.launch_tiled(
-      _solve_search_update_cg_tiled(int(m.opt.warn_overflow), record_iter_overflow, proximal),
+      _solve_search_update_cg_tiled(int(m.opt.warn_overflow), proximal, record_iter_overflow),
       dim=d.nworld,
       inputs=[
         m.nv,
@@ -7683,7 +7683,7 @@ def _solver_iteration(
 
   else:
     wp.launch(
-      _solve_done(int(m.opt.warn_overflow), record_iter_overflow, proximal),
+      _solve_done(int(m.opt.warn_overflow), proximal, record_iter_overflow),
       dim=d.nworld,
       inputs=[
         tol,

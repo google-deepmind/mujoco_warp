@@ -74,6 +74,10 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("flex_cellnum") + 1, "flex_celladr")
         mj_fields.insert(mj_fields.index("flex_vertcell") + 1, "flex_cellempty")
       # TODO(team): remove once mujoco >= 4.1.1 is required.
+      if "flexvert_weight0" not in mj_fields:
+        mj_fields.insert(mj_fields.index("flex_radius"), "flexvert_weight0")
+        mj_fields.insert(mj_fields.index("flex_radius"), "flexelem_weight0")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
       if "mesh_hullvertadr" not in mj_fields:
         mj_fields.insert(mj_fields.index("nmeshgraph") + 1, "nmeshhullvert")
         mj_fields.insert(mj_fields.index("nmeshhullvert") + 1, "nmeshhullblk")

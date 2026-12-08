@@ -1274,6 +1274,8 @@ class PassiveTest(parameterized.TestCase):
       self.assertFalse(np.allclose(plastic[0], plastic[1]))
       self.assertFalse(np.allclose(qpos[0], qpos[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   def test_spring_plastic_disable_flag(self):
     """Verify DisableBit.SPRING suppresses plastic flow while 1D rod twist still updates."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1839,6 +1841,8 @@ class PassiveTest(parameterized.TestCase):
     _assert_eq(p_tens, mjd.plastic, "tension_parity")
     self.assertTrue(np.all(p_tens > 0.05))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   def test_flex_2d_bend_edge_equality(self):
     """Verify paper-like edge-equality bending plasticity."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1874,6 +1878,8 @@ class PassiveTest(parameterized.TestCase):
     _assert_eq(d.qvel.numpy()[0], mjd.qvel, "edge_eq_bend_qvel")
     self.assertGreater(np.linalg.norm(plastic), 1e-3)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   def test_flex_2d_bend_scale_invariance(self):
     """Verify scale invariance of curved 2D shell bending plasticity."""
     # Folding a curved diamond by the same angle yields the same plastic state across length scales.
@@ -1911,6 +1917,8 @@ class PassiveTest(parameterized.TestCase):
     np.testing.assert_allclose(plastics[0], plastics[1], atol=1e-4 * p1_norm, rtol=1e-4)
     np.testing.assert_allclose(plastics[2], plastics[1], atol=1e-4 * p1_norm, rtol=1e-4)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   def test_flex_yield_absent_mode_no_state(self):
     """Verify positive yield on an absent elastic mode allocates no plastic state."""
     mjm, mjd, m, d = test_data.fixture(
@@ -2270,6 +2278,9 @@ class PassiveTest(parameterized.TestCase):
   )
   def test_flex_passive_pinned_carrier_jacobian(self, mode, nworld):
     """Verify passive flex contact on pinned, carrier, reordered-slide, and hinge vertices."""
+    # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+    if mode in ("pinned", "hinge_vert") and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     if mode == "pinned":
       mjm, _, m, d = test_data.fixture(
         xml="""
@@ -2581,6 +2592,9 @@ class PassiveTest(parameterized.TestCase):
   def test_flex_negative_damping(self, case_integrator, nworld):
     """Verify negative flex damping applies explicit forces and clamps the discrete metric."""
     case, integrator = case_integrator
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if case in ("2d_bend", "2d_both") and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     if case == "3d_default":
       mjm, mjd, m, d = test_data.fixture(
         xml=f"""

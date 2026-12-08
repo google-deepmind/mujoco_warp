@@ -971,7 +971,6 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int], sk
         dim=(d.nworld, m.nflex),
         inputs=[
           m.opt.enableflags,
-          m.body_weldid,
           m.body_treeid,
           m.jnt_bodyid,
           m.flex_interp,
