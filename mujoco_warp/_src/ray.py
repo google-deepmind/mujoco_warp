@@ -131,7 +131,7 @@ def _ray_quad(a: float, b: float, c: float) -> Tuple[float, wp.vec2]:
 
 
 @wp.func
-def _orthogonal_basis(vec: wp.vec3) -> Tuple[wp.vec3, wp.vec3]:
+def orthogonal_basis(vec: wp.vec3) -> Tuple[wp.vec3, wp.vec3]:
   """Computes two orthonormal basis vectors b0, b1 perpendicular to unit vector vec.
 
   Reference:
@@ -584,7 +584,7 @@ def ray_hfield(
   lpnt, lvec = _ray_map(pos, mat, pnt, vec)
 
   # construct basis vectors of normal plane
-  b0, b1 = _orthogonal_basis(wp.normalize(lvec))
+  b0, b1 = orthogonal_basis(wp.normalize(lvec))
 
   # find ray segment intersecting top box
   seg = wp.vec2(0.0, top_intersect)
@@ -713,7 +713,7 @@ def ray_mesh(
   pnt, vec = _ray_map(pos, mat, pnt, vec)
 
   # compute orthogonal basis vectors
-  b0, b1 = _orthogonal_basis(wp.normalize(vec))
+  b0, b1 = orthogonal_basis(wp.normalize(vec))
 
   x = float(-1.0)
   normal = wp.vec3()

@@ -143,6 +143,7 @@ Key capabilities:
 - Gaussian splat rendering
 - Heterogeneous multi-camera support (different resolutions/FOV/intrinsics for each camera)
 - Lighting and shadow support
+- Monte Carlo path tracing with a denoiser (`path_tracing=True`, `path_max_bounces`, `path_denoise=True`)
 
 The renderer can optionally use OptiX hardware ray tracing in place of Warp's BVH: install it with `pip install mujoco-warp[optix]` (Python 3.12) and pass `backend="optix"` to `create_render_context`. OptiX rendering cannot be recorded into CUDA graphs.
 
