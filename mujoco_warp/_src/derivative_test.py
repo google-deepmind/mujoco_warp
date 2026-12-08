@@ -16,6 +16,7 @@
 """Tests for derivative functions."""
 
 import copy
+import dataclasses
 
 import mujoco
 import numpy as np
@@ -6548,6 +6549,601 @@ class DerivativeTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.product(
+    nworld=[1, 2],
+    jacobian=[mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE],
+  )
+  def test_eff_prec_fold_tree_blk_exact_and_symmetric(self, nworld, jacobian):
+    """Uncovered tree blocks exactly invert M_t + S_t + J_t^T D J_t with sleep and fallback."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" timestep="0.005" density="1.2" viscosity="0.05">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="6"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" pos="-0.6 0 0.4"
+                    radius="0.005" dim="2" mass="0.09">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5000" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.01"/>
+          </flexcomp>
+          <body name="ball_contact" pos="0 0 0.045">
+            <freejoint/>
+            <geom size="0.05" mass="0.2" condim="6" friction="0.8 0.05 0.02" solref="0.004 1"/>
+          </body>
+          <body name="arm_root" pos="0.3 0 0.09">
+            <joint name="h0" axis="0 1 0" stiffness="15" damping="0.4"/>
+            <geom size="0.04" mass="0.15"/>
+            <body name="arm_tip" pos="0.1 0 -0.05">
+              <joint name="h1" axis="1 0 0" stiffness="12" damping="0.3"/>
+              <geom size="0.045" mass="0.12" condim="6" solref="0.005 1"/>
+            </body>
+          </body>
+          <body name="ball_air" pos="0 0.5 0.8">
+            <freejoint/>
+            <geom size="0.05" mass="0.2" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="arm_ten" stiffness="40" damping="1.5">
+            <joint joint="h0" coef="1.2"/>
+            <joint joint="h1" coef="-0.8"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position tendon="arm_ten" kp="30" kv="1.0"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian},
+      nworld=nworld,
+    )
+    self.assertGreater(m.nefmdof, 0)
+    self.assertEqual(m.nefm_tree_blk, 3)
+    self.assertGreater(m.nefm_tree_val, m.nefm_tree_blk)
+
+    bid_ball = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "ball_contact")
+    bid_arm = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "arm_root")
+    bid_air = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "ball_air")
+    t_ball = int(mjm.body_treeid[bid_ball])
+    t_arm = int(mjm.body_treeid[bid_arm])
+    t_air = int(mjm.body_treeid[bid_air])
+    g_ball, n_ball = int(mjm.tree_dofadr[t_ball]), int(mjm.tree_dofnum[t_ball])
+    g_arm, n_arm = int(mjm.tree_dofadr[t_arm]), int(mjm.tree_dofnum[t_arm])
+    g_air, n_air = int(mjm.tree_dofadr[t_air]), int(mjm.tree_dofnum[t_air])
+    self.assertGreater(g_ball, 0)
+    self.assertGreater(g_arm, g_ball)
+
+    k = np.arange(mjm.nv)
+    qpos_np = np.tile(mjm.qpos0.astype(np.float32), (nworld, 1))
+    qvel_np = np.stack([0.3 * np.sin(1.1 * k + 0.8 * w + 0.2) for w in range(nworld)]).astype(np.float32)
+    ctrl_np = np.array([[0.15], [-0.25]][:nworld], dtype=np.float32)
+    if nworld == 2:
+      qpos_np[1, int(mjm.jnt_qposadr[mjm.body_jntadr[bid_ball]]) + 2] -= 0.004
+      qpos_np[1, int(mjm.jnt_qposadr[mjm.body_jntadr[bid_arm]])] += 0.12
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    d.ctrl.assign(ctrl_np)
+    mjw.forward(m, d)
+
+    tw_diag = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    blk_val = wp.full((nworld, m.nefm_tree_val), wp.inf, dtype=float)
+    blk_act = wp.full((nworld, m.nefm_tree_blk), True, dtype=bool)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+
+    act_np = blk_act.numpy()
+    tree_ids_np = list(m.efm_tree_id.numpy())
+    bi_ball = tree_ids_np.index(t_ball)
+    bi_arm = tree_ids_np.index(t_arm)
+    bi_air = tree_ids_np.index(t_air)
+    for w in range(nworld):
+      self.assertTrue(act_np[w, bi_ball])
+      self.assertTrue(act_np[w, bi_arm])
+      self.assertFalse(act_np[w, bi_air])
+
+    # Build exact principal blocks via eff_mul_m and J^T D J for each touched tree.
+    nefc_np = d.nefc.numpy()
+    efc_d_np = d.efc.D.numpy()
+    if m.is_sparse:
+      j_nnz = d.efc.J_rownnz.numpy()
+      j_adr = d.efc.J_rowadr.numpy()
+      j_col = d.efc.J_colind.numpy()
+      j_val = d.efc.J.numpy()
+    else:
+      j_dense = d.efc.J.numpy()
+
+    def _apply_prec(rhs_np):
+      rhs_wp = wp.array(rhs_np.astype(np.float32), dtype=float)
+      out_wp = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+      derivative.eff_prec(m, d, out_wp, rhs_wp, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+      return out_wp.numpy()
+
+    for g0, bn in ((g_ball, n_ball), (g_arm, n_arm)):
+      h_blk = np.zeros((nworld, bn, bn), dtype=np.float64)
+      for c in range(bn):
+        e_np = np.zeros((nworld, mjm.nv), dtype=np.float32)
+        e_np[:, g0 + c] = 1.0
+        col_wp = wp.zeros((nworld, mjm.nv), dtype=float)
+        derivative.eff_mul_m(m, d, col_wp, wp.array(e_np, dtype=float))
+        h_blk[:, :, c] = col_wp.numpy()[:, g0 : g0 + bn]
+      for w in range(nworld):
+        nf = int(min(nefc_np[w], efc_d_np.shape[1]))
+        for r in range(nf):
+          dv = float(efc_d_np[w, r])
+          if dv <= 0.0:
+            continue
+          if m.is_sparse:
+            adr = int(j_adr[w, r])
+            nnz = int(j_nnz[w, r])
+            cols = j_col[w, 0, adr : adr + nnz]
+            vals = j_val[w, 0, adr : adr + nnz]
+            mask = (cols >= g0) & (cols < g0 + bn)
+            if np.any(mask):
+              jr = np.zeros(bn, dtype=np.float64)
+              jr[cols[mask] - g0] = vals[mask]
+              h_blk[w] += dv * np.outer(jr, jr)
+          else:
+            jr = j_dense[w, r, g0 : g0 + bn].astype(np.float64)
+            h_blk[w] += dv * np.outer(jr, jr)
+
+      rhs_np = np.zeros((nworld, mjm.nv), dtype=np.float32)
+      for w in range(nworld):
+        rhs_np[w, g0 : g0 + bn] = np.cos(0.9 * np.arange(bn) + 1.1 * w + 0.3)
+      sol_np = _apply_prec(rhs_np)
+      for w in range(nworld):
+        ref = np.linalg.solve(h_blk[w], rhs_np[w, g0 : g0 + bn].astype(np.float64))
+        scale = max(1.0, float(np.abs(ref).max()))
+        np.testing.assert_allclose(sol_np[w, g0 : g0 + bn], ref, rtol=2e-4, atol=2e-4 * scale)
+
+    # Untouched airborne body falls back to qHLD solve, and symmetry / in-place aliasing hold.
+    u_np = np.stack([np.sin(0.7 * k + 0.5 * w + 0.1) for w in range(nworld)]).astype(np.float32)
+    v_np = np.stack([np.cos(1.3 * k - 0.4 * w + 0.6) for w in range(nworld)]).astype(np.float32)
+    pu_np = _apply_prec(u_np)
+    pv_np = _apply_prec(v_np)
+
+    base_wp = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+    derivative.eff_prec(m, d, base_wp, wp.array(u_np, dtype=float), tw_diag=tw_diag)
+    base_np = base_wp.numpy()
+    np.testing.assert_allclose(pu_np[:, g_air : g_air + n_air], base_np[:, g_air : g_air + n_air], rtol=1e-5, atol=1e-5)
+
+    for w in range(nworld):
+      uv = float(np.dot(u_np[w], pv_np[w]))
+      vu = float(np.dot(v_np[w], pu_np[w]))
+      self.assertAlmostEqual(uv, vu, delta=1e-4 * max(1.0, abs(uv), abs(vu)))
+      self.assertGreater(float(np.dot(u_np[w], pu_np[w])), 0.0)
+
+    inplace_wp = wp.array(u_np.copy(), dtype=float)
+    derivative.eff_prec(m, d, inplace_wp, inplace_wp, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+    np.testing.assert_allclose(inplace_wp.numpy(), pu_np, rtol=1e-6, atol=1e-6)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(pu_np[0], pu_np[1]))
+
+    # Sleeping tree is marked inactive under EnableBit.SLEEP and zeroed in eff_prec
+    # (for nworld == 2, sleep t_ball only in world 1 to verify per-world divergence).
+    opt_sleep = dataclasses.replace(m.opt, enableflags=int(m.opt.enableflags) | int(types.EnableBit.SLEEP))
+    m_sleep = dataclasses.replace(m, opt=opt_sleep)
+    awake_np = np.ones((nworld, mjm.ntree), dtype=np.int32)
+    sleep_world = nworld - 1
+    awake_np[sleep_world, t_ball] = 0
+    d.tree_awake.assign(awake_np)
+    blk_act.fill_(True)
+    derivative.eff_prec_fold(m_sleep, d, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+    act_sleep = blk_act.numpy()
+    sleep_out = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+    derivative.eff_prec(
+      m_sleep, d, sleep_out, wp.array(u_np, dtype=float), tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act
+    )
+    sleep_np = sleep_out.numpy()
+    for w in range(nworld):
+      self.assertTrue(act_sleep[w, bi_arm])
+      if w == sleep_world:
+        self.assertFalse(act_sleep[w, bi_ball])
+        np.testing.assert_array_equal(sleep_np[w, g_ball : g_ball + n_ball], 0.0)
+      else:
+        self.assertTrue(act_sleep[w, bi_ball])
+        np.testing.assert_allclose(
+          sleep_np[w, g_ball : g_ball + n_ball], pu_np[w, g_ball : g_ball + n_ball], rtol=1e-6, atol=1e-6
+        )
+
+  @parameterized.parameters(1, 2)
+  def test_eff_prec_fold_tree_blk_bn1_only(self, nworld):
+    """1-DOF-only uncovered trees use the diagonal-only factor path cleanly."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" timestep="0.005">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" pos="-0.6 0 0.4"
+                    radius="0.005" dim="2" mass="0.09">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5000" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.01"/>
+          </flexcomp>
+          <body name="slider_hit" pos="0 0 0.04">
+            <joint name="s_hit" type="slide" damping="2.0" stiffness="10.0"/>
+            <geom size="0.05" mass="0.3" solref="0.005 1"/>
+          </body>
+          <body name="slider_air" pos="0.4 0 0.6">
+            <joint name="s_air" type="slide" damping="1.0"/>
+            <geom size="0.05" mass="0.3" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertEqual(m.nefm_tree_blk, 2)
+    self.assertEqual(m.nefm_tree_val, 2)
+
+    dof_hit = int(mjm.jnt_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "s_hit")])
+    dof_air = int(mjm.jnt_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "s_air")])
+    if nworld == 2:
+      qpos_np = d.qpos.numpy().copy()
+      qpos_np[1, int(mjm.jnt_qposadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "s_hit")])] -= 0.015
+      d.qpos.assign(qpos_np)
+    mjw.forward(m, d)
+
+    tw_diag = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    blk_val = wp.full((nworld, m.nefm_tree_val), wp.inf, dtype=float)
+    blk_act = wp.full((nworld, m.nefm_tree_blk), True, dtype=bool)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+
+    act_np = blk_act.numpy()
+    tw_np = tw_diag.numpy()
+    qH_np = d.qH.numpy()
+    m_diag_adr = int(mjm.M_rowadr[dof_hit] + mjm.M_rownnz[dof_hit] - 1)
+    rhs_np = np.ones((nworld, mjm.nv), dtype=np.float32)
+    if nworld == 2:
+      rhs_np[1, dof_hit] = 2.5
+    out_wp = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+    derivative.eff_prec(
+      m, d, out_wp, wp.array(rhs_np, dtype=float), tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act
+    )
+    out_np = out_wp.numpy()
+    for w in range(nworld):
+      self.assertTrue(act_np[w, 0])
+      self.assertFalse(act_np[w, 1])
+      expected = rhs_np[w, dof_hit] / (qH_np[w, m_diag_adr] + tw_np[w, dof_hit])
+      self.assertAlmostEqual(float(out_np[w, dof_hit]), float(expected), delta=1e-5 * max(1.0, abs(expected)))
+      air_adr = int(mjm.M_rowadr[dof_air] + mjm.M_rownnz[dof_air] - 1)
+      self.assertAlmostEqual(float(out_np[w, dof_air]), float(rhs_np[w, dof_air] / qH_np[w, air_adr]), delta=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(out_np[0, dof_hit], out_np[1, dof_hit]))
+
+  def test_eff_prec_fold_tree_blk_rod_twist_excluded(self):
+    """1-DOF DER rod twist chains stay excluded from uncovered tree blocks."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" timestep="0.005">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="6"/>
+          <flexcomp name="strip" type="grid" count="5 1 1" spacing="0.08 0.08 0.08" pos="0 0 0.012"
+                    radius="0.006" dim="1" mass="0.1">
+            <pin id="0 1"/>
+            <contact selfcollide="none"/>
+            <elasticity young="2e6" damping="0.02" section="box" sectionsize="0.02 0.006"/>
+          </flexcomp>
+          <body name="ball" pos="0.5 0 0.045">
+            <freejoint/>
+            <geom size="0.05" mass="0.2" condim="6" solref="0.004 1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    jnt_tw = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "strip_twist")
+    dof_tw = int(mjm.jnt_dofadr[jnt_tw])
+    bid_ball = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "ball")
+    t_ball = int(mjm.body_treeid[bid_ball])
+    dof2blk_np = m.efm_dof2blk.numpy()
+    self.assertEqual(dof2blk_np[dof_tw], -1)
+    self.assertEqual(list(m.efm_tree_id.numpy()), [t_ball])
+
+    qpos_np = d.qpos.numpy().copy()
+    qpos_np[0, int(mjm.jnt_qposadr[jnt_tw])] = 0.4
+    d.qpos.assign(qpos_np)
+    mjw.forward(m, d)
+
+    tw_diag = wp.full((1, mjm.nv), wp.inf, dtype=float)
+    blk_val = wp.full((1, m.nefm_tree_val), wp.inf, dtype=float)
+    blk_act = wp.full((1, m.nefm_tree_blk), False, dtype=bool)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+    self.assertTrue(bool(blk_act.numpy()[0, 0]))
+
+    rhs_np = np.sin(np.arange(mjm.nv, dtype=np.float32) + 0.5)[None, :]
+    rhs_wp = wp.array(rhs_np, dtype=float)
+    out_blk = wp.full((1, mjm.nv), wp.nan, dtype=float)
+    out_base = wp.full((1, mjm.nv), wp.nan, dtype=float)
+    derivative.eff_prec(m, d, out_blk, rhs_wp, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+    derivative.eff_prec(m, d, out_base, rhs_wp, tw_diag=tw_diag)
+    np.testing.assert_allclose(out_blk.numpy()[0, dof_tw], out_base.numpy()[0, dof_tw], rtol=1e-6, atol=1e-6)
+
+  @parameterized.parameters(1, 2)
+  def test_eff_prec_fold_tree_blk_passive_contact_parity(self, nworld):
+    """Aggregated B_pool and raw rank-1 passive flex contacts fold identical tree blocks."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1"/>
+          <body name="box" pos="0 0 0.048">
+            <freejoint/>
+            <geom type="box" size="0.15 0.15 0.05" mass="0.5"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="4 4 1" spacing="0.07 0.07 0.07" pos="0 0 0.101"
+                    radius="0.008" dim="2" mass="0.16">
+            <contact selfcollide="none" passive="true" solref="0.004 1"/>
+            <elasticity young="5000" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertGreater(m.nefm_tree_blk, 0)
+    self.assertGreater(m.nefm_tree_val, m.nefm_tree_blk)
+    if nworld == 2:
+      qpos_np = d.qpos.numpy().copy()
+      qpos_np[1, 2] += 0.002
+      d.qpos.assign(qpos_np)
+    mjw.forward(m, d)
+
+    efm_con_agg = passive.build_efm_con(m, d, aggregate=True)
+    efm_con_raw = passive.build_efm_con(m, d, aggregate=False)
+    tw_agg = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    tw_raw = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    bv_agg = wp.full((nworld, m.nefm_tree_val), wp.inf, dtype=float)
+    bv_raw = wp.full((nworld, m.nefm_tree_val), wp.inf, dtype=float)
+    ba_agg = wp.full((nworld, m.nefm_tree_blk), False, dtype=bool)
+    ba_raw = wp.full((nworld, m.nefm_tree_blk), False, dtype=bool)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_agg, efm_con=efm_con_agg, tree_blk_val=bv_agg, tree_blk_active=ba_agg)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_raw, efm_con=efm_con_raw, tree_blk_val=bv_raw, tree_blk_active=ba_raw)
+
+    self.assertTrue(np.all(ba_raw.numpy()))
+    np.testing.assert_array_equal(ba_agg.numpy(), ba_raw.numpy())
+    bv_raw_np = bv_raw.numpy()
+    scale = max(1.0, float(np.abs(bv_raw_np).max()))
+    np.testing.assert_allclose(bv_agg.numpy(), bv_raw_np, rtol=1e-4, atol=1e-5 * scale)
+
+    rhs_np = np.stack([np.sin(0.5 * np.arange(mjm.nv) + 0.7 * w + 0.2) for w in range(nworld)]).astype(np.float32)
+    rhs_wp = wp.array(rhs_np, dtype=float)
+    out_agg = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+    out_raw = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+    derivative.eff_prec(m, d, out_agg, rhs_wp, tw_diag=tw_agg, tree_blk_val=bv_agg, tree_blk_active=ba_agg)
+    derivative.eff_prec(m, d, out_raw, rhs_wp, tw_diag=tw_raw, tree_blk_val=bv_raw, tree_blk_active=ba_raw)
+    out_raw_np = out_raw.numpy()
+    out_scale = max(1.0, float(np.abs(out_raw_np).max()))
+    np.testing.assert_allclose(out_agg.numpy(), out_raw_np, rtol=1e-4, atol=1e-5 * out_scale)
+    if nworld == 2:
+      self.assertFalse(np.allclose(out_raw_np[0], out_raw_np[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_eff_prec_fold_tree_blk_cg_matches_cpu_and_cuts_iters(self, nworld):
+    """Discrete CG with uncovered tree blocks matches CPU and reduces solver iterations."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" tolerance="1e-6" iterations="200">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="6"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" pos="-0.6 0 0.5"
+                    radius="0.005" dim="2" mass="0.09">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5000" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.01"/>
+          </flexcomp>
+          <body name="s0" pos="0 0 0.046">
+            <freejoint/>
+            <geom size="0.05" mass="0.15" condim="6" friction="1.0 0.05 0.02" solref="0.002 1"/>
+          </body>
+          <body name="s1" pos="0.25 0 0.046">
+            <freejoint/>
+            <geom size="0.05" mass="0.15" condim="6" friction="1.0 0.05 0.02" solref="0.002 1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+      nworld=nworld,
+    )
+    qpos_np = d.qpos.numpy().copy()
+    qvel_np = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    bid_s0 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "s0")
+    d0 = int(mjm.body_dofadr[bid_s0])
+    qvel_np[:, d0 : d0 + 6] = np.array([0.4, -0.3, -0.5, 2.0, -1.5, 1.0], dtype=np.float32)
+    if nworld == 2:
+      qvel_np[1, d0 : d0 + 6] = np.array([-0.5, 0.4, -0.3, -1.8, 2.2, -1.2], dtype=np.float32)
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+
+    d.qacc.fill_(wp.inf)
+    d.solver_niter.fill_(-1)
+    mjw.forward(m, d)
+    qacc_blk = d.qacc.numpy().copy()
+    niter_blk = d.solver_niter.numpy().copy()
+
+    m_noblk = dataclasses.replace(m, nefm_tree_blk=0, nefm_tree_val=0)
+    d.qacc.fill_(wp.inf)
+    d.solver_niter.fill_(-1)
+    mjw.forward(m_noblk, d)
+    niter_noblk = d.solver_niter.numpy().copy()
+
+    mjm_nw = copy.copy(mjm)
+    mjm_nw.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
+    mjm_nw.opt.tolerance = 1e-10
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm_nw)
+      mjd_w.qpos[:] = qpos_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm_nw, mjd_w)
+      scale = max(1.0, float(np.abs(mjd_w.qacc).max()))
+      np.testing.assert_allclose(qacc_blk[w], mjd_w.qacc, rtol=1e-3, atol=1e-3 * scale)
+      self.assertLess(int(niter_blk[w]), int(niter_noblk[w]))
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc_blk[0], qacc_blk[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_eff_prec_tree_blk_fallback_and_boundaries(self, nworld):
+    """Tests Cholesky-failure fallback to qHLD and EFM_TREE_BLK_MAX/CAP/mixed eligibility."""
+    # 1. Cholesky-failure fallback: make s0's diagonal indefinite in world 0 while s1 stays SPD.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" timestep="0.005"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="6"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" pos="-0.6 0 0.5"
+                    radius="0.005" dim="2" mass="0.09">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5000" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.01"/>
+          </flexcomp>
+          <body name="s0" pos="0 0 0.045">
+            <freejoint/>
+            <geom size="0.05" mass="0.3" condim="6"/>
+          </body>
+          <body name="s1" pos="0.3 0 0.045">
+            <freejoint/>
+            <geom size="0.05" mass="0.3" condim="6"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+      nworld=nworld,
+    )
+    mjw.forward(m, d)
+    dof2blk = m.efm_dof2blk.numpy()
+    t_s0 = int(mjm.body_treeid[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "s0")])
+    t_s1 = int(mjm.body_treeid[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "s1")])
+    g_s0, g_s1 = int(mjm.tree_dofadr[t_s0]), int(mjm.tree_dofadr[t_s1])
+    bi_s0, bi_s1 = int(dof2blk[g_s0]), int(dof2blk[g_s1])
+    self.assertGreaterEqual(bi_s0, 0)
+    self.assertGreaterEqual(bi_s1, 0)
+
+    tw_diag = wp.zeros((nworld, mjm.nv), dtype=float)
+    blk_val = wp.zeros((nworld, m.nefm_tree_val), dtype=float)
+    blk_act = wp.zeros((nworld, m.nefm_tree_blk), dtype=bool)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+    rhs = wp.array(
+      np.stack([np.sin(0.7 * np.arange(mjm.nv) + 0.4 * w + 0.1) for w in range(nworld)]).astype(np.float32),
+      dtype=float,
+    )
+    out_ok = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+    derivative.eff_prec(m, d, out_ok, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+    out_noblk = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+    derivative.eff_prec(
+      m, d, out_noblk, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=wp.zeros_like(blk_act)
+    )
+
+    # Corrupt s0's diagonal in d.qH (without touching d.qHLD/qHDiagInv) so _eff_tree_blk_factor
+    # fails Cholesky on s0 and sets tree_blk_active[w, bi_s0] = False while s1 stays active.
+    diag_s0 = int(mjm.M_rowadr[g_s0] + mjm.M_rownnz[g_s0] - 1)
+    qH_np = d.qH.numpy().copy()
+    qH_np[0, diag_s0] = -1e9
+    d.qH.assign(qH_np)
+    derivative.eff_prec_fold(m, d, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+    act_fail = blk_act.numpy()
+    self.assertFalse(act_fail[0, bi_s0])
+    self.assertTrue(act_fail[0, bi_s1])
+    if nworld == 2:
+      self.assertTrue(act_fail[1, bi_s0])
+      self.assertTrue(act_fail[1, bi_s1])
+
+    out_fail = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
+    derivative.eff_prec(m, d, out_fail, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
+    fail_np, ok_np, noblk_np = out_fail.numpy(), out_ok.numpy(), out_noblk.numpy()
+    np.testing.assert_allclose(fail_np[0, g_s0 : g_s0 + 6], noblk_np[0, g_s0 : g_s0 + 6], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(fail_np[0, g_s1 : g_s1 + 6], ok_np[0, g_s1 : g_s1 + 6], rtol=1e-6, atol=1e-6)
+    if nworld == 2:
+      np.testing.assert_allclose(fail_np[1, g_s0 : g_s0 + 6], ok_np[1, g_s0 : g_s0 + 6], rtol=1e-6, atol=1e-6)
+
+    if nworld == 2:
+      return
+
+    # 2. Eligibility boundaries: >EFM_TREE_BLK_MAX (37-DOF chain) excluded, mixed covered+uncovered
+    # tree excluded, EFM_TREE_BLK_CAP `continue` packs a smaller subsequent tree, and per-row
+    # ATOMICS bound efm_tree_row_off stays tighter than whole-model off_cap.
+    def _chain(prefix: str, ndof: int, x: float) -> str:
+      s = f'<body name="{prefix}_0" pos="{x} 0 0.5"><inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>'
+      s += '<joint type="hinge" axis="0 1 0"/>'
+      for k in range(1, ndof):
+        s += (
+          f'<body name="{prefix}_{k}" pos="0 0 0.02">'
+          '<inertial pos="0 0 0" mass="0.01" diaginertia="1e-4 1e-4 1e-4"/>'
+          '<joint type="hinge" axis="0 1 0"/>'
+        )
+      return s + "</body>" * ndof
+
+    # 24 chains of 36 DOFs use 24 * 666 = 15984 <= 16384; chain #25 (666) exceeds remaining 400
+    # and is skipped via `continue`, while the trailing 1-DOF slider (ntri = 1) still fits.
+    chains = "".join(_chain(f"c{i}", types.EFM_TREE_BLK_MAX, 0.2 * i) for i in range(25))
+    big = _chain("big", types.EFM_TREE_BLK_MAX + 1, -2.0)
+    xml_b = f"""
+    <mujoco>
+      <option integrator="discrete" solver="CG" timestep="0.005"/>
+      <worldbody>
+        <body name="v0" pos="0 0 0.3">
+          <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+          <joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide" axis="0 0 1"/>
+          <body name="v0_child" pos="0 0 0.05">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+            <joint type="hinge" axis="0 1 0"/>
+          </body>
+        </body>
+        <body name="v1" pos="0.1 0 0.3">
+          <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+          <joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide" axis="0 0 1"/>
+        </body>
+        <body name="v2" pos="0 0.1 0.3">
+          <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+          <joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide" axis="0 0 1"/>
+        </body>
+        {big}
+        {chains}
+        <body name="small_tail" pos="6.0 0 0.5">
+          <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+          <joint name="j_tail" type="slide" axis="0 0 1"/>
+        </body>
+      </worldbody>
+      <deformable>
+        <flex name="tri" dim="2" body="v0 v1 v2" vertex="0 0 0  0 0 0  0 0 0" element="0 1 2">
+          <contact selfcollide="none" contype="0" conaffinity="0"/>
+          <elasticity young="5000" poisson="0.3" thickness="0.005" elastic2d="stretch" damping="0.01"/>
+        </flex>
+      </deformable>
+    </mujoco>
+    """
+    mjm_b = mujoco.MjModel.from_xml_string(xml_b)
+    m_b = mjw.put_model(mjm_b)
+    d2b = m_b.efm_dof2blk.numpy()
+    t_mix = int(mjm_b.body_treeid[mujoco.mj_name2id(mjm_b, mujoco.mjtObj.mjOBJ_BODY, "v0")])
+    t_big = int(mjm_b.body_treeid[mujoco.mj_name2id(mjm_b, mujoco.mjtObj.mjOBJ_BODY, "big_0")])
+    t_c24 = int(mjm_b.body_treeid[mujoco.mj_name2id(mjm_b, mujoco.mjtObj.mjOBJ_BODY, "c24_0")])
+    t_tail = int(mjm_b.body_treeid[mujoco.mj_name2id(mjm_b, mujoco.mjtObj.mjOBJ_BODY, "small_tail")])
+    self.assertEqual(int(d2b[mjm_b.tree_dofadr[t_mix]]), -1)
+    self.assertEqual(int(d2b[mjm_b.tree_dofadr[t_big]]), -1)
+    self.assertEqual(int(d2b[mjm_b.tree_dofadr[t_c24]]), -1)
+    self.assertGreaterEqual(int(d2b[mjm_b.tree_dofadr[t_tail]]), 0)
+    self.assertEqual(m_b.nefm_tree_blk, 25)  # 24 chains + small_tail
+    self.assertEqual(m_b.nefm_tree_val, 24 * 666 + 1)
+    self.assertEqual(m_b.efm_tree_row_off, 8 * (36 * 35 // 2))
+    self.assertLess(m_b.efm_tree_row_off, m_b.nefm_tree_val - m_b.nefm_tree_blk)
 
 
 if __name__ == "__main__":
