@@ -27,6 +27,9 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import set_const as set_const_module
+from mujoco_warp._src import smooth
+from mujoco_warp._src import types
 from mujoco_warp._src.set_const import set_length_range
 
 
@@ -913,6 +916,46 @@ class SetConstTest(parameterized.TestCase):
     for f in sorted(outputs):
       _assert_eq(getattr(m, f).numpy(), expected[f], f)
 
+  def test_set_const_deterministic_sparse_graph_capture(self):
+    """Captured sparse refresh uses current inertial inputs, not capture-time values."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture requires a CUDA device")
+    chain = (
+      "".join(
+        f'<body pos="0 0 .05"><joint axis="{("1 0 0", "0 1 0", "0 0 1")[i % 3]}"/>'
+        '<geom type="capsule" size=".02 .025" mass=".1"/>'
+        for i in range(7)
+      )
+      + "</body>" * 7
+    )
+    with mock.patch.multiple("mujoco_warp._src.types", M_BLOCK_DENSE_MAX=6):
+      _, _, m, d = test_data.fixture(xml=f"<mujoco><worldbody>{chain}</worldbody></mujoco>")
+    self.assertGreater(d.qLD.shape[1], m.qLD_block_total)
+    m.opt.deterministic |= types.DeterminismType.ATOMICS
+    groups = mjwarp.SetConstGroup.INERT0
+    with mock.patch.object(set_const_module, "_inv_m_const0", smooth.inv_m):
+      mjwarp.set_const(m, d, groups=groups)
+    before = m.dof_invweight0.numpy().copy()
+    with mock.patch.object(set_const_module, "_inv_m_const0", smooth.inv_m):
+      with wp.ScopedCapture() as stock_capture:
+        mjwarp.set_const(m, d, groups=groups)
+    with wp.ScopedCapture() as capture:
+      mjwarp.set_const(m, d, groups=groups)
+
+    m.body_mass.assign(m.body_mass.numpy() * 1.4)
+    m.body_inertia.assign(m.body_inertia.numpy() * 1.4)
+    with mock.patch.object(set_const_module, "_inv_m_const0", smooth.inv_m):
+      mjwarp.set_const(m, d, groups=groups)
+    fields = ("dof_invweight0", "body_invweight0")
+    expected = {name: getattr(m, name).numpy().copy() for name in fields}
+    self.assertFalse(np.allclose(before, expected["dof_invweight0"]))
+    for graph in (stock_capture.graph, capture.graph):
+      for name in fields:
+        getattr(m, name).fill_(wp.inf)
+      wp.capture_launch(graph)
+      for name in fields:
+        _assert_eq(getattr(m, name).numpy(), expected[name], name)
+
   def test_set_const_actuator_acc0_per_world(self):
     """Test actuator_acc0 has 2D shape [nworld, nu] and values match MuJoCo."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1518,6 +1561,115 @@ class SetConstTest(parameterized.TestCase):
     with self.assertWarns(DeprecationWarning):
       mjwarp.set_const_0(m, d)
     _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
+
+  @parameterized.parameters(False, True)
+  def test_set_const_sparse_columns_mixed_trees(self, deterministic):
+    """A sparse refresh preserves inverse weights across worlds and mixed tree sizes."""
+
+    def tree(prefix, count, pos):
+      def body(i):
+        if i >= count:
+          return ""
+        axis = ("1 0 0", "0 1 0", "0 0 1")[i % 3]
+        return (
+          f'<body pos=".04 .02 .03"><joint name="{prefix}{i}" axis="{axis}"/>'
+          '<geom type="capsule" size=".015 .03" pos=".02 0 .02" mass=".1"/>'
+          f"{body(2 * i + 1)}{body(2 * i + 2)}</body>"
+        )
+
+      return f'<body pos="{pos}">{body(0)}</body>'
+
+    xml = (
+      '<mujoco><option jacobian="sparse"><flag contact="disable"/></option><worldbody>'
+      + tree("a", 67, "0 0 0")
+      + tree("b", 73, "1 0 0")
+      + tree("s", 7, "2 0 0")
+      + tree("c", 1, "3 0 0")
+      + '</worldbody><tendon><fixed name="cross">'
+      '<joint joint="a66" coef="1.2"/><joint joint="b72" coef="-.7"/>'
+      '<joint joint="s6" coef=".3"/></fixed></tendon>'
+      '<actuator><motor tendon="cross"/><motor joint="a30"/></actuator></mujoco>'
+    )
+    mjm, _, m, d = test_data.fixture(
+      xml=xml,
+      nworld=2,
+      batch_sizes={
+        "body_mass": 2,
+        "body_inertia": 2,
+        "dof_armature": 2,
+        "qpos0": 2,
+        "dof_invweight0": 2,
+        "body_invweight0": 2,
+        "tendon_invweight0": 2,
+        "actuator_acc0": 2,
+      },
+    )
+    if deterministic:
+      m.opt.deterministic |= types.DeterminismType.ATOMICS
+    self.assertGreater(d.qLD.shape[1], m.qLD_block_total)
+    self.assertTrue(m.M_tiles)
+    for name in ("body_mass", "body_inertia"):
+      value = getattr(m, name).numpy()
+      value[1] *= 1.3
+      getattr(m, name).assign(value)
+    armature = m.dof_armature.numpy()
+    armature[1] += 0.01
+    m.dof_armature.assign(armature)
+    qpos0 = m.qpos0.numpy()
+    qpos0[1] = np.linspace(-0.2, 0.3, mjm.nq, dtype=np.float32)
+    m.qpos0.assign(qpos0)
+    qpos = d.qpos.numpy()
+    qpos[0] = np.linspace(0.1, -0.1, mjm.nq, dtype=np.float32)
+    qpos[1] = np.linspace(-0.3, 0.2, mjm.nq, dtype=np.float32)
+    d.qpos.assign(qpos)
+
+    fields = ("dof_invweight0", "body_invweight0", "tendon_invweight0", "actuator_acc0")
+    with mock.patch.object(set_const_module, "_inv_m_const0", smooth.inv_m):
+      mjwarp.set_const(m, d)
+    expected = {name: getattr(m, name).numpy().copy() for name in fields}
+    expected_inverse = wp.empty((d.nworld, m.Minv_block_total), dtype=float)
+    smooth.inv_m(m, d, expected_inverse)
+    if deterministic:
+      # Compare the packed inverse with the same frozen factor on both paths.
+      # This isolates solve ordering from a second factor_m invocation.
+      frozen_inverse = wp.empty_like(expected_inverse)
+      set_const_module._inv_m_const0(m, d, frozen_inverse)
+      np.testing.assert_array_equal(frozen_inverse.numpy(), expected_inverse.numpy())
+      # Exercise both multiple small batches and the stock path when even one
+      # RHS exceeds the available record budget, without changing the factor.
+      for budget in (1024, 1):
+        with mock.patch.object(set_const_module, "_CONST0_SCATTER_RECORD_LIMIT", budget):
+          limited_inverse = wp.empty_like(expected_inverse)
+          set_const_module._inv_m_const0(m, d, limited_inverse)
+        np.testing.assert_array_equal(limited_inverse.numpy(), expected_inverse.numpy())
+    mjwarp.set_const(m, d)
+    actual_inverse = wp.empty_like(expected_inverse)
+    set_const_module._inv_m_const0(m, d, actual_inverse)
+
+    pairs = [(expected[name], getattr(m, name).numpy()) for name in fields]
+    pairs.append((expected_inverse.numpy(), actual_inverse.numpy()))
+    for expected_value, actual_value in pairs:
+      if d.qpos.device.is_cpu:
+        np.testing.assert_array_equal(actual_value, expected_value)
+      else:
+        np.testing.assert_allclose(actual_value, expected_value, rtol=2e-5, atol=2e-6)
+    np.testing.assert_array_equal(d.qpos.numpy(), qpos)
+
+  def test_set_const_deterministic_sparse_diagonal(self):
+    """A sparse factor without off-diagonal levels still refreshes inverse weights."""
+    with mock.patch.multiple("mujoco_warp._src.types", M_BLOCK_SCALAR_MAX=0, M_BLOCK_DENSE_MAX=0):
+      _, _, m, d = test_data.fixture(
+        xml='<mujoco><worldbody><body><joint/><geom pos=".2 0 0" size=".1" mass="1"/></body></worldbody></mujoco>'
+      )
+    self.assertGreater(d.qLD.shape[1], m.qLD_block_total)
+    self.assertFalse(m.qLD_updates)
+    m.opt.deterministic |= types.DeterminismType.ATOMICS
+    with mock.patch.object(set_const_module, "_inv_m_const0", smooth.inv_m):
+      mjwarp.set_const(m, d)
+    expected = (m.dof_invweight0.numpy().copy(), m.body_invweight0.numpy().copy())
+    mjwarp.set_const(m, d)
+    np.testing.assert_array_equal(m.dof_invweight0.numpy(), expected[0])
+    np.testing.assert_array_equal(m.body_invweight0.numpy(), expected[1])
 
   @parameterized.parameters(1, 2)
   def test_set_const_sparse(self, nworld):

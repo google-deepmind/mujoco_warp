@@ -25,6 +25,7 @@ from mujoco_warp._src import smooth
 from mujoco_warp._src import types
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
+from mujoco_warp._src.warp_util import cache_kernel
 
 wp.set_module_options({"default_grid_stride": False})
 
@@ -639,6 +640,215 @@ def _set_kinematics0(m: types.Model, d: types.Data):
   )
 
 
+# Caps both the explicit gather and Warp's per-launch deterministic scatter
+# record count; models that cannot fit one RHS retain the stock solve.
+_CONST0_SCATTER_RECORD_LIMIT = 32768
+
+
+@wp.kernel
+def _initialize_sparse_inv_m(
+  dof_treeid: wp.array[int],
+  tree_dofadr: wp.array[int],
+  tree_dofnum: wp.array[int],
+  qLD_block_adr: wp.array[int],
+  Minv_block_adr: wp.array[int],
+  col_offset: int,
+  Minv: wp.array2d[float],
+):
+  worldid, dofid, colid = wp.tid()
+  colid += col_offset
+  if qLD_block_adr[dofid] == types.Q_LD_BLOCK_SPARSE:
+    treeid = dof_treeid[dofid]
+    size = tree_dofnum[treeid]
+    if colid < size:
+      row = dofid - tree_dofadr[treeid]
+      Minv[worldid, Minv_block_adr[dofid] + row * size + colid] = wp.where(row == colid, 1.0, 0.0)
+
+
+@cache_kernel
+def _gather_sparse_inv_m_level(up: bool):
+  """Snapshot only the source entries used by one sparse level."""
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    dof_treeid: wp.array[int],
+    tree_dofadr: wp.array[int],
+    tree_dofnum: wp.array[int],
+    Minv_block_adr: wp.array[int],
+    updates: wp.array[wp.vec3i],
+    col_offset: int,
+    Minv: wp.array2d[float],
+    source: wp.array3d[float],
+  ):
+    worldid, col_slot, updateid = wp.tid()
+    colid = col_slot + col_offset
+    update = updates[updateid]
+    i, k = update[0], update[1]
+    treeid = dof_treeid[i]
+    size = tree_dofnum[treeid]
+    if colid < size:
+      start = tree_dofadr[treeid]
+      src = i
+      if wp.static(up):
+        src = k
+      adr = Minv_block_adr[i] + (src - start) * size + colid
+      source[worldid, col_slot, updateid] = Minv[worldid, adr]
+
+  return kernel
+
+
+@cache_kernel
+def _ordered_sparse_inv_m_level(up: bool):
+  """Apply one deterministic sparse level to a batch of inverse columns."""
+
+  @wp.kernel(
+    module="unique",
+    module_options={"enable_backward": False, "deterministic": wp.DeterministicMode.RUN_TO_RUN, "deterministic_max_records": 1},
+  )
+  def kernel(
+    dof_treeid: wp.array[int],
+    tree_dofadr: wp.array[int],
+    tree_dofnum: wp.array[int],
+    Minv_block_adr: wp.array[int],
+    L: wp.array2d[float],
+    updates: wp.array[wp.vec3i],
+    col_offset: int,
+    source: wp.array3d[float],
+    Minv_out: wp.array2d[float],
+  ):
+    worldid, col_slot, updateid = wp.tid()
+    colid = col_slot + col_offset
+    update = updates[updateid]
+    i, k, madr = update[0], update[1], update[2]
+    treeid = dof_treeid[i]
+    size = tree_dofnum[treeid]
+    if colid < size:
+      start = tree_dofadr[treeid]
+      dst = k
+      if wp.static(up):
+        dst = i
+      adr = Minv_block_adr[i] + (dst - start) * size + colid
+      wp.atomic_sub(Minv_out[worldid], adr, L[worldid, madr] * source[worldid, col_slot, updateid])
+
+  return kernel
+
+
+@wp.kernel
+def _scale_sparse_inv_m(
+  dof_treeid: wp.array[int],
+  tree_dofadr: wp.array[int],
+  tree_dofnum: wp.array[int],
+  qLD_block_adr: wp.array[int],
+  Minv_block_adr: wp.array[int],
+  D: wp.array2d[float],
+  col_offset: int,
+  Minv: wp.array2d[float],
+):
+  worldid, dofid, colid = wp.tid()
+  colid += col_offset
+  if qLD_block_adr[dofid] == types.Q_LD_BLOCK_SPARSE:
+    treeid = dof_treeid[dofid]
+    size = tree_dofnum[treeid]
+    if colid < size:
+      row = dofid - tree_dofadr[treeid]
+      adr = Minv_block_adr[dofid] + row * size + colid
+      Minv[worldid, adr] = Minv[worldid, adr] * D[worldid, dofid]
+
+
+@wp.kernel
+def _store_dense_inv_m_column(
+  dof_treeid: wp.array[int],
+  tree_dofadr: wp.array[int],
+  tree_dofnum: wp.array[int],
+  qLD_block_adr: wp.array[int],
+  Minv_block_adr: wp.array[int],
+  colid: int,
+  col: wp.array2d[float],
+  Minv: wp.array2d[float],
+  unit: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  if qLD_block_adr[dofid] != types.Q_LD_BLOCK_SPARSE:
+    treeid = dof_treeid[dofid]
+    start = tree_dofadr[treeid]
+    size = tree_dofnum[treeid]
+    if colid >= 0 and colid < size:
+      Minv[worldid, Minv_block_adr[dofid] + (dofid - start) * size + colid] = col[worldid, dofid]
+    unit[worldid, dofid] = wp.where(dofid - start == colid + 1, 1.0, 0.0)
+
+
+def _inv_m_const0(m: types.Model, d: types.Data, Minv: wp.array2d[float]):
+  # Preserve the normal solve and captured-graph workspace behavior.  Warp
+  # retains each deterministic scatter workspace for the life of a graph.
+  if (
+    d.qLD.shape[1] <= m.qLD_block_total
+    or not (m.opt.deterministic & types.DeterminismType.ATOMICS)
+    or d.qpos.device.is_capturing
+  ):
+    smooth.inv_m(m, d, Minv)
+    return
+
+  max_level = max((updates.size for updates in m.qLD_updates), default=0)
+  max_grid_columns = ((1 << 31) - 1) // (d.nworld * max(m.nv, 1))
+  batch_size = min(m.Minv_block_dofmax, max_grid_columns)
+  if max_level:
+    # At most one scatter record per launched thread.  Also keep the explicit
+    # gather below a quarter of the packed inverse, even for mixed tree sizes.
+    batch_size = min(
+      batch_size,
+      _CONST0_SCATTER_RECORD_LIMIT // (d.nworld * max_level),
+      m.Minv_block_total // (4 * max_level),
+    )
+  if batch_size < 1:
+    smooth.inv_m(m, d, Minv)
+    return
+
+  # Small dense or compact trees still use their existing solvers.  Iterate
+  # only up to their largest block, not the largest sparse tree.
+  if m.M_tiles:
+    unit = wp.empty((d.nworld, m.nv), dtype=float)
+    col = wp.empty_like(unit)
+    for colid in range(-1, max(tile.size for tile in m.M_tiles)):
+      if colid >= 0:
+        smooth._solve_blocks(m, d, d.qLD, d.qLDiagInv, col, unit)
+      wp.launch(
+        _store_dense_inv_m_column,
+        dim=(d.nworld, m.nv),
+        inputs=[m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.qLD_block_adr, m.Minv_block_adr, colid, col],
+        outputs=[Minv, unit],
+      )
+
+  indices = [m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.qLD_block_adr, m.Minv_block_adr]
+  L = d.qLD[:, m.qLD_block_total :]
+
+  source = wp.empty((d.nworld, batch_size, max_level), dtype=float) if max_level else None
+
+  for col_offset in range(0, m.Minv_block_dofmax, batch_size):
+    ncol = min(batch_size, m.Minv_block_dofmax - col_offset)
+    dim = (d.nworld, m.nv, ncol)
+    wp.launch(_initialize_sparse_inv_m, dim=dim, inputs=[*indices, col_offset], outputs=[Minv])
+
+    # Every level reads a separate snapshot so Warp's deterministic scatter
+    # cannot overlap its target.  The snapshot is reused for each level.
+    for up, levels in ((True, reversed(m.qLD_updates)), (False, m.qLD_updates)):
+      if not up:
+        wp.launch(_scale_sparse_inv_m, dim=dim, inputs=[*indices, d.qLDiagInv, col_offset], outputs=[Minv])
+      for updates in levels:
+        level_dim = (d.nworld, ncol, updates.size)
+        wp.launch(
+          _gather_sparse_inv_m_level(up),
+          dim=level_dim,
+          inputs=[m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.Minv_block_adr, updates, col_offset, Minv],
+          outputs=[source],
+        )
+        wp.launch(
+          _ordered_sparse_inv_m_level(up),
+          dim=level_dim,
+          inputs=[m.dof_treeid, m.tree_dofadr, m.tree_dofnum, m.Minv_block_adr, L, updates, col_offset, source],
+          outputs=[Minv],
+        )
+
+
 def _set_inertia0(m: types.Model, d: types.Data):
   """Compute inertial quantities in qpos0 (requires _kinematics0)."""
   smooth.crb(m, d)
@@ -647,7 +857,7 @@ def _set_inertia0(m: types.Model, d: types.Data):
   smooth.transmission(m, d)
 
   Minv = wp.empty((d.nworld, m.Minv_block_total), dtype=float)
-  smooth.inv_m(m, d, Minv)
+  _inv_m_const0(m, d, Minv)
 
   # dof_invweight0: computed per joint with averaging for multi-DOF joints
   # FREE: 6 DOFs, trans gets mean(A[0:3]), rot gets mean(A[3:6])
