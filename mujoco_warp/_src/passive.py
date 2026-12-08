@@ -28,6 +28,7 @@ from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
@@ -3728,7 +3729,7 @@ def _flex_elasticity(deterministic: bool = False):
       tension_spring = _snh_cubic(tension_spring, elongation_spring, flex_stiffness[stiffness_adr + 21])
 
     tension_damper = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    if kD > 0.0 and not snh:
+    if kD != 0.0 and not snh:
       elongation_damper = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
       for e in range(nedge):
         e_idx = edge_adr + flex_elemedge[elemedge_adr + e]
@@ -3749,7 +3750,7 @@ def _flex_elasticity(deterministic: bool = False):
           g_val = edgevec[ed2, x] if i == 0 else -edgevec[ed2, x]
           if not dsbl_spring:
             force_spring[vi, x] -= s_val * g_val
-          if kD > 0.0 and not snh:
+          if kD != 0.0 and not snh:
             force_damper[vi, x] -= d_val * g_val
 
     if snh and not dsbl_spring:
@@ -3770,7 +3771,7 @@ def _flex_elasticity(deterministic: bool = False):
           frc_s = force_spring[v]
           spatial_frc_s = wp.spatial_vector(frc_s, -wp.cross(offset, frc_s))
           wp.atomic_add(flex_spring_body_force_out, worldid, bodyid, spatial_frc_s)
-        if kD > 0.0 and not snh:
+        if kD != 0.0 and not snh:
           frc_d = force_damper[v]
           spatial_frc_d = wp.spatial_vector(frc_d, -wp.cross(offset, frc_d))
           wp.atomic_add(flex_damper_body_force_out, worldid, bodyid, spatial_frc_d)
@@ -4123,7 +4124,7 @@ def _flex_bending(deterministic: bool = False):
 
     has_spring = not dsbl_spring
     damping = flex_damping[f]
-    has_damper = not dsbl_damper and damping > 0.0
+    has_damper = not dsbl_damper and damping != 0.0
     if not has_spring and not has_damper:
       return
 
@@ -4926,9 +4927,11 @@ def _add_body_frame_jac(
 
 
 def flex_passive_contact(m: Model) -> bool:
-  """Returns True if passive flex contacts are active."""
+  """Returns True if passive flex contacts are active (IPC owns flex contact when enabled)."""
   return bool(
-    m.has_flex_passive and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
+    m.has_flex_passive
+    and not (m.opt.enableflags & EnableBit.IPC)
+    and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
   )
 
 

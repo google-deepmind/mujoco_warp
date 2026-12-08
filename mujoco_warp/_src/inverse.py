@@ -126,6 +126,9 @@ def discrete_acc(m: Model, d: Data, qacc: wp.array2d[float]):
     d: The data object containing the current state and output arrays.
     qacc: Acceleration.
   """
+  if m.opt.enableflags & EnableBit.IPC:
+    raise ValueError("discrete inverse dynamics is not supported with flag ipc")
+
   qfrc = wp.empty((d.nworld, m.nv), dtype=float)
 
   if m.opt.integrator == IntegratorType.RK4:
@@ -250,10 +253,18 @@ def inv_constraint(m: Model, d: Data):
 def inverse(m: Model, d: Data):
   """Inverse dynamics."""
   forward.check_discrete(m)
+  energy = m.opt.enableflags & EnableBit.ENERGY
+  sensor_disabled = m.opt.disableflags & DisableBit.SENSOR
+
   forward.fwd_position(m, d)
   sensor.sensor_pos(m, d)
+  if energy and (m.sensor_e_potential == 0 or sensor_disabled):  # not computed by sensor
+    sensor.energy_pos(m, d)
+
   forward.fwd_velocity(m, d, skip_com_vel=forward.needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)
+  if energy and (m.sensor_e_kinetic == 0 or sensor_disabled):  # not computed by sensor
+    sensor.energy_vel(m, d)
 
   is_discrete = m.opt.integrator == IntegratorType.DISCRETE
   invdiscrete = (m.opt.enableflags & EnableBit.INVDISCRETE) or is_discrete
@@ -273,7 +284,7 @@ def inverse(m: Model, d: Data):
 
   if is_discrete:
     derivative.eff_mul_m(m, d, d.qfrc_inverse, d.qacc)
-    forward._launch_discrete_free_gyro(m, d, d.qfrc_inverse, d.qacc, True)
+    forward.launch_discrete_free_gyro(m, d, d.qfrc_inverse, d.qacc, True)
     wp.launch(
       _qfrc_inverse_discrete,
       dim=(d.nworld, m.nv),
