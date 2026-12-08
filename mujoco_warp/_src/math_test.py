@@ -29,7 +29,7 @@ from mujoco_warp._src.math import upper_tri_index
 from mujoco_warp._src.math import upper_trid_index
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def _lu_solve_6x6_kernel(
   # In:
   A_in: wp.array2d[float],
@@ -53,7 +53,7 @@ def _lu_solve_6x6_kernel(
       x_out[i] = x_vec[i]
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def _free_bias_vel_blocks_kernel(
   # In:
   mass: float,
@@ -72,7 +72,7 @@ def _free_bias_vel_blocks_kernel(
       rot_out[r, c] = rot[r, c]
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def _eig3_kernel(
   # In:
   A_in: wp.array2d[float],

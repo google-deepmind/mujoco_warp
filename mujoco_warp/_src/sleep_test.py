@@ -31,6 +31,7 @@ from mujoco_warp._src import island
 from mujoco_warp._src import sleep
 from mujoco_warp._src import smooth
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import SleepState
 
 wp.set_module_options({"enable_backward": False})
@@ -2150,6 +2151,8 @@ class SleepTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(p_nat[0], p_nat[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_plastic_sleep_flex(self, nworld):
     """Verify whole-flex sleep parity for 2D/3D stretch+bend, interp, mocap, and 1D rod twist."""
