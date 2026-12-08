@@ -177,7 +177,7 @@ def _qcqp_reference(A, b, d, r):
   return res * d, active
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def _qcqp_kernel(
   # In:
   n: int,
@@ -338,7 +338,7 @@ def _elliptic_sparse_hessian_reference(m, d, ctx):
   return h
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def _eval_elliptic_delta(
   # In:
   alpha: float,

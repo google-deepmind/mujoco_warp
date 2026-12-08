@@ -49,18 +49,18 @@ from mujoco_warp.test_data.collision_sdf.utils import register_sdf_plugins
 _TOLERANCE = 5e-5
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def plane_convex_test(convex_in: Geom, dist_out: wp.array[wp.vec4]):
   dist, pos, normal = plane_convex(wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.0), convex_in, 0.0)
   dist_out[0] = dist
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def volume_gradient_test(volume: VolumeData, result_out: wp.array[wp.vec3]):
   result_out[0] = sample_volume_grad(wp.vec3(0.0), volume)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def volume_gradient_step_test(volume: VolumeData, result_out: wp.array[wp.vec4]):
   params = OptimizationParams()
   params.rel_mat = wp.identity(3, dtype=float)
@@ -71,7 +71,7 @@ def volume_gradient_step_test(volume: VolumeData, result_out: wp.array[wp.vec4])
   result_out[0] = wp.vec4(point[0], point[1], point[2], dist)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def primitive_sdf_singularities_test(
   # In:
   box_pts: wp.array[wp.vec3],
@@ -87,7 +87,7 @@ def primitive_sdf_singularities_test(
     box_grads_out[i] = grad_box(box_pts[i], size)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def box_project_test(
   # In:
   center: wp.vec3,

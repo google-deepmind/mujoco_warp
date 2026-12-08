@@ -44,6 +44,31 @@ def _sparse2dense(rownnz, rowadr, colind, sparse_val, shape):
   return dense
 
 
+@wp.kernel(enable_backward=False)
+def _eval_sat(
+  # In:
+  p0: wp.array[wp.vec3],
+  p1: wp.array[wp.vec3],
+  p2: wp.array[wp.vec3],
+  q0: wp.array[wp.vec3],
+  q1: wp.array[wp.vec3],
+  q2: wp.array[wp.vec3],
+  cutoff_sq: wp.array[float],
+  # Out:
+  result_out: wp.array[bool],
+):
+  tid = wp.tid()
+  result_out[tid] = collision_flex._triangle_sat_separated(
+    p0[tid],
+    p1[tid],
+    p2[tid],
+    q0[tid],
+    q1[tid],
+    q2[tid],
+    cutoff_sq[tid],
+  )
+
+
 def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, nworld, tol=_TOLERANCE):
   """Assert equality of efc fields after sorting both sides."""
   # Get the ordering indices based on efc fields for MuJoCo (single world)
@@ -3520,29 +3545,6 @@ class FlexCollisionTest(parameterized.TestCase):
 
   def test_triangle_sat_separated(self):
     """Tests 2D separating axis test on coplanar, parallel, and intersecting triangles."""
-
-    @wp.kernel
-    def eval_sat(
-      p0: wp.array[wp.vec3],
-      p1: wp.array[wp.vec3],
-      p2: wp.array[wp.vec3],
-      q0: wp.array[wp.vec3],
-      q1: wp.array[wp.vec3],
-      q2: wp.array[wp.vec3],
-      cutoff_sq: wp.array[float],
-      result: wp.array[bool],
-    ):
-      tid = wp.tid()
-      result[tid] = collision_flex._triangle_sat_separated(
-        p0[tid],
-        p1[tid],
-        p2[tid],
-        q0[tid],
-        q1[tid],
-        q2[tid],
-        cutoff_sq[tid],
-      )
-
     p0_list = [
       wp.vec3(0.0, 0.0, 0.0),
       wp.vec3(0.0, 0.0, 0.0),
@@ -3591,7 +3593,7 @@ class FlexCollisionTest(parameterized.TestCase):
     n = len(expected)
     res = wp.zeros(n, dtype=bool)
     wp.launch(
-      eval_sat,
+      _eval_sat,
       dim=n,
       inputs=[
         wp.array(p0_list, dtype=wp.vec3),

@@ -44,7 +44,7 @@ def _assert_eq(a, b, name):
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def _drag_dissipative_kernel(
   # In:
   deriv: wp.array[wp.mat33],
