@@ -688,6 +688,55 @@ class GJKTest(parameterized.TestCase):
     dist, _, _, _ = _geom_dist(m, d, 0, 1)
     self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
 
+  @parameterized.parameters(
+    # float32 states from a resting stack: with faces stored as the origin's projection, EPA met a
+    # face without area and returned no contact
+    (
+      "-2.25831076e-10 -1.02480147e-09 0.2081604 1 4.26945013e-09 -1.72631165e-09 7.01229352e-10",
+      "-2.01800451e-10 -1.32858624e-09 0.267952204 1 5.57692825e-09 7.12038872e-10 7.14299496e-13",
+      -0.000208196225,
+    ),
+    (
+      "1.57005236e-12 -8.7050249e-11 0.0295714885 1 1.37362999e-09 -3.78144668e-11 -2.04782163e-10",
+      "-1.84593269e-12 -1.26631955e-10 0.0890075117 1 4.13070644e-09 1.09400844e-09 4.19990542e-10",
+      -0.000563977033,
+    ),
+    (
+      "4.2566302e-12 -7.95343721e-11 0.0295709651 1 1.03990283e-09 -1.39840483e-12 -3.69331288e-10",
+      "4.08418542e-11 -1.16461105e-10 0.0890058279 1 1.2569118e-09 5.74169379e-10 6.20747509e-10",
+      -0.000565137248,
+    ),
+  )
+  def test_box_box_resting_stack(self, qpos1: str, qpos2: str, dist_mujoco: float):
+    """Test box-box distance for two nearly aligned boxes resting in a stack."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <worldbody>
+        <body>
+          <freejoint/>
+          <geom type="box" size=".03 .03 .03"/>
+        </body>
+        <body>
+          <freejoint/>
+          <geom type="box" size=".03 .03 .03"/>
+        </body>
+      </worldbody>
+      <keyframe>
+        <key qpos="{qpos1} {qpos2}"/>
+      </keyframe>
+    </mujoco>
+    """,
+      keyframe=0,
+    )
+    # the drop depends on the last bits of the poses: compute them as a MuJoCo Warp step does and
+    # move the origin to geom 0 as the convex narrowphase does
+    kinematics(m, d)
+    xpos = d.geom_xpos.numpy()
+    d.geom_xpos.assign(xpos - xpos[:, :1])
+    dist, _, _, _ = _geom_dist(m, d, 0, 1)
+    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
+
   @parameterized.named_parameters(
     # origin on a polytope3 face that is the Minkowski boundary
     (
