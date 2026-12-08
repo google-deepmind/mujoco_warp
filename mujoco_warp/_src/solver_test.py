@@ -1995,7 +1995,7 @@ class SolverTest(parameterized.TestCase):
   def test_cg_tiled_kernels_are_unique(self):
     """Ensure CG tiled kernels with custom block_dim do not share solver.py's module."""
     shared_module = solver._solve_init_efc.module
-    self.assertNotEqual(solver._solve_init_search_cg_tiled.module, shared_module)
+    self.assertNotEqual(solver._solve_init_search_cg_tiled().module, shared_module)
     self.assertNotEqual(solver._update_gradient_grad_tiled.module, shared_module)
     self.assertNotEqual(solver._solve_search_update_cg_tiled(0).module, shared_module)
 
@@ -6104,6 +6104,40 @@ class ProximalSolverTest(parameterized.TestCase):
     self.assertLessEqual(int(d.solver_niter.numpy()[0]), 1)
     self.assertEqual(int(d.solver_niter.numpy()[0]), int(mjd.solver_niter[0]))
     _assert_eq(d.qacc.numpy()[0], mjd.qacc, "alpha0.qacc", tol=1e-3)
+
+  @_SKIP_PRIMALNOSLIP
+  @parameterized.product(
+    solver_type=(SolverType.NEWTON, SolverType.CG),
+    graph_conditional=(True, False),
+  )
+  def test_proximal_zero_alpha_skips_niter_increment(self, solver_type, graph_conditional):
+    """Zero linesearch step (alpha == 0) exits without incrementing solver_niter."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast" gravity="0 0 0"
+                iterations="1" ls_iterations="0" noslip_iterations="5" noslip_tolerance="1e-6">
+          <flag primalnoslip="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0" frictionloss="10"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver_type, "opt.graph_conditional": graph_conditional},
+    )
+    # ls_iterations=0 forces alpha == 0 in Warp (C always tries one Newton step before looping).
+    m.opt.warn_overflow = 0
+    d.qfrc_applied.assign(np.array([[100.0]], dtype=np.float32))
+    d.solver_niter.fill_(-1)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    # proximal=True exits before incrementing solver_niter; proximal=False would report 1.
+    self.assertEqual(int(d.solver_niter.numpy()[0]), 0)
+    np.testing.assert_array_equal(d.qacc.numpy()[0], np.zeros(mjm.nv, dtype=np.float32))
 
   @_SKIP_PRIMALNOSLIP
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
