@@ -71,6 +71,50 @@ def _tree_asleep(
   return treeid >= 0 and tree_awake_in[worldid, treeid] == 0
 
 
+@wp.func
+def _joint_pose(
+  # Model:
+  qpos0: wp.array2d[float],
+  jnt_type: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  jnt_pos: wp.array2d[wp.vec3],
+  jnt_axis: wp.array2d[wp.vec3],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  # In:
+  worldid: int,
+  jntid: int,
+  pos: wp.vec3,
+  quat: wp.quat,
+) -> Tuple[wp.vec3, wp.quat, wp.vec3, wp.vec3]:
+  """Applies a ball, slide or hinge joint to a pose; also returns the joint's anchor and axis."""
+  qadr = jnt_qposadr[jntid]
+  jnt_type_ = jnt_type[jntid]
+  jnt_pos_ = jnt_pos[worldid % jnt_pos.shape[0], jntid]
+  jnt_axis_ = jnt_axis[worldid % jnt_axis.shape[0], jntid]
+  xanchor = math.rot_vec_quat(jnt_pos_, quat) + pos
+  xaxis = math.rot_vec_quat(jnt_axis_, quat)
+
+  if jnt_type_ == JointType.BALL:
+    qloc = wp.quat(
+      qpos_in[worldid, qadr + 0], qpos_in[worldid, qadr + 1], qpos_in[worldid, qadr + 2], qpos_in[worldid, qadr + 3]
+    )
+    qloc = wp.normalize(qloc)
+    quat = math.mul_quat(quat, qloc)
+    # correct for off-center rotation
+    pos = xanchor - math.rot_vec_quat(jnt_pos_, quat)
+  elif jnt_type_ == JointType.SLIDE:
+    pos += xaxis * (qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr])
+  elif jnt_type_ == JointType.HINGE:
+    qpos0_ = qpos0[worldid % qpos0.shape[0], qadr]
+    qloc_ = math.axis_angle_to_quat(jnt_axis_, qpos_in[worldid, qadr] - qpos0_)
+    quat = math.mul_quat(quat, qloc_)
+    # correct for off-center rotation
+    pos = xanchor - math.rot_vec_quat(jnt_pos_, quat)
+
+  return pos, quat, xanchor, xaxis
+
+
 @cache_kernel
 def _kinematics_branch(enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
@@ -134,7 +178,6 @@ def _kinematics_branch(enable_sleep: bool = False):
 
       # regular or no joints
       # apply fixed translation and rotation relative to parent
-      jnt_pos_id = worldid % jnt_pos.shape[0]
       pid = body_parentid[bodyid]
 
       # mocap bodies have world body as parent
@@ -151,27 +194,9 @@ def _kinematics_branch(enable_sleep: bool = False):
         xquat = math.mul_quat(xquat_out[worldid, pid], xquat)
 
       for _ in range(jntnum):
-        qadr = jnt_qposadr[jntadr]
-        jnt_type_ = jnt_type[jntadr]
-        jnt_axis_ = jnt_axis[worldid % jnt_axis.shape[0], jntadr]
-        xanchor = math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat) + xpos
-        xaxis = math.rot_vec_quat(jnt_axis_, xquat)
-
-        if jnt_type_ == JointType.BALL:
-          qloc = wp.quat(qpos[qadr + 0], qpos[qadr + 1], qpos[qadr + 2], qpos[qadr + 3])
-          qloc = wp.normalize(qloc)
-          xquat = math.mul_quat(xquat, qloc)
-          # correct for off-center rotation
-          xpos = xanchor - math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat)
-        elif jnt_type_ == JointType.SLIDE:
-          xpos += xaxis * (qpos[qadr] - qpos0[worldid % qpos0.shape[0], qadr])
-        elif jnt_type_ == JointType.HINGE:
-          qpos0_ = qpos0[worldid % qpos0.shape[0], qadr]
-          qloc_ = math.axis_angle_to_quat(jnt_axis_, qpos[qadr] - qpos0_)
-          xquat = math.mul_quat(xquat, qloc_)
-          # correct for off-center rotation
-          xpos = xanchor - math.rot_vec_quat(jnt_pos[jnt_pos_id, jntadr], xquat)
-
+        xpos, xquat, xanchor, xaxis = _joint_pose(
+          qpos0, jnt_type, jnt_qposadr, jnt_pos, jnt_axis, qpos_in, worldid, jntadr, xpos, xquat
+        )
         xanchor_out[worldid, jntadr] = xanchor
         xaxis_out[worldid, jntadr] = xaxis
         jntadr += 1
@@ -179,6 +204,149 @@ def _kinematics_branch(enable_sleep: bool = False):
       xquat = wp.normalize(xquat)
       xpos_out[worldid, bodyid] = xpos
       xquat_out[worldid, bodyid] = xquat
+
+  return kernel
+
+
+@wp.func
+def _lane_pose(
+  # In:
+  pos: wp.vec3,
+  quat: wp.quat,
+  laneid: int,
+) -> Tuple[wp.vec3, wp.quat]:
+  """Returns the pos and quat that lane laneid of the thread block passes to this call."""
+  # the poses go through shared memory, which is released when this function returns
+  pose = wp.tile_extract(wp.tile(wp.transform(pos, quat), preserve_type=True), laneid)
+  return wp.transform_get_translation(pose), wp.transform_get_rotation(pose)
+
+
+@cache_kernel
+def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    qpos0: wp.array2d[float],
+    body_rootid: wp.array[int],
+    body_mocapid: wp.array[int],
+    body_treeid: wp.array[int],
+    body_pos: wp.array2d[wp.vec3],
+    body_quat: wp.array2d[wp.quat],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_pos: wp.array2d[wp.vec3],
+    jnt_axis: wp.array2d[wp.vec3],
+    # Data in:
+    qpos_in: wp.array2d[float],
+    mocap_pos_in: wp.array2d[wp.vec3],
+    mocap_quat_in: wp.array2d[wp.quat],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    lane_in: wp.array[wp.vec4i],
+    lane_ancestorid_in: wp.array2d[int],
+    # Data out:
+    xpos_out: wp.array2d[wp.vec3],
+    xquat_out: wp.array2d[wp.quat],
+    xanchor_out: wp.array2d[wp.vec3],
+    xaxis_out: wp.array2d[wp.vec3],
+  ):
+    blockid, selfid = wp.tid()
+
+    # a thread block holds whole groups of lanes, and a lane reads the other lanes of its group
+    ngroup = lane_in.shape[0] // wp.static(group)
+    groupadr = selfid - selfid % wp.static(group)
+    groupid = blockid * wp.static(nblockgroup) + selfid // wp.static(group)
+    worldid = groupid // ngroup
+    laneid = (groupid % ngroup) * wp.static(group) + selfid % wp.static(group)
+
+    lane = lane_in[laneid]
+    bodyid = lane[0]
+    jntid = lane[1]
+
+    # lanes that pad a group or the last block, or whose tree is asleep, only exchange poses
+    active = bodyid >= 0 and worldid < qpos_in.shape[0]
+    if wp.static(enable_sleep):
+      if active:
+        if body_mocapid[body_rootid[bodyid]] < 0 and _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+          active = False
+
+    # pose of the lane, and its joint anchor and axis, relative to the parent lane
+    pos = wp.vec3(0.0, 0.0, 0.0)
+    quat = wp.quat(1.0, 0.0, 0.0, 0.0)
+    xanchor = wp.vec3(0.0, 0.0, 0.0)
+    xaxis = wp.vec3(0.0, 0.0, 0.0)
+    if active:
+      if lane[2] & 4:
+        # free joint
+        qadr = jnt_qposadr[jntid]
+        pos = wp.vec3(qpos_in[worldid, qadr], qpos_in[worldid, qadr + 1], qpos_in[worldid, qadr + 2])
+        quat = wp.quat(
+          qpos_in[worldid, qadr + 3], qpos_in[worldid, qadr + 4], qpos_in[worldid, qadr + 5], qpos_in[worldid, qadr + 6]
+        )
+        xanchor = pos
+        xaxis = jnt_axis[worldid % jnt_axis.shape[0], jntid]
+      else:
+        if lane[2] & 1:
+          # the lane starts its body: apply fixed translation and rotation relative to parent
+          # mocap bodies have world body as parent
+          mocapid = body_mocapid[bodyid]
+          if mocapid >= 0:
+            pos = mocap_pos_in[worldid, mocapid]
+            quat = mocap_quat_in[worldid, mocapid]
+          else:
+            pos = body_pos[worldid % body_pos.shape[0], bodyid]
+            quat = body_quat[worldid % body_quat.shape[0], bodyid]
+
+          pid = lane[3]
+          if pid >= 0:
+            # the parent body was computed by an earlier launch
+            xquat_parent = xquat_out[worldid, pid]
+            pos = math.rot_vec_quat(pos, xquat_parent) + xpos_out[worldid, pid]
+            quat = math.mul_quat(xquat_parent, quat)
+
+        if jntid >= 0:
+          pos, quat, xanchor, xaxis = _joint_pose(
+            qpos0, jnt_type, jnt_qposadr, jnt_pos, jnt_axis, qpos_in, worldid, jntid, pos, quat
+          )
+
+    # the lanes below use the pose as that of their parent
+    quat = wp.normalize(quat)
+
+    # pointer jumping: each round composes the pose with that of the ancestor 2**i lanes up,
+    # which by then is relative to its own ancestor 2**i lanes up
+    parentid = int(-1)
+    for i in range(wp.static(nround)):
+      ancestorid = lane_ancestorid_in[i, laneid]
+      if i == 0:
+        parentid = ancestorid
+      srcid = selfid
+      if ancestorid >= 0:
+        srcid = groupadr + ancestorid
+      pos_ancestor, quat_ancestor = _lane_pose(pos, quat, srcid)
+      if ancestorid >= 0:
+        pos = math.rot_vec_quat(pos, quat_ancestor) + pos_ancestor
+        quat = math.mul_quat(quat_ancestor, quat)
+
+    if wp.static(nround > 0):
+      quat = wp.normalize(quat)
+      # the joint anchor and axis are relative to the parent lane
+      srcid = selfid
+      if parentid >= 0:
+        srcid = groupadr + parentid
+      pos_parent, quat_parent = _lane_pose(pos, quat, srcid)
+      if parentid >= 0 and jntid >= 0:
+        xanchor = math.rot_vec_quat(xanchor, quat_parent) + pos_parent
+        xaxis = math.rot_vec_quat(xaxis, quat_parent)
+
+    if active:
+      if jntid >= 0:
+        xanchor_out[worldid, jntid] = xanchor
+        xaxis_out[worldid, jntid] = xaxis
+
+      if lane[2] & 2:
+        # the lane ends its body
+        xpos_out[worldid, bodyid] = pos
+        xquat_out[worldid, bodyid] = quat
 
   return kernel
 
@@ -500,9 +668,46 @@ def _flex_edges(
   flexedge_velocity_out[worldid, edgeid] = vel
 
 
+def _kinematics_lanes_launch(m: Model, d: Data):
+  """Computes body poses and joint anchors and axes with one thread per joint."""
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  for lanes in m.kinematics_lanes:
+    # a thread block holds whole groups
+    ngroup = d.nworld * lanes.lane.shape[0] // lanes.group
+    nblockgroup = max(m.block_dim.kinematics_lanes // lanes.group, 1)
+    wp.launch_tiled(
+      _kinematics_lanes(lanes.group, nblockgroup, lanes.ancestorid.shape[0], enable_sleep),
+      dim=(ngroup + nblockgroup - 1) // nblockgroup,
+      inputs=[
+        m.qpos0,
+        m.body_rootid,
+        m.body_mocapid,
+        m.body_treeid,
+        m.body_pos,
+        m.body_quat,
+        m.jnt_type,
+        m.jnt_qposadr,
+        m.jnt_pos,
+        m.jnt_axis,
+        d.qpos,
+        d.mocap_pos,
+        d.mocap_quat,
+        d.tree_awake,
+        lanes.lane,
+        lanes.ancestorid,
+      ],
+      outputs=[d.xpos, d.xquat, d.xanchor, d.xaxis],
+      block_dim=nblockgroup * lanes.group,
+    )
+
+
 @event_scope
 def kinematics1(m: Model, d: Data):
   """Computes body poses and joint anchors and axes."""
+  if m.kinematics_lanes and d.qpos.device.is_cuda:
+    _kinematics_lanes_launch(m, d)
+    return
+
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   wp.launch(
     _kinematics_branch(enable_sleep),

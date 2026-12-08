@@ -3022,23 +3022,28 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   if m.opt.run_collision_detection:
     if sleep_enabled:
       ctx = collision_driver.prepare_collision_context(m, d)
-      collision_driver.collision(m, d, ctx=ctx, sort_contacts=False, update_awake_treepairs=False)
+      # Contact callbacks may change geometry between passes; only the internal
+      # callback-free path guarantees identical SAP projections.
+      sap_reuse = m.callback.contactfilter is None and m.opt.broadphase != BroadphaseType.NXN
+      collision_driver.collision(m, d, ctx=ctx, sort_contacts=False, update_awake_treepairs=False, sap_reuse=sap_reuse)
 
       ctx.woke.zero_()
       sleep.wake_collision(m, d, woke=ctx.woke)
 
-      if m.opt.graph_conditional and m.opt.broadphase == BroadphaseType.NXN:
+      if m.opt.graph_conditional and (m.opt.broadphase == BroadphaseType.NXN or sap_reuse):
 
         def finish_wake():
           wp.copy(ctx.awake_prev, d.body_awake)
           sleep.update_sleep(m, d)
-          collision_driver.collision(m, d, ctx=ctx, awake_prev=ctx.awake_prev, sort_contacts=False)
+          collision_driver.collision(m, d, ctx=ctx, awake_prev=ctx.awake_prev, sort_contacts=False, sap_reuse=sap_reuse)
 
         wp.capture_if(ctx.woke, on_true=finish_wake)
       else:
         collision_driver.copy_body_awake_if_woke(m, d, ctx.woke, ctx.awake_prev)
         sleep.update_sleep(m, d, woke=ctx.woke)
-        collision_driver.collision(m, d, ctx=ctx, awake_prev=ctx.awake_prev, woke=ctx.woke, sort_contacts=False)
+        collision_driver.collision(
+          m, d, ctx=ctx, awake_prev=ctx.awake_prev, woke=ctx.woke, sort_contacts=False, sap_reuse=sap_reuse
+        )
 
       # Sort once after both passes. The second pass only appends contacts, and sorting allocates
       # scratch buffers, which CUDA conditional bodies do not support.
