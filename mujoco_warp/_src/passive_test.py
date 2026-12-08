@@ -1524,6 +1524,8 @@ class PassiveTest(parameterized.TestCase):
     _assert_eq(qfrc_spring, np.zeros(mjm.nv), "zero_spring_force")
     self.assertLess(abs(energy_pos), 1e-4)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "RK4", "discrete"))
   def test_flex_plastic(self, nworld, integrator):
     """Verify plastic 2D and 3D non-interpolated flexes match MuJoCo across integrators."""
@@ -1687,6 +1689,8 @@ class PassiveTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(plastic[0], plastic[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "discrete"))
   def test_flex_plastic_stretch_bend_yield(self, nworld, integrator):
     """Verify separate stretching and bending yield strains of 2D flexes match MuJoCo."""

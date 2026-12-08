@@ -1029,6 +1029,10 @@ class FlexPassiveForcesTest(parameterized.TestCase):
   )
   def test_passive_forces_parity(self, xml_and_atol, nworld):
     xml, atol = xml_and_atol
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if 'dim="2"' in xml and ('elastic2d="both"' in xml or 'elastic2d="bend"' in xml):
+      if not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+        self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(xml=xml, qpos_noise=0.05, qvel_noise=0.05, nworld=nworld)
     for arr in (d.qfrc_spring, d.qfrc_damper, d.qfrc_passive):
       arr.fill_(wp.inf)
@@ -1164,6 +1168,8 @@ class FlexPassiveForcesTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qfrc_spring.numpy()[0], d.qfrc_spring.numpy()[1]))
       self.assertFalse(np.allclose(d.qfrc_damper.numpy()[0], d.qfrc_damper.numpy()[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_flex_welded_child_vertex_passive(self, nworld):
     """Tests 2D flex passive forces when a vertex sits on a welded 0-DOF child body."""
@@ -1468,6 +1474,9 @@ class FlexPassiveForcesTest(parameterized.TestCase):
   )
   def test_flex_attachment_jacobian_passive(self, case, elastic2d, nworld):
     """Tests 2D flex stretching and bending passive forces for articulated attachments."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if elastic2d != "stretch" and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     name, joints, sliding_child, shared_body = case
     inertia = '<inertial pos="0 0 0" mass="0.1" diaginertia=".01 .02 .03"/>'
     slides = '<joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide" axis="0 0 1"/>'
@@ -3716,6 +3725,8 @@ class FlexDynamicsTest(parameterized.TestCase):
         err_msg=f"qpos mismatch after 10 steps with contact (world {w})",
       )
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_drape_dynamics(self, nworld):
     """Test cloth draping over a sphere (bending + collision + dynamics)."""
@@ -3754,6 +3765,8 @@ class FlexDynamicsTest(parameterized.TestCase):
         err_msg=f"qvel mismatch after 50 steps drape (world {w})",
       )
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_drape_discrete(self, nworld):
     """Tests 20 steps of cloth drape with discrete integrator and passive contact."""
@@ -3820,6 +3833,8 @@ class FlexDynamicsTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qpos_out[0], qpos_out[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_drape_multistep_parity(self, nworld):
     """Tests 20-step rollout of 2D passive-contact cloth draping over a capsule and a cylinder."""
@@ -7254,6 +7269,9 @@ class FlexRodBendingTest(parameterized.TestCase):
   )
   def test_rod_passive_parity(self, xml, nworld, spring, damper):
     """Rod spring and damper forces match MuJoCo C, including curved and articulated rods."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(
       xml=xml,
       qpos_noise=0.02,
@@ -7383,6 +7401,9 @@ class FlexRodBendingTest(parameterized.TestCase):
   @parameterized.product(xml=[_ROD_XML, _ROD_CURVED_XML], nworld=[1, 2])
   def test_rod_effective_metric(self, xml, nworld):
     """Rod hinge stiffness in efm_K_val, the velocity shift efm_c and qacc_smooth match MuJoCo C."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(xml=xml, qpos_noise=0.02, qvel_noise=0.5, nworld=nworld)
     self.assertGreater(m.nefmK, 0)
 
@@ -7523,6 +7544,9 @@ class FlexRodBendingTest(parameterized.TestCase):
   )
   def test_rod_dynamics(self, xml, nworld):
     """Short discrete-integrator trajectories with rods match MuJoCo C (CSR and matrix-free)."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=nworld)
 
     mjds = [mjd]

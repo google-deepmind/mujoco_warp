@@ -598,6 +598,8 @@ class DeterminismTest(parameterized.TestCase):
       adr = rowadr[worldid, actid]
       self.assertTrue(np.all(np.diff(colind[worldid, adr : adr + rownnz[worldid, actid]]) > 0))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_CASES)
   def test_flex(self, overrides, covers):
     """1D, 2D, 3D and interpolated flexes with elasticity, energy and render normals."""
@@ -693,6 +695,8 @@ class DeterminismTest(parameterized.TestCase):
     )
     self._check_scene(mjm, m, d, covers)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_CONTACT_CASES)
   def test_flex_contact(self, overrides, covers):
     """Flex contacts with a plane and a free body."""
@@ -722,6 +726,8 @@ class DeterminismTest(parameterized.TestCase):
     )
     self._check_scene(mjm, m, d, covers, replay=True)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_PASSIVE_CASES)
   def test_flex_passive(self, overrides, covers):
     """Passive flex contacts with the discrete integrator, a limit, a tendon and actuators."""
@@ -774,6 +780,8 @@ class DeterminismTest(parameterized.TestCase):
     # 3 steps, especially through eff_solve PCG under CG
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_IPC_CASES)
   def test_flex_ipc(self, overrides, covers):
     """IPC 2D flex contacts with friction, self/flex-flex contact, limit, tendon, and actuators."""
@@ -821,6 +829,8 @@ class DeterminismTest(parameterized.TestCase):
     )
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters("CG", "NEWTON")
   def test_flex_passive_unaggregated_capture(self, solver):
     """Unaggregated (full-DOF) passive flex contacts are deterministic and CUDA-graph capturable."""
