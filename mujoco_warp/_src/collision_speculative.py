@@ -1067,7 +1067,7 @@ def _speculative_narrowphase(
               x2_pad = x2 - 0.5 * pad * normal
               nface1, feat1 = gjk_simplex_features(res, 0)
               nface2, feat2 = gjk_simplex_features(res, 1)
-              nx, x1_all, x2_all, _dists = multicontact_from_features(
+              nx, x1_all, x2_all, _dists, _normal = multicontact_from_features(
                 multiccd_polygon_in[nccd_slot],
                 multiccd_clipped_in[nccd_slot],
                 multiccd_pnormal_in[nccd_slot],
@@ -1087,6 +1087,7 @@ def _speculative_narrowphase(
                 x1_pad,
                 x2_pad,
                 dist - pad,
+                normal,
                 obj1,
                 obj2,
                 type1,
