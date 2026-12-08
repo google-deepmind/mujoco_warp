@@ -4281,11 +4281,9 @@ class DiscreteIntegratorTest(parameterized.TestCase):
     efm_fluid = d.efm_fluid.numpy()[0]
     self.assertTrue(np.all(np.isfinite(efm_fluid)))
     self.assertGreater(np.linalg.norm(efm_fluid), 0.0)
-    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-    if util_pkg.check_version("mujoco>=4.0.2"):
-      mujoco.mj_forward(mjm, mjd)
-      np.testing.assert_allclose(efm_fluid, mjd.efm_fluid, atol=1e-4, rtol=1e-3)
-      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-3, rtol=1e-3)
+    mujoco.mj_forward(mjm, mjd)
+    np.testing.assert_allclose(efm_fluid, mjd.efm_fluid, atol=1e-4, rtol=1e-3)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-3, rtol=1e-3)
 
   def test_discrete_flex_negative_damping(self):
     """Negative flex damping is clamped in the discrete metric, as in MuJoCo C."""
@@ -4309,10 +4307,8 @@ class DiscreteIntegratorTest(parameterized.TestCase):
     mjw.forward(m, d)
     self.assertTrue(np.all(np.isfinite(d.qacc.numpy()[0])))
 
-    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-    if util_pkg.check_version("mujoco>=4.0.2"):
-      mujoco.mj_forward(mjm, mjd)
-      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=0.1, rtol=0.005)
+    mujoco.mj_forward(mjm, mjd)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=0.1, rtol=0.005)
 
   @parameterized.parameters(1, 2)
   def test_discrete_free_gyro_weak_constraint(self, nworld):

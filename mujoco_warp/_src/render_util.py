@@ -22,7 +22,6 @@ import warp as wp
 from mujoco_warp._src import bvh
 from mujoco_warp._src import render_optix
 from mujoco_warp._src import types
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ProjectionType
@@ -893,12 +892,7 @@ def create_render_context(
     raise ValueError("samples_per_pixel > 1 requires at least one camera with render_rgb=True.")
   nsamples = samples_per_pixel * samples_per_pixel
   cam_projection = mjm.cam_projection
-
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  if util_pkg.check_version("mujoco>=4.0.2"):
-    cam_distortion = mjm.cam_distortion
-  else:
-    cam_distortion = np.zeros((mjm.ncam, 8), dtype=np.float32)
+  cam_distortion = mjm.cam_distortion
 
   for cam_id in active_cam_indices:
     if int(cam_projection[cam_id]) == int(ProjectionType.PERSPECTIVE) and np.any(cam_distortion[cam_id] != 0):

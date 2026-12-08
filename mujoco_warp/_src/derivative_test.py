@@ -2464,8 +2464,6 @@ class DerivativeTest(parameterized.TestCase):
     np.testing.assert_allclose(scales[0 * stride], 200.0 * 0.25, rtol=1e-5)
     np.testing.assert_allclose(scales[1 * stride], 200.0 * 0.25, rtol=1e-5)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
     nworld=(1, 2),
@@ -2675,8 +2673,6 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(1, 2)
   def test_eff_contact_interp_no_fps_cap_and_flex_flex(self, nworld):
     """Tests no MJ_MAXCONPAIR FPS cap on passive interpolated flexes and mixed flex-flex parity."""
@@ -2759,8 +2755,6 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.qfrc_spring.numpy()[0], d.qfrc_spring.numpy()[1]))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
     nworld=(1, 2),
@@ -3014,20 +3008,18 @@ class DerivativeTest(parameterized.TestCase):
         _assert_eq(con_scale[r0], scale, "scale")
         _assert_eq(con_force[r0], force, "force")
         _assert_eq(row_warp, row, "row")
-        # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-        if util_pkg.check_version("mujoco>=4.0.2"):
-          c_tans = tan_rows.get(match[0], [])
-          w_tans = []
-          for r in (r0 + 1, r0 + 2):
-            if con_scale[r] > 0 and con_nnz[r] > 0:
-              rw = np.zeros(mjm.nv)
-              rw[con_dof[r, : con_nnz[r]]] = con_val[r, : con_nnz[r]]
-              w_tans.append((con_scale[r], con_force[r], rw))
-          self.assertLen(w_tans, len(c_tans))
-          for (sw, fw, rw), (sc, fc, rc) in zip(w_tans, c_tans):
-            _assert_eq(sw, sc, "tan_scale")
-            _assert_eq(fw, fc, "tan_force")
-            _assert_eq(rw, rc, "tan_row")
+        c_tans = tan_rows.get(match[0], [])
+        w_tans = []
+        for r in (r0 + 1, r0 + 2):
+          if con_scale[r] > 0 and con_nnz[r] > 0:
+            rw = np.zeros(mjm.nv)
+            rw[con_dof[r, : con_nnz[r]]] = con_val[r, : con_nnz[r]]
+            w_tans.append((con_scale[r], con_force[r], rw))
+        self.assertLen(w_tans, len(c_tans))
+        for (sw, fw, rw), (sc, fc, rc) in zip(w_tans, c_tans):
+          _assert_eq(sw, sc, "tan_scale")
+          _assert_eq(fw, fc, "tan_force")
+          _assert_eq(rw, rc, "tan_row")
         nelem += (con_elem[i] >= 0).any()
       self.assertGreater(nelem, 0)
 
@@ -3178,12 +3170,10 @@ class DerivativeTest(parameterized.TestCase):
         np.testing.assert_allclose(qacc[w], qacc_smooth[w], rtol=1e-6, atol=1e-6)
       else:
         self.assertGreater(int(nefc[w]), 0)
-      # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-      if util_pkg.check_version("mujoco>=4.0.2"):
-        mujoco.mj_forward(mjm, mjds[w])
-        scale = max(1.0, float(np.abs(mjds[w].qacc_smooth).max()))
-        np.testing.assert_allclose(qacc_smooth[w], mjds[w].qacc_smooth, rtol=1e-4, atol=1e-4 * scale)
-        np.testing.assert_allclose(qacc[w], mjds[w].qacc, rtol=1e-4, atol=1e-4 * scale)
+      mujoco.mj_forward(mjm, mjds[w])
+      scale = max(1.0, float(np.abs(mjds[w].qacc_smooth).max()))
+      np.testing.assert_allclose(qacc_smooth[w], mjds[w].qacc_smooth, rtol=1e-4, atol=1e-4 * scale)
+      np.testing.assert_allclose(qacc[w], mjds[w].qacc, rtol=1e-4, atol=1e-4 * scale)
 
     if nworld == 2:
       self.assertFalse(np.allclose(qacc_smooth[0], qacc_smooth[1]))
@@ -3576,8 +3566,6 @@ class DerivativeTest(parameterized.TestCase):
     expected_rhs = mjd.qfrc_smooth + mjd.efm_c + mjd.efm_ca
     _assert_eq(res_wp.numpy()[0], expected_rhs, "eff_mul_m")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     nworld=(1, 2),
     disableflags=(
@@ -3730,8 +3718,6 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.isnan(ts), name)
       self.assertEqual(ts, np.float32(exp_ts), name)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     nworld=(1, 2),
     disableflags=(0, types.DisableBit.SPRING),
@@ -4757,9 +4743,7 @@ class DerivativeTest(parameterized.TestCase):
     mjw.forward(m, d)
 
     self.assertEqual(int(d.nefc.numpy()[0]), mjd.nefc)
-    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-    if util_pkg.check_version("mujoco>=4.0.2"):
-      _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
     if nworld == 2:
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
@@ -6572,8 +6556,6 @@ class DerivativeTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "re-running put_model"):
         forward.check_discrete(m_cg_init)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
     nworld=(1, 2),

@@ -654,8 +654,6 @@ class PassiveTest(parameterized.TestCase):
     mjw.passive(m, d)
     _assert_eq(d.qfrc_damper.numpy()[0], mjd.qfrc_damper, "qfrc_damper")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(nworld=(1, 2), disableflags=(0, DisableBit.SPRING, DisableBit.DAMPER))
   def test_tendon_cable(self, nworld, disableflags):
     """Tests the pull-only spring-damper of spatial tendons with springlength 0 L."""
@@ -840,8 +838,6 @@ class PassiveTest(parameterized.TestCase):
       self.assertEqual(d.qfrc_damper.numpy()[0, 0], np.float32(mjd.qfrc_damper[0]))
       self.assertEqual(d.qfrc_passive.numpy()[0, 0], np.float32(mjd.qfrc_passive[0]))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "cable tendons require mujoco>=4.0.2")
   def test_tendon_cable_runtime_lengthspring(self):
     """Runtime tendon_lengthspring edits dynamically toggle cable vs non-cable physics."""
     mjm, mjd, m, d = test_data.fixture(
@@ -2270,8 +2266,6 @@ class PassiveTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_gravcomp[0], qfrc_gravcomp[1]))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     mode=("pinned", "carrier", "reordered_slides", "hinge_vert"),
     nworld=(1, 2),
@@ -2737,9 +2731,7 @@ class PassiveTest(parameterized.TestCase):
         _assert_eq(qfrc_spring[w], mjd.qfrc_spring, f"{case}_{integrator}_{label}_qfrc_spring_w{w}")
         _assert_eq(qfrc_damper[w], mjd.qfrc_damper, f"{case}_{integrator}_{label}_qfrc_damper_w{w}")
         _assert_eq(qfrc_passive[w], mjd.qfrc_passive, f"{case}_{integrator}_{label}_qfrc_passive_w{w}")
-        # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-        if integrator == "Euler" or util_pkg.check_version("mujoco>=4.0.2.dev0"):
-          _assert_eq(qacc[w], mjd.qacc, f"{case}_{integrator}_{label}_qacc_w{w}")
+        _assert_eq(qacc[w], mjd.qacc, f"{case}_{integrator}_{label}_qacc_w{w}")
       if nworld == 2 and expect_damper:
         self.assertFalse(np.allclose(qfrc_damper[0], qfrc_damper[1]))
 

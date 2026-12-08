@@ -848,43 +848,31 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       names = [mj_type(v).name for v in field[missing]]
       raise NotImplementedError(f"{names} not supported.")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  if util_pkg.check_version("mujoco>=4.0.2"):
-    perspective_distorted = (mjm.cam_projection == mujoco.mjtProjection.mjPROJ_PERSPECTIVE) & (mjm.cam_distortion != 0).any(
-      axis=1
-    )
-    if perspective_distorted.any():
-      raise NotImplementedError("Perspective camera lens distortion is not supported.")
+  perspective_distorted = (mjm.cam_projection == mujoco.mjtProjection.mjPROJ_PERSPECTIVE) & (mjm.cam_distortion != 0).any(
+    axis=1
+  )
+  if perspective_distorted.any():
+    raise NotImplementedError("Perspective camera lens distortion is not supported.")
 
-    for sid in range(mjm.nsensor):
-      stype = mjm.sensor_type[sid]
-      if stype == mujoco.mjtSensor.mjSENS_RANGEFINDER and mjm.sensor_objtype[sid] == mujoco.mjtObj.mjOBJ_CAMERA:
-        if mjm.cam_projection[mjm.sensor_objid[sid]] == mujoco.mjtProjection.mjPROJ_FISHEYE:
-          raise NotImplementedError("Camera rangefinder sensor is not supported for fisheye cameras.")
-      elif stype == mujoco.mjtSensor.mjSENS_CAMPROJECTION and mjm.sensor_reftype[sid] == mujoco.mjtObj.mjOBJ_CAMERA:
-        if mjm.cam_projection[mjm.sensor_refid[sid]] == mujoco.mjtProjection.mjPROJ_FISHEYE:
-          raise NotImplementedError("Camprojection sensor is not supported for fisheye cameras.")
+  for sid in range(mjm.nsensor):
+    stype = mjm.sensor_type[sid]
+    if stype == mujoco.mjtSensor.mjSENS_RANGEFINDER and mjm.sensor_objtype[sid] == mujoco.mjtObj.mjOBJ_CAMERA:
+      if mjm.cam_projection[mjm.sensor_objid[sid]] == mujoco.mjtProjection.mjPROJ_FISHEYE:
+        raise NotImplementedError("Camera rangefinder sensor is not supported for fisheye cameras.")
+    elif stype == mujoco.mjtSensor.mjSENS_CAMPROJECTION and mjm.sensor_reftype[sid] == mujoco.mjtObj.mjOBJ_CAMERA:
+      if mjm.cam_projection[mjm.sensor_refid[sid]] == mujoco.mjtProjection.mjPROJ_FISHEYE:
+        raise NotImplementedError("Camprojection sensor is not supported for fisheye cameras.")
 
   # opt: check supported features in scalar types
   for field, field_type, mj_type in (
     (mjm.opt.integrator, types.IntegratorType, mujoco.mjtIntegrator),
     (mjm.opt.cone, types.ConeType, mujoco.mjtCone),
     (mjm.opt.solver, types.SolverType, mujoco.mjtSolver),
+    (mjm.opt.fricmix, types.FricMix, mujoco.mjtFricMix),
+    (mjm.opt.solmix, types.SolMix, mujoco.mjtSolMix),
   ):
     if field not in set(field_type):
       raise NotImplementedError(f"{mj_type(field).name} is unsupported.")
-
-  # TODO(team): remove once mujoco >= 4.0.2 is required.
-  fricmix = getattr(mjm.opt, "fricmix", types.FricMix.MAX)
-  if fricmix not in set(types.FricMix):
-    mj_fricmix = getattr(mujoco, "mjtFricMix", types.FricMix)
-    raise NotImplementedError(f"{mj_fricmix(fricmix).name} is unsupported.")
-
-  # TODO(team): fold into tuple above once mujoco >= 4.0.2 is required.
-  solmix = getattr(mjm.opt, "solmix", types.SolMix.AVERAGE)
-  if solmix not in set(types.SolMix):
-    mj_solmix = getattr(mujoco, "mjtSolMix", types.SolMix)
-    raise NotImplementedError(f"{mj_solmix(solmix).name} is unsupported.")
 
   # opt: check supported features in scalar flag types
   for field, field_type, mj_type in (
@@ -1000,11 +988,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # create opt
   opt_kwargs = {f.name: getattr(mjm.opt, f.name, None) for f in dataclasses.fields(types.Option)}
-  # TODO(team): remove once mujoco >= 4.0.2 is required.
-  if opt_kwargs.get("fricmix") is None:
-    opt_kwargs["fricmix"] = int(types.FricMix.MAX)
-  if opt_kwargs.get("solmix") is None:
-    opt_kwargs["solmix"] = int(types.SolMix.AVERAGE)
   if hasattr(mjm.opt, "impratio"):
     opt_kwargs["impratio_invsqrt"] = 1.0 / np.sqrt(np.maximum(mjm.opt.impratio, mujoco.mjMINVAL))
   opt = types.Option(**opt_kwargs)
@@ -1038,13 +1021,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # create model
   m = types.Model(**{f.name: getattr(mjm, f.name, None) for f in dataclasses.fields(types.Model)})
-  # TODO(team): remove once mujoco >= 4.0.2 is required. Checks the field rather than the version,
-  # since releases up to 4.0.1 and 4.0.2.dev builds before flex_cellempty was added lack it.
-  if not hasattr(mjm, "flex_celladr"):
-    ncell = [int(np.prod(mjm.flex_cellnum[f])) if mjm.flex_interp[f] else 0 for f in range(mjm.nflex)]
-    m.nflexcell = int(sum(ncell))
-    m.flex_celladr = np.array([sum(ncell[:f]) if ncell[f] else -1 for f in range(mjm.nflex)], dtype=np.int32)
-    m.flex_cellempty = np.zeros(m.nflexcell, dtype=bool)
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   if m.mesh_hullvertadr is None:
     m.mesh_hullvertadr, m.mesh_hullblk, m.mesh_hulledge_vert, m.mesh_hulledge_id = _mesh_hull_blocks(mjm)
@@ -1054,9 +1030,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   if not util_pkg.check_version("mujoco>=4.1.1.dev0"):
     m.flexvert_weight0 = np.zeros(mjm.nflexvert, dtype=np.float32)
     m.flexelem_weight0 = np.zeros(mjm.nflexelem, dtype=np.float32)
-  # TODO(team): remove once mujoco >= 4.0.2 is required.
-  if m.cam_distortion is None:
-    m.cam_distortion = np.zeros((mjm.ncam, 8), dtype=np.float32)
 
   m.opt = opt
   m.callback = types.Callback()

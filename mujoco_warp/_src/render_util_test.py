@@ -26,7 +26,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import render_util
 from mujoco_warp._src import types
-from mujoco_warp._src import util_pkg
 
 
 def _assert_eq(a, b, name):
@@ -123,8 +122,6 @@ class RenderUtilTest(parameterized.TestCase):
       "orthographic offset should vary with pixel position",
     )
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(
     ("equidistant", 90.0, "0 0 0 0", False),
     ("barrel", 90.0, "-0.05 0.01 -0.002 0.0005", False),
@@ -177,8 +174,6 @@ class RenderUtilTest(parameterized.TestCase):
     np.testing.assert_allclose(radius * ray[:, 0] / ray_xy, x[valid], atol=1e-5, err_msg="x")
     np.testing.assert_allclose(radius * ray[:, 1] / ray_xy, y[valid], atol=1e-5, err_msg="y")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_lens_distortion_context(self):
     """The render context flags lens distortion for the active cameras only."""
     mjm = mujoco.MjModel.from_xml_string("""

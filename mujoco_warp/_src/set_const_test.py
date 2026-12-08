@@ -27,7 +27,6 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.set_const import set_length_range
 
 
@@ -100,8 +99,6 @@ class SetConstTest(parameterized.TestCase):
     _assert_eq(m.tendon_invweight0.numpy()[0], mjm.tendon_invweight0, "tendon_invweight0")
     _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_set_const_spool(self):
     """Test set_const refreshes the winding constant of a spool after its anchor moves."""
     mjm, mjd, m, d = test_data.fixture(
@@ -143,8 +140,6 @@ class SetConstTest(parameterized.TestCase):
     _assert_eq(m.wrap_prm.numpy()[0], mjm.wrap_prm, "wrap_prm")
     _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(nworld=(1, 2), idler=(False, True))
   def test_set_const_spool_batched(self, nworld, idler):
     """Test set_const sets the winding constant of a spool in each world, from its anchor.

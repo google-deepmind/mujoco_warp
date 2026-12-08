@@ -976,8 +976,6 @@ class DeterminismTest(parameterized.TestCase):
     np.testing.assert_array_equal(ref["d.dof_awake_ind"][0, :24], range(24))
     np.testing.assert_array_equal(ref["d.dof_awake_ind"][1, :18], [*range(6), *range(12, 24)])
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(*_CHAIN_CASES)
   def test_chain(self, overrides, covers):
     """Spatial tendons wrapping chains of parallel cylinders on moving bodies, one after a spool."""

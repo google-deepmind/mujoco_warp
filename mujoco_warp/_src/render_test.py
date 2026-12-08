@@ -29,7 +29,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import bvh
 from mujoco_warp._src import render_optix
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import vec6
 
 warp_optix = render_optix.get_wo()
@@ -1257,8 +1256,6 @@ class RenderTest(parameterized.TestCase):
     mjw.render(m, d, rc)
     self.assertIs(rc._megakernel, kernel)
 
-  # TODO(team): remove once warp-lang >= 1.19 is required (Warp 1.18 wp.func leaks caller frame).
-  @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.19"), "Requires warp-lang >= 1.19")
   @parameterized.product(backend=_BACKENDS)
   def test_render_context_freed_without_gc(self, backend: str):
     """RenderContext must be freed by refcounting once dropped (no kernel closure cycle)."""
@@ -2362,8 +2359,6 @@ class RenderTest(parameterized.TestCase):
     seg = outputs[0][2][0].reshape(height, width, 2)
     np.testing.assert_array_equal(seg[..., 0], ref_geomid.numpy()[0].reshape(height, width))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
   def test_lens_distortion_sees_behind_image_plane(self, use_precomputed_rays: bool):
     """A fisheye camera sees a target more than 90 degrees from its optical axis."""
@@ -2412,8 +2407,6 @@ class RenderTest(parameterized.TestCase):
     self.assertLess(depth[1, py, px], 0.0)
     _assert_eq(depth[1, py, px], hit * np.cos(theta_px), "depth")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_lens_distortion_pixels_without_ray(self):
     """Pixels that see no ray are black, with per-world lens distortion coefficients."""
     nworld = 2
@@ -2472,8 +2465,6 @@ class RenderTest(parameterized.TestCase):
       np.testing.assert_array_equal(depth[worldid][mask], 0.0)
       np.testing.assert_array_equal(rgb[worldid][mask], 0)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
   def test_lens_distortion_explicit_intrinsics(self, use_precomputed_rays: bool):
     """Fisheye camera honors explicit sensorsize, focalpixel, and principalpixel."""
@@ -2534,8 +2525,6 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(seg[py, px], [off_axis_id, int(mjw.ObjType.GEOM)])
     self.assertGreater(depth[py, px], 0.0)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
   def test_lens_distortion_supersampling_no_ray_mixed_rgb(self, use_precomputed_rays: bool):
     """Supersampling no-ray pixels in a non-RGB fisheye camera does not overwrite RGB output."""
@@ -2587,8 +2576,6 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(rgb[1, 0, 0], [0, 0, 0])
     self.assertGreater(rgb[1, height // 2, width // 2, 0], 0)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
   def test_lens_distortion_zfar_clipping(self, use_precomputed_rays: bool):
     """Fisheye rays clip forward hits past zfar while keeping hits at >= 90 degrees."""

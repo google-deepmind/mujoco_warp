@@ -31,7 +31,6 @@ from mujoco_warp import test_data
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
-from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp smooth calculations - mostly
 # due to float precision
@@ -420,7 +419,6 @@ class SmoothTest(parameterized.TestCase):
       self.assertFalse(np.allclose(xquat[0], xquat[1]))
       self.assertFalse(np.allclose(site_xpos[0], site_xpos[1]))
 
-  @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.18"), "Requires warp-lang >= 1.18")
   @parameterized.parameters(1, 2)
   def test_kinematics_lanes(self, nworld):
     """Tests kinematics with lanes; on the CPU, lanes only cooperate with blocks enabled."""
@@ -1248,8 +1246,6 @@ class SmoothTest(parameterized.TestCase):
     expected = 20.0 if disablebit == DisableBit.SPRING else 10.0
     np.testing.assert_allclose(frc_disabled, expected, atol=1e-4)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_rne_postconstraint_external_forces(self):
     """Tests that forces not transmitted through joints are external."""
     xml = """
@@ -1789,8 +1785,6 @@ class SmoothTest(parameterized.TestCase):
     tendon = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, "fullwrap")
     self.assertGreater(d.ten_length.numpy()[0, tendon], 2 * np.pi - 1e-3)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(nworld=(1, 2), floating=(False, True))
   def test_tendon_spool_idler(self, nworld, floating):
     """Tests a spool followed by two idlers: wound, paid out, reversed, with idlers lifted off."""
@@ -1880,8 +1874,6 @@ class SmoothTest(parameterized.TestCase):
     regimes = {(1, True, True), (1, False, False), (0, True, True), (0, False, True), (0, False, False), (-1, True, True)}
     self.assertEqual(regimes - seen, set())
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_tendon_spool_inside_drum(self):
     """Tests spool+idler when end site enters the drum cylinder: skip only if no idler wraps."""
     mjm, _, m, d = test_data.fixture(
@@ -1967,8 +1959,6 @@ class SmoothTest(parameterized.TestCase):
         self.assertAlmostEqual(mjd.ten_length[0], mjd.ten_length[1], places=5)
       self.assertEqual(mjd.ten_wrapnum[2], 8, f"world {w}")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_tendon_spool(self):
     """Tests tendons wound around spools: many turns in both directions and through payout."""
     # drum1 has the hinge pointing against the cylinder axis and off its center, the anchor of rope2
@@ -2547,8 +2537,6 @@ class SmoothTest(parameterized.TestCase):
     expected_res = np.linalg.solve(A_sparse, vec.numpy()[0])
     _assert_eq(res.numpy()[0], expected_res, "qLU \\ 1 (sparse)")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(
     (
       "lift_pinch_moving",
@@ -3340,8 +3328,6 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(dense_moments[0], dense_moments[1]))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(nworld=(1, 2), disableflags=(0, DisableBit.SPRING, DisableBit.DAMPER))
   def test_rne_postconstraint_tendon_cable(self, nworld, disableflags):
     """Tests rne_postconstraint spring-damper forces of cables, incl. actuator damping only."""

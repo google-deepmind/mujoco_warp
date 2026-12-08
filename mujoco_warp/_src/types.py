@@ -280,8 +280,7 @@ class ProjectionType(enum.IntEnum):
 
   PERSPECTIVE = mujoco.mjtProjection.mjPROJ_PERSPECTIVE
   ORTHOGRAPHIC = mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC
-  # TODO(team): use mujoco.mjtProjection.mjPROJ_FISHEYE once mujoco >= 4.0.2 is required.
-  FISHEYE = 2
+  FISHEYE = mujoco.mjtProjection.mjPROJ_FISHEYE
 
 
 class Stage(enum.IntEnum):
@@ -584,10 +583,9 @@ class FricMix(enum.IntEnum):
     MIN: element-wise minimum
   """
 
-  # TODO(team): use mujoco.mjtFricMix when mujoco>=4.0.2 is required
-  MAX = 0
-  GEOMETRIC = 1
-  MIN = 2
+  MAX = mujoco.mjtFricMix.mjFRICMIX_MAX
+  GEOMETRIC = mujoco.mjtFricMix.mjFRICMIX_GEOMETRIC
+  MIN = mujoco.mjtFricMix.mjFRICMIX_MIN
 
 
 class SolMix(enum.IntEnum):
@@ -598,9 +596,8 @@ class SolMix(enum.IntEnum):
     SERIES: viscoelastic series compliance (soft dominates)
   """
 
-  # TODO(team): use mujoco.mjtSolMix when mujoco>=4.0.2 is required.
-  AVERAGE = 0
-  SERIES = 1
+  AVERAGE = mujoco.mjtSolMix.mjSOLMIX_AVERAGE
+  SERIES = mujoco.mjtSolMix.mjSOLMIX_SERIES
 
 
 class IntegratorType(enum.IntEnum):
@@ -947,8 +944,7 @@ class WrapType(enum.IntEnum):
   SITE = mujoco.mjtWrap.mjWRAP_SITE
   SPHERE = mujoco.mjtWrap.mjWRAP_SPHERE
   CYLINDER = mujoco.mjtWrap.mjWRAP_CYLINDER
-  # TODO(team): use mujoco.mjtWrap.mjWRAP_SPOOL when mujoco>=4.0.2 is required
-  SPOOL = 6
+  SPOOL = mujoco.mjtWrap.mjWRAP_SPOOL
 
 
 class State(enum.IntEnum):

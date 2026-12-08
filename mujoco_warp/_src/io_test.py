@@ -1778,8 +1778,6 @@ class IOTest(parameterized.TestCase):
         """
       )
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_spool_idler_chain(self):
     """A spool followed by an idler is a chain that starts at the drum."""
     _, _, m, _ = test_data.fixture(
@@ -3142,8 +3140,6 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(
     ('<worldbody><camera name="c" projection="perspective" distortion="0.1"/></worldbody>', False),
     (
@@ -3840,8 +3836,6 @@ class IOTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
-  # TODO(team): remove once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not hasattr(mujoco, "mjtFricMix"), "Requires MuJoCo with mjtFricMix.")
   @parameterized.parameters(
     ("max", types.FricMix.MAX, "mjFRICMIX_MAX"),
     ("geometric", types.FricMix.GEOMETRIC, "mjFRICMIX_GEOMETRIC"),
@@ -3867,8 +3861,6 @@ class IOTest(parameterized.TestCase):
     io.override_model(m, {"opt.fricmix": "min"})
     self.assertEqual(m.opt.fricmix, types.FricMix.MIN)
 
-  # TODO(team): remove once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not hasattr(mujoco, "mjtSolMix"), "Requires MuJoCo with mjtSolMix.")
   @parameterized.parameters(
     ("average", types.SolMix.AVERAGE, "mjSOLMIX_AVERAGE"),
     ("series", types.SolMix.SERIES, "mjSOLMIX_SERIES"),
