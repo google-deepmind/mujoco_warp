@@ -7404,7 +7404,9 @@ class FlexRodBendingTest(parameterized.TestCase):
     # TODO(team): remove once mujoco >= 4.1.1 is required.
     if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
-    mjm, mjd, m, d = test_data.fixture(xml=xml, qpos_noise=0.02, qvel_noise=0.5, nworld=nworld)
+    mjm, mjd, m, d = test_data.fixture(
+      xml=xml, qpos_noise=0.02, qvel_noise=0.5, overrides={"opt.run_qacc_smooth": True}, nworld=nworld
+    )
     self.assertGreater(m.nefmK, 0)
 
     mjds = [mjd]

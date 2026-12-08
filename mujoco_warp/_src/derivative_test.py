@@ -814,7 +814,7 @@ class DerivativeTest(parameterized.TestCase):
         </actuator>
       </mujoco>
       """,
-      overrides={"opt.integrator": integrator},
+      overrides={"opt.integrator": integrator, "opt.run_qacc_smooth": True},
       nworld=nworld,
     )
 
@@ -2489,7 +2489,7 @@ class DerivativeTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      overrides={"opt.solver": solver},
+      overrides={"opt.solver": solver, "opt.run_qacc_smooth": True},
       nworld=nworld,
     )
     self.assertTrue(m.has_flex_passive)
@@ -2625,7 +2625,7 @@ class DerivativeTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      overrides={"opt.solver": solver},
+      overrides={"opt.solver": solver, "opt.run_qacc_smooth": True},
       qvel_noise=0.15,
       nworld=nworld,
     )
@@ -2788,7 +2788,7 @@ class DerivativeTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      overrides={"opt.solver": solver},
+      overrides={"opt.solver": solver, "opt.run_qacc_smooth": True},
       nworld=nworld,
       nconmax=512,
     )
@@ -3152,6 +3152,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
     d.qfrc_constraint.fill_(wp.inf)
     d.solver_niter.fill_(-1)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     mv = wp.zeros_like(d.qacc_smooth)
@@ -3237,6 +3238,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc_smooth.fill_(wp.inf)
     d.qacc.fill_(wp.inf)
 
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
     qfrc_spring = d.qfrc_spring.numpy()
     qfrc_damper = d.qfrc_damper.numpy()
@@ -3362,6 +3364,7 @@ class DerivativeTest(parameterized.TestCase):
     for arr in (d.nefc, d.nacon, d.contact.worldid, d.contact.type, d.contact.geom):
       arr.fill_(-1)
 
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
     nefc = d.nefc.numpy()
     nacon = int(d.nacon.numpy()[0])
@@ -3539,6 +3542,7 @@ class DerivativeTest(parameterized.TestCase):
 
     for mjd_ref in mjds:
       mujoco.mj_forward(mjm, mjd_ref)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     _assert_eq(d.efm_diag.numpy()[0], mjd.efm_diag, "efm_diag")
@@ -3829,7 +3833,7 @@ class DerivativeTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(
       xml=self._FLUID_SCENARIOS[scenario],
       keyframe=0,
-      overrides={"opt.integrator": mujoco.mjtIntegrator.mjINT_DISCRETE},
+      overrides={"opt.integrator": mujoco.mjtIntegrator.mjINT_DISCRETE, "opt.run_qacc_smooth": True},
       nworld=nworld,
     )
     if nworld == 2:
@@ -3945,6 +3949,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc_smooth.fill_(wp.inf)
 
     mujoco.mj_forward(mjm, mjd)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     _assert_eq(d.efm_diag.numpy()[0], mjd.efm_diag, "efm_diag")
@@ -3991,6 +3996,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc_smooth.fill_(wp.inf)
 
     mujoco.mj_forward(mjm, mjd)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     _assert_eq(d.qHDiagInv.numpy()[0], mjd.qHDiagInv, "qHDiagInv")
@@ -4032,6 +4038,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
 
     mujoco.mj_forward(mjm, mjd)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     _assert_eq(d.efm_c.numpy()[0], mjd.efm_c, "efm_c")
@@ -4237,6 +4244,7 @@ class DerivativeTest(parameterized.TestCase):
     d.efm_c.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
 
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
     qfrc_spring = d.qfrc_spring.numpy()
     qfrc_damper = d.qfrc_damper.numpy()
@@ -4307,7 +4315,10 @@ class DerivativeTest(parameterized.TestCase):
         </deformable>
       </mujoco>
       """,
-      overrides={"opt.disableflags": mjw.DisableBit.CONTACT | mjw.DisableBit.GRAVITY},
+      overrides={
+        "opt.disableflags": mjw.DisableBit.CONTACT | mjw.DisableBit.GRAVITY,
+        "opt.run_qacc_smooth": True,
+      },
       nworld=nworld,
     )
 
@@ -4474,6 +4485,7 @@ class DerivativeTest(parameterized.TestCase):
 
     mujoco.mj_forward(mjm, mjd)
     mujoco.mj_fwdAcceleration(mjm, mjd)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     self.assertEqual(int(d.tree_awake.numpy()[0, 1]), 0)
@@ -4519,6 +4531,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
 
     mujoco.mj_forward(mjm, mjd)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     _assert_eq(d.qfrc_actuator.numpy()[0], mjd.qfrc_actuator, "qfrc_actuator")
@@ -4673,6 +4686,7 @@ class DerivativeTest(parameterized.TestCase):
     if case == "tendon_dampingpoly":
       mjm.tendon_dampingpoly[:] = [[10.0, 0.0]]
       m = mjw.put_model(mjm)
+    m.opt.run_qacc_smooth = True
     mjd.qpos[:] = [0.2, 0.2]
     mjd.qvel[:] = [0.1, 0.2]
     if mjm.nu:
@@ -5303,6 +5317,7 @@ class DerivativeTest(parameterized.TestCase):
     mjm = spec.compile()
     mjd = mujoco.MjData(mjm)
     m = mjw.put_model(mjm)
+    m.opt.run_qacc_smooth = True
     d = mjw.put_data(mjm, mjd, nworld=nworld)
 
     self.assertTrue(np.all(m.flex_simple.numpy()))
@@ -5417,6 +5432,7 @@ class DerivativeTest(parameterized.TestCase):
     mjm = spec.compile()
     mjd = mujoco.MjData(mjm)
     m = mjw.put_model(mjm)
+    m.opt.run_qacc_smooth = True
     d = mjw.put_data(mjm, mjd, nworld=nworld)
 
     self.assertFalse(bool(m.flex_simple.numpy()[0]))
@@ -5548,6 +5564,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qvel.assign(qvel)
     d.qfrc_applied.assign(qfrc)
 
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
     efm_con = derivative.build_efm_contact(m, d)
     self.assertGreater(int(efm_con[4].numpy().max()), 0)
@@ -5727,7 +5744,7 @@ class DerivativeTest(parameterized.TestCase):
         </actuator>
       </mujoco>
       """,
-      overrides={"opt.integrator": integrator},
+      overrides={"opt.integrator": integrator, "opt.run_qacc_smooth": True},
       nworld=nworld,
     )
 
@@ -6205,7 +6222,7 @@ class DerivativeTest(parameterized.TestCase):
         </mujoco>
         """,
         keyframe=0,
-        overrides={"opt.integrator": integrator, "opt.disableflags": disableflags},
+        overrides={"opt.integrator": integrator, "opt.disableflags": disableflags, "opt.run_qacc_smooth": True},
       )
 
       d.actuator_force.fill_(wp.inf)
@@ -6268,6 +6285,7 @@ class DerivativeTest(parameterized.TestCase):
       self.assertTrue(m_passive.has_efm_actuator)
       for arr in (d_passive.efm_as, d_passive.qacc_smooth):
         arr.fill_(wp.inf)
+      m_passive.opt.run_qacc_smooth = True
       mjw.forward(m_passive, d_passive)
       _assert_eq(d_passive.efm_as.numpy()[0], mjd_passive.efm_as, "passive_efm_as")
       _assert_eq(d_passive.qacc_smooth.numpy()[0], mjd_passive.qacc_smooth, "passive_qacc_smooth")
@@ -6307,7 +6325,7 @@ class DerivativeTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      overrides={"opt.jacobian": jacobian},
+      overrides={"opt.jacobian": jacobian, "opt.run_qacc_smooth": True},
       nworld=nworld,
     )
     self.assertTrue(bool(m.flex_simple.numpy()[0]))
@@ -6428,7 +6446,7 @@ class DerivativeTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      overrides={"opt.solver": solver},
+      overrides={"opt.solver": solver, "opt.run_qacc_smooth": True},
       nworld=nworld,
     )
     self.assertFalse(m.flex_interp_assemblable)

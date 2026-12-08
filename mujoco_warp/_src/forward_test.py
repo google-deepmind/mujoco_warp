@@ -1604,11 +1604,19 @@ class ForwardTest(parameterized.TestCase):
       {"opt.solver": SolverType.CG},
       {"opt.disableflags": DisableBit.WARMSTART},
       {"opt.noslip_iterations": 5},
+      {"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP},
+      {
+        "opt.integrator": IntegratorType.DISCRETE,
+        "opt.noslip_iterations": 5,
+        "opt.enableflags": EnableBit.PRIMALNOSLIP,
+      },
     ],
     graph_conditional=(True, False),
   )
   def test_run_qacc_smooth(self, overrides, graph_conditional):
     """Tests run_qacc_smooth option in forward and captured steps."""
+    if (overrides.get("opt.enableflags", 0) & EnableBit.PRIMALNOSLIP) and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -1637,11 +1645,12 @@ class ForwardTest(parameterized.TestCase):
       overrides=overrides | {"opt.graph_conditional": graph_conditional},
       nworld=2,
     )
-    # no effect with CG, disabled warmstart or noslip
+    self.assertEqual(m.opt.run_qacc_smooth, m.opt.integrator != IntegratorType.DISCRETE)
+    # no effect with CG, disabled warmstart, or dual noslip
     skip = (
       (m.opt.solver == SolverType.NEWTON)
       and (not (m.opt.disableflags & DisableBit.WARMSTART))
-      and (m.opt.noslip_iterations == 0)
+      and (m.opt.noslip_iterations == 0 or bool(m.opt.enableflags & EnableBit.PRIMALNOSLIP))
     )
 
     # world 1 in the air: no constraint rows
@@ -1650,6 +1659,7 @@ class ForwardTest(parameterized.TestCase):
     qacc = []
     for qpos_world in qpos:
       mjd.qpos[:] = qpos_world
+      mjd.qacc_warmstart[:] = 0
       mujoco.mj_forward(mjm, mjd)
       qacc.append(mjd.qacc.copy())
     d.qpos.assign(qpos.astype(np.float32))
@@ -1659,10 +1669,14 @@ class ForwardTest(parameterized.TestCase):
     d_ref.qacc_warmstart.zero_()
 
     # 1. forward: qacc matches run_qacc_smooth=True and MuJoCo, qacc_smooth is not computed
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d_ref)
     m.opt.run_qacc_smooth = False
     d.qacc.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
+    if skip:
+      for arr in (d.qLD, d.qLDiagInv, d.qHLD, d.qHDiagInv):
+        arr.fill_(wp.inf)
     mjw.forward(m, d)
 
     self.assertGreater(d.nefc.numpy()[0], 0)
@@ -1672,7 +1686,14 @@ class ForwardTest(parameterized.TestCase):
       for worldid in range(2):
         _assert_eq(d.qacc.numpy()[worldid], qacc[worldid], f"qacc world {worldid}")
     if skip:
-      self.assertTrue(np.isinf(d.qacc_smooth.numpy()).all(), "qacc_smooth should not be computed")
+      for name, arr in (
+        ("qacc_smooth", d.qacc_smooth),
+        ("qLD", d.qLD),
+        ("qLDiagInv", d.qLDiagInv),
+        ("qHLD", d.qHLD),
+        ("qHDiagInv", d.qHDiagInv),
+      ):
+        self.assertTrue(np.isinf(arr.numpy()).all(), f"{name} should not be computed")
     else:
       _assert_eq(d.qacc_smooth.numpy(), d_ref.qacc_smooth.numpy(), "qacc_smooth")
 
