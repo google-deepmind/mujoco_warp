@@ -688,6 +688,29 @@ class GJKTest(parameterized.TestCase):
     dist, _, _, _ = _geom_dist(m, d, 0, 1)
     self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
 
+  @parameterized.named_parameters(
+    ("box_mesh_concentric", 'type="box" size="0.05 0.1 0.05"', "0", -0.15),
+    ("mesh_mesh_offset", 'type="mesh" mesh="cube"', "0.01", -0.19),
+  )
+  def test_aligned_faces_deep_overlap(self, geom1: str, x: str, dist_mujoco: float):
+    """Test distance for a geom deeply overlapping a mesh cube with faces parallel to its own."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <asset>
+        <mesh name="cube" vertex="-0.1 -0.1 -0.1  -0.1 -0.1 0.1  -0.1 0.1 -0.1  -0.1 0.1 0.1
+                                  0.1 -0.1 -0.1  0.1 -0.1 0.1  0.1 0.1 -0.1  0.1 0.1 0.1"/>
+      </asset>
+      <worldbody>
+        <geom {geom1} pos="{x} 0 0"/>
+        <geom type="mesh" mesh="cube"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    dist, _, _, _ = _geom_dist(m, d, 0, 1)
+    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-6)
+
   @parameterized.parameters(
     # float32 states from a resting stack: with faces stored as the origin's projection, EPA met a
     # face without area and returned no contact
