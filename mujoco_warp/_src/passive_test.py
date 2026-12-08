@@ -1114,6 +1114,8 @@ class PassiveTest(parameterized.TestCase):
     mjw.set_state(m, d, mjw_state, mjw.State.PLASTIC)
     _assert_eq(d.plastic.numpy()[0], mjd.plastic, "set_state_plastic")
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters("Euler", "RK4", "discrete")
   def test_flex_plastic(self, integrator):
     """Verify plastic 2D and 3D non-interpolated flexes match MuJoCo across integrators."""
@@ -1167,6 +1169,8 @@ class PassiveTest(parameterized.TestCase):
     mjw.reset_data(m, d)
     _assert_eq(d.plastic.numpy()[0], mjd.plastic, "reset_flex_plastic")
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters("Euler", "discrete")
   def test_flex_plastic_stretch_bend_yield(self, integrator):
     """Verify separate stretching and bending yield strains of 2D flexes match MuJoCo."""
