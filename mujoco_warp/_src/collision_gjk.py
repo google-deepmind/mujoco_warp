@@ -19,6 +19,7 @@ from typing import Tuple
 import warp as wp
 
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.math import normalize_with_norm
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import OverflowType
@@ -1093,8 +1094,9 @@ def _epa_witness(pt: Polytope, geom1: Geom, geom2: Geom, geomtype1: int, geomtyp
       p = wp.where(coordinates2[0] > 0, a, p)
       x1 = x2 - wp.dot(x2 - p, n) * n
     contact = ConvexContact()
-    contact.dist = -wp.norm_l2(x1 - x2)
-    contact.normal = wp.normalize(x1 - x2)
+    normal, dist = normalize_with_norm(x1 - x2)
+    contact.dist = -dist
+    contact.normal = wp.where(dist > MINVAL, normal, n)
     contact.x1 = x1
     contact.x2 = x2
     contact.face = face_idx
@@ -2784,8 +2786,9 @@ def _inflate(
         p = wp.where(coordinates[1] > 0.0, b, p)
         p = wp.where(coordinates[0] > 0.0, a, p)
         x1 = x2 - wp.dot(x2 - p, n) * n
-      contact.dist = -wp.norm_l2(x1 - x2)
-      contact.normal = wp.normalize(x1 - x2)
+      normal, dist = normalize_with_norm(x1 - x2)
+      contact.dist = -dist
+      contact.normal = wp.where(dist > MINVAL, normal, n)
       contact.x1 = x1
       contact.x2 = x2
       return contact
@@ -2850,10 +2853,10 @@ def _gjk_simplex_to_epa(
 @wp.func
 def _gjk_contact(result: GJKResult, fallback: wp.vec3) -> ConvexContact:
   """Returns the distance found by GJK along its direction, or along fallback if its points meet."""
-  dir = result.x2 - result.x1
+  dir = wp.where(wp.length_sq(result.x2 - result.x1) > MINVAL2, result.x2 - result.x1, fallback)
   contact = ConvexContact()
   contact.dist = result.dist
-  contact.normal = wp.normalize(wp.where(wp.length_sq(dir) > MINVAL2, dir, fallback))
+  contact.normal = wp.normalize(wp.where(wp.length_sq(dir) > MINVAL2, dir, wp.vec3(1.0, 0.0, 0.0)))
   contact.x1 = result.x1
   contact.x2 = result.x2
   contact.face = -1

@@ -28,6 +28,7 @@ from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import multiccd_scratch_dims
 from mujoco_warp._src.collision_core import write_contact
+from mujoco_warp._src.collision_gjk import FLOAT_MAX
 from mujoco_warp._src.collision_gjk import _gjk_simplex_to_epa
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import epa_phase
@@ -882,7 +883,7 @@ def ccd_kernel_builder(
         overflow_out,
       )
 
-    if contact.dist >= gap and not is_collision_sensor:
+    if contact.dist == FLOAT_MAX or (contact.dist >= gap and not is_collision_sensor):
       return
 
     # CCD operates on margin-inflated shapes (support() inflates each geom by
