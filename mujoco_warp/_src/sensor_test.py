@@ -40,6 +40,12 @@ def _assert_eq(a, b, name):
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
 
 
+@wp.kernel(enable_backward=False)
+def _set_sensordata(sensordata_out: wp.array2d[float]):
+  worldid = wp.tid()
+  sensordata_out[worldid, 0] = 17.0
+
+
 class SensorTest(parameterized.TestCase):
   def test_sensor(self):
     """Test sensors."""
@@ -1444,11 +1450,6 @@ class SensorTest(parameterized.TestCase):
     </mujoco>
     """
     _, _, m, d = test_data.fixture(xml=xml)
-
-    @wp.kernel
-    def _set_sensordata(sensordata_out: wp.array2d[float]):
-      worldid = wp.tid()
-      sensordata_out[worldid, 0] = 17.0
 
     def my_sensor(m, d, stage):
       if stage == 1:  # VEL

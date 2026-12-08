@@ -35,7 +35,7 @@ def _rot(axis: int, angle_deg: float) -> np.ndarray:
   return rot
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def sphere_triangle_kernel(
   # In:
   sphere_pos: wp.vec3,
@@ -216,7 +216,7 @@ class SphereTriangleTest(parameterized.TestCase):
     np.testing.assert_allclose(normal, [0.0, -1.0, 0.0], atol=1e-6)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def box_triangle_kernel(
   # In:
   box_pos: wp.vec3,
@@ -747,7 +747,7 @@ class BoxTriangleTest(parameterized.TestCase):
         np.testing.assert_allclose(dist, [-0.001], atol=1e-5)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def capsule_triangle_kernel(
   # In:
   capsule_pos: wp.vec3,
@@ -1091,7 +1091,7 @@ class CapsuleTriangleTest(parameterized.TestCase):
     np.testing.assert_allclose(dist[0], -0.02, atol=1e-6)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def box_box_kernel(
   # In:
   box1_pos: wp.vec3,
@@ -1246,7 +1246,7 @@ class BoxBoxTest(parameterized.TestCase):
     self._assert_same_points(pos_sym, pos)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def capsule_capsule_kernel(
   # In:
   cap1_pos: wp.vec3,
@@ -1299,7 +1299,7 @@ class CapsuleCapsuleTest(parameterized.TestCase):
     np.testing.assert_allclose(normal.numpy()[0], [[nx, 0.0, 0.0], [nx, 0.0, 0.0]], atol=1e-5)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def capsule_tetrahedron_kernel(
   # In:
   a: wp.vec3,

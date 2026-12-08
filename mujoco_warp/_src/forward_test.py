@@ -45,6 +45,26 @@ def _assert_eq(a, b, name):
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
 
 
+@wp.kernel(enable_backward=False)
+def _set_ctrl(ctrl_out: wp.array2d[float]):
+  worldid = wp.tid()
+  ctrl_out[worldid, 0] = 2.0
+
+
+@wp.kernel(enable_backward=False)
+def _oscillator_act_dot(
+  # Data in:
+  act_in: wp.array2d[float],
+  ctrl_in: wp.array2d[float],
+  # Data out:
+  act_dot_out: wp.array2d[float],
+):
+  worldid = wp.tid()
+  frequency = wp.static(2.0 * wp.pi) * ctrl_in[worldid, 0]
+  act_dot_out[worldid, 0] = -act_in[worldid, 1] * frequency
+  act_dot_out[worldid, 1] = act_in[worldid, 0] * frequency
+
+
 class ForwardTest(parameterized.TestCase):
   @parameterized.product(xml=["humanoid/humanoid.xml", "pendula.xml"])
   def test_fwd_velocity(self, xml):
@@ -1521,11 +1541,6 @@ class ForwardTest(parameterized.TestCase):
     </mujoco>
     """
 
-    @wp.kernel
-    def _set_ctrl(ctrl_out: wp.array2d[float]):
-      worldid = wp.tid()
-      ctrl_out[worldid, 0] = 2.0
-
     def my_control(m, d):
       wp.launch(_set_ctrl, dim=(d.nworld,), outputs=[d.ctrl])
 
@@ -1546,17 +1561,6 @@ class ForwardTest(parameterized.TestCase):
   )
   def test_act_dyn_callback(self, frequency, timestamp):
     """Tests act_dyn_callback with a harmonic oscillator."""
-
-    @wp.kernel
-    def _oscillator_act_dot(
-      act_in: wp.array2d[float],
-      ctrl_in: wp.array2d[float],
-      act_dot_out: wp.array2d[float],
-    ):
-      worldid = wp.tid()
-      frequency = wp.static(2.0 * wp.pi) * ctrl_in[worldid, 0]
-      act_dot_out[worldid, 0] = -act_in[worldid, 1] * frequency
-      act_dot_out[worldid, 1] = act_in[worldid, 0] * frequency
 
     def oscillator(m, d):
       wp.launch(

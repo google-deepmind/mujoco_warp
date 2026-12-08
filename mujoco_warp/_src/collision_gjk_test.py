@@ -34,6 +34,206 @@ from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec12
 
 
+@wp.kernel(enable_backward=False)
+def _ccd_kernel(
+  # Model:
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  mesh_vertadr: wp.array[int],
+  mesh_vertnum: wp.array[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_polynum: wp.array[int],
+  mesh_polyadr: wp.array[int],
+  mesh_polynormal: wp.array[wp.vec3],
+  mesh_polyvertadr: wp.array[int],
+  mesh_polyvertnum: wp.array[int],
+  mesh_polyvert: wp.array[int],
+  mesh_polymapadr: wp.array[int],
+  mesh_polymapnum: wp.array[int],
+  mesh_polymap: wp.array[int],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  # In:
+  gid1: int,
+  gid2: int,
+  use_pos1: bool,
+  pos1: wp.vec3,
+  use_mat1: bool,
+  mat1: wp.mat33,
+  use_pos2: bool,
+  pos2: wp.vec3,
+  use_mat2: bool,
+  mat2: wp.mat33,
+  margin: float,
+  multiccd: bool,
+  warn_overflow: bool,
+  iterations: int,
+  tolerance: wp.array[float],
+  vert: wp.array[wp.vec3],
+  vert_index: wp.array[int],
+  face: wp.array[int],
+  face_pr: wp.array[wp.vec3],
+  face_norm2: wp.array[float],
+  horizon: wp.array[int],
+  polygon: wp.array[wp.vec3],
+  clipped: wp.array[wp.vec3],
+  pnormal: wp.array[wp.vec3],
+  pdist: wp.array[float],
+  idx1: wp.array[int],
+  idx2: wp.array[int],
+  n1: wp.array[wp.vec3],
+  n2: wp.array[wp.vec3],
+  edge: wp.array[wp.vec3],
+  endvert: wp.array[wp.vec3],
+  face1: wp.array[wp.vec3],
+  face2: wp.array[wp.vec3],
+  # Data out:
+  overflow_out: wp.array[int],
+  # Out:
+  dist_out: wp.array[float],
+  ncon_out: wp.array[int],
+  pos_out: wp.array[wp.vec3],
+  w1_out: wp.array[wp.vec3],
+  w2_out: wp.array[wp.vec3],
+  dists_out: wp.array[float],
+):
+  worldid = wp.tid()
+
+  geom1 = Geom()
+  geom1.index = -1
+  geomtype1 = geom_type[gid1]
+  if use_pos1:
+    geom1.pos = pos1
+  else:
+    geom1.pos = geom_xpos_in[worldid, gid1]
+  if use_mat1:
+    geom1.rot = mat1
+  else:
+    geom1.rot = quat_to_mat(geom_xquat_in[worldid, gid1])
+  geom1.size = geom_size[worldid % geom_size.shape[0], gid1]
+  geom1.margin = margin
+  geom1.graphadr = -1
+  geom1.mesh_polyadr = -1
+
+  dataid1 = geom_dataid[0, gid1]  # kernel_analyzer: off
+  if dataid1 >= 0 and geom_type[gid1] == GeomType.MESH:
+    geom1.vertadr = mesh_vertadr[dataid1]
+    geom1.vertnum = mesh_vertnum[dataid1]
+    geom1.mesh_polynum = mesh_polynum[dataid1]
+    geom1.mesh_polyadr = mesh_polyadr[dataid1]
+    geom1.vert = mesh_vert
+    geom1.mesh_polynormal = mesh_polynormal
+    geom1.mesh_polyvertadr = mesh_polyvertadr
+    geom1.mesh_polyvertnum = mesh_polyvertnum
+    geom1.mesh_polyvert = mesh_polyvert
+    geom1.mesh_polymapadr = mesh_polymapadr
+    geom1.mesh_polymapnum = mesh_polymapnum
+    geom1.mesh_polymap = mesh_polymap
+
+  geom2 = Geom()
+  geom2.index = -1
+  geomtype2 = geom_type[gid2]
+  if use_pos2:
+    geom2.pos = pos2
+  else:
+    geom2.pos = geom_xpos_in[worldid, gid2]
+  if use_mat2:
+    geom2.rot = mat2
+  else:
+    geom2.rot = quat_to_mat(geom_xquat_in[worldid, gid2])
+  geom2.size = geom_size[worldid % geom_size.shape[0], gid2]
+  geom2.margin = margin
+  geom2.graphadr = -1
+  geom2.mesh_polyadr = -1
+
+  dataid2 = geom_dataid[0, gid2]  # kernel_analyzer: off
+  if dataid2 >= 0 and geom_type[gid2] == GeomType.MESH:
+    geom2.vertadr = mesh_vertadr[dataid2]
+    geom2.vertnum = mesh_vertnum[dataid2]
+    geom2.mesh_polynum = mesh_polynum[dataid2]
+    geom2.mesh_polyadr = mesh_polyadr[dataid2]
+    geom2.vert = mesh_vert
+    geom2.mesh_polynormal = mesh_polynormal
+    geom2.mesh_polyvertadr = mesh_polyvertadr
+    geom2.mesh_polyvertnum = mesh_polyvertnum
+    geom2.mesh_polyvert = mesh_polyvert
+    geom2.mesh_polymapadr = mesh_polymapadr
+    geom2.mesh_polymapnum = mesh_polymapnum
+    geom2.mesh_polymap = mesh_polymap
+
+  (
+    dist,
+    ncon,
+    x1,
+    x2,
+    idx,
+  ) = ccd(
+    tolerance[0],
+    1.0e30,
+    iterations,
+    iterations,
+    geom1,
+    geom2,
+    geomtype1,
+    geomtype2,
+    geom1.pos,
+    geom2.pos,
+    vert,
+    vert_index,
+    face,
+    face_pr,
+    face_norm2,
+    horizon,
+    warn_overflow,
+    worldid,
+    overflow_out,
+  )
+
+  if multiccd and idx >= 0:
+    ncon, witness1, witness2, dists = multicontact(
+      polygon,
+      clipped,
+      pnormal,
+      pdist,
+      idx1,
+      idx2,
+      n1,
+      n2,
+      edge,
+      endvert,
+      face1,
+      face2,
+      vert,
+      vert_index,
+      face[idx],
+      x1,
+      x2,
+      dist,
+      geom1,
+      geom2,
+      geomtype1,
+      geomtype2,
+    )
+    dist_out[0] = dist
+    ncon_out[0] = ncon
+    pos_out[0] = witness1[0]
+    pos_out[1] = witness2[0]
+    for i in range(ncon):
+      w1_out[i] = witness1[i]
+      w2_out[i] = witness2[i]
+      dists_out[i] = dists[i]
+  else:
+    dist_out[0] = dist
+    ncon_out[0] = ncon
+    pos_out[0] = x1
+    pos_out[1] = x2
+    w1_out[0] = x1
+    w2_out[0] = x2
+    dists_out[0] = dist
+
+
 def _geom_dist(
   m: Model,
   d: Data,
@@ -75,194 +275,6 @@ def _geom_dist(
   multiccd_face1 = wp.empty(npolygonmax, dtype=wp.vec3)
   multiccd_face2 = wp.empty(npolygonmax, dtype=wp.vec3)
 
-  @wp.kernel(module="unique", enable_backward=False)
-  def _ccd_kernel(
-    # Model:
-    geom_type: wp.array[int],
-    geom_dataid: wp.array2d[int],
-    geom_size: wp.array2d[wp.vec3],
-    mesh_vertadr: wp.array[int],
-    mesh_vertnum: wp.array[int],
-    mesh_vert: wp.array[wp.vec3],
-    mesh_polynum: wp.array[int],
-    mesh_polyadr: wp.array[int],
-    mesh_polynormal: wp.array[wp.vec3],
-    mesh_polyvertadr: wp.array[int],
-    mesh_polyvertnum: wp.array[int],
-    mesh_polyvert: wp.array[int],
-    mesh_polymapadr: wp.array[int],
-    mesh_polymapnum: wp.array[int],
-    mesh_polymap: wp.array[int],
-    # Data in:
-    geom_xpos_in: wp.array2d[wp.vec3],
-    geom_xquat_in: wp.array2d[wp.quat],
-    # In:
-    gid1: int,
-    gid2: int,
-    iterations: int,
-    tolerance: wp.array[float],
-    vert: wp.array[wp.vec3],
-    vert_index: wp.array[int],
-    face: wp.array[int],
-    face_pr: wp.array[wp.vec3],
-    face_norm2: wp.array[float],
-    horizon: wp.array[int],
-    polygon: wp.array[wp.vec3],
-    clipped: wp.array[wp.vec3],
-    pnormal: wp.array[wp.vec3],
-    pdist: wp.array[float],
-    idx1: wp.array[int],
-    idx2: wp.array[int],
-    n1: wp.array[wp.vec3],
-    n2: wp.array[wp.vec3],
-    edge: wp.array[wp.vec3],
-    endvert: wp.array[wp.vec3],
-    face1: wp.array[wp.vec3],
-    face2: wp.array[wp.vec3],
-    # Data out:
-    overflow_out: wp.array[int],
-    # Out:
-    dist_out: wp.array[float],
-    ncon_out: wp.array[int],
-    pos_out: wp.array[wp.vec3],
-    w1_out: wp.array[wp.vec3],
-    w2_out: wp.array[wp.vec3],
-    dists_out: wp.array[float],
-  ):
-    worldid = wp.tid()
-
-    geom1 = Geom()
-    geom1.index = -1
-    geomtype1 = geom_type[gid1]
-    if wp.static(pos1 == None):
-      geom1.pos = geom_xpos_in[worldid, gid1]
-    else:
-      geom1.pos = pos1
-    if wp.static(mat1 == None):
-      geom1.rot = quat_to_mat(geom_xquat_in[worldid, gid1])
-    else:
-      geom1.rot = mat1
-    geom1.size = geom_size[worldid % geom_size.shape[0], gid1]
-    geom1.margin = margin
-    geom1.graphadr = -1
-    geom1.mesh_polyadr = -1
-
-    dataid1 = geom_dataid[0, gid1]  # kernel_analyzer: off
-    if dataid1 >= 0 and geom_type[gid1] == GeomType.MESH:
-      geom1.vertadr = mesh_vertadr[dataid1]
-      geom1.vertnum = mesh_vertnum[dataid1]
-      geom1.mesh_polynum = mesh_polynum[dataid1]
-      geom1.mesh_polyadr = mesh_polyadr[dataid1]
-      geom1.vert = mesh_vert
-      geom1.mesh_polynormal = mesh_polynormal
-      geom1.mesh_polyvertadr = mesh_polyvertadr
-      geom1.mesh_polyvertnum = mesh_polyvertnum
-      geom1.mesh_polyvert = mesh_polyvert
-      geom1.mesh_polymapadr = mesh_polymapadr
-      geom1.mesh_polymapnum = mesh_polymapnum
-      geom1.mesh_polymap = mesh_polymap
-
-    geom2 = Geom()
-    geom2.index = -1
-    geomtype2 = geom_type[gid2]
-    if wp.static(pos2 == None):
-      geom2.pos = geom_xpos_in[worldid, gid2]
-    else:
-      geom2.pos = pos2
-    if wp.static(mat2 == None):
-      geom2.rot = quat_to_mat(geom_xquat_in[worldid, gid2])
-    else:
-      geom2.rot = mat2
-    geom2.size = geom_size[worldid % geom_size.shape[0], gid2]
-    geom2.margin = margin
-    geom2.graphadr = -1
-    geom2.mesh_polyadr = -1
-
-    dataid2 = geom_dataid[0, gid2]  # kernel_analyzer: off
-    if dataid2 >= 0 and geom_type[gid2] == GeomType.MESH:
-      geom2.vertadr = mesh_vertadr[dataid2]
-      geom2.vertnum = mesh_vertnum[dataid2]
-      geom2.mesh_polynum = mesh_polynum[dataid2]
-      geom2.mesh_polyadr = mesh_polyadr[dataid2]
-      geom2.vert = mesh_vert
-      geom2.mesh_polynormal = mesh_polynormal
-      geom2.mesh_polyvertadr = mesh_polyvertadr
-      geom2.mesh_polyvertnum = mesh_polyvertnum
-      geom2.mesh_polyvert = mesh_polyvert
-      geom2.mesh_polymapadr = mesh_polymapadr
-      geom2.mesh_polymapnum = mesh_polymapnum
-      geom2.mesh_polymap = mesh_polymap
-
-    (
-      dist,
-      ncon,
-      x1,
-      x2,
-      idx,
-    ) = ccd(
-      tolerance[0],
-      1.0e30,
-      iterations,
-      iterations,
-      geom1,
-      geom2,
-      geomtype1,
-      geomtype2,
-      geom1.pos,
-      geom2.pos,
-      vert,
-      vert_index,
-      face,
-      face_pr,
-      face_norm2,
-      horizon,
-      wp.static(warn_overflow),
-      worldid,
-      overflow_out,
-    )
-
-    if multiccd and idx >= 0:
-      ncon, witness1, witness2, dists = multicontact(
-        polygon,
-        clipped,
-        pnormal,
-        pdist,
-        idx1,
-        idx2,
-        n1,
-        n2,
-        edge,
-        endvert,
-        face1,
-        face2,
-        vert,
-        vert_index,
-        face[idx],
-        x1,
-        x2,
-        dist,
-        geom1,
-        geom2,
-        geomtype1,
-        geomtype2,
-      )
-      dist_out[0] = dist
-      ncon_out[0] = ncon
-      pos_out[0] = witness1[0]
-      pos_out[1] = witness2[0]
-      for i in range(ncon):
-        w1_out[i] = witness1[i]
-        w2_out[i] = witness2[i]
-        dists_out[i] = dists[i]
-    else:
-      dist_out[0] = dist
-      ncon_out[0] = ncon
-      pos_out[0] = x1
-      pos_out[1] = x2
-      w1_out[0] = x1
-      w2_out[0] = x2
-      dists_out[0] = dist
-
   dist_out = wp.full(1, wp.inf, dtype=float)
   ncon_out = wp.full(1, -1, dtype=int)
   pos_out = wp.full(2, wp.vec3(wp.inf), dtype=wp.vec3)
@@ -292,6 +304,17 @@ def _geom_dist(
       d.geom_xquat,
       gid1,
       gid2,
+      pos1 is not None,
+      wp.vec3(0.0) if pos1 is None else pos1,
+      mat1 is not None,
+      wp.mat33(0.0) if mat1 is None else mat1,
+      pos2 is not None,
+      wp.vec3(0.0) if pos2 is None else pos2,
+      mat2 is not None,
+      wp.mat33(0.0) if mat2 is None else mat2,
+      float(margin),
+      bool(multiccd),
+      bool(warn_overflow),
       m.opt.ccd_iterations,
       m.opt.ccd_tolerance,
       epa_vert,
