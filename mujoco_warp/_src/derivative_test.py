@@ -1936,6 +1936,7 @@ class DerivativeTest(parameterized.TestCase):
 
     d.qacc_smooth.fill_(wp.inf)
     d.efm_K_val.fill_(wp.inf)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     # Verify efm_K_val matches MuJoCo C exactly
@@ -1998,6 +1999,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc_smooth.fill_(wp.inf)
     d.efm_K_val.fill_(wp.inf)
     d.efm_c.fill_(wp.inf)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     self.assertGreater(m.nefmK, 0)
@@ -2088,6 +2090,7 @@ class DerivativeTest(parameterized.TestCase):
     for arr in (d.efm_K_val, d.qHLD, d.efm_c, d.qfrc_damper, d.qacc_smooth, d.qacc):
       arr.fill_(wp.inf)
 
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     scale = h * h + h * damping
@@ -2282,6 +2285,7 @@ class DerivativeTest(parameterized.TestCase):
 
     d.qfrc_spring.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     qfrc_spring = d.qfrc_spring.numpy()
@@ -2714,6 +2718,7 @@ class DerivativeTest(parameterized.TestCase):
 
     d.qfrc_spring.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
     nacon = int(d.nacon.numpy()[0])
     con_worldid = d.contact.worldid.numpy()[:nacon]
@@ -4078,6 +4083,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
 
     mujoco.mj_forward(mjm, mjd)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     _assert_eq(d.efm_K_val.numpy()[0], mjd.efm_K_val, "efm_K_val")
@@ -4126,6 +4132,7 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
 
     mujoco.mj_forward(mjm, mjd)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     _assert_eq(d.efm_c.numpy()[0], mjd.efm_c, "efm_c")
@@ -4172,6 +4179,7 @@ class DerivativeTest(parameterized.TestCase):
     d.efm_c.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
 
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
     efm_K_val = d.efm_K_val.numpy()
     efm_c = d.efm_c.numpy()
@@ -5636,6 +5644,7 @@ class DerivativeTest(parameterized.TestCase):
 
     d.qacc_smooth.fill_(wp.inf)
     d.qacc.fill_(wp.inf)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     qacc_smooth = d.qacc_smooth.numpy()
@@ -5690,6 +5699,7 @@ class DerivativeTest(parameterized.TestCase):
 
     d.qacc_smooth.fill_(wp.inf)
     d.qacc.fill_(wp.inf)
+    m.opt.run_qacc_smooth = True
     mjw.forward(m, d)
 
     qacc_smooth = d.qacc_smooth.numpy()

@@ -1606,11 +1606,18 @@ class ForwardTest(parameterized.TestCase):
       {"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
       {"opt.enableflags": EnableBit.SLEEP},
       {"opt.solver": SolverType.CG},
+      {"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG},
       {"opt.disableflags": DisableBit.WARMSTART},
       {"opt.noslip_iterations": 5},
       {"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP},
       {
         "opt.integrator": IntegratorType.DISCRETE,
+        "opt.noslip_iterations": 5,
+        "opt.enableflags": EnableBit.PRIMALNOSLIP,
+      },
+      {
+        "opt.integrator": IntegratorType.DISCRETE,
+        "opt.solver": SolverType.CG,
         "opt.noslip_iterations": 5,
         "opt.enableflags": EnableBit.PRIMALNOSLIP,
       },
@@ -1650,9 +1657,12 @@ class ForwardTest(parameterized.TestCase):
       nworld=2,
     )
     self.assertEqual(m.opt.run_qacc_smooth, m.opt.integrator != IntegratorType.DISCRETE)
-    # no effect with CG, disabled warmstart, or dual noslip
+    # no effect with non-DISCRETE CG, disabled warmstart, or dual noslip
     skip = (
-      (m.opt.solver == SolverType.NEWTON)
+      (
+        m.opt.solver == SolverType.NEWTON
+        or (m.opt.solver == SolverType.CG and m.opt.integrator == IntegratorType.DISCRETE)
+      )
       and (not (m.opt.disableflags & DisableBit.WARMSTART))
       and (m.opt.noslip_iterations == 0 or bool(m.opt.enableflags & EnableBit.PRIMALNOSLIP))
     )
@@ -1690,13 +1700,14 @@ class ForwardTest(parameterized.TestCase):
       for worldid in range(2):
         _assert_eq(d.qacc.numpy()[worldid], qacc[worldid], f"qacc world {worldid}")
     if skip:
-      for name, arr in (
+      skipped = [
         ("qacc_smooth", d.qacc_smooth),
         ("qLD", d.qLD),
         ("qLDiagInv", d.qLDiagInv),
-        ("qHLD", d.qHLD),
-        ("qHDiagInv", d.qHDiagInv),
-      ):
+      ]
+      if m.opt.solver == SolverType.NEWTON:
+        skipped.extend((("qHLD", d.qHLD), ("qHDiagInv", d.qHDiagInv)))
+      for name, arr in skipped:
         self.assertTrue(np.isinf(arr.numpy()).all(), f"{name} should not be computed")
     else:
       _assert_eq(d.qacc_smooth.numpy(), d_ref.qacc_smooth.numpy(), "qacc_smooth")
@@ -1714,6 +1725,78 @@ class ForwardTest(parameterized.TestCase):
 
     _assert_eq(d.qpos.numpy(), d_ref.qpos.numpy(), "qpos")
     _assert_eq(d.qvel.numpy(), d_ref.qvel.numpy(), "qvel")
+
+  @parameterized.parameters(False, True)
+  def test_run_qacc_smooth_discrete_cg_flex(self, with_rigid_body):
+    """Tests discrete CG qacc_smooth skip on pure-flex and mixed flex+rigid scenes."""
+    rigid_xml = (
+      """
+      <body pos="0.5 0 0.12">
+        <freejoint/>
+        <geom type="sphere" size="0.1" mass="0.2"/>
+      </body>
+      """
+      if with_rigid_body
+      else ""
+    )
+    xml = f"""
+    <mujoco>
+      <option integrator="discrete" solver="CG" iterations="200" tolerance="1e-8" timestep="0.002"/>
+      <worldbody>
+        <geom type="plane" size="5 5 .1"/>
+        {rigid_xml}
+        <flexcomp name="cloth" type="grid" count="4 4 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.08" euler="15 10 0" radius="0.01" dim="2" mass="0.5" dof="full">
+          <contact selfcollide="none"/>
+          <edge equality="true"/>
+          <elasticity young="1e3" poisson="0.2" damping="0.05" elastic2d="bend" thickness="0.01"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2, overrides={"opt.graph_conditional": True})
+    self.assertFalse(m.opt.run_qacc_smooth)
+    self.assertGreater(m.nefmdof, 0)
+    self.assertEqual(3 * m.nefmdof == m.nv, not with_rigid_body)
+
+    # World 0 near ground (contacts + edge equalities), world 1 raised
+    qpos = np.tile(mjd.qpos, (2, 1))
+    d.qpos.assign(qpos.astype(np.float32))
+    d.qacc_warmstart.zero_()
+    d_ref = mjw.put_data(mjm, mjd, nworld=2)
+    wp.copy(d_ref.qpos, d.qpos)
+    d_ref.qacc_warmstart.zero_()
+
+    m.opt.run_qacc_smooth = True
+    mjw.forward(m, d_ref)
+    m.opt.run_qacc_smooth = False
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    if m.efm_chol_active:
+      d.efm_L_val.fill_(wp.inf)
+    d.qHLD.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    self.assertTrue(np.isinf(d.qacc_smooth.numpy()).all())
+    if m.efm_chol_active:
+      self.assertTrue(np.isinf(d.efm_L_val.numpy()).all())
+    if not with_rigid_body:
+      self.assertTrue(np.isinf(d.qHLD.numpy()).all())
+    else:
+      self.assertTrue(np.isfinite(d.qHLD.numpy()).all())
+    # Float32 CG from zero warmstart stops within ~1e-3 of gravity (~10) vs d_ref's qacc_smooth init.
+    np.testing.assert_allclose(d.qacc.numpy(), d_ref.qacc.numpy(), rtol=1e-3, atol=1e-2)
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    m.opt.run_qacc_smooth = True
+    with wp.ScopedCapture() as capture_ref:
+      mjw.step(m, d_ref)
+    for _ in range(5):
+      wp.capture_launch(capture.graph)
+      wp.capture_launch(capture_ref.graph)
+    np.testing.assert_allclose(d.qpos.numpy(), d_ref.qpos.numpy(), rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(d.qvel.numpy(), d_ref.qvel.numpy(), rtol=1e-3, atol=1e-3)
 
   @parameterized.parameters(IntegratorType.EULER, IntegratorType.IMPLICITFAST)
   def test_run_qacc_smooth_inverse(self, integrator):
