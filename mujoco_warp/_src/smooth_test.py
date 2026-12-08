@@ -198,7 +198,7 @@ def _sidesite_wrap_xml(geomtype: str) -> str:
 
 
 def _assert_tendon_parity(mjm, m, d, qpos):
-  """Sets qpos per world, computes tendons with MJWarp and MuJoCo, asserts parity, returns MjDatas."""
+  """Sets qpos per world, runs MJWarp and MuJoCo tendons, asserts parity, returns MjDatas."""
   d.qpos.assign(qpos)
   mjw.kinematics(m, d)
   mjw.com_pos(m, d)
@@ -1883,7 +1883,7 @@ class SmoothTest(parameterized.TestCase):
   # TODO(team): remove version check once mujoco >= 4.0.2 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_tendon_spool_inside_drum(self):
-    """Tests spool+idler when end site moves inside the drum cylinder: skip only if no idler wraps."""
+    """Tests spool+idler when end site enters the drum cylinder: skip only if no idler wraps."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -2719,7 +2719,7 @@ class SmoothTest(parameterized.TestCase):
     ),
   )
   def test_tendon_chain(self, xml, qpos, keyframe):
-    """Tests planar/helical wrapping chains: lift-off, pinch, moving bodies, idlers, and out-of-order."""
+    """Tests wrapping chains: lift-off, pinch, moving bodies, idlers, and out-of-order cases."""
     nworld = 1 if qpos is None else qpos.shape[0]
     mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, keyframe=keyframe)
     mjds = _assert_tendon_parity(mjm, m, d, mjd.qpos[None] if qpos is None else qpos)

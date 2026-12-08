@@ -1996,13 +1996,7 @@ def box_triangle_edge_pair(
     be1[c] = sc * box_size[c]
 
     nseg, w0, _w1 = _segment_weights(be0, be1, te0, te1)
-    if (
-      nseg != 1
-      or w0[0] <= MJ_MINVAL
-      or w0[0] >= 1.0 - MJ_MINVAL
-      or w0[1] <= MJ_MINVAL
-      or w0[1] >= 1.0 - MJ_MINVAL
-    ):
+    if nseg != 1 or w0[0] <= MJ_MINVAL or w0[0] >= 1.0 - MJ_MINVAL or w0[1] <= MJ_MINVAL or w0[1] >= 1.0 - MJ_MINVAL:
       continue
     p = be0 + w0[0] * (be1 - be0)
     q = te0 + w0[1] * (te1 - te0)

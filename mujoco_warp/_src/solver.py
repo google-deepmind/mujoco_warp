@@ -2147,6 +2147,7 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext, tolerance: wp
     m: Model
     d: Data
     ctx: SolverContext
+    tolerance: Optional per-world tolerance override array.
   """
   # mv and jv are pure functions of the search direction, and M and J are
   # constant within a solve, so worlds whose search was kept reuse last
@@ -6264,7 +6265,7 @@ def _JTDACJ_sparse(
 
 
 def _jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min_groups: int = 1) -> int:
-  # CPU occupancy is (1, 1); keep group count independent of nworld for deterministic reduction order.
+  # CPU occupancy is (1, 1); keep group count independent of nworld for deterministic order.
   if not wp.get_device().is_cuda:
     return min_groups
   # Per-world work is sized for capacity and often idle, so cap groups at a few resident waves.

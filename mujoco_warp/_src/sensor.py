@@ -3692,10 +3692,7 @@ def _energy_pos_passive_flex_rod(deterministic: bool = False):
           dw2_1 = (-s1 * om1_0 + c1 * om1_1) - w2_0
 
           dtheta = theta1 - theta0 + dpsi_h
-          energy += (
-            0.5 * (k1 * (dw1_0 * dw1_0 + dw1_1 * dw1_1) + k2 * (dw2_0 * dw2_0 + dw2_1 * dw2_1))
-            + kt * dtheta * dtheta
-          )
+          energy += 0.5 * (k1 * (dw1_0 * dw1_0 + dw1_1 * dw1_1) + k2 * (dw2_0 * dw2_0 + dw2_1 * dw2_1)) + kt * dtheta * dtheta
 
           anc0 = anc1
           t0 = t1

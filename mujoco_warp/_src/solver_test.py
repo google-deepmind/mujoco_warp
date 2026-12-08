@@ -18,10 +18,10 @@
 import contextlib
 import copy
 import dataclasses
-from unittest import mock
 import os
 import re
 import tempfile
+from unittest import mock
 
 import mujoco
 import numpy as np
@@ -2985,13 +2985,15 @@ class SolverTest(parameterized.TestCase):
       d_ill = np.array([1.0, 1.0, 1e-4])
       r_ill = 1.0
     else:
-      A_ill = np.array([
-        [0.80, 0.12, -0.05, 0.02, -0.01],
-        [0.12, 0.65, 0.08, -0.01, 0.03],
-        [-0.05, 0.08, 2.50, 0.10, -0.08],
-        [0.02, -0.01, 0.10, 1.20, 0.15],
-        [-0.01, 0.03, -0.08, 0.15, 0.0365],
-      ])
+      A_ill = np.array(
+        [
+          [0.80, 0.12, -0.05, 0.02, -0.01],
+          [0.12, 0.65, 0.08, -0.01, 0.03],
+          [-0.05, 0.08, 2.50, 0.10, -0.08],
+          [0.02, -0.01, 0.10, 1.20, 0.15],
+          [-0.01, 0.03, -0.08, 0.15, 0.0365],
+        ]
+      )
       b_ill = np.array([15.0, -8.0, 12.0, -5.0, 18.0])
       d_ill = np.array([1.0, 1.0, 0.005, 1e-4, 1e-4])
       r_ill = 95.5
@@ -5028,7 +5030,7 @@ class CompactSolverTest(parameterized.TestCase):
     np.testing.assert_array_equal(d_tst.qpos.numpy()[:, asleep_qpos], qpos_asleep_init)
 
 
-# TODO(team): remove once mujoco >= 4.1.1 is required (4.1.1.dev* sorts below 4.1.1 in check_version).
+# TODO(team): remove once mujoco >= 4.1.1 is required.
 _SKIP_PRIMALNOSLIP = absltest.skipIf(
   not util_pkg.check_version("mujoco>=4.1.1.dev0"),
   "Requires MuJoCo >= 4.1.1",
@@ -5238,7 +5240,7 @@ class ProximalSolverTest(parameterized.TestCase):
     cone=(ConeType.ELLIPTIC, ConeType.PYRAMIDAL),
   )
   def test_proximal_sliding_consistency(self, solver_type, cone):
-    """Sliding contacts match C (with islands) and elliptic sliding normal force is impratio-invariant."""
+    """Sliding contacts match C (with islands) and elliptic normal force is impratio-invariant."""
     # 2-island sliding + sticking scene: Warp matches C (default islands ON).
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -5460,7 +5462,7 @@ class ProximalSolverTest(parameterized.TestCase):
   @_SKIP_PRIMALNOSLIP
   @parameterized.product(cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC), nbody=(10, 20))
   def test_proximal_sleep_compact_large_nv(self, cone, nbody):
-    """Tests compacted proximal solves with nvmax_pad > H_ONE_TILE_MAX in a mixed awake/asleep batch."""
+    """Tests compacted proximal solves with nvmax_pad > H_ONE_TILE_MAX in a mixed sleep batch."""
     resting = "".join(
       f'<body pos="{0.3 * (i % 6) - 0.75} {0.4 + 0.3 * (i // 6)} 0.0499"><freejoint/>'
       '<geom type="box" size="0.05 0.05 0.05" mass="0.2"/></body>'
@@ -5786,7 +5788,7 @@ class ProximalSolverTest(parameterized.TestCase):
     solver_type=(SolverType.NEWTON, SolverType.CG),
   )
   def test_proximal_condim46(self, condim, cone, solver_type):
-    """Tests proximal primal NoSlip on condim 4 and 6 contacts (tangential, torsional, rolling) vs C."""
+    """Tests proximal primal NoSlip on condim 4 and 6 contacts vs C."""
     xml = f"""
     <mujoco>
       <option timestep="0.002" integrator="discrete" iterations="200" tolerance="1e-6"
@@ -5891,7 +5893,7 @@ class ProximalSolverTest(parameterized.TestCase):
 
     mjd.xfrc_applied[1:5, 0] = 1.5
     mujoco.mj_forward(mjm, mjd)
-    # float32 CG reaches ~1.5% variance vs float64 C on stiff pyramidal contacts even without proximal
+    # float32 CG has ~1.5% variance vs float64 C on stiff pyramidal contacts even without proximal
     tol = 2e-2 if solver_type == SolverType.CG else 1.5e-3
     _assert_eq(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, "large_nv.qfrc_c", tol=tol)
     qa = d.qacc.numpy()[0]
@@ -5899,8 +5901,8 @@ class ProximalSolverTest(parameterized.TestCase):
     for b in range(4):
       self.assertLess(abs((float(qa[6 * b]) - 0.05 * float(qa[6 * b + 4])) * dt), 1e-5)
     if solver_type == SolverType.NEWTON and cone == ConeType.PYRAMIDAL:
-      # Back corners sit on the pyramidal facet (f3 == 0), so Warp without predictor exits at outer=2
-      # with smaller contact slip than C (outer=4); at noslip_tolerance=0 both reach the same fixed point.
+      # Back corners sit on the pyramidal facet (f3 == 0), so Warp without predictor exits early
+      # with smaller contact slip than C; at noslip_tolerance=0 both reach the same fixed point.
       mjm0, mjd0, m0, d0 = test_data.fixture(
         xml=f"""
         <mujoco>
@@ -5999,7 +6001,7 @@ class ProximalSolverTest(parameterized.TestCase):
     iterations=(2, 100),
   )
   def test_proximal_repro_cap2_newton(self, jacobian, noslip_iterations, iterations):
-    """Post-shift Newton solve keeps qfrc_constraint == J^T f, respects iteration cap, and matches C solution."""
+    """Post-shift Newton solve keeps qfrc_constraint == J^T f, honors iter cap, and matches C."""
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -6079,7 +6081,7 @@ class ProximalSolverTest(parameterized.TestCase):
   @_SKIP_PRIMALNOSLIP
   @parameterized.parameters(SolverType.NEWTON, SolverType.CG)
   def test_proximal_alpha_zero_no_niter_increment(self, solver_type):
-    """alpha == 0.0 does not falsely increment solver_niter at opt.iterations=1."""
+    """Alpha == 0.0 does not falsely increment solver_niter at opt.iterations=1."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -6142,7 +6144,7 @@ class ProximalSolverTest(parameterized.TestCase):
   @_SKIP_PRIMALNOSLIP
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
   def test_proximal_need_polish_incremental_and_search_unchanged(self, jacobian):
-    """Incremental Newton need_polish rebuilds qfrc/grad/search and leaves converged worlds untouched."""
+    """Incremental Newton need_polish rebuilds qfrc/grad/search and leaves done worlds untouched."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -6242,7 +6244,7 @@ class ProximalSolverTest(parameterized.TestCase):
 
   @_SKIP_PRIMALNOSLIP
   def test_proximal_cg_shared_update(self):
-    """Shared CG update (proximal=True) uses HZ+ beta >= 0 and skips niter increment on alpha == 0."""
+    """Shared CG update (proximal=True) uses HZ+ beta >= 0 and skips niter++ on alpha == 0."""
     solver_niter = wp.zeros(3, dtype=int)
     nsolving = wp.array([3], dtype=int)
     done = wp.zeros(3, dtype=bool)
@@ -6277,7 +6279,8 @@ class ProximalSolverTest(parameterized.TestCase):
       block_dim=32,
     )
 
-    # World 0: HZ beta = 1.0; World 1: negative beta_hz = -4.0 clamped to 0 (HZ+); World 2: alpha == 0 exits without niter++
+    # World 0: HZ beta = 1.0; World 1: negative beta_hz = -4.0 clamped to 0 (HZ+);
+    # World 2: alpha == 0 exits without incrementing niter.
     np.testing.assert_allclose(search.numpy()[0], [-2.0, -5.5], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(search.numpy()[1], [-4.0, -4.0], rtol=1e-5, atol=1e-5)
     np.testing.assert_array_equal(solver_niter.numpy(), [1, 1, 0])
@@ -6286,7 +6289,7 @@ class ProximalSolverTest(parameterized.TestCase):
 
   @_SKIP_PRIMALNOSLIP
   def test_proximal_sparse_tiles_zero_change_polish(self):
-    """Sparse-tile (nv > 96, not tile-full) zero-change polish reuses hfactor and leaves skipped worlds untouched."""
+    """Sparse-tile (nv > 96, not tile-full) zero-change polish reuses hfactor and skips done."""
     bodies = "".join(
       f'<body name="b{i}" pos="{i * 0.15} 0 {0.049 if i < 4 else 0.5}"><freejoint/>'
       f'<geom type="box" size="0.04 0.04 0.05" mass="0.5" friction="0.6 0.2 0.01"/></body>'
@@ -6354,7 +6357,7 @@ class ProximalSolverTest(parameterized.TestCase):
 
   @_SKIP_PRIMALNOSLIP
   def test_proximal_newton_zero_tol_negative_decrement(self):
-    """Negative float32 newton_decrement roundoff is clamped to 0 so tolerance == 0 does not stop early."""
+    """Negative float32 newton_decrement roundoff clamps to 0 so tolerance == 0 does not exit."""
     done = wp.zeros(1, dtype=bool)
     nsolving = wp.array([1], dtype=int)
     wp.launch(
@@ -6466,7 +6469,7 @@ class ProximalSolverTest(parameterized.TestCase):
     ("ifast_compact_pyr", mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.PYRAMIDAL, False),
   )
   def test_proximal_sleep_asleep_M_nan(self, integrator, jacobian, cone, blocked_cholesky):
-    """NaN in frozen M of asleep trees under sleep + primalnoslip must not poison awake or asleep DOFs."""
+    """NaN in frozen M of asleep trees under sleep + primalnoslip must not poison any DOFs."""
     if blocked_cholesky:
       asleep_bodies = "\n".join(
         f'<body name="p{i}" pos="{i * 0.5} 0 2"><joint axis="0 1 0"/>'

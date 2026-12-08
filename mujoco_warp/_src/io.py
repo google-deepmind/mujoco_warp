@@ -850,9 +850,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # TODO(team): remove version check once mujoco >= 4.0.2 is required.
   if util_pkg.check_version("mujoco>=4.0.2"):
-    perspective_distorted = (mjm.cam_projection == mujoco.mjtProjection.mjPROJ_PERSPECTIVE) & (
-      mjm.cam_distortion != 0
-    ).any(axis=1)
+    perspective_distorted = (mjm.cam_projection == mujoco.mjtProjection.mjPROJ_PERSPECTIVE) & (mjm.cam_distortion != 0).any(
+      axis=1
+    )
     if perspective_distorted.any():
       raise NotImplementedError("Perspective camera lens distortion is not supported.")
 

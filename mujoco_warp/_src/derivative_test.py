@@ -2317,7 +2317,7 @@ class DerivativeTest(parameterized.TestCase):
       np.testing.assert_allclose(qfrc_spring[w, :12], mjd.qfrc_spring[:12], rtol=5e-4, atol=5e-4 * lumped_scale)
       lumped_acc_scale = max(1.0, float(np.abs(mjd.qacc_smooth[:12]).max()))
       np.testing.assert_allclose(qacc_smooth[w, :12], mjd.qacc_smooth[:12], rtol=5e-4, atol=5e-4 * lumped_acc_scale)
-      # Verify boxTriangle actually produces multi-contact duplicates (mult > 1) and matches C scales.
+      # Verify boxTriangle produces multi-contact duplicates (mult > 1) and matches C scales.
       c_lumped_scales = []
       c_lumped_pairs = {}
       c_vert_scales = []
@@ -2352,10 +2352,7 @@ class DerivativeTest(parameterized.TestCase):
       w_vert_scales = [
         float(con_scale[i])
         for i in range(nacon)
-        if con_worldid[i] == w
-        and con_nnz[i] > 0
-        and vert_sheet_id in con_flex[i].tolist()
-        and (con_vert[i] >= 0).any()
+        if con_worldid[i] == w and con_nnz[i] > 0 and vert_sheet_id in con_flex[i].tolist() and (con_vert[i] >= 0).any()
       ]
       self.assertNotEmpty(c_vert_scales)
       self.assertEqual(len(w_vert_scales), len(c_vert_scales))
@@ -2377,7 +2374,7 @@ class DerivativeTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_spring[0], qfrc_spring[1]))
-      # Verify batched body_mass produces distinct per-world flex_dyn_mass stiffness (1.5x in world 1).
+      # Verify batched body_mass yields distinct flex_dyn_mass stiffness (1.5x in world 1).
       w0_vert = sorted(
         float(con_scale[i])
         for i in range(nacon)
@@ -2409,7 +2406,8 @@ class DerivativeTest(parameterized.TestCase):
     flex[:ncon] = [[-1, lumped_id], [-1, lumped_id], [-1, lumped_id], [-1, lumped_id]]
     dist[:ncon] = [-0.002, -0.002, -0.002, -0.002]
     frame[:ncon] = np.eye(3, dtype=np.float32)
-    # Contiguous layout matching C's contactPairMultiplicity scan: [elem 0, elem 0, elem 1, elem 0 (CONSTRAINT)].
+    # Contiguous layout matching C's contactPairMultiplicity scan:
+    # [elem 0, elem 0, elem 1, elem 0 (CONSTRAINT)].
     elem[:ncon] = [[-1, 0], [-1, 0], [-1, 1], [-1, 0]]
     pos[:ncon] = [[0.05, 0.05, 0.0], [0.05, 0.05, 0.0], [0.2, 0.05, 0.0], [0.05, 0.05, 0.0]]
     ctype[:ncon] = [
@@ -2731,13 +2729,13 @@ class DerivativeTest(parameterized.TestCase):
     for w in range(nworld):
       mjd.qpos[:] = d.qpos.numpy()[w]
       mujoco.mj_forward(mjm, mjd)
-      # Bottom face of 8x8x2 pad has 64 > MJ_MAXCONPAIR(50) plane-vertex contacts; none dropped by FPS
+      # Bottom face of 8x8x2 pad has 64 > MJ_MAXCONPAIR(50) contacts; none dropped by FPS
       w_plane_ncon = int(np.sum((con_worldid == w) & (con_geom[:, 0] == 0) & (con_flex[:, 1] == 0)))
       c_plane_ncon = int(np.sum((mjd.contact.geom[: mjd.ncon, 0] == 0) & (mjd.contact.flex[: mjd.ncon, 1] == 0)))
       self.assertGreater(c_plane_ncon, 50)
       self.assertEqual(w_plane_ncon, c_plane_ncon)
 
-      # Mixed passive trilinear vs non-passive standard 2D flex-flex contacts have positive stiffness
+      # Mixed passive trilinear vs non-passive 2D flex-flex contacts have positive stiffness
       w_ff_scales = [
         float(scales[cid * stride])
         for cid in np.nonzero((con_worldid == w) & (con_flex[:, 0] >= 0) & (con_flex[:, 1] >= 0))[0]
@@ -2768,7 +2766,7 @@ class DerivativeTest(parameterized.TestCase):
     nworld=(1, 2),
   )
   def test_eff_contact_gpu_aggregation(self, solver, nworld):
-    """Tests GPU support-group passive contact aggregation parity, compression, and mixed worklists."""
+    """Tests GPU support-group passive contact aggregation, compression, and mixed worklists."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -7171,9 +7169,7 @@ class DerivativeTest(parameterized.TestCase):
     out_ok = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
     derivative.eff_prec(m, d, out_ok, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
     out_noblk = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
-    derivative.eff_prec(
-      m, d, out_noblk, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=wp.zeros_like(blk_act)
-    )
+    derivative.eff_prec(m, d, out_noblk, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=wp.zeros_like(blk_act))
 
     # Corrupt s0's diagonal in d.qH (without touching d.qHLD/qHDiagInv) so _eff_tree_blk_factor
     # fails Cholesky on s0 and sets tree_blk_active[w, bi_s0] = False while s1 stays active.

@@ -1171,8 +1171,8 @@ class Option:
     run_qacc_smooth: if False (default for DISCRETE, True otherwise), the Newton solver (and
       DISCRETE CG, except CG with 1D bending rods keeps computing qacc_smooth) starts every world
       from qacc_warmstart and the step skips computing qacc_smooth (left stale) and unused
-      factorizations; ignored with non-DISCRETE CG, disabled warmstart, dual noslip, or zero njmax
-      or iterations
+      factorizations; ignored with non-DISCRETE CG, disabled warmstart, dual noslip, IPC, or zero
+      njmax or iterations
     contact_sensor_maxmatch: max number of contacts considered by contact sensor matching criteria
                              contacts matched after this value is exceded will be ignored
     warn_overflow: overflow warning bitmask (OverflowType)

@@ -4824,6 +4824,7 @@ def skip_qacc_smooth(m: Model, d: Data) -> bool:
       or (m.opt.solver == SolverType.CG and m.opt.integrator == IntegratorType.DISCRETE and m.nflexrodhinge == 0)
     )
     and (not (m.opt.disableflags & DisableBit.WARMSTART))
+    and (not (m.opt.enableflags & EnableBit.IPC))
     and (m.opt.noslip_iterations == 0 or bool(m.opt.enableflags & EnableBit.PRIMALNOSLIP))
     and (m.opt.iterations > 0)
     and (d.njmax > 0)
@@ -5631,9 +5632,7 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
       wind = -sgn * (wrapprm + (qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr]))
 
       # wind from the first site, the hinge angle selects the number of turns
-      length_geomgeom, geom_pnt0, geom_pnt1 = util_misc.wrap_spool(
-        site_pnt0, site_pnt1, geom_xpos, geom_xmat, geomsize, wind
-      )
+      length_geomgeom, geom_pnt0, geom_pnt1 = util_misc.wrap_spool(site_pnt0, site_pnt1, geom_xpos, geom_xmat, geomsize, wind)
     else:
       # find wrap object sidesite (if it exists)
       sideid = int(wp.round(wrapprm))
@@ -5991,7 +5990,7 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
           else:
             dentry = anchor * (rdrum / wp.sqrt(sqlen0))
 
-          # arc on the drum: the winding angle less the angles from the anchor to the entry point and
+          # arc on the drum: winding angle less the angles from the anchor to the entry point and
           # from the exit point to the center of the first idler
           a_entry = wp.atan2(anchor[0] * dentry[1] - anchor[1] * dentry[0], wp.dot(anchor, dentry))
           a_exit = wp.atan2(dexit[0] * ref[1] - dexit[1] * ref[0], wp.dot(dexit, ref))

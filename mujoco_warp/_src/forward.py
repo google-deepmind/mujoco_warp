@@ -3996,9 +3996,7 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   _energy_pos(m, d, skip_sensor)
 
   efm_con = (
-    passive.build_efm_con(m, d)
-    if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m)
-    else None
+    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
   )
   fwd_velocity(
     m,
@@ -4087,9 +4085,7 @@ def step1(m: Model, d: Data):
 def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
   efm_con = (
-    passive.build_efm_con(m, d)
-    if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m)
-    else None
+    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
   )
   fwd_actuation(m, d)
   fwd_acceleration(m, d, efm_con=efm_con)

@@ -2648,6 +2648,7 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(seg[py, px_behind], [behind_id, int(mjw.ObjType.GEOM)])
     self.assertLess(depth[py, px_behind], 0.0)
 
+
 if __name__ == "__main__":
   wp.init()
   absltest.main()

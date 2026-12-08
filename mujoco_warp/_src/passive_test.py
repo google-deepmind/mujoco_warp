@@ -750,7 +750,7 @@ class PassiveTest(parameterized.TestCase):
       _assert_eq(qfrc_spring[w], mjd.qfrc_spring, f"qfrc_spring_world_{w}")
       _assert_eq(qfrc_damper[w], mjd.qfrc_damper, f"qfrc_damper_world_{w}")
       _assert_eq(qfrc_passive[w], mjd.qfrc_passive, f"qfrc_passive_world_{w}")
-    if nworld == 2 and not disableflags & DisableBit.SPRING:
+    if nworld == 2 and not (disableflags & DisableBit.SPRING):
       self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
 
   def test_tendon_cable_overflow(self):

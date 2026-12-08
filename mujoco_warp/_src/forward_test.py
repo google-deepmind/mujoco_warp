@@ -1877,10 +1877,7 @@ class ForwardTest(parameterized.TestCase):
     self.assertEqual(m.opt.run_qacc_smooth, m.opt.integrator != IntegratorType.DISCRETE)
     # no effect with non-DISCRETE CG, disabled warmstart, or dual noslip
     skip = (
-      (
-        m.opt.solver == SolverType.NEWTON
-        or (m.opt.solver == SolverType.CG and m.opt.integrator == IntegratorType.DISCRETE)
-      )
+      (m.opt.solver == SolverType.NEWTON or (m.opt.solver == SolverType.CG and m.opt.integrator == IntegratorType.DISCRETE))
       and (not (m.opt.disableflags & DisableBit.WARMSTART))
       and (m.opt.noslip_iterations == 0 or bool(m.opt.enableflags & EnableBit.PRIMALNOSLIP))
     )
@@ -1944,6 +1941,8 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qpos.numpy(), d_ref.qpos.numpy(), "qpos")
     _assert_eq(d.qvel.numpy(), d_ref.qvel.numpy(), "qvel")
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(False, True)
   def test_run_qacc_smooth_discrete_cg_flex(self, with_rigid_body):
     """Tests discrete CG qacc_smooth skip on pure-flex and mixed flex+rigid scenes."""
@@ -2002,7 +2001,7 @@ class ForwardTest(parameterized.TestCase):
       self.assertTrue(np.isinf(d.qHLD.numpy()).all())
     else:
       self.assertTrue(np.isfinite(d.qHLD.numpy()).all())
-    # Float32 CG from zero warmstart stops within ~1e-3 of gravity (~10) vs d_ref's qacc_smooth init.
+    # Float32 CG from zero warmstart stops within ~1e-3 of gravity (~10) vs d_ref's init.
     np.testing.assert_allclose(d.qacc.numpy(), d_ref.qacc.numpy(), rtol=1e-3, atol=1e-2)
 
     with wp.ScopedCapture() as capture:

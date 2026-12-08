@@ -6489,7 +6489,7 @@ class FlexFlexCollisionTest(parameterized.TestCase):
     nacon = int(d.nacon.numpy()[0])
     self.assertEqual(nacon, 0, "Expected 0 contacts due to shared body exclusion")
 
-  # TODO(team): remove once mujoco >= 4.0.2 is required (4.0.2.dev* sorts below 4.0.2 in check_version).
+  # TODO(team): remove once mujoco >= 4.0.2 is required.
   @absltest.skipIf(not hasattr(mujoco, "mjtFricMix"), "Requires MuJoCo with mjtFricMix.")
   @parameterized.parameters(
     ("max", (0.64, 0.64, 0.16, 0.09, 0.09)),
@@ -7393,9 +7393,7 @@ class FlexRodBendingTest(parameterized.TestCase):
         self.assertEqual(mjds[w].energy[0], 0.0)
       else:
         self.assertGreater(mjds[w].energy[0], 0.0)
-        np.testing.assert_allclose(
-          energy[w, 0], mjds[w].energy[0], rtol=1e-4, atol=1e-5, err_msg=f"energy world {w}"
-        )
+        np.testing.assert_allclose(energy[w, 0], mjds[w].energy[0], rtol=1e-4, atol=1e-5, err_msg=f"energy world {w}")
 
     if nworld == 2 and not spring:
       self.assertFalse(np.allclose(energy[0, 0], energy[1, 0]))

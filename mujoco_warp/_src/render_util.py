@@ -963,9 +963,7 @@ def create_render_context(
   has_orthographic_camera = any(
     int(mjm.cam_projection[cam_id]) == int(ProjectionType.ORTHOGRAPHIC) for cam_id in active_cam_indices
   )
-  has_lens_distortion = any(
-    int(mjm.cam_projection[cam_id]) == int(ProjectionType.FISHEYE) for cam_id in active_cam_indices
-  )
+  has_lens_distortion = any(int(mjm.cam_projection[cam_id]) == int(ProjectionType.FISHEYE) for cam_id in active_cam_indices)
 
   rc = RenderContext(
     nrender=ncam,

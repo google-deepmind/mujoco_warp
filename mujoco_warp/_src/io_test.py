@@ -1810,7 +1810,7 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.wrap_chain_adr.numpy(), [0])
     self.assertEqual(m.max_wrap_chain, 2)
 
-  # TODO(team): remove once mujoco >= 4.1.1 is required (4.1.1.dev* sorts below 4.1.1 in check_version).
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
     not util_pkg.check_version("mujoco>=4.1.1.dev0"),
     "Requires MuJoCo >= 4.1.1",
@@ -3156,7 +3156,7 @@ class IOTest(parameterized.TestCase):
     ),
   )
   def test_camera_lens_distortion_error(self, body_xml, set_fisheye):
-    """Verify unsupported perspective distortion or fisheye camera sensors raise NotImplementedError."""
+    """Verify unsupported perspective distortion or fisheye sensors raise NotImplementedError."""
     xml = f"<mujoco>{body_xml}</mujoco>"
     mjm = mujoco.MjModel.from_xml_string(xml)
     if set_fisheye:
@@ -3840,7 +3840,7 @@ class IOTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
-  # TODO(team): remove once mujoco >= 4.0.2 is required (4.0.2.dev* sorts below 4.0.2 in check_version).
+  # TODO(team): remove once mujoco >= 4.0.2 is required.
   @absltest.skipIf(not hasattr(mujoco, "mjtFricMix"), "Requires MuJoCo with mjtFricMix.")
   @parameterized.parameters(
     ("max", types.FricMix.MAX, "mjFRICMIX_MAX"),

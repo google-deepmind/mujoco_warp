@@ -3676,7 +3676,7 @@ def _eff_flex_bend_stiff(general_csr: bool, max_records: int, deterministic: boo
       flex_elemedge[ee_base + 2],
     )
     edgeadr = flex_edgeadr[f]
-    np_, patch = passive.shell_bend_patch(elem, eedge, edgeadr, flex_edgeflap)
+    np_, patch = passive.shell_bend_patch(flex_edgeflap, elem, eedge, edgeadr)
 
     vbase = flex_vertadr[f]
     vpos = mat63()
@@ -5726,9 +5726,7 @@ def unpack_efm_con(m: Model, d: Data, efm_con: Optional[tuple] = None):
   )
 
 
-def eff_mul_m_scratch(
-  m: Model, d: Data, efm_con: Optional[tuple] = None
-) -> tuple[Optional[tuple], Optional[tuple]]:
+def eff_mul_m_scratch(m: Model, d: Data, efm_con: Optional[tuple] = None) -> tuple[Optional[tuple], Optional[tuple]]:
   """Builds the eff_mul_m efm_con and flex_scratch arguments.
 
   eff_mul_m allocates them on each call if they are not passed, which is not allowed inside

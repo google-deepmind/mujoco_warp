@@ -1288,7 +1288,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
       if wp.static(rc_static["has_lens_distortion"]):
         if is_fisheye:
-          # Fisheye rays can exceed 90° from the optical axis and do not intersect the planar near plane.
+          # Fisheye rays can exceed 90° from optical axis and miss the planar near plane.
           if wp.static(rc_static["zfar"] > 0.0):
             if -ray_dir_local_cam[2] > 0.0:
               max_cam_dist = wp.static(rc_static["zfar"]) / wp.max(-ray_dir_local_cam[2], 1e-6)

@@ -172,10 +172,12 @@ def _patch_index(patch: vec6i, np_: int, vid: int) -> int:
 
 @wp.func
 def shell_bend_patch(
+  # Model:
+  flex_edgeflap: wp.array[wp.vec2i],
+  # In:
   elem: wp.vec3i,
   eedge: wp.vec3i,
   edgeadr: int,
-  flex_edgeflap: wp.array[wp.vec2i],
 ) -> tuple[int, vec6i]:
   """Collect up to 6 unique local vertex ids of triangle's 2D bending patch."""
   patch = vec6i(elem[0], elem[1], elem[2], -1, -1, -1)
@@ -203,6 +205,7 @@ def shell_bend_patch(
 
 @wp.func
 def shell_bend_edge_grad(
+  # In:
   vpos: mat63,
   np_: int,
   patch: vec6i,
@@ -3474,7 +3477,7 @@ def _flex_bend_mul(check_skip: bool, nv: int, deterministic: bool = False):
       flex_elemedge[ee_base + 2],
     )
     edgeadr = flex_edgeadr[f]
-    np_, patch = shell_bend_patch(elem, eedge, edgeadr, flex_edgeflap)
+    np_, patch = shell_bend_patch(flex_edgeflap, elem, eedge, edgeadr)
 
     vbase = flex_vertadr[f]
     vpos = mat63()
@@ -4346,7 +4349,7 @@ def _flex_bending(deterministic: bool = False):
       flex_elemedge[ee_base + 2],
     )
     edgeadr = flex_edgeadr[f]
-    np_, patch = shell_bend_patch(elem, eedge, edgeadr, flex_edgeflap)
+    np_, patch = shell_bend_patch(flex_edgeflap, elem, eedge, edgeadr)
 
     vertadr = flex_vertadr[f]
     vpos = mat63()

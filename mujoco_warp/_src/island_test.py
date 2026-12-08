@@ -817,7 +817,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
 
     nisland = d.nisland.numpy()
     tree_island = d.tree_island.numpy()
-    # World 0: box hits bottom face near the 4 pinned nodes, yet must still union with the 4 dynamic top nodes
+    # World 0: box hits bottom face near 4 pinned nodes, yet must union with 4 dynamic top nodes
     self.assertEqual(int(nisland[0]), 1)
     np.testing.assert_array_equal(tree_island[0], np.zeros(mjm.ntree, dtype=np.int32))
     if nworld == 2:

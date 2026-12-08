@@ -923,9 +923,7 @@ def wrap_chain(
   # shortest valid path, checked against all circles or only those it passes
   npath = _chain_dp(end, circle, poly, pre_out, orient_out, m, r0, o0, True, node_out, tan_out, best_out, arg_out, path_out)
   if npath == 0:
-    npath = _chain_dp(
-      end, circle, poly, pre_out, orient_out, m, r0, o0, False, node_out, tan_out, best_out, arg_out, path_out
-    )
+    npath = _chain_dp(end, circle, poly, pre_out, orient_out, m, r0, o0, False, node_out, tan_out, best_out, arg_out, path_out)
   if npath > 0:
     return npath
 
@@ -1756,7 +1754,7 @@ def tendon_damping_total(
 @wp.func
 def tendon_cable(
   # In:
-  tendon_type: int,
+  ttype: int,
   lower: float,
   upper: float,
   length: float,
@@ -1782,7 +1780,7 @@ def tendon_cable(
     dTdx: derivative of T w.r.t. tendon length
     dTdv: derivative of T w.r.t. tendon velocity
   """
-  is_cable = tendon_type == TendonType.SPATIAL and lower == 0.0 and upper > 0.0
+  is_cable = ttype == TendonType.SPATIAL and lower == 0.0 and upper > 0.0
   frc = float(0.0)
   frc_spring = float(0.0)
   frc_damper = float(0.0)
