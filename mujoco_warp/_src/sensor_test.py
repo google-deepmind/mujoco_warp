@@ -877,6 +877,61 @@ class SensorTest(parameterized.TestCase):
     _assert_eq(d.nacon.numpy()[0], 2, "nacon")
     _assert_eq(d.sensordata.numpy()[0], 0, "found")
 
+  def test_contact_sensor_touch_flex(self):
+    """Test contact and touch sensors resolve flex contacts (geom -1) to bodies like MuJoCo C."""
+    # the pads touch the floor; the free ball owns the last geom and touches nothing
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body name="foot" pos="0 0 .0195">
+            <joint type="slide" axis="0 0 1"/>
+            <geom type="box" size=".05 .02 .004" pos="0 0 .004" contype="0" conaffinity="0"/>
+            <flexcomp name="pad" type="grid" dim="3" dof="trilinear" count="3 2 2" spacing=".05 .04 .02"
+                      cellcount="2 1 1" pos="0 0 -.01" mass=".1" radius=".001">
+              <elasticity young="1e6" poisson=".2" damping=".01"/>
+              <contact selfcollide="none"/>
+              <pin id="1 3 5 7 9 11"/>
+            </flexcomp>
+          </body>
+          <body name="hand" pos=".3 0 .0195">
+            <joint type="slide" axis="0 0 1"/>
+            <geom type="box" size=".02 .02 .004" pos="0 0 .004" contype="0" conaffinity="0"/>
+            <flexcomp name="tip" type="grid" dim="3" count="2 2 2" spacing=".04 .04 .02"
+                      pos="0 0 -.01" mass=".1" radius=".001">
+              <elasticity young="1e6" poisson=".2" damping=".01"/>
+              <contact selfcollide="none"/>
+              <pin id="1 3 5 7"/>
+            </flexcomp>
+          </body>
+          <body name="ball" pos=".6 0 .3">
+            <freejoint/>
+            <geom type="sphere" size=".03"/>
+            <site name="zone" type="box" size="1 1 .1" pos="-.6 0 -.3"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <contact body1="ball" data="found force"/>
+          <contact subtree1="foot" data="found force" reduce="netforce"/>
+          <contact subtree1="hand" data="found force" reduce="netforce"/>
+          <contact body1="pad_0_0_0" data="found"/>
+          <contact body1="tip_0" data="found"/>
+          <touch site="zone"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    mjw.sensor_vel(m, d)
+    mjw.sensor_acc(m, d)
+
+    _assert_eq(d.nacon.numpy()[0], 10, "nacon")
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
   @parameterized.product(site_geom=["sphere", "capsule", "ellipsoid", "cylinder", "box"], key_pos=["0 0 10", "0 0 .09"])
   def test_contact_sensor_site(self, site_geom, key_pos):
     _, mjd, m, d = test_data.fixture(

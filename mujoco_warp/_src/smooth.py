@@ -2629,6 +2629,11 @@ def _cfrc_ext_contact(deterministic: bool = False):
       return
 
     geom = contact_geom_in[contactid]
+
+    # skip contact involving flex
+    if geom[0] < 0 or geom[1] < 0:
+      return
+
     id1 = geom_bodyid[geom[0]]
     id2 = geom_bodyid[geom[1]]
 

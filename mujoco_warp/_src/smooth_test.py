@@ -1302,6 +1302,44 @@ class SmoothTest(parameterized.TestCase):
         joint_frc = np.dot(cdof[w, v], cfrc_int[w, b])
         np.testing.assert_allclose(joint_frc, 0.0, atol=2e-3, err_msg=f"world {w}, dof {v}")
 
+  def test_rne_postconstraint_flex_contact(self):
+    """Tests that rne_postconstraint skips flex contacts (geom -1) in cfrc_ext, as in MuJoCo C."""
+    # the pad and the ball both touch the floor; the ball owns the last geom
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body name="foot" pos="0 0 .0195">
+            <joint type="slide" axis="0 0 1"/>
+            <geom type="box" size=".05 .02 .004" pos="0 0 .004" contype="0" conaffinity="0"/>
+            <flexcomp name="pad" type="grid" dim="3" dof="trilinear" count="3 2 2" spacing=".05 .04 .02"
+                      cellcount="2 1 1" pos="0 0 -.01" mass=".1" radius=".001">
+              <elasticity young="1e6" poisson=".2" damping=".01"/>
+              <contact selfcollide="none"/>
+              <pin id="1 3 5 7 9 11"/>
+            </flexcomp>
+          </body>
+          <body name="ball" pos=".3 0 .0295">
+            <freejoint/>
+            <geom type="sphere" size=".03"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    mujoco.mj_rnePostConstraint(mjm, mjd)
+    for arr in (d.cacc, d.cfrc_int, d.cfrc_ext):
+      arr.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+
+    _assert_eq(d.nacon.numpy()[0], 7, "nacon")
+    _assert_eq(d.cacc.numpy()[0], mjd.cacc, "cacc")
+    _assert_eq(d.cfrc_int.numpy()[0], mjd.cfrc_int, "cfrc_int")
+    _assert_eq(d.cfrc_ext.numpy()[0], mjd.cfrc_ext, "cfrc_ext")
+
   def test_rne_postconstraint_internal_forces(self):
     """Tests that forces transmitted through joints are internal."""
     xml = """
