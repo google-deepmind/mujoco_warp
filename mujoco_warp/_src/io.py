@@ -44,6 +44,10 @@ CONTACT_EXCLUDE_PASSIVE = 4
 _KINEMATICS_LANES_CHUNK = 256
 _KINEMATICS_LANES_GROUP = 32
 
+# the lookup scans sys.path, so do it once
+# TODO(team): remove once mujoco >= 4.1.1 is required.
+_MUJOCO_4_1_1 = util_pkg.check_version("mujoco>=4.1.1.dev0")
+
 
 def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -> wp.array | None:
   """Creates a warp array and populates it with data.
@@ -917,7 +921,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
             bend_end = int(mjm.flex_bendingadr[g])
             break
         expected_len = int(mjm.flex_edgenum[fi]) + types.SHELL_BEND_SIZE * int(mjm.flex_elemnum[fi])
-        if not util_pkg.check_version("mujoco>=4.1.1.dev0") or (bend_end - badr) != expected_len:
+        if not _MUJOCO_4_1_1 or (bend_end - badr) != expected_len:
           raise NotImplementedError("2D flex CR1 bending requires mujoco>=4.1.1.")
       if mjm.flex_interp[fi] >= 0:
         continue
