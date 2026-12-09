@@ -375,6 +375,11 @@ def _rows_by_constraint(d):
   return np.lexsort((np.arange(nefc), d.efc.id.numpy()[0, :nefc], d.efc.type.numpy()[0, :nefc]))
 
 
+def _world_solver(m):
+  """Keeps a model of several trees on the world solver, which the test is about."""
+  m.opt.disableflags |= int(types.DisableBit.ISLAND)
+
+
 def _megakernel_fixture(cone, jacobian, nbox):
   """Boxes on a plane, in four worlds that need different numbers of iterations."""
   nworld = 4
@@ -401,6 +406,7 @@ def _megakernel_fixture(cone, jacobian, nbox):
   qvel *= np.array([1.0, 0.5, 2.0, -1.0])[:, None]
   d.qvel.assign(qvel)
   d.qacc_warmstart.zero_()
+  _world_solver(m)
   mjw.forward(m, d)
   return m, d
 
@@ -1132,6 +1138,7 @@ class SolverTest(parameterized.TestCase):
       )
 
       # One step to obtain more non-zeros results
+      _world_solver(m)
       mjw.step(m, d)
 
       # Create a SolverContext to access internal solver arrays
@@ -4570,6 +4577,7 @@ class SolverSleepTest(parameterized.TestCase):
 
     d.qacc.fill_(wp.inf)
     d.qfrc_constraint.fill_(wp.inf)
+    _world_solver(m)
     mjw.forward(m, d)
 
     qacc = d.qacc.numpy()
@@ -4634,6 +4642,7 @@ class SolverSleepTest(parameterized.TestCase):
       eq_active = d.eq_active.numpy().copy()
       eq_active[1, 1] = True
       d.eq_active.assign(eq_active)
+    _world_solver(m)
     mjw.forward(m, d)
     # Use tile_size=2 so 140 DOFs span 70 tiles (> 64), exercising word 1 and cross-word bits
     tile_size = 2
@@ -4848,6 +4857,7 @@ class SolverSleepTest(parameterized.TestCase):
     mjm.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
     self.assertIsNone(solver.create_solver_context(m, d).h_col_list)
     d.qacc.fill_(wp.inf)
+    _world_solver(m)
     mjw.forward(m, d)
     qacc = d.qacc.numpy()
     qpos_np = d.qpos.numpy()
@@ -4885,6 +4895,7 @@ class SolverSleepTest(parameterized.TestCase):
     self.assertIsNotNone(solver.create_solver_context(m_f, d_f).h_tile_nz)
     d_f.qacc.fill_(wp.inf)
     d_f.qacc_smooth.fill_(wp.inf)
+    _world_solver(m_f)
     mjw.forward(m_f, d_f)
     mjd_f.qpos[:] = d_f.qpos.numpy()[0]
     mjd_f.qvel[:] = d_f.qvel.numpy()[0]
@@ -4935,6 +4946,7 @@ class SolverSleepTest(parameterized.TestCase):
 
     d.qacc.fill_(wp.inf)
     d.qfrc_constraint.fill_(wp.inf)
+    _world_solver(m)
     mjw.forward(m, d)
     self.assertGreater(d.nefc.numpy()[0], 0)
 
@@ -5049,6 +5061,7 @@ class SolverSleepTest(parameterized.TestCase):
       nconmax=32,
       njmax=128,
     )
+    _world_solver(m)
     mjw.forward(m, d)
     ctx = solver.create_solver_context(m, d, inplace_cholesky=False)
     self.assertNotEqual(ctx.hfactor.ptr, ctx.h.ptr)
