@@ -708,6 +708,9 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
         qvel = qvel_in[worldid, dofid]
         Jqvel += j1mj2 * qvel
         Jdotv += j1mj2_dot * qvel
+      for dofid in range(nv, efc_J_out.shape[2]):
+        for i in range(nrow):
+          efc_J_out[worldid, efcid + i, dofid] = 0.0
 
     body_invweight0_id = worldid % body_invweight0.shape[0]
     invweight = body_invweight0[body_invweight0_id, body1][0] + body_invweight0[body_invweight0_id, body2][0]
@@ -843,7 +846,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, en
       efc_J_colind_out[worldid, 0, rowadr] = dofadr1
       efc_J_out[worldid, 0, rowadr] = 1.0
     else:
-      for i in range(nv):
+      for i in range(efc_J_out.shape[2]):
         efc_J_out[worldid, efcid, i] = 0.0
       efc_J_out[worldid, efcid, dofadr1] = 1.0
 
@@ -1072,6 +1075,9 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
 
     if wp.static(is_sparse):
       efc_J_rownnz_out[worldid, efcid] = nnz
+    else:
+      for i in range(nv, efc_J_out.shape[2]):
+        efc_J_out[worldid, efcid, i] = 0.0
 
     _efc_row(
       opt_disableflags,
@@ -1297,7 +1303,7 @@ def _equality_flex(is_sparse: bool, newton: bool, is_discrete: bool = False):
         efc_J_out[worldid, 0, efc_sparseid] = J
         Jqvel += J * qvel_in[worldid, colind]
     else:
-      for i in range(nv):
+      for i in range(efc_J_out.shape[2]):
         efc_J_out[worldid, efcid, i] = 0.0
       for i in range(rownnz):
         flex_sparseid = flex_rowadr + i
@@ -1695,6 +1701,9 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
         Jqvelr += jacdifr * qvel_in[worldid, dofid]
         Jdotv_p += jacdifp_dot * qvel_in[worldid, dofid]
         Jdotv_r0 += jacdifr_dot * qvel_in[worldid, dofid]
+      for dofid in range(nv, efc_J_out.shape[2]):
+        for i in range(nrow):
+          efc_J_out[worldid, efcid + i, dofid] = 0.0
 
     # error is difference in global position and orientation
     cpos = pos1 - pos2
@@ -2038,7 +2047,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
         efc_J_rownnz_out[worldid, efcid] = rownnz
         efc_J_rowadr_out[worldid, efcid] = efc_rowadr
       else:
-        for q in range(nv):
+        for q in range(efc_J_out.shape[2]):
           efc_J_out[worldid, efcid, q] = 0.0
 
       for sparseid in range(rownnz):
@@ -2201,7 +2210,7 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
       efc_J_colind_out[worldid, 0, rowadr] = dofid
       efc_J_out[worldid, 0, rowadr] = 1.0
     else:
-      for i in range(nv):
+      for i in range(efc_J_out.shape[2]):
         efc_J_out[worldid, efcid, i] = 0.0
       efc_J_out[worldid, efcid, dofid] = 1.0
 
@@ -2346,6 +2355,8 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
             colind = ten_J_colind[rowadr_tenJ + nnz]
         else:
           efc_J_out[worldid, efcid, i] = 0.0
+      for i in range(nv, efc_J_out.shape[2]):
+        efc_J_out[worldid, efcid, i] = 0.0
 
     tendon_invweight0_id = worldid % tendon_invweight0.shape[0]
     tendon_solref_fri_id = worldid % tendon_solref_fri.shape[0]
@@ -2483,7 +2494,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False,
         efc_J_colind_out[worldid, 0, rowadr + k] = dofadr
         efc_J_out[worldid, 0, rowadr + k] = J
       else:
-        for i in range(nv):
+        for i in range(efc_J_out.shape[2]):
           efc_J_out[worldid, efcid, i] = 0.0
         efc_J_out[worldid, efcid, dofadr] = J
 
@@ -2622,7 +2633,7 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable
         efc_J_out[worldid, 0, sparseid1] = -axis[1]
         efc_J_out[worldid, 0, sparseid2] = -axis[2]
       else:
-        for i in range(nv):
+        for i in range(efc_J_out.shape[2]):
           efc_J_out[worldid, efcid, i] = 0.0
         efc_J_out[worldid, efcid, dof0] = -axis[0]
         efc_J_out[worldid, efcid, dof1] = -axis[1]
@@ -2796,6 +2807,8 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enab
               colind = ten_J_colind[rowadr_tenJ + nnz]
           else:
             efc_J_out[worldid, efcid, i] = 0.0
+        for i in range(nv, efc_J_out.shape[2]):
+          efc_J_out[worldid, efcid, i] = 0.0
 
       _efc_row(
         opt_disableflags,

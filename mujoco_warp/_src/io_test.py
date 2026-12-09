@@ -516,6 +516,45 @@ class IOTest(parameterized.TestCase):
     )
     self.assertEqual(m.nv_pad, expected)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_mesh_hull_blocks(self):
+    """Tests put_model hull blocks and the fallback packing match the MuJoCo compiler."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
+          <mesh name="ico" vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618
+                                   1 1.618 0  -1 1.618 0  1 -1.618 0  -1 -1.618 0
+                                   1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1"/>
+          <mesh name="antiprism" vertex="0 0 1  .9165 0 .4  0 .9165 .4  -.9165 0 .4  0 -.9165 .4
+                                         0 0 -1  .6481 .6481 -.4  -.6481 .6481 -.4  -.6481 -.6481 -.4  .6481 -.6481 -.4"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="tet"/>
+          <geom type="mesh" mesh="ico" pos="3 0 0"/>
+          <geom type="mesh" mesh="antiprism" pos="6 0 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertEqual(mjm.mesh_hullvertadr[0], -1)
+    self.assertGreater(mjm.mesh_hullvertadr[2], 0)
+
+    hullvertadr, hullblk, edge_vert, edge_id = io._mesh_hull_blocks(mjm)
+    np.testing.assert_array_equal(hullvertadr, mjm.mesh_hullvertadr)
+    np.testing.assert_array_equal(hullblk, mjm.mesh_hullblk)
+    np.testing.assert_array_equal(edge_vert, mjm.mesh_hulledge_vert)
+    np.testing.assert_array_equal(edge_id, mjm.mesh_hulledge_id)
+
+    self.assertEqual(m.nmeshhullvert, mjm.nmeshhullvert)
+    self.assertEqual(m.nmeshhullblk, mjm.nmeshhullblk)
+    np.testing.assert_array_equal(m.mesh_hullvertadr.numpy(), mjm.mesh_hullvertadr)
+    np.testing.assert_array_equal(m.mesh_hullblk.numpy(), mjm.mesh_hullblk)
+    np.testing.assert_array_equal(m.mesh_hulledge_vert.numpy(), mjm.mesh_hulledge_vert)
+    np.testing.assert_array_equal(m.mesh_hulledge_id.numpy(), mjm.mesh_hulledge_id)
+
   def test_M_tile_pattern(self):
     """Two 24-DOF chains: tile 1 holds DOFs of both, tile 2 only couples to the second chain."""
     links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(24)) + "</body>" * 24
@@ -1738,6 +1777,55 @@ class IOTest(parameterized.TestCase):
         </mujoco>
         """
       )
+
+  def test_spool_idler_chain(self):
+    """A spool followed by an idler is a chain that starts at the drum."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0"/>
+            <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+            <site name="anchor" pos="0 0 .04"/>
+          </body>
+          <geom name="idler" type="cylinder" size=".02 .02" pos=".15 0 .08" zaxis="0 1 0"/>
+          <site name="side" pos=".15 0 .11"/>
+          <site name="load" pos=".3 0 -.1"/>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="anchor"/>
+            <geom geom="drum" turns="2"/>
+            <geom geom="idler" sidesite="side"/>
+            <site site="load"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """
+    )
+    # the drum is the first geom of the chain
+    np.testing.assert_array_equal(m.wrap_chain_adr.numpy(), [0])
+    self.assertEqual(m.max_wrap_chain, 2)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0"),
+    "Requires MuJoCo >= 4.1.1",
+  )
+  def test_primalnoslip_enableflag(self):
+    self.assertEqual(types.EnableBit.PRIMALNOSLIP, mujoco.mjtEnableBit.mjENBL_PRIMALNOSLIP)
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option noslip_iterations="1" integrator="discrete">
+          <flag primalnoslip="enable"/>
+        </option>
+      </mujoco>
+      """
+    )
+    self.assertTrue(m.opt.enableflags & types.EnableBit.PRIMALNOSLIP)
+    self.assertEqual(m.opt.noslip_iterations, 1)
 
   def test_noslip_options(self):
     _, _, m, _ = test_data.fixture(
@@ -2978,6 +3066,8 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   def test_flex_rod_hinge_map(self):
     """Verify put_model maps each 1D rod bending hinge to its flex and flex_bending address."""
     mjm, _, m, _ = test_data.fixture(
@@ -3050,24 +3140,50 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(
-    '<camera name="c" projection="fisheye"/>',
-    '<camera name="c" projection="perspective" distortion="0.1"/>',
+    ('<worldbody><camera name="c" projection="perspective" distortion="0.1"/></worldbody>', False),
+    (
+      '<worldbody><camera name="c" resolution="4 4"/></worldbody><sensor><rangefinder camera="c"/></sensor>',
+      True,
+    ),
+    (
+      '<worldbody><camera name="c" resolution="4 4"/><site name="s"/></worldbody><sensor><camprojection site="s" camera="c"/></sensor>',
+      True,
+    ),
   )
-  def test_camera_lens_distortion_error(self, camera_xml):
-    """Verify unsupported fisheye projection or distortion raises NotImplementedError."""
-    xml = f"""
-    <mujoco>
-      <worldbody>
-        {camera_xml}
-      </worldbody>
-    </mujoco>
-    """
+  def test_camera_lens_distortion_error(self, body_xml, set_fisheye):
+    """Verify unsupported perspective distortion or fisheye sensors raise NotImplementedError."""
+    xml = f"<mujoco>{body_xml}</mujoco>"
     mjm = mujoco.MjModel.from_xml_string(xml)
+    if set_fisheye:
+      mjm.cam_projection[0] = mujoco.mjtProjection.mjPROJ_FISHEYE
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(
+    '<distance site1="s1" geom2="g1"/>',
+    '<normal geom1="g1" site2="s1"/>',
+    '<fromto site1="s1" site2="s2"/>',
+  )
+  def test_collision_sensor_site_error(self, sensor_xml):
+    """Verify collision sensors with site endpoints raise NotImplementedError."""
+    with self.assertRaises(NotImplementedError):
+      test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            <geom name="g1" size="0.1"/>
+            <site name="s1" size="0.1"/>
+            <site name="s2" pos="1 0 0" size="0.1"/>
+          </worldbody>
+          <sensor>
+            {sensor_xml}
+          </sensor>
+        </mujoco>
+        """
+      )
 
   def test_reset_data_sleep(self):
     """Verify resetting sleep-related fields on a multi-world setup."""
@@ -3719,6 +3835,159 @@ class IOTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.parameters(
+    ("max", types.FricMix.MAX, "mjFRICMIX_MAX"),
+    ("geometric", types.FricMix.GEOMETRIC, "mjFRICMIX_GEOMETRIC"),
+    ("min", types.FricMix.MIN, "mjFRICMIX_MIN"),
+  )
+  def test_fricmix(self, name, mjw_val, mj_name):
+    """Tests that opt.fricmix matches mjModel and supports override_model."""
+    mj_val = getattr(mujoco.mjtFricMix, mj_name)
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option fricmix="{name}"/>
+        <worldbody>
+          <geom size="0.1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(mjw_val, mj_val)
+    self.assertEqual(m.opt.fricmix, mjw_val)
+    self.assertEqual(m.opt.fricmix, mjm.opt.fricmix)
+    io.override_model(m, {"opt.fricmix": "min"})
+    self.assertEqual(m.opt.fricmix, types.FricMix.MIN)
+
+  @parameterized.parameters(
+    ("average", types.SolMix.AVERAGE, "mjSOLMIX_AVERAGE"),
+    ("series", types.SolMix.SERIES, "mjSOLMIX_SERIES"),
+  )
+  def test_solmix(self, name, mjw_val, mj_name):
+    """Tests that opt.solmix matches mjModel and supports override_model."""
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solmix="{name}"/>
+        <worldbody>
+          <geom size="0.1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(mjw_val, getattr(mujoco.mjtSolMix, mj_name))
+    self.assertEqual(m.opt.solmix, mjw_val)
+    self.assertEqual(m.opt.solmix, mjm.opt.solmix)
+    io.override_model(m, {"opt.solmix": "series"})
+    self.assertEqual(m.opt.solmix, types.SolMix.SERIES)
+    io.override_model(m, {"opt.solmix": "average"})
+    self.assertEqual(m.opt.solmix, types.SolMix.AVERAGE)
+
+  def test_h_perm_rigid_last_and_gate(self):
+    """Tests static rigid-last RCM H permutation, pinned-vertex classification, and gate."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" integrator="discrete"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body name="hand" pos="0 0 .5">
+            <joint name="lift" type="slide"/>
+            <geom type="box" size=".1 .05 .02" mass="1"/>
+            <body name="right_gripper" pos=".1 0 -.1">
+              <joint name="right" type="slide" axis="-1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="rf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos="-.05 0 -.05" dim="3" mass=".5">
+                <edge equality="true"/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+            <body name="left_gripper" pos="-.1 0 -.1">
+              <joint name="left" type="slide" axis="1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="lf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos=".05 0 -.05" dim="3" mass=".5">
+                <edge equality="true"/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+          </body>
+          <body name="box" pos="0 0 .06">
+            <freejoint/>
+            <geom type="box" size=".04 .04 .04" mass=".5"/>
+          </body>
+        </worldbody>
+        <equality>
+          <joint joint1="right" joint2="left"/>
+        </equality>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertTrue(m.has_h_perm)
+
+    h_perm = m.h_perm.numpy()
+    h_invperm = m.h_invperm.numpy()
+    arange = np.arange(m.nv, dtype=np.int32)
+    np.testing.assert_array_equal(h_perm[h_invperm], arange)
+    np.testing.assert_array_equal(h_invperm[h_perm], arange)
+
+    # Rigid DOFs (lift, right, left, and trailing freejoint box) must all precede flex vertex DOFs.
+    # Pinned flex vertices point to right_gripper/left_gripper (body_dofnum=1) and must stay rigid.
+    rigid_dofs = [
+      d for d in range(mjm.nv) if not (mjm.body_dofnum[mjm.dof_bodyid[d]] == 3 and mjm.body_jntnum[mjm.dof_bodyid[d]] == 3)
+    ]
+    flex_dofs = [d for d in range(mjm.nv) if d not in rigid_dofs]
+    self.assertEqual(len(rigid_dofs), 9)
+    self.assertTrue(np.all(h_perm[rigid_dofs] < len(rigid_dofs)))
+    self.assertTrue(np.all(h_perm[flex_dofs] >= len(rigid_dofs)))
+
+    # A regular strip flex already ordered along its length does not pass the 0.85 tile-GEMM gate.
+    _, _, m_strip, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="strip" type="grid" count="20 2 1" spacing=".05 .05 .05" dim="2" mass=".5">
+            <elasticity young="1e4" poisson="0.3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m_strip.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_strip.has_h_perm)
+    np.testing.assert_array_equal(m_strip.h_perm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
+    np.testing.assert_array_equal(m_strip.h_invperm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
+
+    # Non-flex model (nv > 96) stays identity.
+    link = '<body><joint axis="0 1 0"/><geom size=".1" contype="0" conaffinity="0"/>'
+    links = link * 36 + "</body>" * 36
+    _, _, m_rigid, _ = test_data.fixture(xml=f"<mujoco><worldbody>{links}{links}{links}</worldbody></mujoco>")
+    self.assertGreater(m_rigid.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_rigid.has_h_perm)
+    np.testing.assert_array_equal(m_rigid.h_perm.numpy(), np.arange(m_rigid.nv, dtype=np.int32))
+
+    # Small flex (nv <= 96) stays identity.
+    _, _, m_small, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="f" type="box" count="3 3 3" spacing=".05 .05 .05" dim="3" mass=".5">
+            <edge equality="true"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertLessEqual(m_small.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_small.has_h_perm)
+    np.testing.assert_array_equal(m_small.h_perm.numpy(), np.arange(m_small.nv, dtype=np.int32))
 
 
 if __name__ == "__main__":

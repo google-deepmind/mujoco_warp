@@ -772,6 +772,62 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       self.assertEqual(int(nisland[w]), mjds[w].nisland)
       np.testing.assert_array_equal(tree_island[w], mjds[w].tree_island[: mjm.ntree])
 
+  @parameterized.parameters(1, 2)
+  def test_discrete_interp_passive_contact_islands(self, nworld):
+    """Tests island unioning for interpolated flex passive contacts when top-4 nodes are pinned."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 0.1" contype="1" conaffinity="1"/>
+          <body name="box" pos="0 0 0.08">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.08" contype="3" conaffinity="3"/>
+          </body>
+          <flexcomp name="pad" type="grid" count="2 2 2" cellcount="1 1 1"
+                    spacing="0.1 0.1 0.1" pos="0 0 0.2" dim="3" radius="0.01"
+                    mass="0.4" dof="trilinear">
+            <pin id="0 2 4 6"/>
+            <contact selfcollide="none" passive="true" contype="2" conaffinity="2"/>
+            <elasticity young="500" poisson="0.3" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 2] = 2.0
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mjds.append(mjd1)
+
+    mjwarp.fwd_position(m, d)
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    d.efc.island.fill_(-1)
+    island.island(m, d)
+    island.compute_island_mapping(m, d)
+
+    nisland = d.nisland.numpy()
+    tree_island = d.tree_island.numpy()
+    # World 0: box hits bottom face near 4 pinned nodes, yet must union with 4 dynamic top nodes
+    self.assertEqual(int(nisland[0]), 1)
+    np.testing.assert_array_equal(tree_island[0], np.zeros(mjm.ntree, dtype=np.int32))
+    if nworld == 2:
+      self.assertFalse(np.array_equal(tree_island[0], tree_island[1]))
+
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjds[w])
+      self.assertEqual(int(nisland[w]), mjds[w].nisland)
+      np.testing.assert_array_equal(tree_island[w], mjds[w].tree_island[: mjm.ntree])
+
 
 class IslandDiscoveryExecutionTest(absltest.TestCase):
   """Tests multi-world execution, idempotency, and graph capturability."""

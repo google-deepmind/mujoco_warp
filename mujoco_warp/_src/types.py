@@ -30,6 +30,7 @@ MJ_MINMU = mujoco.mjMINMU  # minimum friction
 MJ_MINAWAKE = mujoco.mjMINAWAKE  # minimum number of timesteps before sleeping
 FLEX_STIFFNESS_3D = 24  # flex_stiffness values per 3D element
 ROD_HINGE_SIZE = 10  # flex_bending values per 1D rod hinge record
+SHELL_BEND_SIZE = 6  # flex_bending upper-triangle M_T values per 2D triangle
 
 # maximum size (by number of edges) of an horizon in EPA algorithm
 MJ_MAX_EPAHORIZON = 24
@@ -38,9 +39,14 @@ MJ_MAX_EPAFACES = 5
 
 TILE_SIZE_JTDAJ_SPARSE = 16
 TILE_SIZE_JTDAJ_DENSE = 16
+TILE_SIZE_CHOLESKY_LARGE = 32
+CHOLESKY_LARGE_DIM = 512
+
 # max Newton Hessian size factored as one tile; past it the blocked path's factor reuse wins on
 # Blackwell (Ada keeps one tile ahead to 64)
 H_ONE_TILE_MAX = 48
+# min Newton Hessian size for sparse-tile reverse block Cholesky
+SPARSE_BLOCK_CHOLESKY_DIM = 96
 
 # max M block size where dense tile-Cholesky beats sparse LDL (wins to ~64, degrades past ~80)
 M_BLOCK_DENSE_MAX = 64
@@ -57,6 +63,11 @@ _NPLUGINATTR = 128
 
 # max nodes per interpolated flex cell ((2 + 1)^3 for quadratic)
 FLEX_INTERP_MAX_NODES = 27
+
+# max DOFs per uncovered tree factored into dense discrete CG preconditioner blocks
+EFM_TREE_BLK_MAX = 36
+# max total packed lower-triangle floats per world for uncovered discrete CG tree blocks
+EFM_TREE_BLK_CAP = 16384
 
 
 # TODO(team): add check that all wp.launch_tiled 'block_dim' settings are configurable
@@ -83,6 +94,7 @@ class BlockDim:
     cholesky_solve: Cholesky solve block dimension (smooth)
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
+    kinematics_lanes: most kinematics lanes of a block that holds several groups (smooth)
     solve_LD_sparse_fused: solve LD sparse fused block dimension (smooth)
     spatial_geom_tendon: spatial tendon geom wrapping block dimension (smooth)
     spatial_tendon_wrap: spatial tendon wrap assembly block dimension (smooth)
@@ -101,8 +113,6 @@ class BlockDim:
     warmstart_cost: discrete warmstart cost comparison block dimension (solver)
     contact_jac_sparse: sparse contact Jacobian block dimension (constraint)
     eff_pcg: effective-metric PCG block dimension (derivative)
-    eff_prec_efm0: effective-metric efm0 preconditioner block dimension (derivative)
-    eff_prec_efm0_gemm: effective-metric efm0 GEMM preconditioner block dimension (derivative)
     discrete_free_gyro: discrete free-body gyroscopic solve block dimension (forward)
     ipc_merit: IPC merit function reduction block dimension (ipc)
     ipc_publish: IPC working-set row assignment block dimension (ipc)
@@ -133,6 +143,7 @@ class BlockDim:
   cholesky_solve: int = 64
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
+  kinematics_lanes: int = 64
   solve_LD_sparse_fused: int = 128
   # smooth -- spatial tendons
   spatial_geom_tendon: int = 32
@@ -155,8 +166,6 @@ class BlockDim:
   contact_jac_sparse: int = 128
   # derivative
   eff_pcg: int = 128
-  eff_prec_efm0: int = 64
-  eff_prec_efm0_gemm: int = 64
   discrete_free_gyro: int = 128
   # ipc
   ipc_merit: int = 64
@@ -212,7 +221,7 @@ class OverflowType(enum.IntFlag):
     ITERATIONS: solver iteration limit reached
     LS_ITERATIONS: linesearch iteration limit reached
     TACTILE: tactile sensor collision pair overflow
-    BADQACC: bad number in qacc (NaN, Inf, or |qacc| > MJ_MAXVAL)
+    BADQACC: bad number in qacc (NaN, Inf, or ``|qacc| > MJ_MAXVAL``)
     ALL: all overflows
   """
 
@@ -271,10 +280,12 @@ class ProjectionType(enum.IntEnum):
   Attributes:
     PERSPECTIVE: perspective projection
     ORTHOGRAPHIC: orthographic projection
+    FISHEYE: fisheye (Kannala-Brandt) projection, coefficients: k1 k2 k3 k4
   """
 
   PERSPECTIVE = mujoco.mjtProjection.mjPROJ_PERSPECTIVE
   ORTHOGRAPHIC = mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC
+  FISHEYE = mujoco.mjtProjection.mjPROJ_FISHEYE
 
 
 class Stage(enum.IntEnum):
@@ -384,6 +395,7 @@ class EnableBit(enum.IntFlag):
     SLEEP: sleeping
     SPECULATIVE: speculative contact detection
     IPC: IPC flex contact mode of the discrete integrator
+    PRIMALNOSLIP: primal NoSlip solver for Newton and CG
   """
 
   ENERGY = mujoco.mjtEnableBit.mjENBL_ENERGY
@@ -391,6 +403,8 @@ class EnableBit(enum.IntFlag):
   SLEEP = mujoco.mjtEnableBit.mjENBL_SLEEP
   SPECULATIVE = mujoco.mjtEnableBit.mjENBL_SPECULATIVE
   IPC = mujoco.mjtEnableBit.mjENBL_IPC
+  # TODO(team): use mujoco.mjtEnableBit.mjENBL_PRIMALNOSLIP when mujoco>=4.1.1 is required
+  PRIMALNOSLIP = 1 << 8
   # unsupported: OVERRIDE, FWDINV, ISLAND, DIAGEXACT
 
 
@@ -563,6 +577,32 @@ class ConeType(enum.IntEnum):
 
   PYRAMIDAL = mujoco.mjtCone.mjCONE_PYRAMIDAL
   ELLIPTIC = mujoco.mjtCone.mjCONE_ELLIPTIC
+
+
+class FricMix(enum.IntEnum):
+  """Friction mixing rule for equal-priority contacts.
+
+  Attributes:
+    MAX: element-wise maximum
+    GEOMETRIC: element-wise geometric mean
+    MIN: element-wise minimum
+  """
+
+  MAX = mujoco.mjtFricMix.mjFRICMIX_MAX
+  GEOMETRIC = mujoco.mjtFricMix.mjFRICMIX_GEOMETRIC
+  MIN = mujoco.mjtFricMix.mjFRICMIX_MIN
+
+
+class SolMix(enum.IntEnum):
+  """Solver parameter mixing rule for equal-priority contact pairs.
+
+  Attributes:
+    AVERAGE: legacy element-wise arithmetic average (min for direct solref)
+    SERIES: viscoelastic series compliance (soft dominates)
+  """
+
+  AVERAGE = mujoco.mjtSolMix.mjSOLMIX_AVERAGE
+  SERIES = mujoco.mjtSolMix.mjSOLMIX_SERIES
 
 
 class IntegratorType(enum.IntEnum):
@@ -901,6 +941,7 @@ class WrapType(enum.IntEnum):
     SITE: pass through site
     SPHERE: wrap around sphere
     CYLINDER: wrap around (infinite) cylinder
+    SPOOL: wind around cylinder on a hinge, any number of turns
   """
 
   JOINT = mujoco.mjtWrap.mjWRAP_JOINT
@@ -908,6 +949,7 @@ class WrapType(enum.IntEnum):
   SITE = mujoco.mjtWrap.mjWRAP_SITE
   SPHERE = mujoco.mjtWrap.mjWRAP_SPHERE
   CYLINDER = mujoco.mjtWrap.mjWRAP_CYLINDER
+  SPOOL = mujoco.mjtWrap.mjWRAP_SPOOL
 
 
 class State(enum.IntEnum):
@@ -1114,6 +1156,8 @@ class Option:
     disableactuator: bit flags for disabling actuators by group
     sdf_initpoints: number of starting points for gradient descent
     sdf_iterations: max number of iterations for gradient descent
+    fricmix: friction mixing rule for contact pairs (FricMix)
+    solmix: solver parameter mixing rule for contact pairs (SolMix)
 
   warp only fields:
     impratio_invsqrt: ratio of friction-to-normal contact impedance (stored as inverse square root)
@@ -1125,9 +1169,11 @@ class Option:
       zeros out the contacts at each step)
     run_rne_postconstraint: if True, evaluates rne_postconstraint after the solver step even if
       sensors are disabled or no sensors are present
-    run_qacc_smooth: if False, the Newton solver starts every world from qacc_warmstart and the
-      step skips computing qacc_smooth (left stale) and factorizing M (experimental); ignored with
-      CG, disabled warmstart, noslip, or zero njmax or iterations
+    run_qacc_smooth: if False (default for DISCRETE, True otherwise), the Newton solver (and
+      DISCRETE CG, except CG with 1D bending rods keeps computing qacc_smooth) starts every world
+      from qacc_warmstart and the step skips computing qacc_smooth (left stale) and unused
+      factorizations; ignored with non-DISCRETE CG, disabled warmstart, dual noslip, IPC, or zero
+      njmax or iterations
     contact_sensor_maxmatch: max number of contacts considered by contact sensor matching criteria
                              contacts matched after this value is exceded will be ignored
     warn_overflow: overflow warning bitmask (OverflowType)
@@ -1157,6 +1203,8 @@ class Option:
   disableactuator: int
   sdf_initpoints: int
   sdf_iterations: int
+  fricmix: int
+  solmix: int
   # warp only fields:
   impratio_invsqrt: array("*", float)
   broadphase: BroadphaseType
@@ -1211,6 +1259,50 @@ class Option:
   @ls_parallel_min_step.setter
   def ls_parallel_min_step(self, value: float):
     raise AttributeError("ls_parallel_min_step was removed in MuJoCo Warp 3.9.1.")
+
+
+@dataclasses.dataclass
+class LaneSet:
+  """Lanes of one kinematics launch.
+
+  A lane is one thread. It computes one joint of a body, or a body without joints, and reads the
+  poses of its ancestors from the other lanes of its group.
+
+  Attributes:
+    lane: (body id, joint id or -1, 1 if the lane starts its body | 2 if it ends it | 4 if its
+      joint is free, id of a parent body whose pose an earlier launch stored or -1); body id -1
+      pads a group
+    ancestorid: lane of the ancestor 2**i lanes up within the group, -1 if none (nround, nlane)
+    group: number of lanes per group
+  """
+
+  lane: wp.array[wp.vec4i]
+  ancestorid: wp.array2d[int]
+  group: int
+
+  def __eq__(self, other) -> bool:
+    if self.__class__ is not other.__class__:
+      return NotImplemented
+    return (
+      self.group == other.group
+      and np.array_equal(np.asarray(self.lane.numpy()), np.asarray(other.lane.numpy()))
+      and np.array_equal(np.asarray(self.ancestorid.numpy()), np.asarray(other.ancestorid.numpy()))
+    )
+
+  def __hash__(self) -> int:
+    lane = np.asarray(self.lane.numpy())
+    ancestorid = np.asarray(self.ancestorid.numpy())
+    return hash(
+      (
+        self.group,
+        lane.dtype.str,
+        lane.shape,
+        lane.tobytes(),
+        ancestorid.dtype.str,
+        ancestorid.shape,
+        ancestorid.tobytes(),
+      )
+    )
 
 
 @dataclasses.dataclass
@@ -1294,8 +1386,6 @@ class Model:
     nflexelemdata: number of element vertex ids in all flexes
     nflexstiffness: number of stiffness parameters in all flexes
     nflexbending: number of bending parameters in all flexes
-    nefm0dof: number of zero-mass flex DOFs
-    nefm0L: number of non-zeros in zero-mass flex Cholesky factor
     nflexelemedge: number of element edge ids in all flexes
     nflexshelldata: number of shell fragment vertex ids in all flexes
     nflexcell: number of finite cells in all interpolated flexes
@@ -1305,6 +1395,8 @@ class Model:
     nmeshnormal: number of normals in all meshes
     nmeshface: number of faces for all meshes
     nmeshgraph: number of ints in mesh auxiliary data
+    nmeshhullvert: number of hull vertices in all meshes
+    nmeshhullblk: number of 4-wide hull edge blocks in all meshes
     nmeshpoly: number of polygons in all meshes
     nmeshpolyvert: number of vertices in all polygons
     nmeshpolymap: number of polygons in vertex map
@@ -1436,6 +1528,7 @@ class Model:
     cam_resolution: resolution: pixels [width, height]       (ncam, 2)
     cam_sensorsize: sensor size: length [width, height]      (ncam, 2)
     cam_intrinsic: [focal length; principal point]           (*, ncam, 4)
+    cam_distortion: lens distortion coefficients             (*, ncam, 8)
     light_mode: light tracking mode (CamLightType)           (nlight,)
     light_bodyid: id of light's body                         (nlight,)
     light_targetbodyid: id of targeted body; -1: none        (nlight,)
@@ -1501,15 +1594,12 @@ class Model:
     flex_node0: reference node positions in qpos0            (nflexnode, 3)
     flexedge_length0: edge lengths in qpos0                  (nflexedge,)
     flexedge_invweight0: inv. inertia for the edge           (nflexedge,)
+    flexvert_weight0: vertex contact quadrature weights      (nflexvert,)
+    flexelem_weight0: element contact quadrature weights     (nflexelem,)
     flex_radius: radius around primitive element             (nflex,)
     flex_size: vertex bounding box half sizes in qpos0       (nflex, 3)
     flex_stiffness: finite element stiffness matrix          (nflexstiffness,)
     flex_bending: bending stiffness                          (nflexbending,)
-    efm0_dofid: zero-mass flex DOF indices                   (nefm0dof,)
-    efm0_L_rownnz: row non-zeros in zero-mass flex factor    (nefm0dof,)
-    efm0_L_rowadr: row addresses in zero-mass flex factor    (nefm0dof,)
-    efm0_L_colind: column indices in zero-mass flex factor   (nefm0L,)
-    efm0_L: zero-mass flex Cholesky factor                   (nefm0L,)
     flex_damping: Rayleigh's damping coefficient             (nflex,)
     flex_yield: plastic yield strain (stretch, bend; 0: elastic) (nflex, 2)
     flex_edgestiffness: edge stiffness                       (nflex,)
@@ -1530,10 +1620,14 @@ class Model:
     mesh_normaladr: first normal address                     (nmesh,)
     mesh_normalnum: number of normals                        (nmesh,)
     mesh_graphadr: graph data address; -1: no graph          (nmesh,)
+    mesh_hullvertadr: hull vertex address; -1: no blocks     (nmesh,)
     mesh_vert: vertex positions for all meshes               (nmeshvert, 3)
     mesh_normal: normals for all meshes                      (nmeshnormal, 3)
     mesh_face: face indices for all meshes                   (nface, 3)
     mesh_graph: convex graph data                            (nmeshgraph,)
+    mesh_hullblk: hull vertex block [start, end)             (nmeshhullvert, 2)
+    mesh_hulledge_vert: 4-wide neighbor coords (x4,y4,z4)    (nmeshhullblk, 12)
+    mesh_hulledge_id: 4-wide neighbor local ids              (nmeshhullblk, 4)
     mesh_pos: translation applied to asset vertices          (nmesh, 3)
     mesh_quat: rotation applied to asset vertices            (nmesh, 4)
     mesh_polynum: number of polygons per mesh                (nmesh,)
@@ -1607,7 +1701,7 @@ class Model:
     tendon_invweight0: inv. weight in qpos0                  (*, ntendon)
     wrap_type: wrap object type (WrapType)                   (nwrap,)
     wrap_objid: object id: geom, site, joint                 (nwrap,)
-    wrap_prm: divisor, joint coef, or site id                (nwrap,)
+    wrap_prm: divisor, coef, site id, hinge winding in qpos0 (*, nwrap)
     actuator_trntype: transmission type (TrnType)            (nactuator,)
     actuator_dyntype: dynamics type (DynType)                (nactuator,)
     actuator_gaintype: gain type (GainType)                  (nactuator,)
@@ -1679,6 +1773,9 @@ class Model:
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
     nefmBT: number of off-diagonal 3x3 blocks in 1D rod effective Cholesky factor
+    nefm_tree_blk: number of eligible uncovered tree blocks for discrete CG preconditioning
+    nefm_tree_val: total packed lower-triangle floats per world across eligible tree blocks
+    efm_tree_row_off: per-row upper bound on off-diagonal tree-block writes in sparse efc.J
     efm_K_rownnz: row non-zeros in effective flex stiffness CSR (nv,)
     efm_K_rowadr: row addresses in effective flex stiffness CSR (nv,)
     efm_K_colind: column indices in effective flex stiffness CSR (nefmK,)
@@ -1692,6 +1789,9 @@ class Model:
     efm_BT_off: supernodal update block column offsets (nefmBT,)
     efm_L_M_src: M/qH CSR index for each diagonal block entry in efm_L (nefmL,)
     efm_L_K_src: efm_K CSR index for each entry in efm_L (nefmL,)
+    efm_tree_id: tree index for each eligible uncovered discrete CG block (nefm_tree_blk,)
+    efm_tree_off: packed lower-triangle offset for each eligible tree block (nefm_tree_blk,)
+    efm_dof2blk: eligible uncovered tree block index per DOF, or -1 (nv,)
     callback: custom physics callbacks
     nbranch: number of branches (leaf-to-root paths)
     nv_pad: number of degrees of freedom + padding
@@ -1728,7 +1828,6 @@ class Model:
     has_efm_actuator: whether any actuator contributes effective metric coupling
     has_actuator_wrap: whether any wrap-eligible rotational actuator is present
     has_actuator_dcmotor: whether any DC motor actuator is present
-    efm0_active: whether zero-mass flex Cholesky preconditioner is active
     efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
@@ -1753,6 +1852,7 @@ class Model:
     body_subtree_treeid: tree id for subtree sleep checks (-1 if mixed/static) (nbody,)
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
+    kinematics_lanes: lanes of each kinematics launch; empty selects the branch traversal
     mocap_bodyid: id of body for mocap                       (nmocap,)
     body_fluid_ellipsoid: does body use ellipsoid fluid      (nbody,)
     body_is_free: is body root of a free rigid subtree       (nbody,)
@@ -1796,6 +1896,9 @@ class Model:
     wrap_geom_adr: addresses for geom tendon wrap object
     wrap_geom_lca: lowest common ancestor body of each geom wrap's
                    (site0, geom), (geom, site1), (site0, site1) pairs
+    wrap_chain_adr: first geom of each chain of consecutive geoms,
+                    index into wrap_geom_adr
+    max_wrap_chain: maximum number of geoms in a chain
     wrap_pulley_scale: pulley scaling                        (nwrap,)
     actuator_trntype_body_adr: addresses for actuators
                                with body transmission
@@ -1841,7 +1944,12 @@ class Model:
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
     M_tile_offdiag: per Newton H tile, whether M couples DOFs within it (nv_tile,)
+    M_tile_size: tile size used to pad nv_pad and build M_tile_colmask
+    M_tile_has_efmK: whether efm_K sparsity was folded into M_tile_colmask
     M_tile_full: M and its fill-in cover every tile of the Newton H, so no tile can be skipped
+    h_perm: natural DOF -> permuted Newton H index (identity when has_h_perm is False) (nv,)
+    h_invperm: permuted Newton H index -> natural DOF (identity when has_h_perm is False) (nv,)
+    has_h_perm: whether sparse-tile Newton Cholesky uses a non-identity internal H permutation
     qD_fullm_i: D-structure row indices for RNE derivatives
     qD_fullm_j: D-structure column indices for RNE derivatives
     M_mulm_rowadr: sparse matmul row pointers
@@ -1893,14 +2001,6 @@ class Model:
     flex_rodedge_jnt: twist hinge joint id of each DER chain edge; -1 none  (nflexrodedge,)
     flex_elem_rodedge: (chain edge index, orientation sign) per flex elem   (nflexelem, 2)
     flex_vert_rodelem: incident local element index per flex vertex         (nflexvert,)
-    efm0_disjoint_trees: whether efm0 DOFs occupy trees disjoint from other DOFs
-    efm0_s_dofid: first DOF id of each decoupled efm0 vertex                (nefm0vert,)
-    efm0_s_flexid: flex id of each decoupled efm0 vertex                    (nefm0vert,)
-    efm0_A_inv: padded dense (L^T L)^-1 for GEMM solve                      (nefm0pad, nefm0pad)
-    efm0_K_s_rownnz: number of non-zeros per row in scalar bending matrix   (nefm0vert,)
-    efm0_K_s_rowadr: row start address in scalar bending matrix             (nefm0vert,)
-    efm0_K_s_colind: first DOF column indices in scalar bending matrix      (nefm0sK,)
-    efm0_K_s_val: unscaled scalar bending stiffness entries                 (nefm0sK,)
   """
 
   nq: int
@@ -1931,8 +2031,6 @@ class Model:
   nflexstiffness: int
   nflexbending: int
 
-  nefm0dof: int
-  nefm0L: int
   nflexelemedge: int
   nflexshelldata: int
   nflexcell: int
@@ -1942,6 +2040,8 @@ class Model:
   nmeshnormal: int
   nmeshface: int
   nmeshgraph: int
+  nmeshhullvert: int
+  nmeshhullblk: int
   nmeshpoly: int
   nmeshpolyvert: int
   nmeshpolymap: int
@@ -2073,6 +2173,7 @@ class Model:
   cam_resolution: array("ncam", wp.vec2i)
   cam_sensorsize: array("ncam", wp.vec2)
   cam_intrinsic: array("*", "ncam", wp.vec4)
+  cam_distortion: array("*", "ncam", vec8)
   light_mode: array("nlight", int)
   light_bodyid: array("nlight", int)
   light_targetbodyid: array("nlight", int)
@@ -2138,15 +2239,12 @@ class Model:
   flex_node0: array("nflexnode", wp.vec3)
   flexedge_length0: array("nflexedge", float)
   flexedge_invweight0: array("nflexedge", float)
+  flexvert_weight0: array("nflexvert", float)
+  flexelem_weight0: array("nflexelem", float)
   flex_radius: array("nflex", float)
   flex_size: array("nflex", wp.vec3)
   flex_stiffness: array("nflexstiffness", float)
   flex_bending: array("nflexbending", float)
-  efm0_dofid: array("nefm0dof", int)
-  efm0_L_rownnz: array("nefm0dof", int)
-  efm0_L_rowadr: array("nefm0dof", int)
-  efm0_L_colind: array("nefm0L", int)
-  efm0_L: array("nefm0L", float)
   flex_damping: array("nflex", float)
   flex_yield: array("nflex", wp.vec2)
   flex_edgestiffness: array("nflex", float)
@@ -2167,10 +2265,14 @@ class Model:
   mesh_normaladr: array("nmesh", int)
   mesh_normalnum: array("nmesh", int)
   mesh_graphadr: array("nmesh", int)
+  mesh_hullvertadr: array("nmesh", int)
   mesh_vert: array("nmeshvert", wp.vec3)
   mesh_normal: array("nmeshnormal", wp.vec3)
   mesh_face: array("nmeshface", wp.vec3i)
   mesh_graph: array("nmeshgraph", int)
+  mesh_hullblk: array("nmeshhullvert", wp.vec2i)
+  mesh_hulledge_vert: array("nmeshhullblk", vec12)
+  mesh_hulledge_id: array("nmeshhullblk", wp.vec4i)
   mesh_pos: array("nmesh", wp.vec3)
   mesh_quat: array("nmesh", wp.quat)
   mesh_polynum: array("nmesh", int)
@@ -2244,7 +2346,7 @@ class Model:
   tendon_invweight0: array("*", "ntendon", float)
   wrap_type: array("nwrap", int)
   wrap_objid: array("nwrap", int)
-  wrap_prm: array("nwrap", float)
+  wrap_prm: array("*", "nwrap", float)
   actuator_trntype: array("nactuator", int)
   actuator_dyntype: array("nactuator", int)
   actuator_gaintype: array("nactuator", int)
@@ -2315,6 +2417,9 @@ class Model:
   nefmdof: int
   nefmL: int
   nefmBT: int
+  nefm_tree_blk: int
+  nefm_tree_val: int
+  efm_tree_row_off: int
   efm_K_rownnz: array("nv", int)
   efm_K_rowadr: array("nv", int)
   efm_K_colind: array("nefmK", int)
@@ -2328,6 +2433,9 @@ class Model:
   efm_BT_off: array("nefmBT", int)
   efm_L_M_src: array("nefmL", int)
   efm_L_K_src: array("nefmL", int)
+  efm_tree_id: array("nefm_tree_blk", int)
+  efm_tree_off: array("nefm_tree_blk", int)
+  efm_dof2blk: array("nv", int)
   callback: Callback
   nbranch: int
   nv_pad: int
@@ -2361,7 +2469,6 @@ class Model:
   has_efm_actuator: bool
   has_actuator_wrap: bool
   has_actuator_dcmotor: bool
-  efm0_active: bool
   efm_chol_active: bool
   efm_all_covered_or_twist: bool
   efm_prec_exact: bool
@@ -2386,6 +2493,7 @@ class Model:
   body_subtree_treeid: array("nbody", int)
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
+  kinematics_lanes: tuple[LaneSet, ...]
   mocap_bodyid: array("nmocap", int)
   body_fluid_ellipsoid: array("nbody", bool)
   body_is_free: array("nbody", bool)
@@ -2424,6 +2532,8 @@ class Model:
   wrap_site_pair_lca: array("nwrap_site_pair", int)
   wrap_geom_adr: array("nwrap_geom", int)
   wrap_geom_lca: array("nwrap_geom", wp.vec3i)
+  wrap_chain_adr: array("nwrap_chain", int)
+  max_wrap_chain: int
   wrap_pulley_scale: array("nwrap", float)
   actuator_trntype_body_adr: array("nacttrnbody", int)
   sensor_pos_adr: array("nsensor_pos", int)
@@ -2464,7 +2574,12 @@ class Model:
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
+  M_tile_size: int  # tile size used to pad nv_pad and build M_tile_colmask
+  M_tile_has_efmK: bool  # whether efm_K sparsity was folded into M_tile_colmask
   M_tile_full: bool  # M and its fill-in cover every tile of the Newton H, so no tile can be skipped
+  h_perm: array("nv", int)  # natural DOF -> permuted Newton H index (identity when has_h_perm is False)
+  h_invperm: array("nv", int)  # permuted Newton H index -> natural DOF (identity when has_h_perm is False)
+  has_h_perm: bool  # whether sparse-tile Newton Cholesky uses a non-identity internal H permutation
   qD_fullm_i: array("nqD_fullm", int)  # D-structure (full square) row indices for RNE derivatives
   qD_fullm_j: array("nqD_fullm", int)  # D-structure (full square) column indices for RNE derivatives
   # Gather-based sparse mul_m indices (thread per DOF, no atomics)
@@ -2514,14 +2629,6 @@ class Model:
   flex_rodedge_jnt: array("nflexrodedge", int)
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
-  efm0_disjoint_trees: bool
-  efm0_s_dofid: array("nefm0vert", int)
-  efm0_s_flexid: array("nefm0vert", int)
-  efm0_A_inv: array("nefm0pad", "nefm0pad", float)
-  efm0_K_s_rownnz: array("nefm0vert", int)
-  efm0_K_s_rowadr: array("nefm0vert", int)
-  efm0_K_s_colind: array("nefm0sK", int)
-  efm0_K_s_val: array("nefm0sK", float)
 
 
 class ContactType(enum.IntFlag):
@@ -3065,16 +3172,21 @@ class SolverContext:
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
   solve_ld_scratch: Optional[wp.array] = None
-  efm0_buf_in: Optional[wp.array] = None
-  efm0_buf_out: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
+  tree_blk_val: Optional[wp.array] = None
+  tree_blk_active: Optional[wp.array] = None
   # dense elliptic Newton: virtual Hessian rows of cone-state rows (solver._cone_virtual_row)
   cone_coef: Optional[wp.array] = None
   cone_base: Optional[wp.array] = None
+  # sparse elliptic Newton: first rows of the contacts in the cone's middle zone per world, where
+  # ctx.h is the incremental base Hessian without their curvature (None otherwise)
+  cone_ids: Optional[wp.array] = None
   # only allocated when the sparse-tile pattern is detected from the values of H
   h_tile_nz: Optional[wp.array3d[int]] = None
   h_row_mask: Optional[wp.array3d[wp.uint64]] = None
   h_col_mask: Optional[wp.array3d[wp.uint64]] = None
+  h_col_list: Optional[wp.array3d[int]] = None
+  h_col_cnt: Optional[wp.array2d[int]] = None
   # holds whether each diagonal tile has off-diagonal entries until the symbolic factorization
   h_tile_is_diag: Optional[wp.array2d[int]] = None
   h_rhs_work: Optional[wp.array3d[float]] = None
@@ -3207,6 +3319,9 @@ class RenderContext:
     has_orthographic_camera: True iff any actively rendering camera uses
       orthographic projection. When False, the kernel skips the ray origin
       offset since it is always zero for perspective-only scenes.
+    has_lens_distortion: True iff any actively rendering camera has a lens
+      distortion model. When False, the kernel skips the check for pixels
+      that see no ray.
     enable_vertex_normals: when True, shade meshes from their authored vertex
       normals, matching mjr_uploadMesh; when False, use the face normal.
     enable_specular: when True, evaluate the Phong specular highlight per
@@ -3316,6 +3431,7 @@ class RenderContext:
   light_attenuation_is_default: bool
   has_spot_lights: bool
   has_orthographic_camera: bool
+  has_lens_distortion: bool
   splat_position: array("*", wp.vec3)
   splat_rotation: array("*", wp.quat)
   splat_scale: array("*", wp.vec3)
