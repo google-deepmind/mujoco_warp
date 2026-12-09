@@ -197,7 +197,7 @@ def _fixed_vjp(
   # Model:
   jnt_qposadr: wp.array[int],
   wrap_objid: wp.array[int],
-  wrap_prm: wp.array[float],
+  wrap_prm: wp.array2d[float],
   tendon_jnt_adr: wp.array[int],
   wrap_jnt_adr: wp.array[int],
   # In:
@@ -208,7 +208,10 @@ def _fixed_vjp(
   worldid, element = wp.tid()
   wrap = wrap_jnt_adr[element]
   wp.atomic_add(
-    res_qpos_out, worldid, jnt_qposadr[wrap_objid[wrap]], wrap_prm[wrap] * length_bar[worldid, tendon_jnt_adr[element]]
+    res_qpos_out,
+    worldid,
+    jnt_qposadr[wrap_objid[wrap]],
+    wrap_prm[worldid % wrap_prm.shape[0], wrap] * length_bar[worldid, tendon_jnt_adr[element]],
   )  # kernel_analyzer: ignore[atomic]
 
 
@@ -228,7 +231,7 @@ def _spatial_vjp(wrapped: bool):
     ten_J_colind: wp.array[int],
     wrap_type: wp.array[int],
     wrap_objid: wp.array[int],
-    wrap_prm: wp.array[float],
+    wrap_prm: wp.array2d[float],
     body_subtreenum: wp.array[int],
     wrap_pulley_scale: wp.array[float],
     # Data in:
@@ -270,7 +273,7 @@ def _spatial_vjp(wrapped: bool):
       pos = geom_xpos_in[worldid, geom]
       quat = geom_xquat_in[worldid, geom]
       radius = geom_size[worldid % geom_size.shape[0], geom][0]
-      sideid = int(wp.round(wrap_prm[adr]))
+      sideid = int(wp.round(wrap_prm[worldid % wrap_prm.shape[0], adr]))
       if sideid >= 0:
         side = site_xpos_in[worldid, sideid]
       length, c0, c1 = util_misc.wrap(a, b, pos, math.quat_to_mat(quat), radius, wrap_type[adr], side)
