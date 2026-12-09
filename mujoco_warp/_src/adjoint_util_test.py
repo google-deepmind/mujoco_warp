@@ -72,6 +72,50 @@ class AdjointUtilTest(parameterized.TestCase):
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
+  @parameterized.parameters(1, 2)
+  def test_clone_nograd(self, nworld):
+    """Cloned arrays, including nested fields, own storage without gradient buffers."""
+    _, _, _, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="slide"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2,
+      njmax=4,
+    )
+    fields = ("qpos", "efc.pos", "contact.pos")
+    originals = {}
+    for name in fields:
+      source = diff.get(d, name)
+      values = np.arange(source.numpy().size, dtype=np.float32).reshape(source.numpy().shape) + 1.0
+      source.assign(values)
+      source.requires_grad = True
+      source.grad.fill_(0.25)
+      originals[name] = values
+
+    cloned = adjoint_util.clone_nograd(d)
+    self.assertEqual(cloned.nworld, nworld)
+    self.assertIsNot(cloned.efc, d.efc)
+    self.assertIsNot(cloned.contact, d.contact)
+    self.assertEqual(cloned.act.shape, d.act.shape)
+    self.assertFalse(cloned.act.requires_grad)
+    for name in fields:
+      source, target = diff.get(d, name), diff.get(cloned, name)
+      self.assertNotEqual(target.ptr, source.ptr)
+      self.assertFalse(target.requires_grad)
+      self.assertIsNone(target.grad)
+      np.testing.assert_array_equal(target.numpy(), originals[name])
+      target.fill_(wp.inf)
+      np.testing.assert_array_equal(source.numpy(), originals[name])
+      np.testing.assert_array_equal(source.grad.numpy(), 0.25)
+
   def test_safe_sqrt(self):
     x = wp.array([0.0, 1.0, 4.0], dtype=float, requires_grad=True)
     out = wp.full(3, wp.inf, dtype=float, requires_grad=True)
