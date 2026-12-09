@@ -42,6 +42,8 @@ TILE_SIZE_JTDAJ_DENSE = 16
 # max Newton Hessian size factored as one tile; past it the blocked path's factor reuse wins on
 # Blackwell (Ada keeps one tile ahead to 64)
 H_ONE_TILE_MAX = 48
+# min Newton Hessian size for sparse-tile reverse block Cholesky
+SPARSE_BLOCK_CHOLESKY_DIM = 96
 
 # max M block size where dense tile-Cholesky beats sparse LDL (wins to ~64, degrades past ~80)
 M_BLOCK_DENSE_MAX = 64
@@ -1940,6 +1942,9 @@ class Model:
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
     M_tile_offdiag: per Newton H tile, whether M couples DOFs within it (nv_tile,)
     M_tile_full: M and its fill-in cover every tile of the Newton H, so no tile can be skipped
+    h_perm: natural DOF -> permuted Newton H index (identity when has_h_perm is False) (nv,)
+    h_invperm: permuted Newton H index -> natural DOF (identity when has_h_perm is False) (nv,)
+    has_h_perm: whether sparse-tile Newton Cholesky uses a non-identity internal H permutation
     qD_fullm_i: D-structure row indices for RNE derivatives
     qD_fullm_j: D-structure column indices for RNE derivatives
     M_mulm_rowadr: sparse matmul row pointers
@@ -2565,6 +2570,9 @@ class Model:
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
   M_tile_full: bool  # M and its fill-in cover every tile of the Newton H, so no tile can be skipped
+  h_perm: array("nv", int)  # natural DOF -> permuted Newton H index (identity when has_h_perm is False)
+  h_invperm: array("nv", int)  # permuted Newton H index -> natural DOF (identity when has_h_perm is False)
+  has_h_perm: bool  # whether sparse-tile Newton Cholesky uses a non-identity internal H permutation
   qD_fullm_i: array("nqD_fullm", int)  # D-structure (full square) row indices for RNE derivatives
   qD_fullm_j: array("nqD_fullm", int)  # D-structure (full square) column indices for RNE derivatives
   # Gather-based sparse mul_m indices (thread per DOF, no atomics)

@@ -3886,6 +3886,109 @@ class IOTest(parameterized.TestCase):
     io.override_model(m, {"opt.solmix": "average"})
     self.assertEqual(m.opt.solmix, types.SolMix.AVERAGE)
 
+  def test_h_perm_rigid_last_and_gate(self):
+    """Tests static rigid-last RCM H permutation, pinned-vertex classification, and gate."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" integrator="discrete"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body name="hand" pos="0 0 .5">
+            <joint name="lift" type="slide"/>
+            <geom type="box" size=".1 .05 .02" mass="1"/>
+            <body name="right_gripper" pos=".1 0 -.1">
+              <joint name="right" type="slide" axis="-1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="rf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos="-.05 0 -.05" dim="3" mass=".5">
+                <edge equality="true"/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+            <body name="left_gripper" pos="-.1 0 -.1">
+              <joint name="left" type="slide" axis="1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="lf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos=".05 0 -.05" dim="3" mass=".5">
+                <edge equality="true"/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+          </body>
+          <body name="box" pos="0 0 .06">
+            <freejoint/>
+            <geom type="box" size=".04 .04 .04" mass=".5"/>
+          </body>
+        </worldbody>
+        <equality>
+          <joint joint1="right" joint2="left"/>
+        </equality>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertTrue(m.has_h_perm)
+
+    h_perm = m.h_perm.numpy()
+    h_invperm = m.h_invperm.numpy()
+    arange = np.arange(m.nv, dtype=np.int32)
+    np.testing.assert_array_equal(h_perm[h_invperm], arange)
+    np.testing.assert_array_equal(h_invperm[h_perm], arange)
+
+    # Rigid DOFs (lift, right, left, and trailing freejoint box) must all precede flex vertex DOFs.
+    # Pinned flex vertices point to right_gripper/left_gripper (body_dofnum=1) and must stay rigid.
+    rigid_dofs = [
+      d for d in range(mjm.nv) if not (mjm.body_dofnum[mjm.dof_bodyid[d]] == 3 and mjm.body_jntnum[mjm.dof_bodyid[d]] == 3)
+    ]
+    flex_dofs = [d for d in range(mjm.nv) if d not in rigid_dofs]
+    self.assertEqual(len(rigid_dofs), 9)
+    self.assertTrue(np.all(h_perm[rigid_dofs] < len(rigid_dofs)))
+    self.assertTrue(np.all(h_perm[flex_dofs] >= len(rigid_dofs)))
+
+    # A regular strip flex already ordered along its length does not pass the 0.85 tile-GEMM gate.
+    _, _, m_strip, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="strip" type="grid" count="20 2 1" spacing=".05 .05 .05" dim="2" mass=".5">
+            <elasticity young="1e4" poisson="0.3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m_strip.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_strip.has_h_perm)
+    np.testing.assert_array_equal(m_strip.h_perm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
+    np.testing.assert_array_equal(m_strip.h_invperm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
+
+    # Non-flex model (nv > 96) stays identity.
+    link = '<body><joint axis="0 1 0"/><geom size=".1" contype="0" conaffinity="0"/>'
+    links = link * 36 + "</body>" * 36
+    _, _, m_rigid, _ = test_data.fixture(xml=f"<mujoco><worldbody>{links}{links}{links}</worldbody></mujoco>")
+    self.assertGreater(m_rigid.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_rigid.has_h_perm)
+    np.testing.assert_array_equal(m_rigid.h_perm.numpy(), np.arange(m_rigid.nv, dtype=np.int32))
+
+    # Small flex (nv <= 96) stays identity.
+    _, _, m_small, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="f" type="box" count="3 3 3" spacing=".05 .05 .05" dim="3" mass=".5">
+            <edge equality="true"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertLessEqual(m_small.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_small.has_h_perm)
+    np.testing.assert_array_equal(m_small.h_perm.numpy(), np.arange(m_small.nv, dtype=np.int32))
+
 
 if __name__ == "__main__":
   wp.init()
