@@ -749,7 +749,14 @@ def _frc_blocks(block_dim: int):
   rows sum into one atomic. DOF friction rows have no block.
   """
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"block_dim": block_dim})
+  # registers bound to fit block_dim above the block_dim=32 occupancy probe (as
+  # solver._update_constraint_init_qfrc_constraint_blocks)
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"block_dim": block_dim},
+    launch_bounds=block_dim if block_dim > 32 else None,
+  )
   def kernel(
     # Model:
     nv: int,
