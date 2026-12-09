@@ -2794,7 +2794,6 @@ class IslandGroups:
   island_count: array("nworld", "*", int)
   island_cursor: array("nworld", "*", int)
   tree_group: array("nworld", "*", int)
-  island_root: array("nworld", "*", int)
   island_acc: array("nworld", "*", int)
   # dense rows by world row, plus a tile of rows tile kernels read past the last; not zeroed (in a
   # graph capture a fill would run every step)

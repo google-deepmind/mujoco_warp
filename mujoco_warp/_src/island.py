@@ -1818,7 +1818,10 @@ def dense_set(
   """
   if srow >= 0:
     n = srow & 63  # the rows' stride
-    dense_J_out[worldid, 0, (srow >> 6) + k * n + dof_densecol_in[worldid, dofid]] = value
+    col = dof_densecol_in[worldid, dofid]
+    # a sleeping tree's DOFs are in no island: they have no column
+    if col >= 0:
+      dense_J_out[worldid, 0, (srow >> 6) + k * n + col] = value
 
 
 @wp.func
@@ -1859,7 +1862,6 @@ def create_groups(nworld: int, ntree: int, nv: int, njmax: int, width: int) -> t
     island_count=wp.empty((nworld, ntree * ROW_CLASSES), dtype=int),
     island_cursor=wp.empty((nworld, ntree * ROW_RECORD), dtype=int),
     tree_group=wp.empty(shape, dtype=int),
-    island_root=wp.empty(shape, dtype=int),
     island_acc=wp.empty(shape, dtype=int),
     # dense rows by world row, plus a tile of rows tile kernels read past the last; not zeroed (in a
     # graph capture a fill would run every step)
@@ -2045,8 +2047,6 @@ def _island_world(ntree: int, chunk: int):
     efc_J_rownnz_out: wp.array2d[int],
     efc_J_rowadr_out: wp.array2d[int],
     efc_J_out: wp.array3d[float],
-    efc_force_out: wp.array2d[float],
-    efc_state_out: wp.array2d[int],
     efc_island_out: wp.array2d[int],
     tree_island_out: wp.array2d[int],
     dof_island_out: wp.array2d[int],
@@ -2068,7 +2068,6 @@ def _island_world(ntree: int, chunk: int):
     island_cursor_out: wp.array2d[int],
     tree_iofs_out: wp.array2d[int],
     tree_group_out: wp.array2d[int],
-    island_root_out: wp.array2d[int],
     island_acc_out: wp.array2d[int],
     ngroup_out: wp.array[int],
     island_group_out: wp.array2d[int],
@@ -2117,8 +2116,6 @@ def _island_world(ntree: int, chunk: int):
         root = island_parent_out[worldid, t]
         label = island_acc_out[worldid, root]
         tree_island_out[worldid, t] = label
-        if root == t:
-          island_root_out[worldid, label] = t
     _block_sync()
     # nefc overflow: one island, whose rows in class order lose the last contacts past njmax as the
     # world solver's do (cutting at an island boundary drops whole islands, limits included)
@@ -2130,10 +2127,6 @@ def _island_world(ntree: int, chunk: int):
       for t in range(lane, ntree, lanes):
         if tree_island_out[worldid, t] >= 0:
           tree_island_out[worldid, t] = 0
-          # the island sleeps only if all its trees do: any awake tree stands for it
-          if tree_awake_in:
-            if tree_awake_in[worldid, t] != 0:
-              island_root_out[worldid, 0] = t
     if lane == 0:
       nisland_out[worldid] = nisland
     _block_sync()
@@ -2145,7 +2138,6 @@ def _island_world(ntree: int, chunk: int):
     acc = wp.tile_zeros(shape=K, dtype=int, storage="shared")
     tisland = wp.tile_zeros(shape=K, dtype=int, storage="shared")
     tdofnum = wp.tile_zeros(shape=K, dtype=int, storage="shared")
-    iawake = wp.tile_zeros(shape=K, dtype=int, storage="shared")
     rowadr = int(0)
     nidof = int(0)
     free = int(0)
@@ -2217,18 +2209,11 @@ def _island_world(ntree: int, chunk: int):
               tree_group_out[worldid, t0 + kt] = -1
               free += n
         _block_sync()
-      # the chunk's islands awake, loaded in parallel for the serial pass
-      for k in range(lane, wp.min(K, nisland - l0), lanes):
-        awake = int(1)
-        if tree_awake_in:
-          awake = tree_awake_in[worldid, island_root_out[worldid, l0 + k]]
-        _tile_set(iawake, k, awake)
-      _block_sync()
       if lane == 0:
         for k in range(wp.min(K, nisland - l0)):
           i = l0 + k
           nrow = counts[k * ROW_CLASSES + ROW_OTHER] + counts[k * ROW_CLASSES + ROW_CONTACT]
-          asleep = iawake[k] == 0
+          # an island is awake: sleeping trees are in none
           run = _group_add(
             worldid,
             run,
@@ -2237,7 +2222,7 @@ def _island_world(ntree: int, chunk: int):
             ndof[k],
             nrow,
             _island_rows_fit(nrow, run.iefcadr, njmax_in),
-            asleep,
+            False,
             merge,
             merge_nv,
             wide,
@@ -2333,8 +2318,7 @@ def _island_world(ntree: int, chunk: int):
       for k in range(lane, wp.min(K, ngroup - g0), lanes):
         i = g0 + k
         n = group_nv_out[worldid, i]
-        # sleeping groups are not solved: their rows stay sparse
-        if _dense_width(n, wide) > 0 and group_nisland_out[worldid, i] > 0 and not group_asleep_out[worldid, i]:
+        if _dense_width(n, wide) > 0 and group_nisland_out[worldid, i] > 0:
           nrow = group_nefc_out[worldid, i]
           _tile_set(dsize, k, nrow * dense_stride(n))
           _tile_set(dext, k, nrow * (dense_stride(n) - wp.min(n, max_efc_J_rownnz)))
@@ -2386,7 +2370,7 @@ def _island_world(ntree: int, chunk: int):
       islandid = tree_island_out[worldid, tree]
       local = tree_iofs_out[worldid, tree] + dofid - tree_dofadr[tree]
       g = int(-1)
-      col = int(0)
+      col = int(-1)
       if islandid >= 0:
         idof = island_idofadr_out[worldid, islandid] + local
         if local == 0:
@@ -2404,7 +2388,7 @@ def _island_world(ntree: int, chunk: int):
       dof_densecol_out[worldid, dofid] = col
 
     # rows in island order, a chunk of islands at a time: identity maps, each row's island and
-    # group; sleeping rows have no force
+    # group
     iefc = wp.tile_zeros(shape=K, dtype=int, storage="shared")
     for lc in range(NCH):
       l0 = lc * K
@@ -2431,9 +2415,6 @@ def _island_world(ntree: int, chunk: int):
           map_iefc2efc_out[worldid, r] = r
           iefc_islandid_out[worldid, r] = i
           efc_group_out[worldid, r] = g
-          if group_asleep_out[worldid, g]:
-            efc_force_out[worldid, r] = 0.0
-            efc_state_out[worldid, r] = types.ConstraintState.SATISFIED
         _block_sync()
 
   return kernel
@@ -2477,8 +2458,6 @@ def island_layout(
       d.efc.J_rownnz,
       d.efc.J_rowadr,
       d.efc.J,
-      d.efc.force,
-      d.efc.state,
       d.efc.island,
       d.tree_island,
       d.dof_island,
@@ -2499,7 +2478,6 @@ def island_layout(
       island_cursor,
       buf.tree_iofs,
       buf.tree_group,
-      buf.island_root,
       buf.island_acc,
       buf.ngroup,
       buf.island_group,
@@ -2572,6 +2550,21 @@ def rows_discover(
 
 
 @wp.func
+def rows_awake_tree(
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  tree: int,
+) -> int:
+  """The tree, or -1 if it sleeps: sleeping trees are in no island (as mj_island)."""
+  if tree >= 0:
+    if tree_awake_in[worldid, tree] == 0:
+      return -1
+  return tree
+
+
+@wp.func
 def rows_tendon_tree(
   # Model:
   dof_treeid: wp.array[int],
@@ -2579,12 +2572,24 @@ def rows_tendon_tree(
   ten_J_rowadr: wp.array[int],
   ten_J_colind: wp.array[int],
   # In:
+  tree_ok_in: wp.array2d[int],
+  ok_min: int,
+  worldid: int,
   tenid: int,
 ) -> int:
-  """A tree the tendon spans (its first DOF's)."""
-  if tenid < 0 or ten_J_rownnz[tenid] == 0:
+  """The first tree the tendon spans that can hold its rows.
+
+  tree_ok_in > ok_min marks those trees: the awake ones in discovery (tree_awake > 0), the ones in
+  an island when the rows are written (tree_island > -1).
+  """
+  if tenid < 0:
     return -1
-  return dof_treeid[ten_J_colind[ten_J_rowadr[tenid]]]
+  rowadr = ten_J_rowadr[tenid]
+  for k in range(ten_J_rownnz[tenid]):
+    tree = dof_treeid[ten_J_colind[rowadr + k]]
+    if tree_ok_in[worldid, tree] > ok_min:
+      return tree
+  return -1
 
 
 @wp.func
@@ -2594,6 +2599,8 @@ def rows_discover_tendon(
   ten_J_rownnz: wp.array[int],
   ten_J_rowadr: wp.array[int],
   ten_J_colind: wp.array[int],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
   # In:
   worldid: int,
   tree: int,
@@ -2603,12 +2610,14 @@ def rows_discover_tendon(
   # Out:
   island_parent_out: wp.array2d[int],
 ):
-  """Merge every tree a tendon spans with tree."""
+  """Merge every awake tree a tendon spans with tree."""
   if tenid < 0:
     return
   rowadr = ten_J_rowadr[tenid]
   for k in range(ten_J_rownnz[tenid]):
-    _dsu_union(island_parent_out, worldid, tree, dof_treeid[ten_J_colind[rowadr + k]], tree_island_out)
+    other = rows_awake_tree(tree_awake_in, worldid, dof_treeid[ten_J_colind[rowadr + k]])
+    if other >= 0:
+      _dsu_union(island_parent_out, worldid, tree, other, tree_island_out)
 
 
 @wp.func
@@ -2623,6 +2632,25 @@ def rows_write(
 ) -> int:
   """Address of a constraint's first row: its island's cursors start at the rows of each class."""
   return wp.atomic_add(island_cursor_out, worldid, island * ROW_RECORD + rowclass, nrow)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.func
+def rows_tree(
+  # Data in:
+  tree_island_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  tree0: int,
+  tree1: int,
+) -> int:
+  """The tree of a constraint that is in an island (its sleeping trees are in none), or -1."""
+  if tree0 >= 0:
+    if tree_island_in[worldid, tree0] >= 0:
+      return tree0
+  if tree1 >= 0:
+    if tree_island_in[worldid, tree1] >= 0:
+      return tree1
+  return -1
 
 
 @wp.func
@@ -2645,7 +2673,7 @@ def rows_island(
 
   Without a tree, nrow_max and no rows; the first dense row is -1 for sparse rows.
   """
-  tree = wp.where(tree0 >= 0, tree0, tree1)
+  tree = rows_tree(tree_island_in, worldid, tree0, tree1)
   if tree < 0:
     return wp.vec2i(nrow_max, -1)
   wp.atomic_add(nefc_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
@@ -2681,7 +2709,7 @@ def rows_island_counted(
 ) -> wp.vec2i:
   """rows_island, its stored rows added to the island's count (island_ne or island_nf: MuJoCo's)."""
   rows = rows_island(tree_island_in, worldid, tree0, tree1, nrow, rowclass, nrow_max, nefc_out, island_cursor_out)
-  tree = wp.where(tree0 >= 0, tree0, tree1)
+  tree = rows_tree(tree_island_in, worldid, tree0, tree1)
   if tree >= 0 and rows[0] < nrow_max:
     wp.atomic_add(
       island_count_out, worldid, tree_island_in[worldid, tree], wp.min(nrow, nrow_max - rows[0])

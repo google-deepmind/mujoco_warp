@@ -314,6 +314,9 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
     if lane == 0:
       world_done_out[worldid] = False
       nrow_used_out[worldid] = nrow
+      # the row of the DOFs outside the groups (see _dofs)
+      iqacc_out[worldid, iqacc_out.shape[1] - 1] = 0.0
+      search_out[worldid, iqacc_out.shape[1] - 1, 0] = 0.0
     for row in range(lane, nrow, lanes):
       row2dof_out[worldid, row] = -1
       iqacc_out[worldid, row] = 0.0
@@ -1474,7 +1477,9 @@ def _dofs(
       iqacc_out[worldid, row] = qacc0_in[worldid, dofid]
       iqfrc_smooth_out[worldid, row] = qfrc_smooth_in[worldid, dofid]
       iMa_out[worldid, row] = efc_Ma_in[worldid, dofid]
-  dof2row_out[worldid, dofid] = row
+  # a row of a group can have nonzeros on a sleeping tree's DOFs, which are in no group: they map
+  # to the last row, where the start point and the search stay zero
+  dof2row_out[worldid, dofid] = wp.where(row >= 0, row, iqacc_out.shape[1] - 1)
   dof_poolrow_out[worldid, dofid] = poolrow
   dof_local_out[worldid, dofid] = local
   if tree_awake_in:
@@ -1492,6 +1497,8 @@ def _dofs(
 def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> IslandContext:
   """The solver's state for these sizes and cone."""
   ntile_pool, nrow = _island_pool_size(nv, ntree, _TILE)
+  # the last row is no group's: DOFs outside the groups map to it (see _dofs)
+  nrow += _TILE
   elliptic = cone == types.ConeType.ELLIPTIC
   pool = (nworld, ntile_pool * _TILE, _TILE)
   return IslandContext(
@@ -2233,9 +2240,10 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                   i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
                   j = entry - i * (i + 1) // 2
                   h = w * efc_J_in[worldid, 0, rowadr + i] * efc_J_in[worldid, 0, rowadr + j]
-                  if h != 0.0:
-                    li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
-                    lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
+                  li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
+                  lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
+                  # not the DOFs of a sleeping tree, which are outside the group
+                  if h != 0.0 and li >= 0 and li < n and lj >= 0 and lj < n:
                     rc = _pool_rc(tilebase, ntile, li, lj)
                     # an entry of H belongs to other lanes in other rows, which run beside this
                     wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]

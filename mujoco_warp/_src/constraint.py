@@ -31,6 +31,7 @@ from mujoco_warp._src.island import _block_sync
 from mujoco_warp._src.island import _dsu_union
 from mujoco_warp._src.island import dense_set
 from mujoco_warp._src.island import dense_stride
+from mujoco_warp._src.island import rows_awake_tree
 from mujoco_warp._src.island import rows_discover
 from mujoco_warp._src.island import rows_discover_tendon
 from mujoco_warp._src.island import rows_island
@@ -1133,9 +1134,13 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     wp.atomic_add(ne_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
     if island_cursor_out:
-      rows_tree0 = rows_tendon_tree(island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, eq_obj1id[eqid])
+      rows_tree0 = rows_tendon_tree(
+        island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_out, -1, worldid, eq_obj1id[eqid]
+      )
       if rows_tree0 < 0:
-        rows_tree0 = rows_tendon_tree(island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, eq_obj2id[eqid])
+        rows_tree0 = rows_tendon_tree(
+          island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_out, -1, worldid, eq_obj2id[eqid]
+        )
       rows = rows_island_counted(
         tree_island_out,
         worldid,
@@ -2578,7 +2583,9 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     wp.atomic_add(nf_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
     if island_cursor_out:
-      rows_tree0 = rows_tendon_tree(island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tenid)
+      rows_tree0 = rows_tendon_tree(
+        island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_out, -1, worldid, tenid
+      )
       rows = rows_island_counted(
         tree_island_out,
         worldid,
@@ -3179,7 +3186,7 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enab
       rows = rows_island(
         tree_island_out,
         worldid,
-        rows_tendon_tree(island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tenid),
+        rows_tendon_tree(island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_out, -1, worldid, tenid),
         -1,
         nrow,
         ROW_OTHER,
@@ -7384,6 +7391,7 @@ def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool, flg
     body_treeid: wp.array[int],
     geom_bodyid: wp.array[int],
     # Data in:
+    tree_awake_in: wp.array2d[int],
     nacon_in: wp.array[int],
     # In:
     dist_in: wp.array[float],
@@ -7405,9 +7413,14 @@ def _island_discover_contacts(cone_type: types.ConeType, flg_adhesion: bool, flg
     ndim = wp.static(NDIM)(type_in, condim_in, dist_in, includemargin_in, adhesion_in, conid)
     if ndim > 0:
       geom = geom_in[conid]
+      worldid = worldid_in[conid]
       tree0 = body_treeid[geom_bodyid[geom[0]]]
       tree1 = body_treeid[geom_bodyid[geom[1]]]
-      rows_discover(worldid_in[conid], tree0, tree1, ndim, ROW_CONTACT, tree_island_out, island_parent_out, tree_nrow_out)
+      # sleeping trees are in no island (as mj_island)
+      if tree_awake_in:
+        tree0 = rows_awake_tree(tree_awake_in, worldid, tree0)
+        tree1 = rows_awake_tree(tree_awake_in, worldid, tree1)
+      rows_discover(worldid, tree0, tree1, ndim, ROW_CONTACT, tree_island_out, island_parent_out, tree_nrow_out)
 
   return kernel
 
@@ -7528,14 +7541,19 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
           active = active and awake
         if active:
           # as _equality_tendon: the second tendon's tree if the first spans no DOF
-          tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, eq_obj1id[eqid])
+          tree0 = rows_tendon_tree(
+            dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_awake_in, 0, worldid, eq_obj1id[eqid]
+          )
           if tree0 < 0:
-            tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, eq_obj2id[eqid])
+            tree0 = rows_tendon_tree(
+              dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_awake_in, 0, worldid, eq_obj2id[eqid]
+            )
           rows_discover_tendon(
             dof_treeid,
             ten_J_rownnz,
             ten_J_rowadr,
             ten_J_colind,
+            tree_awake_in,
             worldid,
             tree0,
             eq_obj1id[eqid],
@@ -7547,6 +7565,7 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
             ten_J_rownnz,
             ten_J_rowadr,
             ten_J_colind,
+            tree_awake_in,
             worldid,
             tree0,
             eq_obj2id[eqid],
@@ -7564,9 +7583,18 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
         if wp.static(enable_sleep):
           active = active and _tendon_awake(dof_treeid, ten_J_colind, tree_awake_in, worldid, ten_J_rowadr[i], ten_J_rownnz[i])
         if active:
-          tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, i)
+          tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_awake_in, 0, worldid, i)
           rows_discover_tendon(
-            dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, worldid, tree0, i, tree_island_out, island_parent_out
+            dof_treeid,
+            ten_J_rownnz,
+            ten_J_rowadr,
+            ten_J_colind,
+            tree_awake_in,
+            worldid,
+            tree0,
+            i,
+            tree_island_out,
+            island_parent_out,
           )
         rowclass = ROW_OTHER
       elif active and kind == 6:
@@ -7604,11 +7632,24 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
             dof_treeid, ten_J_colind, tree_awake_in, worldid, ten_J_rowadr[tenid], ten_J_rownnz[tenid]
           )
         if active:
-          tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tenid)
+          tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_awake_in, 0, worldid, tenid)
           rows_discover_tendon(
-            dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, worldid, tree0, tenid, tree_island_out, island_parent_out
+            dof_treeid,
+            ten_J_rownnz,
+            ten_J_rowadr,
+            ten_J_colind,
+            tree_awake_in,
+            worldid,
+            tree0,
+            tenid,
+            tree_island_out,
+            island_parent_out,
           )
         rowclass = ROW_OTHER
+      # sleeping trees are in no island (as mj_island): a constraint counts on an awake tree
+      if wp.static(enable_sleep):
+        tree0 = rows_awake_tree(tree_awake_in, worldid, tree0)
+        tree1 = rows_awake_tree(tree_awake_in, worldid, tree1)
       if tree0 < 0:
         tree0 = tree1
         tree1 = -1
@@ -7669,6 +7710,7 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
         inputs=[
           m.body_treeid,
           m.geom_bodyid,
+          d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None,
           d.nacon,
           d.contact.dist,
           d.contact.dim,

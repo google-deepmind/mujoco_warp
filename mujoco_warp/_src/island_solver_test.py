@@ -832,6 +832,60 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertEqual(niter[i], niter[0])
       np.testing.assert_allclose(qacc[i], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
 
+  @parameterized.product(dense=(True, False), asleep=(0, 1))
+  def test_sleeping_tree_of_constraint(self, dense, asleep):
+    """A constraint between an awake and a sleeping tree: the sleeping tree is in no island.
+
+    The awake tree is solved against the sleeping one at rest, as the world solver holds it.
+    """
+    # a weld, and a tendon with friction and a limit, between the first two trees
+    xml = """
+      <mujoco>
+        <option jacobian="sparse"><flag sleep="enable"/></option>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <body name="a" pos="0 0 1"><freejoint/><geom type="box" size=".05 .05 .05"/><site name="sa"/></body>
+          <body name="b" pos=".3 0 1"><freejoint/><geom type="box" size=".05 .05 .05"/><site name="sb"/></body>
+          <body name="c" pos="2 0 .049"><freejoint/><geom type="box" size=".05 .05 .05"/></body>
+        </worldbody>
+        <tendon>
+          <spatial frictionloss=".5" limited="true" range="0 .2"><site site="sa"/><site site="sb"/></spatial>
+        </tendon>
+        <equality><weld body1="a" body2="b"/></equality>
+      </mujoco>
+    """
+    awake_dofs = slice(6 * (1 - asleep), 6 * (1 - asleep) + 6)
+    asleep_dofs = slice(6 * asleep, 6 * asleep + 6)
+    results = []
+    for islands in (False, True):
+      mjm = mujoco.MjModel.from_xml_string(xml)
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[awake_dofs][3:] = (1.0, 2.0, 3.0)
+      mujoco.mj_forward(mjm, mjd)
+      # the wake passes of a step can leave one tree of a constraint asleep: set that state
+      mjd.tree_asleep[asleep] = asleep
+      m = mjw.put_model(mjm)
+      _islands(m, islands)
+      d = mjw.put_data(mjm, mjd)
+      for out in (d.qacc, d.qfrc_constraint):
+        out.fill_(wp.inf)
+      with mock.patch.object(island, "_DENSE", dense):
+        mjw.make_constraint(m, d)
+        d.qacc_warmstart.zero_()
+        mjw.solve(m, d)
+      self.assertEqual(d.island_order, islands)
+      self.assertEqual((d.ne.numpy()[0], d.nf.numpy()[0], d.nl.numpy()[0]), (6, 1, 1))
+      results.append((d.qacc.numpy()[0], d.qfrc_constraint.numpy()[0]))
+    tree_island = d.tree_island.numpy()[0]
+    self.assertEqual(tree_island[asleep], -1)
+    self.assertGreaterEqual(tree_island[1 - asleep], 0)
+    (qacc0, qfrc0), (qacc1, qfrc1) = results
+    self.assertGreater(np.abs(qfrc0[awake_dofs]).max(), 0.1)
+    np.testing.assert_array_equal(qacc1[asleep_dofs], 0.0)
+    np.testing.assert_array_equal(qfrc1[asleep_dofs], 0.0)
+    np.testing.assert_allclose(qacc1, qacc0, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(qfrc1, qfrc0, rtol=1e-4, atol=1e-4)
+
   def test_reset_data(self):
     """reset_data leaves no island rows or groups for a solve before the next make_constraint."""
     mjm, mjd, m, _ = _fixture()
