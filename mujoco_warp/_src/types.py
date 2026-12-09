@@ -1790,6 +1790,7 @@ class Model:
     efm_BT_off: supernodal update block column offsets (nefmBT,)
     efm_L_M_src: M/qH CSR index for each diagonal block entry in efm_L (nefmL,)
     efm_L_K_src: efm_K CSR index for each entry in efm_L (nefmL,)
+    efm_L_comp_adr: component block boundaries in efm_L (ncomp+1,)
     efm_tree_id: tree index for each eligible uncovered discrete CG block (nefm_tree_blk,)
     efm_tree_off: packed lower-triangle offset for each eligible tree block (nefm_tree_blk,)
     efm_dof2blk: eligible uncovered tree block index per DOF, or -1 (nv,)
@@ -1807,6 +1808,7 @@ class Model:
     nmaxcondim: maximum condim across geoms, pairs, and flexes
     nmaxpyramid: maximum number of pyramid directions
     nflexintcell: total interp cells (non-strain) for passive forces
+    max_flex_interp_npc: max nodes per interpolated flex cell
     is_sparse: constraint Jacobian/Hessian layout (sparse vs dense). Does not affect M, whose
       factorization is a per-block decision -- see M_tiles and m_block_layout
     qLD_block_total: packed length of the dense region per world (also the offset of the LDL region)
@@ -1820,10 +1822,14 @@ class Model:
     flg_surfacevel: whether model has non-zero surfacevel
     has_sdf_geom: whether the model contains SDF geoms
     has_flex_selfcollide: whether any flex has self-collision enabled
+    has_flex_flex_collide: whether at least two flexes have dynamic BVHs
+    has_flex_rod_box: whether any 1D flex rod uses a box cross-section
     has_flex_passive: whether any flex has passive contact enabled
     has_flex_snh: whether any flex uses 3D SNH elasticity
     has_non_simple_flex: whether any flex has non-simple vertex bodies
-    has_flex_edge_stiff_damp: whether any non-rigid flex has edge stiffness or damping
+    has_flex_edge_stiff_damp: whether any non-rigid flex has edge stiffness or damping at put_model
+    has_flex_elasticity: whether any non-interpolated flex has element stiffness at put_model
+    has_flex_2d_bending: whether any non-interpolated 2D flex has bending data at put_model
     has_flex_stiff: whether any flex contributes elastic stiffness
     has_tendon_stiffness: whether any tendon has positive stiffness
     has_tendon_damping: whether any tendon has positive damping
@@ -1958,10 +1964,13 @@ class Model:
     M_mulm_entry: sparse matmul column (low 32 bits) and matrix address (high 32 bits)
     flex_elemflexid: maps each element index directly to its flexid         (nflexelem,)
     flex_bvhflexid: maps each dynamic bvh node to its flexid                (nbvhdynamic,)
+    flex_bvh_leaf: dynamic bvh node indices of leaf nodes                   (nflexbvhleaf,)
     flex_bvh_tree: internal flex bvh node ids by tree depth
     flex_edgeflexid: maps each edge index directly to its flexid            (nflexedge,)
     flex_shellflexid: maps each shell index directly to its flexid          (nflexshelldata,)
     flex_vertflexid: maps each vertex index directly to its flexid          (nflexvert,)
+    flex_plane_id: plane geom ids for flex collision                        (nflexplane,)
+    flex_geom_id: non-plane geom ids eligible by type for flex collision    (nflexgeom,)
     flex_shelladr: maps each flex to its start shell index                  (nflex,)
     flex_faceadr: maps each flex to its start face index                    (nflex,)
     flex_simple: whether all vertices of flex are on simple bodies          (nflex,)
@@ -2435,6 +2444,7 @@ class Model:
   efm_BT_off: array("nefmBT", int)
   efm_L_M_src: array("nefmL", int)
   efm_L_K_src: array("nefmL", int)
+  efm_L_comp_adr: array("nefm_comp_adr", int)
   efm_tree_id: array("nefm_tree_blk", int)
   efm_tree_off: array("nefm_tree_blk", int)
   efm_dof2blk: array("nv", int)
@@ -2450,6 +2460,7 @@ class Model:
   nmaxcondim: int
   nmaxpyramid: int
   nflexintcell: int
+  max_flex_interp_npc: int
   is_sparse: bool
   qLD_block_total: int
   qLD_block_adr: array("nv", int)
@@ -2462,10 +2473,14 @@ class Model:
   flg_surfacevel: bool
   has_sdf_geom: bool
   has_flex_selfcollide: bool
+  has_flex_flex_collide: bool
+  has_flex_rod_box: bool
   has_flex_passive: bool
   has_flex_snh: bool
   has_non_simple_flex: bool
   has_flex_edge_stiff_damp: bool
+  has_flex_elasticity: bool
+  has_flex_2d_bending: bool
   has_flex_stiff: bool
   has_tendon_stiffness: bool
   has_tendon_damping: bool
@@ -2590,10 +2605,13 @@ class Model:
   M_mulm_entry: array("nM_mulm", wp.uint64)
   flex_elemflexid: array("nflexelem", int)
   flex_bvhflexid: array("nbvhdynamic", int)
+  flex_bvh_leaf: array("nflexbvhleaf", int)
   flex_bvh_tree: tuple[array("nbvhdynamic", int), ...]
   flex_edgeflexid: array("nflexedge", int)
   flex_shellflexid: array("nflexshelldata", int)
   flex_vertflexid: array("nflexvert", int)
+  flex_plane_id: array("nflexplane", int)
+  flex_geom_id: array("nflexgeom", int)
   flex_shelladr: array("nflex", int)
   flex_faceadr: array("nflex", int)
   flex_simple: array("nflex", bool)

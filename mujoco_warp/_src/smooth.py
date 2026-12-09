@@ -453,17 +453,15 @@ def _site_local_to_global(enable_sleep: bool = False):
 @wp.kernel
 def _flex_vertices(
   # Model:
-  nflex: int,
   flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_nodeadr: wp.array[int],
-  flex_vertadr: wp.array[int],
-  flex_vertnum: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_vertcell: wp.array[int],
   flex_vert: wp.array[wp.vec3],
   flex_vert0: wp.array[wp.vec3],
   flex_centered: wp.array[bool],
+  flex_vertflexid: wp.array[int],
   # Data in:
   xpos_in: wp.array2d[wp.vec3],
   xquat_in: wp.array2d[wp.quat],
@@ -472,11 +470,7 @@ def _flex_vertices(
   flexvert_xpos_out: wp.array2d[wp.vec3],
 ):
   worldid, vertid = wp.tid()
-
-  for f in range(nflex):
-    locid = vertid - flex_vertadr[f]
-    if locid >= 0 and locid < flex_vertnum[f]:
-      break
+  f = flex_vertflexid[vertid]
 
   order = flex_interp[f]
   if order != 0:
@@ -509,44 +503,65 @@ def _flex_vertices(
       local_x = wp.clamp(ux - float(ci), 0.0, 1.0)
       local_y = wp.clamp(uy - float(cj), 0.0, 1.0)
       local_z = wp.clamp(uz - float(ck), 0.0, 1.0)
-    local = wp.vec3(local_x, local_y, local_z)
 
     # Node grid dimensions
     ny_g = cy + 1
     nz_g = cz + 1
     nstart = flex_nodeadr[f]
 
-    # Accumulate weighted node positions
-    result = wp.vec3(0.0, 0.0, 0.0)
-    two = int(2)
-    three = int(3)
-    for li in range(two):
-      for lj in range(two):
-        for lk in range(two):
-          w = support.eval_basis_trilinear(local, li * 4 + lj * 2 + lk)
-          if w != 0.0:
-            gi = ci + li
-            gj = cj + lj
-            gk = ck + lk
-            is_int = order < 0 and gi > 0 and gi < cx and gj > 0 and gj < cy and gk > 0 and gk < cz
-            idx_x = wp.vec3i(0, cx, gi)
-            idx_y = wp.vec3i(0, cy, gj)
-            idx_z = wp.vec3i(0, cz, gk)
-            s = float(gi) / float(cx)
-            t = float(gj) / float(cy)
-            u = float(gk) / float(cz)
-            wx = wp.vec3(1.0 - s, s, -1.0)
-            wy = wp.vec3(1.0 - t, t, -1.0)
-            wz = wp.vec3(1.0 - u, u, -1.0)
-            a_start = int(0) if is_int else int(2)
-            for a in range(a_start, three):
-              for b in range(a_start, three):
-                for c in range(a_start, three):
-                  if is_int and a == 2 and b == 2 and c == 2:
-                    continue
-                  w_tfi = w * wx[a] * wy[b] * wz[c] if is_int else w
-                  node_idx = (idx_x[a] * ny_g + idx_y[b]) * nz_g + idx_z[c]
-                  result += w_tfi * flexnode_xpos_in[worldid, nstart + node_idx]
+    if order > 0:
+      # Direct 8-corner trilinear interpolation without TFI inner loops.
+      wx0 = 1.0 - local_x
+      wy0 = 1.0 - local_y
+      wz0 = 1.0 - local_z
+      base = nstart + (ci * ny_g + cj) * nz_g + ck
+      sy = nz_g
+      sx = ny_g * nz_g
+      result = (
+        (wx0 * wy0 * wz0) * flexnode_xpos_in[worldid, base]
+        + (wx0 * wy0 * local_z) * flexnode_xpos_in[worldid, base + 1]
+        + (wx0 * local_y * wz0) * flexnode_xpos_in[worldid, base + sy]
+        + (wx0 * local_y * local_z) * flexnode_xpos_in[worldid, base + sy + 1]
+        + (local_x * wy0 * wz0) * flexnode_xpos_in[worldid, base + sx]
+        + (local_x * wy0 * local_z) * flexnode_xpos_in[worldid, base + sx + 1]
+        + (local_x * local_y * wz0) * flexnode_xpos_in[worldid, base + sx + sy]
+        + (local_x * local_y * local_z) * flexnode_xpos_in[worldid, base + sx + sy + 1]
+      )
+    else:
+      local = wp.vec3(local_x, local_y, local_z)
+      result = wp.vec3(0.0, 0.0, 0.0)
+      two = int(2)
+      three = int(3)
+      for li in range(two):
+        for lj in range(two):
+          for lk in range(two):
+            w = support.eval_basis_trilinear(local, li * 4 + lj * 2 + lk)
+            if w != 0.0:
+              gi = ci + li
+              gj = cj + lj
+              gk = ck + lk
+              is_int = gi > 0 and gi < cx and gj > 0 and gj < cy and gk > 0 and gk < cz
+              if is_int:
+                idx_x = wp.vec3i(0, cx, gi)
+                idx_y = wp.vec3i(0, cy, gj)
+                idx_z = wp.vec3i(0, cz, gk)
+                s = float(gi) / float(cx)
+                t = float(gj) / float(cy)
+                u = float(gk) / float(cz)
+                wx = wp.vec3(1.0 - s, s, -1.0)
+                wy = wp.vec3(1.0 - t, t, -1.0)
+                wz = wp.vec3(1.0 - u, u, -1.0)
+                for a in range(three):
+                  for b in range(three):
+                    for c in range(three):
+                      if a == 2 and b == 2 and c == 2:
+                        continue
+                      w_tfi = w * wx[a] * wy[b] * wz[c]
+                      node_idx = (idx_x[a] * ny_g + idx_y[b]) * nz_g + idx_z[c]
+                      result += w_tfi * flexnode_xpos_in[worldid, nstart + node_idx]
+              else:
+                node_idx = (gi * ny_g + gj) * nz_g + gk
+                result += w * flexnode_xpos_in[worldid, nstart + node_idx]
 
     flexvert_xpos_out[worldid, vertid] = result
   else:
@@ -601,7 +616,9 @@ def _flex_nodes(
 @wp.kernel
 def _flex_edges(
   # Model:
+  body_parentid: wp.array[int],
   body_rootid: wp.array[int],
+  dof_bodyid: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_edge: wp.array[wp.vec2i],
@@ -634,15 +651,19 @@ def _flex_edges(
   edge, edge_length = math.normalize_with_norm(vec)
   flexedge_length_out[worldid, edgeid] = edge_length
 
+  rownnz = flexedge_J_rownnz[edgeid]
+  if rownnz == 0:
+    flexedge_velocity_out[worldid, edgeid] = 0.0
+    return
+
   b1 = flex_vertbodyid[vbase0]
   b2 = flex_vertbodyid[vbase1]
-
-  rownnz = flexedge_J_rownnz[edgeid]
-  if b1 < 0 or b2 < 0 or rownnz == 0:
+  if b1 < 0 or b2 < 0:
     flexedge_velocity_out[worldid, edgeid] = 0.0
     return
 
   rowadr = flexedge_J_rowadr[edgeid]
+  top_level = body_parentid[b1] == 0 and body_parentid[b2] == 0
   root1 = body_rootid[b1]
   root2 = body_rootid[b2]
   com1 = subtree_com_in[worldid, root1]
@@ -656,13 +677,18 @@ def _flex_edges(
     cdof = cdof_in[worldid, dofid]
     cdof_ang = wp.spatial_top(cdof)
     cdof_lin = wp.spatial_bottom(cdof)
+    if top_level:
+      db = dof_bodyid[dofid]
+      a1 = db == b1
+      a2 = db == b2
+    else:
+      a1 = body_isdofancestor[b1, dofid] != 0
+      a2 = body_isdofancestor[b2, dofid] != 0
     J_val = float(0.0)
-    if body_isdofancestor[b1, dofid] != 0:
-      jacp1 = cdof_lin + wp.cross(cdof_ang, offset1)
-      J_val -= wp.dot(jacp1, edge)
-    if body_isdofancestor[b2, dofid] != 0:
-      jacp2 = cdof_lin + wp.cross(cdof_ang, offset2)
-      J_val += wp.dot(jacp2, edge)
+    if a1:
+      J_val -= wp.dot(cdof_lin + wp.cross(cdof_ang, offset1), edge)
+    if a2:
+      J_val += wp.dot(cdof_lin + wp.cross(cdof_ang, offset2), edge)
     flexedge_J_out[worldid, rowadr + i] = J_val
     vel += J_val * qvel_in[worldid, dofid]
 
@@ -1060,8 +1086,9 @@ def _flex_rod_ref(
 
 @event_scope
 def flex(m: Model, d: Data):
-  if m.nflex > 0:
-    d.flex_hessian_valid.zero_()
+  if m.nflex == 0:
+    return
+  d.flex_hessian_valid.zero_()
   # Compute node positions first (needed for interpolated vertex positions)
   wp.launch(
     _flex_nodes,
@@ -1083,17 +1110,15 @@ def flex(m: Model, d: Data):
     _flex_vertices,
     dim=(d.nworld, m.nflexvert),
     inputs=[
-      m.nflex,
       m.flex_interp,
       m.flex_cellnum,
       m.flex_nodeadr,
-      m.flex_vertadr,
-      m.flex_vertnum,
       m.flex_vertbodyid,
       m.flex_vertcell,
       m.flex_vert,
       m.flex_vert0,
       m.flex_centered,
+      m.flex_vertflexid,
       d.xpos,
       d.xquat,
       d.flexnode_xpos,
@@ -1104,7 +1129,9 @@ def flex(m: Model, d: Data):
     _flex_edges,
     dim=(d.nworld, m.nflexedge),
     inputs=[
+      m.body_parentid,
       m.body_rootid,
+      m.dof_bodyid,
       m.flex_vertadr,
       m.flex_vertbodyid,
       m.flex_edge,
@@ -4747,6 +4774,40 @@ def _solve_blocks(
       )
 
 
+@cache_kernel
+def _solve_LD_diag(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    dof_treeid: wp.array[int],
+    # Data in:
+    tree_awake_in: wp.array2d[int],
+    # In:
+    D_in: wp.array2d[float],
+    y_in: wp.array2d[float],
+    # Out:
+    x_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
+        x_out[worldid, dofid] = 0.0
+        return
+    x_out[worldid, dofid] = D_in[worldid, dofid] * y_in[worldid, dofid]
+
+  return kernel
+
+
+def solve_LD_diag(m: Model, d: Data, D: wp.array2d[float], x: wp.array2d[float], y: wp.array2d[float]):
+  """Computes elementwise diagonal solve x = D * y (zeroing sleeping DOFs)."""
+  wp.launch(
+    _solve_LD_diag(bool(m.opt.enableflags & EnableBit.SLEEP)),
+    dim=(d.nworld, m.nv),
+    inputs=[m.dof_treeid, d.tree_awake, D, y],
+    outputs=[x],
+  )
+
+
 def solve_LD(
   m: Model,
   d: Data,
@@ -4770,6 +4831,9 @@ def solve_LD(
     y: Input right-hand side array.
     x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
   """
+  if L.shape[1] == 0:
+    solve_LD_diag(m, d, D, x, y)
+    return
   if m.M_tiles:
     _solve_blocks(m, d, L, D, x, y)
   if L.shape[1] > m.qLD_block_total:
