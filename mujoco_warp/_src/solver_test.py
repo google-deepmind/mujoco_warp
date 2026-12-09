@@ -782,7 +782,7 @@ class SolverTest(parameterized.TestCase):
       # more worlds than fit the device with the widest block
       self.assertEqual(solver._megakernel_block_dim(m, d), 2 * m.block_dim.solve_megakernel)
 
-    self.assertTrue(solver._megakernel_supported(m, d))
+    self.assertTrue(solver._megakernel_supported(m))
     one_tile_spills = m.nv <= types.H_ONE_TILE_MAX and not solver.CHOLESKY_KEEP_OPPOSITE
     self.assertEqual(solver._megakernel_from_start(m), cone == ConeType.PYRAMIDAL and nbox > 2 and not one_tile_spills)
     results = []
@@ -1806,7 +1806,7 @@ class SolverTest(parameterized.TestCase):
       mujoco.mj_forward(mjm, mjd)
 
       # with the loop per world where it applies, and with the launch per phase
-      for megakernel in (True, False) if solver._megakernel_supported(m, d) else (True,):
+      for megakernel in (True, False) if solver._megakernel_supported(m) else (True,):
         d.qacc.fill_(wp.inf)
         d.qfrc_constraint.fill_(wp.inf)
         d.efc.force.fill_(wp.inf)

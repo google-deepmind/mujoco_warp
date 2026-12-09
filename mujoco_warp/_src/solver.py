@@ -7158,15 +7158,13 @@ def _megakernel_round(m: types.Model, d: types.Data, ctx: SolverContext, nsolvin
   wp.launch(_megakernel_waiting, dim=1, inputs=[nsolving, capacity], outputs=[waiting])
 
 
-def _megakernel_supported(m: types.Model, d: types.Data) -> bool:
+def _megakernel_supported(m: types.Model) -> bool:
   """Whether the Newton iterations run as one launch with a loop per world."""
   return (
     m.opt.solver == types.SolverType.NEWTON
     and (m.nv <= types.H_ONE_TILE_MAX or (_use_incremental(m) and (m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or m.M_tile_full)))
     # every iteration rebuilds a sparse elliptic Hessian, which is faster with a launch of its own
     and not (m.is_sparse and m.opt.cone == types.ConeType.ELLIPTIC)
-    # holding sleeping DOFs zeroes them between the phases
-    and not _hold_sleeping(m, d)
     and m.opt.integrator != types.IntegratorType.DISCRETE
     # the megakernel reads full M and does not mask sleeping DOFs
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
@@ -9079,7 +9077,7 @@ def _solve(
         inputs=[m.opt.tolerance, ctx.inertia_scale, ctx.grad_dot, ctx.newton_decrement],
         outputs=[ctx.done, nsolving],
       )
-    if m.opt.iterations != 0 and _megakernel_supported(m, d):
+    if m.opt.iterations != 0 and _megakernel_supported(m):
       nblocks = d.nworld
       if not _megakernel_from_start(m):
         # Launch per phase while more worlds are solving than the megakernel holds resident: there
