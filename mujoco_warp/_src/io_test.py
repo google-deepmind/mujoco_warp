@@ -3965,7 +3965,8 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m_strip.h_invperm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
 
     # Non-flex model (nv > 96) stays identity.
-    links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(36)) + "</body>" * 36
+    link = '<body><joint axis="0 1 0"/><geom size=".1" contype="0" conaffinity="0"/>'
+    links = link * 36 + "</body>" * 36
     _, _, m_rigid, _ = test_data.fixture(xml=f"<mujoco><worldbody>{links}{links}{links}</worldbody></mujoco>")
     self.assertGreater(m_rigid.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
     self.assertFalse(m_rigid.has_h_perm)

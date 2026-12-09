@@ -6563,12 +6563,9 @@ class ProximalSolverTest(parameterized.TestCase):
     passive_attr = ' passive="true"' if integrator == "discrete" else ""
     sleep_flag = '<flag sleep="enable"/>' if sleep else ""
     rf_physics = '<elasticity young="1e4" poisson="0.3"/>' if sleep else '<edge equality="true"/>'
-    sleeper = (
-      '<body name="sleep_box" pos="1 0 .05" sleep="init">'
-      '<freejoint/><geom type="box" size=".05 .05 .05" mass=".5"/></body>'
-      if sleep
-      else ""
-    )
+    sleeper = ""
+    if sleep:
+      sleeper = '<body name="sleep_box" pos="1 0 .5"><joint type="slide" axis="1 0 0"/><geom size=".05" mass=".5"/></body>'
     return f"""
       <mujoco>
         <option cone="{cone}" integrator="{integrator}" solver="Newton" impratio="5">
@@ -6795,7 +6792,7 @@ class ProximalSolverTest(parameterized.TestCase):
     mjm_ds, mjd_ds, m_ds, _ = test_data.fixture(xml=xml_ds)
     self.assertTrue(m_ds.has_h_perm)
     mjd_ds.ctrl[:] = [0.05, 0.04]
-    for _ in range(3):
+    for _ in range(15):
       mujoco.mj_step(mjm_ds, mjd_ds)
     mujoco.mj_forward(mjm_ds, mjd_ds)
     self.assertGreater(mjd_ds.nefc, 0)
