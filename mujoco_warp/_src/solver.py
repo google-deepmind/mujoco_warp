@@ -1218,7 +1218,8 @@ def _linesearch_bracket_step(
   """One step of the bracketing linesearch from its three evaluated candidates.
 
   Returns the bracket (lo, lo_alpha, hi, hi_alpha), the best step so far and its improvement, and
-  whether the search is done.
+  whether the search is done. The linesearch kernel has the same step inline: calling this there
+  changes how its elliptic variant rounds.
   """
   # accept the lowest-cost converged candidate regardless of the sign of its derivative
   conv_lo = _linesearch_accepts(lo_next, gtol_accept)
@@ -1808,21 +1809,67 @@ def _linesearch_iterative_kernel_func(
         hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
         mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
 
-        lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done = _linesearch_bracket_step(
-          lo,
-          lo_alpha,
-          hi,
-          hi_alpha,
-          alpha,
-          improvement,
-          lo_next,
-          lo_next_alpha,
-          hi_next,
-          hi_next_alpha,
-          mid,
-          mid_alpha,
-          gtol_accept,
-        )
+        # accept the lowest-cost converged candidate regardless of the sign of its derivative
+        conv_lo = wp.abs(lo_next[1]) < gtol_accept and lo_next[0] < 0.0
+        conv_hi = wp.abs(hi_next[1]) < gtol_accept and hi_next[0] < 0.0
+        conv_mid = wp.abs(mid[1]) < gtol_accept and mid[0] < 0.0
+        converged = conv_lo or conv_hi or conv_mid
+        swap_lo = False
+        swap_hi = False
+        if converged:
+          conv_pt = wp.vec3(types.MJ_MAXVAL, 0.0, 0.0)
+          conv_alpha = float(0.0)
+          if conv_lo and lo_next[0] < conv_pt[0]:
+            conv_pt = lo_next
+            conv_alpha = lo_next_alpha
+          if conv_hi and hi_next[0] < conv_pt[0]:
+            conv_pt = hi_next
+            conv_alpha = hi_next_alpha
+          if conv_mid and mid[0] < conv_pt[0]:
+            conv_pt = mid
+            conv_alpha = mid_alpha
+          lo = conv_pt
+          lo_alpha = conv_alpha
+          hi = conv_pt
+          hi_alpha = conv_alpha
+        else:
+          # bracket swapping
+          # swap lo:
+          swap_lo_lo_next = _in_bracket(lo, lo_next)
+          lo = wp.where(swap_lo_lo_next, lo_next, lo)
+          lo_alpha = wp.where(swap_lo_lo_next, lo_next_alpha, lo_alpha)
+          swap_lo_mid = _in_bracket(lo, mid)
+          lo = wp.where(swap_lo_mid, mid, lo)
+          lo_alpha = wp.where(swap_lo_mid, mid_alpha, lo_alpha)
+          swap_lo_hi_next = _in_bracket(lo, hi_next)
+          lo = wp.where(swap_lo_hi_next, hi_next, lo)
+          lo_alpha = wp.where(swap_lo_hi_next, hi_next_alpha, lo_alpha)
+          swap_lo = swap_lo_lo_next or swap_lo_mid or swap_lo_hi_next
+
+          # swap hi:
+          # also accept a Newton step that crosses the minimizer from an undershooting hi,
+          # turning the one-sided search into an opposite-sign bracket
+          swap_hi_hi_next = _in_bracket(hi, hi_next) or (hi[1] < 0.0 and hi_next[1] > 0.0)
+          hi = wp.where(swap_hi_hi_next, hi_next, hi)
+          hi_alpha = wp.where(swap_hi_hi_next, hi_next_alpha, hi_alpha)
+          swap_hi_mid = _in_bracket(hi, mid)
+          hi = wp.where(swap_hi_mid, mid, hi)
+          hi_alpha = wp.where(swap_hi_mid, mid_alpha, hi_alpha)
+          swap_hi_lo_next = _in_bracket(hi, lo_next)
+          hi = wp.where(swap_hi_lo_next, lo_next, hi)
+          hi_alpha = wp.where(swap_hi_lo_next, lo_next_alpha, hi_alpha)
+          swap_hi = swap_hi_hi_next or swap_hi_mid or swap_hi_lo_next
+
+        # check for convergence
+        ls_done = converged or (not swap_lo and not swap_hi)
+
+        # update alpha if improved
+        improved = lo[0] < 0.0 or hi[0] < 0.0
+        lo_better = lo[0] < hi[0]
+        best_alpha = wp.where(lo_better, lo_alpha, hi_alpha)
+        best_delta = wp.where(lo_better, lo[0], hi[0])
+        alpha = wp.where(improved, best_alpha, alpha)
+        improvement = wp.where(improved, -best_delta, improvement)
 
         if ls_done:
           ls_converged = True
