@@ -64,6 +64,15 @@ def _set_inertia_scale(m, d, ctx):
   solver.launch_inertia_scale(m, d.M, ctx.inertia_scale, d)
 
 
+def _set_hessian_weight(d, ctx):
+  """Hessian weights of the constraint states in d, for a context that has not updated them."""
+  state = d.efc.state.numpy()
+  weight = np.zeros(ctx.hessian_weight.shape)
+  njmax = state.shape[1]
+  weight[:, :njmax] = np.where(state == types.ConstraintState.QUADRATIC, d.efc.D.numpy()[:, :njmax], 0.0)
+  ctx.hessian_weight.assign(weight)
+
+
 def _set_newton_ray(m, d, ctx, grad_scale=1.0):
   """Set grad_scale and the decrement, -grad_scale * slope at alpha = 0, of a hand-built ray."""
   ctx.grad_scale.assign(np.broadcast_to(np.float32(grad_scale), ctx.grad_scale.shape))
@@ -5507,6 +5516,7 @@ class CompactSolverTest(parameterized.TestCase):
     # Calling _update_gradient directly with ctx.efm_con=None hoists passive contact assembly
     ctx.done.zero_()
     ctx.efm_con = None
+    _set_hessian_weight(d, ctx)
     solver._update_gradient(m, d, ctx)
     if passive:
       self.assertIsNotNone(ctx.efm_con)
@@ -5540,6 +5550,7 @@ class CompactSolverTest(parameterized.TestCase):
 
     # Initial factorization populates h, hfactor, and symbolic masks
     ctx.done.zero_()
+    _set_hessian_weight(d, ctx)
     solver._update_gradient(m, d, ctx)
     h_ref = ctx.h.numpy().copy()
     # Symmetrize upper triangle of h_ref for exact NumPy reference solves
