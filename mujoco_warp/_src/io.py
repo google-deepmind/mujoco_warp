@@ -2845,7 +2845,8 @@ def refresh_euler_damping(model: types.Model) -> None:
   The flag is a put_model-time cache of the damping sources read by euler's
   implicit solve. override_model calls this automatically for damping fields;
   call it directly after assigning to dof_damping, dof_dampingpoly, or the
-  damping arrays of joint-targeted actuators.
+  damping arrays of joint-targeted actuators. Changing actuator transmissions or
+  model topology requires rebuilding the model with put_model.
   """
   model.has_euler_damping = _model_has_euler_damping(model)
 
@@ -5191,8 +5192,6 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
     "dof_dampingpoly",
     "actuator_damping",
     "actuator_dampingpoly",
-    "actuator_trntype",
-    "nactuator",
   }
   if isinstance(model, types.Model) and any(key in damping_fields for key in overrides):
     refresh_euler_damping(model)
