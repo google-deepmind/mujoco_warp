@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import functools
 from typing import Optional, Tuple
 
 import warp as wp
@@ -2393,7 +2394,8 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
 
     dof_frictionloss_id = worldid % dof_frictionloss.shape[0]
 
-    if dof_frictionloss[dof_frictionloss_id, dofid] <= 0.0:
+    # as island discovery tests it (a NaN makes no row)
+    if not (dof_frictionloss[dof_frictionloss_id, dofid] > 0.0):
       dof_frictionadr_out[worldid, dofid] = -1
       return
 
@@ -2549,7 +2551,7 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     tendon_frictionloss_id = worldid % tendon_frictionloss.shape[0]
 
     frictionloss = tendon_frictionloss[tendon_frictionloss_id, tenid]
-    if frictionloss <= 0.0:
+    if not (frictionloss > 0.0):
       return
 
     rows_tree0 = int(-1)
@@ -7734,12 +7736,12 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
     wp.wait_stream(contact_stream)
 
 
-@event_scope
 def make_constraint(m: types.Model, d: types.Data):
   """Creates constraint jacobians and other supporting data."""
   make_constraint_rows(m, d, True)
 
 
+@functools.partial(event_scope, name="make_constraint")
 def make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool):
   """make_constraint; island_rows: the rows may be in island order, for the island solver.
 

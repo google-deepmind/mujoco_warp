@@ -93,6 +93,18 @@ def _pool_rc(tilebase: int, ntile: int, la: int, lb: int) -> wp.vec2i:
 
 
 @wp.func
+def _triangle_row(entry: int) -> int:
+  """Row i of entry i * (i + 1) / 2 + j, j <= i, of a packed triangle."""
+  i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+  # the float root can be off by one
+  if i * (i + 1) // 2 > entry:
+    i -= 1
+  elif (i + 1) * (i + 2) // 2 <= entry:
+    i += 1
+  return i
+
+
+@wp.func
 def _stable(niter: int, state_changed: bool) -> bool:
   """No row changed state since the last step: the search direction is kept."""
   return niter > 0 and not state_changed
@@ -199,15 +211,16 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
       changed_out[worldid, g] = False
       state_changed_out[worldid, g] = False
       grad_scale_out[worldid, g] = 1.0
+      # groups that are not solved (sleeping, or past the world's last) are done
+      done = True
+      niter_out[worldid, g] = 0
       if g < ngroup:
-        if group_asleep_in[worldid, g]:
-          done_out[worldid, g] = True
-        else:
-          done_out[worldid, g] = False
-          niter_out[worldid, g] = 0
+        if not group_asleep_in[worldid, g]:
+          done = False
           alpha_out[worldid, g] = 0.0
           improvement_out[worldid, g] = 0.0
           ntile = _ntile(group_nv_in[worldid, g])
+      done_out[worldid, g] = done
       ntile_out[worldid, g] = ntile
     # a group's inertia trace, tree by tree (a group's DOFs are whole trees), a chunk of groups at a
     # time; MuJoCo scales an island's convergence tests by its inertia trace, not meaninertia * nv
@@ -2183,7 +2196,7 @@ def _megakernel(
             row_w_out[worldid, row] = w
           flips = wp.tile_reduce(wp.add, wp.tile(flips, preserve_type=True))[0]
           # the linesearch has set the flag for a step that is rounding noise
-          state_changed = problems.state_changed[u] or flips[1] > 0
+          state_changed = flips[1] > 0 or problems.state_changed[u]
           if lane == 0:
             problems.state_changed[u] = state_changed
             if flips[0] > 0:
@@ -2210,7 +2223,7 @@ def _megakernel(
                 if nstage == wp.static(STAGE) or (r == nrow - 1 and nstage > 0):
                   tile_sync()
                   for entry in range(lane, n * (n + 1) // 2, lanes):
-                    i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+                    i = _triangle_row(entry)
                     j = entry - i * (i + 1) // 2
                     delta = float(0.0)
                     # only the rows staged now: the others hold an earlier group's
@@ -2227,7 +2240,7 @@ def _megakernel(
                 rowadr = efc_J_rowadr_in[worldid, row0 + r]
                 rownnz = efc_J_rownnz_in[worldid, row0 + r]
                 for entry in range(lane, rownnz * (rownnz + 1) // 2, lanes):
-                  i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+                  i = _triangle_row(entry)
                   j = entry - i * (i + 1) // 2
                   h = w * efc_J_in[worldid, 0, rowadr + i] * efc_J_in[worldid, 0, rowadr + j]
                   li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase

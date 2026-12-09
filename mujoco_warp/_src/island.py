@@ -2066,7 +2066,10 @@ def _island_world(ntree: int, chunk: int):
     # roots: point every active tree at its component's minimum tree
     for t in range(lane, ntree, lanes):
       if tree_island_out[worldid, t] >= 0:
-        island_parent_out[worldid, t] = _dsu_find(island_parent_out, worldid, t)
+        # the root is the lowest tree: other lanes compress the same paths
+        wp.atomic_min(
+          island_parent_out[worldid], t, _dsu_find(island_parent_out, worldid, t)
+        )  # kernel_analyzer: ignore[atomic]
     tile_sync()
 
     # labels: roots numbered in tree order (past the trees, loads are zero: no roots)
