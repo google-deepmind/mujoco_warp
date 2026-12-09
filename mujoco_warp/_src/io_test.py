@@ -3989,24 +3989,58 @@ class IOTest(parameterized.TestCase):
     self.assertFalse(m_small.has_h_perm)
     np.testing.assert_array_equal(m_small.h_perm.numpy(), np.arange(m_small.nv, dtype=np.int32))
 
-  def test_has_damping_override(self):
-    """Tests that has_damping is refreshed after model overrides."""
-    _, _, m, _ = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <body>
-            <joint/>
-            <geom size="0.1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    self.assertFalse(m.has_damping)
+  def test_euler_damping_refresh(self):
+    """Tests that has_euler_damping tracks all euler damping sources."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <body>
+          <joint name="j"/>
+          <geom size="0.1"/>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor joint="j"/>
+      </actuator>
+    </mujoco>
+    """
+    _, _, m, _ = test_data.fixture(xml=xml)
+    self.assertFalse(m.has_euler_damping)
+
     m.dof_damping.fill_(0.1)
-    io.override_model(m, {})
-    self.assertTrue(m.has_damping)
+    mjwarp.refresh_euler_damping(m)
+    self.assertTrue(m.has_euler_damping)
+    m.dof_damping.fill_(-0.1)
+    mjwarp.refresh_euler_damping(m)
+    self.assertTrue(m.has_euler_damping)
+    m.dof_damping.fill_(0.0)
+
+    m.dof_dampingpoly.fill_(0.1)
+    mjwarp.refresh_euler_damping(m)
+    self.assertTrue(m.has_euler_damping)
+    m.dof_dampingpoly.fill_(0.0)
+
+    m.actuator_damping.fill_(0.1)
+    mjwarp.refresh_euler_damping(m)
+    self.assertTrue(m.has_euler_damping)
+    m.actuator_damping.fill_(0.0)
+
+    m.actuator_dampingpoly.fill_(0.1)
+    mjwarp.refresh_euler_damping(m)
+    self.assertTrue(m.has_euler_damping)
+    m.actuator_dampingpoly.fill_(0.0)
+
+    mjwarp.refresh_euler_damping(m)
+    self.assertFalse(m.has_euler_damping)
+
+    # a nonzero value in any batched lane must keep the old path
+    _, _, m_batch, _ = test_data.fixture(xml=xml, batch_sizes={"dof_damping": 2})
+    self.assertFalse(m_batch.has_euler_damping)
+    damping = m_batch.dof_damping.numpy()
+    damping[1] = 0.1
+    m_batch.dof_damping.assign(damping)
+    mjwarp.refresh_euler_damping(m_batch)
+    self.assertTrue(m_batch.has_euler_damping)
 
 
 if __name__ == "__main__":

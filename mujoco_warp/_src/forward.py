@@ -1803,8 +1803,8 @@ def _euler_damp_qfrc(enable_sleep: bool = False):
 @event_scope
 def euler(m: Model, d: Data):
   """Euler integrator, semi-implicit in velocity."""
-  # integrate damping implicitly
-  if m.has_damping and not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER)):
+  # integrate damping implicitly; when there is none, the solve is M qacc = M qacc
+  if m.has_euler_damping and not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER)):
     enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
 
