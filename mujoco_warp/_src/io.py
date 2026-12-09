@@ -3338,14 +3338,13 @@ _AWAKE_TREEPAIR_FIELDS: tuple[str, ...] = (
 
 
 def _allocate_island_solver(mjm: mujoco.MjModel, d: types.Data):
-  """Allocate the island solver's buffers for models that can take island rows (island.island_rows).
+  """Allocate the island layout's buffers for models that can take island rows (island.island_rows).
 
-  If the Model's options change later so that it takes island rows after all, or its cone
-  changes, the island solver allocates again when it runs.
+  If the Model's options change later so that it takes island rows after all, make_constraint
+  allocates them.
   """
-  # island_solver builds on solver, which imports late
+  # island builds on modules that import late
   from mujoco_warp._src import island
-  from mujoco_warp._src import island_solver
 
   sleep_enabled = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_SLEEP)
   islands = is_sparse(mjm) and mjm.nflex == 0 and mjm.ntree > 0 and d.njmax > 0
@@ -3358,10 +3357,8 @@ def _allocate_island_solver(mjm: mujoco.MjModel, d: types.Data):
   islands = islands and not np.any(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)
   if islands:
     d.island_groups = island.create_groups(d.nworld, mjm.ntree, mjm.nv, d.njmax, _island_tree_nv(mjm.tree_dofnum))
-    d.island_context = island_solver.create_context(d.nworld, mjm.nv, mjm.ntree, d.njmax, int(mjm.opt.cone))
   else:
     d.island_groups = island.create_groups(0, 0, 0, 0, 0)
-    d.island_context = island_solver.create_context(0, 0, 0, 0, int(mjm.opt.cone))
 
 
 def _allocate_awake_treepairs(mjm: mujoco.MjModel, d: types.Data, nworld: int):
@@ -3633,7 +3630,6 @@ def make_data(
     # allocated by _allocate_island_solver
     "island_order": False,
     "island_groups": None,
-    "island_context": None,
     **_sleep_arrays(mjm, np.full(mjm.ntree, -(1 + types.MJ_MINAWAKE), dtype=np.int32), nworld),
   }
   for f in dataclasses.fields(types.Data):
@@ -3915,7 +3911,6 @@ def put_data(
     # allocated by _allocate_island_solver
     "island_order": False,
     "island_groups": None,
-    "island_context": None,
     **_sleep_arrays(mjm, tree_asleep_init, nworld),
     # plastic
     "plastic": (

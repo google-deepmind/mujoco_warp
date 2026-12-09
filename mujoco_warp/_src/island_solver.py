@@ -1495,11 +1495,6 @@ def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> I
   elliptic = cone == types.ConeType.ELLIPTIC
   pool = (nworld, ntile_pool * _TILE, _TILE)
   return IslandContext(
-    nworld=nworld,
-    nv=nv,
-    ntree=ntree,
-    njmax=njmax,
-    cone=int(cone),
     tilebase=wp.empty((nworld, ntree), dtype=int),
     ntile=wp.empty((nworld, ntree), dtype=int),
     vbase=wp.empty((nworld, ntree), dtype=int),
@@ -1516,8 +1511,9 @@ def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> I
     mv=wp.empty((nworld, nrow), dtype=float),
     row_jaref=wp.empty((nworld, njmax), dtype=float),
     row_jv=wp.empty((nworld, njmax), dtype=float),
-    row_quad=wp.empty((nworld, njmax), dtype=bool),
-    row_w=wp.empty((nworld, njmax), dtype=float),
+    # the megakernel's (pyramidal cones)
+    row_quad=wp.empty((0, 0) if elliptic else (nworld, njmax), dtype=bool),
+    row_w=wp.empty((0, 0) if elliptic else (nworld, njmax), dtype=float),
     row_cone=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=wp.vec3),
     # weights are tile-loaded in whole row chunks, as the dense rows
     cone_coef=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=types.vec6),
@@ -1542,16 +1538,6 @@ def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> I
     group_list=wp.empty((4, nworld * ntree), dtype=int),
     nsolving=wp.empty(1, dtype=int),
   )
-
-
-def _create_context(m: types.Model, d: types.Data) -> IslandContext:
-  """D's solver state (allocated by make_data; again if the model's sizes or cone changed since)."""
-  key = (d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
-  ctx = d.island_context
-  if (ctx.nworld, ctx.nv, ctx.ntree, ctx.njmax, ctx.cone) != key:
-    ctx = create_context(*key)
-    d.island_context = ctx
-  return ctx
 
 
 @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -2612,7 +2598,8 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
 def solve(m: types.Model, d: types.Data) -> IslandContext:
   """Solve every island with its own Newton iteration and scatter the results back."""
   # make_constraint found the islands and wrote the rows in island order
-  ctx = _create_context(m, d)
+  # allocated per solve, as the world solver's context (once in a graph capture)
+  ctx = create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
   wp.launch(_reset_counts, dim=d.nworld, outputs=[d.solver_niter, ctx.group_count, ctx.nsolving])
   # islands are solved in groups (see island.MERGE_NV)
   g = island.group_buffers(m, d)

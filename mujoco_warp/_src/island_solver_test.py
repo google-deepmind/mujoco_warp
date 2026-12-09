@@ -410,7 +410,9 @@ class IslandSolverTest(parameterized.TestCase):
     mujoco.mj_fullM(mjm, mjd, M)
     J = _dense_J(d)
     D = d.efc.D.numpy()[0]
-    H, row2dof, row_quad = ctx.H.numpy()[0], ctx.row2dof.numpy()[0], ctx.row_quad.numpy()[0]
+    H, row2dof = ctx.H.numpy()[0], ctx.row2dof.numpy()[0]
+    # the megakernel's (pyramidal cones)
+    row_quad = ctx.row_quad.numpy()[0] if not elliptic else None
     iefc2efc = d.map_iefc2efc.numpy()[0]
     g = island.group_buffers(m, d)
     island_nv, island_nefc, island_iefcadr = (a.numpy()[0] for a in (g.group_nv, g.group_nefc, g.group_iefcadr))
@@ -1185,30 +1187,34 @@ class IslandSolverTest(parameterized.TestCase):
     mjw.step(m, d)
 
   def test_buffers_allocated_with_data(self):
-    """make_data and put_data allocate the island solver's buffers; a step keeps them."""
+    """make_data and put_data allocate the island layout's buffers; a step keeps them."""
     mjm, mjd, m, d = _fixture()
     for data in (d, mjw.make_data(mjm)):
-      groups, ctx = data.island_groups, data.island_context
-      self.assertIsNotNone(groups)
-      self.assertIsNotNone(ctx)
+      groups = data.island_groups
+      self.assertGreater(groups.ngroup.size, 0)
       mjw.step(m, data)
       self.assertTrue(data.island_order)
       self.assertIs(data.island_groups, groups)
-      self.assertIs(data.island_context, ctx)
 
-  def test_reused_context(self):
-    """A solve reads nothing stale from the previous step's context (cached per Data)."""
+  def test_uninitialized_context(self):
+    """A solve reads nothing from its context that it has not written."""
+    create = island_solver.create_context
+
+    def poisoned(*args):
+      ctx = create(*args)
+      for f in dataclasses.fields(ctx):
+        arr = getattr(ctx, f.name)
+        if arr.size and arr.dtype == wp.float32:
+          arr.fill_(wp.inf)
+      return ctx
+
     for cone in (ConeType.PYRAMIDAL, ConeType.ELLIPTIC):
       mjm, mjd, m, d = _fixture(cone=cone)
       island_solver.solve(m, d)
       qacc = d.qacc.numpy()[0].copy()
-      ctx = d.island_context
-      for f in dataclasses.fields(ctx):
-        arr = getattr(ctx, f.name)
-        if isinstance(arr, wp.array) and arr.size and arr.dtype == wp.float32:
-          arr.fill_(wp.inf)
       d.qacc_warmstart.zero_()
-      island_solver.solve(m, d)
+      with mock.patch.object(island_solver, "create_context", side_effect=poisoned):
+        island_solver.solve(m, d)
       np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-4, atol=1e-4 * np.abs(qacc).max())
 
   @parameterized.parameters(True, False)
@@ -1225,11 +1231,18 @@ class IslandSolverTest(parameterized.TestCase):
       d.qacc_warmstart.zero_()
       for out in (d.qacc, d.qfrc_constraint):
         out.fill_(wp.inf)
-      with mock.patch.object(island, "_DENSE", dense):
+      create = island_solver.create_context
+      contexts = []
+      with (
+        mock.patch.object(island, "_DENSE", dense),
+        mock.patch.object(
+          island_solver, "create_context", side_effect=lambda *args: contexts.append(create(*args)) or contexts[-1]
+        ),
+      ):
         mjw.forward(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy()))
     # groups of one tile, of one tile of up to 48 DOFs, and blocked ones
-    group_count = d.island_context.group_count.numpy()
+    group_count = contexts[-1].group_count.numpy()
     self.assertTrue((group_count[1:4] > 0).all())
     self.assertGreater(d.solver_niter.numpy().max(), 2)
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):

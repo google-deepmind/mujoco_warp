@@ -2792,17 +2792,8 @@ class IslandGroups:
 
 @dataclasses.dataclass
 class IslandContext:
-  """Per-step island-ordered solver state (see island_solver's module docstring).
+  """Island-ordered solver state of a solve (see island_solver's module docstring)."""
 
-  Warp only. The arrays are empty unless the model can take island rows (see island.island_rows).
-  """
-
-  # the sizes and cone the arrays are allocated for
-  nworld: int
-  nv: int
-  ntree: int
-  njmax: int
-  cone: int
   # layout: tiles per side of the groups this solver solves (0 for dense and sleeping groups), and
   # the aligned DOF rows a world uses
   tilebase: array("nworld", "*", int)
@@ -2853,9 +2844,9 @@ class IslandContext:
   search_unchanged: array("nworld", "*", bool)
   grad_scale: array("nworld", "*", float)
   # compacted lists of (world * ntree + group), see _group_layout
-  group_count: array("*", int)
+  group_count: array(5, int)
   group_list: array(4, "*", int)
-  nsolving: array("*", int)
+  nsolving: array(1, int)
   # all False: the initial J'DJ of every world
   world_done: array("nworld", bool)
 
@@ -3002,7 +2993,6 @@ class Data:
   warp only fields:
     island_order: efc rows are in island order, as the island solver takes them
     island_groups: island groups and their dense rows
-    island_context: island solver state
     nworld: number of worlds
     naconmax: maximum number of contacts (shared across all worlds)
     naccdmax: maximum number of contacts for CCD (all worlds)
@@ -3170,7 +3160,6 @@ class Data:
   # warp only fields:
   island_order: bool
   island_groups: IslandGroups
-  island_context: IslandContext
   nworld: int
   naconmax: int
   naccdmax: int
