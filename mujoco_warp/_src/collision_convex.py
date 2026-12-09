@@ -1906,10 +1906,19 @@ def _epa_pair_evaluator(
     geom1.pos = wp.vec3(0.0)
     geom2.pos = geom2.pos - origin
 
+    dist = gjk_result.dist
+    ncollision = int(1)
     w1 = gjk_result.x1
     w2 = gjk_result.x2
     multiccd_idx = int(-1)
-    if needs_epa:
+    run_epa = True
+    # Keep wp.static(pair_multiccd) as a sole top-level condition so Warp drops
+    # _gjk_simplex_to_epa and multicontact from non-multiccd specializations.
+    if wp.static(pair_multiccd):
+      run_epa = needs_epa
+      if not needs_epa:
+        multiccd_idx = _gjk_simplex_to_epa(gjk_result, epa_vert_in[slot], epa_vert_index_in[slot], epa_face_in[slot])
+    if run_epa:
       dist, ncollision, w1, w2, multiccd_idx = epa_phase(
         tolerance,
         epa_iterations,
@@ -1928,10 +1937,6 @@ def _epa_pair_evaluator(
         worldid,
         overflow_out,
       )
-    else:
-      dist = gjk_result.dist
-      ncollision = 1
-      multiccd_idx = _gjk_simplex_to_epa(gjk_result, epa_vert_in[slot], epa_vert_index_in[slot], epa_face_in[slot])
 
     if (dist >= gap and not is_collision_sensor) or ncollision == 0:
       return
