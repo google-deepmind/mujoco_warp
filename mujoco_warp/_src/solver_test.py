@@ -790,20 +790,58 @@ class SolverTest(parameterized.TestCase):
       with contextlib.ExitStack() as stack:
         if not megakernel:
           stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
-        elif capacity is not None:
-          stack.enter_context(mock.patch.object(solver, "_megakernel_capacity", return_value=capacity))
+        else:
+          # the on-chip tier, which would take the small pyramidal cases, has its own test
+          stack.enter_context(mock.patch.object(solver, "_megakernel_onchip", return_value=False))
+          if capacity is not None:
+            stack.enter_context(mock.patch.object(solver, "_megakernel_capacity", return_value=capacity))
         solver.solve(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
+    self._assert_same_solve(d, *results)
 
-    niter0, niter1 = results[0][3], results[1][3]
+  def _assert_same_solve(self, d, result0, result1):
+    niter0, niter1 = result0[3], result1[3]
     self.assertGreater(niter0.max(), 1)
     # the loop sums the Hessian updates in another order and has no fast math in the line search
     np.testing.assert_array_less(np.abs(niter1 - niter0), 2)
     active = np.arange(d.njmax) < d.nefc.numpy()[:, None]
-    for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc_force"), results[0], results[1]):
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc_force"), result0, result1):
       if name == "efc_force":
         x0, x1 = x0[active], x1[active]
       self.assertLess(np.abs(x1 - x0).max(), 1e-5 * np.abs(x0).max(), name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  @parameterized.parameters(
+    (mujoco.mjtJacobian.mjJAC_DENSE, 3),
+    (mujoco.mjtJacobian.mjJAC_SPARSE, 3),
+    # more dofs than a warp has threads
+    (mujoco.mjtJacobian.mjJAC_DENSE, 6),
+    (mujoco.mjtJacobian.mjJAC_SPARSE, 6),
+    # more rows than the block holds in shared memory
+    (mujoco.mjtJacobian.mjJAC_DENSE, 3, 2048),
+    (mujoco.mjtJacobian.mjJAC_SPARSE, 6, 2048),
+  )
+  def test_megakernel_onchip(self, jacobian, nbox, shared_bytes=None):
+    """The solve of a world in one block gives the same solve as the launch per phase."""
+    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, jacobian, nbox)
+    if shared_bytes is not None:
+      self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
+      # (so few rows held would leave the model to the megakernel)
+      self.enter_context(mock.patch.object(solver, "_ONCHIP_ROW_FACTOR", d.njmax))
+      self.assertLess(solver._onchip_rows(m, d)[1], d.nefc.numpy().max())
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    self.assertEqual(solver._onchip_block_dim(m), 32 if nbox == 3 else 64)
+    results = []
+    for onchip in (False, True):
+      for arr in (d.qacc, d.qfrc_constraint, d.efc.force):
+        arr.fill_(wp.inf)
+      d.solver_niter.fill_(-1)
+      with contextlib.ExitStack() as stack:
+        if not onchip:
+          stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+        solver.solve(m, d)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
+    self._assert_same_solve(d, *results)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The hand-over is a graph conditional on CUDA")
   def test_megakernel_graph_capture(self):
@@ -4147,7 +4185,9 @@ class CompactSolverTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
     solver.solve_compact(m, d)
 
-    np.testing.assert_allclose(d.qacc.numpy(), baseline_qacc, rtol=1e-3, atol=1e-4)
+    # (an absolute tolerance at float32 resolution of the largest entry: dofs without force
+    # come out as rounding noise in one solve and as zero in the other)
+    np.testing.assert_allclose(d.qacc.numpy(), baseline_qacc, rtol=1e-3, atol=1e-6 * np.abs(baseline_qacc).max())
 
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_compact_hessian_dof_friction(self, cone):
@@ -5977,7 +6017,8 @@ class ProximalSolverTest(parameterized.TestCase):
     )
     self.assertTrue(solver._use_incremental(m_inc))
     mjw.forward(m_inc, d_inc)
-    with wp.ScopedCapture() as capture_inc:
+    # (the counts are of the megakernel's graph; the on-chip tier would take this model)
+    with mock.patch.object(solver, "_megakernel_onchip", return_value=False), wp.ScopedCapture() as capture_inc:
       mjw.solve(m_inc, d_inc)
     with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
       dot_path_inc = tf.name

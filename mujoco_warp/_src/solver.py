@@ -1131,6 +1131,153 @@ def _sparse_row_dot(
   return val
 
 
+@wp.func
+def _linesearch_newton_p0(newton_decrement: float, grad_scale: float) -> wp.vec3:
+  """Slope and curvature at alpha = 0 along a Newton direction.
+
+  H @ search = -grad for the Hessian of the current constraint states, so the slope is
+  -newton_decrement / grad_scale and the curvature newton_decrement / grad_scale^2.
+  """
+  return wp.vec3(0.0, -math.safe_div(newton_decrement, grad_scale), math.safe_div(newton_decrement, grad_scale * grad_scale))
+
+
+@wp.func
+def _linesearch_tolerances(
+  # In:
+  p0: wp.vec3,
+  rows_cost: float,
+  rows_hessian: float,
+  gauss_slope: float,
+  gtol: float,
+):
+  """Tolerances of a linesearch from its sums at alpha = 0.
+
+  Returns the slope below which a candidate is accepted, the step below which a root is
+  rounding noise, and whether the start is already the line minimum.
+  """
+  # The bracketing search reads derivative sums whose rounding noise is ~eps
+  # times their gross magnitude, so roots below eps * |q1| / p0[2] (and never
+  # below 8 ulps of the unit ray anchor) are noise, not descent: an accepted
+  # step under this floor means the stale ray is exhausted and the fast path
+  # must rebuild the world. Per quadratic row |q1| = sqrt(2 * cost * hessian),
+  # so Cauchy-Schwarz bounds the row total by sums already reduced for p0; the
+  # smooth term is added exactly. Friction linear rows fall outside the bound,
+  # which only lowers the floor toward the fixed 8-ulp base. On the Newton path
+  # the row hessian is p0[2] less the smooth term, as exact as the solve.
+  q1_abs = wp.sqrt(2.0 * wp.max(rows_cost, 0.0) * wp.max(rows_hessian, 0.0)) + wp.abs(gauss_slope)
+
+  # set acceptance tolerance to avoid exceeding gtol in f32
+  gtol_accept = wp.max(gtol, _ALPHA_NOISE_EPS * q1_abs)
+  noise_floor = _ALPHA_NOISE_EPS * wp.max(1.0, math.safe_div(q1_abs, p0[2]))
+  # a slope at alpha = 0 below rounding noise means the start is already the line minimum
+  at_minimum = wp.abs(p0[1]) < _ALPHA_NOISE_EPS * q1_abs
+  return gtol_accept, noise_floor, at_minimum
+
+
+@wp.func
+def _linesearch_accepts(pt: wp.vec3, gtol_accept: float) -> bool:
+  """Whether a candidate ends the linesearch: its derivative is small and its cost improved."""
+  return wp.abs(pt[1]) < gtol_accept and pt[0] < 0.0
+
+
+@wp.func
+def _linesearch_bracket_start(p0: wp.vec3, lo_in: wp.vec3, lo_alpha_in: float):
+  """The bracket (lo, lo_alpha, hi, hi_alpha) of a linesearch from alpha = 0 and the first trial."""
+  p0_delta = wp.vec3(0.0, p0[1], p0[2])
+  lo_less = lo_in[1] < p0[1]
+  lo = wp.where(lo_less, lo_in, p0_delta)
+  lo_alpha = wp.where(lo_less, lo_alpha_in, 0.0)
+  hi = wp.where(lo_less, p0_delta, lo_in)
+  hi_alpha = wp.where(lo_less, 0.0, lo_alpha_in)
+  return lo, lo_alpha, hi, hi_alpha
+
+
+@wp.func
+def _linesearch_bracket_step(
+  # In:
+  lo: wp.vec3,
+  lo_alpha: float,
+  hi: wp.vec3,
+  hi_alpha: float,
+  alpha: float,
+  improvement: float,
+  lo_next: wp.vec3,
+  lo_next_alpha: float,
+  hi_next: wp.vec3,
+  hi_next_alpha: float,
+  mid: wp.vec3,
+  mid_alpha: float,
+  gtol_accept: float,
+):
+  """One step of the bracketing linesearch from its three evaluated candidates.
+
+  Returns the bracket (lo, lo_alpha, hi, hi_alpha), the best step so far and its improvement, and
+  whether the search is done.
+  """
+  # accept the lowest-cost converged candidate regardless of the sign of its derivative
+  conv_lo = _linesearch_accepts(lo_next, gtol_accept)
+  conv_hi = _linesearch_accepts(hi_next, gtol_accept)
+  conv_mid = _linesearch_accepts(mid, gtol_accept)
+  converged = conv_lo or conv_hi or conv_mid
+  swap_lo = False
+  swap_hi = False
+  if converged:
+    conv_pt = wp.vec3(types.MJ_MAXVAL, 0.0, 0.0)
+    conv_alpha = float(0.0)
+    if conv_lo and lo_next[0] < conv_pt[0]:
+      conv_pt = lo_next
+      conv_alpha = lo_next_alpha
+    if conv_hi and hi_next[0] < conv_pt[0]:
+      conv_pt = hi_next
+      conv_alpha = hi_next_alpha
+    if conv_mid and mid[0] < conv_pt[0]:
+      conv_pt = mid
+      conv_alpha = mid_alpha
+    lo = conv_pt
+    lo_alpha = conv_alpha
+    hi = conv_pt
+    hi_alpha = conv_alpha
+  else:
+    # bracket swapping
+    # swap lo:
+    swap_lo_lo_next = _in_bracket(lo, lo_next)
+    lo = wp.where(swap_lo_lo_next, lo_next, lo)
+    lo_alpha = wp.where(swap_lo_lo_next, lo_next_alpha, lo_alpha)
+    swap_lo_mid = _in_bracket(lo, mid)
+    lo = wp.where(swap_lo_mid, mid, lo)
+    lo_alpha = wp.where(swap_lo_mid, mid_alpha, lo_alpha)
+    swap_lo_hi_next = _in_bracket(lo, hi_next)
+    lo = wp.where(swap_lo_hi_next, hi_next, lo)
+    lo_alpha = wp.where(swap_lo_hi_next, hi_next_alpha, lo_alpha)
+    swap_lo = swap_lo_lo_next or swap_lo_mid or swap_lo_hi_next
+
+    # swap hi:
+    # also accept a Newton step that crosses the minimizer from an undershooting hi,
+    # turning the one-sided search into an opposite-sign bracket
+    swap_hi_hi_next = _in_bracket(hi, hi_next) or (hi[1] < 0.0 and hi_next[1] > 0.0)
+    hi = wp.where(swap_hi_hi_next, hi_next, hi)
+    hi_alpha = wp.where(swap_hi_hi_next, hi_next_alpha, hi_alpha)
+    swap_hi_mid = _in_bracket(hi, mid)
+    hi = wp.where(swap_hi_mid, mid, hi)
+    hi_alpha = wp.where(swap_hi_mid, mid_alpha, hi_alpha)
+    swap_hi_lo_next = _in_bracket(hi, lo_next)
+    hi = wp.where(swap_hi_lo_next, lo_next, hi)
+    hi_alpha = wp.where(swap_hi_lo_next, lo_next_alpha, hi_alpha)
+    swap_hi = swap_hi_hi_next or swap_hi_mid or swap_hi_lo_next
+
+  # check for convergence
+  ls_done = converged or (not swap_lo and not swap_hi)
+
+  # update alpha if improved
+  improved = lo[0] < 0.0 or hi[0] < 0.0
+  lo_better = lo[0] < hi[0]
+  best_alpha = wp.where(lo_better, lo_alpha, hi_alpha)
+  best_delta = wp.where(lo_better, lo[0], hi[0])
+  alpha = wp.where(improved, best_alpha, alpha)
+  improvement = wp.where(improved, -best_delta, improvement)
+  return lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done
+
+
 @functools.lru_cache(maxsize=None)
 def _linesearch_iterative_kernel_func(
   ls_iterations: int,
@@ -1461,8 +1608,7 @@ def _linesearch_iterative_kernel_func(
       ctx_quad_gauss = wp.vec3(0.0, initial6_sum[0], initial6_sum[1])
       lo_in_rows = wp.vec3(initial6_sum[2], initial6_sum[3], initial6_sum[4])
 
-      newton_decrement = ctx_newton_decrement_in[worldid]
-      p0 = wp.vec3(0.0, -math.safe_div(newton_decrement, grad_scale), math.safe_div(newton_decrement, grad_scale * grad_scale))
+      p0 = _linesearch_newton_p0(ctx_newton_decrement_in[worldid], grad_scale)
       rows_cost = initial6_sum[5]
       rows_hessian = p0[2] - 2.0 * ctx_quad_gauss[2]
     else:
@@ -1475,31 +1621,14 @@ def _linesearch_iterative_kernel_func(
       p0 = wp.vec3(ctx_quad_gauss[0], ctx_quad_gauss[1], 2.0 * ctx_quad_gauss[2]) + rows
       rows_cost = rows[0]
       rows_hessian = rows[2]
-    p0_delta = wp.vec3(0.0, p0[1], p0[2])
-
-    # The bracketing search reads derivative sums whose rounding noise is ~eps
-    # times their gross magnitude, so roots below eps * |q1| / p0[2] (and never
-    # below 8 ulps of the unit ray anchor) are noise, not descent: an accepted
-    # step under this floor means the stale ray is exhausted and the fast path
-    # must rebuild the world. Per quadratic row |q1| = sqrt(2 * cost * hessian),
-    # so Cauchy-Schwarz bounds the row total by sums already reduced for p0; the
-    # smooth term is added exactly. Friction linear rows fall outside the bound,
-    # which only lowers the floor toward the fixed 8-ulp base. On the Newton path
-    # the row hessian is p0[2] less the smooth term, as exact as the solve.
-    q1_abs = wp.sqrt(2.0 * wp.max(rows_cost, 0.0) * wp.max(rows_hessian, 0.0)) + wp.abs(ctx_quad_gauss[1])
-
-    # set acceptance tolerance to avoid exceeding gtol in f32
-    gtol_accept = wp.max(gtol, _ALPHA_NOISE_EPS * q1_abs)
+    gtol_accept, alpha_noise, ls_converged = _linesearch_tolerances(p0, rows_cost, rows_hessian, ctx_quad_gauss[1], gtol)
 
     noise_floor = float(0.0)
     if wp.static(INCREMENTAL):
-      noise_floor = _ALPHA_NOISE_EPS * wp.max(1.0, math.safe_div(q1_abs, p0[2]))
+      noise_floor = alpha_noise
 
     alpha = float(0.0)
     improvement = float(0.0)
-
-    # a slope at alpha = 0 below rounding noise means the start is already the line minimum
-    ls_converged = wp.abs(p0[1]) < _ALPHA_NOISE_EPS * q1_abs
 
     if wp.static(NEWTON):
       lo_in = _eval_pt(ctx_quad_gauss, lo_alpha_in) + lo_in_rows
@@ -1569,19 +1698,14 @@ def _linesearch_iterative_kernel_func(
 
     if not ls_converged:
       # accept Newton step if derivative is small and cost improved
-      if wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0:
+      if _linesearch_accepts(lo_in, gtol_accept):
         ls_converged = True
         alpha = lo_alpha_in
         improvement = -lo_in[0]
 
     # main iterative loop - skip if already converged
     if not ls_converged:
-      # initialize bounds
-      lo_less = lo_in[1] < p0[1]
-      lo = wp.where(lo_less, lo_in, p0_delta)
-      lo_alpha = wp.where(lo_less, lo_alpha_in, 0.0)
-      hi = wp.where(lo_less, p0_delta, lo_in)
-      hi_alpha = wp.where(lo_less, 0.0, lo_alpha_in)
+      lo, lo_alpha, hi, hi_alpha = _linesearch_bracket_start(p0, lo_in, lo_alpha_in)
 
       for _ in range(LS_ITERATIONS):
         lo_next_alpha = lo_alpha - math.safe_div(lo[1], lo[2])
@@ -1678,67 +1802,21 @@ def _linesearch_iterative_kernel_func(
         hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
         mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
 
-        # accept the lowest-cost converged candidate regardless of the sign of its derivative
-        conv_lo = wp.abs(lo_next[1]) < gtol_accept and lo_next[0] < 0.0
-        conv_hi = wp.abs(hi_next[1]) < gtol_accept and hi_next[0] < 0.0
-        conv_mid = wp.abs(mid[1]) < gtol_accept and mid[0] < 0.0
-        converged = conv_lo or conv_hi or conv_mid
-        swap_lo = False
-        swap_hi = False
-        if converged:
-          conv_pt = wp.vec3(types.MJ_MAXVAL, 0.0, 0.0)
-          conv_alpha = float(0.0)
-          if conv_lo and lo_next[0] < conv_pt[0]:
-            conv_pt = lo_next
-            conv_alpha = lo_next_alpha
-          if conv_hi and hi_next[0] < conv_pt[0]:
-            conv_pt = hi_next
-            conv_alpha = hi_next_alpha
-          if conv_mid and mid[0] < conv_pt[0]:
-            conv_pt = mid
-            conv_alpha = mid_alpha
-          lo = conv_pt
-          lo_alpha = conv_alpha
-          hi = conv_pt
-          hi_alpha = conv_alpha
-        else:
-          # bracket swapping
-          # swap lo:
-          swap_lo_lo_next = _in_bracket(lo, lo_next)
-          lo = wp.where(swap_lo_lo_next, lo_next, lo)
-          lo_alpha = wp.where(swap_lo_lo_next, lo_next_alpha, lo_alpha)
-          swap_lo_mid = _in_bracket(lo, mid)
-          lo = wp.where(swap_lo_mid, mid, lo)
-          lo_alpha = wp.where(swap_lo_mid, mid_alpha, lo_alpha)
-          swap_lo_hi_next = _in_bracket(lo, hi_next)
-          lo = wp.where(swap_lo_hi_next, hi_next, lo)
-          lo_alpha = wp.where(swap_lo_hi_next, hi_next_alpha, lo_alpha)
-          swap_lo = swap_lo_lo_next or swap_lo_mid or swap_lo_hi_next
-
-          # swap hi:
-          # also accept a Newton step that crosses the minimizer from an undershooting hi,
-          # turning the one-sided search into an opposite-sign bracket
-          swap_hi_hi_next = _in_bracket(hi, hi_next) or (hi[1] < 0.0 and hi_next[1] > 0.0)
-          hi = wp.where(swap_hi_hi_next, hi_next, hi)
-          hi_alpha = wp.where(swap_hi_hi_next, hi_next_alpha, hi_alpha)
-          swap_hi_mid = _in_bracket(hi, mid)
-          hi = wp.where(swap_hi_mid, mid, hi)
-          hi_alpha = wp.where(swap_hi_mid, mid_alpha, hi_alpha)
-          swap_hi_lo_next = _in_bracket(hi, lo_next)
-          hi = wp.where(swap_hi_lo_next, lo_next, hi)
-          hi_alpha = wp.where(swap_hi_lo_next, lo_next_alpha, hi_alpha)
-          swap_hi = swap_hi_hi_next or swap_hi_mid or swap_hi_lo_next
-
-        # check for convergence
-        ls_done = converged or (not swap_lo and not swap_hi)
-
-        # update alpha if improved
-        improved = lo[0] < 0.0 or hi[0] < 0.0
-        lo_better = lo[0] < hi[0]
-        best_alpha = wp.where(lo_better, lo_alpha, hi_alpha)
-        best_delta = wp.where(lo_better, lo[0], hi[0])
-        alpha = wp.where(improved, best_alpha, alpha)
-        improvement = wp.where(improved, -best_delta, improvement)
+        lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done = _linesearch_bracket_step(
+          lo,
+          lo_alpha,
+          hi,
+          hi_alpha,
+          alpha,
+          improvement,
+          lo_next,
+          lo_next_alpha,
+          hi_next,
+          hi_next_alpha,
+          mid,
+          mid_alpha,
+          gtol_accept,
+        )
 
         if ls_done:
           ls_converged = True
@@ -3553,6 +3631,22 @@ def _update_qfrc_constraint(
     )
 
 
+@wp.func
+def _rescale_unchanged_search(grad_scale: float, alpha: float, grad_dot: float, newton_decrement: float):
+  """The gradient scale, its square and the Newton decrement after a step along an unchanged search.
+
+  The gradient stays stale at its last rebuilt value g. The true gradient is grad_scale * g,
+  and a linesearch step alpha along the (equally stale) search direction changes it to
+  (grad_scale - alpha) * g.
+  """
+  new_scale = grad_scale - alpha
+  ratio = float(0.0)
+  if grad_scale != 0.0:
+    ratio = new_scale / grad_scale
+  ratio_sq = ratio * ratio
+  return new_scale, grad_dot * ratio_sq, newton_decrement * ratio_sq
+
+
 @functools.lru_cache(maxsize=None)
 def _update_gradient_zero_grad_dot_func(stable_fast: bool):
   STABLE_FAST = stable_fast
@@ -3578,20 +3672,15 @@ def _update_gradient_zero_grad_dot_func(stable_fast: bool):
     if ctx_done_in[worldid]:
       return
 
-    # Fast path: grad stays stale at its last rebuilt value g. The true
-    # gradient is grad_scale * g, and a linesearch step t along the (equally
-    # stale) search direction changes it to (grad_scale - t) * g.
+    # Fast path: the gradient and the search direction keep their direction.
     if wp.static(STABLE_FAST):
       if state_changed_count_in[worldid] == 0:
-        sigma = ctx_grad_scale_out[worldid]
-        new_sigma = sigma - ctx_alpha_in[worldid]
-        ratio = float(0.0)
-        if sigma != 0.0:
-          ratio = new_sigma / sigma
-        ratio_sq = ratio * ratio
-        ctx_grad_dot_out[worldid] *= ratio_sq
-        ctx_newton_decrement_out[worldid] *= ratio_sq
-        ctx_grad_scale_out[worldid] = new_sigma
+        grad_scale, grad_dot, newton_decrement = _rescale_unchanged_search(
+          ctx_grad_scale_out[worldid], ctx_alpha_in[worldid], ctx_grad_dot_out[worldid], ctx_newton_decrement_out[worldid]
+        )
+        ctx_grad_dot_out[worldid] = grad_dot
+        ctx_newton_decrement_out[worldid] = newton_decrement
+        ctx_grad_scale_out[worldid] = grad_scale
         return
 
     ctx_grad_dot_out[worldid] = 0.0
@@ -6690,6 +6779,26 @@ def _solve_search_update_cg_tiled(warn_overflow: int, proximal: bool = False, re
   return kernel
 
 
+@wp.func
+def _solve_converged(
+  # In:
+  alpha: float,
+  improvement: float,
+  grad_dot: float,
+  newton_decrement: float,
+  scale: float,
+  tolerance: float,
+) -> bool:
+  """Whether an iteration's step, improvement, gradient or model improvement ends the solve."""
+  improvement_scaled = scale * improvement
+  return (
+    (alpha == 0.0)
+    or (improvement_scaled > 0.0 and improvement_scaled < tolerance)
+    or (scale * wp.sqrt(grad_dot) < tolerance)
+    or (scale * 0.5 * newton_decrement < tolerance)
+  )
+
+
 @functools.lru_cache(maxsize=None)
 def _solve_done_func(warn_overflow: int, proximal: bool = False, record_iter_overflow: bool = True):
   PROXIMAL = proximal
@@ -6729,19 +6838,20 @@ def _solve_done_func(warn_overflow: int, proximal: bool = False, record_iter_ove
     tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
     scale = ctx_inertia_scale_in[worldid]
 
-    improvement = scale * ctx_improvement_in[worldid]
-    gradient = scale * wp.sqrt(ctx_grad_dot_in[worldid])
     if wp.static(PROXIMAL):
+      improvement = scale * ctx_improvement_in[worldid]
+      gradient = scale * wp.sqrt(ctx_grad_dot_in[worldid])
       model_improvement = scale * 0.5 * wp.max(0.0, ctx_newton_decrement_in[worldid])
       done = (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance) or (model_improvement < tolerance)
       at_limit = solver_niter_out[worldid] >= opt_iterations
     else:
-      model_improvement = scale * 0.5 * ctx_newton_decrement_in[worldid]
-      done = (
-        (alpha == 0.0)
-        or (improvement > 0.0 and improvement < tolerance)
-        or (gradient < tolerance)
-        or (model_improvement < tolerance)
+      done = _solve_converged(
+        alpha,
+        ctx_improvement_in[worldid],
+        ctx_grad_dot_in[worldid],
+        ctx_newton_decrement_in[worldid],
+        scale,
+        tolerance,
       )
       at_limit = solver_niter_out[worldid] == opt_iterations
     if done or at_limit:
@@ -7440,6 +7550,988 @@ def _solve_megakernel(
         break
 
   return kernel
+
+
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+return __shfl_sync(0xffffffff, v, src);
+#else
+return v;
+#endif
+"""
+)
+def _warp_shuffle(v: float, src: int) -> float: ...
+
+
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+__syncwarp();
+#endif
+"""
+)
+def _syncwarp(): ...
+
+
+# A copy from a global array to a shared tile that runs while the thread goes on (cp.async, a
+# plain copy before sm_80). BYTES, CACHE and TYPE are filled in per element size.
+_COPY_ASYNC_SNIPPET = """
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+unsigned s = (unsigned)__cvta_generic_to_shared(&t.data(wp::tile_coord(i)));
+asm volatile("cp.async.CACHE.shared.global [%0], [%1], BYTES;\\n" :: "r"(s), "l"(wp::address(a, w, r, k)));
+#else
+*reinterpret_cast<TYPE*>(&t.data(wp::tile_coord(i))) = *reinterpret_cast<const TYPE*>(wp::address(a, w, r, k));
+#endif
+"""
+
+
+# The copies a thread started since its last commit are one group; a wait returns when the
+# thread's groups have arrived.
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.commit_group;\\n" ::: "memory");
+#endif
+"""
+)
+def _copies_commit(): ...
+
+
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.wait_group 0;\\n" ::: "memory");
+#endif
+"""
+)
+def _copies_wait(): ...
+
+
+# The on-chip tier of the megakernel: worlds with pyramidal cones and at most a Hessian tile of
+# dofs. A block solves a world from the warmstart to the result, with thread t owning dof t: its
+# entries of the vectors and its rows of M and of the Cholesky factor stay in registers, and the
+# Jacobian rows and the row values in shared memory. Rows past the shared budget stay in global
+# memory and pass through a few shared rows when they are needed.
+_ONCHIP_MAX_DOFS = types.H_ONE_TILE_MAX
+# Shared memory of a one-warp block [bytes]; a two-warp block gets one and a half times that. It
+# sets the rows held on-chip and, with the registers, the blocks per SM.
+_ONCHIP_SHARED_BYTES = 8192
+# share of it for the values of rows, the rest holds Jacobian rows
+_ONCHIP_VALUE_SHARE = 0.25
+# The tier takes a model whose row capacity is at most this many times the rows whose values
+# it holds: with many more rows than that, most of a world's rows are read from global memory
+# in every phase and the megakernel's wide first rounds are faster.
+_ONCHIP_ROW_FACTOR = 4
+# Dofs up to which the kernel fits 128 registers per thread, measured: about 108 beside the
+# thread's rows of M and of the factor. It is then bound to that, for 16 blocks per SM; for more
+# dofs a bound would spill.
+_ONCHIP_BOUND_MAX_DOFS = 10
+# Rows past the shared budget pass through shared memory in groups of this many, in two buffers
+# in turn: a group is requested while the group before it is used.
+_ONCHIP_STAGE_ROWS = 4
+_ONCHIP_STAGE_BUFFERS = 2
+
+
+def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
+  """Whether the megakernel of a model is the on-chip tier."""
+  if not d.qacc.device.is_cuda or m.opt.cone != types.ConeType.PYRAMIDAL or m.nv > int(_ONCHIP_MAX_DOFS):
+    return False
+  return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
+
+
+def _onchip_threads_per_sm(m: types.Model) -> int:
+  """Threads of the on-chip tier that must fit an SM, which bounds its registers; 0: no bound."""
+  if m.nv <= _ONCHIP_BOUND_MAX_DOFS:
+    return 512
+  # two warps: unbounded the compiler takes registers that leave room for 4 blocks per SM
+  return 320 if m.nv > 32 else 0
+
+
+def _onchip_block_dim(m: types.Model) -> int:
+  """Threads of a block of the on-chip tier: a thread per dof, in whole warps."""
+  return 32 * -(-m.nv // 32)
+
+
+def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
+  """Constraint rows of a world whose Jacobian rows, and whose values, the tier holds on-chip.
+
+  A row's values (Jaref, J v, D, force, state) are read in every phase, its Jacobian row in two
+  passes of an iteration: the values of more rows are held.
+  """
+  tsp = (m.nv + 3) // 4 * 4
+  budget = int(_ONCHIP_SHARED_BYTES) * (1 + _onchip_block_dim(m) // 32) // 2
+  njmax = (d.njmax + 3) // 4 * 4
+  nvalue = min(njmax, int(_ONCHIP_VALUE_SHARE * budget) // 24 // 4 * 4)
+  fixed = 4 * ((_ONCHIP_STAGE_BUFFERS * _ONCHIP_STAGE_ROWS + 1) * tsp + 4)
+  rows = min(njmax, (budget - fixed - 24 * nvalue) // (4 * tsp) // 4 * 4)
+  # M's rows pass through the Jacobian's area on their way into registers
+  rows = max(rows, tsp)
+  return rows, max(nvalue, rows)
+
+
+@cache_kernel
+def _solve_megakernel_onchip(
+  nv: int,
+  nr_shared: int,
+  nr_values: int,
+  is_sparse: bool,
+  ls_iterations: int,
+  warn_overflow: int,
+  warmstart: bool,
+  run_qacc_smooth: bool,
+  threads_per_sm: int,
+):
+  """The Newton solve of a world in one block, with its state on-chip."""
+  TS = nv
+  TSP = (nv + 3) // 4 * 4
+  TSP4 = TSP // 4
+  BLOCK = 32 * -(-nv // 32)
+  ONE_WARP = BLOCK == 32
+  NR = nr_shared  # rows whose Jacobian row is held in shared memory
+  NRV = nr_values  # rows whose values are, NR or more
+  IS_SPARSE = is_sparse
+  LS_ITERATIONS = ls_iterations
+  WARMSTART = warmstart
+  RUN_QACC_SMOOTH = run_qacc_smooth
+  STAGE = _ONCHIP_STAGE_ROWS
+  NBUF = _ONCHIP_STAGE_BUFFERS
+  # shared floats: Jacobian rows (zero padded to TSP), rows passing through, a dof vector, a
+  # value one thread shows the others, then values per row
+  SJ = 0
+  STG = SJ + NR * TSP
+  VEC = STG + NBUF * STAGE * TSP
+  SHOW = VEC + TSP
+  JAREF = SHOW + 4
+  JV = JAREF + NRV
+  DROW = JV + NRV
+  DACT = DROW + NRV  # D of the rows in the Hessian, 0 for the others
+  FORCE = DACT + NRV
+  NF = FORCE + NRV
+  QUADRATIC = int(types.ConstraintState.QUADRATIC.value)
+
+  vects = wp.types.vector(length=TS, dtype=float)
+  # entries of M's row that a thread loads together, so their latencies overlap
+  MB = min(TS, 16)
+  vecm = wp.types.vector(length=MB, dtype=float)
+  vecmi = wp.types.vector(length=MB, dtype=int)
+  NRQ = -(-NRV // BLOCK)
+  vec8i = wp.types.vector(length=8, dtype=int)
+  vecsi = wp.types.vector(length=STAGE, dtype=int)
+  vecq = wp.types.vector(length=NRQ, dtype=float)
+  TF = wp.tile(dtype=float, shape=(NF,))
+  TI = wp.tile(dtype=int, shape=(NRV,))
+
+  # element access without the block barrier of a tile assignment
+  @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
+  def fset(t: TF, i: int, v: float): ...
+
+  @wp.func_native(snippet="return t.data(wp::tile_coord(i));")
+  def fget(t: TF, i: int) -> float: ...
+
+  # i must be a multiple of 4
+  @wp.func_native(
+    snippet="const float4 v = *reinterpret_cast<const float4*>(&t.data(wp::tile_coord(i))); return wp::vec4(v.x, v.y, v.z, v.w);"
+  )
+  def fget4(t: TF, i: int) -> wp.vec4: ...
+
+  # i must be a multiple of 4
+  @wp.func_native(snippet="*reinterpret_cast<float4*>(&t.data(wp::tile_coord(i))) = make_float4(v[0], v[1], v[2], v[3]);")
+  def fset4(t: TF, i: int, v: wp.vec4): ...
+
+  # four floats of a dense Jacobian row; k must be a multiple of 4 (rows are padded to that)
+  @wp.func_native(
+    snippet="const float4 v = *reinterpret_cast<const float4*>(wp::address(a, i, j, k)); return wp::vec4(v.x, v.y, v.z, v.w);"
+  )
+  def load4(a: wp.array3d[float], i: int, j: int, k: int) -> wp.vec4: ...
+
+  # Copies from the Jacobian to shared memory that run while the thread goes on (plain copies
+  # before sm_80): four floats of a dense row (i and k multiples of 4), or one entry.
+  @wp.func_native(snippet=_COPY_ASYNC_SNIPPET.replace("BYTES", "16").replace("CACHE", "cg").replace("TYPE", "float4"))
+  def copy4_async(t: TF, i: int, a: wp.array3d[float], w: int, r: int, k: int): ...
+
+  @wp.func_native(snippet=_COPY_ASYNC_SNIPPET.replace("BYTES", "4").replace("CACHE", "ca").replace("TYPE", "float"))
+  def copy_async(t: TF, i: int, a: wp.array3d[float], w: int, r: int, k: int): ...
+
+  @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
+  def iset(t: TI, i: int, v: int): ...
+
+  @wp.func_native(snippet="return t.data(wp::tile_coord(i));")
+  def iget(t: TI, i: int) -> int: ...
+
+  @wp.func
+  def sync():
+    """After it every thread sees what the others wrote to shared memory."""
+    if wp.static(ONE_WARP):
+      _syncwarp()
+    else:
+      _syncthreads()
+
+  # The threads of one warp read each other's registers by shuffles. Across warps a value goes
+  # through shared memory behind a block barrier: show() publishes one value of every thread
+  # and one more of a single thread, seen() and seen_of() read them. Consecutive steps use the
+  # two buffers in turn, so a warp that is ahead does not overwrite what another still reads.
+  @wp.func
+  def show(sf: TF, tid: int, step: int, value: float, owner: int, owner_value: float):
+    if wp.static(not ONE_WARP):
+      if tid < TSP:
+        fset(sf, wp.where(step % 2 == 0, VEC, STG) + tid, value)
+      if tid == owner:
+        fset(sf, SHOW + step % 2, owner_value)
+      _syncthreads()
+
+  @wp.func
+  def seen(sf: TF, step: int, value: float, thread: int) -> float:
+    """What `thread` passed to show() as value."""
+    if wp.static(ONE_WARP):
+      return _warp_shuffle(value, thread)
+    return fget(sf, wp.where(step % 2 == 0, VEC, STG) + thread)
+
+  @wp.func
+  def seen_of(sf: TF, step: int, owner_value: float, owner: int) -> float:
+    """What the owner passed to show() as owner_value."""
+    if wp.static(ONE_WARP):
+      return _warp_shuffle(owner_value, owner)
+    return fget(sf, SHOW + step % 2)
+
+  @wp.func
+  def jaref_get(sf: TF, ctx_Jaref: wp.array2d[float], worldid: int, r: int) -> float:
+    if r < NRV:
+      return fget(sf, JAREF + r)
+    return ctx_Jaref[worldid, r]
+
+  @wp.func
+  def jaref_set(
+    # In:
+    sf: TF,
+    worldid: int,
+    r: int,
+    v: float,
+    # Out:
+    ctx_Jaref_out: wp.array2d[float],
+  ):
+    if r < NRV:
+      fset(sf, JAREF + r, v)
+    else:
+      ctx_Jaref_out[worldid, r] = v
+
+  @wp.func
+  def jv_get(sf: TF, ctx_jv: wp.array2d[float], worldid: int, r: int) -> float:
+    if r < NRV:
+      return fget(sf, JV + r)
+    return ctx_jv[worldid, r]
+
+  @wp.func
+  def jv_set(
+    # In:
+    sf: TF,
+    worldid: int,
+    r: int,
+    v: float,
+    # Out:
+    ctx_jv_out: wp.array2d[float],
+  ):
+    if r < NRV:
+      fset(sf, JV + r, v)
+    else:
+      ctx_jv_out[worldid, r] = v
+
+  @wp.func
+  def d_get(
+    # Data in:
+    efc_D_in: wp.array2d[float],
+    # In:
+    sf: TF,
+    worldid: int,
+    r: int,
+  ) -> float:
+    if r < NRV:
+      return fget(sf, DROW + r)
+    return efc_D_in[worldid, r]
+
+  # The Jacobian is read here and in row_dot_global only: everything else takes its rows from
+  # shared memory, where they are dense.
+  @wp.func
+  def zero_rows(sf: TF, tid: int, dst: int, nrow: int):
+    for e in range(tid, nrow * wp.static(TSP4), wp.static(BLOCK)):
+      fset4(sf, dst + 4 * e, wp.vec4(0.0))
+
+  @wp.func
+  def request_rows(
+    # Data in:
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    # In:
+    sf: TF,
+    tid: int,
+    worldid: int,
+    row0: int,
+    nrow: int,
+    row_end: int,
+    dst: int,
+  ):
+    """Starts the copies of Jacobian rows [row0, row0 + nrow) to shared memory at dst.
+
+    Rows from row_end on are zero. Sparse rows scatter into dst, which the threads must have
+    zeroed a barrier earlier. The rows are there after the copies are waited for and a barrier.
+    """
+    if wp.static(IS_SPARSE):
+      # a thread takes rows, and loads their columns eight at a time
+      for q in range(tid, nrow, wp.static(BLOCK)):
+        r = row0 + q
+        if r < row_end:
+          rowadr = efc_J_rowadr_in[worldid, r]
+          rownnz = efc_J_rownnz_in[worldid, r]
+          for k0 in range(0, rownnz, 8):
+            cols = vec8i(0)
+            for u in range(8):
+              if k0 + u < rownnz:
+                cols[u] = efc_J_colind_in[worldid, 0, rowadr + k0 + u]
+            for u in range(8):
+              if k0 + u < rownnz:
+                copy_async(sf, dst + q * wp.static(TSP) + cols[u], efc_J_in, worldid, 0, rowadr + k0 + u)
+    else:
+      for e in range(tid, nrow * wp.static(TSP4), wp.static(BLOCK)):
+        q = e // wp.static(TSP4)
+        c4 = e - q * wp.static(TSP4)
+        if row0 + q < row_end:
+          copy4_async(sf, dst + 4 * e, efc_J_in, worldid, row0 + q, 4 * c4)
+        else:
+          fset4(sf, dst + 4 * e, wp.vec4(0.0))
+
+  @wp.func
+  def request_stage(
+    # Data in:
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    # In:
+    sf: TF,
+    tid: int,
+    worldid: int,
+    stage: int,
+    row_end: int,
+  ):
+    """Starts the copies of a group of rows that passes through shared memory to its buffer."""
+    row0 = wp.static(NR) + wp.static(STAGE) * stage
+    dst = STG + (stage % wp.static(NBUF)) * wp.static(STAGE * TSP)
+    if wp.static(IS_SPARSE):
+      # a row has a nonzero per dof at most, so a thread has one entry of each row at most, and
+      # the loads for the rows of the group are in flight together
+      nnz = vecsi(0)
+      adr = vecsi(0)
+      col = vecsi(-1)
+      for c in range(wp.static(STAGE)):
+        if row0 + c < row_end:
+          nnz[c] = efc_J_rownnz_in[worldid, row0 + c]
+          adr[c] = efc_J_rowadr_in[worldid, row0 + c] + tid
+      for c in range(wp.static(STAGE)):
+        if tid < nnz[c]:
+          col[c] = efc_J_colind_in[worldid, 0, adr[c]]
+      for c in range(wp.static(STAGE)):
+        if col[c] >= 0:
+          copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
+    else:
+      request_rows(
+        efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, row0, wp.static(STAGE), row_end, dst
+      )
+
+  @wp.func
+  def row_dot_global(
+    # Data in:
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    # In:
+    sf: TF,
+    worldid: int,
+    r: int,
+  ) -> float:
+    """Jacobian row r times VEC, for a row that is not held in shared memory."""
+    acc = float(0.0)
+    if wp.static(IS_SPARSE):
+      rowadr = efc_J_rowadr_in[worldid, r]
+      for k in range(efc_J_rownnz_in[worldid, r]):
+        acc += efc_J_in[worldid, 0, rowadr + k] * fget(sf, VEC + efc_J_colind_in[worldid, 0, rowadr + k])
+    else:
+      # (VEC is zero past the dofs, whatever the row holds there)
+      for j4 in range(TSP4):
+        acc += wp.dot(load4(efc_J_in, worldid, r, 4 * j4), fget4(sf, VEC + 4 * j4))
+    return acc
+
+  @wp.func
+  def row_dot(sf: TF, row: int) -> float:
+    """The row at shared offset `row` times VEC."""
+    acc = float(0.0)
+    for j4 in range(TSP4):
+      acc += wp.dot(fget4(sf, row + 4 * j4), fget4(sf, VEC + 4 * j4))
+    return acc
+
+  @wp.func
+  def mul_m(sf: TF, m0: vects) -> float:
+    """The thread's row of M times VEC."""
+    acc = float(0.0)
+    for j4 in range(TSP4):
+      v4 = fget4(sf, VEC + 4 * j4)
+      for c in range(4):
+        if 4 * j4 + c < TS:
+          acc += m0[4 * j4 + c] * v4[c]
+    return acc
+
+  @wp.func
+  def jt_rows(sf: TF, rows: int, dof: int, value: wp.vec4) -> wp.vec4:
+    """Four rows at shared offset `rows`: their entries of a dof times their values."""
+    jcol = wp.vec4(
+      fget(sf, rows + dof),
+      fget(sf, rows + wp.static(TSP) + dof),
+      fget(sf, rows + wp.static(2 * TSP) + dof),
+      fget(sf, rows + wp.static(3 * TSP) + dof),
+    )
+    return wp.cw_mul(jcol, value)
+
+  module_options = {"enable_mathdx_gemm": False, "block_dim": BLOCK, "max_unroll": max(64, TS)}
+  bounds = {}
+  if threads_per_sm:
+    bounds["launch_bounds"] = (BLOCK, max(1, threads_per_sm // BLOCK))
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options=module_options, **bounds)
+  def kernel(
+    # Model:
+    opt_tolerance: wp.array[float],
+    opt_ls_tolerance: wp.array[float],
+    opt_iterations: int,
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    ne_in: wp.array[int],
+    nf_in: wp.array[int],
+    nefc_in: wp.array[int],
+    qacc_warmstart_in: wp.array2d[float],
+    M_in: wp.array2d[float],
+    qfrc_smooth_in: wp.array2d[float],
+    qacc_smooth_in: wp.array2d[float],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_aref_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    njmax_in: int,
+    # Data out:
+    solver_niter_out: wp.array[int],
+    qacc_out: wp.array2d[float],
+    qfrc_constraint_out: wp.array2d[float],
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    efc_Ma_out: wp.array2d[float],
+    overflow_out: wp.array[int],
+    # Out:
+    ctx_Jaref_out: wp.array2d[float],
+    ctx_jv_out: wp.array2d[float],
+  ):
+    worldid, tid = wp.tid()
+    sf = wp.tile_zeros(shape=(wp.static(NF),), dtype=float, storage="shared")
+    si = wp.tile_zeros(shape=(wp.static(NRV),), dtype=int, storage="shared")
+
+    nefc = wp.min(njmax_in, nefc_in[worldid])
+    ne = wp.min(nefc, ne_in[worldid])
+    nf = nf_in[worldid]
+    nr = wp.min(nefc, wp.static(NR))
+    nr4 = (nr + 3) // 4
+    nrv = wp.min(nefc, wp.static(NRV))
+    own = tid < wp.static(TS)
+    tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
+    ls_tolerance = opt_ls_tolerance[worldid % opt_ls_tolerance.shape[0]]
+
+    # ---- start-up: D and aref of the thread's rows, its dof (see _solve_init_dof for the
+    # start), and its row of M, which goes through the Jacobian's area to its columns
+    row_d = vecq(0.0)
+    row_aref = vecq(0.0)
+    for q in range(wp.static(NRQ)):
+      r = tid + wp.static(BLOCK) * q
+      if r < nrv:
+        row_d[q] = efc_D_in[worldid, r]
+        row_aref[q] = efc_aref_in[worldid, r]
+    qacc = float(0.0)
+    qsm = float(0.0)
+    m0 = vects(0.0)
+    diag = float(0.0)
+    if own:
+      if wp.static(not RUN_QACC_SMOOTH):
+        qacc = qacc_warmstart_in[worldid, tid]
+      elif wp.static(WARMSTART):
+        if nefc > 0:
+          qacc = qacc_warmstart_in[worldid, tid]
+        else:
+          qacc = qacc_smooth_in[worldid, tid]
+      else:
+        qacc = qacc_smooth_in[worldid, tid]
+      qsm = qfrc_smooth_in[worldid, tid]
+      m_end = M_mulm_rowadr[tid + 1]
+      for k0 in range(M_mulm_rowadr[tid], m_end, wp.static(MB)):
+        cols = vecmi(0)
+        vals = vecm(0.0)
+        for u in range(wp.static(MB)):
+          if k0 + u < m_end:
+            col, madr = support.mul_m_indices(M_mulm_entry[k0 + u])
+            cols[u] = col
+            vals[u] = M_in[worldid, madr]
+        for u in range(wp.static(MB)):
+          if k0 + u < m_end:
+            fset(sf, SJ + tid * wp.static(TSP) + cols[u], vals[u])
+      for j in range(wp.static(TS)):
+        m0[j] = fget(sf, SJ + tid * wp.static(TSP) + j)
+      diag = fget(sf, SJ + tid * wp.static(TSP) + tid)
+    if tid < wp.static(TSP):
+      fset(sf, VEC + tid, qacc)
+    scale = 1.0 / wp.max(types.MJ_MINVAL, wp.tile_reduce(wp.add, wp.tile(diag))[0])
+    sync()
+    ma = mul_m(sf, m0)
+
+    if wp.static(RUN_QACC_SMOOTH):
+      if nefc == 0:
+        # no rows: qacc_smooth is the solution
+        if own:
+          qacc_out[worldid, tid] = qacc
+          qfrc_constraint_out[worldid, tid] = 0.0
+          efc_Ma_out[worldid, tid] = ma
+        if tid == 0:
+          solver_niter_out[worldid] = 0
+        return
+
+    # ---- Jacobian rows held in shared memory (zero padded to whole groups of four rows), Jaref
+    if wp.static(IS_SPARSE):
+      zero_rows(sf, tid, SJ, 4 * nr4)
+      sync()
+    request_rows(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, 0, 4 * nr4, nr, SJ)
+    for q in range(wp.static(NRQ)):
+      r = tid + wp.static(BLOCK) * q
+      if r < nrv:
+        fset(sf, DROW + r, row_d[q])
+    _copies_commit()
+    _copies_wait()
+    sync()
+    for q in range(wp.static(NRQ)):
+      r = tid + wp.static(BLOCK) * q
+      if r < nr:
+        fset(sf, JAREF + r, row_dot(sf, SJ + r * wp.static(TSP)) - row_aref[q])
+      elif r < nrv:
+        fset(
+          sf,
+          JAREF + r,
+          row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r) - row_aref[q],
+        )
+      elif r < nefc:
+        ctx_Jaref_out[worldid, r] = (
+          row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r) - efc_aref_in[worldid, r]
+        )
+    # (a row keeps its thread, r modulo the block, whether it is held in shared memory or not)
+    for r in range(tid + wp.static(BLOCK * NRQ), nefc, wp.static(BLOCK)):
+      ctx_Jaref_out[worldid, r] = (
+        row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r) - efc_aref_in[worldid, r]
+      )
+
+    mv = float(0.0)
+    search = float(0.0)
+    grad = float(0.0)
+    grad_dot = float(0.0)
+    grad_scale = float(1.0)
+    search_dot = float(0.0)
+    newton_decrement = float(0.0)
+    alpha = float(0.0)
+    improvement = float(0.0)
+    ls_exhausted = int(0)
+    first = int(1)
+    niter = int(0)
+    overflow = int(0)
+
+    # A round: row states at the current point, gradient, Newton direction, then the linesearch
+    # along it. The solver's iteration (see _solver_iteration) starts at the linesearch, so its
+    # count and convergence test sit between the direction and the linesearch.
+    for _round in range(opt_iterations + 1):
+      # ---- row states and forces from Jaref (see _update_constraint_efc_func)
+      changed = int(0)
+      if tid == 0 and (first != 0 or ls_exhausted != 0):
+        changed = 1
+      for r in range(tid, nefc, wp.static(BLOCK)):
+        D = d_get(efc_D_in, sf, worldid, r)
+        is_equality = r < ne
+        is_friction = (not is_equality) and (r < ne + nf)
+        frictionloss = float(0.0)
+        if is_friction:
+          frictionloss = efc_frictionloss_in[worldid, r]
+        res = _eval_constraint(
+          is_equality,
+          is_friction,
+          False,
+          jaref_get(sf, ctx_Jaref_out, worldid, r),
+          D,
+          frictionloss,
+          r,
+          -1,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+        )
+        new_state = int(res[1])
+        old_state = int(0)
+        if r < wp.static(NRV):
+          old_state = iget(si, r)
+          iset(si, r, new_state)
+          fset(sf, FORCE + r, res[0])
+          fset(sf, DACT + r, wp.where(new_state == QUADRATIC, D, 0.0))
+        else:
+          old_state = efc_state_out[worldid, r]
+          efc_state_out[worldid, r] = new_state
+          efc_force_out[worldid, r] = res[0]
+        if old_state != new_state:
+          changed += 1
+      nchanged = wp.tile_reduce(wp.add, wp.tile(changed))[0]
+      sync()
+
+      search_unchanged = nchanged == 0
+      if search_unchanged:
+        grad_scale, grad_dot, newton_decrement = _rescale_unchanged_search(grad_scale, alpha, grad_dot, newton_decrement)
+      else:
+        # ---- qfrc_constraint = J' force, and H = M + J' D J. A state change that leaves H as
+        # it was (a friction row between its linear states, an exhausted linesearch) is rare, so
+        # the factor is not kept for it: it would hold registers through the linesearch.
+        qfrc4 = wp.vec4(0.0)
+        hm = m0  # the thread's row of H, then its row and its column of the factor
+        # Rows in groups of four: those held in shared memory, then the others passing through
+        # it. The first of those is requested now and arrives while the rows held there are used;
+        # each later one is requested when the group before it is about to be used.
+        nstage = (nefc - nr + wp.static(STAGE - 1)) // wp.static(STAGE)
+        if nstage > 0:
+          if wp.static(IS_SPARSE):
+            zero_rows(sf, tid, STG, wp.static(STAGE))
+            sync()
+          request_stage(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, 0, nefc)
+          _copies_commit()
+        for g in range(nr4 + nstage):
+          rows = SJ + 4 * g * wp.static(TSP)
+          force4 = wp.vec4(0.0)
+          dact4 = wp.vec4(0.0)
+          if g < nr4:
+            force4 = fget4(sf, FORCE + 4 * g)
+            dact4 = fget4(sf, DACT + 4 * g)
+          else:
+            stage = g - nr4
+            r0 = wp.static(NR) + wp.static(STAGE) * stage
+            if wp.static(IS_SPARSE):
+              if stage + 1 < nstage:
+                zero_rows(sf, tid, STG + ((stage + 1) % wp.static(NBUF)) * wp.static(STAGE * TSP), wp.static(STAGE))
+            _copies_wait()
+            sync()
+            if stage + 1 < nstage:
+              request_stage(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, stage + 1, nefc)
+              _copies_commit()
+            rows = STG + (stage % wp.static(NBUF)) * wp.static(STAGE * TSP)
+            if r0 < wp.static(NRV):
+              force4 = fget4(sf, FORCE + r0)
+              dact4 = fget4(sf, DACT + r0)
+            else:
+              for c in range(wp.static(STAGE)):
+                if r0 + c < nefc:
+                  force4[c] = efc_force_out[worldid, r0 + c]
+                  if efc_state_out[worldid, r0 + c] == QUADRATIC:
+                    dact4[c] = efc_D_in[worldid, r0 + c]
+          if own:
+            qfrc4 += jt_rows(sf, rows, tid, force4)
+            if wp.length_sq(dact4) != 0.0:
+              for c4 in range(4):
+                rb = rows + c4 * wp.static(TSP)
+                a = dact4[c4] * fget(sf, rb + tid)
+                for j4 in range(wp.static(TSP4)):
+                  v4 = fget4(sf, rb + 4 * j4)
+                  for c in range(4):
+                    if 4 * j4 + c < wp.static(TS):
+                      hm[4 * j4 + c] += a * v4[c]
+          if g >= nr4:
+            # the buffer of this group is the one that the next request but one fills
+            sync()
+        grad = ma - qsm - (qfrc4[0] + qfrc4[1] + qfrc4[2] + qfrc4[3])
+        grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad))[0]
+        grad_scale = 1.0
+
+        # ---- Right-looking Cholesky of thread-owned rows, with the forward substitution of
+        # the gradient in the same pass. At step k the threads show their entries of column k and
+        # the owner of row k its right-hand side. Thread t ends with row t of the factor left
+        # of the diagonal and, right of it, column t: at its own step the rest of its row is
+        # that column up to the pivot's scale, and later steps leave it alone.
+        rhs = grad
+        y = float(0.0)
+        dinv = float(0.0)
+        for k in range(wp.static(TS)):
+          ck = hm[k]
+          show(sf, tid, k, ck, k, rhs)
+          inv = 1.0 / wp.sqrt(seen(sf, k, ck, k))
+          yk = seen_of(sf, k, rhs, k) * inv
+          dinv = wp.where(tid == k, inv, dinv)
+          y = wp.where(tid == k, yk, y)
+          lk = ck * inv
+          below = wp.where(tid > k, lk, 0.0)
+          hm[k] = wp.where(tid >= k, lk, ck)
+          rhs -= below * yk
+          below_inv = below * inv
+          own_scale = wp.where(tid == k, inv, 1.0)
+          for j in range(wp.static(TS)):
+            if j > k:
+              hm[j] = hm[j] * own_scale - below_inv * seen(sf, k, ck, j)
+
+        # ---- search = -H^-1 grad: backward substitution with the threads' columns of the
+        # factor. A thread's sum also takes its row entries, after its own unknown is solved,
+        # where they no longer matter.
+        x = float(0.0)
+        bacc = float(0.0)
+        for kk in range(wp.static(TS)):
+          k = wp.static(TS) - 1 - kk
+          xk_own = (y - bacc) * dinv
+          show(sf, tid, wp.static(TS) + kk, 0.0, k, xk_own)
+          xk = seen_of(sf, wp.static(TS) + kk, xk_own, k)
+          x = wp.where(tid == k, xk, x)
+          bacc += hm[k] * xk
+        sums = wp.tile_reduce(wp.add, wp.tile(wp.vec2(x * x, grad * x), preserve_type=True))[0]
+        search = -x
+        search_dot = sums[0]
+        newton_decrement = sums[1]
+
+      # ---- convergence of the iteration that ends here (see _solve_done_func)
+      if first == 0:
+        niter += 1
+        done = _solve_converged(alpha, improvement, grad_dot, newton_decrement, scale, tolerance)
+        if done or niter == opt_iterations:
+          if not done:
+            if wp.static(bool(warn_overflow & OverflowType.ITERATIONS)):
+              if tid == 0:
+                wp.printf(
+                  "solver iterations limit reached - please increase iterations beyond %u\n"
+                  "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.ITERATIONS (or = 0 for all)\n",
+                  opt_iterations,
+                )
+            overflow = overflow | wp.static(int(OverflowType.ITERATIONS))
+          break
+      first = 0
+
+      # ---- linesearch (see _linesearch_iterative_kernel_func)
+      if not search_unchanged:
+        if tid < wp.static(TSP):
+          fset(sf, VEC + tid, search)
+        sync()
+        mv = mul_m(sf, m0)
+        for r in range(tid, nefc, wp.static(BLOCK)):
+          if r < wp.static(NR):
+            fset(sf, JV + r, row_dot(sf, SJ + r * wp.static(TSP)))
+          else:
+            jv_set(
+              sf,
+              worldid,
+              r,
+              row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r),
+              ctx_jv_out,
+            )
+        # (the sums below read the rows from other threads when there are equality rows)
+        sync()
+
+      gtol = tolerance * ls_tolerance * wp.sqrt(search_dot) / scale
+      local_gauss = wp.vec2(search * (ma - qsm), 0.5 * search * mv)
+      for r in range(tid, ne, wp.static(BLOCK)):
+        jv = jv_get(sf, ctx_jv_out, worldid, r)
+        jvD = jv * d_get(efc_D_in, sf, worldid, r)
+        local_gauss += wp.vec2(jvD * jaref_get(sf, ctx_Jaref_out, worldid, r), 0.5 * jv * jvD)
+
+      lo_alpha_in = grad_scale
+      local_lo_in = wp.vec4(0.0)
+      for r in range(ne + tid, nefc, wp.static(BLOCK)):
+        local_lo_in += _compute_efc_eval_pt_pyramidal(
+          r,
+          lo_alpha_in,
+          ne,
+          nf,
+          d_get(efc_D_in, sf, worldid, r),
+          efc_frictionloss_in[worldid],
+          jaref_get(sf, ctx_Jaref_out, worldid, r),
+          jv_get(sf, ctx_jv_out, worldid, r),
+        )
+      initial6 = types.vec6(local_gauss[0], local_gauss[1], local_lo_in[0], local_lo_in[1], local_lo_in[2], local_lo_in[3])
+      initial6_sum = wp.tile_reduce(wp.add, wp.tile(initial6, preserve_type=True))[0]
+      quad_gauss = wp.vec3(0.0, initial6_sum[0], initial6_sum[1])
+      lo_in_rows = wp.vec3(initial6_sum[2], initial6_sum[3], initial6_sum[4])
+      p0 = _linesearch_newton_p0(newton_decrement, grad_scale)
+      gtol_accept, noise_floor, ls_converged = _linesearch_tolerances(
+        p0, initial6_sum[5], p0[2] - 2.0 * quad_gauss[2], quad_gauss[1], gtol
+      )
+
+      alpha = 0.0
+      improvement = 0.0
+      lo_in = _eval_pt(quad_gauss, lo_alpha_in) + lo_in_rows
+      if not ls_converged:
+        if _linesearch_accepts(lo_in, gtol_accept):
+          ls_converged = True
+          alpha = lo_alpha_in
+          improvement = -lo_in[0]
+
+      if not ls_converged:
+        lo, lo_alpha, hi, hi_alpha = _linesearch_bracket_start(p0, lo_in, lo_alpha_in)
+        for _ in range(LS_ITERATIONS):
+          lo_next_alpha = lo_alpha - math.safe_div(lo[1], lo[2])
+          hi_next_alpha = hi_alpha - math.safe_div(hi[1], hi[2])
+          mid_alpha = 0.5 * (lo_alpha + hi_alpha)
+
+          local_lo = wp.vec3(0.0)
+          local_hi = wp.vec3(0.0)
+          local_mid = wp.vec3(0.0)
+          for r in range(ne + tid, nefc, wp.static(BLOCK)):
+            r_lo, r_hi, r_mid = _compute_efc_eval_pt_3alphas_pyramidal(
+              r,
+              lo_next_alpha,
+              hi_next_alpha,
+              mid_alpha,
+              ne,
+              nf,
+              d_get(efc_D_in, sf, worldid, r),
+              efc_frictionloss_in[worldid],
+              jaref_get(sf, ctx_Jaref_out, worldid, r),
+              jv_get(sf, ctx_jv_out, worldid, r),
+            )
+            local_lo += r_lo
+            local_hi += r_hi
+            local_mid += r_mid
+          local_combined = wp.mat33(
+            local_lo[0],
+            local_hi[0],
+            local_mid[0],
+            local_lo[1],
+            local_hi[1],
+            local_mid[1],
+            local_lo[2],
+            local_hi[2],
+            local_mid[2],
+          )
+          result = wp.tile_reduce(wp.add, wp.tile(local_combined, preserve_type=True))[0]
+          gauss_lo, gauss_hi, gauss_mid = _eval_pt_3alphas(quad_gauss, lo_next_alpha, hi_next_alpha, mid_alpha)
+          lo_next = gauss_lo + wp.vec3(result[0, 0], result[1, 0], result[2, 0])
+          hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
+          mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
+
+          lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done = _linesearch_bracket_step(
+            lo,
+            lo_alpha,
+            hi,
+            hi_alpha,
+            alpha,
+            improvement,
+            lo_next,
+            lo_next_alpha,
+            hi_next,
+            hi_next_alpha,
+            mid,
+            mid_alpha,
+            gtol_accept,
+          )
+          if ls_done:
+            ls_converged = True
+            break
+
+      if not ls_converged:
+        if wp.static(bool(warn_overflow & OverflowType.LS_ITERATIONS)):
+          if tid == 0:
+            wp.printf(
+              "linesearch iterations limit reached - please increase ls_iterations beyond %u\n"
+              "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.LS_ITERATIONS (or = 0 for all)\n",
+              wp.static(LS_ITERATIONS),
+            )
+        overflow = overflow | wp.static(int(OverflowType.LS_ITERATIONS))
+
+      # ---- step
+      qacc += alpha * search
+      ma += alpha * mv
+      for r in range(tid, nefc, wp.static(BLOCK)):
+        jaref_set(
+          sf,
+          worldid,
+          r,
+          jaref_get(sf, ctx_Jaref_out, worldid, r) + alpha * jv_get(sf, ctx_jv_out, worldid, r),
+          ctx_Jaref_out,
+        )
+      ls_exhausted = 0
+      if wp.abs(alpha) < noise_floor:
+        ls_exhausted = 1
+
+    # ---- outputs (qfrc_constraint as in _qfrc_constraint_from_grad)
+    if own:
+      qacc_out[worldid, tid] = qacc
+      efc_Ma_out[worldid, tid] = ma
+      qfrc_constraint_out[worldid, tid] = ma - qsm - grad_scale * grad
+    for r in range(tid, nrv, wp.static(BLOCK)):
+      efc_force_out[worldid, r] = fget(sf, FORCE + r)
+      efc_state_out[worldid, r] = iget(si, r)
+    if tid == 0:
+      solver_niter_out[worldid] = niter
+      if overflow != 0:
+        overflow_out[worldid] = overflow_out[worldid] | overflow
+
+  return kernel
+
+
+def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext):
+  """Solves every world in one launch of the on-chip tier."""
+  warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
+  run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
+  wp.launch_tiled(
+    _solve_megakernel_onchip(
+      m.nv,
+      *_onchip_rows(m, d),
+      m.is_sparse,
+      m.opt.ls_iterations,
+      int(m.opt.warn_overflow),
+      bool(warmstart),
+      run_qacc_smooth,
+      _onchip_threads_per_sm(m),
+    ),
+    dim=d.nworld,
+    inputs=[
+      m.opt.tolerance,
+      m.opt.ls_tolerance,
+      m.opt.iterations,
+      m.M_mulm_rowadr,
+      m.M_mulm_entry,
+      d.ne,
+      d.nf,
+      d.nefc,
+      d.qacc_warmstart,
+      d.M,
+      d.qfrc_smooth,
+      d.qacc_smooth,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      d.njmax,
+    ],
+    outputs=[
+      d.solver_niter,
+      d.qacc,
+      d.qfrc_constraint,
+      d.efc.force,
+      d.efc.state,
+      d.efc.Ma,
+      d.overflow,
+      ctx.Jaref,
+      ctx.jv,
+    ],
+    block_dim=_onchip_block_dim(m),
+  )
 
 
 def _megakernel_kernel(m: types.Model, d: types.Data, ctx: SolverContext) -> wp.Kernel:
@@ -8779,6 +9871,12 @@ def _solve(
       ctx.efm_con = efm_con if efm_con is not None else passive.build_efm_con(m, d)
     if m.nflex and m.nflexvert and ctx.flex_scratch is None:
       ctx.flex_scratch = passive.flex_stretch_scratch(m, d)
+
+  # (the on-chip tier solves every world, and has no proximal outer loop)
+  proximal = (m.opt.enableflags & types.EnableBit.PRIMALNOSLIP) and m.opt.noslip_iterations > 0
+  if m.opt.iterations != 0 and skip is None and not proximal and _megakernel_supported(m, compact) and _megakernel_onchip(m, d):
+    _solve_onchip(m, d, ctx)
+    return
 
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
