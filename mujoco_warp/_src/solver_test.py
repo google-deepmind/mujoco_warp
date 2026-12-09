@@ -18,7 +18,6 @@
 import contextlib
 import copy
 import dataclasses
-import os
 import re
 import tempfile
 from unittest import mock
@@ -28,6 +27,7 @@ import numpy as np
 import warp as wp
 from absl.testing import absltest
 from absl.testing import parameterized
+from etils import epath
 
 import mujoco_warp as mjw
 from mujoco_warp import ConeType
@@ -5927,7 +5927,18 @@ class ProximalSolverTest(parameterized.TestCase):
 
   @absltest.skipIf(not wp.get_device().is_cuda, "capture_debug_dot_print requires a CUDA graph.")
   def test_proximal_flag_clear_unchanged(self):
-    """When EnableBit.PRIMALNOSLIP is clear, captured graph has zero proximal kernels."""
+    """When PRIMALNOSLIP is clear, use the stock solver and legacy NoSlip."""
+
+    def kernel_names(graph):
+      with tempfile.TemporaryDirectory() as directory:
+        dot = epath.Path(directory) / "graph.dot"
+        wp.capture_debug_dot_print(graph, str(dot), verbose=True)
+        dot_text = dot.read_text()
+      # Verbose CUDA DOT records list the kernel name before its launch dimensions.
+      names = re.findall(r'label="\{\s*KERNEL\n\| \{ID \| [^|\n]+ \| ([^\\\s}]+)', dot_text)
+      self.assertNotEmpty(names)
+      return names
+
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -5949,18 +5960,9 @@ class ProximalSolverTest(parameterized.TestCase):
     mujoco.mj_step(mjm, mjd)
     _assert_eq(d.qacc.numpy()[0], mjd.qacc, "flag_clear.qacc", tol=_NOSLIP_TOLERANCE)
 
-    with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
-      dot_path = tf.name
-    try:
-      wp.capture_debug_dot_print(capture.graph, dot_path, verbose=True)
-      with open(dot_path) as f:
-        dot_text = f.read()
-      self.assertNotIn("_prox_", dot_text)
-    finally:
-      if os.path.exists(dot_path):
-        os.remove(dot_path)
+    self.assertFalse(any("_prox_" in name for name in kernel_names(capture.graph)))
 
-    # Incremental Newton (pyramidal): verify exact solver graph node/edge counts match stock.
+    # Incremental Newton (pyramidal): compare with the stock solve and legacy NoSlip run explicitly.
     _, _, m_inc, d_inc = test_data.fixture(
       xml="""
       <mujoco>
@@ -5977,20 +5979,16 @@ class ProximalSolverTest(parameterized.TestCase):
     )
     self.assertTrue(solver._use_incremental(m_inc))
     mjw.forward(m_inc, d_inc)
+    ctx = solver.create_solver_context(m_inc, d_inc, inplace_cholesky=True)
+    m_no_noslip = dataclasses.replace(m_inc, opt=dataclasses.replace(m_inc.opt, noslip_iterations=0))
     with wp.ScopedCapture() as capture_inc:
-      mjw.solve(m_inc, d_inc)
-    with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
-      dot_path_inc = tf.name
-    try:
-      wp.capture_debug_dot_print(capture_inc.graph, dot_path_inc, verbose=True)
-      with open(dot_path_inc) as f:
-        dot_inc = f.read()
-      self.assertNotIn("_prox_", dot_inc)
-      self.assertEqual(len(re.findall(r'label="([^"]+)"', dot_inc)), 89)
-      self.assertEqual(len(re.findall(r"->", dot_inc)), 86)
-    finally:
-      if os.path.exists(dot_path_inc):
-        os.remove(dot_path_inc)
+      mjw.solve(m_inc, d_inc, ctx=ctx)
+    with wp.ScopedCapture() as capture_ref:
+      mjw.solve(m_no_noslip, d_inc, ctx=ctx)
+      solver.noslip(m_inc, d_inc)
+    incremental_kernels = kernel_names(capture_inc.graph)
+    self.assertCountEqual(incremental_kernels, kernel_names(capture_ref.graph))
+    self.assertFalse(any("_prox_" in name for name in incremental_kernels))
 
   @_SKIP_PRIMALNOSLIP
   @parameterized.product(
