@@ -2832,8 +2832,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     if use_packed:
       ccd_grid = ((ccd_grid + block_size - 1) // block_size) * block_size
     if ctx.epa_vert.shape[0] < d.naccdmax:
-      # a scratch row per thread
+      # a scratch row per thread; _ccd_scratch_rows is already a multiple of block_size when < naccdmax
       ccd_grid = min(ccd_grid, ctx.epa_vert.shape[0])
+    assert not use_packed or (ccd_grid >= block_size and ccd_grid % block_size == 0)
     wp.launch(
       ccd_k,
       dim=ccd_grid,
