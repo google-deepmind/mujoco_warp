@@ -1027,7 +1027,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     m.nmeshhullvert = len(m.mesh_hullblk)
     m.nmeshhullblk = len(m.mesh_hulledge_id)
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  if not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+  if m.flexvert_weight0 is None:
     m.flexvert_weight0 = np.zeros(mjm.nflexvert, dtype=np.float32)
     m.flexelem_weight0 = np.zeros(mjm.nflexelem, dtype=np.float32)
 
