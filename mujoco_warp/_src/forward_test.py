@@ -436,6 +436,38 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
     _assert_eq(d.act.numpy()[0], mjd.act, "act")
 
+  def test_euler_zero_damping(self):
+    """Euler skips the implicit damping solve when every damping coefficient is zero."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="Euler">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            <body pos=".5 0 0">
+              <joint type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.4,
+    )
+    self.assertFalse(m.has_damping)
+
+    mujoco.mj_forward(mjm, mjd)
+    mujoco.mj_Euler(mjm, mjd)
+    mjw.solve(m, d)
+    mjw.euler(m, d)
+
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
+
   def test_rungekutta4_sensors(self):
     """Sensors after an rk4 step are from the start of the step, energy from the last stage."""
     mjm, mjd, m, d = test_data.fixture(

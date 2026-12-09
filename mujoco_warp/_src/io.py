@@ -1195,6 +1195,19 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       or np.any(mjm.actuator_dampingpoly[tendon_actuator] != 0)
     )
   )
+  joint_actuator = (mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT) | (
+    mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINTINPARENT
+  )
+  has_actuator_damping = False
+  if mjm.nactuator > 0:
+    actuator_damping = np.asarray(m.actuator_damping).reshape(-1, mjm.nactuator)
+    actuator_dampingpoly = np.asarray(m.actuator_dampingpoly).reshape(-1, mjm.nactuator, 2)
+    has_actuator_damping = bool(
+      np.any(actuator_damping[:, joint_actuator] != 0) or np.any(actuator_dampingpoly[:, joint_actuator] != 0)
+    )
+  m.has_damping = bool(
+    np.any(np.asarray(m.dof_damping) != 0) or np.any(np.asarray(m.dof_dampingpoly) != 0) or has_actuator_damping
+  )
   m.has_efm_actuator = bool(
     mjm.nactuator > 0
     and np.any(
