@@ -2525,7 +2525,11 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   if ctx.epa_vert is None:
     prepare_convex_context(m, d, ctx, collision_table)
 
-  ctx.nccd.zero_()
+  convex_types = _active_convex_pair_types(m, collision_table)
+  use_packed, use_split = _ccd_mode(m, d, convex_types)
+  # Skip zeroing nccd when only the 2-stage split path runs (Stage 1 uses ctx.nepa).
+  if m.nhfield or (convex_types and not use_split):
+    ctx.nccd.zero_()
 
   # Contact outputs
   contact_outputs = [
@@ -2617,11 +2621,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         outputs=contact_outputs + [d.overflow],
       )
 
-  convex_types = _active_convex_pair_types(m, collision_table)
   if not convex_types:
     return
 
-  use_packed, use_split = _ccd_mode(m, d, convex_types)
   if use_packed:
     _pack_convex_pairs(m, d, ctx, convex_types)
 
