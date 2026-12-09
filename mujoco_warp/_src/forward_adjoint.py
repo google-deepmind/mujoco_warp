@@ -201,11 +201,7 @@ def _damping_vjp(
 def _implicit_free_body_backward(
   # Model:
   opt_timestep: wp.array[float],
-  opt_disableflags: int,
   body_dofadr: wp.array[int],
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
-  M_colind: wp.array[int],
   body_freeadr: wp.array[int],
   # Data in:
   qvel_in: wp.array2d[float],
@@ -213,9 +209,8 @@ def _implicit_free_body_backward(
   xquat_in: wp.array2d[wp.quat],
   subtree_com_in: wp.array2d[wp.vec3],
   crb_in: wp.array2d[vec10],
-  M_in: wp.array2d[float],
   # In:
-  damp_deriv: wp.array2d[float],
+  free_block: wp.array2d[mat66],
   qacc_advance: wp.array2d[float],
   adj_qacc: wp.array2d[float],
   # Out:
@@ -237,18 +232,7 @@ def _implicit_free_body_backward(
   lin, rot = math.free_bias_vel_blocks(mass, R, Iw, s, velocity)
 
   # Match forward._implicit_free_body. Fluid forces and sleep are rejected before backward.
-  A = mat66(0.0)
-  for r in range(6):
-    row = dofadr + r
-    start = M_rowadr[row]
-    for k in range(M_rownnz[row]):
-      c = M_colind[start + k] - dofadr
-      value = M_in[worldid, start + k]
-      A[r, c] = value
-      A[c, r] = value
-  if not (opt_disableflags & DisableBit.DAMPER):
-    for r in range(6):
-      A[r, r] += dt * damp_deriv[worldid, dofadr + r]
+  A = free_block[worldid, freeid]
   for r in range(3):
     for c in range(3):
       A[r, 3 + c] += -dt * mass * lin[r, c]
@@ -497,25 +481,20 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     smooth.factor_solve_i(m, d_bwd, bc.qDeriv, bc.qLD, bc.qLDiagInv, qacc_advance, Ma, store_factor=True)
     smooth.solve_LD(m, d_bwd, bc.qLD, bc.qLDiagInv, bc.y_remap, adj_qacc)
     if implicitfast:
-      forward.implicit_free_body(m, d_bwd, Ma, qacc_advance, solve=True)
+      forward.implicit_free_body(m, d_bwd, bc.free_block, Ma, qacc_advance, solve=True)
       wp.launch(
         _implicit_free_body_backward,
         dim=(nworld, m.body_freeadr.size),
         inputs=[
           m.opt.timestep,
-          m.opt.disableflags,
           m.body_dofadr,
-          m.M_rownnz,
-          m.M_rowadr,
-          m.M_colind,
           m.body_freeadr,
           d_bwd.qvel,
           d_bwd.xpos,
           d_bwd.xquat,
           d_bwd.subtree_com,
           d_bwd.crb,
-          d_bwd.M,
-          bc.damp_deriv,
+          bc.free_block,
           qacc_advance,
           adj_qacc,
         ],

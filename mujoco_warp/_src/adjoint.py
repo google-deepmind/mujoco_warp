@@ -214,7 +214,13 @@ def create_backward_context(m: Model, d: Data) -> BackwardContext:
 def _create_backward_context(m: Model, d: Data) -> BackwardContext:
   """Allocates backward scratch without inspecting model support."""
   sizes = {field.name: getattr(m, field.name) for field in dataclasses.fields(Model) if field.type is int}
-  sizes.update(nworld=d.nworld, njmax=d.efc.type.shape[1], naconmax=d.contact.pos.shape[0], qld_total=d.qLD.shape[1])
+  sizes.update(
+    nworld=d.nworld,
+    njmax=d.efc.type.shape[1],
+    naconmax=d.contact.pos.shape[0],
+    qld_total=d.qLD.shape[1],
+    nbodyfree=m.body_freeadr.size,
+  )
   arrays = {
     field.name: io._create_array(None, field.type, sizes)
     for field in dataclasses.fields(BackwardContext)
@@ -851,7 +857,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
   if m.nflex:
     smooth.flex(m, d_bwd)
   if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_adjoint.implicit_solve(m):
-    derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv)
+    derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv, bc.free_block)
   return d_bwd
 
 

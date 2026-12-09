@@ -565,21 +565,19 @@ def _passive_vjp(
     Ji = ten_J_in[w, k]
     force_bar += Ji * lam[w, i]
     if matrix_active:
-      complete_chain = complete_chain and M_elemid[last_dof, i] >= 0 and not body_is_free[dof_bodyid[i]]
+      complete_chain = complete_chain and adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
       moment_y += Ji * y[w, i]
       moment_acceleration += Ji * acceleration[w, i]
   if matrix_active and complete_chain:
     slope_bar = dt * moment_y * moment_acceleration
   elif matrix_active:
-    # Standalone free-body blocks omit tendon terms in the forward implicit solve.
+    # The forward solve includes full tendon couplings within standalone free-body blocks.
     for k in range(start, start + count):
       i = ten_J_colind[k]
-      if body_is_free[dof_bodyid[i]]:
-        continue
       weighted_moment = dt * y[w, i] * ten_J_in[w, k]
       for l in range(start, start + count):
         j = ten_J_colind[l]
-        if M_elemid[wp.max(i, j), wp.min(i, j)] >= 0:
+        if adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
           slope_bar += weighted_moment * ten_J_in[w, l] * acceleration[w, j]
   (
     length_grad,
@@ -612,11 +610,11 @@ def _passive_vjp(
     moment_bar = force * lam[w, i] + velocity_grad * qvel_in[w, i]
     if matrix_active and complete_chain:
       moment_bar += matrix_scale * (y[w, i] * moment_acceleration + acceleration[w, i] * moment_y)
-    elif matrix_active and not body_is_free[dof_bodyid[i]]:
+    elif matrix_active:
       y_i, acceleration_i = y[w, i], acceleration[w, i]
       for l in range(start, start + count):
         j = ten_J_colind[l]
-        if M_elemid[wp.max(i, j), wp.min(i, j)] >= 0:
+        if adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
           moment_bar += matrix_scale * ten_J_in[w, l] * (y_i * acceleration[w, j] + y[w, j] * acceleration_i)
     res_J_out[w, k] -= moment_bar
     wp.atomic_add(adj_qvel_out, w, i, velocity_grad * Ji)  # kernel_analyzer: ignore[atomic]

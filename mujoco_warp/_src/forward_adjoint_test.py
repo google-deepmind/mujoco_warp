@@ -225,6 +225,76 @@ class ForwardAdjointTest(parameterized.TestCase):
     self.assertFalse(np.allclose(states[1].act.numpy(), activation))
     np.testing.assert_array_equal(replay.act.numpy(), activation)
 
+  @parameterized.parameters(1, 2)
+  def test_free_body_tendon_implicit(self, nworld):
+    """Full free-body integration blocks retain passive and actuator tendon couplings."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".03" solver="Newton" integrator="implicitfast" gravity="0 0 -2"/>
+        <worldbody>
+          <site name="anchor" pos="-.3 .4 1.1"/>
+          <body pos=".2 -.1 .5">
+            <joint type="free" damping=".2" armature=".03"/>
+            <inertial pos="0 0 0" mass="1" diaginertia=".2 .3 .4"/>
+            <geom type="box" size=".1 .2 .3" contype="0" conaffinity="0"/>
+            <site name="end" pos=".15 .07 .05"/>
+          </body>
+        </worldbody>
+        <tendon><spatial name="t0" stiffness="2" damping=".4" springlength=".6">
+          <site site="anchor"/><site site="end"/>
+        </spatial></tendon>
+        <actuator><general tendon="t0" gaintype="affine" gainprm="1 0 -.03"
+          biastype="affine" biasprm="0 -.2 -.2"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    self.assertEqual(m.body_freeadr.size, 1)
+    self.assertEqual(m.M_rownnz.numpy()[-1], 1)
+    qpos = d.qpos.numpy()
+    if nworld == 2:
+      position = qpos[1].astype(float)
+      mujoco.mj_integratePos(mjm, position, np.array([0.3, -0.2, 0.1, -0.4, 0.2, 0.3]), 0.2)
+      qpos[1] = position
+    qvel = np.array([[0.2, -0.3, 0.4, 0.5, -0.7, 0.3], [-0.3, 0.1, -0.2, -0.4, 0.6, -0.5]], np.float32)[:nworld]
+    ctrl = np.array([[0.4], [-0.3]], np.float32)[:nworld]
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.ctrl.assign(ctrl)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.qvel.fill_(wp.inf)
+    bc = mjw.create_backward_context(m, d)
+    seed = np.linspace(-0.3, 0.7, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out, bc=bc)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    for world in range(nworld):
+      native = mujoco.MjData(mjm)
+      native.qpos[:], native.qvel[:], native.ctrl[:] = qpos[world], qvel[world], ctrl[world]
+      mujoco.mj_step(mjm, native)
+      np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
+      for field, columns in (("qpos", m.nv), ("qvel", m.nv), ("ctrl", m.nu)):
+        gradient = getattr(d, field).grad.numpy()[world]
+        for column in range(columns):
+          values, positions = [], []
+          for sign in (-1, 1):
+            mujoco.mj_resetData(mjm, native)
+            native.qpos[:], native.qvel[:], native.ctrl[:] = qpos[world], qvel[world], ctrl[world]
+            if field == "qpos":
+              mujoco.mj_integratePos(mjm, native.qpos, np.eye(m.nv)[column], sign * 1e-6)
+            else:
+              getattr(native, field)[column] += sign * 1e-6
+            positions.append(native.qpos.copy())
+            mujoco.mj_step(mjm, native)
+            values.append(seed[world] @ native.qvel)
+          actual = gradient @ ((positions[1] - positions[0]) / 2e-6) if field == "qpos" else gradient[column]
+          np.testing.assert_allclose(actual, (values[1] - values[0]) / 2e-6, rtol=2e-4, atol=1e-5, err_msg=field)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qvel.numpy()))
+
   @parameterized.product(nworld=(1, 2), integration=("Euler", "Euler_explicit", "implicitfast"))
   def test_small_damping_velocity_gradient(self, nworld, integration):
     """Small force derivatives survive when their timestep-scaled value rounds out of M."""

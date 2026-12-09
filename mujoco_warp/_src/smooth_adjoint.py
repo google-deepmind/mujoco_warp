@@ -949,21 +949,19 @@ def _actuator_vjp(
     if not _dof_actuator_force_clamped(jnt_actfrclimited, jnt_actfrcrange, dof_jntid, qfrc_actuator_in, w, i):
       force_bar += Ji * lam[w, i]
     if matrix_active:
-      complete_chain = complete_chain and M_elemid[last_dof, i] >= 0 and not body_is_free[dof_bodyid[i]]
+      complete_chain = complete_chain and adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
       moment_y += Ji * y[w, i]
       moment_acceleration += Ji * acceleration[w, i]
   if matrix_active and complete_chain:
     slope_bar = dt * moment_y * moment_acceleration
   elif matrix_active:
-    # The general case retains the forward sparsity mask and omits standalone free bodies.
+    # Retain the stored mass sparsity and the full standalone free-body blocks.
     for k in range(start, start + count):
       i = moment_colind_in[w, k]
-      if body_is_free[dof_bodyid[i]]:
-        continue
       weighted_moment = dt * y[w, i] * actuator_moment_in[w, k]
       for l in range(start, start + count):
         j = moment_colind_in[w, l]
-        if M_elemid[wp.max(i, j), wp.min(i, j)] >= 0:
+        if adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
           slope_bar += weighted_moment * actuator_moment_in[w, l] * acceleration[w, j]
   grads = wp.grad(_actuator_contract)(
     actuator_length_in[w, uid],
@@ -1021,11 +1019,11 @@ def _actuator_vjp(
         moment_bar += force * lam[w, i]
       if matrix_active and complete_chain:
         moment_bar += matrix_scale * (y[w, i] * moment_acceleration + acceleration[w, i] * moment_y)
-      elif matrix_active and not body_is_free[dof_bodyid[i]]:
+      elif matrix_active:
         y_i, acceleration_i = y[w, i], acceleration[w, i]
         for l in range(start, start + count):
           j = moment_colind_in[w, l]
-          if M_elemid[wp.max(i, j), wp.min(i, j)] >= 0:
+          if adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
             moment_bar += matrix_scale * actuator_moment_in[w, l] * (y_i * acceleration[w, j] + y[w, j] * acceleration_i)
       wp.atomic_sub(res_J_out, w, ten_J_rowadr[tendon] + k - start, gear * moment_bar)  # kernel_analyzer: ignore[atomic]
 

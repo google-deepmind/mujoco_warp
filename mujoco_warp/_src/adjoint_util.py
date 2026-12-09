@@ -67,6 +67,21 @@ def accum_cols(a: wp.array2d[float], out: wp.array2d[float]):
   out[w, i] = out[w, i] + a[w, i]
 
 
+@wp.func
+def implicit_pair(
+  # Model:
+  dof_bodyid: wp.array[int],
+  body_is_free: wp.array[bool],
+  M_elemid: wp.array2d[int],
+  # In:
+  i: int,
+  j: int,
+) -> bool:
+  """Returns whether a pair belongs to the stored mass matrix or a full free-body block."""
+  body = dof_bodyid[i]
+  return M_elemid[wp.max(i, j), wp.min(i, j)] >= 0 or (body_is_free[body] and body == dof_bodyid[j])
+
+
 def body_tile_size(nbody: int, max_size: int) -> int:
   """Returns the power-of-two body tile used by tiled tree reductions, from 32 to max_size."""
   return min(max_size, max(32, 1 << (nbody - 1).bit_length()))
