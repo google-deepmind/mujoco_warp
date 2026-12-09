@@ -7724,7 +7724,7 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
       )
   if sum(int(x) for x in sources):
     wp.launch_tiled(
-      _island_discover_sources(m.ntree, island._SCAN_CHUNK, bool(m.opt.enableflags & EnableBit.SLEEP)),
+      _island_discover_sources(m.ntree, island.SCAN_CHUNK, bool(m.opt.enableflags & EnableBit.SLEEP)),
       dim=d.nworld,
       inputs=[
         m.body_treeid,

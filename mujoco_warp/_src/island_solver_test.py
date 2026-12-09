@@ -235,7 +235,11 @@ class IslandSolverTest(parameterized.TestCase):
 
     # same islands as discovery from the finished rows
     tree_island, nisland = d.tree_island.numpy().copy(), d.nisland.numpy().copy()
+    d.tree_island.fill_(-1)
+    d.nisland.fill_(-1)
+    d.island_order = False
     island.island(m, d)
+    d.island_order = True
     np.testing.assert_array_equal(tree_island, d.tree_island.numpy())
     np.testing.assert_array_equal(nisland, d.nisland.numpy())
     # tendon (a, b), joint equality (c, d), connect (e, f), floor box, stack, tendon equality
@@ -638,10 +642,10 @@ class IslandSolverTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
 
   def test_layout_chunks(self):
-    """A layout in chunks of a few trees (as of models past _SCAN_CHUNK trees) is the same."""
+    """A layout in chunks of a few trees (as of models past SCAN_CHUNK trees) is the same."""
     out = []
-    for chunk in (island._SCAN_CHUNK, 3):
-      with mock.patch.object(island, "_SCAN_CHUNK", chunk):
+    for chunk in (island.SCAN_CHUNK, 3):
+      with mock.patch.object(island, "SCAN_CHUNK", chunk):
         mjm, mjd, m, d = _fixture()
         g = island.group_buffers(m, d)
         fields = [d.nisland, d.tree_island, d.island_nefc, d.island_iefcadr, d.map_dof2idof, d.efc.island, g.ngroup, g.group_nv]

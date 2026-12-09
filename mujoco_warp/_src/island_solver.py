@@ -127,7 +127,7 @@ def _list_class(ntile: int, ndof: int) -> int:
 
 @wp.func
 def _in_lists_12(ntile: int, ndof: int) -> int:
-  # lists 1 and 2 counted in 16-bit fields (of a chunk of at most island._SCAN_CHUNK groups)
+  # lists 1 and 2 counted in 16-bit fields (of a chunk of at most island.SCAN_CHUNK groups)
   c = _list_class(ntile, ndof)
   return wp.where(c == 1, 1, wp.where(c == 2, 1 << 16, 0))
 
@@ -2627,7 +2627,7 @@ def solve(m: types.Model, d: types.Data) -> IslandContext:
   g = island.group_buffers(m, d)
   nrow = ctx.qacc.shape[1]
   wp.launch_tiled(
-    _group_layout(m.ntree, _blocked_rows(m.nv), island._SCAN_CHUNK),
+    _group_layout(m.ntree, _blocked_rows(m.nv), island.SCAN_CHUNK),
     dim=d.nworld,
     inputs=[
       m.tree_dofadr,
