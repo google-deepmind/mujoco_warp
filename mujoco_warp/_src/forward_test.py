@@ -1831,6 +1831,139 @@ class ForwardTest(parameterized.TestCase):
 
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse")
 
+  @parameterized.parameters(mjw.IntegratorType.IMPLICIT, mjw.IntegratorType.IMPLICITFAST)
+  def test_cross_branch_damping_exclusion(self, integrator):
+    """Cross-branch damping conserves free-fall momentum and stays SPD in Warp."""
+    # free-falling pair coupled by damped tendon -> dv/h == -9.81 (no phantom drag)
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <worldbody>
+            <body pos="0 0 1">
+              <joint type="slide" axis="0 0 1"/>
+              <geom size=".05" mass="1"/>
+              <site name="s0"/>
+            </body>
+            <body pos="0 0 2">
+              <joint type="slide" axis="0 0 1"/>
+              <geom size=".05" mass="1"/>
+              <site name="s1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial damping="100">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+          <keyframe>
+            <key qvel="-1 -1"/>
+          </keyframe>
+        </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator},
+    )
+    mjw.step(m, d)
+    a_com = 0.5 * (d.qvel.numpy()[0].sum() - (-2.0)) / mjm.opt.timestep
+    np.testing.assert_allclose(a_com, -9.81, atol=1e-4)
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if util_pkg.check_version("mujoco>=4.1.1"):
+      mujoco.mj_step(mjm, mjd)
+      np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=1e-5)
+
+    # single step on Y-tree at b=500, 1000 checks SPD/finite factorization (not multi-step
+    # stability: h=5 ms exceeds explicit limit h*b*J'M^-1 J = 7.5/15 > 2 and diverges)
+    for b in (500.0, 1000.0):
+      mjm, mjd, m, d = test_data.fixture(
+        xml=f"""
+          <mujoco>
+            <option timestep="0.005" gravity="0 0 0"/>
+            <worldbody>
+              <body>
+                <joint name="p" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <body pos="0 0.3 0">
+                  <joint name="l" type="slide" axis="1 0 0"/>
+                  <geom size=".05" mass="1"/>
+                </body>
+                <body pos="0 -0.3 0">
+                  <joint name="r" type="slide" axis="1 0 0"/>
+                  <geom size=".05" mass="1"/>
+                </body>
+              </body>
+            </worldbody>
+            <tendon>
+              <fixed damping="{b}">
+                <joint joint="p" coef="1"/>
+                <joint joint="l" coef="1"/>
+                <joint joint="r" coef="1"/>
+              </fixed>
+            </tendon>
+            <keyframe>
+              <key qvel="0 1 -0.5"/>
+            </keyframe>
+          </mujoco>
+        """,
+        keyframe=0,
+        overrides={"opt.integrator": integrator},
+      )
+      mjw.step(m, d)
+      self.assertTrue(np.all(np.isfinite(d.qvel.numpy())))
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
+      if util_pkg.check_version("mujoco>=4.1.1"):
+        mujoco.mj_step(mjm, mjd)
+        np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, rtol=1e-4, atol=1e-4)
+
+    # k=3 sibling branches stable below explicit limit h*b*J'M^-1 J < 2
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option gravity="0 0 0"/>
+          <worldbody>
+            <body>
+              <joint name="root" type="slide" axis="1 0 0"/>
+              <geom size=".05" mass="1"/>
+              <body pos="0 0.2 0">
+                <joint name="b1" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+              </body>
+              <body>
+                <joint name="b2" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+              </body>
+              <body pos="0 -0.2 0">
+                <joint name="b3" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+              </body>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed damping="200">
+              <joint joint="root" coef="0.5"/>
+              <joint joint="b1" coef="0.5"/>
+              <joint joint="b2" coef="0.5"/>
+              <joint joint="b3" coef="0.5"/>
+            </fixed>
+          </tendon>
+          <keyframe>
+            <key qvel="0.2 1 -0.6 0.4"/>
+          </keyframe>
+        </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator},
+    )
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    check_cpu = util_pkg.check_version("mujoco>=4.1.1")
+    for _ in range(20):
+      mjw.step(m, d)
+      if check_cpu:
+        mujoco.mj_step(mjm, mjd)
+    self.assertTrue(np.all(np.isfinite(d.qvel.numpy())))
+    if check_cpu:
+      np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, rtol=1e-4, atol=1e-4)
+
 
 class DCMotorTest(parameterized.TestCase):
   def test_dcmotor_stateless_steady_state(self):

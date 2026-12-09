@@ -311,7 +311,7 @@ class DerivativeTest(parameterized.TestCase):
     mujoco.mj_step(mjm, mjd)
 
     # deriv_smooth_vel outputs in M's CSR layout (nC entries).
-    out_smooth_vel = wp.zeros((1, m.nC), dtype=float)
+    out_smooth_vel = wp.full((1, m.nC), wp.inf, dtype=float)
 
     mjw.deriv_smooth_vel(m, d, out_smooth_vel)
 
@@ -320,15 +320,19 @@ class DerivativeTest(parameterized.TestCase):
       mjw_out, out_smooth_vel.numpy().reshape(-1).astype(np.float64), mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind
     )
 
-    # Final comparison against new ground truth: M - dt * qDeriv
-    mj_qDeriv = np.zeros((mjm.nv, mjm.nv))
-    mujoco.mju_sparse2dense(mj_qDeriv, mjd.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
     mj_M = np.zeros((m.nv, m.nv))
     mujoco.mju_sym2dense(mj_M, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
-    mj_out = mj_M - mjm.opt.timestep * mj_qDeriv
 
     self.assertFalse(np.any(np.isnan(mjw_out)))
-    _assert_eq(mjw_out, mj_out, "M - dt * qDeriv (tendon serial chain)")
+    # Cross-branch split tendon actuator damping is excluded; only joint damping remains.
+    expected = mj_M + mjm.opt.timestep * np.diag(mjm.dof_damping)
+    _assert_eq(mjw_out, expected, "M - dt * qDeriv (split tendon excluded)")
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if util_pkg.check_version("mujoco>=4.1.1"):
+      mj_qDeriv = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sparse2dense(mj_qDeriv, mjd.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+      mj_out = mj_M - mjm.opt.timestep * mj_qDeriv
+      _assert_eq(mjw_out, mj_out, "M - dt * qDeriv (tendon serial chain)")
 
   def test_step_tendon_serial_chain_no_nan(self):
     """Regression: implicitfast + tendon on serial chain must not NaN."""
@@ -7110,6 +7114,367 @@ class DerivativeTest(parameterized.TestCase):
     self.assertEqual(m_b.nefm_tree_val, 24 * 666 + 1)
     self.assertEqual(m_b.efm_tree_row_off, 8 * (36 * 35 // 2))
     self.assertLess(m_b.efm_tree_row_off, m_b.nefm_tree_val - m_b.nefm_tree_blk)
+
+  @parameterized.parameters(1, 2)
+  def test_deriv_smooth_vel_cross_branch_excluded(self, nworld):
+    """Cross-branch tendon/actuator terms are excluded from qDeriv; single-chain & ground adhesion stay."""
+    cases = [
+      (
+        "spatial_damping",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body>
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="a"/>
+              </body>
+              <body pos="1 0 0">
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="b"/>
+              </body>
+            </worldbody>
+            <tendon>
+              <spatial damping="25">
+                <site site="a"/>
+                <site site="b"/>
+              </spatial>
+            </tendon>
+          </mujoco>
+        """,
+        [0.0, 0.0],
+      ),
+      (
+        "fixed_shared_parent",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body>
+                <joint name="p" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <body pos="0 0.2 0">
+                  <joint name="l" type="slide" axis="1 0 0"/>
+                  <geom size=".05" mass="1"/>
+                </body>
+                <body pos="0 -0.2 0">
+                  <joint name="r" type="slide" axis="1 0 0"/>
+                  <geom size=".05" mass="1"/>
+                </body>
+              </body>
+            </worldbody>
+            <tendon>
+              <fixed damping="40">
+                <joint joint="p" coef="1"/>
+                <joint joint="l" coef="1"/>
+                <joint joint="r" coef="1"/>
+              </fixed>
+            </tendon>
+          </mujoco>
+        """,
+        [0.0, 0.0, 0.0],
+      ),
+      (
+        "dampingpoly",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body>
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="a"/>
+              </body>
+              <body pos="1 0 0">
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="b"/>
+              </body>
+            </worldbody>
+            <tendon>
+              <spatial damping="0 10 5">
+                <site site="a"/>
+                <site site="b"/>
+              </spatial>
+            </tendon>
+          </mujoco>
+        """,
+        [1.0, -0.7],
+      ),
+      (
+        "folded_actuator_damping",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body>
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="a"/>
+              </body>
+              <body pos="1 0 0">
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="b"/>
+              </body>
+            </worldbody>
+            <tendon>
+              <spatial name="t">
+                <site site="a"/>
+                <site site="b"/>
+              </spatial>
+            </tendon>
+            <actuator>
+              <motor tendon="t" damping="20"/>
+            </actuator>
+          </mujoco>
+        """,
+        [0.0, 0.0],
+      ),
+      (
+        "cable_taut",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body>
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="a"/>
+              </body>
+              <body pos="1 0 0">
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="b"/>
+              </body>
+            </worldbody>
+            <tendon>
+              <spatial stiffness="200" damping="30" springlength="0 0.5">
+                <site site="a"/>
+                <site site="b"/>
+              </spatial>
+            </tendon>
+          </mujoco>
+        """,
+        [0.5, -0.3],
+      ),
+      (
+        "affine_and_muscle_and_dcmotor",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body>
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="a"/>
+              </body>
+              <body pos="1 0 0">
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="b"/>
+              </body>
+            </worldbody>
+            <tendon>
+              <spatial name="t">
+                <site site="a"/>
+                <site site="b"/>
+              </spatial>
+            </tendon>
+            <actuator>
+              <general tendon="t" biastype="affine" biasprm="0 0 -15"/>
+              <general tendon="t" gaintype="affine" gainprm="0 0 -12"/>
+              <muscle tendon="t" lengthrange="0.5 1.5" force="200"/>
+              <dcmotor tendon="t" motorconst="2" resistance="0.5"/>
+            </actuator>
+          </mujoco>
+        """,
+        [0.2, -0.3],
+      ),
+      (
+        "slidercrank",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body>
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="crank"/>
+              </body>
+              <body pos="0 0 1">
+                <joint type="slide" axis="0 0 1"/>
+                <geom size=".05" mass="1"/>
+                <site name="slider"/>
+              </body>
+            </worldbody>
+            <actuator>
+              <general cranksite="crank" slidersite="slider" cranklength="1.5" biastype="affine" biasprm="0 0 -15"/>
+            </actuator>
+          </mujoco>
+        """,
+        [0.2, -0.1],
+      ),
+      (
+        "site_refsite",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body>
+                <joint type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="s0"/>
+              </body>
+              <body pos="1 0 0">
+                <joint type="slide" axis="0 1 0"/>
+                <geom size=".05" mass="1"/>
+                <site name="s1"/>
+              </body>
+            </worldbody>
+            <actuator>
+              <general site="s0" refsite="s1" gear="1 0 0 0 0 0" biastype="affine" biasprm="0 0 -20"/>
+            </actuator>
+          </mujoco>
+        """,
+        [0.0, 0.0],
+      ),
+      (
+        "body_adhesion_two_trees",
+        """
+          <mujoco>
+            <option gravity="0 0 0" integrator="implicitfast"/>
+            <worldbody>
+              <body name="b0">
+                <joint type="slide" axis="0 0 1"/>
+                <geom size="0.1" mass="1"/>
+              </body>
+              <body name="b1" pos="0 0 0.19">
+                <joint type="slide" axis="0 0 1"/>
+                <geom size="0.1" mass="1"/>
+              </body>
+            </worldbody>
+            <actuator>
+              <general body="b0" biastype="affine" biasprm="0 0 -10"/>
+            </actuator>
+          </mujoco>
+        """,
+        [0.1, -0.1],
+      ),
+    ]
+    for label, xml, qvel in cases:
+      mjm, _, m, d = test_data.fixture(xml=xml, nworld=nworld)
+      d.qvel.assign(np.broadcast_to(np.asarray(qvel, dtype=np.float32), (nworld, m.nv)).copy())
+      if mjm.nu > 0:
+        d.ctrl.fill_(0.5)
+      if mjm.na > 0:
+        d.act.fill_(0.5)
+      mjw.forward(m, d)
+      out = wp.full((nworld, m.nC), wp.inf, dtype=float)
+      mjw.deriv_smooth_vel(m, d, out)
+      out_np = out.numpy()
+      M_np = d.M.numpy()
+      for w in range(nworld):
+        _assert_eq(out_np[w], M_np[w], f"{label} world {w} qDeriv == 0")
+
+    # body adhesion touching ground stays included even with another tree present
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option gravity="0 0 0" integrator="implicitfast"/>
+          <worldbody>
+            <geom type="plane" size="1 1 0.1"/>
+            <body name="b0" pos="0 0 0.09">
+              <joint type="slide" axis="0 0 1"/>
+              <geom size="0.1" mass="1"/>
+            </body>
+            <body name="other" pos="5 0 1">
+              <joint type="slide" axis="0 0 1"/>
+              <geom size="0.1" mass="1"/>
+            </body>
+          </worldbody>
+          <actuator>
+            <general body="b0" biastype="affine" biasprm="0 0 -10"/>
+          </actuator>
+        </mujoco>
+      """,
+      nworld=nworld,
+    )
+    if nworld == 2:
+      # Lift b0 out of ground contact in world 1 so only world 0 has adhesion.
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.5
+      d.qpos.assign(qpos)
+    mjw.forward(m, d)
+    out = wp.full((nworld, m.nC), wp.inf, dtype=float)
+    mjw.deriv_smooth_vel(m, d, out)
+    out_np = out.numpy()
+    M_np = d.M.numpy()
+    expected0 = M_np[0].copy()
+    expected0[0] += mjm.opt.timestep * 10.0
+    _assert_eq(out_np[0], expected0, "body adhesion against world kept")
+    if nworld == 2:
+      _assert_eq(out_np[1], M_np[1], "world 1 out of contact: no adhesion deriv")
+      self.assertFalse(np.allclose(out_np[0], out_np[1]))
+
+    # single-chain serial tendon matches C (off-diagonal included)
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option gravity="0 0 0" integrator="implicitfast"/>
+          <worldbody>
+            <site name="anchor"/>
+            <body pos="0.2 0 0">
+              <joint name="j0" axis="0 1 0"/>
+              <geom type="capsule" fromto="0 0 0 0.4 0 0" size=".03" mass="1"/>
+              <site name="s0" pos="0.2 0 0"/>
+              <body pos="0.4 0 0">
+                <joint name="j1" axis="0 1 0"/>
+                <geom type="capsule" fromto="0 0 0 0.4 0 0" size=".03" mass="1"/>
+                <site name="s1" pos="0.3 0 0.1"/>
+              </body>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed name="tfix" damping="3">
+              <joint joint="j0" coef="0.5"/>
+              <joint joint="j1" coef="-0.8"/>
+            </fixed>
+            <spatial name="tspat" damping="2">
+              <site site="anchor"/>
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+          <actuator>
+            <general tendon="tfix" biastype="affine" biasprm="0 0 -5"/>
+            <general site="s1" refsite="s0" gear="1 0 0 0 0 0" biastype="affine" biasprm="0 0 -2"/>
+          </actuator>
+        </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos_w = np.array([[0.0, 0.0], [0.6, -0.8]], dtype=np.float32)[:nworld]
+    d.qpos.assign(qpos_w)
+    mjw.forward(m, d)
+    out = wp.full((nworld, m.nC), wp.inf, dtype=float)
+    mjw.deriv_smooth_vel(m, d, out)
+    out_np = out.numpy()
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos_w[w]
+      mujoco.mj_step(mjm, mjd_w)
+      mjw_dense = np.zeros((m.nv, m.nv))
+      mujoco.mju_sym2dense(mjw_dense, out_np[w].astype(np.float64), mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      mj_qd = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sparse2dense(mj_qd, mjd_w.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+      mj_M = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sym2dense(mj_M, mjd_w.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
+      _assert_eq(mjw_dense, mj_M - mjm.opt.timestep * mj_qd, f"single-chain serial parity world {w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(out_np[0], out_np[1]))
 
 
 if __name__ == "__main__":

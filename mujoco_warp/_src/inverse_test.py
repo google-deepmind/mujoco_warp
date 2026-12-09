@@ -26,6 +26,7 @@ from mujoco_warp import DisableBit
 from mujoco_warp import IntegratorType
 from mujoco_warp import test_data
 from mujoco_warp._src import inverse
+from mujoco_warp._src import util_pkg
 
 
 def _assert_eq(a, b, name):
@@ -423,6 +424,70 @@ class InverseTest(parameterized.TestCase):
     mjw.inverse(m, d)
 
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse")
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(mjw.IntegratorType.IMPLICIT, mjw.IntegratorType.IMPLICITFAST)
+  def test_inverse_discrete_cross_branch(self, integrator):
+    """INVDISCRETE self-consistency guard plus check that cross-branch terms stay explicit."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option>
+            <flag invdiscrete="enable"/>
+          </option>
+          <worldbody>
+            <body pos="0 0 1">
+              <joint name="j0" type="slide" axis="0 0 1" damping="1"/>
+              <geom size=".05" mass="1"/>
+              <site name="s0"/>
+            </body>
+            <body pos="0.3 0 1.2">
+              <joint name="j1" type="slide" axis="0 0 1" damping="2"/>
+              <geom size=".05" mass="1"/>
+              <site name="s1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="50" damping="15" springlength="0 0.1">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+            <fixed name="tf" damping="10">
+              <joint joint="j0" coef="0.5"/>
+              <joint joint="j1" coef="0.5"/>
+            </fixed>
+          </tendon>
+          <actuator>
+            <general tendon="tf" biastype="affine" biasprm="0 -20 -8"/>
+            <general site="s0" refsite="s1" gear="0 0 1 0 0 0" biastype="affine" biasprm="0 0 -6"/>
+          </actuator>
+          <keyframe>
+            <key qvel="0.7 -0.3"/>
+          </keyframe>
+        </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator},
+    )
+    qvel0 = mjd.qvel.copy()
+    mjd.qfrc_applied[:] = [1.5, 0.0]
+    mujoco.mj_step(mjm, mjd)
+    qacc_fd = (mjd.qvel - qvel0) / mjm.opt.timestep
+    mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+    mjd.qfrc_applied[:] = [1.5, 0.0]
+    mujoco.mj_forward(mjm, mjd)
+    # Round-trip passes under any matched forward/inverse derivative rule; check that qacc_fd
+    # uses only the joint damping diagonal (1, 2) and excludes the cross-branch terms.
+    expected_qacc = mjd.qfrc_smooth / (1.0 + mjm.opt.timestep * np.array([1.0, 2.0]))
+    np.testing.assert_allclose(qacc_fd, expected_qacc, rtol=1e-6, atol=1e-6)
+    mjd.qacc[:] = qacc_fd
+    d.qacc.assign(qacc_fd[None, :].astype(np.float32))
+    mujoco.mj_inverse(mjm, mjd)
+    d.qfrc_inverse.fill_(wp.inf)
+    mjw.inverse(m, d)
+    _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse cross-branch")
+    _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_applied + mjd.qfrc_actuator, "fwd-inv round-trip")
 
 
 if __name__ == "__main__":
