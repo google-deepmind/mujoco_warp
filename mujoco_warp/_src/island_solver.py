@@ -2223,12 +2223,14 @@ def _megakernel(
                 if nstage == wp.static(STAGE) or (r == nrow - 1 and nstage > 0):
                   tile_sync()
                   for entry in range(lane, n * (n + 1) // 2, lanes):
-                    i = _triangle_row(entry)
+                    # the float root is exact below entry 4607: a dense group has at most 528
+                    i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
                     j = entry - i * (i + 1) // 2
                     delta = float(0.0)
-                    # only the rows staged now: the others hold an earlier group's
-                    for k in range(nstage):
-                      delta += stage_sign[k] * stage_rows[k, i] * stage_rows[k, j]
+                    # only the rows staged now (the others hold an earlier group's), unrolled
+                    for k in range(wp.static(STAGE)):
+                      if k < nstage:
+                        delta += stage_sign[k] * stage_rows[k, i] * stage_rows[k, j]
                     rc = _pool_rc(tilebase, ntile, i, j)
                     H_out[worldid, rc[0], rc[1]] += delta
                   tile_sync()
