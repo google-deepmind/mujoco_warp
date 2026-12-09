@@ -7635,7 +7635,7 @@ _ONCHIP_STAGE_BUFFERS = 2
 
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   """Whether the megakernel of a model is the on-chip tier."""
-  if not d.qacc.device.is_cuda or m.opt.cone != types.ConeType.PYRAMIDAL or m.nv > int(_ONCHIP_MAX_DOFS):
+  if not d.qacc.device.is_cuda or m.opt.cone != types.ConeType.PYRAMIDAL or m.nv > _ONCHIP_MAX_DOFS:
     return False
   return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
 
@@ -7644,7 +7644,7 @@ def _onchip_threads_per_sm(m: types.Model) -> int:
   """Threads of the on-chip tier that must fit an SM, which bounds its registers; 0: no bound."""
   if m.nv <= _ONCHIP_BOUND_MAX_DOFS:
     return 512
-  # two warps: unbounded the compiler takes registers that leave room for 4 blocks per SM
+  # two warps: 5 blocks per SM (unbounded, the compiler takes registers that leave room for 4)
   return 320 if m.nv > 32 else 0
 
 
@@ -7722,7 +7722,9 @@ def _solve_megakernel_onchip(
   TF = wp.tile(dtype=float, shape=(NF,))
   TI = wp.tile(dtype=int, shape=(NRV,))
 
-  # element access without the block barrier of a tile assignment
+  # Element access without the block barrier of a tile assignment. These and the copies below
+  # reach into Warp's tile and array C++ types (data, tile_coord, address), as of Warp 1.19 to
+  # 1.21; a shared tile starts on a 16-byte boundary there (tile_alignment).
   @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
   def fset(t: TF, i: int, v: float): ...
 
@@ -8045,8 +8047,6 @@ def _solve_megakernel_onchip(
     nr4 = (nr + 3) // 4
     nrv = wp.min(nefc, wp.static(NRV))
     own = tid < wp.static(TS)
-    tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
-    ls_tolerance = opt_ls_tolerance[worldid % opt_ls_tolerance.shape[0]]
 
     # ---- start-up: D and aref of the thread's rows, its dof (see _solve_init_dof for the
     # start), and its row of M, which goes through the Jacobian's area to its columns
@@ -8103,6 +8103,9 @@ def _solve_megakernel_onchip(
         if tid == 0:
           solver_niter_out[worldid] = 0
         return
+
+    tolerance = opt_tolerance[worldid % opt_tolerance.shape[0]]
+    ls_tolerance = opt_ls_tolerance[worldid % opt_ls_tolerance.shape[0]]
 
     # ---- Jacobian rows held in shared memory (zero padded to whole groups of four rows), Jaref
     if wp.static(IS_SPARSE):
@@ -8469,7 +8472,8 @@ def _solve_megakernel_onchip(
     if own:
       qacc_out[worldid, tid] = qacc
       efc_Ma_out[worldid, tid] = ma
-      qfrc_constraint_out[worldid, tid] = ma - qsm - grad_scale * grad
+      # (a world without rows has no constraint force, not the residual of its solve)
+      qfrc_constraint_out[worldid, tid] = wp.where(nefc == 0, 0.0, ma - qsm - grad_scale * grad)
     for r in range(tid, nrv, wp.static(BLOCK)):
       efc_force_out[worldid, r] = fget(sf, FORCE + r)
       efc_state_out[worldid, r] = iget(si, r)

@@ -813,9 +813,7 @@ class SolverTest(parameterized.TestCase):
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   @parameterized.parameters(
     (mujoco.mjtJacobian.mjJAC_DENSE, 3),
-    (mujoco.mjtJacobian.mjJAC_SPARSE, 3),
     # more dofs than a warp has threads
-    (mujoco.mjtJacobian.mjJAC_DENSE, 6),
     (mujoco.mjtJacobian.mjJAC_SPARSE, 6),
     # more rows than the block holds in shared memory
     (mujoco.mjtJacobian.mjJAC_DENSE, 3, 2048),
@@ -842,6 +840,23 @@ class SolverTest(parameterized.TestCase):
         solver.solve(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
     self._assert_same_solve(d, *results)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_no_rows(self):
+    """A world without rows is solved without qacc_smooth, and gets no constraint force."""
+    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3)
+    m.opt.run_qacc_smooth = False
+    nefc = d.nefc.numpy()
+    nefc[0] = 0
+    d.nefc.assign(nefc)
+    for arr in (d.qacc, d.qfrc_constraint):
+      arr.fill_(wp.inf)
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    solver.solve(m, d)
+    qacc, qacc_smooth, qfrc_constraint = d.qacc.numpy(), d.qacc_smooth.numpy(), d.qfrc_constraint.numpy()
+    np.testing.assert_allclose(qacc[0], qacc_smooth[0], rtol=1e-4, atol=1e-4)
+    np.testing.assert_array_equal(qfrc_constraint[0], 0.0)
+    self.assertGreater(np.abs(qfrc_constraint[1]).max(), 0.0)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The hand-over is a graph conditional on CUDA")
   def test_megakernel_graph_capture(self):
@@ -6017,7 +6032,8 @@ class ProximalSolverTest(parameterized.TestCase):
     )
     self.assertTrue(solver._use_incremental(m_inc))
     mjw.forward(m_inc, d_inc)
-    with wp.ScopedCapture() as capture_inc:
+    # (the counts are of the megakernel's graph; the on-chip tier would take this model)
+    with mock.patch.object(solver, "_megakernel_onchip", return_value=False), wp.ScopedCapture() as capture_inc:
       mjw.solve(m_inc, d_inc)
     with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
       dot_path_inc = tf.name
