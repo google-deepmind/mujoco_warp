@@ -82,10 +82,6 @@ class BlockDim:
     flex_broadphase_bounds: flex bounding box block dimension (collision_flex)
     flex_bvh_query: flex BVH query block dimension (collision_flex)
     island_dsu: island discovery DSU block dimension (island)
-    island_scan_sizes: island size scan block dimension (island)
-    island_group: per-group kernel block dimension (island_solver)
-    island_group_tile: one-tile group factorization block dimension (island_solver)
-    island_megakernel: Newton iteration loop per group block dimension (island_solver)
     flex_elasticity: flex elasticity block dimension (passive)
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
@@ -131,10 +127,6 @@ class BlockDim:
   flex_bvh_query: int = 64
   # island
   island_dsu: int = 32
-  island_scan_sizes: int = 64
-  island_group: int = 64
-  island_group_tile: int = 32
-  island_megakernel: int = 32
   # passive
   flex_elasticity: int = 32
   # ray
@@ -2780,7 +2772,6 @@ class IslandGroups:
   group_nisland: array("nworld", "*", int)
   group_dense: array("nworld", "*", wp.vec4i)
   group_asleep: array("nworld", "*", bool)
-  island_dense: array("nworld", "*", wp.vec4i)
   dof_group: array("nworld", "*", int)
   dof_densecol: array("nworld", "*", int)
   efc_group: array("nworld", "*", int)
@@ -2816,7 +2807,6 @@ class IslandContext:
   # the aligned DOF rows a world uses
   tilebase: array("nworld", "*", int)
   ntile: array("nworld", "*", int)
-  nrow_used: array("nworld", int)
   vbase: array("nworld", "*", int)
   row2dof: array("nworld", "*", int)
   dof2row: array("nworld", "*", int)

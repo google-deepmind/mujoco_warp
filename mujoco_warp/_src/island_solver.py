@@ -78,6 +78,9 @@ def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
 
 # persistent blocks per SM of the group kernels
 _BLOCKS_PER_SM = 32
+# threads of a block of the group kernels (seed and dense rows' H), and of a megakernel block
+_GROUP_BLOCK_DIM = 64
+_MEGAKERNEL_BLOCK_DIM = 32
 
 
 IslandContext = types.IslandContext
@@ -170,7 +173,6 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
     ntile_out: wp.array2d[int],
     tilebase_out: wp.array2d[int],
     vbase_out: wp.array2d[int],
-    nrow_used_out: wp.array[int],
     row2dof_out: wp.array2d[int],
     iqacc_out: wp.array2d[float],
     iqfrc_smooth_out: wp.array2d[float],
@@ -313,7 +315,6 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
       _sync()
     if lane == 0:
       world_done_out[worldid] = False
-      nrow_used_out[worldid] = nrow
       # the row of the DOFs outside the groups (see _dofs)
       iqacc_out[worldid, iqacc_out.shape[1] - 1] = 0.0
       search_out[worldid, iqacc_out.shape[1] - 1, 0] = 0.0
@@ -703,7 +704,6 @@ def _rows(initial: bool):
     efc_force_out: wp.array2d[float],
     efc_state_out: wp.array2d[int],
     # Out:
-    changed_out: wp.array2d[bool],
     state_changed_out: wp.array2d[bool],
     cone_coef_out: wp.array2d[types.vec6],
     cone_weight_out: wp.array2d[float],
@@ -743,7 +743,6 @@ def _rows(initial: bool):
       if wp.static(not INITIAL):
         # H is assembled again at every point (JTDACJ_sparse): no incremental update and no
         # stable-state shortcut
-        changed_out[worldid, islandid] = True
         state_changed_out[worldid, islandid] = True
 
   return kernel
@@ -1252,7 +1251,6 @@ def _factor(rows: int):
   BS = types.TILE_SIZE_JTDAJ_DENSE
   # the factorization reads H's upper tiles from the pool, without a copy into U
   factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(BS, rows, rows, _TILE)
-  solve_only = create_blocked_cholesky_solve_newton_func(BS, rows, rows)
 
   @wp.kernel(module="unique", enable_backward=False, module_options={"enable_mathdx_gemm": False})
   def kernel(
@@ -1274,7 +1272,6 @@ def _factor(rows: int):
     grad_in: wp.array3d[float],
     H_in: wp.array3d[float],
     # Out:
-    changed_out: wp.array2d[bool],
     U_out: wp.array3d[float],
     search_out: wp.array3d[float],
     search_dot_out: wp.array2d[float],
@@ -1303,19 +1300,15 @@ def _factor(rows: int):
       A = wp.array(ptr=U_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4), shape=(R, R), dtype=float)
       b = wp.array(ptr=grad_in[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(rows, 1), dtype=float)
       x = wp.array(ptr=search_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(rows, 1), dtype=float)
-      if changed_out[worldid, islandid] or niter_in[worldid, islandid] == 0:
-        # _pool_seed set identity on the padding
-        H = wp.array(
-          ptr=H_in[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4),
-          shape=(ntile * ntile * _TILE, _TILE),
-          dtype=float,
-        )
-        sums = wp.static(factorize)(H, b, size, A, x)
-      else:
-        sums = wp.static(solve_only)(A, b, size, x)
-      _sync()  # every thread has read the flag
+      # a group that is not stable has a new H (elliptic cones rebuild it at every point);
+      # _pool_seed set identity on the padding
+      H = wp.array(
+        ptr=H_in[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4),
+        shape=(ntile * ntile * _TILE, _TILE),
+        dtype=float,
+      )
+      sums = wp.static(factorize)(H, b, size, A, x)
       if lane == 0:
-        changed_out[worldid, islandid] = False
         search_dot_out[worldid, islandid] = sums[0]
         newton_decrement_out[worldid, islandid] = sums[1]
         grad_scale_out[worldid, islandid] = 1.0
@@ -1509,7 +1502,6 @@ def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> I
     cone=int(cone),
     tilebase=wp.empty((nworld, ntree), dtype=int),
     ntile=wp.empty((nworld, ntree), dtype=int),
-    nrow_used=wp.empty(nworld, dtype=int),
     vbase=wp.empty((nworld, ntree), dtype=int),
     row2dof=wp.empty((nworld, nrow), dtype=int),
     dof2row=wp.empty((nworld, nv), dtype=int),
@@ -1618,7 +1610,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
       g.group_dense,
     ],
     outputs=[ctx.H],
-    block_dim=m.block_dim.island_group,
+    block_dim=_GROUP_BLOCK_DIM,
   )
 
 
@@ -1695,7 +1687,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Gro
         d.efc.J,
       ],
       outputs=[ctx.H],
-      block_dim=m.block_dim.island_group,
+      block_dim=_GROUP_BLOCK_DIM,
     )
 
   _seed_pool(m, d, ctx, g, skip_done=not initial)
@@ -1728,7 +1720,6 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
     outputs=[
       d.efc.force,
       d.efc.state,
-      ctx.changed,
       ctx.state_changed,
       ctx.cone_coef,
       ctx.cone_weight,
@@ -1845,7 +1836,7 @@ def _direction(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
         ctx.H,
       ],
       outputs=[ctx.search.reshape((d.nworld, nrow)), ctx.search_dot, ctx.newton_decrement, ctx.grad_scale],
-      block_dim=m.block_dim.island_group_tile,
+      block_dim=_TILE,
     )
 
   def blocked_factor():
@@ -1868,7 +1859,7 @@ def _direction(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
         ctx.grad,
         ctx.H,
       ],
-      outputs=[ctx.changed, ctx.U, ctx.search, ctx.search_dot, ctx.newton_decrement, ctx.grad_scale],
+      outputs=[ctx.U, ctx.search, ctx.search_dot, ctx.newton_decrement, ctx.grad_scale],
       block_dim=m.block_dim.update_gradient_cholesky_blocked,
     )
 
@@ -2360,7 +2351,7 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: IslandContext, g: isl
   nrow = ctx.qacc.shape[1]
   flat = d.nworld * m.ntree
   problems = _problems(m, d, ctx, g)
-  block_dim = m.block_dim.island_megakernel
+  block_dim = _MEGAKERNEL_BLOCK_DIM
   wp.launch_tiled(
     _megakernel(island.dense_width(m), m.opt.ls_iterations, int(m.opt.warn_overflow), wide, _blocked_rows(m.nv), block_dim),
     dim=problems.nblock,
@@ -2653,7 +2644,6 @@ def solve(m: types.Model, d: types.Data) -> IslandContext:
       ctx.ntile,
       ctx.tilebase,
       ctx.vbase,
-      ctx.nrow_used,
       ctx.row2dof,
       ctx.qacc,
       ctx.qfrc_smooth,
@@ -2668,7 +2658,7 @@ def solve(m: types.Model, d: types.Data) -> IslandContext:
       ctx.grad_scale,
       ctx.world_done,
     ],
-    block_dim=m.block_dim.island_scan_sizes,
+    block_dim=island.LAYOUT_BLOCK_DIM,
   )
   # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart

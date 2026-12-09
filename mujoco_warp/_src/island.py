@@ -1758,6 +1758,8 @@ def compute_island_mapping(m: types.Model, d: types.Data):
 # rows by type)
 # trees, islands or groups a block of the layout kernels holds in shared memory at a time
 SCAN_CHUNK = 1024
+# threads of a block of the layout kernels, which serves a world
+LAYOUT_BLOCK_DIM = 64
 
 ROW_CLASSES = 2
 ROW_OTHER = 0
@@ -1833,7 +1835,6 @@ def create_groups(nworld: int, ntree: int, nv: int, njmax: int, width: int) -> t
     group_nisland=wp.empty(shape, dtype=int),
     group_dense=wp.empty(shape, dtype=wp.vec4i),
     group_asleep=wp.empty(shape, dtype=bool),
-    island_dense=wp.empty(shape, dtype=wp.vec4i),
     dof_group=wp.empty((nworld, nv), dtype=int),
     dof_densecol=wp.empty((nworld, nv), dtype=int),
     efc_group=wp.empty((nworld, njmax), dtype=int),
@@ -2063,7 +2064,6 @@ def _island_world(ntree: int, chunk: int):
     group_island0_out: wp.array2d[int],
     group_nisland_out: wp.array2d[int],
     group_dense_out: wp.array2d[wp.vec4i],
-    island_dense_out: wp.array2d[wp.vec4i],
     group_asleep_out: wp.array2d[bool],
     idof_islandid_out: wp.array2d[int],
     iefc_islandid_out: wp.array2d[int],
@@ -2325,7 +2325,6 @@ def _island_world(ntree: int, chunk: int):
       efc_nnz_out[worldid] = wp.where(dadr > dadr0, wp.min(dadr, efc_J_out.shape[2]), 0)
     for i in range(lane, nisland, lanes):
       block = group_dense_out[worldid, island_group_out[worldid, i]]
-      island_dense_out[worldid, i] = block
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE] = block[0]
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE_BASE] = block[1]
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE_ROW0] = block[3]
@@ -2333,7 +2332,7 @@ def _island_world(ntree: int, chunk: int):
 
     # zero dense rows but contacts' (written whole), here rather than a row a thread: coalesced
     for i in range(nisland):
-      blk = island_dense_out[worldid, i]
+      blk = group_dense_out[worldid, island_group_out[worldid, i]]
       if blk[0] > 0:
         r0 = island_iefcadr_out[worldid, i]
         base = i * ROW_CLASSES
@@ -2473,7 +2472,6 @@ def island_layout(
       buf.group_island0,
       buf.group_nisland,
       buf.group_dense,
-      buf.island_dense,
       buf.group_asleep,
       d.dof_islandid,
       d.efc_islandid,
@@ -2483,7 +2481,7 @@ def island_layout(
       efc_nnz,
     ],
     # whole warps of trees: its passes are bound by the block's barriers
-    block_dim=min(types.BlockDim.island_scan_sizes, -(-m.ntree // 32) * 32),
+    block_dim=min(LAYOUT_BLOCK_DIM, -(-m.ntree // 32) * 32),
   )
   return buf
 
