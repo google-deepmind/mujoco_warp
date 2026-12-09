@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests the collision driver."""
 
+import dataclasses
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -1072,6 +1074,159 @@ class CollisionTest(parameterized.TestCase):
       np.testing.assert_allclose(dist[act], mjd.contact.dist[ref], atol=1e-4, err_msg=f"{pair}")
       np.testing.assert_allclose(pos[act], mjd.contact.pos[ref], atol=1e-4, err_msg=f"{pair}")
       np.testing.assert_allclose(normal[act], mjd.contact.frame[ref, :3], atol=1e-4, err_msg=f"{pair}")
+
+  @parameterized.parameters(1, 2)
+  def test_mesh_extrema_seeding(self, nworld):
+    """Compares extrema-seeded hull climbing against seed-0 baseline and MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="ico" vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618
+                                   1 1.618 0  -1 1.618 0  1 -1.618 0  -1 -1.618 0
+                                   1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1" scale=".06 .06 .06"/>
+          <mesh name="antiprism" vertex="0 0 1  .9165 0 .4  0 .9165 .4  -.9165 0 .4  0 -.9165 .4
+                                         0 0 -1  .6481 .6481 -.4  -.6481 .6481 -.4  -.6481 -.6481 -.4  .6481 -.6481 -.4"
+                scale=".09 .09 .09"/>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="0 0 1"/>
+          <body pos="0 0 .08" euler="17 31 53">
+            <freejoint/>
+            <geom type="mesh" mesh="ico"/>
+          </body>
+          <body pos=".01 .02 .23" euler="71 23 11">
+            <freejoint/>
+            <geom type="mesh" mesh="antiprism"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 3:7] = np.array([0.5, 0.5, -0.5, 0.5])
+      qpos[1, 2] -= 0.01
+      qpos[1, 7:10] = np.array([0.02, -0.01, 0.21])
+      qpos[1, 10:14] = np.array([0.6, -0.4, 0.6, 0.3])
+      qpos[1, 10:14] /= np.linalg.norm(qpos[1, 10:14])
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_kinematics(mjm, mjd1)
+      mjw.kinematics(m, d)
+      mjds.append(mjd1)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    d.contact.worldid.fill_(-1)
+    mjw.collision(m, d)
+
+    nacon = d.nacon.numpy()[0]
+    wid = d.contact.worldid.numpy()[:nacon]
+    geom = d.contact.geom.numpy()[:nacon]
+    dist = d.contact.dist.numpy()[:nacon]
+    pos = d.contact.pos.numpy()[:nacon]
+    normal = d.contact.frame.numpy()[:nacon, 0]
+
+    for w in range(nworld):
+      mujoco.mj_collision(mjm, mjds[w])
+      w_idx = [i for i in range(nacon) if wid[i] == w]
+      self.assertLen(w_idx, mjds[w].ncon, f"world {w}")
+      pairs = {tuple(sorted(g)) for g in mjds[w].contact.geom[: mjds[w].ncon]}
+      self.assertContainsSubset({(0, 1), (1, 2)}, pairs)
+      for pair in pairs:
+        ref = sorted(
+          [i for i in range(mjds[w].ncon) if tuple(sorted(mjds[w].contact.geom[i])) == pair],
+          key=lambda i: mjds[w].contact.dist[i],
+        )
+        act = sorted([i for i in w_idx if tuple(sorted(geom[i])) == pair], key=lambda i: dist[i])
+        self.assertLen(act, len(ref), f"world {w} pair {pair}")
+        np.testing.assert_allclose(dist[act], mjds[w].contact.dist[ref], atol=1e-4)
+        np.testing.assert_allclose(pos[act], mjds[w].contact.pos[ref], atol=1e-4)
+        np.testing.assert_allclose(normal[act], mjds[w].contact.frame[ref, :3], atol=1e-4)
+
+    if nworld == 2:
+      d0 = np.sort(dist[wid == 0])
+      d1 = np.sort(dist[wid == 1])
+      self.assertFalse(d0.shape == d1.shape and np.allclose(d0, d1))
+
+    # Force-enable CCD mesh_extrema seeding on tiny hulls so both gate paths match CPU.
+    m_seeded = dataclasses.replace(m, mesh_hullvert_p75=32, mesh_hullvert_max=32)
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.worldid.fill_(-1)
+    mjw.collision(m_seeded, d)
+    self.assertEqual(d.nacon.numpy()[0], nacon)
+    dist_s = d.contact.dist.numpy()[:nacon]
+    wid_s = d.contact.worldid.numpy()[:nacon]
+    for w in range(nworld):
+      np.testing.assert_allclose(np.sort(dist_s[wid_s == w]), np.sort(dist[wid == w]), atol=1e-6)
+
+    # Zeroed extrema reproduces vertex-0 seeding and matches the same contacts.
+    m.mesh_extrema.fill_(0)
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.worldid.fill_(-1)
+    mjw.collision(m_seeded, d)
+    self.assertEqual(d.nacon.numpy()[0], nacon)
+    dist0 = d.contact.dist.numpy()[:nacon]
+    wid0 = d.contact.worldid.numpy()[:nacon]
+    for w in range(nworld):
+      np.testing.assert_allclose(np.sort(dist0[wid0 == w]), np.sort(dist[wid == w]), atol=1e-6)
+
+  def test_should_use_mesh_extrema(self):
+    """Tests the compile-time CCD mesh_extrema gate across hull sizes and archs."""
+    gate = collision_convex.should_use_mesh_extrema
+    # 0 meshes / no hill-climb meshes (e.g. humanoid): always False.
+    for is_cuda, arch in ((False, 0), (True, 80), (True, 90), (True, 100), (True, 120)):
+      self.assertFalse(gate(0, 0, is_cuda, arch))
+    # CPU has no register-spill penalty: enabled for any hill-climb mesh.
+    self.assertTrue(gate(10, 10, False, 0))
+    self.assertTrue(gate(16, 405, False, 0))
+    # Small 12v / 16v uniform and skewed franka-like (p75=16, max=405) distributions.
+    for arch in (80, 90):
+      self.assertFalse(gate(12, 12, True, arch))
+      self.assertFalse(gate(16, 16, True, arch))
+      self.assertFalse(gate(16, 405, True, arch))
+      self.assertFalse(gate(31, 405, True, arch))
+      self.assertTrue(gate(32, 32, True, arch))
+      self.assertTrue(gate(60, 120, True, arch))
+    # Blackwell (sm >= 100): +0 B local-memory spill, wins down to 16-vert hulls.
+    for arch in (100, 120):
+      self.assertFalse(gate(12, 12, True, arch))
+      self.assertTrue(gate(16, 16, True, arch))
+      self.assertTrue(gate(16, 405, True, arch))
+      self.assertTrue(gate(60, 120, True, arch))
+    # Real bundled models: humanoid -> False, aloha_pot -> True on all archs.
+    _, _, m_hum, _ = test_data.fixture("humanoid/humanoid.xml")
+    self.assertEqual((m_hum.mesh_hullvert_p75, m_hum.mesh_hullvert_max), (0, 0))
+    self.assertFalse(gate(m_hum.mesh_hullvert_p75, m_hum.mesh_hullvert_max, True, 90))
+    _, _, m_pot, _ = test_data.fixture("aloha_pot/scene.xml")
+    self.assertGreaterEqual(m_pot.mesh_hullvert_p75, 32)
+    self.assertTrue(gate(m_pot.mesh_hullvert_p75, m_pot.mesh_hullvert_max, True, 80))
+    self.assertTrue(gate(m_pot.mesh_hullvert_p75, m_pot.mesh_hullvert_max, True, 90))
+    self.assertTrue(gate(m_pot.mesh_hullvert_p75, m_pot.mesh_hullvert_max, True, 100))
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "CUDA kernel local-memory check requires a GPU.")
+  def test_ccd_extrema_gate_local_memory(self):
+    """Tests that compile-time enable_extrema=False avoids local-memory spill in ccd_kernel."""
+    dev = wp.get_device()
+    block_dim = types.BlockDim().convex_ccd
+    k_off = collision_convex.ccd_kernel_builder(GeomType.MESH.value, GeomType.MESH.value, 35, 35, True, 0, block_dim, 0, False)
+    k_on = collision_convex.ccd_kernel_builder(GeomType.MESH.value, GeomType.MESH.value, 35, 35, True, 0, block_dim, 0, True)
+    p_off = wp.get_cuda_kernel_properties(k_off, dev, block_dim=block_dim)
+    p_on = wp.get_cuda_kernel_properties(k_on, dev, block_dim=block_dim)
+    if dev.arch < 100:
+      self.assertLess(p_off["local_memory_size"], p_on["local_memory_size"])
+      self.assertEqual(p_off["register_count"], p_on["register_count"])
+    else:
+      self.assertLessEqual(p_off["local_memory_size"], p_on["local_memory_size"])
 
   def _assert_plane_mesh_contacts(self, mjm, mjd, m, d):
     """Compares contact geometry in order with MuJoCo's independent C implementation."""

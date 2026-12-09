@@ -554,6 +554,64 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.mesh_hulledge_vert.numpy(), mjm.mesh_hulledge_vert)
     np.testing.assert_array_equal(m.mesh_hulledge_id.numpy(), mjm.mesh_hulledge_id)
 
+  def test_mesh_extrema(self):
+    """Tests put_model copies mesh_extrema from the MuJoCo compiler."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="vis" vertex="0 0 0  1 0 0  0 1 0  0 0 1" face="0 2 1  0 1 3  1 2 3  0 3 2"/>
+          <mesh name="tet" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
+          <mesh name="ico" vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618
+                                   1 1.618 0  -1 1.618 0  1 -1.618 0  -1 -1.618 0
+                                   1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1"/>
+          <mesh name="antiprism" vertex="0 0 1  .9165 0 .4  0 .9165 .4  -.9165 0 .4  0 -.9165 .4
+                                         0 0 -1  .6481 .6481 -.4  -.6481 .6481 -.4  -.6481 -.6481 -.4  .6481 -.6481 -.4"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="vis" contype="0" conaffinity="0"/>
+          <geom type="mesh" mesh="tet" pos="2 0 0"/>
+          <geom type="mesh" mesh="ico" pos="5 0 0"/>
+          <geom type="mesh" mesh="antiprism" pos="8 0 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertEqual(mjm.mesh_graphadr[0], -1)
+    self.assertGreaterEqual(mjm.mesh_graphadr[2], 0)
+    self.assertGreaterEqual(mjm.mesh_graphadr[3], 0)
+    self.assertEqual(m.mesh_extrema.shape, (4, 27))
+    extrema = m.mesh_extrema.numpy()
+    np.testing.assert_array_equal(extrema, mjm.mesh_extrema)
+    np.testing.assert_array_equal(extrema[0], np.zeros(27, dtype=np.int32))
+    self.assertGreater(np.max(extrema[2]), 0)
+    self.assertGreater(np.max(extrema[3]), 0)
+    self.assertEqual(m.mesh_hullvert_p75, 12)
+    self.assertEqual(m.mesh_hullvert_max, 12)
+
+    _, _, m_empty, _ = test_data.fixture(xml="<mujoco/>")
+    self.assertEqual(m_empty.mesh_extrema.shape, (0, 27))
+    self.assertEqual(m_empty.mesh_hullvert_p75, 0)
+    self.assertEqual(m_empty.mesh_hullvert_max, 0)
+
+    # Skewed franka-like distribution: 5 x 16-vert octagonal prisms + 1 x 405-vert sphere hull.
+    ang = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
+    prism = np.array([[np.cos(a), np.sin(a), z] for z in (-1.0, 1.0) for a in ang], dtype=np.float64)
+    idx = np.arange(405, dtype=np.float64)
+    y = 1.0 - 2.0 * (idx + 0.5) / 405.0
+    r = np.sqrt(np.maximum(0.0, 1.0 - y * y))
+    theta = idx * (np.pi * (3.0 - np.sqrt(5.0)))
+    sphere405 = np.stack([np.cos(theta) * r, y, np.sin(theta) * r], axis=1)
+    spec = mujoco.MjSpec()
+    for i in range(5):
+      mesh = spec.add_mesh(name=f"p{i}", uservert=prism.ravel())
+      spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=mesh.name, pos=[3.0 * i, 0.0, 0.0])
+    big = spec.add_mesh(name="big", uservert=sphere405.ravel())
+    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=big.name, pos=[15.0, 0.0, 0.0])
+    m_skew = put_model(spec.compile())
+    self.assertEqual(m_skew.mesh_hullvert_p75, 16)
+    self.assertEqual(m_skew.mesh_hullvert_max, 405)
+
   def test_M_tile_pattern(self):
     """Two 24-DOF chains: tile 1 holds DOFs of both, tile 2 only couples to the second chain."""
     links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(24)) + "</body>" * 24

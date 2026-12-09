@@ -23,6 +23,7 @@ from mujoco_warp import GeomType
 from mujoco_warp import Model
 from mujoco_warp import test_data
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import mesh_extrema_index
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import multicontact
 from mujoco_warp._src.collision_gjk import support
@@ -1345,6 +1346,7 @@ class GJKTest(parameterized.TestCase):
     def _support_kernel(
       # Model:
       mesh_vertnum: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
@@ -1357,8 +1359,10 @@ class GJKTest(parameterized.TestCase):
       geom = Geom()
       geom.pos = wp.vec3(0.0)
       geom.rot = wp.identity(n=3, dtype=float)
+      geom.dataid = 0
       geom.vertadr = 0
       geom.vertnum = mesh_vertnum[0]
+      geom.extrema = mesh_extrema
       geom.vert = mesh_vert
       geom.graphadr = 0
       geom.graph = mesh_graph
@@ -1375,10 +1379,41 @@ class GJKTest(parameterized.TestCase):
     wp.launch(
       _support_kernel,
       dim=vertex_index.shape,
-      inputs=[m.mesh_vertnum, m.mesh_vert, m.mesh_graph, m.mesh_hullblk, m.mesh_hulledge_vert, m.mesh_hulledge_id],
+      inputs=[
+        m.mesh_vertnum,
+        m.mesh_extrema,
+        m.mesh_vert,
+        m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
+      ],
       outputs=[vertex_index],
     )
     np.testing.assert_array_equal(vertex_index.numpy(), np.tile(np.arange(nvert)[:, None], (1, nvert + 1)))
+
+  def test_mesh_extrema_index(self):
+    """Tests 3x3x3 direction grid quantization at interior and boundary values."""
+    vals = np.array([-0.5, -0.4, 0.0, 0.4, 0.5], dtype=np.float32)
+    dirs = np.array([(x, y, z) for x in vals for y in vals for z in vals], dtype=np.float32)
+    expected = np.array(
+      [
+        (int(x > 0.4) - int(x < -0.4) + 1) * 9 + (int(y > 0.4) - int(y < -0.4) + 1) * 3 + (int(z > 0.4) - int(z < -0.4) + 1)
+        for x, y, z in dirs
+      ],
+      dtype=np.int32,
+    )
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _index_kernel(dirs: wp.array[wp.vec3], idx_out: wp.array[int]):
+      i = wp.tid()
+      idx_out[i] = mesh_extrema_index(dirs[i])
+
+    out = wp.full(len(dirs), -1, dtype=int)
+    wp.launch(_index_kernel, dim=len(dirs), inputs=[wp.array(dirs, dtype=wp.vec3)], outputs=[out])
+    actual = out.numpy()
+    np.testing.assert_array_equal(actual, expected)
+    self.assertEqual(set(actual.tolist()), set(range(27)))
 
   def test_flex_support_margin_inflation(self):
     """Test support function inflation by margin for flex simplex elements."""
