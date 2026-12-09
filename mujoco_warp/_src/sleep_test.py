@@ -62,11 +62,16 @@ class SleepTest(parameterized.TestCase):
       """
     )
     self.assertEqual(mjd.nefc, 0)
-    d.qacc.fill_(wp.inf)
-    d.qfrc_constraint.fill_(wp.inf)
-    mjwarp.solve(m, d)
-    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], 0.0, atol=1e-5)
+    # the world solver on the loaded state, then the island solver on make_constraint's rows
+    for islands in (False, True):
+      if islands:
+        mjwarp.make_constraint(m, d)
+      self.assertEqual(d.island_order, islands)
+      d.qacc.fill_(wp.inf)
+      d.qfrc_constraint.fill_(wp.inf)
+      mjwarp.solve(m, d)
+      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], 0.0, atol=1e-5)
 
   def test_solve_initial_state(self):
     """The sleeping solve reads only workspace put_data initializes (fresh memory is NaN)."""

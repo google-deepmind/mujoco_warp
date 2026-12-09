@@ -48,6 +48,13 @@ def _islands(m, on: bool):
     m.opt.disableflags |= int(DisableBit.ISLAND)
 
 
+def _prefill(d):
+  """The solve's outputs prefilled: every entry must be written."""
+  for out in (d.qacc, d.qfrc_constraint, d.efc.Ma):
+    out.fill_(wp.inf)
+  d.solver_niter.fill_(-1)
+
+
 def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL):
   """Islands of every kind: single boxes, stacks (every factorization), a weld, an arm, a chain."""
   # the chain (18 DOFs) is a group wider than a tile; the arm's first hinge is past its limit
@@ -370,7 +377,7 @@ class IslandSolverTest(parameterized.TestCase):
     ):
       with self.subTest(dense=dense, merge=merge, cone=cone.name):
         mjm, mjd, m, d = _fixture(dense, merge, cone)
-        d.efc.Ma.fill_(wp.inf)
+        _prefill(d)
         island_solver.solve(m, d)
         # the chain ends within 4e-3 of MuJoCo, as the world solver does with a dense Jacobian
         np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=5e-3)
@@ -379,6 +386,7 @@ class IslandSolverTest(parameterized.TestCase):
         # from a nonzero start point (M qacc at the start matters)
         mjm, mjd, m, d = _fixture(dense, merge, cone)
         d.qacc_warmstart.assign(0.5 * mjd.qacc[None])
+        _prefill(d)
         island_solver.solve(m, d)
         np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=2e-3)
 
@@ -472,7 +480,9 @@ class IslandSolverTest(parameterized.TestCase):
       nworld=16,
     )
     _islands(m, True)
+    _prefill(d)
     mjw.forward(m, d)
+    _prefill(d)
     ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
     H, U, niter = ctx.H.numpy(), ctx.U.numpy(), ctx.niter.numpy()
@@ -594,6 +604,7 @@ class IslandSolverTest(parameterized.TestCase):
       # the hinge (the first tree, and the first island) sleeps
       mjd.tree_asleep[0] = 0
       d = mjw.put_data(mjm, mjd, njmax=njmax)
+      _prefill(d)
       mjw.forward(m, d)
       self.assertEqual(d.tree_awake.numpy()[0, 0], 0)
       self.assertEqual(d.nefc.numpy()[0] > njmax, overflow)
@@ -637,6 +648,7 @@ class IslandSolverTest(parameterized.TestCase):
       keyframe=0,
     )
     self.assertTrue(island.island_rows(m))
+    _prefill(d)
     mjw.forward(m, d)
     self.assertEqual(d.nefc.numpy()[0], 6)
     nisland = d.nisland.numpy()[0]
@@ -748,6 +760,7 @@ class IslandSolverTest(parameterized.TestCase):
       _islands(m, island_solve)
       d = mjw.put_data(mjm, mjd)
       self.assertEqual(island.island_rows(m), island_solve)
+      _prefill(d)
       mjw.forward(m, d)
       counts = [x.numpy()[0] for x in (d.ne, d.nf, d.nl, d.nefc)]
       self.assertEqual(counts, [mjd.ne, mjd.nf, mjd.nl, mjd.nefc])
@@ -891,6 +904,72 @@ class IslandSolverTest(parameterized.TestCase):
     np.testing.assert_array_equal(qfrc1[asleep_dofs], 0.0)
     np.testing.assert_allclose(qacc1, qacc0, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(qfrc1, qfrc0, rtol=1e-4, atol=1e-4)
+
+  def test_limit_sensors(self):
+    """Joint and tendon limit sensors find their rows in island order."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <body>
+            <joint name="j0" type="hinge" axis="0 1 0" limited="true" range="-5 5"/>
+            <geom type="capsule" fromto="0 0 0 .3 0 0" size=".02"/>
+          </body>
+          <body pos="0 1 0"><joint name="j1" type="slide" axis="0 0 1"/><geom type="sphere" size=".05"/></body>
+          <body pos="0 2 0"><joint name="j2" type="slide" axis="0 0 1"/><geom type="sphere" size=".05"/></body>
+          <body pos="0 3 0"><joint name="j3" type="slide" axis="0 0 1" limited="true" range="-.1 .1"/>
+            <geom type="sphere" size=".05"/></body>
+        </worldbody>
+        <tendon>
+          <fixed name="t" limited="true" range="-.05 .05"><joint joint="j1" coef="1"/><joint joint="j2" coef="-1"/></fixed>
+        </tendon>
+        <sensor>
+          <jointlimitpos joint="j0"/><jointlimitvel joint="j0"/><jointlimitfrc joint="j0"/>
+          <jointlimitpos joint="j3"/><jointlimitvel joint="j3"/><jointlimitfrc joint="j3"/>
+          <tendonlimitpos tendon="t"/><tendonlimitvel tendon="t"/><tendonlimitfrc tendon="t"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+    # both joints and the tendon are past their limits, and moving
+    mjd.qpos[:] = (0.2, 0.2, -0.2, 0.3)
+    mjd.qvel[:] = (1.0, 0.5, -0.5, 2.0)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertEqual(mjd.nefc, 3)
+    d = mjw.put_data(mjm, mjd)
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    self.assertTrue(d.island_order)
+    # the rows are not in MuJoCo's order: the tendon's island comes before the last joint's
+    self.assertFalse(np.array_equal(d.efc.type.numpy()[0, :3], mjd.efc_type))
+    np.testing.assert_allclose(d.sensordata.numpy()[0], mjd.sensordata, rtol=1e-4, atol=1e-4)
+
+  @parameterized.parameters(True, False)
+  def test_get_data_into(self, dense):
+    """get_data_into rebuilds MuJoCo's rows from rows in island order, dense rows included."""
+    mjm, mjd, m, d = _fixture(dense=dense)
+    island_solver.solve(m, d)
+    if dense:
+      self.assertGreater(d.island_groups.group_dense.numpy()[0, :, 0].max(), 0)
+    result = mujoco.MjData(mjm)
+    mjw.get_data_into(result, mjm, d)
+    self.assertEqual(result.nefc, mjd.nefc)
+    np.testing.assert_array_equal(result.efc_type, mjd.efc_type)
+    np.testing.assert_array_equal(result.efc_id, mjd.efc_id)
+
+    def jacobian(data):
+      J = np.zeros((data.nefc, mjm.nv))
+      if mujoco.mj_isSparse(mjm):
+        mujoco.mju_sparse2dense(J, data.efc_J, data.efc_J_rownnz, data.efc_J_rowadr, data.efc_J_colind)
+      else:
+        J[:] = data.efc_J.reshape(data.nefc, mjm.nv)
+      return J
+
+    np.testing.assert_allclose(jacobian(result), jacobian(mjd), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(result.efc_aref, mjd.efc_aref, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(result.qacc, mjd.qacc, rtol=1e-3, atol=5e-3)
 
   def test_reset_data(self):
     """reset_data leaves no island rows or groups for a solve before the next make_constraint."""
@@ -1245,6 +1324,9 @@ class IslandSolverTest(parameterized.TestCase):
     group_count = contexts[-1].group_count.numpy()
     self.assertTrue((group_count[1:4] > 0).all())
     self.assertGreater(d.solver_niter.numpy().max(), 2)
+    # the worlds are in different states
+    for w in range(1, 4):
+      self.assertFalse(np.allclose(results[1][0][w], results[1][0][0]))
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
@@ -1269,6 +1351,9 @@ class IslandSolverTest(parameterized.TestCase):
     # the worlds' rows differ (but for the two that differ in velocity)
     self.assertEqual(len(set(nefc)), 3)
     self.assertTrue((niter > 0).all())
+    for w in range(1, 4):
+      self.assertFalse(np.allclose(qacc[w], qacc[0]))
+      self.assertFalse(np.allclose(qfrc[w], qfrc[0]))
     for w in range(4):
       nefc1, _, qacc1, qfrc1 = solve([w])
       self.assertEqual(nefc[w], nefc1[0])
@@ -1331,6 +1416,7 @@ class IslandSolverTest(parameterized.TestCase):
     # exactly the nonzeros of the rows in world order
     _, _, m, d = test_data.fixture(xml=xml, njmax_nnz=int(mjd.efc_J_rownnz.sum()))
     self.assertTrue(island.island_rows(m))
+    _prefill(d)
     mjw.forward(m, d)
     self.assertEqual(d.overflow.numpy()[0] & int(mjw.OverflowType.NJMAX_NNZ), 0)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-3 * np.abs(mjd.qacc).max())
@@ -1356,6 +1442,7 @@ class IslandSolverTest(parameterized.TestCase):
       qvel = d.qvel.numpy()
       qvel[0, 2::6] = -30.0
       d.qvel.assign(qvel)
+      _prefill(d)
       mjw.forward(m, d)
       out.append((d.nefc.numpy()[0], d.qacc.numpy()[0]))
     self.assertGreater(out[0][0], 0)
@@ -1434,6 +1521,7 @@ class IslandSolverTest(parameterized.TestCase):
     ne_nf = d.island_ne.numpy()[0, :nisland] + d.island_nf.numpy()[0, :nisland]
     first = np.r_[True, group[1:nisland] != group[: nisland - 1]]
     self.assertTrue(np.any((ne_nf > 0) & ~first))
+    _prefill(d)
     island_solver.solve(m, d)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-3)
 

@@ -582,6 +582,23 @@ class IOTest(parameterized.TestCase):
 
     self.assertEqual(io._default_njmax_nnz(mjm, nconmax=0, njmax=2), 2)
 
+  @parameterized.parameters("disable", "enable")
+  def test_dense_jacobian_nv_above_60(self, sleep):
+    """A dense Jacobian is rejected above 60 DOFs, with sleep as well."""
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option jacobian="dense"><flag sleep="{sleep}"/></option>
+        <worldbody>
+          <replicate count="11" offset="2 0 0">
+            <body pos="0 0 .08"><freejoint/><geom size=".1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+    """)
+    self.assertGreater(mjm.nv, 60)
+    with self.assertRaises(ValueError):
+      mjwarp.put_model(mjm)
+
   def test_nvmax_deprecated(self):
     """Nvmax is accepted and ignored with a deprecation warning."""
     mjm = mujoco.MjModel.from_xml_string("<mujoco><worldbody><body><freejoint/><geom size='.1'/></body></worldbody></mujoco>")
