@@ -4033,6 +4033,12 @@ class IOTest(parameterized.TestCase):
     mjwarp.refresh_euler_damping(m)
     self.assertFalse(m.has_euler_damping)
 
+    # override_model refreshes the cache for damping fields
+    io.override_model(m, {"actuator_damping": np.array([[0.2]], dtype=np.float32)})
+    self.assertTrue(m.has_euler_damping)
+    io.override_model(m, {"actuator_damping": np.zeros((1, 1), dtype=np.float32)})
+    self.assertFalse(m.has_euler_damping)
+
     # a nonzero value in any batched lane must keep the old path
     _, _, m_batch, _ = test_data.fixture(xml=xml, batch_sizes={"dof_damping": 2})
     self.assertFalse(m_batch.has_euler_damping)
