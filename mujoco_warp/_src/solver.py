@@ -1170,9 +1170,6 @@ class IslandProblems:
   """
 
   ntree: int
-  nblock: int
-  count: wp.array[int]
-  list: wp.array[int]
   rowadr: wp.array[int]
   dofadr: wp.array[int]
   ndof: wp.array[int]
@@ -1941,7 +1938,7 @@ def linesearch_iterative_kernel_func(
 
 
 @cache_kernel
-def linesearch_iterative_kernel(
+def _linesearch_iterative_kernel(
   ls_iterations: int,
   cone_type: types.ConeType,
   fuse_jv: bool,
@@ -1951,11 +1948,9 @@ def linesearch_iterative_kernel(
   is_discrete: bool,
   update_efc: bool,
   newton: bool,
-  island: bool = False,
 ):
-  ISLAND = island
   linesearch_iterative_kernel_fn = linesearch_iterative_kernel_func(
-    ls_iterations, cone_type, fuse_jv, is_sparse, incremental, warn_overflow, is_discrete, update_efc, newton, island
+    ls_iterations, cone_type, fuse_jv, is_sparse, incremental, warn_overflow, is_discrete, update_efc, newton
   )
 
   # fast math only approximates div/sqrt here; keep transcendentals out of this kernel
@@ -2011,65 +2006,55 @@ def linesearch_iterative_kernel(
     ctx_alpha_out: wp.array[float],
     ctx_ls_exhausted_out: wp.array[bool],
   ):
-    blockid, tid = wp.tid()
-    # island mode: persistent blocks stride over the listed problems
-    pend = blockid + 1
-    pstride = 1
-    if wp.static(ISLAND):
-      pend = problems.count[0]
-      pstride = problems.nblock
-    for p in range(blockid, pend, pstride):
-      worldid = p
-      if wp.static(ISLAND):
-        worldid = problems.list[p]
-      linesearch_iterative_kernel_fn(
-        nv,
-        opt_tolerance,
-        opt_ls_tolerance,
-        opt_impratio_invsqrt,
-        ne_in,
-        nf_in,
-        nefc_in,
-        qfrc_smooth_in,
-        contact_friction_in,
-        contact_dim_in,
-        contact_efc_address_in,
-        efc_type_in,
-        efc_id_in,
-        efc_J_rownnz_in,
-        efc_J_rowadr_in,
-        efc_J_colind_in,
-        efc_J_in,
-        efc_D_in,
-        efc_frictionloss_in,
-        njmax_in,
-        nacon_in,
-        worldid,
-        tid,
-        ctx_inertia_scale_in,
-        ctx_grad_scale_in,
-        ctx_newton_decrement_in,
-        ctx_search_unchanged_in,
-        ctx_Jaref_in,
-        ctx_search_in,
-        ctx_search_dot_in,
-        ctx_mv_in,
-        ctx_jv_in,
-        ctx_quad_in,
-        ctx_done_in,
-        problems,
-        qacc_out,
-        efc_force_out,
-        efc_state_out,
-        efc_Ma_out,
-        overflow_out,
-        ctx_Jaref_out,
-        ctx_jv_out,
-        ctx_quad_out,
-        ctx_improvement_out,
-        ctx_alpha_out,
-        ctx_ls_exhausted_out,
-      )
+    worldid, tid = wp.tid()
+    linesearch_iterative_kernel_fn(
+      nv,
+      opt_tolerance,
+      opt_ls_tolerance,
+      opt_impratio_invsqrt,
+      ne_in,
+      nf_in,
+      nefc_in,
+      qfrc_smooth_in,
+      contact_friction_in,
+      contact_dim_in,
+      contact_efc_address_in,
+      efc_type_in,
+      efc_id_in,
+      efc_J_rownnz_in,
+      efc_J_rowadr_in,
+      efc_J_colind_in,
+      efc_J_in,
+      efc_D_in,
+      efc_frictionloss_in,
+      njmax_in,
+      nacon_in,
+      worldid,
+      tid,
+      ctx_inertia_scale_in,
+      ctx_grad_scale_in,
+      ctx_newton_decrement_in,
+      ctx_search_unchanged_in,
+      ctx_Jaref_in,
+      ctx_search_in,
+      ctx_search_dot_in,
+      ctx_mv_in,
+      ctx_jv_in,
+      ctx_quad_in,
+      ctx_done_in,
+      problems,
+      qacc_out,
+      efc_force_out,
+      efc_state_out,
+      efc_Ma_out,
+      overflow_out,
+      ctx_Jaref_out,
+      ctx_jv_out,
+      ctx_quad_out,
+      ctx_improvement_out,
+      ctx_alpha_out,
+      ctx_ls_exhausted_out,
+    )
 
   return kernel
 
@@ -2095,7 +2080,7 @@ def _linesearch_iterative(
   newton = m.opt.solver == types.SolverType.NEWTON and not (is_discrete and (m.opt.enableflags & types.EnableBit.SLEEP))
   tol = m.opt.tolerance if tolerance is None else tolerance
   wp.launch_tiled(
-    linesearch_iterative_kernel(
+    _linesearch_iterative_kernel(
       m.opt.ls_iterations,
       m.opt.cone,
       fuse_jv,
@@ -7236,172 +7221,6 @@ JTDAJ_THREADS_PER_GROUP = 32
 _JTDAJ_OVERSUBSCRIBE_WAVES = 6
 
 
-@cache_kernel
-def JTDACJ_sparse(
-  cone_type: types.ConeType,
-  max_condim: int,
-  block_dim: int = types.BlockDim.update_gradient_JTDAJ_sparse,
-  pool: int = 0,
-  max_records: int = 0,
-  is_discrete: bool = False,
-  permuted: bool = False,
-  deterministic: bool = False,
-):
-  # pool: the tile size of the island tile pool H is stored in (0: a dense H per world)
-  POOL = pool
-  IS_DISCRETE = is_discrete
-  ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
-  MAX_CONDIM = max_condim
-  PERMUTED = permuted
-  module_options = {"enable_backward": False, "block_dim": block_dim}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-
-  curvature_terms, hessian_entry = elliptic_curvature_funcs(MAX_CONDIM, IS_DISCRETE)
-
-  @wp.kernel(module="unique", module_options=module_options, grid_stride=True)
-  def kernel(
-    # Model:
-    opt_impratio_invsqrt: wp.array[float],
-    h_perm: wp.array[int],
-    # Data in:
-    contact_friction_in: wp.array[types.vec5],
-    contact_dim_in: wp.array[int],
-    efc_id_in: wp.array2d[int],
-    efc_jtdaj_adr_in: wp.array2d[int],
-    efc_jtdaj_nrow_in: wp.array2d[int],
-    efc_jtdaj_nblock_in: wp.array[int],
-    efc_J_rownnz_in: wp.array2d[int],
-    efc_J_rowadr_in: wp.array2d[int],
-    efc_J_colind_in: wp.array3d[int],
-    efc_J_in: wp.array3d[float],
-    efc_D_in: wp.array2d[float],
-    efc_state_in: wp.array2d[int],
-    # In:
-    pool_row_in: wp.array2d[int],
-    ctx_h_dof_local_in: wp.array2d[int],
-    ctx_Jaref_in: wp.array2d[float],
-    ctx_done_in: wp.array[bool],
-    groups_per_world: int,
-    efc_group_in: wp.array2d[int],
-    group_done_in: wp.array2d[bool],
-    group_nv_in: wp.array2d[int],
-    # Out:
-    h_out: wp.array3d[float],
-  ):
-    """J'DJ and cone curvature of sparse constraint blocks (pool: island groups still iterating)."""
-    worldid, slot, lane = wp.tid()
-    if wp.static(ELLIPTIC):
-      lanes = wp.block_dim()
-    else:
-      lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
-    if ctx_done_in[worldid]:
-      return
-    count = efc_jtdaj_nblock_in[worldid]
-    for groupid in range(slot, count, groups_per_world):
-      head_row = efc_jtdaj_adr_in[worldid, groupid]
-      if wp.static(POOL):
-        # the island solver's groups: skip done ones
-        group = efc_group_in[worldid, head_row]
-        if group < 0:
-          continue
-        if group_done_in[worldid, group]:
-          continue
-      block_rows = efc_jtdaj_nrow_in[worldid, groupid]
-      head_adr = efc_J_rowadr_in[worldid, head_row]
-      support = efc_J_rownnz_in[worldid, head_row]
-      n_entries = support * (support + 1) // 2
-
-      is_cone = False
-      if wp.static(ELLIPTIC):
-        is_cone = efc_state_in[worldid, head_row] == types.ConstraintState.CONE
-        if wp.static(POOL):
-          # groups of one tile add the cone curvature when they factor (island megakernel)
-          if group_nv_in[worldid, efc_group_in[worldid, head_row]] <= wp.static(types.H_ONE_TILE_MAX):
-            is_cone = False
-        condim = int(0)
-        cone_rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
-        if is_cone:
-          conid = efc_id_in[worldid, head_row]
-          if wp.static(MAX_CONDIM == 3):
-            condim = int(3)
-          else:
-            condim = contact_dim_in[conid]
-          for dim in range(1, wp.static(MAX_CONDIM)):
-            cone_rowadr[dim] = head_adr + dim * support
-          local_terms = types.vec16()
-          if lane == 0:
-            local_terms = curvature_terms(
-              opt_impratio_invsqrt,
-              efc_D_in,
-              contact_friction_in[conid],
-              ctx_Jaref_in,
-              worldid,
-              head_row,
-              condim,
-            )
-          cone_terms = wp.tile_zeros(shape=(16,), dtype=float, storage="shared")
-          for term_id in range(1, 16):
-            wp.tile_scatter_masked(cone_terms, term_id, local_terms[term_id], lane == 0)
-
-      for entry in range(lane, n_entries, lanes):
-        block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
-        block_row = entry - block_col * (block_col + 1) // 2
-        dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
-        dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
-        hval = float(0.0)
-        if wp.static(ELLIPTIC):
-          if is_cone:
-            hval = hessian_entry(
-              efc_J_in,
-              cone_terms,
-              cone_rowadr,
-              worldid,
-              block_row,
-              block_col,
-              condim,
-            )
-        if not is_cone:
-          for member in range(block_rows):
-            member_row = head_row + member
-            if efc_state_in[worldid, member_row] == types.ConstraintState.QUADRATIC.value:
-              member_adr = efc_J_rowadr_in[worldid, member_row]
-              j_row = efc_J_in[worldid, 0, member_adr + block_row]
-              j_col = efc_J_in[worldid, 0, member_adr + block_col]
-              hval += j_row * efc_D_in[worldid, member_row] * j_col
-        if hval != 0.0:
-          if wp.static(POOL):
-            row_a = pool_row_in[worldid, dof_row]
-            row_b = pool_row_in[worldid, dof_col]
-            if row_a < 0 or row_b < 0:
-              continue
-            la = ctx_h_dof_local_in[worldid, dof_row]
-            lb = ctx_h_dof_local_in[worldid, dof_col]
-            # entry (la, lb) of the group's block in the tile pool, in its upper triangle
-            if la <= lb:
-              wp.atomic_add(h_out[worldid, row_a + wp.static(POOL) * (lb // wp.static(POOL))], lb % wp.static(POOL), hval)
-            else:
-              wp.atomic_add(h_out[worldid, row_b + wp.static(POOL) * (la // wp.static(POOL))], la % wp.static(POOL), hval)
-            continue
-          if wp.static(PERMUTED):
-            dof_row = h_perm[dof_row]
-            dof_col = h_perm[dof_col]
-          wp.atomic_add(h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), hval)
-
-  return kernel
-
-
-def jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min_groups: int = 1) -> int:
-  # CPU occupancy is (1, 1); keep group count independent of nworld for deterministic order.
-  if not wp.get_device().is_cuda:
-    return min_groups
-  # Per-world work is sized for capacity and often idle, so cap groups at a few resident waves.
-  block_size, min_grid_size = wp.get_suggested_block_size(kernel)
-  device_warps = max(1, block_size * min_grid_size // JTDAJ_THREADS_PER_GROUP)
-  return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
-
-
 @functools.lru_cache(maxsize=None)
 def elliptic_curvature_funcs(max_condim: int, is_discrete: bool):
   """Curvature terms of a contact in the cone's middle zone, and its Hessian entry from them."""
@@ -7558,6 +7377,158 @@ def elliptic_curvature_funcs(max_condim: int, is_discrete: bool):
 
 
 @functools.lru_cache(maxsize=None)
+@cache_kernel
+def JTDACJ_sparse(
+  cone_type: types.ConeType,
+  max_condim: int,
+  block_dim: int = types.BlockDim.update_gradient_JTDAJ_sparse,
+  pool: int = 0,
+  max_records: int = 0,
+  is_discrete: bool = False,
+  permuted: bool = False,
+  deterministic: bool = False,
+):
+  # pool: the tile size of the island tile pool H is stored in (0: a dense H per world)
+  POOL = pool
+  IS_DISCRETE = is_discrete
+  ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
+  MAX_CONDIM = max_condim
+  PERMUTED = permuted
+  module_options = {"enable_backward": False, "block_dim": block_dim}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  curvature_terms, hessian_entry = elliptic_curvature_funcs(MAX_CONDIM, IS_DISCRETE)
+
+  @wp.kernel(module="unique", module_options=module_options, grid_stride=True)
+  def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    h_perm: wp.array[int],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    efc_id_in: wp.array2d[int],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nrow_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    # In:
+    pool_row_in: wp.array2d[int],
+    ctx_h_dof_local_in: wp.array2d[int],
+    ctx_Jaref_in: wp.array2d[float],
+    ctx_done_in: wp.array[bool],
+    groups_per_world: int,
+    # Out:
+    h_out: wp.array3d[float],
+  ):
+    """J'DJ and cone curvature of sparse constraint blocks (pool: into island groups' blocks)."""
+    worldid, slot, lane = wp.tid()
+    if wp.static(ELLIPTIC):
+      lanes = wp.block_dim()
+    else:
+      lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
+    if ctx_done_in[worldid]:
+      return
+    count = efc_jtdaj_nblock_in[worldid]
+    for groupid in range(slot, count, groups_per_world):
+      head_row = efc_jtdaj_adr_in[worldid, groupid]
+      block_rows = efc_jtdaj_nrow_in[worldid, groupid]
+      head_adr = efc_J_rowadr_in[worldid, head_row]
+      support = efc_J_rownnz_in[worldid, head_row]
+      n_entries = support * (support + 1) // 2
+
+      is_cone = False
+      if wp.static(ELLIPTIC):
+        is_cone = efc_state_in[worldid, head_row] == types.ConstraintState.CONE
+        condim = int(0)
+        cone_rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
+        if is_cone:
+          conid = efc_id_in[worldid, head_row]
+          if wp.static(MAX_CONDIM == 3):
+            condim = int(3)
+          else:
+            condim = contact_dim_in[conid]
+          for dim in range(1, wp.static(MAX_CONDIM)):
+            cone_rowadr[dim] = head_adr + dim * support
+          local_terms = types.vec16()
+          if lane == 0:
+            local_terms = curvature_terms(
+              opt_impratio_invsqrt,
+              efc_D_in,
+              contact_friction_in[conid],
+              ctx_Jaref_in,
+              worldid,
+              head_row,
+              condim,
+            )
+          cone_terms = wp.tile_zeros(shape=(16,), dtype=float, storage="shared")
+          for term_id in range(1, 16):
+            wp.tile_scatter_masked(cone_terms, term_id, local_terms[term_id], lane == 0)
+
+      for entry in range(lane, n_entries, lanes):
+        block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+        block_row = entry - block_col * (block_col + 1) // 2
+        dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
+        dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
+        hval = float(0.0)
+        if wp.static(ELLIPTIC):
+          if is_cone:
+            hval = hessian_entry(
+              efc_J_in,
+              cone_terms,
+              cone_rowadr,
+              worldid,
+              block_row,
+              block_col,
+              condim,
+            )
+        if not is_cone:
+          for member in range(block_rows):
+            member_row = head_row + member
+            if efc_state_in[worldid, member_row] == types.ConstraintState.QUADRATIC.value:
+              member_adr = efc_J_rowadr_in[worldid, member_row]
+              j_row = efc_J_in[worldid, 0, member_adr + block_row]
+              j_col = efc_J_in[worldid, 0, member_adr + block_col]
+              hval += j_row * efc_D_in[worldid, member_row] * j_col
+        if hval != 0.0:
+          if wp.static(POOL):
+            row_a = pool_row_in[worldid, dof_row]
+            row_b = pool_row_in[worldid, dof_col]
+            if row_a < 0 or row_b < 0:
+              continue
+            la = ctx_h_dof_local_in[worldid, dof_row]
+            lb = ctx_h_dof_local_in[worldid, dof_col]
+            # entry (la, lb) of the group's block in the tile pool, in its upper triangle
+            if la <= lb:
+              wp.atomic_add(h_out[worldid, row_a + wp.static(POOL) * (lb // wp.static(POOL))], lb % wp.static(POOL), hval)
+            else:
+              wp.atomic_add(h_out[worldid, row_b + wp.static(POOL) * (la // wp.static(POOL))], la % wp.static(POOL), hval)
+            continue
+          if wp.static(PERMUTED):
+            dof_row = h_perm[dof_row]
+            dof_col = h_perm[dof_col]
+          wp.atomic_add(h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), hval)
+
+  return kernel
+
+
+def jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min_groups: int = 1) -> int:
+  # CPU occupancy is (1, 1); keep group count independent of nworld for deterministic order.
+  if not wp.get_device().is_cuda:
+    return min_groups
+  # Per-world work is sized for capacity and often idle, so cap groups at a few resident waves.
+  block_size, min_grid_size = wp.get_suggested_block_size(kernel)
+  device_warps = max(1, block_size * min_grid_size // JTDAJ_THREADS_PER_GROUP)
+  return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
+
+
 def _add_cone_contacts_func(max_condim: int):
   """Adds the curvature of the contacts in the cone's middle zone to a Hessian tile (sparse J)."""
   MAX_CONDIM = max_condim
@@ -7955,9 +7926,6 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bo
         ctx.Jaref,
         ctx.done,
         groups_per_world,
-        None,
-        None,
-        None,
       ]
       wp.launch(
         jtdaj_kernel,

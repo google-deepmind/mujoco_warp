@@ -2846,9 +2846,8 @@ class IslandContext:
   search_unchanged: array("nworld", "*", bool)
   grad_scale: array("nworld", "*", float)
   # compacted lists of (world * ntree + group), see _group_layout
-  group_count: array(5, int)
+  group_count: array(4, int)
   group_list: array(4, "*", int)
-  nsolving: array(1, int)
   # all False: the initial J'DJ of every world
   world_done: array("nworld", bool)
 

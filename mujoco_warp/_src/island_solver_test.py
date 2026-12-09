@@ -134,36 +134,6 @@ def _assert_Ma(mjm, mjd, d):
   np.testing.assert_allclose(d.efc.Ma.numpy()[0], M @ d.qacc.numpy()[0], rtol=1e-4, atol=1e-4)
 
 
-def _cone_hessian(m, d, J, rows, dofs, jaref):
-  """Curvature of the elliptic contacts in the cone among rows (MuJoCo's cone Hessian)."""
-  H = np.zeros((len(dofs), len(dofs)))
-  efc_type, efc_id, state, D = (a.numpy()[0] for a in (d.efc.type, d.efc.id, d.efc.state, d.efc.D))
-  address, friction, dim = d.contact.efc_address.numpy(), d.contact.friction.numpy(), d.contact.dim.numpy()
-  for r in rows:
-    if efc_type[r] != mujoco.mjtConstraint.mjCNSTR_CONTACT_ELLIPTIC:
-      continue
-    con = efc_id[r]
-    if address[con, 0] != r or state[r] != mujoco.mjtConstraintState.mjCNSTRSTATE_CONE:
-      continue
-    mu = friction[con, 0] * m.opt.impratio_invsqrt.numpy()[0]
-    dm = D[r] / (mu * mu * (1.0 + mu * mu))
-    tangent = [address[con, k] for k in range(1, dim[con])]
-    scale = friction[con, : len(tangent)]
-    u = jaref[tangent] * scale
-    t = max(np.linalg.norm(u), mujoco.mjMINVAL)
-    z0 = mu * J[r, dofs]
-    z = scale[:, None] * J[np.ix_(tangent, dofs)]
-    p = u @ z / t
-    mu_n_over_t = mu * mu * jaref[r] / t
-    H += dm * (
-      np.outer(z0, z0)
-      - mu * (np.outer(z0, p) + np.outer(p, z0))
-      + mu_n_over_t * np.outer(p, p)
-      + (mu * mu - mu_n_over_t) * z.T @ z
-    )
-  return H
-
-
 def _dense_J(d):
   """World 0's Jacobian, including the rows of islands in slots (kept only there)."""
   nefc = d.nefc.numpy()[0]
@@ -393,7 +363,7 @@ class IslandSolverTest(parameterized.TestCase):
   def test_hessian(self):
     """Each island's H block is M + J'DJ over its quadratic rows, after incremental updates.
 
-    Elliptic groups factored blocked are assembled with the cone contacts at every point.
+    The contacts in the cone's middle zone of an elliptic model are not in H.
     """
     niter = 0
     for dense, merge, cone in (
@@ -412,8 +382,6 @@ class IslandSolverTest(parameterized.TestCase):
   def _check_hessian(self, dense, merge, cone):
     mjm, mjd, m, d = _fixture(dense, merge, cone)
     ctx = island_solver.solve(m, d)
-    elliptic = cone == ConeType.ELLIPTIC
-    quadratic = d.efc.state.numpy()[0] == mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC
 
     M = np.zeros((mjm.nv, mjm.nv))
     mujoco.mj_fullM(mjm, mjd, M)
@@ -428,11 +396,7 @@ class IslandSolverTest(parameterized.TestCase):
     width = g.group_dense.numpy()[0, :, 0]
     state = d.efc.state.numpy()[0]
     ndense = 0
-    nrebuilt = 0
     for i in range(g.ngroup.numpy()[0]):
-      # assembled at the final point, with the cone contacts
-      rebuilt = elliptic and island_nv[i] > island_solver._ONE_TILE_NV
-      nrebuilt += rebuilt
       # groups with dense rows (single trees) and sparse ones alike: a block of the pool
       ndense += width[i] > 0
       c, tilebase, vbase = ctx.ntile.numpy()[0, i], ctx.tilebase.numpy()[0, i], ctx.vbase.numpy()[0, i]
@@ -443,11 +407,9 @@ class IslandSolverTest(parameterized.TestCase):
       # convergence is measured relative to the island's inertia trace, as in MuJoCo
       np.testing.assert_allclose(ctx.scale.numpy()[0, i], 1.0 / np.trace(Hi), rtol=1e-5)
       for r in rows:
-        if quadratic[r] if rebuilt else row_quad[r]:
+        if row_quad[r]:
           Jr = J[iefc2efc[r], dofs]
           Hi += D[iefc2efc[r]] * np.outer(Jr, Jr)
-      if rebuilt:
-        Hi += _cone_hessian(m, d, J, rows, dofs, ctx.row_jaref.numpy()[0])
       for a in range(len(dofs)):
         for b in range(a, len(dofs)):
           T = island_solver._TILE
@@ -455,8 +417,10 @@ class IslandSolverTest(parameterized.TestCase):
           np.testing.assert_allclose(entry, Hi[a, b], rtol=1e-4, atol=1e-4, err_msg=f"group {i} ({a}, {b})")
     # a block over one tile per side
     self.assertGreater(max(ntiles), 1)
-    if elliptic:
-      self.assertGreater(nrebuilt, 0)
+    # H holds the rows that are quadratic at the end
+    np.testing.assert_array_equal(row_quad[: d.nefc.numpy()[0]], state[: d.nefc.numpy()[0]] == 1)
+    if cone == ConeType.ELLIPTIC:
+      self.assertIn(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE, state[: d.nefc.numpy()[0]])
     # merging joins the single trees with their neighbours
     if dense and not merge:
       self.assertGreater(ndense, 0)
