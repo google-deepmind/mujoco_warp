@@ -2531,10 +2531,14 @@ def rows_awake_tree(
   worldid: int,
   tree: int,
 ) -> int:
-  """The tree, or -1 if it sleeps: sleeping trees are in no island (as mj_island)."""
-  if tree >= 0:
-    if tree_awake_in[worldid, tree] == 0:
-      return -1
+  """The tree, or -1 if it sleeps: sleeping trees are in no island (as mj_island).
+
+  tree_awake_in is null without sleep.
+  """
+  if tree_awake_in:
+    if tree >= 0:
+      if tree_awake_in[worldid, tree] == 0:
+        return -1
   return tree
 
 
@@ -2553,14 +2557,17 @@ def rows_tendon_tree(
 ) -> int:
   """The first tree the tendon spans that can hold its rows.
 
-  tree_ok_in > ok_min marks those trees: the awake ones in discovery (tree_awake > 0), the ones in
-  an island when the rows are written (tree_island > -1).
+  tree_ok_in > ok_min marks those trees: the awake ones in discovery (tree_awake > 0; null
+  without sleep, when every tree can), the ones in an island when the rows are written
+  (tree_island > -1).
   """
   if tenid < 0:
     return -1
   rowadr = ten_J_rowadr[tenid]
   for k in range(ten_J_rownnz[tenid]):
     tree = dof_treeid[ten_J_colind[rowadr + k]]
+    if not tree_ok_in:
+      return tree
     if tree_ok_in[worldid, tree] > ok_min:
       return tree
   return -1

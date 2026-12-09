@@ -7725,7 +7725,7 @@ def _launch_island_discover(m: types.Model, d: types.Data, island_parent: wp.arr
         d.qpos,
         d.eq_active,
         d.ten_length,
-        d.tree_awake,
+        d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None,
         d.body_awake,
         sources,
       ],
