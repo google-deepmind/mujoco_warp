@@ -6017,8 +6017,7 @@ class ProximalSolverTest(parameterized.TestCase):
     )
     self.assertTrue(solver._use_incremental(m_inc))
     mjw.forward(m_inc, d_inc)
-    # (the counts are of the megakernel's graph; the on-chip tier would take this model)
-    with mock.patch.object(solver, "_megakernel_onchip", return_value=False), wp.ScopedCapture() as capture_inc:
+    with wp.ScopedCapture() as capture_inc:
       mjw.solve(m_inc, d_inc)
     with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
       dot_path_inc = tf.name
