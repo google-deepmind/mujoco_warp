@@ -956,7 +956,7 @@ def _dense_rows_h(width: int, elliptic: bool):
       # views ending at the group's last row: the loads zero-fill past it; the block's rows are the
       # group's n DOFs, so the loads also zero-fill past column n
       J = wp.array(
-        ptr=iJ_in[worldid, 0].ptr + wp.uint64(block[1] * 4), shape=(nrow, island.dense_stride(block[0])), dtype=float
+        ptr=iJ_in[worldid, 0].ptr + wp.uint64(block[1]) * wp.uint64(4), shape=(nrow, island.dense_stride(block[0])), dtype=float
       )
       D = wp.array(ptr=efc_D_in[worldid].ptr, shape=(rowadr + nrow,), dtype=float)
       state = wp.array(ptr=efc_state_in[worldid].ptr, shape=(rowadr + nrow,), dtype=int)
@@ -1297,13 +1297,15 @@ def _factor(rows: int):
       R = ntile * _TILE
       # with the augmented row
       size = (n + BS) // BS * BS
-      A = wp.array(ptr=U_out[worldid].ptr + wp.uint64(tilebase * _TILE * _TILE * 4), shape=(R, R), dtype=float)
-      b = wp.array(ptr=grad_in[worldid].ptr + wp.uint64(vbase * 4), shape=(rows, 1), dtype=float)
-      x = wp.array(ptr=search_out[worldid].ptr + wp.uint64(vbase * 4), shape=(rows, 1), dtype=float)
+      A = wp.array(ptr=U_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4), shape=(R, R), dtype=float)
+      b = wp.array(ptr=grad_in[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(rows, 1), dtype=float)
+      x = wp.array(ptr=search_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(rows, 1), dtype=float)
       if changed_out[worldid, islandid] or niter_in[worldid, islandid] == 0:
         # _pool_seed set identity on the padding
         H = wp.array(
-          ptr=H_in[worldid].ptr + wp.uint64(tilebase * _TILE * _TILE * 4), shape=(ntile * ntile * _TILE, _TILE), dtype=float
+          ptr=H_in[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4),
+          shape=(ntile * ntile * _TILE, _TILE),
+          dtype=float,
         )
         sums = wp.static(factorize)(H, b, size, A, x)
       else:
@@ -2286,12 +2288,18 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
               R = ntile * _TILE
               # with the augmented row
               size = (n + BS) // BS * BS
-              A = wp.array(ptr=U_out[worldid].ptr + wp.uint64(tilebase * _TILE * _TILE * 4), shape=(R, R), dtype=float)
-              b = wp.array(ptr=grad_out[worldid].ptr + wp.uint64(vbase * 4), shape=(wp.static(blocked_rows), 1), dtype=float)
-              x = wp.array(ptr=search_out[worldid].ptr + wp.uint64(vbase * 4), shape=(wp.static(blocked_rows), 1), dtype=float)
+              A = wp.array(
+                ptr=U_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4), shape=(R, R), dtype=float
+              )
+              b = wp.array(
+                ptr=grad_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(wp.static(blocked_rows), 1), dtype=float
+              )
+              x = wp.array(
+                ptr=search_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(wp.static(blocked_rows), 1), dtype=float
+              )
               if problems.changed[u] or first:
                 H = wp.array(
-                  ptr=H_out[worldid].ptr + wp.uint64(tilebase * _TILE * _TILE * 4),
+                  ptr=H_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4),
                   shape=(ntile * ntile * _TILE, _TILE),
                   dtype=float,
                 )

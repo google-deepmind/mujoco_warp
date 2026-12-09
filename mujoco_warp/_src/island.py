@@ -2315,18 +2315,16 @@ def _island_world(ntree: int, chunk: int):
     dbase = tdofnum
     dgrow = ndof
     dext = tisland
-    cap = efc_J_out.shape[2]
-    sparse = int(0)
-    for gc in range(NCH):
-      g0 = gc * K
-      wp.tile_assign(dsize, wp.tile_zeros(shape=K, dtype=int))
-      for k in range(lane, wp.min(K, ngroup - g0), lanes):
-        i = g0 + k
-        _tile_set(dsize, k, group_nefc_out[worldid, i] * wp.min(group_nv_out[worldid, i], max_efc_J_rownnz))
-      _block_sync()
-      sparse += wp.tile_sum(dsize)[0]
-      _block_sync()
-    dadr = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
+    # a dense row's address and stride are packed into an int (rows_island)
+    cap = wp.min(efc_J_out.shape[2], wp.static(1 << 25))
+    # summed wide and saturated: rows times nonzeros can pass the int range in large worlds
+    bound = wp.int64(0)
+    for i in range(lane, ngroup, lanes):
+      bound += wp.int64(group_nefc_out[worldid, i]) * wp.int64(wp.min(group_nv_out[worldid, i], max_efc_J_rownnz))
+    bound = wp.tile_reduce(wp.add, wp.tile(bound))[0]
+    sparse = int(wp.min(bound, wp.int64(cap) + wp.int64(1)))
+    dadr0 = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
+    dadr = dadr0
     need = dadr + sparse
     for gc in range(NCH):
       g0 = gc * K
@@ -2354,8 +2352,8 @@ def _island_world(ntree: int, chunk: int):
       need += wp.tile_sum(dext)[0]
       _block_sync()
     if lane == 0:
-      # the sparse rows' nonzeros follow the dense blocks
-      efc_nnz_out[worldid] = wp.min(dadr, efc_J_out.shape[2])
+      # the sparse rows' nonzeros follow the dense blocks (from 0 without any)
+      efc_nnz_out[worldid] = wp.where(dadr > dadr0, wp.min(dadr, efc_J_out.shape[2]), 0)
     for i in range(lane, nisland, lanes):
       block = group_dense_out[worldid, island_group_out[worldid, i]]
       island_dense_out[worldid, i] = block

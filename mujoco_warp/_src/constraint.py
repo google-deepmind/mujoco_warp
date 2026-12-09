@@ -5022,7 +5022,7 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
           if wp.static(ISLAND):
             stride = dense_stride(dense[0])
             adr = dense[1] + (efcid - dense[3]) * stride
-            row = wp.array(ptr=efc_J_out[worldid, 0].ptr + wp.uint64(adr * 4), shape=(stride,), dtype=float)
+            row = wp.array(ptr=efc_J_out[worldid, 0].ptr + wp.uint64(adr) * wp.uint64(4), shape=(stride,), dtype=float)
             wp.tile_store(row, zeros, bounds_check=True)
           else:
             wp.tile_store(efc_J_out[worldid, efcid], zeros, bounds_check=True)
@@ -5107,7 +5107,7 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
           # the group's block in efc.J: rows of its n DOFs (see island._island_world)
           stride = dense_stride(dense[0])
           adr = dense[1] + (efcid - dense[3]) * stride
-          row = wp.array(ptr=efc_J_out[worldid, 0].ptr + wp.uint64(adr * 4), shape=(stride,), dtype=float)
+          row = wp.array(ptr=efc_J_out[worldid, 0].ptr + wp.uint64(adr) * wp.uint64(4), shape=(stride,), dtype=float)
           wp.tile_store(row, J_tile, bounds_check=True)
         else:
           wp.tile_store(efc_J_out[worldid, efcid], J_tile, bounds_check=True)
