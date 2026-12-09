@@ -831,6 +831,38 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertEqual(niter[i], niter[0])
       np.testing.assert_allclose(qacc[i], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
 
+  def test_elliptic_small_njmax(self):
+    """Elliptic sparse groups with fewer than 32 rows per world (J'force blocks of a full warp)."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" jacobian="sparse"><flag sleep="enable"/></option>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <body pos="0 0 .099"><freejoint/><geom type="sphere" size=".1"/></body>
+          <body pos="1 0 .099"><freejoint/><geom type="sphere" size=".1"/></body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    # the spheres slide: their contacts are in the cone state
+    mjd.qvel[0] = 1.0
+    mjd.qvel[6] = -1.0
+    mujoco.mj_forward(mjm, mjd)
+    d = mjw.put_data(mjm, mjd, njmax=8)
+    self.assertTrue(island.island_rows(m))
+    for out in (d.qacc, d.qfrc_constraint):
+      out.fill_(wp.inf)
+    with mock.patch.object(island, "_DENSE", False):
+      mjw.make_constraint(m, d)
+    d.qacc_warmstart.zero_()
+    island_solver.solve(m, d)
+    nefc = d.nefc.numpy()[0]
+    self.assertLess(nefc, 32)
+    self.assertIn(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE, d.efc.state.numpy()[0, :nefc])
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-3)
+    np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, rtol=1e-3, atol=1e-3)
+
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_frictionloss_disabled(self, cone):
     """DOF friction row addresses are not read while frictionloss is off (make_data leaves 0)."""

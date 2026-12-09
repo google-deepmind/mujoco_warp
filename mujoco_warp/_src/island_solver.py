@@ -1738,7 +1738,8 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
   if device.is_cuda:
     probe = _frc_blocks(32)
     block_size, _ = wp.get_suggested_block_size(probe, device)
-    block_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, device, probe, num_waves=1)))
+    # at least a full warp: the kernel's tile scan runs over whole warps
+    block_dim = min(block_size, max(32, efc_threads_per_world(d.nworld, d.njmax, device, probe, num_waves=1)))
   wp.launch(
     _frc_blocks(block_dim),
     dim=(d.nworld, block_dim),
