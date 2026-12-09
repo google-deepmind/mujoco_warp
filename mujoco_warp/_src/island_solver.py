@@ -516,7 +516,9 @@ def _pool_seed(
   M_colind: wp.array[int],
   M_hinit_i: wp.array[int],
   # Data in:
+  nf_in: wp.array[int],
   M_in: wp.array2d[float],
+  efc_J_rownnz_in: wp.array2d[int],
   efc_D_in: wp.array2d[float],
   efc_state_in: wp.array2d[int],
   dof_frictionadr_in: wp.array2d[int],
@@ -583,12 +585,15 @@ def _pool_seed(
         H_out[worldid, rc[0], rc[1]] = M_in[worldid, ec]
       col += tree_dofnum[tree]
     _sync()
-    for la in range(lane, n, nthread):
-      efcid = dof_frictionadr_in[worldid, row2dof_in[worldid, vbase + la]]
-      if efcid >= 0:
-        if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
-          rc = _pool_rc(tilebase, ntile, la, la)
-          H_out[worldid, rc[0], rc[1]] += efc_D_in[worldid, efcid]
+    # dof_frictionadr is only written while a world has friction rows; a row without storage
+    # (njmax_nnz overflow) acts on no DOF
+    if nf_in[worldid] > 0:
+      for la in range(lane, n, nthread):
+        efcid = dof_frictionadr_in[worldid, row2dof_in[worldid, vbase + la]]
+        if efcid >= 0 and efcid < efc_J_rownnz_in.shape[1] and efc_J_rownnz_in[worldid, efcid] > 0:
+          if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
+            rc = _pool_rc(tilebase, ntile, la, la)
+            H_out[worldid, rc[0], rc[1]] += efc_D_in[worldid, efcid]
     _sync()
 
 
@@ -830,7 +835,7 @@ def _frc_blocks(block_dim: int):
       return
     for dofid in range(tid, nv, wp.block_dim()):
       efcid = dof_frictionadr_in[worldid, dofid]
-      if efcid >= 0 and efcid < njmax_in:
+      if efcid >= 0 and efcid < njmax_in and efc_J_rownnz_in[worldid, efcid] > 0:
         g = efc_island_in[worldid, efcid]
         if done_in[worldid, g] or island_dense_in[worldid, g][0] > 0:
           continue
@@ -1585,7 +1590,9 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
       m.M_rowadr,
       m.M_colind,
       m.M_hinit_i,
+      d.nf,
       d.M,
+      d.efc.J_rownnz,
       d.efc.D,
       d.efc.state,
       d.dof_frictionadr,

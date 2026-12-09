@@ -831,6 +831,23 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertEqual(niter[i], niter[0])
       np.testing.assert_allclose(qacc[i], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
 
+  @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
+  def test_frictionloss_disabled(self, cone):
+    """DOF friction row addresses are not read while frictionloss is off (make_data leaves 0)."""
+    mjm, mjd, m, d = _fixture(dense=False, cone=cone)
+    mjm.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_FRICTIONLOSS
+    m.opt.disableflags |= int(DisableBit.FRICTIONLOSS)
+    mujoco.mj_forward(mjm, mjd)
+    # as make_data leaves them: every DOF points at row 0
+    d.dof_frictionadr.zero_()
+    d.qacc.fill_(wp.inf)
+    with mock.patch.object(island, "_DENSE", False):
+      mjw.make_constraint(m, d)
+    self.assertTrue(d.island_order)
+    self.assertEqual(d.nf.numpy()[0], 0)
+    island_solver.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=5e-3)
+
   @parameterized.parameters(True, False)
   def test_no_iterations(self, dense):
     """Without iterations, islands keep the warmstart; DOFs outside all islands take qacc_smooth.

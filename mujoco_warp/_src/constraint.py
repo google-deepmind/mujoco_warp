@@ -2459,7 +2459,8 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
         efc_J_out[worldid, efcid, i] = 0.0
       efc_J_out[worldid, efcid, dofid] = 1.0
 
-    dof_frictionadr_out[worldid, dofid] = efcid
+    # a sparse row without storage (njmax_nnz overflow) acts on no DOF
+    dof_frictionadr_out[worldid, dofid] = wp.where(empty and srow < 0, -1, efcid)
 
     Jqvel = qvel_in[worldid, dofid]
 
