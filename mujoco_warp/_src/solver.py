@@ -8956,6 +8956,8 @@ def solve(
   # the island solver where make_constraint wrote island rows (see island.island_rows); sleeping
   # islands are skipped, and make_constraint found the islands sleep() reads
   if d.njmax > 0 and island.rows_in_island_order(d):
+    if skip is not None or efm_con is not None or not island.island_rows(m):
+      raise ValueError("Rows in island order need the options make_constraint wrote them with, and no skip or efm_con.")
     _island_solver().solve(m, d)
     return
 

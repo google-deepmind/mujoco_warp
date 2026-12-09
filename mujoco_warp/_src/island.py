@@ -1875,7 +1875,10 @@ def dense_width(m: types.Model) -> int:
 
 
 def rows_in_island_order(d: types.Data) -> bool:
-  """Whether make_constraint last wrote d's rows in island order (put_data loads MuJoCo's)."""
+  """Whether make_constraint last wrote d's rows in island order (put_data loads MuJoCo's).
+
+  A host flag: a graph captured from solve alone keeps the solver chosen at capture time.
+  """
   return d.island_order
 
 

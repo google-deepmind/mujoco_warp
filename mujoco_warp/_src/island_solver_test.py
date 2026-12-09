@@ -28,6 +28,7 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import DisableBit
+from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import io
 from mujoco_warp._src import island
@@ -830,6 +831,44 @@ class IslandSolverTest(parameterized.TestCase):
     for i in (1, 2):
       self.assertEqual(niter[i], niter[0])
       np.testing.assert_allclose(qacc[i], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
+
+  def test_reset_data(self):
+    """reset_data leaves no island rows or groups for a solve before the next make_constraint."""
+    mjm, mjd, m, _ = _fixture()
+    d = mjw.put_data(mjm, mjd, nworld=2)
+    mjw.forward(m, d)
+    self.assertTrue(d.island_order)
+    self.assertTrue((d.island_groups.ngroup.numpy() > 0).all())
+    mjw.reset_data(m, d, reset=wp.array([False, True], dtype=bool))
+    self.assertTrue(d.island_order)
+    np.testing.assert_array_equal(d.island_groups.ngroup.numpy() > 0, [True, False])
+    mjw.reset_data(m, d)
+    self.assertFalse(d.island_order)
+    np.testing.assert_array_equal(d.island_groups.ngroup.numpy(), 0)
+    d.qacc.fill_(wp.inf)
+    mjw.solve(m, d)
+    self.assertTrue(np.isfinite(d.qacc.numpy()).all())
+
+  def test_njmax_zero(self):
+    """Without room for rows there are no island rows: DOFs take the unconstrained acceleration."""
+    mjm, _, m, _ = _fixture()
+    d = mjw.make_data(mjm, njmax=0)
+    groups = d.island_groups
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    self.assertFalse(d.island_order)
+    self.assertIs(d.island_groups, groups)
+    np.testing.assert_array_equal(d.qacc.numpy(), d.qacc_smooth.numpy())
+
+  def test_solve_arguments(self):
+    """Rows in island order are not solved with a skip mask or after the options changed."""
+    _, _, m, d = _fixture()
+    self.assertTrue(d.island_order)
+    with self.assertRaises(ValueError):
+      mjw.solve(m, d, skip=wp.zeros(d.nworld, dtype=bool))
+    m.opt.solver = SolverType.CG
+    with self.assertRaises(ValueError):
+      mjw.solve(m, d)
 
   def test_elliptic_small_njmax(self):
     """Elliptic sparse groups with fewer than 32 rows per world (J'force blocks of a full warp)."""

@@ -4338,6 +4338,16 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     xfrc_applied_out[worldid, bodyid][elemid] = 0.0
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def reset_ngroup(reset_in: wp.array[bool], ngroup_out: wp.array[int]):
+    worldid = wp.tid()
+
+    if wp.static(reset is not None):
+      if not reset_in[worldid]:
+        return
+
+    ngroup_out[worldid] = 0
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def reset_M(reset_in: wp.array[bool], M_out: wp.array2d[float]):
     worldid, elemid = wp.tid()
 
@@ -4754,6 +4764,12 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       ],
       outputs=[d.plastic],
     )
+
+  # the rows are gone: a solve before the next make_constraint has no island rows or groups
+  if reset is None:
+    d.island_order = False
+  if d.island_groups.ngroup.shape[0] == d.nworld:
+    wp.launch(reset_ngroup, dim=d.nworld, inputs=[reset_input], outputs=[d.island_groups.ngroup])
 
   if sleep_enabled:
     sleep.update_sleep(m, d, check_overflow=False)

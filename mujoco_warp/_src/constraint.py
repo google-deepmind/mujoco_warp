@@ -7745,7 +7745,7 @@ def make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool):
     inputs=[d.ne, d.nf, d.nl, d.nefc, d.efc.jtdaj_nblock, efc_nnz],
   )
 
-  island_order = island_rows and island.island_rows(m)
+  island_order = island_rows and d.njmax > 0 and island.island_rows(m)
   d.island_order = island_order
   if island_order:
     # islands from the active constraints' trees, then rows written in island order
