@@ -875,7 +875,7 @@ def _wake_tendon_kernel(
       t = body_treeid[jnt_bodyid[t_objid]]
     elif t_type == WrapType.SITE:
       t = body_treeid[site_bodyid[t_objid]]
-    elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER:
+    elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER or t_type == WrapType.SPOOL:
       t = body_treeid[geom_bodyid[t_objid]]
 
     if t >= 0:
@@ -917,7 +917,7 @@ def _wake_tendon_kernel(
           t = body_treeid[jnt_bodyid[t_objid]]
         elif t_type == WrapType.SITE:
           t = body_treeid[site_bodyid[t_objid]]
-        elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER:
+        elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER or t_type == WrapType.SPOOL:
           t = body_treeid[geom_bodyid[t_objid]]
 
         if t >= 0:
@@ -962,7 +962,7 @@ def _tendon_wake_val(
       t = body_treeid[jnt_bodyid[t_objid]]
     elif t_type == WrapType.SITE:
       t = body_treeid[site_bodyid[t_objid]]
-    elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER:
+    elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER or t_type == WrapType.SPOOL:
       t = body_treeid[geom_bodyid[t_objid]]
 
     if t >= 0:
@@ -1011,7 +1011,7 @@ def _wake_tendon_trees(
       t = body_treeid[jnt_bodyid[t_objid]]
     elif t_type == WrapType.SITE:
       t = body_treeid[site_bodyid[t_objid]]
-    elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER:
+    elif t_type == WrapType.SPHERE or t_type == WrapType.CYLINDER or t_type == WrapType.SPOOL:
       t = body_treeid[geom_bodyid[t_objid]]
 
     if t >= 0:
