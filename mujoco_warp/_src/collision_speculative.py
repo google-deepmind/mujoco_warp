@@ -216,7 +216,7 @@ def _eval_geom_pair_dist(
   is_discrete = (type1 != GeomType.ELLIPSOID and type1 != GeomType.CYLINDER) and (
     type2 != GeomType.ELLIPSOID and type2 != GeomType.CYLINDER
   )
-  res = gjk(ccd_tolerance, ccd_iterations, obj1_s, obj2_s, x1_init, x2_init, type1, type2, cutoff, is_discrete)
+  res = gjk(ccd_tolerance, ccd_iterations, obj1_s, obj2_s, x1_init, x2_init, type1, type2, cutoff, is_discrete, True)
 
   normal = normal_init
   x1 = res.x1
@@ -332,6 +332,7 @@ def _is_geom_pair_within_margin(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
@@ -362,6 +363,7 @@ def _is_geom_pair_within_margin(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,
@@ -381,6 +383,7 @@ def _is_geom_pair_within_margin(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,
@@ -423,6 +426,7 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
     mesh_faceadr: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_face: wp.array[wp.vec3i],
     mesh_graph: wp.array[int],
@@ -540,6 +544,7 @@ def _is_ray_occluded(has_mesh: bool, has_plane: bool):
           mesh_vertnum,
           mesh_graphadr,
           mesh_hullvertadr,
+          mesh_extrema,
           mesh_vert,
           mesh_graph,
           mesh_hullblk,
@@ -812,6 +817,7 @@ def _speculative_narrowphase(
     mesh_faceadr: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_face: wp.array[wp.vec3i],
     mesh_graph: wp.array[int],
@@ -931,6 +937,7 @@ def _speculative_narrowphase(
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
@@ -950,6 +957,7 @@ def _speculative_narrowphase(
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
@@ -1228,6 +1236,7 @@ def _speculative_narrowphase(
             mesh_faceadr,
             mesh_graphadr,
             mesh_hullvertadr,
+            mesh_extrema,
             mesh_vert,
             mesh_face,
             mesh_graph,
@@ -1472,6 +1481,7 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
       m.mesh_faceadr,
       m.mesh_graphadr,
       m.mesh_hullvertadr,
+      m.mesh_extrema,
       m.mesh_vert,
       m.mesh_face,
       m.mesh_graph,

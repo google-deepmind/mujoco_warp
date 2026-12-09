@@ -25,6 +25,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
+from mujoco_warp._src.collision_core import mesh_extrema_index
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
 from mujoco_warp._src.collision_gjk import multicontact
@@ -1353,6 +1354,7 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
@@ -1366,8 +1368,10 @@ class GJKTest(parameterized.TestCase):
       geom = Geom()
       geom.pos = wp.vec3(0.0)
       geom.rot = wp.identity(n=3, dtype=float)
+      geom.dataid = 1
       geom.vertadr = mesh_vertadr[1]
       geom.vertnum = mesh_vertnum[1]
+      geom.extrema = mesh_extrema
       geom.vert = mesh_vert
       geom.graphadr = mesh_graphadr[1]
       geom.hullvertadr = mesh_hullvertadr[1]
@@ -1390,6 +1394,7 @@ class GJKTest(parameterized.TestCase):
         m.mesh_vertnum,
         m.mesh_graphadr,
         m.mesh_hullvertadr,
+        m.mesh_extrema,
         m.mesh_vert,
         m.mesh_graph,
         m.mesh_hullblk,
@@ -1400,6 +1405,29 @@ class GJKTest(parameterized.TestCase):
       outputs=[vertex_index],
     )
     np.testing.assert_array_equal(vertex_index.numpy(), np.tile(np.arange(nvert)[:, None], (1, nvert + 1)))
+
+  def test_mesh_extrema_index(self):
+    """Tests 3x3x3 direction grid quantization at interior and boundary values."""
+    vals = np.array([-0.5, -0.4, 0.0, 0.4, 0.5], dtype=np.float32)
+    dirs = np.array([(x, y, z) for x in vals for y in vals for z in vals], dtype=np.float32)
+    expected = np.array(
+      [
+        (int(x > 0.4) - int(x < -0.4) + 1) * 9 + (int(y > 0.4) - int(y < -0.4) + 1) * 3 + (int(z > 0.4) - int(z < -0.4) + 1)
+        for x, y, z in dirs
+      ],
+      dtype=np.int32,
+    )
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _index_kernel(dirs: wp.array[wp.vec3], idx_out: wp.array[int]):
+      i = wp.tid()
+      idx_out[i] = mesh_extrema_index(dirs[i])
+
+    out = wp.full(len(dirs), -1, dtype=int)
+    wp.launch(_index_kernel, dim=len(dirs), inputs=[wp.array(dirs, dtype=wp.vec3)], outputs=[out])
+    actual = out.numpy()
+    np.testing.assert_array_equal(actual, expected)
+    self.assertEqual(set(actual.tolist()), set(range(27)))
 
   def test_flex_support_margin_inflation(self):
     """Test support function inflation by margin for flex simplex elements."""
@@ -1722,6 +1750,7 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
@@ -1754,6 +1783,7 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
@@ -1773,6 +1803,7 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
@@ -1786,7 +1817,7 @@ class GJKTest(parameterized.TestCase):
         0,
       )
 
-      res = gjk(tolerance, 50, geom1, geom2, x1_init, x2_init, type1, type2, cutoff, is_discrete)
+      res = gjk(tolerance, 50, geom1, geom2, x1_init, x2_init, type1, type2, cutoff, is_discrete, True)
       dist_out[0] = res.dist
       dim_out[0] = res.dim
       x1_out[0] = res.x1
@@ -1842,6 +1873,7 @@ class GJKTest(parameterized.TestCase):
           m.mesh_vertnum,
           m.mesh_graphadr,
           m.mesh_hullvertadr,
+          m.mesh_extrema,
           m.mesh_vert,
           m.mesh_graph,
           m.mesh_hullblk,
@@ -1903,6 +1935,7 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
@@ -1952,6 +1985,7 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
@@ -2080,6 +2114,7 @@ class GJKTest(parameterized.TestCase):
             m.mesh_vertnum,
             m.mesh_graphadr,
             m.mesh_hullvertadr,
+            m.mesh_extrema,
             m.mesh_vert,
             m.mesh_graph,
             m.mesh_hullblk,

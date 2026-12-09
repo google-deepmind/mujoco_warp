@@ -63,6 +63,8 @@ class Geom:
   graph: wp.array[int]
   graphvert: wp.array[wp.vec3]
   hullvertadr: int
+  dataid: int
+  extrema: wp.array2d[int]
   hullblk: wp.array[wp.vec2i]
   hulledge_vert: wp.array[vec12]
   hulledge_id: wp.array[wp.vec4i]
@@ -76,6 +78,15 @@ class Geom:
   mesh_polymapnum: wp.array[int]
   mesh_polymap: wp.array[int]
   index: int
+
+
+@wp.func
+def mesh_extrema_index(local_dir: wp.vec3) -> int:
+  """Returns the 3x3x3 grid index closest to local_dir."""
+  cx = wp.where(local_dir[0] > 0.4, 2, wp.where(local_dir[0] < -0.4, 0, 1))
+  cy = wp.where(local_dir[1] > 0.4, 2, wp.where(local_dir[1] < -0.4, 0, 1))
+  cz = wp.where(local_dir[2] > 0.4, 2, wp.where(local_dir[2] < -0.4, 0, 1))
+  return cx * 9 + cy * 3 + cz
 
 
 @wp.func
@@ -109,6 +120,7 @@ def make_gjk_geom(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
@@ -135,10 +147,12 @@ def make_gjk_geom(
 
   if geomtype == GeomType.MESH:
     dataid = geom_dataid[worldid % geom_dataid.shape[0], geomid]
+    geom.dataid = dataid
     geom.vertadr = wp.where(dataid >= 0, mesh_vertadr[dataid], -1)
     geom.vertnum = wp.where(dataid >= 0, mesh_vertnum[dataid], -1)
     geom.graphadr = wp.where(dataid >= 0, mesh_graphadr[dataid], -1)
     geom.hullvertadr = wp.where(dataid >= 0, mesh_hullvertadr[dataid], -1)
+    geom.extrema = mesh_extrema
     geom.vert = mesh_vert
     geom.graph = mesh_graph
     geom.hullblk = mesh_hullblk
@@ -190,6 +204,7 @@ def geom_collision_pair_from_types(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
@@ -224,6 +239,7 @@ def geom_collision_pair_from_types(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,
@@ -243,6 +259,7 @@ def geom_collision_pair_from_types(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,
@@ -303,6 +320,7 @@ def geom_collision_pair(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
@@ -332,6 +350,7 @@ def geom_collision_pair(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,

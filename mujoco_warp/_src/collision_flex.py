@@ -929,6 +929,7 @@ def _collide_mesh_convex(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
@@ -988,10 +989,12 @@ def _collide_mesh_convex(
   geom1.size = geom_size_val
   geom1.margin = 0.0
   geom1.index = -1
+  geom1.dataid = did
   geom1.vertadr = wp.where(did >= 0, mesh_vertadr[did], -1)
   geom1.vertnum = wp.where(did >= 0, mesh_vertnum[did], -1)
   geom1.graphadr = wp.where(did >= 0, mesh_graphadr[did], -1)
   geom1.hullvertadr = wp.where(did >= 0, mesh_hullvertadr[did], -1)
+  geom1.extrema = mesh_extrema
   geom1.vert = mesh_vert
   geom1.graph = mesh_graph
   geom1.graphvert = mesh_graphvert
@@ -2317,6 +2320,7 @@ def _flex_narrowphase_elem_detect(
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
@@ -2650,6 +2654,7 @@ def _flex_narrowphase_elem_detect(
             mesh_vertnum,
             mesh_graphadr,
             mesh_hullvertadr,
+            mesh_extrema,
             mesh_vert,
             mesh_graph,
             mesh_hullblk,
@@ -4262,6 +4267,7 @@ def _detect_elem_geom_candidates(
       m.mesh_vertnum,
       m.mesh_graphadr,
       m.mesh_hullvertadr,
+      m.mesh_extrema,
       m.mesh_vert,
       m.mesh_graph,
       m.mesh_hullblk,
