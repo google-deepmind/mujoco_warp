@@ -3989,6 +3989,25 @@ class IOTest(parameterized.TestCase):
     self.assertFalse(m_small.has_h_perm)
     np.testing.assert_array_equal(m_small.h_perm.numpy(), np.arange(m_small.nv, dtype=np.int32))
 
+  def test_has_damping_override(self):
+    """Tests that has_damping is refreshed after model overrides."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertFalse(m.has_damping)
+    m.dof_damping.fill_(0.1)
+    io.override_model(m, {})
+    self.assertTrue(m.has_damping)
+
 
 if __name__ == "__main__":
   wp.init()
