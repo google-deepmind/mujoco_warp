@@ -61,6 +61,7 @@ from mujoco_warp._src.io import get_data_into as get_data_into
 from mujoco_warp._src.io import make_data as make_data
 from mujoco_warp._src.io import put_data as put_data
 from mujoco_warp._src.io import put_model as put_model
+from mujoco_warp._src.io import refresh_euler_damping as refresh_euler_damping
 from mujoco_warp._src.io import reset_data as reset_data
 from mujoco_warp._src.io import reset_data_keyframe as reset_data_keyframe
 from mujoco_warp._src.ipc import ipc as ipc
