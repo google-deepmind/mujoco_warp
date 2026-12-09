@@ -779,6 +779,30 @@ def _ccd_mode(m: Model, d: Data, convex_types: tuple[tuple[int, int, int], ...])
 
 
 @cache_kernel
+def _ccd_overflow_reporter(warn: bool):
+  """Build a CCD overflow reporter with compile-time warning elimination."""
+
+  @wp.func
+  def report_ccd_overflow(
+    # Data in:
+    naccdmax_in: int,
+    # In:
+    worldid: int,
+    # Data out:
+    overflow_out: wp.array[int],
+  ):
+    if wp.static(warn):
+      wp.printf(
+        "CCD overflow - please increase naccdmax beyond %u\n"
+        "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
+        naccdmax_in,
+      )
+    wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+
+  return report_ccd_overflow
+
+
+@cache_kernel
 def _ccd_contact_evaluator(
   geomtype1: int,
   geomtype2: int,
@@ -789,6 +813,7 @@ def _ccd_contact_evaluator(
   warn_overflow: int,
 ):
   """Build the contact evaluator for one convex geom type pair."""
+  report_ccd_overflow = _ccd_overflow_reporter(bool(warn_overflow & OverflowType.CCD))
 
   @wp.func
   def eval_ccd_write_contact(
@@ -886,13 +911,7 @@ def _ccd_contact_evaluator(
     if needs_epa:
       ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
       if ccdid >= naccdmax_in:
-        if wp.static(bool(warn_overflow & OverflowType.CCD)):
-          wp.printf(
-            "CCD overflow - please increase naccdmax beyond %u\n"
-            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
-            naccdmax_in,
-          )
-        wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+        report_ccd_overflow(naccdmax_in, worldid, overflow_out)
         return
       # the thread's own scratch row when there are fewer rows than candidates
       row = wp.where(epa_vert_in.shape[0] < naccdmax_in, tid, ccdid)
@@ -934,13 +953,7 @@ def _ccd_contact_evaluator(
       if not needs_epa and dist < 0.0 and gjk_result.dim > 0:
         ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
         if ccdid >= naccdmax_in:
-          if wp.static(bool(warn_overflow & OverflowType.CCD)):
-            wp.printf(
-              "CCD overflow - please increase naccdmax beyond %u\n"
-              "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
-              naccdmax_in,
-            )
-          wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+          report_ccd_overflow(naccdmax_in, worldid, overflow_out)
           return
         row = wp.where(epa_vert_in.shape[0] < naccdmax_in, tid, ccdid)
         multiccd_idx = _gjk_simplex_to_epa(gjk_result, epa_vert_in[row], epa_vert_index_in[row], epa_face_in[row])
@@ -1306,6 +1319,7 @@ def _gjk_pair_evaluator(
   warn_overflow: int,
 ):
   """Build the Stage 1 GJK evaluator for one convex geom type pair."""
+  report_ccd_overflow = _ccd_overflow_reporter(bool(warn_overflow & OverflowType.CCD))
 
   @wp.func
   def eval_gjk_pair(
@@ -1447,13 +1461,7 @@ def _gjk_pair_evaluator(
     if needs_stage2:
       qid = wp.atomic_add(nepa_out, 0, 1)  # kernel_analyzer: ignore[atomic]
       if qid >= naccdmax_in:
-        if wp.static(bool(warn_overflow & OverflowType.CCD)):
-          wp.printf(
-            "CCD overflow - please increase naccdmax beyond %u\n"
-            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
-            naccdmax_in,
-          )
-        wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+        report_ccd_overflow(naccdmax_in, worldid, overflow_out)
       else:
         epa_collisionid_out[qid] = collisionid
         raw_bucket = bucket if needs_epa else -(bucket + 1)
