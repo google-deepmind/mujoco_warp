@@ -1071,6 +1071,80 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
 
 
 @wp.func
+def _box_triangle_geometry(
+  # In:
+  pos: wp.vec3,
+  rotation: wp.mat33,
+  size: wp.vec3,
+  element: mat43,
+  radius: float,
+  margin: float,
+  reference: wp.vec3,
+  nbr_mask: int,
+  neighbors: wp.mat33,
+) -> tuple[float, wp.vec3, wp.vec3]:
+  """Replays the retained box-triangle contact through the shared forward helpers."""
+  a, b, c = element[0], element[1], element[2]
+  rotation_t = wp.transpose(rotation)
+  v0, v1, v2 = rotation_t @ (a - pos), rotation_t @ (b - pos), rotation_t @ (c - pos)
+  separated, regime2, valid, straddles, touch, gap, axis, kind, index = collision_primitive_core.box_triangle_sat(
+    v0, v1, v2, size, radius, margin, nbr_mask
+  )
+  distance, point, normal, best = float(0.0), wp.vec3(), wp.vec3(), float(wp.inf)
+  if separated:
+    return distance, point, normal
+  if regime2:
+    count, distances, points, normal = collision_primitive_core.box_triangle_regime2(
+      v0, v1, v2, a, b, c, pos, rotation, size, radius, margin, touch, gap, axis, kind, index
+    )
+    for i in range(8):
+      if i < count and distances[i] <= margin:
+        error = wp.length_sq(points[i] - reference)
+        if error < best:
+          distance, point, best = distances[i], points[i], error
+    return distance, point, normal
+
+  local = wp.matrix_from_rows(v0, v1, v2)
+  rbound = radius + margin
+  for i in range(3):
+    d, p, n = collision_primitive_core.box_triangle_vertex(local[i], element[i], rotation, size, radius, rbound)
+    error = wp.length_sq(p - reference)
+    if d <= margin and error < best:
+      distance, point, normal, best = d, p, n, error
+  for i in range(8):
+    d, p, n = collision_primitive_core.box_triangle_corner(i, pos, rotation, size, v0, v1, v2, radius, rbound)
+    error = wp.length_sq(p - reference)
+    if d <= margin and error < best:
+      distance, point, normal, best = d, p, n, error
+  for pair in range(9):
+    edge = pair % 3
+    count, edge_distances, edge_points, edge_normals = collision_primitive_core.box_triangle_edge_pair(
+      pair // 3,
+      edge,
+      pos,
+      rotation,
+      rotation_t,
+      size,
+      v0,
+      v1,
+      v2,
+      radius,
+      rbound,
+      touch,
+      valid,
+      straddles,
+      (nbr_mask & (1 << edge)) != 0,
+      neighbors[edge],
+    )
+    for i in range(2):
+      if i < count and edge_distances[i] <= margin:
+        error = wp.length_sq(edge_points[i] - reference)
+        if error < best:
+          distance, point, normal, best = edge_distances[i], edge_points[i], edge_normals[i], error
+  return distance, point, normal
+
+
+@wp.func
 def _primitive_geometry(
   # In:
   kind: int,
@@ -1127,14 +1201,7 @@ def _primitive_geometry(
           chosen, best = i, error
     return distances[chosen], points[chosen], normals[chosen]
   if kind == GeomType.BOX:
-    box_distances, box_points, box_normals = collision_primitive_core.box_triangle(pos, rotation, size, a, b, c, radius, margin)
-    chosen, best = int(0), float(1.0e30)
-    for i in range(11):
-      if box_distances[i] < margin:
-        error = wp.length_sq(box_points[i] - reference)
-        if error < best:
-          chosen, best = i, error
-    return box_distances[chosen], box_points[chosen], box_normals[chosen]
+    return _box_triangle_geometry(pos, rotation, size, element, radius, margin, reference, nbr_mask, neighbors)
   return wp.nan, wp.vec3(wp.nan), wp.vec3(wp.nan)
 
 

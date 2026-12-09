@@ -450,6 +450,63 @@ class CollisionAdjointTest(parameterized.TestCase):
       mjw.step(m, d, out, bc=bc)
     np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
 
+  @parameterized.parameters("box", "mesh")
+  def test_flex_contact_replay(self, floor):
+    """Flex replay differentiates the contacts selected by the Warp forward step."""
+    geom = 'type="box" size="1 1 .05" pos="0 0 -.05"' if floor == "box" else 'type="mesh" mesh="floor"'
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" iterations="100" tolerance="1e-10" cone="elliptic"/>
+        <asset><mesh name="floor" vertex="-1 -1 -.1 1 -1 -.1 1 1 -.1 -1 1 -.1 -1 -1 0 1 -1 0 1 1 0 -1 1 0"/></asset>
+        <worldbody>
+          <geom {geom} friction=".4 .01 .001"/>
+          <flexcomp name="sheet" type="grid" count="2 2 1" dim="2" mass="1" spacing=".2 .2 .2" pos=".02 .03 .015" radius=".02">
+            <contact selfcollide="none" friction=".6 .02 .002"/>
+            <elasticity young="1000" poisson=".3" damping=".1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=32,
+      njmax=128,
+    )
+    rng = np.random.default_rng(51)
+    qpos = d.qpos.numpy().copy() + rng.uniform(-0.001, 0.001, d.qpos.shape).astype(np.float32)
+    qvel = rng.uniform(-0.3, 0.4, d.qvel.shape).astype(np.float32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    m.flex_friction.requires_grad = True
+    out = mjw.make_data(mjm, nconmax=32, njmax=128)
+    out.qvel.fill_(wp.inf)
+    bc = mjw.create_backward_context(m, d)
+    seed = rng.normal(size=d.qvel.shape).astype(np.float32)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out, bc=bc)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    gradients = {name: getattr(d, name).grad.numpy().copy() for name in ("qpos", "qvel")}
+    self.assertGreater(out.nacon.numpy()[0], 0)
+    self.assertFalse(out.overflow.numpy().any())
+    self.assertTrue(np.isfinite(m.flex_friction.grad.numpy()).all())
+    # Use the actual forward manifold as the oracle; native contact selection can differ.
+    for name, initial, epsilon in (("qpos", qpos, 1e-5), ("qvel", qvel, 1e-3)):
+      for _ in range(3):
+        direction = rng.normal(size=initial.shape).astype(np.float32)
+        values = []
+        for sign in (-1, 1):
+          d.qpos.assign(qpos)
+          d.qvel.assign(qvel)
+          getattr(d, name).assign(initial + sign * epsilon * direction)
+          mjw.step(m, d, out)
+          values.append(np.sum(seed.astype(float) * out.qvel.numpy()))
+        np.testing.assert_allclose(
+          np.sum(gradients[name] * direction),
+          (values[1] - values[0]) / (2 * epsilon),
+          rtol=2e-3,
+          atol=1e-4,
+          err_msg=name,
+        )
+
   @parameterized.parameters("unsupported_pair", "nativeccd")
   def test_collision_support(self, case):
     first = '<geom type="capsule" size=".1 .2"/>' if case == "unsupported_pair" else '<geom type="box" size=".1 .2 .3"/>'
