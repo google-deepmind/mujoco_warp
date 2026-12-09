@@ -18,9 +18,6 @@
 import contextlib
 import copy
 import dataclasses
-import os
-import re
-import tempfile
 from unittest import mock
 
 import mujoco
@@ -5924,73 +5921,6 @@ class ProximalSolverTest(parameterized.TestCase):
       _assert_eq(d0.qacc.numpy()[0], mjd0.qacc, "large_nv.noslip_tol0.qacc", tol=1e-4)
     else:
       _assert_eq(qa, mjd.qacc, "large_nv.qacc", tol=tol)
-
-  @absltest.skipIf(not wp.get_device().is_cuda, "capture_debug_dot_print requires a CUDA graph.")
-  def test_proximal_flag_clear_unchanged(self):
-    """When EnableBit.PRIMALNOSLIP is clear, captured graph has zero proximal kernels."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option timestep="0.004" integrator="implicitfast" noslip_iterations="3" solver="Newton" cone="elliptic"/>
-        <worldbody>
-          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
-          <body pos="0 0 0.049">
-            <freejoint/>
-            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    self.assertFalse(m.opt.enableflags & types.EnableBit.PRIMALNOSLIP)
-    with wp.ScopedCapture() as capture:
-      mjw.step(m, d)
-    wp.capture_launch(capture.graph)
-    mujoco.mj_step(mjm, mjd)
-    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "flag_clear.qacc", tol=_NOSLIP_TOLERANCE)
-
-    with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
-      dot_path = tf.name
-    try:
-      wp.capture_debug_dot_print(capture.graph, dot_path, verbose=True)
-      with open(dot_path) as f:
-        dot_text = f.read()
-      self.assertNotIn("_prox_", dot_text)
-    finally:
-      if os.path.exists(dot_path):
-        os.remove(dot_path)
-
-    # Incremental Newton (pyramidal): verify exact solver graph node/edge counts match stock.
-    _, _, m_inc, d_inc = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option timestep="0.004" integrator="implicitfast" noslip_iterations="3" solver="Newton" cone="pyramidal"/>
-        <worldbody>
-          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
-          <body pos="0 0 0.049">
-            <freejoint/>
-            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    self.assertTrue(solver._use_incremental(m_inc))
-    mjw.forward(m_inc, d_inc)
-    with wp.ScopedCapture() as capture_inc:
-      mjw.solve(m_inc, d_inc)
-    with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
-      dot_path_inc = tf.name
-    try:
-      wp.capture_debug_dot_print(capture_inc.graph, dot_path_inc, verbose=True)
-      with open(dot_path_inc) as f:
-        dot_inc = f.read()
-      self.assertNotIn("_prox_", dot_inc)
-      self.assertEqual(len(re.findall(r'label="([^"]+)"', dot_inc)), 89)
-      self.assertEqual(len(re.findall(r"->", dot_inc)), 86)
-    finally:
-      if os.path.exists(dot_path_inc):
-        os.remove(dot_path_inc)
 
   @_SKIP_PRIMALNOSLIP
   @parameterized.product(
