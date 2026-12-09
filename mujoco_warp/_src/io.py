@@ -1195,19 +1195,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       or np.any(mjm.actuator_dampingpoly[tendon_actuator] != 0)
     )
   )
-  joint_actuator = (mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT) | (
-    mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINTINPARENT
-  )
-  has_actuator_damping = False
-  if mjm.nactuator > 0:
-    actuator_damping = np.asarray(m.actuator_damping).reshape(-1, mjm.nactuator)
-    actuator_dampingpoly = np.asarray(m.actuator_dampingpoly).reshape(-1, mjm.nactuator, 2)
-    has_actuator_damping = bool(
-      np.any(actuator_damping[:, joint_actuator] != 0) or np.any(actuator_dampingpoly[:, joint_actuator] != 0)
-    )
-  m.has_damping = bool(
-    np.any(np.asarray(m.dof_damping) != 0) or np.any(np.asarray(m.dof_dampingpoly) != 0) or has_actuator_damping
-  )
+  m.has_damping = _model_has_damping(m)
   m.has_efm_actuator = bool(
     mjm.nactuator > 0
     and np.any(
@@ -2830,6 +2818,25 @@ def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = Fal
     nv_padded = round_up(nv, 4)
 
   return njmax_padded, nv_padded
+
+
+def _model_has_damping(model: types.Model | mujoco.MjModel) -> bool:
+  """Whether any dof or joint-targeted actuator has nonzero damping."""
+
+  def as_numpy(value):
+    return value.numpy() if isinstance(value, wp.array) else np.asarray(value)
+
+  dof_damping = as_numpy(model.dof_damping)
+  dof_dampingpoly = as_numpy(model.dof_dampingpoly)
+  if np.any(dof_damping != 0) or np.any(dof_dampingpoly != 0):
+    return True
+  if model.nactuator == 0:
+    return False
+  trntype = as_numpy(model.actuator_trntype)
+  joint_actuator = (trntype == mujoco.mjtTrn.mjTRN_JOINT) | (trntype == mujoco.mjtTrn.mjTRN_JOINTINPARENT)
+  actuator_damping = as_numpy(model.actuator_damping).reshape(-1, model.nactuator)
+  actuator_dampingpoly = as_numpy(model.actuator_dampingpoly).reshape(-1, model.nactuator, 2)
+  return bool(np.any(actuator_damping[:, joint_actuator] != 0) or np.any(actuator_dampingpoly[:, joint_actuator] != 0))
 
 
 def _nvmax_pad(nvmax: int) -> int:
@@ -5167,6 +5174,9 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
         val = typ(val)
 
       setattr(obj, attr, val)
+
+  if isinstance(model, types.Model) and hasattr(model, "has_damping"):
+    model.has_damping = _model_has_damping(model)
 
 
 def find_keys(model: mujoco.MjModel, keyname_prefix: str) -> list[int]:
