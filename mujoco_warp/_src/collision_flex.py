@@ -1855,7 +1855,6 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
   ):
     """Process broadphase-identified flex pairs through narrowphase."""
     pairid = wp.tid()
-    slot = pairid % nthread_in  # (the thread's workspace and EPA rows, _flex_threads)
 
     # Check bounds
     if pairid >= ncollision_in[0]:
@@ -1891,7 +1890,10 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
     v1_indices = _get_element_vertices(flex_elem, dim1, elem_data_idx1)
     v2_indices = _get_element_vertices(flex_elem, dim2, elem_data_idx2)
 
-    # the thread's workspace (8 slots)
+    # the thread's workspace (8 slots) and EPA rows, _flex_threads
+    slot = pairid
+    if wp.static(grid_stride):
+      slot = pairid % nthread_in
     offset1 = slot * 8
     for idx in range(dim1 + 1):
       workspace_verts_out[offset1 + idx] = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[idx]]
@@ -2114,9 +2116,6 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
 
       tol = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
 
-      row = pairid
-      if wp.static(grid_stride):
-        row = slot
       dist, ncontact, w1, w2, _ = ccd(
         tol,
         radius1 + radius2 + mix_margin,
@@ -2128,12 +2127,12 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
         int(GeomType.MESH),
         center1,
         center2,
-        epa_vert_out[row],
-        epa_vert_index_out[row],
-        epa_face_out[row],
-        epa_pr_out[row],
-        epa_norm2_out[row],
-        epa_horizon_out[row],
+        epa_vert_out[slot],
+        epa_vert_index_out[slot],
+        epa_face_out[slot],
+        epa_pr_out[slot],
+        epa_norm2_out[slot],
+        epa_horizon_out[slot],
         wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
         worldid,
         overflow_out,

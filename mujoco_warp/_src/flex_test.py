@@ -4799,12 +4799,15 @@ class FlexContactParityTest(parameterized.TestCase):
     out = []
     for thread_rows in (False, True):
       d.qpos.assign(qpos)
-      with mock.patch.object(collision_flex, "_flex_threads", lambda d: 2 if thread_rows else d.naccdmax):
-        # (a block of 2 threads, a row each, striding over the flex pairs and elements)
+      with mock.patch.object(collision_flex, "_flex_threads", lambda d: 3 if thread_rows else d.naccdmax):
+        # (a block of 3 threads, a row each, striding over the flex pairs and elements)
         if thread_rows:
           self.assertLess(collision_flex._allocate_flex_workspace(m, d).epa_vert.shape[0], d.naccdmax)
         mjw.kinematics(m, d)
         mjw.flex(m, d)
+        d.contact.geom.fill_(-1)
+        d.contact.dist.fill_(wp.inf)
+        d.contact.worldid.fill_(-1)
         mjw.collision(m, d)
       n = d.nacon.numpy()[0]
       geom, dist, w = d.contact.geom.numpy()[:n], d.contact.dist.numpy()[:n], d.contact.worldid.numpy()[:n]
