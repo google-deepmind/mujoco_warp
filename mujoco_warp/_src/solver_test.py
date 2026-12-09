@@ -4825,7 +4825,7 @@ class CompactSolverTest(parameterized.TestCase):
           <flexcomp name="sheet" type="grid" count="9 9 1" spacing="0.05 0.05 0.05"
                     pos="0 0 0.015" dim="2" mass="0.5">
             <contact selfcollide="none" passive="true"/>
-            <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="both"/>
+            <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
           {spheres}
         </worldbody>
@@ -4998,7 +4998,7 @@ class CompactSolverTest(parameterized.TestCase):
           <flexcomp name="sheet" type="grid" count="14 14 1" spacing="0.05 0.05 0.05"
                     pos="0 0 0.2" dim="2" mass="0.5">
             <contact selfcollide="none" passive="false"/>
-            <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="both"/>
+            <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
         </worldbody>
       </mujoco>
@@ -5121,7 +5121,7 @@ class CompactSolverTest(parameterized.TestCase):
           <flexcomp name="sheet" type="grid" count="9 9 1" spacing="0.05 0.05 0.05"
                     pos="0 0 {0.015 if passive else 0.25}" dim="2" mass="0.5">
             <contact selfcollide="none" passive="{passive_str}"/>
-            <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="both"/>
+            <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
           {spheres}
         </worldbody>

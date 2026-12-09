@@ -5210,6 +5210,7 @@ def _mark_h_tile_pattern_efc(
       if wp.static(PERMUTED):
         col_a = h_perm[col_a]
       ta = col_a // wp.static(TILE_SIZE)
+      # Partial dedup when PERMUTED splits tile-contiguous columns; writes below are idempotent
       if ta == prev_ta:
         continue
       prev_ta = ta
