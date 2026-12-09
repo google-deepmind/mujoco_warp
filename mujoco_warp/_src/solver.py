@@ -1202,6 +1202,8 @@ def linesearch_iterative_kernel_func(
       ctx_problem_list): a group's rows, classified by type (merged groups are not in class order),
       and its DOFs, a range of a world's island-ordered rows.
   """
+  if island and (fuse_jv or update_efc):
+    raise ValueError("The linesearch over island groups takes J search and updates no row forces.")
   LS_ITERATIONS = ls_iterations
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   FUSE_JV = fuse_jv
@@ -1542,8 +1544,11 @@ def linesearch_iterative_kernel_func(
       newton_decrement = ctx_newton_decrement_in[worldid]
       if wp.static(ISLAND):
         # the decrement at the factorization: the gradient is grad_scale times its own since
-        newton_decrement *= grad_scale * grad_scale
-      p0 = wp.vec3(0.0, -math.safe_div(newton_decrement, grad_scale), math.safe_div(newton_decrement, grad_scale * grad_scale))
+        p0 = wp.vec3(0.0, -newton_decrement * grad_scale, newton_decrement)
+      else:
+        p0 = wp.vec3(
+          0.0, -math.safe_div(newton_decrement, grad_scale), math.safe_div(newton_decrement, grad_scale * grad_scale)
+        )
       rows_cost = initial6_sum[5]
       rows_hessian = p0[2] - 2.0 * ctx_quad_gauss[2]
     else:
@@ -3674,7 +3679,8 @@ def _update_qfrc_constraint(
       outputs=[d.qfrc_constraint, ctx.grad if write_grad else None],
     )
 
-  if _hold_sleeping(m, d):
+  # inverse dynamics keeps the rows' forces on sleeping DOFs unless discrete (as mj_invConstraint)
+  if _hold_sleeping(m, d) and (isinstance(ctx, SolverContext) or m.opt.integrator == types.IntegratorType.DISCRETE):
     wp.launch(
       derivative.zero_sleeping_dofs,
       dim=(d.nworld, m.nv),
@@ -9145,7 +9151,8 @@ def _mul_m(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, r
     derivative.eff_mul_m(m, d, res, vec, skip=skip, efm_con=ctx.efm_con, flex_scratch=ctx.flex_scratch)
     return
   support.mul_m(m, d, res, vec, skip=skip)
-  if _hold_sleeping(m, d):
+  # not for inverse dynamics, which takes the rows as they are (as mj_invConstraint)
+  if isinstance(ctx, SolverContext) and _hold_sleeping(m, d):
     # the frozen M of sleeping trees must not reach the sums over all DOFs
     wp.launch(derivative.zero_sleeping_dofs, dim=(d.nworld, m.nv), inputs=[m.dof_treeid, d.tree_awake], outputs=[res])
 
