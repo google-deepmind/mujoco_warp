@@ -614,7 +614,8 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
 
       for i in range(3):
         if i < nrow:
-          efc_J_rowadr_out[worldid, efcid + i] = rowadr + i * rownnz
+          # a row without storage keeps the address the layout gave it
+          efc_J_rowadr_out[worldid, efcid + i] = wp.where(empty, rowadr, rowadr + i * rownnz)
           efc_J_rownnz_out[worldid, efcid + i] = wp.where(empty, 0, rownnz)
 
       # compute J and colind
@@ -1721,7 +1722,8 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
 
       for i in range(6):
         if i < nrow:
-          efc_J_rowadr_out[worldid, efcid + i] = rowadr + i * rownnz
+          # a row without storage keeps the address the layout gave it
+          efc_J_rowadr_out[worldid, efcid + i] = wp.where(empty, rowadr, rowadr + i * rownnz)
           efc_J_rownnz_out[worldid, efcid + i] = wp.where(empty, 0, rownnz)
 
       # compute J and colind
@@ -3467,7 +3469,7 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
       if srow < 0:
         for dim in range(ndim):
           efcid = base_efcid + dim
-          efc_J_rowadr_out[worldid, efcid] = rowadr + dim * rownnz
+          efc_J_rowadr_out[worldid, efcid] = wp.where(empty, rowadr, rowadr + dim * rownnz)
           efc_J_rownnz_out[worldid, efcid] = wp.where(empty, 0, rownnz)
 
   return kernel
