@@ -2150,10 +2150,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       parent = colmask[tk].bit_length() - 1
       colmask[parent] |= colmask[tk] & ((1 << parent) - 1)
   m.M_tile_full = all(colmask[tk] == (1 << tk) - 1 for tk in range(ntiles_nv))
-  if m.M_tile_full and has_h_perm:
-    has_h_perm = False
-    h_perm = np.arange(mjm.nv, dtype=np.int32)
-    h_invperm = h_perm
   m.h_perm = h_perm
   m.h_invperm = h_invperm
   m.has_h_perm = has_h_perm
@@ -2620,6 +2616,7 @@ def _compute_h_perm(
           b1 = int(mjm.flex_vertbodyid[vadr + int(mjm.flex_edge[e, 1])])
           dofs = []
           for b in (b0, b1):
+            b = int(mjm.body_weldid[b]) if b > 0 else 0
             if b > 0 and int(mjm.body_dofnum[b]) > 0:
               d_idx = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
               while d_idx >= 0:
@@ -2641,6 +2638,7 @@ def _compute_h_perm(
         b2 = int(mjm.site_bodyid[o2]) if is_site and o2 >= 0 else o2
         dofs_set: set[int] = set()
         for b in (b1, b2):
+          b = int(mjm.body_weldid[b]) if b > 0 else 0
           if b > 0 and int(mjm.body_dofnum[b]) > 0:
             d_idx = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
             while d_idx >= 0:

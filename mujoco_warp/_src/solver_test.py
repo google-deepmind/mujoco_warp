@@ -6563,6 +6563,12 @@ class ProximalSolverTest(parameterized.TestCase):
     passive_attr = ' passive="true"' if integrator == "discrete" else ""
     sleep_flag = '<flag sleep="enable"/>' if sleep else ""
     rf_physics = '<elasticity young="1e4" poisson="0.3"/>' if sleep else '<edge equality="true"/>'
+    sleeper = (
+      '<body name="sleep_box" pos="1 0 .05" sleep="init">'
+      '<freejoint/><geom type="box" size=".05 .05 .05" mass=".5"/></body>'
+      if sleep
+      else ""
+    )
     return f"""
       <mujoco>
         <option cone="{cone}" integrator="{integrator}" solver="Newton" impratio="5">
@@ -6598,6 +6604,7 @@ class ProximalSolverTest(parameterized.TestCase):
             <freejoint/>
             <geom type="box" size=".05 .05 .05" mass=".5" condim="4"/>
           </body>
+          {sleeper}
         </worldbody>
         <equality>
           <joint joint1="right" joint2="left"/>
@@ -6694,6 +6701,9 @@ class ProximalSolverTest(parameterized.TestCase):
     for inplace_cholesky in (True, False):
       d_p = _make_batched_data()
       d_n = _make_batched_data()
+      for d_cur in (d_p, d_n):
+        d_cur.qacc.fill_(wp.inf)
+        d_cur.qfrc_constraint.fill_(wp.inf)
       ctx_p = solver.create_solver_context(m, d_p, inplace_cholesky=inplace_cholesky)
       ctx_n = solver.create_solver_context(m_unperm, d_n, inplace_cholesky=inplace_cholesky)
       solver._solve(m, d_p, ctx_p)
@@ -6704,8 +6714,8 @@ class ProximalSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(d_p.qfrc_constraint.numpy(), d_n.qfrc_constraint.numpy(), rtol=1e-4, atol=1e-4 * qfrc_scale)
 
     # Check eff_solve_newton parity under discrete integrator.
-    qacc_p = wp.empty_like(d_perm.qacc_smooth)
-    qacc_n = wp.empty_like(d_nat.qacc_smooth)
+    qacc_p = wp.full_like(d_perm.qacc_smooth, wp.inf)
+    qacc_n = wp.full_like(d_nat.qacc_smooth, wp.inf)
     solver.eff_solve_newton(m, d_perm, qacc_p)
     solver.eff_solve_newton(m_unperm, d_nat, qacc_n)
     eff_scale = max(1.0, float(np.abs(qacc_n.numpy()).max()))
@@ -6740,19 +6750,27 @@ class ProximalSolverTest(parameterized.TestCase):
     ctx_v = solver.create_solver_context(m, d_perm, inplace_cholesky=False)
     ctx_v.h_tile_nz = wp.empty((d_perm.nworld, ntiles, ntiles), dtype=int)
     solver.init_context(m, d_perm, ctx_v, grad=True)
-    for mask in ("h_row_mask", "h_col_mask"):
-      s_arr = getattr(ctx_s, mask).numpy()
-      v_arr = getattr(ctx_v, mask).numpy()
-      np.testing.assert_array_equal(s_arr & v_arr, v_arr, err_msg=mask)
+    for name, s_mask, v_mask in (
+      ("h_row_mask", ctx_s.h_row_mask, ctx_v.h_row_mask),
+      ("h_col_mask", ctx_s.h_col_mask, ctx_v.h_col_mask),
+    ):
+      s_arr = s_mask.numpy()
+      v_arr = v_mask.numpy()
+      np.testing.assert_array_equal(s_arr & v_arr, v_arr, err_msg=name)
     self.assertTrue(np.all(ctx_s.h_tile_is_diag.numpy() <= ctx_v.h_tile_is_diag.numpy()))
 
-    # Direct pyramidal solve parity.
+    # Direct pyramidal solve parity (clear warmstart so incremental updates and skip_unchanged run).
     d_p = mjw.put_data(mjm, mjd)
     d_n = mjw.put_data(mjm, mjd)
+    for d_cur in (d_p, d_n):
+      d_cur.qacc_warmstart.zero_()
+      d_cur.qacc.fill_(wp.inf)
+      d_cur.qfrc_constraint.fill_(wp.inf)
     ctx_p = solver.create_solver_context(m, d_p, inplace_cholesky=False)
     ctx_n = solver.create_solver_context(m_unperm, d_n, inplace_cholesky=False)
     solver._solve(m, d_p, ctx_p)
     solver._solve(m_unperm, d_n, ctx_n)
+    self.assertTrue(np.all(d_p.solver_niter.numpy() > 1))
     qacc_scale = max(1.0, float(np.abs(d_n.qacc.numpy()).max()))
     np.testing.assert_allclose(d_p.qacc.numpy(), d_n.qacc.numpy(), rtol=1e-4, atol=1e-4 * qacc_scale)
     qfrc_scale = max(1.0, float(np.abs(d_n.qfrc_constraint.numpy()).max()))
@@ -6765,9 +6783,37 @@ class ProximalSolverTest(parameterized.TestCase):
     )
     d_cp = mjw.put_data(mjm, mjd, nvmax=m.nv - 16)
     d_cn = mjw.put_data(mjm, mjd, nvmax=m.nv - 16)
+    for d_cur in (d_cp, d_cn):
+      d_cur.qacc.fill_(wp.inf)
+      d_cur.qfrc_constraint.fill_(wp.inf)
     solver.solve_compact(m_det, d_cp)
     solver.solve_compact(m_unperm_det, d_cn)
     np.testing.assert_allclose(d_cp.qacc.numpy(), d_cn.qacc.numpy(), rtol=1e-5, atol=1e-5)
+
+    # Discrete + sleep parity with at least one asleep tree (exercises _mask_sleeping_h permuted).
+    xml_ds = self._make_h_perm_xml("discrete", "elliptic", sleep=True)
+    mjm_ds, mjd_ds, m_ds, _ = test_data.fixture(xml=xml_ds)
+    self.assertTrue(m_ds.has_h_perm)
+    mjd_ds.ctrl[:] = [0.05, 0.04]
+    for _ in range(3):
+      mujoco.mj_step(mjm_ds, mjd_ds)
+    mujoco.mj_forward(mjm_ds, mjd_ds)
+    self.assertGreater(mjd_ds.nefc, 0)
+    m_ds_unperm = self._unpermuted_model(mjm_ds, m_ds)
+    d_sp = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
+    d_sn = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
+    self.assertTrue(np.any(d_sp.tree_awake.numpy() == 0))
+    for d_cur in (d_sp, d_sn):
+      d_cur.qacc.fill_(wp.inf)
+      d_cur.qfrc_constraint.fill_(wp.inf)
+    ctx_sp = solver.create_solver_context(m_ds, d_sp, inplace_cholesky=False)
+    ctx_sn = solver.create_solver_context(m_ds_unperm, d_sn, inplace_cholesky=False)
+    solver._solve(m_ds, d_sp, ctx_sp)
+    solver._solve(m_ds_unperm, d_sn, ctx_sn)
+    qacc_scale = max(1.0, float(np.abs(d_sn.qacc.numpy()).max()))
+    np.testing.assert_allclose(d_sp.qacc.numpy(), d_sn.qacc.numpy(), rtol=1e-4, atol=1e-4 * qacc_scale)
+    qfrc_scale = max(1.0, float(np.abs(d_sn.qfrc_constraint.numpy()).max()))
+    np.testing.assert_allclose(d_sp.qfrc_constraint.numpy(), d_sn.qfrc_constraint.numpy(), rtol=1e-4, atol=1e-4 * qfrc_scale)
 
 
 if __name__ == "__main__":

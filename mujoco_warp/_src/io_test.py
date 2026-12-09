@@ -3888,13 +3888,14 @@ class IOTest(parameterized.TestCase):
 
   def test_h_perm_rigid_last_and_gate(self):
     """Tests static rigid-last RCM H permutation, pinned-vertex classification, and gate."""
-    pinned_flex_xml = """
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
       <mujoco>
-        <option cone="elliptic" integrator="discrete" solver="Newton"/>
+        <option cone="elliptic" integrator="discrete"/>
         <worldbody>
           <geom type="plane" size="2 2 .1"/>
           <body name="hand" pos="0 0 .5">
-            <joint name="lift" type="slide" axis="0 0 1"/>
+            <joint name="lift" type="slide"/>
             <geom type="box" size=".1 .05 .02" mass="1"/>
             <body name="right_gripper" pos=".1 0 -.1">
               <joint name="right" type="slide" axis="-1 0 0"/>
@@ -3924,9 +3925,8 @@ class IOTest(parameterized.TestCase):
           <joint joint1="right" joint2="left"/>
         </equality>
       </mujoco>
-    """
-    mjm = mujoco.MjModel.from_xml_string(pinned_flex_xml)
-    m = put_model(mjm)
+      """
+    )
     self.assertGreater(m.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
     self.assertTrue(m.has_h_perm)
 
@@ -3947,10 +3947,10 @@ class IOTest(parameterized.TestCase):
     self.assertTrue(np.all(h_perm[flex_dofs] >= len(rigid_dofs)))
 
     # A regular strip flex already ordered along its length does not pass the 0.85 tile-GEMM gate.
-    mjm_strip = mujoco.MjModel.from_xml_string(
-      """
+    _, _, m_strip, _ = test_data.fixture(
+      xml="""
       <mujoco>
-        <option integrator="discrete" solver="Newton"/>
+        <option integrator="discrete"/>
         <worldbody>
           <flexcomp name="strip" type="grid" count="20 2 1" spacing=".05 .05 .05" dim="2" mass=".5">
             <elasticity young="1e4" poisson="0.3"/>
@@ -3959,7 +3959,6 @@ class IOTest(parameterized.TestCase):
       </mujoco>
       """
     )
-    m_strip = put_model(mjm_strip)
     self.assertGreater(m_strip.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
     self.assertFalse(m_strip.has_h_perm)
     np.testing.assert_array_equal(m_strip.h_perm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
@@ -3967,17 +3966,16 @@ class IOTest(parameterized.TestCase):
 
     # Non-flex model (nv > 96) stays identity.
     links = "".join('<body><joint axis="0 1 0"/><geom size=".1"/>' for _ in range(36)) + "</body>" * 36
-    mjm_rigid = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{links}{links}{links}</worldbody></mujoco>")
-    m_rigid = put_model(mjm_rigid)
+    _, _, m_rigid, _ = test_data.fixture(xml=f"<mujoco><worldbody>{links}{links}{links}</worldbody></mujoco>")
     self.assertGreater(m_rigid.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
     self.assertFalse(m_rigid.has_h_perm)
     np.testing.assert_array_equal(m_rigid.h_perm.numpy(), np.arange(m_rigid.nv, dtype=np.int32))
 
     # Small flex (nv <= 96) stays identity.
-    mjm_small = mujoco.MjModel.from_xml_string(
-      """
+    _, _, m_small, _ = test_data.fixture(
+      xml="""
       <mujoco>
-        <option integrator="discrete" solver="Newton"/>
+        <option integrator="discrete"/>
         <worldbody>
           <flexcomp name="f" type="box" count="3 3 3" spacing=".05 .05 .05" dim="3" mass=".5">
             <edge equality="true"/>
@@ -3986,7 +3984,6 @@ class IOTest(parameterized.TestCase):
       </mujoco>
       """
     )
-    m_small = put_model(mjm_small)
     self.assertLessEqual(m_small.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
     self.assertFalse(m_small.has_h_perm)
     np.testing.assert_array_equal(m_small.h_perm.numpy(), np.arange(m_small.nv, dtype=np.int32))
