@@ -55,6 +55,7 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
+from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
@@ -404,8 +405,8 @@ def _convex_witness(geomtype0: int, geomtype1: int, multiccd: bool = False):
     )
     if wp.static(capsule_cap):
       if closest_idx >= 0:
-        cap_dim, cap_index, _vertices = collision_gjk._feature_dim(
-          _get_face_verts(epa_face_in[rowid, closest_idx]), epa_vert_index_in[rowid], epa_vert_in[rowid], 1
+        cap_dim, cap_index = collision_gjk._feature_dim(
+          _get_face_verts(epa_face_in[rowid, closest_idx]), epa_vert_index_in[rowid], 1
         )
         if cap_dim == 1:
           clip = _capsule_cap_feature(
@@ -626,8 +627,12 @@ def _hfield_witness(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_polynum: wp.array[int],
   mesh_polyadr: wp.array[int],
   mesh_polynormal: wp.array[wp.vec3],
@@ -645,6 +650,7 @@ def _hfield_witness(
   pair_geom1: wp.array[int],
   pair_geom2: wp.array[int],
   pair_gap: wp.array2d[float],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
@@ -740,9 +746,14 @@ def _hfield_witness(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     hfield_size,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geomtype2,
@@ -761,8 +772,12 @@ def _hfield_witness(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_polynum,
     mesh_polyadr,
     mesh_polynormal,
@@ -772,6 +787,7 @@ def _hfield_witness(
     mesh_polymapadr,
     mesh_polymapnum,
     mesh_polymap,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geoms,
@@ -1437,8 +1453,12 @@ def hfield_contact_witness(m: Model, d_out: Data, ctx: CollisionBackwardContext)
       m.mesh_vertadr,
       m.mesh_vertnum,
       m.mesh_graphadr,
+      m.mesh_hullvertadr,
       m.mesh_vert,
       m.mesh_graph,
+      m.mesh_hullblk,
+      m.mesh_hulledge_vert,
+      m.mesh_hulledge_id,
       m.mesh_polynum,
       m.mesh_polyadr,
       m.mesh_polynormal,
@@ -1456,6 +1476,7 @@ def hfield_contact_witness(m: Model, d_out: Data, ctx: CollisionBackwardContext)
       m.pair_geom1,
       m.pair_geom2,
       m.pair_gap,
+      m.mesh_graphvert,
       d_out.geom_xpos,
       d_out.geom_xquat,
       d_out.contact.dist,

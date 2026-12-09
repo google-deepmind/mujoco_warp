@@ -39,6 +39,7 @@ from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec10
+from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
 
 wp.set_module_options({"enable_backward": True})
@@ -306,8 +307,12 @@ def _prepare_features(rigid: bool):
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
     mesh_polyvertadr: wp.array[int],
@@ -316,6 +321,7 @@ def _prepare_features(rigid: bool):
     mesh_polymapadr: wp.array[int],
     mesh_polymapnum: wp.array[int],
     mesh_polymap: wp.array[int],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -391,6 +397,11 @@ def _prepare_features(rigid: bool):
         g0.vertadr = mesh_vertadr[mesh]
         g0.vertnum = mesh_vertnum[mesh]
         g0.graphadr = mesh_graphadr[mesh]
+        g0.hullvertadr = mesh_hullvertadr[mesh]
+        g0.hullblk = mesh_hullblk
+        g0.hulledge_vert = mesh_hulledge_vert
+        g0.hulledge_id = mesh_hulledge_id
+        g0.graphvert = mesh_graphvert
         g0.vert = mesh_vert
         g0.graph = mesh_graph
         g0.mesh_polyadr = mesh_polyadr[mesh]
@@ -539,8 +550,12 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
         m.mesh_vertadr,
         m.mesh_vertnum,
         m.mesh_graphadr,
+        m.mesh_hullvertadr,
         m.mesh_vert,
         m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
         m.mesh_polyadr,
         m.mesh_polynormal,
         m.mesh_polyvertadr,
@@ -549,6 +564,7 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
         m.mesh_polymapadr,
         m.mesh_polymapnum,
         m.mesh_polymap,
+        m.mesh_graphvert,
         d.geom_xpos,
         d.geom_xquat,
         d.flexvert_xpos,
