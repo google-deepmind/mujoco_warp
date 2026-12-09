@@ -2282,7 +2282,7 @@ def epa_kernel_builder(
 def _convex_pair_bucket(geom_type: wp.array[int], candidate: wp.vec2i, eligible: wp.uint64) -> int:
   # Broadphase has already ordered the candidate by geom type.
   bucket = upper_trid_index(wp.static(len(GeomType)), geom_type[candidate[0]], geom_type[candidate[1]])
-  if (eligible & (wp.uint64(1) << wp.uint64(bucket))) != wp.uint64(0):
+  if bucket >= 0 and bucket < 64 and (eligible & (wp.uint64(1) << wp.uint64(bucket))) != wp.uint64(0):
     return bucket
   return -1
 
@@ -2404,6 +2404,7 @@ def _pack_convex_pairs(m: Model, d: Data, ctx: CollisionContext, pair_types: tup
 
   block_dim = 1 if d.ncollision.device.is_cpu else _PACK_BLOCK_DIM
   num_blocks = (d.naconmax + block_dim - 1) // block_dim
+  assert all(0 <= bucket < 64 for _, _, bucket in pair_types)
   eligible = wp.uint64(sum(1 << bucket for _, _, bucket in pair_types))
   inputs = [m.geom_type, d.ncollision, ctx.collision_pair, eligible]
   wp.launch_tiled(
