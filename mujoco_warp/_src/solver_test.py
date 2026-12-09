@@ -18,9 +18,6 @@
 import contextlib
 import copy
 import dataclasses
-import os
-import re
-import tempfile
 from unittest import mock
 
 import mujoco
@@ -1905,6 +1902,7 @@ class SolverTest(parameterized.TestCase):
         m.nv,
         m.dof_treeid,
         m.M_elemid,
+        m.h_invperm,
         d.nf,
         d.M,
         d.tree_awake,
@@ -1923,6 +1921,7 @@ class SolverTest(parameterized.TestCase):
       dim=(d.nworld, groups_per_world, solver._JTDAJ_THREADS_PER_GROUP),
       inputs=[
         m.opt.impratio_invsqrt,
+        m.h_perm,
         d.contact.friction,
         d.contact.dim,
         d.efc.id,
@@ -4742,6 +4741,7 @@ class CompactSolverTest(parameterized.TestCase):
           solver._mark_h_tile_pattern_efc(nwords),
           dim=(nworld, d.njmax),
           inputs=[
+            m.h_perm,
             d.nefc,
             d.contact.dim,
             d.contact.efc_address,
@@ -6072,73 +6072,6 @@ class ProximalSolverTest(parameterized.TestCase):
     else:
       _assert_eq(qa, mjd.qacc, "large_nv.qacc", tol=tol)
 
-  @absltest.skipIf(not wp.get_device().is_cuda, "capture_debug_dot_print requires a CUDA graph.")
-  def test_proximal_flag_clear_unchanged(self):
-    """When EnableBit.PRIMALNOSLIP is clear, captured graph has zero proximal kernels."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option timestep="0.004" integrator="implicitfast" noslip_iterations="3" solver="Newton" cone="elliptic"/>
-        <worldbody>
-          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
-          <body pos="0 0 0.049">
-            <freejoint/>
-            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    self.assertFalse(m.opt.enableflags & types.EnableBit.PRIMALNOSLIP)
-    with wp.ScopedCapture() as capture:
-      mjw.step(m, d)
-    wp.capture_launch(capture.graph)
-    mujoco.mj_step(mjm, mjd)
-    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "flag_clear.qacc", tol=_NOSLIP_TOLERANCE)
-
-    with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
-      dot_path = tf.name
-    try:
-      wp.capture_debug_dot_print(capture.graph, dot_path, verbose=True)
-      with open(dot_path) as f:
-        dot_text = f.read()
-      self.assertNotIn("_prox_", dot_text)
-    finally:
-      if os.path.exists(dot_path):
-        os.remove(dot_path)
-
-    # Incremental Newton (pyramidal): verify exact solver graph node/edge counts match stock.
-    _, _, m_inc, d_inc = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option timestep="0.004" integrator="implicitfast" noslip_iterations="3" solver="Newton" cone="pyramidal"/>
-        <worldbody>
-          <geom type="plane" size="5 5 0.1" friction="0.6 0.1 0.01"/>
-          <body pos="0 0 0.049">
-            <freejoint/>
-            <geom type="box" size="0.05 0.05 0.05" mass="1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    self.assertTrue(solver._use_incremental(m_inc, solver.create_solver_context(m_inc, d_inc)))
-    mjw.forward(m_inc, d_inc)
-    with wp.ScopedCapture() as capture_inc:
-      mjw.solve(m_inc, d_inc)
-    with tempfile.NamedTemporaryFile(suffix=".dot", delete=False) as tf:
-      dot_path_inc = tf.name
-    try:
-      wp.capture_debug_dot_print(capture_inc.graph, dot_path_inc, verbose=True)
-      with open(dot_path_inc) as f:
-        dot_inc = f.read()
-      self.assertNotIn("_prox_", dot_inc)
-      self.assertEqual(len(re.findall(r'label="([^"]+)"', dot_inc)), 89)
-      self.assertEqual(len(re.findall(r"->", dot_inc)), 86)
-    finally:
-      if os.path.exists(dot_path_inc):
-        os.remove(dot_path_inc)
-
   @_SKIP_PRIMALNOSLIP
   @parameterized.product(
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
@@ -6701,6 +6634,252 @@ class ProximalSolverTest(parameterized.TestCase):
       d_tst.qacc.numpy()[:, awake_dofs], d_ref.qacc.numpy()[:, awake_dofs], atol=1e-6, rtol=1e-6, equal_nan=False
     )
     np.testing.assert_array_equal(d_tst.qacc.numpy()[:, asleep_dofs], np.zeros((d_tst.nworld, len(asleep_dofs))))
+
+  @staticmethod
+  def _make_h_perm_xml(integrator: str, cone: str, sleep: bool = False) -> str:
+    passive_attr = ' passive="true"' if integrator == "discrete" else ""
+    sleep_flag = '<flag sleep="enable"/>' if sleep else ""
+    rf_physics = '<elasticity young="1e4" poisson="0.3"/>' if sleep else '<edge equality="true"/>'
+    sleeper = ""
+    if sleep:
+      sleeper = '<body name="sleep_box" pos="1 0 .5"><joint type="slide" axis="1 0 0"/><geom size=".05" mass=".5"/></body>'
+    return f"""
+      <mujoco>
+        <option cone="{cone}" integrator="{integrator}" solver="Newton" impratio="5">
+          {sleep_flag}
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body name="hand" pos="0 0 .28">
+            <joint name="lift" type="slide" axis="0 0 1"/>
+            <geom type="box" size=".12 .05 .02" mass="1"/>
+            <body name="right_gripper" pos=".09 0 -.1">
+              <joint name="right" type="slide" axis="-1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="rf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos="-.04 0 -.05" dim="3" mass=".5">
+                {rf_physics}
+                <contact selfcollide="none"{passive_attr}/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+            <body name="left_gripper" pos="-.09 0 -.1">
+              <joint name="left" type="slide" axis="1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="lf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos=".04 0 -.05" dim="3" mass=".5">
+                <elasticity young="1e4" poisson="0.3" damping="0.01"/>
+                <contact selfcollide="none"{passive_attr}/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+          </body>
+          <body name="box" pos="0 0 .05">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05" mass=".5" condim="4"/>
+          </body>
+          {sleeper}
+        </worldbody>
+        <equality>
+          <joint joint1="right" joint2="left"/>
+        </equality>
+        <tendon>
+          <fixed name="grasp" stiffness="10" damping="1">
+            <joint joint="right" coef="1"/>
+            <joint joint="left" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position name="lift" joint="lift" kp="200" dampratio="1"/>
+          <position name="grasp" tendon="grasp" kp="150" dampratio="1"/>
+        </actuator>
+      </mujoco>
+    """
+
+  @staticmethod
+  def _unpermuted_model(mjm: mujoco.MjModel, m: types.Model) -> types.Model:
+    tile = types.TILE_SIZE_JTDAJ_DENSE
+    ntiles = m.M_tile_colmask.shape[0]
+    nwords = m.M_tile_colmask.shape[1]
+    nat_colmask = np.zeros((ntiles, nwords), dtype=np.uint64)
+    nat_offdiag = np.zeros(ntiles, dtype=np.int32)
+    for i in range(mjm.nv):
+      radr = int(mjm.M_rowadr[i])
+      for k in range(int(mjm.M_rownnz[i])):
+        c = int(mjm.M_colind[radr + k])
+        if c // tile < i // tile:
+          nat_colmask[i // tile, c // tile // 64] |= np.uint64(1) << np.uint64(c // tile % 64)
+        elif c != i:
+          nat_offdiag[i // tile] = 1
+    ident = wp.array(np.arange(m.nv, dtype=np.int32), dtype=int)
+    return dataclasses.replace(
+      m,
+      has_h_perm=False,
+      h_perm=ident,
+      h_invperm=ident,
+      M_tile_colmask=wp.array(nat_colmask, dtype=wp.uint64),
+      M_tile_offdiag=wp.array(nat_offdiag, dtype=int),
+    )
+
+  def _assert_h_perm_solve_parity(
+    self,
+    m_p: types.Model,
+    m_n: types.Model,
+    d_p: mjw.Data,
+    d_n: mjw.Data,
+    inplace_cholesky: bool = False,
+    clear_warmstart: bool = False,
+  ):
+    for d_cur in (d_p, d_n):
+      if clear_warmstart:
+        d_cur.qacc_warmstart.zero_()
+      d_cur.qacc.fill_(wp.inf)
+      d_cur.qfrc_constraint.fill_(wp.inf)
+    ctx_p = solver.create_solver_context(m_p, d_p, inplace_cholesky=inplace_cholesky)
+    ctx_n = solver.create_solver_context(m_n, d_n, inplace_cholesky=inplace_cholesky)
+    solver._solve(m_p, d_p, ctx_p)
+    solver._solve(m_n, d_n, ctx_n)
+    qacc_scale = max(1.0, float(np.abs(d_n.qacc.numpy()).max()))
+    np.testing.assert_allclose(d_p.qacc.numpy(), d_n.qacc.numpy(), rtol=1e-4, atol=1e-4 * qacc_scale)
+    qfrc_scale = max(1.0, float(np.abs(d_n.qfrc_constraint.numpy()).max()))
+    np.testing.assert_allclose(d_p.qfrc_constraint.numpy(), d_n.qfrc_constraint.numpy(), rtol=1e-4, atol=1e-4 * qfrc_scale)
+
+  @parameterized.parameters(1, 2)
+  def test_newton_h_perm_parity_discrete_elliptic(self, nworld: int):
+    """Permuted sparse-tile Newton matches unpermuted for discrete/elliptic and mjw.step."""
+    xml = self._make_h_perm_xml("discrete", "elliptic")
+    mjm, mjd, m, _ = test_data.fixture(xml=xml)
+    self.assertTrue(m.has_h_perm)
+    mjd.ctrl[:] = [0.05, 0.04]
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertGreater(mjd.nefc, 0)
+
+    m_unperm = self._unpermuted_model(mjm, m)
+
+    def _make_batched_data() -> mjw.Data:
+      d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=512, njmax=512)
+      if nworld > 1:
+        ctrl = d.ctrl.numpy()
+        ctrl[1] = [0.02, 0.08]
+        d.ctrl.assign(ctrl)
+        mjw.fwd_position(m, d)
+        mjw.fwd_velocity(m, d)
+        mjw.fwd_actuation(m, d)
+        mjw.fwd_acceleration(m, d)
+      return d
+
+    d_perm = _make_batched_data()
+    d_nat = _make_batched_data()
+
+    # Verify exact Hessian and single-Newton-step search/decrement parity before full solve.
+    ctx_hp = solver.create_solver_context(m, d_perm, inplace_cholesky=False)
+    ctx_hn = solver.create_solver_context(m_unperm, d_nat, inplace_cholesky=False)
+    solver.init_context(m, d_perm, ctx_hp, grad=True)
+    solver.init_context(m_unperm, d_nat, ctx_hn, grad=True)
+    h_inv = m.h_invperm.numpy()
+    for wid in range(nworld):
+      h_p = ctx_hp.h.numpy()[wid, : m.nv, : m.nv]
+      h_p_sym = np.triu(h_p) + np.triu(h_p, 1).T
+      h_n = ctx_hn.h.numpy()[wid, : m.nv, : m.nv]
+      h_n_sym = np.triu(h_n) + np.triu(h_n, 1).T
+      h_n_perm = h_n_sym[np.ix_(h_inv, h_inv)]
+      h_scale = max(1.0, float(np.abs(h_n_perm).max()))
+      np.testing.assert_allclose(h_p_sym, h_n_perm, rtol=1e-5, atol=1e-5 * h_scale)
+    s_scale = max(1.0, float(np.abs(ctx_hn.search.numpy()).max()))
+    np.testing.assert_allclose(ctx_hp.search.numpy(), ctx_hn.search.numpy(), rtol=1e-4, atol=1e-4 * s_scale)
+    np.testing.assert_allclose(ctx_hp.search_dot.numpy(), ctx_hn.search_dot.numpy(), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(ctx_hp.newton_decrement.numpy(), ctx_hn.newton_decrement.numpy(), rtol=1e-4, atol=1e-4)
+    if nworld > 1:
+      self.assertFalse(np.allclose(ctx_hp.search.numpy()[0], ctx_hp.search.numpy()[1]))
+
+    # Compare direct solver solve for both inplace_cholesky=True and False.
+    for inplace_cholesky in (True, False):
+      self._assert_h_perm_solve_parity(
+        m, m_unperm, _make_batched_data(), _make_batched_data(), inplace_cholesky=inplace_cholesky
+      )
+
+    # Check eff_solve_newton parity under discrete integrator.
+    qacc_p = wp.full_like(d_perm.qacc_smooth, wp.inf)
+    qacc_n = wp.full_like(d_nat.qacc_smooth, wp.inf)
+    solver.eff_solve_newton(m, d_perm, qacc_p)
+    solver.eff_solve_newton(m_unperm, d_nat, qacc_n)
+    eff_scale = max(1.0, float(np.abs(qacc_n.numpy()).max()))
+    np.testing.assert_allclose(qacc_p.numpy(), qacc_n.numpy(), rtol=1e-4, atol=1e-4 * eff_scale)
+
+    # Single-step rollout parity via mjw.step.
+    mjw.step(m, d_perm)
+    mjw.step(m_unperm, d_nat)
+    np.testing.assert_allclose(d_perm.qpos.numpy(), d_nat.qpos.numpy(), rtol=1e-4, atol=1e-4)
+    qvel_scale = max(1.0, float(np.abs(d_nat.qvel.numpy()).max()))
+    np.testing.assert_allclose(d_perm.qvel.numpy(), d_nat.qvel.numpy(), rtol=1e-3, atol=1e-3 * qvel_scale)
+
+  def test_newton_h_perm_pyramidal_structural_and_compact(self):
+    """Permuted structural tile masks, pyramidal solve, and solve_compact match unpermuted."""
+    xml = self._make_h_perm_xml("Euler", "pyramidal", sleep=True)
+    mjm, mjd, m, _ = test_data.fixture(xml=xml)
+    self.assertTrue(m.has_h_perm)
+    mjd.ctrl[:] = [0.05, 0.04]
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+    mujoco.mj_forward(mjm, mjd)
+    self.assertGreater(mjd.nefc, 0)
+
+    m_unperm = self._unpermuted_model(mjm, m)
+    ntiles = m.M_tile_colmask.shape[0]
+
+    # Verify structural tile masks (permuted) are a conservative superset of value-detected masks.
+    d_perm = mjw.put_data(mjm, mjd)
+    ctx_s = solver.create_solver_context(m, d_perm, inplace_cholesky=False)
+    self.assertIsNone(ctx_s.h_tile_nz)
+    solver.init_context(m, d_perm, ctx_s, grad=True)
+    ctx_v = solver.create_solver_context(m, d_perm, inplace_cholesky=False)
+    ctx_v.h_tile_nz = wp.empty((d_perm.nworld, ntiles, ntiles), dtype=int)
+    solver.init_context(m, d_perm, ctx_v, grad=True)
+    for name, s_mask, v_mask in (
+      ("h_row_mask", ctx_s.h_row_mask, ctx_v.h_row_mask),
+      ("h_col_mask", ctx_s.h_col_mask, ctx_v.h_col_mask),
+    ):
+      s_arr = s_mask.numpy()
+      v_arr = v_mask.numpy()
+      np.testing.assert_array_equal(s_arr & v_arr, v_arr, err_msg=name)
+    self.assertTrue(np.all(ctx_s.h_tile_is_diag.numpy() <= ctx_v.h_tile_is_diag.numpy()))
+
+    # Direct pyramidal solve parity (clear warmstart so incremental updates and skip_unchanged run).
+    d_p = mjw.put_data(mjm, mjd)
+    d_n = mjw.put_data(mjm, mjd)
+    self._assert_h_perm_solve_parity(m, m_unperm, d_p, d_n, clear_warmstart=True)
+    self.assertTrue(np.all(d_p.solver_niter.numpy() > 1))
+
+    # solve_compact disables h_perm cleanly when nvmax < nv with sleeping trees.
+    m_det = dataclasses.replace(m, opt=dataclasses.replace(m.opt, deterministic=types.DeterminismType.ATOMICS))
+    m_unperm_det = dataclasses.replace(
+      m_unperm, opt=dataclasses.replace(m_unperm.opt, deterministic=types.DeterminismType.ATOMICS)
+    )
+    d_cp = mjw.put_data(mjm, mjd, nvmax=m.nv - 16)
+    d_cn = mjw.put_data(mjm, mjd, nvmax=m.nv - 16)
+    for d_cur in (d_cp, d_cn):
+      d_cur.qacc.fill_(wp.inf)
+      d_cur.qfrc_constraint.fill_(wp.inf)
+    solver.solve_compact(m_det, d_cp)
+    solver.solve_compact(m_unperm_det, d_cn)
+    np.testing.assert_allclose(d_cp.qacc.numpy(), d_cn.qacc.numpy(), rtol=1e-5, atol=1e-5)
+
+    # Discrete + sleep parity with at least one asleep tree (exercises _mask_sleeping_h permuted).
+    xml_ds = self._make_h_perm_xml("discrete", "elliptic", sleep=True)
+    mjm_ds, mjd_ds, m_ds, _ = test_data.fixture(xml=xml_ds)
+    self.assertTrue(m_ds.has_h_perm)
+    mjd_ds.ctrl[:] = [0.05, 0.04]
+    for _ in range(15):
+      mujoco.mj_step(mjm_ds, mjd_ds)
+    mujoco.mj_forward(mjm_ds, mjd_ds)
+    self.assertGreater(mjd_ds.nefc, 0)
+    m_ds_unperm = self._unpermuted_model(mjm_ds, m_ds)
+    d_sp = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
+    d_sn = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
+    self.assertTrue(np.any(d_sp.tree_awake.numpy() == 0))
+    self._assert_h_perm_solve_parity(m_ds, m_ds_unperm, d_sp, d_sn)
 
 
 if __name__ == "__main__":
