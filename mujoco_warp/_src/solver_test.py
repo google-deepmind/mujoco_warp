@@ -1039,10 +1039,16 @@ class SolverTest(parameterized.TestCase):
       solver._update_constraint_qfrc_gradient_sparse_tiled(m.nv),
       dim=d.nworld,
       inputs=[
+        m.opt.impratio_invsqrt,
         d.ne,
         d.nf,
         d.nefc,
         d.qfrc_smooth,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.efc_address,
+        d.efc.type,
+        d.efc.id,
         d.efc.jtdaj_adr,
         d.efc.jtdaj_nrow,
         d.efc.jtdaj_nblock,
@@ -2182,7 +2188,9 @@ class SolverTest(parameterized.TestCase):
     mujoco.mj_forward(mjm, mjd)
 
     d = mjw.put_data(mjm, mjd)
-    ctx = solver.create_solver_context(m, d)
+    # the rebuild keeps the cone curvature in ctx.h
+    with mock.patch.object(solver, "_incremental_elliptic", return_value=False):
+      ctx = solver.create_solver_context(m, d)
     solver.init_context(m, d, ctx, grad=True)
     jaref = ctx.Jaref.numpy().copy()
 
@@ -3088,6 +3096,158 @@ class SolverTest(parameterized.TestCase):
       _assert_eq(qacc_inc, qacc_full, f"qacc keyframe={keyframe}")
 
     self.assertTrue(total_any_changes, "no state changes detected across any keyframe")
+
+  def test_elliptic_incremental_hessian(self):
+    """The incremental base Hessian plus the cone contacts solves like the rebuild."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 5 .1"/>
+          <body pos="0 0 .095">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+          <body pos=".5 0 .095">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1" condim="4"/>
+          </body>
+          <body pos="1 0 .095">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1" condim="6"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      overrides={"opt.cone": ConeType.ELLIPTIC, "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+    )
+    self.assertTrue(solver._incremental_elliptic(m))
+
+    # sliding boxes have contacts in the cone's middle zone; rising ones turn quadratic in the solve
+    qvel = np.zeros((2, m.nv))
+    qvel[0, 0::6] = 0.5
+    qvel[0, 1::6] = 0.2
+    qvel[1, 2::6] = 0.2
+    d.qvel.assign(qvel)
+    mjw.forward(m, d)
+    # every contact dimension has a contact in the cone's middle zone
+    state = d.efc.state.numpy()
+    nacon = d.nacon.numpy()[0]
+    head = d.contact.efc_address.numpy()[:nacon, 0]
+    cone = state[d.contact.worldid.numpy()[:nacon], head] == types.ConstraintState.CONE
+    self.assertEqual(set(d.contact.dim.numpy()[:nacon][(head >= 0) & cone]), {3, 4, 6})
+
+    # the direction of the first solve against a Hessian assembled in numpy
+    ctx = solver.create_solver_context(m, d)
+    solver.init_context(m, d, ctx, grad=True)
+    h = ctx.h.numpy()[:, : m.nv, : m.nv] + _elliptic_sparse_hessian_reference(m, d, ctx)
+    h = np.triu(h) + np.triu(h, 1).transpose(0, 2, 1)
+    search_ref = -np.linalg.solve(h.astype(np.float64), ctx.grad.numpy()[:, : m.nv, None])[..., 0]
+    np.testing.assert_allclose(ctx.search.numpy()[:, : m.nv], search_ref, rtol=1e-3, atol=1e-3 * np.abs(search_ref).max())
+
+    def iterate(incremental):
+      """Newton direction after an iteration, and the rows that changed the base Hessian."""
+      d.qacc_warmstart.zero_()
+      d.qacc.zero_()
+      with mock.patch.object(solver, "_incremental_elliptic", return_value=incremental):
+        ctx = solver.create_solver_context(m, d)
+        solver.init_context(m, d, ctx, grad=True)
+        ctx.search_unchanged.fill_(False)
+        solver._linesearch(m, d, ctx)
+        if incremental:
+          ctx.quad_changed_count.zero_()
+          ctx.state_changed_count.zero_()
+        solver._update_constraint(m, d, ctx, track_changes=incremental)
+        flips = int(ctx.quad_changed_count.numpy().sum()) if incremental else 0
+        if incremental:
+          solver._update_gradient_incremental(m, d, ctx)
+        else:
+          solver._update_gradient(m, d, ctx)
+      return ctx.search.numpy(), flips
+
+    search_full, _ = iterate(False)
+    search_inc, flips = iterate(True)
+    # rows entered or left the base Hessian
+    self.assertGreater(flips, 0)
+    np.testing.assert_allclose(search_inc, search_full, rtol=1e-3, atol=1e-3 * np.abs(search_full).max())
+
+    def solve(d, incremental, megakernel=True):
+      """A whole solve: worlds without a state change skip, worlds with a cone contact never do."""
+      d.qacc_warmstart.zero_()
+      d.qacc.fill_(wp.inf)
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(solver, "_incremental_elliptic", return_value=incremental))
+        if not megakernel:
+          stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+        mjw.solve(m, d)
+      return d.qacc.numpy(), d.solver_niter.numpy()
+
+    qacc_full, niter_full = solve(d, False)
+    # the megakernel, and one launch per phase with a thread per constraint row
+    for megakernel in (True, False):
+      qacc_inc, niter_inc = solve(d, True, megakernel)
+      np.testing.assert_array_equal(niter_inc, niter_full)
+      np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
+    self.assertFalse(np.allclose(qacc_inc[0], qacc_inc[1]))
+
+    # a context without the incremental base keeps the rebuild, also in the megakernel's place
+    with mock.patch.object(solver, "_incremental_elliptic", return_value=False):
+      ctx = solver.create_solver_context(m, d, inplace_cholesky=True)
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    solver.solve(m, d, ctx=ctx)
+    np.testing.assert_array_equal(d.solver_niter.numpy(), niter_full)
+    np.testing.assert_allclose(d.qacc.numpy(), qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
+
+    # enough worlds for the launch that fuses the constraint update with the gradient
+    if wp.get_device().is_cuda:
+      nworld = 4 * wp.get_device().sm_count
+      d = mjw.put_data(mjm, mjd, nworld=nworld)
+      d.qvel.assign(np.tile(qvel, (nworld // 2, 1)))
+      mjw.forward(m, d)
+      qacc_full, niter_full = solve(d, False)
+      fused = solver._update_constraint_qfrc_gradient_sparse_tiled
+      with mock.patch.object(solver, "_update_constraint_qfrc_gradient_sparse_tiled", wraps=fused) as fused_mock:
+        qacc_inc, niter_inc = solve(d, True, megakernel=False)
+      fused_mock.assert_called_with(m.nv, True)
+      np.testing.assert_array_equal(niter_inc, niter_full)
+      np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
+
+  def test_elliptic_incremental_stable_skip(self):
+    """A sparse elliptic world with no contact in the cone's middle zone skips the factorization."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="10 5 .1"/>
+          <body pos="0 0 .095">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    self.assertTrue(solver._incremental_elliptic(m))
+    d.qacc_warmstart.zero_()
+    d.qacc.zero_()
+    ctx = solver.create_solver_context(m, d)
+    solver.init_context(m, d, ctx, grad=True)
+    nsolving = wp.ones(1, dtype=int)
+    changed, done = [], []
+    for _ in range(4):
+      done.append(wp.clone(ctx.done))
+      solver._solver_iteration(m, d, ctx, nsolving)
+      changed.append(wp.clone(ctx.state_changed_count))
+    changed = np.array([c.numpy()[0] for c in changed])
+    done = np.array([c.numpy()[0] for c in done])
+    # an iteration of a world that was still solving found no state change
+    self.assertTrue(np.any((changed == 0) & ~done))
+    state = d.efc.state.numpy()[0, : d.nefc.numpy()[0]]
+    self.assertFalse(np.any(state == types.ConstraintState.CONE))
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
 
   @parameterized.parameters(1, 2)
   def test_dense_hessian_incremental_strided(self, nworld):
