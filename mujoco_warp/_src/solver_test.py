@@ -796,7 +796,7 @@ class SolverTest(parameterized.TestCase):
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
     self._assert_same_solve(d, *results)
 
-  def _assert_same_solve(self, d, result0, result1):
+  def _assert_same_solve(self, d, result0, result1, tol=1e-5):
     niter0, niter1 = result0[3], result1[3]
     self.assertGreater(niter0.max(), 1)
     # the loop sums the Hessian updates in another order and has no fast math in the line search
@@ -805,7 +805,7 @@ class SolverTest(parameterized.TestCase):
     for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc_force"), result0, result1):
       if name == "efc_force":
         x0, x1 = x0[active], x1[active]
-      self.assertLess(np.abs(x1 - x0).max(), 1e-5 * np.abs(x0).max(), name)
+      self.assertLess(np.abs(x1 - x0).max(), tol * np.abs(x0).max(), name)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   @parameterized.parameters(
@@ -826,6 +826,9 @@ class SolverTest(parameterized.TestCase):
       self.assertLess(solver._onchip_rows(m, d)[1], d.nefc.numpy().max())
     self.assertTrue(solver._megakernel_onchip(m, d))
     self.assertEqual(solver._onchip_block_dim(m), 32 if nbox == 3 else 64)
+    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
+
+  def _solve_per_phase_and_onchip(self, m, d):
     results = []
     for onchip in (False, True):
       for arr in (d.qacc, d.qfrc_constraint, d.efc.force):
@@ -836,7 +839,58 @@ class SolverTest(parameterized.TestCase):
           stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
         solver.solve(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
-    self._assert_same_solve(d, *results)
+    return results
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_equality_frictionloss(self):
+    """The on-chip solve of equality rows and of rows of joints with frictionloss."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 5 .1"/>
+          <body pos="0 0 .6">
+            <joint type="hinge" axis="0 1 0" range="-40 40" frictionloss="0.2"/>
+            <geom type="capsule" size=".04" fromto="0 0 0 .3 0 0"/>
+            <body pos=".3 0 0">
+              <joint type="hinge" axis="0 0 1" frictionloss="0.1"/>
+              <geom type="capsule" size=".04" fromto="0 0 0 .3 0 0"/>
+              <body name="tip" pos=".3 0 0">
+                <joint type="hinge" axis="0 1 0"/>
+                <geom type="sphere" size=".06"/>
+              </body>
+            </body>
+          </body>
+          <body name="ball" pos=".6 .1 .5">
+            <freejoint/>
+            <geom type="sphere" size=".08"/>
+          </body>
+          <body pos=".4 0 .08">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <connect body1="tip" body2="ball" anchor="0 0 -.1"/>
+        </equality>
+      </mujoco>
+      """,
+      qvel_noise=0.3,
+      nworld=2,
+      overrides={"opt.cone": ConeType.PYRAMIDAL},
+    )
+    qvel = d.qvel.numpy()
+    qvel[1] *= -2.0
+    d.qvel.assign(qvel)
+    d.qacc_warmstart.zero_()
+    mjw.forward(m, d)
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    self.assertGreater(d.ne.numpy().min(), 0)
+    self.assertGreater(d.nf.numpy().min(), 0)
+    self.assertGreater((d.nefc.numpy() - d.ne.numpy() - d.nf.numpy()).min(), 0)
+    # (the largest contact force here is D times a Jaref that is 1/70 of the terms it is the
+    # difference of, so it carries their rounding)
+    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d), tol=1e-4)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   def test_megakernel_onchip_no_rows(self):

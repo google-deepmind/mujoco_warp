@@ -8008,7 +8008,7 @@ def _solve_megakernel_onchip(
   TI = wp.tile(dtype=int, shape=(NRV,))
 
   # Element access without the block barrier of a tile assignment. These and the copies below
-  # reach into Warp's tile and array C++ types (data, tile_coord, address), as of Warp 1.19 to
+  # reach into Warp's tile and array C++ types (data, tile_coord, address), as of Warp 1.15 to
   # 1.21; a shared tile starts on a 16-byte boundary there (tile_alignment).
   @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
   def fset(t: TF, i: int, v: float): ...
@@ -10226,7 +10226,7 @@ def _solve(
     # left over from the previous solve.
     ctx.search_unchanged.zero_()
 
-  if (m.opt.enableflags & types.EnableBit.PRIMALNOSLIP) and m.opt.noslip_iterations > 0:
+  if proximal:
     _solve_proximal(m, d, ctx, nsolving, compact=compact)
   else:
     # CG search = -Mgrad
