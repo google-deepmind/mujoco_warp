@@ -874,13 +874,12 @@ def _ccd_contact_evaluator(
       gjk_iterations,
       geom1,
       geom2,
-      geomtype1,
-      geomtype2,
+      wp.static(geomtype1),
+      wp.static(geomtype2),
       geom1.pos,
       geom2.pos,
     )
 
-    ccdid = int(-1)
     row = int(-1)
     multiccd_idx = int(-1)
 
@@ -903,8 +902,8 @@ def _ccd_contact_evaluator(
         gjk_result,
         geom1,
         geom2,
-        geomtype1,
-        geomtype2,
+        wp.static(geomtype1),
+        wp.static(geomtype2),
         epa_vert_in[row],
         epa_vert_index_in[row],
         epa_face_in[row],
@@ -931,10 +930,8 @@ def _ccd_contact_evaluator(
     witness2[0] = w2
     dists[0] = dist
 
-    dist += margin
-
     if wp.static(_pair_uses_multiccd(geomtype1, geomtype2, use_multiccd)):
-      if not needs_epa and dist < margin and gjk_result.dim > 0:
+      if not needs_epa and dist < 0.0 and gjk_result.dim > 0:
         ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
         if ccdid >= naccdmax_in:
           if wp.static(bool(warn_overflow & OverflowType.CCD)):
@@ -979,8 +976,8 @@ def _ccd_contact_evaluator(
           dists[0],
           geom1,
           geom2,
-          geomtype1,
-          geomtype2,
+          wp.static(geomtype1),
+          wp.static(geomtype2),
         )
 
     condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
@@ -1001,12 +998,11 @@ def _ccd_contact_evaluator(
       worldid,
     )
 
-    # When shapes overlap (dist <= margin, i.e. inflated dist <= 0), witness1 has crossed
-    # past witness2, so witness1 - witness2 points from geom[0] to geom[1].
-    # When shapes are separated in the gap band (dist > margin, i.e. inflated dist > 0),
-    # witness1 is on geom[0] and witness2 is on geom[1], so witness2 - witness1 points
-    # from geom[0] to geom[1].
-    if dist <= margin:
+    # When shapes overlap (inflated dist <= 0), witness1 has crossed past witness2, so
+    # witness1 - witness2 points from geom[0] to geom[1]. When shapes are separated in
+    # the gap band (inflated dist > 0), witness1 is on geom[0] and witness2 is on
+    # geom[1], so witness2 - witness1 points from geom[0] to geom[1].
+    if dist <= 0.0:
       frame = make_frame(witness1[0] - witness2[0])
     else:
       frame = make_frame(witness2[0] - witness1[0])
@@ -1193,7 +1189,7 @@ def ccd_kernel_builder(
 
       geoms = collision_pair_in[collisionid]
       if wp.static(not packed):
-        if geom_type[geoms[0]] != geomtype1 or geom_type[geoms[1]] != geomtype2:
+        if geom_type[geoms[0]] != wp.static(geomtype1) or geom_type[geoms[1]] != wp.static(geomtype2):
           continue
 
       worldid = collision_worldid_in[collisionid]
