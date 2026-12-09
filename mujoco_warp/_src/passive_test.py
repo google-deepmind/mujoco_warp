@@ -1273,6 +1273,11 @@ class PassiveTest(parameterized.TestCase):
     self.assertEqual(stretch_yields, [False, True, False, True, True])
     self.assertEqual(bend_yields, [True, False, True, False, True])
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   @parameterized.parameters("Euler", "RK4")
   def test_flex_interp_plastic(self, integrator):
     """Verify plastic 2D and 3D non-cubic interpolated flexes match MuJoCo across integrators."""
@@ -1298,7 +1303,7 @@ class PassiveTest(parameterized.TestCase):
       """,
     )
 
-    self.assertEqual(m.nplastic, 24)  # 6 (3D cell) + 18 (6 boundary faces * 3)
+    self.assertEqual(m.nplastic, 60)  # 6 (3D cell) + 36 (12 cage tris * 3) + 18 (18 cage edges)
     rng = np.random.default_rng(42)
     mjd.qpos[:] = rng.uniform(-0.25, 0.25, size=mjm.nq)
     mjd.qvel[:] = rng.uniform(-0.3, 0.3, size=mjm.nv)

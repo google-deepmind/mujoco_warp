@@ -1055,7 +1055,10 @@ class FlexPassiveForcesTest(parameterized.TestCase):
   def test_passive_forces_parity(self, xml_and_atol, nworld):
     xml, atol = xml_and_atol
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if 'dim="2"' in xml and ('elastic2d="both"' in xml or 'elastic2d="bend"' in xml):
+    if 'dof="trilinear"' in xml and 'elastic2d=' in xml:
+      if not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"):
+        self.skipTest("Requires MuJoCo >= 4.1.1")
+    elif 'dim="2"' in xml and ('elastic2d="both"' in xml or 'elastic2d="bend"' in xml):
       if not util_pkg.check_version("mujoco>=4.1.1.dev0"):
         self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(xml=xml, qpos_noise=0.05, qvel_noise=0.05, nworld=nworld)
@@ -1359,6 +1362,11 @@ class FlexPassiveForcesTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.qfrc_passive.numpy()[0], d.qfrc_passive.numpy()[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   @parameterized.product(
     elastic2d_and_atol=[
       ("bend", 5e-3),
@@ -1411,6 +1419,11 @@ class FlexPassiveForcesTest(parameterized.TestCase):
         err_msg=f"qfrc_spring mismatch for interpolated elastic2d={elastic2d} dof={dof} (world {w})",
       )
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   @parameterized.product(
     elastic2d=["bend", "stretch", "both"],
     nworld=[1, 2],
@@ -1455,10 +1468,8 @@ class FlexPassiveForcesTest(parameterized.TestCase):
     for w in range(nworld):
       mujoco.mj_forward(mjm, mjds[w])
 
-    if elastic2d == "bend":
-      self.assertEqual(m.nflexintcell, 0)
-    else:
-      self.assertEqual(m.nflexintcell, 2 * (2 * 2 + 1 * 2 + 1 * 2))
+    self.assertEqual(m.nflexintcell, 0)
+    self.assertEqual(m.nflexcageelem, 4 * (2 * 2 + 1 * 2 + 1 * 2))
 
     qfrc_spring = d.qfrc_spring.numpy()
     qfrc_damper = d.qfrc_damper.numpy()
@@ -1485,6 +1496,43 @@ class FlexPassiveForcesTest(parameterized.TestCase):
       )
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_spring[0], qfrc_spring[1]))
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
+  def test_flex_cage_curved_shrinkwrap(self):
+    """Tests curved shrink-wrapped shell cage with nonzero 4th barycentric weight and contact."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <flexcomp name="shell" type="ellipsoid" count="6 6 6" spacing="0.02 0.02 0.02"
+                  pos="0 0 0.045" cellcount="2 2 2" dim="2" radius="0.002"
+                  mass="0.2" dof="trilinear">
+          <elasticity young="5e4" poisson="0.3" thickness="0.005" damping="0.01" elastic2d="both"/>
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, qpos_noise=0.003, qvel_noise=0.01)
+    # Curved mesh vertices off the coarse cage triangles must exercise the 4th barycentric weight.
+    self.assertTrue(np.any(np.abs(mjm.flex_vertweight[:, 3]) > 1e-3))
+
+    for arr in (d.flexvert_xpos, d.qfrc_spring, d.qfrc_damper, d.qacc):
+      arr.fill_(wp.inf)
+
+    mjw.forward(m, d)
+    mujoco.mj_forward(mjm, mjd)
+
+    self.assertGreater(mjd.ncon, 0)
+    np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=1e-5)
+    np.testing.assert_allclose(d.qfrc_spring.numpy()[0], mjd.qfrc_spring, atol=5e-3)
+    np.testing.assert_allclose(d.qfrc_damper.numpy()[0], mjd.qfrc_damper, atol=5e-3)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=5e-2, rtol=5e-3)
 
   @parameterized.product(
     case=[
@@ -6749,11 +6797,16 @@ class FlexContactNnzTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      19,
+      13,
     ),
   )
   def test_flex_contact_nnz_static_estimates(self, xml: str, expected_nnz: int):
     """Verifies that _calculate_max_contact_nnz produces expected upper bounds."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if "elastic2d=" in xml and (
+      not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert")
+    ):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm = mujoco.MjModel.from_xml_string(xml)
     max_nnz = io._calculate_max_contact_nnz(mjm)
     self.assertEqual(max_nnz, expected_nnz)
@@ -6831,6 +6884,11 @@ class FlexContactNnzTest(parameterized.TestCase):
   )
   def test_flex_contact_nnz_runtime_bound(self, xml: str):
     """Verifies that actual contact Jacobian row NNZ never exceeds the estimated upper bound."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if "elastic2d=" in xml and (
+      not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert")
+    ):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, _, m, d = test_data.fixture(xml=xml)
     estimated_max_nnz = io._calculate_max_contact_nnz(mjm)
 
@@ -7393,9 +7451,7 @@ class FlexRodBendingTest(parameterized.TestCase):
         self.assertEqual(mjds[w].energy[0], 0.0)
       else:
         self.assertGreater(mjds[w].energy[0], 0.0)
-        np.testing.assert_allclose(
-          energy[w, 0], mjds[w].energy[0], rtol=1e-4, atol=1e-5, err_msg=f"energy world {w}"
-        )
+        np.testing.assert_allclose(energy[w, 0], mjds[w].energy[0], rtol=1e-4, atol=1e-5, err_msg=f"energy world {w}")
 
     if nworld == 2 and not spring:
       self.assertFalse(np.allclose(energy[0, 0], energy[1, 0]))

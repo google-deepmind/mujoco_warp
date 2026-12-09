@@ -3391,6 +3391,11 @@ class IOTest(parameterized.TestCase):
     mjwarp.reset_data(m, d)
     np.testing.assert_array_equal(d.contact.surfacevel.numpy()[:nworld], np.zeros((nworld, 3)))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   def test_flex_interp_negative_success(self):
     """Test that put_model succeeds for negative flex_interp (shell elements)."""
     xml = """

@@ -333,7 +333,23 @@ _FLEX_CASES = (
   ),
 )
 
-_FLEX_SHELL_CASES = (dict(testcase_name="euler", overrides={}, covers=("passive._flex_passive_bend_interp",)),)
+_FLEX_SHELL_CASES = (
+  dict(
+    testcase_name="euler",
+    overrides={},
+    covers=("passive._flex_cage_bending", "passive._flex_cage_stretch"),
+  ),
+  dict(
+    testcase_name="discrete",
+    overrides={"opt.integrator": "DISCRETE", "opt.solver": "CG"},
+    covers=(
+      "derivative._eff_flex_cage_bend_stiff",
+      "derivative._eff_flex_cage_stretch_stiff",
+      "passive._flex_cage_bend_mul",
+      "passive._flex_cage_stretch_mul",
+    ),
+  ),
+)
 
 _FLEX_CONTACT_CASES = (
   dict(testcase_name="sparse", overrides={"opt.jacobian": "SPARSE"}, covers=()),
@@ -625,6 +641,11 @@ class DeterminismTest(parameterized.TestCase):
       )
     self._check_scene(mjm, m, d, covers, extra=lambda m, d: bvh.refit_bvh(m, d, rc), rc=rc)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   @parameterized.named_parameters(*_FLEX_SHELL_CASES)
   def test_flex_shell(self, overrides, covers):
     """Interpolated flex shell with bending."""
@@ -637,7 +658,7 @@ class DeterminismTest(parameterized.TestCase):
         <worldbody>
           <flexcomp name="shell" type="grid" count="3 3 3" spacing=".1 .1 .1" dim="3" dof="trilinear" pos="0 0 1">
             <contact selfcollide="none"/>
-            <elasticity young="1e4" poisson=".3" thickness=".03" elastic2d="bend"/>
+            <elasticity young="1e4" poisson=".3" thickness=".03" elastic2d="both"/>
           </flexcomp>
         </worldbody>
       </mujoco>

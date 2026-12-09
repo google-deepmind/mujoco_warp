@@ -2352,10 +2352,7 @@ class DerivativeTest(parameterized.TestCase):
       w_vert_scales = [
         float(con_scale[i])
         for i in range(nacon)
-        if con_worldid[i] == w
-        and con_nnz[i] > 0
-        and vert_sheet_id in con_flex[i].tolist()
-        and (con_vert[i] >= 0).any()
+        if con_worldid[i] == w and con_nnz[i] > 0 and vert_sheet_id in con_flex[i].tolist() and (con_vert[i] >= 0).any()
       ]
       self.assertNotEmpty(c_vert_scales)
       self.assertEqual(len(w_vert_scales), len(c_vert_scales))
@@ -2594,14 +2591,17 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   @parameterized.product(
     solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
     nworld=(1, 2),
   )
   def test_eff_contact_interp_shell_and_articulated(self, solver, nworld):
-    """Tests passive contacts on shell-mode (TFI, flex_interp=-1) and hinged interpolated flexes."""
+    """Tests passive contacts on shell-mode (cage, flex_interp=-1) and hinged interpolated flexes."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -6408,8 +6408,11 @@ class DerivativeTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "re-running put_model"):
         forward.check_discrete(m_cg_init)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2.dev0"), "Requires MuJoCo >= 4.0.2")
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   @parameterized.product(
     solver=(mujoco.mjtSolver.mjSOL_CG, mujoco.mjtSolver.mjSOL_NEWTON),
     nworld=(1, 2),
@@ -6445,7 +6448,7 @@ class DerivativeTest(parameterized.TestCase):
                         radius="0.01" mass="0.3">
                 <pin id="0 1"/>
                 <contact selfcollide="none"/>
-                <elasticity young="2e4" poisson="0.3" thickness="0.005" elastic2d="stretch" damping="0.02"/>
+                <elasticity young="2e4" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.02"/>
               </flexcomp>
             </body>
           </body>

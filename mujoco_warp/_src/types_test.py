@@ -69,6 +69,11 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("mesh_graph") + 1, "mesh_hullblk")
         mj_fields.insert(mj_fields.index("mesh_hullblk") + 1, "mesh_hulledge_vert")
         mj_fields.insert(mj_fields.index("mesh_hulledge_vert") + 1, "mesh_hulledge_id")
+      if "flex_cagevertadr" not in mj_fields:
+        mj_fields.insert(mj_fields.index("nflexcell") + 1, "nflexcagevert")
+        mj_fields.insert(mj_fields.index("flex_celladr") + 1, "flex_cagevertadr")
+        for idx, name in enumerate(("flex_cagediag", "flex_vertnode", "flex_vertweight"), 1):
+          mj_fields.insert(mj_fields.index("flex_cellempty") + idx, name)
     elif mjw_class is Option:
       if "fricmix" not in mj_fields:
         mj_fields.insert(mj_fields.index("sdf_iterations") + 1, "fricmix")

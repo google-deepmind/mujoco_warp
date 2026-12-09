@@ -1228,6 +1228,11 @@ class ConstraintTest(parameterized.TestCase):
   )
   def test_flex_interpolated(self, cellcount, elastic2d):
     """Test collision and constraint generation for interpolated volume and shell flexes."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if elastic2d != "none" and (
+      not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert")
+    ):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     xml = f"""
       <mujoco>
         <option solver="CG" tolerance="1e-6" timestep=".001"/>
@@ -1259,6 +1264,44 @@ class ConstraintTest(parameterized.TestCase):
     self.assertGreater(mjd.nefc, 0, "Expected active contacts in MuJoCo")
     self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_interpolated_trilinear_{elastic2d}", m.nv)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
+  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
+  def test_flex_cage_selfcollide(self, jacobian):
+    """Test shell-cage self-collision filtering and contact constraint parity."""
+    xml = """
+      <mujoco>
+        <option solver="CG" tolerance="1e-6" timestep=".001"/>
+        <worldbody>
+          <geom type="plane" size="2 2 0.05"/>
+          <flexcomp name="shell" type="grid" count="4 4 3" cellcount="2 2 1"
+                    spacing=".04 .04 .04" pos="0 0 0.04" dim="3" radius=".008"
+                    mass="1" dof="trilinear">
+            <elasticity young="1e4" poisson="0.3" elastic2d="both" thickness="0.01"/>
+            <contact selfcollide="auto"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(
+      xml=xml,
+      qpos_noise=0.005,
+      qvel_noise=0.05,
+      overrides={"opt.jacobian": jacobian},
+    )
+
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+    mjw.make_constraint(m, d)
+
+    self.assertGreater(mjd.nefc, 0)
+    self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_cage_selfcollide_{jacobian}", m.nv)
 
   @parameterized.parameters(mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC)
   def test_flex_interpolated_articulated_sparse(self, cone):
