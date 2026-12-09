@@ -466,10 +466,10 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
     subtree_linvel_in: wp.array2d[wp.vec3],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     ne_out: wp.array[int],
@@ -489,11 +489,9 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
     efc_vel_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
     island_count_out: wp.array2d[int],
   ):
     """Calculates constraint rows for connect equality constraints."""
@@ -558,8 +556,8 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
       if eq_objtype[eqid] == ObjType.SITE:
         rows_body0 = site_bodyid[rows_body0]
         rows_body1 = site_bodyid[rows_body1]
-      rows_tree0 = island_body_treeid_in[rows_body0]
-      rows_tree1 = island_body_treeid_in[rows_body1]
+      rows_tree0 = body_treeid[rows_body0]
+      rows_tree1 = body_treeid[rows_body1]
       # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
       if rows_tree0 < 0 and rows_tree1 < 0:
         return
@@ -568,7 +566,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
     srow = int(-1)
     if island_cursor_out:
       rows = rows_island_counted(
-        tree_island_out,
+        tree_island_in,
         worldid,
         rows_tree0,
         rows_tree1,
@@ -697,7 +695,7 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
               sparseid = rowadr + i * rownnz + nnz
               efc_J_colind_out[worldid, 0, sparseid] = da
               efc_J_out[worldid, 0, sparseid] = j1mj2[i]
-            dense_set(worldid, srow, i, da, j1mj2[i], dof_densecol_in, dense_J_out)
+            dense_set(worldid, srow, i, da, j1mj2[i], dof_densecol_in, efc_J_out)
 
         qvel = qvel_in[worldid, da]
         Jqvel += j1mj2 * qvel
@@ -833,6 +831,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, en
     jnt_qposadr: wp.array[int],
     jnt_dofadr: wp.array[int],
     jnt_bodyid: wp.array[int],
+    dof_treeid: wp.array[int],
     dof_invweight0: wp.array2d[float],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
@@ -845,10 +844,10 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, en
     qvel_in: wp.array2d[float],
     eq_active_in: wp.array2d[bool],
     body_awake_in: wp.array2d[int],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     ne_out: wp.array[int],
@@ -868,11 +867,9 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, en
     efc_vel_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
     island_count_out: wp.array2d[int],
   ):
     worldid, eqjntid = wp.tid()
@@ -904,11 +901,11 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, en
     wp.atomic_add(ne_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
     if island_cursor_out:
-      rows_tree0 = island_dof_treeid_in[jnt_dofadr[eq_obj1id[eqid]]]
+      rows_tree0 = dof_treeid[jnt_dofadr[eq_obj1id[eqid]]]
       if eq_obj2id[eqid] >= 0:
-        rows_tree1 = island_dof_treeid_in[jnt_dofadr[eq_obj2id[eqid]]]
+        rows_tree1 = dof_treeid[jnt_dofadr[eq_obj2id[eqid]]]
       rows = rows_island_counted(
-        tree_island_out,
+        tree_island_in,
         worldid,
         rows_tree0,
         rows_tree1,
@@ -954,7 +951,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, en
       if not empty:
         efc_J_colind_out[worldid, 0, rowadr] = dofadr1
         efc_J_out[worldid, 0, rowadr] = 1.0
-      dense_set(worldid, srow, 0, dofadr1, 1.0, dof_densecol_in, dense_J_out)
+      dense_set(worldid, srow, 0, dofadr1, 1.0, dof_densecol_in, efc_J_out)
     else:
       for i in range(efc_J_out.shape[2]):
         efc_J_out[worldid, efcid, i] = 0.0
@@ -977,7 +974,7 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, en
         if not empty:
           efc_J_colind_out[worldid, 0, sparseid] = dofadr2
           efc_J_out[worldid, 0, sparseid] = -deriv_2
-        dense_set(worldid, srow, 0, dofadr2, -deriv_2, dof_densecol_in, dense_J_out)
+        dense_set(worldid, srow, 0, dofadr2, -deriv_2, dof_densecol_in, efc_J_out)
       else:
         efc_J_out[worldid, efcid, dofadr2] = -deriv_2
     else:
@@ -1043,10 +1040,10 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     ne_out: wp.array[int],
@@ -1066,11 +1063,9 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     efc_vel_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
     island_count_out: wp.array2d[int],
   ):
     worldid, eqtenid = wp.tid()
@@ -1135,14 +1130,14 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     srow = int(-1)
     if island_cursor_out:
       rows_tree0 = rows_tendon_tree(
-        island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_out, -1, worldid, eq_obj1id[eqid]
+        dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_in, -1, worldid, eq_obj1id[eqid]
       )
       if rows_tree0 < 0:
         rows_tree0 = rows_tendon_tree(
-          island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_out, -1, worldid, eq_obj2id[eqid]
+          dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_in, -1, worldid, eq_obj2id[eqid]
         )
       rows = rows_island_counted(
-        tree_island_out,
+        tree_island_in,
         worldid,
         rows_tree0,
         rows_tree1,
@@ -1224,7 +1219,7 @@ def _equality_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
           if not empty:
             efc_J_colind_out[worldid, 0, sparseid] = i
             efc_J_out[worldid, 0, sparseid] = J
-          dense_set(worldid, srow, 0, i, J, dof_densecol_in, dense_J_out)
+          dense_set(worldid, srow, 0, i, J, dof_densecol_in, efc_J_out)
           nnz += 1
       else:
         efc_J_out[worldid, efcid, i] = J
@@ -1543,10 +1538,10 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
     subtree_linvel_in: wp.array2d[wp.vec3],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_body_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     ne_out: wp.array[int],
@@ -1566,11 +1561,9 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
     efc_vel_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
     island_count_out: wp.array2d[int],
   ):
     worldid, eqweldid = wp.tid()
@@ -1668,8 +1661,8 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
       if eq_objtype[eqid] == ObjType.SITE:
         rows_body0 = site_bodyid[rows_body0]
         rows_body1 = site_bodyid[rows_body1]
-      rows_tree0 = island_body_treeid_in[rows_body0]
-      rows_tree1 = island_body_treeid_in[rows_body1]
+      rows_tree0 = body_treeid[rows_body0]
+      rows_tree1 = body_treeid[rows_body1]
       # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
       if rows_tree0 < 0 and rows_tree1 < 0:
         return
@@ -1678,7 +1671,7 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
     srow = int(-1)
     if island_cursor_out:
       rows = rows_island_counted(
-        tree_island_out,
+        tree_island_in,
         worldid,
         rows_tree0,
         rows_tree1,
@@ -1816,13 +1809,13 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
               sparseid = rowadr + i * rownnz + nnz
               efc_J_colind_out[worldid, 0, sparseid] = da
               efc_J_out[worldid, 0, sparseid] = jacdifp[i]
-            dense_set(worldid, srow, i, da, jacdifp[i], dof_densecol_in, dense_J_out)
+            dense_set(worldid, srow, i, da, jacdifp[i], dof_densecol_in, efc_J_out)
           if 3 + i < nrow:
             if not empty:
               sparseid = rowadr + (3 + i) * rownnz + nnz
               efc_J_colind_out[worldid, 0, sparseid] = da
               efc_J_out[worldid, 0, sparseid] = jacdifr[i]
-            dense_set(worldid, srow, 3 + i, da, jacdifr[i], dof_densecol_in, dense_J_out)
+            dense_set(worldid, srow, 3 + i, da, jacdifr[i], dof_densecol_in, efc_J_out)
 
         Jqvelp += jacdifp * qvel_in[worldid, da]
         Jqvelr += jacdifr * qvel_in[worldid, da]
@@ -2362,6 +2355,7 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
     opt_timestep: wp.array[float],
     opt_disableflags: int,
     dof_bodyid: wp.array[int],
+    dof_treeid: wp.array[int],
     dof_solref: wp.array2d[wp.vec2],
     dof_solimp: wp.array2d[vec5],
     dof_frictionloss: wp.array2d[float],
@@ -2369,10 +2363,10 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
     # Data in:
     qvel_in: wp.array2d[float],
     body_awake_in: wp.array2d[int],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     nf_out: wp.array[int],
@@ -2390,11 +2384,9 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
     dof_frictionadr_out: wp.array2d[int],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
     island_count_out: wp.array2d[int],
   ):
     worldid, dofid = wp.tid()
@@ -2423,9 +2415,9 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
     wp.atomic_add(nf_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
     if island_cursor_out:
-      rows_tree0 = island_dof_treeid_in[dofid]
+      rows_tree0 = dof_treeid[dofid]
       rows = rows_island_counted(
-        tree_island_out,
+        tree_island_in,
         worldid,
         rows_tree0,
         rows_tree1,
@@ -2460,7 +2452,7 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
       if not empty:
         efc_J_colind_out[worldid, 0, rowadr] = dofid
         efc_J_out[worldid, 0, rowadr] = 1.0
-      dense_set(worldid, srow, 0, dofid, 1.0, dof_densecol_in, dense_J_out)
+      dense_set(worldid, srow, 0, dofid, 1.0, dof_densecol_in, efc_J_out)
     else:
       for i in range(efc_J_out.shape[2]):
         efc_J_out[worldid, efcid, i] = 0.0
@@ -2524,10 +2516,10 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     qvel_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     nf_out: wp.array[int],
@@ -2547,11 +2539,9 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     efc_vel_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
     island_count_out: wp.array2d[int],
   ):
     worldid, tenid = wp.tid()
@@ -2583,11 +2573,9 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
     wp.atomic_add(nf_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
     if island_cursor_out:
-      rows_tree0 = rows_tendon_tree(
-        island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_out, -1, worldid, tenid
-      )
+      rows_tree0 = rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_in, -1, worldid, tenid)
       rows = rows_island_counted(
-        tree_island_out,
+        tree_island_in,
         worldid,
         rows_tree0,
         rows_tree1,
@@ -2635,7 +2623,7 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
         if not empty:
           efc_J_colind_out[worldid, 0, sparseid_efc] = colind
           efc_J_out[worldid, 0, sparseid_efc] = J
-        dense_set(worldid, srow, 0, colind, J, dof_densecol_in, dense_J_out)
+        dense_set(worldid, srow, 0, colind, J, dof_densecol_in, efc_J_out)
         Jqvel += J * qvel_in[worldid, colind]
     else:
       nnz = int(0)
@@ -2748,16 +2736,17 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False,
     jnt_solimp: wp.array2d[vec5],
     jnt_range: wp.array2d[wp.vec2],
     jnt_margin: wp.array2d[float],
+    dof_treeid: wp.array[int],
     dof_invweight0: wp.array2d[float],
     jnt_limited_slide_hinge_adr: wp.array[int],
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
     body_awake_in: wp.array2d[int],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     nl_out: wp.array[int],
@@ -2777,11 +2766,9 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False,
     efc_vel_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
   ):
     worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_slide_hinge_adr[jntlimitedid]
@@ -2816,9 +2803,9 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False,
     srow = int(-1)
     if island_cursor_out:
       rows = rows_island(
-        tree_island_out,
+        tree_island_in,
         worldid,
-        island_dof_treeid_in[dofadr],
+        dof_treeid[dofadr],
         -1,
         nrow,
         ROW_OTHER,
@@ -2869,7 +2856,7 @@ def _limit_slide_hinge(is_sparse: bool, newton: bool, is_discrete: bool = False,
         if not empty:
           efc_J_colind_out[worldid, 0, rowadr + k] = dofadr
           efc_J_out[worldid, 0, rowadr + k] = J
-        dense_set(worldid, srow, k, dofadr, J, dof_densecol_in, dense_J_out)
+        dense_set(worldid, srow, k, dofadr, J, dof_densecol_in, efc_J_out)
       else:
         for i in range(efc_J_out.shape[2]):
           efc_J_out[worldid, efcid, i] = 0.0
@@ -2922,16 +2909,17 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable
     jnt_solimp: wp.array2d[vec5],
     jnt_range: wp.array2d[wp.vec2],
     jnt_margin: wp.array2d[float],
+    dof_treeid: wp.array[int],
     dof_invweight0: wp.array2d[float],
     jnt_limited_ball_adr: wp.array[int],
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
     body_awake_in: wp.array2d[int],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     nl_out: wp.array[int],
@@ -2951,11 +2939,9 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable
     efc_vel_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
   ):
     worldid, jntlimitedid = wp.tid()
     jntid = jnt_limited_ball_adr[jntlimitedid]
@@ -2987,9 +2973,9 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable
       wp.atomic_add(nl_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
       srow = int(-1)
       if island_cursor_out:
-        rows_tree0 = island_dof_treeid_in[jnt_dofadr[jntid]]
+        rows_tree0 = dof_treeid[jnt_dofadr[jntid]]
         rows = rows_island(
-          tree_island_out,
+          tree_island_in,
           worldid,
           rows_tree0,
           rows_tree1,
@@ -3044,13 +3030,13 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable
 
         if not empty:
           efc_J_out[worldid, 0, sparseid0] = -axis[0]
-        dense_set(worldid, srow, 0, dof0, -axis[0], dof_densecol_in, dense_J_out)
+        dense_set(worldid, srow, 0, dof0, -axis[0], dof_densecol_in, efc_J_out)
         if not empty:
           efc_J_out[worldid, 0, sparseid1] = -axis[1]
-        dense_set(worldid, srow, 0, dof1, -axis[1], dof_densecol_in, dense_J_out)
+        dense_set(worldid, srow, 0, dof1, -axis[1], dof_densecol_in, efc_J_out)
         if not empty:
           efc_J_out[worldid, 0, sparseid2] = -axis[2]
-        dense_set(worldid, srow, 0, dof2, -axis[2], dof_densecol_in, dense_J_out)
+        dense_set(worldid, srow, 0, dof2, -axis[2], dof_densecol_in, efc_J_out)
       else:
         for i in range(efc_J_out.shape[2]):
           efc_J_out[worldid, efcid, i] = 0.0
@@ -3118,10 +3104,10 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enab
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     # In:
-    island_dof_treeid_in: wp.array[int],
     dof_densecol_in: wp.array2d[int],
     # Data out:
     nl_out: wp.array[int],
@@ -3141,11 +3127,9 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enab
     efc_vel_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
-    dense_J_out: wp.array3d[float],
   ):
     worldid, tenlimitedid = wp.tid()
     tenid = tendon_limited_adr[tenlimitedid]
@@ -3184,9 +3168,9 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enab
     srow = int(-1)
     if island_cursor_out:
       rows = rows_island(
-        tree_island_out,
+        tree_island_in,
         worldid,
-        rows_tendon_tree(island_dof_treeid_in, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_out, -1, worldid, tenid),
+        rows_tendon_tree(dof_treeid, ten_J_rownnz, ten_J_rowadr, ten_J_colind, tree_island_in, -1, worldid, tenid),
         -1,
         nrow,
         ROW_OTHER,
@@ -3246,7 +3230,7 @@ def _limit_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enab
           if not empty:
             efc_J_colind_out[worldid, 0, sparseid_efc] = colind
             efc_J_out[worldid, 0, sparseid_efc] = J
-          dense_set(worldid, srow, k, colind, J, dof_densecol_in, dense_J_out)
+          dense_set(worldid, srow, k, colind, J, dof_densecol_in, efc_J_out)
           Jqvel += J * qvel_in[worldid, colind]
       else:
         nnz = int(0)
@@ -3337,9 +3321,11 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     body_weldid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_treeid: wp.array[int],
     dof_parentid: wp.array[int],
     geom_bodyid: wp.array[int],
     # Data in:
+    tree_island_in: wp.array2d[int],
     njmax_in: int,
     njmax_nnz_in: int,
     nacon_in: wp.array[int],
@@ -3351,8 +3337,6 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     worldid_in: wp.array[int],
     geom_in: wp.array[wp.vec2i],
     type_in: wp.array[int],
-    # In:
-    island_body_treeid_in: wp.array[int],
     # Data out:
     nefc_out: wp.array[int],
     contact_efc_address_out: wp.array2d[int],
@@ -3366,7 +3350,6 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     efc_D_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_Jqvel_out: wp.array2d[float],
-    tree_island_out: wp.array2d[int],
     # Out:
     efc_nnz_out: wp.array[int],
     island_cursor_out: wp.array2d[int],
@@ -3407,10 +3390,10 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     srow = int(-1)
     if island_cursor_out:
       rows_geom = geom_in[conid]
-      rows_tree0 = island_body_treeid_in[geom_bodyid[rows_geom[0]]]
-      rows_tree1 = island_body_treeid_in[geom_bodyid[rows_geom[1]]]
+      rows_tree0 = body_treeid[geom_bodyid[rows_geom[0]]]
+      rows_tree1 = body_treeid[geom_bodyid[rows_geom[1]]]
       rows = rows_island(
-        tree_island_out,
+        tree_island_in,
         worldid,
         rows_tree0,
         rows_tree1,
@@ -6227,9 +6210,7 @@ def _make_rows(
   island_rowadr: Optional[wp.array] = None,
   island_cursor: Optional[wp.array] = None,
   tree_island: Optional[wp.array] = None,
-  island_dense: Optional[wp.array] = None,
   dof_densecol: Optional[wp.array] = None,
-  dense_J: Optional[wp.array] = None,
   contacts: Optional[bool] = None,
 ):
   """make_constraint's row kernels in one row mode (island.ROWS_*).
@@ -6285,9 +6266,9 @@ def _make_rows(
           d.cvel,
           d.cdof_dot,
           d.subtree_linvel,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6308,10 +6289,8 @@ def _make_rows(
           d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
           island_ne,
         ],
       )
@@ -6356,9 +6335,9 @@ def _make_rows(
           d.cvel,
           d.cdof_dot,
           d.subtree_linvel,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.body_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6379,10 +6358,8 @@ def _make_rows(
           d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
           island_ne,
         ],
       )
@@ -6397,6 +6374,7 @@ def _make_rows(
           m.jnt_qposadr,
           m.jnt_dofadr,
           m.jnt_bodyid,
+          m.dof_treeid,
           m.dof_invweight0,
           m.eq_obj1id,
           m.eq_obj2id,
@@ -6408,9 +6386,9 @@ def _make_rows(
           d.qvel,
           d.eq_active,
           d.body_awake,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6431,10 +6409,8 @@ def _make_rows(
           d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
           island_ne,
         ],
       )
@@ -6462,9 +6438,9 @@ def _make_rows(
           d.ten_J,
           d.ten_length,
           d.tree_awake,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6485,10 +6461,8 @@ def _make_rows(
           d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
           island_ne,
         ],
       )
@@ -6641,15 +6615,16 @@ def _make_rows(
           m.opt.timestep,
           m.opt.disableflags,
           m.dof_bodyid,
+          m.dof_treeid,
           m.dof_solref,
           m.dof_solimp,
           m.dof_frictionloss,
           m.dof_invweight0,
           d.qvel,
           d.body_awake,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6668,10 +6643,8 @@ def _make_rows(
           d.efc.aref,
           d.efc.frictionloss,
           d.dof_frictionadr,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
           island_nf,
         ],
       )
@@ -6694,9 +6667,9 @@ def _make_rows(
           d.qvel,
           d.ten_J,
           d.tree_awake,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6717,10 +6690,8 @@ def _make_rows(
           d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
           island_nf,
         ],
       )
@@ -6741,14 +6712,15 @@ def _make_rows(
           m.jnt_solimp,
           m.jnt_range,
           m.jnt_margin,
+          m.dof_treeid,
           m.dof_invweight0,
           m.jnt_limited_ball_adr,
           d.qpos,
           d.qvel,
           d.body_awake,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6769,10 +6741,8 @@ def _make_rows(
           d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
         ],
       )
 
@@ -6790,14 +6760,15 @@ def _make_rows(
           m.jnt_solimp,
           m.jnt_range,
           m.jnt_margin,
+          m.dof_treeid,
           m.dof_invweight0,
           m.jnt_limited_slide_hinge_adr,
           d.qpos,
           d.qvel,
           d.body_awake,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6818,10 +6789,8 @@ def _make_rows(
           d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
         ],
       )
 
@@ -6846,9 +6815,9 @@ def _make_rows(
           d.ten_J,
           d.ten_length,
           d.tree_awake,
+          tree_island,
           d.njmax,
           d.njmax_nnz,
-          m.dof_treeid,
           dof_densecol,
         ],
         outputs=[
@@ -6869,10 +6838,8 @@ def _make_rows(
           d.efc.vel,
           d.efc.aref,
           d.efc.frictionloss,
-          tree_island,
           efc_nnz,
           island_cursor,
-          dense_J,
         ],
       )
 
@@ -6969,8 +6936,10 @@ def _make_rows(
             m.body_weldid,
             m.body_dofnum,
             m.body_dofadr,
+            m.body_treeid,
             m.dof_parentid,
             m.geom_bodyid,
+            tree_island,
             d.njmax,
             d.njmax_nnz,
             d.nacon,
@@ -6981,7 +6950,6 @@ def _make_rows(
             d.contact.worldid,
             d.contact.geom,
             d.contact.type,
-            m.body_treeid,
           ],
           outputs=[
             d.nefc,
@@ -6996,7 +6964,6 @@ def _make_rows(
             d.efc.D,
             d.efc.aref,
             d.efc.Jqvel,
-            tree_island,
             efc_nnz,
             island_cursor,
           ],
@@ -7109,7 +7076,7 @@ def _make_rows(
               d.efc.Jqvel,
             ],
           )
-          if island_dense is not None:
+          if island_cursor is not None:
             g = island.group_buffers(m, d)
             wp.launch_tiled(
               _efc_contact_jac_dense(island.dense_width(m), m.opt.cone, int(m.nmaxcondim), True),
@@ -7143,7 +7110,7 @@ def _make_rows(
                 g.group_island0,
                 g.group_nisland,
               ],
-              outputs=[dense_J, d.efc.Jqvel],
+              outputs=[d.efc.J, d.efc.Jqvel],
               block_dim=m.block_dim.contact_jac_tiled,
             )
       else:
@@ -7331,7 +7298,7 @@ def _make_rows(
       else:
         kernel = _efc_contact_update(m.opt.cone, m.flg_adhesion, is_discrete)
         efc_threads = efc_threads_per_world(d.nworld, d.njmax, d.qvel.device, kernel, num_waves=1)
-        isl = island_dense is not None
+        isl = island_cursor is not None
         wp.launch(
           kernel,
           dim=(d.nworld, efc_threads),
@@ -7798,7 +7765,7 @@ def make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool):
     _launch_island_discover(m, d, island_parent, tree_nrow)
     groups = island.island_layout(m, d, island_parent, tree_nrow, island_rowadr, island_cursor, efc_nnz)
     # dense rows go to their groups' blocks of efc.J (see island._island_world)
-    dense = (groups.island_dense, groups.dof_densecol, d.efc.J)
+    dense = (groups.dof_densecol,)
     # an island's rows of each class take places from its cursor: any launch order; contact rows
     # beside the others (a second stream while capturing)
     discover_stream = None if m.opt.disableflags & types.DisableBit.CONTACT else side_stream(d.qacc.device)
