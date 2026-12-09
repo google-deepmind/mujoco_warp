@@ -25,6 +25,7 @@ import mujoco_warp as mjw
 from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import sort
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import OverflowType
@@ -38,6 +39,12 @@ def _assert_eq(a, b, name):
   tol = _TOLERANCE * 10  # avoid test noise
   err_msg = f"mismatch: {name}"
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
+
+
+@wp.kernel(enable_backward=False)
+def _set_sensordata(sensordata_out: wp.array2d[float]):
+  worldid = wp.tid()
+  sensordata_out[worldid, 0] = 17.0
 
 
 class SensorTest(parameterized.TestCase):
@@ -527,6 +534,71 @@ class SensorTest(parameterized.TestCase):
       mjw.sensor_acc(m, d)
 
       _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
+  @parameterized.parameters(1, 2)
+  def test_accumulated_sensors_reset(self, nworld):
+    """Tests that touch and tendon actuator force sensors overwrite stale sensordata."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .099">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+            <site name="touch" type="box" size=".11 .11 .11"/>
+          </body>
+          <body pos="1 0 1">
+            <joint name="slide" type="slide" axis="1 0 0"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="tendon">
+            <joint joint="slide" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor tendon="tendon"/>
+          <motor tendon="tendon" gear="2"/>
+        </actuator>
+        <sensor>
+          <touch site="touch"/>
+          <tendonactuatorfrc tendon="tendon"/>
+        </sensor>
+        <keyframe>
+          <key qpos="0 0 .099 1 0 0 0 0" ctrl=".5 .25"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+    )
+    self.assertTrue(np.all(mjd.sensordata > 0.0))
+
+    mjds = [mjd]
+    if nworld == 2:
+      # second world gets different actuator forces so a per-world mixup would show
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      ctrl = d.ctrl.numpy()
+      ctrl[1] *= 2.0
+      d.ctrl.assign(ctrl)
+      mjd1.ctrl[:] = ctrl[1]
+      mujoco.mj_forward(mjm, mjd1)
+      d.actuator_force.assign(np.stack([mjd.actuator_force, mjd1.actuator_force]))
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+
+    for _ in range(2):
+      mjw.sensor_acc(m, d)
+      sensordata = d.sensordata.numpy()
+      for w in range(nworld):
+        _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
   def test_acc_sensors_dofless_body(self):
     """Test acceleration sensors on static and mocap bodies match MuJoCo."""
@@ -1445,11 +1517,6 @@ class SensorTest(parameterized.TestCase):
     """
     _, _, m, d = test_data.fixture(xml=xml)
 
-    @wp.kernel
-    def _set_sensordata(sensordata_out: wp.array2d[float]):
-      worldid = wp.tid()
-      sensordata_out[worldid, 0] = 17.0
-
     def my_sensor(m, d, stage):
       if stage == 1:  # VEL
         wp.launch(_set_sensordata, dim=(d.nworld,), outputs=[d.sensordata])
@@ -1633,6 +1700,36 @@ class SensorTest(parameterized.TestCase):
       nworld=nworld,
     )
 
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  def test_tactile_sensor_hfield_skipped(self):
+    """Test tactile sensor gracefully skips colliding heightfields."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="sensor_mesh" builtin="sphere" params="0"/>
+          <hfield name="terrain" nrow="4" ncol="4" size=".5 .5 .02 .05"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="terrain"/>
+          <body pos="0 0 .005">
+            <freejoint/>
+            <geom name="pad" type="box" size=".03 .03 .01"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <tactile geom="pad" mesh="sensor_mesh"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+
+    self.assertGreater(mjd.ncon, 0)
     d.sensordata.fill_(wp.inf)
     mjw.forward(m, d)
     np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
@@ -2010,6 +2107,52 @@ class SensorTest(parameterized.TestCase):
     np.testing.assert_allclose(sdata, expected, rtol=1e-5)
     if nworld == 2:
       self.assertNotAlmostEqual(float(sdata[0]), float(sdata[1]), places=4)
+
+  @parameterized.parameters(1, 2)
+  def test_touch_sensor_cutoff(self, nworld):
+    """Tests that touch sensors apply sensor_cutoff clamping."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 0.1"/>
+          <body pos="0 0 0.08">
+            <freejoint/>
+            <geom size="0.1" mass="2"/>
+            <site name="s0" size="0.2"/>
+            <site name="s1" size="0.2"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="s0"/>
+          <touch site="s1" cutoff="1.5"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 2] -= 0.02
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    sensordata = d.sensordata.numpy()
+
+    for w in range(nworld):
+      # Unclamped touch force exceeds cutoff so the clamped sensor exercises cutoff.
+      self.assertGreater(sensordata[w, 0], 1.5)
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"touch_cutoff_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
 
 if __name__ == "__main__":
