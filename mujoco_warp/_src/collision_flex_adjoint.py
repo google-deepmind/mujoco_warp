@@ -606,6 +606,8 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
 @wp.kernel
 def _material_contract(
   # Model:
+  opt_fricmix: int,
+  opt_solmix: int,
   geom_priority: wp.array[int],
   geom_solref: wp.array2d[wp.vec2],
   geom_solimp: wp.array2d[vec5],
@@ -648,6 +650,8 @@ def _material_contract(
     if flex[0] != flex[1]:
       margin = flex_margin[flex[0]] + flex_margin[flex[1]]
   _dim, _gap, mixed_ref, mixed_imp, mixed_friction = collision_flex._mix_flex_contact_params(
+    opt_fricmix,
+    opt_solmix,
     3,
     priority,
     ref,
@@ -1058,7 +1062,7 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
       "flex_friction",
       "flex_margin",
     )
-    pairs = [
+    pairs = [(m.opt.fricmix, None), (m.opt.solmix, None)] + [
       (getattr(m, name), getattr(m, name).grad if name in PARAMETER_FIELDS + ("geom_friction",) else None) for name in names
     ]
     pairs += [(value, None) for value in (d.contact.geom, d.contact.flex, d.contact.worldid, d.nacon, *material_bars)]
