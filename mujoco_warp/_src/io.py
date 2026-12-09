@@ -16,6 +16,7 @@
 import copy
 import dataclasses
 import warnings
+from collections import deque
 from math import lcm
 from typing import Any, Optional, Sequence
 
@@ -1834,11 +1835,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   # M_hinit_i: row index of each CSR entry (its madr is the flat index). The dense Newton H-init
   # uses (M_hinit_i, M_colind) to scatter M's upper triangle into the dense H tile from CSR.
   M_hinit_i = np.zeros(mjm.nC, dtype=np.int32)
-  # M_tile_colmask/M_tile_offdiag: tile pattern of M, which seeds the sparse-tile Newton Cholesky
-  tile = types.TILE_SIZE_JTDAJ_DENSE
-  ntiles = max(1, (m.nv_pad + tile - 1) // tile)
-  M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
-  M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
   for i in range(mjm.nv):
     rowadr = mjm.M_rowadr[i]
     rownnz = mjm.M_rownnz[i]
@@ -1847,22 +1843,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       col = int(mjm.M_colind[madr])
       M_elemid[i, col] = madr
       M_hinit_i[madr] = i
-      if col // tile < i // tile:
-        M_tile_colmask[i // tile, col // tile // 64] |= np.uint64(1) << np.uint64(col // tile % 64)
-      elif col != i:
-        M_tile_offdiag[i // tile] = 1
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
-  m.M_tile_colmask = M_tile_colmask
-  m.M_tile_offdiag = M_tile_offdiag
-  # whether M and its reverse-elimination fill-in cover every tile holding real DOFs
-  ntiles_nv = (mjm.nv + tile - 1) // tile
-  colmask = [sum(int(w) << (64 * k) for k, w in enumerate(row)) for row in M_tile_colmask[:ntiles_nv]]
-  for tk in range(ntiles_nv - 1, 0, -1):
-    if colmask[tk]:
-      parent = colmask[tk].bit_length() - 1
-      colmask[parent] |= colmask[tk] & ((1 << parent) - 1)
-  m.M_tile_full = all(colmask[tk] == (1 << tk) - 1 for tk in range(ntiles_nv))
 
   # Precompute per-block gather indices for the dense-block densify (tile_load_indexed). For each
   # dense block and flat slot (row, col), store the CSR address of M[max(i,j), min(i,j)], or nC
@@ -2139,6 +2121,43 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_elem_rodedge = flex_elem_rodedge
   m.flex_vert_rodelem = flex_vert_rodelem
 
+  # Static internal Newton H permutation (rigid-last RCM, gated on tile GEMMs) and M tile pattern.
+  tile = types.TILE_SIZE_JTDAJ_DENSE
+  h_perm, h_invperm, has_h_perm = _compute_h_perm(mjm, m, M_hinit_i, tile=tile)
+  ntiles = max(1, (m.nv_pad + tile - 1) // tile)
+  M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
+  M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
+  for i in range(mjm.nv):
+    pi = int(h_perm[i]) if has_h_perm else i
+    rowadr = mjm.M_rowadr[i]
+    rownnz = mjm.M_rownnz[i]
+    for k in range(rownnz):
+      col = int(mjm.M_colind[rowadr + k])
+      pj = int(h_perm[col]) if has_h_perm else col
+      r, c = (pj, pi) if pj <= pi else (pi, pj)
+      tr, tc = r // tile, c // tile
+      if tr < tc:
+        M_tile_colmask[tc, tr // 64] |= np.uint64(1) << np.uint64(tr % 64)
+      elif r != c:
+        M_tile_offdiag[tc] = 1
+  m.M_tile_colmask = M_tile_colmask
+  m.M_tile_offdiag = M_tile_offdiag
+  # whether M and its reverse-elimination fill-in cover every tile holding real DOFs
+  ntiles_nv = (mjm.nv + tile - 1) // tile
+  colmask = [sum(int(w) << (64 * k) for k, w in enumerate(row)) for row in M_tile_colmask[:ntiles_nv]]
+  for tk in range(ntiles_nv - 1, 0, -1):
+    if colmask[tk]:
+      parent = colmask[tk].bit_length() - 1
+      colmask[parent] |= colmask[tk] & ((1 << parent) - 1)
+  m.M_tile_full = all(colmask[tk] == (1 << tk) - 1 for tk in range(ntiles_nv))
+  if m.M_tile_full and has_h_perm:
+    has_h_perm = False
+    h_perm = np.arange(mjm.nv, dtype=np.int32)
+    h_invperm = h_perm
+  m.h_perm = h_perm
+  m.h_invperm = h_invperm
+  m.has_h_perm = has_h_perm
+
   all_twist_chains_exact, twist_dofs = (
     _rod_twist_chain_dofs(mjm, flex_rod_has_twist, flex_rod_edgeadr, flex_rod_edgenum, m.flex_rodedge_jnt)
     if (m.efm_chol_active or (m.nefmdof > 0 and nflexrodedge > 0))
@@ -2404,6 +2423,350 @@ def _kinematics_lanes(mjm: mujoco.MjModel) -> tuple[types.LaneSet, ...]:
       )
     )
   return tuple(lanes)
+
+
+def _tile_gemm(
+  nv: int,
+  edge_u: np.ndarray,
+  edge_v: np.ndarray,
+  perm: np.ndarray | None,
+  tile: int = types.TILE_SIZE_JTDAJ_DENSE,
+) -> int:
+  """Counts exact tile GEMMs in reverse symbolic tile Cholesky."""
+  ntiles = (nv + tile - 1) // tile
+  pu = perm[edge_u] if perm is not None else edge_u
+  pv = perm[edge_v] if perm is not None else edge_v
+  tu = pu // tile
+  tv = pv // tile
+  mask = tu != tv
+  if not np.any(mask):
+    return 0
+  t_lo = np.minimum(tu[mask], tv[mask])
+  t_hi = np.maximum(tu[mask], tv[mask])
+  tkeys = np.unique(t_hi.astype(np.int64) * ntiles + t_lo)
+  colmask = [0] * ntiles
+  for k in tkeys.tolist():
+    tk, ti = divmod(k, ntiles)
+    colmask[tk] |= 1 << ti
+  for tk in range(ntiles - 1, 0, -1):
+    cm = colmask[tk]
+    if cm:
+      parent = cm.bit_length() - 1
+      colmask[parent] |= cm & ((1 << parent) - 1)
+  rowmask = [0] * ntiles
+  for tk in range(ntiles):
+    cm = colmask[tk]
+    tk_bit = 1 << tk
+    while cm:
+      lsb = cm & -cm
+      rowmask[lsb.bit_length() - 1] |= tk_bit
+      cm ^= lsb
+  gemm = 0
+  for tk in range(ntiles):
+    rk = rowmask[tk]
+    if rk:
+      gemm += rk.bit_count()
+    cm = colmask[tk]
+    while cm:
+      lsb = cm & -cm
+      gemm += (rk & rowmask[lsb.bit_length() - 1]).bit_count()
+      cm ^= lsb
+  return gemm
+
+
+def _compute_h_perm(
+  mjm: mujoco.MjModel,
+  m: types.Model,
+  M_hinit_i: np.ndarray,
+  tile: int = types.TILE_SIZE_JTDAJ_DENSE,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+  """Computes a static rigid-last RCM permutation for sparse-tile Newton H, gated on tile GEMMs."""
+  nv = mjm.nv
+  ident = np.arange(nv, dtype=np.int32)
+  if mjm.nflex == 0 or nv <= types.SPARSE_BLOCK_CHOLESKY_DIM or not m.is_sparse:
+    return ident, ident, False
+
+  # Classify true 3-slide flex vertex bodies only; pinned vertices point to rigid parent bodies.
+  body_is_flex = np.zeros(mjm.nbody, dtype=bool)
+  slide_type = int(mujoco.mjtJoint.mjJNT_SLIDE)
+  for fi in range(mjm.nflex):
+    if mjm.flex_rigid[fi]:
+      continue
+    if mjm.flex_interp[fi] != 0:
+      adr, num = int(mjm.flex_nodeadr[fi]), int(mjm.flex_nodenum[fi])
+      bids = mjm.flex_nodebodyid[adr : adr + num]
+    else:
+      adr, num = int(mjm.flex_vertadr[fi]), int(mjm.flex_vertnum[fi])
+      bids = mjm.flex_vertbodyid[adr : adr + num]
+    for b in bids:
+      bi = int(b)
+      if bi > 0 and int(mjm.body_dofnum[bi]) == 3 and int(mjm.body_jntnum[bi]) == 3:
+        jadr = int(mjm.body_jntadr[bi])
+        if (
+          int(mjm.jnt_type[jadr]) == slide_type
+          and int(mjm.jnt_type[jadr + 1]) == slide_type
+          and int(mjm.jnt_type[jadr + 2]) == slide_type
+        ):
+          body_is_flex[bi] = True
+
+  # Group contiguous same-body DOFs into blocks of size <= 3.
+  bstart: list[int] = []
+  bsz: list[int] = []
+  is_flex: list[bool] = []
+  dof2blk = np.empty(nv, dtype=np.int32)
+  i = 0
+  while i < nv:
+    body = int(mjm.dof_bodyid[i])
+    s = 1
+    while s < 3 and i + s < nv and int(mjm.dof_bodyid[i + s]) == body:
+      s += 1
+    blk = len(bstart)
+    bstart.append(i)
+    bsz.append(s)
+    is_flex.append(bool(body_is_flex[body]))
+    dof2blk[i : i + s] = blk
+    i += s
+  nb = len(bstart)
+  if not any(is_flex):
+    return ident, ident, False
+
+  # Collect static DOF couplings from M + S_static + active J_eq.
+  u_chunks: list[np.ndarray] = []
+  v_chunks: list[np.ndarray] = []
+  if mjm.nC > 0:
+    m_c = mjm.M_colind.reshape(-1)
+    mask = m_c < M_hinit_i
+    if np.any(mask):
+      u_chunks.append(m_c[mask].astype(np.int32, copy=False))
+      v_chunks.append(M_hinit_i[mask].astype(np.int32, copy=False))
+  if m.nefmK > 0:
+    k_r = np.repeat(np.arange(nv, dtype=np.int32), m.efm_K_rownnz)
+    k_c = np.asarray(m.efm_K_colind, dtype=np.int32)
+    mask = k_r < k_c
+    if np.any(mask):
+      u_chunks.append(k_r[mask])
+      v_chunks.append(k_c[mask])
+
+  extra_u: list[int] = []
+  extra_v: list[int] = []
+
+  def _add_clique(dofs: Sequence[int]):
+    nd = len(dofs)
+    for a in range(nd):
+      da = int(dofs[a])
+      for b_idx in range(a + 1, nd):
+        db = int(dofs[b_idx])
+        if da < db:
+          extra_u.append(da)
+          extra_v.append(db)
+        elif db < da:
+          extra_u.append(db)
+          extra_v.append(da)
+
+  ten_colind = mjm.ten_J_colind.reshape(-1) if mjm.ntendon > 0 else np.zeros(0, dtype=np.int32)
+  for t in range(mjm.ntendon):
+    if (mjm.tendon_stiffness[t] > 0.0 or mjm.tendon_damping[t] > 0.0) and int(mjm.ten_J_rownnz[t]) > 1:
+      radr = int(mjm.ten_J_rowadr[t])
+      rnnz = int(mjm.ten_J_rownnz[t])
+      _add_clique(ten_colind[radr : radr + rnnz])
+
+  if m.nflexrodedge > 0:
+    for fi in range(mjm.nflex):
+      if mjm.flex_rigid[fi] or not m.flex_rod_has_twist[fi]:
+        continue
+      b_adr = int(mjm.flex_bendingadr[fi])
+      nhinge = int(mjm.flex_bending[b_adr]) if b_adr >= 0 else 0
+      eadr = int(m.flex_rod_edgeadr[fi])
+      for hi in range(nhinge):
+        j0 = int(m.flex_rodedge_jnt[eadr + hi])
+        j1 = int(m.flex_rodedge_jnt[eadr + hi + 1])
+        d0 = int(mjm.jnt_dofadr[j0]) if j0 >= 0 else -1
+        d1 = int(mjm.jnt_dofadr[j1]) if j1 >= 0 else -1
+        if d0 >= 0 and d1 >= 0 and d0 != d1:
+          extra_u.append(min(d0, d1))
+          extra_v.append(max(d0, d1))
+
+  if mjm.neq > 0:
+    flexedge_colind = mjm.flexedge_J_colind.reshape(-1)
+    has_flexstrain = False
+    for eq in range(mjm.neq):
+      if not mjm.eq_active0[eq]:
+        continue
+      et = int(mjm.eq_type[eq])
+      if et == int(mujoco.mjtEq.mjEQ_FLEX):
+        fi = int(mjm.eq_obj1id[eq])
+        if mjm.flex_rigid[fi] or mjm.flex_interp[fi] != 0:
+          continue
+        e0 = int(mjm.flex_edgeadr[fi])
+        for e in range(e0, e0 + int(mjm.flex_edgenum[fi])):
+          if mjm.flexedge_rigid[e]:
+            continue
+          radr = int(mjm.flexedge_J_rowadr[e])
+          rnnz = int(mjm.flexedge_J_rownnz[e])
+          if rnnz > 1:
+            _add_clique(flexedge_colind[radr : radr + rnnz])
+      elif et == int(mujoco.mjtEq.mjEQ_FLEXSTRAIN):
+        has_flexstrain = True
+      elif et == int(mujoco.mjtEq.mjEQ_FLEXVERT):
+        fi = int(mjm.eq_obj1id[eq])
+        if mjm.flex_rigid[fi] or mjm.flex_interp[fi] != 0:
+          continue
+        vadr = int(mjm.flex_vertadr[fi])
+        e0 = int(mjm.flex_edgeadr[fi])
+        for e in range(e0, e0 + int(mjm.flex_edgenum[fi])):
+          if mjm.flexedge_rigid[e]:
+            continue
+          b0 = int(mjm.flex_vertbodyid[vadr + int(mjm.flex_edge[e, 0])])
+          b1 = int(mjm.flex_vertbodyid[vadr + int(mjm.flex_edge[e, 1])])
+          dofs = []
+          for b in (b0, b1):
+            if b > 0 and int(mjm.body_dofnum[b]) > 0:
+              d_idx = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
+              while d_idx >= 0:
+                dofs.append(d_idx)
+                d_idx = int(mjm.dof_parentid[d_idx])
+          if len(dofs) > 1:
+            _add_clique(dofs)
+      elif et == int(mujoco.mjtEq.mjEQ_JOINT):
+        j1, j2 = int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])
+        if j1 >= 0 and j2 >= 0:
+          d1, d2 = int(mjm.jnt_dofadr[j1]), int(mjm.jnt_dofadr[j2])
+          if d1 != d2:
+            extra_u.append(min(d1, d2))
+            extra_v.append(max(d1, d2))
+      elif et in (int(mujoco.mjtEq.mjEQ_CONNECT), int(mujoco.mjtEq.mjEQ_WELD)):
+        is_site = int(mjm.eq_objtype[eq]) == int(mujoco.mjtObj.mjOBJ_SITE)
+        o1, o2 = int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])
+        b1 = int(mjm.site_bodyid[o1]) if is_site and o1 >= 0 else o1
+        b2 = int(mjm.site_bodyid[o2]) if is_site and o2 >= 0 else o2
+        dofs_set: set[int] = set()
+        for b in (b1, b2):
+          if b > 0 and int(mjm.body_dofnum[b]) > 0:
+            d_idx = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
+            while d_idx >= 0:
+              dofs_set.add(d_idx)
+              d_idx = int(mjm.dof_parentid[d_idx])
+        if len(dofs_set) > 1:
+          _add_clique(list(dofs_set))
+      elif et == int(mujoco.mjtEq.mjEQ_TENDON):
+        dofs_set = set()
+        for t in (int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])):
+          if t >= 0:
+            radr = int(mjm.ten_J_rowadr[t])
+            rnnz = int(mjm.ten_J_rownnz[t])
+            dofs_set.update(int(x) for x in ten_colind[radr : radr + rnnz])
+        if len(dofs_set) > 1:
+          _add_clique(list(dofs_set))
+    if has_flexstrain and m.neq_flexstrain > 0:
+      for r in range(m.neq_flexstrain):
+        radr = int(m.flexstrain_J_rowadr[r])
+        rnnz = int(m.flexstrain_J_rownnz[r])
+        if rnnz > 1:
+          _add_clique(m.flexstrain_J_colind[radr : radr + rnnz])
+
+  if extra_u:
+    u_chunks.append(np.array(extra_u, dtype=np.int32))
+    v_chunks.append(np.array(extra_v, dtype=np.int32))
+  if not u_chunks:
+    return ident, ident, False
+
+  all_u = np.concatenate(u_chunks)
+  all_v = np.concatenate(v_chunks)
+  keys = np.unique(all_u.astype(np.int64) * nv + all_v)
+  edge_u = (keys // nv).astype(np.int32)
+  edge_v = (keys % nv).astype(np.int32)
+
+  # Build block adjacency graph.
+  bu = dof2blk[edge_u]
+  bv = dof2blk[edge_v]
+  bmask = bu != bv
+  adj: list[list[int]] = [[] for _ in range(nb)]
+  if np.any(bmask):
+    b_lo = np.minimum(bu[bmask], bv[bmask])
+    b_hi = np.maximum(bu[bmask], bv[bmask])
+    bkeys = np.unique(b_lo.astype(np.int64) * nb + b_hi)
+    for k in bkeys.tolist():
+      u_b, v_b = divmod(k, nb)
+      adj[u_b].append(v_b)
+      adj[v_b].append(u_b)
+
+  # Rigid-last RCM: keep all rigid/non-flex blocks at [0..nrigid-1] (eliminated last in
+  # reverse Cholesky), and order remaining flex blocks with pseudo-peripheral Cuthill-McKee.
+  rigid = [b for b in range(nb) if not is_flex[b]]
+  vis = [not f for f in is_flex]
+  dist = [-1] * nb
+  seq: list[int] = []
+  for start in range(nb):
+    if vis[start]:
+      continue
+    root = start
+    best_d = -1
+    for _ in range(10):
+      comp = [root]
+      dist[root] = 0
+      head = 0
+      max_d = 0
+      while head < len(comp):
+        u = comp[head]
+        head += 1
+        du1 = dist[u] + 1
+        for v in adj[u]:
+          if not vis[v] and dist[v] == -1:
+            dist[v] = du1
+            if du1 > max_d:
+              max_d = du1
+            comp.append(v)
+      next_root = root
+      best_deg = nb + 1
+      for u in comp:
+        if dist[u] == max_d and len(adj[u]) < best_deg:
+          best_deg = len(adj[u])
+          next_root = u
+        dist[u] = -1
+      if max_d <= best_d:
+        break
+      best_d = max_d
+      root = next_root
+
+    vis[root] = True
+    q = deque([root])
+    while q:
+      u = q.popleft()
+      seq.append(u)
+      nbrs = [v for v in adj[u] if not vis[v]]
+      nbrs.sort(key=lambda v: (len(adj[v]), v))
+      for v in nbrs:
+        vis[v] = True
+        q.append(v)
+
+  def _expand(order: list[int]) -> tuple[np.ndarray, np.ndarray]:
+    invperm = np.empty(nv, dtype=np.int32)
+    cur = 0
+    for b in order:
+      s = bsz[b]
+      st = bstart[b]
+      invperm[cur : cur + s] = np.arange(st, st + s, dtype=np.int32)
+      cur += s
+    perm = np.empty(nv, dtype=np.int32)
+    perm[invperm] = np.arange(nv, dtype=np.int32)
+    return perm, invperm
+
+  gemm_nat = _tile_gemm(nv, edge_u, edge_v, None, tile)
+  if gemm_nat == 0:
+    return ident, ident, False
+
+  perm_f, invperm_f = _expand(rigid + seq)
+  gemm_f = _tile_gemm(nv, edge_u, edge_v, perm_f, tile)
+  perm_r, invperm_r = _expand(rigid + seq[::-1])
+  gemm_r = _tile_gemm(nv, edge_u, edge_v, perm_r, tile)
+  if gemm_r < gemm_f:
+    best_gemm, best_perm, best_invperm = gemm_r, perm_r, invperm_r
+  else:
+    best_gemm, best_perm, best_invperm = gemm_f, perm_f, invperm_f
+
+  if best_gemm * 100 <= 85 * gemm_nat and best_gemm < gemm_nat:
+    return best_perm, best_invperm, True
+  return ident, ident, False
 
 
 def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = False):
