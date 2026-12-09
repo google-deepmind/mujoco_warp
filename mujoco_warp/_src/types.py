@@ -2824,12 +2824,8 @@ class IslandContext:
   # its J'J term in the megakernel's next H update (D or -D where it flipped, else 0)
   row_quad: array("nworld", "*", bool)
   row_w: array("nworld", "*", float)
-  # elliptic cones: per-contact quadratics along the search (see _cone_quad), and the virtual
-  # rows of cone-state rows (_cone_virtual_row: coefficients, weight, contact's first row)
+  # elliptic cones: per-contact quadratics along the search (see _cone_quad)
   row_cone: array("nworld", "*", wp.vec3)
-  cone_coef: array("nworld", "*", vec6)
-  cone_weight: array("nworld", "*", float)
-  cone_base: array("nworld", "*", int)
   # per-island dense blocks: Hessian and its factor
   H: array("nworld", "*", "*", float)
   U: array("nworld", "*", "*", float)

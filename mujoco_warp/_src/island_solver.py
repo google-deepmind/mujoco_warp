@@ -24,7 +24,6 @@ DOFs, islands and the tile pairs of each island's Hessian.
 """
 
 import functools
-from typing import Any
 
 import warp as wp
 
@@ -41,9 +40,8 @@ from mujoco_warp._src.solver import MEGAKERNEL_STAGE_ROWS
 from mujoco_warp._src.solver import MEGAKERNEL_THREADS_PER_SM
 from mujoco_warp._src.solver import IslandProblems
 from mujoco_warp._src.solver import JTDACJ_sparse
-from mujoco_warp._src.solver import active_check
 from mujoco_warp._src.solver import constraint_row
-from mujoco_warp._src.solver import is_cone_row
+from mujoco_warp._src.solver import elliptic_curvature_funcs
 from mujoco_warp._src.solver import is_equality_row
 from mujoco_warp._src.solver import is_friction_row
 from mujoco_warp._src.solver import jtdaj_groups_per_world
@@ -52,7 +50,6 @@ from mujoco_warp._src.solver import jtdaj_upper_nblock
 from mujoco_warp._src.solver import linesearch_iterative_kernel
 from mujoco_warp._src.solver import linesearch_iterative_kernel_func
 from mujoco_warp._src.solver import newton_converged
-from mujoco_warp._src.solver import row_weight
 from mujoco_warp._src.support import mul_m_indices
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import cache_kernel
@@ -567,7 +564,7 @@ def _pool_seed(
     tilebase = tilebase_in[worldid, g]
     vbase = vbase_in[worldid, g]
     if ntile == 1:
-      # the part of the tile the factorization reads (_dense_factor: half size for small groups)
+      # the part of the tile the factorization reads (_megakernel: half size for small groups)
       size = wp.where(n <= _TILE // 2, _TILE // 2, _TILE)
       for idx in range(lane, size * size, nthread):
         r = idx // size
@@ -685,8 +682,7 @@ def _mul_m_search(
 @cache_kernel
 def _rows(initial: bool):
   INITIAL = initial
-  # the world solver's row evaluation, with the virtual rows of the dense groups' H
-  ROW = constraint_row(True)
+  ROW = constraint_row(False)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -715,11 +711,7 @@ def _rows(initial: bool):
     cone_weight_out: wp.array2d[float],
     cone_base_out: wp.array2d[int],
   ):
-    """Force and state of a row of an elliptic model, initially or at its next point.
-
-    A cone-state row's curvature is a weighted virtual row over its contact's rows
-    (_cone_virtual_row), which _dense_rows_h folds into the dense groups' H.
-    """
+    """Force and state of a row of an elliptic model, initially or at its next point."""
     worldid, lane = wp.tid()
     for row in range(lane, wp.min(nefc_in[worldid], efc_island_in.shape[1]), lanes):
       islandid = efc_island_in[worldid, row]
@@ -861,57 +853,15 @@ def _quad_weight(D: float, state: int) -> float:
   return wp.where(state == types.ConstraintState.QUADRATIC.value, D, 0.0)
 
 
-@wp.func
-def _rewrite_cone_rows_block(
-  # Data in:
-  efc_J_in: wp.array3d[float],
-  efc_state_in: wp.array2d[int],
-  # In:
-  block: wp.vec4i,
-  ctx_cone_coef_in: wp.array2d[types.vec6],
-  ctx_cone_base_in: wp.array2d[int],
-  worldid: int,
-  rank: int,
-  lanes: int,
-  nefc_world: int,
-  k: int,
-  nrow: int,
-  ncol: int,
-  J_kj: Any,
-):
-  """_rewrite_cone_rows of a group whose rows are its block of efc.J (n = block[0] a row)."""
-  for it in range((nrow * ncol + lanes - 1) // lanes):
-    e = it * lanes + rank
-    in_tile = e < nrow * ncol
-    ec = wp.where(in_tile, e, 0)
-    erow = ec // ncol
-    dofid = ec - erow * ncol
-    efcid = k + erow
-    enable = in_tile and (efcid < nefc_world)
-    if enable:
-      enable = efc_state_in[worldid, efcid] == types.ConstraintState.CONE.value
-    value = float(0.0)
-    if enable and dofid < block[0]:
-      base = ctx_cone_base_in[worldid, efcid]
-      coef = ctx_cone_coef_in[worldid, efcid]
-      # zero past condim; bound rows of contacts truncated by njmax
-      for dim in range(6):
-        row = base + dim
-        if (coef[dim] != 0.0) and (row >= 0) and (row < nefc_world):
-          value += coef[dim] * efc_J_in[worldid, 0, block[1] + (row - block[3]) * island.dense_stride(block[0]) + dofid]
-    wp.tile_scatter_masked(J_kj, erow, dofid, value, enable)
-
-
 @cache_kernel
-def _dense_rows_h(width: int, elliptic: bool):
+def _dense_rows_h(width: int):
   """Upper triangle of H = M + J'DJ over a group's dense rows (_update_gradient_JTDAJ_dense_tiled).
 
-  Elliptic: cone-state rows enter as their virtual rows (_rows), as in the world solver.
+  Quadratic rows only: the megakernel adds the cone contacts of an elliptic model when it factors.
   """
   # a multiple of 4 (io._island_tree_nv), as the 4x2 blocks of jtdaj_upper_add need
   W = width
   K = 16
-  ELLIPTIC = elliptic
   NBLOCK = jtdaj_upper_nblock(W)
 
   @wp.kernel(module="unique", enable_backward=False)
@@ -940,9 +890,6 @@ def _dense_rows_h(width: int, elliptic: bool):
     vbase_in: wp.array2d[int],
     row2dof_in: wp.array2d[int],
     done_in: wp.array2d[bool],
-    cone_coef_in: wp.array2d[types.vec6],
-    cone_weight_in: wp.array2d[float],
-    cone_base_in: wp.array2d[int],
     iJ_in: wp.array3d[float],
     # Out:
     H_out: wp.array3d[float],
@@ -996,29 +943,12 @@ def _dense_rows_h(width: int, elliptic: bool):
       # row weights of a chunk, shared so that every thread can read them
       D_shared = wp.tile_empty(shape=K, dtype=float, storage="shared")
       for k in range(0, nrow, K):
-        if wp.static(ELLIPTIC):
-          J_k = wp.tile_load(J, shape=(K, W), offset=(k, 0), bounds_check=True, storage="shared")
-          state_k = wp.tile_load(state, shape=K, offset=rowadr + k, bounds_check=True)
-          # not a shared wp.func: Warp does not reserve shared memory for a tile returned by one
-          active = wp.tile_map(active_check, wp.tile_arange(K, dtype=int), wp.tile_ones(shape=K, dtype=int) * (nrow - k))
-          D_k = wp.tile_map(
-            row_weight,
-            wp.tile_load(D, shape=K, offset=rowadr + k, bounds_check=True),
-            state_k,
-            wp.tile_load(cone_weight_in[worldid], shape=K, offset=rowadr + k, bounds_check=True),
-            active,
-          )
-          if wp.tile_reduce(wp.add, wp.tile_map(is_cone_row, state_k, active))[0] > 0:
-            _rewrite_cone_rows_block(
-              iJ_in, efc_state_in, block, cone_coef_in, cone_base_in, worldid, lane, lanes, rowadr + nrow, rowadr + k, K, W, J_k
-            )
-        else:
-          J_k = wp.tile_load(J, shape=(K, W), offset=(k, 0), bounds_check=True, storage="shared")
-          D_k = wp.tile_map(
-            _quad_weight,
-            wp.tile_load(D, shape=K, offset=rowadr + k, bounds_check=True),
-            wp.tile_load(state, shape=K, offset=rowadr + k, bounds_check=True),
-          )
+        J_k = wp.tile_load(J, shape=(K, W), offset=(k, 0), bounds_check=True, storage="shared")
+        D_k = wp.tile_map(
+          _quad_weight,
+          wp.tile_load(D, shape=K, offset=rowadr + k, bounds_check=True),
+          wp.tile_load(state, shape=K, offset=rowadr + k, bounds_check=True),
+        )
         wp.tile_assign(D_shared, D_k)
         jtdaj_upper_add(W, D_shared, J_k, K, NBLOCK, lane, lanes, h)
       wp.tile_store(H_out[worldid], h, offset=(row0, 0))
@@ -1363,72 +1293,115 @@ def _tile_newton(n: int, ntile: int):
   return func
 
 
-@cache_kernel
-def _dense_factor(ntile: int):
-  """Newton directions of one-tile groups; small ones factor at half size (cuSolverDx is slower)."""
-  N = _TILE if ntile == 1 else _ONE_TILE_NV
-  HALF = _TILE // 2
-  full = _tile_newton(N, ntile)
-  half = _tile_newton(HALF, 1) if ntile == 1 else full
+def _tile_newton_cone(n: int, ntile: int, max_condim: int):
+  """_tile_newton for elliptic cones: the contacts in the cone's middle zone on top of the base H.
 
-  @wp.kernel(module="unique", enable_backward=False, module_options={"enable_mathdx_gemm": False})
-  def kernel(
+  As solver._add_cone_contacts_func, over a group's rows and DOFs.
+  """
+  curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
+  R = n - _TILE
+  PAD = max(ntile * _TILE - n, 1)
+
+  @wp.func
+  def func(
     # Model:
-    ntree: int,
+    opt_impratio_invsqrt: wp.array[float],
     # Data in:
-    nisland_in: wp.array[int],
-    island_nv_in: wp.array2d[int],
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
     # In:
-    group_count_in: wp.array[int],
-    group_list_in: wp.array2d[int],
-    cls: int,
-    nblock: int,
-    tilebase_in: wp.array2d[int],
-    ntile_in: wp.array2d[int],
-    vbase_in: wp.array2d[int],
-    done_in: wp.array2d[bool],
-    niter_in: wp.array2d[int],
-    state_changed_in: wp.array2d[bool],
-    grad_in: wp.array2d[float],
-    H_in: wp.array3d[float],
+    dof2row_in: wp.array2d[int],
+    row_jaref_in: wp.array2d[float],
+    worldid: int,
+    row0: int,
+    nrow: int,
+    block: wp.vec4i,
+    vbase: int,
+    ndof: int,
+    lane: int,
+    H_in: wp.array2d[float],
+    hrow0: int,
+    grad_in: wp.array[float],
     # Out:
-    search_out: wp.array2d[float],
-    search_dot_out: wp.array2d[float],
-    newton_decrement_out: wp.array2d[float],
-    grad_scale_out: wp.array2d[float],
-  ):
-    bid, lane = wp.tid()
-    for e in range(bid, group_count_in[cls], nblock):
-      worldid = group_list_in[cls, e] // ntree
-      islandid = group_list_in[cls, e] % ntree
-      if islandid >= nisland_in[worldid]:
+    search_out: wp.array[float],
+  ) -> wp.vec2:
+    lanes = wp.block_dim()
+    if wp.static(ntile == 1):
+      U = wp.tile_load(H_in, shape=(n, n), offset=(hrow0, 0), storage="shared")
+    else:
+      # the block's upper tiles (0, 0), (0, 1), (1, 1), cut to n (as _tile_newton)
+      U = wp.tile_zeros(shape=(n, n), dtype=float, storage="shared")
+      wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(hrow0, 0)))
+      wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(hrow0 + _TILE, 0)), offset=(0, _TILE))
+      wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(hrow0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
+    for r in range(nrow):
+      row = row0 + r
+      if efc_state_in[worldid, row] != types.ConstraintState.CONE.value:
         continue
-      if done_in[worldid, islandid]:
+      conid = efc_id_in[worldid, row]
+      # a contact's first row
+      if contact_efc_address_in[conid, 0] != row:
         continue
-      if ntile_in[worldid, islandid] != wp.static(ntile):
-        continue
-      nv = island_nv_in[worldid, islandid]
-      if nv > N:
-        continue
-      if _stable(niter_in[worldid, islandid], state_changed_in[worldid, islandid]):
-        continue
-      vbase = vbase_in[worldid, islandid]
-      row0 = _TILE * tilebase_in[worldid, islandid]
-      sums = wp.vec2(0.0)
-      # the static test outside: joined with the runtime one it would compile both factorizations
-      if wp.static(ntile == 1):
-        if nv <= HALF:
-          sums = wp.static(half)(H_in[worldid], row0, grad_in[worldid], vbase, search_out[worldid])
-        else:
-          sums = wp.static(full)(H_in[worldid], row0, grad_in[worldid], vbase, search_out[worldid])
+      condim = contact_dim_in[conid]
+      terms = curvature_terms(opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], row_jaref_in, worldid, row, condim)
+      support = int(0)
+      head_adr = int(0)
+      rowstride = int(0)
+      if block[0] > 0:
+        support = block[0]
+        rowstride = island.dense_stride(block[0])
+        head_adr = block[1] + r * rowstride
       else:
-        sums = wp.static(full)(H_in[worldid], row0, grad_in[worldid], vbase, search_out[worldid])
-      if lane == 0:
-        search_dot_out[worldid, islandid] = sums[0]
-        newton_decrement_out[worldid, islandid] = sums[1]
-        grad_scale_out[worldid, islandid] = 1.0
+        support = efc_J_rownnz_in[worldid, row]
+        rowstride = support
+        head_adr = efc_J_rowadr_in[worldid, row]
+      rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
+      for dim in range(1, wp.static(max_condim)):
+        rowadr[dim] = head_adr + dim * rowstride
+      n_entries = support * (support + 1) // 2
+      for it in range((n_entries + lanes - 1) // lanes):
+        entry = it * lanes + lane
+        has_entry = entry < n_entries
+        hrow = int(0)
+        hcol = int(0)
+        hval = float(0.0)
+        if has_entry:
+          bc = _triangle_row(entry)
+          br = entry - bc * (bc + 1) // 2
+          li = br
+          lj = bc
+          if block[0] == 0:
+            li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, head_adr + br]] - vbase
+            lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, head_adr + bc]] - vbase
+          if li >= 0 and li < ndof and lj >= 0 and lj < ndof:
+            hrow = wp.min(li, lj)
+            hcol = wp.max(li, lj)
+            hval = hessian_entry(efc_J_in, terms, rowadr, worldid, br, bc, condim)
+          else:
+            has_entry = False
+        wp.tile_scatter_add(U, hrow, hcol, hval, has_entry, False)
+    if wp.static(CHOLESKY_KEEP_OPPOSITE):
+      wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
+    else:
+      wp.tile_cholesky_inplace(U, fill_mode="upper")
+    b = wp.tile_load(grad_in, shape=n, offset=vbase)
+    x = wp.tile_cholesky_solve(U, b, fill_mode="upper")
+    wp.tile_store(search_out, wp.tile_map(wp.neg, x), offset=vbase)
+    if wp.static(n < ntile * _TILE):
+      # the group's DOF rows past n are padding
+      wp.tile_store(search_out, wp.tile_zeros(shape=PAD, dtype=float), offset=vbase + n)
+    return wp.tile_reduce(wp.add, wp.tile_map(solve_search_sums, b, x))[0]
 
-  return kernel
+  return func
 
 
 @wp.kernel
@@ -1521,14 +1494,10 @@ def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> t
     mv=wp.empty((nworld, nrow), dtype=float),
     row_jaref=wp.empty((nworld, njmax), dtype=float),
     row_jv=wp.empty((nworld, njmax), dtype=float),
-    # the megakernel's (pyramidal cones)
-    row_quad=wp.empty((0, 0) if elliptic else (nworld, njmax), dtype=bool),
-    row_w=wp.empty((0, 0) if elliptic else (nworld, njmax), dtype=float),
+    # the megakernel's
+    row_quad=wp.empty((nworld, njmax), dtype=bool),
+    row_w=wp.empty((nworld, njmax), dtype=float),
     row_cone=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=wp.vec3),
-    # weights are tile-loaded in whole row chunks, as the dense rows
-    cone_coef=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=types.vec6),
-    cone_weight=wp.empty((nworld, njmax + _TILE) if elliptic else (0, 0), dtype=float),
-    cone_base=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=int),
     H=wp.empty(pool, dtype=float),
     # only groups factored blocked have a factor apart from H
     U=wp.empty(pool if nv > _ONE_TILE_NV else (0, 0, 0), dtype=float),
@@ -1612,15 +1581,20 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
 
 
 def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, initial: bool):
-  """H = M + J'DJ over the quadratic rows (initial: of all groups, else of those iterating)."""
-  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  """H = M + J'DJ over the quadratic rows (initial: of all groups, else of those iterating).
+
+  Elliptic cones: with the cone contacts in groups factored blocked (JTDACJ_sparse); the megakernel
+  adds those of the other groups when it factors.
+  """
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC and m.nv > _ONE_TILE_NV
 
   def sparse_h():
     # dense rows have no constraint groups; elliptic: a block per constraint group (a CPU block is
     # one thread, as in _update_gradient)
     threads_per_group = 1 if elliptic and wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
     block_dim = threads_per_group if elliptic else m.block_dim.update_gradient_JTDAJ_sparse
-    kernel = JTDACJ_sparse(m.opt.cone, max(3, int(m.nmaxcondim)) if elliptic else 3, block_dim, _TILE)
+    cone = types.ConeType.ELLIPTIC if elliptic else types.ConeType.PYRAMIDAL
+    kernel = JTDACJ_sparse(cone, max(3, int(m.nmaxcondim)) if elliptic else 3, block_dim, _TILE)
     groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
     wp.launch(
       kernel,
@@ -1647,6 +1621,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
         groups_per_world,
         g.efc_group,
         ctx.done,
+        g.group_nv,
       ],
       outputs=[ctx.H],
       block_dim=block_dim,
@@ -1654,7 +1629,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
 
   def dense_h():
     wp.launch_tiled(
-      _dense_rows_h(island.dense_width(m), elliptic),
+      _dense_rows_h(island.dense_width(m)),
       dim=_nblock(d),
       inputs=[
         m.ntree,
@@ -1678,9 +1653,6 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
         ctx.vbase,
         ctx.row2dof,
         ctx.done,
-        ctx.cone_coef,
-        ctx.cone_weight,
-        ctx.cone_base,
         d.efc.J,
       ],
       outputs=[ctx.H],
@@ -1692,13 +1664,8 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
   dense_h()
 
 
-def _evaluate(
-  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, initial: bool, h: bool = True
-) -> wp.Stream | None:
-  """An elliptic model's constraint state at the current point, J'force of sparse islands and H.
-
-  h: False without iterations, which need no H.
-  """
+def _launch_rows(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, initial: bool):
+  """An elliptic model's constraint state at the current point."""
   rows_kernel = _rows(initial)
   rows_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, rows_kernel)
   wp.launch(
@@ -1723,18 +1690,15 @@ def _evaluate(
       d.efc.force,
       d.efc.state,
       ctx.state_changed,
-      ctx.cone_coef,
-      ctx.cone_weight,
-      ctx.cone_base,
+      None,
+      None,
+      None,
     ],
   )
 
-  # H is assembled again at every point, on a second stream beside J'force and the gradient
-  h_stream = side_stream(d.qacc.device) if h else None
-  if h:
-    with wp.ScopedStream(h_stream):
-      _assemble_h(m, d, ctx, g, initial)
 
+def _launch_frc(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+  """J'force of the sparse groups that iterate."""
   # J'force: a block per world, sized for one resident wave (more waves only add scan barriers)
   device = d.qacc.device
   block_dim = 1
@@ -1769,6 +1733,16 @@ def _evaluate(
     outputs=[ctx.frc],
     block_dim=block_dim,
   )
+
+
+def _evaluate(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups) -> wp.Stream | None:
+  """Constraint state, J'force and H at the next point of the groups that iterate."""
+  _launch_rows(m, d, ctx, g, initial=False)
+  # H is assembled again at every point, on a second stream beside J'force and the gradient
+  h_stream = side_stream(d.qacc.device)
+  with wp.ScopedStream(h_stream):
+    _assemble_h(m, d, ctx, g, initial=False)
+  _launch_frc(m, d, ctx, g)
   return h_stream
 
 
@@ -1811,74 +1785,32 @@ def _launch_grad(d: types.Data, ctx: types.IslandContext, g: types.IslandGroups,
 
 
 def _direction(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, h_stream: wp.Stream | None):
-  """Gradient and Newton direction at the current point (as the world solver's _update_gradient)."""
-  nrow = ctx.qacc.shape[1]
+  """Gradient and Newton direction of the groups factored blocked (as _update_gradient)."""
   _launch_grad(d, ctx, g, final=False)
   if h_stream is not None:
     wp.wait_stream(h_stream)
-
-  def dense_factor(ntile: int):
-    wp.launch_tiled(
-      _dense_factor(ntile),
-      dim=_nblock(d),
-      inputs=[
-        m.ntree,
-        g.ngroup,
-        g.group_nv,
-        ctx.group_count,
-        ctx.group_list,
-        ntile,
-        _nblock(d),
-        ctx.tilebase,
-        ctx.ntile,
-        ctx.vbase,
-        ctx.done,
-        ctx.niter,
-        ctx.state_changed,
-        ctx.grad.reshape((d.nworld, nrow)),
-        ctx.H,
-      ],
-      outputs=[ctx.search.reshape((d.nworld, nrow)), ctx.search_dot, ctx.newton_decrement, ctx.grad_scale],
-      block_dim=_TILE,
-    )
-
-  def blocked_factor():
-    wp.launch_tiled(
-      _factor(_blocked_rows(m.nv)),
-      dim=_nblock(d),
-      inputs=[
-        m.ntree,
-        g.ngroup,
-        g.group_nv,
-        ctx.group_count,
-        ctx.group_list,
-        _nblock(d),
-        ctx.tilebase,
-        ctx.ntile,
-        ctx.vbase,
-        ctx.done,
-        ctx.niter,
-        ctx.state_changed,
-        ctx.grad,
-        ctx.H,
-      ],
-      outputs=[ctx.U, ctx.search, ctx.search_dot, ctx.newton_decrement, ctx.grad_scale],
-      block_dim=m.block_dim.update_gradient_cholesky_blocked,
-    )
-
-  def multi_tile():
-    dense_factor(2)
-    if m.nv > _ONE_TILE_NV:
-      blocked_factor()
-
-  dense_factor(1)
-  # groups of several tiles: only in models that can have them, and only when some group has
-  # them (one-tile groups nearly always)
-  if m.nv > _TILE:
-    if m.opt.graph_conditional:
-      wp.capture_if(ctx.group_count[4:5], on_true=multi_tile)
-    else:
-      multi_tile()
+  wp.launch_tiled(
+    _factor(_blocked_rows(m.nv)),
+    dim=_nblock(d),
+    inputs=[
+      m.ntree,
+      g.ngroup,
+      g.group_nv,
+      ctx.group_count,
+      ctx.group_list,
+      _nblock(d),
+      ctx.tilebase,
+      ctx.ntile,
+      ctx.vbase,
+      ctx.done,
+      ctx.niter,
+      ctx.state_changed,
+      ctx.grad,
+      ctx.H,
+    ],
+    outputs=[ctx.U, ctx.search, ctx.search_dot, ctx.newton_decrement, ctx.grad_scale],
+    block_dim=m.block_dim.update_gradient_cholesky_blocked,
+  )
 
 
 def _launch_done(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
@@ -1909,7 +1841,7 @@ def _launch_done(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
 
 
 def _linesearch(m: types.Model) -> wp.Kernel:
-  """The world solver's linesearch over the groups of an elliptic model."""
+  """The world solver's linesearch over the blocked groups of an elliptic model."""
   return linesearch_iterative_kernel(
     m.opt.ls_iterations, types.ConeType.ELLIPTIC, False, True, False, int(m.opt.warn_overflow), False, False, True, True
   )
@@ -1944,15 +1876,25 @@ def _problems(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.
 
 @cache_kernel
 def _megakernel(
-  width: int, ls_iterations: int, warn_overflow: int, wide: bool, blocked_rows: int, iterate: bool, block_dim: int
+  width: int,
+  ls_iterations: int,
+  warn_overflow: int,
+  wide: bool,
+  blocked_rows: int,
+  iterate: bool,
+  block_dim: int,
+  elliptic: bool,
+  max_condim: int,
 ):
   """A group's solve in one block, from the rows and H at the start point.
 
-  The first round finds the direction there, the later ones run _iteration's phases.
+  The first round finds the direction there, the later ones run a Newton iteration each.
 
   wide: the groups of more than one tile (sparse rows; one tile of up to 48 DOFs or blocked), else
   those of one tile (dense or sparse rows). blocked_rows: 0 for models without blocked groups.
   iterate: False without iterations, which need the forces at the start point but no direction.
+  elliptic: H holds the quadratic rows; the cone contacts are added to the tile that is factored
+  (as solver._incremental_elliptic). Blocked elliptic groups are not solved here.
   """
   WIDE = wide
   STAGE = MEGAKERNEL_STAGE_ROWS
@@ -1960,9 +1902,25 @@ def _megakernel(
   STAGE_W = -(-width // block_dim) * block_dim
   HALF = _TILE // 2
   BS = types.TILE_SIZE_JTDAJ_DENSE
+  ELLIPTIC = elliptic
   linesearch = linesearch_iterative_kernel_func(
-    ls_iterations, types.ConeType.PYRAMIDAL, False, True, True, warn_overflow, False, False, True, True
+    ls_iterations,
+    types.ConeType.ELLIPTIC if elliptic else types.ConeType.PYRAMIDAL,
+    False,
+    True,
+    True,
+    warn_overflow,
+    False,
+    False,
+    True,
+    True,
   )
+  if elliptic and wide:
+    assert blocked_rows == 0
+    cone48 = _tile_newton_cone(_ONE_TILE_NV, 2, max_condim)
+  elif elliptic:
+    full_cone = _tile_newton_cone(_TILE, 1, max_condim)
+    half_cone = _tile_newton_cone(_TILE // 2, 1, max_condim)
   ROW = constraint_row(False)
   row_dot = _row_dot(width)
   record_done = _record_done(warn_overflow)
@@ -2052,7 +2010,9 @@ def _megakernel(
     slot, lane = wp.tid()
     lanes = wp.block_dim()
     nunit = group_count_in[1]
-    if wp.static(WIDE):
+    if wp.static(WIDE and ELLIPTIC):
+      nunit = group_count_in[2]
+    elif wp.static(WIDE):
       nunit = group_count_in[2] + group_count_in[3]
     else:
       stage_rows = wp.tile_zeros(shape=(wp.static(STAGE), wp.static(STAGE_W)), dtype=float, storage="shared")
@@ -2090,6 +2050,12 @@ def _megakernel(
         # the first round has the rows and H of the start point (_init_rows, _assemble_h)
         first = _iter == 0
         state_changed = bool(False)
+        if wp.static(ELLIPTIC):
+          if first:
+            # the base H holds the quadratic rows (_assemble_h)
+            for r in range(lane, nrow, lanes):
+              row_quad_out[worldid, row0 + r] = efc_state_out[worldid, row0 + r] == types.ConstraintState.QUADRATIC.value
+            tile_sync()
         if not first:
           # M search and J search, unless the search direction is kept
           if not search_unchanged_out[u]:
@@ -2187,6 +2153,10 @@ def _megakernel(
             )
             if old_state != state:
               flips[1] += 1
+            if wp.static(ELLIPTIC):
+              # the curvature of a contact in the cone's middle zone changes with every iterate
+              if state == types.ConstraintState.CONE.value:
+                flips[1] += 1
             quad = state == types.ConstraintState.QUADRATIC.value
             w = float(0.0)
             if quad != row_quad_out[worldid, row]:
@@ -2287,10 +2257,95 @@ def _megakernel(
           )
           tile_sync()
           if wp.static(ITERATE):
-            # the Newton direction, as _dense_factor and _factor (slower in a function of its own)
+            # the Newton direction (slower in a function of its own)
             sums = wp.vec2(0.0)
             hrow0 = _TILE * tilebase
-            if wp.static(not WIDE):
+            if wp.static(not WIDE and ELLIPTIC):
+              if n <= HALF:
+                sums = wp.static(half_cone)(
+                  opt_impratio_invsqrt,
+                  contact_friction_in,
+                  contact_dim_in,
+                  contact_efc_address_in,
+                  efc_type_in,
+                  efc_id_in,
+                  efc_J_rownnz_in,
+                  efc_J_rowadr_in,
+                  efc_J_colind_in,
+                  efc_J_in,
+                  efc_D_in,
+                  efc_state_out,
+                  dof2row_in,
+                  row_jaref_out,
+                  worldid,
+                  row0,
+                  nrow,
+                  block,
+                  vbase,
+                  n,
+                  lane,
+                  H_out[worldid],
+                  hrow0,
+                  grad_out[worldid],
+                  search_out[worldid],
+                )
+              else:
+                sums = wp.static(full_cone)(
+                  opt_impratio_invsqrt,
+                  contact_friction_in,
+                  contact_dim_in,
+                  contact_efc_address_in,
+                  efc_type_in,
+                  efc_id_in,
+                  efc_J_rownnz_in,
+                  efc_J_rowadr_in,
+                  efc_J_colind_in,
+                  efc_J_in,
+                  efc_D_in,
+                  efc_state_out,
+                  dof2row_in,
+                  row_jaref_out,
+                  worldid,
+                  row0,
+                  nrow,
+                  block,
+                  vbase,
+                  n,
+                  lane,
+                  H_out[worldid],
+                  hrow0,
+                  grad_out[worldid],
+                  search_out[worldid],
+                )
+            elif wp.static(ELLIPTIC):
+              sums = wp.static(cone48)(
+                opt_impratio_invsqrt,
+                contact_friction_in,
+                contact_dim_in,
+                contact_efc_address_in,
+                efc_type_in,
+                efc_id_in,
+                efc_J_rownnz_in,
+                efc_J_rowadr_in,
+                efc_J_colind_in,
+                efc_J_in,
+                efc_D_in,
+                efc_state_out,
+                dof2row_in,
+                row_jaref_out,
+                worldid,
+                row0,
+                nrow,
+                block,
+                vbase,
+                n,
+                lane,
+                H_out[worldid],
+                hrow0,
+                grad_out[worldid],
+                search_out[worldid],
+              )
+            elif wp.static(not WIDE):
               if n <= HALF:
                 sums = wp.static(half)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
               else:
@@ -2375,9 +2430,11 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: types.IslandContext, 
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
       wide,
-      _blocked_rows(m.nv) if m.nv > _ONE_TILE_NV else 0,
+      _blocked_rows(m.nv) if m.nv > _ONE_TILE_NV and m.opt.cone != types.ConeType.ELLIPTIC else 0,
       m.opt.iterations > 0,
       block_dim,
+      m.opt.cone == types.ConeType.ELLIPTIC,
+      max(3, int(m.nmaxcondim)),
     ),
     dim=problems.nblock,
     inputs=[
@@ -2430,9 +2487,9 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: types.IslandContext, 
       ctx.row_cone,
       ctx.row_quad,
       ctx.row_w,
-      ctx.cone_coef,
-      ctx.cone_weight,
-      ctx.cone_base,
+      None,
+      None,
+      None,
       ctx.H,
       ctx.U,
       ctx.done.reshape(flat),
@@ -2460,7 +2517,7 @@ def _launch_megakernels(m: types.Model, d: types.Data, ctx: types.IslandContext,
 
 
 def _iteration(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
-  """A Newton iteration of an elliptic model: linesearch, constraints, direction, done test."""
+  """A Newton iteration of an elliptic model's blocked groups, each phase a launch."""
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups (a warp per possible group would mostly exit at once)
   nslot = _nblock(d, 4)
@@ -2563,17 +2620,20 @@ def _iteration(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
     ],
     block_dim=m.block_dim.linesearch_iterative,
   )
-  h_stream = _evaluate(m, d, ctx, g, initial=False)
+  h_stream = _evaluate(m, d, ctx, g)
   _direction(m, d, ctx, g, h_stream)
   _launch_done(m, d, ctx, g)
 
 
 def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
-  """Solve the awake groups: one-tile groups whole, wider ones on the block path."""
-  # pyramidal cones: a block per group from the direction at the start point on; elliptic cones:
-  # each phase a launch
-  megakernel = m.opt.cone == types.ConeType.PYRAMIDAL
-  init_kernel = _init_rows(island.dense_width(m), megakernel)
+  """Solve the awake groups, a block per group from the direction at the start point on.
+
+  Elliptic cones as the world solver: groups of up to one tile of DOFs (H_ONE_TILE_MAX) keep H
+  incrementally and add the cone contacts when they factor; wider groups rebuild H at every point,
+  each phase a launch.
+  """
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  init_kernel = _init_rows(island.dense_width(m), not elliptic)
   init_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, init_kernel)
   wp.launch(
     init_kernel,
@@ -2606,35 +2666,43 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
       d.efc.state,
       ctx.row_jaref,
       ctx.row_quad,
-      ctx.cone_coef,
-      ctx.cone_weight,
-      ctx.cone_base,
+      None,
+      None,
+      None,
     ],
   )
+  if elliptic:
+    _launch_rows(m, d, ctx, g, initial=True)
   # without iterations only the forces at the start point are needed: no H and no direction
   iterate = m.opt.iterations > 0
-  if megakernel:
+  if iterate:
+    # H = M + J'DJ over the quadratic rows, in kernels over all rows and groups
+    _assemble_h(m, d, ctx, g, initial=True)
+  _launch_megakernels(m, d, ctx, g)
+
+  def blocked_groups():
+    # direction and done test at the start point, then the Newton iterations
+    _launch_frc(m, d, ctx, g)
     if iterate:
-      # H = M + J'DJ over the quadratic rows, in kernels over all rows and groups
-      _assemble_h(m, d, ctx, g, initial=True)
-    _launch_megakernels(m, d, ctx, g)
-  else:
-    # initial constraint evaluation (with H), direction and done test
-    h_stream = _evaluate(m, d, ctx, g, initial=True, h=iterate)
-    if iterate:
-      _direction(m, d, ctx, g, h_stream)
+      _direction(m, d, ctx, g, None)
     else:
       _launch_grad(d, ctx, g, final=False)
     _launch_done(m, d, ctx, g)
-    # the Newton iterations, which rebuild H at every point (_seed_pool, _dense_rows_h)
     if iterate:
-      # each iteration ends with ctx.nsolving = the number of islands still iterating
+      # each iteration ends with ctx.nsolving = the number of groups still iterating
       _iteration_kernels(m)
       if m.opt.graph_conditional:
         wp.capture_while(ctx.nsolving, while_body=_iteration, m=m, d=d, ctx=ctx, g=g)
       else:
         for _ in range(m.opt.iterations):
           _iteration(m, d, ctx, g)
+
+  # only in models that can have such groups, and only when some world has one
+  if elliptic and m.nv > _ONE_TILE_NV:
+    if m.opt.graph_conditional:
+      wp.capture_if(ctx.group_count[3:4], on_true=blocked_groups)
+    else:
+      blocked_groups()
 
   # scatter back, with J'force where the last iteration skipped it
   _launch_grad(d, ctx, g, final=True)

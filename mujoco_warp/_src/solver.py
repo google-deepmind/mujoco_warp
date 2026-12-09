@@ -4628,7 +4628,7 @@ def _state_check(D: float, state: int, active: float) -> float:
 
 
 @wp.func
-def active_check(tid: int, threshold: int) -> float:
+def _active_check(tid: int, threshold: int) -> float:
   if tid >= threshold:
     return 0.0
   else:
@@ -4702,7 +4702,7 @@ def _cone_virtual_row(
 
 
 @wp.func
-def row_weight(D: float, state: int, cone_weight: float, active: float) -> float:
+def _row_weight(D: float, state: int, cone_weight: float, active: float) -> float:
   # rows past nefc have stale states
   if active == 0.0:
     return 0.0
@@ -4714,7 +4714,7 @@ def row_weight(D: float, state: int, cone_weight: float, active: float) -> float
 
 
 @wp.func
-def is_cone_row(state: int, active: float) -> int:
+def _is_cone(state: int, active: float) -> int:
   return wp.where(active != 0.0 and state == types.ConstraintState.CONE.value, 1, 0)
 
 
@@ -4911,10 +4911,10 @@ def _update_gradient_JTDAJ_dense_tiled_func(
         D_k = wp.tile_load(efc_D_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         cone_weight = wp.tile_load(ctx_cone_weight_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         active = wp.tile_map(
-          active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
+          _active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
         )
-        D_k = wp.tile_map(row_weight, D_k, state, cone_weight, active)
-        if wp.tile_reduce(wp.add, wp.tile_map(is_cone_row, state, active))[0] > 0:
+        D_k = wp.tile_map(_row_weight, D_k, state, cone_weight, active)
+        if wp.tile_reduce(wp.add, wp.tile_map(_is_cone, state, active))[0] > 0:
           _rewrite_cone_rows(
             efc_J_in, efc_state_in, ctx_cone_coef_in, ctx_cone_base_in, worldid, rank, lanes, nefc, k, TILE_SIZE_K, nv_pad, J_kj
           )
@@ -4928,7 +4928,7 @@ def _update_gradient_JTDAJ_dense_tiled_func(
         D_k = wp.tile_load(efc_D_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         state = wp.tile_load(efc_state_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         active = wp.tile_map(
-          active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
+          _active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
         )
         D_k = wp.tile_map(_state_check, D_k, state, active)
 
@@ -7258,7 +7258,7 @@ def JTDACJ_sparse(
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
     module_options["deterministic_max_records"] = max_records
 
-  curvature_terms, hessian_entry = _elliptic_curvature_funcs(MAX_CONDIM, IS_DISCRETE)
+  curvature_terms, hessian_entry = elliptic_curvature_funcs(MAX_CONDIM, IS_DISCRETE)
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=True)
   def kernel(
@@ -7286,6 +7286,7 @@ def JTDACJ_sparse(
     groups_per_world: int,
     efc_group_in: wp.array2d[int],
     group_done_in: wp.array2d[bool],
+    group_nv_in: wp.array2d[int],
     # Out:
     h_out: wp.array3d[float],
   ):
@@ -7315,6 +7316,10 @@ def JTDACJ_sparse(
       is_cone = False
       if wp.static(ELLIPTIC):
         is_cone = efc_state_in[worldid, head_row] == types.ConstraintState.CONE
+        if wp.static(POOL):
+          # groups of one tile add the cone curvature when they factor (island megakernel)
+          if group_nv_in[worldid, efc_group_in[worldid, head_row]] <= wp.static(types.H_ONE_TILE_MAX):
+            is_cone = False
         condim = int(0)
         cone_rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
         if is_cone:
@@ -7398,7 +7403,7 @@ def jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min_
 
 
 @functools.lru_cache(maxsize=None)
-def _elliptic_curvature_funcs(max_condim: int, is_discrete: bool):
+def elliptic_curvature_funcs(max_condim: int, is_discrete: bool):
   """Curvature terms of a contact in the cone's middle zone, and its Hessian entry from them."""
   IS_DISCRETE = is_discrete
   MAX_CONDIM = max_condim
@@ -7556,7 +7561,7 @@ def _elliptic_curvature_funcs(max_condim: int, is_discrete: bool):
 def _add_cone_contacts_func(max_condim: int):
   """Adds the curvature of the contacts in the cone's middle zone to a Hessian tile (sparse J)."""
   MAX_CONDIM = max_condim
-  curvature_terms, hessian_entry = _elliptic_curvature_funcs(max_condim, False)
+  curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
 
   @wp.func
   def add_cone_contacts_fn(
@@ -7950,6 +7955,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bo
         ctx.Jaref,
         ctx.done,
         groups_per_world,
+        None,
         None,
         None,
       ]

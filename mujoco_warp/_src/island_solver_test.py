@@ -391,7 +391,10 @@ class IslandSolverTest(parameterized.TestCase):
         np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=2e-3)
 
   def test_hessian(self):
-    """Each island's H block is M + J'DJ over its quadratic rows, after incremental updates."""
+    """Each island's H block is M + J'DJ over its quadratic rows, after incremental updates.
+
+    Elliptic groups factored blocked are assembled with the cone contacts at every point.
+    """
     niter = 0
     for dense, merge, cone in (
       (True, True, ConeType.PYRAMIDAL),
@@ -410,17 +413,14 @@ class IslandSolverTest(parameterized.TestCase):
     mjm, mjd, m, d = _fixture(dense, merge, cone)
     ctx = island_solver.solve(m, d)
     elliptic = cone == ConeType.ELLIPTIC
-    # elliptic: H is assembled at the final point (quadratic rows and the cone curvature)
-    if elliptic:
-      quadratic = d.efc.state.numpy()[0] == mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC
+    quadratic = d.efc.state.numpy()[0] == mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC
 
     M = np.zeros((mjm.nv, mjm.nv))
     mujoco.mj_fullM(mjm, mjd, M)
     J = _dense_J(d)
     D = d.efc.D.numpy()[0]
     H, row2dof = ctx.H.numpy()[0], ctx.row2dof.numpy()[0]
-    # the megakernel's (pyramidal cones)
-    row_quad = ctx.row_quad.numpy()[0] if not elliptic else None
+    row_quad = ctx.row_quad.numpy()[0]
     iefc2efc = d.map_iefc2efc.numpy()[0]
     g = island.group_buffers(m, d)
     island_nv, island_nefc, island_iefcadr = (a.numpy()[0] for a in (g.group_nv, g.group_nefc, g.group_iefcadr))
@@ -428,7 +428,11 @@ class IslandSolverTest(parameterized.TestCase):
     width = g.group_dense.numpy()[0, :, 0]
     state = d.efc.state.numpy()[0]
     ndense = 0
+    nrebuilt = 0
     for i in range(g.ngroup.numpy()[0]):
+      # assembled at the final point, with the cone contacts
+      rebuilt = elliptic and island_nv[i] > island_solver._ONE_TILE_NV
+      nrebuilt += rebuilt
       # groups with dense rows (single trees) and sparse ones alike: a block of the pool
       ndense += width[i] > 0
       c, tilebase, vbase = ctx.ntile.numpy()[0, i], ctx.tilebase.numpy()[0, i], ctx.vbase.numpy()[0, i]
@@ -439,10 +443,10 @@ class IslandSolverTest(parameterized.TestCase):
       # convergence is measured relative to the island's inertia trace, as in MuJoCo
       np.testing.assert_allclose(ctx.scale.numpy()[0, i], 1.0 / np.trace(Hi), rtol=1e-5)
       for r in rows:
-        if quadratic[r] if elliptic else row_quad[r]:
+        if quadratic[r] if rebuilt else row_quad[r]:
           Jr = J[iefc2efc[r], dofs]
           Hi += D[iefc2efc[r]] * np.outer(Jr, Jr)
-      if elliptic:
+      if rebuilt:
         Hi += _cone_hessian(m, d, J, rows, dofs, ctx.row_jaref.numpy()[0])
       for a in range(len(dofs)):
         for b in range(a, len(dofs)):
@@ -451,6 +455,8 @@ class IslandSolverTest(parameterized.TestCase):
           np.testing.assert_allclose(entry, Hi[a, b], rtol=1e-4, atol=1e-4, err_msg=f"group {i} ({a}, {b})")
     # a block over one tile per side
     self.assertGreater(max(ntiles), 1)
+    if elliptic:
+      self.assertGreater(nrebuilt, 0)
     # merging joins the single trees with their neighbours
     if dense and not merge:
       self.assertGreater(ndense, 0)
@@ -1296,10 +1302,14 @@ class IslandSolverTest(parameterized.TestCase):
         island_solver.solve(m, d)
       np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-4, atol=1e-4 * np.abs(qacc).max())
 
-  @parameterized.parameters(True, False)
-  def test_megakernel(self, dense):
-    """Groups of every kind solve in their megakernels as the world solver solves their worlds."""
-    mjm, mjd, m, _ = _fixture(dense=dense)
+  @parameterized.product(dense=(True, False), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC))
+  def test_megakernel(self, dense, cone):
+    """Groups of every kind solve in their megakernels as the world solver solves their worlds.
+
+    Elliptic cones: the megakernels add the cone contacts to the tile they factor; groups factored
+    blocked take a launch per phase.
+    """
+    mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
     qpos, qvel = _world_states(mjm, mjd)
     results = []
     for islands in (False, True):
@@ -1324,6 +1334,17 @@ class IslandSolverTest(parameterized.TestCase):
     group_count = contexts[-1].group_count.numpy()
     self.assertTrue((group_count[1:4] > 0).all())
     self.assertGreater(d.solver_niter.numpy().max(), 2)
+    if cone == ConeType.ELLIPTIC:
+      # contacts in the cone's middle zone in groups of every kind: (dense rows, list)
+      g = island.group_buffers(m, d)
+      group_nv, width = g.group_nv.numpy(), g.group_dense.numpy()[:, :, 0]
+      kinds = set()
+      for w in range(4):
+        state = d.efc.state.numpy()[w, : d.nefc.numpy()[w]]
+        for group in np.unique(g.efc_group.numpy()[w, np.nonzero(state == mujoco.mjtConstraintState.mjCNSTRSTATE_CONE)[0]]):
+          nv = group_nv[w, group]
+          kinds.add((bool(width[w, group] > 0), 1 + int(nv > island_solver._TILE) + int(nv > island_solver._ONE_TILE_NV)))
+      self.assertEqual(kinds, {(dense, 1), (False, 2), (False, 3)})
     # the worlds are in different states
     for w in range(1, 4):
       self.assertFalse(np.allclose(results[1][0][w], results[1][0][0]))
