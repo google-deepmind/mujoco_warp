@@ -54,6 +54,17 @@ humanoid.step.forward.fwd_position.kinematics 16.32935900670418
 ...
 ```
 
+With `--diff`, full-rollout comparisons follow the forward metrics:
+
+```
+humanoid.diff.ctrl.checks: 16384
+humanoid.diff.ctrl.failed: 0
+humanoid.diff.ctrl.max_error: 0.000003
+humanoid.diff.world0.ctrl.worst_adjoint: ...
+humanoid.diff.world0.ctrl.worst_fd: ...
+...
+```
+
 ## Configuration
 
 Benchmarks are configured using Python modules. Each benchmark directory (e.g., `benchmarks/humanoid/`) must contain an `__init__.py` file that defines `BENCHMARKS` and optionally `ASSETS`.
@@ -91,6 +102,7 @@ Fields:
 - `njmax`: Maximum number of constraints per world.
 - `nstep`: (Optional) Number of steps per rollout.
 - `replay`: (Optional) NPZ file with ctrl sequence to replay.
+- `diff`: (Optional) `speed` for adjoint timings; `warp` or `mujoco` also check finite differences.
 - `assets`: (Optional) List of asset mappings (see below).
 
 ### `ASSETS` List
@@ -119,6 +131,38 @@ Each benchmark's `assets` field is a list of tuples mapping fetched assets into 
 ```
 
 Each tuple is `(asset, src_subpath[, dst_subpath])`. If `src_subpath` contains a `*`, it is expanded as a glob and each matching directory is copied into `dst_subpath` using the `*`-matched segment as the subdirectory name.
+
+## Diff Checks
+
+Use `--diff` to compare adjoints with finite differences:
+
+```bash
+# Warp finite differences across parallel worlds
+uv run benchmarks/run.py -f humanoid --diff --nworld 2
+
+# Float64 MuJoCo C finite differences for world 0
+uv run benchmarks/run.py -f humanoid --diff mujoco --nworld 2
+```
+
+Checks compare full-rollout directional derivatives of a terminal velocity loss over all `--nstep` steps. Initial states and the complete recorded control sequence are perturbed. `DIFF_BENCHMARKS` in `benchmarks/diff/__init__.py` lists enabled benchmarks. Each benchmark's configured solver settings are preserved.
+
+Diff work runs in a separate process after the forward benchmark.
+
+`--diff_world` selects detailed results and the MuJoCo C reference world (default: `0`). Warp summaries still cover all worlds; selected-world results use `diff.world0.*`, for example.
+
+Set `--atol` (default `1e-4`) and `--rtol` (default `1e-2`) to adjust tolerances. Mismatches return a nonzero exit code.
+
+### Adjoint Speed
+
+Use `--diff speed` to measure forward, backward, full-call time and B/F at the benchmark's configured world count, without finite differences or per-world output:
+
+```bash
+uv run benchmarks/run.py -f humanoid --diff speed
+```
+
+Timing uses `--diff_steps=4` retained steps per window and `--nstep` repetitions, with held controls. Use `--nworld 4096` or `--nworld 8192` to override the batch size. CUDA graphs are warmed before timing; traces are collected separately.
+
+Timings follow the forward naming: `diff.jit_duration`, `diff.run_time`, `diff.steps_per_second` and `diff.step`. Here, `diff.run_time` measures the full forward/backward window. Breakdowns use `diff.step.*`. Add `"diff": "speed"` to a benchmark configuration to include these measurements in nightly sweeps.
 
 ## Adding New Benchmarks
 

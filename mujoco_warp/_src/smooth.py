@@ -610,6 +610,7 @@ def _flex_edges(
   flexedge_J_colind: wp.array[int],
   body_isdofancestor: wp.array2d[int],
   flex_edgeflexid: wp.array[int],
+  flex_simple: wp.array[bool],
   # Data in:
   qvel_in: wp.array2d[float],
   subtree_com_in: wp.array2d[wp.vec3],
@@ -650,22 +651,34 @@ def _flex_edges(
   offset1 = pos1 - com1
   offset2 = pos2 - com2
   vel = float(0.0)
+  simple = flex_simple[f]
+  vel1, vel2 = wp.vec3(), wp.vec3()
 
   for i in range(rownnz):
     dofid = flexedge_J_colind[rowadr + i]
     cdof = cdof_in[worldid, dofid]
+    velocity = qvel_in[worldid, dofid]
     cdof_ang = wp.spatial_top(cdof)
     cdof_lin = wp.spatial_bottom(cdof)
     J_val = float(0.0)
     if body_isdofancestor[b1, dofid] != 0:
       jacp1 = cdof_lin + wp.cross(cdof_ang, offset1)
       J_val -= wp.dot(jacp1, edge)
+      if simple:
+        vel1 += jacp1 * velocity
     if body_isdofancestor[b2, dofid] != 0:
       jacp2 = cdof_lin + wp.cross(cdof_ang, offset2)
       J_val += wp.dot(jacp2, edge)
+      if simple:
+        vel2 += jacp2 * velocity
     flexedge_J_out[worldid, rowadr + i] = J_val
-    vel += J_val * qvel_in[worldid, dofid]
+    if not simple:
+      vel += J_val * velocity
 
+  # Subtract the simple bodies' velocities before projecting. A flat J*qvel reduction
+  # can turn a common translation into spurious strain rate through cancellation.
+  if simple:
+    vel = wp.dot(edge, vel2 - vel1)
   flexedge_velocity_out[worldid, edgeid] = vel
 
 
@@ -1113,6 +1126,7 @@ def flex(m: Model, d: Data):
       m.flexedge_J_colind,
       m.body_isdofancestor,
       m.flex_edgeflexid,
+      m.flex_simple,
       d.qvel,
       d.subtree_com,
       d.cdof,

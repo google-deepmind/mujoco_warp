@@ -782,6 +782,28 @@ class CollisionTest(parameterized.TestCase):
     mjw.collision(m, d)
     self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
 
+  def test_native_ccd_switch_does_not_duplicate_contacts(self):
+    """Cached primitive pairs must respect each model's choice of box-box collider."""
+    for disabled in (False, True, False):
+      _, mjd, m, d = test_data.fixture(
+        xml="""
+          <mujoco>
+            <worldbody>
+              <body pos="0 -0.2 1.2" euler="44 46 0">
+                <freejoint/>
+                <geom type="box" size="0.6 0.4 0.7"/>
+              </body>
+              <body><geom type="box" size="0.5 0.5 0.5"/></body>
+            </worldbody>
+          </mujoco>
+        """,
+        overrides={"opt.disableflags": int(DisableBit.NATIVECCD) if disabled else 0},
+      )
+      d.nacon.fill_(-1)
+      mjw.collision(m, d)
+      self.assertGreater(mjd.ncon, 0)
+      self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
+
   @parameterized.parameters(_SDF_SDF.keys())
   def test_sdf_collision(self, fixture):
     """Tests collisions with different geometries."""
@@ -2275,27 +2297,233 @@ class CollisionTest(parameterized.TestCase):
 
     self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
 
+  @parameterized.parameters(1, 2)
+  def test_hfield_box_surface_witness(self, nworld):
+    """A corrected terrain normal must keep the box witness on the box surface."""
+    axis = np.linspace(-2.0, 2.0, 33)
+    x, y = np.meshgrid(axis, axis)
+    heights = (0.5 + 0.2 * np.sin(1.7 * x + 0.2) * np.cos(2.1 * y - 0.1)).astype(np.float32)
+    _, _, m, d = test_data.fixture(
+      xml="""
+        <mujoco><option ccd_iterations="35" ccd_tolerance="1e-6"/>
+          <asset><hfield name="terrain" nrow="33" ncol="33" size="2 2 .1 .1"/></asset>
+          <worldbody><geom type="hfield" hfield="terrain" pos="0 0 -.05"/>
+            <body><freejoint/><geom type="box" size=".03 .03 .03" mass="1"/></body>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=64,
+      njmax=256,
+      overrides={"hfield_data": heights.ravel()},
+    )
+    qpos = np.tile([0.726923525, -0.945993423, 0.017651435, 0.983140528, 0.113058381, -0.006711946, -0.143553033], (nworld, 1))
+    if nworld == 2:
+      qpos[1, 0] += 0.001
+    d.qpos.assign(qpos.astype(np.float32))
+    mjw.kinematics(m, d)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+    count = int(d.nacon.numpy()[0])
+    worlds = d.contact.worldid.numpy()[:count]
+    self.assertTrue((np.bincount(worlds, minlength=nworld) > 0).all())
+    self.assertFalse(d.overflow.numpy().any())
+    distance = d.contact.dist.numpy()[:count]
+    position = d.contact.pos.numpy()[:count]
+    normal = d.contact.frame.numpy()[:count, 0]
+    if nworld == 2:
+      self.assertFalse(np.array_equal(position[worlds == 0], position[worlds == 1]))
+    box_point = position + 0.5 * distance[:, None] * normal
+    rotations = test_data.quat_to_mat(d.geom_xquat.numpy().astype(float))
+    local = np.einsum("nji,nj->ni", rotations[worlds, 1], box_point - d.geom_xpos.numpy()[worlds, 1])
+    np.testing.assert_allclose(np.max(abs(local), axis=1), m.geom_size.numpy()[0, 1, 0], atol=4e-7)
+    ground = position - 0.5 * distance[:, None] * normal
+    grid = (ground[:, :2] + 2.0) / 0.125
+    col, row = np.floor(grid).astype(int).T
+    u, v = (grid - np.floor(grid)).T
+    elevation = heights.astype(float) * float(np.float32(0.1)) - float(np.float32(0.05))
+    z00, z10, z01, z11 = elevation[row, col], elevation[row, col + 1], elevation[row + 1, col], elevation[row + 1, col + 1]
+    height = np.where(u >= v, z00 + u * (z10 - z00) + v * (z11 - z10), z00 + u * (z11 - z01) + v * (z01 - z00))
+    np.testing.assert_allclose(ground[:, 2], height, atol=4e-7)
+
+  @parameterized.product(shape=("ellipsoid", "cylinder"), feature=("edge", "vertex"), margin=(0.0, 0.01), nworld=(1, 2))
+  def test_hfield_support_geometry(self, shape, feature, margin, nworld):
+    """EPA distance convergence must also produce accurate curved support normals."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco><option ccd_iterations="100" ccd_tolerance="1e-6"/>
+          <asset><hfield name="terrain" nrow="2" ncol="2" size="1 1 .2 .2"/></asset>
+          <worldbody><geom type="hfield" hfield="terrain"/>
+            <body euler="{"7 11 4" if shape == "ellipsoid" else ("45 0 0" if feature == "vertex" else "0 0 0")}"><freejoint/>
+              <geom type="{shape}" size=".12 .08 .1" mass="1" margin="{margin}"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=16,
+      njmax=64,
+      overrides={"hfield_data": np.full(4, 0.5, np.float32)},
+    )
+    positions = d.geom_xpos.numpy()
+    rotations = test_data.quat_to_mat(d.geom_xquat.numpy().astype(float))
+    size = m.geom_size.numpy()[0, 1].astype(float)
+    expected_normal, expected_distance, expected_ground = [], [], []
+    for world in range(nworld):
+      normal = np.array([0.8 + 0.05 * world, 0.6, 0.0 if feature == "edge" else 0.6])
+      point = np.array([1.0, 1.0, -0.05 if feature == "edge" else 0.1])
+      distance = -0.015 + 0.003 * world
+      rotation = rotations[world, 1]
+      if shape == "cylinder":
+        axis = rotation[:, 2]
+        normal -= np.dot(normal, axis) * axis
+      normal /= np.linalg.norm(normal)
+      if shape == "ellipsoid":
+        covariance = rotation @ np.diag(size**2) @ rotation.T
+        offset = covariance @ normal / np.sqrt(normal @ covariance @ normal)
+      else:
+        offset = size[0] * normal
+      positions[world, 1] = point + offset + distance * normal
+      expected_normal.append(normal)
+      expected_distance.append(distance)
+      expected_ground.append(point)
+    d.geom_xpos.assign(positions)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+    count = int(d.nacon.numpy()[0])
+    worlds = d.contact.worldid.numpy()[:count]
+    counts = np.bincount(worlds, minlength=nworld)
+    self.assertTrue((counts >= 1).all())
+    self.assertTrue((counts <= (2 if shape == "cylinder" and feature == "edge" else 1)).all())
+    self.assertFalse(d.overflow.numpy().any())
+    distance = d.contact.dist.numpy()[:count]
+    normal = d.contact.frame.numpy()[:count, 0]
+    ground = d.contact.pos.numpy()[:count] - 0.5 * distance[:, None] * normal
+    np.testing.assert_allclose(distance, np.asarray(expected_distance)[worlds], atol=2e-6)
+    np.testing.assert_allclose(normal, np.asarray(expected_normal)[worlds], atol=1e-5)
+    # The axial coordinate of an edge contact can vary along its manifold.
+    axes = [0, 1] if feature == "edge" else [0, 1, 2]
+    np.testing.assert_allclose(ground[:, axes], np.asarray(expected_ground)[worlds][:, axes], atol=2e-6)
+
+  @parameterized.parameters(1, 2)
+  def test_hfield_refinement_roundoff(self, nworld):
+    """A few nanometres of EPA rounding must not discard an accurate support normal."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+        <mujoco><option ccd_tolerance="1e-6" ccd_iterations="100"/>
+          <asset><hfield name="terrain" nrow="2" ncol="2" size="1 1 .2 .2"/></asset>
+          <worldbody><geom type="hfield" hfield="terrain"/>
+            <body pos="1.035 .25 .18"><freejoint/><geom type="ellipsoid" size=".1 .1 .1" mass="1"/></body>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=16,
+      njmax=64,
+      overrides={"hfield_data": np.full(4, 0.5, np.float32)},
+    )
+    qpos = d.qpos.numpy().astype(float)
+    for world in range(nworld):
+      mujoco.mj_integratePos(mjm, qpos[world], np.array([0.2, -0.3, 0.1, 0.3, -0.2, 0.4]), -0.001 * (1 + world))
+    d.qpos.assign(qpos.astype(np.float32))
+    mjw.kinematics(m, d)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+    self.assertEqual(d.nacon.numpy()[0], nworld)
+    self.assertFalse(d.overflow.numpy().any())
+    normal = d.geom_xpos.numpy()[:, 1].astype(float) - [1, 0, float(np.float32(0.1))]
+    normal[:, 1] = 0
+    length = np.linalg.norm(normal, axis=1)
+    normal /= length[:, None]
+    order = np.argsort(d.contact.worldid.numpy()[:nworld])
+    np.testing.assert_allclose(d.contact.frame.numpy()[order, 0], normal, atol=1e-5)
+    np.testing.assert_allclose(d.contact.dist.numpy()[order], length - float(np.float32(0.1)), atol=2e-7)
+
+  @parameterized.parameters(0, 1, 2, 31, 32, 33, 257, 1025)
+  def test_hfield_pair_group_replay(self, ngeom):
+    """Groups forward candidates across empty batches and captured replays."""
+    rng = np.random.default_rng(1937)
+    capacity = 7 * ngeom + 5
+    count = wp.empty(ngeom, dtype=int)
+    offsets = wp.empty(ngeom, dtype=int)
+    total = wp.empty(1, dtype=int)
+    slots = wp.empty(capacity, dtype=wp.vec2i)
+    ncollision = wp.empty(1, dtype=int)
+    pairs = wp.empty(capacity, dtype=int)
+
+    def group():
+      wp.launch(collision_convex._hfield_pair_offsets, dim=1, inputs=[count], outputs=[offsets, total])
+      wp.launch(
+        collision_convex._hfield_pair_group,
+        dim=capacity,
+        inputs=[ncollision, slots, offsets],
+        outputs=[pairs],
+      )
+
+    graph = None
+    for repeat in range(3):
+      counts = rng.integers(0, 6, ngeom, dtype=np.int32) if repeat != 1 else np.zeros(ngeom, np.int32)
+      expected_offsets = np.cumsum(counts, dtype=np.int32) - counts
+      expected_total = int(counts.sum())
+      members = [(bucket, rank) for bucket, size in enumerate(counts) for rank in range(size)]
+      members += [(-1, -1)] * (ngeom + 3)
+      members = np.asarray(members, np.int32)[rng.permutation(len(members))]
+      values = np.full((capacity, 2), -1, np.int32)
+      values[: len(members)] = members
+      # An ignored tail that would visibly corrupt unused output slots if read.
+      if ngeom:
+        values[len(members) :] = [0, expected_total + 4]
+      expected_pairs = np.full(capacity, -1, np.int32)
+      for cid, (bucket, rank) in enumerate(members):
+        if bucket >= 0:
+          expected_pairs[expected_offsets[bucket] + rank] = cid
+
+      count.assign(counts)
+      slots.assign(values)
+      ncollision.assign(np.array([len(members)], np.int32))
+      offsets.fill_(-1)
+      total.fill_(-1)
+      pairs.fill_(-1)
+      if graph is not None:
+        wp.capture_launch(graph)
+      else:
+        group()
+        if wp.get_device().is_cuda:
+          with wp.ScopedCapture() as capture:
+            group()
+          graph = capture.graph
+      np.testing.assert_array_equal(offsets.numpy(), expected_offsets)
+      np.testing.assert_array_equal(total.numpy(), [expected_total])
+      np.testing.assert_array_equal(pairs.numpy(), expected_pairs)
+
   def test_hfield_maxconpair(self):
-    _XML = """
-    <mujoco>
-      <asset>
-        <hfield name="hfield" nrow="10" ncol="10" size="1e-1 1e-1 1 1"/>
-      </asset>
-      <worldbody>
-        <body>
-          <joint type="slide" axis="0 0 1"/>
-          <geom type="box" size="1 1 .1"/>
-        </body>
-        <geom type="hfield" hfield="hfield"/>
-      </worldbody>
-      <keyframe>
-        <key qpos=".099"/>
-      </keyframe>
-    </mujoco>
-    """
-
-    _, _, m, d = test_data.fixture(xml=_XML, keyframe=0)
-
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <hfield name="hfield" nrow="10" ncol="10" size="1e-1 1e-1 1 1"/>
+        </asset>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="0 0 1"/>
+            <geom type="box" size="1 1 .1"/>
+          </body>
+          <geom type="hfield" hfield="hfield"/>
+        </worldbody>
+        <keyframe>
+          <key qpos=".099"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    d.nacon.fill_(-1)
     mjw.collision(m, d)
 
     np.testing.assert_equal(d.nacon.numpy()[0], 4)
@@ -2306,6 +2534,8 @@ class CollisionTest(parameterized.TestCase):
     """Tests that non-colliding prisms in the subgrid do not starve active contacts."""
     # The box is rotated 45 deg, so its subgrid is a large square while the box itself only
     # occupies the diagonal: 1458 prisms, of which more than MJ_MAXCONPAIR are in contact.
+    # A ridge along the diagonal keeps the terrain non-planar, so every prism is searched.
+    x, y = np.meshgrid(np.linspace(-1.0, 1.0, 40), np.linspace(-1.0, 1.0, 40))
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -2322,6 +2552,7 @@ class CollisionTest(parameterized.TestCase):
       </mujoco>
       """,
       nworld=nworld,
+      overrides={"hfield_data": (0.02 - 0.01 * np.abs(x - y)).astype(np.float32).ravel()},
     )
 
     if nworld == 2:
@@ -2348,6 +2579,7 @@ class CollisionTest(parameterized.TestCase):
   def test_hfield_sparse_subgrid_no_overflow(self, nworld):
     """Tests that non-colliding prisms in the subgrid do not report an overflow."""
     # As above at a coarser resolution: 72 prisms, far fewer than MJ_MAXCONPAIR in contact.
+    x, y = np.meshgrid(np.linspace(-1.0, 1.0, 9), np.linspace(-1.0, 1.0, 9))
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -2364,6 +2596,7 @@ class CollisionTest(parameterized.TestCase):
       </mujoco>
       """,
       nworld=nworld,
+      overrides={"hfield_data": (0.02 - 0.01 * np.abs(x - y)).astype(np.float32).ravel()},
     )
 
     if nworld == 2:
@@ -2379,7 +2612,8 @@ class CollisionTest(parameterized.TestCase):
     mjw.collision(m, d)
 
     nacon = d.nacon.numpy()[0]
-    np.testing.assert_equal(nacon, 4)
+    # The coarse ridge meets the box along a line, which reduction keeps as its two ends.
+    np.testing.assert_equal(nacon, 2)
     np.testing.assert_equal(d.contact.worldid.numpy()[:nacon], 0)
     self.assertFalse(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
 

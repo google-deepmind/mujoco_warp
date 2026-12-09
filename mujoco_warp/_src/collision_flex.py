@@ -909,6 +909,41 @@ def _collide_geom_triangle_detect(
 
 
 @wp.func
+def mesh_contact_normal(geom: Geom, witness: wp.vec3, normal: wp.vec3, rbound: float) -> tuple[wp.vec3, int]:
+  """Snap witnesses strictly inside a front-facing mesh polygon, retaining its face id."""
+  vertex = gjk_support(geom, int(GeomType.MESH), normal).vertex_index
+  if vertex < 0:
+    return normal, 0
+  local = wp.transpose(geom.rot) @ (witness - geom.pos)
+  normal_local = wp.transpose(geom.rot) @ normal
+  start = geom.mesh_polymapadr[geom.vertadr + vertex]
+  count = geom.mesh_polymapnum[geom.vertadr + vertex]
+  for k in range(count):
+    face = geom.mesh_polyadr + geom.mesh_polymap[start + k]
+    nvertex = geom.mesh_polyvertnum[face]
+    face_normal = geom.mesh_polynormal[face]
+    if nvertex < 3 or wp.dot(face_normal, normal_local) <= 0.0:
+      continue
+    pvadr = geom.mesh_polyvertadr[face]
+    v0 = geom.vert[geom.vertadr + geom.mesh_polyvert[pvadr]]
+    if wp.abs(wp.dot(local - v0, face_normal)) > 1.0e-3 * rbound:
+      continue
+    current = v0
+    inside = bool(True)
+    for j in range(nvertex):
+      following = v0 if j + 1 == nvertex else geom.vert[geom.vertadr + geom.mesh_polyvert[pvadr + j + 1]]
+      edge = following - current
+      edge_len_sq = wp.length_sq(edge)
+      if edge_len_sq >= MJ_MINVAL * MJ_MINVAL and wp.dot(wp.cross(face_normal, edge), local - current) <= 1.0e-5 * edge_len_sq:
+        inside = False
+        break
+      current = following
+    if inside:
+      return wp.normalize(geom.rot @ face_normal), face + 1
+  return normal, 0
+
+
+@wp.func
 def _collide_mesh_convex(
   # Model:
   mesh_vertadr: wp.array[int],
@@ -980,6 +1015,14 @@ def _collide_mesh_convex(
   geom1.hullvertadr = wp.where(did >= 0, mesh_hullvertadr[did], -1)
   geom1.vert = mesh_vert
   geom1.graph = mesh_graph
+  geom1.mesh_polyadr = wp.where(did >= 0, mesh_polyadr[did], -1)
+  geom1.mesh_polyvertnum = mesh_polyvertnum
+  geom1.mesh_polynormal = mesh_polynormal
+  geom1.mesh_polyvertadr = mesh_polyvertadr
+  geom1.mesh_polyvert = mesh_polyvert
+  geom1.mesh_polymapadr = mesh_polymapadr
+  geom1.mesh_polymapnum = mesh_polymapnum
+  geom1.mesh_polymap = mesh_polymap
   geom1.graphvert = mesh_graphvert
   geom1.hullblk = mesh_hullblk
   geom1.hulledge_vert = mesh_hulledge_vert
@@ -1014,51 +1057,9 @@ def _collide_mesh_convex(
       fallback = geom2_pos - mesh_geom_pos
       gjk_normal = wp.normalize(fallback) if wp.length(fallback) >= MJ_MINVAL else wp.vec3(1.0, 0.0, 0.0)
 
-    # If the mesh witness point lies strictly in the interior of a mesh face (a flex vertex or edge
-    # against the face), use the exact face normal instead of the single-precision GJK/EPA normal,
-    # which loses precision as the distance goes to zero.
     normal = gjk_normal
     if did >= 0:
-      sv0 = gjk_support(geom1, int(GeomType.MESH), gjk_normal).vertex_index
-      if sv0 >= 0:
-        vertadr = geom1.vertadr
-        polyadr = mesh_polyadr[did]
-        geom_rot_T = wp.transpose(geom_rot)
-        w1_local = geom_rot_T @ (w1 - mesh_geom_pos)
-        gjk_normal_local = geom_rot_T @ gjk_normal
-        plane_tol = 1.0e-3 * r_geom
-
-        polymapadr = mesh_polymapadr[vertadr + sv0]
-        polymapnum = mesh_polymapnum[vertadr + sv0]
-        for k in range(polymapnum):
-          poly = polyadr + mesh_polymap[polymapadr + k]
-          npv = mesh_polyvertnum[poly]
-          if npv < 3:
-            continue
-          poly_normal = mesh_polynormal[poly]
-          if wp.dot(poly_normal, gjk_normal_local) <= 0.0:
-            continue
-          pvadr = mesh_polyvertadr[poly]
-          v0 = mesh_vert[vertadr + mesh_polyvert[pvadr]]
-          if wp.abs(wp.dot(w1_local - v0, poly_normal)) > plane_tol:
-            continue
-
-          v_curr = v0
-          inside = bool(True)
-          for j in range(npv):
-            v_next = v0 if j + 1 == npv else mesh_vert[vertadr + mesh_polyvert[pvadr + j + 1]]
-            edge = v_next - v_curr
-            edge_len_sq = wp.length_sq(edge)
-            if (
-              edge_len_sq >= MJ_MINVAL * MJ_MINVAL
-              and wp.dot(wp.cross(poly_normal, edge), w1_local - v_curr) <= 1.0e-5 * edge_len_sq
-            ):
-              inside = False
-              break
-            v_curr = v_next
-          if inside:
-            normal = wp.normalize(geom_rot @ poly_normal)
-            break
+      normal, _face = mesh_contact_normal(geom1, w1, gjk_normal, r_geom)
 
     contact_pos = 0.5 * (w1 + w2)
 

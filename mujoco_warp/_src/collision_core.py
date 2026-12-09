@@ -839,6 +839,11 @@ class CollisionContext:
     nsdf: SDF collision candidate count             (1,)
     sdf_collisionid: SDF candidate collision ids    (naconmax,)
     nccd: CCD collider count per geom pair type     (ngeom_types * (ngeom_types + 1) // 2,)
+    hfield_count: heightfield candidates per second geom (ngeom,)
+    hfield_offset: start of each geom's candidate bucket (ngeom,)
+    hfield_slot: bucket and slot of each broadphase pair (naconmax, 2)
+    hfield_npair: total filtered heightfield pairs       (1,)
+    hfield_pair: grouped broadphase pair indices        (naconmax,)
     epa_vert: vertices in EPA polytope              (naccdmax, 10 + 2 * epa_iterations)
     epa_vert_index: vertex indices in EPA polytope  (naccdmax, 10 + 2 * epa_iterations)
     epa_face: polytope faces (three indices)        (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
@@ -877,6 +882,11 @@ class CollisionContext:
   nsdf: wp.array = None
   sdf_collisionid: wp.array = None
   nccd: wp.array = None
+  hfield_count: wp.array = None
+  hfield_offset: wp.array = None
+  hfield_slot: wp.array = None
+  hfield_npair: wp.array = None
+  hfield_pair: wp.array = None
   epa_vert: wp.array = None
   epa_vert_index: wp.array = None
   epa_face: wp.array = None

@@ -289,11 +289,11 @@ def _wrap_spool_circle(
 
 
 @wp.func
-def wrap_inside(
+def _wrap_inside(
   # In:
   end: wp.vec4,
   radius: float,
-) -> Tuple[float, wp.vec2, wp.vec2]:
+) -> Tuple[float, wp.vec2, wp.vec2, bool]:
   """2D inside wrap.
 
   Args:
@@ -301,7 +301,7 @@ def wrap_inside(
     radius: Circle radius.
 
   Returns:
-    0.0 if wrap else -1.0, pair of 2D wrap points.
+    0.0 if wrap else -1.0, pair of 2D wrap points, whether the Newton solve converged.
   """
   # algorithm parameters
   maxiter = int(20)
@@ -318,7 +318,7 @@ def wrap_inside(
 
   # either point inside circle or circle too small: no wrap
   if (len0 <= radius) or (len1 <= radius) or (radius < MJ_MINVAL) or (len0 < MJ_MINVAL) or (len1 < MJ_MINVAL):
-    return -1.0, wp.vec2(MJ_MAXVAL), wp.vec2(MJ_MAXVAL)
+    return -1.0, wp.vec2(MJ_MAXVAL), wp.vec2(MJ_MAXVAL), False
 
   # segment-circle intersection: no wrap
   if dd > MJ_MINVAL:
@@ -329,7 +329,7 @@ def wrap_inside(
     if (a > 0.0) and (a < 1.0):
       tmp = end0 + a * dif
       if wp.norm_l2(tmp) <= radius:
-        return -1.0, wp.vec2(MJ_MAXVAL), wp.vec2(MJ_MAXVAL)
+        return -1.0, wp.vec2(MJ_MAXVAL), wp.vec2(MJ_MAXVAL), False
 
   # prepare default in case of numerical failure: average
   pnt = 0.5 * (end0 + end1)
@@ -343,9 +343,9 @@ def wrap_inside(
   sq_B = B * B
   cosG = math.safe_div(len0 * len0 + len1 * len1 - dd, 2.0 * len0 * len1)
   if cosG < -1.0 + MJ_MINVAL:
-    return -1.0, pnt, pnt
+    return -1.0, pnt, pnt, False
   elif cosG > 1.0 - MJ_MINVAL:
-    return 0.0, pnt, pnt
+    return 0.0, pnt, pnt, False
   G = wp.acos(cosG)
 
   # init: Newton on phi = asin(z) instead of z
@@ -357,7 +357,7 @@ def wrap_inside(
 
   # make sure init is not on the other side
   if f > 0.0:
-    return 0.0, pnt, pnt
+    return 0.0, pnt, pnt, False
 
   # Newton method
   iter = int(0)
@@ -372,14 +372,14 @@ def wrap_inside(
 
     # check sign; SHOULD NOT OCCUR
     if df > -MJ_MINVAL:
-      return 0.0, pnt, pnt
+      return 0.0, pnt, pnt, False
 
     # new point
     phi1 = phi - math.safe_div(f, df)
 
     # make sure we are moving to the left; SHOULD NOT OCCUR
     if phi1 > phi:
-      return 0.0, pnt, pnt
+      return 0.0, pnt, pnt, False
 
     # update solution
     phi = phi1
@@ -390,13 +390,13 @@ def wrap_inside(
 
     # exit if positive: SHOULD NOT OCCUR
     if f > tolerance:
-      return 0.0, pnt, pnt
+      return 0.0, pnt, pnt, False
 
     iter += 1
 
   # check convergence
   if iter >= maxiter:
-    return 0.0, pnt, pnt
+    return 0.0, pnt, pnt, False
 
   # finalize: rotation by ang from vec = a or b, depending on cross(a, b) sign
   if end[0] * end[3] - end[1] * end[2] > 0.0:
@@ -412,7 +412,14 @@ def wrap_inside(
     radius * (wp.sin(ang) * vec[0] + wp.cos(ang) * vec[1]),
   )
 
-  return 0.0, pnt, pnt
+  return 0.0, pnt, pnt, True
+
+
+@wp.func
+def wrap_inside(end: wp.vec4, radius: float) -> Tuple[float, wp.vec2, wp.vec2]:
+  """Returns the inside wrap and its two contact points."""
+  length, pnt0, pnt1, _ = _wrap_inside(end, radius)
+  return length, pnt0, pnt1
 
 
 @wp.func

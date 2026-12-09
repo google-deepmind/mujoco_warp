@@ -2439,84 +2439,78 @@ def capsule_triangle(
     # squared distance beyond which a feature neither touches nor makes contact
     range2 = wp.max(rbound, touch) * wp.max(rbound, touch)
 
-    # capsule endpoints against triangle
-    for i in range(ncap):
-      end = a if i == 0 else b
-      w = tri_weights(end, u0, u1, u2)
-      q = w[1] * u1 + w[2] * u2
-      dif = q - end
-      if wp.dot(dif, dif) > range2:
-        continue
-      dst = wp.length(dif)
-      if dst <= touch and valid_tri:
-        regime2 = True
-        p_touch = end
-        break
-      nrm_i = wp.vec3(1.0, 0.0, 0.0) if dst < MJ_MINVAL else dif / dst
-      if dst <= rbound and cnt < 8:
-        d_con = dst - capsule_radius - tri_radius
-        contact_dist[cnt] = d_con
-        contact_pos[cnt] = end + nrm_i * (capsule_radius + 0.5 * d_con) + t1
-        contact_normal[cnt] = nrm_i
-        cnt += 1
+    # Fixed bounds retain each selected witness during reverse-mode replay.
+    # Capsule endpoints against triangle.
+    for i in range(2):
+      if i < ncap and not regime2:
+        end = a if i == 0 else b
+        w = tri_weights(end, u0, u1, u2)
+        q = w[1] * u1 + w[2] * u2
+        dif = q - end
+        if wp.dot(dif, dif) <= range2:
+          dst = wp.length(dif)
+          if dst <= touch and valid_tri:
+            regime2 = True
+            p_touch = end
+          elif dst <= rbound and cnt < 8:
+            nrm_i = wp.vec3(1.0, 0.0, 0.0) if dst < MJ_MINVAL else dif / dst
+            d_con = dst - capsule_radius - tri_radius
+            contact_dist[cnt] = d_con
+            contact_pos[cnt] = end + nrm_i * (capsule_radius + 0.5 * d_con) + t1
+            contact_normal[cnt] = nrm_i
+            cnt += 1
 
-    # triangle vertices and edges against open capsule shaft
+    # Triangle vertices and edges against open capsule shaft.
     if is_seg and not regime2:
       for i in range(3):
-        v = u0 if i == 0 else (u1 if i == 1 else u2)
-        t_param = wp.dot(v - a, ab) / ab2
-        if t_param > MJ_MINVAL and t_param < 1.0 - MJ_MINVAL:
-          closest = a + ab * t_param
-          dif = v - closest
-          if wp.dot(dif, dif) > range2:
-            continue
-          dst = wp.length(dif)
-          if dst <= touch and valid_tri:
-            regime2 = True
-            p_touch = closest
-            break
-          nrm_i = wp.vec3(1.0, 0.0, 0.0) if dst < MJ_MINVAL else dif / dst
-          if dst <= rbound and cnt < 8:
-            d_con = dst - capsule_radius - tri_radius
-            contact_dist[cnt] = d_con
-            contact_pos[cnt] = 0.5 * (closest + v + nrm_i * (capsule_radius - tri_radius)) + t1
-            contact_normal[cnt] = nrm_i
-            cnt += 1
+        if not regime2:
+          v = u0 if i == 0 else (u1 if i == 1 else u2)
+          t_param = wp.dot(v - a, ab) / ab2
+          if t_param > MJ_MINVAL and t_param < 1.0 - MJ_MINVAL:
+            closest = a + ab * t_param
+            dif = v - closest
+            if wp.dot(dif, dif) <= range2:
+              dst = wp.length(dif)
+              if dst <= touch and valid_tri:
+                regime2 = True
+                p_touch = closest
+              elif dst <= rbound and cnt < 8:
+                nrm_i = wp.vec3(1.0, 0.0, 0.0) if dst < MJ_MINVAL else dif / dst
+                d_con = dst - capsule_radius - tri_radius
+                contact_dist[cnt] = d_con
+                contact_pos[cnt] = 0.5 * (closest + v + nrm_i * (capsule_radius - tri_radius)) + t1
+                contact_normal[cnt] = nrm_i
+                cnt += 1
 
-      # Stencil2D edge k connects vert[(k+1)%3] and vert[(k+2)%3], opposite vert[k]
+      # Stencil2D edge k connects vert[(k+1)%3] and vert[(k+2)%3], opposite vert[k].
       for k in range(3):
-        if regime2:
-          break
-        c = u1 if k == 0 else (u2 if k == 1 else u0)
-        e = u2 if k == 0 else (u0 if k == 1 else u1)
-        n_seg, w0, _w1 = _segment_weights(a, b, c, e)
-        if n_seg == 1 and w0[0] > MJ_MINVAL and w0[0] < 1.0 - MJ_MINVAL and w0[1] > MJ_MINVAL and w0[1] < 1.0 - MJ_MINVAL:
-          p_seg = a + ab * w0[0]
-          q_seg = c + (e - c) * w0[1]
-          dif = q_seg - p_seg
-          if wp.dot(dif, dif) > range2:
-            continue
-          dst = wp.length(dif)
-          nrm_i = wp.vec3(1.0, 0.0, 0.0) if dst < MJ_MINVAL else dif / dst
+        if not regime2:
+          c = u1 if k == 0 else (u2 if k == 1 else u0)
+          e = u2 if k == 0 else (u0 if k == 1 else u1)
+          n_seg, w0, _w1 = _segment_weights(a, b, c, e)
+          if n_seg == 1 and w0[0] > MJ_MINVAL and w0[0] < 1.0 - MJ_MINVAL and w0[1] > MJ_MINVAL and w0[1] < 1.0 - MJ_MINVAL:
+            p_seg = a + ab * w0[0]
+            q_seg = c + (e - c) * w0[1]
+            dif = q_seg - p_seg
+            if wp.dot(dif, dif) <= range2:
+              dst = wp.length(dif)
+              nrm_i = wp.vec3(1.0, 0.0, 0.0) if dst < MJ_MINVAL else dif / dst
 
-          # skip interior edge pushed from the neighbour triangle's side when crossing the plane;
-          # a touching edge has no reliable direction and must reach the regime 2 check below
-          if dst > touch and (nbr_mask & (1 << k)) != 0 and valid_tri and d1 * d2 <= 0.0:
-            nbr_k = nbr0 if k == 0 else (nbr1 if k == 1 else nbr2)
-            onbr = (nbr_k - t1) - q_seg
-            if wp.dot(nrm_i, onbr) < 0.0:
-              continue
-
-          if dst <= touch and valid_tri:
-            regime2 = True
-            p_touch = p_seg
-            break
-          if dst <= rbound and cnt < 8:
-            d_con = dst - capsule_radius - tri_radius
-            contact_dist[cnt] = d_con
-            contact_pos[cnt] = 0.5 * (p_seg + q_seg + nrm_i * (capsule_radius - tri_radius)) + t1
-            contact_normal[cnt] = nrm_i
-            cnt += 1
+              # A touching edge has no reliable direction and must reach regime 2.
+              interior = bool(False)
+              if dst > touch and (nbr_mask & (1 << k)) != 0 and valid_tri and d1 * d2 <= 0.0:
+                nbr_k = nbr0 if k == 0 else (nbr1 if k == 1 else nbr2)
+                interior = wp.dot(nrm_i, (nbr_k - t1) - q_seg) < 0.0
+              if not interior:
+                if dst <= touch and valid_tri:
+                  regime2 = True
+                  p_touch = p_seg
+                elif dst <= rbound and cnt < 8:
+                  d_con = dst - capsule_radius - tri_radius
+                  contact_dist[cnt] = d_con
+                  contact_pos[cnt] = 0.5 * (p_seg + q_seg + nrm_i * (capsule_radius - tri_radius)) + t1
+                  contact_normal[cnt] = nrm_i
+                  cnt += 1
 
     # contacts of separated features are discarded when the core shapes touch
     if not regime2:
@@ -2543,27 +2537,25 @@ def capsule_triangle(
   face_depth = best_depth
   if is_seg:
     for k in range(3):
-      if (nbr_mask & (1 << k)) != 0:
-        continue
-      c = u1 if k == 0 else (u2 if k == 1 else u0)
-      e = u2 if k == 0 else (u0 if k == 1 else u1)
-      opp = u0 if k == 0 else (u1 if k == 1 else u2)
-      ed = e - c
-      ax = wp.cross(ab, ed)
-      ax2 = wp.dot(ax, ax)
-      if ax2 <= _BOXBOX_PAREPS * ab2 * wp.dot(ed, ed):
-        continue
-      ax = ax / wp.sqrt(ax2)
-      if wp.dot(ax, opp - c) < 0.0:
-        ax = -ax
-      s_max = wp.max(wp.dot(ax, a), wp.dot(ax, b))
-      t_min = wp.min(wp.dot(ax, u0), wp.min(wp.dot(ax, u1), wp.dot(ax, u2)))
-      dk = s_max - t_min
-      bias = 0.05 if wp.abs(wp.dot(ax, nh)) > 0.99 else _BOXBOX_EDGEBIAS
-      if dk < face_depth - wp.max(bias * wp.abs(face_depth), touch) and dk < best_depth:
-        best_depth = dk
-        nrm = ax
-        win_edge = k
+      if (nbr_mask & (1 << k)) == 0:
+        c = u1 if k == 0 else (u2 if k == 1 else u0)
+        e = u2 if k == 0 else (u0 if k == 1 else u1)
+        opp = u0 if k == 0 else (u1 if k == 1 else u2)
+        ed = e - c
+        ax = wp.cross(ab, ed)
+        ax2 = wp.dot(ax, ax)
+        if ax2 > _BOXBOX_PAREPS * ab2 * wp.dot(ed, ed):
+          ax = ax / wp.sqrt(ax2)
+          if wp.dot(ax, opp - c) < 0.0:
+            ax = -ax
+          s_max = wp.max(wp.dot(ax, a), wp.dot(ax, b))
+          t_min = wp.min(wp.dot(ax, u0), wp.min(wp.dot(ax, u1), wp.dot(ax, u2)))
+          dk = s_max - t_min
+          bias = 0.05 if wp.abs(wp.dot(ax, nh)) > 0.99 else _BOXBOX_EDGEBIAS
+          if dk < face_depth - wp.max(bias * wp.abs(face_depth), touch) and dk < best_depth:
+            best_depth = dk
+            nrm = ax
+            win_edge = k
 
   # coplanar regime-2 exit along +-N: emit end caps that project onto the triangle, or p_touch
   # if neither does
@@ -2571,18 +2563,19 @@ def capsule_triangle(
   if win_edge < 0 and wp.abs(d1 - d2) <= touch:
     if dist <= margin:
       nend = int(0)
-      for i in range(ncap):
-        end = a if i == 0 else b
-        w = tri_weights(end, u0, u1, u2)
-        q = w[1] * u1 + w[2] * u2
-        dif = q - end
-        dif = dif - nh * wp.dot(dif, nh)
-        if wp.dot(dif, dif) <= touch * touch and cnt < 8:
-          contact_dist[cnt] = dist
-          contact_pos[cnt] = end + nrm * (capsule_radius + 0.5 * dist) + t1
-          contact_normal[cnt] = nrm
-          cnt += 1
-          nend += 1
+      for i in range(2):
+        if i < ncap:
+          end = a if i == 0 else b
+          w = tri_weights(end, u0, u1, u2)
+          q = w[1] * u1 + w[2] * u2
+          dif = q - end
+          dif = dif - nh * wp.dot(dif, nh)
+          if wp.dot(dif, dif) <= touch * touch and cnt < 8:
+            contact_dist[cnt] = dist
+            contact_pos[cnt] = end + nrm * (capsule_radius + 0.5 * dist) + t1
+            contact_normal[cnt] = nrm
+            cnt += 1
+            nend += 1
       if nend == 0 and cnt < 8:
         contact_dist[cnt] = dist
         contact_pos[cnt] = p_touch + nrm * (capsule_radius + 0.5 * dist) + t1
@@ -2654,18 +2647,20 @@ def _segment_triangle(a: wp.vec3, b: wp.vec3, t1: wp.vec3, t2: wp.vec3, t3: wp.v
 
   # segment endpoints : triangle, a single point for a sphere
   point = a[0] == b[0] and a[1] == b[1] and a[2] == b[2]
-  for i in range(wp.where(point, 1, 2)):
-    end = a if i == 0 else b
-    w = tri_weights(end, t1, t2, t3)
-    y = w[0] * t1 + w[1] * t2 + w[2] * t3
-    dist2 = wp.length_sq(y - end)
-    if dist2 < best:
-      best = dist2
-      p = end
-      q = y
-      feature = 0
-      if w[0] > 0.0 and w[1] > 0.0 and w[2] > 0.0:
-        feature = 1
+  # Fixed bounds keep the selected values available in reverse-mode replay.
+  for i in range(2):
+    if i == 0 or not point:
+      end = a if i == 0 else b
+      w = tri_weights(end, t1, t2, t3)
+      y = w[0] * t1 + w[1] * t2 + w[2] * t3
+      dist2 = wp.length_sq(y - end)
+      if dist2 < best:
+        best = dist2
+        p = end
+        q = y
+        feature = 0
+        if w[0] > 0.0 and w[1] > 0.0 and w[2] > 0.0:
+          feature = 1
 
   # segment : triangle edges, which the triangle query covers for a point
   if point:
@@ -2674,18 +2669,19 @@ def _segment_triangle(a: wp.vec3, b: wp.vec3, t1: wp.vec3, t2: wp.vec3, t3: wp.v
     c = t1 if i == 0 else (t2 if i == 1 else t3)
     e = t2 if i == 0 else (t3 if i == 1 else t1)
     n, w0, w1 = _segment_weights(a, b, c, e)
-    for j in range(n):
-      ws = w0 if j == 0 else w1
-      x = a + ws[0] * (b - a)
-      y = c + ws[1] * (e - c)
-      dist2 = wp.length_sq(y - x)
-      if dist2 < best:
-        best = dist2
-        p = x
-        q = y
-        feature = 0
-        if n == 1 and ws[0] > 0.0 and ws[0] < 1.0 and ws[1] > 0.0 and ws[1] < 1.0:
-          feature = 2 + i
+    for j in range(2):
+      if j < n:
+        ws = w0 if j == 0 else w1
+        x = a + ws[0] * (b - a)
+        y = c + ws[1] * (e - c)
+        dist2 = wp.length_sq(y - x)
+        if dist2 < best:
+          best = dist2
+          p = x
+          q = y
+          feature = 0
+          if n == 1 and ws[0] > 0.0 and ws[0] < 1.0 and ws[1] > 0.0 and ws[1] < 1.0:
+            feature = 2 + i
 
   return best, p, q, feature
 
@@ -2736,29 +2732,28 @@ def _tet_sep_axis(a: wp.vec3, b: wp.vec3, tet: mat43, fnrm: mat43, sa: wp.vec4, 
     e = tet[j1] - tet[j0]
     axis = wp.cross(ab, e)
     norm2 = wp.dot(axis, axis)
-    if norm2 <= MJ_MINVAL * wp.dot(ab, ab) * wp.dot(e, e):
-      continue
-    axis = axis / wp.sqrt(norm2)
+    if not (norm2 <= MJ_MINVAL * wp.dot(ab, ab) * wp.dot(e, e)):
+      axis = axis / wp.sqrt(norm2)
 
-    # overlap of the segment and tetrahedron projections, translating along +axis or -axis
-    proja = wp.dot(axis, a)
-    projb = wp.dot(axis, b)
-    smin = wp.min(proja, projb)
-    smax = wp.max(proja, projb)
-    tmin = float(MJ_MAXVAL)
-    tmax = float(-MJ_MAXVAL)
-    for i in range(4):
-      proj = wp.dot(axis, tet[i])
-      tmin = wp.min(tmin, proj)
-      tmax = wp.max(tmax, proj)
-    if tmax - smin < depth:
-      depth = tmax - smin
-      nrm = -axis
-      edge = k
-    if smax - tmin < depth:
-      depth = smax - tmin
-      nrm = axis
-      edge = k
+      # overlap of the segment and tetrahedron projections, translating along +axis or -axis
+      proja = wp.dot(axis, a)
+      projb = wp.dot(axis, b)
+      smin = wp.min(proja, projb)
+      smax = wp.max(proja, projb)
+      tmin = float(MJ_MAXVAL)
+      tmax = float(-MJ_MAXVAL)
+      for i in range(4):
+        proj = wp.dot(axis, tet[i])
+        tmin = wp.min(tmin, proj)
+        tmax = wp.max(tmax, proj)
+      if tmax - smin < depth:
+        depth = tmax - smin
+        nrm = -axis
+        edge = k
+      if smax - tmin < depth:
+        depth = smax - tmin
+        nrm = axis
+        edge = k
 
   return depth, nrm, edge
 
@@ -2858,15 +2853,14 @@ def capsule_tetrahedron(
     face = int(0)
     feature = int(0)
     for i in range(4):
-      if sa[i] <= 0.0 and sb[i] <= 0.0:
-        continue
-      di2, pi, qi, fi = _segment_triangle(a, b, tet[(i + 1) % 4], tet[(i + 2) % 4], tet[(i + 3) % 4])
-      if di2 < dist2:
-        dist2 = di2
-        p = pi
-        q = qi
-        face = i
-        feature = fi
+      if not (sa[i] <= 0.0 and sb[i] <= 0.0):
+        di2, pi, qi, fi = _segment_triangle(a, b, tet[(i + 1) % 4], tet[(i + 2) % 4], tet[(i + 3) % 4])
+        if di2 < dist2:
+          dist2 = di2
+          p = pi
+          q = qi
+          face = i
+          feature = fi
     dist = wp.sqrt(dist2)
 
     if feature == 1:

@@ -76,6 +76,7 @@ class BlockDim:
     segmented_sort: segmented sort block dimension (collision_driver)
     nxn_broadphase: NXN broadphase block dimension (collision_driver)
     convex_ccd: convex CCD kernel block dimension (collision_convex)
+    hfield_ccd: heightfield CCD kernel block dimension (collision_convex)
     flex_fps: flex contact FPS block dimension (collision_flex)
     flex_broadphase_bounds: flex bounding box block dimension (collision_flex)
     flex_bvh_query: flex BVH query block dimension (collision_flex)
@@ -119,6 +120,7 @@ class BlockDim:
   nxn_broadphase: int = 128
   # collision_convex
   convex_ccd: int = 64
+  hfield_ccd: int = 32
   # collision_flex
   flex_fps: int = 256
   flex_broadphase_bounds: int = 64
@@ -3431,3 +3433,198 @@ class RenderContext:
   backend: str = "warp"
   optix: Optional[OptixScene] = None
   _megakernel: Optional[wp.Kernel] = None
+
+
+@dataclasses.dataclass
+class CollisionBackwardContext:
+  """Reusable collision feature-recovery and replay workspace.
+
+  Feature and heightfield arrays are empty when their corresponding pair types are absent.
+  EPA scratch is allocated only for pair types that require it.
+  Flex self-contact recovery reuses the same GJK/EPA buffers after rigid contact replay.
+
+  For analytic heightfield replay, feature[0:2] are support IDs, feature[2] is the shared
+  tangent dimension, and feature[3] packs three sampled cylinder IDs in two bits each.
+
+  Attributes:
+    normal: refined normal of a non-heightfield convex contact       (naconmax, 3)
+    contact_feature: support features; [2] < 0 marks probe failure    (naconmax, 4)
+                     capsule/cylinder clips use [2]=cap+1 and [3]=endpoint (-1/-2) or edge (0:16)
+    case: packed replay tag, GJK dimension, and sign bits           (naconmax,)
+    prism: heightfield simplex points or frozen witnesses, as rows  (naconmax, 3, 3)
+    top: top vertices of the contact's heightfield prism, as rows   (naconmax, 3, 3)
+    feature: simplex IDs or analytic support metadata               (naconmax, 4)
+    direction: convex geom support directions per simplex vertex    (naconmax, 3, 3)
+    reference: separation, penetration, or side-case witness vector (naconmax, 3)
+    closest_prism: prism vertices of a distinct closest EPA face    (naconmax, 3, 3)
+    closest_direction: corresponding convex geom support directions (naconmax, 3, 3)
+    closest_feature: corresponding convex geom features             (naconmax, 4)
+    epa_vert: vertices in EPA polytope                              (nprobe, nepavert, 3)
+    epa_vert_index: vertex indices in EPA polytope                  (nprobe, nepavert)
+    epa_face: faces of polytope represented by three indices        (nprobe, nepaface)
+    epa_pr: projection of origin on polytope faces                  (nprobe, nepaface, 3)
+    epa_norm2: epa_pr * epa_pr                                      (nprobe, nepaface)
+    epa_horizon: index pair (i j) of edges on horizon               (nprobe, MJ_MAX_EPAHORIZON)
+    probe_count: number of claimed scratch rows                     (1,)
+    overflow: overflow bitmask (OverflowType)                       (nworld,)
+    gjk_iterations: GJK iteration limit, from opt.ccd_iterations
+    epa_iterations: EPA iteration limit, from opt.ccd_iterations
+    flex_vertices: temporary element support points                    (nflexcontact * 8, 3)
+    flex_feature0: first mesh/element's active support vertex indices   (nflexcontact, 3)
+    flex_feature1: second element's active support vertex indices       (nflexcontact, 3)
+    flex_weight0: first mesh/element's reference witness barycentrics   (nflexcontact, 4)
+    flex_weight1: second element's reference witness barycentrics       (nflexcontact, 4)
+    flex_valid: whether flex contact feature recovery succeeded        (nflexcontact,)
+  """
+
+  # Non-heightfield convex contact features.
+  normal: wp.array[wp.vec3]
+  contact_feature: wp.array[wp.vec4i]
+  # Heightfield replay features.
+  case: wp.array[int]
+  prism: wp.array[wp.mat33]
+  top: wp.array[wp.mat33]
+  feature: wp.array[wp.vec4i]
+  direction: wp.array[wp.mat33]
+  reference: wp.array[wp.vec3]
+  closest_prism: wp.array[wp.mat33]
+  closest_direction: wp.array[wp.mat33]
+  closest_feature: wp.array[wp.vec4i]
+  # GJK/EPA probe scratch.
+  epa_vert: wp.array2d[wp.vec3]
+  epa_vert_index: wp.array2d[int]
+  epa_face: wp.array2d[int]
+  epa_pr: wp.array2d[wp.vec3]
+  epa_norm2: wp.array2d[float]
+  epa_horizon: wp.array2d[int]
+  probe_count: wp.array[int]
+  overflow: wp.array[int]
+  gjk_iterations: int
+  epa_iterations: int
+  # Triangle self-contact features; GJK/EPA scratch above is shared with rigid contacts.
+  flex_vertices: wp.array[wp.vec3]
+  flex_feature0: wp.array[wp.vec3i]
+  flex_feature1: wp.array[wp.vec3i]
+  flex_weight0: wp.array[wp.vec4]
+  flex_weight1: wp.array[wp.vec4]
+  flex_valid: wp.array[bool]
+
+
+@dataclasses.dataclass
+class BackwardContext:
+  """Reusable solver, replay data, and array workspace for a step backward.
+
+  adj_* fields hold cotangents. res_* fields hold residual VJPs (dr/dx)^T lam, which enter input
+  gradients with a minus sign. Cotangent arrays are named adj_x and local cotangent values x_bar.
+
+  Attributes:
+    solver_ctx: Newton workspace that factors H and solves H lam = adj_qacc
+    scratch: private Data for replayed kinematics and backward intermediates
+    adj_qpos: qpos cotangent from integration and kinematics               (nworld, nq)
+    adj_qvel: qvel cotangent from integration and smooth forces            (nworld, nv)
+    adj_qacc: cotangent of the acceleration that advances the state        (nworld, nv)
+    adj_mocap_pos: mocap_pos cotangent                                     (nworld, nmocap, 3)
+    adj_mocap_quat: mocap_quat cotangent                                   (nworld, nmocap, 4)
+    res_qpos: qpos residual VJP                                            (nworld, nq)
+    res_qvel: qvel residual VJP                                            (nworld, nv)
+    res_ten_length: tendon length residual VJP                            (nworld, ntendon)
+    res_ten_J: tendon Jacobian residual VJP                               (nworld, nJten)
+    adj_efc_pos: efc.pos cotangent from the contact residual               (nworld, njmax)
+    adj_contact_pos: contact.pos cotangent from the contact residual       (naconmax, 3)
+    adj_contact_frame: contact.frame cotangent from the contact residual   (naconmax, 3, 3)
+    adj_xipos: xipos cotangent                                             (nworld, nbody, 3)
+    adj_xiquat: xiquat cotangent                                           (nworld, nbody, 4)
+    adj_subtree_com: subtree_com cotangent                                 (nworld, nbody, 3)
+    adj_cvel: cvel cotangent                                               (nworld, nbody, 6)
+    adj_cdof: cdof cotangent                                               (nworld, nv, 6)
+    adj_cdof_dot: cdof_dot cotangent                                       (nworld, nv, 6)
+    qDeriv: M - dt * dqfrc_smooth/dqvel, then the integrator matrix Q      (nworld, nC)
+    free_block: full implicit integration blocks for free bodies          (nworld, nbodyfree, 6, 6)
+    qLD: factor of Q                                                       (nworld, qld_total)
+    qLDiagInv: reciprocal diagonal of the Q factor                         (nworld, nv)
+    qacc_advance: Q^-1 M qacc, the acceleration that advances the state    (nworld, nv)
+    y_remap: Q^-1 adj_qacc                                                 (nworld, nv)
+    adj_qacc_root: M y_remap, the constraint solver qacc cotangent         (nworld, nv)
+    w_dir: qacc - qacc_advance                                             (nworld, nv)
+    damp_deriv: velocity derivative of dof and actuator damping            (nworld, nv)
+    Ma: M qacc, the Euler damping solve right-hand side                    (nworld, nv)
+    res_geom_xpos: geom_xpos contact residual VJP                          (nworld, ngeom, 3)
+    res_geom_xquat: geom_xquat contact residual VJP                        (nworld, ngeom, 4)
+    res_flexvert_xpos: flex vertex contact residual VJP                    (nworld, nflexvert, 3)
+    contact_res_dof: contact residual VJP in dof space                     (nworld, nv)
+    contact_ceff: root COM cotangent for the contact kinematics VJP        (nworld, nbody, 3)
+    res_dof: non-contact constraint residual VJP in dof space              (nworld, nv)
+    adj_dof: implicitfast free-body qpos cotangent in dof space            (nworld, nv)
+    res_dof_frictionloss: dof_frictionloss residual VJP                    (*, nv)
+    res_dof_solref: dof_solref residual VJP                                (*, nv, mjNREF)
+    res_dof_solimp: dof_solimp residual VJP                                (*, nv, mjNIMP)
+    res_eq_solref: eq_solref residual VJP                                  (*, neq, mjNREF)
+    res_eq_solimp: eq_solimp residual VJP                                  (*, neq, mjNIMP)
+    res_jnt_solref: jnt_solref residual VJP                                (*, njnt, mjNREF)
+    res_jnt_solimp: jnt_solimp residual VJP                                (*, njnt, mjNIMP)
+    smooth_res_dof: smooth-force residual VJP in dof space                 (nworld, nv)
+    smooth_cv_adj_cdof: standalone com-velocity reverse cdof cotangent     (nworld, nv, 6)
+    smooth_h: com-velocity reverse cotangent of a dof's pre-joint velocity (nworld, nv, 6)
+    smooth_k: com-velocity reverse direct cdof cotangent                   (nworld, nv, 6)
+    smooth_H: per-body sum of smooth_h                                     (nworld, nbody, 6)
+    smooth_W: subtree sum of cvel cotangents plus descendant smooth_H      (nworld, nbody, 6)
+    smooth_ceff: root COM cotangent for the smooth kinematics VJP          (nworld, nbody, 3)
+    res_body_mass: body_mass residual VJP                                  (*, nbody)
+    res_body_inertia: body_inertia residual VJP                            (*, nbody, 3)
+    collision_ctx: shared rigid and flex contact feature recovery workspace, or None
+  """
+
+  solver_ctx: SolverContext
+  scratch: Data
+  adj_qpos: array("nworld", "nq", float)
+  adj_qvel: array("nworld", "nv", float)
+  adj_qacc: array("nworld", "nv", float)
+  adj_mocap_pos: array("nworld", "nmocap", wp.vec3)
+  adj_mocap_quat: array("nworld", "nmocap", wp.quat)
+  res_qpos: array("nworld", "nq", float)
+  res_qvel: array("nworld", "nv", float)
+  res_ten_length: array("nworld", "ntendon", float)
+  res_ten_J: array("nworld", "nJten", float)
+  adj_efc_pos: array("nworld", "njmax", float)
+  adj_contact_pos: array("naconmax", wp.vec3)
+  adj_contact_frame: array("naconmax", wp.mat33)
+  adj_xipos: array("nworld", "nbody", wp.vec3)
+  adj_xiquat: array("nworld", "nbody", wp.quat)
+  adj_subtree_com: array("nworld", "nbody", wp.vec3)
+  adj_cvel: array("nworld", "nbody", wp.spatial_vector)
+  adj_cdof: array("nworld", "nv", wp.spatial_vector)
+  adj_cdof_dot: array("nworld", "nv", wp.spatial_vector)
+  qDeriv: array("nworld", "nC", float)
+  free_block: array("nworld", "nbodyfree", mat66)
+  qLD: array("nworld", "qld_total", float)
+  qLDiagInv: array("nworld", "nv", float)
+  qacc_advance: array("nworld", "nv", float)
+  y_remap: array("nworld", "nv", float)
+  adj_qacc_root: array("nworld", "nv", float)
+  w_dir: array("nworld", "nv", float)
+  damp_deriv: array("nworld", "nv", float)
+  Ma: array("nworld", "nv", float)
+  res_geom_xpos: array("nworld", "ngeom", wp.vec3)
+  res_geom_xquat: array("nworld", "ngeom", wp.quat)
+  res_flexvert_xpos: array("nworld", "nflexvert", wp.vec3)
+  contact_res_dof: array("nworld", "nv", float)
+  contact_ceff: array("nworld", "nbody", wp.vec3)
+  res_dof: array("nworld", "nv", float)
+  adj_dof: array("nworld", "nv", float)
+  res_dof_frictionloss: wp.array
+  res_dof_solref: wp.array
+  res_dof_solimp: wp.array
+  res_eq_solref: wp.array
+  res_eq_solimp: wp.array
+  res_jnt_solref: wp.array
+  res_jnt_solimp: wp.array
+  smooth_res_dof: array("nworld", "nv", float)
+  smooth_cv_adj_cdof: array("nworld", "nv", wp.spatial_vector)
+  smooth_h: array("nworld", "nv", wp.spatial_vector)
+  smooth_k: array("nworld", "nv", wp.spatial_vector)
+  smooth_H: array("nworld", "nbody", wp.spatial_vector)
+  smooth_W: array("nworld", "nbody", wp.spatial_vector)
+  smooth_ceff: array("nworld", "nbody", wp.vec3)
+  res_body_mass: wp.array
+  res_body_inertia: wp.array
+  collision_ctx: Optional[CollisionBackwardContext] = None
