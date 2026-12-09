@@ -2077,6 +2077,11 @@ class PassiveTest(parameterized.TestCase):
     g_cm = np.array([mjm_cm.flexedge_length0[mjm_cm.flex_elemedge[e]] ** 2 for e in range(6)])
     np.testing.assert_allclose(_gram_det(g_cm + sp_cm), _gram_det(g_cm), rtol=1e-4)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "RK4", "discrete"))
   def test_flex_interp_plastic(self, nworld, integrator):
     """Verify plastic 2D and 3D non-cubic interpolated flexes match MuJoCo across integrators."""
@@ -2103,7 +2108,7 @@ class PassiveTest(parameterized.TestCase):
       nworld=nworld,
     )
 
-    self.assertEqual(m.nplastic, 24)  # 6 (3D cell) + 18 (6 boundary faces * 3)
+    self.assertEqual(m.nplastic, 60)  # 6 (3D cell) + 36 (12 cage tris * 3) + 18 (18 cage edges)
     idx_q = np.arange(mjm.nq, dtype=np.float64)
     idx_v = np.arange(mjm.nv, dtype=np.float64)
     mjds = [copy.deepcopy(mjd) for _ in range(nworld)]

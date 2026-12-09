@@ -1214,6 +1214,253 @@ def _next_plastic_flex_bend(enable_sleep: bool = False):
 
 
 @cache_kernel
+def _next_plastic_flex_cage_stretch(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_simple: wp.array[int],
+    dof_parentid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_stiffnessadr: wp.array[int],
+    flex_plasticadr: wp.array[int],
+    flex_plasticmode: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_stiffness: wp.array[float],
+    flex_yield: wp.array[wp.vec2],
+    flex_cageelemadr: wp.array[int],
+    flex_cageedgeadr: wp.array[int],
+    flex_cageelem: wp.array[wp.vec3i],
+    flex_cageelemedge: wp.array[wp.vec3i],
+    flex_cageedgelen0: wp.array[float],
+    flex_cageelemflexid: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    plastic_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    flexnode_xpos_in: wp.array2d[wp.vec3],
+    # In:
+    flex_awake_in: wp.array2d[bool],
+    # Data out:
+    plastic_out: wp.array2d[float],
+    flex_hessian_valid_out: wp.array2d[bool],
+  ):
+    worldid, cageelemid = wp.tid()
+    f = flex_cageelemflexid[cageelemid]
+    if f < 0:
+      return
+    padr_base = flex_plasticadr[f]
+    if padr_base < 0:
+      return
+    if flex_interp[f] >= 0 or (flex_plasticmode[f] & 2) == 0:
+      return
+    stiffness_adr_base = flex_stiffnessadr[f]
+    if stiffness_adr_base < 0:
+      return
+    if wp.static(enable_sleep):
+      if not flex_awake_in[worldid, f]:
+        return
+    local_t = cageelemid - flex_cageelemadr[f]
+    stiff_adr = stiffness_adr_base + 21 * local_t
+    if flex_stiffness[stiff_adr] == 0.0:
+      return
+
+    yield_ = wp.max(0.0, flex_yield[f][0])
+    padr = padr_base + 3 * local_t
+    nbase = flex_nodeadr[f]
+    ebase = flex_cageedgeadr[f]
+    elem = flex_cageelem[cageelemid]
+    te = flex_cageelemedge[cageelemid]
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+
+    xpos_next = passive.mat43()
+    for v in range(3):
+      gnode = nbase + elem[v]
+      vel = passive.flex_gather_vert(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_nodebodyid,
+        subtree_com_in,
+        cdof_in,
+        flexnode_xpos_in,
+        qvel_in,
+        worldid,
+        gnode,
+      )
+      xpos_next[v] = flexnode_xpos_in[worldid, gnode] + timestep * vel
+
+    edges = passive.stretch_edge_endpoints(2)
+    g = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    s_el = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    for e in range(3):
+      dx = xpos_next[edges[e, 0]] - xpos_next[edges[e, 1]]
+      L_sq = wp.dot(dx, dx)
+      L0 = flex_cageedgelen0[ebase + te[e]]
+      g_e = L0 * L0
+      g[e] = g_e
+      s_el[e] = L_sq - g_e - plastic_in[worldid, padr + e]
+
+    metric, f_vec = passive.stretch_elasticity(flex_stiffness, stiff_adr, s_el, 3)
+    h_vec = passive.stretch_tension(metric, g, 3)
+
+    g_h = wp.dot(g, h_vec)
+    if wp.abs(g_h) <= MJ_MINVAL:
+      return
+    alpha = wp.dot(g, f_vec) / g_h
+
+    s_dev = s_el - alpha * g
+    f_dev = f_vec - alpha * h_vec
+
+    trPK = float(0.0)
+    for a in range(3):
+      trPK += g[a] * g[a] * metric[a, a]
+    trPK += _face_trpk(g, metric, 0, 1, 2)
+
+    mu_t = (trPK - g_h / 2.0) / 2.0
+    if mu_t <= MJ_MINVAL:
+      return
+
+    dev_norm_sq = wp.max(0.0, wp.dot(s_dev, f_dev) / (4.0 * mu_t))
+    alpha_pos = wp.max(0.0, alpha)
+    eps_eq = wp.sqrt((2.0 * dev_norm_sq) / 3.0 + alpha_pos * alpha_pos)
+    if eps_eq > yield_:
+      scale = 1.0 - math.safe_div(yield_, eps_eq)
+      for e in range(3):
+        s_p = plastic_in[worldid, padr + e] + scale * (s_dev[e] + alpha_pos * g[e])
+        plastic_out[worldid, padr + e] = wp.max(s_p, -0.99 * g[e])
+      flex_hessian_valid_out[worldid, f] = False
+
+  return kernel
+
+
+@cache_kernel
+def _next_plastic_flex_cage_bend(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_simple: wp.array[int],
+    dof_parentid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_stiffnessadr: wp.array[int],
+    flex_bendingadr: wp.array[int],
+    flex_plasticadr: wp.array[int],
+    flex_plasticmode: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_stiffness: wp.array[float],
+    flex_bending: wp.array[float],
+    flex_yield: wp.array[wp.vec2],
+    flex_cageelemnum: wp.array[int],
+    flex_cageedgeadr: wp.array[int],
+    flex_cageedge: wp.array[wp.vec2i],
+    flex_cageedgeflap: wp.array[wp.vec2i],
+    flex_cageedgelen0: wp.array[float],
+    flex_cageedgeflexid: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    plastic_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    flexnode_xpos_in: wp.array2d[wp.vec3],
+    # In:
+    flex_awake_in: wp.array2d[bool],
+    # Data out:
+    plastic_out: wp.array2d[float],
+  ):
+    worldid, cageedgeid = wp.tid()
+    f = flex_cageedgeflexid[cageedgeid]
+    if f < 0:
+      return
+    padr_base = flex_plasticadr[f]
+    if padr_base < 0:
+      return
+    mode = flex_plasticmode[f]
+    if flex_interp[f] >= 0 or (mode & 1) == 0:
+      return
+    bending_adr_base = flex_bendingadr[f]
+    stiffness_adr_base = flex_stiffnessadr[f]
+    if bending_adr_base < 0 or stiffness_adr_base < 0:
+      return
+    if wp.static(enable_sleep):
+      if not flex_awake_in[worldid, f]:
+        return
+    thickness = flex_stiffness[stiffness_adr_base + 6]
+    if thickness <= MJ_MINVAL:
+      return
+    flap = flex_cageedgeflap[cageedgeid]
+    if flap[1] == -1:
+      return
+
+    eid = cageedgeid - flex_cageedgeadr[f]
+    edge = flex_cageedge[cageedgeid]
+    nbase = flex_nodeadr[f]
+    v = wp.vec4i(nbase + edge[0], nbase + edge[1], nbase + flap[0], nbase + flap[1])
+
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    vpos = passive.mat43()
+    for j in range(4):
+      vel = passive.flex_gather_vert(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_nodebodyid,
+        subtree_com_in,
+        cdof_in,
+        flexnode_xpos_in,
+        qvel_in,
+        worldid,
+        v[j],
+      )
+      vpos[j] = flexnode_xpos_in[worldid, v[j]] + timestep * vel
+
+    ok, theta, _grad = passive.dihedral_angle_grad(vpos[0], vpos[1], vpos[2], vpos[3])
+    if not ok:
+      return
+
+    ed0 = vpos[1] - vpos[0]
+    ed1 = vpos[2] - vpos[0]
+    ed2 = vpos[3] - vpos[0]
+    n1 = wp.cross(ed0, ed1)
+    n2 = wp.cross(ed2, ed0)
+    l0 = flex_cageedgelen0[cageedgeid]
+    if l0 <= MJ_MINVAL:
+      return
+
+    yield_ = wp.max(0.0, flex_yield[f][1])
+    kappa_yield = 2.0 * yield_ / thickness
+    theta_yield = 0.5 * (wp.length(n1) + wp.length(n2)) / l0 * kappa_yield
+
+    stretch_pnum = 3 * flex_cageelemnum[f] if (mode & 2) != 0 else 0
+    padr = padr_base + stretch_pnum + eid
+    b_p = plastic_in[worldid, padr]
+    theta_el = passive.wrap_angle(theta - (flex_bending[bending_adr_base + eid] + b_p))
+    if theta_el > theta_yield:
+      plastic_out[worldid, padr] = passive.wrap_angle(b_p + theta_el - theta_yield)
+    elif theta_el < -theta_yield:
+      plastic_out[worldid, padr] = passive.wrap_angle(b_p + theta_el + theta_yield)
+
+  return kernel
+
+
+@cache_kernel
 def _next_plastic_flex_interp(enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -1234,9 +1481,7 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
     flex_node0: wp.array[wp.vec3],
     flex_stiffness: wp.array[float],
     flex_yield: wp.array[wp.vec2],
-    flex_faceadr: wp.array[int],
     flex_cell_map: wp.array[wp.vec4i],
-    flex_face: wp.array2d[int],
     # Data in:
     qvel_in: wp.array2d[float],
     plastic_in: wp.array2d[float],
@@ -1259,47 +1504,40 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
     if padr_base < 0:
       return
     order = flex_interp[f]
-    if order == 0:
+    if order <= 0:
       return
     if wp.static(enable_sleep):
       if not flex_awake_in[worldid, f]:
         return
-    shell_mode = order < 0
-    order_abs = -order if shell_mode else order
-    npc = (order_abs + 1) * (order_abs + 1) if shell_mode else (order_abs + 1) * (order_abs + 1) * (order_abs + 1)
+    npc = (order + 1) * (order + 1) * (order + 1)
     ndof_cell = 3 * npc
 
     cellnum = flex_cellnum[f]
-    cx = cellnum[0]
     cy = cellnum[1]
     cz = cellnum[2]
     nstart = flex_nodeadr[f]
-    ny_g = cy * order_abs + 1
-    nz_g = cz * order_abs + 1
+    ny_g = cy * order + 1
+    nz_g = cz * order + 1
 
     stiffness_adr_base = flex_stiffnessadr[f]
     if stiffness_adr_base < 0:
       return
-    cell_idx = ci if shell_mode else ci * cy * cz + cj * cz + ck
+    cell_idx = ci * cy * cz + cj * cz + ck
     k_base = stiffness_adr_base + cell_idx * ndof_cell * ndof_cell
-    if not shell_mode and flex_stiffness[k_base] == 0.0:
+    if flex_stiffness[k_base] == 0.0:
       return
 
-    op1 = order_abs + 1
-    face_id = flex_faceadr[f] + ci if shell_mode else 0
+    op1 = order + 1
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
     f0 = wp.vec3(0.0)
     f1 = wp.vec3(0.0)
     f2 = wp.vec3(0.0)
     for idx_j in range(npc):
-      if shell_mode:
-        node_j = flex_face[face_id, idx_j]
-      else:
-        li_j = idx_j // (op1 * op1)
-        lj_j = (idx_j // op1) % op1
-        lk_j = idx_j % op1
-        gidx_j = (ci * order_abs + li_j) * ny_g * nz_g + (cj * order_abs + lj_j) * nz_g + (ck * order_abs + lk_j)
-        node_j = nstart + gidx_j
+      li_j = idx_j // (op1 * op1)
+      lj_j = (idx_j // op1) % op1
+      lk_j = idx_j % op1
+      gidx_j = (ci * order + li_j) * ny_g * nz_g + (cj * order + lj_j) * nz_g + (ck * order + lk_j)
+      node_j = nstart + gidx_j
       vel_j = passive.flex_gather_vert(
         body_rootid,
         body_weldid,
@@ -1316,139 +1554,76 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
         node_j,
       )
       xpos_j = flexnode_xpos_in[worldid, node_j] + timestep * vel_j
-      if shell_mode:
-        l0 = idx_j // op1
-        l1 = idx_j % op1
-        dphi0 = float(l0 - 1) if order_abs == 2 else (-1.0 + 2.0 * float(l0))
-        dphi1 = float(l1 - 1) if order_abs == 2 else (-1.0 + 2.0 * float(l1))
-        phi0 = wp.where(l0 == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        phi1 = wp.where(l1 == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        f0 += xpos_j * (dphi0 * phi1)
-        f1 += xpos_j * (phi0 * dphi1)
-      else:
-        dphi_x = float(li_j - 1) if order_abs == 2 else (-1.0 + 2.0 * float(li_j))
-        dphi_y = float(lj_j - 1) if order_abs == 2 else (-1.0 + 2.0 * float(lj_j))
-        dphi_z = float(lk_j - 1) if order_abs == 2 else (-1.0 + 2.0 * float(lk_j))
-        phi_x = wp.where(li_j == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        phi_y = wp.where(lj_j == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        phi_z = wp.where(lk_j == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        f0 += xpos_j * (dphi_x * phi_y * phi_z)
-        f1 += xpos_j * (phi_x * dphi_y * phi_z)
-        f2 += xpos_j * (phi_x * phi_y * dphi_z)
+      dphi_x = float(li_j - 1) if order == 2 else (-1.0 + 2.0 * float(li_j))
+      dphi_y = float(lj_j - 1) if order == 2 else (-1.0 + 2.0 * float(lj_j))
+      dphi_z = float(lk_j - 1) if order == 2 else (-1.0 + 2.0 * float(lk_j))
+      phi_x = wp.where(li_j == 1, 1.0, 0.0) if order == 2 else 0.5
+      phi_y = wp.where(lj_j == 1, 1.0, 0.0) if order == 2 else 0.5
+      phi_z = wp.where(lk_j == 1, 1.0, 0.0) if order == 2 else 0.5
+      f0 += xpos_j * (dphi_x * phi_y * phi_z)
+      f1 += xpos_j * (phi_x * dphi_y * phi_z)
+      f2 += xpos_j * (phi_x * phi_y * dphi_z)
 
     yield_ = wp.max(0.0, flex_yield[f][0])
-    if shell_mode:
-      normal_axis = 0 if ci < 2 * cy * cz else (1 if ci < 2 * (cy * cz + cx * cz) else 2)
-      axis0 = (normal_axis + 1) % 3
-      axis1 = (normal_axis + 2) % 3
-      node_0 = flex_face[face_id, 0]
-      node_last = flex_face[face_id, npc - 1]
-      dref = flex_node0[node_last] - flex_node0[node_0]
-      d0 = dref[axis0]
-      d1 = dref[axis1]
-      if d0 <= MJ_MINVAL or d1 <= MJ_MINVAL:
-        return
-      t1_phys = f0 / d0
-      t2_phys = f1 / d1
-      normal = wp.cross(t1_phys, t2_phys)
-      F = wp.mat33(0.0)
-      if normal_axis == 0:
-        F = wp.matrix_from_cols(normal, t1_phys, t2_phys)
-      elif normal_axis == 1:
-        F = wp.matrix_from_cols(t2_phys, normal, t1_phys)
-      else:
-        F = wp.matrix_from_cols(t1_phys, t2_phys, normal)
-      cell_quat = mat33_to_quat_polar(F)
-      cell_quat_inv = wp.quat(-cell_quat[0], -cell_quat[1], -cell_quat[2], cell_quat[3])
-      t1_rot = wp.quat_rotate(cell_quat_inv, t1_phys)
-      t2_rot = wp.quat_rotate(cell_quat_inv, t2_phys)
-      padr = padr_base + 3 * cell_idx
-      sp0 = plastic_in[worldid, padr + 0]
-      sp1 = plastic_in[worldid, padr + 1]
-      sp2 = plastic_in[worldid, padr + 2]
-      e0 = (t1_rot[axis0] - 1.0) - sp0
-      e1 = (t2_rot[axis1] - 1.0) - sp1
-      g01 = (t2_rot[axis0] + t1_rot[axis1]) - sp2
-      alpha = 0.5 * (e0 + e1)
-      alpha_pos = wp.max(0.0, alpha)
-      dev0 = 0.5 * (e0 - e1)
-      dev1 = -dev0
-      dev_norm_sq = 2.0 * dev0 * dev0 + 0.5 * g01 * g01
-      eps_eq = wp.sqrt((2.0 * dev_norm_sq) / 3.0 + alpha_pos * alpha_pos)
-      if eps_eq > yield_:
-        scale = 1.0 - math.safe_div(yield_, eps_eq)
-        sp0 += scale * (dev0 + alpha_pos)
-        sp1 += scale * (dev1 + alpha_pos)
-        sp2 += scale * g01
-        fnorm_sq = sp0 * sp0 + sp1 * sp1 + 0.5 * sp2 * sp2
-        if fnorm_sq > 0.1225:
-          clamp_scale = math.safe_div(0.35, wp.sqrt(fnorm_sq))
-          sp0 *= clamp_scale
-          sp1 *= clamp_scale
-          sp2 *= clamp_scale
-        plastic_out[worldid, padr + 0] = sp0
-        plastic_out[worldid, padr + 1] = sp1
-        plastic_out[worldid, padr + 2] = sp2
-    else:
-      node_0 = nstart + (ci * order_abs) * ny_g * nz_g + (cj * order_abs) * nz_g + (ck * order_abs)
-      node_last = nstart + ((ci + 1) * order_abs) * ny_g * nz_g + ((cj + 1) * order_abs) * nz_g + ((ck + 1) * order_abs)
-      dref = flex_node0[node_last] - flex_node0[node_0]
-      dx = dref[0]
-      dy = dref[1]
-      dz = dref[2]
-      if dx <= MJ_MINVAL or dy <= MJ_MINVAL or dz <= MJ_MINVAL:
-        return
-      f0_phys = f0 / dx
-      f1_phys = f1 / dy
-      f2_phys = f2 / dz
-      F = wp.matrix_from_cols(f0_phys, f1_phys, f2_phys)
-      cell_quat = mat33_to_quat_polar(F)
-      cell_quat_inv = wp.quat(-cell_quat[0], -cell_quat[1], -cell_quat[2], cell_quat[3])
-      f0_rot = wp.quat_rotate(cell_quat_inv, f0_phys)
-      f1_rot = wp.quat_rotate(cell_quat_inv, f1_phys)
-      f2_rot = wp.quat_rotate(cell_quat_inv, f2_phys)
-      padr = padr_base + 6 * cell_idx
-      sp0 = plastic_in[worldid, padr + 0]
-      sp1 = plastic_in[worldid, padr + 1]
-      sp2 = plastic_in[worldid, padr + 2]
-      sp3 = plastic_in[worldid, padr + 3]
-      sp4 = plastic_in[worldid, padr + 4]
-      sp5 = plastic_in[worldid, padr + 5]
-      e0 = (f0_rot[0] - 1.0) - sp0
-      e1 = (f1_rot[1] - 1.0) - sp1
-      e2 = (f2_rot[2] - 1.0) - sp2
-      g01 = (f1_rot[0] + f0_rot[1]) - sp3
-      g02 = (f2_rot[0] + f0_rot[2]) - sp4
-      g12 = (f2_rot[1] + f1_rot[2]) - sp5
-      mean = (e0 + e1 + e2) / 3.0
-      dev0 = e0 - mean
-      dev1 = e1 - mean
-      dev2 = e2 - mean
-      dev_norm_sq = dev0 * dev0 + dev1 * dev1 + dev2 * dev2 + 0.5 * (g01 * g01 + g02 * g02 + g12 * g12)
-      eps_eq = wp.sqrt((2.0 * dev_norm_sq) / 3.0)
-      if eps_eq > yield_:
-        scale = 1.0 - math.safe_div(yield_, eps_eq)
-        sp0 += scale * dev0
-        sp1 += scale * dev1
-        sp2 += scale * dev2
-        sp3 += scale * g01
-        sp4 += scale * g02
-        sp5 += scale * g12
-        fnorm_sq = sp0 * sp0 + sp1 * sp1 + sp2 * sp2 + 0.5 * (sp3 * sp3 + sp4 * sp4 + sp5 * sp5)
-        if fnorm_sq > 0.1225:
-          clamp_scale = math.safe_div(0.35, wp.sqrt(fnorm_sq))
-          sp0 *= clamp_scale
-          sp1 *= clamp_scale
-          sp2 *= clamp_scale
-          sp3 *= clamp_scale
-          sp4 *= clamp_scale
-          sp5 *= clamp_scale
-        plastic_out[worldid, padr + 0] = sp0
-        plastic_out[worldid, padr + 1] = sp1
-        plastic_out[worldid, padr + 2] = sp2
-        plastic_out[worldid, padr + 3] = sp3
-        plastic_out[worldid, padr + 4] = sp4
-        plastic_out[worldid, padr + 5] = sp5
+    node_0 = nstart + (ci * order) * ny_g * nz_g + (cj * order) * nz_g + (ck * order)
+    node_last = nstart + ((ci + 1) * order) * ny_g * nz_g + ((cj + 1) * order) * nz_g + ((ck + 1) * order)
+    dref = flex_node0[node_last] - flex_node0[node_0]
+    dx = dref[0]
+    dy = dref[1]
+    dz = dref[2]
+    if dx <= MJ_MINVAL or dy <= MJ_MINVAL or dz <= MJ_MINVAL:
+      return
+    f0_phys = f0 / dx
+    f1_phys = f1 / dy
+    f2_phys = f2 / dz
+    F = wp.matrix_from_cols(f0_phys, f1_phys, f2_phys)
+    cell_quat = mat33_to_quat_polar(F)
+    cell_quat_inv = wp.quat(-cell_quat[0], -cell_quat[1], -cell_quat[2], cell_quat[3])
+    f0_rot = wp.quat_rotate(cell_quat_inv, f0_phys)
+    f1_rot = wp.quat_rotate(cell_quat_inv, f1_phys)
+    f2_rot = wp.quat_rotate(cell_quat_inv, f2_phys)
+    padr = padr_base + 6 * cell_idx
+    sp0 = plastic_in[worldid, padr + 0]
+    sp1 = plastic_in[worldid, padr + 1]
+    sp2 = plastic_in[worldid, padr + 2]
+    sp3 = plastic_in[worldid, padr + 3]
+    sp4 = plastic_in[worldid, padr + 4]
+    sp5 = plastic_in[worldid, padr + 5]
+    e0 = (f0_rot[0] - 1.0) - sp0
+    e1 = (f1_rot[1] - 1.0) - sp1
+    e2 = (f2_rot[2] - 1.0) - sp2
+    g01 = (f1_rot[0] + f0_rot[1]) - sp3
+    g02 = (f2_rot[0] + f0_rot[2]) - sp4
+    g12 = (f2_rot[1] + f1_rot[2]) - sp5
+    mean = (e0 + e1 + e2) / 3.0
+    dev0 = e0 - mean
+    dev1 = e1 - mean
+    dev2 = e2 - mean
+    dev_norm_sq = dev0 * dev0 + dev1 * dev1 + dev2 * dev2 + 0.5 * (g01 * g01 + g02 * g02 + g12 * g12)
+    eps_eq = wp.sqrt((2.0 * dev_norm_sq) / 3.0)
+    if eps_eq > yield_:
+      scale = 1.0 - math.safe_div(yield_, eps_eq)
+      sp0 += scale * dev0
+      sp1 += scale * dev1
+      sp2 += scale * dev2
+      sp3 += scale * g01
+      sp4 += scale * g02
+      sp5 += scale * g12
+      fnorm_sq = sp0 * sp0 + sp1 * sp1 + sp2 * sp2 + 0.5 * (sp3 * sp3 + sp4 * sp4 + sp5 * sp5)
+      if fnorm_sq > 0.1225:
+        clamp_scale = math.safe_div(0.35, wp.sqrt(fnorm_sq))
+        sp0 *= clamp_scale
+        sp1 *= clamp_scale
+        sp2 *= clamp_scale
+        sp3 *= clamp_scale
+        sp4 *= clamp_scale
+        sp5 *= clamp_scale
+      plastic_out[worldid, padr + 0] = sp0
+      plastic_out[worldid, padr + 1] = sp1
+      plastic_out[worldid, padr + 2] = sp2
+      plastic_out[worldid, padr + 3] = sp3
+      plastic_out[worldid, padr + 4] = sp4
+      plastic_out[worldid, padr + 5] = sp5
 
   return kernel
 
@@ -1722,6 +1897,76 @@ def advance(
       outputs=[d.plastic],
     )
     wp.launch(
+      _next_plastic_flex_cage_stretch(sleep_enabled),
+      dim=(d.nworld, m.nflexcageelem),
+      inputs=[
+        m.opt.timestep,
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.body_simple,
+        m.dof_parentid,
+        m.flex_interp,
+        m.flex_nodeadr,
+        m.flex_stiffnessadr,
+        m.flex_plasticadr,
+        m.flex_plasticmode,
+        m.flex_nodebodyid,
+        m.flex_stiffness,
+        m.flex_yield,
+        m.flex_cageelemadr,
+        m.flex_cageedgeadr,
+        m.flex_cageelem,
+        m.flex_cageelemedge,
+        m.flex_cageedgelen0,
+        m.flex_cageelemflexid,
+        qvel_in,
+        d.plastic,
+        d.subtree_com,
+        d.cdof,
+        d.flexnode_xpos,
+        flex_awake,
+      ],
+      outputs=[d.plastic, d.flex_hessian_valid],
+    )
+    wp.launch(
+      _next_plastic_flex_cage_bend(sleep_enabled),
+      dim=(d.nworld, m.nflexcageedge),
+      inputs=[
+        m.opt.timestep,
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.body_simple,
+        m.dof_parentid,
+        m.flex_interp,
+        m.flex_nodeadr,
+        m.flex_stiffnessadr,
+        m.flex_bendingadr,
+        m.flex_plasticadr,
+        m.flex_plasticmode,
+        m.flex_nodebodyid,
+        m.flex_stiffness,
+        m.flex_bending,
+        m.flex_yield,
+        m.flex_cageelemnum,
+        m.flex_cageedgeadr,
+        m.flex_cageedge,
+        m.flex_cageedgeflap,
+        m.flex_cageedgelen0,
+        m.flex_cageedgeflexid,
+        qvel_in,
+        d.plastic,
+        d.subtree_com,
+        d.cdof,
+        d.flexnode_xpos,
+        flex_awake,
+      ],
+      outputs=[d.plastic],
+    )
+    wp.launch(
       _next_plastic_flex_interp(sleep_enabled),
       dim=(d.nworld, m.nflexintcell),
       inputs=[
@@ -1741,9 +1986,7 @@ def advance(
         m.flex_node0,
         m.flex_stiffness,
         m.flex_yield,
-        m.flex_faceadr,
         m.flex_cell_map,
-        m.flex_face,
         qvel_in,
         d.plastic,
         d.subtree_com,
