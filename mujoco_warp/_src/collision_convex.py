@@ -1547,6 +1547,7 @@ def gjk_kernel_builder(
   packed: bool,
 ):
   """Stage 1 kernel builder: GJK-only + shallow contact write + SoA queue compaction."""
+  assert packed or len(pair_types) == 1
   geomtype1, geomtype2, geomgeomid = pair_types[0]
   evaluators = tuple(
     _gjk_pair_evaluator(g1, g2, gjk_iterations, _pair_uses_multiccd(g1, g2, use_multiccd), warn_overflow)
