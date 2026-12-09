@@ -3201,7 +3201,9 @@ class SolverTest(parameterized.TestCase):
 
     # enough worlds for the launch that fuses the constraint update with the gradient
     if wp.get_device().is_cuda:
-      d = mjw.put_data(mjm, mjd, nworld=4 * wp.get_device().sm_count)
+      nworld = 4 * wp.get_device().sm_count
+      d = mjw.put_data(mjm, mjd, nworld=nworld)
+      d.qvel.assign(np.tile(qvel, (nworld // 2, 1)))
       mjw.forward(m, d)
       qacc_full, niter_full = solve(d, False)
       fused = solver._update_constraint_qfrc_gradient_sparse_tiled
