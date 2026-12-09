@@ -46,6 +46,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import efc_threads_per_world
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import side_stream
+from mujoco_warp._src.warp_util import tile_sync
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -227,28 +228,32 @@ def _diag_adr(rowadr: int, rownnz: int) -> int:
   return rowadr + rownnz - 1
 
 
-@wp.kernel
-def _inertia_scale(
-  # Model:
-  nv: int,
-  dof_treeid: wp.array[int],
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
-  # Data in:
-  M_in: wp.array2d[float],
-  tree_awake_in: wp.array2d[int],
-  # Out:
-  inertia_scale_out: wp.array[float],
-):
-  """Inverse trace of M (of its awake DOFs if tree_awake_in), which scales the termination."""
-  worldid = wp.tid()
-  trace = float(0.0)
-  for i in range(nv):
-    if tree_awake_in:
-      if tree_awake_in[worldid, dof_treeid[i]] == 0:
-        continue
-    trace += M_in[worldid, M_rowadr[i] + M_rownnz[i] - 1]
-  inertia_scale_out[worldid] = 1.0 / wp.max(types.MJ_MINVAL, trace)
+@cache_kernel
+def _inertia_scale(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    nv: int,
+    dof_treeid: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    # Data in:
+    M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    # Out:
+    inertia_scale_out: wp.array[float],
+  ):
+    """Inverse trace of M (enable_sleep: of its awake DOFs), which scales the termination."""
+    worldid = wp.tid()
+    trace = float(0.0)
+    for i in range(nv):
+      if wp.static(enable_sleep):
+        if tree_awake_in[worldid, dof_treeid[i]] == 0:
+          continue
+      trace += M_in[worldid, M_rowadr[i] + M_rownnz[i] - 1]
+    inertia_scale_out[worldid] = 1.0 / wp.max(types.MJ_MINVAL, trace)
+
+  return kernel
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -291,7 +296,7 @@ def launch_inertia_scale(
     )
   else:
     wp.launch(
-      _inertia_scale,
+      _inertia_scale(tree_awake is not None),
       dim=M.shape[0],
       inputs=[m.nv, m.dof_treeid, m.M_rownnz, m.M_rowadr, M, tree_awake],
       outputs=[inertia_scale],
@@ -1146,11 +1151,6 @@ class IslandProblems:
   state_changed: wp.array[bool]
 
 
-@wp.func_native(snippet="WP_TILE_SYNC();")
-def _syncthreads():
-  pass
-
-
 @wp.func
 def _sparse_row_dot(
   # Data in:
@@ -1317,7 +1317,7 @@ def linesearch_iterative_kernel_func(
               jv += efc_J_in[rw, efcid, i] * ctx_search_in[rw, i]
           ctx_jv_out[rw, efcid] = jv
 
-      _syncthreads()  # ensure all jv values are written before reading
+      tile_sync()  # ensure all jv values are written before reading
 
     # quad coefficients (elliptic contacts only, requires barrier sync)
     # Non-elliptic constraints (equality, friction, limit) now use direct
@@ -1399,7 +1399,7 @@ def linesearch_iterative_kernel_func(
               efcid2 = contact_efc_address_in[conid, 2]
               ctx_quad_out[rw, efcid2] = wp.vec3(u_par, v_norm, efc_D / (mu2 * (1.0 + mu2)))
 
-      _syncthreads()  # ensure all quads are written before reading
+      tile_sync()  # ensure all quads are written before reading
 
     # gtol (tolerance values loaded here, deferred from kernel start)
     tolerance = opt_tolerance[dw % opt_tolerance.shape[0]]
@@ -3073,7 +3073,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int):
     if tid == 0:
       quad_changed_count_out[worldid] = 0
     # Counter initialization must precede row atomics in every warp of the block.
-    _syncthreads()
+    tile_sync()
     ne = ne_in[worldid]
     nf = nf_in[worldid]
     nefc = wp.min(nefc_in[worldid], njmax_in)
@@ -3124,7 +3124,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int):
           qfrc = efc_force_out[worldid, efcid]
       qfrc_constraint_out[worldid, dofid] = qfrc
     # All DOFs must be initialized before any warp accumulates J^T f.
-    _syncthreads()
+    tile_sync()
     scatter(
       efc_jtdaj_adr_in,
       efc_jtdaj_nrow_in,
@@ -3139,7 +3139,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int):
       tid,
       qfrc_constraint_out,
     )
-    _syncthreads()
+    tile_sync()
 
     local_grad_dot = float(0.0)
     for dofid in range(tid, wp.static(nv), wp.block_dim()):
@@ -7298,7 +7298,7 @@ def _solve_megakernel(
           mul_m(M_mulm_rowadr, M_mulm_entry, M_in, worldid, dofid, ctx_search_out, ctx_search_unchanged_out, ctx_mv_out)
         else:
           mul_m(M_mulm_rowadr, M_mulm_entry, M_in, worldid, dofid, ctx_search_out, ctx_done_out, ctx_mv_out)
-      _syncthreads()
+      tile_sync()
       linesearch(
         wp.static(NV),
         opt_tolerance,
@@ -7347,7 +7347,7 @@ def _solve_megakernel(
         ctx_alpha_out,
         ctx_ls_exhausted_out,
       )
-      _syncthreads()
+      tile_sync()
 
       # constraint states and forces, qfrc_constraint, gradient
       if wp.static(not INCREMENTAL):
@@ -7379,7 +7379,7 @@ def _solve_megakernel(
           ctx_cone_weight_out,
           ctx_cone_base_out,
         )
-        _syncthreads()
+        tile_sync()
         for dofid in range(tid, wp.static(NV), wp.block_dim()):
           qfrc_dense_full(
             nefc_in,
@@ -7406,7 +7406,7 @@ def _solve_megakernel(
             ctx_grad_scale_out,
             ctx_search_unchanged_out,
           )
-        _syncthreads()
+        tile_sync()
         for dofid in range(tid, wp.static(NV), wp.block_dim()):
           gradient_full(
             qfrc_smooth_in,
@@ -7439,7 +7439,7 @@ def _solve_megakernel(
           ctx_cone_base_out,
           ctx_h_out,
         )
-        _syncthreads()
+        tile_sync()
         cholesky_full(
           worldid, ctx_grad_out, ctx_h_out, nefc_in, ctx_done_out, ctx_search_out, ctx_search_dot_out, ctx_newton_decrement_out
         )
@@ -7479,7 +7479,7 @@ def _solve_megakernel(
           ctx_grad_scale_out,
           ctx_search_unchanged_out,
         )
-        _syncthreads()
+        tile_sync()
         # a group of lanes per changed row, as in the separate launch; a block has one group or more
         groups = wp.max(wp.block_dim() // wp.static(JTDAJ_THREADS_PER_GROUP), 1)
         lane_stride = wp.min(wp.block_dim(), wp.static(JTDAJ_THREADS_PER_GROUP))
@@ -7503,7 +7503,7 @@ def _solve_megakernel(
       else:
         if tid == 0:
           _zero_change_counters_fn(worldid, quad_changed_count_out, state_changed_count_out)
-        _syncthreads()
+        tile_sync()
         constraint_efc(
           opt_impratio_invsqrt,
           ne_in,
@@ -7532,7 +7532,7 @@ def _solve_megakernel(
           ctx_cone_weight_out,
           ctx_cone_base_out,
         )
-        _syncthreads()
+        tile_sync()
         # The Hessian update of _update_gradient_h_incremental, with the changed rows going through
         # shared memory once, a few at a time.
         n_changes = quad_changed_count_out[worldid]
@@ -7553,7 +7553,7 @@ def _solve_megakernel(
               if c < n_changes and dofid < wp.static(NV):
                 value = efc_J_in[worldid, efcid, dofid]
               stage_rows[k, dofid] = value
-          _syncthreads()
+          tile_sync()
           for elementid in range(tid, wp.static(NV * (NV + 1) // 2), wp.block_dim()):
             col = (int(wp.sqrt(float(1 + 8 * elementid))) - 1) // 2
             row = elementid - (col * (col + 1)) // 2
@@ -7562,7 +7562,7 @@ def _solve_megakernel(
               delta += stage_sign[k] * stage_rows[k, row] * stage_rows[k, col]
             if delta != 0.0:
               ctx_h_out[worldid, row, col] += delta
-          _syncthreads()
+          tile_sync()
         for dofid in range(tid, wp.static(NV), wp.block_dim()):
           qfrc_dense(
             nefc_in,
@@ -7589,7 +7589,7 @@ def _solve_megakernel(
             ctx_grad_scale_out,
             ctx_search_unchanged_out,
           )
-        _syncthreads()
+        tile_sync()
         for dofid in range(tid, wp.static(NV), wp.block_dim()):
           gradient(
             qfrc_smooth_in,
@@ -7602,7 +7602,7 @@ def _solve_megakernel(
             ctx_grad_out,
             ctx_grad_dot_out,
           )
-      _syncthreads()
+      tile_sync()
 
       # Newton direction; without tracked state changes the rebuild above ends with it
       if wp.static(INCREMENTAL and ONE_TILE):
@@ -7629,7 +7629,7 @@ def _solve_megakernel(
           ctx_search_dot_out,
           ctx_newton_decrement_out,
         )
-      _syncthreads()
+      tile_sync()
 
       if tid == 0:
         solve_done(
@@ -7647,7 +7647,7 @@ def _solve_megakernel(
           nsolving_out,
           ctx_done_out,
         )
-      _syncthreads()
+      tile_sync()
       if ctx_done_out[worldid]:
         break
 

@@ -29,6 +29,7 @@ from mujoco_warp._src.types import SleepPolicy
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
+from mujoco_warp._src.warp_util import tile_sync
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -1870,10 +1871,6 @@ def group_buffers(m: types.Model, d: types.Data) -> types.IslandGroups:
   return buf
 
 
-@wp.func_native(snippet="WP_TILE_SYNC();")
-def _block_sync(): ...
-
-
 # a shared tile's element, without the barrier that tile element assignment ends with
 @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
 def _tile_set(t: Any, i: int, v: int): ...
@@ -2070,7 +2067,7 @@ def _island_world(ntree: int, chunk: int):
     for t in range(lane, ntree, lanes):
       if tree_island_out[worldid, t] >= 0:
         island_parent_out[worldid, t] = _dsu_find(island_parent_out, worldid, t)
-    _block_sync()
+    tile_sync()
 
     # labels: roots numbered in tree order (past the trees, loads are zero: no roots)
     nisland = int(0)
@@ -2085,13 +2082,13 @@ def _island_world(ntree: int, chunk: int):
       labels = wp.tile_map(wp.add, wp.tile_scan_exclusive(roots), wp.tile_full(K, nisland, dtype=int))
       wp.tile_store(island_acc_out[worldid], labels, offset=c0)
       nisland += wp.tile_sum(roots)[0]
-    _block_sync()
+    tile_sync()
     for t in range(lane, ntree, lanes):
       if tree_island_out[worldid, t] >= 0:
         root = island_parent_out[worldid, t]
         label = island_acc_out[worldid, root]
         tree_island_out[worldid, t] = label
-    _block_sync()
+    tile_sync()
     # nefc overflow: one island, whose rows in class order lose the last contacts past njmax as the
     # world solver's do (cutting at an island boundary drops whole islands, limits included)
     nrow_all = int(0)
@@ -2104,7 +2101,7 @@ def _island_world(ntree: int, chunk: int):
           tree_island_out[worldid, t] = 0
     if lane == 0:
       nisland_out[worldid] = nisland
-    _block_sync()
+    tile_sync()
 
     # a chunk of islands at a time: their rows and DOFs, their trees' DOF offsets and their groups
     # (consecutive islands of up to merge_nv DOFs that sleep together; up to wide if dense)
@@ -2147,7 +2144,7 @@ def _island_world(ntree: int, chunk: int):
       wp.tile_store(island_idofadr_out[worldid], dofscan, offset=l0)
       rowadr += wp.tile_sum(counts)[0]
       nidof += wp.tile_sum(ndof)[0]
-      _block_sync()
+      tile_sync()
       for k in range(lane, wp.min(K, ntree - l0), lanes):
         i = l0 + k
         nefc = counts[k * ROW_CLASSES + ROW_OTHER] + counts[k * ROW_CLASSES + ROW_CONTACT]
@@ -2183,7 +2180,7 @@ def _island_world(ntree: int, chunk: int):
               tree_iofs_out[worldid, t0 + kt] = free
               tree_group_out[worldid, t0 + kt] = -1
               free += n
-        _block_sync()
+        tile_sync()
       if lane == 0:
         for k in range(wp.min(K, nisland - l0)):
           i = l0 + k
@@ -2211,7 +2208,7 @@ def _island_world(ntree: int, chunk: int):
             group_asleep_out,
           )
           island_group_out[worldid, i] = run.g
-      _block_sync()
+      tile_sync()
     nrows = wp.min(rowadr, njmax_in)
     if lane == 0:
       nidof_out[worldid] = nidof
@@ -2250,11 +2247,11 @@ def _island_world(ntree: int, chunk: int):
                 group_asleep_out,
               )
               tree_group_out[worldid, t] = run.g
-        _block_sync()
+        tile_sync()
     if lane == 0:
       _group_close(worldid, run, group_nv_out, group_nefc_out, group_nisland_out)
       ngroup_out[worldid] = run.g + 1
-    _block_sync()
+    tile_sync()
     ngroup = ngroup_out[worldid]
     # the tiled kernels read all ntree entries
     for k in range(ngroup + lane, ntree, lanes):
@@ -2297,10 +2294,10 @@ def _island_world(ntree: int, chunk: int):
           nrow = group_nefc_out[worldid, i]
           _tile_set(dsize, k, nrow * dense_stride(n))
           _tile_set(dext, k, nrow * (dense_stride(n) - wp.min(n, max_efc_J_rownnz)))
-      _block_sync()
+      tile_sync()
       wp.tile_assign(dbase, wp.tile_map(wp.add, wp.tile_scan_exclusive(dsize), wp.tile_full(K, dadr, dtype=int)))
       wp.tile_assign(dgrow, wp.tile_map(wp.add, wp.tile_scan_inclusive(dext), wp.tile_full(K, need, dtype=int)))
-      _block_sync()
+      tile_sync()
       for k in range(lane, wp.min(K, ntree - g0), lanes):
         i = g0 + k
         block = wp.vec4i(0)
@@ -2309,7 +2306,7 @@ def _island_world(ntree: int, chunk: int):
         group_dense_out[worldid, i] = block
       dadr += wp.tile_sum(wp.tile_map(_granted, dsize, dgrow, wp.tile_full(K, cap, dtype=int)))[0]
       need += wp.tile_sum(dext)[0]
-      _block_sync()
+      tile_sync()
     if lane == 0:
       # the sparse rows' nonzeros follow the dense blocks (from 0 without any)
       efc_nnz_out[worldid] = wp.where(dadr > dadr0, wp.min(dadr, efc_J_out.shape[2]), 0)
@@ -2318,7 +2315,7 @@ def _island_world(ntree: int, chunk: int):
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE] = block[0]
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE_BASE] = block[1]
       island_cursor_out[worldid, i * ROW_RECORD + ROW_DENSE_ROW0] = block[3]
-    _block_sync()
+    tile_sync()
 
     # zero dense rows but contacts' (written whole), here rather than a row a thread: coalesced
     for i in range(nisland):
@@ -2363,12 +2360,13 @@ def _island_world(ntree: int, chunk: int):
 
     # rows in island order, a chunk of islands at a time: identity maps, each row's island and
     # group
-    iefc = wp.tile_zeros(shape=K, dtype=int, storage="shared")
+    # acc is free again
+    iefc = acc
     for lc in range(NCH):
       l0 = lc * K
       if l0 < nisland:
         wp.tile_assign(iefc, wp.tile_load(island_iefcadr_out[worldid], shape=K, offset=l0))
-        _block_sync()
+        tile_sync()
         nk = wp.min(K, nisland - l0)
         rend = nrows
         if l0 + K < nisland:
@@ -2389,7 +2387,7 @@ def _island_world(ntree: int, chunk: int):
           map_iefc2efc_out[worldid, r] = r
           iefc_islandid_out[worldid, r] = i
           efc_group_out[worldid, r] = g
-        _block_sync()
+        tile_sync()
 
   return kernel
 

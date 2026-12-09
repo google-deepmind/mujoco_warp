@@ -979,13 +979,13 @@ class IslandSolverTest(parameterized.TestCase):
     island_solver.solve(m, d)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=5e-3)
 
-  @parameterized.parameters(True, False)
-  def test_no_iterations(self, dense):
+  @parameterized.product(dense=(True, False), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC))
+  def test_no_iterations(self, dense, cone):
     """Without iterations, islands keep the warmstart; DOFs outside all islands take qacc_smooth.
 
     The constraint forces at the warmstart are the world solver's.
     """
-    mjm, mjd, m, d = _fixture(dense=dense)
+    mjm, mjd, m, d = _fixture(dense=dense, cone=cone)
     mjd.qacc_warmstart[:] = np.linspace(-1.0, 1.0, mjm.nv)
     m.opt.iterations = 0
     # without iterations, qacc_smooth is not skipped

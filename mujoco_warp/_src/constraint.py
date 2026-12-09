@@ -27,7 +27,6 @@ from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.island import ROW_CLASSES
 from mujoco_warp._src.island import ROW_CONTACT
 from mujoco_warp._src.island import ROW_OTHER
-from mujoco_warp._src.island import _block_sync
 from mujoco_warp._src.island import _dsu_union
 from mujoco_warp._src.island import dense_set
 from mujoco_warp._src.island import dense_stride
@@ -51,6 +50,7 @@ from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import efc_threads_per_world
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import side_stream
+from mujoco_warp._src.warp_util import tile_sync
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -7629,7 +7629,7 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
         wp.atomic_add(tree_nrow_out, worldid, tree0 * ROW_CLASSES + rowclass, nrow)  # kernel_analyzer: ignore[atomic]
         _dsu_union(island_parent_out, worldid, tree0, -1, tree_island_out)
       wp.tile_scatter_add(count, wp.where(shared, tree0 * ROW_CLASSES + rowclass, 0), nrow, shared)
-    _block_sync()
+    tile_sync()
     # each tree with rows: its counts, and activated (as rows_discover)
     for tree in range(lane, K, lanes):
       rows = int(0)

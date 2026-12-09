@@ -58,6 +58,7 @@ from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import efc_threads_per_world
 from mujoco_warp._src.warp_util import side_stream
+from mujoco_warp._src.warp_util import tile_sync
 
 wp.set_module_options({"enable_backward": False})
 
@@ -232,11 +233,11 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
               for dof in range(tree_dofadr[tree], tree_dofadr[tree] + tree_dofnum[tree]):
                 tsum += M_in[worldid, M_rowadr[dof] + M_rownnz[dof] - 1]
           wp.tile_scatter_add(trace, wp.max(k, 0), tsum, k >= 0)
-        _sync()
+        tile_sync()
         for k in range(lane, wp.min(K, ngroup - g0), lanes):
           scale_out[worldid, g0 + k] = 1.0 / wp.max(types.MJ_MINVAL, trace[k])
-        _sync()
-    _sync()
+        tile_sync()
+    tile_sync()
     # an atomic per list and world, not per group (a counter shared by all worlds serializes)
     n1 = int(0)
     n2 = int(0)
@@ -261,7 +262,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
     base = wp.tile_zeros(shape=(4,), dtype=int, storage="shared")
     for k in range(4):
       wp.tile_scatter_add(base, k, start[k], lane == 0)
-    _sync()
+    tile_sync()
     off12 = wp.tile_zeros(shape=(K,), dtype=int, storage="shared")
     off3 = wp.tile_zeros(shape=(K,), dtype=int, storage="shared")
     c1 = int(0)
@@ -277,7 +278,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
       flags3 = wp.tile_map(_in_list_3, tiles, nvs)
       wp.tile_assign(off12, wp.tile_scan_exclusive(flags12))
       wp.tile_assign(off3, wp.tile_scan_exclusive(flags3))
-      _sync()
+      tile_sync()
       for k in range(lane, wp.min(K, ngroup - g0), lanes):
         g = g0 + k
         ntile = ntile_out[worldid, g]
@@ -309,7 +310,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
         vbase_out[worldid], wp.tile_map(wp.add, wp.tile_scan_exclusive(rows), wp.tile_full(K, nrow, dtype=int)), offset=g0
       )
       nrow += wp.tile_sum(rows)[0]
-      _sync()
+      tile_sync()
     if lane == 0:
       world_done_out[worldid] = False
       # the row of the DOFs outside the groups (see _dofs)
@@ -500,11 +501,6 @@ def _jv(width: int):
   return kernel
 
 
-@wp.func_native(snippet="WP_TILE_SYNC();")
-def _sync():
-  pass
-
-
 @wp.kernel(module="unique", enable_backward=False)
 def _pool_seed(
   # Model:
@@ -569,11 +565,11 @@ def _pool_seed(
       for t in range(ntile * ntile):
         if t // ntile <= t % ntile:
           wp.tile_store(H_out[worldid], wp.tile_zeros(shape=(_TILE, _TILE), dtype=float), offset=(_TILE * (tilebase + t), 0))
-      _sync()
+      tile_sync()
       for la in range(n + lane, ntile * _TILE, nthread):
         rc = _pool_rc(tilebase, ntile, la, la)
         H_out[worldid, rc[0], rc[1]] = 1.0
-    _sync()
+    tile_sync()
     col = int(0)
     while col < n:
       tree = dof_treeid[row2dof_in[worldid, vbase + col]]
@@ -585,7 +581,7 @@ def _pool_seed(
         rc = _pool_rc(tilebase, ntile, M_colind[ec] + base, M_hinit_i[ec] + base)
         H_out[worldid, rc[0], rc[1]] = M_in[worldid, ec]
       col += tree_dofnum[tree]
-    _sync()
+    tile_sync()
     # dof_frictionadr is only written while a world has friction rows; a row without storage
     # (njmax_nnz overflow) acts on no DOF
     if nf_in[worldid] > 0:
@@ -595,7 +591,7 @@ def _pool_seed(
           if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
             rc = _pool_rc(tilebase, ntile, la, la)
             H_out[worldid, rc[0], rc[1]] += efc_D_in[worldid, efcid]
-    _sync()
+    tile_sync()
 
 
 @wp.func
@@ -1406,8 +1402,12 @@ def _dense_factor(ntile: int):
       vbase = vbase_in[worldid, islandid]
       row0 = _TILE * tilebase_in[worldid, islandid]
       sums = wp.vec2(0.0)
-      if wp.static(ntile == 1) and nv <= HALF:
-        sums = wp.static(half)(H_in[worldid], row0, grad_in[worldid], vbase, search_out[worldid])
+      # the static test outside: joined with the runtime one it would compile both factorizations
+      if wp.static(ntile == 1):
+        if nv <= HALF:
+          sums = wp.static(half)(H_in[worldid], row0, grad_in[worldid], vbase, search_out[worldid])
+        else:
+          sums = wp.static(full)(H_in[worldid], row0, grad_in[worldid], vbase, search_out[worldid])
       else:
         sums = wp.static(full)(H_in[worldid], row0, grad_in[worldid], vbase, search_out[worldid])
       if lane == 0:
@@ -1554,17 +1554,18 @@ def _reset_counts(
     nsolving_out[0] = 0
 
 
-def _nblock(per_sm: int = 1) -> int:
+def _nblock(d: types.Data, per_sm: int = 1) -> int:
   """Persistent blocks for the group kernels (they stride over the groups that exist)."""
-  # at least one: a CPU device has no SMs
-  return max(1, wp.get_device().sm_count * _BLOCKS_PER_SM * per_sm)
+  # at least one (a CPU device has no SMs), at most one per possible group
+  ngroup_max = d.island_groups.group_nv.size
+  return max(1, min(ngroup_max, wp.get_device().sm_count * _BLOCKS_PER_SM * per_sm))
 
 
 def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, skip_done: bool = False):
   """H = M (identity on padding) for the block path's groups (skip_done: those still iterating)."""
   wp.launch_tiled(
     _pool_seed,
-    dim=_nblock(),
+    dim=_nblock(d),
     inputs=[
       m.ntree,
       m.dof_treeid,
@@ -1581,7 +1582,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
       d.efc.state,
       d.dof_frictionadr,
       g.group_nv,
-      _nblock(),
+      _nblock(d),
       ctx.group_count,
       ctx.group_list,
       ctx.row2dof,
@@ -1641,7 +1642,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
   def dense_h():
     wp.launch_tiled(
       _dense_rows_h(island.dense_width(m), elliptic),
-      dim=_nblock(),
+      dim=_nblock(d),
       inputs=[
         m.ntree,
         m.dof_treeid,
@@ -1656,7 +1657,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
         d.efc.state,
         ctx.group_count,
         ctx.group_list,
-        _nblock(),
+        _nblock(d),
         initial,
         g.group_dense,
         g.group_nv,
@@ -1679,9 +1680,12 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
 
 
 def _evaluate(
-  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, initial: bool
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, initial: bool, h: bool = True
 ) -> wp.Stream | None:
-  """An elliptic model's constraint state at the current point, J'force of sparse islands and H."""
+  """An elliptic model's constraint state at the current point, J'force of sparse islands and H.
+
+  h: False without iterations, which need no H.
+  """
   rows_kernel = _rows(initial)
   rows_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, rows_kernel)
   wp.launch(
@@ -1713,9 +1717,10 @@ def _evaluate(
   )
 
   # H is assembled again at every point, on a second stream beside J'force and the gradient
-  h_stream = side_stream(d.qacc.device)
-  with wp.ScopedStream(h_stream):
-    _assemble_h(m, d, ctx, g, initial)
+  h_stream = side_stream(d.qacc.device) if h else None
+  if h:
+    with wp.ScopedStream(h_stream):
+      _assemble_h(m, d, ctx, g, initial)
 
   # J'force: a block per world, sized for one resident wave (more waves only add scan barriers)
   device = d.qacc.device
@@ -1757,7 +1762,7 @@ def _evaluate(
 def _launch_grad(d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, final: bool):
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups, several per block (full occupancy; no tile operations)
-  nslot = _nblock(4)
+  nslot = _nblock(d, 4)
   wp.launch(
     _grad(final),
     dim=(nslot, _TILE),
@@ -1802,7 +1807,7 @@ def _direction(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
   def dense_factor(ntile: int):
     wp.launch_tiled(
       _dense_factor(ntile),
-      dim=_nblock(),
+      dim=_nblock(d),
       inputs=[
         m.ntree,
         g.ngroup,
@@ -1810,7 +1815,7 @@ def _direction(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
         ctx.group_count,
         ctx.group_list,
         ntile,
-        _nblock(),
+        _nblock(d),
         ctx.tilebase,
         ctx.ntile,
         ctx.vbase,
@@ -1827,14 +1832,14 @@ def _direction(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
   def blocked_factor():
     wp.launch_tiled(
       _factor(_blocked_rows(m.nv)),
-      dim=_nblock(),
+      dim=_nblock(d),
       inputs=[
         m.ntree,
         g.ngroup,
         g.group_nv,
         ctx.group_count,
         ctx.group_list,
-        _nblock(),
+        _nblock(d),
         ctx.tilebase,
         ctx.ntile,
         ctx.vbase,
@@ -1850,14 +1855,17 @@ def _direction(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
 
   def multi_tile():
     dense_factor(2)
-    blocked_factor()
+    if m.nv > _ONE_TILE_NV:
+      blocked_factor()
 
-  # groups of several tiles only when some group has them (one-tile groups nearly always)
   dense_factor(1)
-  if m.opt.graph_conditional:
-    wp.capture_if(ctx.group_count[4:5], on_true=multi_tile)
-  else:
-    multi_tile()
+  # groups of several tiles: only in models that can have them, and only when some group has
+  # them (one-tile groups nearly always)
+  if m.nv > _TILE:
+    if m.opt.graph_conditional:
+      wp.capture_if(ctx.group_count[4:5], on_true=multi_tile)
+    else:
+      multi_tile()
 
 
 def _launch_done(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
@@ -1907,7 +1915,7 @@ def _problems(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.
   problems = IslandProblems()
   problems.ntree = m.ntree
   # persistent blocks: a block per possible group would mostly exit at once
-  problems.nblock = min(flat, _nblock())
+  problems.nblock = _nblock(d)
   problems.count = ctx.group_count[0:1]
   problems.list = ctx.group_list[0]
   problems.rowadr = g.group_iefcadr.reshape(flat)
@@ -1922,13 +1930,16 @@ def _problems(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.
 
 
 @cache_kernel
-def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, blocked_rows: int, block_dim: int):
+def _megakernel(
+  width: int, ls_iterations: int, warn_overflow: int, wide: bool, blocked_rows: int, iterate: bool, block_dim: int
+):
   """A group's solve in one block, from the rows and H at the start point.
 
   The first round finds the direction there, the later ones run _iteration's phases.
 
   wide: the groups of more than one tile (sparse rows; one tile of up to 48 DOFs or blocked), else
-  those of one tile (dense or sparse rows).
+  those of one tile (dense or sparse rows). blocked_rows: 0 for models without blocked groups.
+  iterate: False without iterations, which need the forces at the start point but no direction.
   """
   WIDE = wide
   STAGE = MEGAKERNEL_STAGE_ROWS
@@ -1942,10 +1953,13 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
   ROW = constraint_row(False)
   row_dot = _row_dot(width)
   record_done = _record_done(warn_overflow)
+  BLOCKED = blocked_rows > 0
+  ITERATE = iterate
   if wide:
     newton48 = _tile_newton(_ONE_TILE_NV, 2)
-    factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(BS, blocked_rows, blocked_rows, _TILE)
-    solve_only = create_blocked_cholesky_solve_newton_func(BS, blocked_rows, blocked_rows)
+    if BLOCKED:
+      factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(BS, blocked_rows, blocked_rows, _TILE)
+      solve_only = create_blocked_cholesky_solve_newton_func(BS, blocked_rows, blocked_rows)
   else:
     full = _tile_newton(_TILE, 1)
     half = _tile_newton(HALF, 1)
@@ -2080,7 +2094,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                 block,
                 vbase,
               )
-          _sync()
+          tile_sync()
 
           linesearch(
             0,
@@ -2130,7 +2144,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
             alpha_out,
             search_unchanged_out,
           )
-          _sync()
+          tile_sync()
 
           # force and state of the rows at the new point (as _rows); rows that flip are weighted
           flips = wp.vec2i(0)
@@ -2174,7 +2188,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
             problems.state_changed[u] = state_changed
             if flips[0] > 0:
               problems.changed[u] = True
-          _sync()
+          tile_sync()
 
           # the flipped rows' rank-1 updates of H: the lanes split its upper triangle
           if flips[0] > 0 and dense:
@@ -2194,7 +2208,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                     stage_rows[nstage, c] = value
                   nstage += 1
                 if nstage == wp.static(STAGE) or (r == nrow - 1 and nstage > 0):
-                  _sync()
+                  tile_sync()
                   for entry in range(lane, n * (n + 1) // 2, lanes):
                     i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
                     j = entry - i * (i + 1) // 2
@@ -2204,7 +2218,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                       delta += stage_sign[k] * stage_rows[k, i] * stage_rows[k, j]
                     rc = _pool_rc(tilebase, ntile, i, j)
                     H_out[worldid, rc[0], rc[1]] += delta
-                  _sync()
+                  tile_sync()
                   nstage = 0
           elif flips[0] > 0:
             for r in range(nrow):
@@ -2223,7 +2237,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                     rc = _pool_rc(tilebase, ntile, li, lj)
                     # an entry of H belongs to other lanes in other rows, which run beside this
                     wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
-            _sync()
+            tile_sync()
 
         niter = problems.niter[u]
         stable = _stable(niter, state_changed)
@@ -2241,7 +2255,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                     dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]],
                     efc_J_in[worldid, 0, adr] * force,
                   )  # kernel_analyzer: ignore[atomic]
-            _sync()
+            tile_sync()
           _group_gradient(
             efc_J_in,
             efc_force_out,
@@ -2256,47 +2270,50 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
             problems.frc,
             grad_out,
           )
-          _sync()
-          # the Newton direction, as _dense_factor and _factor (slower in a function of its own)
-          sums = wp.vec2(0.0)
-          hrow0 = _TILE * tilebase
-          if wp.static(not WIDE):
-            if n <= HALF:
-              sums = wp.static(half)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
-            else:
-              sums = wp.static(full)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
-          else:
-            if n <= _ONE_TILE_NV:
-              sums = wp.static(newton48)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
-            else:
-              R = ntile * _TILE
-              # with the augmented row
-              size = (n + BS) // BS * BS
-              A = wp.array(
-                ptr=U_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4), shape=(R, R), dtype=float
-              )
-              b = wp.array(
-                ptr=grad_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(wp.static(blocked_rows), 1), dtype=float
-              )
-              x = wp.array(
-                ptr=search_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(wp.static(blocked_rows), 1), dtype=float
-              )
-              if problems.changed[u] or first:
-                H = wp.array(
-                  ptr=H_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4),
-                  shape=(ntile * ntile * _TILE, _TILE),
-                  dtype=float,
-                )
-                sums = wp.static(factorize)(H, b, size, A, x)
+          tile_sync()
+          if wp.static(ITERATE):
+            # the Newton direction, as _dense_factor and _factor (slower in a function of its own)
+            sums = wp.vec2(0.0)
+            hrow0 = _TILE * tilebase
+            if wp.static(not WIDE):
+              if n <= HALF:
+                sums = wp.static(half)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
               else:
-                sums = wp.static(solve_only)(A, b, size, x)
-              _sync()  # every thread has read the flag
-          if lane == 0:
-            problems.changed[u] = False
-            search_dot_out[u] = sums[0]
-            newton_decrement_out[u] = sums[1]
-            problems.grad_scale[u] = 1.0
-          _sync()
+                sums = wp.static(full)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
+            elif wp.static(BLOCKED):
+              if n <= _ONE_TILE_NV:
+                sums = wp.static(newton48)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
+              else:
+                R = ntile * _TILE
+                # with the augmented row
+                size = (n + BS) // BS * BS
+                A = wp.array(
+                  ptr=U_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4), shape=(R, R), dtype=float
+                )
+                b = wp.array(
+                  ptr=grad_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(wp.static(blocked_rows), 1), dtype=float
+                )
+                x = wp.array(
+                  ptr=search_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(wp.static(blocked_rows), 1), dtype=float
+                )
+                if problems.changed[u] or first:
+                  H = wp.array(
+                    ptr=H_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4),
+                    shape=(ntile * ntile * _TILE, _TILE),
+                    dtype=float,
+                  )
+                  sums = wp.static(factorize)(H, b, size, A, x)
+                else:
+                  sums = wp.static(solve_only)(A, b, size, x)
+                tile_sync()  # every thread has read the flag
+            else:
+              sums = wp.static(newton48)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
+            if lane == 0:
+              problems.changed[u] = False
+              search_dot_out[u] = sums[0]
+              newton_decrement_out[u] = sums[1]
+              problems.grad_scale[u] = 1.0
+          tile_sync()
 
         # no test at the start point (as _done)
         if first:
@@ -2304,7 +2321,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
             search_unchanged_out[u] = False
             if opt_iterations == 0:
               done_out[u] = True
-          _sync()
+          tile_sync()
           continue
 
         # the convergence test (as _done)
@@ -2327,7 +2344,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
           if finished:
             wp.static(record_done)(opt_iterations, worldid, niter, converged, solver_niter_out, overflow_out)
             done_out[u] = True
-        _sync()
+        tile_sync()
 
   return kernel
 
@@ -2338,7 +2355,15 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: types.IslandContext, 
   problems = _problems(m, d, ctx, g)
   block_dim = _MEGAKERNEL_BLOCK_DIM
   wp.launch_tiled(
-    _megakernel(island.dense_width(m), m.opt.ls_iterations, int(m.opt.warn_overflow), wide, _blocked_rows(m.nv), block_dim),
+    _megakernel(
+      island.dense_width(m),
+      m.opt.ls_iterations,
+      int(m.opt.warn_overflow),
+      wide,
+      _blocked_rows(m.nv) if m.nv > _ONE_TILE_NV else 0,
+      m.opt.iterations > 0,
+      block_dim,
+    ),
     dim=problems.nblock,
     inputs=[
       m.ntree,
@@ -2423,7 +2448,7 @@ def _iteration(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
   """A Newton iteration of an elliptic model: linesearch, constraints, direction, done test."""
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups (a warp per possible group would mostly exit at once)
-  nslot = min(d.nworld * m.ntree, _nblock(4))
+  nslot = _nblock(d, 4)
   # J search beside M search, as the world solver's (a second stream while capturing)
   jv_stream = side_stream(d.qacc.device)
   with wp.ScopedStream(jv_stream):
@@ -2571,17 +2596,23 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
       ctx.cone_base,
     ],
   )
+  # without iterations only the forces at the start point are needed: no H and no direction
+  iterate = m.opt.iterations > 0
   if megakernel:
-    # H = M + J'DJ over the quadratic rows, in kernels over all rows and groups
-    _assemble_h(m, d, ctx, g, initial=True)
+    if iterate:
+      # H = M + J'DJ over the quadratic rows, in kernels over all rows and groups
+      _assemble_h(m, d, ctx, g, initial=True)
     _launch_megakernels(m, d, ctx, g)
   else:
     # initial constraint evaluation (with H), direction and done test
-    h_stream = _evaluate(m, d, ctx, g, initial=True)
-    _direction(m, d, ctx, g, h_stream)
+    h_stream = _evaluate(m, d, ctx, g, initial=True, h=iterate)
+    if iterate:
+      _direction(m, d, ctx, g, h_stream)
+    else:
+      _launch_grad(d, ctx, g, final=False)
     _launch_done(m, d, ctx, g)
     # the Newton iterations, which rebuild H at every point (_seed_pool, _dense_rows_h)
-    if m.opt.iterations > 0:
+    if iterate:
       # each iteration ends with ctx.nsolving = the number of islands still iterating
       _iteration_kernels(m)
       if m.opt.graph_conditional:
