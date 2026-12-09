@@ -1867,6 +1867,137 @@ class SmoothTest(parameterized.TestCase):
         self.assertAlmostEqual(mjd.ten_length[0], mjd.ten_length[1], places=5)
       self.assertEqual(mjd.ten_wrapnum[2], 8, f"world {w}")
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_tendon_spool_collinear_sidesite(self):
+    """Tests spool + idler parity and spin invariance with a collinear side site."""
+
+    def _spool_idler_fixture(
+      nworld, *, body_pos, axis, drum_size, orient, anc, idler_pos, idler_size, side, eye, turns
+    ):
+      return test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            <body name="shaft" pos="{body_pos}">
+              <joint axis="{axis}"/>
+              <geom name="drum" type="cylinder" size="{drum_size}" {orient}/>
+              <site name="anc" pos="{anc}"/>
+            </body>
+            <geom name="idler" type="cylinder" pos="{idler_pos}" size="{idler_size}" {orient}/>
+            <site name="side" pos="{side}"/>
+            <site name="eye" pos="{eye}"/>
+          </worldbody>
+          <tendon>
+            <spatial>
+              <site site="anc"/>
+              <geom geom="drum" turns="{turns}"/>
+              <geom geom="idler" sidesite="side"/>
+              <site site="eye"/>
+            </spatial>
+          </tendon>
+        </mujoco>""",
+        nworld=nworld,
+      )
+
+    planar = dict(
+      body_pos="-.25 0 .50",
+      axis="0 -1 0",
+      drum_size=".08 .02",
+      anc="0 0 .08",
+      idler_pos=".25 0 .50",
+      idler_size=".08 .02",
+      side=".42 0 .50",
+      eye="0 0 .42",
+    )
+    tilted = dict(
+      body_pos="1.5 -0.8 0.6",
+      axis="1 1 1",
+      drum_size=".10 .05",
+      orient='zaxis="1 1 1"',
+      anc="-.1 .1 0",
+      idler_pos="1.85 -1.15 0.6",
+      idler_size=".08 .05",
+      side="2.00 -1.30 0.6",
+      eye="1.58 -0.72 0.44",
+    )
+    cases = (
+      # planar collinear (side_z = .50): tie broken by winding sense o0
+      (planar | dict(orient='zaxis="0 1 0"', turns=20), 6),
+      (planar | dict(orient='zaxis="0 -1 0"', turns=20), 6),
+      (planar | dict(orient='zaxis="0 1 0"', turns=-20), 4),
+      (planar | dict(orient='zaxis="0 -1 0"', turns=-20), 4),
+      # planar outside tie-break tolerance opposing o0: geometric offset wins
+      (planar | dict(orient='zaxis="0 1 0"', side=".42 0 .499", turns=20), 4),
+      (planar | dict(orient='zaxis="0 -1 0"', side=".42 0 .499", turns=20), 4),
+      (planar | dict(orient='zaxis="0 1 0"', side=".42 0 .501", turns=-20), 6),
+      (planar | dict(orient='zaxis="0 -1 0"', side=".42 0 .501", turns=-20), 6),
+      # helical offset along cylinder axis (y = 0.1), euler="90 0 0"
+      (
+        dict(
+          body_pos="0 0 0",
+          axis="0 1 0",
+          drum_size=".10 .05",
+          orient='euler="90 0 0"',
+          anc="-.15 0 0",
+          idler_pos=".50 .10 0",
+          idler_size=".08 .05",
+          side=".62 .10 0",
+          eye="0 0 -.15",
+          turns=5,
+        ),
+        4,
+      ),
+      # tilted axis (1, 1, 1) with far-from-origin offset
+      (tilted | dict(turns=5), 4),
+      (tilted | dict(turns=-5), 6),
+    )
+    angles = np.linspace(0.0, 2.0 * np.pi, 32, endpoint=False)[:, None]
+    for cfg, exp_wn in cases:
+      mjm, _, m, d = _spool_idler_fixture(len(angles), **cfg)
+      mjds = _assert_tendon_parity(mjm, m, d, angles)
+      self.assertEqual([w.ten_wrapnum[0] for w in mjds], [exp_wn] * len(angles))
+
+    # payout continuity through darc = 0 (skip exact q=0 boundary)
+    q_pay = np.linspace(0.2, -0.6, 16)[:, None]
+    mjm, _, m, d = _spool_idler_fixture(len(q_pay), **(planar | dict(orient='zaxis="0 1 0"', turns=0.25)))
+    mjds = _assert_tendon_parity(mjm, m, d, q_pay)
+    wns = [w.ten_wrapnum[0] for w in mjds]
+    self.assertIn(6, wns)
+    self.assertIn(4, wns)
+    np.testing.assert_array_less(np.abs(np.diff(d.ten_length.numpy()[:, 0])), 0.02)
+
+    # axis-frame reference seam at |z_y| = 0.5
+    q_seam = np.array([[0.49], [0.5235], [0.5237], [0.56], [-0.5237]])
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="rig">
+            <joint name="tilt" type="hinge" axis="1 0 0"/>
+            <geom name="c1" type="cylinder" pos="0 0 0" size=".08 .04"/>
+            <geom name="c2" type="cylinder" pos=".5 0 0" size=".05 .04"/>
+            <site name="s0" pos="-.2 -.1 -.05"/>
+            <site name="ss1" pos="0 .15 0"/>
+            <site name="ss2" pos=".5 .12 0"/>
+            <site name="s1" pos=".7 -.1 .05"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="s0"/>
+            <geom geom="c1" sidesite="ss1"/>
+            <geom geom="c2" sidesite="ss2"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>""",
+      nworld=len(q_seam),
+    )
+    _assert_tendon_parity(mjm, m, d, q_seam)
+    lens = d.ten_length.numpy()[:, 0]
+    np.testing.assert_allclose(lens, lens[0], atol=1e-5)
+
   # TODO(team): remove version check once mujoco >= 4.0.2 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_tendon_spool(self):
