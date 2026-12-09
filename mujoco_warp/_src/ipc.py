@@ -4345,7 +4345,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       ws.fric_nworld,
     )
     if solver.use_eff_solve_newton(m, d, has_efm_con=True):
-      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip)
+      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, ctx=ctx)
     else:
       derivative.eff_solve(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, tol_floor=1e-6)
     wp.launch(
