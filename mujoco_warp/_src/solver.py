@@ -179,7 +179,8 @@ def create_solver_context(
     prev_Mgrad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
     h=h,
     hfactor=hfactor,
-    cone_ids=wp.empty((nworld, njmax), dtype=int) if elliptic_incremental else None,
+    # an elliptic contact has three rows or more
+    cone_ids=wp.empty((nworld, njmax // 3), dtype=int) if elliptic_incremental else None,
     quad_changed_ids=wp.empty((nworld, njmax), dtype=int) if alloc_incremental else wp.empty((nworld, 0), dtype=int),
     quad_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
@@ -6656,15 +6657,16 @@ def _add_cone_contacts_func(max_condim: int):
     for blockid in range(rank, nblock, lanes):
       if efc_state_in[worldid, efc_jtdaj_adr_in[worldid, blockid]] == types.ConstraintState.CONE.value:
         ncone_lane += 1
-    counts = wp.tile(ncone_lane)
-    ncone = wp.tile_reduce(wp.add, counts)[0]
-    if ncone > 0:
-      slot = wp.untile(wp.tile_scan_exclusive(counts))
-      for blockid in range(rank, nblock, lanes):
-        head_row = efc_jtdaj_adr_in[worldid, blockid]
-        if efc_state_in[worldid, head_row] == types.ConstraintState.CONE.value:
-          ctx_cone_ids_out[worldid, slot] = head_row
-          slot += 1
+    prefix = wp.tile_scan_inclusive(wp.tile(ncone_lane))
+    ncone = prefix[lanes - 1]
+    if ncone == 0:
+      return
+    slot = wp.untile(prefix) - ncone_lane
+    for blockid in range(rank, nblock, lanes):
+      head_row = efc_jtdaj_adr_in[worldid, blockid]
+      if efc_state_in[worldid, head_row] == types.ConstraintState.CONE.value:
+        ctx_cone_ids_out[worldid, slot] = head_row
+        slot += 1
     _syncthreads()
 
     # a contact adds its curvature over the dofs it touches
@@ -7445,6 +7447,7 @@ def _incremental_elliptic(m: types.Model) -> bool:
     and m.is_sparse
     and m.nv <= types.H_ONE_TILE_MAX
     and m.opt.integrator != types.IntegratorType.DISCRETE
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
   )
 
 
@@ -9547,7 +9550,12 @@ def _solve(
         inputs=[m.opt.tolerance, ctx.inertia_scale, ctx.grad_dot, ctx.newton_decrement],
         outputs=[ctx.done, nsolving],
       )
-    if m.opt.iterations != 0 and _megakernel_supported(m, compact):
+    if (
+      m.opt.iterations != 0
+      and _megakernel_supported(m, compact)
+      # as the launches per phase, the megakernel follows the context
+      and not (m.is_sparse and m.opt.cone == types.ConeType.ELLIPTIC and ctx.cone_ids is None)
+    ):
       nblocks = d.nworld
       if not _megakernel_from_start(m):
         # Launch per phase while more worlds are solving than the megakernel holds resident: there

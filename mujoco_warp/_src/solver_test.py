@@ -3098,7 +3098,7 @@ class SolverTest(parameterized.TestCase):
 
   def test_elliptic_incremental_hessian(self):
     """The incremental base Hessian plus the cone contacts solves like the rebuild."""
-    mjm, mjd, m, _ = test_data.fixture(
+    mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
@@ -3118,51 +3118,52 @@ class SolverTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      qvel_noise=0.5,
+      nworld=2,
       overrides={"opt.cone": ConeType.ELLIPTIC, "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
     )
     self.assertTrue(solver._incremental_elliptic(m))
 
-    # two worlds with different velocities
-    d = mjw.put_data(mjm, mjd, nworld=2)
-    qvel = d.qvel.numpy()
-    qvel[1] = -0.5 * qvel[1]
-    wp.copy(d.qvel, wp.array(qvel, dtype=float))
+    # sliding boxes have contacts in the cone's middle zone; rising ones turn quadratic in the solve
+    qvel = np.zeros((2, m.nv))
+    qvel[0, 0::6] = 0.5
+    qvel[0, 1::6] = 0.2
+    qvel[1, 2::6] = 0.2
+    d.qvel.assign(qvel)
     mjw.forward(m, d)
-    state, nefc = d.efc.state.numpy(), d.nefc.numpy()
-    for worldid in range(2):
-      self.assertGreater((state[worldid, : nefc[worldid]] == types.ConstraintState.CONE).sum(), 0)
+    # every contact dimension has a contact in the cone's middle zone
+    state = d.efc.state.numpy()
+    nacon = d.nacon.numpy()[0]
+    head = d.contact.efc_address.numpy()[:nacon, 0]
+    cone = state[d.contact.worldid.numpy()[:nacon], head] == types.ConstraintState.CONE
+    self.assertEqual(set(d.contact.dim.numpy()[:nacon][(head >= 0) & cone]), {3, 4, 6})
 
     # the direction of the first solve against a Hessian assembled in numpy
-    with mock.patch.object(solver, "_incremental_elliptic", return_value=True):
-      ctx = solver.create_solver_context(m, d)
-      solver.init_context(m, d, ctx, grad=True)
+    ctx = solver.create_solver_context(m, d)
+    solver.init_context(m, d, ctx, grad=True)
     h = ctx.h.numpy()[:, : m.nv, : m.nv] + _elliptic_sparse_hessian_reference(m, d, ctx)
     h = np.triu(h) + np.triu(h, 1).transpose(0, 2, 1)
     search_ref = -np.linalg.solve(h.astype(np.float64), ctx.grad.numpy()[:, : m.nv, None])[..., 0]
     np.testing.assert_allclose(ctx.search.numpy()[:, : m.nv], search_ref, rtol=1e-3, atol=1e-3 * np.abs(search_ref).max())
 
     def iterate(incremental):
-      """Newton direction after two iterations, and the rows that changed the base Hessian."""
+      """Newton direction after an iteration, and the rows that changed the base Hessian."""
       d.qacc_warmstart.zero_()
       d.qacc.zero_()
       with mock.patch.object(solver, "_incremental_elliptic", return_value=incremental):
         ctx = solver.create_solver_context(m, d)
         solver.init_context(m, d, ctx, grad=True)
         ctx.search_unchanged.fill_(False)
-        flips = []
-        for _ in range(2):
-          solver._linesearch(m, d, ctx)
-          if incremental:
-            ctx.quad_changed_count.zero_()
-            ctx.state_changed_count.zero_()
-          solver._update_constraint(m, d, ctx, track_changes=incremental)
-          if incremental:
-            flips.append(wp.clone(ctx.quad_changed_count))
-            solver._update_gradient_incremental(m, d, ctx)
-          else:
-            solver._update_gradient(m, d, ctx)
-      return ctx.search.numpy(), int(np.sum([f.numpy() for f in flips]))
+        solver._linesearch(m, d, ctx)
+        if incremental:
+          ctx.quad_changed_count.zero_()
+          ctx.state_changed_count.zero_()
+        solver._update_constraint(m, d, ctx, track_changes=incremental)
+        flips = int(ctx.quad_changed_count.numpy().sum()) if incremental else 0
+        if incremental:
+          solver._update_gradient_incremental(m, d, ctx)
+        else:
+          solver._update_gradient(m, d, ctx)
+      return ctx.search.numpy(), flips
 
     search_full, _ = iterate(False)
     search_inc, flips = iterate(True)
@@ -3187,6 +3188,16 @@ class SolverTest(parameterized.TestCase):
       qacc_inc, niter_inc = solve(d, True, megakernel)
       np.testing.assert_array_equal(niter_inc, niter_full)
       np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
+    self.assertFalse(np.allclose(qacc_inc[0], qacc_inc[1]))
+
+    # a context without the incremental base keeps the rebuild, also in the megakernel's place
+    with mock.patch.object(solver, "_incremental_elliptic", return_value=False):
+      ctx = solver.create_solver_context(m, d, inplace_cholesky=True)
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    solver.solve(m, d, ctx=ctx)
+    np.testing.assert_array_equal(d.solver_niter.numpy(), niter_full)
+    np.testing.assert_allclose(d.qacc.numpy(), qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
 
     # enough worlds for the launch that fuses the constraint update with the gradient
     if wp.get_device().is_cuda:
