@@ -1324,15 +1324,7 @@ def _gjk_pair_evaluator(
     mesh_graphadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
-    mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
-    mesh_polynormal: wp.array[wp.vec3],
-    mesh_polyvertadr: wp.array[int],
-    mesh_polyvertnum: wp.array[int],
-    mesh_polyvert: wp.array[int],
-    mesh_polymapadr: wp.array[int],
-    mesh_polymapnum: wp.array[int],
-    mesh_polymap: wp.array[int],
     pair_dim: wp.array[int],
     pair_solref: wp.array2d[wp.vec2],
     pair_solreffriction: wp.array2d[wp.vec2],
@@ -1383,7 +1375,7 @@ def _gjk_pair_evaluator(
     epa_simplex_index1_out: wp.array[wp.vec4i],
     epa_simplex_index2_out: wp.array[wp.vec4i],
   ):
-    geom1, geom2 = geom_collision_pair_from_types(
+    geom1 = make_gjk_geom(
       geom_dataid,
       geom_size,
       mesh_vertadr,
@@ -1391,21 +1383,26 @@ def _gjk_pair_evaluator(
       mesh_graphadr,
       mesh_vert,
       mesh_graph,
-      mesh_polynum,
-      mesh_polyadr,
-      mesh_polynormal,
-      mesh_polyvertadr,
-      mesh_polyvertnum,
-      mesh_polyvert,
-      mesh_polymapadr,
-      mesh_polymapnum,
-      mesh_polymap,
       mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
       wp.static(geomtype1),
+      geoms[0],
+      worldid,
+    )
+    geom2 = make_gjk_geom(
+      geom_dataid,
+      geom_size,
+      mesh_vertadr,
+      mesh_vertnum,
+      mesh_graphadr,
+      mesh_vert,
+      mesh_graph,
+      mesh_graphvert,
+      geom_xpos_in,
+      geom_xquat_in,
       wp.static(geomtype2),
-      geoms,
+      geoms[1],
       worldid,
     )
     geom1.margin = margin
@@ -1437,10 +1434,12 @@ def _gjk_pair_evaluator(
       if not needs_epa and (dist < gap or is_collision_sensor) and dist < 0.0 and gjk_result.dim > 0:
         has_poly = True
         if wp.static(geomtype1 == GeomType.MESH):
-          if geom1.mesh_polyadr < 0:
+          dataid1 = geom_dataid[worldid % geom_dataid.shape[0], geoms[0]]
+          if dataid1 < 0 or mesh_polyadr[dataid1] < 0:
             has_poly = False
         if wp.static(geomtype2 == GeomType.MESH):
-          if geom2.mesh_polyadr < 0:
+          dataid2 = geom_dataid[worldid % geom_dataid.shape[0], geoms[1]]
+          if dataid2 < 0 or mesh_polyadr[dataid2] < 0:
             has_poly = False
         if has_poly:
           needs_stage2 = True
@@ -1576,15 +1575,7 @@ def gjk_kernel_builder(
     mesh_graphadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
-    mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
-    mesh_polynormal: wp.array[wp.vec3],
-    mesh_polyvertadr: wp.array[int],
-    mesh_polyvertnum: wp.array[int],
-    mesh_polyvert: wp.array[int],
-    mesh_polymapadr: wp.array[int],
-    mesh_polymapnum: wp.array[int],
-    mesh_polymap: wp.array[int],
     pair_dim: wp.array[int],
     pair_solref: wp.array2d[wp.vec2],
     pair_solreffriction: wp.array2d[wp.vec2],
@@ -1695,15 +1686,7 @@ def gjk_kernel_builder(
             mesh_graphadr,
             mesh_vert,
             mesh_graph,
-            mesh_polynum,
             mesh_polyadr,
-            mesh_polynormal,
-            mesh_polyvertadr,
-            mesh_polyvertnum,
-            mesh_polyvert,
-            mesh_polymapadr,
-            mesh_polymapnum,
-            mesh_polymap,
             pair_dim,
             pair_solref,
             pair_solreffriction,
@@ -2675,15 +2658,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         m.mesh_graphadr,
         m.mesh_vert,
         m.mesh_graph,
-        m.mesh_polynum,
         m.mesh_polyadr,
-        m.mesh_polynormal,
-        m.mesh_polyvertadr,
-        m.mesh_polyvertnum,
-        m.mesh_polyvert,
-        m.mesh_polymapadr,
-        m.mesh_polymapnum,
-        m.mesh_polymap,
         m.pair_dim,
         m.pair_solref,
         m.pair_solreffriction,
