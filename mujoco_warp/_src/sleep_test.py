@@ -25,11 +25,13 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import collision_driver
 from mujoco_warp._src import forward
 from mujoco_warp._src import island
 from mujoco_warp._src import sleep
 from mujoco_warp._src import smooth
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import SleepState
 
 wp.set_module_options({"enable_backward": False})
@@ -819,8 +821,13 @@ class SleepTest(parameterized.TestCase):
     for w in range(nworld):
       self.assertEqual(d.tree_awake.numpy()[w, 0], 1, f"Tree 0 in world {w} should have woken up because of non-zero velocity")
 
-  @parameterized.product(nworld=(1, 2), deterministic=(False, True))
-  def test_sleep_rerun_collision(self, nworld, deterministic):
+  @parameterized.product(
+    nworld=(1, 2),
+    deterministic=(False, True),
+    broadphase=(types.BroadphaseType.NXN, types.BroadphaseType.SAP_TILE, types.BroadphaseType.SAP_SEGMENTED),
+    graph_conditional=(False, True),
+  )
+  def test_sleep_rerun_collision(self, nworld, deterministic, broadphase, graph_conditional):
     """Verify that newly awakened bodies detect collisions in the same step."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -842,7 +849,11 @@ class SleepTest(parameterized.TestCase):
       </mujoco>
       """,
       nworld=nworld,
-      overrides={"opt.deterministic": types.DeterminismType.ALL if deterministic else types.DeterminismType.NONE},
+      overrides={
+        "opt.deterministic": types.DeterminismType.ALL if deterministic else types.DeterminismType.NONE,
+        "opt.broadphase": broadphase,
+        "opt.graph_conditional": graph_conditional,
+      },
     )
 
     # Put box (tree 0) to sleep manually
@@ -879,6 +890,157 @@ class SleepTest(parameterized.TestCase):
     if deterministic:
       expected = np.tile([[0, 1]] * 4 + [[2, 1]], (nworld, 1))
       np.testing.assert_array_equal(d.contact.geom.numpy()[:nacon], expected)
+
+  @parameterized.parameters(types.BroadphaseType.SAP_TILE, types.BroadphaseType.SAP_SEGMENTED)
+  def test_sleep_sap_captured_replay_wakes_one_world(self, broadphase):
+    """Repeated graph launches refresh SAP and wake only the world with a collision."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0">
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+          <body pos="2 0 0">
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+          <body pos="-.15 0 0">
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      overrides={"opt.broadphase": broadphase, "opt.graph_conditional": True},
+    )
+    initial_qpos = d.qpos.numpy()
+    d.tree_asleep.assign(np.array([[0, sleep.K_AWAKE_VAL, 2]] * 2, dtype=np.int32))
+    sleep.update_sleep(m, d)
+
+    with wp.ScopedCapture() as capture:
+      mjwarp.step(m, d)
+
+    for active_world in (None, 0, 1):
+      qpos = initial_qpos.copy()
+      if active_world == 1:
+        qpos[0, 0] = 4.0  # Move the previously awakened body clear of its sleeping neighbor.
+      if active_world is not None:
+        qpos[active_world, 7] = 0.15  # Position of the awake striker's free joint.
+      d.qpos.assign(qpos)
+      d.qvel.zero_()
+      d.qacc_warmstart.zero_()
+      wp.capture_launch(capture.graph)
+
+      expected_awake = np.array([[0, 1, 0], [0, 1, 0]])
+      if active_world is not None:
+        expected_awake[: active_world + 1, 0] = 1
+      np.testing.assert_array_equal(d.tree_awake.numpy(), expected_awake)
+      nacon = int(d.nacon.numpy()[0])
+      if active_world is None:
+        self.assertEqual(nacon, 0)
+      else:
+        self.assertEqual(nacon, 2)
+        np.testing.assert_array_equal(d.contact.worldid.numpy()[:nacon], [active_world, active_world])
+        pairs = {tuple(sorted(pair)) for pair in d.contact.geom.numpy()[:nacon]}
+        self.assertEqual(pairs, {(0, 1), (0, 2)})
+
+  @parameterized.parameters(types.BroadphaseType.SAP_TILE, types.BroadphaseType.SAP_SEGMENTED)
+  def test_incremental_sap_reprojects_with_contactfilter(self, broadphase):
+    """A callback can move geometry between the full and incremental SAP passes."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+          <body pos=".15 0 0">
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+          <body pos="5 0 0">
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.broadphase": broadphase, "opt.graph_conditional": True},
+    )
+    d.tree_asleep.assign(np.array([[0, sleep.K_AWAKE_VAL, 2]], dtype=np.int32))
+    sleep.update_sleep(m, d)
+
+    moved = d.geom_xpos.numpy()
+    moved[0, 2] = [-0.15, 0, 0]
+    moved_xpos = wp.array(moved, dtype=wp.vec3)
+    m.callback.contactfilter = lambda model, data: wp.copy(data.geom_xpos, moved_xpos)
+
+    with wp.ScopedCapture() as capture:
+      forward.fwd_position(m, d)
+    wp.capture_launch(capture.graph)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, 2)
+    pairs = {tuple(sorted(pair)) for pair in d.contact.geom.numpy()[:nacon]}
+    self.assertEqual(pairs, {(0, 1), (0, 2)})
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[1, 1, 0]])
+
+  @parameterized.product(
+    broadphase=(types.BroadphaseType.SAP_TILE, types.BroadphaseType.SAP_SEGMENTED),
+    nonreuse_full=("none", "sap", "nxn"),
+  )
+  def test_incremental_sap_reprojects_after_external_pose_change(self, broadphase, nonreuse_full):
+    """Independent passes and a non-reuse full pass must not use stale projections."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body pos="-2 0 0">
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+          <body pos="2 0 0">
+            <freejoint/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.broadphase": broadphase},
+    )
+    d.tree_asleep.assign(np.array([[0, 1]], dtype=np.int32))
+    sleep.update_sleep(m, d)
+    awake_prev = wp.clone(d.body_awake)
+    ctx = collision_driver.prepare_collision_context(m, d)
+    collision_driver.collision(m, d, ctx=ctx, sap_reuse=True)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+
+    positions = d.geom_xpos.numpy()
+    positions[0, 1] = positions[0, 0] + np.array([0.15, 0, 0])
+    d.geom_xpos.assign(positions)
+    if nonreuse_full != "none":
+      if nonreuse_full == "nxn":
+        m.opt.broadphase = types.BroadphaseType.NXN
+      collision_driver.collision(m, d, ctx=ctx)
+      self.assertEqual(int(d.nacon.numpy()[0]), 0)
+      m.opt.broadphase = broadphase
+    d.tree_asleep.assign(np.array([[sleep.K_AWAKE_VAL, 1]], dtype=np.int32))
+    sleep.update_sleep(m, d)
+    collision_driver.collision(m, d, ctx=ctx, awake_prev=awake_prev, sap_reuse=nonreuse_full != "none")
+    self.assertEqual(int(d.nacon.numpy()[0]), 1)
 
   @parameterized.parameters(1, 2)
   def test_sleep_policy_auto_never(self, nworld):
@@ -1989,6 +2151,8 @@ class SleepTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(p_nat[0], p_nat[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_plastic_sleep_flex(self, nworld):
     """Verify whole-flex sleep parity for 2D/3D stretch+bend, interp, mocap, and 1D rod twist."""

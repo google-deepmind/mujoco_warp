@@ -19,6 +19,7 @@ from typing import Tuple
 import warp as wp
 
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import hillclimb_hull
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import OverflowType
@@ -160,7 +161,7 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
     sp.point = geom.rot @ res + geom.pos
   elif geomtype == GeomType.MESH:
     max_dist = float(FLOAT_MIN)
-    if geom.graphadr == -1 or geom.vertnum < 10:
+    if geom.graphadr == -1 or geom.hullvertadr == -1:
       if geom.index > -1:
         sp.cached_index = geom.index
         max_dist = wp.dot(geom.vert[geom.index], local_dir)
@@ -176,24 +177,12 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
       sp.vertex_index = sp.cached_index - geom.vertadr
     else:
       numvert = geom.graph[geom.graphadr]
-      vert_edgeadr = geom.graphadr + 2
       vert_globalid = geom.graphadr + 2 + numvert
-      edge_localid = geom.graphadr + 2 + 2 * numvert
-      prev = int(-1)
       imax = wp.where(geom.index > -1, geom.index, 0)
       max_dist = wp.dot(local_dir, geom.graphvert[geom.vertadr + imax])
 
       # hillclimb until no change
-      while imax != prev:
-        prev = imax
-        i = geom.graph[vert_edgeadr + imax]
-        subidx = geom.graph[edge_localid + i]
-        while subidx >= 0:
-          dist = wp.dot(local_dir, geom.graphvert[geom.vertadr + subidx])
-          imax = wp.where(dist > max_dist, subidx, imax)
-          max_dist = wp.where(dist > max_dist, dist, max_dist)
-          i += 1
-          subidx = geom.graph[edge_localid + i]
+      imax = hillclimb_hull(geom, local_dir, imax, max_dist)
 
       sp.cached_index = imax
       sp.vertex_index = geom.graph[vert_globalid + imax]
