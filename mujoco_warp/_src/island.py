@@ -1811,11 +1811,6 @@ def dense_set(
       dense_J_out[worldid, 0, (srow >> 6) + k * n + col] = value
 
 
-@wp.func
-def _dense_width(ndof: int, wide: int) -> int:
-  return wp.where(ndof <= wide, wide, 0)
-
-
 def create_groups(nworld: int, ntree: int, nv: int, njmax: int, width: int) -> types.IslandGroups:
   """Group buffers for these sizes (width: of the dense rows, see dense_width)."""
   shape = (nworld, ntree)
@@ -1849,12 +1844,7 @@ def create_groups(nworld: int, ntree: int, nv: int, njmax: int, width: int) -> t
     island_cursor=wp.empty((nworld, ntree * ROW_RECORD), dtype=int),
     tree_group=wp.empty(shape, dtype=int),
     island_acc=wp.empty(shape, dtype=int),
-    # dense rows by world row, plus a tile of rows tile kernels read past the last; not zeroed (in a
-    # graph capture a fill would run every step)
   )
-
-
-GroupBuffers = types.IslandGroups
 
 
 def dense_width(m: types.Model) -> int:
@@ -1870,7 +1860,7 @@ def rows_in_island_order(d: types.Data) -> bool:
   return d.island_order
 
 
-def group_buffers(m: types.Model, d: types.Data) -> GroupBuffers:
+def group_buffers(m: types.Model, d: types.Data) -> types.IslandGroups:
   """D's group buffers (allocated by make_data; again if the model's sizes changed since)."""
   key = (d.nworld, m.ntree, m.nv, d.njmax, dense_width(m))
   buf = d.island_groups
@@ -1890,7 +1880,7 @@ def _tile_set(t: Any, i: int, v: int): ...
 
 
 @wp.kernel
-def _island_reset(
+def island_reset(
   # Data out:
   nisland_out: wp.array[int],
   tree_island_out: wp.array2d[int],
@@ -2303,7 +2293,7 @@ def _island_world(ntree: int, chunk: int):
       for k in range(lane, wp.min(K, ngroup - g0), lanes):
         i = g0 + k
         n = group_nv_out[worldid, i]
-        if _dense_width(n, wide) > 0 and group_nisland_out[worldid, i] > 0:
+        if n <= wide and group_nisland_out[worldid, i] > 0:
           nrow = group_nefc_out[worldid, i]
           _tile_set(dsize, k, nrow * dense_stride(n))
           _tile_set(dext, k, nrow * (dense_stride(n) - wp.min(n, max_efc_J_rownnz)))
@@ -2412,7 +2402,7 @@ def island_layout(
   island_rowadr: wp.array2d[int],
   island_cursor: wp.array2d[int],
   efc_nnz: wp.array[int],
-) -> GroupBuffers:
+) -> types.IslandGroups:
   """Islands, their row layout, DOF maps and groups, after the constraints discovered them."""
   # smooth imports this module
   from mujoco_warp._src import smooth
@@ -2604,20 +2594,6 @@ def rows_discover_tendon(
 
 
 @wp.func
-def rows_write(
-  # In:
-  worldid: int,
-  island: int,
-  nrow: int,
-  rowclass: int,
-  # Out:
-  island_cursor_out: wp.array2d[int],
-) -> int:
-  """Address of a constraint's first row: its island's cursors start at the rows of each class."""
-  return wp.atomic_add(island_cursor_out, worldid, island * ROW_RECORD + rowclass, nrow)  # kernel_analyzer: ignore[atomic]
-
-
-@wp.func
 def rows_tree(
   # Data in:
   tree_island_in: wp.array2d[int],
@@ -2661,7 +2637,8 @@ def rows_island(
     return wp.vec2i(nrow_max, -1)
   wp.atomic_add(nefc_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
   island = tree_island_in[worldid, tree]
-  efcid = rows_write(worldid, island, nrow, rowclass, island_cursor_out)
+  # the island's cursors start at the rows of each class
+  efcid = wp.atomic_add(island_cursor_out, worldid, island * ROW_RECORD + rowclass, nrow)  # kernel_analyzer: ignore[atomic]
   rec = island * ROW_RECORD
   n = island_cursor_out[worldid, rec + ROW_DENSE]
   srow = int(-1)

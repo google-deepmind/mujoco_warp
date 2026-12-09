@@ -230,6 +230,7 @@ class OverflowType(enum.IntFlag):
   CCD = 1 << 4
   HFIELD = 1 << 5
   CONTACT_MATCH = 1 << 6
+  # TODO(team): remove with the deprecated nvmax argument
   NVMAX = 1 << 7
   EPA_HORIZON = 1 << 8
   ITERATIONS = 1 << 9
@@ -2786,8 +2787,6 @@ class IslandGroups:
   island_cursor: array("nworld", "*", int)
   tree_group: array("nworld", "*", int)
   island_acc: array("nworld", "*", int)
-  # dense rows by world row, plus a tile of rows tile kernels read past the last; not zeroed (in a
-  # graph capture a fill would run every step)
 
 
 @dataclasses.dataclass

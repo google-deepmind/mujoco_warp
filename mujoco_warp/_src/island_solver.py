@@ -41,18 +41,18 @@ from mujoco_warp._src.solver import MEGAKERNEL_STAGE_ROWS
 from mujoco_warp._src.solver import MEGAKERNEL_THREADS_PER_SM
 from mujoco_warp._src.solver import IslandProblems
 from mujoco_warp._src.solver import JTDACJ_sparse
-from mujoco_warp._src.solver import _active_check
-from mujoco_warp._src.solver import _converged
-from mujoco_warp._src.solver import _is_cone
-from mujoco_warp._src.solver import _is_equality
-from mujoco_warp._src.solver import _is_friction
-from mujoco_warp._src.solver import _row_weight
+from mujoco_warp._src.solver import active_check
 from mujoco_warp._src.solver import constraint_row
+from mujoco_warp._src.solver import is_cone_row
+from mujoco_warp._src.solver import is_equality_row
+from mujoco_warp._src.solver import is_friction_row
 from mujoco_warp._src.solver import jtdaj_groups_per_world
 from mujoco_warp._src.solver import jtdaj_upper_add
 from mujoco_warp._src.solver import jtdaj_upper_nblock
 from mujoco_warp._src.solver import linesearch_iterative_kernel
 from mujoco_warp._src.solver import linesearch_iterative_kernel_func
+from mujoco_warp._src.solver import newton_converged
+from mujoco_warp._src.solver import row_weight
 from mujoco_warp._src.support import mul_m_indices
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import cache_kernel
@@ -81,9 +81,6 @@ _BLOCKS_PER_SM = 32
 # threads of a block of the group kernels (seed and dense rows' H), and of a megakernel block
 _GROUP_BLOCK_DIM = 64
 _MEGAKERNEL_BLOCK_DIM = 32
-
-
-IslandContext = types.IslandContext
 
 
 @wp.func
@@ -447,8 +444,8 @@ def _init_rows(width: int, evaluate: bool):
           efc_frictionloss_in,
           worldid,
           row,
-          _is_equality(constraint_type),
-          _is_friction(constraint_type),
+          is_equality_row(constraint_type),
+          is_friction_row(constraint_type),
           row_jaref_out,
           efc_force_out,
           efc_state_out,
@@ -731,8 +728,8 @@ def _rows(initial: bool):
         efc_frictionloss_in,
         worldid,
         row,
-        _is_equality(constraint_type),
-        _is_friction(constraint_type),
+        is_equality_row(constraint_type),
+        is_friction_row(constraint_type),
         row_jaref_in,
         efc_force_out,
         efc_state_out,
@@ -994,15 +991,15 @@ def _dense_rows_h(width: int, elliptic: bool):
           J_k = wp.tile_load(J, shape=(K, W), offset=(k, 0), bounds_check=True, storage="shared")
           state_k = wp.tile_load(state, shape=K, offset=rowadr + k, bounds_check=True)
           # not a shared wp.func: Warp does not reserve shared memory for a tile returned by one
-          active = wp.tile_map(_active_check, wp.tile_arange(K, dtype=int), wp.tile_ones(shape=K, dtype=int) * (nrow - k))
+          active = wp.tile_map(active_check, wp.tile_arange(K, dtype=int), wp.tile_ones(shape=K, dtype=int) * (nrow - k))
           D_k = wp.tile_map(
-            _row_weight,
+            row_weight,
             wp.tile_load(D, shape=K, offset=rowadr + k, bounds_check=True),
             state_k,
             wp.tile_load(cone_weight_in[worldid], shape=K, offset=rowadr + k, bounds_check=True),
             active,
           )
-          if wp.tile_reduce(wp.add, wp.tile_map(_is_cone, state_k, active))[0] > 0:
+          if wp.tile_reduce(wp.add, wp.tile_map(is_cone_row, state_k, active))[0] > 0:
             _rewrite_cone_rows_block(
               iJ_in, efc_state_in, block, cone_coef_in, cone_base_in, worldid, lane, lanes, rowadr + nrow, rowadr + k, K, W, J_k
             )
@@ -1105,7 +1102,7 @@ def _done(warn_overflow: int):
         grad_dot += grad_in[worldid, vbase + la] * grad_in[worldid, vbase + la]
       grad_dot *= grad_scale * grad_scale
       # MuJoCo scales an island's tests by its inertia trace
-      converged = _converged(
+      converged = newton_converged(
         opt_tolerance[worldid % opt_tolerance.shape[0]],
         scale_in[worldid, g],
         alpha_in[worldid, g],
@@ -1487,14 +1484,14 @@ def _dofs(
     efc_Ma_out[worldid, dofid] = qfrc_smooth_in[worldid, dofid]
 
 
-def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> IslandContext:
+def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> types.IslandContext:
   """The solver's state for these sizes and cone."""
   ntile_pool, nrow = _island_pool_size(nv, ntree, _TILE)
   # the last row is no group's: DOFs outside the groups map to it (see _dofs)
   nrow += _TILE
   elliptic = cone == types.ConeType.ELLIPTIC
   pool = (nworld, ntile_pool * _TILE, _TILE)
-  return IslandContext(
+  return types.IslandContext(
     tilebase=wp.empty((nworld, ntree), dtype=int),
     ntile=wp.empty((nworld, ntree), dtype=int),
     vbase=wp.empty((nworld, ntree), dtype=int),
@@ -1563,7 +1560,7 @@ def _nblock(per_sm: int = 1) -> int:
   return max(1, wp.get_device().sm_count * _BLOCKS_PER_SM * per_sm)
 
 
-def _seed_pool(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers, skip_done: bool = False):
+def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, skip_done: bool = False):
   """H = M (identity on padding) for the block path's groups (skip_done: those still iterating)."""
   wp.launch_tiled(
     _pool_seed,
@@ -1600,7 +1597,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
   )
 
 
-def _assemble_h(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers, initial: bool):
+def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, initial: bool):
   """H = M + J'DJ over the quadratic rows (initial: of all groups, else of those iterating)."""
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
 
@@ -1681,7 +1678,9 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Gro
   dense_h()
 
 
-def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers, initial: bool) -> wp.Stream | None:
+def _evaluate(
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, initial: bool
+) -> wp.Stream | None:
   """An elliptic model's constraint state at the current point, J'force of sparse islands and H."""
   rows_kernel = _rows(initial)
   rows_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, rows_kernel)
@@ -1755,7 +1754,7 @@ def _evaluate(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Group
   return h_stream
 
 
-def _launch_grad(d: types.Data, ctx: IslandContext, g: island.GroupBuffers, final: bool):
+def _launch_grad(d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, final: bool):
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups, several per block (full occupancy; no tile operations)
   nslot = _nblock(4)
@@ -1793,7 +1792,7 @@ def _launch_grad(d: types.Data, ctx: IslandContext, g: island.GroupBuffers, fina
   )
 
 
-def _direction(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers, h_stream: wp.Stream | None):
+def _direction(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, h_stream: wp.Stream | None):
   """Gradient and Newton direction at the current point (as the world solver's _update_gradient)."""
   nrow = ctx.qacc.shape[1]
   _launch_grad(d, ctx, g, final=False)
@@ -1861,7 +1860,7 @@ def _direction(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
     multi_tile()
 
 
-def _launch_done(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers):
+def _launch_done(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
   # ctx.nsolving is zeroed by _grad
   nrow = ctx.qacc.shape[1]
   wp.launch(
@@ -1902,7 +1901,7 @@ def _iteration_kernels(m: types.Model):
   _linesearch(m)
 
 
-def _problems(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers) -> IslandProblems:
+def _problems(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups) -> IslandProblems:
   """The groups as the linesearch's problems."""
   flat = d.nworld * m.ntree
   problems = IslandProblems()
@@ -2150,8 +2149,8 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
               efc_frictionloss_in,
               worldid,
               row,
-              _is_equality(constraint_type),
-              _is_friction(constraint_type),
+              is_equality_row(constraint_type),
+              is_friction_row(constraint_type),
               row_jaref_out,
               efc_force_out,
               efc_state_out,
@@ -2314,7 +2313,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
           grad_dot += grad_out[worldid, vbase + la] * grad_out[worldid, vbase + la]
         grad_dot = wp.tile_reduce(wp.add, wp.tile(grad_dot))[0]
         grad_scale = problems.grad_scale[u]
-        converged = _converged(
+        converged = newton_converged(
           opt_tolerance[worldid % opt_tolerance.shape[0]],
           scale_in[u],
           alpha_out[u],
@@ -2333,7 +2332,7 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
   return kernel
 
 
-def _launch_megakernel(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers, wide: bool):
+def _launch_megakernel(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, wide: bool):
   nrow = ctx.qacc.shape[1]
   flat = d.nworld * m.ntree
   problems = _problems(m, d, ctx, g)
@@ -2407,7 +2406,7 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: IslandContext, g: isl
   )
 
 
-def _launch_megakernels(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers):
+def _launch_megakernels(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
   """Runs the groups to convergence, a block each: the wide ones beside those of one tile."""
   stream = None
   if m.nv > _TILE:
@@ -2420,7 +2419,7 @@ def _launch_megakernels(m: types.Model, d: types.Data, ctx: IslandContext, g: is
     wp.wait_stream(stream)
 
 
-def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers):
+def _iteration(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
   """A Newton iteration of an elliptic model: linesearch, constraints, direction, done test."""
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups (a warp per possible group would mostly exit at once)
@@ -2529,7 +2528,7 @@ def _iteration(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Grou
   _launch_done(m, d, ctx, g)
 
 
-def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.GroupBuffers):
+def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
   """Solve the awake groups: one-tile groups whole, wider ones on the block path."""
   # pyramidal cones: a block per group from the direction at the start point on; elliptic cones:
   # each phase a launch
@@ -2595,7 +2594,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: IslandContext, g: island.G
   _launch_grad(d, ctx, g, final=True)
 
 
-def solve(m: types.Model, d: types.Data) -> IslandContext:
+def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   """Solve every island with its own Newton iteration and scatter the results back."""
   # make_constraint found the islands and wrote the rows in island order
   # allocated per solve, as the world solver's context (once in a graph capture)

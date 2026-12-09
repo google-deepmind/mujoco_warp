@@ -1101,13 +1101,13 @@ def _div_rn(x: float, y: float) -> float: ...
 
 
 @wp.func
-def _is_equality(constraint_type: int) -> bool:
+def is_equality_row(constraint_type: int) -> bool:
   """A row's class by its type, where rows are not in class order (island order)."""
   return constraint_type == types.ConstraintType.EQUALITY
 
 
 @wp.func
-def _is_friction(constraint_type: int) -> bool:
+def is_friction_row(constraint_type: int) -> bool:
   return constraint_type == types.ConstraintType.FRICTION_DOF or constraint_type == types.ConstraintType.FRICTION_TENDON
 
 
@@ -1117,9 +1117,9 @@ def _row_bounds(row: int, constraint_type: int) -> wp.vec2i:
 
   ne < 0: an equality row (in quad_gauss, not evaluated per row).
   """
-  if _is_equality(constraint_type):
+  if is_equality_row(constraint_type):
     return wp.vec2i(-1, 0)
-  if _is_friction(constraint_type):
+  if is_friction_row(constraint_type):
     return wp.vec2i(row, 1)
   return wp.vec2i(0, 0)
 
@@ -4430,7 +4430,7 @@ def _state_check(D: float, state: int, active: float) -> float:
 
 
 @wp.func
-def _active_check(tid: int, threshold: int) -> float:
+def active_check(tid: int, threshold: int) -> float:
   if tid >= threshold:
     return 0.0
   else:
@@ -4504,7 +4504,7 @@ def _cone_virtual_row(
 
 
 @wp.func
-def _row_weight(D: float, state: int, cone_weight: float, active: float) -> float:
+def row_weight(D: float, state: int, cone_weight: float, active: float) -> float:
   # rows past nefc have stale states
   if active == 0.0:
     return 0.0
@@ -4516,7 +4516,7 @@ def _row_weight(D: float, state: int, cone_weight: float, active: float) -> floa
 
 
 @wp.func
-def _is_cone(state: int, active: float) -> int:
+def is_cone_row(state: int, active: float) -> int:
   return wp.where(active != 0.0 and state == types.ConstraintState.CONE.value, 1, 0)
 
 
@@ -4713,10 +4713,10 @@ def _update_gradient_JTDAJ_dense_tiled_func(
         D_k = wp.tile_load(efc_D_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         cone_weight = wp.tile_load(ctx_cone_weight_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         active = wp.tile_map(
-          _active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
+          active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
         )
-        D_k = wp.tile_map(_row_weight, D_k, state, cone_weight, active)
-        if wp.tile_reduce(wp.add, wp.tile_map(_is_cone, state, active))[0] > 0:
+        D_k = wp.tile_map(row_weight, D_k, state, cone_weight, active)
+        if wp.tile_reduce(wp.add, wp.tile_map(is_cone_row, state, active))[0] > 0:
           _rewrite_cone_rows(
             efc_J_in, efc_state_in, ctx_cone_coef_in, ctx_cone_base_in, worldid, rank, lanes, nefc, k, TILE_SIZE_K, nv_pad, J_kj
           )
@@ -4730,7 +4730,7 @@ def _update_gradient_JTDAJ_dense_tiled_func(
         D_k = wp.tile_load(efc_D_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         state = wp.tile_load(efc_state_in[worldid], shape=TILE_SIZE_K, offset=k, bounds_check=False)
         active = wp.tile_map(
-          _active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
+          active_check, wp.tile_arange(TILE_SIZE_K, dtype=int), wp.tile_ones(shape=TILE_SIZE_K, dtype=int) * (nefc - k)
         )
         D_k = wp.tile_map(_state_check, D_k, state, active)
 
@@ -6188,26 +6188,6 @@ JTDAJ_THREADS_PER_GROUP = 32
 _JTDAJ_OVERSUBSCRIBE_WAVES = 6
 
 
-@wp.func
-def _island_pool_add(
-  # In:
-  worldid: int,
-  rowa: int,
-  la: int,
-  rowb: int,
-  lb: int,
-  value: float,
-  TILE: int,
-  # Out:
-  ctx_h_out: wp.array3d[float],
-):
-  """Add to entry (la, lb) of a group's block in the island tile pool, in its upper triangle."""
-  if la <= lb:
-    wp.atomic_add(ctx_h_out[worldid, rowa + TILE * (lb // TILE)], lb % TILE, value)
-  else:
-    wp.atomic_add(ctx_h_out[worldid, rowb + TILE * (la // TILE)], la % TILE, value)
-
-
 @cache_kernel
 def JTDACJ_sparse(
   cone_type: types.ConeType,
@@ -6489,7 +6469,11 @@ def JTDACJ_sparse(
               continue
             la = ctx_h_dof_local_in[worldid, dof_row]
             lb = ctx_h_dof_local_in[worldid, dof_col]
-            _island_pool_add(worldid, row_a, la, row_b, lb, hval, wp.static(POOL), h_out)
+            # entry (la, lb) of the group's block in the tile pool, in its upper triangle
+            if la <= lb:
+              wp.atomic_add(h_out[worldid, row_a + wp.static(POOL) * (lb // wp.static(POOL))], lb % wp.static(POOL), hval)
+            else:
+              wp.atomic_add(h_out[worldid, row_b + wp.static(POOL) * (la // wp.static(POOL))], la % wp.static(POOL), hval)
             continue
           if wp.static(PERMUTED):
             dof_row = h_perm[dof_row]
@@ -6905,7 +6889,7 @@ def _solve_search_update_cg_tiled(warn_overflow: int, proximal: bool = False, re
 
 
 @wp.func
-def _converged(
+def newton_converged(
   tolerance: float, scale: float, alpha: float, improvement: float, grad_dot: float, newton_decrement: float
 ) -> bool:
   """Newton termination test; scale is the inverse inertia trace of the world or island."""
@@ -6966,7 +6950,7 @@ def _solve_done_func(warn_overflow: int, proximal: bool = False, record_iter_ove
       done = (improvement > 0.0 and improvement < tolerance) or (gradient < tolerance) or (model_improvement < tolerance)
       at_limit = solver_niter_out[worldid] >= opt_iterations
     else:
-      done = _converged(
+      done = newton_converged(
         tolerance,
         scale,
         alpha,
@@ -8324,13 +8308,6 @@ def init_context(
     _update_gradient(m, d, ctx)
 
 
-def _island_solver():
-  # imported lazily: island_solver builds on this module
-  from mujoco_warp._src import island_solver
-
-  return island_solver
-
-
 def _hold_sleeping(m: types.Model, d: types.Data) -> bool:
   """The world solver solves a sleeping model: it holds the sleeping DOFs at rest."""
   return bool(m.opt.enableflags & types.EnableBit.SLEEP) and not island.rows_in_island_order(d)
@@ -8962,7 +8939,10 @@ def solve(
   if d.njmax > 0 and island.rows_in_island_order(d):
     if skip is not None or efm_con is not None or not island.island_rows(m):
       raise ValueError("Rows in island order need the options make_constraint wrote them with, and no skip or efm_con.")
-    _island_solver().solve(m, d)
+    # imported late: island_solver builds on this module
+    from mujoco_warp._src import island_solver
+
+    island_solver.solve(m, d)
     return
 
   if d.njmax == 0:

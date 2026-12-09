@@ -2742,6 +2742,7 @@ def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int):
 
 
 def _deprecate_nvmax(nvmax: Optional[int]):
+  # TODO(team): remove the nvmax argument of make_data and put_data after a deprecation period
   if nvmax is not None:
     warnings.warn(
       "nvmax is deprecated and unused: sleeping models solve their awake islands.", DeprecationWarning, stacklevel=3
