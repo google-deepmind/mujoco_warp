@@ -1171,6 +1171,46 @@ class PassiveTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  def test_flex3d_plastic_yield_onset(self):
+    """3D full-DOF yield onset on small tets stays finite in float32."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" integrator="Euler" timestep="0"/>
+        <worldbody>
+          <flexcomp name="tet" type="direct" dim="3" mass="1"
+                    point="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01" element="0 1 2 3">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="1e5" poisson="0.0" damping="0.01" yield="0.003"/>
+            <pin id="0 1 2"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    yielded = False
+    for i in range(20):
+      dz = 0.01 * (0.004488 + 5e-7 * i)
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[2] = dz
+      mujoco.mj_step(mjm, mjd)
+
+      mjw.reset_data(m, d)
+      qpos = d.qpos.numpy()
+      qpos[0, 2] = dz
+      d.qpos.assign(qpos)
+      mjw.step(m, d)
+
+      plastic = d.plastic.numpy()[0]
+      self.assertTrue(np.all(np.isfinite(plastic)), f"non-finite plastic at i={i}")
+      self.assertTrue(np.all(np.isfinite(d.qacc.numpy()[0])), f"non-finite qacc at i={i}")
+      _assert_eq(plastic, mjd.plastic, f"plastic_i_{i}")
+      if np.any(plastic != 0):
+        yielded = True
+    self.assertTrue(yielded)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters("Euler", "discrete")
   def test_flex_plastic_stretch_bend_yield(self, integrator):
     """Verify separate stretching and bending yield strains of 2D flexes match MuJoCo."""
