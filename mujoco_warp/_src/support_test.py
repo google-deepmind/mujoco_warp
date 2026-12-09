@@ -901,10 +901,22 @@ class SupportTest(parameterized.TestCase):
       block_dim=32,
     )
     wp.launch(
+      mjwarp._src.solver._symbolic_h_tile_init_from_nz(ntiles, False, False),
+      dim=(nworld, ntiles),
+      inputs=[done, tile_nz, nefc, nefc],
+      outputs=[col_mask, tile_is_diag],
+    )
+    wp.launch(
       mjwarp._src.solver._symbolic_h_tile_cholesky(ntiles, False, False),
       dim=nworld,
-      inputs=[done, tile_nz, nefc, nefc],
-      outputs=[row_mask, col_mask, tile_is_diag],
+      inputs=[done, nefc, nefc],
+      outputs=[col_mask],
+    )
+    wp.launch(
+      mjwarp._src.solver._symbolic_h_tile_transpose(ntiles, False, False, False),
+      dim=(nworld, ntiles),
+      inputs=[done, col_mask, nefc, nefc],
+      outputs=[row_mask, tile_is_diag, None, None],
     )
     h_invperm = wp.empty(0, dtype=int)
     wp.launch(

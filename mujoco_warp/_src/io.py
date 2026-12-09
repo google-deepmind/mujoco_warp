@@ -1267,6 +1267,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_K_rownnz = efm_d.efm_K_rownnz if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_rowadr = efm_d.efm_K_rowadr if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_colind = efm_d.efm_K_colind if (efm_d and efm_d.efm_K_colind is not None) else np.zeros(0, dtype=np.int32)
+  if m.nefmK > 0:
+    # _add_efmK_metric_dense updates each (r, c) once per row without atomics
+    efm_k_keys = np.repeat(np.arange(mjm.nv, dtype=np.int64), m.efm_K_rownnz) * mjm.nv + m.efm_K_colind
+    if not np.all(efm_k_keys[:-1] < efm_k_keys[1:]) and np.unique(efm_k_keys).size != efm_k_keys.size:
+      raise ValueError("efm_K_colind must have unique column indices within each row.")
   m.nefmdof = int(efm_d.nefmdof) if efm_d else 0
   m.efm_dofid = efm_d.efm_dofid if (efm_d and efm_d.efm_dofid is not None) else np.zeros(0, dtype=np.int32)
   chol_info = _get_efm_chol_info(mjm, efm_d)
@@ -2125,7 +2130,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_vert_rodelem = flex_vert_rodelem
 
   # Static internal Newton H permutation (rigid-last RCM, gated on tile GEMMs) and M tile pattern.
-  tile = types.TILE_SIZE_JTDAJ_DENSE
+  tile = _sparse_cholesky_tile_size(mjm)
   h_perm, h_invperm, has_h_perm = _compute_h_perm(mjm, m, M_hinit_i, tile=tile)
   ntiles = max(1, (m.nv_pad + tile - 1) // tile)
   M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
@@ -2143,8 +2148,25 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         M_tile_colmask[tc, tr // 64] |= np.uint64(1) << np.uint64(tr % 64)
       elif r != c:
         M_tile_offdiag[tc] = 1
+  has_efm_k_mask = bool(mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and m.nefmK > 0)
+  if has_efm_k_mask:
+    rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), m.efm_K_rownnz)
+    cols = m.efm_K_colind
+    pr = h_perm[rows] if has_h_perm else rows
+    pc = h_perm[cols] if has_h_perm else cols
+    ti, tc = pr // tile, pc // tile
+    hi, lo = np.maximum(ti, tc), np.minimum(ti, tc)
+    off_tile = hi != lo
+    np.bitwise_or.at(
+      M_tile_colmask,
+      (hi[off_tile], lo[off_tile] // 64),
+      np.uint64(1) << (lo[off_tile] % 64).astype(np.uint64),
+    )
+    M_tile_offdiag[ti[(~off_tile) & (pr != pc)]] = 1
   m.M_tile_colmask = M_tile_colmask
   m.M_tile_offdiag = M_tile_offdiag
+  m.M_tile_size = tile
+  m.M_tile_has_efmK = has_efm_k_mask
   # whether M and its reverse-elimination fill-in cover every tile holding real DOFs
   ntiles_nv = (mjm.nv + tile - 1) // tile
   colmask = [sum(int(w) << (64 * k) for k, w in enumerate(row)) for row in M_tile_colmask[:ntiles_nv]]
@@ -2765,6 +2787,15 @@ def _compute_h_perm(
   return ident, ident, False
 
 
+def _sparse_cholesky_tile_size(mjm: mujoco.MjModel) -> int:
+  """Tile size used at put_model to pad nv_pad and build M_tile_colmask."""
+  return (
+    types.TILE_SIZE_CHOLESKY_LARGE
+    if (mjm.nv > types.CHOLESKY_LARGE_DIM and is_sparse(mjm) and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON)
+    else types.TILE_SIZE_JTDAJ_DENSE
+  )
+
+
 def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = False):
   def round_up(x, multiple):
     return ((x + multiple - 1) // multiple) * multiple
@@ -2779,7 +2810,8 @@ def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = Fal
   nv = mjm.nv
   if nv > types.H_ONE_TILE_MAX:
     # the blocked Cholesky's tiles, and its augmented row for Newton
-    nv_padded = round_up(nv + int(mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON), tile_size)
+    chol_tile = _sparse_cholesky_tile_size(mjm)
+    nv_padded = round_up(nv + int(mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON), chol_tile)
   else:
     # the one-tile Cholesky factors the padded tile: rows of whole 16-byte vectors
     nv_padded = round_up(nv, 4)

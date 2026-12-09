@@ -328,7 +328,6 @@ _FLEX_CASES = (
       "passive._flex_hessian_mul_edge",
       "passive._flex_rod_mul",
       "passive._flex_scatter_kernel",
-      "solver._add_efmK_metric_dense",
     ),
   ),
 )

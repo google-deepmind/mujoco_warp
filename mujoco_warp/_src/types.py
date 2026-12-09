@@ -39,6 +39,9 @@ MJ_MAX_EPAFACES = 5
 
 TILE_SIZE_JTDAJ_SPARSE = 16
 TILE_SIZE_JTDAJ_DENSE = 16
+TILE_SIZE_CHOLESKY_LARGE = 32
+CHOLESKY_LARGE_DIM = 512
+
 # max Newton Hessian size factored as one tile; past it the blocked path's factor reuse wins on
 # Blackwell (Ada keeps one tile ahead to 64)
 H_ONE_TILE_MAX = 48
@@ -1941,6 +1944,8 @@ class Model:
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
     M_tile_offdiag: per Newton H tile, whether M couples DOFs within it (nv_tile,)
+    M_tile_size: tile size used to pad nv_pad and build M_tile_colmask
+    M_tile_has_efmK: whether efm_K sparsity was folded into M_tile_colmask
     M_tile_full: M and its fill-in cover every tile of the Newton H, so no tile can be skipped
     h_perm: natural DOF -> permuted Newton H index (identity when has_h_perm is False) (nv,)
     h_invperm: permuted Newton H index -> natural DOF (identity when has_h_perm is False) (nv,)
@@ -2569,6 +2574,8 @@ class Model:
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it
+  M_tile_size: int  # tile size used to pad nv_pad and build M_tile_colmask
+  M_tile_has_efmK: bool  # whether efm_K sparsity was folded into M_tile_colmask
   M_tile_full: bool  # M and its fill-in cover every tile of the Newton H, so no tile can be skipped
   h_perm: array("nv", int)  # natural DOF -> permuted Newton H index (identity when has_h_perm is False)
   h_invperm: array("nv", int)  # permuted Newton H index -> natural DOF (identity when has_h_perm is False)
@@ -3177,6 +3184,8 @@ class SolverContext:
   h_tile_nz: Optional[wp.array3d[int]] = None
   h_row_mask: Optional[wp.array3d[wp.uint64]] = None
   h_col_mask: Optional[wp.array3d[wp.uint64]] = None
+  h_col_list: Optional[wp.array3d[int]] = None
+  h_col_cnt: Optional[wp.array2d[int]] = None
   # holds whether each diagonal tile has off-diagonal entries until the symbolic factorization
   h_tile_is_diag: Optional[wp.array2d[int]] = None
   h_rhs_work: Optional[wp.array3d[float]] = None
