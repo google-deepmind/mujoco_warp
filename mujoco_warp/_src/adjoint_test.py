@@ -244,6 +244,44 @@ class AdjointTest(parameterized.TestCase):
           mjw.step(m, d, out, bc=bc)
     self.assertEmpty(called)
 
+  @parameterized.parameters("actuator_groups", "speculative", "primal_noslip", "friction_mixing")
+  def test_new_forward_options(self, option):
+    """Reject newly merged forward modes whose adjoints are not implemented."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .09"><joint name="slide" type="slide"/><geom size=".1" mass="1"/></body>
+        </worldbody>
+        <actuator><motor joint="slide"/></actuator>
+      </mujoco>
+      """,
+      nconmax=2,
+      njmax=8,
+    )
+    bc = mjw.create_backward_context(m, d)
+    out = mjw.make_data(mjm, nconmax=2, njmax=8)
+    out.qpos.fill_(wp.inf)
+    if option == "actuator_groups":
+      m.opt.disableactuator = 1
+      reason = "actuator groups"
+    elif option == "speculative":
+      m.opt.enableflags |= mjw.EnableBit.SPECULATIVE
+      reason = "speculative contacts"
+    elif option == "primal_noslip":
+      m.opt.enableflags |= mjw.EnableBit.PRIMALNOSLIP
+      reason = "primal noslip"
+    else:
+      m.opt.fricmix = mjw.FricMix.GEOMETRIC
+      m.geom_friction.requires_grad = True
+      reason = "friction mixing"
+    with self.assertRaisesRegex(NotImplementedError, reason), wp.Tape() as tape:
+      mjw.step(m, d, out, bc=bc)
+    self.assertEmpty(tape.launches)
+    self.assertIsNone(d.qpos.grad)
+    np.testing.assert_array_equal(out.qpos.numpy(), wp.inf)
+
   @parameterized.parameters("actuator_zero", "actuator_changed", "passive_changed")
   def test_gravcomp_support(self, case):
     """Actuator-routed gravcomp is rejected independently of mutable body parameters."""

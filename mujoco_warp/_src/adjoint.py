@@ -52,12 +52,14 @@ from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import DynType
 from mujoco_warp._src.types import EnableBit
+from mujoco_warp._src.types import FricMix
 from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolverType
 from mujoco_warp._src.types import TrnType
+from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import is_array_spec
@@ -132,6 +134,12 @@ def _model_supported(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
   ):
     reasons.append("non-identity actuator/control mapping (requires one control per actuator in actuator order)")
   if m.ntendon:
+    wrapping = m.wrap_type.numpy()
+    if np.any(wrapping == WrapType.SPOOL):
+      reasons.append("spool tendon wrapping")
+    wrapped = np.isin(wrapping, (WrapType.SPHERE, WrapType.CYLINDER))
+    if np.any(wrapped[:-1] & wrapped[1:]):
+      reasons.append("multi-geom tendon wrapping")
     if np.any(m.tendon_armature.numpy() != 0.0):
       reasons.append("tendon armature")
     if np.any(m.tendon_actfrclimited.numpy()):
@@ -253,6 +261,12 @@ def _assert_step_supported(m: Model):
     raise NotImplementedError("adjoint.step_backward requires solver iterations > 0")
   if m.opt.noslip_iterations > 0:
     raise NotImplementedError("adjoint.step_backward does not support the noslip solver")
+  if m.opt.enableflags & EnableBit.PRIMALNOSLIP:
+    raise NotImplementedError("adjoint.step_backward does not support primal noslip")
+  if m.nactuator and m.opt.disableactuator:
+    raise NotImplementedError("adjoint.step_backward does not support disabled actuator groups")
+  if m.geom_friction.requires_grad and m.opt.fricmix != FricMix.MAX:
+    raise NotImplementedError("geom_friction gradients require maximum friction mixing")
   if m.opt.integrator not in (IntegratorType.EULER, IntegratorType.IMPLICITFAST):
     raise NotImplementedError("adjoint.step_backward supports only Euler and implicitfast")
   if m.opt.cone not in (ConeType.ELLIPTIC, ConeType.PYRAMIDAL):
@@ -645,6 +659,8 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None, *, bc: Backward
     _assert_step_supported(m)
     _assert_model_supported(m)
     if d.naconmax and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
+      if (m.opt.enableflags & EnableBit.SPECULATIVE) and not (m.opt.disableflags & DisableBit.NATIVECCD):
+        raise NotImplementedError("adjoint.step_backward does not support speculative contacts")
       if m.callback.contactfilter:
         raise NotImplementedError("adjoint.step_backward does not support the contactfilter callback")
       collision_adjoint.assert_collision_supported(m)
