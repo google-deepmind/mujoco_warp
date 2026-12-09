@@ -6644,6 +6644,29 @@ class ProximalSolverTest(parameterized.TestCase):
       M_tile_offdiag=wp.array(nat_offdiag, dtype=int),
     )
 
+  def _assert_h_perm_solve_parity(
+    self,
+    m_p: types.Model,
+    m_n: types.Model,
+    d_p: mjw.Data,
+    d_n: mjw.Data,
+    inplace_cholesky: bool = False,
+    clear_warmstart: bool = False,
+  ):
+    for d_cur in (d_p, d_n):
+      if clear_warmstart:
+        d_cur.qacc_warmstart.zero_()
+      d_cur.qacc.fill_(wp.inf)
+      d_cur.qfrc_constraint.fill_(wp.inf)
+    ctx_p = solver.create_solver_context(m_p, d_p, inplace_cholesky=inplace_cholesky)
+    ctx_n = solver.create_solver_context(m_n, d_n, inplace_cholesky=inplace_cholesky)
+    solver._solve(m_p, d_p, ctx_p)
+    solver._solve(m_n, d_n, ctx_n)
+    qacc_scale = max(1.0, float(np.abs(d_n.qacc.numpy()).max()))
+    np.testing.assert_allclose(d_p.qacc.numpy(), d_n.qacc.numpy(), rtol=1e-4, atol=1e-4 * qacc_scale)
+    qfrc_scale = max(1.0, float(np.abs(d_n.qfrc_constraint.numpy()).max()))
+    np.testing.assert_allclose(d_p.qfrc_constraint.numpy(), d_n.qfrc_constraint.numpy(), rtol=1e-4, atol=1e-4 * qfrc_scale)
+
   @parameterized.parameters(1, 2)
   def test_newton_h_perm_parity_discrete_elliptic(self, nworld: int):
     """Permuted sparse-tile Newton matches unpermuted for discrete/elliptic and mjw.step."""
@@ -6696,19 +6719,9 @@ class ProximalSolverTest(parameterized.TestCase):
 
     # Compare direct solver solve for both inplace_cholesky=True and False.
     for inplace_cholesky in (True, False):
-      d_p = _make_batched_data()
-      d_n = _make_batched_data()
-      for d_cur in (d_p, d_n):
-        d_cur.qacc.fill_(wp.inf)
-        d_cur.qfrc_constraint.fill_(wp.inf)
-      ctx_p = solver.create_solver_context(m, d_p, inplace_cholesky=inplace_cholesky)
-      ctx_n = solver.create_solver_context(m_unperm, d_n, inplace_cholesky=inplace_cholesky)
-      solver._solve(m, d_p, ctx_p)
-      solver._solve(m_unperm, d_n, ctx_n)
-      qacc_scale = max(1.0, float(np.abs(d_n.qacc.numpy()).max()))
-      np.testing.assert_allclose(d_p.qacc.numpy(), d_n.qacc.numpy(), rtol=1e-4, atol=1e-4 * qacc_scale)
-      qfrc_scale = max(1.0, float(np.abs(d_n.qfrc_constraint.numpy()).max()))
-      np.testing.assert_allclose(d_p.qfrc_constraint.numpy(), d_n.qfrc_constraint.numpy(), rtol=1e-4, atol=1e-4 * qfrc_scale)
+      self._assert_h_perm_solve_parity(
+        m, m_unperm, _make_batched_data(), _make_batched_data(), inplace_cholesky=inplace_cholesky
+      )
 
     # Check eff_solve_newton parity under discrete integrator.
     qacc_p = wp.full_like(d_perm.qacc_smooth, wp.inf)
@@ -6759,19 +6772,8 @@ class ProximalSolverTest(parameterized.TestCase):
     # Direct pyramidal solve parity (clear warmstart so incremental updates and skip_unchanged run).
     d_p = mjw.put_data(mjm, mjd)
     d_n = mjw.put_data(mjm, mjd)
-    for d_cur in (d_p, d_n):
-      d_cur.qacc_warmstart.zero_()
-      d_cur.qacc.fill_(wp.inf)
-      d_cur.qfrc_constraint.fill_(wp.inf)
-    ctx_p = solver.create_solver_context(m, d_p, inplace_cholesky=False)
-    ctx_n = solver.create_solver_context(m_unperm, d_n, inplace_cholesky=False)
-    solver._solve(m, d_p, ctx_p)
-    solver._solve(m_unperm, d_n, ctx_n)
+    self._assert_h_perm_solve_parity(m, m_unperm, d_p, d_n, clear_warmstart=True)
     self.assertTrue(np.all(d_p.solver_niter.numpy() > 1))
-    qacc_scale = max(1.0, float(np.abs(d_n.qacc.numpy()).max()))
-    np.testing.assert_allclose(d_p.qacc.numpy(), d_n.qacc.numpy(), rtol=1e-4, atol=1e-4 * qacc_scale)
-    qfrc_scale = max(1.0, float(np.abs(d_n.qfrc_constraint.numpy()).max()))
-    np.testing.assert_allclose(d_p.qfrc_constraint.numpy(), d_n.qfrc_constraint.numpy(), rtol=1e-4, atol=1e-4 * qfrc_scale)
 
     # solve_compact disables h_perm cleanly when nvmax < nv with sleeping trees.
     m_det = dataclasses.replace(m, opt=dataclasses.replace(m.opt, deterministic=types.DeterminismType.ATOMICS))
@@ -6800,17 +6802,7 @@ class ProximalSolverTest(parameterized.TestCase):
     d_sp = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
     d_sn = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
     self.assertTrue(np.any(d_sp.tree_awake.numpy() == 0))
-    for d_cur in (d_sp, d_sn):
-      d_cur.qacc.fill_(wp.inf)
-      d_cur.qfrc_constraint.fill_(wp.inf)
-    ctx_sp = solver.create_solver_context(m_ds, d_sp, inplace_cholesky=False)
-    ctx_sn = solver.create_solver_context(m_ds_unperm, d_sn, inplace_cholesky=False)
-    solver._solve(m_ds, d_sp, ctx_sp)
-    solver._solve(m_ds_unperm, d_sn, ctx_sn)
-    qacc_scale = max(1.0, float(np.abs(d_sn.qacc.numpy()).max()))
-    np.testing.assert_allclose(d_sp.qacc.numpy(), d_sn.qacc.numpy(), rtol=1e-4, atol=1e-4 * qacc_scale)
-    qfrc_scale = max(1.0, float(np.abs(d_sn.qfrc_constraint.numpy()).max()))
-    np.testing.assert_allclose(d_sp.qfrc_constraint.numpy(), d_sn.qfrc_constraint.numpy(), rtol=1e-4, atol=1e-4 * qfrc_scale)
+    self._assert_h_perm_solve_parity(m_ds, m_ds_unperm, d_sp, d_sn)
 
 
 if __name__ == "__main__":

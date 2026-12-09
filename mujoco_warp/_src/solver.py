@@ -4126,17 +4126,12 @@ def _add_flexcon_metric_dense_blocks(
             # efm_con_dof is sorted ascending and q <= p, so c1 <= c2 (upper triangle of h_out)
             c1 = efm_con_dof_in[rep, q]
             c2 = efm_con_dof_in[rep, p]
+            active = True
             if wp.static(ENABLE_SLEEP):
-              if not (
+              active = not (
                 _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1) or _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2)
-              ):
-                if wp.static(PERMUTED):
-                  p1 = h_perm[c1]
-                  p2 = h_perm[c2]
-                  wp.atomic_add(h_out, worldid, wp.min(p1, p2), wp.max(p1, p2), val)
-                else:
-                  wp.atomic_add(h_out, worldid, c1, c2, val)
-            else:
+              )
+            if active:
               if wp.static(PERMUTED):
                 p1 = h_perm[c1]
                 p2 = h_perm[c2]
@@ -4202,18 +4197,13 @@ def _add_flexcon_metric_dense(
               if val != 0.0:
                 c1 = efm_con_dof_in[rowid, q]
                 c2 = efm_con_dof_in[rowid, p]
+                active = True
                 if wp.static(ENABLE_SLEEP):
-                  if not (
+                  active = not (
                     _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1)
                     or _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2)
-                  ):
-                    if wp.static(PERMUTED):
-                      p1 = h_perm[c1]
-                      p2 = h_perm[c2]
-                      wp.atomic_add(h_out, worldid, wp.min(p1, p2), wp.max(p1, p2), val)
-                    else:
-                      wp.atomic_add(h_out, worldid, c1, c2, val)
-                else:
+                  )
+                if active:
                   if wp.static(PERMUTED):
                     p1 = h_perm[c1]
                     p2 = h_perm[c2]
@@ -5299,7 +5289,7 @@ def _unpermute_h_solution_newton(skip_noflip: bool = False):
   return kernel
 
 
-@wp.kernel(module="unique", enable_backward=False)
+@wp.kernel
 def _unpermute_h_solution(
   # Model:
   h_perm: wp.array[int],
@@ -5317,6 +5307,11 @@ def _update_gradient_cholesky_blocked_sparse_tiles(
   tile_size: int, matrix_size: int, vector_size: int, compute_sums: bool = True
 ):
   COMPUTE_SUMS = compute_sums
+  factor_solve = (
+    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size)
+    if compute_sums
+    else create_blocked_cholesky_sparse_tiles_factorize_solve_func(tile_size, matrix_size, vector_size)
+  )
 
   @wp.kernel(
     module="unique",
@@ -5340,37 +5335,24 @@ def _update_gradient_cholesky_blocked_sparse_tiles(
     ctx_newton_decrement_out: wp.array[float],
   ):
     worldid = wp.tid()
-    TILE_SIZE = wp.static(tile_size)
 
     if ctx_done_in[worldid]:
       return
 
+    sums = factor_solve(
+      ctx_h_in[worldid],
+      ctx_grad_in[worldid],
+      ctx_rhs_work_in[worldid],
+      ctx_row_mask_in[worldid],
+      ctx_col_mask_in[worldid],
+      ctx_tile_is_diag_in[worldid],
+      matrix_size,
+      ctx_hfactor[worldid],
+      ctx_search_out[worldid],
+    )
     if wp.static(COMPUTE_SUMS):
-      sums = wp.static(create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
-        ctx_h_in[worldid],
-        ctx_grad_in[worldid],
-        ctx_rhs_work_in[worldid],
-        ctx_row_mask_in[worldid],
-        ctx_col_mask_in[worldid],
-        ctx_tile_is_diag_in[worldid],
-        matrix_size,
-        ctx_hfactor[worldid],
-        ctx_search_out[worldid],
-      )
       ctx_search_dot_out[worldid] = sums[0]
       ctx_newton_decrement_out[worldid] = sums[1]
-    else:
-      wp.static(create_blocked_cholesky_sparse_tiles_factorize_solve_func(TILE_SIZE, matrix_size, vector_size))(
-        ctx_h_in[worldid],
-        ctx_rhs_work_in[worldid],
-        ctx_rhs_work_in[worldid],
-        ctx_row_mask_in[worldid],
-        ctx_col_mask_in[worldid],
-        ctx_tile_is_diag_in[worldid],
-        matrix_size,
-        ctx_hfactor[worldid],
-        ctx_search_out[worldid],
-      )
 
   return kernel
 
@@ -5386,6 +5368,16 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
   """Blocked sparse-tile Cholesky that skips factorization when no constraints changed."""
   SKIP_NOFLIP = skip_noflip
   COMPUTE_SUMS = compute_sums
+  factor_solve = (
+    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size)
+    if compute_sums
+    else create_blocked_cholesky_sparse_tiles_factorize_solve_func(tile_size, matrix_size, vector_size)
+  )
+  solve_only = (
+    create_blocked_cholesky_sparse_tiles_solve_newton_func(tile_size, matrix_size, vector_size)
+    if compute_sums
+    else create_blocked_cholesky_sparse_tiles_solve_func(tile_size, matrix_size, vector_size)
+  )
 
   @wp.kernel(
     module="unique",
@@ -5411,7 +5403,6 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
     ctx_newton_decrement_out: wp.array[float],
   ):
     worldid = wp.tid()
-    TILE_SIZE = wp.static(tile_size)
 
     if ctx_done_in[worldid]:
       return
@@ -5420,56 +5411,32 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
       if state_changed_count_in[worldid] == 0:
         return
 
+    if quad_changed_count_in[worldid] > 0:
+      sums = factor_solve(
+        ctx_h_in[worldid],
+        ctx_grad_in[worldid],
+        ctx_rhs_work_in[worldid],
+        ctx_row_mask_in[worldid],
+        ctx_col_mask_in[worldid],
+        ctx_tile_is_diag_in[worldid],
+        matrix_size,
+        ctx_hfactor[worldid],
+        ctx_search_out[worldid],
+      )
+    else:
+      sums = solve_only(
+        ctx_hfactor[worldid],
+        ctx_grad_in[worldid],
+        ctx_rhs_work_in[worldid],
+        ctx_row_mask_in[worldid],
+        ctx_col_mask_in[worldid],
+        ctx_tile_is_diag_in[worldid],
+        matrix_size,
+        ctx_search_out[worldid],
+      )
     if wp.static(COMPUTE_SUMS):
-      if quad_changed_count_in[worldid] > 0:
-        sums = wp.static(create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
-          ctx_h_in[worldid],
-          ctx_grad_in[worldid],
-          ctx_rhs_work_in[worldid],
-          ctx_row_mask_in[worldid],
-          ctx_col_mask_in[worldid],
-          ctx_tile_is_diag_in[worldid],
-          matrix_size,
-          ctx_hfactor[worldid],
-          ctx_search_out[worldid],
-        )
-      else:
-        sums = wp.static(create_blocked_cholesky_sparse_tiles_solve_newton_func(TILE_SIZE, matrix_size, vector_size))(
-          ctx_hfactor[worldid],
-          ctx_grad_in[worldid],
-          ctx_rhs_work_in[worldid],
-          ctx_row_mask_in[worldid],
-          ctx_col_mask_in[worldid],
-          ctx_tile_is_diag_in[worldid],
-          matrix_size,
-          ctx_search_out[worldid],
-        )
       ctx_search_dot_out[worldid] = sums[0]
       ctx_newton_decrement_out[worldid] = sums[1]
-    else:
-      if quad_changed_count_in[worldid] > 0:
-        wp.static(create_blocked_cholesky_sparse_tiles_factorize_solve_func(TILE_SIZE, matrix_size, vector_size))(
-          ctx_h_in[worldid],
-          ctx_rhs_work_in[worldid],
-          ctx_rhs_work_in[worldid],
-          ctx_row_mask_in[worldid],
-          ctx_col_mask_in[worldid],
-          ctx_tile_is_diag_in[worldid],
-          matrix_size,
-          ctx_hfactor[worldid],
-          ctx_search_out[worldid],
-        )
-      else:
-        wp.static(create_blocked_cholesky_sparse_tiles_solve_func(TILE_SIZE, matrix_size, vector_size))(
-          ctx_hfactor[worldid],
-          ctx_rhs_work_in[worldid],
-          ctx_rhs_work_in[worldid],
-          ctx_row_mask_in[worldid],
-          ctx_col_mask_in[worldid],
-          ctx_tile_is_diag_in[worldid],
-          matrix_size,
-          ctx_search_out[worldid],
-        )
 
   return kernel
 

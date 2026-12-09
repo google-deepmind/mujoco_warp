@@ -16,7 +16,6 @@
 import copy
 import dataclasses
 import warnings
-from collections import deque
 from math import lcm
 from typing import Any, Optional, Sequence
 
@@ -2559,6 +2558,18 @@ def _compute_h_perm(
           extra_u.append(db)
           extra_v.append(da)
 
+  def _add_body_pair_clique(b0: int, b1: int):
+    dofs_set: set[int] = set()
+    for b in (b0, b1):
+      b = int(mjm.body_weldid[b]) if b > 0 else 0
+      if b > 0 and int(mjm.body_dofnum[b]) > 0:
+        d_idx = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
+        while d_idx >= 0:
+          dofs_set.add(d_idx)
+          d_idx = int(mjm.dof_parentid[d_idx])
+    if len(dofs_set) > 1:
+      _add_clique(list(dofs_set))
+
   ten_colind = mjm.ten_J_colind.reshape(-1) if mjm.ntendon > 0 else np.zeros(0, dtype=np.int32)
   for t in range(mjm.ntendon):
     if (mjm.tendon_stiffness[t] > 0.0 or mjm.tendon_damping[t] > 0.0) and int(mjm.ten_J_rownnz[t]) > 1:
@@ -2614,16 +2625,7 @@ def _compute_h_perm(
             continue
           b0 = int(mjm.flex_vertbodyid[vadr + int(mjm.flex_edge[e, 0])])
           b1 = int(mjm.flex_vertbodyid[vadr + int(mjm.flex_edge[e, 1])])
-          dofs = []
-          for b in (b0, b1):
-            b = int(mjm.body_weldid[b]) if b > 0 else 0
-            if b > 0 and int(mjm.body_dofnum[b]) > 0:
-              d_idx = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
-              while d_idx >= 0:
-                dofs.append(d_idx)
-                d_idx = int(mjm.dof_parentid[d_idx])
-          if len(dofs) > 1:
-            _add_clique(dofs)
+          _add_body_pair_clique(b0, b1)
       elif et == int(mujoco.mjtEq.mjEQ_JOINT):
         j1, j2 = int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])
         if j1 >= 0 and j2 >= 0:
@@ -2636,16 +2638,7 @@ def _compute_h_perm(
         o1, o2 = int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])
         b1 = int(mjm.site_bodyid[o1]) if is_site and o1 >= 0 else o1
         b2 = int(mjm.site_bodyid[o2]) if is_site and o2 >= 0 else o2
-        dofs_set: set[int] = set()
-        for b in (b1, b2):
-          b = int(mjm.body_weldid[b]) if b > 0 else 0
-          if b > 0 and int(mjm.body_dofnum[b]) > 0:
-            d_idx = int(mjm.body_dofadr[b] + mjm.body_dofnum[b] - 1)
-            while d_idx >= 0:
-              dofs_set.add(d_idx)
-              d_idx = int(mjm.dof_parentid[d_idx])
-        if len(dofs_set) > 1:
-          _add_clique(list(dofs_set))
+        _add_body_pair_clique(b1, b2)
       elif et == int(mujoco.mjtEq.mjEQ_TENDON):
         dofs_set = set()
         for t in (int(mjm.eq_obj1id[eq]), int(mjm.eq_obj2id[eq])):
@@ -2727,15 +2720,16 @@ def _compute_h_perm(
       root = next_root
 
     vis[root] = True
-    q = deque([root])
-    while q:
-      u = q.popleft()
-      seq.append(u)
+    head = len(seq)
+    seq.append(root)
+    while head < len(seq):
+      u = seq[head]
+      head += 1
       nbrs = [v for v in adj[u] if not vis[v]]
       nbrs.sort(key=lambda v: (len(adj[v]), v))
       for v in nbrs:
         vis[v] = True
-        q.append(v)
+        seq.append(v)
 
   def _expand(order: list[int]) -> tuple[np.ndarray, np.ndarray]:
     invperm = np.empty(nv, dtype=np.int32)
@@ -2762,7 +2756,7 @@ def _compute_h_perm(
   else:
     best_gemm, best_perm, best_invperm = gemm_f, perm_f, invperm_f
 
-  if best_gemm * 100 <= 85 * gemm_nat and best_gemm < gemm_nat:
+  if best_gemm * 100 <= 85 * gemm_nat:
     return best_perm, best_invperm, True
   return ident, ident, False
 
