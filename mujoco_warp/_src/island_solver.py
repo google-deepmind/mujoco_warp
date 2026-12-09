@@ -2208,14 +2208,13 @@ def _megakernel(width: int, ls_iterations: int, warn_overflow: int, wide: bool, 
                     stage_rows[nstage, c] = value
                   nstage += 1
                 if nstage == wp.static(STAGE) or (r == nrow - 1 and nstage > 0):
-                  for k in range(nstage, wp.static(STAGE)):
-                    stage_sign[k] = 0.0
                   _sync()
                   for entry in range(lane, n * (n + 1) // 2, lanes):
                     i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
                     j = entry - i * (i + 1) // 2
                     delta = float(0.0)
-                    for k in range(wp.static(STAGE)):
+                    # only the rows staged now: the others hold an earlier group's
+                    for k in range(nstage):
                       delta += stage_sign[k] * stage_rows[k, i] * stage_rows[k, j]
                     rc = _pool_rc(tilebase, ntile, i, j)
                     H_out[worldid, rc[0], rc[1]] += delta
