@@ -1622,6 +1622,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: IslandContext, g: island.Gro
       dim=(d.nworld, groups_per_world, threads_per_group),
       inputs=[
         m.opt.impratio_invsqrt,
+        m.h_perm,
         d.contact.friction,
         d.contact.dim,
         d.efc.id,

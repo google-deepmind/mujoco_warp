@@ -906,10 +906,11 @@ class SupportTest(parameterized.TestCase):
       inputs=[done, tile_nz, nefc, nefc],
       outputs=[row_mask, col_mask, tile_is_diag],
     )
+    h_invperm = wp.empty(0, dtype=int)
     wp.launch(
       mjwarp._src.solver._prepare_h_rhs_work(tile_size, nv, False, False),
       dim=(nworld, nv_pad),
-      inputs=[done, grad, h, tile_is_diag, nefc, nefc],
+      inputs=[h_invperm, done, grad, h, tile_is_diag, nefc, nefc],
       outputs=[hfactor, rhs_work],
     )
 
@@ -1011,7 +1012,7 @@ class SupportTest(parameterized.TestCase):
     wp.launch(
       mjwarp._src.solver._prepare_h_rhs_work(tile_size, nv, True, False),
       dim=(nworld, nv_pad),
-      inputs=[done, grad2, h, tile_is_diag, zero_changed, nefc],
+      inputs=[h_invperm, done, grad2, h, tile_is_diag, zero_changed, nefc],
       outputs=[hfactor, rhs_work],
     )
     search_solve = wp.zeros((nworld, nv), dtype=float)
