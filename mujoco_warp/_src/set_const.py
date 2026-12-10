@@ -466,20 +466,19 @@ def _set_length_range(
   index: int,
   actuator_lengthrange_out: wp.array2d[wp.vec2],
 ):
-  worldid, actid = wp.tid()
-  if index >= 0 and actid != index:
-    return
+  worldid, tid = wp.tid()
+  # with index >= 0 the launch has a single actuator thread
+  actid = wp.where(index >= 0, index, tid)
 
   trntype = actuator_trntype[actid]
-  id0 = actuator_trnid[actid][0]
-  gear0 = actuator_gear[worldid % actuator_gear.shape[0], actid][0]
-
   rng = wp.vec2(0.0, 0.0)
   if trntype == TrnType.JOINT or trntype == TrnType.JOINTINPARENT:
+    id0 = actuator_trnid[actid][0]
     if not jnt_limited[id0]:
       return
     rng = jnt_range[worldid % jnt_range.shape[0], id0]
   elif trntype == TrnType.TENDON:
+    id0 = actuator_trnid[actid][0]
     if ntendon == 0 or not tendon_limited[id0]:
       return
     rng = tendon_range[worldid % tendon_range.shape[0], id0]
@@ -487,6 +486,7 @@ def _set_length_range(
     # no limit to copy: keep the existing range (for example, the compiled range of a muscle)
     return
 
+  gear0 = actuator_gear[worldid % actuator_gear.shape[0], actid][0]
   if gear0 > 0.0:
     lr = wp.vec2(rng[0] * gear0, rng[1] * gear0)
   else:
@@ -832,7 +832,7 @@ def set_length_range(m: types.Model, d: types.Data, index: int = -1):
   # launch over the batch of actuator_lengthrange, which can be smaller than nworld
   wp.launch(
     _set_length_range,
-    dim=(m.actuator_lengthrange.shape[0], m.nactuator),
+    dim=(m.actuator_lengthrange.shape[0], 1 if index >= 0 else m.nactuator),
     inputs=[
       m.actuator_trntype,
       m.actuator_trnid,
