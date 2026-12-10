@@ -2826,11 +2826,53 @@ def _nvmax_pad(nvmax: int) -> int:
   return ((n + t - 1) // t) * t if n <= types.H_ONE_TILE_MAX else ((n + t) // t) * t
 
 
+def _estimate_broadphase_pairs(mjm: mujoco.MjModel, mjd: mujoco.MjData, capacity: int) -> int:
+  """Estimate an upper bound for rigid contact pairs at the supplied poses."""
+  if mjm.ngeom * (mjm.ngeom - 1) // 2 <= capacity:
+    return 0
+  if mjm.opt.disableflags & (types.DisableBit.CONSTRAINT | types.DisableBit.CONTACT):
+    return 0
+  # A fresh MjData may not have had kinematics computed yet. Do not count
+  # all geoms as overlapping at the origin in that case.
+  if not np.any(mjd.geom_xmat):
+    return 0
+
+  geom1, geom2, pairid = _nxn_pairid_contact(mjm)
+  # Match the device's default sphere filter; omitting the OBB filter
+  # deliberately overestimates candidate pairs. Count plane pairs
+  # conservatively as well. Bound temporary vector storage for large models.
+  xpos = mjd.geom_xpos.astype(np.float32)
+  radius = mjm.geom_rbound.astype(np.float32)
+  margins = (mjm.geom_margin + mjm.geom_gap).astype(np.float32)
+  pair_margins = (mjm.pair_margin + mjm.pair_gap).astype(np.float32)
+  count = 0
+  for start in range(0, len(pairid), 65536):
+    end = start + 65536
+    keep = pairid[start:end] >= -1
+    g1 = geom1[start:end][keep]
+    g2 = geom2[start:end][keep]
+    ids = pairid[start:end][keep]
+    margin = margins[g1] + margins[g2]
+    explicit = ids >= 0
+    margin[explicit] = pair_margins[ids[explicit]]
+    bound = radius[g1] + radius[g2] + margin
+    delta = xpos[g2] - xpos[g1]
+    dist_sq = np.einsum("ij,ij->i", delta, delta)
+    # A small allowance covers float32 evaluation differences at the boundary.
+    overlap = dist_sq <= bound * bound * (1.0 + 8.0 * np.finfo(np.float32).eps)
+    count += np.count_nonzero(overlap | (radius[g1] == 0) | (radius[g2] == 0))
+  return int(count)
+
+
 def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None, nv: Optional[int] = None) -> int:
   """Returns a default guess for an ideal nconmax given a Model and optional Data.
 
   This guess is based off a very simple heuristic, and may need to be manually raised if MJWarp
   reports ncon overflow, or lowered in order to get the very best performance.
+  With initialized Data, include a conservative estimate of rigid broad-phase
+  contact pairs at the supplied poses. Overlapping initial bounds can produce
+  a large default, especially because the total allocation scales with nworld.
+  Pass an explicit nconmax (or naconmax) to control the allocation.
   """
   valid_sizes = (2 + (np.arange(19) % 2)) * (2 ** (np.arange(19) // 2 + 3))  # 16, 24, 32, 48, ... 8192
   has_sdf = (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any()
@@ -2843,6 +2885,8 @@ def _default_nconmax(mjm: mujoco.MjModel, mjd: Optional[mujoco.MjData] = None, n
     flex_ncon = 256 * has_flex
   nv_eff = mjm.nv if nv is None else nv
   nconmax = max(nv_eff * 0.35 * (mjm.nhfield > 0) * 10 + 45, flex_ncon, 64 * has_sdf, mjd.ncon if mjd else 0)
+  if mjd is not None:
+    nconmax = max(nconmax, _estimate_broadphase_pairs(mjm, mjd, int(nconmax)))
   if nconmax > valid_sizes[-1]:
     return int(nconmax)
   return int(valid_sizes[np.searchsorted(valid_sizes, nconmax)])
@@ -3796,6 +3840,10 @@ def put_data(
     nworld: The number of worlds.
     nconmax: Number of contacts to allocate per world.  Contacts exist in large
              heterogenous arrays: one world may have more than nconmax contacts.
+             By default, initialized poses contribute a conservative rigid
+             broad-phase pair estimate. Many overlapping bounds can increase
+             memory use substantially in batched runs; set nconmax or naconmax
+             explicitly to control capacity.
     nccdmax: Number of CCD contacts to allocate per world. Same semantics as nconmax.
     njmax: Number of constraints to allocate per world.  Constraint arrays are
            batched by world: no world may have more than njmax constraints.
