@@ -23,6 +23,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import DisableBit
+from mujoco_warp import EnableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import sort
 from mujoco_warp._src import util_pkg
@@ -666,6 +667,72 @@ class SensorTest(parameterized.TestCase):
     mujoco.mj_energyVel(mjm, mjd)
     mjw.energy_vel(m, d)
     _assert_eq(d.energy.numpy()[0][1], mjd.energy[1], "kinetic energy")
+
+  @parameterized.product(nworld=(1, 2), energy=(0, EnableBit.ENERGY))
+  def test_energy_vel_zero_nv(self, nworld, energy):
+    """Tests kinetic energy and e_kinetic sensor are zero when nv == 0."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body mocap="true" pos="0 0 1">
+            <geom type="sphere" size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <e_potential/>
+          <e_kinetic/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.enableflags": energy},
+    )
+    self.assertEqual(m.nv, 0)
+
+    mjds = [mjd]
+    if nworld == 2:
+      mocap_pos = d.mocap_pos.numpy()
+      mocap_pos[1, 0, 2] = 2.0
+      d.mocap_pos.assign(mocap_pos)
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.mocap_pos[:] = mocap_pos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.energy.fill_(wp.inf)
+    d.sensordata.fill_(wp.inf)
+
+    mjw.forward(m, d)
+
+    sensordata = d.sensordata.numpy()
+    self.assertTrue(np.all(np.isfinite(sensordata)))
+    for w in range(nworld):
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_w{w}")
+    if energy:
+      energy_np = d.energy.numpy()
+      self.assertTrue(np.all(np.isfinite(energy_np)))
+      for w in range(nworld):
+        _assert_eq(energy_np[w], mjds[w].energy, f"energy_w{w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+    d.energy.fill_(wp.inf)
+    mjw.energy_pos(m, d)
+    mjw.energy_vel(m, d)
+    energy_np = d.energy.numpy()
+    self.assertTrue(np.all(np.isfinite(energy_np)))
+    for w in range(nworld):
+      _assert_eq(energy_np[w], mjds[w].energy, f"direct_energy_w{w}")
+
+    if energy:
+      d.energy.fill_(wp.inf)
+      m.opt.disableflags |= DisableBit.SENSOR
+      mjw.forward(m, d)
+      energy_np = d.energy.numpy()
+      self.assertTrue(np.all(np.isfinite(energy_np)))
+      for w in range(nworld):
+        _assert_eq(energy_np[w], mjds[w].energy, f"energy_nosensor_w{w}")
 
   @parameterized.parameters(
     'type="capsule" size=".1 .1" euler="0 89 89"',
