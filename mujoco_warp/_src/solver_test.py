@@ -7407,6 +7407,21 @@ class ProximalSolverTest(parameterized.TestCase):
     )
     self.assertFalse(solver.use_eff_solve_newton(m_nopass, d_nopass))
 
+    # Cover nv > _SPARSE_BLOCK_CHOLESKY_DIM routing (2D flex, nworld <= 16, and M_tile_full).
+    for has_2d_flex, m_tile_full, nworld, expected in (
+      (True, False, 1, True),
+      (True, False, 17, True),
+      (False, False, 16, True),
+      (False, False, 17, False),
+      (True, True, 1, False),
+      (False, True, 16, False),
+    ):
+      with self.subTest(has_2d_flex=has_2d_flex, M_tile_full=m_tile_full, nworld=nworld):
+        m_case = dataclasses.replace(
+          m, nv=solver._SPARSE_BLOCK_CHOLESKY_DIM + 1, has_2d_flex=has_2d_flex, M_tile_full=m_tile_full
+        )
+        self.assertEqual(solver.use_eff_solve_newton(m_case, dataclasses.replace(d, nworld=nworld)), expected)
+
 
 if __name__ == "__main__":
   wp.init()
