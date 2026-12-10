@@ -23,6 +23,7 @@ from mujoco_warp._src.collision_core import contact_params
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import hillclimb_hull
 from mujoco_warp._src.collision_core import mesh_extrema_index
+from mujoco_warp._src.collision_core import mesh_outline_support
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_primitive_core import box_box
 from mujoco_warp._src.collision_primitive_core import capsule_box
@@ -146,6 +147,7 @@ def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin
 
   if vertindex < 0:
     return contact_dist, contact_pos, plane_normal
+  vertindex = mesh_outline_support(convex, local_dir, vertindex)
 
   v0 = convex.pos + convex.rot @ convex.vert[convex.vertadr + vertindex]
   dist0 = wp.dot(plane_normal, v0 - plane_pos)

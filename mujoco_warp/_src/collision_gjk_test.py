@@ -22,6 +22,7 @@ from mujoco_warp import Data
 from mujoco_warp import GeomType
 from mujoco_warp import Model
 from mujoco_warp import test_data
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import mesh_extrema_index
 from mujoco_warp._src.collision_gjk import ccd
@@ -1723,6 +1724,154 @@ class GJKTest(parameterized.TestCase):
       np.testing.assert_allclose(direction, [0.0, 0.0, 1.0], atol=1e-5)
       self.assertAlmostEqual(pos[i][2], -0.005, places=5)
 
+
+  # slab whose top and bottom center vertices (8, 9) are offset by 1e-5, so they are interior to the
+  # merged top and bottom polygons; a dummy mesh before it gives non-zero mesh addresses
+  _DOMED_SLAB = """
+    <mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>
+    <mesh name="domed" vertex="-0.1 -0.1 0  0.1 -0.1 0  0.1 0.1 0  -0.1 0.1 0
+                               -0.1 -0.1 0.04  0.1 -0.1 0.04  0.1 0.1 0.04  -0.1 0.1 0.04
+                               0 0 -0.00001  0 0 0.04001"/>
+  """
+  _DUMMY_GEOM = '<geom type="mesh" mesh="dummy" pos="0 0 2" contype="0" conaffinity="0"/>'
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_mesh_support_interior_vertex(self):
+    """Test mesh support replaces vertices interior to merged polygons with the polygon outline."""
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>{self._DOMED_SLAB}</asset>
+        <worldbody>
+          <geom type="mesh" mesh="domed"/>
+          {self._DUMMY_GEOM}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    vertadr = mjm.mesh_vertadr[1]
+    self.assertGreater(vertadr, 0)
+    self.assertGreater(mjm.mesh_graphadr[1], 0)
+    self.assertEqual(mjm.mesh_polymapnum[vertadr + 8], 1)
+    self.assertEqual(mjm.mesh_polymapnum[vertadr + 9], 1)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _support_kernel(
+      # Model:
+      mesh_vertadr: wp.array[int],
+      mesh_vertnum: wp.array[int],
+      mesh_graphadr: wp.array[int],
+      mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
+      mesh_vert: wp.array[wp.vec3],
+      mesh_graph: wp.array[int],
+      mesh_hullblk: wp.array[wp.vec2i],
+      mesh_hulledge_vert: wp.array[vec12],
+      mesh_hulledge_id: wp.array[wp.vec4i],
+      mesh_polynum: wp.array[int],
+      mesh_polyadr: wp.array[int],
+      mesh_polyvertadr: wp.array[int],
+      mesh_polyvertnum: wp.array[int],
+      mesh_polyvert: wp.array[int],
+      mesh_polymapadr: wp.array[int],
+      mesh_polymapnum: wp.array[int],
+      mesh_polymap: wp.array[int],
+      # In:
+      dirs: wp.array[wp.vec3],
+      # Out:
+      vertex_index_out: wp.array2d[int],
+    ):
+      dirid, exhaustive = wp.tid()
+      geom = Geom()
+      geom.pos = wp.vec3(0.0)
+      geom.rot = wp.identity(n=3, dtype=float)
+      geom.dataid = 1
+      geom.vertadr = mesh_vertadr[1]
+      geom.vertnum = mesh_vertnum[1]
+      geom.extrema = mesh_extrema
+      geom.vert = mesh_vert
+      geom.graphadr = wp.where(exhaustive == 1, -1, mesh_graphadr[1])
+      geom.graph = mesh_graph
+      geom.hullvertadr = mesh_hullvertadr[1]
+      geom.hullblk = mesh_hullblk
+      geom.hulledge_vert = mesh_hulledge_vert
+      geom.hulledge_id = mesh_hulledge_id
+      geom.mesh_polynum = mesh_polynum[1]
+      geom.mesh_polyadr = mesh_polyadr[1]
+      geom.mesh_polyvertadr = mesh_polyvertadr
+      geom.mesh_polyvertnum = mesh_polyvertnum
+      geom.mesh_polyvert = mesh_polyvert
+      geom.mesh_polymapadr = mesh_polymapadr
+      geom.mesh_polymapnum = mesh_polymapnum
+      geom.mesh_polymap = mesh_polymap
+      geom.index = -1
+      sp = support(geom, GeomType.MESH, dirs[dirid])
+      vertex_index_out[dirid, exhaustive] = sp.vertex_index
+
+    # bottom and top directions in the mesh (inertial) frame
+    down = mjm.mesh_vert[vertadr + 8] - mjm.mesh_vert[vertadr + 9]
+    down /= np.linalg.norm(down)
+    dirs = wp.array([down, -down], dtype=wp.vec3)
+    vertex_index = wp.empty((2, 2), dtype=int)
+    wp.launch(
+      _support_kernel,
+      dim=vertex_index.shape,
+      inputs=[
+        m.mesh_vertadr,
+        m.mesh_vertnum,
+        m.mesh_graphadr,
+        m.mesh_hullvertadr,
+        m.mesh_extrema,
+        m.mesh_vert,
+        m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
+        m.mesh_polynum,
+        m.mesh_polyadr,
+        m.mesh_polyvertadr,
+        m.mesh_polyvertnum,
+        m.mesh_polyvert,
+        m.mesh_polymapadr,
+        m.mesh_polymapnum,
+        m.mesh_polymap,
+        dirs,
+      ],
+      outputs=[vertex_index],
+    )
+    # bottom and top corners, never the interior center vertices
+    vertex_index = vertex_index.numpy()
+    self.assertTrue(np.isin(vertex_index[0], [0, 1, 2, 3]).all())
+    self.assertTrue(np.isin(vertex_index[1], [4, 5, 6, 7]).all())
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters((-0.0001, 4), (0.000005, 0))
+  def test_domed_mesh_box_multiccd(self, height: float, expected_ncon: int):
+    """Test multiccd for a mesh on a box with merged polygons that have interior vertices."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>{self._DOMED_SLAB}</asset>
+        <worldbody>
+          <geom type="box" size="1 1 0.1" pos="0 0 -0.1"/>
+          <geom type="mesh" mesh="domed" pos="0 0 {height}"/>
+          {self._DUMMY_GEOM}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    dist, ncon, w1, w2, _ = _geom_dist(m, d, 0, 1, multiccd=True, return_all=True)
+    if expected_ncon:
+      # the bottom corners penetrate, not the interior center vertex
+      self.assertEqual(ncon, expected_ncon)
+      self.assertAlmostEqual(dist, height, places=6)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(np.abs(pos[:, :2]), 0.1, atol=1e-5)
+    else:
+      # the interior center vertex penetrates while the corners do not: the polygon is flat
+      self.assertAlmostEqual(dist, height, places=6)
 
 if __name__ == "__main__":
   wp.init()

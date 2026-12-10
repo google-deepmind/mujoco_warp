@@ -1009,6 +1009,80 @@ class CollisionTest(parameterized.TestCase):
     self._assert_plane_mesh_contacts(mjm, mjd, m, d)
     self.assertEqual(mjd.ncon, 2)
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.product(top_center=[False, True], height=[-0.00005, 0.000005])
+  def test_plane_mesh_interior_vertex(self, top_center, height):
+    """Ignores vertices interior to merged polygons (exhaustive search and hill climbing)."""
+    # slab whose bottom (and top) center vertex is offset by 1e-5, so it is interior to the merged
+    # bottom (top) polygon; the bottom corners are at the given height above the plane; a dummy mesh
+    # before it gives non-zero mesh addresses
+    top = "0 0 0.04001" if top_center else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>
+          <mesh name="domed" vertex="-0.1 -0.1 0  0.1 -0.1 0  0.1 0.1 0  -0.1 0.1 0
+                                     -0.1 -0.1 0.04  0.1 -0.1 0.04  0.1 0.1 0.04  -0.1 0.1 0.04
+                                     0 0 -0.00001 {top}"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="dummy" pos="0 0 2" contype="0" conaffinity="0"/>
+          <geom type="plane" size="5 5 1"/>
+          <body pos="0 0 {height}">
+            <freejoint/>
+            <geom type="mesh" mesh="domed"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    if height < 0:
+      # the 4 bottom corners penetrate
+      self._assert_plane_mesh_contacts(mjm, mjd, m, d)
+      self.assertEqual(mjd.ncon, 4)
+      np.testing.assert_allclose(np.abs(d.contact.pos.numpy()[:4, :2]), 0.1, atol=1e-5)
+    else:
+      # the center vertex penetrates while the corners do not: the merged polygon is flat
+      mujoco.mj_collision(mjm, mjd)
+      d.nacon.fill_(-1)
+      mjw.collision(m, d)
+      self.assertEqual(mjd.ncon, 0)
+      self.assertEqual(d.nacon.numpy()[0], 0)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(False, True)
+  def test_plane_mesh_interior_vertex_non_planar_outline(self, back):
+    """Replaces an interior support vertex with the deepest vertex of a non-planar outline."""
+    # the front polygon outline (x = 0.001, -0.002, 0, -0.002) is not planar; its interior vertex
+    # (0.003, 0, 0) penetrates by 3 mm and the deepest outline vertex (0, 0, 1) by 2 mm; the back
+    # vertex (-0.8, 0, 0) switches from exhaustive search to hill climbing
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>
+          <mesh name="diamond" vertex="0.001 0 -1  -0.002 1 0  0 0 1  -0.002 -1 0
+                                       -0.5 0 -1  -0.5 1 0  -0.5 0 1  -0.5 -1 0
+                                       0.003 0 0  {"-0.8 0 0" if back else ""}"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="dummy" pos="0 0 2" contype="0" conaffinity="0"/>
+          <geom type="plane" zaxis="-1 0 -0.002" size="5 5 1"/>
+          <body>
+            <freejoint/>
+            <geom type="mesh" mesh="diamond"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self._assert_plane_mesh_contacts(mjm, mjd, m, d)
+    self.assertEqual(mjd.ncon, 1)
+    self.assertAlmostEqual(mjd.contact.dist[0], -0.002, places=5)
+
   @parameterized.named_parameters(
     ("graph", False, 0.014, 0.0, 0.0, 0.0),
     ("exhaustive", True, 0.014, 0.0, 0.0, 0.0),
