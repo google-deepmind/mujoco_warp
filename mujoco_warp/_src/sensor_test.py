@@ -2086,6 +2086,232 @@ class SensorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
+  @parameterized.product(
+    nworld=(1, 2),
+    case=(
+      (
+        "sensor_cutoff",
+        """
+        <mujoco>
+          <worldbody>
+            <site name="s0" pos="2 0 0"/>
+          </worldbody>
+          <sensor>
+            <framepos objtype="site" objname="s0"/>
+            <framepos objtype="site" objname="s0" cutoff="1.5"/>
+          </sensor>
+        </mujoco>
+        """,
+        1,
+        0.5,
+      ),
+      (
+        "sensor_cutoff",
+        """
+        <mujoco>
+          <worldbody>
+            <site name="s0" pos="0 0 0"/>
+            <site name="s1" pos="2 0 0"/>
+          </worldbody>
+          <tendon>
+            <spatial name="t0">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+          <sensor>
+            <tendonpos tendon="t0"/>
+            <tendonpos tendon="t0" cutoff="1.5"/>
+          </sensor>
+        </mujoco>
+        """,
+        1,
+        0.5,
+      ),
+      (
+        "sensor_cutoff",
+        """
+        <mujoco>
+          <worldbody>
+            <site name="s0" pos="0 0 2" euler="180 0 0"/>
+            <geom type="plane" size="5 5 0.1"/>
+          </worldbody>
+          <sensor>
+            <rangefinder site="s0" data="dist" cutoff="1.5"/>
+          </sensor>
+        </mujoco>
+        """,
+        0,
+        0.5,
+      ),
+      (
+        "sensor_cutoff",
+        """
+        <mujoco>
+          <asset>
+            <mesh name="sensor_mesh" builtin="sphere" params="0"/>
+          </asset>
+          <worldbody>
+            <body name="sensor_body" pos="0 0 1">
+              <freejoint/>
+              <geom name="sensor_geom" type="mesh" mesh="sensor_mesh"/>
+            </body>
+            <body>
+              <geom type="box" size=".7 .7 .3"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <tactile geom="sensor_geom" mesh="sensor_mesh"/>
+          </sensor>
+        </mujoco>
+        """,
+        0,
+        0.01,
+      ),
+      (
+        "sensor_cutoff",
+        """
+        <mujoco>
+          <worldbody>
+            <geom name="g0" size="0.1"/>
+            <body pos="1.2 0 0">
+              <freejoint/>
+              <geom name="g1" size="0.1"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <distance geom1="g0" geom2="g1" cutoff="2.0"/>
+            <normal geom1="g0" geom2="g1" cutoff="2.0"/>
+            <fromto geom1="g0" geom2="g1" cutoff="2.0"/>
+          </sensor>
+        </mujoco>
+        """,
+        slice(None),
+        0.5,
+      ),
+      (
+        "site_size",
+        """
+        <mujoco>
+          <worldbody>
+            <geom type="plane" size="1 1 0.1"/>
+            <body pos="0 0 0.08">
+              <freejoint/>
+              <geom size="0.1" mass="2"/>
+              <site name="s0" size="0.02"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <touch site="s0"/>
+          </sensor>
+        </mujoco>
+        """,
+        0,
+        [0.25, 0.25, 0.25],
+      ),
+      (
+        "site_size",
+        """
+        <mujoco>
+          <worldbody>
+            <site name="s0" size="0.1"/>
+            <site name="target" pos="0.2 0 0"/>
+          </worldbody>
+          <sensor>
+            <insidesite site="s0" objtype="site" objname="target"/>
+          </sensor>
+        </mujoco>
+        """,
+        0,
+        [0.3, 0.3, 0.3],
+      ),
+      (
+        "site_size",
+        """
+        <mujoco>
+          <worldbody>
+            <geom type="plane" size="10 10 0.001"/>
+            <site name="s0" type="sphere" pos="0 0 0" size="0.05"/>
+            <body pos="0.2 0 0.08">
+              <freejoint/>
+              <geom type="sphere" size="0.1"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <contact site="s0" data="found" reduce="mindist"/>
+          </sensor>
+        </mujoco>
+        """,
+        0,
+        [0.4, 0.4, 0.4],
+      ),
+      (
+        "cam_sensorsize",
+        """
+        <mujoco>
+          <worldbody>
+            <camera name="cam" resolution="100 100" sensorsize="0.01 0.01" focal="0.01 0.01"/>
+            <site name="target" pos="0.2 0.1 -1"/>
+          </worldbody>
+          <sensor>
+            <camprojection camera="cam" site="target"/>
+          </sensor>
+        </mujoco>
+        """,
+        0,
+        [0.02, 0.02],
+      ),
+      (
+        "cam_sensorsize",
+        """
+        <mujoco>
+          <worldbody>
+            <body pos="0 0 2">
+              <camera name="cam" resolution="2 2" sensorsize="0.01 0.01" focal="0.01 0.01"/>
+            </body>
+            <geom type="plane" size="10 10 0.1" euler="20 0 0"/>
+          </worldbody>
+          <sensor>
+            <rangefinder camera="cam" data="dist depth"/>
+          </sensor>
+        </mujoco>
+        """,
+        0,
+        [0.02, 0.02],
+      ),
+    ),
+  )
+  def test_batched_sensor_model_fields(self, nworld, case):
+    """Tests batched sensor_cutoff, site_size, and cam_sensorsize."""
+    field, xml, idx, world1_val = case
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, batch_sizes={field: nworld})
+    if field == "sensor_cutoff":
+      mj_arr, mjw_arr = mjm.sensor_cutoff, m.sensor_cutoff
+    elif field == "site_size":
+      mj_arr, mjw_arr = mjm.site_size, m.site_size
+    else:
+      mj_arr, mjw_arr = mjm.cam_sensorsize, m.cam_sensorsize
+
+    # Perturb world 1 so per-world sensor outputs diverge.
+    vals = np.tile(mj_arr, (nworld,) + (1,) * mj_arr.ndim)
+    if nworld == 2:
+      vals[1, idx] = world1_val
+    mjw_arr.assign(vals)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    sensordata = d.sensordata.numpy()
+
+    for w in range(nworld):
+      mj_arr[:] = vals[w]
+      mujoco.mj_forward(mjm, mjd)
+      if field == "sensor_cutoff" and idx == 1:
+        self.assertGreater(sensordata[w, 0], 1.5)
+      _assert_eq(sensordata[w], mjd.sensordata, f"{field}_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
 
 if __name__ == "__main__":
   wp.init()

@@ -3466,6 +3466,108 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(dense_moments[0], dense_moments[1]))
 
+  @parameterized.parameters(1, 2)
+  def test_spatial_tendon_pulley_wrap_prm(self, nworld):
+    """Tests batched wrap_prm scaling for spatial site, geom, and chain tendons with pulleys."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="sw0"/>
+          <site name="sw1" pos="0.5 0.2 0"/>
+          <site name="sw2" pos="0.25 0.2 0"/>
+          <geom name="sph" size="0.08" pos="0.15 0.02 0.04"/>
+          <geom name="cyl" type="cylinder" size="0.08 0.3" pos="0.5 0 0.1"/>
+          <geom name="cyl2" type="cylinder" size="0.08 0.3" pos="0.25 0 0.1"/>
+          <body pos="0.3 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size="0.05"/>
+            <site name="s0" pos="0 0 0.1"/>
+            <body pos="0.4 0 0">
+              <joint axis="0 1 0"/>
+              <geom size="0.05"/>
+              <site name="s1" pos="0 0 0.2"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t_site">
+            <site site="sw0"/>
+            <site site="s0"/>
+            <pulley divisor="2"/>
+            <site site="sw0"/>
+            <site site="s1"/>
+            <pulley divisor="3"/>
+            <site site="s0"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial name="t_geom">
+            <site site="sw0"/>
+            <geom geom="sph"/>
+            <site site="s0"/>
+            <pulley divisor="2.5"/>
+            <site site="sw0"/>
+            <geom geom="cyl" sidesite="sw1"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial name="t_chain">
+            <site site="sw0"/>
+            <site site="s0"/>
+            <pulley divisor="1.5"/>
+            <site site="sw0"/>
+            <geom geom="cyl2" sidesite="sw2"/>
+            <geom geom="cyl" sidesite="sw1"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+        <keyframe>
+          <key qpos="0.2 0.4" qvel="0.5 -0.3"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      batch_sizes={"wrap_prm": nworld, "tendon_length0": nworld, "tendon_invweight0": nworld},
+    )
+    self.assertGreater(m.wrap_chain_adr.shape[0], 0)
+
+    # Scale pulley divisors in world 1 while leaving sidesite index entries unchanged.
+    wrap_prm = np.tile(mjm.wrap_prm, (nworld, 1))
+    pulley_mask = mjm.wrap_type == mujoco.mjtWrap.mjWRAP_PULLEY
+    if nworld == 2:
+      wrap_prm[1, pulley_mask] *= 1.5
+    m.wrap_prm.assign(wrap_prm)
+
+    d.ten_length.fill_(wp.inf)
+    d.ten_J.fill_(wp.inf)
+    mjw.tendon(m, d)
+    ten_length = d.ten_length.numpy()
+    ten_J = d.ten_J.numpy()
+
+    m.tendon_length0.fill_(wp.inf)
+    m.tendon_invweight0.fill_(wp.inf)
+    mjw.set_const(m, d)
+    tendon_length0 = m.tendon_length0.numpy()
+    tendon_invweight0 = m.tendon_invweight0.numpy()
+
+    for w in range(nworld):
+      mjm.wrap_prm[:] = wrap_prm[w]
+      mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_comPos(mjm, mjd)
+      mujoco.mj_tendon(mjm, mjd)
+      _assert_eq(ten_length[w], mjd.ten_length, f"ten_length_world_{w}")
+      _assert_eq(ten_J[w], mjd.ten_J, f"ten_J_world_{w}")
+      mujoco.mj_setConst(mjm, mjd)
+      _assert_eq(tendon_length0[w], mjm.tendon_length0, f"tendon_length0_world_{w}")
+      _assert_eq(tendon_invweight0[w], mjm.tendon_invweight0, f"tendon_invweight0_world_{w}")
+
+    if nworld == 2:
+      self.assertTrue(np.all(np.abs(ten_length[0] - ten_length[1]) > 0))
+      self.assertTrue(np.all(np.any(np.abs(ten_J[0] - ten_J[1]) > 0, axis=-1)))
+      self.assertTrue(np.all(np.abs(tendon_length0[0] - tendon_length0[1]) > 0))
+      self.assertTrue(np.all(np.abs(tendon_invweight0[0] - tendon_invweight0[1]) > 0))
+
 
 if __name__ == "__main__":
   wp.init()

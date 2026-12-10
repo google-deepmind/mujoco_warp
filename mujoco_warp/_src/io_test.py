@@ -880,14 +880,22 @@ class IOTest(parameterized.TestCase):
     mjwarp.solve(m, d)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-4)
 
-  @parameterized.parameters(types.Model, types.Data, types.RenderContext)
+  @parameterized.parameters(types.Option, types.Model, types.Data, types.Constraint, types.RenderContext)
   def test_is_batched_metadata(self, dataclass_type):
     """Verify that all fields specified with 'nworld' or '*' are marked with _is_batched=True."""
-    fixture_outputs = test_data.fixture("pendula.xml")
+    mjm, _, m, d = test_data.fixture("pendula.xml")
     if dataclass_type is types.RenderContext:
-      obj = mjwarp.create_render_context(fixture_outputs[0], nworld=1)
+      obj = mjwarp.create_render_context(mjm, nworld=1)
+    elif dataclass_type is types.Option:
+      obj = m.opt
+    elif dataclass_type is types.Model:
+      obj = m
+    elif dataclass_type is types.Data:
+      obj = d
+    elif dataclass_type is types.Constraint:
+      obj = d.efc
     else:
-      obj = next(o for o in fixture_outputs if isinstance(o, dataclass_type))
+      raise ValueError(f"Unsupported dataclass_type: {dataclass_type}")
 
     for f in dataclasses.fields(dataclass_type):
       if not warp_util.is_array_spec(f.type):
@@ -2576,6 +2584,19 @@ class IOTest(parameterized.TestCase):
       if val is not None:
         expected = batch_sizes.get(f.name, 1)
         self.assertEqual(val.shape[0], expected, f"Field {f.name} does not have batch dimension {expected}")
+
+    # Verify every "*"-annotated Model field can be allocated per-world with _is_batched=True.
+    all_batched = {
+      f.name: 2
+      for f in dataclasses.fields(types.Model)
+      if warp_util.is_array_spec(f.type) and f.type.shape and f.type.shape[0] == "*"
+    }
+    m_all = mjwarp.put_model(mjm, batch_sizes=all_batched)
+    for name in all_batched:
+      val = vars(m_all)[name]
+      if val is not None:
+        self.assertEqual(val.shape[0], 2, f"Field {name} does not have batch dimension 2")
+        self.assertTrue(vars(val).get("_is_batched", False), f"Field {name} is missing _is_batched=True")
 
     red_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TEXTURE, "red")
     green_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TEXTURE, "green")

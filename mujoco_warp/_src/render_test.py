@@ -2495,6 +2495,43 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(seg[py, px_behind], [behind_id, int(mjw.ObjType.GEOM)])
     self.assertLess(depth[py, px_behind], 0.0)
 
+  @parameterized.parameters(1, 2)
+  def test_batched_cam_sensorsize(self, nworld: int):
+    """Tests batched cam_sensorsize with dynamic ray generation."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera name="cam" pos="0 0 2" resolution="32 32" sensorsize="0.01 0.01" focal="0.01 0.01"/>
+          <geom name="box" type="box" size="0.5 0.5 0.1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"cam_sensorsize": nworld},
+    )
+    sensorsize = np.tile(mjm.cam_sensorsize, (nworld, 1, 1))
+    if nworld == 2:
+      sensorsize[1, 0] = [0.04, 0.04]
+    m.cam_sensorsize.assign(sensorsize)
+
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=nworld,
+      cam_res=(32, 32),
+      render_rgb=False,
+      render_depth=False,
+      render_seg=True,
+      use_precomputed_rays=False,
+    )
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy().reshape(nworld, 32, 32, 2)[..., 0]
+    self.assertGreater(np.count_nonzero(seg[0] == 0), 0)
+    if nworld == 2:
+      # Wider sensor size widens the FOV, so the box occupies fewer pixels in world 1.
+      self.assertGreater(np.count_nonzero(seg[0] == 0), np.count_nonzero(seg[1] == 0))
+
+
 if __name__ == "__main__":
   wp.init()
   absltest.main()
