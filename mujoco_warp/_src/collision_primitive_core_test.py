@@ -1134,6 +1134,15 @@ def box_box_witness_kernel(
   feature_out[0] = feature
 
 
+def _rot(axis: int, angle_deg: float) -> np.ndarray:
+  """Returns the rotation matrix for angle_deg about coordinate axis."""
+  c, s = np.cos(np.deg2rad(angle_deg)), np.sin(np.deg2rad(angle_deg))
+  i, j = (axis + 1) % 3, (axis + 2) % 3
+  rot = np.eye(3)
+  rot[i, i], rot[i, j], rot[j, i], rot[j, j] = c, -s, s, c
+  return rot
+
+
 class BoxBoxTest(parameterized.TestCase):
   """Tests for box_box contact geometry and witness encodings."""
 

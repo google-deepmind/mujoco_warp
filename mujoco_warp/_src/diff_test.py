@@ -1035,8 +1035,36 @@ class DiffApiTest(parameterized.TestCase):
         x0[i] = xi
         np.testing.assert_allclose(grad[i], (loss_plus - loss_minus) / (2.0 * eps), rtol=1e-3, atol=1e-4)
 
+  @parameterized.parameters(False, True)
+  def test_snapshot_bindings(self, replace_container):
+    """Custom backward retains fields and nested containers across rebinding."""
+    d = dataclasses.replace(self.d, efc=dataclasses.replace(self.d.efc))
+    original_qpos, original_pos = d.qpos, d.efc.pos
+    seen = []
+    wrapped = _register(
+      lambda m, d, d_out=None: None,
+      lambda m, d, d_out=None: seen.append((d, d_out)),
+      in_fields=("qpos", "efc.pos"),
+    )
+    with wp.Tape() as tape:
+      wrapped(self.m, d, d_out=d)
+    d.qpos = wp.clone(original_qpos)
+    if replace_container:
+      d.efc = dataclasses.replace(d.efc, pos=wp.clone(original_pos))
+    else:
+      d.efc.pos = wp.clone(original_pos)
+    tape.backward()
+
+    self.assertLen(seen, 1)
+    saved, saved_out = seen[0]
+    self.assertIsNot(saved, d)
+    self.assertIs(saved, saved_out)
+    self.assertIsNot(saved.efc, d.efc)
+    self.assertIs(saved.qpos, original_qpos)
+    self.assertIs(saved.efc.pos, original_pos)
+
   def test_graph_capture(self):
-    # Native and custom rules can be captured in a CUDA graph with their backward, skipping
+    # Native and custom rules can be captured in a CUDA graph with their backward, validating
     # supported while capturing, whether the gradients were allocated by a warm-up or by the first
     # promotion inside the capture; the captured tape.zero() keeps replays from accumulating:
     calls = []
@@ -1076,7 +1104,7 @@ class DiffApiTest(parameterized.TestCase):
         wp.capture_launch(capture.graph)
       np.testing.assert_allclose(d_new.qvel.numpy(), 1.0)
       np.testing.assert_allclose(d_new.qpos.grad.numpy(), 6.0)
-    self.assertLen(calls, 2)
+    self.assertLen(calls, 6)
 
     # Nonlinear checkpoint replay in eager mode and inside a captured CUDA graph:
     def square_fn(x, y):

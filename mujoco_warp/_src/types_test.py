@@ -25,6 +25,7 @@ from absl.testing import parameterized
 
 from mujoco_warp._src.io import override_model
 from mujoco_warp._src.io import put_model
+from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import LaneSet
 from mujoco_warp._src.types import Model
@@ -95,7 +96,7 @@ class TypesTest(parameterized.TestCase):
 
     self.assertListEqual(actual_fields, desired_fields)
 
-  @parameterized.parameters(Option, Model, Data)
+  @parameterized.parameters(Option, Model, Data, BackwardContext)
   def test_docstring_order(self, mjw_class):
     """Tests that docstring attribute order matches class attribute order."""
     self.maxDiff = None
