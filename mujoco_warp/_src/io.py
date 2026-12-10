@@ -1838,19 +1838,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_all_updates = all_updates_flat if all_updates_flat else [(0, 0, 0)]
   m.qLD_level_offsets = level_offsets
 
-  # M_elemid maps (row, col) -> madr index in the native CSR M layout
+  # MuJoCo's M CSR rows are packed in row order, with columns in the lower triangle.
+  m_rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.M_rownnz)
+  m_cols = np.asarray(mjm.M_colind, dtype=np.int32)
+  m_adrs = np.arange(mjm.nC, dtype=np.int32)
+
+  # M_elemid maps (row, col) -> madr index in the native CSR M layout.
   M_elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32)
+  M_elemid[m_rows, m_cols] = m_adrs
   # M_hinit_i: row index of each CSR entry (its madr is the flat index). The dense Newton H-init
   # uses (M_hinit_i, M_colind) to scatter M's upper triangle into the dense H tile from CSR.
-  M_hinit_i = np.zeros(mjm.nC, dtype=np.int32)
-  for i in range(mjm.nv):
-    rowadr = mjm.M_rowadr[i]
-    rownnz = mjm.M_rownnz[i]
-    for k in range(rownnz):
-      madr = rowadr + k
-      col = int(mjm.M_colind[madr])
-      M_elemid[i, col] = madr
-      M_hinit_i[madr] = i
+  M_hinit_i = m_rows
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
 
@@ -1870,34 +1868,23 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # indices for sparse qD_fullm (used in RNE derivatives)
   # D-structure is the full square sparsity pattern (both upper and lower triangle)
-  m.qD_fullm_i, m.qD_fullm_j = [], []
-  for i in range(mjm.nv):
-    rowadr = mjm.D_rowadr[i]
-    rownnz = mjm.D_rownnz[i]
-    for k in range(rownnz):
-      m.qD_fullm_i.append(i)
-      m.qD_fullm_j.append(int(mjm.D_colind[rowadr + k]))
+  # D's full-square CSR rows are packed just like M's lower-triangular rows.
+  m.qD_fullm_i = np.repeat(np.arange(mjm.nv, dtype=np.int32), mjm.D_rownnz)
+  m.qD_fullm_j = np.asarray(mjm.D_colind, dtype=np.int32)
   m.nD = mjm.nD
 
   # Gather-based sparse mul_m: for each row, all (col, madr) including diagonal
-  row_elements = [[] for _ in range(mjm.nv)]
-
-  for i in range(mjm.nv):
-    rowadr = mjm.M_rowadr[i]
-    rownnz = mjm.M_rownnz[i]
-    for k in range(rownnz):
-      madr = rowadr + k
-      col = int(mjm.M_colind[madr])
-      row_elements[i].append((col, madr))  # row i gathers M[i,col] * vec[col]
-      if i != col:
-        row_elements[col].append((i, madr))  # row col gathers M[i,col] * vec[i]
-
-  # Flatten into CSR-like arrays
-  m.M_mulm_rowadr = [0]
-  m.M_mulm_entry = []
-  for row in row_elements:
-    m.M_mulm_entry.extend((int(madr) << 32) | col for col, madr in row)
-    m.M_mulm_rowadr.append(len(m.M_mulm_entry))
+  off = m_rows != m_cols
+  mulm_rows = np.concatenate((m_rows, m_cols[off]))
+  mulm_cols = np.concatenate((m_cols, m_rows[off]))
+  mulm_adrs = np.concatenate((m_adrs, m_adrs[off]))
+  # A lower-triangular row precedes all mirrored entries from its descendants.
+  # Stable grouping therefore preserves the original per-row accumulation order.
+  order = np.argsort(mulm_rows, kind="stable")
+  m.M_mulm_entry = (mulm_adrs[order].astype(np.uint64) << np.uint64(32)) | mulm_cols[order].astype(np.uint64)
+  m.M_mulm_rowadr = np.empty(mjm.nv + 1, dtype=np.int32)
+  m.M_mulm_rowadr[0] = 0
+  m.M_mulm_rowadr[1:] = np.cumsum(np.bincount(mulm_rows, minlength=mjm.nv))
 
   m.flexedge_J_rownnz = mjm.flexedge_J_rownnz
   m.flexedge_J_rowadr = mjm.flexedge_J_rowadr
@@ -2135,19 +2122,17 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   ntiles = max(1, (m.nv_pad + tile - 1) // tile)
   M_tile_colmask = np.zeros((ntiles, (ntiles + 63) // 64), dtype=np.uint64)
   M_tile_offdiag = np.zeros(ntiles, dtype=np.int32)
-  for i in range(mjm.nv):
-    pi = int(h_perm[i]) if has_h_perm else i
-    rowadr = mjm.M_rowadr[i]
-    rownnz = mjm.M_rownnz[i]
-    for k in range(rownnz):
-      col = int(mjm.M_colind[rowadr + k])
-      pj = int(h_perm[col]) if has_h_perm else col
-      r, c = (pj, pi) if pj <= pi else (pi, pj)
-      tr, tc = r // tile, c // tile
-      if tr < tc:
-        M_tile_colmask[tc, tr // 64] |= np.uint64(1) << np.uint64(tr % 64)
-      elif r != c:
-        M_tile_offdiag[tc] = 1
+  pr = h_perm[m_rows] if has_h_perm else m_rows
+  pc = h_perm[m_cols] if has_h_perm else m_cols
+  ti, tc = pr // tile, pc // tile
+  hi, lo = np.maximum(ti, tc), np.minimum(ti, tc)
+  off_tile = hi != lo
+  np.bitwise_or.at(
+    M_tile_colmask,
+    (hi[off_tile], lo[off_tile] // 64),
+    np.uint64(1) << (lo[off_tile] % 64).astype(np.uint64),
+  )
+  M_tile_offdiag[ti[(~off_tile) & (pr != pc)]] = 1
   has_efm_k_mask = bool(mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE and m.nefmK > 0)
   if has_efm_k_mask:
     rows = np.repeat(np.arange(mjm.nv, dtype=np.int32), m.efm_K_rownnz)
