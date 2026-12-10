@@ -942,17 +942,35 @@ def _add_cone_contacts(max_condim: int, tile: bool):
     ndof: int,
     lane: int,
     # Out:
+    cone_rows_out: wp.array2d[int],
     H_out: Any,
   ):
+    # list the first rows of the contacts in the cone's middle zone, each lane after the lanes
+    # before it
     lanes = wp.block_dim()
-    for r in range(nrow):
+    nhead_lane = int(0)
+    for r in range(lane, nrow, lanes):
       row = row0 + r
-      if efc_state_in[worldid, row] != types.ConstraintState.CONE.value:
-        continue
+      if efc_state_in[worldid, row] == types.ConstraintState.CONE.value:
+        if contact_efc_address_in[efc_id_in[worldid, row], 0] == row:
+          nhead_lane += 1
+    prefix = wp.tile_scan_inclusive(wp.tile(nhead_lane))
+    nhead = prefix[lanes - 1]
+    if nhead == 0:
+      return
+    slot = wp.untile(prefix) - nhead_lane
+    for r in range(lane, nrow, lanes):
+      row = row0 + r
+      if efc_state_in[worldid, row] == types.ConstraintState.CONE.value:
+        if contact_efc_address_in[efc_id_in[worldid, row], 0] == row:
+          cone_rows_out[worldid, row0 + slot] = r
+          slot += 1
+    tile_sync()
+
+    for c in range(nhead):
+      r = cone_rows_out[worldid, row0 + c]
+      row = row0 + r
       conid = efc_id_in[worldid, row]
-      # a contact's first row
-      if contact_efc_address_in[conid, 0] != row:
-        continue
       condim = contact_dim_in[conid]
       terms = curvature_terms(opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], row_jaref_in, worldid, row, condim)
       # the rows of a contact are stored one after the other over the same columns
@@ -1037,6 +1055,7 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
     hrow0: int,
     grad_in: wp.array[float],
     # Out:
+    cone_rows_out: wp.array2d[int],
     search_out: wp.array[float],
   ) -> wp.vec2:
     if wp.static(ntile == 1):
@@ -1068,6 +1087,7 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
       vbase,
       ndof,
       lane,
+      cone_rows_out,
       U,
     )
     if wp.static(CHOLESKY_KEEP_OPPOSITE):
@@ -1178,6 +1198,7 @@ def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> t
     # the megakernel's
     row_quad=wp.empty((nworld, njmax), dtype=bool),
     row_w=wp.empty((nworld, njmax), dtype=float),
+    cone_rows=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=int),
     row_cone=wp.empty((nworld, njmax) if elliptic else (0, 0), dtype=wp.vec3),
     H=wp.empty(pool, dtype=float),
     # only groups factored blocked have a factor apart from H
@@ -1502,6 +1523,7 @@ def _megakernel(
     row_cone_out: wp.array2d[wp.vec3],
     row_quad_out: wp.array2d[bool],
     row_w_out: wp.array2d[float],
+    cone_rows_out: wp.array2d[int],
     cone_coef_out: wp.array2d[types.vec6],
     cone_weight_out: wp.array2d[float],
     cone_base_out: wp.array2d[int],
@@ -1804,6 +1826,7 @@ def _megakernel(
                   H_out[worldid],
                   hrow0,
                   grad_out[worldid],
+                  cone_rows_out,
                   search_out[worldid],
                 )
               else:
@@ -1831,6 +1854,7 @@ def _megakernel(
                   H_out[worldid],
                   hrow0,
                   grad_out[worldid],
+                  cone_rows_out,
                   search_out[worldid],
                 )
             elif wp.static(not WIDE):
@@ -1865,6 +1889,7 @@ def _megakernel(
                     H_out[worldid],
                     hrow0,
                     grad_out[worldid],
+                    cone_rows_out,
                     search_out[worldid],
                   )
                 else:
@@ -1914,6 +1939,7 @@ def _megakernel(
                       vbase,
                       n,
                       lane,
+                      cone_rows_out,
                       A,
                     )
                     tile_sync()
@@ -1955,6 +1981,7 @@ def _megakernel(
                 H_out[worldid],
                 hrow0,
                 grad_out[worldid],
+                cone_rows_out,
                 search_out[worldid],
               )
             else:
@@ -2071,6 +2098,7 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: types.IslandContext, 
       ctx.row_cone,
       ctx.row_quad,
       ctx.row_w,
+      ctx.cone_rows,
       None,
       None,
       None,
