@@ -438,22 +438,33 @@ class ForwardTest(parameterized.TestCase):
       keyframe=0,
     )
 
-    # without a kinetic energy sensor, the potential energy sensor leaves energy[1] untouched
-    n = 1 if sensors == "<e_potential/>" else 2
-
+    # without a kinetic energy sensor, the potential energy sensor leaves energy[1] untouched,
+    # except in rk4 where step runs with skip_sensor and zeroes both entries
     d.energy.fill_(wp.inf)
     mujoco.mj_forward(mjm, mjd)
     mjw.forward(m, d)
 
+    energy = d.energy.numpy()[0]
     if "e_potential" in sensors:
       self.assertNotEqual(mjd.energy[0], 0.0)
-    _assert_eq(d.energy.numpy()[0][:n], mjd.energy[:n], "energy after forward")
+      if "e_kinetic" in sensors:
+        self.assertNotEqual(mjd.energy[1], 0.0)
+    if sensors == "<e_potential/>":
+      _assert_eq(energy[:1], mjd.energy[:1], "energy after forward")
+      self.assertTrue(np.isinf(energy[1]))
+    else:
+      _assert_eq(energy, mjd.energy, "energy after forward")
 
     d.energy.fill_(wp.inf)
     mujoco.mj_step(mjm, mjd)
     mjw.step(m, d)
 
-    _assert_eq(d.energy.numpy()[0][:n], mjd.energy[:n], "energy after step")
+    energy = d.energy.numpy()[0]
+    if sensors == "<e_potential/>" and integrator != "RK4":
+      _assert_eq(energy[:1], mjd.energy[:1], "energy after step")
+      self.assertTrue(np.isinf(energy[1]))
+    else:
+      _assert_eq(energy, mjd.energy, "energy after step")
 
   def test_rungekutta4_stage_time(self):
     """Intermediate rk4 stages read delayed controls at t0 + a_i * h."""
