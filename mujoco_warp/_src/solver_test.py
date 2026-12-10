@@ -379,14 +379,18 @@ def _eval_elliptic_delta(
 
 
 def _megakernel_fixture(cone, jacobian, nbox):
-  """Boxes on a plane, in four worlds that need different numbers of iterations."""
+  """Boxes on a plane, one with joint friction, in four worlds with different iteration counts."""
   nworld = 4
   _, _, m, d = test_data.fixture(
     xml=f"""
     <mujoco>
       <worldbody>
         <geom type="plane" size="10 5 .1"/>
-        <replicate count="{nbox}" offset=".5 0 0">
+        <body pos="-.5 0 .095">
+          <joint type="free" frictionloss=".1"/>
+          <geom type="box" size=".1 .1 .1"/>
+        </body>
+        <replicate count="{nbox - 1}" offset=".5 0 0">
           <body pos="0 0 .095">
             <freejoint/>
             <geom type="box" size=".1 .1 .1"/>
@@ -402,6 +406,8 @@ def _megakernel_fixture(cone, jacobian, nbox):
   )
   qvel = d.qvel.numpy()
   qvel *= np.array([1.0, 0.5, 2.0, -1.0])[:, None]
+  # a yaw of the first box that its joint friction can stop within the step
+  qvel[:, 5] = np.array([3.0e-3, 1.5e-3, 6.0e-3, -3.0e-3])
   d.qvel.assign(qvel)
   d.qacc_warmstart.zero_()
   mjw.forward(m, d)
@@ -811,6 +817,17 @@ class SolverTest(parameterized.TestCase):
       if name == "efc_force":
         x0, x1 = x0[active], x1[active]
       self.assertLess(np.abs(x1 - x0).max(), 1e-5 * np.abs(x0).max(), name)
+
+    # a friction row jumps across its band in the first iteration
+    d.qacc.zero_()
+    ctx = solver.create_solver_context(m, d)
+    solver.init_context(m, d, ctx, grad=True)
+    ctx.search_unchanged.fill_(False)
+    solver._linesearch(m, d, ctx)
+    solver._update_efc_force(m, d, ctx, band_jump=True)
+    friction = d.efc.type.numpy() == types.ConstraintType.FRICTION_DOF
+    weight = ctx.hessian_weight.numpy()[:, : d.njmax][friction]
+    self.assertTrue(np.any((weight != 0.0) & (weight != d.efc.D.numpy()[:, : d.njmax][friction])))
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The hand-over is a graph conditional on CUDA")
   def test_megakernel_graph_capture(self):
