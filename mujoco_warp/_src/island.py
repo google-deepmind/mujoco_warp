@@ -56,7 +56,7 @@ def _dsu_activate(worldid: int, tree: int, tree_island_out: wp.array2d[int]):
 
 
 @wp.func
-def _dsu_union(parent: wp.array2d[int], worldid: int, tree0: int, tree1: int, tree_island_out: wp.array2d[int]):
+def dsu_union(parent: wp.array2d[int], worldid: int, tree0: int, tree1: int, tree_island_out: wp.array2d[int]):
   """Activate endpoints and atomically hook the higher root to the lower root."""
   if tree0 < 0:
     tree0 = tree1
@@ -111,7 +111,7 @@ def _union_tendon_trees(
     if tree1 < 0:
       tree1 = tree2
     elif tree1 != tree2:
-      _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+      dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
 
 
 @wp.kernel
@@ -366,7 +366,7 @@ def _flex_island_dsu(enable_sleep: bool = False):
       if tree1 < 0:
         tree1 = tree2
       else:
-        _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+        dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
     if flex_rod_has_twist[f]:
       eadr = flex_rod_edgeadr[f]
       for e in range(flex_rod_edgenum[f]):
@@ -379,7 +379,7 @@ def _flex_island_dsu(enable_sleep: bool = False):
         if tree1 < 0:
           tree1 = tree2
         else:
-          _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+          dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
 
   return kernel
 
@@ -495,7 +495,7 @@ def _passive_contact_island_dsu(has_interp: bool, enable_sleep: bool = False):
             if tree1 < 0:
               tree1 = tree2
             else:
-              _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+              dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
         else:
           bodies_s, _weights_s = support.contact_bodies_and_weights(
             jnt_bodyid,
@@ -540,7 +540,7 @@ def _passive_contact_island_dsu(has_interp: bool, enable_sleep: bool = False):
             if tree1 < 0:
               tree1 = tree2
             else:
-              _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+              dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
       return
     bodies0, bodies1 = _flex_contact_bodies(
       jnt_bodyid,
@@ -585,7 +585,7 @@ def _passive_contact_island_dsu(has_interp: bool, enable_sleep: bool = False):
       if tree1 < 0:
         tree1 = tree2
       else:
-        _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+        dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
 
   return kernel
 
@@ -679,7 +679,7 @@ def _island_dsu_metric_couplings(enable_sleep: bool = False):
             if tree1 >= 0 and tree2 >= 0 and tree1 != tree2:
               sleep_enabled = bool(opt_enableflags & EnableBit.SLEEP)
               if not sleep_enabled or (tree_awake_in[worldid, tree1] != 0 and tree_awake_in[worldid, tree2] != 0):
-                _dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
+                dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
 
   return kernel
 
@@ -846,9 +846,9 @@ def _island_dsu(enable_sleep: bool = False):
               continue
             if first_tree < 0:
               first_tree = tree
-              _dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
+              dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
             elif tree != first_tree:
-              _dsu_union(island_parent_out, worldid, first_tree, tree, tree_island_out)
+              dsu_union(island_parent_out, worldid, first_tree, tree, tree_island_out)
           continue
       else:
         use_generic = 1
@@ -859,7 +859,7 @@ def _island_dsu(enable_sleep: bool = False):
             tree0 = -1
           if tree1 >= 0 and tree_awake_in[worldid, tree1] == 0:
             tree1 = -1
-        _dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
+        dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
         continue
 
       first_tree = int(-1)
@@ -880,9 +880,9 @@ def _island_dsu(enable_sleep: bool = False):
           continue
         if first_tree < 0:
           first_tree = tree
-          _dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
+          dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
         else:
-          _dsu_union(island_parent_out, worldid, first_tree, tree, tree_island_out)
+          dsu_union(island_parent_out, worldid, first_tree, tree, tree_island_out)
 
   return kernel
 
@@ -902,7 +902,7 @@ def _finalize_dsu(enable_sleep: bool = False):
   ):
     """Number islands in ascending tree order and propagate labels in one pass.
 
-    Because _dsu_union hooks higher roots to lower roots, parent(treeid) <= treeid. Therefore
+    Because dsu_union hooks higher roots to lower roots, parent(treeid) <= treeid. Therefore
     by the time the loop visits treeid, its parent has already been visited and assigned its
     final island label in tree_island_out[worldid, parent].
     """
@@ -2525,7 +2525,7 @@ def rows_discover(
   tree_nrow_out: wp.array2d[int],
 ):
   """Merge a constraint's trees and count its rows on one of them."""
-  _dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
+  dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
   tree = wp.where(tree0 >= 0, tree0, tree1)
   if tree >= 0:
     wp.atomic_add(tree_nrow_out, worldid, tree * ROW_CLASSES + rowclass, nrow)  # kernel_analyzer: ignore[atomic]
@@ -2606,11 +2606,11 @@ def rows_discover_tendon(
   for k in range(ten_J_rownnz[tenid]):
     other = rows_awake_tree(tree_awake_in, worldid, dof_treeid[ten_J_colind[rowadr + k]])
     if other >= 0:
-      _dsu_union(island_parent_out, worldid, tree, other, tree_island_out)
+      dsu_union(island_parent_out, worldid, tree, other, tree_island_out)
 
 
 @wp.func
-def rows_tree(
+def _rows_tree(
   # Data in:
   tree_island_in: wp.array2d[int],
   # In:
@@ -2648,7 +2648,7 @@ def rows_island(
 
   Without a tree, nrow_max and no rows; the first dense row is -1 for sparse rows.
   """
-  tree = rows_tree(tree_island_in, worldid, tree0, tree1)
+  tree = _rows_tree(tree_island_in, worldid, tree0, tree1)
   if tree < 0:
     return wp.vec2i(nrow_max, -1)
   wp.atomic_add(nefc_out, worldid, nrow)  # kernel_analyzer: ignore[atomic]
@@ -2685,7 +2685,7 @@ def rows_island_counted(
 ) -> wp.vec2i:
   """rows_island, its stored rows added to the island's count (island_ne or island_nf: MuJoCo's)."""
   rows = rows_island(tree_island_in, worldid, tree0, tree1, nrow, rowclass, nrow_max, nefc_out, island_cursor_out)
-  tree = rows_tree(tree_island_in, worldid, tree0, tree1)
+  tree = _rows_tree(tree_island_in, worldid, tree0, tree1)
   if tree >= 0 and rows[0] < nrow_max:
     wp.atomic_add(
       island_count_out, worldid, tree_island_in[worldid, tree], wp.min(nrow, nrow_max - rows[0])

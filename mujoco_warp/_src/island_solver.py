@@ -1174,7 +1174,7 @@ def _dofs(
     efc_Ma_out[worldid, dofid] = qfrc_smooth_in[worldid, dofid]
 
 
-def create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> types.IslandContext:
+def _create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> types.IslandContext:
   """The solver's state for these sizes and cone."""
   ntile_pool, nrow = _island_pool_size(nv, ntree, _TILE)
   # the last row is no group's: DOFs outside the groups map to it (see _dofs)
@@ -1728,7 +1728,7 @@ def _megakernel(
                 if nstage == wp.static(STAGE) or (r == nrow - 1 and nstage > 0):
                   tile_sync()
                   for entry in range(lane, n * (n + 1) // 2, lanes):
-                    # the float root is exact below entry 4607: a dense group has at most 528
+                    # the float root is exact below row 4607: a dense group has at most 528 entries
                     i = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
                     j = entry - i * (i + 1) // 2
                     delta = float(0.0)
@@ -2222,7 +2222,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   """Solve every island with its own Newton iteration and scatter the results back."""
   # make_constraint found the islands and wrote the rows in island order
   # allocated per solve, as the world solver's context (once in a graph capture)
-  ctx = create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
+  ctx = _create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
   wp.launch(_reset_counts, dim=d.nworld, outputs=[d.solver_niter, ctx.group_count])
   # islands are solved in groups (see island.MERGE_NV)
   g = island.group_buffers(m, d)

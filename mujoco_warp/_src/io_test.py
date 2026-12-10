@@ -599,6 +599,7 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       mjwarp.put_model(mjm)
 
+  # TODO(team): remove with the nvmax argument
   def test_nvmax_deprecated(self):
     """Nvmax is accepted and ignored with a deprecation warning."""
     mjm = mujoco.MjModel.from_xml_string("<mujoco><worldbody><body><freejoint/><geom size='.1'/></body></worldbody></mujoco>")

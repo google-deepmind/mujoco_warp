@@ -1033,7 +1033,7 @@ class IslandSolverTest(parameterized.TestCase):
       mjw.solve(m, d)
 
   def test_elliptic_small_njmax(self):
-    """Elliptic sparse groups with fewer than 32 rows per world (J'force blocks of a full warp)."""
+    """Elliptic sparse groups with fewer than 32 rows per world."""
     mjm, mjd, m, _ = test_data.fixture(
       xml="""
       <mujoco>
@@ -1300,7 +1300,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_uninitialized_context(self):
     """A solve reads nothing from its context that it has not written."""
-    create = island_solver.create_context
+    create = island_solver._create_context
 
     def poisoned(*args):
       ctx = create(*args)
@@ -1315,7 +1315,7 @@ class IslandSolverTest(parameterized.TestCase):
       island_solver.solve(m, d)
       qacc = d.qacc.numpy()[0].copy()
       d.qacc_warmstart.zero_()
-      with mock.patch.object(island_solver, "create_context", side_effect=poisoned):
+      with mock.patch.object(island_solver, "_create_context", side_effect=poisoned):
         island_solver.solve(m, d)
       np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-4, atol=1e-4 * np.abs(qacc).max())
 
@@ -1380,12 +1380,12 @@ class IslandSolverTest(parameterized.TestCase):
       d.qacc_warmstart.zero_()
       for out in (d.qacc, d.qfrc_constraint):
         out.fill_(wp.inf)
-      create = island_solver.create_context
+      create = island_solver._create_context
       contexts = []
       with (
         mock.patch.object(island, "_DENSE", dense),
         mock.patch.object(
-          island_solver, "create_context", side_effect=lambda *args: contexts.append(create(*args)) or contexts[-1]
+          island_solver, "_create_context", side_effect=lambda *args: contexts.append(create(*args)) or contexts[-1]
         ),
       ):
         mjw.forward(m, d)

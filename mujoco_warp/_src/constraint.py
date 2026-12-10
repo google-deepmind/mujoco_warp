@@ -28,9 +28,9 @@ from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.island import ROW_CLASSES
 from mujoco_warp._src.island import ROW_CONTACT
 from mujoco_warp._src.island import ROW_OTHER
-from mujoco_warp._src.island import _dsu_union
 from mujoco_warp._src.island import dense_set
 from mujoco_warp._src.island import dense_stride
+from mujoco_warp._src.island import dsu_union
 from mujoco_warp._src.island import rows_awake_tree
 from mujoco_warp._src.island import rows_discover
 from mujoco_warp._src.island import rows_discover_tendon
@@ -7625,11 +7625,11 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
       active = active and tree0 >= 0
       # a second tree is merged in global memory; rows count on the first tree in shared memory
       if active and tree1 >= 0:
-        _dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
+        dsu_union(island_parent_out, worldid, tree0, tree1, tree_island_out)
       shared = active and tree0 < K
       if active and not shared:
         wp.atomic_add(tree_nrow_out, worldid, tree0 * ROW_CLASSES + rowclass, nrow)  # kernel_analyzer: ignore[atomic]
-        _dsu_union(island_parent_out, worldid, tree0, -1, tree_island_out)
+        dsu_union(island_parent_out, worldid, tree0, -1, tree_island_out)
       wp.tile_scatter_add(count, wp.where(shared, tree0 * ROW_CLASSES + rowclass, 0), nrow, shared)
     tile_sync()
     # each tree with rows: its counts, and activated (as rows_discover)
@@ -7641,7 +7641,7 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
           wp.atomic_add(tree_nrow_out, worldid, tree * ROW_CLASSES + c, n)  # kernel_analyzer: ignore[atomic]
           rows += n
       if rows > 0:
-        _dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
+        dsu_union(island_parent_out, worldid, tree, -1, tree_island_out)
 
   return kernel
 
