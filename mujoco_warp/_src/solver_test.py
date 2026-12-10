@@ -4821,7 +4821,7 @@ class CompactSolverTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"))
   def test_newton_sparse_tiles_multiblock_cholesky(self, nworld, cone):
-    """Multi-block 32x32 sparse-tile Cholesky and warp-cooperative solve match MuJoCo C."""
+    """Multi-block 32x32 sparse-tile Cholesky matches MuJoCo C."""
     # 86 free spheres (516 DOFs > CHOLESKY_LARGE_DIM=512) with ground contact and cross-tile links
     bodies = self._free_spheres_xml(86, cols=10, spacing=0.12, low_ids=(0, 2, 9, 14, 85), mass=0.1)
     mjm, mjd, m, d = test_data.fixture(
