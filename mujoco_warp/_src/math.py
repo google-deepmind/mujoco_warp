@@ -373,7 +373,6 @@ def upper_tri_index(n: int, i: int, j: int) -> int:
   return (i * (2 * n - i - 3)) // 2 + j - 1
 
 
-@wp.func
 def upper_trid_index(n: int, i: int, j: int) -> int:
   """Returns index of a_ij = a_ji in upper triangular matrix (including diagonal)."""
   if j < i:

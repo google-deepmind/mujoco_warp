@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
+import functools
 from typing import Optional, Tuple
 
 import warp as wp
@@ -914,24 +915,24 @@ def mul_m_indices(entry: wp.uint64):
   return wp.int32(entry), wp.int32(entry >> wp.uint64(32))
 
 
-@cache_kernel
-def mul_m_kernel(check_skip: bool):
-  @wp.kernel(module="unique", grid_stride=False)
-  def _mul_m(
+@functools.lru_cache(maxsize=None)
+def mul_m_kernel_func(check_skip: bool):
+  @wp.func
+  def mul_m_kernel_fn(
     # Model:
     M_mulm_rowadr: wp.array[int],
     M_mulm_entry: wp.array[wp.uint64],
     # Data in:
     M_in: wp.array2d[float],
     # In:
+    worldid: int,
+    dofid: int,
     vec: wp.array2d[float],
     skip: wp.array[bool],
     # Out:
     res: wp.array2d[float],
   ):
     """Sparse matmul: one thread per DOF, gather-based (no atomics)."""
-    worldid, dofid = wp.tid()
-
     if wp.static(check_skip):
       if skip[worldid]:
         return
@@ -945,6 +946,29 @@ def mul_m_kernel(check_skip: bool):
       acc += M_in[worldid, madr] * vec[worldid, col]
 
     res[worldid, dofid] = acc
+
+  return mul_m_kernel_fn
+
+
+@cache_kernel
+def mul_m_kernel(check_skip: bool):
+  mul_m_kernel_fn = mul_m_kernel_func(check_skip)
+
+  @wp.kernel(module="unique", grid_stride=False)
+  def _mul_m(
+    # Model:
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    M_in: wp.array2d[float],
+    # In:
+    vec: wp.array2d[float],
+    skip: wp.array[bool],
+    # Out:
+    res: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    mul_m_kernel_fn(M_mulm_rowadr, M_mulm_entry, M_in, worldid, dofid, vec, skip, res)
 
   return _mul_m
 
@@ -2022,9 +2046,16 @@ def add_flex_interp_weights(
     w_elem = flex_elem_weights(
       flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flexvert_xpos_in, f, elem_id, con_pos, worldid
     )
+    lo = flex_vert0[vert_adr_f + flex_elem[edata_adr]]
+    hi = lo
     for vi in range(dim_f + 1):
-      v_idx = flex_elem[edata_adr + vi]
-      coord += w_elem[vi] * flex_vert0[vert_adr_f + v_idx]
+      v0 = flex_vert0[vert_adr_f + flex_elem[edata_adr + vi]]
+      coord += w_elem[vi] * v0
+      lo = wp.min(lo, v0)
+      hi = wp.max(hi, v0)
+
+    # clip to the box of the blended vertices: rounding can carry the convex blend past a cell face
+    coord = wp.min(wp.max(coord, lo), hi)
   else:
     return local_nb, local_bodies, local_weights
 

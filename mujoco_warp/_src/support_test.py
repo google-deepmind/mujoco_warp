@@ -46,6 +46,271 @@ def _assert_eq(a, b, name):
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
 
 
+@wp.kernel(enable_backward=False)
+def _test_polar_kernel(
+  # In:
+  F_in: wp.array[wp.mat33],
+  # Out:
+  q_out: wp.array[wp.quat],
+):
+  q_out[0] = support.mat33_to_quat_polar(F_in[0])
+
+
+@wp.kernel(enable_backward=False)
+def _contact_weights_kernel(
+  # Model:
+  jnt_bodyid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_interp: wp.array[int],
+  flex_cellnum: wp.array[wp.vec3i],
+  flex_celladr: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemnum: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_cellempty: wp.array[bool],
+  flex_elem: wp.array[int],
+  flex_vert0: wp.array[wp.vec3],
+  flex_rod_has_twist: wp.array[bool],
+  flex_rod_edgeadr: wp.array[int],
+  flex_rod_edgenum: wp.array[int],
+  flex_rodedge_jnt: wp.array[int],
+  flex_elem_rodedge: wp.array[wp.vec2i],
+  flex_vert_rodelem: wp.array[int],
+  # Data in:
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  # In:
+  flexid: int,
+  con_pos: wp.array[wp.vec3],
+  # Out:
+  body_out: wp.array[wp.vec4i],
+  weight_out: wp.array[wp.vec4],
+):
+  worldid = wp.tid()
+
+  # contact between nothing (side 0) and element 0 of the flex (side 1)
+  body, weight = support.contact_bodies_and_weights(
+    jnt_bodyid,
+    geom_bodyid,
+    flex_dim,
+    flex_interp,
+    flex_cellnum,
+    flex_celladr,
+    flex_nodeadr,
+    flex_vertadr,
+    flex_elemadr,
+    flex_elemnum,
+    flex_elemdataadr,
+    flex_nodebodyid,
+    flex_vertbodyid,
+    flex_cellempty,
+    flex_elem,
+    flex_vert0,
+    flex_rod_has_twist,
+    flex_rod_edgeadr,
+    flex_rod_edgenum,
+    flex_rodedge_jnt,
+    flex_elem_rodedge,
+    flex_vert_rodelem,
+    flexvert_xpos_in,
+    0,
+    1,
+    wp.vec2i(-1, -1),
+    wp.vec2i(-1, flexid),
+    wp.vec2i(-1, 0),
+    wp.vec2i(-1, -1),
+    con_pos[worldid],
+    worldid,
+  )
+  body_out[worldid] = body
+  weight_out[worldid] = weight
+
+
+@wp.kernel(enable_backward=False)
+def _interp_weights_kernel(
+  # Model:
+  body_weldid: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_interp: wp.array[int],
+  flex_cellnum: wp.array[wp.vec3i],
+  flex_celladr: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_cellempty: wp.array[bool],
+  flex_elem: wp.array[int],
+  flex_vert0: wp.array[wp.vec3],
+  # Data in:
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  # In:
+  elem_in: wp.array[int],
+  pos_in: wp.array[wp.vec3],
+  # Out:
+  nb_out: wp.array[int],
+  bodies_out: wp.array2d[int],
+):
+  tid = wp.tid()
+  local_nb, local_bodies, _ = support.add_flex_interp_weights(
+    body_weldid,
+    flex_dim,
+    flex_interp,
+    flex_cellnum,
+    flex_celladr,
+    flex_nodeadr,
+    flex_vertadr,
+    flex_elemdataadr,
+    flex_nodebodyid,
+    flex_cellempty,
+    flex_elem,
+    flex_vert0,
+    flexvert_xpos_in,
+    0,
+    elem_in[tid],
+    -1,
+    pos_in[tid],
+    0,
+    1.0,
+    False,
+    int(0),
+    support.vec_interp_body(-1),
+    support.vec_interp_weight(0.0),
+  )
+  nb_out[tid] = local_nb
+  for k in range(local_nb):
+    bodies_out[tid, k] = local_bodies[k]
+
+
+@wp.kernel(enable_backward=False)
+def _query_rod_kernel(
+  # Model:
+  flex_vertadr: wp.array[int],
+  flex_vertnum: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemnum: wp.array[int],
+  flex_rod_has_twist: wp.array[bool],
+  flex_rod_is_box: wp.array[bool],
+  flex_rod_root_clamped: wp.array[bool],
+  flex_rod_tail_clamped: wp.array[bool],
+  flex_rod_box_size: wp.array[wp.vec2],
+  flex_rod_edgeadr: wp.array[int],
+  flex_rod_edgenum: wp.array[int],
+  flex_rodedge_jnt: wp.array[int],
+  flex_elem_rodedge: wp.array[wp.vec2i],
+  flex_vert_rodelem: wp.array[int],
+  # Out:
+  flags_out: wp.array[int],
+  box_out: wp.array[wp.vec2],
+  elem_jnt_out: wp.array[int],
+  elem_sgn_out: wp.array[float],
+  vert_elem_out: wp.array[int],
+  chain_jnt_out: wp.array[int],
+):
+  f = wp.tid()
+  has_tw = support.rod_has_twist(flex_rod_has_twist, f)
+  is_box, bsize = support.rod_box_size(flex_rod_is_box, flex_rod_box_size, f)
+  rc, tc = support.rod_clamped_ends(flex_rod_root_clamped, flex_rod_tail_clamped, f)
+  flags_out[3 * f + 0] = 1 if has_tw else 0
+  flags_out[3 * f + 1] = 1 if is_box else 0
+  flags_out[3 * f + 2] = (1 if rc else 0) + (2 if tc else 0)
+  box_out[f] = bsize
+  if f == 0:
+    for e in range(4):
+      jnt_e, sgn_e = support.rod_edge_twist_jnt(
+        flex_elemadr,
+        flex_elemnum,
+        flex_rod_edgeadr,
+        flex_rod_edgenum,
+        flex_rodedge_jnt,
+        flex_elem_rodedge,
+        0,
+        e,
+      )
+      elem_jnt_out[e] = jnt_e
+      elem_sgn_out[e] = sgn_e
+    for v in range(5):
+      vert_elem_out[v] = support.rod_vert_elem(flex_vertadr, flex_vertnum, flex_vert_rodelem, 0, v)
+  else:
+    for c in range(4):
+      chain_jnt_out[c] = support.rod_chain_twist_jnt(flex_rod_edgeadr, flex_rod_edgenum, flex_rodedge_jnt, 1, c)
+
+
+@wp.kernel(enable_backward=False)
+def _box_elem_kernel(
+  # Model:
+  qpos0: wp.array2d[float],
+  jnt_qposadr: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemnum: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_plasticadr: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_elem: wp.array[int],
+  flex_rod_is_box: wp.array[bool],
+  flex_rod_root_clamped: wp.array[bool],
+  flex_rod_tail_clamped: wp.array[bool],
+  flex_rod_box_size: wp.array[wp.vec2],
+  flex_rod_edgeadr: wp.array[int],
+  flex_rod_edgenum: wp.array[int],
+  flex_rodedge_vert: wp.array[wp.vec2i],
+  flex_rodedge_jnt: wp.array[int],
+  flex_elem_rodedge: wp.array[wp.vec2i],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  plastic_in: wp.array2d[float],
+  xquat_in: wp.array2d[wp.quat],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  flex_rod_frame0_loc_in: wp.array3d[wp.vec3],
+  flex_rod_frame0_ref_in: wp.array3d[wp.vec3],
+  flex_rod_tail_loc_in: wp.array3d[wp.vec3],
+  # Out:
+  ok_out: wp.array[int],
+  pos_out: wp.array[wp.vec3],
+  mat_out: wp.array[wp.mat33],
+  size_out: wp.array[wp.vec3],
+):
+  e = wp.tid()
+  ok, pos, mat, size = support.rod_box_elem(
+    qpos0,
+    jnt_qposadr,
+    flex_vertadr,
+    flex_elemadr,
+    flex_elemnum,
+    flex_elemdataadr,
+    flex_plasticadr,
+    flex_vertbodyid,
+    flex_elem,
+    flex_rod_is_box,
+    flex_rod_root_clamped,
+    flex_rod_tail_clamped,
+    flex_rod_box_size,
+    flex_rod_edgeadr,
+    flex_rod_edgenum,
+    flex_rodedge_vert,
+    flex_rodedge_jnt,
+    flex_elem_rodedge,
+    qpos_in,
+    plastic_in,
+    xquat_in,
+    flexvert_xpos_in,
+    flex_rod_frame0_loc_in,
+    flex_rod_frame0_ref_in,
+    flex_rod_tail_loc_in,
+    0,
+    0,
+    e,
+  )
+  ok_out[e] = 1 if ok else 0
+  pos_out[e] = pos
+  mat_out[e] = mat
+  size_out[e] = size
+
+
 class SupportTest(parameterized.TestCase):
   def setUp(self):
     super().setUp()
@@ -636,15 +901,28 @@ class SupportTest(parameterized.TestCase):
       block_dim=32,
     )
     wp.launch(
+      mjwarp._src.solver._symbolic_h_tile_init_from_nz(ntiles, False, False),
+      dim=(nworld, ntiles),
+      inputs=[done, tile_nz, nefc, nefc],
+      outputs=[col_mask, tile_is_diag],
+    )
+    wp.launch(
       mjwarp._src.solver._symbolic_h_tile_cholesky(ntiles, False, False),
       dim=nworld,
-      inputs=[done, tile_nz, nefc, nefc],
-      outputs=[row_mask, col_mask, tile_is_diag],
+      inputs=[done, nefc, nefc],
+      outputs=[col_mask],
     )
+    wp.launch(
+      mjwarp._src.solver._symbolic_h_tile_transpose(ntiles, False, False, False),
+      dim=(nworld, ntiles),
+      inputs=[done, col_mask, nefc, nefc],
+      outputs=[row_mask, tile_is_diag, None, None],
+    )
+    h_invperm = wp.empty(0, dtype=int)
     wp.launch(
       mjwarp._src.solver._prepare_h_rhs_work(tile_size, nv, False, False),
       dim=(nworld, nv_pad),
-      inputs=[done, grad, h, tile_is_diag, nefc, nefc],
+      inputs=[h_invperm, done, grad, h, tile_is_diag, nefc, nefc],
       outputs=[hfactor, rhs_work],
     )
 
@@ -746,7 +1024,7 @@ class SupportTest(parameterized.TestCase):
     wp.launch(
       mjwarp._src.solver._prepare_h_rhs_work(tile_size, nv, True, False),
       dim=(nworld, nv_pad),
-      inputs=[done, grad2, h, tile_is_diag, zero_changed, nefc],
+      inputs=[h_invperm, done, grad2, h, tile_is_diag, zero_changed, nefc],
       outputs=[hfactor, rhs_work],
     )
     search_solve = wp.zeros((nworld, nv), dtype=float)
@@ -933,15 +1211,8 @@ class SupportTest(parameterized.TestCase):
     F_wp = wp.array([wp.mat33(F.flatten())], dtype=wp.mat33)
     q_out_wp = wp.zeros(1, dtype=wp.quat)
 
-    @wp.kernel
-    def test_polar_kernel(
-      F_in: wp.array[wp.mat33],
-      q_out: wp.array[wp.quat],
-    ):
-      q_out[0] = support.mat33_to_quat_polar(F_in[0])
-
     wp.launch(
-      test_polar_kernel,
+      _test_polar_kernel,
       dim=1,
       inputs=[F_wp],
       outputs=[q_out_wp],
@@ -1004,81 +1275,8 @@ class SupportTest(parameterized.TestCase):
     body_out = wp.full(nworld, wp.vec4i(-1), dtype=wp.vec4i)
     weight_out = wp.full(nworld, wp.vec4(wp.inf), dtype=wp.vec4)
 
-    @wp.kernel
-    def contact_weights_kernel(
-      # Model:
-      jnt_bodyid: wp.array[int],
-      geom_bodyid: wp.array[int],
-      flex_dim: wp.array[int],
-      flex_interp: wp.array[int],
-      flex_cellnum: wp.array[wp.vec3i],
-      flex_celladr: wp.array[int],
-      flex_nodeadr: wp.array[int],
-      flex_vertadr: wp.array[int],
-      flex_elemadr: wp.array[int],
-      flex_elemnum: wp.array[int],
-      flex_elemdataadr: wp.array[int],
-      flex_nodebodyid: wp.array[int],
-      flex_vertbodyid: wp.array[int],
-      flex_cellempty: wp.array[bool],
-      flex_elem: wp.array[int],
-      flex_vert0: wp.array[wp.vec3],
-      flex_rod_has_twist: wp.array[bool],
-      flex_rod_edgeadr: wp.array[int],
-      flex_rod_edgenum: wp.array[int],
-      flex_rodedge_jnt: wp.array[int],
-      flex_elem_rodedge: wp.array[wp.vec2i],
-      flex_vert_rodelem: wp.array[int],
-      # Data in:
-      flexvert_xpos_in: wp.array2d[wp.vec3],
-      # In:
-      flexid: int,
-      con_pos: wp.array[wp.vec3],
-      # Out:
-      body_out: wp.array[wp.vec4i],
-      weight_out: wp.array[wp.vec4],
-    ):
-      worldid = wp.tid()
-
-      # contact between nothing (side 0) and element 0 of the flex (side 1)
-      body, weight = support.contact_bodies_and_weights(
-        jnt_bodyid,
-        geom_bodyid,
-        flex_dim,
-        flex_interp,
-        flex_cellnum,
-        flex_celladr,
-        flex_nodeadr,
-        flex_vertadr,
-        flex_elemadr,
-        flex_elemnum,
-        flex_elemdataadr,
-        flex_nodebodyid,
-        flex_vertbodyid,
-        flex_cellempty,
-        flex_elem,
-        flex_vert0,
-        flex_rod_has_twist,
-        flex_rod_edgeadr,
-        flex_rod_edgenum,
-        flex_rodedge_jnt,
-        flex_elem_rodedge,
-        flex_vert_rodelem,
-        flexvert_xpos_in,
-        0,
-        1,
-        wp.vec2i(-1, -1),
-        wp.vec2i(-1, flexid),
-        wp.vec2i(-1, 0),
-        wp.vec2i(-1, -1),
-        con_pos[worldid],
-        worldid,
-      )
-      body_out[worldid] = body
-      weight_out[worldid] = weight
-
     wp.launch(
-      contact_weights_kernel,
+      _contact_weights_kernel,
       dim=nworld,
       inputs=[
         m.jnt_bodyid,
@@ -1125,6 +1323,85 @@ class SupportTest(parameterized.TestCase):
       _assert_eq(np.sum(weight[w]), 1.0, f"weight sum world {w}")
       _assert_eq(point, np.array(closest) + (offset if w == 1 else 0.0), f"closest point world {w}")
 
+  def test_add_flex_interp_weights_stays_in_element_cells(self):
+    """Tests that interpolated-flex element contact weights stay in cells touched by the element."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="blob" type="grid" dim="3" count="3 6 2"
+                    spacing="0.04 0.02 0.04" cellcount="1 5 1" mass="0.4"
+                    radius="0.005" dof="trilinear">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+
+    # node layer along y of each node body (1 x 5 x 1 cells, 2 x 6 x 2 nodes)
+    f, cy = 0, 5
+    vadr = int(mjm.flex_vertadr[f])
+    nadr = int(mjm.flex_nodeadr[f])
+    layer = {int(mjm.flex_nodebodyid[nadr + n]): (n // 2) % (cy + 1) for n in range(mjm.flex_nodenum[f])}
+
+    vert_xpos = d.flexvert_xpos.numpy()[0]
+    elems = []
+    positions = []
+    allowed_by_elem = []
+    for e in range(mjm.flex_elemnum[f]):
+      edata = mjm.flex_elem[mjm.flex_elemdataadr[f] + 4 * e : mjm.flex_elemdataadr[f] + 4 * (e + 1)]
+      allowed = np.zeros(cy + 1, dtype=bool)
+      for v in edata:
+        c = int(np.clip(np.floor(mjm.flex_vert0[vadr + v, 1] * cy), 0, cy - 1))
+        allowed[c] = allowed[c + 1] = True
+      allowed_by_elem.append(allowed)
+
+      # sweep interior points on each face of the element
+      for skip in range(4):
+        face_verts = [vert_xpos[vadr + edata[k]] for k in range(4) if k != skip]
+        for i in range(1, 8):
+          for j in range(1, 8 - i):
+            lam = (i / 8.0, j / 8.0, (8 - i - j) / 8.0)
+            elems.append(e)
+            positions.append(lam[0] * face_verts[0] + lam[1] * face_verts[1] + lam[2] * face_verts[2])
+
+    nquery = len(elems)
+    nb_out = wp.full(nquery, -1, dtype=int)
+    bodies_out = wp.full((nquery, support.MAX_INTERP_BODIES), -1, dtype=int)
+    wp.launch(
+      _interp_weights_kernel,
+      dim=nquery,
+      inputs=[
+        m.body_weldid,
+        m.flex_dim,
+        m.flex_interp,
+        m.flex_cellnum,
+        m.flex_celladr,
+        m.flex_nodeadr,
+        m.flex_vertadr,
+        m.flex_elemdataadr,
+        m.flex_nodebodyid,
+        m.flex_cellempty,
+        m.flex_elem,
+        m.flex_vert0,
+        d.flexvert_xpos,
+        wp.array(elems, dtype=int),
+        wp.array(positions, dtype=wp.vec3),
+      ],
+      outputs=[nb_out, bodies_out],
+    )
+
+    nbs = nb_out.numpy()
+    bodies = bodies_out.numpy()
+    self.assertTrue(np.all(nbs > 0))
+    nfar = 0
+    for q in range(nquery):
+      allowed = allowed_by_elem[elems[q]]
+      for b in bodies[q, : nbs[q]]:
+        nfar += not allowed[layer[int(b)]]
+    self.assertEqual(nfar, 0)
+
   def test_rod_support_lookups(self):
     """Tests precomputed 1D DER rod lookups: twist joints and incident elements."""
     mjm, _, m, _ = test_data.fixture(
@@ -1150,57 +1427,6 @@ class SupportTest(parameterized.TestCase):
       """,
     )
 
-    @wp.kernel
-    def query_rod_kernel(
-      flex_vertadr: wp.array[int],
-      flex_vertnum: wp.array[int],
-      flex_elemadr: wp.array[int],
-      flex_elemnum: wp.array[int],
-      flex_rod_has_twist: wp.array[bool],
-      flex_rod_is_box: wp.array[bool],
-      flex_rod_root_clamped: wp.array[bool],
-      flex_rod_tail_clamped: wp.array[bool],
-      flex_rod_box_size: wp.array[wp.vec2],
-      flex_rod_edgeadr: wp.array[int],
-      flex_rod_edgenum: wp.array[int],
-      flex_rodedge_jnt: wp.array[int],
-      flex_elem_rodedge: wp.array[wp.vec2i],
-      flex_vert_rodelem: wp.array[int],
-      flags_out: wp.array[int],
-      box_out: wp.array[wp.vec2],
-      elem_jnt_out: wp.array[int],
-      elem_sgn_out: wp.array[float],
-      vert_elem_out: wp.array[int],
-      chain_jnt_out: wp.array[int],
-    ):
-      f = wp.tid()
-      has_tw = support.rod_has_twist(flex_rod_has_twist, f)
-      is_box, bsize = support.rod_box_size(flex_rod_is_box, flex_rod_box_size, f)
-      rc, tc = support.rod_clamped_ends(flex_rod_root_clamped, flex_rod_tail_clamped, f)
-      flags_out[3 * f + 0] = 1 if has_tw else 0
-      flags_out[3 * f + 1] = 1 if is_box else 0
-      flags_out[3 * f + 2] = (1 if rc else 0) + (2 if tc else 0)
-      box_out[f] = bsize
-      if f == 0:
-        for e in range(4):
-          jnt_e, sgn_e = support.rod_edge_twist_jnt(
-            flex_elemadr,
-            flex_elemnum,
-            flex_rod_edgeadr,
-            flex_rod_edgenum,
-            flex_rodedge_jnt,
-            flex_elem_rodedge,
-            0,
-            e,
-          )
-          elem_jnt_out[e] = jnt_e
-          elem_sgn_out[e] = sgn_e
-        for v in range(5):
-          vert_elem_out[v] = support.rod_vert_elem(flex_vertadr, flex_vertnum, flex_vert_rodelem, 0, v)
-      else:
-        for c in range(4):
-          chain_jnt_out[c] = support.rod_chain_twist_jnt(flex_rod_edgeadr, flex_rod_edgenum, flex_rodedge_jnt, 1, c)
-
     flags_out = wp.zeros(6, dtype=int)
     box_out = wp.zeros(2, dtype=wp.vec2)
     elem_jnt_out = wp.zeros(4, dtype=int)
@@ -1209,7 +1435,7 @@ class SupportTest(parameterized.TestCase):
     chain_jnt_out = wp.zeros(4, dtype=int)
 
     wp.launch(
-      query_rod_kernel,
+      _query_rod_kernel,
       dim=2,
       inputs=[
         m.flex_vertadr,
@@ -1294,80 +1520,12 @@ class SupportTest(parameterized.TestCase):
     mjwarp.kinematics(m, d)
     mjwarp.flex(m, d)
 
-    @wp.kernel
-    def box_elem_kernel(
-      qpos0: wp.array2d[float],
-      jnt_qposadr: wp.array[int],
-      flex_vertadr: wp.array[int],
-      flex_elemadr: wp.array[int],
-      flex_elemnum: wp.array[int],
-      flex_elemdataadr: wp.array[int],
-      flex_plasticadr: wp.array[int],
-      flex_vertbodyid: wp.array[int],
-      flex_elem: wp.array[int],
-      flex_rod_is_box: wp.array[bool],
-      flex_rod_root_clamped: wp.array[bool],
-      flex_rod_tail_clamped: wp.array[bool],
-      flex_rod_box_size: wp.array[wp.vec2],
-      flex_rod_edgeadr: wp.array[int],
-      flex_rod_edgenum: wp.array[int],
-      flex_rodedge_vert: wp.array[wp.vec2i],
-      flex_rodedge_jnt: wp.array[int],
-      flex_elem_rodedge: wp.array[wp.vec2i],
-      qpos_in: wp.array2d[float],
-      plastic_in: wp.array2d[float],
-      xquat_in: wp.array2d[wp.quat],
-      flexvert_xpos_in: wp.array2d[wp.vec3],
-      flex_rod_frame0_loc_in: wp.array3d[wp.vec3],
-      flex_rod_frame0_ref_in: wp.array3d[wp.vec3],
-      flex_rod_tail_loc_in: wp.array3d[wp.vec3],
-      ok_out: wp.array[int],
-      pos_out: wp.array[wp.vec3],
-      mat_out: wp.array[wp.mat33],
-      size_out: wp.array[wp.vec3],
-    ):
-      e = wp.tid()
-      ok, pos, mat, size = support.rod_box_elem(
-        qpos0,
-        jnt_qposadr,
-        flex_vertadr,
-        flex_elemadr,
-        flex_elemnum,
-        flex_elemdataadr,
-        flex_plasticadr,
-        flex_vertbodyid,
-        flex_elem,
-        flex_rod_is_box,
-        flex_rod_root_clamped,
-        flex_rod_tail_clamped,
-        flex_rod_box_size,
-        flex_rod_edgeadr,
-        flex_rod_edgenum,
-        flex_rodedge_vert,
-        flex_rodedge_jnt,
-        flex_elem_rodedge,
-        qpos_in,
-        plastic_in,
-        xquat_in,
-        flexvert_xpos_in,
-        flex_rod_frame0_loc_in,
-        flex_rod_frame0_ref_in,
-        flex_rod_tail_loc_in,
-        0,
-        0,
-        e,
-      )
-      ok_out[e] = 1 if ok else 0
-      pos_out[e] = pos
-      mat_out[e] = mat
-      size_out[e] = size
-
     ok_out = wp.zeros(3, dtype=int)
     pos_out = wp.zeros(3, dtype=wp.vec3)
     mat_out = wp.zeros(3, dtype=wp.mat33)
     size_out = wp.zeros(3, dtype=wp.vec3)
     wp.launch(
-      box_elem_kernel,
+      _box_elem_kernel,
       dim=3,
       inputs=[
         m.qpos0,
@@ -1477,6 +1635,116 @@ class SupportTest(parameterized.TestCase):
 
     self.assertTrue(np.all(_eval_force(overflow_ids, to_world=True) == 0.0))
     self.assertTrue(np.all(_eval_force([-1, d.naconmax, d.naconmax + 1], to_world=True) == 0.0))
+
+  @parameterized.parameters(1, 2)
+  def test_plastic_state_get_set(self, nworld):
+    """Tests State.PLASTIC/PHYSICS get_state/set_state and flex_hessian_valid invalidation."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep="0.005"/>
+        <worldbody>
+          <body name="b_slide">
+            <joint name="j_slide" type="slide" axis="1 0 0" stiffness="20" springyield="0.05"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <flexcomp name="tet_plastic" type="direct" dim="3" mass="1"
+                    point="0 1 0  1 1 0  0 2 0  0 1 1" element="0 1 2 3">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="500" poisson="0.25" yield="0.04"/>
+            <pin id="0 1 2"/>
+          </flexcomp>
+          <flexcomp name="tet_elastic" type="direct" dim="3" mass="1"
+                    point="3 1 0  4 1 0  3 2 0  3 1 1" element="0 1 2 3">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="500" poisson="0.25"/>
+            <pin id="0 1 2"/>
+          </flexcomp>
+        </worldbody>
+        <keyframe>
+          <key qpos="0.3  0.15 -0.1 0.25  0.05 0.05 0.05"
+               qvel="0.2  0.3 -0.2 0.4  0.1 0.1 0.1"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+    )
+
+    # Give world 1 distinct state so both worlds produce distinct plastic trajectories.
+    mjd_w0 = mujoco.MjData(mjm)
+    mujoco.mj_resetDataKeyframe(mjm, mjd_w0, 0)
+    mujoco.mj_forward(mjm, mjd_w0)
+    mjd_w1 = mujoco.MjData(mjm)
+    mujoco.mj_resetDataKeyframe(mjm, mjd_w1, 0)
+    mjd_w1.qpos[:] = -0.8 * mjd_w1.qpos
+    mjd_w1.qvel[:] = -1.2 * mjd_w1.qvel
+    mujoco.mj_forward(mjm, mjd_w1)
+    if nworld == 2:
+      qpos = d.qpos.numpy().copy()
+      qvel = d.qvel.numpy().copy()
+      qpos[1] = mjd_w1.qpos
+      qvel[1] = mjd_w1.qvel
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      mjwarp.forward(m, d)
+
+    mujoco.mj_step(mjm, mjd_w0, 3)
+    if nworld == 2:
+      mujoco.mj_step(mjm, mjd_w1, 3)
+    for _ in range(3):
+      mjwarp.step(m, d)
+
+    # Verify State.PLASTIC and State.PHYSICS get_state parity with wp.inf pre-fill.
+    for sig, mj_sig in (
+      (State.PLASTIC, int(mujoco.mjtState.mjSTATE_PLASTIC)),
+      (State.PHYSICS, int(mujoco.mjtState.mjSTATE_PHYSICS)),
+    ):
+      size = mujoco.mj_stateSize(mjm, mj_sig)
+      mj_s0 = np.zeros(size)
+      mujoco.mj_getState(mjm, mjd_w0, mj_s0, mj_sig)
+      mjw_s = wp.full((nworld, size), wp.inf, dtype=float)
+      mjwarp.get_state(m, d, mjw_s, sig)
+      mjw_s_np = mjw_s.numpy()
+      _assert_eq(mjw_s_np[0], mj_s0, f"get_state_{sig}_w0")
+      if nworld == 2:
+        mj_s1 = np.zeros(size)
+        mujoco.mj_getState(mjm, mjd_w1, mj_s1, mj_sig)
+        _assert_eq(mjw_s_np[1], mj_s1, f"get_state_{sig}_w1")
+        self.assertFalse(np.allclose(mjw_s_np[0], mjw_s_np[1]))
+
+    # Verify set_state(State.PLASTIC) writes plastic and invalidates only plastic flex Hessians.
+    psize = mujoco.mj_stateSize(mjm, int(mujoco.mjtState.mjSTATE_PLASTIC))
+    saved_plastic = wp.full((nworld, psize), wp.inf, dtype=float)
+    mjwarp.get_state(m, d, saved_plastic, State.PLASTIC)
+    saved_plastic_np = saved_plastic.numpy()
+
+    d_dst = mjwarp.make_data(mjm, nworld=nworld)
+    d_dst.plastic.fill_(wp.inf)
+    d_dst.flex_hessian_valid.fill_(True)
+    mjwarp.set_state(m, d_dst, saved_plastic, State.PLASTIC)
+    dst_plastic = d_dst.plastic.numpy()
+    dst_valid = d_dst.flex_hessian_valid.numpy()
+    for w in range(nworld):
+      _assert_eq(dst_plastic[w], saved_plastic_np[w], f"set_state_plastic_w{w}")
+      self.assertFalse(dst_valid[w, 0])
+      self.assertTrue(dst_valid[w, 1])
+
+    # Verify active mask only updates world 0 and leaves world 1 plastic and Hessian cache intact.
+    if nworld == 2:
+      d_masked = mjwarp.make_data(mjm, nworld=2)
+      d_masked.plastic.zero_()
+      d_masked.flex_hessian_valid.fill_(True)
+      active = wp.array([True, False], dtype=bool)
+      mjwarp.set_state(m, d_masked, saved_plastic, State.PLASTIC, active=active)
+      masked_plastic = d_masked.plastic.numpy()
+      masked_valid = d_masked.flex_hessian_valid.numpy()
+      _assert_eq(masked_plastic[0], saved_plastic_np[0], "masked_plastic_w0")
+      _assert_eq(masked_plastic[1], np.zeros(psize), "masked_plastic_w1_untouched")
+      self.assertFalse(masked_valid[0, 0])
+      self.assertTrue(masked_valid[0, 1])
+      self.assertTrue(masked_valid[1, 0])
+      self.assertTrue(masked_valid[1, 1])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests the collision driver."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -33,6 +35,7 @@ from mujoco_warp._src.collision_primitive import plane_convex
 from mujoco_warp._src.collision_sdf import MeshData
 from mujoco_warp._src.collision_sdf import OptimizationParams
 from mujoco_warp._src.collision_sdf import VolumeData
+from mujoco_warp._src.collision_sdf import box_project
 from mujoco_warp._src.collision_sdf import ellipsoid
 from mujoco_warp._src.collision_sdf import grad_box
 from mujoco_warp._src.collision_sdf import grad_ellipsoid
@@ -45,18 +48,18 @@ from mujoco_warp.test_data.collision_sdf.utils import register_sdf_plugins
 _TOLERANCE = 5e-5
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def plane_convex_test(convex_in: Geom, dist_out: wp.array[wp.vec4]):
   dist, pos, normal = plane_convex(wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.0), convex_in, 0.0)
   dist_out[0] = dist
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def volume_gradient_test(volume: VolumeData, result_out: wp.array[wp.vec3]):
   result_out[0] = sample_volume_grad(wp.vec3(0.0), volume)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def volume_gradient_step_test(volume: VolumeData, result_out: wp.array[wp.vec4]):
   params = OptimizationParams()
   params.rel_mat = wp.identity(3, dtype=float)
@@ -67,7 +70,7 @@ def volume_gradient_step_test(volume: VolumeData, result_out: wp.array[wp.vec4])
   result_out[0] = wp.vec4(point[0], point[1], point[2], dist)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def primitive_sdf_singularities_test(
   # In:
   box_pts: wp.array[wp.vec3],
@@ -81,6 +84,22 @@ def primitive_sdf_singularities_test(
   ellipsoid_grad_out[0] = grad_ellipsoid(wp.vec3(0.0), size)
   for i in range(box_pts.shape[0]):
     box_grads_out[i] = grad_box(box_pts[i], size)
+
+
+@wp.kernel(enable_backward=False)
+def box_project_test(
+  # In:
+  center: wp.vec3,
+  half_size: wp.vec3,
+  pts: wp.array[wp.vec3],
+  # Out:
+  dists_out: wp.array[float],
+  projected_out: wp.array[wp.vec3],
+):
+  tid = wp.tid()
+  dist, projected = box_project(center, half_size, pts[tid])
+  dists_out[tid] = dist
+  projected_out[tid] = projected
 
 
 def _assert_eq(a, b, name):
@@ -630,6 +649,28 @@ class CollisionTest(parameterized.TestCase):
           </worldbody>
         </mujoco>
         """,
+    "capsule_box_skewer_face": """
+        <mujoco>
+          <worldbody>
+            <geom type="box" size="0.4 0.3 0.2"/>
+            <body pos="0 0.01 0.05">
+              <geom type="capsule" size="0.1 0.5"/>
+              <freejoint/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+    "capsule_box_skewer_edge": """
+        <mujoco>
+          <worldbody>
+            <geom type="box" size="1 0.1 0.1"/>
+            <body pos="0 0.01 0">
+              <geom type="capsule" size="0.05 1" euler="45 0 0"/>
+              <freejoint/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
   }
 
   @classmethod
@@ -655,10 +696,61 @@ class CollisionTest(parameterized.TestCase):
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
     kernel = collision_convex.ccd_kernel_builder(GeomType.BOX.value, GeomType.BOX.value, 35, 16, True, 0, block_dim, 0)
-    collision_convex._ccd_grid_size(kernel, 1, device)
+    collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
     self.assertIs(occupancy_module, launch_module)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "the CPU keeps a scratch row per candidate")
+  def test_ccd_scratch_row_per_thread(self):
+    """Threads that reuse their scratch row find the contacts of a row per candidate."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <replicate count="6" offset=".15 0 0" euler="0 0 10">
+            <body>
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+          <replicate count="6" offset=".205 0 0">
+            <body pos="0 1 0">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" margin=".01"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=128,
+      nconmax=64,
+    )
+    device = d.ncollision.device
+
+    qpos = d.qpos.numpy()
+    qpos[:, 2::7] += np.linspace(0.0, 0.05, d.nworld)[:, None]
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+
+    contact = []
+    for sm_count in (device.sm_count, 1):
+      with mock.patch.object(device, "sm_count", sm_count):
+        nrow = collision_convex._ccd_scratch_rows(m, d)
+        d.contact.pos.fill_(wp.inf)
+        d.contact.dist.fill_(wp.inf)
+        mjw.collision(m, d)
+      nacon = d.nacon.numpy()[0]
+      worldid, pos, dist = d.contact.worldid.numpy()[:nacon], d.contact.pos.numpy()[:nacon], d.contact.dist.numpy()[:nacon]
+      order = np.lexsort((*pos.T, worldid))
+      contact.append((worldid[order], pos[order], dist[order]))
+
+    # fewer rows than candidates, some penetrating and some within the margin
+    self.assertLess(nrow, d.ncollision.numpy()[0])
+    self.assertLess(contact[0][2].min(), 0.0)
+    self.assertGreater(contact[0][2].max(), 0.0)
+    for expected, actual in zip(*contact):
+      np.testing.assert_array_equal(actual, expected)
 
   def test_native_ccd_disable_does_not_mutate_global_table(self):
     initial_type = MJ_COLLISION_TABLE[(GeomType.BOX, GeomType.BOX)]
@@ -904,6 +996,111 @@ class CollisionTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(contact_dist[worldid == 0], contact_dist[worldid == 1]))
 
+  @parameterized.named_parameters(
+    (
+      "sphere_sphere_coincident",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.1" euler="90 0 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.1" euler="0 90 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_sphere_coincident_parallel_axes",
+      """
+      <mujoco>
+        <worldbody>
+          <body euler="30 45 60">
+            <joint type="slide"/>
+            <geom size="0.1"/>
+          </body>
+          <body euler="30 0 0">
+            <body euler="0 45 60">
+              <joint type="slide"/>
+              <geom size="0.1"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_capsule_on_axis",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05" pos="0 0.1 0" euler="0 90 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="90 0 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "capsule_capsule_crossing_axes",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="0 90 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="90 0 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_cylinder_side_on_axis",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05" euler="90 0 0"/>
+          </body>
+          <body>
+            <geom size="0.1 0.3" type="cylinder" euler="0 90 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+  )
+  def test_coincident_sphere_contacts(self, xml):
+    """Coincident sphere centers take the normal from the geom z-axes, as in MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mujoco.mj_collision(mjm, mjd)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    self.assertEqual(mjd.ncon, 1)
+    self.assertEqual(d.nacon.numpy()[0], 1)
+    np.testing.assert_allclose(d.contact.dist.numpy()[0], mjd.contact.dist[0], atol=1e-5)
+    np.testing.assert_allclose(d.contact.pos.numpy()[0], mjd.contact.pos[0], atol=1e-5)
+    np.testing.assert_allclose(d.contact.frame.numpy()[0].flatten(), mjd.contact.frame[0], atol=1e-5)
+
   @parameterized.named_parameters((fixture, fixture) for fixture in _FIXTURES if fixture.startswith("mesh_plane"))
   def test_plane_mesh_contact_selection(self, fixture):
     """Matches MuJoCo's contact face and order; the whole-mesh spread heuristic fails."""
@@ -960,6 +1157,73 @@ class CollisionTest(parameterized.TestCase):
       self.assertLess(min(mjd.contact.dist), margin)
       self.assertGreater(max(mjd.contact.dist), margin)
       self.assertLess(max(mjd.contact.dist), margin + gap)
+
+  @parameterized.named_parameters(("hull_blocks", False), ("exhaustive", True))
+  def test_mesh_hull_blocks(self, exhaustive):
+    """Matches MuJoCo mesh contacts using hull blocks, with an 8-vertex mesh and without a graph."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="-1 -1 -1  1 -1 -1  -1 1 -1  1 1 -1  -1 -1 1  1 -1 1  -1 1 1  1 1 1" scale=".1 .1 .1"/>
+          <mesh name="ico" vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618
+                                   1 1.618 0  -1 1.618 0  1 -1.618 0  -1 -1.618 0
+                                   1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1" scale=".06 .06 .06"/>
+          <mesh name="ico2" vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618
+                                    1 1.618 0  -1 1.618 0  1 -1.618 0  -1 -1.618 0
+                                    1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1" scale=".06 .06 .06"/>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="0 0 1"/>
+          <body pos="0 0 .08" euler="10 20 30">
+            <freejoint/>
+            <geom type="mesh" mesh="ico"/>
+          </body>
+          <body pos=".02 .01 .25" euler="40 10 70">
+            <freejoint/>
+            <geom type="mesh" mesh="ico2"/>
+          </body>
+          <body pos="-.17 .03 .09" euler="5 15 25">
+            <freejoint/>
+            <geom type="mesh" mesh="cube"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertEqual(mjm.mesh_vertnum[mjm.mesh("cube").id], 8)
+    self.assertGreaterEqual(mjm.mesh_graphadr[mjm.mesh("ico").id], 0)
+    self.assertGreater(m.mesh_hullvertadr.numpy()[mjm.mesh("ico2").id], 0)
+    if exhaustive:
+      m.mesh_graphadr.fill_(-1)
+
+    mujoco.mj_collision(mjm, mjd)
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    mjw.collision(m, d)
+
+    # the scene has plane-mesh, mesh-mesh and small mesh contacts
+    pairs = {tuple(sorted(g)) for g in mjd.contact.geom[: mjd.ncon]}
+    self.assertContainsSubset({(0, 1), (0, 3), (1, 2), (1, 3)}, pairs)
+
+    nacon = d.nacon.numpy()[0]
+    self.assertEqual(nacon, mjd.ncon)
+    geom = d.contact.geom.numpy()[:nacon]
+    dist = d.contact.dist.numpy()[:nacon]
+    pos = d.contact.pos.numpy()[:nacon]
+    normal = d.contact.frame.numpy()[:nacon, 0]
+    for pair in pairs:
+      ref = [i for i in range(mjd.ncon) if tuple(sorted(mjd.contact.geom[i])) == pair]
+      act = [i for i in range(nacon) if tuple(sorted(geom[i])) == pair]
+      self.assertLen(act, len(ref), f"geom pair {pair}")
+      ref = sorted(ref, key=lambda i: mjd.contact.dist[i])
+      act = sorted(act, key=lambda i: dist[i])
+      np.testing.assert_allclose(dist[act], mjd.contact.dist[ref], atol=1e-4, err_msg=f"{pair}")
+      np.testing.assert_allclose(pos[act], mjd.contact.pos[ref], atol=1e-4, err_msg=f"{pair}")
+      np.testing.assert_allclose(normal[act], mjd.contact.frame[ref, :3], atol=1e-4, err_msg=f"{pair}")
 
   def _assert_plane_mesh_contacts(self, mjm, mjd, m, d):
     """Compares contact geometry in order with MuJoCo's independent C implementation."""
@@ -2187,6 +2451,100 @@ class CollisionTest(parameterized.TestCase):
     _assert_eq(d.contact.includemargin.numpy()[0], mjd.contact.includemargin[0], "includemargin")
     _assert_eq(d.contact.dim.numpy()[0], mjd.contact.dim[0], "dim")
 
+  @parameterized.parameters(
+    ("max", (0.64, 0.64, 0.16, 0.09, 0.09)),
+    ("geometric", (0.32, 0.32, 0.08, 0.03, 0.03)),
+    ("min", (0.16, 0.16, 0.04, 0.01, 0.01)),
+  )
+  def test_contact_fricmix(self, fricmix, expected):
+    """Tests option.fricmix modes across primitive, convex, hfield, and sdf contacts."""
+    # Primitive (plane-sphere), Convex (box-box), HField (hfield-sphere), SDF (sdf-sphere)
+    # plus priority override and explicit pair override in a single collision pass.
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option fricmix="{fricmix}" sdf_iterations="10" sdf_initpoints="40"/>
+        <asset>
+          <hfield name="hf" nrow="5" ncol="5" size="1 1 0.1 0.1"/>
+          <mesh name="cube"
+                vertex="0.1 0.1 0.1  0.1 0.1 -0.1  0.1 -0.1 0.1  0.1 -0.1 -0.1
+                        -0.1 0.1 0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  -0.1 -0.1 -0.1"/>
+        </asset>
+        <worldbody>
+          <!-- Primitive: plane vs sphere -->
+          <geom name="prim1" type="plane" size="10 10 .001" friction="0.16 0.04 0.01"/>
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom name="prim2" size="0.1" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- Convex: box vs box -->
+          <geom name="box1" type="box" pos="5 0 0" size="0.2 0.2 0.2" friction="0.16 0.04 0.01"/>
+          <body pos="5 0 0.38">
+            <freejoint/>
+            <geom name="box2" type="box" size="0.2 0.2 0.2" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- HField: hfield vs sphere -->
+          <geom name="hf1" type="hfield" hfield="hf" pos="10 0 0" friction="0.16 0.04 0.01"/>
+          <body pos="10 0 0.08">
+            <freejoint/>
+            <geom name="hf2" size="0.1" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- SDF: sphere vs sdf -->
+          <geom name="sdf1" type="sphere" pos="15 0 0" size="0.1" friction="0.16 0.04 0.01"/>
+          <body pos="15 0 0.18">
+            <freejoint/>
+            <geom name="sdf2" type="sdf" mesh="cube" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- Priority override -->
+          <geom name="prio1" type="sphere" pos="20 0 0" size="0.1" priority="1" friction="0.16 0.04 0.01"/>
+          <body pos="20 0 0.18">
+            <freejoint/>
+            <geom name="prio2" size="0.1" priority="0" friction="0.64 0.16 0.09"/>
+          </body>
+          <!-- Explicit pair override -->
+          <geom name="pair1" type="sphere" pos="25 0 0" size="0.1" friction="0.16 0.04 0.01"/>
+          <body pos="25 0 0.18">
+            <freejoint/>
+            <geom name="pair2" size="0.1" friction="0.64 0.16 0.09"/>
+          </body>
+        </worldbody>
+        <contact>
+          <pair geom1="pair1" geom2="pair2" friction="0.9 0.9 0.3 0.2 0.2"/>
+        </contact>
+      </mujoco>
+      """,
+    )
+
+    d.nacon.zero_()
+    d.contact.friction.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = d.nacon.numpy()[0]
+    self.assertGreater(nacon, 0)
+    self.assertEqual(int(d.overflow.numpy()[0]), 0)
+
+    c_geoms = {tuple(sorted(mjd.contact.geom[i])) for i in range(mjd.ncon)}
+    w_geoms = d.contact.geom.numpy()[:nacon]
+    w_fric = d.contact.friction.numpy()[:nacon]
+    c_fric = {tuple(sorted(mjd.contact.geom[i])): mjd.contact.friction[i] for i in range(mjd.ncon)}
+    expected_map = {
+      ("prim1", "prim2"): expected,
+      ("box1", "box2"): expected,
+      ("hf1", "hf2"): expected,
+      ("sdf1", "sdf2"): expected,
+      ("prio1", "prio2"): (0.16, 0.16, 0.04, 0.01, 0.01),
+      ("pair1", "pair2"): (0.9, 0.9, 0.3, 0.2, 0.2),
+    }
+    name_to_id = {mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_GEOM, i): i for i in range(mjm.ngeom)}
+    for (n1, n2), exp in expected_map.items():
+      key = tuple(sorted((name_to_id[n1], name_to_id[n2])))
+      self.assertIn(key, c_geoms)
+      matches = [i for i in range(nacon) if tuple(sorted(w_geoms[i])) == key]
+      self.assertNotEmpty(matches, f"Missing contact for {n1}-{n2}")
+      for i in matches:
+        _assert_eq(w_fric[i], c_fric[key], f"{n1}-{n2}")
+        _assert_eq(w_fric[i], np.array(exp, dtype=np.float32), f"{n1}-{n2}_expected")
+
   def test_box_box_face_penetration_depth(self):
     """Tests box-box face-to-face penetration depth calculation."""
     _, mjd, m, d = test_data.fixture(
@@ -2486,6 +2844,37 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(ellipsoid_dist_out.numpy()[0], -1.0, rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(ellipsoid_grad_out.numpy()[0], [0.0, 0.0, 0.0], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(box_grads_out.numpy(), expected_box_grads, rtol=1e-6, atol=1e-6)
+
+  def test_sdf_box_project_far_point(self):
+    """box_project clamps far points inside the box despite float32 cancellation."""
+    center = np.array([0.1, -0.2, 0.3], dtype=np.float32)
+    half_size = np.array([0.05, 0.05, 0.05], dtype=np.float32)
+    pts = np.array(
+      [
+        [400.0, -400.0, 400.0],
+        [-10000.0, 10000.0, -10000.0],
+        [10000.0, -10000.0, 10000.0],
+        [0.11, -10000.0, 0.29],
+        [0.11, -0.19, 0.31],
+      ],
+      dtype=np.float32,
+    )
+    pts_wp = wp.array(pts, dtype=wp.vec3)
+    dists_out = wp.full(len(pts), wp.inf, dtype=float)
+    projected_out = wp.full(len(pts), wp.vec3(wp.inf), dtype=wp.vec3)
+    wp.launch(
+      box_project_test,
+      dim=len(pts),
+      inputs=[wp.vec3(*center), wp.vec3(*half_size), pts_wp],
+      outputs=[dists_out, projected_out],
+    )
+    lo = center - half_size
+    hi = center + half_size
+    projected = projected_out.numpy()
+    self.assertTrue(np.all(projected >= lo))
+    self.assertTrue(np.all(projected <= hi))
+    np.testing.assert_array_equal(projected[-1], pts[-1])
+    self.assertEqual(dists_out.numpy()[-1], 0.0)
 
   @parameterized.parameters(1, 2)
   def test_sdf_disjoint_bounds_with_candidate_gap(self, nworld):
@@ -3030,6 +3419,106 @@ class CollisionTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(belt_sv[0], belt_sv[1]))
+
+  @parameterized.parameters("average", "series")
+  def test_solmix(self, solmix):
+    """Tests option.solmix across primitive, convex CCD, hfield, and SDF collision paths."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solmix="{solmix}" sdf_iterations="10" sdf_initpoints="40"/>
+        <asset>
+          <hfield name="hf" nrow="2" ncol="2" size="0.5 0.5 0.1 0.1"
+                  elevation="0 0  0 0"/>
+          <mesh name="cube"
+                vertex="0.1 0.1 0.1  0.1 0.1 -0.1  0.1 -0.1 0.1  0.1 -0.1 -0.1
+                        -0.1 0.1 0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  -0.1 -0.1 -0.1"/>
+        </asset>
+        <worldbody>
+          <geom name="floor" type="plane" size="10 10 0.1"
+                solref="0.02 1" solimp="0.9 0.95 0.0 0.5 2"/>
+          <!-- primitive: standard + standard, d0 = 0 differentiability -->
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom name="prim_std" type="sphere" size="0.1"
+                  solref="0.004 0.5" solimp="0.0 0.8 0.01 0.3 3"/>
+          </body>
+          <!-- primitive: direct + standard -->
+          <body pos="0.5 0 0.09">
+            <freejoint/>
+            <geom name="prim_dir" type="sphere" size="0.1"
+                  solref="-1000 0" solimp="0.5 0.85 0.004 0.7 2"/>
+          </body>
+          <!-- primitive: pure damper -->
+          <body pos="1.0 0 0.09">
+            <freejoint/>
+            <geom name="prim_damper" type="sphere" size="0.1"
+                  solref="0 -15" solimp="0.6 0.9 0.002 0.5 2"/>
+          </body>
+          <!-- primitive: priority override -->
+          <body pos="1.5 0 0.09">
+            <freejoint/>
+            <geom name="prim_pri" type="sphere" size="0.1" priority="1"
+                  solref="0.01 0.8" solimp="0.4 0.7 0.003 0.4 2"/>
+          </body>
+          <!-- primitive: explicit pair -->
+          <body pos="2.0 0 0.09">
+            <freejoint/>
+            <geom name="prim_pair" type="sphere" size="0.1"
+                  solref="0.004 1" solimp="0.0 0.8 0.01 0.5 2"/>
+          </body>
+          <!-- convex CCD: ellipsoid-ellipsoid -->
+          <body pos="0 2 0.5">
+            <geom name="ccd1" type="ellipsoid" size="0.12 0.1 0.08"
+                  solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
+          </body>
+          <body pos="0 2 0.64">
+            <freejoint/>
+            <geom name="ccd2" type="ellipsoid" size="0.1 0.12 0.08"
+                  solref="0.005 0.6" solimp="0.0 0.8 0.009 0.4 2"/>
+          </body>
+          <!-- hfield CCD -->
+          <geom name="hf_geom" type="hfield" hfield="hf" pos="2 2 0.05"
+                solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
+          <body pos="2 2 0.14">
+            <freejoint/>
+            <geom name="hf_ball" type="sphere" size="0.1"
+                  solref="0.004 0.5" solimp="0.0 0.8 0.009 0.5 2"/>
+          </body>
+          <!-- SDF narrowphase -->
+          <body pos="-2 2 0.09" euler="45 0 0">
+            <freejoint/>
+            <geom name="sdf_cube" type="sdf" mesh="cube"
+                  solref="0.004 0.5" solimp="0.0 0.8 0.01 0.5 2"/>
+          </body>
+        </worldbody>
+        <contact>
+          <pair geom1="floor" geom2="prim_pair"/>
+        </contact>
+      </mujoco>
+      """,
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.solref.fill_(wp.inf)
+    d.contact.solimp.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    c_geom = d.contact.geom.numpy()[:nacon]
+    c_solref = d.contact.solref.numpy()[:nacon]
+    c_solimp = d.contact.solimp.numpy()[:nacon]
+
+    # Verify every MuJoCo contact pair appears in MJWarp with matching solref and solimp
+    mj_pairs = set(tuple(sorted(g)) for g in mjd.contact.geom)
+    self.assertGreaterEqual(len(mj_pairs), 8)  # 5 prim + ccd + hfield + sdf
+    for g_pair in mj_pairs:
+      mj_idx = [i for i, g in enumerate(mjd.contact.geom) if tuple(sorted(g)) == g_pair]
+      mjw_idx = [i for i, g in enumerate(c_geom) if tuple(sorted(g)) == g_pair]
+      self.assertNotEmpty(mjw_idx, f"Missing contact pair {g_pair}")
+      np.testing.assert_allclose(c_solref[mjw_idx[0]], mjd.contact.solref[mj_idx[0]], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(c_solimp[mjw_idx[0]], mjd.contact.solimp[mj_idx[0]], rtol=1e-5, atol=1e-5)
 
 
 # box-box primitive collider parity with MuJoCo's mjc_BoxBox
