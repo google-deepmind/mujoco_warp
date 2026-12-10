@@ -1250,7 +1250,8 @@ def _linesearch_bracket_step(
 
   Returns the bracket (lo, lo_alpha, hi, hi_alpha), the best step so far and its improvement, and
   whether the search is done. The linesearch kernel has the same step inline: calling this there
-  changes how its elliptic variant rounds.
+  changes how its elliptic variant rounds. Inline in the on-chip tier, it makes the tier spill
+  more registers when compiled for sm_90 and older.
   """
   # accept the lowest-cost converged candidate regardless of the sign of its derivative
   conv_lo = _linesearch_accepts(lo_next, gtol_accept)
@@ -9280,7 +9281,6 @@ def _copies_wait(): ...
 # entries of the vectors and its rows of M and of the Cholesky factor stay in registers, and the
 # Jacobian rows and the row values in shared memory. Rows past the shared budget stay in global
 # memory and pass through a few shared rows when they are needed.
-_ONCHIP_MAX_DOFS = types.H_ONE_TILE_MAX
 # Shared memory of a one-warp block [bytes]; a two-warp block gets one and a half times that. It
 # sets the rows held on-chip and, with the registers, the blocks per SM.
 _ONCHIP_SHARED_BYTES = 8192
@@ -9302,22 +9302,14 @@ _ONCHIP_STAGE_BUFFERS = 2
 
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   """Whether the megakernel of a model is the on-chip tier."""
-  if not d.qacc.device.is_cuda or m.opt.cone != types.ConeType.PYRAMIDAL or m.nv > _ONCHIP_MAX_DOFS:
+  if not d.qacc.device.is_cuda or m.opt.cone != types.ConeType.PYRAMIDAL or m.nv > types.H_ONE_TILE_MAX:
     return False
   return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
 
 
-def _onchip_threads_per_sm(m: types.Model) -> int:
-  """Threads of the on-chip tier that must fit an SM, which bounds its registers; 0: no bound."""
-  if m.nv <= _ONCHIP_BOUND_MAX_DOFS:
-    return 512
-  # two warps: 5 blocks per SM (unbounded, the compiler takes registers that leave room for 4)
-  return 320 if m.nv > 32 else 0
-
-
-def _onchip_block_dim(m: types.Model) -> int:
+def _onchip_block_dim(nv: int) -> int:
   """Threads of a block of the on-chip tier: a thread per dof, in whole warps."""
-  return 32 * -(-m.nv // 32)
+  return 32 if nv <= 32 else 64
 
 
 def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
@@ -9326,12 +9318,15 @@ def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
   A row's values (Jaref, J v, D, force, state) are read in every phase, its Jacobian row in two
   passes of an iteration: the values of more rows are held.
   """
-  tsp = (m.nv + 3) // 4 * 4
-  budget = int(_ONCHIP_SHARED_BYTES) * (1 + _onchip_block_dim(m) // 32) // 2
+  tsp = m.nv_pad
+  budget = _ONCHIP_SHARED_BYTES * (1 + _onchip_block_dim(m.nv) // 32) // 2
   njmax = (d.njmax + 3) // 4 * 4
   nvalue = min(njmax, int(_ONCHIP_VALUE_SHARE * budget) // 24 // 4 * 4)
   fixed = 4 * ((_ONCHIP_STAGE_BUFFERS * _ONCHIP_STAGE_ROWS + 1) * tsp + 4)
   rows = min(njmax, (budget - fixed - 24 * nvalue) // (4 * tsp) // 4 * 4)
+  if rows > nvalue:
+    # the values of the rows past nvalue take their share of the budget too
+    rows = min(njmax, (budget - fixed) // (4 * tsp + 24) // 4 * 4)
   # M's rows pass through the Jacobian's area on their way into registers
   rows = max(rows, tsp)
   return rows, max(nvalue, rows)
@@ -9340,6 +9335,7 @@ def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
 @cache_kernel
 def _solve_megakernel_onchip(
   nv: int,
+  nv_pad: int,
   nr_shared: int,
   nr_values: int,
   is_sparse: bool,
@@ -9347,14 +9343,20 @@ def _solve_megakernel_onchip(
   warn_overflow: int,
   warmstart: bool,
   run_qacc_smooth: bool,
-  threads_per_sm: int,
 ):
   """The Newton solve of a world in one block, with its state on-chip."""
   TS = nv
-  TSP = (nv + 3) // 4 * 4
+  TSP = nv_pad
   TSP4 = TSP // 4
-  BLOCK = 32 * -(-nv // 32)
+  BLOCK = _onchip_block_dim(nv)
   ONE_WARP = BLOCK == 32
+  # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
+  threads_per_sm = 0
+  if nv <= _ONCHIP_BOUND_MAX_DOFS:
+    threads_per_sm = 512
+  elif nv > 32:
+    # two warps: 5 blocks per SM (unbounded, the compiler takes registers that leave room for 4)
+    threads_per_sm = 320
   NR = nr_shared  # rows whose Jacobian row is held in shared memory
   NRV = nr_values  # rows whose values are, NR or more
   IS_SPARSE = is_sparse
@@ -9389,14 +9391,11 @@ def _solve_megakernel_onchip(
   TF = wp.tile(dtype=float, shape=(NF,))
   TI = wp.tile(dtype=int, shape=(NRV,))
 
-  # Element access without the block barrier of a tile assignment. These and the copies below
-  # reach into Warp's tile and array C++ types (data, tile_coord, address), as of Warp 1.15 to
-  # 1.21; a shared tile starts on a 16-byte boundary there (tile_alignment).
+  # Writes without the block barrier of a tile assignment, and float4 accesses. These and the
+  # copies below reach into Warp's tile and array C++ types (data, tile_coord, address), as of
+  # Warp 1.15 to 1.21; a shared tile starts on a 16-byte boundary there (tile_alignment).
   @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
   def fset(t: TF, i: int, v: float): ...
-
-  @wp.func_native(snippet="return t.data(wp::tile_coord(i));")
-  def fget(t: TF, i: int) -> float: ...
 
   # i must be a multiple of 4
   @wp.func_native(
@@ -9425,9 +9424,6 @@ def _solve_megakernel_onchip(
   @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
   def iset(t: TI, i: int, v: int): ...
 
-  @wp.func_native(snippet="return t.data(wp::tile_coord(i));")
-  def iget(t: TI, i: int) -> int: ...
-
   @wp.func
   def sync():
     """After it every thread sees what the others wrote to shared memory."""
@@ -9454,69 +9450,37 @@ def _solve_megakernel_onchip(
     """What `thread` passed to show() as value."""
     if wp.static(ONE_WARP):
       return _warp_shuffle(value, thread)
-    return fget(sf, wp.where(step % 2 == 0, VEC, STG) + thread)
+    return wp.tile_extract(sf, wp.where(step % 2 == 0, VEC, STG) + thread)
 
   @wp.func
   def seen_of(sf: TF, step: int, owner_value: float, owner: int) -> float:
     """What the owner passed to show() as owner_value."""
     if wp.static(ONE_WARP):
       return _warp_shuffle(owner_value, owner)
-    return fget(sf, SHOW + step % 2)
+    return wp.tile_extract(sf, SHOW + step % 2)
+
+  # a value of row r: in shared memory at base + r for the rows whose values are held there
+  @wp.func
+  def row_get(sf: TF, base: int, fallback: wp.array2d[float], worldid: int, r: int) -> float:
+    if r < wp.static(NRV):
+      return wp.tile_extract(sf, base + r)
+    return fallback[worldid, r]
 
   @wp.func
-  def jaref_get(sf: TF, ctx_Jaref: wp.array2d[float], worldid: int, r: int) -> float:
-    if r < NRV:
-      return fget(sf, JAREF + r)
-    return ctx_Jaref[worldid, r]
-
-  @wp.func
-  def jaref_set(
+  def row_set(
     # In:
     sf: TF,
+    base: int,
     worldid: int,
     r: int,
     v: float,
     # Out:
-    ctx_Jaref_out: wp.array2d[float],
+    fallback_out: wp.array2d[float],
   ):
-    if r < NRV:
-      fset(sf, JAREF + r, v)
+    if r < wp.static(NRV):
+      fset(sf, base + r, v)
     else:
-      ctx_Jaref_out[worldid, r] = v
-
-  @wp.func
-  def jv_get(sf: TF, ctx_jv: wp.array2d[float], worldid: int, r: int) -> float:
-    if r < NRV:
-      return fget(sf, JV + r)
-    return ctx_jv[worldid, r]
-
-  @wp.func
-  def jv_set(
-    # In:
-    sf: TF,
-    worldid: int,
-    r: int,
-    v: float,
-    # Out:
-    ctx_jv_out: wp.array2d[float],
-  ):
-    if r < NRV:
-      fset(sf, JV + r, v)
-    else:
-      ctx_jv_out[worldid, r] = v
-
-  @wp.func
-  def d_get(
-    # Data in:
-    efc_D_in: wp.array2d[float],
-    # In:
-    sf: TF,
-    worldid: int,
-    r: int,
-  ) -> float:
-    if r < NRV:
-      return fget(sf, DROW + r)
-    return efc_D_in[worldid, r]
+      fallback_out[worldid, r] = v
 
   # The Jacobian is read here and in row_dot_global only: everything else takes its rows from
   # shared memory, where they are dense.
@@ -9625,7 +9589,7 @@ def _solve_megakernel_onchip(
     if wp.static(IS_SPARSE):
       rowadr = efc_J_rowadr_in[worldid, r]
       for k in range(efc_J_rownnz_in[worldid, r]):
-        acc += efc_J_in[worldid, 0, rowadr + k] * fget(sf, VEC + efc_J_colind_in[worldid, 0, rowadr + k])
+        acc += efc_J_in[worldid, 0, rowadr + k] * wp.tile_extract(sf, VEC + efc_J_colind_in[worldid, 0, rowadr + k])
     else:
       # (VEC is zero past the dofs, whatever the row holds there)
       for j4 in range(TSP4):
@@ -9650,17 +9614,6 @@ def _solve_megakernel_onchip(
         if 4 * j4 + c < TS:
           acc += m0[4 * j4 + c] * v4[c]
     return acc
-
-  @wp.func
-  def jt_rows(sf: TF, rows: int, dof: int, value: wp.vec4) -> wp.vec4:
-    """Four rows at shared offset `rows`: their entries of a dof times their values."""
-    jcol = wp.vec4(
-      fget(sf, rows + dof),
-      fget(sf, rows + wp.static(TSP) + dof),
-      fget(sf, rows + wp.static(2 * TSP) + dof),
-      fget(sf, rows + wp.static(3 * TSP) + dof),
-    )
-    return wp.cw_mul(jcol, value)
 
   module_options = {"enable_mathdx_gemm": False, "block_dim": BLOCK, "max_unroll": max(64, TS)}
   bounds = {}
@@ -9752,8 +9705,8 @@ def _solve_megakernel_onchip(
           if k0 + u < m_end:
             fset(sf, SJ + tid * wp.static(TSP) + cols[u], vals[u])
       for j in range(wp.static(TS)):
-        m0[j] = fget(sf, SJ + tid * wp.static(TSP) + j)
-      diag = fget(sf, SJ + tid * wp.static(TSP) + tid)
+        m0[j] = wp.tile_extract(sf, SJ + tid * wp.static(TSP) + j)
+      diag = wp.tile_extract(sf, SJ + tid * wp.static(TSP) + tid)
     if tid < wp.static(TSP):
       fset(sf, VEC + tid, qacc)
     scale = 1.0 / wp.max(types.MJ_MINVAL, wp.tile_reduce(wp.add, wp.tile(diag))[0])
@@ -9788,20 +9741,16 @@ def _solve_megakernel_onchip(
     sync()
     for q in range(wp.static(NRQ)):
       r = tid + wp.static(BLOCK) * q
-      if r < nr:
-        fset(sf, JAREF + r, row_dot(sf, SJ + r * wp.static(TSP)) - row_aref[q])
-      elif r < nrv:
-        fset(
-          sf,
-          JAREF + r,
-          row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r) - row_aref[q],
-        )
-      elif r < nefc:
-        ctx_Jaref_out[worldid, r] = (
-          row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r) - efc_aref_in[worldid, r]
-        )
+      if r < nrv:
+        dot = float(0.0)
+        if r < nr:
+          dot = row_dot(sf, SJ + r * wp.static(TSP))
+        else:
+          dot = row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r)
+        fset(sf, JAREF + r, dot - row_aref[q])
     # (a row keeps its thread, r modulo the block, whether it is held in shared memory or not)
-    for r in range(tid + wp.static(BLOCK * NRQ), nefc, wp.static(BLOCK)):
+    r_start = tid + ((wp.static(NRV + BLOCK - 1) - tid) // wp.static(BLOCK)) * wp.static(BLOCK)
+    for r in range(r_start, nefc, wp.static(BLOCK)):
       ctx_Jaref_out[worldid, r] = (
         row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r) - efc_aref_in[worldid, r]
       )
@@ -9829,7 +9778,7 @@ def _solve_megakernel_onchip(
       if tid == 0 and (first != 0 or ls_exhausted != 0):
         changed = 1
       for r in range(tid, nefc, wp.static(BLOCK)):
-        D = d_get(efc_D_in, sf, worldid, r)
+        D = row_get(sf, DROW, efc_D_in, worldid, r)
         is_equality = r < ne
         is_friction = (not is_equality) and (r < ne + nf)
         frictionloss = float(0.0)
@@ -9839,7 +9788,7 @@ def _solve_megakernel_onchip(
           is_equality,
           is_friction,
           False,
-          jaref_get(sf, ctx_Jaref_out, worldid, r),
+          row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
           D,
           frictionloss,
           r,
@@ -9853,7 +9802,7 @@ def _solve_megakernel_onchip(
         new_state = int(res[1])
         old_state = int(0)
         if r < wp.static(NRV):
-          old_state = iget(si, r)
+          old_state = wp.tile_extract(si, r)
           iset(si, r, new_state)
           fset(sf, FORCE + r, res[0])
           fset(sf, DACT + r, wp.where(new_state == QUADRATIC, D, 0.0))
@@ -9914,11 +9863,17 @@ def _solve_megakernel_onchip(
                   if efc_state_out[worldid, r0 + c] == QUADRATIC:
                     dact4[c] = efc_D_in[worldid, r0 + c]
           if own:
-            qfrc4 += jt_rows(sf, rows, tid, force4)
+            jcol = wp.vec4(
+              wp.tile_extract(sf, rows + tid),
+              wp.tile_extract(sf, rows + wp.static(TSP) + tid),
+              wp.tile_extract(sf, rows + wp.static(2 * TSP) + tid),
+              wp.tile_extract(sf, rows + wp.static(3 * TSP) + tid),
+            )
+            qfrc4 += wp.cw_mul(jcol, force4)
             if wp.length_sq(dact4) != 0.0:
               for c4 in range(4):
                 rb = rows + c4 * wp.static(TSP)
-                a = dact4[c4] * fget(sf, rb + tid)
+                a = dact4[c4] * wp.tile_extract(sf, rb + tid)
                 for j4 in range(wp.static(TSP4)):
                   v4 = fget4(sf, rb + 4 * j4)
                   for c in range(4):
@@ -10000,8 +9955,9 @@ def _solve_megakernel_onchip(
           if r < wp.static(NR):
             fset(sf, JV + r, row_dot(sf, SJ + r * wp.static(TSP)))
           else:
-            jv_set(
+            row_set(
               sf,
+              JV,
               worldid,
               r,
               row_dot_global(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r),
@@ -10013,9 +9969,9 @@ def _solve_megakernel_onchip(
       gtol = tolerance * ls_tolerance * wp.sqrt(search_dot) / scale
       local_gauss = wp.vec2(search * (ma - qsm), 0.5 * search * mv)
       for r in range(tid, ne, wp.static(BLOCK)):
-        jv = jv_get(sf, ctx_jv_out, worldid, r)
-        jvD = jv * d_get(efc_D_in, sf, worldid, r)
-        local_gauss += wp.vec2(jvD * jaref_get(sf, ctx_Jaref_out, worldid, r), 0.5 * jv * jvD)
+        jv = row_get(sf, JV, ctx_jv_out, worldid, r)
+        jvD = jv * row_get(sf, DROW, efc_D_in, worldid, r)
+        local_gauss += wp.vec2(jvD * row_get(sf, JAREF, ctx_Jaref_out, worldid, r), 0.5 * jv * jvD)
 
       lo_alpha_in = grad_scale
       local_lo_in = wp.vec4(0.0)
@@ -10025,10 +9981,10 @@ def _solve_megakernel_onchip(
           lo_alpha_in,
           ne,
           nf,
-          d_get(efc_D_in, sf, worldid, r),
+          row_get(sf, DROW, efc_D_in, worldid, r),
           efc_frictionloss_in[worldid],
-          jaref_get(sf, ctx_Jaref_out, worldid, r),
-          jv_get(sf, ctx_jv_out, worldid, r),
+          row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
+          row_get(sf, JV, ctx_jv_out, worldid, r),
         )
       initial6 = types.vec6(local_gauss[0], local_gauss[1], local_lo_in[0], local_lo_in[1], local_lo_in[2], local_lo_in[3])
       initial6_sum = wp.tile_reduce(wp.add, wp.tile(initial6, preserve_type=True))[0]
@@ -10066,30 +10022,20 @@ def _solve_megakernel_onchip(
               mid_alpha,
               ne,
               nf,
-              d_get(efc_D_in, sf, worldid, r),
+              row_get(sf, DROW, efc_D_in, worldid, r),
               efc_frictionloss_in[worldid],
-              jaref_get(sf, ctx_Jaref_out, worldid, r),
-              jv_get(sf, ctx_jv_out, worldid, r),
+              row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
+              row_get(sf, JV, ctx_jv_out, worldid, r),
             )
             local_lo += r_lo
             local_hi += r_hi
             local_mid += r_mid
-          local_combined = wp.mat33(
-            local_lo[0],
-            local_hi[0],
-            local_mid[0],
-            local_lo[1],
-            local_hi[1],
-            local_mid[1],
-            local_lo[2],
-            local_hi[2],
-            local_mid[2],
-          )
+          local_combined = wp.matrix_from_cols(local_lo, local_hi, local_mid)
           result = wp.tile_reduce(wp.add, wp.tile(local_combined, preserve_type=True))[0]
           gauss_lo, gauss_hi, gauss_mid = _eval_pt_3alphas(quad_gauss, lo_next_alpha, hi_next_alpha, mid_alpha)
-          lo_next = gauss_lo + wp.vec3(result[0, 0], result[1, 0], result[2, 0])
-          hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
-          mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
+          lo_next = gauss_lo + result[:, 0]
+          hi_next = gauss_hi + result[:, 1]
+          mid = gauss_mid + result[:, 2]
 
           lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done = _linesearch_bracket_step(
             lo,
@@ -10124,11 +10070,12 @@ def _solve_megakernel_onchip(
       qacc += alpha * search
       ma += alpha * mv
       for r in range(tid, nefc, wp.static(BLOCK)):
-        jaref_set(
+        row_set(
           sf,
+          JAREF,
           worldid,
           r,
-          jaref_get(sf, ctx_Jaref_out, worldid, r) + alpha * jv_get(sf, ctx_jv_out, worldid, r),
+          row_get(sf, JAREF, ctx_Jaref_out, worldid, r) + alpha * row_get(sf, JV, ctx_jv_out, worldid, r),
           ctx_Jaref_out,
         )
       ls_exhausted = 0
@@ -10142,8 +10089,8 @@ def _solve_megakernel_onchip(
       # (a world without rows has no constraint force, not the residual of its solve)
       qfrc_constraint_out[worldid, tid] = wp.where(nefc == 0, 0.0, ma - qsm - grad_scale * grad)
     for r in range(tid, nrv, wp.static(BLOCK)):
-      efc_force_out[worldid, r] = fget(sf, FORCE + r)
-      efc_state_out[worldid, r] = iget(si, r)
+      efc_force_out[worldid, r] = wp.tile_extract(sf, FORCE + r)
+      efc_state_out[worldid, r] = wp.tile_extract(si, r)
     if tid == 0:
       solver_niter_out[worldid] = niter
       if overflow != 0:
@@ -10152,20 +10099,29 @@ def _solve_megakernel_onchip(
   return kernel
 
 
-def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext):
+def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
   """Solves every world in one launch of the on-chip tier."""
+  nr_shared, nr_values = _onchip_rows(m, d)
+  if ctx is not None:
+    jaref, jv = ctx.Jaref, ctx.jv
+  else:
+    # only the values of rows past those held on-chip go to global memory
+    shape = (d.nworld, d.njmax) if d.njmax > nr_values else (0, 0)
+    jaref = wp.empty(shape, dtype=float, device=d.qacc.device)
+    jv = wp.empty(shape, dtype=float, device=d.qacc.device)
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
   wp.launch_tiled(
     _solve_megakernel_onchip(
       m.nv,
-      *_onchip_rows(m, d),
+      m.nv_pad,
+      nr_shared,
+      nr_values,
       m.is_sparse,
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
-      bool(warmstart),
+      warmstart,
       run_qacc_smooth,
-      _onchip_threads_per_sm(m),
     ),
     dim=d.nworld,
     inputs=[
@@ -10198,10 +10154,10 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext):
       d.efc.state,
       d.efc.Ma,
       d.overflow,
-      ctx.Jaref,
-      ctx.jv,
+      jaref,
+      jv,
     ],
-    block_dim=_onchip_block_dim(m),
+    block_dim=_onchip_block_dim(m.nv),
   )
 
 
@@ -11525,8 +11481,6 @@ def solve(
       island.compute_island_mapping(m, d)
     return
 
-  if ctx is None:
-    ctx = create_solver_context(m, d, inplace_cholesky=True)
   _solve(m, d, ctx, skip=skip, qfrc_smooth_eff_ready=qfrc_smooth_eff_ready, efm_con=efm_con)
   if m.opt.noslip_iterations > 0 and not (m.opt.enableflags & types.EnableBit.PRIMALNOSLIP):
     noslip(m, d)
@@ -11538,13 +11492,21 @@ def solve(
 def _solve(
   m: types.Model,
   d: types.Data,
-  ctx: SolverContext,
+  ctx: SolverContext | None = None,
   compact: bool = False,
   skip: wp.array | None = None,
   qfrc_smooth_eff_ready: bool = False,
   efm_con: Optional[tuple] = None,
 ):
   """Finds forces that satisfy constraints."""
+  # (the on-chip tier solves every world, and has no proximal outer loop)
+  proximal = (m.opt.enableflags & types.EnableBit.PRIMALNOSLIP) and m.opt.noslip_iterations > 0
+  if m.opt.iterations != 0 and skip is None and not proximal and _megakernel_supported(m, compact) and _megakernel_onchip(m, d):
+    _solve_onchip(m, d, ctx)
+    return
+
+  if ctx is None:
+    ctx = create_solver_context(m, d, inplace_cholesky=True)
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   if is_discrete:
     d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx, ready=qfrc_smooth_eff_ready))
@@ -11554,12 +11516,6 @@ def _solve(
       ctx.efm_con = efm_con if efm_con is not None else passive.build_efm_con(m, d)
     if m.nflex and m.nflexvert and ctx.flex_scratch is None:
       ctx.flex_scratch = passive.flex_stretch_scratch(m, d)
-
-  # (the on-chip tier solves every world, and has no proximal outer loop)
-  proximal = (m.opt.enableflags & types.EnableBit.PRIMALNOSLIP) and m.opt.noslip_iterations > 0
-  if m.opt.iterations != 0 and skip is None and not proximal and _megakernel_supported(m, compact) and _megakernel_onchip(m, d):
-    _solve_onchip(m, d, ctx)
-    return
 
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)

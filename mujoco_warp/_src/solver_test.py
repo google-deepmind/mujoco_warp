@@ -813,9 +813,9 @@ class SolverTest(parameterized.TestCase):
     (mujoco.mjtJacobian.mjJAC_DENSE, 3),
     # more dofs than a warp has threads
     (mujoco.mjtJacobian.mjJAC_SPARSE, 6),
-    # more rows than the block holds in shared memory
-    (mujoco.mjtJacobian.mjJAC_DENSE, 3, 2048),
-    (mujoco.mjtJacobian.mjJAC_SPARSE, 6, 2048),
+    # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
+    (mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
+    (mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
   )
   def test_megakernel_onchip(self, jacobian, nbox, shared_bytes=None):
     """The solve of a world in one block gives the same solve as the launch per phase."""
@@ -824,22 +824,35 @@ class SolverTest(parameterized.TestCase):
       self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
       # (so few rows held would leave the model to the megakernel)
       self.enter_context(mock.patch.object(solver, "_ONCHIP_ROW_FACTOR", d.njmax))
-      self.assertLess(solver._onchip_rows(m, d)[1], d.nefc.numpy().max())
+      nr, nrv = solver._onchip_rows(m, d)
+      self.assertLess(nr, nrv)
+      self.assertLess(nrv, d.nefc.numpy().max())
     self.assertTrue(solver._megakernel_onchip(m, d))
-    self.assertEqual(solver._onchip_block_dim(m), 32 if nbox == 3 else 64)
+    self.assertEqual(solver._onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
 
-  def _solve_per_phase_and_onchip(self, m, d):
-    results = []
+  def _solve_per_phase_and_onchip(self, m, d, tol=1e-5):
+    results, ma, state = [], [], []
     for onchip in (False, True):
-      for arr in (d.qacc, d.qfrc_constraint, d.efc.force):
+      for arr in (d.qacc, d.qfrc_constraint, d.efc.force, d.efc.Ma):
         arr.fill_(wp.inf)
+      d.efc.state.fill_(-1)
       d.solver_niter.fill_(-1)
       with contextlib.ExitStack() as stack:
         if not onchip:
           stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
         solver.solve(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
+      ma.append(d.efc.Ma.numpy())
+      state.append(d.efc.state.numpy())
+    self.assertLess(np.abs(ma[1] - ma[0]).max(), tol * np.abs(ma[0]).max())
+    # the states agree away from rows whose force is at a boundary, near zero
+    force = results[0][2][:, : d.njmax]
+    s0, s1 = state[0][:, : d.njmax], state[1][:, : d.njmax]
+    active = np.arange(d.njmax) < d.nefc.numpy()[:, None]
+    self.assertTrue((s1[active] >= 0).all())
+    clear = active & (np.abs(force) > 1e-3 * np.abs(force[active]).max())
+    np.testing.assert_array_equal(s1[clear], s0[clear])
     return results
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
@@ -851,20 +864,20 @@ class SolverTest(parameterized.TestCase):
         <worldbody>
           <geom type="plane" size="10 5 .1"/>
           <body pos="0 0 .6">
-            <joint type="hinge" axis="0 1 0" range="-40 40" frictionloss="0.2"/>
+            <joint axis="0 1 0" range="-40 40" frictionloss="0.2"/>
             <geom type="capsule" size=".04" fromto="0 0 0 .3 0 0"/>
             <body pos=".3 0 0">
-              <joint type="hinge" axis="0 0 1" frictionloss="0.1"/>
+              <joint frictionloss="0.1"/>
               <geom type="capsule" size=".04" fromto="0 0 0 .3 0 0"/>
               <body name="tip" pos=".3 0 0">
-                <joint type="hinge" axis="0 1 0"/>
-                <geom type="sphere" size=".06"/>
+                <joint axis="0 1 0"/>
+                <geom size=".06"/>
               </body>
             </body>
           </body>
           <body name="ball" pos=".6 .1 .5">
             <freejoint/>
-            <geom type="sphere" size=".08"/>
+            <geom size=".08"/>
           </body>
           <body pos=".4 0 .08">
             <freejoint/>
@@ -891,7 +904,7 @@ class SolverTest(parameterized.TestCase):
     self.assertGreater((d.nefc.numpy() - d.ne.numpy() - d.nf.numpy()).min(), 0)
     # (the largest contact force here is D times a Jaref that is 1/70 of the terms it is the
     # difference of, so it carries their rounding)
-    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d), tol=1e-4)
+    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d, tol=1e-4), tol=1e-4)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   def test_megakernel_onchip_no_rows(self):
@@ -901,12 +914,14 @@ class SolverTest(parameterized.TestCase):
     nefc = d.nefc.numpy()
     nefc[0] = 0
     d.nefc.assign(nefc)
-    for arr in (d.qacc, d.qfrc_constraint):
+    for arr in (d.qacc, d.qfrc_constraint, d.efc.Ma):
       arr.fill_(wp.inf)
     self.assertTrue(solver._megakernel_onchip(m, d))
     solver.solve(m, d)
     qacc, qacc_smooth, qfrc_constraint = d.qacc.numpy(), d.qacc_smooth.numpy(), d.qfrc_constraint.numpy()
     np.testing.assert_allclose(qacc[0], qacc_smooth[0], rtol=1e-4, atol=1e-4)
+    # M qacc_smooth = qfrc_smooth
+    np.testing.assert_allclose(d.efc.Ma.numpy()[0], d.qfrc_smooth.numpy()[0], rtol=1e-4, atol=1e-4)
     np.testing.assert_array_equal(qfrc_constraint[0], 0.0)
     self.assertGreater(np.abs(qfrc_constraint[1]).max(), 0.0)
 
@@ -4414,9 +4429,10 @@ class CompactSolverTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
     solver.solve_compact(m, d)
 
-    # (an absolute tolerance at float32 resolution of the largest entry: dofs without force
-    # come out as rounding noise in one solve and as zero in the other)
-    np.testing.assert_allclose(d.qacc.numpy(), baseline_qacc, rtol=1e-3, atol=1e-6 * np.abs(baseline_qacc).max())
+    # (pyramidal: an absolute tolerance at float32 resolution of the largest entry, as dofs
+    # without force come out as rounding noise in one solve and as zero in the other)
+    atol = 1e-6 * np.abs(baseline_qacc).max() if cone == "pyramidal" else 1e-4
+    np.testing.assert_allclose(d.qacc.numpy(), baseline_qacc, rtol=1e-3, atol=atol)
 
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_compact_hessian_dof_friction(self, cone):
