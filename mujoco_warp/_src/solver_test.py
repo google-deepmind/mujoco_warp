@@ -7268,7 +7268,7 @@ class ProximalSolverTest(parameterized.TestCase):
     np.testing.assert_array_equal(d_tst.qacc.numpy()[:, asleep_dofs], np.zeros((d_tst.nworld, len(asleep_dofs))))
 
   @staticmethod
-  def _make_h_perm_xml(integrator: str, cone: str, sleep: bool = False) -> str:
+  def _make_h_perm_xml(integrator: str, cone: str, sleep: bool = False, flex_mass: float = 0.5) -> str:
     passive_attr = ' passive="true"' if integrator == "discrete" else ""
     sleep_flag = '<flag sleep="enable"/>' if sleep else ""
     rf_physics = '<elasticity young="1e4" poisson="0.3"/>' if sleep else '<edge equality="true"/>'
@@ -7289,7 +7289,7 @@ class ProximalSolverTest(parameterized.TestCase):
               <joint name="right" type="slide" axis="-1 0 0"/>
               <geom type="box" size=".01 .05 .05" mass="1"/>
               <flexcomp name="rf" type="box" count="4 3 3" spacing=".03 .03 .03"
-                        pos="-.04 0 -.05" dim="3" mass=".5">
+                        pos="-.04 0 -.05" dim="3" mass="{flex_mass}">
                 {rf_physics}
                 <contact selfcollide="none"{passive_attr}/>
                 <pin id="0 1 2 3 4 5 6 7 8"/>
@@ -7299,7 +7299,7 @@ class ProximalSolverTest(parameterized.TestCase):
               <joint name="left" type="slide" axis="1 0 0"/>
               <geom type="box" size=".01 .05 .05" mass="1"/>
               <flexcomp name="lf" type="box" count="4 3 3" spacing=".03 .03 .03"
-                        pos=".04 0 -.05" dim="3" mass=".5">
+                        pos=".04 0 -.05" dim="3" mass="{flex_mass}">
                 <elasticity young="1e4" poisson="0.3" damping="0.01"/>
                 <contact selfcollide="none"{passive_attr}/>
                 <pin id="0 1 2 3 4 5 6 7 8"/>
@@ -7372,10 +7372,14 @@ class ProximalSolverTest(parameterized.TestCase):
     ctx_n = solver.create_solver_context(m_n, d_n, inplace_cholesky=inplace_cholesky)
     solver._solve(m_p, d_p, ctx_p)
     solver._solve(m_n, d_n, ctx_n)
-    qacc_scale = max(1.0, float(np.abs(d_n.qacc.numpy()).max()))
-    np.testing.assert_allclose(d_p.qacc.numpy(), d_n.qacc.numpy(), rtol=1e-4, atol=1e-4 * qacc_scale)
-    qfrc_scale = max(1.0, float(np.abs(d_n.qfrc_constraint.numpy()).max()))
-    np.testing.assert_allclose(d_p.qfrc_constraint.numpy(), d_n.qfrc_constraint.numpy(), rtol=1e-4, atol=1e-4 * qfrc_scale)
+    qacc_p, qacc_n = d_p.qacc.numpy(), d_n.qacc.numpy()
+    self.assertTrue(np.isfinite(qacc_p).all() and np.isfinite(qacc_n).all(), "Non-finite accelerations")
+    qacc_scale = max(1.0, float(np.abs(qacc_n).max()))
+    np.testing.assert_allclose(qacc_p, qacc_n, rtol=1e-4, atol=1e-4 * qacc_scale)
+    qfrc_p, qfrc_n = d_p.qfrc_constraint.numpy(), d_n.qfrc_constraint.numpy()
+    self.assertTrue(np.isfinite(qfrc_p).all() and np.isfinite(qfrc_n).all(), "Non-finite constraint forces")
+    qfrc_scale = max(1.0, float(np.abs(qfrc_n).max()))
+    np.testing.assert_allclose(qfrc_p, qfrc_n, rtol=1e-4, atol=1e-4 * qfrc_scale)
 
   @parameterized.parameters(1, 2)
   def test_newton_h_perm_parity_discrete_elliptic(self, nworld: int):
@@ -7516,7 +7520,8 @@ class ProximalSolverTest(parameterized.TestCase):
     np.testing.assert_allclose(d_cp.qacc.numpy(), d_cn.qacc.numpy(), rtol=1e-5, atol=1e-5)
 
     # Discrete + sleep parity with at least one asleep tree (exercises _mask_sleeping_h permuted).
-    xml_ds = self._make_h_perm_xml("discrete", "elliptic", sleep=True)
+    # Heavier flexes improve Hessian conditioning for the solve comparison.
+    xml_ds = self._make_h_perm_xml("discrete", "elliptic", sleep=True, flex_mass=1.0)
     mjm_ds, mjd_ds, m_ds, _ = test_data.fixture(xml=xml_ds)
     self.assertTrue(m_ds.has_h_perm)
     mjd_ds.ctrl[:] = [0.05, 0.04]
@@ -7527,7 +7532,13 @@ class ProximalSolverTest(parameterized.TestCase):
     m_ds_unperm = self._unpermuted_model(mjm_ds, m_ds)
     d_sp = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
     d_sn = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
-    self.assertTrue(np.any(d_sp.tree_awake.numpy() == 0))
+    for d_cur in (d_sp, d_sn):
+      mjw.fwd_position(m_ds, d_cur)
+      mjw.fwd_velocity(m_ds, d_cur)
+      mjw.fwd_actuation(m_ds, d_cur)
+      mjw.fwd_acceleration(m_ds, d_cur)
+      self.assertGreater(int(d_cur.nefc.numpy()[0]), 0)
+      self.assertTrue(np.any(d_cur.tree_awake.numpy() == 0))
     self._assert_h_perm_solve_parity(m_ds, m_ds_unperm, d_sp, d_sn)
 
 
