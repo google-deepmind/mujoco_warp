@@ -9232,16 +9232,6 @@ return v;
 def _warp_shuffle(v: float, src: int) -> float: ...
 
 
-@wp.func_native(
-  snippet="""
-#if defined(__CUDA_ARCH__)
-__syncwarp();
-#endif
-"""
-)
-def _syncwarp(): ...
-
-
 # A copy from a global array to a shared tile that runs while the thread goes on (cp.async, a
 # plain copy before sm_80). BYTES, CACHE and TYPE are filled in per element size.
 _COPY_ASYNC_SNIPPET = """
@@ -9423,14 +9413,6 @@ def _solve_megakernel_onchip(
 
   @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
   def iset(t: TI, i: int, v: int): ...
-
-  @wp.func
-  def sync():
-    """After it every thread sees what the others wrote to shared memory."""
-    if wp.static(ONE_WARP):
-      _syncwarp()
-    else:
-      _syncthreads()
 
   # The threads of one warp read each other's registers by shuffles. Across warps a value goes
   # through shared memory behind a block barrier: show() publishes one value of every thread
@@ -9710,7 +9692,7 @@ def _solve_megakernel_onchip(
     if tid < wp.static(TSP):
       fset(sf, VEC + tid, qacc)
     scale = 1.0 / wp.max(types.MJ_MINVAL, wp.tile_reduce(wp.add, wp.tile(diag))[0])
-    sync()
+    _syncthreads()
     ma = mul_m(sf, m0)
 
     if wp.static(RUN_QACC_SMOOTH):
@@ -9730,7 +9712,7 @@ def _solve_megakernel_onchip(
     # ---- Jacobian rows held in shared memory (zero padded to whole groups of four rows), Jaref
     if wp.static(IS_SPARSE):
       zero_rows(sf, tid, SJ, 4 * nr4)
-      sync()
+      _syncthreads()
     request_rows(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, 0, 4 * nr4, nr, SJ)
     for q in range(wp.static(NRQ)):
       r = tid + wp.static(BLOCK) * q
@@ -9738,7 +9720,7 @@ def _solve_megakernel_onchip(
         fset(sf, DROW + r, row_d[q])
     _copies_commit()
     _copies_wait()
-    sync()
+    _syncthreads()
     for q in range(wp.static(NRQ)):
       r = tid + wp.static(BLOCK) * q
       if r < nrv:
@@ -9813,7 +9795,7 @@ def _solve_megakernel_onchip(
         if old_state != new_state:
           changed += 1
       nchanged = wp.tile_reduce(wp.add, wp.tile(changed))[0]
-      sync()
+      _syncthreads()
 
       search_unchanged = nchanged == 0
       if search_unchanged:
@@ -9831,7 +9813,7 @@ def _solve_megakernel_onchip(
         if nstage > 0:
           if wp.static(IS_SPARSE):
             zero_rows(sf, tid, STG, wp.static(STAGE))
-            sync()
+            _syncthreads()
           request_stage(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, 0, nefc)
           _copies_commit()
         for g in range(nr4 + nstage):
@@ -9848,7 +9830,7 @@ def _solve_megakernel_onchip(
               if stage + 1 < nstage:
                 zero_rows(sf, tid, STG + ((stage + 1) % wp.static(NBUF)) * wp.static(STAGE * TSP), wp.static(STAGE))
             _copies_wait()
-            sync()
+            _syncthreads()
             if stage + 1 < nstage:
               request_stage(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, stage + 1, nefc)
               _copies_commit()
@@ -9881,7 +9863,7 @@ def _solve_megakernel_onchip(
                       hm[4 * j4 + c] += a * v4[c]
           if g >= nr4:
             # the buffer of this group is the one that the next request but one fills
-            sync()
+            _syncthreads()
         grad = ma - qsm - (qfrc4[0] + qfrc4[1] + qfrc4[2] + qfrc4[3])
         grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad))[0]
         grad_scale = 1.0
@@ -9949,7 +9931,7 @@ def _solve_megakernel_onchip(
       if not search_unchanged:
         if tid < wp.static(TSP):
           fset(sf, VEC + tid, search)
-        sync()
+        _syncthreads()
         mv = mul_m(sf, m0)
         for r in range(tid, nefc, wp.static(BLOCK)):
           if r < wp.static(NR):
@@ -9964,7 +9946,7 @@ def _solve_megakernel_onchip(
               ctx_jv_out,
             )
         # (the sums below read the rows from other threads when there are equality rows)
-        sync()
+        _syncthreads()
 
       gtol = tolerance * ls_tolerance * wp.sqrt(search_dot) / scale
       local_gauss = wp.vec2(search * (ma - qsm), 0.5 * search * mv)
