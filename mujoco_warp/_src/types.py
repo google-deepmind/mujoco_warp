@@ -2705,7 +2705,8 @@ class Constraint:
 
   With Data.island_order the rows are grouped by island, not by type, and the rows of an island
   group with dense rows (Data.island_groups.group_dense) have J_rownnz 0: their entries are the
-  group's block of J, a row of the group's DOFs each. get_data_into restores MuJoCo's rows.
+  group's block of J, a row of the group's DOFs each. get_data_into restores MuJoCo's rows; the
+  columns of sleeping trees, which are in no group, stay zero in dense rows.
 
   Attributes:
     type: constraint type (ConstraintType)            (nworld, njmax)
