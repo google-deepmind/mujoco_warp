@@ -308,6 +308,9 @@ class TypesTest(parameterized.TestCase):
       "light_range",
       "light_softness",
       "light_texid",
+      # CPU-only AL-IPC flex adhesion parameters.
+      "flex_adhesion",
+      "flex_adhesionside",
     }
   )
 
