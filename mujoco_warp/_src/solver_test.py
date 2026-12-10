@@ -907,6 +907,23 @@ class SolverTest(parameterized.TestCase):
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d, tol=1e-4), tol=1e-4)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_unaligned_jacobian(self):
+    """A dense Jacobian off a 16-byte boundary is left to the megakernel."""
+    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3)
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    d.qacc.fill_(wp.inf)
+    solver.solve(m, d)
+    expected = d.qacc.numpy()
+    J = d.efc.J
+    buffer = wp.zeros(J.size + 1, dtype=float)
+    d.efc.J = wp.array(ptr=buffer.ptr + 4, shape=J.shape, dtype=float, device=J.device)
+    wp.copy(d.efc.J, J)
+    self.assertFalse(solver._megakernel_onchip(m, d))
+    d.qacc.fill_(wp.inf)
+    solver.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   def test_megakernel_onchip_no_rows(self):
     """A world without rows is solved without qacc_smooth, and gets no constraint force."""
     m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3)

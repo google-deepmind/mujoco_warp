@@ -9237,7 +9237,7 @@ def _warp_shuffle(v: float, src: int) -> float: ...
 _COPY_ASYNC_SNIPPET = """
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 unsigned s = (unsigned)__cvta_generic_to_shared(&t.data(wp::tile_coord(i)));
-asm volatile("cp.async.CACHE.shared.global [%0], [%1], BYTES;\\n" :: "r"(s), "l"(wp::address(a, w, r, k)));
+asm volatile("cp.async.CACHE.shared.global [%0], [%1], BYTES;\\n" :: "r"(s), "l"(wp::address(a, w, r, k)) : "memory");
 #else
 *reinterpret_cast<TYPE*>(&t.data(wp::tile_coord(i))) = *reinterpret_cast<const TYPE*>(wp::address(a, w, r, k));
 #endif
@@ -9293,6 +9293,10 @@ _ONCHIP_STAGE_BUFFERS = 2
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   """Whether the megakernel of a model is the on-chip tier."""
   if not d.qacc.device.is_cuda or m.opt.cone != types.ConeType.PYRAMIDAL or m.nv > types.H_ONE_TILE_MAX:
+    return False
+  # the tier copies a dense Jacobian row 16 bytes at a time, which must be aligned
+  J = d.efc.J
+  if not m.is_sparse and (J.ptr % 16 != 0 or J.strides[1] % 16 != 0 or J.strides[2] != 4):
     return False
   return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
 
@@ -9396,12 +9400,6 @@ def _solve_megakernel_onchip(
   # i must be a multiple of 4
   @wp.func_native(snippet="*reinterpret_cast<float4*>(&t.data(wp::tile_coord(i))) = make_float4(v[0], v[1], v[2], v[3]);")
   def fset4(t: TF, i: int, v: wp.vec4): ...
-
-  # four floats of a dense Jacobian row; k must be a multiple of 4 (rows are padded to that)
-  @wp.func_native(
-    snippet="const float4 v = *reinterpret_cast<const float4*>(wp::address(a, i, j, k)); return wp::vec4(v.x, v.y, v.z, v.w);"
-  )
-  def load4(a: wp.array3d[float], i: int, j: int, k: int) -> wp.vec4: ...
 
   # Copies from the Jacobian to shared memory that run while the thread goes on (plain copies
   # before sm_80): four floats of a dense row (i and k multiples of 4), or one entry.
@@ -9575,7 +9573,13 @@ def _solve_megakernel_onchip(
     else:
       # (VEC is zero past the dofs, whatever the row holds there)
       for j4 in range(TSP4):
-        acc += wp.dot(load4(efc_J_in, worldid, r, 4 * j4), fget4(sf, VEC + 4 * j4))
+        row4 = wp.vec4(
+          efc_J_in[worldid, r, 4 * j4],
+          efc_J_in[worldid, r, 4 * j4 + 1],
+          efc_J_in[worldid, r, 4 * j4 + 2],
+          efc_J_in[worldid, r, 4 * j4 + 3],
+        )
+        acc += wp.dot(row4, fget4(sf, VEC + 4 * j4))
     return acc
 
   @wp.func
