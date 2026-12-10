@@ -7397,35 +7397,48 @@ class ProximalSolverTest(parameterized.TestCase):
         ctrl = d.ctrl.numpy()
         ctrl[1] = [0.02, 0.08]
         d.ctrl.assign(ctrl)
-        mjw.fwd_position(m, d)
-        mjw.fwd_velocity(m, d)
-        mjw.fwd_actuation(m, d)
-        mjw.fwd_acceleration(m, d)
+      mjw.fwd_position(m, d)
+      mjw.fwd_velocity(m, d)
+      mjw.fwd_actuation(m, d)
+      mjw.fwd_acceleration(m, d)
       return d
 
     d_perm = _make_batched_data()
     d_nat = _make_batched_data()
 
-    # Verify exact Hessian and single-Newton-step search/decrement parity before full solve.
+    # Compare independently assembled Hessians before checking Cholesky parity.
     ctx_hp = solver.create_solver_context(m, d_perm, inplace_cholesky=False)
     ctx_hn = solver.create_solver_context(m_unperm, d_nat, inplace_cholesky=False)
     solver.init_context(m, d_perm, ctx_hp, grad=True)
     solver.init_context(m_unperm, d_nat, ctx_hn, grad=True)
     h_inv = m.h_invperm.numpy()
+    h_perm = ctx_hp.h.numpy()
+    h_nat = ctx_hn.h.numpy()
     for wid in range(nworld):
-      h_p = ctx_hp.h.numpy()[wid, : m.nv, : m.nv]
+      h_p = h_perm[wid, : m.nv, : m.nv]
       h_p_sym = np.triu(h_p) + np.triu(h_p, 1).T
-      h_n = ctx_hn.h.numpy()[wid, : m.nv, : m.nv]
+      h_n = h_nat[wid, : m.nv, : m.nv]
       h_n_sym = np.triu(h_n) + np.triu(h_n, 1).T
       h_n_perm = h_n_sym[np.ix_(h_inv, h_inv)]
       h_scale = max(1.0, float(np.abs(h_n_perm).max()))
       np.testing.assert_allclose(h_p_sym, h_n_perm, rtol=1e-5, atol=1e-5 * h_scale)
-    s_scale = max(1.0, float(np.abs(ctx_hn.search.numpy()).max()))
-    np.testing.assert_allclose(ctx_hp.search.numpy(), ctx_hn.search.numpy(), rtol=1e-4, atol=1e-4 * s_scale)
+      h_p[:] = np.triu(h_n_perm)
+
+    # Reuse the natural-order system so assembly roundoff does not affect solve parity.
+    # The permuted solver gathers the gradient from natural DOF order itself.
+    ctx_hp.h.assign(h_perm)
+    wp.copy(ctx_hp.grad, ctx_hn.grad)
+    solver._cholesky_factorize_solve(m, d_perm, ctx_hp)
+    search_perm = ctx_hp.search.numpy()
+    search_nat = ctx_hn.search.numpy()
+    self.assertTrue(np.isfinite(search_perm).all())
+    self.assertTrue(np.isfinite(search_nat).all())
+    s_scale = max(1.0, float(np.abs(search_nat).max()))
+    np.testing.assert_allclose(search_perm, search_nat, rtol=1e-4, atol=1e-4 * s_scale)
     np.testing.assert_allclose(ctx_hp.search_dot.numpy(), ctx_hn.search_dot.numpy(), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(ctx_hp.newton_decrement.numpy(), ctx_hn.newton_decrement.numpy(), rtol=1e-4, atol=1e-4)
     if nworld > 1:
-      self.assertFalse(np.allclose(ctx_hp.search.numpy()[0], ctx_hp.search.numpy()[1]))
+      self.assertFalse(np.allclose(search_perm[0], search_perm[1]))
 
     # Compare direct solver solve for both inplace_cholesky=True and False.
     for inplace_cholesky in (True, False):
