@@ -17,16 +17,5 @@ BENCHMARKS = [
     "replay": "bag.npz",
     "assets": [(ASSETS[0], "model/flex")],
   },
-  {
-    "name": "ipc_bag_hoop",
-    "mjcf": "bag_hoop.xml",
-    "nworld": 64,
-    "nstep": 500,
-    "nconmax": 8192,
-    "nccdmax": 8192,
-    "njmax": 3072,
-    "replay": "bag_hoop.npz",
-    "assets": [(ASSETS[0], "model/flex")],
-  },
   # TODO(team): Add ipc_knot (model/flex/knot.xml) once 1D flex IPC is supported.
 ]
