@@ -5820,18 +5820,13 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         step = groups - 1
     if first >= stop:
       return
-    if npanel > 0 or chained:
-      k = tk * wp.static(TILE_SIZE)
-      y_k = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(k, 0), storage="shared", bounds_check=False)
-      if factor:
-        U_kk = wp.tile_load(
-          ctx_hfactor_out[worldid],
-          shape=(TILE_SIZE, TILE_SIZE),
-          offset=(k, k),
-          storage="shared",
-          bounds_check=False,
-          aligned=True,
-        )
+    # Panel column, clamped for the first launch, which has none. Loaded on every path: with these
+    # loads in the branches that use them, ipc_bag is 2% slower.
+    k = wp.min(tk, col_cnt_in.shape[1] - 1) * wp.static(TILE_SIZE)
+    U_kk = wp.tile_load(
+      ctx_hfactor_out[worldid], shape=(TILE_SIZE, TILE_SIZE), offset=(k, k), storage="shared", bounds_check=False, aligned=True
+    )
+    y_k = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(k, 0), storage="shared", bounds_check=False)
     for task in range(first, stop, step):
       ti = tk - 1
       tj = tk
