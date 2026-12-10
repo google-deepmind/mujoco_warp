@@ -7428,6 +7428,9 @@ class ProximalSolverTest(parameterized.TestCase):
     # The permuted solver gathers the gradient from natural DOF order itself.
     ctx_hp.h.assign(h_perm)
     wp.copy(ctx_hp.grad, ctx_hn.grad)
+    ctx_hp.search.fill_(wp.inf)
+    ctx_hp.search_dot.fill_(wp.inf)
+    ctx_hp.newton_decrement.fill_(wp.inf)
     solver._cholesky_factorize_solve(m, d_perm, ctx_hp)
     search_perm = ctx_hp.search.numpy()
     search_nat = ctx_hn.search.numpy()
