@@ -32,6 +32,7 @@ from mujoco_warp import IntegratorType
 from mujoco_warp import OverflowType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
+from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import derivative
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import MJ_MAXVAL
@@ -2103,6 +2104,64 @@ class ForwardTest(parameterized.TestCase):
       current, target = target, current
     if nworld == 2:
       self.assertFalse(np.allclose(*d.qpos.numpy()))
+
+  @parameterized.product(nworld=(1, 2), solver=("CG", "Newton"))
+  def test_step_out_of_place_ipc(self, nworld, solver):
+    """Fresh and reused outputs preserve IPC contact history across steps."""
+    mjm, _, m, reference = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".004" gravity="4 0 -9.81" integrator="discrete" solver="{solver}" iterations="400">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 .1" condim="3" friction=".8 .005 .0001"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".05 .05 1" radius=".004" mass=".09" pos="0 0 .0045">
+            <contact selfcollide="none" condim="3" friction=".8 .005 .0001"/>
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=32,
+      njmax=64,
+    )
+    if nworld == 2:
+      qvel = reference.qvel.numpy()
+      qvel[1, 0::3] = 0.5
+      reference.qvel.assign(qvel)
+    for _ in range(10):
+      mjw.step(m, reference)
+    self.assertGreater(float(reference.flexvert_lambda.numpy().max()), 0.0)
+    current = adjoint_util.clone_nograd(reference)
+    target = mjw.make_data(mjm, nworld=nworld, nconmax=32, njmax=64)
+    fields = ("qpos", "qvel", "flexvert_lambda", "flexvert_conage")
+    for step_index in range(3):
+      fresh = mjw.make_data(mjm, nworld=nworld, nconmax=32, njmax=64)
+      fresh.qpos.fill_(wp.inf)
+      fresh.qvel.fill_(wp.inf)
+      before = {name: vars(current)[name].numpy().copy() for name in fields}
+      if step_index == 1:
+        with wp.ScopedCapture() as capture:
+          mjw.step(m, current, fresh)
+          mjw.step(m, current, target)
+        wp.capture_launch(capture.graph)
+      else:
+        mjw.step(m, current, fresh)
+        mjw.step(m, current, target)
+      for name in fields:
+        np.testing.assert_array_equal(vars(current)[name].numpy(), before[name], err_msg=f"input {name}")
+      mjw.step(m, reference)
+      for result in (fresh, target):
+        for name in fields:
+          np.testing.assert_allclose(
+            vars(result)[name].numpy(), vars(reference)[name].numpy(), rtol=1e-5, atol=1e-5, err_msg=name
+          )
+        np.testing.assert_array_equal(result.overflow.numpy(), 0)
+      current, target = target, current
+    if nworld == 2:
+      self.assertFalse(np.allclose(*reference.qvel.numpy()))
 
   @parameterized.product(
     overrides=[

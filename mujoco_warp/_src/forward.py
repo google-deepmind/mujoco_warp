@@ -4124,6 +4124,8 @@ _STEP_STATE_FIELDS = (
   "act",
   "history",
   "plastic",
+  "flexvert_lambda",
+  "flexvert_conage",
   "ctrl",
   "qfrc_applied",
   "xfrc_applied",
