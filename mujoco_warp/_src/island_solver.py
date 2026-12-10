@@ -1051,6 +1051,7 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
     vbase: int,
     ndof: int,
     lane: int,
+    ncone: int,
     H_in: wp.array2d[float],
     hrow0: int,
     grad_in: wp.array[float],
@@ -1066,30 +1067,32 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
       wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(hrow0, 0)))
       wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(hrow0 + _TILE, 0)), offset=(0, _TILE))
       wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(hrow0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
-    add_cone_contacts(
-      opt_impratio_invsqrt,
-      contact_friction_in,
-      contact_dim_in,
-      contact_efc_address_in,
-      efc_id_in,
-      efc_J_rownnz_in,
-      efc_J_rowadr_in,
-      efc_J_colind_in,
-      efc_J_in,
-      efc_D_in,
-      efc_state_in,
-      dof2row_in,
-      row_jaref_in,
-      worldid,
-      row0,
-      nrow,
-      block,
-      vbase,
-      ndof,
-      lane,
-      cone_rows_out,
-      U,
-    )
+    # ncone: the group's rows in the cone's middle zone
+    if ncone > 0:
+      add_cone_contacts(
+        opt_impratio_invsqrt,
+        contact_friction_in,
+        contact_dim_in,
+        contact_efc_address_in,
+        efc_id_in,
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        efc_D_in,
+        efc_state_in,
+        dof2row_in,
+        row_jaref_in,
+        worldid,
+        row0,
+        nrow,
+        block,
+        vbase,
+        ndof,
+        lane,
+        cone_rows_out,
+        U,
+      )
     if wp.static(CHOLESKY_KEEP_OPPOSITE):
       wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
     else:
@@ -1823,6 +1826,7 @@ def _megakernel(
                   vbase,
                   n,
                   lane,
+                  ncone,
                   H_out[worldid],
                   hrow0,
                   grad_out[worldid],
@@ -1851,6 +1855,7 @@ def _megakernel(
                   vbase,
                   n,
                   lane,
+                  ncone,
                   H_out[worldid],
                   hrow0,
                   grad_out[worldid],
@@ -1886,6 +1891,7 @@ def _megakernel(
                     vbase,
                     n,
                     lane,
+                    ncone,
                     H_out[worldid],
                     hrow0,
                     grad_out[worldid],
@@ -1918,31 +1924,32 @@ def _megakernel(
                         rc = _pool_rc(tilebase, ntile, i, j)
                         A[i, j] = H_out[worldid, rc[0], rc[1]]
                     tile_sync()
-                    wp.static(add_cone_contacts)(
-                      opt_impratio_invsqrt,
-                      contact_friction_in,
-                      contact_dim_in,
-                      contact_efc_address_in,
-                      efc_id_in,
-                      efc_J_rownnz_in,
-                      efc_J_rowadr_in,
-                      efc_J_colind_in,
-                      efc_J_in,
-                      efc_D_in,
-                      efc_state_out,
-                      dof2row_in,
-                      row_jaref_out,
-                      worldid,
-                      row0,
-                      nrow,
-                      block,
-                      vbase,
-                      n,
-                      lane,
-                      cone_rows_out,
-                      A,
-                    )
-                    tile_sync()
+                    if ncone > 0:
+                      wp.static(add_cone_contacts)(
+                        opt_impratio_invsqrt,
+                        contact_friction_in,
+                        contact_dim_in,
+                        contact_efc_address_in,
+                        efc_id_in,
+                        efc_J_rownnz_in,
+                        efc_J_rowadr_in,
+                        efc_J_colind_in,
+                        efc_J_in,
+                        efc_D_in,
+                        efc_state_out,
+                        dof2row_in,
+                        row_jaref_out,
+                        worldid,
+                        row0,
+                        nrow,
+                        block,
+                        vbase,
+                        n,
+                        lane,
+                        cone_rows_out,
+                        A,
+                      )
+                      tile_sync()
                     sums = wp.static(factorize)(A, b, size, A, x)
                   else:
                     sums = wp.static(solve_only)(A, b, size, x)
@@ -1978,6 +1985,7 @@ def _megakernel(
                 vbase,
                 n,
                 lane,
+                ncone,
                 H_out[worldid],
                 hrow0,
                 grad_out[worldid],

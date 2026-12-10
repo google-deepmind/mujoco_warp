@@ -484,7 +484,7 @@ class IslandSolverTest(parameterized.TestCase):
     <mujoco>
       <option cone="elliptic" jacobian="sparse" gravity="0 0 5" tolerance="1e-10"/>
       <worldbody>
-        <geom type="plane" size="10 10 .1" condim="3"/>
+        <geom type="plane" size="10 10 .1"/>
         <body pos="0 0 .0299">
           <freejoint/>
           <geom type="sphere" size=".03"/>
@@ -508,13 +508,9 @@ class IslandSolverTest(parameterized.TestCase):
     d = mjw.put_data(mjm, mjd)
     # the contact is in the cone's middle zone at the start point
     d.qacc_warmstart.zero_()
-    create = island_solver.create_context
-    contexts = []
-    with mock.patch.object(
-      island_solver, "create_context", side_effect=lambda *args: contexts.append(create(*args)) or contexts[-1]
-    ):
-      mjw.forward(m, d)
-    ctx = contexts[-1]
+    mjw.forward(m, d)
+    _prefill(d)
+    ctx = island_solver.solve(m, d)
     group = int(np.argmax(d.island_groups.group_nv.numpy()[0]))
     n = d.island_groups.group_nv.numpy()[0, group]
     self.assertGreater(n, island_solver._ONE_TILE_NV)
@@ -1334,7 +1330,7 @@ class IslandSolverTest(parameterized.TestCase):
         <replicate count="4" offset=".5 0 0">
           <body pos="0 0 .029">
             <freejoint/>
-            <geom type="box" size=".04 .05 .03" mass=".5" condim="3"/>
+            <geom type="box" size=".04 .05 .03" mass=".5"/>
           </body>
           <body pos="0 .5 .029">
             <freejoint/>
@@ -1354,6 +1350,7 @@ class IslandSolverTest(parameterized.TestCase):
     mujoco.mj_forward(mjm, mjd)
     d = mjw.put_data(mjm, mjd, njmax=1024)
     d.qacc_warmstart.zero_()
+    _prefill(d)
     with mock.patch.object(island, "_DENSE", dense):
       mjw.forward(m, d)
     self.assertTrue(d.island_order)

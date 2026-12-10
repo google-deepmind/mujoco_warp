@@ -8350,7 +8350,7 @@ def _solve_done(warn_overflow: int, proximal: bool = False, record_iter_overflow
 
 # The linesearch runs in ray units anchored at the last gradient rebuild, and
 # its bracketing arithmetic cannot resolve steps below ~eps times the gross
-# derivative-term magnitude over the curvature (see linesearch_iterative_kernel).
+# derivative-term magnitude over the curvature (see _linesearch_iterative_kernel).
 # A world whose tolerance sits below that floor could never terminate on the
 # stale ray; rebuilding re-anchors the arithmetic at the current (much smaller)
 # gradient scale. The 8 is an allowance for the reduction depth of the sums.
