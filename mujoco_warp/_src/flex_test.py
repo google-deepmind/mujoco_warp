@@ -8826,6 +8826,283 @@ class FlexRodBendingTest(parameterized.TestCase):
     self.assertTrue(has_geom_flex)
     self.assertTrue(has_flex_flex)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.product(
+    integrator=["Euler", "discrete"],
+    section=["circle", "box"],
+    nworld=[1, 2],
+  )
+  def test_rod_der_plasticity(self, integrator, section, nworld):
+    """DER 1D rod bending and torsion plasticity matches MuJoCo across integrators and sections."""
+    sec_attr = 'section="box" sectionsize="0.01 0.004"' if section == "box" else ""
+    rad_attr = "" if section == "box" else 'radius="0.005"'
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}">
+          <flag energy="enable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="rod" type="grid" count="7 1 1" spacing="0.05 0.05 0.05"
+                    pos="0 0 0.5" {rad_attr} dim="1" mass="0.12">
+            <pin id="0 1"/>
+            <edge equality="true" solref="0.005 1"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5e5" poisson="0.3" damping="0.01" yield="0.005" {sec_attr}/>
+          </flexcomp>
+        </worldbody>
+        <actuator>
+          <motor joint="rod_twist"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    f = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "rod")
+    nhinge = 5
+    nedge = 6
+    padr = int(mjm.flex_plasticadr[f])
+    self.assertEqual(int(mjm.flex_plasticmode[f]), 1)
+    self.assertGreaterEqual(padr, 0)
+    self.assertEqual(mjm.nplastic, 6 * nedge + nhinge + 3 * nhinge)
+
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    ctrl = d.ctrl.numpy().copy()
+    for w in range(nworld):
+      qpos[w, 2] -= 0.02 + 0.005 * w
+      qvel[w, 2] = -1.5 - 0.5 * w
+      ctrl[w, 0] = 0.08 * (1.0 - 1.5 * w)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.ctrl.assign(ctrl)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mjd_w.qvel[:] = qvel[w]
+      mjd_w.ctrl[:] = ctrl[w]
+      mjds.append(mjd_w)
+
+    d.qfrc_spring.fill_(wp.inf)
+    d.energy.fill_(wp.inf)
+    for step_idx in range(15):
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjds[w])
+      mjw.step(m, d)
+      plastic_np = d.plastic.numpy()
+      qpos_np = d.qpos.numpy()
+      qvel_np = d.qvel.numpy()
+      qfrc_spring_np = d.qfrc_spring.numpy()
+      energy_np = d.energy.numpy()
+      for w in range(nworld):
+        np.testing.assert_allclose(
+          plastic_np[w], mjds[w].plastic, atol=2e-4, rtol=1e-3, err_msg=f"plastic w={w} step={step_idx}"
+        )
+        np.testing.assert_allclose(qpos_np[w], mjds[w].qpos, atol=2e-4, rtol=1e-3, err_msg=f"qpos w={w} step={step_idx}")
+        np.testing.assert_allclose(qvel_np[w], mjds[w].qvel, atol=5e-4, rtol=2e-3, err_msg=f"qvel w={w} step={step_idx}")
+        np.testing.assert_allclose(
+          qfrc_spring_np[w], mjds[w].qfrc_spring, atol=5e-3, rtol=2e-3, err_msg=f"qfrc_spring w={w} step={step_idx}"
+        )
+        np.testing.assert_allclose(energy_np[w], mjds[w].energy, atol=1e-4, rtol=2e-3, err_msg=f"energy w={w} step={step_idx}")
+
+    bp_start = padr + 6 * nedge + nhinge
+    plastic_out = d.plastic.numpy()
+    for w in range(nworld):
+      bp = plastic_out[w, bp_start : bp_start + 3 * nhinge]
+      self.assertGreater(np.linalg.norm(bp), 1e-2, f"Expected plastic yield in world {w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(plastic_out[0, bp_start:], plastic_out[1, bp_start:]))
+
+    # Verify State.PLASTIC get_state/set_state roundtrip and reset_data
+    spec = int(types.State.QPOS | types.State.QVEL | types.State.PLASTIC)
+    state_sz = mujoco.mj_stateSize(mjm, spec)
+    state_buf = wp.zeros((nworld, state_sz), dtype=float)
+    mjw.get_state(m, d, state_buf, spec)
+    mjw.reset_data(m, d)
+    np.testing.assert_array_equal(d.plastic.numpy(), 0.0)
+    mjw.set_state(m, d, state_buf, spec)
+    np.testing.assert_allclose(d.plastic.numpy(), plastic_out, atol=1e-6)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_rod_der_curved_and_clamped_rotation_plasticity(self):
+    """Curved-rest DER rod and clamped rotating-root DER rod plasticity match MuJoCo."""
+    # Quarter-circle curved rod + straight rod attached to a rotating hinge body
+    n_arc = 7
+    r_arc = 0.25
+    arc_pts = " ".join(
+      f"{r_arc * np.cos(0.5 * np.pi * i / (n_arc - 1)):.8g} {r_arc * np.sin(0.5 * np.pi * i / (n_arc - 1)):.8g} 0.4"
+      for i in range(n_arc)
+    )
+    arc_elems = " ".join(f"{i} {i + 1}" for i in range(n_arc - 1))
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0" timestep="0.002" integrator="discrete">
+          <flag energy="enable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="arc" type="direct" dim="1" mass="0.1" radius="0.005"
+                    point="{arc_pts}" element="{arc_elems}">
+            <pin id="0 1"/>
+            <edge equality="true" solref="0.005 1"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5e5" poisson="0.3" damping="0.01" yield="0.004"/>
+          </flexcomp>
+          <body name="rotor" pos="0 -0.4 0.4">
+            <inertial pos="0 0 0" mass="1.0" diaginertia="0.1 0.1 0.1"/>
+            <joint name="spin" type="hinge" axis="1 0 0" damping="0"/>
+            <flexcomp name="clamped" type="grid" count="5 1 1" spacing="0.06 0.06 0.06"
+                      radius="0.005" dim="1" mass="0.04">
+              <pin id="0 1"/>
+              <edge equality="true" solref="0.005 1"/>
+              <contact selfcollide="none" contype="0" conaffinity="0"/>
+              <elasticity young="1e7" poisson="0.3" damping="0.01" yield="0.004"/>
+            </flexcomp>
+          </body>
+          <body name="far_hold" pos="0.2 -0.4 0.4">
+            <inertial pos="0 0 0" mass="1.0" diaginertia="0.5 0.5 0.5"/>
+            <joint name="hold" type="hinge" axis="1 0 0" damping="10"/>
+          </body>
+        </worldbody>
+        <equality>
+          <joint joint1="hold" joint2="clamped_twist" solref="0.002 1"/>
+        </equality>
+      </mujoco>
+      """,
+    )
+    spin_dof = mjm.jnt_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "spin")]
+    qvel = np.zeros(mjm.nv)
+    qvel[0] = 2.0
+    qvel[1] = -2.0
+    qvel[spin_dof] = 8.0
+    mjd.qvel[:] = qvel
+    d.qvel.assign(qvel[None, :])
+
+    d.energy.fill_(wp.inf)
+    for step_idx in range(25):
+      mjd.qvel[spin_dof] = 8.0
+      qv = d.qvel.numpy()
+      qv[0, spin_dof] = 8.0
+      d.qvel.assign(qv)
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+      np.testing.assert_allclose(d.plastic.numpy()[0], mjd.plastic, atol=2e-4, rtol=1e-3, err_msg=f"plastic step={step_idx}")
+      np.testing.assert_allclose(d.qpos.numpy()[0], mjd.qpos, atol=2e-4, rtol=1e-3, err_msg=f"qpos step={step_idx}")
+      np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=5e-4, rtol=2e-3, err_msg=f"qvel step={step_idx}")
+      np.testing.assert_allclose(d.energy.numpy()[0], mjd.energy, atol=1e-4, rtol=2e-3, err_msg=f"energy step={step_idx}")
+
+    # Confirm both the curved arc and the rotating clamped-root rod yielded
+    plastic_out = d.plastic.numpy()[0]
+    for name in ("arc", "clamped"):
+      f = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, name)
+      nh = int(mjm.flex_bending[mjm.flex_bendingadr[f]])
+      ne = nh + 1
+      bp0 = int(mjm.flex_plasticadr[f]) + 6 * ne + nh
+      self.assertGreater(np.linalg.norm(plastic_out[bp0 : bp0 + 3 * nh]), 1e-2, f"{name} did not yield")
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.product(
+    integrator=["Euler", "discrete"],
+    nworld=[1, 2],
+  )
+  def test_rod_nonder_plasticity(self, integrator, nworld):
+    """Non-DER 1D rods (single-hinge and closed-loop hinge pairs) match MuJoCo with plasticity."""
+    n_loop = 8
+    r_loop = 0.15
+    loop_pts = " ".join(
+      f"{r_loop * np.cos(2.0 * np.pi * i / n_loop):.8g} {r_loop * np.sin(2.0 * np.pi * i / n_loop):.8g} 0.3"
+      for i in range(n_loop)
+    )
+    loop_elems = " ".join(f"{i} {(i + 1) % n_loop}" for i in range(n_loop))
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0" integrator="{integrator}">
+          <flag energy="enable"/>
+        </option>
+        <worldbody>
+          <body name="v0" pos="0 0 0"/>
+          <body name="v1" pos="0.1 0 0"/>
+          <body name="v2" pos="0.2 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+            <geom size="0.005" mass="0.01" contype="0" conaffinity="0"/>
+          </body>
+          <flexcomp name="loop" type="direct" dim="1" dof="full" mass="0.08"
+                    radius="0.005" point="{loop_pts}" element="{loop_elems}">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5e5" poisson="0.3" damping="0.01" yield="0.01"/>
+          </flexcomp>
+        </worldbody>
+        <deformable>
+          <flex name="single" dim="1" radius="0.005" body="v0 v1 v2" element="0 1 1 2">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5e5" damping="0.01" yield="0.01"/>
+          </flex>
+        </deformable>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    f_single = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "single")
+    f_loop = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "loop")
+    has_twist = m.flex_rod_has_twist.numpy()
+    self.assertFalse(bool(has_twist[f_single]))
+    self.assertFalse(bool(has_twist[f_loop]))
+    self.assertEqual(int(mjm.flex_plasticmode[f_single]), 1)
+    self.assertEqual(int(mjm.flex_plasticmode[f_loop]), 1)
+
+    # Displace both the single-hinge rod and the closed loop (in-plane + out-of-plane) past yield,
+    # with distinct per-world displacements when nworld > 1 to exercise batched indexing.
+    qpos = d.qpos.numpy().copy()
+    mjds = []
+    for w in range(nworld):
+      scale = 1.0 + 0.35 * w
+      sign = -1.0 if w % 2 else 1.0
+      qpos[w, 2] = sign * 0.05 * scale  # single-hinge tip z
+      qpos[w, 3 + 3 * 0 + 0] = -0.06 * scale  # loop vertex 0 x
+      qpos[w, 3 + 3 * 2 + 2] = sign * 0.08 * scale  # loop vertex 2 z
+      qpos[w, 3 + 3 * 6 + 2] = -sign * 0.08 * scale  # loop vertex 6 z
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mjds.append(mjd_w)
+    d.qpos.assign(qpos)
+
+    d.qfrc_spring.fill_(wp.inf)
+    d.energy.fill_(wp.inf)
+    for step_idx in range(15):
+      for mjd_w in mjds:
+        mujoco.mj_step(mjm, mjd_w)
+      mjw.step(m, d)
+      plastic_out = d.plastic.numpy()
+      qpos_out = d.qpos.numpy()
+      qvel_out = d.qvel.numpy()
+      qfrc_out = d.qfrc_spring.numpy()
+      energy_out = d.energy.numpy()
+      for w, mjd_w in enumerate(mjds):
+        np.testing.assert_allclose(plastic_out[w], mjd_w.plastic, atol=2e-4, rtol=1e-3, err_msg=f"plastic w={w} step={step_idx}")
+        np.testing.assert_allclose(qpos_out[w], mjd_w.qpos, atol=2e-4, rtol=1e-3, err_msg=f"qpos w={w} step={step_idx}")
+        np.testing.assert_allclose(qvel_out[w], mjd_w.qvel, atol=5e-4, rtol=2e-3, err_msg=f"qvel w={w} step={step_idx}")
+        np.testing.assert_allclose(
+          qfrc_out[w], mjd_w.qfrc_spring, atol=5e-3, rtol=2e-3, err_msg=f"qfrc_spring w={w} step={step_idx}"
+        )
+        np.testing.assert_allclose(energy_out[w], mjd_w.energy, atol=1e-4, rtol=2e-3, err_msg=f"energy w={w} step={step_idx}")
+
+    plastic_all = d.plastic.numpy()
+    padr_s = int(mjm.flex_plasticadr[f_single])
+    padr_l = int(mjm.flex_plasticadr[f_loop])
+    for w in range(nworld):
+      plastic = plastic_all[w]
+      self.assertGreater(abs(plastic[padr_s + 1]), 0.1)
+      self.assertGreater(np.linalg.norm(plastic[padr_l : padr_l + n_loop]), 0.1)
+      self.assertGreater(np.linalg.norm(plastic[padr_l + n_loop : padr_l + 2 * n_loop]), 0.05)
+
 
 if __name__ == "__main__":
   wp.init()
