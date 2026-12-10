@@ -2745,7 +2745,7 @@ def _update_constraint_efc(
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
     # a deterministic launch gives each thread one row (see _update_efc_force): one atomic per row
-    # for the quadratic change list, one for the state change count
+    # for the weight change list, one for the state change count
     module_options["deterministic_max_records"] = 2
   update_constraint_efc_fn = _update_constraint_efc_func(
     track_changes, hessian, band_jump, cone_rows, is_discrete, cone_changes
@@ -8487,9 +8487,9 @@ _ALPHA_NOISE_EPS = 8.0 * 1.1920929e-07  # 8 * float32 eps
 def _incremental_elliptic(m: types.Model) -> bool:
   """Whether elliptic cones keep an incremental base Hessian, with the cone terms added on top.
 
-  The base holds M and the quadratic rows, which change when a row changes state. The curvature of
-  a contact in the cone's middle zone changes with every iterate; it is added to the tile that is
-  factored.
+  The base holds M and the rows with a Hessian weight, which change with that weight. The curvature
+  of a contact in the cone's middle zone changes with every iterate; it is added to the tile that
+  is factored.
   """
   return (
     m.opt.solver == types.SolverType.NEWTON
