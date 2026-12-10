@@ -2156,6 +2156,71 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(res[True][0], res[True][1]))
 
+  @parameterized.parameters(1, 2)
+  def test_com_pos_crb_fused(self, nworld):
+    """Fused com_pos_crb matches separate com_pos + crb across joint types and batched masses."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos="0.2 -0.1 0.5">
+            <freejoint/>
+            <geom size="0.1" mass="2.0"/>
+            <body pos="0.3 0 0">
+              <joint type="ball" armature="0.05"/>
+              <geom size="0.08" mass="1.5"/>
+              <body pos="0 0.2 0">
+                <joint name="j_hinge" type="hinge" axis="0 0 1" armature="0.02"/>
+                <geom size="0.05" mass="0.8"/>
+                <body pos="0.1 0 0">
+                  <inertial pos="0 0 0" mass="0" diaginertia="0 0 0"/>
+                </body>
+              </body>
+            </body>
+          </body>
+          <body pos="-0.5 0.3 0.2">
+            <joint type="slide" axis="1 0 0" armature="0.1"/>
+            <geom size="0.06" mass="1.2"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j_hinge" gear="2.0"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      qpos_noise=0.2,
+    )
+    self.assertTrue(mjw._src.smooth.can_fuse_com_pos_crb(m))
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1] += 0.15
+      d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+
+    # Reference via separate com_pos + crb.
+    for arr in (d.subtree_com, d.cinert, d.cdof, d.crb, d.M):
+      arr.fill_(wp.inf)
+    mjw.com_pos(m, d)
+    mjw.crb(m, d)
+    ref_scom = d.subtree_com.numpy().copy()
+    ref_cinert = d.cinert.numpy().copy()
+    ref_cdof = d.cdof.numpy().copy()
+    ref_crb = d.crb.numpy().copy()
+    ref_M = d.M.numpy().copy()
+
+    # Fused com_pos_crb.
+    for arr in (d.subtree_com, d.cinert, d.cdof, d.crb, d.M):
+      arr.fill_(wp.inf)
+    mjw._src.smooth.com_pos_crb(m, d)
+    _assert_eq(d.subtree_com.numpy(), ref_scom, "subtree_com")
+    _assert_eq(d.cinert.numpy(), ref_cinert, "cinert")
+    _assert_eq(d.cdof.numpy(), ref_cdof, "cdof")
+    _assert_eq(d.crb.numpy(), ref_crb, "crb")
+    _assert_eq(d.M.numpy(), ref_M, "M")
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.M.numpy()[0], d.M.numpy()[1]))
+
   def test_factor_solve_i_coupled_small_block(self):
     """A full small block handles coupling introduced outside rigid-body inertia."""
     mjm, _, m, d = test_data.fixture(
