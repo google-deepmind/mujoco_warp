@@ -3801,6 +3801,12 @@ class DerivativeTest(parameterized.TestCase):
     mjw.deriv_smooth_vel(m, d, out_smooth_vel)
     out_np = out_smooth_vel.numpy()
 
+    # The sparse lookup must preserve the cable's plastic-state-dependent derivative.
+    m.M_elemid = wp.empty((0, 0), dtype=int)
+    out_csr = wp.full((nworld, m.nC), wp.inf, dtype=float)
+    mjw.deriv_smooth_vel(m, d, out_csr)
+    np.testing.assert_allclose(out_csr.numpy(), out_np, rtol=1e-6, atol=1e-6)
+
     for w, mjd_ref in enumerate(mjds):
       mujoco.mj_step(mjm, mjd_ref)
       mjw_out = np.zeros((m.nv, m.nv))

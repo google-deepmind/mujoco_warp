@@ -1283,6 +1283,56 @@ class ForwardTest(parameterized.TestCase):
       mujoco.mj_inverse(mjm, mjds[w])
       np.testing.assert_allclose(d_warp.qfrc_inverse.numpy()[w], mjds[w].qfrc_inverse, atol=1e-4, rtol=1e-4)
 
+  @parameterized.product(
+    integrator=(IntegratorType.IMPLICITFAST, IntegratorType.DISCRETE), solver=(SolverType.CG, SolverType.NEWTON)
+  )
+  def test_sparse_mass_lookup_preserves_step(self, integrator, solver):
+    """The CSR fallback preserves actuator, tendon, and contact dynamics in two worlds."""
+    mjm, mjd, m, dense_lookup_data = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".005" jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body pos="0 0 .09">
+            <joint name="a" type="slide" axis="1 0 0"/>
+            <geom type="sphere" size=".1" mass="1"/>
+            <body pos=".3 0 0">
+              <joint name="b" type="slide" axis="1 0 0"/>
+              <geom size=".03" mass="1"/>
+            </body>
+          </body>
+          <body pos="1 0 .5">
+            <joint name="c" type="slide" axis="1 0 0"/>
+            <geom size=".03" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t" damping="5">
+            <joint joint="a" coef="1"/><joint joint="b" coef=".5"/><joint joint="c" coef="-.3"/>
+          </fixed>
+        </tendon>
+        <actuator><velocity tendon="t" kv="4"/></actuator>
+      </mujoco>
+      """,
+      nworld=2,
+      overrides={"opt.integrator": integrator, "opt.solver": solver},
+    )
+    csr_data = mjw.put_data(mjm, mjd, nworld=2)
+    velocities = np.array([[0.8, -0.2, 0.1], [-0.5, 0.4, -0.3]], dtype=np.float32)
+    controls = np.array([[0.4], [-0.2]], dtype=np.float32)
+    for d in (dense_lookup_data, csr_data):
+      d.qvel.assign(velocities)
+      d.ctrl.assign(controls)
+      d.qacc.fill_(wp.inf)
+    mjw.step(m, dense_lookup_data)
+    m.M_elemid = wp.empty((0, 0), dtype=int)
+    mjw.step(m, csr_data)
+    np.testing.assert_allclose(csr_data.qvel.numpy(), dense_lookup_data.qvel.numpy(), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(csr_data.qpos.numpy(), dense_lookup_data.qpos.numpy(), rtol=1e-5, atol=1e-5)
+    self.assertFalse(np.allclose(csr_data.qvel.numpy(), velocities))
+    self.assertFalse(np.allclose(csr_data.qvel.numpy()[0], csr_data.qvel.numpy()[1]))
+
   def test_free_body_block_skips_sleeping_tree(self):
     _, _, m, d = test_data.fixture(
       xml="""

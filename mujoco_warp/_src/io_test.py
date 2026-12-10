@@ -564,6 +564,43 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.M_tile_offdiag.numpy()[:3], [1, 1, 1])
     self.assertFalse(m.M_tile_full)  # tile 2 never couples to tile 0
 
+  def test_large_sparse_mass_lookup_and_gather_tiles(self):
+    """Large sparse models omit the quadratic lookup without losing dense block entries."""
+    mjm = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <body>
+            <joint/><inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <replicate count="7">
+              <body><joint/><inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/></body>
+            </replicate>
+          </body>
+          <replicate count="4089">
+            <body><joint/><inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m = put_model(mjm)
+    self.assertGreater(mjm.nv, 4096)
+    self.assertEqual(m.M_elemid.shape, (0, 0))
+    gather_tiles = [tile for tile in m.M_tiles if tile.elemid.size]
+    self.assertNotEmpty(gather_tiles)
+    for tile in gather_tiles:
+      expected = []
+      for start in tile.adr.numpy():
+        for r in range(tile.size):
+          for c in range(tile.size):
+            row, col = int(start) + max(r, c), int(start) + min(r, c)
+            adr, nnz = int(mjm.M_rowadr[row]), int(mjm.M_rownnz[row])
+            indices = mjm.M_colind[adr : adr + nnz]
+            idx = int(np.searchsorted(indices, col))
+            expected.append(adr + idx if idx < nnz and indices[idx] == col else mjm.nC)
+      np.testing.assert_array_equal(tile.elemid.numpy(), expected)
+
   @parameterized.parameters((15, 16), (16, 16), (31, 32), (32, 32), (33, 48), (47, 48), (48, 48), (49, 64), (63, 64), (64, 80))
   def test_augmented_cholesky_nvmax_padding(self, nvmax, expected):
     self.assertEqual(io._nvmax_pad(nvmax), expected)

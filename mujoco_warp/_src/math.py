@@ -21,6 +21,23 @@ from mujoco_warp._src import types
 
 
 @wp.func
+def find_m_csr(M_rownnz: wp.array[int], M_rowadr: wp.array[int], M_colind: wp.array[int], row: int, col: int) -> int:
+  """Find a lower-triangular mass-matrix entry, or -1 if it is not stored."""
+  lo = M_rowadr[row]
+  hi = lo + M_rownnz[row] - 1
+  while lo <= hi:
+    mid = (lo + hi) >> 1
+    c = M_colind[mid]
+    if c == col:
+      return mid
+    elif c < col:
+      lo = mid + 1
+    else:
+      hi = mid - 1
+  return -1
+
+
+@wp.func
 def mul_quat(u: wp.quat, v: wp.quat) -> wp.quat:
   return wp.quat(
     u[0] * v[0] - u[1] * v[1] - u[2] * v[2] - u[3] * v[3],

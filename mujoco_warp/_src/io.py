@@ -44,6 +44,9 @@ CONTACT_EXCLUDE_PASSIVE = 4
 _KINEMATICS_LANES_CHUNK = 256
 _KINEMATICS_LANES_GROUP = 32
 
+# Above this size the dense mass-index lookup alone occupies more than 64 MiB.
+_M_ELEMID_MAX_NV = 4096
+
 # the lookup scans sys.path, so do it once
 # TODO(team): remove once mujoco >= 4.1.1 is required.
 _MUJOCO_4_1_1 = util_pkg.check_version("mujoco>=4.1.1.dev0")
@@ -1838,8 +1841,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_all_updates = all_updates_flat if all_updates_flat else [(0, 0, 0)]
   m.qLD_level_offsets = level_offsets
 
-  # M_elemid maps (row, col) -> madr index in the native CSR M layout
-  M_elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32)
+  # M_elemid maps (row, col) -> madr index in the native CSR M layout.
+  # Large sparse models use CSR lookup instead of an O(nv^2) table.
+  build_m_elemid = not (m.is_sparse and mjm.nv > _M_ELEMID_MAX_NV)
+  M_elemid = np.full((mjm.nv, mjm.nv), -1, dtype=np.int32) if build_m_elemid else np.zeros((0, 0), dtype=np.int32)
   # M_hinit_i: row index of each CSR entry (its madr is the flat index). The dense Newton H-init
   # uses (M_hinit_i, M_colind) to scatter M's upper triangle into the dense H tile from CSR.
   M_hinit_i = np.zeros(mjm.nC, dtype=np.int32)
@@ -1849,7 +1854,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     for k in range(rownnz):
       madr = rowadr + k
       col = int(mjm.M_colind[madr])
-      M_elemid[i, col] = madr
+      if build_m_elemid:
+        M_elemid[i, col] = madr
       M_hinit_i[madr] = i
   m.M_elemid = M_elemid
   m.M_hinit_i = M_hinit_i
@@ -1858,13 +1864,26 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   # dense block and flat slot (row, col), store the CSR address of M[max(i,j), min(i,j)], or nC
   # (out of bounds -> read as 0) for structurally absent pairs. Laid out [block, slot] so the kernel
   # reads slice (block_size^2,) at offset blk * block_size^2.
+  if gather_tiles and not build_m_elemid:
+    m_keys = np.repeat(np.arange(mjm.nv, dtype=np.int64), mjm.M_rownnz) * np.int64(mjm.nv)
+    m_keys += mjm.M_colind[: len(m_keys)]
   for tile in gather_tiles:
     sz = tile.size
     starts = np.array(_lay["gather_tiles"][sz], dtype=np.int32)
     dofs = starts[:, None] + np.arange(sz)[None, :]  # (nblock, sz) global dof per block row
     gi = dofs[:, :, None]  # (nblock, sz, 1)
     gj = dofs[:, None, :]  # (nblock, 1, sz)
-    elemid = M_elemid[np.maximum(gi, gj), np.minimum(gi, gj)]  # (nblock, sz, sz), -1 if absent
+    rows, cols = np.broadcast_arrays(np.maximum(gi, gj), np.minimum(gi, gj))
+    if build_m_elemid:
+      elemid = M_elemid[rows, cols]
+    else:
+      keys = rows.astype(np.int64) * np.int64(mjm.nv) + cols
+      pos = np.searchsorted(m_keys, keys)
+      elemid = np.full(keys.shape, -1, dtype=np.int32)
+      valid = pos < len(m_keys)
+      hits = np.zeros(keys.shape, dtype=bool)
+      hits[valid] = m_keys[pos[valid]] == keys[valid]
+      elemid[hits] = pos[hits]
     elemid = np.where(elemid >= 0, elemid, mjm.nC)
     tile.elemid = wp.array(elemid.reshape(-1).astype(np.int32), dtype=int)
 
@@ -2310,6 +2329,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "njnt_limited_slide_hinge": len(m.jnt_limited_slide_hinge_adr),
       "njnt_limited_ball": len(m.jnt_limited_ball_adr),
       "nnxn_geom_pair": len(m.nxn_geom_pair),
+      "nM_elemid": m.M_elemid.shape[0],
       "nnxn_geom_pair_filtered": len(m.nxn_geom_pair_filtered),
       "nnxn_geom_pair_body": len(m.nxn_geom_pair_body),
       "nnxn_treepair": len(m.nxn_treepair_body),
