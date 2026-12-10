@@ -70,6 +70,14 @@ def _oscillator_act_dot(
 
 
 class ForwardTest(parameterized.TestCase):
+  def test_benchmark_api_registry(self):
+    """Optional adjoint arguments do not remove simulation functions from the CLI."""
+    from mujoco_warp import testspeed
+
+    self.assertIs(testspeed._FUNCS["step"], mjw.step)
+    self.assertIs(testspeed._FUNCS["fwd_kinematics"], mjw.fwd_kinematics)
+    self.assertEqual(testspeed._FUNCTION.default, "step")
+
   @parameterized.product(xml=["humanoid/humanoid.xml", "pendula.xml"])
   def test_fwd_velocity(self, xml):
     _, mjd, m, d = test_data.fixture(xml, qvel_noise=0.01, ctrl_noise=0.1)
