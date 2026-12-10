@@ -923,8 +923,7 @@ def fwd_kinematics_backward(m: Model, d: Data, bc: BackwardContext | None = None
 
 def _register_adjoints() -> None:
   """Installs numerical gradient rules and analytic step/kinematics adjoints."""
-  # TODO(etaoxing): Remove the numerical workarounds once the upstream Warp fixes land.
-  wp.sqrt = adjoint_util.safe_sqrt
+  # Preserve the smooth zero-angle derivatives of our quaternion helpers.
   wp.func_grad(math.quat_integrate)(adjoint_util.adj_quat_integrate)
   wp.func_grad(math.quat_to_vel)(adjoint_util.adj_quat_to_vel)
   diff.register_adjoint(

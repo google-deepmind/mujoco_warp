@@ -165,7 +165,6 @@ class CollisionAdjointTest(parameterized.TestCase):
     super().setUp()
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
-    self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
   @parameterized.named_parameters(
     ("reference_corners", 1.0, False, [96, 160, 144, 80]),

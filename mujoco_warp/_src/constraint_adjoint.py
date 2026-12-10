@@ -683,7 +683,7 @@ def contact_force_contract(
         if j < condim:
           tj = _row_jaref_spatial(A, V, fm, j, 0.0, b_t, 0.0, 0.0) * _friction(fric, j - 1)
           TT += tj * tj
-      T = wp.sqrt(wp.max(TT, MJ_MINVAL * MJ_MINVAL))
+      T = math.safe_sqrt(wp.max(TT, MJ_MINVAL * MJ_MINVAL))
       fn = solver.eval_elliptic_middle(N, T, D0, mu, 0.0, True)[0]
       phi += fn * force_bar[0]
       for j in range(1, _MAXCONDIM):

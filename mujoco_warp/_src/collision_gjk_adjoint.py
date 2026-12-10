@@ -19,6 +19,7 @@ from typing import Tuple
 import warp as wp
 
 from mujoco_warp._src import collision_gjk
+from mujoco_warp._src import math
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_gjk import MINVAL
 from mujoco_warp._src.collision_gjk import _linear_combine
@@ -160,7 +161,7 @@ def _recover_direction(
     if geomtype == GeomType.ELLIPSOID:
       scaled = _ellipsoid_normal(local, size, margin)
     else:
-      xy = wp.sqrt(local[0] * local[0] + local[1] * local[1])
+      xy = math.safe_sqrt(local[0] * local[0] + local[1] * local[1])
       if vertex >= _CYLINDER_AXIAL_CAP:
         # Uninflated forward supports lie either at the cap center or on its rim.
         if xy <= 0.5 * size[0]:
@@ -176,7 +177,7 @@ def _recover_direction(
         # Without inflation, the point determines radial direction and cap, but not
         # their ratio. Use the converged EPA normal to recover that ratio.
         local_ref = wp.transpose(mat) @ reference
-        radial = wp.sqrt(local_ref[0] * local_ref[0] + local_ref[1] * local_ref[1])
+        radial = math.safe_sqrt(local_ref[0] * local_ref[0] + local_ref[1] * local_ref[1])
         scaled = wp.vec3(local[0] * radial, local[1] * radial, wp.sign(local[2]) * xy * wp.abs(local_ref[2]))
         if xy < MINVAL:
           scaled = wp.vec3(0.0, 0.0, wp.sign(local[2]))
@@ -246,7 +247,7 @@ def _support_frozen(
   if geomtype == GeomType.CYLINDER:
     local_c = wp.transpose(mat) @ direction
     res_c = wp.vec3(0.0, 0.0, 0.0)
-    dxy = wp.sqrt(local_c[0] * local_c[0] + local_c[1] * local_c[1])
+    dxy = math.safe_sqrt(local_c[0] * local_c[0] + local_c[1] * local_c[1])
     if dxy > MINVAL:
       scl = size[0] / dxy
       res_c = wp.vec3(local_c[0] * scl, local_c[1] * scl, 0.0)
@@ -287,7 +288,7 @@ def _replay_frozen(
   x2 = mat2 @ witness[1] + pos2
   dvec = x1 - x2
   s = wp.where(negative, -1.0, 1.0)
-  dist = s * wp.sqrt(wp.dot(dvec, dvec))
+  dist = s * math.safe_sqrt(wp.dot(dvec, dvec))
   return dist, x1, x2
 
 
@@ -344,7 +345,7 @@ def _replay_gjk_feature(
   delta = _linear_combine(dim, weights, simplex)
   point1 = _linear_combine(dim, weights, _mat43_rows(points1[0], points1[1], points1[2]))
   normal = -delta
-  distance = wp.sqrt(wp.dot(delta, delta))
+  distance = math.safe_sqrt(wp.dot(delta, delta))
   if dim == 3:
     # Use the face normal to avoid differentiating a near-zero separation.
     face_normal = wp.cross(simplex[1] - simplex[0], simplex[2] - simplex[0])
@@ -444,7 +445,7 @@ def _replay_epa(
     return 0, 0.0, zero, zero
   if wp.dot(projection, reference) < 0.0:
     projection = -projection
-  dist = -wp.sqrt(wp.dot(projection, projection))
+  dist = -math.safe_sqrt(wp.dot(projection, projection))
   weights = wp.vec3()
   if use_ray:
     weights, hit = collision_gjk._epa_ray_coord(delta[0], delta[1], delta[2], projection)

@@ -33,7 +33,6 @@ class ConstraintAdjointTest(parameterized.TestCase):
     super().setUp()
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
-    self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
   def _check_gradient(self, mjm, m, d, field):
     out = mjw.make_data(

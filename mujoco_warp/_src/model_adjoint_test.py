@@ -33,7 +33,6 @@ class ModelAdjointTest(parameterized.TestCase):
     super().setUp()
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
-    self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
   @parameterized.product(integrator=("Euler", "implicitfast"), worlds=((1, 1), (2, 1), (2, 2)))
   def test_mass_and_armature(self, integrator, worlds):

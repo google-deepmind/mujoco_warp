@@ -34,7 +34,6 @@ class AdjointTest(parameterized.TestCase):
     super().setUp()
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
-    self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
   @parameterized.product(nworld=(1, 2), layout=((4, "dense"), (4, "sparse"), (60, "dense"), (64, "sparse"), (129, "sparse")))
   def test_solve_backward(self, nworld, layout):

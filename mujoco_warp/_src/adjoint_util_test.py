@@ -28,15 +28,15 @@ from mujoco_warp._src import diff
 from mujoco_warp._src import math
 
 
-@wp.kernel(enable_backward=True)
-def _sqrt(
+@wp.kernel(enable_backward=False)
+def _native_sqrt_half(
   # In:
-  x: wp.array[float],
+  x: wp.array[wp.float16],
   # Out:
-  y_out: wp.array[float],
+  y_out: wp.array[wp.float16],
 ):
   i = wp.tid()
-  y_out[i] = adjoint_util.safe_sqrt(x[i])
+  y_out[i] = wp.sqrt(x[i])
 
 
 @wp.kernel(enable_backward=True)
@@ -70,7 +70,6 @@ class AdjointUtilTest(parameterized.TestCase):
     super().setUp()
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
-    self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
   @parameterized.parameters(1, 2)
   def test_clone_nograd(self, nworld):
@@ -116,14 +115,16 @@ class AdjointUtilTest(parameterized.TestCase):
       np.testing.assert_array_equal(source.numpy(), originals[name])
       np.testing.assert_array_equal(source.grad.numpy(), 0.25)
 
-  def test_safe_sqrt(self):
-    x = wp.array([0.0, 1.0, 4.0], dtype=float, requires_grad=True)
-    out = wp.full(3, wp.inf, dtype=float, requires_grad=True)
-    with wp.Tape() as tape:
-      wp.launch(_sqrt, dim=3, inputs=[x], outputs=[out])
-    tape.backward(grads={out: wp.ones_like(out)})
-    np.testing.assert_allclose(out.numpy(), [0.0, 1.0, 2.0], rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(x.grad.numpy(), [0.0, 0.5, 0.25], rtol=1e-5, atol=1e-5)
+  def test_context_preserves_warp_sqrt(self):
+    """Initializing adjoints preserves Warp's native square-root overloads."""
+    native_sqrt = wp.sqrt
+    _, _, m, d = test_data.fixture(xml="<mujoco/>", nconmax=0, njmax=0)
+    mjw.create_backward_context(m, d)
+    self.assertIs(wp.sqrt, native_sqrt)
+    x = wp.array([0.0, 1.0, 4.0], dtype=wp.float16)
+    out = wp.full(3, wp.inf, dtype=wp.float16)
+    wp.launch(_native_sqrt_half, dim=3, inputs=[x], outputs=[out])
+    np.testing.assert_array_equal(out.numpy(), [0.0, 1.0, 2.0])
 
   def test_quaternion_gradient_at_rest(self):
     _, _, m, d = test_data.fixture(

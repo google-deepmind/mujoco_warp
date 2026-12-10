@@ -34,7 +34,6 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     super().setUp()
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
-    self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
   @parameterized.product(nworld=(1, 2), contact=(False, True), fixed_bodies=(0, 129))
   def test_pose_projection(self, nworld, contact, fixed_bodies):

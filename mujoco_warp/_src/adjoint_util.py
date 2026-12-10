@@ -83,37 +83,8 @@ def body_tile_size(nbody: int, max_size: int) -> int:
   return min(max_size, max(32, 1 << (nbody - 1).bit_length()))
 
 
-# Safe sqrt keeps the standard forward value and suppresses the singular adjoint at zero.
-# This avoids 0 * inf when sqrt(0) is evaluated in an unselected wp.where operand.
-
-
-_wp_sqrt = wp.sqrt
-
-
-@wp.func
-def safe_sqrt(x: float):
-  return _wp_sqrt(x)
-
-
-@wp.func_grad(safe_sqrt)
-def _adj_safe_sqrt_f32(x: wp.float32, adj_ret: wp.float32):
-  if x > wp.float32(0.0):
-    wp.adjoint[x] += adj_ret / (wp.float32(2.0) * _wp_sqrt(x))
-
-
-@wp.func
-def safe_sqrt(x: wp.float64):  # concrete overload (same name) so float64 sqrt still works
-  return _wp_sqrt(x)
-
-
-@wp.func_grad(safe_sqrt)
-def _adj_safe_sqrt_f64(x: wp.float64, adj_ret: wp.float64):
-  if x > wp.float64(0.0):
-    wp.adjoint[x] += adj_ret / (wp.float64(2.0) * _wp_sqrt(x))
-
-
-# Custom quaternion adjoints preserve derivatives at zero velocity and identity rotations,
-# where Warp's guarded length and normalize adjoints return zero.
+# Our forward quaternion helpers lose smooth derivatives through their zero-angle intermediates.
+# These analytic adjoints recover the limits at zero velocity and identity rotations.
 
 
 @wp.func
@@ -141,7 +112,8 @@ def adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   x = half_dt * wp.length(v)
   s = half_dt * _sinc(x)
   r = wp.quat(wp.cos(x), s * v[0], s * v[1], s * v[2])
-  qn = q / _wp_sqrt(nq2)
+  # sqrt is only evaluated here, not differentiated; nq2 == 0 was handled above.
+  qn = q / wp.sqrt(nq2)
   u = math.mul_quat(qn, r)
   nu = wp.length(u)
   out = u / nu
@@ -151,7 +123,7 @@ def adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   qn_bar = math.mul_quat(u_bar, math.quat_inv(r))
   r_bar = math.mul_quat(math.quat_inv(qn), u_bar)
   # qn = normalize(q)
-  q_bar = (qn_bar - qn * wp.dot(qn, qn_bar)) / _wp_sqrt(nq2)
+  q_bar = (qn_bar - qn * wp.dot(qn, qn_bar)) / wp.sqrt(nq2)
   # r's x-chain collapses to smooth even functions of x times v (no v/|v| left):
   # d(cos x)/dv = -sinc(x)*(dt/2)^2*v, d((dt/2)sinc(x))/dv = (dt/2)^3*(sinc'(x)/x)*v
   rv_bar = wp.vec3(r_bar[1], r_bar[2], r_bar[3])
@@ -177,7 +149,7 @@ def adj_quat_to_vel(quat: wp.quat, adj_ret: wp.vec3):
     scale = (2.0 / w) * (1.0 - t2 / 3.0)
     dd = -(4.0 / (3.0 * w * w2)) * (1.0 - 1.2 * t2)
   else:
-    sin_a_2 = _wp_sqrt(s2)
+    sin_a_2 = wp.sqrt(s2)
     speed = 2.0 * wp.atan2(sin_a_2, w)
     # same pi-wrap branch as the forward: the adjoint is the taken branch's one-sided derivative
     if speed > wp.pi:
