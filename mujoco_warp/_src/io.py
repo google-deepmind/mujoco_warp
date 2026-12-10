@@ -1695,6 +1695,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[maybe_delayed])) if m.has_sensor_delay else 0
   )
   m.sensor_plain_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[always_plain]))
+  m.sensor_maybe_plain_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[maybe_plain]))
   m.sensor_delayed_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[maybe_delayed])) if m.has_sensor_delay else 0
   m.sensor_e_potential = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_POTENTIAL))
   m.sensor_e_kinetic = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_KINETIC))

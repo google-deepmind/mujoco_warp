@@ -46,6 +46,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src.history import _reset_actuator_history_kernel
 from mujoco_warp._src.history import read_ctrl_delayed
 from mujoco_warp._src.types import ContactType
+from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import Stage
 
@@ -2788,6 +2789,67 @@ class SensorDelayRefactorTest(parameterized.TestCase):
       np.testing.assert_allclose(sdata[w], mjds_s[w].sensordata, rtol=1e-4, atol=1e-4)
 
     self._assert_step_parity(mjm_s, m_s, d_s, mjds_s, nsteps=6, fill_inf=False, assert_distinct=False)
+
+  def test_sleep_batched_history_accelerometer(self):
+    """Batched sensor_history refreshes plain world's vel/acc/force sensors on sleep."""
+    xml = """
+      <mujoco>
+        <option timestep="0.0078125" sleep_tolerance="0.01"><flag sleep="enable" island="enable"/></option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.01"/>
+          <body pos="0 0 0.1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            <site name="s0"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <framelinvel objtype="site" objname="s0"/>
+          <accelerometer site="s0" {hist}/>
+          <force site="s0" {hist}/>
+        </sensor>
+      </mujoco>
+    """
+    _, _, m_plain, d_plain = test_data.fixture(xml=xml.format(hist=""), nworld=1)
+    _, _, m_hist, d_hist = test_data.fixture(xml=xml.format(hist='interval="0.0234375 0" nsample="4"'), nworld=1)
+    _, _, m, d = test_data.fixture(
+      xml=xml.format(hist='interval="0.0234375 0" nsample="4"'),
+      nworld=2,
+      batch_sizes={"sensor_history": 2},
+    )
+    self.assertEqual(
+      m.sensor_maybe_plain_types,
+      (1 << int(SensorType.FRAMELINVEL)) | (1 << int(SensorType.ACCELEROMETER)) | (1 << int(SensorType.FORCE)),
+    )
+    # World 0 uses plain accelerometer/force (nsample=0); world 1 retains history buffers.
+    hist_cfg = m.sensor_history.numpy()
+    hist_cfg[0, 1] = [0, 0]
+    hist_cfg[0, 2] = [0, 0]
+    m.sensor_history.assign(hist_cfg)
+
+    for _ in range(20):
+      step(m_plain, d_plain)
+      step(m_hist, d_hist)
+      step(m, d)
+
+    body_awake = d.body_awake.numpy()
+    sdata = d.sensordata.numpy()
+    self.assertEqual(body_awake[0, 1], SleepState.ASLEEP)
+    self.assertEqual(body_awake[1, 1], SleepState.ASLEEP)
+    np.testing.assert_allclose(sdata[0, :3], 0.0, atol=1e-6)
+    np.testing.assert_allclose(sdata[0, 3:6], [0.0, 0.0, 9.81], atol=1e-5)
+    np.testing.assert_allclose(sdata[0], d_plain.sensordata.numpy()[0], atol=1e-6)
+    np.testing.assert_allclose(sdata[1], d_hist.sensordata.numpy()[0], atol=1e-6)
+
+    # Confirm world 0 plain sensors stay frozen while world 1 history sensors still read history.
+    d.sensordata.fill_(42.0)
+    d_hist.sensordata.fill_(42.0)
+    forward(m, d)
+    forward(m_hist, d_hist)
+    sdata_after = d.sensordata.numpy()
+    np.testing.assert_allclose(sdata_after[0], 42.0, atol=1e-6)
+    np.testing.assert_allclose(sdata_after[1, :3], 42.0, atol=1e-6)
+    np.testing.assert_allclose(sdata_after[1, 3:], d_hist.sensordata.numpy()[0, 3:], atol=1e-6)
 
   def test_sensor_collision_sleep_dual_and_incremental(self):
     """Awake NXN skips non-due pairs, dual pairs keep physics, and incremental collision works."""

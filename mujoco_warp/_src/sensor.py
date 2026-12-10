@@ -62,6 +62,15 @@ from mujoco_warp._src.warp_util import event_scope
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
+_SUBTREE_VEL_MASK = (1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM))
+_RNE_POST_MASK = (
+  (1 << int(SensorType.ACCELEROMETER))
+  | (1 << int(SensorType.FORCE))
+  | (1 << int(SensorType.TORQUE))
+  | (1 << int(SensorType.FRAMELINACC))
+  | (1 << int(SensorType.FRAMEANGACC))
+)
+
 
 @wp.kernel
 def _any_active_type(
@@ -1921,18 +1930,17 @@ def _compute_sensor_vel(
   body_mom: Optional[wp.array] = None,
   type_mask: int = ~0,
 ):
-  subtree_mask = (1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM))
   if not skip_subtree_vel:
     if force_subtree_vel:
       smooth.subtree_vel(m, d)
-    elif m.sensor_subtree_vel and (type_mask & subtree_mask):
+    elif m.sensor_subtree_vel and (type_mask & _SUBTREE_VEL_MASK):
       if body_mom is None:
         body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
 
       def _run_subtree_vel():
         smooth.subtree_vel(m, d, body_mom=body_mom)
 
-      _run_if_active(m, sensor_active, _run_subtree_vel, type_mask=subtree_mask)
+      _run_if_active(m, sensor_active, _run_subtree_vel, type_mask=_SUBTREE_VEL_MASK)
 
   wp.launch(
     _sensor_vel,
@@ -3412,8 +3420,6 @@ def _compute_sensor_acc(
   sensor_active: wp.array[int],
   skip_rne_postconstraint: bool = False,
   force_rne_postconstraint: bool = False,
-  ne_connect: Optional[wp.array] = None,
-  ne_weld: Optional[wp.array] = None,
   ten_frc: Optional[wp.array] = None,
   cfrc_body: Optional[wp.array] = None,
   type_mask: int = ~0,
@@ -3473,17 +3479,10 @@ def _compute_sensor_acc(
   if type_mask & (1 << int(SensorType.CONTACT)):
     _eval_sensor_contact(m, d, m.sensor_contact_acc_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
 
-  rne_mask = (
-    (1 << int(SensorType.ACCELEROMETER))
-    | (1 << int(SensorType.FORCE))
-    | (1 << int(SensorType.TORQUE))
-    | (1 << int(SensorType.FRAMELINACC))
-    | (1 << int(SensorType.FRAMEANGACC))
-  )
   if not skip_rne_postconstraint:
     if force_rne_postconstraint:
       smooth.rne_postconstraint(m, d)
-    elif m.sensor_rne_postconstraint and (type_mask & rne_mask):
+    elif m.sensor_rne_postconstraint and (type_mask & _RNE_POST_MASK):
       if ten_frc is None and m.ntendon > 0:
         ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float)
       if cfrc_body is None:
@@ -3492,7 +3491,7 @@ def _compute_sensor_acc(
       def _run_rne():
         smooth.rne_postconstraint(m, d, ten_frc=ten_frc, cfrc_body=cfrc_body)
 
-      _run_if_active(m, sensor_active, _run_rne, type_mask=rne_mask)
+      _run_if_active(m, sensor_active, _run_rne, type_mask=_RNE_POST_MASK)
 
   wp.launch(
     _sensor_acc,
@@ -3623,14 +3622,6 @@ def _compute_delayed_sensors(
   energy_enabled = bool(m.opt.enableflags & EnableBit.ENERGY)
   has_plain_epot = bool(m.sensor_plain_types & (1 << int(SensorType.E_POTENTIAL)))
   has_plain_ekin = bool(m.sensor_plain_types & (1 << int(SensorType.E_KINETIC)))
-  subtree_mask = (1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM))
-  rne_mask = (
-    (1 << int(SensorType.ACCELEROMETER))
-    | (1 << int(SensorType.FORCE))
-    | (1 << int(SensorType.TORQUE))
-    | (1 << int(SensorType.FRAMELINACC))
-    | (1 << int(SensorType.FRAMEANGACC))
-  )
   if m.sensor_delayed_stages & (1 << int(Stage.POS)):
     # When ENERGY is off and no e_potential ran, forward() clears d.energy after sensor_pos.
     _compute_sensor_pos(
@@ -3647,7 +3638,7 @@ def _compute_delayed_sensors(
   if m.sensor_delayed_stages & (1 << int(Stage.VEL)):
     skip_subtree_vel = sensor_enabled and (
       (bool(m.callback.sensor) and bool(m.sensor_user_stages & (1 << int(Stage.VEL))))
-      or (not sleep_enabled and bool(m.sensor_plain_types & subtree_mask))
+      or (not sleep_enabled and bool(m.sensor_plain_types & _SUBTREE_VEL_MASK))
     )
     _compute_sensor_vel(
       m,
@@ -3664,7 +3655,7 @@ def _compute_delayed_sensors(
       sensor_enabled
       and (
         (bool(m.callback.sensor) and bool(m.sensor_user_stages & (1 << int(Stage.ACC))))
-        or (not sleep_enabled and bool(m.sensor_plain_types & rne_mask))
+        or (not sleep_enabled and bool(m.sensor_plain_types & _RNE_POST_MASK))
       )
     )
     _compute_sensor_acc(
@@ -3706,64 +3697,76 @@ def advance_sensor_history(
   _compute_delayed_sensors(m, d, sensor_compute, slot_adr, d.history, sensor_active)
 
 
-def refresh_slept_sensors(
-  m: Model,
-  d: Data,
-  world_slept: wp.array,
-  tree_awake_next: wp.array,
-  body_awake_next: wp.array,
-  sensor_compute: wp.array,
-  empty_active: wp.array,
-  body_mom: Optional[wp.array] = None,
-  subtree_linvel: Optional[wp.array] = None,
-  subtree_angmom: Optional[wp.array] = None,
-  ne_connect: Optional[wp.array] = None,
-  ne_weld: Optional[wp.array] = None,
-  ten_frc: Optional[wp.array] = None,
-  cfrc_body: Optional[wp.array] = None,
-  cacc: Optional[wp.array] = None,
-  cfrc_ext: Optional[wp.array] = None,
-  cfrc_int: Optional[wp.array] = None,
-):
-  """Refresh plain vel/acc sensors transitioning to asleep without overwriting derived d arrays."""
-  history.schedule_slept_sensors(m, d, world_slept, tree_awake_next, body_awake_next, sensor_compute, empty_active)
-  out_adr = m.sensor_adr.reshape((1, m.nsensor))
-  plain_types = m.sensor_plain_types if m.sensor_plain_types != 0 else ~0
-  if m.sensor_plain_stages & (1 << int(Stage.VEL)):
-    d_vel = dataclasses.replace(d, subtree_linvel=subtree_linvel, subtree_angmom=subtree_angmom) if body_mom is not None else d
-    _compute_sensor_vel(
-      m,
-      d_vel,
-      sensor_compute,
-      out_adr,
-      d.sensordata,
-      empty_active,
-      skip_subtree_vel=body_mom is None,
-      body_mom=body_mom,
-      type_mask=plain_types,
-    )
-  if m.sensor_plain_stages & (1 << int(Stage.ACC)):
-    if cfrc_body is not None:
-      wp.copy(cacc, d.cacc)
-      wp.copy(cfrc_ext, d.cfrc_ext)
-      wp.copy(cfrc_int, d.cfrc_int)
-      d_acc = dataclasses.replace(d, cacc=cacc, cfrc_ext=cfrc_ext, cfrc_int=cfrc_int)
-    else:
-      d_acc = d
-    _compute_sensor_acc(
-      m,
-      d_acc,
-      sensor_compute,
-      out_adr,
-      d.sensordata,
-      empty_active,
-      skip_rne_postconstraint=cfrc_body is None,
-      ne_connect=ne_connect,
-      ne_weld=ne_weld,
-      ten_frc=ten_frc,
-      cfrc_body=cfrc_body,
-      type_mask=plain_types,
-    )
+def prepare_slept_sensor_refresh(m: Model, d: Data) -> Tuple[Optional[Callable[[], None]], bool]:
+  """Allocate scratch and return (refresh_fn, can_capture) for newly-slept plain vel/acc sensors."""
+  if m.opt.disableflags & DisableBit.SENSOR:
+    return None, True
+  has_plain_vel = bool(m.sensor_plain_stages & (1 << int(Stage.VEL)))
+  has_plain_acc = bool(m.sensor_plain_stages & (1 << int(Stage.ACC)))
+  if not (has_plain_vel or has_plain_acc):
+    return None, True
+
+  need_subtree_vel = has_plain_vel and m.sensor_subtree_vel and bool(m.sensor_maybe_plain_types & _SUBTREE_VEL_MASK)
+  need_rne = has_plain_acc and m.sensor_rne_postconstraint and bool(m.sensor_maybe_plain_types & _RNE_POST_MASK)
+  has_alloc_sensors = (
+    has_plain_vel and m.nsensortaxel > 0 and bool(m.sensor_maybe_plain_types & (1 << int(SensorType.TACTILE)))
+  ) or (
+    bool(m.sensor_maybe_plain_types & (1 << int(SensorType.CONTACT)))
+    and ((has_plain_vel and m.sensor_contact_vel_adr.size > 0) or (has_plain_acc and m.sensor_contact_acc_adr.size > 0))
+  )
+  world_slept = wp.empty(d.nworld, dtype=bool)
+  tree_awake_next = wp.empty_like(d.tree_awake)
+  body_awake_next = wp.empty_like(d.body_awake)
+  sensor_compute = wp.empty((d.nworld, m.nsensor), dtype=bool)
+  empty_active = wp.empty(0, dtype=int)
+  body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if need_subtree_vel else None
+  subtree_linvel = wp.empty_like(d.subtree_linvel) if need_subtree_vel else None
+  subtree_angmom = wp.empty_like(d.subtree_angmom) if need_subtree_vel else None
+  ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float) if (need_rne and m.ntendon > 0) else None
+  cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if need_rne else None
+  cacc = wp.empty_like(d.cacc) if need_rne else None
+  cfrc_ext = wp.empty_like(d.cfrc_ext) if need_rne else None
+  cfrc_int = wp.empty_like(d.cfrc_int) if need_rne else None
+
+  def _refresh():
+    history.schedule_slept_sensors(m, d, world_slept, tree_awake_next, body_awake_next, sensor_compute, empty_active)
+    out_adr = m.sensor_adr.reshape((1, m.nsensor))
+    if has_plain_vel:
+      d_vel = dataclasses.replace(d, subtree_linvel=subtree_linvel, subtree_angmom=subtree_angmom) if need_subtree_vel else d
+      _compute_sensor_vel(
+        m,
+        d_vel,
+        sensor_compute,
+        out_adr,
+        d.sensordata,
+        empty_active,
+        skip_subtree_vel=not need_subtree_vel,
+        body_mom=body_mom,
+        type_mask=m.sensor_maybe_plain_types,
+      )
+    if has_plain_acc:
+      if need_rne:
+        # Isolate RNE output scratch to preserve sleeping/sibling entries without host sync.
+        wp.copy(cacc, d.cacc)
+        wp.copy(cfrc_ext, d.cfrc_ext)
+        wp.copy(cfrc_int, d.cfrc_int)
+        d_acc = dataclasses.replace(d, cacc=cacc, cfrc_ext=cfrc_ext, cfrc_int=cfrc_int)
+      else:
+        d_acc = d
+      _compute_sensor_acc(
+        m,
+        d_acc,
+        sensor_compute,
+        out_adr,
+        d.sensordata,
+        empty_active,
+        skip_rne_postconstraint=not need_rne,
+        ten_frc=ten_frc,
+        cfrc_body=cfrc_body,
+        type_mask=m.sensor_maybe_plain_types,
+      )
+
+  return _refresh, not has_alloc_sensors
 
 
 @wp.kernel

@@ -51,10 +51,8 @@ from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import OverflowType
-from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import SolverType
-from mujoco_warp._src.types import Stage
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import mat66
@@ -1756,78 +1754,21 @@ def advance(
 
   if sleep_enabled:
     nslept = sleep.sleep(m, d)
-    sensor_enabled = not (m.opt.disableflags & DisableBit.SENSOR)
-    has_plain_vel = sensor_enabled and bool(m.sensor_plain_stages & (1 << int(Stage.VEL)))
-    has_plain_acc = sensor_enabled and bool(m.sensor_plain_stages & (1 << int(Stage.ACC)))
-    refresh_sensors = has_plain_vel or has_plain_acc
-    plain_types = m.sensor_plain_types if m.sensor_plain_types != 0 else ~0
-    subtree_vel_mask = (1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM))
-    rne_post_mask = (
-      (1 << int(SensorType.ACCELEROMETER))
-      | (1 << int(SensorType.FORCE))
-      | (1 << int(SensorType.TORQUE))
-      | (1 << int(SensorType.FRAMELINACC))
-      | (1 << int(SensorType.FRAMEANGACC))
-    )
-    need_subtree_vel = has_plain_vel and m.sensor_subtree_vel and bool(plain_types & subtree_vel_mask)
-    need_rne = has_plain_acc and m.sensor_rne_postconstraint and bool(plain_types & rne_post_mask)
-    has_alloc_sensors = refresh_sensors and (
-      (has_plain_vel and m.nsensortaxel > 0 and bool(plain_types & (1 << int(SensorType.TACTILE))))
-      or (
-        bool(plain_types & (1 << int(SensorType.CONTACT)))
-        and ((has_plain_vel and m.sensor_contact_vel_adr.size > 0) or (has_plain_acc and m.sensor_contact_acc_adr.size > 0))
-      )
-    )
-    can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid and not has_alloc_sensors
+    refresh_sensors, can_capture_sensors = sensor.prepare_slept_sensor_refresh(m, d)
+    can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid and can_capture_sensors
     cfrc_int_in = wp.empty_like(d.cfrc_int) if can_capture_on_slept else None
-    world_slept = wp.empty(d.nworld, dtype=bool) if refresh_sensors else None
-    tree_awake_next = wp.empty_like(d.tree_awake) if refresh_sensors else None
-    body_awake_next = wp.empty_like(d.body_awake) if refresh_sensors else None
-    sensor_compute = wp.empty((d.nworld, m.nsensor), dtype=bool) if refresh_sensors else None
-    empty_active = wp.empty(0, dtype=int) if refresh_sensors else None
-    body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if need_subtree_vel else None
-    subtree_linvel = wp.empty_like(d.subtree_linvel) if need_subtree_vel else None
-    subtree_angmom = wp.empty_like(d.subtree_angmom) if need_subtree_vel else None
-    ne_connect = wp.empty((d.nworld,), dtype=int) if (need_rne and m.neq > 0) else None
-    ne_weld = wp.empty((d.nworld,), dtype=int) if (need_rne and m.neq > 0) else None
-    ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float) if (need_rne and m.ntendon > 0) else None
-    cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if need_rne else None
-    cacc = wp.empty_like(d.cacc) if need_rne else None
-    cfrc_ext = wp.empty_like(d.cfrc_ext) if need_rne else None
-    cfrc_int = wp.empty_like(d.cfrc_int) if need_rne else None
-
-    def _run_refresh():
-      sensor.refresh_slept_sensors(
-        m,
-        d,
-        world_slept,
-        tree_awake_next,
-        body_awake_next,
-        sensor_compute,
-        empty_active,
-        body_mom=body_mom,
-        subtree_linvel=subtree_linvel,
-        subtree_angmom=subtree_angmom,
-        ne_connect=ne_connect,
-        ne_weld=ne_weld,
-        ten_frc=ten_frc,
-        cfrc_body=cfrc_body,
-        cacc=cacc,
-        cfrc_ext=cfrc_ext,
-        cfrc_int=cfrc_int,
-      )
 
     def _on_slept():
       fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
-      if refresh_sensors:
-        _run_refresh()
+      if refresh_sensors is not None:
+        refresh_sensors()
       sleep.update_sleep(m, d)
 
     if can_capture_on_slept:
       wp.capture_if(nslept, on_true=_on_slept)
-    elif refresh_sensors and m.opt.graph_conditional and not has_alloc_sensors:
+    elif refresh_sensors is not None and m.opt.graph_conditional and can_capture_sensors:
       fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
-      wp.capture_if(nslept, on_true=_run_refresh)
+      wp.capture_if(nslept, on_true=refresh_sensors)
       sleep.update_sleep(m, d)
     else:
       _on_slept()
