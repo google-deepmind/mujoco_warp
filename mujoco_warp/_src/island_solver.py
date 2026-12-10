@@ -518,9 +518,10 @@ def _pool_seed(
     if ntile == 1:
       # the part of the tile the factorization reads (_megakernel: half size for small groups)
       size = wp.where(n <= _TILE // 2, _TILE // 2, _TILE)
+      shift = wp.where(n <= _TILE // 2, wp.static((_TILE // 2).bit_length() - 1), wp.static(_TILE.bit_length() - 1))
       for idx in range(lane, size * size, nthread):
-        r = idx // size
-        c = idx % size
+        r = idx >> shift
+        c = idx & (size - 1)
         H_out[worldid, _TILE * tilebase + r, c] = wp.where(r == c and r >= n, 1.0, 0.0)
     else:
       # the upper tiles the factorization reads, then identity on the padding diagonal
