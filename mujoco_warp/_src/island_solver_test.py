@@ -418,7 +418,8 @@ class IslandSolverTest(parameterized.TestCase):
     # a block over one tile per side
     self.assertGreater(max(ntiles), 1)
     # H holds the rows that are quadratic at the end
-    np.testing.assert_array_equal(row_quad[: d.nefc.numpy()[0]], state[: d.nefc.numpy()[0]] == 1)
+    quadratic = state[: d.nefc.numpy()[0]] == mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC
+    np.testing.assert_array_equal(row_quad[: d.nefc.numpy()[0]], quadratic)
     if cone == ConeType.ELLIPTIC:
       self.assertIn(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE, state[: d.nefc.numpy()[0]])
     # merging joins the single trees with their neighbours
@@ -1360,7 +1361,7 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(set(d.contact.dim.numpy()[d.efc.id.numpy()[0, :nefc][cone]]), {3, 4, 6})
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-3)
     # without the curvature the solve takes several times the iterations
-    self.assertLessEqual(d.solver_niter.numpy()[0], mjd.solver_niter[0] + 1)
+    self.assertLessEqual(d.solver_niter.numpy()[0], mjd.solver_niter[: max(1, mjd.nisland)].max() + 1)
 
   @parameterized.product(dense=(True, False), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC))
   def test_megakernel(self, dense, cone):
@@ -1397,10 +1398,11 @@ class IslandSolverTest(parameterized.TestCase):
       # contacts in the cone's middle zone in groups of every kind: (dense rows, list)
       g = island.group_buffers(m, d)
       group_nv, width = g.group_nv.numpy(), g.group_dense.numpy()[:, :, 0]
+      state, nefc, efc_group = d.efc.state.numpy(), d.nefc.numpy(), g.efc_group.numpy()
       kinds = set()
       for w in range(4):
-        state = d.efc.state.numpy()[w, : d.nefc.numpy()[w]]
-        for group in np.unique(g.efc_group.numpy()[w, np.nonzero(state == mujoco.mjtConstraintState.mjCNSTRSTATE_CONE)[0]]):
+        in_cone = state[w, : nefc[w]] == mujoco.mjtConstraintState.mjCNSTRSTATE_CONE
+        for group in np.unique(efc_group[w, : nefc[w]][in_cone]):
           nv = group_nv[w, group]
           kinds.add((bool(width[w, group] > 0), 1 + int(nv > island_solver._TILE) + int(nv > island_solver._ONE_TILE_NV)))
       self.assertEqual(kinds, {(dense, 1), (False, 2), (False, 3)})

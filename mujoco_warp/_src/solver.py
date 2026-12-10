@@ -1227,9 +1227,9 @@ def linesearch_iterative_kernel_func(
     is_discrete: Discrete integrator (per-contact regularized cone scale).
     update_efc: Set pyramidal efc force and state with the Jaref update.
     newton: Newton search direction (slope, curvature and first trial step at alpha = 0 are known).
-    island: Problems are the island solver's groups (problem id world * ntree + group, listed in
-      ctx_problem_list): a group's rows, classified by type (merged groups are not in class order),
-      and its DOFs, a range of a world's island-ordered rows.
+    island: Problems are the island solver's groups (problem id world * ntree + group): a group's
+      rows, classified by type (merged groups are not in class order), and its DOFs, a range of a
+      world's island-ordered rows.
   """
   if island and (fuse_jv or update_efc):
     raise ValueError("The linesearch over island groups takes J search and updates no row forces.")
