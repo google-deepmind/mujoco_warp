@@ -3146,7 +3146,7 @@ class SolverTest(parameterized.TestCase):
     search_ref = -np.linalg.solve(h.astype(np.float64), ctx.grad.numpy()[:, : m.nv, None])[..., 0]
     np.testing.assert_allclose(ctx.search.numpy()[:, : m.nv], search_ref, rtol=1e-3, atol=1e-3 * np.abs(search_ref).max())
 
-    # Callers such as adjoints can request the full Hessian without a forward factorization.
+    # Verify direct assembly of the full Hessian, including cone curvature.
     ctx.done.fill_(False)
     ctx.h.fill_(wp.inf)
     solver.update_hessian(m, d, dataclasses.replace(ctx, cone_ids=None))
