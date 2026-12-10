@@ -38,10 +38,15 @@ from mujoco_warp._src.collision_sdf import OptimizationParams
 from mujoco_warp._src.collision_sdf import VolumeData
 from mujoco_warp._src.collision_sdf import box_project
 from mujoco_warp._src.collision_sdf import ellipsoid
+from mujoco_warp._src.collision_sdf import find_oct
+from mujoco_warp._src.collision_sdf import get_sdf_params
 from mujoco_warp._src.collision_sdf import grad_box
 from mujoco_warp._src.collision_sdf import grad_ellipsoid
 from mujoco_warp._src.collision_sdf import gradient_step
 from mujoco_warp._src.collision_sdf import sample_volume_grad
+from mujoco_warp._src.collision_sdf import sample_volume_sdf
+from mujoco_warp._src.collision_sdf import sdf
+from mujoco_warp._src.collision_sdf import sdf_grad
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import CollisionType
 from mujoco_warp.test_data.collision_sdf.utils import register_sdf_plugins
@@ -58,6 +63,46 @@ def plane_convex_test(convex_in: Geom, dist_out: wp.array[wp.vec4]):
 @wp.kernel(enable_backward=False)
 def volume_gradient_test(volume: VolumeData, result_out: wp.array[wp.vec3]):
   result_out[0] = sample_volume_grad(wp.vec3(0.0), volume)
+
+
+@wp.kernel(enable_backward=False)
+def volume_missing_octree_test(
+  # Model:
+  oct_child: wp.array[types.vec8i],
+  oct_aabb: wp.array2d[wp.vec3],
+  oct_coeff: wp.array[types.vec8],
+  mesh_octadr: wp.array[int],
+  plugin: wp.array[int],
+  plugin_attr: wp.array[types.vec_pluginattr],
+  # In:
+  oob_volume: VolumeData,
+  # Out:
+  valid_out: wp.array[int],
+  dist_out: wp.array[float],
+  grad_out: wp.array[wp.vec3],
+  oob_node_out: wp.array[int],
+  oob_dist_out: wp.array[float],
+  oob_grad_out: wp.array[wp.vec3],
+):
+  attr, plugin_idx, volume_data, mesh_data = get_sdf_params(
+    oct_child,
+    oct_aabb,
+    oct_coeff,
+    mesh_octadr,
+    plugin,
+    plugin_attr,
+    types.GeomType.SDF,
+    wp.vec3(1.0),
+    -1,
+    0,
+  )
+  valid_out[0] = 1 if volume_data.valid else 0
+  dist_out[0] = sdf(types.GeomType.SDF, wp.vec3(0.0), attr, plugin_idx, volume_data, mesh_data)
+  grad_out[0] = sdf_grad(types.GeomType.SDF, wp.vec3(0.0), attr, plugin_idx, volume_data, mesh_data)
+  node, _ = find_oct(oob_volume.oct_child, oob_volume.oct_aabb, wp.vec3(0.0), grad=False, root=0)
+  oob_node_out[0] = node
+  oob_dist_out[0] = sample_volume_sdf(wp.vec3(0.0), oob_volume)
+  oob_grad_out[0] = sample_volume_grad(wp.vec3(0.0), oob_volume)
 
 
 @wp.kernel(enable_backward=False)
@@ -2785,6 +2830,44 @@ class CollisionTest(parameterized.TestCase):
     result = wp.zeros(1, dtype=wp.vec3)
     wp.launch(volume_gradient_test, dim=1, inputs=[volume], outputs=[result])
     np.testing.assert_allclose(result.numpy()[0], expected, rtol=1e-6, atol=1e-6)
+
+  def test_sdf_volume_missing_octree_and_invalid_node(self):
+    """Missing octree (mesh_octadr == -1) and OOB find_oct (-1) return zero safely."""
+    oct_child = wp.array([[-1] * 8], dtype=types.vec8i)
+    oct_aabb = wp.array(np.array([[[10.0, 10.0, 10.0], [0.1, 0.1, 0.1]]]), dtype=wp.vec3)
+    oct_coeff = wp.array([[42.0] * 8], dtype=types.vec8)
+    mesh_octadr = wp.array([-1], dtype=int)
+    plugin = wp.array([-1], dtype=int)
+    plugin_attr = wp.zeros(1, dtype=types.vec_pluginattr)
+
+    oob_volume = VolumeData()
+    oob_volume.center = wp.vec3(0.0)
+    oob_volume.half_size = wp.vec3(0.1)
+    oob_volume.oct_child = oct_child
+    oob_volume.oct_aabb = oct_aabb
+    oob_volume.oct_coeff = oct_coeff
+    oob_volume.root = 0
+    oob_volume.valid = True
+
+    valid_out = wp.full(1, -1, dtype=int)
+    dist_out = wp.full(1, 99.0, dtype=float)
+    grad_out = wp.array([[1.0, 2.0, 3.0]], dtype=wp.vec3)
+    oob_node_out = wp.zeros(1, dtype=int)
+    oob_dist_out = wp.full(1, 99.0, dtype=float)
+    oob_grad_out = wp.array([[1.0, 2.0, 3.0]], dtype=wp.vec3)
+
+    wp.launch(
+      volume_missing_octree_test,
+      dim=1,
+      inputs=[oct_child, oct_aabb, oct_coeff, mesh_octadr, plugin, plugin_attr, oob_volume],
+      outputs=[valid_out, dist_out, grad_out, oob_node_out, oob_dist_out, oob_grad_out],
+    )
+    self.assertEqual(valid_out.numpy()[0], 0)
+    self.assertEqual(dist_out.numpy()[0], 0.0)
+    np.testing.assert_array_equal(grad_out.numpy()[0], [0.0, 0.0, 0.0])
+    self.assertEqual(oob_node_out.numpy()[0], -1)
+    self.assertEqual(oob_dist_out.numpy()[0], 0.0)
+    np.testing.assert_array_equal(oob_grad_out.numpy()[0], [0.0, 0.0, 0.0])
 
   def test_sdf_gradient_step_preserves_better_iterate(self):
     """A failed line search keeps the previous point and distance, matching CPU MuJoCo."""
