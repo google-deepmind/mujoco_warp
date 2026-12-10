@@ -19,6 +19,7 @@ import warp as wp
 
 from mujoco_warp._src.math import normalize_with_norm
 from mujoco_warp._src.math import safe_div
+from mujoco_warp._src.math import safe_sqrt
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import mat23
@@ -446,7 +447,7 @@ def sphere_cylinder(
 
   if collide_side and collide_cap:
     dist_cap = cylinder_half_height - wp.abs(x)
-    dist_radius = cylinder_radius - wp.sqrt(p_proj_sqr)
+    dist_radius = cylinder_radius - safe_sqrt(p_proj_sqr)
 
     if dist_cap < dist_radius:
       collide_side = False
@@ -472,7 +473,7 @@ def sphere_cylinder(
     return dist, pos, -plane_normal  # flip normal after position calculation
   # corner collision
   else:
-    inv_len = safe_div(1.0, wp.sqrt(p_proj_sqr))
+    inv_len = safe_div(1.0, safe_sqrt(p_proj_sqr))
     p_proj = p_proj * (cylinder_radius * inv_len)
 
     cap_offset = cylinder_axis * (wp.sign(x) * cylinder_half_height)
@@ -530,7 +531,7 @@ def plane_cylinder(
   # If vector is nondegenerate, normalize and scale by radius
   # Otherwise use cylinder's x-axis scaled by radius
   if len_sqr >= _PLANE_PAREPS:
-    vec = vec * safe_div(cylinder_radius, wp.sqrt(len_sqr))
+    vec = vec * safe_div(cylinder_radius, safe_sqrt(len_sqr))
   else:
     vec = cylinder_mat[:, 0] * cylinder_radius
 
@@ -818,7 +819,7 @@ def box_box_witness(
       norm2 = ax1 * ax1 + ax2 * ax2
       if norm2 < _BOXBOX_PAREPS:
         continue
-      inv = 1.0 / wp.sqrt(norm2)
+      inv = 1.0 / safe_sqrt(norm2)
       ax1 = ax1 * inv
       ax2 = ax2 * inv
 

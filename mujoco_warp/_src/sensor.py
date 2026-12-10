@@ -3817,6 +3817,15 @@ def energy_pos(m: Model, d: Data):
       )
 
 
+@wp.kernel
+def _energy_vel_zero(
+  # Data out:
+  energy_out: wp.array[wp.vec2],
+):
+  worldid = wp.tid()
+  energy_out[worldid][1] = 0.0
+
+
 @cache_kernel
 def _energy_vel_kinetic(nv: int):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -3846,6 +3855,10 @@ def _energy_vel_kinetic(nv: int):
 
 def energy_vel(m: Model, d: Data):
   """Velocity-dependent energy (kinetic)."""
+  if m.nv == 0:
+    wp.launch(_energy_vel_zero, dim=d.nworld, outputs=[d.energy])
+    return
+
   # kinetic energy: 0.5 * qvel.T @ M @ qvel
 
   # M @ qvel
