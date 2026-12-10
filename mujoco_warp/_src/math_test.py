@@ -25,6 +25,7 @@ from mujoco_warp._src.math import eig3
 from mujoco_warp._src.math import free_bias_vel_blocks
 from mujoco_warp._src.math import lu_factor_6x6
 from mujoco_warp._src.math import lu_solve_6x6
+from mujoco_warp._src.math import safe_sqrt
 from mujoco_warp._src.math import upper_tri_index
 from mujoco_warp._src.math import upper_trid_index
 
@@ -98,6 +99,34 @@ def _eig3_kernel(
   for r in range(3):
     for c in range(3):
       eigvec_out[r, c] = eigvec[r, c]
+
+
+@wp.kernel(enable_backward=True)
+def _safe_sqrt(
+  # In:
+  x_in: wp.array[float],
+  masked: bool,
+  # Out:
+  y_out: wp.array[float],
+):
+  i = wp.tid()
+  x = x_in[i]
+  root = safe_sqrt(x)
+  y_out[i] = wp.where(x > 0.0, root, x) if masked else root
+
+
+class SafeSqrtTest(parameterized.TestCase):
+  """Square root keeps its forward value and has finite gradients at zero."""
+
+  @parameterized.parameters(False, True)
+  def test_safe_sqrt(self, masked):
+    x = wp.array([0.0, 1.0, 4.0], dtype=float, requires_grad=True)
+    out = wp.full(3, wp.inf, dtype=float, requires_grad=True)
+    with wp.Tape() as tape:
+      wp.launch(_safe_sqrt, dim=3, inputs=[x, masked], outputs=[out])
+    tape.backward(grads={out: wp.ones_like(out)})
+    np.testing.assert_allclose(out.numpy(), [0.0, 1.0, 2.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(x.grad.numpy(), [float(masked), 0.5, 0.25], rtol=1e-5, atol=1e-5)
 
 
 class ClosestSegmentPointTest(parameterized.TestCase):
