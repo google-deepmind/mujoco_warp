@@ -603,7 +603,7 @@ def _nonzero_mask(x: float) -> float:
 
 
 @cache_kernel
-def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = False):
+def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = False, has_m_elemid: bool = True):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -613,6 +613,9 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
   def kernel(
     # Model:
     M_elemid: wp.array2d[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     # Data in:
     moment_rownnz_in: wp.array2d[int],
     moment_rowadr_in: wp.array2d[int],
@@ -646,7 +649,10 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
           continue
         dofj = moment_colind_in[worldid, rowadrj]
 
-        elemid = M_elemid[dofi, dofj]
+        if wp.static(has_m_elemid):
+          elemid = M_elemid[dofi, dofj]
+        else:
+          elemid = math.find_m_csr(M_rownnz, M_rowadr, M_colind, dofi, dofj)
         if elemid >= 0:
           contrib = moment_i * moment_j * vel
           wp.atomic_add(qDeriv_out[worldid], elemid, contrib)
@@ -717,7 +723,7 @@ def _qderiv_actuator_passive(enable_sleep: bool = False):
 
 
 @cache_kernel
-def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: bool = False):
+def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: bool = False, has_m_elemid: bool = True):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -746,6 +752,9 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_gear: wp.array2d[wp.spatial_vector],
     M_elemid: wp.array2d[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     # Data in:
     plastic_in: wp.array2d[float],
     ten_J_in: wp.array2d[float],
@@ -837,7 +846,10 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
         if Jj == 0.0:
           continue
         dofj = ten_J_colind[sparseid_j]
-        elemid = M_elemid[dofi, dofj]
+        if wp.static(has_m_elemid):
+          elemid = M_elemid[dofi, dofj]
+        else:
+          elemid = math.find_m_csr(M_rownnz, M_rowadr, M_colind, dofi, dofj)
         if elemid >= 0:
           wp.atomic_add(qDeriv_out[worldid], elemid, scale_Ji * Jj)
 
@@ -2011,10 +2023,13 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
       )
       # out (qDeriv) is in M-structure.
       wp.launch(
-        _qderiv_actuator_passive_actuation_sparse(m.nM if det_atomics else 0, det_atomics),
+        _qderiv_actuator_passive_actuation_sparse(m.nM if det_atomics else 0, det_atomics, m.M_elemid.shape[0] > 0),
         dim=(d.nworld, m.nactuator),
         inputs=[
           m.M_elemid,
+          m.M_rownnz,
+          m.M_rowadr,
+          m.M_colind,
           d.moment_rownnz,
           d.moment_rowadr,
           d.moment_colind,
@@ -2059,7 +2074,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
   if tendon_damper:
     # flex_edgedamping is omitted: tree-only M sparsity drops inter-tree flexcomp blocks
     wp.launch(
-      _qderiv_tendon_damping(m.nM if det_atomics else 0, enable_sleep, det_atomics),
+      _qderiv_tendon_damping(m.nM if det_atomics else 0, enable_sleep, det_atomics, m.M_elemid.shape[0] > 0),
       dim=(d.nworld, m.ntendon),
       inputs=[
         m.opt.timestep,
@@ -2082,6 +2097,9 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         m.actuator_dampingpoly,
         m.actuator_gear,
         m.M_elemid,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.M_colind,
         d.plastic,
         d.ten_J,
         d.ten_length,

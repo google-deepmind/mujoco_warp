@@ -3928,7 +3928,12 @@ def _is_dof_asleep(dof_treeid: wp.array[int], tree_awake_in: wp.array2d[int], wo
 
 @cache_kernel
 def _update_gradient_init_h_sparse(
-  compact: bool, has_friction: bool = True, enable_sleep: bool = False, permuted: bool = False, scatter_m: bool = False
+  compact: bool,
+  has_friction: bool = True,
+  enable_sleep: bool = False,
+  permuted: bool = False,
+  scatter_m: bool = False,
+  has_m_elemid: bool = True,
 ):
   """Initializes upper triangle of ctx.h; when scatter_m=True, CSR M is scattered afterwards."""
   COMPACT = compact
@@ -3943,6 +3948,9 @@ def _update_gradient_init_h_sparse(
     nv: int,
     dof_treeid: wp.array[int],
     M_elemid: wp.array2d[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     h_invperm: wp.array[int],
     # Data in:
     nf_in: wp.array[int],
@@ -4025,9 +4033,13 @@ def _update_gradient_init_h_sparse(
           if wp.static(READ_M):
             # sparse M is stored in the lower triangle; permuted order may flip dof_r and dof_c
             if wp.static(PERMUTED):
-              elemid = M_elemid[wp.max(dof_r, dof_c), wp.min(dof_r, dof_c)]
+              m_row, m_col = wp.max(dof_r, dof_c), wp.min(dof_r, dof_c)
             else:
-              elemid = M_elemid[dof_c, dof_r]
+              m_row, m_col = dof_c, dof_r
+            if wp.static(has_m_elemid):
+              elemid = M_elemid[m_row, m_col]
+            else:
+              elemid = math.find_m_csr(M_rownnz, M_rowadr, M_colind, m_row, m_col)
             if elemid >= 0:
               h = M_in[worldid, elemid]
           # a DOF friction row (J = e_dof) has no JTDAJ block: it adds D to the diagonal while
@@ -7120,12 +7132,15 @@ def eff_solve_newton(
 
   scatter_m = m.nv > types.CHOLESKY_LARGE_DIM
   wp.launch(
-    _update_gradient_init_h_sparse(False, False, False, permuted, scatter_m),
+    _update_gradient_init_h_sparse(False, False, False, permuted, scatter_m, m.M_elemid.shape[0] > 0),
     dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
     inputs=[
       m.nv,
       m.dof_treeid,
       m.M_elemid,
+      m.M_rownnz,
+      m.M_rowadr,
+      m.M_colind,
       m.h_invperm,
       d.nf,
       d.qH,
@@ -7873,12 +7888,15 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
       m_mat = dj.qH if is_discrete else dj.M
       scatter_m = not sc and mj.nv > types.CHOLESKY_LARGE_DIM
       wp.launch(
-        _update_gradient_init_h_sparse(sc, True, enable_sleep and not sc, permuted, scatter_m),
+        _update_gradient_init_h_sparse(sc, True, enable_sleep and not sc, permuted, scatter_m, mj.M_elemid.shape[0] > 0),
         dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
         inputs=[
           mj.nv,
           mj.dof_treeid,
           mj.M_elemid,
+          mj.M_rownnz,
+          mj.M_rowadr,
+          mj.M_colind,
           mj.h_invperm,
           d.nf,
           m_mat,

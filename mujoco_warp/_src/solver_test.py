@@ -1903,6 +1903,9 @@ class SolverTest(parameterized.TestCase):
         m.nv,
         m.dof_treeid,
         m.M_elemid,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.M_colind,
         m.h_invperm,
         d.nf,
         d.M,
@@ -1954,6 +1957,15 @@ class SolverTest(parameterized.TestCase):
     qacc = d.qacc.numpy()[0]
     self.assertTrue(np.all(np.isfinite(qacc)), "Newton solve produced non-finite qacc")
     _assert_eq(qacc, mjd.qacc, "qacc")
+
+    # The same sparse Newton solve must work without the dense (row, col) lookup.
+    m.M_elemid = wp.empty((0, 0), dtype=int)
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    d.efc.force.fill_(wp.inf)
+    mjw.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-5, atol=1e-5)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "CSR qacc")
 
   @absltest.skipIf(not wp.get_device().is_cuda, "CUDA occupancy queries are not used on CPU")
   @parameterized.parameters(
@@ -4305,6 +4317,8 @@ class CompactSolverTest(parameterized.TestCase):
     self.assertEqual(d.ncdof.numpy()[0], m.nv)
 
     d.qacc.fill_(wp.inf)
+    if m.is_sparse:
+      m.M_elemid = wp.empty((0, 0), dtype=int)
     solver.solve_compact(m, d)
 
     np.testing.assert_allclose(d.qacc.numpy(), baseline_qacc, rtol=1e-3, atol=1e-4)
@@ -5039,6 +5053,9 @@ class CompactSolverTest(parameterized.TestCase):
         m.nv,
         m.dof_treeid,
         m.M_elemid,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.M_colind,
         m.h_invperm,
         d.nf,
         d.qH,
@@ -5787,6 +5804,8 @@ class CompactSolverTest(parameterized.TestCase):
     d_tst.M.assign(M_np)
 
     mjw.step(m, d_ref)
+    if m.is_sparse:
+      m.M_elemid = wp.empty((0, 0), dtype=int)
     mjw.step(m, d_tst)
     self.assertGreater(int(d_ref.nefc.numpy()[0]), 0)
     np.testing.assert_array_equal(d_tst.solver_niter.numpy(), d_ref.solver_niter.numpy())
@@ -7387,6 +7406,8 @@ class ProximalSolverTest(parameterized.TestCase):
     xml = self._make_h_perm_xml("discrete", "elliptic")
     mjm, mjd, m, _ = test_data.fixture(xml=xml)
     self.assertTrue(m.has_h_perm)
+    self.assertTrue(solver._use_h_perm(m))
+    self.assertLessEqual(m.nv, types.CHOLESKY_LARGE_DIM)
     mjd.ctrl[:] = [0.05, 0.04]
     for _ in range(3):
       mujoco.mj_step(mjm, mjd)
@@ -7415,6 +7436,11 @@ class ProximalSolverTest(parameterized.TestCase):
     ctx_hn = solver.create_solver_context(m_unperm, d_nat, inplace_cholesky=False)
     solver.init_context(m, d_perm, ctx_hp, grad=True)
     solver.init_context(m_unperm, d_nat, ctx_hn, grad=True)
+    m_csr = dataclasses.replace(m, M_elemid=wp.empty((0, 0), dtype=int))
+    d_csr = _make_batched_data()
+    ctx_hcsr = solver.create_solver_context(m_csr, d_csr, inplace_cholesky=False)
+    solver.init_context(m_csr, d_csr, ctx_hcsr, grad=True)
+    np.testing.assert_allclose(np.triu(ctx_hcsr.h.numpy()), np.triu(ctx_hp.h.numpy()), rtol=1e-6, atol=1e-6)
     h_inv = m.h_invperm.numpy()
     h_perm = ctx_hp.h.numpy()
     h_nat = ctx_hn.h.numpy()
