@@ -7848,9 +7848,6 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
     # Build passive contact metric rows once on the main stream before forking sym_stream
     if is_discrete and ctx.efm_con is None and passive.flex_passive_contact(m):
       ctx.efm_con = passive.build_efm_con(m, d)
-    enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
-    sc = _sparse_compact(ctx)
-    permuted = _use_h_perm(m, compact or sc)
     # Overlap structural symbolic Cholesky with Hessian assembly on a side stream
     sym_stream = None
     if _is_structural_h_tiles(m) and ctx.h_tile_nz is None:
@@ -7864,135 +7861,9 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
         ctx.h_col_list,
         ctx.h_col_cnt,
         ctx.efm_con,
-        permuted=permuted,
+        permuted=_use_h_perm(m, compact or _sparse_compact(ctx)),
       )
-    # h = M + (efc_J.T * efc_D * active) @ efc_J
-    if m.is_sparse or sc:
-      mj = ctx.compact_m_full if sc else m
-      dj = ctx.compact_d_full if sc else d
-      m_mat = dj.qH if is_discrete else dj.M
-      scatter_m = not sc and mj.nv > types.CHOLESKY_LARGE_DIM
-      wp.launch(
-        _update_gradient_init_h_sparse(sc, True, enable_sleep and not sc, permuted, scatter_m),
-        dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
-        inputs=[
-          mj.nv,
-          mj.dof_treeid,
-          mj.M_elemid,
-          mj.h_invperm,
-          d.nf,
-          m_mat,
-          dj.tree_awake,
-          d.efc.D,
-          d.efc.state,
-          d.dof_frictionadr,
-          dj.cdof_dof,
-          ctx.done,
-        ],
-        outputs=[ctx.h],
-      )
-      if scatter_m:
-        wp.launch(
-          _scatter_m_h_sparse(enable_sleep, permuted),
-          dim=(d.nworld, mj.nC),
-          inputs=[mj.dof_treeid, mj.M_colind, mj.M_hinit_i, mj.h_perm, m_mat, dj.tree_awake, ctx.done],
-          outputs=[ctx.h],
-        )
-
-      # an incremental base Hessian holds no cone terms: they are added for the factorization
-      elliptic = m.opt.cone == types.ConeType.ELLIPTIC and ctx.cone_ids is None
-      cone = types.ConeType.ELLIPTIC if elliptic else types.ConeType.PYRAMIDAL
-      max_condim = 3
-      if elliptic and m.nmaxcondim > 3:
-        max_condim = int(m.nmaxcondim)
-      threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
-      block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
-      jtdaj_kernel = _JTDACJ_sparse(sc, cone, max_condim, block_dim, 0, is_discrete, permuted, False)
-      groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
-      if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
-        # a group adds the upper triangle over its row support, not over all dofs
-        support = mj.max_efc_J_rownnz
-        entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
-        max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
-        jtdaj_kernel = _JTDACJ_sparse(sc, cone, max_condim, block_dim, max_records, is_discrete, permuted, True)
-      jtdaj_inputs = [
-        m.opt.impratio_invsqrt,
-        mj.h_perm,
-        d.contact.friction,
-        d.contact.dim,
-        d.efc.id,
-        dj.efc.jtdaj_adr,
-        dj.efc.jtdaj_nrow,
-        dj.efc.jtdaj_nblock,
-        dj.efc.J_rownnz,
-        dj.efc.J_rowadr,
-        dj.efc.J_colind,
-        dj.efc.J,
-        d.efc.D,
-        d.efc.state,
-        dj.dof_cdof,
-        ctx.Jaref,
-        ctx.done,
-        groups_per_world,
-      ]
-      wp.launch(
-        jtdaj_kernel,
-        dim=(d.nworld, groups_per_world, threads_per_group),
-        inputs=jtdaj_inputs,
-        outputs=[ctx.h],
-        block_dim=block_dim,
-      )
-    else:
-      m_mat = d.qH if is_discrete else d.M
-      elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-      block_dim = _jtdaj_dense_block_dim(m)
-      if compact:
-        # compact path: d.M is the dense 3D compact inertia block (nworld, nv_pad, nv_pad)
-        wp.launch_tiled(
-          _update_gradient_JTDAJ_dense_tiled_compact(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, elliptic),
-          dim=d.nworld,
-          inputs=[
-            d.nefc,
-            m_mat,
-            d.efc.J,
-            d.efc.D,
-            d.efc.state,
-            ctx.done,
-            ctx.cone_coef,
-            ctx.cone_weight,
-            ctx.cone_base,
-          ],
-          outputs=[ctx.h],
-          block_dim=block_dim,
-        )
-      else:
-        wp.launch_tiled(
-          _update_gradient_JTDAJ_dense_tiled(
-            m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic, enable_sleep
-          ),
-          dim=d.nworld,
-          inputs=[
-            m.nv,
-            m.dof_treeid,
-            m.M_colind,
-            m.M_hinit_i,
-            d.nefc,
-            m_mat,
-            d.tree_awake,
-            d.efc.J,
-            d.efc.D,
-            d.efc.state,
-            ctx.done,
-            ctx.cone_coef,
-            ctx.cone_weight,
-            ctx.cone_base,
-          ],
-          outputs=[ctx.h],
-          block_dim=block_dim,
-        )
-
-    if is_discrete:
-      _add_discrete_metric_h(m, d, ctx.h, ctx.done, ctx.efm_con)
+    update_hessian(m, d, ctx, compact=compact)
 
     if ctx.cone_ids is not None:
       _newton_direction_elliptic_sparse(m, d, ctx, False)
@@ -8014,6 +7885,147 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
       inputs=[m.dof_treeid, d.tree_awake],
       outputs=[ctx.search],
     )
+
+
+def update_hessian(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
+  """Assembles Newton's Hessian in ctx.h from the current constraints and solver context.
+
+  Retains the solver's DOF permutation and compact layout. Incremental elliptic contexts keep
+  only the base Hessian here; cone curvature is added during factorization.
+  """
+  if m.opt.solver != types.SolverType.NEWTON:
+    raise ValueError("Hessian assembly requires the Newton solver")
+  is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
+  enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
+  sc = _sparse_compact(ctx)
+  permuted = _use_h_perm(m, compact or sc)
+  # h = M + (efc_J.T * efc_D * active) @ efc_J
+  if m.is_sparse or sc:
+    mj = ctx.compact_m_full if sc else m
+    dj = ctx.compact_d_full if sc else d
+    m_mat = dj.qH if is_discrete else dj.M
+    scatter_m = not sc and mj.nv > types.CHOLESKY_LARGE_DIM
+    wp.launch(
+      _update_gradient_init_h_sparse(sc, True, enable_sleep and not sc, permuted, scatter_m),
+      dim=(d.nworld, m.nv_pad, _INIT_H_SECTOR),
+      inputs=[
+        mj.nv,
+        mj.dof_treeid,
+        mj.M_elemid,
+        mj.h_invperm,
+        d.nf,
+        m_mat,
+        dj.tree_awake,
+        d.efc.D,
+        d.efc.state,
+        d.dof_frictionadr,
+        dj.cdof_dof,
+        ctx.done,
+      ],
+      outputs=[ctx.h],
+    )
+    if scatter_m:
+      wp.launch(
+        _scatter_m_h_sparse(enable_sleep, permuted),
+        dim=(d.nworld, mj.nC),
+        inputs=[mj.dof_treeid, mj.M_colind, mj.M_hinit_i, mj.h_perm, m_mat, dj.tree_awake, ctx.done],
+        outputs=[ctx.h],
+      )
+
+    # an incremental base Hessian holds no cone terms: they are added for the factorization
+    elliptic = m.opt.cone == types.ConeType.ELLIPTIC and ctx.cone_ids is None
+    cone = types.ConeType.ELLIPTIC if elliptic else types.ConeType.PYRAMIDAL
+    max_condim = 3
+    if elliptic and m.nmaxcondim > 3:
+      max_condim = int(m.nmaxcondim)
+    threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
+    block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
+    jtdaj_kernel = _JTDACJ_sparse(sc, cone, max_condim, block_dim, 0, is_discrete, permuted, False)
+    groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
+    if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
+      # a group adds the upper triangle over its row support, not over all dofs
+      support = mj.max_efc_J_rownnz
+      entries_per_lane = ceil((support * (support + 1) // 2) / threads_per_group)
+      max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
+      jtdaj_kernel = _JTDACJ_sparse(sc, cone, max_condim, block_dim, max_records, is_discrete, permuted, True)
+    jtdaj_inputs = [
+      m.opt.impratio_invsqrt,
+      mj.h_perm,
+      d.contact.friction,
+      d.contact.dim,
+      d.efc.id,
+      dj.efc.jtdaj_adr,
+      dj.efc.jtdaj_nrow,
+      dj.efc.jtdaj_nblock,
+      dj.efc.J_rownnz,
+      dj.efc.J_rowadr,
+      dj.efc.J_colind,
+      dj.efc.J,
+      d.efc.D,
+      d.efc.state,
+      dj.dof_cdof,
+      ctx.Jaref,
+      ctx.done,
+      groups_per_world,
+    ]
+    wp.launch(
+      jtdaj_kernel,
+      dim=(d.nworld, groups_per_world, threads_per_group),
+      inputs=jtdaj_inputs,
+      outputs=[ctx.h],
+      block_dim=block_dim,
+    )
+  else:
+    m_mat = d.qH if is_discrete else d.M
+    elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+    block_dim = _jtdaj_dense_block_dim(m)
+    if compact:
+      # compact path: d.M is the dense 3D compact inertia block (nworld, nv_pad, nv_pad)
+      wp.launch_tiled(
+        _update_gradient_JTDAJ_dense_tiled_compact(m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, elliptic),
+        dim=d.nworld,
+        inputs=[
+          d.nefc,
+          m_mat,
+          d.efc.J,
+          d.efc.D,
+          d.efc.state,
+          ctx.done,
+          ctx.cone_coef,
+          ctx.cone_weight,
+          ctx.cone_base,
+        ],
+        outputs=[ctx.h],
+        block_dim=block_dim,
+      )
+    else:
+      wp.launch_tiled(
+        _update_gradient_JTDAJ_dense_tiled(
+          m.nv_pad, types.TILE_SIZE_JTDAJ_DENSE, d.njmax, m.M_colind.shape[0], elliptic, enable_sleep
+        ),
+        dim=d.nworld,
+        inputs=[
+          m.nv,
+          m.dof_treeid,
+          m.M_colind,
+          m.M_hinit_i,
+          d.nefc,
+          m_mat,
+          d.tree_awake,
+          d.efc.J,
+          d.efc.D,
+          d.efc.state,
+          ctx.done,
+          ctx.cone_coef,
+          ctx.cone_weight,
+          ctx.cone_base,
+        ],
+        outputs=[ctx.h],
+        block_dim=block_dim,
+      )
+
+  if is_discrete:
+    _add_discrete_metric_h(m, d, ctx.h, ctx.done, ctx.efm_con)
 
 
 def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
