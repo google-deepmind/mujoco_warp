@@ -6320,7 +6320,7 @@ class DerivativeTest(parameterized.TestCase):
                     dim="2" radius="0.01" mass="0.4">
             <pin id="0"/>
             <contact selfcollide="none"/>
-            <elasticity young="2e4" poisson="0.3" thickness="0.005" damping="0.02"/>
+            <elasticity young="2e4" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.02"/>
           </flexcomp>
           <body name="arm" pos="0 0 0.25">
             <joint type="ball" damping="0.1"/>
