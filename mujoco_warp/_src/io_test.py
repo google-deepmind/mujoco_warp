@@ -4044,6 +4044,45 @@ class IOTest(parameterized.TestCase):
     self.assertFalse(m_small.has_h_perm)
     np.testing.assert_array_equal(m_small.h_perm.numpy(), np.arange(m_small.nv, dtype=np.int32))
 
+  def test_put_model_pinned_trilinear_flex(self):
+    """Tests that put_model/put_data do not collide remapped pinned flex nodes."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="Newton"/>
+        <worldbody>
+          <body name="column_0" pos=".7 .4 .5">
+            <geom type="box" size=".1 .1 .5"/>
+            <flexcomp name="left" type="box" pos="-.24 0 .1" dim="3" spacing=".03 .01 .01"
+                      radius=".001" mass=".5" dof="trilinear">
+              <edge equality="strain"/>
+              <contact selfcollide="none"/>
+              <pin id="4 5 6 7"/>
+            </flexcomp>
+          </body>
+          <body name="column_1" pos="-.7 .4 .5">
+            <geom type="box" size=".1 .1 .5"/>
+            <flexcomp name="right" type="box" pos=".24 0 .1" dim="3" spacing=".03 .01 .01"
+                      radius=".001" mass=".5" dof="trilinear">
+              <edge equality="strain"/>
+              <contact selfcollide="none"/>
+              <pin id="0 1 2 3"/>
+            </flexcomp>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(m.nflex, mjm.nflex)
+    self.assertEqual(m.nefmK, 0)
+    self.assertEqual(d.qpos.shape, (1, mjm.nq))
+    _, _, flex_interp_assemblable, efm_general_csr, _ = io._efm_flex_flags(mjm)
+    efm_d = io._get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
+    self.assertIsNotNone(efm_d)
+    self.assertEqual(efm_d.ncon, 0)
+    self.assertEqual(efm_d.nefc, 0)
+
 
 if __name__ == "__main__":
   wp.init()
