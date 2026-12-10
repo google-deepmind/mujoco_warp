@@ -515,6 +515,63 @@ class ForwardTest(parameterized.TestCase):
 
     _assert_eq(d.energy.numpy()[0], mjd.energy, "energy")
 
+  @parameterized.product(
+    integrator=("RK4", "Euler"),
+    sensors=("<e_potential/>", "<e_potential/><e_kinetic/>", "<e_kinetic/>"),
+  )
+  def test_energy_sensor_energy_disabled(self, integrator, sensors):
+    """With the energy flag disabled, d.energy keeps what the potential energy sensor computed."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}">
+          <flag constraint="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint stiffness="3"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .3 0 0"/>
+          </body>
+        </worldbody>
+        <sensor>
+          {sensors}
+        </sensor>
+        <keyframe>
+          <key qpos=".1" qvel="2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    # without a kinetic energy sensor, the potential energy sensor leaves energy[1] untouched,
+    # except in rk4 where step runs with skip_sensor and zeroes both entries
+    d.energy.fill_(wp.inf)
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d)
+
+    energy = d.energy.numpy()[0]
+    if "e_potential" in sensors:
+      self.assertNotEqual(mjd.energy[0], 0.0)
+      if "e_kinetic" in sensors:
+        self.assertNotEqual(mjd.energy[1], 0.0)
+    if sensors == "<e_potential/>":
+      _assert_eq(energy[:1], mjd.energy[:1], "energy after forward")
+      self.assertTrue(np.isinf(energy[1]))
+    else:
+      _assert_eq(energy, mjd.energy, "energy after forward")
+
+    d.energy.fill_(wp.inf)
+    mujoco.mj_step(mjm, mjd)
+    mjw.step(m, d)
+
+    energy = d.energy.numpy()[0]
+    if sensors == "<e_potential/>" and integrator != "RK4":
+      _assert_eq(energy[:1], mjd.energy[:1], "energy after step")
+      self.assertTrue(np.isinf(energy[1]))
+    else:
+      _assert_eq(energy, mjd.energy, "energy after step")
+
   def test_rungekutta4_stage_time(self):
     """Intermediate rk4 stages read delayed controls at t0 + a_i * h."""
     mjm, mjd, m, d = test_data.fixture(

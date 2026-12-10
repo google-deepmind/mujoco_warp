@@ -4025,9 +4025,12 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Option
 
 
 def _energy_pos(m: Model, d: Data, skip_sensor: bool = False):
+  # the potential energy sensor already computed d.energy, like flg_energypos in mj_forwardSkip
+  computed_by_sensor = m.sensor_e_potential and not (m.opt.disableflags & DisableBit.SENSOR) and not skip_sensor
+  if computed_by_sensor:
+    return
   if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_potential == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
-      sensor.energy_pos(m, d)
+    sensor.energy_pos(m, d)
   else:
     d.energy.zero_()
 
