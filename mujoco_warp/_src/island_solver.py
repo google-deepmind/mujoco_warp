@@ -1922,12 +1922,15 @@ def _megakernel(
                   # the factor holds the cone contacts of the point it was made at
                   if problems.changed[u] or first or ncone > 0 or factor_cone:
                     factor_cone = ncone > 0
-                    for idx in range(lane, size * size, lanes):
-                      i = idx // size
-                      j = idx % size
-                      if i <= j:
-                        rc = _pool_rc(tilebase, ntile, i, j)
-                        A[i, j] = H_out[worldid, rc[0], rc[1]]
+                    # H's upper tiles that cover size (the factorization reads no others)
+                    nt = (size + _TILE - 1) // _TILE
+                    for ti in range(nt):
+                      for tj in range(ti, nt):
+                        wp.tile_store(
+                          A,
+                          wp.tile_load(H_out[worldid], shape=(_TILE, _TILE), offset=(_TILE * (tilebase + ti * ntile + tj), 0)),
+                          offset=(ti * _TILE, tj * _TILE),
+                        )
                     tile_sync()
                     if ncone > 0:
                       wp.static(add_cone_contacts)(
