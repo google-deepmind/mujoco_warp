@@ -325,6 +325,10 @@ def ctz64(x: wp.uint64) -> int: ...
 def clz64(x: wp.uint64) -> int: ...
 
 
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _tile_sync(): ...
+
+
 @lru_cache(maxsize=None)
 def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   block_size: int,
