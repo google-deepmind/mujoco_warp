@@ -1201,6 +1201,8 @@ class SolverTest(parameterized.TestCase):
     # Create SolverContext and initialize
     ctx = solver.create_solver_context(m, d)
     solver.init_context(m, d, ctx, grad=True)
+    with self.assertRaisesRegex(ValueError, "Hessian solve requires the Newton solver"):
+      solver.solve_hessian(m, d, ctx)
 
     # Calculate Mgrad with Mujoco C
     mj_Mgrad = np.zeros(shape=(1, mjm.nv), dtype=float)
@@ -3144,7 +3146,11 @@ class SolverTest(parameterized.TestCase):
     h = ctx.h.numpy()[:, : m.nv, : m.nv] + _elliptic_sparse_hessian_reference(m, d, ctx)
     h = np.triu(h) + np.triu(h, 1).transpose(0, 2, 1)
     search_ref = -np.linalg.solve(h.astype(np.float64), ctx.grad.numpy()[:, : m.nv, None])[..., 0]
-    np.testing.assert_allclose(ctx.search.numpy()[:, : m.nv], search_ref, rtol=1e-3, atol=1e-3 * np.abs(search_ref).max())
+    # Verify direct Hessian assembly and solve, including cone curvature.
+    ctx.h.fill_(wp.inf)
+    ctx.search.fill_(wp.inf)
+    solver.solve_hessian(m, d, ctx)
+    np.testing.assert_allclose(ctx.search.numpy(), search_ref, rtol=1e-3, atol=1e-3 * np.abs(search_ref).max(), equal_nan=False)
 
     def iterate(incremental):
       """Newton direction after an iteration, and the rows that changed the base Hessian."""
@@ -7415,6 +7421,10 @@ class ProximalSolverTest(parameterized.TestCase):
     ctx_hn = solver.create_solver_context(m_unperm, d_nat, inplace_cholesky=False)
     solver.init_context(m, d_perm, ctx_hp, grad=True)
     solver.init_context(m_unperm, d_nat, ctx_hn, grad=True)
+    # Verify direct Hessian assembly and solve with DOF permutation.
+    ctx_hp.h.fill_(wp.inf)
+    ctx_hp.search.fill_(wp.inf)
+    solver.solve_hessian(m, d_perm, ctx_hp)
     h_inv = m.h_invperm.numpy()
     h_perm = ctx_hp.h.numpy()
     h_nat = ctx_hn.h.numpy()
@@ -7426,6 +7436,10 @@ class ProximalSolverTest(parameterized.TestCase):
       h_n_perm = h_n_sym[np.ix_(h_inv, h_inv)]
       h_scale = max(1.0, float(np.abs(h_n_perm).max()))
       np.testing.assert_allclose(h_p_sym, h_n_perm, rtol=1e-5, atol=1e-5 * h_scale)
+      search_ref = -np.linalg.solve(h_p_sym.astype(np.float64), ctx_hp.grad.numpy()[wid, h_inv])
+      np.testing.assert_allclose(
+        ctx_hp.search.numpy()[wid, h_inv], search_ref, rtol=1e-4, atol=1e-4 * np.abs(search_ref).max(), equal_nan=False
+      )
       h_p[:] = np.triu(h_n_perm)
 
     # Reuse the natural-order system so assembly roundoff does not affect solve parity.
