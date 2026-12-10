@@ -1201,6 +1201,8 @@ class SolverTest(parameterized.TestCase):
     # Create SolverContext and initialize
     ctx = solver.create_solver_context(m, d)
     solver.init_context(m, d, ctx, grad=True)
+    with self.assertRaisesRegex(ValueError, "Hessian solve requires the Newton solver"):
+      solver.solve_hessian(m, d, ctx)
 
     # Calculate Mgrad with Mujoco C
     mj_Mgrad = np.zeros(shape=(1, mjm.nv), dtype=float)
@@ -3144,13 +3146,11 @@ class SolverTest(parameterized.TestCase):
     h = ctx.h.numpy()[:, : m.nv, : m.nv] + _elliptic_sparse_hessian_reference(m, d, ctx)
     h = np.triu(h) + np.triu(h, 1).transpose(0, 2, 1)
     search_ref = -np.linalg.solve(h.astype(np.float64), ctx.grad.numpy()[:, : m.nv, None])[..., 0]
-    np.testing.assert_allclose(ctx.search.numpy()[:, : m.nv], search_ref, rtol=1e-3, atol=1e-3 * np.abs(search_ref).max())
-
-    # Verify direct assembly of the full Hessian, including cone curvature.
-    ctx.done.fill_(False)
+    # Verify direct Hessian assembly and solve, including cone curvature.
     ctx.h.fill_(wp.inf)
-    solver.update_hessian(m, d, dataclasses.replace(ctx, cone_ids=None))
-    np.testing.assert_allclose(np.triu(ctx.h.numpy()[:, : m.nv, : m.nv]), np.triu(h), rtol=1e-5, atol=1e-5)
+    ctx.search.fill_(wp.inf)
+    solver.solve_hessian(m, d, ctx)
+    np.testing.assert_allclose(ctx.search.numpy(), search_ref, rtol=1e-3, atol=1e-3 * np.abs(search_ref).max(), equal_nan=False)
 
     def iterate(incremental):
       """Newton direction after an iteration, and the rows that changed the base Hessian."""
@@ -7403,10 +7403,10 @@ class ProximalSolverTest(parameterized.TestCase):
         ctrl = d.ctrl.numpy()
         ctrl[1] = [0.02, 0.08]
         d.ctrl.assign(ctrl)
-        mjw.fwd_position(m, d)
-        mjw.fwd_velocity(m, d)
-        mjw.fwd_actuation(m, d)
-        mjw.fwd_acceleration(m, d)
+      mjw.fwd_position(m, d)
+      mjw.fwd_velocity(m, d)
+      mjw.fwd_actuation(m, d)
+      mjw.fwd_acceleration(m, d)
       return d
 
     d_perm = _make_batched_data()
@@ -7417,6 +7417,10 @@ class ProximalSolverTest(parameterized.TestCase):
     ctx_hn = solver.create_solver_context(m_unperm, d_nat, inplace_cholesky=False)
     solver.init_context(m, d_perm, ctx_hp, grad=True)
     solver.init_context(m_unperm, d_nat, ctx_hn, grad=True)
+    # Verify direct Hessian assembly and solve with DOF permutation.
+    ctx_hp.h.fill_(wp.inf)
+    ctx_hp.search.fill_(wp.inf)
+    solver.solve_hessian(m, d_perm, ctx_hp)
     h_inv = m.h_invperm.numpy()
     for wid in range(nworld):
       h_p = ctx_hp.h.numpy()[wid, : m.nv, : m.nv]
@@ -7426,6 +7430,10 @@ class ProximalSolverTest(parameterized.TestCase):
       h_n_perm = h_n_sym[np.ix_(h_inv, h_inv)]
       h_scale = max(1.0, float(np.abs(h_n_perm).max()))
       np.testing.assert_allclose(h_p_sym, h_n_perm, rtol=1e-5, atol=1e-5 * h_scale)
+      search_ref = -np.linalg.solve(h_n_sym.astype(np.float64), ctx_hp.grad.numpy()[wid, : m.nv])
+      np.testing.assert_allclose(
+        ctx_hp.search.numpy()[wid], search_ref, rtol=1e-4, atol=1e-4 * np.abs(search_ref).max(), equal_nan=False
+      )
     s_scale = max(1.0, float(np.abs(ctx_hn.search.numpy()).max()))
     np.testing.assert_allclose(ctx_hp.search.numpy(), ctx_hn.search.numpy(), rtol=1e-4, atol=1e-4 * s_scale)
     np.testing.assert_allclose(ctx_hp.search_dot.numpy(), ctx_hn.search_dot.numpy(), rtol=1e-4, atol=1e-4)

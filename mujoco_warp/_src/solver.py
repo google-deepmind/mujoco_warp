@@ -7845,30 +7845,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
   if m.opt.solver == types.SolverType.CG:
     _update_mgrad_cg(m, d, ctx)
   elif m.opt.solver == types.SolverType.NEWTON:
-    # Build passive contact metric rows once on the main stream before forking sym_stream
-    if is_discrete and ctx.efm_con is None and passive.flex_passive_contact(m):
-      ctx.efm_con = passive.build_efm_con(m, d)
-    # Overlap structural symbolic Cholesky with Hessian assembly on a side stream
-    sym_stream = None
-    if _is_structural_h_tiles(m) and ctx.h_tile_nz is None:
-      sym_stream = _launch_symbolic_cholesky_stream(
-        m,
-        d,
-        ctx.done,
-        ctx.h_row_mask,
-        ctx.h_col_mask,
-        ctx.h_tile_is_diag,
-        ctx.h_col_list,
-        ctx.h_col_cnt,
-        ctx.efm_con,
-        permuted=_use_h_perm(m, compact or _sparse_compact(ctx)),
-      )
-    update_hessian(m, d, ctx, compact=compact)
-
-    if ctx.cone_ids is not None:
-      _newton_direction_elliptic_sparse(m, d, ctx, False)
-    else:
-      _cholesky_factorize_solve(m, d, ctx, compact=compact, sym_stream=sym_stream)
+    solve_hessian(m, d, ctx, compact=compact)
   else:
     raise ValueError(f"Unknown solver type: {m.opt.solver}")
 
@@ -7887,18 +7864,32 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
     )
 
 
-def update_hessian(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
-  """Assembles Newton's Hessian in ctx.h from the current constraints and solver context.
-
-  Retains the solver's DOF permutation and compact layout. Incremental elliptic contexts keep
-  only the base Hessian here; cone curvature is added during factorization.
-  """
+def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
+  """Assembles Newton's Hessian and solves H * ctx.search = -ctx.grad."""
   if m.opt.solver != types.SolverType.NEWTON:
-    raise ValueError("Hessian assembly requires the Newton solver")
+    raise ValueError("Hessian solve requires the Newton solver")
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
+  # Build passive contact metric rows once on the main stream before forking sym_stream
+  if is_discrete and ctx.efm_con is None and passive.flex_passive_contact(m):
+    ctx.efm_con = passive.build_efm_con(m, d)
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   sc = _sparse_compact(ctx)
   permuted = _use_h_perm(m, compact or sc)
+  # Overlap structural symbolic Cholesky with Hessian assembly on a side stream
+  sym_stream = None
+  if _is_structural_h_tiles(m) and ctx.h_tile_nz is None:
+    sym_stream = _launch_symbolic_cholesky_stream(
+      m,
+      d,
+      ctx.done,
+      ctx.h_row_mask,
+      ctx.h_col_mask,
+      ctx.h_tile_is_diag,
+      ctx.h_col_list,
+      ctx.h_col_cnt,
+      ctx.efm_con,
+      permuted=permuted,
+    )
   # h = M + (efc_J.T * efc_D * active) @ efc_J
   if m.is_sparse or sc:
     mj = ctx.compact_m_full if sc else m
@@ -8026,6 +8017,11 @@ def update_hessian(m: types.Model, d: types.Data, ctx: SolverContext, compact: b
 
   if is_discrete:
     _add_discrete_metric_h(m, d, ctx.h, ctx.done, ctx.efm_con)
+
+  if ctx.cone_ids is not None:
+    _newton_direction_elliptic_sparse(m, d, ctx, False)
+  else:
+    _cholesky_factorize_solve(m, d, ctx, compact=compact, sym_stream=sym_stream)
 
 
 def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
