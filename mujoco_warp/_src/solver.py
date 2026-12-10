@@ -1265,38 +1265,6 @@ def _linesearch_bracket_start(p0: wp.vec3, lo_in: wp.vec3, lo_alpha_in: float):
 
 
 @wp.func
-def _elliptic_contact_quad(
-  # In:
-  mu: float,
-  jaref0: float,
-  jv0: float,
-  D0: float,
-  uu: float,
-  uv: float,
-  vv: float,
-  det: float,
-):
-  """Cone terms of an elliptic contact along the search direction.
-
-  With u and v the Jaref and jv of the contact's tangential rows, each times its friction
-  coefficient (which makes the primal cone circular): uu, uv and vv are their dot products and
-  det the sum over row pairs of (u_j v_k - u_k v_j)^2. Returns quad1 and quad2, which the
-  linesearch keeps at the contact's second and third row. The linesearch kernel has the same
-  terms inline: calling this there changes how it rounds.
-  """
-  v_norm = float(0.0)
-  u_par = float(0.0)
-  u_perp_sq = uu
-  if vv > 0.0:
-    v_norm = wp.sqrt(vv)
-    u_par = uv / v_norm
-    u_perp_sq = det / vv
-
-  mu2 = mu * mu
-  return wp.vec3(jaref0 * mu, jv0 * mu, u_perp_sq), wp.vec3(u_par, v_norm, D0 / (mu2 * (1.0 + mu2)))
-
-
-@wp.func
 def _linesearch_bracket_step(
   # In:
   lo: wp.vec3,
@@ -10210,52 +10178,52 @@ def _solve_megakernel_onchip(
             )
         # (the sums below read the rows from other threads when there are equality rows)
         tile_sync()
-        if wp.static(ELLIPTIC):
-          # the terms of a contact along the search direction, kept at its first three rows (see
-          # _linesearch_iterative_kernel_func); the first row's thread writes and reads them
-          for r in range(tid, nefc, wp.static(BLOCK)):
-            info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
-            if info >= 0 and r == (info & 0xFFFF):
-              jaref_n = row_get(sf, JAREF, ctx_Jaref_out, worldid, r)
-              jv_n = row_get(sf, JV, ctx_jv_out, worldid, r)
-              D_n = row_get(sf, DROW, efc_D_in, worldid, r)
-              quad = wp.vec3(0.5 * jaref_n * jaref_n * D_n, jv_n * D_n * jaref_n, 0.5 * jv_n * jv_n * D_n)
-              u_tan = types.vec5(0.0)
-              v_tan = types.vec5(0.0)
-              uu = float(0.0)
-              uv = float(0.0)
-              vv = float(0.0)
-              det = float(0.0)
-              for j in range(1, info >> 16):
-                jvj = row_get(sf, JV, ctx_jv_out, worldid, r + j)
-                jarefj = row_get(sf, JAREF, ctx_Jaref_out, worldid, r + j)
-                dj = row_get(sf, DROW, efc_D_in, worldid, r + j)
-                quad += wp.vec3(0.5 * jarefj * dj * jarefj, jvj * dj * jarefj, 0.5 * jvj * dj * jvj)
-                # rescale to make the primal cone circular
-                frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r + j, r)
-                uj = jarefj * frictionj
-                vj = jvj * frictionj
-                for k in range(j - 1):
-                  djk = uj * v_tan[k] - u_tan[k] * vj
-                  det += djk * djk
-                u_tan[j - 1] = uj
-                v_tan[j - 1] = vj
-                uu += uj * uj
-                uv += uj * vj
-                vv += vj * vj
-              quad1, quad2 = _elliptic_contact_quad(
-                friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r),
-                jaref_n,
-                jv_n,
-                D_n,
-                uu,
-                uv,
-                vv,
-                det,
-              )
-              quad_set(sf, worldid, r, quad, ctx_quad_out)
-              quad_set(sf, worldid, r + 1, quad1, ctx_quad_out)
-              quad_set(sf, worldid, r + 2, quad2, ctx_quad_out)
+      if wp.static(ELLIPTIC):
+        # the terms of a contact along the search direction, kept at its first three rows (see
+        # _linesearch_iterative_kernel_func); the first row's thread writes and reads them. In
+        # every round: Jaref has stepped also where the search direction is kept.
+        for r in range(tid, nefc, wp.static(BLOCK)):
+          info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+          if info >= 0 and r == (info & 0xFFFF):
+            jaref_n = row_get(sf, JAREF, ctx_Jaref_out, worldid, r)
+            jv_n = row_get(sf, JV, ctx_jv_out, worldid, r)
+            D_n = row_get(sf, DROW, efc_D_in, worldid, r)
+            quad = wp.vec3(0.5 * jaref_n * jaref_n * D_n, jv_n * D_n * jaref_n, 0.5 * jv_n * jv_n * D_n)
+            u_tan = types.vec5(0.0)
+            v_tan = types.vec5(0.0)
+            uu = float(0.0)
+            uv = float(0.0)
+            vv = float(0.0)
+            det = float(0.0)
+            for j in range(1, info >> 16):
+              jvj = row_get(sf, JV, ctx_jv_out, worldid, r + j)
+              jarefj = row_get(sf, JAREF, ctx_Jaref_out, worldid, r + j)
+              dj = row_get(sf, DROW, efc_D_in, worldid, r + j)
+              quad += wp.vec3(0.5 * jarefj * dj * jarefj, jvj * dj * jarefj, 0.5 * jvj * dj * jvj)
+              # rescale to make the primal cone circular
+              frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r + j, r)
+              uj = jarefj * frictionj
+              vj = jvj * frictionj
+              for k in range(j - 1):
+                djk = uj * v_tan[k] - u_tan[k] * vj
+                det += djk * djk
+              u_tan[j - 1] = uj
+              v_tan[j - 1] = vj
+              uu += uj * uj
+              uv += uj * vj
+              vv += vj * vj
+            v_norm = float(0.0)
+            u_par = float(0.0)
+            u_perp_sq = uu
+            if vv > 0.0:
+              v_norm = wp.sqrt(vv)
+              u_par = uv / v_norm
+              u_perp_sq = det / vv
+            mu_n = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
+            mu2 = mu_n * mu_n
+            quad_set(sf, worldid, r, quad, ctx_quad_out)
+            quad_set(sf, worldid, r + 1, wp.vec3(jaref_n * mu_n, jv_n * mu_n, u_perp_sq), ctx_quad_out)
+            quad_set(sf, worldid, r + 2, wp.vec3(u_par, v_norm, D_n / (mu2 * (1.0 + mu2))), ctx_quad_out)
 
       gtol = tolerance * ls_tolerance * wp.sqrt(search_dot) / scale
       local_gauss = wp.vec2(search * (ma - qsm), 0.5 * search * mv)
@@ -10438,7 +10406,8 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
     shape = (d.nworld, d.njmax) if d.njmax > nr_values else (0, 0)
     jaref = wp.empty(shape, dtype=float, device=d.qacc.device)
     jv = wp.empty(shape, dtype=float, device=d.qacc.device)
-    quad = wp.empty(shape, dtype=wp.vec3, device=d.qacc.device)
+    quad_shape = shape if m.opt.cone == types.ConeType.ELLIPTIC else (0, 0)
+    quad = wp.empty(quad_shape, dtype=wp.vec3, device=d.qacc.device)
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
   wp.launch_tiled(
