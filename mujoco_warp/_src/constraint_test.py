@@ -1291,7 +1291,8 @@ class ConstraintTest(parameterized.TestCase):
       xml=xml,
       qpos_noise=0.005,
       qvel_noise=0.05,
-      overrides={"opt.jacobian": jacobian},
+      # sort contacts: the constraint comparison assumes MuJoCo's contact order
+      overrides={"opt.jacobian": jacobian, "opt.deterministic": mjw.DeterminismType.CONTACTS},
     )
 
     mjw.kinematics(m, d)
