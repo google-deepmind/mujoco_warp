@@ -629,6 +629,13 @@ def _context_supported(m: Model, d: Data, *, bc: BackwardContext | None = None) 
   return ()
 
 
+def _fwd_kinematics_supported(m: Model, d: Data, *, bc: BackwardContext | None = None) -> tuple[str, ...]:
+  """Rejects skipped sleeping-body updates that have no kinematics adjoint."""
+  if m.opt.enableflags & EnableBit.SLEEP:
+    return ("fwd_kinematics() differentiation does not support sleep",)
+  return _context_supported(m, d, bc=bc)
+
+
 def step_supported(m: Model, d: Data, d_out: Data | None = None, *, bc: BackwardContext | None = None) -> tuple[str, ...]:
   """Returns unsupported-step reasons using the diff API's callback signature."""
   if d_out is None or d_out is d:
@@ -941,5 +948,5 @@ def _register_adjoints() -> None:
     out_fields=_KINEMATICS_OUT_FIELDS,
     # These fields affect inertial caches, but not the differentiated body and site poses.
     model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
-    supported=_context_supported,
+    supported=_fwd_kinematics_supported,
   )

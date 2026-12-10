@@ -85,6 +85,29 @@ class AdjointTest(parameterized.TestCase):
       if nworld == 2:
         self.assertFalse(np.allclose(*actual))
 
+  @parameterized.parameters(False, True)
+  def test_fwd_kinematics_rejects_sleep(self, reuse_context):
+    """Reject sleeping kinematics before changing outputs or recording a backward."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"><flag sleep="enable"/></option>
+        <worldbody>
+          <body><joint type="slide"/><geom size=".1"/><site/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=0,
+      njmax=0,
+    )
+    bc = mjw.create_backward_context(m, d)
+    d.xpos.fill_(wp.inf)
+    with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, "sleep"):
+      mjw.fwd_kinematics(m, d, bc=bc if reuse_context else None)
+    self.assertEmpty(tape.launches)
+    self.assertIsNone(d.qpos.grad)
+    self.assertTrue(np.isinf(d.xpos.numpy()).all())
+
   def test_rule_registry_cleanup(self):
     saved_rules = diff.RULES.copy()
     case = AdjointTest("test_rule_registry_cleanup")
