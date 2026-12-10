@@ -5407,6 +5407,51 @@ class CompactSolverTest(parameterized.TestCase):
     np.testing.assert_array_equal(search_noflip[0], sentinel)
     np.testing.assert_allclose(search_noflip[1], np.linalg.solve(h_sym[1], -new_grad_nv[1]), atol=1e-3, rtol=1e-3)
 
+  def test_newton_sparse_tiles_multiblock_shared_threadblocks(self):
+    """One threadblock taking a whole panel gives the same solve as one threadblock per tile."""
+    bodies = self._free_spheres_xml(86, cols=10, spacing=0.25, low_ids=(0, 40))
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="pyramidal" jacobian="sparse" timestep="0.005">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          {bodies}
+        </worldbody>
+        <equality>
+          <connect site1="s0" site2="s85"/>
+          <connect site1="s20" site2="s85"/>
+          <connect site1="s40" site2="s85"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=2,
+      qvel_noise=0.3,
+      nconmax=32,
+      njmax=128,
+    )
+    mjw.forward(m, d)
+    ctx = solver.create_solver_context(m, d)
+    ctx.done.zero_()
+    solver._update_gradient(m, d, ctx)
+    # some panel has more tiles than the threadblock that will share it with the chained one
+    self.assertGreater(ctx.h_col_cnt.numpy().max(), 2)
+    grad = np.zeros(ctx.grad.shape, dtype=np.float32)
+    grad[:, : m.nv] = np.random.default_rng(0).standard_normal((d.nworld, m.nv))
+    ctx.grad.assign(grad)
+
+    ctx.search.fill_(wp.inf)
+    solver._cholesky_factorize_solve(m, d, ctx)
+    search = ctx.search.numpy().copy()
+    self.assertTrue(np.all(np.isfinite(search)))
+
+    ctx.search.fill_(wp.inf)
+    with mock.patch.object(solver, "_CHOLESKY_MULTIBLOCK_THREADBLOCKS", 2 * d.nworld):
+      solver._cholesky_factorize_solve(m, d, ctx)
+    np.testing.assert_array_equal(ctx.search.numpy(), search)
+
   def test_newton_full_tile_pattern_blocked_cholesky(self):
     """A single chain couples every tile through M, so no tile can be skipped."""
     nlink = 100

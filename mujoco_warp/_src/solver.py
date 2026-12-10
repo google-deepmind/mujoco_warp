@@ -50,6 +50,8 @@ from mujoco_warp._src.warp_util import side_stream
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _SPARSE_BLOCK_CHOLESKY_DIM = types.SPARSE_BLOCK_CHOLESKY_DIM
+# Threadblocks per launch of the multi-block sparse-tile Cholesky, shared by the worlds.
+_CHOLESKY_MULTIBLOCK_THREADBLOCKS = 1024
 # Warp 1.21 can leave the triangle that the solves do not read as it is. The imported module's
 # version decides: the installed distribution can be another Warp than the one on the path.
 _CHOLESKY_KEEP_OPPOSITE = util_pkg.check_version("warp-lang>=1.21.0.dev20261121", installed=wp.__version__)
@@ -5753,10 +5755,6 @@ def _unpermute_h_solution(
   res_out[worldid, orig] = sol_perm_in[worldid, h_perm[orig], 0]
 
 
-@wp.func_native(snippet="WP_TILE_SYNC();")
-def _tile_sync(): ...
-
-
 @cache_kernel
 def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_noflip: bool = False):
   """Factors the panel of tile column tk and the diagonal tile of column tk - 1.
@@ -5820,6 +5818,12 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         first = gid - 1
         stop = npanel
         step = groups - 1
+    # panel column: clamped for the first launch, which has none
+    k = wp.min(tk, col_cnt_in.shape[1] - 1) * wp.static(TILE_SIZE)
+    U_kk = wp.tile_load(
+      ctx_hfactor_out[worldid], shape=(TILE_SIZE, TILE_SIZE), offset=(k, k), storage="shared", bounds_check=False, aligned=True
+    )
+    y_k = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(k, 0), storage="shared", bounds_check=False)
     for task in range(first, stop, step):
       ti = tk - 1
       tj = tk
@@ -5827,6 +5831,8 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         if tile_is_diag_in[worldid, ti] != 0:
           continue
         tj = ti
+        # the chained panel task of this threadblock just stored what this task loads
+        _syncthreads()
       elif task == npanel:
         if not chained:
           continue
@@ -5875,22 +5881,11 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         wp.tile_lower_solve_inplace(wp.tile_transpose(S_ij), y_i)
       else:
         if factor:
-          U_jj = wp.tile_load(
-            ctx_hfactor_out[worldid],
-            shape=(TILE_SIZE, TILE_SIZE),
-            offset=(j, j),
-            storage="shared",
-            bounds_check=False,
-            aligned=True,
-          )
-          wp.tile_lower_solve_inplace(wp.tile_transpose(U_jj), wp.tile_transpose(S_ij))
-        y_j = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(j, 0), storage="shared", bounds_check=False)
-        wp.tile_matmul(S_ij, y_j, y_i, alpha=-1.0)
+          wp.tile_lower_solve_inplace(wp.tile_transpose(U_kk), wp.tile_transpose(S_ij))
+        wp.tile_matmul(S_ij, y_k, y_i, alpha=-1.0)
       wp.tile_store(rhs_work_out[worldid], y_i, offset=(i, 0), bounds_check=False)
       if factor:
         wp.tile_store(ctx_hfactor_out[worldid], S_ij, offset=(i, j), bounds_check=False, aligned=True)
-      # the diagonal task reads what the chained panel task of this threadblock just stored
-      _tile_sync()
 
   return kernel
 
@@ -5977,7 +5972,7 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
   ntiles = m.nv_pad // m.M_tile_size
   col_k = _cholesky_sparse_column(m.M_tile_size, skip_unchanged, skip_noflip)
   # Threadblocks that find no tile still cost a launch slot, so high nworld gets few per world.
-  max_groups = max(1, 1024 // d.nworld)
+  max_groups = max(1, _CHOLESKY_MULTIBLOCK_THREADBLOCKS // d.nworld)
   for tk in range(ntiles, 0, -1):
     groups = 1 if tk == ntiles else min(tk, max_groups)
     # World is the last launch dimension so that threadblock 0 of every world is scheduled first:
