@@ -80,7 +80,6 @@ def next_position(
   # Data out:
   qpos_out: wp.array2d[float],
 ):
-  """Per-joint semi-implicit position integration from velocity values."""
   if jnttype == JointType.FREE:
     qpos_pos = wp.vec3(qpos_in[worldid, qpos_adr], qpos_in[worldid, qpos_adr + 1], qpos_in[worldid, qpos_adr + 2])
     qpos_new = qpos_pos + timestep * qvel_lin
@@ -130,10 +129,14 @@ def next_velocity(
   worldid: int,
   dofid: int,
   qacc_scale_in: float,
+  # Data out:
+  qvel_out: wp.array2d[float],
 ) -> float:
-  """Returns the next velocity for one dof (value only, not written to qvel)."""
   timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-  return qvel_in[worldid, dofid] + qacc_scale_in * qacc_in[worldid, dofid] * timestep
+  qvel = qvel_in[worldid, dofid] + qacc_scale_in * qacc_in[worldid, dofid] * timestep
+  qvel_out[worldid, dofid] = qvel
+  # Return the value for position integration without reading it back from qvel_out.
+  return qvel
 
 
 def check_discrete(m: Model):
@@ -217,12 +220,12 @@ def _next_position(enable_sleep: bool = False):
     if jnttype == JointType.FREE:
       qvel_lin = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
       qvel_ang = wp.vec3(qvel[dof_adr + 3], qvel[dof_adr + 4], qvel[dof_adr + 5]) * qvel_scale_in
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
     elif jnttype == JointType.BALL:
       qvel_ang = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
     else:
       qpos_out[worldid, qpos_adr] = qpos_in[worldid, qpos_adr] + timestep * qvel[dof_adr] * qvel_scale_in
-      return
-    next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
 
   return kernel
 
@@ -270,9 +273,9 @@ def _next_velocity(
             dofid,
           )
     if wp.static(separate_qacc):
-      qvel_out[worldid, dofid] = next_velocity(opt_timestep, qvel_in, qacc_step_in, worldid, dofid, qacc_scale_in)
+      next_velocity(opt_timestep, qvel_in, qacc_step_in, worldid, dofid, qacc_scale_in, qvel_out)
     else:
-      qvel_out[worldid, dofid] = next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofid, qacc_scale_in)
+      next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofid, qacc_scale_in, qvel_out)
 
   return kernel
 
@@ -3224,8 +3227,8 @@ def fwd_velocity(
 
 
 @wp.func
-def _scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float) -> float:
-  """Returns the rate for scalar actuator dynamics."""
+def scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float) -> float:
+  """Returns the activation rate for integrator, filter, and muscle dynamics."""
   if dyntype == DynType.INTEGRATOR:
     return control
   if dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
@@ -3315,17 +3318,18 @@ def _actuator_force(disable_actuator: bool = False):
       act_last = act_first + actuator_actnum[uid] - 1
       dynprm = actuator_dynprm[worldid % actuator_dynprm.shape[0], uid]
 
-      if (
-        dyntype == DynType.INTEGRATOR
-        or dyntype == DynType.FILTER
-        or dyntype == DynType.FILTEREXACT
-        or dyntype == DynType.MUSCLE
-      ):
+      if dyntype == DynType.INTEGRATOR:
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, 0.0)
+      elif dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
         act = act_in[worldid, act_last]
+        # rotational setpoint: filter toward the representative nearest the current act
         u_filter = ctrl
-        if (dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT) and period > 0.0:
+        if period > 0.0:
           u_filter -= period * wp.round((u_filter - act) / period)
-        act_dot = _scalar_act_dot(dyntype, dynprm, u_filter, act)
+        act_dot = scalar_act_dot(dyntype, dynprm, u_filter, act)
+      elif dyntype == DynType.MUSCLE:
+        act = act_in[worldid, act_last]
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act)
       elif dyntype == DynType.DCMOTOR:
         slots = util_misc.dcmotor_slots(dynprm, gainprm)
         adr = act_first

@@ -57,15 +57,11 @@ def _next_velocity3(
   qvel_out: wp.array2d[float],
 ) -> wp.vec3:
   """Writes and returns the next velocities of three consecutive dofs."""
-  vel = wp.vec3(
-    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr, 1.0),
-    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr + 1, 1.0),
-    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr + 2, 1.0),
+  return wp.vec3(
+    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr, 1.0, qvel_out),
+    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr + 1, 1.0, qvel_out),
+    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr + 2, 1.0, qvel_out),
   )
-  qvel_out[worldid, dofadr] = vel[0]
-  qvel_out[worldid, dofadr + 1] = vel[1]
-  qvel_out[worldid, dofadr + 2] = vel[2]
-  return vel
 
 
 @wp.kernel
@@ -98,8 +94,7 @@ def _advance_state(
   elif jnttype == JointType.BALL:
     qvel_ang = _next_velocity3(opt_timestep, qvel_in, qacc_in, worldid, dadr, qvel_out)
   else:
-    v = forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dadr, 1.0)
-    qvel_out[worldid, dadr] = v
+    v = forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dadr, 1.0, qvel_out)
     qvel_lin = wp.vec3(v, 0.0, 0.0)
 
   forward.next_position(qpos_in, jnttype, qadr, dt, worldid, qvel_lin, qvel_ang, qpos_out)
