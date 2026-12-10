@@ -1928,21 +1928,22 @@ class Model:
     sensor_touch_adr: addresses for touch sensors
     sensor_limitfrc_adr: address for limit force sensors
     sensor_e_potential: evaluate energy_pos
-    sensor_e_potential_plain: plain (non-history) energy_pos sensor present
     sensor_e_kinetic: evaluate energy_vel
-    sensor_e_kinetic_plain: plain (non-history) energy_vel sensor present
     sensor_tendonactfrc_adr: address for tendonactfrc sensor
     sensor_subtree_vel: evaluate subtree_vel
-    sensor_subtree_vel_plain: plain (non-history) subtree_vel sensor present
     sensor_contact_pos_adr: addresses for position contact sensors (nsensor_contact_pos,)
     sensor_contact_vel_adr: addresses for velocity contact sensors (nsensor_contact_vel,)
     sensor_contact_acc_adr: addresses for acceleration contact sensors (nsensor_contact_acc,)
     sensor_rne_postconstraint: evaluate rne_postconstraint
-    sensor_rne_postconstraint_plain: plain (non-history) rne_postconstraint sensor present
-    sensor_user_vel: velocity-stage USER sensor present
-    sensor_user_acc: acceleration-stage USER sensor present
     has_sensor_history: any sensor allocates a history buffer
-    has_sensor_delay: any history sensor has delay > 0 (or batched sensor_delay)
+    has_sensor_delay: any non-USER history sensor may have delay > 0
+    has_sensor_collision_interval: any collision sensor may have history with interval > 0
+    sensor_user_stages: bitmask of stages with USER sensors
+    sensor_history_stages: bitmask of stages with sensors that may use history
+    sensor_plain_stages: bitmask of stages with non-USER sensors that may omit history
+    sensor_delayed_stages: bitmask of stages with non-USER sensors that may have delay > 0
+    sensor_plain_types: bitmask of non-USER SensorType values guaranteed plain in all worlds
+    sensor_delayed_types: bitmask of non-USER SensorType values that may have delay > 0
     sensor_rangefinder_bodyid: bodyid for rangefinder        (nrangefinder,)
     weld_tactile_id: weld body to tactile weld index         (nbody,)
     taxel_vertadr: tactile sensor vertex address             (nsensortaxel,)
@@ -2568,21 +2569,22 @@ class Model:
   sensor_touch_adr: array("nsensor_touch", int)
   sensor_limitfrc_adr: array("nsensor_limitfrc", int)
   sensor_e_potential: bool
-  sensor_e_potential_plain: bool
   sensor_e_kinetic: bool
-  sensor_e_kinetic_plain: bool
   sensor_tendonactfrc_adr: array("nsensor_tendonactfrc", int)
   sensor_subtree_vel: bool
-  sensor_subtree_vel_plain: bool
   sensor_contact_pos_adr: array("nsensor_contact_pos", int)
   sensor_contact_vel_adr: array("nsensor_contact_vel", int)
   sensor_contact_acc_adr: array("nsensor_contact_acc", int)
   sensor_rne_postconstraint: bool
-  sensor_rne_postconstraint_plain: bool
-  sensor_user_vel: bool
-  sensor_user_acc: bool
   has_sensor_history: bool
   has_sensor_delay: bool
+  has_sensor_collision_interval: bool
+  sensor_user_stages: int
+  sensor_history_stages: int
+  sensor_plain_stages: int
+  sensor_delayed_stages: int
+  sensor_plain_types: int
+  sensor_delayed_types: int
   sensor_rangefinder_bodyid: array("nrangefinder", int)
   weld_tactile_id: array("nbody", int)
   taxel_vertadr: array("nsensortaxel", int)

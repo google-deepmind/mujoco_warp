@@ -1293,8 +1293,8 @@ def rays(
   geomid: wp.array2d[int],
   normal: wp.array2d[wp.vec3],
   rc: RenderContext | None = None,
-  mask: wp.array2d[bool] | None = None,
-  mask_id: wp.array[int] | None = None,
+  mask: wp.array | None = None,
+  mask_id: wp.array | None = None,
 ):
   """Ray intersection for multiple worlds and multiple rays.
 
@@ -1325,6 +1325,12 @@ def rays(
   assert dist.shape == (d.nworld, pnt.shape[1]), f"dist shape {dist.shape} != {(d.nworld, pnt.shape[1])}"
   assert geomid.shape == (d.nworld, pnt.shape[1]), f"geomid shape {geomid.shape} != {(d.nworld, pnt.shape[1])}"
   assert normal.shape == (d.nworld, pnt.shape[1]), f"normal shape {normal.shape} != {(d.nworld, pnt.shape[1])}"
+  if mask is not None:
+    assert mask.ndim == 2 and mask.shape[0] == d.nworld, f"mask must have shape (d.nworld={d.nworld}, *), got {mask.shape}"
+    if mask_id is not None:
+      assert mask_id.shape == (pnt.shape[1],), f"mask_id shape {mask_id.shape} != {(pnt.shape[1],)}"
+    else:
+      assert mask.shape[1] == pnt.shape[1], f"mask.shape[1] must be nray ({pnt.shape[1]}), got {mask.shape[1]}"
   mask_in = mask if mask is not None else wp.empty((0, 0), dtype=bool)
   mask_id_in = mask_id if mask_id is not None else wp.empty(0, dtype=int)
   # TODO: Investigate building rc if none and removing the non-accelerated path

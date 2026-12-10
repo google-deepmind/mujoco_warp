@@ -13,7 +13,8 @@
 # limitations under the License.
 # ==============================================================================
 
-from typing import Any, Optional, Tuple
+import dataclasses
+from typing import Any, Callable, Optional, Tuple
 
 import warp as wp
 
@@ -73,8 +74,10 @@ def _any_active_type(
   any_active_out: wp.array[int],
 ):
   sid = wp.tid()
+  if sensor_active[sid] == 0:
+    return
   st = sensor_type[sid]
-  if sensor_active[sid] != 0 and st >= 0 and st < 64 and (type_mask & (wp.uint64(1) << wp.uint64(st))) != wp.uint64(0):
+  if st >= 0 and st < 64 and (type_mask & (wp.uint64(1) << wp.uint64(st))) != wp.uint64(0):
     any_active_out[0] = 1
 
 
@@ -88,6 +91,73 @@ def _any_active_ids(
 ):
   if sensor_active[sensor_ids[wp.tid()]] != 0:
     any_active_out[0] = 1
+
+
+@wp.kernel
+def _clear_unused_energy(
+  # Model:
+  sensor_type: wp.array[int],
+  sensor_stage_pos_adr: wp.array[int],
+  # In:
+  sensor_compute: wp.array2d[bool],
+  # Data out:
+  energy_out: wp.array[wp.vec2],
+):
+  """Clear both energy components in worlds where no E_POTENTIAL sensor was evaluated."""
+  worldid = wp.tid()
+  for i in range(sensor_stage_pos_adr.shape[0]):
+    sid = sensor_stage_pos_adr[i]
+    if sensor_type[sid] == SensorType.E_POTENTIAL and (sensor_compute.shape[0] == 0 or sensor_compute[worldid, sid]):
+      return
+  energy_out[worldid] = wp.vec2(0.0, 0.0)
+
+
+def _run_if_active(
+  m: Model,
+  sensor_active: wp.array[int],
+  fn: Callable[[], None],
+  type_mask: int = 0,
+  sensor_ids: Optional[wp.array] = None,
+):
+  """Run fn unconditionally, or guard with wp.capture_if when matching sensors are active."""
+  if m.opt.graph_conditional and sensor_active.size > 0:
+    cond = wp.zeros(1, dtype=int)
+    if sensor_ids is not None:
+      wp.launch(_any_active_ids, dim=sensor_ids.size, inputs=[sensor_ids, sensor_active], outputs=[cond])
+    else:
+      wp.launch(_any_active_type, dim=m.nsensor, inputs=[m.sensor_type, wp.uint64(type_mask), sensor_active], outputs=[cond])
+    wp.capture_if(cond, on_true=fn)
+  else:
+    fn()
+
+
+def _schedule_stage(m: Model, d: Data, stage: Stage, stage_adr: wp.array) -> Tuple[wp.array, wp.array]:
+  """Return compute mask and active sensor flags for a stage when history or sleep applies."""
+  stage_has_history = bool(m.sensor_history_stages & (1 << int(stage)))
+  if (stage_has_history or bool(m.opt.enableflags & EnableBit.SLEEP)) and stage_adr.size > 0:
+    return history.schedule_sensor_stage(m, d, stage_adr, stage_has_history)
+  return wp.empty((0, 0), dtype=bool), wp.empty(0, dtype=int)
+
+
+def _run_user_sensor_callback(m: Model, d: Data, stage: Stage, stage_adr: wp.array):
+  """Invoke the optional user sensor callback and clamp cutoff for stage USER sensors."""
+  if m.callback.sensor:
+    m.callback.sensor(m, d, stage)
+    if m.sensor_user_stages & (1 << int(stage)):
+      wp.launch(
+        _user_sensor_cutoff,
+        dim=(d.nworld, stage_adr.size),
+        inputs=[
+          m.sensor_type,
+          m.sensor_datatype,
+          m.sensor_dim,
+          m.sensor_adr,
+          m.sensor_cutoff,
+          d.sensordata,
+          stage_adr,
+        ],
+        outputs=[d.sensordata],
+      )
 
 
 @wp.kernel
@@ -1123,9 +1193,10 @@ def _compute_sensor_pos(
   sensor_active: wp.array[int],
   skip_energy_pos: bool = False,
   skip_energy_vel: bool = False,
+  type_mask: int = ~0,
 ):
   # rangefinder
-  if m.nrangefinder > 0:
+  if m.nrangefinder > 0 and (type_mask & (1 << int(SensorType.RANGEFINDER))):
     rangefinder_pnt = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
     rangefinder_vec = wp.empty((d.nworld, m.nrangefinder), dtype=wp.vec3)
     rangefinder_dist = wp.empty((d.nworld, m.nrangefinder), dtype=float)
@@ -1190,56 +1261,27 @@ def _compute_sensor_pos(
         outputs=[sensordata_out],
       )
 
-    if m.opt.graph_conditional and sensor_active.size > 0:
-      cond = wp.zeros(1, dtype=int)
-      wp.launch(
-        _any_active_type,
-        dim=m.nsensor,
-        inputs=[m.sensor_type, wp.uint64(1 << int(SensorType.RANGEFINDER)), sensor_active],
-        outputs=[cond],
-      )
-      wp.capture_if(cond, on_true=_run_rangefinder)
-    else:
-      _run_rangefinder()
+    _run_if_active(m, sensor_active, _run_rangefinder, type_mask=1 << int(SensorType.RANGEFINDER))
 
-  if not skip_energy_pos and m.sensor_e_potential:
+  if not skip_energy_pos and m.sensor_e_potential and (type_mask & (1 << int(SensorType.E_POTENTIAL))):
 
     def _run_energy_pos():
       energy_pos(m, d)
 
-    if m.opt.graph_conditional and sensor_active.size > 0:
-      cond = wp.zeros(1, dtype=int)
-      wp.launch(
-        _any_active_type,
-        dim=m.nsensor,
-        inputs=[m.sensor_type, wp.uint64(1 << int(SensorType.E_POTENTIAL)), sensor_active],
-        outputs=[cond],
-      )
-      wp.capture_if(cond, on_true=_run_energy_pos)
-    else:
-      _run_energy_pos()
+    _run_if_active(m, sensor_active, _run_energy_pos, type_mask=1 << int(SensorType.E_POTENTIAL))
 
-  if not skip_energy_vel and m.sensor_e_kinetic:
+  if not skip_energy_vel and m.sensor_e_kinetic and (type_mask & (1 << int(SensorType.E_KINETIC))):
     mv = wp.empty((d.nworld, m.nv), dtype=float)
 
     def _run_energy_vel():
       energy_vel(m, d, mv=mv)
 
-    if m.opt.graph_conditional and sensor_active.size > 0:
-      cond = wp.zeros(1, dtype=int)
-      wp.launch(
-        _any_active_type,
-        dim=m.nsensor,
-        inputs=[m.sensor_type, wp.uint64(1 << int(SensorType.E_KINETIC)), sensor_active],
-        outputs=[cond],
-      )
-      wp.capture_if(cond, on_true=_run_energy_vel)
-    else:
-      _run_energy_vel()
+    _run_if_active(m, sensor_active, _run_energy_vel, type_mask=1 << int(SensorType.E_KINETIC))
 
   # collision sensors (distance, normal, fromto)
-  sensor_collision = wp.empty((d.nworld, m.nsensorcollision), dtype=wp.uint64)
-  if m.nsensorcollision:
+  collision_mask = (1 << int(SensorType.GEOMDIST)) | (1 << int(SensorType.GEOMNORMAL)) | (1 << int(SensorType.GEOMFROMTO))
+  if m.nsensorcollision and (type_mask & collision_mask):
+    sensor_collision = wp.empty((d.nworld, m.nsensorcollision), dtype=wp.uint64)
 
     def _run_collision():
       sensor_collision.fill_(0xFFFFFFFFFFFFFFFF)
@@ -1258,20 +1300,9 @@ def _compute_sensor_pos(
         outputs=[sensor_collision],
       )
 
-    if m.opt.graph_conditional and sensor_active.size > 0:
-      cond = wp.zeros(1, dtype=int)
-      collision_mask = wp.uint64(
-        (1 << int(SensorType.GEOMDIST)) | (1 << int(SensorType.GEOMNORMAL)) | (1 << int(SensorType.GEOMFROMTO))
-      )
-      wp.launch(
-        _any_active_type,
-        dim=m.nsensor,
-        inputs=[m.sensor_type, collision_mask, sensor_active],
-        outputs=[cond],
-      )
-      wp.capture_if(cond, on_true=_run_collision)
-    else:
-      _run_collision()
+    _run_if_active(m, sensor_active, _run_collision, type_mask=collision_mask)
+  else:
+    sensor_collision = wp.empty((0, 0), dtype=wp.uint64)
 
   wp.launch(
     _sensor_pos,
@@ -1333,7 +1364,7 @@ def _compute_sensor_pos(
   wp.launch(
     _zero_sensor,
     dim=(d.nworld, m.sensor_limitpos_adr.size),
-    inputs=[m.sensor_dim, m.sensor_limitpos_adr, sensor_compute, out_adr],
+    inputs=[m.sensor_limitpos_adr, sensor_compute, out_adr],
     outputs=[sensordata_out],
   )
   wp.launch(
@@ -1356,21 +1387,23 @@ def _compute_sensor_pos(
     outputs=[sensordata_out],
   )
 
-  _eval_sensor_contact(m, d, m.sensor_contact_pos_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+  if type_mask & (1 << int(SensorType.CONTACT)):
+    _eval_sensor_contact(m, d, m.sensor_contact_pos_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
 
 
 @event_scope
-def sensor_pos(m: Model, d: Data, skip_energy_pos: bool = False, skip_energy_vel: bool = False):
+def sensor_pos(
+  m: Model,
+  d: Data,
+  skip_energy_pos: bool = False,
+  skip_energy_vel: bool = False,
+  clear_energy_if_unused: bool = False,
+):
   """Compute position-dependent sensor values."""
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
-  if (m.has_sensor_history or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_pos_adr.size > 0:
-    sensor_compute, sensor_active = history.schedule_sensor_stage(m, d, m.sensor_stage_pos_adr)
-  else:
-    sensor_compute = wp.empty((0, 0), dtype=bool)
-    sensor_active = wp.empty(0, dtype=int)
-
+  sensor_compute, sensor_active = _schedule_stage(m, d, Stage.POS, m.sensor_stage_pos_adr)
   _compute_sensor_pos(
     m,
     d,
@@ -1381,23 +1414,17 @@ def sensor_pos(m: Model, d: Data, skip_energy_pos: bool = False, skip_energy_vel
     skip_energy_pos=skip_energy_pos,
     skip_energy_vel=skip_energy_vel,
   )
-
-  if m.callback.sensor:
-    m.callback.sensor(m, d, Stage.POS)
-    wp.launch(
-      _user_sensor_cutoff,
-      dim=(d.nworld, m.sensor_stage_pos_adr.size),
-      inputs=[
-        m.sensor_type,
-        m.sensor_datatype,
-        m.sensor_dim,
-        m.sensor_adr,
-        m.sensor_cutoff,
-        d.sensordata,
-        m.sensor_stage_pos_adr,
-      ],
-      outputs=[d.sensordata],
-    )
+  _run_user_sensor_callback(m, d, Stage.POS, m.sensor_stage_pos_adr)
+  if clear_energy_if_unused:
+    if not m.sensor_e_potential:
+      d.energy.zero_()
+    elif not (m.sensor_plain_types & (1 << int(SensorType.E_POTENTIAL))):
+      wp.launch(
+        _clear_unused_energy,
+        dim=d.nworld,
+        inputs=[m.sensor_type, m.sensor_stage_pos_adr, sensor_compute],
+        outputs=[d.energy],
+      )
 
 
 @wp.func
@@ -1892,29 +1919,20 @@ def _compute_sensor_vel(
   skip_subtree_vel: bool = False,
   force_subtree_vel: bool = False,
   body_mom: Optional[wp.array] = None,
+  type_mask: int = ~0,
 ):
+  subtree_mask = (1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM))
   if not skip_subtree_vel:
     if force_subtree_vel:
       smooth.subtree_vel(m, d)
-    elif m.sensor_subtree_vel:
+    elif m.sensor_subtree_vel and (type_mask & subtree_mask):
       if body_mom is None:
         body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
 
       def _run_subtree_vel():
         smooth.subtree_vel(m, d, body_mom=body_mom)
 
-      if m.opt.graph_conditional and sensor_active.size > 0:
-        cond = wp.zeros(1, dtype=int)
-        subtree_mask = wp.uint64((1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM)))
-        wp.launch(
-          _any_active_type,
-          dim=m.nsensor,
-          inputs=[m.sensor_type, subtree_mask, sensor_active],
-          outputs=[cond],
-        )
-        wp.capture_if(cond, on_true=_run_subtree_vel)
-      else:
-        _run_subtree_vel()
+      _run_if_active(m, sensor_active, _run_subtree_vel, type_mask=subtree_mask)
 
   wp.launch(
     _sensor_vel,
@@ -1961,7 +1979,7 @@ def _compute_sensor_vel(
   wp.launch(
     _zero_sensor,
     dim=(d.nworld, m.sensor_limitvel_adr.size),
-    inputs=[m.sensor_dim, m.sensor_limitvel_adr, sensor_compute, out_adr],
+    inputs=[m.sensor_limitvel_adr, sensor_compute, out_adr],
     outputs=[sensordata_out],
   )
   wp.launch(
@@ -1983,7 +2001,7 @@ def _compute_sensor_vel(
     outputs=[sensordata_out],
   )
 
-  if m.nsensortaxel:
+  if m.nsensortaxel and (type_mask & (1 << int(SensorType.TACTILE))):
     weld_geom_count = wp.empty((d.nworld, m.ntactileweld), dtype=int)
     weld_geom_list = wp.empty((d.nworld, m.ntactileweld, MJ_MAXCONPAIR), dtype=int)
     nwords = (m.ngeom + 31) // 32
@@ -2059,19 +2077,10 @@ def _compute_sensor_vel(
         outputs=[sensordata_out],
       )
 
-    if m.opt.graph_conditional and sensor_active.size > 0:
-      cond = wp.zeros(1, dtype=int)
-      wp.launch(
-        _any_active_type,
-        dim=m.nsensor,
-        inputs=[m.sensor_type, wp.uint64(1 << int(SensorType.TACTILE)), sensor_active],
-        outputs=[cond],
-      )
-      wp.capture_if(cond, on_true=_run_tactile)
-    else:
-      _run_tactile()
+    _run_if_active(m, sensor_active, _run_tactile, type_mask=1 << int(SensorType.TACTILE))
 
-  _eval_sensor_contact(m, d, m.sensor_contact_vel_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+  if type_mask & (1 << int(SensorType.CONTACT)):
+    _eval_sensor_contact(m, d, m.sensor_contact_vel_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
 
 
 @event_scope
@@ -2080,12 +2089,7 @@ def sensor_vel(m: Model, d: Data):
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
-  if (m.has_sensor_history or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_vel_adr.size > 0:
-    sensor_compute, sensor_active = history.schedule_sensor_stage(m, d, m.sensor_stage_vel_adr)
-  else:
-    sensor_compute = wp.empty((0, 0), dtype=bool)
-    sensor_active = wp.empty(0, dtype=int)
-
+  sensor_compute, sensor_active = _schedule_stage(m, d, Stage.VEL, m.sensor_stage_vel_adr)
   _compute_sensor_vel(
     m,
     d,
@@ -2093,25 +2097,9 @@ def sensor_vel(m: Model, d: Data):
     m.sensor_adr.reshape((1, m.nsensor)),
     d.sensordata,
     sensor_active,
-    force_subtree_vel=bool(m.callback.sensor) and m.sensor_user_vel,
+    force_subtree_vel=bool(m.callback.sensor) and bool(m.sensor_user_stages & (1 << int(Stage.VEL))),
   )
-
-  if m.callback.sensor:
-    m.callback.sensor(m, d, Stage.VEL)
-    wp.launch(
-      _user_sensor_cutoff,
-      dim=(d.nworld, m.sensor_stage_vel_adr.size),
-      inputs=[
-        m.sensor_type,
-        m.sensor_datatype,
-        m.sensor_dim,
-        m.sensor_adr,
-        m.sensor_cutoff,
-        d.sensordata,
-        m.sensor_stage_vel_adr,
-      ],
-      outputs=[d.sensordata],
-    )
+  _run_user_sensor_callback(m, d, Stage.VEL, m.sensor_stage_vel_adr)
 
 
 @wp.func
@@ -2482,8 +2470,6 @@ def _sensor_acc(
 
 @wp.kernel
 def _zero_sensor(
-  # Model:
-  sensor_dim: wp.array[int],
   # In:
   sensorid_in: wp.array[int],
   sensor_compute: wp.array2d[bool],
@@ -2491,13 +2477,12 @@ def _zero_sensor(
   # Data out:
   sensordata_out: wp.array2d[float],
 ):
+  """Zero scalar sensor entries scheduled for evaluation."""
   worldid, i = wp.tid()
   sensorid = sensorid_in[i]
   if sensor_compute.shape[0] > 0 and not sensor_compute[worldid, sensorid]:
     return
-  adr = out_adr[worldid % out_adr.shape[0], sensorid]
-  for k in range(sensor_dim[sensorid]):
-    sensordata_out[worldid, adr + k] = 0.0
+  sensordata_out[worldid, out_adr[worldid % out_adr.shape[0], sensorid]] = 0.0
 
 
 @cache_kernel
@@ -3415,12 +3400,7 @@ def _eval_sensor_contact(
       outputs=[sensordata_out],
     )
 
-  if m.opt.graph_conditional and sensor_active.size > 0:
-    cond = wp.zeros(1, dtype=int)
-    wp.launch(_any_active_ids, dim=ncontact, inputs=[sensor_contact_adr, sensor_active], outputs=[cond])
-    wp.capture_if(cond, on_true=_run_contact)
-  else:
-    _run_contact()
+  _run_if_active(m, sensor_active, _run_contact, sensor_ids=sensor_contact_adr)
 
 
 def _compute_sensor_acc(
@@ -3436,14 +3416,15 @@ def _compute_sensor_acc(
   ne_weld: Optional[wp.array] = None,
   ten_frc: Optional[wp.array] = None,
   cfrc_body: Optional[wp.array] = None,
+  type_mask: int = ~0,
 ):
-  if m.sensor_touch_adr.size > 0:
+  if m.sensor_touch_adr.size > 0 and (type_mask & (1 << int(SensorType.TOUCH))):
 
     def _run_touch():
       wp.launch(
         _zero_sensor,
         dim=(d.nworld, m.sensor_touch_adr.size),
-        inputs=[m.sensor_dim, m.sensor_touch_adr, sensor_compute, out_adr],
+        inputs=[m.sensor_touch_adr, sensor_compute, out_adr],
         outputs=[sensordata_out],
       )
       wp.launch(
@@ -3487,24 +3468,22 @@ def _compute_sensor_acc(
         outputs=[sensordata_out],
       )
 
-    if m.opt.graph_conditional and sensor_active.size > 0:
-      cond = wp.zeros(1, dtype=int)
-      wp.launch(
-        _any_active_ids,
-        dim=m.sensor_touch_adr.size,
-        inputs=[m.sensor_touch_adr, sensor_active],
-        outputs=[cond],
-      )
-      wp.capture_if(cond, on_true=_run_touch)
-    else:
-      _run_touch()
+    _run_if_active(m, sensor_active, _run_touch, sensor_ids=m.sensor_touch_adr)
 
-  _eval_sensor_contact(m, d, m.sensor_contact_acc_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+  if type_mask & (1 << int(SensorType.CONTACT)):
+    _eval_sensor_contact(m, d, m.sensor_contact_acc_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
 
+  rne_mask = (
+    (1 << int(SensorType.ACCELEROMETER))
+    | (1 << int(SensorType.FORCE))
+    | (1 << int(SensorType.TORQUE))
+    | (1 << int(SensorType.FRAMELINACC))
+    | (1 << int(SensorType.FRAMEANGACC))
+  )
   if not skip_rne_postconstraint:
     if force_rne_postconstraint:
       smooth.rne_postconstraint(m, d)
-    elif m.sensor_rne_postconstraint:
+    elif m.sensor_rne_postconstraint and (type_mask & rne_mask):
       if ten_frc is None and m.ntendon > 0:
         ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float)
       if cfrc_body is None:
@@ -3513,24 +3492,7 @@ def _compute_sensor_acc(
       def _run_rne():
         smooth.rne_postconstraint(m, d, ten_frc=ten_frc, cfrc_body=cfrc_body)
 
-      if m.opt.graph_conditional and sensor_active.size > 0:
-        cond = wp.zeros(1, dtype=int)
-        rne_mask = wp.uint64(
-          (1 << int(SensorType.ACCELEROMETER))
-          | (1 << int(SensorType.FORCE))
-          | (1 << int(SensorType.TORQUE))
-          | (1 << int(SensorType.FRAMELINACC))
-          | (1 << int(SensorType.FRAMEANGACC))
-        )
-        wp.launch(
-          _any_active_type,
-          dim=m.nsensor,
-          inputs=[m.sensor_type, rne_mask, sensor_active],
-          outputs=[cond],
-        )
-        wp.capture_if(cond, on_true=_run_rne)
-      else:
-        _run_rne()
+      _run_if_active(m, sensor_active, _run_rne, type_mask=rne_mask)
 
   wp.launch(
     _sensor_acc,
@@ -3569,7 +3531,7 @@ def _compute_sensor_acc(
   wp.launch(
     _zero_sensor,
     dim=(d.nworld, m.sensor_tendonactfrc_adr.size),
-    inputs=[m.sensor_dim, m.sensor_tendonactfrc_adr, sensor_compute, out_adr],
+    inputs=[m.sensor_tendonactfrc_adr, sensor_compute, out_adr],
     outputs=[sensordata_out],
   )
   wp.launch(
@@ -3604,7 +3566,7 @@ def _compute_sensor_acc(
   wp.launch(
     _zero_sensor,
     dim=(d.nworld, m.sensor_limitfrc_adr.size),
-    inputs=[m.sensor_dim, m.sensor_limitfrc_adr, sensor_compute, out_adr],
+    inputs=[m.sensor_limitfrc_adr, sensor_compute, out_adr],
     outputs=[sensordata_out],
   )
   wp.launch(
@@ -3633,12 +3595,7 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
   if m.opt.disableflags & DisableBit.SENSOR:
     return
 
-  if (m.has_sensor_history or bool(m.opt.enableflags & EnableBit.SLEEP)) and m.sensor_stage_acc_adr.size > 0:
-    sensor_compute, sensor_active = history.schedule_sensor_stage(m, d, m.sensor_stage_acc_adr)
-  else:
-    sensor_compute = wp.empty((0, 0), dtype=bool)
-    sensor_active = wp.empty(0, dtype=int)
-
+  sensor_compute, sensor_active = _schedule_stage(m, d, Stage.ACC, m.sensor_stage_acc_adr)
   _compute_sensor_acc(
     m,
     d,
@@ -3647,43 +3604,79 @@ def sensor_acc(m: Model, d: Data, skip_rne_postconstraint: bool = False):
     d.sensordata,
     sensor_active,
     skip_rne_postconstraint=skip_rne_postconstraint,
-    force_rne_postconstraint=bool(m.callback.sensor) and m.sensor_user_acc,
+    force_rne_postconstraint=bool(m.callback.sensor) and bool(m.sensor_user_stages & (1 << int(Stage.ACC))),
   )
-
-  if m.callback.sensor:
-    m.callback.sensor(m, d, Stage.ACC)
-    wp.launch(
-      _user_sensor_cutoff,
-      dim=(d.nworld, m.sensor_stage_acc_adr.size),
-      inputs=[
-        m.sensor_type,
-        m.sensor_datatype,
-        m.sensor_dim,
-        m.sensor_adr,
-        m.sensor_cutoff,
-        d.sensordata,
-        m.sensor_stage_acc_adr,
-      ],
-      outputs=[d.sensordata],
-    )
+  _run_user_sensor_callback(m, d, Stage.ACC, m.sensor_stage_acc_adr)
 
 
-def _forward_prereq_skip_flags(m: Model) -> Tuple[bool, bool, bool, bool]:
-  """Return skip flags for sensor prerequisites already computed by forward()."""
+def _compute_delayed_sensors(
+  m: Model,
+  d: Data,
+  sensor_compute: wp.array,
+  out_adr: wp.array,
+  sensordata_out: wp.array,
+  sensor_active: wp.array,
+):
+  """Evaluate scheduled delayed sensors across only stages and sensor types that may be delayed."""
   sensor_enabled = not (m.opt.disableflags & DisableBit.SENSOR)
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
   energy_enabled = bool(m.opt.enableflags & EnableBit.ENERGY)
-  skip_energy_pos = energy_enabled or (sensor_enabled and m.sensor_e_potential_plain)
-  # When EnableBit.ENERGY is off and no e_potential ran, forward() clears d.energy after sensor_pos.
-  skip_energy_vel = energy_enabled or (sensor_enabled and m.sensor_e_potential_plain and m.sensor_e_kinetic_plain)
-  skip_subtree_vel = sensor_enabled and (
-    (bool(m.callback.sensor) and m.sensor_user_vel) or (not sleep_enabled and m.sensor_subtree_vel_plain)
+  has_plain_epot = bool(m.sensor_plain_types & (1 << int(SensorType.E_POTENTIAL)))
+  has_plain_ekin = bool(m.sensor_plain_types & (1 << int(SensorType.E_KINETIC)))
+  subtree_mask = (1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM))
+  rne_mask = (
+    (1 << int(SensorType.ACCELEROMETER))
+    | (1 << int(SensorType.FORCE))
+    | (1 << int(SensorType.TORQUE))
+    | (1 << int(SensorType.FRAMELINACC))
+    | (1 << int(SensorType.FRAMEANGACC))
   )
-  skip_rne = m.opt.run_rne_postconstraint or (
-    sensor_enabled
-    and ((bool(m.callback.sensor) and m.sensor_user_acc) or (not sleep_enabled and m.sensor_rne_postconstraint_plain))
-  )
-  return skip_energy_pos, skip_energy_vel, skip_subtree_vel, skip_rne
+  if m.sensor_delayed_stages & (1 << int(Stage.POS)):
+    # When ENERGY is off and no e_potential ran, forward() clears d.energy after sensor_pos.
+    _compute_sensor_pos(
+      m,
+      d,
+      sensor_compute,
+      out_adr,
+      sensordata_out,
+      sensor_active,
+      skip_energy_pos=energy_enabled or (sensor_enabled and has_plain_epot),
+      skip_energy_vel=energy_enabled or (sensor_enabled and has_plain_epot and has_plain_ekin),
+      type_mask=m.sensor_delayed_types,
+    )
+  if m.sensor_delayed_stages & (1 << int(Stage.VEL)):
+    skip_subtree_vel = sensor_enabled and (
+      (bool(m.callback.sensor) and bool(m.sensor_user_stages & (1 << int(Stage.VEL))))
+      or (not sleep_enabled and bool(m.sensor_plain_types & subtree_mask))
+    )
+    _compute_sensor_vel(
+      m,
+      d,
+      sensor_compute,
+      out_adr,
+      sensordata_out,
+      sensor_active,
+      skip_subtree_vel=skip_subtree_vel,
+      type_mask=m.sensor_delayed_types,
+    )
+  if m.sensor_delayed_stages & (1 << int(Stage.ACC)):
+    skip_rne = m.opt.run_rne_postconstraint or (
+      sensor_enabled
+      and (
+        (bool(m.callback.sensor) and bool(m.sensor_user_stages & (1 << int(Stage.ACC))))
+        or (not sleep_enabled and bool(m.sensor_plain_types & rne_mask))
+      )
+    )
+    _compute_sensor_acc(
+      m,
+      d,
+      sensor_compute,
+      out_adr,
+      sensordata_out,
+      sensor_active,
+      skip_rne_postconstraint=skip_rne,
+      type_mask=m.sensor_delayed_types,
+    )
 
 
 def eval_delayed_sensors(m: Model, d: Data) -> Optional[wp.array]:
@@ -3693,28 +3686,7 @@ def eval_delayed_sensors(m: Model, d: Data) -> Optional[wp.array]:
 
   sensor_compute, sensor_active = history.schedule_delayed_sensors_rk4(m, d)
   sensordata_delay = wp.empty_like(d.sensordata)
-  out_adr = m.sensor_adr.reshape((1, m.nsensor))
-  skip_energy_pos, skip_energy_vel, skip_subtree_vel, skip_rne = _forward_prereq_skip_flags(m)
-  _compute_sensor_pos(
-    m,
-    d,
-    sensor_compute,
-    out_adr,
-    sensordata_delay,
-    sensor_active,
-    skip_energy_pos=skip_energy_pos,
-    skip_energy_vel=skip_energy_vel,
-  )
-  _compute_sensor_vel(m, d, sensor_compute, out_adr, sensordata_delay, sensor_active, skip_subtree_vel=skip_subtree_vel)
-  _compute_sensor_acc(
-    m,
-    d,
-    sensor_compute,
-    out_adr,
-    sensordata_delay,
-    sensor_active,
-    skip_rne_postconstraint=skip_rne,
-  )
+  _compute_delayed_sensors(m, d, sensor_compute, m.sensor_adr.reshape((1, m.nsensor)), sensordata_delay, sensor_active)
   return sensordata_delay
 
 
@@ -3731,59 +3703,66 @@ def advance_sensor_history(
   if sensordata_delay is not None or not m.has_sensor_delay:
     return
 
-  skip_energy_pos, skip_energy_vel, skip_subtree_vel, skip_rne = _forward_prereq_skip_flags(m)
-  _compute_sensor_pos(
-    m,
-    d,
-    sensor_compute,
-    slot_adr,
-    d.history,
-    sensor_active,
-    skip_energy_pos=skip_energy_pos,
-    skip_energy_vel=skip_energy_vel,
-  )
-  _compute_sensor_vel(m, d, sensor_compute, slot_adr, d.history, sensor_active, skip_subtree_vel=skip_subtree_vel)
-  _compute_sensor_acc(
-    m,
-    d,
-    sensor_compute,
-    slot_adr,
-    d.history,
-    sensor_active,
-    skip_rne_postconstraint=skip_rne,
-  )
+  _compute_delayed_sensors(m, d, sensor_compute, slot_adr, d.history, sensor_active)
 
 
 def refresh_slept_sensors(
   m: Model,
   d: Data,
   world_slept: wp.array,
+  tree_awake_next: wp.array,
+  body_awake_next: wp.array,
   sensor_compute: wp.array,
   empty_active: wp.array,
   body_mom: Optional[wp.array] = None,
+  subtree_linvel: Optional[wp.array] = None,
+  subtree_angmom: Optional[wp.array] = None,
   ne_connect: Optional[wp.array] = None,
   ne_weld: Optional[wp.array] = None,
   ten_frc: Optional[wp.array] = None,
   cfrc_body: Optional[wp.array] = None,
+  cacc: Optional[wp.array] = None,
+  cfrc_ext: Optional[wp.array] = None,
+  cfrc_int: Optional[wp.array] = None,
 ):
-  """Refresh awake plain vel/acc sensors in worlds where a tree just fell asleep."""
-  history.schedule_slept_sensors(m, d, world_slept, sensor_compute)
+  """Refresh plain vel/acc sensors transitioning to asleep without overwriting derived d arrays."""
+  history.schedule_slept_sensors(m, d, world_slept, tree_awake_next, body_awake_next, sensor_compute, empty_active)
   out_adr = m.sensor_adr.reshape((1, m.nsensor))
-  if m.sensor_stage_vel_adr.size > 0:
-    _compute_sensor_vel(m, d, sensor_compute, out_adr, d.sensordata, empty_active, body_mom=body_mom)
-  if m.sensor_stage_acc_adr.size > 0:
-    _compute_sensor_acc(
+  plain_types = m.sensor_plain_types if m.sensor_plain_types != 0 else ~0
+  if m.sensor_plain_stages & (1 << int(Stage.VEL)):
+    d_vel = dataclasses.replace(d, subtree_linvel=subtree_linvel, subtree_angmom=subtree_angmom) if body_mom is not None else d
+    _compute_sensor_vel(
       m,
-      d,
+      d_vel,
       sensor_compute,
       out_adr,
       d.sensordata,
       empty_active,
-      skip_rne_postconstraint=False,
+      skip_subtree_vel=body_mom is None,
+      body_mom=body_mom,
+      type_mask=plain_types,
+    )
+  if m.sensor_plain_stages & (1 << int(Stage.ACC)):
+    if cfrc_body is not None:
+      wp.copy(cacc, d.cacc)
+      wp.copy(cfrc_ext, d.cfrc_ext)
+      wp.copy(cfrc_int, d.cfrc_int)
+      d_acc = dataclasses.replace(d, cacc=cacc, cfrc_ext=cfrc_ext, cfrc_int=cfrc_int)
+    else:
+      d_acc = d
+    _compute_sensor_acc(
+      m,
+      d_acc,
+      sensor_compute,
+      out_adr,
+      d.sensordata,
+      empty_active,
+      skip_rne_postconstraint=cfrc_body is None,
       ne_connect=ne_connect,
       ne_weld=ne_weld,
       ten_frc=ten_frc,
       cfrc_body=cfrc_body,
+      type_mask=plain_types,
     )
 
 

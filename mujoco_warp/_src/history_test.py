@@ -26,12 +26,14 @@ from mujoco_warp import CtrlChart
 from mujoco_warp import DisableBit
 from mujoco_warp import GainType
 from mujoco_warp import State
+from mujoco_warp import collision
 from mujoco_warp import forward
 from mujoco_warp import get_data_into
 from mujoco_warp import get_state
 from mujoco_warp import init_ctrl_history
 from mujoco_warp import init_sensor_history
 from mujoco_warp import inverse
+from mujoco_warp import put_model
 from mujoco_warp import read_ctrl
 from mujoco_warp import read_sensor
 from mujoco_warp import reset_data
@@ -43,6 +45,7 @@ from mujoco_warp import step2
 from mujoco_warp import test_data
 from mujoco_warp._src.history import _reset_actuator_history_kernel
 from mujoco_warp._src.history import read_ctrl_delayed
+from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import Stage
 
@@ -2527,10 +2530,10 @@ class SensorDelayRefactorTest(parameterized.TestCase):
       <mujoco>
         <option timestep="0.01"/>
         <worldbody>
-          <geom name="g0" type="sphere" pos="0 0 0" size="0.1" contype="0" conaffinity="0"/>
+          <geom name="g0" size="0.1" contype="0" conaffinity="0"/>
           <body pos="0 0 0.5">
             <joint name="j0" type="slide" axis="0 0 1"/>
-            <geom name="g1" type="sphere" size="0.1" mass="1" contype="0" conaffinity="0"/>
+            <geom name="g1" size="0.1" mass="1" contype="0" conaffinity="0"/>
           </body>
         </worldbody>
         <sensor>
@@ -2570,8 +2573,8 @@ class SensorDelayRefactorTest(parameterized.TestCase):
       for w in range(nworld):
         np.testing.assert_allclose(sdata[w], mjds[w].sensordata, rtol=1e-4, atol=1e-4, err_msg=f"step {k} world {w}")
 
-  def test_user_sensor_and_sleep_history_parity(self):
-    """USER zeroing/cutoff/gating, e_kinetic-only energy clearing, and SLEEP parity match C."""
+  def test_user_sensor_callback_and_cutoff(self):
+    """USER sensors are zeroed before callbacks, stage-gate prerequisites, and clamp cutoffs."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -2615,8 +2618,8 @@ class SensorDelayRefactorTest(parameterized.TestCase):
     self.assertTrue(seen["cacc"])
     np.testing.assert_allclose(d.sensordata.numpy()[0], [-2.5, 2.5, -5.0, 3.0], atol=1e-6)
 
-    # POS-only USER callback does not force subtree_vel/rne; E_KINETIC-only clears d.energy
-    mjm_ek, mjd_ek, m_ek, d_ek = test_data.fixture(
+    # POS-only USER callback does not force subtree_vel or rne_postconstraint
+    _, _, m_pos, d_pos = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
@@ -2626,31 +2629,87 @@ class SensorDelayRefactorTest(parameterized.TestCase):
           </body>
         </worldbody>
         <sensor>
-          <e_kinetic/>
           <user datatype="real" needstage="pos" dim="1"/>
         </sensor>
       </mujoco>
       """
     )
-    self.assertFalse(m_ek.sensor_user_vel)
-    self.assertFalse(m_ek.sensor_user_acc)
-    self.assertFalse(m_ek.has_sensor_history)
+    self.assertEqual(m_pos.sensor_user_stages, 1 << int(Stage.POS))
+    self.assertFalse(m_pos.has_sensor_history)
 
     def cb_pos_only(model, data, stage):
       if stage == Stage.VEL:
         data.cacc.zero_()  # clear rne bias cacc before sensor_acc
 
-    m_ek.callback.sensor = cb_pos_only
-    d_ek.qvel.assign(np.array([[2.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
-    mjd_ek.qvel[0] = 2.0
-    d_ek.subtree_linvel.zero_()
-    forward(m_ek, d_ek)
-    mujoco.mj_forward(mjm_ek, mjd_ek)
-    self.assertFalse(bool(d_ek.subtree_linvel.numpy().any()))
-    self.assertFalse(bool(d_ek.cacc.numpy().any()))
-    np.testing.assert_allclose(d_ek.energy.numpy()[0], mjd_ek.energy, atol=1e-6)
-    np.testing.assert_allclose(d_ek.sensordata.numpy()[0, 0], mjd_ek.sensordata[0], atol=1e-5)
+    m_pos.callback.sensor = cb_pos_only
+    d_pos.qvel.assign(np.array([[2.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    d_pos.subtree_linvel.zero_()
+    forward(m_pos, d_pos)
+    self.assertFalse(bool(d_pos.subtree_linvel.numpy().any()))
+    self.assertFalse(bool(d_pos.cacc.numpy().any()))
 
+  @parameterized.parameters(True, False)
+  def test_disabled_energy_clearing(self, graph_conditional):
+    """With EnableBit.ENERGY off, d.energy is cleared per world unless e_potential ran."""
+    # Delayed e_potential paired with plain e_kinetic clears d.energy to zero
+    mjm_d, mjd_d, m_d, d_d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <e_potential delay="0.02" nsample="4"/>
+          <e_kinetic/>
+        </sensor>
+      </mujoco>
+      """,
+      overrides={"opt.graph_conditional": graph_conditional},
+    )
+    d_d.qvel.assign(np.array([[2.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    mjd_d.qvel[0] = 2.0
+    forward(m_d, d_d)
+    mujoco.mj_forward(mjm_d, mjd_d)
+    np.testing.assert_allclose(d_d.energy.numpy()[0], mjd_d.energy, atol=1e-6)
+    np.testing.assert_allclose(d_d.sensordata.numpy()[0, 1], mjd_d.sensordata[1], atol=1e-5)
+
+    # Staggered interval e_potential keeps world 0 energy and clears world 1 energy
+    mjm_i, _, m_i, d_i = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01"/>
+        <worldbody>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <e_potential interval="0.04 0" nsample="4"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=2,
+      overrides={"opt.graph_conditional": graph_conditional},
+    )
+    mjds_i = [mujoco.MjData(mjm_i), mujoco.MjData(mjm_i)]
+    hist = d_i.history.numpy()
+    hist[1, mjm_i.sensor_historyadr[0]] = -0.02  # world 1 not due at t = 0
+    d_i.history.assign(hist)
+    mjds_i[1].history[mjm_i.sensor_historyadr[0]] = -0.02
+    d_i.energy.fill_(wp.vec2(7.0, 3.0))
+    for w in range(2):
+      mjds_i[w].energy[:] = [7.0, 3.0]
+      mujoco.mj_forward(mjm_i, mjds_i[w])
+    forward(m_i, d_i)
+    for w in range(2):
+      np.testing.assert_allclose(d_i.energy.numpy()[w], mjds_i[w].energy, rtol=1e-5, atol=1e-5, err_msg=f"world {w}")
+
+  def test_sleep_sensor_transition_and_history_parity(self):
+    """Sleep refresh updates only transitioning sensors without clobbering siblings or worlds."""
     mjm_s, _, m_s, d_s = test_data.fixture(
       xml="""
       <mujoco>
@@ -2665,6 +2724,7 @@ class SensorDelayRefactorTest(parameterized.TestCase):
           <body name="b_awake" pos="2 0 1.5">
             <freejoint/>
             <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            <site name="s_awake"/>
           </body>
         </worldbody>
         <sensor>
@@ -2673,36 +2733,46 @@ class SensorDelayRefactorTest(parameterized.TestCase):
           <framepos objtype="body" objname="b_sleep" delay="0.015625" interval="0.0234375 0" nsample="4"/>
           <framelinvel objtype="body" objname="b_sleep"/>
           <accelerometer site="s_sleep"/>
+          <framelinvel objtype="body" objname="b_awake"/>
+          <accelerometer site="s_awake"/>
         </sensor>
       </mujoco>
       """,
       nworld=2,
     )
     mjds_s = [mujoco.MjData(mjm_s) for _ in range(2)]
-    qpos = d_s.qpos.numpy()
-    qpos[1, 9] = 1.75  # b_awake z in world 1
-    d_s.qpos.assign(qpos)
-    mjds_s[1].qpos[:] = qpos[1]
+    qvel = d_s.qvel.numpy()
+    qvel[1, 0] = 1.0  # keep world 1 b_sleep sliding so world 0 transitions while world 1 is awake
+    d_s.qvel.assign(qvel)
+    mjds_s[1].qvel[0] = 1.0
 
-    # Step inside captured graph until b_sleep is asleep while b_awake is still falling
     with wp.ScopedCapture() as capture:
       step(m_s, d_s)
-    for _ in range(20):
+    saw_staggered_transition = False
+    for k in range(20):
       wp.capture_launch(capture.graph)
       for w in range(2):
         mujoco.mj_step(mjm_s, mjds_s[w])
+      body_awake = d_s.body_awake.numpy()
+      sdata = d_s.sensordata.numpy()
+      if body_awake[0, 1] == SleepState.ASLEEP and body_awake[1, 1] == SleepState.AWAKE and not saw_staggered_transition:
+        saw_staggered_transition = True
+        # Still-awake sibling in world 0 keeps step-t vel/acc sensors without t+h/t overwrite
+        np.testing.assert_allclose(sdata[0, 15:21], mjds_s[0].sensordata[15:21], rtol=1e-4, atol=1e-4, err_msg=f"step {k}")
+        # Non-sleeping world 1 keeps its step-t derived external contact wrench buffer
+        np.testing.assert_allclose(d_s.cfrc_ext.numpy()[1], mjds_s[1].cfrc_ext, rtol=1e-4, atol=1e-4, err_msg=f"step {k}")
 
+    self.assertTrue(saw_staggered_transition)
     body_awake = d_s.body_awake.numpy()
     sdata_slept = d_s.sensordata.numpy()
-    for w in range(2):
-      self.assertEqual(body_awake[w, 1], SleepState.ASLEEP)
-      self.assertEqual(body_awake[w, 2], SleepState.AWAKE)
-      # Newly-slept vel/acc sensors refreshed against zeroed qvel/qacc before update_sleep
-      # (unlike C's mj_forwardSkip, _on_slept does not re-run the constraint solver, so
-      # accelerometer reflects pure zeroed qacc: -gravity = [0, 0, 9.81]).
-      np.testing.assert_allclose(sdata_slept[w, 9:12], 0.0, atol=1e-6)
-      np.testing.assert_allclose(sdata_slept[w, :12], mjds_s[w].sensordata[:12], rtol=1e-4, atol=1e-4)
-      np.testing.assert_allclose(sdata_slept[w, 12:15], [0.0, 0.0, 9.81], atol=1e-5)
+    self.assertEqual(body_awake[0, 1], SleepState.ASLEEP)
+    self.assertEqual(body_awake[0, 2], SleepState.AWAKE)
+    # Newly-slept vel/acc sensors refreshed against zeroed qvel/qacc before update_sleep
+    # (unlike C's mj_forwardSkip, _on_slept does not re-run the constraint solver, so
+    # accelerometer reflects pure zeroed qacc: -gravity = [0, 0, 9.81]).
+    np.testing.assert_allclose(sdata_slept[0, 9:12], 0.0, atol=1e-6)
+    np.testing.assert_allclose(sdata_slept[0, :12], mjds_s[0].sensordata[:12], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(sdata_slept[0, 12:15], [0.0, 0.0, 9.81], atol=1e-5)
 
     # Sleeping plain sensors keep sentinel; awake plain and sleeping history sensors match C
     sentinel = np.full((2, m_s.nsensordata), 42.0, dtype=np.float32)
@@ -2712,12 +2782,91 @@ class SensorDelayRefactorTest(parameterized.TestCase):
       mujoco.mj_forward(mjm_s, mjds_s[w])
     forward(m_s, d_s)
     sdata = d_s.sensordata.numpy()
+    np.testing.assert_allclose(sdata[0, :3], 42.0, atol=1e-6)
+    np.testing.assert_allclose(sdata[0, 9:15], 42.0, atol=1e-6)
     for w in range(2):
-      np.testing.assert_allclose(sdata[w, :3], 42.0, atol=1e-6)
-      np.testing.assert_allclose(sdata[w, 9:15], 42.0, atol=1e-6)
       np.testing.assert_allclose(sdata[w], mjds_s[w].sensordata, rtol=1e-4, atol=1e-4)
 
     self._assert_step_parity(mjm_s, m_s, d_s, mjds_s, nsteps=6, fill_inf=False, assert_distinct=False)
+
+  def test_sensor_collision_sleep_dual_and_incremental(self):
+    """Awake NXN skips non-due pairs, dual pairs keep physics, and incremental collision works."""
+    # EnableBit.SLEEP + NXN uses _nxn_broadphase_awake
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01"><flag sleep="enable" island="enable"/></option>
+        <worldbody>
+          <geom name="g0" size="0.1" contype="0" conaffinity="0"/>
+          <body pos="0 0 0.5">
+            <joint type="slide" axis="0 0 1"/>
+            <geom name="g1" size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance geom1="g0" geom2="g1" cutoff="2.0" interval="0.04 0" nsample="4"/>
+        </sensor>
+      </mujoco>
+      """,
+      overrides={"opt.broadphase": BroadphaseType.NXN},
+    )
+    for k in range(5):
+      mujoco.mj_step(mjm, mjd)
+      step(m, d)
+      self.assertEqual(int(d.nacon.numpy()[0]), int(k % 4 == 0), msg=f"step {k}")
+      np.testing.assert_allclose(d.sensordata.numpy()[0], mjd.sensordata, rtol=1e-4, atol=1e-4, err_msg=f"step {k}")
+
+    # Direct incremental collision with ctx=None computes sensor_collision_due before reading it
+    d.nacon.zero_()
+    collision(m, d, awake_prev=wp.zeros_like(d.body_awake))
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+
+    # Dual constraint + sensor pair strips SENSOR while keeping CONSTRAINT when not due
+    _, _, m_dual, d_dual = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01"/>
+        <worldbody>
+          <geom name="g0" size="0.1"/>
+          <body pos="0 0 0.15">
+            <joint type="slide" axis="0 0 1"/>
+            <geom name="g1" size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance geom1="g0" geom2="g1" cutoff="2.0" interval="0.04 0" nsample="4"/>
+        </sensor>
+      </mujoco>
+      """,
+      overrides={"opt.broadphase": BroadphaseType.NXN},
+    )
+    hist = d_dual.history.numpy()
+    hist[0, 0] = -0.02  # not due at t = 0
+    d_dual.history.assign(hist)
+    forward(m_dual, d_dual)
+    self.assertEqual(int(d_dual.nacon.numpy()[0]), 1)
+    ctype = int(d_dual.contact.type.numpy()[0])
+    self.assertTrue(ctype & int(ContactType.CONSTRAINT))
+    self.assertFalse(ctype & int(ContactType.SENSOR))
+
+    # Batching sensor_history without batching sensor_delay still enables has_sensor_delay
+    mjm_batch = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <jointpos joint="j0" delay="0.02" nsample="2"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+    mjm_batch.sensor_history[0, 0] = 0
+    self.assertTrue(put_model(mjm_batch, batch_sizes={"sensor_history": 2}).has_sensor_delay)
 
 
 if __name__ == "__main__":

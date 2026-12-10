@@ -754,6 +754,29 @@ class RayTest(parameterized.TestCase):
         normal_out,
       )
 
+    # rays() with mismatched mask or mask_id shapes
+    bodyexclude_ok = wp.full(2, -1, dtype=int)
+    for mask_bad, mask_id_bad in (
+      (wp.empty((1, 2), dtype=bool), None),
+      (wp.empty((2, 3), dtype=bool), None),
+      (wp.empty((2, 3), dtype=bool), wp.zeros(1, dtype=int)),
+    ):
+      with self.assertRaises(AssertionError):
+        mjw.rays(
+          m,
+          d,
+          pnt_multi_ray,
+          vec_multi_ray,
+          vec6(-1, -1, -1, -1, -1, -1),
+          True,
+          bodyexclude_ok,
+          dist_out,
+          geomid_out,
+          normal_out,
+          mask=mask_bad,
+          mask_id=mask_id_bad,
+        )
+
   @parameterized.product(
     nworld=[1, 2],
     mode=["shared", "batched"],

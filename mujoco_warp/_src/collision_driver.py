@@ -998,7 +998,7 @@ def sap_broadphase(
       incremental,
       check_woke,
       enable_speculative,
-      ctx.sensor_collision_due is not None,
+      ctx.sensor_collision_due.size > 0,
     ),
     dim=nsweep,
     inputs=[
@@ -1025,7 +1025,7 @@ def sap_broadphase(
       woke_in,
       geom_dx_in,
       geom_sweep_in,
-      ctx.sensor_collision_due if ctx.sensor_collision_due is not None else wp.empty(0, dtype=bool),
+      ctx.sensor_collision_due,
     ],
     outputs=[
       d.ncollision,
@@ -1100,6 +1100,13 @@ def _nxn_broadphase(
       ):
         return
 
+    pairid = nxn_pairid[elementid]
+    if wp.static(check_sensor_collision):
+      if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
+        if pairid[0] < -1:
+          return
+        pairid = wp.vec2i(pairid[0], -1)
+
     geom = nxn_geom_pair[elementid]
     geom1 = geom[0]
     geom2 = geom[1]
@@ -1111,13 +1118,6 @@ def _nxn_broadphase(
       dataid_id = worldid % ngeom_dataid
       if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
         return
-
-    pairid = nxn_pairid[elementid]
-    if wp.static(check_sensor_collision):
-      if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
-        if pairid[0] < -1:
-          return
-        pairid = wp.vec2i(pairid[0], -1)
     if (
       wp.static(
         _broadphase_filter(
@@ -1178,6 +1178,7 @@ def _nxn_broadphase_awake(
   npair_gap: int,
   ngeom_dataid: int,
   enable_speculative: bool = False,
+  check_sensor_collision: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -1204,6 +1205,7 @@ def _nxn_broadphase_awake(
     geom_dx_in: wp.array2d[wp.vec3],
     geom_sweep_in: wp.array2d[float],
     nchunk_in: int,
+    sensor_collision_due_in: wp.array[bool],
     # Data out:
     ncollision_out: wp.array[int],
     # Out:
@@ -1230,6 +1232,12 @@ def _nxn_broadphase_awake(
           hi = mid - 1
       tp = nxn_awake_tp_id_in[worldid, lo]
       elementid = nxn_treepair_adr[tp] + (idx - nxn_awake_tp_prefix_in[worldid, lo])
+      pairid = nxn_pairid[elementid]
+      if wp.static(check_sensor_collision):
+        if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
+          if pairid[0] < -1:
+            continue
+          pairid = wp.vec2i(pairid[0], -1)
       geom = nxn_geom_pair[elementid]
       geom1 = geom[0]
       geom2 = geom[1]
@@ -1240,8 +1248,6 @@ def _nxn_broadphase_awake(
         dataid_id = worldid % ngeom_dataid
         if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
           continue
-
-      pairid = nxn_pairid[elementid]
       if (
         wp.static(
           _broadphase_filter(
@@ -1409,6 +1415,7 @@ def nxn_broadphase(
         m.pair_gap.shape[0],
         m.geom_dataid.shape[0],
         enable_speculative,
+        ctx.sensor_collision_due.size > 0,
       ),
       dim=(d.nworld, nchunk),
       block_dim=m.block_dim.nxn_broadphase,
@@ -1433,6 +1440,7 @@ def nxn_broadphase(
         geom_dx_in,
         geom_sweep_in,
         nchunk,
+        ctx.sensor_collision_due,
       ],
       outputs=[
         d.ncollision,
@@ -1456,7 +1464,7 @@ def nxn_broadphase(
     incremental,
     check_woke,
     enable_speculative,
-    ctx.sensor_collision_due is not None,
+    ctx.sensor_collision_due.size > 0,
   )
   block_size, min_grid_size = wp.get_suggested_block_size(kernel, d.geom_xpos.device)
   wp.launch(
@@ -1484,7 +1492,7 @@ def nxn_broadphase(
       woke_in,
       geom_dx_in,
       geom_sweep_in,
-      ctx.sensor_collision_due if ctx.sensor_collision_due is not None else wp.empty(0, dtype=bool),
+      ctx.sensor_collision_due,
     ],
     outputs=[
       d.ncollision,
@@ -1578,7 +1586,7 @@ def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
   if m.opt.enableflags & EnableBit.SLEEP:
     ctx.woke = wp.empty(1, dtype=int)
     ctx.awake_prev = wp.empty_like(d.body_awake)
-  if m.nsensorcollision > 0 and m.has_sensor_history:
+  if m.nsensorcollision > 0 and m.has_sensor_collision_interval:
     ctx.sensor_collision_due = wp.empty(d.nworld, dtype=bool)
   if d.naconmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
     convex_pairs, _ = _collision_table_pairs(m)
@@ -1655,7 +1663,8 @@ def collision(
     d.nacon.zero_()
     return
 
-  if ctx is None:
+  ctx_created = ctx is None
+  if ctx_created:
     ctx = prepare_collision_context(m, d)
 
   incremental = awake_prev is not None
@@ -1674,7 +1683,7 @@ def collision(
       d.contact.elem.fill_(wp.vec2i(-1, -1))
       d.contact.vert.fill_(wp.vec2i(-1, -1))
 
-  if ctx.sensor_collision_due is not None and not incremental:
+  if ctx.sensor_collision_due.size > 0 and (not incremental or ctx_created):
     ctx.sensor_collision_due.zero_()
     wp.launch(
       _collision_sensor_due_kernel,

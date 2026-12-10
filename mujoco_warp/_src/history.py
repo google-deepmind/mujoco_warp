@@ -27,6 +27,7 @@ from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepState
+from mujoco_warp._src.types import Stage
 from mujoco_warp._src.warp_util import cache_kernel
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -357,7 +358,7 @@ def _history_advance_slot(
   # exact match
   if i < n:
     phys_i = _history_physical_index(cursor, n, i)
-    if wp.abs(t - buf_out[worldid, times_offset + phys_i]) < 1e-6:
+    if wp.abs(t - buf_out[worldid, times_offset + phys_i]) < _history_time_eps(t):
       slot_phys = phys_i
 
   if slot_phys < 0:
@@ -505,12 +506,11 @@ def _find_sensor_id(nsensor: int, sensor_adr: wp.array[int], elem: int) -> int:
 
 
 @cache_kernel
-def _schedule_sensor_stage_builder(enable_sleep: bool):
+def _schedule_sensor_stage_builder(enable_sleep: bool, slept_only: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
     nbody: int,
-    body_parentid: wp.array[int],
     body_mass: wp.array2d[float],
     body_subtreemass: wp.array2d[float],
     jnt_bodyid: wp.array[int],
@@ -531,6 +531,7 @@ def _schedule_sensor_stage_builder(enable_sleep: bool):
     sensor_historyadr: wp.array2d[int],
     sensor_delay: wp.array2d[float],
     sensor_interval: wp.array2d[wp.vec2],
+    body_subtreenum: wp.array[int],
     # Data in:
     nbody_awake_in: wp.array[int],
     time_in: wp.array[float],
@@ -538,25 +539,33 @@ def _schedule_sensor_stage_builder(enable_sleep: bool):
     tree_awake_in: wp.array2d[int],
     body_awake_in: wp.array2d[int],
     # In:
+    world_slept_in: wp.array[bool],
+    tree_awake_next_in: wp.array2d[int],
+    body_awake_next_in: wp.array2d[int],
     sensor_ids: wp.array[int],
     # Out:
     sensor_compute_out: wp.array2d[bool],
     sensor_active_out: wp.array[int],
   ):
-    """Mark which stage sensors need evaluation and which skip (history or sleep)."""
+    """Mark stage sensors to evaluate, or plain sensors transitioning from awake to asleep."""
     worldid, idx = wp.tid()
+    if wp.static(slept_only):
+      if not world_slept_in[worldid]:
+        return
     sid = sensor_ids[idx]
     if sensor_type[sid] == SensorType.USER:
       return
 
     nsample = sensor_history[worldid % sensor_history.shape[0], sid][0]
+    if wp.static(slept_only):
+      if nsample > 0:
+        return
+
     if nsample <= 0:
       if wp.static(enable_sleep):
         if nbody_awake_in[worldid] < nbody:
           if (
             sleep.sensor_sleep_state(
-              nbody,
-              body_parentid,
               body_mass,
               body_subtreemass,
               jnt_bodyid,
@@ -573,6 +582,7 @@ def _schedule_sensor_stage_builder(enable_sleep: bool):
               sensor_objid,
               sensor_reftype,
               sensor_refid,
+              body_subtreenum,
               tree_awake_in,
               body_awake_in,
               worldid,
@@ -580,8 +590,39 @@ def _schedule_sensor_stage_builder(enable_sleep: bool):
             )
             == SleepState.ASLEEP
           ):
-            sensor_compute_out[worldid, sid] = False
+            if wp.static(not slept_only):
+              sensor_compute_out[worldid, sid] = False
             return
+      if wp.static(slept_only):
+        # Refresh only sensors transitioning to ASLEEP so still-awake trees keep t state.
+        if (
+          sleep.sensor_sleep_state(
+            body_mass,
+            body_subtreemass,
+            jnt_bodyid,
+            geom_bodyid,
+            site_bodyid,
+            cam_bodyid,
+            light_bodyid,
+            tendon_treenum,
+            tendon_treeid,
+            actuator_trntype,
+            actuator_trnid,
+            sensor_type,
+            sensor_objtype,
+            sensor_objid,
+            sensor_reftype,
+            sensor_refid,
+            body_subtreenum,
+            tree_awake_next_in,
+            body_awake_next_in,
+            worldid,
+            sid,
+          )
+          == SleepState.ASLEEP
+        ):
+          sensor_compute_out[worldid, sid] = True
+        return
       sensor_active_out[sid] = 1
       return
 
@@ -651,90 +692,39 @@ def _read_sensor_history_kernel(
 
 
 @wp.kernel
-def _mark_slept_worlds_kernel(
+def _mark_slept_trees_kernel(
   # Data in:
   tree_asleep_in: wp.array2d[int],
   tree_awake_in: wp.array2d[int],
   # Out:
   world_slept_out: wp.array[bool],
+  tree_awake_next_out: wp.array2d[int],
 ):
-  """Mark worlds with at least one tree newly put to sleep before update_sleep."""
+  """Compute post-sleep tree_awake and mark worlds where at least one tree just slept."""
   worldid, treeid = wp.tid()
-  if tree_asleep_in[worldid, treeid] >= 0 and tree_awake_in[worldid, treeid] != 0:
+  is_awake = int(tree_asleep_in[worldid, treeid] < 0)
+  tree_awake_next_out[worldid, treeid] = is_awake
+  if is_awake == 0 and tree_awake_in[worldid, treeid] != 0:
     world_slept_out[worldid] = True
 
 
 @wp.kernel
-def _schedule_slept_sensors_kernel(
+def _mark_slept_bodies_kernel(
   # Model:
-  nbody: int,
-  body_parentid: wp.array[int],
-  body_mass: wp.array2d[float],
-  body_subtreemass: wp.array2d[float],
-  jnt_bodyid: wp.array[int],
-  geom_bodyid: wp.array[int],
-  site_bodyid: wp.array[int],
-  cam_bodyid: wp.array[int],
-  light_bodyid: wp.array[int],
-  tendon_treenum: wp.array[int],
-  tendon_treeid: wp.array[wp.vec2i],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  sensor_type: wp.array[int],
-  sensor_objtype: wp.array[int],
-  sensor_objid: wp.array[int],
-  sensor_reftype: wp.array[int],
-  sensor_refid: wp.array[int],
-  sensor_history: wp.array2d[wp.vec2i],
+  body_treeid: wp.array[int],
   # Data in:
-  nbody_awake_in: wp.array[int],
-  tree_awake_in: wp.array2d[int],
+  tree_asleep_in: wp.array2d[int],
   body_awake_in: wp.array2d[int],
-  # In:
-  world_slept_in: wp.array[bool],
-  sensor_ids: wp.array[int],
   # Out:
-  sensor_compute_out: wp.array2d[bool],
+  body_awake_next_out: wp.array2d[int],
 ):
-  """Mark awake plain sensors in worlds where a tree just fell asleep."""
-  worldid, idx = wp.tid()
-  if not world_slept_in[worldid]:
-    return
-  sid = sensor_ids[idx]
-  if sensor_type[sid] == SensorType.USER:
-    return
-  if sensor_history[worldid % sensor_history.shape[0], sid][0] > 0:
-    return
-  if nbody_awake_in[worldid] < nbody:
-    if (
-      sleep.sensor_sleep_state(
-        nbody,
-        body_parentid,
-        body_mass,
-        body_subtreemass,
-        jnt_bodyid,
-        geom_bodyid,
-        site_bodyid,
-        cam_bodyid,
-        light_bodyid,
-        tendon_treenum,
-        tendon_treeid,
-        actuator_trntype,
-        actuator_trnid,
-        sensor_type,
-        sensor_objtype,
-        sensor_objid,
-        sensor_reftype,
-        sensor_refid,
-        tree_awake_in,
-        body_awake_in,
-        worldid,
-        sid,
-      )
-      == SleepState.ASLEEP
-    ):
-      return
-  sensor_compute_out[worldid, sid] = True
+  """Compute post-sleep body_awake before update_sleep commits the transition."""
+  worldid, bodyid = wp.tid()
+  tree = body_treeid[bodyid]
+  if tree < 0:
+    body_awake_next_out[worldid, bodyid] = body_awake_in[worldid, bodyid]
+  else:
+    body_awake_next_out[worldid, bodyid] = SleepState.AWAKE if tree_asleep_in[worldid, tree] < 0 else SleepState.ASLEEP
 
 
 @wp.kernel
@@ -1036,21 +1026,24 @@ def insert_ctrl_history(m: Model, d: Data):
   )
 
 
-def schedule_sensor_stage(
+def _launch_schedule_stage(
   m: Model,
   d: Data,
-  sensor_stage_adr: wp.array[int],
-) -> Tuple[wp.array2d[bool], wp.array[int]]:
-  """Schedule stage sensors (history and sleep), reading history for skipped sensors."""
-  sensor_compute = wp.full((d.nworld, m.nsensor), True, dtype=bool)
-  sensor_active = wp.zeros(m.nsensor, dtype=int)
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  sensor_stage_adr: wp.array,
+  enable_sleep: bool,
+  slept_only: bool,
+  world_slept: wp.array,
+  tree_awake_next: wp.array,
+  body_awake_next: wp.array,
+  sensor_compute: wp.array,
+  sensor_active: wp.array,
+):
+  """Launch the shared sensor-stage scheduling kernel."""
   wp.launch(
-    _schedule_sensor_stage_builder(enable_sleep),
+    _schedule_sensor_stage_builder(enable_sleep, slept_only),
     dim=(d.nworld, sensor_stage_adr.size),
     inputs=[
       m.nbody,
-      m.body_parentid,
       m.body_mass,
       m.body_subtreemass,
       m.jnt_bodyid,
@@ -1071,16 +1064,43 @@ def schedule_sensor_stage(
       m.sensor_historyadr,
       m.sensor_delay,
       m.sensor_interval,
+      m.body_subtreenum,
       d.nbody_awake,
       d.time,
       d.history,
       d.tree_awake,
       d.body_awake,
+      world_slept,
+      tree_awake_next,
+      body_awake_next,
       sensor_stage_adr,
     ],
     outputs=[sensor_compute, sensor_active],
   )
-  if m.has_sensor_history:
+
+
+def schedule_sensor_stage(
+  m: Model,
+  d: Data,
+  sensor_stage_adr: wp.array,
+  stage_has_history: bool,
+) -> Tuple[wp.array2d[bool], wp.array[int]]:
+  """Schedule stage sensors (history and sleep), reading history for skipped sensors."""
+  sensor_compute = wp.full((d.nworld, m.nsensor), True, dtype=bool)
+  sensor_active = wp.zeros(m.nsensor, dtype=int)
+  _launch_schedule_stage(
+    m,
+    d,
+    sensor_stage_adr,
+    bool(m.opt.enableflags & EnableBit.SLEEP),
+    False,
+    wp.empty(0, dtype=bool),
+    d.tree_awake,
+    d.body_awake,
+    sensor_compute,
+    sensor_active,
+  )
+  if stage_has_history:
     wp.launch(
       _read_sensor_history_kernel,
       dim=(d.nworld, m.nsensordata),
@@ -1104,49 +1124,31 @@ def schedule_slept_sensors(
   m: Model,
   d: Data,
   world_slept: wp.array,
+  tree_awake_next: wp.array,
+  body_awake_next: wp.array,
   sensor_compute: wp.array,
+  empty_active: wp.array,
 ):
-  """Populate pre-allocated sensor_compute for plain vel/acc sensors in newly-slept worlds."""
+  """Populate pre-allocated sensor_compute for plain vel/acc sensors transitioning to asleep."""
   world_slept.zero_()
   sensor_compute.zero_()
   wp.launch(
-    _mark_slept_worlds_kernel,
+    _mark_slept_trees_kernel,
     dim=(d.nworld, m.ntree),
     inputs=[d.tree_asleep, d.tree_awake],
-    outputs=[world_slept],
+    outputs=[world_slept, tree_awake_next],
   )
-  for stage_adr in (m.sensor_stage_vel_adr, m.sensor_stage_acc_adr):
-    wp.launch(
-      _schedule_slept_sensors_kernel,
-      dim=(d.nworld, stage_adr.size),
-      inputs=[
-        m.nbody,
-        m.body_parentid,
-        m.body_mass,
-        m.body_subtreemass,
-        m.jnt_bodyid,
-        m.geom_bodyid,
-        m.site_bodyid,
-        m.cam_bodyid,
-        m.light_bodyid,
-        m.tendon_treenum,
-        m.tendon_treeid,
-        m.actuator_trntype,
-        m.actuator_trnid,
-        m.sensor_type,
-        m.sensor_objtype,
-        m.sensor_objid,
-        m.sensor_reftype,
-        m.sensor_refid,
-        m.sensor_history,
-        d.nbody_awake,
-        d.tree_awake,
-        d.body_awake,
-        world_slept,
-        stage_adr,
-      ],
-      outputs=[sensor_compute],
-    )
+  wp.launch(
+    _mark_slept_bodies_kernel,
+    dim=(d.nworld, m.nbody),
+    inputs=[m.body_treeid, d.tree_asleep, d.body_awake],
+    outputs=[body_awake_next],
+  )
+  for stage, stage_adr in ((Stage.VEL, m.sensor_stage_vel_adr), (Stage.ACC, m.sensor_stage_acc_adr)):
+    if m.sensor_plain_stages & (1 << int(stage)):
+      _launch_schedule_stage(
+        m, d, stage_adr, True, True, world_slept, tree_awake_next, body_awake_next, sensor_compute, empty_active
+      )
 
 
 def schedule_delayed_sensors_rk4(m: Model, d: Data) -> Tuple[wp.array2d[bool], wp.array[int]]:
@@ -1176,9 +1178,10 @@ def advance_sensor_history_schedule(
   sensordata_delay: Optional[wp.array] = None,
 ) -> Tuple[wp.array2d[bool], wp.array[int], wp.array2d[int]]:
   """Advance due sensor history slots and return delayed mask, active flags, and slot offsets."""
-  sensor_compute = wp.zeros((d.nworld, m.nsensor), dtype=bool)
-  sensor_active = wp.zeros(m.nsensor, dtype=int)
-  slot_adr = wp.full((d.nworld, m.nsensor), -1, dtype=int)
+  need_delay = m.has_sensor_delay and sensordata_delay is None
+  sensor_compute = wp.zeros((d.nworld, m.nsensor), dtype=bool) if need_delay else wp.empty((0, 0), dtype=bool)
+  sensor_active = wp.zeros(m.nsensor, dtype=int) if need_delay else wp.empty(0, dtype=int)
+  slot_adr = wp.empty((d.nworld, m.nsensor), dtype=int) if need_delay else wp.empty((0, 0), dtype=int)
   wp.launch(
     _advance_sensor_history_kernel,
     dim=(d.nworld, m.nsensor),

@@ -51,8 +51,10 @@ from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import SolverType
+from mujoco_warp._src.types import Stage
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import mat66
@@ -1754,48 +1756,79 @@ def advance(
 
   if sleep_enabled:
     nslept = sleep.sleep(m, d)
-    refresh_sensors = not (m.opt.disableflags & DisableBit.SENSOR) and (
-      m.sensor_stage_vel_adr.size > 0 or m.sensor_stage_acc_adr.size > 0
+    sensor_enabled = not (m.opt.disableflags & DisableBit.SENSOR)
+    has_plain_vel = sensor_enabled and bool(m.sensor_plain_stages & (1 << int(Stage.VEL)))
+    has_plain_acc = sensor_enabled and bool(m.sensor_plain_stages & (1 << int(Stage.ACC)))
+    refresh_sensors = has_plain_vel or has_plain_acc
+    plain_types = m.sensor_plain_types if m.sensor_plain_types != 0 else ~0
+    subtree_vel_mask = (1 << int(SensorType.SUBTREELINVEL)) | (1 << int(SensorType.SUBTREEANGMOM))
+    rne_post_mask = (
+      (1 << int(SensorType.ACCELEROMETER))
+      | (1 << int(SensorType.FORCE))
+      | (1 << int(SensorType.TORQUE))
+      | (1 << int(SensorType.FRAMELINACC))
+      | (1 << int(SensorType.FRAMEANGACC))
     )
+    need_subtree_vel = has_plain_vel and m.sensor_subtree_vel and bool(plain_types & subtree_vel_mask)
+    need_rne = has_plain_acc and m.sensor_rne_postconstraint and bool(plain_types & rne_post_mask)
     has_alloc_sensors = refresh_sensors and (
-      m.nsensortaxel > 0 or m.sensor_contact_vel_adr.size > 0 or m.sensor_contact_acc_adr.size > 0
+      (has_plain_vel and m.nsensortaxel > 0 and bool(plain_types & (1 << int(SensorType.TACTILE))))
+      or (
+        bool(plain_types & (1 << int(SensorType.CONTACT)))
+        and ((has_plain_vel and m.sensor_contact_vel_adr.size > 0) or (has_plain_acc and m.sensor_contact_acc_adr.size > 0))
+      )
     )
     can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid and not has_alloc_sensors
     cfrc_int_in = wp.empty_like(d.cfrc_int) if can_capture_on_slept else None
     world_slept = wp.empty(d.nworld, dtype=bool) if refresh_sensors else None
+    tree_awake_next = wp.empty_like(d.tree_awake) if refresh_sensors else None
+    body_awake_next = wp.empty_like(d.body_awake) if refresh_sensors else None
     sensor_compute = wp.empty((d.nworld, m.nsensor), dtype=bool) if refresh_sensors else None
     empty_active = wp.empty(0, dtype=int) if refresh_sensors else None
-    body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if (refresh_sensors and m.sensor_subtree_vel) else None
-    ne_connect = wp.empty((d.nworld,), dtype=int) if (refresh_sensors and m.sensor_rne_postconstraint and m.neq > 0) else None
-    ne_weld = wp.empty((d.nworld,), dtype=int) if (refresh_sensors and m.sensor_rne_postconstraint and m.neq > 0) else None
-    ten_frc = (
-      wp.empty((d.nworld, m.ntendon), dtype=float)
-      if (refresh_sensors and m.sensor_rne_postconstraint and m.ntendon > 0)
-      else None
-    )
-    cfrc_body = (
-      wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if (refresh_sensors and m.sensor_rne_postconstraint) else None
-    )
+    body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if need_subtree_vel else None
+    subtree_linvel = wp.empty_like(d.subtree_linvel) if need_subtree_vel else None
+    subtree_angmom = wp.empty_like(d.subtree_angmom) if need_subtree_vel else None
+    ne_connect = wp.empty((d.nworld,), dtype=int) if (need_rne and m.neq > 0) else None
+    ne_weld = wp.empty((d.nworld,), dtype=int) if (need_rne and m.neq > 0) else None
+    ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float) if (need_rne and m.ntendon > 0) else None
+    cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if need_rne else None
+    cacc = wp.empty_like(d.cacc) if need_rne else None
+    cfrc_ext = wp.empty_like(d.cfrc_ext) if need_rne else None
+    cfrc_int = wp.empty_like(d.cfrc_int) if need_rne else None
+
+    def _run_refresh():
+      sensor.refresh_slept_sensors(
+        m,
+        d,
+        world_slept,
+        tree_awake_next,
+        body_awake_next,
+        sensor_compute,
+        empty_active,
+        body_mom=body_mom,
+        subtree_linvel=subtree_linvel,
+        subtree_angmom=subtree_angmom,
+        ne_connect=ne_connect,
+        ne_weld=ne_weld,
+        ten_frc=ten_frc,
+        cfrc_body=cfrc_body,
+        cacc=cacc,
+        cfrc_ext=cfrc_ext,
+        cfrc_int=cfrc_int,
+      )
 
     def _on_slept():
       fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
       if refresh_sensors:
-        sensor.refresh_slept_sensors(
-          m,
-          d,
-          world_slept,
-          sensor_compute,
-          empty_active,
-          body_mom=body_mom,
-          ne_connect=ne_connect,
-          ne_weld=ne_weld,
-          ten_frc=ten_frc,
-          cfrc_body=cfrc_body,
-        )
+        _run_refresh()
       sleep.update_sleep(m, d)
 
     if can_capture_on_slept:
       wp.capture_if(nslept, on_true=_on_slept)
+    elif refresh_sensors and m.opt.graph_conditional and not has_alloc_sensors:
+      fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
+      wp.capture_if(nslept, on_true=_run_refresh)
+      sleep.update_sleep(m, d)
     else:
       _on_slept()
 
@@ -4070,24 +4103,27 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Option
     smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
 
 
-def _forward(m: Model, d: Data, skip_sensor: bool = False):
-  check_discrete(m)
+def _fwd_pos_energy_and_sensors(m: Model, d: Data, factorize: bool, skip_sensor: bool = False) -> Tuple[bool, bool]:
+  """Run fwd_position, energy prerequisites, and sensor_pos; return (energy, e_kinetic_in_pos)."""
   energy = bool(m.opt.enableflags & EnableBit.ENERGY)
-  e_kinetic_in_pos = energy and not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_e_kinetic
+  run_sensor = not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR)
+  e_kinetic_in_pos = energy and run_sensor and m.sensor_e_kinetic
 
-  fwd_position(m, d, factorize=False)
-  has_epot = not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_e_potential
+  fwd_position(m, d, factorize=factorize)
   if energy:
     sensor.energy_pos(m, d)
     if e_kinetic_in_pos:
       sensor.energy_vel(m, d)
-  elif has_epot:
+  if run_sensor:
+    sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos, clear_energy_if_unused=not energy)
+  elif not energy:
     d.energy.zero_()
-  if not skip_sensor:
-    sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos)
-  # Match C: clear both energy components after mj_sensorPos when energy_pos did not run.
-  if not energy and not has_epot:
-    d.energy.zero_()
+  return energy, e_kinetic_in_pos
+
+
+def _forward(m: Model, d: Data, skip_sensor: bool = False):
+  check_discrete(m)
+  energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=False, skip_sensor=skip_sensor)
 
   efm_con = (
     passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
@@ -4158,21 +4194,7 @@ def step(m: Model, d: Data):
 def step1(m: Model, d: Data):
   """Advance simulation in two phases: before input is set by user."""
   check_discrete(m)
-  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
-  e_kinetic_in_pos = energy and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_e_kinetic
-
-  fwd_position(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
-  has_epot = not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_e_potential
-  if energy:
-    sensor.energy_pos(m, d)
-    if e_kinetic_in_pos:
-      sensor.energy_vel(m, d)
-  elif has_epot:
-    d.energy.zero_()
-  sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos)
-  # Match C: clear both energy components after mj_sensorPos when energy_pos did not run.
-  if not energy and not has_epot:
-    d.energy.zero_()
+  energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
 
   fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)

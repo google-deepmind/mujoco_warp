@@ -1038,4 +1038,5 @@ def create_collision_context(naconmax: int) -> CollisionContext:
     collision_pairid=wp.empty(naconmax, dtype=wp.vec2i),
     collision_worldid=wp.empty(naconmax, dtype=int),
     ncollision_inc=wp.empty(1, dtype=int),
+    sensor_collision_due=wp.empty(0, dtype=bool),
   )
