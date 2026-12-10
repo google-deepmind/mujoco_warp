@@ -1063,7 +1063,7 @@ def _actuator_contract(
 
 
 @cache_kernel
-def _actuator_vjp(deterministic: bool = False):
+def _actuator_vjp(deterministic: bool = False, has_m_elemid: bool = True):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -1097,6 +1097,9 @@ def _actuator_vjp(deterministic: bool = False):
     actuator_ctrllimited: wp.array[bool],
     actuator_ctrlrange: wp.array2d[wp.vec2],
     M_elemid: wp.array2d[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     # Data in:
     act_in: wp.array2d[float],
     ctrl_in: wp.array2d[float],
@@ -1140,7 +1143,12 @@ def _actuator_vjp(deterministic: bool = False):
         if matrix_active:
           for j in range(start, end):
             col = moment_colind_in[w, j]
-            if M_elemid[wp.max(dof, col), wp.min(dof, col)] >= 0:
+            row, column = wp.max(dof, col), wp.min(dof, col)
+            if wp.static(has_m_elemid):
+              elemid = M_elemid[row, column]
+            else:
+              elemid = math.find_m_csr(M_rownnz, M_rowadr, M_colind, row, column)
+            if elemid >= 0:
               slope_bar += dt * (moment * adj_efc_Ma[w, dof]) * (actuator_moment_in[w, j] * qacc_step_in[w, col])
     grads = wp.grad(_actuator_contract)(
       actuator_length_in[w, uid],
@@ -1188,7 +1196,7 @@ def _actuator_vjp(deterministic: bool = False):
 def _actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext):
   """Differentiates actuator force, activation dynamics and the implicit velocity matrix."""
   wp.launch(
-    _actuator_vjp(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+    _actuator_vjp(bool(m.opt.deterministic & DeterminismType.ATOMICS), m.M_elemid.shape[0] > 0),
     dim=(d_bwd.nworld, m.nactuator),
     inputs=[
       m.opt.timestep,
@@ -1215,6 +1223,9 @@ def _actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_ste
       m.actuator_ctrllimited,
       m.actuator_ctrlrange,
       m.M_elemid,
+      m.M_rownnz,
+      m.M_rowadr,
+      m.M_colind,
       d_bwd.act,
       d_bwd.ctrl,
       d_bwd.actuator_length,
