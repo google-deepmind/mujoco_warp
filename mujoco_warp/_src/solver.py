@@ -671,7 +671,7 @@ def _eval_elliptic_shifted(
 
 
 @wp.func
-def _eval_elliptic_middle(
+def eval_elliptic_middle(
   # In:
   N: float,
   T: float,
@@ -736,7 +736,7 @@ def _eval_constraint(
     # Middle zone
     else:
       is_normal = efcid == efcid0
-      fc = _eval_elliptic_middle(N, T, D0, mu, ufrictionj, is_normal)
+      fc = eval_elliptic_middle(N, T, D0, mu, ufrictionj, is_normal)
       return wp.vec3(fc[0], float(types.ConstraintState.CONE.value), fc[1])
 
   if jaref >= 0.0:
