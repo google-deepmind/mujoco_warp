@@ -1266,6 +1266,41 @@ class IslandSolverTest(parameterized.TestCase):
         island_solver.solve(m, d)
       np.testing.assert_allclose(d.qacc.numpy()[0], qacc, rtol=1e-4, atol=1e-4 * np.abs(qacc).max())
 
+  @parameterized.parameters(True, False)
+  def test_elliptic_condims(self, dense):
+    """Contacts of dimension 3, 4 and 6 in the cone's middle zone add their curvature to H."""
+    boxes = "".join(
+      f'<body pos="{0.5 * (i % 4)} {0.5 * (i // 4)} .029"><freejoint/>'
+      f'<geom type="box" size=".04 .05 .03" mass=".5" condim="{(3, 4, 6)[i % 3]}"/></body>'
+      for i in range(12)
+    )
+    mjm, mjd, m, _ = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <option cone="elliptic" jacobian="sparse" iterations="50" ls_iterations="30" tolerance="1e-10" impratio="3"/>
+      <worldbody>
+        <geom type="plane" size="5 5 .1" friction="1 .01 .001" condim="1"/>
+        {boxes}
+      </worldbody>
+    </mujoco>
+    """
+    )
+    # the boxes slide and spin
+    mjd.qvel[0::6], mjd.qvel[3::6], mjd.qvel[5::6] = 1.5, 0.5, 3.0
+    mujoco.mj_forward(mjm, mjd)
+    d = mjw.put_data(mjm, mjd, njmax=1024)
+    d.qacc_warmstart.zero_()
+    with mock.patch.object(island, "_DENSE", dense):
+      mjw.forward(m, d)
+    self.assertTrue(d.island_order)
+    self.assertEqual((d.island_groups.group_dense.numpy()[0, :, 0] > 0).any(), dense)
+    nefc = d.nefc.numpy()[0]
+    cone = d.efc.state.numpy()[0, :nefc] == mujoco.mjtConstraintState.mjCNSTRSTATE_CONE
+    self.assertEqual(set(d.contact.dim.numpy()[d.efc.id.numpy()[0, :nefc][cone]]), {3, 4, 6})
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-3)
+    # without the curvature the solve takes several times the iterations
+    self.assertLessEqual(d.solver_niter.numpy()[0], mjd.solver_niter[0] + 1)
+
   @parameterized.product(dense=(True, False), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC))
   def test_megakernel(self, dense, cone):
     """Groups of every kind solve in their megakernels as the world solver solves their worlds.
