@@ -380,12 +380,15 @@ def _world_solver(m):
   m.opt.disableflags |= int(types.DisableBit.ISLAND)
 
 
-def _megakernel_fixture(cone, jacobian, nbox):
+def _megakernel_fixture(cone, jacobian, nbox, condim=3):
   """Boxes on a plane, in four worlds that need different numbers of iterations."""
   nworld = 4
+  # (torsional and rolling friction large enough for their rows to matter)
+  default = "" if condim == 3 else f'<default><geom condim="{condim}" friction="1 .3 .3"/></default>'
   _, _, m, d = test_data.fixture(
     xml=f"""
     <mujoco>
+      {default}
       <worldbody>
         <geom type="plane" size="10 5 .1"/>
         <replicate count="{nbox}" offset=".5 0 0">
@@ -811,7 +814,7 @@ class SolverTest(parameterized.TestCase):
         if not megakernel:
           stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
         else:
-          # the on-chip tier, which would take the small pyramidal cases, has its own test
+          # the on-chip tier, which would take the small cases, has its own test
           stack.enter_context(mock.patch.object(solver, "_megakernel_onchip", return_value=False))
           if capacity is not None:
             stack.enter_context(mock.patch.object(solver, "_megakernel_capacity", return_value=capacity))
@@ -832,16 +835,20 @@ class SolverTest(parameterized.TestCase):
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   @parameterized.parameters(
-    (mujoco.mjtJacobian.mjJAC_DENSE, 3),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3),
+    (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3),
     # more dofs than a warp has threads
-    (mujoco.mjtJacobian.mjJAC_SPARSE, 6),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6),
     # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
-    (mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
-    (mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
+    (ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
+    # contacts with six rows, whose cone rows fill a second group
+    (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, None, 6),
+    (ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560, 6),
   )
-  def test_megakernel_onchip(self, jacobian, nbox, shared_bytes=None):
+  def test_megakernel_onchip(self, cone, jacobian, nbox, shared_bytes=None, condim=3):
     """The solve of a world in one block gives the same solve as the launch per phase."""
-    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, jacobian, nbox)
+    m, d = _megakernel_fixture(cone, jacobian, nbox, condim)
     if shared_bytes is not None:
       self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
       # (so few rows held would leave the model to the megakernel)
@@ -878,7 +885,8 @@ class SolverTest(parameterized.TestCase):
     return results
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
-  def test_megakernel_onchip_equality_frictionloss(self):
+  @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
+  def test_megakernel_onchip_equality_frictionloss(self, cone):
     """The on-chip solve of equality rows and of rows of joints with frictionloss."""
     _, _, m, d = test_data.fixture(
       xml="""
@@ -913,7 +921,7 @@ class SolverTest(parameterized.TestCase):
       """,
       qvel_noise=0.3,
       nworld=2,
-      overrides={"opt.cone": ConeType.PYRAMIDAL},
+      overrides={"opt.cone": cone},
     )
     qvel = d.qvel.numpy()
     qvel[1] *= -2.0
@@ -968,6 +976,7 @@ class SolverTest(parameterized.TestCase):
   def test_megakernel_graph_capture(self):
     """A captured hand-over by capacity replays to the eager solve."""
     m, d = _megakernel_fixture(ConeType.ELLIPTIC, mujoco.mjtJacobian.mjJAC_DENSE, 3)
+    self.enter_context(mock.patch.object(solver, "_megakernel_onchip", return_value=False))
     with mock.patch.object(solver, "_megakernel_capacity", return_value=1):
       solver.solve(m, d)
       qacc, niter = d.qacc.numpy(), d.solver_niter.numpy()
