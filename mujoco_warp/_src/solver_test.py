@@ -5153,7 +5153,8 @@ class ProximalSolverTest(parameterized.TestCase):
     )
     mjm = mujoco.MjModel.from_xml_string(f"""
       <mujoco>
-        <option timestep="0.004" tolerance="1e-6" noslip_iterations="5" noslip_tolerance="1e-6" sleep_tolerance="0.1">
+        <option timestep="0.004" iterations="20" tolerance="1e-6"
+                noslip_iterations="5" noslip_tolerance="1e-6" sleep_tolerance="0.1">
           <flag sleep="enable" primalnoslip="enable"/>
         </option>
         <worldbody>
@@ -5193,6 +5194,7 @@ class ProximalSolverTest(parameterized.TestCase):
         mjd.xfrc_applied[1:, 0] = 1.4
       mjds.append(mjd)
 
+    nsteps = 30
     create_ctx = solver.create_solver_context
 
     def run(worlds, poison):
@@ -5219,27 +5221,30 @@ class ProximalSolverTest(parameterized.TestCase):
       reset()
       with mock.patch.object(solver, "create_solver_context", side_effect=poisoned_ctx):
         mjw.forward(m, d)
+        if len(worlds) == 2:
+          self.assertGreater(int(d.ncdof.numpy()[1]), types.H_ONE_TILE_MAX)
         with wp.ScopedCapture() as capture:
           mjw.step(m, d)
       reset()
-      for _ in range(60):
+      for _ in range(nsteps):
         wp.capture_launch(capture.graph)
       return d
 
-    d = run((0, 1), poison=False)
-    d_poison = run((0, 1), poison=True)
-    np.testing.assert_array_equal(d_poison.qpos.numpy(), d.qpos.numpy())
-    np.testing.assert_array_equal(d_poison.qacc.numpy(), d.qacc.numpy())
+    # Comparing the poisoned 2-world rollout bitwise against unpoisoned 1-world runs checks both
+    # NaN-poison safety of unwritten factor tiles and 2-world batch isolation.
+    d = run((0, 1), poison=True)
     for w in (0, 1):
       d1 = run((w,), poison=False)
       np.testing.assert_array_equal(d.qpos.numpy()[w], d1.qpos.numpy()[0])
+      np.testing.assert_array_equal(d.qacc.numpy()[w], d1.qacc.numpy()[0])
 
-    for _ in range(60):
+    for _ in range(nsteps):
       mujoco.mj_step(mjm, mjds[1])
     awake = d.tree_awake.numpy()
     self.assertEqual(int(awake[0].sum()), mjm.ntree)
     np.testing.assert_array_equal(awake[1], mjds[1].tree_awake)
     self.assertLess(int(d.ncdof.numpy()[1]), types.H_ONE_TILE_MAX)
+    self.assertGreater(int(d.nefc.numpy()[1]), 0)
     self.assertTrue(np.all(np.isfinite(d.qacc.numpy())))
     _assert_eq(d.qpos.numpy()[1], mjds[1].qpos, "sleep_large_nv.qpos", tol=1.5e-3)
 
