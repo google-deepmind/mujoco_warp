@@ -118,20 +118,18 @@ def next_position(
 
 @wp.func
 def next_velocity(
-  # Model:
-  opt_timestep: wp.array[float],
   # Data in:
   qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
   # In:
   worldid: int,
   dofid: int,
-  qacc_scale_in: float,
+  timestep: float,
+  qacc_val: float,
+  qacc_scale: float,
   # Data out:
   qvel_out: wp.array2d[float],
 ) -> float:
-  timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-  qvel = qvel_in[worldid, dofid] + qacc_scale_in * qacc_in[worldid, dofid] * timestep
+  qvel = qvel_in[worldid, dofid] + qacc_scale * qacc_val * timestep
   qvel_out[worldid, dofid] = qvel
   # Return the value for position integration without reading it back from qvel_out.
   return qvel
@@ -223,7 +221,8 @@ def _next_position(enable_sleep: bool = False):
       qvel_ang = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
       next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
     else:
-      qpos_out[worldid, qpos_adr] = qpos_in[worldid, qpos_adr] + timestep * qvel[dof_adr] * qvel_scale_in
+      qvel_lin = wp.vec3(qvel[dof_adr] * qvel_scale_in, 0.0, 0.0)
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
 
   return kernel
 
@@ -257,6 +256,7 @@ def _next_velocity(
       if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
         return
 
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
     qacc = qacc_step_in[worldid, dofid] if wp.static(separate_qacc) else qacc_in[worldid, dofid]
     if wp.static(check_badqacc):
       # check pre-integration d.qacc for bad values (NaN, Inf, or > MJ_MAXVAL)
@@ -270,10 +270,7 @@ def _next_velocity(
             worldid,
             dofid,
           )
-    if wp.static(separate_qacc):
-      next_velocity(opt_timestep, qvel_in, qacc_step_in, worldid, dofid, qacc_scale_in, qvel_out)
-    else:
-      next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofid, qacc_scale_in, qvel_out)
+    next_velocity(qvel_in, worldid, dofid, timestep, qacc, qacc_scale_in, qvel_out)
 
   return kernel
 
@@ -3224,11 +3221,14 @@ def fwd_velocity(
 
 
 @wp.func
-def scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float) -> float:
+def scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float, period: float) -> float:
   """Returns the activation rate for integrator, filter, and muscle dynamics."""
   if dyntype == DynType.INTEGRATOR:
     return control
   if dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
+    # rotational setpoint: filter toward the representative nearest the current act
+    if period > 0.0:
+      control -= period * wp.round((control - activation) / period)
     return (control - activation) / wp.max(dynprm[0], MJ_MINVAL)
   if dyntype == DynType.MUSCLE:
     return util_misc.muscle_dynamics(control, activation, dynprm)
@@ -3316,17 +3316,13 @@ def _actuator_force(disable_actuator: bool = False):
       dynprm = actuator_dynprm[worldid % actuator_dynprm.shape[0], uid]
 
       if dyntype == DynType.INTEGRATOR:
-        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, 0.0)
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, 0.0, 0.0)
       elif dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
         act = act_in[worldid, act_last]
-        # rotational setpoint: filter toward the representative nearest the current act
-        u_filter = ctrl
-        if period > 0.0:
-          u_filter -= period * wp.round((u_filter - act) / period)
-        act_dot = scalar_act_dot(dyntype, dynprm, u_filter, act)
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act, period)
       elif dyntype == DynType.MUSCLE:
         act = act_in[worldid, act_last]
-        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act)
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act, 0.0)
       elif dyntype == DynType.DCMOTOR:
         slots = util_misc.dcmotor_slots(dynprm, gainprm)
         adr = act_first
