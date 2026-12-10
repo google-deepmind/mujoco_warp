@@ -7182,11 +7182,6 @@ def eff_prec_fold(
       )
 
   if m.nefmdof > 0:
-    # Keep pre-copy folded efc diagonals in diag_src while filling uncovered DOFs with qHDiagInv.
-    fill_uncovered = 3 * m.nefmdof < m.nv and d.qHLD.shape[1] == 0 and m.nflexrodedge == 0 and not use_tree_blk
-    diag_src = wp.clone(tw_diag) if fill_uncovered else tw_diag
-    if fill_uncovered:
-      wp.copy(tw_diag, d.qHDiagInv)
     wp.launch(
       _eff_invert_covered_fold_diag,
       dim=(d.nworld, m.nefmdof),
@@ -7199,7 +7194,7 @@ def eff_prec_fold(
         m.efm_dofid,
         d.qH,
         d.efm_K_val,
-        diag_src,
+        tw_diag,
       ],
       outputs=[tw_diag],
     )
@@ -7337,11 +7332,7 @@ def eff_prec(
     return
 
   if has_tw_diag and m.nefmdof > 0:
-    if (
-      m.nflexrodedge == 0
-      and (3 * m.nefmdof == m.nv or d.qHLD.shape[1] == 0)
-      and (tree_blk_val is None or tree_blk_active is None or m.nefm_tree_blk == 0)
-    ):
+    if m.nflexrodedge == 0 and 3 * m.nefmdof == m.nv:
       smooth.solve_LD_diag(m, d, tw_diag, res, vec)
       return
 

@@ -2465,9 +2465,7 @@ def _cg_diag_prec(m: types.Model, d: types.Data, ctx: SolverContext) -> Optional
   if d.qHLD.shape[1] > 0 or m.efm_chol_active or m.nflexrodedge > 0 or m.nflexrodhinge > 0:
     return None
   if m.nefmK > 0 and m.nefmdof > 0:
-    if ctx.tree_blk_val is not None and ctx.tree_blk_active is not None and m.nefm_tree_blk > 0:
-      return None
-    return ctx.tw_diag
+    return ctx.tw_diag if 3 * m.nefmdof == m.nv else None
   return d.qHDiagInv
 
 
@@ -7012,7 +7010,7 @@ def use_eff_solve_newton(m: types.Model, d: types.Data, has_efm_con: bool = Fals
         and _has_passive(m)
         and not m.efm_prec_exact
         and not m.efm_chol_active
-        and ((m.has_2d_flex and not m.M_tile_full) or m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or d.nworld <= 16)
+        and (m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or (not m.M_tile_full and (m.has_2d_flex or d.nworld <= 16)))
       )
     )
     and (m.efm_general_csr or (not m.has_non_simple_flex and m.flex_interp_assemblable))

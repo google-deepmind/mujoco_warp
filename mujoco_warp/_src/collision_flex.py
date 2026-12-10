@@ -76,7 +76,7 @@ def _can_capture_if(m: Model, cond: wp.array, requires_sort: bool = False) -> bo
   return (
     bool(m.opt.graph_conditional)
     and cond.device.is_cuda
-    and cond.device.is_capturing
+    and cond.device.stream.is_capturing
     and (not requires_sort or _CAPTURE_IF_SORT_SUPPORTED)
   )
 

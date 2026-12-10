@@ -7335,7 +7335,7 @@ class ProximalSolverTest(parameterized.TestCase):
     ctx = solver.create_solver_context(m, d)
     if extra_body and integrator == "discrete":
       self.assertLess(3 * m.nefmdof, m.nv)
-    if disable_spring_damper or (extra_body and integrator == "discrete" and m.nefm_tree_blk > 0):
+    if disable_spring_damper or (extra_body and integrator == "discrete"):
       self.assertIsNone(solver._cg_diag_prec(m, d, ctx))
     else:
       self.assertIsNotNone(solver._cg_diag_prec(m, d, ctx))
