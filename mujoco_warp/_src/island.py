@@ -1762,6 +1762,12 @@ SCAN_CHUNK = 1024
 # threads of a block of the layout kernels, which serves a world
 LAYOUT_BLOCK_DIM = 64
 
+
+def layout_block_dim(m: types.Model) -> int:
+  """Whole warps of trees, up to LAYOUT_BLOCK_DIM: the layout's passes are bound by its barriers."""
+  return min(LAYOUT_BLOCK_DIM, -(-m.ntree // 32) * 32)
+
+
 ROW_CLASSES = 2
 ROW_OTHER = 0
 ROW_CONTACT = 1
@@ -2479,8 +2485,7 @@ def island_layout(
       buf.efc_group,
       efc_nnz,
     ],
-    # whole warps of trees: its passes are bound by the block's barriers
-    block_dim=min(LAYOUT_BLOCK_DIM, -(-m.ntree // 32) * 32),
+    block_dim=layout_block_dim(m),
   )
   return buf
 

@@ -2274,7 +2274,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.grad_scale,
       ctx.world_done,
     ],
-    block_dim=island.LAYOUT_BLOCK_DIM,
+    block_dim=island.layout_block_dim(m),
   )
   # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
