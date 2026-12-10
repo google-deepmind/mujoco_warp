@@ -1812,6 +1812,49 @@ class SleepTest(parameterized.TestCase):
     sleep.update_sleep(m, d)
     self.assertEqual(int(d.tree_awake.numpy()[0, 1]), 0)
 
+  @parameterized.parameters(1, 2)
+  def test_batched_dof_length_sleep(self, nworld):
+    """Tests batched dof_length scaling of sleep velocity thresholds."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" sleep_tolerance="0.1">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"dof_length": nworld},
+    )
+
+    # World 0 has small dof_length (below sleep threshold); world 1 stays awake.
+    dof_length = np.full((nworld, mjm.nv), 0.5, dtype=np.float32)
+    if nworld == 2:
+      dof_length[1, 0] = 4.0
+    m.dof_length.assign(dof_length)
+    d.qvel.fill_(0.05)
+
+    for _ in range(15):
+      mjwarp.step(m, d)
+
+    tree_asleep = d.tree_asleep.numpy()
+    for w in range(nworld):
+      mjm.dof_length[:] = dof_length[w]
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[0] = 0.05
+      for _ in range(15):
+        mujoco.mj_step(mjm, mjd_w)
+      np.testing.assert_array_equal(tree_asleep[w], mjd_w.tree_asleep)
+
+    if nworld == 2:
+      self.assertFalse(np.array_equal(tree_asleep[0], tree_asleep[1]))
+
 
 # An actuated 2-hinge arm (tree 0, dofs 0-1) plus two free bodies
 # (tree 1, dofs 2-7 and tree 2, dofs 8-13).

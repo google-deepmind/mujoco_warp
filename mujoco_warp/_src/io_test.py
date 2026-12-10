@@ -1464,7 +1464,7 @@ class IOTest(parameterized.TestCase):
 
     m = mjwarp.put_model(mjm)
 
-    np.testing.assert_allclose(m.geom_fluid.numpy(), mjm.geom_fluid)
+    np.testing.assert_allclose(m.geom_fluid.numpy()[0], mjm.geom_fluid)
     self.assertTrue(m.has_fluid)
 
     body_has = m.body_fluid_ellipsoid.numpy()

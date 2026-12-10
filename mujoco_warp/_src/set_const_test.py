@@ -1284,7 +1284,7 @@ class SetConstTest(parameterized.TestCase):
         <light pos="0.0 0.0 2.0" dir="0.1 -0.2 -1"/>
         <body name="body1" pos="1 2 3">
           <joint name="j1" axis="0 1 0"/>
-          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0"/>
+          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" fluidshape="ellipsoid"/>
           <geom name="wrap_cyl" type="cylinder" pos="0.25 0.02 0" size="0.08 0.1"/>
           <site name="s1" pos="0.1 0 0"/>
           <site name="sidesite" pos="0.25 0.15 0"/>
@@ -1327,6 +1327,7 @@ class SetConstTest(parameterized.TestCase):
       mjm_w = copy.copy(mjm)
       mjm_w.body_mass[1:] *= 1.5 + w
       mjm_w.geom_size[1:] *= 1.2 - 0.4 * w
+      mjm_w.geom_fluid[:, 6:] = 0.0
       mjm_w.hfield_size[:] *= 1.5
       mjm_w.qpos0[:] = [0.25 - 0.65 * w, -0.35 + 0.55 * w]
       mjm_w.body_quat[1] = [1.0, 0.0, 0.0, 0.0] if w == 0 else [0.96, 0.28, 0.0, 0.0]
@@ -1343,6 +1344,7 @@ class SetConstTest(parameterized.TestCase):
     for f in (
       "body_mass",
       "geom_size",
+      "geom_fluid",
       "qpos0",
       "body_quat",
       "body_pos",
@@ -1401,7 +1403,7 @@ class SetConstTest(parameterized.TestCase):
         <light pos="0.0 0.0 2.0" dir="0.1 -0.2 -1"/>
         <body name="body1" pos="1 2 3">
           <joint name="j1" axis="0 1 0"/>
-          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0"/>
+          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" fluidshape="ellipsoid"/>
           <geom name="wrap_cyl" type="cylinder" pos="0.25 0.02 0" size="0.08 0.1"/>
           <site name="s1" pos="0.1 0 0"/>
           <site name="sidesite" pos="0.25 0.15 0"/>
@@ -1608,6 +1610,59 @@ class SetConstTest(parameterized.TestCase):
         _assert_eq(m_val[w].reshape(mjm_val.shape), mjm_val, f"{f}_w{w}")
       if nworld == 2:
         self.assertFalse(np.allclose(m_val[0], m_val[1]), f"{f} should differ across worlds")
+
+  @parameterized.parameters(1, 2)
+  def test_dof_length_flex(self, nworld):
+    """Tests rotational dof_length for bodies pinned to non-interpolated and interpolated flexes."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="pin_vert" pos="0 0 0.5">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+            <flexcomp name="rope" type="grid" count="2 1 1" spacing="0.6 0.6 0.6" pos="-0.3 0 0" dim="1" mass="1">
+              <pin id="0"/>
+            </flexcomp>
+          </body>
+          <body name="pin_node" pos="1 0 0.5">
+            <freejoint/>
+            <inertial pos="0.1 0.1 0.1" mass="1" diaginertia="0.01 0.01 0.01"/>
+            <flexcomp name="cube" type="grid" count="2 2 2" spacing="0.2 0.2 0.2" dim="3" mass="1" dof="trilinear">
+              <contact selfcollide="none"/>
+              <pin id="0"/>
+            </flexcomp>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"body_pos": nworld, "dof_length": nworld},
+    )
+
+    # Displace the corner node body per world so node distance dominates xipos-to-anchor distance.
+    body_pos = np.tile(mjm.body_pos, (nworld, 1, 1))
+    for w in range(nworld):
+      body_pos[w, mjm.flex_nodebodyid[-1], 0] = 0.4 + 0.3 * w
+    m.body_pos.assign(body_pos)
+
+    m.dof_length.fill_(wp.inf)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.KIN0)
+    dof_length = m.dof_length.numpy()
+
+    vert_dof = mjm.body_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "pin_vert")]
+    node_dof = mjm.body_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "pin_node")]
+    np.testing.assert_allclose(dof_length[:, vert_dof + 3 : vert_dof + 6], 0.6, rtol=1e-5)
+    self.assertTrue(np.all(dof_length[:, node_dof + 3 : node_dof + 6] > 0.4))
+
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.body_pos[:] = body_pos[w]
+      mujoco.mj_setConst(mjm_w, mujoco.MjData(mjm_w))
+      _assert_eq(dof_length[w], mjm_w.dof_length, f"dof_length_w{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(dof_length[0], dof_length[1]))
 
 
 if __name__ == "__main__":

@@ -1683,6 +1683,47 @@ class PassiveTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc_nz[0], qacc_nz[1]))
 
+  @parameterized.parameters(1, 2)
+  def test_batched_geom_fluid(self, nworld):
+    """Tests batched geom_fluid parameters across worlds."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option density="1.3" viscosity="0.07" wind="0.1 0.2 -0.05"/>
+        <worldbody>
+          <body>
+            <geom size="0.1 0.3 0.005" fluidshape="ellipsoid"/>
+            <freejoint/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qvel="0.7 -0.3 0.4 -0.6 0.8 -0.2"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      batch_sizes={"geom_fluid": nworld},
+    )
+
+    # Scale ellipsoid semi-axes in world 1 so fluid forces diverge across worlds.
+    geom_fluid = np.tile(mjm.geom_fluid, (nworld, 1, 1))
+    if nworld == 2:
+      geom_fluid[1, 0, 1:4] *= 1.5
+    m.geom_fluid.assign(geom_fluid)
+
+    d.qfrc_fluid.fill_(wp.inf)
+    mjw.passive(m, d)
+    qfrc_fluid = d.qfrc_fluid.numpy()
+
+    for w in range(nworld):
+      mjm.geom_fluid[:] = geom_fluid[w]
+      mujoco.mj_forward(mjm, mjd)
+      _assert_eq(qfrc_fluid[w], mjd.qfrc_fluid, f"geom_fluid_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_fluid[0], qfrc_fluid[1]))
+
 
 if __name__ == "__main__":
   wp.init()

@@ -732,7 +732,6 @@ class TypesTest(parameterized.TestCase):
   # (plugin_attr is char in MjModel and vec_pluginattr in Warp Model).
   _UNBATCHED_MJMODEL_FLOAT_FIELDS = frozenset(
     {
-      "dof_length",
       "flex_bending",
       "flex_damping",
       "flex_edgedamping",
@@ -755,7 +754,6 @@ class TypesTest(parameterized.TestCase):
       "flexedge_length0",
       "flexelem_weight0",
       "flexvert_weight0",
-      "geom_fluid",
       "key_act",
       "key_ctrl",
       "key_mpos",
