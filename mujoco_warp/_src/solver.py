@@ -2702,10 +2702,10 @@ def _update_constraint_efc_func(
             )
 
         if wp.static(TRACK_CHANGES):
-          # only a friction row can carry a band-jump weight from the previous iteration
+          # only a sliding friction row can carry a band-jump weight from the previous iteration
           old_weight = wp.where(old_state == types.ConstraintState.QUADRATIC.value, efc_D, 0.0)
           if wp.static(BAND_JUMP):
-            if is_friction:
+            if is_friction and old_state != types.ConstraintState.QUADRATIC.value:
               old_weight = ctx_hessian_weight_out[worldid, efcid]
           if old_weight != weight:
             # the calling kernel's module options decide determinism
@@ -3174,7 +3174,8 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool =
           frictionloss,
           weight,
         )
-        old_weight = ctx_hessian_weight_out[worldid, efcid]
+        if old_state != types.ConstraintState.QUADRATIC.value:
+          old_weight = ctx_hessian_weight_out[worldid, efcid]
       if old_weight != weight:
         slot = wp.atomic_add(quad_changed_count_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
         quad_changed_ids_out[worldid, slot] = efcid
