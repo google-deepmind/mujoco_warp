@@ -476,6 +476,62 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertGreater(nblocked, 0)
     self.assertGreater(niter.max(), 1)
 
+  def test_blocked_cone_leaves(self):
+    """A blocked group whose cone contact leaves the cone is factored again without it."""
+    # a body of 50 DOFs slides slowly on the plane; gravity lifts it off
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+    <mujoco>
+      <option cone="elliptic" jacobian="sparse" gravity="0 0 5" tolerance="1e-10"/>
+      <worldbody>
+        <geom type="plane" size="10 10 .1" condim="3"/>
+        <body pos="0 0 .0299">
+          <freejoint/>
+          <geom type="sphere" size=".03"/>
+          <replicate count="44" euler="0 0 8">
+            <body pos=".2 0 .2">
+              <joint type="hinge" axis="0 1 0"/>
+              <geom type="capsule" fromto="0 0 0 .1 0 0" size=".01"/>
+            </body>
+          </replicate>
+        </body>
+        <body pos="0 3 1">
+          <freejoint/>
+          <geom type="sphere" size=".05"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    mjd.qvel[0] = 0.02
+    mujoco.mj_forward(mjm, mjd)
+    d = mjw.put_data(mjm, mjd)
+    # the contact is in the cone's middle zone at the start point
+    d.qacc_warmstart.zero_()
+    create = island_solver.create_context
+    contexts = []
+    with mock.patch.object(
+      island_solver, "create_context", side_effect=lambda *args: contexts.append(create(*args)) or contexts[-1]
+    ):
+      mjw.forward(m, d)
+    ctx = contexts[-1]
+    group = int(np.argmax(d.island_groups.group_nv.numpy()[0]))
+    n = d.island_groups.group_nv.numpy()[0, group]
+    self.assertGreater(n, island_solver._ONE_TILE_NV)
+    self.assertGreater(ctx.niter.numpy()[0, group], 1)
+    self.assertNotIn(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE, d.efc.state.numpy()[0, : d.nefc.numpy()[0]])
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-3)
+    # the factor is that of H, which never holds cone contacts
+    tile = island_solver._TILE
+    ntile, tilebase = ctx.ntile.numpy()[0, group], ctx.tilebase.numpy()[0, group]
+    size = ntile * tile
+    factor = np.triu(ctx.U.numpy()[0].reshape(-1)[tilebase * tile * tile :][: size * size].reshape(size, size)[:n, :n])
+    r, c = np.triu_indices(n)
+    hess = np.zeros((n, n))
+    hess[r, c] = ctx.H.numpy()[0, tile * (tilebase + (r // tile) * ntile + c // tile) + r % tile, c % tile]
+    hess = hess + np.triu(hess, 1).T
+    np.testing.assert_allclose(factor.T @ factor, hess, atol=1e-5 * np.abs(hess).max())
+
   def test_gradient_scale(self):
     """The stored gradient times grad_scale is the gradient at the final point.
 

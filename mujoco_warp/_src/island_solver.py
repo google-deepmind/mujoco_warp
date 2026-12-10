@@ -1524,6 +1524,8 @@ def _megakernel(
       stage_sign = wp.tile_zeros(shape=(wp.static(STAGE),), dtype=float, storage="shared")
     # persistent blocks stride over the listed groups
     for p in range(slot, nunit, nblock):
+      # a blocked group's factor holds cone contacts (elliptic cones): the next one is made anew
+      factor_cone = bool(False)
       for _iter in range(opt_iterations + 1):
         # read again in the loop: a loop-invariant index keeps every array's row address in a
         # register across the iterations (see solver._solve_megakernel)
@@ -1882,7 +1884,8 @@ def _megakernel(
                 )
                 if wp.static(ELLIPTIC):
                   # the factor holds the cone contacts of the point it was made at
-                  if problems.changed[u] or first or ncone > 0:
+                  if problems.changed[u] or first or ncone > 0 or factor_cone:
+                    factor_cone = ncone > 0
                     for idx in range(lane, size * size, lanes):
                       i = idx // size
                       j = idx % size
@@ -1957,8 +1960,7 @@ def _megakernel(
             else:
               sums = wp.static(newton48)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
             if lane == 0:
-              # a factor with cone contacts is not that of H
-              problems.changed[u] = ncone > 0
+              problems.changed[u] = False
               search_dot_out[u] = sums[0]
               newton_decrement_out[u] = sums[1]
               problems.grad_scale[u] = 1.0
