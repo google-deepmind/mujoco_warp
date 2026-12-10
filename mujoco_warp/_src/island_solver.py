@@ -1663,7 +1663,8 @@ def _megakernel(
           tile_sync()
 
           # force and state of the rows at the new point (as _rows); rows that flip are weighted
-          flips = wp.vec2i(0)
+          # rows flipped in or out of the quadratic zone, rows that changed state, cone rows
+          flips = wp.vec3i(0)
           for r in range(lane, nrow, lanes):
             row = row0 + r
             constraint_type = efc_type_in[worldid, row]
@@ -1691,7 +1692,7 @@ def _megakernel(
             if old_state != state:
               flips[1] += 1
             if state == types.ConstraintState.CONE.value:
-              ncone += 1
+              flips[2] += 1
             quad = state == types.ConstraintState.QUADRATIC.value
             w = float(0.0)
             if quad != row_quad_out[worldid, row]:
@@ -1700,6 +1701,7 @@ def _megakernel(
               flips[0] += 1
             row_w_out[worldid, row] = w
           flips = wp.tile_reduce(wp.add, wp.tile(flips, preserve_type=True))[0]
+          ncone = flips[2]
           # the linesearch has set the flag for a step that is rounding noise
           state_changed = flips[1] > 0 or problems.state_changed[u]
           if lane == 0:
@@ -1761,13 +1763,14 @@ def _megakernel(
             tile_sync()
 
         if wp.static(ELLIPTIC):
-          ncone = wp.tile_reduce(wp.add, wp.tile(ncone))[0]
-          # the curvature of a contact in the cone's middle zone changes with every iterate
-          if ncone > 0 and not first:
+          if first:
+            ncone = wp.tile_reduce(wp.add, wp.tile(ncone))[0]
+            tile_sync()
+          elif ncone > 0:
+            # the curvature of a contact in the cone's middle zone changes with every iterate
             state_changed = True
             if lane == 0:
               problems.state_changed[u] = True
-          tile_sync()
 
         niter = problems.niter[u]
         stable = _stable(niter, state_changed)
