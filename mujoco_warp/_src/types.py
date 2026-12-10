@@ -54,6 +54,12 @@ M_BLOCK_DENSE_MAX = 64
 # max M block size where scalar Cholesky beats dense tile-Cholesky
 M_BLOCK_SCALAR_MAX = 6
 
+# max float32 shared-memory entries (32 KB) for fused sparse L^T D L factor+solve
+SMEM_LDL_MAX_FLOATS = 8192
+
+# min mean DOFs per tree level for shared-memory sparse LDL (thin chains fall back)
+SMEM_LDL_MIN_MEAN_WIDTH = 2.5
+
 # qLD_block_adr sentinels for factorless block layouts
 Q_LD_BLOCK_COMPACT = -2
 Q_LD_BLOCK_SPARSE = -1
@@ -1935,6 +1941,8 @@ class Model:
     qLD_fused_level_adr: offsets of each sparse tree's level pointers
     qLD_fused_pair_adr: offsets of factor entries grouped by tree and depth
     qLD_fused_pairs: factor entries as (dof, row offset)
+    qLD_fused_max_c: largest sparse tree CSR entry count (0 if ineligible for shared-memory LDL)
+    qLD_fused_max_dof: largest sparse tree DOF count (0 if ineligible for shared-memory LDL)
     M_tiles: scalar and tiled block-factorization groups
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
@@ -2566,6 +2574,8 @@ class Model:
   qLD_fused_level_adr: array("nqLD_fused_level_adr", int)
   qLD_fused_pair_adr: array("nqLD_fused_pair_adr", int)
   qLD_fused_pairs: array("nqLD_fused_pairs", wp.vec2i)
+  qLD_fused_max_c: int
+  qLD_fused_max_dof: int
   M_tiles: tuple[TileSet, ...]
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)

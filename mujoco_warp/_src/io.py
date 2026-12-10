@@ -1805,6 +1805,27 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_fused_level_adr = level_adr
   m.qLD_fused_pair_adr = pair_adr
   m.qLD_fused_pairs = np.array(pairs, dtype=np.int32).reshape(-1, 2)
+  # All sparse trees share one compiled shared-memory kernel sized to (max_c, max_dof).
+  # If any sparse tree exceeds the budget or is a thin chain (mean DOFs per level below
+  # SMEM_LDL_MIN_MEAN_WIDTH), all sparse trees fall back to _factor_i_sparse + _solve_LD_sparse.
+  qLD_fused_max_c = 0
+  qLD_fused_max_dof = 0
+  if sparse_blocks and all(
+    int(pair_adr[level_adr[b] + 1] - pair_adr[level_adr[b]]) == 1
+    and int(m.dof_subtreenum[start]) == size
+    and size >= types.SMEM_LDL_MIN_MEAN_WIDTH * max(1, int(level_adr[b + 1] - level_adr[b] - 1))
+    for b, (start, size) in enumerate(sparse_blocks)
+  ):
+    for start, size in sparse_blocks:
+      last = start + size - 1
+      size_c = int(mjm.M_rowadr[last] + mjm.M_rownnz[last] - mjm.M_rowadr[start])
+      qLD_fused_max_c = max(qLD_fused_max_c, size_c)
+      qLD_fused_max_dof = max(qLD_fused_max_dof, int(size))
+  if qLD_fused_max_c + 2 * qLD_fused_max_dof > types.SMEM_LDL_MAX_FLOATS:
+    qLD_fused_max_c = 0
+    qLD_fused_max_dof = 0
+  m.qLD_fused_max_c = qLD_fused_max_c
+  m.qLD_fused_max_dof = qLD_fused_max_dof
   # Match block width to the average number of factor entries per dependency level.
   nlevel = max(1, len(pair_adr) - len(sparse_blocks))
   mean_width = max(1, (len(pairs) + nlevel - 1) // nlevel)
