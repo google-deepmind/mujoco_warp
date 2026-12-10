@@ -1612,8 +1612,10 @@ def collision(
 
   If contacts are disabled via `m.opt.disableflags`, only the geom pairs of collision sensors
   (distance, normal, fromto) are tested, as MuJoCo computes these sensors regardless of the
-  flags, and no contacts are written. Without collision sensors, or if `d.naconmax` is 0, this
-  function only zeroes `d.nacon`.
+  flags. Their results are still written to `d.contact` with type `ContactType.SENSOR` and
+  counted in `d.nacon`, but no `ContactType.CONSTRAINT` contacts are written, so they produce
+  no constraint rows. Without collision sensors, or if `d.naconmax` is 0, this function only
+  zeroes `d.nacon`.
 
   Passing `awake_prev` (the awake state snapshotted before the post-collision wake) runs the
   incremental sleeping pass: contacts are appended to the existing buffer and only pairs
