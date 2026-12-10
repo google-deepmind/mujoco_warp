@@ -62,7 +62,7 @@ wp.set_module_options({"enable_backward": False})
 # the island tile pool's tile size (H and aligned DOF rows; U holds blocked groups' factors)
 _TILE = 32
 # groups up to this many DOFs (two pool tiles per side) are factored as one tile, larger ones
-# blocked (_factor), as the world solver factors its H
+# blocked, as the world solver factors its H
 _ONE_TILE_NV = types.H_ONE_TILE_MAX
 
 
@@ -205,7 +205,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
     ngroup = ngroup_in[worldid]
     for g in range(lane, ntree, lanes):
       ntile = int(0)
-      # _done sets the island solver's groups'
+      # the megakernel sets the solved groups'
       search_unchanged_out[worldid, g] = True
       changed_out[worldid, g] = False
       state_changed_out[worldid, g] = False
@@ -1767,7 +1767,7 @@ def _megakernel(
         niter = problems.niter[u]
         stable = _stable(niter, state_changed)
         if not stable:
-          # J'force of sparse rows (zeroed by _group_layout and the linesearch; as _frc_blocks)
+          # J'force of sparse rows (zeroed by _group_layout and the linesearch)
           if not dense:
             for r in range(lane, nrow, lanes):
               force = efc_force_out[worldid, row0 + r]
@@ -1993,7 +1993,7 @@ def _megakernel(
               problems.grad_scale[u] = 1.0
           tile_sync()
 
-        # no test at the start point (as _done)
+        # no test at the start point
         if first:
           if lane == 0:
             search_unchanged_out[u] = False
@@ -2002,7 +2002,7 @@ def _megakernel(
           tile_sync()
           continue
 
-        # the convergence test (as _done)
+        # the convergence test (as solver._solve_done)
         grad_dot = float(0.0)
         for la in range(lane, n, lanes):
           grad_dot += grad_out[worldid, vbase + la] * grad_out[worldid, vbase + la]

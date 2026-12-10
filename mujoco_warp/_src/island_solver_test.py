@@ -1325,18 +1325,26 @@ class IslandSolverTest(parameterized.TestCase):
   @parameterized.parameters(True, False)
   def test_elliptic_condims(self, dense):
     """Contacts of dimension 3, 4 and 6 in the cone's middle zone add their curvature to H."""
-    boxes = "".join(
-      f'<body pos="{0.5 * (i % 4)} {0.5 * (i // 4)} .029"><freejoint/>'
-      f'<geom type="box" size=".04 .05 .03" mass=".5" condim="{(3, 4, 6)[i % 3]}"/></body>'
-      for i in range(12)
-    )
     mjm, mjd, m, _ = test_data.fixture(
-      xml=f"""
+      xml="""
     <mujoco>
       <option cone="elliptic" jacobian="sparse" iterations="50" ls_iterations="30" tolerance="1e-10" impratio="3"/>
       <worldbody>
         <geom type="plane" size="5 5 .1" friction="1 .01 .001" condim="1"/>
-        {boxes}
+        <replicate count="4" offset=".5 0 0">
+          <body pos="0 0 .029">
+            <freejoint/>
+            <geom type="box" size=".04 .05 .03" mass=".5" condim="3"/>
+          </body>
+          <body pos="0 .5 .029">
+            <freejoint/>
+            <geom type="box" size=".04 .05 .03" mass=".5" condim="4"/>
+          </body>
+          <body pos="0 1 .029">
+            <freejoint/>
+            <geom type="box" size=".04 .05 .03" mass=".5" condim="6"/>
+          </body>
+        </replicate>
       </worldbody>
     </mujoco>
     """
@@ -1361,8 +1369,7 @@ class IslandSolverTest(parameterized.TestCase):
   def test_megakernel(self, dense, cone):
     """Groups of every kind solve in their megakernels as the world solver solves their worlds.
 
-    Elliptic cones: the megakernels add the cone contacts to the tile they factor; groups factored
-    blocked take a launch per phase.
+    Elliptic cones: the megakernels add the cone contacts to what they factor.
     """
     mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
     qpos, qvel = _world_states(mjm, mjd)

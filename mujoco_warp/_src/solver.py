@@ -1880,7 +1880,7 @@ def linesearch_iterative_kernel_func(
       qacc_out[dw, dofid] += alpha * ctx_search_in[dw, dofid]
       efc_Ma_out[dw, dofid] += alpha * ctx_mv_in[dw, dofid]
       if wp.static(ISLAND):
-        # J'force at the new point: _rows accumulates sparse rows' (_grad overwrites dense ones')
+        # J'force at the new point: the megakernel accumulates it
         problems.frc[dw, dofid] = 0.0
 
     # Jaref update
@@ -1913,8 +1913,8 @@ def linesearch_iterative_kernel_func(
       ctx_improvement_out[worldid] = improvement
       ctx_alpha_out[worldid] = alpha
       if wp.static(ISLAND):
-        # an iteration; the change flags are read by now, for _rows to set at the new point; the
-        # gradient is grad_scale times the stored one while the states hold (see _done)
+        # an iteration; the change flags are read by now, for the island megakernel to set at the
+        # new point; the gradient is grad_scale times the stored one while the states hold
         problems.niter[worldid] += 1
         problems.changed[worldid] = False
         # a step that is rounding noise counts as a change, as ls_exhausted for a world
@@ -7376,7 +7376,6 @@ def elliptic_curvature_funcs(max_condim: int, is_discrete: bool):
   return curvature_terms, hessian_entry
 
 
-@functools.lru_cache(maxsize=None)
 @cache_kernel
 def JTDACJ_sparse(
   cone_type: types.ConeType,
@@ -7529,6 +7528,7 @@ def jtdaj_groups_per_world(nworld: int, max_groups: int, kernel: wp.Kernel, min_
   return max(min_groups, min(max_groups, _JTDAJ_OVERSUBSCRIBE_WAVES * device_warps // nworld))
 
 
+@functools.lru_cache(maxsize=None)
 def _add_cone_contacts_func(max_condim: int):
   """Adds the curvature of the contacts in the cone's middle zone to a Hessian tile (sparse J)."""
   MAX_CONDIM = max_condim
