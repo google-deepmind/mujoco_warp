@@ -3151,6 +3151,50 @@ class IOTest(parameterized.TestCase):
     self.assertTrue(m.has_flex_stiff)
     np.testing.assert_array_equal(m.flex_stiff_possible.numpy(), [True, False, True])
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  def test_put_model_efm_chol_1d_rod_iterations_zero_and_mixed(self):
+    """Verify _get_efm_data extracts lazy 1D rod effChol with iterations=0 and skips mixed 1D/2D."""
+    _, _, m_rod, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="Newton" iterations="0" timestep="0.002"/>
+        <worldbody>
+          <flexcomp name="rod" type="grid" count="5 1 1" spacing="0.08 0.08 0.08"
+                    radius="0.008" dim="1" mass="0.2">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e6" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertTrue(m_rod.efm_chol_active)
+
+    _, _, m_mixed, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" iterations="50" timestep="0.002"/>
+        <worldbody>
+          <flexcomp name="rod" type="grid" count="4 1 1" spacing="0.1 0.1 0.1"
+                    pos="0 0 0.5" radius="0.008" dim="1" mass="0.2">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e6" damping="0.01"/>
+          </flexcomp>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1"
+                    pos="0 1 0.5" radius="0.005" dim="2" mass="0.2">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e3" elastic2d="bend" thickness="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertFalse(m_mixed.efm_chol_active)
+
   @parameterized.parameters(
     # quadratic flexes are rejected before the self-collision check
     ("trilinear", "Self-collision of interpolated flexes"),
