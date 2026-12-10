@@ -1013,7 +1013,7 @@ def _add_cone_contacts(max_condim: int, tile: bool):
         if wp.static(tile):
           # every lane has an entry of its own
           wp.tile_scatter_add(H_out, hrow, hcol, hval, has_entry, False)
-        elif has_entry:
+        elif has_entry and hval != 0.0:
           # lanes are at different contacts
           wp.atomic_add(H_out, hrow, hcol, hval)  # kernel_analyzer: ignore[atomic]
 
@@ -1702,7 +1702,8 @@ def _megakernel(
           # the linesearch has set the flag for a step that is rounding noise
           state_changed = flips[1] > 0 or problems.state_changed[u]
           if lane == 0:
-            problems.state_changed[u] = state_changed
+            if flips[1] > 0:
+              problems.state_changed[u] = True
             if flips[0] > 0:
               problems.changed[u] = True
           tile_sync()
