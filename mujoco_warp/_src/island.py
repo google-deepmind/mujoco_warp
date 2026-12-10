@@ -2267,20 +2267,27 @@ def _island_world(ntree: int, chunk: int):
       island_group_out[worldid, i] = -1
 
     # dense row blocks, ahead of the sparse rows from the world's first 16-byte boundary in efc.J. A
-    # group's sparse rows take at most nrow * min(nv, max_efc_J_rownnz) nonzeros: blocks are granted
-    # while they fit beside that bound for the rows that stay sparse, so a world whose rows fit
-    # sparse fits; a block takes no fewer nonzeros than its rows would sparse, so the granted blocks
-    # are the first candidates
+    # group's sparse rows take at most nrow * min(nv + the sleeping DOFs, max_efc_J_rownnz)
+    # nonzeros: blocks are granted while they fit beside that bound for the rows that stay sparse,
+    # so a world whose rows fit sparse fits; the granted blocks are the first candidates
     dsize = acc
     dbase = tdofnum
     dgrow = ndof
     dext = tisland
     # a dense row's address and stride are packed into an int (rows_island)
     cap = wp.min(efc_J_out.shape[2], wp.static(1 << 25))
+    # a row's nonzeros are on its group's DOFs and the sleeping trees' (which are in no island)
+    nv_asleep = int(0)
+    if tree_awake_in:
+      for t in range(lane, ntree, lanes):
+        if tree_awake_in[worldid, t] == 0:
+          nv_asleep += tree_dofnum[t]
+      nv_asleep = wp.tile_reduce(wp.add, wp.tile(nv_asleep))[0]
     # summed wide and saturated: rows times nonzeros can pass the int range in large worlds
     bound = wp.int64(0)
     for i in range(lane, ngroup, lanes):
-      bound += wp.int64(group_nefc_out[worldid, i]) * wp.int64(wp.min(group_nv_out[worldid, i], max_efc_J_rownnz))
+      rownnz = wp.min(group_nv_out[worldid, i] + nv_asleep, max_efc_J_rownnz)
+      bound += wp.int64(group_nefc_out[worldid, i]) * wp.int64(rownnz)
     bound = wp.tile_reduce(wp.add, wp.tile(bound))[0]
     sparse = int(wp.min(bound, wp.int64(cap) + wp.int64(1)))
     dadr0 = (4 - (worldid % 4) * (efc_J_out.shape[2] % 4) % 4) % 4
@@ -2296,7 +2303,8 @@ def _island_world(ntree: int, chunk: int):
         if n <= wide and group_nisland_out[worldid, i] > 0:
           nrow = group_nefc_out[worldid, i]
           _tile_set(dsize, k, nrow * dense_stride(n))
-          _tile_set(dext, k, nrow * (dense_stride(n) - wp.min(n, max_efc_J_rownnz)))
+          rownnz = wp.min(n + nv_asleep, max_efc_J_rownnz)
+          _tile_set(dext, k, nrow * wp.max(0, dense_stride(n) - rownnz))
       tile_sync()
       wp.tile_assign(dbase, wp.tile_map(wp.add, wp.tile_scan_exclusive(dsize), wp.tile_full(K, dadr, dtype=int)))
       wp.tile_assign(dgrow, wp.tile_map(wp.add, wp.tile_scan_inclusive(dext), wp.tile_full(K, need, dtype=int)))

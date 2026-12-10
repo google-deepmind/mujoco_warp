@@ -1503,6 +1503,92 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(d.overflow.numpy()[0] & int(mjw.OverflowType.NJMAX_NNZ), 0)
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-3, atol=1e-3 * np.abs(mjd.qacc).max())
 
+  def test_dense_rows_budget_sleep(self):
+    """The dense rows' budget counts the sleeping trees' columns of the rows staying sparse."""
+    # the sphere's contact rows can be dense; the 27-DOF group of the first two chains, welded to
+    # the sleeping third one, is wider than the dense rows and has nonzeros on the third chain
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <option jacobian="sparse">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <body pos="0 0 .049">
+            <freejoint/>
+            <geom size=".05"/>
+          </body>
+          <body pos="0 2 3">
+            <freejoint/>
+            <geom size=".05"/>
+            <body pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+              <body name="a1" pos=".2 0 0">
+                <joint type="ball"/>
+                <geom size=".05"/>
+              </body>
+            </body>
+          </body>
+          <body pos="0 3 3">
+            <freejoint/>
+            <geom size=".05"/>
+            <body pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+              <body pos=".2 0 0">
+                <joint type="ball"/>
+                <geom size=".05"/>
+                <body name="a2" pos=".2 0 0">
+                  <joint type="ball"/>
+                  <geom size=".05"/>
+                </body>
+              </body>
+            </body>
+          </body>
+          <body pos="0 4 3">
+            <freejoint/>
+            <geom size=".05"/>
+            <body pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+              <body pos=".2 0 0">
+                <joint type="ball"/>
+                <geom size=".05"/>
+                <body name="b" pos=".2 0 0">
+                  <joint type="ball"/>
+                  <geom size=".05"/>
+                </body>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="a1" body2="a2"/>
+          <weld body1="a2" body2="b"/>
+        </equality>
+      </mujoco>
+    """)
+    results = []
+    njmax_nnz = None
+    for islands in (False, True):
+      mjd = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd)
+      mjd.tree_asleep[3] = 3
+      m = mjw.put_model(mjm)
+      _islands(m, islands)
+      d = mjw.put_data(mjm, mjd, njmax=64, njmax_nnz=njmax_nnz)
+      mjw.make_constraint(m, d)
+      d.qacc_warmstart.zero_()
+      mjw.solve(m, d)
+      self.assertEqual(d.overflow.numpy()[0] & int(mjw.OverflowType.NJMAX_NNZ), 0)
+      results.append(d.qacc.numpy()[0])
+      # exactly the nonzeros of the rows in world order
+      njmax_nnz = int(d.efc.J_rownnz.numpy()[0, : d.nefc.numpy()[0]].sum())
+    self.assertTrue(d.island_order)
+    self.assertEqual(d.tree_awake.numpy()[0, 3], 0)
+    np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-4)
+
   def test_speculative_contacts(self):
     """Speculative contacts (before the bodies touch) are island rows, as in the world solver."""
     xml = """
