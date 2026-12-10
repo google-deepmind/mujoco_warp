@@ -3421,6 +3421,12 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
 
+  def test_branch_kernels_do_not_recompile_shared_module(self):
+    """Their block_dim differs from the rest of smooth.py, so each must have its own module."""
+    for factory in (smooth._kinematics_branch, smooth._comvel_branch, smooth._cacc_branch):
+      for enable_sleep in (False, True):
+        self.assertNotEqual(factory(enable_sleep).module, smooth._subtree_com_world.module)
+
 
 if __name__ == "__main__":
   wp.init()
