@@ -1671,24 +1671,52 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.sensor_touch_adr = np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TOUCH)[0]
   limitfrc_sensors = (mujoco.mjtSensor.mjSENS_JOINTLIMITFRC, mujoco.mjtSensor.mjSENS_TENDONLIMITFRC)
   m.sensor_limitfrc_adr = np.nonzero(np.isin(mjm.sensor_type, limitfrc_sensors))[0]
-  m.sensor_e_potential = (mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_POTENTIAL).any()
-  m.sensor_e_kinetic = (mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_KINETIC).any()
+  has_hist = mjm.sensor_history[:, 0] > 0
+  hist_batched = "sensor_history" in batch_sizes
+  maybe_hist = has_hist | hist_batched
+  is_user = mjm.sensor_type == mujoco.mjtSensor.mjSENS_USER
+  always_plain = ~maybe_hist & ~is_user
+  maybe_plain = (~has_hist | hist_batched) & ~is_user
+  maybe_delayed = maybe_hist & ((mjm.sensor_delay > 0) | ("sensor_delay" in batch_sizes)) & ~is_user
+  is_collision = np.isin(
+    mjm.sensor_type,
+    (mujoco.mjtSensor.mjSENS_GEOMDIST, mujoco.mjtSensor.mjSENS_GEOMNORMAL, mujoco.mjtSensor.mjSENS_GEOMFROMTO),
+  )
+  m.has_sensor_history = bool(mjm.nhistory > 0 and maybe_hist.any())
+  m.has_sensor_delay = bool(m.has_sensor_history and maybe_delayed.any())
+  m.has_sensor_collision_interval = bool(
+    m.has_sensor_history
+    and (is_collision & maybe_hist & ((mjm.sensor_interval[:, 0] > 0) | ("sensor_interval" in batch_sizes))).any()
+  )
+  m.sensor_user_stages = sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[is_user]))
+  m.sensor_history_stages = sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[maybe_hist])) if m.has_sensor_history else 0
+  m.sensor_plain_stages = sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[maybe_plain]))
+  m.sensor_delayed_stages = (
+    sum(1 << int(s) for s in np.unique(mjm.sensor_needstage[maybe_delayed])) if m.has_sensor_delay else 0
+  )
+  m.sensor_plain_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[always_plain]))
+  m.sensor_maybe_plain_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[maybe_plain]))
+  m.sensor_delayed_types = sum(1 << int(t) for t in np.unique(mjm.sensor_type[maybe_delayed])) if m.has_sensor_delay else 0
+  m.sensor_e_potential = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_POTENTIAL))
+  m.sensor_e_kinetic = bool(np.any(mjm.sensor_type == mujoco.mjtSensor.mjSENS_E_KINETIC))
   m.sensor_tendonactfrc_adr = np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TENDONACTFRC)[0]
   subtreevel_sensors = (mujoco.mjtSensor.mjSENS_SUBTREELINVEL, mujoco.mjtSensor.mjSENS_SUBTREEANGMOM)
-  m.sensor_subtree_vel = np.isin(mjm.sensor_type, subtreevel_sensors).any()
+  m.sensor_subtree_vel = bool(np.isin(mjm.sensor_type, subtreevel_sensors).any())
   m.sensor_contact_pos_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS))[0]
   m.sensor_contact_vel_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL))[0]
   m.sensor_contact_acc_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC))[0]
-  m.sensor_rne_postconstraint = np.isin(
-    mjm.sensor_type,
-    [
-      mujoco.mjtSensor.mjSENS_ACCELEROMETER,
-      mujoco.mjtSensor.mjSENS_FORCE,
-      mujoco.mjtSensor.mjSENS_TORQUE,
-      mujoco.mjtSensor.mjSENS_FRAMELINACC,
-      mujoco.mjtSensor.mjSENS_FRAMEANGACC,
-    ],
-  ).any()
+  m.sensor_rne_postconstraint = bool(
+    np.isin(
+      mjm.sensor_type,
+      [
+        mujoco.mjtSensor.mjSENS_ACCELEROMETER,
+        mujoco.mjtSensor.mjSENS_FORCE,
+        mujoco.mjtSensor.mjSENS_TORQUE,
+        mujoco.mjtSensor.mjSENS_FRAMELINACC,
+        mujoco.mjtSensor.mjSENS_FRAMEANGACC,
+      ],
+    ).any()
+  )
   # exclude attached site or camera body from ray intersection
   rf_bodyids = np.array(
     [
