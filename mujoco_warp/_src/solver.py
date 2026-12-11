@@ -9781,11 +9781,12 @@ def _solve_megakernel_onchip(
 
         # ---- H = L D L' by right-looking elimination of thread-owned rows, with the forward
         # substitution of the gradient in the same pass. A row rotates by one register per step,
-        # so step k has column k + s in slot s and every step is the same code: unrolled steps
-        # are a third of the kernel and stall instruction fetch where worlds on an SM are at
-        # different steps. A thread shows its entry of column k at the slot the others read it
-        # in, or zero once its row is final, which leaves that row as it is. Thread t ends with
-        # its row back in place: row t of D L' right of the diagonal.
+        # so step k has column k + s in slot s and every step is the same code. Unrolled, the
+        # steps are a third of the kernel and stall instruction fetch where the worlds on an SM
+        # are at different steps, so the bound is a kernel argument, which Warp does not unroll.
+        # A thread shows its entry of column k at the slot the others read it in, or zero once
+        # its row is final, which leaves that row as it is. Thread t ends with its row back in
+        # place: row t of D L' right of the diagonal.
         rhs = grad
         y = float(0.0)
         dinv = float(0.0)
