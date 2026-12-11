@@ -713,6 +713,7 @@ def kinematics1(m: Model, d: Data):
   wp.launch(
     _kinematics_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.kinematics_branch,
     inputs=[
       m.qpos0,
       m.body_parentid,
@@ -2211,6 +2212,7 @@ def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
   wp.launch(
     _cacc_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.cacc_branch,
     inputs=[
       m.body_parentid,
       m.body_dofnum,
@@ -3641,6 +3643,7 @@ def com_vel(m: Model, d: Data):
   wp.launch(
     _comvel_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.comvel_branch,
     inputs=[
       m.body_jntnum,
       m.body_jntadr,
