@@ -5702,6 +5702,7 @@ def make_constraint(m: types.Model, d: types.Data, update_active_dofs: bool = Tr
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   efc_nnz = wp.empty((d.nworld,), dtype=int)
+  contact_order = None
 
   wp.launch(
     _zero_constraint_counts,
@@ -6422,6 +6423,9 @@ def make_constraint(m: types.Model, d: types.Data, update_active_dofs: bool = Tr
             efc_nnz,
           ],
         )
+        if m.opt.deterministic & types.DeterminismType.CONSTRAINT:
+          # The rows are still empty: give them their canonical address before they are filled.
+          contact_order = sort.contact_rows(m, d, efc_nnz)
 
       det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
       direct_compact_contact = use_direct_compact_contact_j(m, d)
@@ -6761,7 +6765,7 @@ def make_constraint(m: types.Model, d: types.Data, update_active_dofs: bool = Tr
     )
 
   if m.opt.deterministic & types.DeterminismType.CONSTRAINT:
-    sort.constraints(m, d, efc_nnz)
+    sort.constraints(m, d, efc_nnz, contact_order)
 
 
 @cache_kernel

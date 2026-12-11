@@ -1609,6 +1609,10 @@ def collision(
 
   incremental = awake_prev is not None
 
+  # The deterministic contact sort moves each contact once when the narrowphase writes to its
+  # buffer. A caller that defers the sort finds the contacts in `d.contact`.
+  contact_buf = sort.contact_buffer(m, d, incremental) if sort_contacts else None
+
   if incremental:
     # Append newly-awakened contacts to d.contact while counting incremental broadphase pairs
     # separately so pass-1 broadphase overflow is preserved.
@@ -1617,7 +1621,7 @@ def collision(
   else:
     d.ncollision.zero_()
     d.nacon.zero_()
-    d_col = d
+    d_col = dataclasses.replace(d, contact=contact_buf) if contact_buf is not None else d
     if m.nflex > 0:
       d.contact.flex.fill_(wp.vec2i(-1, -1))
       d.contact.elem.fill_(wp.vec2i(-1, -1))
@@ -1647,18 +1651,18 @@ def collision(
         m.geom_surfacevel,
         d.geom_xpos,
         d.geom_xquat,
-        d.contact.pos,
-        d.contact.frame,
-        d.contact.geom,
-        d.contact.worldid,
+        d_col.contact.pos,
+        d_col.contact.frame,
+        d_col.contact.geom,
+        d_col.contact.worldid,
         d.naconmax,
         d.nacon,
       ],
-      outputs=[d.contact.surfacevel],
+      outputs=[d_col.contact.surfacevel],
     )
 
   if m.callback.contactfilter:
     m.callback.contactfilter(m, d)
 
   if sort_contacts and (m.opt.deterministic & DeterminismType.CONTACTS):
-    sort.contacts(d)
+    sort.contacts(d, contact_buf, m.flg_surfacevel)
