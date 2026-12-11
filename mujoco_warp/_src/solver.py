@@ -9735,8 +9735,8 @@ def init_context(
 
 
 def _hold_sleeping(m: types.Model, d: types.Data) -> bool:
-  """The world solver solves a sleeping model: it holds the sleeping DOFs at rest."""
-  return bool(m.opt.enableflags & types.EnableBit.SLEEP) and not island.rows_in_island_order(d)
+  """A sleeping model's solve holds the sleeping DOFs at rest (the island solver's too)."""
+  return bool(m.opt.enableflags & types.EnableBit.SLEEP)
 
 
 @dataclasses.dataclass

@@ -1413,30 +1413,44 @@ class IslandSolverTest(parameterized.TestCase):
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
-  # every pair of values
+  # every pair of values but for run_qacc_smooth and sleep
   @parameterized.parameters(
-    (True, ConeType.PYRAMIDAL, True),
-    (False, ConeType.PYRAMIDAL, False),
-    (True, ConeType.ELLIPTIC, False),
-    (False, ConeType.ELLIPTIC, True),
+    (True, ConeType.PYRAMIDAL, True, False),
+    (False, ConeType.PYRAMIDAL, False, True),
+    (True, ConeType.ELLIPTIC, False, True),
+    (False, ConeType.ELLIPTIC, True, False),
   )
-  def test_solve_hessian(self, dense, cone, run_qacc_smooth):
-    """The solver's row functions and Hessian solve take rows in island order as the world's."""
+  def test_solve_hessian(self, dense, cone, run_qacc_smooth, sleep):
+    """The solver's row functions and Hessian solve take rows in island order as the world's.
+
+    Both hold sleeping DOFs at rest.
+    """
     mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
-    m.opt.run_qacc_smooth = run_qacc_smooth
     qpos, qvel = _world_states(mjm, mjd)
+    # a box resting on the floor and the flying box
+    asleep = [mjm.body_treeid[mjm.body(name).id] for name in ("s1", "fly")] if sleep else []
+    if sleep:
+      mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_SLEEP
+      m = mjw.put_model(mjm)
+      for tree in asleep:
+        qvel[:, mjm.tree_dofadr[tree] : mjm.tree_dofadr[tree] + mjm.tree_dofnum[tree]] = 0.0
+    m.opt.run_qacc_smooth = run_qacc_smooth
     rng = np.random.default_rng(0)
     rhs = rng.standard_normal((4, mjm.nv))
     qacc = None
     results = []
     for islands in (False, True):
       _islands(m, islands)
+      # each a sleep cycle of its own (put_data's kinematics resets them)
+      for tree in asleep:
+        mjd.tree_asleep[tree] = tree
       d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
       d.qpos.assign(qpos)
       d.qvel.assign(qvel)
       with mock.patch.object(island, "_DENSE", dense):
         mjw.forward(m, d)
       self.assertEqual(d.island_order, islands)
+      self.assertEqual(d.tree_awake.numpy().all(), not sleep)
       # the same point for both, off the solution so that rows change state
       if qacc is None:
         qacc = d.qacc.numpy() + 0.1 * rng.standard_normal(d.qacc.shape)
