@@ -45,22 +45,21 @@ wp.set_module_options({"enable_backward": True})
 
 @wp.func
 def _next_velocity3(
-  # Model:
-  opt_timestep: wp.array[float],
   # Data in:
   qvel_in: wp.array2d[float],
   qacc_in: wp.array2d[float],
   # In:
   worldid: int,
   dofadr: int,
+  timestep: float,
   # Data out:
   qvel_out: wp.array2d[float],
 ) -> wp.vec3:
   """Writes and returns the next velocities of three consecutive dofs."""
   return wp.vec3(
-    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr, 1.0, qvel_out),
-    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr + 1, 1.0, qvel_out),
-    forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofadr + 2, 1.0, qvel_out),
+    forward.next_velocity(qvel_in, worldid, dofadr, timestep, qacc_in[worldid, dofadr], 1.0, qvel_out),
+    forward.next_velocity(qvel_in, worldid, dofadr + 1, timestep, qacc_in[worldid, dofadr + 1], 1.0, qvel_out),
+    forward.next_velocity(qvel_in, worldid, dofadr + 2, timestep, qacc_in[worldid, dofadr + 2], 1.0, qvel_out),
   )
 
 
@@ -89,12 +88,12 @@ def _advance_state(
   qvel_ang = wp.vec3(0.0, 0.0, 0.0)
 
   if jnttype == JointType.FREE:
-    qvel_lin = _next_velocity3(opt_timestep, qvel_in, qacc_in, worldid, dadr, qvel_out)
-    qvel_ang = _next_velocity3(opt_timestep, qvel_in, qacc_in, worldid, dadr + 3, qvel_out)
+    qvel_lin = _next_velocity3(qvel_in, qacc_in, worldid, dadr, dt, qvel_out)
+    qvel_ang = _next_velocity3(qvel_in, qacc_in, worldid, dadr + 3, dt, qvel_out)
   elif jnttype == JointType.BALL:
-    qvel_ang = _next_velocity3(opt_timestep, qvel_in, qacc_in, worldid, dadr, qvel_out)
+    qvel_ang = _next_velocity3(qvel_in, qacc_in, worldid, dadr, dt, qvel_out)
   else:
-    v = forward.next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dadr, 1.0, qvel_out)
+    v = forward.next_velocity(qvel_in, worldid, dadr, dt, qacc_in[worldid, dadr], 1.0, qvel_out)
     qvel_lin = wp.vec3(v, 0.0, 0.0)
 
   forward.next_position(qpos_in, jnttype, qadr, dt, worldid, qvel_lin, qvel_ang, qpos_out)

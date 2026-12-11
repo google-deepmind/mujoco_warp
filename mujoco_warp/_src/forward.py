@@ -4167,9 +4167,6 @@ _SLEEP_STATE_FIELDS = (
   "qfrc_bias",
   "cacc",
   "cfrc_int",
-  "ncdof",
-  "dof_cdof",
-  "cdof_dof",
   "nxn_awake_tp_count",
   "nxn_awake_tp_id",
   "nxn_awake_tp_prefix",
@@ -4211,14 +4208,9 @@ def _copy_sleep_state():
     qfrc_bias_in: wp.array2d[float],
     cacc_in: wp.array2d[wp.spatial_vector],
     cfrc_int_in: wp.array2d[wp.spatial_vector],
-    ncdof_in: wp.array[int],
-    dof_cdof_in: wp.array2d[int],
-    cdof_dof_in: wp.array2d[int],
     nxn_awake_tp_count_in: wp.array[int],
     nxn_awake_tp_id_in: wp.array2d[int],
     nxn_awake_tp_prefix_in: wp.array2d[int],
-    # In:
-    copy_width: int,
     # Data out:
     ntree_awake_out: wp.array[int],
     nbody_awake_out: wp.array[int],
@@ -4250,9 +4242,6 @@ def _copy_sleep_state():
     qfrc_bias_out: wp.array2d[float],
     cacc_out: wp.array2d[wp.spatial_vector],
     cfrc_int_out: wp.array2d[wp.spatial_vector],
-    ncdof_out: wp.array[int],
-    dof_cdof_out: wp.array2d[int],
-    cdof_dof_out: wp.array2d[int],
     nxn_awake_tp_count_out: wp.array[int],
     nxn_awake_tp_id_out: wp.array2d[int],
     nxn_awake_tp_prefix_out: wp.array2d[int],
@@ -4264,7 +4253,6 @@ def _copy_sleep_state():
       nbody_awake_out[worldid] = nbody_awake_in[worldid]
       nv_awake_out[worldid] = nv_awake_in[worldid]
       time_out[worldid] = time_in[worldid]
-      ncdof_out[worldid] = ncdof_in[worldid]
       nxn_awake_tp_count_out[worldid] = nxn_awake_tp_count_in[worldid]
     if i < qpos_in.shape[1]:
       qpos_out[worldid, i] = qpos_in[worldid, i]
@@ -4299,9 +4287,6 @@ def _copy_sleep_state():
       dof_awake_ind_out[worldid, i] = dof_awake_ind_in[worldid, i]
       cdof_dot_out[worldid, i] = cdof_dot_in[worldid, i]
       qfrc_bias_out[worldid, i] = qfrc_bias_in[worldid, i]
-      dof_cdof_out[worldid, i] = dof_cdof_in[worldid, i]
-    for j in range(i, cdof_dof_in.shape[1], copy_width):
-      cdof_dof_out[worldid, j] = cdof_dof_in[worldid, j]
     if i < nxn_awake_tp_id_in.shape[1]:
       nxn_awake_tp_id_out[worldid, i] = nxn_awake_tp_id_in[worldid, i]
     if i < nxn_awake_tp_prefix_in.shape[1]:
@@ -4331,6 +4316,9 @@ def _copy_state(m: Model, d: Data, d_out: Data):
     src = vars(d)[name]
     if src.size:
       wp.copy(vars(d_out)[name], src)
+  # Sleeping, disabled and unscheduled sensors retain their last measurement.
+  if sleep_enabled or m.has_sensor_history or m.sensor_user_stages or (m.opt.disableflags & DisableBit.SENSOR):
+    wp.copy(d_out.sensordata, d.sensordata)
   if not (m.opt.disableflags & DisableBit.WARMSTART):
     wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
   if skip_smooth:
@@ -4347,7 +4335,7 @@ def _copy_state(m: Model, d: Data, d_out: Data):
     wp.launch(
       _copy_sleep_state(),
       dim=(d.nworld, copy_width),
-      inputs=[vars(d)[name] for name in _SLEEP_STATE_FIELDS] + [copy_width],
+      inputs=[vars(d)[name] for name in _SLEEP_STATE_FIELDS],
       outputs=[vars(d_out)[name] for name in _SLEEP_STATE_FIELDS],
     )
     wp.copy(d_out.M, d.M)

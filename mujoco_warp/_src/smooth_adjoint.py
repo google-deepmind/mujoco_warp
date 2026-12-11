@@ -812,7 +812,7 @@ def _actuator_contract(
   rate, next_activation, signal = float(0.0), float(0.0), control
   if stateful:
     if not (flags & DisableBit.ACTUATION):
-      rate = forward.scalar_act_dot(dyntype, dynprm, control, activation)
+      rate = forward.scalar_act_dot(dyntype, dynprm, control, activation, 0.0)
     next_activation = support.next_act(dt, dyntype, dynprm, actrange, activation, rate, 1.0, actlimited)
     signal = next_activation if actearly else activation
   force, slope = float(0.0), float(0.0)

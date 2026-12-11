@@ -43,8 +43,6 @@ from mujoco_warp._src import smooth_adjoint
 from mujoco_warp._src import smooth_flex_adjoint
 from mujoco_warp._src import smooth_kinematics_adjoint
 from mujoco_warp._src import solver
-from mujoco_warp._src.types import H_ONE_TILE_MAX
-from mujoco_warp._src.types import TILE_SIZE_JTDAJ_DENSE
 from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import ConeType
@@ -60,7 +58,6 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolverType
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
-from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import is_array_spec
 
@@ -296,21 +293,7 @@ def _assert_step_supported(m: Model):
 @wp.kernel(enable_backward=False)
 def _load_rhs(nv: int, adj_qacc: wp.array2d[float], grad_out: wp.array2d[float]):
   worldid, i = wp.tid()
-  grad_out[worldid, i] = adj_qacc[worldid, i] if i < nv else 0.0
-
-
-@cache_kernel
-def _solve_adjoint_cholesky(nv: int):
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(h_in: wp.array3d[float], rhs_in: wp.array2d[float], solution_out: wp.array2d[float]):
-    w = wp.tid()
-    h = wp.tile_load(h_in[w], shape=(nv, nv))
-    wp.tile_cholesky_inplace(h, fill_mode="upper")
-    rhs = wp.tile_load(rhs_in[w], shape=nv, bounds_check=True)
-    solution = wp.tile_cholesky_solve(h, rhs, fill_mode="upper")
-    wp.tile_store(solution_out[w], solution)
-
-  return kernel
+  grad_out[worldid, i] = -adj_qacc[worldid, i] if i < nv else 0.0
 
 
 @event_scope
@@ -326,28 +309,12 @@ def solve_backward(m: Model, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContex
         smooth.solve_m(m, d_bwd, solver_ctx.search, adj_qacc)
     return solver_ctx
   # Recompute constraint forces and states in private scratch, leaving the forward data intact.
-  solver.prepare_hessian(m, d_bwd, solver_ctx)
-  if m.nv <= H_ONE_TILE_MAX:
-    wp.launch_tiled(
-      _solve_adjoint_cholesky(m.nv_pad),
-      dim=d_bwd.nworld,
-      inputs=[solver_ctx.h, adj_qacc],
-      outputs=[solver_ctx.search],
-      block_dim=m.block_dim.update_gradient_cholesky,
-    )
-  else:
-    wp.launch(_load_rhs, dim=(d_bwd.nworld, m.nv_pad), inputs=[m.nv, adj_qacc], outputs=[solver_ctx.grad])
-    # _update_hessian initializes the padded block to the identity.
-    rhs = solver_ctx.grad.reshape((d_bwd.nworld, m.nv_pad, 1))
-    # This helper loads the entire RHS before storing its solution, so reuse the padded buffer.
-    wp.launch_tiled(
-      solver._cholesky_factorize_solve_blocked(TILE_SIZE_JTDAJ_DENSE, m.nv_pad),
-      dim=d_bwd.nworld,
-      inputs=[solver_ctx.h, rhs],
-      outputs=[solver_ctx.hfactor, rhs],
-      block_dim=m.block_dim.update_gradient_cholesky_blocked,
-    )
-    wp.launch(_load_rhs, dim=(d_bwd.nworld, m.nv), inputs=[m.nv, solver_ctx.grad], outputs=[solver_ctx.search])
+  solver_ctx.done.zero_()
+  solver._init_jaref(m, d_bwd, solver_ctx, done=solver_ctx.done)
+  solver._update_efc_force(m, d_bwd, solver_ctx)
+  # The forward helper solves H * search = -grad and handles internal Hessian permutations.
+  wp.launch(_load_rhs, dim=(d_bwd.nworld, m.nv_pad), inputs=[m.nv, adj_qacc], outputs=[solver_ctx.grad])
+  solver.solve_hessian(m, d_bwd, solver_ctx)
   return solver_ctx
 
 
@@ -404,6 +371,10 @@ def _residual_constraint(
       d_bwd.efc.aref,
       d_bwd.efc.force,
       d_bwd.efc.state,
+      d_bwd.map_idof2dof,
+      d_bwd.island_groups.group_idofadr,
+      d_bwd.island_groups.group_dense,
+      d_bwd.island_groups.efc_group if d_bwd.island_order else None,
       lam,
       ctx_Jaref,
     ],
@@ -832,8 +803,11 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     qfrc_actuator=d_out.qfrc_actuator,
     qfrc_smooth=d_out.qfrc_smooth,
     dof_frictionadr=d_out.dof_frictionadr,
-    dof_cdof=d_out.dof_cdof,
-    cdof_dof=d_out.cdof_dof,
+    tree_island=d_out.tree_island,
+    map_dof2idof=d_out.map_dof2idof,
+    map_idof2dof=d_out.map_idof2dof,
+    island_order=d_out.island_order,
+    island_groups=d_out.island_groups,
     ten_J=d_kin.ten_J,
     ten_length=d_kin.ten_length,
     ten_velocity=d_kin.ten_velocity,

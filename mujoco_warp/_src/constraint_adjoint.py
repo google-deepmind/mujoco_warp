@@ -17,6 +17,7 @@
 import warp as wp
 
 from mujoco_warp._src import constraint
+from mujoco_warp._src import island
 from mujoco_warp._src import math
 from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import solver
@@ -105,6 +106,44 @@ def _ball_jacobian_contract(delta: wp.vec3, quat: wp.quat, axis_bar: wp.vec3):
   return -wp.dot(axis, axis_bar)
 
 
+@wp.func
+def _sparse_row(
+  # Data in:
+  efc_J_rownnz_in: wp.array2d[int],
+  efc_J_rowadr_in: wp.array2d[int],
+  # In:
+  group_idofadr_in: wp.array2d[int],
+  group_dense_in: wp.array2d[wp.vec4i],
+  efc_group_in: wp.array2d[int],
+  w: int,
+  row: int,
+) -> tuple[int, int, int]:
+  """Returns the row width, value offset and first island DOF (-1 for ordinary CSR)."""
+  if efc_group_in:
+    group = efc_group_in[w, row]
+    block = group_dense_in[w, group]
+    if block[0] > 0:
+      start = block[1] + (row - block[3]) * island.dense_stride(block[0])
+      return block[0], start, group_idofadr_in[w, group]
+  return efc_J_rownnz_in[w, row], efc_J_rowadr_in[w, row], -1
+
+
+@wp.func
+def _row_dof(
+  # Data in:
+  efc_J_colind_in: wp.array3d[int],
+  map_idof2dof_in: wp.array2d[int],
+  # In:
+  w: int,
+  start: int,
+  idofadr: int,
+  k: int,
+) -> int:
+  if idofadr >= 0:
+    return map_idof2dof_in[w, idofadr + k]
+  return efc_J_colind_in[w, 0, start + k]
+
+
 @cache_kernel
 def constraint_residual(is_sparse: bool, param_grad: bool):
   @wp.kernel(module="unique", enable_backward=False)
@@ -147,7 +186,11 @@ def constraint_residual(is_sparse: bool, param_grad: bool):
     efc_aref_in: wp.array2d[float],
     efc_force_in: wp.array2d[float],
     efc_state_in: wp.array2d[int],
+    map_idof2dof_in: wp.array2d[int],
     # In:
+    group_idofadr_in: wp.array2d[int],
+    group_dense_in: wp.array2d[wp.vec4i],
+    efc_group_in: wp.array2d[int],
     lam: wp.array2d[float],
     ctx_Jaref: wp.array2d[float],
     # Out:
@@ -173,18 +216,18 @@ def constraint_residual(is_sparse: bool, param_grad: bool):
     if st == ConstraintState.SATISFIED:
       return
 
-    # Gather the same dense or CSR row in its original order.
-    count, start = nv, int(0)
+    # Island groups may store a dense block inside the sparse Jacobian.
+    count, start, idofadr = nv, int(0), int(-1)
     if wp.static(is_sparse):
-      count = efc_J_rownnz_in[w, row]
-      start = efc_J_rowadr_in[w, row]
+      count, start, idofadr = _sparse_row(
+        efc_J_rownnz_in, efc_J_rowadr_in, group_idofadr_in, group_dense_in, efc_group_in, w, row
+      )
     Z = float(0.0)
     for k in range(count):
       i, jj = k, float(0.0)
       if wp.static(is_sparse):
-        sid = start + k
-        i = efc_J_colind_in[w, 0, sid]
-        jj = efc_J_in[w, 0, sid]
+        i = _row_dof(efc_J_colind_in, map_idof2dof_in, w, start, idofadr, k)
+        jj = efc_J_in[w, 0, start + k]
       else:
         jj = efc_J_in[w, row, i]
       Z += jj * lam[w, i]
@@ -254,9 +297,8 @@ def constraint_residual(is_sparse: bool, param_grad: bool):
     for k in range(count):
       i, jj = k, float(0.0)
       if wp.static(is_sparse):
-        sid = start + k
-        i = efc_J_colind_in[w, 0, sid]
-        jj = efc_J_in[w, 0, sid]
+        i = _row_dof(efc_J_colind_in, map_idof2dof_in, w, start, idofadr, k)
+        jj = efc_J_in[w, 0, start + k]
       else:
         jj = efc_J_in[w, row, i]
       if jj != 0.0:
@@ -336,7 +378,11 @@ def _tendon_constraint_residual(is_sparse: bool):
     efc_aref_in: wp.array2d[float],
     efc_force_in: wp.array2d[float],
     efc_state_in: wp.array2d[int],
+    map_idof2dof_in: wp.array2d[int],
     # In:
+    group_idofadr_in: wp.array2d[int],
+    group_dense_in: wp.array2d[wp.vec4i],
+    efc_group_in: wp.array2d[int],
     lam: wp.array2d[float],
     Jaref: wp.array2d[float],
     # Out:
@@ -365,14 +411,15 @@ def _tendon_constraint_residual(is_sparse: bool):
     state = efc_state_in[w, row]
     if state == ConstraintState.SATISFIED:
       return
-    count, start = nv, int(0)
+    count, start, idofadr = nv, int(0), int(-1)
     if wp.static(is_sparse):
-      count = efc_J_rownnz_in[w, row]
-      start = efc_J_rowadr_in[w, row]
+      count, start, idofadr = _sparse_row(
+        efc_J_rownnz_in, efc_J_rowadr_in, group_idofadr_in, group_dense_in, efc_group_in, w, row
+      )
     projected_adjoint = float(0.0)
     for k in range(count):
       if wp.static(is_sparse):
-        i = efc_J_colind_in[w, 0, start + k]
+        i = _row_dof(efc_J_colind_in, map_idof2dof_in, w, start, idofadr, k)
         value = efc_J_in[w, 0, start + k]
       else:
         i = k
@@ -510,6 +557,10 @@ def tendon_constraint_backward(m: Model, d: Data, lam: wp.array, Jaref: wp.array
       d.efc.aref,
       d.efc.force,
       d.efc.state,
+      d.map_idof2dof,
+      d.island_groups.group_idofadr,
+      d.island_groups.group_dense,
+      d.island_groups.efc_group if d.island_order else None,
       lam,
       Jaref,
     ],
@@ -633,13 +684,13 @@ def contact_force_contract(
           tj = _row_jaref_spatial(A, V, fm, j, 0.0, b_t, 0.0, 0.0) * _friction(fric, j - 1)
           TT += tj * tj
       T = wp.sqrt(wp.max(TT, MJ_MINVAL * MJ_MINVAL))
-      fn = solver._eval_elliptic_middle(N, T, D0, mu, 0.0, True)[0]
+      fn = solver.eval_elliptic_middle(N, T, D0, mu, 0.0, True)[0]
       phi += fn * force_bar[0]
       for j in range(1, _MAXCONDIM):
         if j < condim:
           frij = _friction(fric, j - 1)
           uj = _row_jaref_spatial(A, V, fm, j, 0.0, b_t, 0.0, 0.0)
-          fj = solver._eval_elliptic_middle(N, T, D0, mu, uj * frij * frij, False)[0]
+          fj = solver.eval_elliptic_middle(N, T, D0, mu, uj * frij * frij, False)[0]
           phi += fj * force_bar[j]
     else:  # bottom zone / frictionless: each row force = -D_row * Jaref_row
       f0 = -D0 * _row_jaref_spatial(A, V, fm, 0, k, b, imp, pos)

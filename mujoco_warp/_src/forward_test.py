@@ -1873,6 +1873,40 @@ class ForwardTest(parameterized.TestCase):
     np.testing.assert_allclose(d.act.numpy()[0, 0], np.cos(2 * np.pi * frequency * t_next), atol=1e-3)
     np.testing.assert_allclose(d.act.numpy()[0, 1], np.sin(2 * np.pi * frequency * t_next), atol=1e-3)
 
+  @parameterized.parameters(1, 2)
+  def test_step_out_of_place_disabled_sensors(self, nworld):
+    """Disabled sensors retain the input measurement while history still advances."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".01"><flag sensor="disable"/></option>
+        <worldbody><body><joint name="j" type="slide"/><geom size=".1"/></body></worldbody>
+        <sensor><jointpos joint="j" nsample="4" delay=".02"/></sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    readings = np.array([[2.0], [-3.0]], dtype=np.float32)[:nworld]
+    d.sensordata.assign(readings)
+    d.qpos.assign(readings * 0.1)
+    out.sensordata.fill_(wp.inf)
+    out.history.fill_(wp.inf)
+    mjw.step(m, d, out)
+    np.testing.assert_array_equal(d.sensordata.numpy(), readings)
+    for world in range(nworld):
+      native = mujoco.MjData(mjm)
+      native.qpos[:] = d.qpos.numpy()[world]
+      native.sensordata[:] = readings[world]
+      native.history[:] = d.history.numpy()[world]
+      mujoco.mj_step(mjm, native)
+      np.testing.assert_array_equal(out.sensordata.numpy()[world], native.sensordata)
+      np.testing.assert_allclose(out.history.numpy()[world], native.history, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.sensordata.numpy()))
+
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast", "discrete"), mode=("contacts", "warmstart"))
   def test_step_out_of_place(self, nworld, integrator, mode):
     """Fresh and reused outputs retain inputs to skipped forward stages."""
@@ -2028,9 +2062,6 @@ class ForwardTest(parameterized.TestCase):
       "tree_awake",
       "body_awake",
       "nv_awake",
-      "ncdof",
-      "dof_cdof",
-      "cdof_dof",
       "nacon",
       "nefc",
     )

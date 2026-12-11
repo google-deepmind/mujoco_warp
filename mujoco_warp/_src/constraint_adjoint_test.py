@@ -36,7 +36,9 @@ class ConstraintAdjointTest(parameterized.TestCase):
     self.addCleanup(setattr, wp, "sqrt", wp.sqrt)
 
   def _check_gradient(self, mjm, m, d, field):
-    out = mjw.make_data(mjm, nworld=d.nworld, naconmax=d.naconmax, njmax=d.njmax)
+    out = mjw.make_data(
+      mjm, nworld=d.nworld, naconmax=d.naconmax, njmax=d.njmax, njmax_nnz=d.efc.J.shape[2] if m.is_sparse else None
+    )
     out.qvel.fill_(wp.inf)
     seed = np.linspace(0.2, 0.8, m.nv, dtype=np.float32)[None] * np.arange(1, d.nworld + 1, dtype=np.float32)[:, None]
     bc = mjw.create_backward_context(m, d)
@@ -85,6 +87,37 @@ class ConstraintAdjointTest(parameterized.TestCase):
     if d.nworld == 2:
       self.assertFalse(np.allclose(*actual))
       self.assertFalse(np.allclose(*out.qvel.numpy()))
+    return out
+
+  @parameterized.parameters(1, 2)
+  def test_island_friction(self, nworld):
+    """Read both sparse and dense groups in an island-ordered Jacobian."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" solver="Newton" jacobian="sparse" tolerance="1e-12"/>
+        <worldbody>
+          <replicate count="41" offset=".2 0 0">
+            <body>
+              <joint type="slide" axis="1 0 0" frictionloss="1"/>
+              <geom size=".05" mass="1" contype="0" conaffinity="0"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=48,
+      njmax_nnz=384,
+    )
+    velocities = np.linspace(0.0001, 0.0004, m.nv, dtype=np.float32)[None, :]
+    d.qvel.assign(velocities * np.array([[1.0], [-2.0]], dtype=np.float32)[:nworld])
+    out = self._check_gradient(mjm, m, d, "qvel")
+    self.assertTrue(out.island_order)
+    nnz = out.efc.J_rownnz.numpy()[0, : out.nefc.numpy()[0]]
+    self.assertTrue(np.any(nnz == 0))
+    self.assertTrue(np.any(nnz > 0))
 
   @parameterized.product(
     nworld=(1, 2),
