@@ -940,6 +940,9 @@ def _emit_ccd_contacts(
     )
 
 
+# 1-stage fused convex CCD
+
+
 @cache_kernel
 def _ccd_contact_evaluator(
   geomtype1: int,
@@ -1442,6 +1445,9 @@ def ccd_kernel_builder(
   return ccd_kernel
 
 
+# 2-stage split convex CCD (GJK -> EPA/MultiCCD)
+
+
 @cache_kernel
 def _gjk_pair_evaluator(
   geomtype1: int,
@@ -1609,6 +1615,7 @@ def _gjk_pair_evaluator(
       if qid >= naccdmax_in:
         report_ccd_overflow(naccdmax_in, worldid, overflow_out)
       else:
+        # Keep packed GJKResult fields mirrored with eval_epa_pair unpack.
         epa_collisionid_out[qid] = collisionid
         raw_bucket = bucket if needs_epa else -(bucket + 1)
         epa_meta_out[qid] = wp.vec4i(raw_bucket, gjk_result.dim, geom1.index, geom2.index)
@@ -2015,6 +2022,7 @@ def _epa_pair_evaluator(
     nacon_out: wp.array[int],
     overflow_out: wp.array[int],
   ):
+    # Keep unpacked GJKResult fields mirrored with eval_gjk_pair pack.
     gjk_result = GJKResult()
     gjk_result.separated = False
     gjk_result.dist = epa_dist_in[qid]
@@ -2439,6 +2447,9 @@ def _epa_kernel_builder(
   return epa_kernel
 
 
+# Block-aligned bucket packing for convex CCD
+
+
 @wp.func
 def _convex_pair_bucket(geom_type: wp.array[int], candidate: wp.vec2i, eligible: wp.uint64) -> int:
   # Inline upper_trid_index since math.upper_trid_index is a plain Python host helper.
@@ -2543,6 +2554,9 @@ def _scatter_convex_pairs(active_buckets: tuple[int, ...]):
         packed_out[base + local_rank] = index
 
   return _scatter_kernel
+
+
+# Scratch allocation and narrowphase dispatch
 
 
 def _pair_count(m: Model, p1: int, p2: int) -> Tuple[int, int]:
@@ -2770,9 +2784,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     return
 
   if use_packed:
-    # Zero on every call because ctx is reused across steps; bucket_offsets is
-    # reused in place as (1) per-bucket counts, (2) exclusive-scan write cursors,
-    # and (3) final CSR offsets after scatter advances each cursor to its end.
+    # Zero on every call because ctx is reused across steps; bucket_offsets holds
+    # per-bucket counts, then exclusive-scan write cursors, then final CSR offsets
+    # after scatter advances each cursor to its end.
     ctx.bucket_offsets.zero_()
     pack_block_dim = 1 if d.ncollision.device.is_cpu else _PACK_BLOCK_DIM
     num_blocks = (d.naconmax + pack_block_dim - 1) // pack_block_dim
@@ -2860,6 +2874,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         ctx.collision_pair,
         ctx.collision_pairid,
         ctx.collision_worldid,
+        # Unused non-None placeholder when packed buffers are not allocated.
         ctx.packed_candidate_indices if use_packed else ctx.nccd,
         ctx.bucket_offsets if use_packed else ctx.nccd,
         ctx.bucket_block_offsets if use_packed else ctx.nccd,
@@ -3099,6 +3114,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         ctx.multiccd_face1,
         ctx.multiccd_face2,
         ctx.nccd,
+        # Unused non-None placeholder when packed buffers are not allocated.
         ctx.packed_candidate_indices if use_packed else ctx.nccd,
         ctx.bucket_offsets if use_packed else ctx.nccd,
         ctx.bucket_block_offsets if use_packed else ctx.nccd,
