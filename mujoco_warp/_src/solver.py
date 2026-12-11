@@ -5849,7 +5849,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
           continue
         tj = ti
         # the chained panel task of this threadblock just stored what this task loads
-        _syncthreads()
+        tile_sync()
       elif task == npanel:
         if not chained:
           continue
