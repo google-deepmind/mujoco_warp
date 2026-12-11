@@ -3421,6 +3421,44 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
 
+  def test_solve_ld_diag_sleeping_dofs(self):
+    """smooth.solve_LD_diag zeros sleeping DOFs and matches diagonal solve on awake DOFs."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body pos="0 0 0.5">
+            <joint type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="2.0"/>
+          </body>
+          <body pos="0.5 0 0.5">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size="0.1" mass="4.0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    self.assertEqual(d.qLD.shape[1], 0)
+    mjw.forward(m, d)
+
+    # Sleep tree 0 in world 0 and tree 1 in world 1; keep the other tree awake.
+    d.tree_awake.assign(np.array([[0, 1], [1, 0]], dtype=np.int32))
+    y = wp.array(np.array([[3.0, -5.0], [7.0, 11.0]], dtype=np.float32))
+    x = wp.full((2, m.nv), wp.inf, dtype=float)
+    smooth.solve_LD(m, d, d.qLD, d.qLDiagInv, x, y)
+
+    x_np = x.numpy()
+    expected = d.qLDiagInv.numpy() * y.numpy()
+    self.assertEqual(x_np[0, 0], 0.0)
+    np.testing.assert_allclose(x_np[0, 1], expected[0, 1], atol=1e-6)
+    np.testing.assert_allclose(x_np[1, 0], expected[1, 0], atol=1e-6)
+    self.assertEqual(x_np[1, 1], 0.0)
+
 
 if __name__ == "__main__":
   wp.init()

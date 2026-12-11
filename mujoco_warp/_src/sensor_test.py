@@ -30,6 +30,7 @@ from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import Stage
 
 # tolerance for difference between MuJoCo and MJWarp calculations - mostly
 # due to float precision
@@ -1585,7 +1586,7 @@ class SensorTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(xml=xml)
 
     def my_sensor(m, d, stage):
-      if stage == 1:  # VEL
+      if stage == Stage.VEL:
         wp.launch(_set_sensordata, dim=(d.nworld,), outputs=[d.sensordata])
 
     m.callback.sensor = my_sensor
