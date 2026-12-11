@@ -437,16 +437,18 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
             tj = w * 64 + ctz64(m)
             m = m & (m - wp.uint64(1))
             j = tj * block_size
-            # Pad one column in shared memory for an odd stride to avoid bank conflicts on B'.
-            # Safe with bounds_check=False because tj > tk leaves a following row in contiguous
-            # row-major U_out when tj == ntiles - 1; the extra column is dropped via tile_view.
-            R_kj_wide = wp.tile_load(
+            # The transposed operand sits in a tile one column wider: with an odd row stride the
+            # threads of a warp read distinct shared-memory banks.
+            R_kj_reg = wp.tile_load(
               U_out,
-              shape=(block_size, block_size_pad),
+              shape=(block_size, block_size),
               offset=(k, j),
-              storage="shared",
+              storage="register",
               bounds_check=False,
+              aligned=True,
             )
+            R_kj_wide = wp.tile_empty(shape=(block_size, block_size_pad), dtype=float, storage="shared")
+            wp.tile_assign(R_kj_wide, R_kj_reg)
             R_kj_tile = wp.tile_view(R_kj_wide, shape=(block_size, block_size), offset=(0, 0))
             wp.tile_matmul(R_kj_tile, wp.tile_transpose(R_kj_tile), A_kk_tile, alpha=-1.0)
 
@@ -487,14 +489,18 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
                   bounds_check=False,
                   aligned=True,
                 )
-                # Odd shared-memory stride avoids bank conflicts on the transposed right operand.
-                R_kj_wide = wp.tile_load(
+                # The transposed operand sits in a tile one column wider: with an odd row stride the
+                # threads of a warp read distinct shared-memory banks.
+                R_kj_reg = wp.tile_load(
                   U_out,
-                  shape=(block_size, block_size_pad),
+                  shape=(block_size, block_size),
                   offset=(k, j),
-                  storage="shared",
+                  storage="register",
                   bounds_check=False,
+                  aligned=True,
                 )
+                R_kj_wide = wp.tile_empty(shape=(block_size, block_size_pad), dtype=float, storage="shared")
+                wp.tile_assign(R_kj_wide, R_kj_reg)
                 R_kj_tile = wp.tile_view(R_kj_wide, shape=(block_size, block_size), offset=(0, 0))
                 wp.tile_matmul(
                   R_ij_tile,
