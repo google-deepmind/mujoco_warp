@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for render utility functions."""
 
+import os
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -42,6 +44,16 @@ _CAMERA_TEST_XML = """
     <camera name="cam3" pos="3 0 2" xyaxes="0 1 0 -0.6 0 0.8" resolution="16 16" output="rgb depth"/>
     <geom type="plane" size="5 5 0.1"/>
     <geom type="sphere" size="0.5" pos="0 0 1"/>
+  </worldbody>
+</mujoco>
+"""
+
+# A camera with Kannala-Brandt lens distortion at the origin, looking along +y.
+_LENS_DISTORTION_XML = """
+<mujoco>
+  <worldbody>
+    <camera pos="0 0 0" xyaxes="1 0 0 0 0 1" fovy="{fovy}" projection="fisheye" distortion="{coef}"/>
+    <geom type="sphere" size="0.1" pos="0 2 0"/>
   </worldbody>
 </mujoco>
 """
@@ -109,6 +121,79 @@ class RenderUtilTest(parameterized.TestCase):
       np.allclose(np.array(ortho_offset), [0.0, 0.0, 0.0]),
       "orthographic offset should vary with pixel position",
     )
+
+  @parameterized.named_parameters(
+    ("equidistant", 90.0, "0 0 0 0", False),
+    ("barrel", 90.0, "-0.05 0.01 -0.002 0.0005", False),
+    ("pincushion", 90.0, "0.1 0.02 0 0", False),
+    ("behind_image_plane", 120.0, "0 0 0 0", False),
+    ("fold_over", 90.0, "-0.5 0 0 0", True),
+  )
+  def test_kannala_brandt_rays(self, fovy: float, coef: str, fold_over: bool):
+    """Rays of a Kannala-Brandt camera are imaged at the centers of their pixels."""
+    width, height = 16, 12
+    mjm = mujoco.MjModel.from_xml_string(_LENS_DISTORTION_XML.format(fovy=fovy, coef=coef))
+    rc = mjw.create_render_context(mjm, cam_res=(width, height))
+    self.assertTrue(rc.has_lens_distortion)
+    ray_tiled = rc.ray.numpy().astype(np.float64)
+    ray = np.zeros((height, width, 3), dtype=np.float64)
+    tile_rows = render_util.TILE_ROWS[rc.backend]
+    for rayid_local in range(width * height):
+      px, py, _ = render_util.tile_pixel(rayid_local, width, height, tile_rows)
+      ray[py, px] = ray_tiled[rayid_local]
+
+    # normalized image coordinates of the pixel centers, with y up
+    half_height = np.tan(0.5 * np.deg2rad(fovy))
+    half_width = half_height * width / height
+    x, y = np.meshgrid(
+      half_width * (2.0 * (np.arange(width) + 0.5) / width - 1.0),
+      half_height * (1.0 - 2.0 * (np.arange(height) + 0.5) / height),
+    )
+
+    def kannala_brandt_radius(theta):
+      k = mjm.cam_distortion[0].astype(np.float64)
+      theta2 = theta * theta
+      return theta * (1.0 + theta2 * (k[0] + theta2 * (k[1] + theta2 * (k[2] + theta2 * k[3]))))
+
+    # pixels see a ray up to the radius where the image folds over itself: the
+    # largest radius reached while the radius increases with the angle
+    radius = kannala_brandt_radius(np.linspace(0.0, np.pi, 100001))
+    decreasing = np.nonzero(np.diff(radius) <= 0.0)[0]
+    self.assertEqual(decreasing.size > 0, fold_over)
+    radius_max = radius[decreasing[0]] if fold_over else radius[-1]
+    valid = np.hypot(x, y) < radius_max
+    self.assertEqual(bool(np.all(valid)), not fold_over)
+    self.assertTrue(np.any(valid))
+    np.testing.assert_array_equal(ray[~valid], 0.0)
+    ray = ray[valid]
+    np.testing.assert_allclose(np.linalg.norm(ray, axis=-1), 1.0, atol=1e-6)
+
+    # image the rays with the Kannala-Brandt model
+    ray_xy = np.linalg.norm(ray[:, :2], axis=-1)
+    radius = kannala_brandt_radius(np.arctan2(ray_xy, -ray[:, 2]))
+    np.testing.assert_allclose(radius * ray[:, 0] / ray_xy, x[valid], atol=1e-5, err_msg="x")
+    np.testing.assert_allclose(radius * ray[:, 1] / ray_xy, y[valid], atol=1e-5, err_msg="y")
+
+  def test_lens_distortion_context(self):
+    """The render context flags lens distortion for the active cameras only."""
+    mjm = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <camera name="pinhole"/>
+        <camera name="fisheye" projection="fisheye" distortion="0.1"/>
+        <geom type="sphere" size="0.1" pos="0 0 -1"/>
+      </worldbody>
+    </mujoco>
+    """)
+    self.assertTrue(mjw.create_render_context(mjm, cam_res=(8, 8)).has_lens_distortion)
+    self.assertTrue(mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["fisheye"]).has_lens_distortion)
+    self.assertFalse(mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["pinhole"]).has_lens_distortion)
+
+    # perspective lens distortion is not implemented yet
+    mjm.cam_projection[1] = int(types.ProjectionType.PERSPECTIVE)
+    mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["pinhole"])
+    with self.assertRaisesRegex(NotImplementedError, "perspective lens distortion"):
+      mjw.create_render_context(mjm, cam_res=(8, 8))
 
   def test_get_segmentation(self):
     """Tests that get_segmentation extracts MuJoCo-style typed IDs."""
@@ -337,6 +422,83 @@ class RenderUtilTest(parameterized.TestCase):
     rc = mjw.create_render_context(mjm, render_rgb=True, render_depth=True, use_textures=True)
     self.assertTrue(rc.use_textures, "use_textures")
     self.assertEqual(rc.textures.shape, (mjm.ntex,), "textures")
+
+  def test_splat_transmittance_configuration(self):
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera/>
+          <geom size="0.1"/>
+        </worldbody>
+      </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(mjm)
+    self.assertEqual(rc.splat_min_transmittance, 0.005)
+    self.assertEqual(rc.splat_depth_transmittance_threshold, 0.1)
+
+    rc = mjw.create_render_context(
+      mjm,
+      splat_min_transmittance=np.float32(0.01),
+      splat_depth_transmittance_threshold=np.float32(0.25),
+    )
+    self.assertAlmostEqual(rc.splat_min_transmittance, 0.01)
+    self.assertAlmostEqual(rc.splat_depth_transmittance_threshold, 0.25)
+    self.assertIsInstance(rc.splat_min_transmittance, float)
+    self.assertIsInstance(rc.splat_depth_transmittance_threshold, float)
+
+    for parameter in ("splat_min_transmittance", "splat_depth_transmittance_threshold"):
+      for value in (-0.1, 0.0, 1.0, 1.1, np.nan, np.inf):
+        with self.subTest(parameter=parameter, value=value):
+          with self.assertRaisesRegex(ValueError, "strictly between 0 and 1"):
+            mjw.create_render_context(mjm, **{parameter: value})
+
+    with self.assertRaisesRegex(ValueError, "greater than or equal to"):
+      mjw.create_render_context(
+        mjm,
+        splat_min_transmittance=0.2,
+        splat_depth_transmittance_threshold=0.1,
+      )
+
+  def test_texture_by_reference(self):
+    """A by-reference texture uploads the same pixels as its eager compile."""
+    path = os.path.join(os.path.dirname(test_data.__file__), "mug", "mug.xml")
+    mjm = mujoco.MjModel.from_xml_path(path)
+    spec = mujoco.MjSpec.from_file(path)
+    spec.compiler.passthrough = mujoco.mjtPassthrough.mjPASSTHROUGH_TEXTURES
+    mjm_ref = spec.compile()
+    self.assertEqual(mjm_ref.tex_adr[0], -1, "tex_adr")
+    self.assertEqual(mjm_ref.ntexdata, 0, "ntexdata")
+
+    np.testing.assert_array_equal(render_util.texture_pixels(mjm_ref, 0), render_util.texture_pixels(mjm, 0))
+    tex, tex_ref = render_util.create_warp_texture(mjm, 0), render_util.create_warp_texture(mjm_ref, 0)
+    self.assertEqual((tex_ref.width, tex_ref.height), (tex.width, tex.height), "texture size")
+    data, data_ref = (np.zeros((tex.height, tex.width, 4), dtype=np.float32) for _ in range(2))
+    tex.copy_to(data)
+    tex_ref.copy_to(data_ref)
+    self.assertGreater(np.count_nonzero(data), 0, "texture data")
+    np.testing.assert_array_equal(data_ref, data)
+
+    rc = mjw.create_render_context(mjm_ref, render_rgb=True, use_textures=True)
+    self.assertEqual(rc.textures.shape, (mjm.ntex,), "textures")
+
+    # a file that cannot be loaded raises with the error text
+    mjm_missing = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <compiler passthrough="textures"/>
+      <asset>
+        <texture name="tex" type="2d" file="/nonexistent/missing.png"/>
+        <material name="mat" texture="tex"/>
+      </asset>
+      <worldbody>
+        <camera pos="0 -3 2" xyaxes="1 0 0 0 0.6 0.8"/>
+        <geom type="sphere" size="0.5" material="mat"/>
+      </worldbody>
+    </mujoco>
+    """)
+    with self.assertRaisesRegex(ValueError, "missing.png"):
+      mjw.create_render_context(mjm_missing, cam_res=(16, 16), use_textures=True)
 
   def test_render_context_lighting_flags(self):
     mjm, _, _, _ = test_data.fixture(

@@ -18,6 +18,7 @@ import warp as wp
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import forward
+from mujoco_warp._src import passive
 from mujoco_warp._src import sensor
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
@@ -29,6 +30,7 @@ from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import mat66
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -37,8 +39,15 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 def _qfrc_eulerdamp(
   # Model:
   opt_timestep: wp.array[float],
+  jnt_actuatorid: wp.array[int],
+  dof_jntid: wp.array[int],
   dof_damping: wp.array2d[float],
   dof_dampingpoly: wp.array2d[wp.vec2],
+  actuator_trntype: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_damping: wp.array2d[float],
+  actuator_dampingpoly: wp.array2d[wp.vec2],
+  actuator_gear: wp.array2d[wp.spatial_vector],
   # Data in:
   qvel_in: wp.array2d[float],
   qacc_in: wp.array2d[float],
@@ -48,12 +57,45 @@ def _qfrc_eulerdamp(
   worldid, dofid = wp.tid()
   timestep = opt_timestep[worldid % opt_timestep.shape[0]]
 
-  damping = dof_damping[worldid % dof_damping.shape[0], dofid]
-  dpoly = dof_dampingpoly[worldid % dof_dampingpoly.shape[0], dofid]
+  damping, dpoly = util_misc.dof_damping_total(
+    jnt_actuatorid,
+    dof_jntid,
+    dof_damping,
+    dof_dampingpoly,
+    actuator_trntype,
+    actuator_trnid,
+    actuator_damping,
+    actuator_dampingpoly,
+    actuator_gear,
+    worldid,
+    dofid,
+  )
   v = qvel_in[worldid, dofid]
 
   damp_deriv = util_misc._poly_force_deriv(damping, dpoly, v, 1)
   qfrc_out[worldid, dofid] += timestep * damp_deriv * qacc_in[worldid, dofid]
+
+
+@wp.kernel
+def _mul_qLU(
+  # Model:
+  D_rownnz: wp.array[int],
+  D_rowadr: wp.array[int],
+  D_colind: wp.array[int],
+  # Data in:
+  qLU_in: wp.array2d[float],
+  # In:
+  vec: wp.array2d[float],
+  # Out:
+  res: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  rowadr = D_rowadr[dofid]
+  val = float(0.0)
+  for k in range(D_rownnz[dofid]):
+    adr = rowadr + k
+    val += qLU_in[worldid, adr] * vec[worldid, D_colind[adr]]
+  res[worldid, dofid] = val
 
 
 @wp.kernel
@@ -85,12 +127,15 @@ def discrete_acc(m: Model, d: Data, qacc: wp.array2d[float]):
     d: The data object containing the current state and output arrays.
     qacc: Acceleration.
   """
+  if m.opt.enableflags & EnableBit.IPC:
+    raise ValueError("discrete inverse dynamics is not supported with flag ipc")
+
   qfrc = wp.empty((d.nworld, m.nv), dtype=float)
 
   if m.opt.integrator == IntegratorType.RK4:
     raise NotImplementedError("discrete inverse dynamics is not supported by RK4 integrator")
   elif m.opt.integrator == IntegratorType.EULER:
-    if m.opt.disableflags & DisableBit.EULERDAMP:
+    if m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER):
       wp.copy(qacc, d.qacc)
       return
 
@@ -105,14 +150,45 @@ def discrete_acc(m: Model, d: Data, qacc: wp.array2d[float]):
     wp.launch(
       _qfrc_eulerdamp,
       dim=(d.nworld, m.nv),
-      inputs=[m.opt.timestep, m.dof_damping, m.dof_dampingpoly, d.qvel, d.qacc],
+      inputs=[
+        m.opt.timestep,
+        m.jnt_actuatorid,
+        m.dof_jntid,
+        m.dof_damping,
+        m.dof_dampingpoly,
+        m.actuator_trntype,
+        m.actuator_trnid,
+        m.actuator_damping,
+        m.actuator_dampingpoly,
+        m.actuator_gear,
+        d.qvel,
+        d.qacc,
+      ],
       outputs=[qfrc],
     )
+  elif m.opt.integrator == IntegratorType.IMPLICIT:
+    # set qLU = M - dt * qDeriv, in scratch: d.qLU holds the forward factorization
+    qLU = wp.empty((d.nworld, m.nD), dtype=float)
+    free_block = wp.empty((d.nworld, m.body_freeadr.size), dtype=mat66)
+    forward.implicit_qlu(m, d, qLU, free_block)
+
+    # set qfrc = qLU * qacc
+    wp.launch(
+      _mul_qLU,
+      dim=(d.nworld, m.nv),
+      inputs=[m.D_rownnz, m.D_rowadr, m.D_colind, qLU, d.qacc],
+      outputs=[qfrc],
+    )
+    forward.implicit_free_body(m, d, free_block, d.qacc, qfrc, solve=False)
   elif m.opt.integrator == IntegratorType.IMPLICITFAST:
     qDeriv = wp.empty((d.nworld, m.nC), dtype=float)
-    derivative.deriv_smooth_vel(m, d, qDeriv)
+    free_block = wp.empty((d.nworld, m.body_freeadr.size), dtype=mat66)
+    derivative.deriv_smooth_vel(m, d, qDeriv, free_block)
     mul_m(m, d, qfrc, d.qacc, M=qDeriv)
-    smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, qacc, qfrc)
+
+    # standalone free bodies: overwrite block rows with the unsymmetric local product,
+    # including the bias (gyroscopic) derivative
+    forward.implicit_free_body(m, d, free_block, d.qacc, qfrc, solve=False)
   elif m.opt.integrator == IntegratorType.DISCRETE:
     # Under discrete, qacc is already the discrete step map: INVDISCRETE is implied.
     wp.copy(qacc, d.qacc)
@@ -178,12 +254,26 @@ def inv_constraint(m: Model, d: Data):
 def inverse(m: Model, d: Data):
   """Inverse dynamics."""
   forward.check_discrete(m)
+  energy = m.opt.enableflags & EnableBit.ENERGY
+  sensor_disabled = m.opt.disableflags & DisableBit.SENSOR
+
   forward.fwd_position(m, d)
   sensor.sensor_pos(m, d)
-  forward.fwd_velocity(m, d)
-  sensor.sensor_vel(m, d)
+  if energy and (m.sensor_e_potential == 0 or sensor_disabled):  # not computed by sensor
+    sensor.energy_pos(m, d)
 
   is_discrete = m.opt.integrator == IntegratorType.DISCRETE
+  efm_con = passive.build_efm_contact(m, d) if is_discrete and passive.flex_passive_contact(m) else None
+  forward.fwd_velocity(
+    m,
+    d,
+    skip_com_vel=forward.needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP),
+    efm_con=efm_con,
+  )
+  sensor.sensor_vel(m, d)
+  if energy and (m.sensor_e_kinetic == 0 or sensor_disabled):  # not computed by sensor
+    sensor.energy_vel(m, d)
+
   invdiscrete = (m.opt.enableflags & EnableBit.INVDISCRETE) or is_discrete
   if invdiscrete:
     # save discrete-time qacc and compute continuous-time qacc
@@ -200,8 +290,8 @@ def inverse(m: Model, d: Data):
   sensor.sensor_acc(m, d)
 
   if is_discrete:
-    derivative.eff_mul_m(m, d, d.qfrc_inverse, d.qacc)
-    forward._launch_discrete_free_gyro(m, d, d.qfrc_inverse, d.qacc, True)
+    derivative.eff_mul_m(m, d, d.qfrc_inverse, d.qacc, efm_con=efm_con)
+    forward.launch_discrete_free_gyro(m, d, d.qfrc_inverse, d.qacc, True, efm_con=efm_con)
     wp.launch(
       _qfrc_inverse_discrete,
       dim=(d.nworld, m.nv),
