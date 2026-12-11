@@ -1786,8 +1786,8 @@ _MERGE = True
 MERGE_NV = 32
 # models of up to MIN_NV DOFs are one group, the world solver's problem
 MIN_NV = MERGE_NV
-# models of more DOFs keep the world solver: islands merged into hundreds of DOFs are each solved
-# by one block, far slower than the world solver's factorization over many blocks
+# models of more DOFs keep the world solver: an island of hundreds of DOFs is solved by one block,
+# far slower than the world solver's factorization over many blocks
 MAX_NV = 256
 
 

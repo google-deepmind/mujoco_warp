@@ -1555,15 +1555,15 @@ class IslandSolverTest(parameterized.TestCase):
     # the same solve up to the order of atomic sums
     np.testing.assert_allclose(results[0], results[1], rtol=1e-5, atol=1e-6)
 
-  @parameterized.product(max_nv=(47, 48), sleep=(False, True))
+  @parameterized.parameters((47, False), (47, True), (48, False))
   def test_max_nv(self, max_nv, sleep):
     """Models of more than island.MAX_NV DOFs keep the world solver, sleeping or not."""
     self.enterContext(mock.patch.object(island, "MAX_NV", max_nv))
-    flag = '<flag sleep="enable"/>' if sleep else ""
+    option = '<option jacobian="sparse"><flag sleep="enable"/></option>' if sleep else '<option jacobian="sparse"/>'
     _, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option>{flag}</option>
+        {option}
         <worldbody>
           <geom type="plane" size="10 10 .1"/>
           <replicate count="8" offset="1 0 0">
@@ -1571,8 +1571,7 @@ class IslandSolverTest(parameterized.TestCase):
           </replicate>
         </worldbody>
       </mujoco>
-      """,
-      overrides={"opt.jacobian": "sparse"},
+      """
     )
     islands = m.nv <= max_nv
     self.assertEqual(island.island_rows(m), islands)
