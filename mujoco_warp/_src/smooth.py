@@ -14,7 +14,7 @@
 # ==============================================================================
 
 
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 import warp as wp
 
@@ -1753,249 +1753,166 @@ def crb(m: Model, d: Data):
   )
 
 
-# Shared-memory budget for fused com_pos + crb (32 KB = 8192 float32 entries).
-_SMEM_COM_CRB_MAX_FLOATS = 8192
-
-
 @wp.func_native(snippet="WP_TILE_SYNC();")
 def _com_crb_sync():
   pass
 
 
-@wp.func_native(snippet="tile.data.ptr[idx] = val;")
-def _com_crb_set_vec3(tile: Any, idx: int, val: wp.vec3):
-  pass
+@wp.kernel(module="unique", enable_backward=False)
+def _com_pos_crb_fused(
+  # Model:
+  body_rootid: wp.array[int],
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  body_inertia: wp.array2d[wp.vec3],
+  jnt_type: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  jnt_bodyid: wp.array[int],
+  jnt_actuatorid: wp.array[int],
+  dof_bodyid: wp.array[int],
+  dof_jntid: wp.array[int],
+  dof_parentid: wp.array[int],
+  dof_armature: wp.array2d[float],
+  actuator_trntype: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_armature: wp.array2d[float],
+  actuator_gear: wp.array2d[wp.spatial_vector],
+  M_rownnz: wp.array[int],
+  M_rowadr: wp.array[int],
+  body_subtreenum: wp.array[int],
+  # Data in:
+  xquat_in: wp.array2d[wp.quat],
+  xipos_in: wp.array2d[wp.vec3],
+  xiquat_in: wp.array2d[wp.quat],
+  xanchor_in: wp.array2d[wp.vec3],
+  xaxis_in: wp.array2d[wp.vec3],
+  # Data out:
+  subtree_com_out: wp.array2d[wp.vec3],
+  cdof_out: wp.array2d[wp.spatial_vector],
+  cinert_out: wp.array2d[vec10],
+  crb_out: wp.array2d[vec10],
+  M_out: wp.array2d[float],
+):
+  worldid, tid = wp.tid()
+  nbody = body_rootid.shape[0]
+  njnt = jnt_type.shape[0]
+  nv = dof_bodyid.shape[0]
+  BD = wp.block_dim()
 
+  mass_id = worldid % body_mass.shape[0]
+  subtreemass_id = worldid % body_subtreemass.shape[0]
+  inertia_id = worldid % body_inertia.shape[0]
 
-@wp.func_native(snippet="return tile.data.ptr[idx];")
-def _com_crb_get_vec3(tile: Any, idx: int) -> wp.vec3:
-  return wp.vec3()
-
-
-@wp.func_native(snippet="tile.data.ptr[idx] = val;")
-def _com_crb_set_vec10(tile: Any, idx: int, val: vec10):
-  pass
-
-
-@wp.func_native(snippet="return tile.data.ptr[idx];")
-def _com_crb_get_vec10(tile: Any, idx: int) -> vec10:
-  return vec10()
-
-
-@wp.func_native(snippet="tile.data.ptr[idx] = val;")
-def _com_crb_set_svec(tile: Any, idx: int, val: wp.spatial_vector):
-  pass
-
-
-@wp.func_native(snippet="return tile.data.ptr[idx];")
-def _com_crb_get_svec(tile: Any, idx: int) -> wp.spatial_vector:
-  return wp.spatial_vector()
-
-
-@cache_kernel
-def _com_pos_crb_fused(nbody: int, njnt: int, nv: int):
-  """Fuses com_pos and crb per world in shared memory (subtree_com, cinert, cdof, crb, M)."""
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Model:
-    body_rootid: wp.array[int],
-    body_mass: wp.array2d[float],
-    body_subtreemass: wp.array2d[float],
-    body_inertia: wp.array2d[wp.vec3],
-    jnt_type: wp.array[int],
-    jnt_dofadr: wp.array[int],
-    jnt_bodyid: wp.array[int],
-    jnt_actuatorid: wp.array[int],
-    dof_bodyid: wp.array[int],
-    dof_jntid: wp.array[int],
-    dof_parentid: wp.array[int],
-    dof_armature: wp.array2d[float],
-    actuator_trntype: wp.array[int],
-    actuator_trnid: wp.array[wp.vec2i],
-    actuator_armature: wp.array2d[float],
-    actuator_gear: wp.array2d[wp.spatial_vector],
-    M_rownnz: wp.array[int],
-    M_rowadr: wp.array[int],
-    body_subtreenum: wp.array[int],
-    # Data in:
-    xquat_in: wp.array2d[wp.quat],
-    xipos_in: wp.array2d[wp.vec3],
-    xiquat_in: wp.array2d[wp.quat],
-    xanchor_in: wp.array2d[wp.vec3],
-    xaxis_in: wp.array2d[wp.vec3],
-    # Data out:
-    subtree_com_out: wp.array2d[wp.vec3],
-    cdof_out: wp.array2d[wp.spatial_vector],
-    cinert_out: wp.array2d[vec10],
-    crb_out: wp.array2d[vec10],
-    M_out: wp.array2d[float],
-  ):
-    worldid, tid = wp.tid()
-    NB = wp.static(nbody)
-    NJ = wp.static(njnt)
-    NV = wp.static(nv)
-    BD = wp.block_dim()
-
-    mass_id = worldid % body_mass.shape[0]
-    subtreemass_id = worldid % body_subtreemass.shape[0]
-    inertia_id = worldid % body_inertia.shape[0]
-
-    sh_xipos = wp.tile_zeros(shape=(NB,), dtype=wp.vec3, storage="shared")
-    sh_scom = wp.tile_zeros(shape=(NB,), dtype=wp.vec3, storage="shared")
-    sh_cinert = wp.tile_zeros(shape=(NB,), dtype=vec10, storage="shared")
-    sh_crb = wp.tile_zeros(shape=(NB,), dtype=vec10, storage="shared")
-    sh_cdof = wp.tile_zeros(shape=(NV,), dtype=wp.spatial_vector, storage="shared")
-
-    for bodyid in range(tid, NB, BD):
-      _com_crb_set_vec3(sh_xipos, bodyid, xipos_in[worldid, bodyid])
-    _com_crb_sync()
-
-    # Subtree centers of mass for bodies 1..NB-1.
-    for bodyid in range(tid, NB, BD):
-      if bodyid > 0:
-        com = wp.vec3(0.0)
-        for j in range(bodyid, bodyid + body_subtreenum[bodyid]):
-          com += _com_crb_get_vec3(sh_xipos, j) * body_mass[mass_id, j]
-        mass = body_subtreemass[subtreemass_id, bodyid]
-        if mass < MJ_MINVAL:
-          com = _com_crb_get_vec3(sh_xipos, bodyid)
-        else:
-          com /= mass
-        _com_crb_set_vec3(sh_scom, bodyid, com)
-        subtree_com_out[worldid, bodyid] = com
-    _com_crb_sync()
-
-    # World subtree center of mass (body 0), summed over tree roots.
-    if tid == 0:
-      com0 = _com_crb_get_vec3(sh_xipos, 0) * body_mass[mass_id, 0]
-      rootid = int(1)
-      while rootid < NB:
-        com0 += _com_crb_get_vec3(sh_scom, rootid) * body_subtreemass[subtreemass_id, rootid]
-        rootid += body_subtreenum[rootid]
-      mass0 = body_subtreemass[subtreemass_id, 0]
-      if mass0 < MJ_MINVAL:
-        com0 = _com_crb_get_vec3(sh_xipos, 0)
+  # Subtree centers of mass for bodies 1..nbody-1.
+  for bodyid in range(tid, nbody, BD):
+    if bodyid > 0:
+      com = wp.vec3(0.0)
+      for j in range(bodyid, bodyid + body_subtreenum[bodyid]):
+        com += xipos_in[worldid, j] * body_mass[mass_id, j]
+      mass = body_subtreemass[subtreemass_id, bodyid]
+      if mass < MJ_MINVAL:
+        com = xipos_in[worldid, bodyid]
       else:
-        com0 /= mass0
-      _com_crb_set_vec3(sh_scom, 0, com0)
-      subtree_com_out[worldid, 0] = com0
-    _com_crb_sync()
+        com /= mass
+      subtree_com_out[worldid, bodyid] = com
+  _com_crb_sync()
 
-    # Body inertias in subtree CoM frame.
-    for bodyid in range(tid, NB, BD):
-      mat = math.quat_to_mat(xiquat_in[worldid, bodyid])
-      inert = body_inertia[inertia_id, bodyid]
-      mass = body_mass[mass_id, bodyid]
-      dif = _com_crb_get_vec3(sh_xipos, bodyid) - _com_crb_get_vec3(sh_scom, body_rootid[bodyid])
-      ci = inert_com(mass, inert, mat, dif)
-      _com_crb_set_vec10(sh_cinert, bodyid, ci)
-      cinert_out[worldid, bodyid] = ci
+  # World subtree center of mass (body 0), summed over tree roots.
+  if tid == 0:
+    com0 = xipos_in[worldid, 0] * body_mass[mass_id, 0]
+    rootid = int(1)
+    while rootid < nbody:
+      com0 += subtree_com_out[worldid, rootid] * body_subtreemass[subtreemass_id, rootid]
+      rootid += body_subtreenum[rootid]
+    mass0 = body_subtreemass[subtreemass_id, 0]
+    if mass0 < MJ_MINVAL:
+      com0 = xipos_in[worldid, 0]
+    else:
+      com0 /= mass0
+    subtree_com_out[worldid, 0] = com0
+  _com_crb_sync()
 
-    # Joint motion subspaces (cdof) in subtree CoM frame.
-    for jntid in range(tid, NJ, BD):
-      bodyid = jnt_bodyid[jntid]
-      dofid = jnt_dofadr[jntid]
-      jnt_type_ = jnt_type[jntid]
-      xaxis = xaxis_in[worldid, jntid]
-      offset = _com_crb_get_vec3(sh_scom, body_rootid[bodyid]) - xanchor_in[worldid, jntid]
-      if jnt_type_ == JointType.HINGE:
-        v = wp.spatial_vector(xaxis, wp.cross(xaxis, offset))
-        _com_crb_set_svec(sh_cdof, dofid, v)
-        cdof_out[worldid, dofid] = v
-      elif jnt_type_ == JointType.SLIDE:
-        v = wp.spatial_vector(wp.vec3(0.0), xaxis)
-        _com_crb_set_svec(sh_cdof, dofid, v)
-        cdof_out[worldid, dofid] = v
-      elif jnt_type_ == JointType.FREE:
-        xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
-        v0 = wp.spatial_vector(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-        v1 = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-        v2 = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-        v3 = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
-        v4 = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
-        v5 = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
-        _com_crb_set_svec(sh_cdof, dofid + 0, v0)
-        _com_crb_set_svec(sh_cdof, dofid + 1, v1)
-        _com_crb_set_svec(sh_cdof, dofid + 2, v2)
-        _com_crb_set_svec(sh_cdof, dofid + 3, v3)
-        _com_crb_set_svec(sh_cdof, dofid + 4, v4)
-        _com_crb_set_svec(sh_cdof, dofid + 5, v5)
-        cdof_out[worldid, dofid + 0] = v0
-        cdof_out[worldid, dofid + 1] = v1
-        cdof_out[worldid, dofid + 2] = v2
-        cdof_out[worldid, dofid + 3] = v3
-        cdof_out[worldid, dofid + 4] = v4
-        cdof_out[worldid, dofid + 5] = v5
-      elif jnt_type_ == JointType.BALL:
-        xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
-        v0 = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
-        v1 = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
-        v2 = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
-        _com_crb_set_svec(sh_cdof, dofid + 0, v0)
-        _com_crb_set_svec(sh_cdof, dofid + 1, v1)
-        _com_crb_set_svec(sh_cdof, dofid + 2, v2)
-        cdof_out[worldid, dofid + 0] = v0
-        cdof_out[worldid, dofid + 1] = v1
-        cdof_out[worldid, dofid + 2] = v2
-    _com_crb_sync()
+  # Body inertias in subtree CoM frame.
+  for bodyid in range(tid, nbody, BD):
+    mat = math.quat_to_mat(xiquat_in[worldid, bodyid])
+    inert = body_inertia[inertia_id, bodyid]
+    mass = body_mass[mass_id, bodyid]
+    dif = xipos_in[worldid, bodyid] - subtree_com_out[worldid, body_rootid[bodyid]]
+    cinert_out[worldid, bodyid] = inert_com(mass, inert, mat, dif)
 
-    # Composite rigid-body inertias.
-    for bodyid in range(tid, NB, BD):
-      c = _com_crb_get_vec10(sh_cinert, bodyid)
-      if bodyid != 0:
-        for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
-          c += _com_crb_get_vec10(sh_cinert, j)
-      _com_crb_set_vec10(sh_crb, bodyid, c)
-      crb_out[worldid, bodyid] = c
-    _com_crb_sync()
+  # Joint motion subspaces (cdof) in subtree CoM frame.
+  for jntid in range(tid, njnt, BD):
+    bodyid = jnt_bodyid[jntid]
+    dofid = jnt_dofadr[jntid]
+    jnt_type_ = jnt_type[jntid]
+    xaxis = xaxis_in[worldid, jntid]
+    offset = subtree_com_out[worldid, body_rootid[bodyid]] - xanchor_in[worldid, jntid]
+    if jnt_type_ == JointType.HINGE:
+      cdof_out[worldid, dofid] = wp.spatial_vector(xaxis, wp.cross(xaxis, offset))
+    elif jnt_type_ == JointType.SLIDE:
+      cdof_out[worldid, dofid] = wp.spatial_vector(wp.vec3(0.0), xaxis)
+    elif jnt_type_ == JointType.FREE:
+      xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
+      cdof_out[worldid, dofid + 0] = wp.spatial_vector(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+      cdof_out[worldid, dofid + 1] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+      cdof_out[worldid, dofid + 2] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+      cdof_out[worldid, dofid + 3] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
+      cdof_out[worldid, dofid + 4] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
+      cdof_out[worldid, dofid + 5] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
+    elif jnt_type_ == JointType.BALL:
+      xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
+      cdof_out[worldid, dofid + 0] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
+      cdof_out[worldid, dofid + 1] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
+      cdof_out[worldid, dofid + 2] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
+  _com_crb_sync()
 
-    # Joint-space inertia matrix M (CSR lower triangle).
-    for dofid in range(tid, NV, BD):
-      bodyid = dof_bodyid[dofid]
-      rowadr = M_rowadr[dofid]
-      madr_ij = rowadr + M_rownnz[dofid] - 1
-      cdof = _com_crb_get_svec(sh_cdof, dofid)
-      buf = math.inert_vec(_com_crb_get_vec10(sh_crb, bodyid), cdof)
-      M_out[worldid, madr_ij] = util_misc.dof_armature_total(
-        jnt_actuatorid,
-        dof_jntid,
-        dof_armature,
-        actuator_trntype,
-        actuator_trnid,
-        actuator_armature,
-        actuator_gear,
-        worldid,
-        dofid,
-      ) + wp.dot(cdof, buf)
+  # Composite rigid-body inertias.
+  for bodyid in range(tid, nbody, BD):
+    c = cinert_out[worldid, bodyid]
+    if bodyid != 0:
+      for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+        c += cinert_out[worldid, j]
+    crb_out[worldid, bodyid] = c
+  _com_crb_sync()
+
+  # Joint-space inertia matrix M (CSR lower triangle).
+  for dofid in range(tid, nv, BD):
+    bodyid = dof_bodyid[dofid]
+    rowadr = M_rowadr[dofid]
+    madr_ij = rowadr + M_rownnz[dofid] - 1
+    cdof = cdof_out[worldid, dofid]
+    buf = math.inert_vec(crb_out[worldid, bodyid], cdof)
+    M_out[worldid, madr_ij] = util_misc.dof_armature_total(
+      jnt_actuatorid,
+      dof_jntid,
+      dof_armature,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_armature,
+      actuator_gear,
+      worldid,
+      dofid,
+    ) + wp.dot(cdof, buf)
+    madr_ij -= 1
+    anc = dof_parentid[dofid]
+    while anc >= 0 and madr_ij >= rowadr:
+      M_out[worldid, madr_ij] = wp.dot(cdof_out[worldid, anc], buf)
       madr_ij -= 1
-      anc = dof_parentid[dofid]
-      while anc >= 0 and madr_ij >= rowadr:
-        M_out[worldid, madr_ij] = wp.dot(_com_crb_get_svec(sh_cdof, anc), buf)
-        madr_ij -= 1
-        anc = dof_parentid[anc]
-
-  return kernel
+      anc = dof_parentid[anc]
 
 
 def can_fuse_com_pos_crb(m: Model) -> bool:
-  """Whether com_pos and crb can run in the fused shared-memory kernel."""
-  return (
-    not (m.opt.enableflags & EnableBit.SLEEP)
-    and m.nbody > 1
-    and m.njnt > 0
-    and m.nv > 0
-    and (26 * m.nbody + 6 * m.nv) <= _SMEM_COM_CRB_MAX_FLOATS
-  )
+  """Whether com_pos and crb can run in the fused per-world kernel."""
+  return not (m.opt.enableflags & EnableBit.SLEEP) and m.nbody > 1 and m.njnt > 0 and m.nv > 0
 
 
 @event_scope
 def com_pos_crb(m: Model, d: Data):
-  """Computes com_pos and crb in a single shared-memory kernel when eligible."""
+  """Computes com_pos and crb in a single per-world kernel when eligible."""
   if can_fuse_com_pos_crb(m):
-    block_dim = (32 if max(m.nbody, m.nv) <= 32 else 64) if d.M.device.is_cuda else 1
+    block_dim = m.block_dim.com_pos_crb_fused if d.M.device.is_cuda else 1
     wp.launch_tiled(
-      _com_pos_crb_fused(m.nbody, m.njnt, m.nv),
+      _com_pos_crb_fused,
       dim=d.nworld,
       inputs=[
         m.body_rootid,

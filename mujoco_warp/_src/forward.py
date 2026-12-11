@@ -3020,7 +3020,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   """
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
   fused_crb = smooth.can_fuse_com_pos_crb(m)
-  _fwd_kinematics(m, d, fused_crb=fused_crb)
+  event_scope(_fwd_kinematics, name="fwd_kinematics")(m, d, fused_crb=fused_crb)
 
   if m.opt.run_collision_detection:
     if sleep_enabled:

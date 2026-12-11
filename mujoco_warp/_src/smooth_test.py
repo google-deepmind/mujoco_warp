@@ -2163,39 +2163,50 @@ class SmoothTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <worldbody>
-          <body pos="0.2 -0.1 0.5">
-            <freejoint/>
-            <geom size="0.1" mass="2.0"/>
-            <body pos="0.3 0 0">
-              <joint type="ball" armature="0.05"/>
-              <geom size="0.08" mass="1.5"/>
-              <body pos="0 0.2 0">
-                <joint name="j_hinge" type="hinge" axis="0 0 1" armature="0.02"/>
-                <geom size="0.05" mass="0.8"/>
-                <body pos="0.1 0 0">
-                  <inertial pos="0 0 0" mass="0" diaginertia="0 0 0"/>
+          <replicate count="16" offset="0 1 0">
+            <body pos="0.2 -0.1 0.5">
+              <freejoint/>
+              <geom size="0.1" mass="2.0"/>
+              <body pos="0.3 0 0">
+                <joint type="ball" armature="0.05"/>
+                <geom size="0.08" mass="1.5"/>
+                <body pos="0 0.2 0">
+                  <joint name="j_hinge" type="hinge" axis="0 0 1" armature="0.02"/>
+                  <geom size="0.05" mass="0.8"/>
+                  <body pos="0.1 0 0">
+                    <inertial pos="0 0 0" mass="0" diaginertia="0 0 0"/>
+                  </body>
                 </body>
               </body>
             </body>
-          </body>
-          <body pos="-0.5 0.3 0.2">
-            <joint type="slide" axis="1 0 0" armature="0.1"/>
-            <geom size="0.06" mass="1.2"/>
-          </body>
+            <body pos="-0.5 0.3 0.2">
+              <joint type="slide" axis="1 0 0" armature="0.1"/>
+              <geom size="0.06" mass="1.2"/>
+            </body>
+          </replicate>
         </worldbody>
         <actuator>
-          <motor joint="j_hinge" gear="2.0"/>
+          <motor joint="j_hinge00" gear="2.0"/>
         </actuator>
       </mujoco>
       """,
       nworld=nworld,
       qpos_noise=0.2,
     )
+    self.assertGreater(m.nbody, 64)
     self.assertTrue(mjw._src.smooth.can_fuse_com_pos_crb(m))
     if nworld == 2:
       qpos = d.qpos.numpy()
       qpos[1] += 0.15
       d.qpos.assign(qpos)
+      mass = m.body_mass.numpy()
+      subtreemass = m.body_subtreemass.numpy()
+      inertia = m.body_inertia.numpy()
+      armature = m.dof_armature.numpy()
+      m.body_mass = wp.array(np.vstack([mass[0], mass[0] * 1.7]), dtype=float)
+      m.body_subtreemass = wp.array(np.vstack([subtreemass[0], subtreemass[0] * 1.7]), dtype=float)
+      m.body_inertia = wp.array(np.stack([inertia[0], inertia[0] * 1.7]), dtype=wp.vec3)
+      m.dof_armature = wp.array(np.vstack([armature[0], armature[0] * 2.5]), dtype=float)
     mjw.kinematics(m, d)
 
     # Reference via separate com_pos + crb.
