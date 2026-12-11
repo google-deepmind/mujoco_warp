@@ -100,6 +100,7 @@ class AdjointTest(parameterized.TestCase):
       diagonal.append(1.2 + mjd.efc_D * quadratic)
     diagonal = np.stack(diagonal)
     bc = adjoint.create_backward_context(m, d)
+    self.assertIs(bc.lam, bc.solver_ctx.search)
     replay = dataclasses.replace(d, efc=dataclasses.replace(d.efc, force=bc.efc_force, state=bc.efc_state))
     rhs = np.tile(np.linspace(-0.3, 0.7, nv, dtype=np.float32), (nworld, 1))
     if nworld == 2:
@@ -109,7 +110,7 @@ class AdjointTest(parameterized.TestCase):
       bc.solver_ctx.grad.fill_(wp.nan)
       bc.solver_ctx.search.fill_(wp.inf)
       adjoint.solve_backward(m, replay, wp.array(scale * rhs, dtype=float), bc)
-      actual = bc.solver_ctx.search.numpy()
+      actual = bc.lam.numpy()
       np.testing.assert_allclose(actual, scale * rhs / diagonal, rtol=1e-5, atol=1e-5)
       if nworld == 2:
         self.assertFalse(np.allclose(*actual))
@@ -181,6 +182,8 @@ class AdjointTest(parameterized.TestCase):
       mjw.fwd_kinematics(m, states[-1])
     (bc,) = tape._mjwarp_contexts.values()
     self.assertIsNotNone(bc.qDeriv)
+    self.assertIsNone(bc.solver_ctx)
+    self.assertEqual(bc.lam.shape, d.qvel.shape)
     if kinematics_first:
       self.assertIs(bc, fk)
       self.assertIs(bc.adj_qpos, adj_qpos)

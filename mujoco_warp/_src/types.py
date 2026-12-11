@@ -3662,6 +3662,7 @@ class BackwardContext:
 
   Attributes:
     solver_ctx: Newton workspace that factors H and solves H lam = adj_qacc
+    lam: adjoint solution, sharing the Newton search buffer if present    (nworld, nv)
     collision_ctx: convex and flex collision feature recovery
     scratch: private replacements for Data fields overwritten during kinematic replay
     qpos: position written by the integration reverse                      (nworld, nq)
@@ -3722,6 +3723,7 @@ class BackwardContext:
   """
 
   solver_ctx: SolverContext | None = None
+  lam: wp.array = None
   collision_ctx: CollisionBackwardContext | None = None
   scratch: dict[str, wp.array] = dataclasses.field(default_factory=dict)
   qpos: array("nworld", "nq", float) = None

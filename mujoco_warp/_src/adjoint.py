@@ -269,7 +269,12 @@ def _allocate_backward_context(m: Model, d: Data, bc: BackwardContext, *, kinema
       setattr(bc, field.name, wp.empty(shape, dtype=field.type.dtype))
 
   if not kinematics_only:
-    bc.solver_ctx = solver.create_solver_context(m, d)
+    if d.njmax and m.nv:
+      bc.solver_ctx = solver.create_solver_context(m, d)
+      bc.lam = bc.solver_ctx.search
+    else:
+      # The unconstrained mass solve needs no Newton Hessian or line-search buffers.
+      bc.lam = wp.empty_like(d.qvel, requires_grad=False)
     if d.naconmax:
       bc.collision_ctx = collision_convex_adjoint.create_collision_backward_context(m, d)
     for name in _PARAMS:
@@ -395,16 +400,16 @@ def _load_rhs(nv: int, adj_qacc: wp.array2d[float], grad_out: wp.array2d[float])
 
 @event_scope
 def solve_backward(m: Model, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
-  """Solves ``H * lam = adj_qacc`` at the converged acceleration."""
+  """Solves ``H * bc.lam = adj_qacc`` at the converged acceleration."""
   solver_ctx = bc.solver_ctx
-  if d_bwd.njmax == 0 or m.nv == 0:
+  if solver_ctx is None:
     if m.nv:
       if any(tile.elemid.size for tile in m.M_tiles):
         # Newton's forward smooth solve no longer stores dense inertia factors.
-        smooth.factor_solve_i(m, d_bwd, d_bwd.M, bc.qLD, bc.qLDiagInv, solver_ctx.search, adj_qacc, store_factor=False)
+        smooth.factor_solve_i(m, d_bwd, d_bwd.M, bc.qLD, bc.qLDiagInv, bc.lam, adj_qacc, store_factor=False)
       else:
-        smooth.solve_m(m, d_bwd, solver_ctx.search, adj_qacc)
-    return solver_ctx
+        smooth.solve_m(m, d_bwd, bc.lam, adj_qacc)
+    return
   # Recompute constraint forces and states in private scratch, leaving the forward data intact.
   solver_ctx.done.zero_()
   solver._init_jaref(m, d_bwd, solver_ctx, done=solver_ctx.done)
@@ -412,7 +417,6 @@ def solve_backward(m: Model, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContex
   # The forward helper solves H * search = -grad and handles internal Hessian permutations.
   wp.launch(_load_rhs, dim=(d_bwd.nworld, m.nv_pad), inputs=[m.nv, adj_qacc], outputs=[solver_ctx.grad])
   solver.solve_hessian(m, d_bwd, solver_ctx)
-  return solver_ctx
 
 
 @event_scope
@@ -629,12 +633,12 @@ def _write_input_adjoints(d: Data, bc: BackwardContext):
 @event_scope
 def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
   """Differentiates forward dynamics at the converged acceleration."""
-  solver_ctx = solve_backward(m, d_bwd, adj_qacc, bc)
-  lam = solver_ctx.search
-  if d_bwd.njmax and m.nv:
+  solve_backward(m, d_bwd, adj_qacc, bc)
+  lam = bc.lam
+  if bc.solver_ctx is not None:
     if d_bwd.naconmax:
       contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
-    noncontact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, solver_ctx.Jaref, bc)
+    noncontact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc.solver_ctx.Jaref, bc)
   forward_adjoint.smooth_qvel_backward(m, d, d_bwd, lam, bc.adj_qvel, bc)
   smooth_adjoint.actuation_backward(m, d, d_out, d_bwd, lam, bc.adj_qvel, bc)
   forward_adjoint.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
