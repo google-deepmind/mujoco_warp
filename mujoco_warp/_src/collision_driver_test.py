@@ -3482,15 +3482,9 @@ class CollisionTest(parameterized.TestCase):
     d.overflow.zero_()
 
   @staticmethod
-  def _read_sorted_contacts(d):
-    nacon = int(d.nacon.numpy()[0])
-    worldid = d.contact.worldid.numpy()[:nacon].copy()
-    geom = d.contact.geom.numpy()[:nacon].copy()
-    dist = d.contact.dist.numpy()[:nacon].copy()
-    pos = d.contact.pos.numpy()[:nacon].copy()
-    normal = d.contact.frame.numpy()[:nacon, 0, :].copy()
-    if nacon == 0:
-      return nacon, worldid, geom, dist, pos, normal
+  def _sort_contacts(worldid, geom, dist, pos, normal):
+    if len(worldid) == 0:
+      return 0, worldid, geom, dist, pos, normal
     order = np.lexsort(
       (
         np.round(dist, 4),
@@ -3502,7 +3496,26 @@ class CollisionTest(parameterized.TestCase):
         worldid,
       )
     )
-    return nacon, worldid[order], geom[order], dist[order], pos[order], normal[order]
+    return len(worldid), worldid[order], geom[order], dist[order], pos[order], normal[order]
+
+  @classmethod
+  def _read_sorted_contacts(cls, d):
+    nacon = int(d.nacon.numpy()[0])
+    worldid = d.contact.worldid.numpy()[:nacon].copy()
+    geom = d.contact.geom.numpy()[:nacon].copy()
+    dist = d.contact.dist.numpy()[:nacon].copy()
+    pos = d.contact.pos.numpy()[:nacon].copy()
+    normal = d.contact.frame.numpy()[:nacon, 0, :].copy()
+    return cls._sort_contacts(worldid, geom, dist, pos, normal)
+
+  @classmethod
+  def _run_warp_collision(cls, m, d, ctx, qpos=None):
+    if qpos is not None:
+      d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    cls._clear_contacts(d)
+    mjw.collision(m, d, ctx=ctx)
+    return cls._read_sorted_contacts(d)
 
   def _assert_ccd_ctx(self, ctx, packed: bool, split: bool):
     if packed:
@@ -3533,27 +3546,18 @@ class CollisionTest(parameterized.TestCase):
     if not worldids:
       self.assertEqual(contacts[0], 0)
       return
-    cpu_wid = np.asarray(worldids, dtype=int)
-    cpu_geom = np.asarray(geoms, dtype=int)
-    cpu_dist = np.asarray(dists, dtype=np.float32)
-    cpu_pos = np.asarray(poss, dtype=np.float32)
-    cpu_normal = np.asarray(normals, dtype=np.float32)
-    order = np.lexsort(
-      (
-        np.round(cpu_dist, 4),
-        np.round(cpu_pos[:, 2], 4),
-        np.round(cpu_pos[:, 1], 4),
-        np.round(cpu_pos[:, 0], 4),
-        cpu_geom[:, 1],
-        cpu_geom[:, 0],
-        cpu_wid,
-      )
+    _, cpu_wid, cpu_geom, cpu_dist, cpu_pos, cpu_normal = self._sort_contacts(
+      np.asarray(worldids, dtype=int),
+      np.asarray(geoms, dtype=int),
+      np.asarray(dists, dtype=np.float32),
+      np.asarray(poss, dtype=np.float32),
+      np.asarray(normals, dtype=np.float32),
     )
-    np.testing.assert_array_equal(contacts[1], cpu_wid[order])
-    np.testing.assert_array_equal(contacts[2], cpu_geom[order])
-    np.testing.assert_allclose(contacts[3], cpu_dist[order], rtol=rtol, atol=atol)
-    np.testing.assert_allclose(contacts[4], cpu_pos[order], rtol=rtol, atol=atol)
-    np.testing.assert_allclose(contacts[5], cpu_normal[order], rtol=rtol, atol=atol)
+    np.testing.assert_array_equal(contacts[1], cpu_wid)
+    np.testing.assert_array_equal(contacts[2], cpu_geom)
+    np.testing.assert_allclose(contacts[3], cpu_dist, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(contacts[4], cpu_pos, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(contacts[5], cpu_normal, rtol=rtol, atol=atol)
 
   @parameterized.product(nworld=(1, 2), nconmax=(16, 128))
   def test_bucketed_convex_ccd_context_reuse(self, nworld, nconmax):
@@ -3577,14 +3581,7 @@ class CollisionTest(parameterized.TestCase):
     is_split = nconmax == 128
     self._assert_ccd_ctx(ctx, packed=True, split=is_split)
 
-    def _run_collision(qpos):
-      d.qpos.assign(qpos)
-      mjw.kinematics(m, d)
-      self._clear_contacts(d)
-      mjw.collision(m, d, ctx=ctx)
-      return self._read_sorted_contacts(d)
-
-    first = _run_collision(near_qpos)
+    first = self._run_warp_collision(m, d, ctx, near_qpos)
     self.assertGreater(first[0], 0)
     self.assertFalse(np.any(d.overflow.numpy()))
     if is_split:
@@ -3600,11 +3597,11 @@ class CollisionTest(parameterized.TestCase):
 
     self._assert_contacts_match_cpu(mjm, near_qpos, first)
 
-    far = _run_collision(far_qpos)
+    far = self._run_warp_collision(m, d, ctx, far_qpos)
     self.assertEqual(far[0], 0)
     self.assertFalse(np.any(d.overflow.numpy()))
 
-    replayed = _run_collision(near_qpos)
+    replayed = self._run_warp_collision(m, d, ctx, near_qpos)
     self.assertEqual(replayed[0], first[0])
     self.assertFalse(np.any(d.overflow.numpy()))
     for idx in (1, 2):
@@ -3642,12 +3639,9 @@ class CollisionTest(parameterized.TestCase):
     d = mjw.put_data(mjm, mjd, nworld=2, naconmax=naconmax, naccdmax=naccdmax)
     ctx = prepare_collision_context(m, d)
     self._assert_ccd_ctx(ctx, packed=True, split=is_split)
-    mjw.kinematics(m, d)
-    self._clear_contacts(d)
-    mjw.collision(m, d, ctx=ctx)
+    contacts = self._run_warp_collision(m, d, ctx)
     self.assertTrue(np.any(d.overflow.numpy() & int(mjw.OverflowType.CCD)))
     if naccdmax == 0:
-      contacts = self._read_sorted_contacts(d)
       # Stage 1 direct sphere-mesh contacts still write even when Stage 2 / EPA overflows.
       self.assertEqual(contacts[0], 2)
       for w in range(2):
@@ -3670,16 +3664,10 @@ class CollisionTest(parameterized.TestCase):
     qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
     if nworld == 2:
       qpos[1, 0] += 0.02
-    d.qpos.assign(qpos)
-
     ctx = prepare_collision_context(m, d)
     self._assert_ccd_ctx(ctx, packed=False, split=True)
-    mjw.kinematics(m, d)
-    self._clear_contacts(d)
-    mjw.collision(m, d, ctx=ctx)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
     self.assertFalse(np.any(d.overflow.numpy()))
-
-    contacts = self._read_sorted_contacts(d)
     self.assertGreater(contacts[0], 0)
     if nworld == 2:
       w0_dist = contacts[3][contacts[1] == 0]
@@ -3695,18 +3683,13 @@ class CollisionTest(parameterized.TestCase):
     qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
     qpos[:, 0] -= np.linspace(0.0, 0.02, nworld, dtype=np.float32)
     qpos[:, 7] -= np.linspace(0.0, 0.02, nworld, dtype=np.float32)
-    d.qpos.assign(qpos)
-    mjw.kinematics(m, d)
-
     ctx = prepare_collision_context(m, d)
     self._assert_ccd_ctx(ctx, packed=True, split=(nconmax == 128))
-    self._clear_contacts(d)
-    mjw.collision(m, d, ctx=ctx)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
     self.assertFalse(np.any(d.overflow.numpy()))
     block_counts = np.diff(ctx.bucket_block_offsets.numpy())
     self.assertGreaterEqual(int(block_counts.max()), 2)
 
-    contacts = self._read_sorted_contacts(d)
     self._assert_contacts_match_cpu(mjm, qpos, contacts)
 
     device = d.ncollision.device
@@ -3718,10 +3701,8 @@ class CollisionTest(parameterized.TestCase):
       ):
         ctx_small = prepare_collision_context(m, d)
         self.assertEqual(ctx_small.epa_vert.shape[0], m.block_dim.convex_ccd)
-        self._clear_contacts(d)
-        mjw.collision(m, d, ctx=ctx_small)
+        reused = self._run_warp_collision(m, d, ctx_small)
         self.assertFalse(np.any(d.overflow.numpy()))
-        reused = self._read_sorted_contacts(d)
       self.assertEqual(reused[0], contacts[0])
       for idx in (1, 2):
         np.testing.assert_array_equal(reused[idx], contacts[idx])
@@ -3757,18 +3738,13 @@ class CollisionTest(parameterized.TestCase):
     qpos = np.tile(mjm.qpos0, (2, 1)).astype(np.float32)
     qpos[1, 7] -= 0.02  # mesh_gap slightly further in world 1
     qpos[1, 14] += 0.02  # sphere_gap slightly further in world 1
-    d.qpos.assign(qpos)
-
     ctx = prepare_collision_context(m, d)
     self._assert_ccd_ctx(ctx, packed=True, split=(nconmax == 128))
-    self._clear_contacts(d)
     d.sensordata.fill_(wp.inf)
-    mjw.kinematics(m, d)
-    mjw.collision(m, d, ctx=ctx)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
     mjw.sensor_pos(m, d)
     self.assertFalse(np.any(d.overflow.numpy()))
 
-    contacts = self._read_sorted_contacts(d)
     self.assertGreater(contacts[0], 0)
     # Verify heightfield contacts are produced alongside packed/split convex CCD,
     # and compare non-hfield in-gap convex contacts (including w2 - w1 normals) against CPU.
@@ -3796,11 +3772,8 @@ class CollisionTest(parameterized.TestCase):
     m_nopoly.mesh_polyadr.fill_(-1)
     ctx_nopoly = prepare_collision_context(m_nopoly, d_nopoly)
     self._assert_ccd_ctx(ctx_nopoly, packed=True, split=(nconmax == 128))
-    mjw.kinematics(m_nopoly, d_nopoly)
-    self._clear_contacts(d_nopoly)
-    mjw.collision(m_nopoly, d_nopoly, ctx=ctx_nopoly)
+    nopoly_contacts = self._run_warp_collision(m_nopoly, d_nopoly, ctx_nopoly)
     self.assertFalse(np.any(d_nopoly.overflow.numpy()))
-    nopoly_contacts = self._read_sorted_contacts(d_nopoly)
     self.assertGreater(nopoly_contacts[0], 0)
     for w in range(2):
       pairs = {tuple(row) for row in nopoly_contacts[2][nopoly_contacts[1] == w]}
