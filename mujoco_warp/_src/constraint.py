@@ -514,6 +514,13 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
 
     rows_tree0 = int(-1)
     rows_tree1 = int(-1)
+    if island_cursor_out:
+      rows_tree0 = body_treeid[body1]
+      rows_tree1 = body_treeid[body2]
+      # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
+      if rows_tree0 < 0 and rows_tree1 < 0:
+        return
+
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3f(data[0], data[1], data[2])
     anchor2 = wp.vec3f(data[3], data[4], data[5])
@@ -550,18 +557,6 @@ def _equality_connect(is_sparse: bool, newton: bool, is_discrete: bool = False, 
         rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, 3, rownnz, efc_nnz_out)
         if rowadr < 0:
           return
-
-    if island_cursor_out:
-      rows_body0 = eq_obj1id[eqid]
-      rows_body1 = eq_obj2id[eqid]
-      if eq_objtype[eqid] == ObjType.SITE:
-        rows_body0 = site_bodyid[rows_body0]
-        rows_body1 = site_bodyid[rows_body1]
-      rows_tree0 = body_treeid[rows_body0]
-      rows_tree1 = body_treeid[rows_body1]
-      # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
-      if rows_tree0 < 0 and rows_tree1 < 0:
-        return
 
     wp.atomic_add(ne_out, worldid, 3)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
@@ -902,9 +897,9 @@ def _equality_joint(is_sparse: bool, newton: bool, is_discrete: bool = False, en
     wp.atomic_add(ne_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
     if island_cursor_out:
-      rows_tree0 = dof_treeid[jnt_dofadr[eq_obj1id[eqid]]]
-      if eq_obj2id[eqid] >= 0:
-        rows_tree1 = dof_treeid[jnt_dofadr[eq_obj2id[eqid]]]
+      rows_tree0 = dof_treeid[jnt_dofadr[jntid_1]]
+      if jntid_2 >= 0:
+        rows_tree1 = dof_treeid[jnt_dofadr[jntid_2]]
       rows = rows_island_counted(
         tree_island_in,
         worldid,
@@ -1586,6 +1581,13 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
       if not _body_pair_awake(body_treeid, body_awake_in, worldid, body1, body2):
         return
 
+    if island_cursor_out:
+      rows_tree0 = body_treeid[body1]
+      rows_tree1 = body_treeid[body2]
+      # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
+      if rows_tree0 < 0 and rows_tree1 < 0:
+        return
+
     data = eq_data[worldid % eq_data.shape[0], eqid]
     anchor1 = wp.vec3(data[0], data[1], data[2])
     anchor2 = wp.vec3(data[3], data[4], data[5])
@@ -1655,18 +1657,6 @@ def _equality_weld(is_sparse: bool, newton: bool, is_discrete: bool = False, ena
         rowadr = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, 6, rownnz, efc_nnz_out)
         if rowadr < 0:
           return
-
-    if island_cursor_out:
-      rows_body0 = eq_obj1id[eqid]
-      rows_body1 = eq_obj2id[eqid]
-      if eq_objtype[eqid] == ObjType.SITE:
-        rows_body0 = site_bodyid[rows_body0]
-        rows_body1 = site_bodyid[rows_body1]
-      rows_tree0 = body_treeid[rows_body0]
-      rows_tree1 = body_treeid[rows_body1]
-      # bodies without a tree are in no island: MuJoCo makes no rows of such a constraint
-      if rows_tree0 < 0 and rows_tree1 < 0:
-        return
 
     wp.atomic_add(ne_out, worldid, 6)  # kernel_analyzer: ignore[atomic]
     srow = int(-1)
@@ -2973,9 +2963,10 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable
             return
 
       wp.atomic_add(nl_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+      dofadr = jnt_dofadr[jntid]
       srow = int(-1)
       if island_cursor_out:
-        rows_tree0 = dof_treeid[jnt_dofadr[jntid]]
+        rows_tree0 = dof_treeid[dofadr]
         rows = rows_island(
           tree_island_in,
           worldid,
@@ -3010,7 +3001,6 @@ def _limit_ball(is_sparse: bool, newton: bool, is_discrete: bool = False, enable
           efc_jtdaj_adr_out[worldid, jgid] = efcid
           efc_jtdaj_nrow_out[worldid, jgid] = 1
 
-      dofadr = jnt_dofadr[jntid]
       dof0 = dofadr + 0
       dof1 = dofadr + 1
       dof2 = dofadr + 2
@@ -3373,6 +3363,7 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
 
     rows_tree0 = int(-1)
     rows_tree1 = int(-1)
+    rows_geom = wp.vec2i(-1)
     rownnz = int(0)
     rowadr = int(0)
     if wp.static(IS_SPARSE):
@@ -3441,7 +3432,7 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
       if island_cursor_out:
         # only sparse rows need their nonzeros (counting them walks the DOF tree)
         if not empty:
-          rownnz = _contact_rownnz(body_weldid, body_dofnum, body_dofadr, dof_parentid, geom_bodyid, geom_in[conid])
+          rownnz = _contact_rownnz(body_weldid, body_dofnum, body_dofadr, dof_parentid, geom_bodyid, rows_geom)
         rowadr = rows_reserve(worldid, base_efcid, ndim, wp.where(empty, 0, rownnz), njmax_in, njmax_nnz_in, efc_nnz_out)
         empty = empty or rowadr < 0
         rowadr = wp.max(rowadr, 0)
