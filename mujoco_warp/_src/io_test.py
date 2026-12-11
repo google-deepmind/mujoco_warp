@@ -1204,9 +1204,11 @@ class IOTest(parameterized.TestCase):
 
     # efc
     nefc = d.nefc.numpy()[world_id]
+    # contact rows of d.efc.id index d.contact, which holds all worlds
+    is_contact = mjd.efc_type >= int(mujoco.mjtConstraint.mjCNSTR_CONTACT_FRICTIONLESS)
+    _assert_eq(d.efc.id.numpy()[world_id, :nefc], mjd.efc_id + world_id * ncon * is_contact, "id")
     for field in [
       "type",
-      "id",
       "pos",
       "margin",
       "D",
@@ -1221,6 +1223,34 @@ class IOTest(parameterized.TestCase):
         getattr(mjd, "efc_" + field).reshape(-1),
         field,
       )
+
+  @parameterized.parameters(False, True)
+  def test_get_data_into_contact_efc_id(self, forward):
+    """Contact rows of efc_id index the exported contacts, not the contacts of all worlds."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <worldbody>
+            <geom type="plane" size="5 5 .1"/>
+            <body pos="0 0 .099"><freejoint/><geom type="sphere" size=".1"/></body>
+            <body pos="1 0 .099"><freejoint/><geom type="sphere" size=".1"/></body>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=2,
+    )
+    if forward:
+      d.efc.id.fill_(-1)
+      mjwarp.forward(m, d)
+
+    for world_id in range(2):
+      result = mujoco.MjData(mjm)
+      mjwarp.get_data_into(result, mjm, d, world_id=world_id)
+      np.testing.assert_array_equal(result.efc_id, mjd.efc_id)
+
+      nefc = d.nefc.numpy()[world_id]
+      conid = d.efc.id.numpy()[world_id, :nefc]
+      np.testing.assert_array_equal(d.contact.worldid.numpy()[conid], world_id)
 
   def test_get_data_into_realloc_island(self):
     """Verifies initial copy, arena reallocation after reset, and dynamic expansion of islands."""

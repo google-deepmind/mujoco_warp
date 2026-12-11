@@ -131,6 +131,10 @@ def _create_constraint(
         val[:, : mjd.nefc] = np.tile(efc_aref_src, (nworld, 1))
       elif f.name in ("type", "id", "pos", "margin", "vel", "frictionloss", "force", "island"):
         val[:, : mjd.nefc] = np.tile(getattr(mjd, "efc_" + f.name), (nworld, 1))
+        if f.name == "id":
+          # contact rows index d.contact, where put_data stores each world's contacts in turn
+          is_contact = mjd.efc_type >= int(mujoco.mjtConstraint.mjCNSTR_CONTACT_FRICTIONLESS)
+          val[:, : mjd.nefc] += np.arange(nworld)[:, None] * mjd.ncon * is_contact
       efc_kwargs[f.name] = wp.array(val, dtype=f.type.dtype)
     else:
       efc_kwargs[f.name] = _create_array(None, f.type, sizes)
@@ -4379,6 +4383,9 @@ def get_data_into(
   # efc
   result.efc_type[:] = d.efc.type.numpy()[world_id, efc_idx]
   result.efc_id[:] = d.efc.id.numpy()[world_id, efc_idx]
+  # contact rows index d.contact (all worlds); MuJoCo expects an index into result.contact
+  is_contact = result.efc_type >= int(mujoco.mjtConstraint.mjCNSTR_CONTACT_FRICTIONLESS)
+  result.efc_id[is_contact] = np.searchsorted(np.flatnonzero(ncon_filter), result.efc_id[is_contact])
   result.efc_pos[:] = d.efc.pos.numpy()[world_id, efc_idx]
   result.efc_margin[:] = d.efc.margin.numpy()[world_id, efc_idx]
   result.efc_D[:] = d.efc.D.numpy()[world_id, efc_idx]
