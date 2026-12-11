@@ -7474,6 +7474,7 @@ class ProximalSolverTest(parameterized.TestCase):
     solver.eff_solve_newton(m, d_perm, qacc_p)
     solver.eff_solve_newton(m_unperm, d_nat, qacc_n)
     eff_scale = max(1.0, float(np.abs(qacc_n.numpy()).max()))
+    # 1e-3 as in _assert_h_perm_solve_parity
     np.testing.assert_allclose(qacc_p.numpy(), qacc_n.numpy(), rtol=1e-3, atol=1e-3 * eff_scale)
 
     # Single-step rollout parity via mjw.step.
