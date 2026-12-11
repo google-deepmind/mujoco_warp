@@ -21,7 +21,7 @@ from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import contact_params
 from mujoco_warp._src.collision_core import geom_collision_pair
-from mujoco_warp._src.collision_core import hillclimb_hull
+from mujoco_warp._src.collision_core import hillclimb_hull_f64
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_primitive_core import box_box
 from mujoco_warp._src.collision_primitive_core import capsule_box
@@ -138,8 +138,7 @@ def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin
     numvert = convex.graph[convex.graphadr]
     vert_globalid = convex.graphadr + 2 + numvert
 
-    max_support = wp.dot(local_dir, convex.graphvert[convex.vertadr])
-    imax = hillclimb_hull(convex, local_dir, 0, max_support)
+    imax = hillclimb_hull_f64(convex, wp.vec3d(local_dir))
     vertindex = convex.graph[vert_globalid + imax]
 
   if vertindex < 0:

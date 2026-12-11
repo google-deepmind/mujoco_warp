@@ -101,6 +101,26 @@ def hillclimb_hull(geom: Geom, local_dir: wp.vec3, imax: int, max_dist: float) -
 
 
 @wp.func
+def hillclimb_hull_f64(geom: Geom, local_dir: wp.vec3d) -> int:
+  """Find plane support without rounding near-duplicate hull vertices to the same dot product."""
+  imax = int(0)
+  max_dist = wp.dot(local_dir, wp.vec3d(geom.graphvert[geom.vertadr]))
+  prev = int(-1)
+  while imax != prev:
+    prev = imax
+    blk = geom.hullblk[geom.hullvertadr + imax]
+    for b in range(blk[0], blk[1]):
+      ev = geom.hulledge_vert[b]
+      ids = geom.hulledge_id[b]
+      for k in range(4):
+        dist = wp.dot(local_dir, wp.vec3d(wp.vec3(ev[k], ev[4 + k], ev[8 + k])))
+        if dist > max_dist:
+          max_dist = dist
+          imax = ids[k]
+  return imax
+
+
+@wp.func
 def make_gjk_geom(
   # Model:
   geom_dataid: wp.array2d[int],
