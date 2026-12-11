@@ -439,11 +439,7 @@ class Demo:
 
   def forward(self, tape):
     self.reset()
-    self.rollout.begin(tape)
-    with tape:
-      for step in range(self.horizon):
-        self.rollout.step(tape, step)
-    self.rollout.end(tape)
+    self.rollout.forward(tape)
 
   def optimize(self):
     if not self.params:
