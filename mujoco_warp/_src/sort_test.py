@@ -1351,9 +1351,9 @@ class SortTest(parameterized.TestCase):
     address = np.arange(d.contact.efc_address.size, dtype=np.int32).reshape(d.contact.efc_address.shape)
     copy = types.Contact(*(wp.clone(array) for array in _arrays(d.contact)))
     copy.worldid.assign(worldid)
-    copy.efc_address.assign(address[source])
+    copy.efc_address.assign(address)
     wp.launch(
-      sort._contact_place,
+      sort._contact_place_once,
       dim=d.naconmax,
       inputs=[
         d.nacon,
@@ -1361,6 +1361,8 @@ class SortTest(parameterized.TestCase):
         wp.array([0, 0, 3, 6], dtype=int),
         wp.array([0, 3, 3, 0], dtype=int),
         wp.array(source, dtype=int),
+        wp.array(copy.geom.numpy()[source], dtype=wp.vec2i),
+        wp.array(copy.pos.numpy()[source], dtype=wp.vec3).view(wp.uint32),
         sort._contact_rows(copy),
       ],
       outputs=[sort._contact_rows(d.contact)],
@@ -1403,12 +1405,23 @@ class SortTest(parameterized.TestCase):
     else:
       offsets = wp.empty((nworld, njmax), dtype=int)
       total = wp.empty(nworld, dtype=int)
+      unpacked = wp.full(nworld, -1, dtype=int)
       wp.launch(
         sort._sparse_offsets,
         dim=nworld,
-        inputs=[wp.array(rownnz, dtype=int), wp.array(counts, dtype=int), wp.array(order, dtype=int)],
-        outputs=[offsets, total],
+        inputs=[
+          wp.array(rownnz, dtype=int),
+          wp.array(rowadr, dtype=int),
+          wp.array(counts, dtype=int),
+          wp.array(order, dtype=int),
+        ],
+        outputs=[offsets, total, unpacked],
       )
+      for world in range(nworld):
+        moved = rowadr[world, order[world]] != local[world]
+        moved[counts[world] :] = False
+        expected_unpacked = np.max((local[world] + sorted_nnz[world])[moved], initial=0)
+        self.assertEqual(unpacked.numpy()[world], expected_unpacked)
       np.testing.assert_array_equal(total.numpy(), sorted_nnz[:nworld].sum(axis=1))
       for world in range(nworld):
         np.testing.assert_array_equal(offsets.numpy()[world, : counts[world]], local[world, : counts[world]])
@@ -1417,9 +1430,13 @@ class SortTest(parameterized.TestCase):
     colind_sorted, J_sorted = wp.full(colind.shape, -1, dtype=int), wp.full(J.shape, wp.nan, dtype=float)
     inputs = [wp.array(rowadr, dtype=int), wp.array(counts, dtype=int), wp.array(order, dtype=int), offsets, total]
     chunks = (nworld, (capacity + sort._CHUNK - 1) // sort._CHUNK)
-    wp.launch(sort._sparse_move, dim=chunks, inputs=inputs + [colind_wp, J_wp, False], outputs=[colind_sorted, J_sorted])
+    wp.launch(
+      sort._sparse_move, dim=chunks, inputs=inputs + [colind_wp, J_wp, False, chunks[1]], outputs=[colind_sorted, J_sorted]
+    )
     self.assertTrue(np.any(colind_sorted.numpy() == -1))
-    wp.launch(sort._sparse_move, dim=chunks, inputs=inputs + [colind_sorted, J_sorted, True], outputs=[colind_wp, J_wp])
+    wp.launch(
+      sort._sparse_move, dim=chunks, inputs=inputs + [colind_sorted, J_sorted, True, chunks[1]], outputs=[colind_wp, J_wp]
+    )
     np.testing.assert_array_equal(colind_wp.numpy(), expected_colind)
     np.testing.assert_array_equal(J_wp.numpy(), expected_J)
 
@@ -1436,10 +1453,10 @@ class SortTest(parameterized.TestCase):
     # Rows that stay in place are not copied: poison the copy.
     copy = wp.full(value.shape, 0xFFFFFFFF, dtype=wp.uint32)
     count, order_wp = wp.array(counts, dtype=int), wp.array(order, dtype=int)
-    wp.launch(sort._gather, dim=(2, 5, 2), inputs=[count, order_wp, value_wp], outputs=[copy])
+    wp.launch(sort._dense_move, dim=(2, 5, 2), inputs=[count, order_wp, value_wp, False], outputs=[copy])
     np.testing.assert_array_equal(copy.numpy()[0, 2], 0xFFFFFFFF)
     np.testing.assert_array_equal(copy.numpy()[0, 0], value[0, 1])
-    wp.launch(sort._restore, dim=(2, 5, 2), inputs=[count, order_wp, copy], outputs=[value_wp])
+    wp.launch(sort._dense_move, dim=(2, 5, 2), inputs=[count, order_wp, copy, True], outputs=[value_wp])
     np.testing.assert_array_equal(value_wp.numpy(), expected)
 
   @parameterized.product(nworld=(1, 2), jacobian=("dense", "sparse"), ordered=(True, False))
@@ -1645,7 +1662,7 @@ class SortTest(parameterized.TestCase):
     self.assertEqual(sort._constraint_rank in kernels, path in ("head", "placed"))
     self.assertEqual(sort._contact_unsorted in kernels, path != "placed")
     if not m.is_sparse:
-      self.assertEqual(sort._gather in kernels, path in ("rows", "merge"))
+      self.assertEqual(sort._dense_move in kernels, path in ("rows", "merge"))
     Jqvel_sorted = d.efc.Jqvel.numpy()
     address_sorted = d.contact.efc_address.numpy()[:count]
     contact = active & (d.efc.type.numpy() >= int(types.ConstraintType.CONTACT_FRICTIONLESS))
@@ -1720,6 +1737,58 @@ class SortTest(parameterized.TestCase):
       results.append(_sorted_rows(m, d))
     for name, value in results[0].items():
       np.testing.assert_array_equal(value, results[1][name], err_msg=name)
+
+  @parameterized.product(nworld=(1, 2), compact=(False, True))
+  def test_contact_rows_compact_blocks(self, nworld, compact):
+    """Dense compaction suppresses contact blocks without replacing the equality blocks."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse" solver="Newton">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 .1" condim="1"/>
+          <body pos="0 0 .09">
+            <joint name="a" type="slide" axis="0 0 1"/>
+            <geom size=".1" condim="3"/>
+          </body>
+          <body pos="1 0 .08">
+            <joint name="b" type="slide" axis="0 0 1"/>
+            <geom size=".1" condim="1"/>
+          </body>
+          <body pos="2 0 1"><joint name="c"/><geom size=".1"/></body>
+          <body pos="3 0 1"><joint name="d"/><geom size=".1"/></body>
+        </worldbody>
+        <equality><joint joint1="a"/><joint joint1="c"/><joint joint1="d"/></equality>
+      </mujoco>
+      """,
+    )
+    mjd.qvel[:] = [0.2, -0.3, 0.4, -0.5]
+    mujoco.mj_forward(mjm, mjd)
+    d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=16, njmax=64, dense_compact=compact)
+    self.assertEqual(d.cJ.size > 0, compact)
+    qpos = d.qpos.numpy()
+    if nworld == 2:
+      qpos[1, 1] = 0.2  # The second world has no frictionless contact.
+      d.qpos.assign(qpos)
+    m.opt.deterministic = _SORTED
+    d.efc.jtdaj_adr.fill_(-1)
+    d.efc.jtdaj_nrow.fill_(-1)
+    mjw.forward(m, d)
+    nefc = d.nefc.numpy()
+    for world in range(nworld):
+      mjd.qpos[:] = qpos[world]
+      mujoco.mj_forward(mjm, mjd)
+      self.assertEqual(nefc[world], mjd.nefc)
+      nblock = int(d.efc.jtdaj_nblock.numpy()[world])
+      self.assertEqual(nblock, 3 if compact else 3 + mjd.ncon)
+      expected_adr = [0, 1, 2] if compact else [0, 1, 2, 3, 4][:nblock]
+      expected_nrow = [1, 1, 1] if compact else ([1, 1, 1, 1, 4] if world == 0 else [1, 1, 1, 4])
+      np.testing.assert_array_equal(d.efc.jtdaj_adr.numpy()[world, :nblock], expected_adr)
+      np.testing.assert_array_equal(d.efc.jtdaj_nrow.numpy()[world, :nblock], expected_nrow)
+    if nworld == 2:
+      self.assertNotEqual(nefc[0], nefc[1])
 
   @parameterized.product(sparse=(False, True), unsorted=(0, 1))
   def test_contact_rows_place(self, sparse, unsorted):
@@ -1820,7 +1889,7 @@ class SortTest(parameterized.TestCase):
     )
     flag = wp.zeros(1, dtype=int)
     rows = wp.full(ncon + 2, -9, dtype=int)
-    contact_nnz = wp.full(ncon + 2 if sparse else 0, -9, dtype=int)
+    contact_rownnz = wp.full(ncon + 2 if sparse else 0, -9, dtype=int)
     wp.launch(
       sort._contact_row_count,
       dim=ncon + 2,
@@ -1833,7 +1902,7 @@ class SortTest(parameterized.TestCase):
         nacon,
         sort._contact_keys(contact),
       ],
-      outputs=[flag, rows, contact_nnz],
+      outputs=[flag, rows, contact_rownnz],
     )
     self.assertEqual(flag.numpy()[0], ncon if unsorted else 0)
     first = np.append(True, worldid[1:] != worldid[:-1])
@@ -1841,7 +1910,7 @@ class SortTest(parameterized.TestCase):
     np.testing.assert_array_equal(rows.numpy()[:ncon], expected_rows)
     np.testing.assert_array_equal(rows.numpy()[ncon:], -9)
     if sparse:
-      np.testing.assert_array_equal(contact_nnz.numpy()[:ncon][active], (nrow * rownnz)[active])
+      np.testing.assert_array_equal(contact_rownnz.numpy()[:ncon][active], rownnz[active])
     nnz_wp = wp.array(nnz, dtype=int) if sparse else wp.empty(0, dtype=int)
     wp.launch(
       sort._contact_rows_place,
@@ -1856,7 +1925,7 @@ class SortTest(parameterized.TestCase):
         wp.array(nblock, dtype=int),
         flag,
         rows,
-        contact_nnz,
+        contact_rownnz,
       ],
       outputs=[address_wp, id_wp, adr_wp, nrow_wp, rownnz_wp, rowadr_wp],
     )
@@ -1870,6 +1939,64 @@ class SortTest(parameterized.TestCase):
     else:
       np.testing.assert_array_equal(rownnz_wp.numpy(), efc_rownnz)
       np.testing.assert_array_equal(rowadr_wp.numpy(), efc_rowadr)
+
+  @parameterized.product(nworld=(1, 2), cone=(types.ConeType.PYRAMIDAL, types.ConeType.ELLIPTIC))
+  def test_constraint_primary_components(self, nworld, cone):
+    """Contact components follow both contiguous and permuted addresses, and scratch is reset."""
+    capacity = 8
+    limit = int(types.ConstraintType.LIMIT_JOINT)
+    contact = int(
+      types.ConstraintType.CONTACT_PYRAMIDAL if cone == types.ConeType.PYRAMIDAL else types.ConstraintType.CONTACT_ELLIPTIC
+    )
+    rowtype = np.tile([limit, limit, contact, contact, contact, contact, contact, -1], (nworld, 1))
+    ids = np.tile([0, 0, 0, 0, 0, 0, 0, -1], (nworld, 1))
+    if nworld == 2:
+      ids[1, 2:7] = 1
+    addresses = np.array([[2, 3, 4, 5], [5, 2, 4, 3]], dtype=np.int32)[:nworld]
+    ranks = np.array([9, 7], dtype=np.int32)[:nworld]
+    keys = wp.full((nworld, capacity), wp.vec4i(-1), dtype=wp.vec4i)
+    count, nblock = wp.full(nworld, -1, dtype=int), wp.full(nworld, -1, dtype=int)
+    head, disorder = wp.full(nworld, -1, dtype=int), wp.full(nworld, -1, dtype=int)
+    unpacked, block_disorder = wp.full(nworld, -1, dtype=int), wp.full(nworld, -1, dtype=int)
+    Jqvel = wp.full((nworld, capacity), 3.0, dtype=float)
+    wp.launch(
+      sort._constraint_primary,
+      dim=(nworld, capacity),
+      inputs=[
+        int(cone),
+        wp.empty(0, dtype=int),
+        wp.full(nworld, 7, dtype=int),
+        wp.full(nworld, 3 if cone == types.ConeType.PYRAMIDAL else 4, dtype=int),
+        wp.array(addresses, dtype=int),
+        wp.array(np.arange(nworld), dtype=int),
+        wp.array(rowtype, dtype=int),
+        wp.array(ids, dtype=int),
+        wp.full(nworld, 2, dtype=int),
+        capacity,
+        64,
+        wp.array([nworld], dtype=int),
+        wp.empty(0, dtype=int),
+        wp.ones(1, dtype=int),
+        wp.array(ranks, dtype=int),
+      ],
+      outputs=[Jqvel, count, nblock, keys, head, disorder, unpacked, block_disorder],
+    )
+    expected = np.full((nworld, capacity, 4), -1, dtype=np.int32)
+    expected[:, :7, 0] = rowtype[:, :7]
+    expected[:, :7, 1] = 0
+    expected[:, :7, 2] = ids[:, :7]
+    expected[:, :7, 3] = 0
+    expected[:, 1, 3] = 1  # Both sides of a joint limit retain their assembly order.
+    for world in range(nworld):
+      expected[world, addresses[world], 2] = ranks[world]
+      expected[world, addresses[world], 3] = np.arange(4)
+    np.testing.assert_array_equal(keys.numpy(), expected)
+    np.testing.assert_array_equal(count.numpy(), 7)
+    np.testing.assert_array_equal(nblock.numpy(), 2)
+    for array in (head, disorder, unpacked, block_disorder):
+      np.testing.assert_array_equal(array.numpy(), 0)
+    np.testing.assert_array_equal(Jqvel.numpy()[:, :2], 0)
+    np.testing.assert_array_equal(Jqvel.numpy()[:, 2:], 3)
 
   def test_constraint_head(self):
     """The passes only order the rows that precede a sorted tail of contact rows."""
@@ -1912,7 +2039,12 @@ class SortTest(parameterized.TestCase):
     self.assertGreater(disordered.sum(), 3)
     self.assertGreater((~disordered & (counts > 0)).sum(), 1)
     head, disorder = wp.zeros(nworld, dtype=int), wp.zeros(nworld, dtype=int)
-    wp.launch(sort._constraint_unsorted, dim=(nworld, capacity), inputs=[count, keys], outputs=[head, disorder])
+    wp.launch(
+      sort._constraint_unsorted,
+      dim=(nworld, capacity),
+      inputs=[wp.empty((0, 0), dtype=int), count, wp.empty(0, dtype=int), keys],
+      outputs=[head, disorder, wp.empty(0, dtype=int)],
+    )
     np.testing.assert_array_equal(head.numpy(), [case[3] for case in cases])
     np.testing.assert_array_equal(disorder.numpy(), disordered)
     # Ordering the head alone is the stable order of every row, with merge passes or as one block.
@@ -2004,11 +2136,67 @@ class SortTest(parameterized.TestCase):
     wp.launch(
       sort._block_place,
       dim=(2, capacity),
-      inputs=[wp.array(adr, dtype=int), wp.array(nrow, dtype=int), wp.array(nblock, dtype=int), wp.array(inverse, dtype=int)],
-      outputs=[adr_out, nrow_out],
+      inputs=[
+        wp.array(adr, dtype=int),
+        wp.array(nrow, dtype=int),
+        wp.array(nblock, dtype=int),
+        wp.empty(0, dtype=int),
+        wp.empty(0, dtype=int),
+        wp.array(inverse, dtype=int),
+      ],
+      outputs=[adr_out, nrow_out, wp.empty(2, dtype=int)],
     )
     np.testing.assert_array_equal(adr_out.numpy(), expected_adr)
     np.testing.assert_array_equal(nrow_out.numpy(), expected_nrow)
+
+  @parameterized.product(nworld=(1, 2), remapped=(False, True))
+  def test_ordered_blocks(self, nworld, remapped):
+    """Ordered blocks are left alone only when their rows also keep their addresses."""
+    capacity = 4
+    primary = np.zeros((nworld, capacity, 4), dtype=np.int32)
+    primary[:, :, 0] = int(types.ConstraintType.CONTACT_FRICTIONLESS)
+    primary[:, :, 2] = np.arange(capacity)
+    keys = sort._ConstraintKeys()
+    keys.primary = wp.array(primary, dtype=wp.vec4i)
+    adr = np.array([[0, 2, -1, -1], [2, 0, -1, -1]], dtype=np.int32)[:nworld]
+    nrow = np.array([[2, 1, -1, -1], [1, 2, -1, -1]], dtype=np.int32)[:nworld]
+    nblock = wp.full(nworld, 2, dtype=int)
+    head, disorder = wp.zeros(nworld, dtype=int), wp.zeros(nworld, dtype=int)
+    block_disorder = wp.zeros(nworld, dtype=int)
+    adr_wp = wp.array(adr, dtype=int)
+    wp.launch(
+      sort._constraint_unsorted,
+      dim=(nworld, capacity),
+      inputs=[adr_wp, wp.full(nworld, capacity, dtype=int), nblock, keys],
+      outputs=[head, disorder, block_disorder],
+    )
+    np.testing.assert_array_equal(head.numpy(), 0)
+    np.testing.assert_array_equal(disorder.numpy(), 0)
+    np.testing.assert_array_equal(block_disorder.numpy(), np.arange(nworld))
+    inverse = np.tile([2, 3, 0, 1] if remapped else np.arange(capacity), (nworld, 1))
+    if remapped:
+      head.fill_(capacity)
+    adr_out, nrow_out = wp.full((nworld, capacity), -9, dtype=int), wp.full((nworld, capacity), -9, dtype=int)
+    moved = wp.full(nworld, -9, dtype=int)
+    wp.launch(
+      sort._block_place,
+      dim=(nworld, capacity),
+      inputs=[adr_wp, wp.array(nrow, dtype=int), nblock, head, block_disorder, wp.array(inverse, dtype=int)],
+      outputs=[adr_out, nrow_out, moved],
+    )
+    expected_adr, expected_nrow = np.full((nworld, capacity), -9), np.full((nworld, capacity), -9)
+    expected_count = np.zeros(nworld, dtype=np.int32)
+    for world in range(nworld):
+      if remapped or world == 1:
+        heads = inverse[world, adr[world, :2]]
+        order = np.argsort(heads)
+        expected_adr[world, :2] = heads[order]
+        expected_nrow[world, :2] = nrow[world, order]
+        expected_count[world] = 2
+    np.testing.assert_array_equal(adr_out.numpy(), expected_adr)
+    np.testing.assert_array_equal(nrow_out.numpy(), expected_nrow)
+    np.testing.assert_array_equal(moved.numpy(), expected_count)
+    np.testing.assert_array_equal(nblock.numpy(), 2)
 
   @parameterized.product(stride=(1, 2, 8), bounded=(False, True))
   def test_sparse_lanes(self, stride, bounded):
@@ -2056,7 +2244,7 @@ class SortTest(parameterized.TestCase):
     colind_sorted, J_sorted = wp.full(colind.shape, -1, dtype=int), wp.full(J.shape, wp.nan, dtype=float)
     inputs = [rowadr_wp, count, order_wp, offsets_wp, bound]
     wp.launch(
-      sort._sparse_move_lanes,
+      sort._sparse_move,
       dim=(nworld, stride),
       inputs=inputs + [colind_wp, J_wp, False, stride],
       outputs=[colind_sorted, J_sorted],
@@ -2066,7 +2254,7 @@ class SortTest(parameterized.TestCase):
     np.testing.assert_array_equal(colind_sorted.numpy()[1, 5:], -1)
     np.testing.assert_array_equal(colind_sorted.numpy()[0, total[0] :], -1)
     wp.launch(
-      sort._sparse_move_lanes,
+      sort._sparse_move,
       dim=(nworld, stride),
       inputs=inputs + [colind_sorted, J_sorted, True, stride],
       outputs=[colind_wp, J_wp],
@@ -2081,6 +2269,7 @@ class SortTest(parameterized.TestCase):
       ("_LANES", 3),
       ("_LANES", 1 << 30),
       ("_BLOCK_RANK_NJMAX", 0),
+      ("_SCAN_MAX", 0),
       ("_HEAD_NJMAX", 0),
       ("_BUCKET_NCONMAX", 0),
       ("CONTACTS", 0),
@@ -2168,14 +2357,15 @@ class SortTest(parameterized.TestCase):
       self.assertEqual(sort._contact_row_count in kernels, name not in ("_BUCKET_NCONMAX", "CONTACTS"))
       self.assertEqual(sort._contact_unsorted in kernels, name in ("_BUCKET_NCONMAX", "CONTACTS"))
       if m.is_sparse:
-        self.assertEqual(sort._sparse_unpacked in kernels, not unsorted_contacts)
+        self.assertEqual(sort._sparse_unpacked in kernels, not unsorted_contacts and name != "_SCAN_MAX")
         self.assertEqual(sort._block_place in kernels, name != "_BLOCK_RANK_NJMAX")
         self.assertEqual(sort._block_gather in kernels, name == "_BLOCK_RANK_NJMAX")
-        self.assertEqual(sort._sparse_move_lanes in kernels, lanes)
-        self.assertEqual(sort._sparse_move in kernels, not lanes)
+        self.assertIn(sort._sparse_move, kernels)
+        nchunk = (d.njmax_nnz + sort._CHUNK - 1) // sort._CHUNK
+        stride = path[1] if patch and name == "_LANES" else sort._LANES
+        self.assertEqual(tuple(kernels[sort._sparse_move]), (d.nworld, stride if lanes else nchunk))
       else:
-        self.assertEqual(sort._gather in kernels, not lanes)
-        self.assertEqual(sort._restore in kernels, not lanes)
+        self.assertEqual(sort._dense_move in kernels, not lanes)
     # Contacts only place their rows while each walks few contacts of its world.
     self.assertEqual(placed, [True, path[0] not in ("_BUCKET_NCONMAX", "CONTACTS")])
     for name, value in results[0].items():
@@ -2239,8 +2429,7 @@ class SortTest(parameterized.TestCase):
       # The rows were allocated in the order of the buffer: they moved to their canonical place.
       np.testing.assert_array_equal(d.efc.J.numpy(), before)
       separate = width != sort._LANES or nworld == 1
-      self.assertEqual(sort._gather in kernels, separate)
-      self.assertEqual(sort._restore in kernels, separate)
+      self.assertEqual(sort._dense_move in kernels, separate)
       results.append(_sorted_rows(m, d))
     for name, value in results[0].items():
       np.testing.assert_array_equal(value, results[1][name], err_msg=name)
@@ -2352,9 +2541,8 @@ class SortTest(parameterized.TestCase):
     self.assertEqual(buffers[0] is not None, case in ("buffer", "limit"))
     kernels = [kernel for kernel, _ in launched]
     for kernel in (sort._contact_group_keys, sort._contact_place_once):
-      self.assertEqual(kernel in kernels, case in ("buffer", "limit"), kernel.key)
-    for kernel in (sort._contact_group, sort._contact_place):
-      self.assertEqual(kernel in kernels, case in ("incremental", "filter", "flex"), kernel.key)
+      self.assertEqual(kernel in kernels, case in ("buffer", "limit", "incremental", "filter", "flex"), kernel.key)
+    self.assertEqual(sort._contact_restore in kernels, case in ("incremental", "filter", "flex", "merge", "above"))
     self.assertEqual(sort._contact_gather in kernels, case in ("merge", "above"))
     self.assertEqual(any(kernel.module is sort._contact_buckets.module for kernel in kernels), case != "none")
     # The narrowphase launches write the contact count, and the contacts to the buffer if any.
@@ -2432,7 +2620,6 @@ class SortTest(parameterized.TestCase):
     self.assertIsNotNone(sort.contact_buffer(m, d))
     ctx = collision_driver.prepare_collision_context(m, d)
     collision_driver.collision(m, d, ctx=ctx)
-    self.assertIsNone(ctx.contact)
     # A narrowphase that is called with the context afterwards writes its contacts to `d.contact`.
     d.nacon.zero_()
     d.contact.dist.fill_(wp.inf)

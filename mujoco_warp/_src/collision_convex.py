@@ -22,7 +22,6 @@ from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import allocate_multiccd_scratch
 from mujoco_warp._src.collision_core import contact_margin_gap
 from mujoco_warp._src.collision_core import contact_material_params
-from mujoco_warp._src.collision_core import contact_outputs
 from mujoco_warp._src.collision_core import contact_params
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import geom_collision_pair_from_types
@@ -1370,7 +1369,24 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   ctx.nccd.zero_()
 
   # Contact outputs
-  outputs = contact_outputs(d, ctx)
+  contact_outputs = [
+    d.contact.dist,
+    d.contact.pos,
+    d.contact.frame,
+    d.contact.includemargin,
+    d.contact.friction,
+    d.contact.solref,
+    d.contact.solreffriction,
+    d.contact.solimp,
+    d.contact.dim,
+    d.contact.geom,
+    d.contact.efc_address,
+    d.contact.worldid,
+    d.contact.type,
+    d.contact.geomcollisionid,
+    d.contact.adhesion,
+    d.nacon,
+  ]
 
   # Launch heightfield collision kernels (no multiccd args, 74 args total)
   for geom_pair in collision_table:
@@ -1445,7 +1461,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ctx.epa_horizon,
           ctx.nccd,
         ],
-        outputs=outputs + [d.overflow],
+        outputs=contact_outputs + [d.overflow],
       )
 
   # Launch non-heightfield collision kernels (no hfield args)
@@ -1543,5 +1559,5 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ctx.multiccd_face2,
           ctx.nccd,
         ],
-        outputs=outputs + [d.overflow],
+        outputs=contact_outputs + [d.overflow],
       )

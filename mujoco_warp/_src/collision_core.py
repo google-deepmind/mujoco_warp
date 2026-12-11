@@ -23,12 +23,10 @@ import warp as wp
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MINMU
-from mujoco_warp._src.types import Contact
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import FricMix
-from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolMix
@@ -866,7 +864,6 @@ class CollisionContext:
     spec_fast_cid: compacted fast broadphase pairs  (naconmax,)
     spec_pair_state: per-pair speculative state     (naconmax,)
     spec_state: speculative pass counters           (4,)
-    contact: arrays that the narrowphase writes contacts to instead of `Data.contact`, or None
   """
 
   collision_pair: wp.array
@@ -905,7 +902,6 @@ class CollisionContext:
   spec_fast_cid: wp.array = None
   spec_pair_state: wp.array = None
   spec_state: wp.array = None
-  contact: Contact | None = None
 
 
 @wp.func
@@ -1031,29 +1027,6 @@ def flex_bvh_refit(
   child2 = adr + child[1]
   bvh_lower_out[worldid, nodeid] = wp.min(bvh_lower_out[worldid, child1], bvh_lower_out[worldid, child2])
   bvh_upper_out[worldid, nodeid] = wp.max(bvh_upper_out[worldid, child1], bvh_upper_out[worldid, child2])
-
-
-def contact_outputs(d: Data, ctx: CollisionContext) -> list[wp.array]:
-  """The contact arrays and the contact count that the narrowphase writes with `write_contact`."""
-  contact = d.contact if ctx.contact is None else ctx.contact
-  return [
-    contact.dist,
-    contact.pos,
-    contact.frame,
-    contact.includemargin,
-    contact.friction,
-    contact.solref,
-    contact.solreffriction,
-    contact.solimp,
-    contact.dim,
-    contact.geom,
-    contact.efc_address,
-    contact.worldid,
-    contact.type,
-    contact.geomcollisionid,
-    contact.adhesion,
-    d.nacon,
-  ]
 
 
 def create_collision_context(naconmax: int) -> CollisionContext:

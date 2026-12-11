@@ -360,39 +360,25 @@ def _merge(compare: Callable):
 
 
 @wp.kernel
-def _gather(
+def _dense_move(
   # In:
   count_in: wp.array[int],
   order_in: wp.array2d[int],
   value_in: wp.array3d[wp.uint32],
+  restore: bool,
   # Out:
   value_out: wp.array3d[wp.uint32],
 ):
-  # A few adjacent columns per thread: neighbouring threads then read and write neighbouring memory,
-  # which a thread that walks a whole row, next to threads that walk other rows, does not.
+  # Neighbouring threads move neighbouring chunks rather than walking whole rows.
   worldid, row, chunk = wp.tid()
   if row < count_in[worldid]:
     source = order_in[worldid, row]
     # Rows that are already in place do not move: with sorted contacts that is most of them.
     if source != row:
+      if restore:
+        source = row
       for col in range(_CHUNK * chunk, wp.min(_CHUNK * chunk + _CHUNK, value_in.shape[2])):
         value_out[worldid, row, col] = value_in[worldid, source, col]
-
-
-@wp.kernel
-def _restore(
-  # In:
-  count_in: wp.array[int],
-  order_in: wp.array2d[int],
-  value_in: wp.array3d[wp.uint32],
-  # Out:
-  value_out: wp.array3d[wp.uint32],
-):
-  worldid, row, chunk = wp.tid()
-  if row < count_in[worldid]:
-    if order_in[worldid, row] != row:
-      for col in range(_CHUNK * chunk, wp.min(_CHUNK * chunk + _CHUNK, value_in.shape[2])):
-        value_out[worldid, row, col] = value_in[worldid, row, col]
 
 
 @wp.func
@@ -408,7 +394,7 @@ def _dense_lane(
   # Out:
   value_out: wp.array3d[wp.uint32],
 ):
-  """Copy the sorted rows out like `_gather`, or restore the copy like `_restore`.
+  """Copy or restore the sorted rows like `_dense_move`.
 
   One of the threads of a world that stride over the chunks of its rows in use: neighbouring threads
   move neighbouring chunks, and no thread is launched for the rows that are not in use.
@@ -487,99 +473,6 @@ def _contact_buckets(
 
 
 @wp.kernel
-def _contact_group(
-  # Data in:
-  contact_worldid_in: wp.array[int],
-  nacon_in: wp.array[int],
-  # In:
-  offset_in: wp.array[int],
-  slot_in: wp.array[int],
-  rows_in: _ContactRows,
-  # Out:
-  source_out: wp.array[int],
-  rows_out: _ContactRows,
-):
-  """Copy the contacts of each world next to each other, in no particular order."""
-  conid = wp.tid()
-  if conid >= wp.min(nacon_in[0], slot_in.shape[0]):
-    return
-  target = offset_in[_contact_bucket(contact_worldid_in[conid], offset_in.shape[0])] + slot_in[conid]
-  source_out[target] = conid
-  _move_contact(rows_in, conid, target, rows_out)
-
-
-@wp.kernel
-def _contact_place(
-  # Data in:
-  nacon_in: wp.array[int],
-  # In:
-  keys_in: _ContactKeys,
-  offset_in: wp.array[int],
-  count_in: wp.array[int],
-  source_in: wp.array[int],
-  rows_in: _ContactRows,
-  # Out:
-  rows_out: _ContactRows,
-):
-  """Move each grouped contact to its canonical position: after the contacts that precede it."""
-  slot = wp.tid()
-  if slot >= wp.min(nacon_in[0], source_in.shape[0]):
-    return
-  bucket = _contact_bucket(keys_in.worldid[slot], offset_in.shape[0])
-  start = offset_in[bucket]
-  rank = start
-  conid = source_in[slot]
-  # Same stable order as the merge passes: an equal contact only precedes this one from a lower
-  # index in the contact buffer, not from a lower slot of the bucket.
-  for other in range(start, start + count_in[bucket]):
-    if other != slot:
-      if source_in[other] < conid:
-        if not _contact_less(keys_in, 0, slot, other):
-          rank += 1
-      elif _contact_less(keys_in, 0, other, slot):
-        rank += 1
-  _move_contact(rows_in, slot, rank, rows_out)
-
-
-@wp.func
-def _contact_precedes(
-  # In:
-  keys: _ContactKeys,
-  source: wp.array[int],
-  geom: wp.array[wp.vec2i],
-  pos: wp.array2d[wp.uint32],
-  outer: bool,
-  a: int,
-  b: int,
-  gb: wp.vec2i,
-) -> bool:
-  """Whether the contact in slot a of a bucket precedes the one in slot b in the stable order.
-
-  The grouped copies of the first keys decide most pairs: `gb` is the geom pair of slot b.
-  """
-  # The contacts of an outer bucket differ in their world IDs, which are not in the grouped copy.
-  if not outer:
-    ga = geom[a]
-    for i in range(2):
-      if ga[i] != gb[i]:
-        return ga[i] < gb[i]
-    # Flex features precede the position of a flex contact.
-    if not ((ga[0] < 0 or ga[1] < 0) and keys.flex.shape[0] > 0):
-      for i in range(3):
-        if pos[a, i] != pos[b, i]:
-          return float_key(pos[a, i]) < float_key(pos[b, i])
-  # Seldom reached: the remaining keys are read where collision detection wrote them, and equal
-  # contacts keep the order in which they were written, like the stable merge.
-  sa = source[a]
-  sb = source[b]
-  if _contact_less(keys, 0, sa, sb):
-    return True
-  if _contact_less(keys, 0, sb, sa):
-    return False
-  return sa < sb
-
-
-@wp.kernel
 def _contact_group_keys(
   # Data in:
   contact_surfacevel_in: wp.array[wp.vec3],
@@ -635,11 +528,48 @@ def _contact_place_once(
   outer = bucket == 0 or bucket == nbucket - 1
   start = offset_in[bucket]
   rank = start
-  own = geom_in[slot]
+  own_geom = geom_in[slot]
+  own_pos0 = pos_in[slot, 0]
+  own_pos1 = pos_in[slot, 1]
+  own_pos2 = pos_in[slot, 2]
+  has_flex = keys_in.flex.shape[0] > 0
   for other in range(start, start + count_in[bucket]):
-    if other != slot:
-      if _contact_precedes(keys_in, source_in, geom_in, pos_in, outer, other, slot, own):
-        rank += 1
+    if other == slot:
+      continue
+    decided = False
+    precedes = False
+    # Outer buckets can contain different world IDs; compare the full keys there.
+    if not outer:
+      geom = geom_in[other]
+      if geom[0] != own_geom[0]:
+        precedes = geom[0] < own_geom[0]
+        decided = True
+      elif geom[1] != own_geom[1]:
+        precedes = geom[1] < own_geom[1]
+        decided = True
+      elif not ((geom[0] < 0 or geom[1] < 0) and has_flex):
+        # Flex features precede position. Rigid pairs usually decide on these grouped keys.
+        pos0 = pos_in[other, 0]
+        pos1 = pos_in[other, 1]
+        pos2 = pos_in[other, 2]
+        if pos0 != own_pos0:
+          precedes = float_key(pos0) < float_key(own_pos0)
+          decided = True
+        elif pos1 != own_pos1:
+          precedes = float_key(pos1) < float_key(own_pos1)
+          decided = True
+        elif pos2 != own_pos2:
+          precedes = float_key(pos2) < float_key(own_pos2)
+          decided = True
+    if not decided:
+      # Equal contacts keep their original buffer order, not their slot in the bucket.
+      other_conid = source_in[other]
+      if other_conid < conid:
+        precedes = not _contact_less(keys_in, 0, conid, other_conid)
+      else:
+        precedes = _contact_less(keys_in, 0, other_conid, conid)
+    if precedes:
+      rank += 1
   _move_contact(rows_in, conid, rank, rows_out)
 
 
@@ -737,7 +667,7 @@ def _contact_row_count(
   rows_out: wp.array[int],
   nnz_out: wp.array[int],
 ):
-  """Rows and nonzeros that each contact allocated, and the count of `_contact_unsorted`."""
+  """Rows and nonzeros per row of each contact, and the count of `_contact_unsorted`."""
   conid = wp.tid()
   if conid >= wp.min(nacon_in[0], rows_out.shape[0]):
     return
@@ -761,7 +691,7 @@ def _contact_row_count(
       rownnz = int(0)
       if worldid >= 0 and worldid < efc_J_rownnz_in.shape[0] and first < efc_J_rownnz_in.shape[1]:
         rownnz = efc_J_rownnz_in[worldid, first]
-      nnz_out[conid] = nrow * rownnz
+      nnz_out[conid] = rownnz
   rows_out[conid] = rows
 
 
@@ -778,7 +708,7 @@ def _contact_rows_place(
   nblock_in: wp.array[int],
   unsorted_in: wp.array[int],
   rows_in: wp.array[int],
-  contact_nnz_in: wp.array[int],
+  contact_rownnz_in: wp.array[int],
   # Data out:
   contact_efc_address_out: wp.array2d[int],
   efc_id_out: wp.array2d[int],
@@ -810,14 +740,16 @@ def _contact_rows_place(
   nefc = nefc_in[worldid]
   if nefc > njmax_in:
     return
-  sparse = contact_nnz_in.shape[0] > 0
+  sparse = contact_rownnz_in.shape[0] > 0
   nnz = int(0)
+  rownnz = int(0)
   contact_nnz = int(0)
   if sparse:
     nnz = nnz_in[worldid]
     if nnz > njmax_nnz_in:
       return
-    contact_nnz = contact_nnz_in[conid]
+    rownnz = contact_rownnz_in[conid]
+    contact_nnz = nrow * rownnz
   frictionless = (rows & _ROWS_FRICTIONLESS) != 0
   # Rows, nonzeros and contacts with rows that precede this contact, and those of the world.
   before = int(0)
@@ -837,7 +769,7 @@ def _contact_rows_place(
     if other_nrow != 0:
       other_nnz = int(0)
       if sparse:
-        other_nnz = contact_nnz_in[other]
+        other_nnz = other_nrow * contact_rownnz_in[other]
       total += other_nrow
       total_nnz += other_nnz
       total_count += 1
@@ -854,7 +786,7 @@ def _contact_rows_place(
     if other_nrow != 0:
       other_nnz = int(0)
       if sparse:
-        other_nnz = contact_nnz_in[other]
+        other_nnz = other_nrow * contact_rownnz_in[other]
       total += other_nrow
       total_nnz += other_nnz
       total_count += 1
@@ -872,7 +804,6 @@ def _contact_rows_place(
   if base < 0 or nnz_base < 0 or block_base < 0:
     return
   target = base + before
-  rownnz = contact_nnz / nrow
   for i in range(nrow):
     contact_efc_address_out[conid, i] = target + i
     efc_id_out[worldid, target + i] = conid
@@ -920,9 +851,7 @@ def _contact_row_rank(
   if worldid < 0 or worldid >= nefc_in.shape[0]:
     return
   count = _constraint_count(nefc_in, njmax_in, njmax_nnz_in, nnz_in, worldid)
-  nrow = contact_dim_in[conid]
-  if opt_cone == int(types.ConeType.PYRAMIDAL):
-    nrow = wp.max(1, 2 * (nrow - 1))
+  nrow = _contact_nrow(opt_cone, contact_dim_in[conid])
   rows = int(0)
   for i in range(wp.min(nrow, contact_efc_address_in.shape[1])):
     row = contact_efc_address_in[conid, i]
@@ -984,6 +913,8 @@ def _constraint_primary(
   keys_out: wp.array2d[wp.vec4i],
   unsorted_out: wp.array[int],
   disorder_out: wp.array[int],
+  unpacked_out: wp.array[int],
+  block_disorder_out: wp.array[int],
 ):
   worldid, row = wp.tid()
   count = _constraint_count(nefc_in, njmax_in, njmax_nnz_in, nnz_in, worldid)
@@ -992,6 +923,10 @@ def _constraint_primary(
     # The counts that the next launch raises.
     unsorted_out[worldid] = 0
     disorder_out[worldid] = 0
+    if unpacked_out.shape[0] > 0:
+      unpacked_out[worldid] = 0
+    if block_disorder_out.shape[0] > 0:
+      block_disorder_out[worldid] = 0
     if nblock_out.shape[0] > 0:
       nblock_out[worldid] = wp.where(count > 0, efc_jtdaj_nblock_in[worldid], 0)
   if row >= count:
@@ -1026,26 +961,33 @@ def _constraint_primary(
       if unsorted_in[0] != 0:
         rank = rank_in[id]
       if contact_worldid_in[id] == worldid and rank >= 0:
-        nrow = contact_dim_in[id]
-        if opt_cone == int(types.ConeType.PYRAMIDAL):
-          nrow = wp.max(1, 2 * (nrow - 1))
-        for i in range(wp.min(nrow, contact_efc_address_in.shape[1])):
-          if contact_efc_address_in[id, i] == row:
-            id = rank
-            component = i
-            break
+        max_dim = wp.min(_contact_nrow(opt_cone, contact_dim_in[id]), contact_efc_address_in.shape[1])
+        c = row - contact_efc_address_in[id, 0]
+        if c >= 0 and c < max_dim and contact_efc_address_in[id, c] == row:
+          id = rank
+          component = c
+        else:
+          for i in range(max_dim):
+            if contact_efc_address_in[id, i] == row:
+              id = rank
+              component = i
+              break
   # Force reconstruction requires all connects before welds, regardless of XML equality IDs.
   keys_out[worldid, row] = wp.vec4i(row_type, subtype, id, component)
 
 
 @wp.kernel
 def _constraint_unsorted(
+  # Data in:
+  efc_jtdaj_adr_in: wp.array2d[int],
   # In:
   count_in: wp.array[int],
+  nblock_in: wp.array[int],
   keys_in: _ConstraintKeys,
   # Out:
   unsorted_out: wp.array[int],
   disorder_out: wp.array[int],
+  block_disorder_out: wp.array[int],
 ):
   """Count the leading rows of each world that the sort has to order, if any row is out of order.
 
@@ -1056,6 +998,9 @@ def _constraint_unsorted(
   """
   worldid, row = wp.tid()
   count = count_in[worldid]
+  if block_disorder_out.shape[0] > 0 and row > 0 and row < nblock_in[worldid]:
+    if efc_jtdaj_adr_in[worldid, row] < efc_jtdaj_adr_in[worldid, row - 1]:
+      block_disorder_out[worldid] = 1
   if row >= count:
     return
   contact = int(types.ConstraintType.CONTACT_FRICTIONLESS)
@@ -1265,6 +1210,8 @@ def _remap_contacts(
     count = int(0)
     if worldid >= 0 and worldid < count_in.shape[0]:
       count = count_in[worldid]
+    if count == 0:
+      return
     for component in range(contact_efc_address_in.shape[1]):
       row = contact_efc_address_in[conid, component]
       if row >= 0 and row < count:
@@ -1284,7 +1231,7 @@ def _remap_friction(
 ):
   worldid, dofid = wp.tid()
   # Assembly only writes these addresses, and the solver only reads them, with friction rows.
-  if nf_in[worldid] == 0:
+  if nf_in[worldid] == 0 or count_in[worldid] == 0:
     return
   row = dof_frictionadr_in[worldid, dofid]
   if row >= 0 and row < count_in[worldid]:
@@ -1295,21 +1242,31 @@ def _remap_friction(
 def _sparse_offsets(
   # Data in:
   efc_J_rownnz_in: wp.array2d[int],
+  efc_J_rowadr_in: wp.array2d[int],
   # In:
   count_in: wp.array[int],
   order_in: wp.array2d[int],
   # Out:
   offsets_out: wp.array2d[int],
   nnz_out: wp.array[int],
+  unpacked_out: wp.array[int],
 ):
   worldid = wp.tid()
   offset = int(0)
+  unpacked = int(0)
   offsets_out[worldid, 0] = 0
   # Scan assembled rows within each world, not the (possibly interleaved) contact buffer.
   for row in range(count_in[worldid]):
     offsets_out[worldid, row] = offset
-    offset += efc_J_rownnz_in[worldid, order_in[worldid, row]]
+    source = order_in[worldid, row]
+    rownnz = efc_J_rownnz_in[worldid, source]
+    if unpacked_out.shape[0] > 0:
+      if efc_J_rowadr_in[worldid, source] != offset:
+        unpacked = offset + rownnz
+    offset += rownnz
   nnz_out[worldid] = offset
+  if unpacked_out.shape[0] > 0:
+    unpacked_out[worldid] = unpacked
 
 
 @wp.func
@@ -1336,48 +1293,6 @@ def _sparse_nnz(
   return offsets_in[worldid + 1, 0] - offsets_in[worldid, 0]
 
 
-@wp.func
-def _sparse_chunk(
-  # Data in:
-  efc_J_rowadr_in: wp.array2d[int],
-  # In:
-  count_in: wp.array[int],
-  order_in: wp.array2d[int],
-  offsets_in: wp.array2d[int],
-  colind_in: wp.array2d[int],
-  J_in: wp.array2d[float],
-  restore: bool,
-  worldid: int,
-  first: int,
-  last: int,
-  # Out:
-  colind_out: wp.array2d[int],
-  J_out: wp.array2d[float],
-):
-  """Move the packed elements from first up to last, which all lie within the sorted rows."""
-  # Last row that starts at or before the first element: the row that holds it, since the empty
-  # rows that share an offset precede it.
-  count = count_in[worldid]
-  row = int(0)
-  hi = count
-  while hi - row > 1:
-    mid = (row + hi) // 2
-    if _sparse_offset(offsets_in, worldid, mid) <= first:
-      row = mid
-    else:
-      hi = mid
-  shift = efc_J_rowadr_in[worldid, order_in[worldid, row]] - _sparse_offset(offsets_in, worldid, row)
-  for i in range(first, last):
-    while row + 1 < count and _sparse_offset(offsets_in, worldid, row + 1) <= i:
-      row += 1
-      shift = efc_J_rowadr_in[worldid, order_in[worldid, row]] - _sparse_offset(offsets_in, worldid, row)
-    # Rows whose nonzeros are already in place do not move: with sorted contacts that is many.
-    if shift != 0:
-      source = i + wp.where(restore, 0, shift)
-      colind_out[worldid, i] = colind_in[worldid, source]
-      J_out[worldid, i] = J_in[worldid, source]
-
-
 @wp.kernel
 def _sparse_move(
   # Data in:
@@ -1390,23 +1305,39 @@ def _sparse_move(
   colind_in: wp.array2d[int],
   J_in: wp.array2d[float],
   restore: bool,
+  stride: int,
   # Out:
   colind_out: wp.array2d[int],
   J_out: wp.array2d[float],
 ):
-  """Pack the nonzeros of the sorted rows into a copy, or restore the packed copy.
+  """Pack or restore nonzeros with neighbouring threads moving neighbouring chunks.
 
-  One thread per few packed elements rather than per row: neighbouring threads then read and write
-  neighbouring memory, and no thread walks a whole row.
+  Threads stride over the chunks in use, or move at most one chunk when stride is the capacity.
   """
-  worldid, chunk = wp.tid()
-  first = _CHUNK * chunk
-  last = wp.min(first + _CHUNK, _sparse_nnz(offsets_in, nnz_in, worldid))
-  if first >= last:
-    return
-  _sparse_chunk(
-    efc_J_rowadr_in, count_in, order_in, offsets_in, colind_in, J_in, restore, worldid, first, last, colind_out, J_out
-  )
+  worldid, lane = wp.tid()
+  total = _sparse_nnz(offsets_in, nnz_in, worldid)
+  count = count_in[worldid]
+  for first in range(_CHUNK * lane, total, _CHUNK * stride):
+    last = wp.min(first + _CHUNK, total)
+    # Last row starting at or before this element: empty rows sharing an offset precede it.
+    row = int(0)
+    hi = count
+    while hi - row > 1:
+      mid = (row + hi) // 2
+      if _sparse_offset(offsets_in, worldid, mid) <= first:
+        row = mid
+      else:
+        hi = mid
+    shift = efc_J_rowadr_in[worldid, order_in[worldid, row]] - _sparse_offset(offsets_in, worldid, row)
+    for i in range(first, last):
+      while row + 1 < count and _sparse_offset(offsets_in, worldid, row + 1) <= i:
+        row += 1
+        shift = efc_J_rowadr_in[worldid, order_in[worldid, row]] - _sparse_offset(offsets_in, worldid, row)
+      # Rows whose nonzeros are already in place do not move.
+      if shift != 0:
+        source = i + wp.where(restore, 0, shift)
+        colind_out[worldid, i] = colind_in[worldid, source]
+        J_out[worldid, i] = J_in[worldid, source]
 
 
 @wp.kernel
@@ -1437,37 +1368,6 @@ def _sparse_unpacked(
 
 
 @wp.kernel
-def _sparse_move_lanes(
-  # Data in:
-  efc_J_rowadr_in: wp.array2d[int],
-  # In:
-  count_in: wp.array[int],
-  order_in: wp.array2d[int],
-  offsets_in: wp.array2d[int],
-  nnz_in: wp.array[int],
-  colind_in: wp.array2d[int],
-  J_in: wp.array2d[float],
-  restore: bool,
-  stride: int,
-  # Out:
-  colind_out: wp.array2d[int],
-  J_out: wp.array2d[float],
-):
-  """Pack or restore the nonzeros like `_sparse_move`, with a few threads per world.
-
-  Each thread strides over the chunks of the nonzeros in use: neighbouring threads move neighbouring
-  chunks, and no thread is launched for the capacity that is not in use.
-  """
-  worldid, lane = wp.tid()
-  total = _sparse_nnz(offsets_in, nnz_in, worldid)
-  for first in range(_CHUNK * lane, total, _CHUNK * stride):
-    last = wp.min(first + _CHUNK, total)
-    _sparse_chunk(
-      efc_J_rowadr_in, count_in, order_in, offsets_in, colind_in, J_in, restore, worldid, first, last, colind_out, J_out
-    )
-
-
-@wp.kernel
 def _block_gather(
   # Data in:
   efc_jtdaj_adr_in: wp.array2d[int],
@@ -1494,14 +1394,24 @@ def _block_place(
   efc_jtdaj_nrow_in: wp.array2d[int],
   # In:
   nblock_in: wp.array[int],
+  head_in: wp.array[int],
+  block_disorder_in: wp.array[int],
   inverse_in: wp.array2d[int],
   # Out:
   adr_out: wp.array2d[int],
   nrow_out: wp.array2d[int],
+  nblock_out: wp.array[int],
 ):
   """Order the blocks by the new position of their head row, like merges with `_block_less`."""
   worldid, block = wp.tid()
+  if head_in.shape[0] > 0 and block_disorder_in.shape[0] > 0:
+    if head_in[worldid] == 0 and block_disorder_in[worldid] == 0:
+      if block == 0:
+        nblock_out[worldid] = 0
+      return
   nblock = wp.min(nblock_in[worldid], adr_out.shape[1])
+  if block == 0:
+    nblock_out[worldid] = nblock
   if block >= nblock:
     return
   head = inverse_in[worldid, efc_jtdaj_adr_in[worldid, block]]
@@ -1706,62 +1616,43 @@ def contacts(d: types.Data, source: types.Contact | None = None, surfacevel: boo
   if d.naconmax == 0:
     return
   rows = _contact_rows(d.contact)
-  if source is not None:
-    # Every contact counts the contacts of its world that precede it and moves from where it was
-    # written to its canonical position. The comparisons read a grouped copy of the first keys.
+  if source is not None or d.naconmax <= _BUCKET_NCONMAX * d.nworld:
+    # Group only the leading keys. Each contact counts those that precede it in its world and
+    # moves once into the result, or into a copy when the source is the contact buffer itself.
+    src_contact = d.contact if source is None else source
     count = wp.zeros(d.nworld + 2, dtype=int)
     offset = wp.empty(d.nworld + 2, dtype=int)
     slot = wp.empty(d.naconmax, dtype=int)
     order = wp.empty(d.naconmax, dtype=int)
     geom = wp.empty(d.naconmax, dtype=wp.vec2i)
     pos = wp.empty(d.naconmax, dtype=wp.vec3)
-    stale = wp.empty(0, dtype=wp.vec3) if surfacevel else d.contact.surfacevel
-    source_rows = _contact_rows(source)
-    source_rows.efc_address = wp.empty((0, 0), dtype=int)
-    wp.launch(_contact_buckets, dim=d.naconmax, inputs=[source.worldid, d.nacon], outputs=[count, slot])
+    stale = d.contact.surfacevel if source is not None and not surfacevel else wp.empty(0, dtype=wp.vec3)
+    source_rows = _contact_rows(src_contact)
+    if source is not None:
+      source_rows.efc_address = wp.empty((0, 0), dtype=int)
+    dst_rows = rows if source is not None else _empty_contact_rows(d.contact)
+    wp.launch(_contact_buckets, dim=d.naconmax, inputs=[src_contact.worldid, d.nacon], outputs=[count, slot])
     wp.utils.array_scan(count, offset, False)
     wp.launch(
       _contact_group_keys,
       dim=d.naconmax,
-      inputs=[stale, d.nacon, offset, slot, source.worldid, source.geom, source.pos],
-      outputs=[order, geom, pos, source.surfacevel],
+      inputs=[stale, d.nacon, offset, slot, src_contact.worldid, src_contact.geom, src_contact.pos],
+      outputs=[order, geom, pos, src_contact.surfacevel],
     )
     wp.launch(
       _contact_place_once,
       dim=d.naconmax,
-      inputs=[d.nacon, _contact_keys(source), offset, count, order, geom, pos.view(wp.uint32), source_rows],
-      outputs=[rows],
+      inputs=[d.nacon, _contact_keys(src_contact), offset, count, order, geom, pos.view(wp.uint32), source_rows],
+      outputs=[dst_rows],
     )
+    if source is None:
+      wp.launch(_contact_restore, dim=d.naconmax, inputs=[d.nacon, dst_rows], outputs=[rows])
     return
-  # Preserve initialized unused-address sentinels along with the other contact fields: every field
-  # moves through a copy, with one launch for all of them.
+  # Preserve initialized unused-address sentinels along with the other contact fields.
   copy_rows = _empty_contact_rows(d.contact)
-  if d.naconmax <= _BUCKET_NCONMAX * d.nworld:
-    # Group the contacts of each world, then every contact counts the contacts of its world that
-    # precede it: a few launches instead of one merge pass per doubling of the whole buffer, and
-    # the comparisons stay within the neighbouring contacts of a world.
-    count = wp.zeros(d.nworld + 2, dtype=int)
-    offset = wp.empty(d.nworld + 2, dtype=int)
-    slot = wp.empty(d.naconmax, dtype=int)
-    source = wp.empty(d.naconmax, dtype=int)
-    wp.launch(_contact_buckets, dim=d.naconmax, inputs=[d.contact.worldid, d.nacon], outputs=[count, slot])
-    wp.utils.array_scan(count, offset, False)
-    wp.launch(
-      _contact_group,
-      dim=d.naconmax,
-      inputs=[d.contact.worldid, d.nacon, offset, slot, rows],
-      outputs=[source, copy_rows],
-    )
-    wp.launch(
-      _contact_place,
-      dim=d.naconmax,
-      inputs=[d.nacon, _contact_keys(copy_rows), offset, count, source, copy_rows],
-      outputs=[rows],
-    )
-  else:
-    order = contact_permutation(d)
-    wp.launch(_contact_gather, dim=d.naconmax, inputs=[d.nacon, order, rows], outputs=[copy_rows])
-    wp.launch(_contact_restore, dim=d.naconmax, inputs=[d.nacon, copy_rows], outputs=[rows])
+  order = contact_permutation(d)
+  wp.launch(_contact_gather, dim=d.naconmax, inputs=[d.nacon, order, rows], outputs=[copy_rows])
+  wp.launch(_contact_restore, dim=d.naconmax, inputs=[d.nacon, copy_rows], outputs=[rows])
 
 
 def contact_rows(m: types.Model, d: types.Data, nnz: wp.array | None = None) -> wp.array | None:
@@ -1784,11 +1675,11 @@ def contact_rows(m: types.Model, d: types.Data, nnz: wp.array | None = None) -> 
     return None
   unsorted = wp.zeros(1, dtype=int)
   nnz = nnz if m.is_sparse and nnz is not None else wp.empty(0, dtype=int)
-  # Sparse Newton steps keep one JTDAJ block per contact.
-  blocks = m.is_sparse and m.opt.solver == types.SolverType.NEWTON
+  # Sparse Newton steps keep one JTDAJ block per contact unless using dense compaction.
+  blocks = m.is_sparse and m.opt.solver == types.SolverType.NEWTON and d.cJ.size == 0
   nblock = d.efc.jtdaj_nblock if blocks else wp.empty(0, dtype=int)
   rows = wp.empty(d.naconmax, dtype=int)
-  contact_nnz = wp.empty(d.naconmax if m.is_sparse else 0, dtype=int)
+  contact_rownnz = wp.empty(d.naconmax if m.is_sparse else 0, dtype=int)
   wp.launch(
     _contact_row_count,
     dim=d.naconmax,
@@ -1801,12 +1692,12 @@ def contact_rows(m: types.Model, d: types.Data, nnz: wp.array | None = None) -> 
       d.nacon,
       _contact_keys(d.contact),
     ],
-    outputs=[unsorted, rows, contact_nnz],
+    outputs=[unsorted, rows, contact_rownnz],
   )
   wp.launch(
     _contact_rows_place,
     dim=d.naconmax,
-    inputs=[d.nefc, d.contact.worldid, d.njmax, d.njmax_nnz, d.nacon, nnz, nblock, unsorted, rows, contact_nnz],
+    inputs=[d.nefc, d.contact.worldid, d.njmax, d.njmax_nnz, d.nacon, nnz, nblock, unsorted, rows, contact_rownnz],
     outputs=[d.contact.efc_address, d.efc.id, d.efc.jtdaj_adr, d.efc.jtdaj_nrow, d.efc.J_rownnz, d.efc.J_rowadr],
   )
   return unsorted
@@ -1867,6 +1758,8 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None, unso
   # that writes the keys starts both at zero.
   head = wp.empty(d.nworld, dtype=int)
   disorder = wp.empty(d.nworld, dtype=int)
+  unpacked_buf = wp.empty(d.nworld if m.is_sparse else 0, dtype=int)
+  block_disorder = wp.empty(d.nworld if blocks else 0, dtype=int)
   keys = _ConstraintKeys()
   keys.primary = wp.empty(shape, dtype=wp.vec4i)
   keys.J = d.efc.J.view(wp.uint32)
@@ -1900,7 +1793,7 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None, unso
       unsorted,
       rank,
     ],
-    outputs=[d.efc.Jqvel, count, nblock, keys.primary, head, disorder],
+    outputs=[d.efc.Jqvel, count, nblock, keys.primary, head, disorder, unpacked_buf, block_disorder],
   )
   # With sorted contacts, contact rows usually are in place already and end the rows of their
   # world: the passes then only order the few rows that precede them, and write the identity for
@@ -1909,7 +1802,12 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None, unso
   sorted_contacts = bool(m.opt.deterministic & types.DeterminismType.CONTACTS)
   lanes_shape = (d.nworld, min(_ROW_LANES, d.njmax))
   if sorted_contacts:
-    wp.launch(_constraint_unsorted, dim=shape, inputs=[count, keys], outputs=[head, disorder])
+    wp.launch(
+      _constraint_unsorted,
+      dim=shape,
+      inputs=[d.efc.jtdaj_adr, count, nblock, keys],
+      outputs=[head, disorder, block_disorder],
+    )
   else:
     head = count
   inverse = wp.empty(shape, dtype=int)
@@ -2001,7 +1899,12 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None, unso
     else:
       offsets = wp.empty(shape, dtype=int)
       total = wp.empty(d.nworld, dtype=int)
-      wp.launch(_sparse_offsets, dim=d.nworld, inputs=[d.efc.J_rownnz, count, order], outputs=[offsets, total])
+      wp.launch(
+        _sparse_offsets,
+        dim=d.nworld,
+        inputs=[d.efc.J_rownnz, d.efc.J_rowadr, count, order],
+        outputs=[offsets, total, unpacked_buf],
+      )
     nchunk = (d.njmax_nnz + _CHUNK - 1) // _CHUNK
     colind = d.efc.J_colind.reshape((d.nworld, d.njmax_nnz))
     J = d.efc.J.reshape((d.nworld, d.njmax_nnz))
@@ -2011,32 +1914,33 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None, unso
     # without sorted contacts are nearly all the nonzeros of a world.
     unpacked = total
     if sorted_contacts:
-      unpacked = wp.zeros(d.nworld, dtype=int)
-      wp.launch(
-        _sparse_unpacked,
-        dim=shape,
-        inputs=[d.efc.J_rownnz, d.efc.J_rowadr, count, order, offsets],
-        outputs=[unpacked],
-      )
+      unpacked = unpacked_buf
+      if scan:
+        wp.launch(
+          _sparse_unpacked,
+          dim=shape,
+          inputs=[d.efc.J_rownnz, d.efc.J_rowadr, count, order, offsets],
+          outputs=[unpacked],
+        )
     # The second launch restores the copy before the rows take their new addresses.
+    sparse_stride = _LANES if (sorted_contacts and nchunk > _LANES) else nchunk
     for restore in (False, True):
       inputs = [d.efc.J_rowadr, count, order, offsets, unpacked]
       inputs += [colind_sorted, J_sorted] if restore else [colind, J]
       outputs = [colind, J] if restore else [colind_sorted, J_sorted]
-      if sorted_contacts and nchunk > _LANES:
-        wp.launch(_sparse_move_lanes, dim=(d.nworld, _LANES), inputs=inputs + [restore, _LANES], outputs=outputs)
-      else:
-        wp.launch(_sparse_move, dim=(d.nworld, nchunk), inputs=inputs + [restore], outputs=outputs)
+      wp.launch(_sparse_move, dim=(d.nworld, sparse_stride), inputs=inputs + [restore, sparse_stride], outputs=outputs)
     if blocks:
       adr = wp.empty(shape, dtype=int)
       nrow = wp.empty(shape, dtype=int)
       if d.njmax <= _BLOCK_RANK_NJMAX:
+        placed_blocks = wp.empty_like(nblock)
         wp.launch(
           _block_place,
           dim=shape,
-          inputs=[d.efc.jtdaj_adr, d.efc.jtdaj_nrow, nblock, inverse],
-          outputs=[adr, nrow],
+          inputs=[d.efc.jtdaj_adr, d.efc.jtdaj_nrow, nblock, head, block_disorder, inverse],
+          outputs=[adr, nrow, placed_blocks],
         )
+        nblock = placed_blocks
       else:
         block_keys = _BlockKeys()
         block_keys.adr = d.efc.jtdaj_adr
@@ -2049,7 +1953,7 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None, unso
           outputs=[adr, nrow],
         )
   elif dense and not lanes:
-    wp.launch(_gather, dim=(d.nworld, d.njmax, nchunk), inputs=[head, order, J_dense], outputs=[J_dense_sorted])
+    wp.launch(_dense_move, dim=(d.nworld, d.njmax, nchunk), inputs=[head, order, J_dense, False], outputs=[J_dense_sorted])
 
   wp.launch(
     _constraint_unpack,
@@ -2058,4 +1962,4 @@ def constraints(m: types.Model, d: types.Data, nnz: wp.array | None = None, unso
     outputs=[d.efc.jtdaj_adr, d.efc.jtdaj_nrow, d.efc.J_rowadr, rows, J_lanes],
   )
   if dense and not lanes:
-    wp.launch(_restore, dim=(d.nworld, d.njmax, nchunk), inputs=[head, order, J_dense_sorted], outputs=[J_dense])
+    wp.launch(_dense_move, dim=(d.nworld, d.njmax, nchunk), inputs=[head, order, J_dense_sorted, True], outputs=[J_dense])
