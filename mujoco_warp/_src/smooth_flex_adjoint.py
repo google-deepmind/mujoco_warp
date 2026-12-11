@@ -32,6 +32,7 @@ from mujoco_warp._src import smooth_kinematics_adjoint
 from mujoco_warp._src import support
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import MJ_MINVAL
+from mujoco_warp._src.types import SHELL_BEND_SIZE
 from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
@@ -390,6 +391,42 @@ def _stretch_contract(
   phi_out[w, elemid] = value
 
 
+@wp.func
+def _bend_edge(
+  # In:
+  w: int,
+  vertadr: int,
+  edge: wp.vec2i,
+  flap: wp.vec2i,
+  opposite: int,
+  reference: float,
+  spring: bool,
+  damping: float,
+  vert_pos: wp.array2d[wp.vec3],
+  xvel: wp.array2d[wp.vec3],
+  xlam: wp.array2d[wp.vec3],
+) -> tuple[float, float]:
+  """Returns the dihedral Jacobian times lambda and the spring plus damping strain."""
+  if flap[1] < 0 or (flap[0] != opposite and flap[1] != opposite):
+    return 0.0, 0.0
+  vertices = wp.vec4i(edge[0], edge[1], flap[0], flap[1])
+  ok, angle, gradient = passive.dihedral_angle_grad(
+    vert_pos[w, vertadr + edge[0]],
+    vert_pos[w, vertadr + edge[1]],
+    vert_pos[w, vertadr + flap[0]],
+    vert_pos[w, vertadr + flap[1]],
+  )
+  if not ok:
+    return 0.0, 0.0
+  rate, projection = float(0.0), float(0.0)
+  for i in range(4):
+    vertex = vertadr + vertices[i]
+    rate += wp.dot(gradient[i], xvel[w, vertex])
+    projection += wp.dot(gradient[i], xlam[w, vertex])
+  strain = passive.wrap_angle(angle - reference) if spring else 0.0
+  return projection, strain + damping * rate
+
+
 @wp.kernel
 def _bend_contract(
   # Model:
@@ -398,12 +435,19 @@ def _bend_contract(
   flex_interp: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_edgeadr: wp.array[int],
+  flex_edgenum: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_elemedgeadr: wp.array[int],
   flex_bendingadr: wp.array[int],
   flex_edge: wp.array[wp.vec2i],
   flex_edgeflap: wp.array[wp.vec2i],
+  flex_elem: wp.array[int],
+  flex_elemedge: wp.array[int],
   flex_bending: wp.array[float],
   flex_damping: wp.array[float],
-  flex_edgeflexid: wp.array[int],
+  flex_rigid: wp.array[bool],
+  flex_elemflexid: wp.array[int],
   # In:
   vert_pos: wp.array2d[wp.vec3],
   xvel: wp.array2d[wp.vec3],
@@ -411,42 +455,43 @@ def _bend_contract(
   # Out:
   phi_out: wp.array2d[float],
 ):
-  w, edgeid = wp.tid()
-  f = flex_edgeflexid[edgeid]
-  if flex_interp[f] != 0:
+  w, elemid = wp.tid()
+  f = flex_elemflexid[elemid]
+  if f < 0 or flex_rigid[f] or flex_dim[f] != 2 or flex_interp[f] != 0:
     return
   base = flex_bendingadr[f]
-  flap = flex_edgeflap[edgeid]
-  if flex_dim[f] != 2 or base < 0 or flap[1] < 0:
+  if base < 0:
     return
-  edge = flex_edge[edgeid]
-  vertices = wp.vec4i(edge[0], edge[1], flap[0], flap[1])
-  pos, vel, lam = mat43(), mat43(), mat43()
-  for i in range(4):
-    vertex = flex_vertadr[f] + vertices[i]
-    pos[i] = vert_pos[w, vertex]
-    vel[i] = xvel[w, vertex]
-    lam[i] = xlam[w, vertex]
-  adr = base + 17 * (edgeid - flex_edgeadr[f])
-  damping = flex_damping[f]
-  value = float(0.0)
   spring = not (opt_disableflags & DisableBit.SPRING)
-  damper = not (opt_disableflags & DisableBit.DAMPER) and damping > 0.0
-  if spring:
-    a, b, c = pos[1] - pos[0], pos[2] - pos[0], pos[3] - pos[0]
-    value = flex_bending[adr + 16] * (
-      wp.dot(lam[1] - lam[0], wp.cross(b, c))
-      + wp.dot(lam[2] - lam[0], wp.cross(c, a))
-      + wp.dot(lam[3] - lam[0], wp.cross(a, b))
+  damping = flex_damping[f] if not (opt_disableflags & DisableBit.DAMPER) else 0.0
+  local = elemid - flex_elemadr[f]
+  elemadr = flex_elemdataadr[f] + 3 * local
+  eedgeadr = flex_elemedgeadr[f] + 3 * local
+  edgeadr, vertadr = flex_edgeadr[f], flex_vertadr[f]
+  projection, strain = wp.vec3(), wp.vec3()
+  for k in range(3):
+    edge = flex_elemedge[eedgeadr + k]
+    value, delta = _bend_edge(
+      w,
+      vertadr,
+      flex_edge[edgeadr + edge],
+      flex_edgeflap[edgeadr + edge],
+      flex_elem[elemadr + k],
+      flex_bending[base + edge],
+      spring,
+      damping,
+      vert_pos,
+      xvel,
+      xlam,
     )
-  for i in range(4):
-    for j in range(4):
-      coeff = flex_bending[adr + 4 * i + j]
-      if spring:
-        value += coeff * wp.dot(lam[i], pos[j])
-      if damper:
-        value += damping * coeff * wp.dot(lam[i], vel[j])
-  phi_out[w, edgeid] = value
+    projection[k] = value
+    strain[k] = delta
+
+  # CR1 shells store rest angles per edge followed by a symmetric matrix per triangle.
+  offset = base + flex_edgenum[f] + wp.static(SHELL_BEND_SIZE) * local
+  a, b, c = flex_bending[offset], flex_bending[offset + 1], flex_bending[offset + 2]
+  d, e, g = flex_bending[offset + 3], flex_bending[offset + 4], flex_bending[offset + 5]
+  phi_out[w, elemid] = wp.dot(projection, wp.mat33(a, b, c, b, d, e, c, e, g) * strain)
 
 
 @wp.kernel
@@ -1038,19 +1083,26 @@ def backward(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
   )
   launch(
     _bend_contract,
-    (d.nworld, m.nflexedge),
+    (d.nworld, m.nflexelem),
     (
       "opt.disableflags",
       "flex_dim",
       "flex_interp",
       "flex_vertadr",
       "flex_edgeadr",
+      "flex_edgenum",
+      "flex_elemadr",
+      "flex_elemdataadr",
+      "flex_elemedgeadr",
       "flex_bendingadr",
       "flex_edge",
       "flex_edgeflap",
+      "flex_elem",
+      "flex_elemedge",
       "flex_bending",
       "flex_damping",
-      "flex_edgeflexid",
+      "flex_rigid",
+      "flex_elemflexid",
     ),
   )
   launch(
