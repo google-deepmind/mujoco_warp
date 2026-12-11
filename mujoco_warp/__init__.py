@@ -116,6 +116,7 @@ from mujoco_warp._src.types import DeterminismType as DeterminismType
 from mujoco_warp._src.types import DisableBit as DisableBit
 from mujoco_warp._src.types import DynType as DynType
 from mujoco_warp._src.types import EnableBit as EnableBit
+from mujoco_warp._src.types import FricMix as FricMix
 from mujoco_warp._src.types import GainType as GainType
 from mujoco_warp._src.types import GeomType as GeomType
 from mujoco_warp._src.types import IntegratorType as IntegratorType
@@ -126,6 +127,9 @@ from mujoco_warp._src.types import OverflowType as OverflowType
 from mujoco_warp._src.types import RayDataField as RayDataField
 from mujoco_warp._src.types import RenderContext as RenderContext
 from mujoco_warp._src.types import SetConstGroup as SetConstGroup
+from mujoco_warp._src.types import SleepPolicy as SleepPolicy
+from mujoco_warp._src.types import SleepState as SleepState
+from mujoco_warp._src.types import SolMix as SolMix
 from mujoco_warp._src.types import SolverType as SolverType
 from mujoco_warp._src.types import State as State
 from mujoco_warp._src.types import TrnType as TrnType
