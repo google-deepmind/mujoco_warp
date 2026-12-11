@@ -2337,7 +2337,7 @@ def _cfrc_world_tiled(
     cfrc_int_out[worldid, 0] = frc
 
 
-def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array2d[wp.spatial_vector]] = None):
+def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array] = None):
   """Computes cfrc_int: each body's force plus the forces of its subtree."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   cfrc_body = cfrc_body if cfrc_body is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
@@ -2958,7 +2958,12 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
 
 
 @event_scope
-def rne_postconstraint(m: Model, d: Data):
+def rne_postconstraint(
+  m: Model,
+  d: Data,
+  ten_frc: Optional[wp.array] = None,
+  cfrc_body: Optional[wp.array] = None,
+):
   """Computes the recursive Newton-Euler algorithm after constraints are applied.
 
   Computes `cacc`, `cfrc_ext`, and `cfrc_int`, including the effects of applied forces, equality
@@ -3023,7 +3028,10 @@ def rne_postconstraint(m: Model, d: Data):
 
   # cfrc_ext += spatial tendons
   if m.ntendon > 0:
-    ten_frc = wp.zeros((d.nworld, m.ntendon), dtype=float)
+    if ten_frc is None:
+      ten_frc = wp.zeros((d.nworld, m.ntendon), dtype=float)
+    else:
+      ten_frc.zero_()
 
     wp.launch(
       _cfrc_ext_tendon_constraint(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
@@ -3124,7 +3132,7 @@ def rne_postconstraint(m: Model, d: Data):
   _rne_cacc_forward(m, d, flg_acc=True)
 
   # cfrc_body = cinert * cacc + cvel x (cinert * cvel)
-  _rne_cfrc(m, d, flg_cfrc_ext=True)
+  _rne_cfrc(m, d, flg_cfrc_ext=True, cfrc_body=cfrc_body)
 
 
 @wp.func
@@ -5277,13 +5285,14 @@ def _subtree_momentum_world(
   subtree_angmom_out[worldid, 0] = angmom
 
 
-def subtree_vel(m: Model, d: Data):
+def subtree_vel(m: Model, d: Data, body_mom: Optional[wp.array] = None):
   """Computes subtree linear velocity and angular momentum.
 
   Sums each body's linear and angular momentum over its subtree, taking the angular momentum
   about the subtree center of mass.
   """
-  body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+  if body_mom is None:
+    body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
   wp.launch(
     _subtree_vel_forward,
     dim=(d.nworld, m.nbody),

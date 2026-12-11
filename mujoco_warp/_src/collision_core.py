@@ -864,6 +864,7 @@ class CollisionContext:
     spec_fast_cid: compacted fast broadphase pairs  (naconmax,)
     spec_pair_state: per-pair speculative state     (naconmax,)
     spec_state: speculative pass counters           (4,)
+    sensor_collision_due: per-world due mask        (nworld,)
   """
 
   collision_pair: wp.array
@@ -902,6 +903,7 @@ class CollisionContext:
   spec_fast_cid: wp.array = None
   spec_pair_state: wp.array = None
   spec_state: wp.array = None
+  sensor_collision_due: wp.array = None
 
 
 @wp.func
@@ -1036,4 +1038,5 @@ def create_collision_context(naconmax: int) -> CollisionContext:
     collision_pairid=wp.empty(naconmax, dtype=wp.vec2i),
     collision_worldid=wp.empty(naconmax, dtype=int),
     ncollision_inc=wp.empty(1, dtype=int),
+    sensor_collision_due=wp.empty(0, dtype=bool),
   )

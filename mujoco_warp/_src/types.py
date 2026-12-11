@@ -886,7 +886,10 @@ class ObjType(enum.IntEnum):
     FLEX: flex
     SITE: site
     CAMERA: camera
+    LIGHT: light
+    MESH: mesh
     TENDON: tendon
+    ACTUATOR: actuator
   """
 
   UNKNOWN = mujoco.mjtObj.mjOBJ_UNKNOWN
@@ -897,7 +900,10 @@ class ObjType(enum.IntEnum):
   FLEX = mujoco.mjtObj.mjOBJ_FLEX
   SITE = mujoco.mjtObj.mjOBJ_SITE
   CAMERA = mujoco.mjtObj.mjOBJ_CAMERA
+  LIGHT = mujoco.mjtObj.mjOBJ_LIGHT
+  MESH = mujoco.mjtObj.mjOBJ_MESH
   TENDON = mujoco.mjtObj.mjOBJ_TENDON
+  ACTUATOR = mujoco.mjtObj.mjOBJ_ACTUATOR
 
 
 class EqType(enum.IntEnum):
@@ -1929,6 +1935,16 @@ class Model:
     sensor_contact_vel_adr: addresses for velocity contact sensors (nsensor_contact_vel,)
     sensor_contact_acc_adr: addresses for acceleration contact sensors (nsensor_contact_acc,)
     sensor_rne_postconstraint: evaluate rne_postconstraint
+    has_sensor_history: any sensor allocates a history buffer
+    has_sensor_delay: any non-USER history sensor may have delay > 0
+    has_sensor_collision_interval: any collision sensor may have history with interval > 0
+    sensor_user_stages: bitmask of stages with USER sensors
+    sensor_history_stages: bitmask of stages with sensors that may use history
+    sensor_plain_stages: bitmask of stages with non-USER sensors that may omit history
+    sensor_delayed_stages: bitmask of stages with non-USER sensors that may have delay > 0
+    sensor_plain_types: bitmask of non-USER SensorType values guaranteed plain in all worlds
+    sensor_maybe_plain_types: bitmask of non-USER SensorType values that may omit history
+    sensor_delayed_types: bitmask of non-USER SensorType values that may have delay > 0
     sensor_rangefinder_bodyid: bodyid for rangefinder        (nrangefinder,)
     weld_tactile_id: weld body to tactile weld index         (nbody,)
     taxel_vertadr: tactile sensor vertex address             (nsensortaxel,)
@@ -2561,6 +2577,16 @@ class Model:
   sensor_contact_vel_adr: array("nsensor_contact_vel", int)
   sensor_contact_acc_adr: array("nsensor_contact_acc", int)
   sensor_rne_postconstraint: bool
+  has_sensor_history: bool
+  has_sensor_delay: bool
+  has_sensor_collision_interval: bool
+  sensor_user_stages: int
+  sensor_history_stages: int
+  sensor_plain_stages: int
+  sensor_delayed_stages: int
+  sensor_plain_types: int
+  sensor_maybe_plain_types: int
+  sensor_delayed_types: int
   sensor_rangefinder_bodyid: array("nrangefinder", int)
   weld_tactile_id: array("nbody", int)
   taxel_vertadr: array("nsensortaxel", int)
