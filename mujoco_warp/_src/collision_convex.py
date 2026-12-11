@@ -2561,12 +2561,6 @@ def _active_convex_pair_types(m: Model, collision_table: list[tuple[GeomType, Ge
   return tuple(types)
 
 
-def _allocate_packed_buffers(d: Data, ctx: CollisionContext) -> None:
-  ctx.packed_candidate_indices = wp.empty(d.naconmax, dtype=int)
-  ctx.bucket_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
-  ctx.bucket_block_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
-
-
 def ccd_grid_size(kernel, naconmax: int, device) -> int:
   # Grid-stride launch width for the CCD kernel: a few device waves, capped at the contact
   # capacity. The kernel strides over the actual candidate count, so we avoid launching one
@@ -2605,19 +2599,6 @@ def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomTyp
   return ncollision, epa_iterations, use_multiccd, npolygonmax, nmeshdegmax
 
 
-def _allocate_split_queue(d: Data, ctx: CollisionContext) -> None:
-  ctx.nepa = wp.empty(1, dtype=int)
-  ctx.epa_collisionid = wp.empty(d.naccdmax, dtype=int)
-  ctx.epa_meta = wp.empty(d.naccdmax, dtype=wp.vec4i)
-  ctx.epa_dist = wp.empty(d.naccdmax, dtype=float)
-  ctx.epa_x1 = wp.empty(d.naccdmax, dtype=wp.vec3)
-  ctx.epa_x2 = wp.empty(d.naccdmax, dtype=wp.vec3)
-  ctx.epa_simplex1 = wp.empty(shape=(4, d.naccdmax), dtype=wp.vec3)
-  ctx.epa_simplex2 = wp.empty(shape=(4, d.naccdmax), dtype=wp.vec3)
-  ctx.epa_simplex_index1 = wp.empty(d.naccdmax, dtype=wp.vec4i)
-  ctx.epa_simplex_index2 = wp.empty(d.naccdmax, dtype=wp.vec4i)
-
-
 def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
   """Allocates EPA, multiccd, bucket, and Stage 2 scratch arrays on ctx for convex_narrowphase."""
   ncollision, epa_iterations, _, npolygonmax, nmeshdegmax = _convex_scratch_dims(m, collision_table)
@@ -2640,9 +2621,20 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   convex_types = _active_convex_pair_types(m, collision_table)
   use_packed, use_split = _ccd_mode(m, d, convex_types)
   if use_packed:
-    _allocate_packed_buffers(d, ctx)
+    ctx.packed_candidate_indices = wp.empty(d.naconmax, dtype=int)
+    ctx.bucket_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
+    ctx.bucket_block_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
   if use_split:
-    _allocate_split_queue(d, ctx)
+    ctx.nepa = wp.empty(1, dtype=int)
+    ctx.epa_collisionid = wp.empty(d.naccdmax, dtype=int)
+    ctx.epa_meta = wp.empty(d.naccdmax, dtype=wp.vec4i)
+    ctx.epa_dist = wp.empty(d.naccdmax, dtype=float)
+    ctx.epa_x1 = wp.empty(d.naccdmax, dtype=wp.vec3)
+    ctx.epa_x2 = wp.empty(d.naccdmax, dtype=wp.vec3)
+    ctx.epa_simplex1 = wp.empty(shape=(4, d.naccdmax), dtype=wp.vec3)
+    ctx.epa_simplex2 = wp.empty(shape=(4, d.naccdmax), dtype=wp.vec3)
+    ctx.epa_simplex_index1 = wp.empty(d.naccdmax, dtype=wp.vec4i)
+    ctx.epa_simplex_index2 = wp.empty(d.naccdmax, dtype=wp.vec4i)
 
 
 @event_scope
@@ -2778,8 +2770,6 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     return
 
   if use_packed:
-    if ctx.packed_candidate_indices is None:
-      _allocate_packed_buffers(d, ctx)
     # Zero on every call because ctx is reused across steps; bucket_offsets is
     # reused in place as (1) per-bucket counts, (2) exclusive-scan write cursors,
     # and (3) final CSR offsets after scatter advances each cursor to its end.
@@ -2811,8 +2801,6 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     )
 
   if use_split:
-    if ctx.nepa is None:
-      _allocate_split_queue(d, ctx)
     ctx.nepa.zero_()
     gjk_k = _gjk_kernel_builder(
       m.opt.ccd_iterations,
