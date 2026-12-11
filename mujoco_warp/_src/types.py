@@ -92,6 +92,7 @@ class BlockDim:
     cholesky_factorize: block-dense Cholesky factorize block dimension (smooth)
     cholesky_factorize_solve: block-dense Cholesky factorize+solve block dimension (smooth)
     cholesky_solve: Cholesky solve block dimension (smooth)
+    com_pos_crb_fused: fused com_pos and crb block dimension (smooth)
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     kinematics_lanes: most kinematics lanes of a block that holds several groups (smooth)
@@ -141,6 +142,7 @@ class BlockDim:
   cholesky_factorize: int = 32
   cholesky_factorize_solve: int = 32
   cholesky_solve: int = 64
+  com_pos_crb_fused: int = 64
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
   kinematics_lanes: int = 64

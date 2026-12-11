@@ -3004,14 +3004,7 @@ def implicit(m: Model, d: Data):
     advance(m, d, d.qacc)
 
 
-@event_scope
-def fwd_kinematics(m: Model, d: Data):
-  """Kinematics-dependent computations.
-
-  Args:
-    m: The model containing kinematic and dynamic information.
-    d: The data object containing the current state and output arrays.
-  """
+def _fwd_kinematics(m: Model, d: Data, fused_crb: bool = False):
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
   if sleep_enabled:
     woke = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
@@ -3022,7 +3015,10 @@ def fwd_kinematics(m: Model, d: Data):
       sleep.update_sleep(m, d)
 
   smooth.kinematics(m, d)
-  smooth.com_pos(m, d)
+  if fused_crb:
+    smooth.com_pos_crb(m, d)
+  else:
+    smooth.com_pos(m, d)
   smooth.camlight(m, d)
   smooth.flex(m, d)
   smooth.tendon(m, d)
@@ -3034,6 +3030,17 @@ def fwd_kinematics(m: Model, d: Data):
       wp.capture_if(woke_ten, on_true=sleep.update_sleep, m=m, d=d)
     else:
       sleep.update_sleep(m, d)
+
+
+@event_scope
+def fwd_kinematics(m: Model, d: Data):
+  """Kinematics-dependent computations.
+
+  Args:
+    m: The model containing kinematic and dynamic information.
+    d: The data object containing the current state and output arrays.
+  """
+  _fwd_kinematics(m, d, fused_crb=False)
 
 
 def needs_eq_com_vel(m: Model) -> bool:
@@ -3052,9 +3059,9 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
   """
-  fwd_kinematics(m, d)
-
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  fused_crb = smooth.can_fuse_com_pos_crb(m)
+  event_scope(_fwd_kinematics, name="fwd_kinematics")(m, d, fused_crb=fused_crb)
 
   if m.opt.run_collision_detection:
     if sleep_enabled:
@@ -3115,7 +3122,8 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     outputs=[d.overflow],
   )
 
-  smooth.crb(m, d)
+  if not fused_crb:
+    smooth.crb(m, d)
   smooth.tendon_armature(m, d)
   if factorize:
     smooth.factor_m(m, d)
