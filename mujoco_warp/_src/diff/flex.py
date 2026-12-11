@@ -22,7 +22,7 @@ with the effective metric A = M + h^2 K(q) + h d D_f(q) and b = f_spring(q) + f_
 + qfrc_applied + J_body^T xfrc_applied + const - h K(q) v, where d is flex_damping, (K, D_f) are
 the cached stretch Hessian for 3D elements (passive.flex_hessian), and (J, f) are the regularized
 edge equality forces of constraint.make_constraint / regularize_constraint. The reverse solves the
-symmetric adjoint system H lam = adj_a in _solve_adjoint_system (using the forward's solver:
+symmetric adjoint system H lam = adj_a in _step_backward (using the forward's solver:
 matrix-free PCG/CG or Newton Cholesky) and accumulates
 adj_theta = lam^T (db/dtheta - dA/dtheta a + d(J^T f)/dtheta) in _accumulate_flex_vjp by
 differentiating one scalar per 3D element and per active edge equality. For 3D stretch, H is not
@@ -65,14 +65,13 @@ Limits:
     linear solve is direct Newton Cholesky (when d.njmax > 0). Gradients are accurate only once
     opt.iterations converges the forward (forward OverflowType.ITERATIONS clear), or with
     opt.run_qacc_smooth=False so both forward and backward use direct Newton Cholesky.
-  - During CUDA graph capture diff skips step_supported, so a model captured cold without an eager
+  - During CUDA graph capture diff skips _step_supported, so a model captured cold without an eager
     recorded step is not checked by the model, stiffness, or damping gate.
   - Backward scratch buffers and solver workspaces are allocated inline on device.
 """
 
 import dataclasses
 import weakref
-from typing import TypeVar
 
 import numpy as np
 import warp as wp
@@ -148,22 +147,9 @@ _USER_FIELDS = ("qfrc_applied", "xfrc_applied")
 _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
 _UNSUPPORTED_USER_FIELDS = ("ctrl", "mocap_pos", "mocap_quat")
 
-_T = TypeVar("_T")
-
-
-class vec6d(wp.types.vector(length=6, dtype=wp.float64)):
-  pass
-
-
-class vec9f(wp.types.vector(length=9, dtype=float)):
-  pass
-
-
-class mat66d(wp.types.matrix(shape=(6, 6), dtype=wp.float64)):
-  pass
-
-
-vec9 = vec9f
+_vec6d = wp.types.vector(length=6, dtype=wp.float64)
+_vec9 = wp.types.vector(length=9, dtype=float)
+_mat66d = wp.types.matrix(shape=(6, 6), dtype=wp.float64)
 
 
 @wp.func
@@ -512,8 +498,8 @@ def _mode(Q: wp.mat33, m: int) -> wp.mat33:
 
 
 @wp.func
-def _mode_coefficients(Q: wp.mat33, a: wp.mat33) -> vec9:
-  return vec9(
+def _mode_coefficients(Q: wp.mat33, a: wp.mat33) -> _vec9:
+  return _vec9(
     wp.ddot(_mode(Q, 0), a),
     wp.ddot(_mode(Q, 1), a),
     wp.ddot(_mode(Q, 2), a),
@@ -551,7 +537,7 @@ def _adj_spectrum_frozen(
 
 
 @wp.func
-def _clamp_directions(Q: wp.mat33, eig: vec9, alpha: vec9, beta: vec9, m: int, nmode: int) -> tuple[wp.mat33, wp.mat33]:
+def _clamp_directions(Q: wp.mat33, eig: _vec9, alpha: _vec9, beta: _vec9, m: int, nmode: int) -> tuple[wp.mat33, wp.mat33]:
   """Frozen directions paired with clamped mode m in the Daleckii-Krein sum."""
   left = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
   right = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -566,7 +552,7 @@ def _clamp_directions(Q: wp.mat33, eig: vec9, alpha: vec9, beta: vec9, m: int, n
 
 @wp.func_grad(_clamp_directions)
 def _adj_clamp_directions(
-  Q: wp.mat33, eig: vec9, alpha: vec9, beta: vec9, m: int, nmode: int, left_bar: wp.mat33, right_bar: wp.mat33
+  Q: wp.mat33, eig: _vec9, alpha: _vec9, beta: _vec9, m: int, nmode: int, left_bar: wp.mat33, right_bar: wp.mat33
 ):
   # Held fixed.
   wp.adjoint[Q] += wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -591,9 +577,9 @@ def _snh_clamp_correction(
   U: wp.mat33,
   r: mat63,
   Q: wp.mat33,
-  eig: vec9,
-  alpha: vec9,
-  beta: vec9,
+  eig: _vec9,
+  alpha: _vec9,
+  beta: _vec9,
   nmode: int,
 ) -> float:
   """Part of the energy Hessian removed by the PSD projection, with frozen eigen-directions.
@@ -734,7 +720,7 @@ def _phi_snh(
   )
   if clamped:
     eig3, Q = _eigen_frozen(stretch_c)
-    eig = vec9(eig3[0], eig3[1], eig3[2], symmetric_c[0], symmetric_c[1], symmetric_c[2], skew_c[0], skew_c[1], skew_c[2])
+    eig = _vec9(eig3[0], eig3[1], eig3[2], symmetric_c[0], symmetric_c[1], symmetric_c[2], skew_c[0], skew_c[1], skew_c[2])
     alpha = _mode_coefficients(Q, UT * _grad_increment(dlam, grad0_c, grad1_c, grad2_c) * V)
     beta = _mode_coefficients(Q, UT * _grad_increment(du_c, grad0_c, grad1_c, grad2_c) * V)
     phi += _snh_clamp_correction(metric_c, gamma_c, k22_c, k23_c, g, s_pos, U, r, Q, eig, alpha, beta, nmode)
@@ -1492,7 +1478,7 @@ def _normalized(vec: wp.array, vec_out: wp.array, deterministic: bool = False) -
 
 
 @event_scope
-def metric_solve(m: Model, d: Data, x: wp.array, rhs: wp.array, overflow_out: wp.array | None = None):
+def _metric_solve(m: Model, d: Data, x: wp.array, rhs: wp.array, overflow_out: wp.array | None = None):
   """Solves the effective-metric system A x = rhs with the forward's matrix-free PCG.
 
   derivative.eff_solve returns zero for a right-hand side below MJ_MINVAL and stops at a relative
@@ -1807,25 +1793,6 @@ def _newton_constrained_solve(
   wp.launch(_copy_scaled, dim=rhs.shape, inputs=[solver_ctx.search, rhs_norms], outputs=[x])
 
 
-@event_scope
-def _solve_adjoint_system(
-  m: Model,
-  d_bwd: Data,
-  lam: wp.array,
-  rhs: wp.array,
-  has_eq: bool,
-  use_newton: bool,
-  overflow_out: wp.array | None = None,
-):
-  """Solves the symmetric adjoint system H lam = rhs via the forward's solver."""
-  if use_newton:
-    _newton_constrained_solve(m, d_bwd, lam, rhs)
-  elif has_eq:
-    _cg_constrained_solve(m, d_bwd, lam, rhs, overflow_out)
-  else:
-    metric_solve(m, d_bwd, lam, rhs, overflow_out)
-
-
 # Single-source-of-truth field tuples for Model structure and SNH survey caches. Every Model
 # scalar and array read in _model_reasons / _stiffness_reasons / _stiffness_survey must appear
 # here so cache keys, per-array weakref validation, and gate reads cannot drift apart.
@@ -1922,22 +1889,12 @@ def _cache_key(m: Model, scalars: tuple[str, ...], arrays: tuple[str, ...]) -> t
   )
 
 
-def _cache_refs(
-  m: Model, arrays: tuple[str, ...], cache: dict[tuple[int, ...], _T], key: tuple[int, ...]
-) -> tuple[weakref.ReferenceType[wp.array], ...]:
-  def _evict(_ref, _cache=cache, _key=key):
-    _cache.pop(_key, None)
-
-  return tuple(weakref.ref(vars(m)[name], _evict) for name in arrays)
+def _cache_refs(m: Model, arrays: tuple[str, ...], cache: dict, key: tuple[int, ...]) -> tuple[weakref.ReferenceType, ...]:
+  return tuple(weakref.ref(vars(m)[name], lambda _r, _c=cache, _k=key: _c.pop(_k, None)) for name in arrays)
 
 
 def _refs_match(m: Model, arrays: tuple[str, ...], refs: tuple[weakref.ReferenceType[wp.array], ...]) -> bool:
   return all(ref() is vars(m)[name] for ref, name in zip(refs, arrays))
-
-
-def _shares_memory(a: wp.array, b: wp.array) -> bool:
-  """Returns whether two nonempty arrays share any memory."""
-  return bool(a.size and b.size) and a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -2002,7 +1959,7 @@ def _snh_stiffness_survey(
     and wp.isfinite(flex_stiffness[k_adr + 22])
     and wp.isfinite(flex_stiffness[k_adr + 23])
   )
-  metric = mat66d()
+  metric = _mat66d()
   idx = int(0)
   for i in range(6):
     for j in range(i, 6):
@@ -2036,7 +1993,7 @@ def _snh_stiffness_survey(
 
   edge_adr = flex_edgeadr[f]
   elemedge_adr = flex_elemedgeadr[f] + local_elemid * 6
-  l0_sq = vec6d()
+  l0_sq = _vec6d()
   for e in range(6):
     l0_val = wp.float64(flexedge_length0[edge_adr + flex_elemedge[elemedge_adr + e]])
     if not wp.isfinite(l0_val):
@@ -2049,8 +2006,8 @@ def _snh_stiffness_survey(
     return
 
   # Elongation of edge e is 2 r_e^T E r_e, in passive.stretch_edge_endpoints(3) order.
-  strain = mat66d()
-  r_sq = vec6d()
+  strain = _mat66d()
+  r_sq = _vec6d()
   num_c = wp.float64(0.0)
   den_c = wp.float64(0.0)
   norm_l0_sq = wp.float64(0.0)
@@ -2223,7 +2180,7 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
 
   Array contents are read once per model: joint stiffness, damping, friction loss, limits or
   gravity compensation edited in place after the first recorded step are not re-checked. Option
-  flags and flex_stiffness are checked in step_supported.
+  flags and flex_stiffness are checked in _step_supported.
 
   Returns (reasons, need_rows, need_nnz) where need_rows/need_nnz are the total flex edge equality
   constraint rows and Jacobian nonzeros across all EqType.FLEX records.
@@ -2414,7 +2371,7 @@ def _timestep_reasons(m: Model) -> list[str]:
   return reasons
 
 
-def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
+def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
   """Returns the reasons step() has no analytic backward for this model and data.
 
   flexedge_length0 is freely differentiable per edge on default-law flexes and EqType.FLEX
@@ -2428,7 +2385,11 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
       return (f"step() differentiation expected matching {name}",)
   # The backward linearizes at the input state, so the step must not overwrite it.
   for name in _STEP_IN_FIELDS:
-    if any(_shares_memory(vars(d)[name], vars(d_out)[out]) for out in _STEP_OUT_FIELDS):
+    a = vars(d)[name]
+    if a.size and any(
+      b.size and a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
+      for b in (vars(d_out)[out] for out in _STEP_OUT_FIELDS)
+    ):
       return (f"step() differentiation requires distinct state buffers; input {name} aliases output state",)
   if m.opt.integrator != IntegratorType.DISCRETE:
     return ("step() differentiation supports only IntegratorType.DISCRETE with stock 3D flexes",)
@@ -2593,7 +2554,7 @@ def _accumulate_flex_vjp(
 
 
 @event_scope
-def step_backward(m: Model, d: Data, d_out: Data | None = None):
+def _step_backward(m: Model, d: Data, d_out: Data | None = None):
   """Maps d_out state gradients to d and to supported flex/equality parameters.
 
   Reads d.qpos, d.qvel, d.eq_active and d_out.qacc. Position-dependent quantities are recomputed
@@ -2666,8 +2627,14 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
   if has_eq:
     constraint.regularize_constraint(m, d_bwd)
 
+  # Solve the symmetric adjoint system H lam = adj_qacc with the forward's solver:
   lam = wp.empty((nworld, nv), dtype=float)
-  _solve_adjoint_system(m, d_bwd, lam, adj_qacc_clean, has_eq, use_newton, d_out.overflow)
+  if use_newton:
+    _newton_constrained_solve(m, d_bwd, lam, adj_qacc_clean)
+  elif has_eq:
+    _cg_constrained_solve(m, d_bwd, lam, adj_qacc_clean, d_out.overflow)
+  else:
+    _metric_solve(m, d_bwd, lam, adj_qacc_clean, d_out.overflow)
   wp.launch(_fill_nonfinite_nan, dim=(nworld, nv), inputs=[nonfinite], outputs=[lam])
 
   # The stretch forces, Hessians, dampers and edge equalities act on world-frame vertices.
@@ -2751,9 +2718,9 @@ def register() -> None:
   """Registers the analytic backward rule for `step` on discrete 3D flexes."""
   diff.register_adjoint(
     "step",
-    step_backward,
+    _step_backward,
     in_fields=_STEP_IN_FIELDS + _USER_FIELDS,
     out_fields=_STEP_OUT_FIELDS + _USER_FIELDS + _KINEMATICS_OUT_FIELDS,
     model_fields=_PARAMETER_FIELDS,
-    supported=step_supported,
+    supported=_step_supported,
   )
