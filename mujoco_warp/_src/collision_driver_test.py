@@ -15,6 +15,7 @@
 """Tests the collision driver."""
 
 import dataclasses
+from unittest import mock
 
 import mujoco
 import numpy as np
@@ -28,6 +29,7 @@ from mujoco_warp import DisableBit
 from mujoco_warp import GeomType
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
+from mujoco_warp._src import collision_sdf
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
@@ -52,6 +54,25 @@ from mujoco_warp._src.types import CollisionType
 from mujoco_warp.test_data.collision_sdf.utils import register_sdf_plugins
 
 _TOLERANCE = 5e-5
+_UNIT_CUBE_VERTS = (
+  "-0.5 -0.5 -0.5  0.5 -0.5 -0.5  -0.5 0.5 -0.5  0.5 0.5 -0.5  "
+  "-0.5 -0.5 0.5  0.5 -0.5 0.5  -0.5 0.5 0.5  0.5 0.5 0.5"
+)
+
+
+def _run_collision(m, d):
+  d.nacon.fill_(-1)
+  d.contact.dist.fill_(wp.inf)
+  d.contact.pos.fill_(wp.inf)
+  d.contact.frame.fill_(wp.inf)
+  mjw.collision(m, d)
+  nacon = int(d.nacon.numpy()[0])
+  return (
+    nacon,
+    d.contact.dist.numpy()[:nacon],
+    d.contact.pos.numpy()[:nacon],
+    d.contact.frame.numpy()[:nacon, 0],
+  )
 
 
 @wp.kernel(enable_backward=False)
@@ -111,7 +132,7 @@ def volume_gradient_step_test(volume: VolumeData, result_out: wp.array[wp.vec4])
   params.rel_mat = wp.identity(3, dtype=float)
   mesh = MeshData()
   dist, point = gradient_step(
-    types.GeomType.SDF, wp.vec3(1e-6, 1e-4, 1e-4), params, -1, -1, 1, True, 2.0, volume, volume, mesh, mesh
+    types.GeomType.SDF, wp.vec3(1e-6, 1e-4, 1e-4), params, -1, -1, 1, True, 2.0, volume, volume, mesh
   )
   result_out[0] = wp.vec4(point[0], point[1], point[2], dist)
 
@@ -2888,6 +2909,223 @@ class CollisionTest(parameterized.TestCase):
 
     np.testing.assert_array_equal(contacts[0], contacts[1])
 
+  @parameterized.named_parameters(
+    ("octree", True, "cube_mesh", 'pos="3 0 0"', "3 0 0.9"),
+    ("ray_fallback", False, "cube_sdf", 'pos="3 -2 1" euler="90 0 0"', "3 -2 1.9"),
+  )
+  def test_sdf_mesh_collision(self, use_octree, sdf_mesh, mesh_attrs, body_pos):
+    """Mesh-SDF uses volume octree when present and local ray_mesh fallback otherwise."""
+    extra_mesh = "" if use_octree else f'<mesh name="cube_sdf" vertex="{_UNIT_CUBE_VERTS}"/>'
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option sdf_iterations="15" sdf_initpoints="16"/>
+          <asset>
+            <mesh name="cube_mesh" vertex="{_UNIT_CUBE_VERTS}"/>
+            {extra_mesh}
+          </asset>
+          <worldbody>
+            <geom type="mesh" mesh="cube_mesh" {mesh_attrs}/>
+            <body pos="{body_pos}">
+              <freejoint/>
+              <geom type="sdf" mesh="{sdf_mesh}"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nconmax=64,
+    )
+    if use_octree:
+      self.assertGreaterEqual(mjm.mesh_octadr[0], 0)
+      m.mesh_face.zero_()
+    else:
+      self.assertEqual(mjm.mesh_octadr[0], -1)
+    nacon, dists, _, normals = _run_collision(m, d)
+    self.assertGreater(nacon, 0)
+    self.assertLess(np.min(dists), -0.02)
+    if not use_octree:
+      self.assertGreater(np.min(dists), -0.2)
+    self.assertGreater(np.max(normals[:, 2]), 0.9)
+
+  def test_sdf_contact_pos_matches_mujoco(self):
+    """SDF midpoint shift sign matches MuJoCo C (pos + n * dist / 2)."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option sdf_iterations="20" sdf_initpoints="20"/>
+          <asset>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom type="sphere" size="0.5"/>
+            <body pos="0 0 1.20" euler="45 35.264 0">
+              <freejoint/>
+              <geom type="sdf" mesh="cube"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nconmax=64,
+    )
+    mujoco.mj_collision(mjm, mjd)
+    nacon, w_dists, w_pos, _ = _run_collision(m, d)
+    self.assertGreater(mjd.ncon, 0)
+    self.assertGreater(nacon, 0)
+    c_pos = mjd.contact.pos[0]
+    c_dist = mjd.contact.dist[0]
+    best = int(np.argmin(np.abs(w_dists - c_dist)))
+    np.testing.assert_allclose(w_dists[best], c_dist, atol=1e-2)
+    np.testing.assert_allclose(w_pos[best], c_pos, atol=2e-2)
+
+  def test_sdf_margin_gap_pads_aabb(self):
+    """Separated SDF pairs within margin + gap are detected to match MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <asset>
+            <mesh name="cube" scale=".01 .01 .01"
+                  vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+          </asset>
+          <worldbody>
+            <geom type="sdf" mesh="cube" gap=".01"/>
+            <body pos="0 0 .022">
+              <freejoint/>
+              <geom type="sdf" mesh="cube" gap=".01"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nconmax=64,
+    )
+    mujoco.mj_collision(mjm, mjd)
+    nacon, dists, pos, _ = _run_collision(m, d)
+    # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+    if util_pkg.check_version("mujoco>=4.1.1"):
+      self.assertGreater(mjd.ncon, 0)
+      np.testing.assert_array_equal(mjd.contact.exclude[: mjd.ncon], 1)
+    self.assertGreater(nacon, 0)
+    self.assertTrue(np.all((dists > 0.0) & (dists < 0.02)))
+    np.testing.assert_allclose(np.min(dists), 0.002, atol=5e-4)
+    best = int(np.argmin(dists))
+    np.testing.assert_allclose(pos[best, 2], 0.011, atol=5e-4)
+
+  def test_sdf_narrowphase_launch_dim_bounded(self):
+    """sdf_narrowphase bounds its grid by nworld * max SDF pairs instead of naconmax."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option sdf_iterations="5" sdf_initpoints="8"/>
+          <asset>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom type="plane" size="5 5 0.1"/>
+            <body pos="0 0 0.4">
+              <freejoint/>
+              <geom type="sdf" mesh="cube"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=2,
+      nconmax=128,
+    )
+    dims = []
+    orig_launch = wp.launch
+
+    def record_launch(kernel, dim=None, *args, **kwargs):
+      if kernel is collision_sdf._sdf_narrowphase:
+        dims.append(dim)
+      return orig_launch(kernel, dim=dim, *args, **kwargs)
+
+    with mock.patch.object(wp, "launch", side_effect=record_launch):
+      mjw.collision(m, d)
+    self.assertEqual(dims, [(2, 8)])
+
+  def test_sdf_hfield_excluded_and_zero_pairs_skips_launch(self):
+    """HFIELD-SDF pairs are excluded in both sdf_narrowphase (nsdf_max==0) and _sdf_candidates."""
+    # Case 1: HFIELD + SDF only -> max_sdf_per_world == 0, narrowphase skipped completely.
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option sdf_iterations="5" sdf_initpoints="8"/>
+          <asset>
+            <hfield name="hf" nrow="2" ncol="2" elevation="0 0 0 0" size="2 2 0.1 0.1"/>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom type="hfield" hfield="hf" margin="0.5"/>
+            <body pos="0 0 0.2">
+              <freejoint/>
+              <geom type="sdf" mesh="cube" margin="0.5"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nconmax=64,
+    )
+    dims = []
+    orig_launch = wp.launch
+
+    def record_launch(kernel, dim=None, *args, **kwargs):
+      if kernel is collision_sdf._sdf_narrowphase:
+        dims.append(dim)
+      return orig_launch(kernel, dim=dim, *args, **kwargs)
+
+    with mock.patch.object(wp, "launch", side_effect=record_launch):
+      nacon, _, _, _ = _run_collision(m, d)
+    self.assertEqual(dims, [])
+    self.assertEqual(nacon, 0)
+
+    # Case 2: HFIELD + SDF alongside a non-colliding plane -> _sdf_candidates runs and skips HFIELD.
+    _, _, m2, d2 = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option sdf_iterations="5" sdf_initpoints="8"/>
+          <asset>
+            <hfield name="hf" nrow="2" ncol="2" elevation="0 0 0 0" size="2 2 0.1 0.1"/>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom type="plane" pos="0 0 -10" size="5 5 0.1"/>
+            <geom type="hfield" hfield="hf" margin="0.5"/>
+            <body pos="0 0 0.2">
+              <freejoint/>
+              <geom type="sdf" mesh="cube" margin="0.5"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nconmax=64,
+    )
+    nacon2, _, _, _ = _run_collision(m2, d2)
+    self.assertEqual(nacon2, 0)
+
+  def test_sdf_degenerate_normal_fallback(self):
+    """Coinciding SDFs with zero grad1 - grad2 fall back to rot2 * (-1, 0, 0)."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option sdf_iterations="5" sdf_initpoints="8"/>
+          <asset>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom type="sdf" mesh="cube" quat="0 0 0 1"/>
+            <body pos="0 0 0" quat="0 0 0 1">
+              <freejoint/>
+              <geom type="sdf" mesh="cube"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nconmax=64,
+    )
+    nacon, _, _, normals = _run_collision(m, d)
+    self.assertGreater(nacon, 0)
+    expected = np.broadcast_to(np.array([1.0, 0.0, 0.0]), normals.shape)
+    np.testing.assert_allclose(normals, expected, atol=1e-5)
+
   def test_sdf_volume_gradient_physical_coordinates(self):
     """A linear field's physical gradient is independent of anisotropic cell size."""
     half_size = np.array([0.002, 0.004, 0.008], dtype=np.float32)
@@ -3049,10 +3287,10 @@ class CollisionTest(parameterized.TestCase):
           vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
       </asset>
       <worldbody>
-        <geom type="sdf" mesh="cube" gap=".01"/>
-        <body pos="0 0 .022">
+        <geom type="sdf" mesh="cube" euler="0 0 45" gap=".005"/>
+        <body pos=".025 .025 0">
           <freejoint/>
-          <geom type="sdf" mesh="cube" gap=".01"/>
+          <geom type="sdf" mesh="cube" gap=".005"/>
         </body>
       </worldbody>
     </mujoco>
@@ -3063,7 +3301,7 @@ class CollisionTest(parameterized.TestCase):
     self.assertEqual(mjd.ncon, 0)
 
     if nworld == 2:
-      mjd.qpos[2] = 0.015
+      mjd.qpos[:3] = [0.0, 0.0, 0.015]
       mujoco.mj_kinematics(mjm, mjd)
       mujoco.mj_collision(mjm, mjd)
       self.assertGreater(mjd.ncon, 0)
