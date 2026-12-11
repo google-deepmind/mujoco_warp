@@ -2366,8 +2366,12 @@ def _epa_kernel_builder(
 
 @wp.func
 def _convex_pair_bucket(geom_type: wp.array[int], candidate: wp.vec2i, eligible: wp.uint64) -> int:
-  # Broadphase has already ordered the candidate by geom type.
-  bucket = upper_trid_index(wp.static(len(GeomType)), geom_type[candidate[0]], geom_type[candidate[1]])
+  # Inline upper_trid_index since math.upper_trid_index is a plain Python host helper.
+  g1 = geom_type[candidate[0]]
+  g2 = geom_type[candidate[1]]
+  lo = wp.min(g1, g2)
+  hi = wp.max(g1, g2)
+  bucket = (lo * (2 * wp.static(len(GeomType)) - lo - 1)) // 2 + hi
   if bucket >= 0 and bucket < 64 and (eligible & (wp.uint64(1) << wp.uint64(bucket))) != wp.uint64(0):
     return bucket
   return -1
