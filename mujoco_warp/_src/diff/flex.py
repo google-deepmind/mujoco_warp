@@ -18,7 +18,7 @@ The discrete step with optional flex edge equalities (EqType.FLEX) solves, per w
 
   A(q) a - b(q, v) - J(q)^T f(q, v, a) = 0,  v' = v + h a,  q' = q + h v'
 
-with the effective metric A = M + h^2 K(q) + h d D_f(q) and b = f_spring(q) + f_damper(q, v)
+with the effective metric A = M + h^2 K(q) + h max(0, d) D_f(q) and b = f_spring(q) + f_damper(q, v)
 + qfrc_applied + J_body^T xfrc_applied + const - h K(q) v, where d is flex_damping, (K, D_f) are
 the cached stretch Hessian for 3D elements (passive.flex_hessian), and (J, f) are the regularized
 edge equality forces of constraint.make_constraint / regularize_constraint. The reverse solves the
@@ -33,10 +33,9 @@ Only models whose every moving DOF belongs to a rooted 3-slider body are admitte
 matrix, gravity and vertex/body translational Jacobians do not depend on qpos.
 
 Limits:
-  - The 3D tension clamp, 3D PSD projection, and 3D default-law explicit damper gate
-    (passive._flex_elasticity applies the explicit damper force only when
-    kD = flex_damping / timestep > 0, unlike MuJoCo C which has no kD > 0 gate) make the step map
-    piecewise smooth. The reverse differentiates the exact branch the forward takes at the
+  - The 3D tension clamp, 3D PSD projection, and the max(0, flex_damping) clamp of the damping
+    metric (passive / derivative; the explicit damper force is applied for any kD != 0) make the
+    step map piecewise smooth. The reverse differentiates the exact branch the forward takes at the
     evaluation point and returns a one-sided derivative on a boundary; specifically, at
     flex_damping == 0, both the default law and SNH return the inward right-hand derivative D_+
     for flex_damping while leaving state and non-damping parameter gradients at 0 unaffected.
@@ -145,7 +144,6 @@ _STEP_IN_FIELDS = ("qpos", "qvel")
 _STEP_OUT_FIELDS = ("qpos", "qvel", "qacc")
 _USER_FIELDS = ("qfrc_applied", "xfrc_applied")
 _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
-_UNSUPPORTED_USER_FIELDS = ("ctrl", "mocap_pos", "mocap_quat")
 
 _vec6d = wp.types.vector(length=6, dtype=wp.float64)
 _vec9 = wp.types.vector(length=9, dtype=float)
@@ -1857,29 +1855,6 @@ _STIFFNESS_SURVEY_ARRAYS = (
   "flex_vertadr",
   "flex_elemdataadr",
 )
-_DAMPING_SURVEY_SCALARS = ("nflex",)
-_DAMPING_SURVEY_ARRAYS = ("flex_damping",)
-
-
-class _HostArrays:
-  """Lazy `.numpy()` reader restricted to a declared tuple of keyed Model array fields."""
-
-  def __init__(self, m: Model, allowed: tuple[str, ...]):
-    self._m = m
-    self._allowed = frozenset(allowed)
-    self._cache: dict[str, np.ndarray] = {}
-
-  def __getitem__(self, name: str) -> np.ndarray:
-    if name not in self._allowed:
-      raise KeyError(f"Model array {name!r} is not in the cache key tuple")
-    arr = self._cache.get(name)
-    if arr is None:
-      src = vars(self._m)[name]
-      if src.device.is_capturing:
-        raise NotImplementedError("record a supported step before CUDA graph capture")
-      arr = src.numpy()
-      self._cache[name] = arr
-    return arr
 
 
 def _cache_key(m: Model, scalars: tuple[str, ...], arrays: tuple[str, ...]) -> tuple[int, ...]:
@@ -1895,24 +1870,6 @@ def _cache_refs(m: Model, arrays: tuple[str, ...], cache: dict, key: tuple[int, 
 
 def _refs_match(m: Model, arrays: tuple[str, ...], refs: tuple[weakref.ReferenceType[wp.array], ...]) -> bool:
   return all(ref() is vars(m)[name] for ref, name in zip(refs, arrays))
-
-
-@wp.kernel(module="unique", enable_backward=False)
-def _flex_damping_survey(
-  # Model:
-  flex_damping: wp.array[float],
-  # Out:
-  survey_out: wp.array[int],
-):
-  """Checks all flexes for non-finite or negative flex_damping."""
-  f = wp.tid()
-  d = flex_damping[f]
-  if not wp.isfinite(d):
-    # Order-independent monotonic flag (0 -> 1).
-    wp.atomic_max(survey_out, 0, 1)  # kernel_analyzer: ignore[atomic]
-  elif d < 0.0:
-    # Order-independent monotonic flag (0 -> 1).
-    wp.atomic_max(survey_out, 1, 1)  # kernel_analyzer: ignore[atomic]
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -2116,8 +2073,6 @@ def _stiffness_survey(m: Model) -> tuple[bool, float, float, float, bool, bool]:
   if m.nflex == 0 or m.nflexelem == 0 or m.nflexstiffness == 0:
     return False, 0.0, 0.0, 0.0, False, False
   device = m.flex_stiffness.device
-  if device.is_capturing:
-    raise NotImplementedError("record a supported step before CUDA graph capture")
   survey = wp.zeros((6, m.nflex), dtype=float, device=device)
   wp.launch(
     _snh_stiffness_survey,
@@ -2165,14 +2120,7 @@ _STIFFNESS_CACHE: dict[
   tuple[int, ...],
   tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...]],
 ] = {}
-_DAMPING_CACHE: dict[
-  tuple[int, ...],
-  tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...]],
-] = {}
-_TIMESTEP_CACHE: dict[
-  tuple[int, int],
-  tuple[weakref.ReferenceType[wp.array], tuple[str, ...]],
-] = {}
+_ARRAY_GATE_CACHE: dict[tuple[str, int, int], tuple[weakref.ReferenceType, tuple[str, ...]]] = {}
 
 
 def _model_reasons(m: Model) -> tuple[list[str], int, int]:
@@ -2188,39 +2136,43 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
   key = _cache_key(m, _MODEL_REASON_SCALARS, _MODEL_REASON_ARRAYS)
   cached = _SUPPORTED_CACHE.get(key)
   if cached is not None and _refs_match(m, _MODEL_REASON_ARRAYS, cached[0]):
-    if not cached[1] or m.flex_dim.device.is_capturing:
+    if not cached[1]:
       return list(cached[1]), cached[2], cached[3]
 
-  h = _HostArrays(m, _MODEL_REASON_ARRAYS)
+  def host(name: str) -> np.ndarray:
+    if name not in _MODEL_REASON_ARRAYS:
+      raise KeyError(f"Model array {name!r} is not in the cache key tuple")
+    return vars(m)[name].numpy()
+
   reasons = []
   if m.nflex == 0:
     reasons.append("the discrete integrator without a flex")
   else:
-    flex_dim = h["flex_dim"]
+    flex_dim = host("flex_dim")
     if np.any(flex_dim != 3):
       reasons.append("flexes with dimension other than 3 (1D rods and 2D shells)")
-    if np.any(h["flex_interp"] != 0):
+    if np.any(host("flex_interp") != 0):
       reasons.append("interpolated flexes")
-    if m.has_non_simple_flex or not np.all(h["flex_simple"]):
+    if m.has_non_simple_flex or not np.all(host("flex_simple")):
       reasons.append("flex vertices on bodies that are not 3-slider bodies")
-    if m.has_flex_passive or np.any(h["flex_passive"] != 0):
+    if m.has_flex_passive or np.any(host("flex_passive") != 0):
       reasons.append("passive flex contact")
-    if m.has_flex_edge_stiff_damp or np.any(h["flex_edgestiffness"] != 0.0) or np.any(h["flex_edgedamping"] != 0.0):
+    if m.has_flex_edge_stiff_damp or np.any(host("flex_edgestiffness") != 0.0) or np.any(host("flex_edgedamping") != 0.0):
       reasons.append("flex edge stiffness or damping")
-    flex_eq = h["flex_edgeequality"]
+    flex_eq = host("flex_edgeequality")
     if np.any((flex_eq != 0) & (flex_eq != 1)):
       reasons.append("flex strain equality constraints")
-    if np.any(h["flex_plasticadr"] >= 0) or np.any(h["flex_plasticmode"] != 0):
+    if np.any(host("flex_plasticadr") >= 0) or np.any(host("flex_plasticmode") != 0):
       reasons.append("flex plasticity")
   if m.nv == 0:
     reasons.append("models with zero degrees of freedom (nv == 0)")
-  if np.any(h["jnt_type"] != JointType.SLIDE):
+  if np.any(host("jnt_type") != JointType.SLIDE):
     reasons.append("joints other than the slide joints of flex vertex bodies (rigid bodies)")
   else:
-    dofnum = h["body_dofnum"]
+    dofnum = host("body_dofnum")
     moving = dofnum > 0
-    simple = h["body_simple"][moving] == 2
-    rooted = h["dof_parentid"][h["body_dofadr"][moving]] == -1
+    simple = host("body_simple")[moving] == 2
+    rooted = host("dof_parentid")[host("body_dofadr")[moving]] == -1
     if not (np.all(dofnum[moving] == 3) and np.all(simple) and np.all(rooted)):
       reasons.append("moving bodies that are not free-standing 3-slider bodies")
   if m.nu or m.na:
@@ -2232,13 +2184,13 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
   need_rows = 0
   need_nnz = 0
   if m.neq:
-    eq_type = h["eq_type"]
+    eq_type = host("eq_type")
     if np.any(eq_type != int(EqType.FLEX)):
       reasons.append("equality constraints other than flex edge equality")
     elif m.eq_flex_adr.size:
-      flex_ids = h["eq_obj1id"][h["eq_flex_adr"]]
-      need_rows = int(np.sum(h["flex_efcnum"][flex_ids]))
-      need_nnz = int(np.sum(h["flex_efcnnz"][flex_ids]))
+      flex_ids = host("eq_obj1id")[host("eq_flex_adr")]
+      need_rows = int(np.sum(host("flex_efcnum")[flex_ids]))
+      need_nnz = int(np.sum(host("flex_efcnnz")[flex_ids]))
   if m.nplastic:
     reasons.append("plasticity")
   if m.has_fluid:
@@ -2247,15 +2199,15 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
     reasons.append("adhesion")
   if m.flg_surfacevel:
     reasons.append("surface velocity")
-  if np.any(h["body_gravcomp"] != 0.0):
+  if np.any(host("body_gravcomp") != 0.0):
     reasons.append("gravity compensation")
-  if np.any(h["jnt_limited"] != 0):
+  if np.any(host("jnt_limited") != 0):
     reasons.append("joint limits")
-  if np.any(h["jnt_stiffness"] != 0.0) or np.any(h["jnt_stiffnesspoly"] != 0.0):
+  if np.any(host("jnt_stiffness") != 0.0) or np.any(host("jnt_stiffnesspoly") != 0.0):
     reasons.append("joint stiffness")
-  if np.any(h["dof_damping"] != 0.0) or np.any(h["dof_dampingpoly"] != 0.0):
+  if np.any(host("dof_damping") != 0.0) or np.any(host("dof_dampingpoly") != 0.0):
     reasons.append("joint damping")
-  if np.any(h["dof_frictionloss"] != 0.0):
+  if np.any(host("dof_frictionloss") != 0.0):
     reasons.append("joint friction loss")
 
   refs = _cache_refs(m, _MODEL_REASON_ARRAYS, _SUPPORTED_CACHE, key)
@@ -2269,14 +2221,12 @@ def _stiffness_reasons(m: Model) -> list[str]:
   The survey re-runs on every eager recorded step when flex_stiffness requires a gradient (on any
   model, to catch SNH elements enabled after put_model) or when flexedge_length0 requires a
   gradient on an SNH model, reading back six scalars per flex. Otherwise it runs once per array
-  identity; during CUDA graph capture it returns the cached verdict.
+  identity.
   """
   key = _cache_key(m, _STIFFNESS_SURVEY_SCALARS, _STIFFNESS_SURVEY_ARRAYS)
   cached = _STIFFNESS_CACHE.get(key)
   if cached is not None and _refs_match(m, _STIFFNESS_SURVEY_ARRAYS, cached[0]):
     cached_reasons = cached[1]
-    if m.flex_stiffness.device.is_capturing:
-      return list(cached_reasons)
     if not cached_reasons and not (m.flex_stiffness.requires_grad or (m.has_flex_snh and m.flexedge_length0.requires_grad)):
       return []
   reasons = []
@@ -2308,66 +2258,24 @@ def _stiffness_reasons(m: Model) -> list[str]:
   return reasons
 
 
-def _damping_reasons(m: Model) -> list[str]:
-  """Checks all flexes for non-finite or negative flex_damping.
+def _nonnegative_reasons(arr: wp.array, name: str, *, recheck_grad: bool = False) -> list[str]:
+  """Rejects non-finite or negative entries of arr, cached per array identity.
 
-  Re-runs on every eager recorded step while flex_damping requires a gradient, reading back two
-  ints. Otherwise runs once per array identity; during CUDA graph capture returns the cached
-  verdict.
+  With recheck_grad, re-reads arr on every eager recorded step while it requires a gradient.
   """
-  if m.nflex == 0:
+  if arr.size == 0:
     return []
-  key = _cache_key(m, _DAMPING_SURVEY_SCALARS, _DAMPING_SURVEY_ARRAYS)
-  cached = _DAMPING_CACHE.get(key)
-  if cached is not None and _refs_match(m, _DAMPING_SURVEY_ARRAYS, cached[0]):
-    cached_reasons = cached[1]
-    if m.flex_damping.device.is_capturing:
-      return list(cached_reasons)
-    if not cached_reasons and not m.flex_damping.requires_grad:
-      return []
-  device = m.flex_damping.device
-  if device.is_capturing:
-    raise NotImplementedError("record a supported step before CUDA graph capture")
-  survey = wp.zeros(2, dtype=int, device=device)
-  wp.launch(
-    _flex_damping_survey,
-    dim=m.nflex,
-    inputs=[m.flex_damping],
-    outputs=[survey],
-    device=device,
-    record_tape=False,
-  )
-  out = survey.numpy()
-  reasons: list[str] = []
-  if out[0] != 0:
-    reasons.append("non-finite flex_damping")
-  if out[1] != 0:
-    reasons.append("negative flex_damping")
-  refs = _cache_refs(m, _DAMPING_SURVEY_ARRAYS, _DAMPING_CACHE, key)
-  _DAMPING_CACHE[key] = (refs, tuple(reasons))
-  return reasons
-
-
-def _timestep_reasons(m: Model) -> list[str]:
-  """Rejects negative or non-finite opt.timestep across all worlds, cached per array identity."""
-  ts_arr = m.opt.timestep
-  if ts_arr.size == 0:
-    return []
-  key = (ts_arr.size, id(ts_arr))
-  cached = _TIMESTEP_CACHE.get(key)
-  if cached is not None and cached[0]() is ts_arr:
-    if not cached[1] or ts_arr.device.is_capturing:
-      return list(cached[1])
-  if ts_arr.device.is_capturing:
-    raise NotImplementedError("record a supported step before CUDA graph capture")
-  ts = ts_arr.numpy()
-  reasons: list[str] = []
-  if not np.all(np.isfinite(ts)):
-    reasons.append("non-finite opt.timestep")
-  elif np.any(ts < 0.0):
-    reasons.append("negative opt.timestep")
-  ref = weakref.ref(ts_arr, lambda _r, _k=key: _TIMESTEP_CACHE.pop(_k, None))
-  _TIMESTEP_CACHE[key] = (ref, tuple(reasons))
+  key = (name, arr.size, id(arr))
+  cached = _ARRAY_GATE_CACHE.get(key)
+  if cached is not None and cached[0]() is arr and not (recheck_grad and arr.requires_grad):
+    return list(cached[1])
+  values = arr.numpy()
+  reasons = []
+  if not np.all(np.isfinite(values)):
+    reasons.append(f"non-finite {name}")
+  if np.any(values < 0.0):
+    reasons.append(f"negative {name}")
+  _ARRAY_GATE_CACHE[key] = (weakref.ref(arr, lambda _r, _k=key: _ARRAY_GATE_CACHE.pop(_k, None)), tuple(reasons))
   return reasons
 
 
@@ -2397,8 +2305,8 @@ def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, 
   reasons, need_rows, need_nnz = _model_reasons(m)
   if not reasons:
     reasons = _stiffness_reasons(m)
-    reasons.extend(_damping_reasons(m))
-    reasons.extend(_timestep_reasons(m))
+    reasons.extend(_nonnegative_reasons(m.flex_damping, "flex_damping", recheck_grad=True))
+    reasons.extend(_nonnegative_reasons(m.opt.timestep, "opt.timestep"))
   # Option flags can change between steps and are never cached.
   if m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER):
     reasons.append("disabled springs or dampers")
@@ -2436,13 +2344,6 @@ def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, 
   ]
   if parameters:
     reasons.append("parameter gradients for " + ", ".join(sorted(parameters)))
-  inputs = [
-    name
-    for name in _UNSUPPORTED_USER_FIELDS
-    if any(vars(data)[name].size and vars(data)[name].requires_grad for _, data in datas)
-  ]
-  if inputs:
-    reasons.append("input gradients for " + ", ".join(inputs))
   if reasons:
     return ("step() with the discrete integrator supports only stock 3D flexes and not: " + "; ".join(reasons),)
   return ()
