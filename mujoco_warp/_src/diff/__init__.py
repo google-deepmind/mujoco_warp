@@ -108,10 +108,9 @@ def _snapshot(obj: object, memo: dict[int, object]) -> object:
   if id(obj) not in memo:
     result = dataclasses.replace(obj)
     memo[id(obj)] = result
-    for field in dataclasses.fields(obj):
-      value = getattr(obj, field.name)
+    for name, value in vars(obj).items():
       if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        setattr(result, field.name, _snapshot(value, memo))
+        vars(result)[name] = _snapshot(value, memo)
   return memo[id(obj)]
 
 
@@ -135,9 +134,9 @@ def clone_nograd(d: types.Data) -> types.Data:
     if isinstance(value, wp.array):
       return wp.clone(value, requires_grad=False)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-      return dataclasses.replace(
-        value, **{field.name: clone(getattr(value, field.name)) for field in dataclasses.fields(value)}
-      )
+      result = dataclasses.replace(value)
+      vars(result).update({name: clone(field) for name, field in vars(value).items()})
+      return result
     return value
 
   return clone(d)
@@ -344,7 +343,3 @@ def differentiable(namespace: dict[str, object]) -> None:
   for name, obj in list(namespace.items()):
     if inspect.isfunction(obj) and not name.startswith("_"):
       namespace[name] = _wrap(obj)
-  if "step" in namespace:
-    from mujoco_warp._src.diff import flex
-
-    flex.register()
