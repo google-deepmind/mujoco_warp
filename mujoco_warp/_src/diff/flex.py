@@ -1721,7 +1721,7 @@ def _cg_constrained_solve(
   d_bwd.overflow.zero_()
 
   def _cg_pass(b_unit: wp.array, b_norms: wp.array, x_out: wp.array):
-    if m.nefmK > 0 or m.nflexrodhinge > 0 or m.efm0_active:
+    if m.nefmK > 0 or m.nflexrodhinge > 0:
       derivative.eff_prec(m, d_bwd, z, b_unit, x_scratch=solve_ld_scratch, tw_diag=tw_diag)
     else:
       smooth.solve_LD(m, d_bwd, d_bwd.qHLD, d_bwd.qHDiagInv, z, b_unit, x_scratch=solve_ld_scratch)

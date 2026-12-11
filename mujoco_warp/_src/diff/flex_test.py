@@ -79,7 +79,7 @@ class _Rollout:
         getattr(d, name).assign(value)
       self.inputs[name] = value.astype(np.float64)
     self.eq_active = d.eq_active.numpy().copy() if mjm.neq else None
-    self.d = [d] + [mjw.put_data(mjm, mjd, nworld=d.nworld, nvmax=mjm.nv) for _ in range(nstep)]
+    self.d = [d] + [mjw.put_data(mjm, mjd, nworld=d.nworld) for _ in range(nstep)]
     for data in self.d[1:]:
       data.qpos.fill_(wp.inf)
       data.qvel.fill_(wp.inf)
@@ -593,7 +593,7 @@ class FlexDiffTest(parameterized.TestCase):
     want_k = ref.m.flex_stiffness.grad.numpy().copy()
 
     m.flex_stiffness.grad.zero_()
-    rollout = _Rollout(mjm, mjd, m, mjw.put_data(mjm, mjd, nvmax=mjm.nv), nstep=2, params=("flex_stiffness",))
+    rollout = _Rollout(mjm, mjd, m, mjw.put_data(mjm, mjd), nstep=2, params=("flex_stiffness",))
     with wp.Tape() as tape:
       for a, b in zip(rollout.d, rollout.d[1:]):
         mjw.step(m, a, b)
@@ -956,7 +956,7 @@ class FlexDiffTest(parameterized.TestCase):
       d = mjw.make_data(mjm, **data_kwargs)
       d_out = mjw.make_data(mjm, **data_kwargs)
     else:
-      d_out = mjw.put_data(mjm, mjd, nvmax=mjm.nv)
+      d_out = mjw.put_data(mjm, mjd)
     qpos_before = d.qpos.numpy()
     if step_mode == "aliased":
       d_out = dataclasses.replace(d_out, qpos=d.qpos)
@@ -1112,8 +1112,8 @@ class FlexDiffTest(parameterized.TestCase):
       v0[1] *= rng.uniform(0.5, 1.5, v0[1].shape)
       d.qpos.assign(q0)
       d.qvel.assign(v0)
-    d_out = mjw.put_data(mjm, mjd, nworld=nworld, nvmax=mjm.nv)
-    d_in = mjw.put_data(mjm, mjd, nworld=nworld, nvmax=mjm.nv)
+    d_out = mjw.put_data(mjm, mjd, nworld=nworld)
+    d_in = mjw.put_data(mjm, mjd, nworld=nworld)
     d_in.qpos.assign(q0)
     d_in.qvel.assign(v0)
     mjw.step(m, d, d_out)
@@ -1178,7 +1178,8 @@ class FlexDiffTest(parameterized.TestCase):
           mjw.step(m, rollout.d[0], rollout.d[1])
         tape_nf.zero()
         if mode == "nan_qpos":
-          self.assertNotEqual(int(rollout.d[-1].overflow.numpy()[0]) & int(OverflowType.ITERATIONS), 0)
+          nonconverged = int(OverflowType.ITERATIONS) | int(OverflowType.BADQACC)
+          self.assertNotEqual(int(rollout.d[-1].overflow.numpy()[0]) & nonconverged, 0)
         # Clear forward overflow so we check that the backward itself short-circuits world 0:
         rollout.d[-1].overflow.zero_()
         wp.copy(rollout.d[-1].qpos.grad, rollout.seed_qpos)
@@ -1472,7 +1473,7 @@ class FlexDiffTest(parameterized.TestCase):
     mjd_z.qpos[:] = mjm_z.qpos0 + 0.01 * rng.standard_normal(mjm_z.nq)
     mjd_z.qvel[:] = 0.2 * rng.standard_normal(mjm_z.nv)
     m_z = mjw.put_model(mjm_z)
-    d_z = mjw.put_data(mjm_z, mjd_z, nworld=1, nvmax=mjm_z.nv)
+    d_z = mjw.put_data(mjm_z, mjd_z, nworld=1)
     rollout = _Rollout(mjm_z, mjd_z, m_z, d_z, nstep=1, params=("flex_damping",), perturb=False)
     rollout.backward()
     self._check_inputs(rollout)
