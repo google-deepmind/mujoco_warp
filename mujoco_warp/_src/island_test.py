@@ -23,8 +23,14 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import forward
 from mujoco_warp._src import island
 from mujoco_warp._src import types
+
+
+def _fwd_position(m, d):
+  """fwd_position with rows in world order, so that island() discovers the islands from them."""
+  forward.fwd_position_rows(m, d, True, False)
 
 
 class IslandDiscoveryTopologyTest(absltest.TestCase):
@@ -40,7 +46,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       xml=f"<mujoco><worldbody>{bodies}</worldbody><equality>{welds}</equality></mujoco>",
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -68,7 +74,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -93,7 +99,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -115,7 +121,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -136,7 +142,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -165,7 +171,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           """,
           nworld=2,
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -191,7 +197,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           nworld=2,
           overrides={"opt.jacobian": jac},
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -216,7 +222,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -240,7 +246,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     d.qpos.fill_(2.0)
     mjd.qpos[:] = 2.0
     mujoco.mj_forward(mjm, mjd)
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -265,7 +271,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           """,
           nworld=2,
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -289,7 +295,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -350,7 +356,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
         with self.subTest(model=name, jacobian=int(jac)):
           mjm, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.jacobian": jac})
           self.assertGreater(mjd.ncon, 0)
-          mjwarp.fwd_position(m, d)
+          _fwd_position(m, d)
 
           d.nisland.fill_(-1)
           d.tree_island.fill_(-1)
@@ -411,7 +417,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     qpos[1, 2] = 1.0
     qpos[1, 9] = 1.0
     d.qpos.assign(qpos)
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -501,7 +507,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
         nworld=nworld,
       )
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
     tree_awake = np.zeros((nworld, 3), dtype=np.int32)
     tree_awake[0] = [0, 1, 1]
     if nworld == 2:
@@ -697,7 +703,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       mujoco.mj_forward(mjm, mjd1)
       mjds.append(mjd1)
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -749,7 +755,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       mjd1.qpos[:] = qpos[1]
       mjds.append(mjd1)
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
     d.efc.island.fill_(-1)
@@ -808,7 +814,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       mjd1.qpos[:] = qpos[1]
       mjds.append(mjd1)
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
     d.efc.island.fill_(-1)
@@ -846,7 +852,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     nefc = d.nefc.numpy()
     nefc[1] = 0
@@ -874,7 +880,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     with wp.ScopedCapture() as capture:
       island.island(m, d)
@@ -906,7 +912,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -948,7 +954,7 @@ class IslandMappingTest(absltest.TestCase):
       nworld=4,
     )
     m.opt.disableflags &= ~types.DisableBit.ISLAND
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     # Poison all destination fields before computing mapping
     d.dof_island.fill_(-1)
@@ -1007,7 +1013,7 @@ class IslandMappingTest(absltest.TestCase):
     )
     m.tree_sleep_policy = wp.array(policy, dtype=int)
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
     island.compute_island_mapping(m, d)
 
     nisland = d.nisland.numpy()

@@ -3052,6 +3052,11 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
   """
+  fwd_position_rows(m, d, factorize, True)
+
+
+def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool):
+  """fwd_position; island_rows: see constraint.make_constraint_rows."""
   fwd_kinematics(m, d)
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
@@ -3105,7 +3110,10 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
-  constraint.make_constraint(m, d, update_active_dofs=False)
+  if island_rows:
+    constraint.make_constraint(m, d)
+  else:
+    constraint.make_constraint_rows(m, d, False)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
   wp.launch(
@@ -4070,7 +4078,7 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   fwd_acceleration(m, d, factorize=True, efm_con=efm_con)
 
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, update_active_dofs=False, efm_con=efm_con)
+    solver.solve(m, d, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   else:
@@ -4145,7 +4153,7 @@ def step2(m: Model, d: Data):
   fwd_actuation(m, d)
   fwd_acceleration(m, d, efm_con=efm_con)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, update_active_dofs=False, efm_con=efm_con)
+    solver.solve(m, d, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   else:
