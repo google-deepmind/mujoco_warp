@@ -27,7 +27,9 @@ from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import multiccd_scratch_dims
+from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import write_contact
+from mujoco_warp._src.collision_gjk import GJKResult
 from mujoco_warp._src.collision_gjk import _gjk_simplex_to_epa
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import epa_phase
@@ -775,20 +777,184 @@ def ccd_hfield_kernel_builder(
 
 _CCD_OVERSUBSCRIBE_WAVES = 2
 _CCD_MIN_BLOCKS = 8
+_PACK_BLOCK_DIM = 256
+_PACK_MIN_CONVEX_PAIRS = 64
+_SPLIT_MIN_NCONMAX = 128
+_PAIR_TYPE_COUNT = len(GeomType) * (len(GeomType) + 1) // 2
+
+
+def _pair_uses_multiccd(geomtype1: int, geomtype2: int, use_multiccd: bool) -> bool:
+  has_face1 = geomtype1 in (GeomType.BOX, GeomType.MESH, GeomType.CYLINDER)
+  has_face2 = geomtype2 in (GeomType.BOX, GeomType.MESH, GeomType.CYLINDER)
+  has_edge1 = geomtype1 == GeomType.CAPSULE
+  has_edge2 = geomtype2 == GeomType.CAPSULE
+  return (geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX) or (
+    use_multiccd and ((has_face1 and has_face2) or (has_edge1 and has_face2) or (has_face1 and has_edge2))
+  )
+
+
+def _ccd_mode(m: Model, d: Data, convex_types: tuple[tuple[int, int, int], ...]) -> Tuple[bool, bool]:
+  """Returns (use_packed, use_split) for non-heightfield convex CCD."""
+  total_pairs = sum(int(m.geom_pair_type_count[b]) for _, _, b in convex_types)
+  use_packed = len(convex_types) > 1 and total_pairs >= _PACK_MIN_CONVEX_PAIRS
+  use_split = total_pairs >= _PACK_MIN_CONVEX_PAIRS and (d.naconmax // max(1, d.nworld)) >= _SPLIT_MIN_NCONMAX
+  return use_packed, use_split
 
 
 @cache_kernel
-def ccd_kernel_builder(
+def _ccd_overflow_reporter(warn: bool):
+  """Build a CCD overflow reporter with compile-time warning elimination."""
+
+  @wp.func
+  def report_ccd_overflow(
+    # Data in:
+    naccdmax_in: int,
+    # In:
+    worldid: int,
+    # Data out:
+    overflow_out: wp.array[int],
+  ):
+    if wp.static(warn):
+      wp.printf(
+        "CCD overflow - please increase naccdmax beyond %u\n"
+        "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
+        naccdmax_in,
+      )
+    wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+
+  return report_ccd_overflow
+
+
+@wp.func
+def _emit_ccd_contacts(
+  # Model:
+  opt_fricmix: int,
+  opt_solmix: int,
+  geom_condim: wp.array[int],
+  geom_priority: wp.array[int],
+  geom_solref: wp.array2d[wp.vec2],
+  geom_solimp: wp.array2d[vec5],
+  geom_friction: wp.array2d[wp.vec3],
+  geom_adhesion: wp.array2d[float],
+  pair_dim: wp.array[int],
+  pair_solref: wp.array2d[wp.vec2],
+  pair_solreffriction: wp.array2d[wp.vec2],
+  pair_solimp: wp.array2d[vec5],
+  pair_adhesion: wp.array2d[float],
+  pair_friction: wp.array2d[vec5],
+  # Data in:
+  naconmax_in: int,
+  # In:
+  ncon: int,
+  dist: float,
+  dists: wp.vec4,
+  witness1: mat43,
+  witness2: mat43,
+  origin: wp.vec3,
+  margin: float,
+  gap: float,
+  geoms: wp.vec2i,
+  pairid: wp.vec2i,
+  worldid: int,
+  # Data out:
+  contact_dist_out: wp.array[float],
+  contact_pos_out: wp.array[wp.vec3],
+  contact_frame_out: wp.array[wp.mat33],
+  contact_includemargin_out: wp.array[float],
+  contact_friction_out: wp.array[vec5],
+  contact_solref_out: wp.array[wp.vec2],
+  contact_solreffriction_out: wp.array[wp.vec2],
+  contact_solimp_out: wp.array[vec5],
+  contact_dim_out: wp.array[int],
+  contact_geom_out: wp.array[wp.vec2i],
+  contact_efc_address_out: wp.array2d[int],
+  contact_worldid_out: wp.array[int],
+  contact_type_out: wp.array[int],
+  contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
+  nacon_out: wp.array[int],
+):
+  condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+    opt_fricmix,
+    opt_solmix,
+    geom_condim,
+    geom_priority,
+    geom_solref,
+    geom_solimp,
+    geom_friction,
+    geom_adhesion,
+    pair_dim,
+    pair_solref,
+    pair_solreffriction,
+    pair_solimp,
+    pair_adhesion,
+    pair_friction,
+    geoms,
+    pairid[0],
+    worldid,
+  )
+
+  # When shapes overlap (inflated dist <= 0), witness1 has crossed past witness2, so
+  # witness1 - witness2 points from geom[0] to geom[1]. When shapes are separated in
+  # the gap band (inflated dist > 0), witness1 is on geom[0] and witness2 is on
+  # geom[1], so witness2 - witness1 points from geom[0] to geom[1].
+  if dist <= 0.0:
+    frame = make_frame(witness1[0] - witness2[0])
+  else:
+    frame = make_frame(witness2[0] - witness1[0])
+
+  for i in range(ncon):
+    write_contact(
+      naconmax_in,
+      i,
+      dists[i] + margin,
+      0.5 * (witness1[i] + witness2[i]) + origin,
+      frame,
+      margin,
+      gap,
+      condim,
+      friction,
+      solref,
+      solreffriction,
+      solimp,
+      adhesion,
+      geoms,
+      pairid,
+      worldid,
+      contact_dist_out,
+      contact_pos_out,
+      contact_frame_out,
+      contact_includemargin_out,
+      contact_friction_out,
+      contact_solref_out,
+      contact_solreffriction_out,
+      contact_solimp_out,
+      contact_dim_out,
+      contact_geom_out,
+      contact_efc_address_out,
+      contact_worldid_out,
+      contact_type_out,
+      contact_geomcollisionid_out,
+      contact_adhesion_out,
+      nacon_out,
+    )
+
+
+# 1-stage fused convex CCD
+
+
+@cache_kernel
+def _ccd_contact_evaluator(
   geomtype1: int,
   geomtype2: int,
   gjk_iterations: int,
   epa_iterations: int,
   use_multiccd: bool,
-  geomgeomid: int,
-  block_dim: int,
+  nccd_counter_slot: int,
   warn_overflow: int,
 ):
-  """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
+  """Build the contact evaluator for one convex geom type pair."""
+  report_ccd_overflow = _ccd_overflow_reporter(bool(warn_overflow & OverflowType.CCD))
 
   @wp.func
   def eval_ccd_write_contact(
@@ -876,26 +1042,19 @@ def ccd_kernel_builder(
       gjk_iterations,
       geom1,
       geom2,
-      geomtype1,
-      geomtype2,
+      wp.static(geomtype1),
+      wp.static(geomtype2),
       geom1.pos,
       geom2.pos,
     )
 
-    ccdid = int(-1)
     row = int(-1)
     multiccd_idx = int(-1)
 
     if needs_epa:
-      ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)  # kernel_analyzer: ignore[atomic]
+      ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
       if ccdid >= naccdmax_in:
-        if wp.static(bool(warn_overflow & OverflowType.CCD)):
-          wp.printf(
-            "CCD overflow - please increase naccdmax beyond %u\n"
-            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
-            naccdmax_in,
-          )
-        wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+        report_ccd_overflow(naccdmax_in, worldid, overflow_out)
         return
       # the thread's own scratch row when there are fewer rows than candidates
       row = wp.where(epa_vert_in.shape[0] < naccdmax_in, tid, ccdid)
@@ -905,8 +1064,8 @@ def ccd_kernel_builder(
         gjk_result,
         geom1,
         geom2,
-        geomtype1,
-        geomtype2,
+        wp.static(geomtype1),
+        wp.static(geomtype2),
         epa_vert_in[row],
         epa_vert_index_in[row],
         epa_face_in[row],
@@ -933,26 +1092,11 @@ def ccd_kernel_builder(
     witness2[0] = w2
     dists[0] = dist
 
-    dist += margin
-
-    has_face1 = wp.static(geomtype1 == GeomType.BOX or geomtype1 == GeomType.MESH or geomtype1 == GeomType.CYLINDER)
-    has_face2 = wp.static(geomtype2 == GeomType.BOX or geomtype2 == GeomType.MESH or geomtype2 == GeomType.CYLINDER)
-    has_edge1 = wp.static(geomtype1 == GeomType.CAPSULE)
-    has_edge2 = wp.static(geomtype2 == GeomType.CAPSULE)
-    if wp.static(
-      (geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX)
-      or (use_multiccd and ((has_face1 and has_face2) or (has_edge1 and has_face2) or (has_face1 and has_edge2)))
-    ):
-      if not needs_epa and dist < margin and gjk_result.dim > 0:
-        ccdid = wp.atomic_add(nccd_in, geomgeomid, 1)  # kernel_analyzer: ignore[atomic]
+    if wp.static(_pair_uses_multiccd(geomtype1, geomtype2, use_multiccd)):
+      if not needs_epa and dist < 0.0 and gjk_result.dim > 0:
+        ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
         if ccdid >= naccdmax_in:
-          if wp.static(bool(warn_overflow & OverflowType.CCD)):
-            wp.printf(
-              "CCD overflow - please increase naccdmax beyond %u\n"
-              "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.CCD (or = 0 for all)\n",
-              naccdmax_in,
-            )
-          wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
+          report_ccd_overflow(naccdmax_in, worldid, overflow_out)
           return
         row = wp.where(epa_vert_in.shape[0] < naccdmax_in, tid, ccdid)
         multiccd_idx = _gjk_simplex_to_epa(gjk_result, epa_vert_in[row], epa_vert_index_in[row], epa_face_in[row])
@@ -988,11 +1132,11 @@ def ccd_kernel_builder(
           dists[0],
           geom1,
           geom2,
-          geomtype1,
-          geomtype2,
+          wp.static(geomtype1),
+          wp.static(geomtype2),
         )
 
-    condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+    _emit_ccd_contacts(
       opt_fricmix,
       opt_solmix,
       geom_condim,
@@ -1007,58 +1151,57 @@ def ccd_kernel_builder(
       pair_solimp,
       pair_adhesion,
       pair_friction,
+      naconmax_in,
+      ncollision,
+      dist,
+      dists,
+      witness1,
+      witness2,
+      origin,
+      margin,
+      gap,
       geoms,
-      pairid[0],
+      pairid,
       worldid,
+      contact_dist_out,
+      contact_pos_out,
+      contact_frame_out,
+      contact_includemargin_out,
+      contact_friction_out,
+      contact_solref_out,
+      contact_solreffriction_out,
+      contact_solimp_out,
+      contact_dim_out,
+      contact_geom_out,
+      contact_efc_address_out,
+      contact_worldid_out,
+      contact_type_out,
+      contact_geomcollisionid_out,
+      contact_adhesion_out,
+      nacon_out,
     )
 
-    # When shapes overlap (dist <= margin, i.e. inflated dist <= 0), witness1 has crossed
-    # past witness2, so witness1 - witness2 points from geom[0] to geom[1].
-    # When shapes are separated in the gap band (dist > margin, i.e. inflated dist > 0),
-    # witness1 is on geom[0] and witness2 is on geom[1], so witness2 - witness1 points
-    # from geom[0] to geom[1].
-    if dist <= margin:
-      frame = make_frame(witness1[0] - witness2[0])
-    else:
-      frame = make_frame(witness2[0] - witness1[0])
+  return eval_ccd_write_contact
 
-    for i in range(ncollision):
-      write_contact(
-        naconmax_in,
-        i,
-        dists[i] + margin,
-        0.5 * (witness1[i] + witness2[i]) + origin,
-        frame,
-        margin,
-        gap,
-        condim,
-        friction,
-        solref,
-        solreffriction,
-        solimp,
-        adhesion,
-        geoms,
-        pairid,
-        worldid,
-        contact_dist_out,
-        contact_pos_out,
-        contact_frame_out,
-        contact_includemargin_out,
-        contact_friction_out,
-        contact_solref_out,
-        contact_solreffriction_out,
-        contact_solimp_out,
-        contact_dim_out,
-        contact_geom_out,
-        contact_efc_address_out,
-        contact_worldid_out,
-        contact_type_out,
-        contact_geomcollisionid_out,
-        contact_adhesion_out,
-        nacon_out,
-      )
 
-  # runs convex collision on a set of geom pairs to recover contact info (non-heightfield)
+@cache_kernel
+def ccd_kernel_builder(
+  gjk_iterations: int,
+  epa_iterations: int,
+  use_multiccd: bool,
+  block_dim: int,
+  warn_overflow: int,
+  pair_types: tuple[tuple[int, int, int], ...],
+  packed: bool,
+):
+  """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
+  assert packed or len(pair_types) == 1
+  geomtype1, geomtype2, geomgeomid = pair_types[0]
+  evaluators = tuple(
+    _ccd_contact_evaluator(g1, g2, gjk_iterations, epa_iterations, use_multiccd, 0 if packed else bucket, warn_overflow)
+    for g1, g2, bucket in pair_types
+  )
+
   # Compile occupancy queries and launches with the same block dimension.
   @wp.kernel(
     module="unique",
@@ -1140,6 +1283,9 @@ def ccd_kernel_builder(
     multiccd_face1_in: wp.array2d[wp.vec3],
     multiccd_face2_in: wp.array2d[wp.vec3],
     nccd_in: wp.array[int],
+    packed_candidate_indices_in: wp.array[int],
+    bucket_offsets_in: wp.array[int],
+    bucket_block_offsets_in: wp.array[int],
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -1161,13 +1307,32 @@ def ccd_kernel_builder(
     overflow_out: wp.array[int],
   ):
     tid = wp.tid()
-    for collisionid in range(tid, wp.min(ncollision_in[0], naconmax_in), grid_stride_in):
-      geoms = collision_pair_in[collisionid]
-      g1 = geoms[0]
-      g2 = geoms[1]
+    start = tid
+    stride = grid_stride_in
+    stop = int(0)
+    if wp.static(packed):
+      start = tid // wp.static(block_dim)
+      stride = grid_stride_in // wp.static(block_dim)
+      stop = bucket_block_offsets_in[_PAIR_TYPE_COUNT]
+    else:
+      stop = wp.min(ncollision_in[0], naconmax_in)
 
-      if geom_type[g1] != geomtype1 or geom_type[g2] != geomtype2:
-        continue
+    for work_index in range(start, stop, stride):
+      collisionid = work_index
+      bucket = int(geomgeomid)
+      if wp.static(packed):
+        bucket = sap_binary_search(bucket_block_offsets_in, work_index, 1, _PAIR_TYPE_COUNT + 1) - 1
+        block_in_bucket = work_index - bucket_block_offsets_in[bucket]
+        index_in_bucket = block_in_bucket * wp.static(block_dim) + tid % wp.static(block_dim)
+        bucket_start = bucket_offsets_in[bucket]
+        if index_in_bucket >= bucket_offsets_in[bucket + 1] - bucket_start:
+          continue
+        collisionid = packed_candidate_indices_in[bucket_start + index_in_bucket]
+
+      geoms = collision_pair_in[collisionid]
+      if wp.static(not packed):
+        if geom_type[geoms[0]] != wp.static(geomtype1) or geom_type[geoms[1]] != wp.static(geomtype2):
+          continue
 
       worldid = collision_worldid_in[collisionid]
       pairid = collision_pairid_in[collisionid]
@@ -1181,101 +1346,1233 @@ def ccd_kernel_builder(
         worldid,
       )
 
-      geom1, geom2 = geom_collision_pair_from_types(
-        geom_dataid,
-        geom_size,
-        mesh_vertadr,
-        mesh_vertnum,
-        mesh_graphadr,
-        mesh_hullvertadr,
-        mesh_vert,
-        mesh_graph,
-        mesh_hullblk,
-        mesh_hulledge_vert,
-        mesh_hulledge_id,
-        mesh_polynum,
-        mesh_polyadr,
-        mesh_polynormal,
-        mesh_polyvertadr,
-        mesh_polyvertnum,
-        mesh_polyvert,
-        mesh_polymapadr,
-        mesh_polymapnum,
-        mesh_polymap,
-        mesh_graphvert,
-        geom_xpos_in,
-        geom_xquat_in,
-        geomtype1,
-        geomtype2,
+      for i in range(wp.static(len(pair_types))):
+        if bucket == wp.static(pair_types[i][2]):
+          geom1, geom2 = geom_collision_pair_from_types(
+            geom_dataid,
+            geom_size,
+            mesh_vertadr,
+            mesh_vertnum,
+            mesh_graphadr,
+            mesh_hullvertadr,
+            mesh_vert,
+            mesh_graph,
+            mesh_hullblk,
+            mesh_hulledge_vert,
+            mesh_hulledge_id,
+            mesh_polynum,
+            mesh_polyadr,
+            mesh_polynormal,
+            mesh_polyvertadr,
+            mesh_polyvertnum,
+            mesh_polyvert,
+            mesh_polymapadr,
+            mesh_polymapnum,
+            mesh_polymap,
+            mesh_graphvert,
+            geom_xpos_in,
+            geom_xquat_in,
+            wp.static(pair_types[i][0]),
+            wp.static(pair_types[i][1]),
+            geoms,
+            worldid,
+          )
+
+          wp.static(evaluators[i])(
+            opt_ccd_tolerance,
+            opt_fricmix,
+            opt_solmix,
+            geom_condim,
+            geom_priority,
+            geom_solref,
+            geom_solimp,
+            geom_friction,
+            geom_adhesion,
+            pair_dim,
+            pair_solref,
+            pair_solreffriction,
+            pair_solimp,
+            pair_adhesion,
+            pair_friction,
+            naconmax_in,
+            naccdmax_in,
+            epa_vert_in,
+            epa_vert_index_in,
+            epa_face_in,
+            epa_pr_in,
+            epa_norm2_in,
+            epa_horizon_in,
+            multiccd_polygon_in,
+            multiccd_clipped_in,
+            multiccd_pnormal_in,
+            multiccd_pdist_in,
+            multiccd_idx1_in,
+            multiccd_idx2_in,
+            multiccd_n1_in,
+            multiccd_n2_in,
+            multiccd_edge_in,
+            multiccd_endvert_in,
+            multiccd_face1_in,
+            multiccd_face2_in,
+            geom1,
+            geom2,
+            geoms,
+            worldid,
+            nccd_in,
+            margin,
+            gap,
+            pairid,
+            tid,
+            contact_dist_out,
+            contact_pos_out,
+            contact_frame_out,
+            contact_includemargin_out,
+            contact_friction_out,
+            contact_solref_out,
+            contact_solreffriction_out,
+            contact_solimp_out,
+            contact_dim_out,
+            contact_geom_out,
+            contact_efc_address_out,
+            contact_worldid_out,
+            contact_type_out,
+            contact_geomcollisionid_out,
+            contact_adhesion_out,
+            nacon_out,
+            overflow_out,
+          )
+
+  return ccd_kernel
+
+
+# 2-stage split convex CCD (GJK -> EPA/MultiCCD)
+
+
+@cache_kernel
+def _gjk_pair_evaluator(
+  geomtype1: int,
+  geomtype2: int,
+  gjk_iterations: int,
+  pair_multiccd: bool,
+  warn_overflow: int,
+):
+  """Build the Stage 1 GJK evaluator for one convex geom type pair."""
+  report_ccd_overflow = _ccd_overflow_reporter(bool(warn_overflow & OverflowType.CCD))
+
+  @wp.func
+  def eval_gjk_pair(
+    # Model:
+    opt_ccd_tolerance: wp.array[float],
+    opt_fricmix: int,
+    opt_solmix: int,
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polyadr: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    naccdmax_in: int,
+    # In:
+    collisionid: int,
+    bucket: int,
+    geoms: wp.vec2i,
+    worldid: int,
+    pairid: wp.vec2i,
+    margin: float,
+    gap: float,
+    # Data out:
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+    overflow_out: wp.array[int],
+    # Out:
+    nepa_out: wp.array[int],
+    epa_collisionid_out: wp.array[int],
+    epa_meta_out: wp.array[wp.vec4i],
+    epa_dist_out: wp.array[float],
+    epa_x1_out: wp.array[wp.vec3],
+    epa_x2_out: wp.array[wp.vec3],
+    epa_simplex1_out: wp.array2d[wp.vec3],
+    epa_simplex2_out: wp.array2d[wp.vec3],
+    epa_simplex_index1_out: wp.array[wp.vec4i],
+    epa_simplex_index2_out: wp.array[wp.vec4i],
+  ):
+    geom1 = make_gjk_geom(
+      geom_dataid,
+      geom_size,
+      mesh_vertadr,
+      mesh_vertnum,
+      mesh_graphadr,
+      mesh_hullvertadr,
+      mesh_vert,
+      mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
+      mesh_graphvert,
+      geom_xpos_in,
+      geom_xquat_in,
+      wp.static(geomtype1),
+      geoms[0],
+      worldid,
+    )
+    geom2 = make_gjk_geom(
+      geom_dataid,
+      geom_size,
+      mesh_vertadr,
+      mesh_vertnum,
+      mesh_graphadr,
+      mesh_hullvertadr,
+      mesh_vert,
+      mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
+      mesh_graphvert,
+      geom_xpos_in,
+      geom_xquat_in,
+      wp.static(geomtype2),
+      geoms[1],
+      worldid,
+    )
+    geom1.margin = margin
+    geom2.margin = margin
+    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+    is_collision_sensor = pairid[1] >= 0
+    if is_collision_sensor:
+      cutoff = 1.0e32
+    else:
+      cutoff = gap
+
+    origin = geom1.pos
+    geom1.pos = wp.vec3(0.0)
+    geom2.pos = geom2.pos - origin
+    needs_epa, dist, _, w1, w2, gjk_result, geom1, geom2 = gjk_phase(
+      tolerance,
+      cutoff,
+      gjk_iterations,
+      geom1,
+      geom2,
+      wp.static(geomtype1),
+      wp.static(geomtype2),
+      geom1.pos,
+      geom2.pos,
+    )
+
+    needs_stage2 = needs_epa
+    if wp.static(pair_multiccd):
+      if not needs_epa and (dist < gap or is_collision_sensor) and dist < 0.0 and gjk_result.dim > 0:
+        has_poly = True
+        if wp.static(geomtype1 == GeomType.MESH):
+          dataid1 = geom_dataid[worldid % geom_dataid.shape[0], geoms[0]]
+          if dataid1 < 0 or mesh_polyadr[dataid1] < 0:
+            has_poly = False
+        if wp.static(geomtype2 == GeomType.MESH):
+          dataid2 = geom_dataid[worldid % geom_dataid.shape[0], geoms[1]]
+          if dataid2 < 0 or mesh_polyadr[dataid2] < 0:
+            has_poly = False
+        if has_poly:
+          needs_stage2 = True
+
+    if needs_stage2:
+      qid = wp.atomic_add(nepa_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+      if qid >= naccdmax_in:
+        report_ccd_overflow(naccdmax_in, worldid, overflow_out)
+      else:
+        # Keep packed GJKResult fields mirrored with eval_epa_pair unpack.
+        epa_collisionid_out[qid] = collisionid
+        raw_bucket = bucket if needs_epa else -(bucket + 1)
+        epa_meta_out[qid] = wp.vec4i(raw_bucket, gjk_result.dim, geom1.index, geom2.index)
+        epa_dist_out[qid] = dist
+        epa_x1_out[qid] = w1
+        epa_x2_out[qid] = w2
+        for k in range(gjk_result.dim):
+          epa_simplex1_out[k, qid] = gjk_result.simplex1[k]
+          epa_simplex2_out[k, qid] = gjk_result.simplex2[k]
+        epa_simplex_index1_out[qid] = gjk_result.simplex_index1
+        epa_simplex_index2_out[qid] = gjk_result.simplex_index2
+      return
+
+    if dist >= gap and not is_collision_sensor:
+      return
+
+    condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+      opt_fricmix,
+      opt_solmix,
+      geom_condim,
+      geom_priority,
+      geom_solref,
+      geom_solimp,
+      geom_friction,
+      geom_adhesion,
+      pair_dim,
+      pair_solref,
+      pair_solreffriction,
+      pair_solimp,
+      pair_adhesion,
+      pair_friction,
+      geoms,
+      pairid[0],
+      worldid,
+    )
+
+    if dist <= 0.0:
+      frame = make_frame(w1 - w2)
+    else:
+      frame = make_frame(w2 - w1)
+
+    write_contact(
+      naconmax_in,
+      0,
+      dist + margin,
+      0.5 * (w1 + w2) + origin,
+      frame,
+      margin,
+      gap,
+      condim,
+      friction,
+      solref,
+      solreffriction,
+      solimp,
+      adhesion,
+      geoms,
+      pairid,
+      worldid,
+      contact_dist_out,
+      contact_pos_out,
+      contact_frame_out,
+      contact_includemargin_out,
+      contact_friction_out,
+      contact_solref_out,
+      contact_solreffriction_out,
+      contact_solimp_out,
+      contact_dim_out,
+      contact_geom_out,
+      contact_efc_address_out,
+      contact_worldid_out,
+      contact_type_out,
+      contact_geomcollisionid_out,
+      contact_adhesion_out,
+      nacon_out,
+    )
+
+  return eval_gjk_pair
+
+
+@cache_kernel
+def _gjk_kernel_builder(
+  gjk_iterations: int,
+  use_multiccd: bool,
+  block_dim: int,
+  warn_overflow: int,
+  pair_types: tuple[tuple[int, int, int], ...],
+  packed: bool,
+):
+  """Stage 1 kernel builder: GJK-only + shallow contact write + SoA queue compaction."""
+  assert packed or len(pair_types) == 1
+  geomtype1, geomtype2, geomgeomid = pair_types[0]
+  evaluators = tuple(
+    _gjk_pair_evaluator(g1, g2, gjk_iterations, _pair_uses_multiccd(g1, g2, use_multiccd), warn_overflow)
+    for g1, g2, _ in pair_types
+  )
+
+  @wp.kernel(
+    module="unique",
+    module_options={"block_dim": block_dim},
+    enable_backward=False,
+    grid_stride=False,
+    launch_bounds=(block_dim, _CCD_MIN_BLOCKS),
+  )
+  def gjk_kernel(
+    # Model:
+    opt_ccd_tolerance: wp.array[float],
+    opt_fricmix: int,
+    opt_solmix: int,
+    geom_type: wp.array[int],
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polyadr: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    naccdmax_in: int,
+    ncollision_in: wp.array[int],
+    # In:
+    grid_stride_in: int,
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_pairid_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    packed_candidate_indices_in: wp.array[int],
+    bucket_offsets_in: wp.array[int],
+    bucket_block_offsets_in: wp.array[int],
+    # Data out:
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+    overflow_out: wp.array[int],
+    # Out:
+    nepa_out: wp.array[int],
+    epa_collisionid_out: wp.array[int],
+    epa_meta_out: wp.array[wp.vec4i],
+    epa_dist_out: wp.array[float],
+    epa_x1_out: wp.array[wp.vec3],
+    epa_x2_out: wp.array[wp.vec3],
+    epa_simplex1_out: wp.array2d[wp.vec3],
+    epa_simplex2_out: wp.array2d[wp.vec3],
+    epa_simplex_index1_out: wp.array[wp.vec4i],
+    epa_simplex_index2_out: wp.array[wp.vec4i],
+  ):
+    tid = wp.tid()
+    start = tid
+    stride = grid_stride_in
+    stop = int(0)
+    if wp.static(packed):
+      start = tid // wp.static(block_dim)
+      stride = grid_stride_in // wp.static(block_dim)
+      stop = bucket_block_offsets_in[_PAIR_TYPE_COUNT]
+    else:
+      stop = wp.min(ncollision_in[0], naconmax_in)
+
+    for work_index in range(start, stop, stride):
+      collisionid = work_index
+      bucket = int(geomgeomid)
+      if wp.static(packed):
+        bucket = sap_binary_search(bucket_block_offsets_in, work_index, 1, _PAIR_TYPE_COUNT + 1) - 1
+        block_in_bucket = work_index - bucket_block_offsets_in[bucket]
+        index_in_bucket = block_in_bucket * wp.static(block_dim) + tid % wp.static(block_dim)
+        bucket_start = bucket_offsets_in[bucket]
+        if index_in_bucket >= bucket_offsets_in[bucket + 1] - bucket_start:
+          continue
+        collisionid = packed_candidate_indices_in[bucket_start + index_in_bucket]
+
+      geoms = collision_pair_in[collisionid]
+      if wp.static(not packed):
+        if geom_type[geoms[0]] != wp.static(geomtype1) or geom_type[geoms[1]] != wp.static(geomtype2):
+          continue
+
+      worldid = collision_worldid_in[collisionid]
+      pairid = collision_pairid_in[collisionid]
+      margin, gap = contact_margin_gap(
+        geom_margin,
+        geom_gap,
+        pair_margin,
+        pair_gap,
         geoms,
+        pairid[0],
         worldid,
       )
 
-      eval_ccd_write_contact(
-        opt_ccd_tolerance,
-        opt_fricmix,
-        opt_solmix,
-        geom_condim,
-        geom_priority,
-        geom_solref,
-        geom_solimp,
-        geom_friction,
-        geom_adhesion,
-        pair_dim,
-        pair_solref,
-        pair_solreffriction,
-        pair_solimp,
-        pair_adhesion,
-        pair_friction,
-        naconmax_in,
-        naccdmax_in,
-        epa_vert_in,
-        epa_vert_index_in,
-        epa_face_in,
-        epa_pr_in,
-        epa_norm2_in,
-        epa_horizon_in,
-        multiccd_polygon_in,
-        multiccd_clipped_in,
-        multiccd_pnormal_in,
-        multiccd_pdist_in,
-        multiccd_idx1_in,
-        multiccd_idx2_in,
-        multiccd_n1_in,
-        multiccd_n2_in,
-        multiccd_edge_in,
-        multiccd_endvert_in,
-        multiccd_face1_in,
-        multiccd_face2_in,
+      for i in range(wp.static(len(pair_types))):
+        if bucket == wp.static(pair_types[i][2]):
+          wp.static(evaluators[i])(
+            opt_ccd_tolerance,
+            opt_fricmix,
+            opt_solmix,
+            geom_condim,
+            geom_dataid,
+            geom_priority,
+            geom_solref,
+            geom_solimp,
+            geom_size,
+            geom_friction,
+            geom_adhesion,
+            mesh_vertadr,
+            mesh_vertnum,
+            mesh_graphadr,
+            mesh_hullvertadr,
+            mesh_vert,
+            mesh_graph,
+            mesh_hullblk,
+            mesh_hulledge_vert,
+            mesh_hulledge_id,
+            mesh_polyadr,
+            pair_dim,
+            pair_solref,
+            pair_solreffriction,
+            pair_solimp,
+            pair_adhesion,
+            pair_friction,
+            mesh_graphvert,
+            geom_xpos_in,
+            geom_xquat_in,
+            naconmax_in,
+            naccdmax_in,
+            collisionid,
+            bucket,
+            geoms,
+            worldid,
+            pairid,
+            margin,
+            gap,
+            contact_dist_out,
+            contact_pos_out,
+            contact_frame_out,
+            contact_includemargin_out,
+            contact_friction_out,
+            contact_solref_out,
+            contact_solreffriction_out,
+            contact_solimp_out,
+            contact_dim_out,
+            contact_geom_out,
+            contact_efc_address_out,
+            contact_worldid_out,
+            contact_type_out,
+            contact_geomcollisionid_out,
+            contact_adhesion_out,
+            nacon_out,
+            overflow_out,
+            nepa_out,
+            epa_collisionid_out,
+            epa_meta_out,
+            epa_dist_out,
+            epa_x1_out,
+            epa_x2_out,
+            epa_simplex1_out,
+            epa_simplex2_out,
+            epa_simplex_index1_out,
+            epa_simplex_index2_out,
+          )
+
+  return gjk_kernel
+
+
+@cache_kernel
+def _epa_pair_evaluator(
+  geomtype1: int,
+  geomtype2: int,
+  epa_iterations: int,
+  pair_multiccd: bool,
+  warn_overflow: int,
+):
+  """Build the Stage 2 EPA + MultiCCD evaluator for one convex geom type pair."""
+
+  @wp.func
+  def eval_epa_pair(
+    # Model:
+    opt_ccd_tolerance: wp.array[float],
+    opt_fricmix: int,
+    opt_solmix: int,
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    # In:
+    slot: int,
+    qid: int,
+    collisionid: int,
+    needs_epa: bool,
+    meta: wp.vec4i,
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_pairid_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    epa_vert_in: wp.array2d[wp.vec3],
+    epa_vert_index_in: wp.array2d[int],
+    epa_face_in: wp.array2d[int],
+    epa_pr_in: wp.array2d[wp.vec3],
+    epa_norm2_in: wp.array2d[float],
+    epa_horizon_in: wp.array2d[int],
+    multiccd_polygon_in: wp.array2d[wp.vec3],
+    multiccd_clipped_in: wp.array2d[wp.vec3],
+    multiccd_pnormal_in: wp.array2d[wp.vec3],
+    multiccd_pdist_in: wp.array2d[float],
+    multiccd_idx1_in: wp.array2d[int],
+    multiccd_idx2_in: wp.array2d[int],
+    multiccd_n1_in: wp.array2d[wp.vec3],
+    multiccd_n2_in: wp.array2d[wp.vec3],
+    multiccd_edge_in: wp.array2d[wp.vec3],
+    multiccd_endvert_in: wp.array2d[wp.vec3],
+    multiccd_face1_in: wp.array2d[wp.vec3],
+    multiccd_face2_in: wp.array2d[wp.vec3],
+    epa_dist_in: wp.array[float],
+    epa_x1_in: wp.array[wp.vec3],
+    epa_x2_in: wp.array[wp.vec3],
+    epa_simplex1_in: wp.array2d[wp.vec3],
+    epa_simplex2_in: wp.array2d[wp.vec3],
+    epa_simplex_index1_in: wp.array[wp.vec4i],
+    epa_simplex_index2_in: wp.array[wp.vec4i],
+    # Data out:
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+    overflow_out: wp.array[int],
+  ):
+    # Keep unpacked GJKResult fields mirrored with eval_gjk_pair pack.
+    gjk_result = GJKResult()
+    gjk_result.separated = False
+    gjk_result.dist = epa_dist_in[qid]
+    gjk_result.x1 = epa_x1_in[qid]
+    gjk_result.x2 = epa_x2_in[qid]
+    gjk_result.dim = meta[1]
+    gjk_result.index1 = meta[2]
+    gjk_result.index2 = meta[3]
+    for k in range(gjk_result.dim):
+      s1 = epa_simplex1_in[k, qid]
+      s2 = epa_simplex2_in[k, qid]
+      gjk_result.simplex1[k] = s1
+      gjk_result.simplex2[k] = s2
+      gjk_result.simplex[k] = s1 - s2
+    gjk_result.simplex_index1 = epa_simplex_index1_in[qid]
+    gjk_result.simplex_index2 = epa_simplex_index2_in[qid]
+
+    geoms = collision_pair_in[collisionid]
+    worldid = collision_worldid_in[collisionid]
+    pairid = collision_pairid_in[collisionid]
+    margin, gap = contact_margin_gap(
+      geom_margin,
+      geom_gap,
+      pair_margin,
+      pair_gap,
+      geoms,
+      pairid[0],
+      worldid,
+    )
+    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+    is_collision_sensor = pairid[1] >= 0
+
+    geom1, geom2 = geom_collision_pair_from_types(
+      geom_dataid,
+      geom_size,
+      mesh_vertadr,
+      mesh_vertnum,
+      mesh_graphadr,
+      mesh_hullvertadr,
+      mesh_vert,
+      mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
+      mesh_polynum,
+      mesh_polyadr,
+      mesh_polynormal,
+      mesh_polyvertadr,
+      mesh_polyvertnum,
+      mesh_polyvert,
+      mesh_polymapadr,
+      mesh_polymapnum,
+      mesh_polymap,
+      mesh_graphvert,
+      geom_xpos_in,
+      geom_xquat_in,
+      wp.static(geomtype1),
+      wp.static(geomtype2),
+      geoms,
+      worldid,
+    )
+    geom1.margin = margin
+    geom2.margin = margin
+    geom1.index = gjk_result.index1
+    geom2.index = gjk_result.index2
+    origin = geom1.pos
+    geom1.pos = wp.vec3(0.0)
+    geom2.pos = geom2.pos - origin
+
+    dist = gjk_result.dist
+    ncollision = int(1)
+    w1 = gjk_result.x1
+    w2 = gjk_result.x2
+    multiccd_idx = int(-1)
+    run_epa = True
+    # Keep wp.static(pair_multiccd) as a sole top-level condition so Warp drops
+    # _gjk_simplex_to_epa and multicontact from non-multiccd specializations.
+    if wp.static(pair_multiccd):
+      run_epa = needs_epa
+      if not needs_epa:
+        multiccd_idx = _gjk_simplex_to_epa(gjk_result, epa_vert_in[slot], epa_vert_index_in[slot], epa_face_in[slot])
+    if run_epa:
+      dist, ncollision, w1, w2, multiccd_idx = epa_phase(
+        tolerance,
+        epa_iterations,
+        gjk_result,
         geom1,
         geom2,
-        geoms,
+        wp.static(geomtype1),
+        wp.static(geomtype2),
+        epa_vert_in[slot],
+        epa_vert_index_in[slot],
+        epa_face_in[slot],
+        epa_pr_in[slot],
+        epa_norm2_in[slot],
+        epa_horizon_in[slot],
+        wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
         worldid,
-        nccd_in,
-        margin,
-        gap,
-        pairid,
-        tid,
-        contact_dist_out,
-        contact_pos_out,
-        contact_frame_out,
-        contact_includemargin_out,
-        contact_friction_out,
-        contact_solref_out,
-        contact_solreffriction_out,
-        contact_solimp_out,
-        contact_dim_out,
-        contact_geom_out,
-        contact_efc_address_out,
-        contact_worldid_out,
-        contact_type_out,
-        contact_geomcollisionid_out,
-        contact_adhesion_out,
-        nacon_out,
         overflow_out,
       )
 
-  return ccd_kernel
+    if (dist >= gap and not is_collision_sensor) or ncollision == 0:
+      return
+
+    witness1 = mat43()
+    witness2 = mat43()
+    dists = wp.vec4()
+    witness1[0] = w1
+    witness2[0] = w2
+    dists[0] = dist
+    if wp.static(pair_multiccd):
+      if wp.static(geomtype1 == GeomType.MESH):
+        if geom1.mesh_polyadr < 0:
+          multiccd_idx = -1
+      if wp.static(geomtype2 == GeomType.MESH):
+        if geom2.mesh_polyadr < 0:
+          multiccd_idx = -1
+      if multiccd_idx > -1:
+        ncollision, witness1, witness2, dists = multicontact(
+          multiccd_polygon_in[slot],
+          multiccd_clipped_in[slot],
+          multiccd_pnormal_in[slot],
+          multiccd_pdist_in[slot],
+          multiccd_idx1_in[slot],
+          multiccd_idx2_in[slot],
+          multiccd_n1_in[slot],
+          multiccd_n2_in[slot],
+          multiccd_edge_in[slot],
+          multiccd_endvert_in[slot],
+          multiccd_face1_in[slot],
+          multiccd_face2_in[slot],
+          epa_vert_index_in[slot],
+          epa_face_in[slot, multiccd_idx],
+          w1,
+          w2,
+          dists[0],
+          geom1,
+          geom2,
+          wp.static(geomtype1),
+          wp.static(geomtype2),
+        )
+
+    _emit_ccd_contacts(
+      opt_fricmix,
+      opt_solmix,
+      geom_condim,
+      geom_priority,
+      geom_solref,
+      geom_solimp,
+      geom_friction,
+      geom_adhesion,
+      pair_dim,
+      pair_solref,
+      pair_solreffriction,
+      pair_solimp,
+      pair_adhesion,
+      pair_friction,
+      naconmax_in,
+      ncollision,
+      dist,
+      dists,
+      witness1,
+      witness2,
+      origin,
+      margin,
+      gap,
+      geoms,
+      pairid,
+      worldid,
+      contact_dist_out,
+      contact_pos_out,
+      contact_frame_out,
+      contact_includemargin_out,
+      contact_friction_out,
+      contact_solref_out,
+      contact_solreffriction_out,
+      contact_solimp_out,
+      contact_dim_out,
+      contact_geom_out,
+      contact_efc_address_out,
+      contact_worldid_out,
+      contact_type_out,
+      contact_geomcollisionid_out,
+      contact_adhesion_out,
+      nacon_out,
+    )
+
+  return eval_epa_pair
+
+
+@cache_kernel
+def _epa_kernel_builder(
+  epa_iterations: int,
+  use_multiccd: bool,
+  block_dim: int,
+  warn_overflow: int,
+  pair_types: tuple[tuple[int, int, int], ...],
+):
+  """Stage 2 kernel builder: Compacted EPA + MultiCCD with per-thread scratch reuse."""
+  evaluators = tuple(
+    _epa_pair_evaluator(g1, g2, epa_iterations, _pair_uses_multiccd(g1, g2, use_multiccd), warn_overflow)
+    for g1, g2, _ in pair_types
+  )
+
+  @wp.kernel(
+    module="unique",
+    module_options={"block_dim": block_dim},
+    enable_backward=False,
+    grid_stride=False,
+    launch_bounds=(block_dim, _CCD_MIN_BLOCKS),
+  )
+  def epa_kernel(
+    # Model:
+    opt_ccd_tolerance: wp.array[float],
+    opt_fricmix: int,
+    opt_solmix: int,
+    geom_condim: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    geom_adhesion: wp.array2d[float],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_adhesion: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    naconmax_in: int,
+    naccdmax_in: int,
+    # In:
+    grid_stride_in: int,
+    collision_pair_in: wp.array[wp.vec2i],
+    collision_pairid_in: wp.array[wp.vec2i],
+    collision_worldid_in: wp.array[int],
+    epa_vert_in: wp.array2d[wp.vec3],
+    epa_vert_index_in: wp.array2d[int],
+    epa_face_in: wp.array2d[int],
+    epa_pr_in: wp.array2d[wp.vec3],
+    epa_norm2_in: wp.array2d[float],
+    epa_horizon_in: wp.array2d[int],
+    multiccd_polygon_in: wp.array2d[wp.vec3],
+    multiccd_clipped_in: wp.array2d[wp.vec3],
+    multiccd_pnormal_in: wp.array2d[wp.vec3],
+    multiccd_pdist_in: wp.array2d[float],
+    multiccd_idx1_in: wp.array2d[int],
+    multiccd_idx2_in: wp.array2d[int],
+    multiccd_n1_in: wp.array2d[wp.vec3],
+    multiccd_n2_in: wp.array2d[wp.vec3],
+    multiccd_edge_in: wp.array2d[wp.vec3],
+    multiccd_endvert_in: wp.array2d[wp.vec3],
+    multiccd_face1_in: wp.array2d[wp.vec3],
+    multiccd_face2_in: wp.array2d[wp.vec3],
+    # In (Stage 2 SoA queue):
+    nepa_in: wp.array[int],
+    epa_collisionid_in: wp.array[int],
+    epa_meta_in: wp.array[wp.vec4i],
+    epa_dist_in: wp.array[float],
+    epa_x1_in: wp.array[wp.vec3],
+    epa_x2_in: wp.array[wp.vec3],
+    epa_simplex1_in: wp.array2d[wp.vec3],
+    epa_simplex2_in: wp.array2d[wp.vec3],
+    epa_simplex_index1_in: wp.array[wp.vec4i],
+    epa_simplex_index2_in: wp.array[wp.vec4i],
+    # Data out:
+    contact_dist_out: wp.array[float],
+    contact_pos_out: wp.array[wp.vec3],
+    contact_frame_out: wp.array[wp.mat33],
+    contact_includemargin_out: wp.array[float],
+    contact_friction_out: wp.array[vec5],
+    contact_solref_out: wp.array[wp.vec2],
+    contact_solreffriction_out: wp.array[wp.vec2],
+    contact_solimp_out: wp.array[vec5],
+    contact_dim_out: wp.array[int],
+    contact_geom_out: wp.array[wp.vec2i],
+    contact_efc_address_out: wp.array2d[int],
+    contact_worldid_out: wp.array[int],
+    contact_type_out: wp.array[int],
+    contact_geomcollisionid_out: wp.array[int],
+    contact_adhesion_out: wp.array[float],
+    nacon_out: wp.array[int],
+    overflow_out: wp.array[int],
+  ):
+    slot = wp.tid()
+    nepa = wp.min(nepa_in[0], naccdmax_in)
+    if slot >= nepa:
+      return
+
+    for qid in range(slot, nepa, grid_stride_in):
+      collisionid = epa_collisionid_in[qid]
+      meta = epa_meta_in[qid]
+      raw_bucket = meta[0]
+      needs_epa = raw_bucket >= 0
+      bucket = raw_bucket if needs_epa else -raw_bucket - 1
+
+      for i in range(wp.static(len(pair_types))):
+        if bucket == wp.static(pair_types[i][2]):
+          wp.static(evaluators[i])(
+            opt_ccd_tolerance,
+            opt_fricmix,
+            opt_solmix,
+            geom_condim,
+            geom_dataid,
+            geom_priority,
+            geom_solref,
+            geom_solimp,
+            geom_size,
+            geom_friction,
+            geom_margin,
+            geom_gap,
+            geom_adhesion,
+            mesh_vertadr,
+            mesh_vertnum,
+            mesh_graphadr,
+            mesh_hullvertadr,
+            mesh_vert,
+            mesh_graph,
+            mesh_hullblk,
+            mesh_hulledge_vert,
+            mesh_hulledge_id,
+            mesh_polynum,
+            mesh_polyadr,
+            mesh_polynormal,
+            mesh_polyvertadr,
+            mesh_polyvertnum,
+            mesh_polyvert,
+            mesh_polymapadr,
+            mesh_polymapnum,
+            mesh_polymap,
+            pair_dim,
+            pair_solref,
+            pair_solreffriction,
+            pair_solimp,
+            pair_margin,
+            pair_gap,
+            pair_adhesion,
+            pair_friction,
+            mesh_graphvert,
+            geom_xpos_in,
+            geom_xquat_in,
+            naconmax_in,
+            slot,
+            qid,
+            collisionid,
+            needs_epa,
+            meta,
+            collision_pair_in,
+            collision_pairid_in,
+            collision_worldid_in,
+            epa_vert_in,
+            epa_vert_index_in,
+            epa_face_in,
+            epa_pr_in,
+            epa_norm2_in,
+            epa_horizon_in,
+            multiccd_polygon_in,
+            multiccd_clipped_in,
+            multiccd_pnormal_in,
+            multiccd_pdist_in,
+            multiccd_idx1_in,
+            multiccd_idx2_in,
+            multiccd_n1_in,
+            multiccd_n2_in,
+            multiccd_edge_in,
+            multiccd_endvert_in,
+            multiccd_face1_in,
+            multiccd_face2_in,
+            epa_dist_in,
+            epa_x1_in,
+            epa_x2_in,
+            epa_simplex1_in,
+            epa_simplex2_in,
+            epa_simplex_index1_in,
+            epa_simplex_index2_in,
+            contact_dist_out,
+            contact_pos_out,
+            contact_frame_out,
+            contact_includemargin_out,
+            contact_friction_out,
+            contact_solref_out,
+            contact_solreffriction_out,
+            contact_solimp_out,
+            contact_dim_out,
+            contact_geom_out,
+            contact_efc_address_out,
+            contact_worldid_out,
+            contact_type_out,
+            contact_geomcollisionid_out,
+            contact_adhesion_out,
+            nacon_out,
+            overflow_out,
+          )
+
+  return epa_kernel
+
+
+# Block-aligned bucket packing for convex CCD
+
+
+@wp.func
+def _convex_pair_bucket(geom_type: wp.array[int], candidate: wp.vec2i, eligible: wp.uint64) -> int:
+  # Inline upper_trid_index since math.upper_trid_index is a plain Python host helper.
+  g1 = geom_type[candidate[0]]
+  g2 = geom_type[candidate[1]]
+  lo = wp.min(g1, g2)
+  hi = wp.max(g1, g2)
+  bucket = (lo * (2 * wp.static(len(GeomType)) - lo - 1)) // 2 + hi
+  if bucket >= 0 and bucket < 64 and (eligible & (wp.uint64(1) << wp.uint64(bucket))) != wp.uint64(0):
+    return bucket
+  return -1
+
+
+@wp.kernel(enable_backward=False, module="unique")
+def _count_convex_pairs(
+  # Model:
+  geom_type: wp.array[int],
+  # Data in:
+  ncollision_in: wp.array[int],
+  # In:
+  candidates_in: wp.array[wp.vec2i],
+  eligible_in: wp.uint64,
+  # Out:
+  bucket_offsets_out: wp.array[int],
+):
+  block_idx, lane = wp.tid()
+  ncand = wp.min(ncollision_in[0], candidates_in.shape[0])
+  block_start = block_idx * wp.block_dim()
+  if block_start >= ncand:
+    return
+  index = block_start + lane
+  bucket = int(-1)
+  if index < ncand:
+    bucket = _convex_pair_bucket(geom_type, candidates_in[index], eligible_in)
+  bins = wp.tile_zeros(shape=_PAIR_TYPE_COUNT, dtype=int, storage="shared")
+  wp.tile_scatter_add(bins, bucket, 1, bucket >= 0)
+  # bucket_offsets_out is in CSR layout, thus offset 1.
+  wp.tile_atomic_add(bucket_offsets_out, bins, offset=1)
+
+
+@wp.kernel(enable_backward=False)
+def _convex_bucket_offsets(
+  # In:
+  block_size_in: int,
+  # Out:
+  bucket_offsets_out: wp.array[int],
+  bucket_block_offsets_out: wp.array[int],
+):
+  # Serial exclusive scan.
+  offset = int(0)
+  block_offset = int(0)
+  bucket_block_offsets_out[0] = 0
+  for bucket in range(_PAIR_TYPE_COUNT):
+    count = bucket_offsets_out[bucket + 1]
+    bucket_offsets_out[bucket + 1] = offset
+    offset += count
+    block_offset += (count + block_size_in - 1) // block_size_in
+    bucket_block_offsets_out[bucket + 1] = block_offset
+
+
+@cache_kernel
+def _scatter_convex_pairs(active_buckets: tuple[int, ...]):
+  @wp.kernel(enable_backward=False, module="unique")
+  def _scatter_kernel(
+    # Model:
+    geom_type: wp.array[int],
+    # Data in:
+    ncollision_in: wp.array[int],
+    # In:
+    candidates_in: wp.array[wp.vec2i],
+    eligible_in: wp.uint64,
+    # Out:
+    bucket_offsets_out: wp.array[int],
+    packed_out: wp.array[int],
+  ):
+    block_idx, lane = wp.tid()
+    ncand = wp.min(ncollision_in[0], candidates_in.shape[0])
+    block_start = block_idx * wp.block_dim()
+    if block_start >= ncand:
+      return
+    index = block_start + lane
+    bucket = int(-1)
+    if index < ncand:
+      bucket = _convex_pair_bucket(geom_type, candidates_in[index], eligible_in)
+
+    last_lane = wp.block_dim() - 1
+    for i in range(wp.static(len(active_buckets))):
+      b = wp.static(active_buckets[i])
+      is_b = int(bucket == b)
+      ranks = wp.tile_scan_exclusive(wp.tile(is_b))
+      local_rank = wp.untile(ranks)
+
+      # The last lane of a block atomically increments the global bucket offset to find base offset.
+      block_base = int(0)
+      if lane == last_lane:
+        block_count = local_rank + is_b
+        if block_count > 0:
+          block_base = wp.atomic_add(bucket_offsets_out, b + 1, block_count)  # kernel_analyzer: ignore[atomic]
+
+      base = wp.tile_from_thread(shape=1, value=block_base, thread_idx=last_lane, storage="shared")[0]
+      if is_b != 0:
+        packed_out[base + local_rank] = index
+
+  return _scatter_kernel
+
+
+# Scratch allocation and narrowphase dispatch
+
+
+def _pair_count(m: Model, p1: int, p2: int) -> Tuple[int, int]:
+  idx = upper_trid_index(len(GeomType), p1, p2)
+  return m.geom_pair_type_count[idx], idx
+
+
+def _active_convex_pair_types(m: Model, collision_table: list[tuple[GeomType, GeomType]]) -> tuple[tuple[int, int, int], ...]:
+  types = []
+  for first, second in collision_table:
+    if GeomType.HFIELD in (first, second):
+      continue
+    count, bucket = _pair_count(m, first.value, second.value)
+    if count:
+      types.append((first.value, second.value, bucket))
+  return tuple(types)
 
 
 def ccd_grid_size(kernel, naconmax: int, device) -> int:
@@ -1302,15 +2599,11 @@ def _ccd_scratch_rows(m: Model, d: Data) -> int:
 
 
 def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomType]]) -> Tuple[int, int, bool, int, int]:
-  def _pair_count(p1: int, p2: int) -> Tuple[int, int]:
-    idx = upper_trid_index(len(GeomType), p1, p2)
-    return m.geom_pair_type_count[idx], idx
-
-  ncollision = sum(_pair_count(g[0].value, g[1].value)[0] for g in collision_table)
+  ncollision = sum(_pair_count(m, g[0].value, g[1].value)[0] for g in collision_table)
   if ncollision == 0:
     return 0, 0, False, 0, 0
 
-  nboxbox, _ = _pair_count(GeomType.BOX.value, GeomType.BOX.value)
+  nboxbox, _ = _pair_count(m, GeomType.BOX.value, GeomType.BOX.value)
   if (GeomType.BOX, GeomType.BOX) not in collision_table:
     nboxbox = 0
 
@@ -1321,12 +2614,16 @@ def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomTyp
 
 
 def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
-  """Allocates EPA and multiccd scratch arrays on ctx for convex_narrowphase."""
+  """Allocates EPA, multiccd, bucket, and Stage 2 scratch arrays on ctx for convex_narrowphase."""
   ncollision, epa_iterations, _, npolygonmax, nmeshdegmax = _convex_scratch_dims(m, collision_table)
   if ncollision == 0:
     return
 
-  ctx.nccd = wp.empty(len(GeomType) * (len(GeomType) + 1) // 2, dtype=int)
+  # Atomic row allocators into the EPA/multiccd scratch pool, indexed by geomgeomid
+  # (the upper-triangular geom pair type index). Serial convex and heightfield kernels
+  # each use their own geomgeomid slot; packed convex CCD runs all pair types together
+  # so it shares slot 0 (unused PLANE-PLANE).
+  ctx.nccd = wp.empty(_PAIR_TYPE_COUNT, dtype=int)
   nrow = _ccd_scratch_rows(m, d)
   ctx.epa_vert = wp.empty(shape=(nrow, 10 + 2 * epa_iterations), dtype=wp.vec3)
   ctx.epa_vert_index = wp.empty(shape=(nrow, 10 + 2 * epa_iterations), dtype=int)
@@ -1335,6 +2632,23 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   ctx.epa_norm2 = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
   ctx.epa_horizon = wp.empty(shape=(nrow, MJ_MAX_EPAHORIZON), dtype=int)
   allocate_multiccd_scratch(ctx, nrow, npolygonmax, nmeshdegmax)
+  convex_types = _active_convex_pair_types(m, collision_table)
+  use_packed, use_split = _ccd_mode(m, d, convex_types)
+  if use_packed:
+    ctx.packed_candidate_indices = wp.empty(d.naconmax, dtype=int)
+    ctx.bucket_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
+    ctx.bucket_block_offsets = wp.empty(_PAIR_TYPE_COUNT + 1, dtype=int)
+  if use_split:
+    ctx.nepa = wp.empty(1, dtype=int)
+    ctx.epa_collisionid = wp.empty(d.naccdmax, dtype=int)
+    ctx.epa_meta = wp.empty(d.naccdmax, dtype=wp.vec4i)
+    ctx.epa_dist = wp.empty(d.naccdmax, dtype=float)
+    ctx.epa_x1 = wp.empty(d.naccdmax, dtype=wp.vec3)
+    ctx.epa_x2 = wp.empty(d.naccdmax, dtype=wp.vec3)
+    ctx.epa_simplex1 = wp.empty(shape=(4, d.naccdmax), dtype=wp.vec3)
+    ctx.epa_simplex2 = wp.empty(shape=(4, d.naccdmax), dtype=wp.vec3)
+    ctx.epa_simplex_index1 = wp.empty(d.naccdmax, dtype=wp.vec4i)
+    ctx.epa_simplex_index2 = wp.empty(d.naccdmax, dtype=wp.vec4i)
 
 
 @event_scope
@@ -1349,15 +2663,15 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   The convex geom types handled by this function are `SPHERE`, `CAPSULE`, `ELLIPSOID`, `CYLINDER`,
   `BOX`, `MESH`, `HFIELD`.
 
-  To optimize performance, this function dynamically builds and launches a specialized
-  kernel for each type of convex collision pair present in the model, avoiding unnecessary
-  computations for non-existent pair types.
+  Non-heightfield convex pairs dispatch across three regimes:
+  - Direct 1-stage: models with a single active pair type or fewer than 64 total convex pairs
+    launch one fused CCD kernel per pair type directly to avoid packing overhead.
+  - Packed 1-stage: multi-type models with at least 64 convex pairs and low per-world contact
+    capacity group candidates into block-aligned buckets for a single fused CCD kernel launch.
+  - 2-stage split: models with at least 64 convex pairs and high per-world contact capacity
+    separate Stage 1 GJK (writing shallow contacts directly and compacting deep/multiccd pairs
+    into an SoA queue) from Stage 2 EPA/MultiCCD.
   """
-
-  def _pair_count(p1: int, p2: int) -> Tuple[int, int]:
-    idx = upper_trid_index(len(GeomType), p1, p2)
-    return m.geom_pair_type_count[idx], idx
-
   ncollision, epa_iterations, use_multiccd, _, _ = _convex_scratch_dims(m, collision_table)
   # no convex collisions, early return
   if ncollision == 0:
@@ -1366,33 +2680,17 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   if ctx.epa_vert is None:
     prepare_convex_context(m, d, ctx, collision_table)
 
-  ctx.nccd.zero_()
-
-  # Contact outputs
-  contact_outputs = [
-    d.contact.dist,
-    d.contact.pos,
-    d.contact.frame,
-    d.contact.includemargin,
-    d.contact.friction,
-    d.contact.solref,
-    d.contact.solreffriction,
-    d.contact.solimp,
-    d.contact.dim,
-    d.contact.geom,
-    d.contact.efc_address,
-    d.contact.worldid,
-    d.contact.type,
-    d.contact.geomcollisionid,
-    d.contact.adhesion,
-    d.nacon,
-  ]
+  convex_types = _active_convex_pair_types(m, collision_table)
+  use_packed, use_split = _ccd_mode(m, d, convex_types)
+  # Skip zeroing nccd when only the 2-stage split path runs (Stage 1 uses ctx.nepa).
+  if m.nhfield or (convex_types and not use_split):
+    ctx.nccd.zero_()
 
   # Launch heightfield collision kernels (no multiccd args, 74 args total)
   for geom_pair in collision_table:
     g1 = geom_pair[0].value
     g2 = geom_pair[1].value
-    count, geomgeomid = _pair_count(g1, g2)
+    count, geomgeomid = _pair_count(m, g1, g2)
     if (g1 == GeomType.HFIELD or g2 == GeomType.HFIELD) and count:
       wp.launch(
         ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow)),
@@ -1461,103 +2759,383 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           ctx.epa_horizon,
           ctx.nccd,
         ],
-        outputs=contact_outputs + [d.overflow],
+        outputs=[
+          d.contact.dist,
+          d.contact.pos,
+          d.contact.frame,
+          d.contact.includemargin,
+          d.contact.friction,
+          d.contact.solref,
+          d.contact.solreffriction,
+          d.contact.solimp,
+          d.contact.dim,
+          d.contact.geom,
+          d.contact.efc_address,
+          d.contact.worldid,
+          d.contact.type,
+          d.contact.geomcollisionid,
+          d.contact.adhesion,
+          d.nacon,
+          d.overflow,
+        ],
       )
 
-  # Launch non-heightfield collision kernels (no hfield args)
-  for geom_pair in collision_table:
-    g1 = geom_pair[0].value
-    g2 = geom_pair[1].value
-    count, geomgeomid = _pair_count(g1, g2)
-    if g1 != GeomType.HFIELD and g2 != GeomType.HFIELD and count:
-      ccd_k = ccd_kernel_builder(
-        g1,
-        g2,
-        m.opt.ccd_iterations,
-        epa_iterations,
-        use_multiccd,
-        geomgeomid,
-        m.block_dim.convex_ccd,
-        int(m.opt.warn_overflow),
-      )
-      ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
-      if ctx.epa_vert.shape[0] < d.naccdmax:
-        # a scratch row per thread
-        ccd_grid = min(ccd_grid, ctx.epa_vert.shape[0])
-      wp.launch(
-        ccd_k,
-        dim=ccd_grid,
-        block_dim=m.block_dim.convex_ccd,
-        inputs=[
-          m.opt.ccd_tolerance,
-          m.opt.fricmix,
-          m.opt.solmix,
-          m.geom_type,
-          m.geom_condim,
-          m.geom_dataid,
-          m.geom_priority,
-          m.geom_solref,
-          m.geom_solimp,
-          m.geom_size,
-          m.geom_friction,
-          m.geom_margin,
-          m.geom_gap,
-          m.geom_adhesion,
-          m.mesh_vertadr,
-          m.mesh_vertnum,
-          m.mesh_graphadr,
-          m.mesh_hullvertadr,
-          m.mesh_vert,
-          m.mesh_graph,
-          m.mesh_hullblk,
-          m.mesh_hulledge_vert,
-          m.mesh_hulledge_id,
-          m.mesh_polynum,
-          m.mesh_polyadr,
-          m.mesh_polynormal,
-          m.mesh_polyvertadr,
-          m.mesh_polyvertnum,
-          m.mesh_polyvert,
-          m.mesh_polymapadr,
-          m.mesh_polymapnum,
-          m.mesh_polymap,
-          m.pair_dim,
-          m.pair_solref,
-          m.pair_solreffriction,
-          m.pair_solimp,
-          m.pair_margin,
-          m.pair_gap,
-          m.pair_adhesion,
-          m.pair_friction,
-          m.mesh_graphvert,
-          d.geom_xpos,
-          d.geom_xquat,
-          d.naconmax,
-          d.naccdmax,
-          d.ncollision,
-          ccd_grid,
-          ctx.collision_pair,
-          ctx.collision_pairid,
-          ctx.collision_worldid,
-          ctx.epa_vert,
-          ctx.epa_vert_index,
-          ctx.epa_face,
-          ctx.epa_pr,
-          ctx.epa_norm2,
-          ctx.epa_horizon,
-          ctx.multiccd_polygon,
-          ctx.multiccd_clipped,
-          ctx.multiccd_pnormal,
-          ctx.multiccd_pdist,
-          ctx.multiccd_idx1,
-          ctx.multiccd_idx2,
-          ctx.multiccd_n1,
-          ctx.multiccd_n2,
-          ctx.multiccd_edge,
-          ctx.multiccd_endvert,
-          ctx.multiccd_face1,
-          ctx.multiccd_face2,
-          ctx.nccd,
-        ],
-        outputs=contact_outputs + [d.overflow],
-      )
+  if not convex_types:
+    return
+
+  if use_packed:
+    # Zero on every call because ctx is reused across steps; bucket_offsets holds
+    # per-bucket counts, then exclusive-scan write cursors, then final CSR offsets
+    # after scatter advances each cursor to its end.
+    ctx.bucket_offsets.zero_()
+    pack_block_dim = 1 if d.ncollision.device.is_cpu else _PACK_BLOCK_DIM
+    num_blocks = (d.naconmax + pack_block_dim - 1) // pack_block_dim
+    assert all(0 <= bucket < 64 for _, _, bucket in convex_types)
+    eligible = wp.uint64(sum(1 << bucket for _, _, bucket in convex_types))
+    wp.launch_tiled(
+      _count_convex_pairs,
+      dim=num_blocks,
+      inputs=[m.geom_type, d.ncollision, ctx.collision_pair, eligible],
+      outputs=[ctx.bucket_offsets],
+      block_dim=pack_block_dim,
+    )
+    wp.launch(
+      _convex_bucket_offsets,
+      dim=1,
+      inputs=[m.block_dim.convex_ccd],
+      outputs=[ctx.bucket_offsets, ctx.bucket_block_offsets],
+    )
+    active_buckets = tuple(bucket for _, _, bucket in convex_types)
+    wp.launch_tiled(
+      _scatter_convex_pairs(active_buckets),
+      dim=num_blocks,
+      inputs=[m.geom_type, d.ncollision, ctx.collision_pair, eligible],
+      outputs=[ctx.bucket_offsets, ctx.packed_candidate_indices],
+      block_dim=pack_block_dim,
+    )
+
+  if use_split:
+    ctx.nepa.zero_()
+    gjk_k = _gjk_kernel_builder(
+      m.opt.ccd_iterations,
+      use_multiccd,
+      m.block_dim.convex_ccd,
+      int(m.opt.warn_overflow),
+      convex_types,
+      use_packed,
+    )
+    gjk_grid = ccd_grid_size(gjk_k, d.naconmax, d.ncollision.device)
+    if use_packed:
+      gjk_grid = ((gjk_grid + m.block_dim.convex_ccd - 1) // m.block_dim.convex_ccd) * m.block_dim.convex_ccd
+    wp.launch(
+      gjk_k,
+      dim=gjk_grid,
+      block_dim=m.block_dim.convex_ccd,
+      inputs=[
+        m.opt.ccd_tolerance,
+        m.opt.fricmix,
+        m.opt.solmix,
+        m.geom_type,
+        m.geom_condim,
+        m.geom_dataid,
+        m.geom_priority,
+        m.geom_solref,
+        m.geom_solimp,
+        m.geom_size,
+        m.geom_friction,
+        m.geom_margin,
+        m.geom_gap,
+        m.geom_adhesion,
+        m.mesh_vertadr,
+        m.mesh_vertnum,
+        m.mesh_graphadr,
+        m.mesh_hullvertadr,
+        m.mesh_vert,
+        m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
+        m.mesh_polyadr,
+        m.pair_dim,
+        m.pair_solref,
+        m.pair_solreffriction,
+        m.pair_solimp,
+        m.pair_margin,
+        m.pair_gap,
+        m.pair_adhesion,
+        m.pair_friction,
+        m.mesh_graphvert,
+        d.geom_xpos,
+        d.geom_xquat,
+        d.naconmax,
+        d.naccdmax,
+        d.ncollision,
+        gjk_grid,
+        ctx.collision_pair,
+        ctx.collision_pairid,
+        ctx.collision_worldid,
+        # Unused non-None placeholder when packed buffers are not allocated.
+        ctx.packed_candidate_indices if use_packed else ctx.nccd,
+        ctx.bucket_offsets if use_packed else ctx.nccd,
+        ctx.bucket_block_offsets if use_packed else ctx.nccd,
+      ],
+      outputs=[
+        d.contact.dist,
+        d.contact.pos,
+        d.contact.frame,
+        d.contact.includemargin,
+        d.contact.friction,
+        d.contact.solref,
+        d.contact.solreffriction,
+        d.contact.solimp,
+        d.contact.dim,
+        d.contact.geom,
+        d.contact.efc_address,
+        d.contact.worldid,
+        d.contact.type,
+        d.contact.geomcollisionid,
+        d.contact.adhesion,
+        d.nacon,
+        d.overflow,
+        ctx.nepa,
+        ctx.epa_collisionid,
+        ctx.epa_meta,
+        ctx.epa_dist,
+        ctx.epa_x1,
+        ctx.epa_x2,
+        ctx.epa_simplex1,
+        ctx.epa_simplex2,
+        ctx.epa_simplex_index1,
+        ctx.epa_simplex_index2,
+      ],
+    )
+    epa_k = _epa_kernel_builder(
+      epa_iterations,
+      use_multiccd,
+      m.block_dim.convex_ccd,
+      int(m.opt.warn_overflow),
+      convex_types,
+    )
+    epa_grid = min(ccd_grid_size(epa_k, d.naccdmax, d.ncollision.device), ctx.epa_vert.shape[0])
+    wp.launch(
+      epa_k,
+      dim=epa_grid,
+      block_dim=m.block_dim.convex_ccd,
+      inputs=[
+        m.opt.ccd_tolerance,
+        m.opt.fricmix,
+        m.opt.solmix,
+        m.geom_condim,
+        m.geom_dataid,
+        m.geom_priority,
+        m.geom_solref,
+        m.geom_solimp,
+        m.geom_size,
+        m.geom_friction,
+        m.geom_margin,
+        m.geom_gap,
+        m.geom_adhesion,
+        m.mesh_vertadr,
+        m.mesh_vertnum,
+        m.mesh_graphadr,
+        m.mesh_hullvertadr,
+        m.mesh_vert,
+        m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
+        m.mesh_polynum,
+        m.mesh_polyadr,
+        m.mesh_polynormal,
+        m.mesh_polyvertadr,
+        m.mesh_polyvertnum,
+        m.mesh_polyvert,
+        m.mesh_polymapadr,
+        m.mesh_polymapnum,
+        m.mesh_polymap,
+        m.pair_dim,
+        m.pair_solref,
+        m.pair_solreffriction,
+        m.pair_solimp,
+        m.pair_margin,
+        m.pair_gap,
+        m.pair_adhesion,
+        m.pair_friction,
+        m.mesh_graphvert,
+        d.geom_xpos,
+        d.geom_xquat,
+        d.naconmax,
+        d.naccdmax,
+        epa_grid,
+        ctx.collision_pair,
+        ctx.collision_pairid,
+        ctx.collision_worldid,
+        ctx.epa_vert,
+        ctx.epa_vert_index,
+        ctx.epa_face,
+        ctx.epa_pr,
+        ctx.epa_norm2,
+        ctx.epa_horizon,
+        ctx.multiccd_polygon,
+        ctx.multiccd_clipped,
+        ctx.multiccd_pnormal,
+        ctx.multiccd_pdist,
+        ctx.multiccd_idx1,
+        ctx.multiccd_idx2,
+        ctx.multiccd_n1,
+        ctx.multiccd_n2,
+        ctx.multiccd_edge,
+        ctx.multiccd_endvert,
+        ctx.multiccd_face1,
+        ctx.multiccd_face2,
+        ctx.nepa,
+        ctx.epa_collisionid,
+        ctx.epa_meta,
+        ctx.epa_dist,
+        ctx.epa_x1,
+        ctx.epa_x2,
+        ctx.epa_simplex1,
+        ctx.epa_simplex2,
+        ctx.epa_simplex_index1,
+        ctx.epa_simplex_index2,
+      ],
+      outputs=[
+        d.contact.dist,
+        d.contact.pos,
+        d.contact.frame,
+        d.contact.includemargin,
+        d.contact.friction,
+        d.contact.solref,
+        d.contact.solreffriction,
+        d.contact.solimp,
+        d.contact.dim,
+        d.contact.geom,
+        d.contact.efc_address,
+        d.contact.worldid,
+        d.contact.type,
+        d.contact.geomcollisionid,
+        d.contact.adhesion,
+        d.nacon,
+        d.overflow,
+      ],
+    )
+    return
+
+  # 1-stage fused path: single packed launch when use_packed, else direct per-pair-type launch
+  launch_batches = (convex_types,) if use_packed else tuple((pt,) for pt in convex_types)
+  for pair_types in launch_batches:
+    ccd_k = ccd_kernel_builder(
+      m.opt.ccd_iterations,
+      epa_iterations,
+      use_multiccd,
+      m.block_dim.convex_ccd,
+      int(m.opt.warn_overflow),
+      pair_types,
+      use_packed,
+    )
+    ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
+    if use_packed:
+      ccd_grid = ((ccd_grid + m.block_dim.convex_ccd - 1) // m.block_dim.convex_ccd) * m.block_dim.convex_ccd
+    if ctx.epa_vert.shape[0] < d.naccdmax:
+      # a scratch row per thread; _ccd_scratch_rows is a multiple of block_dim when < naccdmax
+      ccd_grid = min(ccd_grid, ctx.epa_vert.shape[0])
+    assert not use_packed or (ccd_grid >= m.block_dim.convex_ccd and ccd_grid % m.block_dim.convex_ccd == 0)
+    wp.launch(
+      ccd_k,
+      dim=ccd_grid,
+      block_dim=m.block_dim.convex_ccd,
+      inputs=[
+        m.opt.ccd_tolerance,
+        m.opt.fricmix,
+        m.opt.solmix,
+        m.geom_type,
+        m.geom_condim,
+        m.geom_dataid,
+        m.geom_priority,
+        m.geom_solref,
+        m.geom_solimp,
+        m.geom_size,
+        m.geom_friction,
+        m.geom_margin,
+        m.geom_gap,
+        m.geom_adhesion,
+        m.mesh_vertadr,
+        m.mesh_vertnum,
+        m.mesh_graphadr,
+        m.mesh_hullvertadr,
+        m.mesh_vert,
+        m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
+        m.mesh_polynum,
+        m.mesh_polyadr,
+        m.mesh_polynormal,
+        m.mesh_polyvertadr,
+        m.mesh_polyvertnum,
+        m.mesh_polyvert,
+        m.mesh_polymapadr,
+        m.mesh_polymapnum,
+        m.mesh_polymap,
+        m.pair_dim,
+        m.pair_solref,
+        m.pair_solreffriction,
+        m.pair_solimp,
+        m.pair_margin,
+        m.pair_gap,
+        m.pair_adhesion,
+        m.pair_friction,
+        m.mesh_graphvert,
+        d.geom_xpos,
+        d.geom_xquat,
+        d.naconmax,
+        d.naccdmax,
+        d.ncollision,
+        ccd_grid,
+        ctx.collision_pair,
+        ctx.collision_pairid,
+        ctx.collision_worldid,
+        ctx.epa_vert,
+        ctx.epa_vert_index,
+        ctx.epa_face,
+        ctx.epa_pr,
+        ctx.epa_norm2,
+        ctx.epa_horizon,
+        ctx.multiccd_polygon,
+        ctx.multiccd_clipped,
+        ctx.multiccd_pnormal,
+        ctx.multiccd_pdist,
+        ctx.multiccd_idx1,
+        ctx.multiccd_idx2,
+        ctx.multiccd_n1,
+        ctx.multiccd_n2,
+        ctx.multiccd_edge,
+        ctx.multiccd_endvert,
+        ctx.multiccd_face1,
+        ctx.multiccd_face2,
+        ctx.nccd,
+        # Unused non-None placeholder when packed buffers are not allocated.
+        ctx.packed_candidate_indices if use_packed else ctx.nccd,
+        ctx.bucket_offsets if use_packed else ctx.nccd,
+        ctx.bucket_block_offsets if use_packed else ctx.nccd,
+      ],
+      outputs=[
+        d.contact.dist,
+        d.contact.pos,
+        d.contact.frame,
+        d.contact.includemargin,
+        d.contact.friction,
+        d.contact.solref,
+        d.contact.solreffriction,
+        d.contact.solimp,
+        d.contact.dim,
+        d.contact.geom,
+        d.contact.efc_address,
+        d.contact.worldid,
+        d.contact.type,
+        d.contact.geomcollisionid,
+        d.contact.adhesion,
+        d.nacon,
+        d.overflow,
+      ],
+    )
