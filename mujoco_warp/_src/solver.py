@@ -9268,7 +9268,7 @@ def _copies_wait(): ...
 
 # The on-chip tier of the megakernel: worlds with pyramidal cones and at most a Hessian tile of
 # dofs. A block solves a world from the warmstart to the result, with thread t owning dof t: its
-# entries of the vectors and its rows of M and of the Cholesky factor stay in registers, and the
+# entries of the vectors and its rows of M and of the Hessian's factor stay in registers, and the
 # Jacobian rows and the row values in shared memory. Rows past the shared budget stay in global
 # memory and pass through a few shared rows when they are needed.
 # Shared memory of a one-warp block [bytes]; a two-warp block gets one and a half times that. It
@@ -9412,31 +9412,17 @@ def _solve_megakernel_onchip(
   @wp.func_native(snippet="t.data(wp::tile_coord(i)) = v;")
   def iset(t: TI, i: int, v: int): ...
 
-  # The threads of one warp read each other's registers by shuffles. Across warps a value goes
-  # through shared memory behind a block barrier: show() publishes one value of every thread
-  # and one more of a single thread, seen() and seen_of() read them. Consecutive steps use the
-  # two buffers in turn, so a warp that is ahead does not overwrite what another still reads.
+  # Within one warp by a shuffle; across two warps through shared memory behind a block
+  # barrier, in two slots in turn, so a warp that is ahead does not overwrite what the other
+  # still reads.
   @wp.func
-  def show(sf: TF, tid: int, step: int, value: float, owner: int, owner_value: float):
-    if wp.static(not ONE_WARP):
-      if tid < TSP:
-        fset(sf, wp.where(step % 2 == 0, VEC, STG) + tid, value)
-      if tid == owner:
-        fset(sf, SHOW + step % 2, owner_value)
-      _syncthreads()
-
-  @wp.func
-  def seen(sf: TF, step: int, value: float, thread: int) -> float:
-    """What `thread` passed to show() as value."""
+  def broadcast(sf: TF, tid: int, step: int, owner: int, value: float) -> float:
+    """The value of thread `owner`, for every thread."""
     if wp.static(ONE_WARP):
-      return _warp_shuffle(value, thread)
-    return wp.tile_extract(sf, wp.where(step % 2 == 0, VEC, STG) + thread)
-
-  @wp.func
-  def seen_of(sf: TF, step: int, owner_value: float, owner: int) -> float:
-    """What the owner passed to show() as owner_value."""
-    if wp.static(ONE_WARP):
-      return _warp_shuffle(owner_value, owner)
+      return _warp_shuffle(value, owner)
+    if tid == owner:
+      fset(sf, SHOW + step % 2, value)
+    _syncthreads()
     return wp.tile_extract(sf, SHOW + step % 2)
 
   # a value of row r: in shared memory at base + r for the rows whose values are held there
@@ -9609,6 +9595,7 @@ def _solve_megakernel_onchip(
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options=module_options, **bounds)
   def kernel(
     # Model:
+    nv: int,
     opt_tolerance: wp.array[float],
     opt_ls_tolerance: wp.array[float],
     opt_iterations: int,
@@ -9809,7 +9796,7 @@ def _solve_megakernel_onchip(
         # it was (a friction row between its linear states, an exhausted linesearch) is rare, so
         # the factor is not kept for it: it would hold registers through the linesearch.
         qfrc4 = wp.vec4(0.0)
-        hm = m0  # the thread's row of H, then its row and its column of the factor
+        hm = m0  # the thread's row of H, then of its factor
         # Rows in groups of four: those held in shared memory, then the others passing through
         # it. The first of those is requested now and arrives while the rows held there are used;
         # each later one is requested when the group before it is about to be used.
@@ -9872,41 +9859,49 @@ def _solve_megakernel_onchip(
         grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad))[0]
         grad_scale = 1.0
 
-        # ---- Right-looking Cholesky of thread-owned rows, with the forward substitution of
-        # the gradient in the same pass. At step k the threads show their entries of column k and
-        # the owner of row k its right-hand side. Thread t ends with row t of the factor left
-        # of the diagonal and, right of it, column t: at its own step the rest of its row is
-        # that column up to the pivot's scale, and later steps leave it alone.
+        # ---- H = L D L' by right-looking elimination of thread-owned rows, with the forward
+        # substitution of the gradient in the same pass. The row rotates by one register per
+        # step, so step k finds column k + s in slot s and every step is the same code: unrolled,
+        # the steps would be a third of the kernel, which stalls instruction fetch when the
+        # worlds on an SM are at different steps. The threads pass column k through shared memory,
+        # each entry at the slot the others read it in, and zero from the rows that are final,
+        # which that leaves as they are. Thread t ends with its row in place: row t of D L'
+        # right of the diagonal.
         rhs = grad
         y = float(0.0)
         dinv = float(0.0)
-        for k in range(wp.static(TS)):
-          ck = hm[k]
-          show(sf, tid, k, ck, k, rhs)
-          inv = 1.0 / wp.sqrt(seen(sf, k, ck, k))
-          yk = seen_of(sf, k, rhs, k) * inv
-          dinv = wp.where(tid == k, inv, dinv)
+        for k in range(nv):
+          ck = hm[0]
+          column = wp.where(k % 2 == 0, VEC, STG)
+          if own:
+            slot = tid - k
+            if slot < 0:
+              slot += wp.static(TS)
+            fset(sf, column + slot, wp.where(tid >= k, ck, 0.0))
+          if tid == k:
+            fset(sf, SHOW + k % 2, rhs)
+          _syncthreads()
+          dk = 1.0 / wp.tile_extract(sf, column)
+          yk = wp.tile_extract(sf, SHOW + k % 2)
+          lk = wp.where(tid > k, ck * dk, 0.0)
+          dinv = wp.where(tid == k, dk, dinv)
           y = wp.where(tid == k, yk, y)
-          lk = ck * inv
-          below = wp.where(tid > k, lk, 0.0)
-          hm[k] = wp.where(tid >= k, lk, ck)
-          rhs -= below * yk
-          below_inv = below * inv
-          own_scale = wp.where(tid == k, inv, 1.0)
-          for j in range(wp.static(TS)):
-            if j > k:
-              hm[j] = hm[j] * own_scale - below_inv * seen(sf, k, ck, j)
+          rhs -= lk * yk
+          for j4 in range(wp.static((TS + 3) // 4)):
+            col4 = fget4(sf, column + 4 * j4)
+            for c in range(4):
+              if 4 * j4 + c >= 1 and 4 * j4 + c < wp.static(TS):
+                hm[4 * j4 + c - 1] = hm[4 * j4 + c] - lk * col4[c]
+          hm[wp.static(TS - 1)] = ck
 
-        # ---- search = -H^-1 grad: backward substitution with the threads' columns of the
-        # factor. A thread's sum also takes its row entries, after its own unknown is solved,
-        # where they no longer matter.
+        # ---- search = -H^-1 grad: backward substitution with the threads' rows of D L'. A
+        # thread's sum also takes its entries left of the diagonal, after its own unknown is
+        # solved, where they no longer matter.
         x = float(0.0)
         bacc = float(0.0)
         for kk in range(wp.static(TS)):
           k = wp.static(TS) - 1 - kk
-          xk_own = (y - bacc) * dinv
-          show(sf, tid, wp.static(TS) + kk, 0.0, k, xk_own)
-          xk = seen_of(sf, wp.static(TS) + kk, xk_own, k)
+          xk = broadcast(sf, tid, wp.static(TS) + kk, k, (y - bacc) * dinv)
           x = wp.where(tid == k, xk, x)
           bacc += hm[k] * xk
         sums = wp.tile_reduce(wp.add, wp.tile(wp.vec2(x * x, grad * x), preserve_type=True))[0]
@@ -10111,6 +10106,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
     ),
     dim=d.nworld,
     inputs=[
+      m.nv,
       m.opt.tolerance,
       m.opt.ls_tolerance,
       m.opt.iterations,
