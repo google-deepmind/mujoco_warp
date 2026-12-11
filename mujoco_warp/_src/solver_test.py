@@ -541,19 +541,23 @@ class SolverTest(parameterized.TestCase):
         1,
         wp.array([1.0e-6], dtype=float),
         1,
+        None,
+        None,
+        None,
         wp.array([1.0], dtype=float),
-        wp.ones((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.array([1.0], dtype=float),
         wp.array([1.0], dtype=float),
         done,
+        None,
       ],
       outputs=[
         solver_niter,
         overflow,
+        wp.ones((1, 1), dtype=float),
+        wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros(1, dtype=float),
         wp.zeros((1, 1), dtype=float),
@@ -582,19 +586,23 @@ class SolverTest(parameterized.TestCase):
         1,
         wp.array([1.0e-6], dtype=float),
         100,
+        None,
+        None,
+        None,
         wp.array([1.0], dtype=float),
-        wp.ones((1, 1), dtype=float),
-        wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.array([1.0], dtype=float),
         wp.array([0.0], dtype=float),
         done,
+        None,
       ],
       outputs=[
         solver_niter,
         overflow,
+        wp.ones((1, 1), dtype=float),
+        wp.zeros((1, 1), dtype=float),
         wp.zeros((1, 1), dtype=float),
         wp.zeros(1, dtype=float),
         wp.zeros((1, 1), dtype=float),
@@ -630,17 +638,19 @@ class SolverTest(parameterized.TestCase):
         2,
         wp.array([1.0e-6], dtype=float),
         100,
+        None,
+        None,
+        None,
         wp.ones(3, dtype=float),
-        grad,
-        Mgrad,
         prev_grad,
         prev_Mgrad,
         search,
         wp.ones(3, dtype=float),
         wp.ones(3, dtype=float),
         done,
+        None,
       ],
-      outputs=[solver_niter, overflow, search, search_dot, prev_grad, prev_Mgrad, nsolving, done],
+      outputs=[solver_niter, overflow, grad, Mgrad, search, search_dot, prev_grad, prev_Mgrad, nsolving, done],
       block_dim=32,
     )
 
@@ -2157,8 +2167,10 @@ class SolverTest(parameterized.TestCase):
     """Ensure CG tiled kernels with custom block_dim do not share solver.py's module."""
     shared_module = solver._solve_init_efc.module
     self.assertNotEqual(solver._solve_init_search_cg_tiled().module, shared_module)
+    self.assertNotEqual(solver._solve_init_search_cg_tiled(False, True).module, shared_module)
     self.assertNotEqual(solver._update_gradient_grad_tiled.module, shared_module)
     self.assertNotEqual(solver._solve_search_update_cg_tiled(0).module, shared_module)
+    self.assertNotEqual(solver._solve_search_update_cg_tiled(0, False, True, True).module, shared_module)
 
   @parameterized.parameters(1, 2)
   def test_elliptic_dense_hessian(self, nworld):
@@ -6841,17 +6853,19 @@ class ProximalSolverTest(parameterized.TestCase):
         2,
         wp.array([1.0e-6], dtype=float),
         100,
+        None,
+        None,
+        None,
         wp.ones(3, dtype=float),
-        grad,
-        Mgrad,
         prev_grad,
         prev_Mgrad,
         search,
         wp.ones(3, dtype=float),
         alpha,
         done,
+        None,
       ],
-      outputs=[solver_niter, overflow, search, search_dot, prev_grad, prev_Mgrad, nsolving, done],
+      outputs=[solver_niter, overflow, grad, Mgrad, search, search_dot, prev_grad, prev_Mgrad, nsolving, done],
       block_dim=32,
     )
 
@@ -7414,6 +7428,138 @@ class ProximalSolverTest(parameterized.TestCase):
       self.assertGreater(int(d_cur.nefc.numpy()[0]), 0)
       self.assertTrue(np.any(d_cur.tree_awake.numpy() == 0))
     self._assert_h_perm_solve_parity(m_ds, m_ds_unperm, d_sp, d_sn)
+
+  @parameterized.parameters(
+    ("Euler", False, False),
+    ("discrete", False, False),
+    ("discrete", True, False),
+    ("discrete", True, True),
+  )
+  def test_fused_diag_cg_parity(self, integrator, extra_body, disable_spring_damper):
+    """Fused diagonal CG matches MuJoCo C across Euler, discrete, and disabled rod flexes."""
+    extra_xml = '<body pos="0.4 0 0.2"><joint type="slide" axis="0 0 1"/><geom size="0.05"/></body>' if extra_body else ""
+    rod_xml = (
+      '<flexcomp name="rod" type="grid" dim="1" count="4 1 1" spacing="0.05 0.05 0.05" '
+      'pos="-0.3 0 0.2" radius="0.01" mass="0.2"><elasticity young="1e3"/></flexcomp>'
+      if disable_spring_damper
+      else ""
+    )
+    flag_xml = (
+      '<flag spring="disable" damper="disable" warmstart="disable"/>'
+      if disable_spring_damper
+      else '<flag warmstart="disable"/>'
+    )
+    xml = f"""
+    <mujoco>
+      <option integrator="{integrator}" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200">
+        {flag_xml}
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        {extra_xml}
+        {rod_xml}
+        <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.015" radius="0.01" mass="0.5">
+          <contact condim="3" selfcollide="none"/>
+          <elasticity young="1e3" damping="1e-2"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.1)
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.4
+    d.qvel.assign(qvel_np)
+
+    ctx = solver.create_solver_context(m, d)
+    if extra_body and integrator == "discrete":
+      self.assertLess(3 * m.nefmdof, m.nv)
+    if disable_spring_damper or (extra_body and integrator == "discrete"):
+      self.assertIsNone(solver._cg_diag_prec(m, d, ctx))
+    else:
+      self.assertIsNotNone(solver._cg_diag_prec(m, d, ctx))
+
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc = d.qacc.numpy()
+    qpos_np = d.qpos.numpy()
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos_np[w]
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qacc[w], mjd_w.qacc, atol=1e-3, rtol=1e-2)
+    self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  def test_use_eff_solve_newton_general_csr_and_fluid(self):
+    """use_eff_solve_newton handles general CSR (including fluid) and skips disabled passive."""
+    base_xml = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton" timestep="0.005" {opt}>
+        <flag warmstart="disable" {flags}/>
+      </option>
+      <worldbody>
+        <body name="carrier" pos="0 0 0.2">
+          <joint type="hinge" axis="0 1 0"/>
+          <geom size="0.02"/>
+          <flexcomp name="pad" type="grid" dim="3" count="3 3 3" spacing="0.04 0.04 0.04"
+                    radius="0.005" mass="0.5" dof="trilinear">
+            <contact selfcollide="none"/>
+            <elasticity young="1e3" damping="1e-2"/>
+            <pin id="0 1 2 3"/>
+          </flexcomp>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=base_xml.format(opt="", flags=""), nworld=2, qvel_noise=0.1)
+    self.assertTrue(m.efm_general_csr)
+    self.assertTrue(solver.use_eff_solve_newton(m, d))
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.5
+    d.qvel.assign(qvel_np)
+    d.qacc.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc_smooth = d.qacc_smooth.numpy()
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mujoco.mj_copyData(mjd_w, mjm, mjd)
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qacc_smooth[w], mjd_w.qacc_smooth, atol=1e-3, rtol=1e-2)
+    self.assertFalse(np.allclose(qacc_smooth[0], qacc_smooth[1]))
+
+    mjm_fluid, mjd_fluid, m_fluid, d_fluid = test_data.fixture(
+      xml=base_xml.format(opt='density="1.2" viscosity="0.01"', flags=""), nworld=1, qvel_noise=0.1
+    )
+    self.assertTrue(m_fluid.has_fluid)
+    self.assertTrue(solver.use_eff_solve_newton(m_fluid, d_fluid))
+    d_fluid.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m_fluid, d_fluid)
+    mujoco.mj_forward(mjm_fluid, mjd_fluid)
+    np.testing.assert_allclose(d_fluid.qacc_smooth.numpy()[0], mjd_fluid.qacc_smooth, atol=1e-3, rtol=1e-2)
+
+    _, _, m_nopass, d_nopass = test_data.fixture(
+      xml=base_xml.format(opt="", flags='spring="disable" damper="disable"'), nworld=1
+    )
+    self.assertFalse(solver.use_eff_solve_newton(m_nopass, d_nopass))
+
+    # Cover nv > _SPARSE_BLOCK_CHOLESKY_DIM routing (2D flex, nworld <= 16, and M_tile_full).
+    for has_2d_flex, m_tile_full, nworld, expected in (
+      (True, False, 1, True),
+      (True, False, 17, True),
+      (False, False, 16, True),
+      (False, False, 17, False),
+      (True, True, 1, False),
+      (False, True, 16, False),
+    ):
+      with self.subTest(has_2d_flex=has_2d_flex, M_tile_full=m_tile_full, nworld=nworld):
+        m_case = dataclasses.replace(
+          m, nv=solver._SPARSE_BLOCK_CHOLESKY_DIM + 1, has_2d_flex=has_2d_flex, M_tile_full=m_tile_full
+        )
+        self.assertEqual(solver.use_eff_solve_newton(m_case, dataclasses.replace(d, nworld=nworld)), expected)
 
 
 if __name__ == "__main__":

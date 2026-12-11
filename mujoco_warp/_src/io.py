@@ -580,6 +580,7 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
     "BT_off": np.zeros(0, dtype=np.int32),
     "L_M_src": np.zeros(0, dtype=np.int32),
     "L_K_src": np.zeros(0, dtype=np.int32),
+    "L_comp_adr": np.zeros(0, dtype=np.int32),
   }
   if efm_d is None or int(efm_d.nefmdof) <= 0 or int(efm_d.nefmL) <= 1 or float(efm_d.efm_L[0]) not in (1.0, 2.0):
     return empty
@@ -686,6 +687,30 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
   if mapped_lower_K != total_lower_K:
     return empty
 
+  # Verify column-subset and sortedness invariants relied on by _eff_chol_factor.
+  for p_blk in range(nb):
+    ra0 = int(L_rowadr[3 * p_blk])
+    nob = int(L_rownnz[3 * p_blk]) - 1
+    p_cols = L_colind[ra0 : ra0 + nob]
+    if not np.all(p_cols[:-1] < p_cols[1:]):
+      raise ValueError("efm_L row columns must be strictly increasing")
+    p_blk_set = set(int(c) for c in p_cols[::3])
+    for k in range(int(BT_adr[p_blk]), int(BT_adr[p_blk + 1])):
+      off = int(BT_off[k])
+      if off > 0:
+        qa0 = int(L_rowadr[3 * int(BT_row[k])])
+        q_cols = L_colind[qa0 : qa0 + off]
+        if not np.all(q_cols[:-1] < q_cols[1:]):
+          raise ValueError("efm_L ancestor columns must be strictly increasing")
+        if not all(int(c) in p_blk_set for c in q_cols[::3]):
+          raise ValueError("efm_L ancestor columns must be a subset of child columns")
+
+  # Partition lower-triangular 3x3 blocks into independent contiguous components.
+  min_col = np.array([int(L_colind[L_rowadr[3 * r_blk]]) // 3 for r_blk in range(nb)], dtype=np.int32)
+  suf_min = np.minimum.accumulate(min_col[::-1])[::-1]
+  cuts = [0] + [c for c in range(1, nb) if int(suf_min[c]) >= c] + [nb]
+  L_comp_adr = np.array(cuts, dtype=np.int32)
+
   return {
     "active": True,
     "nefmL": nL,
@@ -699,6 +724,7 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
     "BT_off": BT_off,
     "L_M_src": L_M_src,
     "L_K_src": L_K_src,
+    "L_comp_adr": L_comp_adr,
   }
 
 
@@ -1118,7 +1144,37 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_flex_selfcollide = bool(
     mjm.nflex > 0 and np.any((mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0))
   )
+  m.has_flex_flex_collide = sum(1 for f in range(mjm.nflex) if mjm.flex_bvhadr[f] >= 0) >= 2
+  if mjm.nflex > 0 and mjm.ngeom > 0:
+    is_plane = mjm.geom_type == mujoco.mjtGeom.mjGEOM_PLANE
+    is_elem_geom = np.isin(
+      mjm.geom_type,
+      (
+        mujoco.mjtGeom.mjGEOM_SPHERE,
+        mujoco.mjtGeom.mjGEOM_CAPSULE,
+        mujoco.mjtGeom.mjGEOM_BOX,
+        mujoco.mjtGeom.mjGEOM_CYLINDER,
+        mujoco.mjtGeom.mjGEOM_ELLIPSOID,
+        mujoco.mjtGeom.mjGEOM_MESH,
+      ),
+    )
+    m.flex_plane_id = np.nonzero(is_plane)[0].astype(np.int32)
+    m.flex_geom_id = np.nonzero(is_elem_geom)[0].astype(np.int32)
+  else:
+    m.flex_plane_id = np.zeros(0, dtype=np.int32)
+    m.flex_geom_id = np.zeros(0, dtype=np.int32)
   m.has_flex_passive = bool(mjm.nflex > 0 and np.any((mjm.flex_passive != 0) & (mjm.flex_rigid == 0) & (mjm.flex_dim >= 2)))
+  m.has_flex_elasticity = any(
+    mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0 for f in range(mjm.nflex)
+  )
+  m.has_flex_2d_bending = any(
+    not mjm.flex_rigid[f]
+    and mjm.flex_interp[f] == 0
+    and mjm.flex_dim[f] == 2
+    and mjm.flex_bendingadr[f] >= 0
+    and mjm.flex_elemnum[f] > 0
+    for f in range(mjm.nflex)
+  )
   m.has_flex_snh = any(
     mjm.flex_interp[f] == 0
     and mjm.flex_dim[f] == 3
@@ -1219,6 +1275,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_fluid = bool(mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0)
   m.flg_gravcomp = np.array([int(np.any(mjm.body_gravcomp[1:] != 0))], dtype=np.int32)
   m.nflexintcell = _get_nflexintcell(mjm)
+  m.max_flex_interp_npc = max(
+    ((abs(int(o)) + 1) ** (2 if int(o) < 0 else 3) for o in mjm.flex_interp if int(o) != 0),
+    default=0,
+  )
   efm_d = _get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
   m.nefmK = int(efm_d.nefmK) if efm_d else 0
   m.efm_K_rownnz = efm_d.efm_K_rownnz if efm_d else np.zeros(mjm.nv, dtype=np.int32)
@@ -1244,6 +1304,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_BT_off = chol_info["BT_off"]
   m.efm_L_M_src = chol_info["L_M_src"]
   m.efm_L_K_src = chol_info["L_K_src"]
+  m.efm_L_comp_adr = chol_info["L_comp_adr"]
 
   m.has_unsupported_flex_interp = bool(any(int(x) < -1 or int(x) >= 2 for x in mjm.flex_interp))
 
@@ -1942,6 +2003,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   # flex bvh nodes are the dynamic bvh nodes, stored after the static (body) nodes
   flex_bvhflexid = np.zeros(mjm.nbvhdynamic, dtype=np.int32)
+  flex_bvh_leaf = []
   flex_bvh_tree = {}
   for fi in range(mjm.nflex):
     bvhadr, bvhnum = mjm.flex_bvhadr[fi], mjm.flex_bvhnum[fi]
@@ -1951,7 +2013,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     for i in range(bvhadr, bvhadr + bvhnum):
       if mjm.bvh_nodeid[i] < 0:
         flex_bvh_tree.setdefault(mjm.bvh_depth[i], []).append(i)
+      else:
+        flex_bvh_leaf.append(i - mjm.nbvhstatic)
   m.flex_bvhflexid = flex_bvhflexid
+  m.flex_bvh_leaf = np.array(flex_bvh_leaf, dtype=np.int32)
   m.flex_bvh_tree = tuple(wp.array(flex_bvh_tree[i], dtype=int) for i in sorted(flex_bvh_tree))
 
   flex_bend_interp_map = []
@@ -2101,6 +2166,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_rod_is_chain = flex_rod_is_chain
   m.flex_rod_has_twist = flex_rod_has_twist
   m.flex_rod_is_box = flex_rod_is_box
+  m.has_flex_rod_box = bool(nflex > 0 and np.any(flex_rod_is_box))
   m.flex_rod_root_clamped = flex_rod_root_clamped
   m.flex_rod_tail_clamped = flex_rod_tail_clamped
   m.flex_eff_possible = flex_eff_possible
@@ -2340,6 +2406,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nM_mulm": len(m.M_mulm_entry),
       "nefm_3dof": len(m.efm_L_dofid),
       "nefm_bt_adr": len(m.efm_BT_adr),
+      "nefm_comp_adr": len(m.efm_L_comp_adr),
+      "nflexplane": len(m.flex_plane_id),
+      "nflexgeom": len(m.flex_geom_id),
+      "nflexbvhleaf": len(m.flex_bvh_leaf),
     }
   )
   for f in dataclasses.fields(types.Model):
