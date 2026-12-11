@@ -29,6 +29,7 @@ from typing import Any
 import warp as wp
 
 from mujoco_warp._src import island
+from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
@@ -1109,6 +1110,45 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
   return func
 
 
+@wp.func
+def _dof_row(
+  # Data in:
+  map_dof2idof_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  dofid: int,
+  dof_group_in: wp.array2d[int],
+  group_idofadr_in: wp.array2d[int],
+  tilebase_in: wp.array2d[int],
+  ntile_in: wp.array2d[int],
+  vbase_in: wp.array2d[int],
+  nrow: int,
+  # Out:
+  row2dof_out: wp.array2d[int],
+  dof2row_out: wp.array2d[int],
+  dof_poolrow_out: wp.array2d[int],
+  dof_local_out: wp.array2d[int],
+) -> int:
+  """A DOF's aligned row (-1 outside the awake groups), pool row (first tile column) and index."""
+  row = int(-1)
+  poolrow = int(-1)
+  local = int(-1)
+  g = dof_group_in[worldid, dofid]
+  if g >= 0:
+    ntile = ntile_in[worldid, g]
+    if ntile > 0:
+      local = map_dof2idof_in[worldid, dofid] - group_idofadr_in[worldid, g]
+      row = vbase_in[worldid, g] + local
+      poolrow = _TILE * (tilebase_in[worldid, g] + (local // _TILE) * ntile) + local % _TILE
+      row2dof_out[worldid, row] = dofid
+  # a row of a group can have nonzeros on a sleeping tree's DOFs, which are in no group: they map
+  # to the last row, where the start point and the search stay zero
+  dof2row_out[worldid, dofid] = wp.where(row >= 0, row, nrow - 1)
+  dof_poolrow_out[worldid, dofid] = poolrow
+  dof_local_out[worldid, dofid] = local
+  return row
+
+
 @wp.kernel
 def _dofs(
   # Model:
@@ -1139,30 +1179,31 @@ def _dofs(
   iqfrc_smooth_out: wp.array2d[float],
   iMa_out: wp.array2d[float],
 ):
-  """A DOF's aligned row, pool row (first tile column), local index, start point and smooth force.
+  """A DOF's rows (_dof_row), start point and smooth force.
 
   DOFs outside all groups have no constraints (M qacc_smooth = qfrc_smooth); sleeping ones rest.
   """
   worldid, dofid = wp.tid()
-  row = int(-1)
-  poolrow = int(-1)
-  local = int(-1)
+  row = _dof_row(
+    map_dof2idof_in,
+    worldid,
+    dofid,
+    dof_group_in,
+    group_idofadr_in,
+    tilebase_in,
+    ntile_in,
+    vbase_in,
+    iqacc_out.shape[1],
+    row2dof_out,
+    dof2row_out,
+    dof_poolrow_out,
+    dof_local_out,
+  )
+  if row >= 0:
+    iqacc_out[worldid, row] = qacc0_in[worldid, dofid]
+    iqfrc_smooth_out[worldid, row] = qfrc_smooth_in[worldid, dofid]
+    iMa_out[worldid, row] = efc_Ma_in[worldid, dofid]
   g = dof_group_in[worldid, dofid]
-  if g >= 0:
-    ntile = ntile_in[worldid, g]
-    if ntile > 0:
-      local = map_dof2idof_in[worldid, dofid] - group_idofadr_in[worldid, g]
-      row = vbase_in[worldid, g] + local
-      poolrow = _TILE * (tilebase_in[worldid, g] + (local // _TILE) * ntile) + local % _TILE
-      row2dof_out[worldid, row] = dofid
-      iqacc_out[worldid, row] = qacc0_in[worldid, dofid]
-      iqfrc_smooth_out[worldid, row] = qfrc_smooth_in[worldid, dofid]
-      iMa_out[worldid, row] = efc_Ma_in[worldid, dofid]
-  # a row of a group can have nonzeros on a sleeping tree's DOFs, which are in no group: they map
-  # to the last row, where the start point and the search stay zero
-  dof2row_out[worldid, dofid] = wp.where(row >= 0, row, iqacc_out.shape[1] - 1)
-  dof_poolrow_out[worldid, dofid] = poolrow
-  dof_local_out[worldid, dofid] = local
   if tree_awake_in:
     if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
       qacc_out[worldid, dofid] = 0.0
@@ -1414,6 +1455,7 @@ def _megakernel(
   block_dim: int,
   elliptic: bool,
   max_condim: int,
+  rhs: bool = False,
 ):
   """A group's solve in one block, from the rows and H at the start point.
 
@@ -1424,8 +1466,10 @@ def _megakernel(
   iterate: False without iterations, which need the forces at the start point but no direction.
   elliptic: H holds the quadratic rows; the contacts in the cone's middle zone are added to what is
   factored (as solver._incremental_elliptic).
+  rhs: only the first round's direction, for the gradient in grad_out (solve_hessian).
   """
   WIDE = wide
+  RHS = rhs
   STAGE = MEGAKERNEL_STAGE_ROWS
   # every lane stages an entry of a row: the tile assignments of a block are collective
   STAGE_W = -(-width // block_dim) * block_dim
@@ -1552,7 +1596,10 @@ def _megakernel(
     for p in range(slot, nunit, nblock):
       # a blocked group's factor holds cone contacts (elliptic cones): the next one is made anew
       factor_cone = bool(False)
-      for _iter in range(opt_iterations + 1):
+      nround = opt_iterations + 1
+      if wp.static(RHS):
+        nround = 1
+      for _iter in range(nround):
         # read again in the loop: a loop-invariant index keeps every array's row address in a
         # register across the iterations (see solver._solve_megakernel)
         u = int(0)
@@ -1775,35 +1822,36 @@ def _megakernel(
         niter = problems.niter[u]
         stable = _stable(niter, state_changed)
         if not stable:
-          # J'force of sparse rows (zeroed by _group_layout and the linesearch)
-          if not dense:
-            for r in range(lane, nrow, lanes):
-              force = efc_force_out[worldid, row0 + r]
-              if force != 0.0:
-                rowadr = efc_J_rowadr_in[worldid, row0 + r]
-                for k in range(efc_J_rownnz_in[worldid, row0 + r]):
-                  adr = rowadr + k
-                  wp.atomic_add(
-                    problems.frc[worldid],
-                    dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]],
-                    efc_J_in[worldid, 0, adr] * force,
-                  )  # kernel_analyzer: ignore[atomic]
+          if wp.static(not RHS):
+            # J'force of sparse rows (zeroed by _group_layout and the linesearch)
+            if not dense:
+              for r in range(lane, nrow, lanes):
+                force = efc_force_out[worldid, row0 + r]
+                if force != 0.0:
+                  rowadr = efc_J_rowadr_in[worldid, row0 + r]
+                  for k in range(efc_J_rownnz_in[worldid, row0 + r]):
+                    adr = rowadr + k
+                    wp.atomic_add(
+                      problems.frc[worldid],
+                      dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]],
+                      efc_J_in[worldid, 0, adr] * force,
+                    )  # kernel_analyzer: ignore[atomic]
+              tile_sync()
+            _group_gradient(
+              efc_J_in,
+              efc_force_out,
+              iMa_out,
+              iqfrc_smooth_in,
+              worldid,
+              block,
+              vbase,
+              ntile * _TILE,
+              lane,
+              lanes,
+              problems.frc,
+              grad_out,
+            )
             tile_sync()
-          _group_gradient(
-            efc_J_in,
-            efc_force_out,
-            iMa_out,
-            iqfrc_smooth_in,
-            worldid,
-            block,
-            vbase,
-            ntile * _TILE,
-            lane,
-            lanes,
-            problems.frc,
-            grad_out,
-          )
-          tile_sync()
           if wp.static(ITERATE):
             # the Newton direction (slower in a function of its own)
             sums = wp.vec2(0.0)
@@ -2043,7 +2091,9 @@ def _megakernel(
   return kernel
 
 
-def _launch_megakernel(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, wide: bool):
+def _launch_megakernel(
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, wide: bool, rhs: bool = False
+):
   nrow = ctx.qacc.shape[1]
   flat = d.nworld * m.ntree
   problems = _problems(m, d, ctx, g)
@@ -2057,10 +2107,11 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: types.IslandContext, 
       int(m.opt.warn_overflow),
       wide,
       _blocked_rows(m.nv) if m.nv > _ONE_TILE_NV else 0,
-      m.opt.iterations > 0,
+      m.opt.iterations > 0 or rhs,
       block_dim,
       m.opt.cone == types.ConeType.ELLIPTIC,
       max(3, int(m.nmaxcondim)),
+      rhs,
     ),
     # persistent blocks: a block per possible group would mostly exit at once
     dim=_nblock(d),
@@ -2131,15 +2182,15 @@ def _launch_megakernel(m: types.Model, d: types.Data, ctx: types.IslandContext, 
   )
 
 
-def _launch_megakernels(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+def _launch_megakernels(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False):
   """Runs the groups to convergence, a block each: the wide ones beside those of one tile."""
   stream = None
   if m.nv > _TILE:
     # a second stream while capturing
     stream = side_stream(d.qacc.device)
     with wp.ScopedStream(stream):
-      _launch_megakernel(m, d, ctx, g, True)
-  _launch_megakernel(m, d, ctx, g, False)
+      _launch_megakernel(m, d, ctx, g, True, rhs)
+  _launch_megakernel(m, d, ctx, g, False, rhs)
   if stream is not None:
     wp.wait_stream(stream)
 
@@ -2225,14 +2276,8 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   )
 
 
-def solve(m: types.Model, d: types.Data) -> types.IslandContext:
-  """Solve every island with its own Newton iteration and scatter the results back."""
-  # make_constraint found the islands and wrote the rows in island order
-  # allocated per solve, as the world solver's context (once in a graph capture)
-  ctx = _create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
-  wp.launch(_reset_counts, dim=d.nworld, outputs=[d.solver_niter, ctx.group_count])
-  # islands are solved in groups (see island.MERGE_NV)
-  g = island.group_buffers(m, d)
+def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+  """The awake groups' lists, pool tiles and rows, counted from a zeroed group_count."""
   wp.launch_tiled(
     _group_layout(m.ntree, _blocked_rows(m.nv), island.SCAN_CHUNK),
     dim=d.nworld,
@@ -2276,6 +2321,17 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
     ],
     block_dim=island.layout_block_dim(m),
   )
+
+
+def solve(m: types.Model, d: types.Data) -> types.IslandContext:
+  """Solve every island with its own Newton iteration and scatter the results back."""
+  # make_constraint found the islands and wrote the rows in island order
+  # allocated per solve, as the world solver's context (once in a graph capture)
+  ctx = _create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
+  wp.launch(_reset_counts, dim=d.nworld, outputs=[d.solver_niter, ctx.group_count])
+  # islands are solved in groups (see island.MERGE_NV)
+  g = island.group_buffers(m, d)
+  _layout(m, d, ctx, g)
   # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
   support.mul_m(m, d, d.efc.Ma, qacc0)
@@ -2313,3 +2369,381 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   _solve_groups(m, d, ctx, g)
 
   return ctx
+
+
+# solver's row and Hessian functions for rows in island order (solver dispatches to them)
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _jaref(
+  # Data in:
+  nefc_in: wp.array[int],
+  qacc_in: wp.array2d[float],
+  efc_J_rownnz_in: wp.array2d[int],
+  efc_J_rowadr_in: wp.array2d[int],
+  efc_J_colind_in: wp.array3d[int],
+  efc_J_in: wp.array3d[float],
+  efc_aref_in: wp.array2d[float],
+  map_idof2dof_in: wp.array2d[int],
+  # In:
+  group_idofadr_in: wp.array2d[int],
+  group_dense_in: wp.array2d[wp.vec4i],
+  efc_group_in: wp.array2d[int],
+  done_in: wp.array[bool],
+  # Out:
+  Jaref_out: wp.array2d[float],
+):
+  """J qacc - aref of a row, dense rows' column c being their group's island-ordered DOF c."""
+  worldid, row = wp.tid()
+  if done_in[worldid] or row >= wp.min(nefc_in[worldid], Jaref_out.shape[1]):
+    return
+  g = efc_group_in[worldid, row]
+  block = group_dense_in[worldid, g]
+  res = float(0.0)
+  if block[0] > 0:
+    adr = block[1] + (row - block[3]) * island.dense_stride(block[0])
+    idofadr = group_idofadr_in[worldid, g]
+    for c in range(block[0]):
+      res += efc_J_in[worldid, 0, adr + c] * qacc_in[worldid, map_idof2dof_in[worldid, idofadr + c]]
+  else:
+    rowadr = efc_J_rowadr_in[worldid, row]
+    for k in range(efc_J_rownnz_in[worldid, row]):
+      adr = rowadr + k
+      res += efc_J_in[worldid, 0, adr] * qacc_in[worldid, efc_J_colind_in[worldid, 0, adr]]
+  Jaref_out[worldid, row] = res - efc_aref_in[worldid, row]
+
+
+@cache_kernel
+def _efc_force():
+  ROW = constraint_row(False)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    nefc_in: wp.array[int],
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    efc_D_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    # In:
+    Jaref_in: wp.array2d[float],
+    done_in: wp.array[bool],
+    # Data out:
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    # Out:
+    cone_coef_out: wp.array2d[types.vec6],
+    cone_weight_out: wp.array2d[float],
+    cone_base_out: wp.array2d[int],
+  ):
+    """Force and state of a row at Jaref, classified by type."""
+    worldid, row = wp.tid()
+    if done_in[worldid] or row >= wp.min(nefc_in[worldid], Jaref_in.shape[1]):
+      return
+    constraint_type = efc_type_in[worldid, row]
+    wp.static(ROW)(
+      opt_impratio_invsqrt,
+      contact_friction_in,
+      contact_dim_in,
+      contact_efc_address_in,
+      efc_type_in,
+      efc_id_in,
+      efc_D_in,
+      efc_frictionloss_in,
+      worldid,
+      row,
+      is_equality_row(constraint_type),
+      is_friction_row(constraint_type),
+      Jaref_in,
+      efc_force_out,
+      efc_state_out,
+      cone_coef_out,
+      cone_weight_out,
+      cone_base_out,
+    )
+
+  return kernel
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _qfrc_dense(
+  # Model:
+  dof_treeid: wp.array[int],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  efc_J_in: wp.array3d[float],
+  efc_force_in: wp.array2d[float],
+  # In:
+  dof_group_in: wp.array2d[int],
+  dof_densecol_in: wp.array2d[int],
+  group_dense_in: wp.array2d[wp.vec4i],
+  done_in: wp.array[bool],
+  # Data out:
+  qfrc_constraint_out: wp.array2d[float],
+):
+  """J'force of a DOF's dense rows; zero for the others (_qfrc_sparse adds the sparse rows')."""
+  worldid, dofid = wp.tid()
+  if done_in[worldid]:
+    return
+  frc = float(0.0)
+  g = dof_group_in[worldid, dofid]
+  col = dof_densecol_in[worldid, dofid]
+  awake = True
+  if tree_awake_in:
+    awake = tree_awake_in[worldid, dof_treeid[dofid]] != 0
+  if awake and g >= 0 and col >= 0:
+    block = group_dense_in[worldid, g]
+    if block[0] > 0:
+      stride = island.dense_stride(block[0])
+      for r in range(block[2]):
+        frc += efc_J_in[worldid, 0, block[1] + r * stride + col] * efc_force_in[worldid, block[3] + r]
+  qfrc_constraint_out[worldid, dofid] = frc
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _qfrc_sparse(
+  # Model:
+  dof_treeid: wp.array[int],
+  # Data in:
+  nefc_in: wp.array[int],
+  tree_awake_in: wp.array2d[int],
+  efc_J_rownnz_in: wp.array2d[int],
+  efc_J_rowadr_in: wp.array2d[int],
+  efc_J_colind_in: wp.array3d[int],
+  efc_J_in: wp.array3d[float],
+  efc_force_in: wp.array2d[float],
+  # In:
+  done_in: wp.array[bool],
+  # Data out:
+  qfrc_constraint_out: wp.array2d[float],
+):
+  """J'force of a sparse row (dense rows have none); sleeping DOFs rest, as in solve."""
+  worldid, row = wp.tid()
+  if done_in[worldid] or row >= wp.min(nefc_in[worldid], efc_force_in.shape[1]):
+    return
+  force = efc_force_in[worldid, row]
+  if force == 0.0:
+    return
+  rowadr = efc_J_rowadr_in[worldid, row]
+  for k in range(efc_J_rownnz_in[worldid, row]):
+    adr = rowadr + k
+    dofid = efc_J_colind_in[worldid, 0, adr]
+    if tree_awake_in:
+      if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+        continue
+    wp.atomic_add(qfrc_constraint_out[worldid], dofid, efc_J_in[worldid, 0, adr] * force)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _hessian_dofs(
+  # Data in:
+  map_dof2idof_in: wp.array2d[int],
+  # In:
+  dof_group_in: wp.array2d[int],
+  group_idofadr_in: wp.array2d[int],
+  tilebase_in: wp.array2d[int],
+  ntile_in: wp.array2d[int],
+  vbase_in: wp.array2d[int],
+  grad_in: wp.array2d[float],
+  # Out:
+  row2dof_out: wp.array2d[int],
+  dof2row_out: wp.array2d[int],
+  dof_poolrow_out: wp.array2d[int],
+  dof_local_out: wp.array2d[int],
+  igrad_out: wp.array2d[float],
+  rhs_out: wp.array2d[float],
+):
+  """A DOF's rows (_dof_row) and gradient, in its group's row and in rhs (the M solve's)."""
+  worldid, dofid = wp.tid()
+  row = _dof_row(
+    map_dof2idof_in,
+    worldid,
+    dofid,
+    dof_group_in,
+    group_idofadr_in,
+    tilebase_in,
+    ntile_in,
+    vbase_in,
+    igrad_out.shape[1],
+    row2dof_out,
+    dof2row_out,
+    dof_poolrow_out,
+    dof_local_out,
+  )
+  grad = grad_in[worldid, dofid]
+  if row >= 0:
+    igrad_out[worldid, row] = grad
+  rhs_out[worldid, dofid] = grad
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _skip_done(
+  # In:
+  world_done_in: wp.array[bool],
+  # Out:
+  done_out: wp.array2d[bool],
+  world_done_out: wp.array[bool],
+):
+  """The groups of the worlds the caller skips are done."""
+  worldid, g = wp.tid()
+  skip = world_done_in[worldid]
+  if skip:
+    done_out[worldid, g] = True
+  if g == 0:
+    world_done_out[worldid] = skip
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _hessian_search(
+  # Model:
+  dof_treeid: wp.array[int],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  # In:
+  done_in: wp.array[bool],
+  dof2row_in: wp.array2d[int],
+  dof_local_in: wp.array2d[int],
+  isearch_in: wp.array2d[float],
+  grad_in: wp.array2d[float],
+  minv_grad_in: wp.array2d[float],
+  # Out:
+  search_out: wp.array2d[float],
+):
+  """A DOF's search: its group's; identity rows for sleeping DOFs and M for the others (no rows)."""
+  worldid, dofid = wp.tid()
+  if done_in[worldid]:
+    return
+  if dof_local_in[worldid, dofid] >= 0:
+    search_out[worldid, dofid] = isearch_in[worldid, dof2row_in[worldid, dofid]]
+    return
+  if tree_awake_in:
+    if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+      search_out[worldid, dofid] = -grad_in[worldid, dofid]
+      return
+  # without qacc_smooth the trees outside the islands are groups
+  if minv_grad_in:
+    search_out[worldid, dofid] = -minv_grad_in[worldid, dofid]
+
+
+def init_jaref(m: types.Model, d: types.Data, Jaref: wp.array2d[float], done: wp.array[bool]):
+  """solver._init_jaref for rows in island order."""
+  g = island.group_buffers(m, d)
+  wp.launch(
+    _jaref,
+    dim=(d.nworld, d.njmax),
+    inputs=[
+      d.nefc,
+      d.qacc,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.aref,
+      d.map_idof2dof,
+      g.group_idofadr,
+      g.group_dense,
+      g.efc_group,
+      done,
+    ],
+    outputs=[Jaref],
+  )
+
+
+def update_efc_force(m: types.Model, d: types.Data, Jaref: wp.array2d[float], done: wp.array[bool]):
+  """solver._update_efc_force for rows in island order."""
+  wp.launch(
+    _efc_force(),
+    dim=(d.nworld, d.njmax),
+    inputs=[
+      m.opt.impratio_invsqrt,
+      d.nefc,
+      d.contact.friction,
+      d.contact.dim,
+      d.contact.efc_address,
+      d.efc.type,
+      d.efc.id,
+      d.efc.D,
+      d.efc.frictionloss,
+      Jaref,
+      done,
+    ],
+    outputs=[d.efc.force, d.efc.state, None, None, None],
+  )
+
+
+def update_qfrc_constraint(m: types.Model, d: types.Data, done: wp.array[bool]):
+  """solver._update_qfrc_constraint for rows in island order."""
+  g = island.group_buffers(m, d)
+  tree_awake = d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None
+  wp.launch(
+    _qfrc_dense,
+    dim=(d.nworld, m.nv),
+    inputs=[m.dof_treeid, tree_awake, d.efc.J, d.efc.force, g.dof_group, g.dof_densecol, g.group_dense, done],
+    outputs=[d.qfrc_constraint],
+  )
+  wp.launch(
+    _qfrc_sparse,
+    dim=(d.nworld, d.njmax),
+    inputs=[
+      m.dof_treeid,
+      d.nefc,
+      tree_awake,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.force,
+      done,
+    ],
+    outputs=[d.qfrc_constraint],
+  )
+
+
+def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext):
+  """solver.solve_hessian for rows in island order; solver_ctx.h is not assembled.
+
+  Each awake group's H (with its contacts in the cone's middle zone at solver_ctx.Jaref) is
+  factored in its megakernel's first round. The trees outside the groups have no rows (H = M) and
+  sleeping DOFs identity rows, as in the world solver's H.
+  """
+  ctx = _create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
+  ctx.row_jaref = solver_ctx.Jaref
+  ctx.group_count.zero_()
+  g = island.group_buffers(m, d)
+  _layout(m, d, ctx, g)
+  nrow = ctx.qacc.shape[1]
+  rhs = wp.empty((d.nworld, m.nv), dtype=float)
+  wp.launch(
+    _hessian_dofs,
+    dim=(d.nworld, m.nv),
+    inputs=[d.map_dof2idof, g.dof_group, g.group_idofadr, ctx.tilebase, ctx.ntile, ctx.vbase, solver_ctx.grad],
+    outputs=[ctx.row2dof, ctx.dof2row, ctx.dof_poolrow, ctx.dof_local, ctx.grad.reshape((d.nworld, nrow)), rhs],
+  )
+  wp.launch(_skip_done, dim=(d.nworld, m.ntree), inputs=[solver_ctx.done], outputs=[ctx.done, ctx.world_done])
+  _assemble_h(m, d, ctx, g)
+  _launch_megakernels(m, d, ctx, g, rhs=True)
+  minv_grad = None
+  if not smooth.skip_qacc_smooth(m, d):
+    minv_grad = wp.empty((d.nworld, m.nv), dtype=float)
+    L, D = wp.empty_like(d.qLD), wp.empty((d.nworld, m.nv), dtype=float)
+    smooth.factor_solve_i(m, d, d.M, L, D, minv_grad, rhs, store_factor=False)
+  wp.launch(
+    _hessian_search,
+    dim=(d.nworld, m.nv),
+    inputs=[
+      m.dof_treeid,
+      d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None,
+      solver_ctx.done,
+      ctx.dof2row,
+      ctx.dof_local,
+      ctx.search.reshape((d.nworld, nrow)),
+      solver_ctx.grad,
+      minv_grad,
+    ],
+    outputs=[solver_ctx.search],
+  )

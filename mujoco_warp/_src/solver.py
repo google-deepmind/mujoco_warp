@@ -3674,6 +3674,10 @@ def _update_constraint(
 
 def _update_efc_force(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, track_changes: bool = False):
   """Update constraint forces and states, recording state changes if track_changes."""
+  if island.rows_in_island_order(d):
+    # the island solver's own iterations track its rows' changes
+    _island_solver().update_efc_force(m, d, ctx.Jaref, ctx.done)
+    return
   cone_rows = isinstance(ctx, SolverContext) and ctx.cone_coef is not None
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
   cone_changes = track_changes and isinstance(ctx, SolverContext) and ctx.cone_ids is not None
@@ -3778,6 +3782,10 @@ def _update_qfrc_constraint(
   m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, stable_fast: bool = False, write_grad: bool = False
 ):
   """Update qfrc_constraint from the constraint forces, and ctx.grad if write_grad."""
+  if island.rows_in_island_order(d):
+    # Newton only: no CG gradient
+    _island_solver().update_qfrc_constraint(m, d, ctx.done)
+    return
   # qfrc_constraint = efc_J.T @ efc_force. Fast-path worlds with no state flips
   # skip the rebuild; the public value is recovered after the solve.
   changed = ctx.state_changed_count if stable_fast else d.nefc
@@ -7862,6 +7870,9 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
   """Assembles Newton's Hessian and solves H * ctx.search = -ctx.grad."""
   if m.opt.solver != types.SolverType.NEWTON:
     raise ValueError("Hessian solve requires the Newton solver")
+  if island.rows_in_island_order(d):
+    _island_solver().solve_hessian(m, d, ctx)
+    return
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   # Build passive contact metric rows once on the main stream before forking sym_stream
   if is_discrete and ctx.efm_con is None and passive.flex_passive_contact(m):
@@ -9620,11 +9631,21 @@ def _warmstart_best(m: types.Model, d: types.Data, ctx: SolverContext, skip: wp.
   wp.launch(_warmstart_select, dim=(d.nworld, m.nv), inputs=[d.qacc_smooth, ctx.search_unchanged], outputs=[d.qacc])
 
 
+def _island_solver():
+  """The island solver for rows in island order (imported late: it builds on this module)."""
+  from mujoco_warp._src import island_solver
+
+  return island_solver
+
+
 def _init_jaref(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, done: wp.array | None = None):
   """Computes ctx.Jaref = d.efc.J @ d.qacc - d.efc.aref."""
   # ctx.done may be stale from a previous solve here, so no world is skipped
   if done is None:
     done = wp.zeros(d.nworld, dtype=bool, device=d.qacc.device)
+  if island.rows_in_island_order(d):
+    _island_solver().init_jaref(m, d, ctx.Jaref, done)
+    return
   _mul_jac_vec(m, d, ctx, d.qacc, ctx.Jaref, done, subtract_aref=True)
 
 
@@ -10344,10 +10365,7 @@ def solve(
   if d.njmax > 0 and island.rows_in_island_order(d):
     if skip is not None or efm_con is not None or not island.island_rows(m):
       raise ValueError("Rows in island order need the options make_constraint wrote them with, and no skip or efm_con.")
-    # imported late: island_solver builds on this module
-    from mujoco_warp._src import island_solver
-
-    island_solver.solve(m, d)
+    _island_solver().solve(m, d)
     return
 
   if d.njmax == 0:

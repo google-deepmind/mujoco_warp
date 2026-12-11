@@ -33,6 +33,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import io
 from mujoco_warp._src import island
 from mujoco_warp._src import island_solver
+from mujoco_warp._src import solver
 
 
 def _holding(islands: bool):
@@ -1411,6 +1412,49 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertFalse(np.allclose(results[1][0][w], results[1][0][0]))
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
+
+  @parameterized.product(dense=(True, False), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC), run_qacc_smooth=(True, False))
+  def test_solve_hessian(self, dense, cone, run_qacc_smooth):
+    """The solver's row functions and Hessian solve take rows in island order as the world's."""
+    mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
+    m.opt.run_qacc_smooth = run_qacc_smooth
+    qpos, qvel = _world_states(mjm, mjd)
+    rng = np.random.default_rng(0)
+    rhs = rng.standard_normal((4, mjm.nv))
+    qacc = None
+    results = []
+    for islands in (False, True):
+      _islands(m, islands)
+      d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      with mock.patch.object(island, "_DENSE", dense):
+        mjw.forward(m, d)
+      self.assertEqual(d.island_order, islands)
+      # the same point for both, off the solution so that rows change state
+      if qacc is None:
+        qacc = d.qacc.numpy() + 0.1 * rng.standard_normal(d.qacc.shape)
+      d.qacc.assign(qacc)
+      ctx = solver.create_solver_context(m, d)
+      solver.init_context(m, d, ctx, grad=True)
+      result = [d.qfrc_constraint.numpy(), ctx.grad.numpy()[:, : mjm.nv], ctx.search.numpy()[:, : mjm.nv]]
+      # another right-hand side (an adjoint's), with a world skipped
+      grad = np.zeros(ctx.grad.shape)
+      grad[:, : mjm.nv] = rhs
+      ctx.grad.assign(grad)
+      ctx.done.assign([False, True, False, False])
+      ctx.search.fill_(wp.inf)
+      solver.solve_hessian(m, d, ctx)
+      result.append(ctx.search.numpy())
+      results.append(result)
+    # trees outside the islands: groups without qacc_smooth, else solved with M alone
+    self.assertTrue((d.dof_island.numpy() < 0).any())
+    if cone == ConeType.ELLIPTIC:
+      self.assertIn(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE, d.efc.state.numpy()[0, : d.nefc.numpy()[0]])
+    self.assertTrue(np.isinf(results[1][3][1]).all())
+    for name, x0, x1 in zip(("qfrc_constraint", "grad", "search", "search of rhs"), *results):
+      finite = np.isfinite(x0)
+      np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-3 * np.abs(x0[finite]).max(), err_msg=name)
 
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_worlds(self, cone):
