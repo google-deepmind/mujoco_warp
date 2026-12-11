@@ -5443,13 +5443,15 @@ class CompactSolverTest(parameterized.TestCase):
     grad[:, : m.nv] = np.random.default_rng(0).standard_normal((d.nworld, m.nv))
     ctx.grad.assign(grad)
 
-    for threadblocks in (solver._CHOLESKY_MULTIBLOCK_THREADBLOCKS, 2 * d.nworld):
+    expected = [np.linalg.solve(np.triu(h[w]) + np.triu(h[w], 1).T, -grad[w, : m.nv]) for w in range(d.nworld)]
+    for threadblocks in (solver._CHOLESKY_MULTIBLOCK_THREADBLOCKS, 2 * d.nworld, d.nworld):
       ctx.search.fill_(wp.inf)
       with mock.patch.object(solver, "_CHOLESKY_MULTIBLOCK_THREADBLOCKS", threadblocks):
         solver._cholesky_factorize_solve(m, d, ctx)
+      search = ctx.search.numpy()
       for w in range(d.nworld):
-        expected = np.linalg.solve(np.triu(h[w]) + np.triu(h[w], 1).T, -grad[w, : m.nv])
-        np.testing.assert_allclose(ctx.search.numpy()[w], expected, atol=1e-3, rtol=1e-3)
+        np.testing.assert_allclose(search[w], expected[w], atol=1e-3, rtol=1e-3)
+      self.assertFalse(np.allclose(search[0], search[1]))
 
   def test_newton_full_tile_pattern_blocked_cholesky(self):
     """A single chain couples every tile through M, so no tile can be skipped."""
