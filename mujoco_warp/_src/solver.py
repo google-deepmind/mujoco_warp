@@ -3818,7 +3818,7 @@ def _update_qfrc_constraint(
     )
 
   # inverse dynamics keeps the rows' forces on sleeping DOFs unless discrete (as mj_invConstraint)
-  if _hold_sleeping(m, d) and (isinstance(ctx, SolverContext) or m.opt.integrator == types.IntegratorType.DISCRETE):
+  if _hold_sleeping(m) and (isinstance(ctx, SolverContext) or m.opt.integrator == types.IntegratorType.DISCRETE):
     wp.launch(
       derivative.zero_sleeping_dofs,
       dim=(d.nworld, m.nv),
@@ -6649,7 +6649,7 @@ def _cholesky_factorize_solve(
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
   """
-  if _hold_sleeping(m, d):
+  if _hold_sleeping(m):
     quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
     state_changed = ctx.state_changed_count if skip_noflip else quad_changed
     wp.launch(
@@ -7836,7 +7836,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bo
       inputs=[d.nefc, ctx.alpha, ctx.done],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
-    mask_sleep = _hold_sleeping(m, d)
+    mask_sleep = _hold_sleeping(m)
     wp.launch(
       _update_gradient_grad(False, mask_sleep, bool(m.opt.deterministic & types.DeterminismType.ATOMICS)),
       dim=(d.nworld, m.nv),
@@ -7851,7 +7851,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bo
   else:
     raise ValueError(f"Unknown solver type: {m.opt.solver}")
 
-  if _hold_sleeping(m, d):
+  if _hold_sleeping(m):
     wp.launch(
       derivative.zero_sleeping_dofs,
       dim=(d.nworld, min(m.nv, ctx.Mgrad.shape[1])),
@@ -8081,7 +8081,7 @@ def _update_gradient_incremental(
     )
 
     det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-    mask_sleep = _hold_sleeping(m, d)
+    mask_sleep = _hold_sleeping(m)
     wp.launch(
       _update_gradient_grad(stable_fast, mask_sleep, det_atomics),
       dim=(d.nworld, m.nv),
@@ -8098,7 +8098,7 @@ def _update_gradient_incremental(
     _newton_direction_elliptic_sparse(m, d, ctx, stable_fast)
   else:
     _cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=stable_fast)
-  if _hold_sleeping(m, d):
+  if _hold_sleeping(m):
     wp.launch(
       derivative.zero_sleeping_dofs,
       dim=(d.nworld, min(m.nv, ctx.Mgrad.shape[1])),
@@ -9188,7 +9188,7 @@ def _solver_iteration(
     # The fused kernel accumulates qfrc_constraint and the gradient with unordered atomics.
     and not (m.opt.deterministic & types.DeterminismType.ATOMICS)
     # Holding sleeping DOFs needs separate force zeroing before gradient evaluation.
-    and not _hold_sleeping(m, d)
+    and not _hold_sleeping(m)
     and d.qacc.device.is_cuda
     and d.nworld >= 4 * d.qacc.device.sm_count
   )
@@ -9705,7 +9705,7 @@ def init_context(
 
   # inverse trace of the inertia matrix (of the awake DOFs if the sleeping ones are held)
   if isinstance(ctx, SolverContext):
-    launch_inertia_scale(m, d.M, ctx.inertia_scale, d.tree_awake if _hold_sleeping(m, d) else None)
+    launch_inertia_scale(m, d.M, ctx.inertia_scale, d.tree_awake if _hold_sleeping(m) else None)
 
   # initialize some efc arrays
   if skip is not None:
@@ -9734,7 +9734,7 @@ def init_context(
     _update_gradient(m, d, ctx)
 
 
-def _hold_sleeping(m: types.Model, d: types.Data) -> bool:
+def _hold_sleeping(m: types.Model) -> bool:
   """A sleeping model's solve holds the sleeping DOFs at rest (the island solver's too)."""
   return bool(m.opt.enableflags & types.EnableBit.SLEEP)
 
@@ -10140,7 +10140,7 @@ def _prox_outer_pass(
 ):
   is_newton = m.opt.solver == types.SolverType.NEWTON
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  mask_sleep = _hold_sleeping(m, d)
+  mask_sleep = _hold_sleeping(m)
   incremental = _use_incremental(m, ctx)
 
   if m.opt.iterations != 0 and m.opt.graph_conditional:
@@ -10380,7 +10380,7 @@ def solve(
     if m.opt.noslip_iterations > 0 and not (m.opt.enableflags & types.EnableBit.PRIMALNOSLIP):
       noslip(m, d)
 
-  if _hold_sleeping(m, d) and m.ntree > 1 and not (m.opt.disableflags & types.DisableBit.ISLAND):
+  if _hold_sleeping(m) and m.ntree > 1 and not (m.opt.disableflags & types.DisableBit.ISLAND):
     island.compute_island_mapping(m, d)
 
 
@@ -10421,7 +10421,7 @@ def _solve(
       inputs=[d.nefc, d.qacc_warmstart, d.qacc_smooth, d.njmax],
       outputs=[d.qacc, d.qfrc_constraint, d.efc.J],
     )
-  if _hold_sleeping(m, d):
+  if _hold_sleeping(m):
     wp.launch(
       derivative.zero_sleeping_dofs,
       dim=(d.nworld, m.nv),
@@ -10536,7 +10536,7 @@ def _solve(
         inputs=[d.nefc, d.qfrc_smooth, d.efc.Ma, ctx.grad, ctx.grad_scale],
         outputs=[d.qfrc_constraint],
       )
-  if _hold_sleeping(m, d):
+  if _hold_sleeping(m):
     wp.launch(
       derivative.zero_sleeping_dofs,
       dim=(d.nworld, m.nv),
@@ -10558,7 +10558,7 @@ def _mul_m(m: types.Model, d: types.Data, ctx: SolverContext | InverseContext, r
     return
   support.mul_m(m, d, res, vec, skip=skip)
   # not for inverse dynamics, which takes the rows as they are (as mj_invConstraint)
-  if isinstance(ctx, SolverContext) and _hold_sleeping(m, d):
+  if isinstance(ctx, SolverContext) and _hold_sleeping(m):
     # the frozen M of sleeping trees must not reach the sums over all DOFs
     wp.launch(derivative.zero_sleeping_dofs, dim=(d.nworld, m.nv), inputs=[m.dof_treeid, d.tree_awake], outputs=[res])
 

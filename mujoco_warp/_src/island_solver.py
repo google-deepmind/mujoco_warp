@@ -1122,7 +1122,7 @@ def _dof_row(
   # In:
   worldid: int,
   dofid: int,
-  dof_group_in: wp.array2d[int],
+  g: int,
   group_idofadr_in: wp.array2d[int],
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
@@ -1138,7 +1138,6 @@ def _dof_row(
   row = int(-1)
   poolrow = int(-1)
   local = int(-1)
-  g = dof_group_in[worldid, dofid]
   if g >= 0:
     ntile = ntile_in[worldid, g]
     if ntile > 0:
@@ -1189,11 +1188,12 @@ def _dofs(
   DOFs outside all groups have no constraints (M qacc_smooth = qfrc_smooth); sleeping ones rest.
   """
   worldid, dofid = wp.tid()
+  g = dof_group_in[worldid, dofid]
   row = _dof_row(
     map_dof2idof_in,
     worldid,
     dofid,
-    dof_group_in,
+    g,
     group_idofadr_in,
     tilebase_in,
     ntile_in,
@@ -1214,7 +1214,7 @@ def _dofs(
       qfrc_constraint_out[worldid, dofid] = 0.0
       efc_Ma_out[worldid, dofid] = 0.0
       return
-  if dof_group_in[worldid, dofid] < 0:
+  if g < 0:
     qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
     qfrc_constraint_out[worldid, dofid] = 0.0
     efc_Ma_out[worldid, dofid] = qfrc_smooth_in[worldid, dofid]
@@ -2514,7 +2514,7 @@ def _hessian_dofs(
     map_dof2idof_in,
     worldid,
     dofid,
-    dof_group_in,
+    dof_group_in[worldid, dofid],
     group_idofadr_in,
     tilebase_in,
     ntile_in,

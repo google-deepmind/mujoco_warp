@@ -1413,12 +1413,13 @@ class IslandSolverTest(parameterized.TestCase):
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
-  # every pair of values but for run_qacc_smooth and sleep
+  # every pair of values
   @parameterized.parameters(
-    (True, ConeType.PYRAMIDAL, True, False),
-    (False, ConeType.PYRAMIDAL, False, True),
+    (False, ConeType.PYRAMIDAL, False, False),
+    (False, ConeType.ELLIPTIC, True, True),
+    (True, ConeType.PYRAMIDAL, True, True),
     (True, ConeType.ELLIPTIC, False, True),
-    (False, ConeType.ELLIPTIC, True, False),
+    (True, ConeType.ELLIPTIC, True, False),
   )
   def test_solve_hessian(self, dense, cone, run_qacc_smooth, sleep):
     """The solver's row functions and Hessian solve take rows in island order as the world's.
