@@ -216,7 +216,7 @@ class OverflowType(enum.IntFlag):
     CCD: CCD overflow / flex CCD overflow
     HFIELD: height field collision overflow
     CONTACT_MATCH: contact match sensor overflow
-    NVMAX: nvmax overflow (islands)
+    NVMAX: unused (nvmax is deprecated)
     EPA_HORIZON: EPA horizon buffer overflow
     ITERATIONS: solver iteration limit reached
     LS_ITERATIONS: linesearch iteration limit reached
@@ -233,6 +233,7 @@ class OverflowType(enum.IntFlag):
   CCD = 1 << 4
   HFIELD = 1 << 5
   CONTACT_MATCH = 1 << 6
+  # TODO(team): remove with the deprecated nvmax argument
   NVMAX = 1 << 7
   EPA_HORIZON = 1 << 8
   ITERATIONS = 1 << 9
@@ -1795,6 +1796,8 @@ class Model:
     callback: custom physics callbacks
     nbranch: number of branches (leaf-to-root paths)
     nv_pad: number of degrees of freedom + padding
+    island_tree_nv: width of the island solver's dense rows: the largest tree of 17 to 32 DOFs,
+                    padded to 4; 16 if there is none
     nacttrnbody: number of actuators with body transmission
     nsensorcollision: number of unique collisions for
                       geom distance sensors
@@ -1804,9 +1807,8 @@ class Model:
     nmaxcondim: maximum condim across geoms, pairs, and flexes
     nmaxpyramid: maximum number of pyramid directions
     nflexintcell: total interp cells (non-strain) for passive forces
-    is_sparse: full-coordinate constraint Jacobian layout (sparse CSR vs dense). Compacted solves
-      select dense vs sparse workspace independently via nvmax (see Data.cM and Data.cJ). Does not
-      affect M, whose factorization is a per-block decision -- see M_tiles and m_block_layout
+    is_sparse: constraint Jacobian/Hessian layout (sparse vs dense). Does not affect M, whose
+      factorization is a per-block decision -- see M_tiles and m_block_layout
     qLD_block_total: packed length of the dense region per world (also the offset of the LDL region)
     qLD_block_adr: packed factor offset; Q_LD_BLOCK_* sentinel otherwise (nv,)
     Minv_block_total: packed length of the inverse inertia blocks, one per tree, per world
@@ -2439,6 +2441,7 @@ class Model:
   callback: Callback
   nbranch: int
   nv_pad: int
+  island_tree_nv: int
   nacttrnbody: int
   nsensorcollision: int
   nsensortaxel: int
@@ -2700,6 +2703,11 @@ class Contact:
 class Constraint:
   """Constraint data.
 
+  With Data.island_order the rows are grouped by island, not by type, and the rows of an island
+  group with dense rows (Data.island_groups.group_dense) have J_rownnz 0: their entries are the
+  group's block of J, a row of the group's DOFs each. get_data_into restores MuJoCo's rows; the
+  columns of sleeping trees, which are in no group, stay zero in dense rows.
+
   Attributes:
     type: constraint type (ConstraintType)            (nworld, njmax)
     id: id of object of specific type                 (nworld, njmax)
@@ -2748,6 +2756,103 @@ class Constraint:
   island: array("nworld", "njmax", int)
   Ma: array("nworld", "nv", float)
   Jqvel: array("nworld", "njmax", float)
+
+
+@dataclasses.dataclass
+class IslandGroups:
+  """Island groups and their dense rows, shared by make_constraint and the island solve.
+
+  Warp only. The arrays are empty unless the model can take island rows (see island.island_rows);
+  nworld, ntree, nv, njmax and width are the sizes they are allocated for.
+  """
+
+  nworld: int
+  ntree: int
+  nv: int
+  njmax: int
+  width: int
+  ngroup: array("nworld", int)
+  island_group: array("nworld", "*", int)
+  group_idofadr: array("nworld", "*", int)
+  group_nv: array("nworld", "*", int)
+  group_nefc: array("nworld", "*", int)
+  group_iefcadr: array("nworld", "*", int)
+  group_island0: array("nworld", "*", int)
+  group_nisland: array("nworld", "*", int)
+  group_dense: array("nworld", "*", wp.vec4i)
+  group_asleep: array("nworld", "*", bool)
+  dof_group: array("nworld", "*", int)
+  dof_densecol: array("nworld", "*", int)
+  efc_group: array("nworld", "*", int)
+  # per world scratch of _island_world
+  tree_iofs: array("nworld", "*", int)
+  # make_constraint's discovery and island layout (allocated once: in a graph capture,
+  # allocations and frees are nodes)
+  island_parent: array("nworld", "*", int)
+  tree_nrow: array("nworld", "*", int)
+  island_rowadr: array("nworld", "*", int)
+  island_count: array("nworld", "*", int)
+  island_cursor: array("nworld", "*", int)
+  tree_group: array("nworld", "*", int)
+  island_acc: array("nworld", "*", int)
+
+
+@dataclasses.dataclass
+class IslandContext:
+  """Island-ordered solver state of a solve (see island_solver's module docstring)."""
+
+  # layout: tiles per side of the groups this solver solves (0 for sleeping groups), and the
+  # aligned DOF rows a world uses
+  tilebase: array("nworld", "*", int)
+  ntile: array("nworld", "*", int)
+  vbase: array("nworld", "*", int)
+  row2dof: array("nworld", "*", int)
+  dof2row: array("nworld", "*", int)
+  dof_poolrow: array("nworld", "*", int)
+  dof_local: array("nworld", "*", int)
+  # DOFs in tile-aligned island rows (padding is zero)
+  qacc: array("nworld", "*", float)
+  Ma: array("nworld", "*", float)
+  qfrc_smooth: array("nworld", "*", float)
+  frc: array("nworld", "*", float)
+  grad: array("nworld", "*", "*", float)
+  search: array("nworld", "*", "*", float)
+  mv: array("nworld", "*", float)
+  # per constraint row (make_constraint writes rows in island order)
+  row_jaref: array("nworld", "*", float)
+  row_jv: array("nworld", "*", float)
+  # whether a row's curvature is in H (H is updated only where this flips), and the weight of
+  # its J'J term in the megakernel's next H update (D or -D where it flipped, else 0)
+  row_quad: array("nworld", "*", bool)
+  row_w: array("nworld", "*", float)
+  # elliptic cones: per-contact quadratics along the search (see _cone_quad), and a group's list
+  # of the contacts in the cone's middle zone (first rows, relative to the group's)
+  row_cone: array("nworld", "*", wp.vec3)
+  cone_rows: array("nworld", "*", int)
+  # per-island dense blocks: Hessian and its factor
+  H: array("nworld", "*", "*", float)
+  U: array("nworld", "*", "*", float)
+  # per-island solver state
+  scale: array("nworld", "*", float)
+  done: array("nworld", "*", bool)
+  niter: array("nworld", "*", int)
+  alpha: array("nworld", "*", float)
+  improvement: array("nworld", "*", float)
+  search_dot: array("nworld", "*", float)
+  newton_decrement: array("nworld", "*", float)
+  # whether a row of an island flipped at the last evaluation (its H and factor are updated)
+  changed: array("nworld", "*", bool)
+  # a row of the group changed state at the last evaluation (else the search direction is kept, as
+  # the world solver's stable-state fast path)
+  state_changed: array("nworld", "*", bool)
+  # the search direction is unchanged: the group is done or stable (as the world solver's)
+  search_unchanged: array("nworld", "*", bool)
+  grad_scale: array("nworld", "*", float)
+  # compacted lists of (world * ntree + group), see _group_layout
+  group_count: array(4, int)
+  group_list: array(4, "*", int)
+  # all False: the initial J'DJ of every world
+  world_done: array("nworld", bool)
 
 
 @dataclasses.dataclass
@@ -2885,28 +2990,17 @@ class Data:
     map_iefc2efc: island-local EFC -> global EFC                (nworld, njmax)
     dof_islandid: island ID per island-DOF                      (nworld, nv)
     efc_islandid: island ID per island-EFC                      (nworld, njmax)
-    ncdof: number of active (compacted) DOFs per world          (nworld,)
-    dof_cdof: global DOF -> compacted DOF; -1 if inactive       (nworld, nv)
-    cdof_dof: compacted DOF -> global DOF; -1 if unused         (nworld, nvmax_pad)
-    cM: compacted dense inertia                                 (nworld, nvmax_pad, nvmax_pad)
-    cJ: compacted dense constraint Jacobian                     (nworld, njmax_pad, nvmax_pad)
-    cMa: compacted M @ qacc workspace                           (nworld, nvmax_pad)
-    cqfrc_smooth: compacted net unconstrained force             (nworld, nvmax_pad)
-    cqacc_smooth: compacted unconstrained acceleration          (nworld, nvmax_pad)
-    cqacc_warmstart: compacted warmstart acceleration           (nworld, nvmax_pad)
-    cqacc: compacted acceleration (solve output)                (nworld, nvmax_pad)
-    cqfrc_constraint: compacted constraint force                (nworld, nvmax_pad)
     nxn_awake_tp_count: awake NxN tree-pair count per world     (nworld,)
     nxn_awake_tp_id: awake NxN tree-pair ids per world          (nworld, nnxn_awake_tp)
     nxn_awake_tp_prefix: awake NxN geom-pair prefix sums        (nworld, nnxn_awake_tp_prefix)
 
   warp only fields:
+    island_order: efc rows are in island order, as the island solver takes them
+    island_groups: island groups and their dense rows
     nworld: number of worlds
     naconmax: maximum number of contacts (shared across all worlds)
     naccdmax: maximum number of contacts for CCD (all worlds)
     njmax: maximum number of constraints per world
-    nvmax: capacity for compacted active DOFs per world
-    nvmax_pad: nvmax rounded up to the nearest multiple of TILE_SIZE_JTDAJ_DENSE
     njmax_pad: njmax rounded up to the nearest multiple of TILE_SIZE_JTDAJ
     njmax_nnz: number of non-zeros in constraint Jacobian
     nacon: number of detected contacts (across all worlds)      (1,)
@@ -3063,28 +3157,17 @@ class Data:
   map_iefc2efc: array("nworld", "njmax", int)
   dof_islandid: array("nworld", "nv", int)
   efc_islandid: array("nworld", "njmax", int)
-  ncdof: array("nworld", int)
-  dof_cdof: array("nworld", "nv", int)
-  cdof_dof: array("nworld", "nvmax_pad", int)
-  cM: array("nworld", "nvmax_pad", "nvmax_pad", float)
-  cJ: array("nworld", "njmax_pad", "nvmax_pad", float)
-  cMa: array("nworld", "nvmax_pad", float)
-  cqfrc_smooth: array("nworld", "nvmax_pad", float)
-  cqacc_smooth: array("nworld", "nvmax_pad", float)
-  cqacc_warmstart: array("nworld", "nvmax_pad", float)
-  cqacc: array("nworld", "nvmax_pad", float)
-  cqfrc_constraint: array("nworld", "nvmax_pad", float)
   nxn_awake_tp_count: array("nworld", int)
   nxn_awake_tp_id: array("nworld", "nnxn_awake_tp", int)
   nxn_awake_tp_prefix: array("nworld", "nnxn_awake_tp_prefix", int)
 
   # warp only fields:
+  island_order: bool
+  island_groups: IslandGroups
   nworld: int
   naconmax: int
   naccdmax: int
   njmax: int
-  nvmax: int
-  nvmax_pad: int
   njmax_pad: int
   njmax_nnz: int
   nacon: array(1, int)
@@ -3123,9 +3206,6 @@ class InverseContext:
   quad_changed_count: wp.array[int]
   state_changed_count: wp.array[int]
   ls_exhausted: wp.array[bool]
-  # the full-coordinate Data, set by solve_compact (None natively)
-  compact_m_full: Optional["Model"] = None
-  compact_d_full: Optional["Data"] = None
   # discrete integrator effective-metric scratch (see SolverContext)
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
@@ -3160,9 +3240,6 @@ class SolverContext:
   quad_changed_ids: wp.array2d[int]
   quad_changed_count: wp.array[int]
   inertia_scale: wp.array[float]
-  # the full-coordinate Data, set by solve_compact (None natively)
-  compact_m_full: Optional["Model"] = None
-  compact_d_full: Optional["Data"] = None
   nsolving: Optional[wp.array] = None
   qfrc_smooth_eff: Optional[wp.array] = None
   # discrete integrator effective-metric scratch built before the solver loop, which may run

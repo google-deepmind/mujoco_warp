@@ -257,7 +257,8 @@ def inverse(m: Model, d: Data):
   energy = m.opt.enableflags & EnableBit.ENERGY
   sensor_disabled = m.opt.disableflags & DisableBit.SENSOR
 
-  forward.fwd_position(m, d)
+  # inv_constraint reads the rows in world order
+  forward.fwd_position_rows(m, d, True, False)
   sensor.sensor_pos(m, d)
   if energy and (m.sensor_e_potential == 0 or sensor_disabled):  # not computed by sensor
     sensor.energy_pos(m, d)

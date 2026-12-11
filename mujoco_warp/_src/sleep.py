@@ -17,7 +17,6 @@ from typing import Optional
 
 import warp as wp
 
-from mujoco_warp._src import island
 from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src.types import ContactType
@@ -286,7 +285,6 @@ def update_sleep(
   d: types.Data,
   flg_staticawake: int = 0,
   woke: Optional[wp.array] = None,
-  check_overflow: bool = True,
 ):
   """Computes sleeping arrays from tree_asleep."""
   has_woke = woke is not None
@@ -338,8 +336,6 @@ def update_sleep(
     outputs=[d.nv_awake, d.dof_awake_ind],
   )
 
-  if m.nv > 0:
-    island.update_active_dofs(m, d, woke=woke, check_overflow=check_overflow)
   update_awake_treepairs(m, d, woke=woke)
 
 
