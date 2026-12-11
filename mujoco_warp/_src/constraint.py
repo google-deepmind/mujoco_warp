@@ -45,7 +45,9 @@ from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import SleepState
+from mujoco_warp._src.types import mat83f
 from mujoco_warp._src.types import vec5
+from mujoco_warp._src.types import vec8i
 from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import efc_threads_per_world
@@ -2136,16 +2138,22 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
         nstart,
         worldid,
       )
-    cell_quat_inv = wp.quat(-cell_quat[0], -cell_quat[1], -cell_quat[2], cell_quat[3])
+    cell_rot = wp.quat_to_matrix(cell_quat)
+    cell_rot_inv = wp.transpose(cell_rot)
 
-    # Compute average invweight across cell nodes (translation component)
+    # Precompute per-node body metadata, offsets, corotational displacements, and invweight once.
+    bodyids = vec8i()
+    parentids = vec8i()
+    offsets = mat83f()
+    displs = mat83f()
     avg_invweight = float(0.0)
-    idx_iw = int(0)
-    for li_iw in range(2):
-      for lj_iw in range(2):
-        for lk_iw in range(2):
-          if idx_iw < npc:
-            gidx_iw = wp.where(
+    iw_wid = worldid % body_invweight0.shape[0]
+    idx_n = int(0)
+    for li_n in range(2):
+      for lj_n in range(2):
+        for lk_n in range(2):
+          if idx_n < npc:
+            gidx_n = wp.where(
               order < 0,
               support.gather_face_node_index_fast(
                 normal_axis,
@@ -2154,14 +2162,23 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
                 q1,
                 ny_g_face,
                 nz_g_face,
-                idx_iw,
+                idx_n,
                 1,
               ),
-              (ci + li_iw) * ny_g * nz_g + (cj + lj_iw) * nz_g + (ck + lk_iw),
+              (ci + li_n) * ny_g * nz_g + (cj + lj_n) * nz_g + (ck + lk_n),
             )
-            bodyid_iw = flex_nodebodyid[nstart + gidx_iw]
-            avg_invweight += body_invweight0[worldid % body_invweight0.shape[0], bodyid_iw][0]
-            idx_iw += 1
+            node_idx = nstart + gidx_n
+            bodyid_n = flex_nodebodyid[node_idx]
+            bodyids[idx_n] = bodyid_n
+            parentids[idx_n] = body_parentid[bodyid_n]
+            avg_invweight += body_invweight0[iw_wid, bodyid_n][0]
+            xpos_n = flexnode_xpos_in[worldid, node_idx]
+            refpos_n = flex_node0[node_idx]
+            displ_n = cell_rot_inv * xpos_n - refpos_n
+            displs[idx_n] = displ_n
+            off_n = xpos_n - subtree_com_in[worldid, body_rootid[bodyid_n]]
+            offsets[idx_n] = off_n
+            idx_n += 1
     avg_invweight /= float(npc)
 
     rownnz = flexstrain_J_rownnz[eqstrainid]
@@ -2189,52 +2206,24 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
       efc_jtdaj_nrow_out[worldid, jgid] = nrow
 
     # Loop over eigenmodes
+    eig_world = mat83f()
     for eig in range(nrow):
       efcid = efcid0 + eig
       efc_rowadr = efc_rowadr0 + eig * rownnz
 
-      # Read eigenvector from stiffness data
+      # Compute residual and world-frame eigenvector components once per eigenmode.
       eigvec_base = k_base + 1 + eig * ndof_cell
-
-      # Compute constraint residual: dot(eigvec, displacement_in_corot_frame)
       residual = float(0.0)
-      idx2 = int(0)
-      for li2 in range(2):
-        for lj2 in range(2):
-          for lk2 in range(2):
-            if idx2 < npc:
-              gidx2 = wp.where(
-                order < 0,
-                support.gather_face_node_index_fast(
-                  normal_axis,
-                  g_fixed,
-                  q0,
-                  q1,
-                  ny_g_face,
-                  nz_g_face,
-                  idx2,
-                  1,
-                ),
-                (ci + li2) * ny_g * nz_g + (cj + lj2) * nz_g + (ck + lk2),
-              )
-
-              xpos_n = flexnode_xpos_in[worldid, nstart + gidx2]
-              refpos_n = flex_node0[nstart + gidx2]
-
-              # Rotate xpos to corotational frame
-              xrot = wp.quat_rotate(cell_quat_inv, xpos_n)
-              displ = wp.vec3(xrot[0] - refpos_n[0], xrot[1] - refpos_n[1], xrot[2] - refpos_n[2])
-
-              for c in range(3):
-                residual += flex_stiffness[eigvec_base + 3 * idx2 + c] * displ[c]
-
-              idx2 += 1
+      for k in range(npc):
+        e_vec = wp.vec3(
+          flex_stiffness[eigvec_base + 3 * k + 0],
+          flex_stiffness[eigvec_base + 3 * k + 1],
+          flex_stiffness[eigvec_base + 3 * k + 2],
+        )
+        residual += wp.dot(e_vec, displs[k])
+        eig_world[k] = cell_rot * e_vec
 
       efc_pos_out[worldid, efcid] = residual
-
-      # Compute Jacobian: J_q = dSdx_world * dxpos/dq
-      # dSdx_world = R_inv * eigvec (rotate eigenvector to world frame)
-      # Then contract with per-node body Jacobians
 
       Jqvel = float(0.0)
       invweight = float(0.0)
@@ -2248,53 +2237,17 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
 
       for sparseid in range(rownnz):
         q = flexstrain_J_colind[fs_rowadr + sparseid]
+        q_body = dof_bodyid[q]
+        cdof_q = cdof_in[worldid, q]
+        cdof_ang = wp.spatial_top(cdof_q)
+        cdof_lin = wp.spatial_bottom(cdof_q)
         J_val = float(0.0)
-        idx3 = int(0)
-        for li3 in range(2):
-          for lj3 in range(2):
-            for lk3 in range(2):
-              if idx3 < npc:
-                gidx3 = wp.where(
-                  order < 0,
-                  support.gather_face_node_index_fast(
-                    normal_axis,
-                    g_fixed,
-                    q0,
-                    q1,
-                    ny_g_face,
-                    nz_g_face,
-                    idx3,
-                    1,
-                  ),
-                  (ci + li3) * ny_g * nz_g + (cj + lj3) * nz_g + (ck + lk3),
-                )
-
-                bodyid3 = flex_nodebodyid[nstart + gidx3]
-                xpos_n3 = flexnode_xpos_in[worldid, nstart + gidx3]
-
-                if body_isdofancestor[bodyid3, q] != 0:
-                  # Rotate eigenvector component to world frame
-                  eig_local = wp.vec3(
-                    flex_stiffness[eigvec_base + 3 * idx3 + 0],
-                    flex_stiffness[eigvec_base + 3 * idx3 + 1],
-                    flex_stiffness[eigvec_base + 3 * idx3 + 2],
-                  )
-                  eig_world = wp.quat_rotate(cell_quat, eig_local)
-
-                  jacp, jacr = support.jac_dof(
-                    body_parentid,
-                    body_rootid,
-                    dof_bodyid,
-                    body_isdofancestor,
-                    subtree_com_in,
-                    cdof_in,
-                    xpos_n3,
-                    bodyid3,
-                    q,
-                    worldid,
-                  )
-                  J_val += wp.dot(eig_world, jacp)
-                idx3 += 1
+        for k in range(npc):
+          b = bodyids[k]
+          is_anc = (q_body == b) if parentids[k] == 0 else (body_isdofancestor[b, q] != 0)
+          if is_anc:
+            jacp = cdof_lin + wp.cross(cdof_ang, offsets[k])
+            J_val += wp.dot(eig_world[k], jacp)
 
         if wp.static(is_sparse):
           efc_J_colind_out[worldid, 0, efc_rowadr + sparseid] = q
@@ -3595,10 +3548,16 @@ def _flex_interp_rownnz(
 
 
 @cache_kernel
-def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: bool, flg_adhesion: bool, flg_speculative: bool):
+def _efc_contact_init_flex(
+  cone_type: types.ConeType,
+  is_sparse: bool,
+  newton: bool,
+  flg_adhesion: bool,
+  flg_speculative: bool,
+  has_flex_interp: bool = True,
+):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   IS_SPARSE = is_sparse
-  HAS_FLEX = True
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -3657,6 +3616,7 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
     efc_jtdaj_nblock_out: wp.array[int],
     efc_J_rownnz_out: wp.array2d[int],
     efc_J_rowadr_out: wp.array2d[int],
+    efc_J_out: wp.array3d[float],
     efc_D_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     # Out:
@@ -3689,52 +3649,51 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
       con_pos = pos_in[conid]
 
       is_interp = False
-      if wp.static(HAS_FLEX):
+      if wp.static(has_flex_interp):
         if geom[0] < 0 and flex[0] >= 0 and (vert[0] >= 0 or elem[0] >= 0):
           if flex_interp[flex[0]] != 0:
             is_interp = True
         if geom[1] < 0 and flex[1] >= 0 and (vert[1] >= 0 or elem[1] >= 0):
           if flex_interp[flex[1]] != 0:
             is_interp = True
-
-      if is_interp:
-        rownnz = _flex_interp_rownnz(
-          body_weldid,
-          body_dofnum,
-          body_dofadr,
-          jnt_bodyid,
-          dof_parentid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          worldid,
-          conid,
-          geom,
-          flex,
-          elem,
-          vert,
-          con_pos,
-        )
-      else:
+        if is_interp:
+          rownnz = _flex_interp_rownnz(
+            body_weldid,
+            body_dofnum,
+            body_dofadr,
+            jnt_bodyid,
+            dof_parentid,
+            geom_bodyid,
+            flex_dim,
+            flex_interp,
+            flex_cellnum,
+            flex_celladr,
+            flex_nodeadr,
+            flex_vertadr,
+            flex_elemadr,
+            flex_elemnum,
+            flex_elemdataadr,
+            flex_nodebodyid,
+            flex_vertbodyid,
+            flex_cellempty,
+            flex_elem,
+            flex_vert0,
+            flex_rod_has_twist,
+            flex_rod_edgeadr,
+            flex_rod_edgenum,
+            flex_rodedge_jnt,
+            flex_elem_rodedge,
+            flex_vert_rodelem,
+            flexvert_xpos_in,
+            worldid,
+            conid,
+            geom,
+            flex,
+            elem,
+            vert,
+            con_pos,
+          )
+      if not is_interp:
         # Standard path (including elements up to 4 bodies)
         body_ids1, weights1 = support.contact_bodies_and_weights(
           jnt_bodyid,
@@ -3877,6 +3836,11 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
         efc_D_out,
         efc_aref_out,
       )
+      if wp.static(not IS_SPARSE):
+        # Clear rejected dense Jacobian rows so tiled Hessian products see zeros.
+        for efcid in range(base_efcid, wp.min(base_efcid + ndim, njmax_in)):
+          for dof in range(efc_J_out.shape[2]):
+            efc_J_out[worldid, efcid, dof] = 0.0
       return
 
     for dim in range(ndim):
@@ -4151,236 +4115,174 @@ def _tile_rod_jacr(
   return wp.cross(t_s, jv) + M_psi @ jv - sgn_wk * cdof_ang
 
 
-@wp.func
-def _flex_interp_jac(
-  # Model:
-  body_parentid: wp.array[int],
-  body_rootid: wp.array[int],
-  body_weldid: wp.array[int],
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  jnt_bodyid: wp.array[int],
-  dof_bodyid: wp.array[int],
-  dof_parentid: wp.array[int],
-  geom_bodyid: wp.array[int],
-  flex_dim: wp.array[int],
-  flex_interp: wp.array[int],
-  flex_cellnum: wp.array[wp.vec3i],
-  flex_celladr: wp.array[int],
-  flex_nodeadr: wp.array[int],
-  flex_vertadr: wp.array[int],
-  flex_elemadr: wp.array[int],
-  flex_elemnum: wp.array[int],
-  flex_elemdataadr: wp.array[int],
-  flex_nodebodyid: wp.array[int],
-  flex_vertbodyid: wp.array[int],
-  flex_cellempty: wp.array[bool],
-  flex_elem: wp.array[int],
-  flex_vert0: wp.array[wp.vec3],
-  body_isdofancestor: wp.array2d[int],
-  flex_rod_has_twist: wp.array[bool],
-  flex_rod_edgeadr: wp.array[int],
-  flex_rod_edgenum: wp.array[int],
-  flex_rodedge_jnt: wp.array[int],
-  flex_elem_rodedge: wp.array[wp.vec2i],
-  flex_vert_rodelem: wp.array[int],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  subtree_com_in: wp.array2d[wp.vec3],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  flexvert_xpos_in: wp.array2d[wp.vec3],
-  # In:
-  frame_in: wp.array2d[wp.vec3],
-  friction_in: wp.array2d[float],
-  is_elliptic: bool,
-  worldid: int,
-  conid: int,
-  dimid: int,
-  condim: int,
-  rowadr: int,
-  rownnz: int,
-  geom: wp.vec2i,
-  flex: wp.vec2i,
-  elem: wp.vec2i,
-  vert: wp.vec2i,
-  con_pos: wp.vec3,
-  # Data out:
-  efc_J_colind_out: wp.array3d[int],
-  efc_J_out: wp.array3d[float],
-) -> float:
-  """Writes the sparse J row of an interpolated flex contact and returns J * qvel."""
-  frame_0 = wp.vec3(0.0)
-  dimid2 = int(0)
-  frii = float(0.0)
-  if not is_elliptic:
-    frame_0 = frame_in[conid, 0]
-    if condim > 1:
-      dimid2 = dimid / 2 + 1
-      frii = friction_in[conid, dimid2 - 1]
-
-  local_bodies = support.vec_interp_body(-1)
-  local_weights = support.vec_interp_weight(0.0)
-  local_nb = int(0)
-
-  for side in range(2):
-    sign = float(-1.0) if side == 0 else float(1.0)
-
-    if geom[side] >= 0:
-      b = body_weldid[geom_bodyid[geom[side]]]
-      local_nb, local_bodies, local_weights = support.add_interp_weight(local_nb, local_bodies, local_weights, b, sign)
-    elif flex[side] >= 0:
-      f = flex[side]
-      if flex_interp[f] != 0:
-        local_nb, local_bodies, local_weights = support.add_flex_interp_weights(
-          body_weldid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flexvert_xpos_in,
-          f,
-          elem[side],
-          vert[side],
-          con_pos,
-          worldid,
-          sign,
-          True,
-          local_nb,
-          local_bodies,
-          local_weights,
-        )
-      else:
-        # Non-interpolated flex path: use pre-computed bodies/weights
-        body_ids, weights = support.contact_bodies_and_weights(
-          jnt_bodyid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          conid,
-          side,
-          geom,
-          flex,
-          elem,
-          vert,
-          con_pos,
-          worldid,
-        )
-        for vi in range(4):
-          if body_ids[vi] >= 0:
-            b = body_weldid[body_ids[vi]]
-            local_nb, local_bodies, local_weights = support.add_interp_weight(
-              local_nb, local_bodies, local_weights, b, weights[vi] * sign
-            )
-
-  # Evaluate Jacobians across the kinematic tree union of unique bodies and write to sparse J
-  cur_dof = support.vec_interp_body(-1)
-  for i in range(local_nb):
-    b = local_bodies[i]
-    if b > 0:
-      dofnum = body_dofnum[b]
-      if dofnum > 0:
-        cur_dof[i] = body_dofadr[b] + dofnum - 1
-
-  nnz = int(0)
-  Jqvel = float(0.0)
-
-  while nnz < rownnz:
-    da = int(-1)
-    for i in range(local_nb):
-      cd = cur_dof[i]
-      if cd > da:
-        da = cd
-    if da < 0:
-      break
-
-    jacp_dif = wp.vec3(0.0)
-    jacr_dif = wp.vec3(0.0)
-    for i in range(local_nb):
-      if cur_dof[i] == da:
-        w_sign = local_weights[i]
-        if w_sign != 0.0:
-          b = local_bodies[i]
-          jp, jr = support.jac_dof(
-            body_parentid,
-            body_rootid,
-            dof_bodyid,
-            body_isdofancestor,
-            subtree_com_in,
-            cdof_in,
-            con_pos,
-            b,
-            da,
-            worldid,
-          )
-          jacp_dif += jp * w_sign
-          jacr_dif += jr * w_sign
-        cur_dof[i] = dof_parentid[da]
-
-    if is_elliptic:
-      J = float(0.0)
-      if dimid < 3:
-        frame_row = frame_in[conid, dimid]
-        for xyz in range(3):
-          J += frame_row[xyz] * jacp_dif[xyz]
-      else:
-        frame_row = frame_in[conid, dimid - 3]
-        for xyz in range(3):
-          J += frame_row[xyz] * jacr_dif[xyz]
-    else:
-      J = float(0.0)
-      Ji = float(0.0)
-      for xyz in range(3):
-        J += frame_0[xyz] * jacp_dif[xyz]
-        if condim > 1:
-          if dimid2 < 3:
-            Ji += frame_in[conid, dimid2][xyz] * jacp_dif[xyz]
-          else:
-            Ji += frame_in[conid, dimid2 - 3][xyz] * jacr_dif[xyz]
-      if condim > 1:
-        if dimid % 2 == 0:
-          J += Ji * frii
-        else:
-          J -= Ji * frii
-
-    sparseid = rowadr + nnz
-    efc_J_colind_out[worldid, 0, sparseid] = da
-    efc_J_out[worldid, 0, sparseid] = J
-    Jqvel += J * qvel_in[worldid, da]
-    nnz += 1
-
-  return Jqvel
-
-
 @cache_kernel
-def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
+def _efc_contact_jac_sparse_flex(
+  cone_type: types.ConeType,
+  nmaxcondim: int,
+  has_1d_flex: bool,
+  has_flex_interp: bool,
+):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
-  HAS_FLEX = True
+  nmaxdim = nmaxcondim if IS_ELLIPTIC else max(1, 2 * (nmaxcondim - 1))
+  vecdim = wp.types.vector(length=nmaxdim, dtype=float)
+
+  @wp.func
+  def _scatter_row(
+    # In:
+    worldid: int,
+    sid: int,
+    da: int,
+    val: float,
+    qvel_da: float,
+    # Data out:
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+  ) -> float:
+    efc_J_colind_out[worldid, 0, sid] = da
+    efc_J_out[worldid, 0, sid] = val
+    return val * qvel_da
+
+  @wp.func
+  def _scatter_pyr_pair(
+    # In:
+    worldid: int,
+    base: int,
+    rownnz: int,
+    da: int,
+    Jp0: float,
+    Jt: float,
+    qvel_da: float,
+    # Data out:
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+  ) -> wp.vec2:
+    Jp = Jp0 + Jt
+    Jm = Jp0 - Jt
+    return wp.vec2(
+      _scatter_row(worldid, base, da, Jp, qvel_da, efc_J_colind_out, efc_J_out),
+      _scatter_row(worldid, base + rownnz, da, Jm, qvel_da, efc_J_colind_out, efc_J_out),
+    )
+
+  @wp.func
+  def _scatter_sparse_col(
+    # In:
+    worldid: int,
+    condim: int,
+    rowadr0: int,
+    rownnz: int,
+    nnz: int,
+    da: int,
+    qvel_da: float,
+    jacp_dif: wp.vec3,
+    jacr_dif: wp.vec3,
+    frame_0: wp.vec3,
+    frame_1: wp.vec3,
+    frame_2: wp.vec3,
+    fri: types.vec5,
+    Jqvel: vecdim,
+    # Data out:
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+  ) -> vecdim:
+    """Projects contact Jacobian difference onto contact frame and scatters one CSR column."""
+    Jp0 = wp.dot(frame_0, jacp_dif)
+    base = rowadr0 + nnz
+    if wp.static(IS_ELLIPTIC):
+      Jqvel[0] += _scatter_row(worldid, base, da, Jp0, qvel_da, efc_J_colind_out, efc_J_out)
+      if wp.static(nmaxcondim > 1):
+        if condim > 1:
+          Jqvel[1] += _scatter_row(worldid, base + rownnz, da, wp.dot(frame_1, jacp_dif), qvel_da, efc_J_colind_out, efc_J_out)
+      if wp.static(nmaxcondim > 2):
+        if condim > 2:
+          Jqvel[2] += _scatter_row(
+            worldid, base + 2 * rownnz, da, wp.dot(frame_2, jacp_dif), qvel_da, efc_J_colind_out, efc_J_out
+          )
+      if wp.static(nmaxcondim > 3):
+        if condim > 3:
+          Jqvel[3] += _scatter_row(
+            worldid, base + 3 * rownnz, da, wp.dot(frame_0, jacr_dif), qvel_da, efc_J_colind_out, efc_J_out
+          )
+      if wp.static(nmaxcondim > 4):
+        if condim > 4:
+          Jqvel[4] += _scatter_row(
+            worldid, base + 4 * rownnz, da, wp.dot(frame_1, jacr_dif), qvel_da, efc_J_colind_out, efc_J_out
+          )
+      if wp.static(nmaxcondim > 5):
+        if condim > 5:
+          Jqvel[5] += _scatter_row(
+            worldid, base + 5 * rownnz, da, wp.dot(frame_2, jacr_dif), qvel_da, efc_J_colind_out, efc_J_out
+          )
+    else:
+      if condim == 1:
+        Jqvel[0] += _scatter_row(worldid, base, da, Jp0, qvel_da, efc_J_colind_out, efc_J_out)
+      if wp.static(nmaxcondim > 1):
+        if condim > 1:
+          p = _scatter_pyr_pair(
+            worldid, base, rownnz, da, Jp0, wp.dot(frame_1, jacp_dif) * fri[0], qvel_da, efc_J_colind_out, efc_J_out
+          )
+          Jqvel[0] += p[0]
+          Jqvel[1] += p[1]
+      if wp.static(nmaxcondim > 2):
+        if condim > 2:
+          p = _scatter_pyr_pair(
+            worldid,
+            base + 2 * rownnz,
+            rownnz,
+            da,
+            Jp0,
+            wp.dot(frame_2, jacp_dif) * fri[1],
+            qvel_da,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          Jqvel[2] += p[0]
+          Jqvel[3] += p[1]
+      if wp.static(nmaxcondim > 3):
+        if condim > 3:
+          p = _scatter_pyr_pair(
+            worldid,
+            base + 4 * rownnz,
+            rownnz,
+            da,
+            Jp0,
+            wp.dot(frame_0, jacr_dif) * fri[2],
+            qvel_da,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          Jqvel[4] += p[0]
+          Jqvel[5] += p[1]
+      if wp.static(nmaxcondim > 4):
+        if condim > 4:
+          p = _scatter_pyr_pair(
+            worldid,
+            base + 6 * rownnz,
+            rownnz,
+            da,
+            Jp0,
+            wp.dot(frame_1, jacr_dif) * fri[3],
+            qvel_da,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          Jqvel[6] += p[0]
+          Jqvel[7] += p[1]
+      if wp.static(nmaxcondim > 5):
+        if condim > 5:
+          p = _scatter_pyr_pair(
+            worldid,
+            base + 8 * rownnz,
+            rownnz,
+            da,
+            Jp0,
+            wp.dot(frame_2, jacr_dif) * fri[4],
+            qvel_da,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          Jqvel[8] += p[0]
+          Jqvel[9] += p[1]
+    return Jqvel
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -4444,13 +4346,13 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
     efc_J_out: wp.array3d[float],
     efc_Jqvel_out: wp.array2d[float],
   ):
-    conid, dimid = wp.tid()
+    conid = wp.tid()
 
     if conid >= nacon_in[0]:
       return
 
-    efcid = contact_efc_address_in[conid, dimid]
-    if efcid < 0:
+    efcid0 = contact_efc_address_in[conid, 0]
+    if efcid0 < 0:
       return
 
     worldid = worldid_in[conid]
@@ -4462,80 +4364,183 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
     vert = vert_in[conid]
     con_pos = pos_in[conid]
 
+    rowadr0 = efc_J_rowadr_in[worldid, efcid0]
+    rownnz = efc_J_rownnz_in[worldid, efcid0]
+
+    # Preload contact frame and friction coefficients once per contact.
+    frame_0 = frame_in[conid, 0]
+    frame_1 = wp.vec3(0.0)
+    frame_2 = wp.vec3(0.0)
+    if wp.static(nmaxcondim > 1):
+      frame_1 = frame_in[conid, 1]
+    if wp.static(nmaxcondim > 2):
+      frame_2 = frame_in[conid, 2]
+    fri = types.vec5(0.0)
+    if wp.static(not IS_ELLIPTIC):
+      if wp.static(nmaxcondim > 1):
+        fri[0] = friction_in[conid, 0]
+      if wp.static(nmaxcondim > 2):
+        fri[1] = friction_in[conid, 1]
+      if wp.static(nmaxcondim > 3):
+        fri[2] = friction_in[conid, 2]
+      if wp.static(nmaxcondim > 4):
+        fri[3] = friction_in[conid, 3]
+      if wp.static(nmaxcondim > 5):
+        fri[4] = friction_in[conid, 4]
+
+    Jqvel = vecdim(0.0)
+
     is_interp = False
-    if wp.static(HAS_FLEX):
+    if wp.static(has_flex_interp):
       if geom[0] < 0 and flex[0] >= 0 and (vert[0] >= 0 or elem[0] >= 0):
         if flex_interp[flex[0]] != 0:
           is_interp = True
       if geom[1] < 0 and flex[1] >= 0 and (vert[1] >= 0 or elem[1] >= 0):
         if flex_interp[flex[1]] != 0:
           is_interp = True
+      if is_interp:
+        local_bodies = support.vec_interp_body(-1)
+        local_weights = support.vec_interp_weight(0.0)
+        local_nb = int(0)
 
-    rowadr = efc_J_rowadr_in[worldid, efcid]
-    rownnz = efc_J_rownnz_in[worldid, efcid]
+        for side in range(2):
+          sign = float(-1.0) if side == 0 else float(1.0)
+          if geom[side] >= 0:
+            b = body_weldid[geom_bodyid[geom[side]]]
+            local_nb, local_bodies, local_weights = support.add_interp_weight(local_nb, local_bodies, local_weights, b, sign)
+          elif flex[side] >= 0:
+            f = flex[side]
+            if flex_interp[f] != 0:
+              local_nb, local_bodies, local_weights = support.add_flex_interp_weights(
+                body_weldid,
+                flex_dim,
+                flex_interp,
+                flex_cellnum,
+                flex_celladr,
+                flex_nodeadr,
+                flex_vertadr,
+                flex_elemdataadr,
+                flex_nodebodyid,
+                flex_cellempty,
+                flex_elem,
+                flex_vert0,
+                flexvert_xpos_in,
+                f,
+                elem[side],
+                vert[side],
+                con_pos,
+                worldid,
+                sign,
+                True,
+                local_nb,
+                local_bodies,
+                local_weights,
+              )
+            else:
+              body_ids, weights = support.contact_bodies_and_weights(
+                jnt_bodyid,
+                geom_bodyid,
+                flex_dim,
+                flex_interp,
+                flex_cellnum,
+                flex_celladr,
+                flex_nodeadr,
+                flex_vertadr,
+                flex_elemadr,
+                flex_elemnum,
+                flex_elemdataadr,
+                flex_nodebodyid,
+                flex_vertbodyid,
+                flex_cellempty,
+                flex_elem,
+                flex_vert0,
+                flex_rod_has_twist,
+                flex_rod_edgeadr,
+                flex_rod_edgenum,
+                flex_rodedge_jnt,
+                flex_elem_rodedge,
+                flex_vert_rodelem,
+                flexvert_xpos_in,
+                conid,
+                side,
+                geom,
+                flex,
+                elem,
+                vert,
+                con_pos,
+                worldid,
+              )
+              for vi in range(4):
+                if body_ids[vi] >= 0:
+                  b = body_weldid[body_ids[vi]]
+                  local_nb, local_bodies, local_weights = support.add_interp_weight(
+                    local_nb, local_bodies, local_weights, b, weights[vi] * sign
+                  )
 
-    if is_interp:
-      efc_Jqvel_out[worldid, efcid] = _flex_interp_jac(
-        body_parentid,
-        body_rootid,
-        body_weldid,
-        body_dofnum,
-        body_dofadr,
-        jnt_bodyid,
-        dof_bodyid,
-        dof_parentid,
-        geom_bodyid,
-        flex_dim,
-        flex_interp,
-        flex_cellnum,
-        flex_celladr,
-        flex_nodeadr,
-        flex_vertadr,
-        flex_elemadr,
-        flex_elemnum,
-        flex_elemdataadr,
-        flex_nodebodyid,
-        flex_vertbodyid,
-        flex_cellempty,
-        flex_elem,
-        flex_vert0,
-        body_isdofancestor,
-        flex_rod_has_twist,
-        flex_rod_edgeadr,
-        flex_rod_edgenum,
-        flex_rodedge_jnt,
-        flex_elem_rodedge,
-        flex_vert_rodelem,
-        qvel_in,
-        subtree_com_in,
-        cdof_in,
-        flexvert_xpos_in,
-        frame_in,
-        friction_in,
-        wp.static(IS_ELLIPTIC),
-        worldid,
-        conid,
-        dimid,
-        condim,
-        rowadr,
-        rownnz,
-        geom,
-        flex,
-        elem,
-        vert,
-        con_pos,
-        efc_J_colind_out,
-        efc_J_out,
-      )
+        cur_dof = support.vec_interp_body(-1)
+        for i in range(local_nb):
+          b = local_bodies[i]
+          if b > 0:
+            dofnum = body_dofnum[b]
+            if dofnum > 0:
+              cur_dof[i] = body_dofadr[b] + dofnum - 1
 
-    else:
-      if not wp.static(IS_ELLIPTIC):
-        frame_0 = frame_in[conid, 0]
-        if condim > 1:
-          dimid2 = dimid / 2 + 1
-          frii = friction_in[conid, dimid2 - 1]
+        nnz = int(0)
+        while nnz < rownnz:
+          da = int(-1)
+          for i in range(local_nb):
+            cd = cur_dof[i]
+            if cd > da:
+              da = cd
+          if da < 0:
+            break
 
-      # Non-interpolated flex path: use the 4-body lockstep tree-walk
+          jacp_dif = wp.vec3(0.0)
+          jacr_dif = wp.vec3(0.0)
+          for i in range(local_nb):
+            if cur_dof[i] == da:
+              w_sign = local_weights[i]
+              if w_sign != 0.0:
+                b = local_bodies[i]
+                jp, jr = support.jac_dof(
+                  body_parentid,
+                  body_rootid,
+                  dof_bodyid,
+                  body_isdofancestor,
+                  subtree_com_in,
+                  cdof_in,
+                  con_pos,
+                  b,
+                  da,
+                  worldid,
+                )
+                jacp_dif += jp * w_sign
+                if wp.static(nmaxcondim > 3):
+                  jacr_dif += jr * w_sign
+              cur_dof[i] = dof_parentid[da]
+
+          Jqvel = _scatter_sparse_col(
+            worldid,
+            condim,
+            rowadr0,
+            rownnz,
+            nnz,
+            da,
+            qvel_in[worldid, da],
+            jacp_dif,
+            jacr_dif,
+            frame_0,
+            frame_1,
+            frame_2,
+            fri,
+            Jqvel,
+            efc_J_colind_out,
+            efc_J_out,
+          )
+          nnz += 1
+
+    if not is_interp:
+      # Non-interpolated flex path: use the 4-body lockstep tree-walk once per contact.
       body_ids1, weights1 = support.contact_bodies_and_weights(
         jnt_bodyid,
         geom_bodyid,
@@ -4603,98 +4608,98 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
         worldid,
       )
 
-      con_dist = dist_in[conid]
-      con_normal = frame_in[conid, 0]
-      (
-        dof_tw0,
-        dp_tw0,
-        dr_tw0,
-        active_rod0,
-        rb0_0,
-        rb1_0,
-        rx0_0,
-        rx1_0,
-        rw0_0,
-        rw1_0,
-        rinv_le0,
-        rt0,
-        rdvec0,
-        rt_cross_r0,
-        rg_psi0,
-      ) = support.rod_contact_side_params(
-        jnt_dofadr,
-        geom_type,
-        flex_vertadr,
-        flex_elemadr,
-        flex_elemnum,
-        flex_elemdataadr,
-        flex_plasticadr,
-        flex_vertbodyid,
-        flex_elem,
-        flex_rod_has_twist,
-        flex_rod_edgeadr,
-        flex_rod_edgenum,
-        flex_rodedge_jnt,
-        flex_elem_rodedge,
-        flex_vert_rodelem,
-        plastic_in,
-        flexvert_xpos_in,
-        worldid,
-        0,
-        geom,
-        flex,
-        elem,
-        vert,
-        con_dist,
-        con_pos,
-        con_normal,
-      )
-      (
-        dof_tw1,
-        dp_tw1,
-        dr_tw1,
-        active_rod1,
-        rb0_1,
-        rb1_1,
-        rx0_1,
-        rx1_1,
-        rw0_1,
-        rw1_1,
-        rinv_le1,
-        rt1,
-        rdvec1,
-        rt_cross_r1,
-        rg_psi1,
-      ) = support.rod_contact_side_params(
-        jnt_dofadr,
-        geom_type,
-        flex_vertadr,
-        flex_elemadr,
-        flex_elemnum,
-        flex_elemdataadr,
-        flex_plasticadr,
-        flex_vertbodyid,
-        flex_elem,
-        flex_rod_has_twist,
-        flex_rod_edgeadr,
-        flex_rod_edgenum,
-        flex_rodedge_jnt,
-        flex_elem_rodedge,
-        flex_vert_rodelem,
-        plastic_in,
-        flexvert_xpos_in,
-        worldid,
-        1,
-        geom,
-        flex,
-        elem,
-        vert,
-        con_dist,
-        con_pos,
-        con_normal,
-      )
+      if wp.static(has_1d_flex):
+        con_dist = dist_in[conid]
+        (
+          dof_tw0,
+          dp_tw0,
+          dr_tw0,
+          active_rod0,
+          rb0_0,
+          rb1_0,
+          rx0_0,
+          rx1_0,
+          rw0_0,
+          rw1_0,
+          rinv_le0,
+          rt0,
+          rdvec0,
+          rt_cross_r0,
+          rg_psi0,
+        ) = support.rod_contact_side_params(
+          jnt_dofadr,
+          geom_type,
+          flex_vertadr,
+          flex_elemadr,
+          flex_elemnum,
+          flex_elemdataadr,
+          flex_plasticadr,
+          flex_vertbodyid,
+          flex_elem,
+          flex_rod_has_twist,
+          flex_rod_edgeadr,
+          flex_rod_edgenum,
+          flex_rodedge_jnt,
+          flex_elem_rodedge,
+          flex_vert_rodelem,
+          plastic_in,
+          flexvert_xpos_in,
+          worldid,
+          0,
+          geom,
+          flex,
+          elem,
+          vert,
+          con_dist,
+          con_pos,
+          frame_0,
+        )
+        (
+          dof_tw1,
+          dp_tw1,
+          dr_tw1,
+          active_rod1,
+          rb0_1,
+          rb1_1,
+          rx0_1,
+          rx1_1,
+          rw0_1,
+          rw1_1,
+          rinv_le1,
+          rt1,
+          rdvec1,
+          rt_cross_r1,
+          rg_psi1,
+        ) = support.rod_contact_side_params(
+          jnt_dofadr,
+          geom_type,
+          flex_vertadr,
+          flex_elemadr,
+          flex_elemnum,
+          flex_elemdataadr,
+          flex_plasticadr,
+          flex_vertbodyid,
+          flex_elem,
+          flex_rod_has_twist,
+          flex_rod_edgeadr,
+          flex_rod_edgenum,
+          flex_rodedge_jnt,
+          flex_elem_rodedge,
+          flex_vert_rodelem,
+          plastic_in,
+          flexvert_xpos_in,
+          worldid,
+          1,
+          geom,
+          flex,
+          elem,
+          vert,
+          con_dist,
+          con_pos,
+          frame_0,
+        )
 
-      # skip fixed bodies
+      # Skip fixed bodies.
       b1_0 = body_weldid[body_ids1[0]]
       b1_1 = body_weldid[body_ids1[1]] if body_ids1[1] >= 0 else -1
       b1_2 = body_weldid[body_ids1[2]] if body_ids1[2] >= 0 else -1
@@ -4718,77 +4723,86 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
       da2 = wp.max(dof2_0, wp.max(dof2_1, wp.max(dof2_2, dof2_3)))
 
       da = wp.max(da1, da2)
-
-      Jqvel = float(0.0)
       nnz = int(0)
-      dofid = int(da)
 
-      while True:
-        if nnz >= rownnz:
-          break
-
-        if dofid == da:
-          jac1p = wp.vec3(0.0)
+      while nnz < rownnz:
+        jac1p = wp.vec3(0.0)
+        if wp.static(nmaxcondim > 3):
           jac1r = wp.vec3(0.0)
-          if dof1_0 == da and weights1[0] != 0.0:
-            jp, jr = support.jac_dof(
-              body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_0, dofid, worldid
-            )
-            jac1p += jp * weights1[0]
+        if dof1_0 == da and weights1[0] != 0.0:
+          jp, jr = support.jac_dof(
+            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_0, da, worldid
+          )
+          jac1p += jp * weights1[0]
+          if wp.static(nmaxcondim > 3):
             jac1r += jr * weights1[0]
-          if dof1_1 == da and weights1[1] != 0.0:
-            jp, jr = support.jac_dof(
-              body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_1, dofid, worldid
-            )
-            jac1p += jp * weights1[1]
+        if dof1_1 == da and weights1[1] != 0.0:
+          jp, jr = support.jac_dof(
+            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_1, da, worldid
+          )
+          jac1p += jp * weights1[1]
+          if wp.static(nmaxcondim > 3):
             jac1r += jr * weights1[1]
-          if dof1_2 == da and weights1[2] != 0.0:
-            jp, jr = support.jac_dof(
-              body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_2, dofid, worldid
-            )
-            jac1p += jp * weights1[2]
+        if dof1_2 == da and weights1[2] != 0.0:
+          jp, jr = support.jac_dof(
+            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_2, da, worldid
+          )
+          jac1p += jp * weights1[2]
+          if wp.static(nmaxcondim > 3):
             jac1r += jr * weights1[2]
-          if dof1_3 == da and weights1[3] != 0.0:
-            jp, jr = support.jac_dof(
-              body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_3, dofid, worldid
-            )
-            jac1p += jp * weights1[3]
+        if dof1_3 == da and weights1[3] != 0.0:
+          jp, jr = support.jac_dof(
+            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b1_3, da, worldid
+          )
+          jac1p += jp * weights1[3]
+          if wp.static(nmaxcondim > 3):
             jac1r += jr * weights1[3]
 
-          jac2p = wp.vec3(0.0)
+        jac2p = wp.vec3(0.0)
+        if wp.static(nmaxcondim > 3):
           jac2r = wp.vec3(0.0)
-          if dof2_0 == da and weights2[0] != 0.0:
-            jp, jr = support.jac_dof(
-              body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_0, dofid, worldid
-            )
-            jac2p += jp * weights2[0]
+        if dof2_0 == da and weights2[0] != 0.0:
+          jp, jr = support.jac_dof(
+            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_0, da, worldid
+          )
+          jac2p += jp * weights2[0]
+          if wp.static(nmaxcondim > 3):
             jac2r += jr * weights2[0]
-          if dof2_1 == da and weights2[1] != 0.0:
-            jp, jr = support.jac_dof(
-              body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_1, dofid, worldid
-            )
-            jac2p += jp * weights2[1]
+        if dof2_1 == da and weights2[1] != 0.0:
+          jp, jr = support.jac_dof(
+            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_1, da, worldid
+          )
+          jac2p += jp * weights2[1]
+          if wp.static(nmaxcondim > 3):
             jac2r += jr * weights2[1]
-          if dof2_2 == da and weights2[2] != 0.0:
-            jp, jr = support.jac_dof(
-              body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_2, dofid, worldid
-            )
-            jac2p += jp * weights2[2]
+        if dof2_2 == da and weights2[2] != 0.0:
+          jp, jr = support.jac_dof(
+            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_2, da, worldid
+          )
+          jac2p += jp * weights2[2]
+          if wp.static(nmaxcondim > 3):
             jac2r += jr * weights2[2]
-          if dof2_3 == da and weights2[3] != 0.0:
-            jp, jr = support.jac_dof(
-              body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_3, dofid, worldid
-            )
-            jac2p += jp * weights2[3]
+        if dof2_3 == da and weights2[3] != 0.0:
+          jp, jr = support.jac_dof(
+            body_parentid, body_rootid, dof_bodyid, body_isdofancestor, subtree_com_in, cdof_in, con_pos, b2_3, da, worldid
+          )
+          jac2p += jp * weights2[3]
+          if wp.static(nmaxcondim > 3):
             jac2r += jr * weights2[3]
 
+        jacp_dif = jac2p - jac1p
+        jacr_dif = wp.vec3(0.0)
+        if wp.static(nmaxcondim > 3):
+          jacr_dif = jac2r - jac1r
+
+        if wp.static(has_1d_flex):
           dp_r0, dr_r0 = _rod_side_dof_jac_delta(
             body_rootid,
             body_isdofancestor,
             subtree_com_in,
             cdof_in,
             worldid,
-            dofid,
+            da,
             -1.0,
             con_pos,
             dof_tw0,
@@ -4813,7 +4827,7 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
             subtree_com_in,
             cdof_in,
             worldid,
-            dofid,
+            da,
             1.0,
             con_pos,
             dof_tw1,
@@ -4832,70 +4846,59 @@ def _efc_contact_jac_sparse_flex(cone_type: types.ConeType):
             rt_cross_r1,
             rg_psi1,
           )
+          jacp_dif += dp_r0 + dp_r1
+          if wp.static(nmaxcondim > 3):
+            jacr_dif += dr_r0 + dr_r1
 
-          jacp_dif = jac2p - jac1p + dp_r0 + dp_r1
-          jacr_dif = jac2r - jac1r + dr_r0 + dr_r1
+        Jqvel = _scatter_sparse_col(
+          worldid,
+          condim,
+          rowadr0,
+          rownnz,
+          nnz,
+          da,
+          qvel_in[worldid, da],
+          jacp_dif,
+          jacr_dif,
+          frame_0,
+          frame_1,
+          frame_2,
+          fri,
+          Jqvel,
+          efc_J_colind_out,
+          efc_J_out,
+        )
+        nnz += 1
 
-          if wp.static(IS_ELLIPTIC):
-            J = float(0.0)
-            if dimid < 3:
-              frame_row = frame_in[conid, dimid]
-              for xyz in range(3):
-                J += frame_row[xyz] * jacp_dif[xyz]
-            else:
-              frame_row = frame_in[conid, dimid - 3]
-              for xyz in range(3):
-                J += frame_row[xyz] * jacr_dif[xyz]
-          else:
-            J = float(0.0)
-            Ji = float(0.0)
+        # Advance tree pointers.
+        if dof1_0 == da:
+          dof1_0 = dof_parentid[dof1_0]
+        if dof1_1 == da:
+          dof1_1 = dof_parentid[dof1_1]
+        if dof1_2 == da:
+          dof1_2 = dof_parentid[dof1_2]
+        if dof1_3 == da:
+          dof1_3 = dof_parentid[dof1_3]
+        da1 = wp.max(dof1_0, wp.max(dof1_1, wp.max(dof1_2, dof1_3)))
 
-            for xyz in range(3):
-              J += frame_0[xyz] * jacp_dif[xyz]
+        if dof2_0 == da:
+          dof2_0 = dof_parentid[dof2_0]
+        if dof2_1 == da:
+          dof2_1 = dof_parentid[dof2_1]
+        if dof2_2 == da:
+          dof2_2 = dof_parentid[dof2_2]
+        if dof2_3 == da:
+          dof2_3 = dof_parentid[dof2_3]
+        da2 = wp.max(dof2_0, wp.max(dof2_1, wp.max(dof2_2, dof2_3)))
 
-              if condim > 1:
-                if dimid2 < 3:
-                  Ji += frame_in[conid, dimid2][xyz] * jacp_dif[xyz]
-                else:
-                  Ji += frame_in[conid, dimid2 - 3][xyz] * jacr_dif[xyz]
+        da = wp.max(da1, da2)
 
-            if condim > 1:
-              if dimid % 2 == 0:
-                J += Ji * frii
-              else:
-                J -= Ji * frii
-
-          sparseid = rowadr + nnz
-          efc_J_colind_out[worldid, 0, sparseid] = dofid
-          efc_J_out[worldid, 0, sparseid] = J
-          nnz += 1
-          Jqvel += J * qvel_in[worldid, dofid]
-
-          # Advance tree pointers
-          if dof1_0 == da:
-            dof1_0 = dof_parentid[dof1_0]
-          if dof1_1 == da:
-            dof1_1 = dof_parentid[dof1_1]
-          if dof1_2 == da:
-            dof1_2 = dof_parentid[dof1_2]
-          if dof1_3 == da:
-            dof1_3 = dof_parentid[dof1_3]
-          da1 = wp.max(dof1_0, wp.max(dof1_1, wp.max(dof1_2, dof1_3)))
-
-          if dof2_0 == da:
-            dof2_0 = dof_parentid[dof2_0]
-          if dof2_1 == da:
-            dof2_1 = dof_parentid[dof2_1]
-          if dof2_2 == da:
-            dof2_2 = dof_parentid[dof2_2]
-          if dof2_3 == da:
-            dof2_3 = dof_parentid[dof2_3]
-          da2 = wp.max(dof2_0, wp.max(dof2_1, wp.max(dof2_2, dof2_3)))
-
-          da = wp.max(da1, da2)
-          dofid = da
-
-      efc_Jqvel_out[worldid, efcid] = Jqvel
+    if wp.static(IS_ELLIPTIC):
+      ndim = condim
+    else:
+      ndim = 1 if condim == 1 else 2 * (condim - 1)
+    for dimid in range(ndim):
+      efc_Jqvel_out[worldid, efcid0 + dimid] = Jqvel[dimid]
 
   return kernel
 
@@ -5096,7 +5099,7 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
 
 
 @cache_kernel
-def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int):
+def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcondim: int, has_1d_flex: bool):
   # one tile spans the DOFs (dense Jacobians have at most 60); without DOFs it still writes Jqvel
   TILE_SIZE = max(nv_pad, 1)
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -5132,18 +5135,14 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
     flex_elem_rodedge: wp.array[wp.vec2i],
     flex_vert_rodelem: wp.array[int],
     # Data in:
-    ne_in: wp.array[int],
-    nf_in: wp.array[int],
-    nl_in: wp.array[int],
-    nefc_in: wp.array[int],
     qvel_in: wp.array2d[float],
     plastic_in: wp.array2d[float],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
     flexvert_xpos_in: wp.array2d[wp.vec3],
     contact_efc_address_in: wp.array2d[int],
-    efc_id_in: wp.array2d[int],
-    njmax_in: int,
+    naconmax_in: int,
+    nacon_in: wp.array[int],
     # In:
     dist_in: wp.array[float],
     condim_in: wp.array[int],
@@ -5154,185 +5153,178 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
     pos_in: wp.array[wp.vec3],
     frame_in: wp.array2d[wp.vec3],
     friction_in: wp.array2d[float],
+    worldid_in: wp.array[int],
+    ncontact_per_pass: int,
     # Data out:
     efc_J_out: wp.array3d[float],
     efc_Jqvel_out: wp.array2d[float],
   ):
-    worldid = wp.tid()
-
-    cdof_tile = wp.tile_load(cdof_in[worldid], shape=TILE_SIZE, bounds_check=True)
-    qvel_tile = wp.tile_load(qvel_in[worldid], shape=TILE_SIZE, bounds_check=True)
+    tid = wp.tid()
     tid_tile = wp.tile_arange(TILE_SIZE, dtype=int)
+    nacon = wp.min(nacon_in[0], naconmax_in)
 
-    efcid_start = ne_in[worldid] + nf_in[worldid] + nl_in[worldid]
-    efcid_end = wp.min(nefc_in[worldid], njmax_in)
-
-    prev_conid = int(-1)
-    condim = int(0)
-
-    for efcid in range(efcid_start, efcid_end):
-      conid = efc_id_in[worldid, efcid]
-      if conid < 0:
-        wp.tile_store(efc_J_out[worldid, efcid], wp.tile_zeros(shape=TILE_SIZE, dtype=float), bounds_check=True)
+    for conid in range(tid, nacon, ncontact_per_pass):
+      first_efcid = contact_efc_address_in[conid, 0]
+      if first_efcid < 0:
         continue
 
-      # Recompute per-contact data only when contact changes
-      if conid != prev_conid:
-        prev_conid = conid
-        condim = condim_in[conid]
-        first_efcid = contact_efc_address_in[conid, 0]
+      worldid = worldid_in[conid]
+      condim = condim_in[conid]
+      cdof_tile = wp.tile_load(cdof_in[worldid], shape=TILE_SIZE, bounds_check=True)
+      qvel_tile = wp.tile_load(qvel_in[worldid], shape=TILE_SIZE, bounds_check=True)
 
-        geom = geom_in[conid]
-        flex = flex_in[conid]
-        elem = elem_in[conid]
-        vert = vert_in[conid]
-        con_pos = pos_in[conid]
+      geom = geom_in[conid]
+      flex = flex_in[conid]
+      elem = elem_in[conid]
+      vert = vert_in[conid]
+      con_pos = pos_in[conid]
 
-        body_ids1, weights1 = support.contact_bodies_and_weights(
-          jnt_bodyid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          conid,
-          0,
-          geom,
-          flex,
-          elem,
-          vert,
-          con_pos,
-          worldid,
-        )
-        body_ids2, weights2 = support.contact_bodies_and_weights(
-          jnt_bodyid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          conid,
-          1,
-          geom,
-          flex,
-          elem,
-          vert,
-          con_pos,
-          worldid,
-        )
+      body_ids1, weights1 = support.contact_bodies_and_weights(
+        jnt_bodyid,
+        geom_bodyid,
+        flex_dim,
+        flex_interp,
+        flex_cellnum,
+        flex_celladr,
+        flex_nodeadr,
+        flex_vertadr,
+        flex_elemadr,
+        flex_elemnum,
+        flex_elemdataadr,
+        flex_nodebodyid,
+        flex_vertbodyid,
+        flex_cellempty,
+        flex_elem,
+        flex_vert0,
+        flex_rod_has_twist,
+        flex_rod_edgeadr,
+        flex_rod_edgenum,
+        flex_rodedge_jnt,
+        flex_elem_rodedge,
+        flex_vert_rodelem,
+        flexvert_xpos_in,
+        conid,
+        0,
+        geom,
+        flex,
+        elem,
+        vert,
+        con_pos,
+        worldid,
+      )
+      body_ids2, weights2 = support.contact_bodies_and_weights(
+        jnt_bodyid,
+        geom_bodyid,
+        flex_dim,
+        flex_interp,
+        flex_cellnum,
+        flex_celladr,
+        flex_nodeadr,
+        flex_vertadr,
+        flex_elemadr,
+        flex_elemnum,
+        flex_elemdataadr,
+        flex_nodebodyid,
+        flex_vertbodyid,
+        flex_cellempty,
+        flex_elem,
+        flex_vert0,
+        flex_rod_has_twist,
+        flex_rod_edgeadr,
+        flex_rod_edgenum,
+        flex_rodedge_jnt,
+        flex_elem_rodedge,
+        flex_vert_rodelem,
+        flexvert_xpos_in,
+        conid,
+        1,
+        geom,
+        flex,
+        elem,
+        vert,
+        con_pos,
+        worldid,
+      )
 
-        b1_0 = body_ids1[0]
-        b1_1 = body_ids1[1]
-        b1_2 = body_ids1[2]
-        b1_3 = body_ids1[3]
+      b1_0 = body_ids1[0]
+      b1_1 = body_ids1[1]
+      b1_2 = body_ids1[2]
+      b1_3 = body_ids1[3]
 
-        b2_0 = body_ids2[0]
-        b2_1 = body_ids2[1]
-        b2_2 = body_ids2[2]
-        b2_3 = body_ids2[3]
+      b2_0 = body_ids2[0]
+      b2_1 = body_ids2[1]
+      b2_2 = body_ids2[2]
+      b2_3 = body_ids2[3]
 
-        # Weighted jacp for side 1
-        jacp1_tile = wp.tile_map(
+      # Weighted jacp for side 1
+      jacp1_tile = wp.tile_map(
+        support._compute_jacp,
+        cdof_tile,
+        con_pos - subtree_com_in[worldid, body_rootid[b1_0]],
+        wp.tile_load(body_isdofancestor[b1_0], shape=TILE_SIZE, bounds_check=True),
+      )
+      jacp1_tile = wp.tile_map(wp.mul, jacp1_tile, weights1[0])
+      if b1_1 >= 0 and weights1[1] != 0.0:
+        t_jacp = wp.tile_map(
           support._compute_jacp,
           cdof_tile,
-          con_pos - subtree_com_in[worldid, body_rootid[b1_0]],
-          wp.tile_load(body_isdofancestor[b1_0], shape=TILE_SIZE, bounds_check=True),
+          con_pos - subtree_com_in[worldid, body_rootid[b1_1]],
+          wp.tile_load(body_isdofancestor[b1_1], shape=TILE_SIZE, bounds_check=True),
         )
-        jacp1_tile = wp.tile_map(wp.mul, jacp1_tile, weights1[0])
-        if b1_1 >= 0 and weights1[1] != 0.0:
-          t_jacp = wp.tile_map(
-            support._compute_jacp,
-            cdof_tile,
-            con_pos - subtree_com_in[worldid, body_rootid[b1_1]],
-            wp.tile_load(body_isdofancestor[b1_1], shape=TILE_SIZE, bounds_check=True),
-          )
-          jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[1]))
-        if b1_2 >= 0 and weights1[2] != 0.0:
-          t_jacp = wp.tile_map(
-            support._compute_jacp,
-            cdof_tile,
-            con_pos - subtree_com_in[worldid, body_rootid[b1_2]],
-            wp.tile_load(body_isdofancestor[b1_2], shape=TILE_SIZE, bounds_check=True),
-          )
-          jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[2]))
-        if b1_3 >= 0 and weights1[3] != 0.0:
-          t_jacp = wp.tile_map(
-            support._compute_jacp,
-            cdof_tile,
-            con_pos - subtree_com_in[worldid, body_rootid[b1_3]],
-            wp.tile_load(body_isdofancestor[b1_3], shape=TILE_SIZE, bounds_check=True),
-          )
-          jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[3]))
-
-        # Weighted jacp for side 2
-        jacp2_tile = wp.tile_map(
+        jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[1]))
+      if b1_2 >= 0 and weights1[2] != 0.0:
+        t_jacp = wp.tile_map(
           support._compute_jacp,
           cdof_tile,
-          con_pos - subtree_com_in[worldid, body_rootid[b2_0]],
-          wp.tile_load(body_isdofancestor[b2_0], shape=TILE_SIZE, bounds_check=True),
+          con_pos - subtree_com_in[worldid, body_rootid[b1_2]],
+          wp.tile_load(body_isdofancestor[b1_2], shape=TILE_SIZE, bounds_check=True),
         )
-        jacp2_tile = wp.tile_map(wp.mul, jacp2_tile, weights2[0])
-        if b2_1 >= 0 and weights2[1] != 0.0:
-          t_jacp = wp.tile_map(
-            support._compute_jacp,
-            cdof_tile,
-            con_pos - subtree_com_in[worldid, body_rootid[b2_1]],
-            wp.tile_load(body_isdofancestor[b2_1], shape=TILE_SIZE, bounds_check=True),
-          )
-          jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[1]))
-        if b2_2 >= 0 and weights2[2] != 0.0:
-          t_jacp = wp.tile_map(
-            support._compute_jacp,
-            cdof_tile,
-            con_pos - subtree_com_in[worldid, body_rootid[b2_2]],
-            wp.tile_load(body_isdofancestor[b2_2], shape=TILE_SIZE, bounds_check=True),
-          )
-          jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[2]))
-        if b2_3 >= 0 and weights2[3] != 0.0:
-          t_jacp = wp.tile_map(
-            support._compute_jacp,
-            cdof_tile,
-            con_pos - subtree_com_in[worldid, body_rootid[b2_3]],
-            wp.tile_load(body_isdofancestor[b2_3], shape=TILE_SIZE, bounds_check=True),
-          )
-          jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[3]))
+        jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[2]))
+      if b1_3 >= 0 and weights1[3] != 0.0:
+        t_jacp = wp.tile_map(
+          support._compute_jacp,
+          cdof_tile,
+          con_pos - subtree_com_in[worldid, body_rootid[b1_3]],
+          wp.tile_load(body_isdofancestor[b1_3], shape=TILE_SIZE, bounds_check=True),
+        )
+        jacp1_tile = wp.tile_map(wp.add, jacp1_tile, wp.tile_map(wp.mul, t_jacp, weights1[3]))
 
-        jacp_dif_tile = wp.tile_map(wp.sub, jacp2_tile, jacp1_tile)
+      # Weighted jacp for side 2
+      jacp2_tile = wp.tile_map(
+        support._compute_jacp,
+        cdof_tile,
+        con_pos - subtree_com_in[worldid, body_rootid[b2_0]],
+        wp.tile_load(body_isdofancestor[b2_0], shape=TILE_SIZE, bounds_check=True),
+      )
+      jacp2_tile = wp.tile_map(wp.mul, jacp2_tile, weights2[0])
+      if b2_1 >= 0 and weights2[1] != 0.0:
+        t_jacp = wp.tile_map(
+          support._compute_jacp,
+          cdof_tile,
+          con_pos - subtree_com_in[worldid, body_rootid[b2_1]],
+          wp.tile_load(body_isdofancestor[b2_1], shape=TILE_SIZE, bounds_check=True),
+        )
+        jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[1]))
+      if b2_2 >= 0 and weights2[2] != 0.0:
+        t_jacp = wp.tile_map(
+          support._compute_jacp,
+          cdof_tile,
+          con_pos - subtree_com_in[worldid, body_rootid[b2_2]],
+          wp.tile_load(body_isdofancestor[b2_2], shape=TILE_SIZE, bounds_check=True),
+        )
+        jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[2]))
+      if b2_3 >= 0 and weights2[3] != 0.0:
+        t_jacp = wp.tile_map(
+          support._compute_jacp,
+          cdof_tile,
+          con_pos - subtree_com_in[worldid, body_rootid[b2_3]],
+          wp.tile_load(body_isdofancestor[b2_3], shape=TILE_SIZE, bounds_check=True),
+        )
+        jacp2_tile = wp.tile_map(wp.add, jacp2_tile, wp.tile_map(wp.mul, t_jacp, weights2[3]))
 
+      jacp_dif_tile = wp.tile_map(wp.sub, jacp2_tile, jacp1_tile)
+
+      if wp.static(nmaxcondim > 3):
         # Weighted jacr for side 1
         jacr1_tile = wp.tile_map(
           support._compute_jacr,
@@ -5393,6 +5385,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
 
         jacr_dif_tile = wp.tile_map(wp.sub, jacr2_tile, jacr1_tile)
 
+      if wp.static(has_1d_flex):
         con_dist = dist_in[conid]
         con_normal = frame_in[conid, 0]
         for side_rod in range(2):
@@ -5446,11 +5439,12 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
               jacp_dif_tile,
               wp.tile_map(_tile_rod_twist_jac, tid_tile, dof_tw, dp_tw),
             )
-            jacr_dif_tile = wp.tile_map(
-              wp.add,
-              jacr_dif_tile,
-              wp.tile_map(_tile_rod_twist_jac, tid_tile, dof_tw, dr_tw),
-            )
+            if wp.static(nmaxcondim > 3):
+              jacr_dif_tile = wp.tile_map(
+                wp.add,
+                jacr_dif_tile,
+                wp.tile_map(_tile_rod_twist_jac, tid_tile, dof_tw, dr_tw),
+              )
           if active_rod:
             rsgn = 1.0 if side_rod == 1 else -1.0
             for k_end in range(2):
@@ -5483,71 +5477,77 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
                   jacp_dif_tile,
                   wp.tile_map(_tile_rod_jacp, jv_tile, ang_tile, M_p, arm_s),
                 )
-                t_s = (sgn_esgn * rinv_le) * rt
-                M_psi = wp.outer(rt, sgn_esgn * rg_psi)
-                jacr_dif_tile = wp.tile_map(
-                  wp.add,
-                  jacr_dif_tile,
-                  wp.tile_map(
-                    _tile_rod_jacr,
-                    jv_tile,
-                    ang_tile,
-                    t_s,
-                    M_psi,
-                    sgn_wk,
-                  ),
-                )
-
-        if not wp.static(IS_ELLIPTIC):
-          frame_0 = frame_in[conid, 0]
-          Ji_0p_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_0)
-
-          if condim > 1:
-            Ji_0r_tile = wp.tile_map(wp.dot, jacr_dif_tile, frame_0)
-            frame_1 = frame_in[conid, 1]
-            Ji_1p_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_1)
-            Ji_1r_tile = wp.tile_map(wp.dot, jacr_dif_tile, frame_1)
-            frame_2 = frame_in[conid, 2]
-            Ji_2p_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_2)
-            Ji_2r_tile = wp.tile_map(wp.dot, jacr_dif_tile, frame_2)
+                if wp.static(nmaxcondim > 3):
+                  t_s = (sgn_esgn * rinv_le) * rt
+                  M_psi = wp.outer(rt, sgn_esgn * rg_psi)
+                  jacr_dif_tile = wp.tile_map(
+                    wp.add,
+                    jacr_dif_tile,
+                    wp.tile_map(
+                      _tile_rod_jacr,
+                      jv_tile,
+                      ang_tile,
+                      t_s,
+                      M_psi,
+                      sgn_wk,
+                    ),
+                  )
 
       if wp.static(IS_ELLIPTIC):
-        dimid = efcid - first_efcid
-        if wp.static(nmaxcondim <= 3) or dimid < 3:
-          frame_idx = dimid
-        else:
-          frame_idx = dimid - 3
-
-        frame_row = frame_in[conid, frame_idx]
-
-        if wp.static(nmaxcondim <= 3) or dimid < 3:
-          J_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_row)
-        else:
-          J_tile = wp.tile_map(wp.dot, jacr_dif_tile, frame_row)
+        for dimid in range(condim):
+          efcid = first_efcid + dimid
+          if wp.static(nmaxcondim <= 3):
+            frame_row = frame_in[conid, dimid]
+            J_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_row)
+          elif dimid < 3:
+            frame_row = frame_in[conid, dimid]
+            J_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_row)
+          else:
+            frame_row = frame_in[conid, dimid - 3]
+            J_tile = wp.tile_map(wp.dot, jacr_dif_tile, frame_row)
+          wp.tile_store(efc_J_out[worldid, efcid], J_tile, bounds_check=True)
+          Jqvel_sum = wp.tile_reduce(wp.add, wp.tile_map(wp.mul, J_tile, qvel_tile))
+          wp.tile_store(efc_Jqvel_out[worldid], Jqvel_sum, offset=efcid)
       else:
-        J_tile = Ji_0p_tile
-        if wp.static(nmaxcondim > 1) and condim > 1:
-          dimid = efcid - first_efcid
-          dimid2 = dimid / 2 + 1
-          frii = friction_in[conid, dimid2 - 1]
-          frii_sign = frii * (1.0 - 2.0 * float(dimid & 1))
-
-          if dimid2 == 1:
-            J_tile = wp.tile_map(wp.add, J_tile, wp.tile_map(wp.mul, Ji_1p_tile, frii_sign))
-          elif dimid2 == 2:
-            J_tile = wp.tile_map(wp.add, J_tile, wp.tile_map(wp.mul, Ji_2p_tile, frii_sign))
-          elif wp.static(nmaxcondim > 3) and dimid2 == 3:
-            J_tile = wp.tile_map(wp.add, J_tile, wp.tile_map(wp.mul, Ji_0r_tile, frii_sign))
-          elif wp.static(nmaxcondim > 4) and dimid2 == 4:
-            J_tile = wp.tile_map(wp.add, J_tile, wp.tile_map(wp.mul, Ji_1r_tile, frii_sign))
-          elif wp.static(nmaxcondim > 4):
-            J_tile = wp.tile_map(wp.add, J_tile, wp.tile_map(wp.mul, Ji_2r_tile, frii_sign))
-
-      wp.tile_store(efc_J_out[worldid, efcid], J_tile, bounds_check=True)
-
-      Jqvel_tile = wp.tile_map(wp.mul, J_tile, qvel_tile)
-      Jqvel_sum = wp.tile_reduce(wp.add, Jqvel_tile)
-      wp.tile_store(efc_Jqvel_out[worldid], Jqvel_sum, offset=efcid)
+        frame_0 = frame_in[conid, 0]
+        Ji_0p_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_0)
+        if condim == 1:
+          wp.tile_store(efc_J_out[worldid, first_efcid], Ji_0p_tile, bounds_check=True)
+          Jqvel_sum = wp.tile_reduce(wp.add, wp.tile_map(wp.mul, Ji_0p_tile, qvel_tile))
+          wp.tile_store(efc_Jqvel_out[worldid], Jqvel_sum, offset=first_efcid)
+        elif wp.static(nmaxcondim > 1):
+          frame_1 = frame_in[conid, 1]
+          Ji_1p_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_1)
+          frame_2 = frame_in[conid, 2]
+          Ji_2p_tile = wp.tile_map(wp.dot, jacp_dif_tile, frame_2)
+          if wp.static(nmaxcondim > 3):
+            Ji_0r_tile = wp.tile_map(wp.dot, jacr_dif_tile, frame_0)
+          if wp.static(nmaxcondim > 4):
+            Ji_1r_tile = wp.tile_map(wp.dot, jacr_dif_tile, frame_1)
+            Ji_2r_tile = wp.tile_map(wp.dot, jacr_dif_tile, frame_2)
+          ndim = 2 * (condim - 1)
+          for dimid in range(ndim):
+            efcid = first_efcid + dimid
+            dimid2 = dimid / 2 + 1
+            frii = friction_in[conid, dimid2 - 1]
+            frii_sign = frii * (1.0 - 2.0 * float(dimid & 1))
+            if dimid2 == 1:
+              J_tile = wp.tile_map(wp.add, Ji_0p_tile, wp.tile_map(wp.mul, Ji_1p_tile, frii_sign))
+            elif dimid2 == 2:
+              J_tile = wp.tile_map(wp.add, Ji_0p_tile, wp.tile_map(wp.mul, Ji_2p_tile, frii_sign))
+            else:
+              J_tile = Ji_0p_tile
+              if wp.static(nmaxcondim > 3):
+                if dimid2 == 3:
+                  J_tile = wp.tile_map(wp.add, Ji_0p_tile, wp.tile_map(wp.mul, Ji_0r_tile, frii_sign))
+              if wp.static(nmaxcondim > 4):
+                if dimid2 == 4:
+                  J_tile = wp.tile_map(wp.add, Ji_0p_tile, wp.tile_map(wp.mul, Ji_1r_tile, frii_sign))
+                elif dimid2 == 5:
+                  J_tile = wp.tile_map(wp.add, Ji_0p_tile, wp.tile_map(wp.mul, Ji_2r_tile, frii_sign))
+            wp.tile_store(efc_J_out[worldid, efcid], J_tile, bounds_check=True)
+            Jqvel_sum = wp.tile_reduce(wp.add, wp.tile_map(wp.mul, J_tile, qvel_tile))
+            wp.tile_store(efc_Jqvel_out[worldid], Jqvel_sum, offset=efcid)
 
   return kernel
 
@@ -5788,7 +5788,12 @@ def _flex_interp_invweight(
 
 
 @cache_kernel
-def _efc_contact_update_flex(cone_type: types.ConeType, flg_adhesion: bool = False, is_discrete: bool = False):
+def _efc_contact_update_flex(
+  cone_type: types.ConeType,
+  flg_adhesion: bool = False,
+  is_discrete: bool = False,
+  has_flex_interp: bool = True,
+):
   IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -5851,7 +5856,7 @@ def _efc_contact_update_flex(cone_type: types.ConeType, flg_adhesion: bool = Fal
     efc_aref_out: wp.array2d[float],
     efc_frictionloss_out: wp.array2d[float],
   ):
-    conid, dimid = wp.tid()
+    conid = wp.tid()
 
     if conid >= nacon_in[0]:
       return
@@ -5859,21 +5864,11 @@ def _efc_contact_update_flex(cone_type: types.ConeType, flg_adhesion: bool = Fal
     if not (type_in[conid] & ContactType.CONSTRAINT):
       return
 
-    condim = condim_in[conid]
-
-    if wp.static(IS_ELLIPTIC):
-      if dimid > condim - 1:
-        return
-    else:
-      if condim == 1 and dimid > 0:
-        return
-      elif condim > 1 and dimid >= 2 * (condim - 1):
-        return
-
-    efcid = contact_efc_address_in[conid, dimid]
-    if efcid < 0:
+    efcid0 = contact_efc_address_in[conid, 0]
+    if efcid0 < 0:
       return
 
+    condim = condim_in[conid]
     worldid = worldid_in[conid]
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
     impratio_invsqrt = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
@@ -5886,244 +5881,173 @@ def _efc_contact_update_flex(cone_type: types.ConeType, flg_adhesion: bool = Fal
     elem = elem_in[conid]
     vert = vert_in[conid]
     con_pos = pos_in[conid]
-    Jqvel = efc_Jqvel_in[worldid, efcid]
 
     body_invweight0_id = worldid % body_invweight0.shape[0]
-    invweight1 = float(0.0)
+    invweight = float(0.0)
+    for side in range(2):
+      if geom[side] >= 0:
+        invweight += body_invweight0[body_invweight0_id, geom_bodyid[geom[side]]][0]
+      elif flex[side] >= 0:
+        f_side = flex[side]
+        is_interp_side = False
+        if wp.static(has_flex_interp):
+          if flex_interp[f_side] != 0:
+            is_interp_side = True
+            invweight += _flex_interp_invweight(
+              body_invweight0,
+              flex_dim,
+              flex_interp,
+              flex_cellnum,
+              flex_celladr,
+              flex_nodeadr,
+              flex_vertadr,
+              flex_elemdataadr,
+              flex_nodebodyid,
+              flex_cellempty,
+              flex_elem,
+              flex_vert0,
+              flexvert_xpos_in,
+              worldid,
+              f_side,
+              elem[side],
+              vert[side],
+              con_pos,
+            )
+        if not is_interp_side:
+          body_ids, weights = support.contact_bodies_and_weights(
+            jnt_bodyid,
+            geom_bodyid,
+            flex_dim,
+            flex_interp,
+            flex_cellnum,
+            flex_celladr,
+            flex_nodeadr,
+            flex_vertadr,
+            flex_elemadr,
+            flex_elemnum,
+            flex_elemdataadr,
+            flex_nodebodyid,
+            flex_vertbodyid,
+            flex_cellempty,
+            flex_elem,
+            flex_vert0,
+            flex_rod_has_twist,
+            flex_rod_edgeadr,
+            flex_rod_edgenum,
+            flex_rodedge_jnt,
+            flex_elem_rodedge,
+            flex_vert_rodelem,
+            flexvert_xpos_in,
+            conid,
+            side,
+            geom,
+            flex,
+            elem,
+            vert,
+            con_pos,
+            worldid,
+          )
+          invweight += weights[0] * body_invweight0[body_invweight0_id, body_ids[0]][0]
+          if body_ids[1] >= 0:
+            invweight += weights[1] * body_invweight0[body_invweight0_id, body_ids[1]][0]
+          if body_ids[2] >= 0:
+            invweight += weights[2] * body_invweight0[body_invweight0_id, body_ids[2]][0]
+          if body_ids[3] >= 0:
+            invweight += weights[3] * body_invweight0[body_invweight0_id, body_ids[3]][0]
 
-    if geom[0] >= 0:
-      b1 = geom_bodyid[geom[0]]
-      invweight1 = body_invweight0[body_invweight0_id, b1][0]
-    elif flex[0] >= 0:
-      f1 = flex[0]
-      if flex_interp[f1] != 0:
-        invweight1 = _flex_interp_invweight(
-          body_invweight0,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flexvert_xpos_in,
-          worldid,
-          f1,
-          elem[0],
-          vert[0],
-          con_pos,
-        )
-      else:
-        body_ids, weights = support.contact_bodies_and_weights(
-          jnt_bodyid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          conid,
-          0,
-          geom,
-          flex,
-          elem,
-          vert,
-          con_pos,
-          worldid,
-        )
-        b0 = body_ids[0]
-        b1 = body_ids[1]
-        b2 = body_ids[2]
-        b3 = body_ids[3]
-        invweight1 = weights[0] * body_invweight0[body_invweight0_id, b0][0]
-        if b1 >= 0:
-          invweight1 += weights[1] * body_invweight0[body_invweight0_id, b1][0]
-        if b2 >= 0:
-          invweight1 += weights[2] * body_invweight0[body_invweight0_id, b2][0]
-        if b3 >= 0:
-          invweight1 += weights[3] * body_invweight0[body_invweight0_id, b3][0]
+    solref = solref_in[conid]
+    solimp = solimp_in[conid]
 
-    invweight2 = float(0.0)
-
-    if geom[1] >= 0:
-      b2 = geom_bodyid[geom[1]]
-      invweight2 = body_invweight0[body_invweight0_id, b2][0]
-    elif flex[1] >= 0:
-      f2 = flex[1]
-      if flex_interp[f2] != 0:
-        invweight2 = _flex_interp_invweight(
-          body_invweight0,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flexvert_xpos_in,
-          worldid,
-          f2,
-          elem[1],
-          vert[1],
-          con_pos,
-        )
-      else:
-        body_ids, weights = support.contact_bodies_and_weights(
-          jnt_bodyid,
-          geom_bodyid,
-          flex_dim,
-          flex_interp,
-          flex_cellnum,
-          flex_celladr,
-          flex_nodeadr,
-          flex_vertadr,
-          flex_elemadr,
-          flex_elemnum,
-          flex_elemdataadr,
-          flex_nodebodyid,
-          flex_vertbodyid,
-          flex_cellempty,
-          flex_elem,
-          flex_vert0,
-          flex_rod_has_twist,
-          flex_rod_edgeadr,
-          flex_rod_edgenum,
-          flex_rodedge_jnt,
-          flex_elem_rodedge,
-          flex_vert_rodelem,
-          flexvert_xpos_in,
-          conid,
-          1,
-          geom,
-          flex,
-          elem,
-          vert,
-          con_pos,
-          worldid,
-        )
-        b0 = body_ids[0]
-        b1 = body_ids[1]
-        b2 = body_ids[2]
-        b3 = body_ids[3]
-        invweight2 = weights[0] * body_invweight0[body_invweight0_id, b0][0]
-        if b1 >= 0:
-          invweight2 += weights[1] * body_invweight0[body_invweight0_id, b1][0]
-        if b2 >= 0:
-          invweight2 += weights[2] * body_invweight0[body_invweight0_id, b2][0]
-        if b3 >= 0:
-          invweight2 += weights[3] * body_invweight0[body_invweight0_id, b3][0]
-
-    invweight = invweight1 + invweight2
-
-    invweight_scale = 1.0
-    ref = solref_in[conid]
-    pos_aref = pos
-
+    friction = vec5(0.0)
+    fri0 = float(0.0)
+    b_fri = float(0.0)
+    f_fri = float(1.0)
+    impratio_inv = float(0.0)
     if wp.static(IS_ELLIPTIC):
-      if dimid > 0:
-        solreffriction = solreffriction_in[conid]
-
-        # non-normal directions use solreffriction (if non-zero)
-        if solreffriction[0] or solreffriction[1]:
-          ref = solreffriction
-
-        invweight_scale = impratio_invsqrt * impratio_invsqrt
-        friction = friction_in[conid]
-
-        if dimid > 1:
-          fri0 = friction[0]
-          frii = friction[dimid - 1]
-          fri = fri0 * fri0 / (frii * frii)
-          invweight_scale *= fri
-
-        pos_aref = 0.0
-    else:
+      ndim = condim
+      efc_type = ConstraintType.CONTACT_FRICTIONLESS if condim == 1 else ConstraintType.CONTACT_ELLIPTIC
       if condim > 1:
+        solreffriction = solreffriction_in[conid]
         friction = friction_in[conid]
         fri0 = friction[0]
+        ref_fri = solreffriction if (solreffriction[0] or solreffriction[1]) else solref
+        b_fri = _contact_kbimp(opt_disableflags, timestep, ref_fri, solimp, pos, is_discrete)[1]
+        f_fri = 1.0 + timestep * b_fri if wp.static(is_discrete) else 1.0
+        impratio_inv = impratio_invsqrt * impratio_invsqrt
+    else:
+      if condim == 1:
+        ndim = 1
+        efc_type = ConstraintType.CONTACT_FRICTIONLESS
+      else:
+        ndim = 2 * (condim - 1)
+        efc_type = ConstraintType.CONTACT_PYRAMIDAL
+        fri0 = friction_in[conid][0]
         invweight = invweight + fri0 * fri0 * invweight
         invweight = invweight * 2.0 * fri0 * fri0 * impratio_invsqrt * impratio_invsqrt
 
-    if condim == 1:
-      efc_type = ConstraintType.CONTACT_FRICTIONLESS
-    elif wp.static(IS_ELLIPTIC):
-      efc_type = ConstraintType.CONTACT_ELLIPTIC
-    else:
-      efc_type = ConstraintType.CONTACT_PYRAMIDAL
-
-    row_disableflags = opt_disableflags
-    if wp.static(IS_ELLIPTIC and is_discrete):
-      if dimid > 0:
-        row_disableflags = opt_disableflags | DisableBit.REFSAFE
-
-    _efc_row(
-      row_disableflags,
-      worldid,
-      timestep,
-      efcid,
-      pos_aref,
-      pos,
-      invweight,
-      solref_in[conid],
-      solimp_in[conid],
-      includemargin,
-      Jqvel,
-      0.0,
-      efc_type,
-      conid,
-      is_discrete,
-      0.0,
-      efc_type_out,
-      efc_id_out,
-      efc_pos_out,
-      efc_margin_out,
-      efc_D_out,
-      efc_vel_out,
-      efc_aref_out,
-      efc_frictionloss_out,
-    )
-
-    if wp.static(IS_ELLIPTIC):
-      if dimid > 0:
-        # Preserve elliptic friction ratios after _efc_row floors normal regularization.
-        efc_D_out[worldid, efcid] /= invweight_scale
-
-        b_fri = _contact_kbimp(opt_disableflags, timestep, ref, solimp_in[conid], pos, is_discrete)[1]
-        f_fri = 1.0 + timestep * b_fri if is_discrete else 1.0
-        efc_aref_out[worldid, efcid] = -b_fri * Jqvel / f_fri
-
+    adhesion = float(0.0)
     if wp.static(flg_adhesion):
-      if adhesion_in[conid] != 0.0 and (dimid == 0 or not wp.static(IS_ELLIPTIC)):
-        efc_D = efc_D_out[worldid, efcid]
-        if efc_D > 0.0:
-          adhesion = adhesion_in[conid]
-          if not wp.static(IS_ELLIPTIC) and condim > 1:
-            adhesion = adhesion / float(2 * (condim - 1))
-          efc_aref_out[worldid, efcid] += (1.0 / efc_D) * adhesion
+      adhesion = adhesion_in[conid]
+      if wp.static(not IS_ELLIPTIC):
+        if condim > 1:
+          adhesion = adhesion / float(ndim)
+
+    for dimid in range(ndim):
+      efcid = efcid0 + dimid
+      Jqvel = efc_Jqvel_in[worldid, efcid]
+      pos_aref = pos
+      row_disableflags = opt_disableflags
+      if wp.static(IS_ELLIPTIC):
+        if dimid > 0:
+          pos_aref = 0.0
+          if wp.static(is_discrete):
+            row_disableflags = opt_disableflags | DisableBit.REFSAFE
+
+      _efc_row(
+        row_disableflags,
+        worldid,
+        timestep,
+        efcid,
+        pos_aref,
+        pos,
+        invweight,
+        solref,
+        solimp,
+        includemargin,
+        Jqvel,
+        0.0,
+        efc_type,
+        conid,
+        is_discrete,
+        0.0,
+        efc_type_out,
+        efc_id_out,
+        efc_pos_out,
+        efc_margin_out,
+        efc_D_out,
+        efc_vel_out,
+        efc_aref_out,
+        efc_frictionloss_out,
+      )
+
+      if wp.static(IS_ELLIPTIC):
+        if dimid > 0:
+          invweight_scale = impratio_inv
+          if dimid > 1:
+            frii = friction[dimid - 1]
+            invweight_scale *= (fri0 * fri0) / (frii * frii)
+          # Preserve elliptic friction ratios after _efc_row floors normal regularization.
+          efc_D_out[worldid, efcid] /= invweight_scale
+          efc_aref_out[worldid, efcid] = -b_fri * Jqvel / f_fri
+      if wp.static(flg_adhesion):
+        if adhesion != 0.0:
+          efc_D = efc_D_out[worldid, efcid]
+          if efc_D > 0.0:
+            if wp.static(IS_ELLIPTIC):
+              if dimid == 0:
+                efc_aref_out[worldid, efcid] += (1.0 / efc_D) * adhesion
+            else:
+              efc_aref_out[worldid, efcid] += (1.0 / efc_D) * adhesion
 
   return kernel
 
@@ -6853,7 +6777,7 @@ def _make_rows(
       flg_speculative = speculative_enabled(m)
       if has_flex:
         wp.launch(
-          _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative),
+          _efc_contact_init_flex(m.opt.cone, m.is_sparse, newton, m.flg_adhesion, flg_speculative, m.nflexnode > 0),
           dim=d.naconmax,
           inputs=[
             m.body_parentid,
@@ -6909,6 +6833,7 @@ def _make_rows(
             d.efc.jtdaj_nblock,
             d.efc.J_rownnz,
             d.efc.J_rowadr,
+            d.efc.J,
             d.efc.D,
             d.efc.aref,
             efc_nnz,
@@ -6956,11 +6881,14 @@ def _make_rows(
         )
 
       det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
+      # Grid-stride contact pass sizing shared by sparse rigid and dense flex Jacobian kernels.
+      ncontact_per_pass = min(d.naconmax, 1024 * d.nacon.device.sm_count) if d.nacon.device.is_cuda else d.naconmax
+      ncontact_stride = max(ncontact_per_pass, 1)
       if m.is_sparse:
         if has_flex:
           wp.launch(
-            _efc_contact_jac_sparse_flex(m.opt.cone),
-            dim=(d.naconmax, nmaxdim),
+            _efc_contact_jac_sparse_flex(m.opt.cone, int(m.nmaxcondim), bool(m.has_1d_flex), m.nflexnode > 0),
+            dim=d.naconmax,
             inputs=[
               m.body_parentid,
               m.body_rootid,
@@ -7022,12 +6950,6 @@ def _make_rows(
             ],
           )
         else:
-          # Loop over the active contacts with a GPU-sized grid rather than launching naconmax
-          # threads; several waves, since longer per-thread loops over contacts are slower.
-          ncontact_per_pass = d.naconmax
-          if wp.get_device().is_cuda:
-            ncontact_per_pass = min(ncontact_per_pass, 1024 * wp.get_device().sm_count)
-          ncontact_stride = max(ncontact_per_pass, 1)
           max_records = ((d.naconmax + ncontact_stride - 1) // ncontact_stride) * nmaxdim if det_atomics else 0
           wp.launch(
             _efc_contact_jac_sparse(m.opt.cone, nmaxdim, max_records, det_atomics),
@@ -7054,7 +6976,7 @@ def _make_rows(
               contact_frame_2d,
               contact_friction_2d,
               d.contact.worldid,
-              ncontact_per_pass,
+              ncontact_stride,
             ],
             outputs=[
               d.efc.J_colind,
@@ -7102,8 +7024,8 @@ def _make_rows(
       else:
         if has_flex:
           wp.launch_tiled(
-            _efc_contact_jac_dense_flex(m.nv_pad, m.opt.cone, int(m.nmaxcondim)),
-            dim=d.nworld,
+            _efc_contact_jac_dense_flex(m.nv_pad, m.opt.cone, int(m.nmaxcondim), bool(m.has_1d_flex)),
+            dim=ncontact_per_pass,
             inputs=[
               m.body_rootid,
               m.jnt_dofadr,
@@ -7132,18 +7054,14 @@ def _make_rows(
               m.flex_rodedge_jnt,
               m.flex_elem_rodedge,
               m.flex_vert_rodelem,
-              d.ne,
-              d.nf,
-              d.nl,
-              d.nefc,
               d.qvel,
               d.plastic,
               d.subtree_com,
               d.cdof,
               d.flexvert_xpos,
               d.contact.efc_address,
-              d.efc.id,
-              d.njmax,
+              d.naconmax,
+              d.nacon,
               d.contact.dist,
               d.contact.dim,
               d.contact.geom,
@@ -7153,6 +7071,8 @@ def _make_rows(
               d.contact.pos,
               contact_frame_2d,
               contact_friction_2d,
+              d.contact.worldid,
+              ncontact_stride,
             ],
             outputs=[
               d.efc.J,
@@ -7221,8 +7141,8 @@ def _make_rows(
 
       if has_flex:
         wp.launch(
-          _efc_contact_update_flex(m.opt.cone, m.flg_adhesion, is_discrete),
-          dim=(d.naconmax, nmaxdim),
+          _efc_contact_update_flex(m.opt.cone, m.flg_adhesion, is_discrete, m.nflexnode > 0),
+          dim=d.naconmax,
           inputs=[
             m.opt.timestep,
             m.opt.disableflags,

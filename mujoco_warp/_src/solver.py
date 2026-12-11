@@ -2456,9 +2456,23 @@ def _solve_skip_empty_efc(
     wp.atomic_sub(nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
 
 
+def _cg_diag_prec(m: types.Model, d: types.Data, ctx: SolverContext) -> Optional[wp.array]:
+  """Returns the diagonal preconditioner array when CG preconditioning is purely diagonal."""
+  if m.opt.solver != types.SolverType.CG or (m.opt.enableflags & types.EnableBit.SLEEP):
+    return None
+  if m.opt.integrator != types.IntegratorType.DISCRETE:
+    return d.qLDiagInv if d.qLD.shape[1] == 0 else None
+  if d.qHLD.shape[1] > 0 or m.efm_chol_active or m.nflexrodedge > 0 or m.nflexrodhinge > 0:
+    return None
+  if m.nefmK > 0 and m.nefmdof > 0:
+    return ctx.tw_diag if 3 * m.nefmdof == m.nv else None
+  return d.qHDiagInv
+
+
 @cache_kernel
-def _solve_init_search_cg_tiled(proximal: bool = False):
+def _solve_init_search_cg_tiled(proximal: bool = False, fused_diag: bool = False):
   PROXIMAL = proximal
+  FUSED_DIAG = fused_diag
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -2466,11 +2480,17 @@ def _solve_init_search_cg_tiled(proximal: bool = False):
     nv: int,
     opt_tolerance: wp.array[float],
     opt_integrator: int,
+    # Data in:
+    qfrc_smooth_in: wp.array2d[float],
+    qfrc_constraint_in: wp.array2d[float],
+    efc_Ma_in: wp.array2d[float],
     # In:
     ctx_inertia_scale_in: wp.array[float],
-    ctx_grad_in: wp.array2d[float],
-    ctx_Mgrad_in: wp.array2d[float],
+    diag_prec_in: wp.array2d[float],
     # Out:
+    ctx_grad_out: wp.array2d[float],
+    ctx_grad_dot_out: wp.array[float],
+    ctx_Mgrad_out: wp.array2d[float],
     ctx_search_out: wp.array2d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_prev_grad_out: wp.array2d[float],
@@ -2489,8 +2509,14 @@ def _solve_init_search_cg_tiled(proximal: bool = False):
     BLOCK_DIM = wp.block_dim()
 
     for dofid in range(tid, nv, BLOCK_DIM):
-      grad = ctx_grad_in[worldid, dofid]
-      mgrad = ctx_Mgrad_in[worldid, dofid]
+      if wp.static(FUSED_DIAG):
+        grad = efc_Ma_in[worldid, dofid] - qfrc_smooth_in[worldid, dofid] - qfrc_constraint_in[worldid, dofid]
+        mgrad = diag_prec_in[worldid, dofid] * grad
+        ctx_grad_out[worldid, dofid] = grad
+        ctx_Mgrad_out[worldid, dofid] = mgrad
+      else:
+        grad = ctx_grad_out[worldid, dofid]
+        mgrad = ctx_Mgrad_out[worldid, dofid]
       search = -1.0 * mgrad
       ctx_search_out[worldid, dofid] = search
       local_sums += wp.vec3(search * search, grad * mgrad, grad * grad)
@@ -2502,6 +2528,8 @@ def _solve_init_search_cg_tiled(proximal: bool = False):
 
     if tid == 0:
       ctx_search_dot_out[worldid] = sums[0]
+      if wp.static(FUSED_DIAG):
+        ctx_grad_dot_out[worldid] = sums[2]
       opt_tol = opt_tolerance[worldid % opt_tolerance.shape[0]]
       scale = ctx_inertia_scale_in[worldid]
       gap = wp.max(0.0, 0.5 * scale * sums[1])
@@ -6977,10 +7005,15 @@ def use_eff_solve_newton(m: types.Model, d: types.Data, has_efm_con: bool = Fals
     and (
       has_efm_con
       or (passive.flex_passive_contact(m) and d.naconmax > 0)
-      or (m.has_2d_flex and m.nefmK > 0 and not m.efm_prec_exact and not m.efm_chol_active and not m.M_tile_full)
+      or (
+        m.nefmK > 0
+        and _has_passive(m)
+        and not m.efm_prec_exact
+        and not m.efm_chol_active
+        and (m.nv <= _SPARSE_BLOCK_CHOLESKY_DIM or (not m.M_tile_full and (m.has_2d_flex or d.nworld <= 16)))
+      )
     )
-    and not m.has_non_simple_flex
-    and m.flex_interp_assemblable
+    and (m.efm_general_csr or (not m.has_non_simple_flex and m.flex_interp_assemblable))
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and m.nv > 0
   )
@@ -8059,10 +8092,13 @@ def _update_gradient_incremental(
 
 
 @cache_kernel
-def _solve_search_update_cg_tiled(warn_overflow: int, proximal: bool = False, record_iter_overflow: bool = True):
+def _solve_search_update_cg_tiled(
+  warn_overflow: int, proximal: bool = False, record_iter_overflow: bool = True, fused_diag: bool = False
+):
   WARN_OVERFLOW = warn_overflow
   PROXIMAL = proximal
   RECORD_ITER_OVERFLOW = record_iter_overflow
+  FUSED_DIAG = fused_diag
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -8070,20 +8106,25 @@ def _solve_search_update_cg_tiled(warn_overflow: int, proximal: bool = False, re
     nv: int,
     opt_tolerance: wp.array[float],
     opt_iterations: int,
+    # Data in:
+    qfrc_smooth_in: wp.array2d[float],
+    qfrc_constraint_in: wp.array2d[float],
+    efc_Ma_in: wp.array2d[float],
     # In:
     ctx_inertia_scale_in: wp.array[float],
-    ctx_grad_in: wp.array2d[float],
-    ctx_Mgrad_in: wp.array2d[float],
     ctx_prev_grad_in: wp.array2d[float],
     ctx_prev_Mgrad_in: wp.array2d[float],
     ctx_search_in: wp.array2d[float],
     ctx_improvement_in: wp.array[float],
     ctx_alpha_in: wp.array[float],
     ctx_done_in: wp.array[bool],
+    diag_prec_in: wp.array2d[float],
     # Data out:
     solver_niter_out: wp.array[int],
     overflow_out: wp.array[int],
     # Out:
+    ctx_grad_out: wp.array2d[float],
+    ctx_Mgrad_out: wp.array2d[float],
     ctx_search_out: wp.array2d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_prev_grad_out: wp.array2d[float],
@@ -8102,8 +8143,14 @@ def _solve_search_update_cg_tiled(warn_overflow: int, proximal: bool = False, re
     # Hager-Zhang: d' * y, y' * M * y, y' * Mgrad, d' * grad, and grad' * grad
     local_sums = types.vec5(0.0)
     for dofid in range(tid, nv, BLOCK_DIM):
-      grad = ctx_grad_in[worldid, dofid]
-      Mgrad = ctx_Mgrad_in[worldid, dofid]
+      if wp.static(FUSED_DIAG):
+        grad = efc_Ma_in[worldid, dofid] - qfrc_smooth_in[worldid, dofid] - qfrc_constraint_in[worldid, dofid]
+        Mgrad = diag_prec_in[worldid, dofid] * grad
+        ctx_grad_out[worldid, dofid] = grad
+        ctx_Mgrad_out[worldid, dofid] = Mgrad
+      else:
+        grad = ctx_grad_out[worldid, dofid]
+        Mgrad = ctx_Mgrad_out[worldid, dofid]
       graddif = grad - ctx_prev_grad_in[worldid, dofid]
       mgraddif = Mgrad - ctx_prev_Mgrad_in[worldid, dofid]
       search = ctx_search_in[worldid, dofid]
@@ -8162,13 +8209,13 @@ def _solve_search_update_cg_tiled(warn_overflow: int, proximal: bool = False, re
 
     local_search_dot = float(0.0)
     for dofid in range(tid, nv, BLOCK_DIM):
-      mgrad = ctx_Mgrad_in[worldid, dofid]
+      mgrad = ctx_Mgrad_out[worldid, dofid]
       search = -1.0 * mgrad + beta * ctx_search_in[worldid, dofid]
 
       ctx_search_out[worldid, dofid] = search
       local_search_dot += search * search
 
-      ctx_prev_grad_out[worldid, dofid] = ctx_grad_in[worldid, dofid]
+      ctx_prev_grad_out[worldid, dofid] = ctx_grad_out[worldid, dofid]
       ctx_prev_Mgrad_out[worldid, dofid] = mgrad
 
     search_dot_sum = wp.tile_reduce(wp.add, wp.tile(local_search_dot, preserve_type=True))
@@ -9138,6 +9185,7 @@ def _solver_iteration(
     and d.nworld >= 4 * d.qacc.device.sm_count
   )
 
+  diag_prec = None
   if fuse_constraint_update:
     wp.launch_tiled(
       _update_constraint_qfrc_gradient_sparse_tiled(m.nv, m.opt.cone == types.ConeType.ELLIPTIC),
@@ -9213,33 +9261,39 @@ def _solver_iteration(
     if not _linesearch_update_efc(m, d):
       _update_efc_force(m, d, ctx)
     cg = m.opt.solver == types.SolverType.CG
-    _update_qfrc_constraint(m, d, ctx, write_grad=cg)
-    _update_gradient(m, d, ctx, grad=not cg)
+    diag_prec = _cg_diag_prec(m, d, ctx)
+    _update_qfrc_constraint(m, d, ctx, write_grad=cg and diag_prec is None)
+    if diag_prec is None:
+      _update_gradient(m, d, ctx, grad=not cg)
 
   # Hager-Zhang conjugate direction update
   record_iter_overflow = not bool(m.opt.enableflags & types.EnableBit.IPC)
   tol = m.opt.tolerance if tolerance is None else tolerance
   if m.opt.solver == types.SolverType.CG:
     wp.launch_tiled(
-      _solve_search_update_cg_tiled(int(m.opt.warn_overflow), proximal, record_iter_overflow),
+      _solve_search_update_cg_tiled(int(m.opt.warn_overflow), proximal, record_iter_overflow, diag_prec is not None),
       dim=d.nworld,
       inputs=[
         m.nv,
         tol,
         m.opt.iterations,
+        d.qfrc_smooth,
+        d.qfrc_constraint,
+        d.efc.Ma,
         ctx.inertia_scale,
-        ctx.grad,
-        ctx.Mgrad,
         ctx.prev_grad,
         ctx.prev_Mgrad,
         ctx.search,
         ctx.improvement,
         ctx.alpha,
         ctx.done,
+        diag_prec,
       ],
       outputs=[
         d.solver_niter,
         d.overflow,
+        ctx.grad,
+        ctx.Mgrad,
         ctx.search,
         ctx.search_dot,
         ctx.prev_grad,
@@ -10216,8 +10270,19 @@ def _prox_outer_pass(
     wp.launch_tiled(
       _solve_init_search_cg_tiled(True),
       dim=d.nworld,
-      inputs=[m.nv, m.opt.tolerance, m.opt.integrator, ctx.inertia_scale, ctx.grad, ctx.Mgrad],
-      outputs=[ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad, ctx.done, nsolving, pctx.tol],
+      inputs=[m.nv, m.opt.tolerance, m.opt.integrator, None, None, None, ctx.inertia_scale, None],
+      outputs=[
+        ctx.grad,
+        None,
+        ctx.Mgrad,
+        ctx.search,
+        ctx.search_dot,
+        ctx.prev_grad,
+        ctx.prev_Mgrad,
+        ctx.done,
+        nsolving,
+        pctx.tol,
+      ],
       block_dim=m.block_dim.solve_init_search_cg,
     )
 
@@ -10270,8 +10335,8 @@ def _solve_proximal(
     wp.launch_tiled(
       _solve_init_search_cg_tiled(False),
       dim=d.nworld,
-      inputs=[m.nv, m.opt.tolerance, m.opt.integrator, ctx.inertia_scale, ctx.grad, ctx.Mgrad],
-      outputs=[ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad, ctx.done, nsolving, None],
+      inputs=[m.nv, m.opt.tolerance, m.opt.integrator, None, None, None, ctx.inertia_scale, None],
+      outputs=[ctx.grad, None, ctx.Mgrad, ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad, ctx.done, nsolving, None],
       block_dim=m.block_dim.solve_init_search_cg,
     )
 
@@ -10399,23 +10464,46 @@ def _solve(
       inputs=[d.nefc],
       outputs=[ctx.done, nsolving],
     )
-  _update_gradient(m, d, ctx)
+  proximal = bool((m.opt.enableflags & types.EnableBit.PRIMALNOSLIP) and m.opt.noslip_iterations > 0)
+  diag_prec = None if proximal else _cg_diag_prec(m, d, ctx)
+  if diag_prec is None:
+    _update_gradient(m, d, ctx)
 
   if skip is not None and _use_incremental(m, ctx):
     # A new solve computes a new search direction: invalidate the mv/jv reuse
     # left over from the previous solve.
     ctx.search_unchanged.zero_()
 
-  if (m.opt.enableflags & types.EnableBit.PRIMALNOSLIP) and m.opt.noslip_iterations > 0:
+  if proximal:
     _solve_proximal(m, d, ctx, nsolving)
   else:
     # CG search = -Mgrad
     if m.opt.solver == types.SolverType.CG:
       wp.launch_tiled(
-        _solve_init_search_cg_tiled(False),
+        _solve_init_search_cg_tiled(False, diag_prec is not None),
         dim=d.nworld,
-        inputs=[m.nv, m.opt.tolerance, m.opt.integrator, ctx.inertia_scale, ctx.grad, ctx.Mgrad],
-        outputs=[ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad, ctx.done, nsolving, None],
+        inputs=[
+          m.nv,
+          m.opt.tolerance,
+          m.opt.integrator,
+          d.qfrc_smooth,
+          d.qfrc_constraint,
+          d.efc.Ma,
+          ctx.inertia_scale,
+          diag_prec,
+        ],
+        outputs=[
+          ctx.grad,
+          ctx.grad_dot,
+          ctx.Mgrad,
+          ctx.search,
+          ctx.search_dot,
+          ctx.prev_grad,
+          ctx.prev_Mgrad,
+          ctx.done,
+          nsolving,
+          None,
+        ],
         block_dim=m.block_dim.solve_init_search_cg,
       )
     elif m.opt.solver == types.SolverType.NEWTON and is_discrete and skip is not None:
