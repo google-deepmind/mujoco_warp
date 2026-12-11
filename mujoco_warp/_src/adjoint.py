@@ -233,8 +233,6 @@ _TENDON_FK_FIELDS = (
   "adj_xiquat",
   "adj_subtree_com",
   "adj_cdof",
-  "smooth_res_dof",
-  "smooth_ceff",
 )
 
 
@@ -260,7 +258,11 @@ def _allocate_backward_context(m: Model, d: Data, bc: BackwardContext, *, kinema
     qld_total=d.qLD.shape[1],
     nbodyfree=m.body_freeadr.size,
   )
-  fk_fields = _FK_FIELDS + (_TENDON_FK_FIELDS if m.ntendon else ())
+  fk_fields = _FK_FIELDS
+  if m.ntendon or m.nflex:
+    fk_fields += ("ceff", "kinematic_res_dof")
+  if m.ntendon:
+    fk_fields += _TENDON_FK_FIELDS
   for field in dataclasses.fields(bc):
     if kinematics_only and field.name not in fk_fields:
       continue

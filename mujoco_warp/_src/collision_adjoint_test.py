@@ -392,8 +392,8 @@ class CollisionAdjointTest(parameterized.TestCase):
     m.geom_size.grad.fill_(wp.vec3(0.25))
     bc.adj_cdof.zero_()
     bc.adj_subtree_com.zero_()
-    bc.contact_ceff.fill_(wp.inf)
-    bc.contact_res_dof.fill_(wp.inf)
+    bc.ceff.fill_(wp.inf)
+    bc.kinematic_res_dof.fill_(wp.inf)
     collision_adjoint.contact_qpos_vjp(
       m,
       d,

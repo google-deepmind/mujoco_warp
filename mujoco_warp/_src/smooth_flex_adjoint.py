@@ -232,7 +232,10 @@ def _scatter_points(
 
 def _project_kinematics(m: Model, d: Data, kinematic_grads, qpos_bar, bc=None, mocap_scale=1.0):
   pose, rotation, cdof, com = kinematic_grads
-  ceff, dof = wp.empty_like(com), wp.empty_like(d.qvel)
+  if bc is None:
+    ceff, dof = wp.empty_like(com), wp.empty_like(d.qvel, requires_grad=False)
+  else:
+    ceff, dof = bc.ceff, bc.kinematic_res_dof
   smooth_kinematics_adjoint.kinematics_qpos_vjp(m, d, d.qpos, pose, rotation, cdof, com, ceff, dof, qpos_bar)
   if bc is not None:
     wp.launch(

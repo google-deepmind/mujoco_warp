@@ -533,6 +533,45 @@ class ContextTest(parameterized.TestCase):
     tape.backward(grads={d.site_xpos: wp.full_like(d.site_xpos, wp.vec3(1.0, 0.0, 0.0))})
     np.testing.assert_allclose(d.qpos.grad.numpy(), 1.0, rtol=1e-5, atol=1e-5)
 
+  @parameterized.parameters(1, 2)
+  def test_tendon_kinematics_context(self, nworld):
+    """FK alone can project tendon lengths without allocating a solver context."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="origin"/>
+          <body pos=".3 .4 0">
+            <joint type="slide" axis="1 0 0"/><geom size=".1"/><site name="tip"/>
+          </body>
+        </worldbody>
+        <tendon><spatial><site site="origin"/><site site="tip"/></spatial></tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    qpos = np.array([[0.1], [-0.2]], np.float32)[:nworld]
+    d.qpos.assign(qpos)
+    d.ten_length.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.fwd_kinematics(m, d)
+    (bc,) = tape._mjwarp_contexts.values()
+    self.assertIsNone(bc.solver_ctx)
+    self.assertIsNone(bc.qDeriv)
+    bc.kinematic_res_dof.fill_(wp.inf)
+    bc.ceff.fill_(wp.inf)
+    tape.backward(grads={d.ten_length: wp.ones_like(d.ten_length)})
+    for world in range(nworld):
+      native = mujoco.MjData(mjm)
+      native.qpos[:] = qpos[world]
+      mujoco.mj_forward(mjm, native)
+      np.testing.assert_allclose(d.ten_length.numpy()[world], native.ten_length, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(d.qpos.grad.numpy()[world], native.ten_J.ravel(), rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
   @parameterized.parameters(False, True)
   def test_shared_workspace_capture(self, capture_forward):
     """Both backward rules reuse scratch in backward-only and combined CUDA captures."""

@@ -81,8 +81,8 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     roots = np.flatnonzero(m.body_rootid.numpy() == np.arange(m.nbody))[1:]
     com[:, roots] = rng.normal(size=(nworld, len(roots), 3))
     result = wp.full_like(d.qpos, 0.25)
-    bc.smooth_ceff.fill_(wp.inf)
-    bc.smooth_res_dof.fill_(wp.inf)
+    bc.ceff.fill_(wp.inf)
+    bc.kinematic_res_dof.fill_(wp.inf)
     smooth_kinematics_adjoint.kinematics_qpos_vjp(
       m,
       d,
@@ -91,8 +91,8 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
       wp.array(quat, dtype=wp.quat),
       wp.array(cdof, dtype=wp.spatial_vector),
       wp.array(com, dtype=wp.vec3),
-      bc.smooth_ceff,
-      bc.smooth_res_dof,
+      bc.ceff,
+      bc.kinematic_res_dof,
       result,
       contact=contact,
     )

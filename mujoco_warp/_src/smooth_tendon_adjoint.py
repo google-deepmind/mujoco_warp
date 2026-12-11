@@ -445,8 +445,8 @@ def kinematics_vjp(
     bc.adj_xiquat,
     bc.adj_cdof,
     bc.adj_subtree_com,
-    bc.smooth_ceff,
-    bc.smooth_res_dof,
+    bc.ceff,
+    bc.kinematic_res_dof,
     qpos_bar,
   )
   smooth_kinematics_adjoint.kinematics_mocap_backward(m, d, bc, scale=mocap_scale)

@@ -687,8 +687,8 @@ def contact_qpos_vjp(
     bc.res_geom_xquat,
     res_cdof,
     res_subtree_com,
-    bc.contact_ceff,
-    bc.contact_res_dof,
+    bc.ceff,
+    bc.kinematic_res_dof,
     res_qpos,
     contact=True,
   )
