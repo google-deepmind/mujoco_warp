@@ -42,10 +42,12 @@ from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import OverflowType
 
+# Match required arguments only, ignoring optional d_out and bc (BackwardContext).
 _FUNCS = {
   n: f
   for n, f in inspect.getmembers(mjw, inspect.isfunction)
-  if inspect.signature(f).parameters.keys() == {"m", "d"} or inspect.signature(f).parameters.keys() == {"m", "d", "rc"}
+  if {p.name for p in inspect.signature(f).parameters.values() if p.default is inspect.Parameter.empty}
+  in ({"m", "d"}, {"m", "d", "rc"})
 }
 
 _FUNCTION = flags.DEFINE_enum("function", "step", _FUNCS.keys(), "the function to benchmark")
