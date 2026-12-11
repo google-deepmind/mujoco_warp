@@ -41,6 +41,7 @@ from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import cache_kernel
+from mujoco_warp._src.warp_util import side_stream
 
 if TYPE_CHECKING:
   from mujoco_warp._src.ipc import IpcWorkspace
@@ -192,6 +193,58 @@ def _aabb_separated(a_min: wp.vec3, a_max: wp.vec3, b_min: wp.vec3, b_max: wp.ve
     or a_max[2] + slack < b_min[2]
     or a_min[2] - slack > b_max[2]
   )
+
+
+@wp.func
+def _aabb_overlap(qlo: wp.vec3, qhi: wp.vec3, blo: wp.vec3, bhi: wp.vec3) -> bool:
+  return not (qhi[0] < blo[0] or qlo[0] > bhi[0] or qhi[1] < blo[1] or qlo[1] > bhi[1] or qhi[2] < blo[2] or qlo[2] > bhi[2])
+
+
+@wp.func
+def _bvh_step_children(
+  # Model:
+  bvh_child: wp.array[wp.vec2i],
+  # In:
+  bvh_lower: wp.array2d[wp.vec3],
+  bvh_upper: wp.array2d[wp.vec3],
+  worldid: int,
+  bvhadr: int,
+  base: int,
+  node: int,
+  qlo: wp.vec3,
+  qhi: wp.vec3,
+) -> wp.vec2i:
+  """Tests both children of a BVH node; returns (next_node, push_node) with -1 for none."""
+  child = bvh_child[bvhadr + node]
+  c0 = child[0]
+  c1 = child[1]
+  hit0 = _aabb_overlap(qlo, qhi, bvh_lower[worldid, base + c0], bvh_upper[worldid, base + c0])
+  hit1 = _aabb_overlap(qlo, qhi, bvh_lower[worldid, base + c1], bvh_upper[worldid, base + c1])
+  if hit0 and hit1:
+    return wp.vec2i(c0, c1)
+  if hit0:
+    return wp.vec2i(c0, -1)
+  if hit1:
+    return wp.vec2i(c1, -1)
+  return wp.vec2i(-1, -1)
+
+
+@wp.func
+def _bvh_record_stack_overflow(
+  # In:
+  warn_overflow: bool,
+  worldid: int,
+  # Data out:
+  overflow_out: wp.array[int],
+):
+  """Sets BROADPHASE overflow and prints once per world when the BVH traversal stack fills."""
+  prev = wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.BROADPHASE))  # kernel_analyzer: ignore[atomic]
+  if warn_overflow and not (prev & wp.static(OverflowType.BROADPHASE)):
+    wp.printf(
+      "IPC BVH traversal stack overflow (depth >= %u)\n"
+      "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.BROADPHASE (or = 0 for all)\n",
+      _FLEX_BVH_STACK_SIZE,
+    )
 
 
 @wp.func
@@ -866,9 +919,145 @@ def _add_cand(
 
 
 @wp.func
-def _same_body(flex_vertbodyid: wp.array[int], a: int, b: int) -> bool:
-  ba = flex_vertbodyid[a]
-  return ba >= 0 and ba == flex_vertbodyid[b]
+def _flex_vert_tri_leaf(
+  # Model:
+  flex_vertbodyid: wp.array[int],
+  # In:
+  rad: wp.array[float],
+  x: wp.array2d[wp.vec3],
+  dfrom: wp.array2d[wp.vec3],
+  dto: wp.array2d[wp.vec3],
+  dl: wp.array2d[float],
+  ghat: float,
+  worldid: int,
+  v: int,
+  bv: int,
+  p0: wp.vec3,
+  r1: float,
+  dl_v: float,
+  fsweep_f2: float,
+  v0: int,
+  v1: int,
+  v2: int,
+  warn_overflow: bool,
+  # Data out:
+  overflow_out: wp.array[int],
+  # Out:
+  ncand_out: wp.array[int],
+  cand_type_out: wp.array2d[int],
+  cand_idx_out: wp.array2d[wp.vec4i],
+  cand_geom_out: wp.array2d[int],
+  cand_ld0_out: wp.array2d[float],
+):
+  """Tests vertex v against triangle (v0, v1, v2) after flex-pair filtering."""
+  if v == v0 or v == v1 or v == v2:
+    return
+  if bv >= 0 and (bv == flex_vertbodyid[v0] or bv == flex_vertbodyid[v1] or bv == flex_vertbodyid[v2]):
+    return
+  r_v0 = rad[v0]
+  bo = r1 + r_v0
+  band = wp.min(ghat, wp.min(r1, r_v0))
+  reach = 3.0 * band + dl_v + fsweep_f2
+  p1 = x[worldid, v0]
+  p2 = x[worldid, v1]
+  p3 = x[worldid, v2]
+  if _aabb_separated(p0, p0, wp.min(wp.min(p1, p2), p3), wp.max(wp.max(p1, p2), p3), bo + reach):
+    return
+  dd, _cp, _w = _pt_tri_dist(p0, p1, p2, p3)
+  _add_cand(
+    worldid,
+    int(FlexPairType.FLEX_VERT_TRI),
+    wp.vec4i(v, v0, v1, v2),
+    -1,
+    dd,
+    bo,
+    band,
+    reach,
+    dfrom,
+    dto,
+    dl,
+    warn_overflow,
+    overflow_out,
+    ncand_out,
+    cand_type_out,
+    cand_idx_out,
+    cand_geom_out,
+    cand_ld0_out,
+  )
+
+
+@wp.func
+def _flex_edge_edge_leaf(
+  # Model:
+  flex_vertbodyid: wp.array[int],
+  # In:
+  rad: wp.array[float],
+  x: wp.array2d[wp.vec3],
+  dfrom: wp.array2d[wp.vec3],
+  dto: wp.array2d[wp.vec3],
+  dl: wp.array2d[float],
+  ghat: float,
+  worldid: int,
+  a1: int,
+  b1: int,
+  ba1: int,
+  bb1: int,
+  p0: wp.vec3,
+  p1: wp.vec3,
+  elo: wp.vec3,
+  ehi: wp.vec3,
+  r1: float,
+  dl_e: float,
+  fsweep_f2: float,
+  a2: int,
+  b2: int,
+  warn_overflow: bool,
+  # Data out:
+  overflow_out: wp.array[int],
+  # Out:
+  ncand_out: wp.array[int],
+  cand_type_out: wp.array2d[int],
+  cand_idx_out: wp.array2d[wp.vec4i],
+  cand_geom_out: wp.array2d[int],
+  cand_ld0_out: wp.array2d[float],
+):
+  """Tests edge (a1, b1) against edge (a2, b2) after flex-pair filtering."""
+  if a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2:
+    return
+  if ba1 >= 0 or bb1 >= 0:
+    ba2 = flex_vertbodyid[a2]
+    bb2 = flex_vertbodyid[b2]
+    if (ba1 >= 0 and (ba1 == ba2 or ba1 == bb2)) or (bb1 >= 0 and (bb1 == ba2 or bb1 == bb2)):
+      return
+  r_a2 = rad[a2]
+  bo = r1 + r_a2
+  band = wp.min(ghat, wp.min(r1, r_a2))
+  reach = 3.0 * band + dl_e + fsweep_f2
+  p2 = x[worldid, a2]
+  p3 = x[worldid, b2]
+  if _aabb_separated(elo, ehi, wp.min(p2, p3), wp.max(p2, p3), bo + reach):
+    return
+  dd, _cp1, _cp2, _s, _t = _seg_seg_dist(p0, p1, p2, p3)
+  _add_cand(
+    worldid,
+    int(FlexPairType.FLEX_EDGE_EDGE),
+    wp.vec4i(a1, b1, a2, b2),
+    -1,
+    dd,
+    bo,
+    band,
+    reach,
+    dfrom,
+    dto,
+    dl,
+    warn_overflow,
+    overflow_out,
+    ncand_out,
+    cand_type_out,
+    cand_idx_out,
+    cand_geom_out,
+    cand_ld0_out,
+  )
 
 
 @wp.func
@@ -924,43 +1113,26 @@ def _flex_vert_tri_pair(
   v0 = va2 + flex_elem[eadr]
   v1 = va2 + flex_elem[eadr + 1]
   v2 = va2 + flex_elem[eadr + 2]
-  if (
-    v == v0
-    or v == v1
-    or v == v2
-    or _same_body(flex_vertbodyid, v, v0)
-    or _same_body(flex_vertbodyid, v, v1)
-    or _same_body(flex_vertbodyid, v, v2)
-  ):
+  if v == v0 or v == v1 or v == v2:
     return
-
-  idx = wp.vec4i(v, v0, v1, v2)
-  bo_band = _pair_bo_and_band(int(FlexPairType.FLEX_VERT_TRI), idx, rad, ghat)
-  bo = bo_band[0]
-  band = bo_band[1]
-  reach = 3.0 * band + dl[worldid, v] + fsweep[worldid, f2]
-  p0 = x[worldid, v]
-  p1 = x[worldid, v0]
-  p2 = x[worldid, v1]
-  p3 = x[worldid, v2]
-
-  if _aabb_separated(p0, p0, wp.min(wp.min(p1, p2), p3), wp.max(wp.max(p1, p2), p3), bo + reach):
-    return
-
-  dd, _cp, _w = _pt_tri_dist(p0, p1, p2, p3)
-
-  _add_cand(
-    worldid,
-    int(FlexPairType.FLEX_VERT_TRI),
-    idx,
-    -1,
-    dd,
-    bo,
-    band,
-    reach,
+  _flex_vert_tri_leaf(
+    flex_vertbodyid,
+    rad,
+    x,
     dfrom,
     dto,
     dl,
+    ghat,
+    worldid,
+    v,
+    flex_vertbodyid[v],
+    x[worldid, v],
+    rad[v],
+    dl[worldid, v],
+    fsweep[worldid, f2],
+    v0,
+    v1,
+    v2,
     warn_overflow,
     overflow_out,
     ncand_out,
@@ -1028,46 +1200,32 @@ def _flex_edge_edge_pair(
   ev2 = flex_edge[e2]
   a2 = va2 + ev2[0]
   b2 = va2 + ev2[1]
-
-  if (
-    a1 == a2
-    or a1 == b2
-    or b1 == a2
-    or b1 == b2
-    or _same_body(flex_vertbodyid, a1, a2)
-    or _same_body(flex_vertbodyid, a1, b2)
-    or _same_body(flex_vertbodyid, b1, a2)
-    or _same_body(flex_vertbodyid, b1, b2)
-  ):
+  if a1 == a2 or a1 == b2 or b1 == a2 or b1 == b2:
     return
-
-  idx = wp.vec4i(a1, b1, a2, b2)
-  bo_band = _pair_bo_and_band(int(FlexPairType.FLEX_EDGE_EDGE), idx, rad, ghat)
-  bo = bo_band[0]
-  band = bo_band[1]
-  reach = 3.0 * band + wp.max(dl[worldid, a1], dl[worldid, b1]) + fsweep[worldid, f2]
   p0 = x[worldid, a1]
   p1 = x[worldid, b1]
-  p2 = x[worldid, a2]
-  p3 = x[worldid, b2]
-
-  if _aabb_separated(wp.min(p0, p1), wp.max(p0, p1), wp.min(p2, p3), wp.max(p2, p3), bo + reach):
-    return
-
-  dd, _cp1, _cp2, _s, _t = _seg_seg_dist(p0, p1, p2, p3)
-
-  _add_cand(
-    worldid,
-    int(FlexPairType.FLEX_EDGE_EDGE),
-    idx,
-    -1,
-    dd,
-    bo,
-    band,
-    reach,
+  _flex_edge_edge_leaf(
+    flex_vertbodyid,
+    rad,
+    x,
     dfrom,
     dto,
     dl,
+    ghat,
+    worldid,
+    a1,
+    b1,
+    flex_vertbodyid[a1],
+    flex_vertbodyid[b1],
+    p0,
+    p1,
+    wp.min(p0, p1),
+    wp.max(p0, p1),
+    rad[a1],
+    wp.max(dl[worldid, a1], dl[worldid, b1]),
+    fsweep[worldid, f2],
+    a2,
+    b2,
     warn_overflow,
     overflow_out,
     ncand_out,
@@ -1835,6 +1993,7 @@ def _ipc_bvh_leaf_kernel(
   flex_elem: wp.array[int],
   flex_bvhflexid: wp.array[int],
   # In:
+  world_done: wp.array[int],
   x: wp.array2d[wp.vec3],
   # Out:
   bvh_lower_out: wp.array2d[wp.vec3],
@@ -1842,6 +2001,8 @@ def _ipc_bvh_leaf_kernel(
 ):
   """Computes 2D flex triangle leaf AABBs at x for per-flex BVH refitting."""
   worldid, nodeid = wp.tid()
+  if world_done[worldid] != 0:
+    return
   e = bvh_nodeid[nbvhstatic + nodeid]
   if e < 0:
     return
@@ -1871,13 +2032,11 @@ def _ipc_bvh_vert_tri_kernel(warn_overflow: int):
     flex_selfcollide: wp.array[int],
     flex_dim: wp.array[int],
     flex_vertadr: wp.array[int],
-    flex_elemadr: wp.array[int],
     flex_elemdataadr: wp.array[int],
     flex_vertbodyid: wp.array[int],
     flex_elem: wp.array[int],
     flex_radius: wp.array[float],
     flex_bvhadr: wp.array[int],
-    flex_elemflexid: wp.array[int],
     flex_vertflexid: wp.array[int],
     # In:
     rad: wp.array[float],
@@ -1907,6 +2066,7 @@ def _ipc_bvh_vert_tri_kernel(warn_overflow: int):
       return
     fc1 = flex_contype[f1]
     fa1 = flex_conaffinity[f1]
+    bv = flex_vertbodyid[v]
     p0 = x[worldid, v]
     r1 = rad[v]
     dl_v = dl[worldid, v]
@@ -1926,39 +2086,43 @@ def _ipc_bvh_vert_tri_kernel(warn_overflow: int):
 
       r2 = flex_radius[f2]
       band = wp.min(ghat, wp.min(r1, r2))
-      pad = r1 + r2 + 3.0 * band + dl_v + fsweep[worldid, f2] + 1.0e-5
+      fsweep_f2 = fsweep[worldid, f2]
+      pad = r1 + r2 + 3.0 * band + dl_v + fsweep_f2 + 1.0e-5
+      slack = pad + 1e-6 * wp.abs(pad) + 1e-7
+      qlo = p0 - wp.vec3(slack)
+      qhi = p0 + wp.vec3(slack)
       base = bvhadr - nbvhstatic
-      stack[0] = 0
-      sp = int(1)
-      while sp > 0:
-        sp -= 1
-        node = stack[sp]
-        if _aabb_separated(p0, p0, bvh_lower[worldid, base + node], bvh_upper[worldid, base + node], pad):
-          continue
+      if not _aabb_overlap(qlo, qhi, bvh_lower[worldid, base], bvh_upper[worldid, base]):
+        continue
+      va2 = flex_vertadr[f2]
+      ed_adr = flex_elemdataadr[f2]
+      node = int(0)
+      sp = int(0)
+      while True:
         e_local = bvh_nodeid[bvhadr + node]
         if e_local >= 0:
-          _flex_vert_tri_pair(
-            flex_contype,
-            flex_conaffinity,
-            flex_selfcollide,
-            flex_dim,
-            flex_vertadr,
-            flex_elemadr,
-            flex_elemdataadr,
+          eadr = ed_adr + 3 * e_local
+          v0 = va2 + flex_elem[eadr]
+          v1 = va2 + flex_elem[eadr + 1]
+          v2 = va2 + flex_elem[eadr + 2]
+          _flex_vert_tri_leaf(
             flex_vertbodyid,
-            flex_elem,
-            flex_elemflexid,
-            flex_vertflexid,
             rad,
             x,
             dfrom,
             dto,
             dl,
-            fsweep,
             ghat,
             worldid,
             v,
-            flex_elemadr[f2] + e_local,
+            bv,
+            p0,
+            r1,
+            dl_v,
+            fsweep_f2,
+            v0,
+            v1,
+            v2,
             wp.static(bool(warn_overflow & OverflowType.BROADPHASE)),
             overflow_out,
             ncand_out,
@@ -1967,12 +2131,26 @@ def _ipc_bvh_vert_tri_kernel(warn_overflow: int):
             cand_geom_out,
             cand_ld0_out,
           )
+          if sp == 0:
+            break
+          sp -= 1
+          node = stack[sp]
         else:
-          child = bvh_child[bvhadr + node]
-          if sp + 1 < _FLEX_BVH_STACK_SIZE:
-            stack[sp] = child[0]
-            stack[sp + 1] = child[1]
-            sp += 2
+          step = _bvh_step_children(bvh_child, bvh_lower, bvh_upper, worldid, bvhadr, base, node, qlo, qhi)
+          if step[1] >= 0:
+            if sp < _FLEX_BVH_STACK_SIZE:
+              stack[sp] = step[1]
+              sp += 1
+            else:
+              _bvh_record_stack_overflow(wp.static(bool(warn_overflow & OverflowType.BROADPHASE)), worldid, overflow_out)
+            node = step[0]
+          elif step[0] >= 0:
+            node = step[0]
+          else:
+            if sp == 0:
+              break
+            sp -= 1
+            node = stack[sp]
 
   return kernel
 
@@ -2034,6 +2212,8 @@ def _ipc_bvh_edge_edge_kernel(warn_overflow: int):
     ev1 = flex_edge[e1]
     a1 = va1 + ev1[0]
     b1 = va1 + ev1[1]
+    ba1 = flex_vertbodyid[a1]
+    bb1 = flex_vertbodyid[b1]
     p0 = x[worldid, a1]
     p1 = x[worldid, b1]
     elo = wp.min(p0, p1)
@@ -2057,44 +2237,51 @@ def _ipc_bvh_edge_edge_kernel(warn_overflow: int):
 
       r2 = flex_radius[f2]
       band = wp.min(ghat, wp.min(r1, r2))
-      pad = r1 + r2 + 3.0 * band + dl_e + fsweep[worldid, f2] + 1.0e-5
+      fsweep_f2 = fsweep[worldid, f2]
+      pad = r1 + r2 + 3.0 * band + dl_e + fsweep_f2 + 1.0e-5
+      slack = pad + 1e-6 * wp.abs(pad) + 1e-7
+      qlo = elo - wp.vec3(slack)
+      qhi = ehi + wp.vec3(slack)
       base = bvhadr - nbvhstatic
+      if not _aabb_overlap(qlo, qhi, bvh_lower[worldid, base], bvh_upper[worldid, base]):
+        continue
       ebase = flex_edgeadr[f2]
-      stack[0] = 0
-      sp = int(1)
-      while sp > 0:
-        sp -= 1
-        node = stack[sp]
-        if _aabb_separated(elo, ehi, bvh_lower[worldid, base + node], bvh_upper[worldid, base + node], pad):
-          continue
+      va2 = flex_vertadr[f2]
+      elem_base = flex_elemadr[f2]
+      node = int(0)
+      sp = int(0)
+      while True:
         e_local = bvh_nodeid[bvhadr + node]
         if e_local >= 0:
-          t2 = flex_elemadr[f2] + e_local
+          t2 = elem_base + e_local
           ee_base = ee_adr + 3 * e_local
           for k in range(3):
             e2 = ebase + flex_elemedge[ee_base + k]
             # each edge is owned by its minimum-index incident triangle so (e1, e2) is tested once
             if e2 > e1 and edge_elem[e2] == t2:
-              _flex_edge_edge_pair(
-                flex_contype,
-                flex_conaffinity,
-                flex_selfcollide,
-                flex_dim,
-                flex_vertadr,
-                flex_elemnum,
+              ev2 = flex_edge[e2]
+              _flex_edge_edge_leaf(
                 flex_vertbodyid,
-                flex_edge,
-                flex_edgeflexid,
                 rad,
                 x,
                 dfrom,
                 dto,
                 dl,
-                fsweep,
                 ghat,
                 worldid,
-                e1,
-                e2,
+                a1,
+                b1,
+                ba1,
+                bb1,
+                p0,
+                p1,
+                elo,
+                ehi,
+                r1,
+                dl_e,
+                fsweep_f2,
+                va2 + ev2[0],
+                va2 + ev2[1],
                 wp.static(bool(warn_overflow & OverflowType.BROADPHASE)),
                 overflow_out,
                 ncand_out,
@@ -2103,12 +2290,26 @@ def _ipc_bvh_edge_edge_kernel(warn_overflow: int):
                 cand_geom_out,
                 cand_ld0_out,
               )
+          if sp == 0:
+            break
+          sp -= 1
+          node = stack[sp]
         else:
-          child = bvh_child[bvhadr + node]
-          if sp + 1 < _FLEX_BVH_STACK_SIZE:
-            stack[sp] = child[0]
-            stack[sp + 1] = child[1]
-            sp += 2
+          step = _bvh_step_children(bvh_child, bvh_lower, bvh_upper, worldid, bvhadr, base, node, qlo, qhi)
+          if step[1] >= 0:
+            if sp < _FLEX_BVH_STACK_SIZE:
+              stack[sp] = step[1]
+              sp += 1
+            else:
+              _bvh_record_stack_overflow(wp.static(bool(warn_overflow & OverflowType.BROADPHASE)), worldid, overflow_out)
+            node = step[0]
+          elif step[0] >= 0:
+            node = step[0]
+          else:
+            if sp == 0:
+              break
+            sp -= 1
+            node = stack[sp]
 
   return kernel
 
@@ -2130,6 +2331,36 @@ def ipc_discover_candidates(
   ws.ncand.zero_()
   if bool(m.opt.disableflags & (DisableBit.CONTACT | DisableBit.CONSTRAINT)):
     return
+
+  has_flex_flex = m.has_flex_selfcollide or m.nflex > 1
+  run_bvh = has_flex_flex and use_bvh and m.nbvhdynamic > 0 and m.flex_elemedge.shape[0] > 0
+  # BVH leaf bounds and refit only read x, independent of fsweep and flex-geom candidates
+  bvh_stream = side_stream(d.qacc.device) if run_bvh else None
+  if run_bvh:
+    with wp.ScopedStream(bvh_stream):
+      wp.launch(
+        _ipc_bvh_leaf_kernel,
+        dim=(d.nworld, m.nbvhdynamic),
+        inputs=[
+          m.nbvhstatic,
+          m.bvh_nodeid,
+          m.flex_dim,
+          m.flex_vertadr,
+          m.flex_elemdataadr,
+          m.flex_elem,
+          m.flex_bvhflexid,
+          ws.world_done,
+          x,
+        ],
+        outputs=[ws.bvh_lower, ws.bvh_upper],
+      )
+      for level in reversed(m.flex_bvh_tree):
+        wp.launch(
+          flex_bvh_refit,
+          dim=(d.nworld, level.size),
+          inputs=[m.nbvhstatic, m.bvh_child, m.flex_bvhadr, m.flex_bvhflexid, level],
+          outputs=[ws.bvh_lower, ws.bvh_upper],
+        )
 
   wp.launch(
     _ipc_compute_fsweep_kernel,
@@ -2235,32 +2466,12 @@ def ipc_discover_candidates(
     ],
     outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
   )
-  if not (m.has_flex_selfcollide or m.nflex > 1):
+  if not has_flex_flex:
     return
 
-  if use_bvh and m.nbvhdynamic > 0 and m.flex_elemedge.shape[0] > 0:
-    wp.launch(
-      _ipc_bvh_leaf_kernel,
-      dim=(d.nworld, m.nbvhdynamic),
-      inputs=[
-        m.nbvhstatic,
-        m.bvh_nodeid,
-        m.flex_dim,
-        m.flex_vertadr,
-        m.flex_elemdataadr,
-        m.flex_elem,
-        m.flex_bvhflexid,
-        x,
-      ],
-      outputs=[ws.bvh_lower, ws.bvh_upper],
-    )
-    for level in reversed(m.flex_bvh_tree):
-      wp.launch(
-        flex_bvh_refit,
-        dim=(d.nworld, level.size),
-        inputs=[m.nbvhstatic, m.bvh_child, m.flex_bvhadr, m.flex_bvhflexid, level],
-        outputs=[ws.bvh_lower, ws.bvh_upper],
-      )
+  if run_bvh:
+    if bvh_stream is not None:
+      wp.wait_stream(bvh_stream)
     wp.launch(
       _ipc_bvh_vert_tri_kernel(warn_overflow),
       dim=(d.nworld, m.nflexvert),
@@ -2274,13 +2485,11 @@ def ipc_discover_candidates(
         m.flex_selfcollide,
         m.flex_dim,
         m.flex_vertadr,
-        m.flex_elemadr,
         m.flex_elemdataadr,
         m.flex_vertbodyid,
         m.flex_elem,
         m.flex_radius,
         m.flex_bvhadr,
-        m.flex_elemflexid,
         m.flex_vertflexid,
         ws.rad,
         ws.world_done,
@@ -2331,6 +2540,7 @@ def ipc_discover_candidates(
         ws.edge_elem,
       ],
       outputs=[d.overflow, ws.ncand, ws.cand_type, ws.cand_idx, ws.cand_geom, ws.cand_ld0],
+      block_dim=128,
     )
   else:
     wp.launch(

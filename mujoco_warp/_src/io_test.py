@@ -15,7 +15,6 @@
 
 """Tests for io functions."""
 
-import copy
 import dataclasses
 import tempfile
 import warnings
@@ -564,10 +563,6 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.M_tile_offdiag.numpy()[:3], [1, 1, 1])
     self.assertFalse(m.M_tile_full)  # tile 2 never couples to tile 0
 
-  @parameterized.parameters((15, 16), (16, 16), (31, 32), (32, 32), (33, 48), (47, 48), (48, 48), (49, 64), (63, 64), (64, 80))
-  def test_augmented_cholesky_nvmax_padding(self, nvmax, expected):
-    self.assertEqual(io._nvmax_pad(nvmax), expected)
-
   def test_default_njmax_nnz_includes_scalar_joint_limits(self):
     """Include slide and hinge limits in the sparse Jacobian capacity."""
     mjm = mujoco.MjModel.from_xml_string(
@@ -586,6 +581,32 @@ class IOTest(parameterized.TestCase):
     )
 
     self.assertEqual(io._default_njmax_nnz(mjm, nconmax=0, njmax=2), 2)
+
+  @parameterized.parameters("disable", "enable")
+  def test_dense_jacobian_nv_above_60(self, sleep):
+    """A dense Jacobian is rejected above 60 DOFs, with sleep as well."""
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option jacobian="dense"><flag sleep="{sleep}"/></option>
+        <worldbody>
+          <replicate count="11" offset="2 0 0">
+            <body pos="0 0 .08"><freejoint/><geom size=".1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+    """)
+    self.assertGreater(mjm.nv, 60)
+    with self.assertRaises(ValueError):
+      mjwarp.put_model(mjm)
+
+  # TODO(team): remove with the nvmax argument
+  def test_nvmax_deprecated(self):
+    """Nvmax is accepted and ignored with a deprecation warning."""
+    mjm = mujoco.MjModel.from_xml_string("<mujoco><worldbody><body><freejoint/><geom size='.1'/></body></worldbody></mujoco>")
+    with self.assertWarns(DeprecationWarning):
+      mjwarp.make_data(mjm, nvmax=4)
+    with self.assertWarns(DeprecationWarning):
+      mjwarp.put_data(mjm, mujoco.MjData(mjm), nvmax=4)
 
   def test_max_efc_J_rownnz(self):
     """Bound constraint rows by the widest contact, equality, friction or limit row."""
@@ -674,7 +695,7 @@ class IOTest(parameterized.TestCase):
 
   def test_make_put_data(self):
     """Tests that make_data and put_data are producing the same shapes for all arrays."""
-    mjm, _, _, d = test_data.fixture("pendula.xml", nvmax=None)
+    mjm, _, _, d = test_data.fixture("pendula.xml")
     md = mjwarp.make_data(mjm)
 
     # same number of fields
@@ -3763,79 +3784,6 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(m.ipc_max_ngv, 8 + 2 + 4)
     self.assertEqual(m.ipc_max_nge, 12 + 1 + 12)
 
-  @parameterized.parameters(1, 2)
-  def test_dense_jacobian_nv_above_60_sleep(self, nworld):
-    """Verify dense Jacobian is allowed for nv > 60 when sleeping compacts active DOFs <= 60."""
-    mjm, mjd, _, _ = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option jacobian="dense">
-          <flag sleep="enable" warmstart="disable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="50 50 0.1"/>
-          <replicate count="11" offset="2 0 0">
-            <body pos="0 0 0.08">
-              <freejoint/>
-              <geom size="0.1"/>
-            </body>
-          </replicate>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-      nvmax=6,
-    )
-    self.assertGreater(mjm.nv, 60)
-
-    # Without sleeping enabled, nv > 60 with dense Jacobian raises ValueError.
-    mjm_ref = copy.deepcopy(mjm)
-    mjd_ref = mujoco.MjData(mjm_ref)
-    mjm.opt.enableflags &= ~int(mujoco.mjtEnableBit.mjENBL_SLEEP)
-    with self.assertRaises(ValueError):
-      mjwarp.put_model(mjm)
-
-    # With sleeping enabled, nvmax defaults to nv (> 60) and rejects dense compact > 60.
-    mjm.opt.enableflags |= int(mujoco.mjtEnableBit.mjENBL_SLEEP)
-    m = mjwarp.put_model(mjm)
-    with self.assertRaises(ValueError):
-      mjwarp.make_data(mjm, nworld=nworld)
-    with self.assertRaises(ValueError):
-      mjwarp.make_data(mjm, nworld=nworld, nvmax=66)
-    with self.assertRaises(ValueError):
-      mjwarp.make_data(mjm, nworld=nworld, nvmax=6, dense_compact=False)
-    with self.assertRaises(ValueError):
-      mjwarp.put_data(mjm, mjd, nworld=nworld, nvmax=6, dense_compact=False)
-
-    # Explicit nvmax <= 60 enables dense compact solving when only tree 0 is awake.
-    mjd_asleep = mujoco.MjData(mjm)
-    mujoco.mj_forward(mjm, mjd_asleep)
-    mjd_asleep.tree_asleep[1:] = np.arange(1, mjm.ntree, dtype=np.int32)
-    d = mjwarp.put_data(mjm, mjd_asleep, nworld=nworld, nvmax=6)
-    self.assertEqual(d.nvmax, 6)
-    self.assertFalse(m.is_sparse)
-    self.assertGreater(d.cJ.size, 0)
-
-    if nworld == 2:
-      qpos = d.qpos.numpy().copy()
-      qpos[1, 2] = 0.06
-      d.qpos.assign(qpos)
-
-    d.qacc.fill_(wp.inf)
-    mjwarp.forward(m, d)
-
-    qacc = d.qacc.numpy()
-    for w in range(nworld):
-      mjd_ref = mujoco.MjData(mjm_ref)
-      mjd_ref.qpos[:] = d.qpos.numpy()[w]
-      mjd_ref.qvel[:] = 0.0
-      mujoco.mj_forward(mjm_ref, mjd_ref)
-      np.testing.assert_allclose(qacc[w, :6], mjd_ref.qacc[:6], rtol=1e-4, atol=1e-3)
-      np.testing.assert_array_equal(qacc[w, 6:], 0.0)
-
-    if nworld == 2:
-      self.assertFalse(np.allclose(qacc[0], qacc[1]))
-
   @parameterized.parameters(
     ("max", types.FricMix.MAX, "mjFRICMIX_MAX"),
     ("geometric", types.FricMix.GEOMETRIC, "mjFRICMIX_GEOMETRIC"),
@@ -3885,6 +3833,109 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(m.opt.solmix, types.SolMix.SERIES)
     io.override_model(m, {"opt.solmix": "average"})
     self.assertEqual(m.opt.solmix, types.SolMix.AVERAGE)
+
+  def test_h_perm_rigid_last_and_gate(self):
+    """Tests static rigid-last RCM H permutation, pinned-vertex classification, and gate."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" integrator="discrete"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body name="hand" pos="0 0 .5">
+            <joint name="lift" type="slide"/>
+            <geom type="box" size=".1 .05 .02" mass="1"/>
+            <body name="right_gripper" pos=".1 0 -.1">
+              <joint name="right" type="slide" axis="-1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="rf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos="-.05 0 -.05" dim="3" mass=".5">
+                <edge equality="true"/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+            <body name="left_gripper" pos="-.1 0 -.1">
+              <joint name="left" type="slide" axis="1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="lf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos=".05 0 -.05" dim="3" mass=".5">
+                <edge equality="true"/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+          </body>
+          <body name="box" pos="0 0 .06">
+            <freejoint/>
+            <geom type="box" size=".04 .04 .04" mass=".5"/>
+          </body>
+        </worldbody>
+        <equality>
+          <joint joint1="right" joint2="left"/>
+        </equality>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertTrue(m.has_h_perm)
+
+    h_perm = m.h_perm.numpy()
+    h_invperm = m.h_invperm.numpy()
+    arange = np.arange(m.nv, dtype=np.int32)
+    np.testing.assert_array_equal(h_perm[h_invperm], arange)
+    np.testing.assert_array_equal(h_invperm[h_perm], arange)
+
+    # Rigid DOFs (lift, right, left, and trailing freejoint box) must all precede flex vertex DOFs.
+    # Pinned flex vertices point to right_gripper/left_gripper (body_dofnum=1) and must stay rigid.
+    rigid_dofs = [
+      d for d in range(mjm.nv) if not (mjm.body_dofnum[mjm.dof_bodyid[d]] == 3 and mjm.body_jntnum[mjm.dof_bodyid[d]] == 3)
+    ]
+    flex_dofs = [d for d in range(mjm.nv) if d not in rigid_dofs]
+    self.assertEqual(len(rigid_dofs), 9)
+    self.assertTrue(np.all(h_perm[rigid_dofs] < len(rigid_dofs)))
+    self.assertTrue(np.all(h_perm[flex_dofs] >= len(rigid_dofs)))
+
+    # A regular strip flex already ordered along its length does not pass the 0.85 tile-GEMM gate.
+    _, _, m_strip, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="strip" type="grid" count="20 2 1" spacing=".05 .05 .05" dim="2" mass=".5">
+            <elasticity young="1e4" poisson="0.3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m_strip.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_strip.has_h_perm)
+    np.testing.assert_array_equal(m_strip.h_perm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
+    np.testing.assert_array_equal(m_strip.h_invperm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
+
+    # Non-flex model (nv > 96) stays identity.
+    link = '<body><joint axis="0 1 0"/><geom size=".1" contype="0" conaffinity="0"/>'
+    links = link * 36 + "</body>" * 36
+    _, _, m_rigid, _ = test_data.fixture(xml=f"<mujoco><worldbody>{links}{links}{links}</worldbody></mujoco>")
+    self.assertGreater(m_rigid.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_rigid.has_h_perm)
+    np.testing.assert_array_equal(m_rigid.h_perm.numpy(), np.arange(m_rigid.nv, dtype=np.int32))
+
+    # Small flex (nv <= 96) stays identity.
+    _, _, m_small, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="f" type="box" count="3 3 3" spacing=".05 .05 .05" dim="3" mass=".5">
+            <edge equality="true"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertLessEqual(m_small.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_small.has_h_perm)
+    np.testing.assert_array_equal(m_small.h_perm.numpy(), np.arange(m_small.nv, dtype=np.int32))
 
 
 if __name__ == "__main__":

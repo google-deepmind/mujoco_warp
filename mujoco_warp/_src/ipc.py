@@ -4345,7 +4345,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       ws.fric_nworld,
     )
     if solver.use_eff_solve_newton(m, d, has_efm_con=True):
-      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip)
+      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, ctx=ctx)
     else:
       derivative.eff_solve(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, tol_floor=1e-6)
     wp.launch(
@@ -4639,9 +4639,9 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     ctx.efm_con = None
 
   # Acceleration sensors
-  if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
-  sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+  sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
   # Advance state and restore IPC velocities and warmstart
   forward.advance(m, d, d.qacc, ws.wfree, qvel_end=ws.wtil)

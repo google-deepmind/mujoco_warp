@@ -17,17 +17,19 @@ from typing import Optional
 
 import warp as wp
 
-from mujoco_warp._src import island
 from mujoco_warp._src import support
 from mujoco_warp._src import types
+from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EqType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import ObjType
+from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepPolicy
 from mujoco_warp._src.types import SleepState
+from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
@@ -286,7 +288,6 @@ def update_sleep(
   d: types.Data,
   flg_staticawake: int = 0,
   woke: Optional[wp.array] = None,
-  check_overflow: bool = True,
 ):
   """Computes sleeping arrays from tree_asleep."""
   has_woke = woke is not None
@@ -338,8 +339,6 @@ def update_sleep(
     outputs=[d.nv_awake, d.dof_awake_ind],
   )
 
-  if m.nv > 0:
-    island.update_active_dofs(m, d, woke=woke, check_overflow=check_overflow)
   update_awake_treepairs(m, d, woke=woke)
 
 
@@ -1651,3 +1650,233 @@ def sleep(m: types.Model, d: types.Data) -> wp.array:
     ],
   )
   return nslept
+
+
+@wp.func
+def _tendon_sleep_state(
+  # Model:
+  tendon_treenum: wp.array[int],
+  tendon_treeid: wp.array[wp.vec2i],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  tenid: int,
+) -> int:
+  treenum = tendon_treenum[tenid]
+  if treenum == 1:
+    return int(SleepState.AWAKE) if tree_awake_in[worldid, tendon_treeid[tenid][0]] != 0 else int(SleepState.ASLEEP)
+  if treenum == 2:
+    tid = tendon_treeid[tenid]
+    if tree_awake_in[worldid, tid[0]] != 0 or tree_awake_in[worldid, tid[1]] != 0:
+      return int(SleepState.AWAKE)
+    return int(SleepState.ASLEEP)
+  return int(SleepState.STATIC) if treenum == 0 else int(SleepState.AWAKE)
+
+
+@wp.func
+def _subtree_sleep_state(
+  # Model:
+  body_subtreenum: wp.array[int],
+  # Data in:
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  bodyid: int,
+) -> int:
+  state = body_awake_in[worldid, bodyid]
+  if state != int(SleepState.STATIC):
+    return state
+
+  has_asleep = bool(False)
+  for b in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+    b_state = body_awake_in[worldid, b]
+    if b_state == int(SleepState.AWAKE):
+      return int(SleepState.AWAKE)
+    if b_state == int(SleepState.ASLEEP):
+      has_asleep = True
+  return int(SleepState.ASLEEP) if has_asleep else int(SleepState.STATIC)
+
+
+@wp.func
+def _obj_sleep_state(
+  # Model:
+  jnt_bodyid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  site_bodyid: wp.array[int],
+  cam_bodyid: wp.array[int],
+  light_bodyid: wp.array[int],
+  tendon_treenum: wp.array[int],
+  tendon_treeid: wp.array[wp.vec2i],
+  actuator_trntype: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  objtype: int,
+  objid: int,
+) -> int:
+  if objtype == int(ObjType.BODY) or objtype == int(ObjType.XBODY):
+    return body_awake_in[worldid, objid]
+  if objtype == int(ObjType.JOINT):
+    return body_awake_in[worldid, jnt_bodyid[objid]]
+  if objtype == int(ObjType.SITE):
+    return body_awake_in[worldid, site_bodyid[objid]]
+  if objtype == int(ObjType.GEOM):
+    return body_awake_in[worldid, geom_bodyid[objid]]
+  if objtype == int(ObjType.CAMERA):
+    return body_awake_in[worldid, cam_bodyid[objid]]
+  if objtype == int(ObjType.LIGHT):
+    return body_awake_in[worldid, light_bodyid[objid]]
+  if objtype == int(ObjType.MESH):
+    return int(SleepState.STATIC)
+  if objtype == int(ObjType.TENDON):
+    return _tendon_sleep_state(tendon_treenum, tendon_treeid, tree_awake_in, worldid, objid)
+  if objtype == int(ObjType.ACTUATOR):
+    trntype = actuator_trntype[objid]
+    trnid = actuator_trnid[objid]
+    if trntype == int(TrnType.JOINT) or trntype == int(TrnType.JOINTINPARENT):
+      return body_awake_in[worldid, jnt_bodyid[trnid[0]]]
+    if trntype == int(TrnType.TENDON):
+      return _tendon_sleep_state(tendon_treenum, tendon_treeid, tree_awake_in, worldid, trnid[0])
+    if trntype == int(TrnType.SLIDERCRANK):
+      s1 = body_awake_in[worldid, site_bodyid[trnid[0]]]
+      s2 = body_awake_in[worldid, site_bodyid[trnid[1]]]
+      return int(SleepState.AWAKE) if (s1 == int(SleepState.AWAKE) or s2 == int(SleepState.AWAKE)) else int(SleepState.ASLEEP)
+    if trntype == int(TrnType.SITE):
+      s1 = body_awake_in[worldid, site_bodyid[trnid[0]]]
+      if trnid[1] == -1:
+        return s1
+      s2 = body_awake_in[worldid, site_bodyid[trnid[1]]]
+      if s1 == int(SleepState.AWAKE) or s2 == int(SleepState.AWAKE):
+        return int(SleepState.AWAKE)
+      return (
+        int(SleepState.ASLEEP) if (s1 == int(SleepState.ASLEEP) or s2 == int(SleepState.ASLEEP)) else int(SleepState.STATIC)
+      )
+    if trntype == int(TrnType.BODY):
+      return body_awake_in[worldid, trnid[0]]
+  # ObjType.FLEX and unwrapped TrnType variants (e.g. mjTRN_SO3) default to AWAKE.
+  return int(SleepState.AWAKE)
+
+
+@wp.func
+def sensor_sleep_state(
+  # Model:
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  jnt_bodyid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  site_bodyid: wp.array[int],
+  cam_bodyid: wp.array[int],
+  light_bodyid: wp.array[int],
+  tendon_treenum: wp.array[int],
+  tendon_treeid: wp.array[wp.vec2i],
+  actuator_trntype: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  sensor_type: wp.array[int],
+  sensor_objtype: wp.array[int],
+  sensor_objid: wp.array[int],
+  sensor_reftype: wp.array[int],
+  sensor_refid: wp.array[int],
+  body_subtreenum: wp.array[int],
+  # Data in:
+  tree_awake_in: wp.array2d[int],
+  body_awake_in: wp.array2d[int],
+  # In:
+  worldid: int,
+  sensorid: int,
+) -> int:
+  """Return sensor sleep state (AWAKE or ASLEEP), matching MuJoCo C sensorSleepState."""
+  st = sensor_type[sensorid]
+  objtype = sensor_objtype[sensorid]
+  reftype = sensor_reftype[sensorid]
+  objid = sensor_objid[sensorid]
+  refid = sensor_refid[sensorid]
+
+  if st == int(SensorType.USER) or st == int(SensorType.RANGEFINDER):
+    return int(SleepState.AWAKE)
+  if st == int(SensorType.CONTACT) and (objtype == int(ObjType.SITE) or reftype == int(ObjType.SITE)):
+    return int(SleepState.AWAKE)
+  if st == int(SensorType.TACTILE):
+    s_ref = _obj_sleep_state(
+      jnt_bodyid,
+      geom_bodyid,
+      site_bodyid,
+      cam_bodyid,
+      light_bodyid,
+      tendon_treenum,
+      tendon_treeid,
+      actuator_trntype,
+      actuator_trnid,
+      tree_awake_in,
+      body_awake_in,
+      worldid,
+      reftype,
+      refid,
+    )
+    return int(SleepState.ASLEEP) if s_ref == int(SleepState.ASLEEP) else int(SleepState.AWAKE)
+
+  use_obj_subtree = (st == int(SensorType.CONTACT) and objtype == int(ObjType.XBODY)) or (
+    st == int(SensorType.INSIDESITE) and objtype == int(ObjType.XBODY)
+  )
+  if (
+    not use_obj_subtree
+    and st == int(SensorType.INSIDESITE)
+    and objtype == int(ObjType.BODY)
+    and objid > 0
+    and body_mass[worldid % body_mass.shape[0], objid] < MJ_MINVAL
+    and body_subtreemass[worldid % body_subtreemass.shape[0], objid] >= MJ_MINVAL
+  ):
+    use_obj_subtree = True
+
+  if use_obj_subtree:
+    s_obj = _subtree_sleep_state(body_subtreenum, body_awake_in, worldid, objid)
+  else:
+    s_obj = _obj_sleep_state(
+      jnt_bodyid,
+      geom_bodyid,
+      site_bodyid,
+      cam_bodyid,
+      light_bodyid,
+      tendon_treenum,
+      tendon_treeid,
+      actuator_trntype,
+      actuator_trnid,
+      tree_awake_in,
+      body_awake_in,
+      worldid,
+      objtype,
+      objid,
+    )
+
+  if st == int(SensorType.CONTACT) and reftype == int(ObjType.XBODY):
+    s_ref = _subtree_sleep_state(body_subtreenum, body_awake_in, worldid, refid)
+  else:
+    s_ref = _obj_sleep_state(
+      jnt_bodyid,
+      geom_bodyid,
+      site_bodyid,
+      cam_bodyid,
+      light_bodyid,
+      tendon_treenum,
+      tendon_treeid,
+      actuator_trntype,
+      actuator_trnid,
+      tree_awake_in,
+      body_awake_in,
+      worldid,
+      reftype,
+      refid,
+    )
+
+  if objtype == int(ObjType.UNKNOWN) and reftype == int(ObjType.UNKNOWN):
+    return int(SleepState.AWAKE)
+  if objtype == int(ObjType.UNKNOWN):
+    return int(SleepState.ASLEEP) if s_ref == int(SleepState.ASLEEP) else int(SleepState.AWAKE)
+  if reftype == int(ObjType.UNKNOWN):
+    return int(SleepState.ASLEEP) if s_obj == int(SleepState.ASLEEP) else int(SleepState.AWAKE)
+  if s_obj == int(SleepState.AWAKE) or s_ref == int(SleepState.AWAKE):
+    return int(SleepState.AWAKE)
+  return int(SleepState.ASLEEP)

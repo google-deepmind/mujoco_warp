@@ -7262,6 +7262,89 @@ class DerivativeTest(parameterized.TestCase):
     self.assertEqual(m_b.efm_tree_row_off, 8 * (36 * 35 // 2))
     self.assertLess(m_b.efm_tree_row_off, m_b.nefm_tree_val - m_b.nefm_tree_blk)
 
+  @parameterized.product(has_actuator=(False, True), use_skip=(False, True))
+  def test_eff_pcg_fused_tiled_parity(self, has_actuator, use_skip):
+    """Fused per-world PCG kernel matches MuJoCo C with optional actuators and per-world skip."""
+    act_xml = '<actuator><position joint="box_z" kp="50"/></actuator>' if has_actuator else ""
+    xml = f"""
+    <mujoco>
+      <option integrator="discrete" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <body pos="0.3 0 0.2">
+          <joint name="box_z" type="slide" axis="0 0 1"/>
+          <geom size="0.05"/>
+        </body>
+        <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.2" radius="0.01" mass="0.5">
+          <elasticity young="1e3" damping="1e-2"/>
+        </flexcomp>
+      </worldbody>
+      {act_xml}
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.1)
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.5
+    d.qvel.assign(qvel_np)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    out = wp.full((2, m.nv), 7.0, dtype=float)
+    skip = wp.array([False, True], dtype=bool) if use_skip else None
+    derivative.eff_solve(m, d, out, skip=skip)
+    out_np = out.numpy()
+
+    mjd0 = mujoco.MjData(mjm)
+    mjd0.qpos[:] = d.qpos.numpy()[0]
+    mjd0.qvel[:] = qvel_np[0]
+    mujoco.mj_forward(mjm, mjd0)
+    np.testing.assert_allclose(out_np[0], mjd0.qacc_smooth, atol=1e-3, rtol=1e-2)
+    if use_skip:
+      np.testing.assert_array_equal(out_np[1], 7.0)
+    else:
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = d.qpos.numpy()[1]
+      mjd1.qvel[:] = qvel_np[1]
+      mujoco.mj_forward(mjm, mjd1)
+      np.testing.assert_allclose(out_np[1], mjd1.qacc_smooth, atol=1e-3, rtol=1e-2)
+      self.assertFalse(np.allclose(out_np[0], out_np[1]))
+
+  def test_multi_component_rod_cholesky_parity(self):
+    """Multi-component 1D rod Cholesky handles disjoint rods with distinct stiffness scales."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton" timestep="0.005" tolerance="1e-10">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <flexcomp name="rod_soft" type="grid" dim="1" count="6 1 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.2" radius="0.005" mass="0.2">
+          <elasticity young="1e4" damping="1e-2"/>
+        </flexcomp>
+        <flexcomp name="rod_stiff" type="grid" dim="1" count="6 1 1" spacing="0.05 0.05 0.05"
+                  pos="0 0.2 0.2" radius="0.005" mass="0.2">
+          <elasticity young="1e6" damping="1e-2"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.1)
+    self.assertEqual(m.efm_L_comp_adr.size - 1, 2)
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.3
+    d.qvel.assign(qvel_np)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mujoco.mj_copyData(mjd_w, mjm, mjd)
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(d.qacc_smooth.numpy()[w], mjd_w.qacc_smooth, atol=1e-3, rtol=1e-2)
+    self.assertFalse(np.allclose(d.qacc_smooth.numpy()[0], d.qacc_smooth.numpy()[1]))
+
 
 if __name__ == "__main__":
   wp.init()

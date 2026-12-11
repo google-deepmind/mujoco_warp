@@ -120,20 +120,18 @@ def next_position(
 
 @wp.func
 def next_velocity(
-  # Model:
-  opt_timestep: wp.array[float],
   # Data in:
   qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
   # In:
   worldid: int,
   dofid: int,
-  qacc_scale_in: float,
+  timestep: float,
+  qacc_val: float,
+  qacc_scale: float,
   # Data out:
   qvel_out: wp.array2d[float],
 ) -> float:
-  timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-  qvel = qvel_in[worldid, dofid] + qacc_scale_in * qacc_in[worldid, dofid] * timestep
+  qvel = qvel_in[worldid, dofid] + qacc_scale * qacc_val * timestep
   qvel_out[worldid, dofid] = qvel
   # Return the value for position integration without reading it back from qvel_out.
   return qvel
@@ -225,7 +223,8 @@ def _next_position(enable_sleep: bool = False):
       qvel_ang = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
       next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
     else:
-      qpos_out[worldid, qpos_adr] = qpos_in[worldid, qpos_adr] + timestep * qvel[dof_adr] * qvel_scale_in
+      qvel_lin = wp.vec3(qvel[dof_adr] * qvel_scale_in, 0.0, 0.0)
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
 
   return kernel
 
@@ -259,6 +258,7 @@ def _next_velocity(
       if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
         return
 
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
     qacc = qacc_step_in[worldid, dofid] if wp.static(separate_qacc) else qacc_in[worldid, dofid]
     if wp.static(check_badqacc):
       # check pre-integration d.qacc for bad values (NaN, Inf, or > MJ_MAXVAL)
@@ -272,10 +272,7 @@ def _next_velocity(
             worldid,
             dofid,
           )
-    if wp.static(separate_qacc):
-      next_velocity(opt_timestep, qvel_in, qacc_step_in, worldid, dofid, qacc_scale_in, qvel_out)
-    else:
-      next_velocity(opt_timestep, qvel_in, qacc_in, worldid, dofid, qacc_scale_in, qvel_out)
+    next_velocity(qvel_in, worldid, dofid, timestep, qacc, qacc_scale_in, qvel_out)
 
   return kernel
 
@@ -1462,9 +1459,14 @@ def advance(
   act_dot: Optional[wp.array] = None,
   check_badqacc: bool = True,
   qvel_end: Optional[wp.array] = None,
+  sensordata_delay: Optional[wp.array] = None,
 ):
   """Advance state and time given activation derivatives and acceleration."""
   # TODO(team): can we assume static timesteps?
+
+  # advance history buffers at pre-step state before integration
+  history.insert_ctrl_history(m, d)
+  sensor.advance_sensor_history(m, d, sensordata_delay=sensordata_delay)
 
   # advance activations
   if m.na:
@@ -1750,22 +1752,26 @@ def advance(
       outputs=[d.plastic],
     )
 
-  # advance history buffers before time advance
-  history.insert_ctrl_history(m, d)
-
   wp.launch(_next_time, dim=d.nworld, inputs=[m.opt.timestep, d.time], outputs=[d.time])
 
   if sleep_enabled:
     nslept = sleep.sleep(m, d)
-    can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid
+    refresh_sensors, can_capture_sensors = sensor.prepare_slept_sensor_refresh(m, d)
+    can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid and can_capture_sensors
     cfrc_int_in = wp.empty_like(d.cfrc_int) if can_capture_on_slept else None
 
     def _on_slept():
       fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
+      if refresh_sensors is not None:
+        refresh_sensors()
       sleep.update_sleep(m, d)
 
     if can_capture_on_slept:
       wp.capture_if(nslept, on_true=_on_slept)
+    elif refresh_sensors is not None and m.opt.graph_conditional and can_capture_sensors:
+      fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
+      wp.capture_if(nslept, on_true=refresh_sensors)
+      sleep.update_sleep(m, d)
     else:
       _on_slept()
 
@@ -2134,6 +2140,9 @@ def rungekutta4(m: Model, d: Data):
     subtree_com_t0 = None
     xquat_t0 = None
 
+  # pre-evaluate due delayed sensors at stage 0 before sub-stages overwrite d
+  sensordata_delay = sensor.eval_delayed_sensors(m, d)
+
   # stage velocities with the RKMK correction (rates of the rotation vectors of ball and
   # free joints); the first stage has a zero rotation vector, so it needs no correction
   qvel_stage = wp.clone(d.qvel)
@@ -2182,7 +2191,7 @@ def rungekutta4(m: Model, d: Data):
     if xquat_t0 is not None:
       wp.copy(d.xquat, xquat_t0)
 
-  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
+  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False, sensordata_delay=sensordata_delay)
 
   # effective acceleration of the step (RK weighted combination)
   wp.copy(d.qacc, qacc_rk)
@@ -3058,6 +3067,11 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
   """
+  fwd_position_rows(m, d, factorize, True)
+
+
+def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool):
+  """fwd_position; island_rows: see constraint.make_constraint_rows."""
   fwd_kinematics(m, d)
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
@@ -3111,7 +3125,10 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
-  constraint.make_constraint(m, d, update_active_dofs=False)
+  if island_rows:
+    constraint.make_constraint(m, d)
+  else:
+    constraint.make_constraint_rows(m, d, False)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
   wp.launch(
@@ -3227,11 +3244,14 @@ def fwd_velocity(
 
 
 @wp.func
-def scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float) -> float:
+def scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float, period: float) -> float:
   """Returns the activation rate for integrator, filter, and muscle dynamics."""
   if dyntype == DynType.INTEGRATOR:
     return control
   if dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
+    # rotational setpoint: filter toward the representative nearest the current act
+    if period > 0.0:
+      control -= period * wp.round((control - activation) / period)
     return (control - activation) / wp.max(dynprm[0], MJ_MINVAL)
   if dyntype == DynType.MUSCLE:
     return util_misc.muscle_dynamics(control, activation, dynprm)
@@ -3319,17 +3339,13 @@ def _actuator_force(disable_actuator: bool = False):
       dynprm = actuator_dynprm[worldid % actuator_dynprm.shape[0], uid]
 
       if dyntype == DynType.INTEGRATOR:
-        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, 0.0)
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, 0.0, 0.0)
       elif dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
         act = act_in[worldid, act_last]
-        # rotational setpoint: filter toward the representative nearest the current act
-        u_filter = ctrl
-        if period > 0.0:
-          u_filter -= period * wp.round((u_filter - act) / period)
-        act_dot = scalar_act_dot(dyntype, dynprm, u_filter, act)
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act, period)
       elif dyntype == DynType.MUSCLE:
         act = act_in[worldid, act_last]
-        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act)
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act, 0.0)
       elif dyntype == DynType.DCMOTOR:
         slots = util_misc.dcmotor_slots(dynprm, gainprm)
         adr = act_first
@@ -4031,28 +4047,27 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Option
     smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
 
 
-def _energy_pos(m: Model, d: Data, skip_sensor: bool = False):
-  if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_potential == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
-      sensor.energy_pos(m, d)
-  else:
-    d.energy.zero_()
+def _fwd_pos_energy_and_sensors(m: Model, d: Data, factorize: bool, skip_sensor: bool = False) -> Tuple[bool, bool]:
+  """Run fwd_position, energy prerequisites, and sensor_pos; return (energy, e_kinetic_in_pos)."""
+  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
+  run_sensor = not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR)
+  e_kinetic_in_pos = energy and run_sensor and m.sensor_e_kinetic
 
-
-def _energy_vel(m: Model, d: Data, skip_sensor: bool = False):
-  if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_kinetic == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
+  fwd_position(m, d, factorize=factorize)
+  if energy:
+    sensor.energy_pos(m, d)
+    if e_kinetic_in_pos:
       sensor.energy_vel(m, d)
+  if run_sensor:
+    sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos, clear_energy_if_unused=not energy)
+  elif not energy:
+    d.energy.zero_()
+  return energy, e_kinetic_in_pos
 
 
 def _forward(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
-
-  fwd_position(m, d, factorize=False)
-  if not skip_sensor:
-    d.sensordata.zero_()
-    sensor.sensor_pos(m, d)
-  _energy_pos(m, d, skip_sensor)
+  energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=False, skip_sensor=skip_sensor)
 
   efm_con = (
     passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
@@ -4065,7 +4080,8 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   )
   if not skip_sensor:
     sensor.sensor_vel(m, d)
-  _energy_vel(m, d, skip_sensor)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
 
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     if m.callback.control:
@@ -4074,18 +4090,16 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   fwd_acceleration(m, d, factorize=True, efm_con=efm_con)
 
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, update_active_dofs=False, efm_con=efm_con)
+    solver.solve(m, d, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
-  if m.opt.run_rne_postconstraint or (
-    not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
-  ):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
   if not skip_sensor:
-    sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+    sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
 
 @event_scope
@@ -4162,134 +4176,138 @@ _SLEEP_STATE_FIELDS = (
 )
 
 
-@wp.kernel(enable_backward=False)
-def _copy_sleep_state(
-  # Data in:
-  ntree_awake_in: wp.array[int],
-  nbody_awake_in: wp.array[int],
-  nv_awake_in: wp.array[int],
-  time_in: wp.array[float],
-  qpos_in: wp.array2d[float],
-  qvel_in: wp.array2d[float],
-  tree_asleep_in: wp.array2d[int],
-  xpos_in: wp.array2d[wp.vec3],
-  xquat_in: wp.array2d[wp.quat],
-  xipos_in: wp.array2d[wp.vec3],
-  xiquat_in: wp.array2d[wp.quat],
-  xanchor_in: wp.array2d[wp.vec3],
-  xaxis_in: wp.array2d[wp.vec3],
-  geom_xpos_in: wp.array2d[wp.vec3],
-  geom_xquat_in: wp.array2d[wp.quat],
-  site_xpos_in: wp.array2d[wp.vec3],
-  site_xquat_in: wp.array2d[wp.quat],
-  subtree_com_in: wp.array2d[wp.vec3],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  cinert_in: wp.array2d[vec10],
-  crb_in: wp.array2d[vec10],
-  tree_awake_in: wp.array2d[int],
-  body_awake_in: wp.array2d[int],
-  body_awake_ind_in: wp.array2d[int],
-  dof_awake_ind_in: wp.array2d[int],
-  cvel_in: wp.array2d[wp.spatial_vector],
-  cdof_dot_in: wp.array2d[wp.spatial_vector],
-  qfrc_bias_in: wp.array2d[float],
-  cacc_in: wp.array2d[wp.spatial_vector],
-  cfrc_int_in: wp.array2d[wp.spatial_vector],
-  ncdof_in: wp.array[int],
-  dof_cdof_in: wp.array2d[int],
-  cdof_dof_in: wp.array2d[int],
-  nxn_awake_tp_count_in: wp.array[int],
-  nxn_awake_tp_id_in: wp.array2d[int],
-  nxn_awake_tp_prefix_in: wp.array2d[int],
-  # In:
-  copy_width: int,
-  # Data out:
-  ntree_awake_out: wp.array[int],
-  nbody_awake_out: wp.array[int],
-  nv_awake_out: wp.array[int],
-  time_out: wp.array[float],
-  qpos_out: wp.array2d[float],
-  qvel_out: wp.array2d[float],
-  tree_asleep_out: wp.array2d[int],
-  xpos_out: wp.array2d[wp.vec3],
-  xquat_out: wp.array2d[wp.quat],
-  xipos_out: wp.array2d[wp.vec3],
-  xiquat_out: wp.array2d[wp.quat],
-  xanchor_out: wp.array2d[wp.vec3],
-  xaxis_out: wp.array2d[wp.vec3],
-  geom_xpos_out: wp.array2d[wp.vec3],
-  geom_xquat_out: wp.array2d[wp.quat],
-  site_xpos_out: wp.array2d[wp.vec3],
-  site_xquat_out: wp.array2d[wp.quat],
-  subtree_com_out: wp.array2d[wp.vec3],
-  cdof_out: wp.array2d[wp.spatial_vector],
-  cinert_out: wp.array2d[vec10],
-  crb_out: wp.array2d[vec10],
-  tree_awake_out: wp.array2d[int],
-  body_awake_out: wp.array2d[int],
-  body_awake_ind_out: wp.array2d[int],
-  dof_awake_ind_out: wp.array2d[int],
-  cvel_out: wp.array2d[wp.spatial_vector],
-  cdof_dot_out: wp.array2d[wp.spatial_vector],
-  qfrc_bias_out: wp.array2d[float],
-  cacc_out: wp.array2d[wp.spatial_vector],
-  cfrc_int_out: wp.array2d[wp.spatial_vector],
-  ncdof_out: wp.array[int],
-  dof_cdof_out: wp.array2d[int],
-  cdof_dof_out: wp.array2d[int],
-  nxn_awake_tp_count_out: wp.array[int],
-  nxn_awake_tp_id_out: wp.array2d[int],
-  nxn_awake_tp_prefix_out: wp.array2d[int],
-):
-  """Copies retained sleeping state without separate device-copy nodes for each array."""
-  worldid, i = wp.tid()
-  if i == 0:
-    ntree_awake_out[worldid] = ntree_awake_in[worldid]
-    nbody_awake_out[worldid] = nbody_awake_in[worldid]
-    nv_awake_out[worldid] = nv_awake_in[worldid]
-    time_out[worldid] = time_in[worldid]
-    ncdof_out[worldid] = ncdof_in[worldid]
-    nxn_awake_tp_count_out[worldid] = nxn_awake_tp_count_in[worldid]
-  if i < qpos_in.shape[1]:
-    qpos_out[worldid, i] = qpos_in[worldid, i]
-  if i < tree_asleep_in.shape[1]:
-    tree_asleep_out[worldid, i] = tree_asleep_in[worldid, i]
-    tree_awake_out[worldid, i] = tree_awake_in[worldid, i]
-  if i < xpos_in.shape[1]:
-    xpos_out[worldid, i] = xpos_in[worldid, i]
-    xquat_out[worldid, i] = xquat_in[worldid, i]
-    xipos_out[worldid, i] = xipos_in[worldid, i]
-    xiquat_out[worldid, i] = xiquat_in[worldid, i]
-    subtree_com_out[worldid, i] = subtree_com_in[worldid, i]
-    cinert_out[worldid, i] = cinert_in[worldid, i]
-    crb_out[worldid, i] = crb_in[worldid, i]
-    body_awake_out[worldid, i] = body_awake_in[worldid, i]
-    body_awake_ind_out[worldid, i] = body_awake_ind_in[worldid, i]
-    cvel_out[worldid, i] = cvel_in[worldid, i]
-    cacc_out[worldid, i] = cacc_in[worldid, i]
-    cfrc_int_out[worldid, i] = cfrc_int_in[worldid, i]
-  if i < xanchor_in.shape[1]:
-    xanchor_out[worldid, i] = xanchor_in[worldid, i]
-    xaxis_out[worldid, i] = xaxis_in[worldid, i]
-  if i < geom_xpos_in.shape[1]:
-    geom_xpos_out[worldid, i] = geom_xpos_in[worldid, i]
-    geom_xquat_out[worldid, i] = geom_xquat_in[worldid, i]
-  if i < site_xpos_in.shape[1]:
-    site_xpos_out[worldid, i] = site_xpos_in[worldid, i]
-    site_xquat_out[worldid, i] = site_xquat_in[worldid, i]
-  if i < cdof_in.shape[1]:
-    qvel_out[worldid, i] = qvel_in[worldid, i]
-    cdof_out[worldid, i] = cdof_in[worldid, i]
-    dof_awake_ind_out[worldid, i] = dof_awake_ind_in[worldid, i]
-    cdof_dot_out[worldid, i] = cdof_dot_in[worldid, i]
-    qfrc_bias_out[worldid, i] = qfrc_bias_in[worldid, i]
-    dof_cdof_out[worldid, i] = dof_cdof_in[worldid, i]
-  for j in range(i, cdof_dof_in.shape[1], copy_width):
-    cdof_dof_out[worldid, j] = cdof_dof_in[worldid, j]
-  if i < nxn_awake_tp_id_in.shape[1]:
-    nxn_awake_tp_id_out[worldid, i] = nxn_awake_tp_id_in[worldid, i]
-  if i < nxn_awake_tp_prefix_in.shape[1]:
-    nxn_awake_tp_prefix_out[worldid, i] = nxn_awake_tp_prefix_in[worldid, i]
+@cache_kernel
+def _copy_sleep_state():
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Data in:
+    ntree_awake_in: wp.array[int],
+    nbody_awake_in: wp.array[int],
+    nv_awake_in: wp.array[int],
+    time_in: wp.array[float],
+    qpos_in: wp.array2d[float],
+    qvel_in: wp.array2d[float],
+    tree_asleep_in: wp.array2d[int],
+    xpos_in: wp.array2d[wp.vec3],
+    xquat_in: wp.array2d[wp.quat],
+    xipos_in: wp.array2d[wp.vec3],
+    xiquat_in: wp.array2d[wp.quat],
+    xanchor_in: wp.array2d[wp.vec3],
+    xaxis_in: wp.array2d[wp.vec3],
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    site_xpos_in: wp.array2d[wp.vec3],
+    site_xquat_in: wp.array2d[wp.quat],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cinert_in: wp.array2d[vec10],
+    crb_in: wp.array2d[vec10],
+    tree_awake_in: wp.array2d[int],
+    body_awake_in: wp.array2d[int],
+    body_awake_ind_in: wp.array2d[int],
+    dof_awake_ind_in: wp.array2d[int],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    cdof_dot_in: wp.array2d[wp.spatial_vector],
+    qfrc_bias_in: wp.array2d[float],
+    cacc_in: wp.array2d[wp.spatial_vector],
+    cfrc_int_in: wp.array2d[wp.spatial_vector],
+    ncdof_in: wp.array[int],
+    dof_cdof_in: wp.array2d[int],
+    cdof_dof_in: wp.array2d[int],
+    nxn_awake_tp_count_in: wp.array[int],
+    nxn_awake_tp_id_in: wp.array2d[int],
+    nxn_awake_tp_prefix_in: wp.array2d[int],
+    # In:
+    copy_width: int,
+    # Data out:
+    ntree_awake_out: wp.array[int],
+    nbody_awake_out: wp.array[int],
+    nv_awake_out: wp.array[int],
+    time_out: wp.array[float],
+    qpos_out: wp.array2d[float],
+    qvel_out: wp.array2d[float],
+    tree_asleep_out: wp.array2d[int],
+    xpos_out: wp.array2d[wp.vec3],
+    xquat_out: wp.array2d[wp.quat],
+    xipos_out: wp.array2d[wp.vec3],
+    xiquat_out: wp.array2d[wp.quat],
+    xanchor_out: wp.array2d[wp.vec3],
+    xaxis_out: wp.array2d[wp.vec3],
+    geom_xpos_out: wp.array2d[wp.vec3],
+    geom_xquat_out: wp.array2d[wp.quat],
+    site_xpos_out: wp.array2d[wp.vec3],
+    site_xquat_out: wp.array2d[wp.quat],
+    subtree_com_out: wp.array2d[wp.vec3],
+    cdof_out: wp.array2d[wp.spatial_vector],
+    cinert_out: wp.array2d[vec10],
+    crb_out: wp.array2d[vec10],
+    tree_awake_out: wp.array2d[int],
+    body_awake_out: wp.array2d[int],
+    body_awake_ind_out: wp.array2d[int],
+    dof_awake_ind_out: wp.array2d[int],
+    cvel_out: wp.array2d[wp.spatial_vector],
+    cdof_dot_out: wp.array2d[wp.spatial_vector],
+    qfrc_bias_out: wp.array2d[float],
+    cacc_out: wp.array2d[wp.spatial_vector],
+    cfrc_int_out: wp.array2d[wp.spatial_vector],
+    ncdof_out: wp.array[int],
+    dof_cdof_out: wp.array2d[int],
+    cdof_dof_out: wp.array2d[int],
+    nxn_awake_tp_count_out: wp.array[int],
+    nxn_awake_tp_id_out: wp.array2d[int],
+    nxn_awake_tp_prefix_out: wp.array2d[int],
+  ):
+    """Copies retained sleeping state without separate device-copy nodes for each array."""
+    worldid, i = wp.tid()
+    if i == 0:
+      ntree_awake_out[worldid] = ntree_awake_in[worldid]
+      nbody_awake_out[worldid] = nbody_awake_in[worldid]
+      nv_awake_out[worldid] = nv_awake_in[worldid]
+      time_out[worldid] = time_in[worldid]
+      ncdof_out[worldid] = ncdof_in[worldid]
+      nxn_awake_tp_count_out[worldid] = nxn_awake_tp_count_in[worldid]
+    if i < qpos_in.shape[1]:
+      qpos_out[worldid, i] = qpos_in[worldid, i]
+    if i < tree_asleep_in.shape[1]:
+      tree_asleep_out[worldid, i] = tree_asleep_in[worldid, i]
+      tree_awake_out[worldid, i] = tree_awake_in[worldid, i]
+    if i < xpos_in.shape[1]:
+      xpos_out[worldid, i] = xpos_in[worldid, i]
+      xquat_out[worldid, i] = xquat_in[worldid, i]
+      xipos_out[worldid, i] = xipos_in[worldid, i]
+      xiquat_out[worldid, i] = xiquat_in[worldid, i]
+      subtree_com_out[worldid, i] = subtree_com_in[worldid, i]
+      cinert_out[worldid, i] = cinert_in[worldid, i]
+      crb_out[worldid, i] = crb_in[worldid, i]
+      body_awake_out[worldid, i] = body_awake_in[worldid, i]
+      body_awake_ind_out[worldid, i] = body_awake_ind_in[worldid, i]
+      cvel_out[worldid, i] = cvel_in[worldid, i]
+      cacc_out[worldid, i] = cacc_in[worldid, i]
+      cfrc_int_out[worldid, i] = cfrc_int_in[worldid, i]
+    if i < xanchor_in.shape[1]:
+      xanchor_out[worldid, i] = xanchor_in[worldid, i]
+      xaxis_out[worldid, i] = xaxis_in[worldid, i]
+    if i < geom_xpos_in.shape[1]:
+      geom_xpos_out[worldid, i] = geom_xpos_in[worldid, i]
+      geom_xquat_out[worldid, i] = geom_xquat_in[worldid, i]
+    if i < site_xpos_in.shape[1]:
+      site_xpos_out[worldid, i] = site_xpos_in[worldid, i]
+      site_xquat_out[worldid, i] = site_xquat_in[worldid, i]
+    if i < cdof_in.shape[1]:
+      qvel_out[worldid, i] = qvel_in[worldid, i]
+      cdof_out[worldid, i] = cdof_in[worldid, i]
+      dof_awake_ind_out[worldid, i] = dof_awake_ind_in[worldid, i]
+      cdof_dot_out[worldid, i] = cdof_dot_in[worldid, i]
+      qfrc_bias_out[worldid, i] = qfrc_bias_in[worldid, i]
+      dof_cdof_out[worldid, i] = dof_cdof_in[worldid, i]
+    for j in range(i, cdof_dof_in.shape[1], copy_width):
+      cdof_dof_out[worldid, j] = cdof_dof_in[worldid, j]
+    if i < nxn_awake_tp_id_in.shape[1]:
+      nxn_awake_tp_id_out[worldid, i] = nxn_awake_tp_id_in[worldid, i]
+    if i < nxn_awake_tp_prefix_in.shape[1]:
+      nxn_awake_tp_prefix_out[worldid, i] = nxn_awake_tp_prefix_in[worldid, i]
+
+  return kernel
 
 
 def _copy_arrays(src, dst):
@@ -4327,7 +4345,7 @@ def _copy_state(m: Model, d: Data, d_out: Data):
   if sleep_enabled:
     copy_width = max(m.nq, m.nv, m.nbody, m.njnt, m.ngeom, m.nsite, d.nxn_awake_tp_prefix.shape[1])
     wp.launch(
-      _copy_sleep_state,
+      _copy_sleep_state(),
       dim=(d.nworld, copy_width),
       inputs=[vars(d)[name] for name in _SLEEP_STATE_FIELDS] + [copy_width],
       outputs=[vars(d_out)[name] for name in _SLEEP_STATE_FIELDS],
@@ -4373,16 +4391,12 @@ def step(m: Model, d: Data, d_out: Optional[Data] = None, *, bc: Optional[Backwa
 def step1(m: Model, d: Data):
   """Advance simulation in two phases: before input is set by user."""
   check_discrete(m)
-  fwd_position(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
-  d.sensordata.zero_()
-  sensor.sensor_pos(m, d)
-
-  _energy_pos(m, d)
+  energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
 
   fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)
-
-  _energy_vel(m, d)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
 
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     if m.callback.control:
@@ -4398,15 +4412,15 @@ def step2(m: Model, d: Data):
   fwd_actuation(m, d)
   fwd_acceleration(m, d, efm_con=efm_con)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, update_active_dofs=False, efm_con=efm_con)
+    solver.solve(m, d, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
-  if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
-  sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+  sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
   # integrate with Euler, implicitfast, or discrete
   if m.opt.integrator in (IntegratorType.IMPLICITFAST, IntegratorType.IMPLICIT):

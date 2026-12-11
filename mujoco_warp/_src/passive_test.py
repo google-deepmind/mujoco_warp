@@ -2756,6 +2756,94 @@ class PassiveTest(parameterized.TestCase):
     mjm.opt.timestep = 0.0
     _run_and_assert("zero_timestep", expect_damper=case not in ("3d_default", "3d_snh", "2d_stretch"))
 
+  def test_runtime_flex_edgestiffness_edit(self):
+    """Mutating 1D rod flex_edgestiffness/edgedamping from 0 to >0 after put_model takes effect."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="Euler" timestep="0.002"/>
+        <worldbody>
+          <flexcomp name="rod" type="grid" dim="1" count="4 1 1" spacing="0.1 0.1 0.1"
+                    pos="0 0 0.2" radius="0.01" mass="0.4">
+            <edge equality="true" stiffness="0" damping="0"/>
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      qvel_noise=0.2,
+    )
+    self.assertFalse(m.has_flex_edge_stiff_damp)
+    # Perturb positions so edges are stretched relative to rest length.
+    qpos = d.qpos.numpy().copy()
+    qpos[0, 0] += 0.02
+    qpos[1, 0] += 0.05
+    d.qpos.assign(qpos)
+    qvel = d.qvel.numpy().copy()
+    qvel[1] *= 1.5
+    d.qvel.assign(qvel)
+
+    m.flex_edgestiffness.assign(np.array([100.0], dtype=np.float32))
+    m.flex_edgedamping.assign(np.array([2.0], dtype=np.float32))
+    mjm.flex_edgestiffness[0] = 100.0
+    mjm.flex_edgedamping[0] = 2.0
+    d.qfrc_spring.fill_(wp.inf)
+    d.qfrc_damper.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qfrc_spring = d.qfrc_spring.numpy()
+    qfrc_damper = d.qfrc_damper.numpy()
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mjd_w.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      self.assertGreater(np.linalg.norm(mjd_w.qfrc_spring), 1e-3)
+      self.assertGreater(np.linalg.norm(mjd_w.qfrc_damper), 1e-3)
+      _assert_eq(qfrc_spring[w], mjd_w.qfrc_spring, f"qfrc_spring_w{w}")
+      _assert_eq(qfrc_damper[w], mjd_w.qfrc_damper, f"qfrc_damper_w{w}")
+    self.assertFalse(np.allclose(qfrc_spring[0], qfrc_spring[1]))
+
+  def test_degenerate_rod_chains(self):
+    """Single-pass _eval_rod_chains stays finite and matches MuJoCo C on degenerate 1D rods."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="Newton" timestep="0.005"/>
+        <worldbody>
+          <flexcomp name="rod" type="grid" dim="1" count="5 1 1" spacing="0.05 0.05 0.05"
+                    pos="0 0 0.2" radius="0.005" mass="0.3">
+            <elasticity young="1e4" shear="5e3" damping="1e-2"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      qvel_noise=0.05,
+    )
+    # World 0: coincident vertices (zero-length edge); World 1: 180-degree folded-back edges.
+    qpos = d.qpos.numpy().copy()
+    # Collapse vertex 2 onto vertex 1 in world 0.
+    qpos[0, 6:9] = qpos[0, 3:6]
+    # Fold vertex 3 back onto vertex 1 (180-degree collinear reversal) in world 1.
+    qpos[1, 9:12] = qpos[1, 3:6]
+    d.qpos.assign(qpos)
+    d.qfrc_passive.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qfrc_passive = d.qfrc_passive.numpy()
+    qacc = d.qacc.numpy()
+    self.assertTrue(np.all(np.isfinite(qfrc_passive)))
+    self.assertTrue(np.all(np.isfinite(qacc)))
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mjd_w.qvel[:] = d.qvel.numpy()[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qfrc_passive[w], mjd_w.qfrc_passive, atol=1e-2, rtol=1e-2)
+
 
 if __name__ == "__main__":
   wp.init()
