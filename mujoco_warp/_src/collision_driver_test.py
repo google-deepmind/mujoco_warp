@@ -696,7 +696,9 @@ class CollisionTest(parameterized.TestCase):
     if not device.is_cuda:
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
-    kernel = collision_convex.ccd_kernel_builder(35, 16, True, block_dim, 0, ((GeomType.BOX.value, GeomType.BOX.value, 0),), False)
+    kernel = collision_convex.ccd_kernel_builder(
+      35, 16, True, block_dim, 0, ((GeomType.BOX.value, GeomType.BOX.value, 0),), False
+    )
     collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
@@ -3427,19 +3429,25 @@ class CollisionTest(parameterized.TestCase):
     assets = extra_assets
     if include_hull:
       assets = (
-        '<mesh name="pad" scale=".1 .1 .1" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>'
-        '<mesh name="hull" scale=".2 .2 .2"'
-        ' vertex="-1 -1 -1  1 -1 -1  -1 1 -1  1 1 -1  -1 -1  1  1 -1  1  -1 1  1  1 1  1"/>' + assets
+        '          <mesh name="pad" scale=".1 .1 .1" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>\n'
+        '          <mesh name="hull" scale=".2 .2 .2"\n'
+        '            vertex="-1 -1 -1  1 -1 -1  -1 1 -1  1 1 -1  -1 -1  1  1 -1  1  -1 1  1  1 1  1"/>'
+        + (f"\n{assets}" if assets else "")
       )
-    asset_block = f"<asset>{assets}</asset>" if assets else ""
+    asset_block = f"<asset>\n{assets}\n        </asset>" if assets else ""
     return f"""
       <mujoco>
-        <option gravity="0 0 0"><flag nativeccd="enable"/></option>
+        <option>
+          <flag nativeccd="enable"/>
+        </option>
         {asset_block}
         <worldbody>
           {bodies}
           <replicate count="12" offset="0 -2 0">
-            <body pos="0 -20 0"><joint type="slide"/><geom type="box" size=".1 .1 .1"/></body>
+            <body pos="0 -20 0">
+              <joint type="slide"/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
           </replicate>
         </worldbody>
         {extra}
@@ -3461,7 +3469,7 @@ class CollisionTest(parameterized.TestCase):
         </body>
         <body pos="-.75 0 0">
           <freejoint/>
-          <geom type="sphere" size=".2"/>
+          <geom size=".2"/>
         </body>
         <body pos=".42 0 0">
           <freejoint/>
@@ -3651,16 +3659,19 @@ class CollisionTest(parameterized.TestCase):
   @parameterized.parameters(1, 2)
   def test_convex_ccd_unpacked_split(self, nworld):
     """Single-type convex model with >= 64 pairs uses unpacked 2-stage split and matches CPU."""
-    xml = self._ccd_xml(
-      """
-        <geom type="box" size=".2 .2 .2"/>
-        <body pos=".35 0 0">
-          <freejoint/>
+    mjm, _, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        """
           <geom type="box" size=".2 .2 .2"/>
-        </body>
-      """
+          <body pos=".35 0 0">
+            <freejoint/>
+            <geom type="box" size=".2 .2 .2"/>
+          </body>
+        """
+      ),
+      nworld=nworld,
+      nconmax=128,
     )
-    mjm, _, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=128)
     qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
     if nworld == 2:
       qpos[1, 0] += 0.02
@@ -3693,7 +3704,7 @@ class CollisionTest(parameterized.TestCase):
     self._assert_contacts_match_cpu(mjm, qpos, contacts)
 
     device = d.ncollision.device
-    if not device.is_cpu:
+    if device.is_cuda:
       with (
         mock.patch.object(device, "sm_count", 1),
         mock.patch.object(collision_convex, "_CCD_OVERSUBSCRIBE_WAVES", 1),
@@ -3712,29 +3723,36 @@ class CollisionTest(parameterized.TestCase):
   @parameterized.parameters(16, 128)
   def test_convex_ccd_edge_cases(self, nconmax):
     """Covers in-gap normals, distance sensors, heightfields, and polygon-less meshes."""
-    # 1. Separated in-gap normals (w2 - w1), distance sensor, and heightfield with packed/split CCD.
-    xml = self._ccd_xml(
-      """
-        <geom name="hf" type="hfield" hfield="hf" pos="0 0 -1"/>
-        <body pos="0 0 -.92">
-          <freejoint/>
-          <geom name="hf_sphere" type="sphere" size=".1"/>
-        </body>
-        <geom name="box0" type="box" size=".2 .2 .2"/>
-        <body pos="-.56 0 0" euler="0 30 35">
-          <freejoint/>
-          <geom name="mesh_gap" type="mesh" mesh="hull" gap=".1"/>
-        </body>
-        <body pos=".44 0 0">
-          <freejoint/>
-          <geom name="sphere_gap" type="sphere" size=".2" gap=".1"/>
-        </body>
-      """,
-      include_hull=True,
-      extra_assets='<hfield name="hf" nrow="4" ncol="4" size="1 1 .1 .1"/>',
-      extra='<sensor><distance name="dist_bm" geom1="box0" geom2="mesh_gap" cutoff="1.0"/></sensor>',
+    # Separated in-gap normals (w2 - w1), distance sensor, and heightfield with packed/split CCD.
+    mjm, mjd, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        """
+          <geom name="hf" type="hfield" hfield="hf" pos="0 0 -1"/>
+          <body pos="0 0 -.92">
+            <freejoint/>
+            <geom name="hf_sphere" size=".1"/>
+          </body>
+          <geom name="box0" type="box" size=".2 .2 .2"/>
+          <body pos="-.56 0 0" euler="0 30 35">
+            <freejoint/>
+            <geom name="mesh_gap" type="mesh" mesh="hull" gap=".1"/>
+          </body>
+          <body pos=".44 0 0">
+            <freejoint/>
+            <geom name="sphere_gap" size=".2" gap=".1"/>
+          </body>
+        """,
+        include_hull=True,
+        extra_assets='          <hfield name="hf" nrow="4" ncol="4" size="1 1 .1 .1"/>',
+        extra="""
+          <sensor>
+            <distance name="dist_bm" geom1="box0" geom2="mesh_gap" cutoff="1.0"/>
+          </sensor>
+        """,
+      ),
+      nworld=2,
+      nconmax=nconmax,
     )
-    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2, nconmax=nconmax)
     qpos = np.tile(mjm.qpos0, (2, 1)).astype(np.float32)
     qpos[1, 7] -= 0.02  # mesh_gap slightly further in world 1
     qpos[1, 14] += 0.02  # sphere_gap slightly further in world 1
@@ -3767,7 +3785,7 @@ class CollisionTest(parameterized.TestCase):
       mujoco.mj_sensorPos(mjm, mjd)
       np.testing.assert_allclose(sensor_gpu[w], mjd.sensordata, rtol=1e-4, atol=1e-4)
 
-    # 2. Polygon-less meshes (mesh_polyadr < 0) fall back cleanly without multiccd.
+    # Polygon-less meshes (mesh_polyadr < 0) fall back cleanly without multiccd.
     _, _, m_nopoly, d_nopoly = test_data.fixture(xml=self._packed_ccd_xml(), nworld=2, nconmax=nconmax)
     m_nopoly.mesh_polyadr.fill_(-1)
     ctx_nopoly = prepare_collision_context(m_nopoly, d_nopoly)
