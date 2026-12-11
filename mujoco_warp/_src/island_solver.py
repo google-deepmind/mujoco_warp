@@ -618,10 +618,15 @@ def _rows():
     cone_weight_out: wp.array2d[float],
     cone_base_out: wp.array2d[int],
   ):
-    """Force and state of a row of an elliptic model at the start point."""
+    """Force and state of a row at row_jaref (an elliptic model's start point), classified by type.
+
+    Without efc_island, done_in has a column per world (update_efc_force).
+    """
     worldid, lane = wp.tid()
-    for row in range(lane, wp.min(nefc_in[worldid], efc_island_in.shape[1]), lanes):
-      islandid = efc_island_in[worldid, row]
+    for row in range(lane, wp.min(nefc_in[worldid], row_jaref_in.shape[1]), lanes):
+      islandid = int(0)
+      if efc_island_in:
+        islandid = efc_island_in[worldid, row]
       if done_in[worldid, islandid]:
         continue
       constraint_type = efc_type_in[worldid, row]
@@ -1203,14 +1208,13 @@ def _dofs(
     iqacc_out[worldid, row] = qacc0_in[worldid, dofid]
     iqfrc_smooth_out[worldid, row] = qfrc_smooth_in[worldid, dofid]
     iMa_out[worldid, row] = efc_Ma_in[worldid, dofid]
-  g = dof_group_in[worldid, dofid]
   if tree_awake_in:
     if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
       qacc_out[worldid, dofid] = 0.0
       qfrc_constraint_out[worldid, dofid] = 0.0
       efc_Ma_out[worldid, dofid] = 0.0
       return
-  if g < 0:
+  if dof_group_in[worldid, dofid] < 0:
     qacc_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
     qfrc_constraint_out[worldid, dofid] = 0.0
     efc_Ma_out[worldid, dofid] = qfrc_smooth_in[worldid, dofid]
@@ -2415,63 +2419,6 @@ def _jaref(
   Jaref_out[worldid, row] = res - efc_aref_in[worldid, row]
 
 
-@cache_kernel
-def _efc_force():
-  ROW = constraint_row(False)
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Model:
-    opt_impratio_invsqrt: wp.array[float],
-    # Data in:
-    nefc_in: wp.array[int],
-    contact_friction_in: wp.array[types.vec5],
-    contact_dim_in: wp.array[int],
-    contact_efc_address_in: wp.array2d[int],
-    efc_type_in: wp.array2d[int],
-    efc_id_in: wp.array2d[int],
-    efc_D_in: wp.array2d[float],
-    efc_frictionloss_in: wp.array2d[float],
-    # In:
-    Jaref_in: wp.array2d[float],
-    done_in: wp.array[bool],
-    # Data out:
-    efc_force_out: wp.array2d[float],
-    efc_state_out: wp.array2d[int],
-    # Out:
-    cone_coef_out: wp.array2d[types.vec6],
-    cone_weight_out: wp.array2d[float],
-    cone_base_out: wp.array2d[int],
-  ):
-    """Force and state of a row at Jaref, classified by type."""
-    worldid, row = wp.tid()
-    if done_in[worldid] or row >= wp.min(nefc_in[worldid], Jaref_in.shape[1]):
-      return
-    constraint_type = efc_type_in[worldid, row]
-    wp.static(ROW)(
-      opt_impratio_invsqrt,
-      contact_friction_in,
-      contact_dim_in,
-      contact_efc_address_in,
-      efc_type_in,
-      efc_id_in,
-      efc_D_in,
-      efc_frictionloss_in,
-      worldid,
-      row,
-      is_equality_row(constraint_type),
-      is_friction_row(constraint_type),
-      Jaref_in,
-      efc_force_out,
-      efc_state_out,
-      cone_coef_out,
-      cone_weight_out,
-      cone_base_out,
-    )
-
-  return kernel
-
-
 @wp.kernel(module="unique", enable_backward=False)
 def _qfrc_dense(
   # Model:
@@ -2659,9 +2606,11 @@ def init_jaref(m: types.Model, d: types.Data, Jaref: wp.array2d[float], done: wp
 
 def update_efc_force(m: types.Model, d: types.Data, Jaref: wp.array2d[float], done: wp.array[bool]):
   """solver._update_efc_force for rows in island order."""
+  rows_kernel = _rows()
+  lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, rows_kernel)
   wp.launch(
-    _efc_force(),
-    dim=(d.nworld, d.njmax),
+    rows_kernel,
+    dim=(d.nworld, lanes),
     inputs=[
       m.opt.impratio_invsqrt,
       d.nefc,
@@ -2672,8 +2621,10 @@ def update_efc_force(m: types.Model, d: types.Data, Jaref: wp.array2d[float], do
       d.efc.id,
       d.efc.D,
       d.efc.frictionloss,
+      None,
+      done.reshape((d.nworld, 1)),
       Jaref,
-      done,
+      lanes,
     ],
     outputs=[d.efc.force, d.efc.state, None, None, None],
   )
