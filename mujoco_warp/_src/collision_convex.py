@@ -825,6 +825,121 @@ def _ccd_overflow_reporter(warn: bool):
   return report_ccd_overflow
 
 
+@wp.func
+def _emit_ccd_contacts(
+  # Model:
+  opt_fricmix: int,
+  opt_solmix: int,
+  geom_condim: wp.array[int],
+  geom_priority: wp.array[int],
+  geom_solref: wp.array2d[wp.vec2],
+  geom_solimp: wp.array2d[vec5],
+  geom_friction: wp.array2d[wp.vec3],
+  geom_adhesion: wp.array2d[float],
+  pair_dim: wp.array[int],
+  pair_solref: wp.array2d[wp.vec2],
+  pair_solreffriction: wp.array2d[wp.vec2],
+  pair_solimp: wp.array2d[vec5],
+  pair_adhesion: wp.array2d[float],
+  pair_friction: wp.array2d[vec5],
+  # Data in:
+  naconmax_in: int,
+  # In:
+  ncon: int,
+  dist: float,
+  dists: wp.vec4,
+  witness1: mat43,
+  witness2: mat43,
+  origin: wp.vec3,
+  margin: float,
+  gap: float,
+  geoms: wp.vec2i,
+  pairid: wp.vec2i,
+  worldid: int,
+  # Data out:
+  contact_dist_out: wp.array[float],
+  contact_pos_out: wp.array[wp.vec3],
+  contact_frame_out: wp.array[wp.mat33],
+  contact_includemargin_out: wp.array[float],
+  contact_friction_out: wp.array[vec5],
+  contact_solref_out: wp.array[wp.vec2],
+  contact_solreffriction_out: wp.array[wp.vec2],
+  contact_solimp_out: wp.array[vec5],
+  contact_dim_out: wp.array[int],
+  contact_geom_out: wp.array[wp.vec2i],
+  contact_efc_address_out: wp.array2d[int],
+  contact_worldid_out: wp.array[int],
+  contact_type_out: wp.array[int],
+  contact_geomcollisionid_out: wp.array[int],
+  contact_adhesion_out: wp.array[float],
+  nacon_out: wp.array[int],
+):
+  condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+    opt_fricmix,
+    opt_solmix,
+    geom_condim,
+    geom_priority,
+    geom_solref,
+    geom_solimp,
+    geom_friction,
+    geom_adhesion,
+    pair_dim,
+    pair_solref,
+    pair_solreffriction,
+    pair_solimp,
+    pair_adhesion,
+    pair_friction,
+    geoms,
+    pairid[0],
+    worldid,
+  )
+
+  # When shapes overlap (inflated dist <= 0), witness1 has crossed past witness2, so
+  # witness1 - witness2 points from geom[0] to geom[1]. When shapes are separated in
+  # the gap band (inflated dist > 0), witness1 is on geom[0] and witness2 is on
+  # geom[1], so witness2 - witness1 points from geom[0] to geom[1].
+  if dist <= 0.0:
+    frame = make_frame(witness1[0] - witness2[0])
+  else:
+    frame = make_frame(witness2[0] - witness1[0])
+
+  for i in range(ncon):
+    write_contact(
+      naconmax_in,
+      i,
+      dists[i] + margin,
+      0.5 * (witness1[i] + witness2[i]) + origin,
+      frame,
+      margin,
+      gap,
+      condim,
+      friction,
+      solref,
+      solreffriction,
+      solimp,
+      adhesion,
+      geoms,
+      pairid,
+      worldid,
+      contact_dist_out,
+      contact_pos_out,
+      contact_frame_out,
+      contact_includemargin_out,
+      contact_friction_out,
+      contact_solref_out,
+      contact_solreffriction_out,
+      contact_solimp_out,
+      contact_dim_out,
+      contact_geom_out,
+      contact_efc_address_out,
+      contact_worldid_out,
+      contact_type_out,
+      contact_geomcollisionid_out,
+      contact_adhesion_out,
+      nacon_out,
+    )
+
+
 @cache_kernel
 def _ccd_contact_evaluator(
   geomtype1: int,
@@ -1018,7 +1133,7 @@ def _ccd_contact_evaluator(
           wp.static(geomtype2),
         )
 
-    condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+    _emit_ccd_contacts(
       opt_fricmix,
       opt_solmix,
       geom_condim,
@@ -1033,55 +1148,35 @@ def _ccd_contact_evaluator(
       pair_solimp,
       pair_adhesion,
       pair_friction,
+      naconmax_in,
+      ncollision,
+      dist,
+      dists,
+      witness1,
+      witness2,
+      origin,
+      margin,
+      gap,
       geoms,
-      pairid[0],
+      pairid,
       worldid,
+      contact_dist_out,
+      contact_pos_out,
+      contact_frame_out,
+      contact_includemargin_out,
+      contact_friction_out,
+      contact_solref_out,
+      contact_solreffriction_out,
+      contact_solimp_out,
+      contact_dim_out,
+      contact_geom_out,
+      contact_efc_address_out,
+      contact_worldid_out,
+      contact_type_out,
+      contact_geomcollisionid_out,
+      contact_adhesion_out,
+      nacon_out,
     )
-
-    # When shapes overlap (inflated dist <= 0), witness1 has crossed past witness2, so
-    # witness1 - witness2 points from geom[0] to geom[1]. When shapes are separated in
-    # the gap band (inflated dist > 0), witness1 is on geom[0] and witness2 is on
-    # geom[1], so witness2 - witness1 points from geom[0] to geom[1].
-    if dist <= 0.0:
-      frame = make_frame(witness1[0] - witness2[0])
-    else:
-      frame = make_frame(witness2[0] - witness1[0])
-
-    for i in range(ncollision):
-      write_contact(
-        naconmax_in,
-        i,
-        dists[i] + margin,
-        0.5 * (witness1[i] + witness2[i]) + origin,
-        frame,
-        margin,
-        gap,
-        condim,
-        friction,
-        solref,
-        solreffriction,
-        solimp,
-        adhesion,
-        geoms,
-        pairid,
-        worldid,
-        contact_dist_out,
-        contact_pos_out,
-        contact_frame_out,
-        contact_includemargin_out,
-        contact_friction_out,
-        contact_solref_out,
-        contact_solreffriction_out,
-        contact_solimp_out,
-        contact_dim_out,
-        contact_geom_out,
-        contact_efc_address_out,
-        contact_worldid_out,
-        contact_type_out,
-        contact_geomcollisionid_out,
-        contact_adhesion_out,
-        nacon_out,
-      )
 
   return eval_ccd_write_contact
 
@@ -2064,7 +2159,7 @@ def _epa_pair_evaluator(
           wp.static(geomtype2),
         )
 
-    condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+    _emit_ccd_contacts(
       opt_fricmix,
       opt_solmix,
       geom_condim,
@@ -2079,51 +2174,35 @@ def _epa_pair_evaluator(
       pair_solimp,
       pair_adhesion,
       pair_friction,
+      naconmax_in,
+      ncollision,
+      dist,
+      dists,
+      witness1,
+      witness2,
+      origin,
+      margin,
+      gap,
       geoms,
-      pairid[0],
+      pairid,
       worldid,
+      contact_dist_out,
+      contact_pos_out,
+      contact_frame_out,
+      contact_includemargin_out,
+      contact_friction_out,
+      contact_solref_out,
+      contact_solreffriction_out,
+      contact_solimp_out,
+      contact_dim_out,
+      contact_geom_out,
+      contact_efc_address_out,
+      contact_worldid_out,
+      contact_type_out,
+      contact_geomcollisionid_out,
+      contact_adhesion_out,
+      nacon_out,
     )
-
-    if dist <= 0.0:
-      frame = make_frame(witness1[0] - witness2[0])
-    else:
-      frame = make_frame(witness2[0] - witness1[0])
-
-    for c in range(ncollision):
-      write_contact(
-        naconmax_in,
-        c,
-        dists[c] + margin,
-        0.5 * (witness1[c] + witness2[c]) + origin,
-        frame,
-        margin,
-        gap,
-        condim,
-        friction,
-        solref,
-        solreffriction,
-        solimp,
-        adhesion,
-        geoms,
-        pairid,
-        worldid,
-        contact_dist_out,
-        contact_pos_out,
-        contact_frame_out,
-        contact_includemargin_out,
-        contact_friction_out,
-        contact_solref_out,
-        contact_solreffriction_out,
-        contact_solimp_out,
-        contact_dim_out,
-        contact_geom_out,
-        contact_efc_address_out,
-        contact_worldid_out,
-        contact_type_out,
-        contact_geomcollisionid_out,
-        contact_adhesion_out,
-        nacon_out,
-      )
 
   return eval_epa_pair
 
