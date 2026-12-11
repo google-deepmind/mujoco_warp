@@ -151,14 +151,19 @@ def _kinematics_branch(enable_sleep: bool = False):
     start = body_branch_start[branchid]
     end = body_branch_start[branchid + 1]
 
+    is_mocap = False
     if wp.static(enable_sleep):
-      if body_mocapid[body_branches[start]] < 0 and _tree_asleep(tree_awake_in, worldid, body_treeid[body_branches[end - 1]]):
+      is_mocap = body_mocapid[body_branches[start]] >= 0
+      if not is_mocap and _tree_asleep(tree_awake_in, worldid, body_treeid[body_branches[start]]):
         return
 
     qpos = qpos_in[worldid]
 
     for i in range(start, end):
       bodyid = body_branches[i]
+      if wp.static(enable_sleep):
+        if not is_mocap and _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+          break
       pid = body_parentid[bodyid]
       jntadr = body_jntadr[bodyid]
       jntnum = body_jntnum[bodyid]
@@ -385,9 +390,6 @@ def _geom_local_to_global(enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
-    body_rootid: wp.array[int],
-    body_weldid: wp.array[int],
-    body_mocapid: wp.array[int],
     body_treeid: wp.array[int],
     geom_bodyid: wp.array[int],
     geom_pos: wp.array2d[wp.vec3],
@@ -402,11 +404,6 @@ def _geom_local_to_global(enable_sleep: bool = False):
   ):
     worldid, geomid = wp.tid()
     bodyid = geom_bodyid[geomid]
-
-    if body_weldid[bodyid] == 0 and body_mocapid[body_rootid[bodyid]] == -1:
-      # geoms attached to the world are static (unless they are descended from mcocap bodies)
-      # for such static geoms, geom_xpos and geom_xquat are computed only once during make_data
-      return
 
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
@@ -752,9 +749,6 @@ def kinematics2(m: Model, d: Data):
     _geom_local_to_global(enable_sleep),
     dim=(d.nworld, m.ngeom),
     inputs=[
-      m.body_rootid,
-      m.body_weldid,
-      m.body_mocapid,
       m.body_treeid,
       m.geom_bodyid,
       m.geom_pos,

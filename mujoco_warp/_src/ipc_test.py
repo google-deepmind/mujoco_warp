@@ -1869,11 +1869,12 @@ class IpcTest(parameterized.TestCase):
       </mujoco>
       """,
       nworld=nworld,
+      batch_sizes={"geom_pos": nworld},
     )
     if nworld == 2:
-      gxpos = d.geom_xpos.numpy()
-      gxpos[1, 0, 2] = 0.07
-      d.geom_xpos.assign(gxpos)
+      gpos = m.geom_pos.numpy()
+      gpos[1, 0, 2] = 0.07
+      m.geom_pos.assign(gpos)
 
     with wp.ScopedCapture() as capture:
       mjw.step(m, d)
