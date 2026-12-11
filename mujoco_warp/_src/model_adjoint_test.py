@@ -65,9 +65,8 @@ class ModelAdjointTest(parameterized.TestCase):
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     for name in ("qpos", "qvel", "qacc"):
       getattr(out, name).fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     m.body_mass.grad.fill_(0.25)
     m.dof_armature.grad.fill_(0.25)
     tape.backward(
@@ -146,10 +145,9 @@ class ModelAdjointTest(parameterized.TestCase):
       field.requires_grad = True
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     out.qvel.fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     seed = rng.normal(size=d.qvel.shape).astype(np.float32)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     for name in names:
       getattr(m, name).grad.fill_(0.125)
     tape.backward(grads={out.qvel: wp.array(seed)})
@@ -211,14 +209,13 @@ class ModelAdjointTest(parameterized.TestCase):
       nconmax=0,
       njmax=0,
     )
-    bc = mjw.create_backward_context(m, d)
     out = mjw.make_data(mjm, nconmax=0, njmax=0)
     with wp.Tape():
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     # The layout check remains effective after caching support with no parameter gradients.
     getattr(m, field).requires_grad = True
     with self.assertRaisesRegex(NotImplementedError, f"{field}.*missing couplings"), wp.Tape():
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
 
 
 if __name__ == "__main__":

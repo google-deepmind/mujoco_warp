@@ -84,7 +84,6 @@ def optimize(size=8, steps=100, iterations=20, timestep=0.001, view=False):
   mujoco.mj_forward(model, data)
   m = mjw.put_model(model)
   states = [mjw.put_data(model, data, nconmax=0, njmax=0) for _ in range(steps + 1)]
-  bc = mjw.create_backward_context(m, states[0])
   target = data.flexvert_xpos.copy() + [0.3, 0.15, 0.2]
   # A non-rigid target makes the optimization depend on the flex force adjoints.
   target[:, 2] += 0.025 * np.cos(8 * target[:, 0]) * np.sin(6 * target[:, 1])
@@ -97,7 +96,7 @@ def optimize(size=8, steps=100, iterations=20, timestep=0.001, view=False):
     loss.zero_()
     with wp.Tape() as tape:
       for before, after in zip(states, states[1:]):
-        mjw.step(m, before, after, bc=bc)
+        mjw.step(m, before, after)
       wp.launch(
         _loss,
         dim=1,

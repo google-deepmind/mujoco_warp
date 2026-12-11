@@ -40,9 +40,8 @@ class ConstraintAdjointTest(parameterized.TestCase):
     )
     out.qvel.fill_(wp.inf)
     seed = np.linspace(0.2, 0.8, m.nv, dtype=np.float32)[None] * np.arange(1, d.nworld + 1, dtype=np.float32)[:, None]
-    bc = mjw.create_backward_context(m, d)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     forces, states = out.efc.force.numpy().copy(), out.efc.state.numpy().copy()
     grads = {out.qvel: wp.array(seed)}
 
@@ -311,10 +310,9 @@ class ConstraintAdjointTest(parameterized.TestCase):
       field.requires_grad = True
     out = mjw.make_data(mjm, nworld=nworld, naconmax=d.naconmax, njmax=d.njmax)
     out.qvel.fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     seed = np.linspace(-0.3, 0.7, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     for name in fields:
       getattr(m, name).grad.fill_(0.125)
     tape.backward(grads={out.qvel: wp.array(seed)})

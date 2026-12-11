@@ -35,7 +35,6 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import diff
 from mujoco_warp._src import forward
 from mujoco_warp._src import forward_adjoint
-from mujoco_warp._src import io
 from mujoco_warp._src import math
 from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import smooth
@@ -64,47 +63,44 @@ from mujoco_warp._src.warp_util import is_array_spec
 # These kernels differentiate through @wp.funcs defined in other modules.
 wp.set_module_options({"enable_backward": True})
 
-# BackwardContext scratch accumulators; helper-local buffers are initialized by their producers.
-_SCRATCH_FIELDS_TO_ZERO = (
-  # State and residual accumulators.
-  "adj_qpos",
-  "adj_qvel",
-  "adj_qacc",
-  "adj_mocap_pos",
-  "adj_mocap_quat",
-  "res_qpos",
-  "res_qvel",
-  "res_ten_length",
-  "res_ten_J",
-  "adj_dof",
-  "res_dof",
-  # Contact accumulators.
-  "adj_efc_pos",
-  "adj_contact_pos",
-  "adj_contact_frame",
-  "res_flexvert_xpos",
-  "adj_subtree_com",
-  "adj_cdof",
-  # Constraint-parameter accumulators.
-  "res_dof_frictionloss",
-  "res_dof_solref",
-  "res_dof_solimp",
-  "res_eq_solref",
-  "res_eq_solimp",
-  "res_jnt_solref",
-  "res_jnt_solimp",
-)
+
+@wp.kernel(enable_backward=False)
+def _copy_retained_poses(
+  # Model:
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_mocapid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  # Data in:
+  xpos_in: wp.array2d[wp.vec3],
+  xquat_in: wp.array2d[wp.quat],
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  # Data out:
+  xpos_out: wp.array2d[wp.vec3],
+  xquat_out: wp.array2d[wp.quat],
+  geom_xpos_out: wp.array2d[wp.vec3],
+  geom_xquat_out: wp.array2d[wp.quat],
+):
+  worldid, geomid = wp.tid()
+  if geomid == 0:
+    xpos_out[worldid, 0] = xpos_in[worldid, 0]
+    xquat_out[worldid, 0] = xquat_in[worldid, 0]
+  if geom_xpos_out and geomid < geom_bodyid.shape[0]:
+    bodyid = geom_bodyid[geomid]
+    if body_weldid[bodyid] == 0 and body_mocapid[body_rootid[bodyid]] == -1:
+      geom_xpos_out[worldid, geomid] = geom_xpos_in[worldid, geomid]
+      geom_xquat_out[worldid, geomid] = geom_xquat_in[worldid, geomid]
 
 
-def _reset_backward_context(bc: BackwardContext):
-  """Resets accumulators, leaving producer-initialized scratch for its next use."""
-  for field in dataclasses.fields(bc):
-    value = getattr(bc, field.name)
-    if isinstance(value, wp.array):
-      if field.name in _SCRATCH_FIELDS_TO_ZERO:
-        value.zero_()
-      if value.grad is not None:
-        value.grad.zero_()
+def _prepare_poses(m: Model, d: Data, bc: BackwardContext):
+  """Copies the poses skipped by kinematics from this call's Data, including on graph replay."""
+  wp.launch(
+    _copy_retained_poses,
+    dim=(d.nworld, max(1, m.ngeom)),
+    inputs=[m.body_rootid, m.body_weldid, m.body_mocapid, m.geom_bodyid, d.xpos, d.xquat, d.geom_xpos, d.geom_xquat],
+    outputs=[bc.scratch["xpos"], bc.scratch["xquat"], bc.scratch.get("geom_xpos"), bc.scratch.get("geom_xquat")],
+  )
 
 
 # Cache by identity without retaining models or their device buffers.
@@ -118,7 +114,7 @@ def _model_supported(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
   if cached is not None and cached[0]() is m:
     return (), cached[1]
   if wp.get_device().is_capturing:
-    raise NotImplementedError("call create_backward_context or record a supported step before CUDA graph capture")
+    raise NotImplementedError("record a supported step before CUDA graph capture")
 
   reasons = []
   unsupported_parameters = set()
@@ -204,50 +200,151 @@ def _assert_model_supported(m: Model):
     )
 
 
-def create_backward_context(m: Model, d: Data) -> BackwardContext:
-  """Initializes analytic differentiation and allocates backward workspace for ``(m, d)``.
+# Data fields overwritten during kinematic replay.
+_BODY_FIELDS = ("xpos", "xquat", "xanchor", "xaxis")
+_POSE_FIELDS = ("xipos", "xiquat", "geom_xpos", "geom_xquat", "site_xpos", "site_xquat", "subtree_com", "cinert", "cdof")
+_TENDON_FIELDS = ("ten_length", "ten_J", "ten_velocity", "ten_wrapnum", "ten_wrapadr", "wrap_obj", "wrap_xpos")
+_FLEX_FIELDS = (
+  "flexnode_xpos",
+  "flexvert_xpos",
+  "flexedge_J",
+  "flexedge_length",
+  "flexedge_velocity",
+  "face_xpos",
+  "face_quat",
+  "flex_hessian_valid",
+  "flex_rod_chain_valid",
+  "flex_rod_ref_ok",
+  "flex_rod_frame0_loc",
+  "flex_rod_frame0_ref",
+  "flex_rod_tail_loc",
+  "flex_rodhinge_om0",
+)
+_CONSTRAINT_PARAMS = ("dof_frictionloss", "dof_solref", "dof_solimp", "eq_solref", "eq_solimp", "jnt_solref", "jnt_solimp")
+_PARAMS = _CONSTRAINT_PARAMS + ("body_mass", "body_inertia")
 
-  Create the context before recording a tape or capturing a CUDA graph. Declared Data fields
-  receive gradient buffers automatically; Model parameters remain opt-in via requires_grad.
-  """
-  _register_adjoints()
-  # Cache fixed model metadata before CUDA capture.
-  _model_supported(m)
-  return _create_backward_context(m, d)
+
+# FK assigns the input cotangents in full. Tendons also use the pose and Jacobian reverse.
+_FK_FIELDS = ("adj_qpos", "adj_mocap_pos", "adj_mocap_quat")
+_TENDON_FK_FIELDS = (
+  "res_ten_length",
+  "res_ten_J",
+  "adj_xipos",
+  "adj_xiquat",
+  "adj_subtree_com",
+  "adj_cdof",
+  "smooth_res_dof",
+  "smooth_ceff",
+)
 
 
-def _create_backward_context(m: Model, d: Data) -> BackwardContext:
-  """Allocates backward scratch without inspecting model support."""
-  sizes = {field.name: getattr(m, field.name) for field in dataclasses.fields(Model) if field.type is int}
-  sizes.update(
+def _allocate_backward_context(m: Model, d: Data, bc: BackwardContext, *, kinematics_only: bool):
+  """Allocates missing buffers, keeping any storage already bound to an FK call."""
+  replay = _BODY_FIELDS
+  if not kinematics_only or m.ntendon or m.nflex:
+    replay += _POSE_FIELDS
+  if m.ntendon:
+    replay += _TENDON_FIELDS
+  if m.nflex:
+    replay += _FLEX_FIELDS
+  for name in replay:
+    if name not in bc.scratch:
+      bc.scratch[name] = wp.empty_like(getattr(d, name), requires_grad=False)
+
+  sizes = dict(
+    vars(m),
     nworld=d.nworld,
-    njmax=d.efc.type.shape[1],
-    naconmax=d.contact.pos.shape[0],
+    njmax=d.njmax,
+    njmax_pad=d.njmax_pad,
+    naconmax=d.naconmax,
     qld_total=d.qLD.shape[1],
     nbodyfree=m.body_freeadr.size,
   )
-  arrays = {
-    field.name: io._create_array(None, field.type, sizes)
-    for field in dataclasses.fields(BackwardContext)
-    if is_array_spec(field.type)
-  }
-  arrays.update(
-    res_dof_frictionloss=wp.zeros_like(m.dof_frictionloss, requires_grad=False),
-    res_dof_solref=wp.zeros_like(m.dof_solref, requires_grad=False),
-    res_dof_solimp=wp.zeros_like(m.dof_solimp, requires_grad=False),
-    res_eq_solref=wp.zeros_like(m.eq_solref, requires_grad=False),
-    res_eq_solimp=wp.zeros_like(m.eq_solimp, requires_grad=False),
-    res_jnt_solref=wp.zeros_like(m.jnt_solref, requires_grad=False),
-    res_jnt_solimp=wp.zeros_like(m.jnt_solimp, requires_grad=False),
-    res_body_mass=wp.zeros_like(m.body_mass, requires_grad=False),
-    res_body_inertia=wp.zeros_like(m.body_inertia, requires_grad=False),
+  fk_fields = _FK_FIELDS + (_TENDON_FK_FIELDS if m.ntendon else ())
+  for field in dataclasses.fields(bc):
+    if kinematics_only and field.name not in fk_fields:
+      continue
+    if is_array_spec(field.type) and getattr(bc, field.name) is None:
+      shape = tuple(sizes[dim] if isinstance(dim, str) else dim for dim in field.type.shape)
+      setattr(bc, field.name, wp.empty(shape, dtype=field.type.dtype))
+
+  if not kinematics_only:
+    bc.solver_ctx = solver.create_solver_context(m, d)
+    if d.naconmax:
+      bc.collision_ctx = collision_convex_adjoint.create_collision_backward_context(m, d)
+    for name in _PARAMS:
+      setattr(bc, "res_" + name, wp.empty_like(getattr(m, name), requires_grad=False))
+
+
+def create_backward_context(m: Model, d: Data) -> BackwardContext:
+  """Allocates a standalone context for internal adjoint helpers."""
+  bc = BackwardContext()
+  _allocate_backward_context(m, d, bc, kinematics_only=False)
+  return bc
+
+
+def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = None) -> BackwardContext:
+  """Binds one context per model and compatible layout to the recorded callbacks.
+
+  Warp executes the callbacks sequentially. Only the callbacks own the buffers, so resetting
+  the tape releases them and an independent recording cannot reuse them accidentally.
+  """
+  contexts = getattr(tape, "_mjwarp_contexts", None)
+  if contexts is None:
+    contexts = tape._mjwarp_contexts = weakref.WeakValueDictionary()
+
+  kinematics_only = d_out is None
+  if d_out is not None:
+    d = d_out
+  key = (
+    id(m),
+    m.body_parentid,
+    d.qpos.device.alias,
+    d.nworld,
+    d.naconmax,
+    d.naccdmax,
+    m.opt.disableflags,
+    m.opt.ccd_iterations,
+    d.njmax,
+    d.njmax_pad,
+    d.qLD.shape,
+    m.opt.cone,
+    m.opt.integrator,
+    m.opt.solver,
+    tuple(getattr(m, name).shape for name in _PARAMS),
   )
-  return BackwardContext(
-    solver_ctx=solver.create_solver_context(m, d),
-    scratch=adjoint_util.clone_nograd(d),
-    collision_ctx=collision_convex_adjoint.create_collision_backward_context(m, d),
-    **arrays,
-  )
+  bc = contexts.get(key)
+  if bc is None:
+    bc = BackwardContext()
+    _allocate_backward_context(m, d, bc, kinematics_only=kinematics_only)
+    contexts[key] = bc
+  elif not kinematics_only and bc.qpos is None:
+    _allocate_backward_context(m, d, bc, kinematics_only=False)
+  return bc
+
+
+def _reset_backward_context(m: Model, d: Data, bc: BackwardContext):
+  """Clears step accumulators. Kinematics assigns qpos and mocap cotangents in full."""
+  bc.adj_qvel.zero_()
+  bc.adj_qacc.zero_()
+  bc.res_qpos.zero_()
+  bc.res_qvel.zero_()
+  bc.res_ten_length.zero_()
+  bc.res_ten_J.zero_()
+  bc.res_flexvert_xpos.zero_()
+  if m.body_freeadr.size:
+    bc.adj_dof.zero_()
+  if d.njmax:
+    bc.res_dof.zero_()
+    for name in _CONSTRAINT_PARAMS:
+      if getattr(m, name).requires_grad:
+        getattr(bc, "res_" + name).zero_()
+    if d.naconmax:
+      bc.adj_efc_pos.zero_()
+      bc.adj_contact_pos.zero_()
+      bc.adj_contact_frame.zero_()
+      bc.adj_subtree_com.zero_()
+      bc.adj_cdof.zero_()
 
 
 def _assert_step_supported(m: Model):
@@ -604,48 +701,25 @@ _KINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
 _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
 
 
-def _has_kinematics_grad(d: Data) -> bool:
-  """Returns whether a nonempty kinematic output has a gradient buffer."""
-  return any(getattr(d, name).size and getattr(d, name).requires_grad for name in _KINEMATICS_OUT_FIELDS)
-
-
 def _shares_memory(a: wp.array, b: wp.array) -> bool:
   """Returns whether two nonempty arrays share any memory."""
   return bool(a.size and b.size) and a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
 
 
-def _context_supported(m: Model, d: Data, *, bc: BackwardContext | None = None) -> tuple[str, ...]:
-  """Checks that an explicitly supplied workspace fits the model and data."""
-  if bc is None:
-    return ()
-  if bc.qDeriv.shape != (d.nworld, m.nC):
-    return ("backward context has an incompatible velocity-matrix shape",)
-  for name in ("qpos", "qvel", "act", "xpos", "geom_xpos", "site_xpos", "qLD"):
-    if getattr(bc.scratch, name).shape != getattr(d, name).shape:
-      return (f"backward context has an incompatible {name} shape",)
-  for name in ("naconmax", "njmax"):
-    if getattr(bc.scratch, name) != getattr(d, name):
-      return (f"backward context has an incompatible {name}",)
-  return ()
-
-
-def _fwd_kinematics_supported(m: Model, d: Data, *, bc: BackwardContext | None = None) -> tuple[str, ...]:
+def _fwd_kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
   """Rejects skipped sleeping-body updates that have no kinematics adjoint."""
   if m.opt.enableflags & EnableBit.SLEEP:
     return ("fwd_kinematics() differentiation does not support sleep",)
-  return _context_supported(m, d, bc=bc)
+  return ()
 
 
-def step_supported(m: Model, d: Data, d_out: Data | None = None, *, bc: BackwardContext | None = None) -> tuple[str, ...]:
+def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
   """Returns unsupported-step reasons using the diff API's callback signature."""
   if d_out is None or d_out is d:
     return ("step() differentiation requires distinct input and output Data; in-place is unsupported",)
   for name in ("nworld", "naconmax", "njmax"):
     if getattr(d, name) != getattr(d_out, name):
       return (f"step() differentiation expected matching {name}",)
-  reasons = _context_supported(m, d, bc=bc)
-  if reasons:
-    return reasons
   # The backward linearizes at the input state, so the step must not overwrite it.
   for name in _STEP_IN_FIELDS:
     if any(_shares_memory(getattr(d, name), getattr(d_out, out)) for out in _STEP_OUT_FIELDS):
@@ -760,107 +834,23 @@ def _clear_kinematics_adjoints(d: Data):
 
 def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -> Data:
   """Prepares backward inputs, replayed kinematics and velocity matrices."""
-  kinematics_grad = _has_kinematics_grad(d_out)
-  d_kin = bc.scratch if kinematics_grad else d_out
-  # Borrow only read-only state and forward caches; all other fields remain backward scratch.
+  _prepare_poses(m, d_out, bc)
+  # Forward caches are read-only; only replayed poses and constraint forces need private storage.
   d_bwd = dataclasses.replace(
-    bc.scratch,
-    nworld=d_out.nworld,
-    naconmax=d_out.naconmax,
-    njmax=d_out.njmax,
-    ne=d_out.ne,
-    nf=d_out.nf,
-    nefc=d_out.nefc,
-    nacon=d_out.nacon,
+    d_out,
     qpos=d.qpos,
     qvel=d.qvel,
-    eq_active=d.eq_active,
+    act=d.act,
     ctrl=d.ctrl,
     mocap_pos=d.mocap_pos,
     mocap_quat=d.mocap_quat,
-    act=d.act,
-    act_dot=d_out.act_dot,
-    qacc=d_out.qacc,
-    xpos=d_kin.xpos,
-    xquat=d_kin.xquat,
-    xipos=d_kin.xipos,
-    xiquat=d_kin.xiquat,
-    xanchor=d_kin.xanchor,
-    geom_xpos=d_kin.geom_xpos,
-    geom_xquat=d_kin.geom_xquat,
-    site_xpos=d_kin.site_xpos,
-    subtree_com=d_kin.subtree_com,
-    cdof=d_kin.cdof,
-    cinert=d_kin.cinert,
-    crb=d_out.crb,
-    M=d_out.M,
-    qLD=d_out.qLD,
-    qLDiagInv=d_out.qLDiagInv,
-    tree_awake=d_out.tree_awake,
-    cvel=d_out.cvel,
-    cdof_dot=d_out.cdof_dot,
-    cfrc_ext=d_out.cfrc_ext,
-    actuator_length=d_out.actuator_length,
-    actuator_velocity=d_out.actuator_velocity,
-    actuator_force=d_out.actuator_force,
-    moment_rownnz=d_out.moment_rownnz,
-    moment_rowadr=d_out.moment_rowadr,
-    moment_colind=d_out.moment_colind,
-    actuator_moment=d_out.actuator_moment,
-    qfrc_actuator=d_out.qfrc_actuator,
-    qfrc_smooth=d_out.qfrc_smooth,
-    dof_frictionadr=d_out.dof_frictionadr,
-    tree_island=d_out.tree_island,
-    map_dof2idof=d_out.map_dof2idof,
-    map_idof2dof=d_out.map_idof2dof,
-    island_order=d_out.island_order,
-    island_groups=d_out.island_groups,
-    ten_J=d_kin.ten_J,
-    ten_length=d_kin.ten_length,
-    ten_velocity=d_kin.ten_velocity,
-    contact=dataclasses.replace(
-      bc.scratch.contact,
-      dist=d_out.contact.dist,
-      pos=d_out.contact.pos,
-      frame=d_out.contact.frame,
-      includemargin=d_out.contact.includemargin,
-      friction=d_out.contact.friction,
-      solref=d_out.contact.solref,
-      solreffriction=d_out.contact.solreffriction,
-      solimp=d_out.contact.solimp,
-      dim=d_out.contact.dim,
-      geom=d_out.contact.geom,
-      flex=d_out.contact.flex,
-      elem=d_out.contact.elem,
-      vert=d_out.contact.vert,
-      efc_address=d_out.contact.efc_address,
-      worldid=d_out.contact.worldid,
-      geomcollisionid=d_out.contact.geomcollisionid,
-    ),
-    efc=dataclasses.replace(
-      bc.scratch.efc,
-      type=d_out.efc.type,
-      id=d_out.efc.id,
-      J_rownnz=d_out.efc.J_rownnz,
-      J_rowadr=d_out.efc.J_rowadr,
-      J_colind=d_out.efc.J_colind,
-      J=d_out.efc.J,
-      pos=d_out.efc.pos,
-      margin=d_out.efc.margin,
-      D=d_out.efc.D,
-      vel=d_out.efc.vel,
-      aref=d_out.efc.aref,
-      frictionloss=d_out.efc.frictionloss,
-      jtdaj_adr=d_out.efc.jtdaj_adr,
-      jtdaj_nrow=d_out.efc.jtdaj_nrow,
-      jtdaj_nblock=d_out.efc.jtdaj_nblock,
-    ),
+    efc=dataclasses.replace(d_out.efc, force=bc.efc_force, state=bc.efc_state),
+    **bc.scratch,
   )
-  if kinematics_grad:
-    # A later fwd_kinematics call may recompute d_out using d_out.qpos.
-    # Step backward needs kinematics and COM values computed from d.qpos.
-    smooth.kinematics(m, d_bwd)
-    smooth.com_pos(m, d_bwd)
+  # A later fwd_kinematics may have overwritten the output with poses at d_out.qpos.
+  smooth.kinematics(m, d_bwd)
+  smooth.com_pos(m, d_bwd)
+  if m.ntendon:
     smooth.tendon(m, d_bwd)
     wp.launch(
       forward._tendon_velocity,
@@ -876,14 +866,11 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
 
 
 @event_scope
-def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = None):
+def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data):
   """Computes the step adjoint after support validation."""
-  bc = bc or _create_backward_context(m, d)
-  _reset_backward_context(bc)
+  _reset_backward_context(m, d_out, bc)
   d_bwd = step_backward_scratch(m, d, d_out, bc)
-  kinematics_grad = _has_kinematics_grad(d_out)
-  if kinematics_grad:
-    forward_adjoint.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
+  forward_adjoint.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
   # Combine direct tendon outputs with residual cotangents before the single geometry reverse.
   # Residual writeback subtracts these buffers, so direct output seeds enter with a minus sign.
   for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
@@ -893,8 +880,7 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = N
   _forward_backward_ift(m, d, d_out, d_bwd, adj_qacc, bc)
   _write_input_adjoints(d, bc)
   _write_user_adjoints(d, d_out, bc)
-  if kinematics_grad:
-    _clear_kinematics_adjoints(d_out)
+  _clear_kinematics_adjoints(d_out)
   # These values overwrite their output buffers. Shared user inputs keep their accumulated
   # cotangents; distinct copies must be consumed before an earlier call receives them.
   for name in _STEP_OUT_FIELDS + _STEP_USER_FIELDS:
@@ -904,19 +890,11 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext | None = N
       output.grad.zero_()
 
 
-def fwd_kinematics_backward_scratch(d: Data, bc: BackwardContext) -> Data:
-  """Borrows FK inputs while retaining private storage for recomputed poses."""
-  return dataclasses.replace(bc.scratch, nworld=d.nworld, qpos=d.qpos, mocap_pos=d.mocap_pos, mocap_quat=d.mocap_quat)
-
-
 @event_scope
-def fwd_kinematics_backward(m: Model, d: Data, bc: BackwardContext | None = None):
+def fwd_kinematics_backward(bc: BackwardContext, m: Model, d: Data):
   """Maps body, site and tendon cotangents to qpos and mocap inputs."""
-  kinematics_grad = _has_kinematics_grad(d)
-  if not kinematics_grad:
-    return
-  bc = bc or _create_backward_context(m, d)
-  d_bwd = fwd_kinematics_backward_scratch(d, bc)
+  _prepare_poses(m, d, bc)
+  d_bwd = dataclasses.replace(d, **bc.scratch)
   if m.ntendon or m.nflex:
     smooth.kinematics(m, d_bwd)
     smooth.com_pos(m, d_bwd)
@@ -928,25 +906,25 @@ def fwd_kinematics_backward(m: Model, d: Data, bc: BackwardContext | None = None
   _write_kinematics_adjoints(d, bc)
 
 
-def _register_adjoints() -> None:
-  """Installs numerical gradient rules and analytic step/kinematics adjoints."""
-  # Preserve the smooth zero-angle derivatives of our quaternion helpers.
-  wp.func_grad(math.quat_integrate)(adjoint_util.adj_quat_integrate)
-  wp.func_grad(math.quat_to_vel)(adjoint_util.adj_quat_to_vel)
-  diff.register_adjoint(
-    "step",
-    step_backward,
-    in_fields=_STEP_IN_FIELDS + _STEP_USER_FIELDS,
-    out_fields=_STEP_OUT_FIELDS + _STEP_USER_FIELDS + _KINEMATICS_OUT_FIELDS,
-    model_fields=_STEP_MODEL_FIELDS,
-    supported=step_supported,
-  )
-  diff.register_adjoint(
-    "fwd_kinematics",
-    fwd_kinematics_backward,
-    in_fields=_KINEMATICS_IN_FIELDS,
-    out_fields=_KINEMATICS_OUT_FIELDS,
-    # These fields affect inertial caches, but not the differentiated body and site poses.
-    model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
-    supported=_fwd_kinematics_supported,
-  )
+# Preserve the smooth zero-angle derivatives of our quaternion helpers.
+wp.func_grad(math.quat_integrate)(adjoint_util.adj_quat_integrate)
+wp.func_grad(math.quat_to_vel)(adjoint_util.adj_quat_to_vel)
+diff.register_adjoint(
+  "step",
+  step_backward,
+  in_fields=_STEP_IN_FIELDS + _STEP_USER_FIELDS,
+  out_fields=_STEP_OUT_FIELDS + _STEP_USER_FIELDS + _KINEMATICS_OUT_FIELDS,
+  model_fields=_STEP_MODEL_FIELDS,
+  supported=step_supported,
+  context=get_backward_context,
+)
+diff.register_adjoint(
+  "fwd_kinematics",
+  fwd_kinematics_backward,
+  in_fields=_KINEMATICS_IN_FIELDS,
+  out_fields=_KINEMATICS_OUT_FIELDS,
+  # These fields affect inertial caches, but not the differentiated body and site poses.
+  model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
+  supported=_fwd_kinematics_supported,
+  context=get_backward_context,
+)

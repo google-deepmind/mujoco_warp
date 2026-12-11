@@ -23,6 +23,7 @@ import numpy as np
 import warp as wp
 
 import mujoco_warp as mjw
+from mujoco_warp._src import adjoint
 from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import forward
 from mujoco_warp._src.types import OverflowType
@@ -107,7 +108,6 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
   if not 0 <= world_id < initial.nworld:
     raise ValueError(f"diff_world={world_id} must be between 0 and {initial.nworld - 1}")
   source, output = (adjoint_util.clone_nograd(initial) for _ in range(2))
-  bc = mjw.create_backward_context(m, source)
   worlds = np.arange(initial.nworld) if backend == "warp" else np.array([world_id])
   selected = world_id if backend == "warp" else 0
   epsilons = (1e-2, 3e-3) if backend == "warp" else (1e-5, 3e-6)
@@ -134,7 +134,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
 
   def forward_step():
     output.overflow.zero_()
-    mjw.step(m, source, output, bc=bc)
+    mjw.step(m, source, output)
     forward._copy_state(m, output, source)
 
   # One replay buffer and one reusable step tape; no full Data per trajectory step.
@@ -142,12 +142,13 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
     source.ctrl.assign(controls[0])
   output.overflow.zero_()
   with wp.Tape() as tape:
-    mjw.step(m, source, output, bc=bc)
+    mjw.step(m, source, output)
+  bc = adjoint.get_backward_context(tape, m, source, output)
   check_overflow(0)
 
   def backward_step():
     output.overflow.zero_()
-    mjw.step(m, source, output, bc=bc)
+    mjw.step(m, source, output)
     tape.zero()
     tape.backward(grads={getattr(output, name): bar for name, bar in bars.items()})
 
@@ -247,15 +248,16 @@ def benchmark_adjoints(m, d, *, steps=4, samples, trace=False, atol=1e-4, rtol=1
   """Time a fixed held-control window with retained states and independently captured operations."""
   device, total_steps = d.qvel.device, d.nworld * steps
   states = [adjoint_util.clone_nograd(d) for _ in range(steps + 1)]
-  bc = mjw.create_backward_context(m, states[0])
   started = time.perf_counter()
 
   def forward_window():
     for before, after in zip(states, states[1:]):
-      mjw.step(m, before, after, bc=bc)
+      mjw.step(m, before, after)
 
   with wp.Tape() as tape:
     forward_window()
+
+  bc = adjoint.get_backward_context(tape, m, states[0], states[1])
 
   def read(arrays):
     return np.concatenate([array.numpy().reshape(d.nworld, -1) for array in arrays if array.size], axis=1, dtype=np.float64)

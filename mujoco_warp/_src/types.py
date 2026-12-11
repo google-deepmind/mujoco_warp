@@ -3653,14 +3653,21 @@ class CollisionBackwardContext:
 
 @dataclasses.dataclass
 class BackwardContext:
-  """Reusable solver, replay data, and array workspace for a step backward.
+  """Internal solver, replay data, and array workspace for a backward stage.
+
+  Fields unused by a backward stage are None.
 
   adj_* fields hold cotangents. res_* fields hold residual VJPs (dr/dx)^T lam, which enter input
   gradients with a minus sign. Cotangent arrays are named adj_x and local cotangent values x_bar.
 
   Attributes:
     solver_ctx: Newton workspace that factors H and solves H lam = adj_qacc
-    scratch: private Data for replayed kinematics and backward intermediates
+    collision_ctx: convex and flex collision feature recovery
+    scratch: private replacements for Data fields overwritten during kinematic replay
+    qpos: position written by the integration reverse                      (nworld, nq)
+    qvel: velocity written by the integration reverse                      (nworld, nv)
+    efc_force: recomputed constraint forces                                (nworld, njmax)
+    efc_state: recomputed constraint states                                (nworld, njmax_pad)
     adj_qpos: qpos cotangent from integration and kinematics               (nworld, nq)
     adj_qvel: qvel cotangent from integration and smooth forces            (nworld, nv)
     adj_qacc: cotangent of the acceleration that advances the state        (nworld, nv)
@@ -3668,8 +3675,9 @@ class BackwardContext:
     adj_mocap_quat: mocap_quat cotangent                                   (nworld, nmocap, 4)
     res_qpos: qpos residual VJP                                            (nworld, nq)
     res_qvel: qvel residual VJP                                            (nworld, nv)
-    res_ten_length: tendon length residual VJP                            (nworld, ntendon)
-    res_ten_J: tendon Jacobian residual VJP                               (nworld, nJten)
+    res_ten_length: tendon length residual VJP                             (nworld, ntendon)
+    res_ten_J: tendon Jacobian residual VJP                                (nworld, nJten)
+    res_flexvert_xpos: flex vertex contact residual VJP                    (nworld, nflexvert, 3)
     adj_efc_pos: efc.pos cotangent from the contact residual               (nworld, njmax)
     adj_contact_pos: contact.pos cotangent from the contact residual       (naconmax, 3)
     adj_contact_frame: contact.frame cotangent from the contact residual   (naconmax, 3, 3)
@@ -3691,7 +3699,6 @@ class BackwardContext:
     Ma: M qacc, the Euler damping solve right-hand side                    (nworld, nv)
     res_geom_xpos: geom_xpos contact residual VJP                          (nworld, ngeom, 3)
     res_geom_xquat: geom_xquat contact residual VJP                        (nworld, ngeom, 4)
-    res_flexvert_xpos: flex vertex contact residual VJP                    (nworld, nflexvert, 3)
     contact_res_dof: contact residual VJP in dof space                     (nworld, nv)
     contact_ceff: root COM cotangent for the contact kinematics VJP        (nworld, nbody, 3)
     res_dof: non-contact constraint residual VJP in dof space              (nworld, nv)
@@ -3712,60 +3719,63 @@ class BackwardContext:
     smooth_ceff: root COM cotangent for the smooth kinematics VJP          (nworld, nbody, 3)
     res_body_mass: body_mass residual VJP                                  (*, nbody)
     res_body_inertia: body_inertia residual VJP                            (*, nbody, 3)
-    collision_ctx: shared rigid and flex contact feature recovery workspace, or None
   """
 
-  solver_ctx: SolverContext
-  scratch: Data
-  adj_qpos: array("nworld", "nq", float)
-  adj_qvel: array("nworld", "nv", float)
-  adj_qacc: array("nworld", "nv", float)
-  adj_mocap_pos: array("nworld", "nmocap", wp.vec3)
-  adj_mocap_quat: array("nworld", "nmocap", wp.quat)
-  res_qpos: array("nworld", "nq", float)
-  res_qvel: array("nworld", "nv", float)
-  res_ten_length: array("nworld", "ntendon", float)
-  res_ten_J: array("nworld", "nJten", float)
-  adj_efc_pos: array("nworld", "njmax", float)
-  adj_contact_pos: array("naconmax", wp.vec3)
-  adj_contact_frame: array("naconmax", wp.mat33)
-  adj_xipos: array("nworld", "nbody", wp.vec3)
-  adj_xiquat: array("nworld", "nbody", wp.quat)
-  adj_subtree_com: array("nworld", "nbody", wp.vec3)
-  adj_cvel: array("nworld", "nbody", wp.spatial_vector)
-  adj_cdof: array("nworld", "nv", wp.spatial_vector)
-  adj_cdof_dot: array("nworld", "nv", wp.spatial_vector)
-  qDeriv: array("nworld", "nC", float)
-  free_block: array("nworld", "nbodyfree", mat66)
-  qLD: array("nworld", "qld_total", float)
-  qLDiagInv: array("nworld", "nv", float)
-  qacc_advance: array("nworld", "nv", float)
-  y_remap: array("nworld", "nv", float)
-  adj_qacc_root: array("nworld", "nv", float)
-  w_dir: array("nworld", "nv", float)
-  damp_deriv: array("nworld", "nv", float)
-  Ma: array("nworld", "nv", float)
-  res_geom_xpos: array("nworld", "ngeom", wp.vec3)
-  res_geom_xquat: array("nworld", "ngeom", wp.quat)
-  res_flexvert_xpos: array("nworld", "nflexvert", wp.vec3)
-  contact_res_dof: array("nworld", "nv", float)
-  contact_ceff: array("nworld", "nbody", wp.vec3)
-  res_dof: array("nworld", "nv", float)
-  adj_dof: array("nworld", "nv", float)
-  res_dof_frictionloss: wp.array
-  res_dof_solref: wp.array
-  res_dof_solimp: wp.array
-  res_eq_solref: wp.array
-  res_eq_solimp: wp.array
-  res_jnt_solref: wp.array
-  res_jnt_solimp: wp.array
-  smooth_res_dof: array("nworld", "nv", float)
-  smooth_cv_adj_cdof: array("nworld", "nv", wp.spatial_vector)
-  smooth_h: array("nworld", "nv", wp.spatial_vector)
-  smooth_k: array("nworld", "nv", wp.spatial_vector)
-  smooth_H: array("nworld", "nbody", wp.spatial_vector)
-  smooth_W: array("nworld", "nbody", wp.spatial_vector)
-  smooth_ceff: array("nworld", "nbody", wp.vec3)
-  res_body_mass: wp.array
-  res_body_inertia: wp.array
-  collision_ctx: Optional[CollisionBackwardContext] = None
+  solver_ctx: SolverContext | None = None
+  collision_ctx: CollisionBackwardContext | None = None
+  scratch: dict[str, wp.array] = dataclasses.field(default_factory=dict)
+  qpos: array("nworld", "nq", float) = None
+  qvel: array("nworld", "nv", float) = None
+  efc_force: array("nworld", "njmax", float) = None
+  efc_state: array("nworld", "njmax_pad", int) = None
+  adj_qpos: array("nworld", "nq", float) = None
+  adj_qvel: array("nworld", "nv", float) = None
+  adj_qacc: array("nworld", "nv", float) = None
+  adj_mocap_pos: array("nworld", "nmocap", wp.vec3) = None
+  adj_mocap_quat: array("nworld", "nmocap", wp.quat) = None
+  res_qpos: array("nworld", "nq", float) = None
+  res_qvel: array("nworld", "nv", float) = None
+  res_ten_length: array("nworld", "ntendon", float) = None
+  res_ten_J: array("nworld", "nJten", float) = None
+  res_flexvert_xpos: array("nworld", "nflexvert", wp.vec3) = None
+  adj_efc_pos: array("nworld", "njmax", float) = None
+  adj_contact_pos: array("naconmax", wp.vec3) = None
+  adj_contact_frame: array("naconmax", wp.mat33) = None
+  adj_xipos: array("nworld", "nbody", wp.vec3) = None
+  adj_xiquat: array("nworld", "nbody", wp.quat) = None
+  adj_subtree_com: array("nworld", "nbody", wp.vec3) = None
+  adj_cvel: array("nworld", "nbody", wp.spatial_vector) = None
+  adj_cdof: array("nworld", "nv", wp.spatial_vector) = None
+  adj_cdof_dot: array("nworld", "nv", wp.spatial_vector) = None
+  qDeriv: array("nworld", "nC", float) = None
+  free_block: array("nworld", "nbodyfree", mat66) = None
+  qLD: array("nworld", "qld_total", float) = None
+  qLDiagInv: array("nworld", "nv", float) = None
+  qacc_advance: array("nworld", "nv", float) = None
+  y_remap: array("nworld", "nv", float) = None
+  adj_qacc_root: array("nworld", "nv", float) = None
+  w_dir: array("nworld", "nv", float) = None
+  damp_deriv: array("nworld", "nv", float) = None
+  Ma: array("nworld", "nv", float) = None
+  res_geom_xpos: array("nworld", "ngeom", wp.vec3) = None
+  res_geom_xquat: array("nworld", "ngeom", wp.quat) = None
+  contact_res_dof: array("nworld", "nv", float) = None
+  contact_ceff: array("nworld", "nbody", wp.vec3) = None
+  res_dof: array("nworld", "nv", float) = None
+  adj_dof: array("nworld", "nv", float) = None
+  res_dof_frictionloss: wp.array = None
+  res_dof_solref: wp.array = None
+  res_dof_solimp: wp.array = None
+  res_eq_solref: wp.array = None
+  res_eq_solimp: wp.array = None
+  res_jnt_solref: wp.array = None
+  res_jnt_solimp: wp.array = None
+  smooth_res_dof: array("nworld", "nv", float) = None
+  smooth_cv_adj_cdof: array("nworld", "nv", wp.spatial_vector) = None
+  smooth_h: array("nworld", "nv", wp.spatial_vector) = None
+  smooth_k: array("nworld", "nv", wp.spatial_vector) = None
+  smooth_H: array("nworld", "nbody", wp.spatial_vector) = None
+  smooth_W: array("nworld", "nbody", wp.spatial_vector) = None
+  smooth_ceff: array("nworld", "nbody", wp.vec3) = None
+  res_body_mass: wp.array = None
+  res_body_inertia: wp.array = None

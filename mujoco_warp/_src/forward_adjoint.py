@@ -426,7 +426,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     dim=(nworld, m.njnt),
     inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, qvel, qacc_advance],
     # next_position writes through its output array during the reverse replay.
-    outputs=[bc.scratch.qpos, bc.scratch.qvel],
+    outputs=[bc.qpos, bc.qvel],
     adj_inputs=[None, None, None, None, adj_qpos, adj_qvel, adj_qacc],
     adj_outputs=[d_out.qpos.grad, d_out.qvel.grad],
     adjoint=True,

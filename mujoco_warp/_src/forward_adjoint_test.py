@@ -99,9 +99,8 @@ class ForwardAdjointTest(parameterized.TestCase):
     d.xfrc_applied.assign(wrench)
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     out.qvel.fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     d.xfrc_applied.grad.fill_(wp.spatial_vector(0.25))
     d.qpos.grad.fill_(0.125)
     tape.backward(grads={out.qvel: wp.array(seed)})
@@ -190,10 +189,9 @@ class ForwardAdjointTest(parameterized.TestCase):
     for state in states[1:]:
       for field in weights:
         getattr(state, field).fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     with wp.Tape() as tape:
       for source, target in zip(states, states[1:]):
-        mjw.step(m, source, target, bc=bc)
+        mjw.step(m, source, target)
     d.act.grad.fill_(0.17)
     d.ctrl.grad.fill_(-0.23)
     output = states[-1]
@@ -220,7 +218,7 @@ class ForwardAdjointTest(parameterized.TestCase):
       self.assertFalse(np.allclose(*output.act.numpy()))
       self.assertFalse(np.allclose(*d.act.grad.numpy()))
     # Backward's force/velocity replay must see the activation before integration.
-    replay = adjoint.step_backward_scratch(m, d, states[1], bc)
+    replay = adjoint.step_backward_scratch(m, d, states[1], adjoint.create_backward_context(m, d))
     self.assertFalse(np.allclose(states[1].act.numpy(), activation))
     np.testing.assert_array_equal(replay.act.numpy(), activation)
 
@@ -265,10 +263,9 @@ class ForwardAdjointTest(parameterized.TestCase):
     d.ctrl.assign(ctrl)
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     out.qvel.fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     seed = np.linspace(-0.3, 0.7, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     tape.backward(grads={out.qvel: wp.array(seed)})
     for world in range(nworld):
       native = mujoco.MjData(mjm)
@@ -322,9 +319,8 @@ class ForwardAdjointTest(parameterized.TestCase):
     d.qvel.assign(np.array([[0.4], [-0.3]], np.float32)[:nworld])
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     out.qacc.fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     tape.backward(grads={out.qacc: wp.ones_like(out.qacc)})
     # Seed acceleration so the small derivative is not hidden by an identity state update.
     np.testing.assert_allclose(d.qvel.grad.numpy(), -damping / 100.0, rtol=1e-5, atol=1e-9)
@@ -398,9 +394,8 @@ class ForwardAdjointTest(parameterized.TestCase):
     d.ctrl.assign(control)
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     out.qacc.fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     tape.backward(grads={out.qacc: wp.ones_like(out.qacc)})
     expected = np.empty((nworld, 1))
     for world in range(nworld):
@@ -449,9 +444,8 @@ class ForwardAdjointTest(parameterized.TestCase):
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     out.qpos.fill_(wp.inf)
     out.qvel.fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     tape.backward(grads={out.qpos: wp.full_like(out.qpos, 0.3), out.qvel: wp.ones_like(out.qvel)})
     dt, mass, damping = mjm.opt.timestep, 2.1, 0.4
     denominator = mass + dt * damping

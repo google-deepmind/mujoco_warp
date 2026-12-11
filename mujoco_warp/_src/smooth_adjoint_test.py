@@ -23,6 +23,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
+from mujoco_warp._src import adjoint
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth_adjoint
 
@@ -66,7 +67,7 @@ class SmoothAdjointTest(parameterized.TestCase):
     d.qvel.assign(qvel)
     mjw.forward(m, d)
     d.qacc.assign(qacc)
-    bc = mjw.create_backward_context(m, d)
+    bc = adjoint.create_backward_context(m, d)
     position_bar = wp.full_like(d.qpos, 0.25)
     velocity_bar = wp.full_like(d.qvel, -0.125)
     smooth_adjoint.rne_backward(m, d, wp.array(seed), None, None, position_bar, velocity_bar, bc)
@@ -113,7 +114,6 @@ class SmoothAdjointTest(parameterized.TestCase):
       mujoco.mj_integratePos(mjm, position, np.linspace(0.3, 0.8, m.nv), 0.4 * (world + 1))
       qpos[world] = position
     d.qpos.assign(qpos)
-    mjw.create_backward_context(m, d)
     seed = np.linspace(-0.7, 0.4, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
     result = wp.full_like(d.qpos, 0.25)
     smooth_adjoint.spring_qpos_vjp(m, d, wp.array(seed), result)

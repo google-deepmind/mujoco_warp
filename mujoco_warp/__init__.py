@@ -29,7 +29,6 @@ from mujoco_warp._src.types import Data as Data
 # isort: on
 
 
-from mujoco_warp._src.adjoint import create_backward_context as create_backward_context
 from mujoco_warp._src.bvh import refit_bvh as refit_bvh
 from mujoco_warp._src.bvh import refit_splat_bvh as refit_splat_bvh
 from mujoco_warp._src.collision_driver import collision as collision
@@ -103,7 +102,6 @@ from mujoco_warp._src.support import jac as jac
 from mujoco_warp._src.support import mul_m as mul_m
 from mujoco_warp._src.support import set_state as set_state
 from mujoco_warp._src.support import xfrc_accumulate as xfrc_accumulate
-from mujoco_warp._src.types import BackwardContext as BackwardContext
 from mujoco_warp._src.types import BiasType as BiasType
 from mujoco_warp._src.types import BroadphaseFilter as BroadphaseFilter
 from mujoco_warp._src.types import BroadphaseType as BroadphaseType
@@ -139,3 +137,9 @@ from mujoco_warp._src.types import TrnType as TrnType
 # Wrap all public API functions exported by this module.
 # Internal module bindings stay unchanged; register adjoint rules after this call.
 _differentiable(locals())
+
+
+# Load adjoint rules after wrapping the public functions.
+# isort: off
+from mujoco_warp._src import adjoint as _adjoint  # noqa: F401
+# isort: on

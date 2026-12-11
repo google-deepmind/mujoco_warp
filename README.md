@@ -136,13 +136,14 @@ Differentiability is available through [Warp tapes](https://nvidia.github.io/war
 ```python
 m = mjw.put_model(mjm)
 d, d_out = mjw.make_data(mjm), mjw.make_data(mjm)
-bc = mjw.create_backward_context(m, d)
 with wp.Tape() as tape:
-  mjw.step(m, d, d_out, bc=bc)
+  mjw.step(m, d, d_out)
 tape.backward(grads={d_out.qvel: wp.ones_like(d_out.qvel)})
 ```
 
-Create the context before entering `with wp.Tape()` (or CUDA graph capture, if used). Keep the input and output data separate and alive until `tape.backward()` finishes.
+Keep the input and output `Data` separate. Preserve each step's inputs and outputs until backward, or restore the inputs and replay the step into the same output buffers. Compatible `step` and `fwd_kinematics` calls on the same tape share private scratch.
+
+For checkpointed rollouts, record one step on a tape and reuse it after restoring each checkpoint. Before CUDA graph capture, run a taped step and its backward pass to warm up the kernels and model checks. Keep the tape alive and unchanged while replaying the graph.
 
 Gradients currently require the Newton solver and either the Euler or implicitfast integrator. Unsupported configurations raise an error.
 

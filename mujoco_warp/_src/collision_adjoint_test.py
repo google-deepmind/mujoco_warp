@@ -23,6 +23,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
+from mujoco_warp._src import adjoint
 from mujoco_warp._src import collision_adjoint
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import diff
@@ -369,7 +370,7 @@ class CollisionAdjointTest(parameterized.TestCase):
     d.contact.frame.fill_(wp.mat33(wp.inf))
     d.contact.dist.fill_(wp.inf)
     mjw.forward(m, d)
-    bc = mjw.create_backward_context(m, d)
+    bc = adjoint.create_backward_context(m, d)
     count = int(d.nacon.numpy()[0])
     self.assertGreaterEqual(count, nworld)
     position_seed = np.array([0.3, -0.2, 0.1], np.float32)
@@ -389,6 +390,8 @@ class CollisionAdjointTest(parameterized.TestCase):
     # Pose residuals must not write an unregistered model-parameter gradient.
     m.geom_size.requires_grad = True
     m.geom_size.grad.fill_(wp.vec3(0.25))
+    bc.adj_cdof.zero_()
+    bc.adj_subtree_com.zero_()
     bc.contact_ceff.fill_(wp.inf)
     bc.contact_res_dof.fill_(wp.inf)
     collision_adjoint.contact_qpos_vjp(
@@ -446,7 +449,7 @@ class CollisionAdjointTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
     out = mjw.make_data(mjm, nworld=nworld, nconmax=8, njmax=8)
     with self.assertRaisesRegex(NotImplementedError, "geom_size"), wp.Tape():
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
 
   @parameterized.parameters("box", "mesh")
@@ -478,10 +481,9 @@ class CollisionAdjointTest(parameterized.TestCase):
     m.flex_friction.requires_grad = True
     out = mjw.make_data(mjm, nconmax=32, njmax=128)
     out.qvel.fill_(wp.inf)
-    bc = mjw.create_backward_context(m, d)
     seed = rng.normal(size=d.qvel.shape).astype(np.float32)
     with wp.Tape() as tape:
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
     tape.backward(grads={out.qvel: wp.array(seed)})
     gradients = {name: getattr(d, name).grad.numpy().copy() for name in ("qpos", "qvel")}
     self.assertGreater(out.nacon.numpy()[0], 0)
@@ -520,11 +522,10 @@ class CollisionAdjointTest(parameterized.TestCase):
       nconmax=8,
       njmax=32,
     )
-    bc = mjw.create_backward_context(m, d)
     out = mjw.make_data(mjm, nconmax=8, njmax=32)
     message = "capsule-mesh" if case == "unsupported_pair" else "nativeccd disabled"
     with self.assertRaisesRegex(NotImplementedError, message), wp.Tape():
-      mjw.step(m, d, out, bc=bc)
+      mjw.step(m, d, out)
 
 
 if __name__ == "__main__":

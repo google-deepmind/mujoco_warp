@@ -14,7 +14,6 @@
 # ==============================================================================
 """Convex contact adjoints: recover active features, then differentiate contact geometry."""
 
-import numpy as np
 import warp as wp
 
 from mujoco_warp._src import collision_gjk
@@ -513,8 +512,7 @@ def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = No
     and not (pair == (GeomType.BOX, GeomType.BOX) and m.opt.disableflags & DisableBit.NATIVECCD)
   ]
   needs_flex_probe = bool(
-    m.nflex
-    and (m.has_3d_flex or m.has_flex_selfcollide or m.nflex > 1 or m.nmesh or np.any(m.geom_type.numpy() == GeomType.ELLIPSOID))
+    m.nflex and (m.has_3d_flex or m.has_flex_selfcollide or m.nflex > 1 or m.nmesh or m.has_ellipsoid_geom)
   )
   if not pairs and not needs_flex_probe:
     return None

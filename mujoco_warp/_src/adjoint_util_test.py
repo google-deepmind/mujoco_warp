@@ -119,7 +119,8 @@ class AdjointUtilTest(parameterized.TestCase):
     """Initializing adjoints preserves Warp's native square-root overloads."""
     native_sqrt = wp.sqrt
     _, _, m, d = test_data.fixture(xml="<mujoco/>", nconmax=0, njmax=0)
-    mjw.create_backward_context(m, d)
+    with wp.Tape():
+      mjw.fwd_kinematics(m, d)
     self.assertIs(wp.sqrt, native_sqrt)
     x = wp.array([0.0, 1.0, 4.0], dtype=wp.float16)
     out = wp.full(3, wp.inf, dtype=wp.float16)
@@ -127,14 +128,6 @@ class AdjointUtilTest(parameterized.TestCase):
     np.testing.assert_array_equal(out.numpy(), [0.0, 1.0, 2.0])
 
   def test_quaternion_gradient_at_rest(self):
-    _, _, m, d = test_data.fixture(
-      xml="""
-      <mujoco/>
-      """,
-      nconmax=0,
-      njmax=0,
-    )
-    mjw.create_backward_context(m, d)
     rotation = wp.array([[1.0, 0.0, 0.0, 0.0]], dtype=wp.quat, requires_grad=True)
     velocity = wp.zeros(1, dtype=wp.vec3, requires_grad=True)
     out = wp.full(1, wp.quat(wp.inf), dtype=wp.quat, requires_grad=True)
@@ -148,8 +141,6 @@ class AdjointUtilTest(parameterized.TestCase):
 
   @parameterized.parameters((0.0, 1), (1e-4, 1), (0.8, -1), (3.5, 1))
   def test_quaternion_to_velocity(self, angle, sign):
-    _, _, m, d = test_data.fixture(xml="<mujoco/>", nconmax=0, njmax=0)
-    mjw.create_backward_context(m, d)
     axis = np.array([0.3, -0.4, 0.5])
     q = sign * np.r_[np.cos(angle / 2), np.sin(angle / 2) * axis / np.linalg.norm(axis)].astype(np.float32)
     rotation = wp.array([q], dtype=wp.quat, requires_grad=True)

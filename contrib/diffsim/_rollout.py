@@ -16,7 +16,6 @@
 
 import warp as wp
 
-import mujoco_warp as mjw
 from mujoco_warp._src import forward
 
 
@@ -57,7 +56,6 @@ class Rollout:
     self.backward_graph = None
 
   def prepare(self, graph):
-    self.demo.bc = mjw.create_backward_context(self.demo.m, self.demo.datas[0])
     self.param_grads = [wp.zeros_like(param, requires_grad=False) for param in self.demo.params]
     self.qpos.grad.zero_()
     self.qvel.grad.zero_()
@@ -142,7 +140,7 @@ class Rollout:
     _, d_out = self.demo.datas
     tape = wp.Tape()
     with tape:
-      self.demo._physics_step(bc=self.demo.bc)
+      self.demo._physics_step()
     tape.zero()
     for param in (*self.demo.params, *self.demo.model_params):
       param.grad.zero_()

@@ -23,6 +23,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
+from mujoco_warp._src import adjoint
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth_kinematics_adjoint
 
@@ -71,7 +72,7 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     d.qpos.assign(qpos)
     mjw.kinematics(m, d)
     mjw.com_pos(m, d)
-    bc = mjw.create_backward_context(m, d)
+    bc = adjoint.create_backward_context(m, d)
     count = m.ngeom if contact else m.nbody
     pos = rng.normal(size=(nworld, count, 3)).astype(np.float32)
     quat = rng.normal(size=(nworld, count, 4)).astype(np.float32)
@@ -170,7 +171,7 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     d.mocap_quat.assign(mocap_quat)
     mjw.kinematics(m, d)
     mjw.com_pos(m, d)
-    bc = mjw.create_backward_context(m, d)
+    bc = adjoint.create_backward_context(m, d)
     count = m.ngeom if contact else m.nbody
     pos_bar = rng.normal(size=(nworld, count, 3)).astype(np.float32)
     quat_bar = rng.normal(size=(nworld, count, 4)).astype(np.float32)

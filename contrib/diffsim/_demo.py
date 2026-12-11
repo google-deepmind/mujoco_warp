@@ -274,7 +274,6 @@ class Demo:
     batch_sizes = {name: args.num_envs for name in self.model_fields}
     self.m = mjw.put_model(mjm, batch_sizes=batch_sizes)
     self.datas = [mjw.put_data(mjm, self.mjd, nworld=args.num_envs, **self.data_kwargs) for _ in range(2)]
-    self.bc = None
     for d in self.datas:
       d.qpos.requires_grad = True
       d.qvel.requires_grad = True
@@ -432,10 +431,10 @@ class Demo:
       metric_mjm=self.mjm,
     )
 
-  def _physics_step(self, bc=None):
+  def _physics_step(self):
     d, d_out = self.datas
     self.prepare_step(d)
-    mjw.step(self.m, d, d_out, bc=bc)
+    mjw.step(self.m, d, d_out)
     self.step_loss(d, d_out)
 
   def forward(self, tape):
