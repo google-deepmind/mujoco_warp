@@ -23,7 +23,12 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import DisableBit
+from mujoco_warp import EnableBit
 from mujoco_warp import test_data
+from mujoco_warp._src import sort
+from mujoco_warp._src import util_pkg
+from mujoco_warp._src.types import ContactType
+from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import OverflowType
 
 # tolerance for difference between MuJoCo and MJWarp calculations - mostly
@@ -35,6 +40,12 @@ def _assert_eq(a, b, name):
   tol = _TOLERANCE * 10  # avoid test noise
   err_msg = f"mismatch: {name}"
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
+
+
+@wp.kernel(enable_backward=False)
+def _set_sensordata(sensordata_out: wp.array2d[float]):
+  worldid = wp.tid()
+  sensordata_out[worldid, 0] = 17.0
 
 
 class SensorTest(parameterized.TestCase):
@@ -300,6 +311,53 @@ class SensorTest(parameterized.TestCase):
 
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
+  def test_limit_sensor_type(self):
+    """Test joint and tendon limit sensors on a joint and a tendon with the same id."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="anchor" pos="0 0 1"/>
+          <body>
+            <joint name="hinge" axis="1 0 0" range="-1 0"/>
+            <geom size=".1"/>
+          </body>
+          <body pos="1 0 0">
+            <joint type="slide"/>
+            <geom size=".1"/>
+            <site name="end"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="tendon" range="1.42 2">
+            <site site="anchor"/>
+            <site site="end"/>
+          </spatial>
+        </tendon>
+        <sensor>
+          <jointlimitpos joint="hinge"/>
+          <jointlimitvel joint="hinge"/>
+          <jointlimitfrc joint="hinge"/>
+          <tendonlimitpos tendon="tendon"/>
+          <tendonlimitvel tendon="tendon"/>
+          <tendonlimitfrc tendon="tendon"/>
+        </sensor>
+        <keyframe>
+          <key qpos="0.01 0" qvel="0.1 0.2"/>
+        </keyframe>
+      </mujoco>
+    """,
+      keyframe=0,
+    )
+
+    d.sensordata.fill_(wp.inf)
+
+    mjw.sensor_pos(m, d)
+    mjw.sensor_vel(m, d)
+    mjw.sensor_acc(m, d)
+
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
   def test_rangefinder(self):
     """Test rangefinder."""
     for keyframe in range(2):
@@ -478,6 +536,71 @@ class SensorTest(parameterized.TestCase):
 
       _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
+  @parameterized.parameters(1, 2)
+  def test_accumulated_sensors_reset(self, nworld):
+    """Tests that touch and tendon actuator force sensors overwrite stale sensordata."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .099">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+            <site name="touch" type="box" size=".11 .11 .11"/>
+          </body>
+          <body pos="1 0 1">
+            <joint name="slide" type="slide" axis="1 0 0"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="tendon">
+            <joint joint="slide" coef="1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <motor tendon="tendon"/>
+          <motor tendon="tendon" gear="2"/>
+        </actuator>
+        <sensor>
+          <touch site="touch"/>
+          <tendonactuatorfrc tendon="tendon"/>
+        </sensor>
+        <keyframe>
+          <key qpos="0 0 .099 1 0 0 0 0" ctrl=".5 .25"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+    )
+    self.assertTrue(np.all(mjd.sensordata > 0.0))
+
+    mjds = [mjd]
+    if nworld == 2:
+      # second world gets different actuator forces so a per-world mixup would show
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      ctrl = d.ctrl.numpy()
+      ctrl[1] *= 2.0
+      d.ctrl.assign(ctrl)
+      mjd1.ctrl[:] = ctrl[1]
+      mujoco.mj_forward(mjm, mjd1)
+      d.actuator_force.assign(np.stack([mjd.actuator_force, mjd1.actuator_force]))
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+
+    for _ in range(2):
+      mjw.sensor_acc(m, d)
+      sensordata = d.sensordata.numpy()
+      for w in range(nworld):
+        _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
   def test_acc_sensors_dofless_body(self):
     """Test acceleration sensors on static and mocap bodies match MuJoCo."""
     _, mjd, m, d = test_data.fixture(
@@ -544,6 +667,72 @@ class SensorTest(parameterized.TestCase):
     mujoco.mj_energyVel(mjm, mjd)
     mjw.energy_vel(m, d)
     _assert_eq(d.energy.numpy()[0][1], mjd.energy[1], "kinetic energy")
+
+  @parameterized.product(nworld=(1, 2), energy=(0, EnableBit.ENERGY))
+  def test_energy_vel_zero_nv(self, nworld, energy):
+    """Tests kinetic energy and e_kinetic sensor are zero when nv == 0."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body mocap="true" pos="0 0 1">
+            <geom type="sphere" size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <e_potential/>
+          <e_kinetic/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.enableflags": energy},
+    )
+    self.assertEqual(m.nv, 0)
+
+    mjds = [mjd]
+    if nworld == 2:
+      mocap_pos = d.mocap_pos.numpy()
+      mocap_pos[1, 0, 2] = 2.0
+      d.mocap_pos.assign(mocap_pos)
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.mocap_pos[:] = mocap_pos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.energy.fill_(wp.inf)
+    d.sensordata.fill_(wp.inf)
+
+    mjw.forward(m, d)
+
+    sensordata = d.sensordata.numpy()
+    self.assertTrue(np.all(np.isfinite(sensordata)))
+    for w in range(nworld):
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_w{w}")
+    if energy:
+      energy_np = d.energy.numpy()
+      self.assertTrue(np.all(np.isfinite(energy_np)))
+      for w in range(nworld):
+        _assert_eq(energy_np[w], mjds[w].energy, f"energy_w{w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+    d.energy.fill_(wp.inf)
+    mjw.energy_pos(m, d)
+    mjw.energy_vel(m, d)
+    energy_np = d.energy.numpy()
+    self.assertTrue(np.all(np.isfinite(energy_np)))
+    for w in range(nworld):
+      _assert_eq(energy_np[w], mjds[w].energy, f"direct_energy_w{w}")
+
+    if energy:
+      d.energy.fill_(wp.inf)
+      m.opt.disableflags |= DisableBit.SENSOR
+      mjw.forward(m, d)
+      energy_np = d.energy.numpy()
+      self.assertTrue(np.all(np.isfinite(energy_np)))
+      for w in range(nworld):
+        _assert_eq(energy_np[w], mjds[w].energy, f"energy_nosensor_w{w}")
 
   @parameterized.parameters(
     'type="capsule" size=".1 .1" euler="0 89 89"',
@@ -1240,6 +1429,111 @@ class SensorTest(parameterized.TestCase):
     # MuJoCo: -0.141 mm; _assert_eq's 5e-4 tolerance would pass the separated reading
     np.testing.assert_allclose(d.sensordata.numpy()[0], mjd.sensordata, atol=1e-7)
 
+  @parameterized.parameters(1, 2)
+  def test_sensor_collision_sdf(self, nworld):
+    """Collision sensors deterministically select the minimum-distance SDF contact."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="cube" vertex="1 1 1 1 1 -1 1 -1 1 1 -1 -1 -1 1 1 -1 1 -1 -1 -1 1 -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <geom name="sdf0" type="sdf" mesh="cube"/>
+          <body name="box" pos="0 0 1.8" euler="35 20 10">
+            <freejoint/>
+            <geom name="sdf1" type="sdf" mesh="cube"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <clock/>
+          <distance geom1="sdf0" geom2="sdf1" cutoff="10"/>
+          <distance body1="world" body2="box" cutoff="10"/>
+          <normal geom1="sdf0" geom2="sdf1" cutoff="10"/>
+          <normal geom1="sdf1" geom2="sdf0" cutoff="10"/>
+          <fromto geom1="sdf0" geom2="sdf1" cutoff="10"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=128,
+      njmax=512,
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy().copy()
+      qpos[1, :3] = [0.05, -0.03, 1.72]
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+
+    m.opt.deterministic = DeterminismType.ALL
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.sensordata.fill_(wp.inf)
+    mjw.collision(m, d)
+    mjw.sensor_pos(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    con_dist = d.contact.dist.numpy()[:nacon].copy()
+    con_pos = d.contact.pos.numpy()[:nacon].copy()
+    con_frame = d.contact.frame.numpy()[:nacon].copy()
+    con_world = d.contact.worldid.numpy()[:nacon].copy()
+    con_type = d.contact.type.numpy()[:nacon].copy()
+    con_geomid = d.contact.geomcollisionid.numpy()[:nacon].copy()
+    sensordata = d.sensordata.numpy().copy()
+
+    # Verify SDF narrowphase emitted >8 sensor contacts per world all sharing geomcollisionid == 0.
+    np.testing.assert_array_equal(con_geomid, 0)
+    for w in range(nworld):
+      mask = (con_world == w) & ((con_type & int(ContactType.SENSOR)) != 0)
+      idx = np.flatnonzero(mask)
+      self.assertGreater(len(idx), 8)
+      self.assertGreater(len(np.unique(con_dist[idx])), 1)
+      best = idx[int(np.argmin(con_dist[idx]))]
+      min_dist = con_dist[best]
+      seg = -con_frame[best, 0]
+      half = 0.5 * abs(min_dist) * seg
+      expected_fromto = np.concatenate([con_pos[best] - half, con_pos[best] + half])
+      np.testing.assert_allclose(sensordata[w, 1], min_dist, atol=1e-6)
+      np.testing.assert_allclose(sensordata[w, 2], min_dist, atol=1e-6)
+      np.testing.assert_allclose(sensordata[w, 3:6], seg, atol=1e-6)
+      np.testing.assert_allclose(sensordata[w, 6:9], -seg, atol=1e-6)
+      np.testing.assert_allclose(sensordata[w, 9:15], expected_fromto, atol=1e-6)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0, 1:], sensordata[1, 1:]))
+
+    # Force an exact minimum-distance tie per world and verify permutation invariance.
+    for w in range(nworld):
+      idx = np.flatnonzero(con_world == w)
+      tie_dist = np.float32(np.min(con_dist[idx]) - 0.05)
+      con_dist[idx[0]] = tie_dist
+      con_dist[idx[-1]] = tie_dist
+      con_pos[idx[0]] = [0.1, -0.2, 0.8 + 0.1 * w]
+      con_pos[idx[-1]] = [-0.3, 0.4, 0.9 + 0.1 * w]
+    d.contact.dist[:nacon].assign(con_dist)
+    d.contact.pos[:nacon].assign(con_pos)
+
+    saved = [(arr, arr.numpy()[:nacon].copy()) for arr in vars(d.contact).values() if isinstance(arr, wp.array) and arr.size]
+    base_idx = np.arange(nacon)
+    perms = (base_idx, base_idx[::-1], np.roll(base_idx, 11), np.concatenate([base_idx[1::2], base_idx[0::2]]))
+
+    with wp.ScopedCapture() as capture:
+      sort.contacts(d)
+      mjw.sensor_pos(m, d)
+
+    ref_tie = None
+    for step_idx, perm in enumerate(perms):
+      for arr, val in saved:
+        arr[:nacon].assign(val[perm])
+      d.sensordata.fill_(wp.inf)
+      if step_idx == 0:
+        sort.contacts(d)
+        mjw.sensor_pos(m, d)
+        ref_tie = d.sensordata.numpy().copy()
+      else:
+        wp.capture_launch(capture.graph)
+        self.assertEqual(d.sensordata.numpy().tobytes(), ref_tie.tobytes())
+
   @parameterized.parameters(0, 1)
   def test_insidesite(self, keyframe):
     _, mjd, m, d = test_data.fixture(
@@ -1289,11 +1583,6 @@ class SensorTest(parameterized.TestCase):
     </mujoco>
     """
     _, _, m, d = test_data.fixture(xml=xml)
-
-    @wp.kernel
-    def _set_sensordata(sensordata_out: wp.array2d[float]):
-      worldid = wp.tid()
-      sensordata_out[worldid, 0] = 17.0
 
     def my_sensor(m, d, stage):
       if stage == 1:  # VEL
@@ -1478,6 +1767,36 @@ class SensorTest(parameterized.TestCase):
       nworld=nworld,
     )
 
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  def test_tactile_sensor_hfield_skipped(self):
+    """Test tactile sensor gracefully skips colliding heightfields."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="sensor_mesh" builtin="sphere" params="0"/>
+          <hfield name="terrain" nrow="4" ncol="4" size=".5 .5 .02 .05"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="terrain"/>
+          <body pos="0 0 .005">
+            <freejoint/>
+            <geom name="pad" type="box" size=".03 .03 .01"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <tactile geom="pad" mesh="sensor_mesh"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+
+    self.assertGreater(mjd.ncon, 0)
     d.sensordata.fill_(wp.inf)
     mjw.forward(m, d)
     np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
@@ -1814,6 +2133,90 @@ class SensorTest(parameterized.TestCase):
 
     for w in range(nworld):
       _assert_eq(sensordata[w], mjds[w].sensordata, f"camprojection_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_touch_sensor_partial_pyramidal_overflow(self, nworld):
+    """Tests touch sensor when a pyramidal contact partially overflows njmax."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1" pos="-0.02 0 0"/>
+            <geom size="0.1" pos="0.02 0 0"/>
+            <site name="touch_site" size="0.15"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="touch_site"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=5,
+    )
+
+    qpos = d.qpos.numpy()
+    qpos[:, 2] = 0.05 if nworld == 1 else [0.05, 0.04]
+    d.qpos.assign(qpos)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    sdata = d.sensordata.numpy()[:, 0]
+    expected = d.efc.force.numpy()[:, :4].sum(axis=1)
+    self.assertTrue(np.all(expected > 0.0))
+    np.testing.assert_allclose(sdata, expected, rtol=1e-5)
+    if nworld == 2:
+      self.assertNotAlmostEqual(float(sdata[0]), float(sdata[1]), places=4)
+
+  @parameterized.parameters(1, 2)
+  def test_touch_sensor_cutoff(self, nworld):
+    """Tests that touch sensors apply sensor_cutoff clamping."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 0.1"/>
+          <body pos="0 0 0.08">
+            <freejoint/>
+            <geom size="0.1" mass="2"/>
+            <site name="s0" size="0.2"/>
+            <site name="s1" size="0.2"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="s0"/>
+          <touch site="s1" cutoff="1.5"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 2] -= 0.02
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    sensordata = d.sensordata.numpy()
+
+    for w in range(nworld):
+      # Unclamped touch force exceeds cutoff so the clamped sensor exercises cutoff.
+      self.assertGreater(sensordata[w, 0], 1.5)
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"touch_cutoff_world_{w}")
 
     if nworld == 2:
       self.assertFalse(np.allclose(sensordata[0], sensordata[1]))

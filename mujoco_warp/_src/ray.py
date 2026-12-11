@@ -55,7 +55,7 @@ def _ray_map(pos: wp.vec3, mat: wp.mat33, pnt: wp.vec3, vec: wp.vec3) -> Tuple[w
 
 
 @wp.func
-def _ray_eliminate(
+def ray_eliminate(
   # Model:
   body_weldid: wp.array[int],
   geom_bodyid: wp.array[int],
@@ -476,6 +476,64 @@ def ray_box(pos: wp.vec3, mat: wp.mat33, size: wp.vec3, pnt: wp.vec3, vec: wp.ve
   return x, all, normal
 
 
+def make_ray_primitive(geom_ray_types: Tuple[int, ...] = tuple(GeomType)) -> wp.Function:
+  """Build a ray-primitive intersection specialized to the given geom types.
+
+  Branches for absent types are removed at compile time via wp.static. The returned func
+  returns the distance along the ray to the intersection and the normal there, or -1 and a
+  zero vector if there is none (including for non-primitive geom types).
+  """
+
+  @wp.func
+  def ray_primitive(
+    pos: wp.vec3, mat: wp.mat33, size: wp.vec3, pnt: wp.vec3, vec: wp.vec3, geomtype: int
+  ) -> Tuple[float, wp.vec3]:
+    d = float(-1.0)
+    n = wp.vec3(0.0, 0.0, 0.0)
+    if wp.static(int(GeomType.PLANE) in geom_ray_types):
+      if geomtype == GeomType.PLANE:
+        d, n = ray_plane(pos, mat, size, pnt, vec)
+    if wp.static(int(GeomType.SPHERE) in geom_ray_types):
+      if geomtype == GeomType.SPHERE:
+        d, n = ray_sphere(pos, size[0] * size[0], pnt, vec)
+    if wp.static(int(GeomType.CAPSULE) in geom_ray_types):
+      if geomtype == GeomType.CAPSULE:
+        d, n = ray_capsule(pos, mat, size, pnt, vec)
+    if wp.static(int(GeomType.ELLIPSOID) in geom_ray_types):
+      if geomtype == GeomType.ELLIPSOID:
+        d, n = ray_ellipsoid(pos, mat, size, pnt, vec)
+    if wp.static(int(GeomType.CYLINDER) in geom_ray_types):
+      if geomtype == GeomType.CYLINDER:
+        d, n = ray_cylinder(pos, mat, size, pnt, vec)
+    if wp.static(int(GeomType.BOX) in geom_ray_types):
+      if geomtype == GeomType.BOX:
+        d, _, n = ray_box(pos, mat, size, pnt, vec)
+    return d, n
+
+  return ray_primitive
+
+
+ray_geom = make_ray_primitive()
+
+
+@wp.func
+def geom_color(
+  # Model:
+  geom_matid: wp.array2d[int],
+  geom_rgba: wp.array2d[wp.vec4],
+  mat_rgba: wp.array2d[wp.vec4],
+  # In:
+  worldid: int,
+  geom_id: int,
+) -> Tuple[wp.vec4, int]:
+  """Returns a geom's rendered color, which falls back to its material color, and material id."""
+  g_rgba = geom_rgba[worldid % geom_rgba.shape[0], geom_id]
+  mat_id = geom_matid[worldid % geom_matid.shape[0], geom_id]
+  if mat_id >= 0 and g_rgba[0] == 0.5 and g_rgba[1] == 0.5 and g_rgba[2] == 0.5 and g_rgba[3] == 1.0:
+    return mat_rgba[worldid % mat_rgba.shape[0], mat_id], mat_id
+  return g_rgba, mat_id
+
+
 @wp.func
 def ray_hfield(
   # Model:
@@ -526,7 +584,7 @@ def ray_hfield(
   lpnt, lvec = _ray_map(pos, mat, pnt, vec)
 
   # construct basis vectors of normal plane
-  b0, b1 = _orthogonal_basis(lvec)
+  b0, b1 = _orthogonal_basis(wp.normalize(lvec))
 
   # find ray segment intersecting top box
   seg = wp.vec2(0.0, top_intersect)
@@ -655,7 +713,7 @@ def ray_mesh(
   pnt, vec = _ray_map(pos, mat, pnt, vec)
 
   # compute orthogonal basis vectors
-  b0, b1 = _orthogonal_basis(vec)
+  b0, b1 = _orthogonal_basis(wp.normalize(vec))
 
   x = float(-1.0)
   normal = wp.vec3()
@@ -804,30 +862,6 @@ def ray_flex_with_bvh_anyhit(
 
 
 @wp.func
-def ray_geom(pos: wp.vec3, mat: wp.mat33, size: wp.vec3, pnt: wp.vec3, vec: wp.vec3, geomtype: int) -> Tuple[float, wp.vec3]:
-  """Returns distance along ray to intersection with geom and normal at intersection point.
-
-  If no intersection is found, returns -1 and zero vector.
-  """
-  # TODO(team): static loop unrolling to remove unnecessary branching
-  if geomtype == GeomType.PLANE:
-    return ray_plane(pos, mat, size, pnt, vec)
-  elif geomtype == GeomType.SPHERE:
-    return ray_sphere(pos, size[0] * size[0], pnt, vec)
-  elif geomtype == GeomType.CAPSULE:
-    return ray_capsule(pos, mat, size, pnt, vec)
-  elif geomtype == GeomType.ELLIPSOID:
-    return ray_ellipsoid(pos, mat, size, pnt, vec)
-  elif geomtype == GeomType.CYLINDER:
-    return ray_cylinder(pos, mat, size, pnt, vec)
-  elif geomtype == GeomType.BOX:
-    dist, _, normal = ray_box(pos, mat, size, pnt, vec)
-    return dist, normal
-  else:
-    return -1.0, wp.vec3()
-
-
-@wp.func
 def _ray_geom_mesh(
   # Model:
   nmeshface: int,
@@ -861,7 +895,7 @@ def _ray_geom_mesh(
   bodyexclude: int,
   geomid: int,
 ) -> Tuple[float, wp.vec3]:
-  if not _ray_eliminate(
+  if not ray_eliminate(
     body_weldid,
     geom_bodyid,
     geom_matid[worldid % geom_matid.shape[0]],
@@ -1048,7 +1082,7 @@ def _ray_geom_mesh_bvh(
   hfield_bvh_id: wp.array[wp.uint64],
   min_dist: float,
 ) -> Tuple[float, wp.vec3]:
-  if not _ray_eliminate(
+  if not ray_eliminate(
     body_weldid,
     geom_bodyid,
     geom_matid[worldid % geom_matid.shape[0]],
@@ -1263,7 +1297,8 @@ def rays(
       indicates no intersection.
     normal: Output array for normals at intersection points, shape (nworld, nray).
     rc: Optional Render context containing BVH information for BVH accelerated ray
-      intersections.
+      intersections. With the "optix" backend, rays are cast with OptiX, which cannot be
+      recorded into CUDA graphs.
   """
   assert pnt.shape[0] in (1, d.nworld), f"pnt.shape[0] must be 1 or d.nworld ({d.nworld}), got {pnt.shape[0]}"
   assert pnt.shape == vec.shape, f"pnt.shape {pnt.shape} != vec.shape {vec.shape}"
@@ -1310,6 +1345,40 @@ def rays(
       ],
       block_dim=m.block_dim.ray,
     )
+  elif rc.backend == "optix":
+    # render_optix imports this module, so import it here.
+    from mujoco_warp._src import render_optix  # noqa: PLC0415
+
+    if rc.optix.ray_pipeline is None:
+      rc.optix.ray_pipeline = render_optix.create_ray_pipeline(rc.optix, rc.geom_ray_types)
+    if d.nworld and pnt.shape[1]:  # OptiX rejects empty launches
+      render_optix.get_wo().launch(
+        rc.optix.ray_pipeline,
+        (d.nworld, pnt.shape[1]),
+        inputs=[
+          m.body_weldid,
+          m.geom_type,
+          m.geom_bodyid,
+          m.geom_dataid,
+          m.geom_matid,
+          m.geom_group,
+          m.geom_size,
+          m.geom_rgba,
+          m.mat_rgba,
+          d.geom_xpos,
+          d.geom_xquat,
+          pnt,
+          vec,
+          geomgroup,
+          flg_static,
+          bodyexclude,
+          rc.bvh_id,
+          rc.mesh_bvh_id,
+          rc.mesh_bvh_rot,
+          rc.hfield_bvh_id,
+        ],
+        outputs=[dist, geomid, normal],
+      )
   else:
     wp.launch(
       _ray_bvh,

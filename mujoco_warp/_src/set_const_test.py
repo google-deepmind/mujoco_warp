@@ -55,7 +55,8 @@ def _setconst_output_fields(*groups: str, pure_only: bool = False) -> frozenset[
   return frozenset(
     name
     for name, access in mujoco.MjModel._setconst_fields.items()
-    if any(access[i] == mujoco.mjSC_OUT if pure_only else (access[i] & mujoco.mjSC_OUT) for i in indices)
+    if name != "tree_sleep_policy"
+    and any(access[i] == mujoco.mjSC_OUT if pure_only else (access[i] & mujoco.mjSC_OUT) for i in indices)
     and _is_batched_model_field(name)
   )
 
@@ -97,6 +98,102 @@ class SetConstTest(parameterized.TestCase):
     _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
     _assert_eq(m.tendon_invweight0.numpy()[0], mjm.tendon_invweight0, "tendon_invweight0")
     _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
+
+  def test_set_const_spool(self):
+    """Test set_const refreshes the winding constant of a spool after its anchor moves."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body name="drum">
+          <joint axis="0 1 0"/>
+          <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+          <site name="anchor" pos="0 0 .04"/>
+        </body>
+        <site name="load" pos=".3 0 -.2"/>
+      </worldbody>
+      <tendon>
+        <spatial>
+          <site site="anchor"/>
+          <geom geom="drum" turns="3"/>
+          <site site="load"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+    )
+
+    # rotate the anchor about the axis of the drum
+    angle = 0.4
+    pos = [0.04 * np.sin(angle), 0, 0.04 * np.cos(angle)]
+    anchor = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_SITE, "anchor")
+    mjm.site_pos[anchor] = pos
+    site_pos = m.site_pos.numpy()
+    site_pos[0, anchor] = pos
+    m.site_pos.assign(site_pos)
+    wrap_prm = mjm.wrap_prm.copy()
+
+    mujoco.mj_setConst(mjm, mjd)
+    mjwarp.set_const(m, d)
+
+    self.assertNotAlmostEqual(mjm.wrap_prm[1], wrap_prm[1])
+    _assert_eq(m.wrap_prm.numpy()[0], mjm.wrap_prm, "wrap_prm")
+    _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
+
+  @parameterized.product(nworld=(1, 2), idler=(False, True))
+  def test_set_const_spool_batched(self, nworld, idler):
+    """Test set_const sets the winding constant of a spool in each world, from its anchor.
+
+    With an idler after the drum, the winding is measured to the center of the idler.
+    """
+    idler_geom = '<geom geom="idler" sidesite="side"/>' if idler else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <worldbody>
+        <body name="drum">
+          <joint axis="0 1 0"/>
+          <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+          <site name="anchor" pos="0 0 .04"/>
+        </body>
+        <geom name="idler" type="cylinder" size=".02 .02" pos=".15 0 .08" zaxis="0 1 0"/>
+        <site name="side" pos=".15 0 .11"/>
+        <site name="load" pos=".3 0 -.2"/>
+      </worldbody>
+      <tendon>
+        <spatial>
+          <site site="anchor"/>
+          <geom geom="drum" turns="3"/>
+          {idler_geom}
+          <site site="load"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """,
+      nworld=nworld,
+      batch_sizes={"site_pos": nworld, "wrap_prm": nworld, "tendon_length0": nworld},
+    )
+
+    # rotate the anchor about the axis of the drum, by a different angle in each world
+    anchor = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_SITE, "anchor")
+    angles = np.array([0.4, -1.1])[:nworld]
+    site_pos = m.site_pos.numpy()
+    for w in range(nworld):
+      site_pos[w, anchor] = [0.04 * np.sin(angles[w]), 0, 0.04 * np.cos(angles[w])]
+    m.site_pos.assign(site_pos)
+    mjwarp.set_const(m, d)
+
+    wrap_prm = m.wrap_prm.numpy()
+    tendon_length0 = m.tendon_length0.numpy()
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.site_pos[anchor] = site_pos[w, anchor]
+      mujoco.mj_setConst(mjm_w, mjd)
+      _assert_eq(wrap_prm[w], mjm_w.wrap_prm, f"wrap_prm_world_{w}")
+      _assert_eq(tendon_length0[w], mjm_w.tendon_length0, f"tendon_length0_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(wrap_prm[0], wrap_prm[1]))
 
   def test_set_const_body_mass_modification(self):
     """Test set_const recomputes fields after body_mass modification."""
@@ -482,6 +579,64 @@ class SetConstTest(parameterized.TestCase):
     for f in ("body_invweight0", "tendon_invweight0", "actuator_acc0"):
       _assert_eq(getattr(m, f).numpy()[0], getattr(mjm, f), f"{f}_nv0")
 
+  @parameterized.parameters(1, 2)
+  def test_set_const_body_invweight0_components(self, nworld):
+    """Test a zero translational or rotational body inverse weight stays zero, as in mj_setConst."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body name="hinge">
+          <joint type="hinge"/>
+          <inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>
+        </body>
+        <body name="ball">
+          <joint type="ball"/>
+          <inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>
+        </body>
+        <body name="slide">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>
+        </body>
+        <body name="free">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="2" diaginertia="1 2 3"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=nworld,
+      batch_sizes={
+        "body_mass": nworld,
+        "body_subtreemass": nworld,
+        "body_inertia": nworld,
+        "body_invweight0": nworld,
+      },
+    )
+    # centered hinge and ball: no translational weight; three slides: no rotational weight
+    expected = np.array([[0, 0], [0, 1 / 9], [0, 11 / 18], [1 / 2, 0], [1 / 2, 11 / 18]])
+    np.testing.assert_allclose(mjm.body_invweight0, expected, rtol=1e-6, atol=0)
+
+    scales = np.arange(1, nworld + 1, dtype=float)
+    body_mass = scales[:, None] * mjm.body_mass[None, :]
+    body_inertia = scales[:, None, None] * mjm.body_inertia[None, :, :]
+    m.body_mass.assign(body_mass)
+    m.body_inertia.assign(body_inertia)
+    m.body_invweight0.fill_(wp.inf)
+    mjwarp.set_const(m, d)
+
+    body_invweight0 = m.body_invweight0.numpy()
+    for w in range(nworld):
+      mjm.body_mass[:] = body_mass[w]
+      mjm.body_inertia[:] = body_inertia[w]
+      mujoco.mj_setConst(mjm, mjd)
+      _assert_eq(body_invweight0[w], mjm.body_invweight0, f"body_invweight0_world_{w}")
+      np.testing.assert_array_equal(body_invweight0[w] == 0.0, expected == 0.0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(body_invweight0[0], body_invweight0[1]))
+
   def test_set_const_preserves_qpos(self):
     """Test that qpos is restored after set_const."""
     mjm, mjd, m, d = test_data.fixture(
@@ -723,7 +878,6 @@ class SetConstTest(parameterized.TestCase):
       _assert_eq(getattr(m, f).numpy()[0].reshape(mjm_val.shape), mjm_val, f)
     _assert_eq(m.tendon_lengthspring.numpy()[0], mjm.tendon_lengthspring, "tendon_lengthspring")
 
-  @absltest.skipIf(not wp.get_device().is_cuda, "Skipping test that requires GPU.")
   @parameterized.parameters(
     (mjwarp.SetConstGroup.ALL,),
     (mjwarp.SetConstGroup.FIXED,),
@@ -732,13 +886,32 @@ class SetConstTest(parameterized.TestCase):
     (mjwarp.SetConstGroup.KIN0 | mjwarp.SetConstGroup.INERT0,),
   )
   def test_set_const_graph_capture(self, groups):
-    """Test that set_const functions are compatible with CUDA graph capture."""
+    """Test that a captured set_const replays the eager result for inputs changed after capture."""
     _, _, m, d = test_data.fixture("humanoid/humanoid.xml", keyframe=0)
+    group_names = [name for name, flag in _GROUPS if groups & flag]
+    outputs = _setconst_output_fields(*group_names)
 
     with wp.ScopedCapture() as capture:
       mjwarp.set_const(m, d, groups=groups)
 
+    # change the inputs after capture, so a replay of capture-time values gives stale outputs
+    before = {f: getattr(m, f).numpy().copy() for f in outputs}
+    m.body_mass.assign(m.body_mass.numpy() * 1.5)
+    qpos0 = m.qpos0.numpy()
+    qpos0[:, 7:] += 0.1  # hinge joints only, the free joint quaternion stays normalized
+    m.qpos0.assign(qpos0)
+
+    mjwarp.set_const(m, d, groups=groups)
+    expected = {f: getattr(m, f).numpy().copy() for f in outputs}
+    self.assertFalse(all(np.allclose(before[f], expected[f]) for f in outputs))
+
+    for f in _setconst_output_fields(*group_names, pure_only=True):
+      getattr(m, f).fill_(wp.inf)
+
     wp.capture_launch(capture.graph)
+
+    for f in sorted(outputs):
+      _assert_eq(getattr(m, f).numpy(), expected[f], f)
 
   def test_set_const_actuator_acc0_per_world(self):
     """Test actuator_acc0 has 2D shape [nworld, nu] and values match MuJoCo."""
@@ -978,6 +1151,35 @@ class SetConstTest(parameterized.TestCase):
     np.testing.assert_allclose(lr_np[0, 0, 0], expected_lo, atol=1e-5)
     np.testing.assert_allclose(lr_np[0, 0, 1], expected_hi, atol=1e-5)
 
+  @parameterized.parameters(
+    '<dcmotor joint="j1" gear="2" motorconst="1" resistance="1" input="none"/>',
+    '<pid joint="j1" gear="2" input="pos vel ff" kp="10"/>',
+  )
+  def test_set_length_range_nu_mismatch(self, actuator):
+    """Test set_length_range when nu != nactuator."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="j1" limited="true" range="-90 90"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          {actuator}
+        </actuator>
+      </mujoco>
+      """
+    )
+    self.assertNotEqual(m.nu, m.nactuator)
+
+    m.actuator_lengthrange.fill_(wp.inf)
+    set_length_range(m, d)
+
+    lr_np = m.actuator_lengthrange.numpy()
+    np.testing.assert_allclose(lr_np[0, 0], mjm.jnt_range[0] * 2.0, rtol=1e-5, atol=1e-5)
+
   @parameterized.parameters(1, 2)
   def test_set_const_geom_bound(self, nworld):
     """Test geom bounds follow geom_size and hfield_size as in mj_setConst."""
@@ -1174,7 +1376,8 @@ class SetConstTest(parameterized.TestCase):
         for w in range(nworld):
           mjm_val = getattr(mjms[w], f)
           _assert_eq(m_val[w].reshape(mjm_val.shape), mjm_val, f"{group_name}:{f}_w{w}")
-        if nworld == 2:
+        # wrap_prm only changes for spools, which this model does not have
+        if nworld == 2 and f != "wrap_prm":
           self.assertFalse(np.allclose(m_val[0], m_val[1]), f"{group_name}:{f} should differ across worlds")
 
       for f in sorted(poisoned_other_outputs):
@@ -1401,6 +1604,85 @@ class SetConstTest(parameterized.TestCase):
         _assert_eq(m_val[w].reshape(mjm_val.shape), mjm_val, f"{f}_w{w}")
       if nworld == 2:
         self.assertFalse(np.allclose(m_val[0], m_val[1]), f"{f} should differ across worlds")
+
+  @parameterized.parameters(1, 2)
+  def test_set_const_gravcomp_graph_capture(self, nworld):
+    """Test toggling body_gravcomp via set_const(FIXED) stays compatible with CUDA graph capture."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -9.81">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body pos="0 0 1" gravcomp="0">
+            <joint name="j0" type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size="0.1" pos="0.3 0 0" mass="2"/>
+            <body pos="0.5 0 0" gravcomp="0">
+              <joint name="j1" type="hinge" axis="0 1 0" actuatorgravcomp="true"/>
+              <geom type="sphere" size="0.1" pos="0.2 0 0" mass="1.5"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+          <motor joint="j1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"body_gravcomp": nworld},
+    )
+
+    qpos_np = np.array([[0.3, -0.4], [-0.2, 0.5]][:nworld], dtype=np.float32)
+    d.qpos.assign(qpos_np)
+
+    # Warmup and capture forward() while body_gravcomp is all zero (flg_gravcomp == 0)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
+    mjwarp.forward(m, d)
+    with wp.ScopedCapture() as capture:
+      mjwarp.forward(m, d)
+
+    # Replay with all-zero gravcomp
+    wp.capture_launch(capture.graph)
+    for field in ("qfrc_gravcomp", "qfrc_passive", "qfrc_actuator"):
+      np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
+
+    # Enable body_gravcomp with distinct per-world values and update via set_const(FIXED)
+    gc_on = np.array([[0.0, 1.0, 1.5], [0.0, 0.0, 2.0]][:nworld], dtype=np.float32)
+    m.body_gravcomp.assign(gc_on)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 1)
+
+    # Replay same captured graph with non-zero gravcomp
+    wp.capture_launch(capture.graph)
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.body_gravcomp[:] = gc_on[w]
+      mjd_w = mujoco.MjData(mjm_w)
+      mujoco.mj_setConst(mjm_w, mjd_w)
+      mjd_w.qpos[:] = qpos_np[w]
+      mujoco.mj_forward(mjm_w, mjd_w)
+      _assert_eq(d.qfrc_gravcomp.numpy()[w], mjd_w.qfrc_gravcomp, f"qfrc_gravcomp_on_w{w}")
+      _assert_eq(d.qfrc_passive.numpy()[w], mjd_w.qfrc_passive, f"qfrc_passive_on_w{w}")
+      _assert_eq(d.qfrc_actuator.numpy()[w], mjd_w.qfrc_actuator, f"qfrc_actuator_on_w{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qfrc_gravcomp.numpy()[0], d.qfrc_gravcomp.numpy()[1]))
+      self.assertFalse(np.allclose(d.qfrc_passive.numpy()[0], d.qfrc_passive.numpy()[1]))
+      self.assertFalse(np.allclose(d.qfrc_actuator.numpy()[0], d.qfrc_actuator.numpy()[1]))
+
+    # Clear non-world body_gravcomp (leaving world body 0 non-zero) and update via set_const(FIXED)
+    gc_world_only = np.zeros((nworld, mjm.nbody), dtype=np.float32)
+    gc_world_only[:, 0] = 1.0
+    m.body_gravcomp.assign(gc_world_only)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
+
+    # Replay same captured graph with zero gravcomp forces and no stale data
+    wp.capture_launch(capture.graph)
+    for field in ("qfrc_gravcomp", "qfrc_passive", "qfrc_actuator"):
+      np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
 
 
 if __name__ == "__main__":

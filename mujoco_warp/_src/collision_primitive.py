@@ -22,6 +22,7 @@ from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import contact_outputs
 from mujoco_warp._src.collision_core import contact_params
 from mujoco_warp._src.collision_core import geom_collision_pair
+from mujoco_warp._src.collision_core import hillclimb_hull
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_primitive_core import box_box
 from mujoco_warp._src.collision_primitive_core import capsule_box
@@ -43,6 +44,7 @@ from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import vec5
+from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
@@ -127,7 +129,7 @@ def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin
   vertindex = int(-1)
   max_support = wp.float32(-MJ_MAXVAL)
 
-  if convex.graphadr == -1 or convex.vertnum < 10:
+  if convex.graphadr == -1 or convex.hullvertadr == -1:
     for i in range(convex.vertnum):
       support = wp.dot(local_dir, convex.vert[convex.vertadr + i])
       if support > max_support:
@@ -135,24 +137,10 @@ def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin
         vertindex = i
   else:
     numvert = convex.graph[convex.graphadr]
-    vert_edgeadr = convex.graphadr + 2
     vert_globalid = convex.graphadr + 2 + numvert
-    edge_localid = convex.graphadr + 2 + 2 * numvert
 
-    prev = int(-1)
-    imax = int(0)
-    max_support = wp.dot(local_dir, convex.vert[convex.vertadr + convex.graph[vert_globalid + 0]])
-    while imax != prev:
-      prev = imax
-      i = convex.graph[vert_edgeadr + imax]
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(local_dir, convex.vert[convex.vertadr + idx])
-        if support > max_support:
-          max_support = support
-          imax = int(subidx)
-        i += int(1)
+    max_support = wp.dot(local_dir, convex.graphvert[convex.vertadr])
+    imax = hillclimb_hull(convex, local_dir, 0, max_support)
     vertindex = convex.graph[vert_globalid + imax]
 
   if vertindex < 0:
@@ -323,7 +311,9 @@ def sphere_sphere_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contact between two spheres."""
-  dist, pos, normal = sphere_sphere(sphere1.pos, sphere1.size[0], sphere2.pos, sphere2.size[0])
+  dist, pos, normal = sphere_sphere(
+    sphere1.pos, sphere1.size[0], sphere2.pos, sphere2.size[0], sphere1.rot[:, 2], sphere2.rot[:, 2]
+  )
 
   write_contact(
     naconmax_in,
@@ -398,10 +388,9 @@ def sphere_capsule_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates one contact between a sphere and a capsule."""
-  # capsule axis
-  axis = wp.vec3(cap.rot[0, 2], cap.rot[1, 2], cap.rot[2, 2])
-
-  dist, pos, normal = sphere_capsule(sphere.pos, sphere.size[0], cap.pos, axis, cap.size[0], cap.size[1])
+  dist, pos, normal = sphere_capsule(
+    sphere.pos, sphere.rot[:, 2], sphere.size[0], cap.pos, cap.rot[:, 2], cap.size[0], cap.size[1]
+  )
 
   write_contact(
     naconmax_in,
@@ -880,11 +869,13 @@ def sphere_cylinder_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a sphere and a cylinder."""
-  # cylinder axis
-  cylinder_axis = wp.vec3(cylinder.rot[0, 2], cylinder.rot[1, 2], cylinder.rot[2, 2])
+  # sphere and cylinder axes
+  sphere_axis = sphere.rot[:, 2]
+  cylinder_axis = cylinder.rot[:, 2]
 
   dist, pos, normal = sphere_cylinder(
     sphere.pos,
+    sphere_axis,
     sphere.size[0],  # sphere radius
     cylinder.pos,
     cylinder_axis,
@@ -965,14 +956,11 @@ def plane_cylinder_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a cylinder and a plane."""
-  # cylinder axis
-  cylinder_axis = wp.vec3(cylinder.rot[0, 2], cylinder.rot[1, 2], cylinder.rot[2, 2])
-
   dist, pos, normal = plane_cylinder(
     plane.normal,
     plane.pos,
     cylinder.pos,
-    cylinder_axis,
+    cylinder.rot,
     cylinder.size[0],  # radius
     cylinder.size[1],  # half_height
   )
@@ -1290,11 +1278,12 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
   @wp.kernel(module="unique", enable_backward=False)
   def primitive_narrowphase(
     # Model:
+    opt_fricmix: int,
+    opt_solmix: int,
     geom_type: wp.array[int],
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_size: wp.array2d[wp.vec3],
@@ -1305,8 +1294,12 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
     mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
@@ -1324,6 +1317,7 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     pair_gap: wp.array2d[float],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
@@ -1360,9 +1354,10 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     worldid = collision_worldid_in[tid]
 
     _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
+      opt_fricmix,
+      opt_solmix,
       geom_condim,
       geom_priority,
-      geom_solmix,
       geom_solref,
       geom_solimp,
       geom_friction,
@@ -1390,8 +1385,12 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
       mesh_vertadr,
       mesh_vertnum,
       mesh_graphadr,
+      mesh_hullvertadr,
       mesh_vert,
       mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
       mesh_polynum,
       mesh_polyadr,
       mesh_polynormal,
@@ -1401,6 +1400,7 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
       mesh_polymapadr,
       mesh_polymapnum,
       mesh_polymap,
+      mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
       geoms,
@@ -1484,11 +1484,12 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
     _primitive_narrowphase(primitive_collision_types, primitive_collision_func),
     dim=d.naconmax,
     inputs=[
+      m.opt.fricmix,
+      m.opt.solmix,
       m.geom_type,
       m.geom_condim,
       m.geom_dataid,
       m.geom_priority,
-      m.geom_solmix,
       m.geom_solref,
       m.geom_solimp,
       m.geom_size,
@@ -1499,8 +1500,12 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       m.mesh_vertadr,
       m.mesh_vertnum,
       m.mesh_graphadr,
+      m.mesh_hullvertadr,
       m.mesh_vert,
       m.mesh_graph,
+      m.mesh_hullblk,
+      m.mesh_hulledge_vert,
+      m.mesh_hulledge_id,
       m.mesh_polynum,
       m.mesh_polyadr,
       m.mesh_polynormal,
@@ -1518,6 +1523,7 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       m.pair_gap,
       m.pair_adhesion,
       m.pair_friction,
+      m.mesh_graphvert,
       d.geom_xpos,
       d.geom_xquat,
       d.naconmax,

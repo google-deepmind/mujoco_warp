@@ -31,6 +31,7 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec8
 from mujoco_warp._src.types import vec8i
+from mujoco_warp._src.types import vec12
 from mujoco_warp._src.types import vec_pluginattr
 from mujoco_warp._src.util_misc import halton
 from mujoco_warp._src.warp_util import event_scope
@@ -414,26 +415,21 @@ def box_project(center: wp.vec3, half_size: wp.vec3, xyz: wp.vec3) -> Tuple[floa
     eps = 1e-4
     point = wp.vec3(xyz[0], xyz[1], xyz[2])
 
+    # clamp: far from the box the subtraction cancels, error ~ulp(|r|) can exceed eps in float32
     if q[0] >= 0.0:
       dist_sqr += q[0] * q[0]
-      if r[0] > 0.0:
-        point = wp.vec3(point[0] - (q[0] + eps), point[1], point[2])
-      else:
-        point = wp.vec3(point[0] + (q[0] + eps), point[1], point[2])
+      p0 = point[0] - (q[0] + eps) if r[0] > 0.0 else point[0] + (q[0] + eps)
+      point = wp.vec3(wp.clamp(p0, center[0] - half_size[0], center[0] + half_size[0]), point[1], point[2])
 
     if q[1] >= 0.0:
       dist_sqr += q[1] * q[1]
-      if r[1] > 0.0:
-        point = wp.vec3(point[0], point[1] - (q[1] + eps), point[2])
-      else:
-        point = wp.vec3(point[0], point[1] + (q[1] + eps), point[2])
+      p1 = point[1] - (q[1] + eps) if r[1] > 0.0 else point[1] + (q[1] + eps)
+      point = wp.vec3(point[0], wp.clamp(p1, center[1] - half_size[1], center[1] + half_size[1]), point[2])
 
     if q[2] >= 0.0:
       dist_sqr += q[2] * q[2]
-      if r[2] > 0.0:
-        point = wp.vec3(point[0], point[1], point[2] - (q[2] + eps))
-      else:
-        point = wp.vec3(point[0], point[1], point[2] + (q[2] + eps))
+      p2 = point[2] - (q[2] + eps) if r[2] > 0.0 else point[2] + (q[2] + eps)
+      point = wp.vec3(point[0], point[1], wp.clamp(p2, center[2] - half_size[2], center[2] + half_size[2]))
 
     return wp.sqrt(dist_sqr), point
 
@@ -759,9 +755,33 @@ def gradient_descent(
 
 
 @wp.kernel
+def _sdf_candidates(
+  # Model:
+  geom_type: wp.array[int],
+  # Data in:
+  naconmax_in: int,
+  ncollision_in: wp.array[int],
+  # In:
+  collision_pair_in: wp.array[wp.vec2i],
+  # Out:
+  nsdf_out: wp.array[int],
+  sdf_collisionid_out: wp.array[int],
+):
+  """Lists the collision candidates that involve an SDF geom."""
+  collisionid = wp.tid()
+  if collisionid >= wp.min(ncollision_in[0], naconmax_in):
+    return
+  if geom_type[collision_pair_in[collisionid][1]] == GeomType.SDF:
+    sdfid = wp.atomic_add(nsdf_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+    sdf_collisionid_out[sdfid] = collisionid
+
+
+@wp.kernel
 def _sdf_narrowphase(
   # Model:
   nmeshface: int,
+  opt_fricmix: int,
+  opt_solmix: int,
   oct_child: wp.array[vec8i],
   oct_aabb: wp.array2d[wp.vec3],
   oct_coeff: wp.array[vec8],
@@ -769,7 +789,6 @@ def _sdf_narrowphase(
   geom_condim: wp.array[int],
   geom_dataid: wp.array2d[int],
   geom_priority: wp.array[int],
-  geom_solmix: wp.array2d[float],
   geom_solref: wp.array2d[wp.vec2],
   geom_solimp: wp.array2d[vec5],
   geom_size: wp.array2d[wp.vec3],
@@ -783,9 +802,13 @@ def _sdf_narrowphase(
   mesh_faceadr: wp.array[int],
   mesh_octadr: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_face: wp.array[wp.vec3i],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_polynum: wp.array[int],
   mesh_polyadr: wp.array[int],
   mesh_polynormal: wp.array[wp.vec3],
@@ -806,16 +829,17 @@ def _sdf_narrowphase(
   plugin: wp.array[int],
   plugin_attr: wp.array[vec_pluginattr],
   geom_plugin_index: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
   naconmax_in: int,
-  ncollision_in: wp.array[int],
   # In:
   collision_pair_in: wp.array[wp.vec2i],
   collision_pairid_in: wp.array[wp.vec2i],
   collision_worldid_in: wp.array[int],
-  sdf_initpoints: int,
+  nsdf_in: wp.array[int],
+  sdf_collisionid_in: wp.array[int],
   sdf_iterations: int,
   linesearch_alpha0: float,
   # Data out:
@@ -836,21 +860,20 @@ def _sdf_narrowphase(
   contact_adhesion_out: wp.array[float],
   nacon_out: wp.array[int],
 ):
-  i, contact_tid = wp.tid()
-  if i >= sdf_initpoints:
+  # a candidate's initial points are adjacent threads, so a warp works on one geom pair
+  sdfid, i = wp.tid()
+  if sdfid >= nsdf_in[0]:
     return
-  if contact_tid >= ncollision_in[0]:
-    return
+  contact_tid = sdf_collisionid_in[sdfid]
   geoms = collision_pair_in[contact_tid]
   g2 = geoms[1]
   type2 = geom_type[g2]
-  if type2 != GeomType.SDF:
-    return
   worldid = collision_worldid_in[contact_tid]
   _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
+    opt_fricmix,
+    opt_solmix,
     geom_condim,
     geom_priority,
-    geom_solmix,
     geom_solref,
     geom_solimp,
     geom_friction,
@@ -878,8 +901,12 @@ def _sdf_narrowphase(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_polynum,
     mesh_polyadr,
     mesh_polynormal,
@@ -889,6 +916,7 @@ def _sdf_narrowphase(
     mesh_polymapadr,
     mesh_polymapnum,
     mesh_polymap,
+    mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
     geoms,
@@ -1042,13 +1070,33 @@ def _sdf_narrowphase(
   )
 
 
+def prepare_sdf_context(d: Data, ctx: CollisionContext):
+  """Allocates the list of SDF collision candidates."""
+  ctx.nsdf = wp.empty(1, dtype=int)
+  ctx.sdf_collisionid = wp.empty(d.naconmax, dtype=int)
+
+
 @event_scope
 def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
+  if ctx.sdf_collisionid is None:
+    prepare_sdf_context(d, ctx)
+
+  # list the SDF candidates so that the threads of a warp do not wait for one candidate
+  ctx.nsdf.zero_()
+  wp.launch(
+    _sdf_candidates,
+    dim=d.naconmax,
+    inputs=[m.geom_type, d.naconmax, d.ncollision, ctx.collision_pair],
+    outputs=[ctx.nsdf, ctx.sdf_collisionid],
+  )
+
   wp.launch(
     _sdf_narrowphase,
-    dim=(m.opt.sdf_initpoints, d.naconmax),
+    dim=(d.naconmax, m.opt.sdf_initpoints),
     inputs=[
       m.nmeshface,
+      m.opt.fricmix,
+      m.opt.solmix,
       m.oct_child,
       m.oct_aabb,
       m.oct_coeff,
@@ -1056,7 +1104,6 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.geom_condim,
       m.geom_dataid,
       m.geom_priority,
-      m.geom_solmix,
       m.geom_solref,
       m.geom_solimp,
       m.geom_size,
@@ -1070,9 +1117,13 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.mesh_faceadr,
       m.mesh_octadr,
       m.mesh_graphadr,
+      m.mesh_hullvertadr,
       m.mesh_vert,
       m.mesh_face,
       m.mesh_graph,
+      m.mesh_hullblk,
+      m.mesh_hulledge_vert,
+      m.mesh_hulledge_id,
       m.mesh_polynum,
       m.mesh_polyadr,
       m.mesh_polynormal,
@@ -1093,14 +1144,15 @@ def sdf_narrowphase(m: Model, d: Data, ctx: CollisionContext):
       m.plugin,
       m.plugin_attr,
       m.geom_plugin_index,
+      m.mesh_graphvert,
       d.geom_xpos,
       d.geom_xquat,
       d.naconmax,
-      d.ncollision,
       ctx.collision_pair,
       ctx.collision_pairid,
       ctx.collision_worldid,
-      m.opt.sdf_initpoints,
+      ctx.nsdf,
+      ctx.sdf_collisionid,
       m.opt.sdf_iterations,
       # initial line-search step; passed at launch so NVRTC 13.1+ cannot unroll the line search
       2.0,

@@ -26,6 +26,7 @@ from absl.testing import parameterized
 from mujoco_warp._src.io import override_model
 from mujoco_warp._src.io import put_model
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import LaneSet
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import Option
 from mujoco_warp._src.types import OverflowType
@@ -43,6 +44,17 @@ class TypesTest(parameterized.TestCase):
     self.assertEqual(hash(tile_a), hash(tile_b))
     self.assertNotEqual(tile_a, tile_c)
 
+  def test_laneset_structural_equality_and_hash(self):
+    def laneset(parentid):
+      lane = wp.array(np.array([[1, 0, 3, -1], [2, 1, 3, -1]]), dtype=wp.vec4i)
+      return LaneSet(lane, wp.array(np.array([[-1, parentid]]), dtype=int), 2)
+
+    lanes_a, lanes_b, lanes_c = laneset(0), laneset(0), laneset(-1)
+
+    self.assertEqual(lanes_a, lanes_b)
+    self.assertEqual(hash(lanes_a), hash(lanes_b))
+    self.assertNotEqual(lanes_a, lanes_c)
+
   @parameterized.parameters((mujoco.MjOption, Option), (mujoco.MjModel, Model), (mujoco.MjData, Data))
   def test_field_order(self, mj_class, mjw_class):
     """Tests that MJW field order matches MuJoCo, and all warp-only fields are at the end."""
@@ -56,6 +68,18 @@ class TypesTest(parameterized.TestCase):
       mj_fields.insert(mj_fields.index("nbuffer") + 1, "opt")
       mj_fields.insert(mj_fields.index("nbuffer") + 2, "vis")
       mj_fields.insert(mj_fields.index("nbuffer") + 3, "stat")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
+      if "flexvert_weight0" not in mj_fields:
+        mj_fields.insert(mj_fields.index("flex_radius"), "flexvert_weight0")
+        mj_fields.insert(mj_fields.index("flex_radius"), "flexelem_weight0")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
+      if "mesh_hullvertadr" not in mj_fields:
+        mj_fields.insert(mj_fields.index("nmeshgraph") + 1, "nmeshhullvert")
+        mj_fields.insert(mj_fields.index("nmeshhullvert") + 1, "nmeshhullblk")
+        mj_fields.insert(mj_fields.index("mesh_graphadr") + 1, "mesh_hullvertadr")
+        mj_fields.insert(mj_fields.index("mesh_graph") + 1, "mesh_hullblk")
+        mj_fields.insert(mj_fields.index("mesh_hullblk") + 1, "mesh_hulledge_vert")
+        mj_fields.insert(mj_fields.index("mesh_hulledge_vert") + 1, "mesh_hulledge_id")
     elif mjw_class is Data:
       # TODO(team): remove this reordering after MjData._all_fields order is fixed
       # there's a bug in _all_fields where solver_niter is in the wrong place
@@ -102,7 +126,8 @@ class TypesTest(parameterized.TestCase):
     self.assertEqual(int(OverflowType.ITERATIONS), 1 << 9)
     self.assertEqual(int(OverflowType.LS_ITERATIONS), 1 << 10)
     self.assertEqual(int(OverflowType.TACTILE), 1 << 11)
-    self.assertEqual(int(OverflowType.ALL), (1 << 12) - 1)
+    self.assertEqual(int(OverflowType.BADQACC), 1 << 12)
+    self.assertEqual(int(OverflowType.ALL), (1 << 13) - 1)
 
   def test_option_warn_overflow(self):
     mjm = mujoco.MjModel.from_xml_string("<mujoco/>")
