@@ -1063,6 +1063,38 @@ class DiffApiTest(parameterized.TestCase):
     self.assertIs(saved.qpos, original_qpos)
     self.assertIs(saved.efc.pos, original_pos)
 
+  def test_backward_context(self):
+    """A rule can bind private storage while recording without changing the forward signature."""
+    calls = []
+
+    def prepare(tape, m, d):
+      self.assertIsNone(wp_context.runtime.tape)
+      self.assertIs(tape, recording)
+      self.assertIs(m, self.m)
+      calls.append(wp.empty_like(d.qpos, requires_grad=False))
+      return calls[-1]
+
+    def scale_position(m, d):
+      wp.launch(_scale_kernel, dim=d.qpos.shape, inputs=[d.qpos], outputs=[d.qvel])
+
+    def backward(scratch, m, d):
+      self.assertIs(scratch, calls[0])
+      wp.copy(scratch, d.qvel.grad)
+      d.qvel.grad.zero_()
+      wp.launch(_axpy_kernel, dim=d.qpos.shape, inputs=[2.0, scratch], outputs=[d.qpos.grad])
+
+    wrapped = _register(scale_position, backward, in_fields=("qpos",), out_fields=("qvel",), context=prepare)
+    wrapped(self.m, self.d)
+    self.assertEmpty(calls)
+    with wp.Tape() as recording:
+      wrapped(self.m, d=self.d)
+    self.assertLen(recording.launches, 1)
+    for value in (1.5, -0.25):
+      recording.zero()
+      recording.backward(grads={self.d.qvel: wp.full_like(self.d.qvel, value)})
+      np.testing.assert_allclose(self.d.qpos.grad.numpy(), 2.0 * value, rtol=1e-5, atol=1e-5)
+    self.assertLen(calls, 1)
+
   def test_graph_capture(self):
     # Native and custom rules can be captured in a CUDA graph with their backward, validating
     # supported while capturing, whether the gradients were allocated by a warm-up or by the first

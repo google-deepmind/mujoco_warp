@@ -132,7 +132,7 @@ class AdjointRule:
   must accumulate (`+=`) into the input gradients and then consume the output gradients: each must
   afterwards equal the cotangent of the array's pre-call contents (zero where the forward overwrote
   it; clone it first when the field is in place), because the earlier call that wrote the array
-  receives it next. It must not change `requires_grad`, should keep scratch cotangents in inline
+  receives it next. It must not change `requires_grad`, should keep scratch cotangents in private
   allocations rather than `Data` gradients, and should recompute intermediates from its inputs
   rather than rely on outputs that later calls may overwrite.
 
@@ -150,6 +150,8 @@ class AdjointRule:
     supported: called untaped with the forward arguments, including during CUDA graph capture;
       returns reasons differentiation is not supported. Must avoid device synchronization during
       capture, for example by using metadata cached beforehand.
+    context: called untaped with the recording tape and forward arguments. Its result is
+      prepended to the arguments of the custom backward.
   """
 
   backward: Callable[..., None] | None = None
@@ -159,6 +161,7 @@ class AdjointRule:
   render_fields: tuple[str, ...] = ()
   array_args: tuple[str, ...] = ()
   supported: Callable[..., Sequence[str] | str | None] | None = None
+  context: Callable[..., object] | None = None
 
 
 RULES: dict[str, AdjointRule | None] = {}  # wrapped function name -> rule
@@ -175,6 +178,7 @@ def register_adjoint(
   render_fields: Sequence[str] = (),
   array_args: Sequence[str] = (),
   supported: Callable[..., Sequence[str] | str | None] | None = None,
+  context: Callable[..., object] | None = None,
 ) -> Callable:
   """Registers the `AdjointRule` for API function `fn` (a function or its name).
 
@@ -197,7 +201,7 @@ def register_adjoint(
 
   def register(bwd: Callable[..., None] | None) -> Callable[..., None] | None:
     fields = (in_fields, out_fields, model_fields, render_fields, array_args)
-    RULES[name] = AdjointRule(bwd, *map(tuple, fields), supported)
+    RULES[name] = AdjointRule(bwd, *map(tuple, fields), supported, context)
     return bwd
 
   # Register now so a direct call with `backward=None` records natively; as a decorator, the
@@ -295,6 +299,10 @@ def _wrap(fn: Callable) -> Callable:
       memo = {}
       backward_args = tuple(_snapshot(arg, memo) for arg in args)
       backward_kwargs = {key: _snapshot(value, memo) for key, value in kwargs.items()}
+
+      if rule.context is not None:
+        ctx = _call(None, rule.context, tape, *args, **kwargs)
+        backward_args = (ctx, *backward_args)
 
       def backward():
         # Setting `requires_grad = False` after recording frees `.grad`:
