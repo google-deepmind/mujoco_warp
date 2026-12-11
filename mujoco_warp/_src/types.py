@@ -3330,6 +3330,8 @@ class OptixScene:
     flexes: (flex id, surface points, vertex and side of each point) of each 2D and 3D flex
     flex_accels: acceleration structure over each flex's surface points in all worlds
     flexvert_norm: vertex normals the 2D flex surfaces are offset along (nworld, nflexvert)
+    world_lower: per-world lower AABB over bounded geoms, clamped to cell extent (nworld,)
+    world_upper: per-world upper AABB over bounded geoms, clamped to cell extent (nworld,)
     pipeline: render pipeline (warp_optix.Pipeline), compiled with the render context
     ray_pipeline: ray pipeline (warp_optix.Pipeline) for rays(), compiled on first use
   """
@@ -3346,6 +3348,8 @@ class OptixScene:
   flexes: tuple = ()
   flex_accels: tuple = ()
   flexvert_norm: Optional[wp.array2d] = None
+  world_lower: Optional[wp.array] = None
+  world_upper: Optional[wp.array] = None
   pipeline: object = None
   ray_pipeline: object = None
 
@@ -3364,8 +3368,9 @@ class RenderContext:
     use_ambient_lighting: top-level switch for ambient contributions
     background_color: color used for missed rays when no skybox is rendered
     use_precomputed_rays: whether to use precomputed rays
-    bvh_ngeom: number of geometries in the BVH
-    enabled_geom_ids: enabled geometry ids
+    bvh_ngeom: number of bounded geometries in the BVH (planes excluded)
+    enabled_geom_ids: enabled bounded geometry ids (planes excluded)
+    plane_geom_ids: enabled plane geometry ids on device (intersected outside the BVH)
     mesh_registry: mesh BVH id to warp mesh mapping
     mesh_bvh_id: mesh BVH ids
     mesh_bounds_size: mesh bounds size
@@ -3458,6 +3463,7 @@ class RenderContext:
       fallback are controlled by `use_ambient_lighting`.
     geom_ray_types: tuple of GeomType int values present in the scene, used to
       statically eliminate unused intersection branches in the ray-cast kernels.
+    planes: tuple of enabled plane geom ids, intersected analytically outside the BVH/IAS
     splat_position: Splat centers in world coordinates (nsplat, 3)
     splat_rotation: Splat rotation as (w, x, y, z) (nsplat, 4)
     splat_scale: Splat scale as standard deviation in each dimension (nsplat, 3)
@@ -3498,6 +3504,7 @@ class RenderContext:
   headlight_specular: wp.vec3
   bvh_ngeom: int
   enabled_geom_ids: array("*", int)
+  plane_geom_ids: array("*", int)
   mesh_registry: dict
   mesh_bvh_id: array("nmesh", wp.uint64)
   mesh_bounds_size: array("nmesh", wp.vec3)
@@ -3569,6 +3576,7 @@ class RenderContext:
   any_depth: bool = False
   any_seg: bool = False
   geom_ray_types: tuple = ()
+  planes: tuple = ()
   backend: str = "warp"
   optix: Optional[OptixScene] = None
   _megakernel: Optional[wp.Kernel] = None

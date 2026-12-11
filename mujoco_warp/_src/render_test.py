@@ -2635,6 +2635,145 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(seg[py, px_behind], [behind_id, int(mjw.ObjType.GEOM)])
     self.assertLess(depth[py, px_behind], 0.0)
 
+  @parameterized.product(backend=_BACKENDS, nworld=(1, 2))
+  def test_planes_first_and_world_aabb_culling(self, backend: str, nworld: int):
+    """Planes-first and per-world AABB culling preserve hits, shadows, and plane-only scenes."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <visual><headlight active="0"/></visual>
+        <worldbody>
+          <light pos="-1.5 -0.5 2.5" dir="0.6 0.2 -0.8" directional="true" diffuse="1 1 1" castshadow="true"/>
+          <camera pos="0 -2.4 1.0" xyaxes="1 0 0 0 0.35 0.9367" fovy="55"/>
+          <geom name="floor" type="plane" size="5 5 0.1" rgba="0.8 0.8 0.8 1"/>
+          <body name="box" pos="-0.25 0 0.25">
+            <freejoint/>
+            <geom name="box_geom" type="box" size="0.25 0.25 0.25" rgba="0.2 0.3 0.9 1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    width, height = 48, 48
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=nworld,
+      cam_res=(width, height),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_shadows=True,
+      use_ambient_lighting=False,
+      enable_specular=False,
+      shadow_light_fraction=0.0,
+      backend=backend,
+    )
+    self.assertEqual(rc.backend, backend)
+    self.assertEqual(rc.planes, (0,))
+    self.assertEqual(rc.bvh_ngeom, 1)
+
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.55
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+      mjw.refit_bvh(m, d, rc)
+
+    if backend == "optix":
+      lower = rc.optix.world_lower.numpy()
+      upper = rc.optix.world_upper.numpy()
+      pad = bvh._WORLD_AABB_PAD
+      _assert_eq(lower[0], [-0.5 - pad, -0.25 - pad, -pad], "world 0 lower")
+      _assert_eq(upper[0], [pad, 0.25 + pad, 0.5 + pad], "world 0 upper")
+      if nworld == 2:
+        _assert_eq(lower[1], [0.3 - pad, -0.25 - pad, -pad], "world 1 lower")
+        _assert_eq(upper[1], [0.8 + pad, 0.25 + pad, 0.5 + pad], "world 1 upper")
+        self.assertFalse(np.allclose(lower[0], lower[1]))
+
+    rc.rgb_data.fill_(wp.uint32(0))
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(wp.vec2i(-1, -1))
+    mjw.render(m, d, rc)
+
+    seg = rc.seg_data.numpy().reshape(nworld, height, width, 2)
+    depth = rc.depth_data.numpy().reshape(nworld, height, width)
+    rgb = np.stack([_unpack_rgb(rc.rgb_data.numpy()[w]).reshape(height, width, 3) for w in range(nworld)])
+
+    for w in range(nworld):
+      floor_mask = (seg[w, ..., 0] == 0) & (seg[w, ..., 1] == int(mjw.ObjType.GEOM))
+      box_mask = (seg[w, ..., 0] == 1) & (seg[w, ..., 1] == int(mjw.ObjType.GEOM))
+      sky_mask = seg[w, ..., 0] == -1
+      self.assertTrue(np.any(floor_mask), f"world {w}: expected floor hits")
+      self.assertTrue(np.any(box_mask), f"world {w}: expected box hits")
+      self.assertTrue(np.any(sky_mask), f"world {w}: expected sky misses")
+      self.assertTrue(np.all(depth[w, floor_mask] > 0.0))
+      self.assertTrue(np.all(depth[w, box_mask] > 0.0))
+      self.assertTrue(np.all(depth[w, sky_mask] == 0.0))
+
+      # Directional shadow from the box onto the floor produces both shadowed and lit floor pixels.
+      floor_luma = rgb[w, floor_mask].mean(axis=-1)
+      self.assertLess(floor_luma.min(), 10.0, f"world {w}: expected cast shadow on floor")
+      self.assertGreater(floor_luma.max(), 100.0, f"world {w}: expected sunlit floor pixels")
+
+    if nworld == 2:
+      self.assertFalse(np.array_equal(seg[0], seg[1]))
+      self.assertFalse(np.allclose(depth[0], depth[1]))
+
+    # Plane-only scene (zero bounded geoms/flexes) renders and ray-casts cleanly.
+    mjm_p, _, m_p, d_p = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera pos="0 0 2" xyaxes="1 0 0 0 1 0" fovy="45"/>
+          <geom name="floor" type="plane" size="5 5 0.1" rgba="0.6 0.6 0.6 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    rc_p = mjw.create_render_context(
+      mjm_p,
+      nworld=nworld,
+      cam_res=(16, 16),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      backend=backend,
+    )
+    self.assertEqual(rc_p.bvh_ngeom, 0)
+    self.assertEqual(rc_p.planes, (0,))
+    mjw.refit_bvh(m_p, d_p, rc_p)
+    rc_p.depth_data.fill_(wp.inf)
+    rc_p.seg_data.fill_(wp.vec2i(-1, -1))
+    mjw.render(m_p, d_p, rc_p)
+
+    seg_p = rc_p.seg_data.numpy().reshape(nworld, 16, 16, 2)
+    depth_p = rc_p.depth_data.numpy().reshape(nworld, 16, 16)
+    np.testing.assert_array_equal(seg_p[..., 0], 0)
+    _assert_eq(depth_p, np.full((nworld, 16, 16), 2.0), "plane-only planar depth")
+
+    pnt = wp.full((nworld, 1), wp.vec3(0.0, 0.0, 2.0), dtype=wp.vec3)
+    vec = wp.full((nworld, 1), wp.vec3(0.0, 0.0, -1.0), dtype=wp.vec3)
+    dist_r = wp.full((nworld, 1), wp.inf, dtype=float)
+    geomid_r = wp.full((nworld, 1), -1, dtype=int)
+    normal_r = wp.zeros((nworld, 1), dtype=wp.vec3)
+    mjw.rays(
+      m_p,
+      d_p,
+      pnt,
+      vec,
+      vec6(-1, -1, -1, -1, -1, -1),
+      True,
+      wp.full(1, -1, dtype=int),
+      dist_r,
+      geomid_r,
+      normal_r,
+      rc=rc_p,
+    )
+    np.testing.assert_array_equal(geomid_r.numpy(), 0)
+    _assert_eq(dist_r.numpy(), np.full((nworld, 1), 2.0), "plane-only ray dist")
+
 
 if __name__ == "__main__":
   wp.init()
