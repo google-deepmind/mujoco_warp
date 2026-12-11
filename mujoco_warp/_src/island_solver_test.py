@@ -1461,7 +1461,8 @@ class IslandSolverTest(parameterized.TestCase):
       ctx = solver.create_solver_context(m, d)
       ctx.search.fill_(wp.inf)
       solver.init_context(m, d, ctx, grad=True)
-      result = [d.qfrc_constraint.numpy(), ctx.grad.numpy()[:, : mjm.nv], ctx.search.numpy()[:, : mjm.nv]]
+      # copies: on CPU, numpy() shares the arrays the solve below overwrites
+      result = [a.numpy()[:, : mjm.nv].copy() for a in (d.qfrc_constraint, ctx.grad, ctx.search)]
       # another right-hand side (an adjoint's), with a world skipped
       grad = np.zeros(ctx.grad.shape)
       grad[:, : mjm.nv] = rhs
@@ -1469,7 +1470,7 @@ class IslandSolverTest(parameterized.TestCase):
       ctx.done.assign([False, True, False, False])
       ctx.search.fill_(wp.inf)
       solver.solve_hessian(m, d, ctx)
-      result.append(ctx.search.numpy())
+      result.append(ctx.search.numpy().copy())
       results.append(result)
     # trees outside the islands: groups without qacc_smooth, else solved with M alone
     self.assertTrue((d.dof_island.numpy() < 0).any())

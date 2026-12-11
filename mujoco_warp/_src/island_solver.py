@@ -1602,10 +1602,7 @@ def _megakernel(
     for p in range(slot, nunit, nblock):
       # a blocked group's factor holds cone contacts (elliptic cones): the next one is made anew
       factor_cone = bool(False)
-      nround = opt_iterations + 1
-      if wp.static(RHS):
-        nround = 1
-      for _iter in range(nround):
+      for _iter in range(opt_iterations + 1):
         # read again in the loop: a loop-invariant index keeps every array's row address in a
         # register across the iterations (see solver._solve_megakernel)
         u = int(0)
@@ -2067,7 +2064,9 @@ def _megakernel(
         if first:
           if lane == 0:
             search_unchanged_out[u] = False
-            if opt_iterations == 0:
+            # the direction alone; not a loop of one round: Warp unrolls loops holding wp.static,
+            # and the unrolled break would leave the block's loop over its groups
+            if opt_iterations == 0 or wp.static(RHS):
               done_out[u] = True
           tile_sync()
           continue
