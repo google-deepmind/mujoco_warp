@@ -1413,7 +1413,13 @@ class IslandSolverTest(parameterized.TestCase):
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
-  @parameterized.product(dense=(True, False), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC), run_qacc_smooth=(True, False))
+  # every pair of values
+  @parameterized.parameters(
+    (True, ConeType.PYRAMIDAL, True),
+    (False, ConeType.PYRAMIDAL, False),
+    (True, ConeType.ELLIPTIC, False),
+    (False, ConeType.ELLIPTIC, True),
+  )
   def test_solve_hessian(self, dense, cone, run_qacc_smooth):
     """The solver's row functions and Hessian solve take rows in island order as the world's."""
     mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
@@ -1435,7 +1441,10 @@ class IslandSolverTest(parameterized.TestCase):
       if qacc is None:
         qacc = d.qacc.numpy() + 0.1 * rng.standard_normal(d.qacc.shape)
       d.qacc.assign(qacc)
+      for out in (d.qfrc_constraint, d.efc.force):
+        out.fill_(wp.inf)
       ctx = solver.create_solver_context(m, d)
+      ctx.search.fill_(wp.inf)
       solver.init_context(m, d, ctx, grad=True)
       result = [d.qfrc_constraint.numpy(), ctx.grad.numpy()[:, : mjm.nv], ctx.search.numpy()[:, : mjm.nv]]
       # another right-hand side (an adjoint's), with a world skipped

@@ -1216,8 +1216,10 @@ def _dofs(
     efc_Ma_out[worldid, dofid] = qfrc_smooth_in[worldid, dofid]
 
 
-def _create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> types.IslandContext:
-  """The solver's state for these sizes and cone."""
+def _create_context(
+  nworld: int, nv: int, ntree: int, njmax: int, cone: int, row_jaref: wp.array2d[float] | None = None
+) -> types.IslandContext:
+  """The solver's state for these sizes and cone (row_jaref: the caller's, solve_hessian)."""
   ntile_pool, nrow = _island_pool_size(nv, ntree, _TILE)
   # the last row is no group's: DOFs outside the groups map to it (see _dofs)
   nrow += _TILE
@@ -1238,7 +1240,7 @@ def _create_context(nworld: int, nv: int, ntree: int, njmax: int, cone: int) -> 
     grad=wp.empty((nworld, nrow, 1), dtype=float),
     search=wp.empty((nworld, nrow, 1), dtype=float),
     mv=wp.empty((nworld, nrow), dtype=float),
-    row_jaref=wp.empty((nworld, njmax), dtype=float),
+    row_jaref=wp.empty((nworld, njmax), dtype=float) if row_jaref is None else row_jaref,
     row_jv=wp.empty((nworld, njmax), dtype=float),
     # the megakernel's
     row_quad=wp.empty((nworld, njmax), dtype=bool),
@@ -2491,17 +2493,18 @@ def _qfrc_dense(
   if done_in[worldid]:
     return
   frc = float(0.0)
-  g = dof_group_in[worldid, dofid]
-  col = dof_densecol_in[worldid, dofid]
   awake = True
   if tree_awake_in:
     awake = tree_awake_in[worldid, dof_treeid[dofid]] != 0
-  if awake and g >= 0 and col >= 0:
-    block = group_dense_in[worldid, g]
-    if block[0] > 0:
-      stride = island.dense_stride(block[0])
-      for r in range(block[2]):
-        frc += efc_J_in[worldid, 0, block[1] + r * stride + col] * efc_force_in[worldid, block[3] + r]
+  if awake:
+    g = dof_group_in[worldid, dofid]
+    col = dof_densecol_in[worldid, dofid]
+    if g >= 0 and col >= 0:
+      block = group_dense_in[worldid, g]
+      if block[0] > 0:
+        stride = island.dense_stride(block[0])
+        for r in range(block[2]):
+          frc += efc_J_in[worldid, 0, block[1] + r * stride + col] * efc_force_in[worldid, block[3] + r]
   qfrc_constraint_out[worldid, dofid] = frc
 
 
@@ -2558,7 +2561,7 @@ def _hessian_dofs(
   igrad_out: wp.array2d[float],
   rhs_out: wp.array2d[float],
 ):
-  """A DOF's rows (_dof_row) and gradient, in its group's row and in rhs (the M solve's)."""
+  """A DOF's rows (_dof_row) and gradient, in its group's row and in rhs (the M solve's, if any)."""
   worldid, dofid = wp.tid()
   row = _dof_row(
     map_dof2idof_in,
@@ -2578,7 +2581,8 @@ def _hessian_dofs(
   grad = grad_in[worldid, dofid]
   if row >= 0:
     igrad_out[worldid, row] = grad
-  rhs_out[worldid, dofid] = grad
+  if rhs_out:
+    rhs_out[worldid, dofid] = grad
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -2625,7 +2629,6 @@ def _hessian_search(
     if tree_awake_in[worldid, dof_treeid[dofid]] == 0:
       search_out[worldid, dofid] = -grad_in[worldid, dofid]
       return
-  # without qacc_smooth the trees outside the islands are groups
   if minv_grad_in:
     search_out[worldid, dofid] = -minv_grad_in[worldid, dofid]
 
@@ -2711,13 +2714,14 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
   factored in its megakernel's first round. The trees outside the groups have no rows (H = M) and
   sleeping DOFs identity rows, as in the world solver's H.
   """
-  ctx = _create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone))
-  ctx.row_jaref = solver_ctx.Jaref
+  ctx = _create_context(d.nworld, m.nv, m.ntree, d.njmax, int(m.opt.cone), solver_ctx.Jaref)
   ctx.group_count.zero_()
   g = island.group_buffers(m, d)
   _layout(m, d, ctx, g)
   nrow = ctx.qacc.shape[1]
-  rhs = wp.empty((d.nworld, m.nv), dtype=float)
+  # without qacc_smooth the trees outside the islands are groups
+  solve_m = not smooth.skip_qacc_smooth(m, d)
+  rhs = wp.empty((d.nworld, m.nv), dtype=float) if solve_m else None
   wp.launch(
     _hessian_dofs,
     dim=(d.nworld, m.nv),
@@ -2728,7 +2732,7 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
   _assemble_h(m, d, ctx, g)
   _launch_megakernels(m, d, ctx, g, rhs=True)
   minv_grad = None
-  if not smooth.skip_qacc_smooth(m, d):
+  if solve_m:
     minv_grad = wp.empty((d.nworld, m.nv), dtype=float)
     L, D = wp.empty_like(d.qLD), wp.empty((d.nworld, m.nv), dtype=float)
     smooth.factor_solve_i(m, d, d.M, L, D, minv_grad, rhs, store_factor=False)
