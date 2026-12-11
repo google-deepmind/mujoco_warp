@@ -2801,8 +2801,8 @@ class IslandGroups:
 class IslandContext:
   """Island-ordered solver state of a solve (see island_solver's module docstring)."""
 
-  # layout: tiles per side of the groups this solver solves (0 for dense and sleeping groups), and
-  # the aligned DOF rows a world uses
+  # layout: tiles per side of the groups this solver solves (0 for sleeping groups), and the
+  # aligned DOF rows a world uses
   tilebase: array("nworld", "*", int)
   ntile: array("nworld", "*", int)
   vbase: array("nworld", "*", int)

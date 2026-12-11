@@ -14,13 +14,12 @@
 # ==============================================================================
 """Newton constraint solver over islands (unless mjDSBL_ISLAND).
 
-make_constraint writes an island's rows contiguously. Single trees of up to island.dense_width(m)
-DOFs store their Jacobian as dense rows (island-local columns) and are solved by the dense world
-solver; other groups keep sparse rows. On the island solver's block path, a group's DOFs are
-gathered into tile-aligned rows, and its inertia and Hessian are dense blocks of _TILE x _TILE tiles
-in a per-world pool. Every island is solved with its own step size
-and convergence test, as MuJoCo's island solver does. Kernels run over the work that exists: rows,
-DOFs, islands and the tile pairs of each island's Hessian.
+make_constraint writes an island's rows contiguously. Groups of up to island.dense_width(m) DOFs
+store their Jacobian as dense rows (group-local columns); other groups keep sparse rows. A group's
+DOFs are gathered into tile-aligned rows, and its inertia and Hessian are dense blocks of
+_TILE x _TILE tiles in a per-world pool, solved by a block of the group megakernels. Every island
+is solved with its own step size and convergence test, as MuJoCo's island solver does. Kernels run
+over the work that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
 """
 
 import functools
