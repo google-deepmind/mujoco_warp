@@ -1505,6 +1505,7 @@ def _build_cycles(  # kernel_analyzer: ignore
   tree_asleep_out: wp.array2d[int],  # kernel_analyzer: ignore
   qvel_out: wp.array2d[float],  # kernel_analyzer: ignore
   qacc_out: wp.array2d[float],  # kernel_analyzer: ignore
+  qacc_smooth_out: wp.array2d[float],  # kernel_analyzer: ignore
   # Out:
   nslept_out: wp.array[int],
 ):
@@ -1535,6 +1536,7 @@ def _build_cycles(  # kernel_analyzer: ignore
           for d in range(dofnum):
             qvel_out[worldid, dofadr + d] = 0.0
             qacc_out[worldid, dofadr + d] = 0.0
+            qacc_smooth_out[worldid, dofadr + d] = 0.0
 
       if first_tree != -1:
         tree_asleep_out[worldid, prev_tree] = first_tree
@@ -1552,6 +1554,7 @@ def _build_cycles(  # kernel_analyzer: ignore
         for d in range(dofnum):
           qvel_out[worldid, dofadr + d] = 0.0
           qacc_out[worldid, dofadr + d] = 0.0
+          qacc_smooth_out[worldid, dofadr + d] = 0.0
 
   if asleep_any != 0:
     nslept_out[0] = 1
@@ -1647,6 +1650,7 @@ def sleep(m: types.Model, d: types.Data) -> wp.array:
       d.tree_asleep,
       d.qvel,
       d.qacc,
+      d.qacc_smooth,
       nslept,
     ],
   )
