@@ -5296,6 +5296,7 @@ class SolverSleepTest(parameterized.TestCase):
       nconmax=32,
       njmax=128,
     )
+    _world_solver(m)
     mjw.forward(m, d)
     ctx = solver.create_solver_context(m, d)
     ctx.done.zero_()
