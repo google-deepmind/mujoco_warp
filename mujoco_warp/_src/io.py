@@ -1195,6 +1195,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       or np.any(mjm.actuator_dampingpoly[tendon_actuator] != 0)
     )
   )
+  m.has_euler_damping = _model_has_euler_damping(m)
   m.has_efm_actuator = bool(
     mjm.nactuator > 0
     and np.any(
@@ -2817,6 +2818,37 @@ def _get_padded_sizes(mjm: mujoco.MjModel, njmax: int, dense_compact: bool = Fal
     nv_padded = round_up(nv, 4)
 
   return njmax_padded, nv_padded
+
+
+def _model_has_euler_damping(model: types.Model) -> bool:
+  """Whether euler's implicit damping solve has any nonzero damping source."""
+
+  def as_numpy(value):
+    return value.numpy() if isinstance(value, wp.array) else np.asarray(value)
+
+  dof_damping = as_numpy(model.dof_damping)
+  dof_dampingpoly = as_numpy(model.dof_dampingpoly)
+  if np.any(dof_damping != 0) or np.any(dof_dampingpoly != 0):
+    return True
+  if model.nactuator == 0:
+    return False
+  trntype = as_numpy(model.actuator_trntype)
+  joint_actuator = (trntype == mujoco.mjtTrn.mjTRN_JOINT) | (trntype == mujoco.mjtTrn.mjTRN_JOINTINPARENT)
+  actuator_damping = as_numpy(model.actuator_damping).reshape(-1, model.nactuator)
+  actuator_dampingpoly = as_numpy(model.actuator_dampingpoly).reshape(-1, model.nactuator, 2)
+  return bool(np.any(actuator_damping[:, joint_actuator] != 0) or np.any(actuator_dampingpoly[:, joint_actuator] != 0))
+
+
+def refresh_euler_damping(model: types.Model) -> None:
+  """Refresh model.has_euler_damping after direct damping-array changes.
+
+  The flag is a put_model-time cache of the damping sources read by euler's
+  implicit solve. override_model calls this automatically for damping fields;
+  call it directly after assigning to dof_damping, dof_dampingpoly, or the
+  damping arrays of joint-targeted actuators. Changing actuator transmissions or
+  model topology requires rebuilding the model with put_model.
+  """
+  model.has_euler_damping = _model_has_euler_damping(model)
 
 
 def _nvmax_pad(nvmax: int) -> int:
@@ -5154,6 +5186,15 @@ def override_model(model: types.Model | mujoco.MjModel, overrides: dict[str, Any
         val = typ(val)
 
       setattr(obj, attr, val)
+
+  damping_fields = {
+    "dof_damping",
+    "dof_dampingpoly",
+    "actuator_damping",
+    "actuator_dampingpoly",
+  }
+  if isinstance(model, types.Model) and any(key in damping_fields for key in overrides):
+    refresh_euler_damping(model)
 
 
 def find_keys(model: mujoco.MjModel, keyname_prefix: str) -> list[int]:

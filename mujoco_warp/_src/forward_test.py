@@ -15,6 +15,8 @@
 
 """Tests for forward dynamics functions."""
 
+import dataclasses
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -435,6 +437,118 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
     _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
     _assert_eq(d.act.numpy()[0], mjd.act, "act")
+
+  def test_euler_zero_damping(self):
+    """Euler skips the implicit damping solve when every damping coefficient is zero."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="Euler">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            <body pos=".5 0 0">
+              <joint type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.4,
+    )
+    self.assertFalse(m.has_euler_damping)
+
+    mujoco.mj_forward(mjm, mjd)
+    mujoco.mj_Euler(mjm, mjd)
+    mjw.solve(m, d)
+    # the fast path must ignore Ma; the old path would integrate this garbage
+    d.efc.Ma.fill_(1.0e6)
+    mjw.euler(m, d)
+
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
+
+  @parameterized.parameters("contacts", "equality")
+  def test_euler_zero_damping_step(self, kind):
+    """Fast and old Euler paths agree over a full step with contacts or equality."""
+    if kind == "contacts":
+      xml = """
+      <mujoco>
+        <option integrator="Euler"/>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <body pos="0 0 .105">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    else:
+      xml = """
+      <mujoco>
+        <option integrator="Euler">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body name="a" pos="0 0 1">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+          <body name="b" pos=".2 0 1">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <weld body1="a" body2="b"/>
+        </equality>
+      </mujoco>
+      """
+    _, _, m_new, d_new = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=1, nconmax=32, njmax=128)
+    _, _, m_old, d_old = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=1, nconmax=32, njmax=128)
+    self.assertFalse(m_new.has_euler_damping)
+    m_old = dataclasses.replace(m_old, has_euler_damping=True)
+
+    for _ in range(50):
+      mjw.step(m_new, d_new)
+      mjw.step(m_old, d_old)
+
+    self.assertGreater(int(d_new.nefc.numpy()[0]), 0)
+    _assert_eq(d_new.qpos.numpy()[0], d_old.qpos.numpy()[0], f"{kind}_qpos")
+    _assert_eq(d_new.qvel.numpy()[0], d_old.qvel.numpy()[0], f"{kind}_qvel")
+
+  def test_euler_zero_damping_step12(self):
+    """Fast and old Euler paths agree through the step1/step2 split."""
+    xml = """
+    <mujoco>
+      <option integrator="Euler"/>
+      <worldbody>
+        <geom type="plane" size="5 5 .1"/>
+        <body pos="0 0 .105">
+          <freejoint/>
+          <geom type="box" size=".1 .1 .1" mass="1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    _, _, m_new, d_new = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=1, nconmax=32, njmax=128)
+    _, _, m_old, d_old = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=1, nconmax=32, njmax=128)
+    self.assertFalse(m_new.has_euler_damping)
+    m_old = dataclasses.replace(m_old, has_euler_damping=True)
+
+    for _ in range(50):
+      mjw.step1(m_new, d_new)
+      mjw.step2(m_new, d_new)
+      mjw.step1(m_old, d_old)
+      mjw.step2(m_old, d_old)
+
+    _assert_eq(d_new.qpos.numpy()[0], d_old.qpos.numpy()[0], "step12_qpos")
+    _assert_eq(d_new.qvel.numpy()[0], d_old.qvel.numpy()[0], "step12_qvel")
 
   def test_rungekutta4_sensors(self):
     """Sensors after an rk4 step are from the start of the step, energy from the last stage."""
@@ -4705,6 +4819,8 @@ class ActuatorDampingTest(parameterized.TestCase):
       armature[1] *= 3.0
     m.actuator_damping.assign(damping)
     m.actuator_armature.assign(armature)
+    mjw.refresh_euler_damping(m)
+    self.assertTrue(m.has_euler_damping)
 
     for _ in range(10):
       mjw.step(m, d)
