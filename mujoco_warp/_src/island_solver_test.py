@@ -1555,6 +1555,32 @@ class IslandSolverTest(parameterized.TestCase):
     # the same solve up to the order of atomic sums
     np.testing.assert_allclose(results[0], results[1], rtol=1e-5, atol=1e-6)
 
+  @parameterized.product(max_nv=(47, 48), sleep=(False, True))
+  def test_max_nv(self, max_nv, sleep):
+    """Models of more than island.MAX_NV DOFs keep the world solver, sleeping or not."""
+    self.enterContext(mock.patch.object(island, "MAX_NV", max_nv))
+    flag = '<flag sleep="enable"/>' if sleep else ""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>{flag}</option>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <replicate count="8" offset="1 0 0">
+            <body pos="0 0 .099"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": "sparse"},
+    )
+    islands = m.nv <= max_nv
+    self.assertEqual(island.island_rows(m), islands)
+    # make_data and put_data allocate the island buffers only for models that take island rows
+    self.assertEqual(d.island_groups.group_nv.shape[0] > 0, islands)
+    mjw.forward(m, d)
+    self.assertEqual(d.island_order, islands)
+
   def test_dense_rows_budget(self):
     """Dense rows leave room for the rows staying sparse: no overflow where all-sparse rows fit."""
     # pairs of 1-DOF trees in contact, groups of 16 DOFs: a dense row takes 16 nonzeros, a sparse
