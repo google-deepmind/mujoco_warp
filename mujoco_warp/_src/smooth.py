@@ -28,7 +28,6 @@ from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Q_LD_BLOCK_COMPACT
 from mujoco_warp._src.types import Q_LD_BLOCK_SPARSE
 from mujoco_warp._src.types import ROD_HINGE_SIZE
-from mujoco_warp._src.types import SMEM_LDL_MAX_FLOATS
 from mujoco_warp._src.types import CamLightType
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ConstraintType
@@ -5243,7 +5242,7 @@ def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
     _factor_solve_blocks(m, d, M, L, D, x, y, store_factor)
   if L.shape[1] > m.qLD_block_total:
     L_ldl = L[:, m.qLD_block_total :]
-    if m.qLD_fused_max_c > 0 and m.qLD_fused_max_dof > 0 and m.qLD_fused_max_c + 2 * m.qLD_fused_max_dof <= SMEM_LDL_MAX_FLOATS:
+    if m.qLD_fused_max_c > 0:
       enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
       block_dim = m.block_dim.factor_LD_sparse_fused if L.device.is_cuda else 1
       nblocks = m.qLD_fused_level_adr.size - 1

@@ -2213,6 +2213,18 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(res[True][0], res[True][1]))
 
+    # Verify forward() + get_data_into() round-trips qLD/qLDiagInv after store_factor=False.
+    mjd_ref = mujoco.MjData(mjm)
+    mjd_ref.qpos[:] = mjd.qpos
+    mujoco.mj_integratePos(mjm, mjd_ref.qpos, np.ones(mjm.nv), 0.15)
+    mujoco.mj_forward(mjm, mjd_ref)
+    d.qpos.assign(np.broadcast_to(mjd_ref.qpos.astype(np.float32), (nworld, mjm.nq)))
+    mjw.forward(m, d)
+    mjd_out = mujoco.MjData(mjm)
+    mjw.get_data_into(mjd_out, mjm, d)
+    _assert_eq(mjd_out.qLD, mjd_ref.qLD, "get_data_into qLD")
+    _assert_eq(mjd_out.qLDiagInv, mjd_ref.qLDiagInv, "get_data_into qLDiagInv")
+
   def test_factor_solve_i_sparse_chain_fallback(self):
     """Thin sparse chains fall back to _factor_i_sparse + _solve_LD_sparse and match CPU."""
     chain = '<body pos="0 0 .05"><joint axis="0 1 0"/><geom size=".02"/>' * 70 + "</body>" * 70

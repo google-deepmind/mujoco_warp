@@ -4339,14 +4339,9 @@ def get_data_into(
   result.contact.efc_address[:ncon] = contact_efc_address_ordered[:ncon]
 
   result.M[:] = d.M.numpy()[world_id]
-  _lay = m_block_layout(mjm)
-  if _lay["scalar_tiles"] or _lay["gather_tiles"]:
-    # Block factors do not use MuJoCo's LDL representation.
-    if not np.all(result.M == 0):
-      mujoco.mj_factorM(mjm, result)
-  else:
-    # Pure sparse: qLD is exactly MuJoCo's nC LDL factor.
-    result.qLD[:] = d.qLD.numpy()[world_id]
+  # d.qLD is packed for block layouts and not stored by factor_solve_i(store_factor=False).
+  if not np.all(result.M == 0):
+    mujoco.mj_factorM(mjm, result)
 
   if nefc > 0:
     if is_sparse(mjm):
