@@ -14,7 +14,7 @@
 # ==============================================================================
 
 
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import warp as wp
 
@@ -1893,13 +1893,14 @@ def copy_M_awake(m: Model, d: Data, M_out: wp.array2d[float], M_in: Optional[wp.
   )
 
 
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _syncthreads():
+  pass
+
+
 @cache_kernel
 def _factor_LD_sparse_fused(enable_sleep: bool = False):
   """Gather descendant contributions; requires contiguous subtrees and full ancestor-chain rows."""
-
-  @wp.func_native(snippet="WP_TILE_SYNC();")
-  def _syncthreads():
-    pass
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -5036,6 +5037,190 @@ def _factor_solve_blocks(
       )
 
 
+@wp.func_native(snippet="tile.data.ptr[idx] = val;")
+def _smem_set(tile: Any, idx: int, val: float):
+  pass
+
+
+@wp.func_native(snippet="return tile.data.ptr[idx];")
+def _smem_get(tile: Any, idx: int) -> float:
+  return 0.0
+
+
+@cache_kernel
+def _factor_solve_LD_sparse_smem(max_c: int, max_dof: int, store_factor: bool = True, enable_sleep: bool = False):
+  """Fused sparse L^T D L factorization + atomic-free gather solve in shared memory."""
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    dof_treeid: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    dof_subtreenum: wp.array[int],
+    qLD_fused_level_adr: wp.array[int],
+    qLD_fused_pair_adr: wp.array[int],
+    qLD_fused_pairs: wp.array[wp.vec2i],
+    # Data in:
+    M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    y_in: wp.array2d[float],
+    # Out:
+    L_out: wp.array2d[float],
+    D_out: wp.array2d[float],
+    x_out: wp.array2d[float],
+  ):
+    worldid, blockid, tid = wp.tid()
+    MAX_C = wp.static(max_c)
+    MAX_DOF = wp.static(max_dof)
+    BD = wp.block_dim()
+
+    level_beg = qLD_fused_level_adr[blockid]
+    level_end = qLD_fused_level_adr[blockid + 1] - 1
+    dof_beg = qLD_fused_pairs[qLD_fused_pair_adr[level_beg]][0]
+    size_dof = dof_subtreenum[dof_beg]
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[dof_beg]):
+        for i in range(tid, size_dof, BD):
+          x_out[worldid, dof_beg + i] = 0.0
+        return
+
+    c_beg = M_rowadr[dof_beg]
+    last_dof = dof_beg + size_dof - 1
+    size_c = M_rowadr[last_dof] + M_rownnz[last_dof] - c_beg
+
+    sh_L = wp.tile_empty(shape=(MAX_C,), dtype=float, storage="shared")
+    sh_x = wp.tile_empty(shape=(MAX_DOF,), dtype=float, storage="shared")
+    sh_D = wp.tile_empty(shape=(MAX_DOF,), dtype=float, storage="shared")
+
+    for c in range(tid, size_c, BD):
+      _smem_set(sh_L, c, M_in[worldid, c_beg + c])
+    for i in range(tid, size_dof, BD):
+      _smem_set(sh_x, i, y_in[worldid, dof_beg + i])
+    _syncthreads()
+
+    # Phase 1: Sparse L^T D L factorization in shared memory (R = D*L until normalization).
+    for adr in range(level_end - 1, level_beg - 1, -1):
+      level = adr - level_beg
+      pair_beg = qLD_fused_pair_adr[adr]
+      npair = qLD_fused_pair_adr[adr + 1] - pair_beg
+      if npair <= 6:
+        for p in range(npair):
+          pair = qLD_fused_pairs[pair_beg + p]
+          row, entry = pair[0], pair[1]
+          rowadr_loc = M_rowadr[row] - c_beg
+          end = row + dof_subtreenum[row]
+          partial = float(0.0)
+          for k in range(row + 1 + tid, end, BD):
+            kadr_loc = M_rowadr[k] - c_beg
+            partial -= _smem_get(sh_L, kadr_loc + level) * _smem_get(sh_D, k - dof_beg) * _smem_get(sh_L, kadr_loc + entry)
+          total = wp.tile_sum(wp.tile(partial))[0]
+          if tid == 0:
+            val = _smem_get(sh_L, rowadr_loc + entry) + total
+            _smem_set(sh_L, rowadr_loc + entry, val)
+            if entry == level:
+              _smem_set(sh_D, row - dof_beg, 1.0 / val)
+      else:
+        for p in range(tid, npair, BD):
+          pair = qLD_fused_pairs[pair_beg + p]
+          row, entry = pair[0], pair[1]
+          rowadr_loc = M_rowadr[row] - c_beg
+          val = _smem_get(sh_L, rowadr_loc + entry)
+          end = row + dof_subtreenum[row]
+          for k in range(row + 1, end):
+            kadr_loc = M_rowadr[k] - c_beg
+            val -= _smem_get(sh_L, kadr_loc + level) * _smem_get(sh_D, k - dof_beg) * _smem_get(sh_L, kadr_loc + entry)
+          _smem_set(sh_L, rowadr_loc + entry, val)
+          if entry == level:
+            _smem_set(sh_D, row - dof_beg, 1.0 / val)
+      _syncthreads()
+
+    # Normalize off-diagonals: L[row, entry] = R[row, entry] * Dinv[row].
+    for i in range(tid, size_dof, BD):
+      row = dof_beg + i
+      radr_loc = M_rowadr[row] - c_beg
+      rnnz = M_rownnz[row] - 1
+      dinv = _smem_get(sh_D, i)
+      for c in range(rnnz):
+        _smem_set(sh_L, radr_loc + c, _smem_get(sh_L, radr_loc + c) * dinv)
+    _syncthreads()
+
+    if wp.static(store_factor):
+      for c in range(tid, size_c, BD):
+        L_out[worldid, c_beg + c] = _smem_get(sh_L, c)
+      for i in range(tid, size_dof, BD):
+        D_out[worldid, dof_beg + i] = _smem_get(sh_D, i)
+
+    # Phase 2: Atomic-free gather forward substitution (interior levels, leaves -> root).
+    # Each dof at depth `level` contributes `level + 1` consecutive pairs, so stride is `level + 1`.
+    for adr in range(level_end - 2, level_beg - 1, -1):
+      level = adr - level_beg
+      stride = level + 1
+      pair_beg = qLD_fused_pair_adr[adr]
+      nd = (qLD_fused_pair_adr[adr + 1] - pair_beg) // stride
+      use_coop = int(0)
+      if nd <= 6:
+        for d_i in range(nd):
+          if dof_subtreenum[qLD_fused_pairs[pair_beg + d_i * stride][0]] >= BD:
+            use_coop = int(1)
+      if use_coop != 0:
+        for d_i in range(nd):
+          row = qLD_fused_pairs[pair_beg + d_i * stride][0]
+          sub = dof_subtreenum[row]
+          if sub >= BD:
+            end_sub = row + sub
+            partial = float(0.0)
+            for k in range(row + 1 + tid, end_sub, BD):
+              partial -= _smem_get(sh_L, M_rowadr[k] - c_beg + level) * _smem_get(sh_x, k - dof_beg)
+            total = wp.tile_sum(wp.tile(partial))[0]
+            if tid == 0:
+              _smem_set(sh_x, row - dof_beg, _smem_get(sh_x, row - dof_beg) + total)
+          elif sub > 1 and tid == 0:
+            end_sub = row + sub
+            acc = _smem_get(sh_x, row - dof_beg)
+            for k in range(row + 1, end_sub):
+              acc -= _smem_get(sh_L, M_rowadr[k] - c_beg + level) * _smem_get(sh_x, k - dof_beg)
+            _smem_set(sh_x, row - dof_beg, acc)
+      else:
+        for d_i in range(tid, nd, BD):
+          row = qLD_fused_pairs[pair_beg + d_i * stride][0]
+          end_sub = row + dof_subtreenum[row]
+          acc = _smem_get(sh_x, row - dof_beg)
+          for k in range(row + 1, end_sub):
+            acc -= _smem_get(sh_L, M_rowadr[k] - c_beg + level) * _smem_get(sh_x, k - dof_beg)
+          _smem_set(sh_x, row - dof_beg, acc)
+      _syncthreads()
+
+    # Phase 3: Diagonal multiply D^{-1}.
+    for i in range(tid, size_dof, BD):
+      _smem_set(sh_x, i, _smem_get(sh_x, i) * _smem_get(sh_D, i))
+    _syncthreads()
+
+    # Phase 4: Atomic-free gather backward substitution (root -> leaves).
+    for adr in range(level_beg + 1, level_end):
+      level = adr - level_beg
+      stride = level + 1
+      pair_beg = qLD_fused_pair_adr[adr]
+      nd = (qLD_fused_pair_adr[adr + 1] - pair_beg) // stride
+      for d_i in range(tid, nd, BD):
+        row = qLD_fused_pairs[pair_beg + d_i * stride][0]
+        radr = M_rowadr[row]
+        radr_loc = radr - c_beg
+        rnnz = M_rownnz[row] - 1
+        acc = _smem_get(sh_x, row - dof_beg)
+        for c in range(rnnz):
+          acc -= _smem_get(sh_L, radr_loc + c) * _smem_get(sh_x, M_colind[radr + c] - dof_beg)
+        _smem_set(sh_x, row - dof_beg, acc)
+      _syncthreads()
+
+    for i in range(tid, size_dof, BD):
+      x_out[worldid, dof_beg + i] = _smem_get(sh_x, i)
+
+  return kernel
+
+
 def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
   """Factorizes and solves the inertia-like linear system.
 
@@ -5050,14 +5235,39 @@ def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
     D: Output reciprocal diagonal for compact and sparse blocks.
     x: Output array for the solution.
     y: Input right-hand side array.
-    store_factor: Write the factor of dense blocks to L; scalar and sparse blocks always use L.
+    store_factor: Write the factor of dense and shared-memory sparse blocks to L, and the
+      reciprocal diagonal of the latter to D.
   """
   if m.M_tiles:
     _factor_solve_blocks(m, d, M, L, D, x, y, store_factor)
   if L.shape[1] > m.qLD_block_total:
     L_ldl = L[:, m.qLD_block_total :]
-    _factor_i_sparse(m, d, M, L_ldl, D)
-    _solve_LD_sparse(m, d, L_ldl, D, x, y)
+    if m.qLD_fused_max_c > 0:
+      enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+      block_dim = m.block_dim.factor_LD_sparse_fused if L.device.is_cuda else 1
+      nblocks = m.qLD_fused_level_adr.size - 1
+      wp.launch_tiled(
+        _factor_solve_LD_sparse_smem(m.qLD_fused_max_c, m.qLD_fused_max_dof, store_factor, enable_sleep),
+        dim=(d.nworld, nblocks),
+        inputs=[
+          m.dof_treeid,
+          m.M_rownnz,
+          m.M_rowadr,
+          m.M_colind,
+          m.dof_subtreenum,
+          m.qLD_fused_level_adr,
+          m.qLD_fused_pair_adr,
+          m.qLD_fused_pairs,
+          M,
+          d.tree_awake,
+          y,
+        ],
+        outputs=[L_ldl, D, x],
+        block_dim=block_dim,
+      )
+    else:
+      _factor_i_sparse(m, d, M, L_ldl, D)
+      _solve_LD_sparse(m, d, L_ldl, D, x, y)
 
 
 @cache_kernel
