@@ -4130,30 +4130,18 @@ _STEP_STATE_FIELDS = (
   "eq_active",
   "userdata",
   "time",
-  # Other fields copied by _copy_state for warmstarting, sleeping, or skipped forward stages:
-  # "qacc_warmstart",
-  # "qacc_smooth",
-  # "qLD",
-  # "qLDiagInv",
-  # "qHLD",
-  # "qHDiagInv",
-  # "tree_asleep",
-  # "tree_awake",
-  # "nacon",
-  # "ncollision",
-  # "contact",
 )
 
 
 def _copy_arrays(src, dst):
   """Copies every array of a (nested) dataclass."""
   for field in dataclasses.fields(src):
-    value = getattr(src, field.name)
+    value = vars(src)[field.name]
     if isinstance(value, wp.array):
       if value.size:
-        wp.copy(getattr(dst, field.name), value)
+        wp.copy(vars(dst)[field.name], value)
     elif dataclasses.is_dataclass(value):
-      _copy_arrays(value, getattr(dst, field.name))
+      _copy_arrays(value, vars(dst)[field.name])
 
 
 def _copy_state(m: Model, d: Data, d_out: Data):
@@ -4165,9 +4153,9 @@ def _copy_state(m: Model, d: Data, d_out: Data):
     return
   skip_smooth = smooth.skip_qacc_smooth(m, d_out)
   for name in _STEP_STATE_FIELDS:
-    src = getattr(d, name)
+    src = vars(d)[name]
     if src.size:
-      wp.copy(getattr(d_out, name), src)
+      wp.copy(vars(d_out)[name], src)
   if not (m.opt.disableflags & DisableBit.WARMSTART):
     wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
   if skip_smooth:
@@ -4182,10 +4170,7 @@ def _copy_state(m: Model, d: Data, d_out: Data):
     # Contacts are caller-provided inputs when collision detection is skipped.
     wp.copy(d_out.nacon, d.nacon)
     wp.copy(d_out.ncollision, d.ncollision)
-    for field in dataclasses.fields(d.contact):
-      src = getattr(d.contact, field.name)
-      if src.size:
-        wp.copy(getattr(d_out.contact, field.name), src)
+    _copy_arrays(d.contact, d_out.contact)
 
 
 @event_scope

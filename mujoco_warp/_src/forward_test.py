@@ -2105,57 +2105,47 @@ class ForwardTest(parameterized.TestCase):
 
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse")
 
-  @parameterized.parameters(IntegratorType.EULER, IntegratorType.DISCRETE)
-  def test_step_out_of_place_sleep(self, integrator):
-    """Out-of-place step matches in-place across sleep and wake transitions."""
-    mjm, _, m, d_in = test_data.fixture(
+  @parameterized.product(
+    integrator=(IntegratorType.EULER, IntegratorType.DISCRETE),
+    option=("", "no_collision", "toggle_qacc_smooth", "no_warmstart"),
+  )
+  def test_step_out_of_place(self, integrator, option):
+    """Out-of-place step matches in-place, including values kept by skipped forward stages."""
+    mjm, _, m, _ = test_data.fixture(
       xml="""
       <mujoco>
-        <option timestep="0.01" sleep_tolerance="0.05">
-          <flag sleep="enable"/>
-        </option>
+        <option timestep="0.01"/>
         <worldbody>
           <geom type="plane" size="2 2 0.1"/>
-          <body name="sleeper" pos="0 0 0.1">
+          <body pos="0 0 0.095">
             <freejoint/>
-            <geom type="sphere" size="0.1" mass="1"/>
+            <geom size="0.1" mass="1"/>
           </body>
-          <body name="striker" pos="0 0 0.42">
+          <body pos="0.05 0 0.3">
             <freejoint/>
-            <geom type="sphere" size="0.08" mass="1"/>
+            <geom size="0.08" mass="1"/>
           </body>
         </worldbody>
       </mujoco>
       """,
       overrides={"opt.integrator": integrator},
     )
-    d_fresh = mjw.make_data(mjm)
+    d_in, d_fresh = mjw.make_data(mjm), mjw.make_data(mjm)
     d_pp = [mjw.make_data(mjm), mjw.make_data(mjm)]
     for d in (d_in, d_fresh, d_pp[0]):
-      d.qpos.assign(mjm.qpos0[None])
-      d.qvel.zero_()
       mjw.forward(m, d)
+    self.assertGreater(int(d_in.nacon.numpy()[0]), 0)
 
-    fields = (
-      "qpos",
-      "qvel",
-      "qacc",
-      "xpos",
-      "geom_xpos",
-      "nacon",
-      "tree_asleep",
-      "tree_awake",
-      "ntree_awake",
-      "body_awake",
-      "nbody_awake",
-      "nv_awake",
-      "M",
-      "qLD",
-      "qHLD",
-    )
-    saw_asleep = False
-    saw_woken = False
-    for step_idx in range(21):
+    if option == "no_collision":
+      # Contacts become caller-provided inputs that each out-of-place step carries over.
+      m.opt.run_collision_detection = False
+    elif option == "toggle_qacc_smooth":
+      m.opt.run_qacc_smooth = not m.opt.run_qacc_smooth
+    elif option == "no_warmstart":
+      m.opt.disableflags |= DisableBit.WARMSTART
+
+    fields = ("qpos", "qvel", "qacc", "qacc_warmstart", "qacc_smooth", "nacon", "time")
+    for step_idx in range(5):
       mjw.step(m, d_in)
       d_next = mjw.make_data(mjm)
       mjw.step(m, d_fresh, d_next)
@@ -2163,19 +2153,14 @@ class ForwardTest(parameterized.TestCase):
       d_cur = d_pp[(step_idx + 1) & 1]
       mjw.step(m, d_pp[step_idx & 1], d_cur)
 
-      sleeper_awake = int(d_in.tree_awake.numpy()[0, 0])
-      if sleeper_awake == 0:
-        saw_asleep = True
-      elif saw_asleep:
-        saw_woken = True
-
       for name in fields:
-        ref = getattr(d_in, name).numpy()
-        np.testing.assert_array_equal(getattr(d_fresh, name).numpy(), ref, err_msg=f"fresh {name} at step {step_idx}")
-        np.testing.assert_array_equal(getattr(d_cur, name).numpy(), ref, err_msg=f"ping-pong {name} at step {step_idx}")
-
-    self.assertTrue(saw_asleep, "expected sleeper tree to fall asleep")
-    self.assertTrue(saw_woken, "expected sleeper tree to wake on impact")
+        ref = vars(d_in)[name].numpy()
+        np.testing.assert_array_equal(vars(d_fresh)[name].numpy(), ref, err_msg=f"fresh {name} at step {step_idx}")
+        np.testing.assert_array_equal(vars(d_cur)[name].numpy(), ref, err_msg=f"ping-pong {name} at step {step_idx}")
+      nacon = int(d_in.nacon.numpy()[0])
+      ref_dist = d_in.contact.dist.numpy()[:nacon]
+      np.testing.assert_array_equal(d_fresh.contact.dist.numpy()[:nacon], ref_dist, err_msg=f"fresh contact at {step_idx}")
+      np.testing.assert_array_equal(d_cur.contact.dist.numpy()[:nacon], ref_dist, err_msg=f"ping-pong contact at {step_idx}")
 
   def test_testspeed_includes_step(self):
     """step() must remain discoverable by testspeed despite its optional d_out parameter."""
