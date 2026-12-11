@@ -59,11 +59,11 @@ Limits:
     re-checked and give wrong gradients. Replace the array (or the Model) instead.
   - Accuracy follows the forward: float32 and iterative solves (eff_solve / CG) stopped at their
     respective tolerances, so gradients degrade with the stiffness to mass ratio like the step does.
-  - With default opt.run_qacc_smooth=True and SolverType.NEWTON, worlds with no active equality
-    rows (nefc == 0) solve the forward via iteration-capped PCG (eff_solve) while the backward
-    linear solve is direct Newton Cholesky (when d.njmax > 0). Gradients are accurate only once
-    opt.iterations converges the forward (forward OverflowType.ITERATIONS clear), or with
-    opt.run_qacc_smooth=False so both forward and backward use direct Newton Cholesky.
+  - With opt.run_qacc_smooth=True (DISCRETE defaults to False) and SolverType.NEWTON, worlds with
+    no active equality rows (nefc == 0) solve the forward via iteration-capped PCG (eff_solve) while
+    the backward linear solve is direct Newton Cholesky (when d.njmax > 0). Gradients are then
+    accurate only once opt.iterations converges the forward (forward OverflowType.ITERATIONS
+    clear); with opt.run_qacc_smooth=False both forward and backward use direct Newton Cholesky.
   - During CUDA graph capture diff skips _step_supported, so a model captured cold without an eager
     recorded step is not checked by the model, stiffness, or damping gate.
   - Backward scratch buffers and solver workspaces are allocated inline on device.
@@ -2466,7 +2466,7 @@ def _step_backward(m: Model, d: Data, d_out: Data | None = None):
   Iterative adjoint solves (matrix-free PCG and CG) OR ``OverflowType.ITERATIONS`` into
   ``d_out.overflow`` (and may emit the overflow warning) if they do not converge within
   ``m.opt.iterations``; the direct Newton Cholesky backward solve (``SolverType.NEWTON`` with
-  ``d.njmax > 0``) does not write ``d_out.overflow`` (though with default
+  ``d.njmax > 0``) does not write ``d_out.overflow`` (though with
   ``opt.run_qacc_smooth=True`` and ``nefc == 0``, the forward itself runs PCG and may set
   ``d_out.overflow``).
 
