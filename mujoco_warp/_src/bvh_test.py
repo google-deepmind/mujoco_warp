@@ -19,9 +19,12 @@ import dataclasses
 import numpy as np
 import warp as wp
 from absl.testing import absltest
+from absl.testing import parameterized
 
+import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import bvh
+from mujoco_warp._src import ray
 
 
 def _assert_eq(a, b, name):
@@ -71,7 +74,7 @@ def _create_minimal_context(mjm, nworld, enabled_geom_groups=None):
   )
 
 
-class BvhTest(absltest.TestCase):
+class BvhTest(parameterized.TestCase):
   def test_compute_bvh_bounds(self):
     """Tests that _compute_bvh_bounds kernel computes valid bounds."""
     mjm, mjd, m, d = test_data.fixture("primitives.xml")
@@ -321,6 +324,171 @@ class BvhTest(absltest.TestCase):
     # the prism spans z in [-size[3], size[2]] = [-1, 0.2] around the geom position
     _assert_eq(rc.lower.numpy()[0], [-0.7, -0.6, -0.5], "hfield lower")
     _assert_eq(rc.upper.numpy()[0], [1.3, 0.4, 0.7], "hfield upper")
+
+  def test_aabb_range(self):
+    """Tests ray-AABB intersection across hit, miss, interior, axis-aligned, and empty cases."""
+
+    @wp.kernel(module="unique")
+    def _eval_aabb_range(
+      # In:
+      pnt: wp.array[wp.vec3],
+      vec: wp.array[wp.vec3],
+      max_dist: wp.array[float],
+      lower: wp.array[wp.vec3],
+      upper: wp.array[wp.vec3],
+      # Out:
+      hit_out: wp.array[int],
+      tmin_out: wp.array[float],
+      tmax_out: wp.array[float],
+    ):
+      i = wp.tid()
+      hit, tmin, tmax = ray.aabb_range(pnt[i], vec[i], max_dist[i], lower[i], upper[i])
+      hit_out[i] = 1 if hit else 0
+      tmin_out[i] = tmin
+      tmax_out[i] = tmax
+
+    pnts = wp.array(
+      [
+        [0.0, 0.0, 3.0],  # 0: axis-aligned hit from outside
+        [2.0, 0.0, 3.0],  # 1: axis-aligned miss
+        [0.0, 0.0, 0.0],  # 2: ray origin inside box
+        [0.0, 0.0, 3.0],  # 3: subnormal x component (no NaN)
+        [0.0, 0.0, 3.0],  # 4: inverted/empty box
+        [0.0, 0.0, 3.0],  # 5: negative max_dist
+        [0.0, 0.0, 3.0],  # 6: max_dist clamps tmax
+        [0.0, 0.0, 3.0],  # 7: max_dist stops before box entry
+      ],
+      dtype=wp.vec3,
+    )
+    vecs = wp.array(
+      [
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [1.0e-30, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+      ],
+      dtype=wp.vec3,
+    )
+    max_dists = wp.array([10.0, 10.0, 10.0, 10.0, 10.0, -1.0, 2.5, 1.5], dtype=float)
+    lowers = wp.array(
+      [
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+        [-1.0, -1.0, -1.0],
+      ],
+      dtype=wp.vec3,
+    )
+    uppers = wp.array(
+      [
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, -1.0, -1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+      ],
+      dtype=wp.vec3,
+    )
+    hit_out = wp.full(8, -1, dtype=int)
+    tmin_out = wp.full(8, wp.inf, dtype=float)
+    tmax_out = wp.full(8, wp.inf, dtype=float)
+
+    wp.launch(
+      _eval_aabb_range,
+      dim=8,
+      inputs=[pnts, vecs, max_dists, lowers, uppers],
+      outputs=[hit_out, tmin_out, tmax_out],
+    )
+
+    np.testing.assert_array_equal(hit_out.numpy(), [1, 0, 1, 1, 0, 0, 1, 0])
+    tmin_np = tmin_out.numpy()
+    tmax_np = tmax_out.numpy()
+    self.assertTrue(np.all(np.isfinite(tmin_np)) and np.all(np.isfinite(tmax_np)))
+    _assert_eq(tmin_np[[0, 2, 3, 6]], [2.0, 0.0, 2.0, 2.0], "tmin")
+    _assert_eq(tmax_np[[0, 2, 3, 6]], [4.0, 1.0, 4.0, 2.5], "tmax")
+
+  @parameterized.parameters(1, 2)
+  def test_world_bounds_exclude_planes_and_refit(self, nworld: int):
+    """Planes are excluded from the BVH and compute_world_bounds tracks moved geoms."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera pos="0 -3 1" xyaxes="1 0 0 0 0 1"/>
+          <geom name="floor" type="plane" size="20 20 0.1"/>
+          <body name="ball" pos="0 0 1">
+            <freejoint/>
+            <geom type="sphere" size="0.2"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    rc = mjw.create_render_context(mjm, nworld=nworld, cam_res=(16, 16))
+    self.assertEqual(rc.planes, (0,))
+    self.assertEqual(rc.bvh_ngeom, 1)
+
+    pad = bvh._WORLD_AABB_PAD
+    world_lower = wp.full(nworld, wp.vec3(wp.inf, wp.inf, wp.inf), dtype=wp.vec3)
+    world_upper = wp.full(nworld, wp.vec3(-wp.inf, -wp.inf, -wp.inf), dtype=wp.vec3)
+    bvh.compute_world_bounds(
+      m.geom_type,
+      m.geom_dataid,
+      m.geom_size,
+      d.geom_xpos,
+      d.geom_xquat,
+      rc,
+      nworld,
+      world_lower,
+      world_upper,
+      extent=10.0,
+    )
+    _assert_eq(world_lower.numpy()[0], [-0.2 - pad, -0.2 - pad, 0.8 - pad], "initial world_lower")
+    _assert_eq(world_upper.numpy()[0], [0.2 + pad, 0.2 + pad, 1.2 + pad], "initial world_upper")
+
+    qpos = d.qpos.numpy()
+    qpos[0, :3] = [1.5, -0.5, 2.0]
+    if nworld == 2:
+      qpos[1, :3] = [-1.0, 0.75, 0.5]
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+
+    world_lower.fill_(wp.vec3(wp.inf, wp.inf, wp.inf))
+    world_upper.fill_(wp.vec3(-wp.inf, -wp.inf, -wp.inf))
+    bvh.compute_world_bounds(
+      m.geom_type,
+      m.geom_dataid,
+      m.geom_size,
+      d.geom_xpos,
+      d.geom_xquat,
+      rc,
+      nworld,
+      world_lower,
+      world_upper,
+      extent=2.1,
+    )
+
+    lower = world_lower.numpy()
+    upper = world_upper.numpy()
+    _assert_eq(lower[0], [1.3 - pad, -0.7 - pad, 1.8 - pad], "refit world 0 lower")
+    # z upper = 2.2 + pad is clamped to extent = 2.1
+    _assert_eq(upper[0], [1.7 + pad, -0.3 + pad, 2.1], "refit world 0 upper")
+    if nworld == 2:
+      _assert_eq(lower[1], [-1.2 - pad, 0.55 - pad, 0.3 - pad], "refit world 1 lower")
+      _assert_eq(upper[1], [-0.8 + pad, 0.95 + pad, 0.7 + pad], "refit world 1 upper")
+      self.assertFalse(np.allclose(lower[0], lower[1]))
 
 
 if __name__ == "__main__":

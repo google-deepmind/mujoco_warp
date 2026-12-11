@@ -938,7 +938,9 @@ def create_render_context(
     ray = wp.empty(0, dtype=wp.vec3)
     ray_offset = wp.empty(0, dtype=wp.vec3)
 
-  bvh_ngeom = len(geom_enabled_idx)
+  bvh_geom_idx = [int(i) for i in geom_enabled_idx if mjm.geom_type[i] != types.GeomType.PLANE]
+  plane_geom_idx = [int(i) for i in geom_enabled_idx if mjm.geom_type[i] == types.GeomType.PLANE]
+  bvh_ngeom = len(bvh_geom_idx)
 
   # Geom types present among enabled geoms, plus FLEX when flex primitives exist.
   # Used to statically eliminate unused intersection branches in the ray-cast kernels.
@@ -979,7 +981,8 @@ def create_render_context(
     headlight_diffuse=wp.vec3(mjm.vis.headlight.diffuse),
     headlight_specular=wp.vec3(mjm.vis.headlight.specular),
     bvh_ngeom=bvh_ngeom,
-    enabled_geom_ids=wp.array(geom_enabled_idx, dtype=int),
+    enabled_geom_ids=wp.array(bvh_geom_idx, dtype=int),
+    plane_geom_ids=wp.array(plane_geom_idx, dtype=int),
     mesh_registry=mesh_registry,
     mesh_bvh_id=mesh_bvh_id_arr,
     mesh_bounds_size=mesh_bounds_size_arr,
@@ -1028,6 +1031,7 @@ def create_render_context(
     shadow_light_fraction=shadow_light_fraction,
     samples_per_pixel=samples_per_pixel,
     geom_ray_types=geom_ray_types,
+    planes=tuple(plane_geom_idx),
     enable_vertex_normals=enable_vertex_normals,
     enable_specular=enable_specular,
     enable_emission=enable_emission,

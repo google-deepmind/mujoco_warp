@@ -37,6 +37,9 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 # Render splats out to this density response, balancing extent and coverage.
 SPLAT_MIN_RESPONSE = 0.01
 
+# Pad per-world AABBs to prevent grazing-ray misses under fast_math rounding.
+_WORLD_AABB_PAD = 1.0e-3
+
 
 @event_scope
 def refit_bvh(m: Model, d: Data, rc: RenderContext):
@@ -180,6 +183,56 @@ def _compute_cylinder_bounds(
   return pos - extent, pos + extent
 
 
+@wp.func
+def _compute_geom_bounds(
+  # Model:
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  # In:
+  worldid: int,
+  geom_id: int,
+  mesh_bounds_size: wp.array[wp.vec3],
+  hfield_bounds_size: wp.array[wp.vec3],
+  hfield_bounds_zcenter: wp.array[float],
+) -> Tuple[wp.vec3, wp.vec3]:
+  pos = geom_xpos_in[worldid, geom_id]
+  rot = mjmath.quat_to_mat(geom_xquat_in[worldid, geom_id])
+  size = geom_size[worldid % geom_size.shape[0], geom_id]
+  gtype = geom_type[geom_id]
+
+  lower_bound = pos
+  upper_bound = pos
+
+  # TODO: Investigate branch elimination with static loop unrolling
+  if gtype == GeomType.SPHERE:
+    lower_bound, upper_bound = _compute_sphere_bounds(pos, rot, size)
+  elif gtype == GeomType.CAPSULE:
+    lower_bound, upper_bound = _compute_capsule_bounds(pos, rot, size)
+  elif gtype == GeomType.PLANE:
+    lower_bound, upper_bound = _compute_plane_bounds(pos, rot, size)
+  elif gtype == GeomType.MESH or gtype == GeomType.SDF:
+    did = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
+    if did >= 0:
+      lower_bound, upper_bound = _compute_box_bounds(pos, rot, mesh_bounds_size[did])
+  elif gtype == GeomType.ELLIPSOID:
+    lower_bound, upper_bound = _compute_ellipsoid_bounds(pos, rot, size)
+  elif gtype == GeomType.CYLINDER:
+    lower_bound, upper_bound = _compute_cylinder_bounds(pos, rot, size)
+  elif gtype == GeomType.BOX:
+    lower_bound, upper_bound = _compute_box_bounds(pos, rot, size)
+  elif gtype == GeomType.HFIELD:
+    did = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
+    if did >= 0:
+      hfield_center = pos + rot[:, 2] * hfield_bounds_zcenter[did]
+      lower_bound, upper_bound = _compute_box_bounds(hfield_center, rot, hfield_bounds_size[did])
+
+  return lower_bound, upper_bound
+
+
 @wp.kernel
 def _compute_bvh_bounds(
   # Model:
@@ -202,46 +255,108 @@ def _compute_bvh_bounds(
 ):
   worldid, geom_local_id = wp.tid()
   geom_id = enabled_geom_ids[geom_local_id]
-
-  pos = geom_xpos_in[worldid, geom_id]
-  rot = mjmath.quat_to_mat(geom_xquat_in[worldid, geom_id])
-  size = geom_size[worldid % geom_size.shape[0], geom_id]
-  type = geom_type[geom_id]
-
-  # TODO: Investigate branch elimination with static loop unrolling
-  if type == GeomType.SPHERE:
-    lower_bound, upper_bound = _compute_sphere_bounds(pos, rot, size)
-  elif type == GeomType.CAPSULE:
-    lower_bound, upper_bound = _compute_capsule_bounds(pos, rot, size)
-  elif type == GeomType.PLANE:
-    lower_bound, upper_bound = _compute_plane_bounds(pos, rot, size)
-  elif type == GeomType.MESH or type == GeomType.SDF:
-    did = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
-    if did >= 0:
-      size = mesh_bounds_size[did]
-      lower_bound, upper_bound = _compute_box_bounds(pos, rot, size)
-    else:
-      lower_bound = pos
-      upper_bound = pos
-  elif type == GeomType.ELLIPSOID:
-    lower_bound, upper_bound = _compute_ellipsoid_bounds(pos, rot, size)
-  elif type == GeomType.CYLINDER:
-    lower_bound, upper_bound = _compute_cylinder_bounds(pos, rot, size)
-  elif type == GeomType.BOX:
-    lower_bound, upper_bound = _compute_box_bounds(pos, rot, size)
-  elif type == GeomType.HFIELD:
-    did = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
-    if did >= 0:
-      size = hfield_bounds_size[did]
-      hfield_center = pos + rot[:, 2] * hfield_bounds_zcenter[did]
-      lower_bound, upper_bound = _compute_box_bounds(hfield_center, rot, size)
-    else:
-      lower_bound = pos
-      upper_bound = pos
+  lower_bound, upper_bound = _compute_geom_bounds(
+    geom_type,
+    geom_dataid,
+    geom_size,
+    geom_xpos_in,
+    geom_xquat_in,
+    worldid,
+    geom_id,
+    mesh_bounds_size,
+    hfield_bounds_size,
+    hfield_bounds_zcenter,
+  )
 
   lower_out[worldid * bvh_ngeom + geom_local_id] = lower_bound
   upper_out[worldid * bvh_ngeom + geom_local_id] = upper_bound
   group_out[worldid * bvh_ngeom + geom_local_id] = worldid
+
+
+@wp.kernel
+def _compute_world_bounds(
+  # Model:
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  # In:
+  enabled_geom_ids: wp.array[int],
+  mesh_bounds_size: wp.array[wp.vec3],
+  hfield_bounds_size: wp.array[wp.vec3],
+  hfield_bounds_zcenter: wp.array[float],
+  extent: float,
+  # Out:
+  world_lower_out: wp.array[wp.vec3],
+  world_upper_out: wp.array[wp.vec3],
+):
+  """Compute a padded per-world AABB over enabled bounded geoms, clamped to extent."""
+  worldid = wp.tid()
+  bmin = wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL)
+  bmax = wp.vec3(-MJ_MAXVAL, -MJ_MAXVAL, -MJ_MAXVAL)
+
+  for i in range(enabled_geom_ids.shape[0]):
+    geom_id = enabled_geom_ids[i]
+    lo, hi = _compute_geom_bounds(
+      geom_type,
+      geom_dataid,
+      geom_size,
+      geom_xpos_in,
+      geom_xquat_in,
+      worldid,
+      geom_id,
+      mesh_bounds_size,
+      hfield_bounds_size,
+      hfield_bounds_zcenter,
+    )
+    bmin = wp.min(bmin, lo)
+    bmax = wp.max(bmax, hi)
+
+  if bmin[0] <= bmax[0]:
+    pad = wp.vec3(_WORLD_AABB_PAD, _WORLD_AABB_PAD, _WORLD_AABB_PAD)
+    bmin = bmin - pad
+    bmax = bmax + pad
+    if extent > 0.0:
+      lim = wp.vec3(extent, extent, extent)
+      bmin = wp.max(bmin, -lim)
+      bmax = wp.min(bmax, lim)
+
+  world_lower_out[worldid] = bmin
+  world_upper_out[worldid] = bmax
+
+
+def compute_world_bounds(
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  geom_xpos: wp.array2d[wp.vec3],
+  geom_xquat: wp.array2d[wp.quat],
+  rc: RenderContext,
+  nworld: int,
+  world_lower: wp.array[wp.vec3],
+  world_upper: wp.array[wp.vec3],
+  extent: float = 0.0,
+):
+  """Compute padded per-world bounded AABBs into `world_lower` and `world_upper`."""
+  wp.launch(
+    kernel=_compute_world_bounds,
+    dim=nworld,
+    inputs=[
+      geom_type,
+      geom_dataid,
+      geom_size,
+      geom_xpos,
+      geom_xquat,
+      rc.enabled_geom_ids,
+      rc.mesh_bounds_size,
+      rc.hfield_bounds_size,
+      rc.hfield_bounds_zcenter,
+      extent,
+    ],
+    outputs=[world_lower, world_upper],
+  )
 
 
 @wp.kernel
@@ -319,8 +434,12 @@ def _compute_flex_bvh_bounds(
 
 
 def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, nworld: int):
-  """Build a global BVH for all geometries in all worlds."""
+  """Build a global BVH for all bounded geometries and flexes in all worlds."""
   total_bvh_size = rc.bvh_ngeom + rc.bvh_nflexgeom
+  if total_bvh_size == 0:
+    rc.bvh = None
+    rc.bvh_id = wp.uint64(0)
+    return
 
   geom_type = wp.array(mjm.geom_type, dtype=int)
   geom_dataid = wp.array(np.tile(mjm.geom_dataid, (nworld, 1)), dtype=int)
@@ -389,6 +508,8 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
 
 def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
   total_bvh_size = rc.bvh_ngeom + rc.bvh_nflexgeom
+  if total_bvh_size == 0:
+    return
 
   wp.launch(
     kernel=_compute_bvh_bounds,
