@@ -16,6 +16,7 @@
 """Tests for smooth dynamics functions."""
 
 import contextlib
+import copy
 from unittest import mock
 
 import mujoco
@@ -3567,6 +3568,133 @@ class SmoothTest(parameterized.TestCase):
       self.assertTrue(np.all(np.any(np.abs(ten_J[0] - ten_J[1]) > 0, axis=-1)))
       self.assertTrue(np.all(np.abs(tendon_length0[0] - tendon_length0[1]) > 0))
       self.assertTrue(np.all(np.abs(tendon_invweight0[0] - tendon_invweight0[1]) > 0))
+
+  @parameterized.named_parameters(
+    ("all_asleep", False, None),
+    ("partial_sleep", True, None),
+    ("spatial_tendon", True, "one_tree"),
+    ("spatial_tendon_two_tree", True, "two_tree"),
+  )
+  def test_rne_postconstraint_sleep(self, with_awake, tendon_mode):
+    """Tests rne_postconstraint parity with MuJoCo C for sleeping trees and spatial tendons."""
+    extra_bodies = ""
+    if tendon_mode == "two_tree":
+      extra_bodies += """
+          <body name="b_sleep2" pos="0 1 0.1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            <site name="s_sleep2"/>
+          </body>
+      """
+    if with_awake:
+      extra_bodies += """
+          <body name="b_awake" pos="2 0 1.5">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            <site name="s_awake"/>
+          </body>
+      """
+    tendon_xml = ""
+    if tendon_mode == "one_tree":
+      tendon_xml = """
+        <tendon>
+          <spatial stiffness="10" springlength="0.5">
+            <site site="sw"/>
+            <site site="s_sleep"/>
+          </spatial>
+          <spatial stiffness="10" springlength="0.5">
+            <site site="sw_awake"/>
+            <site site="s_awake"/>
+          </spatial>
+        </tendon>
+      """
+    elif tendon_mode == "two_tree":
+      tendon_xml = """
+        <tendon>
+          <spatial springlength="0.5">
+            <site site="s_sleep"/>
+            <site site="s_sleep2"/>
+          </spatial>
+          <spatial springlength="0.5">
+            <site site="s_sleep"/>
+            <site site="s_awake"/>
+          </spatial>
+        </tendon>
+      """
+    mjm, mjd, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.0078125" sleep_tolerance="0.05">
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <site name="sw" pos="0 0 1"/>
+          <site name="sw_awake" pos="2 0 2.5"/>
+          <geom type="plane" size="5 5 0.01"/>
+          <body name="b_sleep" pos="0 0 0.1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            <site name="s_sleep"/>
+          </body>
+          {extra_bodies}
+        </worldbody>
+        {tendon_xml}
+      </mujoco>
+      """
+    )
+    for _ in range(40):
+      mujoco.mj_step(mjm, mjd)
+
+    expected_awake = [0] + ([0] if tendon_mode == "two_tree" else []) + ([1] if with_awake else [])
+    np.testing.assert_array_equal(mjd.tree_awake, expected_awake)
+    mjd.xfrc_applied[1] = [0.1, -0.2, 0.3, 0.4, -0.5, 0.6]
+    if tendon_mode == "two_tree":
+      np.testing.assert_array_equal(mjm.tendon_treenum, [2, 2])
+      # Enable stiffness only after sleeping since stiff 2-tree tendons disable auto-sleep.
+      mjm.tendon_stiffness[:] = 10.0
+      m = mjw.put_model(mjm)
+
+    # Build an awake sibling world at the same kinematics to test per-world sleep indexing.
+    mjd_awake = copy.copy(mjd)
+    mjd_awake.tree_asleep[:] = -1
+    mjd_awake.tree_awake[:] = 1
+    mjd_awake.ntree_awake = mjm.ntree
+    if tendon_mode is not None:
+      mujoco.mj_tendon(mjm, mjd_awake)
+
+    # Run reference before put_data, since mj_kinematics can wake sleeping trees on mjd.
+    mujoco.mj_rnePostConstraint(mjm, mjd)
+    mujoco.mj_rnePostConstraint(mjm, mjd_awake)
+    d = mjw.put_data(mjm, mjd, nworld=2)
+    d_awake = mjw.put_data(mjm, mjd_awake)
+    d.ntree_awake[1:2].assign([mjm.ntree])
+    wp.copy(d.tree_awake[1], d_awake.tree_awake[0])
+    if tendon_mode is not None:
+      for dst, src in (
+        (d.ten_wrapadr, d_awake.ten_wrapadr),
+        (d.ten_wrapnum, d_awake.ten_wrapnum),
+        (d.ten_J, d_awake.ten_J),
+        (d.ten_length, d_awake.ten_length),
+        (d.wrap_obj, d_awake.wrap_obj),
+        (d.wrap_xpos, d_awake.wrap_xpos),
+      ):
+        wp.copy(dst[1], src[0])
+
+    # Poison outputs to ensure sleeping bodies are recomputed rather than left stale.
+    for arr in (d.cacc, d.cfrc_ext, d.cfrc_int):
+      arr.fill_(wp.inf)
+
+    mjw.rne_postconstraint(m, d)
+
+    cacc = d.cacc.numpy()
+    cfrc_ext = d.cfrc_ext.numpy()
+    cfrc_int = d.cfrc_int.numpy()
+    for w, ref in enumerate((mjd, mjd_awake)):
+      _assert_eq(cacc[w], ref.cacc, f"cacc_w{w}")
+      _assert_eq(cfrc_ext[w], ref.cfrc_ext, f"cfrc_ext_w{w}")
+      _assert_eq(cfrc_int[w], ref.cfrc_int, f"cfrc_int_w{w}")
+    if tendon_mode is not None:
+      self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
 
 
 if __name__ == "__main__":

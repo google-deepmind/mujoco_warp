@@ -280,8 +280,6 @@ class TypesTest(parameterized.TestCase):
       "B_colind",
       "nB",
       "tree_bodyadr",
-      "tendon_treeid",
-      "tendon_treenum",
       "ngravcomp",
       "flg_gravcomp",
       # Actuator routing and sensor staging.

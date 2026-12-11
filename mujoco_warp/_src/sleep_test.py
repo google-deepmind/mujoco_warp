@@ -1855,6 +1855,61 @@ class SleepTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.array_equal(tree_asleep[0], tree_asleep[1]))
 
+  @parameterized.parameters(1, 2)
+  def test_sleep_zeroes_qacc_smooth(self, nworld):
+    """Tests that sleeping island and unconstrained trees zeroes only their qacc_smooth."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sleep_tolerance="0.05">
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.01"/>
+          <body pos="0 0 0.1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+          <body pos="2 0 1.0">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+          <body pos="4 0 1.0">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    d.nefc.fill_(1)
+    d.nisland.fill_(1)
+    d.tree_island.assign(np.tile([0, -1, -1], (nworld, 1)))
+    tree_asleep_init = np.tile([-1, -1, -3], (nworld, 1))
+    if nworld == 2:
+      tree_asleep_init[1] = [-3, -3, -3]
+    d.tree_asleep.assign(tree_asleep_init)
+    d.qvel.zero_()
+    d.qacc.fill_(-1.0)
+    d.qacc_smooth.fill_(-9.81)
+
+    sleep.sleep(m, d)
+
+    tree_asleep = d.tree_asleep.numpy()
+    qacc = d.qacc.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    np.testing.assert_array_equal(tree_asleep[0], [0, 1, -2])
+    np.testing.assert_array_equal(qacc[0, :12], 0.0)
+    np.testing.assert_array_equal(qacc_smooth[0, :12], 0.0)
+    np.testing.assert_allclose(qacc[0, 12:], -1.0, rtol=1e-5)
+    np.testing.assert_allclose(qacc_smooth[0, 12:], -9.81, rtol=1e-5)
+    if nworld == 2:
+      np.testing.assert_array_equal(tree_asleep[1], [-2, -2, -2])
+      np.testing.assert_allclose(qacc[1], -1.0, rtol=1e-5)
+      np.testing.assert_allclose(qacc_smooth[1], -9.81, rtol=1e-5)
+      self.assertFalse(np.array_equal(tree_asleep[0], tree_asleep[1]))
+
 
 # An actuated 2-hinge arm (tree 0, dofs 0-1) plus two free bodies
 # (tree 1, dofs 2-7 and tree 2, dofs 8-13).
