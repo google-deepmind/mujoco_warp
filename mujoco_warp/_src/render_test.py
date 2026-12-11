@@ -29,7 +29,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import bvh
 from mujoco_warp._src import render_optix
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import vec6
 
 warp_optix = render_optix.get_wo()
@@ -1257,8 +1256,6 @@ class RenderTest(parameterized.TestCase):
     mjw.render(m, d, rc)
     self.assertIs(rc._megakernel, kernel)
 
-  # TODO(team): remove once warp-lang >= 1.19 is required (Warp 1.18 wp.func leaks caller frame).
-  @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.19"), "Requires warp-lang >= 1.19")
   @parameterized.product(backend=_BACKENDS)
   def test_render_context_freed_without_gc(self, backend: str):
     """RenderContext must be freed by refcounting once dropped (no kernel closure cycle)."""
@@ -2361,6 +2358,282 @@ class RenderTest(parameterized.TestCase):
 
     seg = outputs[0][2][0].reshape(height, width, 2)
     np.testing.assert_array_equal(seg[..., 0], ref_geomid.numpy()[0].reshape(height, width))
+
+  @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
+  def test_lens_distortion_sees_behind_image_plane(self, use_precomputed_rays: bool):
+    """A fisheye camera sees a target more than 90 degrees from its optical axis."""
+    # the cameras look along +y and the target is 95 degrees from that axis, towards +x
+    theta = np.deg2rad(95.0)
+    dist, size = 2.0, 0.1
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <worldbody>
+        <camera name="pinhole" pos="0 0 0" xyaxes="1 0 0 0 0 1" fovy="120"/>
+        <camera name="fisheye" pos="0 0 0" xyaxes="1 0 0 0 0 1" fovy="120" projection="fisheye"/>
+        <geom name="target" type="sphere" size="{size}" pos="{dist * np.sin(theta)} {dist * np.cos(theta)} 0"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    width, height = 65, 65
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(width, height),
+      render_rgb=False,
+      render_depth=True,
+      render_seg=True,
+      use_precomputed_rays=use_precomputed_rays,
+    )
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy()[0].reshape(2, height, width, 2)
+    depth = rc.depth_data.numpy()[0].reshape(2, height, width)
+
+    # a pinhole camera only sees rays less than 90 degrees from its optical axis
+    np.testing.assert_array_equal(seg[0], -1)
+
+    # with zero coefficients the distorted radius is the angle from the optical axis:
+    # the target is on the middle row, in the column that sees the angle theta
+    half_width = np.tan(np.deg2rad(60.0))
+    px = int(width * (theta / half_width + 1.0) / 2.0)
+    py = height // 2
+    target_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "target")
+    np.testing.assert_array_equal(seg[1, py, px], [target_id, int(mjw.ObjType.GEOM)])
+
+    # planar depth of the point hit by the ray of that pixel, which is behind the image plane
+    theta_px = half_width * (2.0 * (px + 0.5) / width - 1.0)
+    along = dist * np.cos(theta - theta_px)
+    hit = along - np.sqrt(along**2 - dist**2 + size**2)
+    self.assertLess(depth[1, py, px], 0.0)
+    _assert_eq(depth[1, py, px], hit * np.cos(theta_px), "depth")
+
+  def test_lens_distortion_pixels_without_ray(self):
+    """Pixels that see no ray are black, with per-world lens distortion coefficients."""
+    nworld = 2
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera xyaxes="1 0 0 0 0 1" fovy="90" projection="fisheye"/>
+          <geom name="wall" type="plane" size="10 10 0.1" pos="0 1 0" zaxis="0 -1 0" rgba="1 0 0 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"cam_distortion": nworld},
+    )
+
+    # world 0: the distorted radius is the angle theta, and every pixel sees the wall
+    # world 1: the distorted radius theta - 0.5 * theta^3 peaks at theta = sqrt(2 / 3),
+    # where the image folds over itself: pixels at a larger radius see no ray
+    coef = m.cam_distortion.numpy()
+    coef[1, 0, 0] = -0.5
+    m.cam_distortion.assign(coef)
+    radius_max = np.sqrt(2.0 / 3.0) * (2.0 / 3.0)
+
+    width, height = 16, 16
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=nworld,
+      cam_res=(width, height),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_precomputed_rays=False,
+      background_color=(0.0, 0.0, 1.0, 1.0),
+    )
+    mjw.render(m, d, rc)
+    rgb = _unpack_rgb(rc.rgb_data.numpy()).reshape(nworld, height, width, 3)
+    depth = rc.depth_data.numpy().reshape(nworld, height, width)
+    seg = rc.seg_data.numpy().reshape(nworld, height, width, 2)
+
+    # normalized image coordinates of the pixel centers: tan(fovy / 2) = 1
+    coord = 2.0 * (np.arange(width) + 0.5) / width - 1.0
+    no_ray = np.hypot(*np.meshgrid(coord, coord)) > radius_max
+    self.assertTrue(np.any(no_ray))
+    self.assertFalse(np.all(no_ray))
+
+    wall_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "wall")
+    for worldid, mask in enumerate((np.zeros_like(no_ray), no_ray)):
+      # the wall is perpendicular to the optical axis, at planar depth 1
+      np.testing.assert_array_equal(seg[worldid][~mask][:, 0], wall_id)
+      np.testing.assert_array_equal(seg[worldid][~mask][:, 1], int(mjw.ObjType.GEOM))
+      _assert_eq(depth[worldid][~mask], 1.0, f"depth (world {worldid})")
+      self.assertTrue(np.all(rgb[worldid][~mask][:, 0] > 0))
+
+      np.testing.assert_array_equal(seg[worldid][mask], -1)
+      np.testing.assert_array_equal(depth[worldid][mask], 0.0)
+      np.testing.assert_array_equal(rgb[worldid][mask], 0)
+
+  @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
+  def test_lens_distortion_explicit_intrinsics(self, use_precomputed_rays: bool):
+    """Fisheye camera honors explicit sensorsize, focalpixel, and principalpixel."""
+    width, height = 65, 49
+    fx_px, fy_px = 24.0, 20.0
+    cx_px, cy_px = 6.0, -4.0
+    k1, k2 = -0.1, 0.02
+    theta = np.deg2rad(50.0)
+    phi = np.deg2rad(30.0)
+    dist, size = 2.0, 0.08
+    off_pos = (
+      dist * np.sin(theta) * np.cos(phi),
+      dist * np.cos(theta),
+      dist * np.sin(theta) * np.sin(phi),
+    )
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <camera name="fisheye" xyaxes="1 0 0 0 0 1" projection="fisheye"
+                  resolution="{width} {height}" sensorsize="0.0065 0.0049"
+                  focalpixel="{fx_px} {fy_px}" principalpixel="{cx_px} {cy_px}"
+                  distortion="{k1} {k2} 0 0"/>
+          <geom name="axis" type="sphere" size="{size}" pos="0 {dist} 0"/>
+          <geom name="off_axis" type="sphere" size="{size}" pos="{off_pos[0]} {off_pos[1]} {off_pos[2]}"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(width, height),
+      render_rgb=False,
+      render_depth=True,
+      render_seg=True,
+      use_precomputed_rays=use_precomputed_rays,
+    )
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy()[0].reshape(height, width, 2)
+    depth = rc.depth_data.numpy()[0].reshape(height, width)
+
+    axis_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "axis")
+    off_axis_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "off_axis")
+
+    # Optical axis intersects at (width/2 - cx_px, height/2 - cy_px), not image center.
+    px0 = int(0.5 * width - cx_px)
+    py0 = int(0.5 * height - cy_px)
+    np.testing.assert_array_equal(seg[py0, px0], [axis_id, int(mjw.ObjType.GEOM)])
+    np.testing.assert_array_equal(seg[height // 2, width // 2], [-1, -1])
+    _assert_eq(depth[py0, px0], dist - size, "axis depth")
+
+    # Off-axis sphere projects through Kannala-Brandt distortion + explicit intrinsics.
+    rd = theta * (1.0 + theta**2 * (k1 + theta**2 * k2))
+    xd = rd * np.cos(phi)
+    yd = rd * np.sin(phi)
+    px = int(0.5 * width - cx_px + fx_px * xd)
+    py = int(0.5 * height - cy_px - fy_px * yd)
+    np.testing.assert_array_equal(seg[py, px], [off_axis_id, int(mjw.ObjType.GEOM)])
+    self.assertGreater(depth[py, px], 0.0)
+
+  @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
+  def test_lens_distortion_supersampling_no_ray_mixed_rgb(self, use_precomputed_rays: bool):
+    """Supersampling no-ray pixels in a non-RGB fisheye camera does not overwrite RGB output."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <visual>
+          <headlight ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/>
+        </visual>
+        <worldbody>
+          <camera name="rgb_cam" xyaxes="1 0 0 0 0 1" fovy="90"/>
+          <camera name="depth_fisheye" xyaxes="1 0 0 0 0 1" fovy="90" projection="fisheye" distortion="-0.5 0 0 0"/>
+          <camera name="rgb_fisheye" xyaxes="1 0 0 0 0 1" fovy="90" projection="fisheye" distortion="-0.5 0 0 0"/>
+          <geom name="wall" type="plane" size="10 10 0.1" pos="0 1 0" zaxis="0 -1 0" rgba="1 0 0 1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    width, height = 16, 16
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=[(width, height)] * 3,
+      render_rgb=[True, False, True],
+      render_depth=[False, True, True],
+      render_seg=[False, True, True],
+      samples_per_pixel=2,
+      use_precomputed_rays=use_precomputed_rays,
+      background_color=(0.0, 0.0, 1.0, 1.0),
+    )
+    mjw.render(m, d, rc)
+
+    rgb = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(2, height, width, 3)
+    depth = rc.depth_data.numpy()[0].reshape(2, height, width)
+    seg = rc.seg_data.numpy()[0].reshape(2, height, width, 2)
+    wall_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "wall")
+
+    # rgb_cam's pixel (0, 0) must stay red and not be overwritten by depth_fisheye's no-ray pixels.
+    self.assertGreater(rgb[0, 0, 0, 0], 0)
+    self.assertTrue(np.all(rgb[0, ..., 0] > 0))
+
+    # Corner (0, 0) has all subsamples outside radius_max = (2/3)*sqrt(2/3) (~0.544 < sqrt(2)).
+    for cam_idx in (0, 1):
+      np.testing.assert_array_equal(seg[cam_idx, 0, 0], [-1, -1])
+      self.assertEqual(depth[cam_idx, 0, 0], 0.0)
+      np.testing.assert_array_equal(seg[cam_idx, height // 2, width // 2], [wall_id, int(mjw.ObjType.GEOM)])
+      _assert_eq(depth[cam_idx, height // 2, width // 2], 1.0, f"center depth cam {cam_idx}")
+
+    # rgb_fisheye renders black on all-no-ray pixels and red on center wall hits.
+    np.testing.assert_array_equal(rgb[1, 0, 0], [0, 0, 0])
+    self.assertGreater(rgb[1, height // 2, width // 2, 0], 0)
+
+  @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
+  def test_lens_distortion_zfar_clipping(self, use_precomputed_rays: bool):
+    """Fisheye rays clip forward hits past zfar while keeping hits at >= 90 degrees."""
+    zfar = 1.5
+    theta_far = np.deg2rad(20.0)
+    dist_far = 2.5
+    theta_behind = np.deg2rad(95.0)
+    dist_behind = 2.5
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <statistic extent="1"/>
+        <visual>
+          <map zfar="{zfar}"/>
+        </visual>
+        <worldbody>
+          <camera xyaxes="1 0 0 0 0 1" fovy="120" projection="fisheye"/>
+          <geom name="near_front" type="sphere" size="0.1" pos="0 1.0 0"/>
+          <geom name="far_front" type="sphere" size="0.2"
+                pos="{-dist_far * np.sin(theta_far)} {dist_far * np.cos(theta_far)} 0"/>
+          <geom name="behind_plane" type="sphere" size="0.2"
+                pos="{dist_behind * np.sin(theta_behind)} {dist_behind * np.cos(theta_behind)} 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    width, height = 65, 65
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(width, height),
+      render_rgb=False,
+      render_depth=True,
+      render_seg=True,
+      use_precomputed_rays=use_precomputed_rays,
+    )
+    mjw.render(m, d, rc)
+    seg = rc.seg_data.numpy()[0].reshape(height, width, 2)
+    depth = rc.depth_data.numpy()[0].reshape(height, width)
+
+    half_width = np.tan(np.deg2rad(60.0))
+    py = height // 2
+    near_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "near_front")
+    behind_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "behind_plane")
+
+    # Near forward target is visible.
+    px_near = width // 2
+    np.testing.assert_array_equal(seg[py, px_near], [near_id, int(mjw.ObjType.GEOM)])
+    _assert_eq(depth[py, px_near], 0.9, "near_front depth")
+
+    # Forward target with planar depth > zfar is clipped.
+    px_far = int(width * (-theta_far / half_width + 1.0) / 2.0)
+    np.testing.assert_array_equal(seg[py, px_far], [-1, -1])
+    self.assertEqual(depth[py, px_far], 0.0)
+
+    # Target at 95 degrees (distance > zfar, planar depth < 0) is NOT clipped.
+    px_behind = int(width * (theta_behind / half_width + 1.0) / 2.0)
+    np.testing.assert_array_equal(seg[py, px_behind], [behind_id, int(mjw.ObjType.GEOM)])
+    self.assertLess(depth[py, px_behind], 0.0)
 
 
 if __name__ == "__main__":
