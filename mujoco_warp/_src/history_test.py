@@ -2839,6 +2839,9 @@ class SensorDelayRefactorTest(parameterized.TestCase):
     np.testing.assert_allclose(sdata[0, :3], 0.0, atol=1e-6)
     np.testing.assert_allclose(sdata[0, 3:6], [0.0, 0.0, 9.81], atol=1e-5)
     np.testing.assert_allclose(sdata[0], d_plain.sensordata.numpy()[0], atol=1e-6)
+    # TODO(team): Compare world 1 directly against MuJoCo C once the sleeping-DOF
+    # acceleration zeroing fix ships in a release `mujoco`, `deepmind` is synced with
+    # `main`, and `smooth.rne_postconstraint` updates sleeping bodies' `cacc`/`cfrc`.
     np.testing.assert_allclose(sdata[1], d_hist.sensordata.numpy()[0], atol=1e-6)
 
     # Confirm world 0 plain sensors stay frozen while world 1 history sensors still read history.
