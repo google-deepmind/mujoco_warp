@@ -3691,9 +3691,7 @@ def make_data(
     efc.J_colind = wp.zeros((nworld, 0, 0), dtype=int)
     efc.J = wp.zeros((nworld, sizes["njmax_pad"], sizes["nv_pad"]), dtype=float)
 
-  # Compute initial kinematic state. Static geom positions (geom_xpos, geom_xquat) are set here
-  # and never updated by the physics loop (see smooth.py geom_kinematics), so this call is the
-  # only place they are initialized. Also seeds body poses (xquat, xiquat) at qpos0.
+  # Compute initial kinematic state at qpos0 (seeds body xquat/xiquat and geom frames).
   mjd = mujoco.MjData(mjm)
   mujoco.mj_kinematics(mjm, mjd)
 
@@ -3713,10 +3711,10 @@ def make_data(
     "nvmax_pad": sizes["nvmax_pad"],
     "njmax_pad": sizes["njmax_pad"],
     "njmax_nnz": njmax_nnz,
-    # world body
+    # initial frames at qpos0
+    "xpos": wp.array(np.tile(mjd.xpos, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.vec3),
     "xquat": wp.array(np.tile(mjd.xquat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.quat),
     "xiquat": wp.array(np.tile(mjd.xiquat, (nworld, 1)), shape=(nworld, mjm.nbody), dtype=wp.quat),
-    # static geoms
     "geom_xpos": wp.array(np.tile(mjd.geom_xpos, (nworld, 1)), shape=(nworld, mjm.ngeom), dtype=wp.vec3),
     "geom_xquat": wp.array(np.tile(mjd.geom_xquat, (nworld, 1)), shape=(nworld, mjm.ngeom), dtype=wp.quat),
     # mocap
@@ -3902,9 +3900,7 @@ def put_data(
   # Capture sleep state before mj_kinematics, which resets tree_asleep as a side effect.
   tree_asleep_init = mjd.tree_asleep.copy()
 
-  # Ensure kinematic state is populated. mujoco.MjData() does not call mj_kinematics, so a freshly
-  # created mjd has zero geom positions. Static geoms are never updated by the physics loop
-  # (see smooth.py geom_kinematics), so without this call they would remain at (0,0,0).
+  # Ensure initial kinematic state is populated before smooth position-dependent setup below.
   mujoco.mj_kinematics(mjm, mjd)
   # Populate smooth position-dependent terms and mass matrix without invoking mj_collision.
   if np.all(mjd.M == 0):

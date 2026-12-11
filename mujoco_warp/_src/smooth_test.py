@@ -419,6 +419,143 @@ class SmoothTest(parameterized.TestCase):
       self.assertFalse(np.allclose(xquat[0], xquat[1]))
       self.assertFalse(np.allclose(site_xpos[0], site_xpos[1]))
 
+  @parameterized.parameters(
+    (1, False),
+    (2, False),
+    (1, True),
+    (2, True),
+  )
+  def test_static_geom_batched_pose(self, nworld, use_lanes):
+    """Tests static geoms with batched poses, nested static chains, and sleeping children."""
+    with mock.patch.object(wp.config, "enable_cpu_blocks", True):
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option>
+            <flag sleep="enable"/>
+          </option>
+          <worldbody>
+            <geom name="world_box" type="box" size=".1 .1 .1" pos="0 0 .5" euler="15 -10 5"/>
+            <body name="static_table" pos=".2 -.3 .4" euler="10 -15 20">
+              <inertial pos="0 0 0" mass="1" diaginertia=".01 .01 .01"/>
+              <geom name="table_top" type="box" size=".3 .2 .05" pos=".05 .02 -.01" euler="5 10 -5"/>
+              <body name="static_shelf" pos="0 .1 .2" euler="-10 15 5">
+                <inertial pos="0 0 0" mass="1" diaginertia=".01 .01 .01"/>
+                <geom name="shelf_geom" type="box" size=".1 .1 .02" pos=".02 -.03 .01" euler="10 0 -15"/>
+              </body>
+              <body name="sleeping_arm" pos="0 0 .1">
+                <joint axis="0 1 0"/>
+                <geom name="arm_geom" type="capsule" size=".02 .1" pos=".05 0 0" euler="0 90 0"/>
+              </body>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+        nworld=nworld,
+        batch_sizes={"body_pos": nworld, "body_quat": nworld, "geom_pos": nworld, "geom_quat": nworld},
+      )
+
+      body_pos = m.body_pos.numpy().copy()
+      body_quat = m.body_quat.numpy().copy()
+      geom_pos = m.geom_pos.numpy().copy()
+      geom_quat = m.geom_quat.numpy().copy()
+
+      world_gid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "world_box")
+      table_bid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "static_table")
+      table_gid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "table_top")
+      shelf_bid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "static_shelf")
+      shelf_gid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "shelf_geom")
+      arm_bid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "sleeping_arm")
+      arm_gid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "arm_geom")
+
+      geom_pos[0, world_gid] = [0.4, -0.2, 0.8]
+      geom_quat[0, world_gid] = [0.9238795, 0.0, 0.3826834, 0.0]
+      body_pos[0, table_bid] = [-0.5, 0.6, 0.3]
+      body_quat[0, table_bid] = [0.8660254, 0.0, 0.0, 0.5]
+      geom_pos[0, table_gid] = [0.1, -0.05, 0.04]
+      geom_quat[0, table_gid] = [0.9659258, 0.2588190, 0.0, 0.0]
+      body_pos[0, shelf_bid] = [0.05, -0.15, 0.25]
+      body_quat[0, shelf_bid] = [0.9238795, 0.3826834, 0.0, 0.0]
+      geom_pos[0, shelf_gid] = [-0.04, 0.06, 0.02]
+      geom_quat[0, shelf_gid] = [0.9659258, 0.0, 0.2588190, 0.0]
+
+      if nworld == 2:
+        geom_pos[1, world_gid] = [-0.7, 0.9, 1.2]
+        geom_quat[1, world_gid] = [0.7071068, 0.7071068, 0.0, 0.0]
+        body_pos[1, table_bid] = [1.1, -0.8, 0.7]
+        body_quat[1, table_bid] = [0.7071068, 0.0, 0.7071068, 0.0]
+        geom_pos[1, table_gid] = [-0.2, 0.15, -0.03]
+        geom_quat[1, table_gid] = [0.8660254, 0.0, 0.5, 0.0]
+        body_pos[1, shelf_bid] = [-0.1, 0.2, 0.35]
+        body_quat[1, shelf_bid] = [0.8660254, 0.0, 0.0, -0.5]
+        geom_pos[1, shelf_gid] = [0.08, -0.02, -0.05]
+        geom_quat[1, shelf_gid] = [0.9238795, 0.0, 0.0, 0.3826834]
+
+      m.body_pos.assign(body_pos)
+      m.body_quat.assign(body_quat)
+      m.geom_pos.assign(geom_pos)
+      m.geom_quat.assign(geom_quat)
+
+      # Put the dynamic child tree to sleep and verify static ancestors/geoms still update while
+      # the sleeping dynamic child remains untouched.
+      d.tree_awake.zero_()
+      arm_xpos_before = d.xpos.numpy()[:, arm_bid].copy()
+      arm_gxpos_before = d.geom_xpos.numpy()[:, arm_gid].copy()
+
+      static_bids = [table_bid, shelf_bid]
+      static_gids = [world_gid, table_gid, shelf_gid]
+      xpos_poison = d.xpos.numpy().copy()
+      xquat_poison = d.xquat.numpy().copy()
+      gxpos_poison = d.geom_xpos.numpy().copy()
+      gxquat_poison = d.geom_xquat.numpy().copy()
+      xpos_poison[:, static_bids] = np.inf
+      xquat_poison[:, static_bids] = np.inf
+      gxpos_poison[:, static_gids] = np.inf
+      gxquat_poison[:, static_gids] = np.inf
+      d.xpos.assign(xpos_poison)
+      d.xquat.assign(xquat_poison)
+      d.geom_xpos.assign(gxpos_poison)
+      d.geom_xquat.assign(gxquat_poison)
+
+      if use_lanes:
+        smooth._kinematics_lanes_launch(m, d)
+        smooth.kinematics2(m, d)
+      else:
+        lanes_saved = m.kinematics_lanes
+        m.kinematics_lanes = ()
+        try:
+          mjw.kinematics(m, d)
+        finally:
+          m.kinematics_lanes = lanes_saved
+
+      refs = []
+      for w in range(nworld):
+        mjm.body_pos[:] = body_pos[w]
+        mjm.body_quat[:] = body_quat[w]
+        mjm.geom_pos[:] = geom_pos[w]
+        mjm.geom_quat[:] = geom_quat[w]
+        ref = mujoco.MjData(mjm)
+        mujoco.mj_kinematics(mjm, ref)
+        refs.append(ref)
+
+      geom_xpos = d.geom_xpos.numpy()
+      geom_xquat = d.geom_xquat.numpy()
+      for w in range(nworld):
+        np.testing.assert_allclose(geom_xpos[w, static_gids], refs[w].geom_xpos[static_gids], rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+          test_data.quat_to_mat(geom_xquat[w, static_gids]),
+          refs[w].geom_xmat[static_gids].reshape((-1, 3, 3)),
+          rtol=1e-5,
+          atol=1e-5,
+        )
+      # Sleeping dynamic child must remain untouched.
+      np.testing.assert_array_equal(d.xpos.numpy()[:, arm_bid], arm_xpos_before)
+      np.testing.assert_array_equal(geom_xpos[:, arm_gid], arm_gxpos_before)
+      if nworld == 2:
+        for gid in static_gids:
+          self.assertFalse(np.allclose(geom_xpos[0, gid], geom_xpos[1, gid]))
+          self.assertFalse(np.allclose(geom_xquat[0, gid], geom_xquat[1, gid]))
+
   @parameterized.parameters(1, 2)
   def test_kinematics_lanes(self, nworld):
     """Tests kinematics with lanes; on the CPU, lanes only cooperate with blocks enabled."""
