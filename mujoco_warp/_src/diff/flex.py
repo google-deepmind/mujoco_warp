@@ -1233,11 +1233,8 @@ def _sanitize_bwd_state(
   # Model:
   qpos0: wp.array2d[float],
   # Data in:
-  qpos_in: wp.array2d[float],
-  qvel_in: wp.array2d[float],
   qacc_in: wp.array2d[float],
   # In:
-  rhs: wp.array2d[float],
   nonfinite: wp.array[int],
   # Data out:
   qpos_out: wp.array2d[float],
@@ -1246,6 +1243,7 @@ def _sanitize_bwd_state(
   # Out:
   rhs_out: wp.array2d[float],
 ):
+  """Resets cloned state and adjoint rhs of non-finite worlds in place; else copies qacc."""
   worldid, dofid = wp.tid()
   if nonfinite[worldid] != 0:
     qpos_out[worldid, dofid] = qpos0[worldid % qpos0.shape[0], dofid]
@@ -1253,10 +1251,7 @@ def _sanitize_bwd_state(
     qacc_out[worldid, dofid] = 0.0
     rhs_out[worldid, dofid] = 0.0
   else:
-    qpos_out[worldid, dofid] = qpos_in[worldid, dofid]
-    qvel_out[worldid, dofid] = qvel_in[worldid, dofid]
     qacc_out[worldid, dofid] = qacc_in[worldid, dofid]
-    rhs_out[worldid, dofid] = rhs[worldid, dofid]
 
 
 @wp.kernel(enable_backward=False)
@@ -2499,12 +2494,11 @@ def _step_backward(m: Model, d: Data, d_out: Data | None = None):
   # Short-circuit worlds with non-finite state/cotangent before replay and iterative solves so
   # NaN states never burn full opt.iterations in PCG/CG, then restore NaN into lam for those worlds.
   d_bwd = diff.clone_nograd(d)
-  adj_qacc_clean = wp.empty((nworld, nv), dtype=float)
   wp.launch(
     _sanitize_bwd_state,
     dim=(nworld, nv),
-    inputs=[m.qpos0, d.qpos, d.qvel, d_out.qacc, adj_qacc, nonfinite],
-    outputs=[d_bwd.qpos, d_bwd.qvel, d_bwd.qacc, adj_qacc_clean],
+    inputs=[m.qpos0, d_out.qacc, nonfinite],
+    outputs=[d_bwd.qpos, d_bwd.qvel, d_bwd.qacc, adj_qacc],
   )
 
   # Replay the position stage of forward.forward; the metric factorisation may have been skipped.
@@ -2531,11 +2525,11 @@ def _step_backward(m: Model, d: Data, d_out: Data | None = None):
   # Solve the symmetric adjoint system H lam = adj_qacc with the forward's solver:
   lam = wp.empty((nworld, nv), dtype=float)
   if use_newton:
-    _newton_constrained_solve(m, d_bwd, lam, adj_qacc_clean)
+    _newton_constrained_solve(m, d_bwd, lam, adj_qacc)
   elif has_eq:
-    _cg_constrained_solve(m, d_bwd, lam, adj_qacc_clean, d_out.overflow)
+    _cg_constrained_solve(m, d_bwd, lam, adj_qacc, d_out.overflow)
   else:
-    _metric_solve(m, d_bwd, lam, adj_qacc_clean, d_out.overflow)
+    _metric_solve(m, d_bwd, lam, adj_qacc, d_out.overflow)
   wp.launch(_fill_nonfinite_nan, dim=(nworld, nv), inputs=[nonfinite], outputs=[lam])
 
   # The stretch forces, Hessians, dampers and edge equalities act on world-frame vertices.
