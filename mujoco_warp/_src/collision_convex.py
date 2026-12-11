@@ -795,8 +795,6 @@ def _pair_uses_multiccd(geomtype1: int, geomtype2: int, use_multiccd: bool) -> b
 
 def _ccd_mode(m: Model, d: Data, convex_types: tuple[tuple[int, int, int], ...]) -> Tuple[bool, bool]:
   """Returns (use_packed, use_split) for non-heightfield convex CCD."""
-  if not convex_types:
-    return False, False
   total_pairs = sum(int(m.geom_pair_type_count[b]) for _, _, b in convex_types)
   use_packed = len(convex_types) > 1 and total_pairs >= _PACK_MIN_CONVEX_PAIRS
   use_split = total_pairs >= _PACK_MIN_CONVEX_PAIRS and (d.naconmax // max(1, d.nworld)) >= _SPLIT_MIN_NCONMAX
