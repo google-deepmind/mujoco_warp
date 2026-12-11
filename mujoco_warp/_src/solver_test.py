@@ -5868,8 +5868,8 @@ class ProximalSolverTest(parameterized.TestCase):
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
     integ=(mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtIntegrator.mjINT_DISCRETE),
   )
-  def test_proximal_sleep_compact_and_sparse(self, cone, jacobian, integ):
-    """Tests proximal solver with sleep (both compact and discrete), dense, and sparse vs C."""
+  def test_proximal_sleep_dense_and_sparse(self, cone, jacobian, integ):
+    """Tests proximal solver with sleep (implicitfast and discrete), dense, and sparse vs C."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -5927,7 +5927,7 @@ class ProximalSolverTest(parameterized.TestCase):
 
   @_SKIP_PRIMALNOSLIP
   @parameterized.product(cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC), nbody=(10, 20))
-  def test_proximal_sleep_compact_large_nv(self, cone, nbody):
+  def test_proximal_sleep_large_nv(self, cone, nbody):
     """Tests proximal solves of models above H_ONE_TILE_MAX DOFs in a mixed sleep batch."""
     resting = "".join(
       f'<body pos="{0.3 * (i % 6) - 0.75} {0.4 + 0.3 * (i // 6)} 0.0499"><freejoint/>'
@@ -6021,7 +6021,7 @@ class ProximalSolverTest(parameterized.TestCase):
     _assert_eq(d.qpos.numpy()[1], mjds[1].qpos, "sleep_large_nv.qpos", tol=1.5e-3)
 
   @_SKIP_PRIMALNOSLIP
-  def test_proximal_sleep_compact_linear_flip(self):
+  def test_proximal_sleep_linear_flip(self):
     """Tests a proximal sleep solve whose first iteration flips rows between linear states."""
     resting = "".join(
       f'<body pos="{0.4 * (i % 5) - 0.8} {0.5 + 0.4 * (i // 5)} 0.0499"><freejoint/>'
@@ -6854,7 +6854,7 @@ class ProximalSolverTest(parameterized.TestCase):
     ("discrete_dense_pyr", mujoco.mjtIntegrator.mjINT_DISCRETE, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.PYRAMIDAL, False),
     ("discrete_dense_ell", mujoco.mjtIntegrator.mjINT_DISCRETE, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.ELLIPTIC, False),
     ("discrete_sparse_tile", mujoco.mjtIntegrator.mjINT_DISCRETE, mujoco.mjtJacobian.mjJAC_SPARSE, ConeType.PYRAMIDAL, True),
-    ("ifast_compact_pyr", mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.PYRAMIDAL, False),
+    ("ifast_dense_pyr", mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtJacobian.mjJAC_DENSE, ConeType.PYRAMIDAL, False),
   )
   def test_proximal_sleep_asleep_M_nan(self, integrator, jacobian, cone, blocked_cholesky):
     """NaN in frozen M of asleep trees under sleep + primalnoslip must not poison any DOFs."""

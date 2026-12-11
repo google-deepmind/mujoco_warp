@@ -26,7 +26,6 @@ _STACK = None
 @wp.func_native(snippet="WP_TILE_SYNC();")
 def tile_sync():
   """Barrier for the threads of a block."""
-  pass
 
 
 def is_array_spec(typ) -> bool:

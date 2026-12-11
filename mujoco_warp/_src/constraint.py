@@ -3369,10 +3369,6 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     if ndim == 0:
       return
 
-    condim = condim_in[conid]
-    includemargin = includemargin_in[conid]
-    pos = dist_in[conid] - includemargin
-
     worldid = worldid_in[conid]
 
     rows_tree0 = int(-1)
@@ -3688,10 +3684,7 @@ def _efc_contact_init_flex(cone_type: types.ConeType, is_sparse: bool, newton: b
     if ndim == 0:
       return
 
-    condim = condim_in[conid]
     geom = geom_in[conid]
-    includemargin = includemargin_in[conid]
-    pos = dist_in[conid] - includemargin
 
     worldid = worldid_in[conid]
 
@@ -7584,7 +7577,7 @@ def _island_discover_sources(ntree: int, chunk: int, enable_sleep: bool):
         quat = wp.quat(
           qpos_in[worldid, qposadr], qpos_in[worldid, qposadr + 1], qpos_in[worldid, qposadr + 2], qpos_in[worldid, qposadr + 3]
         )
-        axis, pos = _limit_ball_dist(
+        _, pos = _limit_ball_dist(
           quat, jnt_range[worldid % jnt_range.shape[0], jntid], jnt_margin[worldid % jnt_margin.shape[0], jntid]
         )
         active = active and pos < 0.0

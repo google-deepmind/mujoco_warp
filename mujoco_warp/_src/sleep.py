@@ -285,7 +285,6 @@ def update_sleep(
   d: types.Data,
   flg_staticawake: int = 0,
   woke: Optional[wp.array] = None,
-  check_overflow: bool = True,
 ):
   """Computes sleeping arrays from tree_asleep."""
   has_woke = woke is not None

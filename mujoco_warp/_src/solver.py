@@ -1918,10 +1918,7 @@ def linesearch_iterative_kernel_func(
         problems.niter[worldid] += 1
         problems.changed[worldid] = False
         # a step that is rounding noise counts as a change, as ls_exhausted for a world
-        if wp.static(INCREMENTAL):
-          problems.state_changed[worldid] = wp.abs(alpha) < noise_floor
-        else:
-          problems.state_changed[worldid] = False
+        problems.state_changed[worldid] = wp.abs(alpha) < noise_floor
         problems.grad_scale[worldid] -= alpha
       if wp.static(INCREMENTAL and not ISLAND):
         ctx_ls_exhausted_out[worldid] = wp.abs(alpha) < noise_floor
@@ -2227,7 +2224,6 @@ def _mul_jac_vec_kernel(is_sparse: bool, nv: int, dofs_per_thread: int, subtract
 def _mul_jac_vec(
   m: types.Model,
   d: types.Data,
-  ctx: SolverContext | InverseContext,
   vec: wp.array2d[float],
   out: wp.array2d[float],
   skip: wp.array[bool],
@@ -2292,7 +2288,7 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext, tolerance: wp
   jv_stream = None if fuse_jv else side_stream(d.qacc.device)
   if not fuse_jv:
     with wp.ScopedStream(jv_stream):
-      _mul_jac_vec(m, d, ctx, ctx.search, ctx.jv, skip)
+      _mul_jac_vec(m, d, ctx.search, ctx.jv, skip)
 
   # mv = M @ search (common to both parallel and iterative)
   _mul_m(m, d, ctx, ctx.mv, ctx.search, skip)
@@ -9646,7 +9642,7 @@ def _init_jaref(m: types.Model, d: types.Data, ctx: SolverContext | InverseConte
   if island.rows_in_island_order(d):
     _island_solver().init_jaref(m, d, ctx.Jaref, done)
     return
-  _mul_jac_vec(m, d, ctx, d.qacc, ctx.Jaref, done, subtract_aref=True)
+  _mul_jac_vec(m, d, d.qacc, ctx.Jaref, done, subtract_aref=True)
 
 
 def update_constraint(m: types.Model, d: types.Data, ctx: SolverContext):

@@ -4804,7 +4804,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     wp.launch(reset_ngroup, dim=d.nworld, inputs=[reset_input], outputs=[d.island_groups.ngroup])
 
   if sleep_enabled:
-    sleep.update_sleep(m, d, check_overflow=False)
+    sleep.update_sleep(m, d)
 
 
 def reset_data_keyframe(m: types.Model, d: types.Data, key: int | wp.array):

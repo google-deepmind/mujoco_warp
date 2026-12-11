@@ -2446,7 +2446,8 @@ def _qfrc_dense(
   if awake:
     g = dof_group_in[worldid, dofid]
     col = dof_densecol_in[worldid, dofid]
-    if g >= 0 and col >= 0:
+    # a DOF has a column only in an island's group
+    if col >= 0:
       block = group_dense_in[worldid, g]
       if block[0] > 0:
         stride = island.dense_stride(block[0])
