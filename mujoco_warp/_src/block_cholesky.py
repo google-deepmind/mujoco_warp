@@ -518,8 +518,10 @@ def _create_blocked_cholesky_sparse_tiles_solve_func(
   matrix_size_static: int,
   with_newton_decrement: bool,
   vector_size_static: int,
+  forward: bool = True,
 ):
   WITH_NEWTON_DECREMENT = with_newton_decrement
+  FORWARD = forward
   nwords_static = (matrix_size_static // block_size + 63) // 64
 
   @wp.func
@@ -546,36 +548,37 @@ def _create_blocked_cholesky_sparse_tiles_solve_func(
     ntiles = matrix_size // block_size
 
     # First substitution (tk = ntiles - 1 down to 0): solve R y = b
-    for tk in range(ntiles - 1, -1, -1):
-      if tile_is_diag[tk] == 0:
-        k = tk * block_size
-        rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
-        for w in range(wp.static(nwords_static)):
-          rmask = row_mask[tk, w]
-          while rmask != wp.uint64(0):
-            tj = w * 64 + ctz64(rmask)
-            rmask = rmask & (rmask - wp.uint64(1))
-            j = tj * block_size
-            R_kj_tile = wp.tile_load(
-              U,
-              shape=(block_size, block_size),
-              offset=(k, j),
-              storage="shared",
-              bounds_check=False,
-              aligned=True,
-            )
-            y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
-            wp.tile_matmul(R_kj_tile, y_block, rhs_view, alpha=-1.0)
+    if wp.static(FORWARD):
+      for tk in range(ntiles - 1, -1, -1):
+        if tile_is_diag[tk] == 0:
+          k = tk * block_size
+          rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
+          for w in range(wp.static(nwords_static)):
+            rmask = row_mask[tk, w]
+            while rmask != wp.uint64(0):
+              tj = w * 64 + ctz64(rmask)
+              rmask = rmask & (rmask - wp.uint64(1))
+              j = tj * block_size
+              R_kj_tile = wp.tile_load(
+                U,
+                shape=(block_size, block_size),
+                offset=(k, j),
+                storage="shared",
+                bounds_check=False,
+                aligned=True,
+              )
+              y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
+              wp.tile_matmul(R_kj_tile, y_block, rhs_view, alpha=-1.0)
 
-        U_tile = wp.tile_load(
-          U,
-          shape=(block_size, block_size),
-          offset=(k, k),
-          storage="shared",
-          bounds_check=False,
-          aligned=True,
-        )
-        wp.tile_lower_solve_inplace(wp.tile_transpose(U_tile), rhs_view)
+          U_tile = wp.tile_load(
+            U,
+            shape=(block_size, block_size),
+            offset=(k, k),
+            storage="shared",
+            bounds_check=False,
+            aligned=True,
+          )
+          wp.tile_lower_solve_inplace(wp.tile_transpose(U_tile), rhs_view)
 
     # Second substitution (ti = 0 to ntiles - 1): solve R^T x = y
     for ti in range(ntiles):
@@ -624,150 +627,13 @@ def create_blocked_cholesky_sparse_tiles_solve_func(
   matrix_size_static: int,
   vector_size_static: int,
   with_newton_decrement: bool = False,
+  forward: bool = True,
 ):
+  """Reverse sparse-tile Cholesky solve; forward=False expects rhs_work to hold y of R y = b."""
   return _create_blocked_cholesky_sparse_tiles_solve_func(
-    block_size, matrix_size_static, with_newton_decrement, vector_size_static
+    block_size, matrix_size_static, with_newton_decrement, vector_size_static, forward
   )
 
 
 def create_blocked_cholesky_sparse_tiles_solve_newton_func(block_size: int, matrix_size_static: int, vector_size_static: int):
   return _create_blocked_cholesky_sparse_tiles_solve_func(block_size, matrix_size_static, True, vector_size_static)
-
-
-@lru_cache(maxsize=None)
-def create_blocked_cholesky_sparse_tiles_solve_warp_func(
-  block_size: int,
-  matrix_size_static: int,
-  vector_size_static: int,
-  block_dim: int,
-  with_newton_decrement: bool = False,
-):
-  WITH_NEWTON_DECREMENT = with_newton_decrement
-  nwords_static = (matrix_size_static // block_size + 63) // 64
-  nwarps = block_dim // block_size
-  if block_dim % block_size != 0 or nwarps <= 0 or block_size % nwarps != 0:
-    raise ValueError(f"block_dim ({block_dim}) must be a positive multiple of block_size ({block_size}) dividing block_size^2")
-  rows_per_warp = block_size // nwarps
-  vec_rows = wp.types.vector(length=rows_per_warp, dtype=float)
-
-  @wp.func
-  def blocked_cholesky_sparse_tiles_solve_warp_func(
-    # In:
-    U: wp.array2d[float],
-    b: wp.array2d[float],
-    row_mask: wp.array2d[wp.uint64],
-    col_mask: wp.array2d[wp.uint64],
-    tile_is_diag: wp.array[int],
-    matrix_size: int,
-    tid: int,
-    # Out:
-    rhs_work_out: wp.array2d[float],
-    result_out: wp.array2d[float],
-  ):
-    """Warp-cooperative reverse sparse-tile Cholesky solve updating rhs_work_out in place."""
-    # Each warp owns rows_per_warp striped rows (k + p * nwarps + warp); lanes span tile columns.
-    lane = tid % wp.static(block_size)
-    warp = tid // wp.static(block_size)
-    ntiles = matrix_size // wp.static(block_size)
-
-    # First substitution (tk = ntiles - 1 down to 0): solve R * y = b
-    for tk in range(ntiles - 1, -1, -1):
-      if tile_is_diag[tk] == 0:
-        k = tk * wp.static(block_size)
-        acc = vec_rows()
-        has_offdiag = False
-        for ww in range(wp.static(nwords_static)):
-          rmask = row_mask[tk, ww]
-          if rmask != wp.uint64(0):
-            has_offdiag = True
-          while rmask != wp.uint64(0):
-            tj = ww * 64 + ctz64(rmask)
-            rmask = rmask & (rmask - wp.uint64(1))
-            j = tj * wp.static(block_size)
-            yj = rhs_work_out[j + lane, 0]
-            for p in range(wp.static(rows_per_warp)):
-              acc[p] = acc[p] + U[k + p * wp.static(nwarps) + warp, j + lane] * yj
-
-        rhs_view = wp.tile_load(
-          rhs_work_out, shape=(wp.static(block_size), 1), offset=(k, 0), storage="shared", bounds_check=False
-        )
-        if has_offdiag:
-          # Reduce each stripe across lanes (axis=1) and subtract from the matching nwarps slice.
-          for p in range(wp.static(rows_per_warp)):
-            t_p = wp.tile_reshape(wp.tile(acc[p]), shape=(wp.static(nwarps), wp.static(block_size)))
-            row_sum_p = wp.tile_reshape(wp.tile_sum(t_p, axis=1), shape=(wp.static(nwarps), 1))
-            sub_view = wp.tile_view(rhs_view, shape=(wp.static(nwarps), 1), offset=(p * wp.static(nwarps), 0))
-            wp.tile_assign(rhs_view, sub_view - row_sum_p, offset=(p * wp.static(nwarps), 0))
-
-        U_tile = wp.tile_load(
-          U,
-          shape=(wp.static(block_size), wp.static(block_size)),
-          offset=(k, k),
-          storage="shared",
-          bounds_check=False,
-          aligned=True,
-        )
-        wp.tile_lower_solve_inplace(wp.tile_transpose(U_tile), rhs_view)
-        wp.tile_store(rhs_work_out, rhs_view, offset=(k, 0), bounds_check=False)
-        # Ensure all warps observe the updated rhs_work_out slice before the next tile reads it.
-        _tile_sync()
-
-    # Second substitution (ti = 0 to ntiles - 1): solve R' * x = y
-    for ti in range(ntiles):
-      if tile_is_diag[ti] == 0:
-        i = ti * wp.static(block_size)
-        col = i + lane
-        acc_c = float(0.0)
-        has_offdiag = False
-        for ww in range(wp.static(nwords_static)):
-          cmask = col_mask[ti, ww]
-          if cmask != wp.uint64(0):
-            has_offdiag = True
-          while cmask != wp.uint64(0):
-            tk = ww * 64 + ctz64(cmask)
-            cmask = cmask & (cmask - wp.uint64(1))
-            k = tk * wp.static(block_size)
-            for p in range(wp.static(rows_per_warp)):
-              r = k + p * wp.static(nwarps) + warp
-              acc_c += U[r, col] * rhs_work_out[r, 0]
-
-        tmp_tile = wp.tile_load(
-          rhs_work_out, shape=(wp.static(block_size), 1), offset=(i, 0), storage="shared", bounds_check=False
-        )
-        if has_offdiag:
-          # Reduce partial column dot products across warps (axis=0) in one pass.
-          acc_tile = wp.tile_reshape(wp.tile(acc_c), shape=(wp.static(nwarps), wp.static(block_size)))
-          col_sum_tile = wp.tile_reshape(wp.tile_sum(acc_tile, axis=0), shape=(wp.static(block_size), 1))
-          tmp_tile = tmp_tile - col_sum_tile
-        U_tile = wp.tile_load(
-          U,
-          shape=(wp.static(block_size), wp.static(block_size)),
-          offset=(i, i),
-          storage="shared",
-          bounds_check=False,
-          aligned=True,
-        )
-        wp.tile_upper_solve_inplace(U_tile, tmp_tile)
-        wp.tile_store(rhs_work_out, tmp_tile, offset=(i, 0), bounds_check=False)
-        # Ensure all warps observe the updated rhs_work_out slice before the next tile reads it.
-        _tile_sync()
-
-    if wp.static(WITH_NEWTON_DECREMENT):
-      ss = float(0.0)
-      gs = float(0.0)
-      idx = tid
-      while idx < wp.static(vector_size_static):
-        sol = rhs_work_out[idx, 0]
-        result_out[idx, 0] = -sol
-        ss += sol * sol
-        gs += b[idx, 0] * sol
-        idx += wp.static(block_dim)
-      return wp.vec2(wp.tile_sum(wp.tile(ss))[0], wp.tile_sum(wp.tile(gs))[0])
-
-    idx = tid
-    while idx < wp.static(vector_size_static):
-      result_out[idx, 0] = rhs_work_out[idx, 0]
-      idx += wp.static(block_dim)
-    return wp.vec2(0.0)
-
-  return blocked_cholesky_sparse_tiles_solve_warp_func
