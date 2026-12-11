@@ -810,20 +810,159 @@ class SolverTest(parameterized.TestCase):
       with contextlib.ExitStack() as stack:
         if not megakernel:
           stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
-        elif capacity is not None:
-          stack.enter_context(mock.patch.object(solver, "_megakernel_capacity", return_value=capacity))
+        else:
+          # the on-chip tier, which would take the small pyramidal cases, has its own test
+          stack.enter_context(mock.patch.object(solver, "_megakernel_onchip", return_value=False))
+          if capacity is not None:
+            stack.enter_context(mock.patch.object(solver, "_megakernel_capacity", return_value=capacity))
         solver.solve(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
+    self._assert_same_solve(d, *results)
 
-    niter0, niter1 = results[0][3], results[1][3]
+  def _assert_same_solve(self, d, result0, result1, tol=1e-5):
+    niter0, niter1 = result0[3], result1[3]
     self.assertGreater(niter0.max(), 1)
     # the loop sums the Hessian updates in another order and has no fast math in the line search
     np.testing.assert_array_less(np.abs(niter1 - niter0), 2)
     active = np.arange(d.njmax) < d.nefc.numpy()[:, None]
-    for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc_force"), results[0], results[1]):
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc_force"), result0, result1):
       if name == "efc_force":
         x0, x1 = x0[active], x1[active]
-      self.assertLess(np.abs(x1 - x0).max(), 1e-5 * np.abs(x0).max(), name)
+      self.assertLess(np.abs(x1 - x0).max(), tol * np.abs(x0).max(), name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  @parameterized.parameters(
+    (mujoco.mjtJacobian.mjJAC_DENSE, 3),
+    # more dofs than a warp has threads
+    (mujoco.mjtJacobian.mjJAC_SPARSE, 6),
+    # more rows than the block holds in shared memory, and values of more rows than Jacobian rows
+    (mujoco.mjtJacobian.mjJAC_DENSE, 3, 2560),
+    (mujoco.mjtJacobian.mjJAC_SPARSE, 6, 4096),
+  )
+  def test_megakernel_onchip(self, jacobian, nbox, shared_bytes=None):
+    """The solve of a world in one block gives the same solve as the launch per phase."""
+    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, jacobian, nbox)
+    if shared_bytes is not None:
+      self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
+      # (so few rows held would leave the model to the megakernel)
+      self.enter_context(mock.patch.object(solver, "_ONCHIP_ROW_FACTOR", d.njmax))
+      nr, nrv = solver._onchip_rows(m, d)
+      self.assertLess(nr, nrv)
+      self.assertLess(nrv, d.nefc.numpy().max())
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    self.assertEqual(solver._onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
+    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
+
+  def _solve_per_phase_and_onchip(self, m, d, tol=1e-5):
+    results, ma, state = [], [], []
+    for onchip in (False, True):
+      for arr in (d.qacc, d.qfrc_constraint, d.efc.force, d.efc.Ma):
+        arr.fill_(wp.inf)
+      d.efc.state.fill_(-1)
+      d.solver_niter.fill_(-1)
+      with contextlib.ExitStack() as stack:
+        if not onchip:
+          stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+        solver.solve(m, d)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()))
+      ma.append(d.efc.Ma.numpy())
+      state.append(d.efc.state.numpy())
+    self.assertLess(np.abs(ma[1] - ma[0]).max(), tol * np.abs(ma[0]).max())
+    # the states agree away from rows whose force is at a boundary, near zero
+    force = results[0][2][:, : d.njmax]
+    s0, s1 = state[0][:, : d.njmax], state[1][:, : d.njmax]
+    active = np.arange(d.njmax) < d.nefc.numpy()[:, None]
+    self.assertTrue((s1[active] >= 0).all())
+    clear = active & (np.abs(force) > 1e-3 * np.abs(force[active]).max())
+    np.testing.assert_array_equal(s1[clear], s0[clear])
+    return results
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_equality_frictionloss(self):
+    """The on-chip solve of equality rows and of rows of joints with frictionloss."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 5 .1"/>
+          <body pos="0 0 .6">
+            <joint axis="0 1 0" range="-40 40" frictionloss="0.2"/>
+            <geom type="capsule" size=".04" fromto="0 0 0 .3 0 0"/>
+            <body pos=".3 0 0">
+              <joint frictionloss="0.1"/>
+              <geom type="capsule" size=".04" fromto="0 0 0 .3 0 0"/>
+              <body name="tip" pos=".3 0 0">
+                <joint axis="0 1 0"/>
+                <geom size=".06"/>
+              </body>
+            </body>
+          </body>
+          <body name="ball" pos=".6 .1 .5">
+            <freejoint/>
+            <geom size=".08"/>
+          </body>
+          <body pos=".4 0 .08">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+        <equality>
+          <connect body1="tip" body2="ball" anchor="0 0 -.1"/>
+        </equality>
+      </mujoco>
+      """,
+      qvel_noise=0.3,
+      nworld=2,
+      overrides={"opt.cone": ConeType.PYRAMIDAL},
+    )
+    qvel = d.qvel.numpy()
+    qvel[1] *= -2.0
+    d.qvel.assign(qvel)
+    d.qacc_warmstart.zero_()
+    mjw.forward(m, d)
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    self.assertGreater(d.ne.numpy().min(), 0)
+    self.assertGreater(d.nf.numpy().min(), 0)
+    self.assertGreater((d.nefc.numpy() - d.ne.numpy() - d.nf.numpy()).min(), 0)
+    # (the largest contact force here is D times a Jaref that is 1/70 of the terms it is the
+    # difference of, so it carries their rounding)
+    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d, tol=1e-4), tol=1e-4)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_unaligned_jacobian(self):
+    """A dense Jacobian off a 16-byte boundary is left to the megakernel."""
+    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3)
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    d.qacc.fill_(wp.inf)
+    solver.solve(m, d)
+    expected = d.qacc.numpy()
+    J = d.efc.J
+    buffer = wp.zeros(J.size + 1, dtype=float)
+    d.efc.J = wp.array(ptr=buffer.ptr + 4, shape=J.shape, dtype=float, device=J.device)
+    wp.copy(d.efc.J, J)
+    self.assertFalse(solver._megakernel_onchip(m, d))
+    d.qacc.fill_(wp.inf)
+    solver.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_no_rows(self):
+    """A world without rows is solved without qacc_smooth, and gets no constraint force."""
+    m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3)
+    m.opt.run_qacc_smooth = False
+    nefc = d.nefc.numpy()
+    nefc[0] = 0
+    d.nefc.assign(nefc)
+    for arr in (d.qacc, d.qfrc_constraint, d.efc.Ma):
+      arr.fill_(wp.inf)
+    self.assertTrue(solver._megakernel_onchip(m, d))
+    solver.solve(m, d)
+    qacc, qacc_smooth, qfrc_constraint = d.qacc.numpy(), d.qacc_smooth.numpy(), d.qfrc_constraint.numpy()
+    np.testing.assert_allclose(qacc[0], qacc_smooth[0], rtol=1e-4, atol=1e-4)
+    # M qacc_smooth = qfrc_smooth
+    np.testing.assert_allclose(d.efc.Ma.numpy()[0], d.qfrc_smooth.numpy()[0], rtol=1e-4, atol=1e-4)
+    np.testing.assert_array_equal(qfrc_constraint[0], 0.0)
+    self.assertGreater(np.abs(qfrc_constraint[1]).max(), 0.0)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The hand-over is a graph conditional on CUDA")
   def test_megakernel_graph_capture(self):
