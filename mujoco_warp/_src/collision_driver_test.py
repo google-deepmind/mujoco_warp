@@ -696,7 +696,7 @@ class CollisionTest(parameterized.TestCase):
     if not device.is_cuda:
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
-    kernel = collision_convex.ccd_kernel_builder(GeomType.BOX.value, GeomType.BOX.value, 35, 16, True, 0, block_dim, 0)
+    kernel = collision_convex.ccd_kernel_builder(35, 16, True, block_dim, 0, ((GeomType.BOX.value, GeomType.BOX.value, 0),), False)
     collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)

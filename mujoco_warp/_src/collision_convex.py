@@ -1183,19 +1183,17 @@ def _ccd_contact_evaluator(
 
 @cache_kernel
 def ccd_kernel_builder(
-  geomtype1: int,
-  geomtype2: int,
   gjk_iterations: int,
   epa_iterations: int,
   use_multiccd: bool,
-  geomgeomid: int,
   block_dim: int,
   warn_overflow: int,
-  packed_pair_types: tuple[tuple[int, int, int], ...] = (),
+  pair_types: tuple[tuple[int, int, int], ...],
+  packed: bool,
 ):
   """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
-  packed = bool(packed_pair_types)
-  pair_types = packed_pair_types or ((geomtype1, geomtype2, geomgeomid),)
+  assert packed or len(pair_types) == 1
+  geomtype1, geomtype2, geomgeomid = pair_types[0]
   evaluators = tuple(
     _ccd_contact_evaluator(g1, g2, gjk_iterations, epa_iterations, use_multiccd, 0 if packed else bucket, warn_overflow)
     for g1, g2, bucket in pair_types
@@ -3021,19 +3019,16 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     return
 
   # 1-stage fused path: single packed launch when use_packed, else direct per-pair-type launch
-  packed_pair_types = convex_types if use_packed else ()
-  launch_pairs = (convex_types[0],) if use_packed else convex_types
-  for g1, g2, geomgeomid in launch_pairs:
+  launch_batches = (convex_types,) if use_packed else tuple((pt,) for pt in convex_types)
+  for pair_types in launch_batches:
     ccd_k = ccd_kernel_builder(
-      g1,
-      g2,
       m.opt.ccd_iterations,
       epa_iterations,
       use_multiccd,
-      geomgeomid,
       m.block_dim.convex_ccd,
       int(m.opt.warn_overflow),
-      packed_pair_types,
+      pair_types,
+      use_packed,
     )
     ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
     if use_packed:
