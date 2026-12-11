@@ -129,7 +129,22 @@ MuJoCo Warp supports the same features as MuJoCo with the following exceptions:
 - **Actuator / Sensors**: `PLUGIN` types and sites in collision sensors (`distance`, `normal`, `fromto`) not yet supported
 - **Flex**: experimental — not all features are implemented or optimized yet
 
-[Differentiability via Warp](https://nvidia.github.io/warp/user_guide/differentiability.html) is not yet available. See [#500](https://github.com/google-deepmind/mujoco_warp/issues/500) for progress.
+# Differentiability
+
+Differentiability is available through [Warp tapes](https://nvidia.github.io/warp/user_guide/differentiability.html):
+
+```python
+m = mjw.put_model(mjm)
+d, d_out = mjw.make_data(mjm), mjw.make_data(mjm)
+bc = mjw.create_backward_context(m, d)
+with wp.Tape() as tape:
+  mjw.step(m, d, d_out, bc=bc)
+tape.backward(grads={d_out.qvel: wp.ones_like(d_out.qvel)})
+```
+
+Create the context before entering `with wp.Tape()` (or CUDA graph capture, if used). Keep the input and output data separate and alive until `tape.backward()` finishes.
+
+Gradients currently require the Newton solver and either the Euler or implicitfast integrator. Unsupported configurations raise an error.
 
 # Batch Rendering
 
