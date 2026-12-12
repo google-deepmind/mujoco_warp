@@ -272,7 +272,7 @@ def _allocate_backward_context(m: Model, d: Data, bc: BackwardContext, *, kinema
 
   if not kinematics_only:
     if d.njmax and m.nv:
-      bc.solver_ctx = solver.create_solver_context(m, d)
+      bc.solver_ctx = solver.create_solver_context(m, d, hessian_only=True)
       bc.lam = bc.solver_ctx.search
     else:
       # The unconstrained mass solve needs no Newton Hessian or line-search buffers.
@@ -303,6 +303,8 @@ def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = 
   kinematics_only = d_out is None
   if d_out is not None:
     d = d_out
+  # Snapshots keep the topology array alive even if Python recycles the original model id.
+  # The solver layout also depends on whether determinism disables island rows.
   key = (
     id(m),
     m.body_parentid,
@@ -310,14 +312,16 @@ def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = 
     d.nworld,
     d.naconmax,
     d.naccdmax,
-    m.opt.disableflags,
-    m.opt.ccd_iterations,
     d.njmax,
     d.njmax_pad,
     d.qLD.shape,
+    m.is_sparse,
     m.opt.cone,
     m.opt.integrator,
     m.opt.solver,
+    m.opt.disableflags,
+    m.opt.deterministic,
+    m.opt.ccd_iterations,
     tuple(getattr(m, name).shape for name in _PARAMS),
   )
   bc = contexts.get(key)

@@ -118,6 +118,8 @@ def create_solver_context(
   m: types.Model,
   d: types.Data,
   inplace_cholesky: bool = False,
+  *,
+  hessian_only: bool = False,
 ) -> SolverContext:
   """Create a SolverContext with allocated workspace arrays.
 
@@ -126,6 +128,8 @@ def create_solver_context(
     d: Data.
     inplace_cholesky: If True, alias hfactor to h for non-incremental Newton
       solves where blocked Cholesky overwrites h in-place each iteration.
+    hessian_only: Omit line-search buffers and, for island rows, the world Hessian.
+      Only for evaluating constraint forces and calling solve_hessian on this row layout.
 
   Returns:
     SolverContext with allocated arrays.
@@ -135,7 +139,7 @@ def create_solver_context(
   nv_pad = m.nv_pad
   njmax = d.njmax
 
-  alloc_h = m.opt.solver == types.SolverType.NEWTON
+  alloc_h = m.opt.solver == types.SolverType.NEWTON and not (hessian_only and island.rows_in_island_order(d))
   alloc_hfactor = alloc_h and nv > types.H_ONE_TILE_MAX
   alloc_sparse_tiles = alloc_h and nv > _SPARSE_BLOCK_CHOLESKY_DIM and not m.M_tile_full
   alloc_mgrad = m.opt.solver == types.SolverType.CG
@@ -193,9 +197,9 @@ def create_solver_context(
     newton_decrement=wp.empty((nworld,), dtype=float),
     Mgrad=wp.empty((nworld, nv_pad), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
     search=wp.empty((nworld, nv), dtype=float),
-    mv=wp.empty((nworld, nv), dtype=float),
-    jv=wp.empty((nworld, njmax), dtype=float),
-    quad=wp.empty((nworld, njmax), dtype=wp.vec3),
+    mv=wp.empty((nworld, 0 if hessian_only else nv), dtype=float),
+    jv=wp.empty((nworld, 0 if hessian_only else njmax), dtype=float),
+    quad=wp.empty((nworld, 0 if hessian_only else njmax), dtype=wp.vec3),
     alpha=wp.empty((nworld,), dtype=float),
     grad_scale=wp.empty((nworld,), dtype=float),
     improvement=wp.empty((nworld,), dtype=float),

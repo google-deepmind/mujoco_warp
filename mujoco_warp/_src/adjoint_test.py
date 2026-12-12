@@ -101,6 +101,11 @@ class AdjointTest(parameterized.TestCase):
     diagonal = np.stack(diagonal)
     bc = adjoint.create_backward_context(m, d)
     self.assertIs(bc.lam, bc.solver_ctx.search)
+    for unused in (bc.solver_ctx.mv, bc.solver_ctx.jv, bc.solver_ctx.quad):
+      self.assertEqual(unused.size, 0)
+    if d.island_order:
+      self.assertEqual(bc.solver_ctx.h.size, 0)
+      self.assertEqual(bc.solver_ctx.hfactor.size, 0)
     replay = dataclasses.replace(d, efc=dataclasses.replace(d.efc, force=bc.efc_force, state=bc.efc_state))
     rhs = np.tile(np.linspace(-0.3, 0.7, nv, dtype=np.float32), (nworld, 1))
     if nworld == 2:

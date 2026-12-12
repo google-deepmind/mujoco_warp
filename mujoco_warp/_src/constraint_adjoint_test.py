@@ -117,6 +117,19 @@ class ConstraintAdjointTest(parameterized.TestCase):
     self.assertTrue(np.any(nnz == 0))
     self.assertTrue(np.any(nnz > 0))
 
+    # Deterministic row ordering switches to the world solver with the same model and sizes.
+    other = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=48, njmax_nnz=384)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+      m.opt.deterministic = mjw.DeterminismType.CONSTRAINT
+      mjw.step(m, d, other)
+    self.assertTrue(out.island_order)
+    self.assertFalse(other.island_order)
+    self.assertLen(tape._mjwarp_contexts, 2)
+    tape.zero()
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel), other.qvel: wp.full_like(other.qvel, -1.0)})
+    np.testing.assert_allclose(d.qvel.grad.numpy(), 0.0, atol=1e-5)
+
   @parameterized.product(
     nworld=(1, 2),
     integration=(("Euler", "dense"), ("implicitfast", "sparse")),
