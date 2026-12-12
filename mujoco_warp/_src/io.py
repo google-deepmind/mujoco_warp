@@ -748,6 +748,35 @@ def _m_blocks(mjm: mujoco.MjModel):
   return [(int(adr), int(num)) for adr, num in zip(mjm.tree_dofadr, mjm.tree_dofnum) if num > 0]
 
 
+def _sparse_fused_schedule(rownnz: np.ndarray, blocks: Sequence[tuple[int, int]]) -> tuple[list[int], list[int], np.ndarray]:
+  """Builds factor entries in block, depth, row, and row-entry order."""
+  npair = sum(int(rownnz[start : start + size].sum(dtype=np.int64)) for start, size in blocks)
+  pairs = np.empty((npair, 2), dtype=np.int32)
+  level_adr, pair_adr = [0], []
+  block_start = 0
+  for start, size in blocks:
+    depth = rownnz[start : start + size] - 1
+    order = np.argsort(depth, kind="stable")
+    depth = depth[order]
+    row_start = np.empty(size + 1, dtype=np.int64)
+    row_start[0] = 0
+    np.cumsum(depth + 1, out=row_start[1:])
+    level_rows = np.searchsorted(depth, np.arange(int(depth[-1]) + 2))
+    pair_adr.extend((block_start + row_start[level_rows]).tolist())
+    level_adr.append(len(pair_adr))
+
+    n = int(row_start[-1])
+    # Bound temporary arrays independently of the number of factor entries.
+    for lo in range(0, n, 262144):
+      hi = min(lo + 262144, n)
+      entry = np.arange(lo, hi, dtype=np.int64)
+      row = np.searchsorted(row_start, entry, side="right") - 1
+      pairs[block_start + lo : block_start + hi, 0] = start + order[row]
+      pairs[block_start + lo : block_start + hi, 1] = entry - row_start[row]
+    block_start += n
+  return level_adr, pair_adr, pairs
+
+
 def m_block_layout(mjm: mujoco.MjModel) -> dict:
   """Per-block dense/sparse layout for M's diagonal blocks.
 
@@ -1839,18 +1868,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     if mjm.dof_parentid[i] >= 0:
       m.dof_subtreenum[mjm.dof_parentid[i]] += m.dof_subtreenum[i]
   sparse_blocks = [(start, size) for start, size in _m_blocks(mjm) if _lay["dof_adr"][start] == types.Q_LD_BLOCK_SPARSE]
-  level_adr, pair_adr, pairs = [0], [], []
-  for start, size in sparse_blocks:
-    depth = mjm.M_rownnz[start : start + size] - 1
-    for level in range(int(depth.max()) + 1):
-      pair_adr.append(len(pairs))
-      for i in np.flatnonzero(depth == level) + start:
-        pairs.extend((i, j) for j in range(mjm.M_rownnz[i]))
-    pair_adr.append(len(pairs))
-    level_adr.append(len(pair_adr))
+  level_adr, pair_adr, pairs = _sparse_fused_schedule(mjm.M_rownnz, sparse_blocks)
   m.qLD_fused_level_adr = level_adr
   m.qLD_fused_pair_adr = pair_adr
-  m.qLD_fused_pairs = np.array(pairs, dtype=np.int32).reshape(-1, 2)
+  m.qLD_fused_pairs = pairs
   # Match block width to the average number of factor entries per dependency level.
   nlevel = max(1, len(pair_adr) - len(sparse_blocks))
   mean_width = max(1, (len(pairs) + nlevel - 1) // nlevel)
