@@ -141,6 +141,18 @@ def kinematics_mocap_backward(m: Model, d_bwd: Data, bc: BackwardContext, *, con
   )
 
 
+@wp.func
+def _subtree_range(adr: wp.array[int], num: wp.array[int], body: int, count: int):
+  """Return the contiguous DOF or geom range, skipping empty bodies at either end."""
+  first = body
+  last = body + count - 1
+  while first < last and num[first] == 0:
+    first += 1
+  while last > first and num[last] == 0:
+    last -= 1
+  return adr[first], adr[last] + num[last]
+
+
 @wp.kernel
 def _build_ceff(
   # Model:
@@ -159,16 +171,8 @@ def _build_ceff(
   w, b = wp.tid()
   if b == 0 or body_rootid[b] != b:
     return
-  # DOFs are contiguous in subtree order. The root itself and the last body
-  # can be fixed, and a fixed root can contain several independently moving trees.
-  first = b
-  last = b + body_subtreenum[b] - 1
-  while first < last and body_dofnum[first] == 0:
-    first += 1
-  while last > first and body_dofnum[last] == 0:
-    last -= 1
-  begin = body_dofadr[first]
-  end = body_dofadr[last] + body_dofnum[last]
+  # A fixed root can contain several independently moving trees.
+  begin, end = _subtree_range(body_dofadr, body_dofnum, b, body_subtreenum[b])
   origin = wp.vec3()
   for offset in range(end - begin):
     i = end - 1 - offset
@@ -345,16 +349,19 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
         pose_sum, motion_sum, com_sum = wp.spatial_vector(), wp.spatial_vector(), wp.spatial_vector()
         root_pose_sum, root_motion_sum, root_com_sum = wp.vec3(), wp.vec3(), wp.vec3()
         end = wp.min(body + body_subtreenum[body], body_start + wp.static(tile_size))
-        for child in range(wp.max(body, body_start), end):
-          index = child - body_start
-          if jnttype == JointType.FREE:
+        if jnttype == JointType.FREE:
+          for child in range(wp.max(body, body_start), end):
+            index = child - body_start
             root_pose_sum += root_poses[index]
             root_motion_sum += root_motions[index]
             root_com_sum += root_coms[index]
-          else:
+        else:
+          anchor = xanchor_in[w, joint]
+          for child in range(wp.max(body, body_start), end):
+            index = child - body_start
             wrench = poses[index]
             force = wp.spatial_bottom(wrench)
-            pose_sum += smooth.transform_force(force, wp.spatial_top(wrench), xanchor_in[w, joint] - positions[index])
+            pose_sum += smooth.transform_force(force, wp.spatial_top(wrench), anchor - positions[index])
             com_sum += coms[index]
             if child > body:
               motion_sum += motions[index]
@@ -394,21 +401,18 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
         body = jnt_bodyid[joint]
         translation, translation_error = wp.vec3(), wp.vec3()
         mass_sum, mass_error = float(0.0), float(0.0)
-        # Sum whole-tree translations directly, compensating geometry and mass sums.
+        # Sum the subtree's geoms in their original order with compensated addition.
+        if wp.static(contact):
+          begin, end = _subtree_range(body_geomadr, body_geomnum, body, body_subtreenum[body])
+          for item in range(begin, end):
+            addend = adj_pos[w, item] - translation_error
+            total = translation + addend
+            translation_error = (total - translation) - addend
+            translation = total
         for child in range(body, body + body_subtreenum[body]):
-          first, count = child, int(1)
-          if wp.static(contact):
-            first = body_geomadr[child]
-            count = body_geomnum[child]
-          for item in range(first, first + count):
-            if wp.static(contact):
-              addend = adj_pos[w, item] - translation_error
-              total = translation + addend
-              translation_error = (total - translation) - addend
-              translation = total
-            else:
-              # Match the body order used to accumulate the cinert COM cotangent.
-              translation += adj_pos[w, item]
+          if wp.static(not contact):
+            # Match the body order used to accumulate the cinert COM cotangent.
+            translation += adj_pos[w, child]
           mass_addend = body_mass[w % body_mass.shape[0], child] - mass_error
           mass_total = mass_sum + mass_addend
           mass_error = (mass_total - mass_sum) - mass_addend

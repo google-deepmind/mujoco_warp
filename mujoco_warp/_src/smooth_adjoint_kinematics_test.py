@@ -61,6 +61,13 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
             <body pos="0 .2 0"><joint axis="0 1 0"/><geom size=".04" mass=".5" contype="0" conaffinity="0"/></body>
             <body pos=".1 .1 0"/>
           </body>
+          <body pos="1 0 0">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia=".1 .2 .2"/>
+            <body pos=".2 .1 0"><geom size=".03" mass=".1" contype="0" conaffinity="0"/></body>
+            <body pos=".1 .2 0"/>
+          </body>
+          <body pos="2 0 0"><freejoint/><inertial pos="0 0 0" mass="1" diaginertia=".1 .2 .2"/></body>
         </worldbody>
       </mujoco>
       """,
