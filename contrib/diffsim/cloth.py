@@ -63,7 +63,7 @@ def _update(
   qvel_out[w, dof] -= rate * gradient[w, dof]
 
 
-def optimize(size=8, steps=100, iterations=20, timestep=0.001, view=False):
+def optimize(size=8, steps=100, iterations=20, timestep=0.001, view=False, graph=True):
   """Optimizes a free cloth's launch velocities and returns the terminal loss history."""
   model = mujoco.MjModel.from_xml_string(f"""
     <mujoco>
@@ -91,19 +91,41 @@ def optimize(size=8, steps=100, iterations=20, timestep=0.001, view=False):
   target_device = wp.array(target, dtype=wp.vec3)
   loss = wp.zeros(1, requires_grad=True)
   rate = 0.25 * model.nflexvert / (steps * timestep) ** 2
+
+  def rollout():
+    for before, after in zip(states, states[1:]):
+      mjw.step(m, before, after)
+    wp.launch(
+      _loss,
+      dim=1,
+      inputs=[m.body_dofadr, m.flex_vertbodyid, states[-1].qpos, rest_device, target_device, 1 / m.nflexvert],
+      outputs=[loss],
+    )
+
+  # Each iteration uses the same state buffers, with a new initial velocity.
+  with wp.Tape() as tape:
+    rollout()
+  tape.backward(loss)
+
+  def replay():
+    tape.zero()
+    rollout()
+    tape.backward(loss)
+
+  captured = None
+  if graph and iterations > 0 and wp.get_device().is_cuda:
+    wp.synchronize()
+    with wp.ScopedCapture() as capture:
+      replay()
+    captured = capture.graph
+
   history = []
   for iteration in range(iterations + 1):
-    loss.zero_()
-    with wp.Tape() as tape:
-      for before, after in zip(states, states[1:]):
-        mjw.step(m, before, after)
-      wp.launch(
-        _loss,
-        dim=1,
-        inputs=[m.body_dofadr, m.flex_vertbodyid, states[-1].qpos, rest_device, target_device, 1 / m.nflexvert],
-        outputs=[loss],
-      )
-    tape.backward(loss)
+    if iteration:
+      if captured is None:
+        replay()
+      else:
+        wp.capture_launch(captured)
     value = float(loss.numpy()[0])
     history.append(value)
     print(f"Iteration {iteration:3d}: loss={value:.8f}")
@@ -111,7 +133,6 @@ def optimize(size=8, steps=100, iterations=20, timestep=0.001, view=False):
       raise RuntimeError("The rollout became non-finite; reduce the Euler timestep or learning rate.")
     if iteration < iterations:
       wp.launch(_update, dim=states[0].qvel.shape, inputs=[states[0].qvel.grad, rate], outputs=[states[0].qvel])
-    tape.zero()
   if view:
     import time
 
@@ -139,10 +160,13 @@ if __name__ == "__main__":
   parser.add_argument("--device", default=None)
   parser.add_argument("--kernel-cache-dir", default=None)
   parser.add_argument("--view", action="store_true")
+  parser.add_argument(
+    "--graph", action=argparse.BooleanOptionalAction, default=True, help="capture the rollout and backward on CUDA"
+  )
   args = parser.parse_args()
   if args.kernel_cache_dir:
     wp.config.kernel_cache_dir = args.kernel_cache_dir
   wp.init()
   if args.device:
     wp.set_device(args.device)
-  optimize(args.size, args.steps, args.iterations, args.timestep, args.view)
+  optimize(args.size, args.steps, args.iterations, args.timestep, args.view, args.graph)

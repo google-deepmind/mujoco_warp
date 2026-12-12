@@ -16,6 +16,7 @@
 
 import _rollout
 import bounce
+import cloth
 import mujoco
 import numpy as np
 import warp as wp
@@ -24,7 +25,15 @@ from absl.testing import parameterized
 
 
 class RolloutTest(parameterized.TestCase):
-  """Checkpoint replay and the terminal loss agree with short free-flight trajectories."""
+  """Retained and checkpointed demo rollouts reuse the recorded operations."""
+
+  def test_cloth_replay(self):
+    """Repeated updates use the latest velocity in both eager and captured execution."""
+    eager = cloth.optimize(size=3, steps=8, iterations=3, graph=False)
+    self.assertLess(eager[-1], eager[0])
+    if wp.get_device().is_cuda:
+      captured = cloth.optimize(size=3, steps=8, iterations=3, graph=True)
+      np.testing.assert_allclose(captured, eager, rtol=1e-5, atol=1e-6)
 
   @parameterized.product(nworld=(1, 2), capture=(False, True))
   def test_checkpoint_gradients(self, nworld, capture):
