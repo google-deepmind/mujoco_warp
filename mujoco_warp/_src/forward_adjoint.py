@@ -427,12 +427,15 @@ def _integration_solve_block(size: int):
     block = wp.tile_load_indexed(qderiv[worldid], idx, shape=(area,), storage="shared")
     factor = wp.tile_reshape(block, (size, size))
     wp.tile_cholesky_inplace(factor, fill_mode="upper")
-    rhs = wp.tile_load(Ma[worldid], shape=(size,), offset=(start,))
-    acc = wp.tile_cholesky_solve(factor, rhs, fill_mode="upper")
-    wp.tile_store(qacc_advance_out[worldid], acc, offset=(start,))
-    bar = wp.tile_load(adj_qacc[worldid], shape=(size,), offset=(start,))
-    y = wp.tile_cholesky_solve(factor, bar, fill_mode="upper")
-    wp.tile_store(y_out[worldid], y, offset=(start,))
+    # Keep each right-hand side contiguous and solve both columns in one substitution.
+    rhs = wp.tile_empty(shape=(2, size), dtype=float, storage="shared")
+    wp.tile_assign(rhs, wp.tile_load(Ma, shape=(1, size), offset=(worldid, start), bounds_check=False), offset=(0, 0))
+    wp.tile_assign(rhs, wp.tile_load(adj_qacc, shape=(1, size), offset=(worldid, start), bounds_check=False), offset=(1, 0))
+    wp.tile_cholesky_solve_inplace(factor, wp.tile_transpose(rhs), fill_mode="upper")
+    acc = wp.tile_view(rhs, shape=(1, size), offset=(0, 0))
+    y = wp.tile_view(rhs, shape=(1, size), offset=(1, 0))
+    wp.tile_store(qacc_advance_out, acc, offset=(worldid, start), bounds_check=False)
+    wp.tile_store(y_out, y, offset=(worldid, start), bounds_check=False)
 
   return kernel
 

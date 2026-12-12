@@ -37,15 +37,16 @@ class ForwardAdjointTest(parameterized.TestCase):
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
 
-  @parameterized.product(nworld=(1, 2), mixed=(False, True))
-  def test_integration_solve(self, nworld, mixed):
+  @parameterized.product(nworld=(1, 2), layout=((7, False), (7, True), (35, False)))
+  def test_integration_solve(self, nworld, layout):
     """Two independent right-hand sides use one factor, including across multiple blocks."""
+    size, mixed = layout
     link = '<body pos=".12 0 0"><joint armature=".5"/><geom size=".04" mass=".3" contype="0" conaffinity="0"/>'
     _, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
         <worldbody>
-          <replicate count="2" offset="0 0 1">{link * 7}{"</body>" * 7}</replicate>
+          <replicate count="2" offset="0 0 1">{link * size}{"</body>" * size}</replicate>
           {link + "</body>" if mixed else ""}
         </worldbody>
       </mujoco>
@@ -69,6 +70,12 @@ class ForwardAdjointTest(parameterized.TestCase):
     bc.qacc_advance.fill_(wp.inf)
     bc.y_remap.fill_(wp.inf)
     forward_adjoint._integration_solve(m, d, rhs, bar, bc)
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as capture:
+        forward_adjoint._integration_solve(m, d, rhs, bar, bc)
+      bc.qacc_advance.fill_(wp.inf)
+      bc.y_remap.fill_(wp.inf)
+      wp.capture_launch(capture.graph)
     for actual, expected in ((bc.qacc_advance, expected_acc), (bc.y_remap, expected_y)):
       self.assertTrue(np.isfinite(actual.numpy()).all())
       np.testing.assert_array_equal(actual.numpy(), expected.numpy())
