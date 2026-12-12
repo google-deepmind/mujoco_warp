@@ -23,7 +23,6 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
-import scipy.spatial.transform as st
 import warp as wp
 
 import mujoco_warp as mjw
@@ -452,6 +451,7 @@ def _contact_rollouts(visualizer, result):
 
 def _author_animation(visualizer, stage, groups, records, offsets, frame_count):
   """Computes poses with MJWarp, then authors two array attributes per group."""
+  import scipy.spatial.transform as st
   from pxr import Vt
 
   world_count = visualizer.rollouts[0][0].shape[0]
