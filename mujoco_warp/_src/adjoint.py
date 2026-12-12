@@ -20,6 +20,7 @@ reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^
 """
 
 import dataclasses
+import functools
 import weakref
 from typing import Any
 
@@ -879,17 +880,23 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
 
 
 @event_scope
-def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data):
+def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data, *, checkpoint: bool = False):
   """Computes the step adjoint after support validation."""
   _reset_backward_context(m, d_out, bc)
   d_bwd = step_backward_scratch(m, d, d_out, bc)
-  forward_adjoint.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
+  if any(getattr(d_out, name).grad is not None for name in _KINEMATICS_OUT_FIELDS):
+    forward_adjoint.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
+  else:
+    bc.adj_qpos.zero_()
+    if m.nmocap:
+      bc.adj_mocap_pos.zero_()
+      bc.adj_mocap_quat.zero_()
   # Combine direct tendon outputs with residual cotangents before the single geometry reverse.
   # Residual writeback subtracts these buffers, so direct output seeds enter with a minus sign.
   for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
     if field.grad is not None:
       wp.launch(adjoint_util.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
-  _, _, adj_qacc = forward_adjoint.advance_backward(m, d_out, d_bwd, bc)
+  _, _, adj_qacc = forward_adjoint.advance_backward(m, d_out, d_bwd, bc, checkpoint=checkpoint)
   _forward_backward_ift(m, d, d_out, d_bwd, adj_qacc, bc)
   _write_input_adjoints(d, bc)
   _write_user_adjoints(d, d_out, bc)
@@ -940,4 +947,40 @@ diff.register_adjoint(
   model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
   supported=_fwd_kinematics_supported,
   context=get_backward_context,
+)
+
+
+def can_replay_step(m: Model) -> bool:
+  """Whether the demo checkpoints contain all state needed by the rigid step adjoint."""
+  return not (
+    m.na
+    or m.ntendon
+    or m.nflex
+    or m.nmocap
+    or m.nhistory
+    or m.opt.disableflags & DisableBit.WARMSTART
+    or not m.opt.run_collision_detection
+  )
+
+
+def _checkpoint_step(m: Model, d: Data, d_out: Data):
+  """Rebuild the caches for an already integrated rigid step.
+
+  The caller restores d_out.qpos, d_out.qvel and d_out.qacc, and enables the needed
+  gradients. Only those outputs and the caches read by the step adjoint are valid.
+  """
+  if not can_replay_step(m):
+    raise NotImplementedError("Incomplete state for checkpoint replay. Replay the full step instead.")
+  # Build the Jacobians and inertias at the input state without overwriting the
+  # next state used by the loss. Unconstrained solves may need the mass factor.
+  replay = dataclasses.replace(d_out, qpos=d.qpos, qvel=d.qvel, ctrl=d.ctrl, eq_active=d.eq_active, time=d.time)
+  forward.fwd_position(m, replay, factorize=not d_out.njmax)
+  forward.fwd_velocity(m, replay)
+  forward.fwd_actuation(m, replay)
+  d_out.island_order = replay.island_order
+
+
+checkpoint_step = diff._wrap(
+  _checkpoint_step,
+  explicit_rule=dataclasses.replace(diff.RULES["step"], backward=functools.partial(step_backward, checkpoint=True)),
 )

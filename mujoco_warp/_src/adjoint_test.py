@@ -447,6 +447,70 @@ class ContextTest(parameterized.TestCase):
     np.testing.assert_allclose(batch.qpos.grad.numpy()[:, 0], [3.0, -4.0], rtol=1e-5, atol=1e-5)
 
   @parameterized.parameters(1, 2)
+  def test_checkpoint_requires_warmstart(self, nworld):
+    mjm, m, d = _slider(nworld)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    self.assertTrue(adjoint.can_replay_step(m))
+    m.opt.disableflags |= mjw.DisableBit.WARMSTART
+    self.assertFalse(adjoint.can_replay_step(m))
+    with self.assertRaisesRegex(NotImplementedError, "Incomplete state"):
+      adjoint.checkpoint_step(m, d, out)
+
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), contact=(False, True))
+  def test_checkpoint_step(self, nworld, integrator, contact):
+    """The checkpoint adjoint needs neither Newton's saved RHS nor a new solve."""
+    kwargs = dict(nworld=nworld, nconmax=4 if contact else 0, njmax=16 if contact else 0)
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" integrator="{integrator}" timestep=".005" cone="pyramidal"/>
+        <worldbody>
+          {'<geom type="plane" size="1 1 .1"/>' if contact else ""}
+          <body pos="0 0 .09">
+            <joint type="free" damping=".05"/>
+            <geom size=".1" mass=".7"/>
+            <inertial pos=".02 -.01 0" diaginertia=".02 .03 .04" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      **kwargs,
+    )
+    self.assertTrue(adjoint.can_replay_step(m))
+    rng = np.random.default_rng(19)
+    d.qvel.assign(rng.normal(size=d.qvel.shape).astype(np.float32) * 0.2)
+    out = mjw.make_data(mjm, **kwargs)
+    m.dof_armature.requires_grad = True
+    m.dof_damping.requires_grad = True
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    seeds = [wp.array(rng.normal(size=x.shape), dtype=float) for x in (out.qpos, out.qvel)]
+    tape.backward(grads=dict(zip((out.qpos, out.qvel), seeds)))
+    inputs = (d.qpos, d.qvel, m.dof_armature, m.dof_damping)
+    expected = [x.grad.numpy().copy() for x in inputs]
+    tape.zero()
+
+    replay = mjw.make_data(mjm, **kwargs)
+    wp.copy(replay.qpos, out.qpos)
+    wp.copy(replay.qvel, out.qvel)
+    wp.copy(replay.qacc, out.qacc_warmstart)
+    replay.qpos.requires_grad = replay.qvel.requires_grad = True
+    replay.efc.Ma.fill_(wp.nan)
+    replay.solver_niter.fill_(-1)
+    with wp.Tape() as replay_tape:
+      adjoint.checkpoint_step(m, d, replay)
+    replay_tape.backward(grads=dict(zip((replay.qpos, replay.qvel), seeds)))
+    self.assertIsNone(replay.xpos.grad)
+    np.testing.assert_array_equal(replay.solver_niter.numpy(), -1)
+    self.assertTrue(np.isnan(replay.efc.Ma.numpy()).all())
+    for field in ("qpos", "qvel", "qacc"):
+      np.testing.assert_array_equal(getattr(replay, field).numpy(), getattr(out, field).numpy())
+    for x, reference in zip(inputs, expected):
+      np.testing.assert_allclose(x.grad.numpy(), reference, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qvel.grad.numpy()))
+
+  @parameterized.parameters(1, 2)
   def test_checkpoint_replay(self, nworld):
     """One recorded step differentiates a sequence of restored states, also in a CUDA graph."""
     mjm, _, m, d = test_data.fixture(
