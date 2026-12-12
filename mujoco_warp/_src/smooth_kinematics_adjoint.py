@@ -157,17 +157,22 @@ def _build_ceff(
   ceff_out: wp.array2d[wp.vec3],
 ):
   w, b = wp.tid()
+  if b == 0 or body_rootid[b] != b:
+    return
+  # DOFs are contiguous in subtree order. The root itself and the last body
+  # can be fixed, and a fixed root can contain several independently moving trees.
+  first = b
+  last = b + body_subtreenum[b] - 1
+  while first < last and body_dofnum[first] == 0:
+    first += 1
+  while last > first and body_dofnum[last] == 0:
+    last -= 1
+  begin = body_dofadr[first]
+  end = body_dofadr[last] + body_dofnum[last]
   origin = wp.vec3()
-  if b > 0 and body_rootid[b] == b:
-    count = body_subtreenum[b]
-    # Preserve the reverse DOF accumulation order within this root's subtree.
-    for index in range(count):
-      body = b + count - 1 - index
-      start, num = body_dofadr[body], body_dofnum[body]
-      for offset in range(num):
-        i = start + num - 1 - offset
-        cdof_bar = adj_cdof[w, i]
-        origin += wp.cross(wp.spatial_top(cdof_in[w, i]), wp.spatial_bottom(cdof_bar))
+  for offset in range(end - begin):
+    i = end - 1 - offset
+    origin += wp.cross(wp.spatial_top(cdof_in[w, i]), wp.spatial_bottom(adj_cdof[w, i]))
   ceff_out[w, b] = adj_subtree_com[w, b] - origin
 
 
@@ -446,7 +451,7 @@ def kinematics_qpos_vjp(
   """Maps pose, CDOF and root-COM cotangents to qpos, with model and mocap inputs fixed.
 
   Contact selects geometry poses; otherwise poses are body-inertial frames.
-  Adds to adj_qpos and overwrites adj_dof and ceff.
+  Adds to adj_qpos and overwrites adj_dof and the root entries of ceff.
   """
   wp.launch(
     _build_ceff,
