@@ -82,6 +82,12 @@ class CheckVersionTest(parameterized.TestCase):
     with mock.patch("importlib.metadata.version", return_value=installed_version):
       self.assertEqual(util_pkg.check_version(spec), expected)
 
+  def test_check_version_given(self):
+    """A given version takes the place of the installed distribution's."""
+    with mock.patch("importlib.metadata.version", return_value="1.0.0"):
+      self.assertTrue(util_pkg.check_version("pkg>=2.0.0.dev5", installed="2.0.0.dev7"))
+      self.assertFalse(util_pkg.check_version("pkg>=2.0.0.dev5", installed="2.0.0.dev0"))
+
   @parameterized.parameters(
     "numpy",  # no operator
     ">=1.0.0",  # no package name
@@ -105,6 +111,41 @@ class CheckVersionTest(parameterized.TestCase):
     ):
       self.assertTrue(util_pkg.check_version("pkg>=1.5.0"))
       self.assertFalse(util_pkg.check_version("pkg>=3.0.0"))
+
+  @parameterized.parameters(
+    ("mujoco", "mujoco-core"),
+    ("mujoco-core", "mujoco"),
+  )
+  def test_check_version_mujoco_dist_alias(self, package, installed_dist):
+    """Test that mujoco and mujoco-core resolve to whichever distribution is installed."""
+
+    def version(name):
+      if name != installed_dist:
+        raise importlib.metadata.PackageNotFoundError(name)
+      return "4.0.1.dev100"
+
+    fake_module = mock.MagicMock()
+    fake_module.__version__ = "4.0.1"  # mujoco.__version__ has no dev suffix
+    with (
+      mock.patch("importlib.metadata.version", side_effect=version),
+      mock.patch("importlib.import_module", return_value=fake_module),
+    ):
+      self.assertTrue(util_pkg.check_version(f"{package}>=4.0.1.dev100"))
+      self.assertFalse(util_pkg.check_version(f"{package}>=4.0.1.dev200"))
+
+  def test_check_version_mujoco_core_fallback_module(self):
+    """Test that the __version__ fallback for mujoco-core imports the mujoco module."""
+    fake_module = mock.MagicMock()
+    fake_module.__version__ = "4.0.1"
+    with (
+      mock.patch(
+        "importlib.metadata.version",
+        side_effect=importlib.metadata.PackageNotFoundError("mujoco-core"),
+      ),
+      mock.patch("importlib.import_module", return_value=fake_module) as import_module,
+    ):
+      self.assertTrue(util_pkg.check_version("mujoco-core>=4.0.0"))
+      import_module.assert_called_once_with("mujoco")
 
   def test_check_version_package_not_found(self):
     """Test that PackageNotFoundError is raised when both lookups fail."""

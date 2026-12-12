@@ -21,6 +21,7 @@ from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import contact_params
 from mujoco_warp._src.collision_core import geom_collision_pair
+from mujoco_warp._src.collision_core import hillclimb_hull
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_primitive_core import box_box
 from mujoco_warp._src.collision_primitive_core import capsule_box
@@ -42,6 +43,7 @@ from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import vec5
+from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
@@ -49,230 +51,148 @@ wp.set_module_options({"enable_backward": False})
 
 
 @wp.func
-def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom) -> Tuple[wp.vec4, mat43, wp.vec3]:
-  """Core contact geometry calculation for plane-convex collision.
+def _area4(
+  # In:
+  vert: wp.array[wp.vec3],
+  vertadr: int,
+  polyvert: wp.array[int],
+  face_vertadr: int,
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+) -> float:
+  """Returns the area of a quadrilateral on a mesh polygon."""
+  va = vert[vertadr + polyvert[face_vertadr + a]]
+  vb = vert[vertadr + polyvert[face_vertadr + b]]
+  vc = vert[vertadr + polyvert[face_vertadr + c]]
+  vd = vert[vertadr + polyvert[face_vertadr + d]]
+  return 0.5 * wp.length(wp.cross(va - vc, vb - vd))
 
-  Args:
-    plane_normal: Normal vector of the plane.
-    plane_pos: Position point on the plane.
-    convex: Convex geometry object containing position, rotation, and mesh data.
 
-  Returns:
-    - Vector of contact distances (MJ_MAXVAL for unpopulated contacts).
-    - Matrix of contact positions (one per row).
-    - Matrix of contact normal vectors (one per row).
-  """
-  _HUGE_VAL = 1e6
+@wp.func
+def _hull4(
+  # In:
+  vert: wp.array[wp.vec3],
+  vertadr: int,
+  polyvert: wp.array[int],
+  face_vertadr: int,
+  nhull: int,
+  a: int,
+) -> Tuple[int, wp.vec4i]:
+  """Prunes a convex polygon to at most four vertices, keeping anchor `a` (MuJoCo's hull4f)."""
+  b = (a + 1) % nhull
+  c = (a + 2) % nhull
+  d = (a + 3) % nhull
+  res = wp.vec4i(a, b, c, d)
+  if nhull <= 4:
+    return nhull, res
 
+  m = _area4(vert, vertadr, polyvert, face_vertadr, a, b, c, d)
+  while True:
+    d_next = (d + 1) % nhull
+    m_next = _area4(vert, vertadr, polyvert, face_vertadr, a, b, c, d_next)
+    if m_next <= m:
+      break
+    d = d_next
+    m = m_next
+    res = wp.vec4i(a, b, c, d)
+    while True:
+      c_next = (c + 1) % nhull
+      m_next = _area4(vert, vertadr, polyvert, face_vertadr, a, b, c_next, d)
+      if m_next <= m:
+        break
+      c = c_next
+      m = m_next
+      res = wp.vec4i(a, b, c, d)
+    while True:
+      b_next = (b + 1) % nhull
+      m_next = _area4(vert, vertadr, polyvert, face_vertadr, a, b_next, c, d)
+      if m_next <= m:
+        break
+      b = b_next
+      m = m_next
+      res = wp.vec4i(a, b, c, d)
+  return 4, res
+
+
+@wp.func
+def plane_convex(plane_normal: wp.vec3, plane_pos: wp.vec3, convex: Geom, margin: float) -> Tuple[wp.vec4, mat43, wp.vec3]:
+  """Core contact geometry calculation for plane-convex collision."""
   contact_dist = wp.vec4(MJ_MAXVAL)
   contact_pos = mat43()
-  contact_count = int(0)
 
-  # get points in the convex frame
-  plane_pos_local = wp.transpose(convex.rot) @ (plane_pos - convex.pos)
-  n = wp.transpose(convex.rot) @ plane_normal
+  # Rank support in the mesh frame, independently of the plane's position.
+  local_normal = wp.transpose(convex.rot) @ plane_normal
+  local_dir = -local_normal
+  vertindex = int(-1)
+  max_support = wp.float32(-MJ_MAXVAL)
 
-  # Store indices in vec4
-  indices = wp.vec4i(-1, -1, -1, -1)
-
-  # exhaustive search over all vertices
-  if convex.graphadr == -1 or convex.vertnum < 10:
-    # find first support point (a)
-    max_support = wp.float32(-_HUGE_VAL)
-    a = wp.vec3()
+  if convex.graphadr == -1 or convex.hullvertadr == -1:
     for i in range(convex.vertnum):
-      vert = convex.vert[convex.vertadr + i]
-      support = wp.dot(plane_pos_local - vert, n)
+      support = wp.dot(local_dir, convex.vert[convex.vertadr + i])
       if support > max_support:
         max_support = support
-        indices[0] = i
-        a = vert
-
-    if max_support < 0:
-      return contact_dist, contact_pos, plane_normal
-
-    threshold = max_support - 1e-3
-
-    # find point (b) furthest from a
-    b_dist = wp.float32(-_HUGE_VAL)
-    b = wp.vec3()
-    for i in range(convex.vertnum):
-      vert = convex.vert[convex.vertadr + i]
-      support = wp.dot(plane_pos_local - vert, n)
-      dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-      dist = wp.length_sq(a - vert) + dist_mask
-      if dist > b_dist:
-        indices[1] = i
-        b_dist = dist
-        b = vert
-
-    # find point (c) furthest along axis orthogonal to a-b
-    ab = wp.cross(n, a - b)
-    c_dist = wp.float32(-_HUGE_VAL)
-    c = wp.vec3()
-    for i in range(convex.vertnum):
-      vert = convex.vert[convex.vertadr + i]
-      support = wp.dot(plane_pos_local - vert, n)
-      dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-      ap = a - vert
-      dist = wp.abs(wp.dot(ap, ab)) + dist_mask
-      if dist > c_dist:
-        indices[2] = i
-        c_dist = dist
-        c = vert
-
-    # find point (d) furthest from other triangle edges
-    ac = wp.cross(n, a - c)
-    bc = wp.cross(n, b - c)
-    d_dist = wp.float32(-_HUGE_VAL)
-    for i in range(convex.vertnum):
-      vert = convex.vert[convex.vertadr + i]
-      support = wp.dot(plane_pos_local - vert, n)
-      dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-      ap = a - vert
-      bp = b - vert
-      dist_ap = wp.abs(wp.dot(ap, ac)) + dist_mask
-      dist_bp = wp.abs(wp.dot(bp, bc)) + dist_mask
-      if dist_ap + dist_bp > d_dist:
-        indices[3] = i
-        d_dist = dist_ap + dist_bp
-
+        vertindex = i
   else:
     numvert = convex.graph[convex.graphadr]
-    vert_edgeadr = convex.graphadr + 2
     vert_globalid = convex.graphadr + 2 + numvert
-    edge_localid = convex.graphadr + 2 + 2 * numvert
 
-    # Find support points
-    max_support = wp.float32(-_HUGE_VAL)
+    max_support = wp.dot(local_dir, convex.graphvert[convex.vertadr])
+    imax = hillclimb_hull(convex, local_dir, 0, max_support)
+    vertindex = convex.graph[vert_globalid + imax]
 
-    # hillclimb until no change
-    prev = int(-1)
-    imax = int(0)
+  if vertindex < 0:
+    return contact_dist, contact_pos, plane_normal
 
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        if support > max_support:
-          max_support = support
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
+  v0 = convex.pos + convex.rot @ convex.vert[convex.vertadr + vertindex]
+  dist0 = wp.dot(plane_normal, v0 - plane_pos)
+  contact_dist[0] = dist0
+  contact_pos[0] = v0 - 0.5 * dist0 * plane_normal
 
-    threshold = wp.max(0.0, max_support - 1e-3)
+  # Separated past margin, write_contact drops every contact: skip the incident face.
+  if convex.mesh_polynum <= 0 or dist0 > margin:
+    return contact_dist, contact_pos, plane_normal
 
-    a_dist = wp.float32(-_HUGE_VAL)
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        dist = wp.where(support > threshold, support, -_HUGE_VAL)
-        if dist > a_dist:
-          a_dist = dist
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
-    imax_global = convex.graph[vert_globalid + imax]
-    a = convex.vert[convex.vertadr + imax_global]
-    indices[0] = imax_global
+  # Choose the incident face most anti-aligned with the plane normal.
+  polymapadr = convex.mesh_polymapadr[convex.vertadr + vertindex]
+  polymapnum = convex.mesh_polymapnum[convex.vertadr + vertindex]
 
-    # Find point b (furthest from a)
-    b_dist = wp.float32(-_HUGE_VAL)
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-        dist = wp.length_sq(a - convex.vert[convex.vertadr + idx]) + dist_mask
-        if dist > b_dist:
-          b_dist = dist
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
-    imax_global = convex.graph[vert_globalid + imax]
-    b = convex.vert[convex.vertadr + imax_global]
-    indices[1] = imax_global
+  best_poly = int(-1)
+  best_dot = wp.float32(1.0)
+  for i in range(polymapnum):
+    idx = convex.mesh_polymap[polymapadr + i]
+    pn = convex.mesh_polynormal[convex.mesh_polyadr + idx]
+    ndot = wp.dot(pn, local_normal)
+    if ndot < best_dot:
+      best_dot = ndot
+      best_poly = idx
 
-    # Find point c (furthest along axis orthogonal to a-b)
-    ab = wp.cross(n, a - b)
-    c_dist = wp.float32(-_HUGE_VAL)
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-        ap = a - convex.vert[convex.vertadr + idx]
-        dist = wp.abs(wp.dot(ap, ab)) + dist_mask
-        if dist > c_dist:
-          c_dist = dist
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
-    imax_global = convex.graph[vert_globalid + imax]
-    c = convex.vert[convex.vertadr + imax_global]
-    indices[2] = imax_global
+  if best_poly < 0:
+    return contact_dist, contact_pos, plane_normal
 
-    # Find point d (furthest from other triangle edges)
-    ac = wp.cross(n, a - c)
-    bc = wp.cross(n, b - c)
-    d_dist = wp.float32(-_HUGE_VAL)
-    while True:
-      prev = int(imax)
-      i = int(convex.graph[vert_edgeadr + imax])
-      while convex.graph[edge_localid + i] >= 0:
-        subidx = convex.graph[edge_localid + i]
-        idx = convex.graph[vert_globalid + subidx]
-        support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-        dist_mask = wp.where(support > threshold, 0.0, -_HUGE_VAL)
-        ap = a - convex.vert[convex.vertadr + idx]
-        bp = b - convex.vert[convex.vertadr + idx]
-        dist_ap = wp.abs(wp.dot(ap, ac)) + dist_mask
-        dist_bp = wp.abs(wp.dot(bp, bc)) + dist_mask
-        if dist_ap + dist_bp > d_dist:
-          d_dist = dist_ap + dist_bp
-          imax = int(subidx)
-        i += int(1)
-      if imax == prev:
-        break
-    imax_global = convex.graph[vert_globalid + imax]
-    indices[3] = imax_global
+  face_vertadr = convex.mesh_polyvertadr[convex.mesh_polyadr + best_poly]
+  face_vertnum = convex.mesh_polyvertnum[convex.mesh_polyadr + best_poly]
 
-  # Collect contacts from unique indices
-  for i in range(3, -1, -1):
-    idx = indices[i]
-    count = int(0)
-    for j in range(i + 1):
-      if indices[j] == idx:
-        count = count + 1
+  a = int(0)
+  for i in range(face_vertnum):
+    if convex.mesh_polyvert[face_vertadr + i] == vertindex:
+      a = i
+      break
 
-    # Check if the index is unique (appears exactly once)
-    if count == 1:
-      pos = convex.vert[convex.vertadr + idx]
-      pos = convex.pos + convex.rot @ pos
-      support = wp.dot(plane_pos_local - convex.vert[convex.vertadr + idx], n)
-      dist = -support
-      pos = pos - 0.5 * dist * plane_normal
+  n, indices = _hull4(convex.vert, convex.vertadr, convex.mesh_polyvert, face_vertadr, face_vertnum, a)
 
-      contact_dist[contact_count] = dist
-      contact_pos[contact_count] = pos
-      contact_count = contact_count + 1
+  ncon = int(1)
+  for i in range(1, n):
+    v_idx = convex.mesh_polyvert[face_vertadr + indices[i]]
+    pnt = convex.pos + convex.rot @ convex.vert[convex.vertadr + v_idx]
+    # Match MuJoCo's mesh-center filter; write_contact applies margin + gap.
+    if wp.dot(plane_normal, pnt - convex.pos) > 0.0:
+      continue
+    vdist = wp.dot(plane_normal, pnt - plane_pos)
+    contact_dist[ncon] = vdist
+    contact_pos[ncon] = pnt - 0.5 * vdist * plane_normal
+    ncon += 1
 
   return contact_dist, contact_pos, plane_normal
 
@@ -390,7 +310,9 @@ def sphere_sphere_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contact between two spheres."""
-  dist, pos, normal = sphere_sphere(sphere1.pos, sphere1.size[0], sphere2.pos, sphere2.size[0])
+  dist, pos, normal = sphere_sphere(
+    sphere1.pos, sphere1.size[0], sphere2.pos, sphere2.size[0], sphere1.rot[:, 2], sphere2.rot[:, 2]
+  )
 
   write_contact(
     naconmax_in,
@@ -465,10 +387,9 @@ def sphere_capsule_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates one contact between a sphere and a capsule."""
-  # capsule axis
-  axis = wp.vec3(cap.rot[0, 2], cap.rot[1, 2], cap.rot[2, 2])
-
-  dist, pos, normal = sphere_capsule(sphere.pos, sphere.size[0], cap.pos, axis, cap.size[0], cap.size[1])
+  dist, pos, normal = sphere_capsule(
+    sphere.pos, sphere.rot[:, 2], sphere.size[0], cap.pos, cap.rot[:, 2], cap.size[0], cap.size[1]
+  )
 
   write_contact(
     naconmax_in,
@@ -556,7 +477,6 @@ def capsule_capsule_wrapper(
     cap2_axis,
     cap2.size[0],  # radius2
     cap2.size[1],  # half_length2
-    margin,
   )
 
   for i in range(2):
@@ -871,7 +791,7 @@ def plane_convex_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a plane and a convex object."""
-  dist, pos, normal = plane_convex(plane.normal, plane.pos, convex)
+  dist, pos, normal = plane_convex(plane.normal, plane.pos, convex, margin + gap)
 
   frame = make_frame(normal)
   for i in range(4):
@@ -948,11 +868,13 @@ def sphere_cylinder_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a sphere and a cylinder."""
-  # cylinder axis
-  cylinder_axis = wp.vec3(cylinder.rot[0, 2], cylinder.rot[1, 2], cylinder.rot[2, 2])
+  # sphere and cylinder axes
+  sphere_axis = sphere.rot[:, 2]
+  cylinder_axis = cylinder.rot[:, 2]
 
   dist, pos, normal = sphere_cylinder(
     sphere.pos,
+    sphere_axis,
     sphere.size[0],  # sphere radius
     cylinder.pos,
     cylinder_axis,
@@ -1033,14 +955,11 @@ def plane_cylinder_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between a cylinder and a plane."""
-  # cylinder axis
-  cylinder_axis = wp.vec3(cylinder.rot[0, 2], cylinder.rot[1, 2], cylinder.rot[2, 2])
-
   dist, pos, normal = plane_cylinder(
     plane.normal,
     plane.pos,
     cylinder.pos,
-    cylinder_axis,
+    cylinder.rot,
     cylinder.size[0],  # radius
     cylinder.size[1],  # half_height
   )
@@ -1283,24 +1202,28 @@ def box_box_wrapper(
   nacon_out: wp.array[int],
 ):
   """Calculates contacts between two boxes."""
-  # Call the core function to get contact geometry
-  dist, pos, normal = box_box(
+  # Call the core function to get contact geometry; as in MuJoCo, the collider's acceptance
+  # band is margin + gap
+  ncon, dist, pos, normal = box_box(
     box1.pos,
     box1.rot,
     box1.size,
     box2.pos,
     box2.rot,
     box2.size,
-    margin,
+    margin + gap,
   )
+  if ncon == 0:
+    return
+  frame = make_frame(normal)
 
-  for i in range(8):
+  for i in range(ncon):
     write_contact(
       naconmax_in,
       i,
       dist[i],
       pos[i],
-      make_frame(normal[i]),
+      frame,
       margin,
       gap,
       condim,
@@ -1354,11 +1277,12 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
   @wp.kernel(module="unique", enable_backward=False)
   def primitive_narrowphase(
     # Model:
+    opt_fricmix: int,
+    opt_solmix: int,
     geom_type: wp.array[int],
     geom_condim: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_priority: wp.array[int],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
     geom_size: wp.array2d[wp.vec3],
@@ -1369,8 +1293,12 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     mesh_vertadr: wp.array[int],
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
     mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
@@ -1388,9 +1316,10 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     pair_gap: wp.array2d[float],
     pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
+    mesh_graphvert: wp.array[wp.vec3],
     # Data in:
     geom_xpos_in: wp.array2d[wp.vec3],
-    geom_xmat_in: wp.array2d[wp.mat33],
+    geom_xquat_in: wp.array2d[wp.quat],
     naconmax_in: int,
     ncollision_in: wp.array[int],
     # In:
@@ -1424,9 +1353,10 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
     worldid = collision_worldid_in[tid]
 
     _, margin, gap, condim, friction, solref, solreffriction, solimp, adhesion = contact_params(
+      opt_fricmix,
+      opt_solmix,
       geom_condim,
       geom_priority,
-      geom_solmix,
       geom_solref,
       geom_solimp,
       geom_friction,
@@ -1454,8 +1384,12 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
       mesh_vertadr,
       mesh_vertnum,
       mesh_graphadr,
+      mesh_hullvertadr,
       mesh_vert,
       mesh_graph,
+      mesh_hullblk,
+      mesh_hulledge_vert,
+      mesh_hulledge_id,
       mesh_polynum,
       mesh_polyadr,
       mesh_polynormal,
@@ -1465,8 +1399,9 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
       mesh_polymapadr,
       mesh_polymapnum,
       mesh_polymap,
+      mesh_graphvert,
       geom_xpos_in,
-      geom_xmat_in,
+      geom_xquat_in,
       geoms,
       worldid,
     )
@@ -1513,10 +1448,6 @@ def _primitive_narrowphase(primitive_collisions_types, primitive_collisions_func
   return primitive_narrowphase
 
 
-_PRIMITIVE_COLLISION_TYPES = []
-_PRIMITIVE_COLLISION_FUNC = []
-
-
 @event_scope
 def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
   """Runs collision detection on primitive geom pairs discovered during broadphase.
@@ -1536,23 +1467,28 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
   # TODO(team): keep the overhead of this small - not launching anything
   # for pair types without collisions, as well as updating the launch dimensions.
 
+  # the pair types are computed per call (rather than accumulated globally) so
+  # that pair types of one model do not leak into the kernels of other models
+  primitive_collision_types = []
+  primitive_collision_func = []
   for types, func in _PRIMITIVE_COLLISIONS.items():
     if types not in collision_table:
       continue
     idx = upper_trid_index(len(GeomType), types[0].value, types[1].value)
-    if m.geom_pair_type_count[idx] and types not in _PRIMITIVE_COLLISION_TYPES:
-      _PRIMITIVE_COLLISION_TYPES.append(types)
-      _PRIMITIVE_COLLISION_FUNC.append(func)
+    if m.geom_pair_type_count[idx]:
+      primitive_collision_types.append(types)
+      primitive_collision_func.append(func)
 
   wp.launch(
-    _primitive_narrowphase(_PRIMITIVE_COLLISION_TYPES, _PRIMITIVE_COLLISION_FUNC),
+    _primitive_narrowphase(primitive_collision_types, primitive_collision_func),
     dim=d.naconmax,
     inputs=[
+      m.opt.fricmix,
+      m.opt.solmix,
       m.geom_type,
       m.geom_condim,
       m.geom_dataid,
       m.geom_priority,
-      m.geom_solmix,
       m.geom_solref,
       m.geom_solimp,
       m.geom_size,
@@ -1563,8 +1499,12 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       m.mesh_vertadr,
       m.mesh_vertnum,
       m.mesh_graphadr,
+      m.mesh_hullvertadr,
       m.mesh_vert,
       m.mesh_graph,
+      m.mesh_hullblk,
+      m.mesh_hulledge_vert,
+      m.mesh_hulledge_id,
       m.mesh_polynum,
       m.mesh_polyadr,
       m.mesh_polynormal,
@@ -1582,8 +1522,9 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       m.pair_gap,
       m.pair_adhesion,
       m.pair_friction,
+      m.mesh_graphvert,
       d.geom_xpos,
-      d.geom_xmat,
+      d.geom_xquat,
       d.naconmax,
       d.ncollision,
       ctx.collision_pair,

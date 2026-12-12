@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for sphere_triangle collision primitive."""
+"""Tests for collision primitives and their witnesses."""
 
 import numpy as np
 import warp as wp
@@ -20,9 +20,23 @@ from absl.testing import parameterized
 
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src.collision_primitive_core import sphere_triangle
+from mujoco_warp._src.types import MJ_MAXVAL
+from mujoco_warp._src.types import mat23
+from mujoco_warp._src.types import mat83
+from mujoco_warp._src.types import vec8
+from mujoco_warp._src.types import vec8i
 
 
-@wp.kernel
+def _rot(axis: int, angle_deg: float) -> np.ndarray:
+  """Returns the rotation matrix for angle_deg about coordinate axis."""
+  c, s = np.cos(np.deg2rad(angle_deg)), np.sin(np.deg2rad(angle_deg))
+  i, j = (axis + 1) % 3, (axis + 2) % 3
+  rot = np.eye(3)
+  rot[i, i], rot[i, j], rot[j, i], rot[j, j] = c, -s, s, c
+  return rot
+
+
+@wp.kernel(enable_backward=False)
 def sphere_triangle_kernel(
   # In:
   sphere_pos: wp.vec3,
@@ -165,6 +179,19 @@ class SphereTriangleTest(parameterized.TestCase):
     np.testing.assert_allclose(normal, [1.0, 0.0, 0.0], atol=1e-6)
     np.testing.assert_allclose(pos, [0.55, 0.33, 0.0], atol=1e-6)
 
+  def test_sphere_center_near_triangle(self):
+    """A tiny nonzero center-to-triangle distance keeps the triangle normal, as in MuJoCo C."""
+    t1 = np.array([0.0, 0.0, 0.0])
+    t2 = np.array([1.0, 0.0, 0.0])
+    t3 = np.array([0.5, 1.0, 0.0])
+    sphere_pos = np.array([0.5, 0.33, 5.0e-8])
+
+    dist, pos, normal = self._run_sphere_triangle(sphere_pos, 0.1, t1, t2, t3, 0.0)
+
+    np.testing.assert_allclose(dist, -0.1, atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, 0.0, -1.0], atol=1e-6)
+    np.testing.assert_allclose(pos, [0.5, 0.33, -0.05], atol=1e-6)
+
   @parameterized.parameters(
     (np.array([0.5, 0.33, 0.5]),),  # rejected by the plane-distance test
     (np.array([0.5, -0.5, 0.0]),),  # in-plane, rejected by the nearest-point test
@@ -179,8 +206,31 @@ class SphereTriangleTest(parameterized.TestCase):
 
     self.assertEqual(dist, collision_primitive_core.MJ_MAXVAL)
 
+  def test_sphere_degenerate_triangle(self):
+    """Degenerate (collinear and coincident) triangles return exact distance, no NaNs."""
+    # collinear triangle along x in [0, 1]
+    t1 = np.array([0.0, 0.0, 0.0])
+    t2 = np.array([0.5, 0.0, 0.0])
+    t3 = np.array([1.0, 0.0, 0.0])
 
-@wp.kernel
+    # far sphere: must not produce a phantom contact
+    dist, _, _ = self._run_sphere_triangle(np.array([0.5, 0.5, 0.0]), 0.1, t1, t2, t3, 0.0, margin=0.01)
+    self.assertEqual(dist, collision_primitive_core.MJ_MAXVAL)
+
+    # near sphere: distance to segment [0, 1] on x-axis
+    dist, pos, normal = self._run_sphere_triangle(np.array([0.5, 0.08, 0.0]), 0.1, t1, t2, t3, 0.0, margin=0.01)
+    np.testing.assert_allclose(dist, -0.02, atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, -1.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(pos, [0.5, -0.01, 0.0], atol=1e-6)
+
+    # coincident first two vertices (t1 == t2): tri_weights must not divide 0/0
+    dist, pos, normal = self._run_sphere_triangle(np.array([0.5, 0.08, 0.0]), 0.1, t1, t1, t3, 0.0, margin=0.01)
+    self.assertTrue(np.isfinite(dist))
+    np.testing.assert_allclose(dist, -0.02, atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, -1.0, 0.0], atol=1e-6)
+
+
+@wp.kernel(enable_backward=False)
 def box_triangle_kernel(
   # In:
   box_pos: wp.vec3,
@@ -191,15 +241,113 @@ def box_triangle_kernel(
   t3: wp.vec3,
   tri_radius: float,
   margin: float,
+  nbr_mask: int,
+  nbr0: wp.vec3,
+  nbr1: wp.vec3,
+  nbr2: wp.vec3,
   # Out:
-  dist_out: wp.array[collision_primitive_core.vec11],
-  pos_out: wp.array[collision_primitive_core.mat113],
-  normal_out: wp.array[collision_primitive_core.mat113],
+  ncon_out: wp.array[int],
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
 ):
-  dist, pos, normal = collision_primitive_core.box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius, margin)
-  dist_out[0] = dist
-  pos_out[0] = pos
-  normal_out[0] = normal
+  # same sequence as collision_flex: SAT, then the regime 2 manifold or every candidate of the
+  # separated regime (3 vertices, 8 corners, 9 edge pairs with up to 2 contacts each)
+  box_rot_t = wp.transpose(box_rot)
+  v0 = box_rot_t @ (t1 - box_pos)
+  v1 = box_rot_t @ (t2 - box_pos)
+  v2 = box_rot_t @ (t3 - box_pos)
+
+  separated, regime2, valid_tri, plane_straddles, touch, best_gap, best_axis, best_kind, best_idx = (
+    collision_primitive_core.box_triangle_sat(v0, v1, v2, box_size, tri_radius, margin, nbr_mask)
+  )
+  cnt = int(0)
+  if separated:
+    ncon_out[0] = cnt
+    return
+
+  if regime2:
+    ncon, r2_d, r2_p, r2_n = collision_primitive_core.box_triangle_regime2(
+      v0, v1, v2, t1, t2, t3, box_pos, box_rot, box_size, tri_radius, margin, touch, best_gap, best_axis, best_kind, best_idx
+    )
+    for i in range(ncon):
+      dist_out[cnt] = r2_d[i]
+      pos_out[cnt] = r2_p[i]
+      normal_out[cnt] = r2_n
+      cnt += 1
+    ncon_out[0] = cnt
+    return
+
+  rbound = tri_radius + margin
+  for i in range(3):
+    v_i = v0 if i == 0 else (v1 if i == 1 else v2)
+    t_i = t1 if i == 0 else (t2 if i == 1 else t3)
+    d, p, n = collision_primitive_core.box_triangle_vertex(v_i, t_i, box_rot, box_size, tri_radius, rbound)
+    if d < MJ_MAXVAL:
+      dist_out[cnt] = d
+      pos_out[cnt] = p
+      normal_out[cnt] = n
+      cnt += 1
+
+  for i in range(8):
+    d, p, n = collision_primitive_core.box_triangle_corner(i, box_pos, box_rot, box_size, v0, v1, v2, tri_radius, rbound)
+    if d < MJ_MAXVAL:
+      dist_out[cnt] = d
+      pos_out[cnt] = p
+      normal_out[cnt] = n
+      cnt += 1
+
+  for ak in range(9):
+    a = ak // 3
+    k = ak % 3
+    has_nbr = (nbr_mask & (1 << k)) != 0
+    nbr_k = nbr0 if k == 0 else (nbr1 if k == 1 else nbr2)
+    n_e, ed, ep, en = collision_primitive_core.box_triangle_edge_pair(
+      a,
+      k,
+      box_pos,
+      box_rot,
+      box_rot_t,
+      box_size,
+      v0,
+      v1,
+      v2,
+      tri_radius,
+      rbound,
+      touch,
+      valid_tri,
+      plane_straddles,
+      has_nbr,
+      nbr_k,
+    )
+    for m in range(n_e):
+      dist_out[cnt] = ed[m]
+      pos_out[cnt] = ep[m]
+      normal_out[cnt] = en[m]
+      cnt += 1
+
+  ncon_out[0] = cnt
+
+
+# most candidates of the separated regime: 3 vertices, 8 corners and 9 edge pairs with 2 contacts
+_BOX_TRIANGLE_MAXCON = 29
+
+_SQRT2 = np.sqrt(2.0)
+_COS20, _SIN20 = np.cos(np.deg2rad(20.0)), np.sin(np.deg2rad(20.0))
+
+# large triangle in the plane z = 0
+_TRI_GROUND = [[-3.0, -3.0, 0.0], [3.0, -3.0, 0.0], [0.0, 3.0, 0.0]]
+
+# triangle in the plane x + y = 0.22: the edge (0.4, 0.2, z) of a box of size (0.4, 0.2, 0.3)
+# pierces it 0.38 / sqrt(2) deep, the deepest corner (0.4, 0.2, 0.3) is not under the triangle,
+# and the only corner that is, (0.4, -0.2, 0.3), is 0.02 / sqrt(2) on the near side; the part
+# of the piercing edge under the triangle is centered at z = _Z_PIERCED
+_TRI_PIERCED_BY_EDGE = np.array([[0.16, 0.06, -0.2], [-0.09, 0.31, 0.15], [0.56, -0.34, 0.38]])
+_Z_PIERCED = 0.5 * (-0.1275 + 0.15 + 0.23 * 0.6 / 1.3)
+
+# triangle perpendicular to the +z face of a box of size (1, 1, 0.5), with two of its vertices
+# above each other, 0.05 and 0.5 below the face
+_TRI_UPRIGHT = np.array([[0.0, 0.0, 0.45], [0.0, 0.0, 0.0], [0.5, 0.0, 0.2]])
 
 
 class BoxTriangleTest(parameterized.TestCase):
@@ -207,47 +355,48 @@ class BoxTriangleTest(parameterized.TestCase):
 
   def _run_box_triangle(
     self,
-    box_pos: np.ndarray,
-    box_rot: np.ndarray,
-    box_size: np.ndarray,
-    t1: np.ndarray,
-    t2: np.ndarray,
-    t3: np.ndarray,
+    tri,
     tri_radius: float,
     margin: float = 1.0,
+    box_pos=(0.0, 0.0, 0.0),
+    box_rot=None,
+    box_size=(1.0, 1.0, 1.0),
+    nbr_mask: int = 0,
+    nbrs=None,
   ):
-    """Helper to run the box_triangle kernel and return results."""
-    dist = wp.zeros(1, dtype=collision_primitive_core.vec11)
-    pos = wp.zeros(1, dtype=collision_primitive_core.mat113)
-    normal = wp.zeros(1, dtype=collision_primitive_core.mat113)
+    """Runs the box_triangle_* functions on triangle tri and returns every contact.
 
+    nbrs are the opposite vertices of the triangles across the edges set in nbr_mask.
+    """
+    ncon = wp.full(1, -1, dtype=int)
+    dist = wp.full(_BOX_TRIANGLE_MAXCON, wp.inf, dtype=float)
+    pos = wp.full(_BOX_TRIANGLE_MAXCON, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(_BOX_TRIANGLE_MAXCON, wp.vec3(wp.inf), dtype=wp.vec3)
+
+    box_rot = np.eye(3) if box_rot is None else box_rot
+    nbrs = np.zeros((3, 3)) if nbrs is None else nbrs
     wp.launch(
       box_triangle_kernel,
       dim=1,
       inputs=[
         wp.vec3(box_pos),
-        wp.mat33(
-          box_rot[0, 0],
-          box_rot[0, 1],
-          box_rot[0, 2],
-          box_rot[1, 0],
-          box_rot[1, 1],
-          box_rot[1, 2],
-          box_rot[2, 0],
-          box_rot[2, 1],
-          box_rot[2, 2],
-        ),
+        wp.mat33(np.asarray(box_rot, dtype=np.float32)),
         wp.vec3(box_size),
-        wp.vec3(t1),
-        wp.vec3(t2),
-        wp.vec3(t3),
+        wp.vec3(tri[0]),
+        wp.vec3(tri[1]),
+        wp.vec3(tri[2]),
         tri_radius,
         margin,
+        nbr_mask,
+        wp.vec3(nbrs[0]),
+        wp.vec3(nbrs[1]),
+        wp.vec3(nbrs[2]),
       ],
-      outputs=[dist, pos, normal],
+      outputs=[ncon, dist, pos, normal],
     )
 
-    return dist.numpy()[0], pos.numpy()[0], normal.numpy()[0]
+    n = int(ncon.numpy()[0])
+    return dist.numpy()[:n], pos.numpy()[:n], normal.numpy()[:n]
 
   def test_box_above_triangle(self):
     """Box positioned above a triangle."""
@@ -259,8 +408,9 @@ class BoxTriangleTest(parameterized.TestCase):
     box_size = np.array([0.1, 0.1, 0.1])
     tri_radius = 0.0
 
-    dist, pos, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], tri_radius, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
+    self.assertGreaterEqual(len(dist), 1)
     self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
 
   def test_box_penetrating_triangle(self):
@@ -274,10 +424,10 @@ class BoxTriangleTest(parameterized.TestCase):
     box_size = np.array([0.2, 0.2, 0.2])
     tri_radius = 0.0
 
-    dist, pos, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], tri_radius, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
-    # Vertex t1 is inside the box, so we should get a contact
-    self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
+    self.assertGreaterEqual(len(dist), 1)
+    self.assertLess(dist[0], 0.0)
 
   def test_with_triangle_radius(self):
     """Triangle with non-zero radius (flex element)."""
@@ -289,8 +439,9 @@ class BoxTriangleTest(parameterized.TestCase):
     box_size = np.array([0.1, 0.1, 0.1])
     tri_radius = 0.05
 
-    dist, pos, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, tri_radius)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], tri_radius, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
+    self.assertGreaterEqual(len(dist), 1)
     self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
 
   @parameterized.parameters(
@@ -306,15 +457,12 @@ class BoxTriangleTest(parameterized.TestCase):
     box_pos = np.array([0.0, 0.0, 0.1005])  # bottom face 0.5 mm above the triangle
     box_size = np.array([0.1, 0.1, 0.1])
 
-    dist, pos, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, 0.0, margin=0.002)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], 0.0, 0.002, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
-    # the four bottom corners, as in MuJoCo
-    hit = dist < collision_primitive_core.MJ_MAXVAL
-    self.assertEqual(hit.sum(), 4)
-    self.assertFalse(hit[:3].any())  # no triangle vertex is near the box
-    np.testing.assert_allclose(dist[hit], [0.0005] * 4, atol=1e-6)
-    np.testing.assert_allclose(normal[hit, 2], [-1.0] * 4, atol=1e-6)
-    np.testing.assert_allclose(pos[hit, 2], [0.00025] * 4, atol=1e-6)
+    self.assertEqual(len(dist), 4)
+    np.testing.assert_allclose(dist, [0.0005] * 4, atol=1e-6)
+    np.testing.assert_allclose(normal[:, 2], [-1.0] * 4, atol=1e-6)
+    np.testing.assert_allclose(pos[:, 2], [0.00025] * 4, atol=1e-6)
 
   def test_box_beyond_margin(self):
     """Candidates farther than margin are discarded."""
@@ -324,33 +472,29 @@ class BoxTriangleTest(parameterized.TestCase):
     box_pos = np.array([0.0, 0.0, 0.3])  # bottom face 0.2 above the triangle
     box_size = np.array([0.1, 0.1, 0.1])
 
-    dist, _, _ = self._run_box_triangle(box_pos, np.eye(3), box_size, t1, t2, t3, 0.0, margin=0.01)
+    dist, _, _ = self._run_box_triangle([t1, t2, t3], 0.0, 0.01, box_pos=box_pos, box_size=box_size)
 
-    np.testing.assert_equal(dist, [collision_primitive_core.MJ_MAXVAL] * 11)
+    self.assertEqual(len(dist), 0)
 
   def test_box_returns_all_corners_within_margin(self):
-    """Every corner within margin is returned, in its MuJoCo corner slot."""
+    """Every corner within margin is returned."""
     t1 = np.array([-1.0, -1.0, 0.0])
     t2 = np.array([1.0, -1.0, 0.0])
     t3 = np.array([0.0, 1.5, 0.0])
-    cx, sx = np.cos(0.1), np.sin(0.1)
-    cy, sy = np.cos(0.05), np.sin(0.05)
-    rot_x = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
-    rot_y = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
-    box_rot = rot_x @ rot_y @ np.diag([1.0, -1.0, -1.0])
+    box_rot = _rot(0, np.rad2deg(0.1)) @ _rot(1, np.rad2deg(0.05)) @ np.diag([1.0, -1.0, -1.0])
     box_size = np.array([0.1, 0.2, 0.05])
     signs = np.array([[kx, ky, kz] for kz in (-1, 1) for ky in (-1, 1) for kx in (-1, 1)])
     corner_offset_z = ((signs * box_size) @ box_rot.T)[:, 2]
     box_pos = np.array([0.0, 0.0, 0.001 - corner_offset_z.min()])  # lowest corner 1 mm above
 
-    dist, _, normal = self._run_box_triangle(box_pos, box_rot, box_size, t1, t2, t3, 0.0, margin=0.1)
+    dist, _, normal = self._run_box_triangle([t1, t2, t3], 0.0, 0.1, box_pos=box_pos, box_rot=box_rot, box_size=box_size)
 
-    corner_z = box_pos[2] + corner_offset_z  # corner i has signs[i], i.e. MuJoCo's bit order
+    corner_z = box_pos[2] + corner_offset_z
     near = corner_z <= 0.1
     self.assertBetween(near.sum(), 3, 7, "test setup: need more than two, but not all, corners")
-    np.testing.assert_equal(dist[:3], [collision_primitive_core.MJ_MAXVAL] * 3)  # triangle vertices are far away
-    np.testing.assert_allclose(dist[3:], np.where(near, corner_z, collision_primitive_core.MJ_MAXVAL), rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(normal[3:][near, 2], [-1.0] * near.sum(), atol=1e-6)
+    self.assertEqual(len(dist), int(near.sum()))
+    np.testing.assert_allclose(np.sort(dist), np.sort(corner_z[near]), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(normal[:, 2], [-1.0] * len(dist), atol=1e-6)
 
   def test_box_triangle_vertex_within_margin(self):
     """A triangle vertex just outside a box face but within margin yields a face contact."""
@@ -358,12 +502,12 @@ class BoxTriangleTest(parameterized.TestCase):
     t2 = np.array([0.05, 0.0, 0.2])
     t3 = np.array([0.0, 0.05, 0.2])
 
-    dist, pos, normal = self._run_box_triangle(np.zeros(3), np.eye(3), np.array([0.1, 0.1, 0.1]), t1, t2, t3, 0.0, margin=0.002)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], 0.0, 0.002, box_size=[0.1, 0.1, 0.1])
 
+    self.assertEqual(len(dist), 1)
     np.testing.assert_allclose(dist[0], 0.001, atol=1e-6)
     np.testing.assert_allclose(normal[0], [0.0, 0.0, 1.0], atol=1e-6)
     np.testing.assert_allclose(pos[0], [0.0, 0.0, 0.1005], atol=1e-6)
-    np.testing.assert_equal(dist[1:], [collision_primitive_core.MJ_MAXVAL] * 10)
 
   def test_box_triangle_vertex_at_box_center(self):
     """A triangle vertex at the box center uses MuJoCo's face normal sign (-1 for zero)."""
@@ -371,15 +515,253 @@ class BoxTriangleTest(parameterized.TestCase):
     t2 = np.array([0.0, 1.0, 2.0])  # triangle in the x = 0 plane, box corners at |x| = 0.1
     t3 = np.array([0.0, -1.0, 2.0])
 
-    dist, pos, normal = self._run_box_triangle(np.zeros(3), np.eye(3), np.array([0.1, 0.1, 0.1]), t1, t2, t3, 0.0, margin=0.01)
+    dist, pos, normal = self._run_box_triangle([t1, t2, t3], 0.0, 0.01, box_size=[0.1, 0.1, 0.1])
 
-    np.testing.assert_allclose(dist[0], -0.1, atol=1e-6)
-    np.testing.assert_allclose(normal[0], [-1.0, 0.0, 0.0], atol=1e-6)
+    self.assertEqual(len(dist), 3)
+    np.testing.assert_allclose(dist, [-0.1] * 3, atol=1e-6)
+    np.testing.assert_allclose(normal, [[-1.0, 0.0, 0.0]] * 3, atol=1e-6)
     np.testing.assert_allclose(pos[0], [-0.05, 0.0, 0.0], atol=1e-6)
-    np.testing.assert_equal(dist[1:], [collision_primitive_core.MJ_MAXVAL] * 10)
+
+  @parameterized.named_parameters(
+    # box edge crossing a triangle edge with vertices and corners far away: one edge contact
+    dict(
+      testcase_name="edge_crossing_triangle_edge",
+      tri=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+      tri_radius=0.03,
+      box_pos=[0.5, -0.1 * _SQRT2 - 0.02, 0.0],
+      box_rot=_rot(2, 45.0),
+      box_size=[0.1, 0.1, 0.5],
+      expected_dist=[-0.01],
+      expected_normal=[0.0, 1.0, 0.0],
+      expected_pos=[[0.5, -0.025, 0.0]],
+      atol=1e-5,
+    ),
+    # box piercing the interior of a triangle with three neighbours: exits along -z, not flipped
+    dict(
+      testcase_name="piercing_triangle_interior_no_flip",
+      tri=[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.5, 0.0]],
+      tri_radius=0.005,
+      box_pos=[-0.2, 0.5, 0.08],
+      box_size=[0.05, 0.05, 0.1],
+      nbr_mask=0b111,
+      nbrs=[[-1.0, 1.5, 0.0], [-1.0, -0.5, 0.0], [1.0, 0.5, 0.0]],
+      expected_dist=[-0.025] * 4,
+      expected_normal=[0.0, 0.0, -1.0],
+      expected_pos=[[-0.25, 0.45, -0.0075], [-0.15, 0.45, -0.0075], [-0.15, 0.55, -0.0075], [-0.25, 0.55, -0.0075]],
+      atol=1e-5,
+    ),
+    # thin box pushed deeper than its thickness: exits along -z, not through its thin faces
+    dict(
+      testcase_name="thin_piercing_triangle",
+      tri=_TRI_GROUND,
+      tri_radius=0.005,
+      box_pos=[0.0, 0.0, 0.08],
+      box_size=[0.005, 0.1, 0.1],
+      expected_dist=[-0.025] * 4,
+      expected_normal=[0.0, 0.0, -1.0],
+      expected_pos=[[-0.005, -0.1, -0.0075], [0.005, -0.1, -0.0075], [0.005, 0.1, -0.0075], [-0.005, 0.1, -0.0075]],
+    ),
+    # thin plate tilted by 20 degrees, its lowest edge 0.03 below the plane: exits along the
+    # triangle normal with the four corners of its lowest side face, which all penetrate
+    dict(
+      testcase_name="tilted_plate_piercing_triangle",
+      tri=_TRI_GROUND,
+      tri_radius=0.005,
+      box_pos=[0.0, 0.0, 0.5 * _SIN20 + 0.01 * _COS20 - 0.03],
+      box_rot=_rot(1, 20.0),
+      box_size=[0.5, 0.5, 0.01],
+      expected_dist=[-0.035] * 2 + [-0.035 + 0.02 * _COS20] * 2,
+      expected_normal=[0.0, 0.0, -1.0],
+      expected_pos=[
+        [0.5 * _COS20 - 0.01 * _SIN20, -0.5, -0.0125],
+        [0.5 * _COS20 - 0.01 * _SIN20, 0.5, -0.0125],
+        [0.5 * _COS20 + 0.01 * _SIN20, -0.5, 0.01 * _COS20 - 0.0125],
+        [0.5 * _COS20 + 0.01 * _SIN20, 0.5, 0.01 * _COS20 - 0.0125],
+      ],
+    ),
+    # the edge axis (0.3658 deep) beats the +x face of the SAT (0.5 deep), but not the +x face
+    # refined to its lateral prism (0.3667 deep) by more than 5%: two-point patch on +x
+    dict(
+      testcase_name="prefers_refined_face_over_parallel_edge",
+      tri=[[0.5, -3.0, 0.0], [0.9, 3.0, 0.0], [3.0, 0.0, 0.0]],
+      expected_dist=[-11.0 / 30.0 - 0.001, -7.0 / 30.0 - 0.001],
+      expected_normal=[1.0, 0.0, 0.0],
+      expected_pos=[[49.0 / 60.0 - 0.0005, -1.0, 0.0], [53.0 / 60.0 - 0.0005, 1.0, 0.0]],
+      atol=1e-5,
+    ),
+    # the boundary edge axis (0, -0.6, -0.8) is 1.05 deep; the best face axis is the triangle
+    # normal, 1.0912 deep and within 8 degrees of the opposite direction: no substitute
+    dict(
+      testcase_name="opposite_face_does_not_replace_edge",
+      tri=[[1.75, -0.25, 0.0], [-1.0, 1.75, -1.25], [0.25, -1.25, 1.0]],
+      box_size=[1.0, 1.0, 0.5],
+      expected_dist=[-1.051],
+      expected_normal=[0.0, -0.6, -0.8],
+      atol=1e-5,
+    ),
+    # vertices above each other on the winning face +z are one contact, the deeper one, for
+    # every order of the vertices
+    *(
+      dict(
+        testcase_name=f"perpendicular_triangle_keeps_deepest_vertex_{shift}",
+        tri=np.roll(_TRI_UPRIGHT, -shift, axis=0),
+        box_size=[1.0, 1.0, 0.5],
+        expected_dist=[-0.501, -0.301],
+        expected_normal=[0.0, 0.0, 1.0],
+        expected_pos=[[0.0, 0.0, 0.2495], [0.5, 0.0, 0.3495]],
+      )
+      for shift in range(3)
+    ),
+    # the edge axis within 8 degrees of +x is 0.10166 deep, the refined +x face 0.1020 and the
+    # refined +y face 0.1018: +x is preferred to the edge axis, which +y does not beat
+    dict(
+      testcase_name="refined_face_x_not_replaced_by_y",
+      tri=[[2.0, 0.95, 0.0], [0.9063, 0.8982, 0.0], [0.898, 1.0, 0.0]],
+      expected_dist=[-0.103, -0.0947],
+      expected_normal=[1.0, 0.0, 0.0],
+    ),
+    # same triangle mirrored about x = y: +y is preferred in the same way
+    dict(
+      testcase_name="refined_face_y_not_replaced_by_x",
+      tri=[[0.95, 2.0, 0.0], [0.8982, 0.9063, 0.0], [1.0, 0.898, 0.0]],
+      expected_dist=[-0.103, -0.0947],
+      expected_normal=[0.0, 1.0, 0.0],
+    ),
+    # sliver in a vertical plane, 2000 long: its clipped vertices above each other are rounded
+    # relative to its size, not to the size of the box, and are still one contact
+    dict(
+      testcase_name="large_triangle_stacked_clip_vertices",
+      tri=[[-800.0, -600.0, 0.9], [800.0, 600.0, 0.9], [800.0, 600.0, 1.0]],
+      expected_dist=[-0.101] * 2,
+      expected_normal=[0.0, 0.0, 1.0],
+      expected_pos=[[-1.0, -0.75, 0.9495], [1.0, 0.75, 0.9495]],
+      pos_atol=1e-3,
+    ),
+    # vertex outside two box faces, farther than the radius from the box edge: no contact
+    dict(
+      testcase_name="no_phantom_vertex_near_edge",
+      tri=[[0.1045, 0.1045, 0.0], [0.5, 0.5, 0.0], [0.5, 0.1045, 0.0]],
+      tri_radius=0.005,
+      box_size=[0.1, 0.1, 0.1],
+      expected_dist=[],
+    ),
+    # triangle normal exit with a box edge deeper than the only corner under the triangle: the
+    # corner, here within the margin, and the middle of the edge part under the triangle
+    dict(
+      testcase_name="normal_exit_edge_deeper_than_corner_in_margin",
+      tri=_TRI_PIERCED_BY_EDGE,
+      tri_radius=0.0,
+      margin=0.05,
+      box_size=[0.4, 0.2, 0.3],
+      expected_dist=[-0.38 / _SQRT2, 0.02 / _SQRT2],
+      expected_normal=[1.0 / _SQRT2, 1.0 / _SQRT2, 0.0],
+      expected_pos=[[0.305, 0.105, _Z_PIERCED], [0.405, -0.195, 0.3]],
+      atol=1e-5,
+    ),
+    # same with a triangle radius that brings the corner into contact
+    dict(
+      testcase_name="normal_exit_edge_deeper_than_corner_in_radius",
+      tri=_TRI_PIERCED_BY_EDGE,
+      tri_radius=0.02,
+      box_size=[0.4, 0.2, 0.3],
+      expected_dist=[-0.38 / _SQRT2 - 0.02, 0.02 / _SQRT2 - 0.02],
+      expected_normal=[1.0 / _SQRT2, 1.0 / _SQRT2, 0.0],
+      expected_pos=[
+        [0.305 - 0.01 / _SQRT2, 0.105 - 0.01 / _SQRT2, _Z_PIERCED],
+        [0.405 - 0.01 / _SQRT2, -0.195 - 0.01 / _SQRT2, 0.3],
+      ],
+      atol=1e-5,
+    ),
+    # same in the plane x + y = 0.18, where the corner penetrates
+    dict(
+      testcase_name="normal_exit_edge_deeper_than_penetrating_corner",
+      tri=_TRI_PIERCED_BY_EDGE - np.array([0.02, 0.02, 0.0]),
+      tri_radius=0.0,
+      box_size=[0.4, 0.2, 0.3],
+      expected_dist=[-0.42 / _SQRT2, -0.02 / _SQRT2],
+      expected_normal=[1.0 / _SQRT2, 1.0 / _SQRT2, 0.0],
+      expected_pos=[[0.295, 0.095, _Z_PIERCED], [0.395, -0.205, 0.3]],
+      atol=1e-5,
+    ),
+    # triangle normal exit in the plane 10 x + 9 y + 9 z = 25, the deepest box corner (1, 1, 1)
+    # being across the interior edge x = 0.88: the deepest box point under the triangle,
+    # (0.88 + 1 / 9, 1, 1), is on the faces +y and +z, and nothing of the face +x, which the
+    # normal is most aligned with, is under the triangle
+    dict(
+      testcase_name="normal_exit_deepest_on_less_aligned_face",
+      tri=[[0.88, 0.6, 1.2], [0.88, 1.2, 0.6], [0.25, 1.25, 1.25]],
+      tri_radius=0.0,
+      nbr_mask=0b100,
+      nbrs=[[0.0] * 3, [0.0] * 3, [1.6, 0.5, 0.5]],
+      expected_dist=[-0.1 * np.sqrt(262.0) / 9.0],
+      expected_normal=np.array([10.0, 9.0, 9.0]) / np.sqrt(262.0),
+      expected_pos=[[0.88 + 1.0 / 18.0, 0.95, 0.95]],
+      atol=1e-5,
+    ),
+  )
+  def test_box_triangle_cases(
+    self,
+    tri,
+    expected_dist,
+    expected_normal=None,
+    expected_pos=None,
+    tri_radius=0.001,
+    margin=0.0,
+    box_pos=(0.0, 0.0, 0.0),
+    box_rot=None,
+    box_size=(1.0, 1.0, 1.0),
+    nbr_mask=0,
+    nbrs=None,
+    atol=1e-6,
+    pos_atol=None,
+  ):
+    """Contacts of a box and a triangle in one configuration, in any order."""
+    dist, pos, normal = self._run_box_triangle(tri, tri_radius, margin, box_pos, box_rot, box_size, nbr_mask, nbrs)
+
+    self.assertEqual(len(dist), len(expected_dist))
+    if not expected_dist:
+      return
+    np.testing.assert_allclose(np.sort(dist), np.sort(expected_dist), atol=atol)
+    np.testing.assert_allclose(normal, np.broadcast_to(expected_normal, normal.shape), atol=atol)
+    if expected_pos is not None:
+      # expected_pos[i] goes with expected_dist[i]: pair every expected contact with the closest
+      gap = np.linalg.norm(pos[:, None] - np.asarray(expected_pos)[None], axis=2)
+      gap += np.abs(dist[:, None] - np.asarray(expected_dist)[None])
+      match = gap.argmin(axis=0)
+      self.assertCountEqual(match, range(len(dist)))
+      np.testing.assert_allclose(dist[match], expected_dist, atol=atol)
+      np.testing.assert_allclose(pos[match], expected_pos, atol=atol if pos_atol is None else pos_atol)
+
+  def test_box_grazing_triangle_keeps_contact(self):
+    """Cores within the touching tolerance: a prism part clear of its face is not an exit."""
+    # triangle leaning over the box edge x = z = 1, its core eps away from the edge; the part
+    # above the +z face clears that face by 0.005 > radius
+    eps = 1e-6
+    slope = 200.0 * eps
+    tri = [[1.0 + slope + eps, -0.5, 0.0], [1.0 + slope + eps, 0.5, 0.0], [1.0 - slope + eps, 0.0, 2.0]]
+
+    dist, _, normal = self._run_box_triangle(tri, 0.001, 0.0)
+
+    self.assertGreaterEqual(len(dist), 1)
+    np.testing.assert_allclose(dist, [-0.001] * len(dist), atol=2 * slope + 1e-5)
+    np.testing.assert_allclose(normal, [[1.0, 0.0, 0.0]] * len(dist), atol=2 * slope + 1e-5)
+
+  def test_box_interior_edge_separating_cores(self):
+    """An interior edge that separates the cores is the contact, although it is not an exit."""
+    # ridge passing the box edge x = z = 1 at delta / sqrt(2), around the touching tolerance:
+    # the exits of the triangle are deep (0.34 along its normal), but the cores do not intersect
+    touch = 3e-6
+    for delta in np.linspace(0.8, 1.6, 17) * touch:
+      tri = [[0.5, -1.0, 1.5 + delta], [1.5 + delta, 1.0, 0.5], [3.0, 0.0, 0.5]]
+
+      dist, _, _ = self._run_box_triangle(tri, 0.001, 0.0, nbr_mask=0b100, nbrs=[[0.0] * 3, [0.0] * 3, [0.5, 0.0, 3.0]])
+
+      with self.subTest(delta=float(delta)):
+        self.assertEqual(len(dist), 1)
+        np.testing.assert_allclose(dist, [-0.001], atol=1e-5)
 
 
-@wp.kernel
+@wp.kernel(enable_backward=False)
 def capsule_triangle_kernel(
   # In:
   capsule_pos: wp.vec3,
@@ -391,14 +773,32 @@ def capsule_triangle_kernel(
   t3: wp.vec3,
   tri_radius: float,
   margin: float,
+  nbr_mask: int,
+  nbr0: wp.vec3,
+  nbr1: wp.vec3,
+  nbr2: wp.vec3,
   # Out:
-  dist_out: wp.array[collision_primitive_core.vec5],
-  pos_out: wp.array[collision_primitive_core.mat53],
-  normal_out: wp.array[collision_primitive_core.mat53],
+  ncon_out: wp.array[int],
+  dist_out: wp.array[vec8],
+  pos_out: wp.array[mat83],
+  normal_out: wp.array[mat83],
 ):
-  dist, pos, normal = collision_primitive_core.capsule_triangle(
-    capsule_pos, capsule_axis, capsule_radius, capsule_half_length, t1, t2, t3, tri_radius, margin
+  ncon, dist, pos, normal = collision_primitive_core.capsule_triangle(
+    capsule_pos,
+    capsule_axis,
+    capsule_radius,
+    capsule_half_length,
+    t1,
+    t2,
+    t3,
+    tri_radius,
+    margin,
+    nbr_mask,
+    nbr0,
+    nbr1,
+    nbr2,
   )
+  ncon_out[0] = ncon
   dist_out[0] = dist
   pos_out[0] = pos
   normal_out[0] = normal
@@ -418,12 +818,18 @@ class CapsuleTriangleTest(parameterized.TestCase):
     t3: np.ndarray,
     tri_radius: float,
     margin: float = 1.0,
+    nbr_mask: int = 0,
+    nbr0: np.ndarray | None = None,
+    nbr1: np.ndarray | None = None,
+    nbr2: np.ndarray | None = None,
   ):
-    """Helper to run the capsule_triangle kernel and return results."""
-    dist = wp.zeros(1, dtype=collision_primitive_core.vec5)
-    pos = wp.zeros(1, dtype=collision_primitive_core.mat53)
-    normal = wp.zeros(1, dtype=collision_primitive_core.mat53)
+    """Helper to run the capsule_triangle kernel and return active contacts."""
+    ncon = wp.zeros(1, dtype=int)
+    dist = wp.zeros(1, dtype=vec8)
+    pos = wp.zeros(1, dtype=mat83)
+    normal = wp.zeros(1, dtype=mat83)
 
+    z = np.zeros(3)
     wp.launch(
       capsule_triangle_kernel,
       dim=1,
@@ -437,11 +843,16 @@ class CapsuleTriangleTest(parameterized.TestCase):
         wp.vec3(t3),
         tri_radius,
         margin,
+        nbr_mask,
+        wp.vec3(z if nbr0 is None else nbr0),
+        wp.vec3(z if nbr1 is None else nbr1),
+        wp.vec3(z if nbr2 is None else nbr2),
       ],
-      outputs=[dist, pos, normal],
+      outputs=[ncon, dist, pos, normal],
     )
 
-    return dist.numpy()[0], pos.numpy()[0], normal.numpy()[0]
+    n = int(ncon.numpy()[0])
+    return dist.numpy()[0][:n], pos.numpy()[0][:n], normal.numpy()[0][:n]
 
   def test_capsule_above_triangle_center(self):
     """Capsule directly above triangle center."""
@@ -459,6 +870,7 @@ class CapsuleTriangleTest(parameterized.TestCase):
     )
 
     expected_dist = 0.5 - capsule_half_length - capsule_radius
+    self.assertGreaterEqual(len(dist), 1)
     np.testing.assert_allclose(dist[0], expected_dist, atol=1e-5)
 
   def test_capsule_penetrating_triangle(self):
@@ -476,6 +888,7 @@ class CapsuleTriangleTest(parameterized.TestCase):
       capsule_pos, capsule_axis, capsule_radius, capsule_half_length, t1, t2, t3, tri_radius
     )
 
+    self.assertGreaterEqual(len(dist), 1)
     self.assertLess(dist[0], 0)
 
   def test_horizontal_capsule(self):
@@ -494,6 +907,7 @@ class CapsuleTriangleTest(parameterized.TestCase):
     )
 
     expected_dist = 0.2 - capsule_radius
+    self.assertGreaterEqual(len(dist), 1)
     np.testing.assert_allclose(dist[0], expected_dist, atol=1e-5)
 
   def test_with_triangle_radius(self):
@@ -512,6 +926,7 @@ class CapsuleTriangleTest(parameterized.TestCase):
     )
 
     expected_dist = 0.5 - capsule_half_length - capsule_radius - tri_radius
+    self.assertGreaterEqual(len(dist), 1)
     np.testing.assert_allclose(dist[0], expected_dist, atol=1e-5)
 
   def test_triangle_vertex_against_capsule_side(self):
@@ -524,13 +939,13 @@ class CapsuleTriangleTest(parameterized.TestCase):
 
     dist, pos, normal = self._run_capsule_triangle(capsule_pos, capsule_axis, 0.05, 0.5, t1, t2, t3, 0.0, margin=0.01)
 
-    np.testing.assert_equal(dist[[0, 1, 3, 4]], [collision_primitive_core.MJ_MAXVAL] * 4)
-    np.testing.assert_allclose(dist[2], -0.01, atol=1e-6)  # slot 2: triangle vertex t1
-    np.testing.assert_allclose(normal[2], [0.0, 0.0, -1.0], atol=1e-6)
-    np.testing.assert_allclose(pos[2], [0.0, 0.0, 0.055], atol=1e-6)
+    self.assertEqual(len(dist), 1)
+    np.testing.assert_allclose(dist[0], -0.01, atol=1e-6)
+    np.testing.assert_allclose(normal[0], [0.0, 0.0, -1.0], atol=1e-6)
+    np.testing.assert_allclose(pos[0], [0.0, 0.0, 0.055], atol=1e-6)
 
   def test_triangle_vertex_on_capsule_axis(self):
-    """A vertex on the capsule axis gets the mju_normalize3 fallback normal (1, 0, 0)."""
+    """A vertex on the capsule axis resolves cleanly with depth -r and outward normal."""
     t1 = np.array([0.0, 0.0, 0.0])
     t2 = np.array([1.0, 0.0, 0.0])
     t3 = np.array([0.0, 1.0, 0.0])
@@ -539,10 +954,10 @@ class CapsuleTriangleTest(parameterized.TestCase):
       np.zeros(3), np.array([0.0, 0.0, 1.0]), 0.05, 0.5, t1, t2, t3, 0.0, margin=0.01
     )
 
-    np.testing.assert_equal(dist[[0, 1, 3, 4]], [collision_primitive_core.MJ_MAXVAL] * 4)
-    np.testing.assert_allclose(dist[2], -0.05, atol=1e-6)  # slot 2: triangle vertex t1
-    np.testing.assert_allclose(normal[2], [1.0, 0.0, 0.0], atol=1e-6)
-    np.testing.assert_allclose(pos[2], [0.025, 0.0, 0.0], atol=1e-6)
+    self.assertEqual(len(dist), 1)
+    np.testing.assert_allclose(dist[0], -0.05, atol=1e-6)
+    np.testing.assert_allclose(normal[0], [1.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(pos[0], [0.025, 0.0, 0.0], atol=1e-6)
 
   def test_capsule_beyond_margin(self):
     """Candidates farther than margin are discarded."""
@@ -554,144 +969,741 @@ class CapsuleTriangleTest(parameterized.TestCase):
       np.array([0.5, 0.33, 0.5]), np.array([0.0, 0.0, 1.0]), 0.1, 0.2, t1, t2, t3, 0.0, margin=0.01
     )
 
-    np.testing.assert_equal(dist, [collision_primitive_core.MJ_MAXVAL] * 5)
+    self.assertEqual(len(dist), 0)
+
+  def test_capsule_shaft_against_triangle_edge(self):
+    """Capsule shaft pressing against a triangle edge produces an edge contact."""
+    t1 = np.array([0.0, 0.0, 0.0])
+    t2 = np.array([1.0, 0.0, 0.0])
+    t3 = np.array([0.0, 1.0, 0.0])
+    # vertical shaft at (0.5, -0.03, 0) crosses edge (t1, t2) with both end caps far away
+    dist, pos, normal = self._run_capsule_triangle(
+      np.array([0.5, -0.03, 0.0]), np.array([0.0, 0.0, 1.0]), 0.05, 0.5, t1, t2, t3, 0.0, margin=0.01
+    )
+
+    self.assertEqual(len(dist), 1)
+    np.testing.assert_allclose(dist[0], -0.02, atol=1e-6)
+    np.testing.assert_allclose(normal[0], [0.0, 1.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(pos[0], [0.5, 0.01, 0.0], atol=1e-6)
+
+  def test_capsule_shaft_piercing_triangle_interior(self):
+    """Shaft piercing the triangle interior exits along +-N and ignores interior edges."""
+    t1 = np.array([0.0, 0.0, 0.0])
+    t2 = np.array([1.0, 0.0, 0.0])
+    t3 = np.array([0.0, 1.0, 0.0])
+    # capsule axis from z=-0.02 to z=+0.18 at (0.2, 0.2): shallower exit is -N (-z), depth 0.02
+    dist, pos, normal = self._run_capsule_triangle(
+      np.array([0.2, 0.2, 0.08]),
+      np.array([0.0, 0.0, 1.0]),
+      0.05,
+      0.10,
+      t1,
+      t2,
+      t3,
+      0.0,
+      margin=0.01,
+      nbr_mask=0b111,
+      nbr0=np.array([1.0, 1.0, 0.0]),
+      nbr1=np.array([-1.0, 0.0, 0.0]),
+      nbr2=np.array([0.0, -1.0, 0.0]),
+    )
+
+    self.assertEqual(len(dist), 1)
+    np.testing.assert_allclose(dist[0], -0.07, atol=1e-6)
+    np.testing.assert_allclose(normal[0], [0.0, 0.0, -1.0], atol=1e-6)
+    np.testing.assert_allclose(pos[0], [0.2, 0.2, -0.035], atol=1e-6)
+
+  def test_capsule_coplanar_shaft_on_triangle(self):
+    """Horizontal capsule lying directly in the triangle plane emits two clean -N contacts."""
+    t1 = np.array([0.0, 0.0, 0.0])
+    t2 = np.array([1.0, 0.0, 0.0])
+    t3 = np.array([0.5, 1.0, 0.0])
+    dist, _, normal = self._run_capsule_triangle(
+      np.array([0.5, 0.3, 0.0]), np.array([1.0, 0.0, 0.0]), 0.05, 0.15, t1, t2, t3, 0.0, margin=0.01
+    )
+
+    self.assertEqual(len(dist), 2)
+    np.testing.assert_allclose(dist, [-0.05, -0.05], atol=1e-6)
+    np.testing.assert_allclose(normal, [[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], atol=1e-6)
+
+  def test_capsule_coplanar_rotated(self):
+    """Rounding never lets a boundary edge axis replace the end caps of a coplanar capsule."""
+    points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    center = np.array([0.25, 0.25, 0.0])
+    shift = np.array([100.0, -100.0, 50.0])
+    for i in range(100):
+      rot = _rot(0, 37.0 * i + 11.0) @ _rot(1, 53.0 * i + 23.0) @ _rot(2, 71.0 * i + 5.0)
+      # odd rotations are far from the origin, where float32 rounds the geometry out of the plane
+      offset = shift * (i % 2)
+      atol = 1e-2 if i % 2 else 1e-5
+      t = points @ rot.T + offset
+      dist, pos, normal = self._run_capsule_triangle(
+        rot @ center + offset, rot[:, 0], 0.05, 0.1, t[0], t[1], t[2], 0.0, margin=0.01
+      )
+
+      self.assertEqual(len(dist), 2, f"rotation {i}")
+      np.testing.assert_allclose(dist, [-0.05, -0.05], atol=atol, err_msg=f"rotation {i}")
+      np.testing.assert_allclose(np.abs(normal @ rot[:, 2]), [1.0, 1.0], atol=atol, err_msg=f"rotation {i}")
+      np.testing.assert_allclose(normal[0] @ normal[1], 1.0, atol=atol, err_msg=f"rotation {i}")
+      np.testing.assert_allclose(np.linalg.norm(pos[0] - pos[1]), 0.2, atol=atol, err_msg=f"rotation {i}")
+
+  def test_capsule_coplanar_crossing_interior_triangle(self):
+    """Coplanar capsule crossing two interior edges with both end caps outside is not missed."""
+    t1 = np.array([0.0, 0.0, 0.0])
+    t2 = np.array([0.0, 0.0, 1.0])
+    t3 = np.array([-1.0, 0.0, 0.5])
+    dist, pos, normal = self._run_capsule_triangle(
+      np.array([-0.3, 0.0, 0.5]),
+      np.array([0.0, 0.0, 1.0]),
+      0.05,
+      1.0,
+      t1,
+      t2,
+      t3,
+      0.0,
+      margin=0.01,
+      nbr_mask=0b111,
+      nbr0=np.array([-1.0, 0.0, 1.5]),
+      nbr1=np.array([-1.0, 0.0, -0.5]),
+      nbr2=np.array([1.0, 0.0, 0.5]),
+    )
+
+    self.assertEqual(len(dist), 1)
+    np.testing.assert_allclose(dist[0], -0.05, atol=1e-6)
+    np.testing.assert_allclose(normal[0], [0.0, 1.0, 0.0], atol=1e-6)
+    # the witness is on the first Stencil2D edge that the axis crosses, here (t2, t3)
+    np.testing.assert_allclose(pos[0], [-0.3, 0.025, 0.85], atol=1e-6)
+
+  def test_capsule_far_from_origin(self):
+    """Precision is preserved when both capsule and triangle are shifted by 1000 m."""
+    shift = np.array([1000.0, -1000.0, 500.0])
+    t1 = shift + np.array([0.0, 0.0, 0.0])
+    t2 = shift + np.array([1.0, 0.0, 0.0])
+    t3 = shift + np.array([0.0, 1.0, 0.0])
+    dist, pos, normal = self._run_capsule_triangle(
+      shift + np.array([0.5, -0.03, 0.0]), np.array([0.0, 0.0, 1.0]), 0.05, 0.5, t1, t2, t3, 0.0, margin=0.01
+    )
+
+    self.assertEqual(len(dist), 1)
+    np.testing.assert_allclose(dist[0], -0.02, atol=1e-4)
+    np.testing.assert_allclose(normal[0], [0.0, 1.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(pos[0] - shift, [0.5, 0.01, 0.0], atol=1e-4)
+
+  def test_capsule_zero_length_and_degenerate_triangle(self):
+    """Zero-length capsule and degenerate triangle produce a single contact without NaNs."""
+    t1 = np.array([0.0, 0.0, 0.0])
+    t2 = np.array([0.0, 0.0, 0.0])
+    t3 = np.array([1.0, 0.0, 0.0])
+    dist, pos, normal = self._run_capsule_triangle(
+      np.array([0.5, 0.03, 0.0]), np.array([0.0, 0.0, 1.0]), 0.05, 0.0, t1, t2, t3, 0.0, margin=0.01
+    )
+
+    self.assertEqual(len(dist), 1)
+    self.assertTrue(np.all(np.isfinite(dist)))
+    self.assertTrue(np.all(np.isfinite(pos)))
+    self.assertTrue(np.all(np.isfinite(normal)))
+    np.testing.assert_allclose(dist[0], -0.02, atol=1e-6)
 
 
-@wp.kernel
-def cylinder_triangle_kernel(
+@wp.kernel(enable_backward=False)
+def box_box_witness_kernel(
   # In:
-  cylinder_pos: wp.vec3,
-  cylinder_axis: wp.vec3,
-  cylinder_radius: float,
-  cylinder_half_height: float,
-  t1: wp.vec3,
-  t2: wp.vec3,
-  t3: wp.vec3,
-  tri_radius: float,
+  box1_pos: wp.vec3,
+  box1_rot: wp.mat33,
+  box1_size: wp.vec3,
+  box2_pos: wp.vec3,
+  box2_rot: wp.mat33,
+  box2_size: wp.vec3,
+  margin: float,
+  # Out:
+  ncon_out: wp.array[int],
+  dist_out: wp.array[vec8],
+  pos_out: wp.array[mat83],
+  normal_out: wp.array[wp.vec3],
+  candidates_out: wp.array[vec8i],
+  feature_out: wp.array[wp.vec3i],
+):
+  ncon, dist, pos, normal, candidates, feature = collision_primitive_core.box_box_witness(
+    box1_pos, box1_rot, box1_size, box2_pos, box2_rot, box2_size, margin
+  )
+  ncon_out[0] = ncon
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+  candidates_out[0] = candidates
+  feature_out[0] = feature
+
+
+class BoxBoxTest(parameterized.TestCase):
+  """Tests for box_box contact geometry and witness encodings."""
+
+  def _run_box_box(
+    self,
+    box1_pos: np.ndarray,
+    box1_rot: np.ndarray,
+    box1_size: np.ndarray,
+    box2_pos: np.ndarray,
+    box2_rot: np.ndarray,
+    box2_size: np.ndarray,
+    margin: float = 0.0,
+  ):
+    """Run box_box_witness and return the populated contacts and their witnesses."""
+    ncon = wp.zeros(1, dtype=int)
+    dist = wp.zeros(1, dtype=vec8)
+    pos = wp.zeros(1, dtype=mat83)
+    normal = wp.zeros(1, dtype=wp.vec3)
+    candidates = wp.full(1, -1, dtype=vec8i)
+    feature = wp.full(1, -1, dtype=wp.vec3i)
+
+    wp.launch(
+      box_box_witness_kernel,
+      dim=1,
+      inputs=[
+        wp.vec3(box1_pos),
+        wp.mat33(np.asarray(box1_rot, dtype=np.float32)),
+        wp.vec3(box1_size),
+        wp.vec3(box2_pos),
+        wp.mat33(np.asarray(box2_rot, dtype=np.float32)),
+        wp.vec3(box2_size),
+        margin,
+      ],
+      outputs=[ncon, dist, pos, normal, candidates, feature],
+    )
+
+    n = ncon.numpy()[0]
+    np.testing.assert_array_equal(candidates.numpy()[0][n:], -1)
+    return dist.numpy()[0][:n], pos.numpy()[0][:n], normal.numpy()[0], candidates.numpy()[0][:n], feature.numpy()[0]
+
+  def _assert_same_points(self, actual: np.ndarray, expected: np.ndarray):
+    """Asserts two point sets are equal up to ordering."""
+    self.assertEqual(len(actual), len(expected))
+    for p in expected:
+      self.assertTrue(np.any(np.all(np.isclose(actual, p, atol=1e-6), axis=1)), f"{p} not found in {actual}")
+
+  def test_box_box_separated(self):
+    """Boxes separated by more than margin have no contacts."""
+    size = np.array([0.1, 0.1, 0.1])
+    dist, _, _, candidates, feature = self._run_box_box(
+      np.zeros(3), np.eye(3), size, np.array([0.0, 0.0, 0.3]), np.eye(3), size, margin=0.05
+    )
+    self.assertEmpty(dist)
+    self.assertEmpty(candidates)
+    np.testing.assert_array_equal(feature, [-1, 0, 0])
+
+  def test_box_box_face_face(self):
+    """Aligned stacked boxes have one contact per incident face corner."""
+    size = np.array([0.1, 0.1, 0.1])
+    dist, pos, normal, candidates, feature = self._run_box_box(
+      np.zeros(3), np.eye(3), size, np.array([0.0, 0.0, 0.19]), np.eye(3), size
+    )
+
+    np.testing.assert_allclose(dist, [-0.01] * 4, atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, 0.0, 1.0], atol=1e-6)
+    # midway between the reference face (z = 0.1) and the incident face (z = 0.09)
+    corners = [[sx * 0.1, sy * 0.1, 0.095] for sx in (-1, 1) for sy in (-1, 1)]
+    self._assert_same_points(pos, np.array(corners))
+    # Box1's +z face and box2's -z face; each corner lies on two incident edges.
+    np.testing.assert_array_equal(feature, [2, 1, 4])
+    np.testing.assert_array_equal(candidates, [0b1001, 0b0011, 0b0110, 0b1100])
+
+  def test_box_box_face_face_rotated(self):
+    """An incident face rotated by 45 degrees is clipped to an octagon."""
+    size = np.array([0.1, 0.1, 0.1])
+    dist, pos, normal, candidates, feature = self._run_box_box(
+      np.zeros(3), np.eye(3), size, np.array([0.0, 0.0, 0.19]), _rot(2, 45.0), size
+    )
+
+    np.testing.assert_allclose(dist, [-0.01] * 8, atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, 0.0, 1.0], atol=1e-6)
+    # the rotated square's edges cross the reference face sides at |x| or |y| = 0.1,
+    # 0.1 * (sqrt(2) - 1) from the side centers
+    t = 0.1 * (np.sqrt(2.0) - 1.0)
+    octagon = [[a * 0.1, b * t, 0.095] for a in (-1, 1) for b in (-1, 1)]
+    octagon += [[b * t, a * 0.1, 0.095] for a in (-1, 1) for b in (-1, 1)]
+    self._assert_same_points(pos, np.array(octagon))
+    np.testing.assert_array_equal(feature, [2, 1, 4])
+    # Each clipped vertex combines one incident edge (bits 0-3) and one reference edge.
+    self.assertCountEqual(candidates, [1 | 32, 1 | 64, 2 | 32, 2 | 128, 4 | 16, 4 | 128, 8 | 16, 8 | 64])
+
+  def test_box_box_vertex_on_clip_plane(self):
+    """Perpendicular clips retain both boundary bits when an input vertex is on a plane."""
+    # The incident square has vertices at (+/-.25, -/+1.75) and (+/-1.75, +/-.25).
+    # Two vertices lie exactly on x = +/-.25, next to vertices outside those clip planes.
+    rot2 = np.array([[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]])
+    dist, pos, normal, candidates, feature = self._run_box_box(
+      np.zeros(3), np.eye(3), np.array([0.25, 1.0, 0.1]), np.array([0.0, 0.0, 0.19]), rot2, np.array([1.25, 1.25, 0.1])
+    )
+
+    np.testing.assert_allclose(dist, [-0.01] * 4, atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, 0.0, 1.0], atol=1e-6)
+    np.testing.assert_array_equal(feature, [2, 1, 4])
+    order = np.lexsort((pos[:, 1], pos[:, 0]))
+    np.testing.assert_allclose(pos[order], [[x, y, 0.095] for x in (-0.25, 0.25) for y in (-1.0, 1.0)], atol=1e-6)
+    # Each point is now at the intersection of two reference boundaries.
+    np.testing.assert_array_equal(candidates[order], [32 | 128, 32 | 64, 16 | 128, 16 | 64])
+
+  @parameterized.parameters(-1, 1)
+  def test_box_box_edge_edge(self, side):
+    """Crossed edges have a single contact at the midpoint of the closest points."""
+    size = np.array([0.2, 0.2, 0.2])
+    z = side * (0.4 * np.sqrt(2.0) - 0.001)
+    dist, pos, normal, candidates, feature = self._run_box_box(
+      np.zeros(3), _rot(0, 45.0), size, np.array([0.01, 0.02, z]), _rot(1, 45.0), size, margin=0.002
+    )
+
+    np.testing.assert_allclose(dist, [-0.001], atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, 0.0, side], atol=1e-6)
+    # the box1 edge runs along x at z = side * 0.2 * sqrt(2), the box2 edge along y at x = 0.01
+    np.testing.assert_allclose(pos, [[0.01, 0.0, 0.5 * z]], atol=1e-6)
+    # Axis code 6 + 3 * 0 + 1 identifies the x edge of box1 and y edge of box2.
+    np.testing.assert_array_equal(feature, [7, 6, 1] if side > 0 else [7, 0, 4])
+    np.testing.assert_array_equal(candidates, [side])
+
+  def test_box_box_vertex_face(self):
+    """A box vertex penetrating a face has a single contact."""
+    size = np.array([0.1, 0.1, 0.1])
+    # rotate box2 so that its corner (1, 1, 1) points down
+    axis = np.cross([1.0, 1.0, 1.0], [0.0, 0.0, -1.0])
+    axis /= np.linalg.norm(axis)
+    angle = np.arccos(-1.0 / np.sqrt(3.0))
+    k = np.array([[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]])
+    rot2 = np.eye(3) + np.sin(angle) * k + (1.0 - np.cos(angle)) * k @ k
+    z = 0.1 + 0.1 * np.sqrt(3.0) - 0.005
+    dist, pos, normal, candidates, feature = self._run_box_box(
+      np.zeros(3), np.eye(3), size, np.array([0.0, 0.0, z]), rot2, size
+    )
+
+    np.testing.assert_allclose(dist, [-0.005], atol=1e-6)
+    np.testing.assert_allclose(normal, [0.0, 0.0, 1.0], atol=1e-6)
+    np.testing.assert_allclose(pos, [[0.0, 0.0, 0.0975]], atol=1e-6)
+    np.testing.assert_array_equal(feature, [2, 1, 1])
+    np.testing.assert_array_equal(candidates, [0b1001])
+
+  @parameterized.parameters((0.01, 4), (0.004, 0))
+  def test_box_box_margin(self, margin, ncon):
+    """Separated faces produce contacts only within margin."""
+    size = np.array([0.1, 0.1, 0.1])
+    dist, _, _, _, _ = self._run_box_box(
+      np.zeros(3), np.eye(3), size, np.array([0.0, 0.0, 0.205]), np.eye(3), size, margin=margin
+    )
+
+    np.testing.assert_allclose(dist, [0.005] * ncon, atol=1e-6)
+
+  @parameterized.parameters(
+    (np.diag([1.0, -1.0, -1.0]),),  # 180 deg about x
+    (np.diag([-1.0, -1.0, 1.0]),),  # 180 deg about z
+  )
+  def test_box_box_invariant_to_box_symmetry(self, sym):
+    """Rotations that map a box onto itself must yield the same contacts."""
+    size1 = np.array([0.3, 0.2, 0.05])
+    size2 = np.array([0.08, 0.12, 0.1])
+    pos2 = np.array([0.05, -0.03, 0.148])
+    rot2 = _rot(2, 20.0) @ _rot(0, 3.0)
+    dist, pos, normal, _, _ = self._run_box_box(np.zeros(3), np.eye(3), size1, pos2, rot2, size2, margin=0.002)
+    dist_sym, pos_sym, normal_sym, _, _ = self._run_box_box(np.zeros(3), sym, size1, pos2, rot2 @ sym, size2, margin=0.002)
+
+    self.assertNotEmpty(dist)
+    np.testing.assert_allclose(np.sort(dist_sym), np.sort(dist), atol=1e-6)
+    np.testing.assert_allclose(normal_sym, normal, atol=1e-6)
+    self._assert_same_points(pos_sym, pos)
+
+
+@wp.kernel(enable_backward=False)
+def capsule_box_witness_kernel(
+  # In:
+  capsule_pos: wp.vec3,
+  capsule_axis: wp.vec3,
+  capsule_radius: float,
+  capsule_half_length: float,
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
+  # Out:
+  shifted_pos_out: wp.array[wp.vec3],
+  shift_out: wp.array[float],
+  back_out: wp.array[wp.vec3],
+  segment_out: wp.array[wp.vec2],
+  feature_out: wp.array[wp.vec3i],
+):
+  shifted_pos, shift, back = collision_primitive_core.capsule_box_shift(
+    capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size
+  )
+  segment, feature = collision_primitive_core.capsule_box_witness(
+    shifted_pos, capsule_axis, capsule_half_length, box_pos, box_rot, box_size
+  )
+  shifted_pos_out[0] = shifted_pos
+  shift_out[0] = shift
+  back_out[0] = back
+  segment_out[0] = segment
+  feature_out[0] = feature
+
+
+class CapsuleBoxWitnessTest(parameterized.TestCase):
+  """Tests for capsule-box shifts, segment coordinates, and feature encodings."""
+
+  def _run_capsule_box_witness(
+    self, capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size
+  ):
+    shifted_pos = wp.full(1, wp.inf, dtype=wp.vec3)
+    shift = wp.full(1, wp.inf, dtype=float)
+    back = wp.full(1, wp.inf, dtype=wp.vec3)
+    segment = wp.full(1, wp.inf, dtype=wp.vec2)
+    feature = wp.full(1, -1, dtype=wp.vec3i)
+    wp.launch(
+      capsule_box_witness_kernel,
+      dim=1,
+      inputs=[
+        wp.vec3(capsule_pos),
+        wp.vec3(capsule_axis),
+        capsule_radius,
+        capsule_half_length,
+        wp.vec3(box_pos),
+        wp.mat33(np.asarray(box_rot, dtype=np.float32)),
+        wp.vec3(box_size),
+      ],
+      outputs=[shifted_pos, shift, back, segment, feature],
+    )
+    return shifted_pos.numpy()[0], shift.numpy()[0], back.numpy()[0], segment.numpy()[0], feature.numpy()[0]
+
+  @parameterized.product(x=(0.25, -0.25, 0.5, 0.625), transformed=(False, True))
+  def test_centerline_shift(self, x, transformed):
+    """Only intersecting centerlines shift, with world-space displacement and half-offset."""
+    box_pos = np.array([0.25, -0.5, 1.0]) if transformed else np.zeros(3)
+    box_rot = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]) if transformed else np.eye(3)
+    capsule_pos = box_pos + box_rot @ np.array([x, 0.0, 0.0])
+    # Both tips lie beyond the box; the segment itself intersects when |x| < .5.
+    shifted_pos, shift, back, _, _ = self._run_capsule_box_witness(
+      capsule_pos, box_rot[:, 2], 0.125, 1.5, box_pos, box_rot, np.array([0.5, 0.75, 1.0])
+    )
+
+    expected_shift = 0.375 if abs(x) < 0.5 else 0.0
+    offset = box_rot @ np.array([np.sign(x) * expected_shift, 0.0, 0.0])
+    np.testing.assert_allclose(shift, expected_shift, atol=1e-6)
+    np.testing.assert_allclose(shifted_pos, capsule_pos + offset, atol=1e-6)
+    np.testing.assert_allclose(back, 0.5 * offset, atol=1e-6)
+
+  @parameterized.named_parameters(
+    ("face_parallel", [1.125, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 2.0], [-3, 0, 0]),
+    ("face_lower_tip", [0.0, 0.0, 1.75], [0.0, 0.0, 1.0], [-1.0, 2.0], [-3, 2, 0]),
+    ("face_upper_tip", [0.0, 0.0, -1.75], [0.0, 0.0, 1.0], [1.0, -2.0], [-1, 2, 0]),
+    ("edge_interior", [1.2, 1.15, 0.0], [0.6, -0.8, 0.0], [0.0, 1.0], [4, 3, 2]),
+    ("corner_upper", [1.5, 1.5, 1.5], np.ones(3) / np.sqrt(3.0), [-1.0, -4.0], [6, 7, None]),
+    ("corner_lower", [-1.5, -1.5, -1.5], np.ones(3) / np.sqrt(3.0), [1.0, -4.0], [2, 0, None]),
+  )
+  def test_segment_and_feature(self, capsule_pos, capsule_axis, expected_segment, expected_feature):
+    """Witnesses encode capsule endpoints or interiors and box faces, edges, or corners."""
+    shifted_pos, shift, back, segment, feature = self._run_capsule_box_witness(
+      capsule_pos, capsule_axis, 0.25, 0.5, np.zeros(3), np.eye(3), np.ones(3)
+    )
+
+    np.testing.assert_allclose(shifted_pos, capsule_pos, atol=1e-6)
+    self.assertEqual(shift, 0.0)
+    np.testing.assert_array_equal(back, np.zeros(3))
+    np.testing.assert_allclose(segment, expected_segment, atol=1e-6)
+    np.testing.assert_array_equal(feature[:2], expected_feature[:2])
+    if expected_feature[2] is None:
+      # At a corner, any of its three adjacent edges can supply the witness.
+      self.assertIn(feature[2], (0, 1, 2))
+    else:
+      self.assertEqual(feature[2], expected_feature[2])
+
+
+@wp.kernel(enable_backward=False)
+def capsule_box_kernel(
+  # In:
+  capsule_pos: wp.vec3,
+  capsule_axis: wp.vec3,
+  capsule_radius: float,
+  capsule_half_length: float,
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
   # Out:
   dist_out: wp.array[wp.vec2],
-  pos_out: wp.array[collision_primitive_core.mat23f],
-  normal_out: wp.array[collision_primitive_core.mat23f],
+  pos_out: wp.array[mat23],
+  normal_out: wp.array[mat23],
 ):
-  dist, pos, normal = collision_primitive_core.cylinder_triangle(
-    cylinder_pos, cylinder_axis, cylinder_radius, cylinder_half_height, t1, t2, t3, tri_radius
+  dist, pos, normal = collision_primitive_core.capsule_box(
+    capsule_pos, capsule_axis, capsule_radius, capsule_half_length, box_pos, box_rot, box_size
   )
   dist_out[0] = dist
   pos_out[0] = pos
   normal_out[0] = normal
 
 
-class CylinderTriangleTest(parameterized.TestCase):
-  """Tests for cylinder_triangle collision."""
+class CapsuleBoxTest(parameterized.TestCase):
+  """Tests for capsule-box contact geometry."""
 
-  def _run_cylinder_triangle(
-    self,
-    cylinder_pos: np.ndarray,
-    cylinder_axis: np.ndarray,
-    cylinder_radius: float,
-    cylinder_half_height: float,
-    t1: np.ndarray,
-    t2: np.ndarray,
-    t3: np.ndarray,
-    tri_radius: float,
-  ):
-    """Helper to run the cylinder_triangle kernel and return results."""
-    dist = wp.zeros(1, dtype=wp.vec2)
-    pos = wp.zeros(1, dtype=collision_primitive_core.mat23f)
-    normal = wp.zeros(1, dtype=collision_primitive_core.mat23f)
-
+  @parameterized.named_parameters(("origin", [0.0, 0.0, 0.0]), ("far", [1024.0, -512.0, 1024.0]))
+  def test_tip_on_edge(self, offset):
+    """A capsule tip pressed into a box edge gives the same contact anywhere in the world."""
+    offset = np.array(offset)
+    box_rot = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    dist = wp.full(1, wp.inf, dtype=wp.vec2)
+    pos = wp.full(1, wp.inf, dtype=mat23)
+    normal = wp.full(1, wp.inf, dtype=mat23)
+    # In the box frame the tip is 0.125 from the edge x = 0.5, y = 0.75, along (0.6, 0.8, 0).
     wp.launch(
-      cylinder_triangle_kernel,
+      capsule_box_kernel,
       dim=1,
       inputs=[
-        wp.vec3(cylinder_pos),
-        wp.vec3(cylinder_axis),
-        cylinder_radius,
-        cylinder_half_height,
-        wp.vec3(t1),
-        wp.vec3(t2),
-        wp.vec3(t3),
-        tri_radius,
+        wp.vec3(offset + box_rot @ np.array([0.875, 1.25, 0.0])),
+        wp.vec3(box_rot @ np.array([0.6, 0.8, 0.0])),
+        0.15625,
+        0.5,
+        wp.vec3(offset),
+        wp.mat33(box_rot.astype(np.float32)),
+        wp.vec3(0.5, 0.75, 1.0),
       ],
       outputs=[dist, pos, normal],
     )
 
-    return dist.numpy()[0], pos.numpy()[0], normal.numpy()[0]
+    np.testing.assert_allclose(dist.numpy()[0, 0], -0.03125, atol=1e-6)
+    np.testing.assert_allclose(normal.numpy()[0, 0], box_rot @ np.array([-0.6, -0.8, 0.0]), atol=1e-6)
+    # float32 positions are about 1e-4 apart this far from the origin
+    np.testing.assert_allclose(pos.numpy()[0, 0] - offset, box_rot @ np.array([0.490625, 0.7375, 0.0]), atol=1e-4)
 
-  def test_cylinder_above_triangle(self):
-    """Cylinder positioned above the triangle with vertex inside cylinder."""
-    t1 = np.array([0.0, 0.0, 0.0])
-    t2 = np.array([1.0, 0.0, 0.0])
-    t3 = np.array([0.5, 1.0, 0.0])
-    cylinder_pos = np.array([0.0, 0.0, 0.3])
-    cylinder_axis = np.array([0.0, 0.0, 1.0])
-    cylinder_radius = 0.2
-    cylinder_half_height = 0.2
-    tri_radius = 0.0
 
-    dist, pos, normal = self._run_cylinder_triangle(
-      cylinder_pos, cylinder_axis, cylinder_radius, cylinder_half_height, t1, t2, t3, tri_radius
+@wp.kernel(enable_backward=False)
+def capsule_capsule_kernel(
+  # In:
+  cap1_pos: wp.vec3,
+  cap1_axis: wp.vec3,
+  cap1_radius: float,
+  cap1_half_length: float,
+  cap2_pos: wp.vec3,
+  cap2_axis: wp.vec3,
+  cap2_radius: float,
+  cap2_half_length: float,
+  # Out:
+  dist_out: wp.array[wp.vec2],
+  pos_out: wp.array[mat23],
+  normal_out: wp.array[mat23],
+):
+  dist, pos, normal = collision_primitive_core.capsule_capsule(
+    cap1_pos, cap1_axis, cap1_radius, cap1_half_length, cap2_pos, cap2_axis, cap2_radius, cap2_half_length
+  )
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+
+
+class CapsuleCapsuleTest(parameterized.TestCase):
+  """Tests for capsule_capsule collision."""
+
+  @parameterized.product(long_first=[True, False], half_lengths=[(0.3, 0.2), (0.5, 0.25)])
+  def test_parallel_overhang(self, long_first, half_lengths):
+    """Parallel capsules where one overhangs the other: two contacts over the overlap.
+
+    Both contacts at distance 0.07. With half-lengths (0.5, 0.25), ma * mc - mb^2 is exactly
+    0 in float32; with (0.3, 0.2) it is not, so a determinant-based parallel test can miss the
+    parallel case.
+    """
+    axis = wp.vec3(0.0, 0.0, 1.0)
+    long_cap = (wp.vec3(0.0, 0.0, 0.0), axis, 0.05, half_lengths[0])
+    short_cap = (wp.vec3(0.2, 0.0, 0.0), axis, 0.08, half_lengths[1])
+    cap1, cap2 = (long_cap, short_cap) if long_first else (short_cap, long_cap)
+
+    dist = wp.zeros(1, dtype=wp.vec2)
+    pos = wp.zeros(1, dtype=mat23)
+    normal = wp.zeros(1, dtype=mat23)
+    wp.launch(capsule_capsule_kernel, dim=1, inputs=[*cap1, *cap2], outputs=[dist, pos, normal])
+
+    # surface distance: 0.2 - (0.05 + 0.08) = 0.07; contacts at both ends of the shorter capsule
+    h = half_lengths[1]
+    nx = 1.0 if long_first else -1.0
+    np.testing.assert_allclose(dist.numpy()[0], [0.07, 0.07], atol=1e-5)
+    np.testing.assert_allclose(pos.numpy()[0], [[0.085, 0.0, -h], [0.085, 0.0, h]], atol=1e-5)
+    np.testing.assert_allclose(normal.numpy()[0], [[nx, 0.0, 0.0], [nx, 0.0, 0.0]], atol=1e-5)
+
+
+@wp.kernel(enable_backward=False)
+def capsule_tetrahedron_kernel(
+  # In:
+  a: wp.vec3,
+  b: wp.vec3,
+  radius: float,
+  v0: wp.vec3,
+  v1: wp.vec3,
+  v2: wp.vec3,
+  v3: wp.vec3,
+  tet_radius: float,
+  # Out:
+  valid_out: wp.array[bool],
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  valid, dist, pos, normal = collision_primitive_core.capsule_tetrahedron(a, b, radius, v0, v1, v2, v3, tet_radius)
+  valid_out[0] = valid
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+
+
+class CapsuleTetrahedronTest(parameterized.TestCase):
+  """Tests for capsule_tetrahedron collision with the unit tetrahedron."""
+
+  _SQRT1_2 = np.sqrt(0.5)
+  _SQRT1_3 = np.sqrt(1.0 / 3.0)
+
+  @parameterized.named_parameters(
+    # sphere center inside, closest to face z = 0 (depth 0.05)
+    ("sphere_inside", [0.2, 0.2, 0.05], [0.2, 0.2, 0.05], 0.1, -0.15, [0.2, 0.2, 0.075], [0.0, 0.0, 1.0]),
+    # sphere center outside, closest to vertex (0, 0, 0)
+    (
+      "sphere_vertex",
+      [-0.1, -0.1, -0.1],
+      [-0.1, -0.1, -0.1],
+      0.2,
+      np.sqrt(0.03) - 0.2,
+      np.array([-0.1, -0.1, -0.1]) + _SQRT1_3 * (0.2 + 0.5 * (np.sqrt(0.03) - 0.2)),
+      [_SQRT1_3, _SQRT1_3, _SQRT1_3],
+    ),
+    # segment outside, closest to edge x
+    (
+      "capsule_edge_outside",
+      [0.5, -0.1, 0.05],
+      [0.5, 0.05, -0.1],
+      0.05,
+      0.05 * _SQRT1_2 - 0.05,
+      [
+        0.5,
+        -0.025 + _SQRT1_2 * (0.05 + 0.5 * (0.05 * _SQRT1_2 - 0.05)),
+        -0.025 + _SQRT1_2 * (0.05 + 0.5 * (0.05 * _SQRT1_2 - 0.05)),
+      ],
+      [0.0, _SQRT1_2, _SQRT1_2],
+    ),
+    # segment crossing the tetrahedron near edge x, minimum translation along an edge cross product
+    (
+      "capsule_edge_inside",
+      [0.5, -0.1, 0.12],
+      [0.5, 0.12, -0.1],
+      0.05,
+      -0.02 * _SQRT1_2 - 0.05,
+      [
+        0.5,
+        0.01 + _SQRT1_2 * (0.05 + 0.5 * (-0.02 * _SQRT1_2 - 0.05)),
+        0.01 + _SQRT1_2 * (0.05 + 0.5 * (-0.02 * _SQRT1_2 - 0.05)),
+      ],
+      [0.0, _SQRT1_2, _SQRT1_2],
+    ),
+    # segment inside, closest to face z = 0: contact at the deepest endpoint
+    ("capsule_face", [0.1, 0.1, 0.02], [0.3, 0.1, 0.04], 0.01, -0.05, [0.3, 0.1, 0.025], [0.0, 0.0, 1.0]),
+    # same segments with reversed endpoints: translation along the opposite edge axis, deepest
+    # endpoint first
+    (
+      "capsule_edge_inside_reversed",
+      [0.5, 0.12, -0.1],
+      [0.5, -0.1, 0.12],
+      0.05,
+      -0.02 * _SQRT1_2 - 0.05,
+      [
+        0.5,
+        0.01 + _SQRT1_2 * (0.05 + 0.5 * (-0.02 * _SQRT1_2 - 0.05)),
+        0.01 + _SQRT1_2 * (0.05 + 0.5 * (-0.02 * _SQRT1_2 - 0.05)),
+      ],
+      [0.0, _SQRT1_2, _SQRT1_2],
+    ),
+    ("capsule_face_reversed", [0.3, 0.1, 0.04], [0.1, 0.1, 0.02], 0.01, -0.05, [0.3, 0.1, 0.025], [0.0, 0.0, 1.0]),
+    # segment inside and parallel to face z = 0: contact at the middle of the segment
+    ("capsule_face_parallel", [0.1, 0.1, 0.02], [0.3, 0.1, 0.02], 0.01, -0.03, [0.2, 0.1, 0.015], [0.0, 0.0, 1.0]),
+    # sphere inside with tetrahedron radius 0.01: midpoint of the sphere point (z = 0.15) and the
+    # inflated face (z = -0.01)
+    ("sphere_inside_radius", [0.2, 0.2, 0.05], [0.2, 0.2, 0.05], 0.1, -0.16, [0.2, 0.2, 0.07], [0.0, 0.0, 1.0], 0.01),
+  )
+  def test_capsule_tetrahedron(self, a, b, radius, expected_dist, expected_pos, expected_normal, tet_radius=0.0):
+    valid = wp.zeros(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    tet = [wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0), wp.vec3(0.0, 0.0, 1.0)]
+    wp.launch(
+      capsule_tetrahedron_kernel,
+      dim=1,
+      inputs=[wp.vec3(a), wp.vec3(b), radius, *tet, tet_radius],
+      outputs=[valid, dist, pos, normal],
     )
+    self.assertTrue(valid.numpy()[0])
+    np.testing.assert_allclose(dist.numpy()[0], expected_dist, atol=1e-6)
+    np.testing.assert_allclose(pos.numpy()[0], expected_pos, atol=1e-6)
+    np.testing.assert_allclose(normal.numpy()[0], expected_normal, atol=1e-6)
 
-    self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
+  @parameterized.named_parameters(("origin", [0.0, 0.0, 0.0]), ("far", [100.0, -50.0, 30.0]))
+  def test_sphere_center_on_face(self, offset):
+    # sphere centers on the face x + y + z = 1, which are on either side of it within rounding:
+    # the normal is the face normal and the depth is the radius, also far from the origin
+    offset = np.array(offset)
+    tet = [wp.vec3(offset + v) for v in ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])]
+    for w in ([0.2, 0.3, 0.5], [0.6, 0.2, 0.2], [0.25, 0.5, 0.25], [1 / 3, 1 / 3, 1 / 3], [0.45, 0.1, 0.45]):
+      center = wp.vec3(offset + np.array(w))
+      valid = wp.zeros(1, dtype=bool)
+      dist = wp.full(1, wp.inf, dtype=float)
+      pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+      normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+      wp.launch(
+        capsule_tetrahedron_kernel,
+        dim=1,
+        inputs=[center, center, 0.1, *tet, 0.0],
+        outputs=[valid, dist, pos, normal],
+      )
+      self.assertTrue(valid.numpy()[0])
+      np.testing.assert_allclose(dist.numpy()[0], -0.1, atol=1e-4)
+      np.testing.assert_allclose(normal.numpy()[0], -np.full(3, self._SQRT1_3), atol=1e-4)
 
-  def test_cylinder_penetrating_triangle(self):
-    """Cylinder with cap overlapping the triangle plane."""
-    t1 = np.array([0.0, 0.0, 0.0])
-    t2 = np.array([1.0, 0.0, 0.0])
-    t3 = np.array([0.5, 1.0, 0.0])
-    # Position cylinder so its top cap penetrates the triangle plane at z=0
-    # Cylinder center at z=-0.05 with half_height=0.1 means top cap at z=0.05
-    # and vertex t1 at (0,0,0) is within cylinder_radius=0.3 of axis
-    cylinder_pos = np.array([0.0, 0.0, -0.05])
-    cylinder_axis = np.array([0.0, 0.0, 1.0])
-    cylinder_radius = 0.5  # increased radius to ensure triangle is inside
-    cylinder_half_height = 0.1
-    tri_radius = 0.0
-
-    dist, _, _ = self._run_cylinder_triangle(
-      cylinder_pos, cylinder_axis, cylinder_radius, cylinder_half_height, t1, t2, t3, tri_radius
+  def test_degenerate_tetrahedron(self):
+    valid = wp.ones(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    # flat tetrahedron in the plane x + 2 y + 3 z = 0, not axis aligned
+    tet = [wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.3, 0.0, -0.1), wp.vec3(0.0, 0.3, -0.2), wp.vec3(0.3, 0.3, -0.3)]
+    wp.launch(
+      capsule_tetrahedron_kernel,
+      dim=1,
+      inputs=[wp.vec3(0.2, 0.2, 0.0), wp.vec3(0.2, 0.2, 0.0), 0.1, *tet, 0.0],
+      outputs=[valid, dist, pos, normal],
     )
+    self.assertFalse(valid.numpy()[0])
+    np.testing.assert_allclose(dist.numpy()[0], collision_primitive_core.MJ_MAXVAL, atol=1e-6)
+    np.testing.assert_allclose(pos.numpy()[0], [0.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(normal.numpy()[0], [0.0, 0.0, 0.0], atol=1e-6)
 
-    # Triangle overlaps with cylinder cap, should get contact
-    self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
-
-  def test_horizontal_cylinder(self):
-    """Cylinder lying horizontally with triangle vertex near its side."""
-    # Triangle with a vertex at z=0.2 close to cylinder axis
-    t1 = np.array([0.5, 0.0, 0.2])
-    t2 = np.array([1.0, 0.0, 0.2])
-    t3 = np.array([0.75, 0.5, 0.2])
-    # Horizontal cylinder at z=0.2, along x-axis
-    cylinder_pos = np.array([0.5, 0.0, 0.2])
-    cylinder_axis = np.array([1.0, 0.0, 0.0])
-    cylinder_radius = 0.15
-    cylinder_half_height = 0.5
-    tri_radius = 0.05
-
-    dist, pos, normal = self._run_cylinder_triangle(
-      cylinder_pos, cylinder_axis, cylinder_radius, cylinder_half_height, t1, t2, t3, tri_radius
+  @parameterized.named_parameters(
+    # sphere center just outside vertex (0, 0, 0)
+    ("sphere_vertex", [-5e-6, -5e-6, -5e-6], [-5e-6, -5e-6, -5e-6], 0.01, 5e-6 * np.sqrt(3.0), [_SQRT1_3] * 3),
+    # segment crossing just outside edge x, perpendicular to it
+    (
+      "capsule_edge",
+      [0.5, -0.100005, 0.099995],
+      [0.5, 0.099995, -0.100005],
+      0.05,
+      5e-6 * np.sqrt(2.0),
+      [0.0, _SQRT1_2, _SQRT1_2],
+    ),
+    # segment just below face z = 0, overhanging the tetrahedron on both sides
+    ("capsule_face_overhang", [-5.0, 0.5, -1e-7], [5.0, 0.5, -1e-7], 0.01, 1e-7, [0.0, 0.0, 1.0]),
+  )
+  def test_near_touching(self, a, b, radius, separation, expected_normal):
+    # sphere center or capsule axis within 1e-5 of the tetrahedron: the normal is exact
+    valid = wp.zeros(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    tet = [wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0), wp.vec3(0.0, 0.0, 1.0)]
+    wp.launch(
+      capsule_tetrahedron_kernel,
+      dim=1,
+      inputs=[wp.vec3(a), wp.vec3(b), radius, *tet, 0.0],
+      outputs=[valid, dist, pos, normal],
     )
+    self.assertTrue(valid.numpy()[0])
+    np.testing.assert_allclose(dist.numpy()[0], separation - radius, atol=1e-6)
+    np.testing.assert_allclose(normal.numpy()[0], expected_normal, atol=1e-5)
 
-    # Vertex is on the cylinder axis, should get contact with tri_radius
-    self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
-
-  def test_with_triangle_radius(self):
-    """Triangle with non-zero radius (flex element)."""
-    t1 = np.array([0.0, 0.0, 0.0])
-    t2 = np.array([1.0, 0.0, 0.0])
-    t3 = np.array([0.5, 1.0, 0.0])
-    cylinder_pos = np.array([0.0, 0.0, 0.3])
-    cylinder_axis = np.array([0.0, 0.0, 1.0])
-    cylinder_radius = 0.2
-    cylinder_half_height = 0.2
-    tri_radius = 0.05
-
-    dist, pos, normal = self._run_cylinder_triangle(
-      cylinder_pos, cylinder_axis, cylinder_radius, cylinder_half_height, t1, t2, t3, tri_radius
-    )
-
-    self.assertLess(dist[0], collision_primitive_core.MJ_MAXVAL)
+    # the closest point on the tetrahedron is on the plane through the origin normal to the contact
+    # normal, and the contact is at half the depth from it
+    np.testing.assert_allclose(np.dot(pos.numpy()[0], expected_normal), 0.5 * (radius - separation), atol=1e-6)
 
 
 if __name__ == "__main__":

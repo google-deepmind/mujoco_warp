@@ -37,6 +37,7 @@ class MinimalRenderContext:
   enabled_geom_ids: wp.array
   mesh_bounds_size: wp.array
   hfield_bounds_size: wp.array
+  hfield_bounds_zcenter: wp.array
   flex_geom_flexid: wp.array
   flex_geom_edgeid: wp.array
   lower: wp.array
@@ -60,6 +61,7 @@ def _create_minimal_context(mjm, nworld, enabled_geom_groups=None):
     enabled_geom_ids=wp.array(geom_enabled_idx, dtype=int),
     mesh_bounds_size=wp.zeros(max(mjm.nmesh, 1), dtype=wp.vec3),
     hfield_bounds_size=wp.zeros(max(mjm.nhfield, 1), dtype=wp.vec3),
+    hfield_bounds_zcenter=wp.zeros(max(mjm.nhfield, 1), dtype=float),
     flex_geom_flexid=wp.zeros(max(mjm.nflex, 1), dtype=int),
     flex_geom_edgeid=wp.zeros(max(mjm.nflex, 1), dtype=int),
     lower=wp.zeros(nworld * bvh_ngeom, dtype=wp.vec3),
@@ -83,11 +85,12 @@ class BvhTest(absltest.TestCase):
         m.geom_dataid,
         m.geom_size,
         d.geom_xpos,
-        d.geom_xmat,
+        d.geom_xquat,
         rc.bvh_ngeom,
         rc.enabled_geom_ids,
         rc.mesh_bounds_size,
         rc.hfield_bounds_size,
+        rc.hfield_bounds_zcenter,
         rc.lower,
         rc.upper,
         rc.group,
@@ -112,11 +115,12 @@ class BvhTest(absltest.TestCase):
         m.geom_dataid,
         m.geom_size,
         d.geom_xpos,
-        d.geom_xmat,
+        d.geom_xquat,
         rc.bvh_ngeom,
         rc.enabled_geom_ids,
         rc.mesh_bounds_size,
         rc.hfield_bounds_size,
+        rc.hfield_bounds_zcenter,
         rc.lower,
         rc.upper,
         rc.group,
@@ -186,22 +190,137 @@ class BvhTest(absltest.TestCase):
     self.assertEqual(len(set(group_root)), 16, "group_root")
 
   def test_build_mesh_bvh(self):
-    """Tests that build_mesh_bvh creates a valid BVH."""
+    """Tests that build_mesh_bvh creates a valid BVH and reframes tilted-inertia meshes."""
     mjm, mjd, m, d = test_data.fixture("ray.xml")
 
-    mesh, half = bvh.build_mesh_bvh(mjm, 0)
+    mesh, half, bvh_rot, reframed = bvh.build_mesh_bvh(mjm, 0)
 
     self.assertNotEqual(mesh.id, wp.uint64(0), "mesh id")
     self.assertFalse(np.array_equal(np.array(half), np.array([0.0, 0.0, 0.0])), "mesh half size")
+    self.assertFalse(reframed)
+    np.testing.assert_allclose(np.array(bvh_rot).reshape(3, 3), np.eye(3))
+
+    mjm_l, _, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="l_shape"
+                vertex="0 0 0  0.6 0 0  0.6 0.15 0  0.15 0.15 0  0.15 0.5 0  0 0.5 0
+                        0 0 0.12  0.6 0 0.12  0.6 0.15 0.12  0.15 0.15 0.12  0.15 0.5 0.12  0 0.5 0.12"
+                face="0 2 1  0 3 2  0 4 3  0 5 4
+                      6 7 8  6 8 9  6 9 10  6 10 11
+                      0 1 7  0 7 6  1 2 8  1 8 7  2 3 9  2 9 8
+                      3 4 10  3 10 9  4 5 11  4 11 10  5 0 6  5 6 11"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="l_shape"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mesh_l, _, bvh_rot_l, reframed_l = bvh.build_mesh_bvh(mjm_l, 0)
+    self.assertNotEqual(mesh_l.id, wp.uint64(0))
+    self.assertTrue(reframed_l)
+    self.assertFalse(np.allclose(np.array(bvh_rot_l).reshape(3, 3), np.eye(3)))
 
   def test_build_hfield_bvh(self):
     """Tests that build_hfield_bvh creates a valid BVH."""
     mjm, mjd, m, d = test_data.fixture("ray.xml")
 
-    hmesh, half = bvh.build_hfield_bvh(mjm, 0)
+    hmesh, half, _ = bvh.build_hfield_bvh(mjm, 0)
 
     self.assertNotEqual(hmesh.id, wp.uint64(0), "hfield id")
     self.assertFalse(np.array_equal(np.array(half), np.array([0.0, 0.0, 0.0])), "hfield half size")
+
+  def test_build_hfield_bvh_closed_prism(self):
+    """Tests that the hfield mesh is a closed prism with outward winding and no T-junctions."""
+    # flat border rows and columns are merged by _optimize_hfield_mesh, the bump is not
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <hfield name="hf" nrow="5" ncol="6" size="1 0.8 0.5 0.2"
+                elevation="0 0 0 0 0 0  0 0 0 0 0 0  0 0 1 .5 0 0  0 0 0 0 0 0  .2 .2 .2 .2 .2 .2"/>
+      </asset>
+      <worldbody>
+        <geom type="hfield" hfield="hf"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    hmesh, _, _ = bvh.build_hfield_bvh(mjm, 0)
+    points = hmesh.points.numpy().astype(np.float64)
+    tris = hmesh.indices.numpy().reshape(-1, 3)
+
+    nr, nc = mjm.hfield_nrow[0], mjm.hfield_ncol[0]
+    data = mjm.hfield_data.reshape((nr, nc))
+    sz = mjm.hfield_size[0]
+    _, top_indices, _ = bvh._optimize_hfield_mesh(data, nr, nc, sz[0], sz[1], sz[2], 0.5 * (nc - 1), 0.5 * (nr - 1))
+    ntop = top_indices.shape[0] // 3
+    self.assertGreater(tris.shape[0], ntop)
+
+    # every wall and base edge is shared with exactly one other triangle in the opposite
+    # direction, so the seams with the top surface and the bottom are watertight (no T-junctions)
+    directed = {}
+    for a, b, c in tris:
+      for e in ((a, b), (b, c), (c, a)):
+        directed[e] = directed.get(e, 0) + 1
+    for a, b, c in tris[ntop:]:
+      for e in ((a, b), (b, c), (c, a)):
+        self.assertEqual(directed[e], 1, f"duplicate edge {e}")
+        self.assertEqual(directed.get((e[1], e[0]), 0), 1, f"open seam edge {e}")
+
+    # outward winding: wall and base normals point away from the prism axis or down
+    p0, p1, p2 = points[tris[ntop:, 0]], points[tris[ntop:, 1]], points[tris[ntop:, 2]]
+    normal = np.cross(p1 - p0, p2 - p0)
+    centroid = (p0 + p1 + p2) / 3.0
+    on_base = np.isclose(centroid[:, 2], -sz[3])
+    self.assertTrue(np.all(normal[on_base, 2] < 0.0), "base winding")
+    wall = ~on_base
+    self.assertTrue(np.all(np.einsum("ij,ij->i", normal[wall, :2], centroid[wall, :2]) > 0.0), "wall winding")
+
+  def test_compute_bvh_bounds_hfield_tight_z(self):
+    """Tests that hfield scene bounds stay tight in z when the base is thicker than the relief."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <asset>
+        <hfield name="hf" nrow="3" ncol="3" size="1 0.5 0.2 1" elevation="0 0 0 0 1 0 0 0 0"/>
+      </asset>
+      <worldbody>
+        <geom type="hfield" hfield="hf" pos="0.3 -0.1 0.5"/>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    rc = _create_minimal_context(mjm, d.nworld)
+    _, half, z_center = bvh.build_hfield_bvh(mjm, 0)
+    rc.hfield_bounds_size = wp.array([half], dtype=wp.vec3)
+    rc.hfield_bounds_zcenter = wp.array([z_center], dtype=float)
+
+    wp.launch(
+      kernel=bvh._compute_bvh_bounds,
+      dim=(d.nworld, rc.bvh_ngeom),
+      inputs=[
+        m.geom_type,
+        m.geom_dataid,
+        m.geom_size,
+        d.geom_xpos,
+        d.geom_xquat,
+        rc.bvh_ngeom,
+        rc.enabled_geom_ids,
+        rc.mesh_bounds_size,
+        rc.hfield_bounds_size,
+        rc.hfield_bounds_zcenter,
+        rc.lower,
+        rc.upper,
+        rc.group,
+      ],
+    )
+
+    # the prism spans z in [-size[3], size[2]] = [-1, 0.2] around the geom position
+    _assert_eq(rc.lower.numpy()[0], [-0.7, -0.6, -0.5], "hfield lower")
+    _assert_eq(rc.upper.numpy()[0], [1.3, 0.4, 0.7], "hfield upper")
 
 
 if __name__ == "__main__":
