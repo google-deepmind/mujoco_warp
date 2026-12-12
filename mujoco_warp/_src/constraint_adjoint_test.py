@@ -159,6 +159,59 @@ class ConstraintAdjointTest(parameterized.TestCase):
     d.qvel.assign(np.array([[0.6, 0.2, -0.3, 0.1, 0.2, 0.3], [-0.4, 0.3, -0.2, -0.2, 0.1, -0.1]], np.float32)[:nworld])
     self._check_gradient(mjm, m, d, "qvel")
 
+  @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"))
+  def test_contact_scratch_reuse(self, nworld, cone):
+    """Replay with active, separating and missing contacts and poisoned capacity tails."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".005" solver="Newton" cone="{cone}"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .09"><joint type="slide"/><geom size=".1" mass="1"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=16,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=8, njmax=16)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    (bc,) = tape._mjwarp_contexts.values()
+    seed = wp.array(np.array([[1.0], [-0.5]], np.float32)[:nworld])
+
+    def run():
+      mjw.step(m, d, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    run()
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as capture:
+        run()
+    for height, velocity in ((0.0, -0.2), (0.0, 2.0), (0.1, 0.0), (0.0, -0.2)):
+      d.qpos.assign(np.array([[height], [0.1 - height]], np.float32)[:nworld])
+      d.qvel.assign(np.array([[velocity], [-0.1]], np.float32)[:nworld])
+      for buf in (bc.adj_contact_pos, bc.adj_contact_frame, bc.adj_efc_pos):
+        buf.fill_(wp.nan)
+      if wp.get_device().is_cuda:
+        wp.capture_launch(capture.graph)
+      else:
+        run()
+      count = out.nacon.numpy()[0]
+      self.assertEqual(count, int(height == 0.0) if nworld == 1 else 1)
+      for buf in (bc.adj_contact_pos, bc.adj_contact_frame):
+        self.assertTrue(np.isfinite(buf.numpy()[:count]).all())
+        self.assertTrue(np.isnan(buf.numpy()[count:]).all())
+      if velocity > 0:
+        self.assertEqual(bc.adj_efc_pos.numpy()[0, out.contact.efc_address.numpy()[0, 0]], 0.0)
+      self.assertTrue(np.isfinite(d.qpos.grad.numpy()).all())
+      self.assertTrue(np.isfinite(d.qvel.grad.numpy()).all())
+      if nworld == 2:
+        self.assertFalse(np.allclose(*d.qvel.grad.numpy()))
+
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), unsupported_collision=(False, True))
   def test_joint_equality(self, nworld, integrator, unsupported_collision):
     collision = 'contype="1" conaffinity="1"' if unsupported_collision else 'contype="0" conaffinity="0"'

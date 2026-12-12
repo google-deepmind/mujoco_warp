@@ -871,10 +871,15 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
     cid = wp.tid()
     if cid >= nacon_in[0]:
       return
+    # Each contact owns its pose and first constraint row. Initialize even inactive
+    # contacts before the geometry reverse and the separate flex accumulation.
+    res_contact_pos_out[cid] = wp.vec3()
+    res_contact_frame_out[cid] = wp.mat33()
     w = contact_worldid_in[cid]
     e0 = contact_efc_address_in[cid, 0]
     if e0 < 0:
       return
+    res_efc_pos_out[w, e0] = 0.0
     geom = contact_geom_in[cid]
     if geom[0] < 0 or geom[1] < 0:
       return
@@ -951,8 +956,8 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
     friction_bar = force_derivatives[1] + jacobian_derivatives[1]
     Vb, Ab, Zb = force_derivatives[2], force_derivatives[3], jacobian_derivatives[2]
     pos_bar = force_derivatives[4]
-    res_contact_frame_out[cid] += frame_bar
-    wp.atomic_add(res_efc_pos_out, w, e0, pos_bar)  # kernel_analyzer: ignore[atomic]
+    res_contact_frame_out[cid] = frame_bar
+    res_efc_pos_out[w, e0] = pos_bar
     if wp.static(geom_friction_grad or pair_friction_grad):
       _contact_material_vjp(
         ngeom,
@@ -990,6 +995,6 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
       # doff/dcom = -doff/dp
       wp.atomic_add(res_subtree_com_out, w, root, wp.cross(a, Gl))  # kernel_analyzer: ignore[atomic]
       d0, d1 = constraint._dof_chain_advance(dof_parentid, d0, d1, 1)
-    res_contact_pos_out[cid] += cpos_acc
+    res_contact_pos_out[cid] = cpos_acc
 
   return kernel

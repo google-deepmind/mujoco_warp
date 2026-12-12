@@ -356,9 +356,6 @@ def _reset_backward_context(m: Model, d: Data, bc: BackwardContext):
       if getattr(m, name).requires_grad:
         getattr(bc, "res_" + name).zero_()
     if d.naconmax:
-      bc.adj_efc_pos.zero_()
-      bc.adj_contact_pos.zero_()
-      bc.adj_contact_frame.zero_()
       bc.adj_subtree_com.zero_()
       bc.adj_cdof.zero_()
 
