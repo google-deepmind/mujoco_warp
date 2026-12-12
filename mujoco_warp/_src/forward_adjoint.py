@@ -403,6 +403,57 @@ def implicit_solve(m: Model) -> bool:
   return False
 
 
+@cache_kernel
+def _integration_solve_block(size: int):
+  """Solves both integration systems before discarding the shared Cholesky factor."""
+  area = size * size
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # In:
+    block_elemid: wp.array[int],
+    block_dof: wp.array[int],
+    qderiv: wp.array2d[float],
+    Ma: wp.array2d[float],
+    adj_qacc: wp.array2d[float],
+    # Out:
+    qacc_advance_out: wp.array2d[float],
+    y_out: wp.array2d[float],
+  ):
+    worldid, blk = wp.tid()
+    start = block_dof[blk]
+    # Match smooth._tile_cholesky_factorize_solve_block, including its unpadded gather.
+    idx = wp.tile_load(block_elemid, shape=(area,), offset=(blk * area,), storage="shared", bounds_check=False)
+    block = wp.tile_load_indexed(qderiv[worldid], idx, shape=(area,), storage="shared")
+    factor = wp.tile_reshape(block, (size, size))
+    wp.tile_cholesky_inplace(factor, fill_mode="upper")
+    rhs = wp.tile_load(Ma[worldid], shape=(size,), offset=(start,))
+    acc = wp.tile_cholesky_solve(factor, rhs, fill_mode="upper")
+    wp.tile_store(qacc_advance_out[worldid], acc, offset=(start,))
+    bar = wp.tile_load(adj_qacc[worldid], shape=(size,), offset=(start,))
+    y = wp.tile_cholesky_solve(factor, bar, fill_mode="upper")
+    wp.tile_store(y_out[worldid], y, offset=(start,))
+
+  return kernel
+
+
+def _integration_solve(m: Model, d: Data, Ma: wp.array, adj_qacc: wp.array, bc: BackwardContext):
+  """Computes Q^-1 Ma and Q^-T adj_qacc for the symmetric integration blocks."""
+  # Scalar and sparse blocks use the stored factor as workspace across launches.
+  if bc.qLD.shape[1] > m.qLD_block_total or any(not tile.elemid.size for tile in m.M_tiles):
+    smooth.factor_solve_i(m, d, bc.qDeriv, bc.qLD, bc.qLDiagInv, bc.qacc_advance, Ma, store_factor=True)
+    smooth.solve_LD(m, d, bc.qLD, bc.qLDiagInv, bc.y_remap, adj_qacc)
+    return
+  for tile in m.M_tiles:
+    wp.launch_tiled(
+      _integration_solve_block(tile.size),
+      dim=(d.nworld, tile.adr.size),
+      inputs=[tile.elemid, tile.adr, bc.qDeriv, Ma, adj_qacc],
+      outputs=[bc.qacc_advance, bc.y_remap],
+      block_dim=m.block_dim.cholesky_factorize_solve,
+    )
+
+
 @event_scope
 def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
   """Propagates state cotangents, using the preserved output velocity for implicit integration."""
@@ -472,8 +523,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     Ma = bc.Ma
 
   if use_implicit_solve:
-    smooth.factor_solve_i(m, d_bwd, bc.qDeriv, bc.qLD, bc.qLDiagInv, qacc_advance, Ma, store_factor=True)
-    smooth.solve_LD(m, d_bwd, bc.qLD, bc.qLDiagInv, bc.y_remap, adj_qacc)
+    _integration_solve(m, d_bwd, Ma, adj_qacc, bc)
     if implicitfast:
       forward.implicit_free_body(m, d_bwd, bc.free_block, Ma, qacc_advance, solve=True)
       wp.launch(

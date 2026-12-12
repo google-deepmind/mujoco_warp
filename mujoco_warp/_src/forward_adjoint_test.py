@@ -25,6 +25,8 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import adjoint
 from mujoco_warp._src import diff
+from mujoco_warp._src import forward_adjoint
+from mujoco_warp._src import smooth
 
 
 class ForwardAdjointTest(parameterized.TestCase):
@@ -34,6 +36,46 @@ class ForwardAdjointTest(parameterized.TestCase):
     super().setUp()
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
+
+  @parameterized.product(nworld=(1, 2), mixed=(False, True))
+  def test_integration_solve(self, nworld, mixed):
+    """Two independent right-hand sides use one factor, including across multiple blocks."""
+    link = '<body pos=".12 0 0"><joint armature=".5"/><geom size=".04" mass=".3" contype="0" conaffinity="0"/>'
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <replicate count="2" offset="0 0 1">{link * 7}{"</body>" * 7}</replicate>
+          {link + "</body>" if mixed else ""}
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      qpos_noise=0.1,
+    )
+    self.assertTrue(any(tile.elemid.size for tile in m.M_tiles))
+    self.assertEqual(any(not tile.elemid.size for tile in m.M_tiles), mixed)
+    bc = adjoint.create_backward_context(m, d)
+    wp.copy(bc.qDeriv, d.M)
+    rng = np.random.default_rng(12)
+    rhs, bar = (wp.array(rng.normal(size=(nworld, m.nv)), dtype=float) for _ in range(2))
+    expected_acc, expected_y = wp.empty_like(rhs), wp.empty_like(bar)
+    smooth.factor_solve_i(m, d, bc.qDeriv, bc.qLD, bc.qLDiagInv, expected_acc, rhs)
+    smooth.solve_LD(m, d, bc.qLD, bc.qLDiagInv, expected_y, bar)
+
+    bc.qLD.fill_(wp.inf)
+    bc.qacc_advance.fill_(wp.inf)
+    bc.y_remap.fill_(wp.inf)
+    forward_adjoint._integration_solve(m, d, rhs, bar, bc)
+    for actual, expected in ((bc.qacc_advance, expected_acc), (bc.y_remap, expected_y)):
+      self.assertTrue(np.isfinite(actual.numpy()).all())
+      np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+      if nworld == 2:
+        self.assertFalse(np.allclose(*actual.numpy()))
+    if not mixed:
+      self.assertTrue(np.isinf(bc.qLD.numpy()).all())
 
   @parameterized.product(
     nworld=(1, 2), integrator=("Euler", "implicitfast"), forces=("zero", "sparse", "dense", "force", "torque")
