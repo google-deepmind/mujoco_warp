@@ -219,6 +219,9 @@ def dof_to_qpos(
 def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool):
   """Shares body wrenches across joint projections in bounded chunks."""
   tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+  # RNE is invariant to translation of the entire tree. Rotate about its COM to
+  # avoid subtracting large translation terms in the free joint's rotation VJP.
+  rotate_about_com = not contact and not with_com
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -306,7 +309,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool):
                   wp.spatial_bottom(s),
                   wp.spatial_top(s),
                   point,
-                  xanchor_in[w, root_joint],
+                  origin if wp.static(rotate_about_com) else xanchor_in[w, root_joint],
                   xquat_in[w, body],
                   local_point,
                   wp.static(contact) and body == root,
@@ -321,6 +324,8 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool):
             if free_root:
               for axis in range(3):
                 s = cdof_in[w, root_dadr + 3 + axis]
+                if wp.static(rotate_about_com):
+                  s = wp.spatial_vector(wp.spatial_top(s), wp.vec3())
                 root_motion[axis] += wp.dot(adj_cdof[w, dof], math.motion_cross(s, cdof_in[w, dof]))
           if wp.static(with_com):
             mass = body_subtreemass[w % body_subtreemass.shape[0], root]
@@ -414,16 +419,16 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool):
             total = translation + addend
             translation_error = (total - translation) - addend
             translation = total
-        for child in range(body, body + body_subtreenum[body]):
-          if wp.static(not contact):
-            # Match the body order used to accumulate the cinert COM cotangent.
-            translation += adj_pos[w, child]
-          if wp.static(with_com):
+        if wp.static(with_com):
+          for child in range(body, body + body_subtreenum[body]):
+            if wp.static(not contact):
+              translation += adj_pos[w, child]
             mass_addend = body_mass[w % body_mass.shape[0], child] - mass_error
             mass_total = mass_sum + mass_addend
             mass_error = (mass_total - mass_sum) - mass_addend
             mass_sum = mass_total
-        translation += adj_com[w, body]
+        if wp.static(not rotate_about_com):
+          translation += adj_com[w, body]
         if wp.static(with_com):
           mass = body_subtreemass[w % body_subtreemass.shape[0], body]
           if mass >= MJ_MINVAL:
@@ -452,7 +457,7 @@ def kinematics_qpos_vjp(
   adj_pos: wp.array2d,
   adj_quat: wp.array2d,
   adj_cdof: wp.array2d,
-  adj_com: wp.array2d,
+  adj_com: wp.array2d | None,
   ceff: wp.array2d | None,
   adj_dof: wp.array2d,
   adj_qpos: wp.array2d,
@@ -463,7 +468,8 @@ def kinematics_qpos_vjp(
 
   Contact selects geometry poses; otherwise poses are body-inertial frames.
   Adds to adj_qpos and overwrites adj_dof and the root entries of ceff. Pass None
-  for ceff when the COM and cdof origin contributions cancel analytically.
+  for ceff when the COM and cdof origin contributions cancel analytically. For inertial
+  poses this also assumes the contraction is invariant to free translation, as in RNE.
   """
   if ceff is not None:
     wp.launch(

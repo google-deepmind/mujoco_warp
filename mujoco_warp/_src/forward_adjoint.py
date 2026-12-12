@@ -704,6 +704,7 @@ def smooth_qpos_backward(
     bc,
     xfrc_applied=d.xfrc_applied,
     body_gravcomp=m.body_gravcomp if passive_enabled else None,
+    store_com=mocap_grad,
   )
   if mocap_grad:
     smooth_kinematics_adjoint.kinematics_mocap_backward(m, d_bwd, bc)

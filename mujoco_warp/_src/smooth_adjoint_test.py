@@ -144,6 +144,84 @@ class SmoothAdjointTest(parameterized.TestCase):
       if nworld == 2:
         self.assertFalse(np.allclose(*actual))
 
+  @parameterized.parameters(1, 2)
+  def test_free_tree_rne(self, nworld):
+    """Free rotation includes off-center inertias, gravity, an applied wrench and the mass term."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos=".1 -.2 1" euler="20 10 -15" gravcomp=".25">
+            <freejoint/>
+            <geom type="box" pos=".03 .05 .02" size=".1 .2 .1" mass="1.3"/>
+            <body pos=".1 .02 .15" gravcomp=".6">
+              <joint type="ball"/>
+              <geom type="capsule" fromto="0 0 0 .25 .1 0" size=".04" mass=".7"/>
+              <body pos=".25 .1 0">
+                <joint axis="0 1 0"/>
+                <geom type="capsule" fromto="0 0 0 .15 0 .1" size=".03" mass=".4"/>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+        <option><flag contact="disable"/></option>
+      </mujoco>
+      """,
+      nworld=nworld,
+      qvel_noise=0.3,
+    )
+    rng = np.random.default_rng(35)
+    qpos = d.qpos.numpy().astype(float)
+    for position in qpos:
+      mujoco.mj_integratePos(mjm, position, rng.normal(size=m.nv), 0.2)
+    d.qpos.assign(qpos.astype(np.float32))
+    wrench = rng.normal(size=(nworld, m.nbody, 6)).astype(np.float32)
+    d.xfrc_applied.assign(wrench)
+    mjw.forward(m, d)
+    qacc, lam, y, v = (rng.normal(size=d.qvel.shape).astype(np.float32) for _ in range(4))
+    d.qacc.assign(qacc)
+    bc = adjoint.create_backward_context(m, d)
+    bc.ceff.fill_(wp.nan)
+    bc.adj_subtree_com.fill_(wp.nan)
+    position_bar = wp.full_like(d.qpos, 0.25)
+    smooth_adjoint.rne_backward(
+      m,
+      d,
+      wp.array(lam),
+      wp.array(y),
+      wp.array(v),
+      position_bar,
+      wp.zeros_like(d.qvel),
+      bc,
+      xfrc_applied=d.xfrc_applied,
+      body_gravcomp=m.body_gravcomp,
+      store_com=False,
+    )
+    actual = position_bar.numpy() - 0.25
+    np.testing.assert_array_equal(actual[:, :3], 0.0)
+    qpos, qvel = d.qpos.numpy().astype(float), d.qvel.numpy()
+    native = mujoco.MjData(mjm)
+    mass = np.empty((m.nv, m.nv))
+    for world in range(nworld):
+      native.qvel[:] = qvel[world]
+      for direction in np.eye(m.nv):
+        values, positions = [], []
+        for sign in (-1, 1):
+          native.qpos[:] = qpos[world]
+          mujoco.mj_integratePos(mjm, native.qpos, direction, sign * 1e-6)
+          positions.append(native.qpos.copy())
+          mujoco.mj_forward(mjm, native)
+          mujoco.mj_fullM(mjm, native, mass)
+          residual = mass @ qacc[world] + native.qfrc_bias - native.qfrc_gravcomp
+          for body in range(1, m.nbody):
+            load = -wrench[world, body].astype(float)
+            mujoco.mj_applyFT(mjm, native, load[:3], load[3:], native.xipos[body], body, residual)
+          values.append(lam[world] @ residual - y[world] @ mass @ v[world])
+        tangent = (positions[0] - positions[1]) / 2e-6
+        np.testing.assert_allclose(actual[world] @ tangent, (values[0] - values[1]) / 2e-6, atol=1e-5, rtol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
   @parameterized.product(nworld=(1, 2), joint=("hinge", "slide", "ball", "free"))
   def test_spring_qpos(self, nworld, joint):
     mjm, _, m, d = test_data.fixture(

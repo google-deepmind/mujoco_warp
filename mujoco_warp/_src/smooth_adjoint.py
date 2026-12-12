@@ -212,10 +212,13 @@ def _xfrc_kinematics_vjp(
     wp.atomic_add(adj_cdof_out, worldid, dofid, cdof_bar)  # kernel_analyzer: ignore[atomic]
     dofid = dof_parentid[dofid]
   adj_xipos_out[worldid, bodyid] += offset_bar
-  wp.atomic_sub(adj_subtree_com_out, worldid, rootid, offset_bar)  # kernel_analyzer: ignore[atomic]
+  if adj_subtree_com_out:
+    wp.atomic_sub(adj_subtree_com_out, worldid, rootid, offset_bar)  # kernel_analyzer: ignore[atomic]
 
 
-def xfrc_kinematics_backward(m: Model, d: Data, lam: wp.array2d, xfrc_applied: wp.array2d, bc: BackwardContext):
+def xfrc_kinematics_backward(
+  m: Model, d: Data, lam: wp.array2d, xfrc_applied: wp.array2d, bc: BackwardContext, *, store_com: bool = True
+):
   """Accumulates the kinematic VJP of -lam.T @ J(q).T @ xfrc_applied."""
   wp.launch(
     _xfrc_kinematics_vjp,
@@ -232,7 +235,7 @@ def xfrc_kinematics_backward(m: Model, d: Data, lam: wp.array2d, xfrc_applied: w
       d.cdof,
       lam,
     ],
-    outputs=[bc.adj_xipos, bc.adj_subtree_com, bc.adj_cdof],
+    outputs=[bc.adj_xipos, bc.adj_subtree_com if store_com else None, bc.adj_cdof],
   )
 
 
@@ -439,7 +442,8 @@ def _rne_vjp(nbody: int, with_mass: bool, mass_grad: bool, inertia_grad: bool):
           )
           adj_xipos_out[w, body] = offset_bar
           adj_xiquat_out[w, body] = orientation_bar
-          wp.atomic_sub(adj_subtree_com_out, w, root, offset_bar)  # kernel_analyzer: ignore[atomic]
+          if adj_subtree_com_out:
+            wp.atomic_sub(adj_subtree_com_out, w, root, offset_bar)  # kernel_analyzer: ignore[atomic]
           if wp.static(mass_grad):
             wp.atomic_add(res_body_mass_out, w % body_mass.shape[0], body, mass_bar)  # kernel_analyzer: ignore[atomic]
           if wp.static(inertia_grad):
@@ -493,9 +497,15 @@ def rne_backward(
   bc: BackwardContext,
   xfrc_applied: wp.array2d | None = None,
   body_gravcomp: wp.array2d | None = None,
+  *,
+  store_com: bool = True,
 ):
-  """Adds the RNE qpos and qvel VJPs with optional -mass_y.T @ M @ mass_w."""
-  bc.adj_subtree_com.zero_()
+  """Adds the RNE qpos and qvel VJPs with optional -mass_y.T @ M @ mass_w.
+
+  Set store_com to retain the direct COM cotangent for a subsequent mocap VJP.
+  """
+  if store_com:
+    bc.adj_subtree_com.zero_()
   mass_grad = m.body_mass.requires_grad
   inertia_grad = m.body_inertia.requires_grad
   if mass_grad:
@@ -540,14 +550,16 @@ def rne_backward(
       bc.adj_cvel,
       bc.adj_xipos,
       bc.adj_xiquat,
-      bc.adj_subtree_com,
+      bc.adj_subtree_com if store_com else None,
       bc.res_body_mass if mass_grad else None,
       bc.res_body_inertia if inertia_grad else None,
     ],
   )
   comvel_backward(m, d, bc.adj_cvel, bc.adj_cdof_dot, res_qvel, bc=bc)
   if xfrc_applied is not None:
-    xfrc_kinematics_backward(m, d, lam, xfrc_applied, bc)
+    xfrc_kinematics_backward(m, d, lam, xfrc_applied, bc, store_com=store_com)
+  # A change of spatial origin shifts both cdof and the inertias. Their contributions
+  # cancel in the force-motion pairing, including the mass term and applied wrenches.
   smooth_kinematics_adjoint.kinematics_qpos_vjp(
     m,
     d,
@@ -555,8 +567,8 @@ def rne_backward(
     bc.adj_xipos,
     bc.adj_xiquat,
     bc.adj_cdof,
-    bc.adj_subtree_com,
-    bc.ceff,
+    None,
+    None,
     bc.kinematic_res_dof,
     res_qpos,
   )
