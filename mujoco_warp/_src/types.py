@@ -3713,10 +3713,7 @@ class BackwardContext:
     res_eq_solimp: eq_solimp residual VJP                                  (*, neq, mjNIMP)
     res_jnt_solref: jnt_solref residual VJP                                (*, njnt, mjNREF)
     res_jnt_solimp: jnt_solimp residual VJP                                (*, njnt, mjNIMP)
-    smooth_h: com-velocity reverse cotangent of a dof's pre-joint velocity (nworld, nv, 6)
-    smooth_k: com-velocity reverse direct cdof cotangent                   (nworld, nv, 6)
-    smooth_H: per-body sum of smooth_h                                     (nworld, nbody, 6)
-    smooth_W: subtree sum of cvel cotangents plus descendant smooth_H      (nworld, nbody, 6)
+    smooth_children: child velocity cotangents for trees larger than a tile (nworld, nbody, 6)
     res_body_mass: body_mass residual VJP                                  (*, nbody)
     res_body_inertia: body_inertia residual VJP                            (*, nbody, 3)
   """
@@ -3772,9 +3769,6 @@ class BackwardContext:
   res_eq_solimp: wp.array = None
   res_jnt_solref: wp.array = None
   res_jnt_solimp: wp.array = None
-  smooth_h: array("nworld", "nv", wp.spatial_vector) = None
-  smooth_k: array("nworld", "nv", wp.spatial_vector) = None
-  smooth_H: array("nworld", "nbody", wp.spatial_vector) = None
-  smooth_W: array("nworld", "nbody", wp.spatial_vector) = None
+  smooth_children: array("nworld", "nbody", wp.spatial_vector) = None
   res_body_mass: wp.array = None
   res_body_inertia: wp.array = None

@@ -37,6 +37,58 @@ class SmoothAdjointTest(parameterized.TestCase):
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
 
   @parameterized.product(nworld=(1, 2), fixed_bodies=(0, 129))
+  def test_comvel_reverse(self, nworld, fixed_bodies):
+    """Joint order, shared rotational axes and descendant terms match native comVel."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <default><geom size=".04" mass=".5" contype="0" conaffinity="0"/></default>
+        <worldbody>
+          <body><freejoint/><geom/>
+            <body pos=".3 .1 0"><joint type="slide" axis="0 1 0"/><joint type="ball"/><geom/>
+              <body pos=".1 -.2 .3"><joint axis="1 1 0"/><joint axis="0 1 0"/><geom/></body>
+              {'<body pos=".1 0 0"><geom/></body>' * fixed_bodies}
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      qpos_noise=0.1,
+    )
+    rng = np.random.default_rng(367)
+    d.qvel.assign(rng.normal(size=d.qvel.shape).astype(np.float32))
+    mjw.forward(m, d)
+    cvel_bar = rng.normal(size=(nworld, m.nbody, 6)).astype(np.float32)
+    dot_bar = rng.normal(size=(nworld, m.nv, 6)).astype(np.float32)
+    bc = adjoint.create_backward_context(m, d)
+    if fixed_bodies:
+      bc.smooth_children.fill_(wp.nan)
+    else:
+      self.assertIsNone(bc.smooth_children)
+    bc.adj_cdof.zero_()
+    result = wp.full_like(d.qvel, 0.25)
+    smooth_adjoint.comvel_backward(
+      m, d, wp.array(cvel_bar, dtype=wp.spatial_vector), wp.array(dot_bar, dtype=wp.spatial_vector), result, bc
+    )
+    for world in range(nworld):
+      native = mujoco.MjData(mjm)
+      native.qpos[:] = d.qpos.numpy()[world]
+      mujoco.mj_kinematics(mjm, native)
+      mujoco.mj_comPos(mjm, native)
+      # At fixed qpos both outputs are linear in qvel, so basis vectors give the exact transpose.
+      expected = np.zeros(m.nv)
+      for dof, direction in enumerate(np.eye(m.nv)):
+        native.qvel[:] = direction
+        mujoco.mj_comVel(mjm, native)
+        expected[dof] = np.sum(native.cvel * cvel_bar[world]) + np.sum(native.cdof_dot * dot_bar[world])
+      np.testing.assert_allclose(result.numpy()[world] - 0.25, expected, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*result.numpy()))
+
+  @parameterized.product(nworld=(1, 2), fixed_bodies=(0, 129))
   def test_rne(self, nworld, fixed_bodies):
     """Check derivatives of the RNE force residual at fixed acceleration."""
     mjm, _, m, d = test_data.fixture(

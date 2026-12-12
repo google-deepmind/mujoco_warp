@@ -266,6 +266,8 @@ def _allocate_backward_context(m: Model, d: Data, bc: BackwardContext, *, kinema
   for field in dataclasses.fields(bc):
     if kinematics_only and field.name not in fk_fields:
       continue
+    if field.name == "smooth_children" and m.nbody <= smooth.WORLD_SUM_BLOCK:
+      continue
     if is_array_spec(field.type) and getattr(bc, field.name) is None:
       shape = tuple(sizes[dim] if isinstance(dim, str) else dim for dim in field.type.shape)
       setattr(bc, field.name, wp.empty(shape, dtype=field.type.dtype))

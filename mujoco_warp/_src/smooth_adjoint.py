@@ -169,24 +169,6 @@ def spring_qpos_vjp(m: Model, d: Data, lam: wp.array2d, res_qpos: wp.array2d):
   )
 
 
-# The body's own H is added by the same-body reverse; only descendants contribute here.
-@wp.kernel(enable_backward=False)
-def _comvel_W_sum(
-  # Model:
-  body_subtreenum: wp.array[int],
-  # In:
-  adj_cvel: wp.array2d[wp.spatial_vector],
-  H_in: wp.array2d[wp.spatial_vector],
-  # Out:
-  W_out: wp.array2d[wp.spatial_vector],
-):
-  w, b = wp.tid()
-  acc = adj_cvel[w, b]
-  for child in range(b + 1, b + body_subtreenum[b]):
-    acc += adj_cvel[w, child] + H_in[w, child]
-  W_out[w, b] = acc
-
-
 @wp.kernel(enable_backward=False)
 def _xfrc_kinematics_vjp(
   # Model:
@@ -619,128 +601,119 @@ def _cv_scatter3(
 
 
 @wp.func
-def _comvel_rot3_vjp(
+def _comvel_child(
+  # Model:
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
   # Data in:
   cdof_in: wp.array2d[wp.spatial_vector],
   # In:
+  adj_cvel: wp.array2d[wp.spatial_vector],
   adj_cdof_dot: wp.array2d[wp.spatial_vector],
   w: int,
-  dofid: int,
-  velocity: wp.spatial_vector,
-  # Out:
-  h_out: wp.array2d[wp.spatial_vector],
-  k_out: wp.array2d[wp.spatial_vector],
+  b: int,
 ) -> wp.spatial_vector:
-  hsum = wp.spatial_vector()
-  for axis in range(3):
-    i = dofid + axis
-    g = adj_cdof_dot[w, i]
-    h = math.motion_cross_force(cdof_in[w, i], g)
-    h_out[w, i] = h
-    k_out[w, i] = -math.motion_cross_force(velocity, g)
-    hsum += h
-  return hsum
+  """Velocity cotangent passed to a parent. Free joints only occur at roots."""
+  total = wp.spatial_vector()
+  first = body_dofadr[b]
+  for i in range(first, first + body_dofnum[b]):
+    total += math.motion_cross_force(cdof_in[w, i], adj_cdof_dot[w, i])
+  return adj_cvel[w, b] + total
 
 
 @wp.kernel(enable_backward=False)
-def _comvel_vjp_local(
+def _comvel_children(
   # Model:
   body_parentid: wp.array[int],
-  body_jntnum: wp.array[int],
-  body_jntadr: wp.array[int],
-  jnt_type: wp.array[int],
-  jnt_dofadr: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
   # Data in:
-  qvel_in: wp.array2d[float],
   cdof_in: wp.array2d[wp.spatial_vector],
-  cvel_in: wp.array2d[wp.spatial_vector],
   # In:
+  adj_cvel: wp.array2d[wp.spatial_vector],
   adj_cdof_dot: wp.array2d[wp.spatial_vector],
   # Out:
-  h_out: wp.array2d[wp.spatial_vector],
-  k_out: wp.array2d[wp.spatial_vector],
-  H_out: wp.array2d[wp.spatial_vector],
+  children_out: wp.array2d[wp.spatial_vector],
 ):
-  """Computes per-dof pre-joint velocity (h) and cdof (k) cotangents, and per-body sums of h (H)."""
   w, b = wp.tid()
-  if b == 0:  # The world body has no joints.
-    H_out[w, 0] = wp.spatial_vector()
-    return
-  Hb = wp.spatial_vector()
-  u = cvel_in[w, body_parentid[b]]  # Velocity before the body's first joint; zero for a tree root.
-  jntadr = body_jntadr[b]
-  for j in range(body_jntnum[b]):
-    jnttype = jnt_type[jntadr + j]
-    dofadr = jnt_dofadr[jntadr + j]
-    if jnttype == JointType.FREE:
-      for axis in range(3):
-        i = dofadr + axis
-        u += cdof_in[w, i] * qvel_in[w, i]
-        h_out[w, i] = wp.spatial_vector()
-        k_out[w, i] = wp.spatial_vector()
-      Hb += _comvel_rot3_vjp(cdof_in, adj_cdof_dot, w, dofadr + 3, u, h_out, k_out)
-      for axis in range(3):
-        i = dofadr + 3 + axis
-        u += cdof_in[w, i] * qvel_in[w, i]
-    elif jnttype == JointType.BALL:
-      Hb += _comvel_rot3_vjp(cdof_in, adj_cdof_dot, w, dofadr, u, h_out, k_out)
-      for axis in range(3):
-        i = dofadr + axis
-        u += cdof_in[w, i] * qvel_in[w, i]
-    else:
-      g0 = adj_cdof_dot[w, dofadr]
-      h0 = math.motion_cross_force(cdof_in[w, dofadr], g0)
-      h_out[w, dofadr] = h0
-      k_out[w, dofadr] = -math.motion_cross_force(u, g0)
-      u += cdof_in[w, dofadr] * qvel_in[w, dofadr]
-      Hb += h0
-  H_out[w, b] = Hb
+  if body_parentid[b] > 0:
+    children_out[w, b] = _comvel_child(body_dofnum, body_dofadr, cdof_in, adj_cvel, adj_cdof_dot, w, b)
 
 
-@wp.kernel(enable_backward=False)
-def _comvel_vjp_samebody(
-  # Model:
-  body_jntnum: wp.array[int],
-  body_jntadr: wp.array[int],
-  jnt_type: wp.array[int],
-  jnt_dofadr: wp.array[int],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # In:
-  h_in: wp.array2d[wp.spatial_vector],
-  k_in: wp.array2d[wp.spatial_vector],
-  W_in: wp.array2d[wp.spatial_vector],
-  # Out:
-  res_qvel_out: wp.array2d[float],
-  adj_cdof_out: wp.array2d[wp.spatial_vector],
-):
-  """Reverse-scans each body's joints, scattering each dof before adding its own h."""
-  w, b = wp.tid()
-  t = W_in[w, b]
-  jntadr = body_jntadr[b]
-  jntnum = body_jntnum[b]
-  for j in range(jntnum):
-    jntid = jntadr + jntnum - 1 - j  # Reverse joint order.
-    jnttype = jnt_type[jntid]
-    dofadr = jnt_dofadr[jntid]
-    if jnttype == JointType.FREE:
-      _cv_scatter3(qvel_in, cdof_in, w, dofadr + 3, t, res_qvel_out, adj_cdof_out)
-      for axis in range(3):
-        i = dofadr + 5 - axis
-        t += h_in[w, i]
-        adj_cdof_out[w, i] += k_in[w, i]
-      _cv_scatter3(qvel_in, cdof_in, w, dofadr, t, res_qvel_out, adj_cdof_out)
-    elif jnttype == JointType.BALL:
-      _cv_scatter3(qvel_in, cdof_in, w, dofadr, t, res_qvel_out, adj_cdof_out)
-      for axis in range(3):
-        i = dofadr + 2 - axis
-        t += h_in[w, i]
-        adj_cdof_out[w, i] += k_in[w, i]
-    else:
-      _cv_scatter(qvel_in, cdof_in, w, dofadr, t, res_qvel_out, adj_cdof_out)
-      t += h_in[w, dofadr]
-      adj_cdof_out[w, dofadr] = adj_cdof_out[w, dofadr] + k_in[w, dofadr]
+@cache_kernel
+def _comvel_vjp(nbody: int):
+  tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_parentid: wp.array[int],
+    body_jntnum: wp.array[int],
+    body_jntadr: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    jnt_type: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    body_subtreenum: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    # In:
+    adj_cvel: wp.array2d[wp.spatial_vector],
+    adj_cdof_dot: wp.array2d[wp.spatial_vector],
+    children: wp.array2d[wp.spatial_vector],
+    # Out:
+    res_qvel_out: wp.array2d[float],
+    adj_cdof_out: wp.array2d[wp.spatial_vector],
+  ):
+    w, lane = wp.tid()
+    if wp.static(nbody <= tile_size):
+      local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+      for start in range(0, wp.static(tile_size), wp.block_dim()):
+        b = start + lane
+        bar = wp.spatial_vector()
+        if b < wp.static(nbody) and body_parentid[b] > 0:
+          bar = _comvel_child(body_dofnum, body_dofadr, cdof_in, adj_cvel, adj_cdof_dot, w, b)
+        wp.tile_assign(local, wp.tile(bar, preserve_type=True), offset=(start,))
+
+    for b in range(lane, wp.static(nbody), wp.block_dim()):
+      njnt = body_jntnum[b]
+      if njnt == 0:
+        continue
+      # Only descendants contribute here. The reverse joint scan adds the body's own terms.
+      t = adj_cvel[w, b]
+      for child in range(b + 1, b + body_subtreenum[b]):
+        if wp.static(nbody <= tile_size):
+          t += local[child]
+        else:
+          t += children[w, child]
+      for j in range(njnt):
+        joint = body_jntadr[b] + njnt - 1 - j
+        kind = jnt_type[joint]
+        first = jnt_dofadr[joint]
+        angular = first + 3 if kind == JointType.FREE else first
+        # Rebuild the pre-joint velocity from the body's earlier DOFs (at most five).
+        # The rotational axes of a free or ball joint share this velocity.
+        u = cvel_in[w, body_parentid[b]]
+        for i in range(body_dofadr[b], angular):
+          u += cdof_in[w, i] * qvel_in[w, i]
+        if kind == JointType.FREE or kind == JointType.BALL:
+          _cv_scatter3(qvel_in, cdof_in, w, angular, t, res_qvel_out, adj_cdof_out)
+          for axis in range(3):
+            i = angular + 2 - axis
+            g = adj_cdof_dot[w, i]
+            t += math.motion_cross_force(cdof_in[w, i], g)
+            adj_cdof_out[w, i] -= math.motion_cross_force(u, g)
+          if kind == JointType.FREE:
+            _cv_scatter3(qvel_in, cdof_in, w, first, t, res_qvel_out, adj_cdof_out)
+        else:
+          _cv_scatter(qvel_in, cdof_in, w, first, t, res_qvel_out, adj_cdof_out)
+          g = adj_cdof_dot[w, first]
+          t += math.motion_cross_force(cdof_in[w, first], g)
+          adj_cdof_out[w, first] -= math.motion_cross_force(u, g)
+
+  return kernel
 
 
 def comvel_backward(
@@ -757,27 +730,36 @@ def comvel_backward(
 
     bc = adjoint.create_backward_context(m, d)
     bc.adj_cdof.zero_()
-  nworld, nbody = d.nworld, m.nbody
-  adj_cdof = bc.adj_cdof
-  wp.launch(
-    _comvel_vjp_local,
-    dim=(nworld, nbody),
-    inputs=[m.body_parentid, m.body_jntnum, m.body_jntadr, m.jnt_type, m.jnt_dofadr, d.qvel, d.cdof, d.cvel, adj_cdof_dot],
-    outputs=[bc.smooth_h, bc.smooth_k, bc.smooth_H],
+  if m.nbody > smooth.WORLD_SUM_BLOCK:
+    wp.launch(
+      _comvel_children,
+      dim=(d.nworld, m.nbody),
+      inputs=[m.body_parentid, m.body_dofnum, m.body_dofadr, d.cdof, adj_cvel, adj_cdof_dot],
+      outputs=[bc.smooth_children],
+    )
+  wp.launch_tiled(
+    _comvel_vjp(m.nbody),
+    dim=d.nworld,
+    block_dim=adjoint_util.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
+    inputs=[
+      m.body_parentid,
+      m.body_jntnum,
+      m.body_jntadr,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.jnt_type,
+      m.jnt_dofadr,
+      m.body_subtreenum,
+      d.qvel,
+      d.cdof,
+      d.cvel,
+      adj_cvel,
+      adj_cdof_dot,
+      bc.smooth_children,
+    ],
+    outputs=[res_qvel, bc.adj_cdof],
   )
-  wp.launch(
-    _comvel_W_sum,
-    dim=(nworld, nbody),
-    inputs=[m.body_subtreenum, adj_cvel, bc.smooth_H],
-    outputs=[bc.smooth_W],
-  )
-  wp.launch(
-    _comvel_vjp_samebody,
-    dim=(nworld, nbody),
-    inputs=[m.body_jntnum, m.body_jntadr, m.jnt_type, m.jnt_dofadr, d.qvel, d.cdof, bc.smooth_h, bc.smooth_k, bc.smooth_W],
-    outputs=[res_qvel, adj_cdof],
-  )
-  return {"qvel": res_qvel, "cdof": adj_cdof}
+  return {"qvel": res_qvel, "cdof": bc.adj_cdof}
 
 
 @wp.func
