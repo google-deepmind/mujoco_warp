@@ -605,6 +605,7 @@ def contact_constraint_backward(
     bc.adj_cdof,
     res_qpos,
     bc,
+    from_contact_jacobian=True,
   )
   if d.mocap_pos.grad is not None or d.mocap_quat.grad is not None:
     smooth_kinematics_adjoint.kinematics_mocap_backward(m, d_bwd, bc, contact=True)

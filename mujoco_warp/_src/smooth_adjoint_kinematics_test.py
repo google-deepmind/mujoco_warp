@@ -36,8 +36,9 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
 
-  @parameterized.product(nworld=(1, 2), contact=(False, True), fixed_bodies=(0, 129))
-  def test_pose_projection(self, nworld, contact, fixed_bodies):
+  @parameterized.product(nworld=(1, 2), source=("inertia", "geom", "contact_jacobian"), fixed_bodies=(0, 129))
+  def test_pose_projection(self, nworld, source, fixed_bodies):
+    contact = source != "inertia"
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -90,8 +91,15 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     quat = rng.normal(size=(nworld, count, 4)).astype(np.float32)
     cdof = rng.normal(size=(nworld, m.nv, 6)).astype(np.float32)
     com = np.zeros((nworld, m.nbody, 3), np.float32)
-    roots = np.flatnonzero(m.body_rootid.numpy() == np.arange(m.nbody))[1:]
-    com[:, roots] = rng.normal(size=(nworld, len(roots), 3))
+    if source == "contact_jacobian":
+      # Translating the reference COM shifts the linear part of each motion axis.
+      # Seed equal and opposite contributions as in a Jacobian at a contact point.
+      axes = d.cdof.numpy()
+      for dof, root in enumerate(mjm.body_rootid[mjm.dof_bodyid]):
+        com[:, root] += np.cross(axes[:, dof, :3], cdof[:, dof, 3:])
+    else:
+      roots = np.flatnonzero(m.body_rootid.numpy() == np.arange(m.nbody))[1:]
+      com[:, roots] = rng.normal(size=(nworld, len(roots), 3))
     result = wp.full_like(d.qpos, 0.25)
     bc.ceff.fill_(wp.inf)
     bc.kinematic_res_dof.fill_(wp.inf)
@@ -103,7 +111,7 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
       wp.array(quat, dtype=wp.quat),
       wp.array(cdof, dtype=wp.spatial_vector),
       wp.array(com, dtype=wp.vec3),
-      bc.ceff,
+      None if source == "contact_jacobian" else bc.ceff,
       bc.kinematic_res_dof,
       result,
       contact=contact,

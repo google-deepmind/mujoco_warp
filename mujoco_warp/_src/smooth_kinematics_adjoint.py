@@ -216,7 +216,7 @@ def dof_to_qpos(
 
 
 @cache_kernel
-def _kinematics_qpos_vjp(nbody: int, contact: bool):
+def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool):
   """Shares body wrenches across joint projections in bounded chunks."""
   tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
 
@@ -261,11 +261,12 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
     positions = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.vec3, storage="shared")
     poses = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
     motions = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-    coms = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
     # Preserve per-term free-root rotation contractions instead of cancelling summed wrenches.
     root_poses = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.vec3, storage="shared")
     root_motions = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.vec3, storage="shared")
-    root_coms = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.vec3, storage="shared")
+    if wp.static(with_com):
+      coms = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+      root_coms = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.vec3, storage="shared")
 
     for body_start in range(0, wp.static(nbody), wp.static(tile_size)):
       for start in range(0, wp.static(tile_size), wp.block_dim()):
@@ -321,26 +322,28 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
               for axis in range(3):
                 s = cdof_in[w, root_dadr + 3 + axis]
                 root_motion[axis] += wp.dot(adj_cdof[w, dof], math.motion_cross(s, cdof_in[w, dof]))
-          mass = body_subtreemass[w % body_subtreemass.shape[0], root]
-          weight = float(0.0)
-          if mass < MJ_MINVAL:
-            weight = 1.0 if body == root else 0.0
-          else:
-            weight = body_mass[w % body_mass.shape[0], body] / mass
-          force = weight * ceff[w, root]
-          com = smooth.transform_force(force, wp.vec3(), origin - position)
-          if free_root:
-            for axis in range(3):
-              s = cdof_in[w, root_dadr + 3 + axis]
-              jacp = wp.spatial_bottom(s) + wp.cross(wp.spatial_top(s), position - origin)
-              root_com[axis] = weight * wp.dot(jacp, ceff[w, root])
+          if wp.static(with_com):
+            mass = body_subtreemass[w % body_subtreemass.shape[0], root]
+            weight = float(0.0)
+            if mass < MJ_MINVAL:
+              weight = 1.0 if body == root else 0.0
+            else:
+              weight = body_mass[w % body_mass.shape[0], body] / mass
+            force = weight * ceff[w, root]
+            com = smooth.transform_force(force, wp.vec3(), origin - position)
+            if free_root:
+              for axis in range(3):
+                s = cdof_in[w, root_dadr + 3 + axis]
+                jacp = wp.spatial_bottom(s) + wp.cross(wp.spatial_top(s), position - origin)
+                root_com[axis] = weight * wp.dot(jacp, ceff[w, root])
         wp.tile_assign(positions, wp.tile(position, preserve_type=True), offset=(start,))
         wp.tile_assign(poses, wp.tile(pose, preserve_type=True), offset=(start,))
         wp.tile_assign(motions, wp.tile(motion, preserve_type=True), offset=(start,))
-        wp.tile_assign(coms, wp.tile(com, preserve_type=True), offset=(start,))
         wp.tile_assign(root_poses, wp.tile(root_pose, preserve_type=True), offset=(start,))
         wp.tile_assign(root_motions, wp.tile(root_motion, preserve_type=True), offset=(start,))
-        wp.tile_assign(root_coms, wp.tile(root_com, preserve_type=True), offset=(start,))
+        if wp.static(with_com):
+          wp.tile_assign(coms, wp.tile(com, preserve_type=True), offset=(start,))
+          wp.tile_assign(root_coms, wp.tile(root_com, preserve_type=True), offset=(start,))
 
       for joint in range(lane, njnt, wp.block_dim()):
         body = jnt_bodyid[joint]
@@ -354,7 +357,8 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
             index = child - body_start
             root_pose_sum += root_poses[index]
             root_motion_sum += root_motions[index]
-            root_com_sum += root_coms[index]
+            if wp.static(with_com):
+              root_com_sum += root_coms[index]
         else:
           anchor = xanchor_in[w, joint]
           for child in range(wp.max(body, body_start), end):
@@ -362,7 +366,8 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
             wrench = poses[index]
             force = wp.spatial_bottom(wrench)
             pose_sum += smooth.transform_force(force, wp.spatial_top(wrench), anchor - positions[index])
-            com_sum += coms[index]
+            if wp.static(with_com):
+              com_sum += coms[index]
             if child > body:
               motion_sum += motions[index]
         if jnttype != JointType.FREE and body >= body_start and body < body_start + wp.static(tile_size):
@@ -413,14 +418,16 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool):
           if wp.static(not contact):
             # Match the body order used to accumulate the cinert COM cotangent.
             translation += adj_pos[w, child]
-          mass_addend = body_mass[w % body_mass.shape[0], child] - mass_error
-          mass_total = mass_sum + mass_addend
-          mass_error = (mass_total - mass_sum) - mass_addend
-          mass_sum = mass_total
+          if wp.static(with_com):
+            mass_addend = body_mass[w % body_mass.shape[0], child] - mass_error
+            mass_total = mass_sum + mass_addend
+            mass_error = (mass_total - mass_sum) - mass_addend
+            mass_sum = mass_total
         translation += adj_com[w, body]
-        mass = body_subtreemass[w % body_subtreemass.shape[0], body]
-        if mass >= MJ_MINVAL:
-          translation += ((mass_sum - mass) / mass) * ceff[w, body]
+        if wp.static(with_com):
+          mass = body_subtreemass[w % body_subtreemass.shape[0], body]
+          if mass >= MJ_MINVAL:
+            translation += ((mass_sum - mass) / mass) * ceff[w, body]
         for axis in range(3):
           adj_dof_out[w, dadr + axis] = translation[axis]
           adj_qpos_out[w, qadr + axis] += translation[axis]
@@ -446,7 +453,7 @@ def kinematics_qpos_vjp(
   adj_quat: wp.array2d,
   adj_cdof: wp.array2d,
   adj_com: wp.array2d,
-  ceff: wp.array2d,
+  ceff: wp.array2d | None,
   adj_dof: wp.array2d,
   adj_qpos: wp.array2d,
   *,
@@ -455,16 +462,18 @@ def kinematics_qpos_vjp(
   """Maps pose, CDOF and root-COM cotangents to qpos, with model and mocap inputs fixed.
 
   Contact selects geometry poses; otherwise poses are body-inertial frames.
-  Adds to adj_qpos and overwrites adj_dof and the root entries of ceff.
+  Adds to adj_qpos and overwrites adj_dof and the root entries of ceff. Pass None
+  for ceff when the COM and cdof origin contributions cancel analytically.
   """
-  wp.launch(
-    _build_ceff,
-    dim=(d.nworld, m.nbody),
-    inputs=[m.body_rootid, m.body_dofnum, m.body_dofadr, m.body_subtreenum, d.cdof, adj_cdof, adj_com],
-    outputs=[ceff],
-  )
+  if ceff is not None:
+    wp.launch(
+      _build_ceff,
+      dim=(d.nworld, m.nbody),
+      inputs=[m.body_rootid, m.body_dofnum, m.body_dofadr, m.body_subtreenum, d.cdof, adj_cdof, adj_com],
+      outputs=[ceff],
+    )
   wp.launch_tiled(
-    _kinematics_qpos_vjp(m.nbody, contact),
+    _kinematics_qpos_vjp(m.nbody, contact, ceff is not None),
     dim=d.nworld,
     inputs=[
       m.njnt,

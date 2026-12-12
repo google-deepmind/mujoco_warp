@@ -616,6 +616,8 @@ def contact_qpos_vjp(
   res_cdof: wp.array2d[wp.spatial_vector],
   res_qpos: wp.array2d[float],
   bc: BackwardContext | None = None,
+  *,
+  from_contact_jacobian: bool = False,
 ):
   """Accumulates contact residual VJPs (res_* = dr/dx^T lam) into res_qpos via geometry poses."""
   if bc is None:
@@ -679,6 +681,8 @@ def contact_qpos_vjp(
   )
   if m.nflex:
     collision_flex_adjoint.geometry(m, d_out, bc)
+  # For a contact column v + w x (p - com), the direct COM cotangent w x v_bar
+  # cancels the change of origin in cdof. Independent input cotangents still need both.
   smooth_kinematics_adjoint.kinematics_qpos_vjp(
     m,
     d_out,
@@ -687,7 +691,7 @@ def contact_qpos_vjp(
     bc.res_geom_xquat,
     res_cdof,
     res_subtree_com,
-    bc.ceff,
+    None if from_contact_jacobian else bc.ceff,
     bc.kinematic_res_dof,
     res_qpos,
     contact=True,
