@@ -127,7 +127,7 @@ MuJoCo Warp supports the same features as MuJoCo with the following exceptions:
 - **Integrator**: `IMPLICITFAST` midpoint integrator feature is not supported
 - **Solver**: `PGS` not yet supported (dual `noslip` post-pass not supported with `discrete` integrator; opt-in `primalnoslip` works with `Newton` and `CG` across all integrators)
 - **Actuator / Sensors**: `PLUGIN` types and sites in collision sensors (`distance`, `normal`, `fromto`) not yet supported
-- **Flex**: experimental — not all features are implemented or optimized yet
+- **Flex**: experimental — not all features are implemented or optimized yet. Heightfield collisions require full-DOF 2D flexes and static heightfield geoms.
 
 [Differentiability via Warp](https://nvidia.github.io/warp/user_guide/differentiability.html) is not yet available. See [#500](https://github.com/google-deepmind/mujoco_warp/issues/500) for progress.
 
