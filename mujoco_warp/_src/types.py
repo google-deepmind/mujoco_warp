@@ -15,6 +15,7 @@
 import dataclasses
 import enum
 import operator
+import weakref
 from typing import Callable, Optional
 
 import mujoco
@@ -3665,6 +3666,7 @@ class BackwardContext:
     lam: adjoint solution, sharing the Newton search buffer if present    (nworld, nv)
     collision_ctx: convex and flex collision feature recovery
     scratch: private replacements for Data fields overwritten during kinematic replay
+    refreshed_poses: pose buffers written by FK on this tape, or None for standalone replay
     qpos: position written by the integration reverse                      (nworld, nq)
     qvel: velocity written by the integration reverse                      (nworld, nv)
     efc_force: recomputed constraint forces                                (nworld, njmax)
@@ -3723,6 +3725,7 @@ class BackwardContext:
   lam: wp.array = None
   collision_ctx: CollisionBackwardContext | None = None
   scratch: dict[str, wp.array] = dataclasses.field(default_factory=dict)
+  refreshed_poses: weakref.WeakSet | None = None
   qpos: array("nworld", "nq", float) = None
   qvel: array("nworld", "nv", float) = None
   efc_force: array("nworld", "njmax", float) = None

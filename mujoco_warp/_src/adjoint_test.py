@@ -657,6 +657,52 @@ class ContextTest(parameterized.TestCase):
     np.testing.assert_array_equal(gradient.numpy(), 0.25)
 
   @parameterized.parameters(1, 2)
+  def test_step_reuses_only_unmodified_poses(self, nworld):
+    """Refresh one of two outputs and differentiate dynamics without seeding the poses."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".03" solver="Newton" integrator="implicitfast"/>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0" damping=".1"/>
+            <geom pos=".3 0 0" size=".05" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    d.qpos.assign(np.array([[0.4], [-0.3]], np.float32)[:nworld])
+    d.qvel.assign(np.array([[1.2], [-0.7]], np.float32)[:nworld])
+    first, second = (mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2))
+    with wp.Tape() as tape:
+      mjw.step(m, d, first)
+      mjw.step(m, first, second)
+      mjw.fwd_kinematics(dataclasses.replace(m), second)
+    bc = adjoint.get_backward_context(tape, m, d, first)
+    retained = adjoint.step_backward_scratch(m, d, first, bc)
+    replayed = adjoint.step_backward_scratch(m, first, second, bc)
+    self.assertIs(retained.xipos, first.xipos)
+    self.assertIsNot(replayed.xipos, second.xipos)
+    self.assertFalse(np.allclose(replayed.xipos.numpy(), second.xipos.numpy()))
+    tape.backward(grads={second.qvel: wp.ones_like(second.qvel)})
+    for world in range(nworld):
+      velocities = []
+      for sign in (-1, 1):
+        native = mujoco.MjData(mjm)
+        native.qpos[:] = d.qpos.numpy()[world].astype(float) + sign * 1e-6
+        native.qvel[:] = d.qvel.numpy()[world]
+        mujoco.mj_step(mjm, native, 2)
+        velocities.append(native.qvel.copy())
+      expected = (velocities[1] - velocities[0]) / 2e-6
+      np.testing.assert_allclose(d.qpos.grad.numpy()[world], expected, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+  @parameterized.parameters(1, 2)
   def test_retained_geometry_replay(self, nworld):
     """Replay preserves static geom poses that ordinary kinematics deliberately skips."""
     mjm, _, m, d = test_data.fixture(

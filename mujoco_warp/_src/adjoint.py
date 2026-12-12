@@ -299,10 +299,15 @@ def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = 
   contexts = getattr(tape, "_mjwarp_contexts", None)
   if contexts is None:
     contexts = tape._mjwarp_contexts = weakref.WeakValueDictionary()
+    tape._mjwarp_refreshed_poses = weakref.WeakSet()
 
   kinematics_only = d_out is None
   if d_out is not None:
     d = d_out
+  else:
+    # A recorded FK replaces the step's input poses with those at the integrated qpos.
+    # Track writes across model bindings, even if no pose cotangent is seeded.
+    tape._mjwarp_refreshed_poses.add(d.xpos)
   # Snapshots keep the topology array alive even if Python recycles the original model id.
   # The solver layout also depends on whether determinism disables island rows.
   key = (
@@ -326,7 +331,7 @@ def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = 
   )
   bc = contexts.get(key)
   if bc is None:
-    bc = BackwardContext()
+    bc = BackwardContext(refreshed_poses=tape._mjwarp_refreshed_poses)
     _allocate_backward_context(m, d, bc, kinematics_only=kinematics_only)
     contexts[key] = bc
   elif not kinematics_only and bc.qpos is None:
@@ -844,8 +849,8 @@ def _clear_kinematics_adjoints(d: Data):
 
 def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -> Data:
   """Prepares backward inputs, replayed kinematics and velocity matrices."""
-  _prepare_poses(m, d_out, bc)
-  # Forward caches are read-only; only replayed poses and constraint forces need private storage.
+  # The step leaves rigid poses and COM data at the input state unless a later FK refreshed them.
+  replay = m.ntendon or m.nflex or bc.refreshed_poses is None or d_out.xpos in bc.refreshed_poses
   d_bwd = dataclasses.replace(
     d_out,
     qpos=d.qpos,
@@ -855,11 +860,12 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     mocap_pos=d.mocap_pos,
     mocap_quat=d.mocap_quat,
     efc=dataclasses.replace(d_out.efc, force=bc.efc_force, state=bc.efc_state),
-    **bc.scratch,
+    **(bc.scratch if replay else {}),
   )
-  # A later fwd_kinematics may have overwritten the output with poses at d_out.qpos.
-  smooth.kinematics(m, d_bwd)
-  smooth.com_pos(m, d_bwd)
+  if replay:
+    _prepare_poses(m, d_out, bc)
+    smooth.kinematics(m, d_bwd)
+    smooth.com_pos(m, d_bwd)
   if m.ntendon:
     smooth.tendon(m, d_bwd)
     wp.launch(

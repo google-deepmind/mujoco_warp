@@ -143,6 +143,8 @@ tape.backward(grads={d_out.qvel: wp.ones_like(d_out.qvel)})
 
 Keep the input and output `Data` separate. Preserve each step's inputs and outputs until backward, or restore the inputs and replay the step into the same output buffers. Compatible `step` and `fwd_kinematics` calls on the same tape share private scratch.
 
+Record any `mjw.fwd_kinematics(m, d_out)` that refreshes a step's poses on the same tape. The backward pass reuses retained poses and recomputes those that the recorded refresh overwrote.
+
 For checkpointed rollouts, record one step on a tape and reuse it after restoring each checkpoint. Before CUDA graph capture, run a taped step and its backward pass to warm up the kernels and model checks. Keep the tape alive and unchanged while replaying the graph.
 
 Gradients currently require the Newton solver and either the Euler or implicitfast integrator. Unsupported configurations raise an error.
