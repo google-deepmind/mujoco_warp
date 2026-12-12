@@ -40,6 +40,7 @@ from mujoco_warp._src import render_util
 from mujoco_warp._src import set_const
 from mujoco_warp._src import sleep
 from mujoco_warp._src import sort
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
 from mujoco_warp._src.io import override_model
 from mujoco_warp._src.types import DeterminismType
@@ -246,7 +247,7 @@ _TREE_CASES = (
       "smooth._tendon_armature",
       "smooth._tendon_bias",
       "smooth._transmission",
-      "solver._JTDACJ_sparse",
+      "solver.JTDACJ_sparse",
       "solver._mul_jac_vec_kernel",
       "solver._update_constraint_efc",
       "solver._update_constraint_init_qfrc_constraint_blocks",
@@ -308,6 +309,7 @@ _FLEX_CASES = (
       "passive._flex_rod_bending",
       "passive._spring_damper_flexedge_passive",
       "sensor._energy_pos_passive_flex",
+      "sensor._energy_pos_passive_flex_rod",
     ),
   ),
   dict(
@@ -326,7 +328,6 @@ _FLEX_CASES = (
       "passive._flex_hessian_mul_edge",
       "passive._flex_rod_mul",
       "passive._flex_scatter_kernel",
-      "solver._add_efmK_metric_dense",
     ),
   ),
 )
@@ -344,13 +345,25 @@ _FLEX_PASSIVE_CASES = (
     overrides={"opt.solver": "CG"},
     covers=(
       "derivative._eff_contact_shift",
+      "derivative._eff_fold_contact_blocks",
       "derivative._eff_fold_contact_rank1",
       "derivative._eff_fold_efc_sparse",
+      "derivative._eff_fold_tree_blk_actuator",
+      "derivative._eff_fold_tree_blk_rod_twist",
+      "derivative._eff_fold_tree_blk_tendon",
       "derivative._eff_mul_add_contact",
+      "derivative._eff_mul_add_contact_blocks",
       "passive._eff_contact_force",
     ),
   ),
-  dict(testcase_name="newton", overrides={}, covers=("solver._add_flexcon_metric_dense",)),
+  dict(
+    testcase_name="newton",
+    overrides={},
+    covers=(
+      "solver._add_flexcon_metric_dense",
+      "solver._add_flexcon_metric_dense_blocks",
+    ),
+  ),
 )
 
 _FLEX_IPC_CASES = (
@@ -390,6 +403,8 @@ _CONTACT_CASES = (
 )
 
 _SLEEP_CASES = (dict(testcase_name="euler", overrides={}, covers=("sleep._update_sleep_bodies", "sleep._update_sleep_dofs")),)
+
+_CHAIN_CASES = (dict(testcase_name="euler", overrides={}, covers=("smooth._spatial_chain_tendon",)),)
 
 
 class DeterminismTest(parameterized.TestCase):
@@ -582,6 +597,8 @@ class DeterminismTest(parameterized.TestCase):
       adr = rowadr[worldid, actid]
       self.assertTrue(np.all(np.diff(colind[worldid, adr : adr + rownnz[worldid, actid]]) > 0))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_CASES)
   def test_flex(self, overrides, covers):
     """1D, 2D, 3D and interpolated flexes with elasticity, energy and render normals."""
@@ -677,6 +694,8 @@ class DeterminismTest(parameterized.TestCase):
     )
     self._check_scene(mjm, m, d, covers)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_CONTACT_CASES)
   def test_flex_contact(self, overrides, covers):
     """Flex contacts with a plane and a free body."""
@@ -706,6 +725,8 @@ class DeterminismTest(parameterized.TestCase):
     )
     self._check_scene(mjm, m, d, covers, replay=True)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_PASSIVE_CASES)
   def test_flex_passive(self, overrides, covers):
     """Passive flex contacts with the discrete integrator, a limit, a tendon and actuators."""
@@ -718,6 +739,12 @@ class DeterminismTest(parameterized.TestCase):
           <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09">
             <contact passive="true"/>
             <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+          <geom type="plane" size="2 2 .1" pos="0 0 -.3"/>
+          <flexcomp name="pad" type="grid" count="4 4 2" cellcount="1 1 1" spacing=".04 .04 .04"
+                    pos="-.6 0 -.28" dim="3" radius=".005" mass=".4" dof="trilinear">
+            <contact passive="true" selfcollide="none"/>
+            <elasticity young="2e3" poisson=".3" damping=".01"/>
           </flexcomp>
           <flexcomp name="rod" type="grid" count="3 1 1" spacing=".1 .1 .1" dim="1" pos="0 .5 1" mass=".03">
             <elasticity young="1e3" damping="1e-2"/>
@@ -752,6 +779,8 @@ class DeterminismTest(parameterized.TestCase):
     # 3 steps, especially through eff_solve PCG under CG
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_IPC_CASES)
   def test_flex_ipc(self, overrides, covers):
     """IPC 2D flex contacts with friction, self/flex-flex contact, limit, tendon, and actuators."""
@@ -798,6 +827,33 @@ class DeterminismTest(parameterized.TestCase):
       ctrl_noise=0.5,
     )
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters("CG", "NEWTON")
+  def test_flex_passive_unaggregated_capture(self, solver):
+    """Unaggregated (full-DOF) passive flex contacts are deterministic and CUDA-graph capturable."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" jacobian="sparse"/>
+        <worldbody>
+          <geom size=".2"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09">
+            <contact passive="true"/>
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.solver": solver, "opt.graph_conditional": True},
+      nworld=2,
+      qvel_noise=0.1,
+    )
+    self._check_scene(mjm, m, d, covers=(), replay=True, tol=5e-2)
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    wp.capture_launch(capture.graph)
 
   @parameterized.named_parameters(*_CONTACT_CASES)
   def test_contact(self, overrides, covers):
@@ -918,6 +974,72 @@ class DeterminismTest(parameterized.TestCase):
     np.testing.assert_array_equal(ref["d.body_awake_ind"][1, :4], [0, 1, 3, 4])
     np.testing.assert_array_equal(ref["d.dof_awake_ind"][0, :24], range(24))
     np.testing.assert_array_equal(ref["d.dof_awake_ind"][1, :18], [*range(6), *range(12, 24)])
+
+  @parameterized.named_parameters(*_CHAIN_CASES)
+  def test_chain(self, overrides, covers):
+    """Spatial tendons wrapping chains of parallel cylinders on moving bodies, one after a spool."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <site name="a" pos="-.8 .3 -.1"/>
+          <site name="spool_end" pos=".7 .6 0"/>
+          <body pos="-.4 -.7 0">
+            <joint name="drum" damping=".1"/>
+            <geom name="drum" type="cylinder" size=".1 .1"/>
+            <site name="anchor" pos="0 .1 0"/>
+          </body>
+          <body>
+            <joint name="h1" damping=".1"/>
+            <geom name="c1" type="cylinder" pos=".1 0 0" size=".15 .1"/>
+            <site name="side1" pos=".1 -.5 0"/>
+            <body pos=".6 0 0">
+              <joint name="slide2" type="slide" axis="0 1 0" damping=".1"/>
+              <geom name="c2" type="cylinder" size=".1 .1"/>
+              <site name="side2" pos="0 .5 0"/>
+            </body>
+          </body>
+          <body pos="1.2 0 0">
+            <joint name="slide3" type="slide" axis="1 0 0" damping=".1"/>
+            <joint name="h3" damping=".1"/>
+            <geom name="c3" type="cylinder" pos=".1 0 0" size=".12 .1"/>
+            <site name="side3" pos=".1 -.5 0"/>
+            <site name="b" pos=".7 .2 .2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="chain" stiffness="1" damping=".1">
+            <site site="a"/>
+            <geom geom="c1" sidesite="side1"/>
+            <geom geom="c2" sidesite="side2"/>
+            <geom geom="c3" sidesite="side3"/>
+            <site site="b"/>
+          </spatial>
+          <spatial name="spool" stiffness="1" damping=".1">
+            <site site="anchor"/>
+            <geom geom="drum" turns="1"/>
+            <geom geom="c1" sidesite="side1"/>
+            <site site="spool_end"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <motor tendon="chain"/>
+          <motor tendon="spool"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides=overrides,
+      nworld=2,
+      qvel_noise=0.1,
+      ctrl_noise=0.5,
+    )
+    ref = self._check_scene(mjm, m, d, covers)
+
+    # all cylinders touched, the spool wound and its idler touched
+    np.testing.assert_array_equal(ref["d.ten_wrapnum"], [[8, 6], [8, 6]])
 
   def test_flags(self):
     """DeterminismType has one bit per feature and ALL combines them."""
@@ -1270,6 +1392,7 @@ class DeterminismTest(parameterized.TestCase):
       *_FLEX_IPC_CASES,
       *_CONTACT_CASES,
       *_SLEEP_CASES,
+      *_CHAIN_CASES,
     ):
       covers.update(case["covers"])
     self.assertSetEqual(covers, set(_DET_FACTORIES))
@@ -1283,7 +1406,7 @@ class DeterminismTest(parameterized.TestCase):
 
     self.assertEqual(_RECORDS_ONLY_ARGS["passive._qfrc_adhesion"], ["nv"])
     self.assertEqual(_RECORDS_ONLY_ARGS["derivative._eff_flex_interp_mul"], ["nv"])
-    self.assertEqual(_RECORDS_ONLY_ARGS["solver._JTDACJ_sparse"], ["max_records"])
+    self.assertEqual(_RECORDS_ONLY_ARGS["solver.JTDACJ_sparse"], ["max_records"])
     self.assertEqual(_RECORDS_ONLY_ARGS["solver._mul_jac_vec_kernel"], [])
     self.assertEqual(_RECORDS_ONLY_ARGS["smooth._transmission"], [])
 

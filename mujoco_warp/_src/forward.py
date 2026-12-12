@@ -64,6 +64,77 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False})
 
 
+@wp.func
+def next_position(
+  # Data in:
+  qpos_in: wp.array2d[float],
+  # In:
+  jnttype: int,
+  qpos_adr: int,
+  timestep: float,
+  worldid: int,
+  qvel_lin: wp.vec3,
+  qvel_ang: wp.vec3,
+  # Data out:
+  qpos_out: wp.array2d[float],
+):
+  if jnttype == JointType.FREE:
+    qpos_pos = wp.vec3(qpos_in[worldid, qpos_adr], qpos_in[worldid, qpos_adr + 1], qpos_in[worldid, qpos_adr + 2])
+    qpos_new = qpos_pos + timestep * qvel_lin
+
+    qpos_quat = wp.quat(
+      qpos_in[worldid, qpos_adr + 3],
+      qpos_in[worldid, qpos_adr + 4],
+      qpos_in[worldid, qpos_adr + 5],
+      qpos_in[worldid, qpos_adr + 6],
+    )
+    qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
+
+    qpos_out[worldid, qpos_adr + 0] = qpos_new[0]
+    qpos_out[worldid, qpos_adr + 1] = qpos_new[1]
+    qpos_out[worldid, qpos_adr + 2] = qpos_new[2]
+    qpos_out[worldid, qpos_adr + 3] = qpos_quat_new[0]
+    qpos_out[worldid, qpos_adr + 4] = qpos_quat_new[1]
+    qpos_out[worldid, qpos_adr + 5] = qpos_quat_new[2]
+    qpos_out[worldid, qpos_adr + 6] = qpos_quat_new[3]
+
+  elif jnttype == JointType.BALL:
+    qpos_quat = wp.quat(
+      qpos_in[worldid, qpos_adr + 0],
+      qpos_in[worldid, qpos_adr + 1],
+      qpos_in[worldid, qpos_adr + 2],
+      qpos_in[worldid, qpos_adr + 3],
+    )
+    qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
+
+    qpos_out[worldid, qpos_adr + 0] = qpos_quat_new[0]
+    qpos_out[worldid, qpos_adr + 1] = qpos_quat_new[1]
+    qpos_out[worldid, qpos_adr + 2] = qpos_quat_new[2]
+    qpos_out[worldid, qpos_adr + 3] = qpos_quat_new[3]
+
+  else:  # HINGE / SLIDE
+    qpos_out[worldid, qpos_adr] = qpos_in[worldid, qpos_adr] + timestep * qvel_lin[0]
+
+
+@wp.func
+def next_velocity(
+  # Data in:
+  qvel_in: wp.array2d[float],
+  # In:
+  worldid: int,
+  dofid: int,
+  timestep: float,
+  qacc_val: float,
+  qacc_scale: float,
+  # Data out:
+  qvel_out: wp.array2d[float],
+) -> float:
+  qvel = qvel_in[worldid, dofid] + qacc_scale * qacc_val * timestep
+  qvel_out[worldid, dofid] = qvel
+  # Return the value for position integration without reading it back from qvel_out.
+  return qvel
+
+
 def check_discrete(m: Model):
   """Validate model configuration for discrete integrator."""
   if m.opt.enableflags & EnableBit.IPC:
@@ -137,51 +208,21 @@ def _next_position(enable_sleep: bool = False):
         return
 
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-
     jnttype = jnt_type[jntid]
     qpos_adr = jnt_qposadr[jntid]
     dof_adr = jnt_dofadr[jntid]
-    qpos = qpos_in[worldid]
-    qpos_next = qpos_out[worldid]
     qvel = qvel_in[worldid]
-
+    qvel_lin, qvel_ang = wp.vec3(), wp.vec3()
     if jnttype == JointType.FREE:
-      qpos_pos = wp.vec3(qpos[qpos_adr], qpos[qpos_adr + 1], qpos[qpos_adr + 2])
       qvel_lin = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
-
-      qpos_new = qpos_pos + timestep * qvel_lin
-
-      qpos_quat = wp.quat(
-        qpos[qpos_adr + 3],
-        qpos[qpos_adr + 4],
-        qpos[qpos_adr + 5],
-        qpos[qpos_adr + 6],
-      )
       qvel_ang = wp.vec3(qvel[dof_adr + 3], qvel[dof_adr + 4], qvel[dof_adr + 5]) * qvel_scale_in
-
-      qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
-
-      qpos_next[qpos_adr + 0] = qpos_new[0]
-      qpos_next[qpos_adr + 1] = qpos_new[1]
-      qpos_next[qpos_adr + 2] = qpos_new[2]
-      qpos_next[qpos_adr + 3] = qpos_quat_new[0]
-      qpos_next[qpos_adr + 4] = qpos_quat_new[1]
-      qpos_next[qpos_adr + 5] = qpos_quat_new[2]
-      qpos_next[qpos_adr + 6] = qpos_quat_new[3]
-
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
     elif jnttype == JointType.BALL:
-      qpos_quat = wp.quat(qpos[qpos_adr + 0], qpos[qpos_adr + 1], qpos[qpos_adr + 2], qpos[qpos_adr + 3])
       qvel_ang = wp.vec3(qvel[dof_adr], qvel[dof_adr + 1], qvel[dof_adr + 2]) * qvel_scale_in
-
-      qpos_quat_new = math.quat_integrate(qpos_quat, qvel_ang, timestep)
-
-      qpos_next[qpos_adr + 0] = qpos_quat_new[0]
-      qpos_next[qpos_adr + 1] = qpos_quat_new[1]
-      qpos_next[qpos_adr + 2] = qpos_quat_new[2]
-      qpos_next[qpos_adr + 3] = qpos_quat_new[3]
-
-    else:  # if jnt_type in (JointType.HINGE, JointType.SLIDE):
-      qpos_next[qpos_adr] = qpos[qpos_adr] + timestep * qvel[dof_adr] * qvel_scale_in
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
+    else:
+      qvel_lin = wp.vec3(qvel[dof_adr] * qvel_scale_in, 0.0, 0.0)
+      next_position(qpos_in, jnttype, qpos_adr, timestep, worldid, qvel_lin, qvel_ang, qpos_out)
 
   return kernel
 
@@ -229,7 +270,7 @@ def _next_velocity(
             worldid,
             dofid,
           )
-    qvel_out[worldid, dofid] = qvel_in[worldid, dofid] + qacc_scale_in * qacc * timestep
+    next_velocity(qvel_in, worldid, dofid, timestep, qacc, qacc_scale_in, qvel_out)
 
   return kernel
 
@@ -785,7 +826,7 @@ def _next_plastic_tendon(enable_sleep: bool = False):
     tendon_springyield: wp.array2d[float],
     wrap_type: wp.array[int],
     wrap_objid: wp.array[int],
-    wrap_prm: wp.array[float],
+    wrap_prm: wp.array2d[float],
     # Data in:
     ntree_awake_in: wp.array[int],
     qpos_in: wp.array2d[float],
@@ -820,7 +861,7 @@ def _next_plastic_tendon(enable_sleep: bool = False):
     if wrap_type[adr] == WrapType.JOINT:
       num = tendon_num[tenid]
       for j in range(num):
-        L_next += wrap_prm[adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
+        L_next += wrap_prm[worldid % wrap_prm.shape[0], adr + j] * qpos_in[worldid, jnt_qposadr[wrap_objid[adr + j]]]
     else:
       rownnz = ten_J_rownnz[tenid]
       rowadr = ten_J_rowadr[tenid]
@@ -1114,10 +1155,6 @@ def _next_plastic_flex_bend(enable_sleep: bool = False):
       return
 
     eid = edgeid - flex_edgeadr[f]
-    bbase = bending_adr_base + 17 * eid
-    b23 = flex_bending[bbase + 11]
-    if b23 <= MJ_MINVAL:
-      return
 
     edge = flex_edge[edgeid]
     vbase = flex_vertadr[f]
@@ -1143,35 +1180,31 @@ def _next_plastic_flex_bend(enable_sleep: bool = False):
       )
       vpos[j] = flexvert_xpos_in[worldid, v[j]] + timestep * vel
 
+    ok, theta, _grad = passive.dihedral_angle_grad(vpos[0], vpos[1], vpos[2], vpos[3])
+    if not ok:
+      return
+
     ed0 = vpos[1] - vpos[0]
     ed1 = vpos[2] - vpos[0]
     ed2 = vpos[3] - vpos[0]
-    frc2 = wp.cross(ed2, ed0)
-    frc3 = wp.cross(ed0, ed1)
-
-    two_a1 = wp.length(frc3)
-    two_a2 = wp.length(frc2)
+    n1 = wp.cross(ed0, ed1)
+    n2 = wp.cross(ed2, ed0)
     l0 = flexedge_length0[edgeid]
-    denom = two_a1 * two_a2
-    if denom <= MJ_MINVAL or l0 <= MJ_MINVAL:
+    if l0 <= MJ_MINVAL:
       return
 
     yield_ = wp.max(0.0, flex_yield[f][1])
     kappa_yield = 2.0 * yield_ / thickness
-    omega = wp.dot(ed2, frc3)
-    theta = wp.atan2(omega * l0, wp.dot(frc2, frc3))
-    theta_yield = 0.5 * (two_a1 + two_a2) / l0 * kappa_yield
+    theta_yield = 0.5 * (wp.length(n1) + wp.length(n2)) / l0 * kappa_yield
 
     stretch_pnum = 3 * flex_elemnum[f] if (mode & 2) != 0 else 0
     padr = padr_base + stretch_pnum + eid
-    b16_0 = flex_bending[bbase + 16]
     b_p = plastic_in[worldid, padr]
-    theta_p = wp.atan2(-(b16_0 + b_p) * l0, b23)
-    theta_el = theta - theta_p
-    if theta_el > theta_yield or theta_el < -theta_yield:
-      theta_p = theta - theta_yield if theta_el > theta_yield else theta + theta_yield
-      theta_p = wp.clamp(theta_p, -1.3, 1.3)
-      plastic_out[worldid, padr] = -(b23 / l0) * wp.tan(theta_p) - b16_0
+    theta_el = passive.wrap_angle(theta - (flex_bending[bending_adr_base + eid] + b_p))
+    if theta_el > theta_yield:
+      plastic_out[worldid, padr] = passive.wrap_angle(b_p + theta_el - theta_yield)
+    elif theta_el < -theta_yield:
+      plastic_out[worldid, padr] = passive.wrap_angle(b_p + theta_el + theta_yield)
 
   return kernel
 
@@ -1424,9 +1457,14 @@ def advance(
   act_dot: Optional[wp.array] = None,
   check_badqacc: bool = True,
   qvel_end: Optional[wp.array] = None,
+  sensordata_delay: Optional[wp.array] = None,
 ):
   """Advance state and time given activation derivatives and acceleration."""
   # TODO(team): can we assume static timesteps?
+
+  # advance history buffers at pre-step state before integration
+  history.insert_ctrl_history(m, d)
+  sensor.advance_sensor_history(m, d, sensordata_delay=sensordata_delay)
 
   # advance activations
   if m.na:
@@ -1712,22 +1750,26 @@ def advance(
       outputs=[d.plastic],
     )
 
-  # advance history buffers before time advance
-  history.insert_ctrl_history(m, d)
-
   wp.launch(_next_time, dim=d.nworld, inputs=[m.opt.timestep, d.time], outputs=[d.time])
 
   if sleep_enabled:
     nslept = sleep.sleep(m, d)
-    can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid
+    refresh_sensors, can_capture_sensors = sensor.prepare_slept_sensor_refresh(m, d)
+    can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid and can_capture_sensors
     cfrc_int_in = wp.empty_like(d.cfrc_int) if can_capture_on_slept else None
 
     def _on_slept():
       fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
+      if refresh_sensors is not None:
+        refresh_sensors()
       sleep.update_sleep(m, d)
 
     if can_capture_on_slept:
       wp.capture_if(nslept, on_true=_on_slept)
+    elif refresh_sensors is not None and m.opt.graph_conditional and can_capture_sensors:
+      fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
+      wp.capture_if(nslept, on_true=refresh_sensors)
+      sleep.update_sleep(m, d)
     else:
       _on_slept()
 
@@ -2096,6 +2138,9 @@ def rungekutta4(m: Model, d: Data):
     subtree_com_t0 = None
     xquat_t0 = None
 
+  # pre-evaluate due delayed sensors at stage 0 before sub-stages overwrite d
+  sensordata_delay = sensor.eval_delayed_sensors(m, d)
+
   # stage velocities with the RKMK correction (rates of the rotation vectors of ball and
   # free joints); the first stage has a zero rotation vector, so it needs no correction
   qvel_stage = wp.clone(d.qvel)
@@ -2144,7 +2189,7 @@ def rungekutta4(m: Model, d: Data):
     if xquat_t0 is not None:
       wp.copy(d.xquat, xquat_t0)
 
-  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
+  advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False, sensordata_delay=sensordata_delay)
 
   # effective acceleration of the step (RK weighted combination)
   wp.copy(d.qacc, qacc_rk)
@@ -2821,12 +2866,16 @@ def launch_discrete_free_gyro(
   qacc: wp.array2d[float],
   is_inverse: bool,
   skip: Optional[wp.array] = None,
+  efm_con: Optional[tuple] = None,
 ):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
   if passive.flex_passive_contact(m) and m.body_freeadr.size > 0:
-    efm_con_dof, _, efm_con_scale, _, efm_con_nnz = passive.build_efm_contact(m, d)
+    if efm_con is not None:
+      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = efm_con[:5]
+    else:
+      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = passive.build_efm_contact(m, d)
   else:
     efm_con_dof = wp.empty((0, 0), dtype=int, device=d.qacc.device)
     efm_con_scale = wp.empty(0, dtype=float, device=d.qacc.device)
@@ -3015,6 +3064,11 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
   """
+  fwd_position_rows(m, d, factorize, True)
+
+
+def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool):
+  """fwd_position; island_rows: see constraint.make_constraint_rows."""
   fwd_kinematics(m, d)
 
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
@@ -3068,7 +3122,10 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
   if needs_eq_com_vel(m):
     smooth.com_vel(m, d)
-  constraint.make_constraint(m, d, update_active_dofs=False)
+  if island_rows:
+    constraint.make_constraint(m, d)
+  else:
+    constraint.make_constraint_rows(m, d, False)
 
   # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
   wp.launch(
@@ -3143,7 +3200,13 @@ def _tendon_velocity(
 
 
 @event_scope
-def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip_com_vel: bool = False):
+def fwd_velocity(
+  m: Model,
+  d: Data,
+  cfrc_int_in: Optional[wp.array] = None,
+  skip_com_vel: bool = False,
+  efm_con: Optional[tuple] = None,
+):
   """Velocity-dependent computations.
 
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
@@ -3168,11 +3231,28 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
 
   if not skip_com_vel:
     smooth.com_vel(m, d)
-  passive.passive(m, d)
+  if efm_con is None and m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m):
+    efm_con = passive.build_efm_contact(m, d)
+  passive.passive(m, d, efm_con=efm_con)
   smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
   smooth.tendon_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_shift(m, d)
+    derivative.eff_shift(m, d, efm_con=efm_con)
+
+
+@wp.func
+def scalar_act_dot(dyntype: int, dynprm: vec10, control: float, activation: float, period: float) -> float:
+  """Returns the activation rate for integrator, filter, and muscle dynamics."""
+  if dyntype == DynType.INTEGRATOR:
+    return control
+  if dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
+    # rotational setpoint: filter toward the representative nearest the current act
+    if period > 0.0:
+      control -= period * wp.round((control - activation) / period)
+    return (control - activation) / wp.max(dynprm[0], MJ_MINVAL)
+  if dyntype == DynType.MUSCLE:
+    return util_misc.muscle_dynamics(control, activation, dynprm)
+  return 0.0
 
 
 @cache_kernel
@@ -3256,17 +3336,13 @@ def _actuator_force(disable_actuator: bool = False):
       dynprm = actuator_dynprm[worldid % actuator_dynprm.shape[0], uid]
 
       if dyntype == DynType.INTEGRATOR:
-        act_dot = ctrl
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, 0.0, 0.0)
       elif dyntype == DynType.FILTER or dyntype == DynType.FILTEREXACT:
         act = act_in[worldid, act_last]
-        # rotational setpoint: filter toward the representative nearest the current act
-        u_filter = ctrl
-        if period > 0.0:
-          u_filter -= period * wp.round((u_filter - act) / period)
-        act_dot = (u_filter - act) / wp.max(dynprm[0], MJ_MINVAL)
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act, period)
       elif dyntype == DynType.MUSCLE:
         act = act_in[worldid, act_last]
-        act_dot = util_misc.muscle_dynamics(ctrl, act, dynprm)
+        act_dot = scalar_act_dot(dyntype, dynprm, ctrl, act, 0.0)
       elif dyntype == DynType.DCMOTOR:
         slots = util_misc.dcmotor_slots(dynprm, gainprm)
         adr = act_first
@@ -3867,6 +3943,9 @@ def fwd_actuation(m: Model, d: Data):
       ],
       outputs=[d.qfrc_actuator],
     )
+
+  # actuator-level gravity compensation and limits, applies without actuators
+  if not (m.opt.disableflags & DisableBit.ACTUATION):
     gravity_enabled = not (m.opt.disableflags & DisableBit.GRAVITY)
     wp.launch(
       _qfrc_actuator_gravcomp_limits(gravity_enabled),
@@ -3882,6 +3961,7 @@ def fwd_actuation(m: Model, d: Data):
       ],
       outputs=[d.qfrc_actuator],
     )
+
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_actuation(m, d)
     constraint.regularize_constraint(m, d)
@@ -3923,13 +4003,14 @@ def _qfrc_smooth(enable_sleep: bool):
 
 
 @event_scope
-def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
+def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Optional[tuple] = None):
   """Add up all non-constraint forces, compute qacc_smooth.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
+    efm_con: Optional prebuilt passive flex contact terms for the discrete integrator.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   wp.launch(
@@ -3952,9 +4033,9 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
     if solver.use_eff_solve_newton(m, d):
-      solver.eff_solve_newton(m, d, d.qacc_smooth)
+      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=efm_con)
     else:
-      derivative.eff_solve(m, d, d.qacc_smooth)
+      derivative.eff_solve(m, d, d.qacc_smooth, efm_con=efm_con)
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)
@@ -3963,53 +4044,59 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
     smooth.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
 
 
-def _energy_pos(m: Model, d: Data, skip_sensor: bool = False):
-  if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_potential == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
-      sensor.energy_pos(m, d)
-  else:
-    d.energy.zero_()
+def _fwd_pos_energy_and_sensors(m: Model, d: Data, factorize: bool, skip_sensor: bool = False) -> Tuple[bool, bool]:
+  """Run fwd_position, energy prerequisites, and sensor_pos; return (energy, e_kinetic_in_pos)."""
+  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
+  run_sensor = not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR)
+  e_kinetic_in_pos = energy and run_sensor and m.sensor_e_kinetic
 
-
-def _energy_vel(m: Model, d: Data, skip_sensor: bool = False):
-  if m.opt.enableflags & EnableBit.ENERGY:
-    if m.sensor_e_kinetic == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
+  fwd_position(m, d, factorize=factorize)
+  if energy:
+    sensor.energy_pos(m, d)
+    if e_kinetic_in_pos:
       sensor.energy_vel(m, d)
+  if run_sensor:
+    sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos, clear_energy_if_unused=not energy)
+  elif not energy:
+    d.energy.zero_()
+  return energy, e_kinetic_in_pos
 
 
 def _forward(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
+  energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=False, skip_sensor=skip_sensor)
 
-  fwd_position(m, d, factorize=False)
-  if not skip_sensor:
-    d.sensordata.zero_()
-    sensor.sensor_pos(m, d)
-  _energy_pos(m, d, skip_sensor)
-
-  fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
+  efm_con = (
+    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
+  )
+  fwd_velocity(
+    m,
+    d,
+    skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP),
+    efm_con=efm_con,
+  )
   if not skip_sensor:
     sensor.sensor_vel(m, d)
-  _energy_vel(m, d, skip_sensor)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
 
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     if m.callback.control:
       m.callback.control(m, d)
   fwd_actuation(m, d)
-  fwd_acceleration(m, d, factorize=True)
+  fwd_acceleration(m, d, factorize=True, efm_con=efm_con)
 
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, update_active_dofs=False)
+    solver.solve(m, d, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
-      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
-  if m.opt.run_rne_postconstraint or (
-    not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
-  ):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
   if not skip_sensor:
-    sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+    sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
 
 @event_scope
@@ -4048,16 +4135,12 @@ def step(m: Model, d: Data):
 def step1(m: Model, d: Data):
   """Advance simulation in two phases: before input is set by user."""
   check_discrete(m)
-  fwd_position(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
-  d.sensordata.zero_()
-  sensor.sensor_pos(m, d)
-
-  _energy_pos(m, d)
+  energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
 
   fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
   sensor.sensor_vel(m, d)
-
-  _energy_vel(m, d)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
 
   if not (m.opt.disableflags & DisableBit.ACTUATION):
     if m.callback.control:
@@ -4067,18 +4150,21 @@ def step1(m: Model, d: Data):
 @event_scope
 def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
+  efm_con = (
+    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
+  )
   fwd_actuation(m, d)
-  fwd_acceleration(m, d)
+  fwd_acceleration(m, d, efm_con=efm_con)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, update_active_dofs=False)
+    solver.solve(m, d, efm_con=efm_con)
     if m.opt.integrator == IntegratorType.DISCRETE:
-      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
-  if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
-  sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+  sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
   # integrate with Euler, implicitfast, or discrete
   if m.opt.integrator in (IntegratorType.IMPLICITFAST, IntegratorType.IMPLICIT):
