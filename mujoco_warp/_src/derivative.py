@@ -1937,6 +1937,177 @@ def _free_body_block(enable_sleep: bool = False):
   return kernel
 
 
+@cache_kernel
+def _qderiv_ellipsoid_fluid_upper(enable_sleep: bool = False, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_wind: wp.array[wp.vec3],
+    opt_density: wp.array[float],
+    opt_viscosity: wp.array[float],
+    opt_integrator: int,
+    body_rootid: wp.array[int],
+    body_geomnum: wp.array[int],
+    body_geomadr: wp.array[int],
+    dof_treeid: wp.array[int],
+    geom_type: wp.array[int],
+    geom_size: wp.array2d[wp.vec3],
+    geom_fluid: wp.array2d[float],
+    body_fluid_ellipsoid_adr: wp.array[int],
+    body_isdofancestor: wp.array2d[int],
+    qD_fullm_i: wp.array[int],
+    qD_fullm_j: wp.array[int],
+    # Data in:
+    xipos_in: wp.array2d[wp.vec3],
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    # Data out:
+    qLU_out: wp.array2d[float],
+  ):
+    """Corrects the upper triangle of qLU for the unsymmetrized ellipsoid fluid derivative.
+
+    The upper triangle mirrors the lower-triangular M-structure entry J_j^T @ B @ J_i, while
+    MuJoCo's full qDeriv stores J_i^T @ B @ J_j for row i and column j.
+    """
+    worldid, fluid_idx, elemid = wp.tid()
+
+    # upper triangle only: the column dof is the deeper one
+    dofiid = qD_fullm_i[elemid]
+    dofjid = qD_fullm_j[elemid]
+    if dofjid <= dofiid:
+      return
+
+    if wp.static(enable_sleep):
+      treeid = dof_treeid[dofiid]
+      if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
+        return
+
+    bodyid = body_fluid_ellipsoid_adr[fluid_idx]
+    if body_isdofancestor[bodyid, dofjid] == 0:
+      return
+
+    wind = opt_wind[worldid % opt_wind.shape[0]]
+    density = opt_density[worldid % opt_density.shape[0]]
+    viscosity = opt_viscosity[worldid % opt_viscosity.shape[0]]
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+
+    if density <= 0.0 and viscosity <= 0.0:
+      return
+
+    cdof_i = cdof_in[worldid, dofiid]
+    cdof_j = cdof_in[worldid, dofjid]
+    rootid = body_rootid[bodyid]
+    geomadr = body_geomadr[bodyid]
+    geomnum = body_geomnum[bodyid]
+
+    contrib_ij = _deriv_ellipsoid_fluid(
+      opt_integrator,
+      geom_type,
+      geom_size,
+      geom_fluid,
+      xipos_in,
+      geom_xpos_in,
+      geom_xquat_in,
+      subtree_com_in,
+      cvel_in,
+      worldid,
+      bodyid,
+      rootid,
+      geomadr,
+      geomnum,
+      cdof_i,
+      cdof_j,
+      wind,
+      density,
+      viscosity,
+    )
+    contrib_ji = _deriv_ellipsoid_fluid(
+      opt_integrator,
+      geom_type,
+      geom_size,
+      geom_fluid,
+      xipos_in,
+      geom_xpos_in,
+      geom_xquat_in,
+      subtree_com_in,
+      cvel_in,
+      worldid,
+      bodyid,
+      rootid,
+      geomadr,
+      geomnum,
+      cdof_j,
+      cdof_i,
+      wind,
+      density,
+      viscosity,
+    )
+
+    correction = timestep * (contrib_ij - contrib_ji)
+    if correction != 0.0:
+      wp.atomic_add(qLU_out[worldid], elemid, -correction)
+
+  return kernel
+
+
+def deriv_ellipsoid_fluid_upper(m: Model, d: Data, out: wp.array2d[float]):
+  """Corrects the upper triangle of a D-structure M - dt * qDeriv for the unsymmetrized fluid.
+
+  deriv_smooth_vel writes M's lower-triangular CSR layout, so mapping it to the D-structure
+  mirrors the ellipsoid fluid contribution. The implicit integrator does not symmetrize the
+  fluid derivative, so this replaces the mirrored upper-triangle entries with MuJoCo's.
+
+  Args:
+    m: The model containing kinematic and dynamic information (device).
+    d: The data object containing the current state and output arrays (device).
+    out: D-structure output array (nworld, nD) holding M - dt * qDeriv.
+  """
+  if not m.has_fluid or m.opt.integrator != IntegratorType.IMPLICIT:
+    return
+
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  wp.launch(
+    _qderiv_ellipsoid_fluid_upper(enable_sleep, det_atomics),
+    dim=(d.nworld, m.body_fluid_ellipsoid_adr.size, m.nD),
+    inputs=[
+      m.opt.timestep,
+      m.opt.wind,
+      m.opt.density,
+      m.opt.viscosity,
+      m.opt.integrator,
+      m.body_rootid,
+      m.body_geomnum,
+      m.body_geomadr,
+      m.dof_treeid,
+      m.geom_type,
+      m.geom_size,
+      m.geom_fluid,
+      m.body_fluid_ellipsoid_adr,
+      m.body_isdofancestor,
+      m.qD_fullm_i,
+      m.qD_fullm_j,
+      d.xipos,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.subtree_com,
+      d.cdof,
+      d.tree_awake,
+      d.cvel,
+    ],
+    outputs=[out],
+  )
+
+
 @event_scope
 def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Optional[wp.array2d[mat66]] = None):
   """Analytical derivative of smooth forces w.r.t. velocities.
