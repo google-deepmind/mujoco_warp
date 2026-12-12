@@ -1883,6 +1883,7 @@ def _snh_stiffness_survey(
   flexedge_length0: wp.array[float],
   flex_size: wp.array[wp.vec3],
   flex_stiffness: wp.array[float],
+  flex_rigid: wp.array[bool],
   flex_elemflexid: wp.array[int],
   # Out:
   survey_out: wp.array2d[float],
@@ -1890,7 +1891,7 @@ def _snh_stiffness_survey(
   """Per-element SNH law mix, metric isotropy, rest-length scale, and k23 survey in float64."""
   elemid = wp.tid()
   f = flex_elemflexid[elemid]
-  if flex_dim[f] != 3:
+  if flex_dim[f] != 3 or flex_rigid[f]:
     return
   adr = flex_stiffnessadr[f]
   # a zero first entry disables the whole flex
@@ -2086,6 +2087,7 @@ def _stiffness_survey(m: Model) -> tuple[bool, float, float, float, bool, bool]:
       m.flexedge_length0,
       m.flex_size,
       m.flex_stiffness,
+      m.flex_rigid,
       m.flex_elemflexid,
     ],
     outputs=[survey],
