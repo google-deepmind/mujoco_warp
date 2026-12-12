@@ -847,8 +847,8 @@ def _clear_kinematics_adjoints(d: Data):
 
 def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -> Data:
   """Prepares backward inputs, replayed kinematics and velocity matrices."""
-  # The step leaves rigid poses and COM data at the input state unless a later FK refreshed them.
-  replay = m.ntendon or m.nflex or bc.refreshed_poses is None or d_out.xpos in bc.refreshed_poses
+  # Euler and implicitfast leave body and flex poses at the input state unless FK refreshed them.
+  replay = m.ntendon or bc.refreshed_poses is None or d_out.xpos in bc.refreshed_poses
   d_bwd = dataclasses.replace(
     d_out,
     qpos=d.qpos,
@@ -872,7 +872,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
       inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d_bwd.ten_J],
       outputs=[d_bwd.ten_velocity],
     )
-  if m.nflex:
+  if replay and m.nflex:
     smooth.flex(m, d_bwd)
   if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_adjoint.implicit_solve(m):
     derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv, bc.free_block)

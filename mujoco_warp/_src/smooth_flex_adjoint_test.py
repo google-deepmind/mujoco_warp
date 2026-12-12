@@ -27,8 +27,8 @@ from mujoco_warp import test_data
 class FlexAdjointTest(parameterized.TestCase):
   """Shell bending differentiates the same dihedral energy as forward simulation."""
 
-  @parameterized.parameters(1, 2)
-  def test_shell_bending(self, nworld):
+  @parameterized.product(nworld=(1, 2), refresh=(False, True))
+  def test_shell_bending(self, nworld, refresh):
     """Check curved, moving triangles, including shared and boundary edges."""
     mjm, _, m, d = test_data.fixture(
       xml="""
@@ -60,7 +60,11 @@ class FlexAdjointTest(parameterized.TestCase):
     out.qacc.fill_(wp.inf)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
+      if refresh:
+        mjw.fwd_kinematics(m, out)
+    positions = out.flexvert_xpos.numpy().copy()
     tape.backward(grads={out.qacc: wp.array(seed)})
+    np.testing.assert_array_equal(out.flexvert_xpos.numpy(), positions)
 
     def cost():
       total = 0.0
