@@ -35,8 +35,6 @@ from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.collision_driver import prepare_collision_context
 from mujoco_warp._src.collision_primitive import plane_convex
-from mujoco_warp._src.collision_sdf import MeshData
-from mujoco_warp._src.collision_sdf import OptimizationParams
 from mujoco_warp._src.collision_sdf import VolumeData
 from mujoco_warp._src.collision_sdf import box_project
 from mujoco_warp._src.collision_sdf import ellipsoid
@@ -44,7 +42,6 @@ from mujoco_warp._src.collision_sdf import find_oct
 from mujoco_warp._src.collision_sdf import get_sdf_params
 from mujoco_warp._src.collision_sdf import grad_box
 from mujoco_warp._src.collision_sdf import grad_ellipsoid
-from mujoco_warp._src.collision_sdf import gradient_step
 from mujoco_warp._src.collision_sdf import sample_volume_grad
 from mujoco_warp._src.collision_sdf import sample_volume_sdf
 from mujoco_warp._src.collision_sdf import sdf
@@ -127,17 +124,6 @@ def volume_missing_octree_test(
 
 
 @wp.kernel(enable_backward=False)
-def volume_gradient_step_test(volume: VolumeData, result_out: wp.array[wp.vec4]):
-  params = OptimizationParams()
-  params.rel_mat = wp.identity(3, dtype=float)
-  mesh = MeshData()
-  dist, point = gradient_step(
-    types.GeomType.SDF, wp.vec3(1e-6, 1e-4, 1e-4), params, -1, -1, 1, True, 2.0, volume, volume, mesh
-  )
-  result_out[0] = wp.vec4(point[0], point[1], point[2], dist)
-
-
-@wp.kernel(enable_backward=False)
 def primitive_sdf_singularities_test(
   # In:
   box_pts: wp.array[wp.vec3],
@@ -167,6 +153,48 @@ def box_project_test(
   dist, projected = box_project(center, half_size, pts[tid])
   dists_out[tid] = dist
   projected_out[tid] = projected
+
+
+@wp.kernel(enable_backward=False)
+def mesh_closest_signed_point_test(
+  # Model:
+  bvh_child: wp.array[wp.vec2i],
+  bvh_nodeid: wp.array[int],
+  bvh_aabb: wp.array2d[wp.vec3],
+  mesh_vertadr: wp.array[int],
+  mesh_faceadr: wp.array[int],
+  mesh_bvhadr: wp.array[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_face: wp.array[wp.vec3i],
+  # In:
+  mesh_ids: wp.array[int],
+  pts: wp.array[wp.vec3],
+  max_dist: float,
+  r_ref: float,
+  # Out:
+  ok_out: wp.array[int],
+  dist_out: wp.array[float],
+  normal_out: wp.array[wp.vec3],
+):
+  tid = wp.tid()
+  mid = mesh_ids[tid]
+  ok, dist, normal = collision_sdf._mesh_closest_signed_point(
+    bvh_child,
+    bvh_nodeid,
+    bvh_aabb,
+    mesh_vertadr,
+    mesh_faceadr,
+    mesh_vert,
+    mesh_face,
+    mid,
+    mesh_bvhadr[mid],
+    pts[tid],
+    max_dist,
+    r_ref,
+  )
+  ok_out[tid] = ok
+  dist_out[tid] = dist
+  normal_out[tid] = normal
 
 
 def _assert_eq(a, b, name):
@@ -3044,17 +3072,18 @@ class CollisionTest(parameterized.TestCase):
 
     contacts = []
     for bodies in (cubes, "".join(spheres[:3]) + cubes + "".join(spheres[3:])):
-      mjm, _, m, d = test_data.fixture(xml=xml.format(bodies), nworld=nworld, nconmax=64)
+      mjm, _, m, d = test_data.fixture(xml=xml.format(bodies), nworld=nworld, nconmax=128)
       mjw.collision(m, d)
       nacon = d.nacon.numpy()[0]
       worldid = d.contact.worldid.numpy()[:nacon]
       geom = d.contact.geom.numpy()[:nacon, 1]
       sdf = mjm.geom_type[geom] == GeomType.SDF
 
-      # a sphere on the plane: one contact; a cube in the plane: one per initial point
+      # a sphere on the plane: one contact; a cube in the plane: deduplicated contacts <= MJ_MAXCONPAIR
       self.assertEqual(nacon - sdf.sum(), nworld * (mjm.ngeom - 3))
       _, count = np.unique(np.stack([worldid[sdf], geom[sdf]], axis=1), axis=0, return_counts=True)
-      np.testing.assert_array_equal(count, nworld * 2 * [mjm.opt.sdf_initpoints])
+      self.assertEqual(len(count), nworld * 2)
+      self.assertTrue(np.all((count > 0) & (count <= types.MJ_MAXCONPAIR)))
 
       con = np.concatenate([worldid[:, None], d.contact.dist.numpy()[:nacon, None], d.contact.pos.numpy()[:nacon]], axis=1)[sdf]
       contacts.append(con[np.lexsort(con.T[::-1])])
@@ -3063,20 +3092,22 @@ class CollisionTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
     ("octree", True, "cube_mesh", 'pos="3 0 0"', "3 0 0.9"),
-    ("ray_fallback", False, "cube_sdf", 'pos="3 -2 1" euler="90 0 0"', "3 -2 1.9"),
+    ("bvh_mesh", False, "cube_sdf", 'pos="3 -2 1" euler="90 0 0"', "3 -2 1.9"),
   )
   def test_sdf_mesh_collision(self, use_octree, sdf_mesh, mesh_attrs, body_pos):
-    """Mesh-SDF uses volume octree when present and local ray_mesh fallback otherwise."""
+    """Mesh-SDF uses BVH closest signed points for mesh targets with or without octrees."""
     extra_mesh = "" if use_octree else f'<mesh name="cube_sdf" vertex="{_UNIT_CUBE_VERTS}"/>'
     mjm, _, m, d = test_data.fixture(
       xml=f"""
         <mujoco>
           <option sdf_iterations="15" sdf_initpoints="16"/>
           <asset>
+            <mesh name="pad_mesh" vertex="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1"/>
             <mesh name="cube_mesh" vertex="{_UNIT_CUBE_VERTS}"/>
             {extra_mesh}
           </asset>
           <worldbody>
+            <geom type="sdf" mesh="pad_mesh" pos="20 0 0"/>
             <geom type="mesh" mesh="cube_mesh" {mesh_attrs}/>
             <body pos="{body_pos}">
               <freejoint/>
@@ -3087,17 +3118,107 @@ class CollisionTest(parameterized.TestCase):
       """,
       nconmax=64,
     )
+    self.assertGreater(mjm.mesh_vertadr[1], 0)
+    self.assertGreater(mjm.mesh_faceadr[1], 0)
+    self.assertGreater(mjm.mesh_bvhadr[1], 0)
     if use_octree:
-      self.assertGreaterEqual(mjm.mesh_octadr[0], 0)
-      m.mesh_face.zero_()
+      self.assertGreater(mjm.mesh_octadr[1], 0)
     else:
-      self.assertEqual(mjm.mesh_octadr[0], -1)
+      self.assertEqual(mjm.mesh_octadr[1], -1)
+      self.assertGreater(mjm.mesh_octadr[2], 0)
     nacon, dists, _, normals = _run_collision(m, d)
     self.assertGreater(nacon, 0)
     self.assertLess(np.min(dists), -0.02)
     if not use_octree:
       self.assertGreater(np.min(dists), -0.2)
     self.assertGreater(np.max(normals[:, 2]), 0.9)
+
+  def test_sdf_mesh_closest_signed_point_pseudonormal_and_overhang(self):
+    """BVH closest point computes angle-weighted vertex pseudonormals and rejects overhangs."""
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <asset>
+            <mesh name="pad_mesh" vertex="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1"/>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+            <mesh name="sheet" vertex="0 0 0  1 0 0  0 1 0  1 1 0.05" face="0 1 2  1 3 2"/>
+          </asset>
+          <worldbody>
+            <geom type="mesh" mesh="pad_mesh" pos="20 0 0"/>
+            <geom type="mesh" mesh="cube"/>
+            <geom type="mesh" mesh="sheet" pos="0 5 0"/>
+          </worldbody>
+        </mujoco>
+      """,
+    )
+    self.assertGreater(mjm.mesh_vertadr[1], 0)
+    self.assertGreater(mjm.mesh_faceadr[1], 0)
+    self.assertGreater(mjm.mesh_bvhadr[1], 0)
+    self.assertGreater(mjm.mesh_bvhadr[2], 0)
+
+    # Compute query points directly in the compiled (inertia-aligned) frame of sheet face 0.
+    vadr2 = int(mjm.mesh_vertadr[2])
+    f0 = mjm.mesh_face[int(mjm.mesh_faceadr[2])]
+    sv0, sv1, sv2 = (mjm.mesh_vert[vadr2 + int(i)].astype(np.float64) for i in f0)
+    fn2 = np.cross(sv1 - sv0, sv2 - sv0)
+    fn2 /= np.linalg.norm(fn2)
+    edge_out = np.cross(sv2 - sv0, fn2)
+    edge_out /= np.linalg.norm(edge_out)
+    if np.dot(edge_out, sv1 - sv0) > 0.0:
+      edge_out = -edge_out
+    p_sheet_hit = (sv0 + sv1 + sv2) / 3.0 + 0.05 * fn2
+    p_sheet_overhang = 0.5 * (sv0 + sv2) + 0.1 * edge_out + 0.05 * fn2
+
+    mesh_ids = wp.array([1, 1, 2, 2], dtype=int)
+    pts = wp.array(
+      [
+        [0.6, 0.6, 0.6],       # outside cube corner (0.5, 0.5, 0.5)
+        [0.4, 0.4, 0.4],       # inside cube near corner
+        p_sheet_hit.tolist(),  # directly above open-sheet triangle interior
+        p_sheet_overhang.tolist(),  # overhanging past open boundary edge
+      ],
+      dtype=wp.vec3,
+    )
+    ok_out = wp.full(4, -1, dtype=int)
+    dist_out = wp.full(4, wp.inf, dtype=float)
+    normal_out = wp.full(4, wp.vec3(wp.inf), dtype=wp.vec3)
+
+    wp.launch(
+      mesh_closest_signed_point_test,
+      dim=4,
+      inputs=[
+        m.bvh_child,
+        m.bvh_nodeid,
+        m.bvh_aabb,
+        m.mesh_vertadr,
+        m.mesh_faceadr,
+        m.mesh_bvhadr,
+        m.mesh_vert,
+        m.mesh_face,
+        mesh_ids,
+        pts,
+        1.0,
+        1.0,
+      ],
+      outputs=[ok_out, dist_out, normal_out],
+    )
+
+    ok = ok_out.numpy()
+    dist = dist_out.numpy()
+    normal = normal_out.numpy()
+
+    self.assertEqual(ok[0], 1)
+    np.testing.assert_allclose(dist[0], np.sqrt(3.0) * 0.1, atol=1e-5)
+    np.testing.assert_allclose(normal[0], np.full(3, 1.0 / np.sqrt(3.0)), atol=1e-5)
+
+    self.assertEqual(ok[1], 1)
+    np.testing.assert_allclose(dist[1], -0.1, atol=1e-5)
+
+    self.assertEqual(ok[2], 1)
+    np.testing.assert_allclose(dist[2], 0.05, atol=1e-5)
+    np.testing.assert_allclose(normal[2], fn2, atol=1e-5)
+
+    self.assertEqual(ok[3], 0)
 
   def test_sdf_contact_pos_matches_mujoco(self):
     """SDF midpoint shift sign matches MuJoCo C (pos + n * dist / 2)."""
@@ -3186,13 +3307,13 @@ class CollisionTest(parameterized.TestCase):
     orig_launch = wp.launch
 
     def record_launch(kernel, dim=None, *args, **kwargs):
-      if kernel is collision_sdf._sdf_narrowphase:
+      if kernel is collision_sdf._sdf_seed_oct_prim:
         dims.append(dim)
       return orig_launch(kernel, dim=dim, *args, **kwargs)
 
     with mock.patch.object(wp, "launch", side_effect=record_launch):
       mjw.collision(m, d)
-    self.assertEqual(dims, [(2, 8)])
+    self.assertEqual(dims, [(2, collision_sdf._SEED_THREADS_PER_PAIR)])
 
   def test_sdf_hfield_excluded_and_zero_pairs_skips_launch(self):
     """HFIELD-SDF pairs are excluded in both sdf_narrowphase (nsdf_max==0) and _sdf_candidates."""
@@ -3220,7 +3341,7 @@ class CollisionTest(parameterized.TestCase):
     orig_launch = wp.launch
 
     def record_launch(kernel, dim=None, *args, **kwargs):
-      if kernel is collision_sdf._sdf_narrowphase:
+      if kernel is collision_sdf._sdf_seed_oct_prim:
         dims.append(dim)
       return orig_launch(kernel, dim=dim, *args, **kwargs)
 
@@ -3253,18 +3374,18 @@ class CollisionTest(parameterized.TestCase):
     nacon2, _, _, _ = _run_collision(m2, d2)
     self.assertEqual(nacon2, 0)
 
-  def test_sdf_degenerate_normal_fallback(self):
-    """Coinciding SDFs with zero grad1 - grad2 fall back to rot2 * (-1, 0, 0)."""
-    _, _, m, d = test_data.fixture(
+  def test_sdf_iterations_zero_skips_polish_and_detects_contacts(self):
+    """sdf_iterations=0 skips Phase 2 polish kernels while still emitting accurate contacts."""
+    mjm, mjd, m, d = test_data.fixture(
       xml=f"""
         <mujoco>
-          <option sdf_iterations="5" sdf_initpoints="8"/>
+          <option sdf_iterations="0" sdf_initpoints="16"/>
           <asset>
             <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
           </asset>
           <worldbody>
-            <geom type="sdf" mesh="cube" quat="0 0 0 1"/>
-            <body pos="0 0 0" quat="0 0 0 1">
+            <geom type="sphere" size="0.5"/>
+            <body pos="0 0 0.95">
               <freejoint/>
               <geom type="sdf" mesh="cube"/>
             </body>
@@ -3273,10 +3394,121 @@ class CollisionTest(parameterized.TestCase):
       """,
       nconmax=64,
     )
-    nacon, _, _, normals = _run_collision(m, d)
+    launched = []
+    orig_launch = wp.launch
+
+    def record_launch(kernel, *args, **kwargs):
+      launched.append(kernel)
+      return orig_launch(kernel, *args, **kwargs)
+
+    mujoco.mj_collision(mjm, mjd)
+    with mock.patch.object(wp, "launch", side_effect=record_launch):
+      nacon, dists, _, normals = _run_collision(m, d)
+    self.assertNotIn(collision_sdf._sdf_select, launched)
+    self.assertNotIn(collision_sdf._sdf_polish, launched)
     self.assertGreater(nacon, 0)
-    expected = np.broadcast_to(np.array([1.0, 0.0, 0.0]), normals.shape)
-    np.testing.assert_allclose(normals, expected, atol=1e-5)
+    # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+    if util_pkg.check_version("mujoco>=4.1.1"):
+      self.assertGreater(mjd.ncon, 0)
+      np.testing.assert_allclose(np.min(dists), np.min(mjd.contact.dist[: mjd.ncon]), atol=1e-2)
+    self.assertGreater(np.min(normals[:, 2]), 0.9)
+
+  def test_sdf_collision_sensor_reports_separated_distance(self):
+    """SDF collision sensor pairs bypass detect_margin cutoff and emit ContactType.SENSOR."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <asset>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom name="sph" type="sphere" size="0.5"/>
+            <body pos="0 0 1.3">
+              <freejoint/>
+              <geom name="sdf" type="sdf" mesh="cube"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <distance geom1="sph" geom2="sdf" cutoff="2.0"/>
+          </sensor>
+        </mujoco>
+      """,
+      nconmax=64,
+    )
+    d.nacon.zero_()
+    d.contact.dist.fill_(wp.inf)
+    d.contact.type.fill_(0)
+    mjw.collision(m, d)
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    ctypes = d.contact.type.numpy()[:nacon]
+    dists = d.contact.dist.numpy()[:nacon]
+    sensor_mask = (ctypes & int(types.ContactType.SENSOR)) != 0
+    self.assertTrue(np.any(sensor_mask))
+    np.testing.assert_allclose(np.min(dists[sensor_mask]), 0.3, atol=2e-2)
+
+  def test_sdf_candidate_truncation_falls_back_to_seeds(self):
+    """When cand_cap truncates a pair in _sdf_select, _sdf_reduce_emit falls back to Phase 1 seeds."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option sdf_iterations="3"/>
+          <asset>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom type="sphere" size="0.5"/>
+            <body pos="0 0 0.99">
+              <freejoint/>
+              <geom type="sdf" mesh="cube"/>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      nworld=16,
+      nconmax=4,
+    )
+    d.nacon.zero_()
+    d.contact.worldid.fill_(-1)
+    mjw.collision(m, d)
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    wids = set(d.contact.worldid.numpy()[:nacon].tolist())
+    # All 16 worlds must produce contacts even when cand_cap (128) truncates later worlds' slices.
+    self.assertEqual(len(wids), 16)
+
+  def test_sdf_high_aspect_ratio_support_polygon(self):
+    """High-aspect-ratio geoms preserve 2D support contacts across thin tangent axes."""
+    for size_str, pos_str, min_span_x, min_span_y in [
+      ("0.005 0.005 0.50", "0 0 0.499", 0.006, 0.006),
+      ("0.50 0.005 0.10", "0 0 0.099", 0.5, 0.006),
+    ]:
+      _, _, m, d = test_data.fixture(
+        xml=f"""
+          <mujoco>
+            <asset>
+              <mesh name="slab" vertex="-1 -1 -0.1  1 -1 -0.1  1 1 -0.1  -1 1 -0.1
+                                        -1 -1  0.0  1 -1  0.0  1 1  0.0  -1 1  0.0"/>
+            </asset>
+            <worldbody>
+              <geom type="sdf" mesh="slab"/>
+              <body pos="{pos_str}">
+                <freejoint/>
+                <geom type="box" size="{size_str}"/>
+              </body>
+            </worldbody>
+          </mujoco>
+        """,
+        nconmax=64,
+      )
+      d.nacon.zero_()
+      d.contact.pos.zero_()
+      mjw.collision(m, d)
+      nacon = int(d.nacon.numpy()[0])
+      self.assertGreaterEqual(nacon, 4)
+      pos = d.contact.pos.numpy()[:nacon]
+      self.assertGreater(float(np.ptp(pos[:, 0])), min_span_x)
+      self.assertGreater(float(np.ptp(pos[:, 1])), min_span_y)
 
   def test_sdf_volume_gradient_physical_coordinates(self):
     """A linear field's physical gradient is independent of anisotropic cell size."""
@@ -3332,24 +3564,6 @@ class CollisionTest(parameterized.TestCase):
     self.assertEqual(oob_node_out.numpy()[0], -1)
     self.assertEqual(oob_dist_out.numpy()[0], 0.0)
     np.testing.assert_array_equal(oob_grad_out.numpy()[0], [0.0, 0.0, 0.0])
-
-  def test_sdf_gradient_step_preserves_better_iterate(self):
-    """A failed line search keeps the previous point and distance, matching CPU MuJoCo."""
-    signs = np.array([[1 if i & (1 << k) else -1 for k in range(3)] for i in range(8)])
-    centers = np.vstack((np.zeros((1, 3)), signs * 0.0005))
-    half_sizes = np.vstack((np.full((1, 3), 0.001), np.full((8, 3), 0.0005)))
-    corners = centers[:, None, :] + signs * half_sizes[:, None, :]
-    volume = VolumeData()
-    volume.center = wp.vec3(0.0)
-    volume.half_size = wp.vec3(0.001)
-    volume.oct_aabb = wp.array(np.stack((centers, half_sizes), axis=1), dtype=wp.vec3)
-    volume.oct_child = wp.array(np.vstack((np.arange(1, 9), np.full((8, 8), -1))), dtype=types.vec8i)
-    volume.oct_coeff = wp.array(np.abs(corners[:, :, 0]) - 0.0005, dtype=types.vec8)
-    volume.root = 0
-    volume.valid = True
-    result = wp.zeros(1, dtype=wp.vec4)
-    wp.launch(volume_gradient_step_test, dim=1, inputs=[volume], outputs=[result])
-    np.testing.assert_allclose(result.numpy()[0], [1e-6, 1e-4, 1e-4, -0.000499], rtol=1e-5, atol=1e-9)
 
   def test_sdf_primitive_singularities(self):
     """Ellipsoid origin and box surface/edge/corner SDF helpers match CPU MuJoCo."""

@@ -203,11 +203,9 @@ class TypesTest(parameterized.TestCase):
       "nefmCvert",
       "oct_depth",
       "pair_signature",
-      "bvh_aabb",
       "bvh_depth",
       "body_bvhadr",
       "body_bvhnum",
-      "mesh_bvhadr",
       "mesh_bvhnum",
       "body_sameframe",
       "geom_sameframe",
@@ -734,6 +732,7 @@ class TypesTest(parameterized.TestCase):
   # (plugin_attr is char in MjModel and vec_pluginattr in Warp Model).
   _UNBATCHED_MJMODEL_FLOAT_FIELDS = frozenset(
     {
+      "bvh_aabb",
       "flex_bending",
       "flex_damping",
       "flex_edgedamping",
