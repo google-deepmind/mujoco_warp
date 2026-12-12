@@ -113,27 +113,32 @@ def _xfrc_applied_vjp(
   cdof_in: wp.array2d[wp.spatial_vector],
   # In:
   lam: wp.array2d[float],
+  copied_wrench_grad: wp.array2d[wp.spatial_vector],
   # Out:
   adj_xfrc_applied_out: wp.array2d[wp.spatial_vector],
 ):
   worldid, bodyid = wp.tid()
   weldid = body_weldid[bodyid]
   dofnum = body_dofnum[weldid]
-  if dofnum == 0:
-    return
-  offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
-  force = wp.vec3(0.0)
-  torque = wp.vec3(0.0)
-  dofid = body_dofadr[weldid] + dofnum - 1
-  while dofid >= 0:
-    cdof = cdof_in[worldid, dofid]
-    weight = lam[worldid, dofid]
-    force += weight * wp.spatial_bottom(cdof)
-    torque += weight * wp.spatial_top(cdof)
-    dofid = dof_parentid[dofid]
-  force += wp.cross(torque, offset)
-  # xfrc_applied stores force followed by torque, unlike motion-space spatial vectors.
-  adj_xfrc_applied_out[worldid, bodyid] += wp.spatial_vector(force, torque)
+  bar = adj_xfrc_applied_out[worldid, bodyid]
+  if dofnum:
+    offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
+    force = wp.vec3(0.0)
+    torque = wp.vec3(0.0)
+    dofid = body_dofadr[weldid] + dofnum - 1
+    while dofid >= 0:
+      cdof = cdof_in[worldid, dofid]
+      weight = lam[worldid, dofid]
+      force += weight * wp.spatial_bottom(cdof)
+      torque += weight * wp.spatial_top(cdof)
+      dofid = dof_parentid[dofid]
+    force += wp.cross(torque, offset)
+    # xfrc_applied stores force followed by torque.
+    bar += wp.spatial_vector(force, torque)
+  # A held wrench also has a direct path through the state copy, even on fixed bodies.
+  if copied_wrench_grad:
+    bar += copied_wrench_grad[worldid, bodyid]
+  adj_xfrc_applied_out[worldid, bodyid] = bar
 
 
 @wp.func
@@ -623,7 +628,16 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, *,
 
 
 @event_scope
-def smooth_qvel_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, adj_qvel: wp.array, bc: BackwardContext):
+def smooth_qvel_backward(
+  m: Model,
+  d: Data,
+  d_bwd: Data,
+  lam: wp.array,
+  adj_qvel: wp.array,
+  bc: BackwardContext,
+  *,
+  copied_wrench_grad: wp.array | None = None,
+):
   """Accumulates damping, passive-force and applied-force VJPs."""
   nworld = d.nworld
   smooth_adjoint.damping_velocity_backward(m, d, lam, adj_qvel)
@@ -645,6 +659,7 @@ def smooth_qvel_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, adj_qvel
         d_bwd.subtree_com,
         d_bwd.cdof,
         lam,
+        copied_wrench_grad,
       ],
       outputs=[d.xfrc_applied.grad],
     )

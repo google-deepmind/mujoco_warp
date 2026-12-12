@@ -648,7 +648,9 @@ def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc:
     if d_bwd.naconmax:
       contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
     noncontact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc.solver_ctx.Jaref, bc)
-  forward_adjoint.smooth_qvel_backward(m, d, d_bwd, lam, bc.adj_qvel, bc)
+  forward_adjoint.smooth_qvel_backward(
+    m, d, d_bwd, lam, bc.adj_qvel, bc, copied_wrench_grad=_copied_grad(d.xfrc_applied, d_out.xfrc_applied)
+  )
   smooth_adjoint.actuation_backward(m, d, d_out, d_bwd, lam, bc.adj_qvel, bc)
   forward_adjoint.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
   smooth_params_backward(m, d, d_bwd, lam, bc)
@@ -757,18 +759,25 @@ def _accum_user_adjoint(adj_in: wp.array2d[Any], adj_out: wp.array2d[Any]):
   adj_out[w, i] += adj_in[w, i]
 
 
+def _copied_grad(src: wp.array, dst: wp.array) -> wp.array | None:
+  """Shared gradient storage already contains downstream uses of the held input."""
+  if src.grad is not None and dst.grad is not None and src.grad.ptr != dst.grad.ptr:
+    return dst.grad
+  return None
+
+
 def _write_user_adjoints(d: Data, d_out: Data, bc: BackwardContext):
   """Accumulates user-input scratch contributions and gradients through copied inputs."""
   direct = {"mocap_pos": bc.adj_mocap_pos, "mocap_quat": bc.adj_mocap_quat}
   for name in _STEP_USER_FIELDS:
     src, dst = getattr(d, name), getattr(d_out, name)
-    if src.grad is None:
+    if src.grad is None or name == "xfrc_applied":  # The wrench VJP already added the copy.
       continue
     if name in direct:
       wp.launch(_accum_user_adjoint, dim=(d.nworld, src.shape[1]), inputs=[direct[name]], outputs=[src.grad])
-    # Shared gradient storage already contains downstream uses of the held input.
-    if dst.grad is not None and src.grad.ptr != dst.grad.ptr:
-      wp.launch(_accum_user_adjoint, dim=src.shape, inputs=[dst.grad], outputs=[src.grad])
+    copied = _copied_grad(src, dst)
+    if copied is not None:
+      wp.launch(_accum_user_adjoint, dim=src.shape, inputs=[copied], outputs=[src.grad])
 
 
 @wp.kernel(enable_backward=False)

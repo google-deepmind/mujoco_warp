@@ -131,6 +131,38 @@ class AdjointTest(parameterized.TestCase):
     with self.assertRaisesRegex(TypeError, "bc"):
       mjw.fwd_kinematics(m, d, bc=None)
 
+  @parameterized.product(nworld=(1, 2), shared=(False, True))
+  def test_held_wrench(self, nworld, shared):
+    """A copied wrench contributes once per step and once through a direct output loss."""
+    mjm, m, d = _slider(nworld)
+    mid, out = (mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2))
+    if shared:
+      mid.xfrc_applied = d.xfrc_applied
+    with wp.Tape() as tape:
+      mjw.step(m, d, mid)
+      mjw.step(m, mid, out)
+    v = np.array([[0.7], [-1.1]], np.float32)[:nworld]
+    # Include the world body, whose wrench cannot affect the velocity.
+    direct = np.random.default_rng(9).normal(size=(nworld, m.nbody, 6)).astype(np.float32)
+    grads = {out.qvel: wp.array(v), out.xfrc_applied: wp.array(direct, dtype=wp.spatial_vector)}
+
+    def backward():
+      tape.zero()
+      d.xfrc_applied.grad.fill_(wp.spatial_vector(0.25))
+      tape.backward(grads=grads)
+
+    backward()
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as capture:
+        backward()
+      wp.capture_launch(capture.graph)
+    expected = 0.25 + direct
+    expected[:, 1, 0] += 2 * 0.1 * v[:, 0] / 2.0
+    np.testing.assert_allclose(d.xfrc_applied.grad.numpy(), expected, rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(out.xfrc_applied.grad.numpy(), 0.0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.xfrc_applied.grad.numpy()))
+
   @parameterized.parameters(1, 2)
   def test_fwd_kinematics_rejects_sleep(self, nworld):
     """Reject sleeping kinematics before changing outputs or recording a backward."""
