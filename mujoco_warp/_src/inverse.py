@@ -18,6 +18,7 @@ import warp as wp
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import forward
+from mujoco_warp._src import passive
 from mujoco_warp._src import sensor
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
@@ -253,20 +254,29 @@ def inv_constraint(m: Model, d: Data):
 def inverse(m: Model, d: Data):
   """Inverse dynamics."""
   forward.check_discrete(m)
-  energy = m.opt.enableflags & EnableBit.ENERGY
-  sensor_disabled = m.opt.disableflags & DisableBit.SENSOR
+  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
+  e_kinetic_in_pos = energy and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_e_kinetic
 
-  forward.fwd_position(m, d)
-  sensor.sensor_pos(m, d)
-  if energy and (m.sensor_e_potential == 0 or sensor_disabled):  # not computed by sensor
+  # inv_constraint reads the rows in world order
+  forward.fwd_position_rows(m, d, True, False)
+  if energy:
     sensor.energy_pos(m, d)
-
-  forward.fwd_velocity(m, d, skip_com_vel=forward.needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
-  sensor.sensor_vel(m, d)
-  if energy and (m.sensor_e_kinetic == 0 or sensor_disabled):  # not computed by sensor
-    sensor.energy_vel(m, d)
+    if e_kinetic_in_pos:
+      sensor.energy_vel(m, d)
+  sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos)
 
   is_discrete = m.opt.integrator == IntegratorType.DISCRETE
+  efm_con = passive.build_efm_contact(m, d) if is_discrete and passive.flex_passive_contact(m) else None
+  forward.fwd_velocity(
+    m,
+    d,
+    skip_com_vel=forward.needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP),
+    efm_con=efm_con,
+  )
+  sensor.sensor_vel(m, d)
+  if energy and not e_kinetic_in_pos:
+    sensor.energy_vel(m, d)
+
   invdiscrete = (m.opt.enableflags & EnableBit.INVDISCRETE) or is_discrete
   if invdiscrete:
     # save discrete-time qacc and compute continuous-time qacc
@@ -283,8 +293,8 @@ def inverse(m: Model, d: Data):
   sensor.sensor_acc(m, d)
 
   if is_discrete:
-    derivative.eff_mul_m(m, d, d.qfrc_inverse, d.qacc)
-    forward.launch_discrete_free_gyro(m, d, d.qfrc_inverse, d.qacc, True)
+    derivative.eff_mul_m(m, d, d.qfrc_inverse, d.qacc, efm_con=efm_con)
+    forward.launch_discrete_free_gyro(m, d, d.qfrc_inverse, d.qacc, True, efm_con=efm_con)
     wp.launch(
       _qfrc_inverse_discrete,
       dim=(d.nworld, m.nv),

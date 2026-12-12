@@ -973,33 +973,6 @@ def mul_m_kernel(check_skip: bool):
   return _mul_m
 
 
-@cache_kernel
-def mul_m_dense(nv: int, check_skip: bool):
-  @wp.kernel(module="unique", grid_stride=False)
-  def _mul_m_dense(
-    # Data in:
-    M_in: wp.array3d[float],  # kernel_analyzer: ignore
-    # In:
-    vec: wp.array2d[float],
-    skip: wp.array[bool],
-    # Out:
-    res: wp.array2d[float],
-  ):
-    """Dense matmul for the compact active-DOF inertia block (nworld, nv, nv)."""
-    worldid, i = wp.tid()
-
-    if wp.static(check_skip):
-      if skip[worldid]:
-        return
-
-    acc = float(0.0)
-    for j in range(wp.static(nv)):
-      acc += M_in[worldid, i, j] * vec[worldid, j]
-    res[worldid, i] = acc
-
-  return _mul_m_dense
-
-
 @event_scope
 def mul_m(
   m: Model,
@@ -1025,21 +998,12 @@ def mul_m(
   if M is None:
     M = d.M
 
-  if M.ndim == 3:
-    # Dense compact active-DOF block (nworld, nv, nv) used by the compact solver.
-    wp.launch(
-      mul_m_dense(m.nv, check_skip),
-      dim=(d.nworld, m.nv),
-      inputs=[M, vec, skip],
-      outputs=[res],
-    )
-  else:
-    wp.launch(
-      mul_m_kernel(check_skip),
-      dim=(d.nworld, m.nv),
-      inputs=[m.M_mulm_rowadr, m.M_mulm_entry, M, vec, skip],
-      outputs=[res],
-    )
+  wp.launch(
+    mul_m_kernel(check_skip),
+    dim=(d.nworld, m.nv),
+    inputs=[m.M_mulm_rowadr, m.M_mulm_entry, M, vec, skip],
+    outputs=[res],
+  )
 
 
 @wp.kernel
@@ -2046,9 +2010,16 @@ def add_flex_interp_weights(
     w_elem = flex_elem_weights(
       flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flexvert_xpos_in, f, elem_id, con_pos, worldid
     )
+    lo = flex_vert0[vert_adr_f + flex_elem[edata_adr]]
+    hi = lo
     for vi in range(dim_f + 1):
-      v_idx = flex_elem[edata_adr + vi]
-      coord += w_elem[vi] * flex_vert0[vert_adr_f + v_idx]
+      v0 = flex_vert0[vert_adr_f + flex_elem[edata_adr + vi]]
+      coord += w_elem[vi] * v0
+      lo = wp.min(lo, v0)
+      hi = wp.max(hi, v0)
+
+    # clip to the box of the blended vertices: rounding can carry the convex blend past a cell face
+    coord = wp.min(wp.max(coord, lo), hi)
   else:
     return local_nb, local_bodies, local_weights
 
