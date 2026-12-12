@@ -65,10 +65,10 @@ def _set_qvel0(
 def _loss(
   # Model:
   geom_pos: wp.array2d[wp.vec3],
-  target_geom: int,
   # Data in:
   qpos_in: wp.array2d[float],
   # In:
+  target_geom: int,
   step: wp.array[int],
   horizon: int,
   loss_scale: float,
@@ -117,9 +117,10 @@ class Bounce(_demo.Demo):
     wp.launch(
       _loss,
       dim=self.args.num_envs,
-      inputs=[self.m.geom_pos, self.target_geom, d_out.qpos, self.step_index, self.horizon, self.loss_scale],
+      inputs=[self.m.geom_pos, d_out.qpos, self.target_geom, self.step_index, self.horizon, self.loss_scale],
       outputs=[self.loss],
     )
+
 
 _XML = f"""
 <mujoco>

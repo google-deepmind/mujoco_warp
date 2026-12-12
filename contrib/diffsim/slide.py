@@ -163,12 +163,11 @@ def _set_qvel0(
 def _loss(
   # Model:
   body_pos: wp.array2d[wp.vec3],
-  target_body: wp.array[int],
   # Data in:
   qpos_in: wp.array2d[float],
   qvel_in: wp.array2d[float],
   # In:
-  num_pucks: int,
+  target_body: wp.array[int],
   step: wp.array[int],
   horizon: int,
   loss_scale: float,
@@ -180,7 +179,7 @@ def _loss(
     return
   position = wp.vec2(qpos_in[worldid, 7 * puckid], qpos_in[worldid, 7 * puckid + 1])
   velocity = wp.vec2(qvel_in[worldid, 6 * puckid], qvel_in[worldid, 6 * puckid + 1])
-  target = body_pos[worldid, target_body[puckid]]
+  target = body_pos[worldid % body_pos.shape[0], target_body[puckid]]
   delta = position - wp.vec2(target[0], target[1])
   loss = wp.dot(delta, delta) + _TERMINAL_VELOCITY_WEIGHT * wp.dot(velocity, velocity)
   wp.atomic_add(loss_out, 0, loss_scale * loss)
@@ -251,16 +250,16 @@ class Slide(_demo.Demo):
       dim=(self.args.num_envs, self.num_pucks),
       inputs=[
         self.m.body_pos,
-        self.target_body,
         d_out.qpos,
         d_out.qvel,
-        self.num_pucks,
+        self.target_body,
         self.step_index,
         self.horizon,
         self.loss_scale,
       ],
       outputs=[self.loss],
     )
+
 
 def _body_xml(puck: Puck, index: int):
   x, y = puck.start

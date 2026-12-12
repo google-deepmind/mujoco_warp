@@ -395,11 +395,11 @@ TASK_KWARGS = {
 
 
 @wp.func
-def _ant_gait_target(time: float, leg: int) -> wp.vec2:
+def _ant_gait_target(elapsed: float, leg: int) -> wp.vec2:
   """Returns hip and ankle position targets for one leg."""
   front_sign = 1.0 - 2.0 * float(leg // 2)
   side_sign = 1.0 - 2.0 * float(leg % 2)
-  phase = 2.0 * wp.pi * _ANT_GAIT_FREQUENCY * time + float(leg % 2) * wp.pi
+  phase = 2.0 * wp.pi * _ANT_GAIT_FREQUENCY * elapsed + float(leg % 2) * wp.pi
   return wp.vec2(
     front_sign * side_sign * _ANT_HIP_SWING * wp.cos(phase),
     front_sign * (_ANT_ANKLE_STANCE - _ANT_ANKLE_LIFT * wp.max(wp.sin(phase), 0.0)),
@@ -408,13 +408,12 @@ def _ant_gait_target(time: float, leg: int) -> wp.vec2:
 
 @wp.kernel
 def _ant_loss(
-  # In:
-  init_qpos: wp.array2d[float],
   # Data in:
   qpos_in: wp.array2d[float],
   qvel_in: wp.array2d[float],
   ctrl_in: wp.array2d[float],
   # In:
+  init_qpos: wp.array2d[float],
   forward: int,
   height: int,
   quaternion: int,
@@ -486,12 +485,11 @@ def _cheetah_loss(
 
 @wp.kernel
 def _cartpole_loss(
-  # In:
-  init_qpos: wp.array2d[float],
   # Data in:
   qpos_in: wp.array2d[float],
   qvel_in: wp.array2d[float],
   # In:
+  init_qpos: wp.array2d[float],
   cart: int,
   pole: int,
   w_angle: float,
@@ -521,11 +519,11 @@ def _cartpole_loss(
 def _reacher_loss(
   # Model:
   body_pos: wp.array2d[wp.vec3],
-  target_body: int,
   # Data in:
-  site_xpos_in: wp.array2d[wp.vec3],
   qvel_in: wp.array2d[float],
+  site_xpos_in: wp.array2d[wp.vec3],
   # In:
+  target_body: int,
   site_ids: wp.array[int],
   step: wp.array[int],
   horizon: int,
@@ -537,7 +535,7 @@ def _reacher_loss(
   if step[0] != horizon - 1:
     return
   tip = site_xpos_in[worldid, site_ids[0]]
-  target = body_pos[worldid, target_body]
+  target = body_pos[worldid % body_pos.shape[0], target_body]
   dx = tip[0] - target[0]
   dy = tip[1] - target[1]
   shoulder_velocity = qvel_in[worldid, 0]
@@ -575,10 +573,10 @@ def ant_loss(task, m, d, d_out, step, horizon, loss_scale, loss):
     _ant_loss,
     dim=d_out.qpos.shape[0],
     inputs=[
-      task.init_qpos,
       d_out.qpos,
       d_out.qvel,
       d.ctrl,
+      task.init_qpos,
       indices["forward"],
       indices["height"],
       indices["quaternion"],
@@ -607,9 +605,9 @@ def cartpole_loss(task, m, d, d_out, step, horizon, loss_scale, loss):
     _cartpole_loss,
     dim=d_out.qpos.shape[0],
     inputs=[
-      task.init_qpos,
       d_out.qpos,
       d_out.qvel,
+      task.init_qpos,
       indices["cart"],
       indices["pole"],
       weights["angle"],
@@ -631,9 +629,9 @@ def reacher_loss(task, m, d, d_out, step, horizon, loss_scale, loss):
     dim=d_out.qpos.shape[0],
     inputs=[
       m.body_pos,
-      task.target_body,
-      d_out.site_xpos,
       d_out.qvel,
+      d_out.site_xpos,
+      task.target_body,
       task.site_ids,
       step,
       horizon,

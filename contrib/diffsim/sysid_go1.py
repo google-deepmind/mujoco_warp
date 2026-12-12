@@ -80,15 +80,15 @@ def _set_joint_parameters(
   damping_scale: wp.array[float],
   frictionloss_unit: float,
   damping_unit: float,
-  # Model out:
-  dof_frictionloss_out: wp.array2d[float],
-  dof_damping_out: wp.array2d[float],
+  # Out:
+  joint_frictionloss_out: wp.array2d[float],
+  joint_damping_out: wp.array2d[float],
 ):
   worldid, jointid = wp.tid()
   parameterid = worldid * dof_ids.shape[0] + jointid
   dofid = dof_ids[jointid]
-  dof_frictionloss_out[worldid, dofid] = frictionloss_unit * frictionloss_scale[parameterid]
-  dof_damping_out[worldid, dofid] = damping_unit * damping_scale[parameterid]
+  joint_frictionloss_out[worldid, dofid] = frictionloss_unit * frictionloss_scale[parameterid]
+  joint_damping_out[worldid, dofid] = damping_unit * damping_scale[parameterid]
 
 
 @wp.kernel

@@ -84,6 +84,7 @@ def _set_push(
 def _loss(
   # Data in:
   qpos_in: wp.array2d[float],
+  # In:
   push_direction: wp.vec3,
   inv_num_dominoes: float,
   inv_standing_height: float,
@@ -196,6 +197,7 @@ class Dominos(_demo.Demo):
 
   def project(self):
     wp.launch(_clamp_push, dim=self.args.num_envs, inputs=[_PUSH_MIN, _PUSH_MAX], outputs=[self.push])
+
 
 def _poses():
   poses = []
