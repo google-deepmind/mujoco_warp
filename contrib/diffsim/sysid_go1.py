@@ -142,12 +142,12 @@ def _loss(
   step: wp.array[int],
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid, jointid = wp.tid()
   qposid = qpos_ids[jointid]
   error = qpos_in[worldid, qposid] - reference[step[0] + 1, qposid]
-  wp.atomic_add(loss_out, 0, loss_scale * error * error)
+  loss_out[worldid, jointid] = loss_out[worldid, jointid] + loss_scale * error * error
 
 
 @wp.kernel(enable_backward=False)
@@ -325,6 +325,7 @@ class SysidGo1(_demo.Demo):
       model,
       args.horizon,
       eval_horizon=args.eval_horizon,
+      loss_width=_NUM_JOINTS,
       loss_scale=1.0 / args.num_envs,  # Consider full reference trajectory per env.
     )
     if args.gantry:
@@ -406,9 +407,9 @@ class SysidGo1(_demo.Demo):
     del d
     wp.launch(
       _loss,
-      dim=(self.args.num_envs, _NUM_JOINTS),
+      dim=self.loss_terms.shape,
       inputs=[d_out.qpos, self.reference, self.qpos_ids, self.step_index, self.loss_scale],
-      outputs=[self.loss],
+      outputs=[self.loss_terms],
     )
 
   def project(self):

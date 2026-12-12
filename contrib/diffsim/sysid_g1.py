@@ -91,14 +91,14 @@ def _loss(
   joint_start: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid, jointid = wp.tid()
   if (step[0] + 1) % repeat:
     return
   frame = (step[0] + 1) // repeat
   error = qpos_in[worldid, joint_start + jointid] - reference[frame, joint_start + jointid]
-  wp.atomic_add(loss_out, 0, loss_scale * error * error)
+  loss_out[worldid, jointid] = loss_out[worldid, jointid] + loss_scale * error * error
 
 
 @wp.kernel(enable_backward=False)
@@ -166,6 +166,7 @@ class SysidG1(_demo.Demo):
       mjm,
       args.horizon,
       eval_horizon=args.eval_horizon,
+      loss_width=mjm.nq - _JOINT_QPOS_START,
       loss_scale=1.0 / args.num_envs,  # Consider full reference trajectory per env.
     )
     self.reference_qpos = qpos[: total_frames + 1]
@@ -175,7 +176,6 @@ class SysidG1(_demo.Demo):
     self.qvel0 = np.tile(qvel[0], (args.num_envs, 1))
     self.control = wp.array(control[:total_frames], dtype=float)
     self.reference = wp.array(self.reference_qpos, dtype=float)
-    self.num_joints = mjm.nq - _JOINT_QPOS_START
 
     self.armature_scale = wp.array(
       _initial_armature_scale(args.num_envs, args.spread, args.env_sampling, args.seed),
@@ -210,9 +210,9 @@ class SysidG1(_demo.Demo):
     del d
     wp.launch(
       _loss,
-      dim=(self.args.num_envs, self.num_joints),
+      dim=self.loss_terms.shape,
       inputs=[d_out.qpos, self.reference, self.step_index, self.repeat, _JOINT_QPOS_START, self.loss_scale],
-      outputs=[self.loss],
+      outputs=[self.loss_terms],
     )
 
   def project(self):
@@ -235,6 +235,7 @@ class SysidG1(_demo.Demo):
 
   def viz_trajectory(self, trajectory):
     return _viz.ghost_trajectory(trajectory, self.ghost_qpos)
+
 
 if __name__ == "__main__":
   _demo.run(SysidG1)

@@ -217,7 +217,7 @@ class Go1(_demo.Demo):
       self.horizon,
       self.ctrl_steps,
       self.loss_scale,
-      self.loss,
+      self.loss_terms,
     )
 
   def project(self):

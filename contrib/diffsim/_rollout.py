@@ -20,6 +20,17 @@ from mujoco_warp._src import forward
 
 
 @wp.kernel(enable_backward=False)
+def _seed_loss(
+  # In:
+  loss_grad: wp.array[float],
+  # Out:
+  terms_grad_out: wp.array2d[float],
+):
+  worldid, term = wp.tid()
+  terms_grad_out[worldid, term] = loss_grad[0]
+
+
+@wp.kernel(enable_backward=False)
 def _accumulate_grad(
   # In:
   grad: wp.array[float],
@@ -43,7 +54,6 @@ class Rollout:
     for name in self._FIELDS:
       field = getattr(d, name)
       setattr(self, name, wp.empty((horizon + 1, *field.shape), dtype=field.dtype))
-    self.loss_value = wp.empty_like(demo.loss, requires_grad=False)
     self.state_grads = (
       wp.zeros_like(d.qpos, requires_grad=False),
       wp.zeros_like(d.qvel, requires_grad=False),
@@ -71,6 +81,7 @@ class Rollout:
   def forward(self, tape):
     """Record the whole checkpointed loop as one operation on the outer tape."""
     d, d_out = self.demo.datas
+    self.demo.loss_terms.zero_()
     self.save(0, d)
     for step in range(self.demo.horizon):
       self.demo.step_index.fill_(step)
@@ -80,11 +91,12 @@ class Rollout:
       else:
         wp.capture_launch(self.forward_graph)
       self.save(step + 1, d)
+    # Each thread accumulates one term through time. Sum them once per rollout.
+    wp.utils.array_sum(self.demo.loss_terms, out=self.demo.loss)
     tape.record_func(self._backward, [self.demo.loss, *self.demo.params, *self.demo.model_params])
 
   def _backward(self):
     """Walk checkpoints in reverse, dropping the state cotangents at truncation boundaries."""
-    wp.copy(self.loss_value, self.demo.loss)
     for grad in self.param_grads:
       grad.zero_()
     tbptt = self.demo.args.tbptt
@@ -100,7 +112,6 @@ class Rollout:
         wp.capture_launch(self.backward_graph)
     for param, grad in zip(self.demo.params, self.param_grads):
       wp.copy(param.grad, grad)
-    wp.copy(self.demo.loss, self.loss_value)
 
   def _backward_step(self):
     d, d_out = self.demo.datas
@@ -115,7 +126,7 @@ class Rollout:
     self._step_tape.zero()
     for param in (*self.demo.params, *self.demo.model_params):
       param.grad.zero_()
-    self.demo.loss.grad.fill_(1.0)
+    wp.launch(_seed_loss, dim=self.demo.loss_terms.shape, inputs=[self.demo.loss.grad], outputs=[self.demo.loss_terms.grad])
     wp.copy(d_out.qpos.grad, self.state_grads[0])
     wp.copy(d_out.qvel.grad, self.state_grads[1])
     self._step_tape.backward()
@@ -129,7 +140,7 @@ class Rollout:
 
     def reset():
       demo.reset()
-      demo.loss.zero_()
+      demo.loss_terms.zero_()
       demo.step_index.zero_()
       for grad in (*self.state_grads, *self.param_grads):
         grad.zero_()

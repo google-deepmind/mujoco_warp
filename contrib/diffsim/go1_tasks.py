@@ -279,7 +279,7 @@ def _gallop_loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   stepid = step[0]
@@ -312,7 +312,7 @@ def _gallop_loss(
   loss += weight_height * (qpos_in[worldid, 2] - target_height) ** 2.0
   loss += weight_upright * upright + weight_yaw * yaw * yaw + weight_angular * qvel_in[worldid, 5] ** 2.0
   loss += weight_gait * gait + weight_slip * slip + weight_raibert * raibert
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 @wp.kernel
@@ -331,7 +331,7 @@ def _jump_loss(
   step: wp.array[int],
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   stepid = step[0]
@@ -348,7 +348,7 @@ def _jump_loss(
   takeoff_speed_error = qvel_in[worldid, 2] - target_speed
   loss = takeoff * weight_takeoff * takeoff_speed_error * takeoff_speed_error
   loss += landing * (weight_landing * landing_state + weight_velocity * velocity)
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 @wp.kernel
@@ -365,7 +365,7 @@ def _handstand_loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   qw = qpos_in[worldid, 3]
@@ -378,7 +378,7 @@ def _handstand_loss(
   omega = qvel_in[worldid, 3] ** 2.0 + qvel_in[worldid, 4] ** 2.0 + qvel_in[worldid, 5] ** 2.0
   progress = float(step[0] + 1) / float(horizon)
   loss = weight_orientation * (1.0 - alignment * alignment) + weight_head * below * below + weight_balance * omega
-  wp.atomic_add(loss_out, 0, loss_scale * progress * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * progress * loss
 
 
 @wp.kernel
@@ -405,7 +405,7 @@ def _spin_loss(
   weight_raibert: float,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   qw = qpos_in[worldid, 3]
@@ -456,7 +456,7 @@ def _spin_loss(
   loss += weight_vertical * qvel_in[worldid, 2] ** 2.0
   loss += weight_angular * angular_xy + weight_posture * wp.sqrt(posture)
   loss += weight_height * height * height + weight_upright * upright + weight_raibert * raibert
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 @wp.kernel
@@ -472,7 +472,7 @@ def _control_loss(
   weight_smooth: float,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   loss = float(0.0)
@@ -485,7 +485,7 @@ def _control_loss(
       previous = ((control_step - 1) * ctrl_in.shape[0] + worldid) * ctrl_in.shape[1]
       delta = controls[index] - controls[previous + actuator]
       loss += weight_smooth * delta * delta
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 def gallop_loss(task, d, d_out, step, horizon, loss_scale, loss):

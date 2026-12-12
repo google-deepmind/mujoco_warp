@@ -80,11 +80,11 @@ def _loss(
   step: wp.array[int],
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid, jointid = wp.tid()
   error = qpos_in[worldid, jointid] - reference[step[0] + 1, jointid]
-  wp.atomic_add(loss_out, 0, loss_scale * error * error)
+  loss_out[worldid, jointid] = loss_out[worldid, jointid] + loss_scale * error * error
 
 
 def _home_data(model):
@@ -192,6 +192,7 @@ class SysidFranka(_demo.Demo):
       model,
       args.horizon,
       eval_horizon=args.eval_horizon,
+      loss_width=_NUM_JOINTS,
       loss_scale=1.0 / args.num_envs,  # Consider full reference trajectory per env.
     )
 
@@ -264,9 +265,9 @@ class SysidFranka(_demo.Demo):
     del d
     wp.launch(
       _loss,
-      dim=(self.args.num_envs, _NUM_JOINTS),
+      dim=self.loss_terms.shape,
       inputs=[d_out.qpos, self.reference, self.step_index, self.loss_scale],
-      outputs=[self.loss],
+      outputs=[self.loss_terms],
     )
 
   def viz_mjm(self):

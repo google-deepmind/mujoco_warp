@@ -75,13 +75,13 @@ def _loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   if step[0] != horizon - 1:
     return
   displacement = qpos_in[worldid, 0] - rest_x
-  wp.atomic_add(loss_out, 0, loss_scale * displacement * displacement)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * displacement * displacement
 
 
 @wp.kernel(enable_backward=False)
@@ -188,7 +188,7 @@ class SysidIncline(_demo.Demo):
       _loss,
       dim=self.args.num_envs,
       inputs=[d_out.qpos, self.rest_x, self.step_index, self.horizon, self.loss_scale],
-      outputs=[self.loss],
+      outputs=[self.loss_terms],
     )
 
   def project(self):

@@ -73,7 +73,7 @@ def _loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   if step[0] != horizon - 1:
@@ -82,7 +82,7 @@ def _loss(
   target = geom_pos[worldid % geom_pos.shape[0], target_geom]
   delta = position - target
   loss = wp.dot(delta, delta)
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 def progress(args, model, data):
@@ -118,7 +118,7 @@ class Bounce(_demo.Demo):
       _loss,
       dim=self.args.num_envs,
       inputs=[self.m.geom_pos, d_out.qpos, self.target_geom, self.step_index, self.horizon, self.loss_scale],
-      outputs=[self.loss],
+      outputs=[self.loss_terms],
     )
 
 

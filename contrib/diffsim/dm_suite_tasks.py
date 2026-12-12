@@ -431,7 +431,7 @@ def _ant_loss(
   step: wp.array[int],
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   time = float(step[0] + 1) * timestep
@@ -456,7 +456,7 @@ def _ant_loss(
     loss += w_gait * wp.dot(gait_error, gait_error)
   for actuator in range(ctrl_in.shape[1]):
     loss += w_control * ctrl_in[worldid, actuator] ** 2.0
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 @wp.kernel
@@ -474,13 +474,13 @@ def _cheetah_loss(
   w_angular_velocity: float,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   loss = -w_forward * qvel_in[worldid, forward] - w_height * qpos_in[worldid, height]
   upright = 2.0 * (1.0 - wp.cos(qpos_in[worldid, pitch]))
   loss += w_upright * upright + w_angular_velocity * qvel_in[worldid, pitch] ** 2.0
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 @wp.kernel
@@ -500,7 +500,7 @@ def _cartpole_loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   state_weight = float(step[0] + 1) / float(horizon)
@@ -512,7 +512,7 @@ def _cartpole_loss(
     + w_cart_position * qpos_in[worldid, cart] * qpos_in[worldid, cart]
     + w_cart_velocity * qvel_in[worldid, cart] * qvel_in[worldid, cart]
   )
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 @wp.kernel
@@ -529,7 +529,7 @@ def _reacher_loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   if step[0] != horizon - 1:
@@ -541,7 +541,7 @@ def _reacher_loss(
   shoulder_velocity = qvel_in[worldid, 0]
   wrist_velocity = qvel_in[worldid, 1]
   cost = dx * dx + dy * dy + shoulder_velocity * shoulder_velocity + wrist_velocity * wrist_velocity
-  wp.atomic_add(loss_out, 0, loss_scale * cost)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * cost
 
 
 def cheetah_loss(task, m, d, d_out, step, horizon, loss_scale, loss):

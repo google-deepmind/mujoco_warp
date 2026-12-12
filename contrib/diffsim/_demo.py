@@ -264,6 +264,7 @@ class Demo:
     iterations=None,
     lr=None,
     loss_scale=None,
+    loss_width: int = 1,
   ):
     self.args = args
     self.mjm = mjm
@@ -287,6 +288,8 @@ class Demo:
         raise NotImplementedError(self.loss_type)
       loss_scale = 1.0 / (args.num_envs * loss_steps)
     self.loss_scale = loss_scale
+    self.loss = wp.zeros(1, dtype=float, requires_grad=True)
+    self.loss_terms = wp.zeros((args.num_envs, loss_width), dtype=float, requires_grad=True)
     if eval_horizon < 0:
       raise ValueError("eval_horizon must be nonnegative")
     self.eval_horizon = eval_horizon
@@ -322,7 +325,7 @@ class Demo:
     """Applies parameters and controls before one physics step."""
 
   def step_loss(self, d, d_out):
-    """Adds this step's contribution to the trajectory loss."""
+    """Add to loss_terms[worldid, term] with a single writer per entry in each kernel."""
 
   def make_optimizer(self):
     if self.args.optimizer == "sgd":
@@ -447,7 +450,6 @@ class Demo:
     if self.iterations < 1:
       raise ValueError("iterations must be positive")
 
-    self.loss = wp.zeros(1, dtype=float, requires_grad=True)
     self.rollout = _rollout.Rollout(self, self.horizon)
     optimizer = self.make_optimizer()
     self.rollout.prepare(self.args.graph)

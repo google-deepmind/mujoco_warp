@@ -84,7 +84,7 @@ def _loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid = wp.tid()
   if step[0] != horizon - 1:
@@ -93,7 +93,7 @@ def _loss(
   height = rod_length * (1.0 - wp.cos(qpos_in[worldid, red_ball]))
   kinetic_height = speed * speed / (2.0 * gravity)
   loss = -100.0 * (height + kinetic_height)  # to centimeter scale
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, 0] = loss_out[worldid, 0] + loss_scale * loss
 
 
 @wp.kernel(enable_backward=False)
@@ -158,7 +158,7 @@ class Cradle(_demo.Demo):
         self.horizon,
         self.loss_scale,
       ],
-      outputs=[self.loss],
+      outputs=[self.loss_terms],
     )
 
   def project(self):
@@ -166,6 +166,7 @@ class Cradle(_demo.Demo):
 
   def viz_mjm(self):
     return mujoco.MjModel.from_xml_string(_visual_xml())
+
 
 def _physics_body(index: int):
   x = index * _SPACING

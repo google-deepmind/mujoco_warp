@@ -93,7 +93,7 @@ def _loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid, dominoid = wp.tid()
   height = qpos_in[worldid, 7 * dominoid + 2] * inv_standing_height
@@ -107,7 +107,7 @@ def _loss(
     up_x = 2.0 * (qx * qz + qw * qy)
     up_y = 2.0 * (qy * qz - qw * qx)
     value -= tip_weight * progress * (up_x * push_direction[0] + up_y * push_direction[1])
-  wp.atomic_add(loss_out, 0, loss_scale * value)
+  loss_out[worldid, dominoid] = loss_out[worldid, dominoid] + loss_scale * value
 
 
 @wp.kernel(enable_backward=False)
@@ -138,7 +138,7 @@ class Dominos(_demo.Demo):
   data_kwargs = {"nconmax": 128, "njmax": 384}
 
   def __init__(self, args: DominosArgs):
-    super().__init__(args, mujoco.MjModel.from_xml_string(_model_xml()), args.horizon)
+    super().__init__(args, mujoco.MjModel.from_xml_string(_model_xml()), args.horizon, loss_width=_NUM_DOMINOES)
     self.datas[0].xfrc_applied.requires_grad = True
     init_push = _initial_push(args.num_envs, args.push_init, args.spread, args.env_sampling, args.seed)
     self.push = wp.array(init_push, dtype=float, requires_grad=True)
@@ -181,7 +181,7 @@ class Dominos(_demo.Demo):
     del d
     wp.launch(
       _loss,
-      dim=(self.args.num_envs, _NUM_DOMINOES),
+      dim=self.loss_terms.shape,
       inputs=[
         d_out.qpos,
         self.direction,
@@ -192,7 +192,7 @@ class Dominos(_demo.Demo):
         self.horizon,
         self.loss_scale,
       ],
-      outputs=[self.loss],
+      outputs=[self.loss_terms],
     )
 
   def project(self):

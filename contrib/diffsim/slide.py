@@ -172,7 +172,7 @@ def _loss(
   horizon: int,
   loss_scale: float,
   # Out:
-  loss_out: wp.array[float],
+  loss_out: wp.array2d[float],
 ):
   worldid, puckid = wp.tid()
   if step[0] != horizon - 1:
@@ -182,7 +182,7 @@ def _loss(
   target = body_pos[worldid % body_pos.shape[0], target_body[puckid]]
   delta = position - wp.vec2(target[0], target[1])
   loss = wp.dot(delta, delta) + _TERMINAL_VELOCITY_WEIGHT * wp.dot(velocity, velocity)
-  wp.atomic_add(loss_out, 0, loss_scale * loss)
+  loss_out[worldid, puckid] = loss_out[worldid, puckid] + loss_scale * loss
 
 
 def progress(args, model, data):
@@ -214,7 +214,7 @@ class Slide(_demo.Demo):
     self.trace_body = tuple(puck.name for puck in self.pucks)
     self.targets = _fan_targets(self.pucks, args.num_envs, args.spread, args.env_sampling, args.seed + 2)
     mjm = mujoco.MjModel.from_xml_string(_model_xml(self.pucks, self.targets[0]))
-    super().__init__(args, mjm, args.horizon)
+    super().__init__(args, mjm, args.horizon, loss_width=self.num_pucks)
 
     init_pos = _initial_positions(self.pucks, args.num_envs, args.env_sampling, args.seed)
     init_vel = _initial_velocities(self.pucks, args.num_envs, args.env_sampling, args.seed + 1)
@@ -247,7 +247,7 @@ class Slide(_demo.Demo):
   def step_loss(self, d, d_out):
     wp.launch(
       _loss,
-      dim=(self.args.num_envs, self.num_pucks),
+      dim=self.loss_terms.shape,
       inputs=[
         self.m.body_pos,
         d_out.qpos,
@@ -257,7 +257,7 @@ class Slide(_demo.Demo):
         self.horizon,
         self.loss_scale,
       ],
-      outputs=[self.loss],
+      outputs=[self.loss_terms],
     )
 
 

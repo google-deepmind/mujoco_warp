@@ -205,7 +205,7 @@ class DmSuite(_demo.Demo):
   def step_loss(self, d, d_out):
     if self.task.uses_sites:
       mjw.fwd_kinematics(self.m, d_out)
-    self.task.loss(self.m, d, d_out, self.step_index, self.horizon, self.loss_scale, self.loss)
+    self.task.loss(self.m, d, d_out, self.step_index, self.horizon, self.loss_scale, self.loss_terms)
 
   def project(self):
     wp.launch(_clamp_ctrl, dim=self.controls.shape, outputs=[self.controls])
