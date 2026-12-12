@@ -125,8 +125,8 @@ If you prefer the [JAX](https://github.com/jax-ml/jax) ecosystem, you can use MJ
 MuJoCo Warp supports the same features as MuJoCo with the following exceptions:
 
 - **Integrator**: `IMPLICITFAST` midpoint integrator feature is not supported
-- **Solver**: `PGS` not yet supported (`noslip` not supported with `discrete` integrator)
-- **Actuator / Sensors**: `PLUGIN` types not yet supported
+- **Solver**: `PGS` not yet supported (dual `noslip` post-pass not supported with `discrete` integrator; opt-in `primalnoslip` works with `Newton` and `CG` across all integrators)
+- **Actuator / Sensors**: `PLUGIN` types and sites in collision sensors (`distance`, `normal`, `fromto`) not yet supported
 - **Flex**: experimental — not all features are implemented or optimized yet
 
 [Differentiability via Warp](https://nvidia.github.io/warp/user_guide/differentiability.html) is not yet available. See [#500](https://github.com/google-deepmind/mujoco_warp/issues/500) for progress.
@@ -142,6 +142,7 @@ Key capabilities:
 - Flex deformable rendering
 - Gaussian splat rendering
 - Heterogeneous multi-camera support (different resolutions/FOV/intrinsics for each camera)
+- Fisheye camera projection and lens distortion, including fields of view of 180° or more
 - Lighting and shadow support
 
 The renderer can optionally use OptiX hardware ray tracing in place of Warp's BVH: install it with `pip install mujoco-warp[optix]` (Python 3.12) and pass `backend="optix"` to `create_render_context`. OptiX rendering cannot be recorded into CUDA graphs.

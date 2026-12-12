@@ -18,6 +18,7 @@ from typing import Optional
 
 import warp as wp
 
+from mujoco_warp._src import history
 from mujoco_warp._src import sleep
 from mujoco_warp._src import sort
 from mujoco_warp._src.collision_convex import convex_narrowphase
@@ -49,6 +50,7 @@ from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import mat23
 from mujoco_warp._src.types import mat63
@@ -673,6 +675,7 @@ def _sap_broadphase(
   incremental: bool = False,
   check_woke: bool = False,
   enable_speculative: bool = False,
+  check_sensor_collision: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -702,6 +705,7 @@ def _sap_broadphase(
     woke_in: wp.array[int],
     geom_dx_in: wp.array2d[wp.vec3],
     geom_sweep_in: wp.array2d[float],
+    sensor_collision_due_in: wp.array[bool],
     # Data out:
     ncollision_out: wp.array[int],
     # Out:
@@ -733,14 +737,27 @@ def _sap_broadphase(
       geom1 = sort_index_in[worldid, i]
       geom2 = sort_index_in[worldid, j]
 
-      # find linear index of (geom1, geom2) in upper triangular nxn_pairid
+      worldgeomid += nsweep_in
+      if wp.static(enable_sleep and incremental):
+        if wp.static(_skip_sleep_pair(incremental))(
+          geom_bodyid,
+          body_awake_in,
+          body_awake_prev_in,
+          worldid,
+          geom1,
+          geom2,
+        ):
+          continue
+
+      # Find the contact and sensor pair indices only for bodies eligible to collide.
       if geom2 < geom1:
         idx = upper_tri_index(ngeom, geom2, geom1)
       else:
         idx = upper_tri_index(ngeom, geom1, geom2)
-
-      worldgeomid += nsweep_in
       pairid = nxn_pairid[idx]
+      if wp.static(check_sensor_collision):
+        if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
+          pairid = wp.vec2i(pairid[0], -1)
       if pairid[0] < -1 and pairid[1] < 0:
         continue
 
@@ -752,7 +769,7 @@ def _sap_broadphase(
         if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
           continue
 
-      if wp.static(enable_sleep):
+      if wp.static(enable_sleep and not incremental):
         if wp.static(_skip_sleep_pair(incremental))(
           geom_bodyid,
           body_awake_in,
@@ -858,6 +875,7 @@ def sap_broadphase(
   ctx: CollisionContext,
   awake_prev: Optional[wp.array] = None,
   woke: Optional[wp.array] = None,
+  sap_reuse: bool = False,
 ):
   """Runs broadphase collision detection using a sweep-and-prune (SAP) algorithm.
 
@@ -875,10 +893,8 @@ def sap_broadphase(
   - `SAP_TILE`: Uses a tile-based sort.
   - `SAP_SEGMENTED`: Uses a segmented sort.
 
-  Unlike `nxn_broadphase`, SAP cannot be wrapped in a CUDA graph conditional to skip the
-  incremental sleeping pass: its sort/scan utilities allocate scratch internally, which is
-  not allowed inside a conditional body. The incremental filter in the sweep kernel still
-  restricts the emitted pairs to those involving newly-awakened bodies.
+  Set `sap_reuse=True` only when projection inputs remain unchanged between the full and
+  incremental passes. A full pass without reuse clears any saved sweep.
   """
   nworldgeom = d.nworld * m.ngeom
   incremental = awake_prev is not None
@@ -888,79 +904,82 @@ def sap_broadphase(
   woke_in = woke if woke is not None else d.nacon
   enable_speculative, geom_dx_in, geom_sweep_in = _ensure_speculative_motion(m, d, ctx, incremental)
 
-  # TODO(team): direction
-
-  # random fixed direction
-  direction = wp.vec3(0.5935, 0.7790, 0.1235)
-  direction = wp.normalize(direction)
-
-  projection_lower = wp.empty((d.nworld, m.ngeom, 2), dtype=float)
-  projection_upper = wp.empty((d.nworld, m.ngeom), dtype=float)
-  sort_index = wp.empty((d.nworld, m.ngeom, 2), dtype=int)
-  range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
-  cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
-  segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
-
-  # largest margin + gap of the explicit contact pairs containing each geom, per world only if the
-  # pair margins or gaps are batched
-  npair_margin, npair_gap = m.pair_margin.shape[0], m.pair_gap.shape[0]
-  ngeom_pair_margin = d.nworld if max(npair_margin, npair_gap) > 1 else 1
-  geom_pair_margin = wp.zeros((ngeom_pair_margin, m.ngeom), dtype=float)
-  wp.launch(
-    _sap_pair_margin(npair_margin, npair_gap),
-    dim=(ngeom_pair_margin, m.npair),
-    inputs=[m.pair_geom1, m.pair_geom2, m.pair_margin, m.pair_gap],
-    outputs=[geom_pair_margin],
-  )
-
-  wp.launch(
-    kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0], ngeom_pair_margin, check_woke, enable_speculative),
-    dim=(d.nworld, m.ngeom),
-    inputs=[
-      m.ngeom,
-      m.geom_type,
-      m.geom_dataid,
-      m.geom_rbound,
-      m.geom_margin,
-      m.geom_gap,
-      d.geom_xpos,
-      d.nworld,
-      direction,
-      geom_pair_margin,
-      woke_in,
-      geom_dx_in,
-      geom_sweep_in,
-    ],
-    outputs=[
-      projection_lower.reshape((-1, m.ngeom)),
-      projection_upper,
-      sort_index.reshape((-1, m.ngeom)),
-      segmented_index,
-    ],
-  )
-
-  if m.opt.broadphase == BroadphaseType.SAP_TILE:
-    wp.launch_tiled(
-      kernel=_segmented_sort(m.ngeom),
-      dim=d.nworld,
-      inputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
-      outputs=[projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom))],
-      block_dim=m.block_dim.segmented_sort,
-    )
+  if incremental and sap_reuse and ctx.sap_sort_index is not None:
+    sort_index_2d = ctx.sap_sort_index
+    cumulative_sum_1d = ctx.sap_cumulative_sum
   else:
-    wp.utils.segmented_sort_pairs(
-      projection_lower.reshape((-1, m.ngeom)), sort_index.reshape((-1, m.ngeom)), nworldgeom, segmented_index
+    # Random fixed direction.
+    direction = wp.normalize(wp.vec3(0.5935, 0.7790, 0.1235))
+
+    nrows = 2 * d.nworld if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else d.nworld
+    projection_lower = wp.empty((nrows, m.ngeom), dtype=float)
+    projection_upper = wp.empty((d.nworld, m.ngeom), dtype=float)
+    sort_index_2d = wp.empty((nrows, m.ngeom), dtype=int)
+    range_ = wp.empty((d.nworld, m.ngeom), dtype=int)
+    cumulative_sum = wp.empty((d.nworld, m.ngeom), dtype=int)
+    segmented_index = wp.empty(d.nworld + 1 if m.opt.broadphase == BroadphaseType.SAP_SEGMENTED else 0, dtype=int)
+
+    # Largest margin + gap of explicit pairs containing each geom.
+    npair_margin, npair_gap = m.pair_margin.shape[0], m.pair_gap.shape[0]
+    ngeom_pair_margin = d.nworld if max(npair_margin, npair_gap) > 1 else 1
+    geom_pair_margin = wp.zeros((ngeom_pair_margin, m.ngeom), dtype=float)
+    wp.launch(
+      _sap_pair_margin(npair_margin, npair_gap),
+      dim=(ngeom_pair_margin, m.npair),
+      inputs=[m.pair_geom1, m.pair_geom2, m.pair_margin, m.pair_gap],
+      outputs=[geom_pair_margin],
     )
 
-  wp.launch(
-    kernel=sap_range,
-    dim=(d.nworld, m.ngeom),
-    inputs=[m.ngeom, projection_lower.reshape((-1, m.ngeom)), projection_upper, sort_index.reshape((-1, m.ngeom))],
-    outputs=[range_],
-  )
+    wp.launch(
+      kernel=_sap_project(m.opt.broadphase, m.geom_dataid.shape[0], ngeom_pair_margin, check_woke, enable_speculative),
+      dim=(d.nworld, m.ngeom),
+      inputs=[
+        m.ngeom,
+        m.geom_type,
+        m.geom_dataid,
+        m.geom_rbound,
+        m.geom_margin,
+        m.geom_gap,
+        d.geom_xpos,
+        d.nworld,
+        direction,
+        geom_pair_margin,
+        woke_in,
+        geom_dx_in,
+        geom_sweep_in,
+      ],
+      outputs=[
+        projection_lower,
+        projection_upper,
+        sort_index_2d,
+        segmented_index,
+      ],
+    )
 
-  # scan is used for load balancing among the threads
-  wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
+    if m.opt.broadphase == BroadphaseType.SAP_TILE:
+      wp.launch_tiled(
+        kernel=_segmented_sort(m.ngeom),
+        dim=d.nworld,
+        inputs=[projection_lower, sort_index_2d],
+        outputs=[projection_lower, sort_index_2d],
+        block_dim=m.block_dim.segmented_sort,
+      )
+    else:
+      wp.utils.segmented_sort_pairs(projection_lower, sort_index_2d, nworldgeom, segmented_index)
+
+    wp.launch(
+      kernel=sap_range,
+      dim=(d.nworld, m.ngeom),
+      inputs=[m.ngeom, projection_lower, projection_upper, sort_index_2d],
+      outputs=[range_],
+    )
+
+    # Scan is used for load balancing among the threads.
+    wp.utils.array_scan(range_.reshape(-1), cumulative_sum.reshape(-1), True)
+    cumulative_sum_1d = cumulative_sum.reshape(-1)
+    if not incremental:
+      ctx.sap_sort_index = sort_index_2d if sap_reuse else None
+      ctx.sap_cumulative_sum = cumulative_sum_1d if sap_reuse else None
 
   # estimate number of overlap checks
   # assumes each geom has 5 other geoms (batched over all worlds)
@@ -979,6 +998,7 @@ def sap_broadphase(
       incremental,
       check_woke,
       enable_speculative,
+      ctx.sensor_collision_due.size > 0,
     ),
     dim=nsweep,
     inputs=[
@@ -998,13 +1018,14 @@ def sap_broadphase(
       d.body_awake,
       d.nworld,
       d.naconmax,
-      sort_index.reshape((-1, m.ngeom)),
-      cumulative_sum.reshape(-1),
+      sort_index_2d,
+      cumulative_sum_1d,
       nsweep,
       awake_prev_in,
       woke_in,
       geom_dx_in,
       geom_sweep_in,
+      ctx.sensor_collision_due,
     ],
     outputs=[
       d.ncollision,
@@ -1029,6 +1050,7 @@ def _nxn_broadphase(
   incremental: bool = False,
   check_woke: bool = False,
   enable_speculative: bool = False,
+  check_sensor_collision: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
   def kernel(
@@ -1054,6 +1076,7 @@ def _nxn_broadphase(
     woke_in: wp.array[int],
     geom_dx_in: wp.array2d[wp.vec3],
     geom_sweep_in: wp.array2d[float],
+    sensor_collision_due_in: wp.array[bool],
     # Data out:
     ncollision_out: wp.array[int],
     # Out:
@@ -1077,6 +1100,13 @@ def _nxn_broadphase(
       ):
         return
 
+    pairid = nxn_pairid[elementid]
+    if wp.static(check_sensor_collision):
+      if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
+        if pairid[0] < -1:
+          return
+        pairid = wp.vec2i(pairid[0], -1)
+
     geom = nxn_geom_pair[elementid]
     geom1 = geom[0]
     geom2 = geom[1]
@@ -1088,8 +1118,6 @@ def _nxn_broadphase(
       dataid_id = worldid % ngeom_dataid
       if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
         return
-
-    pairid = nxn_pairid[elementid]
     if (
       wp.static(
         _broadphase_filter(
@@ -1150,6 +1178,7 @@ def _nxn_broadphase_awake(
   npair_gap: int,
   ngeom_dataid: int,
   enable_speculative: bool = False,
+  check_sensor_collision: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -1176,6 +1205,7 @@ def _nxn_broadphase_awake(
     geom_dx_in: wp.array2d[wp.vec3],
     geom_sweep_in: wp.array2d[float],
     nchunk_in: int,
+    sensor_collision_due_in: wp.array[bool],
     # Data out:
     ncollision_out: wp.array[int],
     # Out:
@@ -1202,6 +1232,12 @@ def _nxn_broadphase_awake(
           hi = mid - 1
       tp = nxn_awake_tp_id_in[worldid, lo]
       elementid = nxn_treepair_adr[tp] + (idx - nxn_awake_tp_prefix_in[worldid, lo])
+      pairid = nxn_pairid[elementid]
+      if wp.static(check_sensor_collision):
+        if pairid[1] >= 0 and not sensor_collision_due_in[worldid]:
+          if pairid[0] < -1:
+            continue
+          pairid = wp.vec2i(pairid[0], -1)
       geom = nxn_geom_pair[elementid]
       geom1 = geom[0]
       geom2 = geom[1]
@@ -1212,8 +1248,6 @@ def _nxn_broadphase_awake(
         dataid_id = worldid % ngeom_dataid
         if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
           continue
-
-      pairid = nxn_pairid[elementid]
       if (
         wp.static(
           _broadphase_filter(
@@ -1381,6 +1415,7 @@ def nxn_broadphase(
         m.pair_gap.shape[0],
         m.geom_dataid.shape[0],
         enable_speculative,
+        ctx.sensor_collision_due.size > 0,
       ),
       dim=(d.nworld, nchunk),
       block_dim=m.block_dim.nxn_broadphase,
@@ -1405,6 +1440,7 @@ def nxn_broadphase(
         geom_dx_in,
         geom_sweep_in,
         nchunk,
+        ctx.sensor_collision_due,
       ],
       outputs=[
         d.ncollision,
@@ -1428,6 +1464,7 @@ def nxn_broadphase(
     incremental,
     check_woke,
     enable_speculative,
+    ctx.sensor_collision_due.size > 0,
   )
   block_size, min_grid_size = wp.get_suggested_block_size(kernel, d.geom_xpos.device)
   wp.launch(
@@ -1455,6 +1492,7 @@ def nxn_broadphase(
       woke_in,
       geom_dx_in,
       geom_sweep_in,
+      ctx.sensor_collision_due,
     ],
     outputs=[
       d.ncollision,
@@ -1511,12 +1549,45 @@ def _accum_ncollision(
   ncollision_out[0] += ncollision_inc_in[0]
 
 
+@wp.kernel
+def _collision_sensor_due_kernel(
+  # Model:
+  sensor_type: wp.array[int],
+  sensor_history: wp.array2d[wp.vec2i],
+  sensor_historyadr: wp.array2d[int],
+  sensor_interval: wp.array2d[wp.vec2],
+  # Data in:
+  time_in: wp.array[float],
+  history_in: wp.array2d[float],
+  # Out:
+  sensor_collision_due_out: wp.array[bool],
+):
+  """Mark worlds where any collision sensor is due at the current time."""
+  worldid, sid = wp.tid()
+  st = sensor_type[sid]
+  if st != SensorType.GEOMDIST and st != SensorType.GEOMNORMAL and st != SensorType.GEOMFROMTO:
+    return
+  nsample = sensor_history[worldid % sensor_history.shape[0], sid][0]
+  if nsample <= 0:
+    sensor_collision_due_out[worldid] = True
+    return
+  period = sensor_interval[worldid % sensor_interval.shape[0], sid][0]
+  if period <= 0.0:
+    sensor_collision_due_out[worldid] = True
+    return
+  buf_offset = sensor_historyadr[worldid % sensor_historyadr.shape[0], sid]
+  if history.interval_due(history_in[worldid, buf_offset], period, time_in[worldid]):
+    sensor_collision_due_out[worldid] = True
+
+
 def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
   """Creates a CollisionContext with broadphase and narrowphase scratch buffers pre-allocated."""
   ctx = create_collision_context(d.naconmax)
   if m.opt.enableflags & EnableBit.SLEEP:
     ctx.woke = wp.empty(1, dtype=int)
     ctx.awake_prev = wp.empty_like(d.body_awake)
+  if m.nsensorcollision > 0 and m.has_sensor_collision_interval:
+    ctx.sensor_collision_due = wp.empty(d.nworld, dtype=bool)
   if d.naconmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
     convex_pairs, _ = _collision_table_pairs(m)
     if speculative_enabled(m):
@@ -1555,6 +1626,7 @@ def collision(
   woke: Optional[wp.array] = None,
   sort_contacts: bool = True,
   update_awake_treepairs: bool = True,
+  sap_reuse: bool = False,
 ):
   """Runs the full collision detection pipeline.
 
@@ -1579,12 +1651,20 @@ def collision(
   Set `sort_contacts=False` to defer deterministic contact sorting to the caller, e.g. to sort
   once after both sleeping passes, outside the graph conditional body where the sorting
   workspace cannot be allocated.
+
+  Set `sap_reuse=True` only when SAP projection inputs remain unchanged between the full and
+  incremental passes; otherwise the incremental pass must reproject.
   """
+  if ctx is not None and awake_prev is None:
+    ctx.sap_sort_index = None
+    ctx.sap_cumulative_sum = None
+
   if d.naconmax == 0 or m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT):
     d.nacon.zero_()
     return
 
-  if ctx is None:
+  ctx_created = ctx is None
+  if ctx_created:
     ctx = prepare_collision_context(m, d)
 
   incremental = awake_prev is not None
@@ -1603,10 +1683,19 @@ def collision(
       d.contact.elem.fill_(wp.vec2i(-1, -1))
       d.contact.vert.fill_(wp.vec2i(-1, -1))
 
+  if ctx.sensor_collision_due.size > 0 and (not incremental or ctx_created):
+    ctx.sensor_collision_due.zero_()
+    wp.launch(
+      _collision_sensor_due_kernel,
+      dim=(d.nworld, m.nsensor),
+      inputs=[m.sensor_type, m.sensor_history, m.sensor_historyadr, m.sensor_interval, d.time, d.history],
+      outputs=[ctx.sensor_collision_due],
+    )
+
   if m.opt.broadphase == BroadphaseType.NXN:
     nxn_broadphase(m, d_col, ctx, awake_prev, woke=woke, update_awake_treepairs=update_awake_treepairs)
   else:
-    sap_broadphase(m, d_col, ctx, awake_prev, woke=woke)
+    sap_broadphase(m, d_col, ctx, awake_prev, woke=woke, sap_reuse=sap_reuse)
 
   _narrowphase(m, d_col, ctx, incremental=incremental)
 

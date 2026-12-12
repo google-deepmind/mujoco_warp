@@ -26,10 +26,13 @@ from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
+from mujoco_warp._src.types import FricMix
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import SolMix
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec5
+from mujoco_warp._src.types import vec12
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -59,6 +62,10 @@ class Geom:
   graphadr: int
   graph: wp.array[int]
   graphvert: wp.array[wp.vec3]
+  hullvertadr: int
+  hullblk: wp.array[wp.vec2i]
+  hulledge_vert: wp.array[vec12]
+  hulledge_id: wp.array[wp.vec4i]
   mesh_polynum: int
   mesh_polyadr: int
   mesh_polynormal: wp.array[wp.vec3]
@@ -72,6 +79,28 @@ class Geom:
 
 
 @wp.func
+def hillclimb_hull(geom: Geom, local_dir: wp.vec3, imax: int, max_dist: float) -> int:
+  """Returns the local id of the hull vertex furthest along local_dir, starting from imax.
+
+  Walks 4-wide SoA neighbor blocks (x0..3, y0..3, z0..3); tail lanes repeat the owner vertex,
+  which never beats max_dist.
+  """
+  prev = int(-1)
+  while imax != prev:
+    prev = imax
+    blk = geom.hullblk[geom.hullvertadr + imax]
+    for b in range(blk[0], blk[1]):
+      ev = geom.hulledge_vert[b]
+      ids = geom.hulledge_id[b]
+      for k in range(4):
+        dist = wp.dot(local_dir, wp.vec3(ev[k], ev[4 + k], ev[8 + k]))
+        if dist > max_dist:
+          max_dist = dist
+          imax = ids[k]
+  return imax
+
+
+@wp.func
 def make_gjk_geom(
   # Model:
   geom_dataid: wp.array2d[int],
@@ -79,8 +108,12 @@ def make_gjk_geom(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
@@ -105,8 +138,12 @@ def make_gjk_geom(
     geom.vertadr = wp.where(dataid >= 0, mesh_vertadr[dataid], -1)
     geom.vertnum = wp.where(dataid >= 0, mesh_vertnum[dataid], -1)
     geom.graphadr = wp.where(dataid >= 0, mesh_graphadr[dataid], -1)
+    geom.hullvertadr = wp.where(dataid >= 0, mesh_hullvertadr[dataid], -1)
     geom.vert = mesh_vert
     geom.graph = mesh_graph
+    geom.hullblk = mesh_hullblk
+    geom.hulledge_vert = mesh_hulledge_vert
+    geom.hulledge_id = mesh_hulledge_id
     geom.graphvert = mesh_graphvert
 
   return geom
@@ -152,8 +189,12 @@ def geom_collision_pair_from_types(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_polynum: wp.array[int],
   mesh_polyadr: wp.array[int],
   mesh_polynormal: wp.array[wp.vec3],
@@ -182,8 +223,12 @@ def geom_collision_pair_from_types(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
@@ -197,8 +242,12 @@ def geom_collision_pair_from_types(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
@@ -253,8 +302,12 @@ def geom_collision_pair(
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_polynum: wp.array[int],
   mesh_polyadr: wp.array[int],
   mesh_polynormal: wp.array[wp.vec3],
@@ -278,8 +331,12 @@ def geom_collision_pair(
     mesh_vertadr,
     mesh_vertnum,
     mesh_graphadr,
+    mesh_hullvertadr,
     mesh_vert,
     mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
     mesh_polynum,
     mesh_polyadr,
     mesh_polynormal,
@@ -495,8 +552,136 @@ def contact_margin_gap(
 
 
 @wp.func
+def mix_friction(
+  # In:
+  f1: wp.vec3,
+  f2: wp.vec3,
+  fricmix: int,
+) -> wp.vec3:
+  """Combine two 3D friction vectors (slide, spin, roll) using the fricmix rule."""
+  if fricmix == int(FricMix.GEOMETRIC.value):
+    return wp.vec3(
+      wp.sqrt(wp.max(0.0, f1[0]) * wp.max(0.0, f2[0])),
+      wp.sqrt(wp.max(0.0, f1[1]) * wp.max(0.0, f2[1])),
+      wp.sqrt(wp.max(0.0, f1[2]) * wp.max(0.0, f2[2])),
+    )
+  if fricmix == int(FricMix.MIN.value):
+    return wp.min(f1, f2)
+  return wp.max(f1, f2)
+
+
+@wp.func
+def mix_solref(
+  # In:
+  solref1: wp.vec2,
+  solref2: wp.vec2,
+  solmix: int,
+) -> wp.vec2:
+  """Mix contact solver reference parameters according to solmix rule."""
+  r10 = solref1[0]
+  r11 = solref1[1]
+  r20 = solref2[0]
+  r21 = solref2[1]
+
+  if solmix == int(SolMix.SERIES.value):
+    std1 = r10 > 0.0 and r11 > 0.0
+    std2 = r20 > 0.0 and r21 > 0.0
+    dir1 = r10 <= 0.0 and r11 <= 0.0
+    dir2 = r20 <= 0.0 and r21 <= 0.0
+
+    if (std1 or dir1) and (std2 or dir2):
+      k1_zero = dir1 and r10 == 0.0
+      k2_zero = dir2 and r20 == 0.0
+      if k1_zero or k2_zero:
+        b = float(0.0)
+        if k1_zero and k2_zero:
+          b1 = -r11
+          b2 = -r21
+          if b1 > 0.0 and b2 > 0.0:
+            lo = wp.min(b1, b2)
+            hi = wp.max(b1, b2)
+            b = lo / (0.5 * (1.0 + lo / hi))
+        elif k1_zero:
+          b = -r11
+        else:
+          b = -r21
+        return wp.vec2(0.0, wp.where(b > 0.0, -b, 0.0))
+
+      s1 = float(0.0)
+      z1 = float(0.0)
+      if std1:
+        s1 = r10 * r11
+        z1 = r11
+      else:
+        s1 = 1.0 / wp.sqrt(-r10)
+        z1 = 0.5 * (-r11) * s1
+
+      s2 = float(0.0)
+      z2 = float(0.0)
+      if std2:
+        s2 = r20 * r21
+        z2 = r21
+      else:
+        s2 = 1.0 / wp.sqrt(-r20)
+        z2 = 0.5 * (-r21) * s2
+
+      smax = wp.max(s1, s2)
+      if smax > 0.0:
+        u1 = s1 / smax
+        u2 = s2 / smax
+        c1 = u1 * u1
+        c2 = u2 * u2
+        csum = c1 + c2
+        zeta = (c1 * z1 + c2 * z2) / csum
+        s = smax * wp.sqrt(0.5 * csum)
+        if std1 and std2:
+          return wp.vec2(s / zeta, zeta)
+        inv_s = 1.0 / s
+        b = 2.0 * inv_s * zeta
+        return wp.vec2(-(inv_s * inv_s), wp.where(b > 0.0, -b, 0.0))
+
+  if r10 > 0.0 and r20 > 0.0:
+    return 0.5 * (solref1 + solref2)
+  return wp.min(solref1, solref2)
+
+
+@wp.func
+def mix_solimp(
+  # In:
+  solimp1: vec5,
+  solimp2: vec5,
+  solmix: int,
+) -> vec5:
+  """Mix contact solver impedance parameters according to solmix rule."""
+  if solmix == int(SolMix.SERIES.value):
+    d0 = float(0.0)
+    if solimp1[0] > 0.0 and solimp2[0] > 0.0:
+      lo0 = wp.min(solimp1[0], solimp2[0])
+      hi0 = wp.max(solimp1[0], solimp2[0])
+      d0 = lo0 / (0.5 * (1.0 + lo0 / hi0))
+
+    dw = float(0.0)
+    if solimp1[1] > 0.0 and solimp2[1] > 0.0:
+      lo1 = wp.min(solimp1[1], solimp2[1])
+      hi1 = wp.max(solimp1[1], solimp2[1])
+      dw = lo1 / (0.5 * (1.0 + lo1 / hi1))
+
+    return vec5(
+      d0,
+      dw,
+      0.5 * (solimp1[2] + solimp2[2]),
+      0.5 * (solimp1[3] + solimp2[3]),
+      0.5 * (solimp1[4] + solimp2[4]),
+    )
+
+  return 0.5 * (solimp1 + solimp2)
+
+
+@wp.func
 def contact_material_params(
   # Model:
+  opt_fricmix: int,
+  opt_solmix: int,
   geom_condim: wp.array[int],
   geom_priority: wp.array[int],
   geom_solref: wp.array2d[wp.vec2],
@@ -535,35 +720,31 @@ def contact_material_params(
       condim = geom_condim[g1]
       solref = geom_solref[solref_id, g1]
       solimp = geom_solimp[solimp_id, g1]
-      max_geom_friction = geom_friction[friction_id, g1]
+      mix_geom_friction = geom_friction[friction_id, g1]
       adhesion = geom_adhesion[adhesion_id, g1]
     elif p2 > p1:
       condim = geom_condim[g2]
       solref = geom_solref[solref_id, g2]
       solimp = geom_solimp[solimp_id, g2]
-      max_geom_friction = geom_friction[friction_id, g2]
+      mix_geom_friction = geom_friction[friction_id, g2]
       adhesion = geom_adhesion[adhesion_id, g2]
     else:
-      mix = 0.5
-
-      sref1 = geom_solref[solref_id, g1]
-      sref2 = geom_solref[solref_id, g2]
-      if sref1[0] > 0.0 and sref2[0] > 0.0:
-        solref = mix * sref1 + (1.0 - mix) * sref2
-      else:
-        solref = wp.min(sref1, sref2)
-      solimp = mix * geom_solimp[solimp_id, g1] + (1.0 - mix) * geom_solimp[solimp_id, g2]
-
       condim = wp.max(geom_condim[g1], geom_condim[g2])
-      max_geom_friction = wp.max(geom_friction[friction_id, g1], geom_friction[friction_id, g2])
+      mix_geom_friction = mix_friction(
+        geom_friction[friction_id, g1],
+        geom_friction[friction_id, g2],
+        opt_fricmix,
+      )
       adhesion = geom_adhesion[adhesion_id, g1] + geom_adhesion[adhesion_id, g2]
+      solref = mix_solref(geom_solref[solref_id, g1], geom_solref[solref_id, g2], opt_solmix)
+      solimp = mix_solimp(geom_solimp[solimp_id, g1], geom_solimp[solimp_id, g2], opt_solmix)
 
     friction = vec5(
-      max_geom_friction[0],
-      max_geom_friction[0],
-      max_geom_friction[1],
-      max_geom_friction[2],
-      max_geom_friction[2],
+      mix_geom_friction[0],
+      mix_geom_friction[0],
+      mix_geom_friction[1],
+      mix_geom_friction[2],
+      mix_geom_friction[2],
     )
     solreffriction = wp.vec2(0.0, 0.0)
 
@@ -582,6 +763,8 @@ def contact_material_params(
 @wp.func
 def contact_params(
   # Model:
+  opt_fricmix: int,
+  opt_solmix: int,
   geom_condim: wp.array[int],
   geom_priority: wp.array[int],
   geom_solref: wp.array2d[wp.vec2],
@@ -614,6 +797,8 @@ def contact_params(
 
   margin, gap = contact_margin_gap(geom_margin, geom_gap, pair_margin, pair_gap, geoms, pairid, worldid)
   condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
+    opt_fricmix,
+    opt_solmix,
     geom_condim,
     geom_priority,
     geom_solref,
@@ -648,6 +833,9 @@ class CollisionContext:
     ncollision_inc: incremental pass pair count     (1,)
     woke: wake flag for incremental collision pass  (1,)
     awake_prev: body awake snapshot before wake     (nworld, nbody)
+    sap_sort_index: sorted geom indices from the first SAP pass
+                    (nworld, ngeom) or (2 * nworld, ngeom)
+    sap_cumulative_sum: sweep work prefix sum       (nworld * ngeom,)
     nsdf: SDF collision candidate count             (1,)
     sdf_collisionid: SDF candidate collision ids    (naconmax,)
     nccd: CCD collider count per geom pair type     (ngeom_types * (ngeom_types + 1) // 2,)
@@ -676,6 +864,7 @@ class CollisionContext:
     spec_fast_cid: compacted fast broadphase pairs  (naconmax,)
     spec_pair_state: per-pair speculative state     (naconmax,)
     spec_state: speculative pass counters           (4,)
+    sensor_collision_due: per-world due mask        (nworld,)
   """
 
   collision_pair: wp.array
@@ -684,6 +873,8 @@ class CollisionContext:
   ncollision_inc: wp.array = None
   woke: wp.array = None
   awake_prev: wp.array = None
+  sap_sort_index: wp.array = None
+  sap_cumulative_sum: wp.array = None
   nsdf: wp.array = None
   sdf_collisionid: wp.array = None
   nccd: wp.array = None
@@ -712,6 +903,7 @@ class CollisionContext:
   spec_fast_cid: wp.array = None
   spec_pair_state: wp.array = None
   spec_state: wp.array = None
+  sensor_collision_due: wp.array = None
 
 
 @wp.func
@@ -846,4 +1038,5 @@ def create_collision_context(naconmax: int) -> CollisionContext:
     collision_pairid=wp.empty(naconmax, dtype=wp.vec2i),
     collision_worldid=wp.empty(naconmax, dtype=int),
     ncollision_inc=wp.empty(1, dtype=int),
+    sensor_collision_due=wp.empty(0, dtype=bool),
   )
