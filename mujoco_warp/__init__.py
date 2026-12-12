@@ -78,6 +78,7 @@ from mujoco_warp._src.sensor import energy_vel as energy_vel
 from mujoco_warp._src.sensor import sensor_acc as sensor_acc
 from mujoco_warp._src.sensor import sensor_pos as sensor_pos
 from mujoco_warp._src.sensor import sensor_vel as sensor_vel
+from mujoco_warp._src.set_const import SetConstWorkspace as SetConstWorkspace
 from mujoco_warp._src.set_const import set_const as set_const
 from mujoco_warp._src.set_const import set_const_0 as set_const_0  # TODO(team): remove in future version
 from mujoco_warp._src.set_const import set_const_fixed as set_const_fixed  # TODO(team): remove in future version

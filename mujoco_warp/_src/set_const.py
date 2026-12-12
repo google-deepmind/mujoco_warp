@@ -579,7 +579,44 @@ def _set_fixed(m: types.Model):
   )
 
 
-def _kinematics0(m: types.Model, d: types.Data, spool: bool = False):
+class SetConstWorkspace:
+  """Device scratch for repeated :func:`set_const` calls.
+
+  Construct the workspace before capture, on the same device as ``d``. It is bound to
+  ``m`` and ``d`` and their fixed dimensions. ``groups`` limits the scratch allocated:
+  subsequent refreshes must select only those groups. Keep the workspace alive for the
+  lifetime of any graph that uses it, and do not use it concurrently in multiple refreshes
+  or graph launches.
+  """
+
+  def __init__(self, m: types.Model, d: types.Data, groups: int = types.SetConstGroup.ALL):
+    self._model = m
+    self._data = d
+    self._groups = groups
+    device = d.qpos.device
+    kinematics = bool(groups & (types.SetConstGroup.KIN0 | types.SetConstGroup.INERT0))
+    inertia = bool(groups & types.SetConstGroup.INERT0)
+    self.qpos = wp.empty_like(d.qpos) if kinematics else None
+    self.mocap_pos = wp.empty_like(d.mocap_pos) if kinematics and m.nmocap else None
+    self.mocap_quat = wp.empty_like(d.mocap_quat) if kinematics and m.nmocap else None
+    self.nacon = wp.empty_like(d.nacon) if kinematics and m.nacttrnbody else None
+    self.wrap_geom_xpos = (
+      wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector, device=device) if kinematics and m.ntendon else None
+    )
+    self.tendon_chain_scratch = (
+      smooth._tendon_chain_scratch(m, d, device=device) if kinematics and m.wrap_chain_adr.size else None
+    )
+    self.moment_nnz = wp.empty((d.nworld,), dtype=int, device=device) if inertia else None
+    self.transmission_ncon = (
+      wp.empty((d.nworld, m.nacttrnbody), dtype=int, device=device) if inertia and m.nacttrnbody else None
+    )
+    self.Minv = wp.empty((d.nworld, m.Minv_block_total), dtype=float, device=device) if inertia else None
+    self.unit = wp.empty((d.nworld, m.nv), dtype=float, device=device) if inertia else None
+    self.col = wp.empty_like(self.unit) if inertia else None
+    self.solve_scratch = wp.empty_like(self.unit) if inertia and d.qLD.shape[1] > m.qLD_block_total else None
+
+
+def _kinematics0(m: types.Model, d: types.Data, workspace: SetConstWorkspace | None, spool: bool):
   """Run kinematics and tendon lengths in qpos0; with spool, set the spool winding constants."""
   wp.launch(_copy_qpos0_to_qpos, dim=(d.nworld, m.nq), inputs=[m.qpos0], outputs=[d.qpos])
   if m.nmocap:
@@ -608,7 +645,12 @@ def _kinematics0(m: types.Model, d: types.Data, spool: bool = False):
       ],
       outputs=[m.wrap_prm],
     )
-  smooth.tendon(m, d)
+  smooth.tendon(
+    m,
+    d,
+    _wrap_geom_xpos=workspace.wrap_geom_xpos if workspace is not None else None,
+    _chain_scratch=workspace.tendon_chain_scratch if workspace is not None else None,
+  )
 
 
 def _set_kinematics0(m: types.Model, d: types.Data):
@@ -639,15 +681,27 @@ def _set_kinematics0(m: types.Model, d: types.Data):
   )
 
 
-def _set_inertia0(m: types.Model, d: types.Data):
+def _set_inertia0(m: types.Model, d: types.Data, workspace: SetConstWorkspace | None):
   """Compute inertial quantities in qpos0 (requires _kinematics0)."""
   smooth.crb(m, d)
   smooth.tendon_armature(m, d)
   smooth.factor_m(m, d)
-  smooth.transmission(m, d)
+  smooth.transmission(
+    m,
+    d,
+    _moment_nnz=workspace.moment_nnz if workspace is not None else None,
+    _ncon=workspace.transmission_ncon if workspace is not None else None,
+  )
 
-  Minv = wp.empty((d.nworld, m.Minv_block_total), dtype=float)
-  smooth.inv_m(m, d, Minv)
+  Minv = workspace.Minv if workspace is not None else wp.empty((d.nworld, m.Minv_block_total), dtype=float)
+  smooth.inv_m(
+    m,
+    d,
+    Minv,
+    _unit=workspace.unit if workspace is not None else None,
+    _col=workspace.col if workspace is not None else None,
+    _solve_scratch=workspace.solve_scratch if workspace is not None else None,
+  )
 
   # dof_invweight0: computed per joint with averaging for multi-DOF joints
   # FREE: 6 DOFs, trans gets mean(A[0:3]), rot gets mean(A[3:6])
@@ -721,16 +775,26 @@ def _set_inertia0(m: types.Model, d: types.Data):
   )
 
 
-def _restore(m: types.Model, d: types.Data, groups: int):
+def _restore(m: types.Model, d: types.Data, groups: int, workspace: SetConstWorkspace | None):
   """Restore state fields in d to correspond to d.qpos."""
   smooth.kinematics(m, d)
   smooth.com_pos(m, d)
-  smooth.tendon(m, d)
+  smooth.tendon(
+    m,
+    d,
+    _wrap_geom_xpos=workspace.wrap_geom_xpos if workspace is not None else None,
+    _chain_scratch=workspace.tendon_chain_scratch if workspace is not None else None,
+  )
   if groups & types.SetConstGroup.INERT0:
     smooth.crb(m, d)
     smooth.tendon_armature(m, d)
     smooth.factor_m(m, d)
-    smooth.transmission(m, d)
+    smooth.transmission(
+      m,
+      d,
+      _moment_nnz=workspace.moment_nnz if workspace is not None else None,
+      _ncon=workspace.transmission_ncon if workspace is not None else None,
+    )
 
 
 def set_const(
@@ -738,6 +802,7 @@ def set_const(
   d: types.Data,
   groups: int = types.SetConstGroup.ALL,
   restore: bool = True,
+  workspace: SetConstWorkspace | None = None,
 ):
   """Recomputes qpos0-dependent and fixed constant model fields.
 
@@ -811,7 +876,16 @@ def set_const(
     d: The data object containing the current state and output arrays (device).
     groups: Bitmask of SetConstGroup flags selecting which groups to compute.
     restore: Whether to restore state fields to correspond to d.qpos.
+    workspace: Optional scratch constructed for this model and data before graph capture.
+      Its groups must include those requested here. This avoids refresh scratch allocations,
+      including inside conditional graph nodes.
   """
+  if workspace is not None:
+    if workspace._model is not m or workspace._data is not d:
+      raise ValueError("SetConstWorkspace must be used with its original model and data")
+    if int(groups) & ~int(workspace._groups):
+      raise ValueError("SetConstWorkspace does not include the requested groups")
+
   if groups & types.SetConstGroup.FIXED:
     _set_bound(m)
     _set_fixed(m)
@@ -819,21 +893,28 @@ def set_const(
   if groups & (types.SetConstGroup.KIN0 | types.SetConstGroup.INERT0):
     opt = dataclasses.replace(m.opt, enableflags=m.opt.enableflags & ~types.EnableBit.SLEEP)
     m = dataclasses.replace(m, opt=opt)
-    qpos_saved = wp.clone(d.qpos)
-    mocap_pos_saved = wp.clone(d.mocap_pos) if m.nmocap else None
-    mocap_quat_saved = wp.clone(d.mocap_quat) if m.nmocap else None
+    qpos_saved = wp.clone(d.qpos) if workspace is None else workspace.qpos
+    mocap_pos_saved = (wp.clone(d.mocap_pos) if workspace is None else workspace.mocap_pos) if m.nmocap else None
+    mocap_quat_saved = (wp.clone(d.mocap_quat) if workspace is None else workspace.mocap_quat) if m.nmocap else None
+    if workspace is not None:
+      wp.copy(qpos_saved, d.qpos)
+      if m.nmocap:
+        wp.copy(mocap_pos_saved, d.mocap_pos)
+        wp.copy(mocap_quat_saved, d.mocap_quat)
 
     # the constants do not depend on the contacts of d, which transmission averages for adhesion
     # actuators: hide them while the constants are computed, as mj_setConst clears them
-    nacon_saved = wp.clone(d.nacon) if m.nacttrnbody else None
+    nacon_saved = (wp.clone(d.nacon) if workspace is None else workspace.nacon) if m.nacttrnbody else None
     if m.nacttrnbody:
+      if workspace is not None:
+        wp.copy(nacon_saved, d.nacon)
       d.nacon.zero_()
 
-    _kinematics0(m, d, bool(groups & types.SetConstGroup.KIN0))
+    _kinematics0(m, d, workspace, bool(groups & types.SetConstGroup.KIN0))
     if groups & types.SetConstGroup.KIN0:
       _set_kinematics0(m, d)
     if groups & types.SetConstGroup.INERT0:
-      _set_inertia0(m, d)
+      _set_inertia0(m, d, workspace)
 
     wp.copy(d.qpos, qpos_saved)
     if m.nmocap:
@@ -843,7 +924,7 @@ def set_const(
       wp.copy(d.nacon, nacon_saved)
 
     if restore:
-      _restore(m, d, groups)
+      _restore(m, d, groups, workspace)
 
 
 # TODO(team): remove in future version

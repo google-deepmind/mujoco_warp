@@ -4285,14 +4285,16 @@ def _transmission_body_moment_scale(
 
 
 @event_scope
-def transmission(m: Model, d: Data):
+def transmission(m: Model, d: Data, *, _moment_nnz=None, _ncon=None):
   """Computes actuator/transmission lengths and moments.
 
   Updates the actuator length and moments for all actuators in the model, including joint
   and tendon transmissions.
   """
   # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
-  moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  moment_nnz = wp.zeros((d.nworld,), dtype=int) if _moment_nnz is None else _moment_nnz
+  if _moment_nnz is not None:
+    moment_nnz.zero_()
 
   wp.launch(
     _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
@@ -4332,7 +4334,9 @@ def transmission(m: Model, d: Data):
 
   if m.nacttrnbody:
     # compute moments
-    ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
+    ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int) if _ncon is None else _ncon
+    if _ncon is not None:
+      ncon.zero_()
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     flg_speculative = speculative_enabled(m)
@@ -4903,7 +4907,7 @@ def _store_inv_m_column(
 
 
 @event_scope
-def inv_m(m: Model, d: Data, Minv: wp.array2d[float]):
+def inv_m(m: Model, d: Data, Minv: wp.array2d[float], *, _unit=None, _col=None, _solve_scratch=None):
   """Computes the inverse of the factorized inertia matrix.
 
   inv(M) is block diagonal per kinematic tree, so a single solve gives the same column of every
@@ -4914,12 +4918,12 @@ def inv_m(m: Model, d: Data, Minv: wp.array2d[float]):
     d: The data object containing factorization results.
     Minv: Output inverse blocks, (nworld, Minv_block_total).
   """
-  unit = wp.empty((d.nworld, m.nv), dtype=float)
-  col = wp.empty((d.nworld, m.nv), dtype=float)
+  unit = wp.empty((d.nworld, m.nv), dtype=float) if _unit is None else _unit
+  col = wp.empty((d.nworld, m.nv), dtype=float) if _col is None else _col
   # colid -1 only sets the unit vector of the first column
   for colid in range(-1, m.Minv_block_dofmax):
     if colid >= 0:
-      solve_m(m, d, col, unit)
+      solve_m(m, d, col, unit, x_scratch=_solve_scratch)
     wp.launch(
       _store_inv_m_column,
       dim=(d.nworld, m.nv),
@@ -6391,8 +6395,26 @@ def _spatial_tendon_wrap(
       wrapcount += 1
 
 
+def _tendon_chain_scratch(m: Model, d: Data, device=None):
+  """Allocate planar-wrap scratch for all spatial tendon chains."""
+  shape = (d.nworld, m.wrap_chain_adr.size)
+  nmax = m.max_wrap_chain
+  nnode = 2 * nmax + 2
+  return (
+    wp.empty(shape + (nmax,), dtype=wp.vec3, device=device),
+    wp.empty(shape + (nmax + 2,), dtype=wp.vec2, device=device),
+    wp.empty(shape + (nmax * (nmax + 2),), dtype=float, device=device),
+    wp.empty(shape + (nmax,), dtype=int, device=device),
+    wp.empty(shape + (nnode,), dtype=wp.vec2i, device=device),
+    wp.empty(shape + (nnode * nnode,), dtype=wp.vec4, device=device),
+    wp.empty(shape + (nnode * nnode,), dtype=float, device=device),
+    wp.empty(shape + (nnode * nnode,), dtype=int, device=device),
+    wp.empty(shape + (nmax + 2,), dtype=wp.vec2i, device=device),
+  )
+
+
 @event_scope
-def tendon(m: Model, d: Data):
+def tendon(m: Model, d: Data, *, _wrap_geom_xpos=None, _chain_scratch=None):
   """Computes tendon lengths and moments.
 
   Updates the tendon length and moment arrays for all tendons in the model, including joint,
@@ -6405,7 +6427,7 @@ def tendon(m: Model, d: Data):
   d.ten_J.zero_()
 
   # Cartesian 3D points for geom wrap points
-  wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
+  wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector) if _wrap_geom_xpos is None else _wrap_geom_xpos
 
   # process joint tendons
   wp.launch(
@@ -6497,7 +6519,7 @@ def tendon(m: Model, d: Data):
   nchain = m.wrap_chain_adr.size
   if nchain:
     nmax = m.max_wrap_chain
-    nnode = 2 * nmax + 2
+    chain_scratch = _tendon_chain_scratch(m, d) if _chain_scratch is None else _chain_scratch
     scratch_shape = (d.nworld, nchain)
     wp.launch(
       _spatial_chain_tendon(m.max_ten_J_rownnz if det_atomics else 0, nmax if det_atomics else 0, det_atomics),
@@ -6536,15 +6558,7 @@ def tendon(m: Model, d: Data):
       outputs=[
         d.ten_J,
         d.ten_length,
-        wp.empty(scratch_shape + (nmax,), dtype=wp.vec3),
-        wp.empty(scratch_shape + (nmax + 2,), dtype=wp.vec2),
-        wp.empty(scratch_shape + (nmax * (nmax + 2),), dtype=float),
-        wp.empty(scratch_shape + (nmax,), dtype=int),
-        wp.empty(scratch_shape + (nnode,), dtype=wp.vec2i),
-        wp.empty(scratch_shape + (nnode * nnode,), dtype=wp.vec4),
-        wp.empty(scratch_shape + (nnode * nnode,), dtype=float),
-        wp.empty(scratch_shape + (nnode * nnode,), dtype=int),
-        wp.empty(scratch_shape + (nmax + 2,), dtype=wp.vec2i),
+        *chain_scratch,
         wrap_geom_xpos,
       ],
     )
