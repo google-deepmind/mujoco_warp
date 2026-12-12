@@ -1942,6 +1942,55 @@ class CollisionTest(parameterized.TestCase):
       np.testing.assert_allclose(frame[j][:3], mjd.contact.frame[i][:3], atol=1e-6)
       np.testing.assert_allclose(includemargin[j], mjd.contact.includemargin[i], atol=1e-6)
 
+  @parameterized.product(
+    round_geom=['type="sphere" size=".01"', 'type="capsule" size=".01 .02" euler="0 90 0"'],
+    geom=[
+      'type="ellipsoid" size=".02 .015 .01"',
+      'type="cylinder" size=".02 .01"',
+      'type="mesh" mesh="box"',
+    ],
+    margin=[-0.002, -0.004],
+  )
+  def test_negative_margin_round_convex(self, round_geom, geom, margin):
+    """A negative margin does not shift sphere or capsule vs convex contact distances."""
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="box" vertex="-.02 -.02 -.01 .02 -.02 -.01 -.02 .02 -.01 .02 .02 -.01
+                                   -.02 -.02 .01 .02 -.02 .01 -.02 .02 .01 .02 .02 .01"/>
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom name="geom1" {geom}/>
+          </body>
+          <body pos=".001 .002 .0155" euler="3 5 10">
+            <freejoint/>
+            <geom name="geom2" {round_geom}/>
+          </body>
+        </worldbody>
+        <contact>
+          <pair geom1="geom1" geom2="geom2" margin="{margin}"/>
+        </contact>
+      </mujoco>
+      """
+    )
+
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.includemargin.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(mjd.ncon, 0)
+    self.assertEqual(nacon, mjd.ncon)
+    i = int(np.argmin(d.contact.dist.numpy()[:nacon]))
+    j = int(np.argmin(mjd.contact.dist))
+    np.testing.assert_allclose(d.contact.dist.numpy()[i], mjd.contact.dist[j], atol=2e-5)
+    np.testing.assert_allclose(d.contact.pos.numpy()[i], mjd.contact.pos[j], atol=1e-4)
+    np.testing.assert_allclose(d.contact.includemargin.numpy()[:nacon], mjd.contact.includemargin, atol=1e-6)
+
   @parameterized.product(nworld=(1, 2), case=("single", "multiple", "unaligned"))
   def test_clipped_contact_distance(self, nworld, case):
     """A single clipped witness must use its own distance, just like multiple witnesses."""

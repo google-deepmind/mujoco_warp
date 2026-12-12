@@ -2893,10 +2893,10 @@ def _inflate(
       return dist, x1, x2
 
   n = wp.normalize(x2 - x1)
-  if margin1 > 0.0:
+  if margin1 != 0.0:
     x1 += margin1 * n
 
-  if margin2 > 0.0:
+  if margin2 != 0.0:
     x2 -= margin2 * n
   dist -= margin1 + margin2
   return dist, x1, x2
@@ -2970,19 +2970,27 @@ def gjk_phase(
 
   # special handling for sphere, capsule, and margin (shrink to underlying geom)
   has_non_hfield_margin = supports_multiccd(geomtype1, geomtype2) and (orig_margin1 > 0.0 or orig_margin2 > 0.0)
-  if geomtype1 == GeomType.SPHERE or geomtype1 == GeomType.CAPSULE:
+  # support() only inflates by a positive margin, so a negative margin of the geom paired with a
+  # sphere or capsule is applied here
+  is_round1 = geomtype1 == GeomType.SPHERE or geomtype1 == GeomType.CAPSULE
+  is_round2 = geomtype2 == GeomType.SPHERE or geomtype2 == GeomType.CAPSULE
+  if is_round1:
     full_margin1 = geom1.size[0] + 0.5 * orig_margin1
     geom1.margin = 0.0
     geom1.size = wp.vec3(0.0, geom1.size[1], geom1.size[2])
-  elif has_non_hfield_margin:
+  elif has_non_hfield_margin or (is_round2 and orig_margin1 < 0.0):
     full_margin1 = 0.5 * orig_margin1
     geom1.margin = 0.0
 
-  if geomtype2 == GeomType.SPHERE or geomtype2 == GeomType.CAPSULE:
+  if is_round2:
     full_margin2 = geom2.size[0] + 0.5 * orig_margin2
     geom2.margin = 0.0
     geom2.size = wp.vec3(0.0, geom2.size[1], geom2.size[2])
-  elif has_non_hfield_margin or (geomtype1 == GeomType.MESH and (geomtype2 == GeomType.TRIANGLE or geomtype2 == GeomType.FLEX)):
+  elif (
+    has_non_hfield_margin
+    or (is_round1 and orig_margin2 < 0.0)
+    or (geomtype1 == GeomType.MESH and (geomtype2 == GeomType.TRIANGLE or geomtype2 == GeomType.FLEX))
+  ):
     # mesh-vs-flex elements (always geom2) carry their radius in margin: run GJK on the bare
     # element and only run EPA on the inflated element when the bare element overlaps, at a depth
     # of at least the radius. MuJoCo C runs GJK/EPA on the inflated element, with the same result.
