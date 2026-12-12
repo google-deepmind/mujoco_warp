@@ -164,6 +164,63 @@ class AdjointTest(parameterized.TestCase):
       self.assertFalse(np.allclose(*d.xfrc_applied.grad.numpy()))
 
   @parameterized.parameters(1, 2)
+  def test_changing_pose_seeds(self, nworld):
+    """A captured backward can alternate zero and nonzero pose gradients per world."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" solver="Newton"/>
+        <worldbody>
+          <body>
+            <joint axis="0 0 1"/>
+            <geom size=".1" mass="1" contype="0" conaffinity="0"/>
+            <site pos=".3 0 0"/>
+          </body>
+          <body mocap="true" pos="0 0 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    angle = np.array([0.4, -0.2], np.float32)[:nworld]
+    d.qpos.assign(angle[:, None])
+    seeds = {field: wp.zeros_like(field) for field in (out.site_xpos, out.xpos, out.xquat)}
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+
+    def backward():
+      tape.zero()
+      tape.backward(grads=seeds)
+
+    backward()
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as capture:
+        backward()
+    for field in seeds:
+      for scale in (1.0, 0.0, 1e-12, 0.0):
+        seed = np.zeros_like(field.numpy())
+        value = scale * np.array([1.0, 0.0], np.float32)[:nworld]
+        if field is out.site_xpos:
+          seed[:, 0, 1] = value
+          expected = 0.3 * np.cos(angle) * value
+        elif field is out.xquat:
+          seed[:, 1, 3] = value
+          expected = 0.5 * np.cos(0.5 * angle) * value
+        else:
+          seed[:, 2, 0] = value
+          expected = np.zeros_like(value)
+        seeds[field].assign(seed)
+        if wp.get_device().is_cuda:
+          wp.capture_launch(capture.graph)
+        else:
+          backward()
+        np.testing.assert_allclose(d.qpos.grad.numpy()[:, 0], expected, rtol=1e-5, atol=0.0)
+        np.testing.assert_array_equal(d.mocap_pos.grad.numpy()[:, 0, 0], value if field is out.xpos else 0.0)
+
+  @parameterized.parameters(1, 2)
   def test_fwd_kinematics_rejects_sleep(self, nworld):
     """Reject sleeping kinematics before changing outputs or recording a backward."""
     _, _, m, d = test_data.fixture(

@@ -316,6 +316,26 @@ def _kinematics_vjp(nbody: int):
     adj_mocap_quat_out: wp.array2d[wp.quat],
   ):
     worldid, lane = wp.tid()
+    # Taping enables pose gradients even for a state-only loss. Check the seeds
+    # per world on every graph replay before doing the subtree projections.
+    seeded = int(0)
+    for body in range(lane, wp.static(nbody), wp.block_dim()):
+      if adj_xpos and not (adj_xpos[worldid, body] == wp.vec3()):
+        seeded = 1
+      if adj_xquat and not (adj_xquat[worldid, body] == wp.quat()):
+        seeded = 1
+    if adj_site_xpos:
+      for siteid in range(lane, nsite, wp.block_dim()):
+        if not (adj_site_xpos[worldid, siteid] == wp.vec3()):
+          seeded = 1
+    if wp.tile_sum(wp.tile(seeded))[0] == 0:
+      for i in range(lane, adj_qpos_out.shape[1], wp.block_dim()):
+        adj_qpos_out[worldid, i] = 0.0
+      for i in range(lane, ninput - njnt, wp.block_dim()):
+        adj_mocap_pos_out[worldid, i] = wp.vec3()
+        adj_mocap_quat_out[worldid, i] = wp.quat()
+      return
+
     site_worldid = worldid % site_pos.shape[0]
     positions = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.vec3, storage="shared")
     wrenches = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
