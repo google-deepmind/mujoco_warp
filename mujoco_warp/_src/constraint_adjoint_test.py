@@ -206,6 +206,41 @@ class ConstraintAdjointTest(parameterized.TestCase):
     self._check_gradient(mjm, m, d, "qvel")
 
   @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"))
+  def test_contact_position(self, nworld, cone):
+    """Contacts between siblings and across free roots both contribute to the position VJP."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".005" solver="Newton" cone="{cone}" iterations="100" tolerance="1e-12"/>
+        <worldbody>
+          <body pos="0 0 1">
+            <freejoint/>
+            <inertial pos=".02 0 .04" mass="2" diaginertia=".2 .3 .4"/>
+            <body pos="0 .2 0">
+              <joint axis="0 0 1"/>
+              <geom pos="0 -.2 0" size=".2" mass="1"/>
+            </body>
+            <body pos=".37 -.1 .02">
+              <joint axis="0 0 1"/>
+              <geom pos="0 .2 0" size=".2" mass="1"/>
+            </body>
+          </body>
+          <body pos=".73 .02 1.13">
+            <freejoint/>
+            <geom pos=".01 .01 -.01" size=".2" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4,
+      njmax=16,
+    )
+    d.qvel.assign(np.random.default_rng(31).normal(0.0, 0.2, size=(nworld, m.nv)).astype(np.float32))
+    out = self._check_gradient(mjm, m, d, "qpos")
+    self.assertEqual(out.nacon.numpy()[0], 2 * nworld)
+
+  @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"))
   def test_contact_scratch_reuse(self, nworld, cone):
     """Replay with active, separating and missing contacts and poisoned capacity tails."""
     mjm, _, m, d = test_data.fixture(

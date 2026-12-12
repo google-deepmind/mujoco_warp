@@ -1046,7 +1046,8 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
     b0 = body_weldid[geom_bodyid[geom[0]]]
     b1 = body_weldid[geom_bodyid[geom[1]]]
     p = contact_pos_in[cid]
-    cpos_acc = wp.vec3(0.0)
+    root0, root1 = body_rootid[b0], body_rootid[b1]
+    offset0_bar, offset1_bar = wp.vec3(), wp.vec3()
     d0 = body_dofadr[b0] + body_dofnum[b0] - 1
     d1 = body_dofadr[b1] + body_dofnum[b1] - 1
     while wp.max(d0, d1) >= 0 and d0 != d1:
@@ -1059,10 +1060,17 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
       Ga = wp.spatial_top(G)
       Gl = wp.spatial_bottom(G)
       wp.atomic_add(res_cdof_out, w, i, wp.spatial_vector(Ga + wp.cross(off, Gl), Gl))  # kernel_analyzer: ignore[atomic]
-      cpos_acc += wp.cross(Gl, a)  # d(off=p-com)/dp
-      # doff/dcom = -doff/dp
-      wp.atomic_add(res_subtree_com_out, w, root, wp.cross(a, Gl))  # kernel_analyzer: ignore[atomic]
+      # For offset = p - com, each root receives the opposite of its contribution to p.
+      offset_bar = wp.cross(Gl, a)
+      if root == root0:
+        offset0_bar += offset_bar
+      else:
+        offset1_bar += offset_bar
       d0, d1 = constraint._dof_chain_advance(dof_parentid, d0, d1, 1)
-    res_contact_pos_out[cid] = cpos_acc
+    if root0 != 0:
+      wp.atomic_sub(res_subtree_com_out, w, root0, offset0_bar)  # kernel_analyzer: ignore[atomic]
+    if root1 != 0 and root1 != root0:
+      wp.atomic_sub(res_subtree_com_out, w, root1, offset1_bar)  # kernel_analyzer: ignore[atomic]
+    res_contact_pos_out[cid] = offset0_bar + offset1_bar
 
   return kernel
