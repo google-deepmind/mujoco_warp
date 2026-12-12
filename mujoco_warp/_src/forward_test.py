@@ -2162,6 +2162,39 @@ class ForwardTest(parameterized.TestCase):
       np.testing.assert_array_equal(d_fresh.contact.dist.numpy()[:nacon], ref_dist, err_msg=f"fresh contact at {step_idx}")
       np.testing.assert_array_equal(d_cur.contact.dist.numpy()[:nacon], ref_dist, err_msg=f"ping-pong contact at {step_idx}")
 
+  def test_step_out_of_place_ipc(self):
+    """Out-of-place IPC steps carry the multipliers and contact ages of the previous step."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="1 1 0.1"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1" radius="0.005" mass="0.05" pos="0 0 0.006"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    d_in, d_fresh = mjw.make_data(mjm), mjw.make_data(mjm)
+    d_pp = [mjw.make_data(mjm), mjw.make_data(mjm)]
+    for d in (d_in, d_fresh, d_pp[0]):
+      mjw.forward(m, d)
+
+    for step_idx in range(20):  # contacts age for 15 steps before the multipliers engage
+      mjw.step(m, d_in)
+      d_next = mjw.make_data(mjm)
+      mjw.step(m, d_fresh, d_next)
+      d_fresh = d_next
+      d_cur = d_pp[(step_idx + 1) & 1]
+      mjw.step(m, d_pp[step_idx & 1], d_cur)
+      for name in ("qpos", "qvel", "flexvert_lambda", "flexvert_conage"):
+        ref = vars(d_in)[name].numpy()
+        np.testing.assert_array_equal(vars(d_fresh)[name].numpy(), ref, err_msg=f"fresh {name} at step {step_idx}")
+        np.testing.assert_array_equal(vars(d_cur)[name].numpy(), ref, err_msg=f"ping-pong {name} at step {step_idx}")
+    self.assertGreater(np.abs(d_in.flexvert_lambda.numpy()).max(), 0.0)
+
   def test_testspeed_includes_step(self):
     """step() must remain discoverable by testspeed despite its optional d_out parameter."""
     import mujoco_warp.testspeed as testspeed

@@ -4158,6 +4158,10 @@ def _copy_state(m: Model, d: Data, d_out: Data):
       wp.copy(vars(d_out)[name], src)
   if not (m.opt.disableflags & DisableBit.WARMSTART):
     wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
+  if m.opt.enableflags & EnableBit.IPC:
+    # IPC warm-starts its contact multipliers and reads contact ages from the previous step.
+    wp.copy(d_out.flexvert_lambda, d.flexvert_lambda)
+    wp.copy(d_out.flexvert_conage, d.flexvert_conage)
   if skip_smooth:
     # Disabled smooth solves keep the previous solution and factorization.
     wp.copy(d_out.qacc_smooth, d.qacc_smooth)
