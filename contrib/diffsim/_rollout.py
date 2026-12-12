@@ -16,6 +16,7 @@
 
 import warp as wp
 
+from mujoco_warp._src import adjoint
 from mujoco_warp._src import forward
 
 
@@ -49,6 +50,9 @@ class Rollout:
   def __init__(self, demo, horizon):
     self.demo = demo
     d = demo.datas[0]
+    self._restore_solution = adjoint.can_replay_step(demo.m)
+    if self._restore_solution and demo.m.nu:
+      d.ctrl.requires_grad = True
 
     # Only primal values need a history. The state cotangents pass directly between steps.
     for name in self._FIELDS:
@@ -106,12 +110,27 @@ class Rollout:
           grad.zero_()
       self.demo.step_index.fill_(step)
       self.restore(step, self.demo.datas[0])
+      if self._restore_solution:
+        # advance() copied step t's Newton solution into the warm start at t + 1.
+        # Restore it directly, including for worlds that exhausted the solver budget.
+        out = self.demo.datas[1]
+        for src, dst in ((self.qpos, out.qpos), (self.qvel, out.qvel), (self.qacc_warmstart, out.qacc)):
+          wp.copy(dst, src, src_offset=(step + 1) * dst.size, count=dst.size)
       if self.backward_graph is None:
         self._backward_step()
       else:
         wp.capture_launch(self.backward_graph)
     for param, grad in zip(self.demo.params, self.param_grads):
       wp.copy(param.grad, grad)
+
+  def _replay_step(self):
+    if not self._restore_solution:
+      self.demo._physics_step()
+      return
+    d, out = self.demo.datas
+    self.demo.prepare_step(d)
+    adjoint.checkpoint_step(self.demo.m, d, out)
+    self.demo.step_loss(d, out)
 
   def _backward_step(self):
     d, d_out = self.demo.datas
@@ -120,9 +139,9 @@ class Rollout:
     if self._step_tape is None:
       self._step_tape = wp.Tape()
       with self._step_tape:
-        self.demo._physics_step()
+        self._replay_step()
     else:
-      self.demo._physics_step()
+      self._replay_step()
     self._step_tape.zero()
     for param in (*self.demo.params, *self.demo.model_params):
       param.grad.zero_()
@@ -146,6 +165,9 @@ class Rollout:
         grad.zero_()
 
     reset()
+    if self._restore_solution:
+      # Warm up with a valid pair of states before there is a checkpoint history.
+      demo._physics_step()
     self._backward_step()
     wp.synchronize()
 

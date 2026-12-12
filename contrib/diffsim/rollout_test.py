@@ -23,6 +23,8 @@ import warp as wp
 from absl.testing import absltest
 from absl.testing import parameterized
 
+import mujoco_warp as mjw
+
 
 class RolloutTest(parameterized.TestCase):
   """Retained and checkpointed demo rollouts reuse the recorded operations."""
@@ -35,13 +37,15 @@ class RolloutTest(parameterized.TestCase):
       captured = cloth.optimize(size=3, steps=8, iterations=3, graph=True)
       np.testing.assert_allclose(captured, eager, rtol=1e-5, atol=1e-6)
 
-  @parameterized.product(nworld=(1, 2), capture=(False, True))
-  def test_checkpoint_gradients(self, nworld, capture):
+  @parameterized.product(nworld=(1, 2), capture=(False, True), warmstart=(False, True))
+  def test_checkpoint_gradients(self, nworld, capture, warmstart):
     """Restore state across rollouts and truncate only at the requested boundaries."""
     if capture and not wp.get_device().is_cuda:
       self.skipTest("CUDA graph capture")
     args = bounce.BounceArgs(num_envs=nworld, horizon=4, viz="none", graph=capture)
     demo = bounce.Bounce(args)
+    if not warmstart:
+      demo.m.opt.disableflags |= mjw.DisableBit.WARMSTART
     demo.rollout = _rollout.Rollout(demo, demo.horizon)
     demo.rollout.prepare(capture)
     self.assertIsNone(demo.rollout.qpos.grad)
@@ -55,7 +59,15 @@ class RolloutTest(parameterized.TestCase):
       demo.init_vel.assign(velocities.ravel())
       tape = wp.Tape()
       demo.forward(tape)
+      out = demo.datas[1]
+      out.solver_niter.fill_(-1)
       tape.backward(grads={demo.loss: wp.array([seed], dtype=float)})
+      if warmstart:
+        np.testing.assert_array_equal(out.solver_niter.numpy(), -1)
+        np.testing.assert_array_equal(out.qacc.numpy(), demo.rollout.qacc_warmstart[1].numpy())
+        self.assertIsNone(out.xfrc_applied.grad)
+      else:
+        self.assertTrue(np.all(out.solver_niter.numpy() >= 0))
       expected_loss = 0.0
       expected_grad = np.zeros_like(velocities)
       for world, velocity in enumerate(velocities):
