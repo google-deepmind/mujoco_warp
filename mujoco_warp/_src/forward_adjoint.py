@@ -432,7 +432,15 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     adjoint=True,
   )
 
-  if use_implicit_solve:
+  if implicitfast:
+    wp.launch(
+      forward._implicit_free_body_reset_m(),
+      dim=(nworld, m.body_freeadr.size),
+      inputs=[m.body_dofadr, m.body_treeid, m.M_rownnz, m.M_rowadr, m.body_freeadr, d_bwd.M, d_bwd.tree_awake],
+      outputs=[bc.qDeriv],
+    )
+  elif eulerdamp:
+    # implicitfast already includes damping in deriv_smooth_vel.
     wp.launch(
       forward._compute_damping_deriv(),
       dim=(nworld, nv),
@@ -453,14 +461,6 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
       outputs=[bc.damp_deriv],
     )
 
-  if implicitfast:
-    wp.launch(
-      forward._implicit_free_body_reset_m(),
-      dim=(nworld, m.body_freeadr.size),
-      inputs=[m.body_dofadr, m.body_treeid, m.M_rownnz, m.M_rowadr, m.body_freeadr, d_bwd.M, d_bwd.tree_awake],
-      outputs=[bc.qDeriv],
-    )
-  elif eulerdamp:
     wp.copy(bc.qDeriv, d_bwd.M)
     wp.launch(
       forward._euler_damp_qfrc(),
