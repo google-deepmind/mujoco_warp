@@ -182,6 +182,24 @@ class ForwardAdjointTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*wrench_grad))
       self.assertFalse(np.allclose(*out.qvel.numpy()))
+    if forces == "sparse" and wp.get_device().is_cuda:
+      # Capture with zero wrenches, then change the loaded bodies without recapturing.
+      d.xfrc_applied.zero_()
+      cotangent = wp.array(seed)
+      with wp.ScopedCapture() as capture:
+        mjw.step(m, d, out)
+        tape.zero()
+        tape.backward(grads={out.qvel: cotangent})
+      wp.capture_launch(capture.graph)
+      unloaded = d.qpos.grad.numpy().copy()
+      d.xfrc_applied.assign(wrench)
+      wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(d.qpos.grad.numpy(), position_grad, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(d.xfrc_applied.grad.numpy(), wrench_grad, rtol=1e-5, atol=1e-5)
+      d.xfrc_applied.zero_()
+      wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(d.qpos.grad.numpy(), unloaded, rtol=1e-5, atol=1e-5)
+      self.assertFalse(np.allclose(position_grad, unloaded))
 
   @parameterized.product(
     nworld=(1, 2),

@@ -191,8 +191,10 @@ def _comvel_W_sum(
 def _xfrc_kinematics_vjp(
   # Model:
   body_rootid: wp.array[int],
-  dof_bodyid: wp.array[int],
-  body_subtreenum: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  dof_parentid: wp.array[int],
   # Data in:
   xfrc_applied_in: wp.array2d[wp.spatial_vector],
   xipos_in: wp.array2d[wp.vec3],
@@ -205,41 +207,49 @@ def _xfrc_kinematics_vjp(
   adj_subtree_com_out: wp.array2d[wp.vec3],
   adj_cdof_out: wp.array2d[wp.spatial_vector],
 ):
-  worldid, dofid = wp.tid()
-  rotational_cdof = wp.spatial_top(cdof_in[worldid, dofid])
-  dofbodyid = dof_bodyid[dofid]
-  rootid = body_rootid[dofbodyid]
-  subtree_com = subtree_com_in[worldid, rootid]
-  # The residual subtracts the generalized force produced by support._apply_ft.
-  qfrc_bar = -lam[worldid, dofid]
-  rot_bar = wp.vec3()
-  lin_bar = wp.vec3()
-  com_bar = wp.vec3()
-  for bodyid in range(dofbodyid, dofbodyid + body_subtreenum[dofbodyid]):
-    wrench = xfrc_applied_in[worldid, bodyid]
-    if wrench == wp.spatial_vector():
-      continue
-    force = wp.spatial_top(wrench)
-    torque = wp.spatial_bottom(wrench)
-    offset = xipos_in[worldid, bodyid] - subtree_com
-    rot_bar += qfrc_bar * (torque + wp.cross(offset, force))
-    lin_bar += qfrc_bar * force
-    offset_bar = qfrc_bar * wp.cross(force, rotational_cdof)
-    if not (offset_bar == wp.vec3()):
-      wp.atomic_add(adj_xipos_out, worldid, bodyid, offset_bar)  # kernel_analyzer: ignore[atomic]
-    com_bar -= offset_bar
-  if not (com_bar == wp.vec3()):
-    wp.atomic_add(adj_subtree_com_out, worldid, rootid, com_bar)  # kernel_analyzer: ignore[atomic]
-  if not (rot_bar == wp.vec3() and lin_bar == wp.vec3()):
-    adj_cdof_out[worldid, dofid] += wp.spatial_vector(rot_bar, lin_bar)
+  worldid, bodyid = wp.tid()
+  wrench = xfrc_applied_in[worldid, bodyid]
+  if wrench == wp.spatial_vector():
+    return
+  weldid = body_weldid[bodyid]
+  dofnum = body_dofnum[weldid]
+  if dofnum == 0:
+    return
+
+  # As in xfrc_accumulate, only loaded bodies need to visit their ancestor DOFs.
+  rootid = body_rootid[bodyid]
+  offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, rootid]
+  force = wp.spatial_top(wrench)
+  torque = wp.spatial_bottom(wrench) + wp.cross(offset, force)
+  offset_bar = wp.vec3()
+  dofid = body_dofadr[weldid] + dofnum - 1
+  while dofid >= 0:
+    qfrc_bar = -lam[worldid, dofid]
+    offset_bar += qfrc_bar * wp.cross(force, wp.spatial_top(cdof_in[worldid, dofid]))
+    cdof_bar = wp.spatial_vector(qfrc_bar * torque, qfrc_bar * force)
+    wp.atomic_add(adj_cdof_out, worldid, dofid, cdof_bar)  # kernel_analyzer: ignore[atomic]
+    dofid = dof_parentid[dofid]
+  adj_xipos_out[worldid, bodyid] += offset_bar
+  wp.atomic_sub(adj_subtree_com_out, worldid, rootid, offset_bar)  # kernel_analyzer: ignore[atomic]
 
 
 def xfrc_kinematics_backward(m: Model, d: Data, lam: wp.array2d, xfrc_applied: wp.array2d, bc: BackwardContext):
   """Accumulates the kinematic VJP of -lam.T @ J(q).T @ xfrc_applied."""
   wp.launch(
     _xfrc_kinematics_vjp,
-    dim=(d.nworld, m.nv),
-    inputs=[m.body_rootid, m.dof_bodyid, m.body_subtreenum, xfrc_applied, d.xipos, d.subtree_com, d.cdof, lam],
+    dim=(d.nworld, m.nbody),
+    inputs=[
+      m.body_rootid,
+      m.body_weldid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.dof_parentid,
+      xfrc_applied,
+      d.xipos,
+      d.subtree_com,
+      d.cdof,
+      lam,
+    ],
     outputs=[bc.adj_xipos, bc.adj_subtree_com, bc.adj_cdof],
   )
 
