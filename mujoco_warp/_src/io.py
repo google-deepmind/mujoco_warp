@@ -48,6 +48,38 @@ _KINEMATICS_LANES_GROUP = 32
 _MUJOCO_4_1_1 = util_pkg.check_version("mujoco>=4.1.1.dev0")
 
 
+@warp_util.cache_kernel
+def _broadcast_row_kernel(dtype: Any):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(src_in: wp.array[dtype], dst_out: wp.array2d[dtype]):
+    world, i = wp.tid()
+    dst_out[world, i] = src_in[i]
+
+  return kernel
+
+
+def _broadcast_row_into(dst: wp.array, row: np.ndarray) -> None:
+  """Copy one host row into the prefix of each world on the destination device."""
+  n = row.shape[0]
+  if not n:
+    return  # Warp cannot infer a flattened dimension for an empty array.
+  element_shape = getattr(dst.dtype, "_shape_", ())
+  src = wp.array(np.ascontiguousarray(row).reshape((n,) + element_shape), dtype=dst.dtype, device=dst.device)
+  wp.launch(
+    _broadcast_row_kernel(dst.dtype),
+    dim=(dst.shape[0], n),
+    inputs=[src],
+    outputs=[dst.reshape((dst.shape[0], -1))],
+    device=dst.device,
+  )
+
+
+@wp.kernel
+def _contact_worldids(ncon: int, worldid_out: wp.array[int]):
+  world, contact = wp.tid()
+  worldid_out[world * ncon + contact] = world
+
+
 def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -> wp.array | None:
   """Creates a warp array and populates it with data.
 
@@ -71,13 +103,18 @@ def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -
   if data is None:
     array = wp.zeros(shape, dtype=spec.dtype)
   else:
-    data = np.array(data)
+    data = np.asarray(data)
     if is_batched and shape[0] != 1:
       target_shape = shape + getattr(spec.dtype, "_shape_", ())
       if data.shape != target_shape:
         tail_shape = target_shape[1:]
         if data.size == np.prod(tail_shape):
           data = data.reshape(tail_shape)
+        if len(shape) > 1 and data.shape == tail_shape:
+          tail_elems = int(np.prod(shape[1:]))
+          array = wp.empty(shape, dtype=spec.dtype)
+          _broadcast_row_into(array, data.reshape((tail_elems,) + getattr(spec.dtype, "_shape_", ())))
+          return array
         data = np.broadcast_to(data, target_shape).copy()
     array = wp.array(data, dtype=spec.dtype, shape=shape)
 
@@ -123,14 +160,14 @@ def _create_constraint(
 
     if mjd is not None:
       shape = tuple(sizes[dim] if isinstance(dim, str) else dim for dim in f.type.shape)
-      val = np.full(shape, -1 if f.name == "island" else 0, dtype=wp.dtype_to_numpy(f.type.dtype))
+      arr = wp.full(shape, -1, dtype=f.type.dtype) if f.name == "island" else wp.zeros(shape, dtype=f.type.dtype)
       if f.name == "D":
-        val[:, : mjd.nefc] = np.tile(efc_D_src, (nworld, 1))
+        _broadcast_row_into(arr, efc_D_src[: mjd.nefc])
       elif f.name == "aref":
-        val[:, : mjd.nefc] = np.tile(efc_aref_src, (nworld, 1))
+        _broadcast_row_into(arr, efc_aref_src[: mjd.nefc])
       elif f.name in ("type", "id", "pos", "margin", "vel", "frictionloss", "force", "island"):
-        val[:, : mjd.nefc] = np.tile(getattr(mjd, "efc_" + f.name), (nworld, 1))
-      efc_kwargs[f.name] = wp.array(val, dtype=f.type.dtype)
+        _broadcast_row_into(arr, getattr(mjd, "efc_" + f.name)[: mjd.nefc])
+      efc_kwargs[f.name] = arr
     else:
       efc_kwargs[f.name] = _create_array(None, f.type, sizes)
 
@@ -3682,7 +3719,7 @@ def make_data(
     else:
       contact_kwargs[f.name] = _create_array(None, f.type, sizes)
   contact = types.Contact(**contact_kwargs)
-  contact.efc_address = wp.array(np.full((naconmax, sizes["nmaxpyramid"]), -1, dtype=int), dtype=int)
+  contact.efc_address = wp.full((naconmax, sizes["nmaxpyramid"]), -1, dtype=int)
 
   efc = _create_constraint(mjm, nworld, njmax, sizes)
 
@@ -3920,27 +3957,27 @@ def put_data(
     if f.name in ["flex", "elem", "vert"] and mjm.nflex == 0:
       contact_kwargs[f.name] = wp.empty(0, dtype=wp.vec2i)
       continue
-    val = getattr(mjd.contact, f.name)
-    val = np.tile(val, (nworld,) + (1,) * (val.ndim - 1))
-    width = ((0, naconmax - val.shape[0]),) + ((0, 0),) * (val.ndim - 1)
-    val = np.pad(val, width)
-    contact_kwargs[f.name] = _create_array(val, f.type, sizes)
+    arr = _create_array(None, f.type, sizes)
+    if mjd.ncon:
+      _broadcast_row_into(arr[: nworld * mjd.ncon].reshape((nworld, mjd.ncon)), getattr(mjd.contact, f.name))
+    contact_kwargs[f.name] = arr
 
   contact = types.Contact(**contact_kwargs)
 
-  contact.efc_address = np.full((naconmax, sizes["nmaxpyramid"]), -1, dtype=int)
-  for i in range(mjd.ncon):
-    efc_address = mjd.contact.efc_address[i]
-    if efc_address == -1:
-      continue
-    condim = mjd.contact.dim[i]
-    ndim = max(1, 2 * (condim - 1)) if mjm.opt.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL else condim
-    for j in range(nworld):
-      contact.efc_address[j * mjd.ncon + i, :ndim] = efc_address + np.arange(ndim)
-
-  contact.efc_address = wp.array(contact.efc_address, dtype=int)
-  contact.worldid = np.pad(np.repeat(np.arange(nworld), mjd.ncon), (0, naconmax - nworld * mjd.ncon))
-  contact.worldid = wp.array(contact.worldid, dtype=int)
+  contact.efc_address = wp.full((naconmax, sizes["nmaxpyramid"]), -1, dtype=int)
+  contact.worldid = wp.zeros((naconmax,), dtype=int)
+  if mjd.ncon:
+    efc_address = np.full((mjd.ncon, sizes["nmaxpyramid"]), -1, dtype=np.int32)
+    for i in range(mjd.ncon):
+      adr = mjd.contact.efc_address[i]
+      if adr == -1:
+        continue
+      condim = mjd.contact.dim[i]
+      ndim = max(1, 2 * (condim - 1)) if mjm.opt.cone == mujoco.mjtCone.mjCONE_PYRAMIDAL else condim
+      efc_address[i, :ndim] = adr + np.arange(ndim)
+    active = nworld * mjd.ncon
+    _broadcast_row_into(contact.efc_address[:active].reshape((nworld, -1)), efc_address.reshape(-1))
+    wp.launch(_contact_worldids, dim=(nworld, mjd.ncon), inputs=[mjd.ncon], outputs=[contact.worldid])
   con_type = np.full(mjd.ncon, int(types.ContactType.CONSTRAINT), dtype=int)
   if mjd.ncon > 0:
     exclude = mjd.contact.exclude[: mjd.ncon]
@@ -3951,10 +3988,9 @@ def put_data(
       & (mjd.contact.adhesion[: mjd.ncon] == 0.0)
     )
     con_type[is_speculative] |= int(types.ContactType.SPECULATIVE)
-  contact.type = wp.array(
-    np.pad(np.tile(con_type, nworld), (0, naconmax - nworld * mjd.ncon), constant_values=1),
-    dtype=int,
-  )
+  contact.type = wp.full((naconmax,), int(types.ContactType.CONSTRAINT), dtype=int)
+  if mjd.ncon:
+    _broadcast_row_into(contact.type[:active].reshape((nworld, mjd.ncon)), con_type)
   # Native contacts have no collision-local ID and are not collision-sensor contacts.
   # Use a neutral tie breaker; physical contact fields distinguish imported contacts.
   contact.geomcollisionid = wp.zeros((naconmax,), dtype=int)
@@ -3967,33 +4003,34 @@ def put_data(
   if is_sparse(mjm) and mjm.opt.solver == mujoco.mjtSolver.mjSOL_NEWTON:
     jtdaj_adr, jtdaj_nrow = _jtdaj_groups(mjm, mjd)
     nblock = jtdaj_adr.shape[0]
-    adr_row = np.zeros(njmax, dtype=int)
-    nrow_row = np.zeros(njmax, dtype=int)
-    adr_row[:nblock] = jtdaj_adr
-    nrow_row[:nblock] = jtdaj_nrow
-    efc.jtdaj_adr = wp.array(np.tile(adr_row, (nworld, 1)), dtype=int)
-    efc.jtdaj_nrow = wp.array(np.tile(nrow_row, (nworld, 1)), dtype=int)
-    efc.jtdaj_nblock = wp.array(np.full(nworld, nblock, dtype=int), dtype=int)
+    efc.jtdaj_adr = wp.zeros((nworld, njmax), dtype=int)
+    efc.jtdaj_nrow = wp.zeros((nworld, njmax), dtype=int)
+    _broadcast_row_into(efc.jtdaj_adr, jtdaj_adr)
+    _broadcast_row_into(efc.jtdaj_nrow, jtdaj_nrow)
+    efc.jtdaj_nblock = wp.full((nworld,), nblock, dtype=int)
 
   if is_sparse(mjm):
-    J_rownnz = np.zeros(njmax, dtype=np.int32)
-    J_rowadr = np.zeros(njmax, dtype=np.int32)
-    J_colind = np.zeros(njmax_nnz, dtype=np.int32)
-    J = np.zeros(njmax_nnz, dtype=np.float64)
+    efc.J_rownnz = wp.zeros((nworld, njmax), dtype=int)
+    efc.J_rowadr = wp.zeros((nworld, njmax), dtype=int)
+    efc.J_colind = wp.zeros((nworld, 1, njmax_nnz), dtype=int)
+    efc.J = wp.zeros((nworld, 1, njmax_nnz), dtype=float)
     if mjd.nefc:
       if mujoco.mj_isSparse(mjm):
-        J_rownnz[: mjd.nefc] = mjd.efc_J_rownnz[: mjd.nefc]
-        J_rowadr[: mjd.nefc] = mjd.efc_J_rowadr[: mjd.nefc]
-        nnz = int(mjd.efc_J_rownnz[: mjd.nefc].sum())
-        J_colind[:nnz] = mjd.efc_J_colind[:nnz]
-        J[:nnz] = mjd.efc_J[:nnz]
+        J_rownnz = mjd.efc_J_rownnz[: mjd.nefc]
+        J_rowadr = mjd.efc_J_rowadr[: mjd.nefc]
+        nnz = int(J_rownnz.sum())
+        J_colind = mjd.efc_J_colind[:nnz]
+        J = mjd.efc_J[:nnz]
       else:
+        J_rownnz = np.zeros(mjd.nefc, dtype=np.int32)
+        J_rowadr = np.zeros(mjd.nefc, dtype=np.int32)
+        J_colind = np.zeros(supports_nnz, dtype=np.int32)
+        J = np.zeros(supports_nnz, dtype=np.float64)
         _dense_J_to_sparse(mjd, supports, J_rownnz, J_rowadr, J_colind, J)
-
-    efc.J_rownnz = wp.array(np.tile(J_rownnz, (nworld, 1)), dtype=int)
-    efc.J_rowadr = wp.array(np.tile(J_rowadr, (nworld, 1)), dtype=int)
-    efc.J_colind = wp.array(np.tile(J_colind, (nworld, 1)).reshape((nworld, 1, -1)), dtype=int)
-    efc.J = wp.array(np.tile(J, (nworld, 1)).reshape((nworld, 1, -1)), dtype=float)
+      _broadcast_row_into(efc.J_rownnz, J_rownnz)
+      _broadcast_row_into(efc.J_rowadr, J_rowadr)
+      _broadcast_row_into(efc.J_colind, J_colind)
+      _broadcast_row_into(efc.J, J)
   else:
     efc.J_rownnz = wp.zeros((nworld, 0), dtype=int)
     efc.J_rowadr = wp.zeros((nworld, 0), dtype=int)
@@ -4005,9 +4042,13 @@ def put_data(
         mujoco.mju_sparse2dense(mj_efc_J, mjd.efc_J, mjd.efc_J_rownnz, mjd.efc_J_rowadr, mjd.efc_J_colind)
       else:
         mj_efc_J = mjd.efc_J.reshape((-1, mjm.nv))[: mjd.nefc]
-    efc_J = np.zeros((nworld, sizes["njmax_pad"], sizes["nv_pad"]), dtype=float)
-    efc_J[:, : mjd.nefc, : mjm.nv] = np.tile(mj_efc_J, (nworld, 1, 1))
-    efc.J = wp.array(efc_J, dtype=float)
+    if mjd.nefc:
+      efc_J = np.zeros((sizes["njmax_pad"], sizes["nv_pad"]), dtype=np.float32)
+      efc_J[: mjd.nefc, : mjm.nv] = mj_efc_J
+      efc.J = wp.empty((nworld, sizes["njmax_pad"], sizes["nv_pad"]), dtype=float)
+      _broadcast_row_into(efc.J, efc_J.reshape(-1))
+    else:
+      efc.J = wp.zeros((nworld, sizes["njmax_pad"], sizes["nv_pad"]), dtype=float)
 
   # create data
   d_kwargs = {
@@ -4101,7 +4142,8 @@ def put_data(
           qLD[off : off + size * size] = np.linalg.cholesky(blk).T.reshape(-1)
   if lay["has_sparse"]:
     qLD[lay["total"] :] = mjd.qLD
-  d.qLD = wp.array(np.full((nworld, qld_total), qLD), dtype=float)
+  d.qLD = wp.empty((nworld, qld_total), dtype=float)
+  _broadcast_row_into(d.qLD, qLD)
 
   _allocate_island_arrays(mjm, d, nworld, njmax, mjd)
   _allocate_awake_treepairs(mjm, d, nworld)
