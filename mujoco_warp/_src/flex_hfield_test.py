@@ -37,10 +37,10 @@ class FlexHeightfieldTest(parameterized.TestCase):
         <asset><hfield name="terrain" nrow="3" ncol="3" size="1 1 .1 .1"/></asset>
         <worldbody>
           <geom type="hfield" hfield="terrain" pos=".3 -.2 .4" euler="17 -11 23"
-                margin=".002" friction=".8 .02 .001" solmix=".3"/>
+                margin=".002" friction=".8 .02 .001"/>
           <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1"
                     pos=".07 .03 .005" dim="2" mass=".1" radius=".01">
-            <contact selfcollide="none" margin=".002" friction=".6 .01 .002" solmix=".7"/>
+            <contact selfcollide="none" margin=".002" friction=".6 .01 .002"/>
           </flexcomp>
         </worldbody>
       </mujoco>
