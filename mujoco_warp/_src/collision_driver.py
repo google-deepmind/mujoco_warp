@@ -1549,6 +1549,34 @@ def _accum_ncollision(
   ncollision_out[0] += ncollision_inc_in[0]
 
 
+def _contacts_disabled(m: Model) -> bool:
+  return bool(m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT))
+
+
+@wp.kernel
+def _sensor_only_pairid(
+  # In:
+  pairid_in: wp.array[wp.vec2i],
+  # Out:
+  pairid_out: wp.array[wp.vec2i],
+):
+  elementid = wp.tid()
+  # -2 skips the contact; the collision sensor id is kept
+  pairid_out[elementid] = wp.vec2i(-2, pairid_in[elementid][1])
+
+
+def _sensor_only_model(m: Model) -> Model:
+  """Returns a view of m in which geom pairs only feed collision sensors, never contacts."""
+  nxn_pairid = wp.empty_like(m.nxn_pairid)
+  nxn_pairid_filtered = wp.empty_like(m.nxn_pairid_filtered)
+  wp.launch(_sensor_only_pairid, dim=m.nxn_pairid.shape[0], inputs=[m.nxn_pairid], outputs=[nxn_pairid])
+  wp.launch(
+    _sensor_only_pairid, dim=m.nxn_pairid_filtered.shape[0], inputs=[m.nxn_pairid_filtered], outputs=[nxn_pairid_filtered]
+  )
+  opt = dataclasses.replace(m.opt, enableflags=m.opt.enableflags & ~EnableBit.SPECULATIVE)
+  return dataclasses.replace(m, opt=opt, nxn_pairid=nxn_pairid, nxn_pairid_filtered=nxn_pairid_filtered)
+
+
 @wp.kernel
 def _collision_sensor_due_kernel(
   # Model:
@@ -1588,9 +1616,9 @@ def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
     ctx.awake_prev = wp.empty_like(d.body_awake)
   if m.nsensorcollision > 0 and m.has_sensor_collision_interval:
     ctx.sensor_collision_due = wp.empty(d.nworld, dtype=bool)
-  if d.naconmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
+  if d.naconmax > 0 and (not _contacts_disabled(m) or m.nsensorcollision):
     convex_pairs, _ = _collision_table_pairs(m)
-    if speculative_enabled(m):
+    if speculative_enabled(m) and not _contacts_disabled(m):
       prepare_speculative_context(m, d, ctx, convex_pairs)
     prepare_convex_context(m, d, ctx, convex_pairs)
     if m.has_sdf_geom:
@@ -1641,8 +1669,12 @@ def collision(
   occurred and the remaining contacts will be skipped.  If this happens, raise the `nconmax`
   parameter in `io.make_data` or `io.put_data`.
 
-  This function will do nothing except zero out arrays if collision detection is disabled
-  via `m.opt.disableflags` or if `d.nacon` is 0.
+  If contacts are disabled via `m.opt.disableflags`, only the geom pairs of collision sensors
+  (distance, normal, fromto) are tested, as MuJoCo computes these sensors regardless of the
+  flags. Their results are still written to `d.contact` with type `ContactType.SENSOR` and
+  counted in `d.nacon`, but no `ContactType.CONSTRAINT` contacts are written, so they produce
+  no constraint rows. Without collision sensors, or if `d.naconmax` is 0, this function only
+  zeroes `d.nacon`.
 
   Passing `awake_prev` (the awake state snapshotted before the post-collision wake) runs the
   incremental sleeping pass: contacts are appended to the existing buffer and only pairs
@@ -1659,13 +1691,17 @@ def collision(
     ctx.sap_sort_index = None
     ctx.sap_cumulative_sum = None
 
-  if d.naconmax == 0 or m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT):
+  contacts_disabled = _contacts_disabled(m)
+  if d.naconmax == 0 or (contacts_disabled and not m.nsensorcollision):
     d.nacon.zero_()
     return
 
   ctx_created = ctx is None
   if ctx_created:
     ctx = prepare_collision_context(m, d)
+
+  if contacts_disabled:
+    m = _sensor_only_model(m)
 
   incremental = awake_prev is not None
 
@@ -1705,7 +1741,7 @@ def collision(
   # Flex collision is not sleeping-aware: pass 1 emits every flex contact regardless of awake state,
   # so the incremental pass has nothing to add (and re-running it would duplicate those contacts).
   # It therefore only runs on the full pass.
-  if m.nflex > 0 and not incremental:
+  if m.nflex > 0 and not incremental and not contacts_disabled:
     flex_collision(m, d, ctx)
 
   if m.flg_surfacevel:
