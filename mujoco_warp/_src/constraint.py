@@ -57,6 +57,13 @@ from mujoco_warp._src.warp_util import tile_sync
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
+# Pyramid edges get R = 2 * mu^2 * R_normal (MuJoCo C, mu = friction / sqrt(impratio)), far below
+# the (1 - MJ_MAXIMP) / MJ_MAXIMP * diagApprox floor of other rows at low friction. At low friction
+# the 2 * (condim - 1) edges of a contact all push along its normal, and once their D * diagApprox
+# sums past about 4e5 the float32 Newton Hessian loses the inertia under them. Each edge's R is
+# floored at this fraction of its diagApprox times the edge count; the friction cone is unchanged.
+_PYRAMIDAL_R_MIN = 2.5e-6
+
 
 @wp.func
 def _tendon_awake(
@@ -5632,7 +5639,9 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
         body1 = geom_bodyid[geom[0]]
         body2 = geom_bodyid[geom[1]]
 
-        invweight = body_invweight0[body_invweight0_id, body1][0] + body_invweight0[body_invweight0_id, body2][0]
+        invweight0 = body_invweight0[body_invweight0_id, body1] + body_invweight0[body_invweight0_id, body2]
+        invweight = invweight0[0]
+        diag_approx = invweight
 
         invweight_scale = 1.0
         solref = solref_in[conid]
@@ -5661,6 +5670,9 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
           if condim > 1:
             friction = friction_in[conid]
             fri0 = friction[0]
+            # MuJoCo C's diagApprox of this edge: rotational weight for torsion and rolling
+            frii = friction[dimid // 2]
+            diag_approx = invweight + frii * frii * wp.where(dimid < 4, invweight, invweight0[1])
             invweight = invweight + fri0 * fri0 * invweight
             invweight = invweight * 2.0 * fri0 * fri0 * impratio_invsqrt * impratio_invsqrt
 
@@ -5702,6 +5714,11 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
           efc_aref_out,
           efc_frictionloss_out,
         )
+
+        if wp.static(not IS_ELLIPTIC):
+          if condim > 1:
+            D_max = 1.0 / wp.max(_PYRAMIDAL_R_MIN * float(2 * (condim - 1)) * diag_approx, types.MJ_MINVAL)
+            efc_D_out[worldid, efcid] = wp.min(efc_D_out[worldid, efcid], D_max)
 
         if wp.static(IS_ELLIPTIC):
           if dimid > 0:
@@ -5883,17 +5900,17 @@ def _efc_contact_update_flex(
     con_pos = pos_in[conid]
 
     body_invweight0_id = worldid % body_invweight0.shape[0]
-    invweight = float(0.0)
+    invweight0 = wp.vec2(0.0)
     for side in range(2):
       if geom[side] >= 0:
-        invweight += body_invweight0[body_invweight0_id, geom_bodyid[geom[side]]][0]
+        invweight0 += body_invweight0[body_invweight0_id, geom_bodyid[geom[side]]]
       elif flex[side] >= 0:
         f_side = flex[side]
         is_interp_side = False
         if wp.static(has_flex_interp):
           if flex_interp[f_side] != 0:
             is_interp_side = True
-            invweight += _flex_interp_invweight(
+            invweight0[0] += _flex_interp_invweight(
               body_invweight0,
               flex_dim,
               flex_interp,
@@ -5947,13 +5964,14 @@ def _efc_contact_update_flex(
             con_pos,
             worldid,
           )
-          invweight += weights[0] * body_invweight0[body_invweight0_id, body_ids[0]][0]
+          invweight0 += weights[0] * body_invweight0[body_invweight0_id, body_ids[0]]
           if body_ids[1] >= 0:
-            invweight += weights[1] * body_invweight0[body_invweight0_id, body_ids[1]][0]
+            invweight0 += weights[1] * body_invweight0[body_invweight0_id, body_ids[1]]
           if body_ids[2] >= 0:
-            invweight += weights[2] * body_invweight0[body_invweight0_id, body_ids[2]][0]
+            invweight0 += weights[2] * body_invweight0[body_invweight0_id, body_ids[2]]
           if body_ids[3] >= 0:
-            invweight += weights[3] * body_invweight0[body_invweight0_id, body_ids[3]][0]
+            invweight0 += weights[3] * body_invweight0[body_invweight0_id, body_ids[3]]
+    invweight = invweight0[0]
 
     solref = solref_in[conid]
     solimp = solimp_in[conid]
@@ -5981,7 +5999,8 @@ def _efc_contact_update_flex(
       else:
         ndim = 2 * (condim - 1)
         efc_type = ConstraintType.CONTACT_PYRAMIDAL
-        fri0 = friction_in[conid][0]
+        friction = friction_in[conid]
+        fri0 = friction[0]
         invweight = invweight + fri0 * fri0 * invweight
         invweight = invweight * 2.0 * fri0 * fri0 * impratio_invsqrt * impratio_invsqrt
 
@@ -6030,6 +6049,13 @@ def _efc_contact_update_flex(
         efc_frictionloss_out,
       )
 
+      if wp.static(not IS_ELLIPTIC):
+        if condim > 1:
+          # MuJoCo C's diagApprox of this edge: rotational weight for torsion and rolling
+          frii = friction[dimid // 2]
+          diag_approx = invweight0[0] + frii * frii * wp.where(dimid < 4, invweight0[0], invweight0[1])
+          D_max = 1.0 / wp.max(_PYRAMIDAL_R_MIN * float(ndim) * diag_approx, types.MJ_MINVAL)
+          efc_D_out[worldid, efcid] = wp.min(efc_D_out[worldid, efcid], D_max)
       if wp.static(IS_ELLIPTIC):
         if dimid > 0:
           invweight_scale = impratio_inv
