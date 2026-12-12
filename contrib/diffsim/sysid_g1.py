@@ -139,7 +139,8 @@ class SysidG1(_demo.Demo):
   def __init__(self, args: SysidG1Args):
     mjm = mujoco.MjModel.from_xml_path(str(_SCENE))
     mjm.opt.iterations = 10
-    mjm.opt.ls_iterations = 20
+    # The armature sweep can exhaust the scene's 20 line-search iterations during replay.
+    mjm.opt.ls_iterations = 50
     with np.load(_MOTIONS[args.motion]) as motion:
       qpos = motion["qpos"].astype(np.float32)
       qvel = motion["qvel"].astype(np.float32)
