@@ -277,12 +277,13 @@ def _wrap(fn: Callable) -> Callable:
 
     # Reading a foreign field would drop its gradient, and writing it would send this call's output
     # gradient to the earlier call:
-    accessed = _accessed(launches)
-    for label, arr in foreign:
-      if id(arr) in accessed:
-        raise NotImplementedError(
-          f"Differentiation of '{name}' is not supported: it accesses {label}, which is not declared by this rule."
-        )
+    if foreign:
+      accessed = _accessed(launches)
+      for label, arr in foreign:
+        if id(arr) in accessed:
+          raise NotImplementedError(
+            f"Differentiation of '{name}' is not supported: it accesses {label}, which is not declared by this rule."
+          )
     if rule.backward is None and not all(map(_has_adjoint, launches)):
       raise NotImplementedError(f"Differentiation of '{name}' requires a backward rule.")
 
