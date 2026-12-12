@@ -208,12 +208,17 @@ def register_adjoint(
   return register if backward is None else backward
 
 
-def _wrap(fn: Callable) -> Callable:
-  """Wraps API function `fn` to validate and record it on an active `wp.Tape`."""
+def _wrap(fn: Callable, *, explicit_rule: AdjointRule | None = None) -> Callable:
+  """Wraps a function to validate and record it on an active `wp.Tape`.
+
+  A private replay can bind an existing rule directly, outside the public registry.
+  Its caller explicitly enables the gradients that cross the replay boundary.
+  """
   name = fn.__name__
   params = tuple(inspect.signature(fn).parameters)
-  RULES[name] = None
-  _PARAMS[name] = params
+  if explicit_rule is None:
+    RULES[name] = None
+    _PARAMS[name] = params
 
   @functools.wraps(fn)
   def wrapper(*args, **kwargs):
@@ -221,7 +226,7 @@ def _wrap(fn: Callable) -> Callable:
     if tape is None or isinstance(tape, _ScratchTape):
       return fn(*args, **kwargs)
 
-    rule = RULES[name]
+    rule = explicit_rule if explicit_rule is not None else RULES[name]
     if rule is None:
       raise NotImplementedError(f"Differentiation of '{name}' is not supported.")
 
@@ -230,10 +235,10 @@ def _wrap(fn: Callable) -> Callable:
     objs = {cls: list({id(o): o for o in map(bound.get, params) if isinstance(o, cls)}.values()) for cls in _FIELDS}
     m, data, rc = objs[types.Model][:1], objs[types.Data], objs[types.RenderContext][:1]
 
-    # Arrays the rule differentiates; all but the opt-in Model fields get gradients enabled:
+    # Public calls promote their declared arrays except the opt-in Model fields.
     roles = ((data[:1], rule.in_fields), (data[-1:], rule.out_fields), (rc, rule.render_fields))
     auto = [*(get(c, p) for cs, fs in roles for c in cs for p in fs), *(bound.get(k) for k in rule.array_args)]
-    promote = [a for a in auto if isinstance(a, wp.array) and a.size > 0 and _is_float(a)]
+    promote = [] if explicit_rule is not None else [a for a in auto if isinstance(a, wp.array) and a.size > 0 and _is_float(a)]
     tracked = [*(get(c, p) for c in m for p in rule.model_fields), *auto]
     allowed = {id(a) for a in tracked}
 

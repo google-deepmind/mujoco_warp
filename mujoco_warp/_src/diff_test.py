@@ -215,6 +215,30 @@ class DiffApiTest(parameterized.TestCase):
     self.assertEmpty(tape.launches)
     self.assertEmpty(tape.gradients)
 
+  def test_explicit_replay_rule(self):
+    """A private replay records only enabled gradients and retains its original bindings."""
+
+    def replay(d):
+      return d.qvel
+
+    def backward(d):
+      d.qvel.grad.fill_(2.0)
+
+    fn = diff._wrap(replay, explicit_rule=diff.AdjointRule(backward, in_fields=("qpos", "qvel")))
+    self.assertNotIn("replay", diff.RULES)
+    self.assertNotIn("replay", diff._PARAMS)
+    with _requires_grad(self.d.qvel):
+      source = dataclasses.replace(self.d)
+      with wp.Tape() as tape:
+        self.assertIs(fn(source), self.d.qvel)
+      source.qvel = wp.zeros_like(self.d.qvel, requires_grad=False)
+      self.assertIsNone(self.d.qpos.grad)
+      self.assertEqual(list(tape.gradients), [self.d.qvel])
+      tape.backward()
+      np.testing.assert_array_equal(self.d.qvel.grad.numpy(), 2.0)
+      tape.zero()
+      np.testing.assert_array_equal(self.d.qvel.grad.numpy(), 0.0)
+
   def test_differentiable(self):
     # Every public function is wrapped and keeps its metadata:
     public = {name: fn for name, fn in vars(mjw).items() if inspect.isfunction(fn) and not name.startswith("_")}
