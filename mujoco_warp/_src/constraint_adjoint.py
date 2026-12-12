@@ -36,6 +36,7 @@ from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec10
 from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
+from mujoco_warp._src.warp_util import efc_threads_per_world
 
 # adjoint module: backward stays on so AD leaves differentiate through cross-module @wp.funcs
 # Adjoint reductions use unordered atomics; deterministic backward execution is deferred.
@@ -43,6 +44,73 @@ wp.set_module_options({"enable_backward": True})
 
 _MAXCONDIM = 6  # max valid MuJoCo condim; elliptic friction rows = dimid 1..condim-1
 _MAX_PYRAMID_EDGES = 10  # 2*(_MAXCONDIM - 1) pyramidal edges at condim 6
+
+
+@wp.kernel(enable_backward=False)
+def _prepare_sparse_rows(
+  # Data in:
+  ne_in: wp.array[int],
+  nf_in: wp.array[int],
+  nefc_in: wp.array[int],
+  qacc_in: wp.array2d[float],
+  efc_J_rownnz_in: wp.array2d[int],
+  efc_J_rowadr_in: wp.array2d[int],
+  efc_J_colind_in: wp.array3d[int],
+  efc_J_in: wp.array3d[float],
+  efc_D_in: wp.array2d[float],
+  efc_aref_in: wp.array2d[float],
+  efc_frictionloss_in: wp.array2d[float],
+  # In:
+  stride: int,
+  # Data out:
+  efc_force_out: wp.array2d[float],
+  efc_state_out: wp.array2d[int],
+  # Out:
+  Jaref_out: wp.array2d[float],
+):
+  """Evaluate independent pyramidal rows at the recorded acceleration."""
+  w, lane = wp.tid()
+  ne, nf = ne_in[w], nf_in[w]
+  for row in range(lane, wp.min(nefc_in[w], Jaref_out.shape[1]), stride):
+    value = solver._sparse_row_dot(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, w, row, qacc_in)
+    value -= efc_aref_in[w, row]
+    friction = row >= ne and row < ne + nf
+    loss = efc_frictionloss_in[w, row] if friction else 0.0
+    result = solver._eval_constraint(row < ne, friction, False, value, efc_D_in[w, row], loss, row, -1, 0.0, 0.0, 0.0, 0.0, 0.0)
+    efc_force_out[w, row] = result[0]
+    efc_state_out[w, row] = int(result[1])
+    Jaref_out[w, row] = value
+
+
+def prepare_rows(m: Model, d: Data, bc: BackwardContext):
+  """Recompute the constraint forces and states used by the Hessian and residual VJPs."""
+  ctx = bc.solver_ctx
+  ctx.done.zero_()
+  # Elliptic forces read neighboring rows. Island ordering may mix dense and sparse rows.
+  if not m.is_sparse or m.opt.cone != ConeType.PYRAMIDAL or island.rows_in_island_order(d):
+    solver._init_jaref(m, d, ctx, done=ctx.done)
+    solver._update_efc_force(m, d, ctx)
+    return
+  stride = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, _prepare_sparse_rows)
+  wp.launch(
+    _prepare_sparse_rows,
+    dim=(d.nworld, stride),
+    inputs=[
+      d.ne,
+      d.nf,
+      d.nefc,
+      d.qacc,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      stride,
+    ],
+    outputs=[d.efc.force, d.efc.state, ctx.Jaref],
+  )
 
 
 # Non-contact residuals gather J*lambda, differentiate a scalar row contraction, and scatter

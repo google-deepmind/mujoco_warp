@@ -421,9 +421,7 @@ def solve_backward(m: Model, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContex
         smooth.solve_m(m, d_bwd, bc.lam, adj_qacc)
     return
   # Recompute constraint forces and states in private scratch, leaving the forward data intact.
-  solver_ctx.done.zero_()
-  solver._init_jaref(m, d_bwd, solver_ctx, done=solver_ctx.done)
-  solver._update_efc_force(m, d_bwd, solver_ctx)
+  constraint_adjoint.prepare_rows(m, d_bwd, bc)
   # The forward helper solves H * search = -grad and handles internal Hessian permutations.
   wp.launch(_load_rhs, dim=(d_bwd.nworld, m.nv_pad), inputs=[m.nv, adj_qacc], outputs=[solver_ctx.grad])
   solver.solve_hessian(m, d_bwd, solver_ctx)
