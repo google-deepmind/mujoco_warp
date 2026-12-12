@@ -504,6 +504,10 @@ def rne_backward(
 
   Set store_com to retain the direct COM cotangent for a subsequent mocap VJP.
   """
+  # Keep the original CPU reduction order for cancellation-sensitive rotations.
+  # On CUDA the centered projection avoids a separate reduction across each tree.
+  centered = d.qpos.device.is_cuda
+  store_com = store_com or not centered
   if store_com:
     bc.adj_subtree_com.zero_()
   mass_grad = m.body_mass.requires_grad
@@ -567,10 +571,11 @@ def rne_backward(
     bc.adj_xipos,
     bc.adj_xiquat,
     bc.adj_cdof,
-    None,
-    None,
+    None if centered else bc.adj_subtree_com,
+    None if centered else bc.ceff,
     bc.kinematic_res_dof,
     res_qpos,
+    translation_invariant=True,
   )
 
 

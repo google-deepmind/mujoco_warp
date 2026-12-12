@@ -216,12 +216,12 @@ def dof_to_qpos(
 
 
 @cache_kernel
-def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool):
+def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool, translation_invariant: bool):
   """Shares body wrenches across joint projections in bounded chunks."""
   tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
   # RNE is invariant to translation of the entire tree. Rotate about its COM to
   # avoid subtracting large translation terms in the free joint's rotation VJP.
-  rotate_about_com = not contact and not with_com
+  rotate_about_com = translation_invariant and not with_com
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -419,7 +419,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool):
             total = translation + addend
             translation_error = (total - translation) - addend
             translation = total
-        if wp.static(with_com):
+        if wp.static(with_com and not translation_invariant):
           for child in range(body, body + body_subtreenum[body]):
             if wp.static(not contact):
               translation += adj_pos[w, child]
@@ -427,9 +427,9 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool):
             mass_total = mass_sum + mass_addend
             mass_error = (mass_total - mass_sum) - mass_addend
             mass_sum = mass_total
-        if wp.static(not rotate_about_com):
+        if wp.static(not translation_invariant):
           translation += adj_com[w, body]
-        if wp.static(with_com):
+        if wp.static(with_com and not translation_invariant):
           mass = body_subtreemass[w % body_subtreemass.shape[0], body]
           if mass >= MJ_MINVAL:
             translation += ((mass_sum - mass) / mass) * ceff[w, body]
@@ -463,13 +463,14 @@ def kinematics_qpos_vjp(
   adj_qpos: wp.array2d,
   *,
   contact: bool = False,
+  translation_invariant: bool = False,
 ):
   """Maps pose, CDOF and root-COM cotangents to qpos, with model and mocap inputs fixed.
 
   Contact selects geometry poses; otherwise poses are body-inertial frames.
   Adds to adj_qpos and overwrites adj_dof and the root entries of ceff. Pass None
-  for ceff when the COM and cdof origin contributions cancel analytically. For inertial
-  poses this also assumes the contraction is invariant to free translation, as in RNE.
+  for ceff when the COM and cdof origin contributions cancel analytically. Set
+  translation_invariant for an RNE contraction with no free translation derivative.
   """
   if ceff is not None:
     wp.launch(
@@ -479,7 +480,7 @@ def kinematics_qpos_vjp(
       outputs=[ceff],
     )
   wp.launch_tiled(
-    _kinematics_qpos_vjp(m.nbody, contact, ceff is not None),
+    _kinematics_qpos_vjp(m.nbody, contact, ceff is not None, translation_invariant),
     dim=d.nworld,
     inputs=[
       m.njnt,
