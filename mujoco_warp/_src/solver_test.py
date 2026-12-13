@@ -7561,6 +7561,48 @@ class ProximalSolverTest(parameterized.TestCase):
         )
         self.assertEqual(solver.use_eff_solve_newton(m_case, dataclasses.replace(d, nworld=nworld)), expected)
 
+  @parameterized.product(
+    nworld=(1, 2),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+  )
+  def test_newton_pyramidal_low_friction(self, nworld, jacobian):
+    """Newton solver remains finite on low-friction pyramidal contacts."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" euler="0 0.5 0" friction="0.0001 0 0"/>
+          <body pos="0 0 .025" euler="0 0.5 0">
+            <freejoint/>
+            <geom type="box" size=".025 .025 .025" mass=".1" friction="0.0001 0 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian},
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qvel = d.qvel.numpy()
+      qvel[1, 0] = 0.05
+      d.qvel.assign(qvel)
+      mjd1.qvel[:] = qvel[1]
+      mjds.append(mjd1)
+
+    d.qacc.fill_(wp.inf)
+    for _ in range(10):
+      mjw.step(m, d)
+    for w in range(nworld):
+      mujoco.mj_step(mjm, mjds[w], 10)
+      self.assertTrue(np.isfinite(d.qacc.numpy()[w]).all())
+      np.testing.assert_allclose(d.qpos.numpy()[w, :3], mjds[w].qpos[:3], atol=1e-4, rtol=1e-4)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qpos.numpy()[0, :3], d.qpos.numpy()[1, :3]))
+
 
 if __name__ == "__main__":
   wp.init()

@@ -50,8 +50,27 @@ def create_newton_tile_func(tile_size: int, keep_opposite: bool = False):
       wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
     input_tile = wp.tile_load(grad, shape=tile_size, offset=offset)
     output_tile = wp.tile_cholesky_solve(mat_tile, input_tile, fill_mode="upper")
+    sums = wp.tile_reduce(wp.add, wp.tile_map(solve_search_sums, input_tile, output_tile))[0]
+    if not wp.isfinite(sums[0]) or not wp.isfinite(sums[1]):
+      # Retry with diagonal regularization when float32 cancellation breaks Cholesky.
+      reg = wp.max(wp.tile_max(mat_tile)[0] * 1.0e-6, 1.0e-6)
+      for _ in range(6):
+        mat_tile = wp.tile_load(h, shape=(tile_size, tile_size), offset=(row0, 0))
+        mat_tile = wp.tile_diag_add(mat_tile, wp.tile_ones(shape=tile_size, dtype=float) * reg)
+        if wp.static(keep_opposite):
+          wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
+        else:
+          wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+        output_tile = wp.tile_cholesky_solve(mat_tile, input_tile, fill_mode="upper")
+        sums = wp.tile_reduce(wp.add, wp.tile_map(solve_search_sums, input_tile, output_tile))[0]
+        if wp.isfinite(sums[0]) and wp.isfinite(sums[1]):
+          break
+        reg *= 10.0
+      if not wp.isfinite(sums[0]) or not wp.isfinite(sums[1]):
+        output_tile = wp.tile_zeros(shape=tile_size, dtype=float)
+        sums = wp.vec2(0.0, 0.0)
     wp.tile_store(search_out, wp.tile_map(wp.mul, output_tile, -1.0), offset=offset)
-    return wp.tile_reduce(wp.add, wp.tile_map(solve_search_sums, input_tile, output_tile))[0]
+    return sums
 
   return newton_tile
 
