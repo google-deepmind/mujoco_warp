@@ -2000,6 +2000,55 @@ class ConstraintTest(parameterized.TestCase):
     self.assertTrue(np.all(d_tst.efc.J.numpy()[:, :nefc, m.nv :] == 0.0))
     np.testing.assert_allclose(d_tst.qacc.numpy(), d_ref.qacc.numpy(), atol=1e-5, rtol=1e-5)
 
+  @parameterized.product(
+    nworld=(1, 2),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+  )
+  def test_elliptic_friction_efc_pos_margin(self, nworld, jacobian):
+    """Elliptic contact friction rows store 0 in efc.pos and efc.margin."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" margin=".02"/>
+          <body pos="0 0 .09">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": jacobian},
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 2] -= 0.005
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.efc.pos.fill_(wp.inf)
+    d.efc.margin.fill_(wp.inf)
+    mjw.fwd_kinematics(m, d)
+    mjw.collision(m, d)
+    mjw.make_constraint(m, d)
+
+    for w in range(nworld):
+      nefc = mjds[w].nefc
+      self.assertGreater(nefc, 0)
+      _assert_eq(d.efc.pos.numpy()[w, :nefc], mjds[w].efc_pos[:nefc], f"efc_pos_world_{w}")
+      _assert_eq(d.efc.margin.numpy()[w, :nefc], mjds[w].efc_margin[:nefc], f"efc_margin_world_{w}")
+
+    if nworld == 2:
+      nefc = mjds[0].nefc
+      self.assertFalse(np.allclose(d.efc.pos.numpy()[0, :nefc], d.efc.pos.numpy()[1, :nefc]))
+
 
 if __name__ == "__main__":
   absltest.main()
