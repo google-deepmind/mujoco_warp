@@ -498,6 +498,71 @@ class SetConstTest(parameterized.TestCase):
     expected = np.stack([np.linalg.solve(dense[worldid], np.ones(m.nv)) for worldid in range(2)])
     np.testing.assert_allclose(result.numpy(), expected, atol=1e-5)
 
+  @parameterized.product(joint=("free", "ball"), field=("body_ipos", "body_iquat"))
+  def test_set_const_moved_simple_body(self, joint, field):
+    """set_const rejects a moved inertial frame on a simple body, as mj_setConst does."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <worldbody>
+        <body>
+          <joint type="{joint}"/>
+          <geom type="box" size="0.1 0.2 0.3"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """,
+      nworld=2,
+    )
+    mjwarp.set_const(m, d)
+
+    value = {"body_ipos": (0.05, 0.0, -0.02), "body_iquat": (0.9238795, 0.3826834, 0.0, 0.0)}[field]
+    batched = np.tile(getattr(mjm, field), (2, 1, 1))
+    batched[1, 1] = value
+    setattr(m, field, wp.array(batched, dtype=getattr(m, field).dtype))
+    getattr(mjm, field)[1] = value
+
+    with self.assertRaises(mujoco.FatalError):
+      mujoco.mj_setConst(mjm, mjd)
+    with self.assertRaisesRegex(ValueError, "body 1 is compiled as simple"):
+      mjwarp.set_const(m, d)
+
+  @parameterized.parameters(("free", ' simple="false"'), ("hinge", ""))
+  def test_set_const_moved_inertial_frame(self, joint, attr):
+    """A full M block, or a single dof, follows a moved inertial frame."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <worldbody>
+        <body{attr}>
+          <joint type="{joint}"/>
+          <geom type="box" size="0.1 0.2 0.3"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    )
+    ipos = np.array(mjm.body_ipos)
+    ipos[1] = (0.05, 0.0, -0.02)
+    m.body_ipos = wp.array(ipos[None], dtype=wp.vec3)
+    m.dof_invweight0.fill_(wp.inf)
+
+    mjwarp.set_const(m, d)
+
+    ref = mujoco.MjSpec.from_string(f"""
+    <mujoco>
+      <worldbody>
+        <body simple="false">
+          <joint type="{joint}"/>
+          <geom type="box" size="0.1 0.2 0.3"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """).compile()
+    ref.body_ipos[1] = ipos[1]
+    mujoco.mj_setConst(ref, mujoco.MjData(ref))
+    np.testing.assert_allclose(m.dof_invweight0.numpy()[0], ref.dof_invweight0, rtol=1e-5)
+
   def test_set_const_balljoint(self):
     """Test set_const with ball joint (3 DOFs with averaging)."""
     mjm, mjd, m, d = test_data.fixture(
@@ -912,6 +977,26 @@ class SetConstTest(parameterized.TestCase):
 
     for f in sorted(outputs):
       _assert_eq(getattr(m, f).numpy(), expected[f], f)
+
+  def test_set_const_graph_capture_simple_body(self):
+    """The host check on simple bodies stays out of a captured graph."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body>
+          <freejoint/>
+          <geom type="box" size="0.1 0.2 0.3"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    )
+
+    with wp.ScopedCapture() as capture:
+      mjwarp.set_const(m, d)
+
+    wp.capture_launch(capture.graph)
 
   def test_set_const_actuator_acc0_per_world(self):
     """Test actuator_acc0 has 2D shape [nworld, nu] and values match MuJoCo."""

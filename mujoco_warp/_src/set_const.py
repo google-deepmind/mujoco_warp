@@ -547,7 +547,47 @@ def _flg_gravcomp(
     flg_gravcomp_out[0] = 1
 
 
+@wp.kernel
+def _moved_simple_body(
+  body_ipos: wp.array2d[wp.vec3],
+  body_iquat: wp.array2d[wp.quat],
+  body_simple_coupled_adr: wp.array[int],
+  body_out: wp.array[int],
+):
+  worldid, adrid = wp.tid()
+  bodyid = body_simple_coupled_adr[adrid]
+  ipos = body_ipos[worldid % body_ipos.shape[0], bodyid]
+  iquat = body_iquat[worldid % body_iquat.shape[0], bodyid]
+  # same tolerance as isNullVec3 and isNullQuat in engine_setconst.c
+  off = wp.vec4(wp.abs(iquat[0]) - 1.0, iquat[1], iquat[2], iquat[3])
+  if wp.max(wp.abs(ipos)) >= 1.0e-6 or wp.max(wp.abs(off)) >= 1.0e-6:
+    wp.atomic_max(body_out, 0, bodyid)
+
+
 # kernel_analyzer: on
+
+
+def _check_simple_bodies(m: types.Model):
+  """Raises, like mj_setConst, if a simple body's inertial frame left its body frame.
+
+  M has no room for the coupling such a change creates between the dofs of the body. The result is
+  read on the host, so the check is skipped during a graph capture, on the CPU as on CUDA.
+  """
+  adr = m.body_simple_coupled_adr
+  if not adr.size or adr.device.is_capturing:
+    return
+  body = wp.full(1, -1, dtype=int)
+  wp.launch(
+    _moved_simple_body,
+    dim=(max(m.body_ipos.shape[0], m.body_iquat.shape[0]), adr.size),
+    inputs=[m.body_ipos, m.body_iquat, adr],
+    outputs=[body],
+  )
+  bodyid = int(body.numpy()[0])
+  if bodyid >= 0:
+    raise ValueError(
+      f"body {bodyid} is compiled as simple but body_ipos or body_iquat moved its inertial frame, use body/simple='false'"
+    )
 
 
 def _set_bound(m: types.Model):
@@ -752,7 +792,10 @@ def set_const(
   ==================================  ==============================================
   qpos0
   body_mass, body_inertia,            Mass and inertia are usually scaled together
-  body_ipos, body_iquat               since inertia is sum(m * r^2).
+  body_ipos, body_iquat               since inertia is sum(m * r^2). To move the
+                                      inertial frame of a simple body with more than
+                                      one dof, compile it with body/simple="false".
+                                      A graph capture does not check this.
   body_pos, body_quat                 Unsafe for static bodies (invalidates BVH).
   body_gravcomp                       Recomputes flg_gravcomp.
   dof_armature, tendon_armature
@@ -812,6 +855,9 @@ def set_const(
     groups: Bitmask of SetConstGroup flags selecting which groups to compute.
     restore: Whether to restore state fields to correspond to d.qpos.
   """
+  if groups & types.SetConstGroup.INERT0:
+    _check_simple_bodies(m)
+
   if groups & types.SetConstGroup.FIXED:
     _set_bound(m)
     _set_fixed(m)
