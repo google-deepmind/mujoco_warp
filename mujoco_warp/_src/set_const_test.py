@@ -1841,6 +1841,68 @@ class SetConstTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(dof_length[0], dof_length[1]))
 
+  @parameterized.product(field=("geom_surfacevel", "geom_adhesion", "pair_adhesion"), nworld=(1, 2))
+  def test_set_const_contact_flags(self, field, nworld):
+    """Tests set_const(FIXED) enables surface velocity and adhesion changed from zero."""
+    # an explicit pair overrides geom adhesion, so only the pair case defines one
+    contact = '<contact><pair geom1="floor" geom2="box"/></contact>' if field == "pair_adhesion" else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom name="floor" type="plane" size="2 2 .1"/>
+          <body pos="0 0 .099">
+            <freejoint/>
+            <geom name="box" type="box" size=".1 .1 .1" mass="1"/>
+          </body>
+        </worldbody>
+        {contact}
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={field: nworld},
+    )
+    self.assertFalse(m.flg_surfacevel)
+    self.assertFalse(m.flg_adhesion)
+
+    value = {"geom_surfacevel": [0.5, 0, 0, 0, 0, 0], "geom_adhesion": 20.0, "pair_adhesion": 20.0}[field]
+
+    # change the last world only, so any world has to raise the flag
+    values = getattr(m, field).numpy()
+    values[nworld - 1, 0] = value
+    getattr(m, field).assign(values)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED)
+
+    self.assertEqual(m.flg_surfacevel, field == "geom_surfacevel")
+    self.assertEqual(m.flg_adhesion, field != "geom_surfacevel")
+
+    for name in ("qfrc_adhesion", "qfrc_constraint"):
+      getattr(d, name).fill_(wp.inf)
+    mjwarp.forward(m, d)
+
+    for worldid in range(nworld):
+      mjm_w = copy.deepcopy(mjm)
+      if worldid == nworld - 1:
+        getattr(mjm_w, field)[0] = value
+      mujoco.mj_setConst(mjm_w, mujoco.MjData(mjm_w))
+      mjd_w = mujoco.MjData(mjm_w)
+      mujoco.mj_forward(mjm_w, mjd_w)
+      if worldid == nworld - 1:
+        # the comparison below is only meaningful if the changed value produces a force
+        force = mjd_w.qfrc_constraint[0] if field == "geom_surfacevel" else mjd_w.qfrc_adhesion[2]
+        self.assertNotAlmostEqual(force, 0.0)
+      for name in ("qfrc_adhesion", "qfrc_constraint"):
+        _assert_eq(getattr(d, name).numpy()[worldid], getattr(mjd_w, name), f"{name}_w{worldid}")
+
+  def test_set_const_keeps_contact_flags(self):
+    """Tests set_const does not clear a flag set by hand to use contact.surfacevel."""
+    _, _, m, d = test_data.fixture(xml='<mujoco><worldbody><geom size=".1"/></worldbody></mujoco>')
+    m.flg_surfacevel = True
+    m.flg_adhesion = True
+    mjwarp.set_const(m, d)
+    self.assertTrue(m.flg_surfacevel)
+    self.assertTrue(m.flg_adhesion)
+
 
 if __name__ == "__main__":
   wp.init()

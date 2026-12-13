@@ -749,6 +749,26 @@ def _set_length_range(
 
 
 @wp.kernel
+def _flg_surfacevel(
+  geom_surfacevel: wp.array2d[types.vec6],
+  flg_out: wp.array[int],
+):
+  worldid, geomid = wp.tid()
+  if wp.max(wp.abs(geom_surfacevel[worldid, geomid])) != 0.0:
+    flg_out[0] = 1
+
+
+@wp.kernel
+def _flg_adhesion(
+  adhesion: wp.array2d[float],
+  flg_out: wp.array[int],
+):
+  worldid, elemid = wp.tid()
+  if adhesion[worldid, elemid] != 0.0:
+    flg_out[1] = 1
+
+
+@wp.kernel
 def _flg_gravcomp(
   body_gravcomp: wp.array2d[float],
   flg_gravcomp_out: wp.array[int],
@@ -772,6 +792,25 @@ def _set_bound(m: types.Model):
   )
 
 
+def _set_contact_flags(m: types.Model):
+  """Raise flg_surfacevel and flg_adhesion, like mj_setConst.
+
+  The flags select kernels on the host, so a graph capture skips this. They are never cleared:
+  flg_surfacevel set by hand applies contact.surfacevel while geom_surfacevel stays zero.
+  """
+  if m.geom_adhesion.device.is_capturing or (m.flg_surfacevel and m.flg_adhesion):
+    return
+
+  # [surfacevel, adhesion], read back to the host once
+  flg = wp.zeros(2, dtype=int)
+  wp.launch(_flg_surfacevel, dim=m.geom_surfacevel.shape, inputs=[m.geom_surfacevel], outputs=[flg])
+  wp.launch(_flg_adhesion, dim=m.geom_adhesion.shape, inputs=[m.geom_adhesion], outputs=[flg])
+  wp.launch(_flg_adhesion, dim=m.pair_adhesion.shape, inputs=[m.pair_adhesion], outputs=[flg])
+  surfacevel, adhesion = flg.numpy()
+  m.flg_surfacevel = m.flg_surfacevel or bool(surfacevel)
+  m.flg_adhesion = m.flg_adhesion or bool(adhesion)
+
+
 def _set_fixed(m: types.Model):
   """Compute fixed quantities (do not depend on qpos0)."""
   nworld_subtreemass = m.body_subtreemass.shape[0]
@@ -788,6 +827,7 @@ def _set_fixed(m: types.Model):
     inputs=[m.body_gravcomp],
     outputs=[m.flg_gravcomp],
   )
+  _set_contact_flags(m)
 
   wp.launch(
     _compute_fluid,
@@ -1016,6 +1056,9 @@ def set_const(
   light_pos, light_dir                Light position and direction in body frame.
   tendon_stiffness, tendon_damping    Only if changing from/to zero.
   wrap_prm                            Pulley divisor and tendon wrap parameters.
+  geom_surfacevel, geom_adhesion,     Enables surface velocity and adhesion when
+  pair_adhesion                       changing from zero. Not during a graph capture;
+                                      capture graphs afterwards.
   ==================================  ==============================================
 
   For selective updates, pass SetConstGroup flags to groups:
@@ -1026,6 +1069,9 @@ def set_const(
   body_mass             SetConstGroup.ALL
   body_gravcomp         SetConstGroup.FIXED
   geom_size             SetConstGroup.FIXED | SetConstGroup.KIN0 (or ALL if tendon wraps geom)
+  geom_surfacevel       SetConstGroup.FIXED
+  geom_adhesion         SetConstGroup.FIXED
+  pair_adhesion         SetConstGroup.FIXED
   cam_pos, cam_quat     SetConstGroup.KIN0
   light_pos, light_dir  SetConstGroup.KIN0
   eq_data               SetConstGroup.KIN0
@@ -1039,6 +1085,7 @@ def set_const(
     - Fixed quantities (SetConstGroup.FIXED):
       - body_subtreemass: mass of body and all descendants
       - flg_gravcomp: whether any body has non-zero gravcomp
+      - flg_surfacevel, flg_adhesion: set if any geom or pair has a non-zero value
       - geom_aabb, geom_rbound, geom_size (hfield): geom bounds
       - geom_fluid: ellipsoid fluid added mass and inertia
     - Kinematic qpos0 quantities (SetConstGroup.KIN0):
