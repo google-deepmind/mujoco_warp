@@ -2192,7 +2192,7 @@ class IpcTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     solver_name=("CG", "Newton"),
     nworld=(1, 2),
@@ -2245,7 +2245,7 @@ class IpcTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_ipc_friction_flex_flex_and_seed_lambda_parity(self, nworld):
     """Verifies flex-flex and flex-geom friction and seed_lambda partitioning match MuJoCo C."""
@@ -2299,7 +2299,7 @@ class IpcTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_ipc_friction_priority_mixing(self, nworld):
     """Verifies priority-based condim and friction mixing in IPC matches MuJoCo C."""
@@ -2336,7 +2336,7 @@ class IpcTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_ipc_dynamic_toggle(self, nworld):
     """Verifies toggling EnableBit.IPC switches cleanly between IPC and standard flex contact."""

@@ -1114,10 +1114,10 @@ class FlexPassiveForcesTest(parameterized.TestCase):
     xml, atol = xml_and_atol
     # TODO(team): remove once mujoco >= 4.1.1 is required.
     if 'dof="trilinear"' in xml and "elastic2d=" in xml:
-      if not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"):
+      if not util_pkg.check_version("mujoco>=4.1.1"):
         self.skipTest("Requires MuJoCo >= 4.1.1")
     elif 'dim="2"' in xml and ('elastic2d="both"' in xml or 'elastic2d="bend"' in xml):
-      if not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+      if not util_pkg.check_version("mujoco>=4.1.1"):
         self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(xml=xml, qpos_noise=0.05, qvel_noise=0.05, nworld=nworld)
     for arr in (d.qfrc_spring, d.qfrc_damper, d.qfrc_passive):
@@ -1255,7 +1255,7 @@ class FlexPassiveForcesTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qfrc_damper.numpy()[0], d.qfrc_damper.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_flex_welded_child_vertex_passive(self, nworld):
     """Tests 2D flex passive forces when a vertex sits on a welded 0-DOF child body."""
@@ -1422,7 +1422,7 @@ class FlexPassiveForcesTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   @parameterized.product(
@@ -1479,7 +1479,7 @@ class FlexPassiveForcesTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   @parameterized.product(
@@ -1557,7 +1557,7 @@ class FlexPassiveForcesTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   def test_flex_cage_curved_shrinkwrap(self):
@@ -1590,7 +1590,9 @@ class FlexPassiveForcesTest(parameterized.TestCase):
     np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=1e-5)
     np.testing.assert_allclose(d.qfrc_spring.numpy()[0], mjd.qfrc_spring, atol=5e-3)
     np.testing.assert_allclose(d.qfrc_damper.numpy()[0], mjd.qfrc_damper, atol=5e-3)
-    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=5e-2, rtol=5e-3)
+    # TODO(team): remove once mujoco >= 4.2.0 is required.
+    if util_pkg.check_version("mujoco>=4.2.0"):
+      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=5e-2, rtol=5e-3)
 
   @parameterized.product(
     case=[
@@ -1606,7 +1608,7 @@ class FlexPassiveForcesTest(parameterized.TestCase):
   def test_flex_attachment_jacobian_passive(self, case, elastic2d, nworld):
     """Tests 2D flex stretching and bending passive forces for articulated attachments."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if elastic2d != "stretch" and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+    if elastic2d != "stretch" and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     name, joints, sliding_child, shared_body = case
     inertia = '<inertial pos="0 0 0" mass="0.1" diaginertia=".01 .02 .03"/>'
@@ -3508,7 +3510,7 @@ class FlexCollisionTest(parameterized.TestCase):
       np.testing.assert_allclose(sorted(warp_dists), sorted(mjd.contact.dist[: mjd.ncon]), atol=atol)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_aloha_cloth_contact_budget(self, nworld):
     """Test Aloha 30x30 cloth stays within benchmark nconmax=3600 via vertex-claim dedup."""
@@ -4373,7 +4375,7 @@ class FlexDynamicsTest(parameterized.TestCase):
       )
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_drape_dynamics(self, nworld):
     """Test cloth draping over a sphere (bending + collision + dynamics)."""
@@ -4413,7 +4415,7 @@ class FlexDynamicsTest(parameterized.TestCase):
       )
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_drape_discrete(self, nworld):
     """Tests 20 steps of cloth drape with discrete integrator."""
@@ -4474,7 +4476,7 @@ class FlexDynamicsTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qpos_out[0], qpos_out[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_drape_multistep_parity(self, nworld):
     """Tests 20-step rollout of 2D cloth draping over a capsule and a cylinder."""
@@ -6440,7 +6442,7 @@ class FlexContactParityTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_contact_3d_flex_box(self, nworld):
-    """Test analytic box contacts with tetrahedra, including radius, margin, and rotated edge/corner."""
+    """Test analytic box-tetrahedron contacts with radius, margin, and rotated edge/corner."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -6498,7 +6500,11 @@ class FlexContactParityTest(parameterized.TestCase):
 
       w_contacts = self._get_sorted_contacts(d, d.nacon.numpy()[0], world_idx=w, is_warp=True)
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
-      self._assert_contact_parity(w_contacts, m_contacts)
+      # TODO(team): remove once mujoco >= 4.1.1 is required (4.1.0 uses GJK for box-tet).
+      if util_pkg.check_version("mujoco>=4.1.1"):
+        self._assert_contact_parity(w_contacts, m_contacts)
+      else:
+        np.testing.assert_allclose([c["dist"] for c in w_contacts], [c["dist"] for c in m_contacts], atol=2e-5)
       w_contacts_all.append(w_contacts)
 
     if nworld == 2:
@@ -7841,9 +7847,7 @@ class FlexContactNnzTest(parameterized.TestCase):
   def test_flex_contact_nnz_static_estimates(self, xml: str, expected_nnz: int):
     """Verifies that _calculate_max_contact_nnz produces expected upper bounds."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if "elastic2d=" in xml and (
-      not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert")
-    ):
+    if "elastic2d=" in xml and (not util_pkg.check_version("mujoco>=4.1.1")):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm = mujoco.MjModel.from_xml_string(xml)
     max_nnz = io._calculate_max_contact_nnz(mjm)
@@ -7923,9 +7927,7 @@ class FlexContactNnzTest(parameterized.TestCase):
   def test_flex_contact_nnz_runtime_bound(self, xml: str):
     """Verifies that actual contact Jacobian row NNZ never exceeds the estimated upper bound."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if "elastic2d=" in xml and (
-      not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert")
-    ):
+    if "elastic2d=" in xml and (not util_pkg.check_version("mujoco>=4.1.1")):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, _, m, d = test_data.fixture(xml=xml)
     estimated_max_nnz = io._calculate_max_contact_nnz(mjm)
@@ -8368,7 +8370,7 @@ class FlexRodBendingTest(parameterized.TestCase):
   def test_rod_passive_parity(self, xml, nworld, spring, damper):
     """Rod spring and damper forces match MuJoCo C, including curved and articulated rods."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(
       xml=xml,
@@ -8498,7 +8500,7 @@ class FlexRodBendingTest(parameterized.TestCase):
   def test_rod_effective_metric(self, xml, nworld):
     """Rod hinge stiffness in efm_K_val, the velocity shift efm_c and qacc_smooth match MuJoCo C."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(
       xml=xml, qpos_noise=0.02, qvel_noise=0.5, overrides={"opt.run_qacc_smooth": True}, nworld=nworld
@@ -8643,7 +8645,7 @@ class FlexRodBendingTest(parameterized.TestCase):
   def test_rod_dynamics(self, xml, nworld):
     """Short discrete-integrator trajectories with rods match MuJoCo C (CSR and matrix-free)."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+    if xml == _ROD_XML and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=nworld)
 

@@ -1274,7 +1274,7 @@ class PassiveTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qpos[0], qpos[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_spring_plastic_disable_flag(self):
     """Verify DisableBit.SPRING suppresses plastic flow while 1D rod twist still updates."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1526,7 +1526,7 @@ class PassiveTest(parameterized.TestCase):
     self.assertLess(abs(energy_pos), 1e-4)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "RK4", "discrete"))
   def test_flex_plastic(self, nworld, integrator):
     """Verify plastic 2D and 3D non-interpolated flexes match MuJoCo across integrators."""
@@ -1691,7 +1691,7 @@ class PassiveTest(parameterized.TestCase):
       self.assertFalse(np.allclose(plastic[0], plastic[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_flex3d_plastic_yield_onset(self):
     """3D full-DOF yield onset on small tets stays finite in float32."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1731,7 +1731,7 @@ class PassiveTest(parameterized.TestCase):
     self.assertTrue(yielded)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "discrete"))
   def test_flex_plastic_stretch_bend_yield(self, nworld, integrator):
     """Verify separate stretching and bending yield strains of 2D flexes match MuJoCo."""
@@ -1881,7 +1881,7 @@ class PassiveTest(parameterized.TestCase):
     self.assertTrue(np.all(p_tens > 0.05))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_flex_2d_bend_edge_equality(self):
     """Verify paper-like edge-equality bending plasticity."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1918,7 +1918,7 @@ class PassiveTest(parameterized.TestCase):
     self.assertGreater(np.linalg.norm(plastic), 1e-3)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_flex_2d_bend_scale_invariance(self):
     """Verify scale invariance of curved 2D shell bending plasticity."""
     # Folding a curved diamond by the same angle yields the same plastic state across length scales.
@@ -1957,7 +1957,7 @@ class PassiveTest(parameterized.TestCase):
     np.testing.assert_allclose(plastics[2], plastics[1], atol=1e-4 * p1_norm, rtol=1e-4)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_flex_yield_absent_mode_no_state(self):
     """Verify positive yield on an absent elastic mode allocates no plastic state."""
     mjm, mjd, m, d = test_data.fixture(
@@ -2082,7 +2082,7 @@ class PassiveTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "RK4", "discrete"))
@@ -2453,7 +2453,7 @@ class PassiveTest(parameterized.TestCase):
     """Verify negative flex damping applies explicit forces and clamps the discrete metric."""
     case, integrator = case_integrator
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if case in ("2d_bend", "2d_both") and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+    if case in ("2d_bend", "2d_both") and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     if case == "3d_default":
       mjm, mjd, m, d = test_data.fixture(

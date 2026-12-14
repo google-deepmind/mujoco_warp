@@ -5641,7 +5641,7 @@ class SolverSleepTest(parameterized.TestCase):
 
 # TODO(team): remove once mujoco >= 4.1.1 is required.
 _SKIP_PRIMALNOSLIP = absltest.skipIf(
-  not util_pkg.check_version("mujoco>=4.1.1.dev0"),
+  not util_pkg.check_version("mujoco>=4.1.1"),
   "Requires MuJoCo >= 4.1.1",
 )
 

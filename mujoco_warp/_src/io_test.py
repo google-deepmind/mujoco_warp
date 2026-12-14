@@ -1817,7 +1817,7 @@ class IOTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   def test_primalnoslip_enableflag(self):
@@ -3087,7 +3087,7 @@ class IOTest(parameterized.TestCase):
       mjwarp.put_model(mjm)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_flex_rod_hinge_map(self):
     """Verify put_model maps each 1D rod bending hinge to its flex and flex_bending address."""
     mjm, _, m, _ = test_data.fixture(
@@ -3115,7 +3115,7 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.flex_stiff_possible.numpy(), [True, False, True])
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_put_model_efm_chol_1d_rod_iterations_zero_and_mixed(self):
     """Verify _get_efm_data extracts lazy 1D rod effChol with iterations=0 and skips mixed 1D/2D."""
     _, _, m_rod, _ = test_data.fixture(
@@ -3398,7 +3398,7 @@ class IOTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   def test_flex_interp_negative_success(self):

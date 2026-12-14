@@ -43,7 +43,7 @@ _KINEMATICS_LANES_GROUP = 32
 
 # the lookup scans sys.path, so do it once
 # TODO(team): remove once mujoco >= 4.1.1 is required.
-_MUJOCO_4_1_1 = util_pkg.check_version("mujoco>=4.1.1.dev0")
+_MUJOCO_4_1_1 = util_pkg.check_version("mujoco>=4.1.1")
 
 
 def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -> wp.array | None:
@@ -918,7 +918,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         expected_len = int(mjm.flex_edgenum[fi]) + types.SHELL_BEND_SIZE * int(mjm.flex_elemnum[fi])
         if not _MUJOCO_4_1_1 or (bend_end - badr) != expected_len:
           raise NotImplementedError("2D flex CR1 bending requires mujoco>=4.1.1.")
-      if mjm.flex_interp[fi] < 0 and (not hasattr(mjm, "nflexcagevert") or not util_pkg.check_version("mujoco>=4.1.1.dev0")):
+      if mjm.flex_interp[fi] < 0 and not _MUJOCO_4_1_1:
         raise NotImplementedError("Shell-mode interpolated flexes (flex_interp < 0) require mujoco>=4.1.1.")
 
   # array sizes may change in the future

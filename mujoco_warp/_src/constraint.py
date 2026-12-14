@@ -5800,8 +5800,8 @@ def _flex_interp_invweight(
     local_weights,
   )
 
-  # Square weights for flexes that can carry negative shape weights (flex_interp >= 2 or < 0);
-  # also return the all-squared sum for the invweight <= 0 fallback (e.g. extrapolated flex_interp == 1).
+  # Square weights for flexes with negative shape weights (flex_interp >= 2 or < 0);
+  # also return the squared sum for invweight <= 0 fallback (e.g. extrapolated flex_interp == 1).
   interp = flex_interp[flexid]
   body_invweight0_id = worldid % body_invweight0.shape[0]
   invweight = float(0.0)

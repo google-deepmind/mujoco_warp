@@ -1773,7 +1773,7 @@ class SensorTest(parameterized.TestCase):
     np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_tactile_sensor_hfield_skipped(self):
     """Test tactile sensor gracefully skips colliding heightfields."""
     _, mjd, m, d = test_data.fixture(

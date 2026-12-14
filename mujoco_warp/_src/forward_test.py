@@ -1901,7 +1901,7 @@ class ForwardTest(parameterized.TestCase):
   )
   def test_run_qacc_smooth(self, overrides, graph_conditional):
     """Tests run_qacc_smooth option in forward and captured steps."""
-    if (overrides.get("opt.enableflags", 0) & EnableBit.PRIMALNOSLIP) and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+    if (overrides.get("opt.enableflags", 0) & EnableBit.PRIMALNOSLIP) and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -1999,7 +1999,7 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qvel.numpy(), d_ref.qvel.numpy(), "qvel")
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(False, True)
   def test_run_qacc_smooth_discrete_cg_flex(self, with_rigid_body):
     """Tests discrete CG qacc_smooth skip on pure-flex and mixed flex+rigid scenes."""
@@ -3876,7 +3876,7 @@ class DiscreteIntegratorTest(parameterized.TestCase):
       self.assertFalse(np.allclose(final_qpos[0], final_qpos[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     nworld=(1, 2),
     elastic2d=("both", "bend"),
@@ -3928,7 +3928,7 @@ class DiscreteIntegratorTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qpos[0], qpos[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_discrete_flex_graph_capture(self):
     """Verifies that discrete integrator with flex is compatible with graph capture."""
     _, _, m, d = test_data.fixture(

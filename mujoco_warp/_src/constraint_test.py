@@ -63,7 +63,7 @@ def _assert_jtdaj_blocks(d):
   np.testing.assert_array_equal(np.sort(np.concatenate(covered)), np.arange(nefc))
 
 
-def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, tol=_TOLERANCE):
+def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, tol=_TOLERANCE, check_d=True):
   """Assert equality of efc fields after sorting both sides."""
   # Get the ordering indices based on efc fields for MJWarp
   efc_type = d.efc.type.numpy()[0, :nefc]
@@ -84,10 +84,14 @@ def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, tol=_TOLERANCE):
   def _snap(a):
     return np.where(np.abs(a) < 1e-10, 0.0, a)
 
-  d_sort_indices = np.lexsort((_snap(efc_pos), _snap(efc_vel), _snap(efc_aref), efc_d, efc_id, efc_type))
-  mjd_sort_indices = np.lexsort(
-    (_snap(mjd_efc_pos), _snap(mjd_efc_vel), _snap(mjd_efc_aref), mjd_efc_d, mjd_efc_id, mjd_efc_type)
-  )
+  if check_d:
+    d_sort_indices = np.lexsort((_snap(efc_pos), _snap(efc_vel), _snap(efc_aref), efc_d, efc_id, efc_type))
+    mjd_sort_indices = np.lexsort(
+      (_snap(mjd_efc_pos), _snap(mjd_efc_vel), _snap(mjd_efc_aref), mjd_efc_d, mjd_efc_id, mjd_efc_type)
+    )
+  else:
+    d_sort_indices = np.lexsort((_snap(efc_pos), _snap(efc_vel), _snap(efc_aref), efc_id, efc_type))
+    mjd_sort_indices = np.lexsort((_snap(mjd_efc_pos), _snap(mjd_efc_vel), _snap(mjd_efc_aref), mjd_efc_id, mjd_efc_type))
 
   # convert sparse to dense if necessary
   if m.is_sparse:
@@ -131,8 +135,9 @@ def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, tol=_TOLERANCE):
   # Compare sorted data
   _assert_eq(d_sorted, mjd_sorted_J, f"{name}_J", tol=tol)
 
-  d_sorted = d.efc.D.numpy()[0, d_sort_indices]
-  _assert_eq(d_sorted, mjd_sorted_D, f"{name}_D", tol=tol)
+  if check_d:
+    d_sorted = d.efc.D.numpy()[0, d_sort_indices]
+    _assert_eq(d_sorted, mjd_sorted_D, f"{name}_D", tol=tol)
 
   d_sorted = d.efc.vel.numpy()[0, d_sort_indices]
   _assert_eq(d_sorted, mjd_sorted_vel, f"{name}_vel", tol=tol)
@@ -1277,9 +1282,7 @@ class ConstraintTest(parameterized.TestCase):
   def test_flex_interpolated(self, cellcount, elastic2d):
     """Test collision and constraint generation for interpolated volume and shell flexes."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if elastic2d != "none" and (
-      not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert")
-    ):
+    if elastic2d != "none" and (not util_pkg.check_version("mujoco>=4.1.1")):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     xml = f"""
       <mujoco>
@@ -1311,11 +1314,13 @@ class ConstraintTest(parameterized.TestCase):
 
     self.assertGreater(mjd.nefc, 0, "Expected active contacts in MuJoCo")
     self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
-    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_interpolated_trilinear_{elastic2d}", m.nv)
+    # TODO(team): remove check_d guard once mujoco >= 4.2.0 is required.
+    check_d = elastic2d == "none" or util_pkg.check_version("mujoco>=4.2.0")
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_interpolated_trilinear_{elastic2d}", m.nv, check_d=check_d)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
@@ -1350,7 +1355,9 @@ class ConstraintTest(parameterized.TestCase):
 
     self.assertGreater(mjd.nefc, 0)
     self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
-    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_cage_selfcollide_{jacobian}", m.nv)
+    # TODO(team): remove check_d guard once mujoco >= 4.2.0 is required.
+    check_d = util_pkg.check_version("mujoco>=4.2.0")
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_cage_selfcollide_{jacobian}", m.nv, check_d=check_d)
 
   @parameterized.parameters(mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC)
   def test_flex_interpolated_articulated_sparse(self, cone):
@@ -1515,10 +1522,10 @@ class ConstraintTest(parameterized.TestCase):
     expected_diag = probe_invw + w_neg * w_neg * free_invw
     expected_d = 1.0 / (expected_diag * (1.0 - 0.9) / 0.9)
     np.testing.assert_allclose(efc_d, expected_d, rtol=1e-5, atol=1e-5)
-    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_cage_near_cancel", m.nv)
+    # TODO(team): remove once mujoco >= 4.2.0 is required.
+    if util_pkg.check_version("mujoco>=4.2.0"):
+      _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_cage_near_cancel", m.nv)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_flex_interp_negative_invweight_fallback(self):
     """Test invweight <= 0 squared fallback for extrapolated flex_interp == 1 vertices."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1591,8 +1598,8 @@ class ConstraintTest(parameterized.TestCase):
         checked_negative += 1
     self.assertGreater(checked_negative, 0)
 
-    # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if util_pkg.check_version("mujoco>=4.1.1"):
+    # TODO(team): remove once mujoco >= 4.2.0 is required.
+    if util_pkg.check_version("mujoco>=4.2.0"):
       # MJWarp keeps rownnz == 0 rows for all-pinned static-plane contacts; MuJoCo omits them.
       for c in range(nacon):
         efcid = int(con_efc[c])

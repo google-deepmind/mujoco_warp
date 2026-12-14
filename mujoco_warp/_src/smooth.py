@@ -2219,9 +2219,7 @@ def _cfrc_world_tiled(
     cfrc_int_out[worldid, 0] = frc
 
 
-def _rne_cfrc(
-  m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array] = None, enable_sleep: bool = False
-):
+def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array] = None, enable_sleep: bool = False):
   """Computes cfrc_int: each body's force plus the forces of its subtree."""
   cfrc_body = cfrc_body if cfrc_body is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
   wp.launch(
