@@ -13,7 +13,6 @@
 # limitations under the License.
 # ==============================================================================
 
-import dataclasses
 from typing import Optional, Tuple
 
 import warp as wp
@@ -4115,262 +4114,34 @@ def discrete(m: Model, d: Data):
     advance(m, d, d.qacc)
 
 
-# Persistent inputs copied out of place; forward(m, d_out) normally recomputes the rest.
-_STEP_STATE_FIELDS = (
-  "qpos",
-  "qvel",
-  "act",
-  "history",
-  "plastic",
-  "flexvert_lambda",
-  "flexvert_conage",
-  "ctrl",
-  "qfrc_applied",
-  "xfrc_applied",
-  "mocap_pos",
-  "mocap_quat",
-  "eq_active",
-  "userdata",
-  "time",
-)
-
-
-# State and caches retained when sleep skips kinematics, dynamics, or active-set updates.
-_SLEEP_STATE_FIELDS = (
-  "ntree_awake",
-  "nbody_awake",
-  "nv_awake",
-  "time",
-  "qpos",
-  "qvel",
-  "tree_asleep",
-  "xpos",
-  "xquat",
-  "xipos",
-  "xiquat",
-  "xanchor",
-  "xaxis",
-  "geom_xpos",
-  "geom_xquat",
-  "site_xpos",
-  "site_xquat",
-  "subtree_com",
-  "cdof",
-  "cinert",
-  "crb",
-  "tree_awake",
-  "body_awake",
-  "body_awake_ind",
-  "dof_awake_ind",
-  "cvel",
-  "cdof_dot",
-  "qfrc_bias",
-  "cacc",
-  "cfrc_int",
-  "nxn_awake_tp_count",
-  "nxn_awake_tp_id",
-  "nxn_awake_tp_prefix",
-)
-
-
-@cache_kernel
-def _copy_sleep_state():
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Data in:
-    ntree_awake_in: wp.array[int],
-    nbody_awake_in: wp.array[int],
-    nv_awake_in: wp.array[int],
-    time_in: wp.array[float],
-    qpos_in: wp.array2d[float],
-    qvel_in: wp.array2d[float],
-    tree_asleep_in: wp.array2d[int],
-    xpos_in: wp.array2d[wp.vec3],
-    xquat_in: wp.array2d[wp.quat],
-    xipos_in: wp.array2d[wp.vec3],
-    xiquat_in: wp.array2d[wp.quat],
-    xanchor_in: wp.array2d[wp.vec3],
-    xaxis_in: wp.array2d[wp.vec3],
-    geom_xpos_in: wp.array2d[wp.vec3],
-    geom_xquat_in: wp.array2d[wp.quat],
-    site_xpos_in: wp.array2d[wp.vec3],
-    site_xquat_in: wp.array2d[wp.quat],
-    subtree_com_in: wp.array2d[wp.vec3],
-    cdof_in: wp.array2d[wp.spatial_vector],
-    cinert_in: wp.array2d[vec10],
-    crb_in: wp.array2d[vec10],
-    tree_awake_in: wp.array2d[int],
-    body_awake_in: wp.array2d[int],
-    body_awake_ind_in: wp.array2d[int],
-    dof_awake_ind_in: wp.array2d[int],
-    cvel_in: wp.array2d[wp.spatial_vector],
-    cdof_dot_in: wp.array2d[wp.spatial_vector],
-    qfrc_bias_in: wp.array2d[float],
-    cacc_in: wp.array2d[wp.spatial_vector],
-    cfrc_int_in: wp.array2d[wp.spatial_vector],
-    nxn_awake_tp_count_in: wp.array[int],
-    nxn_awake_tp_id_in: wp.array2d[int],
-    nxn_awake_tp_prefix_in: wp.array2d[int],
-    # Data out:
-    ntree_awake_out: wp.array[int],
-    nbody_awake_out: wp.array[int],
-    nv_awake_out: wp.array[int],
-    time_out: wp.array[float],
-    qpos_out: wp.array2d[float],
-    qvel_out: wp.array2d[float],
-    tree_asleep_out: wp.array2d[int],
-    xpos_out: wp.array2d[wp.vec3],
-    xquat_out: wp.array2d[wp.quat],
-    xipos_out: wp.array2d[wp.vec3],
-    xiquat_out: wp.array2d[wp.quat],
-    xanchor_out: wp.array2d[wp.vec3],
-    xaxis_out: wp.array2d[wp.vec3],
-    geom_xpos_out: wp.array2d[wp.vec3],
-    geom_xquat_out: wp.array2d[wp.quat],
-    site_xpos_out: wp.array2d[wp.vec3],
-    site_xquat_out: wp.array2d[wp.quat],
-    subtree_com_out: wp.array2d[wp.vec3],
-    cdof_out: wp.array2d[wp.spatial_vector],
-    cinert_out: wp.array2d[vec10],
-    crb_out: wp.array2d[vec10],
-    tree_awake_out: wp.array2d[int],
-    body_awake_out: wp.array2d[int],
-    body_awake_ind_out: wp.array2d[int],
-    dof_awake_ind_out: wp.array2d[int],
-    cvel_out: wp.array2d[wp.spatial_vector],
-    cdof_dot_out: wp.array2d[wp.spatial_vector],
-    qfrc_bias_out: wp.array2d[float],
-    cacc_out: wp.array2d[wp.spatial_vector],
-    cfrc_int_out: wp.array2d[wp.spatial_vector],
-    nxn_awake_tp_count_out: wp.array[int],
-    nxn_awake_tp_id_out: wp.array2d[int],
-    nxn_awake_tp_prefix_out: wp.array2d[int],
-  ):
-    """Copies retained sleeping state without separate device-copy nodes for each array."""
-    worldid, i = wp.tid()
-    if i == 0:
-      ntree_awake_out[worldid] = ntree_awake_in[worldid]
-      nbody_awake_out[worldid] = nbody_awake_in[worldid]
-      nv_awake_out[worldid] = nv_awake_in[worldid]
-      time_out[worldid] = time_in[worldid]
-      nxn_awake_tp_count_out[worldid] = nxn_awake_tp_count_in[worldid]
-    if i < qpos_in.shape[1]:
-      qpos_out[worldid, i] = qpos_in[worldid, i]
-    if i < tree_asleep_in.shape[1]:
-      tree_asleep_out[worldid, i] = tree_asleep_in[worldid, i]
-      tree_awake_out[worldid, i] = tree_awake_in[worldid, i]
-    if i < xpos_in.shape[1]:
-      xpos_out[worldid, i] = xpos_in[worldid, i]
-      xquat_out[worldid, i] = xquat_in[worldid, i]
-      xipos_out[worldid, i] = xipos_in[worldid, i]
-      xiquat_out[worldid, i] = xiquat_in[worldid, i]
-      subtree_com_out[worldid, i] = subtree_com_in[worldid, i]
-      cinert_out[worldid, i] = cinert_in[worldid, i]
-      crb_out[worldid, i] = crb_in[worldid, i]
-      body_awake_out[worldid, i] = body_awake_in[worldid, i]
-      body_awake_ind_out[worldid, i] = body_awake_ind_in[worldid, i]
-      cvel_out[worldid, i] = cvel_in[worldid, i]
-      cacc_out[worldid, i] = cacc_in[worldid, i]
-      cfrc_int_out[worldid, i] = cfrc_int_in[worldid, i]
-    if i < xanchor_in.shape[1]:
-      xanchor_out[worldid, i] = xanchor_in[worldid, i]
-      xaxis_out[worldid, i] = xaxis_in[worldid, i]
-    if i < geom_xpos_in.shape[1]:
-      geom_xpos_out[worldid, i] = geom_xpos_in[worldid, i]
-      geom_xquat_out[worldid, i] = geom_xquat_in[worldid, i]
-    if i < site_xpos_in.shape[1]:
-      site_xpos_out[worldid, i] = site_xpos_in[worldid, i]
-      site_xquat_out[worldid, i] = site_xquat_in[worldid, i]
-    if i < cdof_in.shape[1]:
-      qvel_out[worldid, i] = qvel_in[worldid, i]
-      cdof_out[worldid, i] = cdof_in[worldid, i]
-      dof_awake_ind_out[worldid, i] = dof_awake_ind_in[worldid, i]
-      cdof_dot_out[worldid, i] = cdof_dot_in[worldid, i]
-      qfrc_bias_out[worldid, i] = qfrc_bias_in[worldid, i]
-    if i < nxn_awake_tp_id_in.shape[1]:
-      nxn_awake_tp_id_out[worldid, i] = nxn_awake_tp_id_in[worldid, i]
-    if i < nxn_awake_tp_prefix_in.shape[1]:
-      nxn_awake_tp_prefix_out[worldid, i] = nxn_awake_tp_prefix_in[worldid, i]
-
-  return kernel
-
-
-def _copy_arrays(src, dst):
-  """Copies every array of a nested dataclass."""
-  for field in dataclasses.fields(src):
-    value = vars(src)[field.name]
-    if isinstance(value, wp.array):
-      if value.size:
-        wp.copy(vars(dst)[field.name], value)
-    elif dataclasses.is_dataclass(value):
-      _copy_arrays(value, vars(dst)[field.name])
-
-
-def _copy_state(m: Model, d: Data, d_out: Data):
-  """Copies step inputs and values retained by skipped forward stages."""
-  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
-  skip_smooth = smooth.skip_qacc_smooth(m, d_out)
-  for name in _STEP_STATE_FIELDS:
-    if sleep_enabled and name in ("qpos", "qvel", "time"):
-      continue  # Included in the fused sleep-state copy.
-    src = vars(d)[name]
-    if src.size:
-      wp.copy(vars(d_out)[name], src)
-  # Sleeping, disabled and unscheduled sensors retain their last measurement.
-  if sleep_enabled or m.has_sensor_history or m.sensor_user_stages or (m.opt.disableflags & DisableBit.SENSOR):
-    wp.copy(d_out.sensordata, d.sensordata)
-  if not (m.opt.disableflags & DisableBit.WARMSTART):
-    wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
-  if skip_smooth:
-    wp.copy(d_out.qacc_smooth, d.qacc_smooth)
-  if skip_smooth or sleep_enabled:
-    # Sleeping blocks and disabled smooth solves retain their factorization.
-    wp.copy(d_out.qLD, d.qLD)
-    wp.copy(d_out.qLDiagInv, d.qLDiagInv)
-    if m.opt.integrator == IntegratorType.DISCRETE:
-      wp.copy(d_out.qHLD, d.qHLD)
-      wp.copy(d_out.qHDiagInv, d.qHDiagInv)
-  if sleep_enabled:
-    copy_width = max(m.nq, m.nv, m.nbody, m.njnt, m.ngeom, m.nsite, d.nxn_awake_tp_prefix.shape[1])
-    wp.launch(
-      _copy_sleep_state(),
-      dim=(d.nworld, copy_width),
-      inputs=[vars(d)[name] for name in _SLEEP_STATE_FIELDS],
-      outputs=[vars(d_out)[name] for name in _SLEEP_STATE_FIELDS],
-    )
-    wp.copy(d_out.M, d.M)
-    if m.opt.integrator == IntegratorType.IMPLICIT:
-      wp.copy(d_out.qLU, d.qLU)
-  if not m.opt.run_collision_detection:
-    # Contacts are caller-provided inputs when collision detection is skipped.
-    wp.copy(d_out.nacon, d.nacon)
-    wp.copy(d_out.ncollision, d.ncollision)
-    _copy_arrays(d.contact, d_out.contact)
-
-
 @event_scope
 def step(m: Model, d: Data, d_out: Optional[Data] = None):
-  """Advance simulation: in place (d_out=None) or out-of-place d -> d_out, leaving d untouched.
+  """Advance simulation.
 
-  Under a wp.Tape, requires distinct input/output Data and records one analytic adjoint
-  (d_out.grad -> d.grad). Preserve input state and output intermediates until backward,
-  or restore them before backward. Backward scratch is allocated internally.
+  An in-place step advances d. An out-of-place step copies the step inputs from d to d_out,
+  then advances d_out, leaving d unchanged.
+
+  On a wp.Tape, each step requires distinct d and d_out and records one analytic adjoint
+  that propagates gradients from d_out to d. Preserve both Data objects until backward.
   """
   inplace = d_out is None or d_out is d
-  if inplace:
-    d_out = d
-
   if not inplace:
-    _copy_state(m, d, d_out)
-  forward(m, d_out)
+    # Import backward here so diff.py wraps step before its backward rule is registered.
+    from mujoco_warp._src import backward  # noqa: PLC0415
+
+    backward.copy_state_step(m, d, d_out)
+    d = d_out
+
+  forward(m, d)
+
   if m.opt.integrator == IntegratorType.EULER:
-    euler(m, d_out)
+    euler(m, d)
   elif m.opt.integrator == IntegratorType.RK4:
-    rungekutta4(m, d_out)
+    rungekutta4(m, d)
   elif m.opt.integrator in (IntegratorType.IMPLICITFAST, IntegratorType.IMPLICIT):
-    implicit(m, d_out)
+    implicit(m, d)
   elif m.opt.integrator == IntegratorType.DISCRETE:
-    discrete(m, d_out)
+    discrete(m, d)
   else:
     raise NotImplementedError(f"integrator {m.opt.integrator} not implemented.")
 

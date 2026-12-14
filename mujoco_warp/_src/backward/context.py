@@ -20,6 +20,7 @@ reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^
 """
 
 import dataclasses
+import itertools
 import weakref
 from typing import Any
 
@@ -36,6 +37,7 @@ from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
 from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
 from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import forward as forward_bwd
+from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import kinematics
 from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import model
@@ -709,11 +711,6 @@ _KINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
 _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
 
 
-def _shares_memory(a: wp.array, b: wp.array) -> bool:
-  """Returns whether two nonempty arrays share any memory."""
-  return bool(a.size and b.size) and a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
-
-
 def _fwd_kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
   """Rejects skipped sleeping-body updates that have no kinematics adjoint."""
   if m.opt.enableflags & EnableBit.SLEEP:
@@ -724,14 +721,7 @@ def _fwd_kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
 def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
   """Returns unsupported-step reasons using the diff API's callback signature."""
   if d_out is None or d_out is d:
-    return ("step() differentiation requires distinct input and output Data; in-place is unsupported",)
-  for name in ("nworld", "naconmax", "njmax"):
-    if getattr(d, name) != getattr(d_out, name):
-      return (f"step() differentiation expected matching {name}",)
-  # The backward linearizes at the input state, so the step must not overwrite it.
-  for name in _STEP_IN_FIELDS:
-    if any(_shares_memory(getattr(d, name), getattr(d_out, out)) for out in _STEP_OUT_FIELDS):
-      return (f"step() differentiation requires distinct state buffers; input {name} aliases output state",)
+    return ("pass a separate d_out for each recorded step",)
   try:
     _assert_step_supported(m)
     _assert_model_supported(m)
@@ -888,13 +878,22 @@ def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = N
     reasons = step_supported(m, d, d_out)
     if reasons:
       raise NotImplementedError(", ".join(reasons))
+  previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, SavedStep)]
+  if previous:
+    protected = itertools.chain.from_iterable(step.buffers for step in previous)
+    if io_bwd._step_overlap(d, d_out, protected):
+      raise ValueError("step must preserve earlier states on the tape")
+  io_bwd._validate_step_output(d, d_out)
   bc = get_backward_context(tape, m, d, d_out)
   step = SavedStep(diff.snapshot(m), diff.snapshot(d), d_out, bc)
   return diff.Recording((step,), save_outputs=_save_step_outputs)
 
 
 def _save_step_outputs(step: SavedStep):
+  d_in = step.d_in
   step.d_out = diff.snapshot(step.d_out)
+  step.d_bwd = dataclasses.replace(step.d_out, qpos=d_in.qpos, qvel=d_in.qvel, act=d_in.act, ctrl=d_in.ctrl)
+  step.buffers = (*io_bwd._step_buffers(step.d_in), *io_bwd._step_buffers(step.d_out))
 
 
 def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
@@ -922,7 +921,7 @@ def step_backward(step: SavedStep):
   """Computes the step adjoint after support validation."""
   m, d, d_out, bc = step.m, step.d_in, step.d_out, step.context
   _reset_backward_context(m, d_out, bc)
-  d_bwd = step_backward_scratch(m, d, d_out, bc, replay_poses=step.replay_poses)
+  d_bwd = step_backward_scratch(m, d, step.d_bwd, bc, replay_poses=step.replay_poses)
   if any(getattr(d_out, name).grad is not None for name in _KINEMATICS_OUT_FIELDS):
     forward_bwd.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
   else:
@@ -1006,7 +1005,7 @@ def _checkpoint_step(m: Model, d: Data, d_out: Data):
   if d is d_out:
     raise ValueError("Checkpoint replay requires a separate output Data.")
 
-  forward._copy_state(m, d, d_out)
+  io_bwd.copy_state_step(m, d, d_out)
   forward.fwd_position(m, d_out, factorize=not d_out.njmax)
   forward.fwd_velocity(m, d_out)
   forward.fwd_actuation(m, d_out)

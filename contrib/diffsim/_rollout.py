@@ -16,8 +16,8 @@
 
 import warp as wp
 
-from mujoco_warp._src import forward
 from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward import io as io_bwd
 
 
 @wp.kernel(enable_backward=False)
@@ -94,7 +94,7 @@ class Rollout:
       self.demo.step_index.fill_(step)
       if self.forward_graph is None:
         self.demo._physics_step()
-        forward._copy_state(self.demo.m, d_out, d)
+        io_bwd.copy_state_step(self.demo.m, d_out, d)
       else:
         wp.capture_launch(self.forward_graph)
       self.save(step + 1, d)
@@ -179,7 +179,7 @@ class Rollout:
     reset()
     with wp.ScopedCapture() as capture:
       demo._physics_step()
-      forward._copy_state(demo.m, demo.datas[1], demo.datas[0])
+      io_bwd.copy_state_step(demo.m, demo.datas[1], demo.datas[0])
     self.forward_graph = capture.graph
 
     with wp.ScopedCapture() as capture:

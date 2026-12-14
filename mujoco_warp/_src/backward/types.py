@@ -229,7 +229,9 @@ class SavedStep:
   m: Model
   d_in: Data
   d_out: Data
+  d_bwd: Data = dataclasses.field(init=False)
   context: BackwardContext
+  buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
   replay_poses: bool = False
 
 

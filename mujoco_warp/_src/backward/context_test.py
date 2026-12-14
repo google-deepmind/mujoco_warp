@@ -317,7 +317,7 @@ class AdjointTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*states[-1].qpos.numpy()))
 
-  @parameterized.parameters("inplace", "alias", "solver", "shape", "sleep", "sleep_no_islands")
+  @parameterized.parameters("solver", "sleep", "sleep_no_islands")
   def test_invalid_step(self, case):
     mjm, _, m, d = test_data.fixture(
       xml="""
@@ -334,22 +334,14 @@ class AdjointTest(parameterized.TestCase):
       njmax=0,
     )
     out = mjw.make_data(mjm, nconmax=0, njmax=0)
-    reason = "distinct"
-    if case == "inplace":
-      out = d
-    elif case == "alias":
-      out.qpos = d.qpos
-    elif case == "solver":
+    if case == "solver":
       m.opt.solver = mjw.SolverType.CG
       reason = "Newton"
-    elif case in ("sleep", "sleep_no_islands"):
+    else:
       m.opt.enableflags |= mjw.EnableBit.SLEEP
       if case == "sleep_no_islands":
         m.opt.disableflags |= mjw.DisableBit.ISLAND
       reason = "sleep"
-    else:
-      out = mjw.make_data(mjm, nworld=2, nconmax=0, njmax=0)
-      reason = "matching nworld"
     before = out.qpos.numpy().copy()
     with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, reason):
       mjw.step(m, d, out)

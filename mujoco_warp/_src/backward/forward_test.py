@@ -15,6 +15,8 @@
 
 """Tests for integration and actuator-control adjoints."""
 
+import dataclasses
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -27,6 +29,16 @@ from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import context as adjoint
 from mujoco_warp._src.backward import forward as forward_bwd
+from mujoco_warp._src.types import OverflowType
+
+
+def _arrays(obj):
+  for name, a in vars(obj).items():
+    if isinstance(a, wp.array) and a.size:
+      yield name, a
+    elif dataclasses.is_dataclass(a):
+      for child, x in _arrays(a):
+        yield f"{name}.{child}", x
 
 
 class ForwardAdjointTest(parameterized.TestCase):
@@ -289,6 +301,14 @@ class ForwardAdjointTest(parameterized.TestCase):
     self.assertFalse(np.allclose(states[1].act.numpy(), activation))
     np.testing.assert_array_equal(replay.act.numpy(), activation)
 
+  def test_benchmark_api_registry(self):
+    """The optional step output keeps both simulation functions discoverable by the CLI."""
+    from mujoco_warp import testspeed
+
+    self.assertIs(testspeed._FUNCS["step"], mjw.step)
+    self.assertIs(testspeed._FUNCS["fwd_kinematics"], mjw.fwd_kinematics)
+    self.assertEqual(testspeed._FUNCTION.default, "step")
+
   @parameterized.parameters(1, 2)
   def test_free_body_tendon_implicit(self, nworld):
     """Full free-body integration blocks retain passive and actuator tendon couplings."""
@@ -531,6 +551,428 @@ class ForwardAdjointTest(parameterized.TestCase):
       np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(*out.qvel.numpy()))
+      self.assertFalse(np.allclose(*d.ctrl.grad.numpy()))
+
+
+class StateTest(parameterized.TestCase):
+  @parameterized.parameters(1, 2)
+  def test_step_out_of_place_disabled_sensors(self, nworld):
+    """Disabled sensors retain the input measurement while history still advances."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".01"><flag sensor="disable"/></option>
+        <worldbody><body><joint name="j" type="slide"/><geom size=".1"/></body></worldbody>
+        <sensor><jointpos joint="j" nsample="4" delay=".02"/></sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    readings = np.array([[2.0], [-3.0]], dtype=np.float32)[:nworld]
+    d.sensordata.assign(readings)
+    d.qpos.assign(readings * 0.1)
+    out.sensordata.fill_(wp.inf)
+    out.history.fill_(wp.inf)
+    mjw.step(m, d, out)
+    np.testing.assert_array_equal(d.sensordata.numpy(), readings)
+    for world in range(nworld):
+      native = mujoco.MjData(mjm)
+      native.qpos[:] = d.qpos.numpy()[world]
+      native.sensordata[:] = readings[world]
+      native.history[:] = d.history.numpy()[world]
+      mujoco.mj_step(mjm, native)
+      np.testing.assert_array_equal(out.sensordata.numpy()[world], native.sensordata)
+      np.testing.assert_allclose(out.history.numpy()[world], native.history, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.sensordata.numpy()))
+
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast", "discrete"), mode=("contacts", "warmstart"))
+  def test_step_out_of_place(self, nworld, integrator, mode):
+    """Fresh and reused outputs retain inputs to skipped forward stages."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" solver="Newton" cone="elliptic"
+                iterations="{1 if mode == "warmstart" else 50}" tolerance="1e-10"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body pos="0 0 .09">
+            <freejoint/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4,
+      njmax=8,
+    )
+    qvel = np.array([[0.2, -0.1, -0.3, 0.1, 0.2, -0.1], [-0.3, 0.2, -0.1, -0.2, 0.1, 0.3]], np.float32)[:nworld]
+    warmstart = np.array([[1, 2, -3, 4, -5, 6], [-2, 3, -4, 5, 6, -1]], np.float32)[:nworld]
+    # A capped solve makes the result depend on the copied warmstart.
+    m.opt.warn_overflow &= ~OverflowType.ITERATIONS
+    current = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=4, njmax=8)
+    target = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
+    for state in (d, current):
+      state.qvel.assign(qvel)
+      m.opt.run_qacc_smooth = True
+      mjw.forward(m, state)
+      state.qacc_warmstart.assign(warmstart)
+    m.opt.run_collision_detection = mode != "contacts"
+    m.opt.run_qacc_smooth = mode != "warmstart"
+    fields = ("qpos", "qvel", "qacc", "qacc_warmstart", "qacc_smooth", "time")
+    if mode == "warmstart":
+      fields += ("qLD", "qLDiagInv")
+      if integrator == "discrete":
+        fields += ("qHLD", "qHDiagInv")
+    for name in fields:
+      vars(target)[name].fill_(wp.inf)
+
+    for step_index in range(3):
+      fresh = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
+      for name in fields:
+        vars(fresh)[name].fill_(wp.inf)
+      before = {name: vars(current)[name].numpy().copy() for name in fields}
+      if step_index == 1:
+        with wp.ScopedCapture() as capture:
+          mjw.step(m, current, fresh)
+          mjw.step(m, current, target)
+        wp.capture_launch(capture.graph)
+      else:
+        mjw.step(m, current, fresh)
+        mjw.step(m, current, target)
+      for name in fields:
+        np.testing.assert_array_equal(vars(current)[name].numpy(), before[name], err_msg=f"input {name}")
+      # Passing d as d_out is also an in-place step.
+      mjw.step(m, d, d if step_index == 1 else None)
+      for result in (fresh, target):
+        for name in fields + ("solver_niter", "nacon", "nefc"):
+          np.testing.assert_allclose(vars(result)[name].numpy(), vars(d)[name].numpy(), rtol=1e-5, atol=1e-5, err_msg=name)
+        np.testing.assert_array_equal(result.overflow.numpy() & ~int(OverflowType.ITERATIONS), 0)
+      if step_index == 0 and mode == "contacts":
+        # The first frozen contact set is also the one generated by MuJoCo at this state.
+        for world in range(nworld):
+          mujoco.mj_resetData(mjm, mjd)
+          mjd.qvel[:] = qvel[world]
+          mjd.qacc_warmstart[:] = warmstart[world]
+          mujoco.mj_step(mjm, mjd)
+          for name in ("qpos", "qvel"):
+            np.testing.assert_allclose(vars(d)[name].numpy()[world], getattr(mjd, name), rtol=1e-5, atol=1e-5)
+      current, target = target, current
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qvel.numpy()))
+
+  @parameterized.product(
+    nworld=(1, 2),
+    integrator=("Euler", "implicitfast", "discrete"),
+    broadphase=(mjw.BroadphaseType.NXN, mjw.BroadphaseType.SAP_TILE),
+  )
+  def test_step_out_of_place_sleep(self, nworld, integrator, broadphase):
+    """Out-of-place steps preserve sleeping caches and wake on applied forces."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" sleep_tolerance=".01">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body pos="0 0 .099" euler="0 0 30">
+            <joint type="slide" axis="1 0 0" damping=".1"/>
+            <inertial pos=".02 .01 .03" euler="10 20 30" mass="1" diaginertia=".01 .02 .03"/>
+            <geom pos=".01 .02 0" size=".1"/>
+            <site name="tip" pos=".1 .2 .3" euler="20 30 40"/>
+            <site pos=".2 0 0"/>
+            <site pos=".3 0 0"/>
+            <site pos=".4 0 0"/>
+            <site pos=".5 0 0"/>
+          </body>
+          <body pos="1 0 1">
+            <joint type="slide" axis="1 0 0" damping=".2"/>
+            <geom size=".1" mass="2"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <framepos objtype="site" objname="tip"/>
+          <framelinvel objtype="site" objname="tip"/>
+          <accelerometer site="tip"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4,
+      njmax=8,
+      overrides={"opt.broadphase": broadphase},
+    )
+    qvel = np.array([[0, 0.2], [0, -0.3]], np.float32)[:nworld]
+    current = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=4, njmax=8)
+    target = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
+    for state in (d, current):
+      state.qvel.assign(qvel)
+    references = [mujoco.MjData(mjm) for _ in range(nworld)]
+    for world, reference in enumerate(references):
+      reference.qvel[:] = qvel[world]
+    fields = (
+      "qpos",
+      "qvel",
+      "qacc",
+      "time",
+      "xpos",
+      "xquat",
+      "xipos",
+      "xiquat",
+      "xanchor",
+      "xaxis",
+      "geom_xpos",
+      "geom_xquat",
+      "site_xpos",
+      "site_xquat",
+      "subtree_com",
+      "cdof",
+      "cinert",
+      "crb",
+      "M",
+      "cvel",
+      "cdof_dot",
+      "qfrc_bias",
+      "cacc",
+      "cfrc_int",
+      "sensordata",
+      "tree_asleep",
+      "tree_awake",
+      "body_awake",
+      "nv_awake",
+      "nacon",
+      "nefc",
+    )
+    for step_index in range(20):
+      force = np.zeros((nworld, mjm.nv), np.float32)
+      if step_index >= 15:
+        force[:, 0] = np.array([1, -2], np.float32)[:nworld]
+      d.qfrc_applied.assign(force)
+      current.qfrc_applied.assign(force)
+      fresh = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
+      fresh.qpos.fill_(wp.inf)
+      fresh.qvel.fill_(wp.inf)
+      before = {name: vars(current)[name].numpy().copy() for name in fields}
+      if step_index in (14, 15):
+        with wp.ScopedCapture() as capture:
+          mjw.step(m, current, fresh)
+          mjw.step(m, current, target)
+        wp.capture_launch(capture.graph)
+      else:
+        mjw.step(m, current, fresh)
+        mjw.step(m, current, target)
+      for name in fields:
+        np.testing.assert_array_equal(vars(current)[name].numpy(), before[name], err_msg=f"input {name}")
+      mjw.step(m, d)
+      for result in (fresh, target):
+        for name in fields:
+          np.testing.assert_allclose(vars(result)[name].numpy(), vars(d)[name].numpy(), rtol=1e-5, atol=1e-5, err_msg=name)
+        np.testing.assert_array_equal(result.overflow.numpy(), 0)
+      for world, reference in enumerate(references):
+        reference.qfrc_applied[:] = force[world]
+        mujoco.mj_step(mjm, reference)
+        for name in ("qpos", "qvel", "sensordata"):
+          np.testing.assert_allclose(vars(d)[name].numpy()[world], getattr(reference, name), rtol=1e-5, atol=1e-5)
+      if step_index in (14, 15):
+        np.testing.assert_array_equal(d.tree_awake.numpy()[:, 0], int(step_index == 15))
+        np.testing.assert_array_equal(d.nacon.numpy(), nworld if step_index == 15 else 0)
+        if step_index == 15:
+          self.assertTrue(np.all(d.nefc.numpy() > 0))
+      current, target = target, current
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.numpy()))
+
+  @parameterized.product(nworld=(1, 2), solver=("CG", "Newton"))
+  def test_step_out_of_place_ipc(self, nworld, solver):
+    """Fresh and reused outputs preserve IPC contact history across steps."""
+    mjm, _, m, reference = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".004" gravity="4 0 -9.81" integrator="discrete" solver="{solver}" iterations="400">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 .1" condim="3" friction=".8 .005 .0001"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".05 .05 1" radius=".004" mass=".09" pos="0 0 .0045">
+            <contact selfcollide="none" condim="3" friction=".8 .005 .0001"/>
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=32,
+      njmax=64,
+    )
+    if nworld == 2:
+      qvel = reference.qvel.numpy()
+      qvel[1, 0::3] = 0.5
+      reference.qvel.assign(qvel)
+    for _ in range(10):
+      mjw.step(m, reference)
+    self.assertGreater(float(reference.flexvert_lambda.numpy().max()), 0.0)
+
+    current = mjw.make_data(mjm, nworld=nworld, nconmax=32, njmax=64)
+    for name, value in _arrays(reference):
+      wp.copy(diff.get(current, name), value)
+    target = mjw.make_data(mjm, nworld=nworld, nconmax=32, njmax=64)
+    fields = ("qpos", "qvel", "flexvert_lambda", "flexvert_conage")
+    for step_index in range(3):
+      fresh = mjw.make_data(mjm, nworld=nworld, nconmax=32, njmax=64)
+      fresh.qpos.fill_(wp.inf)
+      fresh.qvel.fill_(wp.inf)
+      before = {name: vars(current)[name].numpy().copy() for name in fields}
+      if step_index == 1:
+        with wp.ScopedCapture() as capture:
+          mjw.step(m, current, fresh)
+          mjw.step(m, current, target)
+        wp.capture_launch(capture.graph)
+      else:
+        mjw.step(m, current, fresh)
+        mjw.step(m, current, target)
+      for name in fields:
+        np.testing.assert_array_equal(vars(current)[name].numpy(), before[name], err_msg=f"input {name}")
+      mjw.step(m, reference)
+      for result in (fresh, target):
+        for name in fields:
+          np.testing.assert_allclose(
+            vars(result)[name].numpy(), vars(reference)[name].numpy(), rtol=1e-5, atol=1e-5, err_msg=name
+          )
+        np.testing.assert_array_equal(result.overflow.numpy(), 0)
+      current, target = target, current
+    if nworld == 2:
+      self.assertFalse(np.allclose(*reference.qvel.numpy()))
+
+  def test_retained_storage(self):
+    """Reject incompatible and overlapping state buffers before they can be written."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody><body><joint type="slide"/><geom size=".1"/></body></worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=2, nconmax=0, njmax=0)
+    storage = wp.ones((3, 1), dtype=float)
+    d.qpos = storage[:2]
+    d.qvel.requires_grad = True
+    existing = d.qvel.grad
+    existing.fill_(0.25)
+    with wp.Tape() as tape:
+      with self.assertRaisesRegex(NotImplementedError, "separate d_out"):
+        mjw.step(m, d)
+      with self.assertRaisesRegex(NotImplementedError, "separate d_out"):
+        mjw.step(m, d, d)
+      with self.assertRaisesRegex(ValueError, "distinct qpos"):
+        mjw.step(m, d, dataclasses.replace(out, qpos=storage[1:]))
+      with self.assertRaisesRegex(ValueError, "distinct qvel"):
+        mjw.step(m, d, dataclasses.replace(out, qvel=d.qpos))
+      with self.assertRaisesRegex(ValueError, "distinct qvel"):
+        mjw.step(m, d, dataclasses.replace(out, qvel=out.qpos))
+      with self.assertRaisesRegex(ValueError, "matching nworld"):
+        mjw.step(m, d, dataclasses.replace(out, nworld=1))
+      with self.assertRaisesRegex(ValueError, "distinct dynamics"):
+        mjw.step(m, d, dataclasses.replace(out, M=d.M))
+    self.assertEmpty(tape.launches)
+    self.assertEmpty(tape.gradients)
+    self.assertIs(d.qvel.grad, existing)
+    np.testing.assert_array_equal(existing.numpy(), 0.25)
+    for data in (d, out):
+      for name, field in _arrays(data):
+        if field is not d.qvel:
+          self.assertIsNone(field.grad, name)
+    np.testing.assert_array_equal(d.qpos.numpy(), 1.0)
+    np.testing.assert_array_equal(d.time.numpy(), 0.0)
+    np.testing.assert_array_equal(out.time.numpy(), 0.0)
+
+  @parameterized.parameters(1, 2)
+  def test_disjoint_state_views(self, nworld):
+    """Interleaved input and output columns have overlapping bounds but distinct elements."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".01" gravity="0 0 0"/>
+        <worldbody><body><joint type="slide"/><geom size=".1" mass="1"/></body></worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    initial = np.arange(nworld, dtype=np.float32)
+    storage = wp.array(np.column_stack([initial, np.full_like(initial, np.inf)]), requires_grad=True)
+    d.qpos, out.qpos = storage[:, :1], storage[:, 1:]
+    d.qvel.fill_(0.5)
+    seed = np.array([[1.0], [-2.0]], dtype=np.float32)[:nworld]
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qpos: wp.array(seed)})
+    np.testing.assert_array_equal(d.qpos.numpy()[:, 0], initial)
+    np.testing.assert_allclose(out.qpos.numpy()[:, 0], initial + 0.005, atol=1e-6)
+    np.testing.assert_allclose(d.qpos.grad.numpy(), seed, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+  @parameterized.parameters(1, 2)
+  def test_shared_input(self, nworld):
+    """Two rollouts from the same input accumulate seeds and consume their own outputs."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".01"/>
+        <worldbody><body><joint name="j" type="slide"/><geom size=".1" mass="2"/></body></worldbody>
+        <actuator><motor joint="j" gear="2"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    a, b = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2)]
+    d.qpos.assign(np.arange(nworld, dtype=np.float32)[:, None])
+    d.ctrl.fill_(0.25)
+    tape = wp.Tape()
+    attributes = set(vars(tape))
+    with tape:
+      mjw.step(m, d, a)
+      with self.assertRaisesRegex(ValueError, "earlier states"):
+        mjw.step(m, d, dataclasses.replace(b, qvel=a.qvel))
+      self.assertIsNone(b.qpos.grad)
+      mjw.step(m, d, b)
+      with self.assertRaisesRegex(ValueError, "earlier states"):
+        mjw.step(m, a, b)
+      with self.assertRaisesRegex(ValueError, "earlier states"):
+        mjw.step(m, b, d)
+    self.assertEqual(set(vars(tape)), attributes)
+    self.assertLen(tape.launches, 2)
+    second, first = (state for _, state in diff.recorded_states(tape))
+    self.assertIs(first.context, second.context)
+    self.assertIs(first.d_bwd.qpos, d.qpos)
+    self.assertIs(first.d_bwd.M, a.M)
+    self.assertIs(first.d_bwd.efc.J, a.efc.J)
+    self.assertIs(first.d_bwd.qacc, a.qacc)
+    seed = np.array([[2.0], [-1.0]], dtype=np.float32)[:nworld]
+    for scale in (1.0, 0.0, -3.0):
+      tape.zero()
+      tape.backward(
+        grads={a.qvel: wp.array(seed * scale), b.qvel: wp.array(seed * (2 * scale)), b.ctrl: wp.array(seed * scale)}
+      )
+      np.testing.assert_allclose(d.qvel.grad.numpy(), 3 * seed * scale)
+      np.testing.assert_allclose(d.ctrl.grad.numpy(), 1.03 * seed * scale, rtol=1e-6)
+      np.testing.assert_allclose(d.qfrc_applied.grad.numpy(), 0.015 * seed * scale, rtol=1e-6)
+      for out in (a, b):
+        for arr in (out.qpos, out.qvel, out.ctrl, out.qfrc_applied, out.xfrc_applied):
+          np.testing.assert_array_equal(arr.grad.numpy(), 0)
+    if nworld == 2:
       self.assertFalse(np.allclose(*d.ctrl.grad.numpy()))
 
 

@@ -25,6 +25,7 @@ import warp as wp
 import mujoco_warp as mjw
 from mujoco_warp._src import diff
 from mujoco_warp._src import forward
+from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import OverflowType
@@ -136,7 +137,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
   def forward_step():
     output.overflow.zero_()
     mjw.step(m, source, output)
-    forward._copy_state(m, output, source)
+    io_bwd.copy_state_step(m, output, source)
 
   # One replay buffer and one reusable step tape; no full Data per trajectory step.
   if m.nu:
@@ -161,7 +162,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
     return {name: getattr(source, name).numpy().copy() for name in checkpoint_fields}
 
   def rollout(field=None, trial=None, checkpoints=None):
-    forward._copy_state(m, initial, source)
+    io_bwd.copy_state_step(m, initial, source)
     if field is not None and field != "ctrl":
       getattr(source, field).assign(trial)
     if checkpoints is not None:

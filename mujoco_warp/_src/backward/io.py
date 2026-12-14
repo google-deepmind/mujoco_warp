@@ -1,0 +1,225 @@
+# Copyright 2026 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Data transfer and workspace management for the backward pass."""
+
+import itertools
+from typing import Any
+
+import warp as wp
+
+from mujoco_warp._src import diff
+from mujoco_warp._src import smooth
+from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import EnableBit
+from mujoco_warp._src.types import IntegratorType
+from mujoco_warp._src.types import Model
+
+wp.set_module_options({"enable_backward": False})
+
+STATE_FIELDS = ("time", "qpos", "qvel", "act", "qacc_warmstart")
+POSE_FIELDS = ("site_xpos", "xpos", "xquat")
+JACOBIAN_FIELDS = ("xpos", "xquat", "xanchor", "xaxis")
+
+# A caller can bind the same array to each Data when a load or a control is
+# held constant. Otherwise step propagates its value into the next state.
+USER_FIELDS = ("ctrl", "qfrc_applied", "xfrc_applied", "mocap_pos", "mocap_quat")
+
+# Sleeping bodies retain the last computed value of skipped stages.
+SLEEP_FIELDS = (
+  "ntree_awake",
+  "nbody_awake",
+  "nv_awake",
+  "tree_asleep",
+  "xpos",
+  "xquat",
+  "xipos",
+  "xiquat",
+  "xanchor",
+  "xaxis",
+  "geom_xpos",
+  "geom_xquat",
+  "site_xpos",
+  "site_xquat",
+  "subtree_com",
+  "cdof",
+  "cinert",
+  "crb",
+  "M",
+  "tree_awake",
+  "body_awake",
+  "body_awake_ind",
+  "dof_awake_ind",
+  "cvel",
+  "cdof_dot",
+  "qfrc_bias",
+  "cacc",
+  "cfrc_int",
+  "nxn_awake_tp_count",
+  "nxn_awake_tp_id",
+  "nxn_awake_tp_prefix",
+)
+
+
+@wp.kernel
+def _copy_step_inputs(
+  # Data in:
+  time_in: wp.array[float],
+  qpos_in: wp.array2d[float],
+  qvel_in: wp.array2d[float],
+  act_in: wp.array2d[float],
+  qacc_warmstart_in: wp.array2d[float],
+  ctrl_in: wp.array2d[float],
+  qfrc_applied_in: wp.array2d[float],
+  xfrc_applied_in: wp.array2d[wp.spatial_vector],
+  mocap_pos_in: wp.array2d[wp.vec3],
+  mocap_quat_in: wp.array2d[wp.quat],
+  overflow_in: wp.array[int],
+  # Data out:
+  time_out: wp.array[float],
+  qpos_out: wp.array2d[float],
+  qvel_out: wp.array2d[float],
+  act_out: wp.array2d[float],
+  qacc_warmstart_out: wp.array2d[float],
+  ctrl_out: wp.array2d[float],
+  qfrc_applied_out: wp.array2d[float],
+  xfrc_applied_out: wp.array2d[wp.spatial_vector],
+  mocap_pos_out: wp.array2d[wp.vec3],
+  mocap_quat_out: wp.array2d[wp.quat],
+  overflow_out: wp.array[int],
+):
+  worldid, i = wp.tid()
+  if i == 0:
+    time_out[worldid] = time_in[worldid]
+    overflow_out[worldid] = overflow_in[worldid]
+  if i < qpos_in.shape[1]:
+    qpos_out[worldid, i] = qpos_in[worldid, i]
+  if i < qvel_in.shape[1]:
+    qvel_out[worldid, i] = qvel_in[worldid, i]
+    qacc_warmstart_out[worldid, i] = qacc_warmstart_in[worldid, i]
+  if i < act_in.shape[1]:
+    act_out[worldid, i] = act_in[worldid, i]
+  if ctrl_out and i < ctrl_in.shape[1]:
+    ctrl_out[worldid, i] = ctrl_in[worldid, i]
+  if qfrc_applied_out and i < qfrc_applied_in.shape[1]:
+    qfrc_applied_out[worldid, i] = qfrc_applied_in[worldid, i]
+  if xfrc_applied_out and i < xfrc_applied_in.shape[1]:
+    xfrc_applied_out[worldid, i] = xfrc_applied_in[worldid, i]
+  if mocap_pos_out and i < mocap_pos_in.shape[1]:
+    mocap_pos_out[worldid, i] = mocap_pos_in[worldid, i]
+  if mocap_quat_out and i < mocap_quat_in.shape[1]:
+    mocap_quat_out[worldid, i] = mocap_quat_in[worldid, i]
+
+
+@wp.kernel
+def _copy_pose(
+  # In:
+  src: wp.array2d[Any],
+  # Out:
+  pose_out: wp.array2d[Any],
+):
+  w, i = wp.tid()
+  pose_out[w, i] = src[w, i]
+
+
+def _copy_retained(m: Model, d: Data, d_out: Data):
+  """Carry state that the enabled forward stages may leave untouched."""
+  sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  fields = ["history", "plastic", "flexvert_lambda", "flexvert_conage", "eq_active", "userdata"]
+  if sleep or m.has_sensor_history or m.sensor_user_stages or m.opt.disableflags & DisableBit.SENSOR:
+    fields.append("sensordata")
+  skip_smooth = smooth.skip_qacc_smooth(m, d_out)
+  if skip_smooth:
+    fields.append("qacc_smooth")
+  if skip_smooth or sleep:
+    fields.extend(("qLD", "qLDiagInv"))
+    if m.opt.integrator == IntegratorType.DISCRETE:
+      fields.extend(("qHLD", "qHDiagInv"))
+  if sleep:
+    fields.extend(SLEEP_FIELDS)
+    if m.opt.integrator == IntegratorType.IMPLICIT:
+      fields.append("qLU")
+  if not m.opt.run_collision_detection:
+    fields.extend(("nacon", "ncollision"))
+    for name, a in vars(d.contact).items():
+      if isinstance(a, wp.array) and a.size:
+        wp.copy(vars(d_out.contact)[name], a)
+  for name in fields:
+    src, dst = vars(d)[name], vars(d_out)[name]
+    if not src.size or src is dst:
+      continue
+    if name in POSE_FIELDS:
+      # wp.copy would also overwrite the gradients of these pose buffers.
+      wp.launch(_copy_pose, dim=src.shape, inputs=[src], outputs=[dst])
+    else:
+      wp.copy(dst, src)
+
+
+def _step_buffers(d: Data, *, source: Data | None = None):
+  """Yield byte ranges with a field name for writes and an empty name for reads."""
+  for obj in (d, d.contact, d.efc, d.island_groups):
+    for name, array in vars(obj).items():
+      if not isinstance(array, wp.array) or not array.size:
+        continue
+      if source is not None and name in USER_FIELDS and array is vars(source)[name]:
+        continue  # Held inputs are read through source but never written.
+      yield (*diff.array_bounds(array), name if source is not None else "", array)
+
+
+def _step_overlap(d: Data, d_out: Data, protected) -> str | None:
+  """Return the first step output that overlaps a protected array or another output."""
+  writes = _step_buffers(d_out, source=d)
+  active = []
+  for lo, hi, name, array in sorted(itertools.chain(writes, protected), key=lambda x: x[0]):
+    # Most allocations are disjoint. Only overlapping bounds require a stride check.
+    if active:
+      active = [entry for entry in active if entry[0] > lo]
+    for _, field, other in active:
+      if (name or field) and diff.overlaps(array, other):
+        return name or field
+    active.append((hi, name, array))
+  return None
+
+
+def _validate_step_output(d: Data, d_out: Data):
+  """Check the output layout and storage before copying or recording a step."""
+  for name in ("nworld", "naconmax", "naccdmax", "njmax", "njmax_nnz"):
+    if vars(d)[name] != vars(d_out)[name]:
+      raise ValueError(f"step requires matching {name}")
+  for name in (*STATE_FIELDS, "qacc", *USER_FIELDS, *POSE_FIELDS, "act_dot"):
+    src, dst = vars(d)[name], vars(d_out)[name]
+    if dst.device != src.device or dst.shape != src.shape or dst.dtype != src.dtype:
+      raise ValueError(f"step requires matching {name} arrays")
+  overlap = _step_overlap(d, d_out, _step_buffers(d))
+  if overlap in ("M", "J", "dist"):
+    raise ValueError("step requires distinct dynamics and contact buffers")
+  if overlap:
+    raise ValueError(f"step requires distinct {overlap} buffers")
+
+
+def copy_state_step(m: Model, d: Data, d_out: Data):
+  """Copy step inputs and any cached values that the forward pass may leave unchanged."""
+  _validate_step_output(d, d_out)
+  inputs = [vars(d)[name] for name in STATE_FIELDS]
+  outputs = [vars(d_out)[name] for name in STATE_FIELDS]
+  width = max(1, m.nq, m.nv, m.na)
+  for name in USER_FIELDS:
+    src, dst = vars(d)[name], vars(d_out)[name]
+    inputs.append(src)
+    outputs.append(dst if src is not dst else None)
+    if src is not dst:
+      width = max(width, src.shape[1])
+  wp.launch(_copy_step_inputs, (d.nworld, width), inputs=[*inputs, d.overflow], outputs=[*outputs, d_out.overflow])
+  _copy_retained(m, d, d_out)
