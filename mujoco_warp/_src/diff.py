@@ -114,40 +114,6 @@ def _snapshot(obj: object, memo: dict[int, object]) -> object:
   return memo[id(obj)]
 
 
-def launch_vjp(kernel, dim, pairs, outputs, adj_outputs):
-  """Launches a generated reverse with inputs paired to their cotangents."""
-  wp.launch(
-    kernel,
-    dim=dim,
-    inputs=[value for value, _ in pairs],
-    outputs=outputs,
-    adj_inputs=[adjoint for _, adjoint in pairs],
-    adj_outputs=adj_outputs,
-    adjoint=True,
-  )
-
-
-def clone_nograd(d: types.Data) -> types.Data:
-  """Deep-clone a Data's wp.arrays, grads off, so replay never mutates the tape-tracked d_out."""
-
-  def clone(value):
-    if isinstance(value, wp.array):
-      return wp.clone(value, requires_grad=False)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-      result = dataclasses.replace(value)
-      vars(result).update({name: clone(field) for name, field in vars(value).items()})
-      return result
-    return value
-
-  return clone(d)
-
-
-@wp.kernel(enable_backward=False)
-def accum_cols(a: wp.array2d[float], out: wp.array2d[float]):
-  w, i = wp.tid()
-  out[w, i] = out[w, i] + a[w, i]
-
-
 @dataclasses.dataclass(frozen=True)
 class AdjointRule:
   """Reverse-mode rule for an API function.

@@ -962,7 +962,7 @@ class DiffApiTest(parameterized.TestCase):
     wp.config.verify_autograd_array_access = False
     self.assertFalse(self.d.qpos._is_read)
 
-  def test_snapshot_and_clone_nograd(self):
+  def test_snapshot(self):
     seen = []
 
     def read_bindings(d):
@@ -985,13 +985,6 @@ class DiffApiTest(parameterized.TestCase):
     self.assertLen(seen, 1)
     self.assertIs(seen[0][0], orig_qpos)
     self.assertIs(seen[0][1], orig_efc_pos)
-
-    self.d.qpos.requires_grad = True
-    cloned = diff.clone_nograd(self.d)
-    self.assertIsNot(cloned.qpos, self.d.qpos)
-    self.assertIsNot(cloned.efc.pos, self.d.efc.pos)
-    self.assertFalse(cloned.qpos.requires_grad)
-    np.testing.assert_array_equal(cloned.qpos.numpy(), self.d.qpos.numpy())
 
   @parameterized.parameters(1, 2)
   def test_finite_difference_jacobian(self, nworld: int):

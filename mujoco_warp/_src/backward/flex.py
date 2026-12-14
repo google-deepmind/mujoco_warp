@@ -22,7 +22,7 @@ with the effective metric A = M + h^2 K(q) + h max(0, d) D_f(q) and b = f_spring
 + qfrc_applied + J_body^T xfrc_applied + const - h K(q) v, where d is flex_damping, (K, D_f) are
 the cached stretch Hessian for 3D elements (passive.flex_hessian), and (J, f) are the regularized
 edge equality forces of constraint.make_constraint / regularize_constraint. The reverse solves the
-symmetric adjoint system H lam = adj_a in _step_backward (using the forward's solver:
+symmetric adjoint system H lam = adj_a in step_backward (using the forward's solver:
 matrix-free PCG/CG or Newton Cholesky) and accumulates
 adj_theta = lam^T (db/dtheta - dA/dtheta a + d(J^T f)/dtheta) in _accumulate_flex_vjp by
 differentiating one scalar per 3D element and per active edge equality. For 3D stretch, H is not
@@ -64,7 +64,7 @@ Limits:
     the backward linear solve is direct Newton Cholesky (when d.njmax > 0). Gradients are then
     accurate only once opt.iterations converges the forward (forward OverflowType.ITERATIONS
     clear); with opt.run_qacc_smooth=False both forward and backward use direct Newton Cholesky.
-  - During CUDA graph capture diff skips _step_supported, so a model captured cold without an eager
+  - During CUDA graph capture diff skips step_supported, so a model captured cold without an eager
     recorded step is not checked by the model, stiffness, or damping gate.
   - Backward scratch buffers and solver workspaces are allocated inline on device.
 """
@@ -77,10 +77,10 @@ import warp as wp
 
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
-from mujoco_warp._src import diff
 from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
+from mujoco_warp._src.backward import io as backward_io
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import MJ_MAXIMP
 from mujoco_warp._src.types import MJ_MINIMP
@@ -144,6 +144,10 @@ _STEP_IN_FIELDS = ("qpos", "qvel")
 _STEP_OUT_FIELDS = ("qpos", "qvel", "qacc")
 _USER_FIELDS = ("qfrc_applied", "xfrc_applied")
 _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
+
+STEP_IN_FIELDS = _STEP_IN_FIELDS + _USER_FIELDS
+STEP_OUT_FIELDS = _STEP_OUT_FIELDS + _USER_FIELDS + _KINEMATICS_OUT_FIELDS
+STEP_MODEL_FIELDS = _PARAMETER_FIELDS
 
 _vec6d = wp.types.vector(length=6, dtype=wp.float64)
 _vec9 = wp.types.vector(length=9, dtype=float)
@@ -1218,17 +1222,6 @@ def _slide_xfrc_vjp(
 
 
 @wp.kernel(enable_backward=False)
-def _accum_spatial(
-  # In:
-  adj_in: wp.array2d[wp.spatial_vector],
-  # Out:
-  adj_out: wp.array2d[wp.spatial_vector],
-):
-  w, i = wp.tid()
-  adj_out[w, i] += adj_in[w, i]
-
-
-@wp.kernel(enable_backward=False)
 def _sanitize_bwd_state(
   # Model:
   qpos0: wp.array2d[float],
@@ -2126,7 +2119,7 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
 
   Array contents are read once per model: joint stiffness, damping, friction loss, limits or
   gravity compensation edited in place after the first recorded step are not re-checked. Option
-  flags and flex_stiffness are checked in _step_supported.
+  flags and flex_stiffness are checked in step_supported.
 
   Returns (reasons, need_rows, need_nnz) where need_rows/need_nnz are the total flex edge equality
   constraint rows and Jacobian nonzeros across all EqType.FLEX records.
@@ -2279,7 +2272,7 @@ def _nonnegative_reasons(arr: wp.array, name: str, *, recheck_grad: bool = False
   return reasons
 
 
-def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
+def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
   """Returns the reasons step() has no analytic backward for this model and data.
 
   flexedge_length0 is freely differentiable per edge on default-law flexes and EqType.FLEX
@@ -2397,7 +2390,7 @@ def _accumulate_flex_vjp(
       (xlam, None),
       (xacc, None),
     ]
-    diff.launch_vjp(_flex3d_phi_default(det_atomics), (nworld, m.nflexelem), stretch_pairs, [phi_elem], [phi_elem.grad])
+    backward_io.launch_vjp(_flex3d_phi_default(det_atomics), (nworld, m.nflexelem), stretch_pairs, [phi_elem], [phi_elem.grad])
     if m.has_flex_snh:
       # Frozen copies must not alias an array whose gradient Warp would pick up implicitly.
       stiffness_frozen = wp.clone(m.flex_stiffness, requires_grad=False) if m.flex_stiffness.requires_grad else m.flex_stiffness
@@ -2425,7 +2418,7 @@ def _accumulate_flex_vjp(
         (xacc, None),
         (_SNH_MODES, _SNH_MODES),
       ]
-      diff.launch_vjp(_flex3d_phi_snh(det_atomics), (nworld, m.nflexelem), snh_pairs, [phi_elem], [phi_elem.grad])
+      backward_io.launch_vjp(_flex3d_phi_snh(det_atomics), (nworld, m.nflexelem), snh_pairs, [phi_elem], [phi_elem.grad])
 
   if has_eq:
     solref_grad = m.eq_solref.grad if m.eq_solref.requires_grad else None
@@ -2451,11 +2444,13 @@ def _accumulate_flex_vjp(
       (xlam, None),
       (xacc, None),
     ]
-    diff.launch_vjp(_flex_eq_phi(det_atomics), (nworld, m.eq_flex_adr.size, m.nflexedge), eq_pairs, [phi_eq], [phi_eq.grad])
+    backward_io.launch_vjp(
+      _flex_eq_phi(det_atomics), (nworld, m.eq_flex_adr.size, m.nflexedge), eq_pairs, [phi_eq], [phi_eq.grad]
+    )
 
 
 @event_scope
-def _step_backward(m: Model, d: Data, d_out: Data | None = None):
+def step_backward(m: Model, d: Data, d_out: Data | None = None):
   """Maps d_out state gradients to d and to supported flex/equality parameters.
 
   Reads d.qpos, d.qvel, d.eq_active and d_out.qacc. Position-dependent quantities are recomputed
@@ -2498,7 +2493,7 @@ def _step_backward(m: Model, d: Data, d_out: Data | None = None):
 
   # Short-circuit worlds with non-finite state/cotangent before replay and iterative solves so
   # NaN states never burn full opt.iterations in PCG/CG, then restore NaN into lam for those worlds.
-  d_bwd = diff.clone_nograd(d)
+  d_bwd = backward_io.clone_nograd(d)
   wp.launch(
     _sanitize_bwd_state,
     dim=(nworld, nv),
@@ -2585,7 +2580,7 @@ def _step_backward(m: Model, d: Data, d_out: Data | None = None):
 
   # Applied forces enter qfrc_smooth linearly; rooted 3-slider Jacobians do not depend on qpos.
   if d.qfrc_applied.grad is not None:
-    wp.launch(diff.accum_cols, dim=(nworld, nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
+    wp.launch(backward_io.accum_cols(float), dim=(nworld, nv), outputs=[lam, d.qfrc_applied.grad])
   if d.xfrc_applied.grad is not None:
     wp.launch(
       _slide_xfrc_vjp,
@@ -2598,13 +2593,17 @@ def _step_backward(m: Model, d: Data, d_out: Data | None = None):
     and d_out.qfrc_applied.grad is not None
     and d.qfrc_applied.grad.ptr != d_out.qfrc_applied.grad.ptr
   ):
-    wp.launch(diff.accum_cols, dim=d.qfrc_applied.shape, inputs=[d_out.qfrc_applied.grad], outputs=[d.qfrc_applied.grad])
+    wp.launch(backward_io.accum_cols(float), dim=d.qfrc_applied.shape, outputs=[d_out.qfrc_applied.grad, d.qfrc_applied.grad])
   if (
     d.xfrc_applied.grad is not None
     and d_out.xfrc_applied.grad is not None
     and d.xfrc_applied.grad.ptr != d_out.xfrc_applied.grad.ptr
   ):
-    wp.launch(_accum_spatial, dim=d.xfrc_applied.shape, inputs=[d_out.xfrc_applied.grad], outputs=[d.xfrc_applied.grad])
+    wp.launch(
+      backward_io.accum_cols(wp.spatial_vector),
+      dim=d.xfrc_applied.shape,
+      outputs=[d_out.xfrc_applied.grad, d.xfrc_applied.grad],
+    )
 
   # Overwritten outputs and distinct user-input copies must be consumed after accumulation.
   for name in _STEP_OUT_FIELDS + _USER_FIELDS:
@@ -2612,15 +2611,3 @@ def _step_backward(m: Model, d: Data, d_out: Data | None = None):
     source = vars(d)[name]
     if output.grad is not None and (source.grad is None or output.grad.ptr != source.grad.ptr):
       output.grad.zero_()
-
-
-def register() -> None:
-  """Registers the analytic backward rule for `step` on discrete 3D flexes."""
-  diff.register_adjoint(
-    "step",
-    _step_backward,
-    in_fields=_STEP_IN_FIELDS + _USER_FIELDS,
-    out_fields=_STEP_OUT_FIELDS + _USER_FIELDS + _KINEMATICS_OUT_FIELDS,
-    model_fields=_PARAMETER_FIELDS,
-    supported=_step_supported,
-  )

@@ -29,6 +29,7 @@ from mujoco_warp._src.types import Data as Data
 # isort: on
 
 
+from mujoco_warp._src import backward as _backward
 from mujoco_warp._src.bvh import refit_bvh as refit_bvh
 from mujoco_warp._src.bvh import refit_splat_bvh as refit_splat_bvh
 from mujoco_warp._src.collision_driver import collision as collision
@@ -39,7 +40,6 @@ from mujoco_warp._src.collision_sdf import sdf_narrowphase as sdf_narrowphase
 from mujoco_warp._src.constraint import make_constraint as make_constraint
 from mujoco_warp._src.derivative import deriv_smooth_vel as deriv_smooth_vel
 from mujoco_warp._src.diff import differentiable as _differentiable
-from mujoco_warp._src.diff import flex as _diff_flex
 from mujoco_warp._src.forward import discrete as discrete
 from mujoco_warp._src.forward import euler as euler
 from mujoco_warp._src.forward import forward as forward
@@ -138,4 +138,4 @@ from mujoco_warp._src.types import TrnType as TrnType
 # Wrap all public API functions exported by this module.
 # Internal module bindings stay unchanged; register adjoint rules after this call.
 _differentiable(locals())
-_diff_flex.register()
+_backward.register()
