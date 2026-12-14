@@ -1,0 +1,63 @@
+<mujoco model="capstan_finger">
+  <option tolerance="1e-6"/>
+
+  <worldbody>
+    <geom type="plane" size="2 2 .1" friction=".6 .005 .0001"/>
+    <body pos="0 0 .06">
+      <site name="f0" pos="-.02 0 -.015"/>
+      <site name="e0" pos="-.02 0 .015"/>
+      <body>
+        <joint axis="0 1 0" damping=".02" frictionloss=".2"/>
+        <geom type="capsule" fromto="0 0 0 .06 0 0" size=".012" mass=".05"/>
+        <site name="f1" pos=".01 0 -.014"/>
+        <site name="f2" pos=".05 0 -.014"/>
+        <site name="e1" pos=".01 0 .014"/>
+        <site name="e2" pos=".05 0 .014"/>
+        <body pos=".06 0 0">
+          <joint axis="0 1 0" damping=".02" range="-.3 .5"/>
+          <geom type="capsule" fromto="0 0 0 .05 0 0" size=".01" mass=".03"/>
+          <site name="f3" pos=".025 0 -.012"/>
+          <site name="e3" pos=".025 0 .012"/>
+          <body pos=".05 0 0">
+            <joint axis="0 1 0" damping=".01"/>
+            <geom type="capsule" fromto="0 0 0 .04 0 0" size=".008" mass=".015"/>
+            <site name="f4" pos=".035 0 -.01"/>
+            <site name="e4" pos=".035 0 .01"/>
+          </body>
+        </body>
+      </body>
+    </body>
+    <body pos=".4 0 .2">
+      <joint type="slide" axis="1 0 0"/>
+      <geom size=".02" mass=".1"/>
+      <site name="a0"/>
+    </body>
+    <site name="a_ref" pos=".2 0 .2"/>
+  </worldbody>
+
+  <tendon>
+    <spatial name="flex" tensionref="first" stiffness="80" damping=".4" springlength=".1">
+      <site site="f0"/>
+      <site site="f1" capstan=".4"/>
+      <site site="f2" capstan=".4"/>
+      <site site="f3" capstan=".4"/>
+      <site site="f4"/>
+    </spatial>
+    <spatial name="ext" tensionref="mean" stiffness="60" damping=".3" springlength=".1">
+      <site site="e0"/>
+      <site site="e1" capstan=".3"/>
+      <site site="e2" capstan=".3"/>
+      <site site="e3" capstan=".3"/>
+      <site site="e4"/>
+    </spatial>
+    <spatial name="scalar" frictionloss=".5" stiffness="50">
+      <site site="a_ref"/>
+      <site site="a0"/>
+    </spatial>
+  </tendon>
+
+  <actuator>
+    <motor tendon="flex" gear="-1"/>
+    <motor tendon="ext" gear="-1"/>
+  </actuator>
+</mujoco>

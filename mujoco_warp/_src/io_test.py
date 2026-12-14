@@ -15,6 +15,7 @@
 
 """Tests for io functions."""
 
+import contextlib
 import dataclasses
 import tempfile
 import warnings
@@ -3627,6 +3628,333 @@ class IOTest(parameterized.TestCase):
     self.assertIsNotNone(efm_d)
     self.assertEqual(efm_d.ncon, 0)
     self.assertEqual(efm_d.nefc, 0)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan(self):
+    """Tests capstan friction fields of put_model, put_data and make_data."""
+    mjm, mjd, m, d = test_data.fixture("tendon/capstan.xml", nworld=2)
+
+    capblock = np.nonzero(mjm.tendon_capnum > 0)[0]
+    self.assertEqual(m.ncap, mjm.ncap)
+    self.assertEqual(m.nJtenslip, mjm.nJtenslip)
+    self.assertEqual(m.ncapblock, capblock.size)
+    np.testing.assert_array_equal(m.capblock_tendonid.numpy(), capblock)
+    for field in ("tendon_tensionref", "tendon_capadr", "tendon_capnum", "tendon_slipadr", "cap_tendonid"):
+      np.testing.assert_array_equal(getattr(m, field).numpy(), getattr(mjm, field), field)
+    np.testing.assert_allclose(m.wrap_capstan.numpy()[0], mjm.wrap_capstan)
+
+    # put_data: capstan arrays and the block layout of the rows MuJoCo instantiated
+    for field in ("ten_Jslip", "cap_beta", "cap_weight"):
+      np.testing.assert_allclose(getattr(d, field).numpy()[1], getattr(mjd, field), rtol=1e-6, atol=1e-6, err_msg=field)
+    is_cap = mjd.efc_type[: mjd.nefc] == types.ConstraintType.FRICTION_CAPSTAN
+    rows = {mjd.efc_id[r]: r for r in np.nonzero(is_cap)[0]}
+    efcadr = d.capblock_efcadr.numpy()
+    blk_num = d.capblock_num.numpy()
+    beta = d.capblock_beta.numpy()
+    for i, t in enumerate(capblock):
+      adr, num = mjm.tendon_capadr[t], mjm.tendon_capnum[t]
+      present = [adr + k for k in range(num) if adr + k in rows]
+      self.assertEqual(efcadr[1, i], rows[present[0]] if present else -1)
+      self.assertEqual(blk_num[1, i], len(present))
+      for k, c in enumerate(present):
+        self.assertAlmostEqual(beta[1, i, k], mjd.cap_beta[c], places=6)
+      np.testing.assert_array_equal(beta[1, i, len(present) :], 0.0)
+    self.assertIn(-1, efcadr[1])
+    self.assertTrue((efcadr[1] >= 0).any())
+
+    d = mjwarp.make_data(mjm, nworld=2)
+    np.testing.assert_array_equal(d.capblock_efcadr.numpy(), -1)
+    np.testing.assert_array_equal(d.capblock_num.numpy(), 0)
+    self.assertEqual(d.ten_Jslip.shape, (2, mjm.nJtenslip))
+    self.assertEqual(d.capblock_beta.shape, (2, capblock.size))
+
+    # get_data_into copies ten_Jslip, cap_beta, cap_weight, and ten_tref for the selected world
+    expect = {}
+    for field in ("ten_Jslip", "cap_beta", "cap_weight", "ten_tref"):
+      arr = getattr(d, field).numpy()
+      w_vals = np.arange(1, arr.size + 1, dtype=np.float32).reshape(arr.shape) * 0.25
+      getattr(d, field).assign(w_vals)
+      expect[field] = w_vals
+    mjd_out = mujoco.MjData(mjm)
+    for field in ("ten_Jslip", "cap_beta", "cap_weight", "ten_tref"):
+      getattr(mjd_out, field)[:] = -999.0
+    mjwarp.get_data_into(mjd_out, mjm, d, world_id=1)
+    for field in ("ten_Jslip", "cap_beta", "cap_weight", "ten_tref"):
+      np.testing.assert_array_equal(getattr(mjd_out, field), expect[field][1], err_msg=field)
+      self.assertFalse(np.allclose(expect[field][0], expect[field][1]), field)
+
+    # Multi-bend zero-slip bend: keep cap_beta > 0 when another bend slips, zero all when none slip.
+    mjd_z = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd_z)
+    b_t = int(capblock[0])  # branch tendon (2 bends)
+    b_adr, b_nnz, b_sadr = mjm.tendon_capadr[b_t], mjm.ten_J_rownnz[b_t], mjm.tendon_slipadr[b_t]
+    mjd_z.ten_Jslip[b_sadr : b_sadr + b_nnz] = 0.0
+    _, _, beta_one, _ = io._capblock_data(mjm, mjd_z, mjd_z.nefc)
+    np.testing.assert_allclose(beta_one[0, :2], mjd_z.cap_beta[b_adr : b_adr + 2], rtol=1e-6)
+    mjd_z.ten_Jslip[b_sadr + b_nnz : b_sadr + 2 * b_nnz] = 0.0
+    _, _, beta_none, _ = io._capblock_data(mjm, mjd_z, mjd_z.nefc)
+    np.testing.assert_array_equal(beta_none[0, :2], 0.0)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_reset_data(self):
+    """Tests that reset_data clears actuator_force and resets capblock_efcadr when ncap > 0."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <site name="s0" pos="0 0 0"/>
+        <site name="peg" pos="0.3 0.2 0"/>
+        <body pos="0.6 0 0">
+          <joint name="j0" type="slide" axis="1 0 0"/>
+          <geom size="0.05" mass="1"/>
+          <site name="s1"/>
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial name="rope">
+          <site site="s0"/>
+          <site site="peg" capstan="0.4"/>
+          <site site="s1"/>
+        </spatial>
+      </tendon>
+      <actuator>
+        <motor tendon="rope"/>
+      </actuator>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+    d.actuator_force.assign(np.array([[-10.0], [-7.0]], dtype=np.float32))
+    d.capblock_efcadr.assign(np.array([[3], [5]], dtype=np.int32))
+
+    # Partial reset clears world 0 (no leak into inverse ten_tref) while preserving world 1.
+    mjwarp.reset_data(m, d, reset=wp.array([True, False], dtype=bool))
+    np.testing.assert_array_equal(d.actuator_force.numpy(), [[0.0], [-7.0]])
+    np.testing.assert_array_equal(d.capblock_efcadr.numpy(), [[-1], [5]])
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_inverse(mjm, mjd)
+    d.ten_tref.fill_(-999.0)
+    mjwarp.inverse(m, d)
+    np.testing.assert_allclose(d.ten_tref.numpy()[:, 0], [float(mjd.ten_tref[0]), 7.0], atol=1e-5)
+
+    # Full reset clears both worlds, including zero-input actuators (nu = 0 < nactuator = 1).
+    mjwarp.reset_data(m, d)
+    np.testing.assert_array_equal(d.actuator_force.numpy(), 0.0)
+    np.testing.assert_array_equal(d.capblock_efcadr.numpy(), -1)
+
+    _, _, m_u, d_u = test_data.fixture(
+      xml=xml.replace('<motor tendon="rope"/>', '<dcmotor tendon="rope" gear="3" motorconst="2" resistance="1" input="none"/>'),
+      nworld=2,
+    )
+    self.assertEqual((m_u.nu, m_u.nactuator), (0, 1))
+    d_u.actuator_force.fill_(-5.0)
+    d_u.capblock_efcadr.fill_(2)
+    mjwarp.reset_data(m_u, d_u)
+    np.testing.assert_array_equal(d_u.actuator_force.numpy(), 0.0)
+    np.testing.assert_array_equal(d_u.capblock_efcadr.numpy(), -1)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @parameterized.parameters("4.1.0", "4.1.1.dev800000000")
+  def test_capstan_absent_mujoco_4_1_0(self, version):
+    """put_model, make_data, put_data and get_data_into work without capstan fields."""
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <site name="s0"/>
+          <body pos="1 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".1"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial frictionloss="1"><site site="s0"/><site site="s1"/></spatial>
+        </tendon>
+      </mujoco>
+    """)
+    mjd = mujoco.MjData(mjm)
+    mjd.qvel[0] = 1.0
+    mujoco.mj_forward(mjm, mjd)
+
+    check_version = util_pkg.check_version
+
+    def check_version_old(spec):
+      if spec.startswith("mujoco>="):
+        return util_pkg._parse_version(version) >= util_pkg._parse_version(spec[len("mujoco>=") :])
+      return check_version(spec)
+
+    def missing(self):
+      raise AttributeError
+
+    capstan_model = (
+      "ncap",
+      "nJtenslip",
+      "tendon_tensionref",
+      "tendon_capadr",
+      "tendon_capnum",
+      "tendon_slipadr",
+      "wrap_capstan",
+      "cap_tendonid",
+    )
+    capstan_data = ("ten_tref", "ten_Jslip", "cap_beta", "cap_weight")
+    with contextlib.ExitStack() as stack:
+      stack.enter_context(mock.patch.object(util_pkg, "check_version", check_version_old))
+      for cls, names in ((mujoco.MjModel, capstan_model), (mujoco.MjData, capstan_data)):
+        for name in names:
+          stack.enter_context(mock.patch.object(cls, name, property(missing), create=True))
+      self.assertFalse(hasattr(mjm, "ncap"))
+      m = mjwarp.put_model(mjm)
+      mjwarp.make_data(mjm)
+      d = mjwarp.put_data(mjm, mjd)
+      mjwarp.forward(m, d)
+      mjwarp.get_data_into(mujoco.MjData(mjm), mjm, d)
+    self.assertEqual(m.ncap, 0)
+    self.assertEqual(m.ncapblock, 0)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=1e-5)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_not_implemented(self):
+    """Tests that put_model raises NotImplementedError for dual noslip with capstan friction."""
+    mjm, _, _, _ = test_data.fixture("tendon/capstan.xml")
+    mjm.opt.noslip_iterations = 2
+    with self.assertRaisesRegex(NotImplementedError, "noslip"):
+      mjwarp.put_model(mjm)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_default_njmax(self):
+    """make_data defaults reserve capstan rows so contact+capstan models do not overflow nefc."""
+    balls = "".join(
+      f'<body pos="{0.3 * i} 0 0.049"><joint type="slide" axis="0 0 1"/><geom size="0.05" mass="1"/></body>' for i in range(6)
+    )
+    pegs = "".join(f'<site name="p{k}" pos="{0.1 * (k + 1)} {0.1 * (k % 2)} 1"/>' for k in range(5))
+    mid = "".join(f'<site site="p{k}" capstan="0.35"/>' for k in range(5))
+    tendons = "".join(f'<spatial stiffness="50"><site site="s0"/>{mid}<site site="s1"/></spatial>' for _ in range(10))
+    mjm = mujoco.MjModel.from_xml_string(f"""
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="5 5 0.1"/>
+        {balls}
+        <site name="s0" pos="0 0 1"/>
+        {pegs}
+        <body pos="0.7 0 1"><joint type="slide" axis="1 0 0"/><geom size="0.02" mass="1"/><site name="s1"/></body>
+      </worldbody>
+      <tendon>{tendons}</tendon>
+    </mujoco>
+    """)
+    self.assertEqual((mjm.ncap, io._default_njmax(mjm)), (50, 128))
+    m = mjwarp.put_model(mjm)
+    d = mjwarp.make_data(mjm, nworld=2)
+    self.assertEqual(d.njmax, 128)
+    mjwarp.step(m, d)
+    self.assertGreater(int(d.nefc.numpy().max()), 64)
+    self.assertEqual(int(d.overflow.numpy().max()), 0)
+
+  @staticmethod
+  def _capstan_partial_block_xml(jacobian, solver_, omitted, full_second=False):
+    pos_p = (
+      ("0.3 0 1", "0.6 0 1", "0.9 0.25 1"),
+      ("0.3 0.25 1", "0.6 0.25 1", "0.9 0.25 1"),
+      ("0.3 0.25 1", "0.6 0 1", "0.9 0 1"),
+    )[omitted]
+    second_body = (
+      '<body pos="0 2 1"><joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1"/><site name="b0"/></body>'
+      '<site name="bp0" pos="0.3 2.25 1"/><site name="bp1" pos="0.6 1.75 1"/>'
+      '<body pos="0.9 2 1"><joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1"/><site name="b1"/></body>'
+      if full_second
+      else ""
+    )
+    second_ten = (
+      '<spatial name="full" stiffness="200" springlength="0.1">'
+      '<site site="b0"/><site site="bp0" capstan="0.4"/><site site="bp1" capstan="0.4"/><site site="b1"/></spatial>'
+      if full_second
+      else ""
+    )
+    return f"""
+    <mujoco>
+      <option jacobian="{jacobian}" solver="{solver_}" integrator="Euler" tolerance="1e-10" iterations="100"/>
+      <worldbody>
+        <geom name="floor" type="plane" size="5 5 0.1"/>
+        <body pos="2 0 0.04"><freejoint/><geom size="0.05" mass="0.5"/></body>
+        <body pos="0 0 1"><joint type="slide" axis="1 0 0" frictionloss="0.2"/><geom size="0.05" mass="1"/><site name="s0"/></body>
+        <site name="p0" pos="{pos_p[0]}"/>
+        <body pos="{pos_p[1]}"><joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1"/><site name="p1"/></body>
+        <site name="p2" pos="{pos_p[2]}"/>
+        <body pos="1.2 0 1"><joint type="slide" axis="1 0 0" range="-0.1 1.0" frictionloss="0.2"/><geom size="0.05" mass="1"/><site name="s1"/></body>
+        {second_body}
+      </worldbody>
+      <tendon>
+        <spatial name="rope" stiffness="200" springlength="0.1" tensionref="mean">
+          <site site="s0"/><site site="p0" capstan="0.4"/><site site="p1" capstan="0.5"/>
+          <site site="p2" capstan="0.3"/><site site="s1"/>
+        </spatial>
+        {second_ten}
+      </tendon>
+      <actuator><motor tendon="rope"/></actuator>
+    </mujoco>
+    """
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(jacobian=("dense", "sparse"), solver=("CG", "Newton"), omitted=(0, 1, 2))
+  def test_capstan_put_data_partial_block(self, jacobian, solver, omitted):
+    """put_data packs partial capstan blocks without padding so solve matches C."""
+    xml = self._capstan_partial_block_xml(jacobian, solver, omitted, full_second=True)
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjd = mujoco.MjData(mjm)
+    mjd.qpos[9] = -0.15
+    mjd.qvel[6:9] = [0.6, -0.5, 0.8]
+    mjd.qvel[9:11] = [0.5, -0.4]
+    mjd.ctrl[0] = -8.0
+    mujoco.mj_forward(mjm, mjd)
+    cap_rows = np.flatnonzero(mjd.efc_type[: mjd.nefc] == int(types.ConstraintType.FRICTION_CAPSTAN))
+    self.assertEqual(cap_rows.size, 4)  # 2/3 partial + 2/2 full
+    self.assertNotIn(omitted, set(mjd.efc_id[cap_rows].tolist()))
+    self.assertGreater(mjd.ncon, 0)
+    self.assertGreater(mjd.nl, 0)
+
+    with self.assertRaisesRegex(ValueError, "njmax overflow"):
+      mjwarp.put_data(mjm, mjd, nworld=2, njmax=int(mjd.nefc) - 1)
+
+    m = mjwarp.put_model(mjm)
+    d = mjwarp.put_data(mjm, mjd, nworld=2, njmax=int(mjd.nefc))
+    self.assertEqual((int(d.nf.numpy()[0]), int(d.nefc.numpy()[0])), (int(mjd.nf), int(mjd.nefc)))
+    adr0, adr1 = d.capblock_efcadr.numpy()[1].tolist()
+    self.assertEqual(adr1, adr0 + 2)
+    self.assertEqual(d.capblock_num.numpy()[1].tolist(), [2, 2])
+    kept = [k for k in range(3) if k != omitted]
+    np.testing.assert_array_equal(d.efc.type.numpy()[0, adr0 : adr0 + 2], int(types.ConstraintType.FRICTION_CAPSTAN))
+    np.testing.assert_array_equal(d.efc.id.numpy()[0, adr0 : adr0 + 2], kept)
+    if mjd.nisland > 0:
+      self.assertEqual(int(d.island_nefc.numpy()[0, : mjd.nisland].sum()), int(mjd.island_nefc[: mjd.nisland].sum()))
+      self.assertEqual(int(d.island_nf.numpy()[0, : mjd.nisland].sum()), int(mjd.island_nf[: mjd.nisland].sum()))
+
+    d.efc.force.zero_()
+    d.qacc.zero_()
+    mjwarp.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy()[1], mjd.qacc, rtol=1e-3, atol=1e-3)
+    efc_f = d.efc.force.numpy()[1]
+    c_by_id = {int(mjd.efc_id[r]): float(mjd.efc_force[r]) for r in cap_rows}
+    for idx, k in enumerate(kept):
+      self.assertGreater(abs(c_by_id[k]), 0.1)
+      self.assertAlmostEqual(float(efc_f[adr0 + idx]), c_by_id[k], delta=5e-3)
+
+    if omitted == 0 and solver == "Newton":
+      mjm_z = mujoco.MjModel.from_xml_string(self._capstan_partial_block_xml(jacobian, solver, 2))
+      mjm_z.wrap_capstan[1] = 0.0
+      mjd_z = mujoco.MjData(mjm_z)
+      mjd_z.qpos[9], mjd_z.qvel[6:9], mjd_z.ctrl[0] = -0.15, [0.6, -0.5, 0.8], -8.0
+      mujoco.mj_forward(mjm_z, mjd_z)
+      dz = mjwarp.put_data(mjm_z, mjd_z)
+      dz.efc.force.zero_()
+      dz.qacc.zero_()
+      mjwarp.solve(mjwarp.put_model(mjm_z), dz)
+      np.testing.assert_allclose(dz.qacc.numpy()[0], mjd_z.qacc, rtol=1e-3, atol=1e-3)
+
+    mjd_out = mujoco.MjData(mjm)
+    mjwarp.get_data_into(mjd_out, mjm, d, world_id=1)
+    self.assertEqual((mjd_out.nefc, mjd_out.nf), (int(mjd.nefc), int(mjd.nf)))
 
 
 if __name__ == "__main__":
