@@ -30,36 +30,7 @@ from mujoco_warp._src import diff
 from mujoco_warp._src import forward
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import forward as forward_bwd
-from mujoco_warp._src.backward.types import SavedKinematics
-from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import OverflowType
-
-
-def _contexts(tape: wp.Tape):
-  return {id(s.context): s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedStep, SavedKinematics))}
-
-
-def _slider(nworld, integrator="Euler"):
-  """Creates a slider with analytical rollout derivatives and heterogeneous worlds."""
-  mjm, _, m, d = test_data.fixture(
-    xml=f"""
-    <mujoco>
-      <option timestep=".1" gravity="0 0 0" solver="Newton" integrator="{integrator}"/>
-      <worldbody>
-        <body><joint name="slide" type="slide" axis="1 0 0"/>
-          <geom size=".1" mass="2" contype="0" conaffinity="0"/><site pos=".1 .2 .3"/>
-        </body>
-      </worldbody>
-      <actuator><motor joint="slide"/></actuator>
-    </mujoco>
-    """,
-    nworld=nworld,
-    nconmax=0,
-    njmax=0,
-  )
-  d.qvel.assign(np.array([[0.2], [-0.3]], np.float32)[:nworld])
-  d.ctrl.assign(np.array([[0.4], [-0.6]], np.float32)[:nworld])
-  return mjm, m, d
 
 
 def _arrays(obj):
@@ -408,38 +379,6 @@ class ForwardTest(parameterized.TestCase):
     self.assertIs(testspeed._FUNCS["fwd_kinematics"], mjw.fwd_kinematics)
     self.assertEqual(testspeed._FUNCTION.default, "step")
 
-  @parameterized.product(nworld=(1, 2), shared=(False, True))
-  def test_held_wrench(self, nworld, shared):
-    """A copied wrench contributes once per step and once through a direct output loss."""
-    mjm, m, d = _slider(nworld)
-    mid, out = (mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2))
-    if shared:
-      mid.xfrc_applied = d.xfrc_applied
-    with wp.Tape() as tape:
-      mjw.step(m, d, mid)
-      mjw.step(m, mid, out)
-    v = np.array([[0.7], [-1.1]], np.float32)[:nworld]
-    # Include the world body, whose wrench cannot affect the velocity.
-    direct = np.random.default_rng(9).normal(size=(nworld, m.nbody, 6)).astype(np.float32)
-    grads = {out.qvel: wp.array(v), out.xfrc_applied: wp.array(direct, dtype=wp.spatial_vector)}
-
-    def backward():
-      tape.zero()
-      d.xfrc_applied.grad.fill_(wp.spatial_vector(0.25))
-      tape.backward(grads=grads)
-
-    backward()
-    if wp.get_device().is_cuda:
-      with wp.ScopedCapture() as capture:
-        backward()
-      wp.capture_launch(capture.graph)
-    expected = 0.25 + direct
-    expected[:, 1, 0] += 2 * 0.1 * v[:, 0] / 2.0
-    np.testing.assert_allclose(d.xfrc_applied.grad.numpy(), expected, rtol=1e-6, atol=1e-6)
-    np.testing.assert_array_equal(out.xfrc_applied.grad.numpy(), 0.0)
-    if nworld == 2:
-      self.assertFalse(np.allclose(*d.xfrc_applied.grad.numpy()))
-
   @parameterized.parameters(1, 2)
   def test_changing_pose_seeds(self, nworld):
     """A captured backward can alternate zero and nonzero pose gradients per world."""
@@ -600,65 +539,6 @@ class ForwardTest(parameterized.TestCase):
       native.qvel[:], native.ctrl[:] = d.qvel.numpy()[0], d.ctrl.numpy()[0]
       mujoco.mj_step(mjm, native)
       np.testing.assert_allclose(out.qvel.numpy()[0], native.qvel, rtol=1e-5, atol=1e-5)
-
-  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), kinematics_first=(False, True))
-  def test_rollout(self, nworld, integrator, kinematics_first):
-    """Step and FK share scratch in either recording order and across backward calls."""
-    mjm, m, d = _slider(nworld, integrator)
-    mjw.step(m, d)  # An untaped step needs no context.
-    before = [getattr(d, name).numpy().copy() for name in ("qpos", "qvel", "ctrl")]
-    states = [d, *(mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2))]
-    for state in states[1:]:
-      state.qpos.fill_(wp.inf)
-      state.qvel.fill_(wp.inf)
-    with wp.Tape() as tape:
-      if kinematics_first:
-        mjw.fwd_kinematics(m, d)
-        (fk,) = _contexts(tape).values()
-        self.assertIsNone(fk.adj_qpos)
-      for source, target in zip(states, states[1:]):
-        mjw.step(m, source, target)
-      mjw.fwd_kinematics(m, states[-1])
-    (bc,) = _contexts(tape).values()
-    self.assertIsNone(bc.adj_qpos)
-    if kinematics_first:
-      self.assertIs(bc, fk)
-    seed = np.zeros((nworld, 1, 3), np.float32)
-    seed[:, 0, 0] = np.array([1.0, -0.7], np.float32)[:nworld]
-    seeds = {states[-1].site_xpos: wp.array(seed, dtype=wp.vec3)}
-
-    for _ in range(2):
-      tape.zero()
-      for value in (bc.adj_qpos, bc.adj_qvel, bc.res_qpos, bc.res_qvel):
-        if value is not None:
-          value.fill_(wp.inf)
-      tape.backward(grads=seeds)
-      for field, factor in ((d.qpos, 1.0), (d.qvel, 0.2), (d.ctrl, 0.015)):
-        np.testing.assert_allclose(field.grad.numpy()[:, 0], factor * seed[:, 0, 0], rtol=1e-5, atol=1e-5)
-    for name, value in zip(("qpos", "qvel", "ctrl"), before):
-      np.testing.assert_array_equal(getattr(d, name).numpy(), value)
-    for world in range(nworld):
-      native = mujoco.MjData(mjm)
-      native.qpos[:], native.qvel[:], native.ctrl[:] = [value[world] for value in before]
-      mujoco.mj_step(mjm, native, 2)
-      mujoco.mj_kinematics(mjm, native)
-      np.testing.assert_allclose(states[-1].site_xpos.numpy()[world], native.site_xpos, rtol=1e-5, atol=1e-5)
-    if nworld == 2:
-      self.assertFalse(np.allclose(*states[-1].qpos.numpy()))
-
-  def test_fk_only_recording(self):
-    """A tape containing only FK never allocates solver or dynamics buffers."""
-    _, m, d = _slider(1)
-    with wp.Tape() as tape:
-      mjw.fwd_kinematics(m, d)
-    (bc,) = _contexts(tape).values()
-    self.assertIsNone(bc.solver_ctx)
-    self.assertIsNone(bc.adj_qacc_step)
-    self.assertIsNone(bc.adj_contact_pos)
-    self.assertIsNone(bc.qpos)
-    self.assertIsNone(bc.xpos)
-    tape.backward(grads={d.site_xpos: wp.full_like(d.site_xpos, wp.vec3(1.0, 0.0, 0.0))})
-    np.testing.assert_allclose(d.qpos.grad.numpy(), 1.0, rtol=1e-5, atol=1e-5)
 
   def test_public_api(self):
     self.assertIs(mjw.step.__wrapped__, forward.step)

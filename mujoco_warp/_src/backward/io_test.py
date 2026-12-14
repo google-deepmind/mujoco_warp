@@ -38,10 +38,6 @@ from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
 
 
-def _contexts(tape: wp.Tape):
-  return {id(s.context): s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedStep, SavedKinematics))}
-
-
 def _step_contexts(tape: wp.Tape) -> list[BackwardContext]:
   """Return step workspaces in forward order, skipping other tape entries."""
   steps = [step for _, step in diff.recorded_states(tape) if isinstance(step, SavedStep)]
@@ -295,6 +291,9 @@ class ContextTest(parameterized.TestCase):
         mjw.fwd_kinematics(m, out)
       first, second = _step_contexts(tape)
       self.assertIs(first, second)
+      self.assertIsNone(first.adj_qpos)
+      _, last = next(diff.recorded_states(tape))
+      self.assertIs(last.context, first)
       if capture_forward:
         self.assertIs(first, fk.context)
       return tape, first
@@ -331,6 +330,53 @@ class ContextTest(parameterized.TestCase):
       np.testing.assert_allclose(out.site_xpos.numpy()[w], native.site_xpos, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(*out.qpos.numpy()))
+
+  def test_fk_only_recording(self):
+    """A tape containing only FK never allocates solver or dynamics buffers."""
+    _, m, d = self._slider(1)
+    with wp.Tape() as tape:
+      mjw.fwd_kinematics(m, d)
+    _, fk = next(diff.recorded_states(tape))
+    bc = fk.context
+    self.assertIsNone(bc.solver_ctx)
+    self.assertIsNone(bc.adj_qacc_step)
+    self.assertIsNone(bc.adj_contact_pos)
+    self.assertIsNone(bc.qpos)
+    self.assertIsNone(bc.xpos)
+    tape.backward(grads={d.site_xpos: wp.full_like(d.site_xpos, wp.vec3(1.0, 0.0, 0.0))})
+    np.testing.assert_allclose(d.qpos.grad.numpy(), 1.0, rtol=1e-5, atol=1e-5)
+
+  @parameterized.product(nworld=(1, 2), shared=(False, True))
+  def test_held_wrench(self, nworld, shared):
+    """A copied wrench contributes once per step and once through a direct output loss."""
+    mjm, m, d = self._slider(nworld)
+    mid, out = (mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2))
+    if shared:
+      mid.xfrc_applied = d.xfrc_applied
+    with wp.Tape() as tape:
+      mjw.step(m, d, mid)
+      mjw.step(m, mid, out)
+    v = np.array([[0.7], [-1.1]], np.float32)[:nworld]
+    # Include the world body, whose wrench cannot affect the velocity.
+    direct = np.random.default_rng(9).normal(size=(nworld, m.nbody, 6)).astype(np.float32)
+    grads = {out.qvel: wp.array(v), out.xfrc_applied: wp.array(direct, dtype=wp.spatial_vector)}
+
+    def backward():
+      tape.zero()
+      d.xfrc_applied.grad.fill_(wp.spatial_vector(0.25))
+      tape.backward(grads=grads)
+
+    backward()
+    if wp.get_device().is_cuda:
+      with wp.ScopedCapture() as capture:
+        backward()
+      wp.capture_launch(capture.graph)
+    expected = 0.25 + direct
+    expected[:, 1, 0] += 2 * 0.1 * v[:, 0] / 2.0
+    np.testing.assert_allclose(d.xfrc_applied.grad.numpy(), expected, rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(out.xfrc_applied.grad.numpy(), 0.0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.xfrc_applied.grad.numpy()))
 
   def test_interleaved_contexts(self):
     """Share scratch only when both model and batch layout agree."""
@@ -421,11 +467,11 @@ class ContextTest(parameterized.TestCase):
     out = mjw.make_data(mjm, nconmax=0, njmax=0)
     with wp.Tape() as first:
       mjw.step(m, d, out)
-    (workspace,) = _contexts(first).values()
+    (workspace,) = _step_contexts(first)
     reference = weakref.ref(workspace)
     with wp.Tape() as second:
       mjw.step(m, d, out)
-    (other,) = _contexts(second).values()
+    (other,) = _step_contexts(second)
     self.assertIsNot(workspace, other)
     first.reset()
     del workspace
@@ -433,7 +479,7 @@ class ContextTest(parameterized.TestCase):
     self.assertIsNone(reference())
     with first:
       mjw.step(m, d, out)
-    (fresh,) = _contexts(first).values()
+    (fresh,) = _step_contexts(first)
     self.assertIsNot(fresh, other)
 
   @parameterized.parameters(1, 2)
@@ -460,7 +506,8 @@ class ContextTest(parameterized.TestCase):
     d.ten_length.fill_(wp.inf)
     with wp.Tape() as tape:
       mjw.fwd_kinematics(m, d)
-    (bc,) = _contexts(tape).values()
+    _, fk = next(diff.recorded_states(tape))
+    bc = fk.context
     self.assertIsNone(bc.solver_ctx)
     self.assertIsNone(bc.adj_qacc_step)
     self.assertIsNone(bc.kinematic_res_dof)
