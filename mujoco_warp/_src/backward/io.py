@@ -326,11 +326,18 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
     bc.adj_cinert = _empty(d.cinert)
     bc.adj_cfrc_body = _empty(d.cfrc_int)
 
-  prepare_kinematics(m, d, bc)
+  # Fused RNE writes into joint coordinates. Tendons, flexes and staged
+  # geometry replay can still need the pose projection buffers.
+  fused = smooth_bwd.use_fused_rne(m, bc.model_info)
+  if not fused or m.ntendon or m.nflex or bc.adj_contact_pos is not None:
+    prepare_kinematics(m, d, bc)
+  if bc.adj_contact_pos is not None or not fused:
+    bc.res_geom_xpos = _empty(d.geom_xpos)
+    bc.res_geom_xquat = _empty(d.geom_xquat)
+  if fused:
+    return
   bc.adj_cdof_dot = _empty(d.cdof_dot)
   bc.adj_cvel = _empty(d.cvel)
-  bc.res_geom_xpos = _empty(d.geom_xpos)
-  bc.res_geom_xquat = _empty(d.geom_xquat)
   bc.smooth_children = _empty(d.cvel) if m.nbody > smooth.WORLD_SUM_BLOCK else None
 
 

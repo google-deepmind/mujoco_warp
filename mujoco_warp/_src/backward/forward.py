@@ -603,6 +603,7 @@ def _model_info(m: Model) -> ModelInfo:
 
   reference = weakref.ref(m, lambda _: _MODEL_CACHE.pop(key, None))
   info = ModelInfo(reference, frozenset(unsupported_parameters), actuator)
+  info = smooth_bwd.rne_indices(m, info)
   _MODEL_CACHE[key] = info
   return info
 
@@ -722,7 +723,8 @@ def _write_state(
   next_qvel_grad_out: wp.array2d[float],
 ):
   w, i = wp.tid()
-  # Subtract the constraint and inverse dynamics residuals once per input.
+  # adj_* already includes the IFT sign for fused RNE. Apply the minus
+  # sign for constraint and staged RNE terms here, once per input.
   next_qpos_grad_out[w, i] = 0.0
   qpos_grad_out[w, i] += adj_qpos[w, i] - res_qpos[w, i]
   if i < adj_qvel.shape[1]:

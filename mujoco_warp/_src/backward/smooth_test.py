@@ -24,6 +24,7 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
+from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 
@@ -369,6 +370,168 @@ class SmoothAdjointTest(parameterized.TestCase):
       if nworld == 2:
         self.assertFalse(np.allclose(*actual))
 
+  @parameterized.product(nworld=(1, 3), groups=(1, 34))
+  def test_rne_attached_bodies(self, nworld, groups):
+    """Check joint and wrench VJPs across fixed supports, welds and two-axis joints."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".005" integrator="implicitfast"><flag contact="disable"/></option>
+        <default><joint damping=".2" armature=".1"/><geom size=".04" mass=".3"/></default>
+        <worldbody>
+          <replicate count="{groups}" offset=".6 0 0">
+            <body pos=".1 .2 .3">
+              <geom/>
+              <body gravcomp=".2">
+                <joint axis="1 0 0"/>
+                <joint axis="0 0 1" pos=".06 .04 0"/>
+                <geom pos=".05 0 0"/>
+                <body pos=".1 .03 0" gravcomp=".6">
+                  <geom pos=".02 0 0"/>
+                  <body pos=".1 0 0"><geom mass="0"/></body>
+                  <body pos=".04 .1 0">
+                    <joint type="slide" axis="1 0 0"/>
+                    <geom/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      qpos_noise=0.3,
+      qvel_noise=0.2,
+    )
+    rng = np.random.default_rng(20)
+    d.xfrc_applied.assign(rng.normal(size=(nworld, m.nbody, 6), scale=0.15).astype(np.float32))
+    inputs = d.qpos, d.qvel, d.qfrc_applied, d.xfrc_applied
+    values = [a.numpy().astype(float) for a in inputs]
+    seed = rng.standard_normal(d.qvel.shape).astype(np.float32)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    _, record = next(diff.recorded_states(tape))
+    # Only the fused rule reconstructs the derivatives of the motion axes.
+    self.assertIs(record.d_bwd.cdof_dot, out.cdof_dot)
+    if d.qpos.device.is_cuda:
+      out.cdof_dot.fill_(wp.nan)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    self.assertEqual(smooth_bwd.use_fused_rne(m, record.context.model_info), d.qpos.device.is_cuda)
+    gradients = [a.grad.numpy().astype(float) for a in inputs]
+
+    for w in range(nworld):
+      for field in range(len(inputs)):
+        direction = rng.standard_normal(values[field][w].shape)
+        losses = []
+        for step in (1e-6, -1e-6):
+          mujoco.mj_resetData(mjm, mjd)
+          state = mjd.qpos, mjd.qvel, mjd.qfrc_applied, mjd.xfrc_applied
+          for a, x in zip(state, values):
+            a[:] = x[w]
+          state[field][:] += step * direction
+          mujoco.mj_step(mjm, mjd)
+          losses.append(mjd.qvel @ seed[w])
+        expected = (losses[0] - losses[1]) / 2e-6
+        np.testing.assert_allclose(np.sum(gradients[field][w] * direction), expected, rtol=1e-5, atol=1e-5)
+
+  @parameterized.parameters((8, True), (32, True), (32, False))
+  def test_rne_weld_groups(self, njoint, concentrated):
+    """The same welded mass can sit on one slider or be distributed over all of them."""
+    welded = "<body><geom/></body>"
+    counts = [64] + [0] * (njoint - 1) if concentrated else [64 // njoint] * njoint
+    bodies = [f'<body><joint type="slide"/><geom/>{welded * n}</body>' for n in counts]
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".004" gravity="0 0 0"><flag contact="disable"/></option>
+        <default><geom size=".01" mass=".25"/></default>
+        <worldbody>{"".join(bodies)}</worldbody>
+      </mujoco>
+      """,
+      nconmax=0,
+      njmax=0,
+    )
+    m.body_mass.requires_grad = True
+    d.qfrc_applied.fill_(1.0)
+    out = mjw.make_data(mjm, nconmax=0, njmax=0)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    fused = d.qpos.device.is_cuda and (njoint == 8 or not concentrated)
+    self.assertEqual(smooth_bwd.use_fused_rne(m, forward_bwd._model_info(m)), fused)
+    mass = mjm.body_subtreemass[mjm.dof_bodyid]
+    np.testing.assert_allclose(d.qfrc_applied.grad.numpy()[0], 0.004 / mass, rtol=1e-5)
+    expected = np.repeat(-0.004 / mass**2, np.array(counts) + 1)
+    np.testing.assert_allclose(m.body_mass.grad.numpy()[0, 1:], expected, rtol=1e-5)
+
+  @parameterized.parameters((6, 9), (11, 9), (60, 1))
+  def test_rne_shared_reduction(self, branches, depth):
+    """Branches in different warps must see the same partial forces at each round."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("Requires multiple warps in a block.")
+    link = '<body pos=".05 0 .03"><joint axis=".8 -.4 .9" damping=".02" armature=".1"/><geom size=".02" mass=".4"/>'
+    chain = link * depth + "</body>" * depth
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="implicitfast"><flag contact="disable"/></option>
+        <worldbody><body><joint armature=".1"/><geom size=".03" mass=".5"/>{chain * branches}</body></worldbody>
+      </mujoco>
+      """,
+      nworld=1024,
+      nconmax=0,
+      njmax=0,
+      qpos_noise=0.15,
+      qvel_noise=0.3,
+    )
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    d.qfrc_applied.requires_grad = True
+    d.xfrc_applied.requires_grad = True
+    bc = io_bwd.create_context(m, d, model_info=forward_bwd._model_info(m))
+    self.assertTrue(smooth_bwd.use_fused_rne(m, bc.model_info))
+    self.assertGreater(bc.model_info.rne_axis.size, 32)
+    rng = np.random.default_rng(51)
+    for x in (bc.lam, bc.qacc_delta, bc.adj_efc_Ma, d.qacc):
+      x.assign(rng.standard_normal(size=x.shape, dtype=np.float32))
+
+    # Hold every input fixed, including the two solves' outputs. This isolates
+    # shared-memory reuse from the summation order of sparse factorization.
+    outputs = (bc.adj_qpos, bc.adj_qvel, d.qfrc_applied.grad, d.xfrc_applied.grad)
+
+    def run_fused_rne():
+      for x in outputs:
+        x.zero_()
+      smooth_bwd._rne_backward_fused(m, d, d, bc)
+
+    run_fused_rne()
+    expected = [x.numpy().copy() for x in outputs]
+    # The staged calculation sums individual descendants without reusing
+    # partial sums. It supplies an independent reference for each joint.
+    staged = io_bwd.create_context(m, d)
+    staged.res_qpos.zero_()
+    staged.res_qvel.zero_()
+    staged.lam = bc.lam
+    staged.adj_efc_Ma = bc.adj_efc_Ma
+    staged.qacc_delta = bc.qacc_delta
+    smooth_bwd._rne_backward(m, d, staged, uses_velocity_solve=True)
+    # A rotation of the entire model about gravity leaves the contraction
+    # invariant. Check that identity exactly, avoiding cancellation in the
+    # staged projection of the root.
+    np.testing.assert_array_equal(expected[0][:, 0], 0.0)
+    np.testing.assert_allclose(expected[0][:, 1:], -staged.res_qpos.numpy()[:, 1:], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(expected[1], -staged.res_qvel.numpy(), rtol=1e-5, atol=1e-5)
+    with wp.ScopedCapture() as capture:
+      run_fused_rne()
+    for _ in range(8):
+      wp.capture_launch(capture.graph)
+      for x, value in zip(outputs, expected):
+        np.testing.assert_array_equal(x.numpy(), value)
+
   @parameterized.product(nworld=(1, 2, 3), extra=(0, 30))
   def test_free_base_rne(self, nworld, extra):
     """Free rotation includes off-center inertias, gravity, an applied wrench and the mass term."""
@@ -421,6 +584,24 @@ class SmoothAdjointTest(parameterized.TestCase):
     bc.qacc_delta.assign(v)
     smooth_bwd._rne_backward(m, d, bc, uses_velocity_solve=True)
     actual = bc.res_qpos.numpy() - 0.25
+    if d.qpos.device.is_cuda:
+      # Check the tiled projection against the staged pullback at exactly the
+      # same acceleration, then check the contraction against CPU dynamics.
+      d.qfrc_applied.requires_grad = True
+      d.xfrc_applied.requires_grad = True
+      smooth_bwd._applied_force_backward(m, d, d, bc.lam)
+      force_bar = d.xfrc_applied.grad.numpy().copy()
+      d.qfrc_applied.grad.zero_()
+      d.xfrc_applied.grad.zero_()
+      bc.model_info = forward_bwd._model_info(m)
+      bc.adj_qpos.zero_()
+      bc.adj_qvel.zero_()
+      smooth_bwd._rne_backward_fused(m, d, d, bc)
+      np.testing.assert_allclose(bc.adj_qpos.numpy(), -actual, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(bc.adj_qvel.numpy(), -bc.res_qvel.numpy(), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(d.xfrc_applied.grad.numpy(), force_bar, rtol=1e-5, atol=1e-5)
+      np.testing.assert_array_equal(d.qfrc_applied.grad.numpy(), lam)
+      actual = -bc.adj_qpos.numpy()
     np.testing.assert_array_equal(actual[:, :3], 0.0)
     qpos, qvel = d.qpos.numpy().astype(float), d.qvel.numpy()
     native = mujoco.MjData(mjm)
@@ -561,9 +742,10 @@ class InertialParameterTest(parameterized.TestCase):
 
   @parameterized.product(worlds=((1, 1), (2, 1), (2, 2)), case=(("Euler", "hinge"), ("implicitfast", "free")))
   def test_inertial_parameters(self, worlds, case):
+    """Check shared and per-world inertial parameters on joint and welded bodies."""
     nworld, model_worlds = worlds
     integrator, joint = case
-    names = ("body_inertia", "body_ipos", "body_iquat")
+    names = ("body_mass", "body_inertia", "body_ipos", "body_iquat")
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -577,6 +759,9 @@ class InertialParameterTest(parameterized.TestCase):
               <joint type="ball" damping=".2" armature=".02"/>
               <inertial pos="-.1 .05 .07" mass=".6" diaginertia=".04 .06 .07" euler="-9 31 7"/>
               <geom size=".1" contype="0" conaffinity="0"/>
+              <body pos=".2 .1 -.1" gravcomp=".3">
+                <inertial pos="-.03 .08 .04" mass=".2" diaginertia=".01 .02 .025" euler="5 3 11"/>
+              </body>
             </body>
           </body>
         </worldbody>
@@ -585,18 +770,21 @@ class InertialParameterTest(parameterized.TestCase):
       nworld=nworld,
       nconmax=0,
       njmax=0,
-      batch_sizes={name: model_worlds for name in names},
+      batch_sizes={name: model_worlds for name in (*names, "body_subtreemass")},
     )
     rng = np.random.default_rng(23)
-    qpos = d.qpos.numpy()
+    qpos = d.qpos.numpy().copy()
     for world in range(nworld):
       position = qpos[world].astype(float)
       mujoco.mj_integratePos(mjm, position, rng.normal(size=m.nv), 0.2)
       qpos[world] = position
     d.qpos.assign(qpos)
-    d.qvel.assign(rng.normal(size=d.qvel.shape).astype(np.float32) * 3)
+    qvel = rng.normal(size=d.qvel.shape).astype(np.float32) * 3
+    d.qvel.assign(qvel)
+    wrench = rng.normal(size=(nworld, m.nbody, 6)).astype(np.float32)
+    d.xfrc_applied.assign(wrench)
     for name in names:
-      field = getattr(m, name)
+      field = vars(m)[name]
       if model_worlds == 2:
         values = field.numpy()
         if name == "body_iquat":
@@ -608,15 +796,17 @@ class InertialParameterTest(parameterized.TestCase):
           values[1] *= 1.2
         field.assign(values)
       field.requires_grad = True
-    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
-    out.qvel.fill_(wp.inf)
+    mjw.set_const(m, d, groups=mjw.SetConstGroup.FIXED)
     seed = rng.normal(size=d.qvel.shape).astype(np.float32)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
     for name in names:
-      getattr(m, name).grad.fill_(0.125)
+      vars(m)[name].grad.fill_(0.125)
     tape.backward(grads={out.qvel: wp.array(seed)})
-    parameters = {name: getattr(m, name).numpy().astype(float) for name in names}
+    _, record = next(diff.recorded_states(tape))
+    self.assertEqual(smooth_bwd.use_fused_rne(m, record.context.model_info), d.qpos.device.is_cuda)
+    parameters = {name: vars(m)[name].numpy().astype(float) for name in names}
 
     def reference(check_forward=False):
       loss = 0.0
@@ -625,7 +815,8 @@ class InertialParameterTest(parameterized.TestCase):
           getattr(mjm, name)[:] = parameters[name][world % model_worlds]
         native = mujoco.MjData(mjm)
         mujoco.mj_setConst(mjm, native)
-        native.qpos[:], native.qvel[:] = qpos[world], d.qvel.numpy()[world]
+        native.qpos[:], native.qvel[:] = qpos[world], qvel[world]
+        native.xfrc_applied[:] = wrench[world]
         mujoco.mj_step(mjm, native)
         if check_forward:
           np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
@@ -634,26 +825,26 @@ class InertialParameterTest(parameterized.TestCase):
 
     reference(check_forward=True)
     for name in names:
-      actual = getattr(m, name).grad.numpy() - 0.125
+      actual = vars(m)[name].grad.numpy() - 0.125
       self.assertGreater(np.linalg.norm(actual[:, 1:]), 1e-5)
       for batch in range(model_worlds):
         for body in range(1, m.nbody):
           original = parameters[name][batch, body].copy()
-          for direction in np.eye(3):
+          for direction in np.eye(1 if name == "body_mass" else 3):
             values, perturbed = [], []
             for sign in (-1, 1):
               value = original.copy()
               if name == "body_iquat":
                 mujoco.mju_quatIntegrate(value, direction, sign * 1e-5)
               else:
-                value += sign * 1e-5 * direction
+                value += sign * 1e-5 * direction.reshape(value.shape)
               parameters[name][batch, body] = value
               perturbed.append(value)
               values.append(reference())
             parameters[name][batch, body] = original
             tangent = (perturbed[1] - perturbed[0]) / 2e-5
             np.testing.assert_allclose(
-              actual[batch, body] @ tangent,
+              np.sum(actual[batch, body] * tangent),
               (values[1] - values[0]) / 2e-5,
               rtol=2e-4,
               atol=2e-5,

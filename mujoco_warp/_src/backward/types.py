@@ -108,15 +108,34 @@ class CollisionBackwardContext:
 class ModelInfo:
   """Model indices shared by backward passes.
 
+  The fused recursive Newton-Euler (RNE) kernel assigns one lane to each joint axis.
+  A free joint uses three lanes for its angular and linear motion.
+
   Attributes:
     m_ref: weak reference to the model that owns the indices
     limitations: parameter gradients unavailable with this mass matrix layout
     actuator: servo id per joint, -1 if unactuated              (njnt,)
+    rne_axis: body id, dof id, qpos address and rotation axis   (nlane, 4)
+    rne_parent: previous lane toward the root, -1 if none       (nlane,)
+    rne_reduction: source lane for each force reduction round   (nround, nlane)
+    rne_shared_rounds: number of rounds read by other lanes
+    rne_weldadr: offsets into rne_weldid for each body          (nbody + 1,)
+    rne_weldid: moving bodies grouped by their joint body       (nmoving,)
+    rne_has_ball: whether the model has ball joints
+    rne_multi: whether a body has multiple scalar joints
   """
 
   m_ref: weakref.ReferenceType[Model]
   limitations: frozenset[str]
   actuator: array("njnt", int) = None
+  rne_axis: array("*", wp.vec4i) = None
+  rne_parent: array("*", int) = None
+  rne_reduction: array("*", "*", int) = None
+  rne_shared_rounds: int = 0
+  rne_weldadr: array("*", int) = None
+  rne_weldid: array("*", int) = None
+  rne_has_ball: bool = False
+  rne_multi: bool = False
 
 
 @dataclasses.dataclass
@@ -125,7 +144,7 @@ class BackwardContext:
 
   Steps with the same model and batch layout share these arrays on a tape. The first
   backward pass allocates the arrays it needs. The gradient update adds adj_qpos - res_qpos
-  and adj_qvel - res_qvel.
+  and adj_qvel - res_qvel. Fused RNE accumulates directly into adj_qpos and adj_qvel.
 
   Attributes:
     adj_qpos: position cotangent                                (nworld, nq)

@@ -14,8 +14,10 @@
 # ==============================================================================
 """Adjoints for rigid-body kinematics and smooth dynamics."""
 
+import dataclasses
 from math import lcm
 
+import numpy as np
 import warp as wp
 
 from mujoco_warp._src import derivative
@@ -27,6 +29,7 @@ from mujoco_warp._src import util_misc
 from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import ModelInfo
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import Data
@@ -42,7 +45,6 @@ from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import tile_sync
 
-# Adjoint reductions use unordered atomics; deterministic backward execution is deferred.
 wp.set_module_options({"enable_backward": True})
 
 
@@ -824,9 +826,446 @@ def _rne_contract(
   return wp.dot(_rne_body_force(ci, cv, ca), force_bar) + wp.dot(math.inert_vec(ci, mass_ca), mass_force_bar)
 
 
+def rne_indices(m: Model, info: ModelInfo) -> ModelInfo:
+  """Assign one lane per joint axis and group bodies sharing a rigid motion."""
+  if not m.body_parentid.device.is_cuda:
+    return info
+  joint_type = m.jnt_type.numpy()
+  # A free joint folds its translation into its three rotation lanes.
+  size = m.nv - 3 * int(np.count_nonzero(joint_type == JointType.FREE))
+  if not size or size > 128:
+    return info
+  joint_count = m.body_jntnum.numpy()
+  ball = joint_type == JointType.BALL
+  if np.any(ball & (joint_count[m.jnt_bodyid.numpy()] > 1)):
+    return info
+
+  lanes = 1 << (size - 1).bit_length()
+  parent = m.body_parentid.numpy()
+  weld = m.body_weldid.numpy()
+  subtreenum = m.body_subtreenum.numpy()
+  qposadr = m.jnt_qposadr.numpy()
+  dofadr = m.jnt_dofadr.numpy()
+  jointadr = m.body_jntadr.numpy()
+
+  # Each lane follows the previous axis. The last lane of a body owns
+  # its complete motion, including all the joints on that body.
+  owner = np.full(m.nbody, -1, dtype=np.int32)
+  axes = np.zeros((lanes, 4), dtype=np.int32)
+  axes[:, 1:] = -1
+  previous = np.full(lanes, -1, dtype=np.int32)
+  lane = 0
+  for body in np.flatnonzero(joint_count):
+    prev = owner[weld[parent[body]]]
+    for j in range(jointadr[body], jointadr[body] + joint_count[body]):
+      offset = 3 if joint_type[j] == JointType.FREE else 0
+      rotation = bool(offset or ball[j])
+      for i in range(3 if rotation else 1):
+        axes[lane] = body, dofadr[j] + offset + i, qposadr[j] + offset, i if rotation else -1
+        previous[lane] = prev
+        prev = lane
+        lane += 1
+    owner[body] = prev
+
+  # Descendant axes are contiguous. Skip this body's own lanes, then
+  # append the next partial sum in each round until the subtree is covered.
+  bodies = axes[:size, 0]
+  cursor = np.searchsorted(bodies, bodies, side="right")
+  end = np.searchsorted(bodies, bodies + subtreenum[bodies])
+  rounds = []
+  completed = np.zeros(lanes, dtype=np.int32)
+  shared_rounds = 0
+  while np.any(cursor < end):
+    source = np.full(lanes, -1, dtype=np.int32)
+    active = np.flatnonzero(cursor < end)
+    source[active] = owner[bodies[cursor[active]]]
+    rounds.append(source)
+    # Track the last update another lane will need. After that round,
+    # a parent can finish adding its children in registers.
+    shared_rounds = max(shared_rounds, int(completed[source[active]].max()))
+    completed[active] += 1
+    cursor[active] = cursor[source[active]]
+
+  # World-fixed bodies contribute no joint force. A moving weld group
+  # shares its axes but keeps a separate inertia and wrench for each body.
+  device = m.body_parentid.device
+  moving = np.flatnonzero(weld)
+  weldadr, weldid = None, None
+  if np.any(weld[moving] != moving):
+    ids = moving[np.argsort(weld[moving], kind="stable")]
+    counts = np.bincount(weld[ids], minlength=m.nbody)
+    # When a world fills a warp, one large weld group can leave most lanes
+    # idle. Use body tiles if one lane would process over half a full tile
+    # and over half the model's bodies by itself.
+    if lanes >= 32 and 2 * counts.max() > max(m.nbody, smooth.WORLD_SUM_BLOCK):
+      return info
+    weldadr = wp.array(np.cumsum(np.r_[0, counts], dtype=np.int32), device=device)
+    weldid = wp.array(ids.astype(np.int32), device=device)
+
+  return dataclasses.replace(
+    info,
+    rne_axis=wp.array(axes, dtype=wp.vec4i, device=device),
+    rne_parent=wp.array(previous, device=device),
+    rne_reduction=wp.array(np.asarray(rounds, dtype=np.int32).reshape((-1, lanes)), device=device),
+    rne_shared_rounds=shared_rounds,
+    rne_weldadr=weldadr,
+    rne_weldid=weldid,
+    rne_has_ball=bool(np.any(ball)),
+    rne_multi=bool(np.any(joint_count > 1)),
+  )
+
+
+def use_fused_rne(m: Model, info: ModelInfo | None) -> bool:
+  """Whether RNE can project directly onto joint axes without mocap pose buffers."""
+  return info is not None and info.rne_axis is not None and not m.nmocap
+
+
 def inertial_parameters(m: Model) -> tuple[wp.array, ...]:
   """Model fields differentiated through the body's spatial inertia and inertial frame."""
   return m.body_mass, m.body_inertia, m.body_ipos, m.body_iquat
+
+
+@wp.func
+def _translation(values: wp.array2d[float], worldid: int, start: int):
+  return wp.spatial_vector(wp.vec3(), wp.vec3(values[worldid, start], values[worldid, start + 1], values[worldid, start + 2]))
+
+
+@wp.func
+def _axis_vjp(
+  # In:
+  axis: wp.spatial_vector,
+  axis_dot: wp.spatial_vector,
+  velocity: wp.spatial_vector,
+  parent_velocity: wp.spatial_vector,
+  parent_acc: wp.spatial_vector,
+  parent_lam: wp.spatial_vector,
+  parent_rhs: wp.spatial_vector,
+  parent_delta: wp.spatial_vector,
+  acc_bar: wp.spatial_vector,
+  force: wp.spatial_vector,
+  mass_force: wp.spatial_vector,
+  delta_bar: wp.spatial_vector,
+  velocity_bar: wp.vec3,
+  torque: wp.vec3,
+  rotating: bool,
+) -> tuple[float, float]:
+  """Project subtree derivatives on the joint's motion subspace.
+
+  In a frame attached to this joint the subtree is fixed. Moving the joint
+  transforms the incoming spatial vectors by the inverse motion. For
+  instance the acceleration variation is parent_acc x S + parent_velocity x Sdot.
+  Quaternion axes also rotate together, so the velocity variation uses the
+  velocity after the joint.
+  """
+  spin = math.motion_cross(velocity, axis) if rotating else axis_dot
+  dv = wp.dot(wp.spatial_top(axis), velocity_bar) + wp.dot(axis_dot + spin, acc_bar)
+  dq = wp.dot(wp.spatial_top(axis_dot), velocity_bar) + wp.dot(wp.spatial_top(axis), torque)
+  dq += wp.dot(math.motion_cross(parent_acc, axis) + math.motion_cross(parent_velocity, axis_dot), acc_bar)
+  dq += wp.dot(math.motion_cross(parent_lam, axis), force)
+  dq -= wp.dot(math.motion_cross(parent_rhs, axis), mass_force)
+  dq += wp.dot(math.motion_cross(parent_delta, axis), delta_bar)
+  return dq, dv
+
+
+@cache_kernel
+def _rne_vjp_fused(
+  lanes: int,
+  has_ball: bool,
+  rounds: int,
+  shared_rounds: int,
+  welded: bool,
+  multi: bool,
+  store_body_grads: bool,
+):
+  """Reverse Newton-Euler dynamics, integration mass and external loads together.
+
+  Each lane forms its body's motion from the ancestor axes and projects
+  the accumulated forces onto its joint. Small models share a warp across
+  worlds, with disjoint ranges in the shared tiles.
+  """
+  block = max(32, lanes)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, cuda_max_registers=128)
+  def kernel(
+    # Model:
+    opt_gravity: wp.array[wp.vec3],
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_gravcomp: wp.array2d[float],
+    # Data in:
+    qpos_in: wp.array2d[float],
+    qvel_in: wp.array2d[float],
+    xfrc_applied_in: wp.array2d[wp.spatial_vector],
+    qacc_in: wp.array2d[float],
+    xipos_in: wp.array2d[wp.vec3],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cinert_in: wp.array2d[vec10],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    # In:
+    axes: wp.array[wp.vec4i],
+    parent: wp.array[int],
+    reduction: wp.array2d[int],
+    weldadr: wp.array[int],
+    weldid: wp.array[int],
+    lam: wp.array2d[float],
+    adj_efc_Ma: wp.array2d[float],
+    delta: wp.array2d[float],
+    # Out:
+    adj_qpos_out: wp.array2d[float],
+    adj_qvel_out: wp.array2d[float],
+    adj_qfrc_applied_out: wp.array2d[float],
+    adj_xfrc_applied_out: wp.array2d[wp.spatial_vector],
+    adj_cinert_out: wp.array2d[vec10],
+    adj_cfrc_body_out: wp.array2d[wp.spatial_vector],
+  ):
+    batch, tid = wp.tid()
+    lane = tid % wp.static(lanes)
+    base = tid - lane
+    world = batch * wp.static(block // lanes) + tid // wp.static(lanes)
+    # Threads past the last world still participate in all tile operations.
+    valid = world < qpos_in.shape[0]
+    worldid = wp.min(world, qpos_in.shape[0] - 1)
+    entry = axes[lane]
+    bodyid, dofid, qposadr, axis = entry[0], wp.max(entry[1], 0), entry[2], entry[3]
+    live = valid and entry[1] >= 0
+    owner = tid + 2 - axis if axis >= 0 else tid
+    free = axis >= 0 and body_dofnum[bodyid] == 6
+    # As in com_vel, use the velocity immediately before this joint
+    # to differentiate its axes. All three rotation axes share it.
+    parent_velocity = cvel_in[worldid, body_parentid[bodyid]]
+    if free:
+      parent_velocity = _translation(qvel_in, worldid, dofid - axis - 3)
+    if wp.static(multi):
+      if axis < 0 and body_dofnum[bodyid] > 1:
+        first = body_dofadr[bodyid]
+        owner = tid + first + body_dofnum[bodyid] - 1 - dofid
+        for k in range(first, dofid):
+          parent_velocity += cdof_in[worldid, k] * qvel_in[worldid, k]
+    S = wp.where(live, cdof_in[worldid, dofid], wp.spatial_vector())
+    Sdot = math.motion_cross(parent_velocity, S)
+
+    # Gather each body's acceleration and force cotangent z = sum(S_i * lambda_i).
+    # The direct mass term uses the same recursion with qacc_delta and adj_efc_Ma.
+    acc = S * qacc_in[worldid, dofid] + Sdot * qvel_in[worldid, dofid]
+    z = S * lam[worldid, dofid]
+    rhs_bar = S * adj_efc_Ma[worldid, dofid]
+    delta_acc = S * delta[worldid, dofid]
+    if live and free and axis == 0:
+      acc += _translation(qacc_in, worldid, dofid - 3)
+      z += _translation(lam, worldid, dofid - 3)
+      rhs_bar += _translation(adj_efc_Ma, worldid, dofid - 3)
+      delta_acc += _translation(delta, worldid, dofid - 3)
+    acc_tile = wp.tile_empty(shape=(block,), dtype=wp.spatial_vector, storage="shared")
+    z_tile = wp.tile_empty(shape=(block,), dtype=wp.spatial_vector, storage="shared")
+    rhs_tile = wp.tile_empty(shape=(block,), dtype=wp.spatial_vector, storage="shared")
+    delta_tile = wp.tile_empty(shape=(block,), dtype=wp.spatial_vector, storage="shared")
+    wp.tile_assign(acc_tile, wp.tile(acc, preserve_type=True))
+    wp.tile_assign(z_tile, wp.tile(z, preserve_type=True))
+    wp.tile_assign(rhs_tile, wp.tile(rhs_bar, preserve_type=True))
+    wp.tile_assign(delta_tile, wp.tile(delta_acc, preserve_type=True))
+    parent_acc, parent_lam = wp.spatial_vector(), wp.spatial_vector()
+    parent_rhs, parent_delta = wp.spatial_vector(), wp.spatial_vector()
+    ancestor = parent[lane] if live else -1
+    while ancestor >= 0:
+      parent_acc += acc_tile[base + ancestor]
+      parent_lam += z_tile[base + ancestor]
+      parent_rhs += rhs_tile[base + ancestor]
+      parent_delta += delta_tile[base + ancestor]
+      ancestor = parent[ancestor]
+    acc += parent_acc
+    z += parent_lam
+    rhs_bar += parent_rhs
+    delta_acc += parent_delta
+
+    # All three angular axes have the same incoming motion, before rotation.
+    cv = cvel_in[worldid, bodyid]
+    if free:
+      start = dofid - axis - 3
+      parent_acc = _translation(qacc_in, worldid, start)
+      parent_lam = _translation(lam, worldid, start)
+      parent_rhs = _translation(adj_efc_Ma, worldid, start)
+      parent_delta = _translation(delta, worldid, start)
+    if wp.static(has_ball):
+      if axis >= 0 and not free:
+        for k in range(owner - 2, tid):
+          parent_acc -= acc_tile[k]
+          parent_lam -= z_tile[k]
+          parent_rhs -= rhs_tile[k]
+          parent_delta -= delta_tile[k]
+
+    # Differentiate the local force contraction at fixed qacc and lambda.
+    # Welded bodies share one motion and contribute to the same joint.
+    if wp.static(welded):
+      begin = weldadr[bodyid]
+      limit = weldadr[bodyid + 1] if live else begin
+    else:
+      begin, limit = 0, 1
+    acc_bar, delta_bar = wp.spatial_vector(), wp.spatial_vector()
+    force, mass_force = wp.spatial_vector(), wp.spatial_vector()
+    velocity_bar, torque = wp.vec3(), wp.vec3()
+    for index in range(begin, limit):
+      link = weldid[index] if wp.static(welded) else bodyid
+      gravity = wp.vec3()
+      if opt_gravity:
+        gravity = opt_gravity[worldid % opt_gravity.shape[0]]
+        if body_gravcomp:
+          gravity *= 1.0 - body_gravcomp[worldid % body_gravcomp.shape[0], link]
+      ca = acc - wp.spatial_vector(wp.vec3(), gravity)
+      ci_bar, cv_bar, ca_bar, mass_ca_bar, body_force, body_mass_force = wp.grad(_rne_contract)(
+        cinert_in[worldid, link], cv, ca, delta_acc, z, -rhs_bar
+      )
+      acc_bar += ca_bar
+      delta_bar += mass_ca_bar
+      force += body_force
+      mass_force += body_mass_force
+      # A common linear velocity cancels from the inertial terms.
+      velocity_bar += wp.spatial_top(cv_bar + math.motion_cross_force(cv, ca_bar))
+      torque += wp.cross(gravity, wp.spatial_bottom(ca_bar))
+      offset = xipos_in[worldid, link] - subtree_com_in[worldid, body_rootid[link]]
+      omega = wp.spatial_top(z)
+      linear = wp.spatial_bottom(z) + wp.cross(omega, offset)
+      if live and tid == owner:
+        adj_xfrc_applied_out[worldid, link] += wp.spatial_vector(linear, omega)
+        # Only this lane has the complete body motion. Keep the local
+        # cotangents before the subtree reduction for the parameter VJPs.
+        if wp.static(store_body_grads):
+          adj_cinert_out[worldid, link] = ci_bar
+          adj_cfrc_body_out[worldid, link] = z
+      applied = xfrc_applied_in[worldid, link]
+      if not (applied == wp.spatial_vector()):
+        load = wp.spatial_top(applied)
+        tau = wp.spatial_bottom(applied)
+        force -= smooth.transform_force(load, tau, -offset)
+        torque += wp.cross(load, linear) + wp.cross(tau, omega)
+
+    # Every lane must finish its ancestor reads before any lane reuses
+    # the motion tiles for forces. tile_assign synchronizes after writing.
+    tile_sync()
+    velocity_tile = wp.tile_empty(shape=(block,), dtype=wp.vec3, storage="shared")
+    torque_tile = wp.tile_empty(shape=(block,), dtype=wp.vec3, storage="shared")
+    wp.tile_assign(acc_tile, wp.tile(acc_bar, preserve_type=True))
+    wp.tile_assign(z_tile, wp.tile(force, preserve_type=True))
+    wp.tile_assign(rhs_tile, wp.tile(mass_force, preserve_type=True))
+    wp.tile_assign(delta_tile, wp.tile(delta_bar, preserve_type=True))
+    wp.tile_assign(velocity_tile, wp.tile(velocity_bar, preserve_type=True))
+    wp.tile_assign(torque_tile, wp.tile(torque, preserve_type=True))
+    if tid != owner:
+      acc_bar = acc_tile[owner]
+      force = z_tile[owner]
+      mass_force = rhs_tile[owner]
+      delta_bar = delta_tile[owner]
+      velocity_bar = velocity_tile[owner]
+      torque = torque_tile[owner]
+    # Scatter the body derivatives to ancestor joints by summing over subtrees.
+    for r in range(wp.static(rounds)):
+      source = reduction[r, lane]
+      if source >= 0:
+        k = base + source
+        acc_bar += acc_tile[k]
+        force += z_tile[k]
+        mass_force += rhs_tile[k]
+        delta_bar += delta_tile[k]
+        velocity_bar += velocity_tile[k]
+        torque += torque_tile[k]
+      if r < wp.static(shared_rounds):
+        # A lane may still be reading another warp's previous partial sum.
+        tile_sync()
+        wp.tile_assign(acc_tile, wp.tile(acc_bar, preserve_type=True))
+        wp.tile_assign(z_tile, wp.tile(force, preserve_type=True))
+        wp.tile_assign(rhs_tile, wp.tile(mass_force, preserve_type=True))
+        wp.tile_assign(delta_tile, wp.tile(delta_bar, preserve_type=True))
+        wp.tile_assign(velocity_tile, wp.tile(velocity_bar, preserve_type=True))
+        wp.tile_assign(torque_tile, wp.tile(torque, preserve_type=True))
+
+    dq, vel_bar = _axis_vjp(
+      S,
+      Sdot,
+      cv,
+      parent_velocity,
+      parent_acc,
+      parent_lam,
+      parent_rhs,
+      parent_delta,
+      acc_bar,
+      force,
+      mass_force,
+      delta_bar,
+      velocity_bar,
+      torque,
+      axis >= 0,
+    )
+    if live:
+      adj_qvel_out[worldid, dofid] -= vel_bar
+      adj_qfrc_applied_out[worldid, dofid] += lam[worldid, dofid]
+      if free:
+        adj_qfrc_applied_out[worldid, dofid - 3] += lam[worldid, dofid - 3]
+      if axis < 0:
+        adj_qpos_out[worldid, qposadr] -= dq
+    tangent = wp.tile_empty(shape=(block,), dtype=float, storage="shared")
+    wp.tile_assign(tangent, wp.tile(dq))
+    if live and axis == 0:
+      local = wp.vec3(tangent[tid], tangent[tid + 1], tangent[tid + 2])
+      rot = wp.quat(
+        qpos_in[worldid, qposadr], qpos_in[worldid, qposadr + 1], qpos_in[worldid, qposadr + 2], qpos_in[worldid, qposadr + 3]
+      )
+      quat_bar = joint_quat_vjp(rot, local)
+      for j in range(4):
+        adj_qpos_out[worldid, qposadr + j] -= quat_bar[j]
+
+  return kernel
+
+
+def _rne_backward_fused(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext):
+  """Apply the fused inverse dynamics VJP in joint coordinates."""
+  info = bc.model_info
+  flags = m.opt.disableflags
+  gravity = None if flags & DisableBit.GRAVITY else m.opt.gravity
+  passive = (flags & (DisableBit.SPRING | DisableBit.DAMPER)) != (DisableBit.SPRING | DisableBit.DAMPER)
+  lanes = info.rne_axis.size
+  block = max(32, lanes)
+  worlds_per_block = block // lanes
+  wp.launch_tiled(
+    _rne_vjp_fused(
+      lanes,
+      info.rne_has_ball,
+      info.rne_reduction.shape[0],
+      info.rne_shared_rounds,
+      info.rne_weldid is not None,
+      info.rne_multi,
+      bc.adj_cinert is not None,
+    ),
+    dim=(d_bwd.nworld + worlds_per_block - 1) // worlds_per_block,
+    block_dim=block,
+    inputs=[
+      gravity,
+      m.body_parentid,
+      m.body_rootid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.body_gravcomp if passive else None,
+      d_bwd.qpos,
+      d_bwd.qvel,
+      d_bwd.xfrc_applied,
+      d_bwd.qacc,
+      d_bwd.xipos,
+      d_bwd.subtree_com,
+      d_bwd.cdof,
+      d_bwd.cinert,
+      d_bwd.cvel,
+      info.rne_axis,
+      info.rne_parent,
+      info.rne_reduction,
+      info.rne_weldadr,
+      info.rne_weldid,
+      bc.lam,
+      bc.adj_efc_Ma,
+      bc.qacc_delta,
+    ],
+    outputs=[bc.adj_qpos, bc.adj_qvel, d_in.qfrc_applied.grad, d_in.xfrc_applied.grad, bc.adj_cinert, bc.adj_cfrc_body],
+  )
 
 
 @wp.func
@@ -2376,16 +2815,19 @@ def smooth_backward(
 
   The integrator also contributes a direct mass derivative from
   adj_efc_Ma.T @ M @ (qacc - qacc_step), where Q.T @ adj_efc_Ma is the integration seed.
-  The RNE reverse projects these derivatives onto qpos and qvel. If needed,
-  it also returns the local spatial inertia and force cotangents for the
+  Both RNE paths project these derivatives onto qpos and qvel. If needed,
+  they also return the local spatial inertia and force cotangents for the
   separate projection onto model parameters.
   """
   _joint_forces_backward(m, d_in, d_bwd, qacc_step, bc)
   if bc.model_info is None or bc.model_info.actuator is None:
     _actuation_backward(m, d_in, d_out, d_bwd, qacc_step, bc)
 
-  _applied_force_backward(m, d_in, d_bwd, bc.lam)
-  _rne_backward(m, d_bwd, bc, uses_velocity_solve=uses_velocity_solve)
-  if m.nmocap:
-    kinematics_mocap_backward(m, d_bwd, bc)
+  if use_fused_rne(m, bc.model_info):
+    _rne_backward_fused(m, d_in, d_bwd, bc)
+  else:
+    _applied_force_backward(m, d_in, d_bwd, bc.lam)
+    _rne_backward(m, d_bwd, bc, uses_velocity_solve=uses_velocity_solve)
+    if m.nmocap:
+      kinematics_mocap_backward(m, d_bwd, bc)
   _smooth_params_backward(m, d_bwd, bc)

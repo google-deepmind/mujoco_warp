@@ -131,6 +131,55 @@ class ContextTest(parameterized.TestCase):
     remaining.reset()
     self.assertIsNone(records[1 - reset]())
 
+  @parameterized.parameters("body_mass", "body_inertia", "body_ipos", "body_iquat")
+  def test_model_info(self, parameter):
+    """Tapes share topology, while the requested derivatives determine their scratch."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody><body><joint name="slider" type="slide"/><geom size=".05"/></body></worldbody>
+        <actuator><motor joint="slider"/></actuator>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=d.nworld, nconmax=0, njmax=0)
+    m.dof_armature.requires_grad = True
+    m.dof_damping.requires_grad = True
+    with wp.Tape() as first:
+      mjw.step(m, d, out)
+    first.backward()
+    field = vars(m)[parameter]
+    field.requires_grad = True
+    with self.assertRaisesRegex(RuntimeError, "before recording"):
+      first.backward()
+    with wp.Tape() as second:
+      mjw.step(m, d, out)
+    second.backward()
+    (a,) = _step_contexts(first)
+    (b,) = _step_contexts(second)
+    self.assertIs(a.model_info, b.model_info)
+    self.assertIsNotNone(a.model_info.actuator)
+    self.assertNotEqual(a.lam.ptr, b.lam.ptr)
+    self.assertEqual(a.adj_cdof is None, d.qpos.device.is_cuda)
+    self.assertEqual(b.adj_cdof is None, d.qpos.device.is_cuda)
+    self.assertIsNone(a.adj_cinert)
+    self.assertIsNone(a.adj_cfrc_body)
+    self.assertEqual(b.adj_cinert.shape, d.cinert.shape)
+    self.assertEqual(b.adj_cfrc_body.shape, d.cfrc_int.shape)
+
+    field.requires_grad = False
+    with wp.Tape() as third:
+      mjw.step(m, d, out)
+    third.backward()
+    (c,) = _step_contexts(third)
+    self.assertIs(c.model_info, a.model_info)
+    self.assertEqual(c.adj_cdof is None, d.qpos.device.is_cuda)
+    self.assertIsNone(c.adj_cinert)
+    self.assertIsNone(c.adj_cfrc_body)
+
   @parameterized.parameters(1, 2)
   def test_retained_geometry_replay(self, nworld):
     """Replay preserves static geom poses that ordinary kinematics deliberately skips."""
