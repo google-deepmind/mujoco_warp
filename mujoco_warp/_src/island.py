@@ -92,6 +92,7 @@ def _union_tendon_trees(
   # In:
   worldid: int,
   tenid: int,
+  activate: bool,
   # Data out:
   tree_island_out: wp.array2d[int],
   # Out:
@@ -109,6 +110,8 @@ def _union_tendon_trees(
       continue
     if tree1 < 0:
       tree1 = tree2
+      if activate:
+        dsu_union(island_parent_out, worldid, tree1, -1, tree_island_out)
     elif tree1 != tree2:
       dsu_union(island_parent_out, worldid, tree1, tree2, tree_island_out)
 
@@ -453,6 +456,7 @@ def _island_dsu_metric_couplings(enable_sleep: bool = False):
           tree_awake_in,
           worldid,
           idx,
+          False,
           tree_island_out,
           island_parent_out,
         )
@@ -471,6 +475,7 @@ def _island_dsu_metric_couplings(enable_sleep: bool = False):
             tree_awake_in,
             worldid,
             trnid[0],
+            False,
             tree_island_out,
             island_parent_out,
           )
@@ -520,6 +525,10 @@ def _island_dsu(enable_sleep: bool = False):
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
     eq_objtype: wp.array[int],
+    ten_J_rownnz: wp.array[int],
+    ten_J_rowadr: wp.array[int],
+    ten_J_colind: wp.array[int],
+    cap_tendonid: wp.array[int],
     is_sparse: bool,
     flex_rod_has_twist: wp.array[bool],
     flex_rod_edgeadr: wp.array[int],
@@ -590,6 +599,28 @@ def _island_dsu(enable_sleep: bool = False):
         if repeated:
           continue
         tree0 = dof_treeid[efc_id]
+      elif efc_type == ConstraintType.FRICTION_CAPSTAN:
+        tenid = cap_tendonid[efc_id]
+        if (
+          efcid > 0
+          and efc_type_in[worldid, efcid - 1] == ConstraintType.FRICTION_CAPSTAN
+          and cap_tendonid[efc_id_in[worldid, efcid - 1]] == tenid
+        ):
+          continue
+        _union_tendon_trees(
+          opt_enableflags,
+          dof_treeid,
+          ten_J_rownnz,
+          ten_J_rowadr,
+          ten_J_colind,
+          tree_awake_in,
+          worldid,
+          tenid,
+          True,
+          tree_island_out,
+          island_parent_out,
+        )
+        continue
       elif efc_type == ConstraintType.LIMIT_JOINT:
         if repeated:
           continue
@@ -834,6 +865,10 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int], sk
         m.eq_obj1id,
         m.eq_obj2id,
         m.eq_objtype,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
+        m.cap_tendonid,
         m.is_sparse,
         m.flex_rod_has_twist,
         m.flex_rod_edgeadr,
@@ -1086,7 +1121,11 @@ def _island_map_constraints(
       if efc_type == ConstraintType.EQUALITY:
         ic = iefcadr + ne_mapped
         ne_mapped += 1
-      elif efc_type == ConstraintType.FRICTION_DOF or efc_type == ConstraintType.FRICTION_TENDON:
+      elif (
+        efc_type == ConstraintType.FRICTION_DOF
+        or efc_type == ConstraintType.FRICTION_TENDON
+        or efc_type == ConstraintType.FRICTION_CAPSTAN
+      ):
         ic = fadr + nf_mapped
         nf_mapped += 1
       else:
@@ -1133,6 +1172,10 @@ def _island_count_constraints(
   eq_obj1id: wp.array[int],
   eq_obj2id: wp.array[int],
   eq_objtype: wp.array[int],
+  ten_J_rownnz: wp.array[int],
+  ten_J_rowadr: wp.array[int],
+  ten_J_colind: wp.array[int],
+  cap_tendonid: wp.array[int],
   is_sparse: bool,
   flex_rod_has_twist: wp.array[bool],
   flex_rod_edgeadr: wp.array[int],
@@ -1200,6 +1243,18 @@ def _island_count_constraints(
   # joint friction
   elif efc_type == ConstraintType.FRICTION_DOF:
     tree = dof_treeid[efc_id]
+
+  # capstan friction: first awake tree
+  elif efc_type == ConstraintType.FRICTION_CAPSTAN:
+    tenid = cap_tendonid[efc_id]
+    start = ten_J_rowadr[tenid]
+    end = start + ten_J_rownnz[tenid]
+    for j in range(start, end):
+      t = dof_treeid[ten_J_colind[j]]
+      if t >= 0:
+        if tree_island_in[worldid, t] >= 0:
+          tree = t
+          break
 
   # joint limit
   elif efc_type == ConstraintType.LIMIT_JOINT:
@@ -1306,7 +1361,11 @@ def _island_count_constraints(
 
     if efc_type == ConstraintType.EQUALITY:
       wp.atomic_add(island_ne_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
-    elif efc_type == ConstraintType.FRICTION_DOF or efc_type == ConstraintType.FRICTION_TENDON:
+    elif (
+      efc_type == ConstraintType.FRICTION_DOF
+      or efc_type == ConstraintType.FRICTION_TENDON
+      or efc_type == ConstraintType.FRICTION_CAPSTAN
+    ):
       wp.atomic_add(island_nf_out, worldid, island_id, 1)  # kernel_analyzer: ignore[atomic]
 
 
@@ -1438,6 +1497,10 @@ def _compute_island_mapping_body(m: types.Model, d: types.Data):
       m.eq_obj1id,
       m.eq_obj2id,
       m.eq_objtype,
+      m.ten_J_rownnz,
+      m.ten_J_rowadr,
+      m.ten_J_colind,
+      m.cap_tendonid,
       m.is_sparse,
       m.flex_rod_has_twist,
       m.flex_rod_edgeadr,
@@ -2283,6 +2346,7 @@ def island_rows(m: types.Model) -> bool:
     m.opt.solver != types.SolverType.NEWTON
     or not m.is_sparse
     or m.nflex > 0
+    or m.ncap > 0
     or m.opt.integrator == types.IntegratorType.DISCRETE
     # these read the sparse Jacobian, which groups with dense rows leave empty
     or m.actuator_trntype_body_adr.shape[0] > 0

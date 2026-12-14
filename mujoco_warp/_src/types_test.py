@@ -555,6 +555,9 @@ class TypesTest(parameterized.TestCase):
       "flex_cageelemedge",
       "flex_cageelemflexid",
       "flex_cageelemnum",
+      # Capstan tendon block tables.
+      "ncapblock",
+      "capblock_tendonid",
     }
   )
 
@@ -694,6 +697,11 @@ class TypesTest(parameterized.TestCase):
       "flex_rod_frame0_ref",
       "flex_rod_tail_loc",
       "flex_rodhinge_om0",
+      # Capstan tendon block workspace.
+      "capblock_efcadr",
+      "capblock_num",
+      "capblock_beta",
+      "capblock_weight",
     }
   )
 
@@ -918,10 +926,27 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("flex_celladr") + 1, "flex_cagevertadr")
         for idx, name in enumerate(("flex_cagediag", "flex_vertnode", "flex_vertweight"), 1):
           mj_fields.insert(mj_fields.index("flex_cellempty") + idx, name)
+      # TODO(team): remove once mujoco >= 4.1.1 is required
+      if "ncap" not in mj_fields:
+        mj_fields.insert(mj_fields.index("nwrap") + 1, "ncap")
+        mj_fields.insert(mj_fields.index("ncap") + 1, "nJtenslip")
+        mj_fields.insert(mj_fields.index("tendon_type") + 1, "tendon_tensionref")
+        mj_fields.insert(mj_fields.index("tendon_num") + 1, "tendon_capadr")
+        mj_fields.insert(mj_fields.index("tendon_capadr") + 1, "tendon_capnum")
+        mj_fields.insert(mj_fields.index("tendon_capnum") + 1, "tendon_slipadr")
+        mj_fields.insert(mj_fields.index("wrap_prm") + 1, "wrap_capstan")
+        mj_fields.insert(mj_fields.index("wrap_capstan") + 1, "cap_tendonid")
     elif mjw_class is Data:
       # TODO(team): remove this reordering after MjData._all_fields order is fixed
       # there's a bug in _all_fields where solver_niter is in the wrong place
       mj_fields.insert(0, mj_fields.pop(mj_fields.index("solver_niter")))
+      # TODO(team): remove once mujoco >= 4.1.1 is required
+      if "ten_tref" not in mj_fields:
+        mj_fields.insert(mj_fields.index("qacc_smooth") + 1, "ten_tref")
+      if "ten_Jslip" not in mj_fields:
+        mj_fields.insert(mj_fields.index("ten_J") + 1, "ten_Jslip")
+        mj_fields.insert(mj_fields.index("wrap_xpos") + 1, "cap_beta")
+        mj_fields.insert(mj_fields.index("cap_beta") + 1, "cap_weight")
     mj_set, mjw_set = set(mj_fields), set(mjw_fields)
 
     # Shared fields in MuJoCo order, followed by warp-only fields.

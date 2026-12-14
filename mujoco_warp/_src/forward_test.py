@@ -15,6 +15,8 @@
 
 """Tests for forward dynamics functions."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -5256,6 +5258,100 @@ class PIDTest(parameterized.TestCase):
     # Force on slew-only actuator 1 ignores unallocated ki and preserves neighbor actuator 2
     np.testing.assert_allclose(force[3, 1], force[0, 1], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(force[3, 2], 4.0 * 0.25, rtol=1e-5, atol=1e-5)
+
+
+class CapstanTest(parameterized.TestCase):
+  """Capstan friction in the forward pipeline."""
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(stage=("forward", "step2", "inverse"), nworld=(1, 2))
+  def test_capstan_tref(self, stage, nworld):
+    """Tests that forward, step2 and inverse set the capstan reference tension."""
+    mjm, mjd0, m, d = test_data.fixture("tendon/capstan.xml", nworld=nworld, qvel_noise=0.5)
+    mjds = []
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qpos[:] = mjd0.qpos
+      mjd.qvel[:] = mjd0.qvel * (1.0 if w == 0 else -0.5)
+      mjd.ctrl[:] = np.linspace(-4.0, 1.0, mjm.nu) if w == 0 else np.linspace(-1.5, -0.2, mjm.nu)
+      mujoco.mj_forward(mjm, mjd)
+      mjds.append(mjd)
+    d.qpos.assign(np.stack([mjd.qpos for mjd in mjds]).astype(np.float32))
+    d.qvel.assign(np.stack([mjd.qvel for mjd in mjds]).astype(np.float32))
+    d.ctrl.assign(np.stack([mjd.ctrl for mjd in mjds]).astype(np.float32))
+
+    d.ten_tref.fill_(wp.nan)
+    if stage == "forward":
+      mjw.forward(m, d)
+    elif stage == "step2":
+      mjw.step1(m, d)
+      mjw.step2(m, d)
+    else:
+      for mjd in mjds:
+        mujoco.mj_inverse(mjm, mjd)
+      mjw.forward(m, d)
+      d.ten_tref.fill_(wp.nan)
+      mjw.inverse(m, d)
+
+    ten_tref = d.ten_tref.numpy()
+    frictional = mjm.tendon_capnum > 0
+    for w, mjd in enumerate(mjds):
+      self.assertTrue(np.any(mjd.ten_tref[frictional] > 0.0))
+      np.testing.assert_allclose(ten_tref[w, frictional], mjd.ten_tref[frictional], rtol=1e-3, atol=1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_tref[0, frictional], ten_tref[1, frictional]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_staged_solve(self):
+    """Tests that staged solve refreshes ten_tref and matches forward across distinct worlds."""
+    mjm, mjd0, m, dr = test_data.fixture("tendon/capstan.xml", nworld=2, qvel_noise=0.5)
+    dr.qvel.assign(np.stack([mjd0.qvel, -0.5 * mjd0.qvel]).astype(np.float32))
+    dr.ctrl.assign(np.stack([np.linspace(-4.0, 1.0, mjm.nu), np.linspace(-1.5, -0.2, mjm.nu)]).astype(np.float32))
+    dr.qacc_warmstart.zero_()
+    d = mjw.make_data(mjm, nworld=2, njmax=dr.njmax)
+    for k in ("qpos", "qvel", "ctrl", "qacc_warmstart"):
+      wp.copy(getattr(d, k), getattr(dr, k))
+    mjw.forward(m, dr)
+    d.ten_tref.fill_(wp.nan)
+    for fn in (mjw.fwd_position, mjw.fwd_velocity, mjw.fwd_actuation, mjw.fwd_acceleration, mjw.solve):
+      fn(m, d)
+    tr, ne, et, ef_r = dr.ten_tref.numpy(), dr.nefc.numpy(), dr.efc.type.numpy(), dr.efc.force.numpy()
+    mk = (et == int(mujoco.mjtConstraint.mjCNSTR_FRICTION_CAPSTAN)) & (np.arange(et.shape[1]) < ne[:, None])
+    self.assertTrue(np.all((tr[:, mjm.tendon_capnum > 0] > 0).any(1)) and not np.allclose(tr[0], tr[1]))
+    self.assertTrue(np.array_equal(d.nefc.numpy(), ne) and np.all((np.abs(ef_r) * mk > 0).any(1)))
+    for a, b in ((d.ten_tref.numpy(), tr), (d.efc.force.numpy()[mk], ef_r[mk]), (d.qacc.numpy(), dr.qacc.numpy())):
+      np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters("tendon/capstan.xml", "tendon/wrap.xml", "humanoid/humanoid.xml")
+  def test_capstan_kernels(self, path):
+    """Tests that capstan kernels are launched only for models with capstan friction."""
+    mjm, mjd, m, d = test_data.fixture(path)
+    m.opt.run_rne_postconstraint = True
+
+    kernels = []
+    launch = wp.launch
+
+    def record(kernel, *args, **kwargs):
+      kernels.append(kernel.func.__qualname__)
+      return launch(kernel, *args, **kwargs)
+
+    with mock.patch.object(wp, "launch", record):
+      mjw.forward(m, d)
+
+    capstan = [k for k in kernels if "capstan" in k]
+    if mjm.ncap:
+      self.assertNotEmpty(capstan)
+      kernels.clear()
+      m.opt.disableflags |= int(mjw.DisableBit.CONSTRAINT)
+      with mock.patch.object(wp, "launch", record):
+        mjw.forward(m, d)
+      self.assertEqual(sorted({k for k in kernels if "capstan" in k}), ["_capstan_tendon", "_capstan_tref.<locals>.kernel"])
+    else:
+      self.assertEqual(capstan, [])
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from mujoco_warp import DisableBit
 from mujoco_warp import IntegratorType
 from mujoco_warp import test_data
 from mujoco_warp._src import inverse
+from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 
 
@@ -601,6 +602,122 @@ class InverseTest(parameterized.TestCase):
     mjw.inverse(m, d)
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse cross-branch")
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_applied + mjd.qfrc_actuator, "fwd-inv round-trip")
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    nworld=(1, 2),
+  )
+  def test_inverse_capstan(self, jacobian, nworld):
+    """Tests inverse dynamics parity with capstan friction against MuJoCo."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005"/>
+        <worldbody>
+          <site name="s0" pos="0 0 0.5"/>
+          <site name="p1" pos="0.2 0.15 0.5"/>
+          <body pos="0.4 -0.1 0.5">
+            <joint type="slide" axis="0 1 0" damping="0.2"/>
+            <geom size="0.04" mass="0.5"/>
+            <site name="p2"/>
+          </body>
+          <body pos="0.6 0.1 0.5">
+            <joint type="slide" axis="1 0 0" damping="0.3" frictionloss="0.5"/>
+            <geom size="0.05" mass="1"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="rope" stiffness="200" damping="2" springlength="0 0.3" tensionref="mean">
+            <site site="s0"/>
+            <site site="p1" capstan="0.4"/>
+            <site site="p2" capstan="0.3"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <motor tendon="rope"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.jacobian": jacobian},
+    )
+    states = (
+      ([0.05, 0.15], [0.4, -0.6], [-8.0], [0.8, -1.2]),
+      ([-0.04, 0.28], [-0.5, 0.7], [-3.5], [-0.6, 1.1]),
+    )
+    mjds = []
+    for qpos_w, qvel_w, ctrl_w, qacc_w in states[:nworld]:
+      mjd = mujoco.MjData(mjm)
+      mjd.qpos[:], mjd.qvel[:], mjd.ctrl[:] = qpos_w, qvel_w, ctrl_w
+      mujoco.mj_forward(mjm, mjd)
+      mjd.qacc[:] = qacc_w
+      mjds.append(mjd)
+    for field in ("qpos", "qvel", "ctrl", "qacc", "actuator_force"):
+      getattr(d, field).assign(np.stack([getattr(mjd, field) for mjd in mjds]).astype(np.float32))
+    for mjd in mjds:
+      mujoco.mj_inverse(mjm, mjd)
+
+    d.ten_tref.fill_(wp.nan)
+    for arr in (d.qfrc_constraint, d.qfrc_inverse, d.efc.force):
+      arr.fill_(wp.inf)
+    mjw.inverse(m, d)
+
+    nefc_all = d.nefc.numpy()
+    ten_tref, qfrc_c, qfrc_i = d.ten_tref.numpy(), d.qfrc_constraint.numpy(), d.qfrc_inverse.numpy()
+    efc_type, efc_id, efc_force = d.efc.type.numpy(), d.efc.id.numpy(), d.efc.force.numpy()
+    for w, mjd in enumerate(mjds):
+      nefc = int(nefc_all[w])
+      self.assertEqual(nefc, mjd.nefc)
+      self.assertGreater(mjd.ten_tref[0], 0.0)
+      self.assertIn(types.ConstraintType.FRICTION_CAPSTAN, mjd.efc_type[:nefc])
+      _assert_eq(ten_tref[w], mjd.ten_tref, f"ten_tref world {w}")
+      _assert_eq(qfrc_c[w], mjd.qfrc_constraint, f"qfrc_constraint world {w}")
+      _assert_eq(qfrc_i[w], mjd.qfrc_inverse, f"qfrc_inverse world {w}")
+      w_map = {(int(t), int(i)): f for t, i, f in zip(efc_type[w, :nefc], efc_id[w, :nefc], efc_force[w, :nefc])}
+      c_map = {(int(t), int(i)): f for t, i, f in zip(mjd.efc_type[:nefc], mjd.efc_id[:nefc], mjd.efc_force[:nefc])}
+      self.assertEqual(set(w_map), set(c_map))
+      for k, val in c_map.items():
+        _assert_eq(w_map[k], val, f"efc_force{k} world {w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_tref[0], ten_tref[1]))
+      self.assertFalse(np.allclose(qfrc_c[0], qfrc_c[1]))
+      self.assertFalse(np.allclose(qfrc_i[0], qfrc_i[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_inverse_capstan_njmax_zero(self, nworld):
+    """Tests that inv_constraint still refreshes ten_tref when njmax == 0."""
+    mjm, _, m, d = test_data.fixture("tendon/capstan.xml", nworld=nworld, njmax=0, overrides={"opt.disableflags": "constraint"})
+    self.assertEqual(d.njmax, 0)
+    mjds = []
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.ctrl[:] = np.linspace(-5.0, -1.0, mjm.nu) * (1.0 if w == 0 else 0.4)
+      mujoco.mj_forward(mjm, mjd)
+      mjd.qacc[:] = 0.2 * (w + 1)
+      mjds.append(mjd)
+    for field in ("qpos", "qvel", "ctrl", "qacc", "actuator_force"):
+      getattr(d, field).assign(np.stack([getattr(mjd, field) for mjd in mjds]).astype(np.float32))
+    for mjd in mjds:
+      mujoco.mj_inverse(mjm, mjd)
+
+    d.ten_tref.fill_(-999.0)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.inverse(m, d)
+    ten_tref, qfrc_c, qfrc_i = d.ten_tref.numpy(), d.qfrc_constraint.numpy(), d.qfrc_inverse.numpy()
+    for w, mjd in enumerate(mjds):
+      self.assertTrue(np.any(mjd.ten_tref > 0.0))
+      _assert_eq(ten_tref[w], mjd.ten_tref, f"ten_tref world {w}")
+      np.testing.assert_array_equal(qfrc_c[w], 0.0)
+      _assert_eq(qfrc_i[w], mjd.qfrc_inverse, f"qfrc_inverse world {w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_tref[0], ten_tref[1]))
+      self.assertFalse(np.allclose(qfrc_i[0], qfrc_i[1]))
 
 
 if __name__ == "__main__":

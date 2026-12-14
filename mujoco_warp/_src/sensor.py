@@ -3430,6 +3430,7 @@ def _compute_sensor_acc(
   force_rne_postconstraint: bool = False,
   ten_frc: Optional[wp.array] = None,
   cfrc_body: Optional[wp.array] = None,
+  cap_f: Optional[wp.array] = None,
   type_mask: int = ~0,
 ):
   if m.sensor_touch_adr.size > 0 and (type_mask & (1 << int(SensorType.TOUCH))):
@@ -3493,11 +3494,13 @@ def _compute_sensor_acc(
     elif m.sensor_rne_postconstraint and (type_mask & _RNE_POST_MASK):
       if ten_frc is None and m.ntendon > 0:
         ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float)
+      if cap_f is None and m.ntendon > 0:
+        cap_f = wp.empty((d.nworld, m.ncap), dtype=float)
       if cfrc_body is None:
         cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
 
       def _run_rne():
-        smooth.rne_postconstraint(m, d, ten_frc=ten_frc, cfrc_body=cfrc_body)
+        smooth.rne_postconstraint(m, d, ten_frc=ten_frc, cfrc_body=cfrc_body, cap_f=cap_f)
 
       _run_if_active(m, sensor_active, _run_rne, type_mask=_RNE_POST_MASK)
 
@@ -3731,6 +3734,7 @@ def prepare_slept_sensor_refresh(m: Model, d: Data) -> Tuple[Optional[Callable[[
   subtree_linvel = wp.empty_like(d.subtree_linvel) if need_subtree_vel else None
   subtree_angmom = wp.empty_like(d.subtree_angmom) if need_subtree_vel else None
   ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float) if (need_rne and m.ntendon > 0) else None
+  cap_f = wp.empty((d.nworld, m.ncap), dtype=float) if (need_rne and m.ntendon > 0) else None
   cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if need_rne else None
   cacc = wp.empty_like(d.cacc) if need_rne else None
   cfrc_ext = wp.empty_like(d.cfrc_ext) if need_rne else None
@@ -3771,6 +3775,7 @@ def prepare_slept_sensor_refresh(m: Model, d: Data) -> Tuple[Optional[Callable[[
         skip_rne_postconstraint=not need_rne,
         ten_frc=ten_frc,
         cfrc_body=cfrc_body,
+        cap_f=cap_f,
         type_mask=m.sensor_maybe_plain_types,
       )
 

@@ -30,6 +30,7 @@ from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import constraint
 from mujoco_warp._src import island
+from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp constraint calculations,
@@ -2259,6 +2260,322 @@ class ConstraintTest(parameterized.TestCase):
     self.assertGreater(nefc, 0)
     self.assertTrue(np.all(d_tst.efc.J.numpy()[:, :nefc, m.nv :] == 0.0))
     np.testing.assert_allclose(d_tst.qacc.numpy(), d_ref.qacc.numpy(), atol=1e-5, rtol=1e-5)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(
+    model=("capstan", "hand"),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    nworld=(1, 2),
+  )
+  def test_capstan_rows(self, model, jacobian, nworld):
+    """Tests capstan friction rows, block layout and reference tension against MuJoCo."""
+    path, xml = ("tendon/capstan.xml", None) if model == "capstan" else (None, _capstan_hand_xml())
+    mjm, mjds, m, d = _capstan_fixture(path, xml, nworld, {"opt.jacobian": jacobian})
+
+    for arr in (d.nefc, d.nf, d.efc.type, d.efc.id, d.capblock_efcadr, d.capblock_num):
+      arr.fill_(-1)
+    for arr in (
+      d.efc.J,
+      d.efc.D,
+      d.efc.vel,
+      d.efc.aref,
+      d.efc.frictionloss,
+      d.ten_tref,
+      d.capblock_beta,
+      d.capblock_weight,
+    ):
+      arr.fill_(wp.nan)
+
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    constraint.capstan_tref_refresh(m, d)
+
+    nefc = d.nefc.numpy()
+    nf = d.nf.numpy()
+    efc_type = d.efc.type.numpy()
+    efc_id = d.efc.id.numpy()
+    efc_D = d.efc.D.numpy()
+    efc_vel = d.efc.vel.numpy()
+    efc_aref = d.efc.aref.numpy()
+    efc_frictionloss = d.efc.frictionloss.numpy()
+    ten_tref = d.ten_tref.numpy()
+    efcadr = d.capblock_efcadr.numpy()
+    capnum = d.capblock_num.numpy()
+    beta = d.capblock_beta.numpy()
+    cap_beta_w = d.cap_beta.numpy()
+    weight = d.capblock_weight.numpy()
+    efc_J_all = d.efc.J.numpy()
+    if m.is_sparse:
+      efc_J_rownnz = d.efc.J_rownnz.numpy()
+      efc_J_rowadr = d.efc.J_rowadr.numpy()
+      efc_J_colind = d.efc.J_colind.numpy()
+    capblock = np.nonzero(mjm.tendon_capnum > 0)[0]
+    nonfric = mjm.tendon_capnum == 0
+
+    ndropped = 0
+    for w, mjd in enumerate(mjds):
+      if m.is_sparse:
+        efc_J = np.zeros((nefc[w], m.nv))
+        mujoco.mju_sparse2dense(
+          efc_J,
+          efc_J_all[w, 0],
+          efc_J_rownnz[w, : nefc[w]],
+          efc_J_rowadr[w, : nefc[w]],
+          efc_J_colind[w, 0],
+        )
+      else:
+        efc_J = efc_J_all[w, : nefc[w], : m.nv]
+      if mujoco.mj_isSparse(mjm):
+        mj_efc_J = np.zeros((mjd.nefc, mjm.nv))
+        mujoco.mju_sparse2dense(mj_efc_J, mjd.efc_J, mjd.efc_J_rownnz, mjd.efc_J_rowadr, mjd.efc_J_colind)
+      else:
+        mj_efc_J = mjd.efc_J.reshape((mjd.nefc, mjm.nv))
+      is_cap = mjd.efc_type[: mjd.nefc] == types.ConstraintType.FRICTION_CAPSTAN
+      mj_row = {mjd.efc_id[r]: r for r in np.nonzero(is_cap)[0]}
+      if nonfric.any():
+        np.testing.assert_array_equal(ten_tref[w, nonfric], 0.0)
+        np.testing.assert_array_equal(mjd.ten_tref[nonfric], 0.0)
+
+      nf_eps = 0
+      for i, t in enumerate(capblock):
+        adr, num, nnz = mjm.tendon_capadr[t], mjm.tendon_capnum[t], mjm.ten_J_rownnz[t]
+        colind = mjm.ten_J_colind[mjm.ten_J_rowadr[t] : mjm.ten_J_rowadr[t] + nnz]
+        mj_all = [adr + k for k in range(num) if adr + k in mj_row]
+        # skip bends where C keeps f64 rounding noise (e.g. 5.55e-17) that rounds to 0 in f32
+        mj_ids = [c for c in mj_all if not (mjd.cap_beta[c] <= 1e-12 and cap_beta_w[w, c] == 0.0)]
+        nf_eps += len(mj_all) - len(mj_ids)
+        ndropped += num - len(mj_ids)
+
+        # the reference tension is per tendon
+        _assert_eq(ten_tref[w, t], mjd.ten_tref[t], f"ten_tref (world {w}, tendon {t})", tol=1e-3)
+        if not mj_ids:
+          self.assertEqual(efcadr[w, i], -1)
+          self.assertEqual(capnum[w, i], 0)
+          np.testing.assert_array_equal(beta[w, i], 0.0)
+          np.testing.assert_array_equal(weight[w, i], 0.0)
+          continue
+
+        n = len(mj_ids)
+        rows = efcadr[w, i] + np.arange(n)
+        self.assertGreaterEqual(efcadr[w, i], 0)
+        self.assertEqual(capnum[w, i], n)
+        np.testing.assert_array_equal(efc_type[w, rows], types.ConstraintType.FRICTION_CAPSTAN)
+        np.testing.assert_array_equal(efc_id[w, rows], mj_ids)
+
+        # group weights from the tail weights of emitted bends, as mj_capstanSolveBlock
+        tail = mjd.cap_weight[mj_ids]
+        wgrp = np.maximum(0.0, np.concatenate(([1.0], tail)) - np.concatenate((tail, [0.0])))
+        wgrp = wgrp / wgrp.sum() if wgrp.sum() > mujoco.mjMINVAL else np.full(n + 1, 1.0 / (n + 1))
+        _assert_eq(weight[w, i, : n + 1], wgrp, f"capblock_weight (world {w}, block {i})")
+        np.testing.assert_array_equal(weight[w, i, n + 1 :], 0.0)
+
+        # frictionloss is 0 on capstan rows as in MuJoCo
+        np.testing.assert_array_equal(efc_frictionloss[w, rows], 0.0)
+        for out_k, c in enumerate(mj_ids):
+          k, r, mr = c - adr, rows[out_k], mj_row[c]
+          jslip = np.zeros(mjm.nv)
+          jslip[colind] = mjd.ten_Jslip[mjm.tendon_slipadr[t] + k * nnz : mjm.tendon_slipadr[t] + (k + 1) * nnz]
+          _assert_eq(efc_J[r], jslip, f"efc_J (world {w}, bend {c})")
+          _assert_eq(efc_J[r], mj_efc_J[mr], f"efc_J vs MuJoCo row (world {w}, bend {c})")
+          _assert_eq(efc_D[w, r], mjd.efc_D[mr], f"efc_D (world {w}, bend {c})", tol=1e-3)
+          _assert_eq(1.0 / efc_D[w, r], mjd.efc_R[mr], f"efc_R (world {w}, bend {c})", tol=1e-3)
+          _assert_eq(efc_vel[w, r], mjd.efc_vel[mr], f"efc_vel (world {w}, bend {c})")
+          _assert_eq(efc_aref[w, r], mjd.efc_aref[mr], f"efc_aref (world {w}, bend {c})", tol=1e-3)
+          _assert_eq(beta[w, i, out_k], mjd.cap_beta[c], f"capblock_beta (world {w}, bend {c})")
+        np.testing.assert_array_equal(beta[w, i, n:], 0.0)
+
+      self.assertEqual(nf[w], mjd.nf - nf_eps)
+
+    if model == "capstan":
+      self.assertGreater(ndropped, 0)
+      self.assertTrue(nonfric.any())
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_tref[0], ten_tref[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(disableflag=(DisableBit.FRICTIONLOSS, DisableBit.CONSTRAINT), nworld=(1, 2))
+  def test_capstan_disabled(self, disableflag, nworld):
+    """Tests that capstan blocks have no rows without friction constraints."""
+    mjm, mjds, m, d = _capstan_fixture("tendon/capstan.xml", None, nworld, {"opt.disableflags": disableflag})
+    d.capblock_efcadr.fill_(0)
+
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    constraint.capstan_tref_refresh(m, d)
+
+    np.testing.assert_array_equal(d.capblock_efcadr.numpy(), -1)
+    nf, nefc, efc_type = d.nf.numpy(), d.nefc.numpy(), d.efc.type.numpy()
+    for w, mjd in enumerate(mjds):
+      self.assertEqual(nf[w], mjd.nf)
+      self.assertNotIn(types.ConstraintType.FRICTION_CAPSTAN, efc_type[w, : nefc[w]])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(
+    '<dcmotor tendon="rope" gear="3" motorconst="2" resistance="1" input="none"/>',
+    '<pid tendon="rope" gear="3" input="pos vel ff" kp="10" kv="2"/>',
+  )
+  def test_capstan_tref_nu_mismatch(self, actuator):
+    """Tests capstan_tref_refresh when m.nu != m.nactuator."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <site name="s0"/>
+          <site name="peg" pos="0.3 0.2 0"/>
+          <body pos="0.6 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size="0.05" mass="1"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="rope">
+            <site site="s0"/>
+            <site site="peg" capstan="0.4"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+        <actuator>{actuator}</actuator>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    self.assertNotEqual(m.nu, m.nactuator)
+    qvel = np.array([[2.0], [1.0]], dtype=np.float32)
+    ctrl = np.array([[1.0, 0.5, -5.0], [1.0, 0.5, -2.0]], dtype=np.float32)
+    d.qvel.assign(qvel)
+    if m.nu > 0:
+      d.ctrl.assign(ctrl)
+
+    d.ten_tref.fill_(wp.nan)
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    constraint.capstan_tref_refresh(m, d)
+
+    ten_tref = d.ten_tref.numpy()
+    for w in range(2):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:] = qvel[w]
+      if m.nu > 0:
+        mjd.ctrl[:] = ctrl[w]
+      mujoco.mj_forward(mjm, mjd)
+      self.assertGreater(mjd.ten_tref[0], 0.0)
+      _assert_eq(ten_tref[w], mjd.ten_tref, f"ten_tref (world {w})", tol=1e-3)
+    self.assertFalse(np.allclose(ten_tref[0], ten_tref[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_tref_disable_actuation(self):
+    """Tests that capstan_tref_refresh skips stale actuator_force when ACTUATION is disabled."""
+    mjm, _, m, d = test_data.fixture("tendon/capstan.xml", nworld=2)
+    ctrl = np.array([np.linspace(-6.0, -2.0, mjm.nu), np.linspace(-3.0, -1.0, mjm.nu)], dtype=np.float32)
+    d.ctrl.assign(ctrl)
+    mjw.forward(m, d)
+    tref_active = d.ten_tref.numpy().copy()
+    self.assertTrue(np.any(np.abs(d.actuator_force.numpy()) > 0.0))
+
+    mjm.opt.disableflags |= int(DisableBit.ACTUATION)
+    m.opt.disableflags |= int(DisableBit.ACTUATION)
+    mjw.inverse(m, d)
+    tref_disabled = d.ten_tref.numpy()
+    for w in range(2):
+      mjd = mujoco.MjData(mjm)
+      mjd.ctrl[:] = ctrl[w]
+      mujoco.mj_inverse(mjm, mjd)
+      _assert_eq(tref_disabled[w], mjd.ten_tref, f"ten_tref (world {w})", tol=1e-3)
+    self.assertFalse(np.allclose(tref_disabled, tref_active))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_tref_sleep(self):
+    """Tests that capstan_tref_refresh zeroes sleeping 1-tree and 2-tree tendons only."""
+    mjm, _, m, d = test_data.fixture("tendon/capstan.xml", nworld=2, overrides={"opt.enableflags": types.EnableBit.SLEEP})
+    d.ctrl.assign(np.full((2, mjm.nu), -10.0, dtype=np.float32))
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+
+    # World 0: all trees asleep -> branch (tree 0) and wrap (trees 3, 4) zero out.
+    # World 1: tree 0 awake, tree 3 asleep, tree 4 awake -> both tendons stay positive.
+    d.tree_awake.assign(np.array([[0, 0, 0, 0, 0], [1, 0, 0, 0, 1]], dtype=np.int32))
+    d.ten_tref.fill_(wp.nan)
+    constraint.capstan_tref_refresh(m, d)
+    tref = d.ten_tref.numpy()
+    b_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, "branch")
+    w_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, "wrap")
+    np.testing.assert_array_equal(tref[0, [b_id, w_id]], 0.0)
+    self.assertTrue(np.all(tref[1, [b_id, w_id]] > 0.0))
+
+
+def _capstan_fixture(path, xml, nworld, overrides):
+  """Capstan friction model with distinct states per world, and the MuJoCo forward of each world."""
+  mjm, _, m, d = test_data.fixture(path, xml, nworld=nworld, overrides=overrides)
+  rng = np.random.default_rng(0)
+  mjds = []
+  for _ in range(nworld):
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_integratePos(mjm, mjd.qpos, rng.uniform(-0.3, 0.3, mjm.nv), 1.0)
+    mjd.qvel = rng.uniform(-1.0, 1.0, mjm.nv)
+    mjd.ctrl = rng.uniform(-5.0, 1.0, mjm.nu)
+    mujoco.mj_forward(mjm, mjd)
+    mjds.append(mjd)
+  d.qpos.assign(np.stack([mjd.qpos for mjd in mjds]).astype(np.float32))
+  d.qvel.assign(np.stack([mjd.qvel for mjd in mjds]).astype(np.float32))
+  d.ctrl.assign(np.stack([mjd.ctrl for mjd in mjds]).astype(np.float32))
+  return mjm, mjds, m, d
+
+
+def _capstan_hand_xml():
+  """Five fingers, each with a flexor (tensionref first) and an extensor (mean) of five bends."""
+  bodies, tendons, actuators = [], [], []
+  site_xdz = ((-0.015, 0.012), (0.01, 0.012), (0.03, 0.012), (0.01, 0.01), (0.028, 0.01), (0.012, 0.009), (0.028, 0.009))
+  for f in range(5):
+    sites = {}
+    for side, z in (("f", -1.0), ("e", 1.0)):
+      sites[side] = [f'<site name="f{f}{side}{k}" pos="{x} 0 {z * dz}"/>' for k, (x, dz) in enumerate(site_xdz)]
+    bodies.append(f"""
+      <body name="f{f}" pos="0 {(f - 2) * 0.03} 0.1">
+        {sites["f"][0]}{sites["e"][0]}
+        <body name="f{f}b0">
+          <joint axis="0 1 0" damping="0.02"/>
+          <geom type="capsule" fromto="0 0 0 0.04 0 0" size="0.008" mass="0.04"/>
+          {sites["f"][1]}{sites["f"][2]}{sites["e"][1]}{sites["e"][2]}
+          <body name="f{f}b1" pos="0.04 0 0">
+            <joint axis="0 1 0" damping="0.02"/>
+            <geom type="capsule" fromto="0 0 0 0.035 0 0" size="0.007" mass="0.025"/>
+            {sites["f"][3]}{sites["f"][4]}{sites["e"][3]}{sites["e"][4]}
+            <body name="f{f}b2" pos="0.035 0 0">
+              <joint axis="0 1 0" damping="0.01"/>
+              <geom type="capsule" fromto="0 0 0 0.03 0 0" size="0.006" mass="0.015"/>
+              {sites["f"][5]}{sites["f"][6]}{sites["e"][5]}{sites["e"][6]}
+            </body>
+          </body>
+        </body>
+      </body>""")
+    for side, ref, stiffness, damping in (("f", "first", 80, 0.5), ("e", "mean", 60, 0.4)):
+      capstan = ["" if k in (0, 6) else ' capstan="0.35"' for k in range(7)]
+      path = "".join(f'<site site="f{f}{side}{k}"{capstan[k]}/>' for k in range(7))
+      tendons.append(
+        f'<spatial name="f{f}{side}" tensionref="{ref}" stiffness="{stiffness}" damping="{damping}" '
+        f'springlength="0.08">{path}</spatial>'
+      )
+      actuators.append(f'<motor tendon="f{f}{side}" gear="-1"/>')
+  return f"""
+    <mujoco>
+      <option>
+        <flag contact="disable"/>
+      </option>
+      <worldbody>{"".join(bodies)}</worldbody>
+      <tendon>{"".join(tendons)}</tendon>
+      <actuator>{"".join(actuators)}</actuator>
+    </mujoco>
+  """
 
 
 if __name__ == "__main__":

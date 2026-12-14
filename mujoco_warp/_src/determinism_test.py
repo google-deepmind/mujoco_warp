@@ -413,6 +413,10 @@ _CONTACT_CASES = (
 _SLEEP_CASES = (dict(testcase_name="euler", overrides={}, covers=("sleep._update_sleep_bodies", "sleep._update_sleep_dofs")),)
 
 _CHAIN_CASES = (dict(testcase_name="euler", overrides={}, covers=("smooth._spatial_chain_tendon",)),)
+_CAPSTAN_CASES = (
+  dict(testcase_name="newton_dense", overrides={"opt.jacobian": 0}, covers=("solver._update_gradient_capstan_hessian",)),
+  dict(testcase_name="newton_sparse", overrides={"opt.jacobian": 1}, covers=("solver._update_gradient_capstan_hessian",)),
+)
 
 
 class DeterminismTest(parameterized.TestCase):
@@ -1024,6 +1028,20 @@ class DeterminismTest(parameterized.TestCase):
     # all cylinders touched, the spool wound and its idler touched
     np.testing.assert_array_equal(ref["d.ten_wrapnum"], [[8, 6], [8, 6]])
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.named_parameters(*_CAPSTAN_CASES)
+  def test_capstan(self, overrides, covers):
+    """Capstan friction tendons under Newton block Hessian stay deterministic."""
+    mjm, _, m, d = test_data.fixture(
+      "tendon/capstan.xml",
+      overrides={**overrides, "opt.solver": "Newton"},
+      nworld=2,
+      qvel_noise=0.1,
+      ctrl_noise=5.0,
+    )
+    self._check_scene(mjm, m, d, covers)
+
   def test_flags(self):
     """DeterminismType has one bit per feature and ALL combines them."""
     self.assertIs(mjw.DeterminismType, DeterminismType)
@@ -1376,6 +1394,7 @@ class DeterminismTest(parameterized.TestCase):
       *_CONTACT_CASES,
       *_SLEEP_CASES,
       *_CHAIN_CASES,
+      *_CAPSTAN_CASES,
     ):
       covers.update(case["covers"])
     self.assertSetEqual(covers, set(_DET_FACTORIES))
