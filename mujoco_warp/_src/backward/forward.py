@@ -14,24 +14,32 @@
 # ==============================================================================
 """VJPs for time integration, smooth dynamics, and forward kinematics."""
 
+import weakref
+
+import numpy as np
 import warp as wp
 
 from mujoco_warp._src import forward
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
-from mujoco_warp._src import util_misc
 from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import ModelInfo
+from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
+from mujoco_warp._src.types import DynType
+from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import TrnType
+from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import mat66
 from mujoco_warp._src.types import vec6
 from mujoco_warp._src.types import vec10
@@ -140,61 +148,6 @@ def _xfrc_applied_vjp(
   adj_xfrc_applied_out[worldid, bodyid] = bar
 
 
-@wp.func
-def _damping_contract(velocity: float, damping: float, poly: wp.vec2, dt: float, acceleration: float, solve_bar: float):
-  """Contracts the velocity-dependent integration matrix with its solve cotangent."""
-  phi = dt * util_misc._poly_force_deriv(damping, poly, velocity, 1) * acceleration
-  return solve_bar * phi
-
-
-@wp.kernel(enable_backward=False)
-def _damping_vjp(
-  # Model:
-  opt_timestep: wp.array[float],
-  jnt_actuatorid: wp.array[int],
-  dof_jntid: wp.array[int],
-  dof_damping: wp.array2d[float],
-  dof_dampingpoly: wp.array2d[wp.vec2],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_damping: wp.array2d[float],
-  actuator_dampingpoly: wp.array2d[wp.vec2],
-  actuator_gear: wp.array2d[wp.spatial_vector],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
-  # In:
-  y: wp.array2d[float],
-  # Out:
-  adj_qvel_out: wp.array2d[float],
-  dof_damping_grad_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  dt = opt_timestep[worldid % opt_timestep.shape[0]]
-  damping, poly = util_misc.dof_damping_total(
-    jnt_actuatorid,
-    dof_jntid,
-    dof_damping,
-    dof_dampingpoly,
-    actuator_trntype,
-    actuator_trnid,
-    actuator_damping,
-    actuator_dampingpoly,
-    actuator_gear,
-    worldid,
-    dofid,
-  )
-  derivatives = wp.grad(_damping_contract)(
-    qvel_in[worldid, dofid], damping, poly, dt, qacc_in[worldid, dofid], -y[worldid, dofid]
-  )
-  adj_qvel_out[worldid, dofid] += derivatives[0]
-  if dof_damping_grad_out:
-    # dof_damping_total adds the DOF coefficient to the actuator contribution.
-    wp.atomic_add(
-      dof_damping_grad_out, worldid % dof_damping.shape[0], dofid, derivatives[1]
-    )  # kernel_analyzer: ignore[atomic]
-
-
 @wp.kernel(enable_backward=False)
 def _implicit_free_body_backward(
   # Model:
@@ -260,6 +213,111 @@ def _implicit_free_body_backward(
   for r in range(3):
     adj_qvel_out[worldid, dofadr + 3 + r] += velocity_bar[r]
     adj_dof_out[worldid, dofadr + 3 + r] += rotation_bar[r]
+
+
+_MODEL_CACHE: dict[int, ModelInfo] = {}
+
+
+def _model_info(m: Model) -> ModelInfo:
+  """Validate the compiled model once and cache its read-only indices."""
+  key = id(m)
+  cached = _MODEL_CACHE.get(key)
+  if cached is not None and cached.m_ref() is m:
+    return cached
+  if wp.get_device().is_capturing:
+    raise NotImplementedError("run a taped step with this model before CUDA graph capture")
+
+  reasons = []
+  actuator = None
+  unsupported_parameters = set()
+  if m.nflex:
+    reasons.extend(smooth_flex_bwd.model_reasons(m))
+  if (
+    m.nu != m.nactuator
+    or np.any(m.actuator_ctrlnum.numpy() != 1)
+    or not np.array_equal(m.actuator_ctrladr.numpy(), np.arange(m.nactuator))
+  ):
+    reasons.append("non-identity actuator/control mapping (requires one control per actuator in actuator order)")
+  if m.ntendon:
+    wrapping = m.wrap_type.numpy()
+    if np.any(wrapping == WrapType.SPOOL):
+      reasons.append("spool tendon wrapping")
+    wrapped = np.isin(wrapping, (WrapType.SPHERE, WrapType.CYLINDER))
+    if np.any(wrapped[:-1] & wrapped[1:]):
+      reasons.append("multi-geom tendon wrapping")
+    if np.any(m.tendon_armature.numpy() != 0.0):
+      reasons.append("tendon armature")
+    if np.any(m.tendon_actfrclimited.numpy()):
+      reasons.append("aggregate tendon actuator force limits")
+    tendon_actuators = m.actuator_trntype.numpy() == TrnType.TENDON
+    if np.any(m.actuator_armature.numpy()[:, tendon_actuators] != 0.0):
+      reasons.append("tendon actuator armature")
+  if m.nplastic:
+    reasons.append("plastic joint state")
+  if m.has_fluid:
+    reasons.append("fluid-capable models")
+  if np.any(m.jnt_actgravcomp.numpy() != 0):
+    reasons.append("gravity compensation routed to an actuator (jnt_actgravcomp)")
+  if m.body_freeadr.size:
+    dofadr = m.body_dofadr.numpy()[m.body_freeadr.numpy()]
+    rowadr, rownnz, colind = m.M_rowadr.numpy(), m.M_rownnz.numpy(), m.M_colind.numpy()
+    for adr in dofadr:
+      for row in range(adr + 3, adr + 6):
+        columns = colind[rowadr[row] : rowadr[row] + rownnz[row]]
+        if not np.isin(np.arange(adr, adr + 3), columns).all():
+          unsupported_parameters.add("body_ipos")
+        if not np.isin(np.arange(adr + 3, row + 1), columns).all():
+          unsupported_parameters.add("body_iquat")
+  if m.nu:
+    trntype = m.actuator_trntype.numpy()
+    gaintype = m.actuator_gaintype.numpy()
+    biastype = m.actuator_biastype.numpy()
+    dyntype = m.actuator_dyntype.numpy()
+    stateful = m.actuator_actadr.numpy() >= 0
+    jnt_type = m.jnt_type.numpy()
+    if not np.isin(trntype, (TrnType.JOINT, TrnType.TENDON)).all():
+      reasons.append("actuator transmission other than joint or tendon")
+    if (
+      not np.isin(gaintype, (GainType.FIXED, GainType.AFFINE, GainType.MUSCLE)).all()
+      or not np.isin(biastype, (BiasType.NONE, BiasType.AFFINE, BiasType.MUSCLE)).all()
+    ):
+      reasons.append("unsupported actuator gain/bias (DC-motor/user)")
+    jnt_ids = m.actuator_trnid.numpy()[:, 0][trntype == TrnType.JOINT]
+    if jnt_ids.size and np.any((jnt_type[jnt_ids] == JointType.FREE) | (jnt_type[jnt_ids] == JointType.BALL)):
+      reasons.append("actuator on a FREE/BALL joint (quaternion-dependent transmission length)")
+
+    # A stateless affine servo has constant velocity slope between clamp
+    # boundaries. A one-to-one transmission lets the joint own all writes.
+    if (
+      m.na == 0
+      and np.all(trntype == TrnType.JOINT)
+      and np.all(gaintype == GainType.FIXED)
+      and np.all(biastype != BiasType.MUSCLE)
+      and len(np.unique(jnt_ids)) == m.nu
+    ):
+      ids = np.full(m.njnt, -1, np.int32)
+      ids[jnt_ids] = np.arange(m.nu)
+      actuator = wp.array(ids, device=m.body_parentid.device)
+    scalar_dynamics = np.isin(dyntype, (DynType.INTEGRATOR, DynType.FILTER, DynType.FILTEREXACT, DynType.MUSCLE))
+    if np.any(stateful & (~scalar_dynamics | (m.actuator_actnum.numpy() != 1))):
+      reasons.append("non-scalar or user/DC-motor activation dynamics")
+    if m.nhistory and np.any(m.actuator_history.numpy()[..., 0] > 0):
+      reasons.append("actuator control history/delay")
+  if reasons:
+    raise NotImplementedError("unsupported model features: " + ", ".join(reasons))
+
+  reference = weakref.ref(m, lambda _: _MODEL_CACHE.pop(key, None))
+  info = ModelInfo(reference, frozenset(unsupported_parameters), actuator)
+  _MODEL_CACHE[key] = info
+  return info
+
+
+def _check_parameter_layout(m: Model, info: ModelInfo):
+  # Requested parameters may change after the topology check.
+  unsupported = sorted(name for name in info.limitations if vars(m)[name].requires_grad)
+  if unsupported:
+    names = ", ".join(unsupported)
+    raise NotImplementedError(f"{names} gradients require a free-body mass layout without missing couplings")
 
 
 def implicit_solve(m: Model) -> bool:
@@ -431,30 +489,6 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     # Position and parameter reverses consume this for both implicitfast and Euler damping.
     wp.launch(util_bwd.sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_advance], outputs=[bc.w_dir])
 
-    if not (m.opt.disableflags & DisableBit.DAMPER):
-      # Q = M + dt*D, where D = -d(force_damper)/dv. Its VJP affects velocity and,
-      # when optimized, damping itself. Use a negative cotangent because qacc = Q^-1 Ma.
-      wp.launch(
-        _damping_vjp,
-        dim=(nworld, nv),
-        inputs=[
-          m.opt.timestep,
-          m.jnt_actuatorid,
-          m.dof_jntid,
-          m.dof_damping,
-          m.dof_dampingpoly,
-          m.actuator_trntype,
-          m.actuator_trnid,
-          m.actuator_damping,
-          m.actuator_dampingpoly,
-          m.actuator_gear,
-          d_bwd.qvel,
-          qacc_advance,
-          bc.y_remap,
-        ],
-        outputs=[adj_qvel, m.dof_damping.grad if m.dof_damping.requires_grad else None],
-      )
-
     adj_qacc = bc.adj_qacc_root
   else:
     # Later VJPs have no direct integration-mass contribution without a solve.
@@ -477,9 +511,8 @@ def smooth_qvel_backward(
   *,
   copied_wrench_grad: wp.array | None = None,
 ):
-  """Accumulates damping, passive-force and applied-force VJPs."""
+  """Accumulate tendon and applied force derivatives."""
   nworld = d.nworld
-  smooth_bwd.damping_velocity_backward(m, d, lam, adj_qvel)
   smooth_tendon_bwd.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
   if d.qfrc_applied.requires_grad:
     # fwd_acceleration adds qfrc_applied directly to qfrc_smooth.
@@ -508,7 +541,7 @@ def smooth_qvel_backward(
 def smooth_qpos_backward(
   m: Model, d: Data, d_bwd: Data, lam: wp.array, res_qpos: wp.array, res_qvel: wp.array, bc: BackwardContext
 ):
-  """Accumulates RNE, spring, and actuator residual VJPs, with inertial and mocap gradients."""
+  """Accumulate inverse dynamics and tendon pose derivatives."""
   mocap_grad = d.mocap_pos.grad is not None or d.mocap_quat.grad is not None
   use_implicit_solve = implicit_solve(m)
   passive_enabled = (m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER)) != (DisableBit.SPRING | DisableBit.DAMPER)
@@ -528,7 +561,6 @@ def smooth_qpos_backward(
   if mocap_grad:
     smooth_bwd.kinematics_mocap_backward(m, d_bwd, bc)
   model.inertia_vjp(m, d_bwd, bc)
-  smooth_bwd.spring_qpos_vjp(m, d_bwd, lam, res_qpos)
   if m.ntendon:
     smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
 

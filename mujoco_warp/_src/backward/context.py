@@ -21,10 +21,8 @@ reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^
 
 import dataclasses
 import itertools
-import weakref
 from typing import Any
 
-import numpy as np
 import warp as wp
 
 from mujoco_warp._src import derivative
@@ -46,20 +44,14 @@ from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
-from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
-from mujoco_warp._src.types import DynType
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import FricMix
-from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
-from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolverType
-from mujoco_warp._src.types import TrnType
-from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import is_array_spec
 
@@ -104,103 +96,6 @@ def _prepare_poses(m: Model, d: Data, bc: BackwardContext):
     inputs=[m.body_rootid, m.body_weldid, m.body_mocapid, m.geom_bodyid, d.xpos, d.xquat, d.geom_xpos, d.geom_xquat],
     outputs=[bc.scratch["xpos"], bc.scratch["xquat"], bc.scratch.get("geom_xpos"), bc.scratch.get("geom_xquat")],
   )
-
-
-# Cache by identity without retaining models or their device buffers.
-_SUPPORTED_CACHE: dict[int, tuple[weakref.ReferenceType[Model], frozenset[str]]] = {}
-
-
-def _model_supported(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
-  """Inspects fixed smooth features and caches supported models' parameter limitations."""
-  key = id(m)
-  cached = _SUPPORTED_CACHE.get(key)
-  if cached is not None and cached[0]() is m:
-    return (), cached[1]
-  if wp.get_device().is_capturing:
-    raise NotImplementedError("record a supported step before CUDA graph capture")
-
-  reasons = []
-  unsupported_parameters = set()
-  if m.nflex:
-    reasons.extend(smooth_flex_bwd.model_reasons(m))
-  if (
-    m.nu != m.nactuator
-    or np.any(m.actuator_ctrlnum.numpy() != 1)
-    or not np.array_equal(m.actuator_ctrladr.numpy(), np.arange(m.nactuator))
-  ):
-    reasons.append("non-identity actuator/control mapping (requires one control per actuator in actuator order)")
-  if m.ntendon:
-    wrapping = m.wrap_type.numpy()
-    if np.any(wrapping == WrapType.SPOOL):
-      reasons.append("spool tendon wrapping")
-    wrapped = np.isin(wrapping, (WrapType.SPHERE, WrapType.CYLINDER))
-    if np.any(wrapped[:-1] & wrapped[1:]):
-      reasons.append("multi-geom tendon wrapping")
-    if np.any(m.tendon_armature.numpy() != 0.0):
-      reasons.append("tendon armature")
-    if np.any(m.tendon_actfrclimited.numpy()):
-      reasons.append("aggregate tendon actuator force limits")
-    tendon_actuators = m.actuator_trntype.numpy() == TrnType.TENDON
-    if np.any(m.actuator_armature.numpy()[:, tendon_actuators] != 0.0):
-      reasons.append("tendon actuator armature")
-  if m.nplastic:
-    reasons.append("plastic joint state")
-  if m.has_fluid:
-    reasons.append("fluid-capable models")
-  if m.flg_adhesion:
-    reasons.append("passive adhesion (m.flg_adhesion: qpos-dependent qfrc_adhesion has no VJP leaf)")
-  if np.any(m.jnt_actgravcomp.numpy() != 0):
-    reasons.append("gravcomp routed to an actuator (jnt_actgravcomp; force-limit clamp); passive-bucket gravcomp is supported")
-  if m.body_freeadr.size:
-    dofadr = m.body_dofadr.numpy()[m.body_freeadr.numpy()]
-    rowadr, rownnz, colind = m.M_rowadr.numpy(), m.M_rownnz.numpy(), m.M_colind.numpy()
-    for adr in dofadr:
-      for row in range(adr + 3, adr + 6):
-        columns = colind[rowadr[row] : rowadr[row] + rownnz[row]]
-        if not np.isin(np.arange(adr, adr + 3), columns).all():
-          unsupported_parameters.add("body_ipos")
-        if not np.isin(np.arange(adr + 3, row + 1), columns).all():
-          unsupported_parameters.add("body_iquat")
-  if m.nu:
-    trntype = m.actuator_trntype.numpy()
-    gaintype = m.actuator_gaintype.numpy()
-    biastype = m.actuator_biastype.numpy()
-    dyntype = m.actuator_dyntype.numpy()
-    stateful = m.actuator_actadr.numpy() >= 0
-    jnt_type = m.jnt_type.numpy()
-    if not np.isin(trntype, (TrnType.JOINT, TrnType.TENDON)).all():
-      reasons.append("actuator transmission other than joint or tendon")
-    if (
-      not np.isin(gaintype, (GainType.FIXED, GainType.AFFINE, GainType.MUSCLE)).all()
-      or not np.isin(biastype, (BiasType.NONE, BiasType.AFFINE, BiasType.MUSCLE)).all()
-    ):
-      reasons.append("unsupported actuator gain/bias (DC-motor/user)")
-    jnt_ids = m.actuator_trnid.numpy()[:, 0][trntype == TrnType.JOINT]
-    if jnt_ids.size and np.any((jnt_type[jnt_ids] == JointType.FREE) | (jnt_type[jnt_ids] == JointType.BALL)):
-      reasons.append("actuator on a FREE/BALL joint (quaternion-dependent transmission length)")
-    scalar_dynamics = np.isin(dyntype, (DynType.INTEGRATOR, DynType.FILTER, DynType.FILTEREXACT, DynType.MUSCLE))
-    if np.any(stateful & (~scalar_dynamics | (m.actuator_actnum.numpy() != 1))):
-      reasons.append("non-scalar or user/DC-motor activation dynamics")
-    if m.nhistory and np.any(m.actuator_history.numpy()[..., 0] > 0):
-      reasons.append("actuator control history/delay")
-  limitations = frozenset(unsupported_parameters)
-  if not reasons:
-    _SUPPORTED_CACHE[key] = (weakref.ref(m, lambda _: _SUPPORTED_CACHE.pop(key, None)), limitations)
-  return tuple(reasons), limitations
-
-
-def _assert_model_supported(m: Model):
-  """Rejects unsupported model capabilities and requested parameter gradients."""
-  reasons, limitations = _model_supported(m)
-  if reasons:
-    raise NotImplementedError("adjoint.step_backward does not support: " + "; ".join(reasons))
-  # Gradient requests can change; cached parameter-layout limitations do not.
-  unsupported = sorted(name for name in limitations if getattr(m, name).requires_grad)
-  if unsupported:
-    raise NotImplementedError(
-      "adjoint.step_backward does not support: "
-      + "; ".join(f"{name} gradients with a compiled free-body mass layout missing couplings" for name in unsupported)
-    )
 
 
 # Data fields overwritten during kinematic replay.
@@ -431,7 +326,9 @@ def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc:
     m, d, d_bwd, lam, bc.adj_qvel, bc, copied_wrench_grad=_copied_grad(d.xfrc_applied, d_out.xfrc_applied)
   )
   qacc_step = bc.qacc_advance if forward_bwd.implicit_solve(m) else d_bwd.qacc
-  smooth_bwd.actuation_backward(m, d, d_out, d_bwd, qacc_step, bc)
+  smooth_bwd.joint_forces_backward(m, d, d_bwd, qacc_step, bc)
+  if bc.model_info.actuator is None:
+    smooth_bwd.actuation_backward(m, d, d_out, d_bwd, qacc_step, bc)
   forward_bwd.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
   smooth_params_backward(m, d, d_bwd, lam, bc)
   if m.nflex:
@@ -508,7 +405,7 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
     return ("pass a separate d_out for each recorded step",)
   try:
     _assert_step_supported(m)
-    _assert_model_supported(m)
+    forward_bwd._check_parameter_layout(m, forward_bwd._model_info(m))
     if d.naconmax and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
       if (m.opt.enableflags & EnableBit.SPECULATIVE) and not (m.opt.disableflags & DisableBit.NATIVECCD):
         raise NotImplementedError("adjoint.step_backward does not support speculative contacts")
@@ -593,6 +490,7 @@ def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = N
       raise ValueError("step must preserve earlier states on the tape")
   io_bwd._validate_step_output(d, d_out)
   bc = get_backward_context(tape, m, d, d_out)
+  bc.model_info = forward_bwd._model_info(m)
   step = SavedStep(diff.snapshot(m), diff.snapshot(d), d_out, bc)
   return diff.Recording((step,), save_outputs=_save_step_outputs)
 

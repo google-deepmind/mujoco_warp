@@ -15,6 +15,7 @@
 """Data structures for the backward pass."""
 
 import dataclasses
+import weakref
 
 import warp as wp
 
@@ -101,6 +102,21 @@ class CollisionBackwardContext:
   flex_valid: wp.array[bool]
 
 
+@dataclasses.dataclass(frozen=True)
+class ModelInfo:
+  """Model indices shared by backward passes.
+
+  Attributes:
+    m_ref: weak reference to the model that owns the indices
+    limitations: parameter gradients unavailable with this mass matrix layout
+    actuator: servo id per joint, -1 if unactuated              (njnt,)
+  """
+
+  m_ref: weakref.ReferenceType[Model]
+  limitations: frozenset[str]
+  actuator: array("njnt", int) = None
+
+
 @dataclasses.dataclass
 class BackwardContext:
   """Internal solver, replay data, and array workspace for a backward stage.
@@ -116,6 +132,7 @@ class BackwardContext:
     collision_ctx: convex and flex collision feature recovery
     scratch: private replacements for Data fields overwritten during kinematic replay
     layout: model and array layout required to reuse this workspace
+    model_info: shared indices and gradient limitations for the model
     qpos: position written by the integration reverse                      (nworld, nq)
     qvel: velocity written by the integration reverse                      (nworld, nv)
     efc_force: recomputed constraint forces                                (nworld, njmax)
@@ -171,6 +188,7 @@ class BackwardContext:
   collision_ctx: CollisionBackwardContext | None = None
   scratch: dict[str, wp.array] = dataclasses.field(default_factory=dict)
   layout: tuple = ()
+  model_info: ModelInfo | None = None
   qpos: array("nworld", "nq", float) = None
   qvel: array("nworld", "nv", float) = None
   efc_force: array("nworld", "njmax", float) = None

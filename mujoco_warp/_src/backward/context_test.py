@@ -30,6 +30,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
@@ -406,7 +407,8 @@ class AdjointTest(parameterized.TestCase):
     # Retain MuJoCo's compiled gravcomp bookkeeping, but warm the cache at zero compensation.
     m.body_gravcomp.zero_()
     mjm.body_gravcomp[:] = 0.0
-    adjoint._model_supported(m)
+    if not actuator:
+      forward_bwd._model_info(m)
     if case != "actuator_zero":
       gravcomp = m.body_gravcomp.numpy()
       gravcomp[0, 1] = 1.0

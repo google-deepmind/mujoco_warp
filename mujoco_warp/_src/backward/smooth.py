@@ -736,7 +736,7 @@ def _spring_contract(stiffness: float, poly: wp.vec2, rotation: wp.quat, referen
   return _spring_contract(stiffness, poly, displacement, force_bar)
 
 
-@wp.kernel(enable_backward=False)
+@wp.func
 def _spring_qpos_vjp(
   # Model:
   opt_disableflags: int,
@@ -749,14 +749,15 @@ def _spring_qpos_vjp(
   # Data in:
   qpos_in: wp.array2d[float],
   # In:
+  worldid: int,
+  jntid: int,
   lam: wp.array2d[float],
   # Out:
   qpos_spring_grad_out: wp.array2d[float],
   jnt_stiffness_grad_out: wp.array2d[float],
   jnt_stiffnesspoly_grad_out: wp.array2d[wp.vec2],
-  res_qpos_out: wp.array2d[float],
+  adj_qpos_out: wp.array2d[float],
 ):
-  worldid, jntid = wp.tid()
   jnttype = jnt_type[jntid]
   qposid = jnt_qposadr[jntid]
   dofid = jnt_dofadr[jntid]
@@ -770,15 +771,14 @@ def _spring_qpos_vjp(
     return
 
   spring_worldid = worldid % qpos_spring.shape[0]
-  # Model gradients use the force sign; qpos accumulates the negative-force residual VJP.
   if jnttype == JointType.HINGE or jnttype == JointType.SLIDE:
     scalar_grad = wp.grad(_spring_contract)(
       stiffness, poly, qpos_in[worldid, qposid] - qpos_spring[spring_worldid, qposid], lam[worldid, dofid]
     )
     stiffness_grad, poly_grad = scalar_grad[0], scalar_grad[1]
-    res_qpos_out[worldid, qposid] -= scalar_grad[2]
+    adj_qpos_out[worldid, qposid] += scalar_grad[2]
     if qpos_spring_grad_out:
-      wp.atomic_sub(qpos_spring_grad_out, spring_worldid, qposid, scalar_grad[2])  # kernel_analyzer: ignore[atomic]
+      wp.atomic_sub(qpos_spring_grad_out, spring_worldid, qposid, scalar_grad[2])
   else:
     stiffness_grad, poly_grad = float(0.0), wp.vec2()
     if jnttype == JointType.FREE:
@@ -792,9 +792,9 @@ def _spring_qpos_vjp(
       poly_grad += linear_grad[1]
       pos_grad = linear_grad[2]
       for i in range(3):
-        res_qpos_out[worldid, qposid + i] -= pos_grad[i]
+        adj_qpos_out[worldid, qposid + i] += pos_grad[i]
         if qpos_spring_grad_out:
-          wp.atomic_sub(qpos_spring_grad_out, spring_worldid, qposid + i, pos_grad[i])  # kernel_analyzer: ignore[atomic]
+          wp.atomic_sub(qpos_spring_grad_out, spring_worldid, qposid + i, pos_grad[i])
       qposid += 3
       dofid += 3
     rot = wp.quat(
@@ -812,37 +812,208 @@ def _spring_qpos_vjp(
     poly_grad += rotation_grad[1]
     rot_grad, ref_rot_grad = rotation_grad[2], rotation_grad[3]
     for i in range(4):
-      res_qpos_out[worldid, qposid + i] -= rot_grad[i]
+      adj_qpos_out[worldid, qposid + i] += rot_grad[i]
       if qpos_spring_grad_out:
-        wp.atomic_add(qpos_spring_grad_out, spring_worldid, qposid + i, ref_rot_grad[i])  # kernel_analyzer: ignore[atomic]
+        wp.atomic_add(qpos_spring_grad_out, spring_worldid, qposid + i, ref_rot_grad[i])
   if jnt_stiffness_grad_out:
-    wp.atomic_add(
-      jnt_stiffness_grad_out, worldid % jnt_stiffness.shape[0], jntid, stiffness_grad
-    )  # kernel_analyzer: ignore[atomic]
+    wp.atomic_add(jnt_stiffness_grad_out, worldid % jnt_stiffness.shape[0], jntid, stiffness_grad)
   if jnt_stiffnesspoly_grad_out:
-    wp.atomic_add(
-      jnt_stiffnesspoly_grad_out, worldid % jnt_stiffnesspoly.shape[0], jntid, poly_grad
-    )  # kernel_analyzer: ignore[atomic]
+    wp.atomic_add(jnt_stiffnesspoly_grad_out, worldid % jnt_stiffnesspoly.shape[0], jntid, poly_grad)
 
 
-@event_scope
-def spring_qpos_vjp(m: Model, d: Data, lam: wp.array2d, res_qpos: wp.array2d):
-  """Adds d(lam.T @ -qfrc_spring)/dqpos to res_qpos and accumulates spring parameter gradients."""
+@wp.func
+def _damping_contract(velocity: float, damping: float, poly: wp.vec2, dt: float, acceleration: float, solve_bar: float):
+  """Contracts the velocity-dependent integration matrix with its solve cotangent."""
+  phi = dt * util_misc._poly_force_deriv(damping, poly, velocity, 1) * acceleration
+  return solve_bar * phi
+
+
+@cache_kernel
+def _joint_forces(nv: int, single_actuator: bool, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableflags: int,
+    qpos_spring: wp.array2d[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    jnt_actfrclimited: wp.array[bool],
+    jnt_stiffness: wp.array2d[float],
+    jnt_stiffnesspoly: wp.array2d[wp.vec2],
+    jnt_actfrcrange: wp.array2d[wp.vec2],
+    dof_jntid: wp.array[int],
+    dof_damping: wp.array2d[float],
+    dof_dampingpoly: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_biastype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_gainprm: wp.array2d[vec10],
+    actuator_biasprm: wp.array2d[vec10],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_forcelimited: wp.array[bool],
+    actuator_forcerange: wp.array2d[wp.vec2],
+    actuator_ctrllimited: wp.array[bool],
+    actuator_ctrlrange: wp.array2d[wp.vec2],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    # Data in:
+    qpos_in: wp.array2d[float],
+    qvel_in: wp.array2d[float],
+    ctrl_in: wp.array2d[float],
+    actuator_force_in: wp.array2d[float],
+    qfrc_actuator_in: wp.array2d[float],
+    # In:
+    actuator: wp.array[int],
+    lam: wp.array2d[float],
+    qacc_step_in: wp.array2d[float],
+    adj_efc_Ma: wp.array2d[float],
+    # Out:
+    qpos_spring_grad_out: wp.array2d[float],
+    jnt_stiffness_grad_out: wp.array2d[float],
+    jnt_stiffnesspoly_grad_out: wp.array2d[wp.vec2],
+    dof_damping_grad_out: wp.array2d[float],
+    adj_qpos_out: wp.array2d[float],
+    adj_qvel_out: wp.array2d[float],
+    adj_ctrl_out: wp.array2d[float],
+  ):
+    tid = wp.tid()
+    w, i = tid // wp.static(nv), tid % wp.static(nv)
+    joint = dof_jntid[i]
+    # One thread per DOF, with the first handling the whole joint spring.
+    if i == jnt_dofadr[joint]:
+      _spring_qpos_vjp(
+        opt_disableflags,
+        qpos_spring,
+        jnt_type,
+        jnt_qposadr,
+        jnt_dofadr,
+        jnt_stiffness,
+        jnt_stiffnesspoly,
+        qpos_in,
+        w,
+        joint,
+        lam,
+        qpos_spring_grad_out,
+        jnt_stiffness_grad_out,
+        jnt_stiffnesspoly_grad_out,
+        adj_qpos_out,
+      )
+    dv = float(0.0)
+    if not (opt_disableflags & DisableBit.DAMPER):
+      damping, poly = util_misc.dof_damping_total(
+        jnt_actuatorid,
+        dof_jntid,
+        dof_damping,
+        dof_dampingpoly,
+        actuator_trntype,
+        actuator_trnid,
+        actuator_damping,
+        actuator_dampingpoly,
+        actuator_gear,
+        w,
+        i,
+      )
+      # The same coefficients enter the passive force and the velocity
+      # matrix Q. Only nonlinear damping makes Q depend on velocity.
+      dv = -lam[w, i] * damping
+      if dof_damping_grad_out or not (poly == wp.vec2()):
+        velocity = qvel_in[w, i]
+        dt = opt_timestep[w % opt_timestep.shape[0]]
+        deriv = wp.grad(_damping_contract)(velocity, damping, poly, dt, qacc_step_in[w, i], -adj_efc_Ma[w, i])
+        dv = deriv[0] - lam[w, i] * util_misc._poly_force_deriv(damping, poly, velocity, 1)
+        if dof_damping_grad_out:
+          wp.atomic_add(dof_damping_grad_out, w % dof_damping.shape[0], i, deriv[1])
+    if wp.static(single_actuator):
+      uid = actuator[joint]
+      if uid >= 0 and not (opt_disableflags & DisableBit.ACTUATION):
+        # tau = gear * (gain * ctrl + bias(length, velocity)). Neither
+        # the gear nor the velocity slope varies on this clamp branch.
+        clamped = derivative._jnt_actfrc_clamped(
+          jnt_dofadr, jnt_actfrclimited, jnt_actfrcrange, actuator_trntype, actuator_trnid, qfrc_actuator_in, w, uid
+        )
+        bounds = actuator_forcerange[w % actuator_forcerange.shape[0], uid]
+        force = actuator_force_in[w, uid]
+        if not clamped and (not actuator_forcelimited[uid] or (bounds[0] < force and force < bounds[1])):
+          gear = actuator_gear[w % actuator_gear.shape[0], uid][0]
+          force_bar = gear * lam[w, i]
+          if actuator_biastype[uid] == BiasType.AFFINE:
+            bias = actuator_biasprm[w % actuator_biasprm.shape[0], uid]
+            qadr = jnt_qposadr[joint]
+            adj_qpos_out[w, qadr] += force_bar * gear * bias[1]
+            dv += force_bar * gear * bias[2]
+          limit = actuator_ctrlrange[w % actuator_ctrlrange.shape[0], uid]
+          ctrl = ctrl_in[w, uid]
+          if (
+            (opt_disableflags & DisableBit.CLAMPCTRL)
+            or not actuator_ctrllimited[uid]
+            or (limit[0] <= ctrl and ctrl <= limit[1])
+          ):
+            adj_ctrl_out[w, uid] += force_bar * actuator_gainprm[w % actuator_gainprm.shape[0], uid][0]
+    adj_qvel_out[w, i] += dv
+
+  return kernel
+
+
+def joint_forces_backward(m: Model, d_in: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext):
+  """Apply spring, damping and independent servo derivatives in a single DOF pass."""
+  actuator = bc.model_info.actuator if bc.model_info is not None else None
   wp.launch(
-    _spring_qpos_vjp,
-    dim=(d.nworld, m.njnt),
+    _joint_forces(max(1, m.nv), actuator is not None, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+    dim=d_bwd.nworld * m.nv,
     inputs=[
+      m.opt.timestep,
       m.opt.disableflags,
       m.qpos_spring,
       m.jnt_type,
       m.jnt_qposadr,
       m.jnt_dofadr,
+      m.jnt_actuatorid,
+      m.jnt_actfrclimited,
       m.jnt_stiffness,
       m.jnt_stiffnesspoly,
-      d.qpos,
-      lam,
+      m.jnt_actfrcrange,
+      m.dof_jntid,
+      m.dof_damping,
+      m.dof_dampingpoly,
+      m.actuator_trntype,
+      m.actuator_biastype,
+      m.actuator_trnid,
+      m.actuator_gainprm,
+      m.actuator_biasprm,
+      m.actuator_damping,
+      m.actuator_dampingpoly,
+      m.actuator_forcelimited,
+      m.actuator_forcerange,
+      m.actuator_ctrllimited,
+      m.actuator_ctrlrange,
+      m.actuator_gear,
+      d_bwd.qpos,
+      d_bwd.qvel,
+      d_bwd.ctrl,
+      d_bwd.actuator_force,
+      d_bwd.qfrc_actuator,
+      actuator,
+      bc.lam,
+      qacc_step,
+      bc.y_remap,
     ],
-    outputs=[m.qpos_spring.grad, m.jnt_stiffness.grad, m.jnt_stiffnesspoly.grad, res_qpos],
+    outputs=[
+      m.qpos_spring.grad,
+      m.jnt_stiffness.grad,
+      m.jnt_stiffnesspoly.grad,
+      m.dof_damping.grad,
+      bc.adj_qpos,
+      bc.adj_qvel,
+      d_in.ctrl.grad,
+    ],
+    block_dim=128,
   )
 
 
@@ -1725,67 +1896,6 @@ def _actuator_vjp(max_moment: int, deterministic: bool = False):
         wp.atomic_sub(res_J_out, w, ten_J_rowadr[tendon] + k - start, gear * moment_bar)  # kernel_analyzer: ignore[atomic]
 
   return kernel
-
-
-@wp.kernel(enable_backward=False)
-def _dof_damping_vjp(
-  # Model:
-  opt_disableflags: int,
-  jnt_actuatorid: wp.array[int],
-  dof_jntid: wp.array[int],
-  dof_damping: wp.array2d[float],
-  dof_dampingpoly: wp.array2d[wp.vec2],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_damping: wp.array2d[float],
-  actuator_dampingpoly: wp.array2d[wp.vec2],
-  actuator_gear: wp.array2d[wp.spatial_vector],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  # In:
-  lam: wp.array2d[float],
-  # Out:
-  adj_qvel_out: wp.array2d[float],
-):
-  w, dof = wp.tid()
-  if not (opt_disableflags & DisableBit.DAMPER):
-    damping, poly = util_misc.dof_damping_total(
-      jnt_actuatorid,
-      dof_jntid,
-      dof_damping,
-      dof_dampingpoly,
-      actuator_trntype,
-      actuator_trnid,
-      actuator_damping,
-      actuator_dampingpoly,
-      actuator_gear,
-      w,
-      dof,
-    )
-    adj_qvel_out[w, dof] -= lam[w, dof] * util_misc._poly_force_deriv(damping, poly, qvel_in[w, dof], 1)
-
-
-def damping_velocity_backward(m: Model, d: Data, lam: wp.array, adj_qvel: wp.array):
-  """Accumulates the joint damper's velocity VJP."""
-  wp.launch(
-    _dof_damping_vjp,
-    (d.nworld, m.nv),
-    inputs=[
-      m.opt.disableflags,
-      m.jnt_actuatorid,
-      m.dof_jntid,
-      m.dof_damping,
-      m.dof_dampingpoly,
-      m.actuator_trntype,
-      m.actuator_trnid,
-      m.actuator_damping,
-      m.actuator_dampingpoly,
-      m.actuator_gear,
-      d.qvel,
-      lam,
-    ],
-    outputs=[adj_qvel],
-  )
 
 
 def actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext):

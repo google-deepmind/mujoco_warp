@@ -468,9 +468,13 @@ class SmoothAdjointTest(parameterized.TestCase):
       qpos[world] = position
     d.qpos.assign(qpos)
     seed = np.linspace(-0.7, 0.4, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
-    result = wp.full_like(d.qpos, 0.25)
-    smooth_bwd.spring_qpos_vjp(m, d, wp.array(seed), result)
-    actual = result.numpy() - 0.25
+    bc = adjoint.create_backward_context(m, d)
+    bc.adj_qpos.fill_(0.25)
+    bc.adj_qvel.zero_()
+    bc.y_remap.zero_()
+    bc.lam.assign(seed)
+    smooth_bwd.joint_forces_backward(m, d, d, d.qacc, bc)
+    actual = 0.25 - bc.adj_qpos.numpy()
     for world in range(nworld):
       native = mujoco.MjData(mjm)
       for direction in np.eye(m.nv):
@@ -844,6 +848,89 @@ class ActuationTest(parameterized.TestCase):
     for w, x in enumerate(values):
       reference = [(objective(x + h) - objective(x - h)) / 2e-6 for h in np.eye(4) * 1e-6]
       np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
+  @parameterized.parameters(1, 2)
+  def test_joint_servos(self, nworld):
+    """Two transmissions sharing a joint accumulate with their own gears and clamps."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody><body><joint name="slide" type="slide"/><geom size=".1"/></body></worldbody>
+        <actuator>
+          <position joint="slide" kp="3" kv="2" gear="2" forcerange="-2 2"/>
+          <motor joint="slide" gear="-1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    d.ctrl.assign(np.array([[0.1, 0.4], [2.0, 0.3]], dtype=np.float32)[:nworld])
+    d.ctrl.requires_grad = True
+    d.qvel.fill_(0.1)
+    mjw.forward(m, d)
+    bc = adjoint.create_backward_context(m, d)
+    for a in (bc.y_remap, bc.adj_qpos, bc.adj_qvel):
+      a.zero_()
+    d.ctrl.grad.fill_(0.5)
+    bc.lam.fill_(1.0)
+    smooth_bwd.actuation_backward(m, d, d, d, d.qacc, bc)
+    np.testing.assert_allclose(d.ctrl.grad.numpy(), [[6.5, -0.5], [0.5, -0.5]][:nworld])
+    np.testing.assert_allclose(bc.adj_qpos.numpy(), [[-12], [0]][:nworld])
+    np.testing.assert_allclose(bc.adj_qvel.numpy(), [[-8], [0]][:nworld])
+
+  @parameterized.product(nworld=(1, 2), position_control=((0.1, 0.17), (0.44, 0.98), (-0.15, 0.2), (-0.14, 0.5)))
+  def test_servo(self, nworld, position_control):
+    """Check the free, control-limited, torque-limited and force-limited branches."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".006" gravity="0 0 0" integrator="implicitfast"/>
+        <worldbody>
+          <body>
+            <joint name="slide" type="slide" damping=".2" stiffness=".1" actuatorfrcrange="-.9 .9"/>
+            <geom size=".1" mass=".3"/>
+          </body>
+        </worldbody>
+        <actuator><position joint="slide" kp="2.5" kv=".3" gear="1.3" ctrlrange="-.6 .6" forcerange="-1.2 1.2"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"dof_damping": nworld, "dof_dampingpoly": nworld, "jnt_stiffness": nworld},
+    )
+    q, u = position_control
+    state = np.array([[q, 0.12, u, 0.2, 0.14], [q + 0.01, -0.13, u, 0.53, 0.38]], np.float32)[:nworld]
+    poly = np.array([[[0.23, 0.16]], [[0.42, 0.21]]], np.float32)[:nworld]
+    m.dof_dampingpoly.assign(poly)
+    fields = d.qpos, d.qvel, d.ctrl, m.dof_damping, m.jnt_stiffness
+    for i, a in enumerate(fields):
+      a.assign(state[:, i : i + 1].copy())
+    m.dof_damping.requires_grad = True
+    m.jnt_stiffness.requires_grad = True
+    states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(4)]
+    out = states[-1]
+    with wp.Tape() as tape:
+      for src, dst in zip(states, states[1:]):
+        mjw.step(m, src, dst)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    actual = np.column_stack([a.grad.numpy() for a in fields])
+
+    def evaluate(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[0], mjd.qvel[0], mjd.ctrl[0], mjm.dof_damping[0], mjm.jnt_stiffness[0] = x
+      mujoco.mj_step(mjm, mjd, nstep=4)
+      return mjd.qvel[0]
+
+    for w in range(nworld):
+      x = state[w].astype(float)
+      mjm.dof_dampingpoly[:] = poly[w]
+      reference = [(evaluate(x + h) - evaluate(x - h)) / 2e-6 for h in np.eye(5) * 1e-6]
+      np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
 
