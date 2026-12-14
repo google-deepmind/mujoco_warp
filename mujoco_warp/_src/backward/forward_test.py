@@ -1010,6 +1010,55 @@ class StateTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
 
+  @parameterized.product(nworld=(1, 2), writer=("kernel", "copy"), integrator=("Euler", "implicitfast"))
+  def test_next_control(self, nworld, writer, integrator):
+    """A new command in the output buffer must not change the previous step's clamp."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" timestep=".01" gravity="0 0 0"/>
+        <worldbody><body><joint name="slide" type="slide"/><geom size=".1" mass="1"/></body></worldbody>
+        <actuator><motor joint="slide" ctrlrange="-1 1"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    mid, out = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2)]
+    controls = np.array([[0.32, 2.0], [-2.0, -0.45]], np.float32)[:nworld]
+    d.ctrl.assign(controls[:, :1].copy())
+    command = wp.array(controls[:, 1:].copy(), requires_grad=True)
+    seed = wp.ones_like(out.qvel)
+
+    def run():
+      command.grad.zero_()
+      with wp.Tape() as tape:
+        mjw.step(m, d, mid)
+        if writer == "kernel":
+          wp.launch(_set_command, nworld, inputs=[command], outputs=[mid.ctrl])
+        else:
+          wp.copy(mid.ctrl, command)
+        mjw.step(m, mid, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    run()
+    if d.qpos.device.is_cuda:
+      with wp.ScopedCapture() as capture:
+        run()
+      wp.capture_launch(capture.graph)
+    actual = np.column_stack([d.ctrl.grad.numpy(), command.grad.numpy()])
+    np.testing.assert_allclose(actual, 0.01 * (np.abs(controls) < 1.0), atol=1e-7)
+    for w in range(nworld):
+      mujoco.mj_resetData(mjm, mjd)
+      for control in controls[w]:
+        mjd.ctrl[0] = control
+        mujoco.mj_step(mjm, mjd)
+      np.testing.assert_allclose(out.qvel.numpy()[w], mjd.qvel, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
 
 if __name__ == "__main__":
   wp.init()

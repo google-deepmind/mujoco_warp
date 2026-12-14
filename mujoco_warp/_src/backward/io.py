@@ -22,6 +22,7 @@ import warp as wp
 
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
+from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
@@ -227,6 +228,32 @@ def copy_state_step(m: Model, d: Data, d_out: Data):
       width = max(width, src.shape[1])
   wp.launch(_copy_step_inputs, (d.nworld, width), inputs=[*inputs, d.overflow], outputs=[*outputs, d_out.overflow])
   _copy_retained(m, d, d_out)
+
+
+@wp.kernel
+def _copy_backward(
+  # Out:
+  grad_out: wp.array[float],
+  next_grad_out: wp.array[float],
+):
+  i = wp.tid()
+  grad_out[i] = grad_out[i] + next_grad_out[i]
+  next_grad_out[i] = 0.0
+
+
+def accumulate_copies(d_in: Data, d_out: Data, fields: tuple[str, ...]):
+  """Accumulate cotangents of copied fields. Shared inputs already have them."""
+  for name in fields:
+    src, dst = vars(d_in)[name].grad, vars(d_out)[name].grad
+    if src is None or dst is None or src.ptr == dst.ptr:
+      continue
+    if src.is_contiguous and dst.is_contiguous:
+      # Neighboring lanes read neighboring components, including for spatial vectors.
+      a, b = src.view(float).flatten(), dst.view(float).flatten()
+      wp.launch(_copy_backward, dim=a.size, outputs=[a, b])
+    else:
+      wp.launch(util_bwd.accum_cols, dim=src.shape, inputs=[dst], outputs=[src])
+      dst.zero_()
 
 
 def solver_data(d: Data, bc: BackwardContext) -> Data:

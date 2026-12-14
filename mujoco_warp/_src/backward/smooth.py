@@ -1627,6 +1627,67 @@ def comvel_backward(
   return {"qvel": res_qvel, "cdof": bc.adj_cdof}
 
 
+@wp.kernel(enable_backward=False)
+def _xfrc_applied_vjp(
+  # Model:
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  dof_parentid: wp.array[int],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  lam: wp.array2d[float],
+  # Out:
+  adj_xfrc_applied_out: wp.array2d[wp.spatial_vector],
+):
+  worldid, bodyid = wp.tid()
+  weldid = body_weldid[bodyid]
+  dofnum = body_dofnum[weldid]
+  bar = adj_xfrc_applied_out[worldid, bodyid]
+  if dofnum:
+    offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
+    force = wp.vec3(0.0)
+    torque = wp.vec3(0.0)
+    dofid = body_dofadr[weldid] + dofnum - 1
+    while dofid >= 0:
+      cdof = cdof_in[worldid, dofid]
+      weight = lam[worldid, dofid]
+      force += weight * wp.spatial_bottom(cdof)
+      torque += weight * wp.spatial_top(cdof)
+      dofid = dof_parentid[dofid]
+    force += wp.cross(torque, offset)
+    # xfrc_applied stores force followed by torque.
+    bar += wp.spatial_vector(force, torque)
+  adj_xfrc_applied_out[worldid, bodyid] = bar
+
+
+def applied_force_backward(m: Model, d_in: Data, d_bwd: Data, lam: wp.array):
+  """Accumulate each contribution to the original, possibly held, applied loads."""
+  if d_in.qfrc_applied.requires_grad:
+    wp.launch(util_bwd.accum_cols, dim=(d_bwd.nworld, m.nv), inputs=[lam], outputs=[d_in.qfrc_applied.grad])
+  if d_in.xfrc_applied.requires_grad:
+    wp.launch(
+      _xfrc_applied_vjp,
+      dim=(d_bwd.nworld, m.nbody),
+      inputs=[
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.dof_parentid,
+        d_bwd.xipos,
+        d_bwd.subtree_com,
+        d_bwd.cdof,
+        lam,
+      ],
+      outputs=[d_in.xfrc_applied.grad],
+    )
+
+
 @wp.func
 def _actuator_contract(
   # In:
@@ -1862,7 +1923,7 @@ def _actuator_vjp(max_moment: int, deterministic: bool = False):
     if adj_ctrl_out:
       adj_ctrl_out[w, uid] += control_grad
     if adj_act_out and adr >= 0:
-      adj_act_out[w, adr] += activation_grad
+      adj_act_out[w, adr] = activation_grad
     if opt_disableflags & DisableBit.ACTUATION:
       return
     is_tendon = actuator_trntype[uid] == TrnType.TENDON
@@ -1953,5 +2014,5 @@ def actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step
       d_out.act_dot.grad,
       implicitfast,
     ],
-    outputs=[d_in.act.grad, d_in.ctrl.grad, bc.adj_qvel, bc.adj_qpos, bc.res_ten_length, bc.res_ten_J],
+    outputs=[d_out.act.grad, d_in.ctrl.grad, bc.adj_qvel, bc.adj_qpos, bc.res_ten_length, bc.res_ten_J],
   )

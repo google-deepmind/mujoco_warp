@@ -23,6 +23,7 @@ from mujoco_warp._src import forward
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
+from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
@@ -104,48 +105,6 @@ def _advance_state(
     qvel_lin = wp.vec3(v, 0.0, 0.0)
 
   forward.next_position(qpos_in, jnttype, qadr, dt, worldid, qvel_lin, qvel_ang, qpos_out)
-
-
-@wp.kernel(enable_backward=False)
-def _xfrc_applied_vjp(
-  # Model:
-  body_rootid: wp.array[int],
-  body_weldid: wp.array[int],
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  dof_parentid: wp.array[int],
-  # Data in:
-  xipos_in: wp.array2d[wp.vec3],
-  subtree_com_in: wp.array2d[wp.vec3],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # In:
-  lam: wp.array2d[float],
-  copied_wrench_grad: wp.array2d[wp.spatial_vector],
-  # Out:
-  adj_xfrc_applied_out: wp.array2d[wp.spatial_vector],
-):
-  worldid, bodyid = wp.tid()
-  weldid = body_weldid[bodyid]
-  dofnum = body_dofnum[weldid]
-  bar = adj_xfrc_applied_out[worldid, bodyid]
-  if dofnum:
-    offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
-    force = wp.vec3(0.0)
-    torque = wp.vec3(0.0)
-    dofid = body_dofadr[weldid] + dofnum - 1
-    while dofid >= 0:
-      cdof = cdof_in[worldid, dofid]
-      weight = lam[worldid, dofid]
-      force += weight * wp.spatial_bottom(cdof)
-      torque += weight * wp.spatial_top(cdof)
-      dofid = dof_parentid[dofid]
-    force += wp.cross(torque, offset)
-    # xfrc_applied stores force followed by torque.
-    bar += wp.spatial_vector(force, torque)
-  # A held wrench also has a direct path through the state copy, even on fixed bodies.
-  if copied_wrench_grad:
-    bar += copied_wrench_grad[worldid, bodyid]
-  adj_xfrc_applied_out[worldid, bodyid] = bar
 
 
 @wp.kernel(enable_backward=False)
@@ -501,43 +460,6 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
 
 
 @event_scope
-def smooth_qvel_backward(
-  m: Model,
-  d: Data,
-  d_bwd: Data,
-  lam: wp.array,
-  adj_qvel: wp.array,
-  bc: BackwardContext,
-  *,
-  copied_wrench_grad: wp.array | None = None,
-):
-  """Accumulate tendon and applied force derivatives."""
-  nworld = d.nworld
-  smooth_tendon_bwd.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
-  if d.qfrc_applied.requires_grad:
-    # fwd_acceleration adds qfrc_applied directly to qfrc_smooth.
-    wp.launch(util_bwd.accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
-  if d.xfrc_applied.requires_grad:
-    wp.launch(
-      _xfrc_applied_vjp,
-      dim=(nworld, m.nbody),
-      inputs=[
-        m.body_rootid,
-        m.body_weldid,
-        m.body_dofnum,
-        m.body_dofadr,
-        m.dof_parentid,
-        d_bwd.xipos,
-        d_bwd.subtree_com,
-        d_bwd.cdof,
-        lam,
-        copied_wrench_grad,
-      ],
-      outputs=[d.xfrc_applied.grad],
-    )
-
-
-@event_scope
 def smooth_qpos_backward(
   m: Model, d: Data, d_bwd: Data, lam: wp.array, res_qpos: wp.array, res_qvel: wp.array, bc: BackwardContext
 ):
@@ -563,6 +485,47 @@ def smooth_qpos_backward(
   model.inertia_vjp(m, d_bwd, bc)
   if m.ntendon:
     smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
+
+
+@wp.kernel(enable_backward=False)
+def _write_state(
+  # In:
+  adj_qpos: wp.array2d[float],
+  adj_qvel: wp.array2d[float],
+  res_qpos: wp.array2d[float],
+  res_qvel: wp.array2d[float],
+  # Out:
+  qpos_grad_out: wp.array2d[float],
+  qvel_grad_out: wp.array2d[float],
+  next_qpos_grad_out: wp.array2d[float],
+  next_qvel_grad_out: wp.array2d[float],
+):
+  w, i = wp.tid()
+  # Subtract the constraint and inverse dynamics residuals once per input.
+  next_qpos_grad_out[w, i] = 0.0
+  qpos_grad_out[w, i] += adj_qpos[w, i] - res_qpos[w, i]
+  if i < adj_qvel.shape[1]:
+    next_qvel_grad_out[w, i] = 0.0
+    qvel_grad_out[w, i] += adj_qvel[w, i] - res_qvel[w, i]
+
+
+def write_inputs(m: Model, d_in: Data, d_out: Data, bc: BackwardContext):
+  """Consume the output state and propagate gradients through the state handoff."""
+  wp.launch(
+    _write_state,
+    dim=d_in.qpos.shape,
+    inputs=[bc.adj_qpos, bc.adj_qvel, bc.res_qpos, bc.res_qvel],
+    outputs=[d_in.qpos.grad, d_in.qvel.grad, d_out.qpos.grad, d_out.qvel.grad],
+  )
+  if m.nmocap:
+    wp.launch(util_bwd.accum_cols, dim=d_in.mocap_pos.shape, inputs=[bc.adj_mocap_pos], outputs=[d_in.mocap_pos.grad])
+    wp.launch(util_bwd.accum_cols, dim=d_in.mocap_quat.shape, inputs=[bc.adj_mocap_quat], outputs=[d_in.mocap_quat.grad])
+  if d_out.act_dot.grad is not None:
+    d_out.act_dot.grad.zero_()
+
+  # Activation dynamics write their result into the activation seed.
+  if m.na:
+    io_bwd.accumulate_copies(d_in, d_out, ("act",))
 
 
 def kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, bc: BackwardContext, *, step: bool = False):

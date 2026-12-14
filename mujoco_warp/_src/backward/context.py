@@ -21,7 +21,6 @@ reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^
 
 import dataclasses
 import itertools
-from typing import Any
 
 import warp as wp
 
@@ -39,6 +38,7 @@ from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
+from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
@@ -302,29 +302,15 @@ def smooth_params_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, bc: Ba
     )
 
 
-@wp.kernel(enable_backward=False)
-def _accum_input_adjoint(direct: wp.array2d[float], residual: wp.array2d[float], adj_out: wp.array2d[float]):
-  w, i = wp.tid()
-  adj_out[w, i] += direct[w, i] - residual[w, i]
-
-
-def _write_input_adjoints(d: Data, bc: BackwardContext):
-  """Combines direct state adjoints with implicit residual VJPs."""
-  if d.qpos.grad is not None:
-    wp.launch(_accum_input_adjoint, dim=d.qpos.shape, inputs=[bc.adj_qpos, bc.res_qpos], outputs=[d.qpos.grad])
-  if d.qvel.grad is not None:
-    wp.launch(_accum_input_adjoint, dim=d.qvel.shape, inputs=[bc.adj_qvel, bc.res_qvel], outputs=[d.qvel.grad])
-
-
 @event_scope
 def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
   """Differentiates forward dynamics at the converged acceleration."""
   solver_bwd.solve_backward(m, d_bwd, adj_qacc, bc)
   lam = bc.lam
   constraint_bwd.constraint_backward(m, d_bwd, bc)
-  forward_bwd.smooth_qvel_backward(
-    m, d, d_bwd, lam, bc.adj_qvel, bc, copied_wrench_grad=_copied_grad(d.xfrc_applied, d_out.xfrc_applied)
-  )
+  smooth_bwd.applied_force_backward(m, d, d_bwd, lam)
+  if m.ntendon:
+    smooth_tendon_bwd.forces_backward(m, d, d_bwd, lam, bc.adj_qvel, bc)
   qacc_step = bc.qacc_advance if forward_bwd.implicit_solve(m) else d_bwd.qacc
   smooth_bwd.joint_forces_backward(m, d, d_bwd, qacc_step, bc)
   if bc.model_info.actuator is None:
@@ -335,26 +321,7 @@ def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc:
     smooth_flex_bwd.backward(m, d_bwd, lam, bc)
 
 
-_STEP_IN_FIELDS = (
-  "qpos",
-  "qvel",
-  "act",
-)
-_STEP_OUT_FIELDS = (
-  "qpos",
-  "qvel",
-  "qacc",
-  "act",
-  "act_dot",
-)
-# Supported differentiable mjSTATE_USER inputs, including copies to the output Data.
-_STEP_USER_FIELDS = (
-  "ctrl",
-  "qfrc_applied",
-  "xfrc_applied",
-  "mocap_pos",
-  "mocap_quat",
-)
+_STEP_FIELDS = ("qpos", "qvel", "act", *io_bwd.USER_FIELDS)
 _STEP_MODEL_FIELDS = (
   (
     "body_mass",
@@ -415,33 +382,6 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
   except NotImplementedError as error:
     return (str(error),)
   return ()
-
-
-@wp.kernel(enable_backward=False)
-def _accum_user_adjoint(adj_in: wp.array2d[Any], adj_out: wp.array2d[Any]):
-  w, i = wp.tid()
-  adj_out[w, i] += adj_in[w, i]
-
-
-def _copied_grad(src: wp.array, dst: wp.array) -> wp.array | None:
-  """Shared gradient storage already contains downstream uses of the held input."""
-  if src.grad is not None and dst.grad is not None and src.grad.ptr != dst.grad.ptr:
-    return dst.grad
-  return None
-
-
-def _write_user_adjoints(d: Data, d_out: Data, bc: BackwardContext):
-  """Accumulates user-input scratch contributions and gradients through copied inputs."""
-  direct = {"mocap_pos": bc.adj_mocap_pos, "mocap_quat": bc.adj_mocap_quat}
-  for name in _STEP_USER_FIELDS:
-    src, dst = getattr(d, name), getattr(d_out, name)
-    if src.grad is None or name == "xfrc_applied":  # The wrench VJP already added the copy.
-      continue
-    if name in direct:
-      wp.launch(_accum_user_adjoint, dim=(d.nworld, src.shape[1]), inputs=[direct[name]], outputs=[src.grad])
-    copied = _copied_grad(src, dst)
-    if copied is not None:
-      wp.launch(_accum_user_adjoint, dim=src.shape, inputs=[copied], outputs=[src.grad])
 
 
 def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext, *, replay_poses: bool = True) -> Data:
@@ -514,8 +454,8 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
 
 @diff.register_backward(
   "step",
-  in_fields=_STEP_IN_FIELDS + _STEP_USER_FIELDS,
-  out_fields=_STEP_OUT_FIELDS + _STEP_USER_FIELDS + io_bwd.POSE_FIELDS,
+  in_fields=(*_STEP_FIELDS, *io_bwd.POSE_FIELDS),
+  out_fields=(*_STEP_FIELDS, "act_dot", "qacc", *io_bwd.POSE_FIELDS),
   model_fields=_STEP_MODEL_FIELDS,
   supported=step_supported,
   record=_record_step,
@@ -532,17 +472,12 @@ def step_backward(step: SavedStep):
     bc.adj_mocap_quat.zero_()
   if step.poses_used:
     forward_bwd.kinematics_backward(m, d, d_out, d_bwd, bc, step=True)
+  io_bwd.accumulate_copies(d, d_out, io_bwd.USER_FIELDS)
   _, _, adj_qacc = forward_bwd.advance_backward(m, d_out, d_bwd, bc)
   _forward_backward_ift(m, d, d_out, d_bwd, adj_qacc, bc)
-  _write_input_adjoints(d, bc)
-  _write_user_adjoints(d, d_out, bc)
-  # These values overwrite their output buffers. Shared user inputs keep their accumulated
-  # cotangents; distinct copies must be consumed before an earlier call receives them.
-  for name in _STEP_OUT_FIELDS + _STEP_USER_FIELDS:
-    output = getattr(d_out, name)
-    source = getattr(d, name)
-    if output.grad is not None and (source.grad is None or output.grad.ptr != source.grad.ptr):
-      output.grad.zero_()
+  if d_out.qacc.grad is not None:
+    d_out.qacc.grad.zero_()
+  forward_bwd.write_inputs(m, d, d_out, bc)
 
 
 @diff.register_backward(
