@@ -27,6 +27,7 @@ from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import mesh_extrema_index
+from mujoco_warp._src.collision_gjk import _polygon_quad
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
 from mujoco_warp._src.collision_gjk import multicontact
@@ -2336,6 +2337,26 @@ class GJKTest(parameterized.TestCase):
     else:
       # the interior center vertex penetrates while the corners do not: the polygon is flat
       self.assertAlmostEqual(dist, height, places=6)
+
+  def test_polygon_quad_distinct_indices(self):
+    """_polygon_quad always returns four distinct indices."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(poly: wp.array[wp.vec3], npoly: int, out: wp.array[wp.vec4i]):
+      out[0] = _polygon_quad(poly, npoly)
+
+    rng = np.random.default_rng(2026)
+    out = wp.zeros(1, dtype=wp.vec4i)
+    for npoly in (5, 6, 7, 8):
+      for _ in range(50):
+        angles = np.sort(rng.uniform(0.0, 2.0 * np.pi, size=npoly))
+        sx, sy = rng.uniform(0.1, 2.0, size=2)
+        verts = np.stack([sx * np.cos(angles), sy * np.sin(angles), np.zeros(npoly)], axis=1).astype(np.float32)
+        poly_wp = wp.array(verts, dtype=wp.vec3)
+        wp.launch(_kernel, dim=1, inputs=[poly_wp, npoly], outputs=[out])
+        idx = out.numpy()[0]
+        self.assertEqual(len(set(idx.tolist())), 4, f"repeated index {idx} for npoly={npoly}")
+        self.assertTrue(np.all((idx >= 0) & (idx < npoly)))
 
 
 if __name__ == "__main__":
