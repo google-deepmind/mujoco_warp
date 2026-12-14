@@ -5069,7 +5069,7 @@ def _factor_solve_blocks(
       )
 
 
-def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
+def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True, x_scratch: Optional[wp.array] = None):
   """Factorizes and solves the inertia-like linear system.
 
   Compact blocks use reciprocal diagonals, full small blocks use scalar Cholesky, dense blocks use
@@ -5084,13 +5084,14 @@ def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
     x: Output array for the solution.
     y: Input right-hand side array.
     store_factor: Write the factor of dense blocks to L; scalar and sparse blocks always use L.
+    x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
   """
   if m.M_tiles:
     _factor_solve_blocks(m, d, M, L, D, x, y, store_factor)
   if L.shape[1] > m.qLD_block_total:
     L_ldl = L[:, m.qLD_block_total :]
     _factor_i_sparse(m, d, M, L_ldl, D)
-    _solve_LD_sparse(m, d, L_ldl, D, x, y)
+    _solve_LD_sparse(m, d, L_ldl, D, x, y, x_scratch=x_scratch)
 
 
 @cache_kernel

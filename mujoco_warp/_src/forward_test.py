@@ -15,8 +15,6 @@
 
 """Tests for forward dynamics functions."""
 
-import dataclasses
-
 import mujoco
 import numpy as np
 import warp as wp
@@ -460,7 +458,6 @@ class ForwardTest(parameterized.TestCase):
       """,
       qvel_noise=0.4,
     )
-    self.assertFalse(m.has_euler_damping)
 
     mujoco.mj_forward(mjm, mjd)
     mujoco.mj_Euler(mjm, mjd)
@@ -472,83 +469,183 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
     _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
 
-  @parameterized.parameters("contacts", "equality")
-  def test_euler_zero_damping_step(self, kind):
-    """Fast and old Euler paths agree over a full step with contacts or equality."""
+  @parameterized.product(kind=("contacts", "equality"), nworld=(1, 2))
+  def test_euler_zero_damping_capture(self, kind, nworld):
+    """Captured zero-damping Euler matches mj_step with contacts or equality."""
     if kind == "contacts":
-      xml = """
-      <mujoco>
-        <option integrator="Euler"/>
-        <worldbody>
-          <geom type="plane" size="5 5 .1"/>
-          <body pos="0 0 .105">
-            <freejoint/>
-            <geom type="box" size=".1 .1 .1" mass="1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="Euler"/>
+          <worldbody>
+            <geom type="plane" size="5 5 .1"/>
+            <body pos="0 0 .105">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" mass="1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+        qvel_noise=0.1,
+        nworld=nworld,
+        nconmax=32,
+        njmax=128,
+      )
     else:
-      xml = """
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="Euler">
+            <flag contact="disable"/>
+          </option>
+          <worldbody>
+            <body name="a" pos="0 0 1">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+            <body name="b" pos=".2 0 1">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </worldbody>
+          <equality>
+            <weld body1="a" body2="b"/>
+          </equality>
+        </mujoco>
+        """,
+        qvel_noise=0.1,
+        nworld=nworld,
+        nconmax=32,
+        njmax=128,
+      )
+
+    qpos0 = d.qpos.numpy().copy()
+    qvel0 = d.qvel.numpy().copy()
+    if nworld == 2:
+      qpos0[1, :2] += np.array([0.1, -0.05], dtype=np.float32)
+      qvel0[1] *= 1.3
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
+
+    refs = []
+    for w in range(nworld):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = qpos0[w]
+      ref.qvel[:] = qvel0[w]
+      mujoco.mj_forward(mjm, ref)
+      refs.append(ref)
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
+    for _ in range(20):
+      wp.capture_launch(capture.graph)
+    wp.synchronize()
+
+    self.assertGreater(int(d.nefc.numpy().max()), 0)
+    for w, ref in enumerate(refs):
+      for _ in range(20):
+        mujoco.mj_step(mjm, ref)
+      _assert_eq(d.qpos.numpy()[w], ref.qpos, f"{kind}_{w}_qpos")
+      _assert_eq(d.qvel.numpy()[w], ref.qvel, f"{kind}_{w}_qvel")
+
+  @parameterized.parameters(1, 2)
+  def test_euler_damping_runtime_mutation(self, nworld):
+    """Captured Euler reacts to 0 -> nonzero -> 0 damping mutations."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
       <mujoco>
         <option integrator="Euler">
           <flag contact="disable"/>
         </option>
         <worldbody>
-          <body name="a" pos="0 0 1">
-            <freejoint/>
-            <geom type="box" size=".1 .1 .1"/>
-          </body>
-          <body name="b" pos=".2 0 1">
-            <freejoint/>
-            <geom type="box" size=".1 .1 .1"/>
+          <body>
+            <joint name="j0" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            <body pos=".5 0 0">
+              <joint name="j1" axis="0 1 0"/>
+              <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            </body>
           </body>
         </worldbody>
-        <equality>
-          <weld body1="a" body2="b"/>
-        </equality>
+        <actuator>
+          <motor joint="j1" armature=".1"/>
+        </actuator>
       </mujoco>
-      """
-    _, _, m_new, d_new = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=1, nconmax=32, njmax=128)
-    _, _, m_old, d_old = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=1, nconmax=32, njmax=128)
-    self.assertFalse(m_new.has_euler_damping)
-    m_old = dataclasses.replace(m_old, has_euler_damping=True)
+      """,
+      nworld=nworld,
+      batch_sizes={
+        "dof_damping": nworld,
+        "dof_dampingpoly": nworld,
+        "actuator_damping": nworld,
+        "actuator_dampingpoly": nworld,
+      },
+    )
+    qpos0 = np.array([[0.2, -0.3], [-0.4, 0.5]][:nworld], dtype=np.float32)
+    qvel0 = np.array([[0.8, -0.5], [-0.6, 0.9]][:nworld], dtype=np.float32)
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
 
-    for _ in range(50):
-      mjw.step(m_new, d_new)
-      mjw.step(m_old, d_old)
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
 
-    self.assertGreater(int(d_new.nefc.numpy()[0]), 0)
-    _assert_eq(d_new.qpos.numpy()[0], d_old.qpos.numpy()[0], f"{kind}_qpos")
-    _assert_eq(d_new.qvel.numpy()[0], d_old.qvel.numpy()[0], f"{kind}_qvel")
+    def replay(damping, dampingpoly, actuator_damping, actuator_dampingpoly, steps=10):
+      m.dof_damping.assign(damping)
+      m.dof_dampingpoly.assign(dampingpoly)
+      m.actuator_damping.assign(actuator_damping)
+      m.actuator_dampingpoly.assign(actuator_dampingpoly)
+      d.qpos.assign(qpos0)
+      d.qvel.assign(qvel0)
+      for _ in range(steps):
+        wp.capture_launch(capture.graph)
+      wp.synchronize()
+      return d.qpos.numpy().copy(), d.qvel.numpy().copy()
 
-  def test_euler_zero_damping_step12(self):
-    """Fast and old Euler paths agree through the step1/step2 split."""
-    xml = """
-    <mujoco>
-      <option integrator="Euler"/>
-      <worldbody>
-        <geom type="plane" size="5 5 .1"/>
-        <body pos="0 0 .105">
-          <freejoint/>
-          <geom type="box" size=".1 .1 .1" mass="1"/>
-        </body>
-      </worldbody>
-    </mujoco>
-    """
-    _, _, m_new, d_new = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=1, nconmax=32, njmax=128)
-    _, _, m_old, d_old = test_data.fixture(xml=xml, qvel_noise=0.1, nworld=1, nconmax=32, njmax=128)
-    self.assertFalse(m_new.has_euler_damping)
-    m_old = dataclasses.replace(m_old, has_euler_damping=True)
+    def reference(damping, dampingpoly, actuator_damping, actuator_dampingpoly, steps=10):
+      out = []
+      for w in range(nworld):
+        ref = mujoco.MjData(mjm)
+        ref.qpos[:] = qpos0[w]
+        ref.qvel[:] = qvel0[w]
+        mjm.dof_damping[:] = damping[w]
+        mjm.dof_dampingpoly[:] = dampingpoly[w]
+        mjm.actuator_damping[:] = actuator_damping[w]
+        mjm.actuator_dampingpoly[:] = actuator_dampingpoly[w]
+        mujoco.mj_forward(mjm, ref)
+        for _ in range(steps):
+          mujoco.mj_step(mjm, ref)
+        out.append((ref.qpos.copy(), ref.qvel.copy()))
+      return out
 
-    for _ in range(50):
-      mjw.step1(m_new, d_new)
-      mjw.step2(m_new, d_new)
-      mjw.step1(m_old, d_old)
-      mjw.step2(m_old, d_old)
+    zeros = (
+      np.zeros((nworld, m.nv), dtype=np.float32),
+      np.zeros((nworld, m.nv, 2), dtype=np.float32),
+      np.zeros((nworld, m.nu), dtype=np.float32),
+      np.zeros((nworld, m.nu, 2), dtype=np.float32),
+    )
+    nonzero = (
+      np.zeros((nworld, m.nv), dtype=np.float32),
+      np.zeros((nworld, m.nv, 2), dtype=np.float32),
+      np.zeros((nworld, m.nu), dtype=np.float32),
+      np.zeros((nworld, m.nu, 2), dtype=np.float32),
+    )
+    nonzero[0][:, 0] = 5.0
+    nonzero[1][:, 1, 0] = 0.2
+    nonzero[2][:, 0] = 0.4
+    if nworld == 2:
+      nonzero[0][1] *= 0.5
+      nonzero[2][1] *= 1.5
 
-    _assert_eq(d_new.qpos.numpy()[0], d_old.qpos.numpy()[0], "step12_qpos")
-    _assert_eq(d_new.qvel.numpy()[0], d_old.qvel.numpy()[0], "step12_qvel")
+    def check(warp, refs, label):
+      for w, (ref_qpos, ref_qvel) in enumerate(refs):
+        _assert_eq(warp[0][w], ref_qpos, f"{label}_{w}_qpos")
+        _assert_eq(warp[1][w], ref_qvel, f"{label}_{w}_qvel")
+
+    check(replay(*zeros), reference(*zeros), "zero")
+    check(replay(*nonzero), reference(*nonzero), "nonzero")
+    check(replay(*zeros), reference(*zeros), "zero_again")
 
   def test_rungekutta4_sensors(self):
     """Sensors after an rk4 step are from the start of the step, energy from the last stage."""
@@ -4819,8 +4916,6 @@ class ActuatorDampingTest(parameterized.TestCase):
       armature[1] *= 3.0
     m.actuator_damping.assign(damping)
     m.actuator_armature.assign(armature)
-    mjw.refresh_euler_damping(m)
-    self.assertTrue(m.has_euler_damping)
 
     for _ in range(10):
       mjw.step(m, d)
