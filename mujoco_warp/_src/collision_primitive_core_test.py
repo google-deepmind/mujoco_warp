@@ -887,6 +887,21 @@ def capsule_triangle_kernel(
   normal_out[0] = normal
 
 
+@wp.kernel(enable_backward=False)
+def seg_touches_triangle_kernel(
+  # In:
+  a: wp.vec3,
+  b: wp.vec3,
+  c: wp.vec3,
+  e: wp.vec3,
+  v: wp.vec3,
+  edge_dst: float,
+  # Out:
+  out: wp.array[int],
+):
+  out[0] = int(collision_primitive_core._seg_touches_triangle(a, b, b - a, c, e, v, edge_dst))
+
+
 class CapsuleTriangleTest(parameterized.TestCase):
   """Tests for capsule_triangle collision."""
 
@@ -1192,150 +1207,161 @@ class CapsuleTriangleTest(parameterized.TestCase):
     self.assertTrue(np.all(np.isfinite(normal)))
     np.testing.assert_allclose(dist[0], -0.02, atol=1e-6)
 
-  def test_capsule_interior_edge_ownership_and_piercing(self):
-    """Interior edge emitted only by owner, skipped when shaft pierces neighbor triangle."""
-    # shared Stencil2D edge 2 is (t1, t2) = ((0, 0, 0), (0, 1, 0))
-    t1 = np.array([0.0, 0.0, 0.0])
-    t2 = np.array([0.0, 1.0, 0.0])
-    t3_fold = np.array([-1.0, 0.5, -0.5])
-    nbr2_fold = np.array([1.0, 0.5, -0.5])
-
-    # horizontal shaft above the shared ridge edge: owner emits 1, non-owner emits 0
-    dist, _, normal = self._run_capsule_triangle(
-      np.array([0.0, 0.5, 0.03]),
-      np.array([1.0, 0.0, 0.0]),
-      0.05,
-      0.5,
-      t1,
-      t2,
-      t3_fold,
-      0.0,
-      margin=0.0,
-      nbr_mask=0b100,
-      nbr2=nbr2_fold,
-      edge_own=0b100,
-      nbr_active=0b100,
-    )
-    self.assertEqual(len(dist), 1)
-    np.testing.assert_allclose(dist[0], -0.02, atol=1e-6)
-    np.testing.assert_allclose(normal[0], [0.0, 0.0, -1.0], atol=1e-6)
-
-    dist_non_owner, _, _ = self._run_capsule_triangle(
-      np.array([0.0, 0.5, 0.03]),
-      np.array([1.0, 0.0, 0.0]),
-      0.05,
-      0.5,
-      t1,
-      t2,
-      t3_fold,
-      0.0,
-      margin=0.0,
-      nbr_mask=0b100,
-      nbr2=nbr2_fold,
+  @parameterized.named_parameters(
+    dict(
+      testcase_name="owner_ridge",
+      pos=(0.0, 0.5, 0.03),
+      ab=(1.0, 0.0, 0.0),
+      t3=(-1.0, 0.5, -0.5),
+      nbr2=(1.0, 0.5, -0.5),
+      expected_ncon=1,
+      expected_dist=-0.02,
+      expected_normal=(0.0, 0.0, -1.0),
+    ),
+    dict(
+      testcase_name="non_owner_ridge",
+      pos=(0.0, 0.5, 0.03),
+      ab=(1.0, 0.0, 0.0),
+      t3=(-1.0, 0.5, -0.5),
+      nbr2=(1.0, 0.5, -0.5),
       edge_own=0,
-      nbr_active=0b100,
-    )
-    self.assertEqual(len(dist_non_owner), 0)
-
-    # vertical shaft piercing the flat neighbor triangle near the shared edge: owner skips snag
-    t3_flat = np.array([-1.0, 0.5, 0.0])
-    nbr2_flat = np.array([1.0, 0.5, 0.0])
-    dist_pierce, _, _ = self._run_capsule_triangle(
-      np.array([0.02, 0.5, 0.4]),
-      np.array([0.0, 0.0, 1.0]),
-      0.05,
-      0.5,
-      t1,
-      t2,
-      t3_flat,
-      0.0,
-      margin=0.0,
-      nbr_mask=0b100,
-      nbr2=nbr2_flat,
-      edge_own=0b100,
-      nbr_active=0b100,
-    )
-    self.assertEqual(len(dist_pierce), 0)
-
-    # inactive (same-body filtered) neighbor: non-owner still emits edge contact
-    dist_inactive, _, _ = self._run_capsule_triangle(
-      np.array([0.0, 0.5, 0.03]),
-      np.array([1.0, 0.0, 0.0]),
-      0.05,
-      0.5,
-      t1,
-      t2,
-      t3_fold,
-      0.0,
-      margin=0.0,
-      nbr_mask=0b100,
-      nbr2=nbr2_fold,
+      expected_ncon=0,
+    ),
+    dict(
+      testcase_name="piercing_flat",
+      pos=(0.02, 0.5, 0.4),
+      ab=(0.0, 0.0, 1.0),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(1.0, 0.5, 0.0),
+      expected_ncon=0,
+    ),
+    dict(
+      testcase_name="inactive_non_owner",
+      pos=(0.0, 0.5, 0.03),
+      ab=(1.0, 0.0, 0.0),
+      t3=(-1.0, 0.5, -0.5),
+      nbr2=(1.0, 0.5, -0.5),
       edge_own=0,
       nbr_active=0,
-    )
-    self.assertEqual(len(dist_inactive), 1)
-    np.testing.assert_allclose(dist_inactive[0], -0.02, atol=1e-6)
-
-    # concave fold (zout = 0.03): capsule crosses extended planes but stays above triangles;
-    # owner must still emit the interior edge (no 1 -> 0 concave-fold drop)
-    dist_concave, pos_concave, nrm_concave = self._run_capsule_triangle(
-      np.array([0.0, 0.25, 0.03]),
-      np.array([1.0, 0.0, 0.0]),
-      0.05,
-      1.5,
-      t1,
-      t2,
-      np.array([-1.0, 0.5, 0.03]),
-      0.0,
-      margin=0.0,
-      nbr_mask=0b100,
-      nbr2=np.array([1.0, 0.5, 0.03]),
-      edge_own=0b100,
-      nbr_active=0b100,
-    )
-    interior = [i for i in range(len(dist_concave)) if abs(pos_concave[i][0]) < 0.1]
-    self.assertEqual(len(interior), 1)
-    np.testing.assert_allclose(dist_concave[interior[0]], -0.02, atol=1e-6)
-    np.testing.assert_allclose(nrm_concave[interior[0]], [0.0, 0.0, -1.0], atol=1e-6)
-
-    # folded-cloth piercing where owner T0 has d1 * d2 > 0 while shaft pierces T1:
-    # _seg_touches_triangle suppresses the lateral snag on T0
-    dist_fold_pierce, _, _ = self._run_capsule_triangle(
-      np.array([0.02, 0.5, 0.4]),
-      np.array([0.0, 0.0, 1.0]),
-      0.05,
-      0.5,
-      t1,
-      t2,
-      np.array([-0.1, 0.5, 1.0]),
-      0.0,
-      margin=0.0,
-      nbr_mask=0b100,
-      nbr2=nbr2_flat,
-      edge_own=0b100,
-      nbr_active=0b100,
-    )
-    self.assertEqual(len(dist_fold_pierce), 0)
-
-    # pinned (inactive) non-owner T1 pierced by shaft: owner T0 must still emit the interior edge
-    dist_pin_non_owner, _, nrm_pin_non_owner = self._run_capsule_triangle(
-      np.array([0.02, 0.5, 0.4]),
-      np.array([0.0, 0.0, 1.0]),
-      0.05,
-      0.5,
-      t1,
-      t2,
-      t3_flat,
-      0.0,
-      margin=0.0,
-      nbr_mask=0b100,
-      nbr2=nbr2_flat,
-      edge_own=0b100,
+      expected_ncon=1,
+      expected_dist=-0.02,
+    ),
+    dict(
+      testcase_name="concave_fold",
+      pos=(0.0, 0.25, 0.03),
+      ab=(3.0, 0.0, 0.0),
+      t3=(-1.0, 0.5, 0.03),
+      nbr2=(1.0, 0.5, 0.03),
+      interior_only=True,
+      expected_ncon=1,
+      expected_dist=-0.02,
+      expected_normal=(0.0, 0.0, -1.0),
+    ),
+    dict(
+      testcase_name="folded_pierce",
+      pos=(0.02, 0.5, 0.4),
+      ab=(0.0, 0.0, 1.0),
+      t3=(-0.1, 0.5, 1.0),
+      nbr2=(1.0, 0.5, 0.0),
+      expected_ncon=0,
+    ),
+    dict(
+      testcase_name="pinned_non_owner",
+      pos=(0.02, 0.5, 0.4),
+      ab=(0.0, 0.0, 1.0),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(1.0, 0.5, 0.0),
       nbr_active=0,
+      expected_ncon=1,
+      expected_dist=-0.03,
+      expected_normal=(-1.0, 0.0, 0.0),
+    ),
+    dict(
+      testcase_name="endpoint_on_plane_active",
+      pos=(0.0, 0.5, 0.04),
+      ab=(-0.4, 0.0, 0.08),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(1.0, 0.5, 0.0),
+      expected_ncon=0,
+    ),
+    dict(
+      testcase_name="endpoint_on_plane_inactive",
+      pos=(0.0, 0.5, 0.04),
+      ab=(-0.4, 0.0, 0.08),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(1.0, 0.5, 0.0),
+      nbr_active=0,
+      expected_ncon=1,
+    ),
+    dict(
+      testcase_name="degenerate_neighbor",
+      pos=(0.02, 0.5, 0.4),
+      ab=(0.0, 0.0, 1.0),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(0.0, 0.5, 0.0),
+      expected_ncon=1,
+      expected_dist=-0.03,
+      expected_normal=(-1.0, 0.0, 0.0),
+    ),
+  )
+  def test_capsule_interior_edge_ownership_and_piercing(
+    self,
+    pos,
+    ab,
+    t3,
+    nbr2,
+    expected_ncon,
+    edge_own=0b100,
+    nbr_active=0b100,
+    interior_only=False,
+    expected_dist=None,
+    expected_normal=None,
+  ):
+    """Interior edge emitted only by owner, skipped when shaft touches active neighbor."""
+    ab_arr = np.asarray(ab, dtype=float)
+    length = float(np.linalg.norm(ab_arr))
+    dist, cpos, normal = self._run_capsule_triangle(
+      np.asarray(pos),
+      ab_arr / length,
+      0.05,
+      0.5 * length,
+      np.array([0.0, 0.0, 0.0]),
+      np.array([0.0, 1.0, 0.0]),
+      np.asarray(t3),
+      0.0,
+      margin=0.0,
+      nbr_mask=0b100,
+      nbr2=np.asarray(nbr2),
+      edge_own=edge_own,
+      nbr_active=nbr_active,
     )
-    self.assertEqual(len(dist_pin_non_owner), 1)
-    np.testing.assert_allclose(dist_pin_non_owner[0], -0.03, atol=1e-6)
-    np.testing.assert_allclose(nrm_pin_non_owner[0], [-1.0, 0.0, 0.0], atol=1e-6)
+    if interior_only:
+      idx = [i for i in range(len(dist)) if abs(cpos[i][0]) < 0.1]
+      dist, normal = dist[idx], normal[idx]
+    self.assertEqual(len(dist), expected_ncon)
+    if expected_dist is not None:
+      np.testing.assert_allclose(dist[0], expected_dist, atol=1e-6)
+    if expected_normal is not None:
+      np.testing.assert_allclose(normal[0], expected_normal, atol=1e-6)
+
+  @parameterized.parameters((0.5, 1), (1.5, 0))
+  def test_seg_touches_triangle_coplanar(self, x, expected):
+    """Coplanar crossing with endpoints outside T1 exercises _segment_weights branch."""
+    touch_out = wp.full(1, -1, dtype=int)
+    wp.launch(
+      seg_touches_triangle_kernel,
+      dim=1,
+      inputs=[
+        wp.vec3(x, -0.5, 0.0),
+        wp.vec3(x, 1.5, 0.0),
+        wp.vec3(0.0, 0.0, 0.0),
+        wp.vec3(0.0, 1.0, 0.0),
+        wp.vec3(1.0, 0.5, 0.0),
+        x,
+      ],
+      outputs=[touch_out],
+    )
+    self.assertEqual(touch_out.numpy()[0], expected)
 
 
 @wp.kernel(enable_backward=False)
