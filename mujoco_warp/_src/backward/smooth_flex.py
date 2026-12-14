@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Flex force and equality VJPs for the supported continuous integrators.
+"""Adjoints for flex forces and equality constraints.
 
 The local contractions differentiate the forces evaluated by the forward, including its
 finite-step elastic damper, and propagate vertex motions through their body attachments.

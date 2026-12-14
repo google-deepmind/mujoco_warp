@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Feature recovery and differentiable replay for GJK/EPA collision adjoints."""
+"""Adjoints for contact features selected by GJK and EPA."""
 
 from typing import Tuple
 
@@ -31,7 +31,7 @@ from mujoco_warp._src.types import mat43
 wp.set_module_options({"enable_backward": True})
 
 
-# Internal probe results.
+# Feature selected by the collision query.
 TAG_NONE = wp.constant(0)
 TAG_GJK_FEATURE = wp.constant(1)
 TAG_EPA = wp.constant(3)

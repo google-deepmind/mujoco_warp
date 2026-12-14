@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""VJPs for tendon geometry, wrapping, and passive forces."""
+"""Adjoints for tendon geometry, wrapping and passive forces."""
 
 import warp as wp
 
@@ -30,14 +30,14 @@ from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.warp_util import cache_kernel
 
-# Adjoint reductions use unordered atomics; deterministic backward execution is deferred.
+# Tendon gradients from multiple paths accumulate with unordered atomics.
 wp.set_module_options({"enable_backward": True})
 
 
 @wp.func_grad(util_misc.wrap_inside)
 def _wrap_inside_vjp(end: wp.vec4, radius: float, length_bar: float, point0_bar: wp.vec2, point1_bar: wp.vec2):
-  # At the contact point p=r*u(theta), the tangential component of the two segment
-  # directions vanishes. Differentiate that stationarity equation, not the Newton iterations.
+  # At p = r*u(theta) the tangential components of the two segment directions cancel.
+  # Differentiate this stationarity condition at the converged angle.
   length, point, _, converged = util_misc._wrap_inside(end, radius)
   if length < 0.0:
     return

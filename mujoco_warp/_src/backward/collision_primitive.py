@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""VJPs for collision geometry and contact position dependence."""
+"""Adjoints for primitive contact geometry."""
 
 import warp as wp
 
@@ -33,11 +33,10 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
-# adjoint module: backward stays on so AD leaves differentiate through cross-module @wp.funcs
 wp.set_module_options({"enable_backward": True})
 
 
-# Match MJ_COLLISION_TABLE ordering; commented pairs are unsupported.
+# Match MJ_COLLISION_TABLE order. Commented pairs have no backward rule.
 _SUPPORTED_PAIRS = {
   (GeomType.PLANE, GeomType.SPHERE),
   (GeomType.PLANE, GeomType.CAPSULE),
