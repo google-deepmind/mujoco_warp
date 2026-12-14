@@ -59,6 +59,192 @@ def mocap_quat_vjp(quat: wp.quat, torque: wp.vec3) -> wp.quat:
   return wp.quat(0.0, 0.0, 0.0, 0.0)
 
 
+@wp.func
+def _body_wrench(
+  # In:
+  rotation: wp.quat,
+  adj_xpos: wp.array2d[wp.vec3],
+  adj_xquat: wp.array2d[wp.quat],
+  worldid: int,
+  bodyid: int,
+) -> wp.spatial_vector:
+  """Converts Cartesian position/orientation cotangents to a wrench about the body origin."""
+  force, torque = wp.vec3(), wp.vec3()
+  if adj_xpos:
+    force = adj_xpos[worldid, bodyid]
+  if adj_xquat:
+    torque = math_bwd.adj_quat_rotation(rotation, adj_xquat[worldid, bodyid])
+  return wp.spatial_vector(torque, force)
+
+
+@cache_kernel
+def _kinematics_vjp(nbody: int):
+  """Projects joint and mocap subtree wrenches in bounded body chunks."""
+  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_CHUNK)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    njnt: int,
+    nsite: int,
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    site_bodyid: wp.array[int],
+    site_pos: wp.array2d[wp.vec3],
+    body_subtreenum: wp.array[int],
+    mocap_bodyid: wp.array[int],
+    # Data in:
+    qpos_in: wp.array2d[float],
+    mocap_quat_in: wp.array2d[wp.quat],
+    xpos_in: wp.array2d[wp.vec3],
+    xquat_in: wp.array2d[wp.quat],
+    xanchor_in: wp.array2d[wp.vec3],
+    xaxis_in: wp.array2d[wp.vec3],
+    # In:
+    ninput: int,
+    # Out:
+    adj_site_xpos_out: wp.array2d[wp.vec3],
+    adj_xpos_out: wp.array2d[wp.vec3],
+    adj_xquat_out: wp.array2d[wp.quat],
+    adj_qpos_out: wp.array2d[float],
+    adj_mocap_pos_out: wp.array2d[wp.vec3],
+    adj_mocap_quat_out: wp.array2d[wp.quat],
+  ):
+    worldid, lane = wp.tid()
+    # Taping enables pose gradients even for a state-only loss. Check the seeds
+    # per world on every graph replay before doing the subtree projections.
+    seeded = int(0)
+    for body in range(lane, wp.static(nbody), wp.block_dim()):
+      if adj_xpos_out and not (adj_xpos_out[worldid, body] == wp.vec3()):
+        seeded = 1
+      if adj_xquat_out and not (adj_xquat_out[worldid, body] == wp.quat()):
+        seeded = 1
+    if adj_site_xpos_out:
+      for siteid in range(lane, nsite, wp.block_dim()):
+        if not (adj_site_xpos_out[worldid, siteid] == wp.vec3()):
+          seeded = 1
+    if wp.tile_sum(wp.tile(seeded))[0] == 0:
+      return
+
+    site_worldid = worldid % site_pos.shape[0]
+    positions = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.vec3, storage="shared")
+    wrenches = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+    for body_start in range(0, wp.static(nbody), wp.static(tile_size)):
+      for start in range(0, wp.static(tile_size), wp.block_dim()):
+        body = body_start + start + lane
+        position, wrench = wp.vec3(), wp.spatial_vector()
+        if body < wp.static(nbody):
+          position = xpos_in[worldid, body]
+          rotation = xquat_in[worldid, body]
+          wrench = _body_wrench(rotation, adj_xpos_out, adj_xquat_out, worldid, body)
+          # The same lane owns this body's pose and its sites.
+          if adj_xpos_out:
+            adj_xpos_out[worldid, body] = wp.vec3()
+          if adj_xquat_out:
+            adj_xquat_out[worldid, body] = wp.quat(0.0, 0.0, 0.0, 0.0)
+          if adj_site_xpos_out:
+            for siteid in range(nsite):
+              if site_bodyid[siteid] == body:
+                pos_bar = adj_site_xpos_out[worldid, siteid]
+                adj_site_xpos_out[worldid, siteid] = wp.vec3()
+                offset = math.rot_vec_quat(site_pos[site_worldid, siteid], rotation)
+                wrench += smooth.transform_force(pos_bar, wp.vec3(), -offset)
+        wp.tile_assign(positions, wp.tile(position, preserve_type=True), offset=(start,))
+        wp.tile_assign(wrenches, wp.tile(wrench, preserve_type=True), offset=(start,))
+
+      for inputid in range(lane, ninput, wp.block_dim()):
+        if inputid < njnt:
+          bodyid = jnt_bodyid[inputid]
+          origin = xanchor_in[worldid, inputid]
+        else:
+          bodyid = mocap_bodyid[inputid - njnt]
+          origin = xpos_in[worldid, bodyid]
+        subtree_end = wp.min(bodyid + body_subtreenum[bodyid], body_start + wp.static(tile_size))
+        force, torque = wp.vec3(), wp.vec3()
+        for child in range(wp.max(bodyid, body_start), subtree_end):
+          position = positions[child - body_start]
+          wrench = wrenches[child - body_start]
+          child_force = wp.spatial_bottom(wrench)
+          force += child_force
+          shifted = smooth.transform_force(child_force, wp.spatial_top(wrench), origin - position)
+          torque += wp.spatial_top(shifted)
+        if inputid < njnt:
+          qposadr = jnt_qposadr[inputid]
+          jnttype = jnt_type[inputid]
+          if jnttype == JointType.FREE or jnttype == JointType.BALL:
+            if jnttype == JointType.FREE:
+              for i in range(3):
+                value = force[i]
+                adj_qpos_out[worldid, qposadr + i] = adj_qpos_out[worldid, qposadr + i] + value
+              qposadr += 3
+            torque_local = math.rot_vec_quat(torque, math.quat_inv(xquat_in[worldid, bodyid]))
+            qpos_quat = wp.quat(
+              qpos_in[worldid, qposadr],
+              qpos_in[worldid, qposadr + 1],
+              qpos_in[worldid, qposadr + 2],
+              qpos_in[worldid, qposadr + 3],
+            )
+            quat_grad = joint_quat_vjp(qpos_quat, torque_local)
+            for i in range(4):
+              value = quat_grad[i]
+              adj_qpos_out[worldid, qposadr + i] = adj_qpos_out[worldid, qposadr + i] + value
+          else:
+            value = wp.dot(xaxis_in[worldid, inputid], torque)
+            if jnttype == JointType.SLIDE:
+              value = wp.dot(xaxis_in[worldid, inputid], force)
+            adj_qpos_out[worldid, qposadr] = adj_qpos_out[worldid, qposadr] + value
+        else:
+          mocapid = inputid - njnt
+          quat_grad = mocap_quat_vjp(mocap_quat_in[worldid, mocapid], torque)
+          adj_mocap_pos_out[worldid, mocapid] = adj_mocap_pos_out[worldid, mocapid] + force
+          adj_mocap_quat_out[worldid, mocapid] = adj_mocap_quat_out[worldid, mocapid] + quat_grad
+      if wp.static(nbody > tile_size):
+        # Synchronize readers before the next chunk overwrites shared storage.
+        tile_sync()
+
+  return kernel
+
+
+@event_scope
+def kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data):
+  """Maps kinematic output gradients to qpos and mocap inputs."""
+  mocap_grad = d_in.mocap_pos.grad is not None or d_in.mocap_quat.grad is not None
+  ninput = m.njnt + (m.nmocap if mocap_grad else 0)
+  block_dim = util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
+  wp.launch_tiled(
+    _kinematics_vjp(m.nbody),
+    dim=d_bwd.nworld,
+    block_dim=block_dim,
+    inputs=[
+      m.njnt,
+      m.nsite,
+      m.jnt_type,
+      m.jnt_qposadr,
+      m.jnt_bodyid,
+      m.site_bodyid,
+      m.site_pos,
+      m.body_subtreenum,
+      m.mocap_bodyid,
+      d_bwd.qpos,
+      d_bwd.mocap_quat,
+      d_bwd.xpos,
+      d_bwd.xquat,
+      d_bwd.xanchor,
+      d_bwd.xaxis,
+      ninput,
+    ],
+    outputs=[
+      d_out.site_xpos.grad,
+      d_out.xpos.grad,
+      d_out.xquat.grad,
+      d_in.qpos.grad,
+      d_in.mocap_pos.grad,
+      d_in.mocap_quat.grad,
+    ],
+  )
+
+
 @wp.kernel
 def kinematics_mocap_vjp(
   # Model:

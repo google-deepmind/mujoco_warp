@@ -23,6 +23,8 @@ import warp as wp
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import SavedKinematics
+from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
@@ -32,7 +34,7 @@ from mujoco_warp._src.types import Model
 wp.set_module_options({"enable_backward": False})
 
 STATE_FIELDS = ("time", "qpos", "qvel", "act", "qacc_warmstart")
-POSE_FIELDS = ("site_xpos", "xpos", "xquat")
+POSE_FIELDS = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
 JACOBIAN_FIELDS = ("xpos", "xquat", "xanchor", "xaxis")
 
 # A caller can bind the same array to each Data when a load or a control is
@@ -233,3 +235,48 @@ def solver_data(d: Data, bc: BackwardContext) -> Data:
     return d
   efc = dataclasses.replace(d.efc, force=bc.efc_force, state=bc.efc_state)
   return dataclasses.replace(d, efc=efc)
+
+
+def _save_poses(fk: SavedKinematics):
+  fields = ("qpos", "mocap_quat", *JACOBIAN_FIELDS)
+  # A later FK call can overwrite these attachment poses before backward.
+  if fk.m.ntendon or fk.m.nflex:
+    fields += ("mocap_pos", "xipos", "xiquat", "subtree_com", "cdof")
+  if fk.m.ntendon:
+    fields += ("site_xpos", "geom_xpos", "geom_xquat")
+  if fk.m.nflex:
+    fields += ("flexvert_xpos", "flexnode_xpos")
+  saved = {name: wp.clone(a, requires_grad=False) for name in fields if (a := vars(fk.d_out)[name]).size}
+  fk.d_bwd = dataclasses.replace(fk.d_out, **saved)
+
+
+def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data, bc: BackwardContext) -> SavedKinematics:
+  """Preserve earlier poses before a refresh overwrites them."""
+  fk = SavedKinematics(m=diff.snapshot(m), d_out=diff.snapshot(d), context=bc)
+  for index, state in diff.recorded_states(tape):
+    if not isinstance(state, (SavedKinematics, SavedStep)):
+      continue
+    if not any(diff.overlaps(vars(state.d_out)[name], vars(d)[name]) for name in JACOBIAN_FIELDS):
+      continue
+    if isinstance(state, SavedStep):
+      fk.previous_step = state
+      fk.adjacent = index == len(tape.launches) - 1
+      break
+    # A second refresh can have a different qpos binding with the same pose storage.
+    if state.d_bwd is state.d_out:
+      _save_poses(state)
+  return fk
+
+
+def save_kinematics_outputs(fk: SavedKinematics):
+  step = fk.previous_step
+  if step is None:
+    # A standalone FK can be followed by another in-place call.
+    _save_poses(fk)
+    return
+  # Borrow the latest poses. The step VJP needs the old input configuration.
+  fk.d_bwd = fk.d_out
+  step.replay_poses = True
+  if fk.adjacent and all(vars(step.d_out)[name] is vars(fk.d_out)[name] for name in POSE_FIELDS):
+    step.poses_used = False
+  fk.previous_step = None

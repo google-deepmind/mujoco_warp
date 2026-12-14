@@ -231,13 +231,26 @@ class SavedStep:
   d_bwd: Data = dataclasses.field(init=False)
   context: BackwardContext
   buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
+  poses_used: bool = True
   replay_poses: bool = False
 
 
 @dataclasses.dataclass
 class SavedKinematics:
-  """Model and Data bindings for one kinematics call."""
+  """Data retained for the backward pass of fwd_kinematics.
+
+  Attributes:
+    m: model and parameter bindings at the time of the call
+    d_out: Data that receives the pose outputs and their gradients
+    context: shared scratch for tendon and flex derivatives
+    d_bwd: Data with the configuration and poses used by the kinematics adjoint
+    previous_step: step whose pose outputs this call overwrites, if any
+    adjacent: whether the step immediately precedes this call on the tape
+  """
 
   m: Model
   d_out: Data
   context: BackwardContext
+  d_bwd: Data | None = None
+  previous_step: SavedStep | None = None
+  adjacent: bool = False

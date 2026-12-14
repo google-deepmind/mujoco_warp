@@ -41,6 +41,67 @@ def _arrays(obj):
         yield f"{name}.{child}", x
 
 
+@wp.kernel(enable_backward=True)
+def _site_loss(
+  # In:
+  sites: wp.array2d[wp.vec3],
+  # Out:
+  loss_out: wp.array[float],
+):
+  w = wp.tid()
+  x = sites[w, 0][0]
+  loss_out[w] = x * x
+
+
+@wp.struct
+class _Sites:
+  xpos: wp.array2d[wp.vec3]
+
+
+@wp.struct
+class _Observation:
+  sites: _Sites
+  scale: float
+
+
+@wp.kernel(enable_backward=True)
+def _observation_loss(
+  # In:
+  observation: _Observation,
+  # Out:
+  loss_out: wp.array[float],
+):
+  w = wp.tid()
+  x = observation.sites.xpos[w, 0][0]
+  loss_out[w] = observation.scale * x * x
+
+
+@wp.kernel(enable_backward=True)
+def _set_command(
+  # In:
+  command: wp.array2d[float],
+  # Data out:
+  ctrl_out: wp.array2d[float],
+):
+  w = wp.tid()
+  ctrl_out[w, 0] = command[w, 0]
+
+
+@wp.kernel(enable_backward=True)
+def _loss(
+  # Data in:
+  qpos_in: wp.array2d[float],
+  qvel_in: wp.array2d[float],
+  site_xpos_in: wp.array2d[wp.vec3],
+  # Out:
+  loss_out: wp.array[float],
+):
+  w = wp.tid()
+  p = site_xpos_in[w, 0]
+  value = qpos_in[w, 0] * qvel_in[w, 0] + p[0] + 0.3 * p[2]
+  wp.atomic_add(loss_out, 0, value)  # kernel_analyzer: ignore[atomic]
+
+
 class ForwardAdjointTest(parameterized.TestCase):
   """Damped integration preserves local control authority and saturation."""
 
@@ -974,6 +1035,236 @@ class StateTest(parameterized.TestCase):
           np.testing.assert_array_equal(arr.grad.numpy(), 0)
     if nworld == 2:
       self.assertFalse(np.allclose(*d.ctrl.grad.numpy()))
+
+  @parameterized.parameters(1, 2)
+  def test_saved_kinematics(self, nworld):
+    """Later calls may change the pose buffers before a recorded loss is differentiated."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco><worldbody>
+        <body pos="0 0 1"><joint axis="0 0 1"/><geom size=".1"/>
+          <body pos=".3 0 0"><joint axis="0 1 0"/><geom size=".05"/><site pos=".2 .1 .3"/></body>
+        </body>
+      </worldbody></mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    q = np.array([[0.4, -0.6], [-0.3, 0.7]], dtype=np.float32)[:nworld]
+    d.qpos.assign(q)
+    d.site_xpos.fill_(wp.vec3(wp.inf))
+    with wp.Tape() as tape:
+      mjw.fwd_kinematics(m, d)
+    for a in (d.qfrc_applied, d.xfrc_applied):
+      self.assertIsNone(a.grad)
+    _, rule = next(diff.recorded_states(tape))
+    self.assertIsNone(rule.context.solver_ctx)
+    self.assertIsNot(rule.d_bwd.xpos, d.xpos)
+    self.assertIsNot(rule.d_bwd.xquat, d.xquat)
+    d.qpos.zero_()
+    mjw.fwd_kinematics(m, d)
+    seed = np.array([[0.6, -0.4, 0.3], [0.2, 0.1, -0.7]], dtype=np.float32)[:nworld]
+    tape.backward(grads={d.site_xpos: wp.array(seed[:, None], dtype=wp.vec3)})
+    actual = d.qpos.grad.numpy()
+    for w in range(nworld):
+      mjd.qpos[:] = q[w]
+      mujoco.mj_forward(mjm, mjd)
+      jac = np.zeros((3, m.nv))
+      mujoco.mj_jacSite(mjm, mjd, jac, None, 0)
+      np.testing.assert_allclose(actual[w], seed[w] @ jac, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+    np.testing.assert_array_equal(d.site_xpos.grad.numpy(), 0)
+
+  @parameterized.product(nworld=(1, 2), refresh_first=(False, True), struct=(False, True))
+  def test_site_view_before_refresh(self, nworld, refresh_first, struct):
+    """A native site loss keeps its own value and pose Jacobian across a later refresh."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".01"/>
+        <worldbody><body>
+          <joint axis="0 0 1"/><geom size=".1" mass="1"/>
+          <site/><site pos="1 0 0"/>
+        </body></worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    qpos = np.array([0.3, -0.4], np.float32)[:nworld]
+    d.qpos.assign(qpos[:, None])
+    d.qvel.fill_(50.0)
+    other = dataclasses.replace(out, qpos=wp.full_like(d.qpos, 1.2))
+    loss = wp.empty(nworld, requires_grad=True)
+    seed = wp.ones(nworld)
+
+    def run():
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+        if refresh_first:
+          mjw.fwd_kinematics(m, out)
+        sites = out.site_xpos[:, 1:]
+        if struct:
+          obs = _Observation()
+          obs.sites.xpos = sites
+          obs.scale = 1.0
+          wp.launch(_observation_loss, nworld, inputs=[obs], outputs=[loss])
+        else:
+          wp.launch(_site_loss, nworld, inputs=[sites], outputs=[loss])
+        mjw.fwd_kinematics(m, other if refresh_first else out)
+        if struct:
+          self.assertIs(obs.sites.xpos, sites)
+      tape.zero()
+      tape.backward(grads={loss: seed})
+
+    run()
+    if d.qpos.device.is_cuda:
+      with wp.ScopedCapture() as capture:
+        run()
+      qpos = qpos + 0.15
+      d.qpos.assign(qpos[:, None])
+      wp.capture_launch(capture.graph)
+    dt = 0.01 if refresh_first else 0.0
+    angle = qpos + 50.0 * dt
+    np.testing.assert_allclose(loss.numpy(), np.cos(angle) ** 2, atol=1e-6)
+    np.testing.assert_allclose(d.qpos.grad.numpy()[:, 0], -np.sin(2 * angle), atol=1e-6)
+    np.testing.assert_allclose(d.qvel.grad.numpy()[:, 0], -dt * np.sin(2 * angle), atol=1e-6)
+    if refresh_first:
+      np.testing.assert_array_equal(other.qpos.grad.numpy(), 0.0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), steps=(1, 2, 4, 7))
+  def test_pose_loss(self, nworld, integrator, steps):
+    """Backpropagate through the ordinary public API, including the terminal FK."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".006" integrator="{integrator}" solver="Newton" iterations="100" tolerance="1e-12"/>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint name="elbow" axis="0 1 0" armature=".2" damping=".17" stiffness=".3"/>
+            <geom type="capsule" fromto="0 0 0 .25 0 0" size=".02" mass=".5"/>
+            <site pos=".25 0 0"/>
+          </body>
+        </worldbody>
+        <actuator><position joint="elbow" kp="4" kv=".25"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    state = np.array([[0.43, -0.3, 0.11], [-0.2, 0.1, 0.4]], np.float32)[:nworld]
+    fields = (d.qpos, d.qvel, d.ctrl)
+    for i, f in enumerate(fields):
+      f.assign(state[:, i : i + 1].copy())
+    loss = wp.zeros(1, requires_grad=True)
+    states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(steps)]
+    with wp.Tape() as tape:
+      for src, dst in zip(states, states[1:]):
+        mjw.step(m, src, dst)
+      d = states[-1]
+      mjw.fwd_kinematics(m, d)
+      wp.launch(_loss, nworld, inputs=[d.qpos, d.qvel, d.site_xpos], outputs=[loss])
+    expected = {k: a.numpy().tobytes() for k, a in _arrays(d)}
+    tape.backward(loss=loss)
+    self.assertEqual(expected, {k: a.numpy().tobytes() for k, a in _arrays(d)})
+    actual = np.concatenate([f.grad.numpy() for f in fields], axis=1)
+
+    def evaluate(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[0], mjd.qvel[0], mjd.ctrl[0] = x
+      mujoco.mj_step(mjm, mjd, nstep=steps)
+      mujoco.mj_forward(mjm, mjd)
+      p = mjd.site_xpos[0]
+      return mjd.qpos[0] * mjd.qvel[0] + p[0] + 0.3 * p[2]
+
+    for w in range(nworld):
+      x = state[w].astype(float)
+      reference = [(evaluate(x + h) - evaluate(x - h)) / 2e-6 for h in np.eye(3) * 1e-6]
+      np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+    tape.zero()
+    for f in fields:
+      np.testing.assert_array_equal(f.grad.numpy(), 0.0)
+    tape.backward(loss=loss)
+    np.testing.assert_allclose(np.concatenate([f.grad.numpy() for f in fields], axis=1), actual, rtol=1e-5, atol=1e-5)
+
+  @parameterized.product(nworld=(1, 2), steps=(3, 7, 17))
+  def test_intermediate_loss(self, nworld, steps):
+    """An intervening loss reads cached poses. Two held controls keep separate gradients."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast" gravity="0 0 0" timestep=".005"/>
+        <worldbody>
+          <body><joint name="j" axis="0 1 0" armature=".1"/>
+            <geom type="capsule" fromto="0 0 0 .2 0 0" size=".03" mass=".5"/>
+            <site pos=".2 0 .1"/>
+          </body>
+        </worldbody>
+        <actuator><position joint="j" kp="3" kv=".2"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    state = np.array([[0.4, 0.21, -0.3, 0.17], [-0.3, 0.15, 0.11, 0.23]], np.float32)[:nworld]
+    d.qpos.assign(state[:, :1].copy())
+    d.qvel.assign(state[:, 1:2].copy())
+    ctrl = [wp.array(state[:, i : i + 1].copy()) for i in (2, 3)]
+    split = steps // 2
+    loss = wp.zeros(1, requires_grad=True)
+    states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(steps)]
+    out = states[-1]
+
+    def run():
+      with wp.Tape() as tape:
+        for i in range(steps):
+          src = dataclasses.replace(states[i], ctrl=ctrl[int(i >= split)])
+          dst = states[i + 1]
+          mjw.step(m, src, dst)
+          if i == split - 1:
+            wp.launch(_loss, nworld, inputs=[dst.qpos, dst.qvel, dst.site_xpos], outputs=[loss])
+        mjw.fwd_kinematics(m, out)
+        wp.launch(_loss, nworld, inputs=[out.qpos, out.qvel, out.site_xpos], outputs=[loss])
+      tape.zero()
+      tape.backward(loss=loss)
+
+    run()
+    if d.qpos.device.is_cuda and steps == 7:
+      with wp.ScopedCapture() as capture:
+        run()
+      for _ in range(2):
+        d.qpos.assign(state[:, :1].copy())
+        d.qvel.assign(state[:, 1:2].copy())
+        loss.zero_()
+        wp.capture_launch(capture.graph)
+    actual = np.column_stack([a.grad.numpy() for a in (d.qpos, d.qvel, *ctrl)])
+
+    def evaluate(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[0], mjd.qvel[0], mjd.ctrl[0] = x[:3]
+      mujoco.mj_step(mjm, mjd, nstep=split)
+      intermediate = mjd.qpos[0] * mjd.qvel[0] + mjd.site_xpos[0, 0] + 0.3 * mjd.site_xpos[0, 2]
+      mjd.ctrl[0] = x[3]
+      mujoco.mj_step(mjm, mjd, nstep=steps - split)
+      mujoco.mj_forward(mjm, mjd)
+      return intermediate + mjd.qpos[0] * mjd.qvel[0] + mjd.site_xpos[0, 0] + 0.3 * mjd.site_xpos[0, 2]
+
+    for w in range(nworld):
+      x = state[w].astype(float)
+      reference = [(evaluate(x + h) - evaluate(x - h)) / 2e-6 for h in np.eye(4) * 1e-6]
+      np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
 
 
 if __name__ == "__main__":

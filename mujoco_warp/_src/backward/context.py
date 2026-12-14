@@ -492,7 +492,6 @@ _STEP_MODEL_FIELDS = (
   + collision_flex_bwd.PARAMETER_FIELDS
 )
 _KINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
-_KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
 
 
 def _fwd_kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
@@ -545,80 +544,6 @@ def _write_user_adjoints(d: Data, d_out: Data, bc: BackwardContext):
     copied = _copied_grad(src, dst)
     if copied is not None:
       wp.launch(_accum_user_adjoint, dim=src.shape, inputs=[copied], outputs=[src.grad])
-
-
-@wp.kernel(enable_backward=False)
-def _accum_kinematics_adjoints(
-  # In:
-  adj_qpos: wp.array2d[float],
-  adj_mocap_pos: wp.array2d[wp.vec3],
-  adj_mocap_quat: wp.array2d[wp.quat],
-  # Out:
-  adj_qpos_out: wp.array2d[float],
-  adj_mocap_pos_out: wp.array2d[wp.vec3],
-  adj_mocap_quat_out: wp.array2d[wp.quat],
-  adj_site_xpos_out: wp.array2d[wp.vec3],
-  adj_xpos_out: wp.array2d[wp.vec3],
-  adj_xquat_out: wp.array2d[wp.quat],
-  adj_ten_length_out: wp.array2d[float],
-  adj_ten_J_out: wp.array2d[float],
-  adj_flexvert_xpos_out: wp.array2d[wp.vec3],
-  adj_flexnode_xpos_out: wp.array2d[wp.vec3],
-):
-  w, i = wp.tid()
-  if adj_qpos_out and i < adj_qpos_out.shape[1]:
-    adj_qpos_out[w, i] += adj_qpos[w, i]
-  if adj_mocap_pos_out and i < adj_mocap_pos_out.shape[1]:
-    adj_mocap_pos_out[w, i] += adj_mocap_pos[w, i]
-  if adj_mocap_quat_out and i < adj_mocap_quat_out.shape[1]:
-    adj_mocap_quat_out[w, i] += adj_mocap_quat[w, i]
-  if adj_site_xpos_out and i < adj_site_xpos_out.shape[1]:
-    adj_site_xpos_out[w, i] = wp.vec3()
-  if adj_xpos_out and i < adj_xpos_out.shape[1]:
-    adj_xpos_out[w, i] = wp.vec3()
-  if adj_xquat_out and i < adj_xquat_out.shape[1]:
-    adj_xquat_out[w, i] = wp.quat(0.0, 0.0, 0.0, 0.0)
-  if adj_ten_length_out and i < adj_ten_length_out.shape[1]:
-    adj_ten_length_out[w, i] = 0.0
-  if adj_ten_J_out and i < adj_ten_J_out.shape[1]:
-    adj_ten_J_out[w, i] = 0.0
-  if adj_flexvert_xpos_out and i < adj_flexvert_xpos_out.shape[1]:
-    adj_flexvert_xpos_out[w, i] = wp.vec3()
-  if adj_flexnode_xpos_out and i < adj_flexnode_xpos_out.shape[1]:
-    adj_flexnode_xpos_out[w, i] = wp.vec3()
-
-
-def _write_kinematics_adjoints(d: Data, bc: BackwardContext):
-  """Accumulates FK input gradients and consumes its overwritten output cotangents."""
-  grads = [
-    d.qpos.grad,
-    d.mocap_pos.grad,
-    d.mocap_quat.grad,
-    d.site_xpos.grad,
-    d.xpos.grad,
-    d.xquat.grad,
-    d.ten_length.grad,
-    d.ten_J.grad,
-    d.flexvert_xpos.grad,
-    d.flexnode_xpos.grad,
-  ]
-  wp.launch(
-    _accum_kinematics_adjoints,
-    dim=(d.nworld, max((grad.shape[1] for grad in grads if grad is not None), default=0)),
-    inputs=[bc.adj_qpos, bc.adj_mocap_pos, bc.adj_mocap_quat],
-    outputs=grads,
-  )
-
-
-def _clear_kinematics_adjoints(d: Data):
-  """Clears kinematic output gradients after step backward."""
-  grads = [getattr(d, name).grad for name in _KINEMATICS_OUT_FIELDS]
-  wp.launch(
-    _accum_kinematics_adjoints,
-    dim=(d.nworld, max((grad.shape[1] for grad in grads if grad is not None), default=0)),
-    inputs=[None, None, None],
-    outputs=[None, None, None, *grads],
-  )
 
 
 def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext, *, replay_poses: bool = True) -> Data:
@@ -683,17 +608,15 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
     return None
   if m.opt.enableflags & EnableBit.SLEEP:
     raise NotImplementedError("fwd_kinematics does not support sleep")
-  for _, state in diff.recorded_states(tape):
-    if isinstance(state, SavedStep) and diff.overlaps(state.d_out.xpos, d.xpos):
-      state.replay_poses = True
-  fk = SavedKinematics(diff.snapshot(m), diff.snapshot(d), get_backward_context(tape, m, d))
-  return diff.Recording((fk,))
+  bc = get_backward_context(tape, m, d)
+  fk = io_bwd.save_kinematics_inputs(tape, m, d, bc)
+  return diff.Recording((fk,), save_outputs=io_bwd.save_kinematics_outputs)
 
 
 @diff.register_backward(
   "step",
   in_fields=_STEP_IN_FIELDS + _STEP_USER_FIELDS,
-  out_fields=_STEP_OUT_FIELDS + _STEP_USER_FIELDS + _KINEMATICS_OUT_FIELDS,
+  out_fields=_STEP_OUT_FIELDS + _STEP_USER_FIELDS + io_bwd.POSE_FIELDS,
   model_fields=_STEP_MODEL_FIELDS,
   supported=step_supported,
   record=_record_step,
@@ -704,23 +627,16 @@ def step_backward(step: SavedStep):
   m, d, d_out, bc = step.m, step.d_in, step.d_out, step.context
   _reset_backward_context(m, d_out, bc)
   d_bwd = step_backward_scratch(m, d, step.d_bwd, bc, replay_poses=step.replay_poses)
-  if any(getattr(d_out, name).grad is not None for name in _KINEMATICS_OUT_FIELDS):
-    forward_bwd.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
-  else:
-    bc.adj_qpos.zero_()
-    if m.nmocap:
-      bc.adj_mocap_pos.zero_()
-      bc.adj_mocap_quat.zero_()
-  # Combine direct tendon outputs with residual cotangents before the single geometry reverse.
-  # Residual writeback subtracts these buffers, so direct output seeds enter with a minus sign.
-  for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
-    if field.grad is not None:
-      wp.launch(util_bwd.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
+  bc.adj_qpos.zero_()
+  if m.nmocap:
+    bc.adj_mocap_pos.zero_()
+    bc.adj_mocap_quat.zero_()
+  if step.poses_used:
+    forward_bwd.kinematics_backward(m, d, d_out, d_bwd, bc, step=True)
   _, _, adj_qacc = forward_bwd.advance_backward(m, d_out, d_bwd, bc)
   _forward_backward_ift(m, d, d_out, d_bwd, adj_qacc, bc)
   _write_input_adjoints(d, bc)
   _write_user_adjoints(d, d_out, bc)
-  _clear_kinematics_adjoints(d_out)
   # These values overwrite their output buffers. Shared user inputs keep their accumulated
   # cotangents; distinct copies must be consumed before an earlier call receives them.
   for name in _STEP_OUT_FIELDS + _STEP_USER_FIELDS:
@@ -733,7 +649,7 @@ def step_backward(step: SavedStep):
 @diff.register_backward(
   "fwd_kinematics",
   in_fields=_KINEMATICS_IN_FIELDS,
-  out_fields=_KINEMATICS_OUT_FIELDS,
+  out_fields=io_bwd.POSE_FIELDS,
   # These fields affect inertial caches, but not the differentiated body and site poses.
   model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
   supported=_fwd_kinematics_supported,
@@ -743,17 +659,13 @@ def step_backward(step: SavedStep):
 def fwd_kinematics_backward(fk: SavedKinematics):
   """Maps body, site and tendon cotangents to qpos and mocap inputs."""
   m, d, bc = fk.m, fk.d_out, fk.context
-  _prepare_poses(m, d, bc)
-  d_bwd = dataclasses.replace(d, **bc.scratch)
-  if m.ntendon or m.nflex:
-    smooth.kinematics(m, d_bwd)
-    smooth.com_pos(m, d_bwd)
-  else:
-    smooth.kinematics1(m, d_bwd)
-  if m.nflex:
-    smooth.flex(m, d_bwd)
-  forward_bwd.kinematics_backward(m, d, d_bwd, bc)
-  _write_kinematics_adjoints(d, bc)
+  if m.nmocap:
+    bc.adj_mocap_pos.zero_()
+    bc.adj_mocap_quat.zero_()
+  forward_bwd.kinematics_backward(m, d, d, fk.d_bwd, bc)
+  if m.nmocap:
+    wp.launch(util_bwd.accum_cols, dim=d.mocap_pos.shape, inputs=[bc.adj_mocap_pos], outputs=[d.mocap_pos.grad])
+    wp.launch(util_bwd.accum_cols, dim=d.mocap_quat.shape, inputs=[bc.adj_mocap_quat], outputs=[d.mocap_quat.grad])
 
 
 def can_replay_step(m: Model) -> bool:
