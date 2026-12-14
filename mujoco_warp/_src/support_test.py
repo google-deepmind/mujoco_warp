@@ -34,6 +34,7 @@ from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_solve_newton_func
+from mujoco_warp._src.block_cholesky import create_newton_tile_func
 
 # tolerance for difference between MuJoCo and MJWarp support calculations - mostly
 # due to float precision
@@ -44,6 +45,19 @@ def _assert_eq(a, b, name):
   tol = _TOLERANCE * 10  # avoid test noise
   err_msg = f"mismatch: {name}"
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
+
+
+def _cholesky_mindiag_solve(H, b):
+  """Solves H x = b as mju_cholFactor(..., mjMINVAL) and mju_cholSolve do."""
+  n = len(b)
+  L = np.zeros((n, n))
+  for j in range(n):
+    tmp = H[j, j] - L[j, :j] @ L[j, :j]
+    deficient = not tmp >= mujoco.mjMINVAL
+    L[j, j] = np.sqrt(mujoco.mjMINVAL if deficient else tmp)
+    if not deficient:
+      L[j + 1 :, j] = (H[j + 1 :, j] - L[j + 1 :, :j] @ L[j, :j]) / L[j, j]
+  return np.linalg.solve(L.T, np.linalg.solve(L, b))
 
 
 @wp.kernel(enable_backward=False)
@@ -831,8 +845,69 @@ class SupportTest(parameterized.TestCase):
     np.testing.assert_allclose(Mgrad_augmented.numpy()[0, :nv], x_numpy, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(Mgrad_solve.numpy()[0, :nv], np.linalg.solve(SPD_active_hessian, solve_b), rtol=1e-3, atol=1e-3)
 
-  @parameterized.parameters(7, 66)
-  def test_tiled_cholesky_sparse_tiles(self, ntiles):
+  @parameterized.parameters((6, 8), (20, 32))
+  def test_cholesky_pivot_floor(self, nv, nv_pad):
+    """Tests that Newton factorizations floor rank-deficient pivots as mju_cholFactor does."""
+    rng = np.random.default_rng(nv)
+    A = rng.standard_normal((nv, nv))
+    H = (A @ A.T + nv * np.eye(nv)).astype(np.float32)
+    # a zero pivot, and a last pair coupled only to each other with an indefinite 2x2 block
+    H[2, :] = H[:, 2] = 0.0
+    H[-2:, : nv - 2] = H[: nv - 2, -2:] = 0.0
+    H[-2, -1] = H[-1, -2] = 2.0 * np.sqrt(H[-2, -2] * H[-1, -1])
+    b = rng.standard_normal(nv).astype(np.float32)
+
+    h_np = np.zeros((1, nv_pad, nv_pad), dtype=np.float32)
+    h_np[0, :nv, :nv] = H
+    h_np[0, nv:, nv:] = np.eye(nv_pad - nv)
+    grad_np = np.zeros((1, nv_pad), dtype=np.float32)
+    grad_np[0, :nv] = b
+
+    h = wp.array(h_np, dtype=float)
+    grad = wp.array(grad_np, dtype=float)
+    search = wp.zeros((1, nv_pad), dtype=float)
+    sums = wp.zeros(1, dtype=wp.vec2)
+    if nv_pad <= 16:
+
+      @wp.kernel(module="unique", enable_backward=False)
+      def tile_kernel(
+        h_in: wp.array3d[float], grad_in: wp.array2d[float], search_out: wp.array2d[float], sums_out: wp.array[wp.vec2]
+      ):
+        worldid = wp.tid()
+        sums_out[worldid] = wp.static(create_newton_tile_func(nv_pad))(
+          h_in[worldid], 0, grad_in[worldid], 0, search_out[worldid]
+        )
+
+      wp.launch_tiled(tile_kernel, dim=1, inputs=[h, grad], outputs=[search, sums], block_dim=32)
+    else:
+
+      @wp.kernel(module="unique", enable_backward=False)
+      def blocked_kernel(
+        h_in: wp.array3d[float],
+        grad_in: wp.array3d[float],
+        hfactor_out: wp.array3d[float],
+        search_out: wp.array3d[float],
+        sums_out: wp.array[wp.vec2],
+      ):
+        worldid = wp.tid()
+        sums_out[worldid] = wp.static(create_blocked_cholesky_augmented_factorize_solve_newton_func(16, nv_pad, nv))(
+          h_in[worldid], grad_in[worldid], nv_pad, hfactor_out[worldid], search_out[worldid]
+        )
+
+      wp.launch_tiled(
+        blocked_kernel,
+        dim=1,
+        inputs=[h, grad.reshape(shape=(1, nv_pad, 1))],
+        outputs=[wp.zeros((1, nv_pad, nv_pad), dtype=float), search.reshape(shape=(1, nv_pad, 1)), sums],
+        block_dim=32,
+      )
+
+    x = _cholesky_mindiag_solve(H.astype(float), b.astype(float))
+    np.testing.assert_allclose(search.numpy()[0, :nv], -x, rtol=1e-4)
+    np.testing.assert_allclose(sums.numpy()[0], [x @ x, b @ x], rtol=1e-4)
+
+  @parameterized.parameters((7, False), (66, False), (7, True))
+  def test_tiled_cholesky_sparse_tiles(self, ntiles, deficient):
     """Tests reverse sparse-tile blocked Cholesky factorization and solve."""
     rng = np.random.default_rng(123 + ntiles)
     nworld = 1
@@ -872,6 +947,11 @@ class SupportTest(parameterized.TestCase):
       C = rng.standard_normal((r1 - r0, c1 - c0)).astype(np.float32) * 0.1
       H_active[r0:r1, c0:c1] = C
       H_active[c0:c1, r0:r1] = C.T
+
+    if deficient:
+      # a zero pivot in a dense diagonal tile is floored as mju_cholFactor does
+      row = dense_diag_tiles[0] * tile_size + 3
+      H_active[row, :] = H_active[:, row] = 0.0
 
     H_np = np.zeros((nworld, nv_pad, nv_pad), dtype=np.float32)
     H_np[0, :nv, :nv] = H_active
@@ -1006,7 +1086,7 @@ class SupportTest(parameterized.TestCase):
       block_dim=64,
     )
 
-    x_expected = np.linalg.solve(H_active, b)
+    x_expected = _cholesky_mindiag_solve(H_active.astype(float), b.astype(float))
     np.testing.assert_allclose(search_factor.numpy()[0], -x_expected, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(
       sums_factor.numpy()[0],
@@ -1046,7 +1126,7 @@ class SupportTest(parameterized.TestCase):
       ],
       block_dim=64,
     )
-    x2_expected = np.linalg.solve(H_active, b2)
+    x2_expected = _cholesky_mindiag_solve(H_active.astype(float), b2.astype(float))
     np.testing.assert_allclose(search_solve.numpy()[0], -x2_expected, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(
       sums_solve.numpy()[0],

@@ -36,6 +36,7 @@ from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_solve_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_sparse_tiles_solve_newton_func
+from mujoco_warp._src.block_cholesky import create_cholesky_mindiag_funcs
 from mujoco_warp._src.block_cholesky import create_newton_tile_func
 from mujoco_warp._src.block_cholesky import ctz64
 from mujoco_warp._src.block_cholesky import solve_search_sums
@@ -5944,6 +5945,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
   factorization (skip_unchanged) do.
   """
   TILE_SIZE = tile_size
+  is_deficient, factor_mindiag, _, zero_cols, deficient_rows = create_cholesky_mindiag_funcs(tile_size)
   SKIP_UNCHANGED = skip_unchanged
   SKIP_NOFLIP = skip_noflip
 
@@ -6005,6 +6007,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
       ctx_hfactor_out[worldid], shape=(TILE_SIZE, TILE_SIZE), offset=(k, k), storage="shared", bounds_check=False, aligned=True
     )
     y_k = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(k, 0), storage="shared", bounds_check=False)
+    deficient_kk = deficient_rows(U_kk)
     for task in range(first, stop, step):
       ti = tk - 1
       tj = tk
@@ -6058,11 +6061,18 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
       y_i = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(i, 0), storage="shared", bounds_check=False)
       if ti == tj:
         if factor:
+          S_copy = wp.tile_empty(shape=(TILE_SIZE, TILE_SIZE), dtype=float, storage="shared")
+          wp.tile_assign(S_copy, S_ij)
           wp.tile_cholesky_inplace(S_ij, fill_mode="upper")
+          if is_deficient(S_ij):
+            wp.tile_assign(S_ij, S_copy)
+            factor_mindiag(S_ij, -1)
         wp.tile_lower_solve_inplace(wp.tile_transpose(S_ij), y_i)
       else:
         if factor:
           wp.tile_lower_solve_inplace(wp.tile_transpose(U_kk), wp.tile_transpose(S_ij))
+          if deficient_kk != wp.uint64(0):
+            zero_cols(S_ij, deficient_kk)
         wp.tile_matmul(S_ij, y_k, y_i, alpha=-1.0)
       wp.tile_store(rhs_work_out[worldid], y_i, offset=(i, 0), bounds_check=False)
       if factor:
@@ -7743,6 +7753,7 @@ def _update_gradient_cone_cholesky_sparse_func(nv_pad: int, skip_noflip: bool, m
   NV_PAD = nv_pad
   SKIP_NOFLIP = skip_noflip
   add_cone_contacts = _add_cone_contacts_func(max_condim)
+  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(nv_pad, not CHOLESKY_KEEP_OPPOSITE)
 
   @wp.func
   def update_gradient_cone_cholesky_sparse_fn(
@@ -7808,6 +7819,29 @@ def _update_gradient_cone_cholesky_sparse_func(nv_pad: int, skip_noflip: bool, m
       wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
     else:
       wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    if is_deficient(mat_tile):
+      # the same tile again, factored with MuJoCo's pivot floor (as create_newton_tile_func)
+      wp.tile_assign(mat_tile, wp.tile_load(ctx_h_in[worldid], shape=(wp.static(NV_PAD), wp.static(NV_PAD))))
+      add_cone_contacts(
+        opt_impratio_invsqrt,
+        contact_friction_in,
+        contact_dim_in,
+        efc_id_in,
+        efc_jtdaj_adr_in,
+        efc_jtdaj_nblock_in,
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        efc_D_in,
+        efc_state_in,
+        worldid,
+        rank,
+        ctx_Jaref_in,
+        mat_tile,
+        ctx_cone_ids_out,
+      )
+      factor_mindiag(mat_tile, -1)
     input_tile = wp.tile_load(ctx_grad_in[worldid], shape=wp.static(NV_PAD))
     output_tile = wp.tile_cholesky_solve(mat_tile, input_tile, fill_mode="upper")
     sums = wp.tile_reduce(wp.add, wp.tile_map(solve_search_sums, input_tile, output_tile))[0]
@@ -9837,6 +9871,7 @@ def _solve_megakernel_onchip(
         rhs = grad
         y = float(0.0)
         dinv = float(0.0)
+        floored = bool(False)
         for k in range(nv):
           ck = hm[0]
           column = wp.where(k % 2 == 0, VEC, STG)
@@ -9848,17 +9883,22 @@ def _solve_megakernel_onchip(
           if tid == k:
             fset(sf, SHOW + k % 2, rhs)
           tile_sync()
-          dk = 1.0 / wp.tile_extract(sf, column)
+          # A pivot below MJ_MINVAL (or NaN) is MJ_MINVAL and its column is not eliminated, as in
+          # MuJoCo's mju_cholFactor(..., mjMINVAL).
+          pivot = wp.tile_extract(sf, column)
+          full = pivot >= types.MJ_MINVAL
+          dk = 1.0 / wp.where(full, pivot, types.MJ_MINVAL)
           yk = wp.tile_extract(sf, SHOW + k % 2)
           lk = wp.where(tid > k, ck * dk, 0.0)
           dinv = wp.where(tid == k, dk, dinv)
+          floored = floored or ((tid == k) and (not full))
           y = wp.where(tid == k, yk, y)
-          rhs -= lk * yk
+          rhs = wp.where(full, rhs - lk * yk, rhs)
           for j4 in range(wp.static((TS + 3) // 4)):
             col4 = fget4(sf, column + 4 * j4)
             for c in range(4):
               if 4 * j4 + c >= 1 and 4 * j4 + c < wp.static(TS):
-                hm[4 * j4 + c - 1] = hm[4 * j4 + c] - lk * col4[c]
+                hm[4 * j4 + c - 1] = wp.where(full, hm[4 * j4 + c] - lk * col4[c], hm[4 * j4 + c])
           hm[wp.static(TS - 1)] = ck
 
         # ---- search = -H^-1 grad: backward substitution with the threads' rows of D L'. A
@@ -9868,7 +9908,8 @@ def _solve_megakernel_onchip(
         bacc = float(0.0)
         for kk in range(wp.static(TS)):
           k = wp.static(TS) - 1 - kk
-          xk = broadcast(sf, tid, wp.static(TS) + kk, k, (y - bacc) * dinv)
+          # a floored pivot's column of L is zero, so its unknown takes no back-substitution sum
+          xk = broadcast(sf, tid, wp.static(TS) + kk, k, (y - wp.where(floored, 0.0, bacc)) * dinv)
           x = wp.where(tid == k, xk, x)
           bacc += hm[k] * xk
         sums = wp.tile_reduce(wp.add, wp.tile(wp.vec2(x * x, grad * x), preserve_type=True))[0]
