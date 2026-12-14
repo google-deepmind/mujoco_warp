@@ -51,6 +51,9 @@ class Rollout:
     self.demo = demo
     d = demo.datas[0]
     self._restore_solution = adjoint.can_replay_step(demo.m)
+    # Newton updates Ma incrementally. Recomputing it as M @ qacc can change the velocity update.
+    if self._restore_solution:
+      self.efc_Ma = wp.empty((horizon, *d.efc.Ma.shape), dtype=d.efc.Ma.dtype)
     if self._restore_solution and demo.m.nu:
       d.ctrl.requires_grad = True
 
@@ -95,6 +98,8 @@ class Rollout:
       else:
         wp.capture_launch(self.forward_graph)
       self.save(step + 1, d)
+      if self._restore_solution:
+        wp.copy(self.efc_Ma, d_out.efc.Ma, dest_offset=step * d_out.efc.Ma.size)
     # Each thread accumulates one term through time. Sum them once per rollout.
     wp.utils.array_sum(self.demo.loss_terms, out=self.demo.loss)
     tape.record_func(self._backward, [self.demo.loss, *self.demo.params, *self.demo.model_params])
@@ -114,8 +119,8 @@ class Rollout:
         # advance() copied step t's Newton solution into the warm start at t + 1.
         # Restore it directly, including for worlds that exhausted the solver budget.
         out = self.demo.datas[1]
-        for src, dst in ((self.qpos, out.qpos), (self.qvel, out.qvel), (self.qacc_warmstart, out.qacc)):
-          wp.copy(dst, src, src_offset=(step + 1) * dst.size, count=dst.size)
+        wp.copy(out.qacc, self.qacc_warmstart, src_offset=(step + 1) * out.qacc.size, count=out.qacc.size)
+        wp.copy(out.efc.Ma, self.efc_Ma, src_offset=step * out.efc.Ma.size, count=out.efc.Ma.size)
       if self.backward_graph is None:
         self._backward_step()
       else:

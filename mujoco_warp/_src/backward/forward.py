@@ -482,24 +482,8 @@ def _integration_solve(m: Model, d: Data, Ma: wp.array, adj_qacc: wp.array, bc: 
     )
 
 
-@wp.kernel(enable_backward=False)
-def _advance_acceleration(
-  # Model:
-  opt_timestep: wp.array[float],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  # In:
-  next_velocity: wp.array2d[float],
-  # Out:
-  acceleration_out: wp.array2d[float],
-):
-  w, i = wp.tid()
-  dt = opt_timestep[w % opt_timestep.shape[0]]
-  acceleration_out[w, i] = (next_velocity[w, i] - qvel_in[w, i]) / dt
-
-
 @event_scope
-def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, *, checkpoint: bool = False):
+def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
   """Propagates state cotangents, using the preserved output velocity for implicit integration."""
   Ma = d_out.efc.Ma
   nworld, nv = d_bwd.nworld, m.nv
@@ -567,18 +551,9 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, *,
     Ma = bc.Ma
 
   if use_implicit_solve:
-    if checkpoint and implicitfast:
-      # Checkpoints omit Newton's incrementally updated Ma. Recover the integration
-      # acceleration from the recorded velocity update, including any free-body solve.
-      # This incurs float32 subtraction error. Retained steps use the original Ma.
-      wp.launch(
-        _advance_acceleration, dim=(nworld, nv), inputs=[m.opt.timestep, d_bwd.qvel, d_out.qvel], outputs=[qacc_advance]
-      )
-      smooth.factor_solve_i(m, d_bwd, bc.qDeriv, bc.qLD, bc.qLDiagInv, bc.y_remap, adj_qacc, store_factor=False)
-    else:
-      _integration_solve(m, d_bwd, Ma, adj_qacc, bc)
-      if implicitfast:
-        forward.implicit_free_body(m, d_bwd, bc.free_block, Ma, qacc_advance, solve=True)
+    _integration_solve(m, d_bwd, Ma, adj_qacc, bc)
+    if implicitfast:
+      forward.implicit_free_body(m, d_bwd, bc.free_block, Ma, qacc_advance, solve=True)
     if implicitfast:
       wp.launch(
         _implicit_free_body_backward,

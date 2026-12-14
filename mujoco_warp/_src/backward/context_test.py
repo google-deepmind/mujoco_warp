@@ -547,7 +547,7 @@ class ContextTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), contact=(False, True))
   def test_checkpoint_step(self, nworld, integrator, contact):
-    """The checkpoint adjoint needs neither Newton's saved RHS nor a new solve."""
+    """Checkpoint replay uses the original solver result without running Newton again."""
     kwargs = dict(nworld=nworld, nconmax=4 if contact else 0, njmax=16 if contact else 0)
     mjm, _, m, d = test_data.fixture(
       xml=f"""
@@ -580,18 +580,16 @@ class ContextTest(parameterized.TestCase):
     tape.zero()
 
     replay = mjw.make_data(mjm, **kwargs)
-    wp.copy(replay.qpos, out.qpos)
-    wp.copy(replay.qvel, out.qvel)
+    wp.copy(replay.efc.Ma, out.efc.Ma)
     wp.copy(replay.qacc, out.qacc_warmstart)
     replay.qpos.requires_grad = replay.qvel.requires_grad = True
-    replay.efc.Ma.fill_(wp.nan)
     replay.solver_niter.fill_(-1)
     with wp.Tape() as replay_tape:
       adjoint.checkpoint_step(m, d, replay)
     replay_tape.backward(grads=dict(zip((replay.qpos, replay.qvel), seeds)))
     self.assertIsNone(replay.xpos.grad)
     np.testing.assert_array_equal(replay.solver_niter.numpy(), -1)
-    self.assertTrue(np.isnan(replay.efc.Ma.numpy()).all())
+    np.testing.assert_array_equal(replay.efc.Ma.numpy(), out.efc.Ma.numpy())
     for field in ("qpos", "qvel", "qacc"):
       np.testing.assert_array_equal(getattr(replay, field).numpy(), getattr(out, field).numpy())
     for x, reference in zip(inputs, expected):

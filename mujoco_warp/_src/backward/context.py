@@ -20,7 +20,6 @@ reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^
 """
 
 import dataclasses
-import functools
 import weakref
 from typing import Any
 
@@ -890,7 +889,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
 
 
 @event_scope
-def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data, *, checkpoint: bool = False):
+def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data):
   """Computes the step adjoint after support validation."""
   _reset_backward_context(m, d_out, bc)
   d_bwd = step_backward_scratch(m, d, d_out, bc)
@@ -906,7 +905,7 @@ def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data, *, checkp
   for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
     if field.grad is not None:
       wp.launch(math_bwd.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
-  _, _, adj_qacc = forward_bwd.advance_backward(m, d_out, d_bwd, bc, checkpoint=checkpoint)
+  _, _, adj_qacc = forward_bwd.advance_backward(m, d_out, d_bwd, bc)
   _forward_backward_ift(m, d, d_out, d_bwd, adj_qacc, bc)
   _write_input_adjoints(d, bc)
   _write_user_adjoints(d, d_out, bc)
@@ -968,29 +967,37 @@ def can_replay_step(m: Model) -> bool:
     or m.nflex
     or m.nmocap
     or m.nhistory
+    or m.opt.enableflags & EnableBit.SLEEP
     or m.opt.disableflags & DisableBit.WARMSTART
     or not m.opt.run_collision_detection
   )
 
 
 def _checkpoint_step(m: Model, d: Data, d_out: Data):
-  """Rebuild the caches for an already integrated rigid step.
+  """Reconstruct the intermediates of a previously simulated step for its VJP.
 
-  The caller restores d_out.qpos, d_out.qvel and d_out.qacc, and enables the needed
-  gradients. Only those outputs and the caches read by the step adjoint are valid.
+  The caller restores the original inputs in d and the two vectors qacc
+  and efc.Ma in d_out before replay. Newton updates Ma incrementally, so
+  computing M @ qacc again can change the implicit velocity update.
+
+  This computes the integrated state and the caches used by the adjoint.
+  Sensors, solver statistics and other forward outputs are not refreshed.
   """
   if not can_replay_step(m):
     raise NotImplementedError("Incomplete state for checkpoint replay. Replay the full step instead.")
-  # Build the Jacobians and inertias at the input state without overwriting the
-  # next state used by the loss. Unconstrained solves may need the mass factor.
-  replay = dataclasses.replace(d_out, qpos=d.qpos, qvel=d.qvel, ctrl=d.ctrl, eq_active=d.eq_active, time=d.time)
-  forward.fwd_position(m, replay, factorize=not d_out.njmax)
-  forward.fwd_velocity(m, replay)
-  forward.fwd_actuation(m, replay)
-  d_out.island_order = replay.island_order
+  if m.opt.integrator not in (IntegratorType.EULER, IntegratorType.IMPLICITFAST):
+    raise NotImplementedError("Checkpoint replay supports Euler and implicitfast.")
+  if d is d_out:
+    raise ValueError("Checkpoint replay requires a separate output Data.")
+
+  forward._copy_state(m, d, d_out)
+  forward.fwd_position(m, d_out, factorize=not d_out.njmax)
+  forward.fwd_velocity(m, d_out)
+  forward.fwd_actuation(m, d_out)
+  if m.opt.integrator == IntegratorType.EULER:
+    forward.euler(m, d_out)
+  else:
+    forward.implicit(m, d_out)
 
 
-checkpoint_step = diff._wrap(
-  _checkpoint_step,
-  explicit_rule=dataclasses.replace(diff.RULES["step"], backward=functools.partial(step_backward, checkpoint=True)),
-)
+checkpoint_step = diff._wrap(_checkpoint_step, explicit_rule=diff.RULES["step"])
