@@ -25,6 +25,7 @@ from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ROD_HINGE_SIZE
 from mujoco_warp._src.types import SHELL_BEND_SIZE
+from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
@@ -3849,7 +3850,7 @@ def _flex_cage_bend_mul(check_skip: bool, nv: int, deterministic: bool = False):
     elem = flex_cageelem[cageelemid]
     eedge = flex_cageelemedge[cageelemid]
     edgeadr = flex_cageedgeadr[f]
-    np_, patch = shell_bend_patch(elem, eedge, edgeadr, flex_cageedgeflap)
+    np_, patch = shell_bend_patch(flex_cageedgeflap, elem, eedge, edgeadr)
 
     nbase = flex_nodeadr[f]
     vpos = mat63()
@@ -5124,7 +5125,7 @@ def _flex_cage_bending(deterministic: bool = False):
     elem = flex_cageelem[cageelemid]
     eedge = flex_cageelemedge[cageelemid]
     edgeadr = flex_cageedgeadr[f]
-    np_, patch = shell_bend_patch(elem, eedge, edgeadr, flex_cageedgeflap)
+    np_, patch = shell_bend_patch(flex_cageedgeflap, elem, eedge, edgeadr)
 
     nbase = flex_nodeadr[f]
     vpos = mat63()
@@ -5547,7 +5548,7 @@ def passive(m: Model, d: Data):
         outputs=[d.qfrc_spring, d.qfrc_damper],
       )
 
-  has_flex_body_force = m.has_flex_elasticity or m.has_flex_2d_bending or m.nflexbend_interp > 0 or m.nflexintcell > 0
+  has_flex_body_force = m.has_flex_elasticity or m.has_flex_2d_bending or m.nflexcageelem > 0 or m.nflexintcell > 0
   flex_spring_body_force = None
   flex_damper_body_force = None
   if has_flex_body_force:

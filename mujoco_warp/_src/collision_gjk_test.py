@@ -2186,7 +2186,6 @@ class GJKTest(parameterized.TestCase):
         self.assertEqual(ncon, expected_ncon, f"pair=({g1}, {g2})")
         np.testing.assert_allclose(dists_out.numpy()[:ncon], expected_dist, atol=1e-5)
 
-
   # slab whose top and bottom center vertices (8, 9) are offset by 1e-5, so they are interior to the
   # merged top and bottom polygons; a dummy mesh before it gives non-zero mesh addresses
   _DOMED_SLAB = """
@@ -2337,6 +2336,7 @@ class GJKTest(parameterized.TestCase):
     else:
       # the interior center vertex penetrates while the corners do not: the polygon is flat
       self.assertAlmostEqual(dist, height, places=6)
+
 
 if __name__ == "__main__":
   wp.init()

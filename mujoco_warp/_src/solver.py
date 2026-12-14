@@ -4545,12 +4545,12 @@ def _add_flexcon_metric_dense(
     # Model:
     dof_treeid: wp.array[int],
     h_perm: wp.array[int],
-    efm_con_stride: int,
     # Data in:
     tree_awake_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     nacon_in: wp.array[int],
     # In:
+    efm_con_stride: int,
     efm_con_dof_in: wp.array2d[int],
     efm_con_val_in: wp.array2d[float],
     efm_con_scale_in: wp.array[float],
@@ -6944,10 +6944,10 @@ def _add_discrete_metric_h(
       inputs=[
         m.dof_treeid,
         m.h_perm,
-        con_stride,
         d.tree_awake,
         con_worldid,
         con_count,
+        con_stride,
         efm_con_dof,
         efm_con_val,
         efm_con_scale,

@@ -5051,9 +5051,7 @@ class SolverSleepTest(parameterized.TestCase):
     s_row = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     s_col = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     s_diag = wp.zeros((nworld, ntiles), dtype=int)
-    solver._symbolic_cholesky_sparse_tiles(
-      m, d, done, ctx.h, None, s_row, s_col, s_diag, permuted=permuted, include_efc=False
-    )
+    solver._symbolic_cholesky_sparse_tiles(m, d, done, ctx.h, None, s_row, s_col, s_diag, permuted=permuted, include_efc=False)
     v_nz = wp.zeros((nworld, ntiles, ntiles), dtype=int)
     v_row = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     v_col = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
@@ -5146,7 +5144,7 @@ class SolverSleepTest(parameterized.TestCase):
           <geom type="plane" size="5 5 0.1"/>
           <flexcomp name="sheet" type="grid" count="14 14 1" spacing="0.05 0.05 0.05"
                     pos="0 0 0.2" dim="2" mass="0.5">
-            <contact selfcollide="none" passive="false"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
         </worldbody>
@@ -5230,11 +5228,8 @@ class SolverSleepTest(parameterized.TestCase):
       np.testing.assert_allclose(qacc[w], mjd.qacc, atol=_TOLERANCE, rtol=1e-3)
       np.testing.assert_allclose(qfrc[w], mjd.qfrc_constraint, atol=_TOLERANCE, rtol=1e-3)
 
-  @parameterized.product(
-    nworld=(1, 2),
-    passive=(False, True),
-  )
-  def test_newton_discrete_constrained_structural_multiblock(self, nworld, passive):
+  @parameterized.parameters(1, 2)
+  def test_newton_discrete_constrained_structural_multiblock(self, nworld):
     """Constrained DISCRETE Newton with structural tiles + efm_K and no-contact eff_solve_newton."""
     spheres = "".join(
       f'<body name="s{i}" pos="{0.6 + (i % 10) * 0.2:.2f} {(i // 10) * 0.2:.2f} {0.045 if i == 0 else 0.4}">'
@@ -5242,7 +5237,6 @@ class SolverSleepTest(parameterized.TestCase):
       f'conaffinity="{1 if i == 0 else 0}"/><site name="site{i}"/></body>'
       for i in range(46)
     )
-    passive_str = "true" if passive else "false"
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -5253,8 +5247,8 @@ class SolverSleepTest(parameterized.TestCase):
         <worldbody>
           <geom type="plane" size="5 5 0.1" solimp="0.9 0.95 0.001" solref="0.02 1"/>
           <flexcomp name="sheet" type="grid" count="9 9 1" spacing="0.05 0.05 0.05"
-                    pos="0 0 {0.015 if passive else 0.25}" dim="2" mass="0.5">
-            <contact selfcollide="none" passive="{passive_str}"/>
+                    pos="0 0 0.25" dim="2" mass="0.5">
+            <contact selfcollide="none"/>
             <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
           {spheres}
@@ -5272,7 +5266,7 @@ class SolverSleepTest(parameterized.TestCase):
     self.assertGreater(m.nv, types.CHOLESKY_LARGE_DIM)
     self.assertEqual(m.M_tile_size, types.TILE_SIZE_CHOLESKY_LARGE)
     self.assertTrue(m.M_tile_has_efmK)
-    # passive=False exercises the non-contact 2D flex branch of use_eff_solve_newton
+    # Exercises the non-contact 2D flex branch of use_eff_solve_newton
     self.assertTrue(solver.use_eff_solve_newton(m, d))
     ctx = solver.create_solver_context(m, d)
     self.assertIsNone(ctx.h_tile_nz)
@@ -5301,12 +5295,9 @@ class SolverSleepTest(parameterized.TestCase):
       np.testing.assert_allclose(qacc[w], mjd.qacc, atol=_TOLERANCE, rtol=1e-3)
       np.testing.assert_allclose(qfrc[w], mjd.qfrc_constraint, atol=_TOLERANCE, rtol=1e-3)
 
-    # Calling _update_gradient directly with ctx.efm_con=None hoists passive contact assembly
     ctx.done.zero_()
     ctx.efm_con = None
     solver._update_gradient(m, d, ctx)
-    if passive:
-      self.assertIsNotNone(ctx.efm_con)
     self.assertTrue(np.all(np.isfinite(ctx.search.numpy())))
 
   def test_newton_sparse_tiles_multiblock_incremental_skip(self):
@@ -7104,7 +7095,6 @@ class ProximalSolverTest(parameterized.TestCase):
 
   @staticmethod
   def _make_h_perm_xml(integrator: str, cone: str, sleep: bool = False, flex_mass: float = 0.5) -> str:
-    passive_attr = ' passive="true"' if integrator == "discrete" else ""
     sleep_flag = '<flag sleep="enable"/>' if sleep else ""
     rf_physics = '<elasticity young="1e4" poisson="0.3"/>' if sleep else '<edge equality="true"/>'
     sleeper = ""
@@ -7126,7 +7116,7 @@ class ProximalSolverTest(parameterized.TestCase):
               <flexcomp name="rf" type="box" count="4 3 3" spacing=".03 .03 .03"
                         pos="-.04 0 -.05" dim="3" mass="{flex_mass}">
                 {rf_physics}
-                <contact selfcollide="none"{passive_attr}/>
+                <contact selfcollide="none"/>
                 <pin id="0 1 2 3 4 5 6 7 8"/>
               </flexcomp>
             </body>
@@ -7136,7 +7126,7 @@ class ProximalSolverTest(parameterized.TestCase):
               <flexcomp name="lf" type="box" count="4 3 3" spacing=".03 .03 .03"
                         pos=".04 0 -.05" dim="3" mass="{flex_mass}">
                 <elasticity young="1e4" poisson="0.3" damping="0.01"/>
-                <contact selfcollide="none"{passive_attr}/>
+                <contact selfcollide="none"/>
                 <pin id="0 1 2 3 4 5 6 7 8"/>
               </flexcomp>
             </body>
@@ -7375,8 +7365,8 @@ class ProximalSolverTest(parameterized.TestCase):
     mujoco.mj_forward(mjm_ds, mjd_ds)
     self.assertGreater(mjd_ds.nefc, 0)
     m_ds_unperm = self._unpermuted_model(mjm_ds, m_ds)
-    d_sp = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
-    d_sn = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
+    d_sp = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=1024)
+    d_sn = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=1024)
     for d_cur in (d_sp, d_sn):
       mjw.fwd_position(m_ds, d_cur)
       mjw.fwd_velocity(m_ds, d_cur)

@@ -1161,8 +1161,8 @@ class Option:
     disableflags: bit flags for disabling standard features
     enableflags: bit flags for enabling optional features
     disableactuator: bit flags for disabling actuators by group
-    sdf_initpoints: deprecated and ignored (retained for compatibility; SDF pairs cap at MJ_MAXCONPAIR)
-    sdf_iterations: max local polish iterations per SDF contact candidate (capped at 3; 0 skips polish)
+    sdf_initpoints: deprecated and ignored (retained for compat; SDF pairs cap at MJ_MAXCONPAIR)
+    sdf_iterations: max local polish iterations per SDF candidate (capped at 3; 0 skips polish)
     fricmix: friction mixing rule for contact pairs (FricMix)
     solmix: solver parameter mixing rule for contact pairs (SolMix)
 

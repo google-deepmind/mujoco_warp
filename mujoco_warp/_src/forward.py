@@ -1629,7 +1629,7 @@ def _next_plastic_flex_rod(enable_sleep: bool = False):
     # Data out:
     plastic_out: wp.array2d[float],
   ):
-    """Advances plastic bending and twist state of 1D flex rods via return mapping (mj_rodPlasticReturn)."""
+    """Advances plastic bending and twist state of 1D flex rods (mj_rodPlasticReturn)."""
     worldid, f = wp.tid()
     if flex_dim[f] != 1 or flex_interp[f] != 0 or flex_rigid[f]:
       return
@@ -1780,7 +1780,7 @@ def _next_plastic_flex_rod(enable_sleep: bool = False):
       )
 
       bp_base = padr + 6 * nedge + nhinge
-      inv_sqrt3 = wp.static(1.0 / (3.0 ** 0.5))
+      inv_sqrt3 = wp.static(1.0 / (3.0**0.5))
 
       for h in range(nhinge):
         x_h2 = _rod_vert_pos_next(
@@ -1880,7 +1880,7 @@ def _next_plastic_flex_rod(enable_sleep: bool = False):
     if r <= MJ_MINVAL:
       return
     edgenum = flex_edgenum[f]
-    sqrt3 = wp.static(3.0 ** 0.5)
+    sqrt3 = wp.static(3.0**0.5)
 
     for h in range(nhinge):
       adr = bendingadr + 1 + ROD_HINGE_SIZE * h
@@ -4865,7 +4865,10 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   if smooth.skip_qacc_smooth(m, d):
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_solve(m, d, d.qacc_smooth)
+    if solver.use_eff_solve_newton(m, d):
+      solver.eff_solve_newton(m, d, d.qacc_smooth)
+    else:
+      derivative.eff_solve(m, d, d.qacc_smooth)
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)

@@ -45,6 +45,7 @@ _KINEMATICS_LANES_GROUP = 32
 # TODO(team): remove once mujoco >= 4.1.1 is required.
 _MUJOCO_4_1_1 = util_pkg.check_version("mujoco>=4.1.1.dev0")
 
+
 def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -> wp.array | None:
   """Creates a warp array and populates it with data.
 
@@ -318,7 +319,7 @@ def _eff_flex_stiff_possible(mjm: mujoco.MjModel, f: int) -> bool:
 
 
 def _flex_interp_assemblable(mjm: mujoco.MjModel) -> bool:
-  """Whether volumetric interpolated flex stiffness can be assembled into efm_K (mjd_flexInterpAssemblable)."""
+  """Whether volumetric interpolated flex stiffness can assemble into efm_K."""
   for fi in range(mjm.nflex):
     if mjm.flex_interp[fi] > 0:
       if not mjm.flex_rigid[fi] and mjm.flex_edgeequality[fi] != 3 and _flex_has_stiffness(mjm, fi):
@@ -420,12 +421,12 @@ def _efm_flex_flags(mjm: mujoco.MjModel) -> tuple[np.ndarray, bool, bool, bool, 
   """Computes flex assemblability and general effective-metric CSR flags."""
   # simple flexes: every vertex body is world-welded or a 3-slide (x, y, z) body on a static parent
   flex_simple = np.array([_flex_simple(mjm, f) for f in range(mjm.nflex)], dtype=bool)
-  # non-simple vertex and shell-cage flexes that contribute elastic stiffness (mj_effFlexStiffPossible)
+  # non-simple vertex and shell-cage flexes with elastic stiffness (mj_effFlexStiffPossible)
   has_non_simple_flex = bool(
     mjm.nflex > 0
     and any(mjm.flex_interp[f] <= 0 and not flex_simple[f] and _eff_flex_stiff_possible(mjm, f) for f in range(mjm.nflex))
   )
-  # volumetric interpolated flexes are assemblable only if every node body (after welding) is a 3-DOF slider
+  # volumetric interpolated flexes assemble into efm_K only if every node body is a 3-DOF slider
   flex_interp_assemblable = _flex_interp_assemblable(mjm)
 
   # Newton needs the general (ancestor-Jacobian) efm_K CSR if any flex is
@@ -559,10 +560,7 @@ def _get_efm_data(
   d = mujoco.MjData(mjm_tmp)
   mujoco.mj_fwdPosition(mjm_tmp, d)
   if (
-    not efm_general_csr
-    and mjm_tmp.nv > 0
-    and int(d.nefmdof) > 0
-    and (int(d.nefmL) <= 1 or float(d.efm_L[0]) not in (1.0, 2.0))
+    not efm_general_csr and mjm_tmp.nv > 0 and int(d.nefmdof) > 0 and (int(d.nefmL) <= 1 or float(d.efm_L[0]) not in (1.0, 2.0))
   ):
     active_stiff = [f for f in range(mjm_tmp.nflex) if not mjm_tmp.flex_rigid[f] and _eff_flex_stiff_possible(mjm_tmp, f)]
     if active_stiff and all(
@@ -1055,7 +1053,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     is_discrete = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
     if np.any((mjm.flex_rigid != 0) & ~((is_ipc or is_discrete) & (mjm.flex_dim == 2))):
       raise NotImplementedError("Rigid flexes are not implemented.")
-    # TODO(team): skip volumetric element pairs driven by a common grid node, as in mjc_ElemSharedNode
+    # TODO(team): skip volumetric element pairs sharing a grid node, as in mjc_ElemSharedNode
     if np.any((mjm.flex_interp > 0) & (mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0)):
       raise NotImplementedError("Self-collision of interpolated flexes (dof=trilinear or quadratic) is not implemented.")
     if np.any(mjm.flex_dim == 2):
@@ -2137,8 +2135,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_cageedge = np.concatenate(cage_edges_list, axis=0) if cage_edges_list else np.zeros((0, 2), dtype=np.int32)
   m.flex_cageedgeflap = np.concatenate(cage_edgeflaps_list, axis=0) if cage_edgeflaps_list else np.zeros((0, 2), dtype=np.int32)
   m.flex_cageedgelen0 = np.concatenate(cage_edgelen0_list, axis=0) if cage_edgelen0_list else np.zeros((0,), dtype=np.float32)
-  m.flex_cageelemflexid = np.concatenate(cage_elemflexid_list, axis=0) if cage_elemflexid_list else np.zeros((0,), dtype=np.int32)
-  m.flex_cageedgeflexid = np.concatenate(cage_edgeflexid_list, axis=0) if cage_edgeflexid_list else np.zeros((0,), dtype=np.int32)
+  m.flex_cageelemflexid = (
+    np.concatenate(cage_elemflexid_list, axis=0) if cage_elemflexid_list else np.zeros((0,), dtype=np.int32)
+  )
+  m.flex_cageedgeflexid = (
+    np.concatenate(cage_edgeflexid_list, axis=0) if cage_edgeflexid_list else np.zeros((0,), dtype=np.int32)
+  )
 
   # 1D rod bending hinges: (flex id, address of the hinge data in flex_bending)
   flex_rodhinge_map = []

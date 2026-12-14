@@ -1164,6 +1164,9 @@ class PassiveTest(parameterized.TestCase):
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "RK4", "implicit", "implicitfast", "discrete"))
   def test_spring_plastic(self, nworld, integrator):
     """Verify plastic springs for joints and tendons match MuJoCo across integrators and worlds."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if integrator in ("implicit", "implicitfast") and not util_pkg.check_version("mujoco>=4.1.1"):
+      self.skipTest("Explicit cross-branch tendon damping requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>

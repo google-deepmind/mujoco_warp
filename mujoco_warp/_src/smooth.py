@@ -2089,8 +2089,7 @@ def _cacc_branch(enable_sleep: bool = False):
   return kernel
 
 
-def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False, enable_sleep: bool = False):
   wp.launch(
     _cacc_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
@@ -2220,9 +2219,10 @@ def _cfrc_world_tiled(
     cfrc_int_out[worldid, 0] = frc
 
 
-def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array] = None):
+def _rne_cfrc(
+  m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array] = None, enable_sleep: bool = False
+):
   """Computes cfrc_int: each body's force plus the forces of its subtree."""
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   cfrc_body = cfrc_body if cfrc_body is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
   wp.launch(
     _cfrc(enable_sleep),
@@ -2283,8 +2283,8 @@ def rne(m: Model, d: Data, flg_acc: bool = False, cfrc_int_in: Optional[wp.array
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   _rne_cacc_world(m, d)
-  _rne_cacc_forward(m, d, flg_acc=flg_acc)
-  _rne_cfrc(m, d, cfrc_body=cfrc_int_in)
+  _rne_cacc_forward(m, d, flg_acc=flg_acc, enable_sleep=enable_sleep)
+  _rne_cfrc(m, d, cfrc_body=cfrc_int_in, enable_sleep=enable_sleep)
   wp.launch(
     _qfrc_bias(enable_sleep),
     dim=[d.nworld, m.nv],

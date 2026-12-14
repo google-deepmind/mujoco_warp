@@ -1113,7 +1113,7 @@ class FlexPassiveForcesTest(parameterized.TestCase):
   def test_passive_forces_parity(self, xml_and_atol, nworld):
     xml, atol = xml_and_atol
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if 'dof="trilinear"' in xml and 'elastic2d=' in xml:
+    if 'dof="trilinear"' in xml and "elastic2d=" in xml:
       if not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"):
         self.skipTest("Requires MuJoCo >= 4.1.1")
     elif 'dim="2"' in xml and ('elastic2d="both"' in xml or 'elastic2d="bend"' in xml):
@@ -3507,6 +3507,8 @@ class FlexCollisionTest(parameterized.TestCase):
     if check_dists:
       np.testing.assert_allclose(sorted(warp_dists), sorted(mjd.contact.dist[: mjd.ncon]), atol=atol)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_aloha_cloth_contact_budget(self, nworld):
     """Test Aloha 30x30 cloth stays within benchmark nconmax=3600 via vertex-claim dedup."""
@@ -9996,7 +9998,9 @@ class FlexRodBendingTest(parameterized.TestCase):
       qfrc_out = d.qfrc_spring.numpy()
       energy_out = d.energy.numpy()
       for w, mjd_w in enumerate(mjds):
-        np.testing.assert_allclose(plastic_out[w], mjd_w.plastic, atol=2e-4, rtol=1e-3, err_msg=f"plastic w={w} step={step_idx}")
+        np.testing.assert_allclose(
+          plastic_out[w], mjd_w.plastic, atol=2e-4, rtol=1e-3, err_msg=f"plastic w={w} step={step_idx}"
+        )
         np.testing.assert_allclose(qpos_out[w], mjd_w.qpos, atol=2e-4, rtol=1e-3, err_msg=f"qpos w={w} step={step_idx}")
         np.testing.assert_allclose(qvel_out[w], mjd_w.qvel, atol=5e-4, rtol=2e-3, err_msg=f"qvel w={w} step={step_idx}")
         np.testing.assert_allclose(

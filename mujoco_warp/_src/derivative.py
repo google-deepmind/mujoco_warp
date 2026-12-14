@@ -4066,7 +4066,7 @@ def _eff_flex_cage_bend_stiff(general_csr: bool, max_records: int, deterministic
     elem = flex_cageelem[cageelemid]
     eedge = flex_cageelemedge[cageelemid]
     edgeadr = flex_cageedgeadr[f]
-    np_, patch = passive.shell_bend_patch(elem, eedge, edgeadr, flex_cageedgeflap)
+    np_, patch = passive.shell_bend_patch(flex_cageedgeflap, elem, eedge, edgeadr)
 
     nbase = flex_nodeadr[f]
     vpos = mat63()
@@ -5453,11 +5453,10 @@ def _eff_mul_add_contact(check_skip: bool, max_records: int, deterministic: bool
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
-    # Model:
-    efm_con_stride: int,
     # Data in:
     contact_worldid_in: wp.array[int],
     # In:
+    efm_con_stride: int,
     efm_con_dof_in: wp.array2d[int],
     efm_con_val_in: wp.array2d[float],
     efm_con_scale_in: wp.array[float],
@@ -6360,8 +6359,8 @@ def eff_mul_m(
       _eff_mul_add_contact(check_skip, con_max_dof if det_atomics else 0, det_atomics),
       dim=con_dim,
       inputs=[
-        con_stride,
         con_worldid,
+        con_stride,
         efm_con_dof,
         efm_con_val,
         efm_con_scale,
@@ -6601,11 +6600,11 @@ def _eff_fold_contact_rank1(max_records: int, fold_tree_blk: bool = False, deter
     efm_tree_id: wp.array[int],
     efm_tree_off: wp.array[int],
     efm_dof2blk: wp.array[int],
-    efm_con_stride: int,
     # Data in:
     contact_worldid_in: wp.array[int],
     nacon_in: wp.array[int],
     # In:
+    efm_con_stride: int,
     efm_con_dof_in: wp.array2d[int],
     efm_con_val_in: wp.array2d[float],
     efm_con_scale_in: wp.array[float],
@@ -7235,9 +7234,9 @@ def eff_prec_fold(
         m.efm_tree_id,
         m.efm_tree_off,
         m.efm_dof2blk,
-        con_stride,
         con_worldid,
         con_count,
+        con_stride,
         efm_con_dof,
         efm_con_val,
         efm_con_scale,
@@ -7524,8 +7523,7 @@ def eff_solve(
   has_efm_actuator = m.has_efm_actuator and not (m.opt.disableflags & DisableBit.ACTUATION)
   has_ext_efm_con = has_efm_con(m, efm_con)
   has_flex_any = has_ext_efm_con or (
-    has_spring_or_damper
-    and (m.nefmK > 0 or m.nflexrodhinge > 0 or m.has_non_simple_flex or not m.flex_interp_assemblable)
+    has_spring_or_damper and (m.nefmK > 0 or m.nflexrodhinge > 0 or m.has_non_simple_flex or not m.flex_interp_assemblable)
   )
 
   # Fused per-world PCG kernel for diagonal-qH CSR systems (low actuator count avoids serial

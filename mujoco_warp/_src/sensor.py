@@ -4217,10 +4217,7 @@ def _energy_pos_passive_flex_rod(deterministic: bool = False):
 
           dtheta_p = plastic_in[worldid, bp_base + 3 * h + 2] if has_bend_plastic else 0.0
           dtheta = theta1 - theta0 + dpsi_h - dtheta_p
-          energy += (
-            0.5 * (k1 * (dw1_0 * dw1_0 + dw1_1 * dw1_1) + k2 * (dw2_0 * dw2_0 + dw2_1 * dw2_1))
-            + kt * dtheta * dtheta
-          )
+          energy += 0.5 * (k1 * (dw1_0 * dw1_0 + dw1_1 * dw1_1) + k2 * (dw2_0 * dw2_0 + dw2_1 * dw2_1)) + kt * dtheta * dtheta
 
           anc0 = anc1
           t0 = t1

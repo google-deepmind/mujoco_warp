@@ -31,6 +31,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
 from mujoco_warp._src import collision_sdf
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.collision_driver import prepare_collision_context
@@ -52,8 +53,7 @@ from mujoco_warp.test_data.collision_sdf.utils import register_sdf_plugins
 
 _TOLERANCE = 5e-5
 _UNIT_CUBE_VERTS = (
-  "-0.5 -0.5 -0.5  0.5 -0.5 -0.5  -0.5 0.5 -0.5  0.5 0.5 -0.5  "
-  "-0.5 -0.5 0.5  0.5 -0.5 0.5  -0.5 0.5 0.5  0.5 0.5 0.5"
+  "-0.5 -0.5 -0.5  0.5 -0.5 -0.5  -0.5 0.5 -0.5  0.5 0.5 -0.5  -0.5 -0.5 0.5  0.5 -0.5 0.5  -0.5 0.5 0.5  0.5 0.5 0.5"
 )
 
 
@@ -92,8 +92,6 @@ def volume_missing_octree_test(
   mesh_octadr: wp.array[int],
   plugin: wp.array[int],
   plugin_attr: wp.array[types.vec_pluginattr],
-  # In:
-  oob_volume: VolumeData,
   # Out:
   valid_out: wp.array[int],
   dist_out: wp.array[float],
@@ -117,6 +115,18 @@ def volume_missing_octree_test(
   valid_out[0] = 1 if volume_data.valid else 0
   dist_out[0] = sdf(types.GeomType.SDF, wp.vec3(0.0), attr, plugin_idx, volume_data, mesh_data)
   grad_out[0] = sdf_grad(types.GeomType.SDF, wp.vec3(0.0), attr, plugin_idx, volume_data, mesh_data)
+
+  # Construct oob_volume in-kernel; passing VolumeData as a kernel param with multiple
+  # sample_volume_sdf call sites triggers CUDA illegal memory access in NVRTC 12.9.
+  oob_volume = VolumeData()
+  oob_volume.center = wp.vec3(0.0)
+  oob_volume.half_size = wp.vec3(0.1)
+  oob_volume.oct_child = oct_child
+  oob_volume.oct_aabb = oct_aabb
+  oob_volume.oct_coeff = oct_coeff
+  oob_volume.root = 0
+  oob_volume.valid = True
+
   node, _ = find_oct(oob_volume.oct_child, oob_volume.oct_aabb, wp.vec3(0.0), grad=False, root=0)
   oob_node_out[0] = node
   oob_dist_out[0] = sample_volume_sdf(wp.vec3(0.0), oob_volume)
@@ -886,6 +896,10 @@ class CollisionTest(parameterized.TestCase):
 
     mujoco.mj_collision(mjm, mjd)
     mjw.collision(m, d)
+    self.assertGreater(d.nacon.numpy()[0], 0)
+    # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+    if not util_pkg.check_version("mujoco>=4.1.1"):
+      return
     for i in range(min(mjd.ncon, d.nacon.numpy()[0])):
       actual_dist = mjd.contact.dist[i]
       actual_pos = mjd.contact.pos[i]
@@ -3079,7 +3093,7 @@ class CollisionTest(parameterized.TestCase):
       geom = d.contact.geom.numpy()[:nacon, 1]
       sdf = mjm.geom_type[geom] == GeomType.SDF
 
-      # a sphere on the plane: one contact; a cube in the plane: deduplicated contacts <= MJ_MAXCONPAIR
+      # a sphere on the plane gives one contact; a cube gives <= MJ_MAXCONPAIR deduplicated contacts
       self.assertEqual(nacon - sdf.sum(), nworld * (mjm.ngeom - 3))
       _, count = np.unique(np.stack([worldid[sdf], geom[sdf]], axis=1), axis=0, return_counts=True)
       self.assertEqual(len(count), nworld * 2)
@@ -3172,8 +3186,8 @@ class CollisionTest(parameterized.TestCase):
     mesh_ids = wp.array([1, 1, 2, 2], dtype=int)
     pts = wp.array(
       [
-        [0.6, 0.6, 0.6],       # outside cube corner (0.5, 0.5, 0.5)
-        [0.4, 0.4, 0.4],       # inside cube near corner
+        [0.6, 0.6, 0.6],  # outside cube corner (0.5, 0.5, 0.5)
+        [0.4, 0.4, 0.4],  # inside cube near corner
         p_sheet_hit.tolist(),  # directly above open-sheet triangle interior
         p_sheet_overhang.tolist(),  # overhanging past open boundary edge
       ],
@@ -3220,6 +3234,8 @@ class CollisionTest(parameterized.TestCase):
 
     self.assertEqual(ok[3], 0)
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_sdf_contact_pos_matches_mujoco(self):
     """SDF midpoint shift sign matches MuJoCo C (pos + n * dist / 2)."""
     mjm, mjd, m, d = test_data.fixture(
@@ -3448,9 +3464,9 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(np.min(dists[sensor_mask]), 0.3, atol=2e-2)
 
   def test_sdf_candidate_truncation_falls_back_to_seeds(self):
-    """When cand_cap truncates a pair in _sdf_select, _sdf_reduce_emit falls back to Phase 1 seeds."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml=f"""
+    """When cand_cap truncates a pair in _sdf_select, _sdf_reduce_emit falls back to seeds."""
+    mjm = mujoco.MjModel.from_xml_string(
+      f"""
         <mujoco>
           <option sdf_iterations="3"/>
           <asset>
@@ -3464,10 +3480,12 @@ class CollisionTest(parameterized.TestCase):
             </body>
           </worldbody>
         </mujoco>
-      """,
-      nworld=16,
-      nconmax=4,
+      """
     )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_kinematics(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=16, nconmax=4)
     d.nacon.zero_()
     d.contact.worldid.fill_(-1)
     mjw.collision(m, d)
@@ -3536,15 +3554,6 @@ class CollisionTest(parameterized.TestCase):
     plugin = wp.array([-1], dtype=int)
     plugin_attr = wp.zeros(1, dtype=types.vec_pluginattr)
 
-    oob_volume = VolumeData()
-    oob_volume.center = wp.vec3(0.0)
-    oob_volume.half_size = wp.vec3(0.1)
-    oob_volume.oct_child = oct_child
-    oob_volume.oct_aabb = oct_aabb
-    oob_volume.oct_coeff = oct_coeff
-    oob_volume.root = 0
-    oob_volume.valid = True
-
     valid_out = wp.full(1, -1, dtype=int)
     dist_out = wp.full(1, 99.0, dtype=float)
     grad_out = wp.array([[1.0, 2.0, 3.0]], dtype=wp.vec3)
@@ -3555,7 +3564,7 @@ class CollisionTest(parameterized.TestCase):
     wp.launch(
       volume_missing_octree_test,
       dim=1,
-      inputs=[oct_child, oct_aabb, oct_coeff, mesh_octadr, plugin, plugin_attr, oob_volume],
+      inputs=[oct_child, oct_aabb, oct_coeff, mesh_octadr, plugin, plugin_attr],
       outputs=[valid_out, dist_out, grad_out, oob_node_out, oob_dist_out, oob_grad_out],
     )
     self.assertEqual(valid_out.numpy()[0], 0)

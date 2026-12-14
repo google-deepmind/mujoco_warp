@@ -847,7 +847,9 @@ def _canonical_capsule_tri_vertex(
         center = pos
         if cap_half_len > 0.0:
           center = pos + cap_axis * wp.clamp(wp.dot(t_v - pos, cap_axis), -cap_half_len, cap_half_len)
-        dist_v, pos_v, nrm_v = collision_primitive_core.sphere_sphere(center, cap_radius, t_v, tri_radius)
+        dist_v, pos_v, nrm_v = collision_primitive_core.sphere_sphere(
+          center, cap_radius, t_v, tri_radius, wp.vec3(0.0), wp.vec3(0.0)
+        )
         if (
           dist_v <= margin
           and dist_v > -(cap_radius + tri_radius) + clear_eps

@@ -281,11 +281,13 @@ class SphereTriangleTest(parameterized.TestCase):
     # Exact collinear batch (C between A and B, C beyond B, C before A).
     a = 0.3 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))
     b = a + 0.4 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))
-    s = np.concatenate([
-      0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
-      1.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
-      -0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
-    ])
+    s = np.concatenate(
+      [
+        0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+        1.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+        -0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+      ]
+    )
     c = a + s[:, None] * (b - a)
     u = 0.5 + 0.7 * rng.uniform(-1.0, 1.0, size=3 * n)
     p = a + u[:, None] * (b - a) + 0.09 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))

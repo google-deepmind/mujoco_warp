@@ -30,6 +30,7 @@ from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import constraint
 from mujoco_warp._src import island
+from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp constraint calculations,
 # mostly due to float precision

@@ -5092,6 +5092,8 @@ class DerivativeTest(parameterized.TestCase):
       _assert_eq(d_passive.efm_as.numpy()[0], mjd_passive.efm_as, "passive_efm_as")
       _assert_eq(d_passive.qacc_smooth.numpy()[0], mjd_passive.qacc_smooth, "passive_qacc_smooth")
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
     nworld=(1, 2),
@@ -5932,7 +5934,7 @@ class DerivativeTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_deriv_smooth_vel_cross_branch_excluded(self, nworld):
-    """Cross-branch tendon/actuator terms are excluded from qDeriv; single-chain & ground adhesion stay."""
+    """Cross-branch tendon/actuator terms stay out of qDeriv; single-chain & ground stay."""
     cases = [
       (
         "spatial_damping",
