@@ -1071,6 +1071,107 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
 
 
 @wp.func
+def _box_edge(size: wp.vec3, axis: int, side: wp.vec3) -> tuple[wp.vec3, wp.vec3]:
+  """Endpoints of the box edge parallel to axis on the given side."""
+  start, end = wp.vec3(), wp.vec3()
+  for i in range(3):
+    corner = wp.sign(side[i]) * size[i]
+    start[i] = -size[i] if i == axis else corner
+    end[i] = size[i] if i == axis else corner
+  return start, end
+
+
+@wp.func
+def _box_triangle_overlap(
+  # In:
+  vertices: wp.mat33,
+  size: wp.vec3,
+  radius: float,
+  reference: wp.vec3,
+  normal_ref: wp.vec3,
+  distance_ref: float,
+  sat_axis: wp.vec3,
+  kind: int,
+  index: int,
+) -> tuple[float, wp.vec3, wp.vec3]:
+  """Replay the selected box and triangle features in box coordinates."""
+  # Face clipping can replace the separating axis. The recorded normal
+  # identifies which of the two was used to emit this contact.
+  face = int(0)
+  for i in range(1, 3):
+    if wp.abs(normal_ref[i]) > wp.abs(normal_ref[face]):
+      face = i
+  normal = wp.vec3()
+  normal[face] = wp.sign(normal_ref[face])
+  retained = wp.length_sq(sat_axis - normal_ref) < wp.length_sq(normal - normal_ref)
+  if retained and kind == 2:
+    # Cross-axis contact between two supporting edges. Keep the discrete
+    # edge pair and differentiate its normal, signed distance and closest points.
+    axis = index // 3
+    a, b = vertices[(index + 1) % 3], vertices[(index + 2) % 3]
+    direction = wp.vec3()
+    direction[axis] = 1.0
+    cross = wp.normalize(wp.cross(direction, b - a))
+    normal = cross * wp.sign(wp.dot(cross, normal_ref))
+    start, end = _box_edge(size, axis, normal)
+    count, s0, s1 = collision_primitive_core._segment_weights(start, end, a, b)
+    fraction = 0.5 * (s0[1] + s1[1]) if count == 2 else s0[1]
+    distance = wp.dot(normal, a - start) - radius
+    point = a + fraction * (b - a) - (radius + 0.5 * distance) * normal
+    return distance, point, normal
+
+  # A vertex of the clipped polygon is a triangle vertex, a box corner,
+  # or the intersection of two edges projected along the contact normal.
+  plane = wp.cross(vertices[1] - vertices[0], vertices[2] - vertices[0])
+  if retained and kind == 1:
+    normal = wp.normalize(plane) * wp.sign(wp.dot(plane, normal_ref))
+  box_point = reference - 0.5 * distance_ref * normal_ref
+  corner, delta = wp.vec3(), wp.vec3()
+  for i in range(3):
+    corner[i] = wp.sign(box_point[i]) * size[i]
+    delta[i] = wp.abs(corner[i] - box_point[i])
+  edge_axis = int(0)
+  for i in range(3):
+    if delta[i] > delta[edge_axis]:
+      edge_axis = i
+    if delta[i] < delta[face] and wp.abs(normal[i]) > MJ_MINVAL:
+      face = i
+  distance, point, best = float(0.0), wp.vec3(), float(wp.inf)
+  # Triangle vertex projected onto the supporting box face.
+  for i in range(3):
+    v = vertices[i]
+    d = (v[face] - corner[face]) / normal[face] - radius
+    p = v - (radius + 0.5 * d) * normal
+    error = wp.length_sq(p - reference)
+    if error < best:
+      distance, point, best = d, p, error
+  # Box corner projected onto the triangle.
+  denom = wp.dot(plane, normal)
+  if wp.abs(denom) > MJ_MINVAL:
+    d = wp.dot(plane, vertices[0] - corner) / denom - radius
+    p = corner + 0.5 * d * normal
+    error = wp.length_sq(p - reference)
+    if error < best:
+      distance, point, best = d, p, error
+  # Intersect each triangle edge with the plane swept by the box edge.
+  axis_vector = wp.vec3()
+  axis_vector[edge_axis] = 1.0
+  side = wp.cross(normal, axis_vector)
+  for i in range(3):
+    a = vertices[i]
+    edge_vector = vertices[(i + 1) % 3] - a
+    det = wp.dot(side, edge_vector)
+    if wp.abs(det) > MJ_MINVAL:
+      v = a + edge_vector * (wp.dot(side, corner - a) / det)
+      d = wp.dot(wp.cross(axis_vector, edge_vector), a - corner) / det - radius
+      p = v - (radius + 0.5 * d) * normal
+      error = wp.length_sq(p - reference)
+      if error < best:
+        distance, point, best = d, p, error
+  return distance, point, normal
+
+
+@wp.func
 def _box_triangle_geometry(
   # In:
   pos: wp.vec3,
@@ -1080,31 +1181,27 @@ def _box_triangle_geometry(
   radius: float,
   margin: float,
   reference: wp.vec3,
+  reference_normal: wp.vec3,
+  reference_dist: float,
   nbr_mask: int,
-  neighbors: wp.mat33,
 ) -> tuple[float, wp.vec3, wp.vec3]:
-  """Replays the retained box-triangle contact through the shared forward helpers."""
+  """Differentiate the retained contact with the selected separating axis and clipping features."""
   a, b, c = element[0], element[1], element[2]
   rotation_t = wp.transpose(rotation)
   v0, v1, v2 = rotation_t @ (a - pos), rotation_t @ (b - pos), rotation_t @ (c - pos)
-  separated, regime2, valid, straddles, touch, gap, axis, kind, index = collision_primitive_core.box_triangle_sat(
+  separated, regime2, _valid, _straddles, _touch, _gap, axis, kind, index = collision_primitive_core.box_triangle_sat(
     v0, v1, v2, size, radius, margin, nbr_mask
   )
   distance, point, normal, best = float(0.0), wp.vec3(), wp.vec3(), float(wp.inf)
   if separated:
     return distance, point, normal
-  if regime2:
-    count, distances, points, normal = collision_primitive_core.box_triangle_regime2(
-      v0, v1, v2, a, b, c, pos, rotation, size, radius, margin, touch, gap, axis, kind, index
-    )
-    for i in range(8):
-      if i < count and distances[i] <= margin:
-        error = wp.length_sq(points[i] - reference)
-        if error < best:
-          distance, point, best = distances[i], points[i], error
-    return distance, point, normal
-
   local = wp.matrix_from_rows(v0, v1, v2)
+  if regime2:
+    distance, point, normal = _box_triangle_overlap(
+      local, size, radius, rotation_t @ (reference - pos), rotation_t @ reference_normal, reference_dist, axis, kind, index
+    )
+    return distance, pos + rotation @ point, rotation @ normal
+
   rbound = radius + margin
   for i in range(3):
     d, p, n = collision_primitive_core.box_triangle_vertex(local[i], element[i], rotation, size, radius, rbound)
@@ -1116,31 +1213,28 @@ def _box_triangle_geometry(
     error = wp.length_sq(p - reference)
     if d <= margin and error < best:
       distance, point, normal, best = d, p, n, error
-  for pair in range(9):
-    edge = pair % 3
-    count, edge_distances, edge_points, edge_normals = collision_primitive_core.box_triangle_edge_pair(
-      pair // 3,
-      edge,
-      pos,
-      rotation,
-      rotation_t,
-      size,
-      v0,
-      v1,
-      v2,
-      radius,
-      rbound,
-      touch,
-      valid,
-      straddles,
-      (nbr_mask & (1 << edge)) != 0,
-      neighbors[edge],
-    )
-    for i in range(2):
-      if i < count and edge_distances[i] <= margin:
-        error = wp.length_sq(edge_points[i] - reference)
+  # The forward edge search applies a normal-cone test and neighbour culling.
+  # Its surviving box edge can be recovered directly from the recorded contact.
+  box_point = rotation_t @ (reference - pos - reference_normal * (0.5 * reference_dist))
+  edge_axis = int(0)
+  for i in range(1, 3):
+    if size[i] - wp.abs(box_point[i]) > size[edge_axis] - wp.abs(box_point[edge_axis]):
+      edge_axis = i
+  start, end = _box_edge(size, edge_axis, box_point)
+  for i in range(3):
+    v = local[i]
+    u = local[(i + 1) % 3]
+    count, weights, _ = collision_primitive_core._segment_weights(start, end, v, u)
+    if count == 1 and 0.0 < weights[0] and weights[0] < 1.0 and 0.0 < weights[1] and weights[1] < 1.0:
+      x = start + weights[0] * (end - start)
+      y = v + weights[1] * (u - v)
+      direction, length = math.normalize_with_norm(y - x)
+      if length > MJ_MINVAL:
+        d = length - radius
+        p = pos + rotation @ (y - direction * (radius + 0.5 * d))
+        error = wp.length_sq(p - reference)
         if error < best:
-          distance, point, normal, best = edge_distances[i], edge_points[i], edge_normals[i], error
+          distance, point, normal, best = d, p, rotation @ direction, error
   return distance, point, normal
 
 
@@ -1156,6 +1250,8 @@ def _primitive_geometry(
   radius: float,
   margin: float,
   reference: wp.vec3,
+  reference_normal: wp.vec3,
+  reference_dist: float,
   nbr_mask: int,
   neighbors: wp.mat33,
 ) -> tuple[float, wp.vec3, wp.vec3]:
@@ -1201,7 +1297,9 @@ def _primitive_geometry(
           chosen, best = i, error
     return distances[chosen], points[chosen], normals[chosen]
   if kind == GeomType.BOX:
-    return _box_triangle_geometry(pos, rotation, size, element, radius, margin, reference, nbr_mask, neighbors)
+    return _box_triangle_geometry(
+      pos, rotation, size, element, radius, margin, reference, reference_normal, reference_dist, nbr_mask
+    )
   return wp.nan, wp.vec3(wp.nan), wp.vec3(wp.nan)
 
 
@@ -1227,6 +1325,7 @@ def _geometry_contract(
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
   flexvert_xpos_in: wp.array2d[wp.vec3],
+  contact_dist_in: wp.array[float],
   contact_pos_in: wp.array[wp.vec3],
   contact_frame_in: wp.array[wp.mat33],
   contact_includemargin_in: wp.array[float],
@@ -1305,7 +1404,7 @@ def _geometry_contract(
         normal = wp.sign(float(face)) * wp.normalize(rotation * mesh_polynormal[wp.abs(face) - 1])
     else:
       nbr_mask, neighbors = int(0), wp.mat33()
-      if dim == 2 and kind == GeomType.CAPSULE:
+      if dim == 2 and (kind == GeomType.CAPSULE or kind == GeomType.BOX):
         flexid = flex[1]
         ee_adr = flex_elemedgeadr[flexid]
         if ee_adr >= 0 and flex_elemedge.shape[0] > 0 and flex_edgeflap.shape[0] > 0:
@@ -1328,6 +1427,8 @@ def _geometry_contract(
         radius1,
         contact_includemargin_in[cid],
         contact_pos_in[cid],
+        contact_frame_in[cid][0],
+        contact_dist_in[cid],
         nbr_mask,
         neighbors,
       )
@@ -1382,6 +1483,7 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
     (d.geom_xpos, bc.res_geom_xpos),
     (d.geom_xquat, bc.res_geom_xquat),
     (d.flexvert_xpos, bc.res_flexvert_xpos),
+    (d.contact.dist, None),
     (d.contact.pos, None),
     (d.contact.frame, None),
     (d.contact.includemargin, None),
