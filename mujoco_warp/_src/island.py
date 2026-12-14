@@ -1784,8 +1784,8 @@ _DENSE = True
 # groups: runs of consecutive islands of up to MERGE_NV DOFs; a test switch
 _MERGE = True
 MERGE_NV = 32
-# models of up to MIN_NV DOFs are one group, the world solver's problem
-MIN_NV = MERGE_NV
+# models of up to MIN_NV DOFs are the world solver's problem: it factors their Hessian as one tile
+MIN_NV = types.H_ONE_TILE_MAX
 # models of more DOFs keep the world solver: an island of hundreds of DOFs is solved by one block,
 # far slower than the world solver's factorization over many blocks
 MAX_NV = 256
