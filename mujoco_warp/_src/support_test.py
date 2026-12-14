@@ -778,8 +778,9 @@ class SupportTest(parameterized.TestCase):
 
     # Compare with numpy cholesky on symmetrized Hessian
     U_numpy = np.linalg.cholesky(SPD_active_hessian).T
+    # the factorization leaves the lower triangle as it was
     np.testing.assert_allclose(
-      U_result[:nv, :nv],
+      np.triu(U_result[:nv, :nv]),
       U_numpy,
       rtol=1e-4,
       atol=1e-4,
@@ -787,7 +788,7 @@ class SupportTest(parameterized.TestCase):
     )
 
     # Verify U.T @ U = A (symmetrized Hessian)
-    A_reconstructed = U_result[:nv, :nv].T @ U_result[:nv, :nv]
+    A_reconstructed = np.triu(U_result[:nv, :nv]).T @ np.triu(U_result[:nv, :nv])
     np.testing.assert_allclose(
       A_reconstructed,
       SPD_active_hessian,
@@ -799,7 +800,7 @@ class SupportTest(parameterized.TestCase):
     # Verify the search direction against the symmetrized Hessian solution.
     x_numpy = np.linalg.solve(SPD_active_hessian, b)
     np.testing.assert_allclose(x_result[:nv], x_numpy, rtol=1e-3, atol=1e-3)
-    np.testing.assert_allclose(U_fused_result[:nv, :nv], U_numpy, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.triu(U_fused_result[:nv, :nv]), U_numpy, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(search_result, -x_numpy, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(sums_result, [x_numpy @ x_numpy, b @ x_numpy], rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(search_solve_result, -x_numpy, rtol=1e-3, atol=1e-3)
@@ -827,7 +828,7 @@ class SupportTest(parameterized.TestCase):
       outputs=[Mgrad_solve.reshape(shape=(nworld, nv_pad, 1))],
       block_dim=m.block_dim.update_gradient_cholesky,
     )
-    np.testing.assert_allclose(hfactor_augmented.numpy()[0, :nv, :nv], U_numpy, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.triu(hfactor_augmented.numpy()[0, :nv, :nv]), U_numpy, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(Mgrad_augmented.numpy()[0, :nv], x_numpy, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(Mgrad_solve.numpy()[0, :nv], np.linalg.solve(SPD_active_hessian, solve_b), rtol=1e-3, atol=1e-3)
 
