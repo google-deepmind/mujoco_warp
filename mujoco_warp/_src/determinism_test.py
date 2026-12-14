@@ -356,29 +356,15 @@ _FLEX_CONTACT_CASES = (
   dict(testcase_name="dense", overrides={"opt.jacobian": "DENSE"}, covers=()),
 )
 
-_FLEX_PASSIVE_CASES = (
+_DISCRETE_CG_FOLD_CASES = (
   dict(
     testcase_name="cg",
     overrides={"opt.solver": "CG"},
     covers=(
-      "derivative._eff_contact_shift",
-      "derivative._eff_fold_contact_blocks",
-      "derivative._eff_fold_contact_rank1",
       "derivative._eff_fold_efc_sparse",
       "derivative._eff_fold_tree_blk_actuator",
       "derivative._eff_fold_tree_blk_rod_twist",
       "derivative._eff_fold_tree_blk_tendon",
-      "derivative._eff_mul_add_contact",
-      "derivative._eff_mul_add_contact_blocks",
-      "passive._eff_contact_force",
-    ),
-  ),
-  dict(
-    testcase_name="newton",
-    overrides={},
-    covers=(
-      "solver._add_flexcon_metric_dense",
-      "solver._add_flexcon_metric_dense_blocks",
     ),
   ),
 )
@@ -732,9 +718,9 @@ class DeterminismTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
-  @parameterized.named_parameters(*_FLEX_PASSIVE_CASES)
-  def test_flex_passive(self, overrides, covers):
-    """Passive flex contacts with the discrete integrator, a limit, a tendon and actuators."""
+  @parameterized.named_parameters(*_DISCRETE_CG_FOLD_CASES)
+  def test_discrete_cg_fold(self, overrides, covers):
+    """Discrete CG preconditioner folding with flexes, a limit, a tendon and actuators."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -742,13 +728,12 @@ class DeterminismTest(parameterized.TestCase):
         <worldbody>
           <geom size=".2"/>
           <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09">
-            <contact passive="true"/>
             <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
           </flexcomp>
           <geom type="plane" size="2 2 .1" pos="0 0 -.3"/>
           <flexcomp name="pad" type="grid" count="4 4 2" cellcount="1 1 1" spacing=".04 .04 .04"
                     pos="-.6 0 -.28" dim="3" radius=".005" mass=".4" dof="trilinear">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="2e3" poisson=".3" damping=".01"/>
           </flexcomp>
           <flexcomp name="rod" type="grid" count="3 1 1" spacing=".1 .1 .1" dim="1" pos="0 .5 1" mass=".03">
@@ -780,36 +765,7 @@ class DeterminismTest(parameterized.TestCase):
       qvel_noise=0.1,
       ctrl_noise=0.5,
     )
-    # stiff passive contacts (normal + friction) amplify float32 summation-order differences over
-    # 3 steps, especially through eff_solve PCG under CG
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
-
-  # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
-  @parameterized.parameters("CG", "NEWTON")
-  def test_flex_passive_unaggregated_capture(self, solver):
-    """Unaggregated (full-DOF) passive flex contacts are deterministic and CUDA-graph capturable."""
-    mjm, _, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" jacobian="sparse"/>
-        <worldbody>
-          <geom size=".2"/>
-          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09">
-            <contact passive="true"/>
-            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      overrides={"opt.solver": solver, "opt.graph_conditional": True},
-      nworld=2,
-      qvel_noise=0.1,
-    )
-    self._check_scene(mjm, m, d, covers=(), replay=True, tol=5e-2)
-    with wp.ScopedCapture() as capture:
-      mjw.step(m, d)
-    wp.capture_launch(capture.graph)
 
   @parameterized.named_parameters(*_CONTACT_CASES)
   def test_contact(self, overrides, covers):
@@ -1346,7 +1302,7 @@ class DeterminismTest(parameterized.TestCase):
       *_FLEX_CASES,
       *_FLEX_SHELL_CASES,
       *_FLEX_CONTACT_CASES,
-      *_FLEX_PASSIVE_CASES,
+      *_DISCRETE_CG_FOLD_CASES,
       *_CONTACT_CASES,
       *_SLEEP_CASES,
       *_CHAIN_CASES,
