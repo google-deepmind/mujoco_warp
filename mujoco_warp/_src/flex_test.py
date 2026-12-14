@@ -5154,6 +5154,12 @@ class FlexContactParityTest(parameterized.TestCase):
       <mujoco>
         <worldbody>
           <geom name="cap" type="capsule" size="0.05 0.5" pos="0 0.5 0.03" euler="0 90 0"/>
+          <flexcomp name="offset" type="direct" dim="2" radius="0"
+                    point="10 10 10  11 10 10  10 11 10"
+                    element="0 1 2">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="3"/>
+          </flexcomp>
           <flexcomp name="cloth" type="direct" dim="2" radius="0"
                     point="0 0 0  0 1 0  -1 0.5 -0.5  1 0.5 -0.5"
                     element="0 1 2  1 0 3">
@@ -5167,11 +5173,15 @@ class FlexContactParityTest(parameterized.TestCase):
       nworld=nworld,
     )
 
+    cloth_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "cloth")
+    vadr = mjm.flex_vertadr[cloth_id]
+    self.assertGreater(vadr, 0)
     qpos = d.qpos.numpy().copy()
     if nworld == 2:
-      # shift vertex 0 and 1 down slightly in world 1
-      qpos[1, 2] -= 0.005
-      qpos[1, 5] -= 0.005
+      # shift cloth vertices 0 and 1 down slightly in world 1
+      for v in (0, 1):
+        b = mjm.flex_vertbodyid[vadr + v]
+        qpos[1, mjm.jnt_qposadr[mjm.body_jntadr[b]] + 2] -= 0.005
       d.qpos.assign(qpos)
 
     d.nacon.fill_(-1)
