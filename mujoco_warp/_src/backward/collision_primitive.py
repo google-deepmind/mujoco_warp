@@ -658,9 +658,10 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
   ctx = bc.collision_ctx
   if ctx is not None:
     ctx.overflow.zero_()
-    collision_convex_bwd.hfield_contact_witness(m, d, ctx)
     for (type0, type1), kind in collision_types:
-      if kind == CollisionType.CONVEX and type0 != GeomType.HFIELD:
+      if type0 == GeomType.HFIELD:
+        collision_convex_bwd.hfield_contact_witness(m, d, ctx, type1)
+      elif kind == CollisionType.CONVEX:
         collision_convex_bwd.convex_contact_witness(m, d, ctx, type0, type1)
   wp.launch(
     _narrowphase_vjp(collision_types),
