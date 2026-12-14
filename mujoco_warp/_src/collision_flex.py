@@ -46,7 +46,6 @@ from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
-from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat23
@@ -1208,27 +1207,6 @@ def _fix_ellipsoid_normal(
     )
   )
   return grot @ nrm
-
-
-@wp.func
-def _is_passive_flex_cand(
-  # Model:
-  opt_integrator: int,
-  flex_passive: wp.array[int],
-  flex_dim: wp.array[int],
-  flex_rigid: wp.array[bool],
-  # In:
-  cand_flex: wp.array[wp.vec2i],
-  cid: int,
-) -> bool:
-  if opt_integrator != int(IntegratorType.DISCRETE):
-    return False
-  flex_pair = cand_flex[cid]
-  f0 = flex_pair[0]
-  f1 = flex_pair[1]
-  return (f0 >= 0 and not flex_rigid[f0] and flex_passive[f0] != 0 and flex_dim[f0] >= 2) or (
-    f1 >= 0 and not flex_rigid[f1] and flex_passive[f1] != 0 and flex_dim[f1] >= 2
-  )
 
 
 @cache_kernel
@@ -3097,19 +3075,13 @@ def _compare_candidate_canonical(
 
 
 # Note: MuJoCo Warp uses proximity deduplication (1 mm threshold) only for 1D and 2D
-# flex-geom collisions and ContactType.PASSIVE flex pairs. Non-passive 3D flex-geom,
-# flex self-collision, and flex-flex collisions apply proximity deduplication before
-# Farthest Point Sampling (FPS) limited to MJ_MAXCONPAIR.
+# flex-geom collisions. 3D flex-geom, flex self-collision, and flex-flex collisions apply
+# proximity deduplication before Farthest Point Sampling (FPS) limited to MJ_MAXCONPAIR.
 # TODO(thowell): Figure out an FPS version that utilizes a configurable mj_maxconpair.
 @cache_kernel
-def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool, enable_ipc: bool = False):
+def _filter_flex_candidates_sorted(canonical_ties: bool, skip_cross_elem: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
-    # Model:
-    opt_integrator: int,
-    flex_passive: wp.array[int],
-    flex_dim: wp.array[int],
-    flex_rigid: wp.array[bool],
     # In:
     ncand: wp.array[int],
     epsilon: float,
@@ -3145,19 +3117,9 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool,
     pos_i = cand_pos[i]
     dist_i = cand_dist[i]
     eps2 = epsilon * epsilon
-    is_passive = opt_integrator == int(IntegratorType.DISCRETE) and wp.static(enable_ipc)
     elem_i = wp.vec2i(-1, -1)
     vert_i = wp.vec2i(-1, -1)
-    if wp.static(has_passive_flex):
-      is_passive = is_passive or _is_passive_flex_cand(
-        opt_integrator,
-        flex_passive,
-        flex_dim,
-        flex_rigid,
-        cand_flex,
-        i,
-      )
-    if is_passive:
+    if wp.static(skip_cross_elem):
       elem_i = cand_elem[i]
       vert_i = cand_vert[i]
 
@@ -3173,7 +3135,7 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool,
         break
 
       oj = sort_val[j]
-      if not is_passive or (cand_elem[oj] == elem_i and cand_vert[oj] == vert_i):
+      if wp.static(not skip_cross_elem) or (cand_elem[oj] == elem_i and cand_vert[oj] == vert_i):
         pos_j = cand_pos[oj]
         diff = pos_i - pos_j
         if wp.dot(diff, diff) < eps2:
@@ -3200,7 +3162,7 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool,
           break
 
         oj = sort_val[j]
-        if not is_passive or (cand_elem[oj] == elem_i and cand_vert[oj] == vert_i):
+        if wp.static(not skip_cross_elem) or (cand_elem[oj] == elem_i and cand_vert[oj] == vert_i):
           pos_j = cand_pos[oj]
           diff = pos_i - pos_j
           if wp.dot(diff, diff) < eps2:
@@ -3221,11 +3183,10 @@ def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool,
 
 
 @cache_kernel
-def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_ipc: bool = False):
+def _write_filtered_contacts(warn_overflow: int, enable_ipc: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
-    opt_integrator: int,
     opt_fricmix: int,
     opt_solmix: int,
     body_weldid: wp.array[int],
@@ -3246,9 +3207,7 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
     flex_friction: wp.array[wp.vec3],
     flex_margin: wp.array[float],
     flex_gap: wp.array[float],
-    flex_passive: wp.array[int],
     flex_dim: wp.array[int],
-    flex_rigid: wp.array[bool],
     # Data in:
     naconmax_in: int,
     # In:
@@ -3396,17 +3355,7 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
     # this contact's dims, and the Jacobian kernels skip -1 entries)
     for k in range(contact_efc_address_out.shape[1]):
       contact_efc_address_out[id_, k] = -1
-    is_passive = False
-    if wp.static(has_passive_flex):
-      is_passive = (cand_dist[i] < margin) and _is_passive_flex_cand(
-        opt_integrator,
-        flex_passive,
-        flex_dim,
-        flex_rigid,
-        cand_flex,
-        i,
-      )
-    contact_type_out[id_] = int(ContactType.PASSIVE) if is_passive else int(ContactType.CONSTRAINT)
+    contact_type_out[id_] = int(ContactType.CONSTRAINT)
     contact_geomcollisionid_out[id_] = 0
 
   return kernel
@@ -3615,14 +3564,11 @@ def _fps_pick_max_canonical(a: _FpsPickCanonical, b: _FpsPickCanonical) -> _FpsP
 
 
 @cache_kernel
-def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
+def _parallel_fps(canonical_ties: bool):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
-    opt_integrator: int,
-    flex_passive: wp.array[int],
     flex_dim: wp.array[int],
-    flex_rigid: wp.array[bool],
     # In:
     flex_group_bounds_in: wp.array[wp.vec2i],
     flex_num_groups_in: wp.array[int],
@@ -3653,20 +3599,10 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
     g_start = bounds[0]
     g_end = bounds[1]
 
-    # skip FPS capping for 1D/2D flex-geom groups and passive flex groups
+    # skip FPS capping for 1D/2D flex-geom groups
     first_cand = sort_val[g_start]
     if cand_geom[first_cand][0] >= 0 and flex_dim[cand_flex[first_cand][1]] < 3:
       return
-    if wp.static(has_passive_flex):
-      if _is_passive_flex_cand(
-        opt_integrator,
-        flex_passive,
-        flex_dim,
-        flex_rigid,
-        cand_flex,
-        first_cand,
-      ):
-        return
 
     nthread = wp.block_dim()
 
@@ -3952,16 +3888,13 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
   )
 
 
-def _run_filter_flex_fps(m: Model, ws: FlexWorkspace, has_passive_flex: bool, canonical_ties: bool):
+def _run_filter_flex_fps(m: Model, ws: FlexWorkspace, canonical_ties: bool):
   """Applies Far Point Sampling to limit contact points per group to MJ_MAXCONPAIR in parallel."""
   wp.launch_tiled(
-    _parallel_fps(has_passive_flex, canonical_ties),
+    _parallel_fps(canonical_ties),
     dim=ws.flex_group_bounds.shape[0],
     inputs=[
-      m.opt.integrator,
-      m.flex_passive,
       m.flex_dim,
-      m.flex_rigid,
       ws.flex_group_bounds,
       ws.flex_num_groups,
       ws.ncand,
@@ -4010,16 +3943,12 @@ def _filter_and_write_contacts_body(
   wp.utils.radix_sort_pairs(ws.filter_key, ws.filter_val, d.naconmax)
 
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
-  has_passive_flex = bool(m.opt.integrator == IntegratorType.DISCRETE and m.has_flex_passive and not enable_ipc)
+  skip_cross_elem = bool(m.opt.integrator == IntegratorType.DISCRETE and enable_ipc)
   canonical_ties = bool(m.opt.deterministic & DeterminismType.CONTACTS)
   wp.launch(
-    _filter_flex_candidates_sorted(has_passive_flex, canonical_ties, enable_ipc),
+    _filter_flex_candidates_sorted(canonical_ties, skip_cross_elem),
     dim=d.naconmax,
     inputs=[
-      m.opt.integrator,
-      m.flex_passive,
-      m.flex_dim,
-      m.flex_rigid,
       ws.ncand,
       _FLEX_CONTACT_DEDUP_TOLERANCE,
       ws.filter_key,
@@ -4057,17 +3986,15 @@ def _filter_and_write_contacts_body(
         on_true=_run_filter_flex_fps,
         m=m,
         ws=ws,
-        has_passive_flex=has_passive_flex,
         canonical_ties=canonical_ties,
       )
     else:
-      _run_filter_flex_fps(m, ws, has_passive_flex, canonical_ties)
+      _run_filter_flex_fps(m, ws, canonical_ties)
 
   wp.launch(
-    _write_filtered_contacts(int(m.opt.warn_overflow), has_passive_flex, enable_ipc),
+    _write_filtered_contacts(int(m.opt.warn_overflow), enable_ipc),
     dim=d.naconmax,
     inputs=[
-      m.opt.integrator,
       m.opt.fricmix,
       m.opt.solmix,
       m.body_weldid,
@@ -4088,9 +4015,7 @@ def _filter_and_write_contacts_body(
       m.flex_friction,
       m.flex_margin,
       m.flex_gap,
-      m.flex_passive,
       m.flex_dim,
-      m.flex_rigid,
       d.naconmax,
       ws.ncand,
       ws.dist,

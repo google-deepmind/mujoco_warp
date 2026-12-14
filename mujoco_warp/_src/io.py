@@ -25,7 +25,6 @@ import warp as wp
 from mujoco_warp._src import history
 from mujoco_warp._src import math
 from mujoco_warp._src import sleep
-from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
@@ -33,10 +32,9 @@ from mujoco_warp._src import warp_util
 wp.set_module_options({"default_grid_stride": False})
 
 # MuJoCo contact exclusion flags (mjdata.h):
-# 0: include, 1: in gap, 2: fused, 3: no dofs, 4: passive.
+# 0: include, 1: in gap, 2: fused, 3: no dofs.
 CONTACT_EXCLUDE_INCLUDE = 0
 CONTACT_EXCLUDE_GAP = 1
-CONTACT_EXCLUDE_PASSIVE = 4
 
 # kinematics lanes: most lanes of a subtree that share a thread block, and the group size that
 # small subtrees are packed into
@@ -46,7 +44,6 @@ _KINEMATICS_LANES_GROUP = 32
 # the lookup scans sys.path, so do it once
 # TODO(team): remove once mujoco >= 4.1.1 is required.
 _MUJOCO_4_1_1 = util_pkg.check_version("mujoco>=4.1.1.dev0")
-
 
 def _create_array(data: Any, spec, sizes: dict[str, int], batch_size: int = 1) -> wp.array | None:
   """Creates a warp array and populates it with data.
@@ -289,16 +286,6 @@ def _flex_simple(mjm: mujoco.MjModel, f: int) -> bool:
     if mjm.body_dofnum[b] != 0 and not _flex_body_simple(mjm, b):
       return False
   return True
-
-
-def _eff_flex_contact_possible(mjm: mujoco.MjModel, f: int) -> bool:
-  """Whether flex f uses penalty passive contact in the metric, see mj_effFlexContactPossible."""
-  return bool(
-    mjm.flex_passive[f]
-    and not mjm.flex_rigid[f]
-    and mjm.flex_dim[f] >= 2
-    and not (mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_IPC)
-  )
 
 
 def _eff_flex_stiff_possible(mjm: mujoco.MjModel, f: int) -> bool:
@@ -607,10 +594,6 @@ def _get_efm_chol_info(mjm: mujoco.MjModel, efm_d: mujoco.MjData | None) -> dict
     "L_comp_adr": np.zeros(0, dtype=np.int32),
   }
   if efm_d is None or int(efm_d.nefmdof) <= 0 or int(efm_d.nefmL) <= 1 or float(efm_d.efm_L[0]) not in (1.0, 2.0):
-    return empty
-
-  has_flex_passive = bool(mjm.nflex > 0 and np.any((mjm.flex_passive != 0) & (mjm.flex_rigid == 0) & (mjm.flex_dim >= 2)))
-  if has_flex_passive:
     return empty
 
   active_stiff_flexes = [f for f in range(mjm.nflex) if not mjm.flex_rigid[f] and _eff_flex_stiff_possible(mjm, f)]
@@ -1188,7 +1171,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   else:
     m.flex_plane_id = np.zeros(0, dtype=np.int32)
     m.flex_geom_id = np.zeros(0, dtype=np.int32)
-  m.has_flex_passive = bool(mjm.nflex > 0 and np.any((mjm.flex_passive != 0) & (mjm.flex_rigid == 0) & (mjm.flex_dim >= 2)))
   m.has_flex_elasticity = any(
     mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0 for f in range(mjm.nflex)
   )
@@ -2183,7 +2165,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   flex_rod_root_clamped = np.zeros(nflex, dtype=bool)
   flex_rod_tail_clamped = np.zeros(nflex, dtype=bool)
   flex_eff_possible = np.array(
-    [_eff_flex_stiff_possible(mjm, fi) or _eff_flex_contact_possible(mjm, fi) for fi in range(nflex)],
+    [_eff_flex_stiff_possible(mjm, fi) for fi in range(nflex)],
     dtype=bool,
   )
   flex_rod_box_size = np.zeros((nflex, 2), dtype=np.float32)
@@ -2275,8 +2257,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     nflexrodedge += nedge
 
   m.nflexrodedge = nflexrodedge
-  m.efm_con_max_dof = _calculate_efm_con_max_dof(mjm)
-  m.efm_con_stride = _calculate_efm_con_stride(mjm)
   m.flex_rod_is_chain = flex_rod_is_chain
   m.flex_rod_has_twist = flex_rod_has_twist
   m.flex_rod_is_box = flex_rod_is_box
@@ -3138,39 +3118,6 @@ def _flex_side_nnz(mjm: mujoco.MjModel, fi: int) -> int:
   return f_nnz
 
 
-def _calculate_efm_con_max_dof(mjm: mujoco.MjModel) -> int:
-  """Returns maximum unique DOFs affected by any passive flex contact in `mjm`."""
-  if mjm.nflex == 0 or mjm.nv == 0:
-    return 1
-  geom_nnz = [_body_set_nnz(mjm, {mjm.geom_bodyid[g]}) for g in range(mjm.ngeom)]
-  flex_nnz = [_flex_side_nnz(mjm, fi) for fi in range(mjm.nflex)]
-  passive_flexes = [
-    fi for fi in range(mjm.nflex) if not mjm.flex_rigid[fi] and mjm.flex_passive[fi] != 0 and mjm.flex_dim[fi] >= 2
-  ]
-  if not passive_flexes:
-    max_other = max([0] + flex_nnz + geom_nnz)
-    return int(min(max(2 * max_other, 1), max(mjm.nv, 1)))
-  max_dof = 0
-  for fi in passive_flexes:
-    fct = int(mjm.flex_contype[fi])
-    fca = int(mjm.flex_conaffinity[fi])
-    for g in range(mjm.ngeom):
-      if (fct & int(mjm.geom_conaffinity[g])) or (int(mjm.geom_contype[g]) & fca):
-        max_dof = max(max_dof, flex_nnz[fi] + geom_nnz[g])
-    if mjm.flex_selfcollide[fi] and (fct & fca):
-      max_dof = max(max_dof, 2 * flex_nnz[fi])
-    for fj in range(mjm.nflex):
-      if fj == fi:
-        continue
-      if (fct & int(mjm.flex_conaffinity[fj])) or (int(mjm.flex_contype[fj]) & fca):
-        max_dof = max(max_dof, flex_nnz[fi] + flex_nnz[fj])
-  if max_dof == 0:
-    max_passive = max(flex_nnz[fi] for fi in passive_flexes)
-    max_other = max([0] + flex_nnz + geom_nnz)
-    max_dof = max_passive + max_other
-  return int(min(max(max_dof, 1), max(mjm.nv, 1)))
-
-
 def _body_isdofancestor(mjm: mujoco.MjModel) -> np.ndarray:
   """Returns which dofs move each body (nbody, nv)."""
   body_isdofancestor = np.zeros((mjm.nbody, mjm.nv), dtype=np.int32)
@@ -3222,50 +3169,6 @@ def _nxn_pairid_contact(mjm: mujoco.MjModel) -> tuple[np.ndarray, np.ndarray, np
     nxn_pairid_contact[math.upper_tri_index(mjm.ngeom, min(g1, g2), max(g1, g2))] = i
 
   return geom1, geom2, nxn_pairid_contact
-
-
-def _mix_condim(a_condim: int, a_priority: int, b_condim: int, b_priority: int) -> int:
-  if a_priority > b_priority:
-    return a_condim
-  if a_priority < b_priority:
-    return b_condim
-  return max(a_condim, b_condim)
-
-
-def _calculate_efm_con_stride(mjm: mujoco.MjModel) -> int:
-  """Returns row stride (1 or 3) for passive flex contact metric buffers.
-
-  Returns 3 if any passive-capable flex pair can produce a contact with
-  condim >= 3, and 1 otherwise. Does not filter on friction values because
-  geom_friction is per-world batchable and may be mutated after put_model.
-  """
-  if mjm.nflex == 0:
-    return 1
-  passive_flexes = [f for f in range(mjm.nflex) if mjm.flex_passive[f] != 0 and mjm.flex_rigid[f] == 0 and mjm.flex_dim[f] >= 2]
-  if not passive_flexes:
-    return 1
-  for f in passive_flexes:
-    fc = int(mjm.flex_condim[f])
-    fp = int(mjm.flex_priority[f])
-    ft = int(mjm.flex_contype[f])
-    fa = int(mjm.flex_conaffinity[f])
-    if mjm.flex_selfcollide[f] != 0 and (ft & fa) != 0 and fc >= 3:
-      return 3
-    for f2 in range(mjm.nflex):
-      if f2 == f:
-        continue
-      ft2 = int(mjm.flex_contype[f2])
-      fa2 = int(mjm.flex_conaffinity[f2])
-      if (ft & fa2) != 0 or (ft2 & fa) != 0:
-        if _mix_condim(fc, fp, int(mjm.flex_condim[f2]), int(mjm.flex_priority[f2])) >= 3:
-          return 3
-    for g in range(mjm.ngeom):
-      gt = int(mjm.geom_contype[g])
-      ga = int(mjm.geom_conaffinity[g])
-      if (ft & ga) != 0 or (gt & fa) != 0:
-        if _mix_condim(fc, fp, int(mjm.geom_condim[g]), int(mjm.geom_priority[g])) >= 3:
-          return 3
-  return 1
 
 
 def _body_pair_nnz(mjm: mujoco.MjModel, body1: int, body2: int) -> int:
@@ -4040,7 +3943,6 @@ def put_data(
   con_type = np.full(mjd.ncon, int(types.ContactType.CONSTRAINT), dtype=int)
   if mjd.ncon > 0:
     exclude = mjd.contact.exclude[: mjd.ncon]
-    con_type[exclude == CONTACT_EXCLUDE_PASSIVE] = int(types.ContactType.PASSIVE)
     is_speculative = (
       (exclude == CONTACT_EXCLUDE_INCLUDE)
       & (mjd.contact.dist[: mjd.ncon] >= mjd.contact.includemargin[: mjd.ncon])
@@ -4246,8 +4148,7 @@ def get_data_into(
   contact_worldid = d.contact.worldid.numpy()
   contact_type = d.contact.type.numpy()
   ncon_filter = np.zeros_like(contact_worldid, dtype=bool)
-  exported_type = types.ContactType.CONSTRAINT | types.ContactType.PASSIVE
-  is_exported = (contact_type[:nacon] & exported_type) != 0
+  is_exported = (contact_type[:nacon] & types.ContactType.CONSTRAINT) != 0
   ncon_filter[:nacon] = (contact_worldid[:nacon] == world_id) & is_exported
   ncon = ncon_filter.sum()
 
@@ -4413,19 +4314,13 @@ def get_data_into(
   result.contact.surfacevel[:ncon] = d.contact.surfacevel.numpy()[ncon_filter]
   result.contact.dim[:ncon] = d.contact.dim.numpy()[ncon_filter]
   result.contact.geom[:ncon] = d.contact.geom.numpy()[ncon_filter]
-  is_passive = (contact_type[ncon_filter] & types.ContactType.PASSIVE) != 0
   is_speculative = (contact_type[ncon_filter] & types.ContactType.SPECULATIVE) != 0
   is_gap = (
-    ~is_passive
-    & ~is_speculative
+    ~is_speculative
     & (result.contact.dist[:ncon] >= result.contact.includemargin[:ncon])
     & (result.contact.adhesion[:ncon] == 0.0)
   )
-  result.contact.exclude[:ncon] = np.where(
-    is_passive,
-    CONTACT_EXCLUDE_PASSIVE,
-    np.where(is_gap, CONTACT_EXCLUDE_GAP, CONTACT_EXCLUDE_INCLUDE),
-  )
+  result.contact.exclude[:ncon] = np.where(is_gap, CONTACT_EXCLUDE_GAP, CONTACT_EXCLUDE_INCLUDE)
   if mjm.nflex > 0:
     result.contact.flex[:ncon] = d.contact.flex.numpy()[ncon_filter]
     result.contact.elem[:ncon] = d.contact.elem.numpy()[ncon_filter]

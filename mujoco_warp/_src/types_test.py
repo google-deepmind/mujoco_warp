@@ -338,8 +338,6 @@ class TypesTest(parameterized.TestCase):
       "efm_tree_id",
       "efm_tree_off",
       "efm_dof2blk",
-      "efm_con_max_dof",
-      "efm_con_stride",
       "efm_general_csr",
       "efm_max_chain",
       # Callbacks, kernel launch configuration, and derived sizes/flags.
@@ -359,7 +357,6 @@ class TypesTest(parameterized.TestCase):
       "has_fluid",
       "has_sdf_geom",
       "has_flex_selfcollide",
-      "has_flex_passive",
       "has_flex_snh",
       "has_flex_stiff",
       "flex_stiff_possible",

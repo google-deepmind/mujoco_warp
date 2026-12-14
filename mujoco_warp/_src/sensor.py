@@ -2615,7 +2615,7 @@ def _mark_tactile_contacts(
   conid = wp.tid()
   if conid >= wp.min(nacon_in[0], contact_geom_in.shape[0]):
     return
-  if not (contact_type_in[conid] & (ContactType.CONSTRAINT | ContactType.PASSIVE)):
+  if not (contact_type_in[conid] & ContactType.CONSTRAINT):
     return
 
   contact_geom = contact_geom_in[conid]

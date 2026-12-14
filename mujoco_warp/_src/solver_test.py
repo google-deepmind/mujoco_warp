@@ -30,7 +30,6 @@ import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
-from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
@@ -4604,7 +4603,7 @@ class SolverSleepTest(parameterized.TestCase):
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="rod" type="grid" dim="1" count="3 1 1" spacing="0.05 0.05 1"
                     pos="0 0 0.002" radius="0.005" mass="0.05">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e4" damping="1e-2"/>
           </flexcomp>
         </worldbody>
@@ -4624,7 +4623,7 @@ class SolverSleepTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     self.assertGreater(np.linalg.norm(ctx.tw_diag.numpy()), 0.0)
 
-    # Also verify covered 3D flex triples fold passive-contact + efc diagonals
+    # Also verify covered 3D flex triples fold efc diagonals
     # into 1 / total_diag and match C MuJoCo qacc under solver="CG".
     mjm3, mjd3, m3, d3 = test_data.fixture(
       xml=f"""
@@ -4636,7 +4635,7 @@ class SolverSleepTest(parameterized.TestCase):
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"
                     pos="0 0 0.022" radius="0.006" mass="0.2">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="2e4" poisson="0.3" damping="1e-2"/>
           </flexcomp>
         </worldbody>
@@ -4655,69 +4654,6 @@ class SolverSleepTest(parameterized.TestCase):
     # Contact/equality DOFs have larger total diagonal -> strictly smaller 1/diag than qHDiagInv
     self.assertTrue(np.any(ctx3.tw_diag.numpy()[0] < d3.qHDiagInv.numpy()[0] - 1e-6))
     np.testing.assert_allclose(d3.qacc.numpy()[0], mjd3.qacc, atol=1e-3, rtol=1e-2)
-
-  @parameterized.product(nworld=(1, 2), solver_type=(SolverType.CG, SolverType.NEWTON))
-  def test_discrete_solve_reused_context_refreshes_efm_con(self, nworld, solver_type):
-    """Verifies solver._solve rebuilds ctx.efm_con when a SolverContext is reused across steps."""
-    _, _, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" timestep="0.005" tolerance="1e-10">
-          <flag warmstart="disable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="1 1 0.1"/>
-          <flexcomp name="cloth" count="2 2 1" spacing="0.05 0.05 0.05" pos="0 0 0.2" radius="0.01" mass="0.2">
-            <contact passive="true" selfcollide="none"/>
-            <elasticity young="1e3" damping="0.01"/>
-          </flexcomp>
-        </worldbody>
-        <equality>
-          <connect body1="cloth_0" anchor="0 0 0.2"/>
-        </equality>
-      </mujoco>
-      """,
-      nworld=nworld,
-      overrides={"opt.solver": solver_type},
-    )
-
-    # First solve with cloth above the floor (zero passive contacts)
-    mjw.fwd_position(m, d, factorize=False)
-    mjw.fwd_velocity(m, d)
-    mjw.fwd_actuation(m, d)
-    mjw.fwd_acceleration(m, d, factorize=True)
-    self.assertEqual(int(d.nacon.numpy()[0]), 0)
-    ctx = solver.create_solver_context(m, d, inplace_cholesky=True)
-    d.qacc.fill_(wp.inf)
-    solver._solve(m, d, ctx)
-    qacc_no_contact = d.qacc.numpy().copy()
-
-    # Move cloth into floor contact and reuse the same SolverContext
-    qpos = d.qpos.numpy().copy()
-    qpos[0, 2::3] = -0.195
-    if nworld == 2:
-      qpos[1, 2::3] = -0.198
-    d.qpos.assign(qpos)
-
-    mjw.fwd_position(m, d, factorize=False)
-    mjw.fwd_velocity(m, d)
-    mjw.fwd_actuation(m, d)
-    mjw.fwd_acceleration(m, d, factorize=True)
-    self.assertGreater(int(d.nacon.numpy()[0]), 0)
-
-    d.qacc.fill_(wp.inf)
-    solver._solve(m, d, ctx)
-    qacc_reused = d.qacc.numpy().copy()
-
-    # Fresh solver.solve on the same state must match the reused context solve
-    d.qacc.fill_(wp.inf)
-    solver.solve(m, d)
-    qacc_fresh = d.qacc.numpy().copy()
-
-    np.testing.assert_allclose(qacc_reused, qacc_fresh, atol=1e-6, rtol=1e-6)
-    self.assertFalse(np.allclose(qacc_reused[0], qacc_no_contact[0]))
-    if nworld == 2:
-      self.assertFalse(np.allclose(qacc_reused[0], qacc_reused[1]))
 
   @parameterized.parameters(
     (1, "pyramidal", "Euler"),
@@ -5038,7 +4974,7 @@ class SolverSleepTest(parameterized.TestCase):
           <geom type="plane" size="5 5 0.1" solimp="0.9 0.95 0.001" solref="0.02 1"/>
           <flexcomp name="sheet" type="grid" count="9 9 1" spacing="0.05 0.05 0.05"
                     pos="0 0 0.015" dim="2" mass="0.5">
-            <contact selfcollide="none" passive="true"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
           {spheres}
@@ -5084,7 +5020,6 @@ class SolverSleepTest(parameterized.TestCase):
     ntiles = m.nv_pad // m.M_tile_size
     nwords = (ntiles + 63) // 64
     done = wp.zeros(nworld, dtype=bool)
-    efm_con = derivative.build_efm_con(m, d)
     permuted = solver._use_h_perm(m)
     wp.launch(
       solver._update_gradient_init_h_sparse(False, False, permuted, True),
@@ -5110,20 +5045,20 @@ class SolverSleepTest(parameterized.TestCase):
       inputs=[m.dof_treeid, m.M_colind, m.M_hinit_i, m.h_perm, d.qH, d.tree_awake, done],
       outputs=[ctx.h],
     )
-    solver._add_discrete_metric_h(m, d, ctx.h, done, efm_con=efm_con)
+    solver._add_discrete_metric_h(m, d, ctx.h, done)
 
     # Structural masks (h_tile_nz=None) vs value-detected masks (h_tile_nz allocated)
     s_row = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     s_col = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     s_diag = wp.zeros((nworld, ntiles), dtype=int)
     solver._symbolic_cholesky_sparse_tiles(
-      m, d, done, ctx.h, None, s_row, s_col, s_diag, permuted=permuted, efm_con=efm_con, include_efc=False
+      m, d, done, ctx.h, None, s_row, s_col, s_diag, permuted=permuted, include_efc=False
     )
     v_nz = wp.zeros((nworld, ntiles, ntiles), dtype=int)
     v_row = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     v_col = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     v_diag = wp.zeros((nworld, ntiles), dtype=int)
-    solver._symbolic_cholesky_sparse_tiles(m, d, done, ctx.h, v_nz, v_row, v_col, v_diag, efm_con=efm_con, include_efc=False)
+    solver._symbolic_cholesky_sparse_tiles(m, d, done, ctx.h, v_nz, v_row, v_col, v_diag, include_efc=False)
     # Every nonzero tile found by value detection must be covered by structural masks
     s_col_np, v_col_np = s_col.numpy(), v_col.numpy()
     self.assertTrue(np.any(v_col_np != 0))

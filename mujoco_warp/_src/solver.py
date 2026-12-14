@@ -4530,79 +4530,8 @@ def _add_efmK_metric_dense(lanes: int = 1, enable_sleep: bool = False, permuted:
 
 
 @cache_kernel
-def _add_flexcon_metric_dense_blocks(
-  max_records: int, enable_sleep: bool = False, permuted: bool = False, deterministic: bool = False
-):
-  ENABLE_SLEEP = enable_sleep
-  PERMUTED = permuted
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    # Model:
-    dof_treeid: wp.array[int],
-    h_perm: wp.array[int],
-    efm_con_stride: int,
-    # Data in:
-    tree_awake_in: wp.array2d[int],
-    contact_worldid_in: wp.array[int],
-    # In:
-    efm_con_dof_in: wp.array2d[int],
-    efm_con_nnz_in: wp.array[int],
-    sort_val_in: wp.array[int],
-    grp_start_in: wp.array[int],
-    grp_badr_in: wp.array[int],
-    dense_grp_ids_in: wp.array[int],
-    ndense_in: wp.array[int],
-    B_pool_in: wp.array[float],
-    slots: int,
-    ctx_done_in: wp.array[bool],
-    # Out:
-    h_out: wp.array3d[float],
-  ):
-    slot, tid = wp.tid()
-    ndense = ndense_in[0]
-    d_idx = slot
-    while d_idx < ndense:
-      g = dense_grp_ids_in[d_idx]
-      rep = sort_val_in[grp_start_in[g]]
-      worldid = contact_worldid_in[rep // efm_con_stride]
-      if not ctx_done_in[worldid]:
-        L = efm_con_nnz_in[rep]
-        ntri = (L * (L + 1)) // 2
-        badr = grp_badr_in[g]
-        idx = tid
-        while idx < ntri:
-          val = B_pool_in[badr + idx]
-          if val != float(0.0):
-            p, q = passive.tri_row_col(idx)
-            # efm_con_dof is sorted ascending and q <= p, so c1 <= c2 (upper triangle of h_out)
-            c1 = efm_con_dof_in[rep, q]
-            c2 = efm_con_dof_in[rep, p]
-            active = True
-            if wp.static(ENABLE_SLEEP):
-              active = not (
-                _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1) or _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2)
-              )
-            if active:
-              if wp.static(PERMUTED):
-                p1 = h_perm[c1]
-                p2 = h_perm[c2]
-                wp.atomic_add(h_out, worldid, wp.min(p1, p2), wp.max(p1, p2), val)
-              else:
-                wp.atomic_add(h_out, worldid, c1, c2, val)
-          idx += wp.static(passive.CON_THREADS_PER_GROUP)
-      d_idx += slots
-
-  return kernel
-
-
-@cache_kernel
 def _add_flexcon_metric_dense(
-  use_list: bool, max_records: int, enable_sleep: bool = False, permuted: bool = False, deterministic: bool = False
+  max_records: int, enable_sleep: bool = False, permuted: bool = False, deterministic: bool = False
 ):
   ENABLE_SLEEP = enable_sleep
   PERMUTED = permuted
@@ -4626,50 +4555,10 @@ def _add_flexcon_metric_dense(
     efm_con_val_in: wp.array2d[float],
     efm_con_scale_in: wp.array[float],
     efm_con_nnz_in: wp.array[int],
-    rank1_row_ids_in: wp.array[int],
-    nrank1_in: wp.array[int],
-    slots: int,
     ctx_done_in: wp.array[bool],
     # Out:
     h_out: wp.array3d[float],
   ):
-    if wp.static(use_list):
-      nrank1 = nrank1_in[0]
-      tid_all = wp.tid()
-      k = tid_all // wp.static(passive.CON_THREADS_PER_GROUP)
-      tid = tid_all - k * wp.static(passive.CON_THREADS_PER_GROUP)
-      while k < nrank1:
-        rowid = rank1_row_ids_in[k]
-        worldid = contact_worldid_in[rowid // efm_con_stride]
-        if not ctx_done_in[worldid]:
-          scale = efm_con_scale_in[rowid]
-          nnz = efm_con_nnz_in[rowid]
-          if scale != 0.0 and nnz > 0:
-            ntri = (nnz * (nnz + 1)) // 2
-            idx = tid
-            while idx < ntri:
-              p, q = passive.tri_row_col(idx)
-              val = scale * efm_con_val_in[rowid, p] * efm_con_val_in[rowid, q]
-              if val != 0.0:
-                c1 = efm_con_dof_in[rowid, q]
-                c2 = efm_con_dof_in[rowid, p]
-                active = True
-                if wp.static(ENABLE_SLEEP):
-                  active = not (
-                    _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c1)
-                    or _is_dof_asleep(dof_treeid, tree_awake_in, worldid, c2)
-                  )
-                if active:
-                  if wp.static(PERMUTED):
-                    p1 = h_perm[c1]
-                    p2 = h_perm[c2]
-                    wp.atomic_add(h_out, worldid, wp.min(p1, p2), wp.max(p1, p2), val)
-                  else:
-                    wp.atomic_add(h_out, worldid, c1, c2, val)
-              idx += wp.static(passive.CON_THREADS_PER_GROUP)
-        k += slots
-      return
-
     rowid = wp.tid()
     cid = rowid // efm_con_stride
     nacon = wp.min(nacon_in[0], contact_worldid_in.shape[0])
@@ -7045,93 +6934,28 @@ def _add_discrete_metric_h(
       outputs=[h],
     )
   if derivative.has_efm_con(m, efm_con):
-    con_data = efm_con if efm_con is not None else passive.build_efm_con(m, d)
-    if isinstance(con_data, passive.EfmCon) and con_data.B_pool is not None:
-      if con_data.max_dense_groups > 0:
-        base_blk = _add_flexcon_metric_dense_blocks(0, enable_sleep, permuted, False)
-        slots_blk = passive.con_group_slots(con_data.max_dense_groups, passive.CON_THREADS_PER_GROUP, base_blk)
-        blk_rec = 0
-        if det_atomics:
-          grp_per_slot = ceil(con_data.max_dense_groups / slots_blk)
-          tri_per_lane = ceil((m.efm_con_max_dof * (m.efm_con_max_dof + 1) // 2) / passive.CON_THREADS_PER_GROUP)
-          blk_rec = grp_per_slot * tri_per_lane
-        wp.launch(
-          _add_flexcon_metric_dense_blocks(blk_rec, enable_sleep, permuted, det_atomics),
-          dim=(slots_blk, passive.CON_THREADS_PER_GROUP),
-          inputs=[
-            m.dof_treeid,
-            m.h_perm,
-            m.efm_con_stride,
-            d.tree_awake,
-            d.contact.worldid,
-            con_data.dof,
-            con_data.nnz,
-            con_data.sort_val,
-            con_data.grp_start,
-            con_data.grp_badr,
-            con_data.dense_grp_ids,
-            con_data.ndense,
-            con_data.B_pool,
-            slots_blk,
-            done,
-          ],
-          outputs=[h],
-        )
-      nrowmax = con_data.nnz.shape[0]
-      if nrowmax > 0:
-        base_r1 = _add_flexcon_metric_dense(True, 0, enable_sleep, permuted, False)
-        slots_r1 = passive.con_group_slots(nrowmax, passive.CON_THREADS_PER_GROUP, base_r1)
-        r1_rec = 0
-        if det_atomics:
-          tri_per_lane = ceil((m.efm_con_max_dof * (m.efm_con_max_dof + 1) // 2) / passive.CON_THREADS_PER_GROUP)
-          r1_rec = ceil(nrowmax / slots_r1) * tri_per_lane
-        wp.launch(
-          _add_flexcon_metric_dense(True, r1_rec, enable_sleep, permuted, det_atomics),
-          dim=slots_r1 * passive.CON_THREADS_PER_GROUP,
-          inputs=[
-            m.dof_treeid,
-            m.h_perm,
-            m.efm_con_stride,
-            d.tree_awake,
-            d.contact.worldid,
-            d.nacon,
-            con_data.dof,
-            con_data.val,
-            con_data.scale,
-            con_data.nnz,
-            con_data.rank1_row_ids,
-            con_data.nrank1,
-            slots_r1,
-            done,
-          ],
-          outputs=[h],
-        )
-    else:
-      efm_con_dof, efm_con_val, efm_con_scale, efm_con_nnz, con_stride, con_max_dof, con_worldid, con_count, con_dim = (
-        derivative.unpack_efm_con(m, d, con_data)
-      )
-      max_rec = (con_max_dof * (con_max_dof + 1) // 2) if det_atomics else 0
-      wp.launch(
-        _add_flexcon_metric_dense(False, max_rec, enable_sleep, permuted, det_atomics),
-        dim=con_dim,
-        inputs=[
-          m.dof_treeid,
-          m.h_perm,
-          con_stride,
-          d.tree_awake,
-          con_worldid,
-          con_count,
-          efm_con_dof,
-          efm_con_val,
-          efm_con_scale,
-          efm_con_nnz,
-          efm_con_nnz,
-          efm_con_nnz,
-          0,
-          done,
-        ],
-        outputs=[h],
-      )
+    efm_con_dof, efm_con_val, efm_con_scale, efm_con_nnz, con_stride, con_max_dof, con_worldid, con_count, con_dim = (
+      derivative.unpack_efm_con(m, d, efm_con)
+    )
+    max_rec = (con_max_dof * (con_max_dof + 1) // 2) if det_atomics else 0
+    wp.launch(
+      _add_flexcon_metric_dense(max_rec, enable_sleep, permuted, det_atomics),
+      dim=con_dim,
+      inputs=[
+        m.dof_treeid,
+        m.h_perm,
+        con_stride,
+        d.tree_awake,
+        con_worldid,
+        con_count,
+        efm_con_dof,
+        efm_con_val,
+        efm_con_scale,
+        efm_con_nnz,
+        done,
+      ],
+      outputs=[h],
+    )
 
 
 def use_eff_solve_newton(m: types.Model, d: types.Data, has_efm_con: bool = False) -> bool:
@@ -7140,7 +6964,6 @@ def use_eff_solve_newton(m: types.Model, d: types.Data, has_efm_con: bool = Fals
     m.opt.solver == types.SolverType.NEWTON
     and (
       has_efm_con
-      or (passive.flex_passive_contact(m) and d.naconmax > 0)
       or (
         m.nefmK > 0
         and _has_passive(m)
@@ -7171,9 +6994,6 @@ def eff_solve_newton(
   ``ctx.h`` in ``_update_gradient`` before any incremental ``skip_unchanged``
   factor reuse), not mid-solve.
   """
-  # Build passive contact metric rows once on the main stream before forking sym_stream
-  if efm_con is None and passive.flex_passive_contact(m):
-    efm_con = passive.build_efm_con(m, d)
   permuted = _use_h_perm(m)
   use_multiblock = _use_multiblock_cholesky(m, d)
   done = skip if skip is not None else wp.zeros((d.nworld,), dtype=bool)
@@ -7988,9 +7808,6 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
     _island_solver().solve_hessian(m, d, ctx)
     return
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
-  # Build passive contact metric rows once on the main stream before forking sym_stream
-  if is_discrete and ctx.efm_con is None and passive.flex_passive_contact(m):
-    ctx.efm_con = passive.build_efm_con(m, d)
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   permuted = _use_h_perm(m)
   # Overlap structural symbolic Cholesky with Hessian assembly on a side stream
@@ -11101,16 +10918,14 @@ def init_context(
 ):
   if m.opt.integrator == types.IntegratorType.DISCRETE:
     if isinstance(ctx, types.SolverContext):
-      if passive.flex_passive_contact(m) and ctx.efm_con is None:
-        ctx.efm_con = passive.build_efm_con(m, d)
       if ctx.tw_diag is not None and m.opt.solver == types.SolverType.CG:
         derivative.eff_prec_fold(
           m,
           d,
           tw_diag=ctx.tw_diag,
-          efm_con=ctx.efm_con,
           tree_blk_val=ctx.tree_blk_val,
           tree_blk_active=ctx.tree_blk_active,
+          efm_con=ctx.efm_con,
         )
     if grad:
       d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx))
@@ -11827,8 +11642,8 @@ def _solve(
     d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx, ready=qfrc_smooth_eff_ready))
 
     # effective-metric scratch for the solver iterations, which may run inside wp.capture_while
-    if passive.flex_passive_contact(m):
-      ctx.efm_con = efm_con if efm_con is not None else passive.build_efm_con(m, d)
+    if efm_con is not None:
+      ctx.efm_con = efm_con
     if m.nflex and m.nflexvert and ctx.flex_scratch is None:
       ctx.flex_scratch = passive.flex_stretch_scratch(m, d)
 

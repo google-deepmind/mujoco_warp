@@ -32,7 +32,6 @@ from mujoco_warp._src import collision_core
 from mujoco_warp._src import collision_flex
 from mujoco_warp._src import derivative
 from mujoco_warp._src import io
-from mujoco_warp._src import passive
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 
@@ -3820,7 +3819,7 @@ class FlexDynamicsTest(parameterized.TestCase):
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_drape_discrete(self, nworld):
-    """Tests 20 steps of cloth drape with discrete integrator and passive contact."""
+    """Tests 20 steps of cloth drape with discrete integrator."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -3828,7 +3827,6 @@ class FlexDynamicsTest(parameterized.TestCase):
         <worldbody>
           <geom size="0.2"/>
           <flexcomp name="cloth" count="5 5 1" spacing="0.08 0.08 0.08" pos="0 0 0.202" mass="0.1">
-            <contact passive="true"/>
             <elasticity young="1e3" poisson="0.3" thickness="1e-3" damping="1e-3" elastic2d="both"/>
           </flexcomp>
         </worldbody>
@@ -3849,20 +3847,14 @@ class FlexDynamicsTest(parameterized.TestCase):
     with wp.ScopedCapture() as capture:
       mjw.step(m, d)
 
-    for step in range(20):
+    for _ in range(20):
       for w in range(nworld):
         mujoco.mj_step(mjm, mjds[w])
       d.qacc.fill_(wp.inf)
       wp.capture_launch(capture.graph)
 
-      # Passive contact must not generate constraints in either C or Warp
-      nefc = d.nefc.numpy()
-      for w in range(nworld):
-        self.assertEqual(mjds[w].nefc, 0, f"MuJoCo C has non-zero nefc at step {step}")
-        self.assertEqual(int(nefc[w]), 0, f"MuJoCo Warp has non-zero nefc at step {step}")
-
     # Verify contacts engaged
-    self.assertGreater(int(d.nacon.numpy()[0]), 0, "Expected active passive contacts")
+    self.assertGreater(int(d.nacon.numpy()[0]), 0, "Expected active contacts")
 
     # Verify qpos and qvel match MuJoCo C
     qpos_out = d.qpos.numpy()
@@ -3888,7 +3880,7 @@ class FlexDynamicsTest(parameterized.TestCase):
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_drape_multistep_parity(self, nworld):
-    """Tests 20-step rollout of 2D passive-contact cloth draping over a capsule and a cylinder."""
+    """Tests 20-step rollout of 2D cloth draping over a capsule and a cylinder."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -3897,7 +3889,7 @@ class FlexDynamicsTest(parameterized.TestCase):
           <geom type="capsule" size="0.025 0.06" pos="-0.04 0 0" euler="90 0 0"/>
           <geom type="cylinder" size="0.055 0.025" pos="0.035 0 0"/>
           <flexcomp name="cloth" count="3 3 1" spacing="0.04 0.04 0.04" pos="0 0 0.031" radius="0.005" mass="0.2">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="500" thickness="0.002" damping="0.05" elastic2d="both"/>
           </flexcomp>
         </worldbody>
@@ -5024,8 +5016,11 @@ class FlexContactParityTest(parameterized.TestCase):
         <option integrator="discrete"/>
         <worldbody>
           <geom type="ellipsoid" size="0.06 0.04 0.03" pos="0.01 -0.01 0.035" euler="20 -15 10"/>
-          <flexcomp name="cloth" count="3 3 1" spacing="0.04 0.04 0.04" radius="0.01" mass="0.3">
-            <contact passive="true" selfcollide="none" margin="0.01"/>
+          <flexcomp name="cloth" type="direct" dim="2" radius="0.01" mass="0.3"
+                    point="-0.07 -0.05 0  -0.01 -0.05 0  -0.04 0.05 0
+                            0.01 -0.05 0   0.07 -0.05 0   0.04 0.05 0"
+                    element="0 1 2  3 4 5">
+            <contact selfcollide="none" margin="0.01"/>
             <elasticity young="1e2"/>
           </flexcomp>
         </worldbody>
@@ -5774,25 +5769,25 @@ class FlexContactParityTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qfrc_constraint.numpy()[0], d.qfrc_constraint.numpy()[1]))
 
   @parameterized.parameters(1, 2)
-  def test_contact_multiflex_elem_and_passive_parity(self, nworld):
-    """Test multi-flex geom collisions write local elem indices and match passive forces."""
+  def test_contact_multiflex_elem_parity(self, nworld):
+    """Test multi-flex geom collisions write local elem indices and match dynamics."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option integrator="discrete" solver="CG" ccd_tolerance="1e-8"/>
+        <option integrator="discrete" solver="CG" ccd_tolerance="1e-8" gravity="0 0 0"/>
         <asset>
           <mesh name="box_mesh" vertex="-0.02 -0.02 -0.02  0.02 -0.02 -0.02  0.02 0.02 -0.02  -0.02 0.02 -0.02  -0.02 -0.02 0.02  0.02 -0.02 0.02  0.02 0.02 0.02  -0.02 0.02 0.02"/>
         </asset>
         <worldbody>
-          <geom name="sph" size="0.02" pos="-0.033 -0.033 0.054"/>
+          <geom name="sph" size="0.02" pos="-0.035 -0.018 0.054"/>
           <geom name="ell" type="ellipsoid" size="0.025 0.02 0.015" pos="0.035 0.02 0.049"/>
           <geom name="msh" type="mesh" mesh="box_mesh" pos="0.05 -0.05 0.059"/>
           <flexcomp name="cloth0" count="3 3 1" spacing="0.05 0.05 0.05" pos="2.0 0 0.5" radius="0.005" mass="0.2">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e3" damping="0.01"/>
           </flexcomp>
           <flexcomp name="cloth1" count="3 3 1" spacing="0.05 0.05 0.05" pos="0 0 0.03" radius="0.005" mass="0.2">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e3" damping="0.01"/>
           </flexcomp>
         </worldbody>
@@ -5839,23 +5834,7 @@ class FlexContactParityTest(parameterized.TestCase):
       np.testing.assert_allclose(qacc[w], mjds[w].qacc, atol=5e-2, rtol=1e-2)
 
     if nworld == 2:
-      self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
-
-    # Verify inter-flex vertex-element passive contact keeps local vertex 0 when flex[0] != flex[1]
-    ea = int(mjm.flex_elemdataadr[1])
-    va = int(mjm.flex_vertadr[1])
-    centroid = d.flexvert_xpos.numpy()[0, va + mjm.flex_elem[ea : ea + 3]].mean(axis=0)
-    d.nacon.fill_(1)
-    d.contact.worldid.zero_()
-    d.contact.type.fill_(int(types.ContactType.PASSIVE))
-    d.contact.flex.fill_(wp.vec2i(0, 1))
-    d.contact.vert.fill_(wp.vec2i(0, -1))
-    d.contact.elem.fill_(wp.vec2i(-1, 0))
-    d.contact.pos.fill_(wp.vec3(*centroid))
-    d.contact.dist.fill_(-0.002)
-    d.contact.frame.fill_(wp.mat33(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
-    _, _, _, _, efm_con_nnz = passive.build_efm_contact(m, d)
-    self.assertEqual(int(efm_con_nnz.numpy()[0]), 12)
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
   @parameterized.parameters(1, 2)
   def test_contact_flex_clears_stale_efc_address(self, nworld):
@@ -6005,157 +5984,6 @@ class FlexContactParityTest(parameterized.TestCase):
       w0 = self._get_sorted_contacts(d, nacon, world_idx=0, is_warp=True)
       w1 = self._get_sorted_contacts(d, nacon, world_idx=1, is_warp=True)
       self.assertFalse(np.allclose(w0[0]["dist"], w1[0]["dist"]))
-
-  @parameterized.parameters(1, 2)
-  def test_passive_flex_shared_vertex_contacts_parity(self, nworld):
-    """Test that passive flex contacts on adjacent triangles sharing a vertex are not dropped."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" solver="CG"/>
-        <worldbody>
-          <geom size="0.1" pos="0 0 -0.105"/>
-          <flexcomp name="cloth" count="3 3 1" spacing="0.05 0.05 0.05" radius="0.01" mass="0.2">
-            <contact passive="true" selfcollide="none"/>
-            <elasticity young="1e3" damping="0.01"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-    )
-
-    mjds = [mjd]
-    if nworld == 2:
-      mjd1 = mujoco.MjData(mjm)
-      qpos = d.qpos.numpy()
-      qpos[1, 2::3] -= 0.001
-      d.qpos.assign(qpos)
-      mjd1.qpos[:] = qpos[1]
-      mjds.append(mjd1)
-
-    d.nacon.fill_(-1)
-    d.qfrc_passive.fill_(wp.inf)
-    d.qacc.fill_(wp.inf)
-
-    mjw.forward(m, d)
-    for w in range(nworld):
-      mujoco.mj_forward(mjm, mjds[w])
-
-    nacon = int(d.nacon.numpy()[0])
-    self.assertEqual(nacon, sum(mjd_w.ncon for mjd_w in mjds))
-    qfrc_passive = d.qfrc_passive.numpy()
-    qacc = d.qacc.numpy()
-    for w in range(nworld):
-      w_contacts = self._get_sorted_contacts(d, nacon, world_idx=w, is_warp=True)
-      m_contacts = self._get_sorted_contacts(mjds[w], mjds[w].ncon, is_warp=False)
-      self.assertGreater(len(w_contacts), 1)
-      self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
-      np.testing.assert_allclose(qfrc_passive[w], mjds[w].qfrc_passive, atol=1e-3, rtol=1e-3)
-      np.testing.assert_allclose(qacc[w], mjds[w].qacc, atol=1e-2, rtol=1e-2)
-
-    if nworld == 2:
-      self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
-
-  @parameterized.parameters(1, 2)
-  def test_passive_flex_flex_no_fps_truncation_parity(self, nworld):
-    """Test that passive flex-flex collisions exceeding MJ_MAXCONPAIR are not truncated by FPS."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" solver="CG" ccd_tolerance="1e-8"/>
-        <worldbody>
-          <flexcomp name="c0" count="4 4 1" spacing="0.05 0.05 0.05" radius="0.01" mass="0.016">
-            <contact passive="true" selfcollide="none"/>
-            <elasticity young="10" damping="0.01"/>
-          </flexcomp>
-          <flexcomp name="c1" count="4 4 1" spacing="0.05 0.05 0.05" pos="0.02 0.01 0.017" euler="8 -6 0" radius="0.01" mass="0.016">
-            <contact passive="true" selfcollide="none"/>
-            <elasticity young="10" damping="0.01"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-    )
-
-    mjds = [mjd]
-    if nworld == 2:
-      mjd1 = mujoco.MjData(mjm)
-      qpos = d.qpos.numpy()
-      qpos[1, mjm.nq // 2 + 2] -= 0.001
-      d.qpos.assign(qpos)
-      mjd1.qpos[:] = qpos[1]
-      mjds.append(mjd1)
-
-    d.nacon.fill_(-1)
-    d.qfrc_passive.fill_(wp.inf)
-    d.qacc.fill_(wp.inf)
-
-    mjw.forward(m, d)
-    for w in range(nworld):
-      mujoco.mj_forward(mjm, mjds[w])
-      self.assertGreater(mjds[w].ncon, types.MJ_MAXCONPAIR)
-
-    nacon = int(d.nacon.numpy()[0])
-    self.assertEqual(nacon, sum(mjd_w.ncon for mjd_w in mjds))
-    qfrc_passive = d.qfrc_passive.numpy()
-    qacc = d.qacc.numpy()
-    for w in range(nworld):
-      np.testing.assert_allclose(qfrc_passive[w], mjds[w].qfrc_passive, atol=1.0, rtol=2e-2)
-      np.testing.assert_allclose(qacc[w], mjds[w].qacc, atol=20.0, rtol=2e-2)
-
-    if nworld == 2:
-      self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
-
-  @parameterized.parameters(1, 2)
-  def test_passive_flex_3d_geom_no_fps_truncation_parity(self, nworld):
-    """Test that passive 3D flex-geom collisions exceeding MJ_MAXCONPAIR skip FPS truncation."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" solver="CG"/>
-        <worldbody>
-          <geom type="plane" size="5 5 0.1"/>
-          <flexcomp name="solid" count="8 8 2" spacing="0.05 0.05 0.05" pos="0 0 0.025" radius="0.02" dim="3" mass="0.5">
-            <contact passive="true" selfcollide="none"/>
-            <elasticity young="1e4" damping="0.01"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-      nconmax=1500,
-    )
-
-    mjds = [mjd]
-    if nworld == 2:
-      mjd1 = mujoco.MjData(mjm)
-      qpos = d.qpos.numpy()
-      qpos[1, 2::3] -= 0.002
-      d.qpos.assign(qpos)
-      mjd1.qpos[:] = qpos[1]
-      mjds.append(mjd1)
-
-    d.nacon.fill_(-1)
-    d.qfrc_passive.fill_(wp.inf)
-    d.qacc.fill_(wp.inf)
-
-    mjw.forward(m, d)
-    for w in range(nworld):
-      mujoco.mj_forward(mjm, mjds[w])
-      self.assertGreater(mjds[w].ncon, types.MJ_MAXCONPAIR)
-
-    nacon = int(d.nacon.numpy()[0])
-    self.assertEqual(nacon, sum(mjd_w.ncon for mjd_w in mjds))
-    qfrc_passive = d.qfrc_passive.numpy()
-    qacc = d.qacc.numpy()
-    for w in range(nworld):
-      np.testing.assert_allclose(qfrc_passive[w], mjds[w].qfrc_passive, atol=1e-2, rtol=1e-3)
-      np.testing.assert_allclose(qacc[w], mjds[w].qacc, atol=20.0, rtol=2e-2)
-
-    if nworld == 2:
-      self.assertFalse(np.allclose(qfrc_passive[0], qfrc_passive[1]))
 
   @parameterized.parameters(1, 2)
   def test_contact_cylinder_ellipsoid_cloth_parity(self, nworld):
@@ -8992,54 +8820,6 @@ class FlexRodBendingTest(parameterized.TestCase):
     m.opt.integrator = int(types.IntegratorType.DISCRETE)
     with self.assertRaisesRegex(ValueError, "discrete integrator: flex edge stiffness and damping are not supported"):
       mjw.forward(m, d)
-
-  @parameterized.parameters(1, 2)
-  def test_rigid_flex_skips_passive(self, nworld):
-    """Rigid 2D flex under discrete integrator is classified as constraint rather than passive."""
-    _, _, m_rig, d_rig = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete"/>
-        <worldbody>
-          <geom type="plane" size="1 1 0.01"/>
-          <flexcomp name="rigid_cloth" count="2 2 1" spacing="0.05 0.05 0.05"
-                    pos="0 0 0.005" radius="0.015" mass="0.2" rigid="true">
-            <contact selfcollide="none" passive="true"/>
-          </flexcomp>
-          <flexcomp name="soft_cloth" count="2 2 1" spacing="0.05 0.05 0.05"
-                    pos="0.3 0 0.005" radius="0.015" mass="0.2">
-            <contact selfcollide="none" passive="true"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-    )
-    if nworld == 2:
-      qpos_rig = d_rig.qpos.numpy()
-      qpos_rig[1, 2::3] -= 0.001
-      d_rig.qpos.assign(qpos_rig)
-
-    d_rig.nacon.fill_(-1)
-    d_rig.contact.type.fill_(-1)
-    d_rig.contact.dist.fill_(wp.inf)
-    mjw.kinematics(m_rig, d_rig)
-    mjw.flex(m_rig, d_rig)
-    mjw.collision(m_rig, d_rig)
-    nacon_rig = int(d_rig.nacon.numpy()[0])
-    c_flex = d_rig.contact.flex.numpy()[:nacon_rig]
-    c_type = d_rig.contact.type.numpy()[:nacon_rig]
-    c_world_rig = d_rig.contact.worldid.numpy()[:nacon_rig]
-    c_dist_rig = d_rig.contact.dist.numpy()[:nacon_rig]
-    for w in range(nworld):
-      rigid_mask = (c_world_rig == w) & (c_flex[:, 1] == 0)
-      soft_mask = (c_world_rig == w) & (c_flex[:, 1] == 1)
-      self.assertGreater(int(np.sum(rigid_mask)), 0)
-      self.assertGreater(int(np.sum(soft_mask)), 0)
-      np.testing.assert_array_equal(c_type[rigid_mask], int(types.ContactType.CONSTRAINT))
-      np.testing.assert_array_equal(c_type[soft_mask], int(types.ContactType.PASSIVE))
-    if nworld == 2:
-      self.assertFalse(np.allclose(sorted(c_dist_rig[c_world_rig == 0]), sorted(c_dist_rig[c_world_rig == 1])))
 
   @parameterized.parameters("average", "series")
   def test_flex_solmix(self, solmix):

@@ -24,19 +24,13 @@ from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.block_cholesky import _tile_sync
-from mujoco_warp._src.passive import CON_MATVEC_THREADS_PER_GROUP
-from mujoco_warp._src.passive import EfmCon
 from mujoco_warp._src.passive import _rod_hinge
 from mujoco_warp._src.passive import _rod_pad44
-from mujoco_warp._src.passive import build_efm_con
-from mujoco_warp._src.passive import build_efm_contact
-from mujoco_warp._src.passive import con_group_slots
 from mujoco_warp._src.passive import ellipsoid_max_moment
 from mujoco_warp._src.passive import geom_semiaxes
 from mujoco_warp._src.passive import rod_stencil
 from mujoco_warp._src.passive import rod_stencil_jacobian
 from mujoco_warp._src.support import next_act
-from mujoco_warp._src.types import EFM_TREE_BLK_MAX
 from mujoco_warp._src.types import FLEX_INTERP_MAX_NODES
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ROD_HINGE_SIZE
@@ -5450,109 +5444,8 @@ def _eff_pcg_fused_tiled(
 
 
 @cache_kernel
-def _eff_contact_shift(max_dof: int, deterministic: bool = False):
-  """Applies passive contact smooth-force velocity shift c += -h*k*Jn^T*(Jn*v)."""
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_dof
-
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    # Model:
-    opt_timestep: wp.array[float],
-    efm_con_stride: int,
-    # Data in:
-    qvel_in: wp.array2d[float],
-    contact_worldid_in: wp.array[int],
-    # In:
-    efm_con_dof_in: wp.array2d[int],
-    efm_con_val_in: wp.array2d[float],
-    efm_con_scale_in: wp.array[float],
-    efm_con_nnz_in: wp.array[int],
-    # Data out:
-    efm_c_out: wp.array2d[float],
-  ):
-    cid = wp.tid()
-    rowid = efm_con_stride * cid
-    nnz = efm_con_nnz_in[rowid]
-    if nnz == 0:
-      return
-    scale = efm_con_scale_in[rowid]
-    if scale == float(0.0):
-      return
-    worldid = contact_worldid_in[cid]
-    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-    neg_scale_dt = -scale / timestep
-    dot = float(0.0)
-    for a in range(nnz):
-      dof = efm_con_dof_in[rowid, a]
-      dot += efm_con_val_in[rowid, a] * qvel_in[worldid, dof]
-    scaled_dot = dot * neg_scale_dt
-    for a in range(nnz):
-      dof = efm_con_dof_in[rowid, a]
-      wp.atomic_add(efm_c_out, worldid, dof, scaled_dot * efm_con_val_in[rowid, a])
-
-  return kernel
-
-
-@cache_kernel
-def _eff_mul_add_contact_blocks(check_skip: bool, max_records: int, deterministic: bool = False):
-  """Multiplies vector by aggregated symmetric passive-contact blocks B_g."""
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-
-  @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
-  def kernel(
-    # Model:
-    efm_con_stride: int,
-    # Data in:
-    contact_worldid_in: wp.array[int],
-    # In:
-    efm_con_dof_in: wp.array2d[int],
-    efm_con_nnz_in: wp.array[int],
-    sort_val_in: wp.array[int],
-    grp_start_in: wp.array[int],
-    grp_badr_in: wp.array[int],
-    dense_grp_ids_in: wp.array[int],
-    ndense_in: wp.array[int],
-    B_pool_in: wp.array[float],
-    slots: int,
-    vec_in: wp.array2d[float],
-    skip: wp.array[bool],
-    # Out:
-    res_out: wp.array2d[float],
-  ):
-    slot, tid = wp.tid()
-    ndense = ndense_in[0]
-    d_idx = slot
-    while d_idx < ndense:
-      g = dense_grp_ids_in[d_idx]
-      rep = sort_val_in[grp_start_in[g]]
-      worldid = contact_worldid_in[rep // efm_con_stride]
-      if not (wp.static(check_skip) and skip[worldid]):
-        L = efm_con_nnz_in[rep]
-        badr = grp_badr_in[g]
-        p = tid
-        while p < L:
-          acc = float(0.0)
-          p_off = (p * (p + 1)) // 2
-          for q in range(L):
-            idx = p_off + q if q <= p else (q * (q + 1)) // 2 + p
-            acc += B_pool_in[badr + idx] * vec_in[worldid, efm_con_dof_in[rep, q]]
-          if acc != float(0.0):
-            wp.atomic_add(res_out, worldid, efm_con_dof_in[rep, p], acc)
-          p += wp.static(CON_MATVEC_THREADS_PER_GROUP)
-      d_idx += slots
-
-  return kernel
-
-
-@cache_kernel
-def _eff_mul_add_contact(check_skip: bool, use_list: bool, max_records: int, deterministic: bool = False):
-  """Multiplies vector by passive contact rank-1 metric curvature h^2*k*Jn^T*Jn."""
+def _eff_mul_add_contact(check_skip: bool, max_records: int, deterministic: bool = False):
+  """Multiplies vector by external contact (IPC friction) rank-1 metric curvature."""
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -5569,35 +5462,11 @@ def _eff_mul_add_contact(check_skip: bool, use_list: bool, max_records: int, det
     efm_con_val_in: wp.array2d[float],
     efm_con_scale_in: wp.array[float],
     efm_con_nnz_in: wp.array[int],
-    rank1_row_ids_in: wp.array[int],
-    nrank1_in: wp.array[int],
-    slots: int,
     vec_in: wp.array2d[float],
     skip: wp.array[bool],
     # Out:
     res_out: wp.array2d[float],
   ):
-    if wp.static(use_list):
-      nrank1 = nrank1_in[0]
-      k = wp.tid()
-      while k < nrank1:
-        rowid = rank1_row_ids_in[k]
-        nnz = efm_con_nnz_in[rowid]
-        worldid = contact_worldid_in[rowid // efm_con_stride]
-        if nnz > 0 and not (wp.static(check_skip) and skip[worldid]):
-          scale = efm_con_scale_in[rowid]
-          if scale != float(0.0):
-            dot = float(0.0)
-            for a in range(nnz):
-              dof = efm_con_dof_in[rowid, a]
-              dot += efm_con_val_in[rowid, a] * vec_in[worldid, dof]
-            dot *= scale
-            for a in range(nnz):
-              dof = efm_con_dof_in[rowid, a]
-              wp.atomic_add(res_out, worldid, dof, dot * efm_con_val_in[rowid, a])
-        k += slots
-      return
-
     rowid = wp.tid()
     nnz = efm_con_nnz_in[rowid]
     if nnz == 0:
@@ -5931,7 +5800,7 @@ def eff_build(m: Model, d: Data):
 
 
 @event_scope
-def eff_shift(m: Model, d: Data, efm_con: Optional[tuple] = None):
+def eff_shift(m: Model, d: Data):
   """Refreshes velocity-stage terms and computes the smooth force shift c = -h*K*v."""
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
@@ -6083,27 +5952,6 @@ def eff_shift(m: Model, d: Data, efm_con: Optional[tuple] = None):
         d.flexnode_xpos,
         d.qvel,
         m.body_is_free,
-      ],
-      outputs=[d.efm_c],
-    )
-
-  if passive.flex_passive_contact(m):
-    if efm_con is None:
-      efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = build_efm_contact(m, d)
-    else:
-      efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = efm_con[:5]
-    wp.launch(
-      _eff_contact_shift(m.efm_con_max_dof if det_atomics else 0, det_atomics),
-      dim=d.naconmax,
-      inputs=[
-        m.opt.timestep,
-        m.efm_con_stride,
-        d.qvel,
-        d.contact.worldid,
-        efm_con_dof,
-        efm_con_val,
-        efm_con_scale,
-        efm_con_nnz,
       ],
       outputs=[d.efm_c],
     )
@@ -6386,27 +6234,12 @@ def eff_actuation(m: Model, d: Data):
 
 
 def has_efm_con(m: Model, efm_con: Optional[tuple] = None) -> bool:
-  """Returns True if passive flex contact or external (IPC friction) metric rows are active."""
-  return passive.flex_passive_contact(m) or (efm_con is not None and not isinstance(efm_con, EfmCon) and len(efm_con) == 9)
+  """Returns True if external (IPC friction) metric rows are active."""
+  return efm_con is not None and len(efm_con) == 9
 
 
-def unpack_efm_con(m: Model, d: Data, efm_con: Optional[tuple] = None):
-  """Unpacks passive flex contact or IPC friction rank-1 metric rows."""
-  if efm_con is None:
-    efm_con = build_efm_con(m, d)
-  if isinstance(efm_con, EfmCon) or len(efm_con) == 5:
-    efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz = efm_con[:5]
-    return (
-      efm_con_dof,
-      efm_con_val,
-      efm_con_scale,
-      efm_con_nnz,
-      m.efm_con_stride,
-      m.efm_con_max_dof,
-      d.contact.worldid,
-      d.nacon,
-      efm_con_nnz.shape[0],
-    )
+def unpack_efm_con(m: Model, d: Data, efm_con: tuple):
+  """Unpacks external (IPC friction) rank-1 metric rows."""
   efm_con_dof, efm_con_val, efm_con_scale, _, efm_con_nnz, stride, max_dof, worldid_arr, count_arr = efm_con
   return (
     efm_con_dof,
@@ -6421,16 +6254,13 @@ def unpack_efm_con(m: Model, d: Data, efm_con: Optional[tuple] = None):
   )
 
 
-def eff_mul_m_scratch(m: Model, d: Data, efm_con: Optional[tuple] = None) -> tuple[Optional[tuple], Optional[tuple]]:
-  """Builds the eff_mul_m efm_con and flex_scratch arguments.
+def eff_mul_m_scratch(m: Model, d: Data) -> Optional[tuple]:
+  """Builds the eff_mul_m flex_scratch argument.
 
-  eff_mul_m allocates them on each call if they are not passed, which is not allowed inside
-  wp.capture_while: build them before the loop instead.
+  eff_mul_m allocates it on each call if it is not passed, which is not allowed inside
+  wp.capture_while: build it before the loop instead.
   """
-  if efm_con is None and passive.flex_passive_contact(m):
-    efm_con = build_efm_con(m, d)
-  flex_scratch = passive.flex_stretch_scratch(m, d) if m.nflex and m.nflexvert else None
-  return efm_con, flex_scratch
+  return passive.flex_stretch_scratch(m, d) if m.nflex and m.nflexvert else None
 
 
 @event_scope
@@ -6445,7 +6275,7 @@ def eff_mul_m(
 ):
   """Multiplies vector by effective metric M_hat = M + h*D + h^2*K.
 
-  Inside wp.capture_while, where memory cannot be allocated, pass efm_con and flex_scratch
+  Inside wp.capture_while, where memory cannot be allocated, pass flex_scratch
   from eff_mul_m_scratch, built before the loop.
   """
   if m.opt.integrator != IntegratorType.DISCRETE:
@@ -6523,81 +6353,24 @@ def eff_mul_m(
       outputs=[res],
     )
   if has_efm_con(m, efm_con):
-    con_data = efm_con if efm_con is not None else build_efm_con(m, d)
-    if isinstance(con_data, EfmCon) and con_data.B_pool is not None:
-      if con_data.max_dense_groups > 0:
-        base_blk = _eff_mul_add_contact_blocks(check_skip, 0, False)
-        slots_blk = con_group_slots(con_data.max_dense_groups, CON_MATVEC_THREADS_PER_GROUP, base_blk)
-        blk_rec = 0
-        if det_atomics:
-          grp_per_slot = (con_data.max_dense_groups + slots_blk - 1) // slots_blk
-          dof_per_lane = (m.efm_con_max_dof + CON_MATVEC_THREADS_PER_GROUP - 1) // CON_MATVEC_THREADS_PER_GROUP
-          blk_rec = grp_per_slot * dof_per_lane
-        wp.launch(
-          _eff_mul_add_contact_blocks(check_skip, blk_rec, det_atomics),
-          dim=(slots_blk, CON_MATVEC_THREADS_PER_GROUP),
-          inputs=[
-            m.efm_con_stride,
-            d.contact.worldid,
-            con_data.dof,
-            con_data.nnz,
-            con_data.sort_val,
-            con_data.grp_start,
-            con_data.grp_badr,
-            con_data.dense_grp_ids,
-            con_data.ndense,
-            con_data.B_pool,
-            slots_blk,
-            vec,
-            skip_arr,
-          ],
-          outputs=[res],
-        )
-      nrowmax = con_data.nnz.shape[0]
-      if nrowmax > 0:
-        base_r1 = _eff_mul_add_contact(check_skip, True, 0, False)
-        slots_r1 = con_group_slots(nrowmax, 1, base_r1)
-        r1_rec = ((nrowmax + slots_r1 - 1) // slots_r1) * m.efm_con_max_dof if det_atomics else 0
-        wp.launch(
-          _eff_mul_add_contact(check_skip, True, r1_rec, det_atomics),
-          dim=slots_r1,
-          inputs=[
-            m.efm_con_stride,
-            d.contact.worldid,
-            con_data.dof,
-            con_data.val,
-            con_data.scale,
-            con_data.nnz,
-            con_data.rank1_row_ids,
-            con_data.nrank1,
-            slots_r1,
-            vec,
-            skip_arr,
-          ],
-          outputs=[res],
-        )
-    else:
-      efm_con_dof, efm_con_val, efm_con_scale, efm_con_nnz, con_stride, con_max_dof, con_worldid, _, con_dim = unpack_efm_con(
-        m, d, con_data
-      )
-      wp.launch(
-        _eff_mul_add_contact(check_skip, False, con_max_dof if det_atomics else 0, det_atomics),
-        dim=con_dim,
-        inputs=[
-          con_stride,
-          con_worldid,
-          efm_con_dof,
-          efm_con_val,
-          efm_con_scale,
-          efm_con_nnz,
-          efm_con_nnz,
-          efm_con_nnz,
-          0,
-          vec,
-          skip_arr,
-        ],
-        outputs=[res],
-      )
+    efm_con_dof, efm_con_val, efm_con_scale, efm_con_nnz, con_stride, con_max_dof, con_worldid, _, con_dim = unpack_efm_con(
+      m, d, efm_con
+    )
+    wp.launch(
+      _eff_mul_add_contact(check_skip, con_max_dof if det_atomics else 0, det_atomics),
+      dim=con_dim,
+      inputs=[
+        con_stride,
+        con_worldid,
+        efm_con_dof,
+        efm_con_val,
+        efm_con_scale,
+        efm_con_nnz,
+        vec,
+        skip_arr,
+      ],
+      outputs=[res],
+    )
   if m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
     wp.launch(
       _eff_mul_fluid(check_skip),
@@ -6814,78 +6587,7 @@ def _eff_fold_tree_blk_efc_dense(enable_sleep: bool):
 
 
 @cache_kernel
-def _eff_fold_contact_blocks(max_records: int, fold_tree_blk: bool = False, deterministic: bool = False):
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    # Model:
-    tree_dofadr: wp.array[int],
-    tree_dofnum: wp.array[int],
-    efm_tree_id: wp.array[int],
-    efm_tree_off: wp.array[int],
-    efm_dof2blk: wp.array[int],
-    efm_con_stride: int,
-    # Data in:
-    contact_worldid_in: wp.array[int],
-    # In:
-    efm_con_dof_in: wp.array2d[int],
-    efm_con_nnz_in: wp.array[int],
-    sort_val_in: wp.array[int],
-    grp_start_in: wp.array[int],
-    grp_badr_in: wp.array[int],
-    dense_grp_ids_in: wp.array[int],
-    ndense_in: wp.array[int],
-    B_pool_in: wp.array[float],
-    slots: int,
-    # Out:
-    tw_diag_out: wp.array2d[float],
-    tree_blk_val_out: wp.array2d[float],
-  ):
-    slot, tid = wp.tid()
-    ndense = ndense_in[0]
-    d_idx = slot
-    while d_idx < ndense:
-      g = dense_grp_ids_in[d_idx]
-      rep = sort_val_in[grp_start_in[g]]
-      worldid = contact_worldid_in[rep // efm_con_stride]
-      L = efm_con_nnz_in[rep]
-      badr = grp_badr_in[g]
-      p = tid
-      while p < L:
-        p_off = (p * (p + 1)) // 2
-        dp = efm_con_dof_in[rep, p]
-        diag = B_pool_in[badr + p_off + p]
-        if diag != float(0.0):
-          wp.atomic_add(tw_diag_out, worldid, dp, diag)
-        if wp.static(fold_tree_blk):
-          bp = efm_dof2blk[dp]
-          if bp >= 0:
-            t = efm_tree_id[bp]
-            if tree_dofnum[t] > 1:
-              g0 = tree_dofadr[t]
-              off = efm_tree_off[bp]
-              rp = dp - g0
-              for q in range(p):
-                dq = efm_con_dof_in[rep, q]
-                if efm_dof2blk[dq] == bp:
-                  val = B_pool_in[badr + p_off + q]
-                  if val != float(0.0):
-                    rq = dq - g0
-                    row = wp.max(rp, rq)
-                    col = wp.min(rp, rq)
-                    wp.atomic_add(tree_blk_val_out, worldid, off + (row * (row + 1)) // 2 + col, val)
-        p += wp.static(CON_MATVEC_THREADS_PER_GROUP)
-      d_idx += slots
-
-  return kernel
-
-
-@cache_kernel
-def _eff_fold_contact_rank1(use_list: bool, max_records: int, fold_tree_blk: bool = False, deterministic: bool = False):
+def _eff_fold_contact_rank1(max_records: int, fold_tree_blk: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -6908,50 +6610,10 @@ def _eff_fold_contact_rank1(use_list: bool, max_records: int, fold_tree_blk: boo
     efm_con_val_in: wp.array2d[float],
     efm_con_scale_in: wp.array[float],
     efm_con_nnz_in: wp.array[int],
-    rank1_row_ids_in: wp.array[int],
-    nrank1_in: wp.array[int],
-    slots: int,
     # Out:
     tw_diag_out: wp.array2d[float],
     tree_blk_val_out: wp.array2d[float],
   ):
-    if wp.static(use_list):
-      nrank1 = nrank1_in[0]
-      k = wp.tid()
-      while k < nrank1:
-        rowid = rank1_row_ids_in[k]
-        scale = efm_con_scale_in[rowid]
-        nnz = efm_con_nnz_in[rowid]
-        if scale != float(0.0) and nnz > 0:
-          worldid = contact_worldid_in[rowid // efm_con_stride]
-          for a in range(nnz):
-            ia = efm_con_dof_in[rowid, a]
-            va = efm_con_val_in[rowid, a]
-            sva = scale * va
-            wp.atomic_add(tw_diag_out, worldid, ia, sva * va)
-            if wp.static(fold_tree_blk):
-              ba = efm_dof2blk[ia]
-              if ba >= 0:
-                t = efm_tree_id[ba]
-                if tree_dofnum[t] > 1:
-                  g0 = tree_dofadr[t]
-                  off = efm_tree_off[ba]
-                  ra = ia - g0
-                  for b in range(a):
-                    ib = efm_con_dof_in[rowid, b]
-                    if efm_dof2blk[ib] == ba:
-                      rb = ib - g0
-                      row = wp.max(ra, rb)
-                      col = wp.min(ra, rb)
-                      wp.atomic_add(
-                        tree_blk_val_out,
-                        worldid,
-                        off + (row * (row + 1)) // 2 + col,
-                        sva * efm_con_val_in[rowid, b],
-                      )
-        k += slots
-      return
-
     rowid = wp.tid()
     cid = rowid // efm_con_stride
     nacon = wp.min(nacon_in[0], contact_worldid_in.shape[0])
@@ -7416,11 +7078,11 @@ def eff_prec_fold(
   m: Model,
   d: Data,
   tw_diag: Optional[wp.array] = None,
-  efm_con: Optional[tuple] = None,
   tree_blk_val: Optional[wp.array] = None,
   tree_blk_active: Optional[wp.array] = None,
+  efm_con: Optional[tuple] = None,
 ):
-  """Folds efc and passive-contact curvature into tw_diag and uncovered tree Cholesky blocks."""
+  """Folds efc curvature into tw_diag and uncovered tree Cholesky blocks."""
   if tw_diag is None:
     return
   tw_diag.zero_()
@@ -7558,100 +7220,31 @@ def eff_prec_fold(
       )
 
   if has_efm_con(m, efm_con):
-    con_data = efm_con if efm_con is not None else build_efm_con(m, d)
-    row_rec = m.efm_con_max_dof
+    efm_con_dof, efm_con_val, efm_con_scale, efm_con_nnz, con_stride, con_max_dof, con_worldid, con_count, con_dim = (
+      unpack_efm_con(m, d, efm_con)
+    )
+    con_row_rec = con_max_dof
     if has_offdiag:
-      row_rec += min(m.efm_con_max_dof * (m.efm_con_max_dof - 1) // 2, off_cap)
-    if isinstance(con_data, EfmCon) and con_data.B_pool is not None:
-      if con_data.max_dense_groups > 0:
-        base_blk = _eff_fold_contact_blocks(0, has_offdiag, False)
-        slots_blk = con_group_slots(con_data.max_dense_groups, CON_MATVEC_THREADS_PER_GROUP, base_blk)
-        blk_rec = 0
-        if det_atomics:
-          grp_per_slot = (con_data.max_dense_groups + slots_blk - 1) // slots_blk
-          dof_per_lane = (m.efm_con_max_dof + CON_MATVEC_THREADS_PER_GROUP - 1) // CON_MATVEC_THREADS_PER_GROUP
-          per_dof = min(m.efm_con_max_dof, EFM_TREE_BLK_MAX) if has_offdiag else 1
-          blk_rec = grp_per_slot * dof_per_lane * per_dof
-        wp.launch(
-          _eff_fold_contact_blocks(blk_rec, has_offdiag, det_atomics),
-          dim=(slots_blk, CON_MATVEC_THREADS_PER_GROUP),
-          inputs=[
-            m.tree_dofadr,
-            m.tree_dofnum,
-            m.efm_tree_id,
-            m.efm_tree_off,
-            m.efm_dof2blk,
-            m.efm_con_stride,
-            d.contact.worldid,
-            con_data.dof,
-            con_data.nnz,
-            con_data.sort_val,
-            con_data.grp_start,
-            con_data.grp_badr,
-            con_data.dense_grp_ids,
-            con_data.ndense,
-            con_data.B_pool,
-            slots_blk,
-          ],
-          outputs=[tw_diag, blk_out],
-        )
-      nrowmax = con_data.nnz.shape[0]
-      if nrowmax > 0:
-        base_r1 = _eff_fold_contact_rank1(True, 0, has_offdiag, False)
-        slots_r1 = con_group_slots(nrowmax, 1, base_r1)
-        r1_rec = ((nrowmax + slots_r1 - 1) // slots_r1) * row_rec if det_atomics else 0
-        wp.launch(
-          _eff_fold_contact_rank1(True, r1_rec, has_offdiag, det_atomics),
-          dim=slots_r1,
-          inputs=[
-            m.tree_dofadr,
-            m.tree_dofnum,
-            m.efm_tree_id,
-            m.efm_tree_off,
-            m.efm_dof2blk,
-            m.efm_con_stride,
-            d.contact.worldid,
-            d.nacon,
-            con_data.dof,
-            con_data.val,
-            con_data.scale,
-            con_data.nnz,
-            con_data.rank1_row_ids,
-            con_data.nrank1,
-            slots_r1,
-          ],
-          outputs=[tw_diag, blk_out],
-        )
-    else:
-      efm_con_dof, efm_con_val, efm_con_scale, efm_con_nnz, con_stride, con_max_dof, con_worldid, con_count, con_dim = (
-        unpack_efm_con(m, d, con_data)
-      )
-      con_row_rec = con_max_dof
-      if has_offdiag:
-        con_row_rec += min(con_max_dof * (con_max_dof - 1) // 2, off_cap)
-      wp.launch(
-        _eff_fold_contact_rank1(False, con_row_rec if det_atomics else 0, has_offdiag, det_atomics),
-        dim=con_dim,
-        inputs=[
-          m.tree_dofadr,
-          m.tree_dofnum,
-          m.efm_tree_id,
-          m.efm_tree_off,
-          m.efm_dof2blk,
-          con_stride,
-          con_worldid,
-          con_count,
-          efm_con_dof,
-          efm_con_val,
-          efm_con_scale,
-          efm_con_nnz,
-          efm_con_nnz,
-          efm_con_nnz,
-          0,
-        ],
-        outputs=[tw_diag, blk_out],
-      )
-
+      con_row_rec += min(con_max_dof * (con_max_dof - 1) // 2, off_cap)
+    wp.launch(
+      _eff_fold_contact_rank1(con_row_rec if det_atomics else 0, has_offdiag, det_atomics),
+      dim=con_dim,
+      inputs=[
+        m.tree_dofadr,
+        m.tree_dofnum,
+        m.efm_tree_id,
+        m.efm_tree_off,
+        m.efm_dof2blk,
+        con_stride,
+        con_worldid,
+        con_count,
+        efm_con_dof,
+        efm_con_val,
+        efm_con_scale,
+        efm_con_nnz,
+      ],
+      outputs=[tw_diag, blk_out],
+    )
   if m.nefmdof > 0:
     wp.launch(
       _eff_invert_covered_fold_diag,
@@ -7929,16 +7522,10 @@ def eff_solve(
     m.has_tendon_damping and not (m.opt.disableflags & DisableBit.DAMPER)
   )
   has_efm_actuator = m.has_efm_actuator and not (m.opt.disableflags & DisableBit.ACTUATION)
-  has_ext_efm_con = efm_con is not None and not isinstance(efm_con, EfmCon) and len(efm_con) == 9
+  has_ext_efm_con = has_efm_con(m, efm_con)
   has_flex_any = has_ext_efm_con or (
     has_spring_or_damper
-    and (
-      m.nefmK > 0
-      or m.nflexrodhinge > 0
-      or m.has_non_simple_flex
-      or passive.flex_passive_contact(m)
-      or not m.flex_interp_assemblable
-    )
+    and (m.nefmK > 0 or m.nflexrodhinge > 0 or m.has_non_simple_flex or not m.flex_interp_assemblable)
   )
 
   # Fused per-world PCG kernel for diagonal-qH CSR systems (low actuator count avoids serial
@@ -8057,7 +7644,7 @@ def eff_solve(
   efm_nsolving.fill_(d.nworld)
   efm_iter.zero_()
   # allocated here since _pcg_iteration may run inside wp.capture_while
-  efm_con, flex_scratch = eff_mul_m_scratch(m, d, efm_con=efm_con)
+  flex_scratch = eff_mul_m_scratch(m, d)
   chol_scratch = wp.empty((d.nworld, 3 * m.nefmdof), dtype=float) if m.efm_chol_active else None
 
   eff_prec(m, d, efm_z, rhs, x_scratch=solve_ld_scratch, skip=skip, chol_scratch=chol_scratch)
@@ -8087,9 +7674,6 @@ def eff_solve(
   )
 
   max_it = m.opt.iterations
-  # Passive flex contacts can produce forces ~1e5x larger than free-vertex gravity, so the
-  # standard 1e-5 float32 relative-residual floor can stop PCG before decoupled free DOFs move.
-  tol_floor = 1e-6 if passive.flex_passive_contact(m) else 1e-5
 
   def _pcg_iteration():
     eff_mul_m(m, d, efm_Ap, efm_p, skip=efm_done, efm_con=efm_con, flex_scratch=flex_scratch)

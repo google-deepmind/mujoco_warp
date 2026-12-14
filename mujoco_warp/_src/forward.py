@@ -150,8 +150,6 @@ def check_discrete(m: Model):
   if m.opt.integrator != IntegratorType.DISCRETE:
     if m.has_flex_snh:
       raise ValueError("stable Neo-Hookean elasticity requires integrator='discrete'")
-    if passive.flex_passive_contact(m):
-      raise ValueError("passive flex contact requires an integrator with the effective metric: set integrator='discrete'")
     if m.opt.integrator in (IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST) and m.has_flex_stiff:
       raise ValueError(
         "flex elasticity is no longer integrated implicitly under integrator='implicit' and 'implicitfast': "
@@ -172,13 +170,7 @@ def check_discrete(m: Model):
   if m.opt.enableflags & EnableBit.SLEEP:
     if m.opt.disableflags & DisableBit.ISLAND:
       raise ValueError("Discrete integrator: sleep without islands not yet supported")
-    if (
-      m.nefmK > 0
-      or m.nflexrodhinge > 0
-      or m.has_non_simple_flex
-      or passive.flex_passive_contact(m)
-      or not m.flex_interp_assemblable
-    ):
+    if m.nefmK > 0 or m.nflexrodhinge > 0 or m.has_non_simple_flex or not m.flex_interp_assemblable:
       raise ValueError("Discrete integrator: sleep with flex not yet supported")
 
 
@@ -3526,7 +3518,6 @@ def implicit_free_body(
 @cache_kernel
 def _discrete_free_gyro_kernel(
   has_fluid: bool,
-  has_flex_passive: bool,
   has_flex_stiff: bool,
   is_inverse: bool,
   is_sparse: bool,
@@ -3559,7 +3550,6 @@ def _discrete_free_gyro_kernel(
     efm_K_rownnz: wp.array[int],
     body_freeadr: wp.array[int],
     flex_stiff_possible: wp.array[bool],
-    efm_con_stride: int,
     # Data in:
     nefc_in: wp.array[int],
     qvel_in: wp.array2d[float],
@@ -3580,16 +3570,11 @@ def _discrete_free_gyro_kernel(
     efm_ca_in: wp.array2d[float],
     efm_ts_in: wp.array2d[float],
     efm_as_in: wp.array2d[float],
-    contact_worldid_in: wp.array[int],
     efc_J_rownnz_in: wp.array2d[int],
     efc_J_rowadr_in: wp.array2d[int],
     efc_J_colind_in: wp.array3d[int],
     efc_J_in: wp.array3d[float],
-    nacon_in: wp.array[int],
     # In:
-    efm_con_dof_in: wp.array2d[int],
-    efm_con_scale_in: wp.array[float],
-    efm_con_nnz_in: wp.array[int],
     skip_in: wp.array[int],
     # Out:
     out: wp.array2d[float],
@@ -3652,18 +3637,6 @@ def _discrete_free_gyro_kernel(
           c = moment_colind_in[worldid, radr + j]
           if c >= dof_adr and c < dof_adr + 6:
             coupled = 1
-    if wp.static(has_flex_passive):
-      nacon = wp.min(nacon_in[0], contact_worldid_in.shape[0])
-      for cid in range(tid, nacon, nthread):
-        if contact_worldid_in[cid] == worldid:
-          for r in range(efm_con_stride):
-            rowid = efm_con_stride * cid + r
-            if efm_con_scale_in[rowid] != 0.0:
-              nnz = efm_con_nnz_in[rowid]
-              for j in range(nnz):
-                c = efm_con_dof_in[rowid, j]
-                if c >= dof_adr and c < dof_adr + 6:
-                  coupled = 1
     if wp.tile_max(wp.tile(coupled))[0] != 0 or tid != 0:
       return
 
@@ -3746,24 +3719,14 @@ def launch_discrete_free_gyro(
   qacc: wp.array2d[float],
   is_inverse: bool,
   skip: Optional[wp.array] = None,
-  efm_con: Optional[tuple] = None,
 ):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
-  if passive.flex_passive_contact(m) and m.body_freeadr.size > 0:
-    if efm_con is not None:
-      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = efm_con[:5]
-    else:
-      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = passive.build_efm_contact(m, d)
-  else:
-    efm_con_dof = wp.empty((0, 0), dtype=int, device=d.qacc.device)
-    efm_con_scale = wp.empty(0, dtype=float, device=d.qacc.device)
-    efm_con_nnz = wp.empty(0, dtype=int, device=d.qacc.device)
   has_skip = skip is not None
   skip_arr = skip if has_skip else d.nefc
   wp.launch_tiled(
-    _discrete_free_gyro_kernel(has_fluid, passive.flex_passive_contact(m), m.has_flex_stiff, is_inverse, m.is_sparse, has_skip),
+    _discrete_free_gyro_kernel(has_fluid, m.has_flex_stiff, is_inverse, m.is_sparse, has_skip),
     dim=(d.nworld, m.body_freeadr.size),
     block_dim=m.block_dim.discrete_free_gyro,
     inputs=[
@@ -3791,7 +3754,6 @@ def launch_discrete_free_gyro(
       m.efm_K_rownnz,
       m.body_freeadr,
       m.flex_stiff_possible,
-      m.efm_con_stride,
       d.nefc,
       d.qvel,
       qacc,
@@ -3811,15 +3773,10 @@ def launch_discrete_free_gyro(
       d.efm_ca,
       d.efm_ts,
       d.efm_as,
-      d.contact.worldid,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
       d.efc.J_colind,
       d.efc.J,
-      d.nacon,
-      efm_con_dof,
-      efm_con_scale,
-      efm_con_nnz,
       skip_arr,
     ],
     outputs=[out],
@@ -4085,7 +4042,6 @@ def fwd_velocity(
   d: Data,
   cfrc_int_in: Optional[wp.array] = None,
   skip_com_vel: bool = False,
-  efm_con: Optional[tuple] = None,
 ):
   """Velocity-dependent computations.
 
@@ -4111,13 +4067,11 @@ def fwd_velocity(
 
   if not skip_com_vel:
     smooth.com_vel(m, d)
-  if efm_con is None and m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m):
-    efm_con = passive.build_efm_contact(m, d)
-  passive.passive(m, d, efm_con=efm_con)
+  passive.passive(m, d)
   smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
   smooth.tendon_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_shift(m, d, efm_con=efm_con)
+    derivative.eff_shift(m, d)
 
 
 @wp.func
@@ -4883,14 +4837,13 @@ def _qfrc_smooth(enable_sleep: bool):
 
 
 @event_scope
-def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Optional[tuple] = None):
+def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   """Add up all non-constraint forces, compute qacc_smooth.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
-    efm_con: Optional prebuilt passive flex contact terms for the discrete integrator.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   wp.launch(
@@ -4912,10 +4865,7 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Option
   if smooth.skip_qacc_smooth(m, d):
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
-    if solver.use_eff_solve_newton(m, d):
-      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=efm_con)
-    else:
-      derivative.eff_solve(m, d, d.qacc_smooth, efm_con=efm_con)
+    derivative.eff_solve(m, d, d.qacc_smooth)
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)
@@ -4946,14 +4896,10 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
   energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=False, skip_sensor=skip_sensor)
 
-  efm_con = (
-    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
-  )
   fwd_velocity(
     m,
     d,
     skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP),
-    efm_con=efm_con,
   )
   if not skip_sensor:
     sensor.sensor_vel(m, d)
@@ -4964,12 +4910,12 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
     if m.callback.control:
       m.callback.control(m, d)
   fwd_actuation(m, d)
-  fwd_acceleration(m, d, factorize=True, efm_con=efm_con)
+  fwd_acceleration(m, d, factorize=True)
 
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, efm_con=efm_con)
+    solver.solve(m, d)
     if m.opt.integrator == IntegratorType.DISCRETE:
-      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
@@ -5030,15 +4976,12 @@ def step1(m: Model, d: Data):
 @event_scope
 def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
-  efm_con = (
-    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
-  )
   fwd_actuation(m, d)
-  fwd_acceleration(m, d, efm_con=efm_con)
+  fwd_acceleration(m, d)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, efm_con=efm_con)
+    solver.solve(m, d)
     if m.opt.integrator == IntegratorType.DISCRETE:
-      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
