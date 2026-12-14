@@ -24,6 +24,10 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
+from mujoco_warp._src.backward import constraint as constraint_bwd
+from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward import io as io_bwd
+from mujoco_warp._src.backward import solver as solver_bwd
 
 
 class ConstraintAdjointTest(parameterized.TestCase):
@@ -86,6 +90,109 @@ class ConstraintAdjointTest(parameterized.TestCase):
       self.assertFalse(np.allclose(*actual))
       self.assertFalse(np.allclose(*out.qvel.numpy()))
     return out
+
+  @parameterized.product(nworld=(1, 2), layout=("sparse", "dense"))
+  def test_ball_limit_and_equality(self, nworld, layout):
+    """Scatter a rotating limit axis and a nonlinear equality into their own qpos coordinates."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <compiler angle="radian"/>
+        <option jacobian="{layout}" gravity="0 0 0"/>
+        <worldbody>
+          <body><joint type="ball" limited="true" range="0 .25"/>
+            <geom size=".12" mass=".7"/></body>
+          <body pos="1 0 0"><joint name="a" type="slide" axis="0 0 1"/><geom size=".1" mass="1"/></body>
+          <body pos="2 0 0"><joint name="b" type="slide" axis="0 1 0"/><geom size=".1" mass=".5"/></body>
+        </worldbody>
+        <equality><joint joint1="a" joint2="b" polycoef=".01 .6 .4 -.2 .1"/></equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=8,
+    )
+    rng = np.random.default_rng(481)
+    qpos = d.qpos.numpy().astype(float)
+    for w, x in enumerate(qpos):
+      mujoco.mj_integratePos(mjm, x, np.array([0.23, -0.12, 0.15, 0.057, 0.08]), 1.0 + 0.1 * w)
+    d.qpos.assign(qpos.astype(np.float32))
+    d.qvel.assign(rng.normal(size=d.qvel.shape, scale=0.08).astype(np.float32))
+    mjw.forward(m, d)
+    d.qacc.assign(rng.normal(size=d.qvel.shape).astype(np.float32))
+    seed = rng.normal(size=d.qvel.shape).astype(np.float32)
+    bc = adjoint.create_backward_context(m, d)
+    adjoint._reset_backward_context(m, d, bc)
+    bc.lam.assign(seed)
+    replay = io_bwd.solver_data(d, bc)
+    solver_bwd.prepare_rows(m, replay, bc)
+    constraint_bwd.noncontact_backward(m, replay, bc)
+    aq, av = bc.res_qpos.numpy(), bc.res_qvel.numpy()
+    qpos, qvel, qacc = (a.numpy().astype(float) for a in (d.qpos, d.qvel, d.qacc))
+    for w in range(nworld):
+      for direction in np.eye(m.nv):
+        velocity = rng.normal(size=m.nv)
+        values, positions = [], []
+        for h in (-1e-6, 1e-6):
+          mjd.qpos[:], mjd.qvel[:], mjd.qacc[:] = qpos[w], qvel[w] + h * velocity, qacc[w]
+          mujoco.mj_integratePos(mjm, mjd.qpos, direction, h)
+          positions.append(mjd.qpos.copy())
+          mujoco.mj_inverse(mjm, mjd)
+          self.assertEqual(mjd.nefc, 2)
+          values.append(-seed[w] @ mjd.qfrc_constraint)
+        actual = aq[w] @ ((positions[1] - positions[0]) / 2e-6) + av[w] @ velocity
+        np.testing.assert_allclose(actual, (values[1] - values[0]) / 2e-6, rtol=2e-5, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*av))
+
+  @parameterized.product(nworld=(1, 2), jacobian=("dense", "sparse"))
+  def test_fixed_tendon_friction(self, nworld, jacobian):
+    """Tendon friction contributes a velocity derivative only on the sticking branch."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option jacobian="{jacobian}" timestep=".005" gravity="0 0 0" tolerance="1e-12"/>
+        <worldbody><body><joint name="j" type="slide"/><geom size=".1" mass="1"/></body></worldbody>
+        <tendon><fixed name="t"><joint joint="j" coef=".8"/></fixed></tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=8,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=8)
+    velocity = np.array([0.001, 0.5], np.float32)[:nworld]
+    d.qvel.assign(velocity[:, None])
+    seed = wp.ones_like(out.qvel)
+
+    def run():
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    run()
+    if d.qvel.device.is_cuda:
+      with wp.ScopedCapture() as capture:
+        run()
+    m.tendon_frictionloss.fill_(1.0)
+    mjm.tendon_frictionloss[:] = 1.0
+    if d.qvel.device.is_cuda:
+      wp.capture_launch(capture.graph)
+    else:
+      run()
+    np.testing.assert_array_equal(out.nf.numpy(), 1)
+    actual = d.qvel.grad.numpy()[:, 0]
+    for w in range(nworld):
+      values = []
+      for eps in (-1e-6, 1e-6):
+        mujoco.mj_resetData(mjm, mjd)
+        mjd.qvel[0] = float(velocity[w]) + eps
+        mujoco.mj_step(mjm, mjd)
+        values.append(mjd.qvel[0])
+      np.testing.assert_allclose(actual[w], (values[1] - values[0]) / 2e-6, rtol=1e-5, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
 
   @parameterized.parameters(1, 2)
   def test_island_friction(self, nworld):

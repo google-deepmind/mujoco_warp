@@ -153,7 +153,6 @@ class BackwardContext:
     res_geom_xquat: geom_xquat contact residual VJP                        (nworld, ngeom, 4)
     kinematic_res_dof: temporary dof-space residual for kinematic VJPs     (nworld, nv)
     ceff: root COM cotangent for kinematic VJPs                            (nworld, nbody, 3)
-    res_dof: non-contact constraint residual VJP in dof space              (nworld, nv)
     adj_dof: implicitfast free-body qpos cotangent in dof space            (nworld, nv)
     res_dof_frictionloss: dof_frictionloss residual VJP                    (*, nv)
     res_dof_solref: dof_solref residual VJP                                (*, nv, mjNREF)
@@ -209,7 +208,6 @@ class BackwardContext:
   res_geom_xquat: array("nworld", "ngeom", wp.quat) = None
   kinematic_res_dof: array("nworld", "nv", float) = None
   ceff: array("nworld", "nbody", wp.vec3) = None
-  res_dof: array("nworld", "nv", float) = None
   adj_dof: array("nworld", "nv", float) = None
   res_dof_frictionloss: wp.array = None
   res_dof_solref: wp.array = None

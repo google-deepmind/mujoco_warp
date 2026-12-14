@@ -32,61 +32,6 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": True})
 
 
-@cache_kernel
-def _accum_constraint_params(
-  jnt_solref_grad: bool,
-  jnt_solimp_grad: bool,
-  dof_solref_grad: bool,
-  dof_solimp_grad: bool,
-  dof_frictionloss_grad: bool,
-  eq_solref_grad: bool,
-  eq_solimp_grad: bool,
-):
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # In:
-    res_jnt_solref: wp.array2d[wp.vec2],
-    res_jnt_solimp: wp.array2d[vec5],
-    res_dof_solref: wp.array2d[wp.vec2],
-    res_dof_solimp: wp.array2d[vec5],
-    res_dof_frictionloss: wp.array2d[float],
-    res_eq_solref: wp.array2d[wp.vec2],
-    res_eq_solimp: wp.array2d[vec5],
-    # Out:
-    jnt_solref_grad_out: wp.array2d[wp.vec2],
-    jnt_solimp_grad_out: wp.array2d[vec5],
-    dof_solref_grad_out: wp.array2d[wp.vec2],
-    dof_solimp_grad_out: wp.array2d[vec5],
-    dof_frictionloss_grad_out: wp.array2d[float],
-    eq_solref_grad_out: wp.array2d[wp.vec2],
-    eq_solimp_grad_out: wp.array2d[vec5],
-  ):
-    worldid, paramid = wp.tid()
-    if wp.static(jnt_solref_grad):
-      if worldid < res_jnt_solref.shape[0] and paramid < res_jnt_solref.shape[1]:
-        jnt_solref_grad_out[worldid, paramid] -= res_jnt_solref[worldid, paramid]
-    if wp.static(jnt_solimp_grad):
-      if worldid < res_jnt_solimp.shape[0] and paramid < res_jnt_solimp.shape[1]:
-        jnt_solimp_grad_out[worldid, paramid] -= res_jnt_solimp[worldid, paramid]
-    if wp.static(dof_solref_grad):
-      if worldid < res_dof_solref.shape[0] and paramid < res_dof_solref.shape[1]:
-        dof_solref_grad_out[worldid, paramid] -= res_dof_solref[worldid, paramid]
-    if wp.static(dof_solimp_grad):
-      if worldid < res_dof_solimp.shape[0] and paramid < res_dof_solimp.shape[1]:
-        dof_solimp_grad_out[worldid, paramid] -= res_dof_solimp[worldid, paramid]
-    if wp.static(dof_frictionloss_grad):
-      if worldid < res_dof_frictionloss.shape[0] and paramid < res_dof_frictionloss.shape[1]:
-        dof_frictionloss_grad_out[worldid, paramid] -= res_dof_frictionloss[worldid, paramid]
-    if wp.static(eq_solref_grad):
-      if worldid < res_eq_solref.shape[0] and paramid < res_eq_solref.shape[1]:
-        eq_solref_grad_out[worldid, paramid] -= res_eq_solref[worldid, paramid]
-    if wp.static(eq_solimp_grad):
-      if worldid < res_eq_solimp.shape[0] and paramid < res_eq_solimp.shape[1]:
-        eq_solimp_grad_out[worldid, paramid] -= res_eq_solimp[worldid, paramid]
-
-  return kernel
-
-
 @wp.func
 def _inertial_frame_contract(ipos: wp.vec3, iquat: wp.quat, rotation: wp.quat, pos_bar: wp.vec3, quat_bar: wp.quat):
   phi = wp.dot(math.rot_vec_quat(ipos, rotation), pos_bar)
@@ -142,34 +87,6 @@ def _inertia_vjp(body_mass_grad: bool, body_inertia_grad: bool, body_ipos_grad: 
 
 
 # Constraint parameters.
-
-
-def constraint_param_pairs(m: Model, bc: BackwardContext):
-  """Returns constraint parameters paired with their residual cotangents."""
-  return (
-    (m.jnt_solref, bc.res_jnt_solref),
-    (m.jnt_solimp, bc.res_jnt_solimp),
-    (m.dof_solref, bc.res_dof_solref),
-    (m.dof_solimp, bc.res_dof_solimp),
-    (m.dof_frictionloss, bc.res_dof_frictionloss),
-    (m.eq_solref, bc.res_eq_solref),
-    (m.eq_solimp, bc.res_eq_solimp),
-  )
-
-
-def constraint_params_backward(m: Model, bc: BackwardContext):
-  """Applies the IFT sign to constraint parameter residuals."""
-  params = constraint_param_pairs(m, bc)
-  param_grads = [param.requires_grad for param, _ in params]
-  enabled = [param for param, _ in params if param.requires_grad]
-  if not enabled:
-    return
-  wp.launch(
-    _accum_constraint_params(*param_grads),
-    dim=(max(param.shape[0] for param in enabled), max(param.shape[1] for param in enabled)),
-    inputs=[residual for _, residual in params],
-    outputs=[param.grad for param, _ in params],
-  )
 
 
 # Contact friction.

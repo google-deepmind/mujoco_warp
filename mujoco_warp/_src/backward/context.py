@@ -223,8 +223,7 @@ _FLEX_FIELDS = (
   "flex_rod_tail_loc",
   "flex_rodhinge_om0",
 )
-_CONSTRAINT_PARAMS = ("dof_frictionloss", "dof_solref", "dof_solimp", "eq_solref", "eq_solimp", "jnt_solref", "jnt_solimp")
-_PARAMS = _CONSTRAINT_PARAMS + ("body_mass", "body_inertia")
+_PARAMS = constraint_bwd.ROW_PARAMETERS + ("body_mass", "body_inertia")
 
 
 # FK assigns the input cotangents in full. Tendons also use the pose and Jacobian reverse.
@@ -351,14 +350,9 @@ def _reset_backward_context(m: Model, d: Data, bc: BackwardContext):
   bc.res_flexvert_xpos.zero_()
   if m.body_freeadr.size:
     bc.adj_dof.zero_()
-  if d.njmax:
-    bc.res_dof.zero_()
-    for name in _CONSTRAINT_PARAMS:
-      if getattr(m, name).requires_grad:
-        getattr(bc, "res_" + name).zero_()
-    if d.naconmax:
-      bc.adj_subtree_com.zero_()
-      bc.adj_cdof.zero_()
+  if d.njmax and d.naconmax:
+    bc.adj_subtree_com.zero_()
+    bc.adj_cdof.zero_()
 
 
 def _assert_step_supported(m: Model):
@@ -399,94 +393,6 @@ def _assert_step_supported(m: Model):
   for name in callbacks:
     if getattr(m.callback, name):
       raise NotImplementedError(f"adjoint.step_backward does not support the {name} callback")
-
-
-@event_scope
-def _residual_constraint(
-  m: Model,
-  d: Data,
-  d_bwd: Data,
-  ctx_Jaref: wp.array,
-  lam: wp.array,
-  res_qvel: wp.array,
-  res_dof: wp.array,
-  bc: BackwardContext,
-):
-  """Contracts active non-contact rows and scatters their state and parameter cotangents."""
-  params = model.constraint_param_pairs(m, bc)
-  wp.launch(
-    constraint_bwd.constraint_residual(m.is_sparse, any(param.requires_grad for param, _ in params)),
-    dim=(d_bwd.nworld, d_bwd.efc.type.shape[1]),
-    inputs=[
-      m.nv,
-      m.opt.timestep,
-      m.opt.disableflags,
-      m.qpos0,
-      m.jnt_type,
-      m.jnt_qposadr,
-      m.jnt_dofadr,
-      m.jnt_solref,
-      m.jnt_solimp,
-      m.dof_solref,
-      m.dof_solimp,
-      m.dof_frictionloss,
-      m.dof_invweight0,
-      m.eq_type,
-      m.eq_obj1id,
-      m.eq_obj2id,
-      m.eq_solref,
-      m.eq_solimp,
-      m.eq_data,
-      d_bwd.nefc,
-      d.qpos,
-      d.qvel,
-      d_bwd.qacc,
-      d_bwd.efc.type,
-      d_bwd.efc.id,
-      d_bwd.efc.J_rownnz,
-      d_bwd.efc.J_rowadr,
-      d_bwd.efc.J_colind,
-      d_bwd.efc.J,
-      d_bwd.efc.pos,
-      d_bwd.efc.margin,
-      d_bwd.efc.D,
-      d_bwd.efc.vel,
-      d_bwd.efc.aref,
-      d_bwd.efc.force,
-      d_bwd.efc.state,
-      d_bwd.map_idof2dof,
-      d_bwd.island_groups.group_idofadr,
-      d_bwd.island_groups.group_dense,
-      d_bwd.island_groups.efc_group if d_bwd.island_order else None,
-      lam,
-      ctx_Jaref,
-    ],
-    outputs=[res_qvel, res_dof, *(residual if param.requires_grad else None for param, residual in params)],
-  )
-  model.constraint_params_backward(m, bc)
-
-
-@event_scope
-def noncontact_constraint_backward(
-  m: Model,
-  d: Data,
-  d_bwd: Data,
-  lam: wp.array,
-  res_qpos: wp.array,
-  res_qvel: wp.array,
-  ctx_Jaref: wp.array,
-  bc: BackwardContext,
-):
-  """Accumulates non-contact residuals in input position and velocity space."""
-  _residual_constraint(m, d, d_bwd, ctx_Jaref, lam, res_qvel, bc.res_dof, bc)
-  if m.ntendon:
-    constraint_bwd.tendon_constraint_backward(m, d_bwd, lam, ctx_Jaref, bc)
-  wp.launch(
-    smooth_bwd.dof_to_qpos,
-    dim=(d.nworld, m.njnt),
-    inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d.qpos, bc.res_dof],
-    outputs=[res_qpos],
-  )
 
 
 def _residual_contact(
@@ -621,7 +527,7 @@ def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc:
   if bc.solver_ctx is not None:
     if d_bwd.naconmax:
       contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
-    noncontact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc.solver_ctx.Jaref, bc)
+    constraint_bwd.noncontact_backward(m, d_bwd, bc)
   forward_bwd.smooth_qvel_backward(
     m, d, d_bwd, lam, bc.adj_qvel, bc, copied_wrench_grad=_copied_grad(d.xfrc_applied, d_out.xfrc_applied)
   )
