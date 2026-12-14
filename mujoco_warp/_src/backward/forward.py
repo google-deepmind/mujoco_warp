@@ -68,6 +68,7 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": True})
 
 
+@diff.use_backward(forward.step)
 def _replay_step(m: Model, d: Data, d_out: Data):
   """Reconstruct the intermediates of a previously simulated step for its VJP.
 
@@ -93,10 +94,6 @@ def _replay_step(m: Model, d: Data, d_out: Data):
     forward.euler(m, d_out)
   else:
     forward.implicit(m, d_out)
-
-
-# Apply the original step's adjoint to the restored solver solution.
-_replay_step = diff._wrap(_replay_step, rule_name="step")
 
 
 @wp.func
