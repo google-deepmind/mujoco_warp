@@ -430,7 +430,8 @@ def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc:
   forward_bwd.smooth_qvel_backward(
     m, d, d_bwd, lam, bc.adj_qvel, bc, copied_wrench_grad=_copied_grad(d.xfrc_applied, d_out.xfrc_applied)
   )
-  smooth_bwd.actuation_backward(m, d, d_out, d_bwd, lam, bc.adj_qvel, bc)
+  qacc_step = bc.qacc_advance if forward_bwd.implicit_solve(m) else d_bwd.qacc
+  smooth_bwd.actuation_backward(m, d, d_out, d_bwd, qacc_step, bc)
   forward_bwd.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
   smooth_params_backward(m, d, d_bwd, lam, bc)
   if m.nflex:
