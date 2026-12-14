@@ -745,6 +745,59 @@ class ForwardTest(parameterized.TestCase):
     self.assertEmpty(tape.launches)
     self.assertIsNone(d.qpos.grad)
 
+  def test_deterministic_atomics(self):
+    """Repeating the same pullback gives identical reductions into shared model parameters."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("Requires concurrent floating-point atomics.")
+    nworld = 128
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .09">
+            <joint name="z" type="slide" damping=".3" stiffness="5" frictionloss=".01"/>
+            <joint type="slide" axis="1 0 0"/>
+            <geom type="capsule" size=".1 .12" euler="0 90 0" mass=".6"/>
+          </body>
+        </worldbody>
+        <actuator><motor joint="z"/><motor joint="z" gear="2"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4,
+      njmax=16,
+      qvel_noise=0.05,
+    )
+    m.opt.deterministic = mjw.DeterminismType.ATOMICS
+    params = (m.body_mass, m.jnt_stiffness, m.dof_damping, m.dof_armature)
+    for param in params:
+      param.requires_grad = True
+    rng = np.random.default_rng(42)
+    d.qpos.assign(rng.uniform(-0.004, 0.004, d.qpos.shape).astype(np.float32))
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=16)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    seed = wp.array(rng.normal(size=out.qvel.shape).astype(np.float32))
+
+    def reverse():
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    reverse()
+    with wp.ScopedCapture() as capture:
+      reverse()
+    wp.capture_launch(capture.graph)
+    arrays = (d.qpos, d.qvel, d.ctrl, *params)
+    expected = [a.grad.numpy().copy() for a in arrays]
+    for grad in expected:
+      self.assertGreater(np.linalg.norm(grad), 0.0)
+    for _ in range(3):
+      wp.capture_launch(capture.graph)
+      for a, grad in zip(arrays, expected):
+        np.testing.assert_array_equal(a.grad.numpy(), grad)
+
 
 class StateTest(parameterized.TestCase):
   @parameterized.parameters(1, 2)

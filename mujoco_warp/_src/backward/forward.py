@@ -64,6 +64,7 @@ from mujoco_warp._src.types import vec6
 from mujoco_warp._src.types import vec10
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
+from mujoco_warp._src.warp_util import side_stream
 
 wp.set_module_options({"enable_backward": True})
 
@@ -903,9 +904,16 @@ def step_backward(step: SavedStep):
   if step.replay_poses:
     d_bwd = io_bwd.replay_kinematics(m, d_in, d_bwd, bc)
   d_bwd = io_bwd.solver_data(d_bwd, bc)
-  hessian_rhs = _advance_backward(m, d_out, d_bwd, bc, integration)
   uses_velocity_solve = integration.Q is not None
-  solver_bwd.solve_backward(m, d_bwd, hessian_rhs, bc, adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None)
+  stream = None
+  # Tendon and flex residuals share scratch with their force derivatives.
+  if bc.solver_ctx is not None and not (m.ntendon or m.nflex) and smooth_bwd.use_fused_rne(m, bc.model_info):
+    stream = side_stream(d_in.qpos.device)
+
+  # Integration and the implicit solve are independent of the pose and copy VJPs.
+  with wp.ScopedStream(stream):
+    hessian_rhs = _advance_backward(m, d_out, d_bwd, bc, integration)
+    solver_bwd.solve_backward(m, d_bwd, hessian_rhs, bc, adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None)
 
   if m.nmocap:
     bc.adj_mocap_pos.zero_()
@@ -919,8 +927,17 @@ def step_backward(step: SavedStep):
     _kinematics_backward(m, d_in, d_out, d_bwd, bc, step=True)
   io_bwd.accumulate_copies(d_in, d_out, io_bwd.USER_FIELDS)
 
-  constraint_bwd.constraint_backward(m, d_bwd, bc)
+  if stream is not None:
+    wp.wait_stream(stream)
+
+  # Both VJPs use bc.lam. Constraints accumulate in res_qpos and res_qvel.
+  # Fused RNE subtracts directly into adj_qpos and adj_qvel, so it can run
+  # alongside constraints. Staged RNE shares the residual and pose buffers.
+  with wp.ScopedStream(stream):
+    constraint_bwd.constraint_backward(m, d_bwd, bc)
   smooth_bwd.smooth_backward(m, d_in, d_out, d_bwd, integration.qacc_step, bc, uses_velocity_solve=uses_velocity_solve)
+  if stream is not None:
+    wp.wait_stream(stream)
   if m.ntendon:
     smooth_tendon_bwd.forces_backward(m, d_bwd, integration.qacc_step, bc)
     smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
