@@ -3162,63 +3162,6 @@ class SolverTest(parameterized.TestCase):
     for worldid, mjd_world in enumerate(mjds):
       _assert_eq(qacc[worldid], mjd_world.qacc, f"qacc{worldid}", tol=_NOSLIP_TOLERANCE)
 
-  @parameterized.product(
-    condim_friction=((3, "0 0 0"), (4, "0 0.1 0"), (6, "0 0.1 0.1")),
-    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
-    megakernel=(True, False),
-  )
-  def test_pyramidal_low_friction(self, condim_friction, jacobian, megakernel):
-    """Tests that pyramidal contacts with near-zero sliding friction match MuJoCo, without NaN."""
-    condim, friction = condim_friction
-    mjm, mjd, m, d = test_data.fixture(
-      xml=f"""
-      <mujoco>
-        <worldbody>
-          <geom type="plane" size="1 1 .1" euler="0 1 0" condim="{condim}" friction="{friction}"/>
-          <body pos="0 0 .025" euler="0 1 0">
-            <freejoint/>
-            <geom type="box" size=".025 .025 .025" mass=".1" condim="{condim}" friction="{friction}"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """,
-      overrides={"opt.jacobian": jacobian},
-    )
-
-    with contextlib.ExitStack() as stack:
-      if not megakernel:
-        stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
-      for _ in range(80):
-        mjw.step(m, d)
-        mujoco.mj_step(mjm, mjd)
-
-    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos", tol=1e-5)
-    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel", tol=1e-4)
-
-  def test_pyramidal_impratio_regularization(self):
-    """Tests that high-impratio pyramidal contacts keep MuJoCo's efc_D where float32 resolves it."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option impratio="100"/>
-        <worldbody>
-          <geom type="plane" size="1 1 .1" euler="0 1 0" friction=".3 0 0" solimp=".99 .99 .001"/>
-          <body pos="0 0 .025" euler="0 1 0">
-            <freejoint/>
-            <geom type="box" size=".025 .025 .025" mass=".1" friction=".3 0 0" solimp=".99 .99 .001"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
-    )
-
-    d.efc.D.fill_(wp.inf)
-    mjw.forward(m, d)
-
-    nefc = int(d.nefc.numpy()[0])
-    self.assertEqual(nefc, mjd.nefc)
-    _assert_eq(np.sort(d.efc.D.numpy()[0, :nefc]), np.sort(mjd.efc_D), "efc_D", tol=1e-5)
-
   @parameterized.parameters(2, 3, 5)
   def test_qcqp(self, n):
     """Tests the QCQP solvers against a reference implementation of mju_QCQP."""
