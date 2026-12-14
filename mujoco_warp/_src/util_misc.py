@@ -540,9 +540,9 @@ def wrap(
     res0[2] = p0[2] + (p1[2] - p0[2]) * math.safe_div(L0, L0 + wlen + L1)
     res1[2] = p0[2] + (p1[2] - p0[2]) * math.safe_div(L0 + wlen, L0 + wlen + L1)
 
-    # correct wlen for height
+    # An inside wrap can enter and leave the cylinder at the same point.
     height = wp.abs(res1[2] - res0[2])
-    wlen = wp.sqrt(wlen * wlen + height * height)
+    wlen = math.safe_sqrt(wlen * wlen + height * height)
 
   # map back to global frame: wpnt
   wpnt0 = mat @ res0 + pos
