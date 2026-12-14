@@ -5767,7 +5767,7 @@ def _flex_interp_invweight(
   elemid: int,
   vertid: int,
   con_pos: wp.vec3,
-) -> float:
+) -> wp.vec2:
   local_bodies = support.vec_interp_body(-1)
   local_weights = support.vec_interp_weight(0.0)
   local_nb = int(0)
@@ -5800,14 +5800,23 @@ def _flex_interp_invweight(
     local_weights,
   )
 
-  # Accumulate linear weights for unique bodies
+  # Square weights for flexes that can carry negative shape weights (flex_interp >= 2 or < 0);
+  # also return the all-squared sum for the invweight <= 0 fallback (e.g. extrapolated flex_interp == 1).
+  interp = flex_interp[flexid]
   body_invweight0_id = worldid % body_invweight0.shape[0]
   invweight = float(0.0)
+  invweight_sq = float(0.0)
   for i in range(local_nb):
     b = local_bodies[i]
     w = local_weights[i]
-    invweight += body_invweight0[body_invweight0_id, b][0] * w
-  return invweight
+    ww = w * w
+    wk = w
+    if interp >= 2 or interp < 0:
+      wk = ww
+    iw = body_invweight0[body_invweight0_id, b][0]
+    invweight += iw * wk
+    invweight_sq += iw * ww
+  return wp.vec2(invweight, invweight_sq)
 
 
 @cache_kernel
@@ -5910,16 +5919,19 @@ def _efc_contact_update_flex(
 
     body_invweight0_id = worldid % body_invweight0.shape[0]
     invweight = float(0.0)
+    invweight_sq = float(0.0)
     for side in range(2):
       if geom[side] >= 0:
-        invweight += body_invweight0[body_invweight0_id, geom_bodyid[geom[side]]][0]
+        iw = body_invweight0[body_invweight0_id, geom_bodyid[geom[side]]][0]
+        invweight += iw
+        invweight_sq += iw
       elif flex[side] >= 0:
         f_side = flex[side]
         is_interp_side = False
         if wp.static(has_flex_interp):
           if flex_interp[f_side] != 0:
             is_interp_side = True
-            invweight += _flex_interp_invweight(
+            iw_pair = _flex_interp_invweight(
               body_invweight0,
               flex_dim,
               flex_interp,
@@ -5942,6 +5954,8 @@ def _efc_contact_update_flex(
               vert[side],
               con_pos,
             )
+            invweight += iw_pair[0]
+            invweight_sq += iw_pair[1]
         if not is_interp_side:
           body_ids, weights = support.contact_bodies_and_weights(
             jnt_bodyid,
@@ -5979,13 +5993,24 @@ def _efc_contact_update_flex(
             con_pos,
             worldid,
           )
-          invweight += weights[0] * body_invweight0[body_invweight0_id, body_ids[0]][0]
+          iw0 = body_invweight0[body_invweight0_id, body_ids[0]][0]
+          invweight += weights[0] * iw0
+          invweight_sq += weights[0] * weights[0] * iw0
           if body_ids[1] >= 0:
-            invweight += weights[1] * body_invweight0[body_invweight0_id, body_ids[1]][0]
+            iw1 = body_invweight0[body_invweight0_id, body_ids[1]][0]
+            invweight += weights[1] * iw1
+            invweight_sq += weights[1] * weights[1] * iw1
           if body_ids[2] >= 0:
-            invweight += weights[2] * body_invweight0[body_invweight0_id, body_ids[2]][0]
+            iw2 = body_invweight0[body_invweight0_id, body_ids[2]][0]
+            invweight += weights[2] * iw2
+            invweight_sq += weights[2] * weights[2] * iw2
           if body_ids[3] >= 0:
-            invweight += weights[3] * body_invweight0[body_invweight0_id, body_ids[3]][0]
+            iw3 = body_invweight0[body_invweight0_id, body_ids[3]][0]
+            invweight += weights[3] * iw3
+            invweight_sq += weights[3] * weights[3] * iw3
+
+    if invweight <= 0.0:
+      invweight = invweight_sq
 
     solref = solref_in[conid]
     solimp = solimp_in[conid]
