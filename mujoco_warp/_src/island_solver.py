@@ -78,6 +78,11 @@ def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
   return ntile, nrow
 
 
+# groups solved on-chip (see _onchip_groups): those with dense rows, or all of up to _ONE_TILE_NV
+# DOFs
+_ONCHIP_DENSE = 1
+_ONCHIP_ALL = 2
+
 # persistent blocks per SM of the group kernels
 _BLOCKS_PER_SM = 32
 # threads of a block of the group kernels (seed and dense rows' H), and of a megakernel block
@@ -387,16 +392,17 @@ def _row_dot(width: int):
 
 
 @cache_kernel
-def _init_rows(width: int, evaluate: bool, skip_onchip: bool = False):
+def _init_rows(width: int, evaluate: bool, skip_onchip: int = 0):
   """width: of the dense rows.
 
   evaluate: also the force and state of the row (pyramidal cones, whose rows are independent;
   _rows evaluates those of elliptic cones).
-  skip_onchip: not the rows of groups of up to _ONE_TILE_NV DOFs, which are solved on-chip from
-  the Jacobian.
+  skip_onchip: not the rows of the groups solved on-chip (_ONCHIP_DENSE or _ONCHIP_ALL), which
+  start from the Jacobian.
   """
   EVALUATE = evaluate
-  SKIP_ONCHIP = skip_onchip
+  SKIP_DENSE = skip_onchip == _ONCHIP_DENSE
+  SKIP_ONE_TILE = skip_onchip == _ONCHIP_ALL
   ROW = constraint_row(False)
   row_dot = _row_dot(width)
 
@@ -444,10 +450,13 @@ def _init_rows(width: int, evaluate: bool, skip_onchip: bool = False):
       # sleeping groups have no rows in the pool
       if done_in[worldid, islandid]:
         continue
-      if wp.static(SKIP_ONCHIP):
+      if wp.static(SKIP_ONE_TILE):
         if not _blocked(group_nv_in[worldid, islandid]):
           continue
       block = island_dense_in[worldid, islandid]
+      if wp.static(SKIP_DENSE):
+        if block[0] > 0:
+          continue
       # sparse rows find their DOFs' rows through dof2row
       vbase = int(0)
       if block[0] > 0:
@@ -1317,7 +1326,7 @@ def _nblock(d: types.Data, per_sm: int = 1) -> int:
   return max(1, min(ngroup_max, wp.get_device().sm_count * _BLOCKS_PER_SM * per_sm))
 
 
-def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool = False):
+def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int = 0):
   """H = M (identity on padding) for the groups with sparse rows."""
   wp.launch_tiled(
     _pool_seed,
@@ -1339,7 +1348,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
       d.dof_frictionadr,
       g.group_nv,
       _nblock(d),
-      3 if onchip else 0,
+      3 if onchip == _ONCHIP_ALL else 0,
       ctx.group_count,
       ctx.group_list,
       ctx.row2dof,
@@ -1353,11 +1362,12 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
   )
 
 
-def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool = False):
+def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int = 0):
   """H = M + J'DJ over the quadratic rows at the start point.
 
   The megakernel adds the contacts in the cone's middle zone of an elliptic model when it factors.
-  onchip: only the blocked groups; the others are solved on-chip.
+  onchip: not the groups solved on-chip (_ONCHIP_DENSE: those with dense rows; _ONCHIP_ALL: all but
+  the blocked ones).
   """
 
   def sparse_h():
@@ -1490,6 +1500,7 @@ def _megakernel(
   max_condim: int,
   rhs: bool = False,
   blocked_only: bool = False,
+  skip_dense: bool = False,
 ):
   """A group's solve in one block, from the rows and H at the start point.
 
@@ -1502,9 +1513,11 @@ def _megakernel(
   factored (as solver._incremental_elliptic).
   rhs: only the first round's direction, for the gradient in grad_out (solve_hessian).
   blocked_only: of the wide groups only the blocked ones; the others are solved on-chip.
+  skip_dense: of the groups of one tile not those with dense rows, which are solved on-chip.
   """
   WIDE = wide
   BLOCKED_ONLY = blocked_only
+  SKIP_DENSE = skip_dense
   RHS = rhs
   STAGE = MEGAKERNEL_STAGE_ROWS
   # every lane stages an entry of a row: the tile assignments of a block are collective
@@ -1649,6 +1662,9 @@ def _megakernel(
           u = group_list_in[1, p]
         if done_out[u]:
           break
+        if wp.static(SKIP_DENSE):
+          if group_dense_in[u][0] > 0:
+            break
         worldid = u // ntree
         n = problems.ndof[u]
         vbase = problems.dofadr[u]
@@ -2130,33 +2146,36 @@ def _megakernel(
   return kernel
 
 
-def _onchip_groups(m: types.Model, d: types.Data) -> bool:
-  """Whether the groups of up to _ONE_TILE_NV DOFs are solved on-chip, as worlds are on the tier."""
-  return (
-    d.qacc.device.is_cuda
-    and m.opt.cone == types.ConeType.PYRAMIDAL
-    and m.opt.iterations > 0
-    # a row can hold the DOFs of sleeping trees, which are outside its group
-    and not (m.opt.enableflags & types.EnableBit.SLEEP)
-    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a
-    # contiguous efc.J
-    and d.efc.J.ptr is not None
-    and d.efc.J.ptr % 16 == 0
-    and d.efc.J.is_contiguous
-  )
+def _onchip_groups(m: types.Model, d: types.Data) -> int:
+  """Which groups are solved on-chip, as worlds are on the tier: 0 for none.
+
+  Elliptic cones: the groups with dense rows, which have a tile's DOFs at most, as the tier takes
+  elliptic worlds of one warp with a dense Jacobian. With sleep also only those: a sparse row can
+  hold the DOFs of sleeping trees, which are outside its group.
+  """
+  # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a contiguous
+  # efc.J
+  J = d.efc.J
+  if not d.qacc.device.is_cuda or m.opt.iterations == 0 or J.ptr is None or J.ptr % 16 != 0 or not J.is_contiguous:
+    return 0
+  if m.opt.cone == types.ConeType.ELLIPTIC or m.opt.enableflags & types.EnableBit.SLEEP:
+    return _ONCHIP_DENSE
+  return _ONCHIP_ALL
 
 
-def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
-  """Solves the groups of up to _ONE_TILE_NV DOFs from the start point on, a block each.
+def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int):
+  """Solves the groups that onchip names from the start point on, a block each.
 
-  A kernel each for the groups with dense rows, for the groups of one tile with sparse rows, and
-  for the groups of more than a tile's DOFs, which take two warps.
+  A kernel for the groups with dense rows; for _ONCHIP_ALL also one for the groups of one tile
+  with sparse rows and one for the groups of more than a tile's DOFs, which take two warps.
   """
   # (no group with dense rows has more DOFs than their width: a narrower kernel has less padding)
-  kinds = [(island.dense_width(m), False), (_TILE, True)]
-  if m.nv > _TILE:
-    # (no group has more DOFs than the model)
-    kinds.append((min(m.nv, _ONE_TILE_NV), True))
+  kinds = [(island.dense_width(m), False)]
+  if onchip == _ONCHIP_ALL:
+    kinds.append((_TILE, True))
+    if m.nv > _TILE:
+      # (no group has more DOFs than the model)
+      kinds.append((min(m.nv, _ONE_TILE_NV), True))
   for size, sparse in kinds:
     _launch_onchip_kind(m, d, ctx, g, size, sparse)
 
@@ -2167,10 +2186,21 @@ def _launch_onchip_kind(
   flat = d.nworld * m.ntree
   block_dim = onchip_block_dim(size)
   size_pad = (size + 3) // 4 * 4
-  nr_shared, nr_values = onchip_row_budget(size_pad, block_dim, d.njmax)
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  nr_shared, nr_values = onchip_row_budget(size_pad, block_dim, d.njmax, elliptic)
   wp.launch_tiled(
     solve_megakernel_onchip(
-      size, size_pad, nr_shared, nr_values, sparse, False, m.opt.ls_iterations, int(m.opt.warn_overflow), True, False, True
+      size,
+      size_pad,
+      nr_shared,
+      nr_values,
+      sparse,
+      elliptic,
+      m.opt.ls_iterations,
+      int(m.opt.warn_overflow),
+      True,
+      False,
+      True,
     ),
     dim=_nblock(d),
     inputs=[
@@ -2190,12 +2220,11 @@ def _launch_onchip_kind(
       d.M,
       ctx.qfrc_smooth,
       None,
-      # (contacts are read for elliptic cones only)
-      None,
-      None,
-      None,
+      d.contact.friction,
+      d.contact.dim,
+      d.contact.efc_address,
       d.efc.type,
-      None,
+      d.efc.id,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
       d.efc.J_colind,
@@ -2204,7 +2233,7 @@ def _launch_onchip_kind(
       d.efc.aref,
       d.efc.frictionloss,
       d.njmax,
-      None,
+      d.nacon,
       ctx.group_count,
       ctx.group_list,
       _nblock(d),
@@ -2226,7 +2255,8 @@ def _launch_onchip_kind(
       d.overflow,
       ctx.row_jaref,
       ctx.row_jv,
-      None,
+      # (the linesearch's terms of the contacts of elliptic cones)
+      ctx.row_cone if elliptic else None,
     ],
     block_dim=block_dim,
   )
@@ -2239,7 +2269,7 @@ def _launch_megakernel(
   g: types.IslandGroups,
   wide: bool,
   rhs: bool = False,
-  blocked_only: bool = False,
+  onchip: int = 0,
 ):
   nrow = ctx.qacc.shape[1]
   flat = d.nworld * m.ntree
@@ -2259,7 +2289,8 @@ def _launch_megakernel(
       m.opt.cone == types.ConeType.ELLIPTIC,
       max(3, int(m.nmaxcondim)),
       rhs,
-      blocked_only,
+      wide and onchip == _ONCHIP_ALL,
+      not wide and onchip == _ONCHIP_DENSE,
     ),
     # persistent blocks: a block per possible group would mostly exit at once
     dim=_nblock(d),
@@ -2330,28 +2361,28 @@ def _launch_megakernel(
 
 
 def _launch_megakernels(
-  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False, onchip: bool = False
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False, onchip: int = 0
 ):
   """Runs the groups to convergence, a block each: the wide ones beside those of one tile.
 
-  onchip: the groups of up to _ONE_TILE_NV DOFs in kernels with their state on-chip; the megakernel
-  is left with the blocked ones.
+  onchip: the groups it names (see _onchip_groups) in kernels with their state on-chip; the
+  megakernels are left with the others.
   """
   stream = None
-  if m.nv > (_ONE_TILE_NV if onchip else _TILE):
+  if m.nv > (_ONE_TILE_NV if onchip == _ONCHIP_ALL else _TILE):
     # a second stream while capturing
     stream = side_stream(d.qacc.device)
     with wp.ScopedStream(stream):
       _launch_megakernel(m, d, ctx, g, True, rhs, onchip)
+  if onchip != _ONCHIP_ALL:
+    _launch_megakernel(m, d, ctx, g, False, rhs, onchip)
   if onchip:
-    _launch_onchip(m, d, ctx, g)
-  else:
-    _launch_megakernel(m, d, ctx, g, False, rhs)
+    _launch_onchip(m, d, ctx, g, onchip)
   if stream is not None:
     wp.wait_stream(stream)
 
 
-def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool):
+def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int):
   """Solve the awake groups, a block per group from the direction at the start point on.
 
   Elliptic cones as the world solver's incremental H (solver._incremental_elliptic): H holds the
@@ -2359,7 +2390,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   """
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
   # the groups solved on-chip start from the Jacobian: only blocked groups need the rows and H
-  if not onchip or m.nv > _ONE_TILE_NV:
+  if onchip != _ONCHIP_ALL or m.nv > _ONE_TILE_NV:
     init_kernel = _init_rows(island.dense_width(m), not elliptic, onchip)
     init_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, init_kernel)
     wp.launch(
@@ -2491,7 +2522,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   # islands are solved in groups (see island.MERGE_NV)
   g = island.group_buffers(m, d)
   onchip = _onchip_groups(m, d)
-  _layout(m, d, ctx, g, onchip)
+  _layout(m, d, ctx, g, onchip == _ONCHIP_ALL)
   # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
   support.mul_m(m, d, d.efc.Ma, qacc0)
@@ -2512,7 +2543,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.tilebase,
       ctx.ntile,
       ctx.vbase,
-      onchip,
+      onchip == _ONCHIP_ALL,
     ],
     outputs=[
       d.qacc,

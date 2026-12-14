@@ -52,7 +52,7 @@ def _islands(m, on: bool):
 
 def _megakernel_groups():
   """Every group on the island megakernel: groups solved on-chip leave no state in the context."""
-  return mock.patch.object(island_solver, "_onchip_groups", return_value=False)
+  return mock.patch.object(island_solver, "_onchip_groups", return_value=0)
 
 
 def _prefill(d):
@@ -1427,22 +1427,26 @@ class IslandSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
   @parameterized.parameters(
-    (True, None, False),
-    (True, 4096, True),
-    (False, None, True),
-    (False, 4096, False),
+    (True, None, False, ConeType.PYRAMIDAL),
+    (True, 4096, True, ConeType.PYRAMIDAL),
+    (False, None, True, ConeType.PYRAMIDAL),
+    (False, 4096, False, ConeType.PYRAMIDAL),
+    (True, None, True, ConeType.ELLIPTIC),
+    (True, 2048, False, ConeType.ELLIPTIC),
   )
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
-  def test_onchip_groups(self, dense, shared_bytes, one_block):
-    """Groups of up to 48 DOFs solve on-chip as in the island megakernel.
+  def test_onchip_groups(self, dense, shared_bytes, one_block, cone):
+    """Groups solved on-chip solve as in the island megakernel.
 
+    Pyramidal cones: the groups of up to 48 DOFs; elliptic cones: those with dense rows.
     dense: single trees have dense rows; else every group has sparse rows.
     shared_bytes: a budget with which groups have rows whose Jacobian rows and values stay in
     global memory.
     one_block: one block solves every group of a kernel, one after the other, and the worlds'
     Jacobians start off a 16-byte boundary.
     """
-    mjm, mjd, m, _ = _fixture(dense=dense)
+    elliptic = cone == ConeType.ELLIPTIC
+    mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
     qpos, qvel = _world_states(mjm, mjd)
     njmax_nnz = mjw.put_data(mjm, mjd, nworld=4, njmax=1024).njmax_nnz
     if one_block:
@@ -1464,43 +1468,53 @@ class IslandSolverTest(parameterized.TestCase):
         else:
           if shared_bytes is not None:
             stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
-            _, nrv = solver.onchip_row_budget(island_solver._TILE, island_solver._TILE, d.njmax)
+            # (of the kernel with the fewest rows: the widest)
+            size = island.dense_width(m) if elliptic else island_solver._TILE
+            _, nrv = solver.onchip_row_budget(size, island_solver._TILE, d.njmax, elliptic)
           if one_block:
             stack.enter_context(mock.patch.object(island_solver, "_nblock", lambda d, per_sm=1: 1))
         kind = stack.enter_context(
           mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind)
         )
         mjw.forward(m, d)
-      # a kernel for the dense rows, as wide as the chain, and one each for the sparse rows of a
-      # tile and of more
-      kinds = [(island.dense_width(m), False), (island_solver._TILE, True), (island_solver._ONE_TILE_NV, True)]
+      # a kernel for the dense rows, as wide as the chain, and with pyramidal cones one each for
+      # the sparse rows of a tile and of more
+      kinds = [(island.dense_width(m), False)]
+      if not elliptic:
+        kinds += [(island_solver._TILE, True), (island_solver._ONE_TILE_NV, True)]
       self.assertEqual([call.args[4:] for call in kind.call_args_list], kinds if onchip else [])
       nefc = d.nefc.numpy()
       force, state = d.efc.force.numpy(), d.efc.state.numpy()
       for w in range(4):
         self.assertTrue(np.isfinite(force[w, : nefc[w]]).all())
         # (on-chip, a row's state is packed with its class)
-        self.assertTrue(np.all((state[w, : nefc[w]] >= 0) & (state[w, : nefc[w]] <= int(types.ConstraintState.LINEARPOS))))
+        last = mujoco.mjtConstraintState.mjCNSTRSTATE_CONE if elliptic else mujoco.mjtConstraintState.mjCNSTRSTATE_LINEARPOS
+        self.assertTrue(np.all((state[w, : nefc[w]] >= 0) & (state[w, : nefc[w]] <= int(last))))
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.Ma.numpy(), d.solver_niter.numpy()))
     self.assertTrue(island_solver._onchip_groups(m, d))
-    # groups of one tile and of 33 to 48 DOFs with rows of every class, some with more rows than
-    # the budget; the blocked groups stay on the megakernel
+    # groups of one tile and of 33 to 48 DOFs, and blocked ones, which stay on the megakernel; the
+    # groups solved on-chip have rows of every class, some more rows than the budget, and with
+    # elliptic cones contacts in the cone's middle zone
     g = island.group_buffers(m, d)
     width, group_nv, group_nefc = g.group_dense.numpy()[:, :, 0], g.group_nv.numpy(), g.group_nefc.numpy()
-    efc_group, efc_type = g.efc_group.numpy(), d.efc.type.numpy()
-    classes, kinds, rows = set(), set(), 0
+    efc_group, efc_type, efc_state = g.efc_group.numpy(), d.efc.type.numpy(), d.efc.state.numpy()
+    classes, states, kinds, rows = set(), set(), set(), 0
     for w in range(4):
       for r in range(nefc[w]):
         group = efc_group[w, r]
         nv = group_nv[w, group]
         kinds.add((bool(width[w, group] > 0), 1 + int(nv > island_solver._TILE) + int(nv > island_solver._ONE_TILE_NV)))
-        if nv <= island_solver._ONE_TILE_NV:
+        if width[w, group] > 0 if elliptic else nv <= island_solver._ONE_TILE_NV:
           classes.add(int(efc_type[w, r]))
+          states.add(int(efc_state[w, r]))
           rows = max(rows, group_nefc[w, group])
     self.assertEqual(kinds, {(dense, 1), (False, 2), (False, 3)})
     self.assertIn(int(types.ConstraintType.EQUALITY), classes)
     self.assertIn(int(types.ConstraintType.FRICTION_DOF), classes)
     self.assertIn(int(types.ConstraintType.LIMIT_JOINT), classes)
+    if elliptic:
+      self.assertIn(int(types.ConstraintType.CONTACT_ELLIPTIC), classes)
+      self.assertIn(int(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE), states)
     if shared_bytes is not None:
       self.assertGreater(rows, nrv)
     self.assertGreater(results[1][3].max(), 2)
