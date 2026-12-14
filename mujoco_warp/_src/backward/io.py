@@ -14,6 +14,7 @@
 # ==============================================================================
 """Data transfer and workspace management for the backward pass."""
 
+import dataclasses
 import itertools
 from typing import Any
 
@@ -21,6 +22,7 @@ import warp as wp
 
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
@@ -223,3 +225,11 @@ def copy_state_step(m: Model, d: Data, d_out: Data):
       width = max(width, src.shape[1])
   wp.launch(_copy_step_inputs, (d.nworld, width), inputs=[*inputs, d.overflow], outputs=[*outputs, d_out.overflow])
   _copy_retained(m, d, d_out)
+
+
+def solver_data(d: Data, bc: BackwardContext) -> Data:
+  """Redirect writes to private buffers so the recorded active set stays intact."""
+  if bc.solver_ctx is None:
+    return d
+  efc = dataclasses.replace(d.efc, force=bc.efc_force, state=bc.efc_state)
+  return dataclasses.replace(d, efc=efc)

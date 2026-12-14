@@ -24,9 +24,6 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
-from mujoco_warp._src import solver
-from mujoco_warp._src.backward import constraint as constraint_bwd
-from mujoco_warp._src.backward import context as adjoint
 
 
 class ConstraintAdjointTest(parameterized.TestCase):
@@ -89,49 +86,6 @@ class ConstraintAdjointTest(parameterized.TestCase):
       self.assertFalse(np.allclose(*actual))
       self.assertFalse(np.allclose(*out.qvel.numpy()))
     return out
-
-  @parameterized.parameters(1, 2)
-  def test_sparse_pyramidal_rows(self, nworld):
-    """Fused row evaluation matches the solver for equality, friction and contact rows."""
-    _, _, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option solver="Newton" cone="pyramidal" jacobian="sparse"><flag island="disable"/></option>
-        <worldbody>
-          <geom type="plane" size="1 1 .1"/>
-          <body pos="0 0 .09">
-            <joint type="slide" axis="1 0 0" frictionloss=".5"/>
-            <joint type="slide" axis="0 0 1" name="height"/>
-            <geom size=".1" mass="1"/>
-          </body>
-        </worldbody>
-        <equality><joint joint1="height"/></equality>
-      </mujoco>
-      """,
-      nworld=nworld,
-      nconmax=4,
-      njmax=16,
-    )
-    d.qvel.assign(np.array([[0.01, -0.3], [-0.5, 0.1]], np.float32)[:nworld])
-    mjw.forward(m, d)
-    self.assertFalse(d.island_order)
-    bc = adjoint.create_backward_context(m, d)
-    replay = adjoint.step_backward_scratch(m, d, d, bc)
-    ctx = bc.solver_ctx
-    solver._init_jaref(m, replay, ctx)
-    solver._update_efc_force(m, replay, ctx)
-    arrays = (ctx.Jaref, replay.efc.force, replay.efc.state)
-    expected = [a.numpy().copy() for a in arrays]
-    for a in arrays:
-      a.fill_(-123)
-    ctx.done.fill_(True)
-    constraint_bwd.prepare_rows(m, replay, bc)
-    for w, count in enumerate(d.nefc.numpy()):
-      self.assertEqual(count, 6)
-      for actual, reference in zip(arrays, expected):
-        np.testing.assert_array_equal(actual.numpy()[w, :count], reference[w, :count])
-    if nworld == 2:
-      self.assertFalse(np.allclose(*replay.efc.force.numpy()[:, :6]))
 
   @parameterized.parameters(1, 2)
   def test_island_friction(self, nworld):

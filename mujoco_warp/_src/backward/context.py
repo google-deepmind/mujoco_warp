@@ -43,6 +43,7 @@ from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
+from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
@@ -277,8 +278,12 @@ def _allocate_backward_context(m: Model, d: Data, bc: BackwardContext, *, kinema
 
   if not kinematics_only:
     if d.njmax and m.nv:
-      bc.solver_ctx = solver.create_solver_context(m, d, hessian_only=True)
-      bc.lam = bc.solver_ctx.search
+      if solver_bwd.use_tiled_solve(m, d):
+        bc.solver_ctx = solver.create_inverse_context(m, d)
+        bc.lam = wp.empty_like(d.qvel, requires_grad=False)
+      else:
+        bc.solver_ctx = solver.create_solver_context(m, d, hessian_only=True)
+        bc.lam = bc.solver_ctx.search
     else:
       # The unconstrained mass solve needs no Newton Hessian or line-search buffers.
       bc.lam = wp.empty_like(d.qvel, requires_grad=False)
@@ -395,31 +400,6 @@ def _assert_step_supported(m: Model):
   for name in callbacks:
     if getattr(m.callback, name):
       raise NotImplementedError(f"adjoint.step_backward does not support the {name} callback")
-
-
-@wp.kernel(enable_backward=False)
-def _load_rhs(nv: int, adj_qacc: wp.array2d[float], grad_out: wp.array2d[float]):
-  worldid, i = wp.tid()
-  grad_out[worldid, i] = -adj_qacc[worldid, i] if i < nv else 0.0
-
-
-@event_scope
-def solve_backward(m: Model, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
-  """Solves ``H * bc.lam = adj_qacc`` at the converged acceleration."""
-  solver_ctx = bc.solver_ctx
-  if solver_ctx is None:
-    if m.nv:
-      if any(tile.elemid.size for tile in m.M_tiles):
-        # Newton's forward smooth solve no longer stores dense inertia factors.
-        smooth.factor_solve_i(m, d_bwd, d_bwd.M, bc.qLD, bc.qLDiagInv, bc.lam, adj_qacc, store_factor=False)
-      else:
-        smooth.solve_m(m, d_bwd, bc.lam, adj_qacc)
-    return
-  # Recompute constraint forces and states in private scratch, leaving the forward data intact.
-  constraint_bwd.prepare_rows(m, d_bwd, bc)
-  # The forward helper solves H * search = -grad and handles internal Hessian permutations.
-  wp.launch(_load_rhs, dim=(d_bwd.nworld, m.nv_pad), inputs=[m.nv, adj_qacc], outputs=[solver_ctx.grad])
-  solver.solve_hessian(m, d_bwd, solver_ctx)
 
 
 @event_scope
@@ -637,7 +617,7 @@ def _write_input_adjoints(d: Data, bc: BackwardContext):
 @event_scope
 def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
   """Differentiates forward dynamics at the converged acceleration."""
-  solve_backward(m, d_bwd, adj_qacc, bc)
+  solver_bwd.solve_backward(m, d_bwd, adj_qacc, bc)
   lam = bc.lam
   if bc.solver_ctx is not None:
     if d_bwd.naconmax:
@@ -1006,7 +986,7 @@ def _checkpoint_step(m: Model, d: Data, d_out: Data):
     raise ValueError("Checkpoint replay requires a separate output Data.")
 
   io_bwd.copy_state_step(m, d, d_out)
-  forward.fwd_position(m, d_out, factorize=not d_out.njmax)
+  forward.fwd_position(m, d_out, factorize=False)
   forward.fwd_velocity(m, d_out)
   forward.fwd_actuation(m, d_out)
   if m.opt.integrator == IntegratorType.EULER:

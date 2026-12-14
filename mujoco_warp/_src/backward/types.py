@@ -19,6 +19,7 @@ import dataclasses
 import warp as wp
 
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import InverseContext
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolverContext
 from mujoco_warp._src.types import array
@@ -166,7 +167,7 @@ class BackwardContext:
     res_body_inertia: body_inertia residual VJP                            (*, nbody, 3)
   """
 
-  solver_ctx: SolverContext | None = None
+  solver_ctx: SolverContext | InverseContext | None = None
   lam: wp.array = None
   collision_ctx: CollisionBackwardContext | None = None
   scratch: dict[str, wp.array] = dataclasses.field(default_factory=dict)

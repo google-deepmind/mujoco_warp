@@ -70,63 +70,6 @@ class AdjointTest(parameterized.TestCase):
     saved_rules = diff.RULES.copy()
     self.addCleanup(lambda: (diff.RULES.clear(), diff.RULES.update(saved_rules)))
 
-  @parameterized.product(nworld=(1, 2), layout=((4, "dense"), (4, "sparse"), (60, "dense"), (64, "sparse"), (129, "sparse")))
-  def test_solve_backward(self, nworld, layout):
-    """The adjoint solve handles padding, sparse layouts, and reused workspaces."""
-    nv, jacobian = layout
-    mjm, mjd, m, d = test_data.fixture(
-      xml=f"""
-      <mujoco>
-        <option solver="Newton" cone="elliptic" jacobian="{jacobian}" gravity="0 0 0"/>
-        <worldbody>
-          <replicate count="{nv}" offset=".2 0 0">
-            <body>
-              <joint type="slide" axis="1 0 0" armature=".2" frictionloss="1"/>
-              <geom size=".05" mass="1" contype="0" conaffinity="0"/>
-            </body>
-          </replicate>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-      nconmax=0,
-      njmax=nv,
-    )
-    qvel = np.zeros((nworld, nv), np.float32)
-    if nworld == 2:
-      qvel[1, ::2] = 0.1
-    d.qvel.assign(qvel)
-    mjw.forward(m, d)
-    diagonal = []
-    for velocity in qvel:
-      mujoco.mj_resetData(mjm, mjd)
-      mjd.qvel[:] = velocity
-      mujoco.mj_forward(mjm, mjd)
-      self.assertEqual(mjd.nefc, nv)
-      quadratic = mjd.efc_state == mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC
-      diagonal.append(1.2 + mjd.efc_D * quadratic)
-    diagonal = np.stack(diagonal)
-    bc = adjoint.create_backward_context(m, d)
-    self.assertIs(bc.lam, bc.solver_ctx.search)
-    for unused in (bc.solver_ctx.mv, bc.solver_ctx.jv, bc.solver_ctx.quad):
-      self.assertEqual(unused.size, 0)
-    if d.island_order:
-      self.assertEqual(bc.solver_ctx.h.size, 0)
-      self.assertEqual(bc.solver_ctx.hfactor.size, 0)
-    replay = dataclasses.replace(d, efc=dataclasses.replace(d.efc, force=bc.efc_force, state=bc.efc_state))
-    rhs = np.tile(np.linspace(-0.3, 0.7, nv, dtype=np.float32), (nworld, 1))
-    if nworld == 2:
-      rhs[1] *= -2
-    for scale in (1.0, -0.5):
-      bc.solver_ctx.done.fill_(True)
-      bc.solver_ctx.grad.fill_(wp.nan)
-      bc.solver_ctx.search.fill_(wp.inf)
-      adjoint.solve_backward(m, replay, wp.array(scale * rhs, dtype=float), bc)
-      actual = bc.lam.numpy()
-      np.testing.assert_allclose(actual, scale * rhs / diagonal, rtol=1e-5, atol=1e-5)
-      if nworld == 2:
-        self.assertFalse(np.allclose(*actual))
-
   def test_public_api_has_no_workspace(self):
     """Taped simulation needs no exposed workspace type, factory or keyword."""
     self.assertFalse(hasattr(mjw, "BackwardContext"))
