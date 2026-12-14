@@ -337,7 +337,7 @@ def _prepare_features(rigid: bool):
       g1 = _element_mesh(vertices_out, 8 * cid + 4, dim1 + 1, 2.0 * radius1 + margin)
       cutoff = radius0 + radius1 + margin
 
-    dist, count, p0, p1, tag, result, closest, witness = collision_gjk_bwd._ccd_probe(
+    dist, count, p0, p1, tag, result, closest, witness = collision_gjk_bwd.ccd_probe(
       opt_ccd_tolerance[world % opt_ccd_tolerance.shape[0]],
       cutoff,
       iterations,
@@ -357,13 +357,13 @@ def _prepare_features(rigid: bool):
       world,
       overflow_out,
     )
-    if count <= 0 or result.dim <= 0 or (tag == collision_gjk_bwd._TAG_EPA and witness < 0):
+    if count <= 0 or result.dim <= 0 or (tag == collision_gjk_bwd.TAG_EPA and witness < 0):
       wp.atomic_or(overflow_out, world, int(OverflowType.CCD))
       return
     simplex0 = mat43(result.simplex1)
     indices0, indices1 = wp.vec4i(result.simplex_index1), wp.vec4i(result.simplex_index2)
     size = int(result.dim)
-    if tag == collision_gjk_bwd._TAG_EPA:
+    if tag == collision_gjk_bwd.TAG_EPA:
       vertices = collision_gjk._get_face_verts(epa_face_out[cid, witness])
       simplex0, size = mat43(), 3
       for i in range(3):

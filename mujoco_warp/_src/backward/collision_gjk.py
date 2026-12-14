@@ -32,12 +32,12 @@ wp.set_module_options({"enable_backward": True})
 
 
 # Internal probe results.
-_TAG_NONE = wp.constant(0)
-_TAG_GJK_FEATURE = wp.constant(1)
-_TAG_EPA = wp.constant(3)
+TAG_NONE = wp.constant(0)
+TAG_GJK_FEATURE = wp.constant(1)
+TAG_EPA = wp.constant(3)
 
 # Added to the cylinder cap index when an axial contact normal leaves its rim azimuth undetermined.
-_CYLINDER_AXIAL_CAP = wp.constant(2)
+CYLINDER_AXIAL_CAP = wp.constant(2)
 
 
 @wp.func
@@ -46,7 +46,7 @@ def _mat43_rows(a: wp.vec3, b: wp.vec3, c: wp.vec3) -> mat43:
 
 
 @wp.func
-def _ccd_probe(
+def ccd_probe(
   # In:
   tolerance: float,
   cutoff: float,
@@ -73,7 +73,7 @@ def _ccd_probe(
     tolerance, cutoff, gjk_iterations, geom1, geom2, geomtype1, geomtype2, x_1, x_2
   )
   if not needs_epa:
-    tag = wp.where(result.dim > 0, _TAG_GJK_FEATURE, _TAG_NONE)
+    tag = wp.where(result.dim > 0, TAG_GJK_FEATURE, TAG_NONE)
     return dist, ncontact, x1, x2, tag, result, -1, -1
   dist, ncontact, x1, x2, idx, witness_idx = collision_gjk.epa_phase(
     tolerance,
@@ -93,12 +93,12 @@ def _ccd_probe(
     worldid,
     overflow_out,
   )
-  tag = wp.where(idx >= 0, _TAG_EPA, _TAG_NONE)
+  tag = wp.where(idx >= 0, TAG_EPA, TAG_NONE)
   return dist, ncontact, x1, x2, tag, result, idx, witness_idx
 
 
 @wp.func
-def _ellipsoid_normal(point: wp.vec3, size: wp.vec3, margin: float) -> wp.vec3:
+def ellipsoid_normal(point: wp.vec3, size: wp.vec3, margin: float) -> wp.vec3:
   """Recover the normal of an ellipsoid inflated by half the contact margin."""
   if margin == 0.0:
     return wp.cw_div(wp.cw_div(point, size), size)
@@ -126,7 +126,7 @@ def _ellipsoid_normal(point: wp.vec3, size: wp.vec3, margin: float) -> wp.vec3:
 
 
 @wp.func
-def _recover_direction(
+def recover_direction(
   # Model:
   mesh_vert: wp.array[wp.vec3],
   # In:
@@ -159,10 +159,10 @@ def _recover_direction(
   if geomtype == GeomType.ELLIPSOID or geomtype == GeomType.CYLINDER:
     local = wp.transpose(mat) @ (point - pos)
     if geomtype == GeomType.ELLIPSOID:
-      scaled = _ellipsoid_normal(local, size, margin)
+      scaled = ellipsoid_normal(local, size, margin)
     else:
       xy = math.safe_sqrt(local[0] * local[0] + local[1] * local[1])
-      if vertex >= _CYLINDER_AXIAL_CAP:
+      if vertex >= CYLINDER_AXIAL_CAP:
         # Uninflated forward supports lie either at the cap center or on its rim.
         if xy <= 0.5 * size[0]:
           return True, wp.vec3()
@@ -252,9 +252,9 @@ def _support_frozen(
       scl = size[0] / dxy
       res_c = wp.vec3(local_c[0] * scl, local_c[1] * scl, 0.0)
     cap = wp.where(local_c[2] >= 0.0, size[1], -size[1])
-    if vertex >= _CYLINDER_AXIAL_CAP:
+    if vertex >= CYLINDER_AXIAL_CAP:
       # The sampled cap points have individual azimuths and share one inflation normal.
-      vertex -= _CYLINDER_AXIAL_CAP
+      vertex -= CYLINDER_AXIAL_CAP
       direction = wp.where(vertex == 0, 1.0, -1.0) * mat[:, 2]
     if vertex >= 0:
       cap = wp.where(vertex == 0, size[1], -size[1])
@@ -275,7 +275,7 @@ def _support_frozen(
 
 
 @wp.func
-def _replay_frozen(
+def replay_frozen(
   # In:
   witness: wp.mat33,
   negative: bool,
@@ -325,7 +325,7 @@ def _feature_weights(dim: int, simplex: mat43) -> wp.vec4:
 
 
 @wp.func
-def _replay_gjk_feature(
+def replay_gjk_feature(
   # In:
   dim: int,
   signs: int,
@@ -361,7 +361,7 @@ def _replay_gjk_feature(
 
 
 @wp.func
-def _replay_gjk(
+def replay_gjk(
   # Model:
   mesh_vert: wp.array[wp.vec3],
   # In:
@@ -412,7 +412,7 @@ def _epa_support_points(
 
 
 @wp.func
-def _replay_epa(
+def replay_epa(
   # Model:
   mesh_vert: wp.array[wp.vec3],
   # In:
