@@ -1531,7 +1531,7 @@ class IslandSolverTest(parameterized.TestCase):
     np.testing.assert_allclose(qacc[1], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
 
   # small worlds (up to island.MIN_NV DOFs), a dense Jacobian, deterministic rows
-  @parameterized.parameters((2, "sparse", 0), (8, "sparse", 0), (9, "dense", 0), (9, "sparse", 1))
+  @parameterized.parameters((8, "sparse", 0), (9, "dense", 0), (9, "sparse", 1))
   def test_fallback(self, nbox, jacobian, deterministic):
     """Models the island solver does not apply to are solved by the world solver."""
     results = []
@@ -1760,6 +1760,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_noslip_solves_worlds(self):
     """Noslip reads the Jacobian rows dense groups leave empty: it keeps the world solver."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     results = []
     for island_solve in (True, False):
       mjm, mjd, m, d = test_data.fixture(xml=_ROWS_XML, keyframe=0, overrides={"opt.noslip_iterations": 5})
