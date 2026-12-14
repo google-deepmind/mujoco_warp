@@ -9454,7 +9454,7 @@ def _solve_megakernel_onchip(
     """The contact of a row as first row | rows << 16, or -1."""
     if efc_type_in[worldid, r] == CONTACT_ELLIPTIC:
       conid = efc_id_in[worldid, r]
-      if conid < nacon_in[0]:
+      if conid >= 0 and conid < wp.min(nacon_in[0], contact_dim_in.shape[0]):
         return contact_efc_address_in[conid, 0] | (contact_dim_in[conid] << 16)
     return -1
 
@@ -10218,7 +10218,7 @@ def _solve_megakernel_onchip(
             mu2 = mu_n * mu_n
             quad_set(sf, worldid, r, quad, ctx_quad_out)
             quad_set(sf, worldid, r + 1, wp.vec3(jaref_n * mu_n, jv_n * mu_n, u_perp_sq), ctx_quad_out)
-            quad_set(sf, worldid, r + 2, wp.vec3(u_par, v_norm, D_n / (mu2 * (1.0 + mu2))), ctx_quad_out)
+            quad_set(sf, worldid, r + 2, wp.vec3(u_par, v_norm, math.safe_div(D_n, mu2 * (1.0 + mu2))), ctx_quad_out)
 
       gtol = tolerance * ls_tolerance * wp.sqrt(search_dot) / scale
       local_gauss = wp.vec2(search * (ma - qsm), 0.5 * search * mv)
