@@ -23,8 +23,8 @@ from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src.backward import collision_gjk as collision_gjk_bwd
 from mujoco_warp._src.backward import constraint as constraint_bwd
-from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
+from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.math import make_frame
@@ -1067,7 +1067,7 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
     ]
     pairs += [(value, None) for value in (d.contact.geom, d.contact.flex, d.contact.worldid, d.nacon, *material_bars)]
     phi = wp.empty(d.naconmax, dtype=float)
-    math_bwd.launch_vjp(_material_contract, d.naconmax, pairs, [phi], [wp.full(d.naconmax, -1.0)])
+    util_bwd.launch_vjp(_material_contract, d.naconmax, pairs, [phi], [wp.full(d.naconmax, -1.0)])
 
 
 @wp.func
@@ -1404,8 +1404,8 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
     (bc.adj_efc_pos, None),
   ]
   phi = wp.empty(d.naconmax, dtype=float)
-  math_bwd.launch_vjp(_geometry_contract, d.naconmax, pairs, [phi], [wp.ones_like(phi)])
+  util_bwd.launch_vjp(_geometry_contract, d.naconmax, pairs, [phi], [wp.ones_like(phi)])
   if radius_bar is not None:
     target, residual = m.flex_radius.grad.reshape((1, -1)), radius_bar.reshape((1, -1))
-    wp.launch(math_bwd.sub_cols, dim=target.shape, inputs=[target, residual], outputs=[target])
+    wp.launch(util_bwd.sub_cols, dim=target.shape, inputs=[target, residual], outputs=[target])
   smooth_flex_bwd.scatter_vertex_gradients(m, d, bc.res_flexvert_xpos, bc.res_qpos, bc=bc, mocap_scale=-1.0)

@@ -1,4 +1,4 @@
-# Copyright 2025 The Newton Developers
+# Copyright 2026 The Newton Developers
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,79 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Utilities for analytic backward passes."""
-
-import dataclasses
+"""Adjoints for mathematical operations."""
 
 import warp as wp
 
 from mujoco_warp._src import math
-from mujoco_warp._src.types import Data
 
 wp.set_module_options({"enable_backward": False})
 
 
-def launch_vjp(kernel, dim, pairs, outputs, adj_outputs):
-  """Launches a generated reverse with inputs paired to their cotangents."""
-  wp.launch(
-    kernel,
-    dim=dim,
-    inputs=[value for value, _ in pairs],
-    outputs=outputs,
-    adj_inputs=[adjoint for _, adjoint in pairs],
-    adj_outputs=adj_outputs,
-    adjoint=True,
-  )
-
-
-def clone_nograd(d: Data) -> Data:
-  """Deep-clone a Data's wp.arrays, grads off, so replay never mutates the tape-tracked d_out."""
-
-  def clone(value):
-    if isinstance(value, wp.array):
-      return wp.clone(value, requires_grad=False)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-      return dataclasses.replace(value, **{field.name: clone(vars(value)[field.name]) for field in dataclasses.fields(value)})
-    return value
-
-  return clone(d)
-
-
-# Elementwise (world, column) kernels.
-@wp.kernel
-def sub_cols(a: wp.array2d[float], b: wp.array2d[float], out: wp.array2d[float]):
-  w, i = wp.tid()
-  out[w, i] = a[w, i] - b[w, i]
-
-
-@wp.kernel
-def accum_cols(a: wp.array2d[float], out: wp.array2d[float]):
-  w, i = wp.tid()
-  out[w, i] = out[w, i] + a[w, i]
-
-
 @wp.func
-def implicit_pair(
-  # Model:
-  dof_bodyid: wp.array[int],
-  body_is_free: wp.array[bool],
-  M_elemid: wp.array2d[int],
-  # In:
-  i: int,
-  j: int,
-) -> bool:
-  """Returns whether a pair belongs to the stored mass matrix or a full free-body block."""
-  body = dof_bodyid[i]
-  return M_elemid[wp.max(i, j), wp.min(i, j)] >= 0 or (body_is_free[body] and body == dof_bodyid[j])
-
-
-def body_tile_size(nbody: int, max_size: int) -> int:
-  """Returns the power-of-two body tile used by tiled tree reductions, from 32 to max_size."""
-  return min(max_size, max(32, 1 << (nbody - 1).bit_length()))
-
-
-# Our forward quaternion helpers lose smooth derivatives through their zero-angle intermediates.
-# These analytic adjoints recover the limits at zero velocity and identity rotations.
+def adj_quat_rotation(rotation: wp.quat, rotation_bar: wp.quat) -> wp.vec3:
+  """Maps a wxyz quaternion cotangent to its world angular tangent cotangent."""
+  angular_bar = math.mul_quat(rotation_bar, math.quat_inv(rotation))
+  return 0.5 * wp.vec3(angular_bar[1], angular_bar[2], angular_bar[3])
 
 
 @wp.func
@@ -104,13 +45,14 @@ def _dsinc_x(x: float) -> float:
 
 
 @wp.func_grad(math.quat_integrate)
-def adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
+def _adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   # smooth-form recompute: out = normalize(qn*r), qn = normalize(q), r = (cos(x), (dt/2)*sinc(x)*v)
   nq2 = wp.dot(q, q)
   if nq2 == 0.0:
     return
   half_dt = 0.5 * dt
-  x = half_dt * wp.length(v)
+  speed = wp.length(v)
+  x = half_dt * speed
   s = half_dt * _sinc(x)
   r = wp.quat(wp.cos(x), s * v[0], s * v[1], s * v[2])
   # sqrt is only evaluated here, not differentiated; nq2 == 0 was handled above.
@@ -131,11 +73,11 @@ def adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   coef = half_dt * half_dt * (-r_bar[0] * _sinc(x) + half_dt * wp.dot(v, rv_bar) * _dsinc_x(x))
   wp.adjoint[q] += q_bar
   wp.adjoint[v] += s * rv_bar + coef * v
-  # NOTE: dt adjoint intentionally not propagated (opt_timestep is not a differentiated parameter)
+  wp.adjoint[dt] += 0.5 * (wp.cos(x) * wp.dot(v, rv_bar) - speed * wp.sin(x) * r_bar[0])
 
 
 @wp.func_grad(math.quat_to_vel)
-def adj_quat_to_vel(quat: wp.quat, adj_ret: wp.vec3):
+def _adj_quat_to_vel(quat: wp.quat, adj_ret: wp.vec3):
   axis = wp.vec3(quat[1], quat[2], quat[3])
   s2 = wp.dot(axis, axis)
   w = quat[0]
@@ -161,49 +103,3 @@ def adj_quat_to_vel(quat: wp.quat, adj_ret: wp.vec3):
   axis_bar = scale * adj_ret + (ga * dd) * axis
   # d scale/d w = -2/n2 exactly, in both branches (the wrap shift is constant in w)
   wp.adjoint[quat] += wp.quat(-2.0 * ga / n2, axis_bar[0], axis_bar[1], axis_bar[2])
-
-
-@wp.func
-def jac_dof_pos(
-  # In:
-  jacp: wp.vec3,
-  jacr: wp.vec3,
-  point: wp.vec3,
-  anchor: wp.vec3,
-  rotation: wp.quat,
-  local_point: wp.vec3,
-  free_body: bool,
-) -> wp.vec3:
-  """Evaluates a point's positional Jacobian without cancelling COM-relative offsets."""
-  if jacr == wp.vec3():
-    return jacp
-  offset = point - anchor
-  if free_body:
-    offset = math.rot_vec_quat(local_point, rotation)
-  return wp.cross(jacr, offset)
-
-
-@wp.func
-def adj_quat_rotation(rotation: wp.quat, rotation_bar: wp.quat) -> wp.vec3:
-  """Maps a wxyz quaternion cotangent to its world angular tangent cotangent."""
-  angular_bar = math.mul_quat(rotation_bar, math.quat_inv(rotation))
-  return 0.5 * wp.vec3(angular_bar[1], angular_bar[2], angular_bar[3])
-
-
-@wp.func
-def _adj_rotation(rotation: wp.mat33, rotation_bar: wp.mat33) -> wp.vec3:
-  """Maps a rotation-matrix cotangent to its angular tangent cotangent."""
-  return (
-    wp.cross(
-      wp.vec3(rotation[0, 0], rotation[1, 0], rotation[2, 0]),
-      wp.vec3(rotation_bar[0, 0], rotation_bar[1, 0], rotation_bar[2, 0]),
-    )
-    + wp.cross(
-      wp.vec3(rotation[0, 1], rotation[1, 1], rotation[2, 1]),
-      wp.vec3(rotation_bar[0, 1], rotation_bar[1, 1], rotation_bar[2, 1]),
-    )
-    + wp.cross(
-      wp.vec3(rotation[0, 2], rotation[1, 2], rotation[2, 2]),
-      wp.vec3(rotation_bar[0, 2], rotation_bar[1, 2], rotation_bar[2, 2]),
-    )
-  )

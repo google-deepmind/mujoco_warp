@@ -39,11 +39,11 @@ from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import kinematics
-from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
+from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
@@ -913,7 +913,7 @@ def step_backward(step: SavedStep):
   # Residual writeback subtracts these buffers, so direct output seeds enter with a minus sign.
   for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
     if field.grad is not None:
-      wp.launch(math_bwd.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
+      wp.launch(util_bwd.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
   _, _, adj_qacc = forward_bwd.advance_backward(m, d_out, d_bwd, bc)
   _forward_backward_ift(m, d, d_out, d_bwd, adj_qacc, bc)
   _write_input_adjoints(d, bc)

@@ -27,6 +27,7 @@ from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
+from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
@@ -284,7 +285,7 @@ def _body_wrench(
 @cache_kernel
 def _kinematics_vjp(nbody: int):
   """Projects joint and mocap subtree wrenches in bounded body chunks."""
-  tile_size = math_bwd.body_tile_size(nbody, smooth.WORLD_SUM_CHUNK)
+  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_CHUNK)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -585,7 +586,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
 
     # For a_int = Q^-1 M a, the direct mass VJP is y.T @ dM @ (a - a_int).
     # Position and parameter reverses consume this for both implicitfast and Euler damping.
-    wp.launch(math_bwd.sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_advance], outputs=[bc.w_dir])
+    wp.launch(util_bwd.sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_advance], outputs=[bc.w_dir])
 
     if not (m.opt.disableflags & DisableBit.DAMPER):
       # Q = M + dt*D, where D = -d(force_damper)/dv. Its VJP affects velocity and,
@@ -618,7 +619,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
     bc.w_dir.zero_()
 
   if d_out.qacc.grad is not None:
-    wp.launch(math_bwd.accum_cols, dim=(nworld, nv), inputs=[d_out.qacc.grad], outputs=[adj_qacc])
+    wp.launch(util_bwd.accum_cols, dim=(nworld, nv), inputs=[d_out.qacc.grad], outputs=[adj_qacc])
   return adj_qpos, adj_qvel, adj_qacc
 
 
@@ -639,7 +640,7 @@ def smooth_qvel_backward(
   smooth_tendon_bwd.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
   if d.qfrc_applied.requires_grad:
     # fwd_acceleration adds qfrc_applied directly to qfrc_smooth.
-    wp.launch(math_bwd.accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
+    wp.launch(util_bwd.accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
   if d.xfrc_applied.requires_grad:
     wp.launch(
       _xfrc_applied_vjp,
@@ -694,7 +695,7 @@ def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext,
   """Maps kinematic output gradients to qpos and mocap inputs."""
   mocap_grad = d_bwd.mocap_pos.grad is not None or d_bwd.mocap_quat.grad is not None
   ninput = m.njnt + (m.nmocap if mocap_grad else 0)
-  block_dim = math_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
+  block_dim = util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
   wp.launch_tiled(
     _kinematics_vjp(m.nbody),
     dim=d_bwd.nworld,

@@ -19,6 +19,7 @@ import warp as wp
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Data
@@ -218,7 +219,7 @@ def dof_to_qpos(
 @cache_kernel
 def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool, translation_invariant: bool):
   """Shares body wrenches across joint projections in bounded chunks."""
-  tile_size = math_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
   # RNE is invariant to translation of the entire tree. Rotate about its COM to
   # avoid subtracting large translation terms in the free joint's rotation VJP.
   rotate_about_com = translation_invariant and not with_com
@@ -305,7 +306,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool, translation_
                 local_point = geom_pos[w % geom_pos.shape[0], item]
               for axis in range(3):
                 s = cdof_in[w, root_dadr + 3 + axis]
-                jacp = math_bwd.jac_dof_pos(
+                jacp = util_bwd.jac_dof_pos(
                   wp.spatial_bottom(s),
                   wp.spatial_top(s),
                   point,
@@ -513,5 +514,5 @@ def kinematics_qpos_vjp(
       ceff,
     ],
     outputs=[adj_dof, adj_qpos],
-    block_dim=math_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
+    block_dim=util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
   )

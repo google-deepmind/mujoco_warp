@@ -29,7 +29,7 @@ from mujoco_warp._src import math
 from mujoco_warp._src import passive
 from mujoco_warp._src import support
 from mujoco_warp._src.backward import kinematics
-from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import MJ_MINVAL
@@ -983,7 +983,7 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
       pairs.append((acceleration, acceleration_bar))
     pairs.append((rotations, rotation_bar))
     phi = wp.empty(dim, dtype=float)
-    math_bwd.launch_vjp(kernel, dim, pairs, [phi], [wp.full(dim, -1.0)])
+    util_bwd.launch_vjp(kernel, dim, pairs, [phi], [wp.full(dim, -1.0)])
 
   launch(
     _interp_elasticity_contract,
@@ -1035,7 +1035,7 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
       with_acceleration=True,
     )
   pairs = [(value, None) for value in rotation_inputs[:-1]] + [(d.flexnode_xpos, position_bar)]
-  math_bwd.launch_vjp(_interp_rotations, rotations.shape, pairs, [rotations], [rotation_bar])
+  util_bwd.launch_vjp(_interp_rotations, rotations.shape, pairs, [rotations], [rotation_bar])
 
 
 @event_scope
@@ -1056,7 +1056,7 @@ def backward(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
       pairs.append((xacc, xacc_grad))
     phi = wp.empty(dim, dtype=float)
     seed = wp.full(dim, -1.0, dtype=float)
-    math_bwd.launch_vjp(kernel, dim, pairs, [phi], [seed])
+    util_bwd.launch_vjp(kernel, dim, pairs, [phi], [seed])
 
   launch(
     _stretch_contract,

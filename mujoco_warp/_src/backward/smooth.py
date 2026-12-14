@@ -23,7 +23,7 @@ from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.backward import kinematics
-from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import Data
@@ -302,7 +302,7 @@ def _rne_body_inputs(
 
 @cache_kernel
 def _rne_vjp(nbody: int, with_mass: bool, mass_grad: bool, inertia_grad: bool):
-  tile_size = math_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -516,7 +516,7 @@ def rne_backward(
     bc.res_body_mass.zero_()
   if inertia_grad:
     bc.res_body_inertia.zero_()
-  block_dim = math_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK)
+  block_dim = util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK)
   wp.launch_tiled(
     _rne_vjp(m.nbody, mass_y is not None, mass_grad, inertia_grad),
     dim=d.nworld,
@@ -659,7 +659,7 @@ def _comvel_children(
 
 @cache_kernel
 def _comvel_vjp(nbody: int):
-  tile_size = math_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -757,7 +757,7 @@ def comvel_backward(
   wp.launch_tiled(
     _comvel_vjp(m.nbody),
     dim=d.nworld,
-    block_dim=math_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
+    block_dim=util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
     inputs=[
       m.body_parentid,
       m.body_jntnum,
@@ -956,7 +956,7 @@ def _actuator_vjp(
     if not _dof_actuator_force_clamped(jnt_actfrclimited, jnt_actfrcrange, dof_jntid, qfrc_actuator_in, w, i):
       force_bar += Ji * lam[w, i]
     if matrix_active:
-      complete_chain = complete_chain and math_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
+      complete_chain = complete_chain and util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
       moment_y += Ji * y[w, i]
       moment_acceleration += Ji * acceleration[w, i]
   if matrix_active and complete_chain:
@@ -968,7 +968,7 @@ def _actuator_vjp(
       weighted_moment = dt * y[w, i] * actuator_moment_in[w, k]
       for l in range(start, start + count):
         j = moment_colind_in[w, l]
-        if math_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
+        if util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
           slope_bar += weighted_moment * actuator_moment_in[w, l] * acceleration[w, j]
   grads = wp.grad(_actuator_contract)(
     actuator_length_in[w, uid],
@@ -1030,7 +1030,7 @@ def _actuator_vjp(
         y_i, acceleration_i = y[w, i], acceleration[w, i]
         for l in range(start, start + count):
           j = moment_colind_in[w, l]
-          if math_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
+          if util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
             moment_bar += matrix_scale * actuator_moment_in[w, l] * (y_i * acceleration[w, j] + y[w, j] * acceleration_i)
       wp.atomic_sub(res_J_out, w, ten_J_rowadr[tendon] + k - start, gear * moment_bar)  # kernel_analyzer: ignore[atomic]
 

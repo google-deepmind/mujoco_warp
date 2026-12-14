@@ -26,7 +26,7 @@ import mujoco_warp as mjw
 from mujoco_warp._src import diff
 from mujoco_warp._src import forward
 from mujoco_warp._src.backward import io as io_bwd
-from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import EventTracer
@@ -109,7 +109,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
   """Compare full-rollout velocity VJPs using compact checkpoints and exact applied controls."""
   if not 0 <= world_id < initial.nworld:
     raise ValueError(f"diff_world={world_id} must be between 0 and {initial.nworld - 1}")
-  source, output = (math_bwd.clone_nograd(initial) for _ in range(2))
+  source, output = (util_bwd.clone_nograd(initial) for _ in range(2))
   worlds = np.arange(initial.nworld) if backend == "warp" else np.array([world_id])
   selected = world_id if backend == "warp" else 0
   epsilons = (1e-2, 3e-3) if backend == "warp" else (1e-5, 3e-6)
@@ -249,7 +249,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
 def benchmark_adjoints(m, d, *, steps=4, samples, trace=False, atol=1e-4, rtol=1e-2):
   """Time a fixed held-control window with retained states and independently captured operations."""
   device, total_steps = d.qvel.device, d.nworld * steps
-  states = [math_bwd.clone_nograd(d) for _ in range(steps + 1)]
+  states = [util_bwd.clone_nograd(d) for _ in range(steps + 1)]
   started = time.perf_counter()
 
   def forward_window():
