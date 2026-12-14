@@ -865,6 +865,21 @@ class FlexDiffTest(parameterized.TestCase):
           mjw.step(m_bad, d_b, d_b_out)
         self.assertEmpty(tape_b.launches)
 
+    # Rigid flexes are skipped, and replacing m.flex_rigid re-runs the survey:
+    m_rigid = mjw.put_model(mjm)
+    anisotropic = stiffness.copy()
+    anisotropic[0, 1] *= 1.001
+    m_rigid.flex_stiffness.assign(anisotropic.reshape(m_rigid.flex_stiffness.shape))
+    m_rigid.flex_rigid = wp.array(np.ones(m_rigid.nflex, dtype=bool), dtype=bool)
+    d_r, d_r_out = mjw.make_data(mjm), mjw.make_data(mjm)
+    with wp.Tape() as tape_r:
+      mjw.step(m_rigid, d_r, d_r_out)
+      self.assertLen(tape_r.launches, 1)
+      m_rigid.flex_rigid = wp.array(np.zeros(m_rigid.nflex, dtype=bool), dtype=bool)
+      with self.assertRaisesRegex(NotImplementedError, "anisotropic"):
+        mjw.step(m_rigid, d_r, d_r_out)
+      self.assertLen(tape_r.launches, 1)
+
     # Default-law model (has_flex_snh=False) with flex_stiffness.requires_grad=True re-runs the
     # survey so enabling SNH in place (writing slot 21) after the first taped step is rejected:
     mjm_def, _, _, _ = _flex_fixture()
@@ -1165,9 +1180,16 @@ class FlexDiffTest(parameterized.TestCase):
         m_bad = mjw.put_model(mjm)
         m_bad.flex_damping.assign(np.array([bad_val], dtype=np.float32))
         d_b, d_b_out = mjw.make_data(mjm), mjw.make_data(mjm)
-        with wp.Tape() as tape_b, self.assertRaisesRegex(NotImplementedError, reason):
+        with wp.Tape() as tape_b:
+          with self.assertRaisesRegex(NotImplementedError, reason) as raised:
+            mjw.step(m_bad, d_b, d_b_out)
+          self.assertEmpty(tape_b.launches)
+          if not np.isfinite(bad_val):
+            self.assertNotIn("negative flex_damping", str(raised.exception))
+          # A rejected array is re-read, so fixing it in place recovers without requires_grad.
+          m_bad.flex_damping.assign(np.array([0.02], dtype=np.float32))
           mjw.step(m_bad, d_b, d_b_out)
-        self.assertEmpty(tape_b.launches)
+          self.assertLen(tape_b.launches, 1)
 
     # Eager re-check while flex_damping.requires_grad=True rejects post-step-1 edits and recovers.
     m_opt = mjw.put_model(mjm)

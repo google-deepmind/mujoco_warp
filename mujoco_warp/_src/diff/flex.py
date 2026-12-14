@@ -1846,6 +1846,7 @@ _STIFFNESS_SURVEY_ARRAYS = (
   "flex_size",
   "flex_stiffnessadr",
   "flex_elemadr",
+  "flex_rigid",
   "flex_elemflexid",
   "flex_vertadr",
   "flex_elemdataadr",
@@ -2256,21 +2257,23 @@ def _stiffness_reasons(m: Model) -> list[str]:
 
 
 def _nonnegative_reasons(arr: wp.array, name: str, *, recheck_grad: bool = False) -> list[str]:
-  """Rejects non-finite or negative entries of arr, cached per array identity.
+  """Rejects non-finite or negative entries of arr, cached per array identity while accepted.
 
-  With recheck_grad, re-reads arr on every eager recorded step while it requires a gradient.
+  A rejected arr is re-read on every call, so an in-place fix is picked up. With recheck_grad,
+  arr is also re-read on every eager recorded step while it requires a gradient.
   """
   if arr.size == 0:
     return []
   key = (name, arr.size, id(arr))
   cached = _ARRAY_GATE_CACHE.get(key)
-  if cached is not None and cached[0]() is arr and not (recheck_grad and arr.requires_grad):
-    return list(cached[1])
+  if cached is not None and cached[0]() is arr and not cached[1] and not (recheck_grad and arr.requires_grad):
+    return []
   values = arr.numpy()
+  finite = np.isfinite(values)
   reasons = []
-  if not np.all(np.isfinite(values)):
+  if not np.all(finite):
     reasons.append(f"non-finite {name}")
-  if np.any(values < 0.0):
+  if np.any(finite & (values < 0.0)):
     reasons.append(f"negative {name}")
   _ARRAY_GATE_CACHE[key] = (weakref.ref(arr, lambda _r, _k=key: _ARRAY_GATE_CACHE.pop(_k, None)), tuple(reasons))
   return reasons
