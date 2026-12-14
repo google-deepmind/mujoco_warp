@@ -384,7 +384,12 @@ def _megakernel_fixture(cone, jacobian, nbox, condim=3):
   """Boxes on a plane, in four worlds that need different numbers of iterations."""
   nworld = 4
   # (torsional and rolling friction large enough for their rows to matter)
-  default = "" if condim == 3 else f'<default><geom condim="{condim}" friction="1 .3 .3"/></default>'
+  default = ""
+  if condim != 3:
+    default = f"""
+      <default>
+        <geom condim="{condim}" friction="1 .3 .3"/>
+      </default>"""
   _, _, m, d = test_data.fixture(
     xml=f"""
     <mujoco>

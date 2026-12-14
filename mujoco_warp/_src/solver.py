@@ -9249,9 +9249,9 @@ _ONCHIP_VALUE_SHARE_ELLIPTIC = 0.5
 # it holds: with many more rows than that, most of a world's rows are read from global memory
 # in every phase and the megakernel's wide first rounds are faster.
 _ONCHIP_ROW_FACTOR = 4
-# Dofs up to which the kernel fits 128 registers per thread, measured: about 108 beside the
-# thread's rows of M and of the factor. It is then bound to that, for 16 blocks per SM; for more
-# dofs a bound would spill.
+# Dofs up to which the kernel fits 128 registers per thread with pyramidal cones, measured:
+# about 108 beside the thread's rows of M and of the factor. It is then bound to that, for 16
+# blocks per SM; for more dofs, and with elliptic cones, a bound would spill.
 _ONCHIP_BOUND_MAX_DOFS = 10
 # Rows past the shared budget pass through shared memory in groups of this many, in two buffers
 # in turn: a group is requested while the group before it is used.
@@ -9265,7 +9265,7 @@ def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
     return False
   # elliptic cones: one warp and a dense Jacobian (measured: a block of two warps does not beat
   # the megakernel there; sparse elliptic models keep the megakernel's incremental Hessian)
-  if m.opt.cone == types.ConeType.ELLIPTIC and (m.is_sparse or _onchip_block_dim(m.nv) > 32):
+  if m.opt.cone == types.ConeType.ELLIPTIC and (m.is_sparse or m.nv > 32):
     return False
   # the tier copies a dense Jacobian row 16 bytes at a time, which must be aligned
   J = d.efc.J
@@ -9848,7 +9848,6 @@ def _solve_megakernel_onchip(
     mv = float(0.0)
     search = float(0.0)
     grad = float(0.0)
-    ncandidate = int(3)  # (a run-time bound keeps the loop over the linesearch candidates a loop)
     grad_dot = float(0.0)
     grad_scale = float(1.0)
     search_dot = float(0.0)
@@ -10303,6 +10302,7 @@ def _solve_megakernel_onchip(
                   cost0, T0, rr0, state0 = _eval_elliptic_reference(ls_mu, ls_q0, ls_q1, ls_q2)
                   # one candidate at a time: three at once hold three sets of the cone's terms
                   alphas = wp.vec3(lo_next_alpha, hi_next_alpha, mid_alpha)
+                  ncandidate = int(3)  # (a run-time bound keeps the loop a loop)
                   for ia in range(ncandidate):
                     pt = _eval_elliptic_shifted(ls_mu, ls_q0, ls_q1, ls_q2, alphas[ia], cost0, T0, rr0, state0)
                     if ia == 0:
