@@ -27,7 +27,7 @@ from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
-from mujoco_warp._src.types import BackwardContext
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import IntegratorType

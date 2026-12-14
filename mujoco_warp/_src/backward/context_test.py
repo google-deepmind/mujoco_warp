@@ -30,6 +30,13 @@ from mujoco_warp import test_data
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import SavedKinematics
+from mujoco_warp._src.backward.types import SavedStep
+
+
+def _contexts(tape: wp.Tape):
+  return {id(s.context): s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedStep, SavedKinematics))}
 
 
 def _slider(nworld, integrator="Euler"):
@@ -220,6 +227,13 @@ class AdjointTest(parameterized.TestCase):
         np.testing.assert_allclose(d.qpos.grad.numpy()[:, 0], expected, rtol=1e-5, atol=0.0)
         np.testing.assert_array_equal(d.mocap_pos.grad.numpy()[:, 0, 0], value if field is out.xpos else 0.0)
 
+  def test_docstring_order(self):
+    """Tests that docstring attribute order matches class attribute order."""
+    mjw_class = BackwardContext
+    attributes = mjw_class.__doc__.split("Attributes:")[1].splitlines()
+    names = [line.strip().split(":")[0] for line in attributes if ":" in line]
+    self.assertListEqual(names, [field.name for field in dataclasses.fields(mjw_class)])
+
   @parameterized.parameters(1, 2)
   def test_fwd_kinematics_rejects_sleep(self, nworld):
     """Reject sleeping kinematics before changing outputs or recording a backward."""
@@ -250,7 +264,7 @@ class AdjointTest(parameterized.TestCase):
     case.setUp()
     try:
       diff.RULES.clear()
-      diff.RULES["temporary_test_rule"] = diff.AdjointRule()
+      diff.RULES["temporary_test_rule"] = diff.BackwardRule()
     finally:
       case.doCleanups()
     self.assertEqual(diff.RULES, saved_rules)
@@ -268,13 +282,13 @@ class AdjointTest(parameterized.TestCase):
     with wp.Tape() as tape:
       if kinematics_first:
         mjw.fwd_kinematics(m, d)
-        (fk,) = tape._mjwarp_contexts.values()
+        (fk,) = _contexts(tape).values()
         adj_qpos = fk.adj_qpos
         self.assertIsNone(fk.qDeriv)
       for source, target in zip(states, states[1:]):
         mjw.step(m, source, target)
       mjw.fwd_kinematics(m, states[-1])
-    (bc,) = tape._mjwarp_contexts.values()
+    (bc,) = _contexts(tape).values()
     self.assertIsNotNone(bc.qDeriv)
     self.assertIsNone(bc.solver_ctx)
     self.assertEqual(bc.lam.shape, d.qvel.shape)
@@ -493,11 +507,11 @@ class ContextTest(parameterized.TestCase):
     out = mjw.make_data(mjm, nconmax=0, njmax=0)
     with wp.Tape() as first:
       mjw.step(m, d, out)
-    (workspace,) = first._mjwarp_contexts.values()
+    (workspace,) = _contexts(first).values()
     reference = weakref.ref(workspace)
     with wp.Tape() as second:
       mjw.step(m, d, out)
-    (other,) = second._mjwarp_contexts.values()
+    (other,) = _contexts(second).values()
     self.assertIsNot(workspace, other)
     first.reset()
     del workspace
@@ -505,7 +519,7 @@ class ContextTest(parameterized.TestCase):
     self.assertIsNone(reference())
     with first:
       mjw.step(m, d, out)
-    (fresh,) = first._mjwarp_contexts.values()
+    (fresh,) = _contexts(first).values()
     self.assertIsNot(fresh, other)
 
   def test_interleaved_contexts(self):
@@ -518,11 +532,11 @@ class ContextTest(parameterized.TestCase):
     batch.qpos.assign(np.array([[0.2], [-0.4]], np.float32))
     with wp.Tape() as tape:
       mjw.fwd_kinematics(m, d)
-      (first,) = tape._mjwarp_contexts.values()
+      (first,) = _contexts(tape).values()
       mjw.fwd_kinematics(other, single)
       mjw.fwd_kinematics(m, batch)
       mjw.step(m=m, d=d, d_out=out)
-    self.assertLen(tape._mjwarp_contexts, 3)
+    self.assertLen(_contexts(tape), 3)
     self.assertIsNotNone(first.adj_qvel)
     tape.backward(
       grads={
@@ -587,7 +601,7 @@ class ContextTest(parameterized.TestCase):
     with wp.Tape() as replay_tape:
       adjoint.checkpoint_step(m, d, replay)
     replay_tape.backward(grads=dict(zip((replay.qpos, replay.qvel), seeds)))
-    self.assertIsNone(replay.xpos.grad)
+    np.testing.assert_array_equal(replay.xpos.grad.numpy(), 0.0)
     np.testing.assert_array_equal(replay.solver_niter.numpy(), -1)
     np.testing.assert_array_equal(replay.efc.Ma.numpy(), out.efc.Ma.numpy())
     for field in ("qpos", "qvel", "qacc"):
@@ -679,7 +693,7 @@ class ContextTest(parameterized.TestCase):
     _, m, d = _slider(1)
     with wp.Tape() as tape:
       mjw.fwd_kinematics(m, d)
-    (bc,) = tape._mjwarp_contexts.values()
+    (bc,) = _contexts(tape).values()
     self.assertIsNone(bc.solver_ctx)
     self.assertIsNone(bc.qDeriv)
     self.assertIsNone(bc.adj_contact_pos)
@@ -713,7 +727,7 @@ class ContextTest(parameterized.TestCase):
     d.ten_length.fill_(wp.inf)
     with wp.Tape() as tape:
       mjw.fwd_kinematics(m, d)
-    (bc,) = tape._mjwarp_contexts.values()
+    (bc,) = _contexts(tape).values()
     self.assertIsNone(bc.solver_ctx)
     self.assertIsNone(bc.qDeriv)
     bc.kinematic_res_dof.fill_(wp.inf)
@@ -754,7 +768,7 @@ class ContextTest(parameterized.TestCase):
         record()
       tape.zero()
       tape.backward(grads={states[-1].site_xpos: seed})
-    self.assertLen(tape._mjwarp_contexts, 1)
+    self.assertLen(_contexts(tape), 1)
     for _ in range(3):
       d.qvel.grad.fill_(wp.inf)
       wp.capture_launch(capture.graph)
@@ -834,7 +848,7 @@ class ContextTest(parameterized.TestCase):
       mjw.step(m, first, second)
       mjw.fwd_kinematics(dataclasses.replace(m), second)
     bc = adjoint.get_backward_context(tape, m, d, first)
-    retained = adjoint.step_backward_scratch(m, d, first, bc)
+    retained = adjoint.step_backward_scratch(m, d, first, bc, replay_poses=False)
     replayed = adjoint.step_backward_scratch(m, first, second, bc)
     self.assertIs(retained.xipos, first.xipos)
     self.assertIsNot(replayed.xipos, second.xipos)

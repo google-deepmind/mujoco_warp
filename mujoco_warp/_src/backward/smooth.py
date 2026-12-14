@@ -24,7 +24,7 @@ from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.backward import kinematics
 from mujoco_warp._src.backward import math as math_bwd
-from mujoco_warp._src.types import BackwardContext
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit

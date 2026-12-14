@@ -21,10 +21,10 @@ from mujoco_warp._src import math
 from mujoco_warp._src.backward import collision_convex as collision_convex_bwd
 from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
 from mujoco_warp._src.backward import kinematics
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.types import MJ_MINVAL
-from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit

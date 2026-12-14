@@ -19,8 +19,8 @@ import warp as wp
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import MJ_MINVAL
-from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model

@@ -65,7 +65,7 @@ class RolloutTest(parameterized.TestCase):
       if warmstart:
         np.testing.assert_array_equal(out.solver_niter.numpy(), -1)
         np.testing.assert_array_equal(out.qacc.numpy(), demo.rollout.qacc_warmstart[1].numpy())
-        self.assertIsNone(out.xfrc_applied.grad)
+        self.assertIsNone(demo.rollout.efc_Ma.grad)
       else:
         self.assertTrue(np.all(out.solver_niter.numpy() >= 0))
       expected_loss = 0.0

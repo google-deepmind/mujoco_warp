@@ -171,7 +171,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
       mjw.step(m, d, other)
     self.assertTrue(out.island_order)
     self.assertFalse(other.island_order)
-    self.assertLen(tape._mjwarp_contexts, 2)
+    self.assertLen({id(s.context) for _, s in diff.recorded_states(tape)}, 2)
     tape.zero()
     tape.backward(grads={out.qvel: wp.ones_like(out.qvel), other.qvel: wp.full_like(other.qvel, -1.0)})
     np.testing.assert_allclose(d.qvel.grad.numpy(), 0.0, atol=1e-5)
@@ -260,7 +260,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     out = mjw.make_data(mjm, nworld=nworld, nconmax=8, njmax=16)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
-    (bc,) = tape._mjwarp_contexts.values()
+    (bc,) = (s.context for _, s in diff.recorded_states(tape))
     seed = wp.array(np.array([[1.0], [-0.5]], np.float32)[:nworld])
 
     def run():

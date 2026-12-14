@@ -13,3 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 """Backward adjoints for Differentiable MuJoCo Warp."""
+
+# These imports register the backward rules for the public API.
+from mujoco_warp._src.backward.context import fwd_kinematics_backward as fwd_kinematics_backward
+from mujoco_warp._src.backward.context import step_backward as step_backward

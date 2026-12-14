@@ -23,9 +23,10 @@ import numpy as np
 import warp as wp
 
 import mujoco_warp as mjw
+from mujoco_warp._src import diff
 from mujoco_warp._src import forward
-from mujoco_warp._src.backward import context as adjoint
 from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import EventTracer
 
@@ -143,7 +144,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
   output.overflow.zero_()
   with wp.Tape() as tape:
     mjw.step(m, source, output)
-  bc = adjoint.get_backward_context(tape, m, source, output)
+  bc = next(s.context for _, s in diff.recorded_states(tape) if isinstance(s, SavedStep))
   check_overflow(0)
 
   def backward_step():
@@ -257,7 +258,7 @@ def benchmark_adjoints(m, d, *, steps=4, samples, trace=False, atol=1e-4, rtol=1
   with wp.Tape() as tape:
     forward_window()
 
-  bc = adjoint.get_backward_context(tape, m, states[0], states[1])
+  bc = next(s.context for _, s in diff.recorded_states(tape) if isinstance(s, SavedStep))
 
   def read(arrays):
     return np.concatenate([array.numpy().reshape(d.nworld, -1) for array in arrays if array.size], axis=1, dtype=np.float64)

@@ -137,9 +137,3 @@ from mujoco_warp._src.types import TrnType as TrnType
 # Wrap all public API functions exported by this module.
 # Internal module bindings stay unchanged; register adjoint rules after this call.
 _differentiable(locals())
-
-
-# Load adjoint rules after wrapping the public functions.
-# isort: off
-from mujoco_warp._src.backward import context as _context  # noqa: F401
-# isort: on

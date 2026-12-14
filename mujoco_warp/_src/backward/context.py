@@ -29,7 +29,6 @@ import warp as wp
 from mujoco_warp._src import derivative
 from mujoco_warp._src import diff
 from mujoco_warp._src import forward
-from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src.backward import collision_convex as collision_convex_bwd
@@ -42,7 +41,9 @@ from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
-from mujoco_warp._src.types import BackwardContext
+from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import SavedKinematics
+from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import Data
@@ -298,18 +299,9 @@ def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = 
   Warp executes the callbacks sequentially. Only the callbacks own the buffers, so resetting
   the tape releases them and an independent recording cannot reuse them accidentally.
   """
-  contexts = getattr(tape, "_mjwarp_contexts", None)
-  if contexts is None:
-    contexts = tape._mjwarp_contexts = weakref.WeakValueDictionary()
-    tape._mjwarp_refreshed_poses = weakref.WeakSet()
-
   kinematics_only = d_out is None
-  if d_out is not None:
+  if not kinematics_only:
     d = d_out
-  else:
-    # A recorded FK replaces the step's input poses with those at the integrated qpos.
-    # Track writes across model bindings, even if no pose cotangent is seeded.
-    tape._mjwarp_refreshed_poses.add(d.xpos)
   # Snapshots keep the topology array alive even if Python recycles the original model id.
   # The solver layout also depends on whether determinism disables island rows.
   key = (
@@ -331,13 +323,14 @@ def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = 
     m.opt.ccd_iterations,
     tuple(getattr(m, name).shape for name in _PARAMS),
   )
-  bc = contexts.get(key)
-  if bc is None:
-    bc = BackwardContext(refreshed_poses=tape._mjwarp_refreshed_poses)
-    _allocate_backward_context(m, d, bc, kinematics_only=kinematics_only)
-    contexts[key] = bc
-  elif not kinematics_only and bc.qpos is None:
-    _allocate_backward_context(m, d, bc, kinematics_only=False)
+  for _, state in diff.recorded_states(tape):
+    if isinstance(state, (SavedStep, SavedKinematics)) and state.context.layout == key:
+      bc = state.context
+      if not kinematics_only and bc.qpos is None:
+        _allocate_backward_context(m, d, bc, kinematics_only=False)
+      return bc
+  bc = BackwardContext(layout=key)
+  _allocate_backward_context(m, d, bc, kinematics_only=kinematics_only)
   return bc
 
 
@@ -854,10 +847,10 @@ def _clear_kinematics_adjoints(d: Data):
   )
 
 
-def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -> Data:
+def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext, *, replay_poses: bool = True) -> Data:
   """Prepares backward inputs, replayed kinematics and velocity matrices."""
   # Euler and implicitfast leave body and flex poses at the input state unless FK refreshed them.
-  replay = m.ntendon or bc.refreshed_poses is None or d_out.xpos in bc.refreshed_poses
+  replay = m.ntendon or replay_poses
   d_bwd = dataclasses.replace(
     d_out,
     qpos=d.qpos,
@@ -888,11 +881,48 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
   return d_bwd
 
 
+def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = None) -> diff.Recording | None:
+  if tape is None:
+    return None
+  if wp.get_device().is_capturing:
+    reasons = step_supported(m, d, d_out)
+    if reasons:
+      raise NotImplementedError(", ".join(reasons))
+  bc = get_backward_context(tape, m, d, d_out)
+  step = SavedStep(diff.snapshot(m), diff.snapshot(d), d_out, bc)
+  return diff.Recording((step,), save_outputs=_save_step_outputs)
+
+
+def _save_step_outputs(step: SavedStep):
+  step.d_out = diff.snapshot(step.d_out)
+
+
+def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
+  if tape is None:
+    return None
+  if m.opt.enableflags & EnableBit.SLEEP:
+    raise NotImplementedError("fwd_kinematics does not support sleep")
+  for _, state in diff.recorded_states(tape):
+    if isinstance(state, SavedStep) and diff.overlaps(state.d_out.xpos, d.xpos):
+      state.replay_poses = True
+  fk = SavedKinematics(diff.snapshot(m), diff.snapshot(d), get_backward_context(tape, m, d))
+  return diff.Recording((fk,))
+
+
+@diff.register_backward(
+  "step",
+  in_fields=_STEP_IN_FIELDS + _STEP_USER_FIELDS,
+  out_fields=_STEP_OUT_FIELDS + _STEP_USER_FIELDS + _KINEMATICS_OUT_FIELDS,
+  model_fields=_STEP_MODEL_FIELDS,
+  supported=step_supported,
+  record=_record_step,
+)
 @event_scope
-def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data):
+def step_backward(step: SavedStep):
   """Computes the step adjoint after support validation."""
+  m, d, d_out, bc = step.m, step.d_in, step.d_out, step.context
   _reset_backward_context(m, d_out, bc)
-  d_bwd = step_backward_scratch(m, d, d_out, bc)
+  d_bwd = step_backward_scratch(m, d, d_out, bc, replay_poses=step.replay_poses)
   if any(getattr(d_out, name).grad is not None for name in _KINEMATICS_OUT_FIELDS):
     forward_bwd.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
   else:
@@ -919,9 +949,19 @@ def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data):
       output.grad.zero_()
 
 
+@diff.register_backward(
+  "fwd_kinematics",
+  in_fields=_KINEMATICS_IN_FIELDS,
+  out_fields=_KINEMATICS_OUT_FIELDS,
+  # These fields affect inertial caches, but not the differentiated body and site poses.
+  model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
+  supported=_fwd_kinematics_supported,
+  record=_record_kinematics,
+)
 @event_scope
-def fwd_kinematics_backward(bc: BackwardContext, m: Model, d: Data):
+def fwd_kinematics_backward(fk: SavedKinematics):
   """Maps body, site and tendon cotangents to qpos and mocap inputs."""
+  m, d, bc = fk.m, fk.d_out, fk.context
   _prepare_poses(m, d, bc)
   d_bwd = dataclasses.replace(d, **bc.scratch)
   if m.ntendon or m.nflex:
@@ -933,30 +973,6 @@ def fwd_kinematics_backward(bc: BackwardContext, m: Model, d: Data):
     smooth.flex(m, d_bwd)
   forward_bwd.kinematics_backward(m, d, d_bwd, bc)
   _write_kinematics_adjoints(d, bc)
-
-
-# Preserve the smooth zero-angle derivatives of our quaternion helpers.
-wp.func_grad(math.quat_integrate)(math_bwd.adj_quat_integrate)
-wp.func_grad(math.quat_to_vel)(math_bwd.adj_quat_to_vel)
-diff.register_adjoint(
-  "step",
-  step_backward,
-  in_fields=_STEP_IN_FIELDS + _STEP_USER_FIELDS,
-  out_fields=_STEP_OUT_FIELDS + _STEP_USER_FIELDS + _KINEMATICS_OUT_FIELDS,
-  model_fields=_STEP_MODEL_FIELDS,
-  supported=step_supported,
-  context=get_backward_context,
-)
-diff.register_adjoint(
-  "fwd_kinematics",
-  fwd_kinematics_backward,
-  in_fields=_KINEMATICS_IN_FIELDS,
-  out_fields=_KINEMATICS_OUT_FIELDS,
-  # These fields affect inertial caches, but not the differentiated body and site poses.
-  model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
-  supported=_fwd_kinematics_supported,
-  context=get_backward_context,
-)
 
 
 def can_replay_step(m: Model) -> bool:
@@ -1000,4 +1016,4 @@ def _checkpoint_step(m: Model, d: Data, d_out: Data):
     forward.implicit(m, d_out)
 
 
-checkpoint_step = diff._wrap(_checkpoint_step, explicit_rule=diff.RULES["step"])
+checkpoint_step = diff._wrap(_checkpoint_step, rule_name="step")

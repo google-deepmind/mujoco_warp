@@ -103,6 +103,7 @@ def _dsinc_x(x: float) -> float:
   return (x * wp.cos(x) - wp.sin(x)) / (x * x * x)
 
 
+@wp.func_grad(math.quat_integrate)
 def adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   # smooth-form recompute: out = normalize(qn*r), qn = normalize(q), r = (cos(x), (dt/2)*sinc(x)*v)
   nq2 = wp.dot(q, q)
@@ -133,6 +134,7 @@ def adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   # NOTE: dt adjoint intentionally not propagated (opt_timestep is not a differentiated parameter)
 
 
+@wp.func_grad(math.quat_to_vel)
 def adj_quat_to_vel(quat: wp.quat, adj_ret: wp.vec3):
   axis = wp.vec3(quat[1], quat[2], quat[3])
   s2 = wp.dot(axis, axis)

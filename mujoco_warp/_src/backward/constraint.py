@@ -22,9 +22,9 @@ from mujoco_warp._src import math
 from mujoco_warp._src import solver
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.backward import model
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
-from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ConstraintState
 from mujoco_warp._src.types import ConstraintType

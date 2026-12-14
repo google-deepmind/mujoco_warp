@@ -20,6 +20,7 @@ from mujoco_warp._src import collision_gjk
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
 from mujoco_warp._src.backward import collision_gjk as collision_gjk_bwd
+from mujoco_warp._src.backward.types import CollisionBackwardContext
 from mujoco_warp._src.collision_convex import _HFIELD_CLIP
 from mujoco_warp._src.collision_convex import _HFIELD_EDGE
 from mujoco_warp._src.collision_convex import _HFIELD_FACE
@@ -45,7 +46,6 @@ from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
-from mujoco_warp._src.types import CollisionBackwardContext
 from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit

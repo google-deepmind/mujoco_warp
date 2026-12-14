@@ -25,11 +25,11 @@ from mujoco_warp._src.backward import collision_gjk as collision_gjk_bwd
 from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.math import make_frame
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
-from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ConstraintState
 from mujoco_warp._src.types import Data

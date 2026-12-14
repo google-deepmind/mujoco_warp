@@ -18,9 +18,9 @@ import warp as wp
 
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
-from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import Model
