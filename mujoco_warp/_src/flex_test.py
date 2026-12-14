@@ -15,6 +15,8 @@
 
 """Tests for flex features."""
 
+import functools
+import textwrap
 from unittest import mock
 
 import mujoco
@@ -34,6 +36,61 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import io
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
+
+
+def _reset_flex_contacts(d: mjw.Data):
+  """Poisons output contact buffers so stale fixture or zero values cannot satisfy assertions."""
+  d.nacon.fill_(-1)
+  d.contact.worldid.fill_(-1)
+  d.contact.geom.fill_(-1)
+  d.contact.elem.fill_(-1)
+  d.contact.vert.fill_(-1)
+  d.contact.dist.fill_(wp.inf)
+  d.contact.pos.fill_(wp.inf)
+  d.contact.frame.fill_(wp.inf)
+
+
+def _run_c_flex_collision(mjm: mujoco.MjModel, mjd: mujoco.MjData, qpos: np.ndarray | None = None):
+  """Runs MuJoCo C kinematics, flex update, and collision for an optional qpos configuration."""
+  if qpos is not None:
+    mjd.qpos[:] = qpos
+  mujoco.mj_kinematics(mjm, mjd)
+  mujoco.mj_flex(mjm, mjd)
+  mujoco.mj_collision(mjm, mjd)
+
+
+# TODO(team): remove once mujoco >= 4.2.0 is required.
+@functools.cache
+def _has_c_flex_dedup() -> bool:
+  """Returns True when the linked MuJoCo C library deduplicates shared-feature flex contacts."""
+  mjm = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <geom size="0.03" pos="0 0 -0.025"/>
+        <flexcomp name="f" type="direct" dim="1"
+                  point="-0.1 0 0  0 0 0  0.1 0 0" element="0 1  1 2">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+  """)
+  mjd = mujoco.MjData(mjm)
+  _run_c_flex_collision(mjm, mjd)
+  if util_pkg.check_version("mujoco>=4.2.0"):
+    assert mjd.ncon == 1, f"Expected MuJoCo >= 4.2.0 to deduplicate shared-vertex flex contacts, got {mjd.ncon}"
+  return mjd.ncon == 1
+
+
+def _free_bodies_xml(bodies: tuple[tuple[str, str], ...]) -> str:
+  """Formats properly indented free-joint inertial bodies for flex-attachment tests."""
+  return "\n".join(
+    f'          <body name="{name}">\n'
+    "            <freejoint/>\n"
+    f'            <inertial pos="{pos}" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>\n'
+    "          </body>"
+    for name, pos in bodies
+  )
+
 
 _TOLERANCE = 5e-4
 
@@ -2369,10 +2426,10 @@ class FlexCollisionTest(parameterized.TestCase):
     mujoco.mj_flex(mjm, mjd)
     mujoco.mj_collision(mjm, mjd)
 
-    # Warp deduplicates the coincident contacts on elements 2 and 3 at shared vertex 3
+    # Warp and MuJoCo >= 4.2.0 deduplicate coincident contacts on elements 2 and 3 at vertex 3
     self.assertEqual(d.nacon.numpy()[0], nworld * 1)
-    # MuJoCo detects edge collisions on both elements sharing vertex 3 (2 contacts)
-    self.assertEqual(mjd.ncon, 2)
+    # TODO(team): remove version check once mujoco >= 4.2.0 is required.
+    self.assertEqual(mjd.ncon, 1 if _has_c_flex_dedup() else 2)
 
     for w in range(nworld):
       contacts_worldid = d.contact.worldid.numpy()[: d.nacon.numpy()[0]]
@@ -3393,6 +3450,544 @@ class FlexCollisionTest(parameterized.TestCase):
       np_selected = sorted(selected)
       self.assertEqual(warp_selected, np_selected)
     self.assertTrue(checked_fps)
+
+  def _run_dedup_fixture(
+    self,
+    xml: str,
+    nworld: int,
+    *,
+    nconmax: int = 100,
+    perturb: tuple[slice | int | None, float] | None = None,
+    pose_offsets: tuple[tuple[int, float], ...] = (),
+    check_distinct: bool = True,
+  ):
+    """Builds a fixture, perturbs world 1 when nworld == 2, and runs flex collision."""
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=nconmax)
+    qpos = d.qpos.numpy().copy()
+    modified = False
+    for idx, delta in pose_offsets:
+      qpos[:, idx] += delta
+      modified = True
+    if nworld == 2 and perturb is not None:
+      idx, delta = perturb
+      if idx is None:
+        # Perturb only the target (last) flex so penetration changes across worlds
+        idx = slice(3 * int(mjm.flex_vertadr[mjm.nflex - 1]) + 2, None, 3)
+      qpos[1, idx] += delta
+      modified = True
+    if modified:
+      d.qpos.assign(qpos)
+
+    _reset_flex_contacts(d)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+    nacon = int(d.nacon.numpy()[0])
+    c_world = d.contact.worldid.numpy()[:nacon]
+    c_dist = d.contact.dist.numpy()[:nacon]
+    if nworld == 2 and check_distinct:
+      self.assertFalse(np.allclose(sorted(c_dist[c_world == 0]), sorted(c_dist[c_world == 1])))
+    return mjm, mjd, m, d, qpos, nacon, c_world, c_dist
+
+  def _assert_c_dist_parity(
+    self,
+    mjm: mujoco.MjModel,
+    mjd: mujoco.MjData,
+    qpos_w: np.ndarray,
+    warp_dists: np.ndarray,
+    *,
+    atol: float = 1e-4,
+    check_dists: bool = True,
+  ):
+    """Checks Warp contact count and sorted distances against MuJoCo C when C dedup is available."""
+    if not _has_c_flex_dedup():
+      return
+    _run_c_flex_collision(mjm, mjd, qpos_w)
+    self.assertEqual(mjd.ncon, len(warp_dists))
+    if check_dists:
+      np.testing.assert_allclose(sorted(warp_dists), sorted(mjd.contact.dist[: mjd.ncon]), atol=atol)
+
+  @parameterized.parameters(1, 2)
+  def test_aloha_cloth_contact_budget(self, nworld):
+    """Test Aloha 30x30 cloth stays within benchmark nconmax=3600 via vertex-claim dedup."""
+    # Use make_data instead of test_data.fixture: fixture runs mj_forward + put_data, which
+    # overflows nconmax=3600 on pre-dedup MuJoCo C releases emitting 5046 raw box-triangle hits.
+    mjm = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <option solver="CG" iterations="200" tolerance="1e-3" jacobian="sparse"/>
+        <worldbody>
+          <geom name="surface" type="box" size="0.61 0.37 0.1" pos="0 0 -0.1009"/>
+          <flexcomp name="towel" count="30 30 1" spacing="0.014 0.014 0.014" radius="0.003" mass=".1">
+            <edge equality="true"/>
+            <elasticity young="3e3" thickness="1e-2" damping="1e-3" elastic2d="bend"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """)
+    m = mjw.put_model(mjm)
+    d = mjw.make_data(mjm, nworld=nworld, nconmax=3600, njmax=6400)
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2::3] -= 0.0005
+      d.qpos.assign(qpos)
+
+    _reset_flex_contacts(d)
+    d.nefc.fill_(-1)
+    d.overflow.zero_()
+
+    mjw.forward(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, 900 * nworld)
+    self.assertTrue(np.all(d.nefc.numpy() <= d.njmax))
+    self.assertTrue(np.all(d.overflow.numpy() == 0))
+    if nworld == 2:
+      c_world = d.contact.worldid.numpy()[:nacon]
+      c_dist = d.contact.dist.numpy()[:nacon]
+      self.assertFalse(np.allclose(sorted(c_dist[c_world == 0]), sorted(c_dist[c_world == 1])))
+
+  def _assert_single_contact_dedup(
+    self,
+    collider: str,
+    collider_xml: str,
+    flex_xml: str,
+    nworld: int,
+    max_dist: float | None = None,
+    perturb_z: float = -0.0005,
+    xml: str | None = None,
+    qpos_slice: slice | int | None = None,
+  ):
+    """Runs a shared-feature dedup scene and asserts one contact per world."""
+    if xml is None:
+      base_colliders = {
+        "sphere": '<geom size="0.01" pos="0 0 -0.012"/>',
+        "cylinder": '<geom type="cylinder" size="0.01 0.01" pos="0 0 -0.016" euler="45 0 0"/>',
+        "ellipsoid": '<geom type="ellipsoid" size="0.01 0.01 0.01" pos="0 0 -0.012"/>',
+        "mesh": '<geom type="mesh" mesh="tip" pos="0 0 -0.002"/>',
+      }
+      collider_xml = textwrap.dedent(collider_xml or base_colliders[collider]).strip()
+      flex_xml = textwrap.dedent(flex_xml).strip()
+      asset_block = (
+        '  <asset>\n    <mesh name="tip" vertex="0 0 0  -0.02 -0.02 -0.03  0.02 -0.02 -0.03  0 0.02 -0.03"/>\n  </asset>\n'
+        if collider == "mesh"
+        else ""
+      )
+      worldbody = textwrap.indent(f"{collider_xml}\n{flex_xml}", "    ")
+      xml = f"<mujoco>\n{asset_block}  <worldbody>\n{worldbody}\n  </worldbody>\n</mujoco>\n"
+
+    mjm, mjd, _, d, qpos, nacon, c_world, c_dist = self._run_dedup_fixture(xml, nworld, perturb=(qpos_slice, perturb_z))
+    c_pos = d.contact.pos.numpy()[:nacon]
+    c_nrm = d.contact.frame.numpy()[:nacon, 0]
+    check_c = _has_c_flex_dedup()
+    for w in range(nworld):
+      mask = c_world == w
+      self.assertEqual(int(np.sum(mask)), 1)
+      if max_dist is not None:
+        self.assertLess(float(c_dist[mask][0]), max_dist)
+      if check_c:
+        _run_c_flex_collision(mjm, mjd, qpos[w])
+        self.assertEqual(mjd.ncon, 1)
+        np.testing.assert_allclose(c_dist[mask][0], mjd.contact.dist[0], atol=1e-4)
+        np.testing.assert_allclose(c_pos[mask][0], mjd.contact.pos[0], atol=1e-4)
+        # GJK/EPA normals vary tangentially by O(sqrt(ccd_tolerance)) between float32 and float64
+        analytic = int(mjm.flex_dim[mjm.nflex - 1]) <= 2 and collider in ("sphere", "capsule", "box")
+        np.testing.assert_allclose(c_nrm[mask][0], mjd.contact.frame[0, :3], atol=1e-3 if analytic else 3e-2)
+
+  @parameterized.product(
+    collider=["sphere", "capsule", "cylinder", "ellipsoid", "mesh", "flex"],
+    dim=[1, 2, 3],
+    nworld=[1, 2],
+  )
+  def test_flex_dedup_shared_vertex(self, collider, dim, nworld):
+    """Test post-narrowphase dedup emits one contact at a shared vertex across colliders."""
+    collider_xml = {
+      "capsule": '<geom type="capsule" size="0.01 0.01" pos="0 0 -0.022"/>',
+      "flex": (
+        """
+        <flexcomp name="probe" type="direct" dim="1" mass="0.1"
+                  point="-0.03 0 -0.04  0 0 -0.007  0.03 0 -0.04" element="0 1  1 2">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        """
+        if dim == 1
+        else """
+        <flexcomp name="probe" type="direct" mass="0.1"
+                  point="0 0 -0.007  -0.02 -0.02 -0.04  0.02 -0.02 -0.04  0 0.02 -0.04"
+                  element="0 1 2  0 2 3">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        """
+      ),
+    }.get(collider, "")
+    flex_xml = {
+      1: """
+        <flexcomp name="rope" count="3 1 1" spacing="0.1 0.1 0.1" dim="1" mass="0.1">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        """,
+      2: """
+        <flexcomp name="cloth" count="3 3 1" spacing="0.1 0.1 0.1" mass="0.1">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        """,
+      3: """
+        <flexcomp name="soft" count="3 3 2" spacing="0.1 0.1 0.1" pos="0 0 0.05" dim="3" mass="0.1">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        """,
+    }[dim]
+    self._assert_single_contact_dedup(collider, collider_xml, flex_xml, nworld)
+
+  @parameterized.product(
+    collider=["sphere", "capsule", "box", "cylinder", "ellipsoid", "mesh", "flex"],
+    dim=[2, 3],
+    nworld=[1, 2],
+  )
+  def test_flex_dedup_shared_edge(self, collider, dim, nworld):
+    """Test post-narrowphase dedup emits one contact at a shared interior edge across colliders."""
+    collider_xml = {
+      "capsule": '<geom type="capsule" size="0.005 0.02" pos="0 0 -0.007" euler="0 90 0"/>',
+      "box": '<geom type="box" size="0.01 0.01 0.01" pos="0 0 -0.019" euler="45 35.264 0"/>',
+      "flex": """
+        <flexcomp name="probe" type="direct" mass="0.1"
+                  point="-0.02 0 -0.007  0.02 0 -0.007  0 -0.02 -0.04  0 0.02 -0.04"
+                  element="0 1 2  0 3 1">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        """,
+    }.get(collider, "")
+    # Sloped ridge along (-0.05, -0.05, 0) -> (0.05, 0.05, 0) shared by 2 elements at (0, 0, 0)
+    flex_xml = (
+      """
+      <flexcomp name="cloth" type="direct" mass="0.1"
+                point="-0.05 -0.05 0  0.05 0.05 0  -0.05 0.05 0.03  0.05 -0.05 0.03"
+                element="0 1 2  0 3 1">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      """
+      if dim == 2
+      else """
+      <flexcomp name="soft" type="direct" dim="3" mass="0.1"
+                point="-0.05 -0.05 0  0.05 0.05 0  -0.05 0.05 0.03  0.05 -0.05 0.03  0 0 0.08"
+                element="0 1 2 4  0 3 1 4">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      """
+    )
+    self._assert_single_contact_dedup(collider, collider_xml, flex_xml, nworld)
+
+  @parameterized.product(case=("single_body", "multibody"), nworld=(1, 2))
+  def test_flex_dedup_pinned_body(self, case, nworld):
+    """Test post-narrowphase deduplication preserves shared-vertex contacts against pinned geoms."""
+    # single_body: v0 pinned to world (box0); Tri 0 is excluded, leaving Tri 1's contacts.
+    # multibody: v0 pinned to world (box0), v3 to top (box1); each unexcluded tri keeps v1/v2.
+    xml = (
+      """
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="0.5 0.5 0.05" pos="0 0 -0.052"/>
+          <flexcomp name="quad" type="direct" mass="0.1"
+                    point="0 0 0  0.1 0 0  0 0.1 0  0.1 0.1 0"
+                    element="0 1 2  1 2 3">
+            <pin id="0"/>
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+      if case == "single_body"
+      else """
+      <mujoco>
+        <worldbody>
+          <geom name="box0" type="box" size="0.5 0.5 0.05" pos="0 0 -0.052"/>
+          <body name="top">
+            <geom name="box1" type="box" size="0.5 0.5 0.05" pos="0 0 0.052"/>
+          </body>
+          <body name="b1">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0.1 0 0" mass="0.05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="b2">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0.1 0" mass="0.05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="quad" body="world b1 b2 top"
+                vertex="0 0 0  0.1 0 0  0 0.1 0  0.1 0.1 0"
+                element="0 1 2  1 2 3">
+            <contact selfcollide="none"/>
+          </flex>
+        </deformable>
+      </mujoco>
+      """
+    )
+    mjm, mjd, _, d, qpos, nacon, c_world, c_dist = self._run_dedup_fixture(xml, nworld, perturb=(slice(2, None, 3), -0.0005))
+    c_geom = d.contact.geom.numpy()[:nacon, 0]
+    nboxes = 1 if case == "single_body" else 2
+    for w in range(nworld):
+      mask = c_world == w
+      for g in range(nboxes):
+        self.assertEqual(int(np.sum(mask & (c_geom == g))), 3)
+      if case == "single_body":
+        self._assert_c_dist_parity(mjm, mjd, qpos[w], c_dist[mask], atol=1e-5)
+
+  @parameterized.product(
+    case=("1d_sphere", "1d_capsule", "1d_box", "3d_sphere", "3d_capsule"),
+    nworld=(1, 2),
+  )
+  def test_flex_dedup_deep_penetration(self, case, nworld):
+    """Test shared-vertex dedup stays exact under deep penetration (dist < -2 * elem_radius)."""
+    dim_tag, gtype = case.split("_")
+    geom_xml = {
+      "sphere": '<geom size="0.05" pos="0 0 -0.03"/>',
+      "capsule": '<geom type="capsule" size="0.05 0.02" pos="0 0 -0.03" euler="0 90 0"/>',
+      "box": '<geom type="box" size="0.5 0.5 0.05" pos="0 0 -0.03"/>',
+    }[gtype]
+    flex_xml = (
+      """
+      <flexcomp name="rod" type="direct" dim="1" mass="0.1"
+                point="-0.1 0 0.04  0 0 0  0.1 0 0.04" element="0 1  1 2">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      """
+      if dim_tag == "1d"
+      else """
+      <flexcomp name="solid" type="direct" dim="3" mass="0.1"
+                point="0 0 0  -0.1 0 0.05  0 0.1 0.05  0 -0.1 0.05  0.1 0 0.05"
+                element="0 1 2 3  0 2 4 3">
+        <contact selfcollide="none" activelayers="2"/>
+      </flexcomp>
+      """
+    )
+    self._assert_single_contact_dedup(gtype, geom_xml, flex_xml, nworld, max_dist=-0.01, perturb_z=-0.001)
+
+  @parameterized.product(
+    case=("1d_hairpin", "2d_shared_vertex"),
+    nworld=(1, 2),
+  )
+  def test_flex_dedup_self_collision(self, case, nworld):
+    """Test self-collision keeps contacts when an adjacent shared-vertex element is excluded."""
+    # 1d_hairpin: E0=(0,1) hits v2 of E2=(2,3); (E0, E1) excluded via v1, leaving (E0, E2).
+    # 2d_shared_vertex: T2=(1,5,6) hits v2 of T1=(2,3,4); (T0,T2) excluded via v1, leaving (T1,T2).
+    xml = (
+      """
+      <mujoco>
+        <worldbody>
+          <flexcomp name="rope" type="direct" dim="1" radius="0.01" mass="0.1"
+                    point="0 0 0  0.1 0 0  0.05 0.008 0  0.05 0.1 0"
+                    element="0 1  1 2  2 3">
+            <contact selfcollide="narrow"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+      if case == "1d_hairpin"
+      else """
+      <mujoco>
+        <worldbody>
+          <flexcomp name="sheet" type="direct" radius="0.01" mass="0.1"
+                    point="0 0 0  0.1 0 0  0.05 0.08 0  0.05 0.18 0  0.15 0.13 0  0.05 0.08 0.005  0.15 0.08 0.05"
+                    element="0 1 2  2 3 4  1 5 6">
+            <contact selfcollide="narrow"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    _, _, _, _, _, _, c_world, _ = self._run_dedup_fixture(xml, nworld, perturb=(7, -0.001))
+    for w in range(nworld):
+      self.assertGreaterEqual(int(np.sum(c_world == w)), 1)
+
+  @parameterized.product(pose=("flat", "bent"), gtype=("sphere", "box"), nworld=(1, 2))
+  def test_flex_dedup_box_rod(self, pose, gtype, nworld):
+    """Test 1D box-section rod merges coincident flat corners while keeping bent corners."""
+    geom_xml = (
+      '<geom size="0.02" pos="0 0 -0.028"/>' if gtype == "sphere" else '<geom type="box" size="0.5 0.5 0.02" pos="0 0 -0.028"/>'
+    )
+    xml = f"""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          {geom_xml}
+          <flexcomp name="box_rod" count="3 1 1" spacing="0.1 0.1 0.1" dim="1" mass="0.1">
+            <contact selfcollide="none"/>
+            <elasticity young="1e6" damping="0.01" section="box" sectionsize="0.01 0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    pose_offsets = ((2, 0.04), (8, 0.04)) if pose == "bent" else ()
+    mjm, mjd, _, d, qpos, nacon, c_world, c_dist = self._run_dedup_fixture(
+      xml, nworld, perturb=(slice(2, None, 3), -0.001), pose_offsets=pose_offsets
+    )
+    c_elem = d.contact.elem.numpy()[:nacon, 1]
+    expected_ncon = 1 if (pose == "flat" and gtype == "sphere") else (6 if pose == "flat" else (2 if gtype == "sphere" else 4))
+    for w in range(nworld):
+      mask = c_world == w
+      self.assertEqual(int(np.sum(mask)), expected_ncon)
+      if pose == "bent":
+        self.assertEqual(set(c_elem[mask].tolist()), {0, 1})
+      self._assert_c_dist_parity(mjm, mjd, qpos[w], c_dist[mask])
+
+  @parameterized.parameters(1, 2)
+  def test_flex_dedup_3d_shared_face(self, nworld):
+    """Test two active 3D tetrahedra retain symmetric opposite-normal contacts on a shared face."""
+    xml = """
+      <mujoco>
+        <worldbody>
+          <geom size="0.01" pos="0.03 0.03 0.0"/>
+          <flexcomp name="tets" type="direct" dim="3" mass="0.1"
+                    point="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1  0 0 -0.1" element="0 1 2 3  0 2 1 4">
+            <contact selfcollide="none" activelayers="2"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    mjm, mjd, _, d, qpos, nacon, c_world, c_dist = self._run_dedup_fixture(xml, nworld, perturb=(slice(2, None, 3), 0.001))
+    c_nrm = d.contact.frame.numpy()[:nacon, 0]
+    for w in range(nworld):
+      mask = c_world == w
+      self.assertEqual(int(np.sum(mask)), 2)
+      self.assertLess(float(np.dot(c_nrm[mask][0], c_nrm[mask][1])), -0.99)
+      self._assert_c_dist_parity(mjm, mjd, qpos[w], c_dist[mask], check_dists=False)
+
+  @parameterized.product(
+    gtype=("sphere", "capsule", "box"),
+    nworld=(1, 2),
+  )
+  def test_flex_dedup_2d_vertex_claim_order_invariance(self, gtype, nworld):
+    """Test 2D analytic vertex claims emit bit-identical geometry across element permutations."""
+    geom_xml = {
+      "sphere": '<geom size="0.03" pos="0.001 -0.002 -0.025"/>',
+      "capsule": '<geom type="capsule" size="0.02 0.03" pos="0.001 -0.002 -0.022" euler="15 80 0"/>',
+      "box": '<geom type="box" size="0.2 0.2 0.05" pos="0.001 -0.002 -0.048"/>',
+    }[gtype]
+    outputs = []
+    # permute triangle order and shared vertex 0 slot (offset from origin for float32 shift)
+    for elems in ("0 1 2  0 2 3  0 3 1", "2 3 0  3 1 0  1 2 0"):
+      xml = f"""
+        <mujoco>
+          <worldbody>
+            {geom_xml}
+            <flexcomp name="fan" type="direct" mass="0.1"
+                      point="0 0 0  0.07 0.01 0.04  -0.03 0.08 0.05  -0.06 -0.05 0.03"
+                      element="{elems}">
+              <contact selfcollide="none"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """
+      _, _, m, d, _, nacon, c_world, c_dist = self._run_dedup_fixture(xml, nworld, perturb=(slice(2, None, 3), -0.001))
+      c_pos = d.contact.pos.numpy()[:nacon]
+      c_nrm = d.contact.frame.numpy()[:nacon, 0]
+      c_elem = d.contact.elem.numpy()[:nacon, 1]
+      flex_elem = m.flex_elem.numpy().reshape(-1, 3)
+      per_world = []
+      for w in range(nworld):
+        mask = c_world == w
+        self.assertEqual(int(np.sum(mask)), 1)
+        win_verts = tuple(sorted(flex_elem[int(c_elem[mask][0])].tolist()))
+        per_world.append((c_dist[mask][0], c_pos[mask][0], c_nrm[mask][0], win_verts))
+      outputs.append(per_world)
+    for w in range(nworld):
+      np.testing.assert_array_equal(outputs[0][w][0], outputs[1][w][0])
+      np.testing.assert_array_equal(outputs[0][w][1], outputs[1][w][1])
+      np.testing.assert_array_equal(outputs[0][w][2], outputs[1][w][2])
+      self.assertEqual(outputs[0][w][3], outputs[1][w][3])
+
+  @parameterized.parameters(1, 2)
+  def test_flex_dedup_folded_cloth_and_order_invariance(self, nworld):
+    """Test 90-degree folded cloth keeps shared-edge contact identically in both element orders."""
+    results = []
+    for elems in ("0 1 2  0 3 1", "0 3 1  0 1 2"):
+      xml = f"""
+        <mujoco>
+          <worldbody>
+            <geom type="capsule" fromto="0 0.9 2 0 1 -1" size="1.0"/>
+            <flexcomp name="fold" type="direct" radius="0.01"
+                      point="-1 0 0  1 0 0  0 -1 0  0 0 1" element="{elems}">
+              <contact selfcollide="none"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """
+      mjm, mjd, _, _, qpos, _, c_world, c_dist = self._run_dedup_fixture(
+        xml, nworld, perturb=(slice(1, None, 3), 0.005), check_distinct=False
+      )
+      per_world = []
+      for w in range(nworld):
+        vals = sorted(c_dist[c_world == w].tolist())
+        self.assertGreaterEqual(len(vals), 1)
+        self._assert_c_dist_parity(mjm, mjd, qpos[w], c_dist[c_world == w])
+        per_world.append(vals)
+      results.append(per_world)
+    for w in range(nworld):
+      np.testing.assert_allclose(results[0][w], results[1][w], atol=1e-5)
+
+  @parameterized.product(anchor=("handle", "world"), nworld=(1, 2))
+  def test_flex_dedup_cross_flex_shared_bodies(self, anchor, nworld):
+    """Test separate flexes sharing a handle or world body retain shared-vertex contacts."""
+    bodies = _free_bodies_xml(
+      (
+        ("a1", "0.1 0 0"),
+        ("a2", "0.05 0.1 0"),
+        ("a3", "0.2 0.05 0"),
+        ("b1", "0.1 0 0.005"),
+        ("b2", "0.15 -0.1 0.005"),
+      )
+    )
+    xml = f"""
+      <mujoco>
+        <worldbody>
+          <body name="handle">
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+          </body>
+{bodies}
+        </worldbody>
+        <deformable>
+          <flex name="fa" radius="0.01" body="{anchor} a1 a2 a3"
+                vertex="0 0 0  0.1 0 0  0.05 0.1 0  0.2 0.05 0" element="0 1 2  1 3 2"/>
+          <flex name="fb" radius="0.01" body="{anchor} b1 b2"
+                vertex="0 0 0.05  0.1 0 0.005  0.15 -0.1 0.005" element="0 1 2"/>
+        </deformable>
+      </mujoco>
+      """
+    self._assert_single_contact_dedup("flex", "", "", nworld, perturb_z=0.001, xml=xml, qpos_slice=23)
+
+  @parameterized.parameters(1, 2)
+  def test_flex_dedup_3d_shared_face_excluded_owner(self, nworld):
+    """Test 3D shared face contact survives when the adjacent tet shares a body with the geom."""
+    bodies = _free_bodies_xml(
+      (
+        ("v0", "0 0 0"),
+        ("v1", "0.1 0 0"),
+        ("v2", "0 0.1 0"),
+        ("v4", "0.033 0.033 -0.1"),
+      )
+    )
+    xml = f"""
+      <mujoco>
+        <worldbody>
+          <body name="probe">
+            <geom size="0.01" pos="0.033 0.033 0.005"/>
+          </body>
+{bodies}
+        </worldbody>
+        <deformable>
+          <flex name="tets" dim="3" radius="0.001" body="v0 v1 v2 probe v4"
+                vertex="0 0 0  0.1 0 0  0 0.1 0  0.033 0.033 0.1  0.033 0.033 -0.1"
+                element="0 1 2 3  0 2 1 4">
+            <contact selfcollide="none" activelayers="2"/>
+          </flex>
+        </deformable>
+      </mujoco>
+      """
+    self._assert_single_contact_dedup("sphere", "", "", nworld, xml=xml, qpos_slice=slice(2, None, 7))
 
   @parameterized.parameters(1, 2)
   def test_flex_3d_plane_fps_deterministic_tie_break(self, nworld):
