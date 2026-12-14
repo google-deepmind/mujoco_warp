@@ -865,8 +865,10 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(solver._onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
     if cone == ConeType.ELLIPTIC:
-      # contacts in the middle zone of their cone, which add rows to the Hessian
-      self.assertIn(types.ConstraintState.CONE, d.efc.state.numpy())
+      # contacts in the middle zone of their cone, which add rows to the Hessian: with the small
+      # budget also among the rows whose Jacobian row is not on-chip
+      first = solver._onchip_rows(m, d)[0] if shared_bytes is not None else 0
+      self.assertIn(types.ConstraintState.CONE, d.efc.state.numpy()[:, first : d.njmax])
 
   def _solve_per_phase_and_onchip(self, m, d, tol=1e-5):
     results, ma, state = [], [], []
