@@ -137,6 +137,8 @@ class BackwardContext:
     qvel: velocity written by the integration reverse                      (nworld, nv)
     efc_force: recomputed constraint forces                                (nworld, njmax)
     efc_state: recomputed constraint states                                (nworld, njmax_pad)
+    adj_cinert: spatial inertia cotangent                            (nworld, nbody, 10)
+    adj_cfrc_body: body force cotangent                              (nworld, nbody, 6)
     adj_qpos: qpos cotangent from integration and kinematics               (nworld, nq)
     adj_qvel: qvel cotangent from integration and smooth forces            (nworld, nv)
     adj_qacc: cotangent of the acceleration that advances the state        (nworld, nv)
@@ -160,10 +162,10 @@ class BackwardContext:
     free_block: full implicit integration blocks for free bodies          (nworld, nbodyfree, 6, 6)
     qLD: factor of Q                                                       (nworld, qld_total)
     qLDiagInv: reciprocal diagonal of the Q factor                         (nworld, nv)
-    qacc_advance: Q^-1 M qacc, the acceleration that advances the state    (nworld, nv)
-    y_remap: Q^-1 adj_qacc                                                 (nworld, nv)
-    adj_qacc_root: M y_remap, the constraint solver qacc cotangent         (nworld, nv)
-    w_dir: qacc - qacc_advance                                             (nworld, nv)
+    qacc_step: Q^-1 M qacc, the acceleration that advances the state    (nworld, nv)
+    adj_efc_Ma: Q^-1 adj_qacc                                                 (nworld, nv)
+    adj_qacc_root: M adj_efc_Ma, the constraint solver qacc cotangent         (nworld, nv)
+    qacc_delta: qacc - qacc_step                                             (nworld, nv)
     damp_deriv: velocity derivative of dof and actuator damping            (nworld, nv)
     Ma: M qacc, the Euler damping solve right-hand side                    (nworld, nv)
     res_geom_xpos: geom_xpos contact residual VJP                          (nworld, ngeom, 3)
@@ -179,8 +181,6 @@ class BackwardContext:
     res_jnt_solref: jnt_solref residual VJP                                (*, njnt, mjNREF)
     res_jnt_solimp: jnt_solimp residual VJP                                (*, njnt, mjNIMP)
     smooth_children: child velocity cotangents for trees larger than a tile (nworld, nbody, 6)
-    res_body_mass: body_mass residual VJP                                  (*, nbody)
-    res_body_inertia: body_inertia residual VJP                            (*, nbody, 3)
   """
 
   solver_ctx: SolverContext | InverseContext | None = None
@@ -193,6 +193,8 @@ class BackwardContext:
   qvel: array("nworld", "nv", float) = None
   efc_force: array("nworld", "njmax", float) = None
   efc_state: array("nworld", "njmax_pad", int) = None
+  adj_cinert: wp.array = None
+  adj_cfrc_body: wp.array = None
   adj_qpos: array("nworld", "nq", float) = None
   adj_qvel: array("nworld", "nv", float) = None
   adj_qacc: array("nworld", "nv", float) = None
@@ -216,10 +218,10 @@ class BackwardContext:
   free_block: array("nworld", "nbodyfree", mat66) = None
   qLD: array("nworld", "qld_total", float) = None
   qLDiagInv: array("nworld", "nv", float) = None
-  qacc_advance: array("nworld", "nv", float) = None
-  y_remap: array("nworld", "nv", float) = None
+  qacc_step: array("nworld", "nv", float) = None
+  adj_efc_Ma: array("nworld", "nv", float) = None
   adj_qacc_root: array("nworld", "nv", float) = None
-  w_dir: array("nworld", "nv", float) = None
+  qacc_delta: array("nworld", "nv", float) = None
   damp_deriv: array("nworld", "nv", float) = None
   Ma: array("nworld", "nv", float) = None
   res_geom_xpos: array("nworld", "ngeom", wp.vec3) = None
@@ -235,8 +237,6 @@ class BackwardContext:
   res_jnt_solref: wp.array = None
   res_jnt_solimp: wp.array = None
   smooth_children: array("nworld", "nbody", wp.spatial_vector) = None
-  res_body_mass: wp.array = None
-  res_body_inertia: wp.array = None
 
 
 @dataclasses.dataclass

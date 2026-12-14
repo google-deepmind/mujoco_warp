@@ -14,6 +14,8 @@
 # ==============================================================================
 """Adjoints for rigid-body kinematics and smooth dynamics."""
 
+from math import lcm
+
 import warp as wp
 
 from mujoco_warp._src import derivative
@@ -718,6 +720,773 @@ def kinematics_qpos_vjp(
   )
 
 
+@cache_kernel
+def _xfrc_kinematics_vjp(nv: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    # A body wrench reaches every DOF on its path to the root.
+    module_options["deterministic_max_records"] = nv
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    dof_parentid: wp.array[int],
+    # Data in:
+    xfrc_applied_in: wp.array2d[wp.spatial_vector],
+    xipos_in: wp.array2d[wp.vec3],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    # In:
+    lam: wp.array2d[float],
+    # Out:
+    adj_xipos_out: wp.array2d[wp.vec3],
+    adj_subtree_com_out: wp.array2d[wp.vec3],
+    adj_cdof_out: wp.array2d[wp.spatial_vector],
+  ):
+    worldid, bodyid = wp.tid()
+    wrench = xfrc_applied_in[worldid, bodyid]
+    if wrench == wp.spatial_vector():
+      return
+    weldid = body_weldid[bodyid]
+    dofnum = body_dofnum[weldid]
+    if dofnum == 0:
+      return
+
+    # As in xfrc_accumulate, only loaded bodies need to visit their ancestor DOFs.
+    rootid = body_rootid[bodyid]
+    offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, rootid]
+    force = wp.spatial_top(wrench)
+    torque = wp.spatial_bottom(wrench) + wp.cross(offset, force)
+    offset_bar = wp.vec3()
+    dofid = body_dofadr[weldid] + dofnum - 1
+    while dofid >= 0:
+      qfrc_bar = -lam[worldid, dofid]
+      offset_bar += qfrc_bar * wp.cross(force, wp.spatial_top(cdof_in[worldid, dofid]))
+      cdof_bar = wp.spatial_vector(qfrc_bar * torque, qfrc_bar * force)
+      wp.atomic_add(adj_cdof_out, worldid, dofid, cdof_bar)
+      dofid = dof_parentid[dofid]
+    adj_xipos_out[worldid, bodyid] = adj_xipos_out[worldid, bodyid] + offset_bar
+    if adj_subtree_com_out:
+      wp.atomic_sub(adj_subtree_com_out, worldid, rootid, offset_bar)
+
+  return kernel
+
+
+def _xfrc_kinematics_backward(m: Model, d: Data, bc: BackwardContext, *, store_com: bool):
+  """Accumulates the kinematic VJP of -lam.T @ J(q).T @ xfrc_applied."""
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  wp.launch(
+    _xfrc_kinematics_vjp(m.nv if det_atomics else 0, det_atomics),
+    dim=(d.nworld, m.nbody),
+    inputs=[
+      m.body_rootid,
+      m.body_weldid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.dof_parentid,
+      d.xfrc_applied,
+      d.xipos,
+      d.subtree_com,
+      d.cdof,
+      bc.lam,
+    ],
+    outputs=[bc.adj_xipos, bc.adj_subtree_com if store_com else None, bc.adj_cdof],
+  )
+
+
+@wp.func
+def _rne_body_force(ci: vec10, cv: wp.spatial_vector, ca: wp.spatial_vector) -> wp.spatial_vector:
+  """Computes a body's spatial force from its inertia, velocity, and acceleration."""
+  return math.inert_vec(ci, ca) + math.motion_cross_force(cv, math.inert_vec(ci, cv))
+
+
+@wp.func
+def _rne_force_contract(ci: vec10, cv: wp.spatial_vector, ca: wp.spatial_vector, force_bar: wp.spatial_vector):
+  return wp.dot(_rne_body_force(ci, cv, ca), force_bar)
+
+
+@wp.func
+def _rne_contract(
+  # In:
+  ci: vec10,
+  cv: wp.spatial_vector,
+  ca: wp.spatial_vector,
+  mass_ca: wp.spatial_vector,
+  force_bar: wp.spatial_vector,
+  mass_force_bar: wp.spatial_vector,
+):
+  """One body's contribution to lambda.T @ RNE - adj_efc_Ma.T @ M @ qacc_delta."""
+  return wp.dot(_rne_body_force(ci, cv, ca), force_bar) + wp.dot(math.inert_vec(ci, mass_ca), mass_force_bar)
+
+
+def inertial_parameters(m: Model) -> tuple[wp.array, ...]:
+  """Model fields differentiated through the body's spatial inertia and inertial frame."""
+  return m.body_mass, m.body_inertia, m.body_ipos, m.body_iquat
+
+
+@wp.func
+def _cinert_contract(mass: float, inertia: wp.vec3, orientation: wp.quat, offset: wp.vec3, cinert_bar: vec10):
+  return wp.dot(smooth.inert_com(mass, inertia, math.quat_to_mat(orientation), offset), cinert_bar)
+
+
+@wp.func
+def _rne_body_inputs(
+  # Model:
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  qacc_in: wp.array2d[float],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  cdof_dot_in: wp.array2d[wp.spatial_vector],
+  # In:
+  lam: wp.array2d[float],
+  adj_efc_Ma: wp.array2d[float],
+  qacc_delta: wp.array2d[float],
+  with_mass: bool,
+  worldid: int,
+  bodyid: int,
+):
+  """Sums DOF contributions to body acceleration and force cotangents, including the mass term."""
+  ca, force_bar = wp.spatial_vector(), wp.spatial_vector()
+  mass_ca, mass_force_bar = wp.spatial_vector(), wp.spatial_vector()
+  start = body_dofadr[bodyid]
+  for dofid in range(start, start + body_dofnum[bodyid]):
+    S = cdof_in[worldid, dofid]
+    ca += cdof_dot_in[worldid, dofid] * qvel_in[worldid, dofid] + S * qacc_in[worldid, dofid]
+    force_bar += lam[worldid, dofid] * S
+    if with_mass:
+      mass_ca += qacc_delta[worldid, dofid] * S
+      mass_force_bar -= adj_efc_Ma[worldid, dofid] * S
+  return ca, force_bar, mass_ca, mass_force_bar
+
+
+@cache_kernel
+def _rne_vjp(nbody: int, with_mass: bool, store_body_grads: bool, deterministic: bool = False):
+  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    # Each lane handles at most one body in each tile.
+    module_options["deterministic_max_records"] = (nbody + tile_size - 1) // tile_size
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    nv: int,
+    opt_gravity: wp.array[wp.vec3],
+    body_parentid: wp.array[int],
+    body_rootid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_mass: wp.array2d[float],
+    body_inertia: wp.array2d[wp.vec3],
+    body_gravcomp: wp.array2d[float],
+    dof_bodyid: wp.array[int],
+    body_subtreenum: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    qacc_in: wp.array2d[float],
+    xipos_in: wp.array2d[wp.vec3],
+    xiquat_in: wp.array2d[wp.quat],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cinert_in: wp.array2d[vec10],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    cdof_dot_in: wp.array2d[wp.spatial_vector],
+    # In:
+    gravity_enabled: bool,
+    lam: wp.array2d[float],
+    adj_efc_Ma: wp.array2d[float],
+    qacc_delta: wp.array2d[float],
+    # Out:
+    res_qvel_out: wp.array2d[float],
+    adj_cdof_out: wp.array2d[wp.spatial_vector],
+    adj_cdof_dot_out: wp.array2d[wp.spatial_vector],
+    adj_cvel_out: wp.array2d[wp.spatial_vector],
+    adj_xipos_out: wp.array2d[wp.vec3],
+    adj_xiquat_out: wp.array2d[wp.quat],
+    adj_subtree_com_out: wp.array2d[wp.vec3],
+    adj_cinert_out: wp.array2d[vec10],
+    adj_cfrc_body_out: wp.array2d[wp.spatial_vector],
+  ):
+    worldid, lane = wp.tid()
+    ca_local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+    force_bar_local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+    force_tile = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+    ca_bar_tile = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+    if wp.static(with_mass):
+      mass_ca_local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+      mass_force_bar_local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+      mass_force_tile = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+      mass_ca_bar_tile = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+
+    for body_start in range(0, wp.static(nbody), wp.static(tile_size)):
+      # Explicit tile shapes also work with the CPU backend's single lane.
+      for start in range(0, wp.static(tile_size), wp.block_dim()):
+        bodyid = body_start + start + lane
+        local_ca, local_force_bar = wp.spatial_vector(), wp.spatial_vector()
+        local_mass_ca, local_mass_force_bar = wp.spatial_vector(), wp.spatial_vector()
+        if bodyid > 0 and bodyid < wp.static(nbody):
+          local_ca, local_force_bar, local_mass_ca, local_mass_force_bar = _rne_body_inputs(
+            body_dofnum,
+            body_dofadr,
+            qvel_in,
+            qacc_in,
+            cdof_in,
+            cdof_dot_in,
+            lam,
+            adj_efc_Ma,
+            qacc_delta,
+            wp.static(with_mass),
+            worldid,
+            bodyid,
+          )
+        wp.tile_assign(ca_local, wp.tile(local_ca, preserve_type=True), offset=(start,))
+        wp.tile_assign(force_bar_local, wp.tile(local_force_bar, preserve_type=True), offset=(start,))
+        if wp.static(with_mass):
+          wp.tile_assign(mass_ca_local, wp.tile(local_mass_ca, preserve_type=True), offset=(start,))
+          wp.tile_assign(mass_force_bar_local, wp.tile(local_mass_force_bar, preserve_type=True), offset=(start,))
+
+      for start in range(0, wp.static(tile_size), wp.block_dim()):
+        bodyid = body_start + start + lane
+        force, mass_force = wp.spatial_vector(), wp.spatial_vector()
+        ca_bar, mass_ca_bar = wp.spatial_vector(), wp.spatial_vector()
+        if bodyid > 0 and bodyid < wp.static(nbody):
+          ca, force_bar = wp.spatial_vector(), wp.spatial_vector()
+          mass_ca, mass_force_bar = wp.spatial_vector(), wp.spatial_vector()
+          ancestor = bodyid
+          while ancestor > 0:
+            if ancestor >= body_start:
+              ca += ca_local[ancestor - body_start]
+              force_bar += force_bar_local[ancestor - body_start]
+              if wp.static(with_mass):
+                mass_ca += mass_ca_local[ancestor - body_start]
+                mass_force_bar += mass_force_bar_local[ancestor - body_start]
+            else:
+              local_ca, local_force_bar, local_mass_ca, local_mass_force_bar = _rne_body_inputs(
+                body_dofnum,
+                body_dofadr,
+                qvel_in,
+                qacc_in,
+                cdof_in,
+                cdof_dot_in,
+                lam,
+                adj_efc_Ma,
+                qacc_delta,
+                wp.static(with_mass),
+                worldid,
+                ancestor,
+              )
+              ca += local_ca
+              force_bar += local_force_bar
+              if wp.static(with_mass):
+                mass_ca += local_mass_ca
+                mass_force_bar += local_mass_force_bar
+            ancestor = body_parentid[ancestor]
+          if gravity_enabled:
+            gravity = opt_gravity[worldid % opt_gravity.shape[0]]
+            if body_gravcomp:
+              gravity *= 1.0 - body_gravcomp[worldid % body_gravcomp.shape[0], bodyid]
+            ca -= wp.spatial_vector(0.0, 0.0, 0.0, gravity[0], gravity[1], gravity[2])
+          ci = cinert_in[worldid, bodyid]
+          cv = cvel_in[worldid, bodyid]
+          if wp.static(with_mass):
+            ci_bar, cv_bar, ca_bar, mass_ca_bar, force, mass_force = wp.grad(_rne_contract)(
+              ci, cv, ca, mass_ca, force_bar, mass_force_bar
+            )
+          else:
+            ci_bar, cv_bar, ca_bar, force = wp.grad(_rne_force_contract)(ci, cv, ca, force_bar)
+          adj_cvel_out[worldid, bodyid] = cv_bar
+          root = body_rootid[bodyid]
+          _mass_bar, _inertia_bar, orientation_bar, offset_bar, _ = wp.grad(_cinert_contract)(
+            body_mass[worldid % body_mass.shape[0], bodyid],
+            body_inertia[worldid % body_inertia.shape[0], bodyid],
+            xiquat_in[worldid, bodyid],
+            xipos_in[worldid, bodyid] - subtree_com_in[worldid, root],
+            ci_bar,
+          )
+          adj_xipos_out[worldid, bodyid] = offset_bar
+          adj_xiquat_out[worldid, bodyid] = orientation_bar
+          if adj_subtree_com_out:
+            wp.atomic_sub(adj_subtree_com_out, worldid, root, offset_bar)
+          if wp.static(store_body_grads):
+            adj_cinert_out[worldid, bodyid] = ci_bar
+            adj_cfrc_body_out[worldid, bodyid] = force_bar
+        elif bodyid == 0:
+          adj_cvel_out[worldid, 0] = wp.spatial_vector()
+          adj_xipos_out[worldid, 0] = wp.vec3()
+          adj_xiquat_out[worldid, 0] = wp.quat()
+        wp.tile_assign(force_tile, wp.tile(force, preserve_type=True), offset=(start,))
+        wp.tile_assign(ca_bar_tile, wp.tile(ca_bar, preserve_type=True), offset=(start,))
+        if wp.static(with_mass):
+          wp.tile_assign(mass_force_tile, wp.tile(mass_force, preserve_type=True), offset=(start,))
+          wp.tile_assign(mass_ca_bar_tile, wp.tile(mass_ca_bar, preserve_type=True), offset=(start,))
+
+      for dofid in range(lane, nv, wp.block_dim()):
+        bodyid = dof_bodyid[dofid]
+        acc_force, acc_ca_bar = wp.spatial_vector(), wp.spatial_vector()
+        acc_mass_force, acc_mass_ca_bar = wp.spatial_vector(), wp.spatial_vector()
+        end = wp.min(bodyid + body_subtreenum[bodyid], body_start + wp.static(tile_size))
+        for descendant in range(wp.max(bodyid, body_start), end):
+          acc_force += force_tile[descendant - body_start]
+          acc_ca_bar += ca_bar_tile[descendant - body_start]
+          if wp.static(with_mass):
+            acc_mass_force += mass_force_tile[descendant - body_start]
+            acc_mass_ca_bar += mass_ca_bar_tile[descendant - body_start]
+        qvel_bar = wp.dot(acc_ca_bar, cdof_dot_in[worldid, dofid])
+        cdof_dot_bar = qvel_in[worldid, dofid] * acc_ca_bar
+        S_bar = lam[worldid, dofid] * acc_force + qacc_in[worldid, dofid] * acc_ca_bar
+        if wp.static(with_mass):
+          S_bar += -adj_efc_Ma[worldid, dofid] * acc_mass_force + qacc_delta[worldid, dofid] * acc_mass_ca_bar
+        # The same lane owns this DOF in every tile.
+        res_qvel_out[worldid, dofid] = res_qvel_out[worldid, dofid] + qvel_bar
+        if body_start == 0:
+          adj_cdof_dot_out[worldid, dofid] = cdof_dot_bar
+          adj_cdof_out[worldid, dofid] = S_bar
+        else:
+          adj_cdof_dot_out[worldid, dofid] = adj_cdof_dot_out[worldid, dofid] + cdof_dot_bar
+          adj_cdof_out[worldid, dofid] = adj_cdof_out[worldid, dofid] + S_bar
+
+  return kernel
+
+
+@event_scope
+def _rne_backward(m: Model, d: Data, bc: BackwardContext, *, uses_velocity_solve: bool):
+  """Contract inverse dynamics with lambda, including -adj_efc_Ma.T @ M @ qacc_delta."""
+  passive = (m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER)) != (DisableBit.SPRING | DisableBit.DAMPER)
+  # Keep the original CPU reduction order for cancellation-sensitive rotations.
+  # On CUDA the centered projection avoids a separate reduction across each tree.
+  centered = d.qpos.device.is_cuda
+  store_com = bool(m.nmocap) or not centered
+  if store_com:
+    bc.adj_subtree_com.zero_()
+  block_dim = util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK)
+  wp.launch_tiled(
+    _rne_vjp(m.nbody, uses_velocity_solve, bc.adj_cinert is not None, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+    dim=d.nworld,
+    block_dim=block_dim,
+    inputs=[
+      m.nv,
+      m.opt.gravity,
+      m.body_parentid,
+      m.body_rootid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.body_mass,
+      m.body_inertia,
+      m.body_gravcomp if passive else None,
+      m.dof_bodyid,
+      m.body_subtreenum,
+      d.qvel,
+      d.qacc,
+      d.xipos,
+      d.xiquat,
+      d.subtree_com,
+      d.cdof,
+      d.cinert,
+      d.cvel,
+      d.cdof_dot,
+      not bool(m.opt.disableflags & DisableBit.GRAVITY),
+      bc.lam,
+      bc.adj_efc_Ma if uses_velocity_solve else None,
+      bc.qacc_delta if uses_velocity_solve else None,
+    ],
+    outputs=[
+      bc.res_qvel,
+      bc.adj_cdof,
+      bc.adj_cdof_dot,
+      bc.adj_cvel,
+      bc.adj_xipos,
+      bc.adj_xiquat,
+      bc.adj_subtree_com if store_com else None,
+      bc.adj_cinert,
+      bc.adj_cfrc_body,
+    ],
+  )
+  _com_vel_backward(m, d, bc)
+  _xfrc_kinematics_backward(m, d, bc, store_com=store_com)
+  # A change of spatial origin shifts both cdof and the inertias. Their contributions
+  # cancel in the force-motion pairing, including the mass term and applied wrenches.
+  kinematics_qpos_vjp(
+    m,
+    d,
+    d.qpos,
+    bc.adj_xipos,
+    bc.adj_xiquat,
+    bc.adj_cdof,
+    None if centered else bc.adj_subtree_com,
+    None if centered else bc.ceff,
+    bc.kinematic_res_dof,
+    bc.res_qpos,
+    translation_invariant=True,
+  )
+
+
+@wp.func
+def _cv_scatter(
+  # Data in:
+  qvel_in: wp.array2d[float],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  w: int,
+  j: int,
+  t: wp.spatial_vector,
+  # Out:
+  res_qvel_out: wp.array2d[float],
+  adj_cdof_out: wp.array2d[wp.spatial_vector],
+):
+  """Scatters a running velocity cotangent t to dof j's qvel residual and cdof cotangent."""
+  res_qvel_out[w, j] = res_qvel_out[w, j] + wp.dot(cdof_in[w, j], t)
+  adj_cdof_out[w, j] = adj_cdof_out[w, j] + qvel_in[w, j] * t
+
+
+@wp.func
+def _cv_scatter3(
+  # Data in:
+  qvel_in: wp.array2d[float],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  w: int,
+  dofid: int,
+  t: wp.spatial_vector,
+  # Out:
+  res_qvel_out: wp.array2d[float],
+  adj_cdof_out: wp.array2d[wp.spatial_vector],
+):
+  for axis in range(3):
+    _cv_scatter(qvel_in, cdof_in, w, dofid + 2 - axis, t, res_qvel_out, adj_cdof_out)
+
+
+@wp.func
+def _comvel_child(
+  # Model:
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  # Data in:
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  adj_cvel: wp.array2d[wp.spatial_vector],
+  adj_cdof_dot: wp.array2d[wp.spatial_vector],
+  w: int,
+  b: int,
+) -> wp.spatial_vector:
+  """Velocity cotangent passed to a parent. Free joints only occur at roots."""
+  total = wp.spatial_vector()
+  first = body_dofadr[b]
+  for i in range(first, first + body_dofnum[b]):
+    total += math.motion_cross_force(cdof_in[w, i], adj_cdof_dot[w, i])
+  return adj_cvel[w, b] + total
+
+
+@wp.kernel(enable_backward=False)
+def _comvel_children(
+  # Model:
+  body_parentid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  # Data in:
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  adj_cvel: wp.array2d[wp.spatial_vector],
+  adj_cdof_dot: wp.array2d[wp.spatial_vector],
+  # Out:
+  children_out: wp.array2d[wp.spatial_vector],
+):
+  w, b = wp.tid()
+  if body_parentid[b] > 0:
+    children_out[w, b] = _comvel_child(body_dofnum, body_dofadr, cdof_in, adj_cvel, adj_cdof_dot, w, b)
+
+
+@cache_kernel
+def _comvel_vjp(nbody: int):
+  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_parentid: wp.array[int],
+    body_jntnum: wp.array[int],
+    body_jntadr: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    jnt_type: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    body_subtreenum: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    cvel_in: wp.array2d[wp.spatial_vector],
+    # In:
+    adj_cvel: wp.array2d[wp.spatial_vector],
+    adj_cdof_dot: wp.array2d[wp.spatial_vector],
+    children: wp.array2d[wp.spatial_vector],
+    # Out:
+    res_qvel_out: wp.array2d[float],
+    adj_cdof_out: wp.array2d[wp.spatial_vector],
+  ):
+    w, lane = wp.tid()
+    if wp.static(nbody <= tile_size):
+      local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+      for start in range(0, wp.static(tile_size), wp.block_dim()):
+        b = start + lane
+        bar = wp.spatial_vector()
+        if b < wp.static(nbody) and body_parentid[b] > 0:
+          bar = _comvel_child(body_dofnum, body_dofadr, cdof_in, adj_cvel, adj_cdof_dot, w, b)
+        wp.tile_assign(local, wp.tile(bar, preserve_type=True), offset=(start,))
+
+    for b in range(lane, wp.static(nbody), wp.block_dim()):
+      njnt = body_jntnum[b]
+      if njnt == 0:
+        continue
+      # Only descendants contribute here. The reverse joint scan adds the body's own terms.
+      t = adj_cvel[w, b]
+      for child in range(b + 1, b + body_subtreenum[b]):
+        if wp.static(nbody <= tile_size):
+          t += local[child]
+        else:
+          t += children[w, child]
+      for j in range(njnt):
+        joint = body_jntadr[b] + njnt - 1 - j
+        kind = jnt_type[joint]
+        first = jnt_dofadr[joint]
+        angular = first + 3 if kind == JointType.FREE else first
+        # Rebuild the pre-joint velocity from the body's earlier DOFs (at most five).
+        # The rotational axes of a free or ball joint share this velocity.
+        u = cvel_in[w, body_parentid[b]]
+        for i in range(body_dofadr[b], angular):
+          u += cdof_in[w, i] * qvel_in[w, i]
+        if kind == JointType.FREE or kind == JointType.BALL:
+          _cv_scatter3(qvel_in, cdof_in, w, angular, t, res_qvel_out, adj_cdof_out)
+          for axis in range(3):
+            i = angular + 2 - axis
+            g = adj_cdof_dot[w, i]
+            t += math.motion_cross_force(cdof_in[w, i], g)
+            adj_cdof_out[w, i] -= math.motion_cross_force(u, g)
+          if kind == JointType.FREE:
+            _cv_scatter3(qvel_in, cdof_in, w, first, t, res_qvel_out, adj_cdof_out)
+        else:
+          _cv_scatter(qvel_in, cdof_in, w, first, t, res_qvel_out, adj_cdof_out)
+          g = adj_cdof_dot[w, first]
+          t += math.motion_cross_force(cdof_in[w, first], g)
+          adj_cdof_out[w, first] -= math.motion_cross_force(u, g)
+
+  return kernel
+
+
+def _com_vel_backward(m: Model, d: Data, bc: BackwardContext):
+  """Adds the com-velocity reverse to res_qvel and its cdof cotangent to the workspace."""
+  if m.nbody > smooth.WORLD_SUM_BLOCK:
+    wp.launch(
+      _comvel_children,
+      dim=(d.nworld, m.nbody),
+      inputs=[m.body_parentid, m.body_dofnum, m.body_dofadr, d.cdof, bc.adj_cvel, bc.adj_cdof_dot],
+      outputs=[bc.smooth_children],
+    )
+  wp.launch_tiled(
+    _comvel_vjp(m.nbody),
+    dim=d.nworld,
+    block_dim=util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
+    inputs=[
+      m.body_parentid,
+      m.body_jntnum,
+      m.body_jntadr,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.jnt_type,
+      m.jnt_dofadr,
+      m.body_subtreenum,
+      d.qvel,
+      d.cdof,
+      d.cvel,
+      bc.adj_cvel,
+      bc.adj_cdof_dot,
+      bc.smooth_children,
+    ],
+    outputs=[bc.res_qvel, bc.adj_cdof],
+  )
+
+
+@wp.func
+def _free_gyro_contract(
+  # In:
+  mass: float,
+  inertia: wp.mat33,
+  rotation: wp.mat33,
+  offset: wp.vec3,
+  velocity: wp.vec3,
+  acceleration: wp.vec3,
+  linear_bar: wp.vec3,
+  angular_bar: wp.vec3,
+  timestep: float,
+):
+  lin, rot = math.free_bias_vel_blocks(mass, rotation, inertia, offset, velocity)
+  return timestep * (wp.dot(angular_bar, rot @ acceleration) - mass * wp.dot(linear_bar, lin @ acceleration))
+
+
+@wp.func
+def _inertial_contract(
+  # In:
+  mass: float,
+  inertia: wp.vec3,
+  ipos: wp.vec3,
+  iquat: wp.quat,
+  position: wp.vec3,
+  orientation: wp.quat,
+  com: wp.vec3,
+  com_mass: float,
+  is_root: bool,
+  cinert_bar: vec10,
+  com_bar: wp.vec3,
+):
+  world_pos = position + math.rot_vec_quat(ipos, orientation)
+  world_mat = math.quat_to_mat(math.mul_quat(orientation, iquat))
+  phi = wp.dot(smooth.inert_com(mass, inertia, world_mat, world_pos - com), cinert_bar)
+  weight = mass / com_mass if com_mass >= MJ_MINVAL else float(is_root)
+  return phi + weight * wp.dot(com_bar, world_pos)
+
+
+@cache_kernel
+def _free_gyro_vjp(
+  nbody: int,
+  body_mass_grad: bool,
+  body_inertia_grad: bool,
+  body_ipos_grad: bool,
+  body_iquat_grad: bool,
+  deterministic: bool = False,
+):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    # One contribution to each parameter per body in the free subtree.
+    module_options["deterministic_max_records"] = nbody
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    body_dofadr: wp.array[int],
+    body_ipos: wp.array2d[wp.vec3],
+    body_iquat: wp.array2d[wp.quat],
+    body_mass: wp.array2d[float],
+    body_subtreemass: wp.array2d[float],
+    body_inertia: wp.array2d[wp.vec3],
+    body_subtreenum: wp.array[int],
+    body_freeadr: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    xpos_in: wp.array2d[wp.vec3],
+    xquat_in: wp.array2d[wp.quat],
+    subtree_com_in: wp.array2d[wp.vec3],
+    crb_in: wp.array2d[vec10],
+    # In:
+    qacc_step_in: wp.array2d[float],
+    adj_efc_Ma: wp.array2d[float],
+    # Out:
+    body_mass_grad_out: wp.array2d[float],
+    body_inertia_grad_out: wp.array2d[wp.vec3],
+    body_ipos_grad_out: wp.array2d[wp.vec3],
+    body_iquat_grad_out: wp.array2d[wp.quat],
+  ):
+    w, freeid = wp.tid()
+    root = body_freeadr[freeid]
+    adr = body_dofadr[root]
+    ci = crb_in[w, root]
+    inertia = wp.mat33(ci[0], ci[3], ci[4], ci[3], ci[1], ci[5], ci[4], ci[5], ci[2])
+    com = subtree_com_in[w, root]
+    gradients = wp.grad(_free_gyro_contract)(
+      ci[9],
+      inertia,
+      math.quat_to_mat(xquat_in[w, root]),
+      com - xpos_in[w, root],
+      wp.vec3(qvel_in[w, adr + 3], qvel_in[w, adr + 4], qvel_in[w, adr + 5]),
+      wp.vec3(qacc_step_in[w, adr + 3], qacc_step_in[w, adr + 4], qacc_step_in[w, adr + 5]),
+      wp.vec3(adj_efc_Ma[w, adr], adj_efc_Ma[w, adr + 1], adj_efc_Ma[w, adr + 2]),
+      wp.vec3(adj_efc_Ma[w, adr + 3], adj_efc_Ma[w, adr + 4], adj_efc_Ma[w, adr + 5]),
+      opt_timestep[w % opt_timestep.shape[0]],
+    )
+    ibar = gradients[1]
+    cinert_bar = vec10(
+      ibar[0, 0],
+      ibar[1, 1],
+      ibar[2, 2],
+      ibar[0, 1] + ibar[1, 0],
+      ibar[0, 2] + ibar[2, 0],
+      ibar[1, 2] + ibar[2, 1],
+      0.0,
+      0.0,
+      0.0,
+      gradients[0],
+    )
+    # Moving the COM also translates every body's parallel-axis inertia.
+    com_bar = gradients[3] + (ibar + wp.transpose(ibar) - 2.0 * wp.trace(ibar) * wp.identity(n=3, dtype=float)) @ wp.vec3(
+      ci[6], ci[7], ci[8]
+    )
+    com_mass = body_subtreemass[w % body_subtreemass.shape[0], root]
+    for b in range(root, root + body_subtreenum[root]):
+      values = wp.grad(_inertial_contract)(
+        body_mass[w % body_mass.shape[0], b],
+        body_inertia[w % body_inertia.shape[0], b],
+        body_ipos[w % body_ipos.shape[0], b],
+        body_iquat[w % body_iquat.shape[0], b],
+        xpos_in[w, b],
+        xquat_in[w, b],
+        com,
+        com_mass,
+        b == root,
+        cinert_bar,
+        com_bar,
+      )
+      # For Q = M + dt*D + G the direct solve contributes -adj_efc_Ma.T @ dG @ qacc_step.
+      if wp.static(body_mass_grad):
+        wp.atomic_sub(body_mass_grad_out, w % body_mass.shape[0], b, values[0])
+      if wp.static(body_inertia_grad):
+        wp.atomic_sub(body_inertia_grad_out, w % body_inertia.shape[0], b, values[1])
+      if wp.static(body_ipos_grad):
+        wp.atomic_sub(body_ipos_grad_out, w % body_ipos.shape[0], b, values[2])
+      if wp.static(body_iquat_grad):
+        wp.atomic_sub(body_iquat_grad_out, w % body_iquat.shape[0], b, values[3])
+
+  return kernel
+
+
+def free_gyro_vjp(m: Model, d: Data, qacc_step: wp.array, adj_efc_Ma: wp.array):
+  """Accumulates inertial parameter cotangents from the free-body gyroscopic matrix."""
+  params = inertial_parameters(m)
+  if not any(param.requires_grad for param in params):
+    return
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  wp.launch(
+    _free_gyro_vjp(m.nbody if det_atomics else 0, *(param.requires_grad for param in params), det_atomics),
+    dim=(d.nworld, m.body_freeadr.size),
+    inputs=[
+      m.opt.timestep,
+      m.body_dofadr,
+      m.body_ipos,
+      m.body_iquat,
+      m.body_mass,
+      m.body_subtreemass,
+      m.body_inertia,
+      m.body_subtreenum,
+      m.body_freeadr,
+      d.qvel,
+      d.xpos,
+      d.xquat,
+      d.subtree_com,
+      d.crb,
+      qacc_step,
+      adj_efc_Ma,
+    ],
+    outputs=[param.grad for param in params],
+  )
+
+
 @wp.func
 def _spring_contract(stiffness: float, poly: wp.vec2, displacement: float, force_bar: float):
   force = -displacement * util_misc._poly_force(stiffness, poly, displacement, 0)
@@ -961,7 +1730,7 @@ def _joint_forces(nv: int, single_actuator: bool, deterministic: bool = False):
   return kernel
 
 
-def joint_forces_backward(m: Model, d_in: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext):
+def _joint_forces_backward(m: Model, d_in: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext):
   """Apply spring, damping and independent servo derivatives in a single DOF pass."""
   actuator = bc.model_info.actuator if bc.model_info is not None else None
   wp.launch(
@@ -1002,7 +1771,7 @@ def joint_forces_backward(m: Model, d_in: Data, d_bwd: Data, qacc_step: wp.array
       actuator,
       bc.lam,
       qacc_step,
-      bc.y_remap,
+      bc.adj_efc_Ma,
     ],
     outputs=[
       m.qpos_spring.grad,
@@ -1017,614 +1786,196 @@ def joint_forces_backward(m: Model, d_in: Data, d_bwd: Data, qacc_step: wp.array
   )
 
 
-@wp.kernel(enable_backward=False)
-def _xfrc_kinematics_vjp(
-  # Model:
-  body_rootid: wp.array[int],
-  body_weldid: wp.array[int],
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  dof_parentid: wp.array[int],
-  # Data in:
-  xfrc_applied_in: wp.array2d[wp.spatial_vector],
-  xipos_in: wp.array2d[wp.vec3],
-  subtree_com_in: wp.array2d[wp.vec3],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # In:
-  lam: wp.array2d[float],
-  # Out:
-  adj_xipos_out: wp.array2d[wp.vec3],
-  adj_subtree_com_out: wp.array2d[wp.vec3],
-  adj_cdof_out: wp.array2d[wp.spatial_vector],
-):
-  worldid, bodyid = wp.tid()
-  wrench = xfrc_applied_in[worldid, bodyid]
-  if wrench == wp.spatial_vector():
-    return
-  weldid = body_weldid[bodyid]
-  dofnum = body_dofnum[weldid]
-  if dofnum == 0:
-    return
-
-  # As in xfrc_accumulate, only loaded bodies need to visit their ancestor DOFs.
-  rootid = body_rootid[bodyid]
-  offset = xipos_in[worldid, bodyid] - subtree_com_in[worldid, rootid]
-  force = wp.spatial_top(wrench)
-  torque = wp.spatial_bottom(wrench) + wp.cross(offset, force)
-  offset_bar = wp.vec3()
-  dofid = body_dofadr[weldid] + dofnum - 1
-  while dofid >= 0:
-    qfrc_bar = -lam[worldid, dofid]
-    offset_bar += qfrc_bar * wp.cross(force, wp.spatial_top(cdof_in[worldid, dofid]))
-    cdof_bar = wp.spatial_vector(qfrc_bar * torque, qfrc_bar * force)
-    wp.atomic_add(adj_cdof_out, worldid, dofid, cdof_bar)  # kernel_analyzer: ignore[atomic]
-    dofid = dof_parentid[dofid]
-  adj_xipos_out[worldid, bodyid] += offset_bar
-  if adj_subtree_com_out:
-    wp.atomic_sub(adj_subtree_com_out, worldid, rootid, offset_bar)  # kernel_analyzer: ignore[atomic]
-
-
-def xfrc_kinematics_backward(
-  m: Model, d: Data, lam: wp.array2d, xfrc_applied: wp.array2d, bc: BackwardContext, *, store_com: bool = True
-):
-  """Accumulates the kinematic VJP of -lam.T @ J(q).T @ xfrc_applied."""
-  wp.launch(
-    _xfrc_kinematics_vjp,
-    dim=(d.nworld, m.nbody),
-    inputs=[
-      m.body_rootid,
-      m.body_weldid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.dof_parentid,
-      xfrc_applied,
-      d.xipos,
-      d.subtree_com,
-      d.cdof,
-      lam,
-    ],
-    outputs=[bc.adj_xipos, bc.adj_subtree_com if store_com else None, bc.adj_cdof],
-  )
-
-
 @wp.func
-def _rne_body_force(ci: vec10, cv: wp.spatial_vector, ca: wp.spatial_vector) -> wp.spatial_vector:
-  """Computes a body's spatial force from its inertia, velocity, and acceleration."""
-  return math.inert_vec(ci, ca) + math.motion_cross_force(cv, math.inert_vec(ci, cv))
-
-
-@wp.func
-def _rne_force_contract(ci: vec10, cv: wp.spatial_vector, ca: wp.spatial_vector, force_bar: wp.spatial_vector):
-  return wp.dot(_rne_body_force(ci, cv, ca), force_bar)
-
-
-@wp.func
-def _rne_contract(
-  # In:
-  ci: vec10,
-  cv: wp.spatial_vector,
-  ca: wp.spatial_vector,
-  mass_ca: wp.spatial_vector,
-  force_bar: wp.spatial_vector,
-  mass_force_bar: wp.spatial_vector,
-):
-  return wp.dot(_rne_body_force(ci, cv, ca), force_bar) + wp.dot(math.inert_vec(ci, mass_ca), mass_force_bar)
-
-
-@wp.func
-def _cinert_contract(mass: float, inertia: wp.vec3, orientation: wp.quat, offset: wp.vec3, cinert_bar: vec10):
-  return wp.dot(smooth.inert_com(mass, inertia, math.quat_to_mat(orientation), offset), cinert_bar)
-
-
-@wp.func
-def _rne_body_inputs(
-  # Model:
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  cdof_dot_in: wp.array2d[wp.spatial_vector],
-  # In:
-  lam: wp.array2d[float],
-  mass_y: wp.array2d[float],
-  mass_w: wp.array2d[float],
-  with_mass: bool,
-  worldid: int,
-  bodyid: int,
-):
-  """Sums DOF contributions to body acceleration and force cotangents, including the mass term."""
-  ca, force_bar = wp.spatial_vector(), wp.spatial_vector()
-  mass_ca, mass_force_bar = wp.spatial_vector(), wp.spatial_vector()
-  start = body_dofadr[bodyid]
-  for i in range(start, start + body_dofnum[bodyid]):
-    S = cdof_in[worldid, i]
-    ca += cdof_dot_in[worldid, i] * qvel_in[worldid, i] + S * qacc_in[worldid, i]
-    force_bar += lam[worldid, i] * S
-    if with_mass:
-      mass_ca += mass_w[worldid, i] * S
-      mass_force_bar -= mass_y[worldid, i] * S
-  return ca, force_bar, mass_ca, mass_force_bar
+def _inertial_frame_contract(ipos: wp.vec3, iquat: wp.quat, rotation: wp.quat, pos_bar: wp.vec3, quat_bar: wp.quat):
+  phi = wp.dot(math.rot_vec_quat(ipos, rotation), pos_bar)
+  return phi + wp.dot(math.mul_quat(rotation, iquat), quat_bar)
 
 
 @cache_kernel
-def _rne_vjp(nbody: int, with_mass: bool, mass_grad: bool, inertia_grad: bool):
-  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+def _body_param_vjp(
+  body_mass_grad: bool,
+  body_inertia_grad: bool,
+  body_ipos_grad: bool,
+  body_iquat_grad: bool,
+  deterministic: bool = False,
+):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
 
-  @wp.kernel(module="unique", enable_backward=False)
+  @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
-    nv: int,
-    opt_gravity: wp.array[wp.vec3],
-    body_parentid: wp.array[int],
     body_rootid: wp.array[int],
-    body_dofnum: wp.array[int],
-    body_dofadr: wp.array[int],
+    body_weldid: wp.array[int],
+    body_ipos: wp.array2d[wp.vec3],
+    body_iquat: wp.array2d[wp.quat],
     body_mass: wp.array2d[float],
     body_inertia: wp.array2d[wp.vec3],
-    body_gravcomp: wp.array2d[float],
-    dof_bodyid: wp.array[int],
-    body_subtreenum: wp.array[int],
     # Data in:
-    qvel_in: wp.array2d[float],
-    qacc_in: wp.array2d[float],
+    xfrc_applied_in: wp.array2d[wp.spatial_vector],
+    xquat_in: wp.array2d[wp.quat],
     xipos_in: wp.array2d[wp.vec3],
     xiquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
-    cdof_in: wp.array2d[wp.spatial_vector],
-    cinert_in: wp.array2d[vec10],
-    cvel_in: wp.array2d[wp.spatial_vector],
-    cdof_dot_in: wp.array2d[wp.spatial_vector],
     # In:
-    gravity_enabled: bool,
-    lam: wp.array2d[float],
-    mass_y: wp.array2d[float],
-    mass_w: wp.array2d[float],
+    stride: int,
+    adj_cinert: wp.array2d[vec10],
+    adj_cfrc_body: wp.array2d[wp.spatial_vector],
     # Out:
-    res_qvel_out: wp.array2d[float],
-    adj_cdof_out: wp.array2d[wp.spatial_vector],
-    adj_cdof_dot_out: wp.array2d[wp.spatial_vector],
-    adj_cvel_out: wp.array2d[wp.spatial_vector],
-    adj_xipos_out: wp.array2d[wp.vec3],
-    adj_xiquat_out: wp.array2d[wp.quat],
-    adj_subtree_com_out: wp.array2d[wp.vec3],
-    res_body_mass_out: wp.array2d[float],
-    res_body_inertia_out: wp.array2d[wp.vec3],
+    body_mass_grad_out: wp.array2d[float],
+    body_inertia_grad_out: wp.array2d[wp.vec3],
+    body_ipos_grad_out: wp.array2d[wp.vec3],
+    body_iquat_grad_out: wp.array2d[wp.quat],
   ):
-    w, lane = wp.tid()
-    ca_local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-    force_bar_local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-    force_tile = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-    ca_bar_tile = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-    if wp.static(with_mass):
-      mass_ca_local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-      mass_force_bar_local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-      mass_force_tile = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-      mass_ca_bar_tile = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
+    start, b = wp.tid()
+    if body_weldid[b] == 0:
+      return
 
-    for body_start in range(0, wp.static(nbody), wp.static(tile_size)):
-      # Explicit tile shapes also work with the CPU backend's single lane.
-      for start in range(0, wp.static(tile_size), wp.block_dim()):
-        body = body_start + start + lane
-        local_ca, local_force_bar = wp.spatial_vector(), wp.spatial_vector()
-        local_mass_ca, local_mass_force_bar = wp.spatial_vector(), wp.spatial_vector()
-        if body > 0 and body < wp.static(nbody):
-          local_ca, local_force_bar, local_mass_ca, local_mass_force_bar = _rne_body_inputs(
-            body_dofnum,
-            body_dofadr,
-            qvel_in,
-            qacc_in,
-            cdof_in,
-            cdof_dot_in,
-            lam,
-            mass_y,
-            mass_w,
-            wp.static(with_mass),
-            w,
-            body,
-          )
-        wp.tile_assign(ca_local, wp.tile(local_ca, preserve_type=True), offset=(start,))
-        wp.tile_assign(force_bar_local, wp.tile(local_force_bar, preserve_type=True), offset=(start,))
-        if wp.static(with_mass):
-          wp.tile_assign(mass_ca_local, wp.tile(local_mass_ca, preserve_type=True), offset=(start,))
-          wp.tile_assign(mass_force_bar_local, wp.tile(local_mass_force_bar, preserve_type=True), offset=(start,))
+    # All worlds assigned to this thread contribute to the same model rows.
+    mass, inertia, ipos, iquat = float(0.0), wp.vec3(), wp.vec3(), wp.quat()
+    for w in range(start, adj_cinert.shape[0], stride):
+      # Changes of the common spatial origin cancel between inertia and motion.
+      offset = xipos_in[w, b] - subtree_com_in[w, body_rootid[b]]
+      mass_bar, inertia_bar, quat_bar, pos_bar, _ = wp.grad(_cinert_contract)(
+        body_mass[w % body_mass.shape[0], b],
+        body_inertia[w % body_inertia.shape[0], b],
+        xiquat_in[w, b],
+        offset,
+        adj_cinert[w, b],
+      )
+      if wp.static(body_mass_grad):
+        mass += mass_bar
+      if wp.static(body_inertia_grad):
+        inertia += inertia_bar
+      if wp.static(body_ipos_grad or body_iquat_grad):
+        # The applied force acts at the inertial origin.
+        pos_bar -= wp.cross(wp.spatial_top(xfrc_applied_in[w, b]), wp.spatial_top(adj_cfrc_body[w, b]))
+        gradients = wp.grad(_inertial_frame_contract)(
+          body_ipos[w % body_ipos.shape[0], b], body_iquat[w % body_iquat.shape[0], b], xquat_in[w, b], pos_bar, quat_bar
+        )
+        ipos += gradients[0]
+        iquat += gradients[1]
 
-      for start in range(0, wp.static(tile_size), wp.block_dim()):
-        body = body_start + start + lane
-        force, mass_force = wp.spatial_vector(), wp.spatial_vector()
-        ca_bar, mass_ca_bar = wp.spatial_vector(), wp.spatial_vector()
-        if body > 0 and body < wp.static(nbody):
-          ca, force_bar = wp.spatial_vector(), wp.spatial_vector()
-          mass_ca, mass_force_bar = wp.spatial_vector(), wp.spatial_vector()
-          b = body
-          while b > 0:
-            if b >= body_start:
-              ca += ca_local[b - body_start]
-              force_bar += force_bar_local[b - body_start]
-              if wp.static(with_mass):
-                mass_ca += mass_ca_local[b - body_start]
-                mass_force_bar += mass_force_bar_local[b - body_start]
-            else:
-              local_ca, local_force_bar, local_mass_ca, local_mass_force_bar = _rne_body_inputs(
-                body_dofnum,
-                body_dofadr,
-                qvel_in,
-                qacc_in,
-                cdof_in,
-                cdof_dot_in,
-                lam,
-                mass_y,
-                mass_w,
-                wp.static(with_mass),
-                w,
-                b,
-              )
-              ca += local_ca
-              force_bar += local_force_bar
-              if wp.static(with_mass):
-                mass_ca += local_mass_ca
-                mass_force_bar += local_mass_force_bar
-            b = body_parentid[b]
-          if gravity_enabled:
-            gravity = opt_gravity[w % opt_gravity.shape[0]]
-            if body_gravcomp:
-              gravity *= 1.0 - body_gravcomp[w % body_gravcomp.shape[0], body]
-            ca -= wp.spatial_vector(0.0, 0.0, 0.0, gravity[0], gravity[1], gravity[2])
-          ci = cinert_in[w, body]
-          cv = cvel_in[w, body]
-          if wp.static(with_mass):
-            ci_bar, cv_bar, ca_bar, mass_ca_bar, force, mass_force = wp.grad(_rne_contract)(
-              ci, cv, ca, mass_ca, force_bar, mass_force_bar
-            )
-          else:
-            ci_bar, cv_bar, ca_bar, force = wp.grad(_rne_force_contract)(ci, cv, ca, force_bar)
-          adj_cvel_out[w, body] = cv_bar
-          root = body_rootid[body]
-          mass_bar, inertia_bar, orientation_bar, offset_bar, _ = wp.grad(_cinert_contract)(
-            body_mass[w % body_mass.shape[0], body],
-            body_inertia[w % body_inertia.shape[0], body],
-            xiquat_in[w, body],
-            xipos_in[w, body] - subtree_com_in[w, root],
-            ci_bar,
-          )
-          adj_xipos_out[w, body] = offset_bar
-          adj_xiquat_out[w, body] = orientation_bar
-          if adj_subtree_com_out:
-            wp.atomic_sub(adj_subtree_com_out, w, root, offset_bar)  # kernel_analyzer: ignore[atomic]
-          if wp.static(mass_grad):
-            wp.atomic_add(res_body_mass_out, w % body_mass.shape[0], body, mass_bar)  # kernel_analyzer: ignore[atomic]
-          if wp.static(inertia_grad):
-            wp.atomic_add(res_body_inertia_out, w % body_inertia.shape[0], body, inertia_bar)  # kernel_analyzer: ignore[atomic]
-        elif body == 0:
-          adj_cvel_out[w, 0] = wp.spatial_vector()
-          adj_xipos_out[w, 0] = wp.vec3()
-          adj_xiquat_out[w, 0] = wp.quat()
-        wp.tile_assign(force_tile, wp.tile(force, preserve_type=True), offset=(start,))
-        wp.tile_assign(ca_bar_tile, wp.tile(ca_bar, preserve_type=True), offset=(start,))
-        if wp.static(with_mass):
-          wp.tile_assign(mass_force_tile, wp.tile(mass_force, preserve_type=True), offset=(start,))
-          wp.tile_assign(mass_ca_bar_tile, wp.tile(mass_ca_bar, preserve_type=True), offset=(start,))
+    if wp.static(body_mass_grad):
+      wp.atomic_sub(body_mass_grad_out, start % body_mass.shape[0], b, mass)
+    if wp.static(body_inertia_grad):
+      wp.atomic_sub(body_inertia_grad_out, start % body_inertia.shape[0], b, inertia)
+    if wp.static(body_ipos_grad):
+      wp.atomic_sub(body_ipos_grad_out, start % body_ipos.shape[0], b, ipos)
+    if wp.static(body_iquat_grad):
+      wp.atomic_sub(body_iquat_grad_out, start % body_iquat.shape[0], b, iquat)
 
-      for i in range(lane, nv, wp.block_dim()):
-        body = dof_bodyid[i]
-        acc_force, acc_ca_bar = wp.spatial_vector(), wp.spatial_vector()
-        acc_mass_force, acc_mass_ca_bar = wp.spatial_vector(), wp.spatial_vector()
-        end = wp.min(body + body_subtreenum[body], body_start + wp.static(tile_size))
-        for b in range(wp.max(body, body_start), end):
-          acc_force += force_tile[b - body_start]
-          acc_ca_bar += ca_bar_tile[b - body_start]
-          if wp.static(with_mass):
-            acc_mass_force += mass_force_tile[b - body_start]
-            acc_mass_ca_bar += mass_ca_bar_tile[b - body_start]
-        qvel_bar = wp.dot(acc_ca_bar, cdof_dot_in[w, i])
-        cdof_dot_bar = qvel_in[w, i] * acc_ca_bar
-        S_bar = lam[w, i] * acc_force + qacc_in[w, i] * acc_ca_bar
-        if wp.static(with_mass):
-          S_bar += -mass_y[w, i] * acc_mass_force + mass_w[w, i] * acc_mass_ca_bar
-        res_qvel_out[w, i] += qvel_bar
-        if body_start == 0:
-          adj_cdof_dot_out[w, i] = cdof_dot_bar
-          adj_cdof_out[w, i] = S_bar
-        else:
-          adj_cdof_dot_out[w, i] += cdof_dot_bar
-          adj_cdof_out[w, i] += S_bar
+  return kernel
+
+
+@wp.func
+def _dof_param_contract(
+  # In:
+  armature: float,
+  damping: float,
+  velocity: float,
+  qacc_val: float,
+  lam: float,
+  adj_efc_Ma: float,
+  qacc_delta: float,
+  damper_enabled: bool,
+):
+  """Contracts the smooth force and direct integration terms for one DOF."""
+  phi = armature * (lam * qacc_val - adj_efc_Ma * qacc_delta)
+  if damper_enabled:
+    phi += damping * lam * velocity
+  return phi
+
+
+@cache_kernel
+def _dof_param_vjp(deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    opt_disableflags: int,
+    dof_armature: wp.array2d[float],
+    dof_damping: wp.array2d[float],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    qacc_in: wp.array2d[float],
+    # In:
+    lam: wp.array2d[float],
+    adj_efc_Ma: wp.array2d[float],
+    qacc_delta: wp.array2d[float],
+    # Out:
+    dof_armature_grad_out: wp.array2d[float],
+    dof_damping_grad_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    # adj_efc_Ma and qacc_delta are zero without an implicit integration solve.
+    derivatives = wp.grad(_dof_param_contract)(
+      dof_armature[worldid % dof_armature.shape[0], dofid],
+      dof_damping[worldid % dof_damping.shape[0], dofid],
+      qvel_in[worldid, dofid],
+      qacc_in[worldid, dofid],
+      lam[worldid, dofid],
+      adj_efc_Ma[worldid, dofid],
+      qacc_delta[worldid, dofid],
+      (opt_disableflags & DisableBit.DAMPER) == 0,
+    )
+    # Parameter writeback subtracts the residual cotangent.
+    if dof_armature_grad_out:
+      wp.atomic_sub(dof_armature_grad_out, worldid % dof_armature.shape[0], dofid, derivatives[0])
+    if dof_damping_grad_out:
+      wp.atomic_sub(dof_damping_grad_out, worldid % dof_damping.shape[0], dofid, derivatives[1])
 
   return kernel
 
 
 @event_scope
-def rne_backward(
-  m: Model,
-  d: Data,
-  lam: wp.array2d,
-  mass_y: wp.array2d | None,
-  mass_w: wp.array2d | None,
-  res_qpos: wp.array2d,
-  res_qvel: wp.array2d,
-  bc: BackwardContext,
-  xfrc_applied: wp.array2d | None = None,
-  body_gravcomp: wp.array2d | None = None,
-  *,
-  store_com: bool = True,
-):
-  """Adds the RNE qpos and qvel VJPs with optional -mass_y.T @ M @ mass_w.
-
-  Set store_com to retain the direct COM cotangent for a subsequent mocap VJP.
-  """
-  # Keep the original CPU reduction order for cancellation-sensitive rotations.
-  # On CUDA the centered projection avoids a separate reduction across each tree.
-  centered = d.qpos.device.is_cuda
-  store_com = store_com or not centered
-  if store_com:
-    bc.adj_subtree_com.zero_()
-  mass_grad = m.body_mass.requires_grad
-  inertia_grad = m.body_inertia.requires_grad
-  if mass_grad:
-    bc.res_body_mass.zero_()
-  if inertia_grad:
-    bc.res_body_inertia.zero_()
-  block_dim = util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK)
-  wp.launch_tiled(
-    _rne_vjp(m.nbody, mass_y is not None, mass_grad, inertia_grad),
-    dim=d.nworld,
-    block_dim=block_dim,
-    inputs=[
-      m.nv,
-      m.opt.gravity,
-      m.body_parentid,
-      m.body_rootid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.body_mass,
-      m.body_inertia,
-      body_gravcomp,
-      m.dof_bodyid,
-      m.body_subtreenum,
-      d.qvel,
-      d.qacc,
-      d.xipos,
-      d.xiquat,
-      d.subtree_com,
-      d.cdof,
-      d.cinert,
-      d.cvel,
-      d.cdof_dot,
-      not bool(m.opt.disableflags & DisableBit.GRAVITY),
-      lam,
-      mass_y,
-      mass_w,
-    ],
-    outputs=[
-      res_qvel,
-      bc.adj_cdof,
-      bc.adj_cdof_dot,
-      bc.adj_cvel,
-      bc.adj_xipos,
-      bc.adj_xiquat,
-      bc.adj_subtree_com if store_com else None,
-      bc.res_body_mass if mass_grad else None,
-      bc.res_body_inertia if inertia_grad else None,
-    ],
-  )
-  comvel_backward(m, d, bc.adj_cvel, bc.adj_cdof_dot, res_qvel, bc=bc)
-  if xfrc_applied is not None:
-    xfrc_kinematics_backward(m, d, lam, xfrc_applied, bc, store_com=store_com)
-  # A change of spatial origin shifts both cdof and the inertias. Their contributions
-  # cancel in the force-motion pairing, including the mass term and applied wrenches.
-  kinematics_qpos_vjp(
-    m,
-    d,
-    d.qpos,
-    bc.adj_xipos,
-    bc.adj_xiquat,
-    bc.adj_cdof,
-    None if centered else bc.adj_subtree_com,
-    None if centered else bc.ceff,
-    bc.kinematic_res_dof,
-    res_qpos,
-    translation_invariant=True,
-  )
-
-
-# Reverse com_vel into qvel and cdof without materializing its Jacobian.
-
-
-@wp.func
-def _cv_scatter(
-  # Data in:
-  qvel_in: wp.array2d[float],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # In:
-  w: int,
-  j: int,
-  t: wp.spatial_vector,
-  # Out:
-  res_qvel_out: wp.array2d[float],
-  adj_cdof_out: wp.array2d[wp.spatial_vector],
-):
-  """Scatters a running velocity cotangent t to dof j's qvel residual and cdof cotangent."""
-  res_qvel_out[w, j] = res_qvel_out[w, j] + wp.dot(cdof_in[w, j], t)
-  adj_cdof_out[w, j] = adj_cdof_out[w, j] + qvel_in[w, j] * t
-
-
-@wp.func
-def _cv_scatter3(
-  # Data in:
-  qvel_in: wp.array2d[float],
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # In:
-  w: int,
-  dofid: int,
-  t: wp.spatial_vector,
-  # Out:
-  res_qvel_out: wp.array2d[float],
-  adj_cdof_out: wp.array2d[wp.spatial_vector],
-):
-  for axis in range(3):
-    _cv_scatter(qvel_in, cdof_in, w, dofid + 2 - axis, t, res_qvel_out, adj_cdof_out)
-
-
-@wp.func
-def _comvel_child(
-  # Model:
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  # Data in:
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # In:
-  adj_cvel: wp.array2d[wp.spatial_vector],
-  adj_cdof_dot: wp.array2d[wp.spatial_vector],
-  w: int,
-  b: int,
-) -> wp.spatial_vector:
-  """Velocity cotangent passed to a parent. Free joints only occur at roots."""
-  total = wp.spatial_vector()
-  first = body_dofadr[b]
-  for i in range(first, first + body_dofnum[b]):
-    total += math.motion_cross_force(cdof_in[w, i], adj_cdof_dot[w, i])
-  return adj_cvel[w, b] + total
-
-
-@wp.kernel(enable_backward=False)
-def _comvel_children(
-  # Model:
-  body_parentid: wp.array[int],
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  # Data in:
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # In:
-  adj_cvel: wp.array2d[wp.spatial_vector],
-  adj_cdof_dot: wp.array2d[wp.spatial_vector],
-  # Out:
-  children_out: wp.array2d[wp.spatial_vector],
-):
-  w, b = wp.tid()
-  if body_parentid[b] > 0:
-    children_out[w, b] = _comvel_child(body_dofnum, body_dofadr, cdof_in, adj_cvel, adj_cdof_dot, w, b)
-
-
-@cache_kernel
-def _comvel_vjp(nbody: int):
-  tile_size = util_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Model:
-    body_parentid: wp.array[int],
-    body_jntnum: wp.array[int],
-    body_jntadr: wp.array[int],
-    body_dofnum: wp.array[int],
-    body_dofadr: wp.array[int],
-    jnt_type: wp.array[int],
-    jnt_dofadr: wp.array[int],
-    body_subtreenum: wp.array[int],
-    # Data in:
-    qvel_in: wp.array2d[float],
-    cdof_in: wp.array2d[wp.spatial_vector],
-    cvel_in: wp.array2d[wp.spatial_vector],
-    # In:
-    adj_cvel: wp.array2d[wp.spatial_vector],
-    adj_cdof_dot: wp.array2d[wp.spatial_vector],
-    children: wp.array2d[wp.spatial_vector],
-    # Out:
-    res_qvel_out: wp.array2d[float],
-    adj_cdof_out: wp.array2d[wp.spatial_vector],
-  ):
-    w, lane = wp.tid()
-    if wp.static(nbody <= tile_size):
-      local = wp.tile_empty(shape=(wp.static(tile_size),), dtype=wp.spatial_vector, storage="shared")
-      for start in range(0, wp.static(tile_size), wp.block_dim()):
-        b = start + lane
-        bar = wp.spatial_vector()
-        if b < wp.static(nbody) and body_parentid[b] > 0:
-          bar = _comvel_child(body_dofnum, body_dofadr, cdof_in, adj_cvel, adj_cdof_dot, w, b)
-        wp.tile_assign(local, wp.tile(bar, preserve_type=True), offset=(start,))
-
-    for b in range(lane, wp.static(nbody), wp.block_dim()):
-      njnt = body_jntnum[b]
-      if njnt == 0:
-        continue
-      # Only descendants contribute here. The reverse joint scan adds the body's own terms.
-      t = adj_cvel[w, b]
-      for child in range(b + 1, b + body_subtreenum[b]):
-        if wp.static(nbody <= tile_size):
-          t += local[child]
-        else:
-          t += children[w, child]
-      for j in range(njnt):
-        joint = body_jntadr[b] + njnt - 1 - j
-        kind = jnt_type[joint]
-        first = jnt_dofadr[joint]
-        angular = first + 3 if kind == JointType.FREE else first
-        # Rebuild the pre-joint velocity from the body's earlier DOFs (at most five).
-        # The rotational axes of a free or ball joint share this velocity.
-        u = cvel_in[w, body_parentid[b]]
-        for i in range(body_dofadr[b], angular):
-          u += cdof_in[w, i] * qvel_in[w, i]
-        if kind == JointType.FREE or kind == JointType.BALL:
-          _cv_scatter3(qvel_in, cdof_in, w, angular, t, res_qvel_out, adj_cdof_out)
-          for axis in range(3):
-            i = angular + 2 - axis
-            g = adj_cdof_dot[w, i]
-            t += math.motion_cross_force(cdof_in[w, i], g)
-            adj_cdof_out[w, i] -= math.motion_cross_force(u, g)
-          if kind == JointType.FREE:
-            _cv_scatter3(qvel_in, cdof_in, w, first, t, res_qvel_out, adj_cdof_out)
-        else:
-          _cv_scatter(qvel_in, cdof_in, w, first, t, res_qvel_out, adj_cdof_out)
-          g = adj_cdof_dot[w, first]
-          t += math.motion_cross_force(cdof_in[w, first], g)
-          adj_cdof_out[w, first] -= math.motion_cross_force(u, g)
-
-  return kernel
-
-
-def comvel_backward(
-  m: Model,
-  d: Data,
-  adj_cvel: wp.array2d,
-  adj_cdof_dot: wp.array2d,
-  res_qvel: wp.array2d,
-  bc: BackwardContext | None = None,
-):
-  """Adds the com-velocity reverse to res_qvel and its cdof cotangent to the workspace."""
-  if bc is None:
-    from mujoco_warp._src.backward import context as adjoint
-
-    bc = adjoint.create_backward_context(m, d)
-    bc.adj_cdof.zero_()
-  if m.nbody > smooth.WORLD_SUM_BLOCK:
+def _smooth_params_backward(m: Model, d: Data, bc: BackwardContext):
+  """Project local RNE derivatives onto body parameters and accumulate DOF gradients."""
+  deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  if bc.adj_cinert is not None:
+    params = inertial_parameters(m)
+    # Sum up to 16 contributions locally to reduce contention on shared parameters.
+    # A multiple of every batch size preserves each field's world-to-row mapping.
+    period = lcm(*(p.shape[0] for p in params if p.requires_grad))
+    stride = max(256, (d.nworld + 15) // 16)
+    stride = min(d.nworld, ((stride + period - 1) // period) * period)
     wp.launch(
-      _comvel_children,
-      dim=(d.nworld, m.nbody),
-      inputs=[m.body_parentid, m.body_dofnum, m.body_dofadr, d.cdof, adj_cvel, adj_cdof_dot],
-      outputs=[bc.smooth_children],
+      _body_param_vjp(*(p.requires_grad for p in params), deterministic),
+      dim=(stride, m.nbody),
+      inputs=[
+        m.body_rootid,
+        m.body_weldid,
+        m.body_ipos,
+        m.body_iquat,
+        m.body_mass,
+        m.body_inertia,
+        d.xfrc_applied,
+        d.xquat,
+        d.xipos,
+        d.xiquat,
+        d.subtree_com,
+        stride,
+        bc.adj_cinert,
+        bc.adj_cfrc_body,
+      ],
+      outputs=[p.grad for p in params],
     )
-  wp.launch_tiled(
-    _comvel_vjp(m.nbody),
-    dim=d.nworld,
-    block_dim=util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
-    inputs=[
-      m.body_parentid,
-      m.body_jntnum,
-      m.body_jntadr,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.jnt_type,
-      m.jnt_dofadr,
-      m.body_subtreenum,
-      d.qvel,
-      d.cdof,
-      d.cvel,
-      adj_cvel,
-      adj_cdof_dot,
-      bc.smooth_children,
-    ],
-    outputs=[res_qvel, bc.adj_cdof],
-  )
-  return {"qvel": res_qvel, "cdof": bc.adj_cdof}
+
+  if m.dof_armature.requires_grad or m.dof_damping.requires_grad:
+    wp.launch(
+      _dof_param_vjp(deterministic),
+      dim=(d.nworld, m.nv),
+      inputs=[m.opt.disableflags, m.dof_armature, m.dof_damping, d.qvel, d.qacc, bc.lam, bc.adj_efc_Ma, bc.qacc_delta],
+      outputs=[
+        m.dof_armature.grad if m.dof_armature.requires_grad else None,
+        m.dof_damping.grad if m.dof_damping.requires_grad else None,
+      ],
+    )
 
 
 @wp.kernel(enable_backward=False)
@@ -1665,7 +2016,7 @@ def _xfrc_applied_vjp(
   adj_xfrc_applied_out[worldid, bodyid] = bar
 
 
-def applied_force_backward(m: Model, d_in: Data, d_bwd: Data, lam: wp.array):
+def _applied_force_backward(m: Model, d_in: Data, d_bwd: Data, lam: wp.array):
   """Accumulate each contribution to the original, possibly held, applied loads."""
   if d_in.qfrc_applied.requires_grad:
     wp.launch(util_bwd.accum_cols, dim=(d_bwd.nworld, m.nv), inputs=[lam], outputs=[d_in.qfrc_applied.grad])
@@ -1959,7 +2310,7 @@ def _actuator_vjp(max_moment: int, deterministic: bool = False):
   return kernel
 
 
-def actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext):
+def _actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext):
   """Differentiates actuator force, activation dynamics and the implicit velocity matrix."""
   implicitfast = m.opt.integrator == IntegratorType.IMPLICITFAST
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
@@ -2009,10 +2360,32 @@ def actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step
       d_bwd.qfrc_actuator,
       bc.lam,
       qacc_step,
-      bc.y_remap,
+      bc.adj_efc_Ma,
       d_out.act.grad,
       d_out.act_dot.grad,
       implicitfast,
     ],
     outputs=[d_out.act.grad, d_in.ctrl.grad, bc.adj_qvel, bc.adj_qpos, bc.res_ten_length, bc.res_ten_J],
   )
+
+
+def smooth_backward(
+  m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext, *, uses_velocity_solve: bool
+):
+  """Contract smooth forces and inverse dynamics with the implicit multiplier.
+
+  The integrator also contributes a direct mass derivative from
+  adj_efc_Ma.T @ M @ (qacc - qacc_step), where Q.T @ adj_efc_Ma is the integration seed.
+  The RNE reverse projects these derivatives onto qpos and qvel. If needed,
+  it also returns the local spatial inertia and force cotangents for the
+  separate projection onto model parameters.
+  """
+  _joint_forces_backward(m, d_in, d_bwd, qacc_step, bc)
+  if bc.model_info is None or bc.model_info.actuator is None:
+    _actuation_backward(m, d_in, d_out, d_bwd, qacc_step, bc)
+
+  _applied_force_backward(m, d_in, d_bwd, bc.lam)
+  _rne_backward(m, d_bwd, bc, uses_velocity_solve=uses_velocity_solve)
+  if m.nmocap:
+    kinematics_mocap_backward(m, d_bwd, bc)
+  _smooth_params_backward(m, d_bwd, bc)

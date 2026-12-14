@@ -35,7 +35,6 @@ from mujoco_warp._src.backward import collision_primitive as collision_primitive
 from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward import io as io_bwd
-from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
@@ -118,7 +117,6 @@ _FLEX_FIELDS = (
   "flex_rod_tail_loc",
   "flex_rodhinge_om0",
 )
-_PARAMS = constraint_bwd.ROW_PARAMETERS + ("body_mass", "body_inertia")
 
 
 # FK assigns the input cotangents in full. Tendons also use the pose and Jacobian reverse.
@@ -182,7 +180,10 @@ def _allocate_backward_context(m: Model, d: Data, bc: BackwardContext, *, kinema
       bc.lam = wp.empty_like(d.qvel, requires_grad=False)
     if d.naconmax:
       bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
-    for name in _PARAMS:
+    if any(p.requires_grad for p in smooth_bwd.inertial_parameters(m)):
+      bc.adj_cinert = wp.empty_like(d.cinert, requires_grad=False)
+      bc.adj_cfrc_body = wp.empty_like(d.cfrc_int, requires_grad=False)
+    for name in constraint_bwd.ROW_PARAMETERS:
       setattr(bc, "res_" + name, wp.empty_like(getattr(m, name), requires_grad=False))
 
 
@@ -221,7 +222,8 @@ def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = 
     m.opt.disableflags,
     m.opt.deterministic,
     m.opt.ccd_iterations,
-    tuple(getattr(m, name).shape for name in _PARAMS),
+    tuple((a.shape, a.requires_grad) for a in smooth_bwd.inertial_parameters(m)),
+    tuple(vars(m)[name].shape for name in constraint_bwd.ROW_PARAMETERS),
   )
   for _, state in diff.recorded_states(tape):
     if isinstance(state, (SavedStep, SavedKinematics)) and state.context.layout == key:
@@ -288,35 +290,17 @@ def _assert_step_supported(m: Model):
 
 
 @event_scope
-def smooth_params_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, bc: BackwardContext):
-  """Accumulates smooth Model parameter gradients."""
-  if m.dof_armature.requires_grad or m.dof_damping.requires_grad:
-    wp.launch(
-      model.smooth_param_vjp,
-      dim=(d.nworld, m.nv),
-      inputs=[m.opt.disableflags, m.dof_armature, m.dof_damping, d.qvel, d_bwd.qacc, lam, bc.y_remap, bc.w_dir],
-      outputs=[
-        m.dof_armature.grad if m.dof_armature.requires_grad else None,
-        m.dof_damping.grad if m.dof_damping.requires_grad else None,
-      ],
-    )
-
-
-@event_scope
 def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
   """Differentiates forward dynamics at the converged acceleration."""
   solver_bwd.solve_backward(m, d_bwd, adj_qacc, bc)
   lam = bc.lam
   constraint_bwd.constraint_backward(m, d_bwd, bc)
-  smooth_bwd.applied_force_backward(m, d, d_bwd, lam)
+  uses_velocity_solve = forward_bwd.implicit_solve(m)
+  qacc_step = bc.qacc_step if uses_velocity_solve else d_bwd.qacc
+  smooth_bwd.smooth_backward(m, d, d_out, d_bwd, qacc_step, bc, uses_velocity_solve=uses_velocity_solve)
   if m.ntendon:
-    smooth_tendon_bwd.forces_backward(m, d, d_bwd, lam, bc.adj_qvel, bc)
-  qacc_step = bc.qacc_advance if forward_bwd.implicit_solve(m) else d_bwd.qacc
-  smooth_bwd.joint_forces_backward(m, d, d_bwd, qacc_step, bc)
-  if bc.model_info.actuator is None:
-    smooth_bwd.actuation_backward(m, d, d_out, d_bwd, qacc_step, bc)
-  forward_bwd.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
-  smooth_params_backward(m, d, d_bwd, lam, bc)
+    smooth_tendon_bwd.forces_backward(m, d_bwd, qacc_step, bc)
+    smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
   if m.nflex:
     smooth_flex_bwd.backward(m, d_bwd, lam, bc)
 

@@ -631,7 +631,7 @@ def _passive_vjp(
     wp.atomic_add(spring_grad_out, w % tendon_lengthspring.shape[0], tendon, spring_grad)  # kernel_analyzer: ignore[atomic]
 
 
-def forces_backward(m: Model, d: Data, replay: Data, lam: wp.array, adj_qvel: wp.array, bc: BackwardContext):
+def forces_backward(m: Model, d: Data, qacc_step: wp.array, bc: BackwardContext):
   """Differentiates forces and the implicit velocity matrix, retaining off-tree force couplings."""
   implicitfast = m.opt.integrator == IntegratorType.IMPLICITFAST
   wp.launch(
@@ -658,18 +658,18 @@ def forces_backward(m: Model, d: Data, replay: Data, lam: wp.array, adj_qvel: wp
       m.body_is_free,
       m.M_elemid,
       d.qvel,
-      replay.ten_J,
-      replay.ten_length,
-      replay.ten_velocity,
-      lam,
-      bc.qacc_advance,
-      bc.y_remap,
+      d.ten_J,
+      d.ten_length,
+      d.ten_velocity,
+      bc.lam,
+      qacc_step,
+      bc.adj_efc_Ma,
       implicitfast,
     ],
     outputs=[
       bc.res_ten_length,
       bc.res_ten_J,
-      adj_qvel,
+      bc.adj_qvel,
       m.tendon_stiffness.grad,
       m.tendon_stiffnesspoly.grad,
       m.tendon_damping.grad,

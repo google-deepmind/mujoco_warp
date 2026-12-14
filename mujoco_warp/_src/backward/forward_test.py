@@ -140,16 +140,16 @@ class ForwardAdjointTest(parameterized.TestCase):
     smooth.solve_LD(m, d, bc.qLD, bc.qLDiagInv, expected_y, bar)
 
     bc.qLD.fill_(wp.inf)
-    bc.qacc_advance.fill_(wp.inf)
-    bc.y_remap.fill_(wp.inf)
+    bc.qacc_step.fill_(wp.inf)
+    bc.adj_efc_Ma.fill_(wp.inf)
     forward_bwd._integration_solve(m, d, rhs, bar, bc)
     if wp.get_device().is_cuda:
       with wp.ScopedCapture() as capture:
         forward_bwd._integration_solve(m, d, rhs, bar, bc)
-      bc.qacc_advance.fill_(wp.inf)
-      bc.y_remap.fill_(wp.inf)
+      bc.qacc_step.fill_(wp.inf)
+      bc.adj_efc_Ma.fill_(wp.inf)
       wp.capture_launch(capture.graph)
-    for actual, expected in ((bc.qacc_advance, expected_acc), (bc.y_remap, expected_y)):
+    for actual, expected in ((bc.qacc_step, expected_acc), (bc.adj_efc_Ma, expected_y)):
       self.assertTrue(np.isfinite(actual.numpy()).all())
       np.testing.assert_array_equal(actual.numpy(), expected.numpy())
       if nworld == 2:
