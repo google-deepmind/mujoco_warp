@@ -315,6 +315,138 @@ class SolverTest(parameterized.TestCase):
       for actual, reference in zip(arrays, expected):
         np.testing.assert_allclose(actual.numpy()[w, :count], reference[w, :count], rtol=1e-5, atol=1e-5)
 
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), njmax=(0, 8))
+  def test_stiff_damping(self, nworld, integrator, njmax):
+    """Recover the small mass term of a damped, coupled pair of sliders."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" timestep=".005" gravity="0 0 0" jacobian="sparse"/>
+        <worldbody>
+          <body>
+            <joint type="slide" damping="1"/>
+            <geom size=".02" mass=".04"/>
+            <body pos="0 0 .1">
+              <joint type="slide" damping="1"/>
+              <geom size=".02" mass=".02"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=njmax,
+      batch_sizes={"dof_damping": nworld},
+    )
+    damping = np.array([[100000, 0.2], [1, 1000000]], dtype=np.float32)[:nworld]
+    m.dof_damping.assign(damping)
+    d.qfrc_applied.fill_(1.0)
+    out = mjw.make_data(mjm, nworld=nworld, naconmax=d.naconmax, njmax=d.njmax)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+
+    mass = np.array([[0.06, 0.02], [0.02, 0.02]])
+    dt = mjm.opt.timestep
+    for w in range(nworld):
+      Q = mass + dt * np.diag(damping[w].astype(float))
+      force_grad = np.linalg.solve(Q, dt * np.ones(2))
+      np.testing.assert_allclose(d.qfrc_applied.grad.numpy()[w], force_grad, rtol=2e-5, atol=1e-10)
+      np.testing.assert_allclose(d.qvel.grad.numpy()[w], 1 - damping[w] * force_grad, rtol=1e-5, atol=1e-6)
+
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
+  def test_stiff_damping_with_friction(self, nworld, integrator):
+    """The integrated velocity seeds the active friction row through M / Q."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" timestep=".005" gravity="0 0 0" jacobian="sparse"/>
+        <worldbody>
+          <body><joint type="slide" damping="1" frictionloss="3"/><geom size=".02" mass=".02"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=1,
+      batch_sizes={"dof_damping": nworld},
+    )
+    damping = np.array([[100000.0], [1.0]], dtype=np.float32)[:nworld]
+    m.dof_damping.assign(damping)
+    d.qfrc_applied.fill_(0.1)
+    out = mjw.make_data(mjm, nworld=nworld, naconmax=d.naconmax, njmax=d.njmax)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    np.testing.assert_array_equal(out.nefc.numpy(), 1)
+    np.testing.assert_array_equal(out.efc.state.numpy()[:, 0], mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC)
+    mass = mjm.body_mass[1]
+    dt = mjm.opt.timestep
+    H = mass + out.efc.D.numpy()[:, :1]
+    Q = mass + dt * damping
+    np.testing.assert_allclose(d.qfrc_applied.grad.numpy(), dt * mass / (Q * H), rtol=1e-5, atol=1e-12)
+
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), disable_eulerdamp=(False, True))
+  def test_acceleration_cotangent(self, nworld, integrator, disable_eulerdamp):
+    """One multiplier gives both the force and parameter VJPs, plus the direct integration terms."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" timestep=".01" gravity="0 0 0"/>
+        <worldbody><body><joint type="slide" damping="8"/><geom size=".02" mass=".5"/></body></worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"dof_armature": nworld, "dof_damping": nworld},
+    )
+    if disable_eulerdamp:
+      m.opt.disableflags |= mjw.DisableBit.EULERDAMP
+      mjm.opt.disableflags |= int(mjw.DisableBit.EULERDAMP)
+    damping = np.array([[8.0], [17.0]], np.float32)[:nworld]
+    m.dof_damping.assign(damping)
+    m.dof_damping.requires_grad = True
+    m.dof_armature.requires_grad = True
+    d.qfrc_applied.fill_(1.0)
+    d.qvel.fill_(0.04)
+    out = mjw.make_data(mjm, nworld=nworld, naconmax=d.naconmax, njmax=d.njmax)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    dt = mjm.opt.timestep
+    mass = mjm.body_mass[1]
+    uses_velocity_solve = integrator == "implicitfast" or not disable_eulerdamp
+    for w in range(nworld):
+      mjm.dof_damping[0] = damping[w, 0]
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qvel[0] = 0.04
+      mjd.qfrc_applied[0] = 1.0
+      mujoco.mj_step(mjm, mjd)
+      np.testing.assert_allclose(out.qvel.numpy()[w], mjd.qvel, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(out.qacc.numpy()[w], mjd.qacc, rtol=1e-5, atol=1e-5)
+    # Here H = M and Q * a_int = M * a = force - damping * v.
+    Q = mass + (dt * damping if uses_velocity_solve else np.zeros_like(damping))
+    force = 1.0 - damping * 0.04
+    a, a_int = force / mass, force / Q
+    for direct in (0.0, 0.25):
+      tape.zero()
+      tape.backward(grads={out.qvel: wp.ones_like(out.qvel), out.qacc: wp.full_like(out.qacc, direct)})
+      lam = dt / Q + direct / mass
+      armature_grad = -lam * a
+      damping_grad = -lam * 0.04
+      if uses_velocity_solve:
+        armature_grad += dt / Q * (a - a_int)
+        damping_grad -= dt / Q * (dt * a_int)
+      actual = d.qfrc_applied.grad.numpy()
+      np.testing.assert_allclose(actual, lam, rtol=1e-5, atol=1e-6)
+      np.testing.assert_allclose(d.qvel.grad.numpy(), 1.0 - damping * lam, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(m.dof_armature.grad.numpy(), armature_grad, rtol=1e-5, atol=1e-6)
+      np.testing.assert_allclose(m.dof_damping.grad.numpy(), damping_grad, rtol=1e-5, atol=1e-6)
+      np.testing.assert_array_equal(out.qacc.grad.numpy(), 0.0)
+      if nworld == 2 and uses_velocity_solve:
+        self.assertFalse(np.allclose(*actual))
+
 
 if __name__ == "__main__":
   wp.init()

@@ -228,12 +228,12 @@ class AdjointTest(parameterized.TestCase):
         mjw.fwd_kinematics(m, d)
         (fk,) = _contexts(tape).values()
         adj_qpos = fk.adj_qpos
-        self.assertIsNone(fk.qDeriv)
+        self.assertIsNone(fk.adj_qacc_step)
       for source, target in zip(states, states[1:]):
         mjw.step(m, source, target)
       mjw.fwd_kinematics(m, states[-1])
     (bc,) = _contexts(tape).values()
-    self.assertIsNotNone(bc.qDeriv)
+    self.assertIsNotNone(bc.adj_qacc_step)
     self.assertIsNone(bc.solver_ctx)
     self.assertEqual(bc.lam.shape, d.qvel.shape)
     if kinematics_first:
@@ -632,7 +632,7 @@ class ContextTest(parameterized.TestCase):
       mjw.fwd_kinematics(m, d)
     (bc,) = _contexts(tape).values()
     self.assertIsNone(bc.solver_ctx)
-    self.assertIsNone(bc.qDeriv)
+    self.assertIsNone(bc.adj_qacc_step)
     self.assertIsNone(bc.adj_contact_pos)
     self.assertIsNone(bc.qpos)
     self.assertCountEqual(bc.scratch, ("xpos", "xquat", "xanchor", "xaxis"))
@@ -666,7 +666,7 @@ class ContextTest(parameterized.TestCase):
       mjw.fwd_kinematics(m, d)
     (bc,) = _contexts(tape).values()
     self.assertIsNone(bc.solver_ctx)
-    self.assertIsNone(bc.qDeriv)
+    self.assertIsNone(bc.adj_qacc_step)
     bc.kinematic_res_dof.fill_(wp.inf)
     bc.ceff.fill_(wp.inf)
     tape.backward(grads={d.ten_length: wp.ones_like(d.ten_length)})

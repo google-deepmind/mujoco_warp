@@ -27,15 +27,15 @@ from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
+from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import ModelInfo
+from mujoco_warp._src.backward.types import SavedIntegration
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import Data
-from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import DynType
 from mujoco_warp._src.types import GainType
-from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import TrnType
@@ -54,8 +54,8 @@ wp.set_module_options({"enable_backward": True})
 def _next_velocity3(
   # Data in:
   qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
   # In:
+  qacc_step_in: wp.array2d[float],
   worldid: int,
   dofadr: int,
   timestep: float,
@@ -64,9 +64,9 @@ def _next_velocity3(
 ) -> wp.vec3:
   """Writes and returns the next velocities of three consecutive dofs."""
   return wp.vec3(
-    forward.next_velocity(qvel_in, worldid, dofadr, timestep, qacc_in[worldid, dofadr], 1.0, qvel_out),
-    forward.next_velocity(qvel_in, worldid, dofadr + 1, timestep, qacc_in[worldid, dofadr + 1], 1.0, qvel_out),
-    forward.next_velocity(qvel_in, worldid, dofadr + 2, timestep, qacc_in[worldid, dofadr + 2], 1.0, qvel_out),
+    forward.next_velocity(qvel_in, worldid, dofadr, timestep, qacc_step_in[worldid, dofadr], 1.0, qvel_out),
+    forward.next_velocity(qvel_in, worldid, dofadr + 1, timestep, qacc_step_in[worldid, dofadr + 1], 1.0, qvel_out),
+    forward.next_velocity(qvel_in, worldid, dofadr + 2, timestep, qacc_step_in[worldid, dofadr + 2], 1.0, qvel_out),
   )
 
 
@@ -80,7 +80,8 @@ def _advance_state(
   # Data in:
   qpos_in: wp.array2d[float],
   qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
+  # In:
+  qacc_step_in: wp.array2d[float],
   # Data out:
   qpos_out: wp.array2d[float],
   qvel_out: wp.array2d[float],
@@ -95,12 +96,12 @@ def _advance_state(
   qvel_ang = wp.vec3(0.0, 0.0, 0.0)
 
   if jnttype == JointType.FREE:
-    qvel_lin = _next_velocity3(qvel_in, qacc_in, worldid, dadr, dt, qvel_out)
-    qvel_ang = _next_velocity3(qvel_in, qacc_in, worldid, dadr + 3, dt, qvel_out)
+    qvel_lin = _next_velocity3(qvel_in, qacc_step_in, worldid, dadr, dt, qvel_out)
+    qvel_ang = _next_velocity3(qvel_in, qacc_step_in, worldid, dadr + 3, dt, qvel_out)
   elif jnttype == JointType.BALL:
-    qvel_ang = _next_velocity3(qvel_in, qacc_in, worldid, dadr, dt, qvel_out)
+    qvel_ang = _next_velocity3(qvel_in, qacc_step_in, worldid, dadr, dt, qvel_out)
   else:
-    v = forward.next_velocity(qvel_in, worldid, dadr, dt, qacc_in[worldid, dadr], 1.0, qvel_out)
+    v = forward.next_velocity(qvel_in, worldid, dadr, dt, qacc_step_in[worldid, dadr], 1.0, qvel_out)
     qvel_lin = wp.vec3(v, 0.0, 0.0)
 
   forward.next_position(qpos_in, jnttype, qadr, dt, worldid, qvel_lin, qvel_ang, qpos_out)
@@ -120,10 +121,10 @@ def _implicit_free_body_backward(
   crb_in: wp.array2d[vec10],
   # In:
   free_block: wp.array2d[mat66],
-  qacc_step: wp.array2d[float],
-  adj_qacc: wp.array2d[float],
+  qacc_step_in: wp.array2d[float],
+  adj_qacc_step: wp.array2d[float],
   # Out:
-  y_out: wp.array2d[float],
+  adj_efc_Ma_out: wp.array2d[float],
   adj_qvel_out: wp.array2d[float],
   adj_dof_out: wp.array2d[float],
 ):
@@ -140,7 +141,7 @@ def _implicit_free_body_backward(
   velocity = wp.vec3(qvel_in[worldid, dofadr + 3], qvel_in[worldid, dofadr + 4], qvel_in[worldid, dofadr + 5])
   lin, rot = math.free_bias_vel_blocks(mass, R, Iw, s, velocity)
 
-  # Match forward._implicit_free_body. Fluid forces and sleep are rejected before backward.
+  # Match forward._implicit_free_body.
   A = free_block[worldid, freeid]
   for r in range(3):
     for c in range(3):
@@ -150,25 +151,317 @@ def _implicit_free_body_backward(
   factor, pivot, ok = math.lu_factor_6x6(wp.transpose(A))
   if not ok:
     return
-  qacc_bar = vec6(0.0)
+  qacc_step_bar = vec6(0.0)
   for r in range(6):
-    qacc_bar[r] = adj_qacc[worldid, dofadr + r]
-  y = math.lu_solve_6x6(factor, pivot, qacc_bar)
+    qacc_step_bar[r] = adj_qacc_step[worldid, dofadr + r]
+  Ma_bar = math.lu_solve_6x6(factor, pivot, qacc_step_bar)
   for r in range(6):
-    y_out[worldid, dofadr + r] = y[r]
+    adj_efc_Ma_out[worldid, dofadr + r] = Ma_bar[r]
 
-  y_lin = wp.vec3(y[0], y[1], y[2])
-  y_rot = wp.vec3(y[3], y[4], y[5])
-  acceleration = wp.vec3(qacc_step[worldid, dofadr + 3], qacc_step[worldid, dofadr + 4], qacc_step[worldid, dofadr + 5])
+  linear_bar = wp.vec3(Ma_bar[0], Ma_bar[1], Ma_bar[2])
+  angular_bar = wp.vec3(Ma_bar[3], Ma_bar[4], Ma_bar[5])
+  angular_acceleration = wp.vec3(
+    qacc_step_in[worldid, dofadr + 3], qacc_step_in[worldid, dofadr + 4], qacc_step_in[worldid, dofadr + 5]
+  )
   # Bias is quadratic in velocity, so d(B(v)*a)/dv = B(a).
-  lin_acc, rot_acc = math.free_bias_vel_blocks(mass, R, Iw, s, acceleration)
-  velocity_bar = dt * (mass * (wp.transpose(lin_acc) @ y_lin) - wp.transpose(rot_acc) @ y_rot)
+  lin_acc, rot_acc = math.free_bias_vel_blocks(mass, R, Iw, s, angular_acceleration)
+  velocity_bar = dt * (mass * (wp.transpose(lin_acc) @ linear_bar) - wp.transpose(rot_acc) @ angular_bar)
   # R, Iw and s rotate together for a rigid subtree. Only the linear block changes
   # in world coordinates; the angular block is invariant in the body's frame.
-  rotation_bar = wp.transpose(R) @ wp.cross(y_lin, -dt * mass * (lin @ acceleration))
+  rotation_bar = wp.transpose(R) @ wp.cross(linear_bar, -dt * mass * (lin @ angular_acceleration))
   for r in range(3):
     adj_qvel_out[worldid, dofadr + 3 + r] += velocity_bar[r]
     adj_dof_out[worldid, dofadr + 3 + r] += rotation_bar[r]
+
+
+@wp.func
+def _rotation_contract(q: wp.quat, v: wp.vec3, dt: float, seed: wp.quat):
+  return wp.dot(math.quat_integrate(q, v, dt), seed)
+
+
+@cache_kernel
+def _advance_block(nv: int, nC: int):
+  """Reverse the state update and the velocity solve within one warp."""
+  lanes = 32
+  diagonal = nC == nv
+  bordered = not diagonal and nv > lanes
+  scatter = None if diagonal else solver_bwd.scatter_mass(nC, lanes)
+  solve = solver_bwd.bordered_solve(nv) if bordered else None
+
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    cuda_max_registers=128,
+    module_options={"max_unroll": 32 if bordered else 16},
+  )
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    dof_jntid: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    M_hinit_i: wp.array[int],
+    M_mulm_rowadr: wp.array[int],
+    M_mulm_entry: wp.array[wp.uint64],
+    # Data in:
+    nefc_in: wp.array[int],
+    qpos_in: wp.array2d[float],
+    qvel_in: wp.array2d[float],
+    qacc_in: wp.array2d[float],
+    M_in: wp.array2d[float],
+    # In:
+    Q: wp.array2d[float],
+    qacc_step_in: wp.array2d[float],
+    qpos_grad: wp.array2d[float],
+    qvel_grad: wp.array2d[float],
+    # Out:
+    qacc_grad_out: wp.array2d[float],
+    res_qpos_out: wp.array2d[float],
+    res_qvel_out: wp.array2d[float],
+    adj_qpos_out: wp.array2d[float],
+    adj_qvel_out: wp.array2d[float],
+    hessian_rhs_out: wp.array2d[float],
+    adj_efc_Ma_out: wp.array2d[float],
+    delta_out: wp.array2d[float],
+  ):
+    w, lane = wp.tid()
+    dt = opt_timestep[w % opt_timestep.shape[0]]
+    if wp.static(not diagonal):
+      matrix = wp.tile_zeros((nv, nv), dtype=float, storage="shared")
+      scatter(M_colind, M_hinit_i, Q, w, lane, matrix)
+
+    # Reverse q' = integrate(q, v', dt), then v' = v + dt * a_int.
+    # Each lane owns a DOF, even across a quaternion that straddles a warp.
+    rhs = wp.tile_empty(shape=(nv,), dtype=float, storage="shared")
+    for it in range(wp.static((nv + lanes - 1) // lanes)):
+      i = lane + it * wp.static(lanes)
+      value = float(0.0)
+      if i < wp.static(nv):
+        j = dof_jntid[i]
+        kind = jnt_type[j]
+        q = jnt_qposadr[j]
+        start = jnt_dofadr[j]
+        dv = qvel_grad[w, i]
+        if kind == JointType.BALL or (kind == JointType.FREE and i >= start + 3):
+          if kind == JointType.FREE:
+            q += 3
+            start += 3
+          rot = wp.quat(qpos_in[w, q], qpos_in[w, q + 1], qpos_in[w, q + 2], qpos_in[w, q + 3])
+          seed = wp.quat(qpos_grad[w, q], qpos_grad[w, q + 1], qpos_grad[w, q + 2], qpos_grad[w, q + 3])
+          angular = wp.vec3()
+          for k in range(3):
+            angular[k] = qvel_in[w, start + k] + dt * qacc_step_in[w, start + k]
+          dq, domega, _dt, _seed = wp.grad(_rotation_contract)(rot, angular, dt, seed)
+          if i == start:
+            for k in range(4):
+              adj_qpos_out[w, q + k] = dq[k]
+              res_qpos_out[w, q + k] = 0.0
+          dv += domega[i - start]
+        else:
+          k = q + i - start
+          g = qpos_grad[w, k]
+          adj_qpos_out[w, k] = g
+          res_qpos_out[w, k] = 0.0
+          dv += dt * g
+        adj_qvel_out[w, i] = dv
+        res_qvel_out[w, i] = 0.0
+        delta_out[w, i] = qacc_in[w, i] - qacc_step_in[w, i]
+        value = dt * dv
+        if wp.static(diagonal):
+          # Like the forward compact solve, keep the sign of each diagonal.
+          # Positive velocity feedback can make Q indefinite even for one DOF.
+          value = (1.0 / Q[w, i]) * value
+      wp.tile_scatter_masked(rhs, i, value, i < wp.static(nv))
+
+    if wp.static(bordered):
+      pivots = wp.tile_empty(shape=(6, wp.static(lanes + 4)), dtype=float, storage="shared")
+      columns = wp.tile_empty(shape=(wp.static(nv - lanes), wp.static(lanes + 4)), dtype=float, storage="shared")
+      solve(matrix, rhs, lane, pivots, columns)
+    elif wp.static(not diagonal):
+      wp.tile_cholesky_inplace(matrix, fill_mode="upper")
+      wp.tile_cholesky_solve_inplace(matrix, rhs, fill_mode="upper")
+    unconstrained = not nefc_in or nefc_in[w] == 0
+    for it in range(wp.static((nv + lanes - 1) // lanes)):
+      i = lane + it * wp.static(lanes)
+      if i < wp.static(nv):
+        diag = M_rowadr[i] + M_rownnz[i] - 1
+        Ma_bar = rhs[i]
+        adj_efc_Ma_out[w, i] = Ma_bar
+        # For scalar transmissions Q - M is diagonal. Recover M @ Ma_bar from the solve.
+        # When damping dominates inertia by more than three bits, the subtraction
+        # loses precision. Gather that row of M directly from the forward layout.
+        mass = M_in[w, diag]
+        shift = Q[w, diag] - mass
+        if unconstrained:
+          # H = M. Add Ma_bar directly to lambda after solving for the direct seed.
+          qacc_bar = float(0.0)
+        elif wp.static(diagonal):
+          qacc_bar = mass * Ma_bar
+        elif wp.abs(shift) > 8.0 * mass:
+          qacc_bar = float(0.0)
+          for k in range(M_mulm_rowadr[i], M_mulm_rowadr[i + 1]):
+            col, adr = support.mul_m_indices(M_mulm_entry[k])
+            qacc_bar += M_in[w, adr] * rhs[col]
+        else:
+          qacc_bar = dt * adj_qvel_out[w, i] - shift * Ma_bar
+        hessian_rhs_out[w, i] = qacc_bar + qacc_grad_out[w, i]
+        qacc_grad_out[w, i] = 0.0
+
+  return kernel
+
+
+@wp.kernel(enable_backward=False)
+def _acceleration_seed(
+  # Data in:
+  nefc_in: wp.array[int],
+  # In:
+  uses_velocity_solve: bool,
+  # Out:
+  qacc_grad_out: wp.array2d[float],
+  hessian_rhs_out: wp.array2d[float],
+):
+  w, i = wp.tid()
+  value = qacc_grad_out[w, i]
+  if not uses_velocity_solve or (nefc_in and nefc_in[w] > 0):
+    value += hessian_rhs_out[w, i]
+  hessian_rhs_out[w, i] = value
+  qacc_grad_out[w, i] = 0.0
+
+
+def _can_tile_advance(m: Model, d: Data, integration: SavedIntegration):
+  # A compact block has no factor storage. In a mixed layout let factor_solve_i
+  # select the forward solver for each block, including signed scalar divides.
+  return (
+    d.qpos.device.is_cuda
+    and 0 < m.nv <= 40
+    and (m.nC == m.nv or m.qLD_block_total == m.Minv_block_total)
+    and integration.Q is not None
+    and integration.free_block is None
+    and not m.ntendon
+  )
+
+
+@event_scope
+def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, integration: SavedIntegration) -> wp.array:
+  """Reverse integration and return the right-hand side for the Hessian solve.
+
+  Reverse the position update into adj_qvel. An explicit velocity update
+  contributes dt * adj_qvel to the seed on the solver's qacc. For the velocity
+  system Q @ qacc_step = efc.Ma, solve Q.T @ adj_efc_Ma = dt * adj_qvel
+  and propagate M.T @ adj_efc_Ma to qacc. In worlds with no rows H = M, so
+  pass only the direct qacc seed and let solve_backward add adj_efc_Ma to lambda.
+  """
+  nworld, nv = d_bwd.nworld, m.nv
+  qacc_step = integration.qacc_step
+  if _can_tile_advance(m, d_bwd, integration):
+    wp.launch_tiled(
+      _advance_block(nv, m.nC),
+      dim=nworld,
+      block_dim=32,
+      inputs=[
+        m.opt.timestep,
+        m.jnt_type,
+        m.jnt_qposadr,
+        m.jnt_dofadr,
+        m.dof_jntid,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.M_colind,
+        m.M_hinit_i,
+        m.M_mulm_rowadr,
+        m.M_mulm_entry,
+        d_bwd.nefc if d_bwd.njmax else None,
+        d_bwd.qpos,
+        d_bwd.qvel,
+        d_bwd.qacc,
+        d_bwd.M,
+        integration.Q,
+        qacc_step,
+        d_out.qpos.grad,
+        d_out.qvel.grad,
+      ],
+      outputs=[
+        d_out.qacc.grad,
+        bc.res_qpos,
+        bc.res_qvel,
+        bc.adj_qpos,
+        bc.adj_qvel,
+        bc.adj_qacc,
+        bc.adj_efc_Ma,
+        bc.qacc_delta,
+      ],
+    )
+    return bc.adj_qacc
+
+  # Only the staged integrator accumulates into scratch. The tiled kernel
+  # initializes its outputs and consumes the acceleration seed itself.
+  io_bwd.reset(m, bc)
+
+  wp.launch(
+    _advance_state,
+    dim=(nworld, m.njnt),
+    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, d_bwd.qvel, qacc_step],
+    # next_position writes through its output array during the reverse replay.
+    outputs=[bc.qpos, bc.qvel],
+    adj_inputs=[None, None, None, None, bc.adj_qpos, bc.adj_qvel, bc.adj_qacc_step],
+    adj_outputs=[d_out.qpos.grad, d_out.qvel.grad],
+    adjoint=True,
+  )
+
+  if integration.Q is not None:
+    smooth.factor_solve_i(m, d_bwd, integration.Q, bc.qLD, bc.qLDiagInv, bc.adj_efc_Ma, bc.adj_qacc_step, store_factor=False)
+    if integration.free_block is not None:
+      wp.launch(
+        _implicit_free_body_backward,
+        dim=(nworld, m.body_freeadr.size),
+        inputs=[
+          m.opt.timestep,
+          m.body_dofadr,
+          m.body_freeadr,
+          d_bwd.qvel,
+          d_bwd.xpos,
+          d_bwd.xquat,
+          d_bwd.subtree_com,
+          d_bwd.crb,
+          integration.free_block,
+          qacc_step,
+          bc.adj_qacc_step,
+        ],
+        outputs=[bc.adj_efc_Ma, bc.adj_qvel, bc.adj_dof],
+      )
+      smooth_bwd.free_gyro_vjp(m, d_bwd, qacc_step, bc.adj_efc_Ma)
+      wp.launch(
+        smooth_bwd.dof_to_qpos,
+        dim=(nworld, m.njnt),
+        inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
+        outputs=[bc.adj_qpos],
+      )
+    if d_bwd.njmax:
+      support.mul_m(m, d_bwd, bc.adj_qacc, bc.adj_efc_Ma)
+
+    hessian_rhs = bc.adj_qacc
+    # The direct mass VJP is adj_efc_Ma.T @ dM @ (qacc - qacc_step).
+    # Position and parameter reverses consume this for both implicitfast and Euler damping.
+    wp.launch(util_bwd.sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_step], outputs=[bc.qacc_delta])
+
+  else:
+    # In the explicit update qacc_step is the solver's qacc.
+    hessian_rhs = bc.adj_qacc_step
+    # Later VJPs have no direct integration-mass contribution without a solve.
+    bc.adj_efc_Ma.zero_()
+    bc.qacc_delta.zero_()
+
+  wp.launch(
+    _acceleration_seed,
+    dim=(nworld, nv),
+    inputs=[d_bwd.nefc if d_bwd.njmax else None, integration.Q is not None],
+    outputs=[d_out.qacc.grad, hessian_rhs],
+  )
+  return hessian_rhs
 
 
 _MODEL_CACHE: dict[int, ModelInfo] = {}
@@ -274,186 +567,6 @@ def _check_parameter_layout(m: Model, info: ModelInfo):
   if unsupported:
     names = ", ".join(unsupported)
     raise NotImplementedError(f"{names} gradients require a free-body mass layout without missing couplings")
-
-
-def implicit_solve(m: Model) -> bool:
-  """Returns whether the integrator advances with Q^-1 M qacc for Q = M - dt * dforce/dqvel."""
-  if m.opt.integrator == IntegratorType.EULER:
-    return not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER))
-  if m.opt.integrator == IntegratorType.IMPLICITFAST:
-    flags = DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
-    return (m.opt.disableflags & flags) != flags
-  return False
-
-
-@cache_kernel
-def _integration_solve_block(size: int):
-  """Solves both integration systems before discarding the shared Cholesky factor."""
-  area = size * size
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # In:
-    block_elemid: wp.array[int],
-    block_dof: wp.array[int],
-    qderiv: wp.array2d[float],
-    Ma: wp.array2d[float],
-    adj_qacc: wp.array2d[float],
-    # Out:
-    qacc_step_out: wp.array2d[float],
-    y_out: wp.array2d[float],
-  ):
-    worldid, blk = wp.tid()
-    start = block_dof[blk]
-    # Match smooth._tile_cholesky_factorize_solve_block, including its unpadded gather.
-    idx = wp.tile_load(block_elemid, shape=(area,), offset=(blk * area,), storage="shared", bounds_check=False)
-    block = wp.tile_load_indexed(qderiv[worldid], idx, shape=(area,), storage="shared")
-    factor = wp.tile_reshape(block, (size, size))
-    wp.tile_cholesky_inplace(factor, fill_mode="upper")
-    # Keep each right-hand side contiguous and solve both columns in one substitution.
-    rhs = wp.tile_empty(shape=(2, size), dtype=float, storage="shared")
-    wp.tile_assign(rhs, wp.tile_load(Ma, shape=(1, size), offset=(worldid, start), bounds_check=False), offset=(0, 0))
-    wp.tile_assign(rhs, wp.tile_load(adj_qacc, shape=(1, size), offset=(worldid, start), bounds_check=False), offset=(1, 0))
-    wp.tile_cholesky_solve_inplace(factor, wp.tile_transpose(rhs), fill_mode="upper")
-    acc = wp.tile_view(rhs, shape=(1, size), offset=(0, 0))
-    y = wp.tile_view(rhs, shape=(1, size), offset=(1, 0))
-    wp.tile_store(qacc_step_out, acc, offset=(worldid, start), bounds_check=False)
-    wp.tile_store(y_out, y, offset=(worldid, start), bounds_check=False)
-
-  return kernel
-
-
-def _integration_solve(m: Model, d: Data, Ma: wp.array, adj_qacc: wp.array, bc: BackwardContext):
-  """Computes Q^-1 Ma and Q^-T adj_qacc for the symmetric integration blocks."""
-  # Scalar and sparse blocks use the stored factor as workspace across launches.
-  if bc.qLD.shape[1] > m.qLD_block_total or any(not tile.elemid.size for tile in m.M_tiles):
-    smooth.factor_solve_i(m, d, bc.qDeriv, bc.qLD, bc.qLDiagInv, bc.qacc_step, Ma, store_factor=True)
-    smooth.solve_LD(m, d, bc.qLD, bc.qLDiagInv, bc.adj_efc_Ma, adj_qacc)
-    return
-  for tile in m.M_tiles:
-    wp.launch_tiled(
-      _integration_solve_block(tile.size),
-      dim=(d.nworld, tile.adr.size),
-      inputs=[tile.elemid, tile.adr, bc.qDeriv, Ma, adj_qacc],
-      outputs=[bc.qacc_step, bc.adj_efc_Ma],
-      block_dim=m.block_dim.cholesky_factorize_solve,
-    )
-
-
-@event_scope
-def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
-  """Propagates state cotangents, using the preserved output velocity for implicit integration."""
-  Ma = d_out.efc.Ma
-  nworld, nv = d_bwd.nworld, m.nv
-  adj_qpos, adj_qvel, adj_qacc = bc.adj_qpos, bc.adj_qvel, bc.adj_qacc
-  use_implicit_solve = implicit_solve(m)
-  implicitfast = use_implicit_solve and m.opt.integrator == IntegratorType.IMPLICITFAST
-  eulerdamp = use_implicit_solve and m.opt.integrator == IntegratorType.EULER
-  qacc_step = d_bwd.qacc
-  qvel = d_bwd.qvel
-
-  if use_implicit_solve:
-    # The state VJP depends on qvel + dt*qacc only through the next velocity.
-    # Replay it at (d_out.qvel, 0) to use the recorded forward velocity.
-    qvel, qacc_step = d_out.qvel, bc.qacc_step
-    qacc_step.zero_()
-
-  wp.launch(
-    _advance_state,
-    dim=(nworld, m.njnt),
-    inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, qvel, qacc_step],
-    # next_position writes through its output array during the reverse replay.
-    outputs=[bc.qpos, bc.qvel],
-    adj_inputs=[None, None, None, None, adj_qpos, adj_qvel, adj_qacc],
-    adj_outputs=[d_out.qpos.grad, d_out.qvel.grad],
-    adjoint=True,
-  )
-
-  if implicitfast:
-    wp.launch(
-      forward._implicit_free_body_reset_m(),
-      dim=(nworld, m.body_freeadr.size),
-      inputs=[m.body_dofadr, m.body_treeid, m.M_rownnz, m.M_rowadr, m.body_freeadr, d_bwd.M, d_bwd.tree_awake],
-      outputs=[bc.qDeriv],
-    )
-  elif eulerdamp:
-    # implicitfast already includes damping in deriv_smooth_vel.
-    wp.launch(
-      forward._compute_damping_deriv(),
-      dim=(nworld, nv),
-      inputs=[
-        m.jnt_actuatorid,
-        m.dof_jntid,
-        m.dof_treeid,
-        m.dof_damping,
-        m.dof_dampingpoly,
-        m.actuator_trntype,
-        m.actuator_trnid,
-        m.actuator_damping,
-        m.actuator_dampingpoly,
-        m.actuator_gear,
-        d_bwd.qvel,
-        d_bwd.tree_awake,
-      ],
-      outputs=[bc.damp_deriv],
-    )
-
-    wp.copy(bc.qDeriv, d_bwd.M)
-    wp.launch(
-      forward._euler_damp_qfrc(),
-      dim=(nworld, nv),
-      inputs=[m.opt.timestep, m.dof_treeid, m.M_rownnz, m.M_rowadr, d_bwd.tree_awake, bc.damp_deriv],
-      outputs=[bc.qDeriv],
-    )
-    support.mul_m(m, d_bwd, bc.Ma, d_bwd.qacc)
-    Ma = bc.Ma
-
-  if use_implicit_solve:
-    _integration_solve(m, d_bwd, Ma, adj_qacc, bc)
-    if implicitfast:
-      forward.implicit_free_body(m, d_bwd, bc.free_block, Ma, qacc_step, solve=True)
-    if implicitfast:
-      wp.launch(
-        _implicit_free_body_backward,
-        dim=(nworld, m.body_freeadr.size),
-        inputs=[
-          m.opt.timestep,
-          m.body_dofadr,
-          m.body_freeadr,
-          d_bwd.qvel,
-          d_bwd.xpos,
-          d_bwd.xquat,
-          d_bwd.subtree_com,
-          d_bwd.crb,
-          bc.free_block,
-          qacc_step,
-          adj_qacc,
-        ],
-        outputs=[bc.adj_efc_Ma, adj_qvel, bc.adj_dof],
-      )
-      smooth_bwd.free_gyro_vjp(m, d_bwd, qacc_step, bc.adj_efc_Ma)
-      if m.body_freeadr.size:
-        wp.launch(
-          smooth_bwd.dof_to_qpos,
-          dim=(nworld, m.njnt),
-          inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
-          outputs=[adj_qpos],
-        )
-    support.mul_m(m, d_bwd, bc.adj_qacc_root, bc.adj_efc_Ma)
-
-    # For a_int = Q^-1 M a, the direct mass VJP is y.T @ dM @ (a - a_int).
-    # Position and parameter reverses consume this for both implicitfast and Euler damping.
-    wp.launch(util_bwd.sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_step], outputs=[bc.qacc_delta])
-
-    adj_qacc = bc.adj_qacc_root
-  else:
-    # Later VJPs have no direct integration-mass contribution without a solve.
-    bc.adj_efc_Ma.zero_()
-    bc.qacc_delta.zero_()
-
-  if d_out.qacc.grad is not None:
-    wp.launch(util_bwd.accum_cols, dim=(nworld, nv), inputs=[d_out.qacc.grad], outputs=[adj_qacc])
-  return adj_qpos, adj_qvel, adj_qacc
 
 
 @wp.kernel(enable_backward=False)

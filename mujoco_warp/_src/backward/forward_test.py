@@ -27,8 +27,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
-from mujoco_warp._src.backward import context as adjoint
-from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.types import OverflowType
 
 
@@ -112,10 +110,10 @@ class ForwardAdjointTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), layout=((7, False), (7, True), (35, False)))
   def test_integration_solve(self, nworld, layout):
-    """Two independent right-hand sides use one factor, including across multiple blocks."""
+    """The saved integration matrix Q gives the same acceleration as a fresh block solve."""
     size, mixed = layout
-    link = '<body pos=".12 0 0"><joint armature=".5"/><geom size=".04" mass=".3" contype="0" conaffinity="0"/>'
-    _, _, m, d = test_data.fixture(
+    link = '<body pos=".12 0 0"><joint armature=".5" damping=".2"/><geom size=".04" mass=".3" contype="0" conaffinity="0"/>'
+    mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
         <worldbody>
@@ -129,33 +127,122 @@ class ForwardAdjointTest(parameterized.TestCase):
       njmax=0,
       qpos_noise=0.1,
     )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     self.assertTrue(any(tile.elemid.size for tile in m.M_tiles))
     self.assertEqual(any(not tile.elemid.size for tile in m.M_tiles), mixed)
-    bc = adjoint.create_backward_context(m, d)
-    wp.copy(bc.qDeriv, d.M)
-    rng = np.random.default_rng(12)
-    rhs, bar = (wp.array(rng.normal(size=(nworld, m.nv)), dtype=float) for _ in range(2))
-    expected_acc, expected_y = wp.empty_like(rhs), wp.empty_like(bar)
-    smooth.factor_solve_i(m, d, bc.qDeriv, bc.qLD, bc.qLDiagInv, expected_acc, rhs)
-    smooth.solve_LD(m, d, bc.qLD, bc.qLDiagInv, expected_y, bar)
+    d.qvel.assign(np.random.default_rng(12).normal(size=d.qvel.shape).astype(np.float32))
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    _, step = next(diff.recorded_states(tape))
+    integration = step.integration
+    rhs = wp.clone(out.efc.Ma)
+    expected = wp.empty_like(d.qvel)
+    # An independent step may reuse any unreferenced scratch.
+    mjw.step(m, d)
+    smooth.factor_solve_i(m, d, integration.Q, d.qLD, d.qLDiagInv, expected, rhs, store_factor=False)
+    np.testing.assert_array_equal(integration.qacc_step.numpy(), expected.numpy())
+    if nworld == 2:
+      self.assertFalse(np.allclose(*expected.numpy()))
 
-    bc.qLD.fill_(wp.inf)
-    bc.qacc_step.fill_(wp.inf)
-    bc.adj_efc_Ma.fill_(wp.inf)
-    forward_bwd._integration_solve(m, d, rhs, bar, bc)
-    if wp.get_device().is_cuda:
-      with wp.ScopedCapture() as capture:
-        forward_bwd._integration_solve(m, d, rhs, bar, bc)
-      bc.qacc_step.fill_(wp.inf)
-      bc.adj_efc_Ma.fill_(wp.inf)
-      wp.capture_launch(capture.graph)
-    for actual, expected in ((bc.qacc_step, expected_acc), (bc.adj_efc_Ma, expected_y)):
-      self.assertTrue(np.isfinite(actual.numpy()).all())
-      np.testing.assert_array_equal(actual.numpy(), expected.numpy())
-      if nworld == 2:
-        self.assertFalse(np.allclose(*actual.numpy()))
-    if not mixed:
-      self.assertTrue(np.isinf(bc.qLD.numpy()).all())
+  @parameterized.product(nworld=(1, 2), nv=(33, 36, 40))
+  def test_single_block_advance(self, nworld, nv):
+    """Compare acceleration cotangents with a dense velocity solve on branched trees."""
+    link = '<body pos=".12 0 0"><joint armature=".03" damping=".4"/><geom size=".04" mass=".3" contype="0" conaffinity="0"/>'
+    branch = link * 9 + "</body>" * 9
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".005" integrator="implicitfast"/>
+        <worldbody>{link * (nv - 27)}{branch * 3}{"</body>" * (nv - 27)}</worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      qpos_noise=0.1,
+      qvel_noise=0.15,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    self.assertEqual([tile.size for tile in m.M_tiles], [nv])
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    _, step = next(diff.recorded_states(tape))
+    seed = np.random.default_rng(42).normal(size=d.qvel.shape).astype(np.float32)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    actual = step.context.adj_efc_Ma.numpy()
+    row, col = m.M_hinit_i.numpy(), m.M_colind.numpy()
+    for w in range(nworld):
+      q = np.zeros((nv, nv))
+      q[row, col] = q[col, row] = step.integration.Q.numpy()[w]
+      rhs = seed[w].astype(float) * m.opt.timestep.numpy()[0]
+      residual = q @ actual[w] - rhs
+      scale = np.linalg.norm(q) * np.linalg.norm(actual[w]) + np.linalg.norm(rhs)
+      self.assertLess(np.linalg.norm(residual) / scale, 2e-7)
+      np.testing.assert_allclose(actual[w], np.linalg.solve(q, rhs), rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
+  @parameterized.product(nworld=(1, 2), mixed=(False, True))
+  def test_signed_diagonal(self, nworld, mixed):
+    """After capture a control may change the sign of a compact velocity block."""
+    chain = """
+      <body pos="1 0 0">
+        <joint/><geom size=".1" mass="1"/>
+        <body pos=".5 0 0"><joint/><geom size=".1" mass="1"/></body>
+      </body>
+    """
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0" integrator="implicitfast" timestep=".01"/>
+        <worldbody>
+          <body><joint name="j" type="slide"/><geom size=".1" mass="1"/></body>
+          {chain if mixed else ""}
+        </worldbody>
+        <actuator><general joint="j" gaintype="affine" gainprm="1 0 150"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    self.assertEqual(m.nC > m.nv, mixed)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    m.dof_armature.requires_grad = True
+    d.qvel.fill_(0.01)
+    d.ctrl.fill_(0.1)
+    weights = np.zeros(d.qvel.shape, np.float32)
+    weights[:, 0] = 1
+    seed = wp.array(weights)
+
+    def run():
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    run()
+    if d.qvel.device.is_cuda:
+      with wp.ScopedCapture() as graph:
+        run()
+    u = np.array([1.0, 0.5], np.float32)[:nworld]
+    d.ctrl.assign(u[:, None])
+    # A zero-weight world must not contaminate the shared armature gradient.
+    if nworld == 2:
+      weights[0, 0] = 0.0
+      seed.assign(weights)
+    if d.qvel.device.is_cuda:
+      wp.capture_launch(graph.graph)
+    else:
+      run()
+
+    # v_next = v + dt * u * (1 + 150 * v) / (1 + armature - 150 * dt * u).
+    q = 1.0 - 1.5 * u
+    np.testing.assert_array_equal(out.overflow.numpy(), 0)
+    np.testing.assert_allclose(out.qvel.numpy()[:, 0], 0.01 + 0.025 * u / q, atol=1e-6)
+    np.testing.assert_allclose(d.qvel.grad.numpy()[:, 0], weights[:, 0] / q, atol=1e-6)
+    np.testing.assert_allclose(d.ctrl.grad.numpy()[:, 0], 0.025 * weights[:, 0] / q**2, atol=1e-6)
+    np.testing.assert_allclose(m.dof_armature.grad.numpy()[0, 0], -np.sum(0.025 * weights[:, 0] * u / q**2), atol=1e-6)
 
   @parameterized.product(
     nworld=(1, 2), integrator=("Euler", "implicitfast"), forces=("zero", "sparse", "dense", "force", "torque")

@@ -16,6 +16,7 @@
 
 import dataclasses
 import itertools
+import weakref
 from typing import Any
 
 import warp as wp
@@ -24,6 +25,7 @@ from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import SavedIntegration
 from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import Data
@@ -256,12 +258,80 @@ def accumulate_copies(d_in: Data, d_out: Data, fields: tuple[str, ...]):
       dst.zero_()
 
 
+def reset(m: Model, bc: BackwardContext):
+  """Clear accumulators before the staged reverse."""
+  bc.adj_qpos.zero_()
+  bc.adj_qvel.zero_()
+  bc.adj_qacc_step.zero_()
+  bc.res_qpos.zero_()
+  bc.res_qvel.zero_()
+  if m.body_freeadr.size:
+    bc.adj_dof.zero_()
+
+
 def solver_data(d: Data, bc: BackwardContext) -> Data:
   """Redirect writes to private buffers so the recorded active set stays intact."""
   if bc.solver_ctx is None:
     return d
   efc = dataclasses.replace(d.efc, force=bc.efc_force, state=bc.efc_state)
   return dataclasses.replace(d, efc=efc)
+
+
+# A caller may replay a checkpoint into the same buffers before backward.
+# This lookup must not keep either the buffers or the recorded calls alive.
+_STEP_RECORDINGS = weakref.WeakKeyDictionary()
+
+
+def save_step_inputs(
+  tape: wp.Tape, m: Model, d: Data, d_out: Data, bc: BackwardContext, model_fields: tuple[str, ...]
+) -> SavedStep:
+  """Check the output before promoting gradients and retain the input bindings."""
+  previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, SavedStep)]
+  if previous:
+    protected = itertools.chain.from_iterable(step.buffers for step in previous)
+    if _step_overlap(d, d_out, protected):
+      raise ValueError("step must preserve earlier states on the tape")
+  _validate_step_output(d, d_out)
+
+  # The scratch layout depends on the parameters requested at record time.
+  parameters = (vars(m)[name] for name in model_fields)
+  return SavedStep(
+    m=diff.snapshot(m),
+    d_in=diff.snapshot(d),
+    d_out=d_out,
+    context=bc,
+    integration=SavedIntegration(qacc_step=d_out.qacc),
+    inactive=tuple(a for a in parameters if not a.requires_grad),
+  )
+
+
+def save_step_outputs(step: SavedStep):
+  """Pair the original state and command with the solver and contact data from d_out."""
+  d_in = step.d_in
+  step.d_out = diff.snapshot(step.d_out)
+  # A later policy can write the next command into d_out.ctrl.
+  step.d_bwd = dataclasses.replace(step.d_out, qpos=d_in.qpos, qvel=d_in.qvel, act=d_in.act, ctrl=d_in.ctrl)
+  step.buffers = (*_step_buffers(d_in), *_step_buffers(step.d_out))
+  # Captured forwards already write their temporaries at fixed addresses.
+  if not d_in.qpos.device.is_capturing and step.integration.Q is not None:
+    _STEP_RECORDINGS.setdefault(step.d_out.qacc, weakref.WeakSet()).add(step)
+
+
+def step_replays(m: Model, d: Data, d_out: Data | None = None) -> tuple[SavedStep, ...]:
+  """Find steps whose integration values this forward will refresh."""
+  if d_out is None or d_out is d or not (records := _STEP_RECORDINGS.get(d_out.qacc)):
+    return ()
+  buffers = (*_step_buffers(d), *_step_buffers(d_out))
+  return tuple(
+    step
+    for step in records
+    if step.context.model_info.m_ref() is m
+    and step.buffers == buffers
+    and step.m.opt.integrator == m.opt.integrator
+    and step.m.opt.disableflags == m.opt.disableflags
+    and step.m.opt.enableflags == m.opt.enableflags
+    and step.m.opt.warn_overflow == m.opt.warn_overflow
+  )
 
 
 def _save_poses(fk: SavedKinematics):

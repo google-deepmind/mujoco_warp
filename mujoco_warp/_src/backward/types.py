@@ -141,7 +141,8 @@ class BackwardContext:
     adj_cfrc_body: body force cotangent                              (nworld, nbody, 6)
     adj_qpos: qpos cotangent from integration and kinematics               (nworld, nq)
     adj_qvel: qvel cotangent from integration and smooth forces            (nworld, nv)
-    adj_qacc: cotangent of the acceleration that advances the state        (nworld, nv)
+    adj_qacc_step: seed on the acceleration used to advance velocity        (nworld, nv)
+    adj_qacc: right-hand side of the implicit constraint solve            (nworld, nv)
     adj_mocap_pos: mocap_pos cotangent                                     (nworld, nmocap, 3)
     adj_mocap_quat: mocap_quat cotangent                                   (nworld, nmocap, 4)
     res_qpos: qpos residual VJP                                            (nworld, nq)
@@ -158,16 +159,10 @@ class BackwardContext:
     adj_cvel: cvel cotangent                                               (nworld, nbody, 6)
     adj_cdof: cdof cotangent                                               (nworld, nv, 6)
     adj_cdof_dot: cdof_dot cotangent                                       (nworld, nv, 6)
-    qDeriv: M - dt * dqfrc_smooth/dqvel, then the integrator matrix Q      (nworld, nC)
-    free_block: full implicit integration blocks for free bodies          (nworld, nbodyfree, 6, 6)
     qLD: factor of Q                                                       (nworld, qld_total)
     qLDiagInv: reciprocal diagonal of the Q factor                         (nworld, nv)
-    qacc_step: Q^-1 M qacc, the acceleration that advances the state    (nworld, nv)
     adj_efc_Ma: Q^-1 adj_qacc                                                 (nworld, nv)
-    adj_qacc_root: M adj_efc_Ma, the constraint solver qacc cotangent         (nworld, nv)
     qacc_delta: qacc - qacc_step                                             (nworld, nv)
-    damp_deriv: velocity derivative of dof and actuator damping            (nworld, nv)
-    Ma: M qacc, the Euler damping solve right-hand side                    (nworld, nv)
     res_geom_xpos: geom_xpos contact residual VJP                          (nworld, ngeom, 3)
     res_geom_xquat: geom_xquat contact residual VJP                        (nworld, ngeom, 4)
     kinematic_res_dof: temporary dof-space residual for kinematic VJPs     (nworld, nv)
@@ -197,6 +192,7 @@ class BackwardContext:
   adj_cfrc_body: wp.array = None
   adj_qpos: array("nworld", "nq", float) = None
   adj_qvel: array("nworld", "nv", float) = None
+  adj_qacc_step: array("nworld", "nv", float) = None
   adj_qacc: array("nworld", "nv", float) = None
   adj_mocap_pos: array("nworld", "nmocap", wp.vec3) = None
   adj_mocap_quat: array("nworld", "nmocap", wp.quat) = None
@@ -214,16 +210,10 @@ class BackwardContext:
   adj_cvel: array("nworld", "nbody", wp.spatial_vector) = None
   adj_cdof: array("nworld", "nv", wp.spatial_vector) = None
   adj_cdof_dot: array("nworld", "nv", wp.spatial_vector) = None
-  qDeriv: array("nworld", "nC", float) = None
-  free_block: array("nworld", "nbodyfree", mat66) = None
   qLD: array("nworld", "qld_total", float) = None
   qLDiagInv: array("nworld", "nv", float) = None
-  qacc_step: array("nworld", "nv", float) = None
   adj_efc_Ma: array("nworld", "nv", float) = None
-  adj_qacc_root: array("nworld", "nv", float) = None
   qacc_delta: array("nworld", "nv", float) = None
-  damp_deriv: array("nworld", "nv", float) = None
-  Ma: array("nworld", "nv", float) = None
   res_geom_xpos: array("nworld", "ngeom", wp.vec3) = None
   res_geom_xquat: array("nworld", "ngeom", wp.quat) = None
   kinematic_res_dof: array("nworld", "nv", float) = None
@@ -240,15 +230,58 @@ class BackwardContext:
 
 
 @dataclasses.dataclass
+class SavedIntegration:
+  """Arrays borrowed from the forward integrator.
+
+  The velocity update is qvel_next = qvel + dt * qacc_step. For an explicit update,
+  qacc_step is the solver's qacc and Q is None. Otherwise the integrator solves
+  Q @ qacc_step = efc.Ma, where efc.Ma = M @ qacc. Q = M - dt * D, where D is the
+  velocity derivative of the forces treated implicitly.
+
+  For standalone free bodies, implicitfast resets their rows of Q to M and adds gyroscopic
+  terms to each free_block for a separate 6x6 solve. Backward rebuilds the constraint Hessian H.
+
+  Attributes:
+    qacc_step: acceleration passed to advance                   (nworld, nv)
+    Q: unfactored integration matrix in the CSR layout of M     (nworld, nC)
+    free_block: free-body blocks before gyroscopic correction   (nworld, nbodyfree, 6, 6)
+  """
+
+  qacc_step: array("nworld", "nv", float)
+  Q: array("nworld", "nC", float) = None
+  free_block: array("nworld", "nbodyfree", mat66) = None
+
+
+# eq=False lets replay distinguish step calls that share the same arrays.
+@dataclasses.dataclass(eq=False)
 class SavedStep:
-  """Input and output bindings for one step on the tape."""
+  """Data retained for the backward pass of one step.
+
+  d_in and d_out reference the caller's arrays. d_bwd combines them without copying.
+
+  Attributes:
+    m: model and parameter bindings at the start of the step
+    d_in: input Data
+    d_out: output Data
+    d_bwd: Data read by backward, with inputs from d_in and results from d_out
+    context: backward workspace shared by compatible steps
+    integration: arrays used by the velocity update
+    inactive: model parameters with gradients disabled when the step was recorded
+    buffers: array bindings and byte ranges used to match a replay
+    poses_used: whether to propagate gradients from the step's pose outputs
+    replay_poses: whether a later kinematics call overwrote the step's poses
+  """
 
   m: Model
   d_in: Data
   d_out: Data
   d_bwd: Data = dataclasses.field(init=False)
+
   context: BackwardContext
+  integration: SavedIntegration
+  inactive: tuple[wp.array, ...]
   buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
+
   poses_used: bool = True
   replay_poses: bool = False
 

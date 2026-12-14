@@ -20,7 +20,6 @@ reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^
 """
 
 import dataclasses
-import itertools
 
 import warp as wp
 
@@ -50,6 +49,7 @@ from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import FricMix
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import SolverType
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import is_array_spec
@@ -236,19 +236,6 @@ def get_backward_context(tape: wp.Tape, m: Model, d: Data, d_out: Data | None = 
   return bc
 
 
-def _reset_backward_context(m: Model, d: Data, bc: BackwardContext):
-  """Clears step accumulators. Kinematics assigns qpos and mocap cotangents in full."""
-  bc.adj_qvel.zero_()
-  bc.adj_qacc.zero_()
-  bc.res_qpos.zero_()
-  bc.res_qvel.zero_()
-  bc.res_ten_length.zero_()
-  bc.res_ten_J.zero_()
-  bc.res_flexvert_xpos.zero_()
-  if m.body_freeadr.size:
-    bc.adj_dof.zero_()
-
-
 def _assert_step_supported(m: Model):
   """Rejects configurations without a complete analytic backward."""
   if m.opt.solver != SolverType.NEWTON:
@@ -287,22 +274,6 @@ def _assert_step_supported(m: Model):
   for name in callbacks:
     if getattr(m.callback, name):
       raise NotImplementedError(f"adjoint.step_backward does not support the {name} callback")
-
-
-@event_scope
-def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContext):
-  """Differentiates forward dynamics at the converged acceleration."""
-  solver_bwd.solve_backward(m, d_bwd, adj_qacc, bc)
-  lam = bc.lam
-  constraint_bwd.constraint_backward(m, d_bwd, bc)
-  uses_velocity_solve = forward_bwd.implicit_solve(m)
-  qacc_step = bc.qacc_step if uses_velocity_solve else d_bwd.qacc
-  smooth_bwd.smooth_backward(m, d, d_out, d_bwd, qacc_step, bc, uses_velocity_solve=uses_velocity_solve)
-  if m.ntendon:
-    smooth_tendon_bwd.forces_backward(m, d_bwd, qacc_step, bc)
-    smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
-  if m.nflex:
-    smooth_flex_bwd.backward(m, d_bwd, lam, bc)
 
 
 _STEP_FIELDS = ("qpos", "qvel", "act", *io_bwd.USER_FIELDS)
@@ -395,35 +366,70 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext, *
     )
   if replay and m.nflex:
     smooth.flex(m, d_bwd)
-  if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_bwd.implicit_solve(m):
-    derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv, bc.free_block)
   return d_bwd
 
 
+def _uses_velocity_solve(m: Model) -> bool:
+  """Whether the integrator uses a velocity solve, including Euler damping."""
+  if m.opt.integrator == IntegratorType.EULER:
+    return not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER))
+  if m.opt.integrator == IntegratorType.IMPLICITFAST:
+    flags = DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
+    return (m.opt.disableflags & flags) != flags
+  return False
+
+
+def _step_callbacks(step: SavedStep):
+  """Borrow integration arrays at the forward kernels that produce or consume them."""
+  m, d, integration = step.m, step.d_out, step.integration
+  if not m.nv or not _uses_velocity_solve(m):
+    return {}
+
+  def save_qacc_step(args):
+    integration.qacc_step = args["qacc_step_in"]
+
+  def save_euler(args):
+    integration.Q = args["M_integration_out"]
+
+  def save_implicit(args):
+    integration.Q = args["qDeriv_out"]
+
+  def save_free_block(args):
+    integration.free_block = args["block_in"]
+
+  warn = bool(int(m.opt.warn_overflow) & OverflowType.BADQACC)
+  # Match forward.advance. It checks the solver's qacc for bad values
+  # and advances with the separate acceleration from the velocity solve.
+  callbacks = {forward._next_velocity(False, True, warn, True): save_qacc_step}
+  if m.opt.integrator == IntegratorType.EULER:
+    callbacks[forward._euler_damp_qfrc(False)] = save_euler
+  else:
+    flags = m.opt.disableflags
+    actuator = m.nactuator and not (flags & DisableBit.ACTUATION)
+    if actuator or not (flags & DisableBit.DAMPER):
+      callbacks[derivative._qderiv_actuator_passive(False)] = save_implicit
+    else:
+      integration.Q = d.M
+    if m.body_freeadr.size:
+      callbacks[forward._implicit_free_body] = save_free_block
+  return callbacks
+
+
 def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = None) -> diff.Recording | None:
+  """Save a new step or refresh the steps that share these buffers."""
   if tape is None:
-    return None
-  if wp.get_device().is_capturing:
-    reasons = step_supported(m, d, d_out)
-    if reasons:
-      raise NotImplementedError(", ".join(reasons))
-  previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, SavedStep)]
-  if previous:
-    protected = itertools.chain.from_iterable(step.buffers for step in previous)
-    if io_bwd._step_overlap(d, d_out, protected):
-      raise ValueError("step must preserve earlier states on the tape")
-  io_bwd._validate_step_output(d, d_out)
-  bc = get_backward_context(tape, m, d, d_out)
-  bc.model_info = forward_bwd._model_info(m)
-  step = SavedStep(diff.snapshot(m), diff.snapshot(d), d_out, bc)
-  return diff.Recording((step,), save_outputs=_save_step_outputs)
-
-
-def _save_step_outputs(step: SavedStep):
-  d_in = step.d_in
-  step.d_out = diff.snapshot(step.d_out)
-  step.d_bwd = dataclasses.replace(step.d_out, qpos=d_in.qpos, qvel=d_in.qvel, act=d_in.act, ctrl=d_in.ctrl)
-  step.buffers = (*io_bwd._step_buffers(step.d_in), *io_bwd._step_buffers(step.d_out))
+    steps = io_bwd.step_replays(m, d, d_out)
+    if not steps:
+      return None
+  else:
+    if wp.get_device().is_capturing:
+      reasons = step_supported(m, d, d_out)
+      if reasons:
+        raise NotImplementedError(", ".join(reasons))
+    bc = get_backward_context(tape, m, d, d_out)
+    bc.model_info = forward_bwd._model_info(m)
+    steps = (io_bwd.save_step_inputs(tape, m, d, d_out, bc, _STEP_MODEL_FIELDS),)
+  return diff.Recording(steps, _step_callbacks, io_bwd.save_step_outputs)
 
 
 def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
@@ -446,22 +452,47 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
 )
 @event_scope
 def step_backward(step: SavedStep):
-  """Computes the step adjoint after support validation."""
-  m, d, d_out, bc = step.m, step.d_in, step.d_out, step.context
-  _reset_backward_context(m, d_out, bc)
-  d_bwd = step_backward_scratch(m, d, step.d_bwd, bc, replay_poses=step.replay_poses)
-  bc.adj_qpos.zero_()
+  """Differentiate the step at its recorded solution without replaying Newton iterations.
+
+  For inputs theta and acceleration a = qacc, the stationarity condition is
+  g(a, theta) = M @ a + c - tau - J.T @ f = 0. Reverse integration to get
+  the direct input gradients and the acceleration cotangent a_bar. Solve
+  H @ lambda = a_bar, then add -d(lambda.T @ g)/dtheta at fixed a and lambda.
+
+  d_bwd pairs the input configuration with the solver and contact data
+  from d_out. The original d_in and d_out own the gradients.
+  """
+  if any(a.requires_grad for a in step.inactive):
+    raise RuntimeError("Enable model gradients before recording step.")
+
+  m, bc = step.m, step.context
+  d_in, d_out, d_bwd = step.d_in, step.d_out, step.d_bwd
+  integration = step.integration
+  d_bwd = step_backward_scratch(m, d_in, d_bwd, bc, replay_poses=step.replay_poses)
+  hessian_rhs = forward_bwd.advance_backward(m, d_out, d_bwd, bc, integration)
+  uses_velocity_solve = integration.Q is not None
+  solver_bwd.solve_backward(m, d_bwd, hessian_rhs, bc, adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None)
+
   if m.nmocap:
     bc.adj_mocap_pos.zero_()
     bc.adj_mocap_quat.zero_()
+  if m.ntendon:
+    bc.res_ten_length.zero_()
+    bc.res_ten_J.zero_()
+  if m.nflex:
+    bc.res_flexvert_xpos.zero_()
   if step.poses_used:
-    forward_bwd.kinematics_backward(m, d, d_out, d_bwd, bc, step=True)
-  io_bwd.accumulate_copies(d, d_out, io_bwd.USER_FIELDS)
-  _, _, adj_qacc = forward_bwd.advance_backward(m, d_out, d_bwd, bc)
-  _forward_backward_ift(m, d, d_out, d_bwd, adj_qacc, bc)
-  if d_out.qacc.grad is not None:
-    d_out.qacc.grad.zero_()
-  forward_bwd.write_inputs(m, d, d_out, bc)
+    forward_bwd.kinematics_backward(m, d_in, d_out, d_bwd, bc, step=True)
+  io_bwd.accumulate_copies(d_in, d_out, io_bwd.USER_FIELDS)
+
+  constraint_bwd.constraint_backward(m, d_bwd, bc)
+  smooth_bwd.smooth_backward(m, d_in, d_out, d_bwd, integration.qacc_step, bc, uses_velocity_solve=uses_velocity_solve)
+  if m.ntendon:
+    smooth_tendon_bwd.forces_backward(m, d_bwd, integration.qacc_step, bc)
+    smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
+  if m.nflex:
+    smooth_flex_bwd.backward(m, d_bwd, bc.lam, bc)
+  forward_bwd.write_inputs(m, d_in, d_out, bc)
 
 
 @diff.register_backward(
