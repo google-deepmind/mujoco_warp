@@ -16,17 +16,17 @@
 
 import warp as wp
 
-from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import forward
 from mujoco_warp._src import math
-from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import smooth
-from mujoco_warp._src import smooth_adjoint
-from mujoco_warp._src import smooth_flex_adjoint
-from mujoco_warp._src import smooth_kinematics_adjoint
-from mujoco_warp._src import smooth_tendon_adjoint
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
+from mujoco_warp._src.backward import kinematics
+from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward import model
+from mujoco_warp._src.backward import smooth as smooth_bwd
+from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
+from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
 from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
@@ -277,14 +277,14 @@ def _body_wrench(
   if adj_xpos:
     force = adj_xpos[worldid, bodyid]
   if adj_xquat:
-    torque = adjoint_util.adj_quat_rotation(rotation, adj_xquat[worldid, bodyid])
+    torque = math_bwd.adj_quat_rotation(rotation, adj_xquat[worldid, bodyid])
   return wp.spatial_vector(torque, force)
 
 
 @cache_kernel
 def _kinematics_vjp(nbody: int):
   """Projects joint and mocap subtree wrenches in bounded body chunks."""
-  tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_CHUNK)
+  tile_size = math_bwd.body_tile_size(nbody, smooth.WORLD_SUM_CHUNK)
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -390,7 +390,7 @@ def _kinematics_vjp(nbody: int):
               qpos_in[worldid, qposadr + 2],
               qpos_in[worldid, qposadr + 3],
             )
-            quat_grad = smooth_kinematics_adjoint.joint_quat_vjp(qpos_quat, torque_local)
+            quat_grad = kinematics.joint_quat_vjp(qpos_quat, torque_local)
             for i in range(4):
               value = quat_grad[i]
               if body_start > 0:
@@ -405,7 +405,7 @@ def _kinematics_vjp(nbody: int):
             adj_qpos_out[worldid, qposadr] = value
         else:
           mocapid = inputid - njnt
-          quat_grad = smooth_kinematics_adjoint.mocap_quat_vjp(mocap_quat_in[worldid, mocapid], torque)
+          quat_grad = kinematics.mocap_quat_vjp(mocap_quat_in[worldid, mocapid], torque)
           if body_start > 0:
             force += adj_mocap_pos_out[worldid, mocapid]
             quat_grad += adj_mocap_quat_out[worldid, mocapid]
@@ -598,10 +598,10 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, *,
         ],
         outputs=[bc.y_remap, adj_qvel, bc.adj_dof],
       )
-      model_adjoint.free_gyro_vjp(m, d_bwd, qacc_advance, bc.y_remap)
+      model.free_gyro_vjp(m, d_bwd, qacc_advance, bc.y_remap)
       if m.body_freeadr.size:
         wp.launch(
-          smooth_kinematics_adjoint.dof_to_qpos,
+          kinematics.dof_to_qpos,
           dim=(nworld, m.njnt),
           inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
           outputs=[adj_qpos],
@@ -610,7 +610,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, *,
 
     # For a_int = Q^-1 M a, the direct mass VJP is y.T @ dM @ (a - a_int).
     # Position and parameter reverses consume this for both implicitfast and Euler damping.
-    wp.launch(adjoint_util.sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_advance], outputs=[bc.w_dir])
+    wp.launch(math_bwd.sub_cols, dim=(nworld, nv), inputs=[d_bwd.qacc, qacc_advance], outputs=[bc.w_dir])
 
     if not (m.opt.disableflags & DisableBit.DAMPER):
       # Q = M + dt*D, where D = -d(force_damper)/dv. Its VJP affects velocity and,
@@ -643,7 +643,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, *,
     bc.w_dir.zero_()
 
   if d_out.qacc.grad is not None:
-    wp.launch(adjoint_util.accum_cols, dim=(nworld, nv), inputs=[d_out.qacc.grad], outputs=[adj_qacc])
+    wp.launch(math_bwd.accum_cols, dim=(nworld, nv), inputs=[d_out.qacc.grad], outputs=[adj_qacc])
   return adj_qpos, adj_qvel, adj_qacc
 
 
@@ -660,11 +660,11 @@ def smooth_qvel_backward(
 ):
   """Accumulates damping, passive-force and applied-force VJPs."""
   nworld = d.nworld
-  smooth_adjoint.damping_velocity_backward(m, d, lam, adj_qvel)
-  smooth_tendon_adjoint.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
+  smooth_bwd.damping_velocity_backward(m, d, lam, adj_qvel)
+  smooth_tendon_bwd.forces_backward(m, d, d_bwd, lam, adj_qvel, bc)
   if d.qfrc_applied.requires_grad:
     # fwd_acceleration adds qfrc_applied directly to qfrc_smooth.
-    wp.launch(adjoint_util.accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
+    wp.launch(math_bwd.accum_cols, dim=(nworld, m.nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
   if d.xfrc_applied.requires_grad:
     wp.launch(
       _xfrc_applied_vjp,
@@ -693,7 +693,7 @@ def smooth_qpos_backward(
   mocap_grad = d.mocap_pos.grad is not None or d.mocap_quat.grad is not None
   use_implicit_solve = implicit_solve(m)
   passive_enabled = (m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER)) != (DisableBit.SPRING | DisableBit.DAMPER)
-  smooth_adjoint.rne_backward(
+  smooth_bwd.rne_backward(
     m,
     d_bwd,
     lam,
@@ -707,11 +707,11 @@ def smooth_qpos_backward(
     store_com=mocap_grad,
   )
   if mocap_grad:
-    smooth_kinematics_adjoint.kinematics_mocap_backward(m, d_bwd, bc)
-  model_adjoint.inertia_vjp(m, d_bwd, bc)
-  smooth_adjoint.spring_qpos_vjp(m, d_bwd, lam, res_qpos)
+    kinematics.kinematics_mocap_backward(m, d_bwd, bc)
+  model.inertia_vjp(m, d_bwd, bc)
+  smooth_bwd.spring_qpos_vjp(m, d_bwd, lam, res_qpos)
   if m.ntendon:
-    smooth_tendon_adjoint.kinematics_backward(m, d_bwd, bc)
+    smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
 
 
 @event_scope
@@ -719,7 +719,7 @@ def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext,
   """Maps kinematic output gradients to qpos and mocap inputs."""
   mocap_grad = d_bwd.mocap_pos.grad is not None or d_bwd.mocap_quat.grad is not None
   ninput = m.njnt + (m.nmocap if mocap_grad else 0)
-  block_dim = adjoint_util.body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
+  block_dim = math_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
   wp.launch_tiled(
     _kinematics_vjp(m.nbody),
     dim=d_bwd.nworld,
@@ -748,8 +748,8 @@ def kinematics_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext,
     outputs=[bc.adj_qpos, bc.adj_mocap_pos, bc.adj_mocap_quat],
   )
   if tendons and m.ntendon:
-    smooth_tendon_adjoint.kinematics_vjp(m, d_bwd, d_out.ten_length.grad, d_out.ten_J.grad, bc.adj_qpos, bc)
+    smooth_tendon_bwd.kinematics_vjp(m, d_bwd, d_out.ten_length.grad, d_out.ten_J.grad, bc.adj_qpos, bc)
   if m.nflex and d_out.flexvert_xpos.grad is not None:
-    smooth_flex_adjoint.scatter_vertex_gradients(m, d_bwd, d_out.flexvert_xpos.grad, bc.adj_qpos, bc=bc)
+    smooth_flex_bwd.scatter_vertex_gradients(m, d_bwd, d_out.flexvert_xpos.grad, bc.adj_qpos, bc=bc)
   if m.nflexnode and d_out.flexnode_xpos.grad is not None:
-    smooth_flex_adjoint.scatter_vertex_gradients(m, d_bwd, d_out.flexnode_xpos.grad, bc.adj_qpos, bc=bc, nodes=True)
+    smooth_flex_bwd.scatter_vertex_gradients(m, d_bwd, d_out.flexnode_xpos.grad, bc.adj_qpos, bc=bc, nodes=True)

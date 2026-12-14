@@ -19,9 +19,9 @@ import warp as wp
 from mujoco_warp._src import constraint
 from mujoco_warp._src import island
 from mujoco_warp._src import math
-from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import solver
 from mujoco_warp._src import util_misc
+from mujoco_warp._src.backward import model
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BackwardContext
@@ -845,7 +845,7 @@ def _contact_material_vjp(
           grad[i] = -friction_bar[i]
       wp.atomic_add(pair_friction_grad_out, pair_worldid, pairid, grad)  # kernel_analyzer: ignore[atomic]
   elif geom_friction_grad:
-    grad1, grad2 = model_adjoint.geom_friction_vjp(geom_priority, geom_friction, geom, w, friction_bar)
+    grad1, grad2 = model.geom_friction_vjp(geom_priority, geom_friction, geom, w, friction_bar)
     model_worldid = w % geom_friction.shape[0]
     wp.atomic_add(geom_friction_grad_out, model_worldid, geom[0], grad1)  # kernel_analyzer: ignore[atomic]
     wp.atomic_add(geom_friction_grad_out, model_worldid, geom[1], grad2)  # kernel_analyzer: ignore[atomic]

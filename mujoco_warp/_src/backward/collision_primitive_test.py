@@ -23,11 +23,11 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
-from mujoco_warp._src import adjoint
-from mujoco_warp._src import collision_adjoint
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import diff
 from mujoco_warp._src import math
+from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
+from mujoco_warp._src.backward import context as adjoint
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import vec8i
 
@@ -73,7 +73,7 @@ def _box_box_boundary_replay(
   normal_out: wp.array[wp.vec3],
 ):
   i = wp.tid()
-  dist, pos, normal = collision_adjoint._box_box_from_witness(
+  dist, pos, normal = collision_primitive_bwd._box_box_from_witness(
     positions_in[0],
     rotations_in[0],
     sizes_in[0],
@@ -103,7 +103,7 @@ def _box_box_recover_witness(
   pos_out: wp.array[wp.vec3],
   normal_out: wp.array[wp.vec3],
 ):
-  _, feature = collision_adjoint._primitive_witness(
+  _, feature = collision_primitive_bwd._primitive_witness(
     positions_in[0],
     quaternions_in[0],
     positions_in[1],
@@ -117,7 +117,7 @@ def _box_box_recover_witness(
     wp.mat33(),
     margin,
   )
-  dist, pos, normal = collision_adjoint._box_box_from_witness(
+  dist, pos, normal = collision_primitive_bwd._box_box_from_witness(
     positions_in[0],
     math.quat_to_mat(quaternions_in[0]),
     sizes_in[0],
@@ -143,7 +143,7 @@ def _capsule_box_miss_replay(
   normal_out: wp.array[wp.vec3],
 ):
   slot = wp.tid()
-  dist, pos, normal = collision_adjoint._capsule_box_from_witness(
+  dist, pos, normal = collision_primitive_bwd._capsule_box_from_witness(
     capsule_pos_in[0],
     wp.vec3(0.0, 0.0, 1.0),
     0.125,
@@ -394,7 +394,7 @@ class CollisionAdjointTest(parameterized.TestCase):
     bc.adj_subtree_com.zero_()
     bc.ceff.fill_(wp.inf)
     bc.kinematic_res_dof.fill_(wp.inf)
-    collision_adjoint.contact_qpos_vjp(
+    collision_primitive_bwd.contact_qpos_vjp(
       m,
       d,
       d.qpos,

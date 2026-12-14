@@ -23,9 +23,9 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
-from mujoco_warp._src import adjoint
 from mujoco_warp._src import diff
-from mujoco_warp._src import smooth_adjoint
+from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward import smooth as smooth_bwd
 
 
 class SmoothAdjointTest(parameterized.TestCase):
@@ -70,7 +70,7 @@ class SmoothAdjointTest(parameterized.TestCase):
       self.assertIsNone(bc.smooth_children)
     bc.adj_cdof.zero_()
     result = wp.full_like(d.qvel, 0.25)
-    smooth_adjoint.comvel_backward(
+    smooth_bwd.comvel_backward(
       m, d, wp.array(cvel_bar, dtype=wp.spatial_vector), wp.array(dot_bar, dtype=wp.spatial_vector), result, bc
     )
     for world in range(nworld):
@@ -122,7 +122,7 @@ class SmoothAdjointTest(parameterized.TestCase):
     bc = adjoint.create_backward_context(m, d)
     position_bar = wp.full_like(d.qpos, 0.25)
     velocity_bar = wp.full_like(d.qvel, -0.125)
-    smooth_adjoint.rne_backward(m, d, wp.array(seed), None, None, position_bar, velocity_bar, bc)
+    smooth_bwd.rne_backward(m, d, wp.array(seed), None, None, position_bar, velocity_bar, bc)
     for field, actual in (("qpos", position_bar.numpy() - 0.25), ("qvel", velocity_bar.numpy() + 0.125)):
       expected = np.zeros_like(actual)
       for world in range(nworld):
@@ -184,7 +184,7 @@ class SmoothAdjointTest(parameterized.TestCase):
     bc.ceff.fill_(wp.nan)
     bc.adj_subtree_com.fill_(wp.nan)
     position_bar = wp.full_like(d.qpos, 0.25)
-    smooth_adjoint.rne_backward(
+    smooth_bwd.rne_backward(
       m,
       d,
       wp.array(lam),
@@ -246,7 +246,7 @@ class SmoothAdjointTest(parameterized.TestCase):
     d.qpos.assign(qpos)
     seed = np.linspace(-0.7, 0.4, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
     result = wp.full_like(d.qpos, 0.25)
-    smooth_adjoint.spring_qpos_vjp(m, d, wp.array(seed), result)
+    smooth_bwd.spring_qpos_vjp(m, d, wp.array(seed), result)
     actual = result.numpy() - 0.25
     for world in range(nworld):
       native = mujoco.MjData(mjm)

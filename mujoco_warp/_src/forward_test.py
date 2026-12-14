@@ -32,9 +32,9 @@ from mujoco_warp import IntegratorType
 from mujoco_warp import OverflowType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
-from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import derivative
 from mujoco_warp._src import util_pkg
+from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import mat66
 
@@ -2142,7 +2142,7 @@ class ForwardTest(parameterized.TestCase):
     for _ in range(10):
       mjw.step(m, reference)
     self.assertGreater(float(reference.flexvert_lambda.numpy().max()), 0.0)
-    current = adjoint_util.clone_nograd(reference)
+    current = math_bwd.clone_nograd(reference)
     target = mjw.make_data(mjm, nworld=nworld, nconmax=32, njmax=64)
     fields = ("qpos", "qvel", "flexvert_lambda", "flexvert_conage")
     for step_index in range(3):

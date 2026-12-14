@@ -27,9 +27,9 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
-from mujoco_warp._src import adjoint
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
+from mujoco_warp._src.backward import context as adjoint
 
 
 def _slider(nworld, integrator="Euler"):

@@ -16,10 +16,10 @@
 
 import warp as wp
 
-from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import math
-from mujoco_warp._src import smooth_kinematics_adjoint
 from mujoco_warp._src import util_misc
+from mujoco_warp._src.backward import kinematics
+from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BackwardContext
@@ -189,7 +189,7 @@ def _point_vjp(
 ):
   moment = torque + wp.cross(point - xipos_in[worldid, body], force)
   wp.atomic_add(adj_pos_out, worldid, body, force)
-  wp.atomic_add(adj_quat_out, worldid, body, smooth_kinematics_adjoint.mocap_quat_vjp(xiquat_in[worldid, body], moment))
+  wp.atomic_add(adj_quat_out, worldid, body, kinematics.mocap_quat_vjp(xiquat_in[worldid, body], moment))
 
 
 @wp.kernel(enable_backward=False)
@@ -350,7 +350,7 @@ def _spatial_vjp(wrapped: bool):
         bodyg,
         pos,
         grads[2],
-        adjoint_util.adj_quat_rotation(quat, grads[3]),
+        math_bwd.adj_quat_rotation(quat, grads[3]),
         adj_pos_out,
         adj_quat_out,
       )  # kernel_analyzer: ignore[atomic]
@@ -437,7 +437,7 @@ def kinematics_vjp(
       ],
       outputs=[bc.adj_xipos, bc.adj_xiquat, bc.adj_subtree_com, bc.adj_cdof],
     )
-  smooth_kinematics_adjoint.kinematics_qpos_vjp(
+  kinematics.kinematics_qpos_vjp(
     m,
     d,
     d.qpos,
@@ -449,7 +449,7 @@ def kinematics_vjp(
     bc.kinematic_res_dof,
     qpos_bar,
   )
-  smooth_kinematics_adjoint.kinematics_mocap_backward(m, d, bc, scale=mocap_scale)
+  kinematics.kinematics_mocap_backward(m, d, bc, scale=mocap_scale)
 
 
 def kinematics_backward(m: Model, d: Data, bc: BackwardContext):
@@ -565,7 +565,7 @@ def _passive_vjp(
     Ji = ten_J_in[w, k]
     force_bar += Ji * lam[w, i]
     if matrix_active:
-      complete_chain = complete_chain and adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
+      complete_chain = complete_chain and math_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
       moment_y += Ji * y[w, i]
       moment_acceleration += Ji * acceleration[w, i]
   if matrix_active and complete_chain:
@@ -577,7 +577,7 @@ def _passive_vjp(
       weighted_moment = dt * y[w, i] * ten_J_in[w, k]
       for l in range(start, start + count):
         j = ten_J_colind[l]
-        if adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
+        if math_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
           slope_bar += weighted_moment * ten_J_in[w, l] * acceleration[w, j]
   (
     length_grad,
@@ -614,7 +614,7 @@ def _passive_vjp(
       y_i, acceleration_i = y[w, i], acceleration[w, i]
       for l in range(start, start + count):
         j = ten_J_colind[l]
-        if adjoint_util.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
+        if math_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
           moment_bar += matrix_scale * ten_J_in[w, l] * (y_i * acceleration[w, j] + y[w, j] * acceleration_i)
     res_J_out[w, k] -= moment_bar
     wp.atomic_add(adj_qvel_out, w, i, velocity_grad * Ji)  # kernel_analyzer: ignore[atomic]

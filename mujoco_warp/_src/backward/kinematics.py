@@ -16,9 +16,9 @@
 
 import warp as wp
 
-from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
+from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import Data
@@ -85,7 +85,7 @@ def kinematics_mocap_vjp(
       pos_bar = adj_xipos[w, body]
       force += pos_bar
       torque += wp.cross(xipos_in[w, body] - origin, pos_bar)
-      torque += adjoint_util.adj_quat_rotation(xiquat_in[w, body], adj_xiquat[w, body])
+      torque += math_bwd.adj_quat_rotation(xiquat_in[w, body], adj_xiquat[w, body])
     if adj_subtree_com:
       pos_bar = adj_subtree_com[w, body]
       force += pos_bar
@@ -97,7 +97,7 @@ def kinematics_mocap_vjp(
         pos_bar = adj_geom_xpos[w, geom]
         force += pos_bar
         torque += wp.cross(geom_xpos_in[w, geom] - origin, pos_bar)
-        torque += adjoint_util.adj_quat_rotation(geom_xquat_in[w, geom], adj_geom_xquat[w, geom])
+        torque += math_bwd.adj_quat_rotation(geom_xquat_in[w, geom], adj_geom_xquat[w, geom])
   if adj_cdof:
     for body in range(root, end):
       start = body_dofadr[body]
@@ -218,7 +218,7 @@ def dof_to_qpos(
 @cache_kernel
 def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool, translation_invariant: bool):
   """Shares body wrenches across joint projections in bounded chunks."""
-  tile_size = adjoint_util.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
+  tile_size = math_bwd.body_tile_size(nbody, smooth.WORLD_SUM_BLOCK)
   # RNE is invariant to translation of the entire tree. Rotate about its COM to
   # avoid subtracting large translation terms in the free joint's rotation VJP.
   rotate_about_com = translation_invariant and not with_com
@@ -297,7 +297,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool, translation_
             if force == wp.vec3() and quat_bar == wp.quat():
               continue
             point = pose_xpos_in[w, item]
-            torque = adjoint_util.adj_quat_rotation(pose_xquat_in[w, item], quat_bar)
+            torque = math_bwd.adj_quat_rotation(pose_xquat_in[w, item], quat_bar)
             pose += smooth.transform_force(force, torque, position - point)
             if free_root:
               local_point = wp.vec3()
@@ -305,7 +305,7 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool, translation_
                 local_point = geom_pos[w % geom_pos.shape[0], item]
               for axis in range(3):
                 s = cdof_in[w, root_dadr + 3 + axis]
-                jacp = adjoint_util.jac_dof_pos(
+                jacp = math_bwd.jac_dof_pos(
                   wp.spatial_bottom(s),
                   wp.spatial_top(s),
                   point,
@@ -513,5 +513,5 @@ def kinematics_qpos_vjp(
       ceff,
     ],
     outputs=[adj_dof, adj_qpos],
-    block_dim=adjoint_util.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
+    block_dim=math_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
   )

@@ -141,5 +141,5 @@ _differentiable(locals())
 
 # Load adjoint rules after wrapping the public functions.
 # isort: off
-from mujoco_warp._src import adjoint as _adjoint  # noqa: F401
+from mujoco_warp._src.backward import context as _context  # noqa: F401
 # isort: on

@@ -27,22 +27,22 @@ from typing import Any
 import numpy as np
 import warp as wp
 
-from mujoco_warp._src import adjoint_util
-from mujoco_warp._src import collision_adjoint
-from mujoco_warp._src import collision_convex_adjoint
-from mujoco_warp._src import collision_flex_adjoint
-from mujoco_warp._src import constraint_adjoint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import diff
 from mujoco_warp._src import forward
-from mujoco_warp._src import forward_adjoint
 from mujoco_warp._src import math
-from mujoco_warp._src import model_adjoint
 from mujoco_warp._src import smooth
-from mujoco_warp._src import smooth_adjoint
-from mujoco_warp._src import smooth_flex_adjoint
-from mujoco_warp._src import smooth_kinematics_adjoint
 from mujoco_warp._src import solver
+from mujoco_warp._src.backward import collision_convex as collision_convex_bwd
+from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
+from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
+from mujoco_warp._src.backward import constraint as constraint_bwd
+from mujoco_warp._src.backward import forward as forward_bwd
+from mujoco_warp._src.backward import kinematics
+from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward import model
+from mujoco_warp._src.backward import smooth as smooth_bwd
+from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import ConeType
@@ -120,7 +120,7 @@ def _model_supported(m: Model) -> tuple[tuple[str, ...], frozenset[str]]:
   reasons = []
   unsupported_parameters = set()
   if m.nflex:
-    reasons.extend(smooth_flex_adjoint.model_reasons(m))
+    reasons.extend(smooth_flex_bwd.model_reasons(m))
   if (
     m.nu != m.nactuator
     or np.any(m.actuator_ctrlnum.numpy() != 1)
@@ -281,7 +281,7 @@ def _allocate_backward_context(m: Model, d: Data, bc: BackwardContext, *, kinema
       # The unconstrained mass solve needs no Newton Hessian or line-search buffers.
       bc.lam = wp.empty_like(d.qvel, requires_grad=False)
     if d.naconmax:
-      bc.collision_ctx = collision_convex_adjoint.create_collision_backward_context(m, d)
+      bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
     for name in _PARAMS:
       setattr(bc, "res_" + name, wp.empty_like(getattr(m, name), requires_grad=False))
 
@@ -422,7 +422,7 @@ def solve_backward(m: Model, d_bwd: Data, adj_qacc: wp.array, bc: BackwardContex
         smooth.solve_m(m, d_bwd, bc.lam, adj_qacc)
     return
   # Recompute constraint forces and states in private scratch, leaving the forward data intact.
-  constraint_adjoint.prepare_rows(m, d_bwd, bc)
+  constraint_bwd.prepare_rows(m, d_bwd, bc)
   # The forward helper solves H * search = -grad and handles internal Hessian permutations.
   wp.launch(_load_rhs, dim=(d_bwd.nworld, m.nv_pad), inputs=[m.nv, adj_qacc], outputs=[solver_ctx.grad])
   solver.solve_hessian(m, d_bwd, solver_ctx)
@@ -440,9 +440,9 @@ def _residual_constraint(
   bc: BackwardContext,
 ):
   """Contracts active non-contact rows and scatters their state and parameter cotangents."""
-  params = model_adjoint.constraint_param_pairs(m, bc)
+  params = model.constraint_param_pairs(m, bc)
   wp.launch(
-    constraint_adjoint.constraint_residual(m.is_sparse, any(param.requires_grad for param, _ in params)),
+    constraint_bwd.constraint_residual(m.is_sparse, any(param.requires_grad for param, _ in params)),
     dim=(d_bwd.nworld, d_bwd.efc.type.shape[1]),
     inputs=[
       m.nv,
@@ -490,7 +490,7 @@ def _residual_constraint(
     ],
     outputs=[res_qvel, res_dof, *(residual if param.requires_grad else None for param, residual in params)],
   )
-  model_adjoint.constraint_params_backward(m, bc)
+  model.constraint_params_backward(m, bc)
 
 
 @event_scope
@@ -507,9 +507,9 @@ def noncontact_constraint_backward(
   """Accumulates non-contact residuals in input position and velocity space."""
   _residual_constraint(m, d, d_bwd, ctx_Jaref, lam, res_qvel, bc.res_dof, bc)
   if m.ntendon:
-    constraint_adjoint.tendon_constraint_backward(m, d_bwd, lam, ctx_Jaref, bc)
+    constraint_bwd.tendon_constraint_backward(m, d_bwd, lam, ctx_Jaref, bc)
   wp.launch(
-    smooth_kinematics_adjoint.dof_to_qpos,
+    kinematics.dof_to_qpos,
     dim=(d.nworld, m.njnt),
     inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d.qpos, bc.res_dof],
     outputs=[res_qpos],
@@ -526,7 +526,7 @@ def _residual_contact(
 ):
   """Accumulates contact residual VJPs without staging per-contact spatial adjoints."""
   wp.launch(
-    constraint_adjoint.contact_residual(int(m.opt.cone), m.geom_friction.requires_grad, m.pair_friction.requires_grad),
+    constraint_bwd.contact_residual(int(m.opt.cone), m.geom_friction.requires_grad, m.pair_friction.requires_grad),
     dim=d_bwd.naconmax,
     # A warp per block spreads sparse contact batches across more SMs.
     block_dim=32,
@@ -593,8 +593,8 @@ def contact_constraint_backward(
   """Accumulates the contact residual VJP in input position and velocity space."""
   _residual_contact(m, d, d_bwd, lam, res_qvel, bc)
   if m.nflex:
-    collision_flex_adjoint.residual(m, d_bwd, lam, bc)
-  collision_adjoint.contact_qpos_vjp(
+    collision_flex_bwd.residual(m, d_bwd, lam, bc)
+  collision_primitive_bwd.contact_qpos_vjp(
     m,
     d_bwd,
     d.qpos,
@@ -608,7 +608,7 @@ def contact_constraint_backward(
     from_contact_jacobian=True,
   )
   if d.mocap_pos.grad is not None or d.mocap_quat.grad is not None:
-    smooth_kinematics_adjoint.kinematics_mocap_backward(m, d_bwd, bc, contact=True)
+    kinematics.kinematics_mocap_backward(m, d_bwd, bc, contact=True)
 
 
 @event_scope
@@ -616,7 +616,7 @@ def smooth_params_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, bc: Ba
   """Accumulates smooth Model parameter gradients."""
   if m.dof_armature.requires_grad or m.dof_damping.requires_grad:
     wp.launch(
-      model_adjoint.smooth_param_vjp,
+      model.smooth_param_vjp,
       dim=(d.nworld, m.nv),
       inputs=[m.opt.disableflags, m.dof_armature, m.dof_damping, d.qvel, d_bwd.qacc, lam, bc.y_remap, bc.w_dir],
       outputs=[
@@ -649,14 +649,14 @@ def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc:
     if d_bwd.naconmax:
       contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
     noncontact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc.solver_ctx.Jaref, bc)
-  forward_adjoint.smooth_qvel_backward(
+  forward_bwd.smooth_qvel_backward(
     m, d, d_bwd, lam, bc.adj_qvel, bc, copied_wrench_grad=_copied_grad(d.xfrc_applied, d_out.xfrc_applied)
   )
-  smooth_adjoint.actuation_backward(m, d, d_out, d_bwd, lam, bc.adj_qvel, bc)
-  forward_adjoint.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
+  smooth_bwd.actuation_backward(m, d, d_out, d_bwd, lam, bc.adj_qvel, bc)
+  forward_bwd.smooth_qpos_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
   smooth_params_backward(m, d, d_bwd, lam, bc)
   if m.nflex:
-    smooth_flex_adjoint.backward(m, d_bwd, lam, bc)
+    smooth_flex_bwd.backward(m, d_bwd, lam, bc)
 
 
 _STEP_IN_FIELDS = (
@@ -710,8 +710,8 @@ _STEP_MODEL_FIELDS = (
     "geom_friction",
     "pair_friction",
   )
-  + smooth_flex_adjoint.PARAMETER_FIELDS
-  + collision_flex_adjoint.PARAMETER_FIELDS
+  + smooth_flex_bwd.PARAMETER_FIELDS
+  + collision_flex_bwd.PARAMETER_FIELDS
 )
 _KINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
 _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
@@ -748,7 +748,7 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
         raise NotImplementedError("adjoint.step_backward does not support speculative contacts")
       if m.callback.contactfilter:
         raise NotImplementedError("adjoint.step_backward does not support the contactfilter callback")
-      collision_adjoint.assert_collision_supported(m)
+      collision_primitive_bwd.assert_collision_supported(m)
   except NotImplementedError as error:
     return (str(error),)
   return ()
@@ -884,7 +884,7 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext) -
     )
   if replay and m.nflex:
     smooth.flex(m, d_bwd)
-  if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_adjoint.implicit_solve(m):
+  if m.opt.integrator == IntegratorType.IMPLICITFAST and forward_bwd.implicit_solve(m):
     derivative.deriv_smooth_vel(m, d_bwd, bc.qDeriv, bc.free_block)
   return d_bwd
 
@@ -895,7 +895,7 @@ def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data, *, checkp
   _reset_backward_context(m, d_out, bc)
   d_bwd = step_backward_scratch(m, d, d_out, bc)
   if any(getattr(d_out, name).grad is not None for name in _KINEMATICS_OUT_FIELDS):
-    forward_adjoint.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
+    forward_bwd.kinematics_backward(m, d_out, d_bwd, bc, tendons=False)
   else:
     bc.adj_qpos.zero_()
     if m.nmocap:
@@ -905,8 +905,8 @@ def step_backward(bc: BackwardContext, m: Model, d: Data, d_out: Data, *, checkp
   # Residual writeback subtracts these buffers, so direct output seeds enter with a minus sign.
   for field, residual in ((d_out.ten_length, bc.res_ten_length), (d_out.ten_J, bc.res_ten_J)):
     if field.grad is not None:
-      wp.launch(adjoint_util.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
-  _, _, adj_qacc = forward_adjoint.advance_backward(m, d_out, d_bwd, bc, checkpoint=checkpoint)
+      wp.launch(math_bwd.sub_cols, dim=field.shape, inputs=[residual, field.grad], outputs=[residual])
+  _, _, adj_qacc = forward_bwd.advance_backward(m, d_out, d_bwd, bc, checkpoint=checkpoint)
   _forward_backward_ift(m, d, d_out, d_bwd, adj_qacc, bc)
   _write_input_adjoints(d, bc)
   _write_user_adjoints(d, d_out, bc)
@@ -932,13 +932,13 @@ def fwd_kinematics_backward(bc: BackwardContext, m: Model, d: Data):
     smooth.kinematics1(m, d_bwd)
   if m.nflex:
     smooth.flex(m, d_bwd)
-  forward_adjoint.kinematics_backward(m, d, d_bwd, bc)
+  forward_bwd.kinematics_backward(m, d, d_bwd, bc)
   _write_kinematics_adjoints(d, bc)
 
 
 # Preserve the smooth zero-angle derivatives of our quaternion helpers.
-wp.func_grad(math.quat_integrate)(adjoint_util.adj_quat_integrate)
-wp.func_grad(math.quat_to_vel)(adjoint_util.adj_quat_to_vel)
+wp.func_grad(math.quat_integrate)(math_bwd.adj_quat_integrate)
+wp.func_grad(math.quat_to_vel)(math_bwd.adj_quat_to_vel)
 diff.register_adjoint(
   "step",
   step_backward,

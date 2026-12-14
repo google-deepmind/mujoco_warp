@@ -264,8 +264,8 @@ def _run_diff(argv):
 
   import mujoco_warp as mjw
   from mujoco_warp import testspeed as forward_benchmark
-  from mujoco_warp._src import adjoint_util
   from mujoco_warp._src import cli
+  from mujoco_warp._src.backward import math as math_bwd
   from mujoco_warp._src.types import OverflowType
 
   backend = flags.DEFINE_enum("diff", "speed", ("warp", "mujoco", "speed"), "adjoint timing and finite-difference reference")
@@ -293,7 +293,7 @@ def _run_diff(argv):
       warn_overflow = m.opt.warn_overflow
       strict = forward_benchmark._OVERFLOW_BEHAVIOR.value == "error"
       m.opt.warn_overflow = 0 if strict else warn_overflow
-      initial = adjoint_util.clone_nograd(d) if backend.value != "speed" else None
+      initial = math_bwd.clone_nograd(d) if backend.value != "speed" else None
       controls = []
 
       def record(step, _trace, _latency):

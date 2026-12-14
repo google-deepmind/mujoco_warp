@@ -23,9 +23,9 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
-from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import diff
 from mujoco_warp._src import math
+from mujoco_warp._src.backward import math as math_bwd
 
 
 @wp.kernel(enable_backward=False)
@@ -99,7 +99,7 @@ class AdjointUtilTest(parameterized.TestCase):
       source.grad.fill_(0.25)
       originals[name] = values
 
-    cloned = adjoint_util.clone_nograd(d)
+    cloned = math_bwd.clone_nograd(d)
     self.assertEqual(cloned.nworld, nworld)
     self.assertIsNot(cloned.efc, d.efc)
     self.assertIsNot(cloned.contact, d.contact)

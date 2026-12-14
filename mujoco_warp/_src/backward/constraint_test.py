@@ -23,10 +23,10 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
-from mujoco_warp._src import adjoint
-from mujoco_warp._src import constraint_adjoint
 from mujoco_warp._src import diff
 from mujoco_warp._src import solver
+from mujoco_warp._src.backward import constraint as constraint_bwd
+from mujoco_warp._src.backward import context as adjoint
 
 
 class ConstraintAdjointTest(parameterized.TestCase):
@@ -125,7 +125,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     for a in arrays:
       a.fill_(-123)
     ctx.done.fill_(True)
-    constraint_adjoint.prepare_rows(m, replay, bc)
+    constraint_bwd.prepare_rows(m, replay, bc)
     for w, count in enumerate(d.nefc.numpy()):
       self.assertEqual(count, 6)
       for actual, reference in zip(arrays, expected):

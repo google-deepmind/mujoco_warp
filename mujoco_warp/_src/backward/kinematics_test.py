@@ -23,9 +23,9 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
-from mujoco_warp._src import adjoint
 from mujoco_warp._src import diff
-from mujoco_warp._src import smooth_kinematics_adjoint
+from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward import kinematics
 
 
 class SmoothAdjointKinematicsTest(parameterized.TestCase):
@@ -103,7 +103,7 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     result = wp.full_like(d.qpos, 0.25)
     bc.ceff.fill_(wp.inf)
     bc.kinematic_res_dof.fill_(wp.inf)
-    smooth_kinematics_adjoint.kinematics_qpos_vjp(
+    kinematics.kinematics_qpos_vjp(
       m,
       d,
       d.qpos,
@@ -205,7 +205,7 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     bc.adj_subtree_com.assign(com_bar)
     bc.adj_mocap_pos.fill_(wp.vec3(0.125))
     bc.adj_mocap_quat.fill_(wp.quat(-0.125, -0.125, -0.125, -0.125))
-    smooth_kinematics_adjoint.kinematics_mocap_backward(m, d, bc, contact=contact, scale=1.0)
+    kinematics.kinematics_mocap_backward(m, d, bc, contact=contact, scale=1.0)
     position_grad = bc.adj_mocap_pos.numpy() - 0.125
     rotation_grad = bc.adj_mocap_quat.numpy() + 0.125
     for world in range(nworld):

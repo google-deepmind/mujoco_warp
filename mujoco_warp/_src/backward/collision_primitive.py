@@ -16,11 +16,11 @@
 
 import warp as wp
 
-from mujoco_warp._src import collision_convex_adjoint
-from mujoco_warp._src import collision_flex_adjoint
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
-from mujoco_warp._src import smooth_kinematics_adjoint
+from mujoco_warp._src.backward import collision_convex as collision_convex_bwd
+from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
+from mujoco_warp._src.backward import kinematics
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.types import MJ_MINVAL
@@ -364,7 +364,7 @@ def _primitive_replay(
     geom.rot = m1
     geom.size = s1
     n0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
-    return collision_convex_adjoint._plane_replay(n0, p0, geom, type1, slot, point)
+    return collision_convex_bwd._plane_replay(n0, p0, geom, type1, slot, point)
   dist, pos, frame = float(0.0), wp.vec3(), wp.mat33()
   if type0 == GeomType.SPHERE and type1 == GeomType.SPHERE:
     dist, pos, n = collision_primitive_core.sphere_sphere(p0, s0[0], p1, s1[0], m0[:, 2], m1[:, 2])
@@ -440,7 +440,7 @@ def _narrowphase_vjp(collision_types: tuple):
   pairs = tuple(pair for pair, _ in collision_types if pair[0] != GeomType.HFIELD)
   kinds = tuple(kind for pair, kind in collision_types if pair[0] != GeomType.HFIELD)
   contracts = tuple(
-    collision_convex_adjoint._convex_contract if kind == CollisionType.CONVEX else _primitive_contract for kind in kinds
+    collision_convex_bwd._convex_contract if kind == CollisionType.CONVEX else _primitive_contract for kind in kinds
   )
 
   @wp.kernel(module="unique", enable_backward=False)
@@ -506,16 +506,16 @@ def _narrowphase_vjp(collision_types: tuple):
 
     if wp.static(len(hfield_types) > 0):
       if type0 == GeomType.HFIELD:
-        replay = collision_convex_adjoint._HfieldReplay()
+        replay = collision_convex_bwd._HfieldReplay()
         replay.contact_case = hf_case[cid]
-        if (replay.contact_case & collision_convex_adjoint._CASE_TAG_MASK) == collision_convex_adjoint._CASE_DEAD:
+        if (replay.contact_case & collision_convex_bwd._CASE_TAG_MASK) == collision_convex_bwd._CASE_DEAD:
           return
         replay.prism = hf_prism[cid]
         replay.top = hf_top[cid]
         replay.feature = hf_feature[cid]
         replay.direction = hf_direction[cid]
         replay.reference = hf_reference[cid]
-        if replay.contact_case & collision_convex_adjoint._CASE_EPA_RAY_BIT:
+        if replay.contact_case & collision_convex_bwd._CASE_EPA_RAY_BIT:
           replay.closest_prism = hf_closest_prism[cid]
           replay.closest_direction = hf_closest_direction[cid]
           replay.closest_feature = hf_closest_feature[cid]
@@ -532,10 +532,10 @@ def _narrowphase_vjp(collision_types: tuple):
           if type1 == wp.static(hfield_types[i]):
             offset = wp.vec3()
             if wp.static(hfield_types[i] == GeomType.CYLINDER):
-              offset = collision_convex_adjoint._hfield_interpolation_offset(p0, q0, geom1, q1, replay, contact_pos_in[cid])
+              offset = collision_convex_bwd._hfield_interpolation_offset(p0, q0, geom1, q1, replay, contact_pos_in[cid])
             # Unpack because each static type gets a distinct wp.grad tuple type.
             dp0, dq0, dgeom1, dq1, _dtype, _dreplay, _dpbar, _ddbar, _dfbar, _doffset = wp.grad(
-              collision_convex_adjoint._hfield_contract
+              collision_convex_bwd._hfield_contract
             )(p0, q0, geom1, q1, wp.static(hfield_types[i]), replay, pos_bar, dist_bar, frame_bar, offset)
             wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)  # kernel_analyzer: ignore[atomic]
             wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
@@ -571,7 +571,7 @@ def _narrowphase_vjp(collision_types: tuple):
           )
         if wp.static(pairs[i] == (GeomType.CAPSULE.value, GeomType.CYLINDER.value)) and feature[2] > 0:
           dp0, dq0, dp1, dq1, _ds0, _ds1, _dreference, _dfeature, dmargin, _dpbar, _ddbar, _dfbar = wp.grad(
-            collision_convex_adjoint._capsule_cylinder_contract
+            collision_convex_bwd._capsule_cylinder_contract
           )(p0, q0, p1, q1, s0, s1, reference, feature, contact_includemargin_in[cid], pos_bar, dist_bar, frame_bar)
           if adj_contact_includemargin_out:
             adj_contact_includemargin_out[cid] += dmargin
@@ -621,7 +621,7 @@ def contact_qpos_vjp(
 ):
   """Accumulates contact residual VJPs (res_* = dr/dx^T lam) into res_qpos via geometry poses."""
   if bc is None:
-    from mujoco_warp._src import adjoint
+    from mujoco_warp._src.backward import context as adjoint
 
     bc = adjoint.create_backward_context(m, d_out)
   # Mirror forward dispatch, including its primitive box-box override.
@@ -638,10 +638,10 @@ def contact_qpos_vjp(
   ctx = bc.collision_ctx
   if ctx is not None:
     ctx.overflow.zero_()
-    collision_convex_adjoint.hfield_contact_witness(m, d_out, ctx)
+    collision_convex_bwd.hfield_contact_witness(m, d_out, ctx)
     for (type0, type1), kind in collision_types:
       if kind == CollisionType.CONVEX and type0 != GeomType.HFIELD:
-        collision_convex_adjoint.convex_contact_witness(m, d_out, ctx, type0, type1)
+        collision_convex_bwd.convex_contact_witness(m, d_out, ctx, type0, type1)
   wp.launch(
     _narrowphase_vjp(collision_types),
     dim=d_out.contact.pos.shape[0],
@@ -680,10 +680,10 @@ def contact_qpos_vjp(
     outputs=[bc.res_geom_xpos, bc.res_geom_xquat, d_out.contact.includemargin.grad],
   )
   if m.nflex:
-    collision_flex_adjoint.geometry(m, d_out, bc)
+    collision_flex_bwd.geometry(m, d_out, bc)
   # For a contact column v + w x (p - com), the direct COM cotangent w x v_bar
   # cancels the change of origin in cdof. Independent input cotangents still need both.
-  smooth_kinematics_adjoint.kinematics_qpos_vjp(
+  kinematics.kinematics_qpos_vjp(
     m,
     d_out,
     qpos_in,

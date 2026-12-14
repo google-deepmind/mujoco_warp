@@ -17,9 +17,9 @@
 import warp as wp
 
 from mujoco_warp._src import collision_gjk
-from mujoco_warp._src import collision_gjk_adjoint
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
+from mujoco_warp._src.backward import collision_gjk as collision_gjk_bwd
 from mujoco_warp._src.collision_convex import _HFIELD_CLIP
 from mujoco_warp._src.collision_convex import _HFIELD_EDGE
 from mujoco_warp._src.collision_convex import _HFIELD_FACE
@@ -94,7 +94,7 @@ def _smooth_witness_normal(geom: Geom, geomtype: int, point: wp.vec3) -> wp.vec3
   offset = point - geom.pos
   if geomtype == GeomType.ELLIPSOID:
     local = wp.transpose(geom.rot) @ offset
-    return wp.normalize(geom.rot @ collision_gjk_adjoint._ellipsoid_normal(local, geom.size, geom.margin))
+    return wp.normalize(geom.rot @ collision_gjk_bwd._ellipsoid_normal(local, geom.size, geom.margin))
   if geomtype == GeomType.CAPSULE:
     axis = geom.rot[:, 2]
     return wp.normalize(offset - axis * wp.clamp(wp.dot(offset, axis), -geom.size[1], geom.size[1]))
@@ -600,8 +600,8 @@ def _hfield_simplex(
       height = wp.dot(point2 - geom2.pos, axis)
       feature = wp.where(height > 0.0, 0, wp.where(height < 0.0, 1, 2))
     elif axial_cap:
-      feature += collision_gjk_adjoint._CYLINDER_AXIAL_CAP
-    ok, direction = collision_gjk_adjoint._recover_direction(
+      feature += collision_gjk_bwd._CYLINDER_AXIAL_CAP
+    ok, direction = collision_gjk_bwd._recover_direction(
       geom2.vert, geomtype2, point2, feature, geom2.pos, geom2.rot, geom2.size, geom2.margin, geom2.vertadr, reference
     )
     if not ok:
@@ -982,7 +982,7 @@ def _hfield_witness(
     return
   else:
     geom1.polyvert = winning_prism
-  _probe_dist, ncontact, _probe_point1, _probe_point2, tag, result, closest_idx, witness_idx = collision_gjk_adjoint._ccd_probe(
+  _probe_dist, ncontact, _probe_point1, _probe_point2, tag, result, closest_idx, witness_idx = collision_gjk_bwd._ccd_probe(
     tolerance,
     gap,
     gjk_iterations,
@@ -1009,7 +1009,7 @@ def _hfield_witness(
   surface_case = wp.where(wp.length_sq(winner.surface[1] - winner.surface[0]) > 0.0, int(_CASE_SURFACE_FACE_BIT), 0)
 
   if geomtype2 == GeomType.SPHERE or geomtype2 == GeomType.CAPSULE:
-    if tag == collision_gjk_adjoint._TAG_GJK_FEATURE:
+    if tag == collision_gjk_bwd._TAG_GJK_FEATURE:
       dim = result.dim
       if dim < 1 or dim > 3:
         return
@@ -1025,14 +1025,14 @@ def _hfield_witness(
       case_out[cid] = surface_case | int(_CASE_GJK_FEATURE) | (dim << _CASE_DIM_SHIFT) | (signs << _CASE_SIGN_SHIFT)
       return
 
-  is_gjk = tag == collision_gjk_adjoint._TAG_GJK_FEATURE
+  is_gjk = tag == collision_gjk_bwd._TAG_GJK_FEATURE
   face_vertices = wp.vec3i()
   reference = wp.vec3()
   if is_gjk:
     if result.dim < 1 or result.dim > 3:
       return
     reference = result.x2 - result.x1
-  elif tag == collision_gjk_adjoint._TAG_EPA and witness_idx >= 0:
+  elif tag == collision_gjk_bwd._TAG_EPA and witness_idx >= 0:
     face_vertices = _get_face_verts(epa_face[witness_idx])
     reference = epa_pr[closest_idx]
   else:
@@ -1204,7 +1204,7 @@ def _hfield_tangent_point(geom: Geom, replay: _HfieldReplay) -> tuple[int, wp.ve
   normal = wp.vec3()
   point1, point2 = wp.vec3(), wp.vec3()
   if dim > 0:
-    ok, _distance, point1, point2, normal = collision_gjk_adjoint._replay_gjk(
+    ok, _distance, point1, point2, normal = collision_gjk_bwd._replay_gjk(
       geom.vert,
       dim,
       GeomType.CYLINDER.value,
@@ -1218,7 +1218,7 @@ def _hfield_tangent_point(geom: Geom, replay: _HfieldReplay) -> tuple[int, wp.ve
       geom.vertadr,
     )
   else:
-    ok, _distance, point1, point2 = collision_gjk_adjoint._replay_epa(
+    ok, _distance, point1, point2 = collision_gjk_bwd._replay_epa(
       geom.vert,
       GeomType.CYLINDER.value,
       sampled_feature,
@@ -1305,7 +1305,7 @@ def _hfield_replay(
     return plane_dist, geom1_mat @ plane_point + geom1_pos, make_frame(geom1_mat @ plane_normal)
 
   if tag == _CASE_FROZEN:
-    dist0, x1w, x2w = collision_gjk_adjoint._replay_frozen(
+    dist0, x1w, x2w = collision_gjk_bwd._replay_frozen(
       prism, (contact_case & _CASE_NEG_BIT) != 0, geom1_pos, geom1_mat, geom2_pos, geom2_mat
     )
     return dist0, 0.5 * (x1w + x2w), make_frame(x1w - x2w if dist0 <= 0.0 else x2w - x1w)
@@ -1341,7 +1341,7 @@ def _hfield_replay(
     if geomtype2 == GeomType.SPHERE or geomtype2 == GeomType.CAPSULE:
       axis_f = wp.vec3(local_mat[0, 2], local_mat[1, 2], local_mat[2, 2])
       half_f = wp.where(geomtype2 == GeomType.CAPSULE, geom2_size[1], 0.0)
-      ok, dist, x1, x2, normal_f = collision_gjk_adjoint._replay_gjk_feature(
+      ok, dist, x1, x2, normal_f = collision_gjk_bwd._replay_gjk_feature(
         dim,
         contact_case >> _CASE_SIGN_SHIFT,
         prism,
@@ -1352,7 +1352,7 @@ def _hfield_replay(
         shape_margin,
       )
     else:
-      ok, dist, x1, x2, normal_f = collision_gjk_adjoint._replay_gjk(
+      ok, dist, x1, x2, normal_f = collision_gjk_bwd._replay_gjk(
         mesh_vert,
         dim,
         geomtype2,
@@ -1369,7 +1369,7 @@ def _hfield_replay(
       return _hfield_contact_geometry(dist, x1, x2, normal_f, margin, geom1_pos, geom1_mat, top, contact_case)
     return 0.0, wp.vec3(), wp.mat33()
   elif tag == _CASE_EPA:
-    ok, dist, x1, x2 = collision_gjk_adjoint._replay_epa(
+    ok, dist, x1, x2 = collision_gjk_bwd._replay_epa(
       mesh_vert,
       geomtype2,
       feature,

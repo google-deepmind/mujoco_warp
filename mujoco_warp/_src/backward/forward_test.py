@@ -23,10 +23,10 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
-from mujoco_warp._src import adjoint
 from mujoco_warp._src import diff
-from mujoco_warp._src import forward_adjoint
 from mujoco_warp._src import smooth
+from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward import forward as forward_bwd
 
 
 class ForwardAdjointTest(parameterized.TestCase):
@@ -69,10 +69,10 @@ class ForwardAdjointTest(parameterized.TestCase):
     bc.qLD.fill_(wp.inf)
     bc.qacc_advance.fill_(wp.inf)
     bc.y_remap.fill_(wp.inf)
-    forward_adjoint._integration_solve(m, d, rhs, bar, bc)
+    forward_bwd._integration_solve(m, d, rhs, bar, bc)
     if wp.get_device().is_cuda:
       with wp.ScopedCapture() as capture:
-        forward_adjoint._integration_solve(m, d, rhs, bar, bc)
+        forward_bwd._integration_solve(m, d, rhs, bar, bc)
       bc.qacc_advance.fill_(wp.inf)
       bc.y_remap.fill_(wp.inf)
       wp.capture_launch(capture.graph)

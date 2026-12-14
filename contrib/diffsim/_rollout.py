@@ -16,8 +16,8 @@
 
 import warp as wp
 
-from mujoco_warp._src import adjoint
 from mujoco_warp._src import forward
+from mujoco_warp._src.backward import context as adjoint
 
 
 @wp.kernel(enable_backward=False)

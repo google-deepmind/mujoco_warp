@@ -16,15 +16,15 @@
 
 import warp as wp
 
-from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import collision_flex
 from mujoco_warp._src import collision_gjk
-from mujoco_warp._src import collision_gjk_adjoint
 from mujoco_warp._src import collision_primitive_core
-from mujoco_warp._src import constraint_adjoint
 from mujoco_warp._src import math
-from mujoco_warp._src import smooth_flex_adjoint
 from mujoco_warp._src import support
+from mujoco_warp._src.backward import collision_gjk as collision_gjk_bwd
+from mujoco_warp._src.backward import constraint as constraint_bwd
+from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.math import make_frame
 from mujoco_warp._src.types import MJ_MAXVAL
@@ -438,7 +438,7 @@ def _prepare_features(rigid: bool):
       g1 = _element_mesh(vertices_out, 8 * cid + 4, dim1 + 1, 2.0 * radius1 + margin)
       cutoff = radius0 + radius1 + margin
 
-    dist, count, p0, p1, tag, result, closest, witness = collision_gjk_adjoint._ccd_probe(
+    dist, count, p0, p1, tag, result, closest, witness = collision_gjk_bwd._ccd_probe(
       opt_ccd_tolerance[world % opt_ccd_tolerance.shape[0]],
       cutoff,
       iterations,
@@ -458,13 +458,13 @@ def _prepare_features(rigid: bool):
       world,
       overflow_out,
     )
-    if count <= 0 or result.dim <= 0 or (tag == collision_gjk_adjoint._TAG_EPA and witness < 0):
+    if count <= 0 or result.dim <= 0 or (tag == collision_gjk_bwd._TAG_EPA and witness < 0):
       wp.atomic_or(overflow_out, world, int(OverflowType.CCD))
       return
     simplex0 = mat43(result.simplex1)
     indices0, indices1 = wp.vec4i(result.simplex_index1), wp.vec4i(result.simplex_index2)
     size = int(result.dim)
-    if tag == collision_gjk_adjoint._TAG_EPA:
+    if tag == collision_gjk_bwd._TAG_EPA:
       vertices = collision_gjk._get_face_verts(epa_face_out[cid, witness])
       simplex0, size = mat43(), 3
       for i in range(3):
@@ -867,8 +867,8 @@ def _residual(interpolated: bool, sparse: bool):
               dof = dof_parentid[dof]
     frame, friction = contact_frame_in[cid], contact_friction_in[cid]
     # Differentiate both factors of -lambda.T J.T force at the saved solver solution.
-    jacobian_grad = wp.grad(constraint_adjoint.contact_jacobian_contract)(frame, friction, z, force_ref, dim, elliptic)
-    force_grad = wp.grad(constraint_adjoint.contact_force_contract)(
+    jacobian_grad = wp.grad(constraint_bwd.contact_jacobian_contract)(frame, friction, z, force_ref, dim, elliptic)
+    force_grad = wp.grad(constraint_bwd.contact_force_contract)(
       frame,
       friction,
       velocity,
@@ -1067,7 +1067,7 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
     ]
     pairs += [(value, None) for value in (d.contact.geom, d.contact.flex, d.contact.worldid, d.nacon, *material_bars)]
     phi = wp.empty(d.naconmax, dtype=float)
-    adjoint_util.launch_vjp(_material_contract, d.naconmax, pairs, [phi], [wp.full(d.naconmax, -1.0)])
+    math_bwd.launch_vjp(_material_contract, d.naconmax, pairs, [phi], [wp.full(d.naconmax, -1.0)])
 
 
 @wp.func
@@ -1404,8 +1404,8 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
     (bc.adj_efc_pos, None),
   ]
   phi = wp.empty(d.naconmax, dtype=float)
-  adjoint_util.launch_vjp(_geometry_contract, d.naconmax, pairs, [phi], [wp.ones_like(phi)])
+  math_bwd.launch_vjp(_geometry_contract, d.naconmax, pairs, [phi], [wp.ones_like(phi)])
   if radius_bar is not None:
     target, residual = m.flex_radius.grad.reshape((1, -1)), radius_bar.reshape((1, -1))
-    wp.launch(adjoint_util.sub_cols, dim=target.shape, inputs=[target, residual], outputs=[target])
-  smooth_flex_adjoint.scatter_vertex_gradients(m, d, bc.res_flexvert_xpos, bc.res_qpos, bc=bc, mocap_scale=-1.0)
+    wp.launch(math_bwd.sub_cols, dim=target.shape, inputs=[target, residual], outputs=[target])
+  smooth_flex_bwd.scatter_vertex_gradients(m, d, bc.res_flexvert_xpos, bc.res_qpos, bc=bc, mocap_scale=-1.0)
