@@ -6439,6 +6439,72 @@ class FlexContactParityTest(parameterized.TestCase):
       self.assertFalse(np.allclose([c["dist"] for c in w_contacts_all[0]], [c["dist"] for c in w_contacts_all[1]]))
 
   @parameterized.parameters(1, 2)
+  def test_contact_3d_flex_box(self, nworld):
+    """Test analytic box contacts with tetrahedra, including radius, margin, and rotated edge/corner."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="box" size="0.02 0.02 0.02" pos="0.03 0.03 -0.015"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom type="box" size="0.01 0.01 0.01" pos="-0.012 -0.012 -0.012"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom type="box" size="0.015 0.015 0.015" pos="0.345 0.045 0.048" euler="25 35 15"/>
+          </body>
+          <flexcomp name="tet1" type="direct" dim="3" radius="0.002" mass="1"
+                    point="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1" element="0 1 2 3">
+            <contact selfcollide="none" margin="0.005"/>
+          </flexcomp>
+          <flexcomp name="tet2" type="direct" dim="3" radius="0.002" mass="1" pos="0.3 0 0"
+                    point="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1" element="0 1 2 3">
+            <contact selfcollide="none" margin="0.005"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, 2] -= 0.002
+      d.qpos.assign(qpos)
+
+    d.nacon.fill_(-1)
+    for arr in (d.contact.dist, d.contact.pos, d.contact.frame):
+      arr.fill_(wp.inf)
+    for arr in (d.contact.geom, d.contact.flex, d.contact.elem, d.contact.vert):
+      arr.fill_(-1)
+
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    self.assertEqual(d.nacon.numpy()[0], nworld * 3)
+
+    w_contacts_all = []
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_flex(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      self.assertEqual(mjd.ncon, 3)
+
+      w_contacts = self._get_sorted_contacts(d, d.nacon.numpy()[0], world_idx=w, is_warp=True)
+      m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+      self._assert_contact_parity(w_contacts, m_contacts)
+      w_contacts_all.append(w_contacts)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose([c["dist"] for c in w_contacts_all[0]], [c["dist"] for c in w_contacts_all[1]]))
+
+  @parameterized.parameters(1, 2)
   def test_contact_3d_flex_flat_tetrahedron(self, nworld):
     """Test that sphere and capsule contacts with a nearly flat tetrahedron fall back to CCD."""
     mjm, mjd, m, d = test_data.fixture(

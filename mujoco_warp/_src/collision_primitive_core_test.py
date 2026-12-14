@@ -1981,5 +1981,79 @@ class CapsuleTetrahedronTest(parameterized.TestCase):
     np.testing.assert_allclose(np.dot(pos.numpy()[0], expected_normal), 0.5 * (radius - separation), atol=1e-6)
 
 
+@wp.kernel(enable_backward=False)
+def box_tetrahedron_kernel(
+  # In:
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
+  v0: wp.vec3,
+  v1: wp.vec3,
+  v2: wp.vec3,
+  v3: wp.vec3,
+  tet_radius: float,
+  margin: float,
+  # Out:
+  valid_out: wp.array[bool],
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  valid, dist, pos, normal = collision_primitive_core.box_tetrahedron(
+    box_pos, box_rot, box_size, v0, v1, v2, v3, tet_radius, margin
+  )
+  valid_out[0] = valid
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+
+
+class BoxTetrahedronTest(parameterized.TestCase):
+  """Tests for box_tetrahedron collision with the unit tetrahedron."""
+
+  _SQRT1_3 = np.sqrt(1.0 / 3.0)
+
+  @parameterized.named_parameters(
+    # box face pressing into bottom tet face z = 0 by 0.02
+    ("box_face_penetrating", [0.25, 0.25, -0.08], [0.1, 0.1, 0.1], 0.0, -0.02, [0.0, 0.0, 1.0]),
+    # box corner (-0.1,-0.1,-0.1) poking into diagonal face x + y + z = 1
+    ("box_corner_tet_face", [0.4, 0.4, 0.45], [0.1, 0.1, 0.1], 0.0, -0.05 * _SQRT1_3, [-_SQRT1_3] * 3),
+    # separated tet vertex (0,0,0) within tet_radius of box corner (0.1,0.1,0.1)
+    ("separated_kkt_vertex", [-0.11, -0.11, -0.11], [0.1, 0.1, 0.1], 0.03, np.sqrt(3.0) * 0.01 - 0.03, [_SQRT1_3] * 3),
+    # box flat face separated by 0.01 below bottom tet face z = 0, within tet_radius = 0.02
+    ("separated_parallel_face", [0.25, 0.25, -0.11], [0.1, 0.1, 0.1], 0.02, -0.01, [0.0, 0.0, 1.0]),
+  )
+  def test_box_tetrahedron(self, box_pos, box_size, tet_radius, expected_dist, expected_normal):
+    valid = wp.zeros(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    tet = [wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0), wp.vec3(0.0, 0.0, 1.0)]
+    wp.launch(
+      box_tetrahedron_kernel,
+      dim=1,
+      inputs=[wp.vec3(box_pos), wp.mat33(np.eye(3)), wp.vec3(box_size), *tet, tet_radius, 0.05],
+      outputs=[valid, dist, pos, normal],
+    )
+    self.assertTrue(valid.numpy()[0])
+    np.testing.assert_allclose(dist.numpy()[0], expected_dist, atol=1e-5)
+    np.testing.assert_allclose(normal.numpy()[0], expected_normal, atol=1e-5)
+
+  def test_degenerate_tetrahedron(self):
+    valid = wp.ones(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    tet = [wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.3, 0.0, -0.1), wp.vec3(0.0, 0.3, -0.2), wp.vec3(0.3, 0.3, -0.3)]
+    wp.launch(
+      box_tetrahedron_kernel,
+      dim=1,
+      inputs=[wp.vec3(0.15, 0.15, -0.15), wp.mat33(np.eye(3)), wp.vec3(0.1, 0.1, 0.1), *tet, 0.0, 0.01],
+      outputs=[valid, dist, pos, normal],
+    )
+    self.assertFalse(valid.numpy()[0])
+    np.testing.assert_allclose(dist.numpy()[0], collision_primitive_core.MJ_MAXVAL, atol=1e-6)
+
+
 if __name__ == "__main__":
   absltest.main()
