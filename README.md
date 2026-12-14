@@ -135,19 +135,18 @@ Differentiability is available through [Warp tapes](https://nvidia.github.io/war
 
 ```python
 m = mjw.put_model(mjm)
-d, d_out = mjw.make_data(mjm), mjw.make_data(mjm)
+nstep = 4
+data = [mjw.make_data(mjm) for _ in range(nstep + 1)]
+
 with wp.Tape() as tape:
-  mjw.step(m, d, d_out)
-tape.backward(grads={d_out.qvel: wp.ones_like(d_out.qvel)})
+  for i in range(nstep):
+    mjw.step(m, data[i], data[i + 1])
+  mjw.fwd_kinematics(m, data[-1])
+  loss = ...
+tape.backward(loss=loss)
 ```
 
-Keep the input and output `Data` separate. Preserve each step's inputs and outputs until backward, or restore the inputs and replay the step into the same output buffers. Compatible `step` and `fwd_kinematics` calls on the same tape share private scratch.
-
-Record any `mjw.fwd_kinematics(m, d_out)` that refreshes a step's poses on the same tape. The backward pass reuses retained poses and recomputes those that the recorded refresh overwrote.
-
-For checkpointed rollouts, record one step on a tape and reuse it after restoring each checkpoint. Before CUDA graph capture, run a taped step and its backward pass to warm up the kernels and model checks. Keep the tape alive and unchanged while replaying the graph.
-
-Gradients currently require the Newton solver and either the Euler or implicitfast integrator. Unsupported configurations raise an error.
+Pass a separate `Data` object as `d_out` for each recorded step. Preserve the contents of `d` and `d_out` until `tape.backward()`.
 
 # Batch Rendering
 
