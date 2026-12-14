@@ -24,7 +24,6 @@ import warp as wp
 
 import mujoco_warp as mjw
 from mujoco_warp._src import diff
-from mujoco_warp._src import forward
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import SavedStep
@@ -78,16 +77,13 @@ def _compare(metrics, prefix, adjoint, finite, worlds, epsilon, atol, rtol):
     metrics.update({f"{prefix}.{key}": value for key, value in result.items()})
 
 
-def _native_rollout(mjm, initial, controls, world):
+def _native_rollout(mjm, m, initial, controls, world):
   """Build a float64 reference that restores the same initial state for each trial."""
   data = mujoco.MjData(mjm)
-  data.time = float(initial.time.numpy()[world])
-  for name in (*forward._STEP_STATE_FIELDS, "qacc_warmstart"):
-    if name != "time":
-      getattr(data, name)[:] = getattr(initial, name).numpy()[world]
   spec = mujoco.mjtState.mjSTATE_INTEGRATION
-  state = np.empty(mujoco.mj_stateSize(mjm, spec))
-  mujoco.mj_getState(mjm, data, state, spec)
+  states = wp.empty((initial.nworld, mujoco.mj_stateSize(mjm, spec)), dtype=float, device=initial.qvel.device)
+  mjw.get_state(m, initial, states, mjw.State.INTEGRATION)
+  state = states.numpy()[world].astype(np.float64)
 
   def rollout(field=None, trial=None):
     mujoco.mj_resetData(mjm, data)
@@ -209,7 +205,7 @@ def check_gradients(mjm, m, initial, controls, backend, *, world_id=0, terminal_
 
   reference = rollout
   if backend == "mujoco":
-    reference = _native_rollout(mjm, initial, controls, world_id)
+    reference = _native_rollout(mjm, m, initial, controls, world_id)
     metrics["diff.forward_error"] = float(np.max(np.abs(reference()[0] - nominal[world_id])))
   dtype = float if backend == "mujoco" else np.float32
   for name, gradient in gradients.items():
