@@ -131,6 +131,52 @@ class TendonTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*out.qvel.numpy()))
 
+  @parameterized.product(nworld=(1, 2), geom=("sphere", "cylinder"))
+  def test_wrap_tangency(self, nworld, geom):
+    """Check path length and moment arms with a moving obstacle and two moving endpoints."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <default><geom mass="1" contype="0" conaffinity="0"/></default>
+        <worldbody>
+          <body pos=".05 -.03 0">
+            <joint axis="0 1 0"/>
+            <geom name="obstacle" type="{geom}" size=".35 .6"/>
+            <site name="side" pos="0 .7 0"/>
+          </body>
+          <body pos="1.1 .06 .17"><joint type="slide" axis="0 1 0"/><geom size=".05"/><site name="a"/></body>
+          <body pos="-1 .09 -.1"><joint type="slide" axis="1 0 0"/><geom size=".05"/><site name="b"/></body>
+        </worldbody>
+        <tendon>
+          <spatial><site site="a"/><geom geom="obstacle" sidesite="side"/><site site="b"/></spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    qpos = np.array([[0.07, -0.05, 0.1], [-0.13, 0.04, -0.1]], np.float32)[:nworld]
+    d.qpos.assign(qpos)
+    with wp.Tape() as tape:
+      mjw.fwd_kinematics(m, d)
+    jacobian_bar = np.array([[0.1, -0.3, 0.2], [0.12, 0.25, -0.17]], np.float32)[:nworld]
+    tape.backward(grads={d.ten_length: wp.full_like(d.ten_length, 30.0), d.ten_J: wp.array(jacobian_bar)})
+    actual = d.qpos.grad.numpy()
+
+    def objective(position, seed):
+      mjd.qpos[:] = position
+      mujoco.mj_forward(mjm, mjd)
+      self.assertEqual(mjd.ten_wrapnum[0], 4)
+      return 30.0 * mjd.ten_length[0] + mjd.ten_J.ravel() @ seed
+
+    for w, position in enumerate(qpos):
+      seed = jacobian_bar[w]
+      reference = [(objective(position + h, seed) - objective(position - h, seed)) / 2e-6 for h in np.eye(m.nq) * 1e-6]
+      np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
 
 if __name__ == "__main__":
   wp.init()

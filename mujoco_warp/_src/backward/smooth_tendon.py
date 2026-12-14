@@ -301,6 +301,11 @@ def _spatial_vjp(wrapped: bool):
       )  # kernel_analyzer: ignore[atomic]
     else:
       bodyg = geom_bodyid[geom]
+      # At external tangencies the total length is stationary with respect to
+      # sliding either wrap point along the surface. Differentiate the length
+      # at fixed local wrap points, avoiding cancellation with the arc VJP.
+      # Inside wraps use one point and retain the implicit derivative.
+      point_seed = lb if length == 0.0 else 0.0
       ga, gc0 = _segment_vjp(
         body_rootid,
         dof_bodyid,
@@ -316,7 +321,7 @@ def _spatial_vjp(wrapped: bool):
         count,
         a,
         c0,
-        lb,
+        point_seed,
         scale,
         adj_com_out,
         adj_cdof_out,
@@ -336,22 +341,31 @@ def _spatial_vjp(wrapped: bool):
         count,
         c1,
         b,
-        lb,
+        point_seed,
         scale,
         adj_com_out,
         adj_cdof_out,
       )  # kernel_analyzer: ignore[atomic]
-      grads = wp.grad(_wrap_contract)(a, b, pos, quat, radius, wrap_type[adr], side, scale * lb, gc0, gc1)
+      grads = wp.grad(_wrap_contract)(a, b, pos, quat, radius, wrap_type[adr], side, scale * point_seed, gc0, gc1)
       ga += grads[0]
       gb += grads[1]
+      force = grads[2]
+      torque = math_bwd.adj_quat_rotation(quat, grads[3])
+      if length > 0.0:
+        da = (scale * lb) * wp.normalize(a - c0)
+        db = (scale * lb) * wp.normalize(b - c1)
+        ga += da
+        gb += db
+        force -= da + db
+        torque -= wp.cross(c0 - pos, da) + wp.cross(c1 - pos, db)
       _point_vjp(
         xipos_in,
         xiquat_in,
         worldid,
         bodyg,
         pos,
-        grads[2],
-        math_bwd.adj_quat_rotation(quat, grads[3]),
+        force,
+        torque,
         adj_pos_out,
         adj_quat_out,
       )  # kernel_analyzer: ignore[atomic]
