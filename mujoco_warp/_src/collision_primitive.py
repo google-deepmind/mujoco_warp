@@ -1479,6 +1479,9 @@ def primitive_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_ta
       primitive_collision_types.append(types)
       primitive_collision_func.append(func)
 
+  if not primitive_collision_types:
+    return
+
   wp.launch(
     _primitive_narrowphase(primitive_collision_types, primitive_collision_func),
     dim=d.naconmax,

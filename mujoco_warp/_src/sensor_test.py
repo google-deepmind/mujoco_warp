@@ -1350,43 +1350,270 @@ class SensorTest(parameterized.TestCase):
 
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
-  @parameterized.product(flag=(DisableBit.CONTACT, DisableBit.CONSTRAINT), broadphase=list(BroadphaseType))
-  def test_sensor_collision_contacts_disabled(self, flag, broadphase):
+  _CONTACTS_DISABLED_XML = """
+    <mujoco>
+      <worldbody>
+        <geom name="plane" type="plane" size="10 10 .01"/>
+        <body pos="0 0 .05">
+          <freejoint/>
+          <geom name="sphere" size=".1"/>
+        </body>
+        <body pos=".5 .2 .3" euler="10 20 30">
+          <freejoint/>
+          <geom name="box" type="box" size=".1 .2 .1"/>
+        </body>
+        <body pos="-.5 0 .05">
+          <freejoint/>
+          <geom name="ball" size=".1"/>
+          <site name="ball" size=".12"/>
+        </body>
+      </worldbody>
+      <contact>
+        <pair geom1="sphere" geom2="box"/>
+      </contact>
+      <sensor>
+        <distance geom1="sphere" geom2="box" cutoff="2"/>
+        <normal geom1="plane" geom2="box" cutoff="2"/>
+        <fromto geom1="sphere" geom2="plane" cutoff="2"/>
+        <contact geom1="ball" geom2="plane" data="found dist"/>
+        <touch site="ball"/>
+      </sensor>
+    </mujoco>
+  """
+
+  @parameterized.product(
+    flag=(DisableBit.CONTACT, DisableBit.CONSTRAINT), broadphase=list(BroadphaseType), nworld=(1, 2), nconmax=(None, 0)
+  )
+  def test_sensor_collision_contacts_disabled(self, flag, broadphase, nworld, nconmax):
     """Collision sensors read the geom distance when contacts are disabled, as in MuJoCo C."""
     mjm, mjd, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <worldbody>
-          <geom name="plane" type="plane" size="10 10 .01"/>
-          <body pos="0 0 .05">
-            <freejoint/>
-            <geom name="sphere" type="sphere" size=".1"/>
-          </body>
-          <body pos=".5 .2 .3" euler="10 20 30">
-            <freejoint/>
-            <geom name="box" type="box" size=".1 .2 .1"/>
-          </body>
-        </worldbody>
-        <contact>
-          <pair geom1="sphere" geom2="box"/>
-        </contact>
-        <sensor>
-          <distance geom1="sphere" geom2="box" cutoff="2"/>
-          <normal geom1="plane" geom2="box" cutoff="2"/>
-          <fromto geom1="sphere" geom2="plane" cutoff="2"/>
-        </sensor>
-      </mujoco>
-      """,
+      xml=self._CONTACTS_DISABLED_XML,
       overrides={"opt.disableflags": flag, "opt.broadphase": broadphase},
+      nworld=nworld,
+      nconmax=nconmax,
     )
+
+    mjds = [mjd]
+    if nworld == 2:
+      # world 1: the box above the sphere and the sphere higher above the plane
+      qpos = d.qpos.numpy()
+      qpos[1, 2] = 0.3
+      qpos[1, 7:10] = [0.1, -0.1, 0.8]
+      d.qpos.assign(qpos)
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
 
     d.sensordata.fill_(wp.inf)
     mjw.forward(m, d)
 
+    sensordata = d.sensordata.numpy()
+    for worldid in range(nworld):
+      _assert_eq(sensordata[worldid], mjds[worldid].sensordata, f"sensordata world {worldid}")
+      # the sphere and the ball penetrate the plane, but contacts are disabled
+      self.assertEqual(mjds[worldid].ncon, 0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+    self.assertEqual(d.nacon.numpy()[0], 0)
+    np.testing.assert_array_equal(d.nefc.numpy(), 0)
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    mjd_out = mujoco.MjData(mjm)
+    mjw.get_data_into(mjd_out, mjm, d)
+    self.assertEqual(mjd_out.ncon, 0)
+
+  def test_sensor_collision_contacts_disabled_standalone(self):
+    """Collision sensors evaluate in sensor_pos after kinematics, without a collision pass."""
+    mjm, mjd, m, d = test_data.fixture(xml=self._CONTACTS_DISABLED_XML, overrides={"opt.disableflags": DisableBit.CONTACT})
+
+    d.sensordata.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.sensor_pos(m, d)
+
+    collision_types = (mujoco.mjtSensor.mjSENS_GEOMDIST, mujoco.mjtSensor.mjSENS_GEOMNORMAL, mujoco.mjtSensor.mjSENS_GEOMFROMTO)
+    collision_adr = [
+      mjm.sensor_adr[i] + k
+      for i in range(mjm.nsensor)
+      if mjm.sensor_type[i] in collision_types
+      for k in range(mjm.sensor_dim[i])
+    ]
+    _assert_eq(d.sensordata.numpy()[0, collision_adr], mjd.sensordata[collision_adr], "sensordata")
+    self.assertEqual(d.nacon.numpy()[0], 0)
+
+  @parameterized.parameters(0, DisableBit.NATIVECCD, DisableBit.MULTICCD)
+  def test_sensor_collision_contacts_disabled_pair_types(self, disableflags):
+    """Contacts disabled at runtime give the same collision sensors for every collider type."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0 .2 0 0 0 .2 0 0 0 .2"/>
+          <mesh name="cube" vertex="1 1 1 1 1 -1 1 -1 1 1 -1 -1 -1 1 1 -1 1 -1 -1 -1 1 -1 -1 -1" scale=".1 .1 .1"/>
+        </asset>
+        <worldbody>
+          <geom name="plane0" type="plane" size="10 10 .01"/>
+          <geom name="plane1" type="plane" size="1 1 .01" pos="0 0 2" euler="170 0 0"/>
+          <geom name="sdf0" type="sdf" mesh="cube" pos="-3 0 .05"/>
+          <body name="box0" pos="0 0 .08" euler="5 10 15">
+            <freejoint/>
+            <geom name="box0" type="box" size=".1 .1 .1"/>
+          </body>
+          <body name="box1" pos=".05 .02 .26" euler="20 5 40">
+            <freejoint/>
+            <geom name="box1" type="box" size=".1 .1 .1"/>
+          </body>
+          <body name="mesh" pos=".3 0 .1" euler="10 20 30">
+            <freejoint/>
+            <geom name="mesh" type="mesh" mesh="tet"/>
+          </body>
+          <body name="ball" pos=".1 .3 .12">
+            <freejoint/>
+            <geom name="ball" size=".1"/>
+          </body>
+          <body name="sdf1" pos="-3 .05 .2" euler="35 20 10">
+            <freejoint/>
+            <geom name="sdf1" type="sdf" mesh="cube"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance geom1="box0" geom2="box1" cutoff="2"/>
+          <normal geom1="box1" geom2="box0" cutoff="2"/>
+          <fromto geom1="mesh" geom2="box0" cutoff="2"/>
+          <distance geom1="plane0" geom2="mesh" cutoff="2"/>
+          <normal geom1="ball" geom2="box0" cutoff="2"/>
+          <fromto geom1="plane0" geom2="ball" cutoff="2"/>
+          <distance geom1="sdf0" geom2="sdf1" cutoff="2"/>
+          <distance geom1="plane0" geom2="plane1" cutoff="2"/>
+          <distance body1="box0" body2="world" cutoff="2"/>
+        </sensor>
+      </mujoco>
+      """,
+      overrides={"opt.disableflags": disableflags},
+      nconmax=256,
+      njmax=1024,
+    )
+
+    mjw.forward(m, d)
+    expected = d.sensordata.numpy().copy()
+    self.assertGreater(d.nacon.numpy()[0], 0)
+
+    for flag in (DisableBit.CONTACT, DisableBit.CONSTRAINT):
+      m.opt.disableflags = disableflags | flag
+      d.sensordata.fill_(wp.inf)
+      mjw.forward(m, d)
+      _assert_eq(d.sensordata.numpy(), expected, f"sensordata disableflags {m.opt.disableflags}")
+      self.assertEqual(d.nacon.numpy()[0], 0)
+      np.testing.assert_array_equal(d.nefc.numpy(), 0)
+
+    # contacts enabled again
+    m.opt.disableflags = disableflags
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    _assert_eq(d.sensordata.numpy(), expected, "sensordata contacts enabled again")
+    self.assertGreater(d.nacon.numpy()[0], 0)
+
+  def test_sensor_collision_contacts_disabled_skips_contactfilter(self):
+    """With contacts disabled, collision sensors do not invoke the contact filter callback."""
+    mjm, mjd, m, d = test_data.fixture(xml=self._CONTACTS_DISABLED_XML, overrides={"opt.disableflags": DisableBit.CONTACT})
+    ncall = [0]
+
+    def contactfilter(model, data):
+      ncall[0] += 1
+
+    m.callback.contactfilter = contactfilter
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    self.assertEqual(ncall[0], 0)
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
-    # the sphere penetrates the plane, but the sensor queries must not create contact rows
-    self.assertEqual(mjd.nefc, 0)
-    self.assertEqual(d.nefc.numpy()[0], 0)
+
+  def test_sensor_collision_contacts_disabled_missing_mesh(self):
+    """A mesh absent from a world (batched geom_dataid of -1) yields no collision sensor pair."""
+    xml = """
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0 .2 0 0 0 .2 0 0 0 .2"/>
+        </asset>
+        <worldbody>
+          <geom name="plane" type="plane" size="10 10 .01"/>
+          <body pos="0 0 .1" euler="10 20 30">
+            <freejoint/>
+            <geom name="mesh" type="mesh" mesh="tet"/>
+          </body>
+          <body pos=".5 0 .3">
+            <freejoint/>
+            <geom name="ball" size=".1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance geom1="mesh" geom2="ball" cutoff="2"/>
+          <distance geom1="plane" geom2="mesh" cutoff="2"/>
+          <distance geom1="plane" geom2="ball" cutoff="2"/>
+        </sensor>
+      </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+    meshid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "mesh")
+    dataid = np.tile(mjm.geom_dataid, (2, 1))
+    dataid[1, meshid] = -1
+    m.geom_dataid = wp.array(dataid, dtype=int)
+
+    mjw.forward(m, d)
+    expected = d.sensordata.numpy().copy()
+    # world 1 has no mesh: its mesh distances read the cutoff
+    np.testing.assert_allclose(expected[1, :2], 2.0)
+    self.assertLess(expected[0, 0], 2.0)
+
+    m.opt.disableflags = DisableBit.CONTACT
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    _assert_eq(d.sensordata.numpy(), expected, "sensordata")
+
+  @absltest.skipIf(
+    not (wp.get_device().is_cuda and wp.is_conditional_graph_supported()),
+    "Conditional CUDA graph capture requires CUDA >= 12.4",
+  )
+  def test_sensor_collision_contacts_disabled_graph_capture(self):
+    """Collision sensors with contacts disabled capture into a conditional graph."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom name="plane" type="plane" size="10 10 .01"/>
+          <body pos="0 0 .3">
+            <freejoint/>
+            <geom name="sphere" size=".1"/>
+          </body>
+          <body pos=".5 .2 .5" euler="10 20 30">
+            <freejoint/>
+            <geom name="box" type="box" size=".1 .2 .1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance geom1="sphere" geom2="box" cutoff="2"/>
+          <normal geom1="plane" geom2="box" cutoff="2"/>
+          <fromto geom1="sphere" geom2="plane" cutoff="2" interval=".01"/>
+          <distance geom1="plane" geom2="sphere" cutoff="2" delay=".004" nsample="3"/>
+        </sensor>
+      </mujoco>
+      """,
+      overrides={"opt.disableflags": DisableBit.CONTACT, "opt.graph_conditional": True},
+      nconmax=0,
+    )
+
+    nstep = 5
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(nstep):
+      wp.capture_launch(capture.graph)
+      mujoco.mj_step(mjm, mjd)
+
+    np.testing.assert_allclose(d.qpos.numpy()[0], mjd.qpos, atol=1e-4)
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+    self.assertEqual(d.nacon.numpy()[0], 0)
 
   @parameterized.product(dist=(1e-6, -1e-6), nworld=(1, 2))
   def test_sensor_collision_shallow(self, dist, nworld):

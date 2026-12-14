@@ -39,7 +39,9 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 def speculative_enabled(m: Model) -> bool:
   """Return True when speculative contacts are enabled on the model."""
-  return bool(m.opt.enableflags & EnableBit.SPECULATIVE) and not bool(m.opt.disableflags & DisableBit.NATIVECCD)
+  return bool(m.opt.enableflags & EnableBit.SPECULATIVE) and not bool(
+    m.opt.disableflags & (DisableBit.NATIVECCD | DisableBit.CONTACT | DisableBit.CONSTRAINT)
+  )
 
 
 @wp.struct
