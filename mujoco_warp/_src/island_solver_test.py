@@ -34,6 +34,7 @@ from mujoco_warp._src import io
 from mujoco_warp._src import island
 from mujoco_warp._src import island_solver
 from mujoco_warp._src import solver
+from mujoco_warp._src import types
 
 
 def _holding(islands: bool):
@@ -47,6 +48,11 @@ def _islands(m, on: bool):
     m.opt.disableflags &= ~int(DisableBit.ISLAND)
   else:
     m.opt.disableflags |= int(DisableBit.ISLAND)
+
+
+def _megakernel_groups():
+  """Every group on the island megakernel: groups solved on-chip leave no state in the context."""
+  return mock.patch.object(island_solver, "_onchip_groups", return_value=False)
 
 
 def _prefill(d):
@@ -382,7 +388,8 @@ class IslandSolverTest(parameterized.TestCase):
 
   def _check_hessian(self, dense, merge, cone):
     mjm, mjd, m, d = _fixture(dense, merge, cone)
-    ctx = island_solver.solve(m, d)
+    with _megakernel_groups():
+      ctx = island_solver.solve(m, d)
 
     M = np.zeros((mjm.nv, mjm.nv))
     mujoco.mj_fullM(mjm, mjd, M)
@@ -537,7 +544,8 @@ class IslandSolverTest(parameterized.TestCase):
     the world solver's stable-state fast path; the welded pair has only equality rows.
     """
     _, _, m, d = _fixture()
-    ctx = island_solver.solve(m, d)
+    with _megakernel_groups():
+      ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
     nisland = g.ngroup.numpy()[0]
     grad_true = ctx.Ma.numpy()[0] - ctx.qfrc_smooth.numpy()[0] - ctx.frc.numpy()[0]
@@ -555,7 +563,8 @@ class IslandSolverTest(parameterized.TestCase):
   def test_islands_converge_independently(self):
     """Islands stop at their own iteration; the world reports the slowest."""
     _, _, m, d = _fixture(merge=False)
-    ctx = island_solver.solve(m, d)
+    with _megakernel_groups():
+      ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
     niter = ctx.niter.numpy()[0, : g.ngroup.numpy()[0]]
     self.assertLess(niter.min(), niter.max())
@@ -1412,6 +1421,68 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertFalse(np.allclose(results[1][0][w], results[1][0][0]))
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
+
+  @parameterized.parameters((True, None), (True, 4096), (False, None), (False, 4096))
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups(self, dense, shared_bytes):
+    """Groups of up to 48 DOFs solve on-chip as in the island megakernel.
+
+    dense: single trees have dense rows; else every group has sparse rows.
+    shared_bytes: a budget with which groups have rows whose Jacobian rows and values stay in
+    global memory.
+    """
+    mjm, mjd, m, _ = _fixture(dense=dense)
+    qpos, qvel = _world_states(mjm, mjd)
+    results = []
+    for onchip in (False, True):
+      d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      d.qacc_warmstart.zero_()
+      for out in (d.qacc, d.qfrc_constraint, d.efc.Ma, d.efc.force):
+        out.fill_(wp.inf)
+      d.solver_niter.fill_(-1)
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(island, "_DENSE", dense))
+        if not onchip:
+          stack.enter_context(_megakernel_groups())
+        elif shared_bytes is not None:
+          stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
+          _, nrv = solver.onchip_row_budget(island_solver._TILE, island_solver._TILE, d.njmax)
+        launch = stack.enter_context(mock.patch.object(island_solver, "_launch_onchip", wraps=island_solver._launch_onchip))
+        mjw.forward(m, d)
+      self.assertEqual(launch.call_count, int(onchip))
+      nefc = d.nefc.numpy()
+      force = d.efc.force.numpy()
+      for w in range(4):
+        self.assertTrue(np.isfinite(force[w, : nefc[w]]).all())
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.Ma.numpy(), d.solver_niter.numpy()))
+    self.assertTrue(island_solver._onchip_groups(m, d))
+    # groups of one tile and of 33 to 48 DOFs with rows of every class, some with more rows than
+    # the budget; the blocked groups stay on the megakernel
+    g = island.group_buffers(m, d)
+    width, group_nv, group_nefc = g.group_dense.numpy()[:, :, 0], g.group_nv.numpy(), g.group_nefc.numpy()
+    efc_group, efc_type = g.efc_group.numpy(), d.efc.type.numpy()
+    classes, kinds, rows = set(), set(), 0
+    for w in range(4):
+      for r in range(nefc[w]):
+        group = efc_group[w, r]
+        nv = group_nv[w, group]
+        kinds.add((bool(width[w, group] > 0), 1 + int(nv > island_solver._TILE) + int(nv > island_solver._ONE_TILE_NV)))
+        if nv <= island_solver._ONE_TILE_NV:
+          classes.add(int(efc_type[w, r]))
+          rows = max(rows, group_nefc[w, group])
+    self.assertEqual(kinds, {(dense, 1), (False, 2), (False, 3)})
+    self.assertIn(int(types.ConstraintType.EQUALITY), classes)
+    self.assertIn(int(types.ConstraintType.FRICTION_DOF), classes)
+    self.assertIn(int(types.ConstraintType.LIMIT_JOINT), classes)
+    if shared_bytes is not None:
+      self.assertGreater(rows, nrv)
+    self.assertGreater(results[1][3].max(), 2)
+    np.testing.assert_array_equal(results[1][3], results[0][3])
+    # (not the rows' forces: the pyramids of a resting box share its load in more than one way)
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc.Ma"), results[0], results[1]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
 
   # every pair of values
   @parameterized.parameters(
