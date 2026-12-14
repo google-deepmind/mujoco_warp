@@ -9274,7 +9274,7 @@ def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
 
 
-def _onchip_block_dim(nv: int) -> int:
+def onchip_block_dim(nv: int) -> int:
   """Threads of a block of the on-chip tier: a thread per dof, in whole warps."""
   return 32 if nv <= 32 else 64
 
@@ -9286,7 +9286,7 @@ def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
   and linesearch terms) are read in every phase, its Jacobian row in two passes of an
   iteration: the values of more rows are held.
   """
-  return onchip_row_budget(m.nv_pad, _onchip_block_dim(m.nv), d.njmax, m.opt.cone == types.ConeType.ELLIPTIC)
+  return onchip_row_budget(m.nv_pad, onchip_block_dim(m.nv), d.njmax, m.opt.cone == types.ConeType.ELLIPTIC)
 
 
 def onchip_row_budget(tsp: int, block_dim: int, njmax: int, elliptic: bool = False) -> tuple[int, int]:
@@ -9328,12 +9328,14 @@ def solve_megakernel_onchip(
   the world's rows, and the dofs past its own are padding.
   """
   ISLAND = groups
+  # (a group's rows are offset on the pyramidal paths only)
+  assert not (groups and elliptic)
   # the island solver's list of the groups: of one tile, or of one tile of up to 48 dofs
   LIST = 1 if nv <= 32 else 2
   TS = nv
   TSP = nv_pad
   TSP4 = TSP // 4
-  BLOCK = _onchip_block_dim(nv)
+  BLOCK = onchip_block_dim(nv)
   ONE_WARP = BLOCK == 32
   # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
   threads_per_sm = 0
@@ -10774,7 +10776,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       jv,
       quad,
     ],
-    block_dim=_onchip_block_dim(m.nv),
+    block_dim=onchip_block_dim(m.nv),
   )
 
 

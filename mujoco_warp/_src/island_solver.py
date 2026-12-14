@@ -50,6 +50,7 @@ from mujoco_warp._src.solver import jtdaj_upper_add
 from mujoco_warp._src.solver import jtdaj_upper_nblock
 from mujoco_warp._src.solver import linesearch_iterative_kernel_func
 from mujoco_warp._src.solver import newton_converged
+from mujoco_warp._src.solver import onchip_block_dim
 from mujoco_warp._src.solver import onchip_row_budget
 from mujoco_warp._src.solver import solve_megakernel_onchip
 from mujoco_warp._src.support import mul_m_indices
@@ -153,7 +154,9 @@ def _in_list_3(ntile: int, ndof: int) -> int:
 
 @cache_kernel
 def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: bool = False):
-  # onchip: the groups of up to _ONE_TILE_NV DOFs are solved on-chip and need no H
+  # onchip: the groups of up to _ONE_TILE_NV DOFs are solved on-chip, so a world without blocked
+  # groups skips H's assembly. In a world with one, JTDACJ_sparse still adds the rows of the
+  # other groups to their pool tiles, which nothing reads.
   ONCHIP = onchip
   # a chunk of trees or groups at a time in shared memory: larger models take more passes
   K = min(ntree, chunk)
@@ -383,16 +386,16 @@ def _row_dot(width: int):
 
 
 @cache_kernel
-def _init_rows(width: int, evaluate: bool, skip_dense: bool = False):
+def _init_rows(width: int, evaluate: bool, skip_onchip: bool = False):
   """width: of the dense rows.
 
   evaluate: also the force and state of the row (pyramidal cones, whose rows are independent;
   _rows evaluates those of elliptic cones).
-  skip_dense: not the rows of groups of up to _ONE_TILE_NV DOFs, which are solved on-chip from
+  skip_onchip: not the rows of groups of up to _ONE_TILE_NV DOFs, which are solved on-chip from
   the Jacobian.
   """
   EVALUATE = evaluate
-  SKIP_ONCHIP = skip_dense
+  SKIP_ONCHIP = skip_onchip
   ROW = constraint_row(False)
   row_dot = _row_dot(width)
 
@@ -2151,7 +2154,7 @@ def _launch_onchip_kind(
   m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, size: int, sparse: bool
 ):
   flat = d.nworld * m.ntree
-  block_dim = _TILE if size <= _TILE else 2 * _TILE
+  block_dim = onchip_block_dim(size)
   size_pad = (size + 3) // 4 * 4
   nr_shared, nr_values = onchip_row_budget(size_pad, block_dim, d.njmax)
   wp.launch_tiled(
