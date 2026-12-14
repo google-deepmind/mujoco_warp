@@ -20,7 +20,7 @@ from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
 from mujoco_warp._src.backward import collision_convex as collision_convex_bwd
 from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
-from mujoco_warp._src.backward import kinematics
+from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
@@ -683,7 +683,7 @@ def contact_qpos_vjp(
     collision_flex_bwd.geometry(m, d_out, bc)
   # For a contact column v + w x (p - com), the direct COM cotangent w x v_bar
   # cancels the change of origin in cdof. Independent input cotangents still need both.
-  kinematics.kinematics_qpos_vjp(
+  smooth_bwd.kinematics_qpos_vjp(
     m,
     d_out,
     qpos_in,

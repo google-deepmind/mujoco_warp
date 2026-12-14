@@ -18,8 +18,8 @@ import warp as wp
 
 from mujoco_warp._src import math
 from mujoco_warp._src import util_misc
-from mujoco_warp._src.backward import kinematics
 from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import MJ_MAXVAL
@@ -190,7 +190,7 @@ def _point_vjp(
 ):
   moment = torque + wp.cross(point - xipos_in[worldid, body], force)
   wp.atomic_add(adj_pos_out, worldid, body, force)
-  wp.atomic_add(adj_quat_out, worldid, body, kinematics.mocap_quat_vjp(xiquat_in[worldid, body], moment))
+  wp.atomic_add(adj_quat_out, worldid, body, smooth_bwd.mocap_quat_vjp(xiquat_in[worldid, body], moment))
 
 
 @wp.kernel(enable_backward=False)
@@ -438,7 +438,7 @@ def kinematics_vjp(
       ],
       outputs=[bc.adj_xipos, bc.adj_xiquat, bc.adj_subtree_com, bc.adj_cdof],
     )
-  kinematics.kinematics_qpos_vjp(
+  smooth_bwd.kinematics_qpos_vjp(
     m,
     d,
     d.qpos,
@@ -450,7 +450,7 @@ def kinematics_vjp(
     bc.kinematic_res_dof,
     qpos_bar,
   )
-  kinematics.kinematics_mocap_backward(m, d, bc, scale=mocap_scale)
+  smooth_bwd.kinematics_mocap_backward(m, d, bc, scale=mocap_scale)
 
 
 def kinematics_backward(m: Model, d: Data, bc: BackwardContext):

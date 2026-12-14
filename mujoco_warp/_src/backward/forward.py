@@ -21,7 +21,6 @@ from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import util_misc
-from mujoco_warp._src.backward import kinematics
 from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
@@ -391,7 +390,7 @@ def _kinematics_vjp(nbody: int):
               qpos_in[worldid, qposadr + 2],
               qpos_in[worldid, qposadr + 3],
             )
-            quat_grad = kinematics.joint_quat_vjp(qpos_quat, torque_local)
+            quat_grad = smooth_bwd.joint_quat_vjp(qpos_quat, torque_local)
             for i in range(4):
               value = quat_grad[i]
               if body_start > 0:
@@ -406,7 +405,7 @@ def _kinematics_vjp(nbody: int):
             adj_qpos_out[worldid, qposadr] = value
         else:
           mocapid = inputid - njnt
-          quat_grad = kinematics.mocap_quat_vjp(mocap_quat_in[worldid, mocapid], torque)
+          quat_grad = smooth_bwd.mocap_quat_vjp(mocap_quat_in[worldid, mocapid], torque)
           if body_start > 0:
             force += adj_mocap_pos_out[worldid, mocapid]
             quat_grad += adj_mocap_quat_out[worldid, mocapid]
@@ -577,7 +576,7 @@ def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
       model.free_gyro_vjp(m, d_bwd, qacc_advance, bc.y_remap)
       if m.body_freeadr.size:
         wp.launch(
-          kinematics.dof_to_qpos,
+          smooth_bwd.dof_to_qpos,
           dim=(nworld, m.njnt),
           inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
           outputs=[adj_qpos],
@@ -683,7 +682,7 @@ def smooth_qpos_backward(
     store_com=mocap_grad,
   )
   if mocap_grad:
-    kinematics.kinematics_mocap_backward(m, d_bwd, bc)
+    smooth_bwd.kinematics_mocap_backward(m, d_bwd, bc)
   model.inertia_vjp(m, d_bwd, bc)
   smooth_bwd.spring_qpos_vjp(m, d_bwd, lam, res_qpos)
   if m.ntendon:

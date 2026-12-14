@@ -38,7 +38,6 @@ from mujoco_warp._src.backward import collision_primitive as collision_primitive
 from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward import io as io_bwd
-from mujoco_warp._src.backward import kinematics
 from mujoco_warp._src.backward import model
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
@@ -483,7 +482,7 @@ def noncontact_constraint_backward(
   if m.ntendon:
     constraint_bwd.tendon_constraint_backward(m, d_bwd, lam, ctx_Jaref, bc)
   wp.launch(
-    kinematics.dof_to_qpos,
+    smooth_bwd.dof_to_qpos,
     dim=(d.nworld, m.njnt),
     inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d.qpos, bc.res_dof],
     outputs=[res_qpos],
@@ -582,7 +581,7 @@ def contact_constraint_backward(
     from_contact_jacobian=True,
   )
   if d.mocap_pos.grad is not None or d.mocap_quat.grad is not None:
-    kinematics.kinematics_mocap_backward(m, d_bwd, bc, contact=True)
+    smooth_bwd.kinematics_mocap_backward(m, d_bwd, bc, contact=True)
 
 
 @event_scope
