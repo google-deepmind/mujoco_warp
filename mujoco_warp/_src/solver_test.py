@@ -864,6 +864,9 @@ class SolverTest(parameterized.TestCase):
     self.assertTrue(solver._megakernel_onchip(m, d))
     self.assertEqual(solver._onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
+    if cone == ConeType.ELLIPTIC:
+      # contacts in the middle zone of their cone, which add rows to the Hessian
+      self.assertIn(types.ConstraintState.CONE, d.efc.state.numpy())
 
   def _solve_per_phase_and_onchip(self, m, d, tol=1e-5):
     results, ma, state = [], [], []

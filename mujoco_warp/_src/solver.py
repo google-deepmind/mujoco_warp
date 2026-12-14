@@ -10178,10 +10178,11 @@ def _solve_megakernel_onchip(
         # (the sums below read the rows from other threads when there are equality rows)
         tile_sync()
       if wp.static(ELLIPTIC):
-        # the terms of a contact along the search direction, kept at its first three rows (see
-        # _linesearch_iterative_kernel_func); the first row's thread writes and reads them. In
-        # every round: Jaref has stepped also where the search direction is kept.
-        for r in range(tid, nefc, wp.static(BLOCK)):
+        # The terms of a contact along the search direction, kept at its first three rows (see
+        # _linesearch_iterative_kernel_func). The thread that writes them reads them: the sums
+        # below take their rows from ne on. In every round: Jaref has stepped also where the
+        # search direction is kept.
+        for r in range(ne + tid, nefc, wp.static(BLOCK)):
           info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
           if info >= 0 and r == (info & 0xFFFF):
             jaref_n = row_get(sf, JAREF, ctx_Jaref_out, worldid, r)
