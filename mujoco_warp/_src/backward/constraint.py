@@ -27,6 +27,7 @@ from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
 from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
 from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
+from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
@@ -1644,22 +1645,13 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext):
 
   if not project:
     if m.nflex:
-      collision_flex_bwd.residual(m, d, bc.lam, bc)
-    collision_primitive_bwd.contact_qpos_vjp(
-      m,
-      d,
-      d.qpos,
-      bc.adj_contact_pos,
-      bc.adj_contact_frame,
-      bc.adj_efc_pos,
-      bc.adj_subtree_com,
-      bc.adj_cdof,
-      bc.res_qpos,
-      bc,
-      from_contact_jacobian=True,
-    )
+      collision_flex_bwd.residual(m, d, bc)
+    collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
     if m.nmocap:
       smooth_bwd.kinematics_mocap_backward(m, d, bc, contact=True)
+    if m.nflex:
+      # The vertex projection can now reuse the contact pose buffers.
+      smooth_flex_bwd.scatter_vertex_gradients(m, d, bc, bc.res_flexvert_xpos, bc.res_qpos, mocap_scale=-1.0)
 
 
 def constraint_backward(m: Model, d: Data, bc: BackwardContext):

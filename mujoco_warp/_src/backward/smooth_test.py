@@ -104,19 +104,15 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     result = wp.full_like(d.qpos, 0.25)
     bc.ceff.fill_(wp.inf)
     bc.kinematic_res_dof.fill_(wp.inf)
-    smooth_bwd.kinematics_qpos_vjp(
-      m,
-      d,
-      d.qpos,
-      wp.array(pos, dtype=wp.vec3),
-      wp.array(quat, dtype=wp.quat),
-      wp.array(cdof, dtype=wp.spatial_vector),
-      wp.array(com, dtype=wp.vec3),
-      None if source == "contact_jacobian" else bc.ceff,
-      bc.kinematic_res_dof,
-      result,
-      contact=contact,
-    )
+    if contact:
+      bc.res_geom_xpos.assign(pos)
+      bc.res_geom_xquat.assign(quat)
+    else:
+      bc.adj_xipos.assign(pos)
+      bc.adj_xiquat.assign(quat)
+    bc.adj_cdof.assign(cdof)
+    bc.adj_subtree_com.assign(com)
+    smooth_bwd.kinematics_qpos_vjp(m, d, bc, result, contact=contact, with_com=source != "contact_jacobian")
     actual = result.numpy() - 0.25
     for world in range(nworld):
       native = mujoco.MjData(mjm)

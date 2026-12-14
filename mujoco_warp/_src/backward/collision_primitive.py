@@ -643,25 +643,8 @@ def _narrowphase_vjp(collision_types: tuple):
 
 
 @event_scope
-def contact_qpos_vjp(
-  m: Model,
-  d_out: Data,
-  qpos_in: wp.array2d[float],
-  res_contact_pos: wp.array,
-  res_contact_frame: wp.array,
-  res_efc_pos: wp.array2d[float],
-  res_subtree_com: wp.array2d[wp.vec3],
-  res_cdof: wp.array2d[wp.spatial_vector],
-  res_qpos: wp.array2d[float],
-  bc: BackwardContext | None = None,
-  *,
-  from_contact_jacobian: bool = False,
-):
-  """Accumulates contact residual VJPs (res_* = dr/dx^T lam) into res_qpos via geometry poses."""
-  if bc is None:
-    from mujoco_warp._src.backward import io as io_bwd
-
-    bc = io_bwd.create_context(m, d_out)
+def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
+  """Project geometry gradients from contact points, frames and distances onto qpos."""
   # Mirror forward dispatch, including its primitive box-box override.
   collision_table = MJ_COLLISION_TABLE
   if m.opt.disableflags & DisableBit.NATIVECCD:
@@ -676,30 +659,30 @@ def contact_qpos_vjp(
   ctx = bc.collision_ctx
   if ctx is not None:
     ctx.overflow.zero_()
-    collision_convex_bwd.hfield_contact_witness(m, d_out, ctx)
+    collision_convex_bwd.hfield_contact_witness(m, d, ctx)
     for (type0, type1), kind in collision_types:
       if kind == CollisionType.CONVEX and type0 != GeomType.HFIELD:
-        collision_convex_bwd.convex_contact_witness(m, d_out, ctx, type0, type1)
+        collision_convex_bwd.convex_contact_witness(m, d, ctx, type0, type1)
   wp.launch(
     _narrowphase_vjp(collision_types),
-    dim=d_out.contact.pos.shape[0],
+    dim=d.contact.pos.shape[0],
     inputs=[
       m.geom_type,
       m.geom_dataid,
       m.geom_size,
       m.mesh_vertadr,
       m.mesh_vert,
-      d_out.geom_xpos,
-      d_out.geom_xquat,
-      d_out.contact.dist,
-      d_out.contact.pos,
-      d_out.contact.frame,
-      d_out.contact.includemargin,
-      d_out.contact.geom,
-      d_out.contact.efc_address,
-      d_out.contact.worldid,
-      d_out.contact.geomcollisionid,
-      d_out.nacon,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.contact.dist,
+      d.contact.pos,
+      d.contact.frame,
+      d.contact.includemargin,
+      d.contact.geom,
+      d.contact.efc_address,
+      d.contact.worldid,
+      d.contact.geomcollisionid,
+      d.nacon,
       ctx.normal if ctx else None,
       ctx.contact_feature if ctx else None,
       ctx.case if ctx else None,
@@ -711,26 +694,13 @@ def contact_qpos_vjp(
       ctx.closest_prism if ctx else None,
       ctx.closest_direction if ctx else None,
       ctx.closest_feature if ctx else None,
-      res_contact_pos,
-      res_contact_frame,
-      res_efc_pos,
+      bc.adj_contact_pos,
+      bc.adj_contact_frame,
+      bc.adj_efc_pos,
     ],
-    outputs=[bc.res_geom_xpos, bc.res_geom_xquat, d_out.contact.includemargin.grad],
+    outputs=[bc.res_geom_xpos, bc.res_geom_xquat, d.contact.includemargin.grad],
   )
   if m.nflex:
-    collision_flex_bwd.geometry(m, d_out, bc)
-  # For a contact column v + w x (p - com), the direct COM cotangent w x v_bar
-  # cancels the change of origin in cdof. Independent input cotangents still need both.
-  smooth_bwd.kinematics_qpos_vjp(
-    m,
-    d_out,
-    qpos_in,
-    bc.res_geom_xpos,
-    bc.res_geom_xquat,
-    res_cdof,
-    res_subtree_com,
-    None if from_contact_jacobian else bc.ceff,
-    bc.kinematic_res_dof,
-    res_qpos,
-    contact=True,
-  )
+    collision_flex_bwd.geometry(m, d, bc)
+  # For v + omega x (p - com), the COM derivative cancels the origin shift in cdof.
+  smooth_bwd.kinematics_qpos_vjp(m, d, bc, bc.res_qpos, contact=True, with_com=False)

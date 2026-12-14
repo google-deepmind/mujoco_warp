@@ -386,7 +386,7 @@ class CollisionAdjointTest(parameterized.TestCase):
       positions[cid] = scale * position_seed
       frames[cid] = scale * frame_seed
       distances[world, addresses[cid]] = 0.7 * scale
-    result = wp.full_like(d.qpos, 0.25)
+    bc.res_qpos.fill_(0.25)
     # Pose residuals must not write an unregistered model-parameter gradient.
     m.geom_size.requires_grad = True
     m.geom_size.grad.fill_(wp.vec3(0.25))
@@ -394,19 +394,11 @@ class CollisionAdjointTest(parameterized.TestCase):
     bc.adj_subtree_com.zero_()
     bc.ceff.fill_(wp.inf)
     bc.kinematic_res_dof.fill_(wp.inf)
-    collision_primitive_bwd.contact_qpos_vjp(
-      m,
-      d,
-      d.qpos,
-      wp.array(positions, dtype=wp.vec3),
-      wp.array(frames, dtype=wp.mat33),
-      wp.array(distances),
-      bc.adj_subtree_com,
-      bc.adj_cdof,
-      result,
-      bc,
-    )
-    actual = result.numpy() - 0.25
+    bc.adj_contact_pos = wp.array(positions, dtype=wp.vec3)
+    bc.adj_contact_frame = wp.array(frames, dtype=wp.mat33)
+    bc.adj_efc_pos = wp.array(distances)
+    collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
+    actual = bc.res_qpos.numpy() - 0.25
     for world in range(nworld):
       native = mujoco.MjData(mjm)
       native.qpos[:] = qpos[world]

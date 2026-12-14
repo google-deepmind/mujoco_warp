@@ -251,7 +251,7 @@ def kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data):
 
 
 @wp.kernel
-def kinematics_mocap_vjp(
+def _kinematics_mocap_vjp(
   # Model:
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
@@ -317,7 +317,7 @@ def kinematics_mocap_vjp(
 def kinematics_mocap_backward(m: Model, d_bwd: Data, bc: BackwardContext, *, contact: bool = False, scale: float = -1.0):
   """Accumulates kinematic cotangents from contact and smooth dynamics into mocap inputs."""
   wp.launch(
-    kinematics_mocap_vjp,
+    _kinematics_mocap_vjp,
     dim=(d_bwd.nworld, m.nmocap),
     inputs=[
       m.body_dofnum,
@@ -655,37 +655,41 @@ def _kinematics_qpos_vjp(nbody: int, contact: bool, with_com: bool, translation_
   return kernel
 
 
+def clear_kinematic_grads(bc: BackwardContext):
+  """Clear the pose and Jacobian gradients shared by tendons and flexes."""
+  for a in (bc.adj_xipos, bc.adj_xiquat, bc.adj_cdof, bc.adj_subtree_com):
+    a.zero_()
+
+
 def kinematics_qpos_vjp(
   m: Model,
   d: Data,
-  qpos: wp.array2d,
-  adj_pos: wp.array2d,
-  adj_quat: wp.array2d,
-  adj_cdof: wp.array2d,
-  adj_com: wp.array2d | None,
-  ceff: wp.array2d | None,
-  adj_dof: wp.array2d,
-  adj_qpos: wp.array2d,
+  bc: BackwardContext,
+  adj_qpos: wp.array,
   *,
   contact: bool = False,
+  with_com: bool = True,
   translation_invariant: bool = False,
 ):
-  """Maps pose, CDOF and root-COM cotangents to qpos, with model and mocap inputs fixed.
+  """Accumulate pose and motion axis gradients in adj_qpos.
 
-  Contact selects geometry poses; otherwise poses are body-inertial frames.
-  Adds to adj_qpos and overwrites adj_dof and the root entries of ceff. Pass None
-  for ceff when the COM and cdof origin contributions cancel analytically. Set
-  translation_invariant for an RNE contraction with no free translation derivative.
+  Contacts use geom poses. Inverse dynamics uses inertial frames and has no
+  free translation derivative. Skip the COM reduction when its contribution
+  cancels the change of origin in the motion axes.
   """
-  if ceff is not None:
+  adj_pos = bc.res_geom_xpos if contact else bc.adj_xipos
+  adj_quat = bc.res_geom_xquat if contact else bc.adj_xiquat
+  ceff = bc.ceff if with_com else None
+  adj_com = bc.adj_subtree_com if with_com or not translation_invariant else None
+  if with_com:
     wp.launch(
       _build_ceff,
       dim=(d.nworld, m.nbody),
-      inputs=[m.body_rootid, m.body_dofnum, m.body_dofadr, m.body_subtreenum, d.cdof, adj_cdof, adj_com],
+      inputs=[m.body_rootid, m.body_dofnum, m.body_dofadr, m.body_subtreenum, d.cdof, bc.adj_cdof, adj_com],
       outputs=[ceff],
     )
   wp.launch_tiled(
-    _kinematics_qpos_vjp(m.nbody, contact, ceff is not None, translation_invariant),
+    _kinematics_qpos_vjp(m.nbody, contact, with_com, translation_invariant),
     dim=d.nworld,
     inputs=[
       m.njnt,
@@ -703,7 +707,7 @@ def kinematics_qpos_vjp(
       m.dof_jntid,
       m.geom_pos,
       m.body_subtreenum,
-      qpos,
+      d.qpos,
       d.xquat,
       d.xipos,
       d.xanchor,
@@ -713,11 +717,11 @@ def kinematics_qpos_vjp(
       d.geom_xquat if contact else d.xiquat,
       adj_pos,
       adj_quat,
-      adj_cdof,
+      bc.adj_cdof,
       adj_com,
       ceff,
     ],
-    outputs=[adj_dof, adj_qpos],
+    outputs=[bc.kinematic_res_dof, adj_qpos],
     block_dim=util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_BLOCK),
   )
 
@@ -1553,19 +1557,7 @@ def _rne_backward(m: Model, d: Data, bc: BackwardContext, *, uses_velocity_solve
   _xfrc_kinematics_backward(m, d, bc, store_com=store_com)
   # A change of spatial origin shifts both cdof and the inertias. Their contributions
   # cancel in the force-motion pairing, including the mass term and applied wrenches.
-  kinematics_qpos_vjp(
-    m,
-    d,
-    d.qpos,
-    bc.adj_xipos,
-    bc.adj_xiquat,
-    bc.adj_cdof,
-    None if centered else bc.adj_subtree_com,
-    None if centered else bc.ceff,
-    bc.kinematic_res_dof,
-    bc.res_qpos,
-    translation_invariant=True,
-  )
+  kinematics_qpos_vjp(m, d, bc, bc.res_qpos, with_com=not centered, translation_invariant=True)
 
 
 @wp.func

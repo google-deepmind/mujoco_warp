@@ -182,16 +182,11 @@ def _scatter_vertex_gradients(
   wp.atomic_add(xquat_bar_out, world, body, quat_bar)  # kernel_analyzer: ignore[atomic]
 
 
-def _kinematic_grads(d: Data):
-  """Body-pose, motion-axis and COM cotangents shared by vertices and interpolation nodes."""
-  return [wp.zeros_like(field) for field in (d.xipos, d.xiquat, d.cdof, d.subtree_com)]
-
-
 def _scatter_points(
   m: Model,
   d: Data,
   position_bar,
-  kinematic_grads,
+  bc: BackwardContext,
   velocity_bar=None,
   qvel_bar=None,
   *,
@@ -227,57 +222,29 @@ def _scatter_points(
       acceleration_bar,
       adjoint_bar,
     ],
-    outputs=[qvel_bar, *kinematic_grads],
+    outputs=[qvel_bar, bc.adj_xipos, bc.adj_xiquat, bc.adj_cdof, bc.adj_subtree_com],
   )
 
 
-def _project_kinematics(m: Model, d: Data, kinematic_grads, qpos_bar, bc=None, mocap_scale=1.0):
-  pose, rotation, cdof, com = kinematic_grads
-  if bc is None:
-    ceff, dof = wp.empty_like(com), wp.empty_like(d.qvel, requires_grad=False)
-  else:
-    ceff, dof = bc.ceff, bc.kinematic_res_dof
-  smooth_bwd.kinematics_qpos_vjp(m, d, d.qpos, pose, rotation, cdof, com, ceff, dof, qpos_bar)
-  if bc is not None:
-    wp.launch(
-      smooth_bwd.kinematics_mocap_vjp,
-      dim=(d.nworld, m.nmocap),
-      inputs=[
-        m.body_dofnum,
-        m.body_dofadr,
-        m.body_geomnum,
-        m.body_geomadr,
-        m.body_subtreenum,
-        m.mocap_bodyid,
-        d.mocap_pos,
-        d.mocap_quat,
-        d.xipos,
-        d.xiquat,
-        d.geom_xpos,
-        d.geom_xquat,
-        d.subtree_com,
-        d.cdof,
-        pose,
-        rotation,
-        None,
-        None,
-        com,
-        cdof,
-        mocap_scale,
-      ],
-      outputs=[bc.adj_mocap_pos, bc.adj_mocap_quat],
-    )
-
-
-def scatter_vertex_gradients(m: Model, d: Data, position_bar, qpos_bar, *, bc=None, mocap_scale=1.0, nodes=False):
+def scatter_vertex_gradients(
+  m: Model,
+  d: Data,
+  bc: BackwardContext,
+  position_bar: wp.array,
+  qpos_bar: wp.array,
+  *,
+  mocap_scale: float = 1.0,
+  nodes: bool = False,
+):
   """Propagates Cartesian flex losses through interpolation and body attachments."""
-  gradients = _kinematic_grads(d)
+  smooth_bwd.clear_kinematic_grads(bc)
   if m.nflexnode and not nodes:
     node_bar = wp.zeros_like(d.flexnode_xpos)
     _interpolate_vertex_gradients(m, d, position_bar, node_bar)
-    _scatter_points(m, d, node_bar, gradients, nodes=True)
-  _scatter_points(m, d, position_bar, gradients, nodes=nodes)
-  _project_kinematics(m, d, gradients, qpos_bar, bc, mocap_scale)
+    _scatter_points(m, d, node_bar, bc, nodes=True)
+  _scatter_points(m, d, position_bar, bc, nodes=nodes)
+  smooth_bwd.kinematics_qpos_vjp(m, d, bc, qpos_bar)
+  smooth_bwd.kinematics_mocap_backward(m, d, bc, scale=mocap_scale)
 
 
 def _gather_motion(m: Model, d: Data, lam, *, nodes=False):
@@ -1039,8 +1006,9 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
 
 
 @event_scope
-def backward(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
+def flex_backward(m: Model, d: Data, bc: BackwardContext):
   """Adds flex force and edge-equality contributions to step input and parameter gradients."""
+  lam = bc.lam
   xvel, xacc, xlam = _gather_motion(m, d, lam)
   xpos_grad, xvel_grad, xacc_grad, xlam_grad = [wp.zeros_like(xvel) for _ in range(4)]
 
@@ -1143,10 +1111,8 @@ def backward(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
       ),
       ((d.eq_active, None),),
     )
-  gradients = _kinematic_grads(d)
-  _scatter_points(
-    m, d, xpos_grad, gradients, xvel_grad, bc.adj_qvel, lam=lam, acceleration_bar=xacc_grad, adjoint_bar=xlam_grad
-  )
+  smooth_bwd.clear_kinematic_grads(bc)
+  _scatter_points(m, d, xpos_grad, bc, xvel_grad, bc.adj_qvel, lam=lam, acceleration_bar=xacc_grad, adjoint_bar=xlam_grad)
   if m.nflexnode:
     velocity, acceleration, adjoint = _gather_motion(m, d, lam, nodes=True)
     position_bar, velocity_bar, acceleration_bar, adjoint_bar = [wp.zeros_like(velocity) for _ in range(4)]
@@ -1155,7 +1121,7 @@ def backward(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
       m,
       d,
       position_bar,
-      gradients,
+      bc,
       velocity_bar,
       bc.adj_qvel,
       lam=lam,
@@ -1163,4 +1129,5 @@ def backward(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
       adjoint_bar=adjoint_bar,
       nodes=True,
     )
-  _project_kinematics(m, d, gradients, bc.adj_qpos, bc)
+  smooth_bwd.kinematics_qpos_vjp(m, d, bc, bc.adj_qpos)
+  smooth_bwd.kinematics_mocap_backward(m, d, bc, scale=1.0)

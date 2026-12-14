@@ -770,7 +770,7 @@ def _kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, bc: Bac
   if m.nflex:
     for field, nodes in ((d_out.flexvert_xpos, False), (d_out.flexnode_xpos, True)):
       if field.grad is not None and field.size:
-        smooth_flex_bwd.scatter_vertex_gradients(m, d_bwd, field.grad, d_in.qpos.grad, bc=bc, nodes=nodes)
+        smooth_flex_bwd.scatter_vertex_gradients(m, d_bwd, bc, field.grad, d_in.qpos.grad, nodes=nodes)
         field.grad.zero_()
 
 
@@ -942,5 +942,5 @@ def step_backward(step: SavedStep):
     smooth_tendon_bwd.forces_backward(m, d_bwd, integration.qacc_step, bc)
     smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
   if m.nflex:
-    smooth_flex_bwd.backward(m, d_bwd, bc.lam, bc)
+    smooth_flex_bwd.flex_backward(m, d_bwd, bc)
   _write_inputs(m, d_in, d_out, bc)

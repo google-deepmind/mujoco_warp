@@ -23,7 +23,6 @@ from mujoco_warp._src import math
 from mujoco_warp._src import support
 from mujoco_warp._src.backward import collision_gjk as collision_gjk_bwd
 from mujoco_warp._src.backward import constraint as constraint_bwd
-from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.collision_core import Geom
@@ -982,7 +981,7 @@ def _residual(interpolated: bool, sparse: bool):
   return kernel
 
 
-def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
+def residual(m: Model, d: Data, bc: BackwardContext):
   """Accumulates flex-contact residual cotangents at the recorded solver solution."""
   material_grad = any(getattr(m, name).requires_grad for name in PARAMETER_FIELDS[1:] + ("geom_friction",))
   material_bars = [wp.zeros(d.naconmax, dtype=dtype) if material_grad else None for dtype in (vec5, wp.vec2, vec5, float)]
@@ -1036,7 +1035,7 @@ def residual(m: Model, d: Data, lam: wp.array, bc: BackwardContext):
       d.efc.force,
       d.efc.state,
       d.nacon,
-      lam,
+      bc.lam,
       m.opt.cone == ConeType.ELLIPTIC,
     ],
     outputs=[
@@ -1510,4 +1509,3 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
   if radius_bar is not None:
     target, residual = m.flex_radius.grad.reshape((1, -1)), radius_bar.reshape((1, -1))
     wp.launch(util_bwd.sub_cols, dim=target.shape, inputs=[target, residual], outputs=[target])
-  smooth_flex_bwd.scatter_vertex_gradients(m, d, bc.res_flexvert_xpos, bc.res_qpos, bc=bc, mocap_scale=-1.0)

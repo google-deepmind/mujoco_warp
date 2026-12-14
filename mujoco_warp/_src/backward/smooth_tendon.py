@@ -415,8 +415,7 @@ def kinematics_vjp(
   )
   if not (m.wrap_site_pair_adr.size or m.wrap_geom_adr.size):
     return
-  for array in (bc.adj_xipos, bc.adj_xiquat, bc.adj_subtree_com, bc.adj_cdof):
-    array.zero_()
+  smooth_bwd.clear_kinematic_grads(bc)
   for wrapped, tendon_adr, wrap_adr in (
     (False, m.tendon_site_pair_adr, m.wrap_site_pair_adr),
     (True, m.tendon_geom_adr, m.wrap_geom_adr),
@@ -452,18 +451,7 @@ def kinematics_vjp(
       ],
       outputs=[bc.adj_xipos, bc.adj_xiquat, bc.adj_subtree_com, bc.adj_cdof],
     )
-  smooth_bwd.kinematics_qpos_vjp(
-    m,
-    d,
-    d.qpos,
-    bc.adj_xipos,
-    bc.adj_xiquat,
-    bc.adj_cdof,
-    bc.adj_subtree_com,
-    bc.ceff,
-    bc.kinematic_res_dof,
-    qpos_bar,
-  )
+  smooth_bwd.kinematics_qpos_vjp(m, d, bc, qpos_bar)
   smooth_bwd.kinematics_mocap_backward(m, d, bc, scale=mocap_scale)
 
 
