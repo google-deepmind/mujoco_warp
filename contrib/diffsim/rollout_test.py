@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for checkpointed demo rollouts."""
 
+import _demo
 import _rollout
 import bounce
 import cloth
@@ -26,8 +27,61 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 
 
+@wp.kernel
+def _site_cost(
+  # In:
+  before: wp.array2d[wp.vec3],
+  after: wp.array2d[wp.vec3],
+  # Out:
+  loss_out: wp.array2d[float],
+):
+  w = wp.tid()
+  loss_out[w, 0] += before[w, 0][0] + 0.5 * after[w, 0][0]
+
+
+class _Rotor(_demo.Demo):
+  """A rotating site observed on both sides of each step, as in the Go1 foot cost."""
+
+  def prepare_step(self, d):
+    mjw.fwd_kinematics(self.m, d)
+
+  def step_loss(self, d, d_out):
+    mjw.fwd_kinematics(self.m, d_out)
+    wp.launch(_site_cost, d.nworld, inputs=[d.site_xpos, d_out.site_xpos], outputs=[self.loss_terms])
+
+
 class RolloutTest(parameterized.TestCase):
   """Retained and checkpointed demo rollouts reuse the recorded operations."""
+
+  @parameterized.product(nworld=(1, 2), capture=(False, True))
+  def test_checkpoint_site_gradients(self, nworld, capture):
+    """Every restored input pose contributes its own Jacobian to the rollout gradient."""
+    if capture and not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture")
+    args = _demo.Args(num_envs=nworld, sim_dt=0.02, viz="none", graph=capture)
+    model = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <option gravity="0 0 0"/>
+      <worldbody><body><joint axis="0 0 1"/><geom size=".1" mass="1"/><site pos="1 0 0"/></body></worldbody>
+    </mujoco>
+    """)
+    demo = _Rotor(args, model, horizon=5)
+    demo.init_qpos = np.array([[0.2], [-0.4]], np.float32)[:nworld]
+    demo.qvel0 = np.array([[2.0], [-3.0]], np.float32)[:nworld]
+    demo.rollout = _rollout.Rollout(demo, demo.horizon)
+    demo.rollout.prepare(capture)
+    for offset in (0.0, 0.3):
+      demo.init_qpos += offset
+      tape = wp.Tape()
+      demo.forward(tape)
+      tape.backward(grads={demo.loss: wp.ones_like(demo.loss)})
+      time = args.sim_dt * np.arange(demo.horizon + 1)
+      angles = demo.init_qpos + demo.qvel0 * time
+      for gradient, weight in zip(demo.rollout.state_grads, (1.0, time)):
+        derivative = -np.sin(angles) * weight
+        expected = np.sum(derivative[:, :-1] + 0.5 * derivative[:, 1:], axis=1)
+        np.testing.assert_allclose(gradient.numpy()[:, 0], expected, rtol=1e-5, atol=1e-6)
+      tape.zero()
 
   def test_cloth_replay(self):
     """Repeated updates use the latest velocity in both eager and captured execution."""

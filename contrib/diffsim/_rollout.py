@@ -58,7 +58,7 @@ def _can_replay_step(m: mjw.Model) -> bool:
 
 
 class Rollout:
-  """Saves forward states and reuses a one-step tape to replay them in reverse order."""
+  """Save checkpoints and replay one physics step at a time in reverse order."""
 
   _FIELDS = ("qpos", "qvel", "act", "ctrl", "qacc_warmstart", "time")
 
@@ -79,7 +79,6 @@ class Rollout:
       wp.zeros_like(d.qvel, requires_grad=False),
     )
     self.param_grads = []
-    self._step_tape = None
     self.forward_graph = None
     self.backward_graph = None
 
@@ -152,21 +151,17 @@ class Rollout:
 
   def _backward_step(self):
     d, d_out = self.demo.datas
-    # The checkpoints change the values in the same two Data objects. Record once, outside
-    # graph capture, and replay the forward into those buffers before each reverse pass.
-    if self._step_tape is None:
-      self._step_tape = wp.Tape()
-      with self._step_tape:
-        self._replay_step()
-    else:
+    # Record the input poses at the restored checkpoint. During graph capture
+    # this records the pose copies once and replays them with each new input.
+    with wp.Tape() as tape:
       self._replay_step()
-    self._step_tape.zero()
+    tape.zero()
     for param in (*self.demo.params, *self.demo.model_params):
       param.grad.zero_()
     wp.launch(_seed_loss, dim=self.demo.loss_terms.shape, inputs=[self.demo.loss.grad], outputs=[self.demo.loss_terms.grad])
     wp.copy(d_out.qpos.grad, self.state_grads[0])
     wp.copy(d_out.qvel.grad, self.state_grads[1])
-    self._step_tape.backward()
+    tape.backward()
     wp.copy(self.state_grads[0], d.qpos.grad)
     wp.copy(self.state_grads[1], d.qvel.grad)
     for param, grad in zip(self.demo.params, self.param_grads):
