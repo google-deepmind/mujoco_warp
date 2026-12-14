@@ -12,17 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""VJPs for time integration, smooth dynamics, and forward kinematics."""
+"""Analytic backward for step() via hybrid analytic differentiability.
+
+This module uses implicit differentiation, auto-differentiation, and custom analytic
+derivatives to compute analytic gradients. For the stationarity residual r(qacc, theta) = 0,
+reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^T * lam.
+"""
 
 import weakref
 
 import numpy as np
 import warp as wp
 
+from mujoco_warp._src import derivative
+from mujoco_warp._src import diff
 from mujoco_warp._src import forward
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
+from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
+from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
+from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
@@ -32,12 +42,21 @@ from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import ModelInfo
 from mujoco_warp._src.backward.types import SavedIntegration
+from mujoco_warp._src.backward.types import SavedKinematics
+from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import BiasType
+from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import DynType
+from mujoco_warp._src.types import EnableBit
+from mujoco_warp._src.types import FricMix
 from mujoco_warp._src.types import GainType
+from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import SolverType
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import mat66
@@ -46,8 +65,38 @@ from mujoco_warp._src.types import vec10
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
-# Adjoint reductions use unordered atomics; deterministic backward execution is deferred.
 wp.set_module_options({"enable_backward": True})
+
+
+def _replay_step(m: Model, d: Data, d_out: Data):
+  """Reconstruct the intermediates of a previously simulated step for its VJP.
+
+  The caller restores the original inputs in d and the two vectors qacc
+  and efc.Ma in d_out before replay. Newton updates Ma incrementally, so
+  computing M @ qacc again can change the implicit velocity update.
+
+  This computes the integrated state and the caches used by the adjoint.
+  Sensors, solver statistics and other forward outputs are not refreshed.
+  """
+  if m.opt.enableflags & EnableBit.SLEEP or m.nhistory or m.nflex:
+    raise NotImplementedError("Checkpoint replay does not support sleep, history or flex.")
+  if m.opt.integrator not in (IntegratorType.EULER, IntegratorType.IMPLICITFAST):
+    raise NotImplementedError("Checkpoint replay supports Euler and implicitfast.")
+  if d is d_out:
+    raise ValueError("Checkpoint replay requires a separate output Data.")
+
+  io_bwd.copy_state_step(m, d, d_out)
+  forward.fwd_position(m, d_out, factorize=False)
+  forward.fwd_velocity(m, d_out)
+  forward.fwd_actuation(m, d_out)
+  if m.opt.integrator == IntegratorType.EULER:
+    forward.euler(m, d_out)
+  else:
+    forward.implicit(m, d_out)
+
+
+# Apply the original step's adjoint to the restored solver solution.
+_replay_step = diff._wrap(_replay_step, rule_name="step")
 
 
 @wp.func
@@ -346,7 +395,7 @@ def _can_tile_advance(m: Model, d: Data, integration: SavedIntegration):
 
 
 @event_scope
-def advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, integration: SavedIntegration) -> wp.array:
+def _advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, integration: SavedIntegration) -> wp.array:
   """Reverse integration and return the right-hand side for the Hessian solve.
 
   Reverse the position update into adj_qvel. An explicit velocity update
@@ -569,6 +618,99 @@ def _check_parameter_layout(m: Model, info: ModelInfo):
     raise NotImplementedError(f"{names} gradients require a free-body mass layout without missing couplings")
 
 
+def _assert_step_supported(m: Model):
+  """Rejects configurations without a complete analytic backward."""
+  if m.opt.solver != SolverType.NEWTON:
+    raise NotImplementedError("step supports only the Newton solver")
+  if m.opt.iterations <= 0:
+    raise NotImplementedError("step requires solver iterations > 0")
+  if m.opt.noslip_iterations > 0:
+    raise NotImplementedError("step does not support the noslip solver")
+  if m.opt.enableflags & EnableBit.SLEEP:
+    raise NotImplementedError("step does not support sleep")
+  if m.opt.enableflags & EnableBit.PRIMALNOSLIP:
+    raise NotImplementedError("step does not support primal noslip")
+  if m.nactuator and m.opt.disableactuator:
+    raise NotImplementedError("step does not support disabled actuator groups")
+  if m.geom_friction.requires_grad and m.opt.fricmix != FricMix.MAX:
+    raise NotImplementedError("geom_friction gradients require maximum friction mixing")
+  if m.opt.integrator not in (IntegratorType.EULER, IntegratorType.IMPLICITFAST):
+    raise NotImplementedError("step supports only Euler and implicitfast")
+  if m.opt.cone not in (ConeType.ELLIPTIC, ConeType.PYRAMIDAL):
+    raise NotImplementedError("step supports only elliptic and pyramidal cones")
+  if m.flg_adhesion:
+    raise NotImplementedError("step does not support adhesion")
+  if m.flg_surfacevel:
+    raise NotImplementedError("step does not support surface velocity")
+  if not m.opt.run_collision_detection:
+    raise NotImplementedError("step does not support caller-supplied contacts (run_collision_detection=False)")
+  if m.eq_connect_adr.size or m.eq_wld_adr.size:
+    raise NotImplementedError("step does not support connect/weld equality")
+  callbacks = []
+  if not (m.opt.disableflags & DisableBit.ACTUATION):
+    callbacks.append("control")
+    if m.nactuator:
+      callbacks.extend(("act_dyn", "act_gain", "act_bias"))
+  if (m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER)) != (DisableBit.SPRING | DisableBit.DAMPER):
+    callbacks.append("passive")
+  for name in callbacks:
+    if vars(m.callback)[name]:
+      raise NotImplementedError(f"step does not support the {name} callback")
+
+
+def _kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
+  if m.opt.enableflags & EnableBit.SLEEP:
+    return ("sleep",)
+  return ()
+
+
+def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
+  """Reject features whose contribution to the residual is not yet differentiated."""
+  if d_out is None or d_out is d:
+    return ("pass a separate d_out for each recorded step",)
+  try:
+    _assert_step_supported(m)
+    _check_parameter_layout(m, _model_info(m))
+    if d.naconmax and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
+      if (m.opt.enableflags & EnableBit.SPECULATIVE) and not (m.opt.disableflags & DisableBit.NATIVECCD):
+        return ("speculative contacts",)
+      if m.callback.contactfilter:
+        return ("contactfilter callback",)
+      collision_primitive_bwd.assert_collision_supported(m)
+  except NotImplementedError as error:
+    return (str(error),)
+  return ()
+
+
+_STEP_FIELDS = ("qpos", "qvel", "act", *io_bwd.USER_FIELDS)
+_MODEL_FIELDS = (
+  "body_mass",
+  "body_inertia",
+  "body_ipos",
+  "body_iquat",
+  "dof_armature",
+  "dof_damping",
+  "jnt_stiffness",
+  "jnt_stiffnesspoly",
+  "qpos_spring",
+  "tendon_stiffness",
+  "tendon_stiffnesspoly",
+  "tendon_damping",
+  "tendon_dampingpoly",
+  "tendon_lengthspring",
+  "tendon_solref_lim",
+  "tendon_solimp_lim",
+  "tendon_solref_fri",
+  "tendon_solimp_fri",
+  "tendon_frictionloss",
+  *constraint_bwd.ROW_PARAMETERS,
+  "geom_friction",
+  "pair_friction",
+  *smooth_flex_bwd.PARAMETER_FIELDS,
+  *collision_flex_bwd.PARAMETER_FIELDS,
+)
+
+
 @wp.kernel(enable_backward=False)
 def _write_state(
   # In:
@@ -591,7 +733,7 @@ def _write_state(
     qvel_grad_out[w, i] += adj_qvel[w, i] - res_qvel[w, i]
 
 
-def write_inputs(m: Model, d_in: Data, d_out: Data, bc: BackwardContext):
+def _write_inputs(m: Model, d_in: Data, d_out: Data, bc: BackwardContext):
   """Consume the output state and propagate gradients through the state handoff."""
   wp.launch(
     _write_state,
@@ -610,7 +752,7 @@ def write_inputs(m: Model, d_in: Data, d_out: Data, bc: BackwardContext):
     io_bwd.accumulate_copies(d_in, d_out, ("act",))
 
 
-def kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, bc: BackwardContext, *, step: bool = False):
+def _kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, bc: BackwardContext, *, step: bool = False):
   """Map the recorded pose, tendon and flex gradients to configuration and mocap inputs."""
   smooth_bwd.kinematics_backward(m, d_in, d_out, d_bwd)
   if m.ntendon:
@@ -630,3 +772,159 @@ def kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, bc: Back
       if field.grad is not None and field.size:
         smooth_flex_bwd.scatter_vertex_gradients(m, d_bwd, field.grad, d_in.qpos.grad, bc=bc, nodes=nodes)
         field.grad.zero_()
+
+
+def _uses_velocity_solve(m: Model) -> bool:
+  """Whether the integrator uses a velocity solve, including Euler damping."""
+  if m.opt.integrator == IntegratorType.EULER:
+    return not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER))
+  if m.opt.integrator == IntegratorType.IMPLICITFAST:
+    flags = DisableBit.ACTUATION | DisableBit.SPRING | DisableBit.DAMPER
+    return (m.opt.disableflags & flags) != flags
+  return False
+
+
+def _step_callbacks(step: SavedStep):
+  """Borrow integration arrays at the forward kernels that produce or consume them."""
+  m, d, integration = step.m, step.d_out, step.integration
+  if not m.nv or not _uses_velocity_solve(m):
+    return {}
+
+  def save_qacc_step(args):
+    integration.qacc_step = args["qacc_step_in"]
+
+  def save_euler(args):
+    integration.Q = args["M_integration_out"]
+
+  def save_implicit(args):
+    integration.Q = args["qDeriv_out"]
+
+  def save_free_block(args):
+    integration.free_block = args["block_in"]
+
+  warn = bool(int(m.opt.warn_overflow) & OverflowType.BADQACC)
+  # Match forward.advance. It checks the solver's qacc for bad values
+  # and advances with the separate acceleration from the velocity solve.
+  callbacks = {forward._next_velocity(False, True, warn, True): save_qacc_step}
+  if m.opt.integrator == IntegratorType.EULER:
+    callbacks[forward._euler_damp_qfrc(False)] = save_euler
+  else:
+    flags = m.opt.disableflags
+    actuator = m.nactuator and not (flags & DisableBit.ACTUATION)
+    if actuator or not (flags & DisableBit.DAMPER):
+      callbacks[derivative._qderiv_actuator_passive(False)] = save_implicit
+    else:
+      integration.Q = d.M
+    if m.body_freeadr.size:
+      callbacks[forward._implicit_free_body] = save_free_block
+  return callbacks
+
+
+def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = None) -> diff.Recording | None:
+  """Save a new step or refresh the steps that share these buffers."""
+  if tape is None:
+    steps = io_bwd.step_replays(m, d, d_out)
+    if not steps:
+      return None
+  else:
+    if wp.get_device().is_capturing:
+      reasons = _step_supported(m, d, d_out)
+      if reasons:
+        raise NotImplementedError(", ".join(reasons))
+    steps = (io_bwd.save_step_inputs(tape, m, d, d_out, _model_info(m), _MODEL_FIELDS),)
+  return diff.Recording(steps, _step_callbacks, io_bwd.save_step_outputs)
+
+
+def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
+  """Save the configuration and poses needed by the kinematics adjoint."""
+  if tape is None:
+    return None
+  if wp.get_device().is_capturing:
+    reasons = _kinematics_supported(m, d)
+    if reasons:
+      raise NotImplementedError(", ".join(reasons))
+  fk = io_bwd.save_kinematics_inputs(tape, m, d)
+  return diff.Recording((fk,), save_outputs=io_bwd.save_kinematics_outputs)
+
+
+@diff.register_backward(
+  "fwd_kinematics",
+  # Flex edge velocities also read qvel.
+  in_fields=("qpos", "qvel", "mocap_pos", "mocap_quat"),
+  out_fields=io_bwd.POSE_FIELDS,
+  # Body parameters affect the inertial caches refreshed by forward kinematics.
+  model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
+  supported=_kinematics_supported,
+  record=_record_kinematics,
+)
+@event_scope
+def fwd_kinematics_backward(fk: SavedKinematics):
+  """Project body, site, tendon and flex output gradients at the recorded configuration."""
+  m, d, bc = fk.m, fk.d_out, fk.context
+  if not (m.ntendon or m.nflex):
+    smooth_bwd.kinematics_backward(m, d, d, fk.d_bwd)
+    return
+  io_bwd.prepare_kinematics(m, d, bc)
+  if m.nmocap:
+    bc.adj_mocap_pos.zero_()
+    bc.adj_mocap_quat.zero_()
+  _kinematics_backward(m, d, d, fk.d_bwd, bc)
+  if m.nmocap:
+    wp.launch(util_bwd.accum_cols, dim=d.mocap_pos.shape, inputs=[bc.adj_mocap_pos], outputs=[d.mocap_pos.grad])
+    wp.launch(util_bwd.accum_cols, dim=d.mocap_quat.shape, inputs=[bc.adj_mocap_quat], outputs=[d.mocap_quat.grad])
+
+
+@diff.register_backward(
+  "step",
+  in_fields=(*_STEP_FIELDS, *io_bwd.POSE_FIELDS),
+  out_fields=(*_STEP_FIELDS, "act_dot", "qacc", *io_bwd.POSE_FIELDS),
+  model_fields=_MODEL_FIELDS,
+  supported=_step_supported,
+  record=_record_step,
+)
+@event_scope
+def step_backward(step: SavedStep):
+  """Differentiate the step at its recorded solution without replaying Newton iterations.
+
+  For inputs theta and acceleration a = qacc, the stationarity condition is
+  g(a, theta) = M @ a + c - tau - J.T @ f = 0. Reverse integration to get
+  the direct input gradients and the acceleration cotangent a_bar. Solve
+  H @ lambda = a_bar, then add -d(lambda.T @ g)/dtheta at fixed a and lambda.
+
+  d_bwd pairs the input configuration with the solver and contact data
+  from d_out. The original d_in and d_out own the gradients.
+  """
+  if any(a.requires_grad for a in step.inactive):
+    raise RuntimeError("Enable model gradients before recording step.")
+
+  m, bc = step.m, step.context
+  d_in, d_out, d_bwd = step.d_in, step.d_out, step.d_bwd
+  integration = step.integration
+  io_bwd.prepare(m, d_bwd, bc, tiled_advance=_can_tile_advance(m, d_bwd, integration))
+  if step.replay_poses:
+    d_bwd = io_bwd.replay_kinematics(m, d_in, d_bwd, bc)
+  d_bwd = io_bwd.solver_data(d_bwd, bc)
+  hessian_rhs = _advance_backward(m, d_out, d_bwd, bc, integration)
+  uses_velocity_solve = integration.Q is not None
+  solver_bwd.solve_backward(m, d_bwd, hessian_rhs, bc, adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None)
+
+  if m.nmocap:
+    bc.adj_mocap_pos.zero_()
+    bc.adj_mocap_quat.zero_()
+  if m.ntendon:
+    bc.res_ten_length.zero_()
+    bc.res_ten_J.zero_()
+  if m.nflex:
+    bc.res_flexvert_xpos.zero_()
+  if step.poses_used:
+    _kinematics_backward(m, d_in, d_out, d_bwd, bc, step=True)
+  io_bwd.accumulate_copies(d_in, d_out, io_bwd.USER_FIELDS)
+
+  constraint_bwd.constraint_backward(m, d_bwd, bc)
+  smooth_bwd.smooth_backward(m, d_in, d_out, d_bwd, integration.qacc_step, bc, uses_velocity_solve=uses_velocity_solve)
+  if m.ntendon:
+    smooth_tendon_bwd.forces_backward(m, d_bwd, integration.qacc_step, bc)
+    smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
+  if m.nflex:
+    smooth_flex_bwd.backward(m, d_bwd, bc.lam, bc)
+  _write_inputs(m, d_in, d_out, bc)

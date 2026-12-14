@@ -15,8 +15,8 @@
 """Backward adjoints for Differentiable MuJoCo Warp."""
 
 # These imports register the backward rules for the public API.
-from mujoco_warp._src.backward.context import fwd_kinematics_backward as fwd_kinematics_backward
-from mujoco_warp._src.backward.context import step_backward as step_backward
+from mujoco_warp._src.backward.forward import fwd_kinematics_backward as fwd_kinematics_backward
+from mujoco_warp._src.backward.forward import step_backward as step_backward
 
 # Helpers used by the forward pass in _src.
 from mujoco_warp._src.backward.io import copy_state_step as copy_state_step

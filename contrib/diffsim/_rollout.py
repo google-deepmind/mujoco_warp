@@ -16,7 +16,8 @@
 
 import warp as wp
 
-from mujoco_warp._src.backward import context as adjoint
+import mujoco_warp as mjw
+from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward import io as io_bwd
 
 
@@ -42,6 +43,20 @@ def _accumulate_grad(
   total_out[i] += grad[i]
 
 
+def _can_replay_step(m: mjw.Model) -> bool:
+  """Whether the demo checkpoints contain all state needed by the rigid step adjoint."""
+  return not (
+    m.na
+    or m.ntendon
+    or m.nflex
+    or m.nmocap
+    or m.nhistory
+    or m.opt.enableflags & mjw.EnableBit.SLEEP
+    or m.opt.disableflags & mjw.DisableBit.WARMSTART
+    or not m.opt.run_collision_detection
+  )
+
+
 class Rollout:
   """Saves forward states and reuses a one-step tape to replay them in reverse order."""
 
@@ -50,12 +65,10 @@ class Rollout:
   def __init__(self, demo, horizon):
     self.demo = demo
     d = demo.datas[0]
-    self._restore_solution = adjoint.can_replay_step(demo.m)
+    self._restore_solution = _can_replay_step(demo.m)
     # Newton updates Ma incrementally. Recomputing it as M @ qacc can change the velocity update.
     if self._restore_solution:
       self.efc_Ma = wp.empty((horizon, *d.efc.Ma.shape), dtype=d.efc.Ma.dtype)
-    if self._restore_solution and demo.m.nu:
-      d.ctrl.requires_grad = True
 
     # Only primal values need a history. The state cotangents pass directly between steps.
     for name in self._FIELDS:
@@ -134,7 +147,7 @@ class Rollout:
       return
     d, out = self.demo.datas
     self.demo.prepare_step(d)
-    adjoint.checkpoint_step(self.demo.m, d, out)
+    forward_bwd._replay_step(self.demo.m, d, out)
     self.demo.step_loss(d, out)
 
   def _backward_step(self):
