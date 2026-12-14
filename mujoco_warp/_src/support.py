@@ -2425,6 +2425,119 @@ def flex_elem_weights(
 
 
 @wp.func
+def _contact_side_body(
+  # Model:
+  body_treeid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_interp: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_nodenum: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_elem: wp.array[int],
+  # Data in:
+  contact_geom_in: wp.array[wp.vec2i],
+  contact_flex_in: wp.array[wp.vec2i],
+  contact_elem_in: wp.array[wp.vec2i],
+  contact_vert_in: wp.array[wp.vec2i],
+  # In:
+  conid: int,
+  side: int,
+) -> int:
+  """Returns the body of one side of a contact, resolving a flex side like mj_flexBody."""
+  geomid = contact_geom_in[conid][side]
+  if geomid >= 0:
+    return geom_bodyid[geomid]
+
+  # contact flex, elem and vert arrays are empty for models without flexes
+  if contact_flex_in.shape[0] == 0:
+    return -1
+  flexid = contact_flex_in[conid][side]
+  if flexid < 0:
+    return -1
+
+  if flex_interp[flexid] == 0:
+    vertadr = flex_vertadr[flexid]
+
+    # flex vertex contact
+    vertid = contact_vert_in[conid][side]
+    if vertid >= 0:
+      return flex_vertbodyid[vertadr + vertid]
+
+    # flex element contact: first dynamic vertex body if any
+    elemid = contact_elem_in[conid][side]
+    if elemid >= 0:
+      dim = flex_dim[flexid]
+      elemdataadr = flex_elemdataadr[flexid] + elemid * (dim + 1)
+      for j in range(dim + 1):
+        bodyid = flex_vertbodyid[vertadr + flex_elem[elemdataadr + j]]
+        if body_treeid[bodyid] >= 0:
+          return bodyid
+      return flex_vertbodyid[vertadr + flex_elem[elemdataadr]]
+
+  # interpolated flex: first dynamic node body if any
+  nodeadr = flex_nodeadr[flexid]
+  nodenum = flex_nodenum[flexid]
+  if nodenum == 0:
+    return -1
+  for j in range(nodenum):
+    bodyid = flex_nodebodyid[nodeadr + j]
+    if body_treeid[bodyid] >= 0:
+      return bodyid
+  return flex_nodebodyid[nodeadr]
+
+
+@wp.func
+def contact_bodies(
+  # Model:
+  body_treeid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_interp: wp.array[int],
+  flex_nodeadr: wp.array[int],
+  flex_nodenum: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_elem: wp.array[int],
+  # Data in:
+  contact_geom_in: wp.array[wp.vec2i],
+  contact_flex_in: wp.array[wp.vec2i],
+  contact_elem_in: wp.array[wp.vec2i],
+  contact_vert_in: wp.array[wp.vec2i],
+  # In:
+  conid: int,
+) -> wp.vec2i:
+  """Returns the bodies of both sides of a contact, as contactBodyId does in MuJoCo C."""
+  body = wp.vec2i(-1, -1)
+  for side in range(2):
+    body[side] = _contact_side_body(
+      body_treeid,
+      geom_bodyid,
+      flex_dim,
+      flex_interp,
+      flex_nodeadr,
+      flex_nodenum,
+      flex_vertadr,
+      flex_elemdataadr,
+      flex_nodebodyid,
+      flex_vertbodyid,
+      flex_elem,
+      contact_geom_in,
+      contact_flex_in,
+      contact_elem_in,
+      contact_vert_in,
+      conid,
+      side,
+    )
+  return body
+
+
+@wp.func
 def contact_bodies_and_weights(
   # Model:
   jnt_bodyid: wp.array[int],

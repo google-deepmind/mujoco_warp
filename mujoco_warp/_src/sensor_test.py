@@ -1594,6 +1594,66 @@ class SensorTest(parameterized.TestCase):
 
     self.assertEqual(d.sensordata.numpy()[0, 0], 17.0)
 
+  @parameterized.named_parameters(
+    ("element", "cloth", 'type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .205" dim="2"', "cloth_4"),
+    (
+      "interpolated",
+      "cloth",
+      'type="grid" count="3 3 3" spacing=".1 .1 .1" pos="0 0 .305" dim="3" dof="trilinear"',
+      "cloth_0_0_0",
+    ),
+    ("flex_flex", "top", 'type="grid" count="3 3 1" spacing=".1 .1 .1" pos=".01 .01 .222" dim="2"', "top_4"),
+  )
+  def test_flex_contact_bodies(self, flex_name, flexcomp, flex_body):
+    """Tests that contact, touch and force sensors resolve flex contact bodies like MuJoCo C."""
+    top = ""
+    if flex_name == "top":
+      top = f"""
+        <flexcomp name="top" {flexcomp} radius=".01" mass=".1">
+          <contact selfcollide="none"/>
+          <edge equality="true"/>
+        </flexcomp>
+      """
+      flexcomp = 'type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .205" dim="2"'
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body name="table" pos="0 0 .1">
+            <geom type="box" size=".3 .3 .1"/>
+          </body>
+          <flexcomp name="cloth" {flexcomp} radius=".01" mass=".1">
+            <contact selfcollide="none"/>
+            <edge equality="true"/>
+          </flexcomp>
+          {top}
+          <body name="last" pos="0 0 .6">
+            <freejoint/>
+            <geom type="sphere" size=".05"/>
+            <site name="last" type="sphere" size=".45"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <contact body1="last" data="found force"/>
+          <contact subtree1="table" data="found force"/>
+          <contact body1="{flex_body}" data="found"/>
+          <touch site="last"/>
+          <force site="last"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+
+    self.assertTrue((mjd.contact.geom < 0).any())
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    mjw.sensor_vel(m, d)
+    mjw.sensor_acc(m, d)
+
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
   @parameterized.parameters(1, 2)
   def test_tactile_sensor_geom_deduplication(self, nworld):
     """Test tactile sensor deduplicates contacts by geom.

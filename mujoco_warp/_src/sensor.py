@@ -2503,10 +2503,20 @@ def _sensor_touch(deterministic: bool = False):
   def kernel(
     # Model:
     opt_cone: int,
+    body_treeid: wp.array[int],
     geom_bodyid: wp.array[int],
     site_type: wp.array[int],
     site_bodyid: wp.array[int],
     site_size: wp.array[wp.vec3],
+    flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_nodenum: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_elemdataadr: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_vertbodyid: wp.array[int],
+    flex_elem: wp.array[int],
     sensor_objid: wp.array[int],
     sensor_touch_adr: wp.array[int],
     # Data in:
@@ -2516,6 +2526,9 @@ def _sensor_touch(deterministic: bool = False):
     contact_frame_in: wp.array[wp.mat33],
     contact_dim_in: wp.array[int],
     contact_geom_in: wp.array[wp.vec2i],
+    contact_flex_in: wp.array[wp.vec2i],
+    contact_elem_in: wp.array[wp.vec2i],
+    contact_vert_in: wp.array[wp.vec2i],
     contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     efc_force_in: wp.array2d[float],
@@ -2543,8 +2556,24 @@ def _sensor_touch(deterministic: bool = False):
     # find contact in sensor zone, add normal force
 
     # contacting bodies
-    geom = contact_geom_in[conid]
-    conbody = wp.vec2i(geom_bodyid[geom[0]], geom_bodyid[geom[1]])
+    conbody = support.contact_bodies(
+      body_treeid,
+      geom_bodyid,
+      flex_dim,
+      flex_interp,
+      flex_nodeadr,
+      flex_nodenum,
+      flex_vertadr,
+      flex_elemdataadr,
+      flex_nodebodyid,
+      flex_vertbodyid,
+      flex_elem,
+      contact_geom_in,
+      contact_flex_in,
+      contact_elem_in,
+      contact_vert_in,
+      conid,
+    )
 
     # select contacts involving sensorized body
     efc_address0 = contact_efc_address_in[conid, 0]
@@ -2868,9 +2897,19 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     opt_cone: int,
     opt_contact_sensor_maxmatch: int,
     body_parentid: wp.array[int],
+    body_treeid: wp.array[int],
     geom_bodyid: wp.array[int],
     site_type: wp.array[int],
     site_size: wp.array[wp.vec3],
+    flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_nodenum: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_elemdataadr: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_vertbodyid: wp.array[int],
+    flex_elem: wp.array[int],
     sensor_objtype: wp.array[int],
     sensor_objid: wp.array[int],
     sensor_reftype: wp.array[int],
@@ -2885,6 +2924,9 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     contact_friction_in: wp.array[vec5],
     contact_dim_in: wp.array[int],
     contact_geom_in: wp.array[wp.vec2i],
+    contact_flex_in: wp.array[wp.vec2i],
+    contact_elem_in: wp.array[wp.vec2i],
+    contact_vert_in: wp.array[wp.vec2i],
     contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     contact_type_in: wp.array[int],
@@ -2940,8 +2982,26 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
       geom = contact_geom_in[contactid]
       geom1 = geom[0]
       geom2 = geom[1]
-      body1 = geom_bodyid[geom1]
-      body2 = geom_bodyid[geom2]
+      conbody = support.contact_bodies(
+        body_treeid,
+        geom_bodyid,
+        flex_dim,
+        flex_interp,
+        flex_nodeadr,
+        flex_nodenum,
+        flex_vertadr,
+        flex_elemdataadr,
+        flex_nodebodyid,
+        flex_vertbodyid,
+        flex_elem,
+        contact_geom_in,
+        contact_flex_in,
+        contact_elem_in,
+        contact_vert_in,
+        contactid,
+      )
+      body1 = conbody[0]
+      body2 = conbody[1]
 
       # check match of sensor objects with contact objects
       match11 = _check_match(body_parentid, body1, geom1, objtype, objid)
@@ -3337,9 +3397,19 @@ def _eval_sensor_contact(
         m.opt.cone,
         maxmatch,
         m.body_parentid,
+        m.body_treeid,
         m.geom_bodyid,
         m.site_type,
         m.site_size,
+        m.flex_dim,
+        m.flex_interp,
+        m.flex_nodeadr,
+        m.flex_nodenum,
+        m.flex_vertadr,
+        m.flex_elemdataadr,
+        m.flex_nodebodyid,
+        m.flex_vertbodyid,
+        m.flex_elem,
         m.sensor_objtype,
         m.sensor_objid,
         m.sensor_reftype,
@@ -3353,6 +3423,9 @@ def _eval_sensor_contact(
         d.contact.friction,
         d.contact.dim,
         d.contact.geom,
+        d.contact.flex,
+        d.contact.elem,
+        d.contact.vert,
         d.contact.efc_address,
         d.contact.worldid,
         d.contact.type,
@@ -3438,10 +3511,20 @@ def _compute_sensor_acc(
         dim=(d.naconmax, m.sensor_touch_adr.size),
         inputs=[
           m.opt.cone,
+          m.body_treeid,
           m.geom_bodyid,
           m.site_type,
           m.site_bodyid,
           m.site_size,
+          m.flex_dim,
+          m.flex_interp,
+          m.flex_nodeadr,
+          m.flex_nodenum,
+          m.flex_vertadr,
+          m.flex_elemdataadr,
+          m.flex_nodebodyid,
+          m.flex_vertbodyid,
+          m.flex_elem,
           m.sensor_objid,
           m.sensor_touch_adr,
           d.site_xpos,
@@ -3450,6 +3533,9 @@ def _compute_sensor_acc(
           d.contact.frame,
           d.contact.dim,
           d.contact.geom,
+          d.contact.flex,
+          d.contact.elem,
+          d.contact.vert,
           d.contact.efc_address,
           d.contact.worldid,
           d.efc.force,

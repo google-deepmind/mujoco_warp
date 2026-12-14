@@ -905,6 +905,44 @@ class SmoothTest(parameterized.TestCase):
 
     _assert_eq(d.sensordata.numpy()[0], mjm.sensor_user.flatten(), "weld force/torque sensor readings")
 
+  def test_rne_postconstraint_flex_contact(self):
+    """Tests that rne_postconstraint skips contacts involving a flex, as MuJoCo C does."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body name="table" pos="0 0 .1">
+            <freejoint/>
+            <geom type="box" size=".3 .3 .1"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .205" dim="2"
+                    radius=".01" mass=".1">
+            <contact selfcollide="none"/>
+            <edge equality="true"/>
+          </flexcomp>
+          <body name="last" pos="1 1 1">
+            <freejoint/>
+            <geom type="sphere" size=".05"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertTrue((mjd.contact.geom < 0).any())
+
+    mujoco.mj_rnePostConstraint(mjm, mjd)
+
+    for arr in (d.cacc, d.cfrc_int, d.cfrc_ext):
+      arr.fill_(wp.inf)
+
+    mjw.rne_postconstraint(m, d)
+
+    _assert_eq(d.cacc.numpy()[0], mjd.cacc, "cacc")
+    _assert_eq(d.cfrc_int.numpy()[0], mjd.cfrc_int, "cfrc_int")
+    _assert_eq(d.cfrc_ext.numpy()[0], mjd.cfrc_ext, "cfrc_ext")
+
   @parameterized.parameters(
     "spring",
     "limit",
