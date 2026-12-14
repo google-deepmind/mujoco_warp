@@ -31,6 +31,7 @@ from mujoco_warp._src import collision_convex
 from mujoco_warp._src import types
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
+from mujoco_warp._src.collision_driver import prepare_collision_context
 from mujoco_warp._src.collision_primitive import plane_convex
 from mujoco_warp._src.collision_sdf import MeshData
 from mujoco_warp._src.collision_sdf import OptimizationParams
@@ -695,7 +696,9 @@ class CollisionTest(parameterized.TestCase):
     if not device.is_cuda:
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
-    kernel = collision_convex.ccd_kernel_builder(GeomType.BOX.value, GeomType.BOX.value, 35, 16, True, 0, block_dim, 0)
+    kernel = collision_convex.ccd_kernel_builder(
+      35, 16, True, block_dim, 0, ((GeomType.BOX.value, GeomType.BOX.value, 0),), False
+    )
     collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
@@ -3419,6 +3422,380 @@ class CollisionTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(belt_sv[0], belt_sv[1]))
+
+  @staticmethod
+  def _ccd_xml(bodies: str, include_hull: bool = False, extra_assets: str = "", extra: str = "") -> str:
+    # Replicate 12 distant boxes so the model exceeds _PACK_MIN_CONVEX_PAIRS (64 pairs).
+    assets = extra_assets
+    if include_hull:
+      assets = (
+        '          <mesh name="pad" scale=".1 .1 .1" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>\n'
+        '          <mesh name="hull" scale=".2 .2 .2"\n'
+        '            vertex="-1 -1 -1  1 -1 -1  -1 1 -1  1 1 -1  -1 -1  1  1 -1  1  -1 1  1  1 1  1"/>'
+        + (f"\n{assets}" if assets else "")
+      )
+    asset_block = f"<asset>\n{assets}\n        </asset>" if assets else ""
+    return f"""
+      <mujoco>
+        <option>
+          <flag nativeccd="enable"/>
+        </option>
+        {asset_block}
+        <worldbody>
+          {bodies}
+          <replicate count="12" offset="0 -2 0">
+            <body pos="0 -20 0">
+              <joint type="slide"/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+        </worldbody>
+        {extra}
+      </mujoco>
+    """
+
+  @classmethod
+  def _packed_ccd_xml(cls) -> str:
+    # Exercises three convex CCD paths in one packed launch:
+    # - geom 0 (box) vs geom 1 (mesh): aligned penetrating EPA + multiccd
+    # - geom 2 (sphere) vs geom 1 (mesh): shallow non-EPA Stage 1 direct write
+    # - geom 0 (box) vs geom 3 (box): shallow within-margin non-EPA multiccd
+    return cls._ccd_xml(
+      """
+        <geom type="box" size=".2 .2 .2"/>
+        <body pos="-.38 0 0">
+          <freejoint/>
+          <geom type="mesh" mesh="hull"/>
+        </body>
+        <body pos="-.75 0 0">
+          <freejoint/>
+          <geom size=".2"/>
+        </body>
+        <body pos=".42 0 0">
+          <freejoint/>
+          <geom type="box" size=".2 .2 .2" margin=".05"/>
+        </body>
+      """,
+      include_hull=True,
+    )
+
+  @staticmethod
+  def _clear_contacts(d):
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    d.contact.worldid.fill_(-1)
+    d.overflow.zero_()
+
+  @staticmethod
+  def _sort_contacts(worldid, geom, dist, pos, normal):
+    if len(worldid) == 0:
+      return 0, worldid, geom, dist, pos, normal
+    order = np.lexsort(
+      (
+        np.round(dist, 4),
+        np.round(pos[:, 2], 4),
+        np.round(pos[:, 1], 4),
+        np.round(pos[:, 0], 4),
+        geom[:, 1],
+        geom[:, 0],
+        worldid,
+      )
+    )
+    return len(worldid), worldid[order], geom[order], dist[order], pos[order], normal[order]
+
+  @classmethod
+  def _read_sorted_contacts(cls, d):
+    nacon = int(d.nacon.numpy()[0])
+    worldid = d.contact.worldid.numpy()[:nacon].copy()
+    geom = d.contact.geom.numpy()[:nacon].copy()
+    dist = d.contact.dist.numpy()[:nacon].copy()
+    pos = d.contact.pos.numpy()[:nacon].copy()
+    normal = d.contact.frame.numpy()[:nacon, 0, :].copy()
+    return cls._sort_contacts(worldid, geom, dist, pos, normal)
+
+  @classmethod
+  def _run_warp_collision(cls, m, d, ctx, qpos=None):
+    if qpos is not None:
+      d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    cls._clear_contacts(d)
+    mjw.collision(m, d, ctx=ctx)
+    return cls._read_sorted_contacts(d)
+
+  def _assert_ccd_ctx(self, ctx, packed: bool, split: bool):
+    if packed:
+      self.assertIsNotNone(ctx.packed_candidate_indices)
+    else:
+      self.assertIsNone(ctx.packed_candidate_indices)
+    if split:
+      self.assertIsNotNone(ctx.nepa)
+    else:
+      self.assertIsNone(ctx.nepa)
+
+  def _assert_contacts_match_cpu(self, mjm, qpos_batch, contacts, rtol=1e-4, atol=1e-4, exclude_geom: int = -1):
+    mjd = mujoco.MjData(mjm)
+    worldids, geoms, dists, poss, normals = [], [], [], [], []
+    for w in range(qpos_batch.shape[0]):
+      mjd.qpos[:] = qpos_batch[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      for c in range(mjd.ncon):
+        con = mjd.contact[c]
+        if exclude_geom >= 0 and (con.geom[0] == exclude_geom or con.geom[1] == exclude_geom):
+          continue
+        worldids.append(w)
+        geoms.append((int(con.geom[0]), int(con.geom[1])))
+        dists.append(float(con.dist))
+        poss.append(con.pos.copy())
+        normals.append(con.frame[:3].copy())
+    if not worldids:
+      self.assertEqual(contacts[0], 0)
+      return
+    _, cpu_wid, cpu_geom, cpu_dist, cpu_pos, cpu_normal = self._sort_contacts(
+      np.asarray(worldids, dtype=int),
+      np.asarray(geoms, dtype=int),
+      np.asarray(dists, dtype=np.float32),
+      np.asarray(poss, dtype=np.float32),
+      np.asarray(normals, dtype=np.float32),
+    )
+    np.testing.assert_array_equal(contacts[1], cpu_wid)
+    np.testing.assert_array_equal(contacts[2], cpu_geom)
+    np.testing.assert_allclose(contacts[3], cpu_dist, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(contacts[4], cpu_pos, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(contacts[5], cpu_normal, rtol=rtol, atol=atol)
+
+  @parameterized.product(nworld=(1, 2), nconmax=(16, 128))
+  def test_bucketed_convex_ccd_context_reuse(self, nworld, nconmax):
+    """Bucketed 1-stage and 2-stage split convex CCD replay cleanly and match MuJoCo CPU."""
+    mjm, _, m, d = test_data.fixture(
+      xml=self._packed_ccd_xml(),
+      nworld=nworld,
+      nconmax=nconmax,
+    )
+    near_qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      near_qpos[1, 0] -= 0.01  # shift mesh slightly
+      near_qpos[1, 7] -= 0.01  # shift sphere slightly
+      near_qpos[1, 14] += 0.01  # shift margin box slightly
+    far_qpos = near_qpos.copy()
+    far_qpos[:, 1] += 10.0
+    far_qpos[:, 8] += 20.0
+    far_qpos[:, 15] += 30.0
+
+    ctx = prepare_collision_context(m, d)
+    is_split = nconmax == 128
+    self._assert_ccd_ctx(ctx, packed=True, split=is_split)
+
+    first = self._run_warp_collision(m, d, ctx, near_qpos)
+    self.assertGreater(first[0], 0)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    if is_split:
+      # box-mesh (EPA) + box-box (shallow multiccd) enqueue; sphere-mesh writes in Stage 1.
+      self.assertEqual(int(ctx.nepa.numpy()[0]), 2 * nworld)
+    for w in range(nworld):
+      pairs = {tuple(row) for row in first[2][first[1] == w]}
+      self.assertEqual(pairs, {(0, 1), (2, 1), (0, 3)})
+    if nworld == 2:
+      w0_dist = first[3][first[1] == 0]
+      w1_dist = first[3][first[1] == 1]
+      self.assertFalse(len(w0_dist) == len(w1_dist) and np.allclose(w0_dist, w1_dist))
+
+    self._assert_contacts_match_cpu(mjm, near_qpos, first)
+
+    far = self._run_warp_collision(m, d, ctx, far_qpos)
+    self.assertEqual(far[0], 0)
+    self.assertFalse(np.any(d.overflow.numpy()))
+
+    replayed = self._run_warp_collision(m, d, ctx, near_qpos)
+    self.assertEqual(replayed[0], first[0])
+    self.assertFalse(np.any(d.overflow.numpy()))
+    for idx in (1, 2):
+      np.testing.assert_array_equal(replayed[idx], first[idx])
+    for idx in (3, 4, 5):
+      np.testing.assert_allclose(replayed[idx], first[idx], rtol=1e-6, atol=1e-6)
+
+    # Graph capture replay
+    with wp.ScopedCapture() as capture:
+      mjw.kinematics(m, d)
+      mjw.collision(m, d, ctx=ctx)
+
+    d.qpos.assign(far_qpos)
+    self._clear_contacts(d)
+    wp.capture_launch(capture.graph)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+    self.assertFalse(np.any(d.overflow.numpy()))
+
+    d.qpos.assign(near_qpos)
+    self._clear_contacts(d)
+    wp.capture_launch(capture.graph)
+    captured = self._read_sorted_contacts(d)
+    self.assertEqual(captured[0], first[0])
+    self.assertFalse(np.any(d.overflow.numpy()))
+    for idx in (1, 2):
+      np.testing.assert_array_equal(captured[idx], first[idx])
+    for idx in (3, 4, 5):
+      np.testing.assert_allclose(captured[idx], first[idx], rtol=1e-6, atol=1e-6)
+
+  @parameterized.parameters((32, 2, False), (32, 0, False), (256, 2, True), (256, 0, True))
+  def test_convex_ccd_overflow(self, naconmax, naccdmax, is_split):
+    """Packed 1-stage and 2-stage split CCD report CCD overflow and preserve Stage 1 writes."""
+    mjm, mjd, m, _ = test_data.fixture(xml=self._packed_ccd_xml(), nworld=2)
+    m.opt.warn_overflow = 0
+    d = mjw.put_data(mjm, mjd, nworld=2, naconmax=naconmax, naccdmax=naccdmax)
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=is_split)
+    contacts = self._run_warp_collision(m, d, ctx)
+    self.assertTrue(np.any(d.overflow.numpy() & int(mjw.OverflowType.CCD)))
+    if naccdmax == 0:
+      # Stage 1 direct sphere-mesh contacts still write even when Stage 2 / EPA overflows.
+      self.assertEqual(contacts[0], 2)
+      for w in range(2):
+        pairs = {tuple(row) for row in contacts[2][contacts[1] == w]}
+        self.assertEqual(pairs, {(2, 1)})
+
+  @parameterized.parameters(1, 2)
+  def test_convex_ccd_unpacked_split(self, nworld):
+    """Single-type convex model with >= 64 pairs uses unpacked 2-stage split and matches CPU."""
+    mjm, _, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        """
+          <geom type="box" size=".2 .2 .2"/>
+          <body pos=".35 0 0">
+            <freejoint/>
+            <geom type="box" size=".2 .2 .2"/>
+          </body>
+        """
+      ),
+      nworld=nworld,
+      nconmax=128,
+    )
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      qpos[1, 0] += 0.02
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=False, split=True)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    self.assertGreater(contacts[0], 0)
+    if nworld == 2:
+      w0_dist = contacts[3][contacts[1] == 0]
+      w1_dist = contacts[3][contacts[1] == 1]
+      self.assertFalse(len(w0_dist) == len(w1_dist) and np.allclose(w0_dist, w1_dist))
+    self._assert_contacts_match_cpu(mjm, qpos, contacts)
+
+  @parameterized.parameters(16, 128)
+  def test_convex_ccd_multiblock_and_scratch_reuse(self, nconmax):
+    """Multi-block packed buckets and per-thread scratch row reuse match CPU."""
+    nworld = 70
+    mjm, _, m, d = test_data.fixture(xml=self._packed_ccd_xml(), nworld=nworld, nconmax=nconmax)
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    qpos[:, 0] -= np.linspace(0.0, 0.02, nworld, dtype=np.float32)
+    qpos[:, 7] -= np.linspace(0.0, 0.02, nworld, dtype=np.float32)
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=(nconmax == 128))
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    block_counts = np.diff(ctx.bucket_block_offsets.numpy())
+    self.assertGreaterEqual(int(block_counts.max()), 2)
+
+    self._assert_contacts_match_cpu(mjm, qpos, contacts)
+
+    device = d.ncollision.device
+    if device.is_cuda:
+      with (
+        mock.patch.object(device, "sm_count", 1),
+        mock.patch.object(collision_convex, "_CCD_OVERSUBSCRIBE_WAVES", 1),
+        mock.patch.object(collision_convex, "_CCD_MIN_BLOCKS", 1),
+      ):
+        ctx_small = prepare_collision_context(m, d)
+        self.assertEqual(ctx_small.epa_vert.shape[0], m.block_dim.convex_ccd)
+        reused = self._run_warp_collision(m, d, ctx_small)
+        self.assertFalse(np.any(d.overflow.numpy()))
+      self.assertEqual(reused[0], contacts[0])
+      for idx in (1, 2):
+        np.testing.assert_array_equal(reused[idx], contacts[idx])
+      for idx in (3, 4, 5):
+        np.testing.assert_allclose(reused[idx], contacts[idx], rtol=1e-6, atol=1e-6)
+
+  @parameterized.parameters(16, 128)
+  def test_convex_ccd_edge_cases(self, nconmax):
+    """Covers in-gap normals, distance sensors, heightfields, and polygon-less meshes."""
+    # Separated in-gap normals (w2 - w1), distance sensor, and heightfield with packed/split CCD.
+    mjm, mjd, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        """
+          <geom name="hf" type="hfield" hfield="hf" pos="0 0 -1"/>
+          <body pos="0 0 -.92">
+            <freejoint/>
+            <geom name="hf_sphere" size=".1"/>
+          </body>
+          <geom name="box0" type="box" size=".2 .2 .2"/>
+          <body pos="-.56 0 0" euler="0 30 35">
+            <freejoint/>
+            <geom name="mesh_gap" type="mesh" mesh="hull" gap=".1"/>
+          </body>
+          <body pos=".44 0 0">
+            <freejoint/>
+            <geom name="sphere_gap" size=".2" gap=".1"/>
+          </body>
+        """,
+        include_hull=True,
+        extra_assets='          <hfield name="hf" nrow="4" ncol="4" size="1 1 .1 .1"/>',
+        extra="""
+          <sensor>
+            <distance name="dist_bm" geom1="box0" geom2="mesh_gap" cutoff="1.0"/>
+          </sensor>
+        """,
+      ),
+      nworld=2,
+      nconmax=nconmax,
+    )
+    qpos = np.tile(mjm.qpos0, (2, 1)).astype(np.float32)
+    qpos[1, 7] -= 0.02  # mesh_gap slightly further in world 1
+    qpos[1, 14] += 0.02  # sphere_gap slightly further in world 1
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=(nconmax == 128))
+    d.sensordata.fill_(wp.inf)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    mjw.sensor_pos(m, d)
+    self.assertFalse(np.any(d.overflow.numpy()))
+
+    self.assertGreater(contacts[0], 0)
+    # Verify heightfield contacts are produced alongside packed/split convex CCD,
+    # and compare non-hfield in-gap convex contacts (including w2 - w1 normals) against CPU.
+    hf_mask = (contacts[2][:, 0] == 0) | (contacts[2][:, 1] == 0)
+    for w in range(2):
+      self.assertTrue(np.any(hf_mask & (contacts[1] == w)))
+    non_hf = ~hf_mask
+    convex_contacts = (int(np.sum(non_hf)), *(arr[non_hf] for arr in contacts[1:]))
+    self.assertGreater(convex_contacts[0], 0)
+    self.assertTrue(np.all(convex_contacts[3] > 0.0))
+    self._assert_contacts_match_cpu(mjm, qpos, convex_contacts, exclude_geom=0)
+
+    # Distance sensor parity
+    sensor_gpu = d.sensordata.numpy()
+    self.assertFalse(np.allclose(sensor_gpu[0], sensor_gpu[1]))
+    for w in range(2):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      mujoco.mj_sensorPos(mjm, mjd)
+      np.testing.assert_allclose(sensor_gpu[w], mjd.sensordata, rtol=1e-4, atol=1e-4)
+
+    # Polygon-less meshes (mesh_polyadr < 0) fall back cleanly without multiccd.
+    _, _, m_nopoly, d_nopoly = test_data.fixture(xml=self._packed_ccd_xml(), nworld=2, nconmax=nconmax)
+    m_nopoly.mesh_polyadr.fill_(-1)
+    ctx_nopoly = prepare_collision_context(m_nopoly, d_nopoly)
+    self._assert_ccd_ctx(ctx_nopoly, packed=True, split=(nconmax == 128))
+    nopoly_contacts = self._run_warp_collision(m_nopoly, d_nopoly, ctx_nopoly)
+    self.assertFalse(np.any(d_nopoly.overflow.numpy()))
+    self.assertGreater(nopoly_contacts[0], 0)
+    for w in range(2):
+      pairs = {tuple(row) for row in nopoly_contacts[2][nopoly_contacts[1] == w]}
+      self.assertEqual(pairs, {(0, 1), (2, 1), (0, 3)})
 
   @parameterized.parameters("average", "series")
   def test_solmix(self, solmix):
