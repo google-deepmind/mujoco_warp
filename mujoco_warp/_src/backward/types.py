@@ -25,6 +25,8 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolverContext
 from mujoco_warp._src.types import array
 from mujoco_warp._src.types import mat66
+from mujoco_warp._src.types import vec5
+from mujoco_warp._src.types import vec10
 
 
 @dataclasses.dataclass
@@ -41,7 +43,7 @@ class CollisionBackwardContext:
   Attributes:
     normal: refined normal of a non-heightfield convex contact       (naconmax, 3)
     contact_feature: support features; [2] < 0 marks probe failure    (naconmax, 4)
-                     capsule/cylinder clips use [2]=cap+1 and [3]=endpoint (-1/-2) or edge (0:16)
+                     capsule/cylinder clips use [2]=cap+1 and [3]=endpoint (-1/-2) or edge (0–15)
     case: packed replay tag, GJK dimension, and sign bits           (naconmax,)
     prism: heightfield simplex points or frozen witnesses, as rows  (naconmax, 3, 3)
     top: top vertices of the contact's heightfield prism, as rows   (naconmax, 3, 3)
@@ -119,114 +121,177 @@ class ModelInfo:
 
 @dataclasses.dataclass
 class BackwardContext:
-  """Internal solver, replay data, and array workspace for a backward stage.
+  """Workspace for the backward pass.
 
-  Fields unused by a backward stage are None.
-
-  adj_* fields hold cotangents. res_* fields hold residual VJPs (dr/dx)^T lam, which enter input
-  gradients with a minus sign. Cotangent arrays are named adj_x and local cotangent values x_bar.
+  Steps with the same model and batch layout share these arrays on a tape. The first
+  backward pass allocates the arrays it needs. The gradient update adds adj_qpos - res_qpos
+  and adj_qvel - res_qvel.
 
   Attributes:
-    solver_ctx: Newton workspace that factors H and solves H lam = adj_qacc
-    lam: adjoint solution, sharing the Newton search buffer if present    (nworld, nv)
-    collision_ctx: convex and flex collision feature recovery
-    scratch: private replacements for Data fields overwritten during kinematic replay
-    layout: model and array layout required to reuse this workspace
-    model_info: shared indices and gradient limitations for the model
-    qpos: position written by the integration reverse                      (nworld, nq)
-    qvel: velocity written by the integration reverse                      (nworld, nv)
-    efc_force: recomputed constraint forces                                (nworld, njmax)
-    efc_state: recomputed constraint states                                (nworld, njmax_pad)
-    adj_cinert: spatial inertia cotangent                            (nworld, nbody, 10)
-    adj_cfrc_body: body force cotangent                              (nworld, nbody, 6)
-    adj_qpos: qpos cotangent from integration and kinematics               (nworld, nq)
-    adj_qvel: qvel cotangent from integration and smooth forces            (nworld, nv)
-    adj_qacc_step: seed on the acceleration used to advance velocity        (nworld, nv)
-    adj_qacc: right-hand side of the implicit constraint solve            (nworld, nv)
-    adj_mocap_pos: mocap_pos cotangent                                     (nworld, nmocap, 3)
-    adj_mocap_quat: mocap_quat cotangent                                   (nworld, nmocap, 4)
-    res_qpos: qpos residual VJP                                            (nworld, nq)
-    res_qvel: qvel residual VJP                                            (nworld, nv)
-    res_ten_length: tendon length residual VJP                             (nworld, ntendon)
-    res_ten_J: tendon Jacobian residual VJP                                (nworld, nJten)
-    res_flexvert_xpos: flex vertex contact residual VJP                    (nworld, nflexvert, 3)
-    adj_efc_pos: efc.pos cotangent from the contact residual               (nworld, njmax)
-    adj_contact_pos: contact.pos cotangent from the contact residual       (naconmax, 3)
-    adj_contact_frame: contact.frame cotangent from the contact residual   (naconmax, 3, 3)
-    adj_xipos: xipos cotangent                                             (nworld, nbody, 3)
-    adj_xiquat: xiquat cotangent                                           (nworld, nbody, 4)
-    adj_subtree_com: subtree_com cotangent                                 (nworld, nbody, 3)
-    adj_cvel: cvel cotangent                                               (nworld, nbody, 6)
-    adj_cdof: cdof cotangent                                               (nworld, nv, 6)
-    adj_cdof_dot: cdof_dot cotangent                                       (nworld, nv, 6)
-    qLD: factor of Q                                                       (nworld, qld_total)
-    qLDiagInv: reciprocal diagonal of the Q factor                         (nworld, nv)
-    adj_efc_Ma: Q^-1 adj_qacc                                                 (nworld, nv)
-    qacc_delta: qacc - qacc_step                                             (nworld, nv)
-    res_geom_xpos: geom_xpos contact residual VJP                          (nworld, ngeom, 3)
-    res_geom_xquat: geom_xquat contact residual VJP                        (nworld, ngeom, 4)
-    kinematic_res_dof: temporary dof-space residual for kinematic VJPs     (nworld, nv)
-    ceff: root COM cotangent for kinematic VJPs                            (nworld, nbody, 3)
-    adj_dof: implicitfast free-body qpos cotangent in dof space            (nworld, nv)
-    res_dof_frictionloss: dof_frictionloss residual VJP                    (*, nv)
-    res_dof_solref: dof_solref residual VJP                                (*, nv, mjNREF)
-    res_dof_solimp: dof_solimp residual VJP                                (*, nv, mjNIMP)
-    res_eq_solref: eq_solref residual VJP                                  (*, neq, mjNREF)
-    res_eq_solimp: eq_solimp residual VJP                                  (*, neq, mjNIMP)
-    res_jnt_solref: jnt_solref residual VJP                                (*, njnt, mjNREF)
-    res_jnt_solimp: jnt_solimp residual VJP                                (*, njnt, mjNIMP)
-    smooth_children: child velocity cotangents for trees larger than a tile (nworld, nbody, 6)
+    adj_qpos: position cotangent                                (nworld, nq)
+    adj_mocap_pos: mocap position cotangent                     (nworld, nmocap, 3)
+    adj_mocap_quat: mocap orientation cotangent                 (nworld, nmocap, 4)
+    qpos: position scratch for the integration adjoint          (nworld, nq)
+    qvel: velocity scratch for the integration adjoint          (nworld, nv)
+    adj_qvel: velocity cotangent                                (nworld, nv)
+    adj_qacc_step: cotangent of qacc_step                       (nworld, nv)
+    adj_qacc: cotangent of the constraint solver acceleration   (nworld, nv)
+    adj_dof: free-body rotation cotangent in dof coordinates    (nworld, nv)
+    adj_efc_Ma: cotangent of the integration right-hand side    (nworld, nv)
+    qacc_delta: qacc - qacc_step                                (nworld, nv)
+    qLD: factor of the integration or mass matrix               (nworld, qld_total)
+    qLDiagInv: reciprocal diagonal of the factor                (nworld, nv)
+    solver_ctx: constraint row or Newton solver workspace
+    lam: implicit multiplier from the Hessian solve             (nworld, nv)
+    efc_force: constraint force at the recorded acceleration    (nworld, njmax)
+    efc_state: constraint state at the recorded acceleration    (nworld, njmax_pad)
+    res_qpos: position derivative of the contracted residual    (nworld, nq)
+    res_qvel: velocity derivative of the contracted residual    (nworld, nv)
+    xpos: replayed body position                                (nworld, nbody, 3)
+    xquat: replayed body orientation                            (nworld, nbody, 4)
+    xanchor: replayed joint anchor                              (nworld, njnt, 3)
+    xaxis: replayed joint axis                                  (nworld, njnt, 3)
+    xipos: replayed body center of mass                         (nworld, nbody, 3)
+    xiquat: replayed body inertia orientation                   (nworld, nbody, 4)
+    geom_xpos: replayed geom position                           (nworld, ngeom, 3)
+    geom_xquat: replayed geom orientation                       (nworld, ngeom, 4)
+    site_xpos: replayed site position                           (nworld, nsite, 3)
+    site_xquat: replayed site orientation                       (nworld, nsite, 4)
+    subtree_com: replayed subtree center of mass                (nworld, nbody, 3)
+    cinert: replayed body inertia and mass                      (nworld, nbody, 10)
+    cdof: replayed dof motion axis                              (nworld, nv, 6)
+    adj_cdof: motion axis cotangent                             (nworld, nv, 6)
+    adj_cdof_dot: motion axis time derivative cotangent         (nworld, nv, 6)
+    adj_cvel: body velocity cotangent                           (nworld, nbody, 6)
+    adj_subtree_com: subtree center of mass cotangent           (nworld, nbody, 3)
+    adj_xipos: body center of mass cotangent                    (nworld, nbody, 3)
+    adj_xiquat: body inertia orientation cotangent              (nworld, nbody, 4)
+    ceff: effective origin cotangent for pose projection        (nworld, nbody, 3)
+    kinematic_res_dof: pose gradient in dof coordinates         (nworld, nv)
+    res_geom_xpos: contact derivative w.r.t. geom position      (nworld, ngeom, 3)
+    res_geom_xquat: contact derivative w.r.t. geom orientation  (nworld, ngeom, 4)
+    smooth_children: child sums for the com_vel adjoint         (nworld, nbody, 6)
+    adj_contact_pos: contact point cotangent                    (naconmax, 3)
+    adj_contact_frame: contact frame cotangent                  (naconmax, 3, 3)
+    adj_efc_pos: constraint position cotangent                  (nworld, njmax)
+    adj_cinert: spatial inertia cotangent from RNE              (nworld, nbody, 10)
+    adj_cfrc_body: cotangent of the RNE force on each body      (nworld, nbody, 6)
+    res_jnt_solref: joint limit reference derivative            (*, njnt, mjNREF)
+    res_jnt_solimp: joint limit impedance derivative            (*, njnt, mjNIMP)
+    res_dof_solref: dof friction reference derivative           (*, nv, mjNREF)
+    res_dof_solimp: dof friction impedance derivative           (*, nv, mjNIMP)
+    res_dof_frictionloss: dof friction loss derivative          (*, nv)
+    res_eq_solref: equality constraint reference derivative     (*, neq, mjNREF)
+    res_eq_solimp: equality constraint impedance derivative     (*, neq, mjNIMP)
+    ten_length: replayed tendon length                          (nworld, ntendon)
+    ten_J: replayed tendon Jacobian                             (nworld, nJten)
+    ten_wrapnum: replayed tendon wrap count                     (nworld, ntendon)
+    ten_wrapadr: replayed tendon wrap address                   (nworld, ntendon)
+    wrap_obj: replayed wrap object ids                          (nworld, nwrap, 2)
+    wrap_xpos: replayed wrap points                             (nworld, nwrap, 6)
+    flexnode_xpos: replayed flex node position                  (nworld, nflexnode, 3)
+    flexvert_xpos: replayed flex vertex position                (nworld, nflexvert, 3)
+    flexedge_J: replayed flex edge Jacobian                     (nworld, nJfe)
+    flexedge_length: replayed flex edge length                  (nworld, nflexedge)
+    flexedge_velocity: replayed flex edge velocity              (nworld, nflexedge)
+    face_xpos: replayed flex face positions                     (nworld, nflexface, 9, 3)
+    face_quat: replayed flex face orientations                  (nworld, nflexface, 4)
+    flex_hessian_valid: validity of the replayed flex Hessian   (nworld, nflex)
+    res_ten_length: tendon length residual derivative           (nworld, ntendon)
+    res_ten_J: tendon Jacobian residual derivative              (nworld, nJten)
+    res_flexvert_xpos: flex vertex contact residual derivative  (nworld, nflexvert, 3)
+    collision_ctx: convex and flex contact feature recovery workspace
+    layout: model and array layout used to identify compatible steps
+    model_info: indices shared by steps of the same model
   """
 
-  solver_ctx: SolverContext | InverseContext | None = None
-  lam: wp.array = None
-  collision_ctx: CollisionBackwardContext | None = None
-  scratch: dict[str, wp.array] = dataclasses.field(default_factory=dict)
-  layout: tuple = ()
-  model_info: ModelInfo | None = None
+  adj_qpos: array("nworld", "nq", float) = None
+  adj_mocap_pos: array("nworld", "nmocap", wp.vec3) = None
+  adj_mocap_quat: array("nworld", "nmocap", wp.quat) = None
+
+  # Integration and implicit solve.
   qpos: array("nworld", "nq", float) = None
   qvel: array("nworld", "nv", float) = None
-  efc_force: array("nworld", "njmax", float) = None
-  efc_state: array("nworld", "njmax_pad", int) = None
-  adj_cinert: wp.array = None
-  adj_cfrc_body: wp.array = None
-  adj_qpos: array("nworld", "nq", float) = None
   adj_qvel: array("nworld", "nv", float) = None
   adj_qacc_step: array("nworld", "nv", float) = None
   adj_qacc: array("nworld", "nv", float) = None
-  adj_mocap_pos: array("nworld", "nmocap", wp.vec3) = None
-  adj_mocap_quat: array("nworld", "nmocap", wp.quat) = None
+  adj_dof: array("nworld", "nv", float) = None
+  adj_efc_Ma: array("nworld", "nv", float) = None
+  qacc_delta: array("nworld", "nv", float) = None
+  qLD: array("nworld", "qld_total", float) = None
+  qLDiagInv: array("nworld", "nv", float) = None
+  solver_ctx: SolverContext | InverseContext | None = None
+  lam: array("nworld", "nv", float) = None
+  efc_force: array("nworld", "njmax", float) = None
+  efc_state: array("nworld", "njmax_pad", int) = None
   res_qpos: array("nworld", "nq", float) = None
   res_qvel: array("nworld", "nv", float) = None
+
+  # Only needed when a later call overwrites the step's pose outputs.
+  xpos: array("nworld", "nbody", wp.vec3) = None
+  xquat: array("nworld", "nbody", wp.quat) = None
+  xanchor: array("nworld", "njnt", wp.vec3) = None
+  xaxis: array("nworld", "njnt", wp.vec3) = None
+  xipos: array("nworld", "nbody", wp.vec3) = None
+  xiquat: array("nworld", "nbody", wp.quat) = None
+  geom_xpos: array("nworld", "ngeom", wp.vec3) = None
+  geom_xquat: array("nworld", "ngeom", wp.quat) = None
+  site_xpos: array("nworld", "nsite", wp.vec3) = None
+  site_xquat: array("nworld", "nsite", wp.quat) = None
+  subtree_com: array("nworld", "nbody", wp.vec3) = None
+  cinert: array("nworld", "nbody", vec10) = None
+  cdof: array("nworld", "nv", wp.spatial_vector) = None
+
+  # Spatial dynamics and contact geometry.
+  adj_cdof: array("nworld", "nv", wp.spatial_vector) = None
+  adj_cdof_dot: array("nworld", "nv", wp.spatial_vector) = None
+  adj_cvel: array("nworld", "nbody", wp.spatial_vector) = None
+  adj_subtree_com: array("nworld", "nbody", wp.vec3) = None
+  adj_xipos: array("nworld", "nbody", wp.vec3) = None
+  adj_xiquat: array("nworld", "nbody", wp.quat) = None
+  ceff: array("nworld", "nbody", wp.vec3) = None
+  kinematic_res_dof: array("nworld", "nv", float) = None
+  res_geom_xpos: array("nworld", "ngeom", wp.vec3) = None
+  res_geom_xquat: array("nworld", "ngeom", wp.quat) = None
+  smooth_children: array("nworld", "nbody", wp.spatial_vector) = None
+  adj_contact_pos: array("naconmax", wp.vec3) = None
+  adj_contact_frame: array("naconmax", wp.mat33) = None
+  adj_efc_pos: array("nworld", "njmax", float) = None
+
+  # Optional body cotangents are local to a world, even for shared parameters.
+  adj_cinert: array("nworld", "nbody", vec10) = None
+  adj_cfrc_body: array("nworld", "nbody", wp.spatial_vector) = None
+
+  # Constraint parameter accumulators use the parameter's batch dimension.
+  res_jnt_solref: array("*", "njnt", wp.vec2) = None
+  res_jnt_solimp: array("*", "njnt", vec5) = None
+  res_dof_solref: array("*", "nv", wp.vec2) = None
+  res_dof_solimp: array("*", "nv", vec5) = None
+  res_dof_frictionloss: array("*", "nv", float) = None
+  res_eq_solref: array("*", "neq", wp.vec2) = None
+  res_eq_solimp: array("*", "neq", vec5) = None
+
+  ten_length: array("nworld", "ntendon", float) = None
+  ten_J: array("nworld", "nJten", float) = None
+  ten_wrapnum: array("nworld", "ntendon", int) = None
+  ten_wrapadr: array("nworld", "ntendon", int) = None
+  wrap_obj: array("nworld", "nwrap", wp.vec2i) = None
+  wrap_xpos: array("nworld", "nwrap", wp.spatial_vector) = None
+  flexnode_xpos: array("nworld", "nflexnode", wp.vec3) = None
+  flexvert_xpos: array("nworld", "nflexvert", wp.vec3) = None
+  flexedge_J: array("nworld", "nJfe", float) = None
+  flexedge_length: array("nworld", "nflexedge", float) = None
+  flexedge_velocity: array("nworld", "nflexedge", float) = None
+  face_xpos: array("nworld", "nflexface", 9, wp.vec3) = None
+  face_quat: array("nworld", "nflexface", wp.quat) = None
+  flex_hessian_valid: array("nworld", "nflex", bool) = None
   res_ten_length: array("nworld", "ntendon", float) = None
   res_ten_J: array("nworld", "nJten", float) = None
   res_flexvert_xpos: array("nworld", "nflexvert", wp.vec3) = None
-  adj_efc_pos: array("nworld", "njmax", float) = None
-  adj_contact_pos: array("naconmax", wp.vec3) = None
-  adj_contact_frame: array("naconmax", wp.mat33) = None
-  adj_xipos: array("nworld", "nbody", wp.vec3) = None
-  adj_xiquat: array("nworld", "nbody", wp.quat) = None
-  adj_subtree_com: array("nworld", "nbody", wp.vec3) = None
-  adj_cvel: array("nworld", "nbody", wp.spatial_vector) = None
-  adj_cdof: array("nworld", "nv", wp.spatial_vector) = None
-  adj_cdof_dot: array("nworld", "nv", wp.spatial_vector) = None
-  qLD: array("nworld", "qld_total", float) = None
-  qLDiagInv: array("nworld", "nv", float) = None
-  adj_efc_Ma: array("nworld", "nv", float) = None
-  qacc_delta: array("nworld", "nv", float) = None
-  res_geom_xpos: array("nworld", "ngeom", wp.vec3) = None
-  res_geom_xquat: array("nworld", "ngeom", wp.quat) = None
-  kinematic_res_dof: array("nworld", "nv", float) = None
-  ceff: array("nworld", "nbody", wp.vec3) = None
-  adj_dof: array("nworld", "nv", float) = None
-  res_dof_frictionloss: wp.array = None
-  res_dof_solref: wp.array = None
-  res_dof_solimp: wp.array = None
-  res_eq_solref: wp.array = None
-  res_eq_solimp: wp.array = None
-  res_jnt_solref: wp.array = None
-  res_jnt_solimp: wp.array = None
-  smooth_children: array("nworld", "nbody", wp.spatial_vector) = None
+  collision_ctx: CollisionBackwardContext | None = None
+
+  layout: tuple = ()
+  model_info: ModelInfo | None = None
 
 
 @dataclasses.dataclass

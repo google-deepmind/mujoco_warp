@@ -23,7 +23,6 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import solver
-from mujoco_warp._src.backward import context
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.types import SolverContext
@@ -62,7 +61,7 @@ class SolverTest(parameterized.TestCase):
     mjw.forward(m, d)
     forces = d.efc.force.numpy().copy()
     states = d.efc.state.numpy().copy()
-    bc = context.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     replay = io_bwd.solver_data(d, bc)
     rhs = np.random.default_rng(42).normal(size=d.qvel.shape).astype(np.float32)
     bc.lam.fill_(wp.nan)
@@ -133,7 +132,7 @@ class SolverTest(parameterized.TestCase):
       quadratic = mjd.efc_state == mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC
       diagonal.append(1.2 + mjd.efc_D * quadratic)
     diagonal = np.stack(diagonal)
-    bc = context.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     if not solver_bwd.use_tiled_solve(m, d):
       self.assertIs(bc.lam, bc.solver_ctx.search)
       for unused in (bc.solver_ctx.mv, bc.solver_ctx.jv, bc.solver_ctx.quad):
@@ -230,7 +229,7 @@ class SolverTest(parameterized.TestCase):
     d.qvel.assign(velocity)
     mjw.forward(m, d)
     d.qacc.zero_()
-    bc = context.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     state = io_bwd.solver_data(d, bc)
     ctx = solver.create_solver_context(m, d)
     ctx.done.zero_()
@@ -281,7 +280,7 @@ class SolverTest(parameterized.TestCase):
     d.qvel.assign(np.array([[0.01, -0.3], [-0.5, 0.1]], np.float32)[:nworld])
     mjw.forward(m, d)
     self.assertFalse(d.island_order)
-    bc = context.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     replay = io_bwd.solver_data(d, bc)
     ctx = solver.create_solver_context(m, d)
     ctx.Jaref = bc.solver_ctx.Jaref

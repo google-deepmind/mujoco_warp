@@ -27,7 +27,7 @@ from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import diff
 from mujoco_warp._src import math
 from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
-from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import vec8i
 
@@ -370,7 +370,7 @@ class CollisionAdjointTest(parameterized.TestCase):
     d.contact.frame.fill_(wp.mat33(wp.inf))
     d.contact.dist.fill_(wp.inf)
     mjw.forward(m, d)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     count = int(d.nacon.numpy()[0])
     self.assertGreaterEqual(count, nworld)
     position_seed = np.array([0.3, -0.2, 0.1], np.float32)

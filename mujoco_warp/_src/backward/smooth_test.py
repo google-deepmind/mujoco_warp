@@ -24,7 +24,7 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
-from mujoco_warp._src.backward import context as adjoint
+from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 
 
@@ -85,7 +85,7 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     d.qpos.assign(qpos)
     mjw.kinematics(m, d)
     mjw.com_pos(m, d)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     count = m.ngeom if contact else m.nbody
     pos = rng.normal(size=(nworld, count, 3)).astype(np.float32)
     quat = rng.normal(size=(nworld, count, 4)).astype(np.float32)
@@ -191,7 +191,7 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     d.mocap_quat.assign(mocap_quat)
     mjw.kinematics(m, d)
     mjw.com_pos(m, d)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     count = m.ngeom if contact else m.nbody
     pos_bar = rng.normal(size=(nworld, count, 3)).astype(np.float32)
     quat_bar = rng.normal(size=(nworld, count, 4)).astype(np.float32)
@@ -286,7 +286,7 @@ class SmoothAdjointTest(parameterized.TestCase):
     mjw.forward(m, d)
     cvel_bar = rng.normal(size=(nworld, m.nbody, 6)).astype(np.float32)
     dot_bar = rng.normal(size=(nworld, m.nv, 6)).astype(np.float32)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     if fixed_bodies:
       bc.smooth_children.fill_(wp.nan)
     else:
@@ -343,7 +343,7 @@ class SmoothAdjointTest(parameterized.TestCase):
     d.qvel.assign(qvel)
     mjw.forward(m, d)
     d.qacc.assign(qacc)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     bc.res_qpos.fill_(0.25)
     bc.res_qvel.fill_(-0.125)
     bc.lam.assign(seed)
@@ -411,7 +411,7 @@ class SmoothAdjointTest(parameterized.TestCase):
     mjw.forward(m, d)
     qacc, lam, y, v = (rng.normal(size=d.qvel.shape).astype(np.float32) for _ in range(4))
     d.qacc.assign(qacc)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     bc.ceff.fill_(wp.nan)
     bc.adj_subtree_com.fill_(wp.nan)
     bc.res_qpos.fill_(0.25)
@@ -468,7 +468,7 @@ class SmoothAdjointTest(parameterized.TestCase):
       qpos[world] = position
     d.qpos.assign(qpos)
     seed = np.linspace(-0.7, 0.4, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     bc.adj_qpos.fill_(0.25)
     bc.adj_qvel.zero_()
     bc.adj_efc_Ma.zero_()
@@ -941,7 +941,7 @@ class ActuationTest(parameterized.TestCase):
       self.assertFalse(np.allclose(*output.act.numpy()))
       self.assertFalse(np.allclose(*d.act.grad.numpy()))
     # Backward's force/velocity replay must see the activation before integration.
-    replay = adjoint.step_backward_scratch(m, d, states[1], adjoint.create_backward_context(m, d))
+    replay = list(diff.recorded_states(tape))[-1][1].d_bwd
     self.assertFalse(np.allclose(states[1].act.numpy(), activation))
     np.testing.assert_array_equal(replay.act.numpy(), activation)
 
@@ -1244,7 +1244,7 @@ class ActuationTest(parameterized.TestCase):
     d.ctrl.requires_grad = True
     d.qvel.fill_(0.1)
     mjw.forward(m, d)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     for a in (bc.adj_efc_Ma, bc.adj_qpos, bc.adj_qvel):
       a.zero_()
     d.ctrl.grad.fill_(0.5)

@@ -25,7 +25,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
 from mujoco_warp._src.backward import constraint as constraint_bwd
-from mujoco_warp._src.backward import context as adjoint
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
 
@@ -121,7 +120,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     mjw.forward(m, d)
     d.qacc.assign(rng.normal(size=d.qvel.shape).astype(np.float32))
     seed = rng.normal(size=d.qvel.shape).astype(np.float32)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     io_bwd.reset(m, bc)
     bc.lam.assign(seed)
     replay = io_bwd.solver_data(d, bc)
@@ -600,7 +599,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     qpos = d.qpos.numpy().astype(float)
     qacc = rng.normal(size=d.qacc.shape).astype(np.float32)
     d.qacc.assign(qacc)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     io_bwd.reset(m, bc)
     state = io_bwd.solver_data(d, bc)
     solver_bwd.prepare_rows(m, state, bc)
@@ -715,7 +714,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     )
     d.qvel.assign(np.array([[-0.2, 0.5], [0.3, -0.2]], np.float32)[:nworld])
     mjw.forward(m, d)
-    bc = adjoint.create_backward_context(m, d)
+    bc = io_bwd.create_context(m, d)
     state = io_bwd.solver_data(d, bc)
     solver_bwd.prepare_rows(m, state, bc)
     seed = np.random.default_rng(5).normal(size=d.qvel.shape).astype(np.float32)

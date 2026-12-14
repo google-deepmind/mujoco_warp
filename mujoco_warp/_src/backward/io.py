@@ -17,14 +17,21 @@
 import dataclasses
 import itertools
 import weakref
+from collections.abc import Iterable
 from typing import Any
 
 import warp as wp
 
 from mujoco_warp._src import diff
 from mujoco_warp._src import smooth
+from mujoco_warp._src import solver
+from mujoco_warp._src.backward import collision_convex as collision_convex_bwd
+from mujoco_warp._src.backward import constraint as constraint_bwd
+from mujoco_warp._src.backward import smooth as smooth_bwd
+from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import ModelInfo
 from mujoco_warp._src.backward.types import SavedIntegration
 from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
@@ -258,6 +265,92 @@ def accumulate_copies(d_in: Data, d_out: Data, fields: tuple[str, ...]):
       dst.zero_()
 
 
+def _empty(a: wp.array) -> wp.array:
+  return wp.empty_like(a, requires_grad=False)
+
+
+def create_context(m: Model, d: Data, *, model_info: ModelInfo | None = None) -> BackwardContext:
+  """Allocate a standalone context for individual reverse operations."""
+  bc = BackwardContext(model_info=model_info)
+  prepare(m, d, bc)
+  return bc
+
+
+def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = False):
+  """Allocate workspace on first use, outside the recorded forward."""
+  if bc.lam is not None:
+    return
+  bc.adj_qpos = _empty(d.qpos)
+  if m.nflex:
+    bc.res_flexvert_xpos = _empty(d.flexvert_xpos)
+  bc.adj_qvel = _empty(d.qvel)
+  bc.adj_qacc = _empty(d.qacc)
+  bc.adj_efc_Ma = _empty(d.qvel)
+  bc.qacc_delta = _empty(d.qvel)
+  if not tiled_advance:
+    bc.qpos = _empty(d.qpos)
+    bc.qvel = _empty(d.qvel)
+    bc.adj_qacc_step = _empty(d.qacc)
+    if m.body_freeadr.size:
+      bc.adj_dof = _empty(d.qvel)
+  # Without constraint rows the adjoint uses the forward mass solver.
+  if not tiled_advance or not d.njmax:
+    bc.qLD = _empty(d.qLD)
+    bc.qLDiagInv = _empty(d.qLDiagInv)
+  bc.res_qpos = _empty(d.qpos)
+  bc.res_qvel = _empty(d.qvel)
+  if d.njmax and m.nv:
+    if solver_bwd.use_tiled_solve(m, d):
+      # Tiled solves keep H and the factor on chip. Reuse just the
+      # forward row workspace, without allocating dense per-world matrices.
+      bc.solver_ctx = solver.create_inverse_context(m, d)
+      bc.lam = _empty(d.qvel)
+    else:
+      bc.solver_ctx = solver.create_solver_context(m, d, hessian_only=True)
+      bc.lam = bc.solver_ctx.search
+    bc.efc_force = _empty(d.efc.force)
+    bc.efc_state = _empty(d.efc.state)
+    if d.naconmax and not constraint_bwd.use_contact_projection(m, d):
+      bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
+      bc.adj_contact_pos = _empty(d.contact.pos)
+      bc.adj_contact_frame = _empty(d.contact.frame)
+      bc.adj_efc_pos = _empty(d.efc.pos)
+    for name in constraint_bwd.ROW_PARAMETERS:
+      param = vars(m)[name]
+      if param.requires_grad:
+        vars(bc)["res_" + name] = _empty(param)
+  else:
+    bc.lam = _empty(d.qvel)
+
+  if any(p.requires_grad for p in smooth_bwd.inertial_parameters(m)):
+    bc.adj_cinert = _empty(d.cinert)
+    bc.adj_cfrc_body = _empty(d.cfrc_int)
+
+  prepare_kinematics(m, d, bc)
+  bc.adj_cdof_dot = _empty(d.cdof_dot)
+  bc.adj_cvel = _empty(d.cvel)
+  bc.res_geom_xpos = _empty(d.geom_xpos)
+  bc.res_geom_xquat = _empty(d.geom_xquat)
+  bc.smooth_children = _empty(d.cvel) if m.nbody > smooth.WORLD_SUM_BLOCK else None
+
+
+def prepare_kinematics(m: Model, d: Data, bc: BackwardContext):
+  """Share pose projection scratch between dynamics, tendons and flexes."""
+  if bc.adj_cdof is not None:
+    return
+  bc.adj_mocap_pos = _empty(d.mocap_pos)
+  bc.adj_mocap_quat = _empty(d.mocap_quat)
+  bc.adj_cdof = _empty(d.cdof)
+  bc.adj_subtree_com = _empty(d.subtree_com)
+  bc.adj_xipos = _empty(d.xipos)
+  bc.adj_xiquat = _empty(d.xiquat)
+  bc.ceff = _empty(d.subtree_com)
+  bc.kinematic_res_dof = _empty(d.qvel)
+  if m.ntendon:
+    bc.res_ten_length = _empty(d.ten_length)
+    bc.res_ten_J = _empty(d.ten_J)
+
+
 def reset(m: Model, bc: BackwardContext):
   """Clear accumulators before the staged reverse."""
   bc.adj_qpos.zero_()
@@ -269,6 +362,95 @@ def reset(m: Model, bc: BackwardContext):
     bc.adj_dof.zero_()
 
 
+@wp.kernel(enable_backward=False)
+def _copy_retained_poses(
+  # Model:
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_mocapid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  # Data in:
+  xpos_in: wp.array2d[wp.vec3],
+  xquat_in: wp.array2d[wp.quat],
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  # Data out:
+  xpos_out: wp.array2d[wp.vec3],
+  xquat_out: wp.array2d[wp.quat],
+  geom_xpos_out: wp.array2d[wp.vec3],
+  geom_xquat_out: wp.array2d[wp.quat],
+):
+  worldid, geomid = wp.tid()
+  if geomid == 0:
+    xpos_out[worldid, 0] = xpos_in[worldid, 0]
+    xquat_out[worldid, 0] = xquat_in[worldid, 0]
+  if geom_xpos_out and geomid < geom_bodyid.shape[0]:
+    bodyid = geom_bodyid[geomid]
+    if body_weldid[bodyid] == 0 and body_mocapid[body_rootid[bodyid]] == -1:
+      geom_xpos_out[worldid, geomid] = geom_xpos_in[worldid, geomid]
+      geom_xquat_out[worldid, geomid] = geom_xquat_in[worldid, geomid]
+
+
+def replay_kinematics(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> Data:
+  """Restore pre-integration poses in scratch after fwd_kinematics refreshed a step's output."""
+  fields = (
+    "xpos",
+    "xquat",
+    "xanchor",
+    "xaxis",
+    "xipos",
+    "xiquat",
+    "geom_xpos",
+    "geom_xquat",
+    "site_xpos",
+    "site_xquat",
+    "subtree_com",
+    "cinert",
+    "cdof",
+  )
+  if m.ntendon:
+    fields += ("ten_length", "ten_J", "ten_wrapnum", "ten_wrapadr", "wrap_obj", "wrap_xpos")
+  if m.nflex:
+    fields += (
+      "flexnode_xpos",
+      "flexvert_xpos",
+      "flexedge_J",
+      "flexedge_length",
+      "flexedge_velocity",
+      "face_xpos",
+      "face_quat",
+      "flex_hessian_valid",
+    )
+  if bc.xpos is None:
+    for name in fields:
+      vars(bc)[name] = _empty(vars(d_in)[name])
+  poses = dataclasses.replace(d_bwd, **{name: vars(bc)[name] for name in fields})
+  # World and fixed geom poses are initialized by make_data and skipped by kinematics.
+  wp.launch(
+    _copy_retained_poses,
+    dim=(d_in.nworld, max(1, m.ngeom)),
+    inputs=[
+      m.body_rootid,
+      m.body_weldid,
+      m.body_mocapid,
+      m.geom_bodyid,
+      d_in.xpos,
+      d_in.xquat,
+      d_in.geom_xpos,
+      d_in.geom_xquat,
+    ],
+    outputs=[poses.xpos, poses.xquat, poses.geom_xpos, poses.geom_xquat],
+  )
+  smooth.kinematics(m, poses)
+  smooth.com_pos(m, poses)
+  if m.nflex:
+    smooth.flex(m, poses)
+  if m.ntendon:
+    # fwd_kinematics overwrites the path and moment arms but leaves ten_velocity intact.
+    smooth.tendon(m, poses)
+  return poses
+
+
 def solver_data(d: Data, bc: BackwardContext) -> Data:
   """Redirect writes to private buffers so the recorded active set stays intact."""
   if bc.solver_ctx is None:
@@ -277,18 +459,55 @@ def solver_data(d: Data, bc: BackwardContext) -> Data:
   return dataclasses.replace(d, efc=efc)
 
 
+def get_context(
+  m: Model,
+  d: Data,
+  model_info: ModelInfo | None,
+  previous: Iterable[BackwardContext],
+) -> BackwardContext:
+  """Reuse scratch from an earlier step on this tape with the same layout."""
+  row_params = (vars(m)[name] for name in constraint_bwd.ROW_PARAMETERS)
+  key = (
+    id(m),
+    m.body_parentid,
+    d.qpos.device.alias,
+    d.nworld,
+    d.naconmax,
+    d.naccdmax,
+    d.njmax,
+    d.njmax_pad,
+    d.njmax_nnz,
+    d.qLD.shape,
+    m.is_sparse,
+    m.opt.integrator,
+    m.opt.solver,
+    m.opt.cone,
+    m.opt.disableflags,
+    m.opt.enableflags,
+    m.opt.deterministic,
+    m.opt.ccd_iterations,
+    tuple((a.shape, a.requires_grad) for a in (*smooth_bwd.inertial_parameters(m), *row_params)),
+  )
+  for bc in previous:
+    if bc.layout == key:
+      if model_info is not None:
+        bc.model_info = model_info
+      return bc
+  return BackwardContext(layout=key, model_info=model_info)
+
+
 # A caller may replay a checkpoint into the same buffers before backward.
 # This lookup must not keep either the buffers or the recorded calls alive.
 _STEP_RECORDINGS = weakref.WeakKeyDictionary()
 
 
 def save_step_inputs(
-  tape: wp.Tape, m: Model, d: Data, d_out: Data, bc: BackwardContext, model_fields: tuple[str, ...]
+  tape: wp.Tape, m: Model, d: Data, d_out: Data, info: ModelInfo, model_fields: tuple[str, ...]
 ) -> SavedStep:
   """Check the output before promoting gradients and retain the input bindings."""
-  previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, SavedStep)]
+  previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, (SavedStep, SavedKinematics))]
   if previous:
-    protected = itertools.chain.from_iterable(step.buffers for step in previous)
+    protected = itertools.chain.from_iterable(step.buffers for step in previous if isinstance(step, SavedStep))
     if _step_overlap(d, d_out, protected):
       raise ValueError("step must preserve earlier states on the tape")
   _validate_step_output(d, d_out)
@@ -299,7 +518,7 @@ def save_step_inputs(
     m=diff.snapshot(m),
     d_in=diff.snapshot(d),
     d_out=d_out,
-    context=bc,
+    context=get_context(m, d, info, (state.context for state in previous)),
     integration=SavedIntegration(qacc_step=d_out.qacc),
     inactive=tuple(a for a in parameters if not a.requires_grad),
   )
@@ -347,8 +566,10 @@ def _save_poses(fk: SavedKinematics):
   fk.d_bwd = dataclasses.replace(fk.d_out, **saved)
 
 
-def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data, bc: BackwardContext) -> SavedKinematics:
+def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data) -> SavedKinematics:
   """Preserve earlier poses before a refresh overwrites them."""
+  previous = (s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedKinematics, SavedStep)))
+  bc = get_context(m, d, None, previous)
   fk = SavedKinematics(m=diff.snapshot(m), d_out=diff.snapshot(d), context=bc)
   for index, state in diff.recorded_states(tape):
     if not isinstance(state, (SavedKinematics, SavedStep)):

@@ -659,9 +659,9 @@ def contact_qpos_vjp(
 ):
   """Accumulates contact residual VJPs (res_* = dr/dx^T lam) into res_qpos via geometry poses."""
   if bc is None:
-    from mujoco_warp._src.backward import context as adjoint
+    from mujoco_warp._src.backward import io as io_bwd
 
-    bc = adjoint.create_backward_context(m, d_out)
+    bc = io_bwd.create_context(m, d_out)
   # Mirror forward dispatch, including its primitive box-box override.
   collision_table = MJ_COLLISION_TABLE
   if m.opt.disableflags & DisableBit.NATIVECCD:
