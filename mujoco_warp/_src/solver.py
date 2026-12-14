@@ -9535,6 +9535,7 @@ def _solve_megakernel_onchip(
     else:
       ctx_quad_out[worldid, r] = v
 
+  # (a function: read in place, the kernel spills more when compiled for sm_90 and older)
   @wp.func
   def state_get(
     # Data in:
@@ -9762,11 +9763,8 @@ def _solve_megakernel_onchip(
           info = contact_global(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, worldid, r)
           iset(si, INFO + r, info)
           if info >= 0:
-            fset(
-              sf,
-              FR + r,
-              friction_global(opt_impratio_invsqrt, contact_friction_in, efc_id_in, worldid, r, info & 0xFFFF),
-            )
+            r0 = info & 0xFFFF
+            fset(sf, FR + r, friction_global(opt_impratio_invsqrt, contact_friction_in, efc_id_in, worldid, r, r0))
     qacc = float(0.0)
     qsm = float(0.0)
     m0 = vects(0.0)
@@ -9877,8 +9875,7 @@ def _solve_megakernel_onchip(
         frictionloss = float(0.0)
         if is_friction:
           frictionloss = efc_frictionloss_in[worldid, r]
-        is_elliptic = int(0)
-        r0 = int(-1)
+        r0 = int(-1)  # the first row of the row's elliptic contact
         jaref0 = float(0.0)
         D0 = float(0.0)
         mu = float(0.0)
@@ -9887,7 +9884,6 @@ def _solve_megakernel_onchip(
         if wp.static(ELLIPTIC):
           info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
           if info >= 0:
-            is_elliptic = 1
             r0 = info & 0xFFFF
             jaref0 = row_get(sf, JAREF, ctx_Jaref_out, worldid, r0)
             D0 = row_get(sf, DROW, efc_D_in, worldid, r0)
@@ -9901,7 +9897,7 @@ def _solve_megakernel_onchip(
         res = _eval_constraint(
           is_equality,
           is_friction,
-          is_elliptic != 0,
+          r0 >= 0,
           row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
           D,
           frictionloss,
@@ -9953,16 +9949,15 @@ def _solve_megakernel_onchip(
             tile_sync()
           request_stage(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, 0, nefc)
           _copies_commit()
-        # With elliptic cones, groups of virtual rows follow: a contact in the middle zone of its
-        # cone adds a row per row to the Hessian, a combination of its rows (see
-        # _cone_virtual_row). They are built in the buffers, where a contact's rows that are not
-        # held in shared memory pass through first.
-        rc = int(ne + nf)
-        cone_more = int(0)
-        cone_w = wp.vec4(0.0)
         ngroup = nr4 + nstage
         if wp.static(ELLIPTIC):
+          # Groups of virtual rows follow: a contact in the middle zone of its cone adds a row per
+          # row to the Hessian, a combination of its rows (see _cone_virtual_row). They are built
+          # in the buffers, where a contact's rows that are not held in shared memory pass first.
           ngroup += nefc  # (a bound: the loop ends with the last contact)
+          rc = int(ne + nf)
+          cone_more = int(0)
+          cone_w = wp.vec4(0.0)
         for g in range(ngroup):
           rows = SJ + 4 * g * wp.static(TSP)
           force4 = wp.vec4(0.0)
@@ -10235,12 +10230,11 @@ def _solve_megakernel_onchip(
       lo_alpha_in = grad_scale
       local_lo_in = wp.vec4(0.0)
       for r in range(ne + tid, nefc, wp.static(BLOCK)):
-        plain = int(1)
+        info = int(-1)
         if wp.static(ELLIPTIC):
           info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
           if info >= 0:
             # a contact is evaluated as a whole at its first row
-            plain = 0
             if r == (info & 0xFFFF):
               ls_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
               ls_q0 = quad_get(sf, ctx_quad_out, worldid, r)
@@ -10250,7 +10244,7 @@ def _solve_megakernel_onchip(
               local_lo_in += _vec4(
                 _eval_elliptic_shifted(ls_mu, ls_q0, ls_q1, ls_q2, lo_alpha_in, cost0, T0, rr0, state0), cost0
               )
-        if plain != 0:
+        if info < 0:
           local_lo_in += _compute_efc_eval_pt_pyramidal(
             r,
             lo_alpha_in,
@@ -10290,11 +10284,10 @@ def _solve_megakernel_onchip(
           local_hi = wp.vec3(0.0)
           local_mid = wp.vec3(0.0)
           for r in range(ne + tid, nefc, wp.static(BLOCK)):
-            plain = int(1)
+            info = int(-1)
             if wp.static(ELLIPTIC):
               info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
               if info >= 0:
-                plain = 0
                 if r == (info & 0xFFFF):
                   ls_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
                   ls_q0 = quad_get(sf, ctx_quad_out, worldid, r)
@@ -10312,7 +10305,7 @@ def _solve_megakernel_onchip(
                       local_hi += pt
                     else:
                       local_mid += pt
-            if plain != 0:
+            if info < 0:
               r_lo, r_hi, r_mid = _compute_efc_eval_pt_3alphas_pyramidal(
                 r,
                 lo_next_alpha,
@@ -10400,6 +10393,7 @@ def _solve_megakernel_onchip(
 def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
   """Solves every world in one launch of the on-chip tier."""
   nr_shared, nr_values = _onchip_rows(m, d)
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
   if ctx is not None:
     jaref, jv, quad = ctx.Jaref, ctx.jv, ctx.quad
   else:
@@ -10407,8 +10401,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
     shape = (d.nworld, d.njmax) if d.njmax > nr_values else (0, 0)
     jaref = wp.empty(shape, dtype=float, device=d.qacc.device)
     jv = wp.empty(shape, dtype=float, device=d.qacc.device)
-    quad_shape = shape if m.opt.cone == types.ConeType.ELLIPTIC else (0, 0)
-    quad = wp.empty(quad_shape, dtype=wp.vec3, device=d.qacc.device)
+    quad = wp.empty(shape if elliptic else (0, 0), dtype=wp.vec3, device=d.qacc.device)
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
   wp.launch_tiled(
@@ -10418,7 +10411,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       nr_shared,
       nr_values,
       m.is_sparse,
-      m.opt.cone == types.ConeType.ELLIPTIC,
+      elliptic,
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
       warmstart,
