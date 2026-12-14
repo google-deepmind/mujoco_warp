@@ -2635,6 +2635,116 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(seg[py, px_behind], [behind_id, int(mjw.ObjType.GEOM)])
     self.assertLess(depth[py, px_behind], 0.0)
 
+  @parameterized.parameters(1, 2)
+  def test_megakernel_launch_bounds(self, nworld: int):
+    """Tests Warp megakernel launch_bounds for primitive, nested-BVH, and splat scenes."""
+    # Primitive-only scene with shadows and supersampling targets 768 threads/SM.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera pos="0 -2 0.5" xyaxes="1 0 0 0 0 1" fovy="45"/>
+          <light pos="0 -1 3" dir="0 0 -1" directional="true"/>
+          <geom name="floor" type="plane" size="5 5 0.1" rgba="0.7 0.7 0.7 1"/>
+          <body name="ball" pos="0 0 0.5">
+            <freejoint/>
+            <geom name="ball_geom" type="sphere" size="0.25" rgba="0.2 0.4 0.9 1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    bd = m.block_dim.render
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=nworld,
+      cam_res=(16, 16),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_shadows=True,
+      samples_per_pixel=2,
+      backend="warp",
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.5
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+      mjw.refit_bvh(m, d, rc)
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(wp.vec2i(-1, -1))
+    mjw.render(m, d, rc)
+    expected_prim = (bd, max(1, 768 // bd)) if bd > 0 else None
+    self.assertEqual(rc._megakernel.options.get("launch_bounds"), expected_prim)
+    seg = rc.seg_data.numpy().reshape(nworld, 16, 16, 2)
+    self.assertTrue(np.any(seg[0, ..., 0] == 1))
+    if nworld == 2:
+      self.assertFalse(np.array_equal(seg[0], seg[1]))
+
+    # Mesh scene targets 640 threads/SM (nested BVH).
+    mjm_m, _, m_m, d_m = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="-0.5 -0.5 0  0.5 -0.5 0  0 0.5 0  0 0 0.8"/>
+        </asset>
+        <worldbody>
+          <camera pos="0 -2 0.4" xyaxes="1 0 0 0 0 1" fovy="45"/>
+          <geom name="tet_geom" type="mesh" mesh="tet" rgba="0.8 0.3 0.2 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    rc_m = mjw.create_render_context(
+      mjm_m,
+      nworld=nworld,
+      cam_res=(16, 16),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      backend="warp",
+    )
+    rc_m.depth_data.fill_(wp.inf)
+    rc_m.seg_data.fill_(wp.vec2i(-1, -1))
+    mjw.render(m_m, d_m, rc_m)
+    expected_bvh = (bd, max(1, 640 // bd)) if bd > 0 else None
+    self.assertEqual(rc_m._megakernel.options.get("launch_bounds"), expected_bvh)
+    seg_m = rc_m.seg_data.numpy().reshape(nworld, 16, 16, 2)
+    self.assertTrue(np.any(seg_m[0, ..., 0] == 0))
+
+    # Splat scene targets 640 threads/SM (nested BVH); block_dim=0 disables launch_bounds.
+    rc_s = mjw.create_render_context(
+      mjm,
+      nworld=nworld,
+      cam_res=(16, 16),
+      render_rgb=True,
+      render_depth=False,
+      render_seg=False,
+      backend="warp",
+      **_sample_splats([0.0, 0.0, 0.5], [0.1, 0.1, 0.1], [0.5, 0.8, 0.2, 0.8]),
+    )
+    mjw.render(m, d, rc_s)
+    self.assertEqual(rc_s._megakernel.options.get("launch_bounds"), expected_bvh)
+
+    rc_m._megakernel = None
+    m_m.block_dim.render = 0
+    mjw.render(m_m, d_m, rc_m)
+    self.assertIsNone(rc_m._megakernel.options.get("launch_bounds"))
+
+    if "optix" in _BACKENDS:
+      rc_o = mjw.create_render_context(
+        mjm,
+        nworld=nworld,
+        cam_res=(16, 16),
+        render_rgb=True,
+        backend="optix",
+      )
+      mjw.render(m, d, rc_o)
+      self.assertIsNone(rc_o._megakernel.options.get("launch_bounds"))
+
 
 if __name__ == "__main__":
   wp.init()
