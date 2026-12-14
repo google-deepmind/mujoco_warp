@@ -229,6 +229,99 @@ class SphereTriangleTest(parameterized.TestCase):
     np.testing.assert_allclose(dist, -0.02, atol=1e-6)
     np.testing.assert_allclose(normal, [0.0, -1.0, 0.0], atol=1e-6)
 
+  def test_tri_weights_collapsed(self):
+    """Collapsed, nearly-collinear, and needle triangles project onto the longest edge."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      # In:
+      p: wp.array[wp.vec3],
+      a: wp.array[wp.vec3],
+      b: wp.array[wp.vec3],
+      c: wp.array[wp.vec3],
+      # Out:
+      w_out: wp.array[wp.vec3],
+    ):
+      i = wp.tid()
+      w_out[i] = collision_primitive_core.tri_weights(p[i], a[i], b[i], c[i])
+
+    def _seg_dist(q, v0, v1):
+      d = v1 - v0
+      den = np.sum(d * d, axis=1)
+      t = np.where(den > 0, np.clip(np.sum((q - v0) * d, axis=1) / np.where(den > 0, den, 1.0), 0.0, 1.0), 0.0)
+      return np.linalg.norm(q - (v0 + t[:, None] * d), axis=1)
+
+    def _run_batch(p, a, b, c, atol):
+      # cast to float32 so exact reference matches Warp's float32 inputs
+      p32, a32, b32, c32 = (x.astype(np.float32) for x in (p, a, b, c))
+      m = len(p32)
+      w_out = wp.zeros(m, dtype=wp.vec3)
+      wp.launch(
+        _kernel,
+        dim=m,
+        inputs=[
+          wp.array(p32, dtype=wp.vec3),
+          wp.array(a32, dtype=wp.vec3),
+          wp.array(b32, dtype=wp.vec3),
+          wp.array(c32, dtype=wp.vec3),
+        ],
+        outputs=[w_out],
+      )
+      w = w_out.numpy()
+      np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-6)
+      self.assertTrue(np.all(w >= -1e-6))
+      closest = w[:, 0:1] * a32 + w[:, 1:2] * b32 + w[:, 2:3] * c32
+      got_dist = np.linalg.norm(p32 - closest, axis=1)
+      exact_dist = np.minimum(_seg_dist(p32, a32, b32), np.minimum(_seg_dist(p32, a32, c32), _seg_dist(p32, b32, c32)))
+      np.testing.assert_allclose(got_dist, exact_dist, atol=atol)
+
+    rng = np.random.default_rng(12345)
+    n = 300
+
+    # Exact collinear batch (C between A and B, C beyond B, C before A).
+    a = 0.3 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))
+    b = a + 0.4 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))
+    s = np.concatenate([
+      0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+      1.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+      -0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+    ])
+    c = a + s[:, None] * (b - a)
+    u = 0.5 + 0.7 * rng.uniform(-1.0, 1.0, size=3 * n)
+    p = a + u[:, None] * (b - a) + 0.09 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))
+    _run_batch(p, a, b, c, atol=1e-5)
+
+    # Nearly-collinear batch (h/L = 5e-4, just above _BOXBOX_PAREPS=1e-7).
+    a2 = 0.3 * rng.uniform(-1.0, 1.0, size=(n, 3))
+    ab2 = 0.4 * rng.uniform(-1.0, 1.0, size=(n, 3))
+    ab2_len = np.linalg.norm(ab2, axis=1, keepdims=True)
+    ab2 = np.where(ab2_len < 0.05, np.array([0.3, 0.0, 0.0]), ab2)
+    ab2_len = np.linalg.norm(ab2, axis=1, keepdims=True)
+    b2 = a2 + ab2
+    axis = np.where(np.abs(ab2[:, :1]) <= np.abs(ab2[:, 1:2]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))
+    perp = np.cross(ab2, axis)
+    perp /= np.linalg.norm(perp, axis=1, keepdims=True)
+    s2 = 0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=(n, 1))
+    c2 = a2 + s2 * ab2 + 5e-4 * ab2_len * perp
+    u2 = 0.5 + 0.7 * rng.uniform(-1.0, 1.0, size=(n, 1))
+    p2 = a2 + u2 * ab2 + 0.09 * rng.uniform(-1.0, 1.0, size=(n, 3))
+    _run_batch(p2, a2, b2, c2, atol=1e-3)
+
+    # Short-edge needle batch (|AC| = 1e-7 and 1e-4 at 45 deg, so sin^2(angle A) = 0.5)
+    # plus an all-coincident degenerate triangle exercising safe_div(dot1, ab2).
+    u_dir = ab2 / ab2_len
+    a3 = np.zeros((n, 3))
+    b3 = u_dir
+    c3 = 1e-7 * (u_dir + perp)
+    p3 = u2 * u_dir + 0.09 * rng.uniform(-1.0, 1.0, size=(n, 3))
+    _run_batch(p3, a3, b3, c3, atol=1e-5)
+
+    c4 = a2 + 1e-4 * ab2 + 1e-4 * ab2_len * perp
+    _run_batch(p2, a2, b2, c4, atol=2e-4)
+
+    z = np.zeros((1, 3))
+    _run_batch(np.array([[0.2, -0.3, 0.4]]), z, z, z, atol=1e-5)
+
 
 @wp.kernel(enable_backward=False)
 def box_triangle_kernel(
