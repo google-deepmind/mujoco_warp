@@ -1884,6 +1884,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.sensor_contact_pos_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS))[0]
   m.sensor_contact_vel_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL))[0]
   m.sensor_contact_acc_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC))[0]
+  is_sorted = np.isin(mjm.sensor_intprm[:, 1], (1, 2))  # mindist, maxforce
+  m.sensor_contact_sort_pos_id = np.nonzero(is_sorted[m.sensor_contact_pos_adr])[0]
+  m.sensor_contact_sort_vel_id = np.nonzero(is_sorted[m.sensor_contact_vel_adr])[0]
+  m.sensor_contact_sort_acc_id = np.nonzero(is_sorted[m.sensor_contact_acc_adr])[0]
   m.sensor_rne_postconstraint = bool(
     np.isin(
       mjm.sensor_type,
@@ -2570,6 +2574,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nsensor_contact_pos": len(m.sensor_contact_pos_adr),
       "nsensor_contact_vel": len(m.sensor_contact_vel_adr),
       "nsensor_contact_acc": len(m.sensor_contact_acc_adr),
+      "nsensor_contact_sort_pos": len(m.sensor_contact_sort_pos_id),
+      "nsensor_contact_sort_vel": len(m.sensor_contact_sort_vel_id),
+      "nsensor_contact_sort_acc": len(m.sensor_contact_sort_acc_id),
       "nsensor_collision_start_adr": len(m.sensor_collision_start_adr),
       "nqLD_fused_level_adr": len(m.qLD_fused_level_adr),
       "nqLD_fused_pair_adr": len(m.qLD_fused_pair_adr),
