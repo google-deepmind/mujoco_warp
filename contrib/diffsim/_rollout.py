@@ -74,10 +74,9 @@ class Rollout:
     for name in self._FIELDS:
       field = getattr(d, name)
       setattr(self, name, wp.empty((horizon + 1, *field.shape), dtype=field.dtype))
-    self.state_grads = (
-      wp.zeros_like(d.qpos, requires_grad=False),
-      wp.zeros_like(d.qvel, requires_grad=False),
-    )
+    self.state_grads = {
+      name: wp.zeros_like(getattr(d, name), requires_grad=False) for name in ("qpos", "qvel", "act") if getattr(d, name).size
+    }
     self.param_grads = []
     self.forward_graph = None
     self.backward_graph = None
@@ -123,7 +122,7 @@ class Rollout:
     tbptt = self.demo.args.tbptt
     for step in reversed(range(self.demo.horizon)):
       if step + 1 == self.demo.horizon or (tbptt is not None and (step + 1) % tbptt == 0):
-        for grad in self.state_grads:
+        for grad in self.state_grads.values():
           grad.zero_()
       self.demo.step_index.fill_(step)
       self.restore(step, self.demo.datas[0])
@@ -159,11 +158,11 @@ class Rollout:
     for param in (*self.demo.params, *self.demo.model_params):
       param.grad.zero_()
     wp.launch(_seed_loss, dim=self.demo.loss_terms.shape, inputs=[self.demo.loss.grad], outputs=[self.demo.loss_terms.grad])
-    wp.copy(d_out.qpos.grad, self.state_grads[0])
-    wp.copy(d_out.qvel.grad, self.state_grads[1])
+    for name, grad in self.state_grads.items():
+      wp.copy(getattr(d_out, name).grad, grad)
     tape.backward()
-    wp.copy(self.state_grads[0], d.qpos.grad)
-    wp.copy(self.state_grads[1], d.qvel.grad)
+    for name, grad in self.state_grads.items():
+      wp.copy(grad, getattr(d, name).grad)
     for param, grad in zip(self.demo.params, self.param_grads):
       wp.launch(_accumulate_grad, dim=param.size, inputs=[param.grad], outputs=[grad])
 
@@ -174,7 +173,7 @@ class Rollout:
       demo.reset()
       demo.loss_terms.zero_()
       demo.step_index.zero_()
-      for grad in (*self.state_grads, *self.param_grads):
+      for grad in (*self.state_grads.values(), *self.param_grads):
         grad.zero_()
 
     reset()

@@ -77,10 +77,56 @@ class RolloutTest(parameterized.TestCase):
       tape.backward(grads={demo.loss: wp.ones_like(demo.loss)})
       time = args.sim_dt * np.arange(demo.horizon + 1)
       angles = demo.init_qpos + demo.qvel0 * time
-      for gradient, weight in zip(demo.rollout.state_grads, (1.0, time)):
+      for name, weight in (("qpos", 1.0), ("qvel", time)):
         derivative = -np.sin(angles) * weight
         expected = np.sum(derivative[:, :-1] + 0.5 * derivative[:, 1:], axis=1)
-        np.testing.assert_allclose(gradient.numpy()[:, 0], expected, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(demo.rollout.state_grads[name].numpy()[:, 0], expected, rtol=1e-5, atol=1e-6)
+      tape.zero()
+
+  @parameterized.product(nworld=(1, 2), capture=(False, True))
+  def test_checkpoint_activation(self, nworld, capture):
+    """Activation gradients cross checkpoint boundaries until the requested truncation."""
+    if capture and not wp.get_device().is_cuda:
+      self.skipTest("CUDA graph capture")
+    args = _demo.Args(num_envs=nworld, sim_dt=0.02, viz="none", graph=capture)
+    model = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <option gravity="0 0 0"/>
+      <worldbody>
+        <body><joint name="j"/><geom size=".1" mass="1"/><site pos="1 0 0"/></body>
+      </worldbody>
+      <actuator><general joint="j" dyntype="filter" dynprm=".05"/></actuator>
+    </mujoco>
+    """)
+    demo = _Rotor(args, model, horizon=4)
+    demo.init_qpos = np.array([[0.2], [-0.4]], np.float32)[:nworld]
+    demo.qvel0 = np.array([[2.0], [-3.0]], np.float32)[:nworld]
+    demo.rollout = _rollout.Rollout(demo, demo.horizon)
+    demo.rollout.prepare(capture)
+
+    def loss(world, activation, steps):
+      data = mujoco.MjData(model)
+      data.qpos[:] = demo.init_qpos[world]
+      data.qvel[:] = demo.qvel0[world]
+      data.act[0] = activation
+      value = 0.0
+      for _ in range(steps):
+        value += np.cos(data.qpos[0])
+        mujoco.mj_step(model, data)
+        value += 0.5 * np.cos(data.qpos[0])
+      return value
+
+    for window in (None, 2):
+      demo.args.tbptt = window
+      tape = wp.Tape()
+      demo.forward(tape)
+      tape.backward(loss=demo.loss)
+      steps = window or demo.horizon
+      expected = [(loss(w, 1e-6, steps) - loss(w, -1e-6, steps)) / 2e-6 for w in range(nworld)]
+      actual = demo.datas[0].act.grad.numpy()[:, 0]
+      np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+      if nworld == 2:
+        self.assertNotAlmostEqual(*actual)
       tape.zero()
 
   def test_cloth_replay(self):
