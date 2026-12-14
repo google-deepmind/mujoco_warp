@@ -685,7 +685,7 @@ def _make_cast_ray(
         if wp.static(first_hit):
           query_max = dist
         elif geom_id >= 0:
-          query_max = wp.min(max_dist, dist * (1.0 + RAY_TOL_REL) + RAY_TOL_ABS)
+          query_max = wp.min(max_dist, dist + RAY_TOL_REL * wp.max(dist, 1.0) + RAY_TOL_ABS)
         else:
           query_max = dist
 
@@ -759,11 +759,11 @@ def _make_cast_ray(
         ngeom = bvh_ngeom + flex_bvh_ngeom
 
         # max_t is exclusive: widen so coincident hits reach the tie-break below.
-        while wp.bvh_query_next(query, bounds_nr, dist * (1.0 + RAY_TOL_REL) + RAY_TOL_ABS):
+        while wp.bvh_query_next(query, bounds_nr, dist + RAY_TOL_REL * wp.max(dist, 1.0) + RAY_TOL_ABS):
           gi_global = bounds_nr
           local_id = gi_global - (worldid * ngeom)
 
-          query_dist = dist * (1.0 + RAY_TOL_REL) + RAY_TOL_ABS
+          query_dist = dist + RAY_TOL_REL * wp.max(dist, 1.0) + RAY_TOL_ABS
 
           d = float(-1.0)
           hit_mesh_id = int(-1)

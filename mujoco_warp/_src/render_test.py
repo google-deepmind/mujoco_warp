@@ -2698,7 +2698,7 @@ class RenderTest(parameterized.TestCase):
 
     seg = rc.seg_data.numpy().reshape(nworld, height, width, 2)
     depth = rc.depth_data.numpy().reshape(nworld, height, width)
-    rgb = np.stack([_unpack_rgb(rc.rgb_data.numpy()[w]).reshape(height, width, 3) for w in range(nworld)])
+    rgb = _unpack_rgb(rc.rgb_data.numpy()).reshape(nworld, height, width, 3)
 
     for w in range(nworld):
       floor_mask = (seg[w, ..., 0] == 0) & (seg[w, ..., 1] == int(mjw.ObjType.GEOM))
@@ -2743,6 +2743,9 @@ class RenderTest(parameterized.TestCase):
     )
     self.assertEqual(rc_p.bvh_ngeom, 0)
     self.assertEqual(rc_p.planes, (0,))
+    if backend == "optix":
+      self.assertEqual(rc_p.optix.world_lower.size, 0)
+      self.assertIsNone(rc_p.optix.ias)
     mjw.refit_bvh(m_p, d_p, rc_p)
     rc_p.depth_data.fill_(wp.inf)
     rc_p.seg_data.fill_(wp.vec2i(-1, -1))
@@ -2773,6 +2776,36 @@ class RenderTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(geomid_r.numpy(), 0)
     _assert_eq(dist_r.numpy(), np.full((nworld, 1), 2.0), "plane-only ray dist")
+
+    # Near-camera (dist < 1.0) plane hit must widen the bounded query by
+    # RAY_TOL_REL * max(dist, 1.0) so a coincident higher-id geom wins tie-break.
+    mjm_t, _, m_t, d_t = test_data.fixture(
+      xml="""
+      <mujoco>
+        <statistic extent="1"/>
+        <visual><map znear="0.01"/></visual>
+        <worldbody>
+          <camera pos="0 0 0.5" xyaxes="1 0 0 0 1 0" fovy="10"/>
+          <geom name="floor" type="plane" size="5 5 0.1" rgba="0.5 0.5 0.5 1"/>
+          <geom name="coincident_box" type="box" pos="0 0 -0.25000075" size="1 1 0.25" rgba="0.8 0.2 0.2 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    rc_t = mjw.create_render_context(
+      mjm_t,
+      nworld=nworld,
+      cam_res=(4, 4),
+      render_rgb=False,
+      render_depth=False,
+      render_seg=True,
+      backend=backend,
+    )
+    rc_t.seg_data.fill_(wp.vec2i(-1, -1))
+    mjw.render(m_t, d_t, rc_t)
+    seg_t = rc_t.seg_data.numpy().reshape(nworld, 4, 4, 2)
+    np.testing.assert_array_equal(seg_t[..., 0], 1)
 
 
 if __name__ == "__main__":
