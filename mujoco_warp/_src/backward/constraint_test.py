@@ -126,7 +126,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     bc.lam.assign(seed)
     replay = io_bwd.solver_data(d, bc)
     solver_bwd.prepare_rows(m, replay, bc)
-    constraint_bwd.noncontact_backward(m, replay, bc)
+    constraint_bwd.constraint_backward(m, replay, bc)
     aq, av = bc.res_qpos.numpy(), bc.res_qvel.numpy()
     qpos, qvel, qacc = (a.numpy().astype(float) for a in (d.qpos, d.qvel, d.qacc))
     for w in range(nworld):
@@ -309,6 +309,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
       <mujoco>
         <option timestep=".005" solver="Newton" cone="{cone}"/>
         <worldbody>
+          <body mocap="true" pos="2 0 0"><site/></body>
           <geom type="plane" size="1 1 .1"/>
           <body pos="0 0 .09"><joint type="slide"/><geom size=".1" mass="1"/></body>
         </worldbody>
@@ -553,6 +554,313 @@ class ConstraintAdjointTest(parameterized.TestCase):
         expected[index] = (values[1] - values[0]) / 2e-6
       self.assertGreater(np.linalg.norm(expected), 1e-7, msg=name)
       np.testing.assert_allclose(getattr(m, name).grad.numpy() - 0.125, expected, rtol=2e-4, atol=1e-5, err_msg=name)
+
+  @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"), separate=(False, True))
+  def test_contact_chains(self, nworld, cone, separate):
+    """Include self-contact and contact with either a fixed object or another free body."""
+    if separate:
+      other = """
+        <body pos=".9 -.02 .03"><freejoint/><geom pos=".011 .01 0"/></body>
+        <body pos="1.1 0 0"><freejoint/><geom/></body>
+      """
+      base = ""
+    else:
+      other = '<geom pos=".9 -.02 .03"/>'
+      base = '<body pos="1.09 0 0"><joint type="slide" axis="1 0 0"/><geom/></body>'
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="{cone}" jacobian="sparse" gravity="0 0 0"/>
+        <default><geom type="sphere" size=".1" mass=".7" condim="6"/></default>
+        <worldbody>
+          <body euler="{"13 10 20" if separate else "0 0 0"}">
+            <freejoint/>
+            <geom contype="0" conaffinity="0"/>
+            <body pos="-.1 0 0"><joint type="{"ball" if separate else "hinge"}"/><geom pos=".007 .02 .01"/></body>
+            <body pos=".1 0 0"><joint axis="0 1 0"/><geom pos="-.004 0 -.01"/></body>
+            {base}
+          </body>
+          {other}
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=48,
+    )
+    rng = np.random.default_rng(438)
+    qpos = d.qpos.numpy().astype(float)
+    qvel = rng.normal(scale=0.02, size=d.qvel.shape).astype(np.float32)
+    for x in qpos:
+      mujoco.mj_integratePos(mjm, x, rng.normal(size=m.nv), 1e-3)
+    d.qpos.assign(qpos.astype(np.float32))
+    d.qvel.assign(qvel)
+    mjw.forward(m, d)
+    self.assertEqual(d.nacon.numpy()[0], 2 * nworld)
+    qpos = d.qpos.numpy().astype(float)
+    qacc = rng.normal(size=d.qacc.shape).astype(np.float32)
+    d.qacc.assign(qacc)
+    bc = adjoint.create_backward_context(m, d)
+    adjoint._reset_backward_context(m, d, bc)
+    state = io_bwd.solver_data(d, bc)
+    solver_bwd.prepare_rows(m, state, bc)
+    seed = rng.normal(size=d.qvel.shape).astype(np.float32)
+    bc.lam.assign(seed)
+    constraint_bwd.constraint_backward(m, state, bc)
+    aq, av = bc.res_qpos.numpy(), bc.res_qvel.numpy()
+    # Use identical geometry constants in both models. Float32 rounding of
+    # offsets changes the penetration and the small torque about the base.
+    # MuJoCo evaluates the perturbed poses and inverse dynamics in double.
+    mjm.body_pos[:] = m.body_pos.numpy()[0]
+    mjm.geom_pos[:] = m.geom_pos.numpy()[0]
+    mjm.geom_size[:] = m.geom_size.numpy()[0]
+    for w in range(nworld):
+      for velocity in (False, True):
+        for direction in np.eye(m.nv):
+          values, positions = [], []
+          for sign in (-1, 1):
+            mjd.qpos[:], mjd.qvel[:], mjd.qacc[:] = qpos[w], qvel[w], qacc[w]
+            if velocity:
+              mjd.qvel[:] += sign * 1e-6 * direction
+            else:
+              mujoco.mj_integratePos(mjm, mjd.qpos, direction, sign * 1e-6)
+            positions.append(mjd.qpos.copy())
+            mujoco.mj_inverse(mjm, mjd)
+            values.append(-seed[w] @ mjd.qfrc_constraint)
+          actual = av[w] @ direction if velocity else aq[w] @ ((positions[1] - positions[0]) / 2e-6)
+          np.testing.assert_allclose(actual, (values[1] - values[0]) / 2e-6, rtol=2e-4, atol=2e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*aq))
+
+  @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"), integrator=("Euler", "implicitfast"))
+  def test_free_base_quaternion_scale(self, nworld, cone, integrator):
+    """Rescaling a free joint quaternion preserves contact motion and rescales its gradient."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".004" cone="{cone}" integrator="{integrator}" iterations="40" tolerance="1e-12"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .095"><freejoint/><geom size=".1" mass=".5"/></body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2,
+      njmax=8,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=2, njmax=8)
+    qpos = d.qpos.numpy().copy()
+    qpos[:, 3:7] = 0.5
+    qvel = np.array([[0.12, 0.03, -0.45, 0.8, 0.73, 0.03], [-0.2, 0.1, -0.3, 0.25, -0.6, 0.1]], np.float32)[:nworld]
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    seed = wp.array(np.tile(np.array([0.3, -0.2, 0.04, 0.05, -0.27, 0.11], np.float32), (nworld, 1)))
+
+    def run():
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    run()
+    dq, dv = d.qpos.grad.numpy().copy(), d.qvel.grad.numpy().copy()
+    self.assertGreater(np.linalg.norm(dq[:, 3:7]), 1e-4)
+    if d.qpos.device.is_cuda:
+      with wp.ScopedCapture() as capture:
+        run()
+
+    scale = np.array([2.0, -0.5], np.float32)[:nworld, None]
+    qpos[:, 3:7] *= scale
+    d.qpos.assign(qpos)
+    out.qvel.fill_(wp.inf)
+    if d.qpos.device.is_cuda:
+      wp.capture_launch(capture.graph)
+    else:
+      run()
+    for w in range(nworld):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[:], mjd.qvel[:] = qpos[w], qvel[w]
+      mujoco.mj_step(mjm, mjd)
+      self.assertGreater(mjd.nefc, 0)
+      np.testing.assert_allclose(out.qvel.numpy()[w], mjd.qvel, rtol=1e-5, atol=1e-5)
+    # For L(s*q) = L(q), the chain rule gives s * grad L(s*q) = grad L(q).
+    grad = d.qpos.grad.numpy().copy()
+    grad[:, 3:7] *= scale
+    np.testing.assert_allclose(grad, dq, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(d.qvel.grad.numpy(), dv, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*grad))
+
+  @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"), layout=("dense", "sparse"))
+  def test_frozen_solution(self, nworld, cone, layout):
+    """Differentiate -lambda.T @ qfrc_constraint at a fixed acceleration."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="{cone}" jacobian="{layout}" solver="Newton" iterations="50" tolerance="1e-12"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1"/>
+          <body pos="0 0 .09">
+            <joint type="slide" axis="0 0 1"/>
+            <joint axis="0 1 0" frictionloss=".3"/>
+            <geom size=".1" pos=".02 0 0" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4,
+      njmax=16,
+    )
+    d.qvel.assign(np.array([[-0.2, 0.5], [0.3, -0.2]], np.float32)[:nworld])
+    mjw.forward(m, d)
+    bc = adjoint.create_backward_context(m, d)
+    state = io_bwd.solver_data(d, bc)
+    solver_bwd.prepare_rows(m, state, bc)
+    seed = np.random.default_rng(5).normal(size=d.qvel.shape).astype(np.float32)
+    bc.lam.assign(seed)
+    adjoint._reset_backward_context(m, d, bc)
+    constraint_bwd.constraint_backward(m, state, bc)
+    qpos, qvel, qacc = d.qpos.numpy(), d.qvel.numpy(), d.qacc.numpy()
+    for name, field in (("qpos", bc.res_qpos), ("qvel", bc.res_qvel)):
+      actual = field.numpy()
+      for w in range(nworld):
+        for i in range(m.nv):
+          values = []
+          for sign in (-1, 1):
+            mjd.qpos[:], mjd.qvel[:], mjd.qacc[:] = qpos[w], qvel[w], qacc[w]
+            getattr(mjd, name)[i] += sign * 1e-6
+            mujoco.mj_inverse(mjm, mjd)
+            values.append(-seed[w] @ mjd.qfrc_constraint)
+          np.testing.assert_allclose(actual[w, i], (values[1] - values[0]) / 2e-6, atol=1e-4, rtol=1e-5)
+      if nworld == 2:
+        self.assertFalse(np.allclose(*actual))
+
+  @parameterized.product(
+    nworld=(1, 2), cone=("pyramidal", "elliptic"), integrator=("Euler", "implicitfast"), jacobian=("sparse", "dense")
+  )
+  def test_contact_rollout(self, nworld, cone, integrator, jacobian):
+    """Differentiate a held servo and loaded sliding contact across four substeps."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="{cone}" integrator="{integrator}" jacobian="{jacobian}" timestep=".002"
+                iterations="100" ls_iterations="100" tolerance="1e-12"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" friction=".6 .005 .0001"/>
+          <body pos="0 0 .096">
+            <joint name="x" type="slide" axis="1 0 0" damping=".2"/>
+            <joint type="slide" axis="0 0 1" damping=".3" stiffness=".4"/>
+            <geom type="sphere" size=".1" mass=".5" friction=".5 .005 .0001"/>
+            <site pos="0 0 .1"/>
+          </body>
+        </worldbody>
+        <actuator><position joint="x" kp="12" kv=".7"/></actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4,
+      njmax=16,
+    )
+    state = np.array([[0.04, 0, 0.11, -0.03, 0.16, 0.04, 0.1], [-0.12, 0.001, -0.06, -0.08, -0.2, -0.07, 0.14]], np.float32)[
+      :nworld
+    ]
+    inputs = d.qpos, d.qvel, d.ctrl, d.qfrc_applied
+    for a, v in zip(inputs, np.split(state, [2, 4, 5], axis=1)):
+      a.assign(v.copy())
+    seed = np.array([[0.13, -0.27, 0.19, 0.38], [-0.11, 0.18, -0.21, 0.08]], np.float32)[:nworld]
+    states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=16) for _ in range(4)]
+    for out in states[1:]:
+      if jacobian == "sparse":
+        out.ctrl = d.ctrl
+        out.qfrc_applied = d.qfrc_applied
+        out.xfrc_applied = d.xfrc_applied
+    with wp.Tape() as tape:
+      for src, dst in zip(states, states[1:]):
+        mjw.step(m, src, dst)
+      mjw.fwd_kinematics(m, states[-1])
+    d = states[-1]
+    self.assertEqual(int(d.nacon.numpy()[0]), nworld)
+    tape.backward(grads={a: wp.array(x.copy()) for a, x in zip((d.qpos, d.qvel), np.split(seed, 2, axis=1))})
+    actual = np.column_stack([a.grad.numpy() for a in inputs])
+    result = np.column_stack([d.qpos.numpy(), d.qvel.numpy()])
+
+    def evolve(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[:], mjd.qvel[:], mjd.ctrl[:], mjd.qfrc_applied[:] = np.split(x, [2, 4, 5])
+      mujoco.mj_step(mjm, mjd, nstep=4)
+      return np.concatenate([mjd.qpos, mjd.qvel])
+
+    for w in range(nworld):
+      x = state[w].astype(float)
+      np.testing.assert_allclose(result[w], evolve(x), atol=1e-5, rtol=1e-5)
+      reference = [seed[w] @ (evolve(x + h) - evolve(x - h)) / 2e-6 for h in np.eye(7) * 1e-6]
+      np.testing.assert_allclose(actual[w], reference, rtol=1e-4, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
+  @parameterized.parameters(1, 2)
+  def test_saved_contact_inputs(self, nworld):
+    """Moving a mocap object after a taped step preserves its original moment arm."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" jacobian="sparse" tolerance="1e-12" iterations="80"/>
+        <worldbody>
+          <body mocap="true" pos="0 0 .5">
+            <geom size=".1" pos=".04 .02 .01"/>
+          </body>
+          <body pos=".23 .04 .51">
+            <joint type="slide" axis="1 0 0" frictionloss=".03"/>
+            <geom size=".1" mass=".4"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4,
+      njmax=16,
+    )
+    vel = np.array([[0.001], [-0.002]], np.float32)[:nworld]
+    d.qvel.assign(vel)
+    origin = d.mocap_pos.numpy().copy()
+    if nworld == 2:
+      origin[1, 0, 1] += 0.005
+      d.mocap_pos.assign(origin)
+    out = mjw.make_data(mjm, nworld=nworld, naconmax=d.naconmax, njmax=d.njmax)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    self.assertEqual(int(out.nacon.numpy()[0]), nworld)
+    _, step = next(diff.recorded_states(tape))
+    self.assertNotEqual(d.dof_frictionadr.ptr, step.d_bwd.dof_frictionadr.ptr)
+    # Rebinding a nested field must leave the recorded Jacobian and contacts intact.
+    out.efc.J = wp.zeros_like(out.efc.J)
+    out.contact.pos = wp.zeros_like(out.contact.pos)
+    d.mocap_pos.fill_(wp.vec3(0.3, 0.2, 0.1))
+    d.dof_frictionadr.fill_(-1)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    position = d.mocap_pos.grad.numpy()[:, 0]
+    orientation = d.mocap_quat.grad.numpy()[:, 0]
+    for w in range(nworld):
+      for rotational in (False, True):
+        for direction in np.eye(3):
+          values, rotations = [], []
+          for h in (-1.0e-6, 1.0e-6):
+            mujoco.mj_resetData(mjm, mjd)
+            mjd.qvel[:] = vel[w]
+            mjd.mocap_pos[:] = origin[w]
+            if rotational:
+              mujoco.mju_quatIntegrate(mjd.mocap_quat[0], direction, h)
+            else:
+              mjd.mocap_pos[0] += direction * h
+            rotations.append(mjd.mocap_quat[0].copy())
+            mujoco.mj_step(mjm, mjd)
+            values.append(mjd.qvel[0])
+          actual = orientation[w] @ ((rotations[1] - rotations[0]) / 2e-6) if rotational else position[w] @ direction
+          np.testing.assert_allclose(actual, (values[1] - values[0]) / 2e-6, atol=1.0e-5, rtol=1.0e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*orientation))
 
 
 if __name__ == "__main__":

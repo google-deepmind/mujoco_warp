@@ -433,6 +433,44 @@ def _primitive_contract(
   return phi + wp.ddot(frame, frame_bar)
 
 
+def primitive_pairs(m: Model) -> tuple:
+  """Primitive collision pairs present in this model, in forward dispatch order."""
+  return tuple(
+    (int(first), int(second))
+    for first, second in MJ_COLLISION_TABLE
+    if (first, second) in _SUPPORTED_PAIRS
+    and m.geom_pair_type_count[math.upper_trid_index(len(GeomType), first.value, second.value)]
+  )
+
+
+@wp.func
+def primitive_vjp(
+  # In:
+  p0: wp.vec3,
+  q0: wp.quat,
+  p1: wp.vec3,
+  q1: wp.quat,
+  s0: wp.vec3,
+  s1: wp.vec3,
+  type0: int,
+  type1: int,
+  slot: int,
+  pos: wp.vec3,
+  dist: float,
+  frame: wp.mat33,
+  margin: float,
+  point_bar: wp.vec3,
+  dist_bar: float,
+  frame_bar: wp.mat33,
+):
+  """Project contact seeds onto the two poses at the recorded primitive features."""
+  point, feature = _primitive_witness(p0, q0, p1, q1, s0, s1, type0, type1, pos, dist, frame, margin)
+  grads = wp.grad(_primitive_contract)(
+    p0, q0, p1, q1, s0, s1, type0, type1, slot, point, feature, point_bar, dist_bar, frame_bar
+  )
+  return grads[0], grads[1], grads[2], grads[3]
+
+
 @cache_kernel
 def _narrowphase_vjp(collision_types: tuple):
   """Gather contact cotangents and differentiate the model's collision paths in one launch."""

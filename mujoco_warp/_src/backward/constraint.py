@@ -19,9 +19,13 @@ import warp as wp
 from mujoco_warp._src import constraint
 from mujoco_warp._src import island
 from mujoco_warp._src import math
+from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import util_misc
-from mujoco_warp._src.backward import model
+from mujoco_warp._src.backward import collision_convex as collision_convex_bwd
+from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
+from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
+from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import MJ_MINMU
@@ -110,6 +114,37 @@ def _accum_constraint_params(
         eq_solimp_grad_out[worldid, paramid] -= res_eq_solimp[worldid, paramid]
 
   return kernel
+
+
+@wp.func
+def _geom_friction_vjp(
+  # Model:
+  geom_priority: wp.array[int],
+  geom_friction: wp.array2d[wp.vec3],
+  # In:
+  geom: wp.vec2i,
+  worldid: int,
+  friction_bar: vec5,
+) -> tuple[wp.vec3, wp.vec3]:
+  """Returns both geoms' friction gradients for a contact friction cotangent, with the IFT sign."""
+  geom1 = geom[0]
+  geom2 = geom[1]
+  geom_friction_bar = wp.vec3(friction_bar[0] + friction_bar[1], friction_bar[2], friction_bar[3] + friction_bar[4])
+  model_worldid = worldid % geom_friction.shape[0]
+  priority1 = geom_priority[geom1]
+  priority2 = geom_priority[geom2]
+  friction1 = geom_friction[model_worldid, geom1]
+  friction2 = geom_friction[model_worldid, geom2]
+  grad1 = wp.vec3(0.0)
+  grad2 = wp.vec3(0.0)
+  for i in range(3):
+    if priority1 > priority2 or (priority1 == priority2 and friction1[i] >= friction2[i]):
+      if friction1[i] > MJ_MINMU:
+        grad1[i] = geom_friction_bar[i]
+    else:
+      if friction2[i] > MJ_MINMU:
+        grad2[i] = geom_friction_bar[i]
+  return -grad1, -grad2
 
 
 @wp.func
@@ -672,7 +707,7 @@ def _tendon_constraint_backward(m: Model, d: Data, bc: BackwardContext):
   )
 
 
-def noncontact_backward(m: Model, d: Data, bc: BackwardContext):
+def _noncontact_backward(m: Model, d: Data, bc: BackwardContext):
   """Contract limits, joint equalities and friction rows with the implicit multiplier."""
   params = [vars(m)[name] for name in ROW_PARAMETERS]
   enabled = tuple(param.requires_grad for param in params)
@@ -755,10 +790,6 @@ def noncontact_backward(m: Model, d: Data, bc: BackwardContext):
     _tendon_constraint_backward(m, d, bc)
 
 
-# Contact residual VJP: gather spatial motion per contact, differentiate the cone
-# force leaf, then scatter its cotangents over the same ancestor-dof walk.
-
-
 @wp.func
 def _frame_axis(frame: wp.mat33, i: int) -> wp.vec3:
   if i == 1:
@@ -829,14 +860,14 @@ def contact_force_contract(
   solimp: vec5,
   disableflags: int,
   condim: int,
-  st: int,
+  state: int,
   active_edges: int,
   force_bar: vec10,
   is_elliptic: bool,
 ):
   """Contract the local force law with a fixed row cotangent, preserving the forward branch."""
   if is_elliptic:
-    if st == ConstraintState.SATISFIED:
+    if state == ConstraintState.SATISFIED:
       return 0.0
   kbimp = constraint._contact_kbimp(disableflags, dt, solref, solimp, pos, False)
   k = kbimp[0]
@@ -852,7 +883,7 @@ def contact_force_contract(
     b_t = constraint._contact_kbimp(disableflags, dt, ref_t, solimp, pos, False)[1]
     mu = fric[0] * imp_isq
 
-    if (condim > 1) and (st == ConstraintState.CONE):  # middle zone: cone-coupled forces, shared N/T
+    if (condim > 1) and (state == ConstraintState.CONE):  # middle zone: cone-coupled forces, shared N/T
       N = _row_jaref_spatial(A, V, fm, 0, k, b, imp, pos) * mu
       TT = float(0.0)
       for j in range(1, _MAXCONDIM):
@@ -951,50 +982,258 @@ def _contact_material_vjp(
       for i in range(5):
         if friction[i] > MJ_MINMU:
           grad[i] = -friction_bar[i]
-      wp.atomic_add(pair_friction_grad_out, pair_worldid, pairid, grad)  # kernel_analyzer: ignore[atomic]
+      wp.atomic_add(pair_friction_grad_out, pair_worldid, pairid, grad)
   elif geom_friction_grad:
-    grad1, grad2 = model.geom_friction_vjp(geom_priority, geom_friction, geom, w, friction_bar)
+    grad1, grad2 = _geom_friction_vjp(geom_priority, geom_friction, geom, w, friction_bar)
     model_worldid = w % geom_friction.shape[0]
-    wp.atomic_add(geom_friction_grad_out, model_worldid, geom[0], grad1)  # kernel_analyzer: ignore[atomic]
-    wp.atomic_add(geom_friction_grad_out, model_worldid, geom[1], grad2)  # kernel_analyzer: ignore[atomic]
+    wp.atomic_add(geom_friction_grad_out, model_worldid, geom[0], grad1)
+    wp.atomic_add(geom_friction_grad_out, model_worldid, geom[1], grad2)
+
+
+@wp.func
+def _axis_at_point(axis: wp.spatial_vector, offset: wp.vec3):
+  angular = wp.spatial_top(axis)
+  return wp.spatial_vector(angular, wp.spatial_bottom(axis) + wp.cross(angular, offset))
+
+
+@wp.func
+def _free_motion(
+  # In:
+  values: wp.array2d[float],
+  w: int,
+  side: float,
+  rotation: wp.quat,
+  offset: wp.vec3,
+):
+  """Motion at a point from a free joint's linear and local angular coordinates."""
+  translation = wp.vec3(values[w, 0], values[w, 1], values[w, 2])
+  angular = wp.vec3(values[w, 3], values[w, 4], values[w, 5])
+  spin = side * math.rot_vec_quat(angular, rotation)
+  return wp.spatial_vector(spin, side * translation + wp.cross(spin, offset))
+
+
+@wp.func
+def _moment(offset: wp.vec3, wrench: wp.spatial_vector):
+  return wp.spatial_top(wrench) + wp.cross(offset, wp.spatial_bottom(wrench))
+
+
+@wp.func
+def _project_free_base(
+  # Model:
+  dof_parentid: wp.array[int],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  qacc_in: wp.array2d[float],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  lam: wp.array2d[float],
+  worldid: int,
+  d0: int,
+  d1: int,
+  offset: wp.vec3,
+  qpos_quat: wp.quat,
+  rotation: wp.quat,
+  arm: wp.vec3,
+  sign: float,
+  spin_v: wp.vec3,
+  spin_a: wp.vec3,
+  spin_z: wp.vec3,
+  wrench0: wp.spatial_vector,
+  wrench1: wp.spatial_vector,
+  V_bar: wp.spatial_vector,
+  A_bar: wp.spatial_vector,
+  Z_bar: wp.spatial_vector,
+  # Out:
+  res_qpos_out: wp.array2d[float],
+  res_qvel_out: wp.array2d[float],
+):
+  """Project scalar joints up to a free base and contract its six axes together."""
+  # Scalar joint positions follow the seven free coordinates, one index
+  # past their DOFs. Shared columns cancel from relative motion.
+  while wp.max(d0, d1) >= 6 and d0 != d1:
+    dofid = wp.max(d0, d1)
+    side = wp.where(d0 > d1, -1.0, 1.0)
+    wrench = wp.where(d0 > d1, wrench0, wrench1)
+    h = _axis_at_point(cdof_in[worldid, dofid], offset)
+    wp.atomic_add(res_qpos_out, worldid, dofid + 1, wp.dot(h, wrench))
+    wp.atomic_add(res_qvel_out, worldid, dofid, side * wp.dot(h, V_bar))
+    h_bar = side * (qvel_in[worldid, dofid] * V_bar + qacc_in[worldid, dofid] * A_bar + lam[worldid, dofid] * Z_bar)
+    wrench += math.motion_cross_force(h, h_bar)
+    if d0 > d1:
+      d0 = dof_parentid[dofid]
+      wrench0 = wrench
+    else:
+      d1 = dof_parentid[dofid]
+      wrench1 = wrench
+
+  total = wp.where(sign > 0.0, wrench1, wp.where(sign < 0.0, wrench0, wrench0 + wrench1))
+  k = d0
+  while k >= 6:
+    h = _axis_at_point(cdof_in[worldid, k], offset)
+    wp.atomic_add(res_qpos_out, worldid, k + 1, wp.dot(h, total))
+    k = dof_parentid[k]
+
+  # Shift the wrench to the free origin. For a self-contact there is no
+  # relative root motion, but the common rotation still moves both geoms.
+  torque = _moment(arm, total)
+  inverse = math.quat_inv(rotation)
+  if sign != 0.0:
+    tv, ta, tz = _moment(arm, V_bar), _moment(arm, A_bar), _moment(arm, Z_bar)
+    torque += wp.cross(spin_v, tv) + wp.cross(spin_a, ta) + wp.cross(spin_z, tz)
+    force = wp.spatial_bottom(total) + wp.cross(spin_v, wp.spatial_bottom(V_bar))
+    force += wp.cross(spin_a, wp.spatial_bottom(A_bar)) + wp.cross(spin_z, wp.spatial_bottom(Z_bar))
+    angular = sign * math.rot_vec_quat(tv, inverse)
+    for k in range(3):
+      wp.atomic_add(res_qpos_out, worldid, k, force[k])
+      wp.atomic_add(res_qvel_out, worldid, k, sign * wp.spatial_bottom(V_bar)[k])
+      wp.atomic_add(res_qvel_out, worldid, k + 3, angular[k])
+  quat_bar = smooth_bwd.joint_quat_vjp(qpos_quat, math.rot_vec_quat(torque, inverse))
+  for k in range(4):
+    wp.atomic_add(res_qpos_out, worldid, k + 3, quat_bar[k])
+
+
+@wp.func
+def _project_contact(
+  # Model:
+  jnt_type: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  dof_jntid: wp.array[int],
+  dof_parentid: wp.array[int],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  qvel_in: wp.array2d[float],
+  qacc_in: wp.array2d[float],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  lam: wp.array2d[float],
+  worldid: int,
+  d0: int,
+  d1: int,
+  offset0: wp.vec3,
+  offset1: wp.vec3,
+  wrench0: wp.spatial_vector,
+  wrench1: wp.spatial_vector,
+  V_bar: wp.spatial_vector,
+  A_bar: wp.spatial_vector,
+  Z_bar: wp.spatial_vector,
+  # Out:
+  res_qpos_out: wp.array2d[float],
+  res_qvel_out: wp.array2d[float],
+):
+  """Project pose and Jacobian cotangents at the contact point.
+
+  For a joint motion S, the variation of a downstream column h at a
+  fixed point is S x h. Its contribution to the joint is therefore
+  S dot (h x* h_bar). Accumulate this wrench while walking to the root.
+  Common ancestors rotate both geometries but have no relative column.
+  """
+  while wp.max(d0, d1) >= 0:
+    dofid = wp.max(d0, d1)
+    joint = dof_jntid[dofid]
+    kind = jnt_type[joint]
+    qposadr = jnt_qposadr[joint]
+    common = d0 == d1
+    side = wp.where(d0 > d1, -1.0, 1.0)
+    offset = wp.where(d0 > d1, offset0, offset1)
+    wrench = wp.where(d0 > d1, wrench0, wrench1)
+    if common:
+      wrench = wrench0 + wrench1
+
+    if kind == JointType.BALL or kind == JointType.FREE:
+      first = jnt_dofadr[joint]
+      start = dofid - 2
+      # A ball or free joint rotates all three of its own axes together.
+      if not common:
+        for axis in range(3):
+          k = start + axis
+          h = _axis_at_point(cdof_in[worldid, k], offset)
+          h_bar = side * (qvel_in[worldid, k] * V_bar + qacc_in[worldid, k] * A_bar + lam[worldid, k] * Z_bar)
+          wrench += math.motion_cross_force(h, h_bar)
+          wp.atomic_add(res_qvel_out, worldid, k, side * wp.dot(h, V_bar))
+      if kind == JointType.FREE:
+        if not common:
+          for axis in range(3):
+            wp.atomic_add(res_qpos_out, worldid, qposadr + axis, wp.spatial_bottom(wrench)[axis])
+            wp.atomic_add(res_qvel_out, worldid, first + axis, side * wp.spatial_bottom(V_bar)[axis])
+        qposadr += 3
+      tangent = wp.vec3()
+      for axis in range(3):
+        h = _axis_at_point(cdof_in[worldid, start + axis], offset)
+        tangent[axis] = wp.dot(h, wrench)
+      quat = wp.quat(
+        qpos_in[worldid, qposadr], qpos_in[worldid, qposadr + 1], qpos_in[worldid, qposadr + 2], qpos_in[worldid, qposadr + 3]
+      )
+      quat_bar = smooth_bwd.joint_quat_vjp(quat, tangent)
+      for k in range(4):
+        wp.atomic_add(res_qpos_out, worldid, qposadr + k, quat_bar[k])
+      parent = dof_parentid[first]
+    else:
+      h = _axis_at_point(cdof_in[worldid, dofid], offset)
+      wp.atomic_add(res_qpos_out, worldid, qposadr, wp.dot(h, wrench))
+      if not common:
+        wp.atomic_add(res_qvel_out, worldid, dofid, side * wp.dot(h, V_bar))
+        h_bar = side * (qvel_in[worldid, dofid] * V_bar + qacc_in[worldid, dofid] * A_bar + lam[worldid, dofid] * Z_bar)
+        wrench += math.motion_cross_force(h, h_bar)
+      parent = dof_parentid[dofid]
+    if d0 == dofid:
+      d0 = parent
+      wrench0 = wrench
+    if d1 == dofid:
+      d1 = parent
+      wrench1 = wp.spatial_vector() if common else wrench
 
 
 @wp.func
 def _contact_dof(
-  # Model:
-  body_rootid: wp.array[int],
   # Data in:
-  subtree_com_in: wp.array2d[wp.vec3],
   cdof_in: wp.array2d[wp.spatial_vector],
   # In:
   worldid: int,
-  pos: wp.vec3,
-  body0: int,
-  body1: int,
-  dof0: int,
-  dof1: int,
+  d0: int,
+  d1: int,
+  offset0: wp.vec3,
+  offset1: wp.vec3,
 ):
-  """Returns the next contact dof, its sign, root, COM offset and unsigned Jacobian column."""
-  dofid = dof0
-  side = -1.0
-  body = body0
-  if dof1 > dof0:
-    dofid = dof1
-    side = 1.0
-    body = body1
-  root = body_rootid[body]
-  offset = pos - subtree_com_in[worldid, root]
-  cdof = cdof_in[worldid, dofid]
-  jacr = wp.spatial_top(cdof)
-  return dofid, side, root, offset, wp.spatial_vector(jacr, wp.spatial_bottom(cdof) + wp.cross(jacr, offset))
+  """Return the next DOF, side, COM offset and motion axis at the contact point."""
+  dofid = wp.max(d0, d1)
+  side = wp.where(d0 > d1, -1.0, 1.0)
+  offset = wp.where(d0 > d1, offset0, offset1)
+  return dofid, side, offset, _axis_at_point(cdof_in[worldid, dofid], offset)
+
+
+def use_contact_projection(m: Model, d: Data) -> bool:
+  """Direct projection is available for rigid primitive pairs without mocap.
+
+  Convex and flex contacts recover additional witnesses before projecting poses.
+  Mocap bodies also need the contact point and frame cotangents for their VJP.
+  """
+  return d.qpos.device.is_cuda and not (m.nmocap or m.nflex or collision_convex_bwd.convex_pairs(m))
 
 
 @cache_kernel
-def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_grad: bool):
+def _contact_residual(
+  cone_type: int,
+  geom_friction_grad: bool,
+  pair_friction_grad: bool,
+  project: bool,
+  pairs: tuple,
+  single_free_base: bool,
+  max_rows: int,
+  nq: int,
+  deterministic: bool = False,
+):
   """Gathers, differentiates and scatters one contact with scalar generated adjoints."""
   IS_ELLIPTIC = cone_type == ConeType.ELLIPTIC
+  base_dofs = 6 if single_free_base else 0
 
-  @wp.kernel(module="unique", enable_backward=False)
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    # The two chains visit each coordinate once and can contribute to two geom or root entries.
+    module_options["deterministic_max_records"] = max(nq, 2)
+
+  @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
     # Model:
     ngeom: int,
@@ -1006,19 +1245,30 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
     body_invweight0: wp.array2d[wp.vec2],
+    jnt_type: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    dof_jntid: wp.array[int],
     dof_parentid: wp.array[int],
+    geom_type: wp.array[int],
     geom_bodyid: wp.array[int],
     geom_priority: wp.array[int],
+    geom_size: wp.array2d[wp.vec3],
     geom_friction: wp.array2d[wp.vec3],
     pair_friction: wp.array2d[vec5],
     nxn_pairid: wp.array[wp.vec2i],
     # Data in:
+    qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
     qacc_in: wp.array2d[float],
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
+    contact_dist_in: wp.array[float],
     contact_pos_in: wp.array[wp.vec3],
     contact_frame_in: wp.array[wp.mat33],
+    contact_includemargin_in: wp.array[float],
     contact_friction_in: wp.array[vec5],
     contact_solref_in: wp.array[wp.vec2],
     contact_solreffriction_in: wp.array[wp.vec2],
@@ -1027,6 +1277,7 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
     contact_geom_in: wp.array[wp.vec2i],
     contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
+    contact_geomcollisionid_in: wp.array[int],
     efc_pos_in: wp.array2d[float],
     efc_margin_in: wp.array2d[float],
     efc_force_in: wp.array2d[float],
@@ -1035,6 +1286,7 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
     # In:
     lam: wp.array2d[float],
     # Out:
+    res_qpos_out: wp.array2d[float],
     res_qvel_out: wp.array2d[float],
     res_cdof_out: wp.array2d[wp.spatial_vector],
     res_subtree_com_out: wp.array2d[wp.vec3],
@@ -1044,96 +1296,127 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
     geom_friction_grad_out: wp.array2d[wp.vec3],
     pair_friction_grad_out: wp.array2d[vec5],
   ):
-    cid = wp.tid()
-    if cid >= nacon_in[0]:
+    contactid = wp.tid()
+    if contactid >= nacon_in[0]:
       return
     # Each contact owns its pose and first constraint row. Initialize even inactive
-    # contacts before the geometry reverse and the separate flex accumulation.
-    res_contact_pos_out[cid] = wp.vec3()
-    res_contact_frame_out[cid] = wp.mat33()
-    w = contact_worldid_in[cid]
-    e0 = contact_efc_address_in[cid, 0]
-    if e0 < 0:
+    # contacts before the geometry reverse.
+    if wp.static(not project):
+      res_contact_pos_out[contactid] = wp.vec3()
+      res_contact_frame_out[contactid] = wp.mat33()
+    worldid = contact_worldid_in[contactid]
+    first_row = contact_efc_address_in[contactid, 0]
+    if first_row < 0:
       return
-    res_efc_pos_out[w, e0] = 0.0
-    geom = contact_geom_in[cid]
+    if wp.static(not project):
+      res_efc_pos_out[worldid, first_row] = 0.0
+    geom = contact_geom_in[contactid]
     if geom[0] < 0 or geom[1] < 0:
       return
-    st = efc_state_in[w, e0]
-    condim = contact_dim_in[cid]
-    active_edges = int(0)
+    state = efc_state_in[worldid, first_row]
+    condim = contact_dim_in[contactid]
     if wp.static(IS_ELLIPTIC):
-      if st == ConstraintState.SATISFIED:
+      if state == ConstraintState.SATISFIED:
         return
+      nrow = condim
     else:
-      ndim = 1 if condim == 1 else 2 * (condim - 1)
-      for edge in range(_MAX_PYRAMID_EDGES):
-        if edge < ndim:
-          row = contact_efc_address_in[cid, edge]
-          if row >= 0 and efc_state_in[w, row] != ConstraintState.SATISFIED:
-            active_edges = active_edges | (1 << edge)
-      if active_edges == 0:
-        return
+      nrow = 1 if condim == 1 else 2 * (condim - 1)
 
-    # Gather spatial velocity (V), acceleration (A), and cotangent (Z) at the contact point.
+    # The friction cone shares one state. Pyramidal edges switch independently.
+    # Gather the forces while checking the active set, before either chain walk.
+    force_ref = vec10()
+    active_edges = int(0)
+    for edge in range(wp.static(max_rows)):
+      if edge < nrow:
+        row = contact_efc_address_in[contactid, edge]
+        if row >= 0 and (wp.static(IS_ELLIPTIC) or efc_state_in[worldid, row] != ConstraintState.SATISFIED):
+          active_edges = active_edges | (1 << edge)
+          force_ref[edge] = efc_force_in[worldid, row]
+    if active_edges == 0:
+      return
+
+    # Gather the motions at the contact point. Projecting V, A and Z in
+    # the contact frame gives J @ qvel, J @ qacc and J @ lambda.
     b0 = body_weldid[geom_bodyid[geom[0]]]
     b1 = body_weldid[geom_bodyid[geom[1]]]
-    p = contact_pos_in[cid]
+    p = contact_pos_in[contactid]
     V = wp.spatial_vector()
     A = wp.spatial_vector()
     Z = wp.spatial_vector()
     d0 = body_dofadr[b0] + body_dofnum[b0] - 1
     d1 = body_dofadr[b1] + body_dofnum[b1] - 1
-    while wp.max(d0, d1) >= 0 and d0 != d1:  # dofs shared by both chains cancel
-      i, side, root, off, column = _contact_dof(body_rootid, subtree_com_in, cdof_in, w, p, b0, b1, d0, d1)
-      h = side * column  # top=angular, bottom=linear (cdof convention)
-      V += h * qvel_in[w, i]
-      A += h * qacc_in[w, i]
-      Z += h * lam[w, i]
-      d0, d1 = constraint._dof_chain_advance(dof_parentid, d0, d1, 1)
+    if wp.static(single_free_base):
+      root = body_rootid[wp.max(b0, b1)]
+      offset0 = p - subtree_com_in[worldid, root]
+      offset1 = offset0
+    else:
+      offset0 = p - subtree_com_in[worldid, body_rootid[b0]]
+      offset1 = p - subtree_com_in[worldid, body_rootid[b1]]
 
-    # Differentiate phi with Warp's generated adjoint.
-    dt = opt_timestep[w % opt_timestep.shape[0]]
-    imp_isq = opt_impratio_invsqrt[w % opt_impratio_invsqrt.shape[0]]
-    model_worldid = w % body_invweight0.shape[0]
+    # Shared DOFs cancel from relative motion. For a single free base
+    # handle its six axes together after walking the two chains.
+    while wp.max(d0, d1) >= wp.static(base_dofs) and d0 != d1:
+      dofid, side, _, column = _contact_dof(cdof_in, worldid, d0, d1, offset0, offset1)
+      h = side * column
+      V += h * qvel_in[worldid, dofid]
+      A += h * qacc_in[worldid, dofid]
+      Z += h * lam[worldid, dofid]
+      d0, d1 = constraint._dof_chain_advance(dof_parentid, d0, d1, 1)
+    if wp.static(single_free_base):
+      # Kinematics normalizes the free joint for rotations. The pullback
+      # needs the original quaternion to differentiate that normalization.
+      qpos_quat = wp.quat(qpos_in[worldid, 3], qpos_in[worldid, 4], qpos_in[worldid, 5], qpos_in[worldid, 6])
+      rotation = wp.normalize(qpos_quat)
+      arm = p - wp.vec3(qpos_in[worldid, 0], qpos_in[worldid, 1], qpos_in[worldid, 2])
+      sign = float(b0 == 0) - float(b1 == 0)
+      base_v, base_a, base_z = wp.spatial_vector(), wp.spatial_vector(), wp.spatial_vector()
+      if sign != 0.0:
+        base_v = _free_motion(qvel_in, worldid, sign, rotation, arm)
+        base_a = _free_motion(qacc_in, worldid, sign, rotation, arm)
+        base_z = _free_motion(lam, worldid, sign, rotation, arm)
+        V += base_v
+        A += base_a
+        Z += base_z
+
+    dt = opt_timestep[worldid % opt_timestep.shape[0]]
+    imp_isq = opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+    model_worldid = worldid % body_invweight0.shape[0]
     invweight = (
       body_invweight0[model_worldid, geom_bodyid[geom[0]]][0] + body_invweight0[model_worldid, geom_bodyid[geom[1]]][0]
     )
-    # Product rule for -J.T @ f: differentiate J with the recorded force, then
-    # differentiate the local force law with its cotangent -J @ lambda.
-    frame = contact_frame_in[cid]
-    friction = contact_friction_in[cid]
-    force_ref = vec10()
-    for i in range(contact_efc_address_in.shape[1]):
-      row = contact_efc_address_in[cid, i]
-      if row >= 0:
-        force_ref[i] = efc_force_in[w, row]
+    # Differentiate -(J @ lambda).T @ f along both paths of the product
+    # rule. The Jacobian path uses the recorded force. The force path
+    # differentiates the local law with cotangent -J @ lambda.
+    frame = contact_frame_in[contactid]
+    friction = contact_friction_in[contactid]
     jacobian_derivatives = wp.grad(contact_jacobian_contract)(frame, friction, Z, force_ref, condim, wp.static(IS_ELLIPTIC))
+    force_bar = jacobian_derivatives[3]  # -J @ lambda
     force_derivatives = wp.grad(contact_force_contract)(
       frame,
       friction,
       V,
       A,
-      efc_pos_in[w, e0] - efc_margin_in[w, e0],
+      efc_pos_in[worldid, first_row] - efc_margin_in[worldid, first_row],
       dt,
       imp_isq,
       invweight,
-      contact_solref_in[cid],
-      contact_solreffriction_in[cid],
-      contact_solimp_in[cid],
+      contact_solref_in[contactid],
+      contact_solreffriction_in[contactid],
+      contact_solimp_in[contactid],
       opt_disableflags,
       condim,
-      st,
+      state,
       active_edges,
-      jacobian_derivatives[3],
+      force_bar,
       wp.static(IS_ELLIPTIC),
     )
     frame_bar = force_derivatives[0] + jacobian_derivatives[0]
     friction_bar = force_derivatives[1] + jacobian_derivatives[1]
-    Vb, Ab, Zb = force_derivatives[2], force_derivatives[3], jacobian_derivatives[2]
-    pos_bar = force_derivatives[4]
-    res_contact_frame_out[cid] = frame_bar
-    res_efc_pos_out[w, e0] = pos_bar
+    V_bar, A_bar, dist_bar = force_derivatives[2], force_derivatives[3], force_derivatives[4]
+    Z_bar = jacobian_derivatives[2]
+    if wp.static(not project):
+      res_contact_frame_out[contactid] = frame_bar
+      res_efc_pos_out[worldid, first_row] = dist_bar
     if wp.static(geom_friction_grad or pair_friction_grad):
       _contact_material_vjp(
         ngeom,
@@ -1142,7 +1425,7 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
         pair_friction,
         nxn_pairid,
         geom,
-        w,
+        worldid,
         friction_bar,
         wp.static(geom_friction_grad),
         wp.static(pair_friction_grad),
@@ -1150,35 +1433,239 @@ def contact_residual(cone_type: int, geom_friction_grad: bool, pair_friction_gra
         pair_friction_grad_out,
       )
 
-    # Reload contact geometry to keep register lifetimes short, then scatter over the same DOFs.
+    # Scatter both paths over the same joint chains. Reload the contact
+    # geometry here to keep register lifetimes short.
     b0 = body_weldid[geom_bodyid[geom[0]]]
     b1 = body_weldid[geom_bodyid[geom[1]]]
-    p = contact_pos_in[cid]
+    p = contact_pos_in[contactid]
+    if wp.static(project):
+      # Changing p changes each linear column by omega x dp. The same
+      # origin is used for both wrenches so COM shifts cancel analytically.
+      point_bar = wp.cross(wp.spatial_bottom(V_bar), wp.spatial_top(V))
+      point_bar += wp.cross(wp.spatial_bottom(A_bar), wp.spatial_top(A))
+      point_bar += wp.cross(wp.spatial_bottom(Z_bar), wp.spatial_top(Z))
+      g0, g1 = geom[0], geom[1]
+      p0, p1 = geom_xpos_in[worldid, g0], geom_xpos_in[worldid, g1]
+      q0, q1 = geom_xquat_in[worldid, g0], geom_xquat_in[worldid, g1]
+      geom_worldid = worldid % geom_size.shape[0]
+      type0, type1 = geom_type[g0], geom_type[g1]
+      wrench0, wrench1 = wp.spatial_vector(), wp.spatial_vector()
+      for k in range(wp.static(len(pairs))):
+        if type0 == wp.static(pairs[k][0]) and type1 == wp.static(pairs[k][1]):
+          dp0, dq0, dp1, dq1 = collision_primitive_bwd.primitive_vjp(
+            p0,
+            q0,
+            p1,
+            q1,
+            geom_size[geom_worldid, g0],
+            geom_size[geom_worldid, g1],
+            wp.static(pairs[k][0]),
+            wp.static(pairs[k][1]),
+            contact_geomcollisionid_in[contactid],
+            p,
+            contact_dist_in[contactid],
+            frame,
+            contact_includemargin_in[contactid],
+            point_bar,
+            dist_bar,
+            frame_bar,
+          )
+          wrench0 = smooth.transform_force(dp0, math_bwd.adj_quat_rotation(q0, dq0), p - p0)
+          wrench1 = smooth.transform_force(dp1, math_bwd.adj_quat_rotation(q1, dq1), p - p1)
+      if wp.static(single_free_base):
+        _project_free_base(
+          dof_parentid,
+          qvel_in,
+          qacc_in,
+          cdof_in,
+          lam,
+          worldid,
+          body_dofadr[b0] + body_dofnum[b0] - 1,
+          body_dofadr[b1] + body_dofnum[b1] - 1,
+          offset0,
+          qpos_quat,
+          rotation,
+          arm,
+          sign,
+          wp.spatial_top(base_v),
+          wp.spatial_top(base_a),
+          wp.spatial_top(base_z),
+          wrench0,
+          wrench1,
+          V_bar,
+          A_bar,
+          Z_bar,
+          res_qpos_out,
+          res_qvel_out,
+        )
+      else:
+        _project_contact(
+          jnt_type,
+          jnt_qposadr,
+          jnt_dofadr,
+          dof_jntid,
+          dof_parentid,
+          qpos_in,
+          qvel_in,
+          qacc_in,
+          cdof_in,
+          lam,
+          worldid,
+          body_dofadr[b0] + body_dofnum[b0] - 1,
+          body_dofadr[b1] + body_dofnum[b1] - 1,
+          offset0,
+          offset1,
+          wrench0,
+          wrench1,
+          V_bar,
+          A_bar,
+          Z_bar,
+          res_qpos_out,
+          res_qvel_out,
+        )
+      return
     root0, root1 = body_rootid[b0], body_rootid[b1]
     offset0_bar, offset1_bar = wp.vec3(), wp.vec3()
     d0 = body_dofadr[b0] + body_dofnum[b0] - 1
     d1 = body_dofadr[b1] + body_dofnum[b1] - 1
     while wp.max(d0, d1) >= 0 and d0 != d1:
-      i, side, root, off, column = _contact_dof(body_rootid, subtree_com_in, cdof_in, w, p, b0, b1, d0, d1)
-      a = wp.spatial_top(column)
+      dofid, side, offset, column = _contact_dof(cdof_in, worldid, d0, d1, offset0, offset1)
+      angular = wp.spatial_top(column)
       h = side * column
-      # dphi/dqvel_i = h_i*Vbar
-      wp.atomic_add(res_qvel_out, w, i, wp.dot(h, Vb))  # kernel_analyzer: ignore[atomic]
-      G = side * (qvel_in[w, i] * Vb + qacc_in[w, i] * Ab + lam[w, i] * Zb)  # cotangent on raw jac column
-      Ga = wp.spatial_top(G)
-      Gl = wp.spatial_bottom(G)
-      wp.atomic_add(res_cdof_out, w, i, wp.spatial_vector(Ga + wp.cross(off, Gl), Gl))  # kernel_analyzer: ignore[atomic]
+      wp.atomic_add(res_qvel_out, worldid, dofid, wp.dot(h, V_bar))
+      column_bar = side * (qvel_in[worldid, dofid] * V_bar + qacc_in[worldid, dofid] * A_bar + lam[worldid, dofid] * Z_bar)
+      angular_bar = wp.spatial_top(column_bar)
+      linear_bar = wp.spatial_bottom(column_bar)
+      wp.atomic_add(res_cdof_out, worldid, dofid, wp.spatial_vector(angular_bar + wp.cross(offset, linear_bar), linear_bar))
       # For offset = p - com, each root receives the opposite of its contribution to p.
-      offset_bar = wp.cross(Gl, a)
-      if root == root0:
+      offset_bar = wp.cross(linear_bar, angular)
+      if d0 > d1 or root0 == root1:
         offset0_bar += offset_bar
       else:
         offset1_bar += offset_bar
       d0, d1 = constraint._dof_chain_advance(dof_parentid, d0, d1, 1)
     if root0 != 0:
-      wp.atomic_sub(res_subtree_com_out, w, root0, offset0_bar)  # kernel_analyzer: ignore[atomic]
+      wp.atomic_sub(res_subtree_com_out, worldid, root0, offset0_bar)
     if root1 != 0 and root1 != root0:
-      wp.atomic_sub(res_subtree_com_out, w, root1, offset1_bar)  # kernel_analyzer: ignore[atomic]
-    res_contact_pos_out[cid] = offset0_bar + offset1_bar
+      wp.atomic_sub(res_subtree_com_out, worldid, root1, offset1_bar)
+    res_contact_pos_out[contactid] = offset0_bar + offset1_bar
 
   return kernel
+
+
+@event_scope
+def _contact_backward(m: Model, d: Data, bc: BackwardContext):
+  """Accumulate contact derivatives directly or through the geometry pose gradients."""
+  project = use_contact_projection(m, d)
+  if not project:
+    bc.adj_subtree_com.zero_()
+    bc.adj_cdof.zero_()
+
+  # Five excess DOFs and one extra position identify one free joint
+  # with only hinge and slide descendants. Otherwise walk both joint chains.
+  single_free_base = project and m.ntree == 1 and m.nv - m.njnt == 5 and m.nq - m.nv == 1
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  wp.launch(
+    _contact_residual(
+      int(m.opt.cone),
+      m.geom_friction.requires_grad,
+      m.pair_friction.requires_grad,
+      project,
+      collision_primitive_bwd.primitive_pairs(m) if project else (),
+      single_free_base,
+      int(m.nmaxpyramid if m.opt.cone == ConeType.PYRAMIDAL else m.nmaxcondim),
+      m.nq if det_atomics else 0,
+      det_atomics,
+    ),
+    dim=d.naconmax,
+    # A warp per block spreads sparse contact batches across more SMs.
+    block_dim=32,
+    inputs=[
+      m.ngeom,
+      m.opt.timestep,
+      m.opt.disableflags,
+      m.opt.impratio_invsqrt,
+      m.body_rootid,
+      m.body_weldid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.body_invweight0,
+      m.jnt_type,
+      m.jnt_qposadr,
+      m.jnt_dofadr,
+      m.dof_jntid,
+      m.dof_parentid,
+      m.geom_type,
+      m.geom_bodyid,
+      m.geom_priority,
+      m.geom_size,
+      m.geom_friction,
+      m.pair_friction,
+      m.nxn_pairid,
+      d.qpos,
+      d.qvel,
+      d.qacc,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.subtree_com,
+      d.cdof,
+      d.contact.dist,
+      d.contact.pos,
+      d.contact.frame,
+      d.contact.includemargin,
+      d.contact.friction,
+      d.contact.solref,
+      d.contact.solreffriction,
+      d.contact.solimp,
+      d.contact.dim,
+      d.contact.geom,
+      d.contact.efc_address,
+      d.contact.worldid,
+      d.contact.geomcollisionid,
+      d.efc.pos,
+      d.efc.margin,
+      d.efc.force,
+      d.efc.state,
+      d.nacon,
+      bc.lam,
+    ],
+    outputs=[
+      bc.res_qpos if project else None,
+      bc.res_qvel,
+      bc.adj_cdof,
+      bc.adj_subtree_com,
+      bc.adj_contact_pos,
+      bc.adj_contact_frame,
+      bc.adj_efc_pos,
+      m.geom_friction.grad,
+      m.pair_friction.grad,
+    ],
+  )
+
+  if not project:
+    if m.nflex:
+      collision_flex_bwd.residual(m, d, bc.lam, bc)
+    collision_primitive_bwd.contact_qpos_vjp(
+      m,
+      d,
+      d.qpos,
+      bc.adj_contact_pos,
+      bc.adj_contact_frame,
+      bc.adj_efc_pos,
+      bc.adj_subtree_com,
+      bc.adj_cdof,
+      bc.res_qpos,
+      bc,
+      from_contact_jacobian=True,
+    )
+    if m.nmocap:
+      smooth_bwd.kinematics_mocap_backward(m, d, bc, contact=True)
+
+
+def constraint_backward(m: Model, d: Data, bc: BackwardContext):
+  """Contract constraint forces with the implicit multiplier at the recorded acceleration."""
+  if bc.solver_ctx is None:
+    return
+  if d.naconmax:
+    _contact_backward(m, d, bc)
+  _noncontact_backward(m, d, bc)

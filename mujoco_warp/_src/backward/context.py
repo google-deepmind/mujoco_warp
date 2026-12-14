@@ -350,9 +350,6 @@ def _reset_backward_context(m: Model, d: Data, bc: BackwardContext):
   bc.res_flexvert_xpos.zero_()
   if m.body_freeadr.size:
     bc.adj_dof.zero_()
-  if d.njmax and d.naconmax:
-    bc.adj_subtree_com.zero_()
-    bc.adj_cdof.zero_()
 
 
 def _assert_step_supported(m: Model):
@@ -395,101 +392,6 @@ def _assert_step_supported(m: Model):
       raise NotImplementedError(f"adjoint.step_backward does not support the {name} callback")
 
 
-def _residual_contact(
-  m: Model,
-  d: Data,
-  d_bwd: Data,
-  lam: wp.array,
-  res_qvel: wp.array,
-  bc: BackwardContext,
-):
-  """Accumulates contact residual VJPs without staging per-contact spatial adjoints."""
-  wp.launch(
-    constraint_bwd.contact_residual(int(m.opt.cone), m.geom_friction.requires_grad, m.pair_friction.requires_grad),
-    dim=d_bwd.naconmax,
-    # A warp per block spreads sparse contact batches across more SMs.
-    block_dim=32,
-    inputs=[
-      m.ngeom,
-      m.opt.timestep,
-      m.opt.disableflags,
-      m.opt.impratio_invsqrt,
-      m.body_rootid,
-      m.body_weldid,
-      m.body_dofnum,
-      m.body_dofadr,
-      m.body_invweight0,
-      m.dof_parentid,
-      m.geom_bodyid,
-      m.geom_priority,
-      m.geom_friction,
-      m.pair_friction,
-      m.nxn_pairid,
-      d.qvel,
-      d_bwd.qacc,
-      d_bwd.subtree_com,
-      d_bwd.cdof,
-      d_bwd.contact.pos,
-      d_bwd.contact.frame,
-      d_bwd.contact.friction,
-      d_bwd.contact.solref,
-      d_bwd.contact.solreffriction,
-      d_bwd.contact.solimp,
-      d_bwd.contact.dim,
-      d_bwd.contact.geom,
-      d_bwd.contact.efc_address,
-      d_bwd.contact.worldid,
-      d_bwd.efc.pos,
-      d_bwd.efc.margin,
-      d_bwd.efc.force,
-      d_bwd.efc.state,
-      d_bwd.nacon,
-      lam,
-    ],
-    outputs=[
-      res_qvel,
-      bc.adj_cdof,
-      bc.adj_subtree_com,
-      bc.adj_contact_pos,
-      bc.adj_contact_frame,
-      bc.adj_efc_pos,
-      m.geom_friction.grad,
-      m.pair_friction.grad,
-    ],
-  )
-
-
-@event_scope
-def contact_constraint_backward(
-  m: Model,
-  d: Data,
-  d_bwd: Data,
-  lam: wp.array,
-  res_qpos: wp.array,
-  res_qvel: wp.array,
-  bc: BackwardContext,
-):
-  """Accumulates the contact residual VJP in input position and velocity space."""
-  _residual_contact(m, d, d_bwd, lam, res_qvel, bc)
-  if m.nflex:
-    collision_flex_bwd.residual(m, d_bwd, lam, bc)
-  collision_primitive_bwd.contact_qpos_vjp(
-    m,
-    d_bwd,
-    d.qpos,
-    bc.adj_contact_pos,
-    bc.adj_contact_frame,
-    bc.adj_efc_pos,
-    bc.adj_subtree_com,
-    bc.adj_cdof,
-    res_qpos,
-    bc,
-    from_contact_jacobian=True,
-  )
-  if d.mocap_pos.grad is not None or d.mocap_quat.grad is not None:
-    smooth_bwd.kinematics_mocap_backward(m, d_bwd, bc, contact=True)
-
-
 @event_scope
 def smooth_params_backward(m: Model, d: Data, d_bwd: Data, lam: wp.array, bc: BackwardContext):
   """Accumulates smooth Model parameter gradients."""
@@ -524,10 +426,7 @@ def _forward_backward_ift(m: Model, d: Data, d_out: Data, d_bwd: Data, adj_qacc:
   """Differentiates forward dynamics at the converged acceleration."""
   solver_bwd.solve_backward(m, d_bwd, adj_qacc, bc)
   lam = bc.lam
-  if bc.solver_ctx is not None:
-    if d_bwd.naconmax:
-      contact_constraint_backward(m, d, d_bwd, lam, bc.res_qpos, bc.res_qvel, bc)
-    constraint_bwd.noncontact_backward(m, d_bwd, bc)
+  constraint_bwd.constraint_backward(m, d_bwd, bc)
   forward_bwd.smooth_qvel_backward(
     m, d, d_bwd, lam, bc.adj_qvel, bc, copied_wrench_grad=_copied_grad(d.xfrc_applied, d_out.xfrc_applied)
   )
@@ -732,8 +631,6 @@ def step_backward_scratch(m: Model, d: Data, d_out: Data, bc: BackwardContext, *
     qvel=d.qvel,
     act=d.act,
     ctrl=d.ctrl,
-    mocap_pos=d.mocap_pos,
-    mocap_quat=d.mocap_quat,
     efc=dataclasses.replace(d_out.efc, force=bc.efc_force, state=bc.efc_state),
     **(bc.scratch if replay else {}),
   )

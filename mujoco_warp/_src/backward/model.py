@@ -19,12 +19,10 @@ import warp as wp
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward.types import BackwardContext
-from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import Model
-from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec10
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
@@ -90,37 +88,6 @@ def _inertia_vjp(body_mass_grad: bool, body_inertia_grad: bool, body_ipos_grad: 
 
 
 # Contact friction.
-
-
-@wp.func
-def geom_friction_vjp(
-  # Model:
-  geom_priority: wp.array[int],
-  geom_friction: wp.array2d[wp.vec3],
-  # In:
-  geom: wp.vec2i,
-  worldid: int,
-  friction_bar: vec5,
-) -> tuple[wp.vec3, wp.vec3]:
-  """Returns both geoms' friction gradients for a contact friction cotangent, with the IFT sign."""
-  geom1 = geom[0]
-  geom2 = geom[1]
-  geom_friction_bar = wp.vec3(friction_bar[0] + friction_bar[1], friction_bar[2], friction_bar[3] + friction_bar[4])
-  model_worldid = worldid % geom_friction.shape[0]
-  priority1 = geom_priority[geom1]
-  priority2 = geom_priority[geom2]
-  friction1 = geom_friction[model_worldid, geom1]
-  friction2 = geom_friction[model_worldid, geom2]
-  grad1 = wp.vec3(0.0)
-  grad2 = wp.vec3(0.0)
-  for i in range(3):
-    if priority1 > priority2 or (priority1 == priority2 and friction1[i] >= friction2[i]):
-      if friction1[i] > MJ_MINMU:
-        grad1[i] = geom_friction_bar[i]
-    else:
-      if friction2[i] > MJ_MINMU:
-        grad2[i] = geom_friction_bar[i]
-  return -grad1, -grad2
 
 
 # Local smooth parameters.

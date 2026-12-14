@@ -501,16 +501,21 @@ def _convex_contract(
   return wp.dot(pos + pos0, pos_bar) + dist * dist_bar + wp.ddot(frame, frame_bar)
 
 
-def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = None) -> CollisionBackwardContext | None:
-  """Creates shared feature-recovery scratch for convex rigid and flex contacts."""
+def convex_pairs(m: Model) -> tuple:
+  """Return the model's convex pairs, including heightfields and any box-box CCD."""
   pair_counts = m.geom_pair_type_count
-  pairs = [
+  return tuple(
     pair
     for pair, kind in MJ_COLLISION_TABLE.items()
     if kind == CollisionType.CONVEX
     and pair_counts[upper_trid_index(len(GeomType), pair[0].value, pair[1].value)]
     and not (pair == (GeomType.BOX, GeomType.BOX) and m.opt.disableflags & DisableBit.NATIVECCD)
-  ]
+  )
+
+
+def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = None) -> CollisionBackwardContext | None:
+  """Creates shared feature-recovery scratch for convex rigid and flex contacts."""
+  pairs = convex_pairs(m)
   needs_flex_probe = bool(
     m.nflex and (m.has_3d_flex or m.has_flex_selfcollide or m.nflex > 1 or m.nmesh or m.has_ellipsoid_geom)
   )
