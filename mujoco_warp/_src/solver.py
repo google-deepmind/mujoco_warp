@@ -1576,7 +1576,7 @@ def linesearch_iterative_kernel_func(
 
               mu2 = mu * mu
               efcid2 = contact_efc_address_in[conid, 2]
-              ctx_quad_out[rw, efcid2] = wp.vec3(u_par, v_norm, efc_D / (mu2 * (1.0 + mu2)))
+              ctx_quad_out[rw, efcid2] = wp.vec3(u_par, v_norm, math.safe_div(efc_D, mu2 * (1.0 + mu2)))
 
       tile_sync()  # ensure all quads are written before reading
 
