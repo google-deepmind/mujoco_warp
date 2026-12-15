@@ -2187,6 +2187,93 @@ class GJKTest(parameterized.TestCase):
         self.assertEqual(ncon, expected_ncon, f"pair=({g1}, {g2})")
         np.testing.assert_allclose(dists_out.numpy()[:ncon], expected_dist, atol=1e-5)
 
+  def test_edge_clip(self):
+    """Test _edge_clip handles 2-vertex segments without duplicate contacts."""
+    from mujoco_warp._src.collision_gjk import _edge_clip  # pylint: disable=g-import-not-at-top
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _clip_edge_kernel(
+      # In:
+      face1_in: wp.array[wp.vec3],
+      nface1_in: int,
+      face2_in: wp.array[wp.vec3],
+      n_in: wp.vec3,
+      dir_in: wp.vec3,
+      margin_in: float,
+      # Out:
+      ncon_out: wp.array[int],
+      w1_out: wp.array[wp.vec3],
+      dist_out: wp.array[float],
+    ):
+      ncon, w1, _, d = _edge_clip(face1_in, nface1_in, face2_in, n_in, dir_in, margin_in)
+      ncon_out[0] = ncon
+      for i in range(ncon):
+        w1_out[i] = w1[i]
+        dist_out[i] = d[i]
+
+    # Square face in XY plane (z = 0), CW winding for inward edge plane normals.
+    face1 = wp.array(
+      [
+        wp.vec3(-1.0, -1.0, 0.0),
+        wp.vec3(-1.0, 1.0, 0.0),
+        wp.vec3(1.0, 1.0, 0.0),
+        wp.vec3(1.0, -1.0, 0.0),
+      ],
+      dtype=wp.vec3,
+    )
+    ncon_arr = wp.empty(1, dtype=int)
+    w1_arr = wp.empty(4, dtype=wp.vec3)
+    dist_arr = wp.empty(4, dtype=float)
+    n = wp.vec3(0.0, 0.0, 1.0)
+    wdir = wp.vec3(0.0, 0.0, -1.0)
+
+    def _run(a, b, nface1=4):
+      face2 = wp.array([wp.vec3(*a), wp.vec3(*b)], dtype=wp.vec3)
+      ncon_arr.fill_(-1)
+      w1_arr.fill_(wp.vec3(wp.inf, wp.inf, wp.inf))
+      dist_arr.fill_(wp.inf)
+      wp.launch(
+        _clip_edge_kernel,
+        dim=1,
+        inputs=[face1, nface1, face2, n, wdir, 0.0],
+        outputs=[ncon_arr, w1_arr, dist_arr],
+      )
+      k = int(ncon_arr.numpy()[0])
+      return k, w1_arr.numpy()[:k], dist_arr.numpy()[:k]
+
+    # flat segment clipped across the square -> 2 distinct endpoints in C order
+    k, w1, d = _run((-2.0, 0.0, -0.01), (2.0, 0.0, -0.01))
+    self.assertEqual(k, 2)
+    np.testing.assert_allclose(w1[0], [-1.0, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(w1[1], [1.0, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(d, [-0.01, -0.01], atol=1e-5)
+
+    # tilted segment where only p0 <= margin -> 1 contact
+    k, w1, d = _run((-2.0, 0.0, -0.03), (0.0, 0.0, 0.01))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [-1.0, 0.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # tilted segment where only p1 <= margin -> 1 contact
+    k, w1, d = _run((0.0, 0.0, 0.01), (2.0, 0.0, -0.03))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [1.0, 0.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # diagonal segment tangent to a single corner (1, 1) -> collapsed to 1 contact
+    k, w1, d = _run((0.0, 2.0, -0.01), (2.0, 0.0, -0.01))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [1.0, 1.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # segment entirely outside the square -> 0 contacts
+    k, _, _ = _run((2.0, -1.0, -0.01), (2.0, 1.0, -0.01))
+    self.assertEqual(k, 0)
+
+    # degenerate clipping face (nface1 < 3) -> 0 contacts
+    k, _, _ = _run((-2.0, 0.0, -0.01), (2.0, 0.0, -0.01), nface1=2)
+    self.assertEqual(k, 0)
+
   # slab whose top and bottom center vertices (8, 9) are offset by 1e-5, so they are interior to the
   # merged top and bottom polygons; a dummy mesh before it gives non-zero mesh addresses
   _DOMED_SLAB = """
