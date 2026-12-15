@@ -1512,6 +1512,68 @@ class SensorTest(parameterized.TestCase):
     _assert_eq(d.sensordata.numpy(), expected, "sensordata contacts enabled again")
     self.assertGreater(d.nacon.numpy()[0], 0)
 
+  @parameterized.parameters(
+    """
+    <mujoco>
+      <worldbody>
+        <geom name="b0" type="box" size=".1 .1 .1"/>
+        <geom name="b1" type="box" size=".1 .1 .1" pos="0 0 .18"/>
+        <geom name="s0" size=".1" pos="2 0 0"/>
+        <geom name="s1" size=".1" pos="2 0 .5"/>
+      </worldbody>
+      <sensor>
+        <distance geom1="b0" geom2="b1" cutoff="2"/>
+        <distance geom1="s0" geom2="s1" cutoff="2"/>
+      </sensor>
+    </mujoco>
+    """,
+    """
+    <mujoco>
+      <asset>
+        <hfield name="hf" nrow="8" ncol="8" size="1 1 .1 .1"/>
+      </asset>
+      <worldbody>
+        <geom type="hfield" hfield="hf"/>
+        <body name="box" pos="0 0 .08">
+          <geom type="box" size=".3 .3 .1"/>
+        </body>
+        <body pos="5 0 0">
+          <geom name="s0" size=".1"/>
+        </body>
+        <body pos="5 0 .5">
+          <geom name="s1" size=".1"/>
+        </body>
+      </worldbody>
+      <sensor>
+        <distance body1="world" body2="box" cutoff="2"/>
+        <distance geom1="s0" geom2="s1" cutoff="2"/>
+      </sensor>
+    </mujoco>
+    """,
+    """
+    <mujoco>
+      <worldbody>
+        <geom name="p0" type="plane" size="1 1 .01"/>
+        <geom name="p1" type="plane" size="1 1 .01" pos="0 0 1" euler="180 0 0"/>
+      </worldbody>
+      <sensor>
+        <distance geom1="p0" geom2="p1" cutoff="2"/>
+      </sensor>
+    </mujoco>
+    """,
+  )
+  def test_sensor_collision_contacts_disabled_scratch_capacity(self, xml):
+    """Scratch capacity fits multicontact pairs without MULTICCD and handles empty capacity."""
+    _, mjd, m, d = test_data.fixture(
+      xml=xml,
+      overrides={"opt.disableflags": DisableBit.CONTACT | DisableBit.MULTICCD},
+      nconmax=0,
+    )
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+    self.assertEqual(d.nacon.numpy()[0], 0)
+
   def test_sensor_collision_contacts_disabled_skips_contactfilter(self):
     """With contacts disabled, collision sensors do not invoke the contact filter callback."""
     mjm, mjd, m, d = test_data.fixture(xml=self._CONTACTS_DISABLED_XML, overrides={"opt.disableflags": DisableBit.CONTACT})
@@ -1591,11 +1653,16 @@ class SensorTest(parameterized.TestCase):
             <freejoint/>
             <geom name="box" type="box" size=".1 .2 .1"/>
           </body>
+          <body pos=".5 .2 1.0">
+            <freejoint/>
+            <geom name="box2" type="box" size=".1 .1 .1"/>
+          </body>
         </worldbody>
         <sensor>
           <distance geom1="sphere" geom2="box" cutoff="2"/>
+          <distance geom1="box" geom2="box2" cutoff="2"/>
           <normal geom1="plane" geom2="box" cutoff="2"/>
-          <fromto geom1="sphere" geom2="plane" cutoff="2" interval=".01"/>
+          <fromto geom1="sphere" geom2="plane" cutoff="2" interval=".01" nsample="3"/>
           <distance geom1="plane" geom2="sphere" cutoff="2" delay=".004" nsample="3"/>
         </sensor>
       </mujoco>
@@ -1604,7 +1671,8 @@ class SensorTest(parameterized.TestCase):
       nconmax=0,
     )
 
-    nstep = 5
+    # the 6th step at the default .002 timestep re-samples the .01 interval sensor
+    nstep = 6
     with wp.ScopedCapture() as capture:
       mjw.step(m, d)
     for _ in range(nstep):

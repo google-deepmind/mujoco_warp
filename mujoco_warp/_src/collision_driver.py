@@ -1659,9 +1659,11 @@ def _sensor_collision_counts(m: Model, convex_pairs: list[tuple[GeomType, GeomTy
       if (g1, g2) in primitive_pairs:
         max_con += count * _PRIMITIVE_MAX_CONTACTS[(g1, g2)]
       elif (g1, g2) in convex_pairs:
-        # height fields are not supported in collision sensors
         ccd_count += count
-        max_con += count * (4 if multiccd else 1)
+        # box-box always uses multiccd and the height field collider writes up to 4 contacts
+        # (a body-specified sensor can pair a height field), whatever DisableBit.MULTICCD says
+        multicontact = multiccd or g1 == GeomType.HFIELD or (g1, g2) == (GeomType.BOX, GeomType.BOX)
+        max_con += count * (4 if multicontact else 1)
       elif GeomType.SDF in (g1, g2):
         has_sdf = True
         max_con += count * m.opt.sdf_initpoints
