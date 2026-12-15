@@ -342,6 +342,8 @@ IPC_FLEX_ERRORS = (
   "IPC mode: flex has free vertices under a jointed body; pin them or attach the flex to a static body",
   "IPC mode: flex is pinned to a body whose chain moves on a joint that is not a slide; "
   "pin flexes to static bodies or to bodies on slide joints only",
+  "IPC mode: interpolated 2D flexes are not supported",
+  "IPC mode: flex adhesion is not supported",
 )
 
 

@@ -1689,12 +1689,10 @@ def _gjk_pair_evaluator(
       if not needs_epa and (dist < gap or is_collision_sensor) and dist < 0.0 and gjk_result.dim > 0:
         has_poly = True
         if wp.static(geomtype1 == GeomType.MESH):
-          dataid1 = geom_dataid[worldid % geom_dataid.shape[0], geoms[0]]
-          if dataid1 < 0 or mesh_polyadr[dataid1] < 0:
+          if geom1.mesh_polyadr < 0:
             has_poly = False
         if wp.static(geomtype2 == GeomType.MESH):
-          dataid2 = geom_dataid[worldid % geom_dataid.shape[0], geoms[1]]
-          if dataid2 < 0 or mesh_polyadr[dataid2] < 0:
+          if geom2.mesh_polyadr < 0:
             has_poly = False
         if has_poly:
           needs_stage2 = True
@@ -2947,6 +2945,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
 
   if use_split:
     ctx.nepa.zero_()
+    split_use_extrema = use_extrema and any(g1 == GeomType.MESH or g2 == GeomType.MESH for g1, g2, _ in convex_types)
     gjk_k = _gjk_kernel_builder(
       m.opt.ccd_iterations,
       use_multiccd,
@@ -2954,7 +2953,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       int(m.opt.warn_overflow),
       convex_types,
       use_packed,
-      use_extrema,
+      split_use_extrema,
     )
     gjk_grid = ccd_grid_size(gjk_k, d.naconmax, device)
     if use_packed:
@@ -3055,7 +3054,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       m.block_dim.convex_ccd,
       int(m.opt.warn_overflow),
       convex_types,
-      use_extrema,
+      split_use_extrema,
     )
     epa_grid = min(ccd_grid_size(epa_k, d.naccdmax, device), ctx.epa_vert.shape[0])
     wp.launch(
@@ -3166,6 +3165,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   # 1-stage fused path: single packed launch when use_packed, else direct per-pair-type launch
   launch_batches = (convex_types,) if use_packed else tuple((pt,) for pt in convex_types)
   for pair_types in launch_batches:
+    pair_has_mesh = any(g1 == GeomType.MESH or g2 == GeomType.MESH for g1, g2, _ in pair_types)
     ccd_k = ccd_kernel_builder(
       m.opt.ccd_iterations,
       epa_iterations,
@@ -3174,7 +3174,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       int(m.opt.warn_overflow),
       pair_types,
       use_packed,
-      use_extrema,
+      use_extrema and pair_has_mesh,
     )
     ccd_grid = ccd_grid_size(ccd_k, d.naconmax, device)
     if use_packed:

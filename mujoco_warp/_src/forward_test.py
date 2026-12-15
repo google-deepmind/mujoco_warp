@@ -1903,6 +1903,7 @@ class ForwardTest(parameterized.TestCase):
   )
   def test_run_qacc_smooth(self, overrides, graph_conditional):
     """Tests run_qacc_smooth option in forward and captured steps."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
     if (overrides.get("opt.enableflags", 0) & EnableBit.PRIMALNOSLIP) and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(

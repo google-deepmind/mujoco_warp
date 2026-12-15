@@ -563,6 +563,50 @@ class IpcTest(parameterized.TestCase):
     ):
       mjw.forward(m_pin_hinge, d_pin_hinge)
 
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if util_pkg.check_version("mujoco>=4.1.1"):
+      # Interpolated 2D shell cages and flex adhesion are rejected at put_model and on toggle.
+      for xml, msg in (
+        (
+          """
+          <mujoco>
+            <option integrator="discrete"/>
+            <worldbody>
+              <flexcomp name="shell" type="ellipsoid" count="5 5 5" cellcount="2 2 2"
+                        spacing="0.04 0.04 0.04" dof="trilinear">
+                <elasticity young="1e4" poisson="0.3" elastic2d="both" thickness="0.01"/>
+                <contact selfcollide="auto"/>
+              </flexcomp>
+            </worldbody>
+          </mujoco>
+          """,
+          "IPC mode: interpolated 2D flexes are not supported",
+        ),
+        (
+          """
+          <mujoco>
+            <option integrator="discrete"/>
+            <worldbody>
+              <flexcomp name="tape" count="2 2 1" spacing="0.04 0.04 1" radius="0.004" mass="0.05">
+                <elasticity young="1e3"/>
+                <contact adhesion="100" gap="0.005"/>
+              </flexcomp>
+            </worldbody>
+          </mujoco>
+          """,
+          "IPC mode: flex adhesion is not supported",
+        ),
+      ):
+        mjm_u = mujoco.MjModel.from_xml_string(xml)
+        m_u = mjw.put_model(mjm_u)
+        d_u = mjw.make_data(mjm_u)
+        m_u.opt.enableflags |= mjw.EnableBit.IPC
+        with self.assertRaisesRegex(NotImplementedError, msg):
+          mjw.forward(m_u, d_u)
+        mjm_u.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_IPC
+        with self.assertRaisesRegex(NotImplementedError, msg):
+          mjw.put_model(mjm_u)
+
   @parameterized.parameters(1, 2)
   def test_native_rows_excluded_for_ipc_pairs(self, nworld):
     _, _, m, d = test_data.fixture(

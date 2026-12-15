@@ -2880,6 +2880,7 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_bend_only_with_1d_rod(self, nworld):
@@ -3089,6 +3090,7 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(efm_c[0], efm_c[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_curved_shell_general_csr(self, nworld):

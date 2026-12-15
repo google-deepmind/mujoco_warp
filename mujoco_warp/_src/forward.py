@@ -145,8 +145,11 @@ def check_discrete(m: Model):
       raise ValueError("flag ipc requires solver='Newton' or 'CG'")
     if m.opt.enableflags & EnableBit.SLEEP:
       raise ValueError("flag ipc does not support flag sleep")
+    if m.ncap > 0:
+      raise NotImplementedError("IPC is not supported with capstan friction.")
     if m.ipc_flex_error:
-      raise ValueError(IPC_FLEX_ERRORS[m.ipc_flex_error])
+      exc = NotImplementedError if m.ipc_flex_error >= 3 else ValueError
+      raise exc(IPC_FLEX_ERRORS[m.ipc_flex_error])
   if m.opt.integrator != IntegratorType.DISCRETE:
     if m.has_flex_snh:
       raise ValueError("stable Neo-Hookean elasticity requires integrator='discrete'")

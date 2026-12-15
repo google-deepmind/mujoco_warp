@@ -5016,7 +5016,7 @@ class SolverSleepTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
     mjw.forward(m, d)
-    # Ensure passive flex contacts are active so efm_con tile marking is exercised
+    # Ensure flex contacts are active
     self.assertGreater(d.nacon.numpy()[0], 0)
 
     # Build assembled discrete Hessian and compare structural vs value-detected tile masks
@@ -5049,13 +5049,29 @@ class SolverSleepTest(parameterized.TestCase):
       inputs=[m.dof_treeid, m.M_colind, m.M_hinit_i, m.h_perm, d.qH, d.tree_awake, done],
       outputs=[ctx.h],
     )
-    solver._add_discrete_metric_h(m, d, ctx.h, done)
+    # Synthetic rank-1 efm_con rows exercise _add_flexcon_metric_dense and
+    # _mark_h_tile_pattern_efm_con (including h_perm and con_stride > 1) across distinct tiles.
+    con_dof = wp.array(np.tile([[0, 3, m.nv - 7], [0, 0, 0]], (nworld, 1)), dtype=int)
+    con_val = wp.array(np.tile([[1.0, -0.5, 0.75], [0.0, 0.0, 0.0]], (nworld, 1)), dtype=float)
+    con_scale = wp.array(np.tile([10.0, 0.0], nworld), dtype=float)
+    con_nnz = wp.array(np.tile([3, 0], nworld), dtype=int)
+    con_worldid = wp.array(np.arange(nworld, dtype=np.int32), dtype=int)
+    con_count = wp.array([nworld], dtype=int)
+    efm_con = (con_dof, con_val, con_scale, None, con_nnz, 2, 3, con_worldid, con_count)
+    solver._add_discrete_metric_h(m, d, ctx.h, done, efm_con=efm_con)
+    h_perm_np = m.h_perm.numpy()
+    p0 = int(h_perm_np[0]) if permuted else 0
+    p2 = int(h_perm_np[m.nv - 7]) if permuted else m.nv - 7
+    self.assertNotEqual(p0 // m.M_tile_size, p2 // m.M_tile_size)
+    np.testing.assert_allclose(ctx.h.numpy()[:, min(p0, p2), max(p0, p2)], 7.5, atol=1e-6)
 
     # Structural masks (h_tile_nz=None) vs value-detected masks (h_tile_nz allocated)
     s_row = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     s_col = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     s_diag = wp.zeros((nworld, ntiles), dtype=int)
-    solver._symbolic_cholesky_sparse_tiles(m, d, done, ctx.h, None, s_row, s_col, s_diag, permuted=permuted, include_efc=False)
+    solver._symbolic_cholesky_sparse_tiles(
+      m, d, done, ctx.h, None, s_row, s_col, s_diag, efm_con=efm_con, permuted=permuted, include_efc=False
+    )
     v_nz = wp.zeros((nworld, ntiles, ntiles), dtype=int)
     v_row = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     v_col = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)

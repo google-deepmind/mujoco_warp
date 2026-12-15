@@ -2592,11 +2592,8 @@ class SleepTest(parameterized.TestCase):
 
   # TODO(team): remove version check once mujoco >= 4.1.1 is required
   @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
-  def test_capstan_cone_hessian_compact_dense(self):
-    """Dense compact Newton maps the capstan cone Hessian to compact dofs.
-
-    Exercises the case where a lower tree sleeps.
-    """
+  def test_capstan_cone_hessian_sleeping_dense(self):
+    """Dense Newton assembles the capstan cone Hessian when a lower tree sleeps."""
     arm = """
       <body pos="-1 0 0">
         <joint axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
@@ -2937,14 +2934,14 @@ class WakeTest(parameterized.TestCase):
     self.assertTrue(awake[0, :8].all())
     self.assertFalse(awake[1, 2:].any())
 
-  def _fake_contact(self, d, g0, g1):
+  def _fake_contact(self, d, g0, g1, contact_type=int(types.ContactType.CONSTRAINT)):
     d.nacon = wp.array([1], dtype=int)
     geom = d.contact.geom.numpy()
     geom[0] = (g0, g1)
     d.contact.geom = wp.array(geom, dtype=wp.vec2i)
     d.contact.worldid = wp.array(np.zeros(d.naconmax, dtype=int), dtype=int)
     ctype = d.contact.type.numpy()
-    ctype[0] = int(types.ContactType.CONSTRAINT)
+    ctype[0] = contact_type
     d.contact.type = wp.array(ctype, dtype=int)
 
   def _set_body_moving(self, m, d, geomid, speed=1.0):
@@ -2971,6 +2968,23 @@ class WakeTest(parameterized.TestCase):
 
     # both free bodies awake = 6 + 6 = 12 DOFs
     self.assertEqual(_awake_dofs(m, d)[1][0], 12)
+
+  def test_cleared_contact_does_not_wake(self):
+    """A contact with cleared type bits does not wake sleeping trees."""
+    mjm, _, m, d = test_data.fixture(xml=_ARM_XML)
+    ball0 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ball0")
+    ball1 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ball1")
+
+    d.tree_asleep = wp.array(np.array([[0, sleep.K_AWAKE_VAL, 2]], dtype=np.int32), dtype=int)
+    sleep.update_sleep(m, d)
+
+    self._fake_contact(d, ball0, ball1, contact_type=0)
+
+    sleep.wake_collision(m, d)
+    sleep.update_sleep(m, d)
+
+    # only ball0 (tree 1) stays awake
+    self.assertEqual(_awake_dofs(m, d)[1][0], 6)
 
   def test_resting_contact_does_not_wake(self):
     """A contact where both bodies are at rest does not wake them."""

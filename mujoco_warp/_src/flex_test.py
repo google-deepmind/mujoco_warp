@@ -5691,7 +5691,7 @@ class FlexContactParityTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <worldbody>
-          <geom type="box" size=".03 .03 .03" pos=".03 .03 .02"/>
+          <geom type="ellipsoid" size=".03 .03 .03" pos=".03 .03 .02"/>
           <flexcomp name="tet1" type="direct" dim="3" radius="0.01" mass="0.5"
                     point="0 0 0  0.1 0 0  0 0.1 0  0 0 0.1"
                     element="0 1 2 3">
@@ -5726,7 +5726,7 @@ class FlexContactParityTest(parameterized.TestCase):
       geom, dist, w = d.contact.geom.numpy()[:n], d.contact.dist.numpy()[:n], d.contact.worldid.numpy()[:n]
       self.assertTrue(np.all(dist < 0.0))  # (penetrating: EPA)
       out.append(sorted(zip(w.tolist(), geom[:, 0].tolist(), np.round(dist, 5).tolist())))
-    self.assertEqual({g for _, g, _ in out[0]}, {-1, 0})  # (flex-flex and box-element contacts)
+    self.assertEqual({g for _, g, _ in out[0]}, {-1, 0})  # (flex-flex and ellipsoid-element contacts)
     self.assertEqual(out[1], out[0])
 
   @absltest.skip("TODO(taylorhowell): Restore after the flex collision refactor.")
@@ -7845,7 +7845,7 @@ class FlexContactNnzTest(parameterized.TestCase):
   def test_flex_contact_nnz_static_estimates(self, xml: str, expected_nnz: int):
     """Verifies that _calculate_max_contact_nnz produces expected upper bounds."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if "elastic2d=" in xml and (not util_pkg.check_version("mujoco>=4.1.1")):
+    if "elastic2d=" in xml and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm = mujoco.MjModel.from_xml_string(xml)
     max_nnz = io._calculate_max_contact_nnz(mjm)
@@ -7925,7 +7925,7 @@ class FlexContactNnzTest(parameterized.TestCase):
   def test_flex_contact_nnz_runtime_bound(self, xml: str):
     """Verifies that actual contact Jacobian row NNZ never exceeds the estimated upper bound."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if "elastic2d=" in xml and (not util_pkg.check_version("mujoco>=4.1.1")):
+    if "elastic2d=" in xml and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, _, m, d = test_data.fixture(xml=xml)
     estimated_max_nnz = io._calculate_max_contact_nnz(mjm)

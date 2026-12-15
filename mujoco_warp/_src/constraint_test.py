@@ -1278,7 +1278,7 @@ class ConstraintTest(parameterized.TestCase):
   def test_flex_interpolated(self, cellcount, elastic2d):
     """Test collision and constraint generation for interpolated volume and shell flexes."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if elastic2d != "none" and (not util_pkg.check_version("mujoco>=4.1.1")):
+    if elastic2d != "none" and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     xml = f"""
       <mujoco>

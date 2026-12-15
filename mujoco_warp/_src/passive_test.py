@@ -2445,6 +2445,8 @@ class PassiveTest(parameterized.TestCase):
       ("1d_rod", "discrete"),
       ("interp_3d", "Euler"),
       ("interp_3d", "discrete"),
+      ("cage_stretch", "Euler"),
+      ("cage_stretch", "discrete"),
       ("edge_1d", "Euler"),
     ),
     nworld=(1, 2),
@@ -2453,7 +2455,7 @@ class PassiveTest(parameterized.TestCase):
     """Verify negative flex damping applies explicit forces and clamps the discrete metric."""
     case, integrator = case_integrator
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if case in ("2d_bend", "2d_both") and not util_pkg.check_version("mujoco>=4.1.1"):
+    if case in ("2d_bend", "2d_both", "cage_stretch") and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     if case == "3d_default":
       mjm, mjd, m, d = test_data.fixture(
@@ -2547,6 +2549,23 @@ class PassiveTest(parameterized.TestCase):
         """,
         nworld=nworld,
       )
+    elif case == "cage_stretch":
+      mjm, mjd, m, d = test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <option gravity="0 0 0" timestep="0.005" integrator="{integrator}"/>
+          <worldbody>
+            <flexcomp name="shell" dim="3" dof="trilinear"
+                      count="2 2 2" cellcount="1 1 1" spacing="0.5 0.5 0.5">
+              <contact contype="0" conaffinity="0" selfcollide="none"/>
+              <elasticity young="500" poisson="0.25" thickness="0.05" elastic2d="stretch" damping="-0.02"/>
+              <pin id="0 1 2 3"/>
+            </flexcomp>
+          </worldbody>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
     else:
       mjm, mjd, m, d = test_data.fixture(
         xml=f"""
@@ -2620,7 +2639,7 @@ class PassiveTest(parameterized.TestCase):
     mjm.opt.disableflags &= ~int(mujoco.mjtDisableBit.mjDSBL_DAMPER)
     m.opt.timestep.zero_()
     mjm.opt.timestep = 0.0
-    _run_and_assert("zero_timestep", expect_damper=case not in ("3d_default", "3d_snh", "2d_stretch"))
+    _run_and_assert("zero_timestep", expect_damper=case not in ("3d_default", "3d_snh", "2d_stretch", "cage_stretch"))
 
   def test_runtime_flex_edgestiffness_edit(self):
     """Mutating 1D rod flex_edgestiffness/edgedamping from 0 to >0 after put_model takes effect."""

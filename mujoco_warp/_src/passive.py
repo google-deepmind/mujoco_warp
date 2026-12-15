@@ -4988,7 +4988,7 @@ def _flex_cage_stretch(deterministic: bool = False):
       vert_body[v] = bodyid
       pos_v = flexnode_xpos_in[worldid, gn]
       vert_xpos[v] = pos_v
-      if kD > 0.0:
+      if kD != 0.0:
         cvel_v = cvel_in[worldid, bodyid]
         omega_v = wp.spatial_top(cvel_v)
         vcom_v = wp.spatial_bottom(cvel_v)
@@ -5014,7 +5014,7 @@ def _flex_cage_stretch(deterministic: bool = False):
     metric, tension_spring = stretch_elasticity(flex_stiffness, stiffness_adr, elongation_spring, 3)
 
     tension_damper = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    if kD > 0.0:
+    if kD != 0.0:
       elongation_damper = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
       for e in range(3):
         dlen = deformed[e]
@@ -5034,7 +5034,7 @@ def _flex_cage_stretch(deterministic: bool = False):
         g_vec = edgevec[ed2] if i == 0 else -edgevec[ed2]
         if not dsbl_spring:
           force_spring[vi] = force_spring[vi] - s_val * g_vec
-        if kD > 0.0:
+        if kD != 0.0:
           force_damper[vi] = force_damper[vi] - d_val * g_vec
 
     for v in range(3):
@@ -5045,7 +5045,7 @@ def _flex_cage_stretch(deterministic: bool = False):
           frc_s = force_spring[v]
           spatial_frc_s = wp.spatial_vector(frc_s, -wp.cross(offset, frc_s))
           wp.atomic_add(flex_spring_body_force_out, worldid, bodyid, spatial_frc_s)
-        if kD > 0.0:
+        if kD != 0.0:
           frc_d = force_damper[v]
           spatial_frc_d = wp.spatial_vector(frc_d, -wp.cross(offset, frc_d))
           wp.atomic_add(flex_damper_body_force_out, worldid, bodyid, spatial_frc_d)

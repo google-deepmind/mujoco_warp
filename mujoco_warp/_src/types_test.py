@@ -921,6 +921,7 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("mesh_graph") + 1, "mesh_hullblk")
         mj_fields.insert(mj_fields.index("mesh_hullblk") + 1, "mesh_hulledge_vert")
         mj_fields.insert(mj_fields.index("mesh_hulledge_vert") + 1, "mesh_hulledge_id")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
       if "flex_cagevertadr" not in mj_fields:
         mj_fields.insert(mj_fields.index("nflexcell") + 1, "nflexcagevert")
         mj_fields.insert(mj_fields.index("flex_celladr") + 1, "flex_cagevertadr")

@@ -819,8 +819,8 @@ def _lowest_common_ancestor(body_parentid: np.ndarray, body1: int, body2: int) -
 
 def _capstan_sizes(mjm: mujoco.MjModel) -> dict[str, int]:
   """Returns the capstan friction array sizes, zero for mujoco without capstan friction."""
-  # TODO(team): remove once mujoco >= 4.1.1 is required. Checks the field rather than the version,
-  # since both older and newer 4.1.1.dev* builds sort under 4.1.1.
+  # TODO(team): remove once mujoco >= 4.2.0 is required. Checks the field rather than the version,
+  # since both older and newer 4.2.0.dev* builds sort under 4.2.0.
   if not hasattr(mjm, "ncap"):
     return {"ncap": 0, "nJtenslip": 0, "ncapblock": 0}
   return {"ncap": mjm.ncap, "nJtenslip": mjm.nJtenslip, "ncapblock": int((mjm.tendon_capnum > 0).sum())}
@@ -830,6 +830,8 @@ def _check_capstan(mjm: mujoco.MjModel):
   """Raises NotImplementedError for capstan friction features that are not supported."""
   if mjm.opt.noslip_iterations > 0 and not (mjm.opt.enableflags & types.EnableBit.PRIMALNOSLIP):
     raise NotImplementedError("dual noslip is not supported with capstan friction, use primalnoslip.")
+  if mjm.opt.enableflags & types.EnableBit.IPC:
+    raise NotImplementedError("IPC is not supported with capstan friction.")
 
   for t in np.nonzero(mjm.tendon_capnum > 0)[0]:
     wrap_type = mjm.wrap_type[mjm.tendon_adr[t] : mjm.tendon_adr[t] + mjm.tendon_num[t]]
@@ -1016,6 +1018,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         expected_len = int(mjm.flex_edgenum[fi]) + types.SHELL_BEND_SIZE * int(mjm.flex_elemnum[fi])
         if not _MUJOCO_4_1_1 or (bend_end - badr) != expected_len:
           raise NotImplementedError("2D flex CR1 bending requires mujoco>=4.1.1.")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
       if mjm.flex_interp[fi] < 0 and not _MUJOCO_4_1_1:
         raise NotImplementedError("Shell-mode interpolated flexes (flex_interp < 0) require mujoco>=4.1.1.")
 
@@ -1201,6 +1204,13 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       for fi in range(mjm.nflex):
         if mjm.flex_dim[fi] != 2 or ipc_flex_error:
           continue
+        if mjm.flex_interp[fi] != 0:
+          ipc_flex_error = 3
+          break
+        # TODO(team): remove once mujoco >= 4.1.1 is required.
+        if _MUJOCO_4_1_1 and mjm.flex_adhesion[fi] > 0:
+          ipc_flex_error = 4
+          break
         va = int(mjm.flex_vertadr[fi])
         vn = int(mjm.flex_vertnum[fi])
         for vg in range(va, va + vn):
@@ -1227,7 +1237,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
             if ipc_flex_error:
               break
       if is_ipc and ipc_flex_error:
-        raise ValueError(types.IPC_FLEX_ERRORS[ipc_flex_error])
+        exc = NotImplementedError if ipc_flex_error >= 3 else ValueError
+        raise exc(types.IPC_FLEX_ERRORS[ipc_flex_error])
   m.ipc_flex_error = ipc_flex_error
   m.ipc_max_pin_dofs = ipc_max_pin_dofs
   ipc_max_ngv = 0
@@ -1400,10 +1411,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_fluid = bool(mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0)
   m.flg_gravcomp = np.array([int(np.any(mjm.body_gravcomp[1:] != 0))], dtype=np.int32)
   m.nflexintcell = _get_nflexintcell(mjm)
-  m.max_flex_interp_npc = max(
-    ((abs(int(o)) + 1) ** (2 if int(o) < 0 else 3) for o in mjm.flex_interp if int(o) != 0),
-    default=0,
-  )
+  m.max_flex_interp_npc = max(((int(o) + 1) ** 3 for o in mjm.flex_interp if int(o) > 0), default=0)
   efm_d = _get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
   m.nefmK = int(efm_d.nefmK) if efm_d else 0
   m.efm_K_rownnz = efm_d.efm_K_rownnz if efm_d else np.zeros(mjm.nv, dtype=np.int32)
@@ -2150,13 +2158,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       nx, ny, nz = cx + 1, cy + 1, cz + 1
       nq = 2 * (cx * cy + cy * cz + cx * cz)
       cadr = int(mjm.flex_celladr[fi])
-      if (
-        not hasattr(mjm, "flex_cagediag")
-        or not hasattr(mjm, "flex_cagevertadr")
-        or int(mjm.flex_cagevertadr[fi]) < 0
-        or cadr < 0
-        or cadr + nq > mjm.nflexcell
-      ):
+      if int(mjm.flex_cagevertadr[fi]) < 0 or cadr < 0 or cadr + nq > mjm.nflexcell:
         continue
       diag = mjm.flex_cagediag[cadr : cadr + nq]
       slice0 = ny * nz
@@ -3185,7 +3187,8 @@ def _flex_side_nnz(mjm: mujoco.MjModel, fi: int) -> int:
         f_nnz = max(f_nnz, _body_set_nnz(mjm, {mjm.flex_vertbodyid[vert_start + v]}))
   elif int(mjm.flex_interp[fi]) < 0:
     # Shell cage mode: each vertex binds to at most 4 coarse cage nodes.
-    if not hasattr(mjm, "flex_cagevertadr") or int(mjm.flex_cagevertadr[fi]) < 0:
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if not _MUJOCO_4_1_1 or int(mjm.flex_cagevertadr[fi]) < 0:
       return 0
     cvadr = int(mjm.flex_cagevertadr[fi])
     nstart = int(mjm.flex_nodeadr[fi])
@@ -4893,11 +4896,13 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
   def reset_capstan(
     # Model:
     nactuator: int,
+    ntendon: int,
     ncapblock: int,
     # In:
     reset_in: wp.array[bool],
     # Data out:
     actuator_force_out: wp.array2d[float],
+    ten_tref_out: wp.array2d[float],
     capblock_efcadr_out: wp.array2d[int],
     capblock_num_out: wp.array2d[int],
   ):
@@ -4909,6 +4914,8 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
 
     for i in range(nactuator):
       actuator_force_out[worldid, i] = 0.0
+    for i in range(ntendon):
+      ten_tref_out[worldid, i] = 0.0
     for i in range(ncapblock):
       capblock_efcadr_out[worldid, i] = -1
       capblock_num_out[worldid, i] = 0
@@ -5067,8 +5074,8 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     wp.launch(
       reset_capstan,
       dim=d.nworld,
-      inputs=[m.nactuator, m.ncapblock, reset_input],
-      outputs=[d.actuator_force, d.capblock_efcadr, d.capblock_num],
+      inputs=[m.nactuator, m.ntendon, m.ncapblock, reset_input],
+      outputs=[d.actuator_force, d.ten_tref, d.capblock_efcadr, d.capblock_num],
     )
 
   if sleep_enabled:

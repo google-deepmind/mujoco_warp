@@ -4121,11 +4121,13 @@ class IOTest(parameterized.TestCase):
     """
     mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
     d.actuator_force.assign(np.array([[-10.0], [-7.0]], dtype=np.float32))
+    d.ten_tref.assign(np.array([[4.0], [9.0]], dtype=np.float32))
     d.capblock_efcadr.assign(np.array([[3], [5]], dtype=np.int32))
 
     # Partial reset clears world 0 (no leak into inverse ten_tref) while preserving world 1.
     mjwarp.reset_data(m, d, reset=wp.array([True, False], dtype=bool))
     np.testing.assert_array_equal(d.actuator_force.numpy(), [[0.0], [-7.0]])
+    np.testing.assert_array_equal(d.ten_tref.numpy(), [[0.0], [9.0]])
     np.testing.assert_array_equal(d.capblock_efcadr.numpy(), [[-1], [5]])
     mjd = mujoco.MjData(mjm)
     mujoco.mj_inverse(mjm, mjd)
@@ -4136,6 +4138,7 @@ class IOTest(parameterized.TestCase):
     # Full reset clears both worlds, including zero-input actuators (nu = 0 < nactuator = 1).
     mjwarp.reset_data(m, d)
     np.testing.assert_array_equal(d.actuator_force.numpy(), 0.0)
+    np.testing.assert_array_equal(d.ten_tref.numpy(), 0.0)
     np.testing.assert_array_equal(d.capblock_efcadr.numpy(), -1)
 
     _, _, m_u, d_u = test_data.fixture(
@@ -4149,8 +4152,8 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(d_u.actuator_force.numpy(), 0.0)
     np.testing.assert_array_equal(d_u.capblock_efcadr.numpy(), -1)
 
-  # TODO(team): remove version check once mujoco >= 4.1.1 is required
-  @parameterized.parameters("4.1.0", "4.1.1.dev800000000")
+  # TODO(team): remove version check once mujoco >= 4.2.0 is required
+  @parameterized.parameters("4.1.0", "4.2.0.dev1044170845")
   def test_capstan_absent_mujoco_4_1_0(self, version):
     """put_model, make_data, put_data and get_data_into work without capstan fields."""
     mjm = mujoco.MjModel.from_xml_string("""
@@ -4174,10 +4177,10 @@ class IOTest(parameterized.TestCase):
 
     check_version = util_pkg.check_version
 
-    def check_version_old(spec):
-      if spec.startswith("mujoco>="):
+    def check_version_old(spec, installed=None):
+      if installed is None and spec.startswith("mujoco>="):
         return util_pkg._parse_version(version) >= util_pkg._parse_version(spec[len("mujoco>=") :])
-      return check_version(spec)
+      return check_version(spec, installed=installed)
 
     def missing(self):
       raise AttributeError
@@ -4195,6 +4198,7 @@ class IOTest(parameterized.TestCase):
     capstan_data = ("ten_tref", "ten_Jslip", "cap_beta", "cap_weight")
     with contextlib.ExitStack() as stack:
       stack.enter_context(mock.patch.object(util_pkg, "check_version", check_version_old))
+      stack.enter_context(mock.patch.object(io, "_MUJOCO_4_1_1", check_version_old("mujoco>=4.1.1")))
       for cls, names in ((mujoco.MjModel, capstan_model), (mujoco.MjData, capstan_data)):
         for name in names:
           stack.enter_context(mock.patch.object(cls, name, property(missing), create=True))
@@ -4211,11 +4215,19 @@ class IOTest(parameterized.TestCase):
   # TODO(team): remove version check once mujoco >= 4.1.1 is required
   @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
   def test_capstan_not_implemented(self):
-    """Tests that put_model raises NotImplementedError for dual noslip with capstan friction."""
-    mjm, _, _, _ = test_data.fixture("tendon/capstan.xml")
+    """Tests that unsupported options with capstan friction raise NotImplementedError."""
+    mjm, _, m, d = test_data.fixture("tendon/capstan.xml")
     mjm.opt.noslip_iterations = 2
     with self.assertRaisesRegex(NotImplementedError, "noslip"):
       mjwarp.put_model(mjm)
+    mjm.opt.noslip_iterations = 0
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_IPC
+    with self.assertRaisesRegex(NotImplementedError, "IPC is not supported with capstan friction"):
+      mjwarp.put_model(mjm)
+    m.opt.integrator = mjwarp.IntegratorType.DISCRETE
+    m.opt.enableflags |= mjwarp.EnableBit.IPC
+    with self.assertRaisesRegex(NotImplementedError, "IPC is not supported with capstan friction"):
+      mjwarp.forward(m, d)
 
   # TODO(team): remove version check once mujoco >= 4.1.1 is required
   @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")

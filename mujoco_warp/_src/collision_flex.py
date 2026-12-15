@@ -3419,7 +3419,7 @@ def _classify_flex_feature(
 ) -> tuple[_FlexFeat, wp.vec3]:
   """Reconstructs and classifies a flex witness point into its canonical topological feature."""
   dim = flex_dim[flex_id]
-  # check per-element rod_box (set in _detect_elem_geom_candidates) so capsules keep flex_radius
+  # check per-element rod_box (set in flex_collision) so capsules keep flex_radius
   is_boxrod = False
   if analytic and dim == 1 and flex_rod_is_box[flex_id]:
     is_boxrod = rod_box[worldid, flex_elemadr[flex_id] + elem_id]
@@ -4827,13 +4827,13 @@ def _filter_and_write_contacts(
   d: Data,
   ws: FlexWorkspace,
   enable_fps: bool = False,
+  has_vert_claim: bool = False,
   vert_claim_win: wp.array | None = None,
   cand_claim_slot: wp.array | None = None,
 ):
   """Deduplicates candidates, optionally applies FPS filtering, and writes contacts to d.contact."""
-  has_vert_claim = vert_claim_win is not None and cand_claim_slot is not None
-  claim_win = vert_claim_win if has_vert_claim else wp.empty(1, dtype=wp.uint64)
-  claim_slot = cand_claim_slot if has_vert_claim else wp.empty(1, dtype=int)
+  claim_win = vert_claim_win if vert_claim_win is not None else wp.empty(1, dtype=wp.uint64)
+  claim_slot = cand_claim_slot if cand_claim_slot is not None else wp.empty(1, dtype=int)
   if _can_capture_if(m, ws.ncand, requires_sort=True):
     wp.capture_if(
       ws.ncand,
@@ -5195,32 +5195,36 @@ def _flex_geom_collision(
   # Allocate transient 2D vertex-claim hash table inline to avoid overflowing ws before sorting.
   use_vert_claim = bool(
     m.has_2d_flex
-    and m.ngeom > 0
-    and not (m.ngeom == 1 and (m.has_plane_geom or m.has_cylinder_geom or m.has_ellipsoid_geom or m.has_sdf_geom))
+    and m.flex_geom_id.size > 0
+    and not (m.flex_geom_id.size == 1 and (m.has_cylinder_geom or m.has_ellipsoid_geom))
   )
-  if use_vert_claim:
-    claim_size = 1 << max(4, (2 * max(1, d.naconmax) - 1).bit_length())
-    claim_mask = claim_size - 1
-    vert_claim_key = wp.full(claim_size, 0xFFFFFFFFFFFFFFFF, dtype=wp.uint64)
-    vert_claim_win = wp.full(claim_size, 0xFFFFFFFFFFFFFFFF, dtype=wp.uint64)
-    cand_claim_slot = wp.full(d.naconmax, -1, dtype=int)
-  else:
-    claim_mask = 0
-    vert_claim_key = wp.empty(1, dtype=wp.uint64)
-    vert_claim_win = wp.empty(1, dtype=wp.uint64)
-    cand_claim_slot = wp.empty(1, dtype=int)
+  vert_claim_win = None
+  cand_claim_slot = None
+  if m.flex_geom_id.size > 0:
+    if use_vert_claim:
+      claim_size = 1 << max(4, (2 * max(1, d.naconmax) - 1).bit_length())
+      claim_mask = claim_size - 1
+      vert_claim_key = wp.full(claim_size, 0xFFFFFFFFFFFFFFFF, dtype=wp.uint64)
+      vert_claim_win = wp.full(claim_size, 0xFFFFFFFFFFFFFFFF, dtype=wp.uint64)
+      cand_claim_slot = wp.full(d.naconmax, -1, dtype=int)
+    else:
+      claim_mask = 0
+      vert_claim_key = wp.empty(1, dtype=wp.uint64)
+      vert_claim_win = wp.empty(1, dtype=wp.uint64)
+      cand_claim_slot = wp.empty(1, dtype=int)
 
-  # 1D cable, 2D cloth, and 3D softbody element collisions (elements vs rigid geoms)
-  _detect_elem_geom_candidates(m, d, ws, claim_mask, vert_claim_key, vert_claim_win, cand_claim_slot)
+    # 1D cable, 2D cloth, and 3D softbody element collisions (elements vs rigid geoms)
+    _detect_elem_geom_candidates(m, d, ws, claim_mask, vert_claim_key, vert_claim_win, cand_claim_slot)
 
   # Contact writing pass
   _filter_and_write_contacts(
     m,
     d,
     ws,
-    enable_fps=m.has_3d_flex and m.ngeom > 0,
-    vert_claim_win=vert_claim_win if use_vert_claim else None,
-    cand_claim_slot=cand_claim_slot if use_vert_claim else None,
+    enable_fps=m.has_3d_flex,
+    has_vert_claim=use_vert_claim,
+    vert_claim_win=vert_claim_win,
+    cand_claim_slot=cand_claim_slot,
   )
 
 

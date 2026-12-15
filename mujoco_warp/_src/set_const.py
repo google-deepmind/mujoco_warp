@@ -1015,9 +1015,9 @@ def set_const(
 
   For selective updates, pass SetConstGroup flags to groups:
 
-  ====================  =================================================
+  ====================  ======================================================================
   Modified Field        Groups
-  ====================  =================================================
+  ====================  ======================================================================
   body_mass             SetConstGroup.ALL
   body_gravcomp         SetConstGroup.FIXED
   geom_size             SetConstGroup.FIXED | SetConstGroup.KIN0 (or ALL if tendon wraps geom)
@@ -1028,7 +1028,7 @@ def set_const(
   body_inertia          SetConstGroup.INERT0
   dof_armature          SetConstGroup.INERT0
   qpos0                 SetConstGroup.KIN0 | SetConstGroup.INERT0
-  ====================  =================================================
+  ====================  ======================================================================
 
   Computes:
     - Fixed quantities (SetConstGroup.FIXED):
