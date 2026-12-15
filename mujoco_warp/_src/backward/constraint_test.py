@@ -199,12 +199,13 @@ class ConstraintAdjointTest(parameterized.TestCase):
   @parameterized.parameters(1, 2)
   def test_island_friction(self, nworld):
     """Read both sparse and dense groups in an island-ordered Jacobian."""
+    # Two full 32-DOF groups and a short dense group exceed the world solver cutoff.
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <option gravity="0 0 0" solver="Newton" jacobian="sparse" tolerance="1e-12"/>
         <worldbody>
-          <replicate count="41" offset=".2 0 0">
+          <replicate count="73" offset=".2 0 0">
             <body>
               <joint type="slide" axis="1 0 0" frictionloss="1"/>
               <geom size=".05" mass="1" contype="0" conaffinity="0"/>
@@ -215,7 +216,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
       """,
       nworld=nworld,
       nconmax=0,
-      njmax=48,
+      njmax=80,
       njmax_nnz=384,
     )
     velocities = np.linspace(0.0001, 0.0004, m.nv, dtype=np.float32)[None, :]
@@ -227,7 +228,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     self.assertTrue(np.any(nnz > 0))
 
     # Deterministic row ordering switches to the world solver with the same model and sizes.
-    other = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=48, njmax_nnz=384)
+    other = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=80, njmax_nnz=384)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
       m.opt.deterministic = mjw.DeterminismType.CONSTRAINT
