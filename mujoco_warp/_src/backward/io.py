@@ -514,7 +514,8 @@ def save_step_inputs(
   """Check the output before promoting gradients and retain the input bindings."""
   previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, (SavedStep, SavedKinematics))]
   if previous:
-    protected = itertools.chain.from_iterable(step.buffers for step in previous if isinstance(step, SavedStep))
+    steps = (state for state in previous if isinstance(state, SavedStep))
+    protected = itertools.chain.from_iterable(buffers for step in steps for buffers in (step.in_buffers, step.out_buffers))
     if _step_overlap(d, d_out, protected):
       raise ValueError("step must preserve earlier states on the tape")
   _validate_step_output(d, d_out)
@@ -537,22 +538,26 @@ def save_step_outputs(step: SavedStep):
   step.d_out = diff.snapshot(step.d_out)
   # A later policy can write the next command into d_out.ctrl.
   step.d_bwd = dataclasses.replace(step.d_out, qpos=d_in.qpos, qvel=d_in.qvel, act=d_in.act, ctrl=d_in.ctrl)
-  step.buffers = (*_step_buffers(d_in), *_step_buffers(step.d_out))
+  step.in_buffers = tuple(_step_buffers(d_in))
+  step.out_buffers = tuple(_step_buffers(step.d_out))
   # Captured forwards already write their temporaries at fixed addresses.
   if not d_in.qpos.device.is_capturing and step.integration.Q is not None:
     _STEP_RECORDINGS.setdefault(step.d_out.qacc, weakref.WeakSet()).add(step)
 
 
-def step_replays(m: Model, d: Data, d_out: Data | None = None) -> tuple[SavedStep, ...]:
+def step_replays(m: Model, d_out: Data | None, *, d_in: Data | None = None) -> tuple[SavedStep, ...]:
   """Find steps whose integration values this forward will refresh."""
-  if d_out is None or d_out is d or not (records := _STEP_RECORDINGS.get(d_out.qacc)):
+  if d_out is None or d_out is d_in or not (records := _STEP_RECORDINGS.get(d_out.qacc)):
     return ()
-  buffers = (*_step_buffers(d), *_step_buffers(d_out))
+  # A standalone integrator only receives the output Data of the recorded step.
+  in_buffers = tuple(_step_buffers(d_in)) if d_in is not None else None
+  out_buffers = tuple(_step_buffers(d_out))
   return tuple(
     step
     for step in records
     if step.context.model_info.m_ref() is m
-    and step.buffers == buffers
+    and step.out_buffers == out_buffers
+    and (in_buffers is None or step.in_buffers == in_buffers)
     and step.m.opt.integrator == m.opt.integrator
     and step.m.opt.disableflags == m.opt.disableflags
     and step.m.opt.enableflags == m.opt.enableflags

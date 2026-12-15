@@ -321,8 +321,8 @@ class BackwardRule:
   rather than rely on outputs that later calls may overwrite.
 
   Attributes:
-    backward: accumulates input gradients from output gradients; if None, the forward's launches
-      are recorded natively and its kernels must be compiled with `enable_backward=True`
+    backward: accumulates input gradients from output gradients. With neither backward nor
+      record, the forward's launches are recorded natively and must support autodiff.
     in_fields: differentiable fields of the first Data argument
     out_fields: differentiable fields of the last Data argument
     model_fields: Model fields that can receive gradients when the user enables `requires_grad`
@@ -367,7 +367,8 @@ def register_backward(
 
   If provided, `record(tape, *args, **kwargs)` runs before the forward. On a tape it
   returns a Recording with one value to pass to backward. With tape=None it returns
-  the recordings to refresh, or None to run the forward directly.
+  the recordings to refresh, or None to run the forward directly. A record callback
+  without a backward can only refresh existing recordings outside a tape.
   """
   name = fn if isinstance(fn, str) else fn.__name__
   if name not in RULES:
@@ -388,10 +389,8 @@ def register_backward(
     RULES[name] = BackwardRule(bwd, *map(tuple, fields), supported=supported, record=record)
     return bwd
 
-  # Register now so a direct call with `backward=None` records natively; as a decorator, the
-  # returned `register` replaces the rule with one that has the decorated backward:
-  if record is None or backward is not None:
-    register(backward)
+  # A direct call installs the rule now. As a decorator, register fills in the backward below.
+  register(backward)
   return register if backward is None else backward
 
 
@@ -429,7 +428,7 @@ def _wrap(fn: Callable, *, rule_name: str | None = None) -> Callable:
       scratch.save_outputs(name)
       return result
 
-    if rule is None:
+    if rule is None or (rule.record is not None and rule.backward is None):
       raise NotImplementedError(f"Differentiation of '{name}' is not supported.")
 
     bound = dict(zip(params, args), **kwargs)

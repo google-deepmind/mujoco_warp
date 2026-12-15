@@ -1381,8 +1381,8 @@ class StateTest(parameterized.TestCase):
 
 
 class CheckpointTest(parameterized.TestCase):
-  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
-  def test_restored_velocity(self, nworld, integrator):
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), save_solution=(False, True))
+  def test_restored_velocity(self, nworld, integrator, save_solution):
     """An untaped replay changes the damping matrix and integration acceleration."""
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
@@ -1403,8 +1403,21 @@ class CheckpointTest(parameterized.TestCase):
     with wp.Tape() as tape:
       mjw.step(m, d, out)
 
+    if save_solution:
+      solution = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+      mjw.step(m, d, solution)
+      integrate = mjw.euler if integrator == "Euler" else mjw.implicit
+
     def replay():
-      mjw.step(m, d, out)
+      if save_solution:
+        wp.copy(out.time, d.time)
+        wp.copy(out.qpos, d.qpos)
+        wp.copy(out.qvel, d.qvel)
+        wp.copy(out.qacc, solution.qacc)
+        wp.copy(out.efc.Ma, solution.efc.Ma)
+        integrate(m, out)
+      else:
+        mjw.step(m, d, out)
       tape.zero()
       tape.backward(grads={out.qvel: seed})
 
@@ -1423,6 +1436,8 @@ class CheckpointTest(parameterized.TestCase):
     for sign in (1, -1):
       vels = sign * np.array([[3.0], [-2.0]], np.float32)[:nworld]
       d.qvel.assign(vels)
+      if save_solution:
+        mjw.step(m, d, solution)
       if d.qvel.device.is_cuda:
         wp.capture_launch(capture.graph)
       else:

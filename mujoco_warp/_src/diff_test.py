@@ -408,6 +408,27 @@ class DiffApiTest(parameterized.TestCase):
       tape.backward(loss=y)
       np.testing.assert_array_equal(x.grad.numpy(), 4.0 * 3.0**3)
 
+  def test_record_without_backward(self):
+    """A forward stage can refresh a recording without being differentiable on its own."""
+    saved = []
+
+    def stage(x, y):
+      wp.launch(_scale_kernel, dim=x.shape, inputs=[x], outputs=[y])
+
+    def record(tape, x, y):
+      self.assertIsNone(tape)
+      return diff.Recording((y,), save_outputs=saved.append)
+
+    call = _register(stage, record=record)
+    x, y = wp.ones((1, 1)), wp.zeros((1, 1))
+    self._assert_not_supported("'stage' is not supported", call, x, y)
+    self.assertEmpty(saved)
+    wp.config.verify_autograd_array_access = True
+    call(x, y)
+    self.assertTrue(wp.config.verify_autograd_array_access)
+    self.assertEqual(saved, [y])
+    np.testing.assert_array_equal(y.numpy(), 2.0)
+
   def test_use_backward(self):
     """A private replay uses the current public rule without registering a second function."""
 

@@ -106,8 +106,14 @@ class ContextTest(parameterized.TestCase):
     matrices = [record().integration.Q for record in records]
     other = dataclasses.replace(d, qvel=wp.full_like(d.qvel, 2.0))
     mjw.step(m, other, out)
+    # Sharing qacc alone does not identify a recorded output.
+    mjw.euler(m, dataclasses.replace(out, qvel=wp.clone(out.qvel)))
     for record, matrix in zip(records, matrices):
       self.assertIs(record().integration.Q, matrix)
+
+    mjw.euler(m=m, d=out)
+    for record, matrix in zip(records, matrices):
+      self.assertIsNot(record().integration.Q, matrix)
 
     d.qvel.fill_(3.0)
     mjw.step(m, d, out)

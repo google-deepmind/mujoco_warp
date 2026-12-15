@@ -351,7 +351,8 @@ class SavedStep:
     context: backward workspace shared by compatible steps
     integration: arrays used by the velocity update
     inactive: model parameters with gradients disabled when the step was recorded
-    buffers: array bindings and byte ranges used to match a replay
+    in_buffers: input array bindings and byte ranges used to match a replayed step
+    out_buffers: output array bindings and byte ranges used to match a step or integrator
     poses_used: whether to propagate gradients from the step's pose outputs
     replay_poses: whether a later kinematics call overwrote the step's poses
   """
@@ -364,7 +365,8 @@ class SavedStep:
   context: BackwardContext
   integration: SavedIntegration
   inactive: tuple[wp.array, ...]
-  buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
+  in_buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
+  out_buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
 
   poses_used: bool = True
   replay_poses: bool = False

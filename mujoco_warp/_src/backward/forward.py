@@ -19,6 +19,7 @@ derivatives to compute analytic gradients. For the stationarity residual r(qacc,
 reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^T * lam.
 """
 
+import functools
 import weakref
 
 import numpy as np
@@ -820,10 +821,24 @@ def _step_callbacks(step: SavedStep):
   return callbacks
 
 
+def _record_integrator(integrator: IntegratorType, _tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
+  """Refresh a step's integration arrays when replay uses the saved qacc and efc.Ma."""
+  if m.opt.integrator != integrator or (m.opt.enableflags & EnableBit.SLEEP):
+    return None
+  steps = io_bwd.step_replays(m, d)
+  return diff.Recording(steps, _step_callbacks) if steps else None
+
+
+# Checkpoint replay calls the integrator outside the tape to refresh values saved by step.
+# Pass record= directly. The decorator would treat the callback as the backward function.
+diff.register_backward("euler", record=functools.partial(_record_integrator, IntegratorType.EULER))
+diff.register_backward("implicit", record=functools.partial(_record_integrator, IntegratorType.IMPLICITFAST))
+
+
 def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = None) -> diff.Recording | None:
   """Save a new step or refresh the steps that share these buffers."""
   if tape is None:
-    steps = io_bwd.step_replays(m, d, d_out)
+    steps = io_bwd.step_replays(m, d_out, d_in=d)
     if not steps:
       return None
   else:
