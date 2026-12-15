@@ -3424,6 +3424,26 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(m.has_1d_flex, False)
     self.assertEqual(m.has_2d_flex, False)
     self.assertEqual(m.has_3d_flex, True)
+    self.assertEqual(m.has_reducible_flex, True)
+    self.assertEqual(m.has_reducible_flex_pair, False)
+
+    # Single rigid flex with default selfcollide="auto" cannot self-collide.
+    xml_rigid = """
+    <mujoco>
+      <option integrator="discrete"/>
+      <worldbody>
+        <body name="b">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+          <flexcomp name="r" type="grid" count="3 3 1" spacing="0.1 0.1 0.1"
+                    dim="2" mass="1" radius="0.01" rigid="true"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    m_rigid = mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_rigid))
+    self.assertEqual(m_rigid.has_reducible_flex, True)
+    self.assertEqual(m_rigid.has_reducible_flex_pair, False)
 
   @parameterized.parameters(
     ("cylinder", "box"),
