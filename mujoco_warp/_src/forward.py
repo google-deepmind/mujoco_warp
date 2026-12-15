@@ -2644,10 +2644,11 @@ def advance(
 
 
 @cache_kernel
-def _compute_damping_deriv(enable_sleep: bool = False):
+def _euler_damp_qfrc(enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
+    opt_timestep: wp.array[float],
     jnt_actuatorid: wp.array[int],
     dof_jntid: wp.array[int],
     dof_treeid: wp.array[int],
@@ -2658,11 +2659,13 @@ def _compute_damping_deriv(enable_sleep: bool = False):
     actuator_damping: wp.array2d[float],
     actuator_dampingpoly: wp.array2d[wp.vec2],
     actuator_gear: wp.array2d[wp.spatial_vector],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
     # Data in:
     qvel_in: wp.array2d[float],
     tree_awake_in: wp.array2d[int],
     # Out:
-    deriv_out: wp.array2d[float],
+    M_integration_out: wp.array2d[float],
   ):
     worldid, tid = wp.tid()
     if wp.static(enable_sleep):
@@ -2682,87 +2685,118 @@ def _compute_damping_deriv(enable_sleep: bool = False):
       worldid,
       tid,
     )
-    v = qvel_in[worldid, tid]
-    deriv_out[worldid, tid] = util_misc._poly_force_deriv(damping, dpoly, v, 1)
-
-  return kernel
-
-
-@cache_kernel
-def _euler_damp_qfrc(enable_sleep: bool = False):
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Model:
-    opt_timestep: wp.array[float],
-    dof_treeid: wp.array[int],
-    M_rownnz: wp.array[int],
-    M_rowadr: wp.array[int],
-    # Data in:
-    tree_awake_in: wp.array2d[int],
-    # In:
-    damp_deriv: wp.array2d[float],
-    # Out:
-    M_integration_out: wp.array2d[float],
-  ):
-    worldid, tid = wp.tid()
-    if wp.static(enable_sleep):
-      treeid = dof_treeid[tid]
-      if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
-        return
-    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-
+    if damping == 0.0 and dpoly[0] == 0.0 and dpoly[1] == 0.0:
+      return
+    deriv = util_misc._poly_force_deriv(damping, dpoly, qvel_in[worldid, tid], 1)
+    if deriv == 0.0:
+      return
     adr = M_rowadr[tid] + M_rownnz[tid] - 1
-    M_integration_out[worldid, adr] += timestep * damp_deriv[worldid, tid]
+    M_integration_out[worldid, adr] += opt_timestep[worldid % opt_timestep.shape[0]] * deriv
 
   return kernel
+
+
+@wp.kernel
+def _has_euler_damping(
+  # Model:
+  jnt_actuatorid: wp.array[int],
+  dof_jntid: wp.array[int],
+  dof_damping: wp.array2d[float],
+  dof_dampingpoly: wp.array2d[wp.vec2],
+  actuator_trntype: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_damping: wp.array2d[float],
+  actuator_dampingpoly: wp.array2d[wp.vec2],
+  actuator_gear: wp.array2d[wp.spatial_vector],
+  # Out:
+  has_damp_out: wp.array[int],
+):
+  worldid, tid = wp.tid()
+  damping, dpoly = util_misc.dof_damping_total(
+    jnt_actuatorid,
+    dof_jntid,
+    dof_damping,
+    dof_dampingpoly,
+    actuator_trntype,
+    actuator_trnid,
+    actuator_damping,
+    actuator_dampingpoly,
+    actuator_gear,
+    worldid,
+    tid,
+  )
+  if damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0:
+    has_damp_out[0] = 1
 
 
 @event_scope
 def euler(m: Model, d: Data):
   """Euler integrator, semi-implicit in velocity."""
-  # integrate damping implicitly
   if not (m.opt.disableflags & (DisableBit.EULERDAMP | DisableBit.DAMPER)):
     enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
-
-    # Compute damping derivative
-    damp_deriv = wp.empty((d.nworld, m.nv), dtype=float)
-    wp.launch(
-      _compute_damping_deriv(enable_sleep),
-      dim=(d.nworld, m.nv),
-      inputs=[
-        m.jnt_actuatorid,
-        m.dof_jntid,
-        m.dof_treeid,
-        m.dof_damping,
-        m.dof_dampingpoly,
-        m.actuator_trntype,
-        m.actuator_trnid,
-        m.actuator_damping,
-        m.actuator_dampingpoly,
-        m.actuator_gear,
-        d.qvel,
-        d.tree_awake,
-      ],
-      outputs=[damp_deriv],
-    )
-
-    # Copy M on awake trees, add damping to the diagonal, and factor-solve. factor_solve_i factors
-    # each block per-block (packed dense and/or sparse LDL); the scratch qLD matches d.qLD.
-    if enable_sleep:
-      M = wp.empty_like(d.M)
-      smooth.copy_M_awake(m, d, M)
-    else:
-      M = wp.clone(d.M)
+    M = wp.empty_like(d.M)
     qLD = wp.empty_like(d.qLD)
     qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
-    wp.launch(
-      _euler_damp_qfrc(enable_sleep),
-      dim=(d.nworld, m.nv),
-      inputs=[m.opt.timestep, m.dof_treeid, m.M_rownnz, m.M_rowadr, d.tree_awake, damp_deriv],
-      outputs=[M],
-    )
-    smooth.factor_solve_i(m, d, M, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False)
+    x_scratch = wp.empty_like(qacc) if (m.opt.deterministic & DeterminismType.ATOMICS) else None
+
+    def _solve_damping():
+      if enable_sleep:
+        smooth.copy_M_awake(m, d, M)
+      else:
+        wp.copy(M, d.M)
+      wp.launch(
+        _euler_damp_qfrc(enable_sleep),
+        dim=(d.nworld, m.nv),
+        inputs=[
+          m.opt.timestep,
+          m.jnt_actuatorid,
+          m.dof_jntid,
+          m.dof_treeid,
+          m.dof_damping,
+          m.dof_dampingpoly,
+          m.actuator_trntype,
+          m.actuator_trnid,
+          m.actuator_damping,
+          m.actuator_dampingpoly,
+          m.actuator_gear,
+          m.M_rownnz,
+          m.M_rowadr,
+          d.qvel,
+          d.tree_awake,
+        ],
+        outputs=[M],
+      )
+      smooth.factor_solve_i(m, d, M, qLD, qLDiagInv, qacc, d.efc.Ma, store_factor=False, x_scratch=x_scratch)
+
+    if m.opt.graph_conditional:
+      has_damp = wp.zeros(1, dtype=int)
+      is_batched = (
+        m.dof_damping.shape[0] > 1
+        or m.dof_dampingpoly.shape[0] > 1
+        or m.actuator_damping.shape[0] > 1
+        or m.actuator_dampingpoly.shape[0] > 1
+        or m.actuator_gear.shape[0] > 1
+      )
+      wp.launch(
+        _has_euler_damping,
+        dim=(d.nworld if is_batched else 1, m.nv),
+        inputs=[
+          m.jnt_actuatorid,
+          m.dof_jntid,
+          m.dof_damping,
+          m.dof_dampingpoly,
+          m.actuator_trntype,
+          m.actuator_trnid,
+          m.actuator_damping,
+          m.actuator_dampingpoly,
+          m.actuator_gear,
+        ],
+        outputs=[has_damp],
+      )
+      wp.capture_if(has_damp, on_true=_solve_damping, on_false=lambda: wp.copy(qacc, d.qacc))
+    else:
+      _solve_damping()
     advance(m, d, qacc)
   else:
     advance(m, d, d.qacc)
