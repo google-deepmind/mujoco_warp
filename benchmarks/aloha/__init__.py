@@ -29,6 +29,7 @@ BENCHMARKS = [
     "mjcf": "scene_sdf.xml",
     "nworld": 8192,
     "nconmax": 192,
+    "nccdmax": 2,
     "njmax": 1024,
     "replay": "handover_sdf.npz",
     "assets": [(ASSETS[0], "aloha"), (ASSETS[1], "model/plugin/sdf/asset", "assets")],
