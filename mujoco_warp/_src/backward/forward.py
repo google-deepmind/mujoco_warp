@@ -124,7 +124,7 @@ def _next_velocity3(
 
 
 @wp.kernel
-def _advance_state(
+def _next_position_velocity(
   # Model:
   opt_timestep: wp.array[float],
   jnt_type: wp.array[int],
@@ -139,7 +139,7 @@ def _advance_state(
   qpos_out: wp.array2d[float],
   qvel_out: wp.array2d[float],
 ):
-  """Replays forward state integration; launched with adjoint=True for its VJP."""
+  """Replay the qvel and qpos updates together for Warp autodiff."""
   worldid, jntid = wp.tid()
   dt = opt_timestep[worldid % opt_timestep.shape[0]]
   jnttype = jnt_type[jntid]
@@ -399,7 +399,7 @@ def _can_tile_advance(m: Model, d: Data, integration: SavedIntegration):
 
 
 @event_scope
-def _advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, integration: SavedIntegration) -> wp.array:
+def _integration_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, integration: SavedIntegration) -> wp.array:
   """Reverse integration and return the right-hand side for the Hessian solve.
 
   Reverse the position update into adj_qvel. An explicit velocity update
@@ -455,7 +455,7 @@ def _advance_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext, i
   io_bwd.reset(m, bc)
 
   wp.launch(
-    _advance_state,
+    _next_position_velocity,
     dim=(nworld, m.njnt),
     inputs=[m.opt.timestep, m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, d_bwd.qvel, qacc_step],
     # next_position writes through its output array during the reverse replay.
@@ -901,7 +901,7 @@ def step_backward(step: SavedStep):
 
   # Integration and the implicit solve are independent of the pose and copy VJPs.
   with wp.ScopedStream(stream):
-    hessian_rhs = _advance_backward(m, d_out, d_bwd, bc, integration)
+    hessian_rhs = _integration_backward(m, d_out, d_bwd, bc, integration)
     solver_bwd.solve_backward(m, d_bwd, hessian_rhs, bc, adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None)
 
   if m.nmocap:
