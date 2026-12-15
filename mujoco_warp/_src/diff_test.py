@@ -26,6 +26,7 @@ from warp._src import context as wp_context
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
+from mujoco_warp._src import bwd
 from mujoco_warp._src import diff
 
 _API_RULES = dict(diff.RULES)  # the rules registered when mujoco_warp is imported
@@ -427,6 +428,19 @@ class DiffApiTest(parameterized.TestCase):
     self.assertTrue(wp.config.verify_autograd_array_access)
     self.assertEqual(saved, [y])
     np.testing.assert_array_equal(y.numpy(), 2.0)
+
+  @parameterized.parameters("step", "fwd_kinematics")
+  def test_builtin_backward(self, name):
+    """Wrapping a function again preserves its decorated backward and leaves other rules alone."""
+    fn = getattr(mjw, name).__wrapped__
+    rule = _API_RULES[name]
+    self.assertIs(rule.backward, getattr(bwd, f"{name}_backward"))
+    diff.RULES[name] = rule
+    namespace = {name: fn}
+    diff.differentiable(namespace)
+    self.assertIs(namespace[name].__wrapped__, fn)
+    self.assertEqual([key for key, rule in diff.RULES.items() if rule is not None], [name])
+    self.assertIs(diff.RULES[name], rule)
 
   def test_differentiable(self):
     # Every public function is wrapped and keeps its metadata:

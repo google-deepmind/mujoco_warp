@@ -4115,8 +4115,23 @@ def discrete(m: Model, d: Data):
 
 
 @event_scope
-def step(m: Model, d: Data):
-  """Advance simulation."""
+def step(m: Model, d: Data, d_out: Optional[Data] = None):
+  """Advance simulation.
+
+  An in-place step advances d. An out-of-place step copies the step inputs from d to d_out,
+  then advances d_out, leaving d unchanged.
+
+  On a wp.Tape, each step requires distinct d and d_out and records one analytic adjoint
+  that propagates gradients from d_out to d. Preserve both Data objects until backward.
+  """
+  inplace = d_out is None or d_out is d
+  if not inplace:
+    # Importing bwd at module scope would register step's backward rule before diff.py wraps step.
+    from mujoco_warp._src import bwd  # noqa: PLC0415
+
+    bwd.copy_state_step(m, d, d_out)
+    d = d_out
+
   forward(m, d)
 
   if m.opt.integrator == IntegratorType.EULER:

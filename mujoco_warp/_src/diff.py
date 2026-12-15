@@ -513,3 +513,6 @@ def differentiable(namespace: dict[str, object]) -> None:
   for name, obj in list(namespace.items()):
     if inspect.isfunction(obj) and not name.startswith("_"):
       namespace[name] = _wrap(obj)
+
+  # Import the decorated backward functions after their public signatures are known.
+  from mujoco_warp._src import bwd  # noqa: F401, PLC0415
