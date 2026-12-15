@@ -55,7 +55,7 @@ Cloth on a work table.  This benchmark exercises [MuJoCo deformable bodies](http
 | Timestep | 0.002s |
 | Solver | CG |
 | Friction | Pyramidal |
-| Integrator | Euler |
+| Integrator | Discrete |
 | Matrix Format | Sparse |
 
 ![aloha_cloth](rollout_cloth.webp)
