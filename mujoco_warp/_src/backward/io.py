@@ -33,8 +33,8 @@ from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.backward.types import ModelInfo
+from mujoco_warp._src.backward.types import SavedFwdKinematics
 from mujoco_warp._src.backward.types import SavedIntegration
-from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
@@ -445,7 +445,7 @@ def save_step_inputs(
   tape: wp.Tape, m: Model, d: Data, d_out: Data, info: ModelInfo, model_fields: tuple[str, ...]
 ) -> SavedStep:
   """Check the output before promoting gradients and retain the input bindings."""
-  previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, (SavedStep, SavedKinematics))]
+  previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, (SavedStep, SavedFwdKinematics))]
   if previous:
     steps = (state for state in previous if isinstance(state, SavedStep))
     protected = itertools.chain.from_iterable(buffers for step in steps for buffers in (step.in_buffers, step.out_buffers))
@@ -498,7 +498,7 @@ def step_replays(m: Model, d_out: Data | None, *, d_in: Data | None = None) -> t
   )
 
 
-def _save_poses(fk: SavedKinematics):
+def _save_poses(fk: SavedFwdKinematics):
   fields = ("qpos", "mocap_quat", *BackwardFields.KINEMATICS_SAVED)
   # A later FK call can overwrite these attachment poses before backward.
   if fk.m.ntendon or fk.m.nflex:
@@ -511,13 +511,13 @@ def _save_poses(fk: SavedKinematics):
   fk.d_bwd = dataclasses.replace(fk.d_out, **saved)
 
 
-def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data) -> SavedKinematics:
+def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data) -> SavedFwdKinematics:
   """Preserve earlier poses before a refresh overwrites them."""
-  previous = (s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedKinematics, SavedStep)))
+  previous = (s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedFwdKinematics, SavedStep)))
   bc = get_context(m, d, None, previous)
-  fk = SavedKinematics(m=diff.snapshot(m), d_out=diff.snapshot(d), context=bc)
+  fk = SavedFwdKinematics(m=diff.snapshot(m), d_out=diff.snapshot(d), context=bc)
   for index, state in diff.recorded_states(tape):
-    if not isinstance(state, (SavedKinematics, SavedStep)):
+    if not isinstance(state, (SavedFwdKinematics, SavedStep)):
       continue
     if not any(diff.overlaps(vars(state.d_out)[name], vars(d)[name]) for name in BackwardFields.KINEMATICS_SAVED):
       continue
@@ -531,7 +531,7 @@ def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data) -> SavedKinematics:
   return fk
 
 
-def save_kinematics_outputs(fk: SavedKinematics):
+def save_kinematics_outputs(fk: SavedFwdKinematics):
   step = fk.previous_step
   if step is None:
     # A standalone FK can be followed by another in-place call.

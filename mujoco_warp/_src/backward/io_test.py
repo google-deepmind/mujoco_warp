@@ -33,8 +33,8 @@ from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import CollisionBackwardContext
 from mujoco_warp._src.backward.types import ModelInfo
+from mujoco_warp._src.backward.types import SavedFwdKinematics
 from mujoco_warp._src.backward.types import SavedIntegration
-from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
 
 
@@ -45,7 +45,7 @@ def _step_contexts(tape: wp.Tape) -> list[BackwardContext]:
 
 
 class ContextTest(parameterized.TestCase):
-  @parameterized.parameters(ModelInfo, CollisionBackwardContext, BackwardContext, SavedIntegration, SavedStep, SavedKinematics)
+  @parameterized.parameters(ModelInfo, CollisionBackwardContext, BackwardContext, SavedIntegration, SavedStep, SavedFwdKinematics)
   def test_docstring_order(self, mjw_class):
     """Tests that docstring attribute order matches class attribute order."""
     attributes = mjw_class.__doc__.split("Attributes:")[1].splitlines()

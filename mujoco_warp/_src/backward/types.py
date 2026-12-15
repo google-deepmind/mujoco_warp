@@ -473,7 +473,7 @@ class SavedStep:
 
 
 @dataclasses.dataclass
-class SavedKinematics:
+class SavedFwdKinematics:
   """Data retained for the backward pass of fwd_kinematics.
 
   Attributes:

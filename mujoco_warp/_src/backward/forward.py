@@ -42,8 +42,8 @@ from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.backward.types import ModelInfo
+from mujoco_warp._src.backward.types import SavedFwdKinematics
 from mujoco_warp._src.backward.types import SavedIntegration
-from mujoco_warp._src.backward.types import SavedKinematics
 from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import ConeType
@@ -847,7 +847,7 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
   record=_record_kinematics,
 )
 @event_scope
-def fwd_kinematics_backward(fk: SavedKinematics):
+def fwd_kinematics_backward(fk: SavedFwdKinematics):
   """Project body, site, tendon and flex output gradients at the recorded configuration."""
   m, d, bc = fk.m, fk.d_out, fk.context
   if not (m.ntendon or m.nflex):
