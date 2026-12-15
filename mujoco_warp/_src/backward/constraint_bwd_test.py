@@ -353,6 +353,34 @@ class ConstraintTest(parameterized.TestCase):
     d.qvel.assign(np.array([[0.6, 0.2, -0.3, 0.1, 0.2, 0.3], [-0.4, 0.3, -0.2, -0.2, 0.1, -0.1]], np.float32)[:nworld])
     self._check_step_gradient(mjm, m, d, "qvel")
 
+  @parameterized.product(nworld=(1, 2), shape=("box", "capsule"))
+  def test_box_contact_step(self, nworld, shape):
+    """Differentiate through the retained box contacts of a tilted, moving body."""
+    geom = '<geom type="box" size=".2 .15 .1"/>' if shape == "box" else '<geom type="capsule" size=".1 .2" euler="0 90 0"/>'
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option iterations="100" tolerance="1e-12">
+          <flag nativeccd="{"disable" if shape == "box" else "enable"}"/>
+        </option>
+        <worldbody>
+          <geom type="box" size=".5 .4 .1"/>
+          <body pos=".03 0 .198" euler="0 3 0">
+            <joint type="slide"/>
+            <joint axis="0 1 0"/>
+            {geom}
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=32,
+    )
+    d.qvel.assign(_values(d.qvel.shape, 0.1, 0.0))
+    self._check_step_gradient(mjm, m, d, "qpos")
+    self.assertGreater(np.linalg.norm(d.qpos.grad.numpy()), 0.0)
+
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), unsupported_collision=(False, True))
   def test_joint_equality(self, nworld, integrator, unsupported_collision):
     """Joint equality gradients match native finite differences."""
