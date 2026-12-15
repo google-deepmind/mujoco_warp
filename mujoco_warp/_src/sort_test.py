@@ -232,15 +232,23 @@ class SortTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
+        <option integrator="discrete"/>
         <worldbody>
-          <flexcomp name="cloth0" type="grid" count="3 3 1" spacing=".1 .1 .1" radius=".02" mass=".5">
-            <edge damping=".1"/>
-            <contact margin=".01" selfcollide="none"/>
-          </flexcomp>
-          <flexcomp name="cloth1" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .01" radius=".02" mass=".5">
-            <edge damping=".1"/>
-            <contact margin=".01" selfcollide="none"/>
-          </flexcomp>
+          <body name="b0">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+            <flexcomp name="cloth0" type="grid" count="3 3 1" spacing=".1 .1 .1" radius=".02" mass=".5" rigid="true">
+              <contact margin=".01" selfcollide="none"/>
+            </flexcomp>
+          </body>
+          <body name="b1">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+            <flexcomp name="cloth1" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .01"
+                      radius=".02" mass=".5" rigid="true">
+              <contact margin=".01" selfcollide="none"/>
+            </flexcomp>
+          </body>
         </worldbody>
       </mujoco>
       """,
@@ -337,7 +345,7 @@ class SortTest(parameterized.TestCase):
     mjw.reset_data(m, d)
     if nworld == 2:
       qpos = d.qpos.numpy().copy()
-      qpos[1, 2::3] += 0.002
+      qpos[1, 2] += 0.002
       d.qpos.assign(qpos)
     init_qpos = d.qpos.numpy().copy()
     init_qvel = d.qvel.numpy().copy()

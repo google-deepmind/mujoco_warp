@@ -380,6 +380,8 @@ class TypesTest(parameterized.TestCase):
       "has_1d_flex",
       "has_2d_flex",
       "has_3d_flex",
+      "has_reducible_flex",
+      "has_reducible_flex_pair",
       "max_flex_dim",
       # Precomputed body, DOF, collision, equality, tendon, wrap, and actuator index tables.
       "body_tree",
