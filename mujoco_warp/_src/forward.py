@@ -2943,7 +2943,10 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None, fre
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   # Smooth velocity derivatives into M-structure
   qH_M = wp.empty((d.nworld, m.nC), dtype=float)
-  derivative.deriv_smooth_vel(m, d, qH_M, free_block)
+  # the ellipsoid fluid derivative is added after the mapping below: M's lower-triangular layout
+  # cannot hold its upper triangle (unsymmetrized under the implicit integrator) or the
+  # off-diagonal entries of simple bodies (mapM2D == -1)
+  derivative.deriv_smooth_vel(m, d, qH_M, free_block, include_ellipsoid_fluid=False)
 
   # Map qH_M (M-structure) to qLU (D-structure) via mapM2D.
   wp.launch(
@@ -2953,8 +2956,8 @@ def implicit_qlu(m: Model, d: Data, qLU: Optional[wp.array2d[float]] = None, fre
     outputs=[qLU],
   )
 
-  # Replace the mirrored upper triangle with the unsymmetrized ellipsoid fluid derivative.
-  derivative.deriv_ellipsoid_fluid_upper(m, d, qLU)
+  # Ellipsoid fluid derivative, written directly in full D-structure as MuJoCo's qDeriv.
+  derivative.deriv_ellipsoid_fluid(m, d, qLU, m.qD_fullm_i, m.qD_fullm_j)
 
   # Compute RNE derivatives, scale by timestep, and add in-place to qLU.
   # Note: inverse dynamics Coriolis enters equations of motion as -qfrc_bias,

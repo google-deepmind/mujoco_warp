@@ -1029,58 +1029,142 @@ class ForwardTest(parameterized.TestCase):
 
     np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=1e-3, rtol=1e-3, err_msg="qvel")
 
-  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
-  def test_implicit_fluid_hinge_chain(self, jacobian):
-    """Tests the unsymmetrized ellipsoid fluid derivative on a chain without a free joint."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <option integrator="implicit" density="1000" viscosity="1e-3" gravity="0 0 0"/>
-      <worldbody>
-        <body>
-          <joint type="hinge" axis="0 0 1"/>
-          <geom type="box" size=".1 .02 .005" pos=".1 0 0" euler="20 0 0" mass="1" fluidshape="ellipsoid"/>
+  _IMPLICIT_FLUID_XML = {
+    # non-simple chain: every D entry is mapped from M
+    "hinge_chain": (
+      """
+      <body>
+        <joint type="hinge" axis="0 0 1"/>
+        <geom type="box" size=".1 .02 .005" pos=".1 0 0" euler="20 0 0" mass="1" fluidshape="ellipsoid"/>
+        <body pos=".2 0 0">
+          <joint type="hinge" axis="0 1 0"/>
+          <geom type="box" size=".1 .03 .005" pos=".1 0 0" euler="0 0 -15" mass="1" fluidshape="ellipsoid"/>
           <body pos=".2 0 0">
-            <joint type="hinge" axis="0 1 0"/>
-            <geom type="box" size=".1 .03 .005" pos=".1 0 0" euler="0 0 -15" mass="1" fluidshape="ellipsoid"/>
-            <body pos=".2 0 0">
-              <joint type="hinge" axis="1 0 0"/>
-              <geom type="box" size=".1 .03 .005" pos=".1 0 0" euler="10 0 25" mass="1" fluidshape="ellipsoid"/>
-            </body>
+            <joint type="hinge" axis="1 0 0"/>
+            <geom type="box" size=".1 .03 .005" pos=".1 0 0" euler="10 0 25" mass="1" fluidshape="ellipsoid"/>
           </body>
         </body>
-      </worldbody>
+      </body>
+      """,
+      "0.3 -0.4 0.2",
+      "2 -3 4",
+    ),
+    # simple bodies: M is diagonal, so the off-diagonal D entries have mapM2D == -1
+    "ball": (
+      """
+      <body>
+        <joint type="ball"/>
+        <geom type="box" size=".1 .02 .005" fluidshape="ellipsoid"/>
+      </body>
+      """,
+      "1 0 0 0",
+      "8 -12 16",
+    ),
+    "slides_hinge": (
+      """
+      <body>
+        <joint type="slide" axis="1 0 0"/>
+        <joint type="slide" axis="0 1 0"/>
+        <joint type="hinge" axis="0 0 1"/>
+        <geom type="box" size=".1 .02 .005" fluidshape="ellipsoid"/>
+      </body>
+      """,
+      "0.1 -0.2 0.3",
+      "0.5 -0.7 4",
+    ),
+  }
+
+  def _implicit_fluid_fixture(
+    self, model, nworld=1, jacobian=mujoco.mjtJacobian.mjJAC_AUTO, flags="", fluid='density="1000" viscosity="1e-3"'
+  ):
+    body, qpos, qvel = self._IMPLICIT_FLUID_XML[model]
+    xml = f"""
+    <mujoco>
+      <option integrator="implicit" {fluid} gravity="0 0 0">{flags}</option>
+      <worldbody>{body}</worldbody>
       <keyframe>
-        <key qpos="0.3 -0.4 0.2" qvel="2 -3 4"/>
+        <key qpos="{qpos}" qvel="{qvel}"/>
       </keyframe>
     </mujoco>
-    """,
-      keyframe=0,
-      overrides={"opt.jacobian": jacobian},
-    )
+    """
+    return test_data.fixture(xml=xml, keyframe=0, nworld=nworld, overrides={"opt.jacobian": jacobian})
 
+  @staticmethod
+  def _implicit_qlu_dense(mjm, m, d):
+    qLU = wp.empty((d.nworld, m.nD), dtype=float)
+    qLU.fill_(wp.inf)
+    forward.implicit_qlu(m, d, qLU=qLU)
+    out = []
+    for w in range(d.nworld):
+      dense = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sparse2dense(dense, qLU.numpy()[w].astype(np.float64), mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+      out.append(dense)
+    return out
+
+  @staticmethod
+  def _mj_implicit_expected(mjm, mjd):
+    """Runs mj_implicit and returns MuJoCo's M - dt * qDeriv, including its upper triangle."""
     mujoco.mj_implicit(mjm, mjd)
-
-    # M - dt * qDeriv, including its upper triangle
     mj_qDeriv = np.zeros((mjm.nv, mjm.nv))
     mujoco.mju_sparse2dense(mj_qDeriv, mjd.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
     mj_M = np.zeros((mjm.nv, mjm.nv))
     mujoco.mju_sym2dense(mj_M, mjd.M, mjm.M_rownnz, mjm.M_rowadr, mjm.M_colind)
-    expected = mj_M - mjm.opt.timestep * mj_qDeriv
+    return mj_M - mjm.opt.timestep * mj_qDeriv
+
+  @parameterized.product(
+    model=("hinge_chain", "ball", "slides_hinge"),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    nworld=(1, 2),
+  )
+  def test_implicit_fluid(self, model, jacobian, nworld):
+    """Tests the unsymmetrized ellipsoid fluid derivative in qLU against MuJoCo's full qDeriv."""
+    mjm, mjd, m, d = self._implicit_fluid_fixture(model, nworld=nworld, jacobian=jacobian)
+
+    if model != "hinge_chain":
+      self.assertIn(-1, mjm.mapM2D)
+
+    # world 1 gets a different velocity, so its fluid derivative differs from world 0's
+    mj_datas = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      mjd1.qvel[:] *= 1.5
+      mujoco.mj_forward(mjm, mjd1)
+      mj_datas.append(mjd1)
+      qvel = d.qvel.numpy()
+      qvel[1] = mjd1.qvel
+      d.qvel.assign(qvel)
+    mjw.forward(m, d)
+
+    expected = [self._mj_implicit_expected(mjm, mjd_w) for mjd_w in mj_datas]
 
     # the fluid derivative is not symmetric, so the upper triangle is not the lower one mirrored
-    self.assertGreater(np.abs(expected - expected.T).max(), 1e-4)
+    for e in expected:
+      self.assertGreater(np.abs(e - e.T).max(), 1e-4)
 
-    qLU = wp.empty((d.nworld, m.nD), dtype=float)
-    qLU.fill_(wp.inf)
-    forward.implicit_qlu(m, d, qLU=qLU)
-    mjw_qLU = np.zeros((mjm.nv, mjm.nv))
-    mujoco.mju_sparse2dense(mjw_qLU, qLU.numpy()[0].astype(np.float64), mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+    mjw_qLU = self._implicit_qlu_dense(mjm, m, d)
+    for w in range(nworld):
+      np.testing.assert_allclose(mjw_qLU[w], expected[w], atol=1e-6, rtol=1e-5, err_msg=f"M - dt * qDeriv, world {w}")
+    if nworld == 2:
+      self.assertGreater(np.abs(mjw_qLU[0] - mjw_qLU[1]).max(), 1e-4)
+
+    mjw.implicit(m, d)
+    for w in range(nworld):
+      np.testing.assert_allclose(d.qvel.numpy()[w], mj_datas[w].qvel, atol=1e-5, rtol=1e-5, err_msg=f"qvel, world {w}")
+
+  @parameterized.parameters("hinge_chain", "ball", "slides_hinge")
+  def test_implicit_fluid_spring_damper_disabled(self, model):
+    """With spring and damper both disabled, MuJoCo skips all fluid derivatives."""
+    flags = '<flag spring="disable" damper="disable"/>'
+    mjm, mjd, m, d = self._implicit_fluid_fixture(model, flags=flags)
+    _, _, m_nofluid, d_nofluid = self._implicit_fluid_fixture(model, flags=flags, fluid='density="0" viscosity="0"')
+
+    expected = self._mj_implicit_expected(mjm, mjd)
+    mjw_qLU = self._implicit_qlu_dense(mjm, m, d)[0]
     np.testing.assert_allclose(mjw_qLU, expected, atol=1e-6, rtol=1e-5, err_msg="M - dt * qDeriv")
 
-    mjw.solve(m, d)
-    mjw.implicit(m, d)
-    np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=1e-5, rtol=1e-5, err_msg="qvel")
+    # no fluid derivative at all in qLU
+    np.testing.assert_allclose(mjw_qLU, self._implicit_qlu_dense(mjm, m_nofluid, d_nofluid)[0], atol=1e-7)
 
   def test_implicit_coriolis_two_hinge(self):
     """Verify implicit integrator with non-planar multi-body Coriolis coupling tracks MuJoCo."""
