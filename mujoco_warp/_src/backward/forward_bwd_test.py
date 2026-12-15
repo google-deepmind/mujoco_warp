@@ -124,6 +124,7 @@ class ForwardTest(parameterized.TestCase):
     "speculative",
     "noslip",
     "implicitfast_free",
+    "friction_mixing",
     "model_param",
     "mocap_grad",
     "solver",
@@ -172,9 +173,13 @@ class ForwardTest(parameterized.TestCase):
     elif case == "implicitfast_free":
       m.opt.integrator = mjw.IntegratorType.IMPLICITFAST
       reason = "implicitfast on free bodies"
+    elif case == "friction_mixing":
+      m.opt.fricmix = mjw.FricMix.GEOMETRIC
+      m.geom_friction.requires_grad = True
+      reason = "friction mixing"
     elif case == "model_param":
-      m.body_mass.requires_grad = True
-      reason = "body_mass"
+      m.body_pos.requires_grad = True
+      reason = "body_pos"
     elif case == "mocap_grad":
       d.mocap_pos.requires_grad = True
       reason = "mocap_pos"
@@ -318,7 +323,11 @@ class ForwardTest(parameterized.TestCase):
     out = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=16)
     seed = wp.array(np.sin(np.arange(1, out.qvel.size + 1) * 2.7 + 2.0).reshape(out.qvel.shape).astype(np.float32))
     names = ("qpos", "qvel", "ctrl", "xfrc_applied")
-    arrays = (d.qpos, d.qvel, d.ctrl, d.xfrc_applied)
+    params = ("body_mass", "jnt_stiffness", "dof_damping", "dof_armature", "dof_frictionloss")
+    for name in params:
+      vars(m)[name].requires_grad = True
+    names += params
+    arrays = (d.qpos, d.qvel, d.ctrl, d.xfrc_applied, *(vars(m)[name] for name in params))
 
     if mode == "all":
       # Repeat full forward step + backward rollout end-to-end.
@@ -856,12 +865,12 @@ class StateTest(parameterized.TestCase):
     initial_qpos = d0.qpos.numpy().copy()
 
     # A failed step does not protect its buffers on the same tape.
-    m.body_mass.requires_grad = True
+    m.body_pos.requires_grad = True
     with wp.Tape() as tape:
       with self.assertRaises(NotImplementedError):
         mjw.step(m, d0, d1)
       self.assertEmpty(tape.launches)
-      m.body_mass.requires_grad = False
+      m.body_pos.requires_grad = False
 
       mjw.step(m, d0, d1)
       d1_qpos = d1.qpos.numpy().copy()

@@ -45,6 +45,7 @@ from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import DynType
 from mujoco_warp._src.types import EnableBit
+from mujoco_warp._src.types import FricMix
 from mujoco_warp._src.types import GainType
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
@@ -76,8 +77,35 @@ _REPLAY_POSE_FIELDS = (
 
 KINEMATICS_IN_FIELDS = ("qpos",)
 KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
+# Kinematics reads the inertial parameters, but the exposed poses are independent of them.
+KINEMATICS_MODEL_FIELDS = ("body_mass", "body_inertia", "body_ipos", "body_iquat")
 STEP_IN_FIELDS = ("qpos", "qvel", "act", "ctrl", "qfrc_applied", "xfrc_applied")
 STEP_OUT_FIELDS = (*STEP_IN_FIELDS, "act_dot", "qacc", *KINEMATICS_OUT_FIELDS)
+STEP_MODEL_FIELDS = (
+  *KINEMATICS_MODEL_FIELDS,
+  "qpos_spring",
+  "jnt_stiffness",
+  "jnt_stiffnesspoly",
+  "dof_armature",
+  "dof_damping",
+  "dof_dampingpoly",
+  "actuator_dynprm",
+  "actuator_gainprm",
+  "actuator_biasprm",
+  "actuator_damping",
+  "actuator_dampingpoly",
+  "actuator_armature",
+  "actuator_gear",
+  "jnt_solref",
+  "jnt_solimp",
+  "dof_solref",
+  "dof_solimp",
+  "dof_frictionloss",
+  "eq_solref",
+  "eq_solimp",
+  "geom_friction",
+  "pair_friction",
+)
 _REPLAY_FIELDS = ("qpos", "qvel", "act", *_USER_FIELDS)
 
 
@@ -473,6 +501,7 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
       "step does not support implicitfast on free bodies",
     ),
     (m.opt.cone not in (ConeType.ELLIPTIC, ConeType.PYRAMIDAL), "step supports only elliptic and pyramidal cones"),
+    (m.geom_friction.requires_grad and m.opt.fricmix != FricMix.MAX, "geom_friction gradients require maximum friction mixing"),
     (m.flg_adhesion, "step does not support adhesion"),
     (m.flg_surfacevel, "step does not support surface velocity"),
     (smooth.skip_qacc_smooth(m, d), "step does not support skipping qacc_smooth (run_qacc_smooth=False)"),
@@ -505,6 +534,18 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
     return ("non-identity actuator/control mapping (requires one control per actuator in actuator order)",)
   if np.any(m.jnt_actgravcomp.numpy() != 0):
     return ("gravity compensation routed to an actuator (jnt_actgravcomp)",)
+
+  # Compiling a standalone free body can omit structurally zero mass couplings.
+  # Changing the inertial frame would require those entries even at the original pose.
+  if m.body_freeadr.size and (m.body_ipos.requires_grad or m.body_iquat.requires_grad):
+    rowadr, rownnz, colind = m.M_rowadr.numpy(), m.M_rownnz.numpy(), m.M_colind.numpy()
+    for start in m.body_dofadr.numpy()[m.body_freeadr.numpy()]:
+      for row in range(start + 3, start + 6):
+        cols = colind[rowadr[row] : rowadr[row] + rownnz[row]]
+        if m.body_ipos.requires_grad and not np.isin(np.arange(start, start + 3), cols).all():
+          return ("body_ipos gradients require a free-body mass layout without missing couplings",)
+        if m.body_iquat.requires_grad and not np.isin(np.arange(start + 3, row + 1), cols).all():
+          return ("body_iquat gradients require a free-body mass layout without missing couplings",)
 
   if m.nu:
     trntype = m.actuator_trntype.numpy()
@@ -571,6 +612,10 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
   g(a, theta) = M * a + c - tau - J' * f = 0. Reverse integration to get direct
   input gradients and acceleration cotangent a_bar, solve H * lam = a_bar, then
   add -d(lam' * g)/dtheta at fixed a and lam.
+
+  Set requires_grad on the desired STEP_MODEL_FIELDS before recording. Gradients
+  sum across steps and worlds that share a parameter. Derived model constants such
+  as body_invweight0 and dof_invweight0 stay fixed during differentiation.
   """
   bc = _create_backward_context(m, d_out)
   d_bwd = dataclasses.replace(d_out, **{name: vars(d)[name] for name in _REPLAY_FIELDS})

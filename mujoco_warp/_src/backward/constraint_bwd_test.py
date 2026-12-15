@@ -482,6 +482,135 @@ class ConstraintTest(parameterized.TestCase):
       self.assertNotEqual(native.efc_state[1], mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC)
 
   @parameterized.product(
+    layout=((1, 1, "dense"), (2, 1, "sparse"), (2, 2, "dense")),
+    case=(
+      "limit",
+      "friction_stick",
+      "friction_slide",
+      "equality",
+      "geom_friction",
+      "pair_friction",
+      "pyramidal_geom_friction",
+      "pyramidal_pair_friction",
+    ),
+  )
+  def test_constraint_parameters(self, layout, case):
+    """Compare shared and per-world constraint parameters against CPU step perturbations."""
+    nworld, model_worlds, jacobian = layout
+    cone = "pyramidal" if case.startswith("pyramidal_") else "elliptic"
+    case = case.removeprefix("pyramidal_")
+    fields = {
+      "limit": ("jnt_solref", "jnt_solimp"),
+      "friction_stick": ("dof_solref", "dof_solimp"),
+      "friction_slide": ("dof_frictionloss",),
+      "equality": ("eq_solref", "eq_solimp"),
+      "geom_friction": ("geom_friction",),
+      "pair_friction": ("pair_friction",),
+    }[case]
+    contact = case.endswith("_friction")
+    joint = "<freejoint/>" if contact else '<joint name="j0" type="slide" limited="true" range="-.1 .1"/>'
+    pair = '<pair geom1="floor" geom2="ball" condim="6" friction=".6 .4 .03 .02 .01"/>' if case == "pair_friction" else ""
+    equality = '<joint joint1="j0" joint2="j1" polycoef="0 .8 .2 0 0" solref=".03 1" solimp=".7 .9 .05 .4 2"/>'
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".005" solver="Newton" cone="{cone}" jacobian="{jacobian}"
+                gravity="0 0 {0 if case.startswith("friction") else -9.81}"
+                iterations="100" tolerance="1e-12"/>
+        <default>
+          <joint solreflimit=".03 1" solimplimit=".7 .9 .05 .4 2"
+                 solreffriction=".03 1" solimpfriction=".7 .9 .05 .4 2"
+                 frictionloss="{1 if case.startswith("friction") else 0}"/>
+        </default>
+        <worldbody>
+          <geom name="floor" type="plane" size="1 1 .1" friction=".8 .02 .04" condim="6"
+                contype="{int(contact)}" conaffinity="{int(contact)}"/>
+          <body pos="0 0 .19">
+            {joint}
+            <geom name="ball" size=".2" mass="1" friction=".6 .05 .02" condim="6"
+                  contype="{int(contact)}" conaffinity="{int(contact)}"/>
+          </body>
+          <body pos="1 0 0">
+            <joint name="j1" type="slide"/>
+            <geom size=".1" mass="1.4" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <contact>{pair}</contact>
+        <equality>{equality if case == "equality" else ""}</equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2 if contact else 0,
+      njmax=12,
+      batch_sizes={name: model_worlds for name in fields},
+    )
+    qpos = d.qpos.numpy().copy()
+    if case == "limit":
+      qpos[:, 0] = [0.115, -0.135][:nworld]
+    elif case == "equality":
+      qpos[:] = np.array([[0.03, 0.02], [-0.025, 0.01]])[:nworld]
+    elif contact and nworld == 2:
+      qpos[1, 2] -= 0.004
+    d.qpos.assign(qpos)
+    qvel = np.linspace(0.2, 0.8, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
+    if case == "friction_stick":
+      qvel *= 0.001
+    d.qvel.assign(qvel)
+    if pair:
+      # A predefined pair replaces geom friction even when both gradients are requested.
+      m.geom_friction.requires_grad = True
+    for name in fields:
+      field = vars(m)[name]
+      if model_worlds == 2:
+        values = field.numpy()
+        values[1] *= 1.03
+        field.assign(values)
+      field.requires_grad = True
+    seed = np.linspace(-0.3, 0.7, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
+    out = mjw.make_data(mjm, nworld=nworld, naconmax=d.naconmax, njmax=d.njmax)
+    out.qvel.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    for name in fields:
+      vars(m)[name].grad.fill_(0.125)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    if pair:
+      np.testing.assert_array_equal(m.geom_friction.grad.numpy(), 0.0)
+    parameters = {name: vars(m)[name].numpy().astype(float) for name in fields}
+
+    next_qvel = out.qvel.numpy()
+
+    def reference(check_forward=False):
+      loss = 0.0
+      for world in range(nworld):
+        for name in fields:
+          getattr(mjm, name)[:] = parameters[name][world % model_worlds]
+        native = mujoco.MjData(mjm)
+        native.qpos[:], native.qvel[:] = qpos[world], qvel[world]
+        mujoco.mj_step(mjm, native)
+        self.assertGreater(native.nefc, 0)
+        if check_forward:
+          np.testing.assert_allclose(next_qvel[world], native.qvel, rtol=5e-5 if contact else 1e-5, atol=1e-5)
+        loss += seed[world] @ native.qvel
+      return loss
+
+    reference(check_forward=True)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*next_qvel))
+    for name in fields:
+      expected = np.zeros_like(parameters[name])
+      for index in np.ndindex(expected.shape):
+        original = parameters[name][index]
+        values = []
+        for sign in (-1, 1):
+          parameters[name][index] = original + sign * 1e-6
+          values.append(reference())
+        parameters[name][index] = original
+        expected[index] = (values[1] - values[0]) / 2e-6
+      self.assertGreater(np.linalg.norm(expected), 1e-7, msg=name)
+      np.testing.assert_allclose(vars(m)[name].grad.numpy() - 0.125, expected, rtol=2e-4, atol=1e-5, err_msg=name)
+
+  @parameterized.product(
     nworld=(1, 2), cone=("pyramidal", "elliptic"), integrator=("Euler", "implicitfast"), jacobian=("sparse", "dense")
   )
   def test_contact_rollout(self, nworld, cone, integrator, jacobian):

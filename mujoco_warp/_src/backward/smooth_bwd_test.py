@@ -539,7 +539,7 @@ class SmoothTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), joint=("hinge", "slide", "ball", "free"))
   def test_spring_qpos(self, nworld, joint):
-    """Verify qpos gradients with polynomial joint springs across all joint types."""
+    """Check the state, rest pose and polynomial coefficients for each spring type."""
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -555,7 +555,13 @@ class SmoothTest(parameterized.TestCase):
       nworld=nworld,
       nconmax=0,
       njmax=0,
+      batch_sizes={"qpos_spring": nworld, "jnt_stiffness": nworld, "jnt_stiffnesspoly": nworld},
     )
+    if nworld == 2:
+      # A zero spring still has a derivative with respect to its coefficients.
+      m.jnt_stiffness[1:].zero_()
+      m.jnt_stiffnesspoly[1:].zero_()
+    m.qpos_spring.requires_grad = m.jnt_stiffness.requires_grad = m.jnt_stiffnesspoly.requires_grad = True
     qpos = d.qpos.numpy().copy()
     for world in range(nworld):
       position = qpos[world].astype(float)
@@ -563,22 +569,286 @@ class SmoothTest(parameterized.TestCase):
       qpos[world] = position
     d.qpos.assign(qpos)
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.qvel.fill_(wp.inf)
     seed = np.linspace(-0.7, 0.4, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
     tape.backward(grads={out.qvel: wp.array(seed)})
     qpos_grad = d.qpos.grad.numpy()
 
-    def eval_step(world, q):
+    def eval_step(world, q, rest):
+      mjm.qpos_spring[:] = rest
       native = mujoco.MjData(mjm)
       native.qpos[:] = q
       mujoco.mj_step(mjm, native)
       return seed[world] @ native.qvel
 
     for world in range(nworld):
-      _check_qpos_fd(mjm, qpos[world], qpos_grad[world], lambda q: eval_step(world, q), rtol=1e-4, atol=1e-5)
+      mjm.jnt_stiffness[:] = m.jnt_stiffness.numpy()[world]
+      mjm.jnt_stiffnesspoly[:] = m.jnt_stiffnesspoly.numpy()[world]
+      q, rest = qpos[world], m.qpos_spring.numpy()[world]
+      _check_qpos_fd(mjm, q, qpos_grad[world], lambda x: eval_step(world, x, rest), rtol=1e-4)
+      _check_qpos_fd(mjm, rest, m.qpos_spring.grad.numpy()[world], lambda x: eval_step(world, q, x), rtol=1e-4)
+      for name in ("jnt_stiffness", "jnt_stiffnesspoly"):
+        field = getattr(mjm, name)
+        actual = vars(m)[name].grad.numpy()[world]
+        for index in np.ndindex(field.shape):
+          value = field[index]
+          field[index] = value + 1e-6
+          plus = eval_step(world, q, rest)
+          field[index] = value - 1e-6
+          minus = eval_step(world, q, rest)
+          field[index] = value
+          np.testing.assert_allclose(actual[index], (plus - minus) / 2e-6, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(*qpos_grad))
+
+  @parameterized.product(integrator=("Euler", "implicitfast"), worlds=((1, 1), (2, 1), (2, 2)))
+  def test_mass_and_armature(self, integrator, worlds):
+    """Mass and armature gradients include both the acceleration and integration terms."""
+    nworld, model_worlds = worlds
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".04" gravity="0 0 0" solver="Newton" integrator="{integrator}"/>
+        <worldbody>
+          <body>
+            <joint type="slide" damping="10" armature=".3"/>
+            <geom size=".1" mass=".7" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"body_mass": model_worlds, "dof_armature": model_worlds},
+    )
+    d.qvel.assign(np.array([[0.8], [-0.6]], np.float32)[:nworld])
+    d.qfrc_applied.fill_(1.2)
+    if model_worlds == 2:
+      mass = m.body_mass.numpy()
+      mass[1, 1] = 1.1
+      m.body_mass.assign(mass)
+      m.dof_armature.assign(np.array([[0.3], [0.2]], np.float32))
+    m.body_mass.requires_grad = m.dof_armature.requires_grad = True
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    for name in ("qpos", "qvel", "qacc"):
+      vars(out)[name].fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    m.body_mass.grad.fill_(0.25)
+    m.dof_armature.grad.fill_(0.25)
+    tape.backward(
+      grads={out.qpos: wp.full_like(out.qpos, 0.3), out.qvel: wp.ones_like(out.qvel), out.qacc: wp.full_like(out.qacc, 0.01)}
+    )
+    masses = m.body_mass.numpy()[:, 1] + m.dof_armature.numpy()[:, 0]
+    mass = masses[np.arange(nworld) % model_worlds]
+    dt = mjm.opt.timestep
+    force = 1.2 - 10 * d.qvel.numpy()[:, 0]
+    per_world = -dt * (1 + 0.3 * dt) * force / (mass + dt * 10) ** 2 - 0.01 * force / mass**2
+    expected = 0.25 + per_world.reshape(-1, model_worlds).sum(axis=0)
+    np.testing.assert_allclose(m.body_mass.grad.numpy()[:, 1], expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(m.dof_armature.grad.numpy()[:, 0], expected, rtol=1e-5, atol=1e-5)
+    for world in range(nworld):
+      mjm.body_mass[1] = m.body_mass.numpy()[world % model_worlds, 1]
+      mjm.dof_armature[0] = m.dof_armature.numpy()[world % model_worlds, 0]
+      native = mujoco.MjData(mjm)
+      mujoco.mj_setConst(mjm, native)
+      native.qvel[:], native.qfrc_applied[:] = d.qvel.numpy()[world], 1.2
+      mujoco.mj_step(mjm, native)
+      np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qvel.numpy()))
+    tape.zero()
+    np.testing.assert_array_equal(m.body_mass.grad.numpy(), 0)
+    np.testing.assert_array_equal(m.dof_armature.grad.numpy(), 0)
+
+  @parameterized.product(worlds=((1, 1), (2, 1), (2, 2)), case=(("Euler", "hinge"), ("implicitfast", "free")))
+  def test_inertial_parameters(self, worlds, case):
+    """Check shared and per-world inertial parameters on joint and welded bodies."""
+    nworld, model_worlds = worlds
+    integrator, joint = case
+    names = ("body_mass", "body_inertia", "body_ipos", "body_iquat")
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".01" solver="Newton" integrator="{integrator}"/>
+        <worldbody>
+          <body pos=".2 -.1 .3" euler="17 -23 9">
+            <joint type="{joint}" axis=".2 .7 .3" damping=".6" armature=".03"/>
+            <inertial pos=".13 -.08 .1" mass="1" diaginertia=".2 .3 .4" euler="11 19 -27"/>
+            <geom type="box" size=".1 .2 .3" contype="0" conaffinity="0"/>
+            <body pos=".3 .1 -.2" euler="21 -13 19">
+              <joint type="ball" damping=".2" armature=".02"/>
+              <inertial pos="-.1 .05 .07" mass=".6" diaginertia=".04 .06 .07" euler="-9 31 7"/>
+              <geom size=".1" contype="0" conaffinity="0"/>
+              <body pos=".2 .1 -.1" gravcomp=".3">
+                <inertial pos="-.03 .08 .04" mass=".2" diaginertia=".01 .02 .025" euler="5 3 11"/>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={name: model_worlds for name in (*names, "body_subtreemass")},
+    )
+    qpos = d.qpos.numpy().copy()
+    for world in range(nworld):
+      position = qpos[world].astype(float)
+      mujoco.mj_integratePos(mjm, position, _values((m.nv,), phase=world).astype(float), 0.2)
+      qpos[world] = position
+    d.qpos.assign(qpos)
+    qvel = _values(d.qvel.shape, 3.0, 1.3)
+    d.qvel.assign(qvel)
+    wrench = _values((nworld, m.nbody, 6), phase=1.5)
+    d.xfrc_applied.assign(wrench)
+    for name in names:
+      field = vars(m)[name]
+      if model_worlds == 2:
+        values = field.numpy()
+        if name == "body_iquat":
+          for body in range(1, m.nbody):
+            rotation = values[1, body].astype(float)
+            mujoco.mju_quatIntegrate(rotation, np.array([0.2, -0.3, 0.4]), 0.2)
+            values[1, body] = rotation
+        else:
+          values[1] *= 1.2
+        field.assign(values)
+      field.requires_grad = True
+    mjw.set_const(m, d, groups=mjw.SetConstGroup.FIXED)
+    seed = _values(d.qvel.shape, phase=2.0)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    out.qvel.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    for name in names:
+      vars(m)[name].grad.fill_(0.125)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    parameters = {name: vars(m)[name].numpy().astype(float) for name in names}
+
+    def reference(check_forward=False):
+      loss = 0.0
+      for world in range(nworld):
+        for name in names:
+          getattr(mjm, name)[:] = parameters[name][world % model_worlds]
+        native = mujoco.MjData(mjm)
+        mujoco.mj_setConst(mjm, native)
+        native.qpos[:], native.qvel[:] = qpos[world], qvel[world]
+        native.xfrc_applied[:] = wrench[world]
+        mujoco.mj_step(mjm, native)
+        if check_forward:
+          np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
+        loss += seed[world] @ native.qvel
+      return loss
+
+    reference(check_forward=True)
+    for name in names:
+      actual = vars(m)[name].grad.numpy() - 0.125
+      self.assertGreater(np.linalg.norm(actual[:, 1:]), 1e-5)
+      for batch in range(model_worlds):
+        for body in range(1, m.nbody):
+          original = parameters[name][batch, body].copy()
+          for direction in np.eye(1 if name == "body_mass" else 3):
+            values, perturbed = [], []
+            for sign in (-1, 1):
+              value = original.copy()
+              if name == "body_iquat":
+                mujoco.mju_quatIntegrate(value, direction, sign * 1e-5)
+              else:
+                value += sign * 1e-5 * direction.reshape(value.shape)
+              parameters[name][batch, body] = value
+              perturbed.append(value)
+              values.append(reference())
+            parameters[name][batch, body] = original
+            tangent = (perturbed[1] - perturbed[0]) / 2e-5
+            np.testing.assert_allclose(
+              np.sum(actual[batch, body] * tangent),
+              (values[1] - values[0]) / 2e-5,
+              rtol=2e-4,
+              atol=2e-5,
+              err_msg=f"{name} {batch} {body}",
+            )
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qvel.numpy()))
+
+  def test_batched_inertial_parameters(self):
+    """Each parameter sums only the worlds that share the same model row."""
+    nworld = 17  # The last batch is partial for each nontrivial batch size.
+    sizes = {"body_mass": 1, "body_inertia": 2, "body_ipos": 3, "body_iquat": 5}
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <geom size=".1"/>
+          </body>
+          <body>
+            <joint axis="1 0 0" damping=".2"/>
+            <joint axis="0 1 0" damping=".1"/>
+            <inertial pos=".1 -.1 .2" mass="1" diaginertia=".2 .3 .4" euler="11 19 -27"/>
+            <body pos=".2 .1 0">
+              <geom type="box" size=".1 .04 .05" mass=".6"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes=sizes,
+    )
+    d.qpos.assign(_values(d.qpos.shape))
+    d.qvel.assign(_values(d.qvel.shape, phase=0.5))
+    d.xfrc_applied.assign(_values((nworld, m.nbody, 6), phase=1.1))
+    mid, out = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2)]
+    seed = wp.array(_values(out.qvel.shape, phase=1.7))
+
+    def gradients(model):
+      for name in sizes:
+        vars(model)[name].requires_grad = True
+      with wp.Tape() as tape:
+        mjw.step(model, d, mid)
+        mjw.step(model, mid, out)
+        mjw.fwd_kinematics(model, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+      return {name: vars(model)[name].grad.numpy() for name in sizes}
+
+    individual = gradients(mjw.put_model(mjm, batch_sizes={name: nworld for name in sizes}))
+    shared = gradients(m)
+    for name, size in sizes.items():
+      expected = np.zeros_like(shared[name], dtype=float)
+      np.add.at(expected, np.arange(nworld) % size, individual[name])
+      np.testing.assert_array_equal(shared[name][:, :2], 0.0)
+      np.testing.assert_allclose(shared[name], expected, rtol=1e-5, atol=1e-5, err_msg=name)
+
+  @parameterized.parameters("body_ipos", "body_iquat")
+  def test_compiled_inertial_layout(self, field):
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco><worldbody><body>
+        <freejoint/>
+        <geom type="box" size=".1 .2 .3" mass="1" contype="0" conaffinity="0"/>
+      </body></worldbody></mujoco>
+      """,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nconmax=0, njmax=0)
+    with wp.Tape():
+      mjw.step(m, d, out)
+    # Enabling gradients after the first step must still check the layout.
+    vars(m)[field].requires_grad = True
+    with self.assertRaisesRegex(NotImplementedError, f"{field}.*missing couplings"), wp.Tape():
+      mjw.step(m, d, out)
 
   @parameterized.product(nworld=(1, 2), prefix=(0, 28))
   def test_floating_chain(self, nworld, prefix):
@@ -811,6 +1081,96 @@ class ActuationTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*out.qacc.numpy()))
 
+  @parameterized.product(integrator=("Euler", "implicitfast"), layout=((1, 1), (2, 1), (2, 2)))
+  def test_actuator_parameters(self, integrator, layout):
+    """Check a two-step rollout with affine gain, early activation and force saturation."""
+    nworld, batch = layout
+    fields = (
+      "dof_damping",
+      "dof_dampingpoly",
+      "actuator_gainprm",
+      "actuator_biasprm",
+      "actuator_dynprm",
+      "actuator_armature",
+      "actuator_damping",
+      "actuator_dampingpoly",
+      "actuator_gear",
+    )
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".01" gravity="0 0 0" integrator="{integrator}"/>
+        <worldbody>
+          <body>
+            <joint name="s" type="slide" damping=".13 .04 .05" armature=".02"/>
+            <geom size=".1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <general joint="s" gear="-1.4" armature=".03" damping=".17 .02 .08" dyntype="filterexact"
+                   dynprm=".08" actearly="true" gaintype="affine" gainprm="1.3 .4 -.1"
+                   biastype="affine" biasprm=".04 -.8 -.3" forcerange="-.9 .9"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={name: batch for name in fields},
+    )
+    for name in fields:
+      field = vars(m)[name]
+      if batch == 2:
+        values = field.numpy().copy()
+        values[1] *= 1.02
+        field.assign(values)
+      field.requires_grad = True
+    initial = np.array([[0.15, 0.29, 0.7, 0.2], [-0.23, -0.54, -0.5, -0.3]], np.float32)[:nworld]
+    for array, values in zip((d.qpos, d.qvel, d.ctrl, d.act), initial.T):
+      array.assign(values[:, None])
+    mid, out = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2)]
+    for array in (out.qvel, out.act, out.act_dot):
+      array.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, mid)
+      mjw.step(m, mid, out)
+    tape.backward(
+      grads={
+        out.qvel: wp.ones_like(out.qvel),
+        out.act: wp.full_like(out.act, 0.4),
+        out.act_dot: wp.full_like(out.act_dot, 0.03),
+      }
+    )
+    expected = {name: np.zeros(vars(m)[name].numpy().shape, dtype=float) for name in fields}
+    for w in range(nworld):
+      for name in fields:
+        getattr(mjm, name)[:] = vars(m)[name].numpy()[w % batch]
+
+      def reference():
+        native = mujoco.MjData(mjm)
+        mujoco.mj_setConst(mjm, native)  # Simple bodies cache the reflected armature in dof_M0.
+        native.qpos[0], native.qvel[0], native.ctrl[0], native.act[0] = initial[w]
+        mujoco.mj_step(mjm, native, nstep=2)
+        return np.array([native.qvel[0], native.act[0], native.act_dot[0]])
+
+      actual = [a.numpy()[w, 0] for a in (out.qvel, out.act, out.act_dot)]
+      np.testing.assert_allclose(actual, reference(), rtol=1e-5, atol=1e-5)
+      for name in fields:
+        field = getattr(mjm, name)
+        for index in np.ndindex(field.shape):
+          value = field[index]
+          field[index] = value + 1e-6
+          plus = reference()
+          field[index] = value - 1e-6
+          minus = reference()
+          field[index] = value
+          expected[name][w % batch][index] += (plus - minus) @ [1.0, 0.4, 0.03] / 2e-6
+    for name in fields:
+      self.assertGreater(np.linalg.norm(expected[name]), 1e-7, msg=name)
+      np.testing.assert_allclose(vars(m)[name].grad.numpy(), expected[name], rtol=1e-5, atol=1e-5, err_msg=name)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qvel.numpy()))
+
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), limit=("control", "force"))
   def test_damped_control(self, nworld, integrator, limit):
     """Control gradients account for damping and actuator limits."""
@@ -838,6 +1198,7 @@ class ActuationTest(parameterized.TestCase):
     control = np.array([[0.2], [0.8]], np.float32)[:nworld]
     d.qvel.assign(velocity)
     d.ctrl.assign(control)
+    m.dof_damping.requires_grad = True
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     out.qpos.fill_(wp.inf)
     out.qvel.fill_(wp.inf)
@@ -849,8 +1210,10 @@ class ActuationTest(parameterized.TestCase):
     weight = 1 + 0.3 * dt
     expected_ctrl = dt * weight / denominator * (np.abs(control) < 0.5)
     expected_velocity = np.full((nworld, 1), mass * weight / denominator)
+    expected_damping = -dt * weight * (mass * velocity + dt * np.clip(control, -0.5, 0.5)) / denominator**2
     np.testing.assert_allclose(d.ctrl.grad.numpy(), expected_ctrl, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(d.qvel.grad.numpy(), expected_velocity, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(m.dof_damping.grad.numpy(), expected_damping.sum(0, keepdims=True), rtol=1e-5, atol=1e-5)
     for world in range(nworld):
       native = mujoco.MjData(mjm)
       native.qvel[:], native.ctrl[:] = velocity[world], control[world]
@@ -885,18 +1248,17 @@ class ActuationTest(parameterized.TestCase):
       batch_sizes={"dof_damping": nworld, "dof_dampingpoly": nworld, "jnt_stiffness": nworld},
     )
     q, u = position_control
-    state = np.array([[q, 0.12, u], [q + 0.01, -0.13, u]], np.float32)[:nworld]
-    damping = np.array([[0.2], [0.53]], np.float32)[:nworld]
-    stiffness = np.array([[0.14], [0.38]], np.float32)[:nworld]
+    state = np.array([[q, 0.12, u, 0.2, 0.14], [q + 0.01, -0.13, u, 0.53, 0.38]], np.float32)[:nworld]
     poly = np.array([[[0.23, 0.16]], [[0.42, 0.21]]], np.float32)[:nworld]
-    m.dof_damping.assign(damping)
-    m.jnt_stiffness.assign(stiffness)
     m.dof_dampingpoly.assign(poly)
-    fields = d.qpos, d.qvel, d.ctrl
+    fields = d.qpos, d.qvel, d.ctrl, m.dof_damping, m.jnt_stiffness
     for i, a in enumerate(fields):
       a.assign(state[:, i : i + 1].copy())
+    m.dof_damping.requires_grad = True
+    m.jnt_stiffness.requires_grad = True
     states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(4)]
     out = states[-1]
+    out.qvel.fill_(wp.inf)
     with wp.Tape() as tape:
       for src, dst in zip(states, states[1:]):
         mjw.step(m, src, dst)
@@ -905,16 +1267,14 @@ class ActuationTest(parameterized.TestCase):
 
     def evaluate(x):
       mujoco.mj_resetData(mjm, mjd)
-      mjd.qpos[0], mjd.qvel[0], mjd.ctrl[0] = x
+      mjd.qpos[0], mjd.qvel[0], mjd.ctrl[0], mjm.dof_damping[0], mjm.jnt_stiffness[0] = x
       mujoco.mj_step(mjm, mjd, nstep=4)
       return mjd.qvel[0]
 
     for w in range(nworld):
       x = state[w].astype(float)
-      mjm.dof_damping[:] = damping[w]
-      mjm.jnt_stiffness[:] = stiffness[w]
       mjm.dof_dampingpoly[:] = poly[w]
-      reference = [(evaluate(x + h) - evaluate(x - h)) / 2e-6 for h in np.eye(3) * 1e-6]
+      reference = [(evaluate(x + h) - evaluate(x - h)) / 2e-6 for h in np.eye(5) * 1e-6]
       np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))

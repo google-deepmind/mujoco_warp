@@ -26,6 +26,7 @@ def register(namespace: dict[str, object]) -> None:
     forward_bwd.fwd_kinematics_backward,
     in_fields=forward_bwd.KINEMATICS_IN_FIELDS,
     out_fields=forward_bwd.KINEMATICS_OUT_FIELDS,
+    model_fields=forward_bwd.KINEMATICS_MODEL_FIELDS,
     supported=forward_bwd.kinematics_supported,
   )
   diff.register_adjoint(
@@ -33,5 +34,6 @@ def register(namespace: dict[str, object]) -> None:
     forward_bwd.step_backward,
     in_fields=forward_bwd.STEP_IN_FIELDS,
     out_fields=forward_bwd.STEP_OUT_FIELDS,
+    model_fields=forward_bwd.STEP_MODEL_FIELDS,
     supported=forward_bwd.step_supported,
   )
