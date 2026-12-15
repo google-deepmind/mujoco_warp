@@ -463,11 +463,36 @@ class ForwardTest(parameterized.TestCase):
     mujoco.mj_Euler(mjm, mjd)
     mjw.solve(m, d)
     # the fast path must ignore Ma; the old path would integrate this garbage
-    d.efc.Ma.fill_(1.0e6)
+    d.efc.Ma.fill_(wp.inf)
     mjw.euler(m, d)
 
     _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
     _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
+
+  def _check_captured_euler_steps(self, mjm, d, capture, qpos0, qvel0, steps, label, damping=None):
+    """Replays captured steps and verifies qpos/qvel parity against mj_step."""
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
+    for _ in range(steps):
+      wp.capture_launch(capture.graph)
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    for w in range(d.nworld):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = qpos0[w]
+      ref.qvel[:] = qvel0[w]
+      if damping is not None:
+        mjm.dof_damping[:] = damping[0][w]
+        mjm.dof_dampingpoly[:] = damping[1][w]
+        mjm.actuator_damping[:] = damping[2][w]
+        mjm.actuator_dampingpoly[:] = damping[3][w]
+      for _ in range(steps):
+        mujoco.mj_step(mjm, ref)
+      _assert_eq(qpos[w], ref.qpos, f"{label}_{w}_qpos")
+      _assert_eq(qvel[w], ref.qvel, f"{label}_{w}_qvel")
+    if d.nworld == 2:
+      self.assertFalse(np.allclose(qvel[0], qvel[1]))
+    return qpos, qvel
 
   @parameterized.product(kind=("contacts", "equality"), nworld=(1, 2))
   def test_euler_zero_damping_capture(self, kind, nworld):
@@ -524,32 +549,12 @@ class ForwardTest(parameterized.TestCase):
     if nworld == 2:
       qpos0[1, :2] += np.array([0.1, -0.05], dtype=np.float32)
       qvel0[1] *= 1.3
-    d.qpos.assign(qpos0)
-    d.qvel.assign(qvel0)
-
-    refs = []
-    for w in range(nworld):
-      ref = mujoco.MjData(mjm)
-      ref.qpos[:] = qpos0[w]
-      ref.qvel[:] = qvel0[w]
-      mujoco.mj_forward(mjm, ref)
-      refs.append(ref)
 
     with wp.ScopedCapture() as capture:
       mjw.step(m, d)
 
-    d.qpos.assign(qpos0)
-    d.qvel.assign(qvel0)
-    for _ in range(20):
-      wp.capture_launch(capture.graph)
-    wp.synchronize()
-
+    self._check_captured_euler_steps(mjm, d, capture, qpos0, qvel0, 20, kind)
     self.assertGreater(int(d.nefc.numpy().max()), 0)
-    for w, ref in enumerate(refs):
-      for _ in range(20):
-        mujoco.mj_step(mjm, ref)
-      _assert_eq(d.qpos.numpy()[w], ref.qpos, f"{kind}_{w}_qpos")
-      _assert_eq(d.qvel.numpy()[w], ref.qvel, f"{kind}_{w}_qvel")
 
   @parameterized.parameters(1, 2)
   def test_euler_damping_runtime_mutation(self, nworld):
@@ -585,67 +590,34 @@ class ForwardTest(parameterized.TestCase):
     )
     qpos0 = np.array([[0.2, -0.3], [-0.4, 0.5]][:nworld], dtype=np.float32)
     qvel0 = np.array([[0.8, -0.5], [-0.6, 0.9]][:nworld], dtype=np.float32)
-    d.qpos.assign(qpos0)
-    d.qvel.assign(qvel0)
 
     with wp.ScopedCapture() as capture:
       mjw.step(m, d)
 
-    def replay(damping, dampingpoly, actuator_damping, actuator_dampingpoly, steps=10):
-      m.dof_damping.assign(damping)
-      m.dof_dampingpoly.assign(dampingpoly)
-      m.actuator_damping.assign(actuator_damping)
-      m.actuator_dampingpoly.assign(actuator_dampingpoly)
-      d.qpos.assign(qpos0)
-      d.qvel.assign(qvel0)
-      for _ in range(steps):
-        wp.capture_launch(capture.graph)
-      wp.synchronize()
-      return d.qpos.numpy().copy(), d.qvel.numpy().copy()
-
-    def reference(damping, dampingpoly, actuator_damping, actuator_dampingpoly, steps=10):
-      out = []
-      for w in range(nworld):
-        ref = mujoco.MjData(mjm)
-        ref.qpos[:] = qpos0[w]
-        ref.qvel[:] = qvel0[w]
-        mjm.dof_damping[:] = damping[w]
-        mjm.dof_dampingpoly[:] = dampingpoly[w]
-        mjm.actuator_damping[:] = actuator_damping[w]
-        mjm.actuator_dampingpoly[:] = actuator_dampingpoly[w]
-        mujoco.mj_forward(mjm, ref)
-        for _ in range(steps):
-          mujoco.mj_step(mjm, ref)
-        out.append((ref.qpos.copy(), ref.qvel.copy()))
-      return out
-
-    zeros = (
-      np.zeros((nworld, m.nv), dtype=np.float32),
-      np.zeros((nworld, m.nv, 2), dtype=np.float32),
-      np.zeros((nworld, m.nu), dtype=np.float32),
-      np.zeros((nworld, m.nu, 2), dtype=np.float32),
+    zeros = tuple(
+      np.zeros_like(arr.numpy()) for arr in (m.dof_damping, m.dof_dampingpoly, m.actuator_damping, m.actuator_dampingpoly)
     )
-    nonzero = (
-      np.zeros((nworld, m.nv), dtype=np.float32),
-      np.zeros((nworld, m.nv, 2), dtype=np.float32),
-      np.zeros((nworld, m.nu), dtype=np.float32),
-      np.zeros((nworld, m.nu, 2), dtype=np.float32),
-    )
+    nonzero = tuple(a.copy() for a in zeros)
     nonzero[0][:, 0] = 5.0
     nonzero[1][:, 1, 0] = 0.2
     nonzero[2][:, 0] = 0.4
+    nonzero[3][:, 0, 0] = 0.1
     if nworld == 2:
       nonzero[0][1] *= 0.5
       nonzero[2][1] *= 1.5
 
-    def check(warp, refs, label):
-      for w, (ref_qpos, ref_qvel) in enumerate(refs):
-        _assert_eq(warp[0][w], ref_qpos, f"{label}_{w}_qpos")
-        _assert_eq(warp[1][w], ref_qvel, f"{label}_{w}_qvel")
+    def run_and_check(vals, label):
+      m.dof_damping.assign(vals[0])
+      m.dof_dampingpoly.assign(vals[1])
+      m.actuator_damping.assign(vals[2])
+      m.actuator_dampingpoly.assign(vals[3])
+      return self._check_captured_euler_steps(mjm, d, capture, qpos0, qvel0, 10, label, damping=vals)
 
-    check(replay(*zeros), reference(*zeros), "zero")
-    check(replay(*nonzero), reference(*nonzero), "nonzero")
-    check(replay(*zeros), reference(*zeros), "zero_again")
+    _, qvel_zero = run_and_check(zeros, "zero")
+    _, qvel_nonzero = run_and_check(nonzero, "nonzero")
+    _, qvel_zero_again = run_and_check(zeros, "zero_again")
+    self.assertFalse(np.allclose(qvel_zero, qvel_nonzero))
+    _assert_eq(qvel_zero_again, qvel_zero, "zero_again_qvel")
 
   def test_rungekutta4_sensors(self):
     """Sensors after an rk4 step are from the start of the step, energy from the last stage."""
