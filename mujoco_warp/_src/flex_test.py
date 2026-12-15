@@ -1590,9 +1590,7 @@ class FlexPassiveForcesTest(parameterized.TestCase):
     np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=1e-5)
     np.testing.assert_allclose(d.qfrc_spring.numpy()[0], mjd.qfrc_spring, atol=5e-3)
     np.testing.assert_allclose(d.qfrc_damper.numpy()[0], mjd.qfrc_damper, atol=5e-3)
-    # TODO(team): remove once mujoco >= 4.2.0 is required.
-    if util_pkg.check_version("mujoco>=4.2.0"):
-      np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=5e-2, rtol=5e-3)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, atol=5e-2, rtol=5e-3)
 
   @parameterized.product(
     case=[
