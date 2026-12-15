@@ -2182,7 +2182,7 @@ class SleepTest(parameterized.TestCase):
       self.assertFalse(np.allclose(p_nat[0], p_nat[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_plastic_sleep_flex(self, nworld):
     """Verify whole-flex sleep parity for 2D/3D stretch+bend, interp, mocap, and 1D rod twist."""
@@ -2340,6 +2340,535 @@ class SleepTest(parameterized.TestCase):
     for w in range(nworld):
       np.testing.assert_allclose(p_all[w], mjd_all.plastic, atol=5e-4, rtol=5e-4)
 
+  @parameterized.parameters(1, 2)
+  def test_batched_dof_length_sleep(self, nworld):
+    """Tests batched dof_length scaling of sleep velocity thresholds."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" sleep_tolerance="0.1">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0"/>
+            <geom size="0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"dof_length": nworld},
+    )
+
+    # World 0 has small dof_length (below sleep threshold); world 1 stays awake.
+    dof_length = np.full((nworld, mjm.nv), 0.5, dtype=np.float32)
+    if nworld == 2:
+      dof_length[1, 0] = 4.0
+    m.dof_length.assign(dof_length)
+    d.qvel.fill_(0.05)
+
+    for _ in range(15):
+      mjwarp.step(m, d)
+
+    tree_asleep = d.tree_asleep.numpy()
+    for w in range(nworld):
+      mjm.dof_length[:] = dof_length[w]
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[0] = 0.05
+      for _ in range(15):
+        mujoco.mj_step(mjm, mjd_w)
+      np.testing.assert_array_equal(tree_asleep[w], mjd_w.tree_asleep)
+
+    if nworld == 2:
+      self.assertFalse(np.array_equal(tree_asleep[0], tree_asleep[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_sleep_zeroes_qacc_smooth(self, nworld):
+    """Tests that sleeping island and unconstrained trees zeroes only their qacc_smooth."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sleep_tolerance="0.05">
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.01"/>
+          <body pos="0 0 0.1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+          <body pos="2 0 1.0">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+          <body pos="4 0 1.0">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    d.nefc.fill_(1)
+    d.nisland.fill_(1)
+    d.tree_island.assign(np.tile([0, -1, -1], (nworld, 1)))
+    tree_asleep_init = np.tile([-1, -1, -3], (nworld, 1))
+    if nworld == 2:
+      tree_asleep_init[1] = [-3, -3, -3]
+    d.tree_asleep.assign(tree_asleep_init)
+    d.qvel.zero_()
+    d.qacc.fill_(-1.0)
+    d.qacc_smooth.fill_(-9.81)
+
+    sleep.sleep(m, d)
+
+    tree_asleep = d.tree_asleep.numpy()
+    qacc = d.qacc.numpy()
+    qacc_smooth = d.qacc_smooth.numpy()
+    np.testing.assert_array_equal(tree_asleep[0], [0, 1, -2])
+    np.testing.assert_array_equal(qacc[0, :12], 0.0)
+    np.testing.assert_array_equal(qacc_smooth[0, :12], 0.0)
+    np.testing.assert_allclose(qacc[0, 12:], -1.0, rtol=1e-5)
+    np.testing.assert_allclose(qacc_smooth[0, 12:], -9.81, rtol=1e-5)
+    if nworld == 2:
+      np.testing.assert_array_equal(tree_asleep[1], [-2, -2, -2])
+      np.testing.assert_allclose(qacc[1], -1.0, rtol=1e-5)
+      np.testing.assert_allclose(qacc_smooth[1], -9.81, rtol=1e-5)
+      self.assertFalse(np.array_equal(tree_asleep[0], tree_asleep[1]))
+
+  @staticmethod
+  def _capstan_straight_site_xml(island_enable=True, extra_body=""):
+    isl = "" if island_enable else ' island="disable"'
+    return f"""
+    <mujoco>
+      <option gravity="0 0 0" sleep_tolerance="0.01" iterations="1" ls_iterations="1">
+        <flag sleep="enable" contact="disable"{isl}/>
+      </option>
+      <worldbody>
+        <body>
+          <joint type="slide" axis="1 0 0"/>
+          <geom size=".05" mass=".2"/>
+          <site name="s0"/>
+        </body>
+        <site name="s1" pos=".5 0 0"/>
+        <body pos="1 0 0">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <geom size=".05" mass=".2"/>
+          <site name="s2"/>
+        </body>
+        {extra_body}
+      </worldbody>
+      <tendon>
+        <spatial name="cap" tensionref="first" stiffness="50" springlength="0 2">
+          <site site="s0"/>
+          <site site="s1" capstan="0.4"/>
+          <site site="s2"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(("site", "Euler"), ("site", "implicitfast"), ("geom", "Euler"))
+  def test_wake_tendon_capstan(self, kind, integrator):
+    """Two-tree site or geom capstan tendon wakes sleeping tree when active.
+
+    Matches C and guard conditions.
+    """
+    if kind == "site":
+      xml = f"""
+      <mujoco>
+        <option integrator="{integrator}">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 0.1 0 0" size="0.02" mass="0.2"/>
+            <site name="s0"/>
+            <site name="s1" pos="0.1 0 0"/>
+          </body>
+          <body pos="0.2 0 0">
+            <joint axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 0.1 0 0" size="0.02" mass="0.2"/>
+            <site name="s2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="cap" tensionref="mean">
+            <site site="s0"/>
+            <site site="s1" capstan="0.4"/>
+            <site site="s2"/>
+          </spatial>
+        </tendon>
+        <actuator><motor tendon="cap" gear="-1"/></actuator>
+      </mujoco>
+      """
+      q_active, q_inactive = [0.4, 0.0], [0.0, 0.0]
+    else:
+      xml = f"""
+      <mujoco>
+        <option integrator="{integrator}">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom name="cyl" type="cylinder" size="0.2 0.3" euler="90 0 0"/>
+          <body pos="-0.5 0 0"><joint type="slide" axis="0 0 1"/><geom size="0.05" mass="1"/><site name="s0"/></body>
+          <body pos="0.5 0 0"><joint type="slide" axis="0 0 1"/><geom size="0.05" mass="1"/><site name="s1"/></body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="100" springlength="0 10">
+            <site site="s0"/>
+            <geom geom="cyl" capstan="0.3"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """
+      q_active, q_inactive = [0.0, 0.0], [0.5, 0.5]
+
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+    mjm.tree_sleep_policy[:] = int(types.SleepPolicy.AUTO_ALLOWED)
+    m.tree_sleep_policy.fill_(int(types.SleepPolicy.AUTO_ALLOWED))
+    d.qacc_warmstart.zero_()
+    qpos = np.array([q_active, q_active], dtype=np.float32)
+    qvel = np.array([[1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+    tree_asleep = np.array([[sleep.K_AWAKE_VAL, 1], [0, 1]], dtype=np.int32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    if m.nu:
+      d.ctrl.assign(np.full((2, 1), 10.0, dtype=np.float32))
+
+    def wake_check():
+      d.tree_asleep.assign(tree_asleep)
+      sleep.update_sleep(m, d)
+      sleep.wake_tendon(m, d)
+      d.tree_awake.fill_(-1)
+      sleep.update_sleep(m, d)
+      return d.tree_awake.numpy()
+
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    mjwarp.kinematics(m, d)
+    mjwarp.com_pos(m, d)
+    mjwarp.tendon(m, d)
+    self.assertGreater(float(d.cap_beta.numpy()[0].max()), 0.0)
+    self.assertTrue(np.any(d.ten_Jslip.numpy()[0] != 0.0))
+
+    # World 0 wakes tree 1; world 1 (both asleep) stays asleep.
+    np.testing.assert_array_equal(wake_check(), [[1, 1], [0, 0]])
+    mjd_c = mujoco.MjData(mjm)
+    mjd_c.qpos[:], mjd_c.qvel[:] = qpos[0], qvel[0]
+    if m.nu:
+      mjd_c.ctrl[:] = 10.0
+    mjd_c.tree_asleep[:], mjd_c.tree_awake[:] = tree_asleep[0], [1, 0]
+    mujoco.mj_forward(mjm, mjd_c)
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    mjwarp.forward(m, d)
+    np.testing.assert_array_equal(d.tree_awake.numpy()[0], mjd_c.tree_awake)
+    np.testing.assert_allclose(d.qacc.numpy()[0], mjd_c.qacc, atol=5e-3, rtol=5e-3)
+
+    # Disabled frictionloss/constraint, zero ten_Jslip, or inactive cap_beta == 0
+    # keep tree 1 asleep.
+    for bit in (int(types.DisableBit.FRICTIONLOSS), int(types.DisableBit.CONSTRAINT)):
+      m.opt.disableflags |= bit
+      self.assertEqual(int(wake_check()[0, 1]), 0)
+      m.opt.disableflags &= ~bit
+    jslip_saved = d.ten_Jslip.numpy().copy()
+    d.ten_Jslip.zero_()
+    self.assertEqual(int(wake_check()[0, 1]), 0)
+    d.ten_Jslip.assign(jslip_saved)
+    d.qpos.assign(np.array([q_inactive, q_inactive], dtype=np.float32))
+    mjwarp.kinematics(m, d)
+    mjwarp.com_pos(m, d)
+    mjwarp.tendon(m, d)
+    self.assertEqual(float(d.cap_beta.numpy()[0].max()), 0.0)
+    self.assertEqual(int(wake_check()[0, 1]), 0)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_cone_hessian_sleeping_dense(self):
+    """Dense Newton assembles the capstan cone Hessian when a lower tree sleeps."""
+    arm = """
+      <body pos="-1 0 0">
+        <joint axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+        <body pos="0.2 0 0">
+          <joint axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+          <body pos="0.2 0 0">
+            <joint axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+          </body>
+        </body>
+      </body>
+    """
+    nworld = 32
+    rng = np.random.default_rng(0)
+    qpos = rng.uniform(-0.6, 0.6, (nworld, 2))
+    qvel = rng.uniform(-3.0, 3.0, (nworld, 2))
+    qfrc = rng.uniform(-30.0, 30.0, (nworld, 2))
+    tree_asleep = np.array([0, sleep.K_AWAKE_VAL], dtype=np.int32)
+
+    def run(with_arm, iterations):
+      mjm, _, m, d = test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <option solver="Newton" jacobian="dense" iterations="{iterations}" tolerance="1e-10">
+            <flag contact="disable" sleep="{"enable" if with_arm else "disable"}"/>
+          </option>
+          <worldbody>
+            {arm if with_arm else ""}
+            <site name="s0" pos="0.9 0 0.2"/>
+            <body pos="1 0 0">
+              <joint axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+              <site name="s1" pos="0.1 0 0.05"/>
+              <body pos="0.2 0 0">
+                <joint axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+                <site name="s2" pos="0.1 0 -0.05"/>
+                <site name="s3" pos="0.2 0 0.05"/>
+              </body>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="1e3">
+              <site site="s0"/><site site="s1" capstan="0.5"/><site site="s2" capstan="0.5"/><site site="s3"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+      d.qacc_warmstart.zero_()
+      na = mjm.nv - 2
+      for field, val in ((d.qpos, qpos), (d.qvel, qvel), (d.qfrc_applied, qfrc)):
+        full = np.zeros((nworld, mjm.nv))
+        full[:, na:] = val
+        field.assign(full)
+      if with_arm:
+        d.tree_asleep.assign(np.tile(tree_asleep, (nworld, 1)))
+        sleep.update_sleep(m, d)
+      mjwarp.forward(m, d)
+      return mjm, d
+
+    _, d = run(True, 1)
+    _, d_ref = run(False, 1)
+    np.testing.assert_allclose(d.qacc.numpy()[:, 3:], d_ref.qacc.numpy(), rtol=1e-3, atol=1e-3)
+
+    mjm, d = run(True, 100)
+    efc_type, efc_state, nefc = d.efc.type.numpy(), d.efc.state.numpy(), d.nefc.numpy()
+    self.assertTrue(
+      any(
+        (
+          efc_state[w, : nefc[w]][efc_type[w, : nefc[w]] == types.ConstraintType.FRICTION_CAPSTAN] == types.ConstraintState.CONE
+        ).any()
+        for w in range(nworld)
+      )
+    )
+    qacc = d.qacc.numpy()
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qpos[3:], mjd.qvel[3:], mjd.qfrc_applied[3:] = qpos[w], qvel[w], qfrc[w]
+      mjd.tree_asleep[:], mjd.tree_awake[:] = tree_asleep, [0, 1]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(qacc[w, 3:], mjd.qacc[3:], rtol=1e-3, atol=1e-3, err_msg=f"world {w}")
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
+  def test_capstan_inactive_independent_sleep(self, jacobian):
+    """Inactive capstan tendons let trees sleep as self-cycles.
+
+    Verifies they stay asleep on poke and wake on bend.
+    """
+    mjm, _, m, d = test_data.fixture(xml=self._capstan_straight_site_xml(), nworld=2, overrides={"opt.jacobian": jacobian})
+    mjm.tree_sleep_policy[:] = int(types.SleepPolicy.AUTO_ALLOWED)
+    m.tree_sleep_policy.fill_(int(types.SleepPolicy.AUTO_ALLOWED))
+    d.qacc_warmstart.zero_()
+    # World 0: tree 0 stationary, tree 1 moving -> tree 0 sleeps as self-cycle 0,
+    # then bending wakes it.
+    # World 1: both stationary -> both sleep as independent self-cycles [0, 1];
+    # poking tree 1 leaves tree 0 asleep.
+    qvel = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+    d.qvel.assign(qvel)
+    mjds = [mujoco.MjData(mjm) for _ in range(2)]
+    mjds[0].qvel[:] = qvel[0]
+    for _ in range(12):
+      for mjd in mjds:
+        mujoco.mj_step(mjm, mjd)
+      mjwarp.step(m, d)
+    self.assertEqual((float(d.cap_beta.numpy()[0, 0]), int(d.nisland.numpy()[0])), (0.0, 0))
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[0, 1], [0, 0]])
+    np.testing.assert_array_equal(d.tree_asleep.numpy()[1], [0, 1])
+    np.testing.assert_array_equal(d.tree_asleep.numpy()[1], mjds[1].tree_asleep)
+
+    # Deflect world 0 off-line (wakes tree 0); poke world 1 along-line (tree 0 stays asleep).
+    qpos_next = d.qpos.numpy().copy()
+    qpos_next[0, 2] = 0.2
+    d.qpos.assign(qpos_next)
+    d.qfrc_applied.assign(np.array([[0.0, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype=np.float32))
+    mjds[0].qpos[2] = 0.2
+    mjds[1].qfrc_applied[1] = 2.0
+    for mjd in mjds:
+      mujoco.mj_step(mjm, mjd)
+    mjwarp.step(m, d)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[1, 1], [0, 1]])
+    for w, mjd in enumerate(mjds):
+      np.testing.assert_array_equal(d.tree_awake.numpy()[w], mjd.tree_awake)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
+  def test_capstan_sleep_guard_without_island(self, jacobian):
+    """Direct sleep.sleep() without island() blocks non-capstan rows.
+
+    Allows sleep past asleep tendons.
+    """
+    extra = '<body pos="0 1 0"><joint type="slide" axis="1 0 0"/><geom size=".05" mass=".2"/></body>'
+    mjm, _, m, d = test_data.fixture(
+      xml=self._capstan_straight_site_xml(extra_body=extra), nworld=1, overrides={"opt.jacobian": jacobian}
+    )
+    mjm.tree_sleep_policy[:] = int(types.SleepPolicy.AUTO_ALLOWED)
+    m.tree_sleep_policy.fill_(int(types.SleepPolicy.AUTO_ALLOWED))
+
+    # Non-capstan EQUALITY row with nefc <= ncap and nisland == 0 blocks sleep.
+    d.nefc.fill_(1)
+    d.nisland.fill_(0)
+    d.efc.type.fill_(int(types.ConstraintType.EQUALITY))
+    d.tree_asleep.fill_(-1)
+    d.tree_awake.fill_(1)
+    sleep.sleep(m, d)
+    np.testing.assert_array_equal(d.tree_asleep.numpy()[0], [-1, -1, -1])
+
+    # Active bent capstan row on already-asleep trees [0, 1] lets awake tree 2 sleep.
+    d2 = mjwarp.make_data(mjm, nworld=1)
+    d2.qpos.assign(np.array([[0.0, 0.0, 0.2, 0.0]], dtype=np.float32))
+    mjwarp.fwd_position(m, d2)
+    self.assertGreater(float(d2.cap_beta.numpy()[0, 0]), 0.0)
+    d2.tree_asleep.assign(np.array([[1, 0, -1]], dtype=np.int32))
+    sleep.update_sleep(m, d2)
+    mjwarp.fwd_position(m, d2)
+    self.assertEqual(int(d2.nefc.numpy()[0]), 0)
+    d2.nisland.fill_(0)
+    d2.tree_island.fill_(-1)
+    sleep.sleep(m, d2)
+    np.testing.assert_array_equal(d2.tree_asleep.numpy()[0], [1, 0, 2])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_disable_island_sleep(self):
+    """With island='disable', an inactive capstan tendon sleeps like C.
+
+    An active bend stays awake.
+    """
+    mjm, _, m, d = test_data.fixture(xml=self._capstan_straight_site_xml(island_enable=False), nworld=2)
+    mjm.tree_sleep_policy[:] = int(types.SleepPolicy.AUTO_ALLOWED)
+    m.tree_sleep_policy.fill_(int(types.SleepPolicy.AUTO_ALLOWED))
+    d.qpos.assign(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.2]], dtype=np.float32))
+    mjwarp.fwd_position(m, d)
+    self.assertEqual(int(d.nefc.numpy()[0]), 0)
+    np.testing.assert_array_equal(d.nisland.numpy(), [0, 0])
+    d.tree_asleep.fill_(-1)
+    sleep.sleep(m, d)
+    sleep.update_sleep(m, d)
+    np.testing.assert_array_equal(d.tree_asleep.numpy()[0], [0, 1])
+
+    for w, qz in enumerate((0.0, 0.2)):
+      mjd = mujoco.MjData(mjm)
+      mjd.qpos[2] = qz
+      for _ in range(12):
+        mujoco.mj_step(mjm, mjd)
+      np.testing.assert_array_equal(d.tree_awake.numpy()[w], mjd.tree_awake)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[0, 0], [1, 1]])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters("Euler", "discrete")
+  def test_wake_tendon_capstan_three_tree(self, integrator):
+    """3-tree capstan tendon matches C mj_wakeTendon.
+
+    Gated off under Euler, wakes via discrete metric.
+    """
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" gravity="0 0 0">
+          <flag sleep="enable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body><joint type="slide" axis="1 0 0"/><geom size=".05" mass=".2"/><site name="s0"/></body>
+          <body pos=".5 0 .3"><joint type="slide" axis="0 0 1"/><geom size=".05" mass=".2"/><site name="s1"/></body>
+          <body pos="1 0 0"><joint type="slide" axis="1 0 0"/><geom size=".05" mass=".2"/><site name="s2"/></body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="50" springlength="0 2">
+            <site site="s0"/><site site="s1" capstan="0.4"/><site site="s2"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=3,
+    )
+    self.assertEqual(int(mjm.tendon_treenum[0]), 3)
+    np.testing.assert_array_equal(mjm.tree_sleep_policy, int(types.SleepPolicy.AUTO_NEVER))
+    mjm.tree_sleep_policy[:] = int(types.SleepPolicy.AUTO_ALLOWED)
+    m.tree_sleep_policy.fill_(int(types.SleepPolicy.AUTO_ALLOWED))
+    asleep = np.array([[sleep.K_AWAKE_VAL, 1, 2], [0, 1, sleep.K_AWAKE_VAL], [0, 1, 2]], dtype=np.int32)
+    d.tree_asleep.assign(asleep)
+    sleep.update_sleep(m, d)
+    mjwarp.kinematics(m, d)
+    mjwarp.com_pos(m, d)
+    mjwarp.tendon(m, d)
+    self.assertTrue(np.all(d.cap_beta.numpy()[:2, 0] > 0.0))
+    sleep.wake_tendon(m, d)
+    d.tree_awake.fill_(-1)
+    sleep.update_sleep(m, d)
+    awake = d.tree_awake.numpy()
+    for w, init_awake, exp in (
+      (0, [1, 0, 0], [1, 1, 1] if integrator == "discrete" else [1, 0, 0]),
+      (1, [0, 0, 1], [1, 1, 1] if integrator == "discrete" else [0, 0, 1]),
+    ):
+      mjd = mujoco.MjData(mjm)
+      mjd.tree_asleep[:], mjd.tree_awake[:] = asleep[w], init_awake
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_array_equal(awake[w], exp)
+      np.testing.assert_array_equal(awake[w], mjd.tree_awake)
+    np.testing.assert_array_equal(awake[2], [0, 0, 0])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_sleep_zeroes_qacc_smooth(self):
+    """sleep.sleep zeroes qacc and qacc_smooth for newly sleeping trees only."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sleep_tolerance="0.05"><flag sleep="enable" island="enable"/></option>
+        <worldbody>
+          <site name="sw" pos="-.5 0 0"/><site name="peg" pos="0 0 .4"/>
+          <body pos=".5 0 0"><joint type="slide" axis="1 0 0"/><geom size=".1"/><site name="s0"/></body>
+          <body pos="1.5 0 0"><joint type="slide" axis="1 0 0"/><geom size=".1"/></body>
+          <body pos="2.5 0 0"><joint type="slide" axis="1 0 0"/><geom size=".1"/></body>
+        </worldbody>
+        <tendon><spatial stiffness="10"><site site="sw"/><site site="peg" capstan="0.4"/><site site="s0"/></spatial></tendon>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    self.assertEqual(m.ncap, 1)
+    d.nefc.fill_(1)
+    d.nisland.fill_(1)
+    d.tree_island.assign(np.tile([0, -1, -1], (2, 1)))
+    d.tree_asleep.assign(np.array([[-1, -1, -3], [-3, -3, -3]], dtype=np.int32))
+    d.qvel.zero_()
+    d.qacc.fill_(-1.0)
+    d.qacc_smooth.fill_(-9.81)
+    sleep.sleep(m, d)
+    np.testing.assert_array_equal(d.tree_asleep.numpy(), [[0, 1, -2], [-2, -2, -2]])
+    np.testing.assert_allclose(d.qacc.numpy(), [[0.0, 0.0, -1.0], [-1.0, -1.0, -1.0]], rtol=1e-5)
+    np.testing.assert_allclose(d.qacc_smooth.numpy(), [[0.0, 0.0, -9.81], [-9.81, -9.81, -9.81]], rtol=1e-5)
+
 
 # An actuated 2-hinge arm (tree 0, dofs 0-1) plus two free bodies
 # (tree 1, dofs 2-7 and tree 2, dofs 8-13).
@@ -2405,14 +2934,14 @@ class WakeTest(parameterized.TestCase):
     self.assertTrue(awake[0, :8].all())
     self.assertFalse(awake[1, 2:].any())
 
-  def _fake_contact(self, d, g0, g1):
+  def _fake_contact(self, d, g0, g1, contact_type=int(types.ContactType.CONSTRAINT)):
     d.nacon = wp.array([1], dtype=int)
     geom = d.contact.geom.numpy()
     geom[0] = (g0, g1)
     d.contact.geom = wp.array(geom, dtype=wp.vec2i)
     d.contact.worldid = wp.array(np.zeros(d.naconmax, dtype=int), dtype=int)
     ctype = d.contact.type.numpy()
-    ctype[0] = int(types.ContactType.CONSTRAINT)
+    ctype[0] = contact_type
     d.contact.type = wp.array(ctype, dtype=int)
 
   def _set_body_moving(self, m, d, geomid, speed=1.0):
@@ -2439,6 +2968,23 @@ class WakeTest(parameterized.TestCase):
 
     # both free bodies awake = 6 + 6 = 12 DOFs
     self.assertEqual(_awake_dofs(m, d)[1][0], 12)
+
+  def test_cleared_contact_does_not_wake(self):
+    """A contact with cleared type bits does not wake sleeping trees."""
+    mjm, _, m, d = test_data.fixture(xml=_ARM_XML)
+    ball0 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ball0")
+    ball1 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ball1")
+
+    d.tree_asleep = wp.array(np.array([[0, sleep.K_AWAKE_VAL, 2]], dtype=np.int32), dtype=int)
+    sleep.update_sleep(m, d)
+
+    self._fake_contact(d, ball0, ball1, contact_type=0)
+
+    sleep.wake_collision(m, d)
+    sleep.update_sleep(m, d)
+
+    # only ball0 (tree 1) stays awake
+    self.assertEqual(_awake_dofs(m, d)[1][0], 6)
 
   def test_resting_contact_does_not_wake(self):
     """A contact where both bodies are at rest does not wake them."""

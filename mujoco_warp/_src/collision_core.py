@@ -22,6 +22,7 @@ import warp as wp
 
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_trid_index
+from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DisableBit
@@ -63,6 +64,8 @@ class Geom:
   graph: wp.array[int]
   graphvert: wp.array[wp.vec3]
   hullvertadr: int
+  dataid: int
+  extrema: wp.array2d[int]
   hullblk: wp.array[wp.vec2i]
   hulledge_vert: wp.array[vec12]
   hulledge_id: wp.array[wp.vec4i]
@@ -76,6 +79,45 @@ class Geom:
   mesh_polymapnum: wp.array[int]
   mesh_polymap: wp.array[int]
   index: int
+
+
+@wp.func
+def mesh_extrema_index(local_dir: wp.vec3) -> int:
+  """Returns the 3x3x3 grid index closest to local_dir."""
+  cx = wp.where(local_dir[0] > 0.4, 2, wp.where(local_dir[0] < -0.4, 0, 1))
+  cy = wp.where(local_dir[1] > 0.4, 2, wp.where(local_dir[1] < -0.4, 0, 1))
+  cz = wp.where(local_dir[2] > 0.4, 2, wp.where(local_dir[2] < -0.4, 0, 1))
+  return cx * 9 + cy * 3 + cz
+
+
+@wp.func
+def mesh_outline_support(geom: Geom, local_dir: wp.vec3, vertid: int) -> int:
+  """Returns the mesh support vertex, moved off the interior of a merged polygon.
+
+  A support vertex interior to a polygon merged from nearly coplanar faces (mapped to a single
+  polygon but not on its outline) is not part of the polygonal geometry: it is replaced with the
+  polygon outline vertex furthest along local_dir, which is the exact support with the polygon flat.
+  """
+  if geom.mesh_polynum <= 0:
+    return vertid
+  if geom.mesh_polymapnum[geom.vertadr + vertid] != 1:
+    return vertid
+  poly = geom.mesh_polymap[geom.mesh_polymapadr[geom.vertadr + vertid]]
+  adr = geom.mesh_polyvertadr[geom.mesh_polyadr + poly]
+  noutline = geom.mesh_polyvertnum[geom.mesh_polyadr + poly]
+
+  best = vertid
+  max_dist = float(-MJ_MAXVAL)
+  for i in range(noutline):
+    v = geom.mesh_polyvert[adr + i]
+    # vertex on the outline: not interior
+    if v == vertid:
+      return vertid
+    dist = wp.dot(local_dir, geom.vert[geom.vertadr + v])
+    if dist > max_dist:
+      max_dist = dist
+      best = v
+  return best
 
 
 @wp.func
@@ -109,11 +151,20 @@ def make_gjk_geom(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
   mesh_hulledge_vert: wp.array[vec12],
   mesh_hulledge_id: wp.array[wp.vec4i],
+  mesh_polynum: wp.array[int],
+  mesh_polyadr: wp.array[int],
+  mesh_polyvertadr: wp.array[int],
+  mesh_polyvertnum: wp.array[int],
+  mesh_polyvert: wp.array[int],
+  mesh_polymapadr: wp.array[int],
+  mesh_polymapnum: wp.array[int],
+  mesh_polymap: wp.array[int],
   mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
@@ -135,49 +186,27 @@ def make_gjk_geom(
 
   if geomtype == GeomType.MESH:
     dataid = geom_dataid[worldid % geom_dataid.shape[0], geomid]
+    geom.dataid = dataid
     geom.vertadr = wp.where(dataid >= 0, mesh_vertadr[dataid], -1)
     geom.vertnum = wp.where(dataid >= 0, mesh_vertnum[dataid], -1)
     geom.graphadr = wp.where(dataid >= 0, mesh_graphadr[dataid], -1)
     geom.hullvertadr = wp.where(dataid >= 0, mesh_hullvertadr[dataid], -1)
+    geom.extrema = mesh_extrema
     geom.vert = mesh_vert
     geom.graph = mesh_graph
     geom.hullblk = mesh_hullblk
     geom.hulledge_vert = mesh_hulledge_vert
     geom.hulledge_id = mesh_hulledge_id
+    geom.mesh_polynum = wp.where(dataid >= 0, mesh_polynum[dataid], -1)
+    geom.mesh_polyadr = wp.where(dataid >= 0, mesh_polyadr[dataid], -1)
+    geom.mesh_polyvertadr = mesh_polyvertadr
+    geom.mesh_polyvertnum = mesh_polyvertnum
+    geom.mesh_polyvert = mesh_polyvert
+    geom.mesh_polymapadr = mesh_polymapadr
+    geom.mesh_polymapnum = mesh_polymapnum
+    geom.mesh_polymap = mesh_polymap
     geom.graphvert = mesh_graphvert
 
-  return geom
-
-
-@wp.func
-def set_mesh_poly(
-  # Model:
-  geom_dataid: wp.array2d[int],
-  mesh_polynum: wp.array[int],
-  mesh_polyadr: wp.array[int],
-  mesh_polynormal: wp.array[wp.vec3],
-  mesh_polyvertadr: wp.array[int],
-  mesh_polyvertnum: wp.array[int],
-  mesh_polyvert: wp.array[int],
-  mesh_polymapadr: wp.array[int],
-  mesh_polymapnum: wp.array[int],
-  mesh_polymap: wp.array[int],
-  # In:
-  geom: Geom,
-  geomid: int,
-  worldid: int,
-) -> Geom:
-  """Attach mesh polygon topology fields to a Geom struct for multicontact clipping."""
-  dataid = geom_dataid[worldid % geom_dataid.shape[0], geomid]
-  geom.mesh_polynum = wp.where(dataid >= 0, mesh_polynum[dataid], -1)
-  geom.mesh_polyadr = wp.where(dataid >= 0, mesh_polyadr[dataid], -1)
-  geom.mesh_polynormal = mesh_polynormal
-  geom.mesh_polyvertadr = mesh_polyvertadr
-  geom.mesh_polyvertnum = mesh_polyvertnum
-  geom.mesh_polyvert = mesh_polyvert
-  geom.mesh_polymapadr = mesh_polymapadr
-  geom.mesh_polymapnum = mesh_polymapnum
-  geom.mesh_polymap = mesh_polymap
   return geom
 
 
@@ -190,6 +219,7 @@ def geom_collision_pair_from_types(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
@@ -224,11 +254,20 @@ def geom_collision_pair_from_types(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,
     mesh_hulledge_vert,
     mesh_hulledge_id,
+    mesh_polynum,
+    mesh_polyadr,
+    mesh_polyvertadr,
+    mesh_polyvertnum,
+    mesh_polyvert,
+    mesh_polymapadr,
+    mesh_polymapnum,
+    mesh_polymap,
     mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
@@ -243,11 +282,20 @@ def geom_collision_pair_from_types(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,
     mesh_hulledge_vert,
     mesh_hulledge_id,
+    mesh_polynum,
+    mesh_polyadr,
+    mesh_polyvertadr,
+    mesh_polyvertnum,
+    mesh_polyvert,
+    mesh_polymapadr,
+    mesh_polymapnum,
+    mesh_polymap,
     mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
@@ -257,38 +305,10 @@ def geom_collision_pair_from_types(
   )
 
   if geom_type1 == GeomType.MESH:
-    geom1 = set_mesh_poly(
-      geom_dataid,
-      mesh_polynum,
-      mesh_polyadr,
-      mesh_polynormal,
-      mesh_polyvertadr,
-      mesh_polyvertnum,
-      mesh_polyvert,
-      mesh_polymapadr,
-      mesh_polymapnum,
-      mesh_polymap,
-      geom1,
-      g1,
-      worldid,
-    )
+    geom1.mesh_polynormal = mesh_polynormal
 
   if geom_type2 == GeomType.MESH:
-    geom2 = set_mesh_poly(
-      geom_dataid,
-      mesh_polynum,
-      mesh_polyadr,
-      mesh_polynormal,
-      mesh_polyvertadr,
-      mesh_polyvertnum,
-      mesh_polyvert,
-      mesh_polymapadr,
-      mesh_polymapnum,
-      mesh_polymap,
-      geom2,
-      g2,
-      worldid,
-    )
+    geom2.mesh_polynormal = mesh_polynormal
 
   return geom1, geom2
 
@@ -303,6 +323,7 @@ def geom_collision_pair(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
@@ -332,6 +353,7 @@ def geom_collision_pair(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,
@@ -837,7 +859,20 @@ class CollisionContext:
                     (nworld, ngeom) or (2 * nworld, ngeom)
     sap_cumulative_sum: sweep work prefix sum       (nworld * ngeom,)
     nsdf: SDF collision candidate count             (1,)
-    sdf_collisionid: SDF candidate collision ids    (naconmax,)
+    sdf_collisionid: SDF candidate collision ids    (max_sdf_pairs,)
+    sdf_nseed: SDF raw seed counts (2 per pair)     (2 * max_sdf_pairs,)
+    sdf_seed_pos: SDF seed world positions          (seed_cap,)
+    sdf_seed_normal: SDF seed world normals         (seed_cap,)
+    sdf_seed_dist: SDF seed signed distances        (seed_cap,)
+    sdf_seed_xsrc: SDF seed local source points     (seed_cap,)
+    sdf_seed_nsrc: SDF seed local source normals    (seed_cap,)
+    sdf_seed_h: SDF seed local patch spacing        (seed_cap,)
+    sdf_seed_mind2: SDF FPS min-distance scratch    (seed_cap,)
+    sdf_total_cand: SDF flat polish pool count      (1,)
+    sdf_cand_start: SDF polish slice start per pair (max_sdf_pairs,)
+    sdf_ncand: SDF polish candidate count per pair  (max_sdf_pairs,)
+    sdf_cand_idx: SDF polish candidate seed indices (cand_cap,)
+    sdf_cand_pair: SDF owning pair per polish cand  (cand_cap,)
     nccd: CCD collider count per geom pair type     (ngeom_types * (ngeom_types + 1) // 2,)
     epa_vert: vertices in EPA polytope              (naccdmax, 10 + 2 * epa_iterations)
     epa_vert_index: vertex indices in EPA polytope  (naccdmax, 10 + 2 * epa_iterations)
@@ -890,6 +925,19 @@ class CollisionContext:
   sap_cumulative_sum: wp.array = None
   nsdf: wp.array = None
   sdf_collisionid: wp.array = None
+  sdf_nseed: wp.array = None
+  sdf_seed_pos: wp.array = None
+  sdf_seed_normal: wp.array = None
+  sdf_seed_dist: wp.array = None
+  sdf_seed_xsrc: wp.array = None
+  sdf_seed_nsrc: wp.array = None
+  sdf_seed_h: wp.array = None
+  sdf_seed_mind2: wp.array = None
+  sdf_total_cand: wp.array = None
+  sdf_cand_start: wp.array = None
+  sdf_ncand: wp.array = None
+  sdf_cand_idx: wp.array = None
+  sdf_cand_pair: wp.array = None
   nccd: wp.array = None
   epa_vert: wp.array = None
   epa_vert_index: wp.array = None

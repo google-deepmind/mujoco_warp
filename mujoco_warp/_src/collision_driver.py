@@ -1594,7 +1594,7 @@ def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
       prepare_speculative_context(m, d, ctx, convex_pairs)
     prepare_convex_context(m, d, ctx, convex_pairs)
     if m.has_sdf_geom:
-      prepare_sdf_context(d, ctx)
+      prepare_sdf_context(m, d, ctx)
   return ctx
 
 
