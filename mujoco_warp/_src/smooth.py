@@ -453,17 +453,15 @@ def _site_local_to_global(enable_sleep: bool = False):
 @wp.kernel
 def _flex_vertices(
   # Model:
-  nflex: int,
   flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_nodeadr: wp.array[int],
-  flex_vertadr: wp.array[int],
-  flex_vertnum: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_vertcell: wp.array[int],
   flex_vert: wp.array[wp.vec3],
   flex_vert0: wp.array[wp.vec3],
   flex_centered: wp.array[bool],
+  flex_vertflexid: wp.array[int],
   # Data in:
   xpos_in: wp.array2d[wp.vec3],
   xquat_in: wp.array2d[wp.quat],
@@ -472,11 +470,7 @@ def _flex_vertices(
   flexvert_xpos_out: wp.array2d[wp.vec3],
 ):
   worldid, vertid = wp.tid()
-
-  for f in range(nflex):
-    locid = vertid - flex_vertadr[f]
-    if locid >= 0 and locid < flex_vertnum[f]:
-      break
+  f = flex_vertflexid[vertid]
 
   order = flex_interp[f]
   if order != 0:
@@ -509,44 +503,65 @@ def _flex_vertices(
       local_x = wp.clamp(ux - float(ci), 0.0, 1.0)
       local_y = wp.clamp(uy - float(cj), 0.0, 1.0)
       local_z = wp.clamp(uz - float(ck), 0.0, 1.0)
-    local = wp.vec3(local_x, local_y, local_z)
 
     # Node grid dimensions
     ny_g = cy + 1
     nz_g = cz + 1
     nstart = flex_nodeadr[f]
 
-    # Accumulate weighted node positions
-    result = wp.vec3(0.0, 0.0, 0.0)
-    two = int(2)
-    three = int(3)
-    for li in range(two):
-      for lj in range(two):
-        for lk in range(two):
-          w = support.eval_basis_trilinear(local, li * 4 + lj * 2 + lk)
-          if w != 0.0:
-            gi = ci + li
-            gj = cj + lj
-            gk = ck + lk
-            is_int = order < 0 and gi > 0 and gi < cx and gj > 0 and gj < cy and gk > 0 and gk < cz
-            idx_x = wp.vec3i(0, cx, gi)
-            idx_y = wp.vec3i(0, cy, gj)
-            idx_z = wp.vec3i(0, cz, gk)
-            s = float(gi) / float(cx)
-            t = float(gj) / float(cy)
-            u = float(gk) / float(cz)
-            wx = wp.vec3(1.0 - s, s, -1.0)
-            wy = wp.vec3(1.0 - t, t, -1.0)
-            wz = wp.vec3(1.0 - u, u, -1.0)
-            a_start = int(0) if is_int else int(2)
-            for a in range(a_start, three):
-              for b in range(a_start, three):
-                for c in range(a_start, three):
-                  if is_int and a == 2 and b == 2 and c == 2:
-                    continue
-                  w_tfi = w * wx[a] * wy[b] * wz[c] if is_int else w
-                  node_idx = (idx_x[a] * ny_g + idx_y[b]) * nz_g + idx_z[c]
-                  result += w_tfi * flexnode_xpos_in[worldid, nstart + node_idx]
+    if order > 0:
+      # Direct 8-corner trilinear interpolation without TFI inner loops.
+      wx0 = 1.0 - local_x
+      wy0 = 1.0 - local_y
+      wz0 = 1.0 - local_z
+      base = nstart + (ci * ny_g + cj) * nz_g + ck
+      sy = nz_g
+      sx = ny_g * nz_g
+      result = (
+        (wx0 * wy0 * wz0) * flexnode_xpos_in[worldid, base]
+        + (wx0 * wy0 * local_z) * flexnode_xpos_in[worldid, base + 1]
+        + (wx0 * local_y * wz0) * flexnode_xpos_in[worldid, base + sy]
+        + (wx0 * local_y * local_z) * flexnode_xpos_in[worldid, base + sy + 1]
+        + (local_x * wy0 * wz0) * flexnode_xpos_in[worldid, base + sx]
+        + (local_x * wy0 * local_z) * flexnode_xpos_in[worldid, base + sx + 1]
+        + (local_x * local_y * wz0) * flexnode_xpos_in[worldid, base + sx + sy]
+        + (local_x * local_y * local_z) * flexnode_xpos_in[worldid, base + sx + sy + 1]
+      )
+    else:
+      local = wp.vec3(local_x, local_y, local_z)
+      result = wp.vec3(0.0, 0.0, 0.0)
+      two = int(2)
+      three = int(3)
+      for li in range(two):
+        for lj in range(two):
+          for lk in range(two):
+            w = support.eval_basis_trilinear(local, li * 4 + lj * 2 + lk)
+            if w != 0.0:
+              gi = ci + li
+              gj = cj + lj
+              gk = ck + lk
+              is_int = gi > 0 and gi < cx and gj > 0 and gj < cy and gk > 0 and gk < cz
+              if is_int:
+                idx_x = wp.vec3i(0, cx, gi)
+                idx_y = wp.vec3i(0, cy, gj)
+                idx_z = wp.vec3i(0, cz, gk)
+                s = float(gi) / float(cx)
+                t = float(gj) / float(cy)
+                u = float(gk) / float(cz)
+                wx = wp.vec3(1.0 - s, s, -1.0)
+                wy = wp.vec3(1.0 - t, t, -1.0)
+                wz = wp.vec3(1.0 - u, u, -1.0)
+                for a in range(three):
+                  for b in range(three):
+                    for c in range(three):
+                      if a == 2 and b == 2 and c == 2:
+                        continue
+                      w_tfi = w * wx[a] * wy[b] * wz[c]
+                      node_idx = (idx_x[a] * ny_g + idx_y[b]) * nz_g + idx_z[c]
+                      result += w_tfi * flexnode_xpos_in[worldid, nstart + node_idx]
+              else:
+                node_idx = (gi * ny_g + gj) * nz_g + gk
+                result += w * flexnode_xpos_in[worldid, nstart + node_idx]
 
     flexvert_xpos_out[worldid, vertid] = result
   else:
@@ -601,7 +616,9 @@ def _flex_nodes(
 @wp.kernel
 def _flex_edges(
   # Model:
+  body_parentid: wp.array[int],
   body_rootid: wp.array[int],
+  dof_bodyid: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_edge: wp.array[wp.vec2i],
@@ -634,15 +651,19 @@ def _flex_edges(
   edge, edge_length = math.normalize_with_norm(vec)
   flexedge_length_out[worldid, edgeid] = edge_length
 
+  rownnz = flexedge_J_rownnz[edgeid]
+  if rownnz == 0:
+    flexedge_velocity_out[worldid, edgeid] = 0.0
+    return
+
   b1 = flex_vertbodyid[vbase0]
   b2 = flex_vertbodyid[vbase1]
-
-  rownnz = flexedge_J_rownnz[edgeid]
-  if b1 < 0 or b2 < 0 or rownnz == 0:
+  if b1 < 0 or b2 < 0:
     flexedge_velocity_out[worldid, edgeid] = 0.0
     return
 
   rowadr = flexedge_J_rowadr[edgeid]
+  top_level = body_parentid[b1] == 0 and body_parentid[b2] == 0
   root1 = body_rootid[b1]
   root2 = body_rootid[b2]
   com1 = subtree_com_in[worldid, root1]
@@ -656,13 +677,18 @@ def _flex_edges(
     cdof = cdof_in[worldid, dofid]
     cdof_ang = wp.spatial_top(cdof)
     cdof_lin = wp.spatial_bottom(cdof)
+    if top_level:
+      db = dof_bodyid[dofid]
+      a1 = db == b1
+      a2 = db == b2
+    else:
+      a1 = body_isdofancestor[b1, dofid] != 0
+      a2 = body_isdofancestor[b2, dofid] != 0
     J_val = float(0.0)
-    if body_isdofancestor[b1, dofid] != 0:
-      jacp1 = cdof_lin + wp.cross(cdof_ang, offset1)
-      J_val -= wp.dot(jacp1, edge)
-    if body_isdofancestor[b2, dofid] != 0:
-      jacp2 = cdof_lin + wp.cross(cdof_ang, offset2)
-      J_val += wp.dot(jacp2, edge)
+    if a1:
+      J_val -= wp.dot(cdof_lin + wp.cross(cdof_ang, offset1), edge)
+    if a2:
+      J_val += wp.dot(cdof_lin + wp.cross(cdof_ang, offset2), edge)
     flexedge_J_out[worldid, rowadr + i] = J_val
     vel += J_val * qvel_in[worldid, dofid]
 
@@ -1060,8 +1086,9 @@ def _flex_rod_ref(
 
 @event_scope
 def flex(m: Model, d: Data):
-  if m.nflex > 0:
-    d.flex_hessian_valid.zero_()
+  if m.nflex == 0:
+    return
+  d.flex_hessian_valid.zero_()
   # Compute node positions first (needed for interpolated vertex positions)
   wp.launch(
     _flex_nodes,
@@ -1083,17 +1110,15 @@ def flex(m: Model, d: Data):
     _flex_vertices,
     dim=(d.nworld, m.nflexvert),
     inputs=[
-      m.nflex,
       m.flex_interp,
       m.flex_cellnum,
       m.flex_nodeadr,
-      m.flex_vertadr,
-      m.flex_vertnum,
       m.flex_vertbodyid,
       m.flex_vertcell,
       m.flex_vert,
       m.flex_vert0,
       m.flex_centered,
+      m.flex_vertflexid,
       d.xpos,
       d.xquat,
       d.flexnode_xpos,
@@ -1104,7 +1129,9 @@ def flex(m: Model, d: Data):
     _flex_edges,
     dim=(d.nworld, m.nflexedge),
     inputs=[
+      m.body_parentid,
       m.body_rootid,
+      m.dof_bodyid,
       m.flex_vertadr,
       m.flex_vertbodyid,
       m.flex_edge,
@@ -2337,7 +2364,7 @@ def _cfrc_world_tiled(
     cfrc_int_out[worldid, 0] = frc
 
 
-def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array2d[wp.spatial_vector]] = None):
+def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array] = None):
   """Computes cfrc_int: each body's force plus the forces of its subtree."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   cfrc_body = cfrc_body if cfrc_body is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
@@ -2431,36 +2458,6 @@ def _cfrc_ext(
     cfrc_ext_out[worldid, bodyid] = support.transform_force(xfrc_applied, subtree_com - xipos)
 
 
-@wp.kernel
-def _count_equality_constraints(
-  # Model:
-  eq_type: wp.array[int],
-  # Data in:
-  ne_in: wp.array[int],
-  efc_type_in: wp.array2d[int],
-  efc_id_in: wp.array2d[int],
-  # Out:
-  ne_connect_out: wp.array[int],
-  ne_weld_out: wp.array[int],
-):
-  """Counts connect and weld equality constraints from efc data."""
-  worldid, efcid = wp.tid()
-
-  # Only process rows within the equality constraint range
-  if efcid >= ne_in[worldid]:
-    return
-
-  # Get the equality constraint ID and its type
-  eq_id = efc_id_in[worldid, efcid]
-  eq_constraint_type = eq_type[eq_id]
-
-  # Count by type (each connect has 3 rows, each weld has 6 rows)
-  if eq_constraint_type == EqType.CONNECT:
-    wp.atomic_add(ne_connect_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-  elif eq_constraint_type == EqType.WELD:
-    wp.atomic_add(ne_weld_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-
-
 @cache_kernel
 def _cfrc_ext_equality(deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -2472,38 +2469,40 @@ def _cfrc_ext_equality(deterministic: bool = False):
     # Model:
     body_rootid: wp.array[int],
     site_bodyid: wp.array[int],
+    eq_type: wp.array[int],
     eq_obj1id: wp.array[int],
     eq_obj2id: wp.array[int],
     eq_objtype: wp.array[int],
     eq_data: wp.array2d[vec12],
     # Data in:
+    nefc_in: wp.array[int],
     xpos_in: wp.array2d[wp.vec3],
     xquat_in: wp.array2d[wp.quat],
     site_xpos_in: wp.array2d[wp.vec3],
     site_xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
+    efc_type_in: wp.array2d[int],
     efc_id_in: wp.array2d[int],
     efc_force_in: wp.array2d[float],
-    # In:
-    ne_connect_in: wp.array[int],
-    ne_weld_in: wp.array[int],
     # Data out:
     cfrc_ext_out: wp.array2d[wp.spatial_vector],
   ):
-    worldid, eqid = wp.tid()
+    worldid, efcid = wp.tid()
 
-    ne_connect = ne_connect_in[worldid]
-    ne_weld = ne_weld_in[worldid]
-    num_connect = ne_connect // 3
-
-    if eqid >= num_connect + ne_weld // 6:
+    # connects and welds are found by their first row: rows may be in island order, not by type
+    nefc = wp.min(nefc_in[worldid], efc_force_in.shape[1])
+    if efcid >= nefc or efc_type_in[worldid, efcid] != ConstraintType.EQUALITY:
       return
-
-    is_connect = eqid < num_connect
-    if is_connect:
-      efcid = 3 * eqid
-    else:
-      efcid = 6 * eqid - ne_connect
+    id = efc_id_in[worldid, efcid]
+    if efcid > 0:
+      if efc_type_in[worldid, efcid - 1] == ConstraintType.EQUALITY and efc_id_in[worldid, efcid - 1] == id:
+        return
+    is_connect = eq_type[id] == EqType.CONNECT
+    if not is_connect and eq_type[id] != EqType.WELD:
+      return
+    # rows past njmax are dropped
+    if efcid + wp.where(is_connect, 3, 6) > nefc:
+      return
 
     cfrc_force = wp.vec3(
       efc_force_in[worldid, efcid + 0],
@@ -2511,7 +2510,6 @@ def _cfrc_ext_equality(deterministic: bool = False):
       efc_force_in[worldid, efcid + 2],
     )
 
-    id = efc_id_in[worldid, efcid]
     eq_data_ = eq_data[worldid % eq_data.shape[0], id]
     body_semantic = eq_objtype[id] == ObjType.BODY
 
@@ -2987,7 +2985,12 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
 
 
 @event_scope
-def rne_postconstraint(m: Model, d: Data):
+def rne_postconstraint(
+  m: Model,
+  d: Data,
+  ten_frc: Optional[wp.array] = None,
+  cfrc_body: Optional[wp.array] = None,
+):
   """Computes the recursive Newton-Euler algorithm after constraints are applied.
 
   Computes `cacc`, `cfrc_ext`, and `cfrc_int`, including the effects of applied forces, equality
@@ -3003,36 +3006,26 @@ def rne_postconstraint(m: Model, d: Data):
 
   # Equality constraint forces - only if model has equality constraints
   if m.neq > 0:
-    # Allocate inline counters and count from efc data
-    ne_connect = wp.zeros((d.nworld,), dtype=int)
-    ne_weld = wp.zeros((d.nworld,), dtype=int)
-
-    wp.launch(
-      _count_equality_constraints,
-      dim=(d.nworld, d.njmax),  # TODO(team): launch over max equality constraints
-      inputs=[m.eq_type, d.ne, d.efc.type, d.efc.id],
-      outputs=[ne_connect, ne_weld],
-    )
-
     wp.launch(
       _cfrc_ext_equality(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-      dim=(d.nworld, m.neq),
+      dim=(d.nworld, d.njmax),  # TODO(team): launch over max equality constraints
       inputs=[
         m.body_rootid,
         m.site_bodyid,
+        m.eq_type,
         m.eq_obj1id,
         m.eq_obj2id,
         m.eq_objtype,
         m.eq_data,
+        d.nefc,
         d.xpos,
         d.xquat,
         d.site_xpos,
         d.site_xquat,
         d.subtree_com,
+        d.efc.type,
         d.efc.id,
         d.efc.force,
-        ne_connect,
-        ne_weld,
       ],
       outputs=[d.cfrc_ext],
     )
@@ -3062,7 +3055,10 @@ def rne_postconstraint(m: Model, d: Data):
 
   # cfrc_ext += spatial tendons
   if m.ntendon > 0:
-    ten_frc = wp.zeros((d.nworld, m.ntendon), dtype=float)
+    if ten_frc is None:
+      ten_frc = wp.zeros((d.nworld, m.ntendon), dtype=float)
+    else:
+      ten_frc.zero_()
 
     wp.launch(
       _cfrc_ext_tendon_constraint(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
@@ -3163,7 +3159,7 @@ def rne_postconstraint(m: Model, d: Data):
   _rne_cacc_forward(m, d, flg_acc=True)
 
   # cfrc_body = cinert * cacc + cvel x (cinert * cvel)
-  _rne_cfrc(m, d, flg_cfrc_ext=True)
+  _rne_cfrc(m, d, flg_cfrc_ext=True, cfrc_body=cfrc_body)
 
 
 @wp.func
@@ -4786,6 +4782,40 @@ def _solve_blocks(
       )
 
 
+@cache_kernel
+def _solve_LD_diag(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    dof_treeid: wp.array[int],
+    # Data in:
+    tree_awake_in: wp.array2d[int],
+    # In:
+    D_in: wp.array2d[float],
+    y_in: wp.array2d[float],
+    # Out:
+    x_out: wp.array2d[float],
+  ):
+    worldid, dofid = wp.tid()
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
+        x_out[worldid, dofid] = 0.0
+        return
+    x_out[worldid, dofid] = D_in[worldid, dofid] * y_in[worldid, dofid]
+
+  return kernel
+
+
+def solve_LD_diag(m: Model, d: Data, D: wp.array2d[float], x: wp.array2d[float], y: wp.array2d[float]):
+  """Computes elementwise diagonal solve x = D * y (zeroing sleeping DOFs)."""
+  wp.launch(
+    _solve_LD_diag(bool(m.opt.enableflags & EnableBit.SLEEP)),
+    dim=(d.nworld, m.nv),
+    inputs=[m.dof_treeid, d.tree_awake, D, y],
+    outputs=[x],
+  )
+
+
 def solve_LD(
   m: Model,
   d: Data,
@@ -4809,6 +4839,9 @@ def solve_LD(
     y: Input right-hand side array.
     x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
   """
+  if L.shape[1] == 0:
+    solve_LD_diag(m, d, D, x, y)
+    return
   if m.M_tiles:
     _solve_blocks(m, d, L, D, x, y)
   if L.shape[1] > m.qLD_block_total:
@@ -5316,13 +5349,14 @@ def _subtree_momentum_world(
   subtree_angmom_out[worldid, 0] = angmom
 
 
-def subtree_vel(m: Model, d: Data):
+def subtree_vel(m: Model, d: Data, body_mom: Optional[wp.array] = None):
   """Computes subtree linear velocity and angular momentum.
 
   Sums each body's linear and angular momentum over its subtree, taking the angular momentum
   about the subtree center of mass.
   """
-  body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
+  if body_mom is None:
+    body_mom = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
   wp.launch(
     _subtree_vel_forward,
     dim=(d.nworld, m.nbody),

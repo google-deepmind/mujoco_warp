@@ -4639,9 +4639,9 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     ctx.efm_con = None
 
   # Acceleration sensors
-  if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
+  if m.opt.run_rne_postconstraint:
     smooth.rne_postconstraint(m, d)
-  sensor.sensor_acc(m, d, skip_rne_postconstraint=True)
+  sensor.sensor_acc(m, d, skip_rne_postconstraint=m.opt.run_rne_postconstraint)
 
   # Advance state and restore IPC velocities and warmstart
   forward.advance(m, d, d.qacc, ws.wfree, qvel_end=ws.wtil)

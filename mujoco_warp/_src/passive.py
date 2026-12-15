@@ -2177,10 +2177,10 @@ def _eval_rod_chains(
   flex_rod_end_torque_out: wp.array2d[wp.spatial_vector],
   flex_rod_chain_valid_out: wp.array2d[bool],
 ):
-  """Evaluates 1D DER rod chains (mj_rodChain) in two streaming passes with zero edge cap.
+  """Evaluates 1D DER rod chains (mj_rodChain) in a single streaming pass with zero edge cap.
 
-  Runs once per position state: smooth.flex invalidates flex_rod_chain_valid, and later calls
-  return early until it does again.
+  Early return on degenerate edges/hinges leaves flex_rod_chain_ok False so downstream readers
+  skip partially written outputs. smooth.flex invalidates flex_rod_chain_valid each position step.
   """
   worldid, f = wp.tid()
   if flex_rod_chain_valid_in[worldid, f]:
@@ -2200,13 +2200,21 @@ def _eval_rod_chains(
   if bendingadr < 0 or hadr < 0 or eadr < 0 or nhinge <= 0:
     return
 
-  va = flex_vertadr[f]
   padr = flex_plasticadr[f]
   root_clamped = flex_rod_root_clamped[f]
   tail_clamped = flex_rod_tail_clamped[f]
 
-  # Pass 1: validate all edge directors, hinge parallel transports, and curvature binormals.
-  ok0, _anc_p, _tp_p, t_prev, u_prev, _vp_p, _l_p = support.rod_chain_edge_director(
+  # Check whether any hinge needs twist bending stiffness ktheta.
+  has_ktheta = bool(False)
+  for h in range(nhinge):
+    b_h = bendingadr + 1 + ROD_HINGE_SIZE * h
+    if flex_bending[b_h + 5] != 0.0 or flex_bending[b_h + 6] > 0.0 or flex_bending[b_h + 9] != 0.0:
+      has_ktheta = bool(True)
+      break
+
+  # Single streaming pass along hinges; early return leaves flex_rod_chain_ok False.
+  q0_id = worldid % qpos0.shape[0]
+  ok0, anc0, tp0, t0, u0, v0, l0 = support.rod_chain_edge_director(
     flex_vertadr,
     flex_plasticadr,
     flex_vertbodyid,
@@ -2230,75 +2238,12 @@ def _eval_rod_chains(
   if not ok0:
     return
 
-  has_ktheta = bool(False)
-  for h in range(nhinge):
-    ok1, _anc_c, _tp_c, t_cur, u_cur, _vp_c, _l_c = support.rod_chain_edge_director(
-      flex_vertadr,
-      flex_plasticadr,
-      flex_vertbodyid,
-      flex_rod_root_clamped,
-      flex_rod_tail_clamped,
-      flex_rod_edgeadr,
-      flex_rod_edgenum,
-      flex_rodedge_vert,
-      plastic_in,
-      xquat_in,
-      flexvert_xpos_in,
-      flex_rod_frame0_loc_in,
-      flex_rod_frame0_ref_in,
-      flex_rod_tail_loc_in,
-      worldid,
-      f,
-      h + 1,
-      t_prev,
-      u_prev,
-    )
-    if not ok1:
-      return
-    ok_pth, _ut, _vt = support.rod_parallel_transport(t_prev, t_cur, u_prev)
-    if not ok_pth:
-      return
-    b_h = bendingadr + 1 + ROD_HINGE_SIZE * h
-    gv0 = va + int(flex_bending[b_h + 0])
-    gv1 = va + int(flex_bending[b_h + 1])
-    gv2 = va + int(flex_bending[b_h + 2])
-    ok_kb, _kb_c, _A0_c, _A1_c = _rod_hinge(
-      flexvert_xpos_in[worldid, gv0],
-      flexvert_xpos_in[worldid, gv1],
-      flexvert_xpos_in[worldid, gv2],
-    )
-    if not ok_kb:
-      return
-    if flex_bending[b_h + 5] != 0.0 or flex_bending[b_h + 6] > 0.0 or flex_bending[b_h + 9] != 0.0:
-      has_ktheta = bool(True)
-    t_prev = t_cur
-    u_prev = u_cur
-
-  # Pass 2: stream along hinges, writing per-hinge weights and per-edge forces/stiffnesses.
-  q0_id = worldid % qpos0.shape[0]
-  _ok0, anc0, tp0, t0, u0, v0, l0 = support.rod_chain_edge_director(
-    flex_vertadr,
-    flex_plasticadr,
-    flex_vertbodyid,
-    flex_rod_root_clamped,
-    flex_rod_tail_clamped,
-    flex_rod_edgeadr,
-    flex_rod_edgenum,
-    flex_rodedge_vert,
-    plastic_in,
-    xquat_in,
-    flexvert_xpos_in,
-    flex_rod_frame0_loc_in,
-    flex_rod_frame0_ref_in,
-    flex_rod_tail_loc_in,
-    worldid,
-    f,
-    0,
-    z3,
-    z3,
-  )
   jnt0 = flex_rodedge_jnt[eadr + 0]
   theta0 = (qpos_in[worldid, jnt_qposadr[jnt0]] - qpos0[q0_id, jnt_qposadr[jnt0]]) if jnt0 >= 0 else 0.0
+  c0 = wp.cos(theta0)
+  s0 = wp.sin(theta0)
+  m1_0 = c0 * u0 + s0 * v0
+  m2_0 = -s0 * u0 + c0 * v0
   grad0 = float(0.0)
   ktheta0 = float(0.0)
   ge0 = z3
@@ -2307,7 +2252,7 @@ def _eval_rod_chains(
 
   for h in range(nhinge):
     e1 = h + 1
-    _ok1, anc1, tp1, t1, u1, v1, l1 = support.rod_chain_edge_director(
+    ok1, anc1, tp1, t1, u1, v1, l1 = support.rod_chain_edge_director(
       flex_vertadr,
       flex_plasticadr,
       flex_vertbodyid,
@@ -2328,13 +2273,28 @@ def _eval_rod_chains(
       t0,
       u0,
     )
+    if not ok1:
+      return
+
+    ok_pth, u_trans, v_trans = support.rod_parallel_transport(t0, t1, u0)
+    if not ok_pth:
+      return
+
+    denom_t = 1.0 + wp.dot(t0, t1)
+    if denom_t < MJ_MINVAL or l0 * l1 * denom_t < MJ_MINVAL:
+      return
+    kb_h = math.safe_div(2.0, denom_t) * wp.cross(t0, t1)
+
     jnt1 = flex_rodedge_jnt[eadr + e1]
     theta1 = (qpos_in[worldid, jnt_qposadr[jnt1]] - qpos0[q0_id, jnt_qposadr[jnt1]]) if jnt1 >= 0 else 0.0
+    c1 = wp.cos(theta1)
+    s1 = wp.sin(theta1)
+    m1_1 = c1 * u1 + s1 * v1
+    m2_1 = -s1 * u1 + c1 * v1
     grad1 = float(0.0)
     ktheta1 = float(0.0)
     ge1 = z3
 
-    _ok_pth, u_trans, v_trans = support.rod_parallel_transport(t0, t1, u0)
     dpsi_h = wp.atan2(wp.dot(u1, v_trans), wp.dot(u1, u_trans))
     if padr >= 0 and anc0 and anc1:
       psi_prev = plastic_in[worldid, padr + 6 * nedge + h]
@@ -2342,15 +2302,6 @@ def _eval_rod_chains(
       dpsi_h -= 2.0 * wp.pi * wp.round(jump / (2.0 * wp.pi))
 
     b_h = bendingadr + 1 + ROD_HINGE_SIZE * h
-    v0_h = va + int(flex_bending[b_h + 0])
-    v1_h = va + int(flex_bending[b_h + 1])
-    v2_h = va + int(flex_bending[b_h + 2])
-    _ok_kb, kb_h, _A0_h, _A1_h = _rod_hinge(
-      flexvert_xpos_in[worldid, v0_h],
-      flexvert_xpos_in[worldid, v1_h],
-      flexvert_xpos_in[worldid, v2_h],
-    )
-
     k1 = flex_bending[b_h + 4]
     k2 = k1 + flex_bending[b_h + 5]
     kt = flex_bending[b_h + 8]
@@ -2359,10 +2310,6 @@ def _eval_rod_chains(
     w1_0 = om0_h[0]
     w2_0 = om0_h[1]
 
-    c0 = wp.cos(theta0)
-    s0 = wp.sin(theta0)
-    m1_0 = c0 * u0 + s0 * v0
-    m2_0 = -s0 * u0 + c0 * v0
     om0_0 = wp.dot(kb_h, u0)
     om0_1 = wp.dot(kb_h, v0)
     w1_s0 = c0 * om0_0 + s0 * om0_1
@@ -2373,10 +2320,6 @@ def _eval_rod_chains(
     if has_ktheta:
       ktheta0 += wp.max(0.0, k1 * (w2_s0 * w2_s0 - dw1_0 * w1_s0) + k2 * (w1_s0 * w1_s0 - dw2_0 * w2_s0))
 
-    c1 = wp.cos(theta1)
-    s1 = wp.sin(theta1)
-    m1_1 = c1 * u1 + s1 * v1
-    m2_1 = -s1 * u1 + c1 * v1
     om1_0 = wp.dot(kb_h, u1)
     om1_1 = wp.dot(kb_h, v1)
     w1_s1 = c1 * om1_0 + s1 * om1_1
@@ -2395,14 +2338,19 @@ def _eval_rod_chains(
     ge1 += (tau_h / (2.0 * l1)) * kb_h
 
     g_kb = (k1 * dw1_0) * m1_0 + (k2 * dw2_0) * m2_0 + (k1 * dw1_1) * m1_1 + (k2 * dw2_1) * m2_1
-    Wk_h = k1 * (wp.outer(m1_0, m1_0) + wp.outer(m1_1, m1_1)) + k2 * (wp.outer(m2_0, m2_0) + wp.outer(m2_1, m2_1))
-    Wd_iso = kd1 * (wp.outer(m1_0, m1_0) + wp.outer(m1_1, m1_1)) + k2 * (wp.outer(m2_0, m2_0) + wp.outer(m2_1, m2_1))
+    O1 = wp.outer(m1_0, m1_0) + wp.outer(m1_1, m1_1)
+    O2 = wp.outer(m2_0, m2_0) + wp.outer(m2_1, m2_1)
+    Wk_h = k1 * O1 + k2 * O2
     r_kb = wp.length(kb_h)
     if r_kb < MJ_MINVAL:
-      Wd_h = Wd_iso
+      Wd_h = kd1 * O1 + k2 * O2
     else:
       n_kb = kb_h / r_kb
-      keff2 = wp.dot(n_kb, Wd_iso * n_kb)
+      d10 = wp.dot(n_kb, m1_0)
+      d11 = wp.dot(n_kb, m1_1)
+      d20 = wp.dot(n_kb, m2_0)
+      d21 = wp.dot(n_kb, m2_1)
+      keff2 = kd1 * (d10 * d10 + d11 * d11) + k2 * (d20 * d20 + d21 * d21)
       Wd_h = keff2 * wp.outer(n_kb, n_kb)
 
     flex_rodhinge_g_out[worldid, hadr + h] = g_kb
@@ -2428,6 +2376,10 @@ def _eval_rod_chains(
     v0 = v1
     l0 = l1
     theta0 = theta1
+    c0 = c1
+    s0 = s1
+    m1_0 = m1_1
+    m2_0 = m2_1
     grad0 = grad1
     ktheta0 = ktheta1
     ge0 = ge1
@@ -7190,91 +7142,94 @@ def passive(m: Model, d: Data, efm_con: Optional[tuple] = None):
         outputs=[d.qfrc_spring, d.qfrc_damper],
       )
 
+  has_flex_body_force = m.has_flex_elasticity or m.has_flex_2d_bending or m.nflexbend_interp > 0 or m.nflexintcell > 0
   flex_spring_body_force = None
   flex_damper_body_force = None
-  if m.nflex > 0:
+  if has_flex_body_force:
     flex_spring_body_force = wp.zeros((d.nworld, m.nbody), dtype=wp.spatial_vector, device=d.qfrc_spring.device)
     flex_damper_body_force = wp.zeros((d.nworld, m.nbody), dtype=wp.spatial_vector, device=d.qfrc_spring.device)
 
-  if not dsbl_spring or not dsbl_damper:
-    wp.launch(
-      _flex_elasticity(det_atomics),
-      dim=(d.nworld, m.nflexelem),
-      inputs=[
-        m.opt.timestep,
-        m.flex_dim,
-        m.flex_interp,
-        m.flex_vertadr,
-        m.flex_edgeadr,
-        m.flex_elemadr,
-        m.flex_elemdataadr,
-        m.flex_stiffnessadr,
-        m.flex_elemedgeadr,
-        m.flex_plasticadr,
-        m.flex_plasticmode,
-        m.flex_vertbodyid,
-        m.flex_elem,
-        m.flex_elemedge,
-        m.flexedge_length0,
-        m.flex_stiffness,
-        m.flex_damping,
-        m.flex_elemflexid,
-        d.plastic,
-        d.xipos,
-        d.flexvert_xpos,
-        d.flexedge_length,
-        d.flexedge_velocity,
-        dsbl_spring,
-        dsbl_damper,
-      ],
-      outputs=[
-        flex_spring_body_force,
-        flex_damper_body_force,
-      ],
-      block_dim=m.block_dim.flex_elasticity,
-    )
+  if has_flex_body_force and (not dsbl_spring or not dsbl_damper):
+    if m.has_flex_elasticity:
+      wp.launch(
+        _flex_elasticity(det_atomics),
+        dim=(d.nworld, m.nflexelem),
+        inputs=[
+          m.opt.timestep,
+          m.flex_dim,
+          m.flex_interp,
+          m.flex_vertadr,
+          m.flex_edgeadr,
+          m.flex_elemadr,
+          m.flex_elemdataadr,
+          m.flex_stiffnessadr,
+          m.flex_elemedgeadr,
+          m.flex_plasticadr,
+          m.flex_plasticmode,
+          m.flex_vertbodyid,
+          m.flex_elem,
+          m.flex_elemedge,
+          m.flexedge_length0,
+          m.flex_stiffness,
+          m.flex_damping,
+          m.flex_elemflexid,
+          d.plastic,
+          d.xipos,
+          d.flexvert_xpos,
+          d.flexedge_length,
+          d.flexedge_velocity,
+          dsbl_spring,
+          dsbl_damper,
+        ],
+        outputs=[
+          flex_spring_body_force,
+          flex_damper_body_force,
+        ],
+        block_dim=m.block_dim.flex_elasticity,
+      )
 
-    wp.launch(
-      _flex_bending(det_atomics),
-      dim=(d.nworld, m.nflexelem),
-      inputs=[
-        m.body_rootid,
-        m.body_weldid,
-        m.body_dofnum,
-        m.flex_dim,
-        m.flex_interp,
-        m.flex_vertadr,
-        m.flex_edgeadr,
-        m.flex_edgenum,
-        m.flex_elemadr,
-        m.flex_elemnum,
-        m.flex_elemdataadr,
-        m.flex_elemedgeadr,
-        m.flex_bendingadr,
-        m.flex_plasticadr,
-        m.flex_plasticmode,
-        m.flex_vertbodyid,
-        m.flex_edge,
-        m.flex_edgeflap,
-        m.flex_elem,
-        m.flex_elemedge,
-        m.flex_bending,
-        m.flex_damping,
-        m.flex_rigid,
-        m.flex_elemflexid,
-        d.plastic,
-        d.xipos,
-        d.subtree_com,
-        d.flexvert_xpos,
-        d.cvel,
-        dsbl_spring,
-        dsbl_damper,
-      ],
-      outputs=[
-        flex_spring_body_force,
-        flex_damper_body_force,
-      ],
-    )
+    if m.has_flex_2d_bending:
+      wp.launch(
+        _flex_bending(det_atomics),
+        dim=(d.nworld, m.nflexelem),
+        inputs=[
+          m.body_rootid,
+          m.body_weldid,
+          m.body_dofnum,
+          m.flex_dim,
+          m.flex_interp,
+          m.flex_vertadr,
+          m.flex_edgeadr,
+          m.flex_edgenum,
+          m.flex_elemadr,
+          m.flex_elemnum,
+          m.flex_elemdataadr,
+          m.flex_elemedgeadr,
+          m.flex_bendingadr,
+          m.flex_plasticadr,
+          m.flex_plasticmode,
+          m.flex_vertbodyid,
+          m.flex_edge,
+          m.flex_edgeflap,
+          m.flex_elem,
+          m.flex_elemedge,
+          m.flex_bending,
+          m.flex_damping,
+          m.flex_rigid,
+          m.flex_elemflexid,
+          d.plastic,
+          d.xipos,
+          d.subtree_com,
+          d.flexvert_xpos,
+          d.cvel,
+          dsbl_spring,
+          dsbl_damper,
+        ],
+        outputs=[
+          flex_spring_body_force,
+          flex_damper_body_force,
+        ],
+      )
     wp.launch(
       _flex_passive_bend_interp(det_atomics),
       dim=(d.nworld, m.nflexbend_interp),
@@ -7367,10 +7322,11 @@ def passive(m: Model, d: Data, efm_con: Optional[tuple] = None):
     )
 
   if m.nflex > 0:
-    if not dsbl_spring:
-      support.apply_ft(m, d, flex_spring_body_force, d.qfrc_spring, True)
-    if not dsbl_damper:
-      support.apply_ft(m, d, flex_damper_body_force, d.qfrc_damper, True)
+    if has_flex_body_force:
+      if not dsbl_spring:
+        support.apply_ft(m, d, flex_spring_body_force, d.qfrc_spring, True)
+      if not dsbl_damper:
+        support.apply_ft(m, d, flex_damper_body_force, d.qfrc_damper, True)
     if m.has_flex_snh and not dsbl_damper:
       flex_hessian(m, d)
       flex_stretch_mul(

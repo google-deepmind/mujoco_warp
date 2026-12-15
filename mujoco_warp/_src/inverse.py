@@ -254,13 +254,16 @@ def inv_constraint(m: Model, d: Data):
 def inverse(m: Model, d: Data):
   """Inverse dynamics."""
   forward.check_discrete(m)
-  energy = m.opt.enableflags & EnableBit.ENERGY
-  sensor_disabled = m.opt.disableflags & DisableBit.SENSOR
+  energy = bool(m.opt.enableflags & EnableBit.ENERGY)
+  e_kinetic_in_pos = energy and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_e_kinetic
 
-  forward.fwd_position(m, d)
-  sensor.sensor_pos(m, d)
-  if energy and (m.sensor_e_potential == 0 or sensor_disabled):  # not computed by sensor
+  # inv_constraint reads the rows in world order
+  forward.fwd_position_rows(m, d, True, False)
+  if energy:
     sensor.energy_pos(m, d)
+    if e_kinetic_in_pos:
+      sensor.energy_vel(m, d)
+  sensor.sensor_pos(m, d, skip_energy_pos=energy, skip_energy_vel=e_kinetic_in_pos)
 
   is_discrete = m.opt.integrator == IntegratorType.DISCRETE
   efm_con = passive.build_efm_contact(m, d) if is_discrete and passive.flex_passive_contact(m) else None
@@ -271,7 +274,7 @@ def inverse(m: Model, d: Data):
     efm_con=efm_con,
   )
   sensor.sensor_vel(m, d)
-  if energy and (m.sensor_e_kinetic == 0 or sensor_disabled):  # not computed by sensor
+  if energy and not e_kinetic_in_pos:
     sensor.energy_vel(m, d)
 
   invdiscrete = (m.opt.enableflags & EnableBit.INVDISCRETE) or is_discrete
