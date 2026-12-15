@@ -1677,24 +1677,34 @@ def _aligned_faces(
   return found, res
 
 
-# find two normals that are perpendicular to each other within a tolerance
-# return 1 if found
+# find a face normal aligned with dir (within FACE_TOL) and an edge perpendicular to it
 @wp.func
 def _aligned_face_edge(
-  edge: wp.array[wp.vec3], nedge: int, face: wp.array[wp.vec3], nface: int, dir: wp.vec3, dir_tol: float
+  # In:
+  edge: wp.array[wp.vec3],
+  nedge: int,
+  face: wp.array[wp.vec3],
+  nface: int,
+  dir: wp.vec3,
 ) -> Tuple[int, wp.vec2i]:
   res = wp.vec2i()
+  best = wp.max(FACE_TOL * wp.norm_l2(dir), MINVAL)
+  found = int(0)
   for i in range(nface):
-    # ignore faces pointing away from the collision direction (dot product at most dir_tol)
-    if wp.dot(face[i], dir) <= dir_tol:
+    # ignore faces not aligned with the collision direction
+    face_i = face[i]
+    d = wp.dot(face_i, dir)
+    if d <= best:
       continue
 
     for j in range(nedge):
-      if wp.abs(wp.dot(edge[j], face[i])) < EDGE_TOL:
+      if wp.abs(wp.dot(edge[j], face_i)) < EDGE_TOL:
+        best = d
         res[0] = j
         res[1] = i
-        return 1, res
-  return 0, res
+        found = 1
+        break
+  return found, res
 
 
 # find up to n <= 2 common integers of two arrays, return n
@@ -2182,25 +2192,39 @@ def _cylinder_face(
   return 16
 
 
-# recover edge of a capsule from witness point
+# recover axis normal of a capsule
 @wp.func
 def _capsule_edge_normals(
   # In:
   mat: wp.mat33,
-  pos: wp.vec3,
-  size: wp.vec3,
-  w: wp.vec3,
   # Out:
   normal_out: wp.array[wp.vec3],
-  endvert_out: wp.array[wp.vec3],
-) -> Tuple[int, wp.vec3]:
-  res = mat[:, 2]
-  pr = wp.dot(w - pos, res)
-  length = size[1]
-  normal_out[0] = res
-  v = w + res * (-pr - length)
-  endvert_out[0] = w + res * (-pr + length)
-  return 1, v
+) -> int:
+  normal_out[0] = mat[:, 2]
+  return 1
+
+
+# recover contact edge of a capsule from a colliding geom face normal
+@wp.func
+def _capsule_edge(
+  # In:
+  mat: wp.mat33,
+  pos: wp.vec3,
+  size: wp.vec3,
+  normal: wp.vec3,
+  # Out:
+  face_out: wp.array[wp.vec3],
+) -> int:
+  radius = size[0]
+  halflen = size[1]
+  axis = mat[:, 2]
+
+  # offset capsule axis along -normal by radius so endpoints lie on the capsule surface
+  # facing the colliding plane and exert zero axial torque along axis
+  center = pos - radius * normal
+  face_out[0] = center - halflen * axis
+  face_out[1] = center + halflen * axis
+  return 2
 
 
 @wp.func
@@ -2519,7 +2543,6 @@ def _geom_edge_normals(
   geomtype: int,
   nface: int,
   feature_index: wp.vec3i,
-  x: wp.vec3,
   # Out:
   edge_out: wp.array[wp.vec3],
   endvert_out: wp.array[wp.vec3],
@@ -2549,7 +2572,7 @@ def _geom_edge_normals(
   if geomtype == GeomType.CYLINDER:
     return _cylinder_edge_normals(nface, geom.rot, edge_out), wp.vec3()
   if geomtype == GeomType.CAPSULE:
-    return _capsule_edge_normals(geom.rot, geom.pos, geom.size, x, edge_out, endvert_out)
+    return _capsule_edge_normals(geom.rot, edge_out), wp.vec3()
   return int(0), wp.vec3()
 
 
@@ -2634,26 +2657,20 @@ def multicontact_from_features(
     # box-box calls mjc_multicontact directly in MuJoCo C and tests both orders
     ntest = wp.where(not speculative and geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX, 1, 2)
 
-    # the second test also skips faces within the edge tolerance of perpendicular to the
-    # collision direction, as _aligned_faces does: the float32 contact normal can be a degree or
-    # two off MuJoCo's and tilt a face perpendicular to MuJoCo's normal (e.g., the cap of a
-    # cylinder touching at its rim) toward the contact
-    edge_dir_tol = EDGE_TOL * wp.norm_l2(dir)
     for k in range(ntest):
-      dir_tol = wp.where(k == 0, MINVAL, edge_dir_tol)
       test_geom1 = (k == 0) != geom2_first
       if test_geom1:
         # the edges of geom 1 against the faces of geom 2
         if nface1 < 3 and nnorms2 > 0:
-          nedge, v1 = _geom_edge_normals(geom1, geomtype1, nface1, feature_index1, x1, edge, endvert)
-          nres, res = _aligned_face_edge(edge, nedge, n2, nnorms2, dir, dir_tol)
+          nedge, v1 = _geom_edge_normals(geom1, geomtype1, nface1, feature_index1, edge, endvert)
+          nres, res = _aligned_face_edge(edge, nedge, n2, nnorms2, dir)
           if nres:
             is_edge_contact_geom1 = 1
             break
       elif nface2 < 3 and nnorms1 > 0:
         # the edges of geom 2 against the faces of geom 1
-        nedge, v2 = _geom_edge_normals(geom2, geomtype2, nface2, feature_index2, x2, edge, endvert)
-        nres, res = _aligned_face_edge(edge, nedge, n1, nnorms1, dir_neg, dir_tol)
+        nedge, v2 = _geom_edge_normals(geom2, geomtype2, nface2, feature_index2, edge, endvert)
+        nres, res = _aligned_face_edge(edge, nedge, n1, nnorms1, dir_neg)
         if nres:
           is_edge_contact_geom2 = 1
           break
@@ -2671,6 +2688,8 @@ def multicontact_from_features(
       nface1 = _cylinder_edge(geom1.rot, geom1.pos, geom1.size, n2[j], face1)
       if nface1 == 0:
         return 1, witness1, witness2, dists
+    elif geomtype1 == GeomType.CAPSULE:
+      nface1 = _capsule_edge(geom1.rot, geom1.pos, geom1.size, n2[j], face1)
     else:
       nface1 = _set_edge(v1, endvert, i, face1)
   else:
@@ -2683,14 +2702,16 @@ def multicontact_from_features(
       nface2 = _cylinder_edge(geom2.rot, geom2.pos, geom2.size, n1[j], face2)
       if nface2 == 0:
         return 1, witness1, witness2, dists
+    elif geomtype2 == GeomType.CAPSULE:
+      nface2 = _capsule_edge(geom2.rot, geom2.pos, geom2.size, n1[j], face2)
     else:
       nface2 = _set_edge(v2, endvert, i, face2)
   else:
     nface2 = _geom_face(geom2, geomtype2, idx2[j], face2)
 
-  # remaining uninflated margins (capsule edges are already inflated via x1/x2)
-  margin1 = wp.where(geomtype1 != GeomType.CAPSULE, 0.5 * geom1.margin, 0.0)
-  margin2 = wp.where(geomtype2 != GeomType.CAPSULE, 0.5 * geom2.margin, 0.0)
+  # remaining uninflated margins
+  margin1 = 0.5 * geom1.margin
+  margin2 = 0.5 * geom2.margin
   margin = margin1 + margin2
 
   flip = is_edge_contact_geom1 or geomtype2 == GeomType.PLANE

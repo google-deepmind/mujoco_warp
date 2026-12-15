@@ -725,6 +725,77 @@ class GJKTest(parameterized.TestCase):
     if expected_dist is not None:
       self.assertAlmostEqual(dist, expected_dist, places=5)
 
+  def test_capsule_mesh_ccd_edge(self):
+    """Test capsule edge alignment, deep EPA multiccd, ridge selection, and margin."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="boxmesh"
+            vertex="-1 -0.1 -0.1  1 -0.1 -0.1  1  0.1 -0.1 -1  0.1 -0.1
+                    -1 -0.1  0.1  1 -0.1  0.1  1  0.1  0.1 -1  0.1  0.1"/>
+          <mesh name="ridge"
+            vertex="-1 -1 -0.1  1 -1 -0.1  1  1 -0.1 -1  1 -0.1
+                    -1 -1  0.0  1 -1  0.0  1  1  0.0 -1  1  0.0
+                    -1  0  0.035 1  0  0.035"/>
+        </asset>
+        <worldbody>
+          <geom name="floor" type="mesh" mesh="boxmesh"/>
+          <geom name="ridge" type="mesh" mesh="ridge"/>
+          <geom name="cap_edge" type="capsule" pos="0 0.12 0.145" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_deep" type="capsule" pos="0 0 0.10" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_margin" type="capsule" pos="0 0 0.185" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_ridge_pos" type="capsule" pos="0 0 0.08" zaxis="0 1 -0.02" size="0.05 0.2"/>
+          <geom name="cap_ridge_neg" type="capsule" pos="0 0 0.08" zaxis="0 1 0.02" size="0.05 0.2"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    # capsule overhanging box edge at ~24 deg: _aligned_face_edge must reject
+    # both top and side faces and keep the true edge contact
+    dist, ncon, w1, w2, _ = _geom_dist(m, d, 0, 2, multiccd=True, return_all=True)
+    expected_norm = np.sqrt(0.02**2 + 0.045**2)
+    self.assertEqual(ncon, 1)
+    self.assertAlmostEqual(dist, expected_norm - 0.05, places=4)
+    normal = w1[0] - w2[0]
+    normal /= np.linalg.norm(normal)
+    np.testing.assert_allclose(normal, [0.0, 0.02 / expected_norm, 0.045 / expected_norm], atol=1e-3)
+
+    # capsule centerline penetrating top face (EPA path): _capsule_edge must
+    # center both contacts on the capsule axis with zero lateral offset (both geom orders)
+    for g1, g2, sign in ((0, 3, 1.0), (3, 0, -1.0)):
+      _, ncon, w1, w2, dists = _geom_dist(m, d, g1, g2, multiccd=True, return_all=True)
+      self.assertEqual(ncon, 2)
+      np.testing.assert_allclose(dists, -0.05, atol=1e-4)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(pos[:, 0], [-0.2, 0.2], atol=1e-4)
+      np.testing.assert_allclose(pos[:, 1], 0.0, atol=1e-4)
+      np.testing.assert_allclose(pos[:, 2], 0.075, atol=1e-4)
+      normal = w1 - w2
+      normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+      np.testing.assert_allclose(normal, [[0.0, 0.0, sign], [0.0, 0.0, sign]], atol=1e-4)
+
+    # capsule margin inflation in multicontact (shallow and deep penetration)
+    for gid, expected_dist, expected_z in ((4, -0.015, 0.1175), (3, -0.10, 0.075)):
+      _, ncon, w1, w2, dists = _geom_dist(m, d, 0, gid, multiccd=True, margin=0.05, return_all=True)
+      self.assertEqual(ncon, 2)
+      np.testing.assert_allclose(dists, expected_dist, atol=1e-4)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(pos[:, 0], [-0.2, 0.2], atol=1e-4)
+      np.testing.assert_allclose(pos[:, 1], 0.0, atol=1e-4)
+      np.testing.assert_allclose(pos[:, 2], expected_z, atol=1e-4)
+
+    # shallow ridge (~2 deg faces): both faces pass FACE_TOL, so _aligned_face_edge
+    # must select the better-aligned face for each offset sign
+    ridge_ny = 0.035 / np.sqrt(1.0 + 0.035**2)
+    for gid, sign in ((5, 1.0), (6, -1.0)):
+      _, ncon, w1, w2, _ = _geom_dist(m, d, 1, gid, multiccd=True, return_all=True)
+      self.assertEqual(ncon, 2)
+      normal = w1 - w2
+      normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+      np.testing.assert_allclose(normal[:, 1], sign * ridge_ny, atol=1e-3)
+
   def test_capsule_cylinder_ccd(self):
     """Test capsule-cylinder multiccd."""
     _, _, m, d = test_data.fixture(
