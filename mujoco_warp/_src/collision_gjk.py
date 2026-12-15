@@ -127,7 +127,7 @@ def _support(geom: Geom, geomtype: int, dir: wp.vec3, use_extrema: bool) -> Supp
   sp.cached_index = -1
   sp.vertex_index = -1
   if geomtype == GeomType.SPHERE:
-    sp.point = geom.pos + (geom.size[0] + 0.5 * geom.margin) * dir
+    sp.point = geom.pos + (geom.size[0] + 0.5 * wp.max(geom.margin, 0.0)) * dir
     return sp
 
   local_dir = wp.transpose(geom.rot) @ dir
@@ -2968,40 +2968,48 @@ def gjk_phase(
   full_margin2 = 0.0
   empty = GJKResult()
 
-  # special handling for sphere, capsule, and margin (shrink to underlying geom)
-  has_non_hfield_margin = supports_multiccd(geomtype1, geomtype2) and (orig_margin1 > 0.0 or orig_margin2 > 0.0)
-  # support() only inflates by a positive margin, so a negative margin of the geom paired with a
-  # sphere or capsule is applied here
+  # special handling for sphere, capsule, and margin (shrink to underlying geom), as in MuJoCo C's
+  # mjc_ccd: geoms that carry a shape margin take margin / 2 of either sign here, since support()
+  # only inflates by a positive margin
   is_round1 = geomtype1 == GeomType.SPHERE or geomtype1 == GeomType.CAPSULE
   is_round2 = geomtype2 == GeomType.SPHERE or geomtype2 == GeomType.CAPSULE
-  if is_round1:
-    full_margin1 = geom1.size[0] + 0.5 * orig_margin1
-    geom1.margin = 0.0
-    geom1.size = wp.vec3(0.0, geom1.size[1], geom1.size[2])
-  elif has_non_hfield_margin or (is_round2 and orig_margin1 < 0.0):
-    full_margin1 = 0.5 * orig_margin1
-    geom1.margin = 0.0
+  has_shape_margin1 = geomtype1 != GeomType.HFIELD and geomtype1 != GeomType.TRIANGLE and geomtype1 != GeomType.FLEX
+  has_shape_margin2 = geomtype2 != GeomType.HFIELD and geomtype2 != GeomType.TRIANGLE and geomtype2 != GeomType.FLEX
+  has_non_hfield_margin = has_shape_margin1 and has_shape_margin2 and (orig_margin1 > 0.0 or orig_margin2 > 0.0)
+  has_mesh_flex = geomtype1 == GeomType.MESH and (geomtype2 == GeomType.TRIANGLE or geomtype2 == GeomType.FLEX)
+  if is_round1 or is_round2 or has_non_hfield_margin or (has_mesh_flex and orig_margin2 > 0.0):
+    if is_round1:
+      full_margin1 = geom1.size[0] + 0.5 * orig_margin1
+      geom1.margin = 0.0
+      geom1.size = wp.vec3(0.0, geom1.size[1], geom1.size[2])
+    elif has_shape_margin1:
+      full_margin1 = 0.5 * orig_margin1
+      geom1.margin = 0.0
 
-  if is_round2:
-    full_margin2 = geom2.size[0] + 0.5 * orig_margin2
-    geom2.margin = 0.0
-    geom2.size = wp.vec3(0.0, geom2.size[1], geom2.size[2])
-  elif (
-    has_non_hfield_margin
-    or (is_round1 and orig_margin2 < 0.0)
-    or (geomtype1 == GeomType.MESH and (geomtype2 == GeomType.TRIANGLE or geomtype2 == GeomType.FLEX))
-  ):
-    # mesh-vs-flex elements (always geom2) carry their radius in margin: run GJK on the bare
-    # element and only run EPA on the inflated element when the bare element overlaps, at a depth
-    # of at least the radius. MuJoCo C runs GJK/EPA on the inflated element, with the same result.
-    full_margin2 = 0.5 * orig_margin2
-    geom2.margin = 0.0
+    if is_round2:
+      full_margin2 = geom2.size[0] + 0.5 * orig_margin2
+      geom2.margin = 0.0
+      geom2.size = wp.vec3(0.0, geom2.size[1], geom2.size[2])
+    elif has_shape_margin2 or has_mesh_flex:
+      # mesh-vs-flex elements (always geom2) carry their radius in margin: run GJK on the bare
+      # element and only run EPA on the inflated element when the bare element overlaps, at a depth
+      # of at least the radius. MuJoCo C runs GJK/EPA on the inflated element, with the same result.
+      full_margin2 = 0.5 * orig_margin2
+      geom2.margin = 0.0
 
-  if full_margin1 + full_margin2 > 0.0:
     is_discrete_shrunk = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
-    cutoff += full_margin1 + full_margin2
     result = gjk(
-      tolerance, gjk_iterations, geom1, geom2, x_1, x_2, geomtype1, geomtype2, cutoff, is_discrete_shrunk, use_extrema
+      tolerance,
+      gjk_iterations,
+      geom1,
+      geom2,
+      x_1,
+      x_2,
+      geomtype1,
+      geomtype2,
+      cutoff + full_margin1 + full_margin2,
+      is_discrete_shrunk,
+      use_extrema,
     )
     geom1.index = result.index1
     geom2.index = result.index2
@@ -3026,7 +3034,6 @@ def gjk_phase(
     geom1.size = orig_size1
     geom2.margin = orig_margin2
     geom2.size = orig_size2
-    cutoff -= full_margin1 + full_margin2
 
   is_discrete = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
   result = gjk(tolerance, gjk_iterations, geom1, geom2, x_1, x_2, geomtype1, geomtype2, cutoff, is_discrete, use_extrema)
