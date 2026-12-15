@@ -1558,9 +1558,11 @@ class CheckpointTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*gradient))
 
-  @parameterized.product(nworld=(1, 3), integrator=("Euler", "implicitfast"), cone=("pyramidal", "elliptic"))
-  def test_replay_step(self, nworld, integrator, cone):
-    """Vary both initial conditions and checkpoints between captured replays."""
+  @parameterized.product(
+    nworld=(1, 3), integrator=("Euler", "implicitfast"), cone=("pyramidal", "elliptic"), save_solution=(False, True)
+  )
+  def test_step_from_checkpoint(self, nworld, integrator, cone, save_solution):
+    """Restore a recorded step with or without the solver result."""
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -1584,8 +1586,8 @@ class CheckpointTest(parameterized.TestCase):
     )
     m.opt.warn_overflow &= ~int(OverflowType.ITERATIONS | OverflowType.LS_ITERATIONS)
     out, replay = [mjw.make_data(mjm, nworld=nworld, nconmax=8, njmax=64) for _ in range(2)]
-    self.assertNotIn(forward_bwd._replay_step.__name__, diff.RULES)
-    self.assertFalse(hasattr(mjw, "replay_step"))
+    sig = mjw.State.INTEGRATION
+    checkpoint = wp.empty((nworld, mujoco.mj_stateSize(mjm, sig)), dtype=float)
     rng = np.random.default_rng(42)
     grads = {
       name: wp.array(rng.normal(size=vars(out)[name].shape).astype(np.float32))
@@ -1593,32 +1595,62 @@ class CheckpointTest(parameterized.TestCase):
     }
     inputs = (d.qpos, d.qvel, d.act, d.ctrl, d.qfrc_applied, d.xfrc_applied)
 
-    def reverse(step, dst):
-      with wp.Tape() as tape:
-        step(m, d, dst)
+    def reverse(tape, dst):
       tape.zero()
       tape.backward(grads={vars(dst)[name]: value for name, value in grads.items()})
 
-    def restore():
-      # The caller chooses what to checkpoint and when to restore it.
-      wp.copy(replay.qacc, out.qacc_warmstart)
-      wp.copy(replay.efc.Ma, out.efc.Ma)
-      reverse(forward_bwd._replay_step, replay)
+    # Record the ordinary step once. Each checkpoint refreshes its forward data.
+    with wp.Tape() as tape:
+      mjw.step(m, d, replay)
 
-    reverse(mjw.step, out)
+    def restore():
+      mjw.set_state(m, d, checkpoint, sig)
+      replay.solver_niter.fill_(-1)
+      if save_solution:
+        # Restore both ends of the recorded step using only the public forward stages.
+        mjw.set_state(m, replay, checkpoint, sig)
+        wp.copy(replay.qacc, qacc)
+        wp.copy(replay.efc.Ma, efc_Ma)
+        mjw.fwd_position(m, replay, factorize=False)
+        mjw.fwd_velocity(m, replay)
+        mjw.fwd_actuation(m, replay)
+        integrate(m, replay)
+      else:
+        mjw.step(m, d, replay)
+      reverse(tape, replay)
+
+    mjw.get_state(m, d, checkpoint, sig)
+    mjw.step(m, d, out)
+    integrate = mjw.euler if integrator == "Euler" else mjw.implicit
+    qacc = wp.clone(out.qacc, requires_grad=False)
+    efc_Ma = wp.clone(out.efc.Ma, requires_grad=False)
     restore()
     if d.qpos.device.is_cuda:
       with wp.ScopedCapture() as graph:
         restore()
     for sign in (-1, 1):
       d.ctrl.fill_(0.4 * sign)
+      d.act.fill_(0.2 * sign)
       d.qvel.assign(rng.normal(size=d.qvel.shape, scale=0.1).astype(np.float32))
-      reverse(mjw.step, out)
+      mjw.get_state(m, d, checkpoint, sig)
+      with wp.Tape() as full:
+        mjw.step(m, d, out)
+      reverse(full, out)
+      wp.copy(qacc, out.qacc)
+      wp.copy(efc_Ma, out.efc.Ma)
       expected = [a.grad.numpy().copy() for a in inputs]
+
+      # Overwrite the inputs as an in-place rollout would.
+      mjw.step(m, d)
+      d.ctrl.zero_()
       if d.qpos.device.is_cuda:
         wp.capture_launch(graph.graph)
       else:
         restore()
+      if save_solution:
+        np.testing.assert_array_equal(replay.solver_niter.numpy(), -1)
+      else:
+        np.testing.assert_array_equal(replay.solver_niter.numpy(), out.solver_niter.numpy())
       for name in ("qpos", "qvel", "act", "act_dot", "qacc", "qacc_warmstart", "time"):
         np.testing.assert_array_equal(vars(replay)[name].numpy(), vars(out)[name].numpy(), err_msg=name)
       for a, grad in zip(inputs, expected):
@@ -1626,24 +1658,52 @@ class CheckpointTest(parameterized.TestCase):
     if nworld > 1:
       self.assertFalse(np.allclose(*d.qvel.grad.numpy()[:2]))
 
-  def test_incomplete_checkpoint(self):
+  @parameterized.parameters(1, 2)
+  def test_explicit_step_from_solution(self, nworld):
+    """A checkpoint loader can write the solver result directly to the recorded buffers."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option><flag sleep="enable"/></option>
-        <worldbody><body><joint/><geom size=".1"/></body></worldbody>
+        <option gravity="0 0 0" timestep=".01"><flag eulerdamp="disable"/></option>
+        <worldbody><body><joint name="j" type="slide"/><geom size=".1" mass="2"/></body></worldbody>
+        <actuator><motor joint="j"/></actuator>
       </mujoco>
       """,
+      nworld=nworld,
       nconmax=0,
       njmax=0,
     )
-    out = mjw.make_data(mjm, nconmax=0, njmax=0)
-    with self.assertRaisesRegex(NotImplementedError, "sleep"):
-      forward_bwd._replay_step(m, d, out)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    with wp.Tape(), self.assertRaisesRegex(NotImplementedError, "euler"):
+      mjw.euler(m, out)
+    with wp.Tape(), self.assertRaisesRegex(NotImplementedError, "implicit"):
+      mjw.implicit(m, out)
+
+    velocity = np.array([[0.2], [-0.1]], np.float32)[:nworld]
+    force = np.array([[0.4], [-0.6]], np.float32)[:nworld]
+    d.qvel.assign(velocity)
+    d.ctrl.assign(force)
+    out.qacc.assign(force / 2)
+    out.efc.Ma.assign(force)
+    wp.copy(out.qvel, d.qvel)
+    wp.copy(out.ctrl, d.ctrl)
+    mjw.fwd_position(m, out, factorize=False)
+    mjw.fwd_velocity(m, out)
+    mjw.fwd_actuation(m, out)
+    mjw.euler(m, out)
+
+    tape.zero()
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    np.testing.assert_allclose(out.qvel.numpy(), velocity + 0.005 * force, atol=1e-6)
+    np.testing.assert_allclose(d.ctrl.grad.numpy(), 0.005, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qvel.numpy()))
 
   @parameterized.product(nworld=(1, 2), substeps=(1, 4))
   def test_window_replay(self, nworld, substeps):
-    """Differentiate through every control interval with one reusable window."""
+    """Two reusable graphs match a single tape through all controls and substeps."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -1659,48 +1719,48 @@ class CheckpointTest(parameterized.TestCase):
       nconmax=0,
       njmax=0,
     )
-    controls = [wp.array(np.array([[a], [-0.8 * a]], dtype=np.float32)[:nworld]) for a in (0.1, 0.5, -0.05, 0.12, -0.14)]
+    commands = np.array([0.1, 0.5, -0.05, 0.12, -0.14], dtype=np.float32)
+    controls = wp.array(np.stack([commands, -0.8 * commands], axis=1)[:, :nworld, None], requires_grad=True)
+    n = controls.shape[0]
 
-    def buffers(n):
-      return [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(n)]
+    def buffers(count):
+      return [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(count)]
 
-    # Reference with all intermediate states retained. Each command is held
-    # for several physics steps, so its gradient includes all those uses.
-    states = [d] + buffers(len(controls) * substeps)
+    # Reference with all steps on one tape, holding each control for several substeps.
+    states = [d] + buffers(n * substeps)
     with wp.Tape() as full:
       for i, out in enumerate(states[1:]):
         src = dataclasses.replace(states[i], ctrl=controls[i // substeps])
         mjw.step(m, src, out)
-    qseed = wp.array(np.array([[1.0], [-0.7]], dtype=np.float32)[:nworld])
-    vseed = wp.array(np.array([[0.2], [-0.1]], dtype=np.float32)[:nworld])
-    full.backward(grads={states[-1].qpos: qseed, states[-1].qvel: vseed})
-    expected = [a.grad.numpy().copy() for a in (d.qpos, d.qvel, *controls)]
+    grad_qpos_final = wp.array(np.array([[1.0], [-0.7]], np.float32)[:nworld])
+    grad_qvel_final = wp.array(np.array([[0.2], [-0.1]], np.float32)[:nworld])
+    full.backward(grads={states[-1].qpos: grad_qpos_final, states[-1].qvel: grad_qvel_final})
+    expected = [a.grad.numpy().copy() for a in (d.qpos, d.qvel, controls)]
+    terminal = [a.numpy().copy() for a in (states[-1].qpos, states[-1].qvel)]
     full.reset()
     del states
 
-    # This model needs only positions, velocities, warm starts and time at a
-    # boundary. Other models can also need activation, history or sleep state.
     window = buffers(substeps + 1)
     first, last = window[0], window[-1]
-    for out in window[1:]:
-      out.ctrl = first.ctrl
-    state = ("qpos", "qvel", "qacc_warmstart", "time")
-    bars = wp.zeros_like(first.qpos), wp.zeros_like(first.qvel)
+    sig = mjw.State.TIME | mjw.State.QPOS | mjw.State.QVEL | mjw.State.WARMSTART
+    history = wp.empty((n, nworld, mujoco.mj_stateSize(mjm, sig)), dtype=float)
+    state = wp.empty_like(history[0])
+    grad_qpos, grad_qvel = wp.zeros_like(first.qpos), wp.zeros_like(first.qvel)
 
     def forward():
-      for src, out in zip(window, window[1:]):
-        mjw.step(m, src, out)
+      mjw.get_state(m, first, state, sig)
+      for _ in range(substeps):
+        mjw.step(m, first)
 
     def reverse():
-      # Recreate the same control interval and propagate the incoming
-      # cotangent to its beginning. Capture this whole operation once.
+      mjw.set_state(m, first, state, sig)
       with wp.Tape() as tape:
-        forward()
+        for src, dst in zip(window, window[1:]):
+          mjw.step(m, src, dst)
       tape.zero()
-      tape.backward(grads={last.qpos: bars[0], last.qvel: bars[1]})
-      wp.copy(bars[0], first.qpos.grad)
-      wp.copy(bars[1], first.qvel.grad)
+      tape.backward(grads={last.qpos: grad_qpos, last.qvel: grad_qvel})
 
+    forward()
     reverse()
     if d.qpos.device.is_cuda:
       with wp.ScopedCapture() as fwd:
@@ -1708,36 +1768,35 @@ class CheckpointTest(parameterized.TestCase):
       with wp.ScopedCapture() as bwd:
         reverse()
 
-    history = []
-    for command in controls:
-      wp.copy(first.ctrl, command)
-      history.append([wp.clone(vars(first)[name], requires_grad=False) for name in state])
+    for t in range(n):
+      wp.copy(first.ctrl, controls[t])
       if d.qpos.device.is_cuda:
         wp.capture_launch(fwd.graph)
       else:
         forward()
-      for name in state:
-        wp.copy(vars(first)[name], vars(last)[name])
+      wp.copy(history[t], state)
+    for field, value in zip((first.qpos, first.qvel), terminal):
+      np.testing.assert_allclose(field.numpy(), value, rtol=1e-5, atol=1e-6)
 
-    wp.copy(bars[0], qseed)
-    wp.copy(bars[1], vseed)
-    control_grads = []
-    for command, checkpoint in reversed(list(zip(controls, history))):
-      for name, value in zip(state, checkpoint):
-        wp.copy(vars(first)[name], value)
-      wp.copy(first.ctrl, command)
+    controls.grad.fill_(wp.inf)
+    wp.copy(grad_qpos, grad_qpos_final)
+    wp.copy(grad_qvel, grad_qvel_final)
+    for t in reversed(range(n)):
+      wp.copy(state, history[t])
+      wp.copy(first.ctrl, controls[t])
       if d.qpos.device.is_cuda:
         wp.capture_launch(bwd.graph)
       else:
         reverse()
-      control_grads.append(first.ctrl.grad.numpy().copy())
+      wp.copy(grad_qpos, first.qpos.grad)
+      wp.copy(grad_qvel, first.qvel.grad)
+      wp.copy(controls.grad[t], first.ctrl.grad)
 
-    actual = [bars[0].numpy(), bars[1].numpy(), *reversed(control_grads)]
-    for a, b in zip(actual, expected):
-      np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6)
-    self.assertGreater(np.linalg.norm(actual[2]), 0)
+    for field, value in zip((grad_qpos, grad_qvel, controls.grad), expected):
+      np.testing.assert_allclose(field.numpy(), value, rtol=1e-5, atol=1e-6)
+    self.assertGreater(np.linalg.norm(controls.grad.numpy()[0]), 0)
     if nworld == 2:
-      self.assertFalse(np.allclose(*actual[2]))
+      self.assertFalse(np.allclose(*grad_qpos.numpy()))
 
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), contact=(False, True))
   def test_checkpoint_step(self, nworld, integrator, contact):
@@ -1773,12 +1832,19 @@ class CheckpointTest(parameterized.TestCase):
     tape.zero()
 
     replay = mjw.make_data(mjm, **kwargs)
+    with wp.Tape() as replay_tape:
+      mjw.step(m, d, replay)
+    wp.copy(replay.qpos, d.qpos)
+    wp.copy(replay.qvel, d.qvel)
+    wp.copy(replay.time, d.time)
     wp.copy(replay.efc.Ma, out.efc.Ma)
     wp.copy(replay.qacc, out.qacc_warmstart)
-    replay.qpos.requires_grad = replay.qvel.requires_grad = True
     replay.solver_niter.fill_(-1)
-    with wp.Tape() as replay_tape:
-      forward_bwd._replay_step(m, d, replay)
+    mjw.step1(m, replay)
+    mjw.fwd_actuation(m, replay)
+    integrate = mjw.euler if integrator == "Euler" else mjw.implicit
+    integrate(m, replay)
+    replay_tape.zero()
     replay_tape.backward(grads=dict(zip((replay.qpos, replay.qvel), seeds)))
     np.testing.assert_array_equal(replay.xpos.grad.numpy(), 0.0)
     np.testing.assert_array_equal(replay.solver_niter.numpy(), -1)

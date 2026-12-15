@@ -70,34 +70,6 @@ from mujoco_warp._src.warp_util import side_stream
 wp.set_module_options({"enable_backward": True})
 
 
-@diff.use_backward(forward.step)
-def _replay_step(m: Model, d: Data, d_out: Data):
-  """Reconstruct the intermediates of a previously simulated step for its VJP.
-
-  The caller restores the original inputs in d and the two vectors qacc
-  and efc.Ma in d_out before replay. Newton updates Ma incrementally, so
-  computing M @ qacc again can change the implicit velocity update.
-
-  This computes the integrated state and the caches used by the adjoint.
-  Sensors, solver statistics and other forward outputs are not refreshed.
-  """
-  if m.opt.enableflags & EnableBit.SLEEP or m.nhistory or m.nflex:
-    raise NotImplementedError("Checkpoint replay does not support sleep, history or flex.")
-  if m.opt.integrator not in (IntegratorType.EULER, IntegratorType.IMPLICITFAST):
-    raise NotImplementedError("Checkpoint replay supports Euler and implicitfast.")
-  if d is d_out:
-    raise ValueError("Checkpoint replay requires a separate output Data.")
-
-  io_bwd.copy_state_step(m, d, d_out)
-  forward.fwd_position(m, d_out, factorize=False)
-  forward.fwd_velocity(m, d_out)
-  forward.fwd_actuation(m, d_out)
-  if m.opt.integrator == IntegratorType.EULER:
-    forward.euler(m, d_out)
-  else:
-    forward.implicit(m, d_out)
-
-
 @wp.func
 def _next_velocity3(
   # Data in:

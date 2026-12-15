@@ -429,30 +429,6 @@ class DiffApiTest(parameterized.TestCase):
     self.assertEqual(saved, [y])
     np.testing.assert_array_equal(y.numpy(), 2.0)
 
-  def test_use_backward(self):
-    """A private replay uses the current public rule without registering a second function."""
-
-    @diff.use_backward(mjw.step)
-    def replay(m, d, d_out):
-      _leaf_step(m, d, d_out)
-
-    self.assertNotIn("replay", diff.RULES)
-    self.assertNotIn("replay", diff._PARAMS)
-    out = mjw.make_data(self.mjm)
-    self._assert_not_supported("'replay' is not supported", replay, self.m, self.d, out)
-
-    diff.register_backward(mjw.step, _leaf_step_bwd, in_fields=("qpos", "qvel"), out_fields=("qpos",))
-    with wp.Tape() as tape:
-      replay(self.m, self.d, d_out=out)
-    tape.backward(grads={out.qpos: wp.ones_like(out.qpos)})
-    np.testing.assert_array_equal(self.d.qpos.grad.numpy(), 2.0)
-    np.testing.assert_array_equal(self.d.qvel.grad.numpy(), 0.5)
-
-    with self.assertRaisesRegex(ValueError, "same parameters"):
-      diff.use_backward(mjw.step)(lambda m, d, output: None)
-    with self.assertRaisesRegex(ValueError, "not registered"):
-      diff.use_backward(_leaf_step)(replay)
-
   @parameterized.parameters("step", "fwd_kinematics")
   def test_builtin_backward(self, name):
     """Wrapping a function again preserves its decorated backward and leaves other rules alone."""

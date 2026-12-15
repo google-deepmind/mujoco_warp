@@ -394,31 +394,19 @@ def register_backward(
   return register if backward is None else backward
 
 
-def use_backward(fn: Callable) -> Callable:
-  """Reuse `fn`'s tape rule for a replay with the same parameter names and order."""
-  name = fn.__name__
-  if name not in RULES:
-    raise ValueError(f"Function {name!r} is not registered as differentiable.")
-  return functools.partial(_wrap, rule_name=name)
-
-
-def _wrap(fn: Callable, *, rule_name: str | None = None) -> Callable:
+def _wrap(fn: Callable) -> Callable:
   """Wraps API function `fn` to validate and record it on an active `wp.Tape`."""
   name = fn.__name__
   params = tuple(inspect.signature(fn).parameters)
-  if rule_name is None:
-    rule_name = name
-    RULES.setdefault(name, None)
-    _PARAMS[name] = params
-  elif params != _PARAMS[rule_name]:
-    raise ValueError(f"{name!r} must have the same parameters as {rule_name!r} in the same order.")
+  RULES.setdefault(name, None)
+  _PARAMS[name] = params
 
   @functools.wraps(fn)
   def wrapper(*args, **kwargs):
     tape = wp_context.runtime.tape if wp_context.runtime is not None else None
     if isinstance(tape, _ScratchTape):
       return fn(*args, **kwargs)
-    rule = RULES.get(rule_name)
+    rule = RULES.get(name)
     if tape is None:
       recording = rule.record(None, *args, **kwargs) if rule and rule.record else None
       if recording is None:
