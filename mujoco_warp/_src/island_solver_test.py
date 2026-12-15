@@ -190,6 +190,7 @@ _ROWS_XML = """
 class IslandSolverTest(parameterized.TestCase):
   def test_rows_in_island_order(self):
     """Island-mode constraint rows: the same rows, grouped by island, and the same islands."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     mjm, mjd, m, d = test_data.fixture(xml=_ROWS_XML, keyframe=0, overrides={"opt.cone": ConeType.PYRAMIDAL})
     self.assertTrue(m.is_sparse)
 
@@ -243,6 +244,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_dense_rows(self):
     """Narrow island groups write their rows only as dense rows of whole tiles, local columns."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     rows_fixture = test_data.fixture(xml=_ROWS_XML, keyframe=0, overrides={"opt.cone": ConeType.PYRAMIDAL})
     widths = set()
     multi_tree = False
@@ -1146,6 +1148,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_put_data_rows(self):
     """put_data loads MuJoCo's rows, in type order: the world solver solves them."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     _, mjd, m, d = test_data.fixture(xml=_ROWS_XML, keyframe=0)
     _islands(m, True)
     self.assertTrue(island.island_rows(m))
@@ -1155,6 +1158,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_equality_rows_consumers(self):
     """Consumers that find equality rows by type, and inverse dynamics, hold in island order."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -1526,8 +1530,8 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertTrue((d.dof_island.numpy()[0] < 0).any())
     np.testing.assert_allclose(qacc[1], qacc[0], rtol=1e-5, atol=1e-5 * np.abs(qacc[0]).max())
 
-  # small worlds (one group), a dense Jacobian, deterministic rows
-  @parameterized.parameters((2, "sparse", 0), (8, "dense", 0), (8, "sparse", 1))
+  # small worlds (up to island.MIN_NV DOFs), a dense Jacobian, deterministic rows
+  @parameterized.parameters((8, "sparse", 0), (9, "dense", 0), (9, "sparse", 1))
   def test_fallback(self, nbox, jacobian, deterministic):
     """Models the island solver does not apply to are solved by the world solver."""
     results = []
@@ -1554,6 +1558,31 @@ class IslandSolverTest(parameterized.TestCase):
       results.append(d.qacc.numpy()[0])
     # the same solve up to the order of atomic sums
     np.testing.assert_allclose(results[0], results[1], rtol=1e-5, atol=1e-6)
+
+  @parameterized.parameters((53, False), (53, True), (54, False))
+  def test_max_nv(self, max_nv, sleep):
+    """Models of more than island.MAX_NV DOFs keep the world solver, sleeping or not."""
+    self.enterContext(mock.patch.object(island, "MAX_NV", max_nv))
+    option = '<option jacobian="sparse"><flag sleep="enable"/></option>' if sleep else '<option jacobian="sparse"/>'
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        {option}
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <replicate count="9" offset="1 0 0">
+            <body pos="0 0 .099"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    islands = m.nv <= max_nv
+    self.assertEqual(island.island_rows(m), islands)
+    # make_data and put_data allocate the island buffers only for models that take island rows
+    self.assertEqual(d.island_groups.group_nv.shape[0] > 0, islands)
+    mjw.forward(m, d)
+    self.assertEqual(d.island_order, islands)
 
   def test_dense_rows_budget(self):
     """Dense rows leave room for the rows staying sparse: no overflow where all-sparse rows fit."""
@@ -1660,6 +1689,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_speculative_contacts(self):
     """Speculative contacts (before the bodies touch) are island rows, as in the world solver."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     xml = """
     <mujoco>
       <option timestep="0.01"><flag speculative="enable"/></option>
@@ -1730,6 +1760,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_noslip_solves_worlds(self):
     """Noslip reads the Jacobian rows dense groups leave empty: it keeps the world solver."""
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     results = []
     for island_solve in (True, False):
       mjm, mjd, m, d = test_data.fixture(xml=_ROWS_XML, keyframe=0, overrides={"opt.noslip_iterations": 5})
