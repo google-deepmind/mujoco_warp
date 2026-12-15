@@ -1663,10 +1663,11 @@ def _next_plastic_flex_rod(enable_sleep: bool = False):
         return
 
       is_box, box_2d = support.rod_box_size(flex_rod_is_box, flex_rod_box_size, f)
+      # TODO(team): remove wp.static once minimum warp-lang fixes NVIDIA/warp#2505.
       if is_box:
         a_box = box_2d[0]
         b_box = box_2d[1]
-        if b_box <= MJ_MINVAL:
+        if b_box <= wp.static(MJ_MINVAL):
           return
         c1_sec = b_box
         c2_sec = a_box
@@ -1676,7 +1677,7 @@ def _next_plastic_flex_rod(enable_sleep: bool = False):
         ct_sec = 2.0 * b_box * (1.0 - (8.0 / (wp.pi * wp.pi)) * sech)
       else:
         r_sec = flex_radius[f]
-        if r_sec <= MJ_MINVAL:
+        if r_sec <= wp.static(MJ_MINVAL):
           return
         c1_sec = r_sec
         c2_sec = r_sec
