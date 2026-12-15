@@ -31,6 +31,7 @@ from mujoco_warp._src import smooth
 from mujoco_warp._src import warp_util
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.backward.types import CollisionBackwardContext
 from mujoco_warp._src.backward.types import ModelInfo
 from mujoco_warp._src.backward.types import SavedFwdKinematics
@@ -45,7 +46,9 @@ def _step_contexts(tape: wp.Tape) -> list[BackwardContext]:
 
 
 class ContextTest(parameterized.TestCase):
-  @parameterized.parameters(ModelInfo, CollisionBackwardContext, BackwardContext, SavedIntegration, SavedStep, SavedFwdKinematics)
+  @parameterized.parameters(
+    ModelInfo, CollisionBackwardContext, BackwardContext, SavedIntegration, SavedStep, SavedFwdKinematics
+  )
   def test_docstring_order(self, mjw_class):
     """Tests that docstring attribute order matches class attribute order."""
     attributes = mjw_class.__doc__.split("Attributes:")[1].splitlines()
@@ -77,7 +80,7 @@ class ContextTest(parameterized.TestCase):
       mjw.step(m, d, out)
     _, step = next(diff.recorded_states(tape))
 
-    inputs = ("qpos", "qvel", "act", "ctrl")
+    inputs = ("time", "qpos", "qvel", "act", "ctrl")
     for name in diff._FIELDS[mjw.Data]:
       src, dst = diff.get(d, name), diff.get(out, name)
       self.assertIs(diff.get(step.d_in, name), src, name)
@@ -405,6 +408,34 @@ class ContextTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qvel.grad.numpy(), 3.0, atol=1e-6)
     np.testing.assert_allclose(d.ctrl.grad.numpy(), 0.2, atol=1e-6)
     np.testing.assert_allclose(batch.qvel.grad.numpy(), [[3.0], [-4.0]], atol=1e-6)
+
+  def test_compact_buffers(self):
+    """Only complete workspaces can be reused, and never within the same step."""
+    mjm, m, d = self._slider(1)
+    a, b, c = [mjw.make_data(mjm, nconmax=0, njmax=0) for _ in range(3)]
+    compact = dataclasses.replace(a, **{name: vars(c)[name] for name in BackwardFields.STEP_SAVED})
+    with wp.Tape() as tape:
+      mjw.step(m, d, a)
+      mjw.step(m, a, b)
+      for invalid in (
+        dataclasses.replace(c, M=a.M),
+        dataclasses.replace(compact, qacc=a.qacc),
+        dataclasses.replace(compact, actuator_force=a.actuator_force),
+        dataclasses.replace(compact, qvel=a.qpos),
+      ):
+        with self.assertRaisesRegex(ValueError, "earlier states"):
+          mjw.step(m, b, invalid)
+      with self.assertRaisesRegex(ValueError, "distinct"):
+        mjw.step(m, a, compact)
+      self.assertIsNone(c.qpos.grad)
+      self.assertFalse(any(s.replay_dynamics for _, s in diff.recorded_states(tape)))
+      mjw.step(m, b, compact)
+    first, second, third = reversed([s for _, s in diff.recorded_states(tape)])
+    self.assertIs(first.context, second.context)
+    self.assertIs(first.context, third.context)
+    self.assertTrue(first.replay_dynamics)
+    self.assertFalse(second.replay_dynamics)
+    self.assertTrue(third.replay_dynamics)
 
   @parameterized.parameters(1, 2)
   def test_workspace(self, nworld):

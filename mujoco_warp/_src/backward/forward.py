@@ -850,14 +850,17 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
 def fwd_kinematics_backward(fk: SavedFwdKinematics):
   """Project body, site, tendon and flex output gradients at the recorded configuration."""
   m, d, bc = fk.m, fk.d_out, fk.context
+  d_bwd = fk.d_bwd
+  if fk.previous_step and fk.previous_step.replay_dynamics and d_bwd is fk.d_out:
+    d_bwd = io_bwd.replay_kinematics(m, d, d_bwd, bc)
   if not (m.ntendon or m.nflex):
-    smooth_bwd.kinematics_backward(m, d, d, fk.d_bwd)
+    smooth_bwd.kinematics_backward(m, d, d, d_bwd)
     return
   io_bwd.prepare_kinematics(m, d, bc)
   if m.nmocap:
     bc.adj_mocap_pos.zero_()
     bc.adj_mocap_quat.zero_()
-  _kinematics_backward(m, d, d, fk.d_bwd, bc)
+  _kinematics_backward(m, d, d, d_bwd, bc)
   if m.nmocap:
     wp.launch(util_bwd.accum_cols, dim=d.mocap_pos.shape, inputs=[bc.adj_mocap_pos], outputs=[d.mocap_pos.grad])
     wp.launch(util_bwd.accum_cols, dim=d.mocap_quat.shape, inputs=[bc.adj_mocap_quat], outputs=[d.mocap_quat.grad])
@@ -890,7 +893,20 @@ def step_backward(step: SavedStep):
   d_in, d_out, d_bwd = step.d_in, step.d_out, step.d_bwd
   integration = step.integration
   io_bwd.prepare(m, d_bwd, bc, tiled_advance=_can_tile_advance(m, d_bwd, integration))
-  if step.replay_poses:
+
+  if step.replay_dynamics:
+    # The forward solve and integration are still available. Reconstruct only
+    # the intermediates overwritten by later steps sharing this workspace.
+    d_bwd = io_bwd.kinematics_data(m, d_out, d_bwd, bc)
+    forward.fwd_position(m, d_bwd, factorize=False)
+    smooth.com_vel(m, d_bwd)
+    wp.launch(
+      forward._tendon_velocity,
+      dim=(d_bwd.nworld, m.ntendon),
+      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d_bwd.qvel, d_bwd.ten_J],
+      outputs=[d_bwd.ten_velocity],
+    )
+  elif step.replay_poses:
     d_bwd = io_bwd.replay_kinematics(m, d_in, d_bwd, bc)
   d_bwd = io_bwd.solver_data(d_bwd, bc)
   uses_velocity_solve = integration.Q is not None

@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for tendon adjoints."""
 
+import dataclasses
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -22,6 +24,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
+from mujoco_warp._src.backward.types import BackwardFields
 
 
 class TendonTest(parameterized.TestCase):
@@ -62,8 +65,8 @@ class TendonTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
 
-  @parameterized.parameters(1, 2)
-  def test_free_body_tendon_implicit(self, nworld):
+  @parameterized.product(nworld=(1, 2), steps=(1, 4))
+  def test_free_body_tendon_implicit(self, nworld, steps):
     """Full free-body integration blocks retain passive and actuator tendon couplings."""
     mjm, _, m, d = test_data.fixture(
       xml="""
@@ -104,13 +107,21 @@ class TendonTest(parameterized.TestCase):
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     out.qvel.fill_(wp.inf)
     seed = np.linspace(-0.3, 0.7, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
+    states = [d]
+    if steps == 4:
+      a, b = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(2)]
+      # Reusing a's workspace requires rebuilding both the tendon path and its velocity.
+      c = dataclasses.replace(a, **{name: wp.empty_like(getattr(a, name)) for name in BackwardFields.STEP_SAVED})
+      states.extend((a, b, c))
+    states.append(out)
     with wp.Tape() as tape:
-      mjw.step(m, d, out)
+      for src, dst in zip(states, states[1:]):
+        mjw.step(m, src, dst)
     tape.backward(grads={out.qvel: wp.array(seed)})
     for world in range(nworld):
       native = mujoco.MjData(mjm)
       native.qpos[:], native.qvel[:], native.ctrl[:] = qpos[world], qvel[world], ctrl[world]
-      mujoco.mj_step(mjm, native)
+      mujoco.mj_step(mjm, native, nstep=steps)
       np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
       for field, columns in (("qpos", m.nv), ("qvel", m.nv), ("ctrl", m.nu)):
         gradient = getattr(d, field).grad.numpy()[world]
@@ -124,7 +135,7 @@ class TendonTest(parameterized.TestCase):
             else:
               getattr(native, field)[column] += sign * 1e-6
             positions.append(native.qpos.copy())
-            mujoco.mj_step(mjm, native)
+            mujoco.mj_step(mjm, native, nstep=steps)
             values.append(seed[world] @ native.qvel)
           actual = gradient @ ((positions[1] - positions[0]) / 2e-6) if field == "qpos" else gradient[column]
           np.testing.assert_allclose(actual, (values[1] - values[0]) / 2e-6, rtol=2e-4, atol=1e-5, err_msg=field)

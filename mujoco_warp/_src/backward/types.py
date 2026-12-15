@@ -50,6 +50,19 @@ class BackwardFields:
   # Carry over values that the forward stages may leave unchanged.
   STEP_COPY = ("history", "plastic", "flexvert_lambda", "flexvert_conage", "eq_active", "userdata")
 
+  # Keeping the actuator results avoids replaying velocity-dependent forces and actuation.
+  STEP_SAVED = (
+    *STATE,
+    *USER,
+    *STEP_COPY,
+    "qacc",
+    "act_dot",
+    "actuator_velocity",
+    "actuator_force",
+    "qfrc_actuator",
+    "overflow",
+  )
+
   # Preserve these values before a later kinematics call overwrites them.
   KINEMATICS_SAVED = ("xpos", "xquat", "xanchor", "xaxis")
 
@@ -455,6 +468,7 @@ class SavedStep:
     out_buffers: output array bindings and byte ranges used to match a step or integrator
     poses_used: whether to propagate gradients from the step's pose outputs
     replay_poses: whether a later kinematics call overwrote the step's poses
+    replay_dynamics: whether other steps reuse the same dynamics and contact buffers
   """
 
   m: Model
@@ -470,6 +484,7 @@ class SavedStep:
 
   poses_used: bool = True
   replay_poses: bool = False
+  replay_dynamics: bool = False
 
 
 @dataclasses.dataclass

@@ -30,6 +30,7 @@ from mujoco_warp._src import diff
 from mujoco_warp._src import forward
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import forward as forward_bwd
+from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.types import OverflowType
 
 
@@ -1260,8 +1261,8 @@ class StateTest(parameterized.TestCase):
     tape.backward(loss=loss)
     np.testing.assert_allclose(np.concatenate([f.grad.numpy() for f in fields], axis=1), actual, rtol=1e-5, atol=1e-5)
 
-  @parameterized.product(nworld=(1, 2), steps=(3, 7, 17))
-  def test_intermediate_loss(self, nworld, steps):
+  @parameterized.product(nworld=(1, 2), steps=(3, 7, 17), compact=(False, True), refresh=(False, True))
+  def test_intermediate_loss(self, nworld, steps, compact, refresh):
     """An intervening loss reads cached poses. Two held controls keep separate gradients."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -1286,7 +1287,13 @@ class StateTest(parameterized.TestCase):
     ctrl = [wp.array(state[:, i : i + 1].copy()) for i in (2, 3)]
     split = steps // 2
     loss = wp.zeros(1, requires_grad=True)
-    states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(steps)]
+    states = [d]
+    for i in range(steps):
+      if compact and 2 <= i < steps - 1:
+        work = states[-2]
+        states.append(dataclasses.replace(work, **{k: wp.empty_like(vars(work)[k]) for k in BackwardFields.STEP_SAVED}))
+      else:
+        states.append(mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0))
     out = states[-1]
 
     def run():
@@ -1296,6 +1303,8 @@ class StateTest(parameterized.TestCase):
           dst = states[i + 1]
           mjw.step(m, src, dst)
           if i == split - 1:
+            if refresh:
+              mjw.fwd_kinematics(m, dst)
             wp.launch(_loss, nworld, inputs=[dst.qpos, dst.qvel, dst.site_xpos], outputs=[loss])
         mjw.fwd_kinematics(m, out)
         wp.launch(_loss, nworld, inputs=[out.qpos, out.qvel, out.site_xpos], outputs=[loss])
@@ -1317,6 +1326,8 @@ class StateTest(parameterized.TestCase):
       mujoco.mj_resetData(mjm, mjd)
       mjd.qpos[0], mjd.qvel[0], mjd.ctrl[0] = x[:3]
       mujoco.mj_step(mjm, mjd, nstep=split)
+      if refresh:
+        mujoco.mj_kinematics(mjm, mjd)
       intermediate = mjd.qpos[0] * mjd.qvel[0] + mjd.site_xpos[0, 0] + 0.3 * mjd.site_xpos[0, 2]
       mjd.ctrl[0] = x[3]
       mujoco.mj_step(mjm, mjd, nstep=steps - split)
@@ -1329,6 +1340,55 @@ class StateTest(parameterized.TestCase):
       np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
+
+  @parameterized.product(nworld=(1, 2), refresh=(False, True))
+  def test_compact_pose_backward(self, nworld, refresh):
+    """A second backward pass must read the same site position in a nonlinear loss."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".1"/>
+        <worldbody><body>
+          <joint type="slide" axis="1 0 0"/><geom size=".1" mass="1"/><site pos=".1 0 0"/>
+        </body></worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    velocity = np.array([1.0, -0.25], np.float32)[:nworld]
+    d.qvel.assign(velocity[:, None])
+    a, b, out = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(3)]
+    c = dataclasses.replace(a, **{k: wp.empty_like(getattr(a, k)) for k in BackwardFields.STEP_SAVED})
+    loss = wp.empty(nworld, requires_grad=True)
+    seed = wp.ones(nworld)
+    with wp.Tape() as tape:
+      mjw.step(m, d, a)
+      mjw.step(m, a, b)
+      mjw.step(m, b, c)
+      if refresh:
+        mjw.fwd_kinematics(m, c)
+      wp.launch(_site_loss, nworld, inputs=[c.site_xpos], outputs=[loss])
+      mjw.step(m, c, out)
+
+    def reverse():
+      tape.zero()
+      tape.backward(grads={loss: seed})
+
+    dt = 0.3 if refresh else 0.2
+    x = 0.1 + dt * velocity
+    np.testing.assert_allclose(loss.numpy(), x**2, atol=1e-6)
+    reverse()
+    if d.qpos.device.is_cuda:
+      with wp.ScopedCapture() as capture:
+        reverse()
+      wp.capture_launch(capture.graph)
+    else:
+      reverse()
+    np.testing.assert_allclose(d.qpos.grad.numpy()[:, 0], 2 * x, atol=1e-6)
+    np.testing.assert_allclose(d.qvel.grad.numpy()[:, 0], 2 * x * dt, atol=1e-6)
+    np.testing.assert_allclose(c.site_xpos.numpy()[:, 0, 0], x, atol=1e-6)
 
   @parameterized.product(nworld=(1, 2), writer=("kernel", "copy"), integrator=("Euler", "implicitfast"))
   def test_next_control(self, nworld, writer, integrator):

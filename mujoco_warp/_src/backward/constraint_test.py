@@ -15,6 +15,8 @@
 
 """Tests for contact and joint-constraint adjoints."""
 
+import dataclasses
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -27,6 +29,7 @@ from mujoco_warp._src import diff
 from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
+from mujoco_warp._src.backward.types import BackwardFields
 
 
 class ConstraintAdjointTest(parameterized.TestCase):
@@ -737,9 +740,13 @@ class ConstraintAdjointTest(parameterized.TestCase):
         self.assertFalse(np.allclose(*actual))
 
   @parameterized.product(
-    nworld=(1, 2), cone=("pyramidal", "elliptic"), integrator=("Euler", "implicitfast"), jacobian=("sparse", "dense")
+    nworld=(1, 2),
+    cone=("pyramidal", "elliptic"),
+    integrator=("Euler", "implicitfast"),
+    jacobian=("sparse", "dense"),
+    compact=(False, True),
   )
-  def test_contact_rollout(self, nworld, cone, integrator, jacobian):
+  def test_contact_rollout(self, nworld, cone, integrator, jacobian, compact):
     """Differentiate a held servo and loaded sliding contact across four substeps."""
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
@@ -770,6 +777,9 @@ class ConstraintAdjointTest(parameterized.TestCase):
       a.assign(v.copy())
     seed = np.array([[0.13, -0.27, 0.19, 0.38], [-0.11, 0.18, -0.21, 0.08]], np.float32)[:nworld]
     states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=16) for _ in range(4)]
+    if compact:
+      # The third step overwrites the first step's contacts, rows and mass matrix.
+      states[3] = dataclasses.replace(states[1], **{k: vars(states[3])[k] for k in BackwardFields.STEP_SAVED})
     for out in states[1:]:
       if jacobian == "sparse":
         out.ctrl = d.ctrl
@@ -781,8 +791,13 @@ class ConstraintAdjointTest(parameterized.TestCase):
       mjw.fwd_kinematics(m, states[-1])
     d = states[-1]
     self.assertEqual(int(d.nacon.numpy()[0]), nworld)
-    tape.backward(grads={a: wp.array(x.copy()) for a, x in zip((d.qpos, d.qvel), np.split(seed, 2, axis=1))})
+    grads = {a: wp.array(x.copy()) for a, x in zip((d.qpos, d.qvel), np.split(seed, 2, axis=1))}
+    tape.backward(grads=grads)
     actual = np.column_stack([a.grad.numpy() for a in inputs])
+    if compact:
+      tape.zero()
+      tape.backward(grads=grads)
+      np.testing.assert_allclose(np.column_stack([a.grad.numpy() for a in inputs]), actual, rtol=1e-5, atol=1e-6)
     result = np.column_stack([d.qpos.numpy(), d.qvel.numpy()])
 
     def evolve(x):

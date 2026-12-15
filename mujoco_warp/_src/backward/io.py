@@ -140,21 +140,22 @@ def _copy_retained(m: Model, d: Data, d_out: Data):
 
 
 def _step_buffers(d: Data, *, source: Data | None = None):
-  """Yield byte ranges with a field name for writes and an empty name for reads."""
+  """Yield the byte range, field name and array for each nonempty step buffer."""
   for obj in (d, d.contact, d.efc, d.island_groups):
     for name, array in vars(obj).items():
       if not isinstance(array, wp.array) or not array.size:
         continue
       if source is not None and name in BackwardFields.USER and array is vars(source)[name]:
         continue  # Held inputs are read through source but never written.
-      yield (*diff.array_bounds(array), name if source is not None else "", array)
+      yield (*diff.array_bounds(array), name, array)
 
 
 def _step_overlap(d: Data, d_out: Data, protected) -> str | None:
   """Return the first step output that overlaps a protected array or another output."""
   writes = _step_buffers(d_out, source=d)
+  reads = ((lo, hi, "", array) for lo, hi, _, array in protected)
   active = []
-  for lo, hi, name, array in sorted(itertools.chain(writes, protected), key=lambda x: x[0]):
+  for lo, hi, name, array in sorted(itertools.chain(writes, reads), key=lambda x: x[0]):
     # Most allocations are disjoint. Only overlapping bounds require a stride check.
     if active:
       active = [entry for entry in active if entry[0] > lo]
@@ -356,8 +357,8 @@ def _copy_retained_poses(
       geom_xquat_out[worldid, geomid] = geom_xquat_in[worldid, geomid]
 
 
-def replay_kinematics(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> Data:
-  """Restore pre-integration poses in scratch after fwd_kinematics refreshed a step's output."""
+def kinematics_data(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> Data:
+  """Redirect pose writes to scratch so replay preserves inputs to other taped kernels."""
   fields = BackwardFields.KINEMATICS_SCRATCH
   if m.ntendon:
     fields += BackwardFields.TENDON_SCRATCH
@@ -380,7 +381,12 @@ def replay_kinematics(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) ->
     ],
     outputs=[scratch[name] for name in BackwardFields.KINEMATICS_INIT],
   )
-  poses = dataclasses.replace(d_bwd, **scratch)
+  return dataclasses.replace(d_bwd, **scratch)
+
+
+def replay_kinematics(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> Data:
+  """Recompute poses in scratch when a later call overwrote them."""
+  poses = kinematics_data(m, d_in, d_bwd, bc)
   smooth.kinematics(m, poses)
   smooth.com_pos(m, poses)
   if m.nflex:
@@ -441,27 +447,49 @@ def get_context(
 _STEP_RECORDINGS = weakref.WeakKeyDictionary()
 
 
+def _step_workspace(buffers):
+  """Return the intermediate buffers that backward can reconstruct."""
+  return tuple(b for b in buffers if b[2] not in BackwardFields.STEP_SAVED)
+
+
 def save_step_inputs(
   tape: wp.Tape, m: Model, d: Data, d_out: Data, info: ModelInfo, model_fields: tuple[str, ...]
 ) -> SavedStep:
   """Check the output before promoting gradients and retain the input bindings."""
   previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, (SavedStep, SavedFwdKinematics))]
+  context = get_context(m, d, info, (step.context for step in previous))
+  shared = []
   if previous:
-    steps = (state for state in previous if isinstance(state, SavedStep))
-    protected = itertools.chain.from_iterable(buffers for step in steps for buffers in (step.in_buffers, step.out_buffers))
+    # Nonadjacent steps may reuse a complete workspace. Keep partial aliases,
+    # overlapping views and every step's saved fields protected.
+    workspace = _step_workspace(_step_buffers(d_out))
+    protected = set()
+    for step in previous:
+      if not isinstance(step, SavedStep):
+        continue
+      protected.update(step.in_buffers)
+      protected.update(step.out_buffers)
+      if step.context is context and workspace == _step_workspace(step.out_buffers):
+        shared.append(step)
+    if shared:
+      protected.difference_update(workspace)
     if _step_overlap(d, d_out, protected):
       raise ValueError("step must preserve earlier states on the tape")
   _validate_step_output(d, d_out)
 
+  # Rebuild all users, including the last, so the same tape can run backward again.
+  for step in shared:
+    step.replay_dynamics = True
   # The scratch layout depends on the parameters requested at record time.
   parameters = (vars(m)[name] for name in model_fields)
   return SavedStep(
     m=diff.snapshot(m),
     d_in=diff.snapshot(d),
     d_out=d_out,
-    context=get_context(m, d, info, (state.context for state in previous)),
+    context=context,
     integration=SavedIntegration(qacc_step=d_out.qacc),
     inactive=tuple(a for a in parameters if not a.requires_grad),
+    replay_dynamics=bool(shared),
   )
 
 
@@ -470,7 +498,7 @@ def save_step_outputs(step: SavedStep):
   d_in = step.d_in
   step.d_out = diff.snapshot(step.d_out)
   # A later policy can write the next command into d_out.ctrl.
-  step.d_bwd = dataclasses.replace(step.d_out, qpos=d_in.qpos, qvel=d_in.qvel, act=d_in.act, ctrl=d_in.ctrl)
+  step.d_bwd = dataclasses.replace(step.d_out, time=d_in.time, qpos=d_in.qpos, qvel=d_in.qvel, act=d_in.act, ctrl=d_in.ctrl)
   step.in_buffers = tuple(_step_buffers(d_in))
   step.out_buffers = tuple(_step_buffers(step.d_out))
   # Captured forwards already write their temporaries at fixed addresses.
@@ -542,4 +570,3 @@ def save_kinematics_outputs(fk: SavedFwdKinematics):
   step.replay_poses = True
   if fk.adjacent and all(vars(step.d_out)[name] is vars(fk.d_out)[name] for name in BackwardFields.POSE):
     step.poses_used = False
-  fk.previous_step = None
