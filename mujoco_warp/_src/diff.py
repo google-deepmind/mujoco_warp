@@ -97,11 +97,14 @@ class _Backward:
   apply: Callable[[], None]
   outputs: tuple[wp.array, ...]
   state: object | None = None
+  device: wp.Device = dataclasses.field(default_factory=wp.get_device)
 
   def __call__(self):
     if any(a.grad is None for a in self.arrays):
       raise RuntimeError(f"Gradients for '{self.name}' were disabled after recording.")
-    _call(None, self.apply)
+    # A solver can leave its device scope before the caller runs backward.
+    with wp.ScopedDevice(self.device):
+      _call(None, self.apply)
 
 
 def recorded_states(tape: wp.Tape) -> Iterator[tuple[int, object]]:

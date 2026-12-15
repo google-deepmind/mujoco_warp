@@ -245,6 +245,26 @@ class DiffApiTest(parameterized.TestCase):
     np.testing.assert_array_equal(qpos.grad.numpy(), 2.0)
     np.testing.assert_array_equal(pos.grad.numpy(), 0.0)
 
+  def test_backward_device(self):
+    """A custom adjoint runs on the recording device after the forward scope exits."""
+
+    def square(x, y):
+      wp.launch(_square_kernel, dim=x.shape, inputs=[x], outputs=[y])
+
+    def backward(x, y):
+      self.assertIs(wp.get_device(), x.device)
+      wp.launch(_square_bwd_kernel, dim=x.shape, inputs=[x, y.grad], outputs=[x.grad])
+
+    call = _register(square, backward, array_args=("x", "y"))
+    device = wp.get_device()
+    with wp.ScopedDevice("cpu"):
+      x, y = wp.full(1, 3.0), wp.empty(1)
+      with wp.Tape() as tape:
+        call(x, y)
+    tape.backward(loss=y)
+    self.assertIs(wp.get_device(), device)
+    np.testing.assert_array_equal(x.grad.numpy(), 6.0)
+
   def test_saved_values(self):
     """Stateful rules see their own input and output even after the next call overwrites both."""
     events = []
