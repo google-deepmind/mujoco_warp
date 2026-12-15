@@ -32,7 +32,6 @@ import warp as wp
 from mujoco_warp._src import math
 from mujoco_warp._src.ray import RAY_TOL_ABS
 from mujoco_warp._src.ray import RAY_TOL_REL
-from mujoco_warp._src.ray import aabb_range
 from mujoco_warp._src.ray import geom_color
 from mujoco_warp._src.ray import make_ray_primitive
 from mujoco_warp._src.ray import ray_eliminate
@@ -80,8 +79,18 @@ def world_offset(worldid: int, grid: int, spacing: float) -> wp.vec3:
 @wp.func
 def cell_range(pnt: wp.vec3, vec: wp.vec3, max_dist: float, extent: float) -> Tuple[bool, float, float]:
   """Returns whether a ray intersects its world's cell, and where it enters and leaves it."""
-  lim = wp.vec3(extent, extent, extent)
-  return aabb_range(pnt, vec, max_dist, -lim, lim)
+  tmin = float(0.0)
+  tmax = max_dist
+  intersects_cell = True
+  for axis in range(3):
+    if vec[axis] != 0.0:
+      a = (-extent - pnt[axis]) / vec[axis]
+      b = (extent - pnt[axis]) / vec[axis]
+      tmin = wp.max(tmin, wp.min(a, b))
+      tmax = wp.min(tmax, wp.max(a, b))
+    elif wp.abs(pnt[axis]) > extent:
+      intersects_cell = False
+  return intersects_cell and tmax >= tmin, tmin, wp.max(0.0, tmax)
 
 
 @wp.kernel
@@ -176,9 +185,6 @@ def _update_flexes(
 
 def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, nworld: int):
   """Build OptiX acceleration structures for all geometries in all worlds."""
-  # bvh imports this module, so import it here.
-  from mujoco_warp._src import bvh  # noqa: PLC0415
-
   wo = get_wo()
   extent = max(4.0 * mjm.stat.extent, 1.0)
   grid = max(1, int(np.ceil(nworld ** (1.0 / 3.0))))
@@ -352,15 +358,6 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     if rc.bvh_ngeom > 0
     else wp.empty((nworld, 0), dtype=wo.Instance)
   )
-  use_world_bounds = bool(rc.planes) and rc.bvh_ngeom > 0 and not flexes
-  world_lower = (
-    wp.full(nworld, wp.vec3(MJ_MAXVAL, MJ_MAXVAL, MJ_MAXVAL), dtype=wp.vec3) if use_world_bounds else wp.empty(0, dtype=wp.vec3)
-  )
-  world_upper = (
-    wp.full(nworld, wp.vec3(-MJ_MAXVAL, -MJ_MAXVAL, -MJ_MAXVAL), dtype=wp.vec3)
-    if use_world_bounds
-    else wp.empty(0, dtype=wp.vec3)
-  )
   scene = OptixScene(
     mesh_traversable=mesh_traversable,
     hfield_traversable=hfield_traversable,
@@ -374,26 +371,19 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     flexes=flexes,
     flex_accels=tuple(flex_accels),
     flexvert_norm=flexvert_norm,
-    world_lower=world_lower,
-    world_upper=world_upper,
   )
-  geom_type = wp.array(mjm.geom_type, dtype=int)
-  geom_dataid = wp.array(mjm.geom_dataid[None], dtype=int)
-  geom_size = wp.array(mjm.geom_size[None], dtype=wp.vec3)
-  geom_xpos = wp.array(np.tile(mjd.geom_xpos[None], (nworld, 1, 1)), dtype=wp.vec3)
-  geom_xquat = wp.array(np.tile(mjd.geom_xquat[None], (nworld, 1, 1)), dtype=wp.quat)
   wp.launch(
     write_instances,
     dim=scene.instances.shape,
     inputs=[
-      geom_type,
-      geom_dataid,
+      wp.array(mjm.geom_type, dtype=int),
+      wp.array(mjm.geom_dataid[None], dtype=int),
       wp.array(mjm.geom_matid[None], dtype=int),
-      geom_size,
+      wp.array(mjm.geom_size[None], dtype=wp.vec3),
       wp.array(mjm.geom_rgba[None], dtype=wp.vec4),
       wp.array(mjm.mat_rgba[None], dtype=wp.vec4),
-      geom_xpos,
-      geom_xquat,
+      wp.array(np.tile(mjd.geom_xpos[None], (nworld, 1, 1)), dtype=wp.vec3),
+      wp.array(np.tile(mjd.geom_xquat[None], (nworld, 1, 1)), dtype=wp.quat),
       rc.enabled_geom_ids,
       rc.mesh_bvh_rot,
       mesh_traversable,
@@ -402,19 +392,6 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
     ],
     outputs=[scene.instances],
   )
-  if world_lower.size:
-    bvh.compute_world_bounds(
-      geom_type,
-      geom_dataid,
-      geom_size,
-      geom_xpos,
-      geom_xquat,
-      rc,
-      nworld,
-      world_lower,
-      world_upper,
-      extent=extent,
-    )
   rc.bvh_id = wp.uint64(0)
   if records.size:
     scene.ias = wo.Accel(
@@ -427,9 +404,6 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
 
 def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
   """Move every instance to its geom's current pose and refit the scene in place."""
-  # bvh imports this module, so import it here.
-  from mujoco_warp._src import bvh  # noqa: PLC0415
-
   scene = rc.optix
   wp.launch(
     scene.write_instances,
@@ -451,19 +425,6 @@ def refit_scene_bvh(m: Model, d: Data, rc: RenderContext):
     ],
     outputs=[scene.instances],
   )
-  if scene.world_lower is not None and scene.world_lower.size:
-    bvh.compute_world_bounds(
-      m.geom_type,
-      m.geom_dataid,
-      m.geom_size,
-      d.geom_xpos,
-      d.geom_xquat,
-      rc,
-      d.nworld,
-      scene.world_lower,
-      scene.world_upper,
-      extent=scene.extent,
-    )
   if scene.flexes:
     _update_flexes(
       scene.flexes,
@@ -541,7 +502,6 @@ def create_ray_pipeline(scene: OptixScene, geom_ray_types: Tuple[int, ...]):
   wo = get_wo()
   grid, extent, planes = scene.grid, scene.extent, scene.planes
   has_ias = scene.ias is not None
-  use_world_bounds = has_ias and scene.world_lower is not None and scene.world_lower.size > 0
 
   @wp.kernel(module="unique", enable_backward=False)
   def ray_kernel(
@@ -565,8 +525,6 @@ def create_ray_pipeline(scene: OptixScene, geom_ray_types: Tuple[int, ...]):
     flg_static: bool,
     bodyexclude: wp.array[int],
     ias: wp.uint64,
-    world_lower: wp.array[wp.vec3],
-    world_upper: wp.array[wp.vec3],
     mesh_bvh_id: wp.array[wp.uint64],
     mesh_bvh_rot: wp.array[wp.mat33],
     hfield_bvh_id: wp.array[wp.uint64],
@@ -623,11 +581,8 @@ def create_ray_pipeline(scene: OptixScene, geom_ray_types: Tuple[int, ...]):
           min_normal = n
 
     if wp.static(has_ias):
-      # clip the ray to its world's bounded AABB (or cell extent) so it cannot hit other worlds
-      if wp.static(use_world_bounds):
-        intersects_cell, tmin, tmax = aabb_range(ray_origin, ray_dir, min_dist, world_lower[worldid], world_upper[worldid])
-      else:
-        intersects_cell, tmin, tmax = cell_range(ray_origin, ray_dir, min_dist, wp.static(extent))
+      # clip the ray to its world's cell so it cannot hit geoms of other worlds
+      intersects_cell, tmin, tmax = cell_range(ray_origin, ray_dir, min_dist, wp.static(extent))
       origin = ray_origin + world_offset(worldid, wp.static(grid), wp.static(3.0 * extent))
 
       # the closest hit may be on a geom the ray excludes: continue past it

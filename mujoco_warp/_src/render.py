@@ -23,7 +23,6 @@ from mujoco_warp._src import render_optix
 from mujoco_warp._src.bvh import SPLAT_MIN_RESPONSE
 from mujoco_warp._src.ray import RAY_TOL_ABS
 from mujoco_warp._src.ray import RAY_TOL_REL
-from mujoco_warp._src.ray import aabb_range
 from mujoco_warp._src.ray import geom_color
 from mujoco_warp._src.ray import make_ray_primitive
 from mujoco_warp._src.ray import ray_capsule
@@ -32,7 +31,6 @@ from mujoco_warp._src.ray import ray_flex_with_bvh_anyhit
 from mujoco_warp._src.ray import ray_mesh_with_bvh
 from mujoco_warp._src.ray import ray_mesh_with_bvh_anyhit
 from mujoco_warp._src.ray import ray_plane
-from mujoco_warp._src.render_optix import cell_range
 from mujoco_warp._src.render_optix import world_offset
 from mujoco_warp._src.render_util import TILE_ROWS
 from mujoco_warp._src.render_util import compute_fisheye_ray
@@ -602,10 +600,8 @@ def _make_cast_ray(
   """Build closest-hit or shadow-ray traversal specialized to the scene and backend."""
   ray_primitive = make_ray_primitive(tuple(t for t in geom_ray_types if t != int(GeomType.PLANE)))
   # Extract scalar fields so cast_ray's closure does not retain OptixScene.
-  optix_extent, optix_grid, has_optix_flexes, use_optix_world_bounds = (
-    (optix.extent, optix.grid, len(optix.flexes) > 0, optix.world_lower is not None and optix.world_lower.size > 0)
-    if optix is not None
-    else (0.0, 0, False, False)
+  optix_extent, optix_grid, has_optix_flexes = (
+    (optix.extent, optix.grid, len(optix.flexes) > 0) if optix is not None else (0.0, 0, False)
   )
   wo = render_optix.get_wo() if optix is not None else None
 
@@ -628,8 +624,6 @@ def _make_cast_ray(
     # In:
     bvh_id: wp.uint64,
     group_root: int,
-    world_lower: wp.array[wp.vec3],
-    world_upper: wp.array[wp.vec3],
     worldid: int,
     bvh_ngeom: int,
     flex_bvh_ngeom: int,
@@ -689,14 +683,12 @@ def _make_cast_ray(
         else:
           query_max = dist
 
-        if wp.static(use_optix_world_bounds):
-          intersects_world, tmin, tmax = aabb_range(
-            ray_origin_world, ray_dir_world, query_max, world_lower[worldid], world_upper[worldid]
-          )
-        else:
-          intersects_world, tmin, tmax = cell_range(ray_origin_world, ray_dir_world, query_max, wp.static(optix_extent))
+        # Intersect the world's cell before traversing, including rays from cameras outside it.
+        intersects_cell, tmin, tmax = render_optix.cell_range(
+          ray_origin_world, ray_dir_world, query_max, wp.static(optix_extent)
+        )
 
-        if intersects_world:
+        if intersects_cell:
           origin = ray_origin_world + world_offset(worldid, wp.static(optix_grid), wp.static(3.0 * optix_extent))
           if wp.static(first_hit):
             # Shadow rays only test for an occluder, so they stop at the first hit and skip surface
@@ -919,8 +911,6 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
     use_shadows: bool,
     bvh_id: wp.uint64,
     group_root: int,
-    world_lower: wp.array[wp.vec3],
-    world_upper: wp.array[wp.vec3],
     bvh_ngeom: int,
     bvh_nflexgeom: int,
     enabled_geom_ids: wp.array[int],
@@ -1012,8 +1002,6 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
         flexvert_xpos_in,
         bvh_id,
         group_root,
-        world_lower,
-        world_upper,
         worldid,
         bvh_ngeom,
         bvh_nflexgeom,
@@ -1158,8 +1146,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     render_seg: wp.array[bool],
     bvh_id: wp.uint64,
     group_root: wp.array[int],
-    world_lower: wp.array[wp.vec3],
-    world_upper: wp.array[wp.vec3],
     flex_bvh_id: wp.array[wp.uint64],
     flex_group_root: wp.array2d[int],
     enabled_geom_ids: wp.array[int],
@@ -1366,8 +1352,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         flexvert_xpos_in,
         bvh_id,
         world_bvh_root,
-        world_lower,
-        world_upper,
         worldid,
         bvh_ngeom,
         bvh_nflexgeom,
@@ -1584,8 +1568,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           use_shadows,
           bvh_id,
           world_bvh_root,
-          world_lower,
-          world_upper,
           bvh_ngeom,
           bvh_nflexgeom,
           enabled_geom_ids,
@@ -1641,8 +1623,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           use_shadows,
           bvh_id,
           world_bvh_root,
-          world_lower,
-          world_upper,
           bvh_ngeom,
           bvh_nflexgeom,
           enabled_geom_ids,
@@ -1774,8 +1754,6 @@ def render(m: Model, d: Data, rc: RenderContext):
     rc.render_seg,
     rc.bvh_id,
     rc.group_root,
-    rc.optix.world_lower if rc.optix is not None else rc.lower,
-    rc.optix.world_upper if rc.optix is not None else rc.upper,
     rc.flex_bvh_id,
     rc.flex_group_root,
     rc.enabled_geom_ids,

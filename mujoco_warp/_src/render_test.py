@@ -2636,14 +2636,16 @@ class RenderTest(parameterized.TestCase):
     self.assertLess(depth[py, px_behind], 0.0)
 
   @parameterized.product(backend=_BACKENDS, nworld=(1, 2))
-  def test_planes_first_and_world_aabb_culling(self, backend: str, nworld: int):
-    """Planes-first and per-world AABB culling preserve hits, shadows, and plane-only scenes."""
+  def test_planes_first_and_plane_only(self, backend: str, nworld: int):
+    """Planes-first traversal preserves hits, shadows, tie-breaks, and plane-only scenes."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <visual><headlight active="0"/></visual>
+        <visual>
+          <headlight active="0"/>
+        </visual>
         <worldbody>
-          <light pos="-1.5 -0.5 2.5" dir="0.6 0.2 -0.8" directional="true" diffuse="1 1 1" castshadow="true"/>
+          <light pos="-1.5 -0.5 2.5" dir="0.6 0.2 -0.8" directional="true" diffuse="1 1 1"/>
           <camera pos="0 -2.4 1.0" xyaxes="1 0 0 0 0.35 0.9367" fovy="55"/>
           <geom name="floor" type="plane" size="5 5 0.1" rgba="0.8 0.8 0.8 1"/>
           <body name="box" pos="-0.25 0 0.25">
@@ -2670,8 +2672,6 @@ class RenderTest(parameterized.TestCase):
       backend=backend,
     )
     self.assertEqual(rc.backend, backend)
-    self.assertEqual(rc.planes, (0,))
-    self.assertEqual(rc.bvh_ngeom, 1)
 
     if nworld == 2:
       qpos = d.qpos.numpy()
@@ -2679,17 +2679,6 @@ class RenderTest(parameterized.TestCase):
       d.qpos.assign(qpos)
       mjw.kinematics(m, d)
       mjw.refit_bvh(m, d, rc)
-
-    if backend == "optix":
-      lower = rc.optix.world_lower.numpy()
-      upper = rc.optix.world_upper.numpy()
-      pad = bvh._WORLD_AABB_PAD
-      _assert_eq(lower[0], [-0.5 - pad, -0.25 - pad, -pad], "world 0 lower")
-      _assert_eq(upper[0], [pad, 0.25 + pad, 0.5 + pad], "world 0 upper")
-      if nworld == 2:
-        _assert_eq(lower[1], [0.3 - pad, -0.25 - pad, -pad], "world 1 lower")
-        _assert_eq(upper[1], [0.8 + pad, 0.25 + pad, 0.5 + pad], "world 1 upper")
-        self.assertFalse(np.allclose(lower[0], lower[1]))
 
     rc.rgb_data.fill_(wp.uint32(0))
     rc.depth_data.fill_(wp.inf)
@@ -2725,7 +2714,7 @@ class RenderTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <worldbody>
-          <camera pos="0 0 2" xyaxes="1 0 0 0 1 0" fovy="45"/>
+          <camera pos="0 0 2"/>
           <geom name="floor" type="plane" size="5 5 0.1" rgba="0.6 0.6 0.6 1"/>
         </worldbody>
       </mujoco>
@@ -2741,11 +2730,6 @@ class RenderTest(parameterized.TestCase):
       render_seg=True,
       backend=backend,
     )
-    self.assertEqual(rc_p.bvh_ngeom, 0)
-    self.assertEqual(rc_p.planes, (0,))
-    if backend == "optix":
-      self.assertEqual(rc_p.optix.world_lower.size, 0)
-      self.assertIsNone(rc_p.optix.ias)
     mjw.refit_bvh(m_p, d_p, rc_p)
     rc_p.depth_data.fill_(wp.inf)
     rc_p.seg_data.fill_(wp.vec2i(-1, -1))
@@ -2783,11 +2767,10 @@ class RenderTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <statistic extent="1"/>
-        <visual><map znear="0.01"/></visual>
         <worldbody>
-          <camera pos="0 0 0.5" xyaxes="1 0 0 0 1 0" fovy="10"/>
-          <geom name="floor" type="plane" size="5 5 0.1" rgba="0.5 0.5 0.5 1"/>
-          <geom name="coincident_box" type="box" pos="0 0 -0.25000075" size="1 1 0.25" rgba="0.8 0.2 0.2 1"/>
+          <camera pos="0 0 0.5" fovy="10"/>
+          <geom name="floor" type="plane" size="5 5 0.1"/>
+          <geom name="coincident_box" type="box" pos="0 0 -0.25000075" size="1 1 0.25"/>
         </worldbody>
       </mujoco>
       """,

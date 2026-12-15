@@ -35,35 +35,6 @@ RAY_TOL_ABS = 1.0e-9
 
 
 @wp.func
-def aabb_range(
-  # In:
-  pnt: wp.vec3,
-  vec: wp.vec3,
-  max_dist: float,
-  lower: wp.vec3,
-  upper: wp.vec3,
-) -> Tuple[bool, float, float]:
-  """Returns whether a ray intersects [lower, upper] within [0, max_dist], and its [tmin, tmax]."""
-  tmin = float(0.0)
-  tmax = max_dist
-  intersects = True
-  for axis in range(3):
-    lo = lower[axis]
-    hi = upper[axis]
-    if lo > hi:
-      intersects = False
-    elif wp.abs(vec[axis]) > MJ_MINVAL:
-      inv_d = 1.0 / vec[axis]
-      a = (lo - pnt[axis]) * inv_d
-      b = (hi - pnt[axis]) * inv_d
-      tmin = wp.max(tmin, wp.min(a, b))
-      tmax = wp.min(tmax, wp.max(a, b))
-    elif pnt[axis] < lo or pnt[axis] > hi:
-      intersects = False
-  return intersects and tmax >= tmin, tmin, wp.max(0.0, tmax)
-
-
-@wp.func
 def _ray_map(pos: wp.vec3, mat: wp.mat33, pnt: wp.vec3, vec: wp.vec3) -> Tuple[wp.vec3, wp.vec3]:
   """Maps ray to local geom frame coordinates.
 
@@ -1249,7 +1220,7 @@ def _ray_bvh(
         min_geomid = planeid
         min_normal = normal
 
-  if bvh_id != wp.uint64(0):
+  if bvh_id != wp.uint64(0) and ngeom > 0:
     query = wp.bvh_query_ray(bvh_id, ray_origin, ray_dir, group_root[worldid])
     bounds_nr = int(0)
 
@@ -1464,8 +1435,6 @@ def rays(
           flg_static,
           bodyexclude,
           rc.bvh_id,
-          rc.optix.world_lower,
-          rc.optix.world_upper,
           rc.mesh_bvh_id,
           rc.mesh_bvh_rot,
           rc.hfield_bvh_id,

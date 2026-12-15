@@ -3312,8 +3312,6 @@ class OptixScene:
     flexes: (flex id, surface points, vertex and side of each point) of each 2D and 3D flex
     flex_accels: acceleration structure over each flex's surface points in all worlds
     flexvert_norm: vertex normals the 2D flex surfaces are offset along (nworld, nflexvert)
-    world_lower: per-world lower AABB over bounded geoms, clamped to cell extent (nworld,)
-    world_upper: per-world upper AABB over bounded geoms, clamped to cell extent (nworld,)
     pipeline: render pipeline (warp_optix.Pipeline), compiled with the render context
     ray_pipeline: ray pipeline (warp_optix.Pipeline) for rays(), compiled on first use
   """
@@ -3330,8 +3328,6 @@ class OptixScene:
   flexes: tuple = ()
   flex_accels: tuple = ()
   flexvert_norm: Optional[wp.array2d] = None
-  world_lower: Optional[wp.array] = None
-  world_upper: Optional[wp.array] = None
   pipeline: object = None
   ray_pipeline: object = None
 
