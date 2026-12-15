@@ -3316,6 +3316,8 @@ class SolverTest(parameterized.TestCase):
 
   def test_elliptic_rank_deficient_hessian_island(self):
     """Tests that rank-deficient elliptic-cone island groups give a finite qacc."""
+    # the fixture's 36 dofs are the world solver's problem by default (island.MIN_NV)
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
