@@ -1392,7 +1392,7 @@ def _compute_sensor_pos(
 
   if type_mask & (1 << int(SensorType.CONTACT)):
     _eval_sensor_contact(
-      m, d, m.sensor_contact_pos_adr, m.sensor_contact_sort_pos_id, sensor_compute, out_adr, sensordata_out, sensor_active
+      m, d, m.sensor_contact_pos_adr, m.nsensor_contact_sort_pos, sensor_compute, out_adr, sensordata_out, sensor_active
     )
 
 
@@ -2092,7 +2092,7 @@ def _compute_sensor_vel(
 
   if type_mask & (1 << int(SensorType.CONTACT)):
     _eval_sensor_contact(
-      m, d, m.sensor_contact_vel_adr, m.sensor_contact_sort_vel_id, sensor_compute, out_adr, sensordata_out, sensor_active
+      m, d, m.sensor_contact_vel_adr, m.nsensor_contact_sort_vel, sensor_compute, out_adr, sensordata_out, sensor_active
     )
 
 
@@ -3029,15 +3029,13 @@ def _contact_sort(maxmatch: int):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def contact_sort(
     # In:
-    sensor_contact_sort_id_in: wp.array[int],
     sensor_contact_nmatch_in: wp.array2d[int],
     sensor_contact_matchid_in: wp.array3d[int],
     sensor_contact_criteria_in: wp.array3d[float],
     # Out:
     sensor_contact_matchid_out: wp.array3d[int],
   ):
-    worldid, sortid = wp.tid()
-    contactsensorid = sensor_contact_sort_id_in[sortid]
+    worldid, contactsensorid = wp.tid()
     nmatch = sensor_contact_nmatch_in[worldid, contactsensorid]
 
     # skip sort
@@ -3317,7 +3315,7 @@ def _eval_sensor_contact(
   m: Model,
   d: Data,
   sensor_contact_adr: wp.array[int],
-  sensor_contact_sort_id: wp.array[int],
+  nsort: int,
   sensor_compute: wp.array2d[bool],
   out_adr: wp.array2d[int],
   sensordata_out: wp.array2d[float],
@@ -3330,7 +3328,7 @@ def _eval_sensor_contact(
   maxmatch = m.opt.contact_sensor_maxmatch
   sensor_contact_nmatch = wp.empty((d.nworld, ncontact), dtype=int)
   sensor_contact_matchid = wp.empty((d.nworld, ncontact, maxmatch), dtype=int)
-  sensor_contact_criteria = wp.empty((d.nworld, ncontact, maxmatch), dtype=float)
+  sensor_contact_criteria = wp.empty((d.nworld, nsort, maxmatch), dtype=float)
 
   def _run_contact():
     sensor_contact_nmatch.zero_()
@@ -3372,9 +3370,8 @@ def _eval_sensor_contact(
     )
     wp.launch_tiled(
       _contact_sort(maxmatch),
-      dim=(d.nworld, sensor_contact_sort_id.size),
+      dim=(d.nworld, nsort),
       inputs=[
-        sensor_contact_sort_id,
         sensor_contact_nmatch,
         sensor_contact_matchid,
         sensor_contact_criteria,
@@ -3484,7 +3481,7 @@ def _compute_sensor_acc(
 
   if type_mask & (1 << int(SensorType.CONTACT)):
     _eval_sensor_contact(
-      m, d, m.sensor_contact_acc_adr, m.sensor_contact_sort_acc_id, sensor_compute, out_adr, sensordata_out, sensor_active
+      m, d, m.sensor_contact_acc_adr, m.nsensor_contact_sort_acc, sensor_compute, out_adr, sensordata_out, sensor_active
     )
 
   if not skip_rne_postconstraint:

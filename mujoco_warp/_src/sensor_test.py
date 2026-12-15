@@ -1132,7 +1132,8 @@ class SensorTest(parameterized.TestCase):
           </body>
         </worldbody>
         <sensor>
-          <contact geom1="box" reduce="none" num="4" data="found dist pos"/>
+          <contact geom1="box" num="4" data="found dist pos"/>
+          <contact geom1="box" reduce="mindist" num="4" data="dist pos"/>
           <contact geom1="box" reduce="netforce" data="found force"/>
           <contact geom1="box" reduce="maxforce" num="4" data="found force dist"/>
           <contact geom1="box" reduce="netforce" data="torque"/>
@@ -1147,7 +1148,7 @@ class SensorTest(parameterized.TestCase):
     if nworld == 2:
       mjd1 = mujoco.MjData(mjm)
       mjd1.qpos[:] = mjd.qpos
-      mjd1.qpos[3:7] = [1, 0, 0.05, 0]
+      mujoco.mju_euler2Quat(mjd1.qpos[3:7], np.deg2rad([-3, 6, 0]), "xyz")
       mujoco.mj_forward(mjm, mjd1)
       mjds.append(mjd1)
       d.qpos.assign(np.stack([mjd.qpos, mjd1.qpos]))

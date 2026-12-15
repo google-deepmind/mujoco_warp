@@ -1981,15 +1981,15 @@ class Model:
     sensor_e_kinetic: evaluate energy_vel
     sensor_tendonactfrc_adr: address for tendonactfrc sensor
     sensor_subtree_vel: evaluate subtree_vel
-    sensor_contact_pos_adr: addresses for position contact sensors (nsensor_contact_pos,)
-    sensor_contact_vel_adr: addresses for velocity contact sensors (nsensor_contact_vel,)
-    sensor_contact_acc_adr: addresses for acceleration contact sensors (nsensor_contact_acc,)
-    sensor_contact_sort_pos_id: indices into sensor_contact_pos_adr of mindist and maxforce
-                                contact sensors (nsensor_contact_sort_pos,)
-    sensor_contact_sort_vel_id: indices into sensor_contact_vel_adr of mindist and maxforce
-                                contact sensors (nsensor_contact_sort_vel,)
-    sensor_contact_sort_acc_id: indices into sensor_contact_acc_adr of mindist and maxforce
-                                contact sensors (nsensor_contact_sort_acc,)
+    sensor_contact_pos_adr: addresses for position contact sensors,
+                            mindist and maxforce first (nsensor_contact_pos,)
+    sensor_contact_vel_adr: addresses for velocity contact sensors,
+                            mindist and maxforce first (nsensor_contact_vel,)
+    sensor_contact_acc_adr: addresses for acceleration contact sensors,
+                            mindist and maxforce first (nsensor_contact_acc,)
+    nsensor_contact_sort_pos: number of mindist and maxforce position contact sensors
+    nsensor_contact_sort_vel: number of mindist and maxforce velocity contact sensors
+    nsensor_contact_sort_acc: number of mindist and maxforce acceleration contact sensors
     sensor_rne_postconstraint: evaluate rne_postconstraint
     has_sensor_history: any sensor allocates a history buffer
     has_sensor_delay: any non-USER history sensor may have delay > 0
@@ -2663,9 +2663,9 @@ class Model:
   sensor_contact_pos_adr: array("nsensor_contact_pos", int)
   sensor_contact_vel_adr: array("nsensor_contact_vel", int)
   sensor_contact_acc_adr: array("nsensor_contact_acc", int)
-  sensor_contact_sort_pos_id: array("nsensor_contact_sort_pos", int)
-  sensor_contact_sort_vel_id: array("nsensor_contact_sort_vel", int)
-  sensor_contact_sort_acc_id: array("nsensor_contact_sort_acc", int)
+  nsensor_contact_sort_pos: int
+  nsensor_contact_sort_vel: int
+  nsensor_contact_sort_acc: int
   sensor_rne_postconstraint: bool
   has_sensor_history: bool
   has_sensor_delay: bool
