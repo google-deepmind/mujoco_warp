@@ -80,6 +80,33 @@ def _has_c_flex_dedup() -> bool:
   return mjd.ncon == 1
 
 
+# TODO(team): remove once mujoco >= 4.2.0 is required.
+@functools.cache
+def _has_c_1d_elem_analytic() -> bool:
+  """Returns True when the linked MuJoCo C library runs analytic 1D:2D/3D flex narrowphase."""
+  mjm = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <flexcomp name="r" type="grid" dim="1" count="3 1 1" spacing="0.08 0.08 0.08" pos="0 0 0.014" mass="0.1">
+          <contact selfcollide="none" margin="0.002"/>
+          <elasticity young="1e6" damping="0.01" section="box" sectionsize="0.006 0.012"/>
+        </flexcomp>
+        <flexcomp name="c" type="grid" dim="2" count="2 2 1" spacing="0.1 0.1 0.1" radius="0.005" mass="1">
+          <contact selfcollide="none" margin="0.002"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+  """)
+  mjd = mujoco.MjData(mjm)
+  _run_c_flex_collision(mjm, mjd)
+  # Box half-thickness 0.012 vs. cloth radius 0.005 at z=0.014 gives dist = -0.003;
+  # pre-CL minor-radius capsule (r=0.006) gives dist = +0.003 (> margin 0.002) or 0 contacts.
+  has_analytic = mjd.ncon > 0 and min(float(mjd.contact[i].dist) for i in range(mjd.ncon)) < 0.0
+  if util_pkg.check_version("mujoco>=4.2.0"):
+    assert has_analytic, "Expected MuJoCo >= 4.2.0 to run analytic box-section 1D:2D narrowphase"
+  return has_analytic
+
+
 def _free_bodies_xml(bodies: tuple[tuple[str, str], ...]) -> str:
   """Formats properly indented free-joint inertial bodies for flex-attachment tests."""
   return "\n".join(
@@ -6224,6 +6251,212 @@ class FlexContactParityTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose([c["dist"] for c in w_contacts_all[0]], [c["dist"] for c in w_contacts_all[1]]))
+
+  @absltest.skipIf(not _has_c_1d_elem_analytic(), "Requires MuJoCo C analytic 1D:2D/3D flex narrowphase")
+  @parameterized.named_parameters(
+    ("cap_1d_2d", "capsule", False, 2),
+    ("cap_2d_1d", "capsule", True, 2),
+    ("box_1d_2d", "box", False, 2),
+    ("box_2d_1d", "box", True, 2),
+    ("cap_1d_3d", "capsule", False, 3),
+    ("cap_3d_1d", "capsule", True, 3),
+    ("box_1d_3d", "box", False, 3),
+    ("box_3d_1d", "box", True, 3),
+  )
+  def test_contact_1d_flex_elem_analytic(self, section, swap_order, other_dim):
+    """Test analytic 1D rod (capsule/box) vs. 2D triangle and 3D tet contacts match MuJoCo C."""
+    if section == "box":
+      rod_xml = """
+        <flexcomp name="rod" type="direct" dim="1" mass="0.1"
+                  point="-0.025 0.015 0.020  0.035 0.020 0.015  0.095 0.025 0.024" element="0 1 1 2">
+          <contact selfcollide="none" margin="0.004"/>
+          <elasticity young="1e6" damping="0.01" section="box" sectionsize="0.006 0.012"/>
+        </flexcomp>"""
+    else:
+      rod_xml = """
+        <flexcomp name="rod" type="direct" dim="1" radius="0.008" mass="0.1"
+                  point="0.01 0.02 0.011  0.06 0.02 0.011" element="0 1">
+          <contact selfcollide="none" margin="0.004"/>
+        </flexcomp>"""
+
+    if other_dim == 2:
+      other_xml = """
+        <flexcomp name="cloth" type="grid" dim="2" count="2 2 1"
+                  spacing="0.1 0.1 0.1" pos="0.04 0.04 0" radius="0.005" mass="1">
+          <edge equality="true"/>
+          <contact selfcollide="none" margin="0.004"/>
+        </flexcomp>"""
+    else:
+      other_xml = """
+        <flexcomp name="tet" type="direct" dim="3" radius="0.003" mass="1"
+                  point="0.01 -0.01 -0.1  0.11 0.02 -0.1  -0.02 0.09 -0.1  0.03 0.03 0.0" element="0 1 2 3">
+          <contact selfcollide="none" margin="0.004"/>
+        </flexcomp>"""
+
+    body_xml = (other_xml + rod_xml) if swap_order else (rod_xml + other_xml)
+    # Intentionally omit all geoms (ngeom=0) to also verify _flex_rod_box populates ws.rod_box.
+    xml = f"<mujoco><worldbody>{body_xml}</worldbody></mujoco>"
+    nworld = 2
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=64)
+
+    qpos = d.qpos.numpy().copy()
+    # Perturb world 1 vertically so the two worlds exercise both separated and penetrating depths.
+    rod_flexid = 1 if swap_order else 0
+    v_adr = int(mjm.flex_vertadr[rod_flexid])
+    v_num = int(mjm.flex_vertnum[rod_flexid])
+    for v in range(v_adr, v_adr + v_num):
+      b = int(mjm.flex_vertbodyid[v])
+      j = int(mjm.body_jntadr[b])
+      if j >= 0:
+        qadr = int(mjm.jnt_qposadr[j])
+        qpos[1, qadr + 2] -= 0.006
+    d.qpos.assign(qpos)
+
+    _reset_flex_contacts(d)
+    d.contact.flex.fill_(-1)
+    d.contact.includemargin.fill_(wp.inf)
+    d.overflow.zero_()
+
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    self.assertTrue(np.all(d.overflow.numpy() == 0))
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+
+    w_contacts_all = []
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_flex(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      self.assertGreater(mjd.ncon, 0)
+
+      w_contacts = self._get_sorted_contacts(d, nacon, world_idx=w, is_warp=True)
+      m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+      if section == "box" and other_dim == 2:
+        # On a shared interior triangle edge, dedup breaks exact-distance ties between the two
+        # incident triangles (which have identical Jacobians along the edge) by 1 ULP under CUDA
+        # FMA; compare all geometric fields and IDs sorted by (flex, pos, dist).
+        geo_key = lambda c: (tuple(c["flex"]), tuple(np.round(c["pos"], 4)), round(float(c["dist"]), 4))
+        w_contacts.sort(key=geo_key)
+        m_contacts.sort(key=geo_key)
+        self.assertEqual(len(w_contacts), len(m_contacts))
+        for i, (wc, mc) in enumerate(zip(w_contacts, m_contacts)):
+          np.testing.assert_allclose(wc["dist"], mc["dist"], atol=1e-5, err_msg=f"Contact {i} dist mismatch")
+          np.testing.assert_allclose(
+            wc["includemargin"], mc["includemargin"], atol=1e-5, err_msg=f"Contact {i} includemargin mismatch"
+          )
+          np.testing.assert_allclose(wc["pos"], mc["pos"], atol=1e-5, err_msg=f"Contact {i} pos mismatch")
+          np.testing.assert_allclose(wc["frame"], mc["frame"], atol=1e-5, err_msg=f"Contact {i} frame mismatch")
+          np.testing.assert_equal(wc["geom"], mc["geom"], err_msg=f"Contact {i} geom mismatch")
+          np.testing.assert_equal(wc["flex"], mc["flex"], err_msg=f"Contact {i} flex mismatch")
+          np.testing.assert_equal(wc["vert"], mc["vert"], err_msg=f"Contact {i} vert mismatch")
+          for k in range(2):
+            self.assertGreaterEqual(wc["elem"][k], 0)
+            self.assertLess(wc["elem"][k], int(mjm.flex_elemnum[wc["flex"][k]]))
+      else:
+        self._assert_contact_parity(w_contacts, m_contacts)
+      w_contacts_all.append(w_contacts)
+
+    d0 = [c["dist"] for c in w_contacts_all[0]]
+    d1 = [c["dist"] for c in w_contacts_all[1]]
+    self.assertTrue(len(d0) != len(d1) or not np.allclose(d0, d1))
+
+  @absltest.skipIf(not _has_c_1d_elem_analytic(), "Requires MuJoCo C analytic 1D:2D/3D flex narrowphase")
+  @parameterized.parameters(False, True)
+  def test_contact_1d_2d_skip_body2_neighbor(self, swap_order):
+    """Test skip_body2 marks a body-filtered neighbor triangle inactive in C and MJWarp."""
+    rod_xml = """
+      <flex name="rod" dim="1" radius="0.008"
+            body="r0 shared" vertex="0 0 0  0.05 0.08 0.011" element="0 1"/>"""
+    cloth_xml = """
+      <flex name="cloth" dim="2" radius="0.005"
+            body="c0 c1 c2 shared" vertex="0 0 0  0 0 0  0 0 0  0.1 0.1 0"
+            element="1 3 2  0 1 2"/>"""
+    bodies = """
+      <body name="shared" pos="0 0 0"><freejoint/>
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+      </body>
+      <body name="r0" pos="0.05 0.02 0.011"><freejoint/>
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+      </body>
+      <body name="c0" pos="0 0 0"><freejoint/>
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+      </body>
+      <body name="c1" pos="0.1 0 0"><freejoint/>
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+      </body>
+      <body name="c2" pos="0 0.1 0"><freejoint/>
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+      </body>"""
+    flex_xml = (cloth_xml + rod_xml) if swap_order else (rod_xml + cloth_xml)
+    xml = f"<mujoco><worldbody>{bodies}</worldbody><deformable>{flex_xml}</deformable></mujoco>"
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=1, nconmax=32)
+    _reset_flex_contacts(d)
+    d.contact.flex.fill_(-1)
+    d.contact.includemargin.fill_(wp.inf)
+    d.overflow.zero_()
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+    self.assertTrue(np.all(d.overflow.numpy() == 0))
+    _run_c_flex_collision(mjm, mjd)
+    self.assertGreaterEqual(mjd.ncon, 2)
+    diag_contacts = [
+      c for c in mjd.contact[: mjd.ncon]
+      if abs(c.pos[0] - 0.05) < 1e-3 and abs(c.pos[1] - 0.05) < 1e-3
+    ]
+    self.assertTrue(diag_contacts)
+    w_contacts = self._get_sorted_contacts(d, int(d.nacon.numpy()[0]), world_idx=0, is_warp=True)
+    m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+    self._assert_contact_parity(w_contacts, m_contacts)
+
+  @parameterized.named_parameters(
+    ("cap_1d_3d", "capsule", False),
+    ("cap_3d_1d", "capsule", True),
+    ("box_1d_3d", "box", False),
+    ("box_3d_1d", "box", True),
+  )
+  def test_contact_1d_3d_flat_tetrahedron_fallback(self, section, swap_order):
+    """Test 1D rod (capsule/box) vs. flat degenerate tetrahedron falls back to CCD cleanly."""
+    if section == "box":
+      rod_xml = """
+        <flexcomp name="rod" type="direct" dim="1" mass="0.1"
+                  point="0.01 0.02 -0.007  0.05 0.02 -0.020  0.12 0.02 -0.036" element="0 1 1 2">
+          <contact selfcollide="none" margin="0.004"/>
+          <elasticity young="1e6" damping="0.01" section="box" sectionsize="0.006 0.012"/>
+        </flexcomp>"""
+    else:
+      rod_xml = """
+        <flexcomp name="rod" type="direct" dim="1" radius="0.008" mass="0.1"
+                  point="0.01 0.02 -0.008  0.05 0.02 -0.014" element="0 1">
+          <contact selfcollide="none" margin="0.004"/>
+        </flexcomp>"""
+    tet_xml = """
+      <flexcomp name="ft" type="direct" dim="3" radius="0.003" mass="1"
+                point="0 0 0  0.1 0 0  0 0.1 0  0.03 0.03 0" element="0 1 2 3">
+        <contact selfcollide="none" margin="0.004"/>
+      </flexcomp>"""
+    body_xml = (tet_xml + rod_xml) if swap_order else (rod_xml + tet_xml)
+    mjm, mjd, m, d = test_data.fixture(xml=f"<mujoco><worldbody>{body_xml}</worldbody></mujoco>", nworld=1)
+
+    _reset_flex_contacts(d)
+    d.contact.flex.fill_(-1)
+    d.contact.includemargin.fill_(wp.inf)
+    d.overflow.zero_()
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    self.assertTrue(np.all(d.overflow.numpy() == 0))
+    _run_c_flex_collision(mjm, mjd)
+    self.assertEqual(mjd.ncon, 1)
+
+    w_contacts = self._get_sorted_contacts(d, int(d.nacon.numpy()[0]), world_idx=0, is_warp=True)
+    m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+    self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
 
   @parameterized.parameters(1, 2)
   def test_contact_3d_flex_flat_tetrahedron(self, nworld):
