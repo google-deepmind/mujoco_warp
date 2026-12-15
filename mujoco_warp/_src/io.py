@@ -1881,9 +1881,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.sensor_tendonactfrc_adr = np.nonzero(mjm.sensor_type == mujoco.mjtSensor.mjSENS_TENDONACTFRC)[0]
   subtreevel_sensors = (mujoco.mjtSensor.mjSENS_SUBTREELINVEL, mujoco.mjtSensor.mjSENS_SUBTREEANGMOM)
   m.sensor_subtree_vel = bool(np.isin(mjm.sensor_type, subtreevel_sensors).any())
-  m.sensor_contact_pos_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_POS))[0]
-  m.sensor_contact_vel_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_VEL))[0]
-  m.sensor_contact_acc_adr = np.nonzero(is_contact & (mjm.sensor_needstage == mujoco.mjtStage.mjSTAGE_ACC))[0]
+  is_sorted = np.isin(mjm.sensor_intprm[:, 1], (1, 2))  # mindist, maxforce
+
+  def _contact_stage_adr(stage):
+    adr = np.nonzero(is_contact & (mjm.sensor_needstage == stage))[0]
+    mask = is_sorted[adr]
+    return np.concatenate((adr[mask], adr[~mask])), int(mask.sum())
+
+  m.sensor_contact_pos_adr, m.nsensor_contact_sort_pos = _contact_stage_adr(mujoco.mjtStage.mjSTAGE_POS)
+  m.sensor_contact_vel_adr, m.nsensor_contact_sort_vel = _contact_stage_adr(mujoco.mjtStage.mjSTAGE_VEL)
+  m.sensor_contact_acc_adr, m.nsensor_contact_sort_acc = _contact_stage_adr(mujoco.mjtStage.mjSTAGE_ACC)
   m.sensor_rne_postconstraint = bool(
     np.isin(
       mjm.sensor_type,

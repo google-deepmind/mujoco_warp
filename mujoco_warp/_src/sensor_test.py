@@ -1119,6 +1119,53 @@ class SensorTest(parameterized.TestCase):
       self.assertFalse(np.allclose(sensordata_acc[0, pos_dim:], sensordata_acc[1, pos_dim:]))
 
   @parameterized.parameters(1, 2)
+  def test_contact_sensor_mixed_reduce(self, nworld):
+    """Test sorted and unsorted contact sensors in the same stage."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 1"/>
+          <body pos="0 0 .09" euler="5 3 0">
+            <freejoint/>
+            <geom name="box" type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <contact geom1="box" num="4" data="found dist pos"/>
+          <contact geom1="box" reduce="mindist" num="4" data="dist pos"/>
+          <contact geom1="box" reduce="netforce" data="found force"/>
+          <contact geom1="box" reduce="maxforce" num="4" data="found force dist"/>
+          <contact geom1="box" reduce="netforce" data="torque"/>
+          <contact geom1="box" reduce="mindist" num="4" data="force dist pos"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = mjd.qpos
+      mujoco.mju_euler2Quat(mjd1.qpos[3:7], np.deg2rad([-3, 6, 0]), "xyz")
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+      d.qpos.assign(np.stack([mjd.qpos, mjd1.qpos]))
+      mjw.forward(m, d)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    mjw.sensor_acc(m, d)
+    sensordata = d.sensordata.numpy()
+    for w in range(nworld):
+      self.assertGreater(mjds[w].ncon, 1)
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+  @parameterized.parameters(1, 2)
   def test_contact_sensor_velocity(self, nworld):
     """Test contact sensor linvel and angvel against MuJoCo."""
     mjm, mjd, m, d = test_data.fixture(
