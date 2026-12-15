@@ -193,6 +193,46 @@ class ConstraintTest(parameterized.TestCase):
 
   @parameterized.product(
     cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    condim=(3, 4, 6),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    with_flex=(False, True),
+  )
+  def test_contact_margin(self, cone, condim, jacobian, with_flex):
+    """Contact rows of geoms with a margin match MuJoCo C, including elliptic friction rows."""
+    # an unused flex makes m.nflex > 0, which dispatches _efc_contact_update_flex
+    flex = '<flexcomp name="unused" type="grid" count="2 2 2" spacing=".1 .1 .1" pos="0 0 5" dim="3"/>' if with_flex else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" margin=".02" gap=".005" condim="{condim}"/>
+          <body pos="0 0 .09">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1" margin=".03" condim="{condim}"/>
+          </body>
+          {flex}
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.1,
+      overrides={"opt.cone": cone, "opt.jacobian": jacobian},
+    )
+
+    self.assertGreater(mjd.ncon, 0)
+
+    # fill with sentinels to check that every asserted value is written by make_constraint
+    for arr in (d.nefc, d.efc.type, d.efc.id):
+      arr.fill_(-1)
+    for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos, d.efc.margin):
+      arr.fill_(wp.inf)
+
+    mjw.make_constraint(m, d)
+
+    _assert_eq(d.nefc.numpy()[0], mjd.nefc, "nefc")
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc", m.nv)
+
+  @parameterized.product(
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
     nworld=(1, 2),
     block_dim=(64, 128),
   )

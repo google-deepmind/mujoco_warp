@@ -9237,23 +9237,25 @@ asm volatile("cp.async.wait_group 0;\\n" ::: "memory");
 def _copies_wait(): ...
 
 
-# The on-chip tier of the megakernel: worlds with pyramidal cones and at most a Hessian tile of
-# dofs. A block solves a world from the warmstart to the result, with thread t owning dof t: its
-# entries of the vectors and its rows of M and of the Hessian's factor stay in registers, and the
-# Jacobian rows and the row values in shared memory. Rows past the shared budget stay in global
-# memory and pass through a few shared rows when they are needed.
+# The on-chip tier of the megakernel: worlds of at most a Hessian tile of dofs. A block solves a
+# world from the warmstart to the result, with thread t owning dof t: its entries of the vectors
+# and its rows of M and of the Hessian's factor stay in registers, and the Jacobian rows and the
+# row values in shared memory. Rows past the shared budget stay in global memory and pass
+# through a few shared rows when they are needed.
 # Shared memory of a one-warp block [bytes]; a two-warp block gets one and a half times that. It
 # sets the rows held on-chip and, with the registers, the blocks per SM.
 _ONCHIP_SHARED_BYTES = 8192
-# share of it for the values of rows, the rest holds Jacobian rows
+# Share of it for the values of rows, the rest holds Jacobian rows. With elliptic cones a row
+# has more values, and a contact's rows read each other's.
 _ONCHIP_VALUE_SHARE = 0.25
+_ONCHIP_VALUE_SHARE_ELLIPTIC = 0.5
 # The tier takes a model whose row capacity is at most this many times the rows whose values
 # it holds: with many more rows than that, most of a world's rows are read from global memory
 # in every phase and the megakernel's wide first rounds are faster.
 _ONCHIP_ROW_FACTOR = 4
-# Dofs up to which the kernel fits 128 registers per thread, measured: about 108 beside the
-# thread's rows of M and of the factor. It is then bound to that, for 16 blocks per SM; for more
-# dofs a bound would spill.
+# Dofs up to which the kernel fits 128 registers per thread with pyramidal cones, measured:
+# about 108 beside the thread's rows of M and of the factor. It is then bound to that, for 16
+# blocks per SM; for more dofs, and with elliptic cones, a bound would spill.
 _ONCHIP_BOUND_MAX_DOFS = 10
 # Rows past the shared budget pass through shared memory in groups of this many, in two buffers
 # in turn: a group is requested while the group before it is used.
@@ -9263,7 +9265,11 @@ _ONCHIP_STAGE_BUFFERS = 2
 
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   """Whether the megakernel of a model is the on-chip tier."""
-  if not d.qacc.device.is_cuda or m.opt.cone != types.ConeType.PYRAMIDAL or m.nv > types.H_ONE_TILE_MAX:
+  if not d.qacc.device.is_cuda or m.nv > types.H_ONE_TILE_MAX:
+    return False
+  # elliptic cones: one warp and a dense Jacobian (measured: a block of two warps does not beat
+  # the megakernel there; sparse elliptic models keep the megakernel's incremental Hessian)
+  if m.opt.cone == types.ConeType.ELLIPTIC and (m.is_sparse or m.nv > 32):
     return False
   # the tier copies a dense Jacobian row 16 bytes at a time, which must be aligned
   J = d.efc.J
@@ -9280,18 +9286,22 @@ def _onchip_block_dim(nv: int) -> int:
 def _onchip_rows(m: types.Model, d: types.Data) -> tuple[int, int]:
   """Constraint rows of a world whose Jacobian rows, and whose values, the tier holds on-chip.
 
-  A row's values (Jaref, J v, D, force, state) are read in every phase, its Jacobian row in two
-  passes of an iteration: the values of more rows are held.
+  A row's values (Jaref, J v, D, force, state; with elliptic cones also its contact, friction
+  and linesearch terms) are read in every phase, its Jacobian row in two passes of an
+  iteration: the values of more rows are held.
   """
   tsp = m.nv_pad
   budget = _ONCHIP_SHARED_BYTES * (1 + _onchip_block_dim(m.nv) // 32) // 2
   njmax = (d.njmax + 3) // 4 * 4
-  nvalue = min(njmax, int(_ONCHIP_VALUE_SHARE * budget) // 24 // 4 * 4)
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
+  value_bytes = 44 if elliptic else 24
+  share = _ONCHIP_VALUE_SHARE_ELLIPTIC if elliptic else _ONCHIP_VALUE_SHARE
+  nvalue = min(njmax, int(share * budget) // value_bytes // 4 * 4)
   fixed = 4 * ((_ONCHIP_STAGE_BUFFERS * _ONCHIP_STAGE_ROWS + 1) * tsp + 4)
-  rows = min(njmax, (budget - fixed - 24 * nvalue) // (4 * tsp) // 4 * 4)
+  rows = min(njmax, (budget - fixed - value_bytes * nvalue) // (4 * tsp) // 4 * 4)
   if rows > nvalue:
     # the values of the rows past nvalue take their share of the budget too
-    rows = min(njmax, (budget - fixed) // (4 * tsp + 24) // 4 * 4)
+    rows = min(njmax, (budget - fixed) // (4 * tsp + value_bytes) // 4 * 4)
   # M's rows pass through the Jacobian's area on their way into registers
   rows = max(rows, tsp)
   return rows, max(nvalue, rows)
@@ -9304,6 +9314,7 @@ def _solve_megakernel_onchip(
   nr_shared: int,
   nr_values: int,
   is_sparse: bool,
+  elliptic: bool,
   ls_iterations: int,
   warn_overflow: int,
   warmstart: bool,
@@ -9317,7 +9328,8 @@ def _solve_megakernel_onchip(
   ONE_WARP = BLOCK == 32
   # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
   threads_per_sm = 0
-  if nv <= _ONCHIP_BOUND_MAX_DOFS:
+  # (not elliptic: its kernel spills at that bound on compilers for older architectures)
+  if nv <= _ONCHIP_BOUND_MAX_DOFS and not elliptic:
     threads_per_sm = 512
   elif nv > 32:
     # two warps: 5 blocks per SM (unbounded, the compiler takes registers that leave room for 4)
@@ -9325,6 +9337,7 @@ def _solve_megakernel_onchip(
   NR = nr_shared  # rows whose Jacobian row is held in shared memory
   NRV = nr_values  # rows whose values are, NR or more
   IS_SPARSE = is_sparse
+  ELLIPTIC = elliptic
   LS_ITERATIONS = ls_iterations
   WARMSTART = warmstart
   RUN_QACC_SMOOTH = run_qacc_smooth
@@ -9341,8 +9354,18 @@ def _solve_megakernel_onchip(
   DROW = JV + NRV
   DACT = DROW + NRV  # D of the rows in the Hessian, 0 for the others
   FORCE = DACT + NRV
-  NF = FORCE + NRV
+  # elliptic cones: the friction coefficient of a contact's row (its first row: mu), and the
+  # three terms per row that the linesearch keeps at a contact's first three rows
+  FR = FORCE + NRV
+  QUAD = FR + (NRV if ELLIPTIC else 0)
+  NF = QUAD + (3 * NRV if ELLIPTIC else 0)
+  # shared ints: the state of a row; elliptic cones: its contact as first row | rows << 16, -1
+  # for a row of none
+  INFO = NRV
+  NI = NRV * (2 if ELLIPTIC else 1)
   QUADRATIC = int(types.ConstraintState.QUADRATIC.value)
+  CONE = int(types.ConstraintState.CONE.value)
+  CONTACT_ELLIPTIC = int(types.ConstraintType.CONTACT_ELLIPTIC.value)
 
   vects = wp.types.vector(length=TS, dtype=float)
   # entries of M's row that a thread loads together, so their latencies overlap
@@ -9354,7 +9377,7 @@ def _solve_megakernel_onchip(
   vecsi = wp.types.vector(length=STAGE, dtype=int)
   vecq = wp.types.vector(length=NRQ, dtype=float)
   TF = wp.tile(dtype=float, shape=(NF,))
-  TI = wp.tile(dtype=int, shape=(NRV,))
+  TI = wp.tile(dtype=int, shape=(NI,))
 
   # Writes without the block barrier of a tile assignment, and float4 accesses. These and the
   # copies below reach into Warp's tile and array C++ types (data, tile_coord, address), as of
@@ -9418,6 +9441,117 @@ def _solve_megakernel_onchip(
       fset(sf, base + r, v)
     else:
       fallback_out[worldid, r] = v
+
+  # ---- elliptic cones: a contact's rows follow each other, and each reads the others
+  @wp.func
+  def contact_global(
+    # Data in:
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    nacon_in: wp.array[int],
+    # In:
+    worldid: int,
+    r: int,
+  ) -> int:
+    """The contact of a row as first row | rows << 16, or -1."""
+    if efc_type_in[worldid, r] == CONTACT_ELLIPTIC:
+      conid = efc_id_in[worldid, r]
+      if conid >= 0 and conid < wp.min(nacon_in[0], contact_dim_in.shape[0]):
+        return contact_efc_address_in[conid, 0] | (contact_dim_in[conid] << 16)
+    return -1
+
+  @wp.func
+  def friction_global(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    efc_id_in: wp.array2d[int],
+    # In:
+    worldid: int,
+    r: int,
+    r0: int,
+  ) -> float:
+    """Friction coefficient of row r of the contact that starts at row r0: mu for the first."""
+    friction = contact_friction_in[efc_id_in[worldid, r]]
+    if r == r0:
+      return friction[0] * opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
+    return friction[r - r0 - 1]
+
+  @wp.func
+  def contact_get(
+    # Data in:
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    nacon_in: wp.array[int],
+    # In:
+    si: TI,
+    worldid: int,
+    r: int,
+  ) -> int:
+    if r < wp.static(NRV):
+      return wp.tile_extract(si, INFO + r)
+    return contact_global(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, worldid, r)
+
+  @wp.func
+  def friction_get(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    efc_id_in: wp.array2d[int],
+    # In:
+    sf: TF,
+    worldid: int,
+    r: int,
+    r0: int,
+  ) -> float:
+    if r < wp.static(NRV):
+      return wp.tile_extract(sf, FR + r)
+    return friction_global(opt_impratio_invsqrt, contact_friction_in, efc_id_in, worldid, r, r0)
+
+  @wp.func
+  def quad_get(sf: TF, ctx_quad: wp.array2d[wp.vec3], worldid: int, r: int) -> wp.vec3:
+    if r < wp.static(NRV):
+      return wp.vec3(
+        wp.tile_extract(sf, QUAD + 3 * r), wp.tile_extract(sf, QUAD + 3 * r + 1), wp.tile_extract(sf, QUAD + 3 * r + 2)
+      )
+    return ctx_quad[worldid, r]
+
+  @wp.func
+  def quad_set(
+    # In:
+    sf: TF,
+    worldid: int,
+    r: int,
+    v: wp.vec3,
+    # Out:
+    ctx_quad_out: wp.array2d[wp.vec3],
+  ):
+    if r < wp.static(NRV):
+      fset(sf, QUAD + 3 * r, v[0])
+      fset(sf, QUAD + 3 * r + 1, v[1])
+      fset(sf, QUAD + 3 * r + 2, v[2])
+    else:
+      ctx_quad_out[worldid, r] = v
+
+  # (a function: read in place, the kernel spills more when compiled for sm_90 and older)
+  @wp.func
+  def state_get(
+    # Data in:
+    efc_state_in: wp.array2d[int],
+    # In:
+    si: TI,
+    worldid: int,
+    r: int,
+  ) -> int:
+    if r < wp.static(NRV):
+      return wp.tile_extract(si, r)
+    return efc_state_in[worldid, r]
 
   # The Jacobian is read here and in row_dot_global only: everything else takes its rows from
   # shared memory, where they are dense.
@@ -9570,6 +9704,7 @@ def _solve_megakernel_onchip(
     opt_tolerance: wp.array[float],
     opt_ls_tolerance: wp.array[float],
     opt_iterations: int,
+    opt_impratio_invsqrt: wp.array[float],
     M_mulm_rowadr: wp.array[int],
     M_mulm_entry: wp.array[wp.uint64],
     # Data in:
@@ -9580,6 +9715,11 @@ def _solve_megakernel_onchip(
     M_in: wp.array2d[float],
     qfrc_smooth_in: wp.array2d[float],
     qacc_smooth_in: wp.array2d[float],
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
     efc_J_rownnz_in: wp.array2d[int],
     efc_J_rowadr_in: wp.array2d[int],
     efc_J_colind_in: wp.array3d[int],
@@ -9588,6 +9728,7 @@ def _solve_megakernel_onchip(
     efc_aref_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     njmax_in: int,
+    nacon_in: wp.array[int],
     # Data out:
     solver_niter_out: wp.array[int],
     qacc_out: wp.array2d[float],
@@ -9599,10 +9740,11 @@ def _solve_megakernel_onchip(
     # Out:
     ctx_Jaref_out: wp.array2d[float],
     ctx_jv_out: wp.array2d[float],
+    ctx_quad_out: wp.array2d[wp.vec3],
   ):
     worldid, tid = wp.tid()
     sf = wp.tile_zeros(shape=(wp.static(NF),), dtype=float, storage="shared")
-    si = wp.tile_zeros(shape=(wp.static(NRV),), dtype=int, storage="shared")
+    si = wp.tile_zeros(shape=(wp.static(NI),), dtype=int, storage="shared")
 
     nefc = wp.min(njmax_in, nefc_in[worldid])
     ne = wp.min(nefc, ne_in[worldid])
@@ -9621,6 +9763,12 @@ def _solve_megakernel_onchip(
       if r < nrv:
         row_d[q] = efc_D_in[worldid, r]
         row_aref[q] = efc_aref_in[worldid, r]
+        if wp.static(ELLIPTIC):
+          info = contact_global(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, worldid, r)
+          iset(si, INFO + r, info)
+          if info >= 0:
+            r0 = info & 0xFFFF
+            fset(sf, FR + r, friction_global(opt_impratio_invsqrt, contact_friction_in, efc_id_in, worldid, r, r0))
     qacc = float(0.0)
     qsm = float(0.0)
     m0 = vects(0.0)
@@ -9721,6 +9869,9 @@ def _solve_megakernel_onchip(
       changed = int(0)
       if tid == 0 and (first != 0 or ls_exhausted != 0):
         changed = 1
+      if wp.static(ELLIPTIC):
+        # a row of a contact reads the Jaref that the other rows' threads stepped
+        tile_sync()
       for r in range(tid, nefc, wp.static(BLOCK)):
         D = row_get(sf, DROW, efc_D_in, worldid, r)
         is_equality = r < ne
@@ -9728,20 +9879,39 @@ def _solve_megakernel_onchip(
         frictionloss = float(0.0)
         if is_friction:
           frictionloss = efc_frictionloss_in[worldid, r]
+        r0 = int(-1)  # the first row of the row's elliptic contact
+        jaref0 = float(0.0)
+        D0 = float(0.0)
+        mu = float(0.0)
+        ufrictionj = float(0.0)
+        TT = float(0.0)
+        if wp.static(ELLIPTIC):
+          info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+          if info >= 0:
+            r0 = info & 0xFFFF
+            jaref0 = row_get(sf, JAREF, ctx_Jaref_out, worldid, r0)
+            D0 = row_get(sf, DROW, efc_D_in, worldid, r0)
+            mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r0, r0)
+            for j in range(1, info >> 16):
+              frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r0 + j, r0)
+              uj = row_get(sf, JAREF, ctx_Jaref_out, worldid, r0 + j) * frictionj
+              TT += uj * uj
+              if r == r0 + j:
+                ufrictionj = uj * frictionj
         res = _eval_constraint(
           is_equality,
           is_friction,
-          False,
+          r0 >= 0,
           row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
           D,
           frictionloss,
           r,
-          -1,
-          0.0,
-          0.0,
-          0.0,
-          0.0,
-          0.0,
+          r0,
+          jaref0,
+          D0,
+          mu,
+          ufrictionj,
+          TT,
         )
         new_state = int(res[1])
         old_state = int(0)
@@ -9756,6 +9926,11 @@ def _solve_megakernel_onchip(
           efc_force_out[worldid, r] = res[0]
         if old_state != new_state:
           changed += 1
+        if wp.static(ELLIPTIC):
+          # the curvature of a cone's middle zone changes with every step; the other zones are
+          # convex, so a contact that stays in one of them keeps its quadratic along the step
+          if new_state == CONE:
+            changed += 1
       nchanged = wp.tile_reduce(wp.add, wp.tile(changed))[0]
       tile_sync()
 
@@ -9778,14 +9953,23 @@ def _solve_megakernel_onchip(
             tile_sync()
           request_stage(efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, tid, worldid, 0, nefc)
           _copies_commit()
-        for g in range(nr4 + nstage):
+        ngroup = nr4 + nstage
+        if wp.static(ELLIPTIC):
+          # Groups of virtual rows follow: a contact in the middle zone of its cone adds a row per
+          # row to the Hessian, a combination of its rows (see _cone_virtual_row). They are built
+          # in the buffers, where a contact's rows that are not held in shared memory pass first.
+          ngroup += nefc  # (a bound: the loop ends with the last contact)
+          rc = int(ne + nf)
+          cone_more = int(0)
+          cone_w = wp.vec4(0.0)
+        for g in range(ngroup):
           rows = SJ + 4 * g * wp.static(TSP)
           force4 = wp.vec4(0.0)
           dact4 = wp.vec4(0.0)
           if g < nr4:
             force4 = fget4(sf, FORCE + 4 * g)
             dact4 = fget4(sf, DACT + 4 * g)
-          else:
+          elif wp.static(not ELLIPTIC) or g < nr4 + nstage:
             stage = g - nr4
             r0 = wp.static(NR) + wp.static(STAGE) * stage
             if wp.static(IS_SPARSE):
@@ -9806,6 +9990,81 @@ def _solve_megakernel_onchip(
                   force4[c] = efc_force_out[worldid, r0 + c]
                   if efc_state_out[worldid, r0 + c] == QUADRATIC:
                     dact4[c] = efc_D_in[worldid, r0 + c]
+          elif wp.static(ELLIPTIC):
+            if cone_more != 0:
+              # the fifth and sixth virtual row of the contact before
+              rows = STG + wp.static(STAGE * TSP)
+              dact4 = cone_w
+              cone_more = 0
+            else:
+              dim = int(1)
+              found = int(0)
+              while rc < nefc and found == 0:
+                info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, rc)
+                dim = 1
+                if info >= 0:
+                  dim = info >> 16
+                  if state_get(efc_state_out, si, worldid, rc) == CONE:
+                    found = 1
+                if found == 0:
+                  rc += dim
+              if found == 0:
+                break
+              cone_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, rc, rc)
+              cone_D0 = row_get(sf, DROW, efc_D_in, worldid, rc)
+              cone_jaref0 = row_get(sf, JAREF, ctx_Jaref_out, worldid, rc)
+              cone_u = types.vec6(0.0)
+              cone_friction = types.vec5(0.0)
+              cone_tt = float(0.0)
+              for j in range(1, dim):
+                frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, rc + j, rc)
+                uj = row_get(sf, JAREF, ctx_Jaref_out, worldid, rc + j) * frictionj
+                cone_friction[j - 1] = frictionj
+                cone_u[j] = uj
+                cone_tt += uj * uj
+              base = SJ + rc * wp.static(TSP)
+              if rc + dim > wp.static(NR):
+                # (elliptic models on the tier have a dense Jacobian)
+                request_rows(
+                  efc_J_rownnz_in,
+                  efc_J_rowadr_in,
+                  efc_J_colind_in,
+                  efc_J_in,
+                  sf,
+                  tid,
+                  worldid,
+                  rc,
+                  wp.static(NBUF * STAGE),
+                  rc + dim,
+                  STG,
+                )
+                _copies_commit()
+                _copies_wait()
+                tile_sync()
+                base = STG
+              # a thread combines its column of the contact's rows, in place if they are there
+              cone_jcol = types.vec6(0.0)
+              if tid < wp.static(TSP):
+                for j in range(dim):
+                  cone_jcol[j] = wp.tile_extract(sf, base + j * wp.static(TSP) + tid)
+              weights = types.vec6(0.0)
+              for k in range(dim):
+                coef, weight = _cone_virtual_row(k, dim, cone_mu, cone_D0, cone_jaref0, cone_u, cone_tt, cone_friction)
+                weights[k] = weight
+                if tid < wp.static(TSP):
+                  v = float(0.0)
+                  for j in range(dim):
+                    v += coef[j] * cone_jcol[j]
+                  fset(sf, STG + k * wp.static(TSP) + tid, v)
+              if tid < wp.static(TSP):
+                for k in range(dim, wp.static(NBUF * STAGE)):
+                  fset(sf, STG + k * wp.static(TSP) + tid, 0.0)
+              tile_sync()
+              rows = STG
+              dact4 = wp.vec4(weights[0], weights[1], weights[2], weights[3])
+              cone_w = wp.vec4(weights[4], weights[5], 0.0, 0.0)
+              cone_more = wp.where(dim > 4, 1, 0)
+              rc += dim
           if own:
             jcol = wp.vec4(
               wp.tile_extract(sf, rows + tid),
@@ -9917,6 +10176,53 @@ def _solve_megakernel_onchip(
             )
         # (the sums below read the rows from other threads when there are equality rows)
         tile_sync()
+      if wp.static(ELLIPTIC):
+        # The terms of a contact along the search direction, kept at its first three rows (see
+        # _linesearch_iterative_kernel_func). The thread that writes them reads them: the sums
+        # below take their rows from ne on. In every round: Jaref has stepped also where the
+        # search direction is kept.
+        for r in range(ne + tid, nefc, wp.static(BLOCK)):
+          info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+          if info >= 0 and r == (info & 0xFFFF):
+            jaref_n = row_get(sf, JAREF, ctx_Jaref_out, worldid, r)
+            jv_n = row_get(sf, JV, ctx_jv_out, worldid, r)
+            D_n = row_get(sf, DROW, efc_D_in, worldid, r)
+            quad = wp.vec3(0.5 * jaref_n * jaref_n * D_n, jv_n * D_n * jaref_n, 0.5 * jv_n * jv_n * D_n)
+            u_tan = types.vec5(0.0)
+            v_tan = types.vec5(0.0)
+            uu = float(0.0)
+            uv = float(0.0)
+            vv = float(0.0)
+            det = float(0.0)
+            for j in range(1, info >> 16):
+              jvj = row_get(sf, JV, ctx_jv_out, worldid, r + j)
+              jarefj = row_get(sf, JAREF, ctx_Jaref_out, worldid, r + j)
+              dj = row_get(sf, DROW, efc_D_in, worldid, r + j)
+              quad += wp.vec3(0.5 * jarefj * dj * jarefj, jvj * dj * jarefj, 0.5 * jvj * dj * jvj)
+              # rescale to make the primal cone circular
+              frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r + j, r)
+              uj = jarefj * frictionj
+              vj = jvj * frictionj
+              for k in range(j - 1):
+                djk = uj * v_tan[k] - u_tan[k] * vj
+                det += djk * djk
+              u_tan[j - 1] = uj
+              v_tan[j - 1] = vj
+              uu += uj * uj
+              uv += uj * vj
+              vv += vj * vj
+            v_norm = float(0.0)
+            u_par = float(0.0)
+            u_perp_sq = uu
+            if vv > 0.0:
+              v_norm = wp.sqrt(vv)
+              u_par = uv / v_norm
+              u_perp_sq = det / vv
+            mu_n = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
+            mu2 = mu_n * mu_n
+            quad_set(sf, worldid, r, quad, ctx_quad_out)
+            quad_set(sf, worldid, r + 1, wp.vec3(jaref_n * mu_n, jv_n * mu_n, u_perp_sq), ctx_quad_out)
+            quad_set(sf, worldid, r + 2, wp.vec3(u_par, v_norm, math.safe_div(D_n, mu2 * (1.0 + mu2))), ctx_quad_out)
 
       gtol = tolerance * ls_tolerance * wp.sqrt(search_dot) / scale
       local_gauss = wp.vec2(search * (ma - qsm), 0.5 * search * mv)
@@ -9928,16 +10234,31 @@ def _solve_megakernel_onchip(
       lo_alpha_in = grad_scale
       local_lo_in = wp.vec4(0.0)
       for r in range(ne + tid, nefc, wp.static(BLOCK)):
-        local_lo_in += _compute_efc_eval_pt_pyramidal(
-          r,
-          lo_alpha_in,
-          ne,
-          nf,
-          row_get(sf, DROW, efc_D_in, worldid, r),
-          efc_frictionloss_in[worldid],
-          row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
-          row_get(sf, JV, ctx_jv_out, worldid, r),
-        )
+        info = int(-1)
+        if wp.static(ELLIPTIC):
+          info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+          if info >= 0:
+            # a contact is evaluated as a whole at its first row
+            if r == (info & 0xFFFF):
+              ls_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
+              ls_q0 = quad_get(sf, ctx_quad_out, worldid, r)
+              ls_q1 = quad_get(sf, ctx_quad_out, worldid, r + 1)
+              ls_q2 = quad_get(sf, ctx_quad_out, worldid, r + 2)
+              cost0, T0, rr0, state0 = _eval_elliptic_reference(ls_mu, ls_q0, ls_q1, ls_q2)
+              local_lo_in += _vec4(
+                _eval_elliptic_shifted(ls_mu, ls_q0, ls_q1, ls_q2, lo_alpha_in, cost0, T0, rr0, state0), cost0
+              )
+        if info < 0:
+          local_lo_in += _compute_efc_eval_pt_pyramidal(
+            r,
+            lo_alpha_in,
+            ne,
+            nf,
+            row_get(sf, DROW, efc_D_in, worldid, r),
+            efc_frictionloss_in[worldid],
+            row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
+            row_get(sf, JV, ctx_jv_out, worldid, r),
+          )
       initial6 = types.vec6(local_gauss[0], local_gauss[1], local_lo_in[0], local_lo_in[1], local_lo_in[2], local_lo_in[3])
       initial6_sum = wp.tile_reduce(wp.add, wp.tile(initial6, preserve_type=True))[0]
       quad_gauss = wp.vec3(0.0, initial6_sum[0], initial6_sum[1])
@@ -9967,21 +10288,43 @@ def _solve_megakernel_onchip(
           local_hi = wp.vec3(0.0)
           local_mid = wp.vec3(0.0)
           for r in range(ne + tid, nefc, wp.static(BLOCK)):
-            r_lo, r_hi, r_mid = _compute_efc_eval_pt_3alphas_pyramidal(
-              r,
-              lo_next_alpha,
-              hi_next_alpha,
-              mid_alpha,
-              ne,
-              nf,
-              row_get(sf, DROW, efc_D_in, worldid, r),
-              efc_frictionloss_in[worldid],
-              row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
-              row_get(sf, JV, ctx_jv_out, worldid, r),
-            )
-            local_lo += r_lo
-            local_hi += r_hi
-            local_mid += r_mid
+            info = int(-1)
+            if wp.static(ELLIPTIC):
+              info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+              if info >= 0:
+                if r == (info & 0xFFFF):
+                  ls_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
+                  ls_q0 = quad_get(sf, ctx_quad_out, worldid, r)
+                  ls_q1 = quad_get(sf, ctx_quad_out, worldid, r + 1)
+                  ls_q2 = quad_get(sf, ctx_quad_out, worldid, r + 2)
+                  cost0, T0, rr0, state0 = _eval_elliptic_reference(ls_mu, ls_q0, ls_q1, ls_q2)
+                  # one candidate at a time: three at once hold three sets of the cone's terms
+                  alphas = wp.vec3(lo_next_alpha, hi_next_alpha, mid_alpha)
+                  ncandidate = int(3)  # (a run-time bound keeps the loop a loop)
+                  for ia in range(ncandidate):
+                    pt = _eval_elliptic_shifted(ls_mu, ls_q0, ls_q1, ls_q2, alphas[ia], cost0, T0, rr0, state0)
+                    if ia == 0:
+                      local_lo += pt
+                    elif ia == 1:
+                      local_hi += pt
+                    else:
+                      local_mid += pt
+            if info < 0:
+              r_lo, r_hi, r_mid = _compute_efc_eval_pt_3alphas_pyramidal(
+                r,
+                lo_next_alpha,
+                hi_next_alpha,
+                mid_alpha,
+                ne,
+                nf,
+                row_get(sf, DROW, efc_D_in, worldid, r),
+                efc_frictionloss_in[worldid],
+                row_get(sf, JAREF, ctx_Jaref_out, worldid, r),
+                row_get(sf, JV, ctx_jv_out, worldid, r),
+              )
+              local_lo += r_lo
+              local_hi += r_hi
+              local_mid += r_mid
           local_combined = wp.matrix_from_cols(local_lo, local_hi, local_mid)
           result = wp.tile_reduce(wp.add, wp.tile(local_combined, preserve_type=True))[0]
           gauss_lo, gauss_hi, gauss_mid = _eval_pt_3alphas(quad_gauss, lo_next_alpha, hi_next_alpha, mid_alpha)
@@ -10054,13 +10397,15 @@ def _solve_megakernel_onchip(
 def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
   """Solves every world in one launch of the on-chip tier."""
   nr_shared, nr_values = _onchip_rows(m, d)
+  elliptic = m.opt.cone == types.ConeType.ELLIPTIC
   if ctx is not None:
-    jaref, jv = ctx.Jaref, ctx.jv
+    jaref, jv, quad = ctx.Jaref, ctx.jv, ctx.quad
   else:
     # only the values of rows past those held on-chip go to global memory
     shape = (d.nworld, d.njmax) if d.njmax > nr_values else (0, 0)
     jaref = wp.empty(shape, dtype=float, device=d.qacc.device)
     jv = wp.empty(shape, dtype=float, device=d.qacc.device)
+    quad = wp.empty(shape if elliptic else (0, 0), dtype=wp.vec3, device=d.qacc.device)
   warmstart = not (m.opt.disableflags & types.DisableBit.WARMSTART)
   run_qacc_smooth = not smooth.skip_qacc_smooth(m, d)
   wp.launch_tiled(
@@ -10070,6 +10415,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       nr_shared,
       nr_values,
       m.is_sparse,
+      elliptic,
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
       warmstart,
@@ -10081,6 +10427,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       m.opt.tolerance,
       m.opt.ls_tolerance,
       m.opt.iterations,
+      m.opt.impratio_invsqrt,
       m.M_mulm_rowadr,
       m.M_mulm_entry,
       d.ne,
@@ -10090,6 +10437,11 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       d.M,
       d.qfrc_smooth,
       d.qacc_smooth,
+      d.contact.friction,
+      d.contact.dim,
+      d.contact.efc_address,
+      d.efc.type,
+      d.efc.id,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
       d.efc.J_colind,
@@ -10098,6 +10450,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       d.efc.aref,
       d.efc.frictionloss,
       d.njmax,
+      d.nacon,
     ],
     outputs=[
       d.solver_niter,
@@ -10109,6 +10462,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       d.overflow,
       jaref,
       jv,
+      quad,
     ],
     block_dim=_onchip_block_dim(m.nv),
   )
