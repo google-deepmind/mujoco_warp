@@ -27,6 +27,7 @@ from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
@@ -194,12 +195,13 @@ def _box_box_from_witness(
   code = feature[0]
   if code < 0:
     return float(0.0), wp.vec3(), wp.vec3()
-  rot = wp.transpose(box1_rot) @ box2_rot
-  pos21 = wp.transpose(box1_rot) @ (box2_pos - box1_pos)
+  rot1_t = wp.transpose(box1_rot)
+  rot = rot1_t @ box2_rot
+  pos21 = rot1_t @ (box2_pos - box1_pos)
   if code >= 6:
     i, j = (code - 6) // 3, (code - 6) % 3
     d1 = wp.vec3(float(i == 0), float(i == 1), float(i == 2))
-    d2 = wp.vec3(rot[0, j], rot[1, j], rot[2, j])
+    d2 = rot[:, j]
     axis = float(candidate) * wp.normalize(wp.cross(d1, d2))
     c1 = wp.vec3(
       wp.where(i == 0, 0.0, wp.where((feature[1] & 1) != 0, box1_size[0], -box1_size[0])),
@@ -362,7 +364,7 @@ def _primitive_replay(
     geom.pos = p1
     geom.rot = m1
     geom.size = s1
-    n0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
+    n0 = m0[:, 2]
     return collision_convex_bwd.plane_replay(n0, p0, geom, type1, slot, point)
   dist, pos, frame = float(0.0), wp.vec3(), wp.mat33()
   if type0 == GeomType.SPHERE and type1 == GeomType.SPHERE:
@@ -372,16 +374,16 @@ def _primitive_replay(
     dist, pos, n = collision_primitive_core.sphere_box(p0, s0[0], p1, m1, s1)
     frame = math.make_frame(n)
   elif type0 == GeomType.SPHERE and type1 == GeomType.CAPSULE:
-    axis = wp.vec3(m1[0, 2], m1[1, 2], m1[2, 2])  # capsule local z-axis
+    axis = m1[:, 2]  # capsule local z-axis
     dist, pos, n = collision_primitive_core.sphere_capsule(p0, m0[:, 2], s0[0], p1, axis, s1[0], s1[1])
     frame = math.make_frame(n)
   elif type0 == GeomType.SPHERE and type1 == GeomType.CYLINDER:
-    axis = wp.vec3(m1[0, 2], m1[1, 2], m1[2, 2])  # cylinder local z-axis
+    axis = m1[:, 2]  # cylinder local z-axis
     dist, pos, n = collision_primitive_core.sphere_cylinder(p0, m0[:, 2], s0[0], p1, axis, s1[0], s1[1])
     frame = math.make_frame(n)
   elif type0 == GeomType.CAPSULE and type1 == GeomType.CAPSULE:
-    axis0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2]) * s0[1]
-    axis1 = wp.vec3(m1[0, 2], m1[1, 2], m1[2, 2]) * s1[1]
+    axis0 = m0[:, 2] * s0[1]
+    axis1 = m1[:, 2] * s1[1]
     a, b = p0 - axis0, p0 + axis0
     c, e = p1 - axis1, p1 + axis1
     _, weights0, weights1 = collision_primitive_core._segment_weights(a, b, c, e)
@@ -392,7 +394,7 @@ def _primitive_replay(
     )
     frame = math.make_frame(n)
   elif type0 == GeomType.CAPSULE and type1 == GeomType.BOX:
-    axis0 = wp.vec3(m0[0, 2], m0[1, 2], m0[2, 2])
+    axis0 = m0[:, 2]
     cb_dist, cb_pos, cb_n = _capsule_box_from_witness(
       p0, axis0, s0[0], s0[1], p1, m1, s1, slot, wp.vec3i(feature[0], feature[1], feature[2])
     )
@@ -471,7 +473,7 @@ def primitive_vjp(
 
 
 @cache_kernel
-def _narrowphase_vjp(collision_types: tuple):
+def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
   """Gather contact cotangents and differentiate the model's collision paths in one launch."""
   hfield_types = tuple(pair[1] for pair, _ in collision_types if pair[0] == GeomType.HFIELD)
   pairs = tuple(pair for pair, _ in collision_types if pair[0] != GeomType.HFIELD)
@@ -480,7 +482,13 @@ def _narrowphase_vjp(collision_types: tuple):
     collision_convex_bwd.convex_contract if kind == CollisionType.CONVEX else _primitive_contract for kind in kinds
   )
 
-  @wp.kernel(module="unique", enable_backward=False)
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    # A contact contributes to at most two geoms.
+    module_options["deterministic_max_records"] = 2
+
+  @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
     geom_type: wp.array[int],
@@ -523,12 +531,7 @@ def _narrowphase_vjp(collision_types: tuple):
     cid = wp.tid()
     if cid >= nacon_in[0]:
       return
-    g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
-    if g0 < 0 or g1 < 0:
-      return
-    type0, type1 = geom_type[g0], geom_type[g1]
     worldid = contact_worldid_in[cid]
-    gw = worldid % geom_size.shape[0]
     pos_bar = adj_contact_pos[cid] if adj_contact_pos else wp.vec3()
     frame_bar = adj_contact_frame[cid] if adj_contact_frame else wp.mat33()
     efc = contact_efc_address_in[cid, 0]
@@ -537,6 +540,11 @@ def _narrowphase_vjp(collision_types: tuple):
       dist_bar = res_efc_pos[worldid, efc]
     if dist_bar == 0.0 and pos_bar == wp.vec3() and frame_bar == wp.mat33():
       return
+    g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
+    if g0 < 0 or g1 < 0:
+      return
+    type0, type1 = geom_type[g0], geom_type[g1]
+    gw = worldid % geom_size.shape[0]
     p0, p1 = geom_xpos_in[worldid, g0], geom_xpos_in[worldid, g1]
     q0, q1 = geom_xquat_in[worldid, g0], geom_xquat_in[worldid, g1]
     s0, s1 = geom_size[gw, g0], geom_size[gw, g1]
@@ -664,7 +672,7 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
       elif kind == CollisionType.CONVEX:
         collision_convex_bwd.convex_contact_witness(m, d, ctx, type0, type1)
   wp.launch(
-    _narrowphase_vjp(collision_types),
+    _narrowphase_vjp(collision_types, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
     dim=d.contact.pos.shape[0],
     inputs=[
       m.geom_type,

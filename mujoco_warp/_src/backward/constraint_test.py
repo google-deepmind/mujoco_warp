@@ -26,7 +26,9 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
+from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
 from mujoco_warp._src.backward import constraint as constraint_bwd
+from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.backward.types import BackwardFields
@@ -59,18 +61,20 @@ class ConstraintAdjointTest(parameterized.TestCase):
     if wp.get_device().is_cuda:
       with wp.ScopedCapture() as capture:
         backward()
+      vars(d)[field].grad.fill_(wp.inf)
       wp.capture_launch(capture.graph)
     np.testing.assert_array_equal(out.efc.force.numpy(), forces)
     np.testing.assert_array_equal(out.efc.state.numpy(), states)
-    actual = getattr(d, field).grad.numpy()
+    actual = vars(d)[field].grad.numpy()
     qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
+    next_qvel = out.qvel.numpy()
     expected = np.zeros((d.nworld, m.nv))
     projected = np.zeros_like(expected)
     for world in range(d.nworld):
       native = mujoco.MjData(mjm)
       native.qpos[:], native.qvel[:] = qpos[world], qvel[world]
       mujoco.mj_step(mjm, native)
-      np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(next_qvel[world], native.qvel, rtol=1e-5, atol=1e-5)
       for column, direction in enumerate(np.eye(m.nv)):
         values, positions = [], []
         for sign in (-1, 1):
@@ -102,12 +106,22 @@ class ConstraintAdjointTest(parameterized.TestCase):
         <compiler angle="radian"/>
         <option jacobian="{layout}" gravity="0 0 0"/>
         <worldbody>
-          <body><joint type="ball" limited="true" range="0 .25"/>
-            <geom size=".12" mass=".7"/></body>
-          <body pos="1 0 0"><joint name="a" type="slide" axis="0 0 1"/><geom size=".1" mass="1"/></body>
-          <body pos="2 0 0"><joint name="b" type="slide" axis="0 1 0"/><geom size=".1" mass=".5"/></body>
+          <body>
+            <joint type="ball" limited="true" range="0 .25"/>
+            <geom size=".12" mass=".7"/>
+          </body>
+          <body pos="1 0 0">
+            <joint name="a" type="slide"/>
+            <geom size=".1" mass="1"/>
+          </body>
+          <body pos="2 0 0">
+            <joint name="b" type="slide" axis="0 1 0"/>
+            <geom size=".1" mass=".5"/>
+          </body>
         </worldbody>
-        <equality><joint joint1="a" joint2="b" polycoef=".01 .6 .4 -.2 .1"/></equality>
+        <equality>
+          <joint joint1="a" joint2="b" polycoef=".01 .6 .4 -.2 .1"/>
+        </equality>
       </mujoco>
       """,
       nworld=nworld,
@@ -127,7 +141,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     io_bwd.reset(m, bc)
     bc.lam.assign(seed)
     replay = io_bwd.solver_data(d, bc)
-    solver_bwd.prepare_rows(m, replay, bc)
+    solver_bwd._prepare_rows(m, replay, bc)
     constraint_bwd.constraint_backward(m, replay, bc)
     aq, av = bc.res_qpos.numpy(), bc.res_qvel.numpy()
     qpos, qvel, qacc = (a.numpy().astype(float) for a in (d.qpos, d.qvel, d.qacc))
@@ -147,6 +161,49 @@ class ConstraintAdjointTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*av))
 
+  @parameterized.product(nworld=(1, 2), mocap=(False, True))
+  def test_empty_contact_pairs(self, nworld, mocap):
+    """An empty pair list does not select the projection path or its scratch."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".01" gravity="0 0 0"/>
+        <worldbody>
+          <body>
+            <joint type="slide" damping="1"/>
+            <geom size=".05" mass="1"/>
+          </body>
+          {'<body mocap="true"><site/></body>' if mocap else ""}
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4,
+      njmax=8,
+    )
+    self.assertEmpty(collision_primitive_bwd.primitive_pairs(m))
+    self.assertGreater(d.naconmax, 0)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
+    v = np.array([[-1.0], [0.2]], dtype=np.float32)[:nworld]
+    d.qvel.assign(v)
+    out.qvel.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    _, step = next(diff.recorded_states(tape))
+    project = d.qpos.device.is_cuda and not mocap
+    self.assertEqual(constraint_bwd.use_contact_projection(m, d), project)
+    self.assertEqual(step.context.adj_contact_pos is None, project)
+    np.testing.assert_array_equal(out.nacon.numpy(), 0)
+    np.testing.assert_allclose(d.qvel.grad.numpy(), 1.0 / 1.01, atol=1e-6)
+    for worldid in range(nworld):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qvel[:] = v[worldid]
+      mujoco.mj_step(mjm, mjd)
+      np.testing.assert_allclose(out.qvel.numpy()[worldid], mjd.qvel, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qvel.numpy()))
+
   @parameterized.product(nworld=(1, 2), jacobian=("dense", "sparse"))
   def test_fixed_tendon_friction(self, nworld, jacobian):
     """Tendon friction contributes a velocity derivative only on the sticking branch."""
@@ -154,8 +211,17 @@ class ConstraintAdjointTest(parameterized.TestCase):
       xml=f"""
       <mujoco>
         <option jacobian="{jacobian}" timestep=".005" gravity="0 0 0" tolerance="1e-12"/>
-        <worldbody><body><joint name="j" type="slide"/><geom size=".1" mass="1"/></body></worldbody>
-        <tendon><fixed name="t"><joint joint="j" coef=".8"/></fixed></tendon>
+        <worldbody>
+          <body>
+            <joint name="j" type="slide"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t">
+            <joint joint="j" coef=".8"/>
+          </fixed>
+        </tendon>
       </mujoco>
       """,
       nworld=nworld,
@@ -246,6 +312,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     contact=(("pyramidal", 3), ("elliptic", 3), ("elliptic", 4), ("elliptic", 6)),
   )
   def test_contact_velocity(self, nworld, integration, contact):
+    """Contact velocity gradients match native finite differences across friction cones."""
     integrator, jacobian = integration
     cone, condim = contact
     mjm, _, m, d = test_data.fixture(
@@ -360,6 +427,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
 
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), unsupported_collision=(False, True))
   def test_joint_equality(self, nworld, integrator, unsupported_collision):
+    """Joint equality gradients match native finite differences."""
     collision = 'contype="1" conaffinity="1"' if unsupported_collision else 'contype="0" conaffinity="0"'
     first_geom, second_geom = ("capsule", "cylinder") if unsupported_collision else ("sphere", "sphere")
     mjm, _, m, d = test_data.fixture(
@@ -395,16 +463,19 @@ class ConstraintAdjointTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_ball_limit(self, nworld):
+    """Ball joint limit gradients match native finite differences."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <compiler angle="radian"/>
         <option timestep=".005" solver="Newton" jacobian="sparse"
                 iterations="100" tolerance="1e-12"/>
-        <worldbody><body>
-          <joint type="ball" limited="true" range="0 .4" damping=".1"/>
-          <geom type="box" size=".1 .2 .3" mass="1" contype="0" conaffinity="0"/>
-        </body></worldbody>
+        <worldbody>
+          <body>
+            <joint type="ball" limited="true" range="0 .4" damping=".1"/>
+            <geom type="box" size=".1 .2 .3" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
       </mujoco>
       """,
       nworld=nworld,
@@ -423,16 +494,19 @@ class ConstraintAdjointTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_dof_friction(self, nworld):
+    """State gradients through DOF friction match native finite differences."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <option timestep=".005" solver="Newton" jacobian="dense"
                 gravity="0 0 0" iterations="100" tolerance="1e-12"/>
         <worldbody>
-          <body><joint type="slide" frictionloss="1"/>
+          <body>
+            <joint type="slide" frictionloss="1"/>
             <geom size=".1" mass="1" contype="0" conaffinity="0"/>
           </body>
-          <body pos="1 0 0"><joint type="slide" frictionloss=".5"/>
+          <body pos="1 0 0">
+            <joint type="slide" frictionloss=".5"/>
             <geom size=".1" mass="1.4" contype="0" conaffinity="0"/>
           </body>
         </worldbody>
@@ -444,10 +518,11 @@ class ConstraintAdjointTest(parameterized.TestCase):
     )
     d.qvel.assign(np.array([[0.0005, 0.5], [-0.0003, -0.7]], np.float32)[:nworld])
     self._check_gradient(mjm, m, d, "qvel")
+    qvel = d.qvel.numpy()
     # Check the native active set: one quadratic (sticking) row and one saturated row.
     for world in range(nworld):
       native = mujoco.MjData(mjm)
-      native.qvel[:] = d.qvel.numpy()[world]
+      native.qvel[:] = qvel[world]
       mujoco.mj_step(mjm, native)
       self.assertEqual(native.efc_state[0], mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC)
       self.assertNotEqual(native.efc_state[1], mujoco.mjtConstraintState.mjCNSTRSTATE_QUADRATIC)
@@ -457,6 +532,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     case=("limit", "friction_stick", "friction_slide", "equality", "geom_friction", "pair_friction"),
   )
   def test_constraint_parameters(self, layout, case):
+    """Compare shared and per-world constraint parameters against CPU step perturbations."""
     nworld, model_worlds, jacobian = layout
     fields = {
       "limit": ("jnt_solref", "jnt_solimp"),
@@ -473,7 +549,8 @@ class ConstraintAdjointTest(parameterized.TestCase):
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option timestep=".005" solver="Newton" cone="elliptic" jacobian="{jacobian}" gravity="0 0 {0 if case.startswith("friction") else -9.81}"
+        <option timestep=".005" solver="Newton" cone="elliptic" jacobian="{jacobian}"
+                gravity="0 0 {0 if case.startswith("friction") else -9.81}"
                 iterations="100" tolerance="1e-12"/>
         <default>
           <joint solreflimit=".03 1" solimplimit=".7 .9 .05 .4 2"
@@ -488,7 +565,8 @@ class ConstraintAdjointTest(parameterized.TestCase):
             <geom name="ball" size=".2" mass="1" friction=".6 .05 .02" condim="6"
                   contype="{int(contact)}" conaffinity="{int(contact)}"/>
           </body>
-          <body pos="1 0 0"><joint name="j1" type="slide"/>
+          <body pos="1 0 0">
+            <joint name="j1" type="slide"/>
             <geom size=".1" mass="1.4" contype="0" conaffinity="0"/>
           </body>
         </worldbody>
@@ -501,7 +579,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
       njmax=12,
       batch_sizes={name: model_worlds for name in fields},
     )
-    qpos = d.qpos.numpy()
+    qpos = d.qpos.numpy().copy()
     if case == "limit":
       qpos[:, 0] = [0.115, -0.135][:nworld]
     elif case == "equality":
@@ -514,21 +592,23 @@ class ConstraintAdjointTest(parameterized.TestCase):
       qvel *= 0.001
     d.qvel.assign(qvel)
     for name in fields:
-      field = getattr(m, name)
+      field = vars(m)[name]
       if model_worlds == 2:
         values = field.numpy()
         values[1] *= 1.03
         field.assign(values)
       field.requires_grad = True
+    seed = np.linspace(-0.3, 0.7, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
     out = mjw.make_data(mjm, nworld=nworld, naconmax=d.naconmax, njmax=d.njmax)
     out.qvel.fill_(wp.inf)
-    seed = np.linspace(-0.3, 0.7, nworld * m.nv, dtype=np.float32).reshape(nworld, m.nv)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
     for name in fields:
-      getattr(m, name).grad.fill_(0.125)
+      vars(m)[name].grad.fill_(0.125)
     tape.backward(grads={out.qvel: wp.array(seed)})
-    parameters = {name: getattr(m, name).numpy().astype(float) for name in fields}
+    parameters = {name: vars(m)[name].numpy().astype(float) for name in fields}
+
+    next_qvel = out.qvel.numpy()
 
     def reference(check_forward=False):
       loss = 0.0
@@ -540,7 +620,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
         mujoco.mj_step(mjm, native)
         self.assertGreater(native.nefc, 0)
         if check_forward:
-          np.testing.assert_allclose(out.qvel.numpy()[world], native.qvel, rtol=5e-5 if contact else 1e-5, atol=1e-5)
+          np.testing.assert_allclose(next_qvel[world], native.qvel, rtol=5e-5 if contact else 1e-5, atol=1e-5)
         loss += seed[world] @ native.qvel
       return loss
 
@@ -556,7 +636,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
         parameters[name][index] = original
         expected[index] = (values[1] - values[0]) / 2e-6
       self.assertGreater(np.linalg.norm(expected), 1e-7, msg=name)
-      np.testing.assert_allclose(getattr(m, name).grad.numpy() - 0.125, expected, rtol=2e-4, atol=1e-5, err_msg=name)
+      np.testing.assert_allclose(vars(m)[name].grad.numpy() - 0.125, expected, rtol=2e-4, atol=1e-5, err_msg=name)
 
   @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"), separate=(False, True))
   def test_contact_chains(self, nworld, cone, separate):
@@ -606,7 +686,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     bc = io_bwd.create_context(m, d)
     io_bwd.reset(m, bc)
     state = io_bwd.solver_data(d, bc)
-    solver_bwd.prepare_rows(m, state, bc)
+    solver_bwd._prepare_rows(m, state, bc)
     seed = rng.normal(size=d.qvel.shape).astype(np.float32)
     bc.lam.assign(seed)
     constraint_bwd.constraint_backward(m, state, bc)
@@ -644,7 +724,10 @@ class ConstraintAdjointTest(parameterized.TestCase):
         <option timestep=".004" cone="{cone}" integrator="{integrator}" iterations="40" tolerance="1e-12"/>
         <worldbody>
           <geom type="plane" size="1 1 .1"/>
-          <body pos="0 0 .095"><freejoint/><geom size=".1" mass=".5"/></body>
+          <body pos="0 0 .095">
+            <freejoint/>
+            <geom size=".1" mass=".5"/>
+          </body>
         </worldbody>
       </mujoco>
       """,
@@ -720,7 +803,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     mjw.forward(m, d)
     bc = io_bwd.create_context(m, d)
     state = io_bwd.solver_data(d, bc)
-    solver_bwd.prepare_rows(m, state, bc)
+    solver_bwd._prepare_rows(m, state, bc)
     seed = np.random.default_rng(5).normal(size=d.qvel.shape).astype(np.float32)
     bc.lam.assign(seed)
     io_bwd.reset(m, bc)
@@ -744,11 +827,19 @@ class ConstraintAdjointTest(parameterized.TestCase):
     nworld=(1, 2),
     cone=("pyramidal", "elliptic"),
     integrator=("Euler", "implicitfast"),
-    jacobian=("sparse", "dense"),
-    compact=(False, True),
+    storage=(
+      ("sparse", "full"),
+      ("sparse", "compact"),
+      ("sparse", "replay"),
+      ("sparse", "retain_dynamics"),
+      ("dense", "full"),
+      ("dense", "replay"),
+      ("dense", "retain_dynamics"),
+    ),
   )
-  def test_contact_rollout(self, nworld, cone, integrator, jacobian, compact):
+  def test_contact_rollout(self, nworld, cone, integrator, storage):
     """Differentiate a held servo and loaded sliding contact across four substeps."""
+    jacobian, layout = storage
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -758,12 +849,14 @@ class ConstraintAdjointTest(parameterized.TestCase):
           <geom type="plane" size="1 1 .1" friction=".6 .005 .0001"/>
           <body pos="0 0 .096">
             <joint name="x" type="slide" axis="1 0 0" damping=".2"/>
-            <joint type="slide" axis="0 0 1" damping=".3" stiffness=".4"/>
-            <geom type="sphere" size=".1" mass=".5" friction=".5 .005 .0001"/>
+            <joint type="slide" damping=".3" stiffness=".4"/>
+            <geom size=".1" mass=".5" friction=".5 .005 .0001"/>
             <site pos="0 0 .1"/>
           </body>
         </worldbody>
-        <actuator><position joint="x" kp="12" kv=".7"/></actuator>
+        <actuator>
+          <position joint="x" kp="12" kv=".7"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,
@@ -778,26 +871,70 @@ class ConstraintAdjointTest(parameterized.TestCase):
       a.assign(v.copy())
     seed = np.array([[0.13, -0.27, 0.19, 0.38], [-0.11, 0.18, -0.21, 0.08]], np.float32)[:nworld]
     states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=16) for _ in range(4)]
-    if compact:
-      # The third step overwrites the first step's contacts, rows and mass matrix.
-      states[3] = dataclasses.replace(states[1], **{k: vars(states[3])[k] for k in BackwardFields.STEP_SAVED})
+    share_jacobian = layout == "compact" and solver_bwd.use_tiled_solve(m, d)
+    if share_jacobian:
+      # Exercise the same partial storage as a compact rollout, including contact scratch.
+      fields, rows, contacts = io_bwd.compact_fields(m, forward_bwd._model_info(m))
+
+      def keep(work, current, names):
+        return dataclasses.replace(work, **{k: getattr(current, k) for k in names})
+
+      first, third = states[1], states[3]
+      states[3] = dataclasses.replace(
+        keep(first, third, fields),
+        efc=keep(first.efc, third.efc, rows),
+        contact=keep(first.contact, third.contact, contacts),
+      )
+    elif layout in ("replay", "retain_dynamics"):
+      # Steps one and three reuse the constraint workspace. Retaining dynamics
+      # skips the corresponding forward stages when reconstructing the rows.
+      fields = BackwardFields.STEP_SAVED
+      if layout == "retain_dynamics":
+        fields += (*BackwardFields.STEP_OPTIONAL, "contact")
+      states[3] = dataclasses.replace(states[1], **{name: getattr(states[3], name) for name in fields})
     for out in states[1:]:
-      if jacobian == "sparse":
+      if jacobian == "sparse" and layout != "compact":
         out.ctrl = d.ctrl
         out.qfrc_applied = d.qfrc_applied
         out.xfrc_applied = d.xfrc_applied
     with wp.Tape() as tape:
       for src, dst in zip(states, states[1:]):
         mjw.step(m, src, dst)
+      if layout == "compact":
+        contexts = set()
+        for index, step in diff.recorded_states(tape):
+          contexts.add(id(step.context))
+          self.assertFalse(step.replay_poses)
+          self.assertEqual(step.compact, share_jacobian and index in (0, 2))
+        self.assertLen(contexts, 1)
       mjw.fwd_kinematics(m, states[-1])
     d = states[-1]
     self.assertEqual(int(d.nacon.numpy()[0]), nworld)
     grads = {a: wp.array(x.copy()) for a, x in zip((d.qpos, d.qvel), np.split(seed, 2, axis=1))}
     tape.backward(grads=grads)
     actual = np.column_stack([a.grad.numpy() for a in inputs])
-    if compact:
-      tape.zero()
-      tape.backward(grads=grads)
+    if layout != "full":
+      if share_jacobian:
+        # Append an unseeded step sharing the entire constraint workspace of
+        # step one. Its replay must remember the scratch overwritten by step three.
+        extra = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=16)
+        fields = (*BackwardFields.STEP_SAVED, *BackwardFields.STEP_OPTIONAL, "contact")
+        with tape:
+          mjw.step(m, d, keep(states[1], extra, fields))
+        first = next(step for index, step in diff.recorded_states(tape) if index == 0)
+        self.assertFalse(first.compact)
+        self.assertIn("geom_xpos", first.shared_fields)
+        states[1].contact.solref.fill_(wp.vec2(wp.nan))
+      for a in inputs:
+        a.grad.fill_(wp.inf)
+      if d.qpos.device.is_cuda:
+        with wp.ScopedCapture() as capture:
+          tape.zero()
+          tape.backward(grads=grads)
+        wp.capture_launch(capture.graph)
+      else:
+        tape.zero()
+        tape.backward(grads=grads)
       np.testing.assert_allclose(np.column_stack([a.grad.numpy() for a in inputs]), actual, rtol=1e-5, atol=1e-6)
     result = np.column_stack([d.qpos.numpy(), d.qvel.numpy()])
 

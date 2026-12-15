@@ -53,10 +53,12 @@ def _adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   half_dt = 0.5 * dt
   speed = wp.length(v)
   x = half_dt * speed
-  s = half_dt * _sinc(x)
-  r = wp.quat(wp.cos(x), s * v[0], s * v[1], s * v[2])
+  sinc, cos = _sinc(x), wp.cos(x)
+  s = half_dt * sinc
+  r = wp.quat(cos, s * v[0], s * v[1], s * v[2])
   # sqrt is only evaluated here, not differentiated; nq2 == 0 was handled above.
-  qn = q / wp.sqrt(nq2)
+  nq = wp.sqrt(nq2)
+  qn = q / nq
   u = math.mul_quat(qn, r)
   nu = wp.length(u)
   out = u / nu
@@ -66,14 +68,15 @@ def _adj_quat_integrate(q: wp.quat, v: wp.vec3, dt: float, adj_ret: wp.quat):
   qn_bar = math.mul_quat(u_bar, math.quat_inv(r))
   r_bar = math.mul_quat(math.quat_inv(qn), u_bar)
   # qn = normalize(q)
-  q_bar = (qn_bar - qn * wp.dot(qn, qn_bar)) / wp.sqrt(nq2)
+  q_bar = (qn_bar - qn * wp.dot(qn, qn_bar)) / nq
   # r's x-chain collapses to smooth even functions of x times v (no v/|v| left):
   # d(cos x)/dv = -sinc(x)*(dt/2)^2*v, d((dt/2)sinc(x))/dv = (dt/2)^3*(sinc'(x)/x)*v
   rv_bar = wp.vec3(r_bar[1], r_bar[2], r_bar[3])
-  coef = half_dt * half_dt * (-r_bar[0] * _sinc(x) + half_dt * wp.dot(v, rv_bar) * _dsinc_x(x))
+  projection = wp.dot(v, rv_bar)
+  coef = half_dt * half_dt * (-r_bar[0] * sinc + half_dt * projection * _dsinc_x(x))
   wp.adjoint[q] += q_bar
   wp.adjoint[v] += s * rv_bar + coef * v
-  wp.adjoint[dt] += 0.5 * (wp.cos(x) * wp.dot(v, rv_bar) - speed * wp.sin(x) * r_bar[0])
+  wp.adjoint[dt] += 0.5 * (cos * projection - speed * wp.sin(x) * r_bar[0])
 
 
 @wp.func_grad(math.quat_to_vel)

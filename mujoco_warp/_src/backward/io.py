@@ -146,7 +146,10 @@ def _step_buffers(d: Data, *, source: Data | None = None):
       if not isinstance(array, wp.array) or not array.size:
         continue
       if source is not None and name in BackwardFields.USER and array is vars(source)[name]:
-        continue  # Held inputs are read through source but never written.
+        continue  # Shared inputs are read-only. copy_state_step checks control callbacks.
+      # Contact and constraint arrays can have the same field name.
+      if obj is d.contact:
+        name = "contact." + name
       yield (*diff.array_bounds(array), name, array)
 
 
@@ -176,7 +179,7 @@ def _validate_step_output(d: Data, d_out: Data):
     if dst.device != src.device or dst.shape != src.shape or dst.dtype != src.dtype:
       raise ValueError(f"step requires matching {name} arrays")
   overlap = _step_overlap(d, d_out, _step_buffers(d))
-  if overlap in ("M", "J", "dist"):
+  if overlap in ("M", "J", "contact.dist"):
     raise ValueError("step requires distinct dynamics and contact buffers")
   if overlap:
     raise ValueError(f"step requires distinct {overlap} buffers")
@@ -185,6 +188,8 @@ def _validate_step_output(d: Data, d_out: Data):
 def copy_state_step(m: Model, d: Data, d_out: Data):
   """Copy step inputs and any cached values that the forward pass may leave unchanged."""
   _validate_step_output(d, d_out)
+  if d.ctrl is d_out.ctrl and d.ctrl.size and m.callback.control and not (m.opt.disableflags & DisableBit.ACTUATION):
+    raise ValueError("step requires distinct ctrl buffers when a control callback is enabled")
   inputs = [vars(d)[name] for name in BackwardFields.STATE]
   outputs = [vars(d_out)[name] for name in BackwardFields.STATE]
   width = max(1, m.nq, m.nv, m.na)
@@ -274,10 +279,6 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
       bc.adj_contact_pos = _empty(d.contact.pos)
       bc.adj_contact_frame = _empty(d.contact.frame)
       bc.adj_efc_pos = _empty(d.efc.pos)
-    for name in BackwardFields.CONSTRAINT_ROW:
-      param = vars(m)[name]
-      if param.requires_grad:
-        vars(bc)["res_" + name] = _empty(param)
   else:
     bc.lam = _empty(d.qvel)
 
@@ -405,14 +406,13 @@ def solver_data(d: Data, bc: BackwardContext) -> Data:
   return dataclasses.replace(d, efc=efc)
 
 
-def get_context(
+def _get_context(
   m: Model,
   d: Data,
   model_info: ModelInfo | None,
   previous: Iterable[BackwardContext],
 ) -> BackwardContext:
   """Reuse scratch from an earlier step on this tape with the same layout."""
-  row_params = (vars(m)[name] for name in BackwardFields.CONSTRAINT_ROW)
   key = (
     id(m),
     m.body_parentid,
@@ -432,7 +432,7 @@ def get_context(
     m.opt.enableflags,
     m.opt.deterministic,
     m.opt.ccd_iterations,
-    tuple((a.shape, a.requires_grad) for a in (*smooth_bwd.inertial_parameters(m), *row_params)),
+    tuple((a.shape, a.requires_grad) for a in smooth_bwd.inertial_parameters(m)),
   )
   for bc in previous:
     if bc.layout == key:
@@ -447,9 +447,79 @@ def get_context(
 _STEP_RECORDINGS = weakref.WeakKeyDictionary()
 
 
-def _step_workspace(buffers):
-  """Return the intermediate buffers that backward can reconstruct."""
-  return tuple(b for b in buffers if b[2] not in BackwardFields.STEP_SAVED)
+def compact_fields(m: Model, info: ModelInfo) -> tuple[set[str], tuple[str, ...], tuple[str, ...]]:
+  """Select the Data, constraint and contact fields used by a compact step."""
+  fields = set(BackwardFields.STEP_SAVED + BackwardFields.DYNAMICS_SAVED)
+  if m.body_freeadr.size and m.opt.integrator == IntegratorType.IMPLICITFAST:
+    fields.add("crb")
+  if info.actuator is None:
+    fields.update(BackwardFields.TRANSMISSION)
+  else:
+    fields.remove("actuator_velocity")
+  if m.nmocap or collision_convex_bwd.convex_pairs(m):
+    fields.update(("geom_xpos", "geom_xquat"))
+  if m.ntendon:
+    fields.update(BackwardFields.ATTACHMENT_SAVED)
+    fields.update(BackwardFields.TENDON_SCRATCH)
+    fields.update(("geom_xpos", "geom_xquat", "ten_velocity"))
+  fused = smooth_bwd.use_fused_rne(m, info)
+  if not fused:
+    fields.add("cdof_dot")
+  if not fused or any(a.requires_grad for a in smooth_bwd.inertial_parameters(m)):
+    fields.update(("xipos", "xiquat", "cinert"))
+  return fields, BackwardFields.CONSTRAINT_SAVED, BackwardFields.CONTACT_SAVED
+
+
+def _shared_workspace(m: Model, d: Data, d_out: Data, context: BackwardContext, previous: list[SavedStep]) -> frozenset[str]:
+  """Identify reused intermediates before this step overwrites any of them."""
+  if not previous:
+    return frozenset()
+  # Complete workspace reuse needs dynamics replay. A compact tape can
+  # instead share scratch while keeping every input to the step VJP.
+  fields, rows, contacts = compact_fields(m, context.model_info)
+  retained = fields.union(rows, ("contact." + name for name in contacts))
+  workspace = set()
+  required = set()
+  outputs = tuple(_step_buffers(d_out))
+  for buffer in outputs:
+    name = buffer[2]
+    if name in BackwardFields.STEP_SAVED:
+      if name in fields:
+        continue
+    elif name not in BackwardFields.STEP_OPTIONAL and not name.startswith("contact."):
+      required.add(buffer)
+    workspace.add(buffer)
+  # Only earlier buffers within the output address range need an exact overlap check.
+  start = min((buf[0] for buf in outputs), default=0)
+  end = max((buf[1] for buf in outputs), default=0)
+  protected = set()
+  shared = {}
+  for step in previous:
+    buffers = itertools.chain(step.in_buffers, step.out_buffers)
+    protected.update(buf for buf in buffers if buf[0] < end and buf[1] > start)
+    if step.context is context:
+      common = workspace.intersection(step.out_buffers)
+      if required <= common:
+        shared[step] = common
+      elif (
+        common and not (m.nflex or m.eq_ten_adr.size or m.tendon_limited_adr.size) and solver_bwd.use_tiled_solve(step.m, d_out)
+      ):
+        # The tiled reconstruction handles rigid contacts, joint rows and tendon friction.
+        names = {buf[2] for buf in common}
+        if names.issuperset(BackwardFields.STEP_JACOBIAN) and names.isdisjoint(retained):
+          shared[step] = common
+  for common in shared.values():
+    protected.difference_update(common)
+  if _step_overlap(d, d_out, protected):
+    raise ValueError("step must preserve earlier states on the tape")
+
+  # A second backward pass must also reconstruct the last user of each workspace.
+  fields = set()
+  for step, common in shared.items():
+    names = {name for _, _, name, _ in common}
+    step.shared_fields |= names
+    fields.update(names)
+  return frozenset(fields)
 
 
 def save_step_inputs(
@@ -457,29 +527,10 @@ def save_step_inputs(
 ) -> SavedStep:
   """Check the output before promoting gradients and retain the input bindings."""
   previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, (SavedStep, SavedFwdKinematics))]
-  context = get_context(m, d, info, (step.context for step in previous))
-  shared = []
-  if previous:
-    # Nonadjacent steps may reuse a complete workspace. Keep partial aliases,
-    # overlapping views and every step's saved fields protected.
-    workspace = _step_workspace(_step_buffers(d_out))
-    protected = set()
-    for step in previous:
-      if not isinstance(step, SavedStep):
-        continue
-      protected.update(step.in_buffers)
-      protected.update(step.out_buffers)
-      if step.context is context and workspace == _step_workspace(step.out_buffers):
-        shared.append(step)
-    if shared:
-      protected.difference_update(workspace)
-    if _step_overlap(d, d_out, protected):
-      raise ValueError("step must preserve earlier states on the tape")
+  context = _get_context(m, d, info, (state.context for state in previous))
   _validate_step_output(d, d_out)
+  shared_fields = _shared_workspace(m, d, d_out, context, [s for s in previous if isinstance(s, SavedStep)])
 
-  # Rebuild all users, including the last, so the same tape can run backward again.
-  for step in shared:
-    step.replay_dynamics = True
   # The scratch layout depends on the parameters requested at record time.
   parameters = (vars(m)[name] for name in model_fields)
   return SavedStep(
@@ -489,7 +540,7 @@ def save_step_inputs(
     context=context,
     integration=SavedIntegration(qacc_step=d_out.qacc),
     inactive=tuple(a for a in parameters if not a.requires_grad),
-    replay_dynamics=bool(shared),
+    shared_fields=shared_fields,
   )
 
 
@@ -542,7 +593,7 @@ def _save_poses(fk: SavedFwdKinematics):
 def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data) -> SavedFwdKinematics:
   """Preserve earlier poses before a refresh overwrites them."""
   previous = (s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedFwdKinematics, SavedStep)))
-  bc = get_context(m, d, None, previous)
+  bc = _get_context(m, d, None, previous)
   fk = SavedFwdKinematics(m=diff.snapshot(m), d_out=diff.snapshot(d), context=bc)
   for index, state in diff.recorded_states(tape):
     if not isinstance(state, (SavedFwdKinematics, SavedStep)):

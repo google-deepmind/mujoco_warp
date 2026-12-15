@@ -152,7 +152,7 @@ def _register(fn, backward=None, **rule):
   """Wraps `fn` like an API function and registers its rule."""
   assert fn.__name__ not in _API_RULES, f"{fn.__name__} would replace an API function."
   wrapped = diff._wrap(fn)
-  diff.register_backward(fn, backward, **rule)
+  diff.register_adjoint(fn, backward, **rule)
   return wrapped
 
 
@@ -265,7 +265,7 @@ class DiffApiTest(parameterized.TestCase):
 
     call = diff._wrap(update)
 
-    @diff.register_backward("update", in_fields=("qpos",), record=record)
+    @diff.register_adjoint("update", in_fields=("qpos",), record=record)
     def backward(state):
       self.assertIsNone(wp_context.runtime.tape)
       events.append((state["before"].numpy()[0, 0], state["after"].numpy()[0, 0]))
@@ -471,7 +471,7 @@ class DiffApiTest(parameterized.TestCase):
 
     # Taped and untaped wrapped calls produce bitwise-identical forward outputs to unwrapped calls:
     fields = ("qpos", "qvel", "qacc")
-    diff.register_backward("step", lambda *args: None, in_fields=("qpos", "qvel", "qfrc_applied"), out_fields=fields)
+    diff.register_adjoint("step", lambda *args: None, in_fields=("qpos", "qvel", "qfrc_applied"), out_fields=fields)
 
     def run_step(fn, taped: bool) -> tuple[bytes, ...]:
       m = mjw.put_model(self.mjm)
@@ -593,7 +593,7 @@ class DiffApiTest(parameterized.TestCase):
     # Functions without a rule raise under a tape before reading their arguments:
     self._assert_not_supported(f"'{fn_name}' is not supported", vars(mjw)[fn_name])
 
-  def test_register_backward(self):
+  def test_register_adjoint(self):
     def bwd(*args, **kwargs):
       pass
 
@@ -602,20 +602,20 @@ class DiffApiTest(parameterized.TestCase):
 
     # Rules register by name or function (wrapped or not), and out_fields defaults to in_fields:
     rule = {"in_fields": ["qpos", "efc.pos"], "model_fields": ["opt.gravity"], "supported": supported}
-    self.assertIs(diff.register_backward("step", bwd, **rule), bwd)
-    expected = diff.BackwardRule(bwd, ("qpos", "efc.pos"), ("qpos", "efc.pos"), ("opt.gravity",), supported=supported)
+    self.assertIs(diff.register_adjoint("step", bwd, **rule), bwd)
+    expected = diff.AdjointRule(bwd, ("qpos", "efc.pos"), ("qpos", "efc.pos"), ("opt.gravity",), supported=supported)
     self.assertEqual(diff.RULES["step"], expected)
 
-    diff.register_backward("step", bwd, in_fields=("qpos",), out_fields=())
-    self.assertEqual(diff.RULES["step"], diff.BackwardRule(bwd, ("qpos",)))
+    diff.register_adjoint("step", bwd, in_fields=("qpos",), out_fields=())
+    self.assertEqual(diff.RULES["step"], diff.AdjointRule(bwd, ("qpos",)))
 
     for fn in (mjw.step, mjw.step.__wrapped__):
-      diff.register_backward(fn, bwd, in_fields=("qvel",))
-      self.assertEqual(diff.RULES["step"], diff.BackwardRule(bwd, ("qvel",), ("qvel",)))
+      diff.register_adjoint(fn, bwd, in_fields=("qvel",))
+      self.assertEqual(diff.RULES["step"], diff.AdjointRule(bwd, ("qvel",), ("qvel",)))
 
     # Without a backward, a native rule is registered and a decorator is returned:
-    decorator = diff.register_backward("kinematics", in_fields=("qpos",))
-    self.assertEqual(diff.RULES["kinematics"], diff.BackwardRule(None, ("qpos",), ("qpos",)))
+    decorator = diff.register_adjoint("kinematics", in_fields=("qpos",))
+    self.assertEqual(diff.RULES["kinematics"], diff.AdjointRule(None, ("qpos",), ("qpos",)))
     self.assertIs(decorator(bwd), bwd)
     self.assertIs(diff.RULES["kinematics"].backward, bwd)
 
@@ -638,7 +638,7 @@ class DiffApiTest(parameterized.TestCase):
       ("step", {"array_args": ("unknown",)}, "Invalid array_args"),
     ):
       with self.assertRaisesRegex(ValueError, msg):
-        diff.register_backward(target, bwd, **invalid)
+        diff.register_adjoint(target, bwd, **invalid)
     self.assertIs(diff.RULES["step"], prev)
 
   @parameterized.parameters(*((cls, p) for cls, paths in diff._FIELDS.items() for p in paths))
@@ -769,7 +769,7 @@ class DiffApiTest(parameterized.TestCase):
     self.assertIn(self.d.qpos, tape.gradients)
 
     # Re-registering keeps promoted gradients, and arrays no longer in array_args then raise:
-    diff.register_backward(scale, scale_bwd, array_args=("x",))
+    diff.register_adjoint(scale, scale_bwd, array_args=("x",))
     self.assertTrue(y.requires_grad)
     self._assert_not_supported("'scale' with array argument 'y'", wrapped, self.m, self.d, x, y)
 
@@ -878,7 +878,7 @@ class DiffApiTest(parameterized.TestCase):
 
     # A rule with only integer and empty fields tracks no arrays, even when the user enables
     # gradients on an empty field, and still runs its backward:
-    diff.register_backward(promote_roles, lambda *args, **kwargs: calls.append(1), in_fields=("nefc", "ten_length"))
+    diff.register_adjoint(promote_roles, lambda *args, **kwargs: calls.append(1), in_fields=("nefc", "ten_length"))
     with _requires_grad(self.d.ten_length), wp.Tape() as tape:
       wrapped(self.m, self.d, self.rc, wp.zeros((1, 1)))
     self.assertEmpty(tape.gradients)
@@ -927,9 +927,9 @@ class DiffApiTest(parameterized.TestCase):
     # API functions called by a forward are recorded as part of it, ignoring their own rules: a
     # native rule raises because their kernels have no adjoints, and a custom rule differentiates
     # them with its backward:
-    diff.register_backward("kinematics", lambda *args: None, in_fields=("qpos",))
+    diff.register_adjoint("kinematics", lambda *args: None, in_fields=("qpos",))
     self._assert_not_supported("'deps' requires a backward rule", wrapped, self.m, self.d, self.rc, "nested")
-    diff.register_backward(deps, lambda *args: None, in_fields=("qpos",), out_fields=("qacc",), render_fields=("upper",))
+    diff.register_adjoint(deps, lambda *args: None, in_fields=("qpos",), out_fields=("qacc",), render_fields=("upper",))
     with wp.Tape() as tape:
       wrapped(self.m, self.d, self.rc, "nested")
     self.assertLen(tape.launches, 1)
@@ -937,7 +937,7 @@ class DiffApiTest(parameterized.TestCase):
     # API functions whose kernels read promoted fields (here qvel and qacc) their rule does not
     # list raise, even when a runtime flag leaves the kernel argument unused:
     for name, in_f, missing in (("com_vel", (), "qvel"), ("fwd_velocity", ("qpos", "qvel"), "qacc")):
-      diff.register_backward(name, lambda *args: None, in_fields=in_f)
+      diff.register_adjoint(name, lambda *args: None, in_fields=in_f)
       self._assert_not_supported(f"it accesses Data field '{missing}'", vars(mjw)[name], self.m, self.d)
 
   def test_native_rule(self):
@@ -974,7 +974,7 @@ class DiffApiTest(parameterized.TestCase):
       np.testing.assert_allclose(d0.qvel.grad.numpy(), 1.0)
 
     # API kernels are compiled with enable_backward=False, so native rules for API functions raise:
-    diff.register_backward("kinematics", in_fields=("qpos",), out_fields=("xpos",))
+    diff.register_adjoint("kinematics", in_fields=("qpos",), out_fields=("xpos",))
     self._assert_not_supported("'kinematics' requires a backward rule", mjw.kinematics, self.m, self.d)
 
   @parameterized.product(nworld=(1, 2), mode=("in_place", "out_of_place", "native"))
@@ -1076,7 +1076,7 @@ class DiffApiTest(parameterized.TestCase):
     # The step backward is the _leaf_step adjoint: qpos.grad = 2 g, qvel.grad = 0.5 g, and
     # body_mass.grad = 3 g for output gradient g; forward and sensors contribute nothing. Rules list
     # the promoted fields they overwrite (forward recomputes efc.pos from step):
-    diff.register_backward(
+    diff.register_adjoint(
       "step",
       _leaf_step_bwd,
       in_fields=("qpos", "qvel", "ctrl"),
@@ -1089,18 +1089,18 @@ class DiffApiTest(parameterized.TestCase):
       ("sensor_vel", ("qvel", "site_xpos"), ("sensordata",)),
       ("sensor_acc", ("qacc", "qvel", "site_xpos"), ("sensordata",)),
     ):
-      diff.register_backward(name, lambda *args: None, in_fields=in_f, out_fields=out_f, model_fields=("body_mass",))
+      diff.register_adjoint(name, lambda *args: None, in_fields=in_f, out_fields=out_f, model_fields=("body_mass",))
 
     # The fwd_kinematics backward adds the mean site_xpos gradient to qpos.grad, and can call
     # API functions because backward functions run untaped:
-    @diff.register_backward("fwd_kinematics", in_fields=("qpos",), out_fields=("site_xpos",), model_fields=("body_mass",))
+    @diff.register_adjoint("fwd_kinematics", in_fields=("qpos",), out_fields=("site_xpos",), model_fields=("body_mass",))
     def _fk_bwd(m_arg, d_arg):
       mjw.kinematics(m_arg, d_arg)
       wp.launch(_fk_bwd_kernel, dim=nworld, inputs=[d_arg.site_xpos.grad], outputs=[d_arg.qpos.grad])
       d_arg.site_xpos.grad.zero_()
 
     depth_seeds = []
-    diff.register_backward(
+    diff.register_adjoint(
       "render",
       lambda m_arg, d_arg, rc_arg: depth_seeds.append(rc_arg.depth_data.grad.numpy().sum()),
       render_fields=("depth_data",),
@@ -1183,7 +1183,7 @@ class DiffApiTest(parameterized.TestCase):
 
     # Custom rules suppress verify_autograd_array_access during their internal forward launches:
     wp.config.verify_autograd_array_access = True
-    diff.register_backward("step", _leaf_step_bwd, in_fields=("qpos", "qvel"))
+    diff.register_adjoint("step", _leaf_step_bwd, in_fields=("qpos", "qvel"))
     with wp.Tape() as tape:
       mjw.step(self.m, self.d)
     wp.config.verify_autograd_array_access = False
@@ -1213,7 +1213,7 @@ class DiffApiTest(parameterized.TestCase):
 
     # The inertia matrix is symmetric, so vec.grad += M res.grad; res is overwritten, so its
     # gradient is consumed:
-    @diff.register_backward(mjw.mul_m, array_args=("res", "vec"), model_fields=("body_mass",))
+    @diff.register_adjoint(mjw.mul_m, array_args=("res", "vec"), model_fields=("body_mass",))
     def mul_m_bwd(m_arg, d_arg, res_arg, vec_arg, skip=None, M=None):
       m_res_grad = wp.zeros(vec_arg.shape, dtype=float)
       mjw.mul_m(m_arg, d_arg, m_res_grad, res_arg.grad)

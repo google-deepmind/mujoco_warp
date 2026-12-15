@@ -25,6 +25,8 @@ import weakref
 import numpy as np
 import warp as wp
 
+from mujoco_warp._src import collision_driver
+from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import diff
 from mujoco_warp._src import forward
@@ -233,7 +235,7 @@ def _rotation_contract(q: wp.quat, v: wp.vec3, dt: float, seed: wp.quat):
 
 
 @cache_kernel
-def _advance_block(nv: int, nC: int):
+def _advance_block(nv: int, nC: int, saved_diagonal: bool = False, free_then_scalar: bool = False):
   """Reverse the state update and the velocity solve within one warp."""
   lanes = 32
   diagonal = nC == nv
@@ -244,7 +246,8 @@ def _advance_block(nv: int, nC: int):
   @wp.kernel(
     module="unique",
     enable_backward=False,
-    cuda_max_registers=128,
+    grid_stride=False,
+    **util_bwd.register_limit(128),
     module_options={"max_unroll": 32 if bordered else 16},
   )
   def kernel(
@@ -285,24 +288,40 @@ def _advance_block(nv: int, nC: int):
     dt = opt_timestep[w % opt_timestep.shape[0]]
     if wp.static(not diagonal):
       matrix = wp.tile_zeros((nv, nv), dtype=float, storage="shared")
-      scatter(M_colind, M_hinit_i, Q, w, lane, matrix)
+      if wp.static(saved_diagonal):
+        scatter(M_colind, M_hinit_i, M_in, w, lane, matrix)
+        for it in range(wp.static((nv + lanes - 1) // lanes)):
+          i = lane + it * wp.static(lanes)
+          qii = Q[w, wp.min(i, wp.static(nv - 1))]
+          wp.tile_scatter_masked(matrix, i, i, qii, i < wp.static(nv))
+      else:
+        scatter(M_colind, M_hinit_i, Q, w, lane, matrix)
 
     # Reverse q' = integrate(q, v', dt), then v' = v + dt * a_int.
     # Each lane owns a DOF, even across a quaternion that straddles a warp.
     rhs = wp.tile_empty(shape=(nv,), dtype=float, storage="shared")
+    velocity_seed = wp.vec2()
     for it in range(wp.static((nv + lanes - 1) // lanes)):
       i = lane + it * wp.static(lanes)
       value = float(0.0)
       if i < wp.static(nv):
-        j = dof_jntid[i]
-        kind = jnt_type[j]
-        q = jnt_qposadr[j]
-        start = jnt_dofadr[j]
-        dv = qvel_grad[w, i]
-        if kind == JointType.BALL or (kind == JointType.FREE and i >= start + 3):
-          if kind == JointType.FREE:
+        if wp.static(free_then_scalar):
+          # The leading free joint has four quaternion coordinates. Every
+          # later joint is scalar and lies one slot past its DOF in qpos.
+          rotating = i >= 3 and i < 6
+          start = wp.where(rotating, 3, i)
+          q = start + int(i >= 6)
+        else:
+          j = dof_jntid[i]
+          kind = jnt_type[j]
+          q = jnt_qposadr[j]
+          start = jnt_dofadr[j]
+          rotating = kind == JointType.BALL or (kind == JointType.FREE and i >= start + 3)
+          if rotating and kind == JointType.FREE:
             q += 3
             start += 3
+        dv = qvel_grad[w, i]
+        if rotating:
           rot = wp.quat(qpos_in[w, q], qpos_in[w, q + 1], qpos_in[w, q + 2], qpos_in[w, q + 3])
           seed = wp.quat(qpos_grad[w, q], qpos_grad[w, q + 1], qpos_grad[w, q + 2], qpos_grad[w, q + 3])
           angular = wp.vec3()
@@ -321,6 +340,7 @@ def _advance_block(nv: int, nC: int):
           res_qpos_out[w, k] = 0.0
           dv += dt * g
         adj_qvel_out[w, i] = dv
+        velocity_seed[it] = dv
         res_qvel_out[w, i] = 0.0
         delta_out[w, i] = qacc_in[w, i] - qacc_step_in[w, i]
         value = dt * dv
@@ -348,7 +368,7 @@ def _advance_block(nv: int, nC: int):
         # When damping dominates inertia by more than three bits, the subtraction
         # loses precision. Gather that row of M directly from the forward layout.
         mass = M_in[w, diag]
-        shift = Q[w, diag] - mass
+        shift = Q[w, i if wp.static(saved_diagonal) else diag] - mass
         if unconstrained:
           # H = M. Add Ma_bar directly to lambda after solving for the direct seed.
           qacc_bar = float(0.0)
@@ -360,7 +380,7 @@ def _advance_block(nv: int, nC: int):
             col, adr = support.mul_m_indices(M_mulm_entry[k])
             qacc_bar += M_in[w, adr] * rhs[col]
         else:
-          qacc_bar = dt * adj_qvel_out[w, i] - shift * Ma_bar
+          qacc_bar = dt * velocity_seed[it] - shift * Ma_bar
         hessian_rhs_out[w, i] = qacc_bar + qacc_grad_out[w, i]
         qacc_grad_out[w, i] = 0.0
 
@@ -390,11 +410,11 @@ def _can_tile_advance(m: Model, d: Data, integration: SavedIntegration):
   # select the forward solver for each block, including signed scalar divides.
   return (
     d.qpos.device.is_cuda
-    and 0 < m.nv <= 40
+    and 0 < m.nv <= solver_bwd.MAX_TILED_NV
     and (m.nC == m.nv or m.qLD_block_total == m.Minv_block_total)
     and integration.Q is not None
     and integration.free_block is None
-    and not m.ntendon
+    and not (m.ntendon or m.nflex)
   )
 
 
@@ -411,8 +431,9 @@ def _integration_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContex
   nworld, nv = d_bwd.nworld, m.nv
   qacc_step = integration.qacc_step
   if _can_tile_advance(m, d_bwd, integration):
+    free_then_scalar = bc.model_info is not None and bc.model_info.free_then_scalar
     wp.launch_tiled(
-      _advance_block(nv, m.nC),
+      _advance_block(nv, m.nC, m.nC != nv and integration.Q.shape[1] == nv, free_then_scalar),
       dim=nworld,
       block_dim=32,
       inputs=[
@@ -570,13 +591,13 @@ def _model_info(m: Model) -> ModelInfo:
           unsupported_parameters.add("body_ipos")
         if not np.isin(np.arange(adr + 3, row + 1), columns).all():
           unsupported_parameters.add("body_iquat")
+  jnt_type = m.jnt_type.numpy()
   if m.nu:
     trntype = m.actuator_trntype.numpy()
     gaintype = m.actuator_gaintype.numpy()
     biastype = m.actuator_biastype.numpy()
     dyntype = m.actuator_dyntype.numpy()
     stateful = m.actuator_actadr.numpy() >= 0
-    jnt_type = m.jnt_type.numpy()
     if not np.isin(trntype, (TrnType.JOINT, TrnType.TENDON)).all():
       reasons.append("actuator transmission other than joint or tendon")
     if (
@@ -588,12 +609,12 @@ def _model_info(m: Model) -> ModelInfo:
     if jnt_ids.size and np.any((jnt_type[jnt_ids] == JointType.FREE) | (jnt_type[jnt_ids] == JointType.BALL)):
       reasons.append("actuator on a FREE/BALL joint (quaternion-dependent transmission length)")
 
-    # A stateless affine servo has constant velocity slope between clamp
-    # boundaries. A one-to-one transmission lets the joint own all writes.
+    # Scalar transmissions read the live fixed or affine coefficients in the
+    # joint kernel. Muscle forces still need the general actuator derivative.
     if (
       m.na == 0
       and np.all(trntype == TrnType.JOINT)
-      and np.all(gaintype == GainType.FIXED)
+      and np.all(gaintype != GainType.MUSCLE)
       and np.all(biastype != BiasType.MUSCLE)
       and len(np.unique(jnt_ids)) == m.nu
     ):
@@ -609,8 +630,19 @@ def _model_info(m: Model) -> ModelInfo:
     raise NotImplementedError("unsupported model features: " + ", ".join(reasons))
 
   reference = weakref.ref(m, lambda _: _MODEL_CACHE.pop(key, None))
-  info = ModelInfo(reference, frozenset(unsupported_parameters), actuator)
-  info = smooth_bwd.rne_indices(m, info)
+  body_dofmask = None
+  if m.is_sparse and 0 < m.nv <= solver_bwd.MAX_TILED_NV:
+    # Put the last DOF in the low bit to match the sparse Jacobian's column order.
+    shifts = np.arange(m.nv, dtype=np.uint64)[::-1]
+    masks = m.body_isdofancestor.numpy()[:, : m.nv].astype(np.uint64) @ (np.uint64(1) << shifts)
+    body_dofmask = wp.array(masks, dtype=wp.uint64, device=m.body_parentid.device)
+  # The integration and Jacobian kernels need only the coordinate layout.
+  # Each later scalar joint adds one entry to both vectors, even in a separate tree.
+  free_then_scalar = bool(
+    m.njnt and jnt_type[0] == JointType.FREE and np.all(np.isin(jnt_type[1:], (JointType.HINGE, JointType.SLIDE)))
+  )
+  info = ModelInfo(reference, frozenset(unsupported_parameters), actuator, body_dofmask, free_then_scalar)
+  info = smooth_bwd.rne_indices(m, info, jnt_type)
   _MODEL_CACHE[key] = info
   return info
 
@@ -807,8 +839,36 @@ def _record_integrator(integrator: IntegratorType, _tape: wp.Tape | None, m: Mod
 
 # Checkpoint replay calls the integrator outside the tape to refresh values saved by step.
 # Pass record= directly. The decorator would treat the callback as the backward function.
-diff.register_backward("euler", record=functools.partial(_record_integrator, IntegratorType.EULER))
-diff.register_backward("implicit", record=functools.partial(_record_integrator, IntegratorType.IMPLICITFAST))
+diff.register_adjoint("euler", record=functools.partial(_record_integrator, IntegratorType.EULER))
+diff.register_adjoint("implicit", record=functools.partial(_record_integrator, IntegratorType.IMPLICITFAST))
+
+
+@wp.kernel(enable_backward=False)
+def _save_diagonal(
+  # Model:
+  M_rownnz: wp.array[int],
+  M_rowadr: wp.array[int],
+  # In:
+  Q: wp.array2d[float],
+  # Out:
+  diagonal_out: wp.array2d[float],
+):
+  w, i = wp.tid()
+  diagonal_out[w, i] = Q[w, M_rowadr[i] + M_rownnz[i] - 1]
+
+
+def _save_step_outputs(step: SavedStep):
+  """Keep only the distinct entries of the tiled velocity matrix."""
+  io_bwd.save_step_outputs(step)
+  m, d, integration = step.m, step.d_out, step.integration
+  if not step.compact or not _can_tile_advance(m, d, integration):
+    return
+  # With no tendons, fluid, or gyroscopic block, every supported force
+  # derivative is diagonal. Keep the actual diagonal including clamp effects.
+  if m.nC > m.nv and integration.Q is not d.M:
+    diagonal = wp.empty_like(d.qvel, requires_grad=False)
+    wp.launch(_save_diagonal, dim=diagonal.shape, inputs=[m.M_rownnz, m.M_rowadr, integration.Q], outputs=[diagonal])
+    integration.Q = diagonal
 
 
 def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = None) -> diff.Recording | None:
@@ -823,7 +883,7 @@ def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = N
       if reasons:
         raise NotImplementedError(", ".join(reasons))
     steps = (io_bwd.save_step_inputs(tape, m, d, d_out, _model_info(m), STEP_MODEL_FIELDS),)
-  return diff.Recording(steps, _step_callbacks, io_bwd.save_step_outputs)
+  return diff.Recording(steps, _step_callbacks, _save_step_outputs)
 
 
 def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
@@ -838,7 +898,7 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
   return diff.Recording((fk,), save_outputs=io_bwd.save_kinematics_outputs)
 
 
-@diff.register_backward(
+@diff.register_adjoint(
   "fwd_kinematics",
   in_fields=FWDKINEMATICS_IN_FIELDS,
   out_fields=FWDKINEMATICS_OUT_FIELDS,
@@ -851,8 +911,15 @@ def fwd_kinematics_backward(fk: SavedFwdKinematics):
   """Project body, site, tendon and flex output gradients at the recorded configuration."""
   m, d, bc = fk.m, fk.d_out, fk.context
   d_bwd = fk.d_bwd
-  if fk.previous_step and fk.previous_step.replay_dynamics and d_bwd is fk.d_out:
-    d_bwd = io_bwd.replay_kinematics(m, d, d_bwd, bc)
+  step = fk.previous_step
+  if step and d_bwd is d and step.shared_fields:
+    if m.ntendon or m.nflex:
+      # Attachment buffers can be shared even when the joint frames are retained.
+      d_bwd = io_bwd.replay_kinematics(m, d, d_bwd, bc)
+    elif not step.shared_fields.isdisjoint(BackwardFields.KINEMATICS_SAVED):
+      # A rigid pose VJP reads only body poses and joint frames.
+      d_bwd = io_bwd.kinematics_data(m, d, d_bwd, bc)
+      smooth.kinematics1(m, d_bwd)
   if not (m.ntendon or m.nflex):
     smooth_bwd.kinematics_backward(m, d, d, d_bwd)
     return
@@ -866,7 +933,45 @@ def fwd_kinematics_backward(fk: SavedFwdKinematics):
     wp.launch(util_bwd.accum_cols, dim=d.mocap_quat.shape, inputs=[bc.adj_mocap_quat], outputs=[d.mocap_quat.grad])
 
 
-@diff.register_backward(
+def _replay_dynamics(step: SavedStep) -> Data:
+  """Reconstruct the inputs to the step VJP when steps share forward workspaces."""
+  m, d, bc = step.m, step.d_bwd, step.context
+  shared = step.shared_fields
+  if step.replay_poses or not shared.isdisjoint(BackwardFields.KINEMATICS_SCRATCH) or m.ntendon or m.nflex:
+    d = io_bwd.replay_kinematics(m, step.d_out, d, bc)
+
+  # Inertia and velocity depend on the poses, independently of contact detection
+  # and row construction. Connect and weld constraints would also read cvel.
+  mass = "M" in shared or (step.integration.free_block is not None and "crb" in shared)
+  velocity = "cvel" in shared or ("cdof_dot" in shared and not smooth_bwd.use_fused_rne(m, bc.model_info))
+  stream = side_stream(d.qpos.device) if (mass or velocity) and not forward.needs_eq_com_vel(m) else None
+  with wp.ScopedStream(stream):
+    if mass:
+      smooth.crb(m, d)
+      smooth.tendon_armature(m, d)
+    if velocity:
+      smooth.com_vel(m, d)
+
+  if "nacon" in shared or any(name.startswith("contact.") for name in shared):
+    collision_driver.collision(m, d)
+  constraint.make_constraint(m, d)
+  if stream is not None:
+    wp.wait_stream(stream)
+
+  # Independent joint actuators use the recorded forces and model coefficients directly.
+  if bc.model_info.actuator is None:
+    smooth.transmission(m, d)
+  if "ten_velocity" in shared:
+    wp.launch(
+      forward._tendon_velocity,
+      dim=(d.nworld, m.ntendon),
+      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d.qvel, d.ten_J],
+      outputs=[d.ten_velocity],
+    )
+  return d
+
+
+@diff.register_adjoint(
   "step",
   in_fields=STEP_IN_FIELDS,
   out_fields=STEP_OUT_FIELDS,
@@ -894,20 +999,12 @@ def step_backward(step: SavedStep):
   integration = step.integration
   io_bwd.prepare(m, d_bwd, bc, tiled_advance=_can_tile_advance(m, d_bwd, integration))
 
-  if step.replay_dynamics:
-    # The forward solve and integration are still available. Reconstruct only
-    # the intermediates overwritten by later steps sharing this workspace.
-    d_bwd = io_bwd.kinematics_data(m, d_out, d_bwd, bc)
-    forward.fwd_position(m, d_bwd, factorize=False)
-    smooth.com_vel(m, d_bwd)
-    wp.launch(
-      forward._tendon_velocity,
-      dim=(d_bwd.nworld, m.ntendon),
-      inputs=[m.ten_J_rownnz, m.ten_J_rowadr, m.ten_J_colind, d_bwd.qvel, d_bwd.ten_J],
-      outputs=[d_bwd.ten_velocity],
-    )
+  compact = step.compact
+  if step.shared_fields and not compact:
+    d_bwd = _replay_dynamics(step)
   elif step.replay_poses:
-    d_bwd = io_bwd.replay_kinematics(m, d_in, d_bwd, bc)
+    # Forward ran on d_out. Its fixed geom poses survive the kinematics refresh.
+    d_bwd = io_bwd.replay_kinematics(m, d_out, d_bwd, bc)
   d_bwd = io_bwd.solver_data(d_bwd, bc)
   uses_velocity_solve = integration.Q is not None
   stream = None
@@ -915,10 +1012,20 @@ def step_backward(step: SavedStep):
   if bc.solver_ctx is not None and not (m.ntendon or m.nflex) and smooth_bwd.use_fused_rne(m, bc.model_info):
     stream = side_stream(d_in.qpos.device)
 
-  # Integration and the implicit solve are independent of the pose and copy VJPs.
+  # Expand noncontact rows alongside integration. Both must finish before the Hessian solve.
   with wp.ScopedStream(stream):
     hessian_rhs = _integration_backward(m, d_out, d_bwd, bc, integration)
-    solver_bwd.solve_backward(m, d_bwd, hessian_rhs, bc, adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None)
+  if compact:
+    solver_bwd.noncontact_jacobian(m, d_bwd)
+  with wp.ScopedStream(stream, sync_enter=compact):
+    solver_bwd.solve_backward(
+      m,
+      d_bwd,
+      hessian_rhs,
+      bc,
+      adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None,
+      assemble_jacobian=compact,
+    )
 
   if m.nmocap:
     bc.adj_mocap_pos.zero_()
@@ -939,8 +1046,10 @@ def step_backward(step: SavedStep):
   # Fused RNE subtracts directly into adj_qpos and adj_qvel, so it can run
   # alongside constraints. Staged RNE shares the residual and pose buffers.
   with wp.ScopedStream(stream):
-    constraint_bwd.constraint_backward(m, d_bwd, bc)
-  smooth_bwd.smooth_backward(m, d_in, d_out, d_bwd, integration.qacc_step, bc, uses_velocity_solve=uses_velocity_solve)
+    constraint_bwd.constraint_backward(m, d_bwd, bc, compact=compact)
+  smooth_bwd.smooth_backward(
+    m, d_in, d_out, d_bwd, integration.qacc_step, bc, uses_velocity_solve=uses_velocity_solve, compact=compact
+  )
   if stream is not None:
     wp.wait_stream(stream)
   if m.ntendon:

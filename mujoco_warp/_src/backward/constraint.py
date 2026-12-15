@@ -16,6 +16,7 @@
 
 import warp as wp
 
+from mujoco_warp._src import collision_core
 from mujoco_warp._src import collision_flex
 from mujoco_warp._src import constraint
 from mujoco_warp._src import island
@@ -54,61 +55,6 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": True})
 _MAXCONDIM = 6
 _MAX_PYRAMID_EDGES = 10
-
-
-@cache_kernel
-def _accum_constraint_params(
-  jnt_solref_grad: bool,
-  jnt_solimp_grad: bool,
-  dof_solref_grad: bool,
-  dof_solimp_grad: bool,
-  dof_frictionloss_grad: bool,
-  eq_solref_grad: bool,
-  eq_solimp_grad: bool,
-):
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # In:
-    res_jnt_solref: wp.array2d[wp.vec2],
-    res_jnt_solimp: wp.array2d[vec5],
-    res_dof_solref: wp.array2d[wp.vec2],
-    res_dof_solimp: wp.array2d[vec5],
-    res_dof_frictionloss: wp.array2d[float],
-    res_eq_solref: wp.array2d[wp.vec2],
-    res_eq_solimp: wp.array2d[vec5],
-    # Out:
-    jnt_solref_grad_out: wp.array2d[wp.vec2],
-    jnt_solimp_grad_out: wp.array2d[vec5],
-    dof_solref_grad_out: wp.array2d[wp.vec2],
-    dof_solimp_grad_out: wp.array2d[vec5],
-    dof_frictionloss_grad_out: wp.array2d[float],
-    eq_solref_grad_out: wp.array2d[wp.vec2],
-    eq_solimp_grad_out: wp.array2d[vec5],
-  ):
-    worldid, paramid = wp.tid()
-    if wp.static(jnt_solref_grad):
-      if worldid < res_jnt_solref.shape[0] and paramid < res_jnt_solref.shape[1]:
-        jnt_solref_grad_out[worldid, paramid] -= res_jnt_solref[worldid, paramid]
-    if wp.static(jnt_solimp_grad):
-      if worldid < res_jnt_solimp.shape[0] and paramid < res_jnt_solimp.shape[1]:
-        jnt_solimp_grad_out[worldid, paramid] -= res_jnt_solimp[worldid, paramid]
-    if wp.static(dof_solref_grad):
-      if worldid < res_dof_solref.shape[0] and paramid < res_dof_solref.shape[1]:
-        dof_solref_grad_out[worldid, paramid] -= res_dof_solref[worldid, paramid]
-    if wp.static(dof_solimp_grad):
-      if worldid < res_dof_solimp.shape[0] and paramid < res_dof_solimp.shape[1]:
-        dof_solimp_grad_out[worldid, paramid] -= res_dof_solimp[worldid, paramid]
-    if wp.static(dof_frictionloss_grad):
-      if worldid < res_dof_frictionloss.shape[0] and paramid < res_dof_frictionloss.shape[1]:
-        dof_frictionloss_grad_out[worldid, paramid] -= res_dof_frictionloss[worldid, paramid]
-    if wp.static(eq_solref_grad):
-      if worldid < res_eq_solref.shape[0] and paramid < res_eq_solref.shape[1]:
-        eq_solref_grad_out[worldid, paramid] -= res_eq_solref[worldid, paramid]
-    if wp.static(eq_solimp_grad):
-      if worldid < res_eq_solimp.shape[0] and paramid < res_eq_solimp.shape[1]:
-        eq_solimp_grad_out[worldid, paramid] -= res_eq_solimp[worldid, paramid]
-
-  return kernel
 
 
 @wp.func
@@ -300,13 +246,13 @@ def _constraint_residual(is_sparse: bool, param_grad: bool, grouped: bool, max_r
     # Out:
     res_qvel_out: wp.array2d[float],
     res_qpos_out: wp.array2d[float],
-    res_jnt_solref_out: wp.array2d[wp.vec2],
-    res_jnt_solimp_out: wp.array2d[vec5],
-    res_dof_solref_out: wp.array2d[wp.vec2],
-    res_dof_solimp_out: wp.array2d[vec5],
-    res_dof_frictionloss_out: wp.array2d[float],
-    res_eq_solref_out: wp.array2d[wp.vec2],
-    res_eq_solimp_out: wp.array2d[vec5],
+    jnt_solref_grad_out: wp.array2d[wp.vec2],
+    jnt_solimp_grad_out: wp.array2d[vec5],
+    dof_solref_grad_out: wp.array2d[wp.vec2],
+    dof_solimp_grad_out: wp.array2d[vec5],
+    dof_frictionloss_grad_out: wp.array2d[float],
+    eq_solref_grad_out: wp.array2d[wp.vec2],
+    eq_solimp_grad_out: wp.array2d[vec5],
   ):
     worldid, lane = wp.tid()
     # With world ordering all non-contact rows precede the contacts. Island
@@ -388,22 +334,22 @@ def _constraint_residual(is_sparse: bool, param_grad: bool, grouped: bool, max_r
       if wp.static(param_grad):
         solref_bar, solimp_bar, frictionloss_bar = derivatives[3], derivatives[4], derivatives[5]
         if row_type == ConstraintType.FRICTION_DOF:
-          if res_dof_solref_out:
-            wp.atomic_add(res_dof_solref_out, worldid % dof_solref.shape[0], objid, solref_bar)
-          if res_dof_solimp_out:
-            wp.atomic_add(res_dof_solimp_out, worldid % dof_solimp.shape[0], objid, solimp_bar)
-          if res_dof_frictionloss_out:
-            wp.atomic_add(res_dof_frictionloss_out, worldid % dof_frictionloss.shape[0], objid, frictionloss_bar)
+          if dof_solref_grad_out:
+            wp.atomic_sub(dof_solref_grad_out, worldid % dof_solref.shape[0], objid, solref_bar)
+          if dof_solimp_grad_out:
+            wp.atomic_sub(dof_solimp_grad_out, worldid % dof_solimp.shape[0], objid, solimp_bar)
+          if dof_frictionloss_grad_out:
+            wp.atomic_sub(dof_frictionloss_grad_out, worldid % dof_frictionloss.shape[0], objid, frictionloss_bar)
         elif row_type == ConstraintType.LIMIT_JOINT:
-          if res_jnt_solref_out:
-            wp.atomic_add(res_jnt_solref_out, worldid % jnt_solref.shape[0], objid, solref_bar)
-          if res_jnt_solimp_out:
-            wp.atomic_add(res_jnt_solimp_out, worldid % jnt_solimp.shape[0], objid, solimp_bar)
+          if jnt_solref_grad_out:
+            wp.atomic_sub(jnt_solref_grad_out, worldid % jnt_solref.shape[0], objid, solref_bar)
+          if jnt_solimp_grad_out:
+            wp.atomic_sub(jnt_solimp_grad_out, worldid % jnt_solimp.shape[0], objid, solimp_bar)
         elif row_type == ConstraintType.EQUALITY:
-          if res_eq_solref_out:
-            wp.atomic_add(res_eq_solref_out, worldid % eq_solref.shape[0], objid, solref_bar)
-          if res_eq_solimp_out:
-            wp.atomic_add(res_eq_solimp_out, worldid % eq_solimp.shape[0], objid, solimp_bar)
+          if eq_solref_grad_out:
+            wp.atomic_sub(eq_solref_grad_out, worldid % eq_solref.shape[0], objid, solref_bar)
+          if eq_solimp_grad_out:
+            wp.atomic_sub(eq_solimp_grad_out, worldid % eq_solimp.shape[0], objid, solimp_bar)
 
       # Scatter the position and velocity cotangents with J.T. Friction rows have no position term.
       has_position = row_type == ConstraintType.LIMIT_JOINT or row_type == ConstraintType.EQUALITY
@@ -456,7 +402,6 @@ def _constraint_residual(is_sparse: bool, param_grad: bool, grouped: bool, max_r
   return kernel
 
 
-@event_scope
 @cache_kernel
 def _tendon_constraint_residual(is_sparse: bool):
   @wp.kernel(module="unique", enable_backward=False)
@@ -702,21 +647,19 @@ def _tendon_constraint_backward(m: Model, d: Data, bc: BackwardContext):
   )
 
 
+@event_scope
 def _noncontact_backward(m: Model, d: Data, bc: BackwardContext):
   """Contract limits, joint equalities and friction rows with the implicit multiplier."""
-  params = [vars(m)[name] for name in BackwardFields.CONSTRAINT_ROW]
-  enabled = tuple(param.requires_grad for param in params)
-  residuals = [vars(bc)["res_" + name] for name in BackwardFields.CONSTRAINT_ROW]
-  for residual in residuals:
-    if residual is not None:
-      residual.zero_()
+  # Accumulate -lambda^T dR/dp directly into each requested model gradient.
+  grads = [vars(m)[name].grad for name in BackwardFields.CONSTRAINT_ROW]
+  param_grad = any(grad is not None for grad in grads)
 
   stride = min(d.njmax, max(1, (32768 + d.nworld - 1) // d.nworld))
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   # A ball limit writes four quaternion components.
   rows_per_thread = (d.njmax + stride - 1) // stride if det_atomics else 0
   max_records = 4 * rows_per_thread
-  kernel = _constraint_residual(m.is_sparse, any(enabled), d.island_order, max_records, det_atomics)
+  kernel = _constraint_residual(m.is_sparse, param_grad, d.island_order, max_records, det_atomics)
   wp.launch(
     kernel,
     dim=(d.nworld, stride),
@@ -769,24 +712,14 @@ def _noncontact_backward(m: Model, d: Data, bc: BackwardContext):
       bc.lam,
       bc.solver_ctx.Jaref,
     ],
-    outputs=[bc.res_qvel, bc.res_qpos, *residuals],
+    outputs=[bc.res_qvel, bc.res_qpos, *grads],
   )
-
-  # Apply the minus sign in -lambda^T dR/dp to the accumulated parameter gradients.
-  if any(enabled):
-    active = [param for param in params if param.requires_grad]
-    wp.launch(
-      _accum_constraint_params(*enabled),
-      dim=(max(p.shape[0] for p in active), max(p.shape[1] for p in active)),
-      inputs=residuals,
-      outputs=[param.grad for param in params],
-    )
   if m.ntendon:
     _tendon_constraint_backward(m, d, bc)
 
 
 @wp.func
-def _frame_axis(frame: wp.mat33, i: int) -> wp.vec3:
+def frame_axis(frame: wp.mat33, i: int) -> wp.vec3:
   if i == 1:
     return wp.vec3(frame[1, 0], frame[1, 1], frame[1, 2])
   if i == 2:
@@ -796,7 +729,7 @@ def _frame_axis(frame: wp.mat33, i: int) -> wp.vec3:
 
 @wp.func
 def _friction(friction: vec5, i: int) -> float:
-  # Static branches avoid a corrupt Warp adjoint from a runtime vector index.
+  # TODO(team): Use friction[i] once Warp handles dynamic vector indices in the edge adjoint.
   if i == 0:
     return friction[0]
   if i == 1:
@@ -816,8 +749,8 @@ def _row_jaref(Jqa: float, Jqv: float, k: float, b: float, imp: float, pos: floa
 @wp.func
 def _proj_row_spatial(Vsp: wp.spatial_vector, fm: wp.mat33, dimid: int) -> float:
   if dimid < 3:
-    return wp.dot(_frame_axis(fm, dimid), wp.spatial_bottom(Vsp))
-  return wp.dot(_frame_axis(fm, dimid - 3), wp.spatial_top(Vsp))
+    return wp.dot(frame_axis(fm, dimid), wp.spatial_bottom(Vsp))
+  return wp.dot(frame_axis(fm, dimid - 3), wp.spatial_top(Vsp))
 
 
 @wp.func
@@ -868,14 +801,13 @@ def _contact_force_contract(
   k = kbimp[0]
   b = kbimp[1]
   imp = kbimp[2]
-  D0 = constraint._efc_D(invweight, imp)
   phi = float(0.0)
 
   if is_elliptic:
-    ref_t = solref
+    D0 = constraint._efc_D(invweight, imp)
+    b_t = b
     if solreffriction[0] != 0.0 or solreffriction[1] != 0.0:
-      ref_t = solreffriction
-    b_t = constraint._contact_kbimp(disableflags, dt, ref_t, solimp, pos, False)[1]
+      b_t = constraint._contact_kbimp(disableflags, dt, solreffriction, solimp, pos, False)[1]
     mu = fric[0] * imp_isq
 
     if (condim > 1) and (state == ConstraintState.CONE):  # middle zone: cone-coupled forces, shared N/T
@@ -951,12 +883,11 @@ def _contact_jacobian_contract(
 @wp.func
 def _contact_material_vjp(
   # Model:
-  ngeom: int,
   geom_priority: wp.array[int],
   geom_friction: wp.array2d[wp.vec3],
   pair_friction: wp.array2d[vec5],
-  nxn_pairid: wp.array[wp.vec2i],
   # In:
+  pairid: int,
   geom: wp.vec2i,
   w: int,
   friction_bar: vec5,
@@ -967,8 +898,6 @@ def _contact_material_vjp(
   pair_friction_grad_out: wp.array2d[vec5],
 ):
   """Maps contact friction cotangents to geom or explicit-pair parameter gradients."""
-  # Recover the same explicit-pair selection used by the broadphase.
-  pairid = nxn_pairid[math.upper_tri_index(ngeom, wp.min(geom[0], geom[1]), wp.max(geom[0], geom[1]))][0]
   if pairid >= 0:
     if pair_friction_grad:
       pair_worldid = w % pair_friction.shape[0]
@@ -986,7 +915,7 @@ def _contact_material_vjp(
 
 
 @wp.func
-def _axis_at_point(axis: wp.spatial_vector, offset: wp.vec3):
+def axis_at_point(axis: wp.spatial_vector, offset: wp.vec3):
   angular = wp.spatial_top(axis)
   return wp.spatial_vector(angular, wp.spatial_bottom(axis) + wp.cross(angular, offset))
 
@@ -1049,7 +978,7 @@ def _project_free_base(
     dofid = wp.max(d0, d1)
     side = wp.where(d0 > d1, -1.0, 1.0)
     wrench = wp.where(d0 > d1, wrench0, wrench1)
-    h = _axis_at_point(cdof_in[worldid, dofid], offset)
+    h = axis_at_point(cdof_in[worldid, dofid], offset)
     wp.atomic_add(res_qpos_out, worldid, dofid + 1, wp.dot(h, wrench))
     wp.atomic_add(res_qvel_out, worldid, dofid, side * wp.dot(h, V_bar))
     h_bar = side * (qvel_in[worldid, dofid] * V_bar + qacc_in[worldid, dofid] * A_bar + lam[worldid, dofid] * Z_bar)
@@ -1064,7 +993,7 @@ def _project_free_base(
   total = wp.where(sign > 0.0, wrench1, wp.where(sign < 0.0, wrench0, wrench0 + wrench1))
   k = d0
   while k >= 6:
-    h = _axis_at_point(cdof_in[worldid, k], offset)
+    h = axis_at_point(cdof_in[worldid, k], offset)
     wp.atomic_add(res_qpos_out, worldid, k + 1, wp.dot(h, total))
     k = dof_parentid[k]
 
@@ -1142,7 +1071,7 @@ def _project_contact(
       if not common:
         for axis in range(3):
           k = start + axis
-          h = _axis_at_point(cdof_in[worldid, k], offset)
+          h = axis_at_point(cdof_in[worldid, k], offset)
           h_bar = side * (qvel_in[worldid, k] * V_bar + qacc_in[worldid, k] * A_bar + lam[worldid, k] * Z_bar)
           wrench += math.motion_cross_force(h, h_bar)
           wp.atomic_add(res_qvel_out, worldid, k, side * wp.dot(h, V_bar))
@@ -1154,7 +1083,7 @@ def _project_contact(
         qposadr += 3
       tangent = wp.vec3()
       for axis in range(3):
-        h = _axis_at_point(cdof_in[worldid, start + axis], offset)
+        h = axis_at_point(cdof_in[worldid, start + axis], offset)
         tangent[axis] = wp.dot(h, wrench)
       quat = wp.quat(
         qpos_in[worldid, qposadr], qpos_in[worldid, qposadr + 1], qpos_in[worldid, qposadr + 2], qpos_in[worldid, qposadr + 3]
@@ -1164,7 +1093,7 @@ def _project_contact(
         wp.atomic_add(res_qpos_out, worldid, qposadr + k, quat_bar[k])
       parent = dof_parentid[first]
     else:
-      h = _axis_at_point(cdof_in[worldid, dofid], offset)
+      h = axis_at_point(cdof_in[worldid, dofid], offset)
       wp.atomic_add(res_qpos_out, worldid, qposadr, wp.dot(h, wrench))
       if not common:
         wp.atomic_add(res_qvel_out, worldid, dofid, side * wp.dot(h, V_bar))
@@ -1194,7 +1123,7 @@ def _contact_dof(
   dofid = wp.max(d0, d1)
   side = wp.where(d0 > d1, -1.0, 1.0)
   offset = wp.where(d0 > d1, offset0, offset1)
-  return dofid, side, offset, _axis_at_point(cdof_in[worldid, dofid], offset)
+  return dofid, side, offset, axis_at_point(cdof_in[worldid, dofid], offset)
 
 
 def use_contact_projection(m: Model, d: Data) -> bool:
@@ -1204,6 +1133,32 @@ def use_contact_projection(m: Model, d: Data) -> bool:
   Mocap bodies also need the contact point and frame cotangents for their VJP.
   """
   return d.qpos.device.is_cuda and not (m.nmocap or m.nflex or collision_convex_bwd.convex_pairs(m))
+
+
+@wp.func
+def _contact_pose(
+  # Model:
+  body_weldid: wp.array[int],
+  geom_bodyid: wp.array[int],
+  geom_pos: wp.array2d[wp.vec3],
+  geom_quat: wp.array2d[wp.quat],
+  # Data in:
+  xpos_in: wp.array2d[wp.vec3],
+  xquat_in: wp.array2d[wp.quat],
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  # In:
+  w: int,
+  geom: int,
+):
+  """Read a fixed geom or transform a moving geom from its recorded body pose."""
+  body = geom_bodyid[geom]
+  # The compact projection excludes mocap. Fixed geoms retain their make_data poses.
+  if body_weldid[body] == 0:
+    return geom_xpos_in[w, geom], geom_xquat_in[w, geom]
+  q = xquat_in[w, body]
+  p = xpos_in[w, body] + math.rot_vec_quat(geom_pos[w % geom_pos.shape[0], geom], q)
+  return p, math.mul_quat(q, geom_quat[w % geom_quat.shape[0], geom])
 
 
 @cache_kernel
@@ -1217,6 +1172,7 @@ def _contact_residual(
   max_rows: int,
   nq: int,
   deterministic: bool = False,
+  compact: bool = False,
 ):
   """Gathers, differentiates and scatters one contact with scalar generated adjoints."""
   IS_ELLIPTIC = cone_type == ConeType.ELLIPTIC
@@ -1234,6 +1190,8 @@ def _contact_residual(
     ngeom: int,
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    opt_fricmix: int,
+    opt_solmix: int,
     opt_impratio_invsqrt: wp.array[float],
     body_rootid: wp.array[int],
     body_weldid: wp.array[int],
@@ -1246,16 +1204,29 @@ def _contact_residual(
     dof_jntid: wp.array[int],
     dof_parentid: wp.array[int],
     geom_type: wp.array[int],
+    geom_condim: wp.array[int],
     geom_bodyid: wp.array[int],
     geom_priority: wp.array[int],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
     geom_size: wp.array2d[wp.vec3],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
     geom_friction: wp.array2d[wp.vec3],
+    geom_adhesion: wp.array2d[float],
+    pair_dim: wp.array[int],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_adhesion: wp.array2d[float],
     pair_friction: wp.array2d[vec5],
     nxn_pairid: wp.array[wp.vec2i],
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
     qacc_in: wp.array2d[float],
+    xpos_in: wp.array2d[wp.vec3],
+    xquat_in: wp.array2d[wp.quat],
     geom_xpos_in: wp.array2d[wp.vec3],
     geom_xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
@@ -1273,8 +1244,6 @@ def _contact_residual(
     contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     contact_geomcollisionid_in: wp.array[int],
-    efc_pos_in: wp.array2d[float],
-    efc_margin_in: wp.array2d[float],
     efc_force_in: wp.array2d[float],
     efc_state_in: wp.array2d[int],
     nacon_in: wp.array[int],
@@ -1386,18 +1355,49 @@ def _contact_residual(
     friction = contact_friction_in[contactid]
     jacobian_derivatives = wp.grad(_contact_jacobian_contract)(frame, friction, Z, force_ref, condim, wp.static(IS_ELLIPTIC))
     force_bar = jacobian_derivatives[3]  # -J @ lambda
+    # _efc_row stores the normal position with its margin added back.
+    margin = contact_includemargin_in[contactid]
+    pos = (contact_dist_in[contactid] - margin) + margin
+    if wp.static(compact or geom_friction_grad or pair_friction_grad):
+      pair = nxn_pairid[math.upper_tri_index(ngeom, wp.min(geom[0], geom[1]), wp.max(geom[0], geom[1]))][0]
+    if wp.static(compact):
+      # The Hessian uses the recorded dimension and friction directly. Only
+      # active contact VJPs need the solver reference and impedance parameters.
+      _dim, _friction, solref, solreffriction, solimp, _adhesion = collision_core.contact_material_params(
+        opt_fricmix,
+        opt_solmix,
+        geom_condim,
+        geom_priority,
+        geom_solref,
+        geom_solimp,
+        geom_friction,
+        geom_adhesion,
+        pair_dim,
+        pair_solref,
+        pair_solreffriction,
+        pair_solimp,
+        pair_adhesion,
+        pair_friction,
+        geom,
+        pair,
+        worldid,
+      )
+    else:
+      solref = contact_solref_in[contactid]
+      solreffriction = contact_solreffriction_in[contactid]
+      solimp = contact_solimp_in[contactid]
     force_derivatives = wp.grad(_contact_force_contract)(
       frame,
       friction,
       V,
       A,
-      efc_pos_in[worldid, first_row] - efc_margin_in[worldid, first_row],
+      pos - margin,
       dt,
       imp_isq,
       invweight,
-      contact_solref_in[contactid],
-      contact_solreffriction_in[contactid],
-      contact_solimp_in[contactid],
+      solref,
+      solreffriction,
+      solimp,
       opt_disableflags,
       condim,
       state,
@@ -1414,11 +1414,10 @@ def _contact_residual(
       res_efc_pos_out[worldid, first_row] = dist_bar
     if wp.static(geom_friction_grad or pair_friction_grad):
       _contact_material_vjp(
-        ngeom,
         geom_priority,
         geom_friction,
         pair_friction,
-        nxn_pairid,
+        pair,
         geom,
         worldid,
         friction_bar,
@@ -1440,8 +1439,16 @@ def _contact_residual(
       point_bar += wp.cross(wp.spatial_bottom(A_bar), wp.spatial_top(A))
       point_bar += wp.cross(wp.spatial_bottom(Z_bar), wp.spatial_top(Z))
       g0, g1 = geom[0], geom[1]
-      p0, p1 = geom_xpos_in[worldid, g0], geom_xpos_in[worldid, g1]
-      q0, q1 = geom_xquat_in[worldid, g0], geom_xquat_in[worldid, g1]
+      if wp.static(compact):
+        p0, q0 = _contact_pose(
+          body_weldid, geom_bodyid, geom_pos, geom_quat, xpos_in, xquat_in, geom_xpos_in, geom_xquat_in, worldid, g0
+        )
+        p1, q1 = _contact_pose(
+          body_weldid, geom_bodyid, geom_pos, geom_quat, xpos_in, xquat_in, geom_xpos_in, geom_xquat_in, worldid, g1
+        )
+      else:
+        p0, p1 = geom_xpos_in[worldid, g0], geom_xpos_in[worldid, g1]
+        q0, q1 = geom_xquat_in[worldid, g0], geom_xquat_in[worldid, g1]
       geom_worldid = worldid % geom_size.shape[0]
       type0, type1 = geom_type[g0], geom_type[g1]
       wrench0, wrench1 = wp.spatial_vector(), wp.spatial_vector()
@@ -1721,8 +1728,7 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
   weight_matrix = wp.types.matrix(shape=(2, count), dtype=float)
   weight_vector = wp.types.vector(length=count, dtype=float)
 
-  # wp.grad needs the transitive helper adjoints, including tetrahedral barycentrics.
-  @wp.kernel(module="unique", enable_backward=True)
+  @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
     opt_timestep: wp.array[float],
@@ -2115,16 +2121,15 @@ def _flex_contact_backward(m: Model, d: Data, bc: BackwardContext):
 
 
 @event_scope
-def _contact_backward(m: Model, d: Data, bc: BackwardContext):
+def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool = False):
   """Accumulate contact derivatives directly or through the geometry pose gradients."""
   project = use_contact_projection(m, d)
   if not project:
     bc.adj_subtree_com.zero_()
     bc.adj_cdof.zero_()
 
-  # Five excess DOFs and one extra position identify one free joint
-  # with only hinge and slide descendants. Otherwise walk both joint chains.
-  single_free_base = project and m.ntree == 1 and m.nv - m.njnt == 5 and m.nq - m.nv == 1
+  # Only a single moving tree can use the same COM for both sides of every contact.
+  single_free_base = project and m.ntree == 1 and bc.model_info is not None and bc.model_info.free_then_scalar
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
     _contact_residual(
@@ -2137,6 +2142,7 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext):
       int(m.nmaxpyramid if m.opt.cone == ConeType.PYRAMIDAL else m.nmaxcondim),
       m.nq if det_atomics else 0,
       det_atomics,
+      compact,
     ),
     dim=d.naconmax,
     # A warp per block spreads sparse contact batches across more SMs.
@@ -2145,6 +2151,8 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext):
       m.ngeom,
       m.opt.timestep,
       m.opt.disableflags,
+      m.opt.fricmix,
+      m.opt.solmix,
       m.opt.impratio_invsqrt,
       m.body_rootid,
       m.body_weldid,
@@ -2157,15 +2165,28 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext):
       m.dof_jntid,
       m.dof_parentid,
       m.geom_type,
+      m.geom_condim,
       m.geom_bodyid,
       m.geom_priority,
+      m.geom_solref,
+      m.geom_solimp,
       m.geom_size,
+      m.geom_pos,
+      m.geom_quat,
       m.geom_friction,
+      m.geom_adhesion,
+      m.pair_dim,
+      m.pair_solref,
+      m.pair_solreffriction,
+      m.pair_solimp,
+      m.pair_adhesion,
       m.pair_friction,
       m.nxn_pairid,
       d.qpos,
       d.qvel,
       d.qacc,
+      d.xpos,
+      d.xquat,
       d.geom_xpos,
       d.geom_xquat,
       d.subtree_com,
@@ -2183,8 +2204,6 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext):
       d.contact.efc_address,
       d.contact.worldid,
       d.contact.geomcollisionid,
-      d.efc.pos,
-      d.efc.margin,
       d.efc.force,
       d.efc.state,
       d.nacon,
@@ -2214,10 +2233,10 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext):
       smooth_flex_bwd.scatter_vertex_gradients(m, d, bc, bc.res_flexvert_xpos, bc.res_qpos, mocap_scale=-1.0)
 
 
-def constraint_backward(m: Model, d: Data, bc: BackwardContext):
+def constraint_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool = False):
   """Contract constraint forces with the implicit multiplier at the recorded acceleration."""
   if bc.solver_ctx is None:
     return
   if d.naconmax:
-    _contact_backward(m, d, bc)
+    _contact_backward(m, d, bc, compact=compact)
   _noncontact_backward(m, d, bc)

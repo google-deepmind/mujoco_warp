@@ -64,9 +64,14 @@ class ContextTest(parameterized.TestCase):
         <option gravity="0 0 0"/>
         <worldbody>
           <geom type="plane" size="1 1 .1"/>
-          <body pos="0 0 .2"><joint name="s" type="slide"/><geom size=".05" mass="1"/></body>
+          <body pos="0 0 .2">
+            <joint name="s" type="slide"/>
+            <geom size=".05" mass="1"/>
+          </body>
         </worldbody>
-        <actuator><general joint="s" dyntype="filterexact" dynprm=".1"/></actuator>
+        <actuator>
+          <general joint="s" dyntype="filterexact" dynprm=".1"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,
@@ -94,7 +99,12 @@ class ContextTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <option timestep=".05" gravity="0 0 0"/>
-        <worldbody><body><joint type="slide" damping="4 2 0"/><geom size=".1" mass="1"/></body></worldbody>
+        <worldbody>
+          <body>
+            <joint type="slide" damping="4 2 0"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
       </mujoco>
       """,
       nconmax=0,
@@ -142,8 +152,15 @@ class ContextTest(parameterized.TestCase):
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <worldbody><body><joint name="slider" type="slide"/><geom size=".05"/></body></worldbody>
-        <actuator><motor joint="slider"/></actuator>
+        <worldbody>
+          <body>
+            <joint name="slider" type="slide"/>
+            <geom size=".05"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="slider"/>
+        </actuator>
       </mujoco>
       """,
       nworld=2,
@@ -193,9 +210,16 @@ class ContextTest(parameterized.TestCase):
       <mujoco>
         <worldbody>
           <geom type="plane" size="2 2 .1" pos=".2 -.1 .03" euler="13 -7 23"/>
-          <body pos="1 .2 .4" euler="11 19 -17"><geom type="box" size=".1 .2 .3"/></body>
-          <body pos="0 0 1"><freejoint/><geom size=".15"/></body>
-          <body mocap="true" pos="-1 0 .2" euler="2 7 11"><geom type="box" size=".1 .2 .3"/></body>
+          <body pos="1 .2 .4" euler="11 19 -17">
+            <geom type="box" size=".1 .2 .3"/>
+          </body>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom size=".15"/>
+          </body>
+          <body mocap="true" pos="-1 0 .2" euler="2 7 11">
+            <geom type="box" size=".1 .2 .3"/>
+          </body>
         </worldbody>
       </mujoco>
       """,
@@ -261,11 +285,15 @@ class ContextTest(parameterized.TestCase):
       <mujoco>
         <option timestep=".1" gravity="0 0 0" integrator="{integrator}"/>
         <worldbody>
-          <body><joint name="slide" type="slide" axis="1 0 0"/>
-            <geom size=".1" mass="2" contype="0" conaffinity="0"/><site pos=".1 .2 .3"/>
+          <body>
+            <joint name="slide" type="slide" axis="1 0 0"/>
+            <geom size=".1" mass="2" contype="0" conaffinity="0"/>
+            <site pos=".1 .2 .3"/>
           </body>
         </worldbody>
-        <actuator><motor joint="slide"/></actuator>
+        <actuator>
+          <motor joint="slide"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,
@@ -275,6 +303,43 @@ class ContextTest(parameterized.TestCase):
     d.qvel.assign(np.array([[0.2], [-0.3]], np.float32)[:nworld])
     d.ctrl.assign(np.array([[0.4], [-0.6]], np.float32)[:nworld])
     return mjm, m, d
+
+  @parameterized.parameters(1, 2)
+  def test_control_callback_with_shared_buffer(self, nworld):
+    """A control callback must not write through the output into the input."""
+    mjm, m, d = self._slider(nworld)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    held = dataclasses.replace(out, ctrl=d.ctrl)
+    ctrl = d.ctrl.numpy().copy()
+
+    def control(_, data):
+      data.ctrl.fill_(0.875)
+
+    # A shared read-only control is valid until the callback is enabled.
+    mjw.step(m, d, held)
+    np.testing.assert_array_equal(d.ctrl.numpy(), ctrl)
+    m.callback.control = control
+    out.qvel.fill_(wp.inf)
+    out.time.fill_(-1.0)
+    with self.assertRaisesRegex(ValueError, "distinct ctrl"):
+      mjw.step(m, d, held)
+    np.testing.assert_array_equal(d.ctrl.numpy(), ctrl)
+    np.testing.assert_array_equal(out.time.numpy(), -1.0)
+    np.testing.assert_array_equal(out.qvel.numpy(), np.inf)
+
+    # Independent storage allows the control callback to update just the output.
+    out.ctrl.fill_(wp.inf)
+    mjw.step(m, d, out)
+    np.testing.assert_array_equal(out.ctrl.numpy(), 0.875)
+    np.testing.assert_array_equal(d.ctrl.numpy(), ctrl)
+
+    m.opt.disableflags |= mjw.DisableBit.ACTUATION
+    mjw.step(m, d, held)
+    np.testing.assert_array_equal(d.ctrl.numpy(), ctrl)
+    velocity = held.qvel.numpy()
+    np.testing.assert_array_equal(velocity, d.qvel.numpy())
+    if nworld == 2:
+      self.assertFalse(np.allclose(*velocity))
 
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), capture_forward=(False, True))
   def test_shared_rollout(self, nworld, integrator, capture_forward):
@@ -409,16 +474,21 @@ class ContextTest(parameterized.TestCase):
     np.testing.assert_allclose(d.ctrl.grad.numpy(), 0.2, atol=1e-6)
     np.testing.assert_allclose(batch.qvel.grad.numpy(), [[3.0], [-4.0]], atol=1e-6)
 
-  def test_compact_buffers(self):
-    """Only complete workspaces can be reused, and never within the same step."""
+  @parameterized.parameters(False, True)
+  def test_compact_buffers(self, retain_mass):
+    """Share workspaces across nonadjacent steps with optional per-step mass matrices."""
     mjm, m, d = self._slider(1)
     a, b, c = [mjw.make_data(mjm, nconmax=0, njmax=0) for _ in range(3)]
-    compact = dataclasses.replace(a, **{name: vars(c)[name] for name in BackwardFields.STEP_SAVED})
+    fields = BackwardFields.STEP_SAVED + (("M",) if retain_mass else ())
+    compact = dataclasses.replace(a, **{name: getattr(c, name) for name in fields})
     with wp.Tape() as tape:
       mjw.step(m, d, a)
       mjw.step(m, a, b)
       for invalid in (
         dataclasses.replace(c, M=a.M),
+        dataclasses.replace(c, qfrc_smooth=a.qfrc_smooth, qfrc_applied=a.qfrc_applied),
+        dataclasses.replace(c, qfrc_smooth=a.qvel),
+        dataclasses.replace(c, qfrc_smooth=a.qfrc_smooth, xfrc_applied=a.xfrc_applied),
         dataclasses.replace(compact, qacc=a.qacc),
         dataclasses.replace(compact, actuator_force=a.actuator_force),
         dataclasses.replace(compact, qvel=a.qpos),
@@ -428,14 +498,15 @@ class ContextTest(parameterized.TestCase):
       with self.assertRaisesRegex(ValueError, "distinct"):
         mjw.step(m, a, compact)
       self.assertIsNone(c.qpos.grad)
-      self.assertFalse(any(s.replay_dynamics for _, s in diff.recorded_states(tape)))
+      self.assertFalse(any(s.shared_fields for _, s in diff.recorded_states(tape)))
       mjw.step(m, b, compact)
     first, second, third = reversed([s for _, s in diff.recorded_states(tape)])
     self.assertIs(first.context, second.context)
     self.assertIs(first.context, third.context)
-    self.assertTrue(first.replay_dynamics)
-    self.assertFalse(second.replay_dynamics)
-    self.assertTrue(third.replay_dynamics)
+    self.assertIn("cvel", first.shared_fields)
+    self.assertEqual("M" in first.shared_fields, not retain_mass)
+    self.assertFalse(second.shared_fields)
+    self.assertEqual(third.shared_fields, first.shared_fields)
 
   @parameterized.parameters(1, 2)
   def test_workspace(self, nworld):
@@ -445,7 +516,10 @@ class ContextTest(parameterized.TestCase):
       <mujoco>
         <worldbody>
           <geom type="plane" size="1 1 .1"/>
-          <body pos="0 0 .09"><joint type="slide"/><geom size=".1"/></body>
+          <body pos="0 0 .09">
+            <joint type="slide"/>
+            <geom size=".1"/>
+          </body>
         </worldbody>
       </mujoco>
       """,
@@ -473,8 +547,6 @@ class ContextTest(parameterized.TestCase):
     tape.backward(grads={b.qpos: wp.ones_like(b.qpos, requires_grad=False)})
     self.assertIs(bc.adj_qpos, position)
     self.assertIs(bc.lam, lam)
-    self.assertIsNotNone(bc.res_dof_solref)
-    self.assertIsNone(bc.res_jnt_solref)
     self.assertEqual(bc.adj_cinert.shape, (nworld, m.nbody))
     self.assertEqual(set(vars(bc)), {f.name for f in dataclasses.fields(bc)})
     sizes = {**vars(m), **vars(d), "qld_total": d.qLD.shape[1]}
@@ -487,7 +559,7 @@ class ContextTest(parameterized.TestCase):
         self.assertEqual(value.dtype, f.type.dtype, f.name)
         self.assertFalse(value.requires_grad, f.name)
 
-    other = io_bwd.get_context(m, d, bc.model_info, ())
+    other = io_bwd._get_context(m, d, bc.model_info, ())
     self.assertEqual(other.layout, bc.layout)
     io_bwd.prepare(m, d, other)
     self.assertIsNot(bc, other)
@@ -519,12 +591,11 @@ class ContextTest(parameterized.TestCase):
     (fresh,) = _step_contexts(first)
     self.assertIsNot(fresh, other)
 
-  @parameterized.parameters(1, 2)
-  def test_tendon_kinematics_context(self, nworld):
-    """FK alone can project tendon lengths without allocating a solver context."""
+  def _tendon_slider(self, nworld):
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
+        <option timestep=".1" gravity="0 0 0"/>
         <worldbody>
           <site name="origin"/>
           <body pos=".3 .4 0">
@@ -540,6 +611,37 @@ class ContextTest(parameterized.TestCase):
     )
     qpos = np.array([[0.1], [-0.2]], np.float32)[:nworld]
     d.qpos.assign(qpos)
+    return mjm, m, d, qpos
+
+  @parameterized.parameters(1, 2)
+  def test_shared_tendon_poses(self, nworld):
+    """A later step can reuse tendon and site buffers while retaining the joint frames."""
+    mjm, m, d, qpos = self._tendon_slider(nworld)
+    qvel = np.array([[1.2], [-0.6]], np.float32)[:nworld]
+    d.qvel.assign(qvel)
+    first, second, third = (mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(3))
+    keep = BackwardFields.STEP_SAVED + BackwardFields.KINEMATICS_SAVED
+    third = dataclasses.replace(first, **{name: getattr(third, name) for name in keep})
+    with wp.Tape() as tape:
+      mjw.step(m, d, first)
+      mjw.fwd_kinematics(m, first)
+      loss = first.ten_length * first.ten_length
+      mjw.step(m, first, second)
+      mjw.step(m, second, third)
+    tape.backward(grads={loss: wp.ones_like(loss)})
+
+    # The squared distance to the anchor is x**2 + .4**2 at the first output.
+    x = 0.3 + qpos + mjm.opt.timestep * qvel
+    np.testing.assert_allclose(loss.numpy(), x**2 + 0.4**2, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(d.qpos.grad.numpy(), 2 * x, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(d.qvel.grad.numpy(), 2 * x * mjm.opt.timestep, rtol=1e-5, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+  @parameterized.parameters(1, 2)
+  def test_tendon_kinematics_context(self, nworld):
+    """FK alone can project tendon lengths without allocating a solver context."""
+    mjm, m, d, qpos = self._tendon_slider(nworld)
     d.ten_length.fill_(wp.inf)
     with wp.Tape() as tape:
       mjw.fwd_kinematics(m, d)

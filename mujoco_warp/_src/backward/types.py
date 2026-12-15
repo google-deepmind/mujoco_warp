@@ -25,32 +25,53 @@ from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import SolverContext
 from mujoco_warp._src.types import array
 from mujoco_warp._src.types import mat66
-from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec10
 
 
 class BackwardFields:
-  """Data and Model fields used by the backward rules.
+  """Fields copied between steps, retained on the tape, or rebuilt during replay.
 
-  During forward, a step transfers _COPY fields from d to d_out. The tape keeps
-  _SAVED values available until backward, usually by retaining references to
-  the original arrays. For example, each step keeps its own solved qacc.
-
-  During backward, replay writes recomputed values into _SCRATCH arrays in
-  BackwardContext. _INIT is the subset that must be initialized from d_in
-  before replay because some entries, such as fixed geom poses, are skipped.
+  Names refer to Data unless a group specifies Data.contact, Data.efc or Model.
   """
 
-  # A step always copies STATE, but may share USER arrays between d and d_out.
-  # Forward kinematics computes POSE.
-  STATE = ("time", "qpos", "qvel", "act", "qacc_warmstart")
-  USER = ("ctrl", "qfrc_applied", "xfrc_applied", "mocap_pos", "mocap_quat")
-  POSE = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
+  # Step inputs and outputs. A step copies STATE and can share unchanged USER inputs.
+  STATE = (
+    "time",
+    "qpos",
+    "qvel",
+    "act",
+    "qacc_warmstart",
+  )
+  USER = (
+    "ctrl",
+    "qfrc_applied",
+    "xfrc_applied",
+    "mocap_pos",
+    "mocap_quat",
+  )
 
-  # Carry over values that the forward stages may leave unchanged.
-  STEP_COPY = ("history", "plastic", "flexvert_lambda", "flexvert_conage", "eq_active", "userdata")
+  # Copy state that the enabled forward stages may leave unchanged.
+  STEP_COPY = (
+    "history",
+    "plastic",
+    "flexvert_lambda",
+    "flexvert_conage",
+    "eq_active",
+    "userdata",
+  )
 
-  # Keeping the actuator results avoids replaying velocity-dependent forces and actuation.
+  # Differentiable outputs of forward kinematics.
+  POSE = (
+    "site_xpos",
+    "xpos",
+    "xquat",
+    "ten_length",
+    "ten_J",
+    "flexvert_xpos",
+    "flexnode_xpos",
+  )
+
+  # Retain the solved acceleration and actuator results for each step.
   STEP_SAVED = (
     *STATE,
     *USER,
@@ -63,11 +84,77 @@ class BackwardFields:
     "overflow",
   )
 
-  # Preserve these values before a later kinematics call overwrites them.
-  KINEMATICS_SAVED = ("xpos", "xquat", "xanchor", "xaxis")
+  # Compact tapes also retain dynamics and any required transmission data.
+  # io_bwd.compact_fields selects the model-dependent fields.
+  DYNAMICS_SAVED = (
+    *POSE,
+    "xanchor",
+    "xaxis",
+    "subtree_com",
+    "cdof",
+    "cvel",
+    "M",
+    "ne",
+    "nf",
+    "nl",
+    "nefc",
+    "nacon",
+  )
+  TRANSMISSION = (
+    "actuator_length",
+    "actuator_moment",
+    "moment_rownnz",
+    "moment_rowadr",
+    "moment_colind",
+  )
 
-  # Kinematics leaves the world body and fixed geom poses unchanged.
-  KINEMATICS_INIT = ("xpos", "xquat", "geom_xpos", "geom_xquat")
+  # Retained Data.contact fields.
+  CONTACT_SAVED = (
+    "dist",
+    "pos",
+    "frame",
+    "includemargin",
+    "friction",
+    "dim",
+    "geom",
+    "efc_address",
+    "worldid",
+    "geomcollisionid",
+  )
+
+  # Data.efc retains row identities and coefficients. Backward can reconstruct
+  # the Jacobian and noncontact row values in shared scratch.
+  CONSTRAINT_SAVED = (
+    "type",
+    "id",
+    "D",
+    "aref",
+  )
+  STEP_JACOBIAN = (
+    "J",
+    "J_colind",
+    "J_rownnz",
+    "J_rowadr",
+    "pos",
+    "margin",
+    "vel",
+    "frictionloss",
+  )
+
+  # Kinematics replay. Preserve joint frames across a pose refresh and
+  # initialize the world body and fixed geoms that kinematics leaves untouched.
+  KINEMATICS_SAVED = (
+    "xpos",
+    "xquat",
+    "xanchor",
+    "xaxis",
+  )
+  KINEMATICS_INIT = (
+    "xpos",
+    "xquat",
+    "geom_xpos",
+    "geom_xquat",
+  )
   KINEMATICS_SCRATCH = (
     *KINEMATICS_SAVED,
     "xipos",
@@ -107,15 +194,14 @@ class BackwardFields:
     "flexedge_length0",
   )
 
-  # Keep the argument order of _accum_constraint_params.
-  CONSTRAINT_ROW = (
-    "jnt_solref",
-    "jnt_solimp",
-    "dof_solref",
-    "dof_solimp",
-    "dof_frictionloss",
-    "eq_solref",
-    "eq_solimp",
+  # When replaying dynamics, callers can retain these results independently.
+  STEP_OPTIONAL = (
+    "M",
+    "crb",
+    "cvel",
+    "cdof_dot",
+    "nacon",
+    *KINEMATICS_SCRATCH,
   )
 
   # Sleeping bodies retain the last computed value of skipped stages.
@@ -139,6 +225,17 @@ class BackwardFields:
     "nxn_awake_tp_count",
     "nxn_awake_tp_id",
     "nxn_awake_tp_prefix",
+  )
+
+  # Differentiable Model fields in the argument order of the noncontact residual kernel.
+  CONSTRAINT_ROW = (
+    "jnt_solref",
+    "jnt_solimp",
+    "dof_solref",
+    "dof_solimp",
+    "dof_frictionloss",
+    "eq_solref",
+    "eq_solimp",
   )
 
 
@@ -228,6 +325,8 @@ class ModelInfo:
     m_ref: weak reference to the model that owns the indices
     limitations: parameter gradients unavailable with this mass matrix layout
     actuator: servo id per joint, -1 if unactuated              (njnt,)
+    body_dofmask: ancestor DOFs in descending column order      (nbody,)
+    free_then_scalar: a leading free joint followed only by hinges or slides
     rne_axis: body id, dof id, qpos address and rotation axis   (nlane, 4)
     rne_parent: previous lane toward the root, -1 if none       (nlane,)
     rne_reduction: source lane for each force reduction round   (nround, nlane)
@@ -241,6 +340,8 @@ class ModelInfo:
   m_ref: weakref.ReferenceType[Model]
   limitations: frozenset[str]
   actuator: array("njnt", int) = None
+  body_dofmask: array("nbody", wp.uint64) = None
+  free_then_scalar: bool = False
   rne_axis: array("*", wp.vec4i) = None
   rne_parent: array("*", int) = None
   rne_reduction: array("*", "*", int) = None
@@ -308,13 +409,6 @@ class BackwardContext:
     adj_efc_pos: constraint position cotangent                  (nworld, njmax)
     adj_cinert: spatial inertia cotangent from RNE              (nworld, nbody, 10)
     adj_cfrc_body: cotangent of the RNE force on each body      (nworld, nbody, 6)
-    res_jnt_solref: joint limit reference derivative            (*, njnt, mjNREF)
-    res_jnt_solimp: joint limit impedance derivative            (*, njnt, mjNIMP)
-    res_dof_solref: dof friction reference derivative           (*, nv, mjNREF)
-    res_dof_solimp: dof friction impedance derivative           (*, nv, mjNIMP)
-    res_dof_frictionloss: dof friction loss derivative          (*, nv)
-    res_eq_solref: equality constraint reference derivative     (*, neq, mjNREF)
-    res_eq_solimp: equality constraint impedance derivative     (*, neq, mjNIMP)
     ten_length: replayed tendon length                          (nworld, ntendon)
     ten_J: replayed tendon Jacobian                             (nworld, nJten)
     ten_wrapnum: replayed tendon wrap count                     (nworld, ntendon)
@@ -394,15 +488,6 @@ class BackwardContext:
   adj_cinert: array("nworld", "nbody", vec10) = None
   adj_cfrc_body: array("nworld", "nbody", wp.spatial_vector) = None
 
-  # Constraint parameter accumulators use the parameter's batch dimension.
-  res_jnt_solref: array("*", "njnt", wp.vec2) = None
-  res_jnt_solimp: array("*", "njnt", vec5) = None
-  res_dof_solref: array("*", "nv", wp.vec2) = None
-  res_dof_solimp: array("*", "nv", vec5) = None
-  res_dof_frictionloss: array("*", "nv", float) = None
-  res_eq_solref: array("*", "neq", wp.vec2) = None
-  res_eq_solimp: array("*", "neq", vec5) = None
-
   ten_length: array("nworld", "ntendon", float) = None
   ten_J: array("nworld", "nJten", float) = None
   ten_wrapnum: array("nworld", "ntendon", int) = None
@@ -428,7 +513,7 @@ class BackwardContext:
 
 @dataclasses.dataclass
 class SavedIntegration:
-  """Arrays borrowed from the forward integrator.
+  """Values retained from the forward integrator.
 
   The velocity update is qvel_next = qvel + dt * qacc_step. For an explicit update,
   qacc_step is the solver's qacc and Q is None. Otherwise the integrator solves
@@ -436,11 +521,12 @@ class SavedIntegration:
   velocity derivative of the forces treated implicitly.
 
   For standalone free bodies, implicitfast resets their rows of Q to M and adds gyroscopic
-  terms to each free_block for a separate 6x6 solve. Backward rebuilds the constraint Hessian H.
+  terms to each free_block for a separate 6x6 solve. Compact tiled steps with only scalar
+  transmissions keep the exact diagonal of Q and read its off-diagonals from M.
 
   Attributes:
     qacc_step: acceleration passed to advance                   (nworld, nv)
-    Q: unfactored integration matrix in the CSR layout of M     (nworld, nC)
+    Q: unfactored integration matrix or just its diagonal      (nworld, nC or nv)
     free_block: free-body blocks before gyroscopic correction   (nworld, nbodyfree, 6, 6)
   """
 
@@ -468,7 +554,7 @@ class SavedStep:
     out_buffers: output array bindings and byte ranges used to match a step or integrator
     poses_used: whether to propagate gradients from the step's pose outputs
     replay_poses: whether a later kinematics call overwrote the step's poses
-    replay_dynamics: whether other steps reuse the same dynamics and contact buffers
+    shared_fields: intermediate arrays shared with other steps and rebuilt on demand
   """
 
   m: Model
@@ -484,7 +570,17 @@ class SavedStep:
 
   poses_used: bool = True
   replay_poses: bool = False
-  replay_dynamics: bool = False
+  shared_fields: frozenset[str] = frozenset()
+
+  @property
+  def compact(self) -> bool:
+    """A compact step shares Jacobian scratch but retains its constraint rows.
+
+    If a later recording also reuses the rows, the step needs dynamics
+    replay. Keep the full set of overwritten fields for that case.
+    """
+    shared = self.shared_fields
+    return shared.issuperset(BackwardFields.STEP_JACOBIAN) and shared.isdisjoint(BackwardFields.CONSTRAINT_SAVED)
 
 
 @dataclasses.dataclass

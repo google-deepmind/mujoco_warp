@@ -17,7 +17,7 @@
 MuJoCo Warp kernels are compiled with `enable_backward=False`, so recording API functions on a
 `wp.Tape` would produce wrong gradients (Warp skips their adjoints). `differentiable` wraps every
 public function: outside a tape the wrapper calls the function directly; inside a tape, functions
-without a registered `BackwardRule` raise `NotImplementedError`, and functions with a rule are
+without a registered `AdjointRule` raise `NotImplementedError`, and functions with a rule are
 validated and recorded with either a custom backward or their native kernel adjoints.
 """
 
@@ -208,13 +208,7 @@ def _retain_native_input(arg, pending: set[wp.array], saved: dict[wp.array, wp.a
 
 
 def _save_native_reads(tape: wp.Tape, outputs: tuple[wp.array, ...]):
-  """Retain native kernel inputs about to be overwritten by an in-place call.
-
-  Warp replays each native adjoint with its original array objects. Give
-  those reads a private value and keep accumulating into the original grad.
-  Stop at the previous writer of each field. Replace the recorded argument
-  list, never the caller's list or the simulation arrays.
-  """
+  """Save kernel inputs for backward before an in-place call overwrites them."""
   pending = set(outputs)
   saved = {}
 
@@ -302,7 +296,7 @@ def get(obj: object, path: str) -> object:
 
 
 @dataclasses.dataclass(frozen=True)
-class BackwardRule:
+class AdjointRule:
   """Reverse-mode rule for an API function.
 
   The rule lists the arrays the function differentiates. It must also list every field with
@@ -344,11 +338,11 @@ class BackwardRule:
   record: Callable[..., Recording | None] | None = None
 
 
-RULES: dict[str, BackwardRule | None] = {}  # wrapped function name -> rule
+RULES: dict[str, AdjointRule | None] = {}  # wrapped function name -> rule
 _PARAMS: dict[str, tuple[str, ...]] = {}  # wrapped function name -> parameter names
 
 
-def register_backward(
+def register_adjoint(
   fn: Callable | str,
   backward: Callable[..., None] | None = None,
   *,
@@ -360,7 +354,7 @@ def register_backward(
   supported: Callable[..., Sequence[str] | str | None] | None = None,
   record: Callable[..., Recording | None] | None = None,
 ) -> Callable:
-  """Registers the `BackwardRule` for API function `fn` (a function or its name).
+  """Registers the `AdjointRule` for API function `fn` (a function or its name).
 
   Can be called directly or used as a decorator on `backward`. `out_fields` defaults to
   `in_fields`.
@@ -386,7 +380,7 @@ def register_backward(
 
   def register(bwd: Callable[..., None] | None) -> Callable[..., None] | None:
     fields = (in_fields, out_fields, model_fields, render_fields, array_args)
-    RULES[name] = BackwardRule(bwd, *map(tuple, fields), supported=supported, record=record)
+    RULES[name] = AdjointRule(bwd, *map(tuple, fields), supported=supported, record=record)
     return bwd
 
   # A direct call installs the rule now. As a decorator, register fills in the backward below.

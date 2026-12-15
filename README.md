@@ -131,22 +131,23 @@ MuJoCo Warp supports the same features as MuJoCo with the following exceptions:
 
 # Differentiability
 
-Differentiability is available through [Warp tapes](https://nvidia.github.io/warp/user_guide/differentiability.html):
+Use a [Warp tape](https://nvidia.github.io/warp/user_guide/differentiability.html) to differentiate `mjw.step` and `mjw.fwd_kinematics`. For example, seed the final velocity with its own value to differentiate half its squared norm with respect to the initial state and control.
 
 ```python
 m = mjw.put_model(mjm)
-nstep = 4
-data = [mjw.make_data(mjm) for _ in range(nstep + 1)]
-
+data = [mjw.make_data(mjm) for _ in range(5)]
 with wp.Tape() as tape:
-  for i in range(nstep):
-    mjw.step(m, data[i], data[i + 1])
-  mjw.fwd_kinematics(m, data[-1])
-  loss = ...
-tape.backward(loss=loss)
+  for d, d_out in zip(data, data[1:]):
+    mjw.step(m, d, d_out)
+
+v = data[-1].qvel
+tape.backward(grads={v: wp.clone(v, requires_grad=False)})
+ctrl_grad = data[0].ctrl.grad
 ```
 
-Pass a separate `Data` object as `d_out` for each recorded step. Preserve the contents of `d` and `d_out` until `tape.backward()`.
+Pass a separate `Data` output for each recorded step and preserve its contents until backward. For a loss on the final body or site poses, call `mjw.fwd_kinematics(m, data[-1])` inside the tape after the last step.
+
+Step gradients support rigid bodies, selected flex and tendon models, and muscle actuators. Use the Newton solver, Euler or implicitfast integration, and pyramidal or elliptic friction cones. Disable sleeping. The derivative assumes a converged solution and holds contact features and constraint branches fixed. If Newton or line search stops early, the gradient at the recorded acceleration can differ from the derivative of those finite iterations.
 
 # Batch Rendering
 

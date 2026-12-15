@@ -147,7 +147,9 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <default><geom size=".06" mass="1" contype="0" conaffinity="0"/></default>
+        <default>
+          <geom size=".06" mass="1" contype="0" conaffinity="0"/>
+        </default>
         <worldbody>
           <body mocap="true" pos=".3 -.2 .8" euler="10 -15 20">
             <body pos=".1 .2 -.1">
@@ -165,7 +167,9 @@ class SmoothAdjointKinematicsTest(parameterized.TestCase):
             <body/>
           </body>
           <body mocap="true" pos=".5 .6 .2" euler="-20 5 10">
-            <body pos="0 -.1 .1"><geom/></body>
+            <body pos="0 -.1 .1">
+              <geom/>
+            </body>
           </body>
         </worldbody>
       </mujoco>
@@ -262,11 +266,22 @@ class SmoothAdjointTest(parameterized.TestCase):
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <default><geom size=".04" mass=".5" contype="0" conaffinity="0"/></default>
+        <default>
+          <geom size=".04" mass=".5" contype="0" conaffinity="0"/>
+        </default>
         <worldbody>
-          <body><freejoint/><geom/>
-            <body pos=".3 .1 0"><joint type="slide" axis="0 1 0"/><joint type="ball"/><geom/>
-              <body pos=".1 -.2 .3"><joint axis="1 1 0"/><joint axis="0 1 0"/><geom/></body>
+          <body>
+            <freejoint/>
+            <geom/>
+            <body pos=".3 .1 0">
+              <joint type="slide" axis="0 1 0"/>
+              <joint type="ball"/>
+              <geom/>
+              <body pos=".1 -.2 .3">
+                <joint axis="1 1 0"/>
+                <joint axis="0 1 0"/>
+                <geom/>
+              </body>
               {'<body pos=".1 0 0"><geom/></body>' * fixed_bodies}
             </body>
           </body>
@@ -372,8 +387,13 @@ class SmoothAdjointTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option timestep=".005" integrator="implicitfast"><flag contact="disable"/></option>
-        <default><joint damping=".2" armature=".1"/><geom size=".04" mass=".3"/></default>
+        <option timestep=".005" integrator="implicitfast">
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint damping=".2" armature=".1"/>
+          <geom size=".04" mass=".3"/>
+        </default>
         <worldbody>
           <replicate count="{groups}" offset=".6 0 0">
             <body pos=".1 .2 .3">
@@ -384,7 +404,9 @@ class SmoothAdjointTest(parameterized.TestCase):
                 <geom pos=".05 0 0"/>
                 <body pos=".1 .03 0" gravcomp=".6">
                   <geom pos=".02 0 0"/>
-                  <body pos=".1 0 0"><geom mass="0"/></body>
+                  <body pos=".1 0 0">
+                    <geom mass="0"/>
+                  </body>
                   <body pos=".04 .1 0">
                     <joint type="slide" axis="1 0 0"/>
                     <geom/>
@@ -443,8 +465,12 @@ class SmoothAdjointTest(parameterized.TestCase):
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option timestep=".004" gravity="0 0 0"><flag contact="disable"/></option>
-        <default><geom size=".01" mass=".25"/></default>
+        <option timestep=".004" gravity="0 0 0">
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <geom size=".01" mass=".25"/>
+        </default>
         <worldbody>{"".join(bodies)}</worldbody>
       </mujoco>
       """,
@@ -474,7 +500,9 @@ class SmoothAdjointTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option integrator="implicitfast"><flag contact="disable"/></option>
+        <option integrator="implicitfast">
+          <flag contact="disable"/>
+        </option>
         <worldbody><body><joint armature=".1"/><geom size=".03" mass=".5"/>{chain * branches}</body></worldbody>
       </mujoco>
       """,
@@ -550,11 +578,15 @@ class SmoothAdjointTest(parameterized.TestCase):
           <body pos="0 0 .7">
             <joint type="slide" axis="0 1 0"/>
             <geom size=".05" mass=".7"/>
-            <body pos=".1 .1 0"><geom size=".03" mass=".1"/></body>
+            <body pos=".1 .1 0">
+              <geom size=".03" mass=".1"/>
+            </body>
             {'<body pos=".2 -.1 .02"><geom size=".01" mass=".002"/></body>' * extra}
           </body>
         </worldbody>
-        <option><flag contact="disable"/></option>
+        <option>
+          <flag contact="disable"/>
+        </option>
       </mujoco>
       """,
       nworld=nworld,
@@ -628,10 +660,12 @@ class SmoothAdjointTest(parameterized.TestCase):
       xml=f"""
       <mujoco>
         <option gravity="0 0 0"/>
-        <worldbody><body>
-          <joint type="{joint}" stiffness="2"/>
-          <geom type="box" size=".1 .2 .3" mass="1" contype="0" conaffinity="0"/>
-        </body></worldbody>
+        <worldbody>
+          <body>
+            <joint type="{joint}" stiffness="2"/>
+            <geom type="box" size=".1 .2 .3" mass="1" contype="0" conaffinity="0"/>
+          </body>
+        </worldbody>
       </mujoco>
       """,
       nworld=nworld,
@@ -678,6 +712,7 @@ class InertialParameterTest(parameterized.TestCase):
 
   @parameterized.product(integrator=("Euler", "implicitfast"), worlds=((1, 1), (2, 1), (2, 2)))
   def test_mass_and_armature(self, integrator, worlds):
+    """Mass and armature gradients include both the acceleration and integration terms."""
     nworld, model_worlds = worlds
     mjm, _, m, d = test_data.fixture(
       xml=f"""
@@ -706,7 +741,7 @@ class InertialParameterTest(parameterized.TestCase):
     m.body_mass.requires_grad = m.dof_armature.requires_grad = True
     out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
     for name in ("qpos", "qvel", "qacc"):
-      getattr(out, name).fill_(wp.inf)
+      vars(out)[name].fill_(wp.inf)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
     m.body_mass.grad.fill_(0.25)
@@ -876,14 +911,20 @@ class InertialParameterTest(parameterized.TestCase):
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option integrator="implicitfast"><flag contact="disable"/></option>
+        <option integrator="implicitfast">
+          <flag contact="disable"/>
+        </option>
         <worldbody>
-          <body><geom size=".1"/></body>
+          <body>
+            <geom size=".1"/>
+          </body>
           <body>
             <joint axis="1 0 0" damping=".2"/>
             <joint axis="0 1 0" damping=".1"/>
             <inertial pos=".1 -.1 .2" mass="1" diaginertia=".2 .3 .4" euler="11 19 -27"/>
-            <body pos=".2 .1 0"><geom type="box" size=".1 .04 .05" mass=".6"/></body>
+            <body pos=".2 .1 0">
+              <geom type="box" size=".1 .04 .05" mass=".6"/>
+            </body>
           </body>
         </worldbody>
       </mujoco>
@@ -933,7 +974,9 @@ class InertialParameterTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option timestep=".004" integrator="implicitfast"><flag contact="disable"/></option>
+        <option timestep=".004" integrator="implicitfast">
+          <flag contact="disable"/>
+        </option>
         <worldbody>
           {sliders}
           <body pos="0 0 1" euler="8 4 10" gravcomp=".15">
@@ -949,7 +992,9 @@ class InertialParameterTest(parameterized.TestCase):
             </body>
           </body>
         </worldbody>
-        <actuator><position joint="wrist" kp="8" kv=".6"/></actuator>
+        <actuator>
+          <position joint="wrist" kp="8" kv=".6"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,
@@ -1219,6 +1264,76 @@ class ActuationTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*out.qacc.numpy()))
 
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
+  def test_change_gain_type(self, nworld, integrator):
+    """Switch a stateless actuator between fixed and affine gains after recording."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".01" integrator="{integrator}"/>
+        <worldbody>
+          <body>
+            <joint name="slide" type="slide"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <general joint="slide" gainprm="1 3 0"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"actuator_gainprm": nworld},
+    )
+    state = np.array([[0.5, 0, 0.5], [-0.3, 0.2, -0.4]], np.float32)[:nworld]
+    gain = m.actuator_gainprm.numpy().copy()
+    if nworld == 2:
+      gain[1, 0, :3] = (0.7, -2, 1.5)
+      m.actuator_gainprm.assign(gain)
+    inputs = (d.qpos, d.qvel, d.ctrl)
+    for arr, x in zip(inputs, np.split(state, 3, axis=1)):
+      arr.assign(x.copy())
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    seed = wp.ones_like(out.qvel)
+
+    def run():
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    def velocity(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[0], mjd.qvel[0], mjd.ctrl[0] = x
+      mujoco.mj_step(mjm, mjd)
+      return mjd.qvel[0]
+
+    run()
+    if d.qpos.device.is_cuda:
+      with wp.ScopedCapture() as capture:
+        run()
+    for kind in (mjw.GainType.FIXED, mjw.GainType.AFFINE, mjw.GainType.FIXED):
+      m.actuator_gaintype.fill_(int(kind))
+      mjm.actuator_gaintype[0] = int(kind)
+      out.qvel.fill_(wp.inf)
+      for arr in inputs:
+        arr.grad.fill_(wp.inf)
+      if d.qpos.device.is_cuda:
+        wp.capture_launch(capture.graph)
+      else:
+        run()
+      actual = np.column_stack([a.grad.numpy() for a in inputs])
+      qvel = out.qvel.numpy()[:, 0]
+      for w, x in enumerate(state.astype(float)):
+        mjm.actuator_gainprm[:] = gain[w]
+        np.testing.assert_allclose(qvel[w], velocity(x), rtol=1e-5, atol=1e-7)
+        expected = [(velocity(x + h) - velocity(x - h)) / 2e-6 for h in np.eye(3) * 1e-6]
+        np.testing.assert_allclose(actual[w], expected, rtol=1e-5, atol=1e-7)
+      if nworld == 2:
+        self.assertFalse(np.allclose(*actual))
+
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), limit=("control", "force"))
   def test_damped_control(self, nworld, integrator, limit):
     limits = 'ctrlrange="-.5 .5"' if limit == "control" else 'forcerange="-.5 .5"'
@@ -1322,7 +1437,10 @@ class ActuationTest(parameterized.TestCase):
       <mujoco>
         <option timestep=".005" integrator="{integrator}" gravity="0 0 0"/>
         <worldbody>
-          <body><joint name="slide" type="slide" axis="1 0 0" damping=".2"/><geom size=".1" mass=".3"/></body>
+          <body>
+            <joint name="slide" type="slide" axis="1 0 0" damping=".2"/>
+            <geom size=".1" mass=".3"/>
+          </body>
         </worldbody>
         <actuator>
           <general joint="slide" dyntype="{dyn}" dynprm=".025" actearly="{str(early).lower()}"
@@ -1360,11 +1478,153 @@ class ActuationTest(parameterized.TestCase):
       mujoco.mj_step(mjm, mjd, nstep=steps)
       return np.array([mjd.qpos[0], mjd.qvel[0], mjd.act[0], mjd.act_dot[0]])
 
+    result = np.column_stack([a.numpy() for a in outputs])
     for w in range(nworld):
       x = state[w].astype(float)
-      np.testing.assert_allclose([a.numpy()[w, 0] for a in outputs], evaluate(x), rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(result[w], evaluate(x), rtol=1e-5, atol=1e-5)
       reference = np.array([0.0, 0.0, 0.17, -0.23])
       reference += [weights @ (evaluate(x + h) - evaluate(x - h)) / 2e-6 for h in np.eye(4) * 1e-6]
+      np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
+  def test_fixed_tendon_updates(self, nworld, integrator):
+    """Change fixed-tendon coefficients from zero after warm-up and after capture."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".01" integrator="{integrator}" gravity="0 0 0" tolerance="1e-12"/>
+        <worldbody>
+          <body>
+            <joint name="a" type="slide" axis="1 0 0"/>
+            <geom size=".05" mass="1"/>
+            <body pos="0 0 1">
+              <joint name="b" type="slide" axis="1 1 0"/>
+              <geom size=".05" mass=".8"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="t" springlength="-.02 .02">
+            <joint joint="a" coef=".8"/>
+            <joint joint="b" coef="-.3"/>
+          </fixed>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=8,
+      batch_sizes={"tendon_stiffness": nworld, "tendon_damping": nworld},
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=8)
+    state = np.array([[0.12, -0.03, 0.4, 0.1], [-0.16, 0.08, -0.25, 0.3]], np.float32)[:nworld]
+    d.qpos.assign(state[:, :2].copy())
+    d.qvel.assign(state[:, 2:].copy())
+    seed = wp.ones_like(out.qvel)
+
+    def run():
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+        mjw.fwd_kinematics(m, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    run()
+    if d.qpos.device.is_cuda:
+      with wp.ScopedCapture() as capture:
+        run()
+    for scale in (1.0, 0.0):
+      stiffness = scale * np.array([[40.0], [12.0]], np.float32)[:nworld]
+      damping = scale * np.array([[25.0], [8.0]], np.float32)[:nworld]
+      m.tendon_stiffness.assign(stiffness)
+      m.tendon_damping.assign(damping)
+      m.tendon_armature.fill_(0.03)
+      m.tendon_stiffnesspoly.fill_(wp.vec2(0.4, 0.8))
+      m.tendon_dampingpoly.fill_(wp.vec2(2.0, 0.3))
+      mjw.set_const(m, d)
+      if d.qpos.device.is_cuda:
+        wp.capture_launch(capture.graph)
+      else:
+        run()
+
+      actual = np.column_stack([d.qpos.grad.numpy(), d.qvel.grad.numpy()])
+      for w in range(nworld):
+        mjm.tendon_stiffness[:] = stiffness[w]
+        mjm.tendon_damping[:] = damping[w]
+        mjm.tendon_armature[:] = 0.03
+        mjm.tendon_stiffnesspoly[:] = [0.4, 0.8]
+        mjm.tendon_dampingpoly[:] = [2.0, 0.3]
+        mujoco.mj_setConst(mjm, mjd)
+
+        def evaluate(x):
+          mujoco.mj_resetData(mjm, mjd)
+          mjd.qpos[:], mjd.qvel[:] = np.split(x, 2)
+          mujoco.mj_step(mjm, mjd)
+          return mjd.qvel.copy()
+
+        x = state[w].astype(float)
+        np.testing.assert_allclose(out.qvel.numpy()[w], evaluate(x), rtol=1e-5, atol=1e-6)
+        expected = [(evaluate(x + h).sum() - evaluate(x - h).sum()) / 2e-6 for h in np.eye(4) * 1e-6]
+        np.testing.assert_allclose(actual[w], expected, rtol=1e-5, atol=1e-6)
+      if nworld == 2:
+        self.assertFalse(np.allclose(*actual))
+
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
+  def test_fixed_tendon(self, nworld, integrator):
+    """A constant moment row distributes one gripper control to two scalar joints."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".005" integrator="{integrator}" gravity="0 0 0"/>
+        <worldbody>
+          <body>
+            <joint name="left" type="slide" axis="1 0 0" damping=".2"/>
+            <geom size=".01" mass=".3"/>
+            <body pos=".25 0 0">
+              <joint name="right" type="slide" axis="0 1 0" damping=".12"/>
+              <geom size=".01" mass=".5"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="split">
+            <joint joint="left" coef=".7"/>
+            <joint joint="right" coef="-.3"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <general tendon="split" gear="1.4" gaintype="affine" gainprm="5 .8 .4" biastype="affine" biasprm="0 -3 -1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    state = np.array([[0.13, -0.04, 0.2, 0.07, 0.43], [-0.25, 0.1, 0.06, -0.07, -0.2]], dtype=np.float32)[:nworld]
+    fields = (d.qpos, d.qvel, d.ctrl)
+    for a, values in zip(fields, np.split(state, [2, 4], axis=1)):
+      a.assign(values.copy())
+    states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(4)]
+    out = states[-1]
+    with wp.Tape() as tape:
+      for src, dst in zip(states, states[1:]):
+        mjw.step(m, src, dst)
+      mjw.fwd_kinematics(m, out)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    actual = np.column_stack([a.grad.numpy() for a in fields])
+
+    def evaluate(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[:], mjd.qvel[:], mjd.ctrl[:] = np.split(x, [2, 4])
+      mujoco.mj_step(mjm, mjd, nstep=4)
+      return mjd.qvel.sum()
+
+    for w in range(nworld):
+      x = state[w].astype(float)
+      reference = [(evaluate(x + h) - evaluate(x - h)) / 2e-6 for h in np.eye(5) * 1e-6]
       np.testing.assert_allclose(actual[w], reference, rtol=1e-5, atol=1e-5)
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
@@ -1416,7 +1676,12 @@ class ActuationTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <worldbody><body><joint name="slide" type="slide"/><geom size=".1"/></body></worldbody>
+        <worldbody>
+          <body>
+            <joint name="slide" type="slide"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
         <actuator>
           <position joint="slide" kp="3" kv="2" gear="2" forcerange="-2 2"/>
           <motor joint="slide" gear="-1"/>
@@ -1454,7 +1719,9 @@ class ActuationTest(parameterized.TestCase):
             <geom size=".1" mass=".3"/>
           </body>
         </worldbody>
-        <actuator><position joint="slide" kp="2.5" kv=".3" gear="1.3" ctrlrange="-.6 .6" forcerange="-1.2 1.2"/></actuator>
+        <actuator>
+          <position joint="slide" kp="2.5" kv=".3" gear="1.3" ctrlrange="-.6 .6" forcerange="-1.2 1.2"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,

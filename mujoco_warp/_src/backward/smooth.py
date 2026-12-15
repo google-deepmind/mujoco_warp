@@ -830,11 +830,10 @@ def _rne_contract(
   return wp.dot(_rne_body_force(ci, cv, ca), force_bar) + wp.dot(math.inert_vec(ci, mass_ca), mass_force_bar)
 
 
-def rne_indices(m: Model, info: ModelInfo) -> ModelInfo:
+def rne_indices(m: Model, info: ModelInfo, joint_type: np.ndarray) -> ModelInfo:
   """Assign one lane per joint axis and group bodies sharing a rigid motion."""
   if not m.body_parentid.device.is_cuda:
     return info
-  joint_type = m.jnt_type.numpy()
   # A free joint folds its translation into its three rotation lanes.
   size = m.nv - 3 * int(np.count_nonzero(joint_type == JointType.FREE))
   if not size or size > 128:
@@ -980,6 +979,7 @@ def _rne_vjp_fused(
   welded: bool,
   multi: bool,
   store_body_grads: bool,
+  compact: bool = False,
 ):
   """Reverse Newton-Euler dynamics, integration mass and external loads together.
 
@@ -989,7 +989,7 @@ def _rne_vjp_fused(
   """
   block = max(32, lanes)
 
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, cuda_max_registers=128)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False, **util_bwd.register_limit(128))
   def kernel(
     # Model:
     opt_gravity: wp.array[wp.vec3],
@@ -997,12 +997,18 @@ def _rne_vjp_fused(
     body_rootid: wp.array[int],
     body_dofnum: wp.array[int],
     body_dofadr: wp.array[int],
+    body_ipos: wp.array2d[wp.vec3],
+    body_iquat: wp.array2d[wp.quat],
+    body_mass: wp.array2d[float],
+    body_inertia: wp.array2d[wp.vec3],
     body_gravcomp: wp.array2d[float],
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
     xfrc_applied_in: wp.array2d[wp.spatial_vector],
     qacc_in: wp.array2d[float],
+    xpos_in: wp.array2d[wp.vec3],
+    xquat_in: wp.array2d[wp.quat],
     xipos_in: wp.array2d[wp.vec3],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
@@ -1118,8 +1124,19 @@ def _rne_vjp_fused(
         if body_gravcomp:
           gravity *= 1.0 - body_gravcomp[worldid % body_gravcomp.shape[0], link]
       ca = acc - wp.spatial_vector(wp.vec3(), gravity)
+      if wp.static(compact):
+        # Rotate the principal inertia into the same COM frame as the joint axes.
+        q = xquat_in[worldid, link]
+        pos = xpos_in[worldid, link] + math.rot_vec_quat(body_ipos[worldid % body_ipos.shape[0], link], q)
+        rot = math.mul_quat(q, body_iquat[worldid % body_iquat.shape[0], link])
+        mass = body_mass[worldid % body_mass.shape[0], link]
+        inertia = body_inertia[worldid % body_inertia.shape[0], link]
+        offset = pos - subtree_com_in[worldid, body_rootid[link]]
+        ci = smooth.inert_com(mass, inertia, math.quat_to_mat(rot), offset)
+      else:
+        ci = cinert_in[worldid, link]
       ci_bar, cv_bar, ca_bar, mass_ca_bar, body_force, body_mass_force = wp.grad(_rne_contract)(
-        cinert_in[worldid, link], cv, ca, delta_acc, z, -rhs_bar
+        ci, cv, ca, delta_acc, z, -rhs_bar
       )
       acc_bar += ca_bar
       delta_bar += mass_ca_bar
@@ -1128,7 +1145,8 @@ def _rne_vjp_fused(
       # A common linear velocity cancels from the inertial terms.
       velocity_bar += wp.spatial_top(cv_bar + math.motion_cross_force(cv, ca_bar))
       torque += wp.cross(gravity, wp.spatial_bottom(ca_bar))
-      offset = xipos_in[worldid, link] - subtree_com_in[worldid, body_rootid[link]]
+      if wp.static(not compact):
+        offset = xipos_in[worldid, link] - subtree_com_in[worldid, body_rootid[link]]
       omega = wp.spatial_top(z)
       linear = wp.spatial_bottom(z) + wp.cross(omega, offset)
       if live and tid == owner:
@@ -1222,7 +1240,7 @@ def _rne_vjp_fused(
   return kernel
 
 
-def _rne_backward_fused(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext):
+def _rne_backward_fused(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext, *, compact: bool = False):
   """Apply the fused inverse dynamics VJP in joint coordinates."""
   info = bc.model_info
   flags = m.opt.disableflags
@@ -1240,6 +1258,7 @@ def _rne_backward_fused(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext):
       info.rne_weldid is not None,
       info.rne_multi,
       bc.adj_cinert is not None,
+      compact and bc.adj_cinert is None,
     ),
     dim=(d_bwd.nworld + worlds_per_block - 1) // worlds_per_block,
     block_dim=block,
@@ -1249,11 +1268,17 @@ def _rne_backward_fused(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext):
       m.body_rootid,
       m.body_dofnum,
       m.body_dofadr,
+      m.body_ipos,
+      m.body_iquat,
+      m.body_mass,
+      m.body_inertia,
       m.body_gravcomp if passive else None,
       d_bwd.qpos,
       d_bwd.qvel,
       d_bwd.xfrc_applied,
       d_bwd.qacc,
+      d_bwd.xpos,
+      d_bwd.xquat,
       d_bwd.xipos,
       d_bwd.subtree_com,
       d_bwd.cdof,
@@ -2052,6 +2077,7 @@ def _joint_forces(nv: int, single_actuator: bool, deterministic: bool = False):
     dof_damping: wp.array2d[float],
     dof_dampingpoly: wp.array2d[wp.vec2],
     actuator_trntype: wp.array[int],
+    actuator_gaintype: wp.array[int],
     actuator_biastype: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_gainprm: wp.array2d[vec10],
@@ -2074,6 +2100,7 @@ def _joint_forces(nv: int, single_actuator: bool, deterministic: bool = False):
     lam: wp.array2d[float],
     qacc_step_in: wp.array2d[float],
     adj_efc_Ma: wp.array2d[float],
+    implicitfast: bool,
     # Out:
     qpos_spring_grad_out: wp.array2d[float],
     jnt_stiffness_grad_out: wp.array2d[float],
@@ -2133,8 +2160,7 @@ def _joint_forces(nv: int, single_actuator: bool, deterministic: bool = False):
     if wp.static(single_actuator):
       uid = actuator[joint]
       if uid >= 0 and not (opt_disableflags & DisableBit.ACTUATION):
-        # tau = gear * (gain * ctrl + bias(length, velocity)). Neither
-        # the gear nor the velocity slope varies on this clamp branch.
+        # At a force limit, both the force derivative and the implicit slope vanish.
         clamped = derivative._jnt_actfrc_clamped(
           jnt_dofadr, jnt_actfrclimited, jnt_actfrcrange, actuator_trntype, actuator_trnid, qfrc_actuator_in, w, uid
         )
@@ -2143,19 +2169,30 @@ def _joint_forces(nv: int, single_actuator: bool, deterministic: bool = False):
         if not clamped and (not actuator_forcelimited[uid] or (bounds[0] < force and force < bounds[1])):
           gear = actuator_gear[w % actuator_gear.shape[0], uid][0]
           force_bar = gear * lam[w, i]
+          qadr = jnt_qposadr[joint]
           if actuator_biastype[uid] == BiasType.AFFINE:
             bias = actuator_biasprm[w % actuator_biasprm.shape[0], uid]
-            qadr = jnt_qposadr[joint]
             adj_qpos_out[w, qadr] += force_bar * gear * bias[1]
             dv += force_bar * gear * bias[2]
-          limit = actuator_ctrlrange[w % actuator_ctrlrange.shape[0], uid]
+
           ctrl = ctrl_in[w, uid]
-          if (
-            (opt_disableflags & DisableBit.CLAMPCTRL)
-            or not actuator_ctrllimited[uid]
-            or (limit[0] <= ctrl and ctrl <= limit[1])
-          ):
-            adj_ctrl_out[w, uid] += force_bar * actuator_gainprm[w % actuator_gainprm.shape[0], uid][0]
+          limit = actuator_ctrlrange[w % actuator_ctrlrange.shape[0], uid]
+          limited = actuator_ctrllimited[uid] and not (opt_disableflags & DisableBit.CLAMPCTRL)
+          prm = actuator_gainprm[w % actuator_gainprm.shape[0], uid]
+          gain = prm[0]
+          slope_grad = float(0.0)
+          if actuator_gaintype[uid] == GainType.AFFINE:
+            # The scalar transmission maps both position and velocity by gear.
+            gain = prm[0] + prm[1] * (gear * qpos_in[w, qadr]) + prm[2] * (gear * qvel_in[w, i])
+            signal = wp.clamp(ctrl, limit[0], limit[1]) if limited else ctrl
+            adj_qpos_out[w, qadr] += force_bar * signal * gear * prm[1]
+            dv += force_bar * signal * gear * prm[2]
+            if implicitfast:
+              # The velocity slope in Q also depends on the control.
+              dt = opt_timestep[w % opt_timestep.shape[0]]
+              slope_grad = dt * (gear * adj_efc_Ma[w, i]) * (gear * qacc_step_in[w, i]) * prm[2]
+          if not limited or (limit[0] <= ctrl and ctrl <= limit[1]):
+            adj_ctrl_out[w, uid] += force_bar * gain + slope_grad
     adj_qvel_out[w, i] += dv
 
   return kernel
@@ -2183,6 +2220,7 @@ def _joint_forces_backward(m: Model, d_in: Data, d_bwd: Data, qacc_step: wp.arra
       m.dof_damping,
       m.dof_dampingpoly,
       m.actuator_trntype,
+      m.actuator_gaintype,
       m.actuator_biastype,
       m.actuator_trnid,
       m.actuator_gainprm,
@@ -2203,6 +2241,7 @@ def _joint_forces_backward(m: Model, d_in: Data, d_bwd: Data, qacc_step: wp.arra
       bc.lam,
       qacc_step,
       bc.adj_efc_Ma,
+      m.opt.integrator == IntegratorType.IMPLICITFAST,
     ],
     outputs=[
       m.qpos_spring.grad,
@@ -2801,7 +2840,15 @@ def _actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_ste
 
 
 def smooth_backward(
-  m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext, *, uses_velocity_solve: bool
+  m: Model,
+  d_in: Data,
+  d_out: Data,
+  d_bwd: Data,
+  qacc_step: wp.array,
+  bc: BackwardContext,
+  *,
+  uses_velocity_solve: bool,
+  compact: bool = False,
 ):
   """Contract smooth forces and inverse dynamics with the implicit multiplier.
 
@@ -2816,7 +2863,7 @@ def smooth_backward(
     _actuation_backward(m, d_in, d_out, d_bwd, qacc_step, bc)
 
   if use_fused_rne(m, bc.model_info):
-    _rne_backward_fused(m, d_in, d_bwd, bc)
+    _rne_backward_fused(m, d_in, d_bwd, bc, compact=compact)
   else:
     _applied_force_backward(m, d_in, d_bwd, bc.lam)
     _rne_backward(m, d_bwd, bc, uses_velocity_solve=uses_velocity_solve)

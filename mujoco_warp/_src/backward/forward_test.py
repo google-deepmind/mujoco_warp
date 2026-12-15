@@ -148,6 +148,54 @@ class ForwardTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*expected.numpy()))
 
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
+  def test_compact_diagonal(self, nworld, integrator):
+    """A coupled velocity solve keeps only the diagonal that differs from the mass matrix."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("Compact integration uses CUDA tiles.")
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" jacobian="sparse"/>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0" damping=".4"/>
+            <joint type="slide" axis=".2 0 1" damping=".7"/>
+            <geom size=".1" mass=".6"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=8,
+    )
+    self.assertGreater(m.nC, m.nv)
+    d.qvel.assign(np.array([[0.1, 0.3], [-0.4, 0.2]], np.float32)[:nworld])
+    seed = wp.array(np.array([[0.3, -0.2], [-0.1, 0.7]], np.float32)[:nworld])
+
+    def run(compact):
+      states = [d] + [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=8) for _ in range(3)]
+      if compact:
+        for name in BackwardFields.STEP_JACOBIAN:
+          setattr(states[3].efc, name, getattr(states[1].efc, name))
+      with wp.Tape() as tape:
+        for src, dst in zip(states, states[1:]):
+          mjw.step(m, src, dst)
+      _, last = next(diff.recorded_states(tape))
+      self.assertEqual(last.compact, compact)
+      tape.zero()
+      tape.backward(grads={states[-1].qvel: seed})
+      return last.integration.Q.numpy().copy(), d.qvel.grad.numpy().copy()
+
+    full, expected = run(False)
+    diagonal, actual = run(True)
+    self.assertEqual(diagonal.shape, (nworld, m.nv))
+    np.testing.assert_array_equal(diagonal, full[:, m.M_rowadr.numpy() + m.M_rownnz.numpy() - 1])
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+
   @parameterized.product(nworld=(1, 2), nv=(33, 36, 40))
   def test_single_block_advance(self, nworld, nv):
     """Compare acceleration cotangents with a dense velocity solve on branched trees."""
@@ -175,10 +223,11 @@ class ForwardTest(parameterized.TestCase):
     tape.backward(grads={out.qvel: wp.array(seed)})
     actual = step.context.adj_efc_Ma.numpy()
     row, col = m.M_hinit_i.numpy(), m.M_colind.numpy()
+    packed, dt = step.integration.Q.numpy(), m.opt.timestep.numpy()[0]
     for w in range(nworld):
       q = np.zeros((nv, nv))
-      q[row, col] = q[col, row] = step.integration.Q.numpy()[w]
-      rhs = seed[w].astype(float) * m.opt.timestep.numpy()[0]
+      q[row, col] = q[col, row] = packed[w]
+      rhs = seed[w].astype(float) * dt
       residual = q @ actual[w] - rhs
       scale = np.linalg.norm(q) * np.linalg.norm(actual[w]) + np.linalg.norm(rhs)
       self.assertLess(np.linalg.norm(residual) / scale, 2e-7)
@@ -466,6 +515,7 @@ class ForwardTest(parameterized.TestCase):
       called.append((model, data))
 
     # Install the callback after fixed model metadata has been cached.
+    self.assertEmpty(forward_bwd._step_supported(m, d, out))
     m.callback.contactfilter = contactfilter
     if case == "active":
       with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, "contactfilter"):
@@ -643,7 +693,10 @@ class ForwardTest(parameterized.TestCase):
             <geom type="capsule" size=".1 .12" euler="0 90 0" mass=".6"/>
           </body>
         </worldbody>
-        <actuator><motor joint="z"/><motor joint="z" gear="2"/></actuator>
+        <actuator>
+          <motor joint="z"/>
+          <motor joint="z" gear="2"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,
@@ -652,7 +705,7 @@ class ForwardTest(parameterized.TestCase):
       qvel_noise=0.05,
     )
     m.opt.deterministic = mjw.DeterminismType.ATOMICS
-    params = (m.body_mass, m.jnt_stiffness, m.dof_damping, m.dof_armature)
+    params = (m.body_mass, m.jnt_stiffness, m.dof_damping, m.dof_armature, m.dof_frictionloss)
     for param in params:
       param.requires_grad = True
     rng = np.random.default_rng(42)
@@ -669,12 +722,13 @@ class ForwardTest(parameterized.TestCase):
     reverse()
     with wp.ScopedCapture() as capture:
       reverse()
-    wp.capture_launch(capture.graph)
     arrays = (d.qpos, d.qvel, d.ctrl, *params)
     expected = [a.grad.numpy().copy() for a in arrays]
     for grad in expected:
       self.assertGreater(np.linalg.norm(grad), 0.0)
     for _ in range(3):
+      for a in arrays:
+        a.grad.fill_(wp.inf)
       wp.capture_launch(capture.graph)
       for a, grad in zip(arrays, expected):
         np.testing.assert_array_equal(a.grad.numpy(), grad)
@@ -687,9 +741,18 @@ class StateTest(parameterized.TestCase):
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option timestep=".01"><flag sensor="disable"/></option>
-        <worldbody><body><joint name="j" type="slide"/><geom size=".1"/></body></worldbody>
-        <sensor><jointpos joint="j" nsample="4" delay=".02"/></sensor>
+        <option timestep=".01">
+          <flag sensor="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j" type="slide"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <jointpos joint="j" nsample="4" delay=".02"/>
+        </sensor>
       </mujoco>
       """,
       nworld=nworld,
@@ -704,16 +767,18 @@ class StateTest(parameterized.TestCase):
     out.history.fill_(wp.inf)
     mjw.step(m, d, out)
     np.testing.assert_array_equal(d.sensordata.numpy(), readings)
+    qpos, history = d.qpos.numpy(), d.history.numpy()
+    sensors, next_history = out.sensordata.numpy(), out.history.numpy()
     for world in range(nworld):
       native = mujoco.MjData(mjm)
-      native.qpos[:] = d.qpos.numpy()[world]
+      native.qpos[:] = qpos[world]
       native.sensordata[:] = readings[world]
-      native.history[:] = d.history.numpy()[world]
+      native.history[:] = history[world]
       mujoco.mj_step(mjm, native)
-      np.testing.assert_array_equal(out.sensordata.numpy()[world], native.sensordata)
-      np.testing.assert_allclose(out.history.numpy()[world], native.history, rtol=1e-5, atol=1e-5)
+      np.testing.assert_array_equal(sensors[world], native.sensordata)
+      np.testing.assert_allclose(next_history[world], native.history, rtol=1e-5, atol=1e-5)
     if nworld == 2:
-      self.assertFalse(np.allclose(*out.sensordata.numpy()))
+      self.assertFalse(np.allclose(*sensors))
 
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast", "discrete"), mode=("contacts", "warmstart"))
   def test_step_out_of_place(self, nworld, integrator, mode):
@@ -1149,10 +1214,14 @@ class StateTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <option gravity="0 0 0" timestep=".01"/>
-        <worldbody><body>
-          <joint axis="0 0 1"/><geom size=".1" mass="1"/>
-          <site/><site pos="1 0 0"/>
-        </body></worldbody>
+        <worldbody>
+          <body>
+            <joint/>
+            <geom size=".1" mass="1"/>
+            <site/>
+            <site pos="1 0 0"/>
+          </body>
+        </worldbody>
       </mujoco>
       """,
       nworld=nworld,
@@ -1341,16 +1410,81 @@ class StateTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
 
-  @parameterized.product(nworld=(1, 2), refresh=(False, True))
-  def test_compact_pose_backward(self, nworld, refresh):
+  @parameterized.parameters(1, 2)
+  def test_fixed_geom_after_pose_refresh(self, nworld):
+    """A pose refresh must differentiate the fixed plane used by the original step."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".01"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" condim="1"/>
+          <body pos="0 0 .09">
+            <joint type="slide"/>
+            <geom size=".1" condim="1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2,
+      njmax=4,
+    )
+    # Fixed geoms are initialized once per Data. Only the input has a tilted floor.
+    quat = d.geom_xquat.numpy().copy()
+    quat[0, 0] = (np.cos(np.pi / 6), 0, np.sin(np.pi / 6), 0)
+    d.geom_xquat.assign(quat)
+    height = np.array([[0.0], [0.04]], np.float32)[:nworld]
+    d.qpos.assign(height)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=2, njmax=4)
+    seed = wp.ones_like(out.qvel)
+
+    def velocity(q):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[0] = q
+      mujoco.mj_step(mjm, mjd)
+      return mjd.qvel[0]
+
+    expected = [velocity(q) for q in height[:, 0]]
+    deriv = [(velocity(q + 1e-6) - velocity(q - 1e-6)) / 2e-6 for q in height[:, 0].astype(float)]
+
+    def run(refresh):
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+        if refresh:
+          mjw.fwd_kinematics(m, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    for refresh in (False, True):
+      out.qvel.fill_(wp.inf)
+      run(refresh)
+      if d.qpos.device.is_cuda:
+        with wp.ScopedCapture() as capture:
+          run(refresh)
+        out.qvel.fill_(wp.inf)
+        d.qpos.grad.fill_(wp.inf)
+        wp.capture_launch(capture.graph)
+      np.testing.assert_allclose(out.qvel.numpy()[:, 0], expected, rtol=1e-5, atol=1e-6)
+      grad = d.qpos.grad.numpy()[:, 0].copy()
+      np.testing.assert_allclose(grad, deriv, rtol=1e-5, atol=1e-6)
+      if nworld == 2:
+        self.assertNotEqual(grad[0], grad[1])
+
+  @parameterized.product(nworld=(1, 2), refresh=(False, True), retain_poses=(False, True))
+  def test_compact_pose_backward(self, nworld, refresh, retain_poses):
     """A second backward pass must read the same site position in a nonlinear loss."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <option gravity="0 0 0" timestep=".1"/>
-        <worldbody><body>
-          <joint type="slide" axis="1 0 0"/><geom size=".1" mass="1"/><site pos=".1 0 0"/>
-        </body></worldbody>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".1" mass="1"/>
+            <site pos=".1 0 0"/>
+          </body>
+        </worldbody>
       </mujoco>
       """,
       nworld=nworld,
@@ -1360,7 +1494,10 @@ class StateTest(parameterized.TestCase):
     velocity = np.array([1.0, -0.25], np.float32)[:nworld]
     d.qvel.assign(velocity[:, None])
     a, b, out = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(3)]
-    c = dataclasses.replace(a, **{k: wp.empty_like(getattr(a, k)) for k in BackwardFields.STEP_SAVED})
+    fields = BackwardFields.STEP_SAVED
+    if retain_poses:
+      fields += BackwardFields.KINEMATICS_SCRATCH
+    c = dataclasses.replace(a, **{name: wp.clone(getattr(a, name)) for name in fields})
     loss = wp.empty(nworld, requires_grad=True)
     seed = wp.ones(nworld)
     with wp.Tape() as tape:
@@ -1635,9 +1772,14 @@ class CheckpointTest(parameterized.TestCase):
             <geom size=".1" mass="1"/>
             <site pos="0 0 .2"/>
           </body>
-          <body pos=".5 0 .09"><freejoint/><geom type="box" size=".1 .06 .1" mass=".5"/></body>
+          <body pos=".5 0 .09">
+            <freejoint/>
+            <geom type="box" size=".1 .06 .1" mass=".5"/>
+          </body>
         </worldbody>
-        <actuator><general joint="slider" dyntype="filter" dynprm=".05" gainprm="2"/></actuator>
+        <actuator>
+          <general joint="slider" dyntype="filter" dynprm=".05" gainprm="2"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,
@@ -1699,6 +1841,8 @@ class CheckpointTest(parameterized.TestCase):
       wp.copy(qacc, out.qacc)
       wp.copy(efc_Ma, out.efc.Ma)
       expected = [a.grad.numpy().copy() for a in inputs]
+      for a in inputs:
+        a.grad.fill_(wp.inf)
 
       # Overwrite the inputs as an in-place rollout would.
       mjw.step(m, d)
@@ -1768,11 +1912,15 @@ class CheckpointTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <option timestep=".005" integrator="implicitfast" gravity="0 0 0"/>
-        <worldbody><body>
-          <joint name="j" axis="0 0 1" damping=".25" armature=".03"/>
-          <geom size=".1" pos=".15 0 0" mass=".5"/>
-        </body></worldbody>
-        <actuator><position joint="j" kp="20" kv=".4" forcerange="-4 4"/></actuator>
+        <worldbody>
+          <body>
+            <joint name="j" damping=".25" armature=".03"/>
+            <geom size=".1" pos=".15 0 0" mass=".5"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <position joint="j" kp="20" kv=".4" forcerange="-4 4"/>
+        </actuator>
       </mujoco>
       """,
       nworld=nworld,
