@@ -5218,14 +5218,13 @@ class ProximalSolverTest(parameterized.TestCase):
     mjm.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     m = mjw.put_model(mjm)
     m.opt.deterministic = types.DeterminismType.ALL
-    d = mjw.make_data(mjm, nconmax=120, njmax=640)
+    # Settle the boxes to sleep in MuJoCo C; then wake the 2-dof tree with both frictionloss rows
+    # warmstarted at one linear side and pushed to the other before any quadratic refactorization.
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_step(mjm, mjd, 25)
+    d = mjw.put_data(mjm, mjd, nconmax=120, njmax=640)
     self.assertGreater(d.nvmax_pad, types.H_ONE_TILE_MAX)
     self.assertLessEqual(d.nvmax_pad, solver._SPARSE_BLOCK_CHOLESKY_DIM)
-
-    # the boxes fall asleep; then wake the 2-dof tree with both frictionloss rows warmstarted at
-    # one linear side and pushed to the other, before any quadratic change refactorizes
-    for _ in range(25):
-      mjw.step(m, d)
     qpos = d.qpos.numpy().copy()
     tree_asleep = d.tree_asleep.numpy().copy()
     qvel = np.zeros_like(d.qvel.numpy())

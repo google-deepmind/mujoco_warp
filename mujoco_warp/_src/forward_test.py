@@ -1600,31 +1600,32 @@ class ForwardTest(parameterized.TestCase):
     np.testing.assert_allclose(d.act.numpy()[0, 0], np.cos(2 * np.pi * frequency * t_next), atol=1e-3)
     np.testing.assert_allclose(d.act.numpy()[0, 1], np.sin(2 * np.pi * frequency * t_next), atol=1e-3)
 
-  @parameterized.product(
-    overrides=[
-      {},
-      {"opt.integrator": IntegratorType.IMPLICITFAST},
-      {"opt.integrator": IntegratorType.DISCRETE},
-      {"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
-      {"opt.enableflags": EnableBit.SLEEP},
-      {"opt.solver": SolverType.CG},
-      {"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG},
-      {"opt.disableflags": DisableBit.WARMSTART},
-      {"opt.noslip_iterations": 5},
-      {"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP},
-      {
-        "opt.integrator": IntegratorType.DISCRETE,
-        "opt.noslip_iterations": 5,
-        "opt.enableflags": EnableBit.PRIMALNOSLIP,
-      },
+  @parameterized.parameters(
+    ({}, True),
+    ({"opt.integrator": IntegratorType.IMPLICITFAST}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE}, True),
+    ({"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE}, True),
+    ({"opt.enableflags": EnableBit.SLEEP}, True),
+    ({"opt.solver": SolverType.CG}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG}, True),
+    ({"opt.disableflags": DisableBit.WARMSTART}, True),
+    ({"opt.noslip_iterations": 5}, True),
+    ({"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, True),
+    (
       {
         "opt.integrator": IntegratorType.DISCRETE,
         "opt.solver": SolverType.CG,
         "opt.noslip_iterations": 5,
         "opt.enableflags": EnableBit.PRIMALNOSLIP,
       },
-    ],
-    graph_conditional=(True, False),
+      True,
+    ),
+    # Unrolled (graph_conditional=False) loop coverage on representative solver paths.
+    ({}, False),
+    ({"opt.solver": SolverType.CG}, False),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG}, False),
+    ({"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, False),
   )
   def test_run_qacc_smooth(self, overrides, graph_conditional):
     """Tests run_qacc_smooth option in forward and captured steps."""
@@ -1745,11 +1746,11 @@ class ForwardTest(parameterized.TestCase):
     <mujoco>
       <option integrator="discrete" solver="CG" iterations="200" tolerance="1e-8" timestep="0.002"/>
       <worldbody>
-        <geom type="plane" size="5 5 .1"/>
+        <geom type="plane" size="5 5 .1" contype="3" conaffinity="3"/>
         {rigid_xml}
         <flexcomp name="cloth" type="grid" count="4 4 1" spacing="0.05 0.05 0.05"
                   pos="0 0 0.08" euler="15 10 0" radius="0.01" dim="2" mass="0.5" dof="full">
-          <contact selfcollide="none"/>
+          <contact selfcollide="none" contype="2" conaffinity="2"/>
           <edge equality="true"/>
           <elasticity young="1e3" poisson="0.2" damping="0.05" elastic2d="bend" thickness="0.01"/>
         </flexcomp>

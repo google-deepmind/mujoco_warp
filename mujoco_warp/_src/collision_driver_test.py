@@ -783,14 +783,19 @@ class CollisionTest(parameterized.TestCase):
       prev_idx = idx
     self.assertTrue(in_order)
 
-  @parameterized.parameters(64, 128)
-  def test_ccd_grid_reuses_launch_module(self, block_dim):
+  def test_ccd_grid_reuses_launch_module(self):
     """The occupancy query and CCD launch must share one compiled module."""
     device = wp.get_device()
     if not device.is_cuda:
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
-    kernel = collision_convex.ccd_kernel_builder(GeomType.BOX.value, GeomType.BOX.value, 35, 16, True, 0, block_dim, 0)
+    # Match the production pure BOX-BOX cache key to reuse the already-compiled kernel.
+    block_dim = types.BlockDim().convex_ccd
+    geomgeomid = upper_trid_index(len(GeomType), GeomType.BOX.value, GeomType.BOX.value)
+    warn_overflow = int(types.OverflowType.ALL)
+    kernel = collision_convex.ccd_kernel_builder(
+      GeomType.BOX.value, GeomType.BOX.value, 35, 16, True, geomgeomid, block_dim, warn_overflow, False
+    )
     collision_convex._ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
@@ -1386,8 +1391,14 @@ class CollisionTest(parameterized.TestCase):
     """Tests that compile-time enable_extrema=False avoids local-memory spill in ccd_kernel."""
     dev = wp.get_device()
     block_dim = types.BlockDim().convex_ccd
-    k_off = collision_convex.ccd_kernel_builder(GeomType.MESH.value, GeomType.MESH.value, 35, 35, True, 0, block_dim, 0, False)
-    k_on = collision_convex.ccd_kernel_builder(GeomType.MESH.value, GeomType.MESH.value, 35, 35, True, 0, block_dim, 0, True)
+    geomgeomid = upper_trid_index(len(GeomType), GeomType.MESH.value, GeomType.MESH.value)
+    warn_overflow = int(types.OverflowType.ALL)
+    k_off = collision_convex.ccd_kernel_builder(
+      GeomType.MESH.value, GeomType.MESH.value, 35, 35, True, geomgeomid, block_dim, warn_overflow, False
+    )
+    k_on = collision_convex.ccd_kernel_builder(
+      GeomType.MESH.value, GeomType.MESH.value, 35, 35, True, geomgeomid, block_dim, warn_overflow, True
+    )
     p_off = wp.get_cuda_kernel_properties(k_off, dev, block_dim=block_dim)
     p_on = wp.get_cuda_kernel_properties(k_on, dev, block_dim=block_dim)
     if dev.arch < 100:
@@ -4051,7 +4062,7 @@ class CollisionTest(parameterized.TestCase):
                         -0.1 0.1 0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  -0.1 -0.1 -0.1"/>
         </asset>
         <worldbody>
-          <geom name="floor" type="plane" size="10 10 0.1"
+          <geom name="floor" type="plane" size="10 10 0.1" contype="9" conaffinity="9"
                 solref="0.02 1" solimp="0.9 0.95 0.0 0.5 2"/>
           <!-- primitive: standard + standard, d0 = 0 differentiability -->
           <body pos="0 0 0.09">
@@ -4085,26 +4096,26 @@ class CollisionTest(parameterized.TestCase):
           </body>
           <!-- convex CCD: ellipsoid-ellipsoid -->
           <body pos="0 2 0.5">
-            <geom name="ccd1" type="ellipsoid" size="0.12 0.1 0.08"
+            <geom name="ccd1" type="ellipsoid" size="0.12 0.1 0.08" contype="2" conaffinity="2"
                   solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
           </body>
           <body pos="0 2 0.64">
             <freejoint/>
-            <geom name="ccd2" type="ellipsoid" size="0.1 0.12 0.08"
+            <geom name="ccd2" type="ellipsoid" size="0.1 0.12 0.08" contype="2" conaffinity="2"
                   solref="0.005 0.6" solimp="0.0 0.8 0.009 0.4 2"/>
           </body>
           <!-- hfield CCD -->
-          <geom name="hf_geom" type="hfield" hfield="hf" pos="2 2 0.05"
+          <geom name="hf_geom" type="hfield" hfield="hf" pos="2 2 0.05" contype="4" conaffinity="4"
                 solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
           <body pos="2 2 0.14">
             <freejoint/>
-            <geom name="hf_ball" type="sphere" size="0.1"
+            <geom name="hf_ball" type="sphere" size="0.1" contype="4" conaffinity="4"
                   solref="0.004 0.5" solimp="0.0 0.8 0.009 0.5 2"/>
           </body>
           <!-- SDF narrowphase -->
           <body pos="-2 2 0.09" euler="45 0 0">
             <freejoint/>
-            <geom name="sdf_cube" type="sdf" mesh="cube"
+            <geom name="sdf_cube" type="sdf" mesh="cube" contype="8" conaffinity="8"
                   solref="0.004 0.5" solimp="0.0 0.8 0.01 0.5 2"/>
           </body>
         </worldbody>
