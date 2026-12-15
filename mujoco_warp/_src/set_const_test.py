@@ -1180,6 +1180,108 @@ class SetConstTest(parameterized.TestCase):
     lr_np = m.actuator_lengthrange.numpy()
     np.testing.assert_allclose(lr_np[0, 0], mjm.jnt_range[0] * 2.0, rtol=1e-5, atol=1e-5)
 
+  @parameterized.parameters((1, False), (2, False), (2, True))
+  def test_set_length_range_keeps_unlimited(self, nworld, batched):
+    """Test set_length_range copies limited ranges and keeps all other ranges."""
+    batch_sizes = {"actuator_lengthrange": nworld, "jnt_range": nworld} if batched else None
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint name="j0" type="hinge" axis="0 1 0" limited="true" range="-45 45"/>
+            <geom type="capsule" size="0.05" fromto="0 0 0 0 0 -0.5" mass="1"/>
+            <site name="s1" pos="0.05 0 -0.4"/>
+            <body pos="0 0 -0.5">
+              <joint name="j1" type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size="0.05" fromto="0 0 0 0 0 -0.5" mass="1"/>
+              <site name="s2" pos="0.05 0 -0.3"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t">
+            <site site="s1"/>
+            <site site="s2"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <muscle tendon="t"/>
+          <motor joint="j0" gear="2"/>
+          <motor joint="j1"/>
+          <motor site="s1"/>
+        </actuator>
+      </mujoco>
+      """,
+      ctrl_noise=0.5,
+      nworld=nworld,
+      batch_sizes=batch_sizes,
+    )
+    self.assertLess(mjm.actuator_lengthrange[0, 0], mjm.actuator_lengthrange[0, 1])
+
+    jnt_range = m.jnt_range.numpy()
+    if batched:
+      jnt_range[1, 0] *= 0.5
+      m.jnt_range.assign(jnt_range)
+
+    # sentinel ranges for the unlimited joint and site actuators
+    lr_init = m.actuator_lengthrange.numpy()
+    lr_init[:, 2:] = np.array([[0.2, 0.8], [0.3, 0.9]])
+    m.actuator_lengthrange.assign(lr_init)
+
+    set_length_range(m, d)
+
+    lr_np = m.actuator_lengthrange.numpy()
+    self.assertEqual(lr_np.shape[0], nworld if batched else 1)
+    for w in range(lr_np.shape[0]):
+      np.testing.assert_allclose(lr_np[w, 0], mjm.actuator_lengthrange[0], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(lr_np[w, 1], jnt_range[w, 0] * 2.0, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(lr_np[w, 2:], lr_init[w, 2:], rtol=1e-5, atol=1e-5)
+    if batched:
+      self.assertFalse(np.allclose(lr_np[0, 1], lr_np[1, 1]))
+
+    # the muscle force still matches mj_forward
+    mujoco.mj_forward(mjm, mjd)
+    d.actuator_force.fill_(wp.inf)
+    mjwarp.forward(m, d)
+    actuator_force = d.actuator_force.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(actuator_force[w], mjd.actuator_force, rtol=1e-4, atol=1e-4)
+
+  def test_set_length_range_index(self):
+    """Test set_length_range with an index updates only that actuator."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide" limited="true" range="-1 1"/>
+            <geom size="0.1"/>
+            <body pos="0 0 -0.3">
+              <joint name="j1" type="slide" limited="true" range="-2 3"/>
+              <geom size="0.1"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0" gear="2"/>
+          <motor joint="j1" gear="-1"/>
+        </actuator>
+      </mujoco>
+      """
+    )
+
+    m.actuator_lengthrange.fill_(wp.inf)
+    set_length_range(m, d, index=1)
+
+    lr_np = m.actuator_lengthrange.numpy()
+    np.testing.assert_array_equal(lr_np[0, 0], [np.inf, np.inf])
+    np.testing.assert_allclose(lr_np[0, 1], [-3.0, 2.0], rtol=1e-5, atol=1e-5)
+
+    for bad_index in (-2, 2):
+      with self.assertRaises(ValueError):
+        set_length_range(m, d, index=bad_index)
+
   @parameterized.parameters(1, 2)
   def test_set_const_geom_bound(self, nworld):
     """Test geom bounds follow geom_size and hfield_size as in mj_setConst."""
