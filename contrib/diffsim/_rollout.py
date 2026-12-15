@@ -17,8 +17,6 @@
 import warp as wp
 
 import mujoco_warp as mjw
-from mujoco_warp._src.backward import forward as forward_bwd
-from mujoco_warp._src.backward import io as io_bwd
 
 
 @wp.kernel(enable_backward=False)
@@ -78,11 +76,23 @@ class Rollout:
       name: wp.zeros_like(getattr(d, name), requires_grad=False) for name in ("qpos", "qvel", "act") if getattr(d, name).size
     }
     self.param_grads = []
+    self.step_tape = None
     self.forward_graph = None
     self.backward_graph = None
 
   def prepare(self, graph):
     self.param_grads = [wp.zeros_like(param, requires_grad=False) for param in self.demo.params]
+    if self._restore_solution:
+      # Record the step and its output loss once. Replay refreshes the integrator's
+      # temporary arrays and any output poses used by the loss.
+      d, d_out = self.demo.datas
+      self.demo.reset()
+      self.demo.step_index.zero_()
+      self.demo.loss_terms.zero_()
+      self.demo.prepare_step(d)
+      with wp.Tape() as self.step_tape:
+        mjw.step(self.demo.m, d, d_out)
+        self.demo.step_loss(d, d_out)
     if graph and wp.get_device().is_cuda:
       self._capture()
 
@@ -96,6 +106,13 @@ class Rollout:
       field = getattr(d, name)
       wp.copy(field, getattr(self, name), src_offset=step * field.size, count=field.size)
 
+  def _forward_step(self):
+    self.demo._physics_step()
+    d, d_out = self.demo.datas
+    for name in (*self._FIELDS, "overflow"):
+      if getattr(d, name).size:
+        wp.copy(getattr(d, name), getattr(d_out, name))
+
   def forward(self, tape):
     """Record the whole checkpointed loop as one operation on the outer tape."""
     d, d_out = self.demo.datas
@@ -104,8 +121,7 @@ class Rollout:
     for step in range(self.demo.horizon):
       self.demo.step_index.fill_(step)
       if self.forward_graph is None:
-        self.demo._physics_step()
-        io_bwd.copy_state_step(self.demo.m, d_out, d)
+        self._forward_step()
       else:
         wp.capture_launch(self.forward_graph)
       self.save(step + 1, d)
@@ -139,21 +155,33 @@ class Rollout:
     for param, grad in zip(self.demo.params, self.param_grads):
       wp.copy(param.grad, grad)
 
-  def _replay_step(self):
-    if not self._restore_solution:
-      self.demo._physics_step()
-      return
-    d, out = self.demo.datas
-    self.demo.prepare_step(d)
-    forward_bwd._replay_step(self.demo.m, d, out)
-    self.demo.step_loss(d, out)
+  def _integrate_solution(self):
+    """Rebuild the rigid step at the restored qacc and efc.Ma without rerunning Newton."""
+    m = self.demo.m
+    d, d_out = self.demo.datas
+    for name in ("time", "qpos", "qvel", "ctrl", "qfrc_applied", "xfrc_applied", "eq_active"):
+      if getattr(d, name).size:
+        wp.copy(getattr(d_out, name), getattr(d, name))
+    mjw.step1(m, d_out)
+    mjw.fwd_actuation(m, d_out)
+    if m.opt.integrator == mjw.IntegratorType.EULER:
+      mjw.euler(m, d_out)
+    else:
+      mjw.implicit(m, d_out)
+    self.demo.step_loss(d, d_out)
 
   def _backward_step(self):
     d, d_out = self.demo.datas
-    # Record the input poses at the restored checkpoint. During graph capture
-    # this records the pose copies once and replays them with each new input.
-    with wp.Tape() as tape:
-      self._replay_step()
+    tape = self.step_tape
+    if tape is None:
+      with wp.Tape() as tape:
+        self.demo._physics_step()
+    else:
+      # Input poses and commands depend on the current checkpoint.
+      with wp.Tape() as inputs:
+        self.demo.prepare_step(d)
+      self._integrate_solution()
+      inputs.zero()
     tape.zero()
     for param in (*self.demo.params, *self.demo.model_params):
       param.grad.zero_()
@@ -161,6 +189,8 @@ class Rollout:
     for name, grad in self.state_grads.items():
       wp.copy(getattr(d_out, name).grad, grad)
     tape.backward()
+    if self.step_tape is not None:
+      inputs.backward()
     for name, grad in self.state_grads.items():
       wp.copy(grad, getattr(d, name).grad)
     for param, grad in zip(self.demo.params, self.param_grads):
@@ -177,16 +207,12 @@ class Rollout:
         grad.zero_()
 
     reset()
-    if self._restore_solution:
-      # Warm up with a valid pair of states before there is a checkpoint history.
-      demo._physics_step()
     self._backward_step()
     wp.synchronize()
 
     reset()
     with wp.ScopedCapture() as capture:
-      demo._physics_step()
-      io_bwd.copy_state_step(demo.m, demo.datas[1], demo.datas[0])
+      self._forward_step()
     self.forward_graph = capture.graph
 
     with wp.ScopedCapture() as capture:
