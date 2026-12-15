@@ -22,10 +22,12 @@ validated and recorded with either a custom backward or their native kernel adjo
 """
 
 import contextlib
+import copy
 import dataclasses
 import functools
 import inspect
-from typing import Callable, Sequence
+import itertools
+from typing import Any, Callable, Iterator, Sequence
 
 import warp as wp
 from warp._src import context as wp_context
@@ -35,8 +37,200 @@ from mujoco_warp._src import types
 from mujoco_warp._src import warp_util
 
 
+@dataclasses.dataclass(frozen=True)
+class Recording:
+  """Capture the forward values a backward function needs.
+
+  A taped call creates one saved value for backward. An untaped replay can refresh
+  several live recordings that use the same buffers. Only the saved values survive
+  the forward call.
+
+  Attributes:
+    states: values to populate during the call
+    kernel_callbacks: map each required kernel to a callback for its first launch
+    save_outputs: finish populating each value after the forward succeeds
+  """
+
+  states: Sequence[object]
+  kernel_callbacks: Callable[[Any], dict[wp.Kernel, Callable]] | None = None
+  save_outputs: Callable[[Any], None] | None = None
+
+
 class _ScratchTape(wp.Tape):
   """Tape a wrapped forward runs on; wrapped functions it calls pass through as if untaped."""
+
+  def __init__(self, recording: Recording | None, foreign=()):
+    super().__init__()
+    self.recording = recording
+    self.callbacks = {}
+    if recording and recording.kernel_callbacks:
+      for state in recording.states:
+        for kernel, callback in _call(None, recording.kernel_callbacks, state).items():
+          self.callbacks.setdefault(kernel, []).append(callback)
+    self.foreign_ids = {id(array) for _, array in foreign}
+
+  def record_launch(self, kernel, dim, max_blocks, inputs, outputs, *args, **kwargs):
+    # Stateful VJPs can release temporaries as the forward proceeds.
+    # Keep launches that need checking for access to other gradient arrays.
+    if self.recording is None or (self.foreign_ids and any(id(a) in self.foreign_ids for a in (*inputs, *outputs))):
+      super().record_launch(kernel, dim, max_blocks, inputs, outputs, *args, **kwargs)
+    if self.callbacks and (callbacks := self.callbacks.pop(kernel, None)):
+      params = inspect.signature(kernel.func).parameters
+      bound = dict(zip(params, (*inputs, *outputs)))
+      for save in callbacks:
+        _call(None, save, bound)
+
+  def save_outputs(self, name: str):
+    if self.callbacks:
+      raise RuntimeError(f"Missing expected kernel launch for '{name}'.")
+    if self.recording and self.recording.save_outputs:
+      for state in self.recording.states:
+        _call(None, self.recording.save_outputs, state)
+
+
+@dataclasses.dataclass
+class _Backward:
+  """Keep the original array bindings and validate their gradient lifetime on every reverse."""
+
+  name: str
+  arrays: list[wp.array]
+  apply: Callable[[], None]
+  outputs: tuple[wp.array, ...]
+  state: object | None = None
+
+  def __call__(self):
+    if any(a.grad is None for a in self.arrays):
+      raise RuntimeError(f"Gradients for '{self.name}' were disabled after recording.")
+    _call(None, self.apply)
+
+
+def recorded_states(tape: wp.Tape) -> Iterator[tuple[int, object]]:
+  """Yield launch indices and saved forward states on the tape, most recent first."""
+  for index in range(len(tape.launches) - 1, -1, -1):
+    launch = tape.launches[index]
+    if isinstance(launch, _Backward) and launch.state is not None:
+      yield index, launch.state
+
+
+def snapshot(obj: object, memo: dict[int, object] | None = None):
+  """Retain the current dataclass bindings, including nested fields, without copying arrays."""
+  if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
+    return obj
+  if memo is None:
+    memo = {}
+  if id(obj) not in memo:
+    result = copy.copy(obj)
+    memo[id(obj)] = result
+    for name, value in vars(obj).items():
+      if dataclasses.is_dataclass(value):
+        vars(result)[name] = snapshot(value, memo)
+  return memo[id(obj)]
+
+
+def array_bounds(a: wp.array) -> tuple[int, int]:
+  """Return the enclosing half-open byte range of a nonempty array, without reading it."""
+  if a.is_contiguous:
+    return a.ptr, a.ptr + a.size * a.strides[-1]
+  lo = hi = a.ptr
+  for n, stride in zip(a.shape, a.strides):
+    offset = (n - 1) * stride
+    lo += min(0, offset)
+    hi += max(0, offset)
+  return lo, hi + wp_types.type_size_in_bytes(a.dtype)
+
+
+def _byte_spans(a: wp.array) -> Iterator[tuple[int, int]]:
+  """Iterate the contiguous runs of a sliced or transposed array in address order."""
+  start, end = array_bounds(a)
+  if a.is_contiguous:
+    yield start, end
+    return
+  width = wp_types.type_size_in_bytes(a.dtype)
+  axes = []
+  for stride, n in sorted((abs(s), n) for n, s in zip(a.shape, a.strides) if n > 1 and s):
+    if stride == width:
+      width *= n
+    else:
+      axes.append(range(0, n * stride, stride))
+  for offsets in itertools.product(*reversed(axes)):
+    addr = start + sum(offsets)
+    yield addr, addr + width
+
+
+def overlaps(a: wp.array, b: wp.array) -> bool:
+  """Whether two Warp arrays share storage, including views with different offsets."""
+  if not a.size or not b.size or a.device != b.device:
+    return False
+  if a.ptr == b.ptr:
+    return True
+  a0, a1 = array_bounds(a)
+  b0, b1 = array_bounds(b)
+  if a0 >= b1 or b0 >= a1:
+    return False
+  if a.is_contiguous and b.is_contiguous:
+    return True
+  # A pair of interleaved views can have overlapping bounds but no common elements.
+  left, right = _byte_spans(a), _byte_spans(b)
+  x, y = next(left), next(right)
+  while x is not None and y is not None:
+    if x[1] <= y[0]:
+      x = next(left, None)
+    elif y[1] <= x[0]:
+      y = next(right, None)
+    else:
+      return True
+  return False
+
+
+def _retain_native_input(arg, pending: set[wp.array], saved: dict[wp.array, wp.array]):
+  """Keep a native argument's original value and gradient binding across an overwrite."""
+  if wp_types.is_struct(arg):
+    # Warp passes nested structs by value. Rebuild only the path to a saved read.
+    result = arg
+    for field in arg._cls.vars:
+      value = getattr(arg, field)
+      retained = _retain_native_input(value, pending, saved)
+      if retained is not value:
+        if result is arg:
+          result = arg._cls()
+          result.assign(arg)
+        setattr(result, field, retained)
+    return result
+  if not isinstance(arg, wp.array) or (arg not in pending and not any(overlaps(arg, out) for out in pending)):
+    return arg
+  if arg not in saved:
+    # A gradient view must have the same layout as its primal.
+    value = wp.empty(arg.shape, dtype=arg.dtype, device=arg.device, strides=arg.strides)
+    wp.copy(value, arg)
+    value.grad = arg.grad
+    saved[arg] = value
+  return saved[arg]
+
+
+def _save_native_reads(tape: wp.Tape, outputs: tuple[wp.array, ...]):
+  """Save kernel inputs for backward before an in-place call overwrites them."""
+  pending = set(outputs)
+  saved = {}
+
+  for index in range(len(tape.launches) - 1, -1, -1):
+    launch = tape.launches[index]
+    if isinstance(launch, _Backward):
+      pending.difference_update(launch.outputs)
+    elif isinstance(launch, list):
+      inputs = launch[3]
+      for i, a in enumerate(inputs):
+        retained = _retain_native_input(a, pending, saved)
+        if retained is a:
+          continue
+        if inputs is launch[3]:
+          inputs = list(inputs)
+          tape.launches[index] = [*launch[:3], inputs, *launch[4:]]
+        inputs[i] = retained
+      for a in launch[4]:
+        if isinstance(a, wp.array):
+          pending.discard(a)
+    if not pending:
+      break
 
 
 def _call(tape: wp.Tape | None, fn: Callable, *args, verify_access: bool = True, **kwargs):
@@ -121,8 +315,8 @@ class AdjointRule:
   rather than rely on outputs that later calls may overwrite.
 
   Attributes:
-    backward: accumulates input gradients from output gradients; if None, the forward's launches
-      are recorded natively and its kernels must be compiled with `enable_backward=True`
+    backward: accumulates input gradients from output gradients. With neither backward nor
+      record, the forward's launches are recorded natively and must support autodiff.
     in_fields: differentiable fields of the first Data argument
     out_fields: differentiable fields of the last Data argument
     model_fields: Model fields that can receive gradients when the user enables `requires_grad`
@@ -130,6 +324,8 @@ class AdjointRule:
     array_args: names of differentiable standalone array arguments
     supported: called untaped with the forward arguments, except during CUDA graph capture;
       returns reasons differentiation is not supported
+    record: optional callback to save forward values. When provided, `backward` receives the
+      saved value in place of the forward arguments.
   """
 
   backward: Callable[..., None] | None = None
@@ -139,6 +335,7 @@ class AdjointRule:
   render_fields: tuple[str, ...] = ()
   array_args: tuple[str, ...] = ()
   supported: Callable[..., Sequence[str] | str | None] | None = None
+  record: Callable[..., Recording | None] | None = None
 
 
 RULES: dict[str, AdjointRule | None] = {}  # wrapped function name -> rule
@@ -155,11 +352,17 @@ def register_adjoint(
   render_fields: Sequence[str] = (),
   array_args: Sequence[str] = (),
   supported: Callable[..., Sequence[str] | str | None] | None = None,
+  record: Callable[..., Recording | None] | None = None,
 ) -> Callable:
   """Registers the `AdjointRule` for API function `fn` (a function or its name).
 
   Can be called directly or used as a decorator on `backward`. `out_fields` defaults to
   `in_fields`.
+
+  If provided, `record(tape, *args, **kwargs)` runs before the forward. On a tape it
+  returns a Recording with one value to pass to backward. With tape=None it returns
+  the recordings to refresh, or None to run the forward directly. A record callback
+  without a backward can only refresh existing recordings outside a tape.
   """
   name = fn if isinstance(fn, str) else fn.__name__
   if name not in RULES:
@@ -177,11 +380,10 @@ def register_adjoint(
 
   def register(bwd: Callable[..., None] | None) -> Callable[..., None] | None:
     fields = (in_fields, out_fields, model_fields, render_fields, array_args)
-    RULES[name] = AdjointRule(bwd, *map(tuple, fields), supported)
+    RULES[name] = AdjointRule(bwd, *map(tuple, fields), supported=supported, record=record)
     return bwd
 
-  # Register now so a direct call with `backward=None` records natively; as a decorator, the
-  # returned `register` replaces the rule with one that has the decorated backward:
+  # A direct call installs the rule now. As a decorator, register fills in the backward below.
   register(backward)
   return register if backward is None else backward
 
@@ -190,17 +392,25 @@ def _wrap(fn: Callable) -> Callable:
   """Wraps API function `fn` to validate and record it on an active `wp.Tape`."""
   name = fn.__name__
   params = tuple(inspect.signature(fn).parameters)
-  RULES[name] = None
+  RULES.setdefault(name, None)
   _PARAMS[name] = params
 
   @functools.wraps(fn)
   def wrapper(*args, **kwargs):
     tape = wp_context.runtime.tape if wp_context.runtime is not None else None
-    if tape is None or isinstance(tape, _ScratchTape):
+    if isinstance(tape, _ScratchTape):
       return fn(*args, **kwargs)
+    rule = RULES.get(name)
+    if tape is None:
+      recording = rule.record(None, *args, **kwargs) if rule and rule.record else None
+      if recording is None:
+        return fn(*args, **kwargs)
+      scratch = _ScratchTape(recording)
+      result = _call(scratch, fn, *args, verify_access=False, **kwargs)
+      scratch.save_outputs(name)
+      return result
 
-    rule = RULES[name]
-    if rule is None:
+    if rule is None or (rule.record is not None and rule.backward is None):
       raise NotImplementedError(f"Differentiation of '{name}' is not supported.")
 
     bound = dict(zip(params, args), **kwargs)
@@ -243,19 +453,28 @@ def _wrap(fn: Callable) -> Callable:
       msg = reasons if isinstance(reasons, str) else ", ".join(reasons)
       raise NotImplementedError(f"Differentiation of '{name}' is not supported: {msg}.")
 
+    # A stateful rule can reject an invalid call, including reuse of a retained
+    # output. Do this before allocating gradients or changing the tape.
+    recording = _call(None, rule.record, tape, *args, **kwargs) if rule.record is not None else None
+    if rule.record is not None and (recording is None or len(recording.states) != 1):
+      raise ValueError(f"Recording '{name}' on a tape requires exactly one saved value.")
+
     for arr in promote:
       if not arr.requires_grad:
         arr.requires_grad = True
 
     # The forward runs on a scratch tape, whose launches are checked before native rules append
     # them to `tape`; custom rules record their backward instead:
-    fwd_tape = _ScratchTape()
+    outputs = tuple(a for c in data[-1:] for p in rule.out_fields if isinstance(a := get(c, p), wp.array) and a.size)
+    if recording is not None:
+      _call(None, _save_native_reads, tape, outputs)
+    fwd_tape = _ScratchTape(recording, foreign)
     result = _call(fwd_tape, fn, *args, verify_access=rule.backward is None, **kwargs)
     launches = fwd_tape.launches
 
     # Reading a foreign field would drop its gradient, and writing it would send this call's output
     # gradient to the earlier call:
-    accessed = _accessed(launches)
+    accessed = _accessed(launches) if foreign else set()
     for label, arr in foreign:
       if id(arr) in accessed:
         raise NotImplementedError(
@@ -272,14 +491,18 @@ def _wrap(fn: Callable) -> Callable:
       # backward (as in a captured graph) zeroes them:
       tape.gradients.update({**fwd_tape.gradients, **{a: a.grad for a in arrays}})
     else:
-
-      def backward():
-        # Setting `requires_grad = False` after recording frees `.grad`:
-        if any(a.grad is None for a in arrays):
-          raise RuntimeError(f"Gradients for '{name}' were disabled after recording.")
-        _call(None, rule.backward, *args, **kwargs)
-
-      tape.record_func(backward=backward, arrays=arrays)
+      if recording is not None:
+        fwd_tape.save_outputs(name)
+        state = recording.states[0]
+        apply = functools.partial(rule.backward, state)
+      else:
+        state = None
+        # Preserve aliases when the same container is passed more than once.
+        memo = {}
+        saved_args = tuple(snapshot(arg, memo) for arg in args)
+        saved_kwargs = {k: snapshot(v, memo) for k, v in kwargs.items()}
+        apply = functools.partial(rule.backward, *saved_args, **saved_kwargs)
+      tape.record_func(backward=_Backward(name, arrays, apply, outputs, state), arrays=arrays)
     return result
 
   return wrapper

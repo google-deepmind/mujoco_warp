@@ -215,6 +215,219 @@ class DiffApiTest(parameterized.TestCase):
     self.assertEmpty(tape.launches)
     self.assertEmpty(tape.gradients)
 
+  @parameterized.parameters(False, True)
+  def test_recorded_bindings(self, replace_container):
+    """Changing a top-level or nested array binding preserves the original gradient target."""
+    d = mjw.make_data(self.mjm, njmax=4)
+    qpos, pos = d.qpos, d.efc.pos
+
+    def update(d, d_out):
+      wp.launch(_scale_kernel, dim=d.qpos.shape, inputs=[d.qpos], outputs=[d_out.efc.pos])
+
+    def update_backward(d, d_out):
+      self.assertIs(d, d_out)
+      self.assertIs(d.qpos, qpos)
+      self.assertIs(d_out.efc.pos, pos)
+      wp.launch(_axpy_kernel, dim=d.qpos.shape, inputs=[2.0, d_out.efc.pos.grad], outputs=[d.qpos.grad])
+      d_out.efc.pos.grad.zero_()
+
+    call = _register(update, update_backward, in_fields=("qpos",), out_fields=("efc.pos",))
+    with wp.Tape() as tape:
+      call(d, d_out=d)
+    d.qpos = wp.empty_like(qpos, requires_grad=False)
+    replacement = wp.empty_like(pos, requires_grad=False)
+    if replace_container:
+      d.efc = dataclasses.replace(d.efc, pos=replacement)
+    else:
+      d.efc.pos = replacement
+    tape.backward(grads={pos: wp.ones_like(pos, requires_grad=False)})
+    np.testing.assert_array_equal(qpos.grad.numpy(), 2.0)
+    np.testing.assert_array_equal(pos.grad.numpy(), 0.0)
+
+  def test_saved_values(self):
+    """Stateful rules see their own input and output even after the next call overwrites both."""
+    events = []
+
+    def update(d, value):
+      d.qpos.fill_(value)
+
+    def record(tape, d, value):
+      self.assertIsNone(wp_context.runtime.tape)
+      if tape is None:
+        return None
+      state = dict(before=wp.clone(d.qpos, requires_grad=False), out=d.qpos)
+      return diff.Recording((state,), save_outputs=save_outputs)
+
+    def save_outputs(state):
+      self.assertIsNone(wp_context.runtime.tape)
+      state["after"] = wp.clone(state["out"], requires_grad=False)
+
+    call = diff._wrap(update)
+
+    @diff.register_adjoint("update", in_fields=("qpos",), record=record)
+    def backward(state):
+      self.assertIsNone(wp_context.runtime.tape)
+      events.append((state["before"].numpy()[0, 0], state["after"].numpy()[0, 0]))
+
+    self.assertIs(diff.RULES["update"].backward, backward)
+    d = dataclasses.replace(self.d, qpos=wp.zeros_like(self.d.qpos))
+    with wp.Tape() as tape:
+      call(d, 1.0)
+      call(d=d, value=2.0)
+    self.assertLen(tape.launches, 2)
+    self.assertEmpty(events)
+    d.qpos.fill_(3.0)
+    tape.backward()
+    self.assertEqual(events, [(1.0, 2.0), (0.0, 1.0)])
+    np.testing.assert_array_equal(d.qpos.numpy(), 3.0)
+
+  @parameterized.parameters((None,), ((),), (("a", "b"),))
+  def test_record_requires_one_value(self, states):
+    """Reject incomplete or ambiguous recordings before touching the inputs or tape."""
+
+    def update(d):
+      d.qpos.fill_(1.0)
+
+    def record(tape, d):
+      return diff.Recording(states) if states is not None else None
+
+    call = _register(update, lambda state: None, in_fields=("qpos",), record=record)
+    d = dataclasses.replace(self.d, qpos=wp.zeros_like(self.d.qpos))
+    with wp.Tape() as tape, self.assertRaisesRegex(ValueError, "exactly one saved value"):
+      call(d)
+    self.assertEmpty(tape.launches)
+    self.assertIsNone(d.qpos.grad)
+    np.testing.assert_array_equal(d.qpos.numpy(), 0.0)
+
+  def test_saved_launch_argument(self):
+    """A custom rule can borrow a temporary while access checks still see other launches."""
+
+    def update(d):
+      tmp = wp.empty_like(d.qvel, requires_grad=False)
+      wp.launch(_scale_kernel, dim=tmp.shape, inputs=[d.qvel], outputs=[tmp])
+      wp.launch(_scale_kernel, dim=tmp.shape, inputs=[tmp], outputs=[d.qacc])
+
+    def kernel_callbacks(state):
+      self.assertIsNone(wp_context.runtime.tape)
+
+      def save(args):
+        self.assertIsNone(wp_context.runtime.tape)
+        state["tmp"] = args["y_out"]
+
+      return {_scale_kernel: save}
+
+    def record(tape, d):
+      return diff.Recording(({},), kernel_callbacks) if tape is not None else None
+
+    rule = dict(backward=lambda state: None, record=record)
+    call = _register(update, in_fields=("qvel",), out_fields=("qacc",), **rule)
+    d = mjw.make_data(self.mjm)
+    d.qvel.fill_(0.5)
+    with wp.Tape() as tape:
+      call(d)
+    _, state = next(diff.recorded_states(tape))
+    np.testing.assert_array_equal(state["tmp"].numpy(), 1.0)
+    np.testing.assert_array_equal(d.qacc.numpy(), 2.0)
+    call = _register(update, in_fields=("qvel",), out_fields=(), **rule)
+    self._assert_not_supported("accesses Data field 'qacc'", call, d)
+
+  def test_missing_saved_launch(self):
+    """A missing forward kernel leaves no partial rule on the tape."""
+
+    def square(x, y, launch):
+      if launch:
+        wp.launch(_square_kernel, dim=x.shape, inputs=[x], outputs=[y])
+
+    def record(tape, x, y, launch):
+      return diff.Recording((dict(x=x, y=y),), kernel_callbacks) if tape is not None else None
+
+    def kernel_callbacks(state):
+      def save(args):
+        self.assertIs(args["x"], state["x"])
+
+      return {_square_kernel: save}
+
+    def backward(state):
+      x, y = state["x"], state["y"]
+      wp.launch(_square_bwd_kernel, dim=x.shape, inputs=[x, y.grad], outputs=[x.grad])
+      y.grad.zero_()
+
+    call = _register(square, backward, array_args=("x", "y"), record=record)
+    x, y = wp.full(1, 3.0), wp.empty(1)
+    with wp.Tape() as tape:
+      with self.assertRaisesRegex(RuntimeError, "Missing expected kernel launch for 'square'"):
+        call(x, y, False)
+      self.assertIs(wp_context.runtime.tape, tape)
+      self.assertEmpty(tape.launches)
+      self.assertEmpty(tape.gradients)
+      call(x, y, True)
+    self.assertLen(tape.launches, 1)
+    tape.backward(loss=y)
+    np.testing.assert_array_equal(x.grad.numpy(), 6.0)
+
+  def test_replay_callbacks(self):
+    """One untaped forward refreshes both recordings at the first matching launch."""
+    tapes = (wp.Tape(), wp.Tape())
+
+    def fourth_power(x, y):
+      tmp = wp.empty_like(x, requires_grad=False)
+      wp.launch(_square_kernel, dim=x.shape, inputs=[x], outputs=[tmp])
+      wp.launch(_square_kernel, dim=x.shape, inputs=[tmp], outputs=[y])
+
+    def record(tape, x, y):
+      if tape is None:
+        states = [s for t in tapes for _, s in diff.recorded_states(t) if s["x"] is x and s["y"] is y]
+        return diff.Recording(states, kernel_callbacks) if states else None
+      return diff.Recording((dict(x=x, y=y),), kernel_callbacks)
+
+    def kernel_callbacks(state):
+      def save_square(args):
+        state["square"] = args["y_out"]
+
+      return {_square_kernel: save_square}
+
+    def backward(state):
+      x, y, square = state["x"], state["y"], state["square"]
+      square_grad = wp.zeros_like(square)
+      wp.launch(_square_bwd_kernel, dim=x.shape, inputs=[square, y.grad], outputs=[square_grad])
+      wp.launch(_square_bwd_kernel, dim=x.shape, inputs=[x, square_grad], outputs=[x.grad])
+      y.grad.zero_()
+
+    call = _register(fourth_power, backward, array_args=("x", "y"), record=record)
+    x, y = wp.ones(1), wp.empty(1)
+    for tape in tapes:
+      with tape:
+        call(x, y)
+    x.fill_(3.0)
+    call(x=x, y=y)
+    np.testing.assert_array_equal(y.numpy(), 3.0**4)
+    for tape in tapes:
+      self.assertLen(tape.launches, 1)
+      tape.zero()
+      tape.backward(loss=y)
+      np.testing.assert_array_equal(x.grad.numpy(), 4.0 * 3.0**3)
+
+  def test_record_without_backward(self):
+    """A forward stage can refresh a recording without being differentiable on its own."""
+    saved = []
+
+    def stage(x, y):
+      wp.launch(_scale_kernel, dim=x.shape, inputs=[x], outputs=[y])
+
+    def record(tape, x, y):
+      self.assertIsNone(tape)
+      return diff.Recording((y,), save_outputs=saved.append)
+
+    call = _register(stage, record=record)
+    x, y = wp.ones((1, 1)), wp.zeros((1, 1))
+    self._assert_not_supported("'stage' is not supported", call, x, y)
+    self.assertEmpty(saved)
+    wp.config.verify_autograd_array_access = True
+    call(x, y)
+    self.assertTrue(wp.config.verify_autograd_array_access)
+    self.assertEqual(saved, [y])
+    np.testing.assert_array_equal(y.numpy(), 2.0)
+
   def test_differentiable(self):
     # Every public function is wrapped and keeps its metadata:
     public = {name: fn for name, fn in vars(mjw).items() if inspect.isfunction(fn) and not name.startswith("_")}
@@ -928,11 +1141,11 @@ class DiffApiTest(parameterized.TestCase):
     def overwrite(x, y):
       wp.launch(_scale_kernel, dim=x.shape, inputs=[x], outputs=[y])
 
-    def backward(x, y):
+    def overwrite_backward(x, y):
       wp.launch(_axpy_kernel, dim=x.shape, inputs=[2.0, y.grad], outputs=[x.grad])
       y.grad.zero_()  # The forward replaced y; its old value had no effect.
 
-    overwrite = _register(overwrite, backward, array_args=("x", "y"))
+    overwrite = _register(overwrite, overwrite_backward, array_args=("x", "y"))
     x = wp.full((1, 1), 2.0, dtype=float, requires_grad=True)
     z = wp.full((1, 1), 3.0, dtype=float, requires_grad=True)
     y = wp.zeros_like(x, requires_grad=True)
