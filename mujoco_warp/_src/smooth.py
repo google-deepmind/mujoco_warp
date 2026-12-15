@@ -14,7 +14,7 @@
 # ==============================================================================
 
 
-from typing import Any, Optional, Tuple
+from typing import Optional, Tuple
 
 import warp as wp
 
@@ -5002,13 +5002,8 @@ def _factor_solve_blocks(
 
 
 @wp.func_native(snippet="tile.data.ptr[idx] = val;")
-def _smem_set(tile: Any, idx: int, val: float):
+def _smem_set(tile: wp.tile[float], idx: int, val: float):
   pass
-
-
-@wp.func_native(snippet="return tile.data.ptr[idx];")
-def _smem_get(tile: Any, idx: int) -> float:
-  return 0.0
 
 
 @cache_kernel
@@ -5079,10 +5074,14 @@ def _factor_solve_LD_sparse_smem(max_c: int, max_dof: int, store_factor: bool = 
           partial = float(0.0)
           for k in range(row + 1 + tid, end, BD):
             kadr_loc = M_rowadr[k] - c_beg
-            partial -= _smem_get(sh_L, kadr_loc + level) * _smem_get(sh_D, k - dof_beg) * _smem_get(sh_L, kadr_loc + entry)
+            partial -= (
+              wp.tile_extract(sh_L, kadr_loc + level)
+              * wp.tile_extract(sh_D, k - dof_beg)
+              * wp.tile_extract(sh_L, kadr_loc + entry)
+            )
           total = wp.tile_sum(wp.tile(partial))[0]
           if tid == 0:
-            val = _smem_get(sh_L, rowadr_loc + entry) + total
+            val = wp.tile_extract(sh_L, rowadr_loc + entry) + total
             _smem_set(sh_L, rowadr_loc + entry, val)
             if entry == level:
               _smem_set(sh_D, row - dof_beg, 1.0 / val)
@@ -5091,11 +5090,15 @@ def _factor_solve_LD_sparse_smem(max_c: int, max_dof: int, store_factor: bool = 
           pair = qLD_fused_pairs[pair_beg + p]
           row, entry = pair[0], pair[1]
           rowadr_loc = M_rowadr[row] - c_beg
-          val = _smem_get(sh_L, rowadr_loc + entry)
+          val = wp.tile_extract(sh_L, rowadr_loc + entry)
           end = row + dof_subtreenum[row]
           for k in range(row + 1, end):
             kadr_loc = M_rowadr[k] - c_beg
-            val -= _smem_get(sh_L, kadr_loc + level) * _smem_get(sh_D, k - dof_beg) * _smem_get(sh_L, kadr_loc + entry)
+            val -= (
+              wp.tile_extract(sh_L, kadr_loc + level)
+              * wp.tile_extract(sh_D, k - dof_beg)
+              * wp.tile_extract(sh_L, kadr_loc + entry)
+            )
           _smem_set(sh_L, rowadr_loc + entry, val)
           if entry == level:
             _smem_set(sh_D, row - dof_beg, 1.0 / val)
@@ -5106,16 +5109,16 @@ def _factor_solve_LD_sparse_smem(max_c: int, max_dof: int, store_factor: bool = 
       row = dof_beg + i
       radr_loc = M_rowadr[row] - c_beg
       rnnz = M_rownnz[row] - 1
-      dinv = _smem_get(sh_D, i)
+      dinv = wp.tile_extract(sh_D, i)
       for c in range(rnnz):
-        _smem_set(sh_L, radr_loc + c, _smem_get(sh_L, radr_loc + c) * dinv)
+        _smem_set(sh_L, radr_loc + c, wp.tile_extract(sh_L, radr_loc + c) * dinv)
     _syncthreads()
 
     if wp.static(store_factor):
       for c in range(tid, size_c, BD):
-        L_out[worldid, c_beg + c] = _smem_get(sh_L, c)
+        L_out[worldid, c_beg + c] = wp.tile_extract(sh_L, c)
       for i in range(tid, size_dof, BD):
-        D_out[worldid, dof_beg + i] = _smem_get(sh_D, i)
+        D_out[worldid, dof_beg + i] = wp.tile_extract(sh_D, i)
 
     # Phase 2: Atomic-free gather forward substitution (interior levels, leaves -> root).
     # Each dof at depth `level` contributes `level + 1` consecutive pairs, so stride is `level + 1`.
@@ -5137,29 +5140,29 @@ def _factor_solve_LD_sparse_smem(max_c: int, max_dof: int, store_factor: bool = 
             end_sub = row + sub
             partial = float(0.0)
             for k in range(row + 1 + tid, end_sub, BD):
-              partial -= _smem_get(sh_L, M_rowadr[k] - c_beg + level) * _smem_get(sh_x, k - dof_beg)
+              partial -= wp.tile_extract(sh_L, M_rowadr[k] - c_beg + level) * wp.tile_extract(sh_x, k - dof_beg)
             total = wp.tile_sum(wp.tile(partial))[0]
             if tid == 0:
-              _smem_set(sh_x, row - dof_beg, _smem_get(sh_x, row - dof_beg) + total)
+              _smem_set(sh_x, row - dof_beg, wp.tile_extract(sh_x, row - dof_beg) + total)
           elif sub > 1 and tid == 0:
             end_sub = row + sub
-            acc = _smem_get(sh_x, row - dof_beg)
+            acc = wp.tile_extract(sh_x, row - dof_beg)
             for k in range(row + 1, end_sub):
-              acc -= _smem_get(sh_L, M_rowadr[k] - c_beg + level) * _smem_get(sh_x, k - dof_beg)
+              acc -= wp.tile_extract(sh_L, M_rowadr[k] - c_beg + level) * wp.tile_extract(sh_x, k - dof_beg)
             _smem_set(sh_x, row - dof_beg, acc)
       else:
         for d_i in range(tid, nd, BD):
           row = qLD_fused_pairs[pair_beg + d_i * stride][0]
           end_sub = row + dof_subtreenum[row]
-          acc = _smem_get(sh_x, row - dof_beg)
+          acc = wp.tile_extract(sh_x, row - dof_beg)
           for k in range(row + 1, end_sub):
-            acc -= _smem_get(sh_L, M_rowadr[k] - c_beg + level) * _smem_get(sh_x, k - dof_beg)
+            acc -= wp.tile_extract(sh_L, M_rowadr[k] - c_beg + level) * wp.tile_extract(sh_x, k - dof_beg)
           _smem_set(sh_x, row - dof_beg, acc)
       _syncthreads()
 
     # Phase 3: Diagonal multiply D^{-1}.
     for i in range(tid, size_dof, BD):
-      _smem_set(sh_x, i, _smem_get(sh_x, i) * _smem_get(sh_D, i))
+      _smem_set(sh_x, i, wp.tile_extract(sh_x, i) * wp.tile_extract(sh_D, i))
     _syncthreads()
 
     # Phase 4: Atomic-free gather backward substitution (root -> leaves).
@@ -5173,14 +5176,14 @@ def _factor_solve_LD_sparse_smem(max_c: int, max_dof: int, store_factor: bool = 
         radr = M_rowadr[row]
         radr_loc = radr - c_beg
         rnnz = M_rownnz[row] - 1
-        acc = _smem_get(sh_x, row - dof_beg)
+        acc = wp.tile_extract(sh_x, row - dof_beg)
         for c in range(rnnz):
-          acc -= _smem_get(sh_L, radr_loc + c) * _smem_get(sh_x, M_colind[radr + c] - dof_beg)
+          acc -= wp.tile_extract(sh_L, radr_loc + c) * wp.tile_extract(sh_x, M_colind[radr + c] - dof_beg)
         _smem_set(sh_x, row - dof_beg, acc)
       _syncthreads()
 
     for i in range(tid, size_dof, BD):
-      x_out[worldid, dof_beg + i] = _smem_get(sh_x, i)
+      x_out[worldid, dof_beg + i] = wp.tile_extract(sh_x, i)
 
   return kernel
 
