@@ -332,36 +332,38 @@ _FLEX_CASES = (
   ),
 )
 
-_FLEX_SHELL_CASES = (dict(testcase_name="euler", overrides={}, covers=("passive._flex_passive_bend_interp",)),)
+_FLEX_SHELL_CASES = (
+  dict(
+    testcase_name="euler",
+    overrides={},
+    covers=("passive._flex_cage_bending", "passive._flex_cage_stretch"),
+  ),
+  dict(
+    testcase_name="discrete",
+    overrides={"opt.integrator": "DISCRETE", "opt.solver": "CG"},
+    covers=(
+      "derivative._eff_flex_cage_bend_stiff",
+      "derivative._eff_flex_cage_stretch_stiff",
+      "passive._flex_cage_bend_mul",
+      "passive._flex_cage_stretch_mul",
+    ),
+  ),
+)
 
 _FLEX_CONTACT_CASES = (
   dict(testcase_name="sparse", overrides={"opt.jacobian": "SPARSE"}, covers=()),
   dict(testcase_name="dense", overrides={"opt.jacobian": "DENSE"}, covers=()),
 )
 
-_FLEX_PASSIVE_CASES = (
+_DISCRETE_CG_FOLD_CASES = (
   dict(
     testcase_name="cg",
     overrides={"opt.solver": "CG"},
     covers=(
-      "derivative._eff_contact_shift",
-      "derivative._eff_fold_contact_blocks",
-      "derivative._eff_fold_contact_rank1",
       "derivative._eff_fold_efc_sparse",
       "derivative._eff_fold_tree_blk_actuator",
       "derivative._eff_fold_tree_blk_rod_twist",
       "derivative._eff_fold_tree_blk_tendon",
-      "derivative._eff_mul_add_contact",
-      "derivative._eff_mul_add_contact_blocks",
-      "passive._eff_contact_force",
-    ),
-  ),
-  dict(
-    testcase_name="newton",
-    overrides={},
-    covers=(
-      "solver._add_flexcon_metric_dense",
-      "solver._add_flexcon_metric_dense_blocks",
     ),
   ),
 )
@@ -371,6 +373,8 @@ _FLEX_IPC_CASES = (
     testcase_name="cg",
     overrides={"opt.solver": "CG"},
     covers=(
+      "derivative._eff_fold_contact_rank1",
+      "derivative._eff_mul_add_contact",
       "ipc._ipc_add_friction_force_kernel",
       "ipc._ipc_eval_row_force_sparse_kernel",
       "ipc._ipc_merge_claimed_kernel",
@@ -380,7 +384,11 @@ _FLEX_IPC_CASES = (
       "ipc._ipc_update_lambda_kernel",
     ),
   ),
-  dict(testcase_name="newton", overrides={"opt.solver": "NEWTON"}, covers=()),
+  dict(
+    testcase_name="newton",
+    overrides={"opt.solver": "NEWTON"},
+    covers=("solver._add_flexcon_metric_dense",),
+  ),
 )
 
 _CONTACT_CASES = (
@@ -405,6 +413,10 @@ _CONTACT_CASES = (
 _SLEEP_CASES = (dict(testcase_name="euler", overrides={}, covers=("sleep._update_sleep_bodies", "sleep._update_sleep_dofs")),)
 
 _CHAIN_CASES = (dict(testcase_name="euler", overrides={}, covers=("smooth._spatial_chain_tendon",)),)
+_CAPSTAN_CASES = (
+  dict(testcase_name="newton_dense", overrides={"opt.jacobian": 0}, covers=("solver._update_gradient_capstan_hessian",)),
+  dict(testcase_name="newton_sparse", overrides={"opt.jacobian": 1}, covers=("solver._update_gradient_capstan_hessian",)),
+)
 
 
 class DeterminismTest(parameterized.TestCase):
@@ -598,7 +610,7 @@ class DeterminismTest(parameterized.TestCase):
       self.assertTrue(np.all(np.diff(colind[worldid, adr : adr + rownnz[worldid, actid]]) > 0))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_CASES)
   def test_flex(self, overrides, covers):
     """1D, 2D, 3D and interpolated flexes with elasticity, energy and render normals."""
@@ -641,6 +653,11 @@ class DeterminismTest(parameterized.TestCase):
       )
     self._check_scene(mjm, m, d, covers, extra=lambda m, d: bvh.refit_bvh(m, d, rc), rc=rc)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1"),
+    "Requires MuJoCo >= 4.1.1",
+  )
   @parameterized.named_parameters(*_FLEX_SHELL_CASES)
   def test_flex_shell(self, overrides, covers):
     """Interpolated flex shell with bending."""
@@ -653,7 +670,7 @@ class DeterminismTest(parameterized.TestCase):
         <worldbody>
           <flexcomp name="shell" type="grid" count="3 3 3" spacing=".1 .1 .1" dim="3" dof="trilinear" pos="0 0 1">
             <contact selfcollide="none"/>
-            <elasticity young="1e4" poisson=".3" thickness=".03" elastic2d="bend"/>
+            <elasticity young="1e4" poisson=".3" thickness=".03" elastic2d="both"/>
           </flexcomp>
         </worldbody>
       </mujoco>
@@ -695,7 +712,7 @@ class DeterminismTest(parameterized.TestCase):
     self._check_scene(mjm, m, d, covers)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_CONTACT_CASES)
   def test_flex_contact(self, overrides, covers):
     """Flex contacts with a plane and a free body."""
@@ -726,10 +743,10 @@ class DeterminismTest(parameterized.TestCase):
     self._check_scene(mjm, m, d, covers, replay=True)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
-  @parameterized.named_parameters(*_FLEX_PASSIVE_CASES)
-  def test_flex_passive(self, overrides, covers):
-    """Passive flex contacts with the discrete integrator, a limit, a tendon and actuators."""
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.named_parameters(*_DISCRETE_CG_FOLD_CASES)
+  def test_discrete_cg_fold(self, overrides, covers):
+    """Discrete CG preconditioner folding with flexes, a limit, a tendon and actuators."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -737,13 +754,12 @@ class DeterminismTest(parameterized.TestCase):
         <worldbody>
           <geom size=".2"/>
           <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09">
-            <contact passive="true"/>
             <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
           </flexcomp>
           <geom type="plane" size="2 2 .1" pos="0 0 -.3"/>
           <flexcomp name="pad" type="grid" count="4 4 2" cellcount="1 1 1" spacing=".04 .04 .04"
                     pos="-.6 0 -.28" dim="3" radius=".005" mass=".4" dof="trilinear">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="2e3" poisson=".3" damping=".01"/>
           </flexcomp>
           <flexcomp name="rod" type="grid" count="3 1 1" spacing=".1 .1 .1" dim="1" pos="0 .5 1" mass=".03">
@@ -775,12 +791,10 @@ class DeterminismTest(parameterized.TestCase):
       qvel_noise=0.1,
       ctrl_noise=0.5,
     )
-    # stiff passive contacts (normal + friction) amplify float32 summation-order differences over
-    # 3 steps, especially through eff_solve PCG under CG
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_IPC_CASES)
   def test_flex_ipc(self, overrides, covers):
     """IPC 2D flex contacts with friction, self/flex-flex contact, limit, tendon, and actuators."""
@@ -827,33 +841,6 @@ class DeterminismTest(parameterized.TestCase):
       ctrl_noise=0.5,
     )
     self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
-
-  # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
-  @parameterized.parameters("CG", "NEWTON")
-  def test_flex_passive_unaggregated_capture(self, solver):
-    """Unaggregated (full-DOF) passive flex contacts are deterministic and CUDA-graph capturable."""
-    mjm, _, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" jacobian="sparse"/>
-        <worldbody>
-          <geom size=".2"/>
-          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09">
-            <contact passive="true"/>
-            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      overrides={"opt.solver": solver, "opt.graph_conditional": True},
-      nworld=2,
-      qvel_noise=0.1,
-    )
-    self._check_scene(mjm, m, d, covers=(), replay=True, tol=5e-2)
-    with wp.ScopedCapture() as capture:
-      mjw.step(m, d)
-    wp.capture_launch(capture.graph)
 
   @parameterized.named_parameters(*_CONTACT_CASES)
   def test_contact(self, overrides, covers):
@@ -1040,6 +1027,20 @@ class DeterminismTest(parameterized.TestCase):
 
     # all cylinders touched, the spool wound and its idler touched
     np.testing.assert_array_equal(ref["d.ten_wrapnum"], [[8, 6], [8, 6]])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.named_parameters(*_CAPSTAN_CASES)
+  def test_capstan(self, overrides, covers):
+    """Capstan friction tendons under Newton block Hessian stay deterministic."""
+    mjm, _, m, d = test_data.fixture(
+      "tendon/capstan.xml",
+      overrides={**overrides, "opt.solver": "Newton"},
+      nworld=2,
+      qvel_noise=0.1,
+      ctrl_noise=5.0,
+    )
+    self._check_scene(mjm, m, d, covers)
 
   def test_flags(self):
     """DeterminismType has one bit per feature and ALL combines them."""
@@ -1388,11 +1389,12 @@ class DeterminismTest(parameterized.TestCase):
       *_FLEX_CASES,
       *_FLEX_SHELL_CASES,
       *_FLEX_CONTACT_CASES,
-      *_FLEX_PASSIVE_CASES,
       *_FLEX_IPC_CASES,
+      *_DISCRETE_CG_FOLD_CASES,
       *_CONTACT_CASES,
       *_SLEEP_CASES,
       *_CHAIN_CASES,
+      *_CAPSTAN_CASES,
     ):
       covers.update(case["covers"])
     self.assertSetEqual(covers, set(_DET_FACTORIES))

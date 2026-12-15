@@ -22,9 +22,12 @@ from mujoco_warp import Data
 from mujoco_warp import GeomType
 from mujoco_warp import Model
 from mujoco_warp import test_data
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
+from mujoco_warp._src.collision_core import mesh_extrema_index
+from mujoco_warp._src.collision_gjk import _polygon_quad
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
 from mujoco_warp._src.collision_gjk import multicontact
@@ -1353,6 +1356,7 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
@@ -1366,8 +1370,10 @@ class GJKTest(parameterized.TestCase):
       geom = Geom()
       geom.pos = wp.vec3(0.0)
       geom.rot = wp.identity(n=3, dtype=float)
+      geom.dataid = 1
       geom.vertadr = mesh_vertadr[1]
       geom.vertnum = mesh_vertnum[1]
+      geom.extrema = mesh_extrema
       geom.vert = mesh_vert
       geom.graphadr = mesh_graphadr[1]
       geom.hullvertadr = mesh_hullvertadr[1]
@@ -1390,6 +1396,7 @@ class GJKTest(parameterized.TestCase):
         m.mesh_vertnum,
         m.mesh_graphadr,
         m.mesh_hullvertadr,
+        m.mesh_extrema,
         m.mesh_vert,
         m.mesh_graph,
         m.mesh_hullblk,
@@ -1400,6 +1407,29 @@ class GJKTest(parameterized.TestCase):
       outputs=[vertex_index],
     )
     np.testing.assert_array_equal(vertex_index.numpy(), np.tile(np.arange(nvert)[:, None], (1, nvert + 1)))
+
+  def test_mesh_extrema_index(self):
+    """Tests 3x3x3 direction grid quantization at interior and boundary values."""
+    vals = np.array([-0.5, -0.4, 0.0, 0.4, 0.5], dtype=np.float32)
+    dirs = np.array([(x, y, z) for x in vals for y in vals for z in vals], dtype=np.float32)
+    expected = np.array(
+      [
+        (int(x > 0.4) - int(x < -0.4) + 1) * 9 + (int(y > 0.4) - int(y < -0.4) + 1) * 3 + (int(z > 0.4) - int(z < -0.4) + 1)
+        for x, y, z in dirs
+      ],
+      dtype=np.int32,
+    )
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _index_kernel(dirs: wp.array[wp.vec3], idx_out: wp.array[int]):
+      i = wp.tid()
+      idx_out[i] = mesh_extrema_index(dirs[i])
+
+    out = wp.full(len(dirs), -1, dtype=int)
+    wp.launch(_index_kernel, dim=len(dirs), inputs=[wp.array(dirs, dtype=wp.vec3)], outputs=[out])
+    actual = out.numpy()
+    np.testing.assert_array_equal(actual, expected)
+    self.assertEqual(set(actual.tolist()), set(range(27)))
 
   def test_flex_support_margin_inflation(self):
     """Test support function inflation by margin for flex simplex elements."""
@@ -1722,11 +1752,20 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
       mesh_hulledge_vert: wp.array[vec12],
       mesh_hulledge_id: wp.array[wp.vec4i],
+      mesh_polynum: wp.array[int],
+      mesh_polyadr: wp.array[int],
+      mesh_polyvertadr: wp.array[int],
+      mesh_polyvertnum: wp.array[int],
+      mesh_polyvert: wp.array[int],
+      mesh_polymapadr: wp.array[int],
+      mesh_polymapnum: wp.array[int],
+      mesh_polymap: wp.array[int],
       mesh_graphvert: wp.array[wp.vec3],
       # Data in:
       geom_xpos_in: wp.array2d[wp.vec3],
@@ -1754,11 +1793,20 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
         mesh_hulledge_vert,
         mesh_hulledge_id,
+        mesh_polynum,
+        mesh_polyadr,
+        mesh_polyvertadr,
+        mesh_polyvertnum,
+        mesh_polyvert,
+        mesh_polymapadr,
+        mesh_polymapnum,
+        mesh_polymap,
         mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
@@ -1773,11 +1821,20 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
         mesh_hulledge_vert,
         mesh_hulledge_id,
+        mesh_polynum,
+        mesh_polyadr,
+        mesh_polyvertadr,
+        mesh_polyvertnum,
+        mesh_polyvert,
+        mesh_polymapadr,
+        mesh_polymapnum,
+        mesh_polymap,
         mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
@@ -1786,7 +1843,7 @@ class GJKTest(parameterized.TestCase):
         0,
       )
 
-      res = gjk(tolerance, 50, geom1, geom2, x1_init, x2_init, type1, type2, cutoff, is_discrete)
+      res = gjk(tolerance, 50, geom1, geom2, x1_init, x2_init, type1, type2, cutoff, is_discrete, True)
       dist_out[0] = res.dist
       dim_out[0] = res.dim
       x1_out[0] = res.x1
@@ -1842,11 +1899,20 @@ class GJKTest(parameterized.TestCase):
           m.mesh_vertnum,
           m.mesh_graphadr,
           m.mesh_hullvertadr,
+          m.mesh_extrema,
           m.mesh_vert,
           m.mesh_graph,
           m.mesh_hullblk,
           m.mesh_hulledge_vert,
           m.mesh_hulledge_id,
+          m.mesh_polynum,
+          m.mesh_polyadr,
+          m.mesh_polyvertadr,
+          m.mesh_polyvertnum,
+          m.mesh_polyvert,
+          m.mesh_polymapadr,
+          m.mesh_polymapnum,
+          m.mesh_polymap,
           m.mesh_graphvert,
           d.geom_xpos,
           d.geom_xquat,
@@ -1903,6 +1969,7 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
@@ -1952,6 +2019,7 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
@@ -2080,6 +2148,7 @@ class GJKTest(parameterized.TestCase):
             m.mesh_vertnum,
             m.mesh_graphadr,
             m.mesh_hullvertadr,
+            m.mesh_extrema,
             m.mesh_vert,
             m.mesh_graph,
             m.mesh_hullblk,
@@ -2117,6 +2186,177 @@ class GJKTest(parameterized.TestCase):
         ncon = int(ncon_out.numpy()[0])
         self.assertEqual(ncon, expected_ncon, f"pair=({g1}, {g2})")
         np.testing.assert_allclose(dists_out.numpy()[:ncon], expected_dist, atol=1e-5)
+
+  # slab whose top and bottom center vertices (8, 9) are offset by 1e-5, so they are interior to the
+  # merged top and bottom polygons; a dummy mesh before it gives non-zero mesh addresses
+  _DOMED_SLAB = """
+    <mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>
+    <mesh name="domed" vertex="-0.1 -0.1 0  0.1 -0.1 0  0.1 0.1 0  -0.1 0.1 0
+                               -0.1 -0.1 0.04  0.1 -0.1 0.04  0.1 0.1 0.04  -0.1 0.1 0.04
+                               0 0 -0.00001  0 0 0.04001"/>
+  """
+  _DUMMY_GEOM = '<geom type="mesh" mesh="dummy" pos="0 0 2" contype="0" conaffinity="0"/>'
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_mesh_support_interior_vertex(self):
+    """Test mesh support replaces vertices interior to merged polygons with the polygon outline."""
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>{self._DOMED_SLAB}</asset>
+        <worldbody>
+          <geom type="mesh" mesh="domed"/>
+          {self._DUMMY_GEOM}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    vertadr = mjm.mesh_vertadr[1]
+    self.assertGreater(vertadr, 0)
+    self.assertGreater(mjm.mesh_graphadr[1], 0)
+    self.assertEqual(mjm.mesh_polymapnum[vertadr + 8], 1)
+    self.assertEqual(mjm.mesh_polymapnum[vertadr + 9], 1)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _support_kernel(
+      # Model:
+      mesh_vertadr: wp.array[int],
+      mesh_vertnum: wp.array[int],
+      mesh_graphadr: wp.array[int],
+      mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
+      mesh_vert: wp.array[wp.vec3],
+      mesh_graph: wp.array[int],
+      mesh_hullblk: wp.array[wp.vec2i],
+      mesh_hulledge_vert: wp.array[vec12],
+      mesh_hulledge_id: wp.array[wp.vec4i],
+      mesh_polynum: wp.array[int],
+      mesh_polyadr: wp.array[int],
+      mesh_polyvertadr: wp.array[int],
+      mesh_polyvertnum: wp.array[int],
+      mesh_polyvert: wp.array[int],
+      mesh_polymapadr: wp.array[int],
+      mesh_polymapnum: wp.array[int],
+      mesh_polymap: wp.array[int],
+      mesh_graphvert: wp.array[wp.vec3],
+      # In:
+      dirs: wp.array[wp.vec3],
+      # Out:
+      vertex_index_out: wp.array2d[int],
+    ):
+      dirid, exhaustive = wp.tid()
+      geom = Geom()
+      geom.pos = wp.vec3(0.0)
+      geom.rot = wp.identity(n=3, dtype=float)
+      geom.dataid = 1
+      geom.vertadr = mesh_vertadr[1]
+      geom.vertnum = mesh_vertnum[1]
+      geom.extrema = mesh_extrema
+      geom.vert = mesh_vert
+      geom.graphadr = wp.where(exhaustive == 1, -1, mesh_graphadr[1])
+      geom.graph = mesh_graph
+      geom.hullvertadr = mesh_hullvertadr[1]
+      geom.hullblk = mesh_hullblk
+      geom.hulledge_vert = mesh_hulledge_vert
+      geom.hulledge_id = mesh_hulledge_id
+      geom.mesh_polynum = mesh_polynum[1]
+      geom.mesh_polyadr = mesh_polyadr[1]
+      geom.mesh_polyvertadr = mesh_polyvertadr
+      geom.mesh_polyvertnum = mesh_polyvertnum
+      geom.mesh_polyvert = mesh_polyvert
+      geom.mesh_polymapadr = mesh_polymapadr
+      geom.mesh_polymapnum = mesh_polymapnum
+      geom.mesh_polymap = mesh_polymap
+      geom.graphvert = mesh_graphvert
+      geom.index = -1
+      sp = support(geom, GeomType.MESH, dirs[dirid])
+      vertex_index_out[dirid, exhaustive] = sp.vertex_index
+
+    # bottom and top directions in the mesh (inertial) frame
+    down = mjm.mesh_vert[vertadr + 8] - mjm.mesh_vert[vertadr + 9]
+    down /= np.linalg.norm(down)
+    dirs = wp.array([down, -down], dtype=wp.vec3)
+    vertex_index = wp.empty((2, 2), dtype=int)
+    wp.launch(
+      _support_kernel,
+      dim=vertex_index.shape,
+      inputs=[
+        m.mesh_vertadr,
+        m.mesh_vertnum,
+        m.mesh_graphadr,
+        m.mesh_hullvertadr,
+        m.mesh_extrema,
+        m.mesh_vert,
+        m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
+        m.mesh_polynum,
+        m.mesh_polyadr,
+        m.mesh_polyvertadr,
+        m.mesh_polyvertnum,
+        m.mesh_polyvert,
+        m.mesh_polymapadr,
+        m.mesh_polymapnum,
+        m.mesh_polymap,
+        m.mesh_graphvert,
+        dirs,
+      ],
+      outputs=[vertex_index],
+    )
+    # bottom and top corners, never the interior center vertices
+    vertex_index = vertex_index.numpy()
+    self.assertTrue(np.isin(vertex_index[0], [0, 1, 2, 3]).all())
+    self.assertTrue(np.isin(vertex_index[1], [4, 5, 6, 7]).all())
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters((-0.0001, 4), (0.000005, 0))
+  def test_domed_mesh_box_multiccd(self, height: float, expected_ncon: int):
+    """Test multiccd for a mesh on a box with merged polygons that have interior vertices."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>{self._DOMED_SLAB}</asset>
+        <worldbody>
+          <geom type="box" size="1 1 0.1" pos="0 0 -0.1"/>
+          <geom type="mesh" mesh="domed" pos="0 0 {height}"/>
+          {self._DUMMY_GEOM}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    dist, ncon, w1, w2, _ = _geom_dist(m, d, 0, 1, multiccd=True, return_all=True)
+    if expected_ncon:
+      # the bottom corners penetrate, not the interior center vertex
+      self.assertEqual(ncon, expected_ncon)
+      self.assertAlmostEqual(dist, height, places=6)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(np.abs(pos[:, :2]), 0.1, atol=1e-5)
+    else:
+      # the interior center vertex penetrates while the corners do not: the polygon is flat
+      self.assertAlmostEqual(dist, height, places=6)
+
+  def test_polygon_quad_distinct_indices(self):
+    """_polygon_quad always returns four distinct indices."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(poly: wp.array[wp.vec3], npoly: int, out: wp.array[wp.vec4i]):
+      out[0] = _polygon_quad(poly, npoly)
+
+    rng = np.random.default_rng(2026)
+    out = wp.zeros(1, dtype=wp.vec4i)
+    for npoly in (5, 6, 7, 8):
+      for _ in range(50):
+        angles = np.sort(rng.uniform(0.0, 2.0 * np.pi, size=npoly))
+        sx, sy = rng.uniform(0.1, 2.0, size=2)
+        verts = np.stack([sx * np.cos(angles), sy * np.sin(angles), np.zeros(npoly)], axis=1).astype(np.float32)
+        poly_wp = wp.array(verts, dtype=wp.vec3)
+        wp.launch(_kernel, dim=1, inputs=[poly_wp, npoly], outputs=[out])
+        idx = out.numpy()[0]
+        self.assertEqual(len(set(idx.tolist())), 4, f"repeated index {idx} for npoly={npoly}")
+        self.assertTrue(np.all((idx >= 0) & (idx < npoly)))
 
 
 if __name__ == "__main__":
