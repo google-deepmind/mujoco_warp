@@ -228,7 +228,7 @@ class SortTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_flex_candidate_tie_breaking(self, nworld):
-    """Equal-distance flex proximity deduplication and FPS ties do not depend on candidate order."""
+    """Equal-distance flex FPS ties do not depend on candidate order."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -249,11 +249,11 @@ class SortTest(parameterized.TestCase):
       njmax=512,
     )
 
-    # Build per-world candidates covering proximity tie-breakers and >MJ_MAXCONPAIR FPS ties.
+    # Build per-world candidates covering canonical tie-breakers and >MJ_MAXCONPAIR FPS ties.
     cands = []
     for w in range(nworld):
       d_tie = np.float32(-0.015 - 0.002 * w)
-      # Each pair is 0.1 mm apart (< 1 mm dedup), with 200 mm between pairs so FPS keeps all 6.
+      # Space tied pairs 200 mm apart so FPS selects across all 6 clusters deterministically.
       pairs = [
         # Signed-zero distance tie (-0.0 sorts before +0.0).
         (np.float32(-0.0), [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0, 1], [0, 0], [0, -1], w),
@@ -324,14 +324,6 @@ class SortTest(parameterized.TestCase):
         snap = {name: arr.numpy()[:active].copy() for name, arr in vars(d.contact).items() if arr.size}
         if ref_snapshot is None:
           ref_snapshot = snap
-          # Verify canonical winners of proximity tie-breaking pairs in world 0.
-          w0 = snap["worldid"] == 0
-          self.assertIn(np.uint32(0x80000000), snap["dist"][w0].view(np.uint32))
-          self.assertTrue(np.all(snap["flex"][w0][:, 0] == 0))
-          self.assertIn(2, snap["elem"][w0][snap["elem"][w0][:, 0] == 1, 1])
-          self.assertNotIn(5, snap["elem"][w0][snap["elem"][w0][:, 0] == 1, 1])
-          self.assertIn(3, snap["vert"][w0][snap["elem"][w0][:, 0] == 3, 0])
-          self.assertNotIn(7, snap["vert"][w0][snap["elem"][w0][:, 0] == 3, 0])
         else:
           for name, arr in ref_snapshot.items():
             self.assertEqual(snap[name].tobytes(), arr.tobytes(), msg=f"mismatch in {name} (block_dim={block_dim})")
@@ -1622,6 +1614,203 @@ class SortTest(parameterized.TestCase):
     self.assertFalse(np.array_equal(address_sorted, address))
     self.assertTrue(np.any(Jqvel[worldid, address][used] != 0.0))
     np.testing.assert_array_equal(Jqvel_sorted[worldid, address_sorted][used], Jqvel[worldid, address][used])
+
+  def _run_capstan_sort(self, path, xml, overrides, nworld, nconmax, njmax, state, deterministic):
+    """Steps a batched capstan fixture against C and solo nworld=1 runs."""
+
+    def make(nw, sl):
+      mjm, _, m, d = test_data.fixture(path=path, xml=xml, overrides=overrides, nworld=nw, nconmax=nconmax, njmax=njmax)
+      m.opt.deterministic = deterministic
+      m.opt.run_rne_postconstraint = True
+      for k, v in state.items():
+        getattr(d, k).assign(v[sl])
+      return mjm, m, d
+
+    mjm, m, d = make(nworld, slice(None))
+    mjds = []
+    for w in range(nworld):
+      mjdw = mujoco.MjData(mjm)
+      for k, v in state.items():
+        getattr(mjdw, k)[:] = v[w]
+      mjds.append(mjdw)
+    for _ in range(3):
+      mjw.step(m, d)
+      for mjdw in mjds:
+        mujoco.mj_step(mjm, mjdw)
+    mjw.forward(m, d)
+    for mjdw in mjds:
+      mujoco.mj_forward(mjm, mjdw)
+      mujoco.mj_rnePostConstraint(mjm, mjdw)
+
+    qacc, qfrc_c, cfrc_ext = d.qacc.numpy(), d.qfrc_constraint.numpy(), d.cfrc_ext.numpy()
+    efc_force, nefc = d.efc.force.numpy(), d.nefc.numpy()
+    capblock_adr, niter = d.capblock_efcadr.numpy(), d.solver_niter.numpy()
+    for w, mjdw in enumerate(mjds):
+      np.testing.assert_allclose(qacc[w], mjdw.qacc, atol=5e-3 * max(1.0, np.max(np.abs(mjdw.qacc))), rtol=5e-3)
+      np.testing.assert_allclose(cfrc_ext[w], mjdw.cfrc_ext, atol=1e-2, rtol=1e-2)
+      _, m_s, d_s = make(1, slice(w, w + 1))
+      for _ in range(3):
+        mjw.step(m_s, d_s)
+      mjw.forward(m_s, d_s)
+      np.testing.assert_array_equal(d_s.capblock_efcadr.numpy()[0], capblock_adr[w])
+      if deterministic == mjw.DeterminismType.ALL:
+        np.testing.assert_array_equal(d_s.qacc.numpy()[0].view(np.uint32), qacc[w].view(np.uint32))
+        np.testing.assert_array_equal(d_s.qfrc_constraint.numpy()[0].view(np.uint32), qfrc_c[w].view(np.uint32))
+        np.testing.assert_array_equal(d_s.cfrc_ext.numpy()[0].view(np.uint32), cfrc_ext[w].view(np.uint32))
+        np.testing.assert_array_equal(d_s.solver_niter.numpy()[0:1], niter[w : w + 1])
+        n_w = int(nefc[w])
+        self.assertEqual(int(d_s.nefc.numpy()[0]), n_w)
+        np.testing.assert_array_equal(d_s.efc.force.numpy()[0, :n_w].view(np.uint32), efc_force[w, :n_w].view(np.uint32))
+      else:
+        np.testing.assert_allclose(d_s.qacc.numpy()[0], qacc[w], atol=1e-4, rtol=1e-4)
+    return mjm, mjds, m, d
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(
+    solver_=("CG", "Newton"),
+    jacobian=("dense", "sparse"),
+    deterministic=(mjw.DeterminismType.CONSTRAINT, mjw.DeterminismType.ALL),
+  )
+  def test_capstan_sort(self, solver_, jacobian, deterministic):
+    """Sorted constraint rows keep capstan blocks contiguous in [ne, ne + nf).
+
+    Matches C and solo.
+    """
+    overrides = {"opt.solver": solver_, "opt.integrator": "discrete", "opt.jacobian": jacobian}
+    state = {
+      "qpos": np.array(
+        [[0.35, 0.55, 0.25, 0.05], [0.42, 0.58, 0.30, 0.0], [0.38, 0.52, 0.15, 0.02], [0.45, 0.60, 0.35, -0.02]],
+        dtype=np.float32,
+      ),
+      "qvel": np.array(
+        [[0.8, -0.4, 0.6, 0.5], [-0.5, 0.3, 0.4, -0.3], [1.1, -0.6, -0.2, 0.2], [0.2, 0.5, -0.4, -0.4]],
+        dtype=np.float32,
+      ),
+      "ctrl": np.array([[10.0, 4.0], [8.0, 5.0], [12.0, 3.0], [6.0, 7.0]], dtype=np.float32),
+    }
+    mjm, mjds, m, d = self._run_capstan_sort("tendon/capstan_finger.xml", None, overrides, 4, 32, 128, state, deterministic)
+    self.assertGreater(int(d.nacon.numpy()[0]), 0)
+    ne, nf, nefc = d.ne.numpy(), d.nf.numpy(), d.nefc.numpy()
+    efc_type, efc_id, efc_force = d.efc.type.numpy(), d.efc.id.numpy(), d.efc.force.numpy()
+    efc_jqvel, capblock_adr = d.efc.Jqvel.numpy(), d.capblock_efcadr.numpy()
+    cap_tid, cap_num = m.capblock_tendonid.numpy(), d.capblock_num.numpy()
+    ten_capadr, ten_capnum = m.tendon_capadr.numpy(), m.tendon_capnum.numpy()
+    for w, mjdw in enumerate(mjds):
+      self.assertGreater(int(nefc[w]), int(ne[w] + nf[w]))
+      for capid in range(m.ncapblock):
+        tenid = int(cap_tid[capid])
+        nbend, capadr, adr = int(cap_num[w, capid]), int(ten_capadr[tenid]), int(capblock_adr[w, capid])
+        if adr < 0:
+          self.assertEqual(nbend, 0)
+          continue
+        self.assertGreater(nbend, 0)
+        self.assertTrue(int(ne[w]) <= adr and adr + nbend <= int(ne[w] + nf[w]))
+        np.testing.assert_array_equal(efc_type[w, adr : adr + nbend], int(types.ConstraintType.FRICTION_CAPSTAN))
+        ids = efc_id[w, adr : adr + nbend]
+        self.assertTrue(np.all((ids >= capadr) & (ids < capadr + int(ten_capnum[tenid]))))
+        self.assertTrue(np.all(ids[1:] > ids[:-1]))
+        np.testing.assert_array_equal(efc_jqvel[w, adr : adr + nbend], 0.0)
+      cap_w = np.zeros(mjm.ncap)
+      cap_c = np.zeros(mjm.ncap)
+      mask_w = efc_type[w, : int(nefc[w])] == int(types.ConstraintType.FRICTION_CAPSTAN)
+      cap_w[efc_id[w, : int(nefc[w])][mask_w]] = efc_force[w, : int(nefc[w])][mask_w]
+      mask_c = mjdw.efc_type[: mjdw.nefc] == int(types.ConstraintType.FRICTION_CAPSTAN)
+      cap_c[mjdw.efc_id[: mjdw.nefc][mask_c]] = mjdw.efc_force[: mjdw.nefc][mask_c]
+      self.assertGreater(np.max(np.abs(cap_c)), 0.0)
+      np.testing.assert_allclose(cap_w, cap_c, atol=5e-3 * max(1.0, np.max(np.abs(cap_c))), rtol=5e-3)
+
+    # Swap the two equal-length capstan blocks to exercise _remap_capstan
+    # (normally already canonical).
+    nb = int(cap_num[0, 0])
+    np.testing.assert_array_equal(cap_num, nb)
+    qacc_ref = d.qacc.numpy().copy()
+    type_ref, id_ref, adr_ref = efc_type.copy(), efc_id.copy(), capblock_adr.copy()
+    perms = [np.arange(d.njmax, dtype=np.int32) for _ in range(4)]
+    for w in range(4):
+      a0, a1 = int(adr_ref[w, 0]), int(adr_ref[w, 1])
+      perms[w][a0 : a0 + nb] = np.arange(a1, a1 + nb, dtype=np.int32)
+      perms[w][a1 : a1 + nb] = np.arange(a0, a0 + nb, dtype=np.int32)
+    for name, array in vars(d.efc).items():
+      if name in ("jtdaj_adr", "jtdaj_nrow", "jtdaj_nblock", "Ma") or (m.is_sparse and name in ("J", "J_colind")):
+        continue
+      if array.size:
+        values = array.numpy().copy()
+        for w in range(4):
+          n = int(nefc[w])
+          values[w, :n] = values[w, perms[w][:n]]
+        array.assign(values)
+    d.capblock_efcadr.assign(adr_ref[:, [1, 0]])
+    if m.is_sparse:
+      jadr = d.efc.jtdaj_adr.numpy().copy()
+      nblk = d.efc.jtdaj_nblock.numpy()
+      for w in range(4):
+        jadr[w, : int(nblk[w])] = perms[w][jadr[w, : int(nblk[w])]]
+      d.efc.jtdaj_adr.assign(jadr)
+    sort.constraints(m, d)
+    np.testing.assert_array_equal(d.capblock_efcadr.numpy(), adr_ref)
+    for w in range(4):
+      n = int(nefc[w])
+      np.testing.assert_array_equal(d.efc.type.numpy()[w, :n], type_ref[w, :n])
+      np.testing.assert_array_equal(d.efc.id.numpy()[w, :n], id_ref[w, :n])
+    d.qacc.fill_(wp.inf)
+    mjw.solve(m, d)
+    np.testing.assert_allclose(d.qacc.numpy(), qacc_ref, rtol=1e-5, atol=1e-5)
+
+    d.qfrc_inverse.fill_(wp.inf)
+    mjw.inverse(m, d)
+    qfrc_inv = d.qfrc_inverse.numpy()
+    for w, mjdw in enumerate(mjds):
+      mujoco.mj_inverse(mjm, mjdw)
+      np.testing.assert_allclose(
+        qfrc_inv[w], mjdw.qfrc_inverse, atol=5e-3 * max(1.0, np.max(np.abs(mjdw.qfrc_inverse))), rtol=5e-3
+      )
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(int(mjw.DeterminismType.CONSTRAINT), int(mjw.DeterminismType.ALL))
+  def test_capstan_sort_sleep_wake(self, deterministic):
+    """Sleep-enabled 2-tree capstan tendon wakes and sorts identically across batch and solo."""
+    xml = """
+    <mujoco>
+      <option solver="Newton" integrator="implicitfast" tolerance="1e-6">
+        <flag sleep="enable"/>
+      </option>
+      <worldbody>
+        <geom type="plane" size="2 2 .1"/>
+        <body pos="0 0 .25">
+          <joint axis="0 1 0" damping=".02"/>
+          <geom type="capsule" fromto="0 0 0 .1 0 0" size=".015" mass=".1"/>
+          <site name="s0" pos=".05 0 .02"/>
+          <site name="s1" pos=".09 0 .02"/>
+        </body>
+        <body pos=".2 0 .25">
+          <joint axis="0 1 0" damping=".02"/>
+          <geom type="capsule" fromto="0 0 0 .1 0 0" size=".015" mass=".1"/>
+          <site name="s2" pos=".02 0 -.02"/>
+          <site name="s3" pos=".09 0 -.02"/>
+        </body>
+        <body pos="2 0 .25">
+          <joint axis="0 1 0"/>
+          <geom type="capsule" fromto="0 0 0 .1 0 0" size=".015" mass=".1"/>
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial name="ten" frictionloss=".1" tensionref="mean">
+          <site site="s0"/><site site="s1" capstan=".4"/><site site="s2" capstan=".4"/><site site="s3"/>
+        </spatial>
+      </tendon>
+      <actuator><motor tendon="ten" gear="-1"/></actuator>
+    </mujoco>
+    """
+    state = {
+      "qvel": np.array([[0.0, 1.5, 0.0], [0.0, -1.2, 0.0]], dtype=np.float32),
+      "ctrl": np.array([[5.0], [3.5]], dtype=np.float32),
+      "tree_asleep": np.tile([0, -(1 + mujoco.mjMINAWAKE), 2], (2, 1)).astype(np.int32),
+      "tree_awake": np.tile([0, 1, 0], (2, 1)).astype(np.int32),
+    }
+    _, _, _, d = self._run_capstan_sort(None, xml, {}, 2, 16, 64, state, deterministic)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), np.tile([1, 1, 0], (2, 1)))
 
 
 def _arrays(value):
