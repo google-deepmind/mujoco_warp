@@ -671,15 +671,15 @@ def _gjk_support(
   x_norm: float,
   simplex: mat43,
   n: int,
-  is_discrete: bool,
   use_extrema: bool,
 ) -> Tuple[SupportPoint, SupportPoint, wp.vec3]:
   """Returns the support points along -x_k, its direction tuned, and x_k along that direction."""
   dir_neg = x_k / x_norm
   x_dir = x_k
 
-  # tuning for discrete geoms when direction is noisy
-  if is_discrete and x_norm < 1e-4 and (n == 2 or n == 3):
+  # in float32 x_k is rounded on the scale of the simplex, so a short x_k's direction is noise along
+  # which flat geoms return a support point already in the simplex: take it from the edges instead
+  if n == 2 or n == 3:
     dir_neg = gjk_direction(x_k, x_norm, simplex, n)
     x_dir = x_norm * dir_neg
 
@@ -734,7 +734,7 @@ def gjk(
 
     # compute the support point with direction tuning; the tests below read x_dir, x_k along the
     # direction searched in, since in float32 x_k's own direction can be off by more than the gap
-    sp1, sp2, x_dir = _gjk_support(geom1, geom2, geomtype1, geomtype2, x_k, xnorm, simplex, n, is_discrete, use_extrema)
+    sp1, sp2, x_dir = _gjk_support(geom1, geom2, geomtype1, geomtype2, x_k, xnorm, simplex, n, use_extrema)
     simplex1[n] = sp1.point
     geom1.index = sp1.cached_index
     simplex_index1[n] = sp1.vertex_index
