@@ -38,6 +38,7 @@ from mujoco_warp._src.support import xfrc_accumulate
 from mujoco_warp._src.types import IPC_FLEX_ERRORS
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
+from mujoco_warp._src.types import ROD_HINGE_SIZE
 from mujoco_warp._src.types import BiasType
 from mujoco_warp._src.types import BroadphaseType
 from mujoco_warp._src.types import CtrlInput
@@ -144,13 +145,14 @@ def check_discrete(m: Model):
       raise ValueError("flag ipc requires solver='Newton' or 'CG'")
     if m.opt.enableflags & EnableBit.SLEEP:
       raise ValueError("flag ipc does not support flag sleep")
+    if m.ncap > 0:
+      raise NotImplementedError("IPC is not supported with capstan friction.")
     if m.ipc_flex_error:
-      raise ValueError(IPC_FLEX_ERRORS[m.ipc_flex_error])
+      exc = NotImplementedError if m.ipc_flex_error >= 3 else ValueError
+      raise exc(IPC_FLEX_ERRORS[m.ipc_flex_error])
   if m.opt.integrator != IntegratorType.DISCRETE:
     if m.has_flex_snh:
       raise ValueError("stable Neo-Hookean elasticity requires integrator='discrete'")
-    if passive.flex_passive_contact(m):
-      raise ValueError("passive flex contact requires an integrator with the effective metric: set integrator='discrete'")
     if m.opt.integrator in (IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST) and m.has_flex_stiff:
       raise ValueError(
         "flex elasticity is no longer integrated implicitly under integrator='implicit' and 'implicitfast': "
@@ -171,13 +173,7 @@ def check_discrete(m: Model):
   if m.opt.enableflags & EnableBit.SLEEP:
     if m.opt.disableflags & DisableBit.ISLAND:
       raise ValueError("Discrete integrator: sleep without islands not yet supported")
-    if (
-      m.nefmK > 0
-      or m.nflexrodhinge > 0
-      or m.has_non_simple_flex
-      or passive.flex_passive_contact(m)
-      or not m.flex_interp_assemblable
-    ):
+    if m.nefmK > 0 or m.nflexrodhinge > 0 or m.has_non_simple_flex or not m.flex_interp_assemblable:
       raise ValueError("Discrete integrator: sleep with flex not yet supported")
 
 
@@ -1066,25 +1062,29 @@ def _next_plastic_flex_stretch(enable_sleep: bool = False):
         beta = wp.dot(h_vec, sp_dev) / g_h
         sp_dev = sp_dev - beta * g
 
-        c3, _ = _gram_det_3d(g)
-        c0, grad = _gram_det_3d(sp_dev)
-        c1 = wp.dot(grad, g)
+        # Normalize by max(g) for scale invariance and use w = cbrt(q + sqrt(q^2 - m2^3))
+        # to avoid R^2 overflow in float32 near yield onset (tiny m2).
+        g_max = wp.max(wp.max(wp.max(g[0], g[1]), wp.max(g[2], g[3])), wp.max(g[4], g[5]))
         u = float(1.0)
-        if c3 > MJ_MINVAL:
-          m2 = wp.max(0.0, -c1 / (3.0 * c3))
-          if m2 > MJ_MINVAL:
-            m_val = wp.sqrt(m2)
-            # Cancel c3 and factor R out of sqrt for scale-invariant float32 stability
-            # (diverges from MuJoCo C float64)
-            denom = 2.0 * m_val * m2
-            if denom > MJ_MINVAL:
-              R = (1.0 - c0 / c3) / denom
-              if R >= 1.0:
-                inv_R = 1.0 / R
-                w_cbrt = wp.pow(R * (1.0 + wp.sqrt(wp.max(0.0, 1.0 - inv_R * inv_R))), 1.0 / 3.0)
-                u = m_val * (w_cbrt + 1.0 / w_cbrt)
-              else:
-                u = 2.0 * m_val * wp.cos(wp.acos(wp.max(-1.0, R)) / 3.0)
+        if g_max > MJ_MINVAL:
+          inv_g = 1.0 / g_max
+          g_hat = g * inv_g
+          sp_hat = sp_dev * inv_g
+          c3, _ = _gram_det_3d(g_hat)
+          c0, grad = _gram_det_3d(sp_hat)
+          c1 = wp.dot(grad, g_hat)
+          if c3 > MJ_MINVAL:
+            m2 = wp.max(0.0, -c1 / (3.0 * c3))
+            q = (c3 - c0) / (2.0 * c3)
+            m2_cubed = m2 * m2 * m2
+            q2 = q * q
+            if q >= 0.0 and q2 >= m2_cubed:
+              w = wp.pow(q + wp.sqrt(wp.max(0.0, q2 - m2_cubed)), 1.0 / 3.0)
+              u = w + (m2 / w if w > MJ_MINVAL else 0.0)
+            elif m2 > MJ_MINVAL:
+              m_val = wp.sqrt(m2)
+              R = q / (m_val * m2)
+              u = 2.0 * m_val * wp.cos(wp.acos(wp.clamp(R, -1.0, 1.0)) / 3.0)
         for e in range(6):
           plastic_out[worldid, padr + e] = wp.max(sp_dev[e] + (u - 1.0) * g[e], -0.99 * g[e])
       flex_hessian_valid_out[worldid, f] = False
@@ -1210,6 +1210,828 @@ def _next_plastic_flex_bend(enable_sleep: bool = False):
 
 
 @cache_kernel
+def _next_plastic_flex_cage_stretch(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_simple: wp.array[int],
+    dof_parentid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_stiffnessadr: wp.array[int],
+    flex_plasticadr: wp.array[int],
+    flex_plasticmode: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_stiffness: wp.array[float],
+    flex_yield: wp.array[wp.vec2],
+    flex_cageelemadr: wp.array[int],
+    flex_cageedgeadr: wp.array[int],
+    flex_cageelem: wp.array[wp.vec3i],
+    flex_cageelemedge: wp.array[wp.vec3i],
+    flex_cageedgelen0: wp.array[float],
+    flex_cageelemflexid: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    plastic_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    flexnode_xpos_in: wp.array2d[wp.vec3],
+    # In:
+    flex_awake_in: wp.array2d[bool],
+    # Data out:
+    plastic_out: wp.array2d[float],
+    flex_hessian_valid_out: wp.array2d[bool],
+  ):
+    worldid, cageelemid = wp.tid()
+    f = flex_cageelemflexid[cageelemid]
+    if f < 0:
+      return
+    padr_base = flex_plasticadr[f]
+    if padr_base < 0:
+      return
+    if flex_interp[f] >= 0 or (flex_plasticmode[f] & 2) == 0:
+      return
+    stiffness_adr_base = flex_stiffnessadr[f]
+    if stiffness_adr_base < 0:
+      return
+    if wp.static(enable_sleep):
+      if not flex_awake_in[worldid, f]:
+        return
+    local_t = cageelemid - flex_cageelemadr[f]
+    stiff_adr = stiffness_adr_base + 21 * local_t
+    if flex_stiffness[stiff_adr] == 0.0:
+      return
+
+    yield_ = wp.max(0.0, flex_yield[f][0])
+    padr = padr_base + 3 * local_t
+    nbase = flex_nodeadr[f]
+    ebase = flex_cageedgeadr[f]
+    elem = flex_cageelem[cageelemid]
+    te = flex_cageelemedge[cageelemid]
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+
+    xpos_next = passive.mat43()
+    for v in range(3):
+      gnode = nbase + elem[v]
+      vel = passive.flex_gather_vert(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_nodebodyid,
+        subtree_com_in,
+        cdof_in,
+        flexnode_xpos_in,
+        qvel_in,
+        worldid,
+        gnode,
+      )
+      xpos_next[v] = flexnode_xpos_in[worldid, gnode] + timestep * vel
+
+    edges = passive.stretch_edge_endpoints(2)
+    g = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    s_el = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    for e in range(3):
+      dx = xpos_next[edges[e, 0]] - xpos_next[edges[e, 1]]
+      L_sq = wp.dot(dx, dx)
+      L0 = flex_cageedgelen0[ebase + te[e]]
+      g_e = L0 * L0
+      g[e] = g_e
+      s_el[e] = L_sq - g_e - plastic_in[worldid, padr + e]
+
+    metric, f_vec = passive.stretch_elasticity(flex_stiffness, stiff_adr, s_el, 3)
+    h_vec = passive.stretch_tension(metric, g, 3)
+
+    g_h = wp.dot(g, h_vec)
+    if wp.abs(g_h) <= MJ_MINVAL:
+      return
+    alpha = wp.dot(g, f_vec) / g_h
+
+    s_dev = s_el - alpha * g
+    f_dev = f_vec - alpha * h_vec
+
+    trPK = float(0.0)
+    for a in range(3):
+      trPK += g[a] * g[a] * metric[a, a]
+    trPK += _face_trpk(g, metric, 0, 1, 2)
+
+    mu_t = (trPK - g_h / 2.0) / 2.0
+    if mu_t <= MJ_MINVAL:
+      return
+
+    dev_norm_sq = wp.max(0.0, wp.dot(s_dev, f_dev) / (4.0 * mu_t))
+    alpha_pos = wp.max(0.0, alpha)
+    eps_eq = wp.sqrt((2.0 * dev_norm_sq) / 3.0 + alpha_pos * alpha_pos)
+    if eps_eq > yield_:
+      scale = 1.0 - math.safe_div(yield_, eps_eq)
+      for e in range(3):
+        s_p = plastic_in[worldid, padr + e] + scale * (s_dev[e] + alpha_pos * g[e])
+        plastic_out[worldid, padr + e] = wp.max(s_p, -0.99 * g[e])
+      flex_hessian_valid_out[worldid, f] = False
+
+  return kernel
+
+
+@cache_kernel
+def _next_plastic_flex_cage_bend(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_simple: wp.array[int],
+    dof_parentid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_stiffnessadr: wp.array[int],
+    flex_bendingadr: wp.array[int],
+    flex_plasticadr: wp.array[int],
+    flex_plasticmode: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_stiffness: wp.array[float],
+    flex_bending: wp.array[float],
+    flex_yield: wp.array[wp.vec2],
+    flex_cageelemnum: wp.array[int],
+    flex_cageedgeadr: wp.array[int],
+    flex_cageedge: wp.array[wp.vec2i],
+    flex_cageedgeflap: wp.array[wp.vec2i],
+    flex_cageedgelen0: wp.array[float],
+    flex_cageedgeflexid: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    plastic_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    flexnode_xpos_in: wp.array2d[wp.vec3],
+    # In:
+    flex_awake_in: wp.array2d[bool],
+    # Data out:
+    plastic_out: wp.array2d[float],
+  ):
+    worldid, cageedgeid = wp.tid()
+    f = flex_cageedgeflexid[cageedgeid]
+    if f < 0:
+      return
+    padr_base = flex_plasticadr[f]
+    if padr_base < 0:
+      return
+    mode = flex_plasticmode[f]
+    if flex_interp[f] >= 0 or (mode & 1) == 0:
+      return
+    bending_adr_base = flex_bendingadr[f]
+    stiffness_adr_base = flex_stiffnessadr[f]
+    if bending_adr_base < 0 or stiffness_adr_base < 0:
+      return
+    if wp.static(enable_sleep):
+      if not flex_awake_in[worldid, f]:
+        return
+    thickness = flex_stiffness[stiffness_adr_base + 6]
+    if thickness <= MJ_MINVAL:
+      return
+    flap = flex_cageedgeflap[cageedgeid]
+    if flap[1] == -1:
+      return
+
+    eid = cageedgeid - flex_cageedgeadr[f]
+    edge = flex_cageedge[cageedgeid]
+    nbase = flex_nodeadr[f]
+    v = wp.vec4i(nbase + edge[0], nbase + edge[1], nbase + flap[0], nbase + flap[1])
+
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    vpos = passive.mat43()
+    for j in range(4):
+      vel = passive.flex_gather_vert(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_nodebodyid,
+        subtree_com_in,
+        cdof_in,
+        flexnode_xpos_in,
+        qvel_in,
+        worldid,
+        v[j],
+      )
+      vpos[j] = flexnode_xpos_in[worldid, v[j]] + timestep * vel
+
+    ok, theta, _grad = passive.dihedral_angle_grad(vpos[0], vpos[1], vpos[2], vpos[3])
+    if not ok:
+      return
+
+    ed0 = vpos[1] - vpos[0]
+    ed1 = vpos[2] - vpos[0]
+    ed2 = vpos[3] - vpos[0]
+    n1 = wp.cross(ed0, ed1)
+    n2 = wp.cross(ed2, ed0)
+    l0 = flex_cageedgelen0[cageedgeid]
+    if l0 <= MJ_MINVAL:
+      return
+
+    yield_ = wp.max(0.0, flex_yield[f][1])
+    kappa_yield = 2.0 * yield_ / thickness
+    theta_yield = 0.5 * (wp.length(n1) + wp.length(n2)) / l0 * kappa_yield
+
+    stretch_pnum = 3 * flex_cageelemnum[f] if (mode & 2) != 0 else 0
+    padr = padr_base + stretch_pnum + eid
+    b_p = plastic_in[worldid, padr]
+    theta_el = passive.wrap_angle(theta - (flex_bending[bending_adr_base + eid] + b_p))
+    if theta_el > theta_yield:
+      plastic_out[worldid, padr] = passive.wrap_angle(b_p + theta_el - theta_yield)
+    elif theta_el < -theta_yield:
+      plastic_out[worldid, padr] = passive.wrap_angle(b_p + theta_el + theta_yield)
+
+  return kernel
+
+
+@wp.func
+def _rod_vert_pos_next(
+  # Model:
+  body_rootid: wp.array[int],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  body_simple: wp.array[int],
+  dof_parentid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  # Data in:
+  qvel_in: wp.array2d[float],
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  # In:
+  worldid: int,
+  gvert: int,
+  timestep: float,
+) -> wp.vec3:
+  vel = passive.flex_gather_vert(
+    body_rootid,
+    body_weldid,
+    body_dofnum,
+    body_dofadr,
+    body_simple,
+    dof_parentid,
+    flex_vertbodyid,
+    subtree_com_in,
+    cdof_in,
+    flexvert_xpos_in,
+    qvel_in,
+    worldid,
+    gvert,
+  )
+  return flexvert_xpos_in[worldid, gvert] + timestep * vel
+
+
+@wp.func
+def _rod_edge_next(
+  # Model:
+  qpos0: wp.array2d[float],
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  jnt_qposadr: wp.array[int],
+  dof_parentid: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_rodedge_vert: wp.array[wp.vec2i],
+  flex_rodedge_jnt: wp.array[int],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  qvel_in: wp.array2d[float],
+  plastic_in: wp.array2d[float],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  worldid: int,
+  va: int,
+  padr: int,
+  eadr: int,
+  nhinge: int,
+  root_clamped: bool,
+  tail_clamped: bool,
+  e: int,
+  x0: wp.vec3,
+  x1: wp.vec3,
+  timestep: float,
+) -> Tuple[bool, wp.vec3, wp.vec3, wp.vec3, float, float]:
+  """Predicted edge tangent, transported Bishop director, length, and twist angle at t_{n+1}."""
+  z3 = wp.vec3(0.0)
+  de = x1 - x0
+  le = wp.length(de)
+  if le < MJ_MINVAL:
+    return False, z3, z3, z3, 0.0, 0.0
+  te = de / le
+  has_st, t_s, u_s = support.rod_edge_state(plastic_in, worldid, padr, e)
+  if not has_st:
+    return False, z3, z3, z3, 0.0, 0.0
+  ok_pt, ue, ve = support.rod_parallel_transport(t_s, te, u_s)
+  if not ok_pt:
+    return False, z3, z3, z3, 0.0, 0.0
+
+  jnt = flex_rodedge_jnt[eadr + e]
+  theta_e = float(0.0)
+  if jnt >= 0:
+    qadr = jnt_qposadr[jnt]
+    theta_e = qpos_in[worldid, qadr] - qpos0[worldid % qpos0.shape[0], qadr]
+  elif (e == 0 and root_clamped) or (e == nhinge and tail_clamped):
+    verts_e = flex_rodedge_vert[eadr + e]
+    end_v = verts_e[1] if e == nhinge else verts_e[0]
+    bw = body_weldid[flex_vertbodyid[va + end_v]]
+    if body_dofnum[bw] > 0:
+      omega = wp.vec3(0.0)
+      dof_i = body_dofadr[bw] + body_dofnum[bw] - 1
+      while dof_i >= 0:
+        omega += wp.spatial_top(cdof_in[worldid, dof_i]) * qvel_in[worldid, dof_i]
+        dof_i = dof_parentid[dof_i]
+      theta_e = timestep * wp.dot(omega, t_s)
+  return True, te, ue, ve, le, theta_e
+
+
+@wp.func
+def _rod_edge_valid_next(
+  # Data in:
+  plastic_in: wp.array2d[float],
+  # In:
+  worldid: int,
+  padr: int,
+  e: int,
+  x0: wp.vec3,
+  x1: wp.vec3,
+) -> bool:
+  """Returns whether edge e has non-degenerate length and valid parallel transport at t_{n+1}."""
+  de = x1 - x0
+  le = wp.length(de)
+  if le < MJ_MINVAL:
+    return False
+  te = de / le
+  has_st, t_s, u_s = support.rod_edge_state(plastic_in, worldid, padr, e)
+  if not has_st:
+    return False
+  ok_pt, _ue, _ve = support.rod_parallel_transport(t_s, te, u_s)
+  return ok_pt
+
+
+@cache_kernel
+def _next_plastic_flex_rod(enable_sleep: bool = False):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    qpos0: wp.array2d[float],
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    body_simple: wp.array[int],
+    jnt_qposadr: wp.array[int],
+    dof_parentid: wp.array[int],
+    flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_vertadr: wp.array[int],
+    flex_vertnum: wp.array[int],
+    flex_edgenum: wp.array[int],
+    flex_bendingadr: wp.array[int],
+    flex_plasticadr: wp.array[int],
+    flex_plasticmode: wp.array[int],
+    flex_vertbodyid: wp.array[int],
+    flex_radius: wp.array[float],
+    flex_bending: wp.array[float],
+    flex_yield: wp.array[wp.vec2],
+    flex_rigid: wp.array[bool],
+    flex_rod_has_twist: wp.array[bool],
+    flex_rod_is_box: wp.array[bool],
+    flex_rod_root_clamped: wp.array[bool],
+    flex_rod_tail_clamped: wp.array[bool],
+    flex_rod_box_size: wp.array[wp.vec2],
+    flex_rod_hingeadr: wp.array[int],
+    flex_rod_edgeadr: wp.array[int],
+    flex_rod_edgenum: wp.array[int],
+    flex_rodedge_vert: wp.array[wp.vec2i],
+    flex_rodedge_jnt: wp.array[int],
+    # Data in:
+    qpos_in: wp.array2d[float],
+    qvel_in: wp.array2d[float],
+    plastic_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    flexvert_xpos_in: wp.array2d[wp.vec3],
+    flex_rod_ref_ok_in: wp.array2d[bool],
+    flex_rodhinge_om0_in: wp.array2d[wp.vec2],
+    # In:
+    flex_awake_in: wp.array2d[bool],
+    # Data out:
+    plastic_out: wp.array2d[float],
+  ):
+    """Advances plastic bending and twist state of 1D flex rods (mj_rodPlasticReturn)."""
+    worldid, f = wp.tid()
+    if flex_dim[f] != 1 or flex_interp[f] != 0 or flex_rigid[f]:
+      return
+    padr = flex_plasticadr[f]
+    bendingadr = flex_bendingadr[f]
+    if padr < 0 or (flex_plasticmode[f] & 1) == 0 or bendingadr < 0:
+      return
+    nhinge = int(flex_bending[bendingadr])
+    if nhinge <= 0:
+      return
+
+    va = flex_vertadr[f]
+    vertnum = flex_vertnum[f]
+    eadr = flex_rod_edgeadr[f]
+    nedge = flex_rod_edgenum[f]
+
+    if wp.static(enable_sleep):
+      if not flex_awake_in[worldid, f]:
+        return
+
+    yield_bend = wp.max(0.0, flex_yield[f][1])
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+
+    # open DER rod chain: combined bending + torsion von Mises radial return mapping
+    if flex_rod_has_twist[f]:
+      hadr = flex_rod_hingeadr[f]
+      if not flex_rod_ref_ok_in[worldid, f] or hadr < 0 or eadr < 0 or nedge != nhinge + 1:
+        return
+
+      is_box, box_2d = support.rod_box_size(flex_rod_is_box, flex_rod_box_size, f)
+      # TODO(team): remove wp.static once minimum warp-lang fixes NVIDIA/warp#2505.
+      if is_box:
+        a_box = box_2d[0]
+        b_box = box_2d[1]
+        if b_box <= wp.static(MJ_MINVAL):
+          return
+        c1_sec = b_box
+        c2_sec = a_box
+        arg = 0.5 * wp.pi * a_box / b_box
+        ex = wp.exp(-arg)
+        sech = 2.0 * ex / (1.0 + ex * ex)
+        ct_sec = 2.0 * b_box * (1.0 - (8.0 / (wp.pi * wp.pi)) * sech)
+      else:
+        r_sec = flex_radius[f]
+        if r_sec <= wp.static(MJ_MINVAL):
+          return
+        c1_sec = r_sec
+        c2_sec = r_sec
+        ct_sec = r_sec
+
+      # Pass 1: validate edge lengths and parallel transport before mutating plastic_out.
+      x_prev = _rod_vert_pos_next(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_vertbodyid,
+        qvel_in,
+        subtree_com_in,
+        cdof_in,
+        flexvert_xpos_in,
+        worldid,
+        va + flex_rodedge_vert[eadr + 0][0],
+        timestep,
+      )
+      for e in range(nedge):
+        x_cur = _rod_vert_pos_next(
+          body_rootid,
+          body_weldid,
+          body_dofnum,
+          body_dofadr,
+          body_simple,
+          dof_parentid,
+          flex_vertbodyid,
+          qvel_in,
+          subtree_com_in,
+          cdof_in,
+          flexvert_xpos_in,
+          worldid,
+          va + flex_rodedge_vert[eadr + e][1],
+          timestep,
+        )
+        if not _rod_edge_valid_next(plastic_in, worldid, padr, e, x_prev, x_cur):
+          return
+        x_prev = x_cur
+
+      # Pass 2: stream hinges and apply radial return mapping.
+      root_clamped = flex_rod_root_clamped[f]
+      tail_clamped = flex_rod_tail_clamped[f]
+      x_h0 = _rod_vert_pos_next(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_vertbodyid,
+        qvel_in,
+        subtree_com_in,
+        cdof_in,
+        flexvert_xpos_in,
+        worldid,
+        va + flex_rodedge_vert[eadr + 0][0],
+        timestep,
+      )
+      x_h1 = _rod_vert_pos_next(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_vertbodyid,
+        qvel_in,
+        subtree_com_in,
+        cdof_in,
+        flexvert_xpos_in,
+        worldid,
+        va + flex_rodedge_vert[eadr + 0][1],
+        timestep,
+      )
+      _ok0, t0, u0, v0, l0, theta0 = _rod_edge_next(
+        qpos0,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        jnt_qposadr,
+        dof_parentid,
+        flex_vertbodyid,
+        flex_rodedge_vert,
+        flex_rodedge_jnt,
+        qpos_in,
+        qvel_in,
+        plastic_in,
+        cdof_in,
+        worldid,
+        va,
+        padr,
+        eadr,
+        nhinge,
+        root_clamped,
+        tail_clamped,
+        0,
+        x_h0,
+        x_h1,
+        timestep,
+      )
+
+      bp_base = padr + 6 * nedge + nhinge
+      inv_sqrt3 = wp.static(1.0 / (3.0**0.5))
+
+      for h in range(nhinge):
+        x_h2 = _rod_vert_pos_next(
+          body_rootid,
+          body_weldid,
+          body_dofnum,
+          body_dofadr,
+          body_simple,
+          dof_parentid,
+          flex_vertbodyid,
+          qvel_in,
+          subtree_com_in,
+          cdof_in,
+          flexvert_xpos_in,
+          worldid,
+          va + flex_rodedge_vert[eadr + h + 1][1],
+          timestep,
+        )
+        _ok1, t1, u1, v1, l1, theta1 = _rod_edge_next(
+          qpos0,
+          body_weldid,
+          body_dofnum,
+          body_dofadr,
+          jnt_qposadr,
+          dof_parentid,
+          flex_vertbodyid,
+          flex_rodedge_vert,
+          flex_rodedge_jnt,
+          qpos_in,
+          qvel_in,
+          plastic_in,
+          cdof_in,
+          worldid,
+          va,
+          padr,
+          eadr,
+          nhinge,
+          root_clamped,
+          tail_clamped,
+          h + 1,
+          x_h1,
+          x_h2,
+          timestep,
+        )
+        ok_kb, kb_h = support.rod_hinge_kb(x_h0, x_h1, x_h2)
+        if ok_kb:
+          ok_pth, u_trans, v_trans = support.rod_parallel_transport(t0, t1, u0)
+          if ok_pth:
+            dpsi_h = wp.atan2(wp.dot(u1, v_trans), wp.dot(u1, u_trans))
+            psi_prev = plastic_in[worldid, padr + 6 * nedge + h]
+            dpsi_h -= 2.0 * wp.pi * wp.round((dpsi_h - psi_prev) / (2.0 * wp.pi))
+
+            c0 = wp.cos(theta0)
+            s0 = wp.sin(theta0)
+            c1 = wp.cos(theta1)
+            s1 = wp.sin(theta1)
+            om0_0 = wp.dot(kb_h, u0)
+            om0_1 = wp.dot(kb_h, v0)
+            om1_0 = wp.dot(kb_h, u1)
+            om1_1 = wp.dot(kb_h, v1)
+            w1_avg = 0.5 * ((c0 * om0_0 + s0 * om0_1) + (c1 * om1_0 + s1 * om1_1))
+            w2_avg = 0.5 * ((-s0 * om0_0 + c0 * om0_1) + (-s1 * om1_0 + c1 * om1_1))
+
+            om0_h = flex_rodhinge_om0_in[worldid, hadr + h]
+            bp_idx = bp_base + 3 * h
+            bp0 = plastic_in[worldid, bp_idx + 0]
+            bp1 = plastic_in[worldid, bp_idx + 1]
+            bp2 = plastic_in[worldid, bp_idx + 2]
+            dw1 = w1_avg - (om0_h[0] + bp0)
+            dw2 = w2_avg - (om0_h[1] + bp1)
+            kt = flex_bending[bendingadr + 1 + ROD_HINGE_SIZE * h + 8]
+            dtheta = ((theta1 - theta0 + dpsi_h) - bp2) if kt > 0.0 else 0.0
+
+            inv_lbar = 2.0 / (l0 + l1)
+            e1 = c1_sec * dw1 * inv_lbar
+            e2 = c2_sec * dw2 * inv_lbar
+            et = (ct_sec * dtheta * inv_lbar) * inv_sqrt3 if kt > 0.0 else 0.0
+            eps_eq = wp.sqrt(e1 * e1 + e2 * e2 + et * et)
+            if eps_eq > yield_bend:
+              scale = 1.0 - yield_bend / eps_eq
+              plastic_out[worldid, bp_idx + 0] = bp0 + scale * dw1
+              plastic_out[worldid, bp_idx + 1] = bp1 + scale * dw2
+              if kt > 0.0:
+                plastic_out[worldid, bp_idx + 2] = bp2 + scale * dtheta
+
+        x_h0 = x_h1
+        x_h1 = x_h2
+        t0 = t1
+        u0 = u1
+        v0 = v1
+        l0 = l1
+        theta0 = theta1
+      return
+
+    # non-DER 1D rod: single-hinge curvature magnitude and hinge-pair curvature/dihedral torsion
+    r = flex_radius[f]
+    if r <= MJ_MINVAL:
+      return
+    edgenum = flex_edgenum[f]
+    sqrt3 = wp.static(3.0**0.5)
+
+    for h in range(nhinge):
+      adr = bendingadr + 1 + ROD_HINGE_SIZE * h
+      iv0 = int(flex_bending[adr + 0])
+      iv1 = int(flex_bending[adr + 1])
+      iv2 = int(flex_bending[adr + 2])
+      iv3 = int(flex_bending[adr + 3])
+      x0 = _rod_vert_pos_next(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_vertbodyid,
+        qvel_in,
+        subtree_com_in,
+        cdof_in,
+        flexvert_xpos_in,
+        worldid,
+        va + iv0,
+        timestep,
+      )
+      x1 = _rod_vert_pos_next(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_vertbodyid,
+        qvel_in,
+        subtree_com_in,
+        cdof_in,
+        flexvert_xpos_in,
+        worldid,
+        va + iv1,
+        timestep,
+      )
+      x2 = _rod_vert_pos_next(
+        body_rootid,
+        body_weldid,
+        body_dofnum,
+        body_dofadr,
+        body_simple,
+        dof_parentid,
+        flex_vertbodyid,
+        qvel_in,
+        subtree_com_in,
+        cdof_in,
+        flexvert_xpos_in,
+        worldid,
+        va + iv2,
+        timestep,
+      )
+      if iv3 < 0:
+        ok_kb, kb = support.rod_hinge_kb(x0, x1, x2)
+        if not ok_kb:
+          continue
+        lbar = 0.5 * (wp.length(x1 - x0) + wp.length(x2 - x1))
+        if lbar <= MJ_MINVAL:
+          continue
+        kb_mag = wp.length(kb)
+        kb0_rest = flex_bending[adr + 6]
+        bp_v1 = plastic_in[worldid, padr + iv1]
+        kb0_eff = wp.max(0.0, kb0_rest + bp_v1)
+        dkb = kb_mag - kb0_eff
+        dkb_y = yield_bend * lbar / r
+        if dkb > dkb_y:
+          plastic_out[worldid, padr + iv1] = (kb_mag - dkb_y) - kb0_rest
+        elif dkb < -dkb_y:
+          plastic_out[worldid, padr + iv1] = wp.max(0.0, kb_mag + dkb_y) - kb0_rest
+      else:
+        x3 = _rod_vert_pos_next(
+          body_rootid,
+          body_weldid,
+          body_dofnum,
+          body_dofadr,
+          body_simple,
+          dof_parentid,
+          flex_vertbodyid,
+          qvel_in,
+          subtree_com_in,
+          cdof_in,
+          flexvert_xpos_in,
+          worldid,
+          va + iv3,
+          timestep,
+        )
+        oka, kba = support.rod_hinge_kb(x0, x1, x2)
+        okb, kbb = support.rod_hinge_kb(x1, x2, x3)
+        edge = x2 - x1
+        l1 = wp.length(edge)
+        if not oka or not okb or l1 < MJ_MINVAL:
+          continue
+        u_pair, v_pair = math.orthogonals(edge / l1)
+        om_0 = wp.dot(kba, u_pair)
+        om_1 = wp.dot(kba, v_pair)
+        om_2 = wp.dot(kbb, u_pair)
+        om_3 = wp.dot(kbb, v_pair)
+        l0 = wp.length(x1 - x0)
+        l2 = wp.length(x3 - x2)
+        ra = wp.sqrt(om_0 * om_0 + om_1 * om_1)
+        rb = wp.sqrt(om_2 * om_2 + om_3 * om_3)
+
+        lbar_a = 0.5 * (l0 + l1)
+        if lbar_a > MJ_MINVAL:
+          r0a_rest = flex_bending[adr + 6]
+          bp_v1 = plastic_in[worldid, padr + iv1]
+          r0a_eff = wp.max(0.0, r0a_rest + bp_v1)
+          dkb_a = ra - r0a_eff
+          dkb_ya = yield_bend * lbar_a / r
+          if dkb_a > dkb_ya:
+            plastic_out[worldid, padr + iv1] = (ra - dkb_ya) - r0a_rest
+          elif dkb_a < -dkb_ya:
+            plastic_out[worldid, padr + iv1] = wp.max(0.0, ra + dkb_ya) - r0a_rest
+
+        lbar_b = 0.5 * (l1 + l2)
+        if lbar_b > MJ_MINVAL:
+          r0b_rest = flex_bending[adr + 7]
+          bp_v2 = plastic_in[worldid, padr + iv2]
+          r0b_eff = wp.max(0.0, r0b_rest + bp_v2)
+          dkb_b = rb - r0b_eff
+          dkb_yb = yield_bend * lbar_b / r
+          if dkb_b > dkb_yb:
+            plastic_out[worldid, padr + iv2] = (rb - dkb_yb) - r0b_rest
+          elif dkb_b < -dkb_yb:
+            plastic_out[worldid, padr + iv2] = wp.max(0.0, rb + dkb_yb) - r0b_rest
+
+        tc = flex_bending[adr + 8]
+        ts = flex_bending[adr + 9]
+        kt = wp.sqrt(tc * tc + ts * ts)
+        if kt > MJ_MINVAL and l1 > MJ_MINVAL and ra > MJ_MINVAL and rb > MJ_MINVAL and h < edgenum:
+          dphi = wp.atan2(om_0 * om_3 - om_1 * om_2, om_0 * om_2 + om_1 * om_3)
+          bp_h = plastic_in[worldid, padr + vertnum + h]
+          dphi0_eff = wp.atan2(ts, tc) + bp_h
+          ddphi = passive.wrap_angle(dphi - dphi0_eff)
+          ddphi_y = yield_bend * l1 * sqrt3 / r
+          if ddphi > ddphi_y:
+            plastic_out[worldid, padr + vertnum + h] = passive.wrap_angle(bp_h + ddphi - ddphi_y)
+          elif ddphi < -ddphi_y:
+            plastic_out[worldid, padr + vertnum + h] = passive.wrap_angle(bp_h + ddphi + ddphi_y)
+
+  return kernel
+
+
+@cache_kernel
 def _next_plastic_flex_interp(enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -1230,9 +2052,7 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
     flex_node0: wp.array[wp.vec3],
     flex_stiffness: wp.array[float],
     flex_yield: wp.array[wp.vec2],
-    flex_faceadr: wp.array[int],
     flex_cell_map: wp.array[wp.vec4i],
-    flex_face: wp.array2d[int],
     # Data in:
     qvel_in: wp.array2d[float],
     plastic_in: wp.array2d[float],
@@ -1255,47 +2075,40 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
     if padr_base < 0:
       return
     order = flex_interp[f]
-    if order == 0:
+    if order <= 0:
       return
     if wp.static(enable_sleep):
       if not flex_awake_in[worldid, f]:
         return
-    shell_mode = order < 0
-    order_abs = -order if shell_mode else order
-    npc = (order_abs + 1) * (order_abs + 1) if shell_mode else (order_abs + 1) * (order_abs + 1) * (order_abs + 1)
+    npc = (order + 1) * (order + 1) * (order + 1)
     ndof_cell = 3 * npc
 
     cellnum = flex_cellnum[f]
-    cx = cellnum[0]
     cy = cellnum[1]
     cz = cellnum[2]
     nstart = flex_nodeadr[f]
-    ny_g = cy * order_abs + 1
-    nz_g = cz * order_abs + 1
+    ny_g = cy * order + 1
+    nz_g = cz * order + 1
 
     stiffness_adr_base = flex_stiffnessadr[f]
     if stiffness_adr_base < 0:
       return
-    cell_idx = ci if shell_mode else ci * cy * cz + cj * cz + ck
+    cell_idx = ci * cy * cz + cj * cz + ck
     k_base = stiffness_adr_base + cell_idx * ndof_cell * ndof_cell
-    if not shell_mode and flex_stiffness[k_base] == 0.0:
+    if flex_stiffness[k_base] == 0.0:
       return
 
-    op1 = order_abs + 1
-    face_id = flex_faceadr[f] + ci if shell_mode else 0
+    op1 = order + 1
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
     f0 = wp.vec3(0.0)
     f1 = wp.vec3(0.0)
     f2 = wp.vec3(0.0)
     for idx_j in range(npc):
-      if shell_mode:
-        node_j = flex_face[face_id, idx_j]
-      else:
-        li_j = idx_j // (op1 * op1)
-        lj_j = (idx_j // op1) % op1
-        lk_j = idx_j % op1
-        gidx_j = (ci * order_abs + li_j) * ny_g * nz_g + (cj * order_abs + lj_j) * nz_g + (ck * order_abs + lk_j)
-        node_j = nstart + gidx_j
+      li_j = idx_j // (op1 * op1)
+      lj_j = (idx_j // op1) % op1
+      lk_j = idx_j % op1
+      gidx_j = (ci * order + li_j) * ny_g * nz_g + (cj * order + lj_j) * nz_g + (ck * order + lk_j)
+      node_j = nstart + gidx_j
       vel_j = passive.flex_gather_vert(
         body_rootid,
         body_weldid,
@@ -1312,139 +2125,76 @@ def _next_plastic_flex_interp(enable_sleep: bool = False):
         node_j,
       )
       xpos_j = flexnode_xpos_in[worldid, node_j] + timestep * vel_j
-      if shell_mode:
-        l0 = idx_j // op1
-        l1 = idx_j % op1
-        dphi0 = float(l0 - 1) if order_abs == 2 else (-1.0 + 2.0 * float(l0))
-        dphi1 = float(l1 - 1) if order_abs == 2 else (-1.0 + 2.0 * float(l1))
-        phi0 = wp.where(l0 == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        phi1 = wp.where(l1 == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        f0 += xpos_j * (dphi0 * phi1)
-        f1 += xpos_j * (phi0 * dphi1)
-      else:
-        dphi_x = float(li_j - 1) if order_abs == 2 else (-1.0 + 2.0 * float(li_j))
-        dphi_y = float(lj_j - 1) if order_abs == 2 else (-1.0 + 2.0 * float(lj_j))
-        dphi_z = float(lk_j - 1) if order_abs == 2 else (-1.0 + 2.0 * float(lk_j))
-        phi_x = wp.where(li_j == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        phi_y = wp.where(lj_j == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        phi_z = wp.where(lk_j == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-        f0 += xpos_j * (dphi_x * phi_y * phi_z)
-        f1 += xpos_j * (phi_x * dphi_y * phi_z)
-        f2 += xpos_j * (phi_x * phi_y * dphi_z)
+      dphi_x = float(li_j - 1) if order == 2 else (-1.0 + 2.0 * float(li_j))
+      dphi_y = float(lj_j - 1) if order == 2 else (-1.0 + 2.0 * float(lj_j))
+      dphi_z = float(lk_j - 1) if order == 2 else (-1.0 + 2.0 * float(lk_j))
+      phi_x = wp.where(li_j == 1, 1.0, 0.0) if order == 2 else 0.5
+      phi_y = wp.where(lj_j == 1, 1.0, 0.0) if order == 2 else 0.5
+      phi_z = wp.where(lk_j == 1, 1.0, 0.0) if order == 2 else 0.5
+      f0 += xpos_j * (dphi_x * phi_y * phi_z)
+      f1 += xpos_j * (phi_x * dphi_y * phi_z)
+      f2 += xpos_j * (phi_x * phi_y * dphi_z)
 
     yield_ = wp.max(0.0, flex_yield[f][0])
-    if shell_mode:
-      normal_axis = 0 if ci < 2 * cy * cz else (1 if ci < 2 * (cy * cz + cx * cz) else 2)
-      axis0 = (normal_axis + 1) % 3
-      axis1 = (normal_axis + 2) % 3
-      node_0 = flex_face[face_id, 0]
-      node_last = flex_face[face_id, npc - 1]
-      dref = flex_node0[node_last] - flex_node0[node_0]
-      d0 = dref[axis0]
-      d1 = dref[axis1]
-      if d0 <= MJ_MINVAL or d1 <= MJ_MINVAL:
-        return
-      t1_phys = f0 / d0
-      t2_phys = f1 / d1
-      normal = wp.cross(t1_phys, t2_phys)
-      F = wp.mat33(0.0)
-      if normal_axis == 0:
-        F = wp.matrix_from_cols(normal, t1_phys, t2_phys)
-      elif normal_axis == 1:
-        F = wp.matrix_from_cols(t2_phys, normal, t1_phys)
-      else:
-        F = wp.matrix_from_cols(t1_phys, t2_phys, normal)
-      cell_quat = mat33_to_quat_polar(F)
-      cell_quat_inv = wp.quat(-cell_quat[0], -cell_quat[1], -cell_quat[2], cell_quat[3])
-      t1_rot = wp.quat_rotate(cell_quat_inv, t1_phys)
-      t2_rot = wp.quat_rotate(cell_quat_inv, t2_phys)
-      padr = padr_base + 3 * cell_idx
-      sp0 = plastic_in[worldid, padr + 0]
-      sp1 = plastic_in[worldid, padr + 1]
-      sp2 = plastic_in[worldid, padr + 2]
-      e0 = (t1_rot[axis0] - 1.0) - sp0
-      e1 = (t2_rot[axis1] - 1.0) - sp1
-      g01 = (t2_rot[axis0] + t1_rot[axis1]) - sp2
-      alpha = 0.5 * (e0 + e1)
-      alpha_pos = wp.max(0.0, alpha)
-      dev0 = 0.5 * (e0 - e1)
-      dev1 = -dev0
-      dev_norm_sq = 2.0 * dev0 * dev0 + 0.5 * g01 * g01
-      eps_eq = wp.sqrt((2.0 * dev_norm_sq) / 3.0 + alpha_pos * alpha_pos)
-      if eps_eq > yield_:
-        scale = 1.0 - math.safe_div(yield_, eps_eq)
-        sp0 += scale * (dev0 + alpha_pos)
-        sp1 += scale * (dev1 + alpha_pos)
-        sp2 += scale * g01
-        fnorm_sq = sp0 * sp0 + sp1 * sp1 + 0.5 * sp2 * sp2
-        if fnorm_sq > 0.1225:
-          clamp_scale = math.safe_div(0.35, wp.sqrt(fnorm_sq))
-          sp0 *= clamp_scale
-          sp1 *= clamp_scale
-          sp2 *= clamp_scale
-        plastic_out[worldid, padr + 0] = sp0
-        plastic_out[worldid, padr + 1] = sp1
-        plastic_out[worldid, padr + 2] = sp2
-    else:
-      node_0 = nstart + (ci * order_abs) * ny_g * nz_g + (cj * order_abs) * nz_g + (ck * order_abs)
-      node_last = nstart + ((ci + 1) * order_abs) * ny_g * nz_g + ((cj + 1) * order_abs) * nz_g + ((ck + 1) * order_abs)
-      dref = flex_node0[node_last] - flex_node0[node_0]
-      dx = dref[0]
-      dy = dref[1]
-      dz = dref[2]
-      if dx <= MJ_MINVAL or dy <= MJ_MINVAL or dz <= MJ_MINVAL:
-        return
-      f0_phys = f0 / dx
-      f1_phys = f1 / dy
-      f2_phys = f2 / dz
-      F = wp.matrix_from_cols(f0_phys, f1_phys, f2_phys)
-      cell_quat = mat33_to_quat_polar(F)
-      cell_quat_inv = wp.quat(-cell_quat[0], -cell_quat[1], -cell_quat[2], cell_quat[3])
-      f0_rot = wp.quat_rotate(cell_quat_inv, f0_phys)
-      f1_rot = wp.quat_rotate(cell_quat_inv, f1_phys)
-      f2_rot = wp.quat_rotate(cell_quat_inv, f2_phys)
-      padr = padr_base + 6 * cell_idx
-      sp0 = plastic_in[worldid, padr + 0]
-      sp1 = plastic_in[worldid, padr + 1]
-      sp2 = plastic_in[worldid, padr + 2]
-      sp3 = plastic_in[worldid, padr + 3]
-      sp4 = plastic_in[worldid, padr + 4]
-      sp5 = plastic_in[worldid, padr + 5]
-      e0 = (f0_rot[0] - 1.0) - sp0
-      e1 = (f1_rot[1] - 1.0) - sp1
-      e2 = (f2_rot[2] - 1.0) - sp2
-      g01 = (f1_rot[0] + f0_rot[1]) - sp3
-      g02 = (f2_rot[0] + f0_rot[2]) - sp4
-      g12 = (f2_rot[1] + f1_rot[2]) - sp5
-      mean = (e0 + e1 + e2) / 3.0
-      dev0 = e0 - mean
-      dev1 = e1 - mean
-      dev2 = e2 - mean
-      dev_norm_sq = dev0 * dev0 + dev1 * dev1 + dev2 * dev2 + 0.5 * (g01 * g01 + g02 * g02 + g12 * g12)
-      eps_eq = wp.sqrt((2.0 * dev_norm_sq) / 3.0)
-      if eps_eq > yield_:
-        scale = 1.0 - math.safe_div(yield_, eps_eq)
-        sp0 += scale * dev0
-        sp1 += scale * dev1
-        sp2 += scale * dev2
-        sp3 += scale * g01
-        sp4 += scale * g02
-        sp5 += scale * g12
-        fnorm_sq = sp0 * sp0 + sp1 * sp1 + sp2 * sp2 + 0.5 * (sp3 * sp3 + sp4 * sp4 + sp5 * sp5)
-        if fnorm_sq > 0.1225:
-          clamp_scale = math.safe_div(0.35, wp.sqrt(fnorm_sq))
-          sp0 *= clamp_scale
-          sp1 *= clamp_scale
-          sp2 *= clamp_scale
-          sp3 *= clamp_scale
-          sp4 *= clamp_scale
-          sp5 *= clamp_scale
-        plastic_out[worldid, padr + 0] = sp0
-        plastic_out[worldid, padr + 1] = sp1
-        plastic_out[worldid, padr + 2] = sp2
-        plastic_out[worldid, padr + 3] = sp3
-        plastic_out[worldid, padr + 4] = sp4
-        plastic_out[worldid, padr + 5] = sp5
+    node_0 = nstart + (ci * order) * ny_g * nz_g + (cj * order) * nz_g + (ck * order)
+    node_last = nstart + ((ci + 1) * order) * ny_g * nz_g + ((cj + 1) * order) * nz_g + ((ck + 1) * order)
+    dref = flex_node0[node_last] - flex_node0[node_0]
+    dx = dref[0]
+    dy = dref[1]
+    dz = dref[2]
+    if dx <= MJ_MINVAL or dy <= MJ_MINVAL or dz <= MJ_MINVAL:
+      return
+    f0_phys = f0 / dx
+    f1_phys = f1 / dy
+    f2_phys = f2 / dz
+    F = wp.matrix_from_cols(f0_phys, f1_phys, f2_phys)
+    cell_quat = mat33_to_quat_polar(F)
+    cell_quat_inv = wp.quat(-cell_quat[0], -cell_quat[1], -cell_quat[2], cell_quat[3])
+    f0_rot = wp.quat_rotate(cell_quat_inv, f0_phys)
+    f1_rot = wp.quat_rotate(cell_quat_inv, f1_phys)
+    f2_rot = wp.quat_rotate(cell_quat_inv, f2_phys)
+    padr = padr_base + 6 * cell_idx
+    sp0 = plastic_in[worldid, padr + 0]
+    sp1 = plastic_in[worldid, padr + 1]
+    sp2 = plastic_in[worldid, padr + 2]
+    sp3 = plastic_in[worldid, padr + 3]
+    sp4 = plastic_in[worldid, padr + 4]
+    sp5 = plastic_in[worldid, padr + 5]
+    e0 = (f0_rot[0] - 1.0) - sp0
+    e1 = (f1_rot[1] - 1.0) - sp1
+    e2 = (f2_rot[2] - 1.0) - sp2
+    g01 = (f1_rot[0] + f0_rot[1]) - sp3
+    g02 = (f2_rot[0] + f0_rot[2]) - sp4
+    g12 = (f2_rot[1] + f1_rot[2]) - sp5
+    mean = (e0 + e1 + e2) / 3.0
+    dev0 = e0 - mean
+    dev1 = e1 - mean
+    dev2 = e2 - mean
+    dev_norm_sq = dev0 * dev0 + dev1 * dev1 + dev2 * dev2 + 0.5 * (g01 * g01 + g02 * g02 + g12 * g12)
+    eps_eq = wp.sqrt((2.0 * dev_norm_sq) / 3.0)
+    if eps_eq > yield_:
+      scale = 1.0 - math.safe_div(yield_, eps_eq)
+      sp0 += scale * dev0
+      sp1 += scale * dev1
+      sp2 += scale * dev2
+      sp3 += scale * g01
+      sp4 += scale * g02
+      sp5 += scale * g12
+      fnorm_sq = sp0 * sp0 + sp1 * sp1 + sp2 * sp2 + 0.5 * (sp3 * sp3 + sp4 * sp4 + sp5 * sp5)
+      if fnorm_sq > 0.1225:
+        clamp_scale = math.safe_div(0.35, wp.sqrt(fnorm_sq))
+        sp0 *= clamp_scale
+        sp1 *= clamp_scale
+        sp2 *= clamp_scale
+        sp3 *= clamp_scale
+        sp4 *= clamp_scale
+        sp5 *= clamp_scale
+      plastic_out[worldid, padr + 0] = sp0
+      plastic_out[worldid, padr + 1] = sp1
+      plastic_out[worldid, padr + 2] = sp2
+      plastic_out[worldid, padr + 3] = sp3
+      plastic_out[worldid, padr + 4] = sp4
+      plastic_out[worldid, padr + 5] = sp5
 
   return kernel
 
@@ -1717,6 +2467,125 @@ def advance(
       ],
       outputs=[d.plastic],
     )
+    if m.nflexrodhinge > 0:
+      wp.launch(
+        _next_plastic_flex_rod(sleep_enabled),
+        dim=(d.nworld, m.nflex),
+        inputs=[
+          m.opt.timestep,
+          m.qpos0,
+          m.body_rootid,
+          m.body_weldid,
+          m.body_dofnum,
+          m.body_dofadr,
+          m.body_simple,
+          m.jnt_qposadr,
+          m.dof_parentid,
+          m.flex_dim,
+          m.flex_interp,
+          m.flex_vertadr,
+          m.flex_vertnum,
+          m.flex_edgenum,
+          m.flex_bendingadr,
+          m.flex_plasticadr,
+          m.flex_plasticmode,
+          m.flex_vertbodyid,
+          m.flex_radius,
+          m.flex_bending,
+          m.flex_yield,
+          m.flex_rigid,
+          m.flex_rod_has_twist,
+          m.flex_rod_is_box,
+          m.flex_rod_root_clamped,
+          m.flex_rod_tail_clamped,
+          m.flex_rod_box_size,
+          m.flex_rod_hingeadr,
+          m.flex_rod_edgeadr,
+          m.flex_rod_edgenum,
+          m.flex_rodedge_vert,
+          m.flex_rodedge_jnt,
+          d.qpos,
+          qvel_in,
+          d.plastic,
+          d.subtree_com,
+          d.cdof,
+          d.flexvert_xpos,
+          d.flex_rod_ref_ok,
+          d.flex_rodhinge_om0,
+          flex_awake,
+        ],
+        outputs=[d.plastic],
+      )
+    wp.launch(
+      _next_plastic_flex_cage_stretch(sleep_enabled),
+      dim=(d.nworld, m.nflexcageelem),
+      inputs=[
+        m.opt.timestep,
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.body_simple,
+        m.dof_parentid,
+        m.flex_interp,
+        m.flex_nodeadr,
+        m.flex_stiffnessadr,
+        m.flex_plasticadr,
+        m.flex_plasticmode,
+        m.flex_nodebodyid,
+        m.flex_stiffness,
+        m.flex_yield,
+        m.flex_cageelemadr,
+        m.flex_cageedgeadr,
+        m.flex_cageelem,
+        m.flex_cageelemedge,
+        m.flex_cageedgelen0,
+        m.flex_cageelemflexid,
+        qvel_in,
+        d.plastic,
+        d.subtree_com,
+        d.cdof,
+        d.flexnode_xpos,
+        flex_awake,
+      ],
+      outputs=[d.plastic, d.flex_hessian_valid],
+    )
+    wp.launch(
+      _next_plastic_flex_cage_bend(sleep_enabled),
+      dim=(d.nworld, m.nflexcageedge),
+      inputs=[
+        m.opt.timestep,
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.body_simple,
+        m.dof_parentid,
+        m.flex_interp,
+        m.flex_nodeadr,
+        m.flex_stiffnessadr,
+        m.flex_bendingadr,
+        m.flex_plasticadr,
+        m.flex_plasticmode,
+        m.flex_nodebodyid,
+        m.flex_stiffness,
+        m.flex_bending,
+        m.flex_yield,
+        m.flex_cageelemnum,
+        m.flex_cageedgeadr,
+        m.flex_cageedge,
+        m.flex_cageedgeflap,
+        m.flex_cageedgelen0,
+        m.flex_cageedgeflexid,
+        qvel_in,
+        d.plastic,
+        d.subtree_com,
+        d.cdof,
+        d.flexnode_xpos,
+        flex_awake,
+      ],
+      outputs=[d.plastic],
+    )
     wp.launch(
       _next_plastic_flex_interp(sleep_enabled),
       dim=(d.nworld, m.nflexintcell),
@@ -1737,9 +2606,7 @@ def advance(
         m.flex_node0,
         m.flex_stiffness,
         m.flex_yield,
-        m.flex_faceadr,
         m.flex_cell_map,
-        m.flex_face,
         qvel_in,
         d.plastic,
         d.subtree_com,
@@ -2377,7 +3244,7 @@ def _implicit_free_body(
   dof_treeid: wp.array[int],
   geom_type: wp.array[int],
   geom_size: wp.array2d[wp.vec3],
-  geom_fluid: wp.array2d[float],
+  geom_fluid: wp.array3d[float],
   body_fluid_ellipsoid: wp.array[bool],
   body_freeadr: wp.array[int],
   # Data in:
@@ -2465,10 +3332,11 @@ def _implicit_free_body(
 
         geomadr = body_geomadr[b]
         geomnum = body_geomnum[b]
+        geom_fluid_id = worldid % geom_fluid.shape[0]
 
         for g in range(geomnum):
           geomid = geomadr + g
-          coef = geom_fluid[geomid, 0]
+          coef = geom_fluid[geom_fluid_id, geomid, 0]
           if coef <= 0.0:
             continue
 
@@ -2489,13 +3357,21 @@ def _implicit_free_body(
           ang_vel = l_ang
           lin_vel = l_lin
 
-          blunt_drag_coef = geom_fluid[geomid, 1]
-          slender_drag_coef = geom_fluid[geomid, 2]
-          ang_drag_coef = geom_fluid[geomid, 3]
-          kutta_lift_coef = geom_fluid[geomid, 4]
-          magnus_lift_coef = geom_fluid[geomid, 5]
-          virtual_mass = wp.vec3(geom_fluid[geomid, 6], geom_fluid[geomid, 7], geom_fluid[geomid, 8])
-          virtual_inertia = wp.vec3(geom_fluid[geomid, 9], geom_fluid[geomid, 10], geom_fluid[geomid, 11])
+          blunt_drag_coef = geom_fluid[geom_fluid_id, geomid, 1]
+          slender_drag_coef = geom_fluid[geom_fluid_id, geomid, 2]
+          ang_drag_coef = geom_fluid[geom_fluid_id, geomid, 3]
+          kutta_lift_coef = geom_fluid[geom_fluid_id, geomid, 4]
+          magnus_lift_coef = geom_fluid[geom_fluid_id, geomid, 5]
+          virtual_mass = wp.vec3(
+            geom_fluid[geom_fluid_id, geomid, 6],
+            geom_fluid[geom_fluid_id, geomid, 7],
+            geom_fluid[geom_fluid_id, geomid, 8],
+          )
+          virtual_inertia = wp.vec3(
+            geom_fluid[geom_fluid_id, geomid, 9],
+            geom_fluid[geom_fluid_id, geomid, 10],
+            geom_fluid[geom_fluid_id, geomid, 11],
+          )
 
           # Compute 6x6 spatial B matrix once per geom (unsymmetrized for free body)
           B00, B01, B10, B11 = derivative._geom_ellipsoid_fluid_B(
@@ -2646,7 +3522,6 @@ def implicit_free_body(
 @cache_kernel
 def _discrete_free_gyro_kernel(
   has_fluid: bool,
-  has_flex_passive: bool,
   has_flex_stiff: bool,
   is_inverse: bool,
   is_sparse: bool,
@@ -2679,7 +3554,6 @@ def _discrete_free_gyro_kernel(
     efm_K_rownnz: wp.array[int],
     body_freeadr: wp.array[int],
     flex_stiff_possible: wp.array[bool],
-    efm_con_stride: int,
     # Data in:
     nefc_in: wp.array[int],
     qvel_in: wp.array2d[float],
@@ -2700,16 +3574,11 @@ def _discrete_free_gyro_kernel(
     efm_ca_in: wp.array2d[float],
     efm_ts_in: wp.array2d[float],
     efm_as_in: wp.array2d[float],
-    contact_worldid_in: wp.array[int],
     efc_J_rownnz_in: wp.array2d[int],
     efc_J_rowadr_in: wp.array2d[int],
     efc_J_colind_in: wp.array3d[int],
     efc_J_in: wp.array3d[float],
-    nacon_in: wp.array[int],
     # In:
-    efm_con_dof_in: wp.array2d[int],
-    efm_con_scale_in: wp.array[float],
-    efm_con_nnz_in: wp.array[int],
     skip_in: wp.array[int],
     # Out:
     out: wp.array2d[float],
@@ -2772,18 +3641,6 @@ def _discrete_free_gyro_kernel(
           c = moment_colind_in[worldid, radr + j]
           if c >= dof_adr and c < dof_adr + 6:
             coupled = 1
-    if wp.static(has_flex_passive):
-      nacon = wp.min(nacon_in[0], contact_worldid_in.shape[0])
-      for cid in range(tid, nacon, nthread):
-        if contact_worldid_in[cid] == worldid:
-          for r in range(efm_con_stride):
-            rowid = efm_con_stride * cid + r
-            if efm_con_scale_in[rowid] != 0.0:
-              nnz = efm_con_nnz_in[rowid]
-              for j in range(nnz):
-                c = efm_con_dof_in[rowid, j]
-                if c >= dof_adr and c < dof_adr + 6:
-                  coupled = 1
     if wp.tile_max(wp.tile(coupled))[0] != 0 or tid != 0:
       return
 
@@ -2866,24 +3723,14 @@ def launch_discrete_free_gyro(
   qacc: wp.array2d[float],
   is_inverse: bool,
   skip: Optional[wp.array] = None,
-  efm_con: Optional[tuple] = None,
 ):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
-  if passive.flex_passive_contact(m) and m.body_freeadr.size > 0:
-    if efm_con is not None:
-      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = efm_con[:5]
-    else:
-      efm_con_dof, _, efm_con_scale, _, efm_con_nnz = passive.build_efm_contact(m, d)
-  else:
-    efm_con_dof = wp.empty((0, 0), dtype=int, device=d.qacc.device)
-    efm_con_scale = wp.empty(0, dtype=float, device=d.qacc.device)
-    efm_con_nnz = wp.empty(0, dtype=int, device=d.qacc.device)
   has_skip = skip is not None
   skip_arr = skip if has_skip else d.nefc
   wp.launch_tiled(
-    _discrete_free_gyro_kernel(has_fluid, passive.flex_passive_contact(m), m.has_flex_stiff, is_inverse, m.is_sparse, has_skip),
+    _discrete_free_gyro_kernel(has_fluid, m.has_flex_stiff, is_inverse, m.is_sparse, has_skip),
     dim=(d.nworld, m.body_freeadr.size),
     block_dim=m.block_dim.discrete_free_gyro,
     inputs=[
@@ -2911,7 +3758,6 @@ def launch_discrete_free_gyro(
       m.efm_K_rownnz,
       m.body_freeadr,
       m.flex_stiff_possible,
-      m.efm_con_stride,
       d.nefc,
       d.qvel,
       qacc,
@@ -2931,15 +3777,10 @@ def launch_discrete_free_gyro(
       d.efm_ca,
       d.efm_ts,
       d.efm_as,
-      d.contact.worldid,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
       d.efc.J_colind,
       d.efc.J,
-      d.nacon,
-      efm_con_dof,
-      efm_con_scale,
-      efm_con_nnz,
       skip_arr,
     ],
     outputs=[out],
@@ -3205,7 +4046,6 @@ def fwd_velocity(
   d: Data,
   cfrc_int_in: Optional[wp.array] = None,
   skip_com_vel: bool = False,
-  efm_con: Optional[tuple] = None,
 ):
   """Velocity-dependent computations.
 
@@ -3231,13 +4071,11 @@ def fwd_velocity(
 
   if not skip_com_vel:
     smooth.com_vel(m, d)
-  if efm_con is None and m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m):
-    efm_con = passive.build_efm_contact(m, d)
-  passive.passive(m, d, efm_con=efm_con)
+  passive.passive(m, d)
   smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
   smooth.tendon_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_shift(m, d, efm_con=efm_con)
+    derivative.eff_shift(m, d)
 
 
 @wp.func
@@ -4003,14 +4841,13 @@ def _qfrc_smooth(enable_sleep: bool):
 
 
 @event_scope
-def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Optional[tuple] = None):
+def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   """Add up all non-constraint forces, compute qacc_smooth.
 
   Args:
     m: The model containing kinematic and dynamic information.
     d: The data object containing the current state and output arrays.
     factorize: Flag to factorize inertia matrix.
-    efm_con: Optional prebuilt passive flex contact terms for the discrete integrator.
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   wp.launch(
@@ -4033,9 +4870,9 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False, efm_con: Option
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
     if solver.use_eff_solve_newton(m, d):
-      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=efm_con)
+      solver.eff_solve_newton(m, d, d.qacc_smooth)
     else:
-      derivative.eff_solve(m, d, d.qacc_smooth, efm_con=efm_con)
+      derivative.eff_solve(m, d, d.qacc_smooth)
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)
@@ -4066,14 +4903,10 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   check_discrete(m)
   energy, e_kinetic_in_pos = _fwd_pos_energy_and_sensors(m, d, factorize=False, skip_sensor=skip_sensor)
 
-  efm_con = (
-    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
-  )
   fwd_velocity(
     m,
     d,
     skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP),
-    efm_con=efm_con,
   )
   if not skip_sensor:
     sensor.sensor_vel(m, d)
@@ -4084,12 +4917,12 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
     if m.callback.control:
       m.callback.control(m, d)
   fwd_actuation(m, d)
-  fwd_acceleration(m, d, factorize=True, efm_con=efm_con)
+  fwd_acceleration(m, d, factorize=True)
 
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, efm_con=efm_con)
+    solver.solve(m, d)
     if m.opt.integrator == IntegratorType.DISCRETE:
-      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
@@ -4150,15 +4983,12 @@ def step1(m: Model, d: Data):
 @event_scope
 def step2(m: Model, d: Data):
   """Advance simulation in two phases: after input is set by user."""
-  efm_con = (
-    passive.build_efm_con(m, d) if m.opt.integrator == IntegratorType.DISCRETE and passive.flex_passive_contact(m) else None
-  )
   fwd_actuation(m, d)
-  fwd_acceleration(m, d, efm_con=efm_con)
+  fwd_acceleration(m, d)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d, efm_con=efm_con)
+    solver.solve(m, d)
     if m.opt.integrator == IntegratorType.DISCRETE:
-      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, efm_con=efm_con)
+      launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
     wp.copy(d.qacc, d.qacc_smooth)
     d.solver_niter.zero_()
