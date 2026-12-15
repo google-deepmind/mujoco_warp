@@ -1334,18 +1334,18 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(mjd.nisland, 0)
     self.assertEqual(mjd.nidof, 0)
 
-  @parameterized.product(
-    xml=_IO_TEST_MODELS,
-    cone=list(ConeType),
-    integrator=list(IntegratorType),
+  # get_data_into only branches on cone (pyramidal vs elliptic) and discrete integrator.
+  @parameterized.parameters(
+    *((xml, ConeType.PYRAMIDAL, IntegratorType.EULER) for xml in _IO_TEST_MODELS),
+    ("pendula.xml", ConeType.ELLIPTIC, IntegratorType.DISCRETE),
+    ("hfield/hfield.xml", ConeType.ELLIPTIC, IntegratorType.EULER),
   )
   def test_get_data_into_io_test_models(self, xml, cone, integrator):
     """Tests get_data_into for field coverage across diverse model types."""
-    # TODO(team): Support integrator="discrete" for flex models once implemented in mujoco_warp.
-    if xml == "flex/floppy.xml" and integrator in (IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST):
-      self.skipTest("TODO(team): Flex elasticity under implicit/implicitfast is rejected by MuJoCo.")
-
-    mjm, _, m, d = test_data.fixture(xml, nworld=2, overrides={"opt.cone": cone, "opt.integrator": integrator})
+    overrides = {"opt.cone": cone, "opt.integrator": integrator}
+    if xml == "flex/floppy.xml":
+      overrides["opt.disableflags"] = mujoco.mjtDisableBit.mjDSBL_CONTACT
+    mjm, _, m, d = test_data.fixture(xml, nworld=2, overrides=overrides)
     mjwarp.step(m, d)
 
     for world_id in range(2):

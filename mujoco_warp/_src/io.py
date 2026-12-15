@@ -1275,8 +1275,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     mjm.nflex > 0 and np.any((mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0))
   )
   m.has_flex_flex_collide = sum(1 for f in range(mjm.nflex) if mjm.flex_bvhadr[f] >= 0) >= 2
+  # Precompute flex contact compatibility to skip heavy JIT kernels when no pair can collide.
   if mjm.nflex > 0 and mjm.ngeom > 0:
+    flex_geom_compat = (
+      (mjm.geom_contype[:, None] & mjm.flex_conaffinity[None, :]) | (mjm.geom_conaffinity[:, None] & mjm.flex_contype[None, :])
+    ) != 0
+    m.has_flex_geom_contact = bool(np.any(flex_geom_compat))
     is_plane = mjm.geom_type == mujoco.mjtGeom.mjGEOM_PLANE
+    # Keep in sync with _flex_narrowphase_elem_detect and MJ_FLEX_COLLISION_TABLE (non-plane).
     is_elem_geom = np.isin(
       mjm.geom_type,
       (
@@ -1288,11 +1294,21 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         mujoco.mjtGeom.mjGEOM_MESH,
       ),
     )
+    m.has_flex_elem_geom_contact = bool(np.any(flex_geom_compat[is_elem_geom]))
     m.flex_plane_id = np.nonzero(is_plane)[0].astype(np.int32)
     m.flex_geom_id = np.nonzero(is_elem_geom)[0].astype(np.int32)
   else:
+    m.has_flex_geom_contact = False
+    m.has_flex_elem_geom_contact = False
     m.flex_plane_id = np.zeros(0, dtype=np.int32)
     m.flex_geom_id = np.zeros(0, dtype=np.int32)
+  if mjm.nflex > 1:
+    flex_flex_compat = (
+      (mjm.flex_contype[:, None] & mjm.flex_conaffinity[None, :]) | (mjm.flex_conaffinity[:, None] & mjm.flex_contype[None, :])
+    ) != 0
+    m.has_flex_flex_contact = bool(np.any(np.triu(flex_flex_compat, k=1)))
+  else:
+    m.has_flex_flex_contact = False
   m.has_flex_elasticity = any(
     mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0 for f in range(mjm.nflex)
   )

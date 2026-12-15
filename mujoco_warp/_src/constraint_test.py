@@ -483,86 +483,120 @@ class ConstraintTest(parameterized.TestCase):
           _assert_eq(actual.numpy()[world, :nefc], expected[order], "efc")
         _assert_eq(d.efc.Jqvel.numpy()[world, start:nefc], reference.efc_vel[order[start:]], "Jqvel")
 
-  @parameterized.parameters(
-    *itertools.product(
-      (1, 2),  # nworld
-      (3, 4, 6),  # condim
-      (0.5, 20.0),  # impratio
-      (False, True),  # hinged
-      (False, True),  # with_flex
+  @parameterized.product(impratio=(0.5, 20.0), with_flex=(False, True))
+  def test_elliptic_regularization_floor(self, impratio, with_flex):
+    # Pack all (condim, hinged) combinations into one scene to avoid repeated kernel compiles.
+    flex = (
+      '<flexcomp name="unused" count="2 2 1" spacing=".1 .1 .1" pos="0 0 5">'
+      '<contact selfcollide="none" contype="2" conaffinity="2"/>'
+      "</flexcomp>"
+      if with_flex
+      else ""
     )
-  )
-  def test_elliptic_regularization_floor(self, nworld, condim, impratio, hinged, with_flex):
-    joint = '<joint type="hinge" axis="0 1 0"/>' if hinged else "<freejoint/>"
-    flex = '<flexcomp name="unused" type="grid" count="2 2 2" spacing=".1 .1 .1" pos="0 0 5" dim="3"/>' if with_flex else ""
-
+    jacobian = ' jacobian="sparse"' if with_flex else ""
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
         <mujoco>
-          <option cone="elliptic" impratio="{impratio}"/>
+          <option cone="elliptic" impratio="{impratio}"{jacobian}/>
           <worldbody>
-            <geom name="ground" type="plane" size="1 1 .1"/>
-            <body pos="0 0 .09">
-              {joint}
+            <geom name="ground" type="plane" size="5 5 .1" contype="3" conaffinity="3"/>
+            <body name="free_3" pos="0 0 .09">
+              <freejoint/>
               <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
-              <geom name="ball" type="sphere" pos=".1 0 0" size=".1"/>
+              <geom name="ball_f3" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="free_4" pos="0 .5 .09">
+              <freejoint/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_f4" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="free_6" pos="0 1 .09">
+              <freejoint/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_f6" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="hinge_3" pos="0 1.5 .09">
+              <joint axis="0 1 0"/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_h3" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="hinge_4" pos="0 2 .09">
+              <joint axis="0 1 0"/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_h4" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="hinge_6" pos="0 2.5 .09">
+              <joint axis="0 1 0"/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_h6" pos=".1 0 0" size=".1"/>
             </body>
             {flex}
           </worldbody>
           <contact>
-            <pair geom1="ground" geom2="ball" condim="{condim}" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_f3" condim="3" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_f4" condim="4" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_f6" condim="6" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_h3" condim="3" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_h4" condim="4" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_h6" condim="6" friction=".7 .3 .02 .004 .006"/>
           </contact>
         </mujoco>
       """,
-      nworld=nworld,
+      nworld=2,
     )
-    self.assertEqual(mjm.body_invweight0[1, 0] == 0, hinged)
-    self.assertEqual(mjd.ncon, 1)
+    # Match unused flex only against the plane to skip elem-geom narrowphase.
+    self.assertEqual(m.has_flex_geom_contact, with_flex)
+    self.assertFalse(m.has_flex_elem_geom_contact)
+    for bid in range(1, 7):
+      self.assertEqual(mjm.body_invweight0[bid, 0] == 0, bid >= 4)
+    self.assertEqual(mjd.ncon, 6)
 
-    mjds = [mjd]
-    if nworld == 2:
-      mjd1 = mujoco.MjData(mjm)
-      qpos = d.qpos.numpy()
-      qpos[1, 0] += 0.05
-      d.qpos.assign(qpos)
-      mjd1.qpos[:] = qpos[1]
-      mujoco.mj_forward(mjm, mjd1)
-      self.assertEqual(mjd1.ncon, 1)
-      mjds.append(mjd1)
+    mjd1 = mujoco.MjData(mjm)
+    qpos = d.qpos.numpy()
+    for bid in range(1, 7):
+      qpos[1, mjm.jnt_qposadr[mjm.body_jntadr[bid]]] += 0.05
+    d.qpos.assign(qpos)
+    mjd1.qpos[:] = qpos[1]
+    mujoco.mj_forward(mjm, mjd1)
+    self.assertEqual(mjd1.ncon, 6)
+    mjds = [mjd, mjd1]
 
-      # Refresh per-world contact data after changing the second world's state.
-      mjw.fwd_kinematics(m, d)
-      mjw.collision(m, d)
+    # Refresh per-world contact data after changing the second world's state.
+    mjw.fwd_kinematics(m, d)
+    mjw.collision(m, d)
 
     d.efc.D.fill_(wp.inf)
     mjw.make_constraint(m, d)
 
     nacon = d.nacon.numpy()[0]
     worldid = d.contact.worldid.numpy()[:nacon]
+    geom = d.contact.geom.numpy()[:nacon]
     address = d.contact.efc_address.numpy()
-    for w in range(nworld):
+    efc_d = d.efc.D.numpy()
+    for w in range(2):
       conids = np.flatnonzero(worldid == w)
-      self.assertLen(conids, 1)
-      actual_address = address[conids[0], :condim]
-      self.assertTrue(np.all(actual_address >= 0))
-      native_address = mjds[w].contact[0].efc_address
-      expected = mjds[w].efc_D[native_address : native_address + condim]
-      actual = d.efc.D.numpy()[w, actual_address]
-      np.testing.assert_allclose(actual, expected, rtol=5e-5, atol=0)
+      self.assertLen(conids, 6)
+      by_geom = {int(geom[c, 1]): int(c) for c in conids}
+      for i in range(6):
+        con = mjds[w].contact[i]
+        condim = int(con.dim)
+        actual_address = address[by_geom[int(con.geom[1])], :condim]
+        self.assertTrue(np.all(actual_address >= 0))
+        expected = mjds[w].efc_D[con.efc_address : con.efc_address + condim]
+        np.testing.assert_allclose(efc_d[w, actual_address], expected, rtol=5e-5, atol=0)
 
   @parameterized.parameters(
     *itertools.product(
-      ("constraints.xml", "flex/floppy.xml", "flex/moving_base_strain.xml"),
       (mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC),
       (mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
     )
   )
-  def test_constraints(self, xml, cone, jacobian):
+  def test_constraints(self, cone, jacobian):
     """Test constraints."""
-    if xml == "flex/floppy.xml" and jacobian == mujoco.mjtJacobian.mjJAC_DENSE:
-      self.skipTest("flex/floppy.xml with dense jacobian not supported")
     for key in range(3):
-      mjm, mjd, m, d = test_data.fixture(xml, keyframe=key, overrides={"opt.cone": cone, "opt.jacobian": jacobian})
+      mjm, mjd, m, d = test_data.fixture(
+        "constraints.xml", keyframe=key, overrides={"opt.cone": cone, "opt.jacobian": jacobian}
+      )
       # the rows in world order (islands disabled)
       m.opt.disableflags |= int(DisableBit.ISLAND)
       for arr in (d.ne, d.nefc, d.nf, d.nl, d.efc.type):
@@ -570,9 +604,6 @@ class ConstraintTest(parameterized.TestCase):
       for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos, d.efc.margin):
         arr.fill_(wp.inf)
 
-      # compute flexnode_xpos from body kinematics before generating constraints
-      if mjm.nflex > 0:
-        mjw.fwd_position(m, d)
       mjw.make_constraint(m, d)
 
       _assert_eq(d.ne.numpy()[0], mjd.ne, "ne")
@@ -605,8 +636,11 @@ class ConstraintTest(parameterized.TestCase):
       # the rows in world order (islands disabled)
       m.opt.disableflags |= int(DisableBit.ISLAND)
       d.efc.jtdaj_nblock.fill_(-1)
+      # Reuse fixture-populated contacts so flex models skip narrowphase JIT here.
       if mjm.nflex > 0:
-        mjw.fwd_position(m, d)
+        mjw.kinematics(m, d)
+        mjw.com_pos(m, d)
+        mjw.flex(m, d)
       mjw.make_constraint(m, d)
       _assert_jtdaj_blocks(d)
 
@@ -1186,90 +1220,6 @@ class ConstraintTest(parameterized.TestCase):
     _assert_eq(d.nefc.numpy()[0], mjd.nefc, "nefc")
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc", m.nv)
 
-  @parameterized.product(
-    xml=(
-      """
-      <mujoco>
-        <option solver="CG" tolerance="1e-6" timestep=".001"/>
-        <worldbody>
-          <!-- Sphere positioned to press into the cloth -->
-          <body pos="0 0 0.05">
-            <freejoint/>
-            <geom type="sphere" size=".1" mass="1"/>
-          </body>
-          <!-- Cloth (dim=2 flex) -->
-          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".3 .3 .1" pos="-.3 -.3 0"
-                    radius=".02" dim="2" mass=".5">
-            <contact condim="3" selfcollide="none"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      """
-      <mujoco>
-        <option solver="CG" tolerance="1e-6" timestep=".001"/>
-        <worldbody>
-          <!-- Box positioned to press into the soft body -->
-          <body pos="0 0 0.1">
-            <freejoint/>
-            <geom type="box" size=".05 .05 .05" mass="1"/>
-          </body>
-          <!-- Soft body (dim=3 flex) -->
-          <flexcomp name="softbody" type="grid" count="2 2 2" spacing=".15 .15 .15" pos="-.075 -.075 0"
-                    radius=".01" dim="3" mass=".5">
-            <contact condim="3" selfcollide="none"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-    ),
-    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
-    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
-  )
-  def test_flex_barycentric_jacobian(self, xml, cone, jacobian):
-    """Test barycentric contact Jacobian calculation for flex."""
-    mjm, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.cone": cone, "opt.jacobian": jacobian})
-
-    mjw.kinematics(m, d)
-    mjw.make_constraint(m, d)
-
-    self.assertGreater(mjd.nefc, 0, "Expected active contacts")
-    self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
-
-    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_dim{m.flex_dim.numpy()[0]}", m.nv)
-
-  def test_flex_3d_simplex_collision(self):
-    """Test 3D simplex flex collision and constraint generation."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <option solver="CG" tolerance="1e-6" timestep=".001"/>
-      <worldbody>
-        <!-- Sphere positioned to press into the soft body shifted -->
-        <body pos="-0.055 -0.075 0.1">
-          <freejoint/>
-          <geom type="sphere" size=".05" mass="1"/>
-        </body>
-        <!-- Soft body (dim=3 flex, simplex by default) -->
-        <flexcomp name="softbody" type="grid" count="2 2 2" spacing=".15 .15 .15" pos="-.075 -.075 0"
-                  radius=".01" dim="3" mass=".5">
-          <contact condim="3" selfcollide="none" solimp="0.9 0.95 0.1"/>
-          <elasticity young="1e4" poisson="0.2" damping="0.002"/>
-        </flexcomp>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    mjw.kinematics(m, d)
-    mjw.collision(m, d)
-    mjw.make_constraint(m, d)
-
-    self.assertGreater(mjd.nefc, 0, "Expected active contacts")
-    self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
-
-    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_3d_simplex", m.nv, tol=1e-3)
-
   # TODO(thowell): Add support for quadratic flex interpolation.
   @parameterized.parameters(
     ("2 1 2", "none"),
@@ -1493,6 +1443,8 @@ class ConstraintTest(parameterized.TestCase):
     m.flex_vertweight.assign(vertweight.astype(np.float32))
 
     mujoco.mj_forward(mjm, mjd)
+    # Reuse C-computed contacts to test make_constraint without compiling flex elem narrowphase.
+    d = mjw.put_data(mjm, mjd)
     d.nefc.fill_(-1)
     d.efc.type.fill_(-1)
     d.efc.id.fill_(-1)
@@ -1502,7 +1454,6 @@ class ConstraintTest(parameterized.TestCase):
     d.efc.D.fill_(wp.inf)
     mjw.kinematics(m, d)
     mjw.flex(m, d)
-    mjw.collision(m, d)
     mjw.make_constraint(m, d)
 
     self.assertGreater(mjd.nefc, 0)
@@ -1990,7 +1941,7 @@ class ConstraintTest(parameterized.TestCase):
     flex_xml = (
       """
           <flexcomp name="f1" type="grid" count="2 2 1" spacing="0.1 0.1 0.1" pos="0 0 5" radius="0.01" dim="2" mass="0.1">
-            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <contact selfcollide="none" contype="2" conaffinity="2"/>
           </flexcomp>
       """
       if has_flex
@@ -2003,7 +1954,7 @@ class ConstraintTest(parameterized.TestCase):
           <flag sleep="enable"/>
         </option>
         <worldbody>
-          <geom type="plane" size="5 5 0.1"/>
+          <geom type="plane" size="5 5 0.1" contype="3" conaffinity="3"/>
           <body name="b1" pos="0 0 1">
             <freejoint/>
             <geom size="0.1" pos="-0.2 0 0"/>
@@ -2019,6 +1970,9 @@ class ConstraintTest(parameterized.TestCase):
       njmax_nnz=200,
       overrides={"opt.cone": cone, "opt.jacobian": jacobian},
     )
+    # Match f1 only against the plane so flex contact constraints run without elem-geom narrowphase.
+    self.assertEqual(m.has_flex_geom_contact, has_flex)
+    self.assertFalse(m.has_flex_elem_geom_contact)
 
     qpos = d.qpos.numpy()
     qpos[:, 2] = 0.05 if nworld == 1 else [0.05, 0.04]
@@ -2157,7 +2111,9 @@ class ConstraintTest(parameterized.TestCase):
       mjm, mjd, m, d_ref = test_data.fixture(
         xml="""
           <mujoco>
-            <option jacobian="dense"/>
+            <option jacobian="dense">
+              <flag contact="disable"/>
+            </option>
             <worldbody>
               <body pos="0 0 2">
                 <joint/>

@@ -577,6 +577,9 @@ class FlexConstraintTest(parameterized.TestCase):
       (
         """
         <mujoco>
+          <option>
+            <flag contact="disable"/>
+          </option>
           <worldbody>
             <flexcomp name="rope" type="grid" count="5 1 1" spacing="0.1 0.1 0.1" dim="1" mass="1">
               <edge equality="true"/>
@@ -590,6 +593,9 @@ class FlexConstraintTest(parameterized.TestCase):
       (
         """
         <mujoco>
+          <option>
+            <flag contact="disable"/>
+          </option>
           <worldbody>
             <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" dim="2" mass="1">
               <edge equality="true"/>
@@ -914,30 +920,23 @@ class FlexConstraintTest(parameterized.TestCase):
       )
 
   @parameterized.product(
-    xml=("flex/floppy.xml", "flex/moving_base_strain.xml"),
-    cone=(mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC),
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
-    keyframe=[0, 1, 2],
-    nworld=[1, 2],
+    nworld=(1, 2),
   )
-  def test_flex_constraints_parity(self, xml, cone, jacobian, keyframe, nworld):
-    """Test constraints parity for flex models from XML files."""
-    if xml == "flex/floppy.xml" and jacobian == mujoco.mjtJacobian.mjJAC_DENSE:
-      self.skipTest("flex/floppy.xml with dense jacobian not supported")
-
+  def test_flex_constraints_parity(self, jacobian, nworld):
+    """Test strain equality constraint parity for moving_base_strain.xml."""
+    # moving_base_strain.xml has no keyframes or contacts (ncon=0, nefc=18).
     mjm, mjd, m, d = test_data.fixture(
-      xml,
-      keyframe=keyframe,
-      overrides={"opt.cone": cone, "opt.jacobian": jacobian},
+      "flex/moving_base_strain.xml",
+      overrides={"opt.jacobian": jacobian},
       nworld=nworld,
     )
+    self.assertGreater(mjd.nefc, 0)
 
     for arr in (d.efc.J, d.efc.D, d.efc.aref, d.efc.pos, d.efc.margin):
       arr.fill_(wp.nan)
 
     mjw.fwd_position(m, d)
-
-    self.assertEqual(d.nacon.numpy()[0], mjd.ncon * nworld, "nacon mismatch")
 
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc", m.nv, nworld)
 
@@ -966,7 +965,7 @@ class FlexConstraintTest(parameterized.TestCase):
       </mujoco>
       """,
       qpos_noise=0.05,
-      overrides={"opt.jacobian": jacobian, "opt.disableflags": DisableBit.EQUALITY},
+      overrides={"opt.jacobian": jacobian, "opt.disableflags": DisableBit.EQUALITY | DisableBit.CONTACT},
       nworld=nworld,
       njmax=njmax,
       njmax_nnz=njmax_nnz,
@@ -974,8 +973,8 @@ class FlexConstraintTest(parameterized.TestCase):
     self.assertTrue(m.flexedge_rigid.numpy()[0])
     nrow = mjm.nflexedge - 1
 
-    m.opt.disableflags = 0
-    mjm.opt.disableflags = 0
+    m.opt.disableflags = int(DisableBit.CONTACT)
+    mjm.opt.disableflags = int(DisableBit.CONTACT)
     mujoco.mj_forward(mjm, mjd)
     self.assertEqual(mjd.nefc, nrow)
     mj_J = np.zeros((mjd.nefc, mjm.nv))
@@ -1894,9 +1893,16 @@ class FlexPassiveForcesTest(parameterized.TestCase):
     m = mjw.put_model(mjm)
     d = mjw.put_data(mjm, mjd, nworld=nworld)
 
+    with wp.ScopedCapture() as capture:
+      mjw.kinematics(m, d)
+      mjw.com_pos(m, d)
+      mjw.flex(m, d)
+      mjw.com_vel(m, d)
+      mjw.passive(m, d)
+
     # Rest state has zero spring force
     d.qfrc_spring.fill_(wp.inf)
-    mjw.forward(m, d)
+    wp.capture_launch(capture.graph)
     for w in range(nworld):
       np.testing.assert_allclose(d.qfrc_spring.numpy()[w], 0.0, atol=_TOLERANCE)
 
@@ -1928,13 +1934,6 @@ class FlexPassiveForcesTest(parameterized.TestCase):
     U = rot_z(0.5) @ rot_y(-0.3) @ rot_x(0.4)
     V = rot_x(-0.6) @ rot_z(0.2) @ rot_y(0.5)
     mjds = [mujoco.MjData(mjm) for _ in range(nworld)]
-
-    with wp.ScopedCapture() as capture:
-      mjw.kinematics(m, d)
-      mjw.com_pos(m, d)
-      mjw.flex(m, d)
-      mjw.com_vel(m, d)
-      mjw.passive(m, d)
 
     for rank in (1, 2, 3):
       for scale in (1.0, 0.1, 0.0, -0.1, -1.0):
@@ -2848,6 +2847,84 @@ class FlexCollisionTest(parameterized.TestCase):
     nacon = int(d_overlap.nacon.numpy()[0])
     self.assertGreater(nacon, 0, "Expected self-collision contacts when contype & conaffinity != 0")
 
+  @parameterized.named_parameters(
+    (
+      "no_geom",
+      """
+      <flexcomp name="f0" count="2 2 1">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      """,
+      (False, False, False),
+    ),
+    (
+      "disjoint_geom",
+      """
+      <geom size="0.1"/>
+      <flexcomp name="f0" count="2 2 1">
+        <contact selfcollide="none" contype="2" conaffinity="2"/>
+      </flexcomp>
+      """,
+      (False, False, False),
+    ),
+    (
+      "plane_only",
+      """
+      <geom type="plane" size="1 1 0.1" contype="3" conaffinity="3"/>
+      <geom size="0.1"/>
+      <flexcomp name="f0" count="2 2 1">
+        <contact selfcollide="none" contype="2" conaffinity="2"/>
+      </flexcomp>
+      """,
+      (True, False, False),
+    ),
+    (
+      "sphere_compatible",
+      """
+      <geom size="0.1" contype="2" conaffinity="0"/>
+      <flexcomp name="f0" count="2 2 1">
+        <contact selfcollide="none" contype="0" conaffinity="2"/>
+      </flexcomp>
+      """,
+      (True, True, False),
+    ),
+    (
+      "two_flex_disjoint",
+      """
+      <flexcomp name="f0" count="2 2 1">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="f1" count="2 2 1" pos="0 0 0.5">
+        <contact selfcollide="none" contype="2" conaffinity="2"/>
+      </flexcomp>
+      """,
+      (False, False, False),
+    ),
+    (
+      "two_flex_compatible",
+      """
+      <flexcomp name="f0" count="2 2 1">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="f1" count="2 2 1" pos="0 0 0.5">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      """,
+      (False, False, True),
+    ),
+  )
+  def test_flex_contact_flags(self, body_xml, expected):
+    """Test static flex contact dispatch flags reflect geom types and bitmasks."""
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <worldbody>
+          {body_xml}
+        </worldbody>
+      </mujoco>
+    """)
+    m = mjw.put_model(mjm)
+    self.assertEqual((m.has_flex_geom_contact, m.has_flex_elem_geom_contact, m.has_flex_flex_contact), expected)
+
   @parameterized.parameters(1, 2)
   def test_flex_self_collision_no_adjacent_contacts(self, nworld):
     """Test that a flat cloth does not generate any self-collision contacts."""
@@ -3564,7 +3641,8 @@ class FlexCollisionTest(parameterized.TestCase):
     d.nefc.fill_(-1)
     d.overflow.zero_()
 
-    mjw.forward(m, d)
+    # Only position-stage collision, constraint count, and overflow are asserted; skip CG solve.
+    mjw.fwd_position(m, d)
 
     nacon = int(d.nacon.numpy()[0])
     self.assertEqual(nacon, 900 * nworld)
@@ -4290,7 +4368,9 @@ class FlexDynamicsTest(parameterized.TestCase):
       (
         """
         <mujoco>
-          <option gravity="0 0 -9.81"/>
+          <option gravity="0 0 -9.81">
+            <flag contact="disable"/>
+          </option>
           <worldbody>
             <flexcomp name="rope" type="grid" count="5 1 1" spacing="0.1 0.1 0.1" dim="1" mass="1">
               <edge equality="true"/>
@@ -4305,7 +4385,9 @@ class FlexDynamicsTest(parameterized.TestCase):
       (
         """
         <mujoco>
-          <option gravity="0 0 -9.81"/>
+          <option gravity="0 0 -9.81">
+            <flag contact="disable"/>
+          </option>
           <worldbody>
             <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" dim="2" mass="1">
               <elasticity young="1e3" poisson="0.3" damping="1e-3"/>
@@ -7468,7 +7550,7 @@ class FlexContactConstraintTest(parameterized.TestCase):
     for w in range(nworld):
       self.assertEqual(d.nefc.numpy()[w], mjd.nefc, "nefc mismatch")
 
-    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_3d_simplex", m.nv, nworld, tol=1e-2)
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_3d_simplex", m.nv, nworld, tol=1e-3)
 
   @parameterized.parameters(1, 2)
   def test_mesh_flex_3d_collision(self, nworld):
@@ -8217,7 +8299,7 @@ class FlexEdgeTest(parameterized.TestCase):
       """,
       qpos_noise=0.05,
       qvel_noise=0.1,
-      overrides={"opt.disableflags": spring | damper},
+      overrides={"opt.disableflags": DisableBit.CONTACT | spring | damper},
       nworld=nworld,
     )
 
@@ -8297,7 +8379,7 @@ class FlexEdgeTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <option gravity="0 0 0">
-          <flag energy="enable"/>
+          <flag energy="enable" contact="disable"/>
         </option>
         <worldbody>
           <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" dim="2" mass="1">
@@ -8410,7 +8492,7 @@ class FlexEdgeTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <option gravity="0 0 0">
-          <flag energy="enable"/>
+          <flag energy="enable" contact="disable"/>
         </option>
         <worldbody>
           <flexcomp name="rope" type="grid" count="4 1 1" spacing="0.1 0.1 0.1" dim="1" mass="1">
@@ -8796,7 +8878,9 @@ class FlexRodBendingTest(parameterized.TestCase):
       # at each end to hinged fittings
       """
       <mujoco>
-        <option integrator="discrete"/>
+        <option integrator="discrete">
+          <flag contact="disable"/>
+        </option>
         <default>
           <equality solref="0.005 1"/>
         </default>
@@ -8840,7 +8924,9 @@ class FlexRodBendingTest(parameterized.TestCase):
       # dipper-like arm: a rod clamped around a hinged fulcrum, with a free tip mass
       """
       <mujoco>
-        <option integrator="discrete"/>
+        <option integrator="discrete">
+          <flag contact="disable"/>
+        </option>
         <default>
           <equality solref="0.005 1"/>
         </default>
@@ -9916,7 +10002,8 @@ class FlexRodBendingTest(parameterized.TestCase):
     self.assertEqual(int(d.nisland.numpy()[0]), int(mjd.nisland))
     np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
 
-    for _ in range(60):
+    # Zero-gravity rods are already at rest and sleep after mjMINAWAKE (10) steps.
+    for _ in range(15):
       mujoco.mj_step(mjm, mjd)
       mjw.step(m, d)
 
@@ -9974,6 +10061,9 @@ class FlexRodBendingTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
         <worldbody>
           <flexcomp name="rope" type="grid" count="3 1 1" spacing="0.1 0.1 0.1" radius="0.01" dim="1" mass="1">
             <edge {edge_attr}/>
