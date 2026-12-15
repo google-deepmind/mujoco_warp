@@ -31,6 +31,7 @@ from mujoco_warp._src import support
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import SHELL_BEND_SIZE
@@ -45,15 +46,6 @@ from mujoco_warp._src.warp_util import event_scope
 
 wp.set_module_options({"enable_backward": True})
 _vec8i = wp.types.vector(length=8, dtype=int)
-
-PARAMETER_FIELDS = (
-  "flex_stiffness",
-  "flex_bending",
-  "flex_damping",
-  "flex_edgestiffness",
-  "flex_edgedamping",
-  "flexedge_length0",
-)
 
 
 def model_reasons(m: Model) -> tuple[str, ...]:
@@ -1013,7 +1005,7 @@ def flex_backward(m: Model, d: Data, bc: BackwardContext):
   xpos_grad, xvel_grad, xacc_grad, xlam_grad = [wp.zeros_like(xvel) for _ in range(4)]
 
   def launch(kernel, dim, names, extra=()):
-    parameters = PARAMETER_FIELDS + ("eq_solref", "eq_solimp")
+    parameters = BackwardFields.FLEX_SMOOTH + ("eq_solref", "eq_solimp")
     pairs = []
     for name in names:
       value = diff.get(m, name)

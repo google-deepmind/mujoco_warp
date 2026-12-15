@@ -38,9 +38,6 @@ from mujoco_warp._src.warp_util import cache_kernel
 
 wp.set_module_options({"enable_backward": True})
 
-MATERIAL_FIELDS = ("flex_friction", "flex_solref", "flex_solimp", "flex_margin")
-PARAMETER_FIELDS = ("flex_radius", *MATERIAL_FIELDS)
-
 
 @wp.func
 def element_indices(

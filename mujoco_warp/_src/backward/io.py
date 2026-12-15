@@ -31,6 +31,7 @@ from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.backward.types import ModelInfo
 from mujoco_warp._src.backward.types import SavedIntegration
 from mujoco_warp._src.backward.types import SavedKinematics
@@ -42,49 +43,6 @@ from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
 
 wp.set_module_options({"enable_backward": False})
-
-STATE_FIELDS = ("time", "qpos", "qvel", "act", "qacc_warmstart")
-POSE_FIELDS = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
-JACOBIAN_FIELDS = ("xpos", "xquat", "xanchor", "xaxis")
-
-# A caller can bind the same array to each Data when a load or a control is
-# held constant. Otherwise step propagates its value into the next state.
-USER_FIELDS = ("ctrl", "qfrc_applied", "xfrc_applied", "mocap_pos", "mocap_quat")
-
-# Sleeping bodies retain the last computed value of skipped stages.
-SLEEP_FIELDS = (
-  "ntree_awake",
-  "nbody_awake",
-  "nv_awake",
-  "tree_asleep",
-  "xpos",
-  "xquat",
-  "xipos",
-  "xiquat",
-  "xanchor",
-  "xaxis",
-  "geom_xpos",
-  "geom_xquat",
-  "site_xpos",
-  "site_xquat",
-  "subtree_com",
-  "cdof",
-  "cinert",
-  "crb",
-  "M",
-  "tree_awake",
-  "body_awake",
-  "body_awake_ind",
-  "dof_awake_ind",
-  "cvel",
-  "cdof_dot",
-  "qfrc_bias",
-  "cacc",
-  "cfrc_int",
-  "nxn_awake_tp_count",
-  "nxn_awake_tp_id",
-  "nxn_awake_tp_prefix",
-)
 
 
 @wp.kernel
@@ -151,7 +109,7 @@ def _copy_pose(
 def _copy_retained(m: Model, d: Data, d_out: Data):
   """Carry state that the enabled forward stages may leave untouched."""
   sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
-  fields = ["history", "plastic", "flexvert_lambda", "flexvert_conage", "eq_active", "userdata"]
+  fields = list(BackwardFields.STEP_COPY)
   if sleep or m.has_sensor_history or m.sensor_user_stages or m.opt.disableflags & DisableBit.SENSOR:
     fields.append("sensordata")
   skip_smooth = smooth.skip_qacc_smooth(m, d_out)
@@ -162,7 +120,7 @@ def _copy_retained(m: Model, d: Data, d_out: Data):
     if m.opt.integrator == IntegratorType.DISCRETE:
       fields.extend(("qHLD", "qHDiagInv"))
   if sleep:
-    fields.extend(SLEEP_FIELDS)
+    fields.extend(BackwardFields.SLEEP)
     if m.opt.integrator == IntegratorType.IMPLICIT:
       fields.append("qLU")
   if not m.opt.run_collision_detection:
@@ -174,7 +132,7 @@ def _copy_retained(m: Model, d: Data, d_out: Data):
     src, dst = vars(d)[name], vars(d_out)[name]
     if not src.size or src is dst:
       continue
-    if name in POSE_FIELDS:
+    if name in BackwardFields.POSE:
       # wp.copy would also overwrite the gradients of these pose buffers.
       wp.launch(_copy_pose, dim=src.shape, inputs=[src], outputs=[dst])
     else:
@@ -187,7 +145,7 @@ def _step_buffers(d: Data, *, source: Data | None = None):
     for name, array in vars(obj).items():
       if not isinstance(array, wp.array) or not array.size:
         continue
-      if source is not None and name in USER_FIELDS and array is vars(source)[name]:
+      if source is not None and name in BackwardFields.USER and array is vars(source)[name]:
         continue  # Held inputs are read through source but never written.
       yield (*diff.array_bounds(array), name if source is not None else "", array)
 
@@ -212,7 +170,7 @@ def _validate_step_output(d: Data, d_out: Data):
   for name in ("nworld", "naconmax", "naccdmax", "njmax", "njmax_nnz"):
     if vars(d)[name] != vars(d_out)[name]:
       raise ValueError(f"step requires matching {name}")
-  for name in (*STATE_FIELDS, "qacc", *USER_FIELDS, *POSE_FIELDS, "act_dot"):
+  for name in (*BackwardFields.STATE, "qacc", *BackwardFields.USER, *BackwardFields.POSE, "act_dot"):
     src, dst = vars(d)[name], vars(d_out)[name]
     if dst.device != src.device or dst.shape != src.shape or dst.dtype != src.dtype:
       raise ValueError(f"step requires matching {name} arrays")
@@ -226,10 +184,10 @@ def _validate_step_output(d: Data, d_out: Data):
 def copy_state_step(m: Model, d: Data, d_out: Data):
   """Copy step inputs and any cached values that the forward pass may leave unchanged."""
   _validate_step_output(d, d_out)
-  inputs = [vars(d)[name] for name in STATE_FIELDS]
-  outputs = [vars(d_out)[name] for name in STATE_FIELDS]
+  inputs = [vars(d)[name] for name in BackwardFields.STATE]
+  outputs = [vars(d_out)[name] for name in BackwardFields.STATE]
   width = max(1, m.nq, m.nv, m.na)
-  for name in USER_FIELDS:
+  for name in BackwardFields.USER:
     src, dst = vars(d)[name], vars(d_out)[name]
     inputs.append(src)
     outputs.append(dst if src is not dst else None)
@@ -315,7 +273,7 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
       bc.adj_contact_pos = _empty(d.contact.pos)
       bc.adj_contact_frame = _empty(d.contact.frame)
       bc.adj_efc_pos = _empty(d.efc.pos)
-    for name in constraint_bwd.ROW_PARAMETERS:
+    for name in BackwardFields.CONSTRAINT_ROW:
       param = vars(m)[name]
       if param.requires_grad:
         vars(bc)["res_" + name] = _empty(param)
@@ -400,39 +358,16 @@ def _copy_retained_poses(
 
 def replay_kinematics(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> Data:
   """Restore pre-integration poses in scratch after fwd_kinematics refreshed a step's output."""
-  fields = (
-    "xpos",
-    "xquat",
-    "xanchor",
-    "xaxis",
-    "xipos",
-    "xiquat",
-    "geom_xpos",
-    "geom_xquat",
-    "site_xpos",
-    "site_xquat",
-    "subtree_com",
-    "cinert",
-    "cdof",
-  )
+  fields = BackwardFields.KINEMATICS_SCRATCH
   if m.ntendon:
-    fields += ("ten_length", "ten_J", "ten_wrapnum", "ten_wrapadr", "wrap_obj", "wrap_xpos")
+    fields += BackwardFields.TENDON_SCRATCH
   if m.nflex:
-    fields += (
-      "flexnode_xpos",
-      "flexvert_xpos",
-      "flexedge_J",
-      "flexedge_length",
-      "flexedge_velocity",
-      "face_xpos",
-      "face_quat",
-      "flex_hessian_valid",
-    )
+    fields += BackwardFields.FLEX_SCRATCH
   if bc.xpos is None:
     for name in fields:
-      vars(bc)[name] = _empty(vars(d_in)[name])
-  poses = dataclasses.replace(d_bwd, **{name: vars(bc)[name] for name in fields})
-  # World and fixed geom poses are initialized by make_data and skipped by kinematics.
+      setattr(bc, name, _empty(getattr(d_in, name)))
+  scratch = {name: getattr(bc, name) for name in fields}
+  # Only the world body and fixed geom poses need to be initialized.
   wp.launch(
     _copy_retained_poses,
     dim=(d_in.nworld, max(1, m.ngeom)),
@@ -441,13 +376,11 @@ def replay_kinematics(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) ->
       m.body_weldid,
       m.body_mocapid,
       m.geom_bodyid,
-      d_in.xpos,
-      d_in.xquat,
-      d_in.geom_xpos,
-      d_in.geom_xquat,
+      *(getattr(d_in, name) for name in BackwardFields.KINEMATICS_INIT),
     ],
-    outputs=[poses.xpos, poses.xquat, poses.geom_xpos, poses.geom_xquat],
+    outputs=[scratch[name] for name in BackwardFields.KINEMATICS_INIT],
   )
+  poses = dataclasses.replace(d_bwd, **scratch)
   smooth.kinematics(m, poses)
   smooth.com_pos(m, poses)
   if m.nflex:
@@ -473,7 +406,7 @@ def get_context(
   previous: Iterable[BackwardContext],
 ) -> BackwardContext:
   """Reuse scratch from an earlier step on this tape with the same layout."""
-  row_params = (vars(m)[name] for name in constraint_bwd.ROW_PARAMETERS)
+  row_params = (vars(m)[name] for name in BackwardFields.CONSTRAINT_ROW)
   key = (
     id(m),
     m.body_parentid,
@@ -566,14 +499,14 @@ def step_replays(m: Model, d_out: Data | None, *, d_in: Data | None = None) -> t
 
 
 def _save_poses(fk: SavedKinematics):
-  fields = ("qpos", "mocap_quat", *JACOBIAN_FIELDS)
+  fields = ("qpos", "mocap_quat", *BackwardFields.KINEMATICS_SAVED)
   # A later FK call can overwrite these attachment poses before backward.
   if fk.m.ntendon or fk.m.nflex:
-    fields += ("mocap_pos", "xipos", "xiquat", "subtree_com", "cdof")
+    fields += BackwardFields.ATTACHMENT_SAVED
   if fk.m.ntendon:
-    fields += ("site_xpos", "geom_xpos", "geom_xquat")
+    fields += BackwardFields.TENDON_SAVED
   if fk.m.nflex:
-    fields += ("flexvert_xpos", "flexnode_xpos")
+    fields += BackwardFields.FLEX_SAVED
   saved = {name: wp.clone(a, requires_grad=False) for name in fields if (a := vars(fk.d_out)[name]).size}
   fk.d_bwd = dataclasses.replace(fk.d_out, **saved)
 
@@ -586,7 +519,7 @@ def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data) -> SavedKinematics:
   for index, state in diff.recorded_states(tape):
     if not isinstance(state, (SavedKinematics, SavedStep)):
       continue
-    if not any(diff.overlaps(vars(state.d_out)[name], vars(d)[name]) for name in JACOBIAN_FIELDS):
+    if not any(diff.overlaps(vars(state.d_out)[name], vars(d)[name]) for name in BackwardFields.KINEMATICS_SAVED):
       continue
     if isinstance(state, SavedStep):
       fk.previous_step = state
@@ -607,6 +540,6 @@ def save_kinematics_outputs(fk: SavedKinematics):
   # Borrow the latest poses. The step VJP needs the old input configuration.
   fk.d_bwd = fk.d_out
   step.replay_poses = True
-  if fk.adjacent and all(vars(step.d_out)[name] is vars(fk.d_out)[name] for name in POSE_FIELDS):
+  if fk.adjacent and all(vars(step.d_out)[name] is vars(fk.d_out)[name] for name in BackwardFields.POSE):
     step.poses_used = False
   fk.previous_step = None

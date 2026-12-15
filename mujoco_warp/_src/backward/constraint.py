@@ -32,6 +32,7 @@ from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
@@ -53,18 +54,6 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": True})
 _MAXCONDIM = 6
 _MAX_PYRAMID_EDGES = 10
-
-# Keep the host-side field order aligned with the residual outputs of
-# _constraint_residual and the arguments of _accum_constraint_params.
-ROW_PARAMETERS = (
-  "jnt_solref",
-  "jnt_solimp",
-  "dof_solref",
-  "dof_solimp",
-  "dof_frictionloss",
-  "eq_solref",
-  "eq_solimp",
-)
 
 
 @cache_kernel
@@ -715,9 +704,9 @@ def _tendon_constraint_backward(m: Model, d: Data, bc: BackwardContext):
 
 def _noncontact_backward(m: Model, d: Data, bc: BackwardContext):
   """Contract limits, joint equalities and friction rows with the implicit multiplier."""
-  params = [vars(m)[name] for name in ROW_PARAMETERS]
+  params = [vars(m)[name] for name in BackwardFields.CONSTRAINT_ROW]
   enabled = tuple(param.requires_grad for param in params)
-  residuals = [vars(bc)["res_" + name] for name in ROW_PARAMETERS]
+  residuals = [vars(bc)["res_" + name] for name in BackwardFields.CONSTRAINT_ROW]
   for residual in residuals:
     if residual is not None:
       residual.zero_()
@@ -2038,7 +2027,7 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
 
 def _flex_contact_backward(m: Model, d: Data, bc: BackwardContext):
   """Accumulates flex-contact residual cotangents at the recorded solver solution."""
-  material_fields = ("geom_friction", *collision_flex_bwd.MATERIAL_FIELDS)
+  material_fields = ("geom_friction", *BackwardFields.FLEX_MATERIAL)
   material_grad = any(getattr(m, name).requires_grad for name in material_fields)
   material_bars = [wp.zeros(d.naconmax, dtype=dtype) if material_grad else None for dtype in (vec5, wp.vec2, vec5, float)]
   wp.launch(

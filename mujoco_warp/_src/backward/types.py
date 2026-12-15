@@ -29,6 +29,106 @@ from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec10
 
 
+class BackwardFields:
+  """Data and Model fields used by the backward rules.
+
+  During forward, a step transfers _COPY fields from d to d_out. The tape keeps
+  _SAVED values available until backward, usually by retaining references to
+  the original arrays. For example, each step keeps its own solved qacc.
+
+  During backward, replay writes recomputed values into _SCRATCH arrays in
+  BackwardContext. _INIT is the subset that must be initialized from d_in
+  before replay because some entries, such as fixed geom poses, are skipped.
+  """
+
+  # A step always copies STATE, but may share USER arrays between d and d_out.
+  # Forward kinematics computes POSE.
+  STATE = ("time", "qpos", "qvel", "act", "qacc_warmstart")
+  USER = ("ctrl", "qfrc_applied", "xfrc_applied", "mocap_pos", "mocap_quat")
+  POSE = ("site_xpos", "xpos", "xquat", "ten_length", "ten_J", "flexvert_xpos", "flexnode_xpos")
+
+  # Carry over values that the forward stages may leave unchanged.
+  STEP_COPY = ("history", "plastic", "flexvert_lambda", "flexvert_conage", "eq_active", "userdata")
+
+  # Preserve these values before a later kinematics call overwrites them.
+  KINEMATICS_SAVED = ("xpos", "xquat", "xanchor", "xaxis")
+
+  # Kinematics leaves the world body and fixed geom poses unchanged.
+  KINEMATICS_INIT = ("xpos", "xquat", "geom_xpos", "geom_xquat")
+  KINEMATICS_SCRATCH = (
+    *KINEMATICS_SAVED,
+    "xipos",
+    "xiquat",
+    "geom_xpos",
+    "geom_xquat",
+    "site_xpos",
+    "site_xquat",
+    "subtree_com",
+    "cinert",
+    "cdof",
+  )
+
+  # Tendon paths and flex vertices use additional attachment poses.
+  ATTACHMENT_SAVED = ("mocap_pos", "xipos", "xiquat", "subtree_com", "cdof")
+  TENDON_SAVED = ("site_xpos", "geom_xpos", "geom_xquat")
+  FLEX_SAVED = ("flexvert_xpos", "flexnode_xpos")
+  TENDON_SCRATCH = ("ten_length", "ten_J", "ten_wrapnum", "ten_wrapadr", "wrap_obj", "wrap_xpos")
+  FLEX_SCRATCH = (
+    "flexnode_xpos",
+    "flexvert_xpos",
+    "flexedge_J",
+    "flexedge_length",
+    "flexedge_velocity",
+    "face_xpos",
+    "face_quat",
+    "flex_hessian_valid",
+  )
+
+  FLEX_MATERIAL = ("flex_friction", "flex_solref", "flex_solimp", "flex_margin")
+  FLEX_SMOOTH = (
+    "flex_stiffness",
+    "flex_bending",
+    "flex_damping",
+    "flex_edgestiffness",
+    "flex_edgedamping",
+    "flexedge_length0",
+  )
+
+  # Keep the argument order of _accum_constraint_params.
+  CONSTRAINT_ROW = (
+    "jnt_solref",
+    "jnt_solimp",
+    "dof_solref",
+    "dof_solimp",
+    "dof_frictionloss",
+    "eq_solref",
+    "eq_solimp",
+  )
+
+  # Sleeping bodies retain the last computed value of skipped stages.
+  SLEEP = (
+    "ntree_awake",
+    "nbody_awake",
+    "nv_awake",
+    "tree_asleep",
+    *KINEMATICS_SCRATCH,
+    "crb",
+    "M",
+    "tree_awake",
+    "body_awake",
+    "body_awake_ind",
+    "dof_awake_ind",
+    "cvel",
+    "cdof_dot",
+    "qfrc_bias",
+    "cacc",
+    "cfrc_int",
+    "nxn_awake_tp_count",
+    "nxn_awake_tp_id",
+    "nxn_awake_tp_prefix",
+  )
+
+
 @dataclasses.dataclass
 class CollisionBackwardContext:
   """Reusable collision feature-recovery and replay workspace.

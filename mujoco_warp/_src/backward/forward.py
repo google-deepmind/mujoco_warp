@@ -31,7 +31,6 @@ from mujoco_warp._src import forward
 from mujoco_warp._src import math
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
-from mujoco_warp._src.backward import collision_flex as collision_flex_bwd
 from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
 from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import io as io_bwd
@@ -41,6 +40,7 @@ from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
+from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.backward.types import ModelInfo
 from mujoco_warp._src.backward.types import SavedIntegration
 from mujoco_warp._src.backward.types import SavedKinematics
@@ -68,6 +68,39 @@ from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import side_stream
 
 wp.set_module_options({"enable_backward": True})
+
+# Differentiable fields registered with diff.py.
+# Flex edge velocities also read qvel.
+FWDKINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
+FWDKINEMATICS_OUT_FIELDS = BackwardFields.POSE
+FWDKINEMATICS_MODEL_FIELDS = ("body_mass", "body_inertia", "body_ipos", "body_iquat")
+
+STEP_IN_FIELDS = ("qpos", "qvel", "act", *BackwardFields.USER, *FWDKINEMATICS_OUT_FIELDS)
+STEP_OUT_FIELDS = (*STEP_IN_FIELDS, "act_dot", "qacc")
+STEP_MODEL_FIELDS = (
+  *FWDKINEMATICS_MODEL_FIELDS,
+  "dof_armature",
+  "dof_damping",
+  "jnt_stiffness",
+  "jnt_stiffnesspoly",
+  "qpos_spring",
+  "tendon_stiffness",
+  "tendon_stiffnesspoly",
+  "tendon_damping",
+  "tendon_dampingpoly",
+  "tendon_lengthspring",
+  "tendon_solref_lim",
+  "tendon_solimp_lim",
+  "tendon_solref_fri",
+  "tendon_solimp_fri",
+  "tendon_frictionloss",
+  *BackwardFields.CONSTRAINT_ROW,
+  "geom_friction",
+  "pair_friction",
+  *BackwardFields.FLEX_SMOOTH,
+  "flex_radius",
+  *BackwardFields.FLEX_MATERIAL,
+)
 
 
 @wp.func
@@ -654,35 +687,6 @@ def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, 
   return ()
 
 
-_STEP_FIELDS = ("qpos", "qvel", "act", *io_bwd.USER_FIELDS)
-_MODEL_FIELDS = (
-  "body_mass",
-  "body_inertia",
-  "body_ipos",
-  "body_iquat",
-  "dof_armature",
-  "dof_damping",
-  "jnt_stiffness",
-  "jnt_stiffnesspoly",
-  "qpos_spring",
-  "tendon_stiffness",
-  "tendon_stiffnesspoly",
-  "tendon_damping",
-  "tendon_dampingpoly",
-  "tendon_lengthspring",
-  "tendon_solref_lim",
-  "tendon_solimp_lim",
-  "tendon_solref_fri",
-  "tendon_solimp_fri",
-  "tendon_frictionloss",
-  *constraint_bwd.ROW_PARAMETERS,
-  "geom_friction",
-  "pair_friction",
-  *smooth_flex_bwd.PARAMETER_FIELDS,
-  *collision_flex_bwd.PARAMETER_FIELDS,
-)
-
-
 @wp.kernel(enable_backward=False)
 def _write_state(
   # In:
@@ -818,7 +822,7 @@ def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = N
       reasons = _step_supported(m, d, d_out)
       if reasons:
         raise NotImplementedError(", ".join(reasons))
-    steps = (io_bwd.save_step_inputs(tape, m, d, d_out, _model_info(m), _MODEL_FIELDS),)
+    steps = (io_bwd.save_step_inputs(tape, m, d, d_out, _model_info(m), STEP_MODEL_FIELDS),)
   return diff.Recording(steps, _step_callbacks, io_bwd.save_step_outputs)
 
 
@@ -836,11 +840,9 @@ def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recordin
 
 @diff.register_backward(
   "fwd_kinematics",
-  # Flex edge velocities also read qvel.
-  in_fields=("qpos", "qvel", "mocap_pos", "mocap_quat"),
-  out_fields=io_bwd.POSE_FIELDS,
-  # Body parameters affect the inertial caches refreshed by forward kinematics.
-  model_fields=("body_mass", "body_inertia", "body_ipos", "body_iquat"),
+  in_fields=FWDKINEMATICS_IN_FIELDS,
+  out_fields=FWDKINEMATICS_OUT_FIELDS,
+  model_fields=FWDKINEMATICS_MODEL_FIELDS,
   supported=_kinematics_supported,
   record=_record_kinematics,
 )
@@ -863,9 +865,9 @@ def fwd_kinematics_backward(fk: SavedKinematics):
 
 @diff.register_backward(
   "step",
-  in_fields=(*_STEP_FIELDS, *io_bwd.POSE_FIELDS),
-  out_fields=(*_STEP_FIELDS, "act_dot", "qacc", *io_bwd.POSE_FIELDS),
-  model_fields=_MODEL_FIELDS,
+  in_fields=STEP_IN_FIELDS,
+  out_fields=STEP_OUT_FIELDS,
+  model_fields=STEP_MODEL_FIELDS,
   supported=_step_supported,
   record=_record_step,
 )
@@ -912,7 +914,7 @@ def step_backward(step: SavedStep):
     bc.res_flexvert_xpos.zero_()
   if step.poses_used:
     _kinematics_backward(m, d_in, d_out, d_bwd, bc, step=True)
-  io_bwd.accumulate_copies(d_in, d_out, io_bwd.USER_FIELDS)
+  io_bwd.accumulate_copies(d_in, d_out, BackwardFields.USER)
 
   if stream is not None:
     wp.wait_stream(stream)
