@@ -410,6 +410,8 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       mjd.qpos[:] = q_arr
       mujoco.mj_forward(mjm, mjd)
       mjwarp.fwd_position(m, d)
+      # fwd_position skips island discovery when all trees are AUTO_NEVER.
+      island.island(m, d)
       if exp_nisland:
         island.compute_island_mapping(m, d)
       self.assertEqual(float(d.cap_beta.numpy()[0, 0]), 0.0)
@@ -457,6 +459,9 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     )
     mujoco.mj_forward(mjm2, mjd2)
     mjwarp.fwd_position(m2, d2)
+    # fwd_position skips island discovery when all trees are AUTO_NEVER.
+    island.island(m2, d2)
+    island.compute_island_mapping(m2, d2)
     self.assertEqual(float(d2.cap_beta.numpy()[0, 0]), 0.0)
     self.assertGreater(float(d2.cap_beta.numpy()[0, 1]), 0.0)
     self.assertEqual(int(d2.nisland.numpy()[0]), mjd2.nisland)
