@@ -5639,6 +5639,7 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
         solimp = solimp_in[conid]
         ref = solref
         pos_aref = pos
+        row_margin = includemargin
 
         if wp.static(IS_ELLIPTIC):
           if dimid > 0:
@@ -5656,7 +5657,9 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
               fri = fri0 * fri0 / (frii * frii)
               invweight_scale *= fri
 
+            # MuJoCo C stores zero position and margin in the friction rows of an elliptic cone
             pos_aref = 0.0
+            row_margin = 0.0
         else:
           if condim > 1:
             friction = friction_in[conid]
@@ -5686,7 +5689,7 @@ def _efc_contact_update(cone_type: types.ConeType, flg_adhesion: bool, is_discre
           invweight,
           solref,
           solimp,
-          includemargin,
+          row_margin,
           Jqvel,
           0.0,
           efc_type,
@@ -5996,10 +5999,13 @@ def _efc_contact_update_flex(
       efcid = efcid0 + dimid
       Jqvel = efc_Jqvel_in[worldid, efcid]
       pos_aref = pos
+      row_margin = includemargin
       row_disableflags = opt_disableflags
       if wp.static(IS_ELLIPTIC):
         if dimid > 0:
+          # MuJoCo C stores zero position and margin in the friction rows of an elliptic cone
           pos_aref = 0.0
+          row_margin = 0.0
           if wp.static(is_discrete):
             row_disableflags = opt_disableflags | DisableBit.REFSAFE
 
@@ -6013,7 +6019,7 @@ def _efc_contact_update_flex(
         invweight,
         solref,
         solimp,
-        includemargin,
+        row_margin,
         Jqvel,
         0.0,
         efc_type,
