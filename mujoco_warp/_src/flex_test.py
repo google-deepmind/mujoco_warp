@@ -108,6 +108,34 @@ def _has_c_1d_elem_analytic() -> bool:
   return has_analytic
 
 
+# TODO(team): remove once mujoco >= 4.2.0 is required.
+@functools.cache
+def _has_c_tri_tri() -> bool:
+  """Returns True when linked MuJoCo C uses analytic 2D triangle-triangle narrowphase."""
+  # Parallel edge over face: analytic returns the clipped midpoint y=0.025, whereas GJK/EPA
+  # returns an arbitrary endpoint or vertex on [0, 0.05].
+  mjm = mujoco.MjModel.from_xml_string("""
+    <mujoco>
+      <worldbody>
+        <flexcomp name="a" type="direct" dim="2" radius="0.004" mass="1"
+                  point="0 0 0  0.1 0 0  0.05 0.1 0" element="0 1 2">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="b" type="direct" dim="2" radius="0.004" mass="1"
+                  point="0.05 -0.05 0.003  0.05 0.05 0.003  0.05 0 0.08" element="0 1 2">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+  """)
+  mjd = mujoco.MjData(mjm)
+  _run_c_flex_collision(mjm, mjd)
+  has_analytic = mjd.ncon == 1 and abs(float(mjd.contact[0].pos[1]) - 0.025) < 1e-4
+  if util_pkg.check_version("mujoco>=4.2.0"):
+    assert has_analytic, "Expected MuJoCo >= 4.2.0 to use analytic 2D triangle-triangle narrowphase"
+  return has_analytic
+
+
 def _free_bodies_xml(bodies: tuple[tuple[str, str], ...]) -> str:
   """Formats properly indented free-joint inertial bodies for flex-attachment tests."""
   return "\n".join(
@@ -7009,6 +7037,147 @@ class FlexContactParityTest(parameterized.TestCase):
     w_contacts = self._get_sorted_contacts(d, int(d.nacon.numpy()[0]), world_idx=0, is_warp=True)
     m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
     self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
+
+  @parameterized.parameters(1, 2)
+  def test_contact_2d_flex_triangle_triangle(self, nworld):
+    """Test analytic 2D triangle-triangle contacts across VF, EE, coplanar, and fallback cases."""
+    if not _has_c_tri_tri():
+      self.skipTest("Installed mujoco wheel predates analytic 2D triangle-triangle narrowphase")
+
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <!-- 1. Separated vertex-face with margin -->
+          <flexcomp name="t1" type="direct" dim="2" radius="0.004" mass="1"
+                    point="0 0 0  0.1 0 0  0 0.1 0" element="0 1 2">
+            <contact selfcollide="none" margin="0.002"/>
+          </flexcomp>
+          <flexcomp name="t2" type="direct" dim="2" radius="0.005" mass="1"
+                    point="0.03 0.03 0.006  0.03 0.08 0.05  0.08 0.03 0.05" element="0 1 2">
+            <contact selfcollide="none" margin="0.002"/>
+          </flexcomp>
+          <!-- 2. True skew edge-edge crossing -->
+          <flexcomp name="t3" type="direct" dim="2" radius="0.004" mass="1"
+                    point="0.3 0 0  0.4 0 0  0.35 0 -0.08" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t4" type="direct" dim="2" radius="0.004" mass="1"
+                    point="0.35 -0.05 0.003  0.35 0.05 0.003  0.35 0 0.08" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <!-- 3. Parallel edge over face -->
+          <flexcomp name="t5" type="direct" dim="2" radius="0.004" mass="1"
+                    point="0.6 0 0  0.7 0 0  0.65 0.1 0" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t6" type="direct" dim="2" radius="0.004" mass="1"
+                    point="0.65 -0.05 0.003  0.65 0.05 0.003  0.65 0 0.08" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <!-- 4. Coplanar separated -->
+          <flexcomp name="t7" type="direct" dim="2" radius="0.004" mass="1"
+                    point="0.9 0 0  1.0 0 0  0.95 0.1 0" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="t8" type="direct" dim="2" radius="0.004" mass="1"
+                    point="1.003 -0.05 0  1.003 0.05 0  1.1 0 0" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <!-- 5. Miss outside margin (ncon == 0) -->
+          <flexcomp name="t9" type="direct" dim="2" radius="0.004" mass="1"
+                    point="1.3 0 0  1.4 0 0  1.3 0.1 0" element="0 1 2">
+            <contact selfcollide="none" margin="0.001"/>
+          </flexcomp>
+          <flexcomp name="t10" type="direct" dim="2" radius="0.004" mass="1"
+                    point="1.33 0.03 0.02  1.33 0.08 0.08  1.38 0.03 0.08" element="0 1 2">
+            <contact selfcollide="none" margin="0.001"/>
+          </flexcomp>
+          <!-- 6. 2D flex self-collision (two disjoint overlapping triangles in one flex) -->
+          <flexcomp name="self2d" type="direct" dim="2" radius="0.005" mass="1"
+                    point="1.6 0 0  1.7 0 0  1.6 0.1 0
+                           1.63 0.03 0.004  1.63 0.08 0.05  1.68 0.03 0.05"
+                    element="0 1 2  3 4 5">
+            <contact selfcollide="bvh"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      # Shift vertex 0 of t2 deeper in world 1.
+      qpos[1, 11] -= 0.012
+      d.qpos.assign(qpos)
+
+    d.nacon.fill_(-1)
+    for arr in (d.contact.dist, d.contact.pos, d.contact.frame, d.contact.includemargin):
+      arr.fill_(wp.inf)
+    for arr in (d.contact.geom, d.contact.flex, d.contact.elem, d.contact.vert, d.contact.worldid):
+      arr.fill_(-1)
+
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, nworld * 5)
+
+    w_contacts_all = []
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_flex(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      self.assertEqual(mjd.ncon, 5)
+
+      w_contacts = self._get_sorted_contacts(d, nacon, world_idx=w, is_warp=True)
+      m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+      self._assert_contact_parity(w_contacts, m_contacts)
+      w_contacts_all.append(w_contacts)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose([c["dist"] for c in w_contacts_all[0]], [c["dist"] for c in w_contacts_all[1]]))
+
+    # Degenerate (collinear) triangle falls back cleanly through _flex_narrowphase to CCD
+    # (CCD itself has O(sqrt(tol/r)) normal error on rounded caps, so check dist/pos/normal).
+    mjm_d, mjd_d, m_d, d_d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="deg1" type="direct" dim="2" radius="0.005" mass="1"
+                    point="0 0 0  0.1 0 0.02  0.05 0 0.01" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="deg2" type="direct" dim="2" radius="0.005" mass="1"
+                    point="-0.05 -0.05 -0.004  0.1 -0.05 -0.004  0.05 0.05 -0.004" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    d_d.nacon.fill_(-1)
+    for arr in (d_d.contact.dist, d_d.contact.pos, d_d.contact.frame, d_d.contact.includemargin):
+      arr.fill_(wp.inf)
+    for arr in (d_d.contact.geom, d_d.contact.flex, d_d.contact.elem, d_d.contact.vert, d_d.contact.worldid):
+      arr.fill_(-1)
+    mjw.kinematics(m_d, d_d)
+    mjw.flex(m_d, d_d)
+    mjw.collision(m_d, d_d)
+    nacon_d = int(d_d.nacon.numpy()[0])
+    self.assertEqual(nacon_d, nworld)
+    _run_c_flex_collision(mjm_d, mjd_d)
+    self.assertEqual(mjd_d.ncon, 1)
+    for w in range(nworld):
+      wc = self._get_sorted_contacts(d_d, nacon_d, world_idx=w, is_warp=True)[0]
+      mc = self._get_sorted_contacts(mjd_d, mjd_d.ncon, is_warp=False)[0]
+      np.testing.assert_allclose(wc["dist"], mc["dist"], atol=1e-4)
+      np.testing.assert_allclose(wc["pos"], mc["pos"], atol=1e-3)
+      np.testing.assert_allclose(wc["frame"][0], mc["frame"][0], atol=1e-2)
 
   @parameterized.parameters(1, 2)
   def test_contact_3d_flex_flat_tetrahedron(self, nworld):
