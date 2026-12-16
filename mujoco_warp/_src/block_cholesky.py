@@ -24,11 +24,11 @@ def solve_search_sums(grad: float, solution: float):
 
 
 @lru_cache(maxsize=None)
-def create_newton_tile_func(tile_size: int, keep_opposite: bool = False):
+def create_newton_tile_func(tile_size: int):
   """Newton direction from H factored as one tile: search = -H^-1 grad, and solve_search_sums.
 
   H is the tile at row row0 of h; grad and search are at offset (the store drops the entries past
-  search's end). keep_opposite: leave the factor's lower triangle as it is (Warp >= 1.21).
+  search's end).
   """
 
   @wp.func
@@ -42,12 +42,7 @@ def create_newton_tile_func(tile_size: int, keep_opposite: bool = False):
     search_out: wp.array[float],
   ) -> wp.vec2:
     mat_tile = wp.tile_load(h, shape=(tile_size, tile_size), offset=(row0, 0))
-    if wp.static(keep_opposite):
-      # Zeroing the lower triangle costs an unrolled pass over the tile, which the megakernel
-      # would also hoist out of its iterations and spill.
-      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
-    else:
-      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
     input_tile = wp.tile_load(grad, shape=tile_size, offset=offset)
     output_tile = wp.tile_cholesky_solve(mat_tile, input_tile, fill_mode="upper")
     wp.tile_store(search_out, wp.tile_map(wp.mul, output_tile, -1.0), offset=offset)
@@ -108,7 +103,7 @@ def create_blocked_cholesky_factorize_solve_func(block_size: int, matrix_size_st
         y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
         wp.tile_matmul(wp.tile_transpose(U_block), y_block, rhs_view, alpha=-1.0)
 
-      wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper")
+      wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper", zero_opposite=False)
       wp.tile_store(U, A_kk_tile, offset=(k, k), bounds_check=False, aligned=True)
 
       wp.tile_lower_solve_inplace(wp.tile_transpose(A_kk_tile), rhs_view)
@@ -207,7 +202,7 @@ def _create_blocked_cholesky_augmented_factorize_solve_func(
         )
         wp.tile_matmul(wp.tile_transpose(U_block), U_block, A_kk_tile, alpha=-1.0)
 
-      wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper")
+      wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper", zero_opposite=False)
       diagonal_border = wp.tile_view(A_kk_tile, shape=(border_size, 1), offset=(0, border_size))
       if end == matrix_size:
         wp.tile_assign(rhs_tile, diagonal_border, offset=(k, 0))
@@ -455,7 +450,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
             y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
             wp.tile_matmul(R_kj_tile, y_block, rhs_view, alpha=-1.0)
 
-        wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper")
+        wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper", zero_opposite=False)
         wp.tile_store(U_out, A_kk_tile, offset=(k, k), bounds_check=False, aligned=True)
 
         wp.tile_lower_solve_inplace(wp.tile_transpose(A_kk_tile), rhs_view)

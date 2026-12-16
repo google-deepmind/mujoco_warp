@@ -20,7 +20,6 @@ import warp as wp
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_flex
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_geom
 from mujoco_warp._src.collision_core import Geom
@@ -77,18 +76,15 @@ _FLEX_DEDUP_VERT_NORMAL_COS: float = 0.9
 _INF_VERT: int = 2147483647
 
 _vec_bvh_stack = wp.types.vector(length=_FLEX_BVH_STACK_SIZE, dtype=int)
-# TODO(team): remove version check once warp-lang >= 1.19 is required.
-_CAPTURE_IF_SORT_SUPPORTED = util_pkg.check_version("warp-lang>=1.19", installed=wp.__version__)
 
 
-def _can_capture_if(m: Model, cond: wp.array, requires_sort: bool = False) -> bool:
+def _can_capture_if(m: Model, cond: wp.array) -> bool:
   """Whether wp.capture_if should emit a CUDA conditional graph node (skipping eager host syncs)."""
   return (
     bool(m.opt.graph_conditional)
     and cond.device.is_cuda
     # Mirror wp.capture_if's lookup to avoid its eager readback on external/forked captures.
     and cond.device.captures.get(cond.device.stream) is not None
-    and (not requires_sort or _CAPTURE_IF_SORT_SUPPORTED)
   )
 
 
@@ -4834,7 +4830,7 @@ def _filter_and_write_contacts(
   """Deduplicates candidates, optionally applies FPS filtering, and writes contacts to d.contact."""
   claim_win = vert_claim_win if vert_claim_win is not None else wp.empty(1, dtype=wp.uint64)
   claim_slot = cand_claim_slot if cand_claim_slot is not None else wp.empty(1, dtype=int)
-  if _can_capture_if(m, ws.ncand, requires_sort=True):
+  if _can_capture_if(m, ws.ncand):
     wp.capture_if(
       ws.ncand,
       on_true=_filter_and_write_contacts_body,
