@@ -31,6 +31,7 @@ from mujoco_warp import ConeType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import island
+from mujoco_warp._src import island_solver
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
@@ -3317,6 +3318,42 @@ class SolverTest(parameterized.TestCase):
     self.assertTrue(np.isfinite(qacc).all())
     if jacobian == mujoco.mjtJacobian.mjJAC_DENSE:
       _assert_eq(qacc, mjd.qacc, "qacc", tol=1e-3)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_pyramidal_rank_deficient_island(self):
+    """Check the on-chip pivot floor when two spheres slide along their line of contact."""
+    # Keep this two-DOF problem on the island solver. The four rows have the same two nonzero
+    # entries up to sign, so J'DJ can round away the unit masses and leave a zero second pivot.
+    self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <default><geom type="sphere" size=".05" mass="1" friction="3e-4 0 0"/></default>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="0 0 1"/>
+            <geom/>
+          </body>
+          <body pos="0 0 .099">
+            <joint type="slide" axis="0 0 1"/>
+            <geom/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    d.qacc_warmstart.zero_()
+    d.qacc.fill_(wp.inf)
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d)
+    wp.capture_launch(capture.graph)
+
+    self.assertTrue(island.rows_in_island_order(d))
+    self.assertTrue(island_solver._onchip_groups(m, d))
+    self.assertEqual(island.group_buffers(m, d).group_nv.numpy()[0, 0], 2)
+    self.assertEqual(d.nefc.numpy()[0], 4)
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc", tol=1e-5)
 
   def test_elliptic_rank_deficient_hessian_island(self):
     """Tests that rank-deficient elliptic-cone island groups give a finite qacc."""
