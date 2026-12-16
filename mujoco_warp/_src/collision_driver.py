@@ -40,6 +40,7 @@ from mujoco_warp._src.collision_speculative import speculative_narrowphase
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_tri_index
 from mujoco_warp._src.math import upper_trid_index
+from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import BroadphaseFilter
@@ -1664,9 +1665,10 @@ def _sensor_collision_counts(m: Model, convex_pairs: list[tuple[GeomType, GeomTy
         # (a body-specified sensor can pair a height field), whatever DisableBit.MULTICCD says
         multicontact = multiccd or g1 == GeomType.HFIELD or (g1, g2) == (GeomType.BOX, GeomType.BOX)
         max_con += count * (4 if multicontact else 1)
-      elif GeomType.SDF in (g1, g2):
+      elif GeomType.SDF in (g1, g2) and g1 != GeomType.HFIELD:
+        # the SDF narrowphase emits up to MJ_MAXCONPAIR contacts per pair and skips height fields
         has_sdf = True
-        max_con += count * m.opt.sdf_initpoints
+        max_con += count * MJ_MAXCONPAIR
   return max_con, ccd_count, has_sdf
 
 
@@ -1762,7 +1764,7 @@ def prepare_sensor_collision(m: Model, d: Data) -> Optional[tuple[Model, Data, C
   ctx = create_collision_context(nsensor_con)
   prepare_convex_context(m_sensor, d_sensor, ctx, convex_pairs)
   if has_sensor_sdf:
-    prepare_sdf_context(d_sensor, ctx)
+    prepare_sdf_context(m_sensor, d_sensor, ctx)
   return m_sensor, d_sensor, ctx
 
 

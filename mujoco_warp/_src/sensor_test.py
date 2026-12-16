@@ -26,8 +26,10 @@ from mujoco_warp import BroadphaseType
 from mujoco_warp import DisableBit
 from mujoco_warp import EnableBit
 from mujoco_warp import test_data
+from mujoco_warp._src import collision_driver
 from mujoco_warp._src import sort
 from mujoco_warp._src import util_pkg
+from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import ConeType
 from mujoco_warp._src.types import ContactType
 from mujoco_warp._src.types import DeterminismType
@@ -1620,6 +1622,34 @@ class SensorTest(parameterized.TestCase):
       overrides={"opt.disableflags": DisableBit.CONTACT | DisableBit.MULTICCD},
       nconmax=0,
     )
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+    self.assertEqual(d.nacon.numpy()[0], 0)
+
+  def test_sensor_collision_contacts_disabled_sdf_capacity(self):
+    """SDF sensor pairs reserve MJ_MAXCONPAIR contacts, whatever opt.sdf_initpoints says."""
+    xml = """
+    <mujoco>
+      <option sdf_initpoints="1"/>
+      <asset>
+        <mesh name="cube" vertex="1 1 1 1 1 -1 1 -1 1 1 -1 -1 -1 1 1 -1 1 -1 -1 -1 1 -1 -1 -1" scale=".1 .1 .1"/>
+      </asset>
+      <worldbody>
+        <geom name="sdf0" type="sdf" mesh="cube"/>
+        <body name="sdf1" pos="0 .05 .15" euler="35 20 10">
+          <freejoint/>
+          <geom name="sdf1" type="sdf" mesh="cube"/>
+        </body>
+      </worldbody>
+      <sensor>
+        <distance geom1="sdf0" geom2="sdf1" cutoff="2"/>
+      </sensor>
+    </mujoco>
+    """
+    _, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.disableflags": DisableBit.CONTACT}, nworld=2, nconmax=0)
+    _, d_sensor, _ = collision_driver.prepare_sensor_collision(m, d)
+    self.assertEqual(d_sensor.naconmax, d.nworld * MJ_MAXCONPAIR)
     d.sensordata.fill_(wp.inf)
     mjw.forward(m, d)
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
