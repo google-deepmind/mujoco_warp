@@ -30,6 +30,8 @@ from pathlib import Path
 
 log = logging.getLogger("mjwarp-benchmarks")
 
+DIFF_FLAGS = ("diff", "diff_steps", "diff_world", "atol", "rtol")
+
 
 def git(*args, cwd: Path | str | None = None, check: bool = True):
   """Run a git command, returning CompletedProcess."""
@@ -46,6 +48,23 @@ def uv_run(*args, cwd: Path | str | None = None):
   """Run a uv command, returning CompletedProcess."""
   log.info("Command: uv run %s", " ".join(str(a) for a in args))
   return subprocess.run(("uv", "run") + tuple(args), cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def benchmark_outputs(cmd: list[str], cwd: Path | str) -> list[str]:
+  """Run forward timing first and optional adjoint diagnostics in a separate process."""
+  forward = [arg for arg in cmd if not (arg.startswith("--") and arg[2:].partition("=")[0] in DIFF_FLAGS)]
+  outputs = [uv_run(*forward, cwd=cwd).stdout]
+  if any(arg.startswith("--diff=") for arg in cmd):
+    try:
+      result = uv_run("benchmarks/run.py", "--diff_worker", *cmd[1:], cwd=cwd)
+    except subprocess.CalledProcessError as error:
+      # Keep diagnostics from a failed comparison in both the CLI and the nightly log.
+      if error.returncode != 1 or "diff.failed" not in (error.stdout or ""):
+        raise
+      outputs.append(error.stdout)
+    else:
+      outputs.append(result.stdout)
+  return outputs
 
 
 def clone_if_needed(uri: str, prefix: str) -> str:

@@ -45,7 +45,7 @@ from mujoco_warp._src.types import OverflowType
 _FUNCS = {
   n: f
   for n, f in inspect.getmembers(mjw, inspect.isfunction)
-  if inspect.signature(f).parameters.keys() == {"m", "d"} or inspect.signature(f).parameters.keys() == {"m", "d", "rc"}
+  if inspect.signature(f).parameters.keys() - {"d_out"} in ({"m", "d"}, {"m", "d", "rc"})
 }
 
 _FUNCTION = flags.DEFINE_enum("function", "step", _FUNCS.keys(), "the function to benchmark")
