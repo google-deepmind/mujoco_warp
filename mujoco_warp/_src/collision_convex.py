@@ -23,6 +23,7 @@ from mujoco_warp._src.collision_core import allocate_multiccd_scratch
 from mujoco_warp._src.collision_core import contact_margin_gap
 from mujoco_warp._src.collision_core import contact_material_params
 from mujoco_warp._src.collision_core import contact_params
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import make_gjk_geom
@@ -40,7 +41,6 @@ from mujoco_warp._src.math import make_frame
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import Data
@@ -2755,7 +2755,7 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   ctx.epa_face = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
   ctx.epa_pr = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3)
   ctx.epa_norm2 = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
-  ctx.epa_horizon = wp.empty(shape=(nrow, MJ_MAX_EPAHORIZON), dtype=int)
+  ctx.epa_horizon = wp.empty(shape=(nrow, epa_horizon_size(epa_iterations)), dtype=int)
   allocate_multiccd_scratch(ctx, nrow, npolygonmax, nmeshdegmax)
   convex_types = _active_convex_pair_types(m, collision_table)
   use_packed, use_split = _ccd_mode(m, d, convex_types)

@@ -800,10 +800,11 @@ class CollisionTest(parameterized.TestCase):
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
     # Match the production pure BOX-BOX cache key to reuse the already-compiled kernel.
+    block_dim = types.BlockDim().convex_ccd
     warn_overflow = int(types.OverflowType.ALL)
-    kernel = collision_convex.ccd_kernel_builder(
-      35, 16, True, block_dim, warn_overflow, ((GeomType.BOX.value, GeomType.BOX.value, 0),), False
-    )
+    box = GeomType.BOX.value
+    pair_types = ((box, box, upper_trid_index(len(GeomType), box, box)),)
+    kernel = collision_convex.ccd_kernel_builder(35, 16, True, block_dim, warn_overflow, pair_types, False, False)
     collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
@@ -4342,6 +4343,39 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(contacts[3], cpu_dist, rtol=rtol, atol=atol)
     np.testing.assert_allclose(contacts[4], cpu_pos, rtol=rtol, atol=atol)
     np.testing.assert_allclose(contacts[5], cpu_normal, rtol=rtol, atol=atol)
+
+  @parameterized.parameters(1, 2)
+  def test_ellipsoid_epa_horizon(self, nworld):
+    """EPA retains contacts when small ellipsoids require a larger horizon."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_iterations="128" ccd_tolerance="1e-10"/>
+        <worldbody>
+          <geom type="ellipsoid" size=".0011 .001 .0015"/>
+          <body pos=".0007 .0004 .0005">
+            <freejoint/>
+            <geom type="ellipsoid" size=".001 .00125 .0009" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      qpos[1, :3] = [0.0008, 0.0007, 0.0005]
+    expected = []
+    for q in qpos:
+      mjd.qpos[:] = q
+      mujoco.mj_forward(mjm, mjd)
+      self.assertEqual(mjd.ncon, 1)
+      expected.append(mjd.contact[0].dist)
+
+    contacts = self._run_warp_collision(m, d, prepare_collision_context(m, d), qpos)
+    self.assertFalse(np.any(d.overflow.numpy() & int(types.OverflowType.EPA_HORIZON)))
+    np.testing.assert_array_equal(contacts[1], np.arange(nworld))
+    np.testing.assert_allclose(contacts[3], expected, rtol=1e-5, atol=1e-8)
 
   @parameterized.product(nworld=(1, 2), nconmax=(16, 128))
   def test_bucketed_convex_ccd_context_reuse(self, nworld, nconmax):
