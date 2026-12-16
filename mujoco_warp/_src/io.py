@@ -1412,10 +1412,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_reducible_flex_pair = bool(
     np.sum(flex_reducible) >= 2
     or np.any(
-      flex_reducible
-      & (mjm.flex_rigid == 0)
-      & (mjm.flex_selfcollide != 0)
-      & ((mjm.flex_contype & mjm.flex_conaffinity) != 0)
+      flex_reducible & (mjm.flex_rigid == 0) & (mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0)
     )
   )
   m.max_flex_dim = int(np.max(mjm.flex_dim)) if mjm.nflex > 0 else 0

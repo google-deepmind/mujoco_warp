@@ -3235,16 +3235,13 @@ class FlexCollisionTest(parameterized.TestCase):
           <contact selfcollide="none" contype="1" conaffinity="1"/>
         </flexcomp>"""
       if mode == "rigid":
-        return (
-          f'<body name="b_{name}"><freejoint/>'
-          f'<inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>{body}</body>'
-        )
+        return f'<body name="b_{name}"><freejoint/><inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>{body}</body>'
       return body
 
     z2 = 0.055 if mode1 == "trilinear" else 0.01
     xml = (
       '<mujoco><option integrator="discrete"/><worldbody>'
-      f'{_flex_xml("f1", mode1, 0)}{_flex_xml("f2", mode2, z2)}'
+      f"{_flex_xml('f1', mode1, 0)}{_flex_xml('f2', mode2, z2)}"
       "</worldbody></mujoco>"
     )
     mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=4000)
@@ -3289,10 +3286,10 @@ class FlexCollisionTest(parameterized.TestCase):
     ("deformable_nw2", "deformable", 2),
   )
   def test_flex_selfcollide_fps_capping(self, mode, nworld):
-    """Test self-collision FPS capping matches C flexReducible (cap reducible shell, not vertex cloth)."""
+    """Test self-collision FPS capping matches C flexReducible."""
     if mode == "trilinear_shell":
       # TODO(team): remove once mujoco >= 4.1.1 is required.
-      if not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"):
+      if not util_pkg.check_version("mujoco>=4.1.1"):
         self.skipTest("Requires MuJoCo >= 4.1.1")
       xml = """
       <mujoco>
@@ -3319,7 +3316,8 @@ class FlexCollisionTest(parameterized.TestCase):
       </mujoco>
       """
     mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=4000)
-    # Flatten along z to 5 mm (w=0) / 7 mm (w=1) (< 2*radius=20 mm) so >MJ_MAXCONPAIR self-contacts form.
+    # Flatten along z to 5 mm (w=0) / 7 mm (w=1) (< 2*radius=20 mm) so >MJ_MAXCONPAIR
+    # self-contacts form.
     qpos = d.qpos.numpy()
     body_ids = np.unique(mjm.flex_nodebodyid if mode == "trilinear_shell" else mjm.flex_vertbodyid)
     body_ids = body_ids[(body_ids >= 0) & (mjm.body_jntnum[body_ids] > 0)]
@@ -3362,7 +3360,7 @@ class FlexCollisionTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_flex_3d_geom_fps_capping(self, nworld):
-    """Test that reducible (trilinear) 3D flex-geom contacts are capped at MJ_MAXCONPAIR per geom-flex pair."""
+    """Test reducible 3D flex-geom contacts are capped at MJ_MAXCONPAIR per geom-flex pair."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -3408,7 +3406,7 @@ class FlexCollisionTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_flex_geom_fps_mixed_dims(self, nworld):
-    """Test that non-reducible 1D/2D/3D flex-geom stay uncapped while rigid/interpolated flexes cap at MJ_MAXCONPAIR."""
+    """Test non-reducible flex-geom stay uncapped while reducible flexes cap at MJ_MAXCONPAIR."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -3480,7 +3478,7 @@ class FlexCollisionTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_flex_1d_flex_flex_fps_capping(self, nworld):
-    """Test that non-reducible 1D flex-flex contacts are not capped at MJ_MAXCONPAIR (matches C flexReducible)."""
+    """Test non-reducible 1D flex-flex contacts are not capped at MJ_MAXCONPAIR."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -6322,7 +6320,7 @@ class FlexContactParityTest(parameterized.TestCase):
       self.assertTrue(np.any(worldids == w))
 
   def test_flex_num_groups_zero_on_empty_pass(self):
-    """Test that flex_num_groups is reset to 0 when no candidate contacts exist (and unallocated if non-reducible)."""
+    """Test flex_num_groups resets to 0 on empty pass (and is unallocated if non-reducible)."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -6958,10 +6956,7 @@ class FlexContactParityTest(parameterized.TestCase):
     self.assertTrue(np.all(d.overflow.numpy() == 0))
     _run_c_flex_collision(mjm, mjd)
     self.assertGreaterEqual(mjd.ncon, 2)
-    diag_contacts = [
-      c for c in mjd.contact[: mjd.ncon]
-      if abs(c.pos[0] - 0.05) < 1e-3 and abs(c.pos[1] - 0.05) < 1e-3
-    ]
+    diag_contacts = [c for c in mjd.contact[: mjd.ncon] if abs(c.pos[0] - 0.05) < 1e-3 and abs(c.pos[1] - 0.05) < 1e-3]
     self.assertTrue(diag_contacts)
     w_contacts = self._get_sorted_contacts(d, int(d.nacon.numpy()[0]), world_idx=0, is_warp=True)
     m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)

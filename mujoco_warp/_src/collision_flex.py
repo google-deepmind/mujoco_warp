@@ -4679,7 +4679,8 @@ def _parallel_fps(canonical_ties: bool):
     g_start = bounds[0]
     g_end = bounds[1]
 
-    # skip FPS capping unless the flex (or both flexes for flex-flex) is reducible (matches C flexReducible)
+    # skip FPS capping unless the flex (or both flexes for flex-flex) is reducible
+    # (matches C flexReducible)
     first_cand = sort_val[g_start]
     f1 = cand_flex[first_cand][1]
     if cand_geom[first_cand][0] >= 0:

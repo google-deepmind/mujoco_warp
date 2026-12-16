@@ -2264,6 +2264,8 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(d.contact.pos.numpy()[order], mjd.contact.pos[mj_order], atol=1e-5)
     np.testing.assert_allclose(d.contact.frame.numpy()[order, 0], mjd.contact.frame[mj_order, :3], atol=1e-4)
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(
     ("box_mesh", 'type="box" size=".02 .015 .01"'),
     ("mesh_mesh", 'type="mesh" mesh="box"'),
