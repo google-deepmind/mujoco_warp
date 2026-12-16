@@ -5407,6 +5407,17 @@ class SolverSleepTest(parameterized.TestCase):
       np.testing.assert_array_equal(d.efc.force.numpy()[w, :n], force[w, :n])
     np.testing.assert_array_equal(d.solver_niter.numpy(), niter)
 
+    # with no tile marked, every column keeps its factor and H is not read
+    ctx.done.zero_()
+    solver._update_gradient(m, d, ctx)
+    search = ctx.search.numpy()
+    ctx.h.fill_(float("nan"))
+    ctx.quad_changed_count.fill_(1)
+    ctx.state_changed_count.fill_(1)
+    ctx.search.fill_(wp.inf)
+    solver._cholesky_factorize_solve(m, d, ctx, skip_unchanged=True)
+    np.testing.assert_array_equal(ctx.search.numpy(), search)
+
   def test_newton_sparse_tiles_multiblock_shared_threadblocks(self):
     """One threadblock taking a whole panel solves like one threadblock per tile."""
     bodies = self._free_spheres_xml(86, cols=10, spacing=0.25, low_ids=(0, 40))

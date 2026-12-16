@@ -4970,17 +4970,17 @@ def _update_gradient_h_incremental_sparse(
   ):
     worldid, slot, lane = wp.tid()
     if wp.static(MARK_TILE > 0):
-      if lane == 0:
-        for change_idx in range(slot, quad_changed_count_in[worldid], slots_per_world):
-          efcid = quad_changed_ids_in[worldid, change_idx]
-          rowadr = efc_J_rowadr_in[worldid, efcid]
-          mask = wp.uint64(0)
-          for i in range(efc_J_rownnz_in[worldid, efcid]):
-            col = efc_J_colind_in[worldid, 0, rowadr + i]
-            if wp.static(PERMUTED):
-              col = h_perm[col]
-            mask = mask | (wp.uint64(1) << wp.uint64(col // wp.static(MARK_TILE)))
-          wp.atomic_or(ctx_h_dirty_out, worldid, 0, mask)  # kernel_analyzer: ignore[atomic]
+      mask = wp.uint64(0)
+      for change_idx in range(slot, quad_changed_count_in[worldid], slots_per_world):
+        efcid = quad_changed_ids_in[worldid, change_idx]
+        rowadr = efc_J_rowadr_in[worldid, efcid]
+        for i in range(lane, efc_J_rownnz_in[worldid, efcid], wp.static(JTDAJ_THREADS_PER_GROUP)):
+          col = efc_J_colind_in[worldid, 0, rowadr + i]
+          if wp.static(PERMUTED):
+            col = h_perm[col]
+          mask = mask | (wp.uint64(1) << wp.uint64(col // wp.static(MARK_TILE)))
+      if mask != wp.uint64(0):
+        wp.atomic_or(ctx_h_dirty_out, worldid, 0, mask)  # kernel_analyzer: ignore[atomic]
     update_gradient_h_incremental_sparse_fn(
       h_perm,
       efc_J_rownnz_in,
@@ -7200,7 +7200,6 @@ def _propagate_h_dirty(
   ctx_done_in: wp.array[bool],
   quad_changed_count_in: wp.array[int],
   row_mask_in: wp.array3d[wp.uint64],
-  ntiles: int,
   # Out:
   ctx_h_dirty_out: wp.array2d[wp.uint64],
 ):
@@ -7209,6 +7208,7 @@ def _propagate_h_dirty(
   if ctx_done_in[worldid] or quad_changed_count_in[worldid] == 0:
     return
   dirty = ctx_h_dirty_out[worldid, 0]
+  ntiles = row_mask_in.shape[1]
   for tk_rev in range(ntiles):
     tk = ntiles - 1 - tk_rev
     bit = wp.uint64(1) << wp.uint64(tk)
@@ -7450,7 +7450,7 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
   ntiles = m.nv_pad // m.M_tile_size
   partial = skip_unchanged and h_dirty is not None
   if partial:
-    wp.launch(_propagate_h_dirty, dim=d.nworld, inputs=[done, quad_changed, h_row_mask, ntiles], outputs=[h_dirty])
+    wp.launch(_propagate_h_dirty, dim=d.nworld, inputs=[done, quad_changed, h_row_mask], outputs=[h_dirty])
   col_k = _cholesky_sparse_column(m.M_tile_size, skip_unchanged, skip_noflip, partial)
   # Threadblocks that find no tile still cost a launch slot, so high nworld gets few per world.
   max_groups = max(1, _CHOLESKY_MULTIBLOCK_THREADBLOCKS // d.nworld)
