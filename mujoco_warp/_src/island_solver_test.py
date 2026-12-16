@@ -1427,15 +1427,15 @@ class IslandSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
   @parameterized.parameters(
-    (True, None, False, ConeType.PYRAMIDAL),
-    (True, 4096, True, ConeType.PYRAMIDAL),
-    (False, None, True, ConeType.PYRAMIDAL),
-    (False, 4096, False, ConeType.PYRAMIDAL),
-    (True, None, True, ConeType.ELLIPTIC),
-    (True, 2048, False, ConeType.ELLIPTIC),
+    (True, None, False, ConeType.PYRAMIDAL, False),
+    (True, 4096, True, ConeType.PYRAMIDAL, False),
+    (False, None, True, ConeType.PYRAMIDAL, False),
+    (False, 4096, False, ConeType.PYRAMIDAL, False),
+    (True, None, True, ConeType.ELLIPTIC, False),
+    (True, 2048, False, ConeType.ELLIPTIC, True),
   )
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
-  def test_onchip_groups(self, dense, shared_bytes, one_block, cone):
+  def test_onchip_groups(self, dense, shared_bytes, one_block, cone, graph):
     """Groups solved on-chip solve as in the island megakernel.
 
     Pyramidal cones: the groups of up to 48 DOFs; elliptic cones: those with dense rows.
@@ -1444,6 +1444,8 @@ class IslandSolverTest(parameterized.TestCase):
     global memory.
     one_block: one block solves every group of a kernel, one after the other, and the worlds'
     Jacobians start off a 16-byte boundary.
+    graph: the solve on-chip is a captured graph, in which the megakernels run beside the on-chip
+    kernels on a second stream.
     """
     elliptic = cone == ConeType.ELLIPTIC
     mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
@@ -1457,10 +1459,14 @@ class IslandSolverTest(parameterized.TestCase):
       d.qpos.assign(qpos)
       d.qvel.assign(qvel)
       d.qacc_warmstart.zero_()
-      for out in (d.qacc, d.qfrc_constraint, d.efc.Ma, d.efc.force):
-        out.fill_(wp.inf)
-      d.solver_niter.fill_(-1)
-      d.efc.state.fill_(-1)
+
+      def prefill(d=d):
+        for out in (d.qacc, d.qfrc_constraint, d.efc.Ma, d.efc.force):
+          out.fill_(wp.inf)
+        d.solver_niter.fill_(-1)
+        d.efc.state.fill_(-1)
+
+      prefill()
       with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(island, "_DENSE", dense))
         if not onchip:
@@ -1477,6 +1483,13 @@ class IslandSolverTest(parameterized.TestCase):
           mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind)
         )
         mjw.forward(m, d)
+        if graph and onchip:
+          # (the first pass has loaded the kernels)
+          prefill()
+          kind.reset_mock()
+          with wp.ScopedCapture() as capture:
+            mjw.forward(m, d)
+          wp.capture_launch(capture.graph)
       # a kernel for the dense rows, as wide as the chain, and with pyramidal cones one each for
       # the sparse rows of a tile and of more
       kinds = [(island.dense_width(m), False)]
