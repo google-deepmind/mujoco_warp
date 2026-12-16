@@ -4874,10 +4874,8 @@ def _update_gradient_h_incremental(
 
 
 @functools.lru_cache(maxsize=None)
-def _update_gradient_h_incremental_sparse_func(permuted: bool = False, mark_tile: int = 0):
-  """mark_tile: returns the tiles of this size that the update touched (0: none)."""
+def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
   PERMUTED = permuted
-  MARK_TILE = mark_tile
 
   @wp.func
   def update_gradient_h_incremental_sparse_fn(
@@ -4899,14 +4897,13 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False, mark_tile
     slots_per_world: int,
     # Out:
     ctx_h_out: wp.array3d[float],
-  ) -> wp.uint64:
+  ):
     """Incrementally update upper triangle of H for changed constraints (sparse J).
 
     One warp per changed constraint row: the lanes split the row's upper-triangular
     entries (same sqrt triangular-number decode as JTDACJ_sparse), replacing the
     serial nnz^2 loop that dominated this kernel.
     """
-    tiles = wp.uint64(0)
     n_changes = quad_changed_count_in[worldid]
     for change_idx in range(slot, n_changes, slots_per_world):
       efcid = quad_changed_ids_in[worldid, change_idx]
@@ -4927,22 +4924,16 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False, mark_tile
         Ji = efc_J_in[worldid, 0, rowadr + ii]
         Jj = efc_J_in[worldid, 0, rowadr + jj]
         h = sign * Ji * Jj
-        # marks every entry of the row, as the tile pattern takes it, not only those that change H
-        if wp.static(MARK_TILE > 0) or h != 0.0:
+        if h != 0.0:
           colindi = efc_J_colind_in[worldid, 0, rowadr + ii]
           colindj = efc_J_colind_in[worldid, 0, rowadr + jj]
           if wp.static(PERMUTED):
             colindi = h_perm[colindi]
             colindj = h_perm[colindj]
-          if wp.static(MARK_TILE > 0):
-            tiles = tiles | (wp.uint64(1) << wp.uint64(colindi // wp.static(MARK_TILE)))
-            tiles = tiles | (wp.uint64(1) << wp.uint64(colindj // wp.static(MARK_TILE)))
-          if h != 0.0:
-            # the calling kernel's module options decide determinism
-            hrow = wp.min(colindi, colindj)
-            hcol = wp.max(colindi, colindj)
-            wp.atomic_add(ctx_h_out[worldid, hrow], hcol, h)  # kernel_analyzer: ignore[atomic]
-    return tiles
+          # the calling kernel's module options decide determinism
+          hrow = wp.min(colindi, colindj)
+          hcol = wp.max(colindi, colindj)
+          wp.atomic_add(ctx_h_out[worldid, hrow], hcol, h)  # kernel_analyzer: ignore[atomic]
 
   return update_gradient_h_incremental_sparse_fn
 
@@ -4951,13 +4942,14 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False, mark_tile
 def _update_gradient_h_incremental_sparse(
   max_records: int = 0, permuted: bool = False, mark_tile: int = 0, deterministic: bool = False
 ):
-  """mark_tile: marks the factorization tiles of this size that the update touches (0: none)."""
+  """mark_tile: marks the factorization tiles of this size that the changed rows touch (0: none)."""
   MARK_TILE = mark_tile
+  PERMUTED = permuted
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
     module_options["deterministic_max_records"] = max_records
-  update_gradient_h_incremental_sparse_fn = _update_gradient_h_incremental_sparse_func(permuted, mark_tile)
+  update_gradient_h_incremental_sparse_fn = _update_gradient_h_incremental_sparse_func(permuted)
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -4979,7 +4971,20 @@ def _update_gradient_h_incremental_sparse(
     ctx_h_dirty_out: wp.array2d[wp.uint64],
   ):
     worldid, slot, lane = wp.tid()
-    tiles = update_gradient_h_incremental_sparse_fn(
+    if wp.static(MARK_TILE > 0):
+      # a second pass over the rows: marking in the update's loop over entries measured slower
+      tiles = wp.uint64(0)
+      for change_idx in range(slot, quad_changed_count_in[worldid], slots_per_world):
+        efcid = quad_changed_ids_in[worldid, change_idx]
+        rowadr = efc_J_rowadr_in[worldid, efcid]
+        for i in range(lane, efc_J_rownnz_in[worldid, efcid], wp.static(JTDAJ_THREADS_PER_GROUP)):
+          col = efc_J_colind_in[worldid, 0, rowadr + i]
+          if wp.static(PERMUTED):
+            col = h_perm[col]
+          tiles = tiles | (wp.uint64(1) << wp.uint64(col // wp.static(MARK_TILE)))
+      if tiles != wp.uint64(0):
+        wp.atomic_or(ctx_h_dirty_out, worldid, 0, tiles)  # kernel_analyzer: ignore[atomic]
+    update_gradient_h_incremental_sparse_fn(
       h_perm,
       efc_J_rownnz_in,
       efc_J_rowadr_in,
@@ -4995,9 +5000,6 @@ def _update_gradient_h_incremental_sparse(
       slots_per_world,
       ctx_h_out,
     )
-    if wp.static(MARK_TILE > 0):
-      if tiles != wp.uint64(0):
-        wp.atomic_or(ctx_h_dirty_out, worldid, 0, tiles)  # kernel_analyzer: ignore[atomic]
 
   return kernel
 
