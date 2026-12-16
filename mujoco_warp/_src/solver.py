@@ -1553,7 +1553,6 @@ def linesearch_iterative_kernel_func(
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     worldid: int,
     tid: int,
@@ -1630,33 +1629,31 @@ def linesearch_iterative_kernel_func(
     if wp.static(IS_ELLIPTIC):
       # elliptic-only config values
       impratio_invsqrt = opt_impratio_invsqrt[dw % opt_impratio_invsqrt.shape[0]]
-      nacon = nacon_in[0]
 
       for efcid in range(ro + tid, nefc, wp.block_dim()):
         # Only compute and store quad for CONTACT_ELLIPTIC (needs inter-row data)
         if efc_type_in[rw, efcid] == types.ConstraintType.CONTACT_ELLIPTIC:
           conid = efc_id_in[rw, efcid]
-          if conid < nacon:
-            efcid0 = contact_efc_address_in[conid, 0]
-            if efcid == efcid0:
-              mu_scale = impratio_invsqrt
-              if wp.static(IS_DISCRETE):
-                efcid1 = contact_efc_address_in[conid, 1]
-                if efcid1 >= 0:
-                  mu_scale = elliptic_mu_scale(efc_D_in[rw, efcid], efc_D_in[rw, efcid1])
-              _prepare_elliptic_contact_quad(
-                contact_friction_in,
-                contact_dim_in,
-                contact_efc_address_in,
-                efc_D_in,
-                rw,
-                efcid,
-                conid,
-                mu_scale,
-                ctx_Jaref_in,
-                ctx_jv_in,
-                ctx_quad_out,
-              )
+          efcid0 = contact_efc_address_in[conid, 0]
+          if efcid == efcid0:
+            mu_scale = impratio_invsqrt
+            if wp.static(IS_DISCRETE):
+              efcid1 = contact_efc_address_in[conid, 1]
+              if efcid1 >= 0:
+                mu_scale = elliptic_mu_scale(efc_D_in[rw, efcid], efc_D_in[rw, efcid1])
+            _prepare_elliptic_contact_quad(
+              contact_friction_in,
+              contact_dim_in,
+              contact_efc_address_in,
+              efc_D_in,
+              rw,
+              efcid,
+              conid,
+              mu_scale,
+              ctx_Jaref_in,
+              ctx_jv_in,
+              ctx_quad_out,
+            )
 
       tile_sync()  # ensure all quads are written before reading
 
@@ -2166,7 +2163,6 @@ def _linesearch_iterative_kernel(
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     ctx_inertia_scale_in: wp.array[float],
     ctx_grad_scale_in: wp.array[float],
@@ -2216,7 +2212,6 @@ def _linesearch_iterative_kernel(
       efc_D_in,
       efc_frictionloss_in,
       njmax_in,
-      nacon_in,
       worldid,
       tid,
       ctx_inertia_scale_in,
@@ -2301,7 +2296,6 @@ def _linesearch_iterative(
       d.efc.D,
       d.efc.frictionloss,
       d.njmax,
-      d.nacon,
       ctx.inertia_scale,
       ctx.grad_scale,
       ctx.newton_decrement,
@@ -10030,7 +10024,6 @@ def _solve_megakernel(
     efc_frictionloss_in: wp.array2d[float],
     dof_frictionadr_in: wp.array2d[int],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     ctx_inertia_scale_in: wp.array[float],
     nlisted_in: wp.array[int],
@@ -10111,7 +10104,6 @@ def _solve_megakernel(
         efc_D_in,
         efc_frictionloss_in,
         njmax_in,
-        nacon_in,
         worldid,
         tid,
         ctx_inertia_scale_in,
@@ -11817,7 +11809,6 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
       d.efc.frictionloss,
       d.dof_frictionadr,
       d.njmax,
-      d.nacon,
       ctx.inertia_scale,
       nlisted,
       worlds,
