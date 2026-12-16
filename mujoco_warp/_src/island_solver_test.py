@@ -1426,40 +1426,56 @@ class IslandSolverTest(parameterized.TestCase):
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
-  @parameterized.parameters((True, None), (True, 4096), (False, None), (False, 4096))
+  @parameterized.parameters(
+    (True, None, False),
+    (True, 4096, True),
+    (False, None, True),
+    (False, 4096, False),
+  )
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
-  def test_onchip_groups(self, dense, shared_bytes):
+  def test_onchip_groups(self, dense, shared_bytes, one_block):
     """Groups of up to 48 DOFs solve on-chip as in the island megakernel.
 
     dense: single trees have dense rows; else every group has sparse rows.
     shared_bytes: a budget with which groups have rows whose Jacobian rows and values stay in
     global memory.
+    one_block: one block solves every group of a kernel, one after the other, and the worlds'
+    Jacobians start off a 16-byte boundary.
     """
     mjm, mjd, m, _ = _fixture(dense=dense)
     qpos, qvel = _world_states(mjm, mjd)
+    njmax_nnz = mjw.put_data(mjm, mjd, nworld=4, njmax=1024).njmax_nnz
+    if one_block:
+      njmax_nnz += 3 - njmax_nnz % 4
     results = []
     for onchip in (False, True):
-      d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
+      d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024, njmax_nnz=njmax_nnz)
       d.qpos.assign(qpos)
       d.qvel.assign(qvel)
       d.qacc_warmstart.zero_()
       for out in (d.qacc, d.qfrc_constraint, d.efc.Ma, d.efc.force):
         out.fill_(wp.inf)
       d.solver_niter.fill_(-1)
+      d.efc.state.fill_(-1)
       with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.object(island, "_DENSE", dense))
         if not onchip:
           stack.enter_context(_megakernel_groups())
-        elif shared_bytes is not None:
-          stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
-          _, nrv = solver.onchip_row_budget(island_solver._TILE, island_solver._TILE, d.njmax)
+        else:
+          if shared_bytes is not None:
+            stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
+            _, nrv = solver.onchip_row_budget(island_solver._TILE, island_solver._TILE, d.njmax)
+          if one_block:
+            stack.enter_context(mock.patch.object(island_solver, "_nblock", lambda d, per_sm=1: 1))
         launch = stack.enter_context(mock.patch.object(island_solver, "_launch_onchip", wraps=island_solver._launch_onchip))
         mjw.forward(m, d)
       self.assertEqual(launch.call_count, int(onchip))
       nefc = d.nefc.numpy()
-      force = d.efc.force.numpy()
+      force, state = d.efc.force.numpy(), d.efc.state.numpy()
       for w in range(4):
         self.assertTrue(np.isfinite(force[w, : nefc[w]]).all())
+        # (on-chip, a row's state is packed with its class)
+        self.assertTrue(np.all((state[w, : nefc[w]] >= 0) & (state[w, : nefc[w]] <= int(types.ConstraintState.LINEARPOS))))
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.Ma.numpy(), d.solver_niter.numpy()))
     self.assertTrue(island_solver._onchip_groups(m, d))
     # groups of one tile and of 33 to 48 DOFs with rows of every class, some with more rows than
@@ -1487,6 +1503,82 @@ class IslandSolverTest(parameterized.TestCase):
     # (not the rows' forces: the pyramids of a resting box share its load in more than one way)
     for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc.Ma"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups_odd_size(self):
+    """A two-warp group with an odd count of padding DOFs solves as in the island megakernel."""
+    # a stack of five boxes under a box with a pendulum: 37 of the kernel's 48 DOFs
+    stack = "".join(
+      f'<body pos="0 0 {0.049 + 0.099 * i}"><freejoint/><geom type="box" size=".05 .05 .05"/></body>' for i in range(5)
+    )
+    boxes = "".join(f'<body pos="{1 + i} 0 .049"><freejoint/><geom type="box" size=".05 .05 .05"/></body>' for i in range(3))
+    mjm, mjd, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          {stack}
+          <body pos="0 0 .544"><freejoint/><geom type="box" size=".05 .05 .05"/>
+            <body pos=".1 0 0"><joint axis="0 1 0" damping=".01"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".02"/></body>
+          </body>
+          {boxes}
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.cone": ConeType.PYRAMIDAL},
+    )
+    _islands(m, True)
+    nworld = 8
+    qvel = np.tile(mjd.qvel, (nworld, 1)) + 0.5 * np.random.default_rng(0).standard_normal((nworld, mjm.nv))
+    results = []
+    for onchip in (False, True):
+      d = mjw.put_data(mjm, mjd, nworld=nworld, njmax=512)
+      d.qvel.assign(qvel)
+      d.qacc_warmstart.zero_()
+      _prefill(d)
+      with contextlib.ExitStack() as stack:
+        if not onchip:
+          stack.enter_context(_megakernel_groups())
+        mjw.forward(m, d)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.solver_niter.numpy()))
+    self.assertEqual(int(island.group_buffers(m, d).group_nv.numpy().max()), 37)
+    self.assertGreater(results[1][2].max(), 2)
+    np.testing.assert_array_equal(results[1][2], results[0][2])
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+
+  @parameterized.parameters("unaligned", "strided", "empty")
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups_jacobian(self, kind):
+    """A Jacobian whose dense rows cannot be copied 16 bytes at a time is left to the megakernel."""
+    mjm, mjd, m, _ = _fixture()
+    d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
+    self.assertTrue(island_solver._onchip_groups(m, d))
+    _prefill(d)
+    mjw.forward(m, d)
+    expected = d.qacc.numpy()
+    J = d.efc.J
+    if kind == "unaligned":
+      buffer = wp.zeros(J.size + 1, dtype=float)
+      d.efc.J = wp.array(ptr=buffer.ptr + 4, shape=J.shape, dtype=float, device=J.device)
+    elif kind == "strided":
+      # the worlds' rows are not all a multiple of 16 bytes apart
+      buffer = wp.zeros((J.shape[0], 1, J.shape[2] + 1), dtype=float)
+      d.efc.J = buffer[:, :, : J.shape[2]]
+      self.assertEqual(d.efc.J.ptr % 16, 0)
+    else:
+      d = mjw.make_data(mjm, nworld=4, njmax=1024, njmax_nnz=0)
+    self.assertFalse(island_solver._onchip_groups(m, d))
+    if kind != "empty":
+      _prefill(d)
+      mjw.forward(m, d)
+      np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4 * np.abs(expected).max())
+
+  def test_onchip_groups_factory(self):
+    """The group kernel is pyramidal and has no qacc_smooth shortcut."""
+    for elliptic, run_qacc_smooth in ((True, False), (False, True)):
+      with self.assertRaises(ValueError):
+        solver.solve_megakernel_onchip(32, 32, 8, 8, True, elliptic, 50, 0, True, run_qacc_smooth, True)
 
   # every pair of values
   @parameterized.parameters(

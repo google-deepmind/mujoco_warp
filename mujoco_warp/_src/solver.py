@@ -10628,9 +10628,10 @@ def solve_megakernel_onchip(
   of 33 to 48 dofs). A group's dofs and rows are a range of the island solver's dof rows and of
   the world's rows, and the dofs past its own are padding.
   """
+  # (a group's rows are offset on the pyramidal paths only, and a group has rows)
+  if groups and (elliptic or run_qacc_smooth):
+    raise ValueError("On-chip island groups require pyramidal cones and run_qacc_smooth=False.")
   ISLAND = groups
-  # (a group's rows are offset on the pyramidal paths only)
-  assert not (groups and elliptic)
   # the island solver's list of the groups: of one tile, or of one tile of up to 48 dofs
   LIST = 1 if nv <= 32 else 2
   TS = nv
@@ -10730,10 +10731,11 @@ def solve_megakernel_onchip(
     """The value of thread `owner`, for every thread."""
     if wp.static(ONE_WARP):
       return _warp_shuffle(value, owner)
+    # (slots apart from the factorization's, whose last step of a group can have either parity)
     if tid == owner:
-      fset(sf, SHOW + step % 2, value)
+      fset(sf, SHOW + 2 + step % 2, value)
     tile_sync()
-    return wp.tile_extract(sf, SHOW + step % 2)
+    return wp.tile_extract(sf, SHOW + 2 + step % 2)
 
   # a value of row r: in shared memory at base + r for the rows whose values are held there
   @wp.func

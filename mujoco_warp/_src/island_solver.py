@@ -155,8 +155,8 @@ def _in_list_3(ntile: int, ndof: int) -> int:
 @cache_kernel
 def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: bool = False):
   # onchip: the groups of up to _ONE_TILE_NV DOFs are solved on-chip, so a world without blocked
-  # groups skips H's assembly. In a world with one, JTDACJ_sparse still adds the rows of the
-  # other groups to their pool tiles, which nothing reads.
+  # groups skips H's assembly. In a world with one, their DOFs have no pool row (_dofs), and the
+  # assembly skips their entries.
   ONCHIP = onchip
   # a chunk of trees or groups at a time in shared memory: larger models take more passes
   K = min(ntree, chunk)
@@ -1145,13 +1145,18 @@ def _dof_row(
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
   nrow: int,
+  in_pool: bool,
   # Out:
   row2dof_out: wp.array2d[int],
   dof2row_out: wp.array2d[int],
   dof_poolrow_out: wp.array2d[int],
   dof_local_out: wp.array2d[int],
 ) -> int:
-  """A DOF's aligned row (-1 outside the awake groups), pool row (first tile column) and index."""
+  """A DOF's aligned row (-1 outside the awake groups), pool row (first tile column) and index.
+
+  in_pool: the DOF's group has its H in the pool; else the pool row stays -1, and the sparse H
+  assembly skips the group's entries.
+  """
   row = int(-1)
   poolrow = int(-1)
   local = int(-1)
@@ -1160,7 +1165,8 @@ def _dof_row(
     if ntile > 0:
       local = map_dof2idof_in[worldid, dofid] - group_idofadr_in[worldid, g]
       row = vbase_in[worldid, g] + local
-      poolrow = _TILE * (tilebase_in[worldid, g] + (local // _TILE) * ntile) + local % _TILE
+      if in_pool:
+        poolrow = _TILE * (tilebase_in[worldid, g] + (local // _TILE) * ntile) + local % _TILE
       row2dof_out[worldid, row] = dofid
   # a row of a group can have nonzeros on a sleeping tree's DOFs, which are in no group: they map
   # to the last row, where the start point and the search stay zero
@@ -1184,9 +1190,11 @@ def _dofs(
   qacc0_in: wp.array2d[float],
   dof_group_in: wp.array2d[int],
   group_idofadr_in: wp.array2d[int],
+  group_nv_in: wp.array2d[int],
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
+  onchip: bool,
   # Data out:
   qacc_out: wp.array2d[float],
   qfrc_constraint_out: wp.array2d[float],
@@ -1206,6 +1214,10 @@ def _dofs(
   """
   worldid, dofid = wp.tid()
   g = dof_group_in[worldid, dofid]
+  # (groups solved on-chip have no H in the pool: only the blocked ones are left there)
+  in_pool = True
+  if onchip and g >= 0:
+    in_pool = _blocked(group_nv_in[worldid, g])
   row = _dof_row(
     map_dof2idof_in,
     worldid,
@@ -1216,6 +1228,7 @@ def _dofs(
     ntile_in,
     vbase_in,
     iqacc_out.shape[1],
+    in_pool,
     row2dof_out,
     dof2row_out,
     dof_poolrow_out,
@@ -1529,7 +1542,8 @@ def _megakernel(
   BLOCKED = blocked_rows > 0
   ITERATE = iterate
   if wide:
-    newton48 = _tile_newton(_ONE_TILE_NV, 2)
+    if not blocked_only:
+      newton48 = _tile_newton(_ONE_TILE_NV, 2)
     if BLOCKED:
       # elliptic cones: H and the cone contacts are in the factor's place
       factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(
@@ -1951,39 +1965,40 @@ def _megakernel(
               else:
                 sums = wp.static(full)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
             elif wp.static(BLOCKED):
-              if n <= _ONE_TILE_NV:
-                if wp.static(ELLIPTIC):
-                  sums = wp.static(cone48)(
-                    opt_impratio_invsqrt,
-                    contact_friction_in,
-                    contact_dim_in,
-                    contact_efc_address_in,
-                    efc_id_in,
-                    efc_J_rownnz_in,
-                    efc_J_rowadr_in,
-                    efc_J_colind_in,
-                    efc_J_in,
-                    efc_D_in,
-                    efc_state_out,
-                    dof2row_in,
-                    row_jaref_out,
-                    worldid,
-                    row0,
-                    nrow,
-                    block,
-                    vbase,
-                    n,
-                    lane,
-                    ncone,
-                    H_out[worldid],
-                    hrow0,
-                    grad_out[worldid],
-                    cone_rows_out,
-                    search_out[worldid],
-                  )
-                else:
-                  sums = wp.static(newton48)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
-              else:
+              if wp.static(not BLOCKED_ONLY):
+                if n <= _ONE_TILE_NV:
+                  if wp.static(ELLIPTIC):
+                    sums = wp.static(cone48)(
+                      opt_impratio_invsqrt,
+                      contact_friction_in,
+                      contact_dim_in,
+                      contact_efc_address_in,
+                      efc_id_in,
+                      efc_J_rownnz_in,
+                      efc_J_rowadr_in,
+                      efc_J_colind_in,
+                      efc_J_in,
+                      efc_D_in,
+                      efc_state_out,
+                      dof2row_in,
+                      row_jaref_out,
+                      worldid,
+                      row0,
+                      nrow,
+                      block,
+                      vbase,
+                      n,
+                      lane,
+                      ncone,
+                      H_out[worldid],
+                      hrow0,
+                      grad_out[worldid],
+                      cone_rows_out,
+                      search_out[worldid],
+                    )
+                  else:
+                    sums = wp.static(newton48)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
+              if n > _ONE_TILE_NV:
                 R = ntile * _TILE
                 # with the augmented row
                 size = (n + BS) // BS * BS
@@ -2131,8 +2146,11 @@ def _onchip_groups(m: types.Model, d: types.Data) -> bool:
     and m.opt.iterations > 0
     # a row can hold the DOFs of sleeping trees, which are outside its group
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
-    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within efc.J
+    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a
+    # contiguous efc.J
+    and d.efc.J.ptr is not None
     and d.efc.J.ptr % 16 == 0
+    and d.efc.J.is_contiguous
   )
 
 
@@ -2498,9 +2516,11 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       qacc0,
       g.dof_group,
       g.group_idofadr,
+      g.group_nv,
       ctx.tilebase,
       ctx.ntile,
       ctx.vbase,
+      _onchip_groups(m, d),
     ],
     outputs=[
       d.qacc,
@@ -2665,6 +2685,7 @@ def _hessian_dofs(
     ntile_in,
     vbase_in,
     igrad_out.shape[1],
+    True,
     row2dof_out,
     dof2row_out,
     dof_poolrow_out,
