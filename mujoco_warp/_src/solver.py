@@ -10620,18 +10620,21 @@ def solve_megakernel_onchip(
   warmstart: bool,
   run_qacc_smooth: bool,
   groups: bool = False,
+  group_min: int = 0,
 ):
   """The Newton solve of a world in one block, with its state on-chip.
 
   groups: a block solves groups of the island solver instead, one after the other: those of
-  up to nv dofs with dense rows, or with sparse rows if is_sparse (nv is 32, or 48 for the groups
-  of 33 to 48 dofs). A group's dofs and rows are a range of the island solver's dof rows and of
-  the world's rows, and the dofs past its own are padding.
+  more than group_min and up to nv dofs with dense rows, or with sparse rows if is_sparse (nv
+  is at most 32, or up to 48 for the groups of 33 to 48 dofs). A group's dofs and rows are a
+  range of the island solver's dof rows and of the world's rows, and the dofs past its own are
+  padding.
   """
   # (a group's rows are offset on the pyramidal paths only, and a group has rows)
   if groups and (elliptic or run_qacc_smooth):
     raise ValueError("On-chip island groups require pyramidal cones and run_qacc_smooth=False.")
   ISLAND = groups
+  GROUP_MIN = group_min
   # the island solver's list of the groups: of one tile, or of one tile of up to 48 dofs
   LIST = 1 if nv <= 32 else 2
   TS = nv
@@ -11177,6 +11180,9 @@ def solve_megakernel_onchip(
         if (dense[0] == 0) != wp.static(IS_SPARSE):
           continue
         ndof = group_ndof_in[group]
+        # (the groups of other sizes are another kernel's)
+        if ndof <= wp.static(GROUP_MIN) or ndof > wp.static(TS):
+          continue
         jbase = dense[1]
         jstride = island.dense_stride(ndof)
         nefc = nefc_in[group]

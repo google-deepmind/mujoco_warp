@@ -77,6 +77,10 @@ def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
   return ntile, nrow
 
 
+# dense groups of up to half a tile's DOFs have an on-chip kernel of that size: in the tile-sized
+# one their padding costs more than the megakernel's half tile (measured on sm_120)
+_ONCHIP_SMALL_NV = _TILE // 2
+
 # persistent blocks per SM of the group kernels
 _BLOCKS_PER_SM = 32
 # threads of a block of the group kernels (seed and dense rows' H), and of a megakernel block
@@ -2157,19 +2161,32 @@ def _onchip_groups(m: types.Model, d: types.Data) -> bool:
 def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
   """Solves the groups of up to _ONE_TILE_NV DOFs from the start point on, a block each.
 
-  A kernel each for the groups of one tile with dense rows, for those with sparse rows, and for
-  the groups of more than a tile's DOFs, which take two warps.
+  A kernel each for the groups with dense rows of up to half a tile's DOFs and of more, for the
+  groups of one tile with sparse rows, and for the groups of more than a tile's DOFs, which take
+  two warps. The dense kernels are launched only where the model's trees allow their groups.
   """
-  kinds = [(_TILE, False), (_TILE, True)]
+  kinds = []
+  # a group with dense rows is whole trees of at most dense_width DOFs in all
+  if m.island_tree_nv_min <= _ONCHIP_SMALL_NV:
+    kinds.append((_ONCHIP_SMALL_NV, False, 0))
+  if island.dense_width(m) > _ONCHIP_SMALL_NV:
+    kinds.append((_TILE, False, _ONCHIP_SMALL_NV))
+  kinds.append((_TILE, True, 0))
   if m.nv > _TILE:
     # (no group has more DOFs than the model)
-    kinds.append((min(m.nv, _ONE_TILE_NV), True))
-  for size, sparse in kinds:
-    _launch_onchip_kind(m, d, ctx, g, size, sparse)
+    kinds.append((min(m.nv, _ONE_TILE_NV), True, 0))
+  for size, sparse, group_min in kinds:
+    _launch_onchip_kind(m, d, ctx, g, size, sparse, group_min)
 
 
 def _launch_onchip_kind(
-  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, size: int, sparse: bool
+  m: types.Model,
+  d: types.Data,
+  ctx: types.IslandContext,
+  g: types.IslandGroups,
+  size: int,
+  sparse: bool,
+  group_min: int,
 ):
   flat = d.nworld * m.ntree
   block_dim = onchip_block_dim(size)
@@ -2177,7 +2194,18 @@ def _launch_onchip_kind(
   nr_shared, nr_values = onchip_row_budget(size_pad, block_dim, d.njmax)
   wp.launch_tiled(
     solve_megakernel_onchip(
-      size, size_pad, nr_shared, nr_values, sparse, False, m.opt.ls_iterations, int(m.opt.warn_overflow), True, False, True
+      size,
+      size_pad,
+      nr_shared,
+      nr_values,
+      sparse,
+      False,
+      m.opt.ls_iterations,
+      int(m.opt.warn_overflow),
+      True,
+      False,
+      True,
+      group_min,
     ),
     dim=_nblock(d),
     inputs=[
