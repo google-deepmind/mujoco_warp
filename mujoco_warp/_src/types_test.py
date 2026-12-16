@@ -302,9 +302,10 @@ class TypesTest(parameterized.TestCase):
       "light_range",
       "light_softness",
       "light_texid",
-      # CPU-only AL-IPC flex adhesion parameters.
+      # CPU-only AL-IPC flex contact parameters.
       "flex_adhesion",
       "flex_adhesionside",
+      "flex_ipc",
     }
   )
 
@@ -356,6 +357,9 @@ class TypesTest(parameterized.TestCase):
       "has_sdf_geom",
       "has_flex_selfcollide",
       "has_flex_flex_collide",
+      "has_flex_geom_contact",
+      "has_flex_elem_geom_contact",
+      "has_flex_flex_contact",
       "has_flex_elasticity",
       "has_flex_2d_bending",
       "has_flex_rod_box",
@@ -381,6 +385,8 @@ class TypesTest(parameterized.TestCase):
       "has_1d_flex",
       "has_2d_flex",
       "has_3d_flex",
+      "has_reducible_flex",
+      "has_reducible_flex_pair",
       "max_flex_dim",
       "ipc_flex_error",
       "ipc_max_nge",

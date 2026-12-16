@@ -7210,7 +7210,8 @@ def _make_rows(
       )
 
     # contact
-    if contacts is not False and not (m.opt.disableflags & types.DisableBit.CONTACT):
+    has_flex = m.has_flex_geom_contact or m.has_flex_selfcollide or m.has_flex_flex_contact
+    if contacts is not False and not (m.opt.disableflags & types.DisableBit.CONTACT) and (m.ngeom > 0 or has_flex):
       nmaxdim = int(m.nmaxpyramid) if m.opt.cone == types.ConeType.PYRAMIDAL else int(m.nmaxcondim)
 
       # Reinterpret to avoid unnecessary loads
@@ -7229,7 +7230,6 @@ def _make_rows(
         copy=False,
       )
 
-      has_flex = m.nflex > 0
       flg_speculative = speculative_enabled(m)
       if has_flex:
         wp.launch(
