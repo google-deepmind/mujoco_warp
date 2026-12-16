@@ -3160,6 +3160,26 @@ class IOTest(parameterized.TestCase):
     with self.assertRaisesRegex(NotImplementedError, message):
       mjwarp.put_model(mjm)
 
+  # TODO(team): remove skipIf once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "flex_ipc"), "Requires MjModel.flex_ipc")
+  def test_flex_ipc_error(self):
+    """Verify loading a flex with per-flex ipc='true' raises NotImplementedError."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <flexcomp type="grid" count="3 3 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="cloth" dim="2" mass="1" radius="0.005">
+          <contact ipc="true"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+
+    with self.assertRaisesRegex(NotImplementedError, "IPC flex contact"):
+      mjwarp.put_model(mjm)
+
   @parameterized.parameters(
     mujoco.mjtSleepPolicy.mjSLEEP_NEVER,
     mujoco.mjtSleepPolicy.mjSLEEP_ALLOWED,
