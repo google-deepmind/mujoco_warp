@@ -1074,7 +1074,30 @@ class ForwardTest(parameterized.TestCase):
       "0.1 -0.2 0.3",
       "0.5 -0.7 4",
     ),
+    "slides_ball": (
+      """
+      <body>
+        <joint type="slide" axis="1 0 0"/>
+        <joint type="slide" axis="0 1 0"/>
+        <joint type="slide" axis="0 0 1"/>
+        <joint type="ball"/>
+        <geom type="box" size=".1 .02 .005" fluidshape="ellipsoid"/>
+      </body>
+      """,
+      "0.1 -0.2 0.3 0.9 0.1 0.3 0.2",
+      "0.5 -0.7 0.3 4 -3 2",
+    ),
   }
+  # the same bodies with the default inertia-box fluid model instead of the ellipsoid one (a lone
+  # ball joint is left out: its inertia-box derivative has no off-diagonal entries)
+  _IMPLICIT_FLUID_XML.update(
+    {
+      f"box_{name}": (body.replace(' fluidshape="ellipsoid"', ""), qpos, qvel)
+      for name, (body, qpos, qvel) in list(_IMPLICIT_FLUID_XML.items())
+      if name != "ball"
+    }
+  )
+  _IMPLICIT_FLUID_MODELS = tuple(_IMPLICIT_FLUID_XML)
 
   def _implicit_fluid_fixture(
     self, model, nworld=1, jacobian=mujoco.mjtJacobian.mjJAC_AUTO, flags="", fluid='density="1000" viscosity="1e-3"'
@@ -1114,15 +1137,15 @@ class ForwardTest(parameterized.TestCase):
     return mj_M - mjm.opt.timestep * mj_qDeriv
 
   @parameterized.product(
-    model=("hinge_chain", "ball", "slides_hinge"),
+    model=_IMPLICIT_FLUID_MODELS,
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
     nworld=(1, 2),
   )
-  def test_implicit_fluid(self, model, jacobian, nworld):
-    """Tests the unsymmetrized ellipsoid fluid derivative in qLU against MuJoCo's full qDeriv."""
+  def test_implicit_fluid_qlu(self, model, jacobian, nworld):
+    """Tests the ellipsoid and inertia-box fluid derivatives in qLU against MuJoCo's full qDeriv."""
     mjm, mjd, m, d = self._implicit_fluid_fixture(model, nworld=nworld, jacobian=jacobian)
 
-    if model != "hinge_chain":
+    if not model.endswith("hinge_chain"):
       self.assertIn(-1, mjm.mapM2D)
 
     # world 1 gets a different velocity, so its fluid derivative differs from world 0's
@@ -1140,21 +1163,34 @@ class ForwardTest(parameterized.TestCase):
 
     expected = [self._mj_implicit_expected(mjm, mjd_w) for mjd_w in mj_datas]
 
-    # the fluid derivative is not symmetric, so the upper triangle is not the lower one mirrored
-    for e in expected:
-      self.assertGreater(np.abs(e - e.T).max(), 1e-4)
+    if model.startswith("box_"):
+      # the inertia-box derivative is nonzero in the D entries that M's layout omits
+      if not model.endswith("hinge_chain"):
+        nofluid_mjm, nofluid_mjd, _, _ = self._implicit_fluid_fixture(model, fluid='density="0" viscosity="0"')
+        fluid_part = expected[0] - self._mj_implicit_expected(nofluid_mjm, nofluid_mjd)
+        omitted = [
+          (i, mjm.D_colind[adr])
+          for i in range(mjm.nv)
+          for adr in range(mjm.D_rowadr[i], mjm.D_rowadr[i] + mjm.D_rownnz[i])
+          if mjm.mapM2D[adr] == -1
+        ]
+        self.assertGreater(max(abs(fluid_part[i, j]) for i, j in omitted), 1e-6)
+    else:
+      # the ellipsoid derivative is not symmetric: the upper triangle is not the lower one mirrored
+      for e in expected:
+        self.assertGreater(np.abs(e - e.T).max(), 1e-4)
 
     mjw_qLU = self._implicit_qlu_dense(mjm, m, d)
     for w in range(nworld):
       np.testing.assert_allclose(mjw_qLU[w], expected[w], atol=1e-6, rtol=1e-5, err_msg=f"M - dt * qDeriv, world {w}")
     if nworld == 2:
-      self.assertGreater(np.abs(mjw_qLU[0] - mjw_qLU[1]).max(), 1e-4)
+      self.assertGreater(np.abs(mjw_qLU[0] - mjw_qLU[1]).max(), 1e-5 if model.startswith("box_") else 1e-4)
 
     mjw.implicit(m, d)
     for w in range(nworld):
       np.testing.assert_allclose(d.qvel.numpy()[w], mj_datas[w].qvel, atol=1e-5, rtol=1e-5, err_msg=f"qvel, world {w}")
 
-  @parameterized.parameters("hinge_chain", "ball", "slides_hinge")
+  @parameterized.parameters(*_IMPLICIT_FLUID_MODELS)
   def test_implicit_fluid_spring_damper_disabled(self, model):
     """With spring and damper both disabled, MuJoCo skips all fluid derivatives."""
     flags = '<flag spring="disable" damper="disable"/>'

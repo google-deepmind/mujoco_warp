@@ -1814,7 +1814,7 @@ def _get_jac_column_local(
 
 
 @cache_kernel
-def _qderiv_box_fluid(deterministic: bool = False):
+def _qderiv_box_fluid(enable_sleep: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -1832,31 +1832,37 @@ def _qderiv_box_fluid(deterministic: bool = False):
     body_mass: wp.array2d[float],
     body_inertia: wp.array2d[wp.vec3],
     dof_bodyid: wp.array[int],
-    M_colind: wp.array[int],
+    dof_treeid: wp.array[int],
     body_fluid_box_adr: wp.array[int],
     body_isdofancestor: wp.array2d[int],
-    M_hinit_i: wp.array[int],
     # Data in:
     xipos_in: wp.array2d[wp.vec3],
     xiquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
+    tree_awake_in: wp.array2d[int],
     cvel_in: wp.array2d[wp.spatial_vector],
+    # In:
+    row_ind: wp.array[int],
+    col_ind: wp.array[int],
     # Out:
     qDeriv_out: wp.array2d[float],
   ):
-    worldid, fluid_idx, madr = wp.tid()
+    worldid, fluid_idx, elemid = wp.tid()
 
+    dofiid = row_ind[elemid]
+
+    if wp.static(enable_sleep):
+      treeid = dof_treeid[dofiid]
+      if treeid >= 0 and tree_awake_in[worldid, treeid] == 0:
+        return
+
+    dofjid = col_ind[elemid]
     bodyid = body_fluid_box_adr[fluid_idx]
 
-    dofiid = M_hinit_i[madr]
-
-    bodyid_i = dof_bodyid[dofiid]
-
-    if bodyid_i == 0:
-      return
-
-    if body_isdofancestor[bodyid, dofiid] == 0:
+    # every stored entry links an ancestor dof and a descendant dof, as in _qderiv_ellipsoid_fluid
+    deeper = wp.max(dofiid, dofjid)
+    if dof_bodyid[deeper] == 0 or body_isdofancestor[bodyid, deeper] == 0:
       return
 
     wind = opt_wind[worldid % opt_wind.shape[0]]
@@ -1900,15 +1906,63 @@ def _qderiv_box_fluid(deterministic: bool = False):
       body_parentid, body_rootid, dof_bodyid, subtree_com_in, cdof_in, b_ipos, bodyid, dofiid, worldid, b_imat
     )
     J_j = _get_jac_column_local(
-      body_parentid, body_rootid, dof_bodyid, subtree_com_in, cdof_in, b_ipos, bodyid, M_colind[madr], worldid, b_imat
+      body_parentid, body_rootid, dof_bodyid, subtree_com_in, cdof_in, b_ipos, bodyid, dofjid, worldid, b_imat
     )
 
     contrib = wp.dot(J_i, B @ J_j) * timestep
 
     if contrib != 0.0:
-      wp.atomic_add(qDeriv_out[worldid], madr, -contrib)
+      wp.atomic_add(qDeriv_out[worldid], elemid, -contrib)
 
   return kernel
+
+
+def deriv_box_fluid(m: Model, d: Data, out: wp.array2d[float], row_ind: wp.array[int], col_ind: wp.array[int]):
+  """Adds -dt * (inertia-box fluid derivative) to the entries (row_ind[k], col_ind[k]) of out.
+
+  As with deriv_ellipsoid_fluid, (M_hinit_i, M_colind) fills M's lower-triangular layout and
+  (qD_fullm_i, qD_fullm_j) the full D-structure, including the off-diagonal entries of simple
+  bodies that M omits (mapM2D == -1).
+
+  Args:
+    m: The model containing kinematic and dynamic information (device).
+    d: The data object containing the current state and output arrays (device).
+    out: (nworld, row_ind.size) output array, accumulated in place.
+    row_ind: row dof of each entry of out.
+    col_ind: column dof of each entry of out.
+  """
+  if not m.has_fluid or ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
+    return
+  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  wp.launch(
+    _qderiv_box_fluid(enable_sleep, det_atomics),
+    dim=(d.nworld, m.body_fluid_box_adr.size, row_ind.size),
+    inputs=[
+      m.opt.timestep,
+      m.opt.wind,
+      m.opt.density,
+      m.opt.viscosity,
+      m.opt.integrator,
+      m.body_parentid,
+      m.body_rootid,
+      m.body_mass,
+      m.body_inertia,
+      m.dof_bodyid,
+      m.dof_treeid,
+      m.body_fluid_box_adr,
+      m.body_isdofancestor,
+      d.xipos,
+      d.xiquat,
+      d.subtree_com,
+      d.cdof,
+      d.tree_awake,
+      d.cvel,
+      row_ind,
+      col_ind,
+    ],
+    outputs=[out],
+  )
 
 
 @cache_kernel
@@ -2063,7 +2117,7 @@ def deriv_smooth_vel(
   d: Data,
   out: wp.array2d[float],
   free_block: Optional[wp.array2d[mat66]] = None,
-  include_ellipsoid_fluid: bool = True,
+  include_fluid: bool = True,
 ):
   """Analytical derivative of smooth forces w.r.t. velocities.
 
@@ -2074,9 +2128,9 @@ def deriv_smooth_vel(
     free_block: Optional (nworld, nfree) output: each standalone free body's 6x6 block of out
       before the fluid derivatives, i.e. M - dt * (joint, actuator and tendon damping derivatives).
       implicit_free_body completes it with the gyroscopic and unsymmetrized fluid derivatives.
-    include_ellipsoid_fluid: if False, skip the ellipsoid fluid derivative so the caller can add
-      it with deriv_ellipsoid_fluid in another sparse layout (implicit_qlu adds it in full
-      D-structure).
+    include_fluid: if False, skip the ellipsoid and inertia-box fluid derivatives so the caller
+      can add them with deriv_ellipsoid_fluid and deriv_box_fluid in another sparse layout
+      (implicit_qlu adds them in full D-structure).
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
@@ -2259,35 +2313,10 @@ def deriv_smooth_vel(
       ],
       outputs=[free_block],
     )
-  if m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
-    if include_ellipsoid_fluid:
-      deriv_ellipsoid_fluid(m, d, out, m.M_hinit_i, m.M_colind)
-    wp.launch(
-      _qderiv_box_fluid(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
-      dim=(d.nworld, m.body_fluid_box_adr.size, m.nC),
-      inputs=[
-        m.opt.timestep,
-        m.opt.wind,
-        m.opt.density,
-        m.opt.viscosity,
-        m.opt.integrator,
-        m.body_parentid,
-        m.body_rootid,
-        m.body_mass,
-        m.body_inertia,
-        m.dof_bodyid,
-        m.M_colind,
-        m.body_fluid_box_adr,
-        m.body_isdofancestor,
-        m.M_hinit_i,
-        d.xipos,
-        d.xiquat,
-        d.subtree_com,
-        d.cdof,
-        d.cvel,
-      ],
-      outputs=[out],
-    )
+  if include_fluid:
+    # both launchers skip models without fluid and apply MuJoCo's combined spring/damper guard
+    deriv_ellipsoid_fluid(m, d, out, m.M_hinit_i, m.M_colind)
+    deriv_box_fluid(m, d, out, m.M_hinit_i, m.M_colind)
 
 
 @wp.kernel
@@ -5995,32 +6024,7 @@ def eff_shift(m: Model, d: Data):
   d.efm_fluid.zero_()
   if m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
     deriv_ellipsoid_fluid(m, d, d.efm_fluid, m.M_hinit_i, m.M_colind)
-    wp.launch(
-      _qderiv_box_fluid(det_atomics),
-      dim=(d.nworld, m.body_fluid_box_adr.size, m.nC),
-      inputs=[
-        m.opt.timestep,
-        m.opt.wind,
-        m.opt.density,
-        m.opt.viscosity,
-        m.opt.integrator,
-        m.body_parentid,
-        m.body_rootid,
-        m.body_mass,
-        m.body_inertia,
-        m.dof_bodyid,
-        m.M_colind,
-        m.body_fluid_box_adr,
-        m.body_isdofancestor,
-        m.M_hinit_i,
-        d.xipos,
-        d.xiquat,
-        d.subtree_com,
-        d.cdof,
-        d.cvel,
-      ],
-      outputs=[d.efm_fluid],
-    )
+    deriv_box_fluid(m, d, d.efm_fluid, m.M_hinit_i, m.M_colind)
 
 
 @event_scope
