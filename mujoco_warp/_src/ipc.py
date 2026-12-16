@@ -4133,6 +4133,8 @@ def _eval_merit_energy(
 @event_scope
 def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   """Executes the barrier-free augmented-Lagrangian IPC contact step across all worlds (mj_ipc)."""
+  if m.ncap > 0:
+    raise NotImplementedError("IPC is not supported with capstan friction.")
   if not m.has_2d_flex or m.nflexvert == 0 or m.nv == 0:
     forward.advance(m, d, d.qacc)
     return

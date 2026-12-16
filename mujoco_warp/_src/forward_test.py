@@ -15,6 +15,8 @@
 
 """Tests for forward dynamics functions."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -435,6 +437,189 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
     _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
     _assert_eq(d.act.numpy()[0], mjd.act, "act")
+
+  def test_euler_zero_damping(self):
+    """Euler skips the implicit damping solve when every damping coefficient is zero."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="Euler">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            <body pos=".5 0 0">
+              <joint type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.4,
+    )
+
+    mujoco.mj_forward(mjm, mjd)
+    mujoco.mj_Euler(mjm, mjd)
+    mjw.solve(m, d)
+    # the fast path must ignore Ma; the old path would integrate this garbage
+    d.efc.Ma.fill_(wp.inf)
+    mjw.euler(m, d)
+
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
+
+  def _check_captured_euler_steps(self, mjm, d, capture, qpos0, qvel0, steps, label, damping=None):
+    """Replays captured steps and verifies qpos/qvel parity against mj_step."""
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
+    for _ in range(steps):
+      wp.capture_launch(capture.graph)
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    for w in range(d.nworld):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = qpos0[w]
+      ref.qvel[:] = qvel0[w]
+      if damping is not None:
+        mjm.dof_damping[:] = damping[0][w]
+        mjm.dof_dampingpoly[:] = damping[1][w]
+        mjm.actuator_damping[:] = damping[2][w]
+        mjm.actuator_dampingpoly[:] = damping[3][w]
+      for _ in range(steps):
+        mujoco.mj_step(mjm, ref)
+      _assert_eq(qpos[w], ref.qpos, f"{label}_{w}_qpos")
+      _assert_eq(qvel[w], ref.qvel, f"{label}_{w}_qvel")
+    if d.nworld == 2:
+      self.assertFalse(np.allclose(qvel[0], qvel[1]))
+    return qpos, qvel
+
+  @parameterized.product(kind=("contacts", "equality"), nworld=(1, 2))
+  def test_euler_zero_damping_capture(self, kind, nworld):
+    """Captured zero-damping Euler matches mj_step with contacts or equality."""
+    if kind == "contacts":
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="Euler"/>
+          <worldbody>
+            <geom type="plane" size="5 5 .1"/>
+            <body pos="0 0 .105">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" mass="1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+        qvel_noise=0.1,
+        nworld=nworld,
+        nconmax=32,
+        njmax=128,
+      )
+    else:
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="Euler">
+            <flag contact="disable"/>
+          </option>
+          <worldbody>
+            <body name="a" pos="0 0 1">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+            <body name="b" pos=".2 0 1">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </worldbody>
+          <equality>
+            <weld body1="a" body2="b"/>
+          </equality>
+        </mujoco>
+        """,
+        qvel_noise=0.1,
+        nworld=nworld,
+        nconmax=32,
+        njmax=128,
+      )
+
+    qpos0 = d.qpos.numpy().copy()
+    qvel0 = d.qvel.numpy().copy()
+    if nworld == 2:
+      qpos0[1, :2] += np.array([0.1, -0.05], dtype=np.float32)
+      qvel0[1] *= 1.3
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    self._check_captured_euler_steps(mjm, d, capture, qpos0, qvel0, 20, kind)
+    self.assertGreater(int(d.nefc.numpy().max()), 0)
+
+  @parameterized.parameters(1, 2)
+  def test_euler_damping_runtime_mutation(self, nworld):
+    """Captured Euler reacts to 0 -> nonzero -> 0 damping mutations."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="Euler">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j0" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            <body pos=".5 0 0">
+              <joint name="j1" axis="0 1 0"/>
+              <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j1" armature=".1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={
+        "dof_damping": nworld,
+        "dof_dampingpoly": nworld,
+        "actuator_damping": nworld,
+        "actuator_dampingpoly": nworld,
+      },
+    )
+    qpos0 = np.array([[0.2, -0.3], [-0.4, 0.5]][:nworld], dtype=np.float32)
+    qvel0 = np.array([[0.8, -0.5], [-0.6, 0.9]][:nworld], dtype=np.float32)
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    zeros = tuple(
+      np.zeros_like(arr.numpy()) for arr in (m.dof_damping, m.dof_dampingpoly, m.actuator_damping, m.actuator_dampingpoly)
+    )
+    nonzero = tuple(a.copy() for a in zeros)
+    nonzero[0][:, 0] = 5.0
+    nonzero[1][:, 1, 0] = 0.2
+    nonzero[2][:, 0] = 0.4
+    nonzero[3][:, 0, 0] = 0.1
+    if nworld == 2:
+      nonzero[0][1] *= 0.5
+      nonzero[2][1] *= 1.5
+
+    def run_and_check(vals, label):
+      m.dof_damping.assign(vals[0])
+      m.dof_dampingpoly.assign(vals[1])
+      m.actuator_damping.assign(vals[2])
+      m.actuator_dampingpoly.assign(vals[3])
+      return self._check_captured_euler_steps(mjm, d, capture, qpos0, qvel0, 10, label, damping=vals)
+
+    _, qvel_zero = run_and_check(zeros, "zero")
+    _, qvel_nonzero = run_and_check(nonzero, "nonzero")
+    _, qvel_zero_again = run_and_check(zeros, "zero_again")
+    self.assertFalse(np.allclose(qvel_zero, qvel_nonzero))
+    _assert_eq(qvel_zero_again, qvel_zero, "zero_again_qvel")
 
   def test_rungekutta4_sensors(self):
     """Sensors after an rk4 step are from the start of the step, energy from the last stage."""
@@ -1901,7 +2086,8 @@ class ForwardTest(parameterized.TestCase):
   )
   def test_run_qacc_smooth(self, overrides, graph_conditional):
     """Tests run_qacc_smooth option in forward and captured steps."""
-    if (overrides.get("opt.enableflags", 0) & EnableBit.PRIMALNOSLIP) and not util_pkg.check_version("mujoco>=4.1.1.dev0"):
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if (overrides.get("opt.enableflags", 0) & EnableBit.PRIMALNOSLIP) and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -1999,7 +2185,7 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qvel.numpy(), d_ref.qvel.numpy(), "qvel")
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(False, True)
   def test_run_qacc_smooth_discrete_cg_flex(self, with_rigid_body):
     """Tests discrete CG qacc_smooth skip on pure-flex and mixed flex+rigid scenes."""
@@ -2104,6 +2290,139 @@ class ForwardTest(parameterized.TestCase):
     mjw.inverse(m, d)
 
     _assert_eq(d.qfrc_inverse.numpy()[0], mjd.qfrc_inverse, "qfrc_inverse")
+
+  @parameterized.parameters(mjw.IntegratorType.IMPLICIT, mjw.IntegratorType.IMPLICITFAST)
+  def test_cross_branch_damping_exclusion(self, integrator):
+    """Cross-branch damping conserves free-fall momentum and stays SPD in Warp."""
+    # free-falling pair coupled by damped tendon -> dv/h == -9.81 (no phantom drag)
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <worldbody>
+            <body pos="0 0 1">
+              <joint type="slide" axis="0 0 1"/>
+              <geom size=".05" mass="1"/>
+              <site name="s0"/>
+            </body>
+            <body pos="0 0 2">
+              <joint type="slide" axis="0 0 1"/>
+              <geom size=".05" mass="1"/>
+              <site name="s1"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial damping="100">
+              <site site="s0"/>
+              <site site="s1"/>
+            </spatial>
+          </tendon>
+          <keyframe>
+            <key qvel="-1 -1"/>
+          </keyframe>
+        </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator},
+    )
+    mjw.step(m, d)
+    a_com = 0.5 * (d.qvel.numpy()[0].sum() - (-2.0)) / mjm.opt.timestep
+    np.testing.assert_allclose(a_com, -9.81, atol=1e-4)
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if util_pkg.check_version("mujoco>=4.1.1"):
+      mujoco.mj_step(mjm, mjd)
+      np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=1e-5)
+
+    # single step on Y-tree at b=500, 1000 checks SPD/finite factorization (not multi-step
+    # stability: h=5 ms exceeds explicit limit h*b*J'M^-1 J = 7.5/15 > 2 and diverges)
+    for b in (500.0, 1000.0):
+      mjm, mjd, m, d = test_data.fixture(
+        xml=f"""
+          <mujoco>
+            <option timestep="0.005" gravity="0 0 0"/>
+            <worldbody>
+              <body>
+                <joint name="p" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+                <body pos="0 0.3 0">
+                  <joint name="l" type="slide" axis="1 0 0"/>
+                  <geom size=".05" mass="1"/>
+                </body>
+                <body pos="0 -0.3 0">
+                  <joint name="r" type="slide" axis="1 0 0"/>
+                  <geom size=".05" mass="1"/>
+                </body>
+              </body>
+            </worldbody>
+            <tendon>
+              <fixed damping="{b}">
+                <joint joint="p" coef="1"/>
+                <joint joint="l" coef="1"/>
+                <joint joint="r" coef="1"/>
+              </fixed>
+            </tendon>
+            <keyframe>
+              <key qvel="0 1 -0.5"/>
+            </keyframe>
+          </mujoco>
+        """,
+        keyframe=0,
+        overrides={"opt.integrator": integrator},
+      )
+      mjw.step(m, d)
+      self.assertTrue(np.all(np.isfinite(d.qvel.numpy())))
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
+      if util_pkg.check_version("mujoco>=4.1.1"):
+        mujoco.mj_step(mjm, mjd)
+        np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, rtol=1e-4, atol=1e-4)
+
+    # k=3 sibling branches stable below explicit limit h*b*J'M^-1 J < 2
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <option gravity="0 0 0"/>
+          <worldbody>
+            <body>
+              <joint name="root" type="slide" axis="1 0 0"/>
+              <geom size=".05" mass="1"/>
+              <body pos="0 0.2 0">
+                <joint name="b1" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+              </body>
+              <body>
+                <joint name="b2" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+              </body>
+              <body pos="0 -0.2 0">
+                <joint name="b3" type="slide" axis="1 0 0"/>
+                <geom size=".05" mass="1"/>
+              </body>
+            </body>
+          </worldbody>
+          <tendon>
+            <fixed damping="200">
+              <joint joint="root" coef="0.5"/>
+              <joint joint="b1" coef="0.5"/>
+              <joint joint="b2" coef="0.5"/>
+              <joint joint="b3" coef="0.5"/>
+            </fixed>
+          </tendon>
+          <keyframe>
+            <key qvel="0.2 1 -0.6 0.4"/>
+          </keyframe>
+        </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator},
+    )
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    check_cpu = util_pkg.check_version("mujoco>=4.1.1")
+    for _ in range(20):
+      mjw.step(m, d)
+      if check_cpu:
+        mujoco.mj_step(mjm, mjd)
+    self.assertTrue(np.all(np.isfinite(d.qvel.numpy())))
+    if check_cpu:
+      np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, rtol=1e-4, atol=1e-4)
 
   @parameterized.product(
     integrator=(IntegratorType.EULER, IntegratorType.DISCRETE),
@@ -3905,7 +4224,7 @@ class DiscreteIntegratorTest(parameterized.TestCase):
       self.assertFalse(np.allclose(final_qpos[0], final_qpos[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     nworld=(1, 2),
     elastic2d=("both", "bend"),
@@ -3957,7 +4276,7 @@ class DiscreteIntegratorTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qpos[0], qpos[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_discrete_flex_graph_capture(self):
     """Verifies that discrete integrator with flex is compatible with graph capture."""
     _, _, m, d = test_data.fixture(
@@ -3984,47 +4303,6 @@ class DiscreteIntegratorTest(parameterized.TestCase):
     wp.capture_launch(capture.graph)
     qpos = d.qpos.numpy()[0]
     self.assertFalse(np.isnan(qpos).any())
-
-  @parameterized.product(solver=("CG", "Newton"), dof=("full", "trilinear"))
-  def test_discrete_flex_passive_contact_graph_capture(self, solver, dof):
-    """Discrete integrator with passive flex contacts is compatible with graph capture."""
-    if dof == "full":
-      flex_xml = """
-        <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 0.05" pos="0 0 0.01"
-                  radius="0.02" dim="2" mass="0.5">
-          <contact passive="true" selfcollide="none"/>
-          <elasticity young="1e3" damping="0.1"/>
-        </flexcomp>
-      """
-    else:
-      flex_xml = """
-        <flexcomp name="pad" type="grid" count="3 3 3" cellcount="2 2 2" spacing="0.04 0.04 0.04"
-                  pos="0 0 0.04" radius="0.01" dim="3" mass="0.5" dof="trilinear">
-          <contact passive="true" selfcollide="none"/>
-          <elasticity young="1e3" damping="0.1"/>
-        </flexcomp>
-      """
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-      <mujoco>
-        <option solver="{solver}" integrator="discrete"/>
-        <worldbody>
-          <geom type="plane" size="1 1 0.1"/>
-          {flex_xml}
-        </worldbody>
-      </mujoco>
-      """,
-    )
-    self.assertTrue(m.has_flex_passive)
-
-    # Warmup
-    mjw.step(m, d)
-
-    with wp.ScopedCapture() as capture:
-      mjw.step(m, d)
-
-    wp.capture_launch(capture.graph)
-    self.assertTrue(np.isfinite(d.qpos.numpy()).all())
 
   @parameterized.parameters(1, 2)
   def test_discrete_contact_coupling_joint_damping(self, nworld):
@@ -5326,6 +5604,100 @@ class PIDTest(parameterized.TestCase):
     # Force on slew-only actuator 1 ignores unallocated ki and preserves neighbor actuator 2
     np.testing.assert_allclose(force[3, 1], force[0, 1], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(force[3, 2], 4.0 * 0.25, rtol=1e-5, atol=1e-5)
+
+
+class CapstanTest(parameterized.TestCase):
+  """Capstan friction in the forward pipeline."""
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(stage=("forward", "step2", "inverse"), nworld=(1, 2))
+  def test_capstan_tref(self, stage, nworld):
+    """Tests that forward, step2 and inverse set the capstan reference tension."""
+    mjm, mjd0, m, d = test_data.fixture("tendon/capstan.xml", nworld=nworld, qvel_noise=0.5)
+    mjds = []
+    for w in range(nworld):
+      mjd = mujoco.MjData(mjm)
+      mjd.qpos[:] = mjd0.qpos
+      mjd.qvel[:] = mjd0.qvel * (1.0 if w == 0 else -0.5)
+      mjd.ctrl[:] = np.linspace(-4.0, 1.0, mjm.nu) if w == 0 else np.linspace(-1.5, -0.2, mjm.nu)
+      mujoco.mj_forward(mjm, mjd)
+      mjds.append(mjd)
+    d.qpos.assign(np.stack([mjd.qpos for mjd in mjds]).astype(np.float32))
+    d.qvel.assign(np.stack([mjd.qvel for mjd in mjds]).astype(np.float32))
+    d.ctrl.assign(np.stack([mjd.ctrl for mjd in mjds]).astype(np.float32))
+
+    d.ten_tref.fill_(wp.nan)
+    if stage == "forward":
+      mjw.forward(m, d)
+    elif stage == "step2":
+      mjw.step1(m, d)
+      mjw.step2(m, d)
+    else:
+      for mjd in mjds:
+        mujoco.mj_inverse(mjm, mjd)
+      mjw.forward(m, d)
+      d.ten_tref.fill_(wp.nan)
+      mjw.inverse(m, d)
+
+    ten_tref = d.ten_tref.numpy()
+    frictional = mjm.tendon_capnum > 0
+    for w, mjd in enumerate(mjds):
+      self.assertTrue(np.any(mjd.ten_tref[frictional] > 0.0))
+      np.testing.assert_allclose(ten_tref[w, frictional], mjd.ten_tref[frictional], rtol=1e-3, atol=1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_tref[0, frictional], ten_tref[1, frictional]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_staged_solve(self):
+    """Tests that staged solve refreshes ten_tref and matches forward across distinct worlds."""
+    mjm, mjd0, m, dr = test_data.fixture("tendon/capstan.xml", nworld=2, qvel_noise=0.5)
+    dr.qvel.assign(np.stack([mjd0.qvel, -0.5 * mjd0.qvel]).astype(np.float32))
+    dr.ctrl.assign(np.stack([np.linspace(-4.0, 1.0, mjm.nu), np.linspace(-1.5, -0.2, mjm.nu)]).astype(np.float32))
+    dr.qacc_warmstart.zero_()
+    d = mjw.make_data(mjm, nworld=2, njmax=dr.njmax)
+    for k in ("qpos", "qvel", "ctrl", "qacc_warmstart"):
+      wp.copy(getattr(d, k), getattr(dr, k))
+    mjw.forward(m, dr)
+    d.ten_tref.fill_(wp.nan)
+    for fn in (mjw.fwd_position, mjw.fwd_velocity, mjw.fwd_actuation, mjw.fwd_acceleration, mjw.solve):
+      fn(m, d)
+    tr, ne, et, ef_r = dr.ten_tref.numpy(), dr.nefc.numpy(), dr.efc.type.numpy(), dr.efc.force.numpy()
+    mk = (et == int(mujoco.mjtConstraint.mjCNSTR_FRICTION_CAPSTAN)) & (np.arange(et.shape[1]) < ne[:, None])
+    self.assertTrue(np.all((tr[:, mjm.tendon_capnum > 0] > 0).any(1)) and not np.allclose(tr[0], tr[1]))
+    self.assertTrue(np.array_equal(d.nefc.numpy(), ne) and np.all((np.abs(ef_r) * mk > 0).any(1)))
+    for a, b in ((d.ten_tref.numpy(), tr), (d.efc.force.numpy()[mk], ef_r[mk]), (d.qacc.numpy(), dr.qacc.numpy())):
+      np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters("tendon/capstan.xml", "tendon/wrap.xml", "humanoid/humanoid.xml")
+  def test_capstan_kernels(self, path):
+    """Tests that capstan kernels are launched only for models with capstan friction."""
+    mjm, mjd, m, d = test_data.fixture(path)
+    m.opt.run_rne_postconstraint = True
+
+    kernels = []
+    launch = wp.launch
+
+    def record(kernel, *args, **kwargs):
+      kernels.append(kernel.func.__qualname__)
+      return launch(kernel, *args, **kwargs)
+
+    with mock.patch.object(wp, "launch", record):
+      mjw.forward(m, d)
+
+    capstan = [k for k in kernels if "capstan" in k]
+    if mjm.ncap:
+      self.assertNotEmpty(capstan)
+      kernels.clear()
+      m.opt.disableflags |= int(mjw.DisableBit.CONSTRAINT)
+      with mock.patch.object(wp, "launch", record):
+        mjw.forward(m, d)
+      self.assertEqual(sorted({k for k in kernels if "capstan" in k}), ["_capstan_tendon", "_capstan_tref.<locals>.kernel"])
+    else:
+      self.assertEqual(capstan, [])
 
 
 if __name__ == "__main__":
