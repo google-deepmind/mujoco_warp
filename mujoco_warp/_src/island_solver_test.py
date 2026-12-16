@@ -1485,9 +1485,12 @@ class IslandSolverTest(parameterized.TestCase):
       finite = np.isfinite(x0)
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-3 * np.abs(x0[finite]).max(), err_msg=name)
 
-  @parameterized.parameters((False, True), (True, True), (True, False))
-  def test_large_groups(self, capture, conditional):
-    """Groups of more than _LARGE_NV DOFs, factored over several blocks, solve as in their block."""
+  @parameterized.parameters((False, True, True), (True, True, True), (True, False, True), (False, True, False))
+  def test_large_groups(self, capture, conditional, multiblock):
+    """Large groups, factored as the world solver factors, solve as in their block."""
+    if not multiblock:
+      # a block per group, as the world solver's for many worlds
+      self.enterContext(mock.patch.object(solver, "CHOLESKY_MULTIBLOCK_MAX_NWORLD", 0))
     mjm, mjd, m, _ = _fixture()
     qpos, qvel = _world_states(mjm, mjd)
     m.opt.graph_conditional = conditional

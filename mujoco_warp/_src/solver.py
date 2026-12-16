@@ -55,6 +55,8 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _SPARSE_BLOCK_CHOLESKY_DIM = types.SPARSE_BLOCK_CHOLESKY_DIM
 # Threadblocks per launch of the multi-block sparse-tile Cholesky, shared by the worlds.
 _CHOLESKY_MULTIBLOCK_THREADBLOCKS = 1024
+# more worlds take a threadblock each for the sparse-tile Cholesky
+CHOLESKY_MULTIBLOCK_MAX_NWORLD = 512
 # Warp 1.21 can leave the triangle that the solves do not read as it is. The imported module's
 # version decides: the installed distribution can be another Warp than the one on the path.
 CHOLESKY_KEEP_OPPOSITE = util_pkg.check_version("warp-lang>=1.21.0.dev20261121", installed=wp.__version__)
@@ -88,7 +90,7 @@ def _use_multiblock_cholesky(m: types.Model, d: types.Data) -> bool:
     m.nv > _SPARSE_BLOCK_CHOLESKY_DIM
     and not m.M_tile_full
     and m.M_tile_size == types.TILE_SIZE_CHOLESKY_LARGE
-    and d.nworld <= 512
+    and d.nworld <= CHOLESKY_MULTIBLOCK_MAX_NWORLD
   )
 
 
@@ -4251,35 +4253,40 @@ def _init_qfrc_constraint_sparse(dof_friction: bool):
   return kernel
 
 
-def _scatter_qfrc_blocks():
-  """J' force over JTDAJ blocks: one thread per block column sums its rows into one atomic."""
+def _scatter_qfrc_blocks(mapped: bool = False):
+  """J' force over JTDAJ blocks: one thread per block column sums its rows into one atomic.
+
+  The blocks are entries [block0, block0 + nblock) of the block arrays' row worldid. mapped: the
+  forces go to row dof_map[worldid, column] of qfrc_constraint (the island solver's DOF rows).
+  """
+  MAPPED = mapped
 
   @wp.func
   def scatter(
     # Data in:
     efc_jtdaj_adr_in: wp.array2d[int],
     efc_jtdaj_nrow_in: wp.array2d[int],
-    efc_jtdaj_nblock_in: wp.array[int],
     efc_J_rownnz_in: wp.array2d[int],
     efc_J_rowadr_in: wp.array2d[int],
     efc_J_colind_in: wp.array3d[int],
     efc_J_in: wp.array3d[float],
     efc_force_in: wp.array2d[float],
-    njmax_in: int,
     # In:
     worldid: int,
+    block0: int,
+    nblock: int,
     tid: int,
+    dof_map_in: wp.array2d[int],
     # Data out:
     qfrc_constraint_out: wp.array2d[float],
   ):
-    nblock = wp.min(efc_jtdaj_nblock_in[worldid], njmax_in)
     for pass_start in range(0, nblock, wp.block_dim()):
-      blockid = pass_start + tid
+      blockid = block0 + pass_start + tid
       head = int(0)
       nrow = int(0)
       adr = int(0)
       ncol = int(0)
-      if blockid < nblock:
+      if blockid < block0 + nblock:
         head = efc_jtdaj_adr_in[worldid, blockid]
         nrow = efc_jtdaj_nrow_in[worldid, blockid]
         adr = efc_J_rowadr_in[worldid, head]
@@ -4309,6 +4316,8 @@ def _scatter_qfrc_blocks():
         # a block's rows are stored back to back
         sparseid = block[2] + col
         colind = efc_J_colind_in[worldid, 0, sparseid]
+        if wp.static(MAPPED):
+          colind = dof_map_in[worldid, colind]
 
         qfrc = float(0.0)
         for row in range(block_nrow):
@@ -4357,15 +4366,16 @@ def _update_constraint_init_qfrc_constraint_blocks(block_dim: int, max_records: 
     scatter(
       efc_jtdaj_adr_in,
       efc_jtdaj_nrow_in,
-      efc_jtdaj_nblock_in,
       efc_J_rownnz_in,
       efc_J_rowadr_in,
       efc_J_colind_in,
       efc_J_in,
       efc_force_in,
-      njmax_in,
       worldid,
+      0,
+      wp.min(efc_jtdaj_nblock_in[worldid], njmax_in),
       tid,
+      efc_jtdaj_adr_in,
       qfrc_constraint_out,
     )
 
@@ -4564,15 +4574,16 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool =
     scatter(
       efc_jtdaj_adr_in,
       efc_jtdaj_nrow_in,
-      efc_jtdaj_nblock_in,
       efc_J_rownnz_in,
       efc_J_rowadr_in,
       efc_J_colind_in,
       efc_J_in,
       efc_force_out,
-      njmax_in,
       worldid,
+      0,
+      wp.min(efc_jtdaj_nblock_in[worldid], njmax_in),
       tid,
+      efc_jtdaj_adr_in,
       qfrc_constraint_out,
     )
     tile_sync()
@@ -7554,12 +7565,20 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
   vector_size: int,
   skip_noflip: bool = False,
   compute_sums: bool = True,
+  pool: bool = False,
 ):
-  """Blocked sparse-tile Cholesky that skips factorization when no constraints changed."""
+  """Blocked sparse-tile Cholesky that skips factorization when no constraints changed.
+
+  pool: the problems of PoolProblems (matrix_size, vector_size: the largest), with H's upper tiles
+  as rows of the pool (see _cholesky_sparse_column).
+  """
   SKIP_NOFLIP = skip_noflip
   COMPUTE_SUMS = compute_sums
+  POOL = pool
+  if pool and not compute_sums:
+    raise ValueError("The pool's problems take the Newton sums.")
   factor_solve = (
-    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size)
+    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size, pool)
     if compute_sums
     else create_blocked_cholesky_sparse_tiles_factorize_solve_func(tile_size, matrix_size, vector_size)
   )
@@ -7586,6 +7605,7 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
     ctx_tile_is_diag_in: wp.array2d[int],
     quad_changed_count_in: wp.array[int],
     state_changed_count_in: wp.array[int],
+    pool_in: PoolProblems,
     ctx_hfactor: wp.array3d[float],
     # Out:
     ctx_search_out: wp.array3d[float],
@@ -7601,32 +7621,53 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
       if state_changed_count_in[worldid] == 0:
         return
 
+    if wp.static(POOL):
+      w = pool_in.world[worldid]
+      ntiles = pool_in.ntile[worldid]
+      size = ntiles * wp.static(tile_size)
+      base = pool_in.base[worldid]
+      vbase = pool_in.vbase[worldid]
+      h = _pool_view(ctx_h_in[w], base, ntiles * size, wp.static(tile_size))
+      hfactor = _pool_view(ctx_hfactor[w], base, size, size)
+      grad = _pool_view(ctx_grad_in[w], vbase, size, 1)
+      rhs_work = _pool_view(ctx_rhs_work_in[w], vbase, size, 1)
+      search = _pool_view(ctx_search_out[w], vbase, size, 1)
+      unit = pool_in.unit[worldid]
+    else:
+      size = matrix_size
+      h = ctx_h_in[worldid]
+      hfactor = ctx_hfactor[worldid]
+      grad = ctx_grad_in[worldid]
+      rhs_work = ctx_rhs_work_in[worldid]
+      search = ctx_search_out[worldid]
+      unit = worldid
+
     if quad_changed_count_in[worldid] > 0:
       sums = factor_solve(
-        ctx_h_in[worldid],
-        ctx_grad_in[worldid],
-        ctx_rhs_work_in[worldid],
+        h,
+        grad,
+        rhs_work,
         ctx_row_mask_in[worldid],
         ctx_col_mask_in[worldid],
         ctx_tile_is_diag_in[worldid],
-        matrix_size,
-        ctx_hfactor[worldid],
-        ctx_search_out[worldid],
+        size,
+        hfactor,
+        search,
       )
     else:
       sums = solve_only(
-        ctx_hfactor[worldid],
-        ctx_grad_in[worldid],
-        ctx_rhs_work_in[worldid],
+        hfactor,
+        grad,
+        rhs_work,
         ctx_row_mask_in[worldid],
         ctx_col_mask_in[worldid],
         ctx_tile_is_diag_in[worldid],
-        matrix_size,
-        ctx_search_out[worldid],
+        size,
+        search,
       )
     if wp.static(COMPUTE_SUMS):
-      ctx_search_dot_out[worldid] = sums[0]
-      ctx_newton_decrement_out[worldid] = sums[1]
+      ctx_search_dot_out[unit] = sums[0]
+      ctx_newton_decrement_out[unit] = sums[1]
 
   return kernel
 
@@ -8192,6 +8233,7 @@ def _cholesky_factorize_solve(
           ctx.h_tile_is_diag,
           ctx.quad_changed_count,
           state_changed,
+          PoolProblems(),
           ctx.hfactor,
         ],
         outputs=[
