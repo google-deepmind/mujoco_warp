@@ -65,6 +65,7 @@ def _contact_weights_kernel(
   flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_celladr: wp.array[int],
+  flex_cagevertadr: wp.array[int],
   flex_nodeadr: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemadr: wp.array[int],
@@ -73,6 +74,8 @@ def _contact_weights_kernel(
   flex_nodebodyid: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_cellempty: wp.array[bool],
+  flex_vertnode: wp.array[wp.vec4i],
+  flex_vertweight: wp.array[wp.vec4],
   flex_elem: wp.array[int],
   flex_vert0: wp.array[wp.vec3],
   flex_rod_has_twist: wp.array[bool],
@@ -100,6 +103,7 @@ def _contact_weights_kernel(
     flex_interp,
     flex_cellnum,
     flex_celladr,
+    flex_cagevertadr,
     flex_nodeadr,
     flex_vertadr,
     flex_elemadr,
@@ -108,6 +112,8 @@ def _contact_weights_kernel(
     flex_nodebodyid,
     flex_vertbodyid,
     flex_cellempty,
+    flex_vertnode,
+    flex_vertweight,
     flex_elem,
     flex_vert0,
     flex_rod_has_twist,
@@ -138,11 +144,14 @@ def _interp_weights_kernel(
   flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_celladr: wp.array[int],
+  flex_cagevertadr: wp.array[int],
   flex_nodeadr: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
   flex_nodebodyid: wp.array[int],
   flex_cellempty: wp.array[bool],
+  flex_vertnode: wp.array[wp.vec4i],
+  flex_vertweight: wp.array[wp.vec4],
   flex_elem: wp.array[int],
   flex_vert0: wp.array[wp.vec3],
   # Data in:
@@ -161,11 +170,14 @@ def _interp_weights_kernel(
     flex_interp,
     flex_cellnum,
     flex_celladr,
+    flex_cagevertadr,
     flex_nodeadr,
     flex_vertadr,
     flex_elemdataadr,
     flex_nodebodyid,
     flex_cellempty,
+    flex_vertnode,
+    flex_vertweight,
     flex_elem,
     flex_vert0,
     flexvert_xpos_in,
@@ -778,8 +790,9 @@ class SupportTest(parameterized.TestCase):
 
     # Compare with numpy cholesky on symmetrized Hessian
     U_numpy = np.linalg.cholesky(SPD_active_hessian).T
+    # the factorization leaves the lower triangle as it was
     np.testing.assert_allclose(
-      U_result[:nv, :nv],
+      np.triu(U_result[:nv, :nv]),
       U_numpy,
       rtol=1e-4,
       atol=1e-4,
@@ -787,7 +800,7 @@ class SupportTest(parameterized.TestCase):
     )
 
     # Verify U.T @ U = A (symmetrized Hessian)
-    A_reconstructed = U_result[:nv, :nv].T @ U_result[:nv, :nv]
+    A_reconstructed = np.triu(U_result[:nv, :nv]).T @ np.triu(U_result[:nv, :nv])
     np.testing.assert_allclose(
       A_reconstructed,
       SPD_active_hessian,
@@ -799,7 +812,7 @@ class SupportTest(parameterized.TestCase):
     # Verify the search direction against the symmetrized Hessian solution.
     x_numpy = np.linalg.solve(SPD_active_hessian, b)
     np.testing.assert_allclose(x_result[:nv], x_numpy, rtol=1e-3, atol=1e-3)
-    np.testing.assert_allclose(U_fused_result[:nv, :nv], U_numpy, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.triu(U_fused_result[:nv, :nv]), U_numpy, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(search_result, -x_numpy, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(sums_result, [x_numpy @ x_numpy, b @ x_numpy], rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(search_solve_result, -x_numpy, rtol=1e-3, atol=1e-3)
@@ -827,7 +840,7 @@ class SupportTest(parameterized.TestCase):
       outputs=[Mgrad_solve.reshape(shape=(nworld, nv_pad, 1))],
       block_dim=m.block_dim.update_gradient_cholesky,
     )
-    np.testing.assert_allclose(hfactor_augmented.numpy()[0, :nv, :nv], U_numpy, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.triu(hfactor_augmented.numpy()[0, :nv, :nv]), U_numpy, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(Mgrad_augmented.numpy()[0, :nv], x_numpy, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(Mgrad_solve.numpy()[0, :nv], np.linalg.solve(SPD_active_hessian, solve_b), rtol=1e-3, atol=1e-3)
 
@@ -1285,6 +1298,7 @@ class SupportTest(parameterized.TestCase):
         m.flex_interp,
         m.flex_cellnum,
         m.flex_celladr,
+        m.flex_cagevertadr,
         m.flex_nodeadr,
         m.flex_vertadr,
         m.flex_elemadr,
@@ -1293,6 +1307,8 @@ class SupportTest(parameterized.TestCase):
         m.flex_nodebodyid,
         m.flex_vertbodyid,
         m.flex_cellempty,
+        m.flex_vertnode,
+        m.flex_vertweight,
         m.flex_elem,
         m.flex_vert0,
         m.flex_rod_has_twist,
@@ -1378,11 +1394,14 @@ class SupportTest(parameterized.TestCase):
         m.flex_interp,
         m.flex_cellnum,
         m.flex_celladr,
+        m.flex_cagevertadr,
         m.flex_nodeadr,
         m.flex_vertadr,
         m.flex_elemdataadr,
         m.flex_nodebodyid,
         m.flex_cellempty,
+        m.flex_vertnode,
+        m.flex_vertweight,
         m.flex_elem,
         m.flex_vert0,
         d.flexvert_xpos,

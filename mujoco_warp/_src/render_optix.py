@@ -319,28 +319,27 @@ def build_scene_bvh(mjm: mujoco.MjModel, mjd: mujoco.MjData, rc: RenderContext, 
   flex_id_offset = nworld * mjm.ngeom
   records = wp.empty(flex_offset + len(flexes), dtype=wo.Instance)
 
+  @wp.kernel(module="unique", enable_backward=False)
+  def write_flex_instances(
+    # In:
+    flexid: wp.array[int],
+    traversable: wp.array[wp.uint64],
+    mask: wp.array[wp.uint32],
+    # Out:
+    instances_out: wp.array[wo.Instance],
+  ):
+    i = wp.tid()
+    instances_out[wp.static(flex_offset) + i] = wo.make_instance(
+      wp.identity(3, float),
+      wp.vec3(0.0),
+      traversable[i],
+      wp.uint32(wp.static(flex_id_offset) + flexid[i]),
+      wp.uint32(_TRIANGLE_SBT_OFFSET),
+      mask[i],
+      wp.uint32(wp.static(int(wo.InstanceFlags.DISABLE_ANYHIT))),
+    )
+
   if flexes:
-
-    @wp.kernel(module="unique", enable_backward=False)
-    def write_flex_instances(
-      # In:
-      flexid: wp.array[int],
-      traversable: wp.array[wp.uint64],
-      mask: wp.array[wp.uint32],
-      # Out:
-      instances_out: wp.array[wo.Instance],
-    ):
-      i = wp.tid()
-      instances_out[wp.static(flex_offset) + i] = wo.make_instance(
-        wp.identity(3, float),
-        wp.vec3(0.0),
-        traversable[i],
-        wp.uint32(wp.static(flex_id_offset) + flexid[i]),
-        wp.uint32(_TRIANGLE_SBT_OFFSET),
-        mask[i],
-        wp.uint32(wp.static(int(wo.InstanceFlags.DISABLE_ANYHIT))),
-      )
-
     # Fully transparent flexes are invisible to rays, as in the BVH renderer.
     wp.launch(
       write_flex_instances,

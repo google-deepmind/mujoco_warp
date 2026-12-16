@@ -1074,16 +1074,23 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   n_aa = rc.samples_per_pixel
   # Hoist tile_rows before defining _render_megakernel so its closure does not retain rc.
   tile_rows = TILE_ROWS[rc.backend]
-  has_mesh_bvh = bool({int(GeomType.MESH), int(GeomType.SDF), int(GeomType.HFIELD), int(GeomType.FLEX)} & set(geom_ray_types))
-  # OptiX caps registers in its pipeline instead.
-  cap_registers = block_dim > 0 and nsamples == 1 and not has_mesh_bvh and not has_splats and not rc.use_shadows and nlight <= 2
+  has_nested_bvh = has_splats or bool(
+    {int(GeomType.MESH), int(GeomType.SDF), int(GeomType.HFIELD), int(GeomType.FLEX)} & set(geom_ray_types)
+  )
+  # Cap Warp megakernel registers via launch_bounds to raise SM occupancy (OptiX caps registers
+  # in its pipeline instead). Nested BVH kernels (mesh/hfield/flex/splat) target 640 threads/SM
+  # (96 regs/thread); primitive-only kernels target 768 threads/SM (80 regs/thread).
+  launch_bounds = None
+  if rc.backend == "warp" and block_dim > 0:
+    target_threads = 640 if has_nested_bvh else 768
+    launch_bounds = (block_dim, max(1, target_threads // block_dim))
 
   @wp.kernel(
     module="unique",
     enable_backward=False,
     grid_stride=False,
     module_options={"fast_math": rc.use_fast_math, "max_unroll": 6},
-    launch_bounds=(block_dim, max(1, 640 // block_dim)) if cap_registers else None,
+    launch_bounds=launch_bounds,
   )
   def _render_megakernel(
     # Model:
@@ -1094,7 +1101,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     geom_rgba: wp.array2d[wp.vec4],
     cam_projection: wp.array[int],
     cam_fovy: wp.array2d[float],
-    cam_sensorsize: wp.array[wp.vec2],
+    cam_sensorsize: wp.array2d[wp.vec2],
     cam_intrinsic: wp.array2d[wp.vec4],
     cam_distortion: wp.array2d[vec8],
     light_type: wp.array2d[int],
@@ -1228,7 +1235,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
     if wp.static(not rc_static["use_precomputed_rays"]):
       cam_fovy_val = cam_fovy[worldid % cam_fovy.shape[0], mujoco_cam_id]
-      cam_sensor_val = cam_sensorsize[mujoco_cam_id]
+      cam_sensor_val = cam_sensorsize[worldid % cam_sensorsize.shape[0], mujoco_cam_id]
       cam_intr_val = cam_intrinsic[worldid % cam_intrinsic.shape[0], mujoco_cam_id]
       if wp.static(rc_static["has_lens_distortion"]):
         cam_dist_val = cam_distortion[worldid % cam_distortion.shape[0], mujoco_cam_id]
