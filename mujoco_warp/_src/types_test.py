@@ -404,7 +404,6 @@ class TypesTest(parameterized.TestCase):
       "body_branch_start",
       "kinematics_lanes",
       "island_tree_nv",
-      "island_tree_nv_min",
       "mocap_bodyid",
       "body_fluid_ellipsoid",
       "body_is_free",

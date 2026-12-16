@@ -10541,6 +10541,11 @@ _ONCHIP_STAGE_ROWS = 4
 _ONCHIP_STAGE_BUFFERS = 2
 
 
+def onchip_jacobian_aligned(J: wp.array) -> bool:
+  """Whether J is contiguous storage on a 16-byte boundary (a Jacobian without rows has none)."""
+  return J.ptr is not None and J.ptr % 16 == 0 and J.is_contiguous
+
+
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   """Whether the megakernel of a model is the on-chip tier."""
   if not d.qacc.device.is_cuda or m.nv > types.H_ONE_TILE_MAX:
@@ -10549,9 +10554,9 @@ def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   # the megakernel there; sparse elliptic models keep the megakernel's incremental Hessian)
   if m.opt.cone == types.ConeType.ELLIPTIC and (m.is_sparse or m.nv > 32):
     return False
-  # the tier copies a dense Jacobian row 16 bytes at a time, which must be aligned
-  J = d.efc.J
-  if not m.is_sparse and (J.ptr % 16 != 0 or J.strides[1] % 16 != 0 or J.strides[2] != 4):
+  # the tier copies a dense Jacobian row 16 bytes at a time: every row must start on such a
+  # boundary
+  if not m.is_sparse and not (onchip_jacobian_aligned(d.efc.J) and d.efc.J.shape[2] % 4 == 0):
     return False
   return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
 
@@ -10601,22 +10606,19 @@ def solve_megakernel_onchip(
   warmstart: bool,
   run_qacc_smooth: bool,
   groups: bool = False,
-  group_min: int = 0,
 ):
   """The Newton solve of a world in one block, with its state on-chip.
 
-  groups: a block solves groups of the island solver instead, one after the other: those of
-  more than group_min and up to nv dofs with dense rows, or with sparse rows if is_sparse (nv
-  is at most 32, or up to 48 for the groups of 33 to 48 dofs). A group's dofs and rows are a
-  range of the island solver's dof rows and of the world's rows, and the dofs past its own are
-  padding.
+  groups: a block solves groups of the island solver instead, one after the other: those with
+  dense rows, or with sparse rows if is_sparse (nv is at most 32, or up to 48 for the groups of
+  33 to 48 dofs). A group's dofs and rows are a range of the island solver's dof rows and of the
+  world's rows, and the dofs past its own are padding.
   """
   # (a group's rows are offset on the pyramidal paths only, and a group has rows)
   if groups and (elliptic or run_qacc_smooth):
     raise ValueError("On-chip island groups require pyramidal cones and run_qacc_smooth=False.")
   ISLAND = groups
-  GROUP_MIN = group_min
-  # the island solver's list of the groups: of one tile, or of one tile of up to 48 dofs
+  # the island solver's list of the groups: of up to 32 dofs, or of 33 to 48
   LIST = 1 if nv <= 32 else 2
   TS = nv
   TSP = nv_pad
@@ -11161,9 +11163,6 @@ def solve_megakernel_onchip(
         if (dense[0] == 0) != wp.static(IS_SPARSE):
           continue
         ndof = group_ndof_in[group]
-        # (the groups of other sizes are another kernel's)
-        if ndof <= wp.static(GROUP_MIN) or ndof > wp.static(TS):
-          continue
         jbase = dense[1]
         jstride = island.dense_stride(ndof)
         nefc = nefc_in[group]

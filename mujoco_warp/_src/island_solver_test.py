@@ -1467,19 +1467,14 @@ class IslandSolverTest(parameterized.TestCase):
             _, nrv = solver.onchip_row_budget(island_solver._TILE, island_solver._TILE, d.njmax)
           if one_block:
             stack.enter_context(mock.patch.object(island_solver, "_nblock", lambda d, per_sm=1: 1))
-        launch = stack.enter_context(mock.patch.object(island_solver, "_launch_onchip", wraps=island_solver._launch_onchip))
         kind = stack.enter_context(
           mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind)
         )
         mjw.forward(m, d)
-      self.assertEqual(launch.call_count, int(onchip))
-      if onchip:
-        # a kernel each for the single boxes, the chain, the sparse rows of a tile and of more
-        small, tile, wide = island_solver._ONCHIP_SMALL_NV, island_solver._TILE, island_solver._ONE_TILE_NV
-        self.assertEqual(
-          [call.args[4:] for call in kind.call_args_list],
-          [(small, False, 0), (island.dense_width(m), False, small), (tile, True, 0), (wide, True, 0)],
-        )
+      # a kernel for the dense rows, as wide as the chain, and one each for the sparse rows of a
+      # tile and of more
+      kinds = [(island.dense_width(m), False), (island_solver._TILE, True), (island_solver._ONE_TILE_NV, True)]
+      self.assertEqual([call.args[4:] for call in kind.call_args_list], kinds if onchip else [])
       nefc = d.nefc.numpy()
       force, state = d.efc.force.numpy(), d.efc.state.numpy()
       for w in range(4):
@@ -1493,22 +1488,16 @@ class IslandSolverTest(parameterized.TestCase):
     g = island.group_buffers(m, d)
     width, group_nv, group_nefc = g.group_dense.numpy()[:, :, 0], g.group_nv.numpy(), g.group_nefc.numpy()
     efc_group, efc_type = g.efc_group.numpy(), d.efc.type.numpy()
-    classes, kinds, dense_nv, rows = set(), set(), set(), 0
+    classes, kinds, rows = set(), set(), 0
     for w in range(4):
       for r in range(nefc[w]):
         group = efc_group[w, r]
         nv = group_nv[w, group]
         kinds.add((bool(width[w, group] > 0), 1 + int(nv > island_solver._TILE) + int(nv > island_solver._ONE_TILE_NV)))
-        if width[w, group] > 0:
-          dense_nv.add(int(nv))
         if nv <= island_solver._ONE_TILE_NV:
           classes.add(int(efc_type[w, r]))
           rows = max(rows, group_nefc[w, group])
     self.assertEqual(kinds, {(dense, 1), (False, 2), (False, 3)})
-    if dense:
-      # (the dense groups of both kernel sizes)
-      self.assertLessEqual(min(dense_nv), island_solver._ONCHIP_SMALL_NV)
-      self.assertGreater(max(dense_nv), island_solver._ONCHIP_SMALL_NV)
     self.assertIn(int(types.ConstraintType.EQUALITY), classes)
     self.assertIn(int(types.ConstraintType.FRICTION_DOF), classes)
     self.assertIn(int(types.ConstraintType.LIMIT_JOINT), classes)
@@ -1519,54 +1508,6 @@ class IslandSolverTest(parameterized.TestCase):
     # (not the rows' forces: the pyramids of a resting box share its load in more than one way)
     for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc.Ma"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
-
-  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
-  def test_onchip_groups_kernels(self):
-    """The dense kernels are launched for, and sized by, the groups the model's trees allow."""
-    small, tile, wide = island_solver._ONCHIP_SMALL_NV, island_solver._TILE, island_solver._ONE_TILE_NV
-    boxes = """
-      <replicate count="9" offset="1 0 0">
-        <body pos="0 0 .05">
-          <freejoint/>
-          <geom type="box" size=".05 .05 .05"/>
-        </body>
-      </replicate>
-    """
-    # trees of 18 DOFs: a free body with four limbs
-    stars = """
-      <replicate count="3" offset="1 0 0">
-        <body pos="0 0 .1">
-          <freejoint/>
-          <geom type="sphere" size=".05"/>
-          <replicate count="4" euler="0 0 90">
-            <body pos=".1 0 0">
-              <joint type="ball"/>
-              <geom type="capsule" fromto="0 0 0 .1 0 0" size=".02"/>
-            </body>
-          </replicate>
-        </body>
-      </replicate>
-    """
-    for bodies, expected in (
-      (boxes, [(small, False, 0), (tile, True, 0), (wide, True, 0)]),
-      # (sized by the dense rows of the stars)
-      (stars, [(20, False, small), (tile, True, 0), (wide, True, 0)]),
-    ):
-      _, _, m, d = test_data.fixture(
-        xml=f"""
-        <mujoco>
-          <worldbody>
-            <geom type="plane" size="10 10 .1"/>
-            {bodies}
-          </worldbody>
-        </mujoco>
-        """,
-        overrides={"opt.cone": ConeType.PYRAMIDAL},
-      )
-      _islands(m, True)
-      with mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind) as kind:
-        mjw.forward(m, d)
-      self.assertEqual([call.args[4:] for call in kind.call_args_list], expected)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
   def test_onchip_groups_odd_size(self):

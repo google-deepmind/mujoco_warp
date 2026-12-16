@@ -962,6 +962,28 @@ class SolverTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
+  def test_megakernel_onchip_no_storage(self):
+    """A dense Jacobian without storage (njmax = 0) is left to the megakernel."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 .3 0 0" size=".02"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_DENSE},
+    )
+    d = mjw.make_data(mjm, nworld=2, njmax=0)
+    self.assertFalse(solver._megakernel_onchip(m, d))
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_allclose(d.qacc.numpy(), d.qacc_smooth.numpy(), rtol=1e-5)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   def test_megakernel_onchip_no_rows(self):
     """A world without rows is solved without qacc_smooth, and gets no constraint force."""
     m, d = _megakernel_fixture(ConeType.PYRAMIDAL, mujoco.mjtJacobian.mjJAC_DENSE, 3)

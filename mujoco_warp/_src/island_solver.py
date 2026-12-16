@@ -52,6 +52,7 @@ from mujoco_warp._src.solver import jtdaj_upper_nblock
 from mujoco_warp._src.solver import linesearch_iterative_kernel_func
 from mujoco_warp._src.solver import newton_converged
 from mujoco_warp._src.solver import onchip_block_dim
+from mujoco_warp._src.solver import onchip_jacobian_aligned
 from mujoco_warp._src.solver import onchip_row_budget
 from mujoco_warp._src.solver import solve_megakernel_onchip
 from mujoco_warp._src.support import mul_m_indices
@@ -77,10 +78,6 @@ def _island_pool_size(nv: int, ntree: int, tile: int) -> tuple[int, int]:
   nrow = -(-(nv + (tile - 1) * ntree) // tile) * tile + nv // (_ONE_TILE_NV + 1) * _blocked_rows(nv)
   return ntile, nrow
 
-
-# dense groups of up to half a tile's DOFs have an on-chip kernel of that size: in the tile-sized
-# one their padding costs more than the megakernel's half tile (measured on sm_120)
-_ONCHIP_SMALL_NV = _TILE // 2
 
 # persistent blocks per SM of the group kernels
 _BLOCKS_PER_SM = 32
@@ -449,7 +446,7 @@ def _init_rows(width: int, evaluate: bool, skip_onchip: bool = False):
       if done_in[worldid, islandid]:
         continue
       if wp.static(SKIP_ONCHIP):
-        if group_nv_in[worldid, islandid] <= _ONE_TILE_NV:
+        if not _blocked(group_nv_in[worldid, islandid]):
           continue
       block = island_dense_in[worldid, islandid]
       # sparse rows find their DOFs' rows through dof2row
@@ -2142,44 +2139,28 @@ def _onchip_groups(m: types.Model, d: types.Data) -> bool:
     and m.opt.iterations > 0
     # a row can hold the DOFs of sleeping trees, which are outside its group
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
-    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a
-    # contiguous efc.J
-    and d.efc.J.ptr is not None
-    and d.efc.J.ptr % 16 == 0
-    and d.efc.J.is_contiguous
+    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within efc.J
+    and onchip_jacobian_aligned(d.efc.J)
   )
 
 
 def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
   """Solves the groups of up to _ONE_TILE_NV DOFs from the start point on, a block each.
 
-  A kernel each for the groups with dense rows of up to half a tile's DOFs and of more, for the
-  groups of one tile with sparse rows, and for the groups of more than a tile's DOFs, which take
-  two warps. The dense kernels are launched only where the model's trees allow their groups.
+  A kernel each for the groups with dense rows, for the groups of one tile with sparse rows, and
+  for the groups of more than a tile's DOFs, which take two warps.
   """
-  kinds = []
-  # a group with dense rows is whole trees of at most width DOFs in all
-  width = island.dense_width(m)
-  if m.island_tree_nv_min <= _ONCHIP_SMALL_NV:
-    kinds.append((_ONCHIP_SMALL_NV, False, 0))
-  if width > _ONCHIP_SMALL_NV:
-    kinds.append((width, False, _ONCHIP_SMALL_NV))
-  kinds.append((_TILE, True, 0))
+  # (no group with dense rows has more DOFs than their width: a narrower kernel has less padding)
+  kinds = [(island.dense_width(m), False), (_TILE, True)]
   if m.nv > _TILE:
     # (no group has more DOFs than the model)
-    kinds.append((min(m.nv, _ONE_TILE_NV), True, 0))
-  for size, sparse, group_min in kinds:
-    _launch_onchip_kind(m, d, ctx, g, size, sparse, group_min)
+    kinds.append((min(m.nv, _ONE_TILE_NV), True))
+  for size, sparse in kinds:
+    _launch_onchip_kind(m, d, ctx, g, size, sparse)
 
 
 def _launch_onchip_kind(
-  m: types.Model,
-  d: types.Data,
-  ctx: types.IslandContext,
-  g: types.IslandGroups,
-  size: int,
-  sparse: bool,
-  group_min: int,
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, size: int, sparse: bool
 ):
   flat = d.nworld * m.ntree
   block_dim = onchip_block_dim(size)
@@ -2187,18 +2168,7 @@ def _launch_onchip_kind(
   nr_shared, nr_values = onchip_row_budget(size_pad, block_dim, d.njmax)
   wp.launch_tiled(
     solve_megakernel_onchip(
-      size,
-      size_pad,
-      nr_shared,
-      nr_values,
-      sparse,
-      False,
-      m.opt.ls_iterations,
-      int(m.opt.warn_overflow),
-      True,
-      False,
-      True,
-      group_min,
+      size, size_pad, nr_shared, nr_values, sparse, False, m.opt.ls_iterations, int(m.opt.warn_overflow), True, False, True
     ),
     dim=_nblock(d),
     inputs=[
@@ -2267,7 +2237,7 @@ def _launch_megakernel(
   g: types.IslandGroups,
   wide: bool,
   rhs: bool = False,
-  onchip: bool = False,
+  blocked_only: bool = False,
 ):
   nrow = ctx.qacc.shape[1]
   flat = d.nworld * m.ntree
@@ -2287,7 +2257,7 @@ def _launch_megakernel(
       m.opt.cone == types.ConeType.ELLIPTIC,
       max(3, int(m.nmaxcondim)),
       rhs,
-      onchip,
+      blocked_only,
     ),
     # persistent blocks: a block per possible group would mostly exit at once
     dim=_nblock(d),
