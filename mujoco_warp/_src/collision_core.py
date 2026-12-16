@@ -22,6 +22,7 @@ import warp as wp
 
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_trid_index
+from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import ContactType
@@ -879,7 +880,7 @@ class CollisionContext:
     epa_face: polytope faces (three indices)        (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
     epa_pr: projection of origin on polytope faces  (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
     epa_norm2: epa_pr * epa_pr                      (naccdmax, 6 + MJ_MAX_EPAFACES * epa_iterations)
-    epa_horizon: index pair (i, j) of horizon edges (naccdmax, MJ_MAX_EPAHORIZON)
+    epa_horizon: index pair (i, j) of horizon edges (naccdmax, epa_horizon_size(epa_iterations))
     multiccd_polygon: clipped contact surface       (naccdmax, 2 * npolygonmax)
     multiccd_clipped: clipped contact surface (tmp) (naccdmax, 2 * npolygonmax)
     multiccd_pnormal: clipping polygon plane normal (naccdmax, npolygonmax)
@@ -1013,6 +1014,11 @@ def sap_range(
   limit = wp.min(n - 1, limit)
 
   range_out[worldid, sortedid] = limit - sortedid
+
+
+def epa_horizon_size(epa_iterations: int) -> int:
+  """Return the per-polytope edge capacity used by MuJoCo's epaBufferLayout."""
+  return MJ_MAX_EPAHORIZON + max(epa_iterations - 35, 0)
 
 
 def multiccd_scratch_dims(
