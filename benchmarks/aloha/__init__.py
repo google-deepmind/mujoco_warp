@@ -19,7 +19,7 @@ BENCHMARKS = [
     "mjcf": "scene_pot.xml",
     "nworld": 8192,
     "nconmax": 24,
-    "nccdmax": 2,
+    "nccdmax": 4,
     "njmax": 128,
     "replay": "lift_pot.npz",
     "assets": [(ASSETS[0], "aloha")],
