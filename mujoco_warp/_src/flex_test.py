@@ -36,6 +36,7 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import io
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
+from mujoco_warp.test_data.collision_sdf.utils import register_sdf_plugins
 
 
 def _reset_flex_contacts(d: mjw.Data):
@@ -4452,24 +4453,6 @@ class FlexCollisionTest(parameterized.TestCase):
         </asset>
         <worldbody>
           <geom type="hfield" hfield="terrain"/>
-          <flexcomp type="grid" count="2 2 1" spacing=".2 .2 .1" pos="0 0 0.1" name="cloth" dim="2"/>
-        </worldbody>
-      </mujoco>
-      """,
-    ),
-    (
-      "sdf",
-      """
-      <mujoco>
-        <asset>
-          <mesh name="cube"
-           vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
-        </asset>
-        <worldbody>
-          <body pos="0 0 1">
-            <freejoint/>
-            <geom type="sdf" mesh="cube"/>
-          </body>
           <flexcomp type="grid" count="2 2 1" spacing=".2 .2 .1" pos="0 0 0.1" name="cloth" dim="2"/>
         </worldbody>
       </mujoco>
@@ -10783,6 +10766,610 @@ class FlexRodBendingTest(parameterized.TestCase):
       self.assertGreater(abs(plastic[padr_s + 1]), 0.1)
       self.assertGreater(np.linalg.norm(plastic[padr_l : padr_l + n_loop]), 0.1)
       self.assertGreater(np.linalg.norm(plastic[padr_l + n_loop : padr_l + 2 * n_loop]), 0.05)
+
+
+class FlexSDFCollisionTest(parameterized.TestCase):
+  """Tests for flex-SDF collision across 2D and 3D flexes."""
+
+  @classmethod
+  def setUpClass(cls):
+    register_sdf_plugins(mjw)
+
+  def _run_forward(self, mjm, mjd, m, d, nworld, qpos_offset=None):
+    """Runs poisoned mjw.forward across perturbed worlds and asserts valid contact fields."""
+    if qpos_offset is None:
+      qpos_offset = np.zeros(mjm.nq)
+      qpos_offset[:3] = [0.02, 0.0, 0.01]
+    qpos = mjd.qpos + np.arange(nworld)[:, None] * qpos_offset
+    d.qpos.assign(qpos)
+    _reset_flex_contacts(d)
+    d.contact.includemargin.fill_(wp.inf)
+    d.contact.flex.fill_(-1)
+    d.overflow.fill_(0)
+    d.qfrc_constraint.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+
+    mjw.forward(m, d)
+    np.testing.assert_equal(d.overflow.numpy(), 0)
+    return qpos
+
+  def _assert_sdf_parity(self, mjm, mjd, m, d, nworld, strict=False, sdf_only=False, qpos_offset=None, min_dist_atol=2.5e-2):
+    """Checks flex-SDF contact invariants and MuJoCo C parity across worlds."""
+    qpos = self._run_forward(mjm, mjd, m, d, nworld, qpos_offset=qpos_offset)
+
+    nacon = int(d.nacon.numpy()[0])
+    worldid = d.contact.worldid.numpy()[:nacon]
+    dist = d.contact.dist.numpy()[:nacon]
+    pos = d.contact.pos.numpy()[:nacon]
+    frame = d.contact.frame.numpy()[:nacon].reshape(-1, 9)
+    includemargin = d.contact.includemargin.numpy()[:nacon]
+    geom = d.contact.geom.numpy()[:nacon]
+    flex = d.contact.flex.numpy()[:nacon]
+    elem = d.contact.elem.numpy()[:nacon]
+    vert = d.contact.vert.numpy()[:nacon]
+    qfrc_constraint = d.qfrc_constraint.numpy()
+    qacc = d.qacc.numpy()
+
+    world_dist = []
+    for w in range(nworld):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd)
+      is_sdf = (geom[:, 0] >= 0) & (mjm.geom_type[geom[:, 0]] == mujoco.mjtGeom.mjGEOM_SDF)
+      ids = np.flatnonzero((worldid == w) & (is_sdf | (not sdf_only)))
+      self.assertGreater(len(ids), 0)
+
+      # Verify MJW invariants for every SDF-flex contact in world w
+      sdf_ids = np.flatnonzero((worldid == w) & is_sdf)
+      pair_counts = {}
+      for j in sdf_ids:
+        g, f, e = int(geom[j, 0]), int(flex[j, 1]), int(elem[j, 1])
+        pair_counts[(g, f)] = pair_counts.get((g, f), 0) + 1
+        self.assertEqual(int(geom[j, 1]), -1)
+        self.assertEqual(int(flex[j, 0]), -1)
+        self.assertEqual(int(elem[j, 0]), -1)
+        np.testing.assert_equal(vert[j], [-1, -1])
+        self.assertTrue(0 <= e < int(mjm.flex_elemnum[f]))
+        if int(mjm.flex_dim[f]) == 3:
+          self.assertLess(int(mjm.flex_elemlayer[int(mjm.flex_elemadr[f]) + e]), int(mjm.flex_activelayers[f]))
+        np.testing.assert_allclose(np.linalg.norm(frame[j, :3]), 1.0, atol=1e-5)
+        expected_inc = float(mjm.geom_margin[g] + mjm.flex_margin[f])
+        expected_gap = float(mjm.geom_gap[g] + mjm.flex_gap[f])
+        self.assertAlmostEqual(float(includemargin[j]), expected_inc, places=6)
+        self.assertLess(float(dist[j]), expected_inc + expected_gap)
+      self.assertTrue(all(cnt <= types.MJ_MAXCONPAIR for cnt in pair_counts.values()))
+
+      # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+      if util_pkg.check_version("mujoco>=4.1.1"):
+        c_geom = mjd.contact.geom[:, 0]
+        c_ids = np.flatnonzero((c_geom >= 0) & (mjm.geom_type[c_geom] == mujoco.mjtGeom.mjGEOM_SDF) | (not sdf_only))
+        self.assertGreater(len(c_ids), 0)
+        self.assertAlmostEqual(float(np.min(dist[ids])), float(np.min(mjd.contact.dist[c_ids])), delta=min_dist_atol)
+        if strict:
+          self.assertEqual(len(ids), len(c_ids))
+          unmatched = set(ids)
+          for i in c_ids:
+            c = mjd.contact[i]
+            j = min(unmatched, key=lambda k: np.linalg.norm(pos[k] - c.pos))
+            unmatched.remove(j)
+            msg = f"world {w} contact {i}"
+            np.testing.assert_allclose(pos[j], c.pos, atol=1e-5, err_msg=msg)
+            np.testing.assert_allclose(dist[j], c.dist, atol=1e-5, err_msg=msg)
+            np.testing.assert_allclose(frame[j, :3], c.frame[:3], atol=1e-4, err_msg=msg)
+            np.testing.assert_equal(geom[j], c.geom, err_msg=msg)
+            np.testing.assert_equal(flex[j], c.flex, err_msg=msg)
+          if not sdf_only:
+            np.testing.assert_allclose(qfrc_constraint[w, :6], mjd.qfrc_constraint[:6], atol=0.5, rtol=0.1)
+            np.testing.assert_allclose(qacc[w, :6], mjd.qacc[:6], atol=0.5, rtol=0.1)
+
+      world_dist.append(np.sort(dist[ids]))
+
+    for w in range(1, nworld):
+      self.assertFalse(np.array_equal(world_dist[0], world_dist[w]))
+
+  def _num_vertices_in_cube(self, mjm, mjd, half_size):
+    """Returns the number of flex vertices inside the cube SDF geom."""
+    geomid = int(np.flatnonzero(mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF)[0])
+    rot = mjd.geom_xmat[geomid].reshape(3, 3)
+    local = (mjd.flexvert_xpos - mjd.geom_xpos[geomid]) @ rot
+    return int(np.sum(np.all(np.abs(local) < half_size, axis=1)))
+
+  @parameterized.parameters(1, 2)
+  def test_contact_parity_mesh(self, nworld):
+    """Tests 2D cloth against mesh SDF with both unpolished and polished paths."""
+    xml = """
+      <mujoco>
+        <option sdf_iterations="{iters}"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="6 6 1" spacing=".15 .15 .1" pos="0 0 .28" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """
+    mjm0, mjd0, m0, d0 = test_data.fixture(xml=xml.format(iters=0), nworld=nworld, nconmax=types.MJ_MAXCONPAIR, njmax=600)
+    self._assert_sdf_parity(mjm0, mjd0, m0, d0, nworld, strict=True)
+
+    mjm, mjd, m, d = test_data.fixture(xml=xml.format(iters=10), nworld=nworld, nconmax=types.MJ_MAXCONPAIR, njmax=600)
+    self._assert_sdf_parity(mjm, mjd, m, d, nworld)
+
+  @parameterized.parameters(1, 2)
+  def test_contact_parity_dim3_activelayers(self, nworld):
+    """Tests 3D tetrahedral flex against SDF and skips elements with layer >= activelayers."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="block" type="grid" count="3 3 3" spacing=".1 .1 .1" pos="0 0 .25" dim="3" radius=".005">
+            <contact selfcollide="none" activelayers="1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2 * types.MJ_MAXCONPAIR,
+      njmax=800,
+    )
+    self.assertTrue(np.any(mjm.flex_elemlayer >= mjm.flex_activelayers[0]))
+    self._assert_sdf_parity(mjm, mjd, m, d, nworld)
+
+  @parameterized.parameters(1, 2)
+  def test_contact_parity_plugin(self, nworld):
+    """Tests that contacts between a cloth and a plugin SDF match MuJoCo."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <extension>
+          <plugin plugin="mujoco.sdf.torus">
+            <instance name="torus">
+              <config key="radius1" value="0.3"/>
+              <config key="radius2" value="0.1"/>
+            </instance>
+          </plugin>
+        </extension>
+        <asset>
+          <mesh name="torus">
+            <plugin instance="torus"/>
+          </mesh>
+        </asset>
+        <worldbody>
+          <body euler="5 15 0">
+            <freejoint/>
+            <geom type="sdf" mesh="torus">
+              <plugin instance="torus"/>
+            </geom>
+          </body>
+          <flexcomp name="cloth" type="grid" count="8 8 1" spacing=".12 .12 .1" pos="0 0 .08" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2 * types.MJ_MAXCONPAIR,
+      njmax=800,
+    )
+    self._assert_sdf_parity(mjm, mjd, m, d, nworld)
+
+  @parameterized.parameters(1, 2)
+  def test_contact_parity_maxconpair(self, nworld):
+    """Tests that dense cloth penetration >512 elements caps cleanly at MJ_MAXCONPAIR per world."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body pos="-.3 0 0" euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="20 20 1" spacing=".04 .04 .1" pos="0 0 .2" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=nworld * types.MJ_MAXCONPAIR,
+      njmax=1200,
+    )
+    self.assertGreater(self._num_vertices_in_cube(mjm, mjd, 0.3), 3 * types.MJ_MAXCONPAIR)
+    self._assert_sdf_parity(mjm, mjd, m, d, nworld)
+    self.assertEqual(int(d.nacon.numpy()[0]), nworld * types.MJ_MAXCONPAIR)
+
+  @parameterized.parameters(1, 2)
+  def test_contact_parity_margin_gap(self, nworld):
+    """Tests that separated flex-SDF pairs within margin + gap emit positive-distance contacts."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".2 .2 .2"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="sdf" mesh="cube" margin="0.015" gap="0.015"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="5 5 1" spacing=".1 .1 .1" pos="0 0 .22" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=nworld * types.MJ_MAXCONPAIR,
+      njmax=800,
+    )
+    self._assert_sdf_parity(mjm, mjd, m, d, nworld, min_dist_atol=5e-3)
+    dists = d.contact.dist.numpy()[: int(d.nacon.numpy()[0])]
+    self.assertTrue(np.all((dists > 0.0) & (dists < 0.03)))
+
+  def test_sdf_iterations_zero_and_cap(self):
+    """Tests that sdf_iterations=0 skips polish and sdf_iterations>3 caps at 3 iterations."""
+    xml_template = """
+      <mujoco>
+        <option sdf_iterations="{iters}"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="6 6 1" spacing=".15 .15 .1" pos="0 0 .28" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """
+    _, _, m0, d0 = test_data.fixture(xml=xml_template.format(iters=0), nconmax=100)
+    launched = []
+    orig_launch = wp.launch
+
+    def record_launch(kernel, *args, **kwargs):
+      launched.append(kernel)
+      return orig_launch(kernel, *args, **kwargs)
+
+    with mock.patch.object(wp, "launch", side_effect=record_launch):
+      mjw.collision(m0, d0)
+    self.assertNotIn(collision_flex._flex_sdf_select, launched)
+    self.assertNotIn(collision_flex._flex_sdf_polish, launched)
+    n0 = int(d0.nacon.numpy()[0])
+    min0 = float(np.min(d0.contact.dist.numpy()[:n0]))
+
+    _, _, m3, d3 = test_data.fixture(xml=xml_template.format(iters=3), nconmax=100)
+    _, _, m10, d10 = test_data.fixture(xml=xml_template.format(iters=10), nconmax=100)
+    mjw.collision(m3, d3)
+    mjw.collision(m10, d10)
+    n3 = int(d3.nacon.numpy()[0])
+    n10 = int(d10.nacon.numpy()[0])
+    self.assertEqual(n3, n10)
+    np.testing.assert_allclose(d3.contact.dist.numpy()[:n3], d10.contact.dist.numpy()[:n10], atol=1e-7)
+    self.assertLessEqual(float(np.min(d3.contact.dist.numpy()[:n3])), min0 + 1e-6)
+
+  @parameterized.parameters(1, 2)
+  def test_contact_parity_submillimeter(self, nworld):
+    """Tests that contacts less than a millimeter apart are kept cleanly."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="6 6 1" spacing=".0009 .0009 .1" pos="0 0 .2" dim="2" radius=".0001">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2 * types.MJ_MAXCONPAIR,
+      njmax=600,
+    )
+    self._assert_sdf_parity(mjm, mjd, m, d, nworld, min_dist_atol=2e-3)
+    nacon = int(d.nacon.numpy()[0])
+    wids = d.contact.worldid.numpy()[:nacon]
+    for w in range(nworld):
+      self.assertGreater(int(np.sum(wids == w)), 1)
+
+  def test_contact_parity_mixed(self):
+    """Tests a cloth colliding with a plane, a box, and an SDF geom simultaneously in 3 worlds."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="5 5 .1" pos="0 0 .267"/>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <body pos=".9 0 .118">
+            <freejoint/>
+            <geom type="box" size=".15 .15 .15"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="12 6 1" spacing=".12 .12 .1" pos=".45 0 .27" dim="2" radius=".005">
+            <contact selfcollide="none" contype="2" conaffinity="1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=3,
+      nconmax=600,
+      njmax=2000,
+    )
+    self._assert_sdf_parity(mjm, mjd, m, d, 3, sdf_only=True)
+    geom_type = mjm.geom_type[d.contact.geom.numpy()[: int(d.nacon.numpy()[0]), 0]]
+    for t in (mujoco.mjtGeom.mjGEOM_PLANE, mujoco.mjtGeom.mjGEOM_BOX, mujoco.mjtGeom.mjGEOM_SDF):
+      self.assertIn(t, geom_type)
+
+  @parameterized.parameters(1, 2)
+  def test_contact_parity_offsets(self, nworld):
+    """Tests nonzero flex addresses with both a mesh SDF and a plugin SDF."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <extension>
+          <plugin plugin="mujoco.sdf.torus">
+            <instance name="torus">
+              <config key="radius1" value="0.3"/>
+              <config key="radius2" value="0.1"/>
+            </instance>
+          </plugin>
+        </extension>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+          <mesh name="torus">
+            <plugin instance="torus"/>
+          </mesh>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <body pos=".9 0 .2" euler="5 15 0">
+            <freejoint/>
+            <geom type="sdf" mesh="torus">
+              <plugin instance="torus"/>
+            </geom>
+          </body>
+          <flexcomp name="offset_flex" type="grid" count="4 4 1" spacing=".1 .1 .1" pos="3 0 0" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="cloth" type="grid" count="12 6 1" spacing=".12 .12 .1" pos=".45 0 .28" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=4 * types.MJ_MAXCONPAIR,
+      njmax=1200,
+    )
+    self.assertGreater(mjm.flex_vertadr[1], 0)
+    self.assertGreater(mjm.flex_elemadr[1], 0)
+    self.assertGreater(mjm.flex_elemdataadr[1], 0)
+    np.testing.assert_equal(m.flex_sdf_pair.numpy(), [[0, 0], [0, 1], [1, 0], [1, 1]])
+    self._assert_sdf_parity(mjm, mjd, m, d, nworld)
+
+  @parameterized.named_parameters(
+    (
+      "dim1",
+      """
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="rope" type="grid" count="8 1 1" spacing=".05 .1 .1" pos="0 0 .25" dim="1" radius=".005"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="3 0 0" dim="2" radius=".005"/>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "contype",
+      """
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="6 6 1" spacing=".15 .15 .1" pos="0 0 .28" dim="2" radius=".005">
+            <contact selfcollide="none" contype="2" conaffinity="2"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+  )
+  def test_no_contact(self, xml):
+    """Tests that SDF geoms skip 1D flexes and flexes filtered by contype/conaffinity."""
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nconmax=200)
+    self.assertGreater(self._num_vertices_in_cube(mjm, mjd, 0.3), 0)
+    _reset_flex_contacts(d)
+    mjw.kinematics(m, d)
+    mjw.collision(m, d)
+    self.assertEqual(int(mjd.ncon), 0)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+
+  def test_missing_mesh(self):
+    """Tests that an SDF geom whose batched geom_dataid is -1 gives no contacts in that world."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".3 .3 .3"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="6 6 1" spacing=".15 .15 .1" pos="0 0 .28" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=2 * types.MJ_MAXCONPAIR,
+      njmax=1200,
+    )
+    dataid = np.tile(m.geom_dataid.numpy(), (2, 1))
+    dataid[0, 0] = -1
+    m.geom_dataid = wp.array(dataid, dtype=int)
+    _reset_flex_contacts(d)
+    mjw.forward(m, d)
+
+    worldid = d.contact.worldid.numpy()[: int(d.nacon.numpy()[0])]
+    self.assertEqual(int(np.sum(worldid == 0)), 0)
+    self.assertGreater(int(np.sum(worldid == 1)), 0)
+
+  def test_geom_box_cull_reject(self):
+    """Tests that shrinking geom_aabb in world 0 skips flex-SDF while world 1 collides."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="L"
+                vertex="0 0 0  .3 0 0  .3 .1 0  .1 .1 0  .1 .3 0  0 .3 0  0 0 .8  .3 0 .8  .3 .1 .8  .1 .1 .8  .1 .3 .8  0 .3 .8"
+                face="0 3 1  1 3 2  0 5 3  3 5 4   6 7 9  7 8 9  6 9 11  9 10 11   0 1 7  0 7 6  1 2 8  1 8 7  2 3 9  2 9 8  3 4 10  3 10 9  4 5 11  4 11 10  5 0 6  5 6 11"/>
+        </asset>
+        <worldbody>
+          <body quat=".5964 .3799 .5964 .3799">
+            <freejoint/>
+            <geom type="sdf" mesh="L"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="9 9 1" spacing=".02 .02 .1" pos=".79998 .177 .064" euler="0 89.8 0"
+                    dim="2" radius="0">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=2 * types.MJ_MAXCONPAIR,
+      njmax=1200,
+    )
+    geom_aabb = np.tile(mjm.geom_aabb.reshape(1, mjm.ngeom, 2, 3), (2, 1, 1, 1))
+    geom_aabb[0, 0, 1, np.argmax(geom_aabb[0, 0, 1])] -= 1e-3
+    m.geom_aabb = wp.array(geom_aabb, dtype=wp.vec3)
+    qpos_off = np.concatenate([[1e-5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], np.tile([0.0, 1.0, 0.0], mjm.nflexvert)])
+    d.qpos.assign(mjd.qpos + np.arange(2)[:, None] * qpos_off)
+    _reset_flex_contacts(d)
+    mjw.forward(m, d)
+
+    worldid = d.contact.worldid.numpy()[: int(d.nacon.numpy()[0])]
+    self.assertEqual(int(np.sum(worldid == 0)), 0)
+    self.assertGreater(int(np.sum(worldid == 1)), 0)
+
+  @parameterized.parameters(1, 2)
+  def test_dynamics_parity(self, nworld):
+    """Tests that a cloth falling on a fixed SDF geom matches MuJoCo under ScopedCapture."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sdf_iterations="10"/>
+        <asset>
+          <mesh name="cube" scale=".15 .15 .15"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler="10 20 30">
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="5 5 1" spacing=".1 .1 .1" pos="0 0 .2" dim="2"
+                    radius=".005" mass="1">
+            <contact selfcollide="none"/>
+            <edge equality="true"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=200,
+      njmax=600,
+    )
+    mjds = []
+    for w in range(nworld):
+      mjds.append(mujoco.MjData(mjm))
+      mjds[w].qpos[:] = mjd.qpos - 0.002 * w
+      mujoco.mj_forward(mjm, mjds[w])
+      self.assertGreater(mjds[w].ncon, 0)
+    d.qpos.assign(np.array([x.qpos for x in mjds]))
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    for _ in range(5):
+      for x in mjds:
+        mujoco.mj_step(mjm, x)
+      wp.capture_launch(capture.graph)
+
+    qpos = d.qpos.numpy()
+    qvel = d.qvel.numpy()
+    for w, x in enumerate(mjds):
+      if util_pkg.check_version("mujoco>=4.1.1"):
+        np.testing.assert_allclose(qpos[w], x.qpos, atol=1e-3, err_msg=f"qpos mismatch (world {w})")
+        np.testing.assert_allclose(qvel[w], x.qvel, atol=5e-2, err_msg=f"qvel mismatch (world {w})")
+    if nworld == 2:
+      self.assertFalse(np.allclose(qpos[0], qpos[1], atol=1e-4))
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import dataclasses
 import warp as wp
 
 from mujoco_warp._src import collision_primitive_core
+from mujoco_warp._src import collision_sdf
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_flex
@@ -49,7 +50,10 @@ from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat23
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec5
+from mujoco_warp._src.types import vec8
+from mujoco_warp._src.types import vec8i
 from mujoco_warp._src.types import vec12
+from mujoco_warp._src.types import vec_pluginattr
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
@@ -61,6 +65,10 @@ ENABLE_SAT_PREFILTER: bool = True
 _FLEX_BVH_STACK_SIZE: int = 32
 _FLEX_BVH_QUERY_THREADS: int = 1 << 16
 _FLEX_BVH_MAX_SPLIT_DEPTH: int = 4
+_FLEX_SDF_SEED_LANES: int = 64
+_FLEX_SDF_LANE_CAP: int = 8
+_FLEX_SDF_MAX_SEEDS: int = _FLEX_SDF_SEED_LANES * _FLEX_SDF_LANE_CAP
+_FLEX_SDF_POLISH_EPS: float = 1e-6
 _FEAT_VERT: int = 0
 _FEAT_BOXROD: int = 1
 _FEAT_EDGE: int = 2
@@ -3766,6 +3774,1021 @@ def _feat_pos_match(a: _FlexFeat, qa: wp.vec3, b: _FlexFeat, qb: wp.vec3, eps: f
 
 
 @wp.func
+def _flex_tet_face(fi: int) -> wp.vec3i:
+  """Canonical local vertex indices for triangular faces of a flex element (C kTetFaces)."""
+  if fi == 1:
+    return wp.vec3i(0, 1, 3)
+  if fi == 2:
+    return wp.vec3i(0, 2, 3)
+  if fi == 3:
+    return wp.vec3i(1, 2, 3)
+  return wp.vec3i(0, 1, 2)
+
+
+@wp.func
+def _flex_sdf_pair_scale(
+  # Model:
+  geom_rbound: wp.array2d[float],
+  flex_margin: wp.array[float],
+  flex_gap: wp.array[float],
+  # Data in:
+  flex_aabb_min_in: wp.array2d[wp.vec3],
+  flex_aabb_max_in: wp.array2d[wp.vec3],
+  # In:
+  worldid: int,
+  geomid: int,
+  flexid: int,
+) -> tuple[wp.vec3, float, float, float]:
+  """Returns unpadded flex AABB half-size, flex_mg, pair r_ref, and contactTol."""
+  flex_mg = flex_margin[flexid] + flex_gap[flexid]
+  # Strip flex_margin + flex_gap added by _flex_broadphase_bounds to match C bvh_aabb_dyn root.
+  f_half = wp.max(
+    wp.vec3(0.0),
+    0.5 * (flex_aabb_max_in[worldid, flexid] - flex_aabb_min_in[worldid, flexid]) - wp.vec3(flex_mg),
+  )
+  rb_g = geom_rbound[worldid % geom_rbound.shape[0], geomid]
+  rb_f = wp.length(f_half)
+  return f_half, flex_mg, collision_sdf._pair_r_ref(rb_g, rb_f), collision_sdf._contact_tol(rb_g, rb_f)
+
+
+@wp.func
+def _flex_sdf_cull_setup(
+  # Model:
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  geom_aabb: wp.array3d[wp.vec3],
+  geom_rbound: wp.array2d[float],
+  geom_margin: wp.array2d[float],
+  geom_gap: wp.array2d[float],
+  flex_margin: wp.array[float],
+  flex_gap: wp.array[float],
+  mesh_bvhadr: wp.array[int],
+  mesh_octadr: wp.array[int],
+  plugin: wp.array[int],
+  plugin_attr: wp.array[vec_pluginattr],
+  geom_plugin_index: wp.array[int],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  flex_aabb_min_in: wp.array2d[wp.vec3],
+  flex_aabb_max_in: wp.array2d[wp.vec3],
+  # In:
+  worldid: int,
+  geomid: int,
+  flexid: int,
+) -> tuple[collision_sdf.SdfGeom, collision_sdf.BoxCull, wp.vec3, wp.vec3, float, float, float]:
+  """Builds SdfGeom, world-to-SDF BoxCull, flex AABB center/half-size, detect_margin, r_ref, tol."""
+  sg = collision_sdf._init_sdf_geom(
+    geom_type,
+    geom_dataid,
+    geom_size,
+    geom_aabb,
+    geom_rbound,
+    mesh_bvhadr,
+    mesh_octadr,
+    plugin,
+    plugin_attr,
+    geom_plugin_index,
+    geom_xpos_in,
+    geom_xquat_in,
+    worldid,
+    geomid,
+  )
+  gm_id = worldid % geom_margin.shape[0]
+  gg_id = worldid % geom_gap.shape[0]
+  f_min = flex_aabb_min_in[worldid, flexid]
+  f_max = flex_aabb_max_in[worldid, flexid]
+  f_center = 0.5 * (f_min + f_max)
+  f_half, flex_mg, r_ref, tol = _flex_sdf_pair_scale(
+    geom_rbound,
+    flex_margin,
+    flex_gap,
+    flex_aabb_min_in,
+    flex_aabb_max_in,
+    worldid,
+    geomid,
+    flexid,
+  )
+  detect_margin = geom_margin[gm_id, geomid] + geom_gap[gg_id, geomid] + flex_mg
+
+  src_world = collision_sdf.SdfGeom()
+  src_world.pos = wp.vec3(0.0)
+  src_world.rot = wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+  src_world.geom_type = int(GeomType.SPHERE)
+  cull = collision_sdf._init_box_cull(src_world, sg, wp.max(0.0, detect_margin), 1)
+  return sg, cull, f_center, f_half, detect_margin, r_ref, tol
+
+
+@cache_kernel
+def _flex_sdf_candidates(enable_ipc: bool, warn_overflow: int):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_weldid: wp.array[int],
+    geom_type: wp.array[int],
+    geom_bodyid: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_size: wp.array2d[wp.vec3],
+    geom_aabb: wp.array3d[wp.vec3],
+    geom_rbound: wp.array2d[float],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    flex_margin: wp.array[float],
+    flex_gap: wp.array[float],
+    flex_dim: wp.array[int],
+    flex_elemnum: wp.array[int],
+    mesh_bvhadr: wp.array[int],
+    mesh_octadr: wp.array[int],
+    plugin: wp.array[int],
+    plugin_attr: wp.array[vec_pluginattr],
+    geom_plugin_index: wp.array[int],
+    flex_sdf_pair: wp.array[wp.vec2i],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    flex_aabb_min_in: wp.array2d[wp.vec3],
+    flex_aabb_max_in: wp.array2d[wp.vec3],
+    # In:
+    num_pairs: int,
+    max_active_in: int,
+    # Data out:
+    overflow_out: wp.array[int],
+    # Out:
+    nactive_out: wp.array[int],
+    active_pair_out: wp.array[wp.vec2i],
+  ):
+    """Collects active (world, flex_sdf_pair) entries that pass root OBB culling."""
+    tid = wp.tid()
+    worldid = tid // num_pairs
+    pair_idx = tid % num_pairs
+    gf = flex_sdf_pair[pair_idx]
+    geomid = gf[0]
+    flexid = gf[1]
+
+    if flex_elemnum[flexid] <= 0:
+      return
+    if wp.static(enable_ipc):
+      if ipc_owns_flex_geom(body_weldid, geom_type, geom_bodyid, geom_dataid, flex_dim, worldid, flexid, geomid):
+        return
+
+    sg, cull, f_center, f_half, _dm, _r_ref, _tol = _flex_sdf_cull_setup(
+      geom_type,
+      geom_dataid,
+      geom_size,
+      geom_aabb,
+      geom_rbound,
+      geom_margin,
+      geom_gap,
+      flex_margin,
+      flex_gap,
+      mesh_bvhadr,
+      mesh_octadr,
+      plugin,
+      plugin_attr,
+      geom_plugin_index,
+      geom_xpos_in,
+      geom_xquat_in,
+      flex_aabb_min_in,
+      flex_aabb_max_in,
+      worldid,
+      geomid,
+      flexid,
+    )
+    if sg.plugin_id == -1 and sg.octadr < 0:
+      return
+    if not collision_sdf._box_cull_overlaps(cull, f_center, f_half):
+      return
+
+    pid = wp.atomic_add(nactive_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+    if pid >= max_active_in:
+      if wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)):
+        wp.printf(
+          "flex-SDF pair overflow (%u active pairs exceeded)\n"
+          "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NARROWPHASE (or = 0 for all)\n",
+          max_active_in,
+        )
+      wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.NARROWPHASE))
+      return
+    active_pair_out[pid] = wp.vec2i(worldid, pair_idx)
+
+  return kernel
+
+
+# Isolate module compilation until runtime SDF plugins register collision_sdf.user_sdf.
+@wp.kernel(module="unique", enable_backward=False)
+def _flex_sdf_seed(
+  # Model:
+  oct_child: wp.array[vec8i],
+  oct_aabb: wp.array2d[wp.vec3],
+  oct_coeff: wp.array[vec8],
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  geom_aabb: wp.array3d[wp.vec3],
+  geom_rbound: wp.array2d[float],
+  geom_margin: wp.array2d[float],
+  geom_gap: wp.array2d[float],
+  flex_margin: wp.array[float],
+  flex_gap: wp.array[float],
+  flex_activelayers: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemnum: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_elem: wp.array[int],
+  flex_elemlayer: wp.array[int],
+  flex_radius: wp.array[float],
+  mesh_bvhadr: wp.array[int],
+  mesh_octadr: wp.array[int],
+  plugin: wp.array[int],
+  plugin_attr: wp.array[vec_pluginattr],
+  geom_plugin_index: wp.array[int],
+  flex_sdf_pair: wp.array[wp.vec2i],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  flex_aabb_min_in: wp.array2d[wp.vec3],
+  flex_aabb_max_in: wp.array2d[wp.vec3],
+  # In:
+  nactive_in: wp.array[int],
+  max_active_in: int,
+  active_pair_in: wp.array[wp.vec2i],
+  n_polish: int,
+  # Out:
+  seed_lane_cnt_out: wp.array[int],
+  seed_pos_out: wp.array[wp.vec3],
+  seed_normal_out: wp.array[wp.vec3],
+  seed_dist_out: wp.array[float],
+  seed_xsrc_out: wp.array[wp.vec3],
+  seed_elem_out: wp.array[int],
+  seed_face_out: wp.array[int],
+):
+  """Seeds active 2D/3D flex elements against SDF geoms with bounded per-lane eviction."""
+  pid, lane = wp.tid()
+  if pid >= wp.min(nactive_in[0], max_active_in):
+    return
+
+  pair_info = active_pair_in[pid]
+  worldid = pair_info[0]
+  gf = flex_sdf_pair[pair_info[1]]
+  geomid = gf[0]
+  flexid = gf[1]
+
+  sg, cull, _fc, _fh, detect_margin, r_ref, _tol = _flex_sdf_cull_setup(
+    geom_type,
+    geom_dataid,
+    geom_size,
+    geom_aabb,
+    geom_rbound,
+    geom_margin,
+    geom_gap,
+    flex_margin,
+    flex_gap,
+    mesh_bvhadr,
+    mesh_octadr,
+    plugin,
+    plugin_attr,
+    geom_plugin_index,
+    geom_xpos_in,
+    geom_xquat_in,
+    flex_aabb_min_in,
+    flex_aabb_max_in,
+    worldid,
+    geomid,
+    flexid,
+  )
+  rot_t = wp.transpose(sg.rot)
+
+  dim = flex_dim[flexid]
+  elemadr = flex_elemadr[flexid]
+  nelem = flex_elemnum[flexid]
+  vertadr = flex_vertadr[flexid]
+  elemdataadr = flex_elemdataadr[flexid]
+  activelayers = flex_activelayers[flexid]
+  radius = flex_radius[flexid]
+  elem_stride = dim + 1
+
+  lane_base = pid * _FLEX_SDF_MAX_SEEDS + lane * _FLEX_SDF_LANE_CAP
+  cnt = int(0)
+  worst = int(0)
+  worst_dist = float(-MJ_MAXVAL)
+
+  for elem_idx in range(lane, nelem, _FLEX_SDF_SEED_LANES):
+    if dim == 3 and flex_elemlayer[elemadr + elem_idx] >= activelayers:
+      continue
+
+    e_base = elemdataadr + elem_idx * elem_stride
+    w0 = flexvert_xpos_in[worldid, vertadr + flex_elem[e_base]]
+    w1 = flexvert_xpos_in[worldid, vertadr + flex_elem[e_base + 1]]
+    w2 = flexvert_xpos_in[worldid, vertadr + flex_elem[e_base + 2]]
+    w3 = flexvert_xpos_in[worldid, vertadr + flex_elem[e_base + 3]] if dim == 3 else w2
+
+    emin = wp.min(wp.min(w0, w1), wp.min(w2, w3))
+    emax = wp.max(wp.max(w0, w1), wp.max(w2, w3))
+    if not collision_sdf._box_cull_overlaps(cull, 0.5 * (emin + emax), 0.5 * (emax - emin) + wp.vec3(radius)):
+      continue
+
+    v0 = rot_t * (w0 - sg.pos)
+    v1 = rot_t * (w1 - sg.pos)
+    v2 = rot_t * (w2 - sg.pos)
+    v3 = rot_t * (w3 - sg.pos)
+
+    d0 = float(MJ_MAXVAL)
+    d1 = float(MJ_MAXVAL)
+    d2 = float(MJ_MAXVAL)
+    d3 = float(MJ_MAXVAL)
+    best_d = float(MJ_MAXVAL)
+    best_x = wp.vec3(0.0)
+    best_vi = int(-1)
+    best_fi = int(0)
+
+    dq = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, v0)
+    if collision_sdf._is_valid_num(dq):
+      d0 = dq
+      if dq < best_d:
+        best_d = dq
+        best_x = v0
+        best_vi = 0
+    dq = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, v1)
+    if collision_sdf._is_valid_num(dq):
+      d1 = dq
+      if dq < best_d:
+        best_d = dq
+        best_x = v1
+        best_vi = 1
+    dq = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, v2)
+    if collision_sdf._is_valid_num(dq):
+      d2 = dq
+      if dq < best_d:
+        best_d = dq
+        best_x = v2
+        best_vi = 2
+    if dim == 3:
+      dq = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, v3)
+      if collision_sdf._is_valid_num(dq):
+        d3 = dq
+        if dq < best_d:
+          best_d = dq
+          best_x = v3
+          best_vi = 3
+
+      if best_vi >= 0:
+        w_vi = 1 if best_vi == 0 else 0
+        w_vd = d1 if w_vi == 1 else d0
+        if best_vi != 1 and d1 > w_vd:
+          w_vi = 1
+          w_vd = d1
+        if best_vi != 2 and d2 > w_vd:
+          w_vi = 2
+          w_vd = d2
+        if best_vi != 3 and d3 > w_vd:
+          w_vi = 3
+        best_fi = 3 - w_vi
+
+    c0 = (v0 + v1 + v2) * wp.static(1.0 / 3.0)
+    c1 = (v0 + v1 + v3) * wp.static(1.0 / 3.0)
+    c2 = (v0 + v2 + v3) * wp.static(1.0 / 3.0)
+    c3 = (v1 + v2 + v3) * wp.static(1.0 / 3.0)
+
+    dq = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, c0)
+    if collision_sdf._is_valid_num(dq) and dq < best_d:
+      best_d = dq
+      best_x = c0
+      best_fi = 0
+    if dim == 3:
+      dq = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, c1)
+      if collision_sdf._is_valid_num(dq) and dq < best_d:
+        best_d = dq
+        best_x = c1
+        best_fi = 1
+      dq = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, c2)
+      if collision_sdf._is_valid_num(dq) and dq < best_d:
+        best_d = dq
+        best_x = c2
+        best_fi = 2
+      dq = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, c3)
+      if collision_sdf._is_valid_num(dq) and dq < best_d:
+        best_d = dq
+        best_x = c3
+        best_fi = 3
+
+    pad_tri = float(0.0)
+    if n_polish > 0:
+      tf = _flex_tet_face(best_fi)
+      fa = v0 if tf[0] == 0 else v1
+      fb = v1 if tf[1] == 1 else v2
+      fc = v2 if tf[2] == 2 else v3
+      cen = c0
+      if best_fi == 1:
+        cen = c1
+      elif best_fi == 2:
+        cen = c2
+      elif best_fi == 3:
+        cen = c3
+      r2 = wp.max(wp.length_sq(fa - cen), wp.max(wp.length_sq(fb - cen), wp.length_sq(fc - cen)))
+      pad_tri = wp.min(wp.sqrt(r2), 0.25 * r_ref)
+
+    if not collision_sdf._is_valid_num(best_d) or not (best_d < detect_margin + pad_tri):
+      continue
+
+    g_sdf = collision_sdf._sdf_geom_grad(oct_child, oct_aabb, oct_coeff, sg, best_x)
+    g_len = wp.length(g_sdf)
+    if not collision_sdf._is_valid_vec3(g_sdf) or g_len < MJ_MINVAL:
+      continue
+    g_sdf = g_sdf / g_len
+
+    if cnt >= _FLEX_SDF_LANE_CAP and best_d >= worst_dist:
+      continue
+
+    pos_w, normal_w = collision_sdf._seed_contact_world(sg, best_x, g_sdf, best_d, 1)
+    if cnt < _FLEX_SDF_LANE_CAP:
+      slot = lane_base + cnt
+      seed_pos_out[slot] = pos_w
+      seed_normal_out[slot] = normal_w
+      seed_dist_out[slot] = best_d
+      seed_xsrc_out[slot] = best_x
+      seed_elem_out[slot] = elem_idx
+      seed_face_out[slot] = best_fi
+      if cnt == 0 or best_d > worst_dist:
+        worst = cnt
+        worst_dist = best_d
+      cnt += 1
+    else:
+      slot = lane_base + worst
+      seed_pos_out[slot] = pos_w
+      seed_normal_out[slot] = normal_w
+      seed_dist_out[slot] = best_d
+      seed_xsrc_out[slot] = best_x
+      seed_elem_out[slot] = elem_idx
+      seed_face_out[slot] = best_fi
+      worst = 0
+      worst_dist = seed_dist_out[lane_base]
+      for k in range(1, _FLEX_SDF_LANE_CAP):
+        dk = seed_dist_out[lane_base + k]
+        if dk > worst_dist:
+          worst = k
+          worst_dist = dk
+
+  seed_lane_cnt_out[pid * _FLEX_SDF_SEED_LANES + lane] = cnt
+
+
+@wp.func
+def _pack_flex_sdf_lanes(
+  # Model:
+  geom_type: wp.array[int],
+  geom_aabb: wp.array3d[wp.vec3],
+  geom_rbound: wp.array2d[float],
+  # Data in:
+  geom_xquat_in: wp.array2d[wp.quat],
+  # In:
+  pid: int,
+  worldid: int,
+  geomid: int,
+  r_ref: float,
+  tol: float,
+  seed_lane_cnt_in: wp.array[int],
+  # Out:
+  seed_pos_out: wp.array[wp.vec3],
+  seed_normal_out: wp.array[wp.vec3],
+  seed_dist_out: wp.array[float],
+  seed_xsrc_out: wp.array[wp.vec3],
+  seed_elem_out: wp.array[int],
+  seed_face_out: wp.array[int],
+) -> tuple[int, float]:
+  """Compacts per-lane raw seeds into a contiguous slice and computes tangent r_merge."""
+  seed_base = pid * _FLEX_SDF_MAX_SEEDS
+  n_total = int(0)
+  best_d = float(MJ_MAXVAL)
+  best_p = wp.vec3(MJ_MAXVAL)
+  best_n = wp.vec3(0.0)
+  has_best = int(0)
+
+  for lane in range(_FLEX_SDF_SEED_LANES):
+    l_cnt = seed_lane_cnt_in[pid * _FLEX_SDF_SEED_LANES + lane]
+    l_base = seed_base + lane * _FLEX_SDF_LANE_CAP
+    for k in range(l_cnt):
+      src = l_base + k
+      dst = seed_base + n_total
+      p = seed_pos_out[src]
+      n = seed_normal_out[src]
+      d = seed_dist_out[src]
+      if dst != src:
+        seed_pos_out[dst] = p
+        seed_normal_out[dst] = n
+        seed_dist_out[dst] = d
+        seed_xsrc_out[dst] = seed_xsrc_out[src]
+        seed_elem_out[dst] = seed_elem_out[src]
+        seed_face_out[dst] = seed_face_out[src]
+      if collision_sdf._is_valid_num(d) and d < MJ_MAXVAL:
+        if has_best == 0 or d < best_d or (d == best_d and collision_sdf._vec3_less(p, best_p)):
+          best_d = d
+          best_p = p
+          best_n = n
+          has_best = 1
+      n_total += 1
+
+  r_merge = wp.max(tol, 0.03 * r_ref)
+  if has_best != 0:
+    w_tan = collision_sdf._min_tangent_half_width(geom_type, geom_aabb, geom_rbound, geom_xquat_in, worldid, geomid, best_n)
+    if w_tan < MJ_MAXVAL:
+      r_merge = wp.max(tol, wp.min(r_merge, 0.8 * w_tan))
+
+  return n_total, r_merge
+
+
+# Isolate module compilation so flex-SDF kernels share registration timing with _flex_sdf_seed.
+@wp.kernel(module="unique", enable_backward=False)
+def _flex_sdf_select(
+  # Model:
+  geom_type: wp.array[int],
+  geom_aabb: wp.array3d[wp.vec3],
+  geom_rbound: wp.array2d[float],
+  geom_margin: wp.array2d[float],
+  geom_gap: wp.array2d[float],
+  flex_margin: wp.array[float],
+  flex_gap: wp.array[float],
+  flex_sdf_pair: wp.array[wp.vec2i],
+  # Data in:
+  geom_xquat_in: wp.array2d[wp.quat],
+  flex_aabb_min_in: wp.array2d[wp.vec3],
+  flex_aabb_max_in: wp.array2d[wp.vec3],
+  # In:
+  nactive_in: wp.array[int],
+  max_active_in: int,
+  active_pair_in: wp.array[wp.vec2i],
+  seed_lane_cnt_in: wp.array[int],
+  cand_cap: int,
+  # Out:
+  seed_pos_out: wp.array[wp.vec3],
+  seed_normal_out: wp.array[wp.vec3],
+  seed_dist_out: wp.array[float],
+  seed_xsrc_out: wp.array[wp.vec3],
+  seed_elem_out: wp.array[int],
+  seed_face_out: wp.array[int],
+  seed_mind2_out: wp.array[float],
+  pair_nseed_out: wp.array[int],
+  pair_rmerge_out: wp.array[float],
+  total_cand_out: wp.array[int],
+  cand_start_out: wp.array[int],
+  ncand_out: wp.array[int],
+  cand_idx_out: wp.array[int],
+  cand_pair_out: wp.array[int],
+):
+  """Phase 2a: compacts raw flex-SDF seeds and runs active-first FPS candidate selection."""
+  pid = wp.tid()
+  if pid >= wp.min(nactive_in[0], max_active_in):
+    return
+
+  pair_info = active_pair_in[pid]
+  worldid = pair_info[0]
+  gf = flex_sdf_pair[pair_info[1]]
+  geomid = gf[0]
+  flexid = gf[1]
+
+  gm_id = worldid % geom_margin.shape[0]
+  gg_id = worldid % geom_gap.shape[0]
+  _f_half, flex_mg, r_ref, tol = _flex_sdf_pair_scale(
+    geom_rbound,
+    flex_margin,
+    flex_gap,
+    flex_aabb_min_in,
+    flex_aabb_max_in,
+    worldid,
+    geomid,
+    flexid,
+  )
+  detect_margin = geom_margin[gm_id, geomid] + geom_gap[gg_id, geomid] + flex_mg
+
+  n_total, r_merge = _pack_flex_sdf_lanes(
+    geom_type,
+    geom_aabb,
+    geom_rbound,
+    geom_xquat_in,
+    pid,
+    worldid,
+    geomid,
+    r_ref,
+    tol,
+    seed_lane_cnt_in,
+    seed_pos_out,
+    seed_normal_out,
+    seed_dist_out,
+    seed_xsrc_out,
+    seed_elem_out,
+    seed_face_out,
+  )
+  pair_nseed_out[pid] = n_total
+  pair_rmerge_out[pid] = r_merge
+  if n_total <= 0:
+    ncand_out[pid] = 0
+    return
+
+  seed_base = pid * _FLEX_SDF_MAX_SEEDS
+  r_merge2 = r_merge * r_merge
+  k_max = MJ_MAXCONPAIR
+
+  n_act = int(0)
+  n_near = int(0)
+  for j in range(n_total):
+    k = seed_base + j
+    d = seed_dist_out[k]
+    if collision_sdf._is_valid_num(d) and d < detect_margin:
+      seed_mind2_out[k] = MJ_MAXVAL
+      n_act += 1
+    else:
+      seed_mind2_out[k] = -1.0
+      if collision_sdf._is_valid_num(d) and d < MJ_MAXVAL:
+        n_near += 1
+
+  local_cand = collision_sdf._vec_cand_idx()
+  ncand = int(0)
+  act_budget = wp.min(collision_sdf._MAX_SDF_CAND, k_max + 8)
+  if n_act > 0:
+    for s in range(act_budget):
+      idx = collision_sdf._fps_next_pick(
+        seed_base,
+        n_total,
+        n_total,
+        0,
+        0,
+        r_merge2,
+        1 if s == 0 else 0,
+        cand_idx_out,
+        seed_pos_out,
+        seed_normal_out,
+        seed_dist_out,
+        seed_mind2_out,
+      )
+      if idx < 0:
+        break
+      local_cand[ncand] = idx
+      ncand += 1
+
+  near_budget = wp.min(12, wp.min(collision_sdf._MAX_SDF_CAND - ncand, wp.max(0, k_max - ncand + 4)))
+  if n_near > 0 and near_budget > 0:
+    for j in range(n_total):
+      k = seed_base + j
+      d = seed_dist_out[k]
+      seed_mind2_out[k] = MJ_MAXVAL if (collision_sdf._is_valid_num(d) and d >= detect_margin and d < MJ_MAXVAL) else -1.0
+    for s in range(near_budget):
+      idx = collision_sdf._fps_next_pick(
+        seed_base,
+        n_total,
+        n_total,
+        0,
+        0,
+        r_merge2,
+        1 if s == 0 else 0,
+        cand_idx_out,
+        seed_pos_out,
+        seed_normal_out,
+        seed_dist_out,
+        seed_mind2_out,
+      )
+      if idx < 0:
+        break
+      local_cand[ncand] = idx
+      ncand += 1
+
+  if ncand <= 0:
+    ncand_out[pid] = 0
+    return
+
+  base = wp.atomic_add(total_cand_out, 0, ncand)  # kernel_analyzer: ignore[atomic]
+  n_write = wp.max(0, wp.min(ncand, cand_cap - base))
+  cand_start_out[pid] = base
+  ncand_out[pid] = ncand if n_write == ncand else -1
+  for j in range(n_write):
+    cand_idx_out[base + j] = local_cand[j]
+    cand_pair_out[base + j] = pid
+
+
+# Isolate module compilation until runtime SDF plugins register collision_sdf.user_sdf_grad.
+@wp.kernel(module="unique", enable_backward=False)
+def _flex_sdf_polish(
+  # Model:
+  oct_child: wp.array[vec8i],
+  oct_aabb: wp.array2d[wp.vec3],
+  oct_coeff: wp.array[vec8],
+  geom_type: wp.array[int],
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  geom_aabb: wp.array3d[wp.vec3],
+  geom_rbound: wp.array2d[float],
+  flex_margin: wp.array[float],
+  flex_gap: wp.array[float],
+  flex_dim: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_elem: wp.array[int],
+  mesh_bvhadr: wp.array[int],
+  mesh_octadr: wp.array[int],
+  plugin: wp.array[int],
+  plugin_attr: wp.array[vec_pluginattr],
+  geom_plugin_index: wp.array[int],
+  flex_sdf_pair: wp.array[wp.vec2i],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  flex_aabb_min_in: wp.array2d[wp.vec3],
+  flex_aabb_max_in: wp.array2d[wp.vec3],
+  # In:
+  active_pair_in: wp.array[wp.vec2i],
+  total_cand_in: wp.array[int],
+  cand_idx_in: wp.array[int],
+  cand_pair_in: wp.array[int],
+  seed_xsrc_in: wp.array[wp.vec3],
+  seed_elem_in: wp.array[int],
+  seed_face_in: wp.array[int],
+  n_polish: int,
+  cand_cap: int,
+  # Out:
+  seed_pos_out: wp.array[wp.vec3],
+  seed_normal_out: wp.array[wp.vec3],
+  seed_dist_out: wp.array[float],
+):
+  """Phase 2b: projected-gradient polish of flex seeds on element face triangles."""
+  cslot = wp.tid()
+  if cslot >= wp.min(total_cand_in[0], cand_cap):
+    return
+
+  pid = cand_pair_in[cslot]
+  idx = cand_idx_in[cslot]
+  pair_info = active_pair_in[pid]
+  worldid = pair_info[0]
+  gf = flex_sdf_pair[pair_info[1]]
+  geomid = gf[0]
+  flexid = gf[1]
+
+  sg = collision_sdf._init_sdf_geom(
+    geom_type,
+    geom_dataid,
+    geom_size,
+    geom_aabb,
+    geom_rbound,
+    mesh_bvhadr,
+    mesh_octadr,
+    plugin,
+    plugin_attr,
+    geom_plugin_index,
+    geom_xpos_in,
+    geom_xquat_in,
+    worldid,
+    geomid,
+  )
+  rot_t = wp.transpose(sg.rot)
+
+  _f_half, _flex_mg, r_ref, _tol = _flex_sdf_pair_scale(
+    geom_rbound,
+    flex_margin,
+    flex_gap,
+    flex_aabb_min_in,
+    flex_aabb_max_in,
+    worldid,
+    geomid,
+    flexid,
+  )
+
+  dim = flex_dim[flexid]
+  vertadr = flex_vertadr[flexid]
+  e_base = flex_elemdataadr[flexid] + seed_elem_in[idx] * (dim + 1)
+  tf = _flex_tet_face(seed_face_in[idx])
+  tri0 = rot_t * (flexvert_xpos_in[worldid, vertadr + flex_elem[e_base + tf[0]]] - sg.pos)
+  tri1 = rot_t * (flexvert_xpos_in[worldid, vertadr + flex_elem[e_base + tf[1]]] - sg.pos)
+  tri2 = rot_t * (flexvert_xpos_in[worldid, vertadr + flex_elem[e_base + tf[2]]] - sg.pos)
+
+  h_tri = wp.max(wp.length(tri1 - tri0), wp.length(tri2 - tri0))
+  if h_tri < MJ_MINVAL:
+    return
+
+  x = seed_xsrc_in[idx]
+  dist = seed_dist_out[idx]
+  for _it in range(n_polish):
+    g = collision_sdf._sdf_geom_grad(oct_child, oct_aabb, oct_coeff, sg, x)
+    g_norm = wp.length(g) if collision_sdf._is_valid_vec3(g) else 0.0
+    if g_norm < MJ_MINVAL:
+      break
+
+    alpha = wp.min(0.5 * h_tri, wp.max(wp.abs(dist), 0.1 * h_tri))
+    accepted = int(0)
+    for _bt in range(3):
+      if accepted != 0:
+        break
+      trial = x - g * (alpha / g_norm)
+      proj, _feat = collision_sdf._closest_point_triangle(trial, tri0, tri1, tri2)
+      dc = collision_sdf._sdf_geom_dist(oct_child, oct_aabb, oct_coeff, sg, proj)
+      if collision_sdf._is_valid_num(dc) and dc < dist - _FLEX_SDF_POLISH_EPS * r_ref:
+        x = proj
+        dist = dc
+        accepted = 1
+      alpha *= 0.35
+    if accepted == 0:
+      break
+
+  g = collision_sdf._sdf_geom_grad(oct_child, oct_aabb, oct_coeff, sg, x)
+  g_len = wp.length(g)
+  if collision_sdf._is_valid_vec3(g) and g_len >= MJ_MINVAL:
+    pos_w, normal_w = collision_sdf._seed_contact_world(sg, x, g / g_len, dist, 1)
+    seed_pos_out[idx] = pos_w
+    seed_normal_out[idx] = normal_w
+    seed_dist_out[idx] = dist
+
+
+@cache_kernel
+def _flex_sdf_reduce_emit(warn_overflow: int):
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    geom_type: wp.array[int],
+    geom_aabb: wp.array3d[wp.vec3],
+    geom_rbound: wp.array2d[float],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    flex_margin: wp.array[float],
+    flex_gap: wp.array[float],
+    flex_sdf_pair: wp.array[wp.vec2i],
+    # Data in:
+    geom_xquat_in: wp.array2d[wp.quat],
+    flex_aabb_min_in: wp.array2d[wp.vec3],
+    flex_aabb_max_in: wp.array2d[wp.vec3],
+    # In:
+    nactive_in: wp.array[int],
+    max_active_in: int,
+    active_pair_in: wp.array[wp.vec2i],
+    seed_lane_cnt_in: wp.array[int],
+    cand_start_in: wp.array[int],
+    ncand_in: wp.array[int],
+    cand_idx_in: wp.array[int],
+    use_cand: int,
+    max_candidates: int,
+    # Data out:
+    overflow_out: wp.array[int],
+    # Out:
+    seed_pos_out: wp.array[wp.vec3],
+    seed_normal_out: wp.array[wp.vec3],
+    seed_dist_out: wp.array[float],
+    seed_xsrc_out: wp.array[wp.vec3],
+    seed_elem_out: wp.array[int],
+    seed_face_out: wp.array[int],
+    seed_mind2_out: wp.array[float],
+    pair_nseed_out: wp.array[int],
+    pair_rmerge_out: wp.array[float],
+    cand_dist_out: wp.array[float],
+    cand_pos_out: wp.array[wp.vec3],
+    cand_nrm_out: wp.array[wp.vec3],
+    cand_geom_out: wp.array[wp.vec2i],
+    cand_flex_out: wp.array[wp.vec2i],
+    cand_elem_out: wp.array[wp.vec2i],
+    cand_vert_out: wp.array[wp.vec2i],
+    cand_worldid_out: wp.array[int],
+    cand_active_out: wp.array[int],
+    ncand_out: wp.array[int],
+  ):
+    """Phase 2c: final FPS reduction, contactTol dedup, and candidate emission per flex-SDF pair."""
+    pid = wp.tid()
+    if pid >= wp.min(nactive_in[0], max_active_in):
+      return
+
+    pair_info = active_pair_in[pid]
+    worldid = pair_info[0]
+    gf = flex_sdf_pair[pair_info[1]]
+    geomid = gf[0]
+    flexid = gf[1]
+
+    gm_id = worldid % geom_margin.shape[0]
+    gg_id = worldid % geom_gap.shape[0]
+    _f_half, flex_mg, r_ref, tol = _flex_sdf_pair_scale(
+      geom_rbound,
+      flex_margin,
+      flex_gap,
+      flex_aabb_min_in,
+      flex_aabb_max_in,
+      worldid,
+      geomid,
+      flexid,
+    )
+    detect_margin = geom_margin[gm_id, geomid] + geom_gap[gg_id, geomid] + flex_mg
+
+    if use_cand == 0:
+      n_total, r_merge = _pack_flex_sdf_lanes(
+        geom_type,
+        geom_aabb,
+        geom_rbound,
+        geom_xquat_in,
+        pid,
+        worldid,
+        geomid,
+        r_ref,
+        tol,
+        seed_lane_cnt_in,
+        seed_pos_out,
+        seed_normal_out,
+        seed_dist_out,
+        seed_xsrc_out,
+        seed_elem_out,
+        seed_face_out,
+      )
+      pair_nseed_out[pid] = n_total
+      pair_rmerge_out[pid] = r_merge
+    else:
+      n_total = pair_nseed_out[pid]
+      r_merge = pair_rmerge_out[pid]
+
+    use_cand_pair = int(1) if (use_cand != 0 and ncand_in[pid] >= 0) else int(0)
+    start = cand_start_in[pid] if use_cand_pair != 0 else 0
+    n_items = ncand_in[pid] if use_cand_pair != 0 else n_total
+    if n_items <= 0:
+      return
+
+    seed_base = pid * _FLEX_SDF_MAX_SEEDS
+    n_valid = int(0)
+    for j in range(n_items):
+      k = seed_base + j if use_cand_pair == 0 else cand_idx_in[start + j]
+      d = seed_dist_out[k]
+      if collision_sdf._is_valid_num(d) and d < detect_margin:
+        seed_mind2_out[k] = MJ_MAXVAL
+        n_valid += 1
+      else:
+        seed_mind2_out[k] = -1.0
+    if n_valid == 0:
+      return
+
+    r_merge2 = r_merge * r_merge
+    emitted = collision_sdf._vec_conpair()
+    cnt = int(0)
+    for s in range(MJ_MAXCONPAIR):
+      idx = collision_sdf._fps_next_pick(
+        seed_base,
+        n_total,
+        n_items,
+        start,
+        use_cand_pair,
+        r_merge2,
+        1 if s == 0 else 0,
+        cand_idx_in,
+        seed_pos_out,
+        seed_normal_out,
+        seed_dist_out,
+        seed_mind2_out,
+      )
+      if idx < 0:
+        break
+
+      dist = seed_dist_out[idx]
+      pos = seed_pos_out[idx]
+      norm = seed_normal_out[idx]
+      n_len = wp.length(norm)
+      if not collision_sdf._is_valid_vec3(norm) or n_len < MJ_MINVAL:
+        continue
+      norm = norm / n_len
+
+      surf = pos - norm * (0.5 * dist)
+      dup = int(0)
+      for ej in range(cnt):
+        if wp.length(surf - seed_xsrc_out[emitted[ej]]) < tol:
+          dup = 1
+          break
+      if dup != 0:
+        continue
+
+      seed_xsrc_out[idx] = surf
+      emitted[cnt] = idx
+      cnt += 1
+
+    if cnt == 0:
+      return
+
+    base = wp.atomic_add(ncand_out, 0, cnt)  # kernel_analyzer: ignore[atomic]
+    for s in range(cnt):
+      candid = base + s
+      if candid >= max_candidates:
+        if wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)):
+          wp.printf(
+            "flex candidate overflow - please increase naconmax beyond %u\n"
+            "To disable the print warning: m.opt.warn_overflow &= ~mjw.OverflowType.NARROWPHASE (or = 0 for all)\n",
+            max_candidates,
+          )
+        wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.NARROWPHASE))
+        return
+      idx = emitted[s]
+      cand_dist_out[candid] = seed_dist_out[idx]
+      cand_pos_out[candid] = seed_pos_out[idx]
+      cand_nrm_out[candid] = seed_normal_out[idx]
+      cand_geom_out[candid] = wp.vec2i(geomid, -1)
+      cand_flex_out[candid] = wp.vec2i(-1, flexid)
+      cand_elem_out[candid] = wp.vec2i(-1, seed_elem_out[idx])
+      cand_vert_out[candid] = wp.vec2i(-1, -1)
+      cand_worldid_out[candid] = worldid
+      cand_active_out[candid] = 1
+
+  return kernel
+
+
+@wp.func
 def _classify_flex_feature(
   # Model:
   flex_dim: wp.array[int],
@@ -5153,6 +6176,12 @@ def _filter_and_write_contacts_body(
     else:
       _run_filter_flex_fps(m, ws, canonical_ties)
 
+  _write_contacts(m, d, ws)
+
+
+def _write_contacts(m: Model, d: Data, ws: FlexWorkspace):
+  """Writes the active candidates in the workspace to d.contact."""
+  enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
   wp.launch(
     _write_filtered_contacts(int(m.opt.warn_overflow), enable_ipc, bool(m.has_cylinder_geom), bool(m.has_ellipsoid_geom)),
     dim=d.naconmax,
@@ -5328,6 +6357,261 @@ def _detect_plane_flex_candidates(
       ws.ncand,
     ],
   )
+
+
+def _detect_sdf_flex_contacts(
+  m: Model,
+  d: Data,
+  ws: FlexWorkspace,
+):
+  """Detect and write contacts between SDF geoms and 2D/3D flex elements."""
+  npair = m.flex_sdf_pair.shape[0]
+  if npair == 0:
+    return
+
+  n_world_pair = d.nworld * npair
+  max_active = min(n_world_pair, max(d.naconmax * 2, d.nworld, 256))
+  seed_cap = max(1, max_active * _FLEX_SDF_MAX_SEEDS)
+  cand_cap = max(1, max_active * collision_sdf._MAX_SDF_CAND)
+  n_polish = min(m.opt.sdf_iterations, collision_sdf._MAX_SDF_POLISH) if m.opt.sdf_iterations > 0 else 0
+  enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
+
+  nactive = wp.zeros(1, dtype=int)
+  active_pair = wp.empty(max_active, dtype=wp.vec2i)
+  seed_lane_cnt = wp.zeros(max_active * _FLEX_SDF_SEED_LANES, dtype=int)
+  seed_pos = wp.empty(seed_cap, dtype=wp.vec3)
+  seed_normal = wp.empty(seed_cap, dtype=wp.vec3)
+  seed_dist = wp.empty(seed_cap, dtype=float)
+  seed_xsrc = wp.empty(seed_cap, dtype=wp.vec3)
+  seed_elem = wp.empty(seed_cap, dtype=int)
+  seed_face = wp.empty(seed_cap, dtype=int)
+  seed_mind2 = wp.empty(seed_cap, dtype=float)
+  pair_nseed = wp.empty(max_active, dtype=int)
+  pair_rmerge = wp.empty(max_active, dtype=float)
+  cand_start = wp.empty(max_active, dtype=int)
+  ncand = wp.zeros(max_active, dtype=int)
+  cand_idx = wp.empty(cand_cap, dtype=int)
+
+  wp.launch(
+    _flex_sdf_candidates(enable_ipc, int(m.opt.warn_overflow)),
+    dim=n_world_pair,
+    inputs=[
+      m.body_weldid,
+      m.geom_type,
+      m.geom_bodyid,
+      m.geom_dataid,
+      m.geom_size,
+      m.geom_aabb,
+      m.geom_rbound,
+      m.geom_margin,
+      m.geom_gap,
+      m.flex_margin,
+      m.flex_gap,
+      m.flex_dim,
+      m.flex_elemnum,
+      m.mesh_bvhadr,
+      m.mesh_octadr,
+      m.plugin,
+      m.plugin_attr,
+      m.geom_plugin_index,
+      m.flex_sdf_pair,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.flex_aabb_min,
+      d.flex_aabb_max,
+      npair,
+      max_active,
+    ],
+    outputs=[d.overflow, nactive, active_pair],
+  )
+
+  wp.launch(
+    _flex_sdf_seed,
+    dim=(max_active, _FLEX_SDF_SEED_LANES),
+    inputs=[
+      m.oct_child,
+      m.oct_aabb,
+      m.oct_coeff,
+      m.geom_type,
+      m.geom_dataid,
+      m.geom_size,
+      m.geom_aabb,
+      m.geom_rbound,
+      m.geom_margin,
+      m.geom_gap,
+      m.flex_margin,
+      m.flex_gap,
+      m.flex_activelayers,
+      m.flex_dim,
+      m.flex_vertadr,
+      m.flex_elemadr,
+      m.flex_elemnum,
+      m.flex_elemdataadr,
+      m.flex_elem,
+      m.flex_elemlayer,
+      m.flex_radius,
+      m.mesh_bvhadr,
+      m.mesh_octadr,
+      m.plugin,
+      m.plugin_attr,
+      m.geom_plugin_index,
+      m.flex_sdf_pair,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.flexvert_xpos,
+      d.flex_aabb_min,
+      d.flex_aabb_max,
+      nactive,
+      max_active,
+      active_pair,
+      n_polish,
+    ],
+    outputs=[
+      seed_lane_cnt,
+      seed_pos,
+      seed_normal,
+      seed_dist,
+      seed_xsrc,
+      seed_elem,
+      seed_face,
+    ],
+  )
+
+  if n_polish > 0:
+    total_cand = wp.zeros(1, dtype=int)
+    cand_pair = wp.empty(cand_cap, dtype=int)
+    wp.launch(
+      _flex_sdf_select,
+      dim=max_active,
+      inputs=[
+        m.geom_type,
+        m.geom_aabb,
+        m.geom_rbound,
+        m.geom_margin,
+        m.geom_gap,
+        m.flex_margin,
+        m.flex_gap,
+        m.flex_sdf_pair,
+        d.geom_xquat,
+        d.flex_aabb_min,
+        d.flex_aabb_max,
+        nactive,
+        max_active,
+        active_pair,
+        seed_lane_cnt,
+        cand_cap,
+      ],
+      outputs=[
+        seed_pos,
+        seed_normal,
+        seed_dist,
+        seed_xsrc,
+        seed_elem,
+        seed_face,
+        seed_mind2,
+        pair_nseed,
+        pair_rmerge,
+        total_cand,
+        cand_start,
+        ncand,
+        cand_idx,
+        cand_pair,
+      ],
+    )
+
+    wp.launch(
+      _flex_sdf_polish,
+      dim=cand_cap,
+      inputs=[
+        m.oct_child,
+        m.oct_aabb,
+        m.oct_coeff,
+        m.geom_type,
+        m.geom_dataid,
+        m.geom_size,
+        m.geom_aabb,
+        m.geom_rbound,
+        m.flex_margin,
+        m.flex_gap,
+        m.flex_dim,
+        m.flex_vertadr,
+        m.flex_elemdataadr,
+        m.flex_elem,
+        m.mesh_bvhadr,
+        m.mesh_octadr,
+        m.plugin,
+        m.plugin_attr,
+        m.geom_plugin_index,
+        m.flex_sdf_pair,
+        d.geom_xpos,
+        d.geom_xquat,
+        d.flexvert_xpos,
+        d.flex_aabb_min,
+        d.flex_aabb_max,
+        active_pair,
+        total_cand,
+        cand_idx,
+        cand_pair,
+        seed_xsrc,
+        seed_elem,
+        seed_face,
+        n_polish,
+        cand_cap,
+      ],
+      outputs=[seed_pos, seed_normal, seed_dist],
+    )
+
+  ws.ncand.zero_()
+  wp.launch(
+    _flex_sdf_reduce_emit(int(m.opt.warn_overflow)),
+    dim=max_active,
+    inputs=[
+      m.geom_type,
+      m.geom_aabb,
+      m.geom_rbound,
+      m.geom_margin,
+      m.geom_gap,
+      m.flex_margin,
+      m.flex_gap,
+      m.flex_sdf_pair,
+      d.geom_xquat,
+      d.flex_aabb_min,
+      d.flex_aabb_max,
+      nactive,
+      max_active,
+      active_pair,
+      seed_lane_cnt,
+      cand_start,
+      ncand,
+      cand_idx,
+      1 if n_polish > 0 else 0,
+      d.naconmax,
+    ],
+    outputs=[
+      d.overflow,
+      seed_pos,
+      seed_normal,
+      seed_dist,
+      seed_xsrc,
+      seed_elem,
+      seed_face,
+      seed_mind2,
+      pair_nseed,
+      pair_rmerge,
+      ws.dist,
+      ws.pos,
+      ws.nrm,
+      ws.geom,
+      ws.flex,
+      ws.elem,
+      ws.vert,
+      ws.worldid,
+      ws.cand_active,
+      ws.ncand,
+    ],
+  )
+
+  _write_contacts(m, d, ws)
 
 
 def _detect_elem_geom_candidates(
@@ -5766,6 +7050,10 @@ def flex_collision(m: Model, d: Data, ctx, enable_sat: bool | None = None):
   # Flex-geom collision (primitive and CCD)
   if m.has_flex_geom_contact:
     _flex_geom_collision(m, d, ws)
+
+  # Flex-SDF collision (2D and 3D flexes vs SDF geoms)
+  if m.flex_sdf_pair.shape[0] > 0:
+    _detect_sdf_flex_contacts(m, d, ws)
 
   # Refit the flex BVHs once for self and flex-flex collision
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)

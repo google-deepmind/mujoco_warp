@@ -430,6 +430,15 @@ def _mjm_rod_vert_elems(mjm: mujoco.MjModel, fi: int) -> list[int]:
   return res
 
 
+def _flex_sdf_pair(mjm: mujoco.MjModel) -> np.ndarray:
+  """(geom id, flex id) of each SDF geom and 2D or 3D flex that pass contype/conaffinity."""
+  geomid = np.nonzero(mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF)[0]
+  flexid = np.nonzero((mjm.flex_dim == 2) | (mjm.flex_dim == 3))[0]
+  g, f = (a.ravel() for a in np.meshgrid(geomid, flexid, indexing="ij"))
+  keep = (mjm.geom_contype[g] & mjm.flex_conaffinity[f]) | (mjm.flex_contype[f] & mjm.geom_conaffinity[g])
+  return np.stack((g[keep != 0], f[keep != 0]), axis=1).astype(np.int32).reshape(-1, 2)
+
+
 def _efm_flex_flags(mjm: mujoco.MjModel) -> tuple[np.ndarray, bool, bool, bool, int]:
   """Computes flex assemblability and general effective-metric CSR flags."""
   # simple flexes: every vertex body is world-welded or a 3-slide (x, y, z) body on a static parent
@@ -1168,8 +1177,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   is_ipc = bool(mjm.opt.enableflags & mujoco.mjtEnableBit.mjENBL_IPC)
   if mjm.nflex > 0:
     condim_arrays.append(mjm.flex_condim)
-    if (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF).any():
-      raise NotImplementedError("Flex-SDF collision is not implemented.")
     if (mjm.geom_type == mujoco.mjtGeom.mjGEOM_HFIELD).any():
       raise NotImplementedError("Flex-HField collision is not implemented.")
     is_discrete = mjm.opt.integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
@@ -1216,6 +1223,13 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         # TODO(team): remove once mujoco >= 4.1.1 is required.
         if _MUJOCO_4_1_1 and mjm.flex_adhesion[fi] > 0:
           ipc_flex_error = 4
+          break
+        if np.any(
+          (mjm.geom_type == mujoco.mjtGeom.mjGEOM_SDF)
+          & (mjm.body_weldid[mjm.geom_bodyid] == 0)
+          & (((mjm.geom_contype & mjm.flex_conaffinity[fi]) | (mjm.geom_conaffinity & mjm.flex_contype[fi])) != 0)
+        ):
+          ipc_flex_error = 5
           break
         va = int(mjm.flex_vertadr[fi])
         vn = int(mjm.flex_vertnum[fi])
@@ -2427,6 +2441,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.flex_rodedge_jnt = np.array(rodedge_jnt_list, dtype=np.int32)
   m.flex_elem_rodedge = flex_elem_rodedge
   m.flex_vert_rodelem = flex_vert_rodelem
+  m.flex_sdf_pair = _flex_sdf_pair(mjm)
 
   # Static internal Newton H permutation (rigid-last RCM, gated on tile GEMMs) and M tile pattern.
   tile = _sparse_cholesky_tile_size(mjm)
@@ -2623,6 +2638,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nefm_comp_adr": len(m.efm_L_comp_adr),
       "nflexplane": len(m.flex_plane_id),
       "nflexgeom": len(m.flex_geom_id),
+      "nflex_sdf_pair": len(m.flex_sdf_pair),
       "nflexbvhleaf": len(m.flex_bvh_leaf),
     }
   )
