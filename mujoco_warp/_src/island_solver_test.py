@@ -1485,13 +1485,20 @@ class IslandSolverTest(parameterized.TestCase):
       finite = np.isfinite(x0)
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-3 * np.abs(x0[finite]).max(), err_msg=name)
 
-  @parameterized.parameters((False, True, True), (True, True, True), (True, False, True), (False, True, False))
-  def test_large_groups(self, capture, conditional, multiblock):
-    """Large groups, factored as the world solver factors, solve as in their block."""
+  @parameterized.parameters(
+    (False, True, True, ConeType.PYRAMIDAL),
+    (True, True, True, ConeType.PYRAMIDAL),
+    (True, False, True, ConeType.PYRAMIDAL),
+    (False, True, False, ConeType.PYRAMIDAL),
+    (False, True, True, ConeType.ELLIPTIC),
+    (True, True, False, ConeType.ELLIPTIC),
+  )
+  def test_large_groups(self, capture, conditional, multiblock, cone):
+    """Large groups, solved as the world solver solves a world, solve as in their block."""
     if not multiblock:
       # a block per group, as the world solver's for many worlds
       self.enterContext(mock.patch.object(solver, "CHOLESKY_MULTIBLOCK_MAX_NWORLD", 0))
-    mjm, mjd, m, _ = _fixture()
+    mjm, mjd, m, _ = _fixture(cone=cone)
     qpos, qvel = _world_states(mjm, mjd)
     m.opt.graph_conditional = conditional
     rng = np.random.default_rng(0)
@@ -1608,32 +1615,6 @@ class IslandSolverTest(parameterized.TestCase):
       results.append(d.qacc.numpy()[0])
     # the same solve up to the order of atomic sums
     np.testing.assert_allclose(results[0], results[1], rtol=1e-5, atol=1e-6)
-
-  @parameterized.parameters((53, False, "elliptic"), (53, True, "elliptic"), (54, False, "elliptic"), (53, False, "pyramidal"))
-  def test_max_nv(self, max_nv, sleep, cone):
-    """Models of more than island.MAX_NV DOFs with elliptic cones keep the world solver."""
-    self.enterContext(mock.patch.object(island, "MAX_NV", max_nv))
-    flag = '<flag sleep="enable"/>' if sleep else ""
-    option = f'<option jacobian="sparse" cone="{cone}">{flag}</option>'
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-      <mujoco>
-        {option}
-        <worldbody>
-          <geom type="plane" size="10 10 .1"/>
-          <replicate count="9" offset="1 0 0">
-            <body pos="0 0 .099"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
-          </replicate>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    islands = m.nv <= max_nv or cone == "pyramidal"
-    self.assertEqual(island.island_rows(m), islands)
-    # make_data and put_data allocate the island buffers only for models that take island rows
-    self.assertEqual(d.island_groups.group_nv.shape[0] > 0, islands)
-    mjw.forward(m, d)
-    self.assertEqual(d.island_order, islands)
 
   def test_dense_rows_budget(self):
     """Dense rows leave room for the rows staying sparse: no overflow where all-sparse rows fit."""

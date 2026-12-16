@@ -1623,10 +1623,6 @@ _MERGE = True
 MERGE_NV = 32
 # models of up to MIN_NV DOFs are the world solver's problem: it factors their Hessian as one tile
 MIN_NV = types.H_ONE_TILE_MAX
-# models of more DOFs with elliptic cones keep the world solver: their islands are factored in one
-# block, far slower than the world solver's factorization over many blocks (pyramidal ones are
-# factored as the world solver factors them, see island_solver._LARGE_NV)
-MAX_NV = 256
 
 
 @wp.func
@@ -2338,8 +2334,6 @@ def island_rows(m: types.Model) -> bool:
   holds the sleeping DOFs.
   """
   if m.opt.disableflags & types.DisableBit.ISLAND or m.ntree == 0:
-    return False
-  if m.nv > MAX_NV and m.opt.cone == types.ConeType.ELLIPTIC:
     return False
   sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
   if not sleep and (m.nv <= MIN_NV or m.ntree <= 1):
