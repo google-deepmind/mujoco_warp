@@ -4422,7 +4422,6 @@ class CollisionTest(parameterized.TestCase):
   def test_convex_ccd_overflow(self, naconmax, naccdmax, is_split):
     """Packed 1-stage and 2-stage split CCD report CCD overflow and preserve Stage 1 writes."""
     mjm, mjd, m, _ = test_data.fixture(xml=self._packed_ccd_xml(), nworld=2)
-    m.opt.warn_overflow = 0
     d = mjw.put_data(mjm, mjd, nworld=2, naconmax=naconmax, naccdmax=naccdmax)
     ctx = prepare_collision_context(m, d)
     self._assert_ccd_ctx(ctx, packed=True, split=is_split)

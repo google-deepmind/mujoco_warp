@@ -1334,7 +1334,6 @@ class CollisionSpeculativeTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(
       xml=_wall_gap_sphere_xml(),
       nconmax=1,
-      overrides={"opt.warn_overflow": 0},
     )
     self.assertEqual(d.naconmax, 1)
     # Discrete narrowphase fills slot 0 with the in-gap contact; speculative overflows naconmax=1
@@ -1838,7 +1837,6 @@ class CollisionSpeculativeTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      overrides={"opt.warn_overflow": 0},
     )
     mjd.qvel[2] = -50.0
     mjd.qvel[8] = -50.0

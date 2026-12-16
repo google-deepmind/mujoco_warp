@@ -683,8 +683,11 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_layout_chunks(self):
     """A layout in chunks of a few trees (as of models past SCAN_CHUNK trees) is the same."""
+    # three passes, the last one partial: the kernel unrolls its passes, so a smaller chunk only
+    # compiles for longer
+    small_chunk = 12
     out = []
-    for chunk in (island.SCAN_CHUNK, 3):
+    for chunk in (island.SCAN_CHUNK, small_chunk):
       with mock.patch.object(island, "SCAN_CHUNK", chunk):
         mjm, mjd, m, d = _fixture()
         g = island.group_buffers(m, d)
@@ -693,7 +696,8 @@ class IslandSolverTest(parameterized.TestCase):
         layout = [f.numpy().copy() for f in fields]
         island_solver.solve(m, d)
         out.append((layout, d.qacc.numpy().copy()))
-    self.assertGreater(m.ntree, 3 * 2)
+    self.assertGreater(m.ntree, small_chunk * 2)
+    self.assertNotEqual(m.ntree % small_chunk, 0)
     for a, b in zip(out[0][0], out[1][0]):
       np.testing.assert_array_equal(a, b)
     # atomic sums are unordered

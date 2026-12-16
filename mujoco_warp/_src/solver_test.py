@@ -7402,7 +7402,12 @@ class ProximalSolverTest(parameterized.TestCase):
   )
   def test_fused_diag_cg_parity(self, integrator, extra_body, disable_spring_damper):
     """Fused diagonal CG matches MuJoCo C across Euler, discrete, and disabled rod flexes."""
-    extra_xml = '<body pos="0.4 0 0.2"><joint type="slide" axis="0 0 1"/><geom size="0.05"/></body>' if extra_body else ""
+    # the extra body only adds DOFs: it takes no part in flex contact
+    extra_xml = (
+      '<body pos="0.4 0 0.2"><joint type="slide" axis="0 0 1"/><geom size="0.05" contype="0" conaffinity="0"/></body>'
+      if extra_body
+      else ""
+    )
     rod_xml = (
       '<flexcomp name="rod" type="grid" dim="1" count="4 1 1" spacing="0.05 0.05 0.05" '
       'pos="-0.3 0 0.2" radius="0.01" mass="0.2"><elasticity young="1e3"/></flexcomp>'
@@ -7467,7 +7472,7 @@ class ProximalSolverTest(parameterized.TestCase):
       <worldbody>
         <body name="carrier" pos="0 0 0.2">
           <joint type="hinge" axis="0 1 0"/>
-          <geom size="0.02"/>
+          <geom size="0.02" contype="0" conaffinity="0"/>
           <flexcomp name="pad" type="grid" dim="3" count="3 3 3" spacing="0.04 0.04 0.04"
                     radius="0.005" mass="0.5" dof="trilinear">
             <contact selfcollide="none"/>
