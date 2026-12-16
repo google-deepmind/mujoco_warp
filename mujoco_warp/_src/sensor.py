@@ -177,7 +177,7 @@ def _user_sensor_cutoff(
   sensor_datatype: wp.array[int],
   sensor_dim: wp.array[int],
   sensor_adr: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   # Data in:
   sensordata_in: wp.array2d[float],
   # In:
@@ -190,7 +190,7 @@ def _user_sensor_cutoff(
   sensorid = sensor_ids[idx]
   if sensor_type[sensorid] != SensorType.USER:
     return
-  cutoff = sensor_cutoff[sensorid]
+  cutoff = sensor_cutoff[worldid % sensor_cutoff.shape[0], sensorid]
   if cutoff <= 0.0:
     return
   datatype = sensor_datatype[sensorid]
@@ -209,15 +209,16 @@ def _write_scalar(
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_adr: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   # In:
+  worldid: int,
   sensorid: int,
   sensor: Any,
   # Out:
   out: wp.array[float],
 ):
   adr = sensor_adr[sensorid]
-  cutoff = sensor_cutoff[sensorid]
+  cutoff = sensor_cutoff[worldid % sensor_cutoff.shape[0], sensorid]
 
   if cutoff > 0.0 and not (sensor_type[sensorid] == int(SensorType.GEOMFROMTO.value)):
     datatype = sensor_datatype[sensorid]
@@ -237,8 +238,9 @@ def _write_vector(
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_adr: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   # In:
+  worldid: int,
   sensorid: int,
   sensordim: int,
   sensor: Any,
@@ -246,7 +248,7 @@ def _write_vector(
   out: wp.array[float],
 ):
   adr = sensor_adr[sensorid]
-  cutoff = sensor_cutoff[sensorid]
+  cutoff = sensor_cutoff[worldid % sensor_cutoff.shape[0], sensorid]
 
   if cutoff > 0.0 and not (sensor_type[sensorid] == int(SensorType.GEOMFROMTO.value)):
     datatype = sensor_datatype[sensorid]
@@ -289,7 +291,7 @@ def _cam_projection(
   # Model:
   cam_fovy: wp.array2d[float],
   cam_resolution: wp.array[wp.vec2i],
-  cam_sensorsize: wp.array[wp.vec2],
+  cam_sensorsize: wp.array2d[wp.vec2],
   cam_intrinsic: wp.array2d[wp.vec4],
   # Data in:
   site_xpos_in: wp.array2d[wp.vec3],
@@ -300,7 +302,7 @@ def _cam_projection(
   objid: int,
   refid: int,
 ) -> wp.vec2:
-  sensorsize = cam_sensorsize[refid]
+  sensorsize = cam_sensorsize[worldid % cam_sensorsize.shape[0], refid]
   intrinsic = cam_intrinsic[worldid % cam_intrinsic.shape[0], refid]
   fovy = cam_fovy[worldid % cam_fovy.shape[0], refid]
   res = cam_resolution[refid]
@@ -340,19 +342,6 @@ _ROD_SMOOTH = 1.0e-4
 
 
 @wp.func
-def _rod_hinge_kb(xa: wp.vec3, xv: wp.vec3, xb: wp.vec3) -> Tuple[bool, wp.vec3]:
-  """Curvature binormal kb = 2 e0 x e1 / (|e0||e1| + e0.e1) of a 1D rod hinge."""
-  e0 = xv - xa
-  e1 = xb - xv
-  l0 = wp.length(e0)
-  l1 = wp.length(e1)
-  denom = l0 * l1 + wp.dot(e0, e1)
-  if l0 < MJ_MINVAL or l1 < MJ_MINVAL or denom < MJ_MINVAL:
-    return False, wp.vec3(0.0)
-  return True, (2.0 / denom) * wp.cross(e0, e1)
-
-
-@wp.func
 def _rod_hinge_energy(kb: wp.vec3, k: float, kb0: float) -> float:
   """Bending energy of a single rod hinge: k |kb|^2 (straight) or smoothed k (|kb| - kb0)^2."""
   if kb0 == 0.0:
@@ -385,8 +374,8 @@ def _rod_pair_energy(
   if w0 <= 0.0 and w1 <= 0.0 and kt <= 0.0:
     return 0.0
 
-  oka, kba = _rod_hinge_kb(x0, x1, x2)
-  okb, kbb = _rod_hinge_kb(x1, x2, x3)
+  oka, kba = support.rod_hinge_kb(x0, x1, x2)
+  okb, kbb = support.rod_hinge_kb(x1, x2, x3)
   edge = x2 - x1
   ledge = wp.length(edge)
   if not oka or not okb or ledge < MJ_MINVAL:
@@ -447,7 +436,7 @@ def _sensor_rangefinder_init(
   cam_projection: wp.array[int],
   cam_fovy: wp.array2d[float],
   cam_resolution: wp.array[wp.vec2i],
-  cam_sensorsize: wp.array[wp.vec2],
+  cam_sensorsize: wp.array2d[wp.vec2],
   cam_intrinsic: wp.array2d[wp.vec4],
   sensor_objtype: wp.array[int],
   sensor_objid: wp.array[int],
@@ -495,7 +484,7 @@ def _sensor_rangefinder_init(
     cy = fy
 
     if proj == ProjectionType.PERSPECTIVE:
-      sensorsize = cam_sensorsize[objid]
+      sensorsize = cam_sensorsize[worldid % cam_sensorsize.shape[0], objid]
       if sensorsize[0] != 0.0 and sensorsize[1] != 0.0:
         intrinsic = cam_intrinsic[worldid % cam_intrinsic.shape[0], objid]
         inv_sx = math.safe_div(width, sensorsize[0])
@@ -529,7 +518,7 @@ def _sensor_rangefinder(
   sensor_objtype: wp.array[int],
   sensor_objid: wp.array[int],
   sensor_intprm: wp.array2d[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   sensor_rangefinder_adr: wp.array[int],
   rangefinder_sensor_adr: wp.array[int],
   # Data in:
@@ -583,7 +572,7 @@ def _sensor_rangefinder(
   origin = rangefinder_pnt_in[worldid, rfid] if (has_origin or (hit and has_point)) else wp.vec3(0.0)
   point = origin + direction * dist if (hit and has_point) else wp.vec3(0.0)
 
-  cutoff = sensor_cutoff[sensorid]
+  cutoff = sensor_cutoff[worldid % sensor_cutoff.shape[0], sensorid]
 
   # write requested fields in ascending mjtRayDataField bit order, clamped to [-cutoff, cutoff]
   if has_dist:
@@ -660,7 +649,7 @@ def _limit_pos(
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_objid: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   sensor_limitpos_adr: wp.array[int],
   # Data in:
   nefc_in: wp.array[int],
@@ -693,7 +682,7 @@ def _limit_pos(
       if is_repeated_fixed_support_efc(efc_type_in, efc_id_in, worldid, efcid):
         return
       val = efc_pos_in[worldid, efcid] - efc_margin_in[worldid, efcid]
-      _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, sensordata_out[worldid])
+      _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, sensordata_out[worldid])
 
 
 @wp.func
@@ -906,12 +895,12 @@ def _sensor_pos(
   jnt_qposadr: wp.array[int],
   geom_type: wp.array[int],
   site_type: wp.array[int],
-  site_size: wp.array[wp.vec3],
+  site_size: wp.array2d[wp.vec3],
   cam_bodyid: wp.array[int],
   cam_quat: wp.array2d[wp.quat],
   cam_fovy: wp.array2d[float],
   cam_resolution: wp.array[wp.vec2i],
-  cam_sensorsize: wp.array[wp.vec2],
+  cam_sensorsize: wp.array2d[wp.vec2],
   cam_intrinsic: wp.array2d[wp.vec4],
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
@@ -920,7 +909,7 @@ def _sensor_pos(
   sensor_reftype: wp.array[int],
   sensor_refid: wp.array[int],
   sensor_dim: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   nxn_pairid: wp.array[wp.vec2i],
   sensor_pos_adr: wp.array[int],
   # Data in:
@@ -961,26 +950,26 @@ def _sensor_pos(
 
   if sensortype == SensorType.MAGNETOMETER:
     vec3 = _magnetometer(opt_magnetic, site_xquat_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.CAMPROJECTION:
     refid = sensor_refid[sensorid]
     vec2 = _cam_projection(
       cam_fovy, cam_resolution, cam_sensorsize, cam_intrinsic, site_xpos_in, cam_xpos_in, cam_xmat_in, worldid, objid, refid
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 2, vec2, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 2, vec2, out)
   # rangefinder sensors are written by _sensor_rangefinder
   elif sensortype == SensorType.JOINTPOS:
     val = _joint_pos(jnt_qposadr, qpos_in, worldid, objid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.TENDONPOS:
     val = _tendon_pos(ten_length_in, worldid, objid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.ACTUATORPOS:
     val = _actuator_pos(actuator_length_in, worldid, objid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.BALLQUAT:
     quat = _ball_quat(jnt_qposadr, qpos_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 4, quat, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 4, quat, out)
   elif sensortype == SensorType.FRAMEPOS:
     objtype = sensor_objtype[sensorid]
     refid = sensor_refid[sensorid]
@@ -1002,7 +991,7 @@ def _sensor_pos(
       refid,
       reftype,
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.FRAMEXAXIS or sensortype == SensorType.FRAMEYAXIS or sensortype == SensorType.FRAMEZAXIS:
     objtype = sensor_objtype[sensorid]
     refid = sensor_refid[sensorid]
@@ -1016,7 +1005,7 @@ def _sensor_pos(
     vec3 = _frame_axis(
       xquat_in, xiquat_in, geom_xquat_in, site_xquat_in, cam_xmat_in, worldid, objid, objtype, refid, reftype, axis
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.FRAMEQUAT:
     objtype = sensor_objtype[sensorid]
     refid = sensor_refid[sensorid]
@@ -1034,18 +1023,19 @@ def _sensor_pos(
       refid,
       reftype,
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 4, quat, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 4, quat, out)
   elif sensortype == SensorType.SUBTREECOM:
     vec3 = _subtree_com(subtree_com_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.GEOMDIST or sensortype == SensorType.GEOMNORMAL or sensortype == SensorType.GEOMFROMTO:
     objtype = sensor_objtype[sensorid]
     objid = sensor_objid[sensorid]
     reftype = sensor_reftype[sensorid]
     refid = sensor_refid[sensorid]
+    cutoff = sensor_cutoff[worldid % sensor_cutoff.shape[0], sensorid]
 
     # initialize
-    dist = float(sensor_cutoff[sensorid])
+    dist = float(cutoff)
     pos = wp.vec3()
     normal = wp.vec3()
     flip = bool(False)
@@ -1094,24 +1084,24 @@ def _sensor_pos(
             else:
               flip = False
     # the segment from geom 1 to geom 2, which points along the contact normal or against it
-    if dist >= sensor_cutoff[sensorid] or dist == 0.0:
+    if dist >= cutoff or dist == 0.0:
       segment = wp.vec3()
     else:
       segment = wp.where(flip != (dist < 0.0), -normal, normal)
 
     if sensortype == int(SensorType.GEOMDIST.value):
-      _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, dist, out)
+      _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, dist, out)
     elif sensortype == int(SensorType.GEOMNORMAL.value):
-      _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, segment, out)
+      _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, segment, out)
     elif sensortype == int(SensorType.GEOMFROMTO.value):
-      if dist < sensor_cutoff[sensorid]:
+      if dist < cutoff:
         half = 0.5 * wp.abs(dist) * segment
         fromto = vec6(
           pos[0] - half[0], pos[1] - half[1], pos[2] - half[2], pos[0] + half[0], pos[1] + half[1], pos[2] + half[2]
         )
       else:
         fromto = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-      _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 6, fromto, out)
+      _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 6, fromto, out)
   elif sensortype == SensorType.INSIDESITE:
     objtype = sensor_objtype[sensorid]
     if objtype == ObjType.XBODY:
@@ -1139,18 +1129,22 @@ def _sensor_pos(
       return  # should not occur
     refid = sensor_refid[sensorid]
     val_bool = inside_geom(
-      site_xpos_in[worldid, refid], math.quat_to_mat(site_xquat_in[worldid, refid]), site_size[refid], site_type[refid], xpos
+      site_xpos_in[worldid, refid],
+      math.quat_to_mat(site_xquat_in[worldid, refid]),
+      site_size[worldid % site_size.shape[0], refid],
+      site_type[refid],
+      xpos,
     )
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, float(val_bool), out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, float(val_bool), out)
   elif sensortype == SensorType.E_POTENTIAL:
     val = energy_in[worldid][0]
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.E_KINETIC:
     val = energy_in[worldid][1]
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.CLOCK:
     val = _clock(time_in, worldid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.USER:
     adr = sensor_adr[sensorid]
     for k in range(sensor_dim[sensorid]):
@@ -1409,7 +1403,9 @@ def _compute_sensor_pos(
   )
 
   if type_mask & (1 << int(SensorType.CONTACT)):
-    _eval_sensor_contact(m, d, m.sensor_contact_pos_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+    _eval_sensor_contact(
+      m, d, m.sensor_contact_pos_adr, m.nsensor_contact_sort_pos, sensor_compute, out_adr, sensordata_out, sensor_active
+    )
 
 
 @event_scope
@@ -1518,7 +1514,7 @@ def _limit_vel(
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_objid: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   sensor_limitvel_adr: wp.array[int],
   # Data in:
   nefc_in: wp.array[int],
@@ -1550,7 +1546,14 @@ def _limit_vel(
       if is_repeated_fixed_support_efc(efc_type_in, efc_id_in, worldid, efcid):
         return
       _write_scalar(
-        sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, efc_vel_in[worldid, efcid], sensordata_out[worldid]
+        sensor_type,
+        sensor_datatype,
+        sensor_adr,
+        sensor_cutoff,
+        worldid,
+        sensorid,
+        efc_vel_in[worldid, efcid],
+        sensordata_out[worldid],
       )
 
 
@@ -1809,7 +1812,7 @@ def _sensor_vel(
   sensor_reftype: wp.array[int],
   sensor_refid: wp.array[int],
   sensor_dim: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   sensor_vel_adr: wp.array[int],
   # Data in:
   qvel_in: wp.array2d[float],
@@ -1846,22 +1849,22 @@ def _sensor_vel(
 
   if sensortype == SensorType.VELOCIMETER:
     vec3 = _velocimeter(body_rootid, site_bodyid, site_xpos_in, site_xquat_in, subtree_com_in, cvel_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.GYRO:
     vec3 = _gyro(site_bodyid, site_xquat_in, cvel_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.JOINTVEL:
     val = _joint_vel(jnt_dofadr, qvel_in, worldid, objid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.TENDONVEL:
     val = _tendon_vel(ten_velocity_in, worldid, objid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.ACTUATORVEL:
     val = _actuator_vel(actuator_velocity_in, worldid, objid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.BALLANGVEL:
     vec3 = _ball_ang_vel(jnt_dofadr, qvel_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.FRAMELINVEL:
     objtype = sensor_objtype[sensorid]
     refid = sensor_refid[sensorid]
@@ -1889,7 +1892,7 @@ def _sensor_vel(
       refid,
       reftype,
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, frame_linvel, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, frame_linvel, out)
   elif sensortype == SensorType.FRAMEANGVEL:
     objtype = sensor_objtype[sensorid]
     refid = sensor_refid[sensorid]
@@ -1917,13 +1920,13 @@ def _sensor_vel(
       refid,
       reftype,
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, frame_angvel, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, frame_angvel, out)
   elif sensortype == SensorType.SUBTREELINVEL:
     vec3 = _subtree_linvel(subtree_linvel_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.SUBTREEANGMOM:
     vec3 = _subtree_angmom(subtree_angmom_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.USER:
     adr = sensor_adr[sensorid]
     for k in range(sensor_dim[sensorid]):
@@ -2100,7 +2103,9 @@ def _compute_sensor_vel(
     _run_if_active(m, sensor_active, _run_tactile, type_mask=1 << int(SensorType.TACTILE))
 
   if type_mask & (1 << int(SensorType.CONTACT)):
-    _eval_sensor_contact(m, d, m.sensor_contact_vel_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+    _eval_sensor_contact(
+      m, d, m.sensor_contact_vel_adr, m.nsensor_contact_sort_vel, sensor_compute, out_adr, sensordata_out, sensor_active
+    )
 
 
 @event_scope
@@ -2249,7 +2254,7 @@ def _sensor_cutoff(
   # Model:
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   # Data in:
   sensordata_in: wp.array2d[float],
   # In:
@@ -2267,7 +2272,7 @@ def _sensor_cutoff(
   adr = sensor_adr[sensorid]
   val = sensordata_in[worldid, adr]
 
-  _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, sensordata_out[worldid])
+  _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, sensordata_out[worldid])
 
 
 @wp.kernel
@@ -2276,7 +2281,7 @@ def _limit_frc(
   sensor_type: wp.array[int],
   sensor_datatype: wp.array[int],
   sensor_objid: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   sensor_limitfrc_adr: wp.array[int],
   # Data in:
   nefc_in: wp.array[int],
@@ -2308,7 +2313,14 @@ def _limit_frc(
       if is_repeated_fixed_support_efc(efc_type_in, efc_id_in, worldid, efcid):
         return
       _write_scalar(
-        sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, efc_force_in[worldid, efcid], sensordata_out[worldid]
+        sensor_type,
+        sensor_datatype,
+        sensor_adr,
+        sensor_cutoff,
+        worldid,
+        sensorid,
+        efc_force_in[worldid, efcid],
+        sensordata_out[worldid],
       )
 
 
@@ -2403,7 +2415,7 @@ def _sensor_acc(
   sensor_objtype: wp.array[int],
   sensor_objid: wp.array[int],
   sensor_dim: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   sensor_acc_adr: wp.array[int],
   # Data in:
   xpos_in: wp.array2d[wp.vec3],
@@ -2437,19 +2449,19 @@ def _sensor_acc(
     vec3 = _accelerometer(
       body_rootid, site_bodyid, site_xpos_in, site_xquat_in, subtree_com_in, cvel_in, cacc_in, worldid, objid
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.FORCE:
     vec3 = _force(site_bodyid, site_xquat_in, cfrc_int_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.TORQUE:
     vec3 = _torque(body_rootid, site_bodyid, site_xpos_in, site_xquat_in, subtree_com_in, cfrc_int_in, worldid, objid)
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.ACTUATORFRC:
     val = _actuator_force(actuator_force_in, worldid, objid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.JOINTACTFRC:
     val = _joint_actuator_force(jnt_dofadr, qfrc_actuator_in, worldid, objid)
-    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, val, out)
+    _write_scalar(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, val, out)
   elif sensortype == SensorType.FRAMELINACC:
     objtype = sensor_objtype[sensorid]
     vec3 = _framelinacc(
@@ -2469,7 +2481,7 @@ def _sensor_acc(
       objid,
       objtype,
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.FRAMEANGACC:
     objtype = sensor_objtype[sensorid]
     vec3 = _frameangacc(
@@ -2481,7 +2493,7 @@ def _sensor_acc(
       objid,
       objtype,
     )
-    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, sensorid, 3, vec3, out)
+    _write_vector(sensor_type, sensor_datatype, sensor_adr, sensor_cutoff, worldid, sensorid, 3, vec3, out)
   elif sensortype == SensorType.USER:
     adr = sensor_adr[sensorid]
     for k in range(sensor_dim[sensorid]):
@@ -2518,7 +2530,7 @@ def _sensor_touch(deterministic: bool = False):
     geom_bodyid: wp.array[int],
     site_type: wp.array[int],
     site_bodyid: wp.array[int],
-    site_size: wp.array[wp.vec3],
+    site_size: wp.array2d[wp.vec3],
     sensor_objid: wp.array[int],
     sensor_touch_adr: wp.array[int],
     # Data in:
@@ -2585,7 +2597,7 @@ def _sensor_touch(deterministic: bool = False):
       dist, normal = ray.ray_geom(
         site_xpos_in[worldid, objid],
         math.quat_to_mat(site_xquat_in[worldid, objid]),
-        site_size[objid],
+        site_size[worldid % site_size.shape[0], objid],
         contact_pos_in[conid],
         conray,
         site_type[objid],
@@ -2619,7 +2631,7 @@ def _mark_tactile_contacts(
   conid = wp.tid()
   if conid >= wp.min(nacon_in[0], contact_geom_in.shape[0]):
     return
-  if not (contact_type_in[conid] & (ContactType.CONSTRAINT | ContactType.PASSIVE)):
+  if not (contact_type_in[conid] & ContactType.CONSTRAINT):
     return
 
   contact_geom = contact_geom_in[conid]
@@ -2713,7 +2725,7 @@ def _sensor_tactile(
   sensor_objid: wp.array[int],
   sensor_refid: wp.array[int],
   sensor_dim: wp.array[int],
-  sensor_cutoff: wp.array[float],
+  sensor_cutoff: wp.array2d[float],
   plugin: wp.array[int],
   plugin_attr: wp.array[vec_pluginattr],
   geom_plugin_index: wp.array[int],
@@ -2837,7 +2849,7 @@ def _sensor_tactile(
       tang1_acc += wp.abs(wp.dot(vel_rel_geom, mesh_normal[offset + 1]))
       tang2_acc += wp.abs(wp.dot(vel_rel_geom, mesh_normal[offset + 2]))
 
-  cutoff = sensor_cutoff[sensor_id]
+  cutoff = sensor_cutoff[worldid % sensor_cutoff.shape[0], sensor_id]
   if cutoff > 0.0:
     max_depth = wp.clamp(max_depth, -cutoff, cutoff)
     tang1_acc = wp.clamp(tang1_acc, -cutoff, cutoff)
@@ -2882,7 +2894,7 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
     body_parentid: wp.array[int],
     geom_bodyid: wp.array[int],
     site_type: wp.array[int],
-    site_size: wp.array[wp.vec3],
+    site_size: wp.array2d[wp.vec3],
     sensor_objtype: wp.array[int],
     sensor_objid: wp.array[int],
     sensor_reftype: wp.array[int],
@@ -2938,7 +2950,7 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
       if not inside_geom(
         site_xpos_in[worldid, objid],
         math.quat_to_mat(site_xquat_in[worldid, objid]),
-        site_size[objid],
+        site_size[worldid % site_size.shape[0], objid],
         site_type[objid],
         contact_pos_in[contactid],
       ):
@@ -3028,10 +3040,7 @@ def _contact_match_builder(warn_overflow: int, deterministic: bool = False):
 def _contact_sort(maxmatch: int):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def contact_sort(
-    # Model:
-    sensor_intprm: wp.array2d[int],
     # In:
-    sensor_contact_adr_in: wp.array[int],
     sensor_contact_nmatch_in: wp.array2d[int],
     sensor_contact_matchid_in: wp.array3d[int],
     sensor_contact_criteria_in: wp.array3d[float],
@@ -3039,12 +3048,6 @@ def _contact_sort(maxmatch: int):
     sensor_contact_matchid_out: wp.array3d[int],
   ):
     worldid, contactsensorid = wp.tid()
-    sensorid = sensor_contact_adr_in[contactsensorid]
-
-    reduce = sensor_intprm[sensorid, 1]
-    if reduce == 0 or reduce == 3:  # none or netforce
-      return
-
     nmatch = sensor_contact_nmatch_in[worldid, contactsensorid]
 
     # skip sort
@@ -3324,6 +3327,7 @@ def _eval_sensor_contact(
   m: Model,
   d: Data,
   sensor_contact_adr: wp.array[int],
+  nsort: int,
   sensor_compute: wp.array2d[bool],
   out_adr: wp.array2d[int],
   sensordata_out: wp.array2d[float],
@@ -3336,7 +3340,7 @@ def _eval_sensor_contact(
   maxmatch = m.opt.contact_sensor_maxmatch
   sensor_contact_nmatch = wp.empty((d.nworld, ncontact), dtype=int)
   sensor_contact_matchid = wp.empty((d.nworld, ncontact, maxmatch), dtype=int)
-  sensor_contact_criteria = wp.empty((d.nworld, ncontact, maxmatch), dtype=float)
+  sensor_contact_criteria = wp.empty((d.nworld, nsort, maxmatch), dtype=float)
 
   def _run_contact():
     sensor_contact_nmatch.zero_()
@@ -3378,10 +3382,8 @@ def _eval_sensor_contact(
     )
     wp.launch_tiled(
       _contact_sort(maxmatch),
-      dim=(d.nworld, ncontact),
+      dim=(d.nworld, nsort),
       inputs=[
-        m.sensor_intprm,
-        sensor_contact_adr,
         sensor_contact_nmatch,
         sensor_contact_matchid,
         sensor_contact_criteria,
@@ -3434,6 +3436,7 @@ def _compute_sensor_acc(
   force_rne_postconstraint: bool = False,
   ten_frc: Optional[wp.array] = None,
   cfrc_body: Optional[wp.array] = None,
+  cap_f: Optional[wp.array] = None,
   type_mask: int = ~0,
 ):
   if m.sensor_touch_adr.size > 0 and (type_mask & (1 << int(SensorType.TOUCH))):
@@ -3489,7 +3492,9 @@ def _compute_sensor_acc(
     _run_if_active(m, sensor_active, _run_touch, sensor_ids=m.sensor_touch_adr)
 
   if type_mask & (1 << int(SensorType.CONTACT)):
-    _eval_sensor_contact(m, d, m.sensor_contact_acc_adr, sensor_compute, out_adr, sensordata_out, sensor_active)
+    _eval_sensor_contact(
+      m, d, m.sensor_contact_acc_adr, m.nsensor_contact_sort_acc, sensor_compute, out_adr, sensordata_out, sensor_active
+    )
 
   if not skip_rne_postconstraint:
     if force_rne_postconstraint:
@@ -3497,11 +3502,13 @@ def _compute_sensor_acc(
     elif m.sensor_rne_postconstraint and (type_mask & _RNE_POST_MASK):
       if ten_frc is None and m.ntendon > 0:
         ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float)
+      if cap_f is None and m.ntendon > 0:
+        cap_f = wp.empty((d.nworld, m.ncap), dtype=float)
       if cfrc_body is None:
         cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
 
       def _run_rne():
-        smooth.rne_postconstraint(m, d, ten_frc=ten_frc, cfrc_body=cfrc_body)
+        smooth.rne_postconstraint(m, d, ten_frc=ten_frc, cfrc_body=cfrc_body, cap_f=cap_f)
 
       _run_if_active(m, sensor_active, _run_rne, type_mask=_RNE_POST_MASK)
 
@@ -3735,6 +3742,7 @@ def prepare_slept_sensor_refresh(m: Model, d: Data) -> Tuple[Optional[Callable[[
   subtree_linvel = wp.empty_like(d.subtree_linvel) if need_subtree_vel else None
   subtree_angmom = wp.empty_like(d.subtree_angmom) if need_subtree_vel else None
   ten_frc = wp.empty((d.nworld, m.ntendon), dtype=float) if (need_rne and m.ntendon > 0) else None
+  cap_f = wp.empty((d.nworld, m.ncap), dtype=float) if (need_rne and m.ntendon > 0) else None
   cfrc_body = wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector) if need_rne else None
   cacc = wp.empty_like(d.cacc) if need_rne else None
   cfrc_ext = wp.empty_like(d.cfrc_ext) if need_rne else None
@@ -3775,6 +3783,7 @@ def prepare_slept_sensor_refresh(m: Model, d: Data) -> Tuple[Optional[Callable[[
         skip_rne_postconstraint=not need_rne,
         ten_frc=ten_frc,
         cfrc_body=cfrc_body,
+        cap_f=cap_f,
         type_mask=m.sensor_maybe_plain_types,
       )
 
@@ -4060,12 +4069,16 @@ def _energy_pos_passive_flex_rod(deterministic: bool = False):
     flex_dim: wp.array[int],
     flex_interp: wp.array[int],
     flex_vertadr: wp.array[int],
+    flex_vertnum: wp.array[int],
+    flex_edgenum: wp.array[int],
     flex_bendingadr: wp.array[int],
     flex_plasticadr: wp.array[int],
+    flex_plasticmode: wp.array[int],
     flex_vertbodyid: wp.array[int],
     flex_bending: wp.array[float],
     flex_rigid: wp.array[bool],
     flex_rod_is_chain: wp.array[bool],
+    flex_rod_has_twist: wp.array[bool],
     flex_rod_root_clamped: wp.array[bool],
     flex_rod_tail_clamped: wp.array[bool],
     flex_rod_hingeadr: wp.array[int],
@@ -4131,6 +4144,8 @@ def _energy_pos_passive_flex_rod(deterministic: bool = False):
       if ok0:
         chain_ok = bool(True)
         padr = flex_plasticadr[f]
+        has_bend_plastic = padr >= 0 and (flex_plasticmode[f] & 1) != 0
+        bp_base = padr + 6 * nedge + nhinge
         q0_id = worldid % qpos0.shape[0]
         jnt0 = flex_rodedge_jnt[eadr]
         theta0 = float(0.0)
@@ -4174,7 +4189,7 @@ def _energy_pos_passive_flex_rod(deterministic: bool = False):
           v0_h = va + int(flex_bending[b_h + 0])
           v1_h = va + int(flex_bending[b_h + 1])
           v2_h = va + int(flex_bending[b_h + 2])
-          ok_kb, kb_h = _rod_hinge_kb(
+          ok_kb, kb_h = support.rod_hinge_kb(
             flexvert_xpos_in[worldid, v0_h],
             flexvert_xpos_in[worldid, v1_h],
             flexvert_xpos_in[worldid, v2_h],
@@ -4200,8 +4215,8 @@ def _energy_pos_passive_flex_rod(deterministic: bool = False):
           k2 = k1 + flex_bending[b_h + 5]
           kt = flex_bending[b_h + 8]
           om0_h = flex_rodhinge_om0_in[worldid, hadr + h]
-          w1_0 = om0_h[0]
-          w2_0 = om0_h[1]
+          w1_0 = om0_h[0] + (plastic_in[worldid, bp_base + 3 * h + 0] if has_bend_plastic else 0.0)
+          w2_0 = om0_h[1] + (plastic_in[worldid, bp_base + 3 * h + 1] if has_bend_plastic else 0.0)
 
           om0_0 = wp.dot(kb_h, u0)
           om0_1 = wp.dot(kb_h, v0)
@@ -4213,7 +4228,8 @@ def _energy_pos_passive_flex_rod(deterministic: bool = False):
           dw1_1 = (c1 * om1_0 + s1 * om1_1) - w1_0
           dw2_1 = (-s1 * om1_0 + c1 * om1_1) - w2_0
 
-          dtheta = theta1 - theta0 + dpsi_h
+          dtheta_p = plastic_in[worldid, bp_base + 3 * h + 2] if has_bend_plastic else 0.0
+          dtheta = theta1 - theta0 + dpsi_h - dtheta_p
           energy += 0.5 * (k1 * (dw1_0 * dw1_0 + dw1_1 * dw1_1) + k2 * (dw2_0 * dw2_0 + dw2_1 * dw2_1)) + kt * dtheta * dtheta
 
           anc0 = anc1
@@ -4233,19 +4249,36 @@ def _energy_pos_passive_flex_rod(deterministic: bool = False):
         gv2 = va + int(flex_bending[adr + 2])
         v3_loc = int(flex_bending[adr + 3])
         if v3_loc < 0:
-          ok_fkb, kb = _rod_hinge_kb(
+          ok_fkb, kb = support.rod_hinge_kb(
             flexvert_xpos_in[worldid, gv0],
             flexvert_xpos_in[worldid, gv1],
             flexvert_xpos_in[worldid, gv2],
           )
           if ok_fkb:
-            energy += _rod_hinge_energy(kb, flex_bending[adr + 4], flex_bending[adr + 6])
+            kb0 = support.rod_single_kb0(
+              flex_plasticadr,
+              flex_plasticmode,
+              flex_bending,
+              flex_rod_has_twist,
+              plastic_in,
+              worldid,
+              f,
+              adr,
+            )
+            energy += _rod_hinge_energy(kb, flex_bending[adr + 4], kb0)
         else:
-          prm = wp.vec4(
-            flex_bending[adr + 6],
-            flex_bending[adr + 7],
-            flex_bending[adr + 8],
-            flex_bending[adr + 9],
+          prm = support.rod_pair_prm(
+            flex_vertnum,
+            flex_edgenum,
+            flex_plasticadr,
+            flex_plasticmode,
+            flex_bending,
+            flex_rod_has_twist,
+            plastic_in,
+            worldid,
+            f,
+            h,
+            adr,
           )
           energy += _rod_pair_energy(
             flexvert_xpos_in[worldid, gv0],
@@ -4336,12 +4369,16 @@ def energy_pos(m: Model, d: Data):
           m.flex_dim,
           m.flex_interp,
           m.flex_vertadr,
+          m.flex_vertnum,
+          m.flex_edgenum,
           m.flex_bendingadr,
           m.flex_plasticadr,
+          m.flex_plasticmode,
           m.flex_vertbodyid,
           m.flex_bending,
           m.flex_rigid,
           m.flex_rod_is_chain,
+          m.flex_rod_has_twist,
           m.flex_rod_root_clamped,
           m.flex_rod_tail_clamped,
           m.flex_rod_hingeadr,

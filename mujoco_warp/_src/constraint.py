@@ -45,6 +45,7 @@ from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import SleepState
+from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import mat83f
 from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec8i
@@ -349,7 +350,9 @@ def _efc_row(
 ):
   # calculate kbi
   kbimp = _contact_kbimp(opt_disableflags, timestep, solref, solimp, pos_imp, is_discrete)
-  k = 0.0 if (type == ConstraintType.FRICTION_DOF or type == ConstraintType.FRICTION_TENDON) else kbimp[0]
+  is_friction = type == ConstraintType.FRICTION_DOF or type == ConstraintType.FRICTION_TENDON
+  is_friction = is_friction or type == ConstraintType.FRICTION_CAPSTAN
+  k = 0.0 if is_friction else kbimp[0]
   b = kbimp[1]
   imp = kbimp[2]
 
@@ -2041,7 +2044,6 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     njmax_in: int,
     njmax_nnz_in: int,
     flexnode_xpos_in: wp.array2d[wp.vec3],
-    face_quat_in: wp.array2d[wp.quat],
     # Data out:
     ne_out: wp.array[int],
     nefc_out: wp.array[int],
@@ -2071,7 +2073,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
 
     f = eq_obj1id[eqid]
     order = flex_interp[f]
-    if order == 0:
+    if order <= 0:
       return
 
     nstart = flex_nodeadr[f]
@@ -2079,8 +2081,8 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
       if not _flex_nodes_awake(body_treeid, flex_nodeadr, flex_nodenum, flex_nodebodyid, body_awake_in, worldid, f):
         return
 
-    # nodes per cell
-    npc = wp.where(order < 0, 4, 8)
+    # nodes per cell (trilinear volume: 8)
+    npc = int(8)
 
     # cell indices from eq_data
     data = eq_data[worldid % eq_data.shape[0], eqid]
@@ -2089,7 +2091,6 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     ck = int(data[2])
 
     cellnum = flex_cellnum[f]
-    cx = cellnum[0]
     cy = cellnum[1]
     cz = cellnum[2]
     ny_g = cy + 1
@@ -2098,15 +2099,7 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     ndof_cell = 3 * npc
 
     # read eigenmode data from flex_stiffness
-    cell_idx = wp.where(order < 0, ci, ci * cy * cz + cj * cz + ck)
-    normal_axis = 0
-    g_fixed = 0
-    q0 = 0
-    q1 = 0
-    ny_g_face = 0
-    nz_g_face = 0
-    if order < 0:
-      normal_axis, g_fixed, q0, q1, ny_g_face, nz_g_face = support.get_face_metadata(cx, cy, cz, cell_idx, 1)
+    cell_idx = ci * cy * cz + cj * cz + ck
     k_base = flex_stiffnessadr[f] + cell_idx * ndof_cell * ndof_cell
     neig = int(flex_stiffness[k_base])
 
@@ -2116,28 +2109,21 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     solref = eq_solref[worldid % eq_solref.shape[0], eqid]
     solimp = eq_solimp[worldid % eq_solimp.shape[0], eqid]
 
-    # gather cell node positions and reference positions (order==1: npc=8)
-    # We compute the corotational quaternion from the deformation gradient
-    # at the cell center (0.5, 0.5, 0.5)
-
-    cell_quat = wp.quat(0.0, 0.0, 0.0, 1.0)
-    if order < 0:
-      cell_quat = face_quat_in[worldid, cell_idx]
-    else:
-      cell_quat = support.compute_interp_cell_quat(
-        flex_node0,
-        flexnode_xpos_in,
-        1,
-        ci,
-        cj,
-        ck,
-        cy,
-        cz,
-        ny_g,
-        nz_g,
-        nstart,
-        worldid,
-      )
+    # Compute the corotational quaternion from the deformation gradient at the cell center.
+    cell_quat = support.compute_interp_cell_quat(
+      flex_node0,
+      flexnode_xpos_in,
+      1,
+      ci,
+      cj,
+      ck,
+      cy,
+      cz,
+      ny_g,
+      nz_g,
+      nstart,
+      worldid,
+    )
     cell_rot = wp.quat_to_matrix(cell_quat)
     cell_rot_inv = wp.transpose(cell_rot)
 
@@ -2152,33 +2138,19 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
     for li_n in range(2):
       for lj_n in range(2):
         for lk_n in range(2):
-          if idx_n < npc:
-            gidx_n = wp.where(
-              order < 0,
-              support.gather_face_node_index_fast(
-                normal_axis,
-                g_fixed,
-                q0,
-                q1,
-                ny_g_face,
-                nz_g_face,
-                idx_n,
-                1,
-              ),
-              (ci + li_n) * ny_g * nz_g + (cj + lj_n) * nz_g + (ck + lk_n),
-            )
-            node_idx = nstart + gidx_n
-            bodyid_n = flex_nodebodyid[node_idx]
-            bodyids[idx_n] = bodyid_n
-            parentids[idx_n] = body_parentid[bodyid_n]
-            avg_invweight += body_invweight0[iw_wid, bodyid_n][0]
-            xpos_n = flexnode_xpos_in[worldid, node_idx]
-            refpos_n = flex_node0[node_idx]
-            displ_n = cell_rot_inv * xpos_n - refpos_n
-            displs[idx_n] = displ_n
-            off_n = xpos_n - subtree_com_in[worldid, body_rootid[bodyid_n]]
-            offsets[idx_n] = off_n
-            idx_n += 1
+          gidx_n = (ci + li_n) * ny_g * nz_g + (cj + lj_n) * nz_g + (ck + lk_n)
+          node_idx = nstart + gidx_n
+          bodyid_n = flex_nodebodyid[node_idx]
+          bodyids[idx_n] = bodyid_n
+          parentids[idx_n] = body_parentid[bodyid_n]
+          avg_invweight += body_invweight0[iw_wid, bodyid_n][0]
+          xpos_n = flexnode_xpos_in[worldid, node_idx]
+          refpos_n = flex_node0[node_idx]
+          displ_n = cell_rot_inv * xpos_n - refpos_n
+          displs[idx_n] = displ_n
+          off_n = xpos_n - subtree_com_in[worldid, body_rootid[bodyid_n]]
+          offsets[idx_n] = off_n
+          idx_n += 1
     avg_invweight /= float(npc)
 
     rownnz = flexstrain_J_rownnz[eqstrainid]
@@ -2664,6 +2636,316 @@ def _contact_ndim(cone_type: types.ConeType, flg_adhesion: bool, flg_speculative
     return wp.where(condim == 1, 1, 2 * (condim - 1))
 
   return func
+
+
+@cache_kernel
+def _friction_capstan(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool = False):
+  # the solver adds the Hessian of the whole block, so these rows get no JTDAJ block
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableflags: int,
+    dof_invweight0: wp.array2d[float],
+    tendon_capadr: wp.array[int],
+    tendon_capnum: wp.array[int],
+    tendon_slipadr: wp.array[int],
+    tendon_treenum: wp.array[int],
+    tendon_treeid: wp.array[wp.vec2i],
+    ten_J_rownnz: wp.array[int],
+    ten_J_rowadr: wp.array[int],
+    ten_J_colind: wp.array[int],
+    tendon_solref_fri: wp.array2d[wp.vec2],
+    tendon_solimp_fri: wp.array2d[vec5],
+    capblock_tendonid: wp.array[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    ten_Jslip_in: wp.array2d[float],
+    cap_beta_in: wp.array2d[float],
+    cap_weight_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    njmax_in: int,
+    njmax_nnz_in: int,
+    # Data out:
+    nf_out: wp.array[int],
+    nefc_out: wp.array[int],
+    efc_type_out: wp.array2d[int],
+    efc_id_out: wp.array2d[int],
+    efc_J_rownnz_out: wp.array2d[int],
+    efc_J_rowadr_out: wp.array2d[int],
+    efc_J_colind_out: wp.array3d[int],
+    efc_J_out: wp.array3d[float],
+    efc_pos_out: wp.array2d[float],
+    efc_margin_out: wp.array2d[float],
+    efc_D_out: wp.array2d[float],
+    efc_vel_out: wp.array2d[float],
+    efc_aref_out: wp.array2d[float],
+    efc_frictionloss_out: wp.array2d[float],
+    capblock_efcadr_out: wp.array2d[int],
+    capblock_num_out: wp.array2d[int],
+    capblock_beta_out: wp.array2d[types.vec8],
+    capblock_weight_out: wp.array2d[types.vec9],
+    # Out:
+    efc_nnz_out: wp.array[int],
+  ):
+    worldid, blockid = wp.tid()
+    tenid = capblock_tendonid[blockid]
+    capadr = tendon_capadr[tenid]
+    capnum = wp.min(tendon_capnum[tenid], types.MAX_CAPBEND)
+    slipadr = tendon_slipadr[tenid]
+    rownnz_tenJ = ten_J_rownnz[tenid]
+
+    # skip sleeping tendons, matching C mj_instantiateFriction
+    asleep = bool(False)
+    if wp.static(enable_sleep):
+      treenum = tendon_treenum[tenid]
+      if treenum == 1:
+        asleep = tree_awake_in[worldid, tendon_treeid[tenid][0]] == 0
+      elif treenum == 2:
+        tid = tendon_treeid[tenid]
+        asleep = tree_awake_in[worldid, tid[0]] == 0 and tree_awake_in[worldid, tid[1]] == 0
+
+    # emit cap_beta > 0 bends only when at least one slips, matching C instantiateCapstanTendon
+    nbend = int(0)
+    any_slip = bool(False)
+    if rownnz_tenJ > 0 and not asleep:
+      for k in range(capnum):
+        if cap_beta_in[worldid, capadr + k] > 0.0:
+          nbend += 1
+          if not any_slip and support.capstan_bend_active(ten_Jslip_in, cap_beta_in, worldid, capadr, slipadr, rownnz_tenJ, k):
+            any_slip = True
+
+    if nbend == 0 or not any_slip:
+      capblock_efcadr_out[worldid, blockid] = -1
+      capblock_num_out[worldid, blockid] = 0
+      capblock_beta_out[worldid, blockid] = types.vec8(0.0)
+      capblock_weight_out[worldid, blockid] = types.vec9(0.0)
+      return
+
+    rowadr_efc = int(0)
+    if wp.static(is_sparse):
+      rowadr_efc = _reserve_efc_nnz(nefc_out, njmax_in, njmax_nnz_in, worldid, nbend, rownnz_tenJ, efc_nnz_out)
+      if rowadr_efc < 0:
+        capblock_efcadr_out[worldid, blockid] = -1
+        capblock_num_out[worldid, blockid] = 0
+        capblock_beta_out[worldid, blockid] = types.vec8(0.0)
+        capblock_weight_out[worldid, blockid] = types.vec9(0.0)
+        return
+
+    # reject the whole block if it straddles njmax
+    wp.atomic_add(nf_out, worldid, nbend)  # kernel_analyzer: ignore[atomic]
+    efcadr = wp.atomic_add(nefc_out, worldid, nbend)  # kernel_analyzer: ignore[atomic]
+    if efcadr + nbend > njmax_in:
+      capblock_efcadr_out[worldid, blockid] = -1
+      capblock_num_out[worldid, blockid] = 0
+      capblock_beta_out[worldid, blockid] = types.vec8(0.0)
+      capblock_weight_out[worldid, blockid] = types.vec9(0.0)
+      for efcid in range(efcadr, wp.min(efcadr + nbend, njmax_in)):
+        if wp.static(is_sparse):
+          efc_J_rownnz_out[worldid, efcid] = 0
+          # place empty rows at the end of CSR storage so row ranges stay non-overlapping
+          efc_J_rowadr_out[worldid, efcid] = njmax_nnz_in
+        else:
+          for i in range(efc_J_out.shape[2]):
+            efc_J_out[worldid, efcid, i] = 0.0
+        efc_pos_out[worldid, efcid] = 0.0
+        efc_margin_out[worldid, efcid] = 0.0
+        efc_D_out[worldid, efcid] = 0.0
+        efc_vel_out[worldid, efcid] = 0.0
+        efc_aref_out[worldid, efcid] = 0.0
+        efc_frictionloss_out[worldid, efcid] = 0.0
+        efc_type_out[worldid, efcid] = -1
+        efc_id_out[worldid, efcid] = -1
+      return
+
+    capblock_efcadr_out[worldid, blockid] = efcadr
+    capblock_num_out[worldid, blockid] = nbend
+
+    rowadr_tenJ = ten_J_rowadr[tenid]
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    dof_invweight0_id = worldid % dof_invweight0.shape[0]
+    solref = tendon_solref_fri[worldid % tendon_solref_fri.shape[0], tenid]
+    solimp = tendon_solimp_fri[worldid % tendon_solimp_fri.shape[0], tenid]
+
+    # pack beta and telescoping group weights over the emitted bends, as mj_capstanSolveBlock
+    beta = types.vec8(0.0)
+    weight = types.vec9(0.0)
+    wprev = float(1.0)
+    wsum = float(0.0)
+    out_k = int(0)
+    for k in range(capnum):
+      bk = cap_beta_in[worldid, capadr + k]
+      if not (bk > 0.0):
+        continue
+      efcid = efcadr + out_k
+      beta[out_k] = bk
+      wk = cap_weight_in[worldid, capadr + k]
+      wg = wp.max(0.0, wprev - wk)
+      weight[out_k] = wg
+      wsum += wg
+      wprev = wk
+
+      # slip Jacobian row, J*qvel and diagonal approximation
+      Jqvel = float(0.0)
+      invweight = float(0.0)
+      sliprow = slipadr + k * rownnz_tenJ
+      if wp.static(is_sparse):
+        rowadr = rowadr_efc + out_k * rownnz_tenJ
+        efc_J_rownnz_out[worldid, efcid] = rownnz_tenJ
+        efc_J_rowadr_out[worldid, efcid] = rowadr
+        for i in range(rownnz_tenJ):
+          colind = ten_J_colind[rowadr_tenJ + i]
+          J = ten_Jslip_in[worldid, sliprow + i]
+          efc_J_colind_out[worldid, 0, rowadr + i] = colind
+          efc_J_out[worldid, 0, rowadr + i] = J
+          Jqvel += J * qvel_in[worldid, colind]
+          invweight += J * J * dof_invweight0[dof_invweight0_id, colind]
+      else:
+        for i in range(efc_J_out.shape[2]):
+          efc_J_out[worldid, efcid, i] = 0.0
+        for i in range(rownnz_tenJ):
+          colind = ten_J_colind[rowadr_tenJ + i]
+          J = ten_Jslip_in[worldid, sliprow + i]
+          efc_J_out[worldid, efcid, colind] = J
+          Jqvel += J * qvel_in[worldid, colind]
+          invweight += J * J * dof_invweight0[dof_invweight0_id, colind]
+
+      # frictionloss is 0: the reference tension is in ten_tref, set by capstan_tref_refresh
+      _efc_row(
+        opt_disableflags,
+        worldid,
+        timestep,
+        efcid,
+        0.0,
+        0.0,
+        wp.max(types.MJ_MINVAL, invweight),
+        solref,
+        solimp,
+        0.0,
+        Jqvel,
+        0.0,
+        ConstraintType.FRICTION_CAPSTAN,
+        capadr + k,
+        is_discrete,
+        0.0,
+        efc_type_out,
+        efc_id_out,
+        efc_pos_out,
+        efc_margin_out,
+        efc_D_out,
+        efc_vel_out,
+        efc_aref_out,
+        efc_frictionloss_out,
+      )
+      out_k += 1
+
+    weight[nbend] = wp.max(0.0, wprev)
+    wsum += weight[nbend]
+    inv_wsum = math.safe_div(1.0, wsum)
+    inv_ng = 1.0 / float(nbend + 1)
+    for g in range(nbend + 1):
+      weight[g] = wp.where(wsum > types.MJ_MINVAL, weight[g] * inv_wsum, inv_ng)
+    capblock_beta_out[worldid, blockid] = beta
+    capblock_weight_out[worldid, blockid] = weight
+
+  return kernel
+
+
+@cache_kernel
+def _capstan_tref(enable_sleep: bool = False, disable_actuator: bool = False):
+  """Reference tension of a frictional tendon from smooth tendon forces (mj_capstanRefreshTref)."""
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    nactuator: int,
+    opt_disableactuator: int,
+    tendon_type: wp.array[int],
+    tendon_actuatorid: wp.array[int],
+    tendon_plasticadr: wp.array[int],
+    tendon_treenum: wp.array[int],
+    tendon_treeid: wp.array[wp.vec2i],
+    tendon_stiffness: wp.array2d[float],
+    tendon_stiffnesspoly: wp.array2d[wp.vec2],
+    tendon_damping: wp.array2d[float],
+    tendon_dampingpoly: wp.array2d[wp.vec2],
+    tendon_lengthspring: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_group: wp.array[int],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    capblock_tendonid: wp.array[int],
+    # Data in:
+    plastic_in: wp.array2d[float],
+    ten_length_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    ten_velocity_in: wp.array2d[float],
+    actuator_force_in: wp.array2d[float],
+    # In:
+    dsbl_actuation: bool,
+    dsbl_spring: bool,
+    dsbl_damper: bool,
+    # Data out:
+    ten_tref_out: wp.array2d[float],
+  ):
+    worldid, blockid = wp.tid()
+    tenid = capblock_tendonid[blockid]
+
+    if wp.static(enable_sleep):
+      treenum = tendon_treenum[tenid]
+      if treenum == 1:
+        if tree_awake_in[worldid, tendon_treeid[tenid][0]] == 0:
+          ten_tref_out[worldid, tenid] = 0.0
+          return
+      elif treenum == 2:
+        tid = tendon_treeid[tenid]
+        if tree_awake_in[worldid, tid[0]] == 0 and tree_awake_in[worldid, tid[1]] == 0:
+          ten_tref_out[worldid, tenid] = 0.0
+          return
+
+    # tendon-transmission actuator forces (signed, negative = pulling)
+    frc = float(0.0)
+    if not dsbl_actuation:
+      for actid in range(nactuator):
+        if actuator_trntype[actid] == TrnType.TENDON and actuator_trnid[actid][0] == tenid:
+          if wp.static(disable_actuator):
+            if util_misc.actuator_disabled(opt_disableactuator, actuator_group[actid]):
+              continue
+          gear = actuator_gear[worldid % actuator_gear.shape[0], actid][0]
+          frc += actuator_force_in[worldid, actid] * gear
+
+    # smooth spring and damper (direct -T for cables avoids -S + (S - T) cancellation)
+    frc = util_misc.tendon_spring_damper(
+      tendon_actuatorid,
+      tendon_plasticadr,
+      tendon_stiffness,
+      tendon_stiffnesspoly,
+      tendon_damping,
+      tendon_dampingpoly,
+      tendon_lengthspring,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_damping,
+      actuator_dampingpoly,
+      actuator_gear,
+      plastic_in,
+      ten_length_in,
+      ten_velocity_in,
+      worldid,
+      tenid,
+      tendon_type[tenid],
+      dsbl_spring,
+      dsbl_damper,
+      frc,
+    )
+
+    # gate at 0 and clear non-finite smooth tendon forces
+    tref = -frc
+    ten_tref_out[worldid, tenid] = wp.where(tref > 0.0 and wp.isfinite(tref), tref, 0.0)
+
+  return kernel
 
 
 @cache_kernel
@@ -3420,6 +3702,7 @@ def _flex_interp_rownnz(
   flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_celladr: wp.array[int],
+  flex_cagevertadr: wp.array[int],
   flex_nodeadr: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemadr: wp.array[int],
@@ -3428,6 +3711,8 @@ def _flex_interp_rownnz(
   flex_nodebodyid: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_cellempty: wp.array[bool],
+  flex_vertnode: wp.array[wp.vec4i],
+  flex_vertweight: wp.array[wp.vec4],
   flex_elem: wp.array[int],
   flex_vert0: wp.array[wp.vec3],
   flex_rod_has_twist: wp.array[bool],
@@ -3464,11 +3749,14 @@ def _flex_interp_rownnz(
           flex_interp,
           flex_cellnum,
           flex_celladr,
+          flex_cagevertadr,
           flex_nodeadr,
           flex_vertadr,
           flex_elemdataadr,
           flex_nodebodyid,
           flex_cellempty,
+          flex_vertnode,
+          flex_vertweight,
           flex_elem,
           flex_vert0,
           flexvert_xpos_in,
@@ -3491,6 +3779,7 @@ def _flex_interp_rownnz(
           flex_interp,
           flex_cellnum,
           flex_celladr,
+          flex_cagevertadr,
           flex_nodeadr,
           flex_vertadr,
           flex_elemadr,
@@ -3499,6 +3788,8 @@ def _flex_interp_rownnz(
           flex_nodebodyid,
           flex_vertbodyid,
           flex_cellempty,
+          flex_vertnode,
+          flex_vertweight,
           flex_elem,
           flex_vert0,
           flex_rod_has_twist,
@@ -3573,6 +3864,7 @@ def _efc_contact_init_flex(
     flex_interp: wp.array[int],
     flex_cellnum: wp.array[wp.vec3i],
     flex_celladr: wp.array[int],
+    flex_cagevertadr: wp.array[int],
     flex_nodeadr: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_elemadr: wp.array[int],
@@ -3581,6 +3873,8 @@ def _efc_contact_init_flex(
     flex_nodebodyid: wp.array[int],
     flex_vertbodyid: wp.array[int],
     flex_cellempty: wp.array[bool],
+    flex_vertnode: wp.array[wp.vec4i],
+    flex_vertweight: wp.array[wp.vec4],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
     flex_rod_has_twist: wp.array[bool],
@@ -3668,6 +3962,7 @@ def _efc_contact_init_flex(
             flex_interp,
             flex_cellnum,
             flex_celladr,
+            flex_cagevertadr,
             flex_nodeadr,
             flex_vertadr,
             flex_elemadr,
@@ -3676,6 +3971,8 @@ def _efc_contact_init_flex(
             flex_nodebodyid,
             flex_vertbodyid,
             flex_cellempty,
+            flex_vertnode,
+            flex_vertweight,
             flex_elem,
             flex_vert0,
             flex_rod_has_twist,
@@ -3702,6 +3999,7 @@ def _efc_contact_init_flex(
           flex_interp,
           flex_cellnum,
           flex_celladr,
+          flex_cagevertadr,
           flex_nodeadr,
           flex_vertadr,
           flex_elemadr,
@@ -3710,6 +4008,8 @@ def _efc_contact_init_flex(
           flex_nodebodyid,
           flex_vertbodyid,
           flex_cellempty,
+          flex_vertnode,
+          flex_vertweight,
           flex_elem,
           flex_vert0,
           flex_rod_has_twist,
@@ -3735,6 +4035,7 @@ def _efc_contact_init_flex(
           flex_interp,
           flex_cellnum,
           flex_celladr,
+          flex_cagevertadr,
           flex_nodeadr,
           flex_vertadr,
           flex_elemadr,
@@ -3743,6 +4044,8 @@ def _efc_contact_init_flex(
           flex_nodebodyid,
           flex_vertbodyid,
           flex_cellempty,
+          flex_vertnode,
+          flex_vertweight,
           flex_elem,
           flex_vert0,
           flex_rod_has_twist,
@@ -4302,6 +4605,7 @@ def _efc_contact_jac_sparse_flex(
     flex_interp: wp.array[int],
     flex_cellnum: wp.array[wp.vec3i],
     flex_celladr: wp.array[int],
+    flex_cagevertadr: wp.array[int],
     flex_nodeadr: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_elemadr: wp.array[int],
@@ -4311,6 +4615,8 @@ def _efc_contact_jac_sparse_flex(
     flex_nodebodyid: wp.array[int],
     flex_vertbodyid: wp.array[int],
     flex_cellempty: wp.array[bool],
+    flex_vertnode: wp.array[wp.vec4i],
+    flex_vertweight: wp.array[wp.vec4],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
     body_isdofancestor: wp.array2d[int],
@@ -4417,11 +4723,14 @@ def _efc_contact_jac_sparse_flex(
                 flex_interp,
                 flex_cellnum,
                 flex_celladr,
+                flex_cagevertadr,
                 flex_nodeadr,
                 flex_vertadr,
                 flex_elemdataadr,
                 flex_nodebodyid,
                 flex_cellempty,
+                flex_vertnode,
+                flex_vertweight,
                 flex_elem,
                 flex_vert0,
                 flexvert_xpos_in,
@@ -4444,6 +4753,7 @@ def _efc_contact_jac_sparse_flex(
                 flex_interp,
                 flex_cellnum,
                 flex_celladr,
+                flex_cagevertadr,
                 flex_nodeadr,
                 flex_vertadr,
                 flex_elemadr,
@@ -4452,6 +4762,8 @@ def _efc_contact_jac_sparse_flex(
                 flex_nodebodyid,
                 flex_vertbodyid,
                 flex_cellempty,
+                flex_vertnode,
+                flex_vertweight,
                 flex_elem,
                 flex_vert0,
                 flex_rod_has_twist,
@@ -4548,6 +4860,7 @@ def _efc_contact_jac_sparse_flex(
         flex_interp,
         flex_cellnum,
         flex_celladr,
+        flex_cagevertadr,
         flex_nodeadr,
         flex_vertadr,
         flex_elemadr,
@@ -4556,6 +4869,8 @@ def _efc_contact_jac_sparse_flex(
         flex_nodebodyid,
         flex_vertbodyid,
         flex_cellempty,
+        flex_vertnode,
+        flex_vertweight,
         flex_elem,
         flex_vert0,
         flex_rod_has_twist,
@@ -4581,6 +4896,7 @@ def _efc_contact_jac_sparse_flex(
         flex_interp,
         flex_cellnum,
         flex_celladr,
+        flex_cagevertadr,
         flex_nodeadr,
         flex_vertadr,
         flex_elemadr,
@@ -4589,6 +4905,8 @@ def _efc_contact_jac_sparse_flex(
         flex_nodebodyid,
         flex_vertbodyid,
         flex_cellempty,
+        flex_vertnode,
+        flex_vertweight,
         flex_elem,
         flex_vert0,
         flex_rod_has_twist,
@@ -5116,6 +5434,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
     flex_interp: wp.array[int],
     flex_cellnum: wp.array[wp.vec3i],
     flex_celladr: wp.array[int],
+    flex_cagevertadr: wp.array[int],
     flex_nodeadr: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_elemadr: wp.array[int],
@@ -5125,6 +5444,8 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
     flex_nodebodyid: wp.array[int],
     flex_vertbodyid: wp.array[int],
     flex_cellempty: wp.array[bool],
+    flex_vertnode: wp.array[wp.vec4i],
+    flex_vertweight: wp.array[wp.vec4],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
     body_isdofancestor: wp.array2d[int],
@@ -5186,6 +5507,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
         flex_interp,
         flex_cellnum,
         flex_celladr,
+        flex_cagevertadr,
         flex_nodeadr,
         flex_vertadr,
         flex_elemadr,
@@ -5194,6 +5516,8 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
         flex_nodebodyid,
         flex_vertbodyid,
         flex_cellempty,
+        flex_vertnode,
+        flex_vertweight,
         flex_elem,
         flex_vert0,
         flex_rod_has_twist,
@@ -5219,6 +5543,7 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
         flex_interp,
         flex_cellnum,
         flex_celladr,
+        flex_cagevertadr,
         flex_nodeadr,
         flex_vertadr,
         flex_elemadr,
@@ -5227,6 +5552,8 @@ def _efc_contact_jac_dense_flex(nv_pad: int, cone_type: types.ConeType, nmaxcond
         flex_nodebodyid,
         flex_vertbodyid,
         flex_cellempty,
+        flex_vertnode,
+        flex_vertweight,
         flex_elem,
         flex_vert0,
         flex_rod_has_twist,
@@ -5735,11 +6062,14 @@ def _flex_interp_invweight(
   flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_celladr: wp.array[int],
+  flex_cagevertadr: wp.array[int],
   flex_nodeadr: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
   flex_nodebodyid: wp.array[int],
   flex_cellempty: wp.array[bool],
+  flex_vertnode: wp.array[wp.vec4i],
+  flex_vertweight: wp.array[wp.vec4],
   flex_elem: wp.array[int],
   flex_vert0: wp.array[wp.vec3],
   # Data in:
@@ -5750,7 +6080,7 @@ def _flex_interp_invweight(
   elemid: int,
   vertid: int,
   con_pos: wp.vec3,
-) -> float:
+) -> wp.vec2:
   local_bodies = support.vec_interp_body(-1)
   local_weights = support.vec_interp_weight(0.0)
   local_nb = int(0)
@@ -5760,11 +6090,14 @@ def _flex_interp_invweight(
     flex_interp,
     flex_cellnum,
     flex_celladr,
+    flex_cagevertadr,
     flex_nodeadr,
     flex_vertadr,
     flex_elemdataadr,
     flex_nodebodyid,
     flex_cellempty,
+    flex_vertnode,
+    flex_vertweight,
     flex_elem,
     flex_vert0,
     flexvert_xpos_in,
@@ -5780,14 +6113,23 @@ def _flex_interp_invweight(
     local_weights,
   )
 
-  # Accumulate linear weights for unique bodies
+  # Square weights for flexes with negative shape weights (flex_interp >= 2 or < 0);
+  # also return the squared sum for invweight <= 0 fallback (e.g. extrapolated flex_interp == 1).
+  interp = flex_interp[flexid]
   body_invweight0_id = worldid % body_invweight0.shape[0]
   invweight = float(0.0)
+  invweight_sq = float(0.0)
   for i in range(local_nb):
     b = local_bodies[i]
     w = local_weights[i]
-    invweight += body_invweight0[body_invweight0_id, b][0] * w
-  return invweight
+    ww = w * w
+    wk = w
+    if interp >= 2 or interp < 0:
+      wk = ww
+    iw = body_invweight0[body_invweight0_id, b][0]
+    invweight += iw * wk
+    invweight_sq += iw * ww
+  return wp.vec2(invweight, invweight_sq)
 
 
 @cache_kernel
@@ -5812,6 +6154,7 @@ def _efc_contact_update_flex(
     flex_interp: wp.array[int],
     flex_cellnum: wp.array[wp.vec3i],
     flex_celladr: wp.array[int],
+    flex_cagevertadr: wp.array[int],
     flex_nodeadr: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_elemadr: wp.array[int],
@@ -5820,6 +6163,8 @@ def _efc_contact_update_flex(
     flex_nodebodyid: wp.array[int],
     flex_vertbodyid: wp.array[int],
     flex_cellempty: wp.array[bool],
+    flex_vertnode: wp.array[wp.vec4i],
+    flex_vertweight: wp.array[wp.vec4],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
     flex_rod_has_twist: wp.array[bool],
@@ -5887,26 +6232,32 @@ def _efc_contact_update_flex(
 
     body_invweight0_id = worldid % body_invweight0.shape[0]
     invweight = float(0.0)
+    invweight_sq = float(0.0)
     for side in range(2):
       if geom[side] >= 0:
-        invweight += body_invweight0[body_invweight0_id, geom_bodyid[geom[side]]][0]
+        iw = body_invweight0[body_invweight0_id, geom_bodyid[geom[side]]][0]
+        invweight += iw
+        invweight_sq += iw
       elif flex[side] >= 0:
         f_side = flex[side]
         is_interp_side = False
         if wp.static(has_flex_interp):
           if flex_interp[f_side] != 0:
             is_interp_side = True
-            invweight += _flex_interp_invweight(
+            iw_pair = _flex_interp_invweight(
               body_invweight0,
               flex_dim,
               flex_interp,
               flex_cellnum,
               flex_celladr,
+              flex_cagevertadr,
               flex_nodeadr,
               flex_vertadr,
               flex_elemdataadr,
               flex_nodebodyid,
               flex_cellempty,
+              flex_vertnode,
+              flex_vertweight,
               flex_elem,
               flex_vert0,
               flexvert_xpos_in,
@@ -5916,6 +6267,8 @@ def _efc_contact_update_flex(
               vert[side],
               con_pos,
             )
+            invweight += iw_pair[0]
+            invweight_sq += iw_pair[1]
         if not is_interp_side:
           body_ids, weights = support.contact_bodies_and_weights(
             jnt_bodyid,
@@ -5924,6 +6277,7 @@ def _efc_contact_update_flex(
             flex_interp,
             flex_cellnum,
             flex_celladr,
+            flex_cagevertadr,
             flex_nodeadr,
             flex_vertadr,
             flex_elemadr,
@@ -5932,6 +6286,8 @@ def _efc_contact_update_flex(
             flex_nodebodyid,
             flex_vertbodyid,
             flex_cellempty,
+            flex_vertnode,
+            flex_vertweight,
             flex_elem,
             flex_vert0,
             flex_rod_has_twist,
@@ -5950,13 +6306,24 @@ def _efc_contact_update_flex(
             con_pos,
             worldid,
           )
-          invweight += weights[0] * body_invweight0[body_invweight0_id, body_ids[0]][0]
+          iw0 = body_invweight0[body_invweight0_id, body_ids[0]][0]
+          invweight += weights[0] * iw0
+          invweight_sq += weights[0] * weights[0] * iw0
           if body_ids[1] >= 0:
-            invweight += weights[1] * body_invweight0[body_invweight0_id, body_ids[1]][0]
+            iw1 = body_invweight0[body_invweight0_id, body_ids[1]][0]
+            invweight += weights[1] * iw1
+            invweight_sq += weights[1] * weights[1] * iw1
           if body_ids[2] >= 0:
-            invweight += weights[2] * body_invweight0[body_invweight0_id, body_ids[2]][0]
+            iw2 = body_invweight0[body_invweight0_id, body_ids[2]][0]
+            invweight += weights[2] * iw2
+            invweight_sq += weights[2] * weights[2] * iw2
           if body_ids[3] >= 0:
-            invweight += weights[3] * body_invweight0[body_invweight0_id, body_ids[3]][0]
+            iw3 = body_invweight0[body_invweight0_id, body_ids[3]][0]
+            invweight += weights[3] * iw3
+            invweight_sq += weights[3] * weights[3] * iw3
+
+    if invweight <= 0.0:
+      invweight = invweight_sq
 
     solref = solref_in[conid]
     solimp = solimp_in[conid]
@@ -6498,7 +6865,6 @@ def _make_rows(
               d.njmax,
               d.njmax_nnz,
               d.flexnode_xpos,
-              d.face_quat,
             ],
             outputs=[
               d.ne,
@@ -6611,6 +6977,57 @@ def _make_rows(
           island_nf,
         ],
       )
+
+      # capstan friction: one block of rows per frictional tendon
+      if m.ncap:
+        wp.launch(
+          _friction_capstan(m.is_sparse, is_discrete, bool(m.opt.enableflags & types.EnableBit.SLEEP)),
+          dim=(d.nworld, m.ncapblock),
+          inputs=[
+            m.opt.timestep,
+            m.opt.disableflags,
+            m.dof_invweight0,
+            m.tendon_capadr,
+            m.tendon_capnum,
+            m.tendon_slipadr,
+            m.tendon_treenum,
+            m.tendon_treeid,
+            m.ten_J_rownnz,
+            m.ten_J_rowadr,
+            m.ten_J_colind,
+            m.tendon_solref_fri,
+            m.tendon_solimp_fri,
+            m.capblock_tendonid,
+            d.qvel,
+            d.ten_Jslip,
+            d.cap_beta,
+            d.cap_weight,
+            d.tree_awake,
+            d.njmax,
+            d.njmax_nnz,
+          ],
+          outputs=[
+            d.nf,
+            d.nefc,
+            d.efc.type,
+            d.efc.id,
+            d.efc.J_rownnz,
+            d.efc.J_rowadr,
+            d.efc.J_colind,
+            d.efc.J,
+            d.efc.pos,
+            d.efc.margin,
+            d.efc.D,
+            d.efc.vel,
+            d.efc.aref,
+            d.efc.frictionloss,
+            d.capblock_efcadr,
+            d.capblock_num,
+            d.capblock_beta,
+            d.capblock_weight,
+            efc_nnz,
+          ],
+        )
 
     # limit
     if contacts is not True and not (m.opt.disableflags & types.DisableBit.LIMIT):
@@ -6760,7 +7177,8 @@ def _make_rows(
       )
 
     # contact
-    if contacts is not False and not (m.opt.disableflags & types.DisableBit.CONTACT):
+    has_flex = m.has_flex_geom_contact or m.has_flex_selfcollide or m.has_flex_flex_contact
+    if contacts is not False and not (m.opt.disableflags & types.DisableBit.CONTACT) and (m.ngeom > 0 or has_flex):
       nmaxdim = int(m.nmaxpyramid) if m.opt.cone == types.ConeType.PYRAMIDAL else int(m.nmaxcondim)
 
       # Reinterpret to avoid unnecessary loads
@@ -6779,7 +7197,6 @@ def _make_rows(
         copy=False,
       )
 
-      has_flex = m.nflex > 0
       flg_speculative = speculative_enabled(m)
       if has_flex:
         wp.launch(
@@ -6797,6 +7214,7 @@ def _make_rows(
             m.flex_interp,
             m.flex_cellnum,
             m.flex_celladr,
+            m.flex_cagevertadr,
             m.flex_nodeadr,
             m.flex_vertadr,
             m.flex_elemadr,
@@ -6805,6 +7223,8 @@ def _make_rows(
             m.flex_nodebodyid,
             m.flex_vertbodyid,
             m.flex_cellempty,
+            m.flex_vertnode,
+            m.flex_vertweight,
             m.flex_elem,
             m.flex_vert0,
             m.flex_rod_has_twist,
@@ -6911,6 +7331,7 @@ def _make_rows(
               m.flex_interp,
               m.flex_cellnum,
               m.flex_celladr,
+              m.flex_cagevertadr,
               m.flex_nodeadr,
               m.flex_vertadr,
               m.flex_elemadr,
@@ -6920,6 +7341,8 @@ def _make_rows(
               m.flex_nodebodyid,
               m.flex_vertbodyid,
               m.flex_cellempty,
+              m.flex_vertnode,
+              m.flex_vertweight,
               m.flex_elem,
               m.flex_vert0,
               m.body_isdofancestor,
@@ -7042,6 +7465,7 @@ def _make_rows(
               m.flex_interp,
               m.flex_cellnum,
               m.flex_celladr,
+              m.flex_cagevertadr,
               m.flex_nodeadr,
               m.flex_vertadr,
               m.flex_elemadr,
@@ -7051,6 +7475,8 @@ def _make_rows(
               m.flex_nodebodyid,
               m.flex_vertbodyid,
               m.flex_cellempty,
+              m.flex_vertnode,
+              m.flex_vertweight,
               m.flex_elem,
               m.flex_vert0,
               m.body_isdofancestor,
@@ -7160,6 +7586,7 @@ def _make_rows(
             m.flex_interp,
             m.flex_cellnum,
             m.flex_celladr,
+            m.flex_cagevertadr,
             m.flex_nodeadr,
             m.flex_vertadr,
             m.flex_elemadr,
@@ -7168,6 +7595,8 @@ def _make_rows(
             m.flex_nodebodyid,
             m.flex_vertbodyid,
             m.flex_cellempty,
+            m.flex_vertnode,
+            m.flex_vertweight,
             m.flex_elem,
             m.flex_vert0,
             m.flex_rod_has_twist,
@@ -7697,8 +8126,60 @@ def make_constraint_rows(m: types.Model, d: types.Data, island_rows: bool):
       outputs=[d.overflow],
     )
 
+  # capstan blocks without rows
+  if m.ncap and (m.opt.disableflags & (types.DisableBit.CONSTRAINT | types.DisableBit.FRICTIONLOSS)):
+    d.capblock_efcadr.fill_(-1)
+    d.capblock_num.zero_()
+
   if m.opt.deterministic & types.DeterminismType.CONSTRAINT:
     sort.constraints(m, d, efc_nnz)
+
+
+@event_scope
+def capstan_tref_refresh(m: types.Model, d: types.Data):
+  """Sets the capstan reference tension from start-of-step smooth tendon forces.
+
+  Writes ten_tref of every frictional tendon and zeros it for the other tendons, after the
+  actuation and before the constraint solver, as mj_capstanRefreshTref.
+  """
+  if not m.ncap:
+    return
+
+  d.ten_tref.zero_()
+  wp.launch(
+    _capstan_tref(bool(m.opt.enableflags & types.EnableBit.SLEEP), bool(m.opt.disableactuator)),
+    dim=(d.nworld, m.ncapblock),
+    inputs=[
+      m.nactuator,
+      m.opt.disableactuator,
+      m.tendon_type,
+      m.tendon_actuatorid,
+      m.tendon_plasticadr,
+      m.tendon_treenum,
+      m.tendon_treeid,
+      m.tendon_stiffness,
+      m.tendon_stiffnesspoly,
+      m.tendon_damping,
+      m.tendon_dampingpoly,
+      m.tendon_lengthspring,
+      m.actuator_trntype,
+      m.actuator_trnid,
+      m.actuator_damping,
+      m.actuator_dampingpoly,
+      m.actuator_group,
+      m.actuator_gear,
+      m.capblock_tendonid,
+      d.plastic,
+      d.ten_length,
+      d.tree_awake,
+      d.ten_velocity,
+      d.actuator_force,
+      bool(m.opt.disableflags & types.DisableBit.ACTUATION),
+      bool(m.opt.disableflags & types.DisableBit.SPRING),
+      bool(m.opt.disableflags & types.DisableBit.DAMPER),
+    ],
+    outputs=[d.ten_tref],
+  )
 
 
 @cache_kernel

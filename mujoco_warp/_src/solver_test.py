@@ -30,7 +30,6 @@ import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
-from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
@@ -808,8 +807,7 @@ class SolverTest(parameterized.TestCase):
       self.assertEqual(solver._megakernel_block_dim(m, d), 2 * m.block_dim.solve_megakernel)
 
     self.assertTrue(solver._megakernel_supported(m))
-    one_tile_spills = m.nv <= types.H_ONE_TILE_MAX and not solver.CHOLESKY_KEEP_OPPOSITE
-    self.assertEqual(solver._megakernel_from_start(m), cone == ConeType.PYRAMIDAL and nbox > 2 and not one_tile_spills)
+    self.assertEqual(solver._megakernel_from_start(m), cone == ConeType.PYRAMIDAL and nbox > 2)
     results = []
     for megakernel in (False, True):
       for arr in (d.qacc, d.qfrc_constraint, d.efc.force):
@@ -4604,7 +4602,7 @@ class SolverSleepTest(parameterized.TestCase):
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="rod" type="grid" dim="1" count="3 1 1" spacing="0.05 0.05 1"
                     pos="0 0 0.002" radius="0.005" mass="0.05">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e4" damping="1e-2"/>
           </flexcomp>
         </worldbody>
@@ -4624,7 +4622,7 @@ class SolverSleepTest(parameterized.TestCase):
     solver.init_context(m, d, ctx, grad=True)
     self.assertGreater(np.linalg.norm(ctx.tw_diag.numpy()), 0.0)
 
-    # Also verify covered 3D flex triples fold passive-contact + efc diagonals
+    # Also verify covered 3D flex triples fold efc diagonals
     # into 1 / total_diag and match C MuJoCo qacc under solver="CG".
     mjm3, mjd3, m3, d3 = test_data.fixture(
       xml=f"""
@@ -4636,7 +4634,7 @@ class SolverSleepTest(parameterized.TestCase):
           <geom type="plane" size="1 1 0.1"/>
           <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"
                     pos="0 0 0.022" radius="0.006" mass="0.2">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="2e4" poisson="0.3" damping="1e-2"/>
           </flexcomp>
         </worldbody>
@@ -4655,69 +4653,6 @@ class SolverSleepTest(parameterized.TestCase):
     # Contact/equality DOFs have larger total diagonal -> strictly smaller 1/diag than qHDiagInv
     self.assertTrue(np.any(ctx3.tw_diag.numpy()[0] < d3.qHDiagInv.numpy()[0] - 1e-6))
     np.testing.assert_allclose(d3.qacc.numpy()[0], mjd3.qacc, atol=1e-3, rtol=1e-2)
-
-  @parameterized.product(nworld=(1, 2), solver_type=(SolverType.CG, SolverType.NEWTON))
-  def test_discrete_solve_reused_context_refreshes_efm_con(self, nworld, solver_type):
-    """Verifies solver._solve rebuilds ctx.efm_con when a SolverContext is reused across steps."""
-    _, _, m, d = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" timestep="0.005" tolerance="1e-10">
-          <flag warmstart="disable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="1 1 0.1"/>
-          <flexcomp name="cloth" count="2 2 1" spacing="0.05 0.05 0.05" pos="0 0 0.2" radius="0.01" mass="0.2">
-            <contact passive="true" selfcollide="none"/>
-            <elasticity young="1e3" damping="0.01"/>
-          </flexcomp>
-        </worldbody>
-        <equality>
-          <connect body1="cloth_0" anchor="0 0 0.2"/>
-        </equality>
-      </mujoco>
-      """,
-      nworld=nworld,
-      overrides={"opt.solver": solver_type},
-    )
-
-    # First solve with cloth above the floor (zero passive contacts)
-    mjw.fwd_position(m, d, factorize=False)
-    mjw.fwd_velocity(m, d)
-    mjw.fwd_actuation(m, d)
-    mjw.fwd_acceleration(m, d, factorize=True)
-    self.assertEqual(int(d.nacon.numpy()[0]), 0)
-    ctx = solver.create_solver_context(m, d, inplace_cholesky=True)
-    d.qacc.fill_(wp.inf)
-    solver._solve(m, d, ctx)
-    qacc_no_contact = d.qacc.numpy().copy()
-
-    # Move cloth into floor contact and reuse the same SolverContext
-    qpos = d.qpos.numpy().copy()
-    qpos[0, 2::3] = -0.195
-    if nworld == 2:
-      qpos[1, 2::3] = -0.198
-    d.qpos.assign(qpos)
-
-    mjw.fwd_position(m, d, factorize=False)
-    mjw.fwd_velocity(m, d)
-    mjw.fwd_actuation(m, d)
-    mjw.fwd_acceleration(m, d, factorize=True)
-    self.assertGreater(int(d.nacon.numpy()[0]), 0)
-
-    d.qacc.fill_(wp.inf)
-    solver._solve(m, d, ctx)
-    qacc_reused = d.qacc.numpy().copy()
-
-    # Fresh solver.solve on the same state must match the reused context solve
-    d.qacc.fill_(wp.inf)
-    solver.solve(m, d)
-    qacc_fresh = d.qacc.numpy().copy()
-
-    np.testing.assert_allclose(qacc_reused, qacc_fresh, atol=1e-6, rtol=1e-6)
-    self.assertFalse(np.allclose(qacc_reused[0], qacc_no_contact[0]))
-    if nworld == 2:
-      self.assertFalse(np.allclose(qacc_reused[0], qacc_reused[1]))
 
   @parameterized.parameters(
     (1, "pyramidal", "Euler"),
@@ -4815,10 +4750,12 @@ class SolverSleepTest(parameterized.TestCase):
           solver._mark_h_tile_pattern_efc(nwords),
           dim=(nworld, d.njmax),
           inputs=[
+            m.cap_tendonid,
             m.h_perm,
             d.nefc,
             d.contact.dim,
             d.contact.efc_address,
+            d.efc.type,
             d.efc.id,
             d.efc.J_rownnz,
             d.efc.J_rowadr,
@@ -4991,10 +4928,12 @@ class SolverSleepTest(parameterized.TestCase):
         solver._mark_h_tile_pattern_efc(nwords, False, False, tile_size),
         dim=(nworld, d.njmax),
         inputs=[
+          m.cap_tendonid,
           m.h_perm,
           d.nefc,
           d.contact.dim,
           d.contact.efc_address,
+          d.efc.type,
           d.efc.id,
           d.efc.J_rownnz,
           d.efc.J_rowadr,
@@ -5038,7 +4977,7 @@ class SolverSleepTest(parameterized.TestCase):
           <geom type="plane" size="5 5 0.1" solimp="0.9 0.95 0.001" solref="0.02 1"/>
           <flexcomp name="sheet" type="grid" count="9 9 1" spacing="0.05 0.05 0.05"
                     pos="0 0 0.015" dim="2" mass="0.5">
-            <contact selfcollide="none" passive="true"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
           {spheres}
@@ -5076,7 +5015,7 @@ class SolverSleepTest(parameterized.TestCase):
     d.qacc.fill_(wp.inf)
     d.qacc_smooth.fill_(wp.inf)
     mjw.forward(m, d)
-    # Ensure passive flex contacts are active so efm_con tile marking is exercised
+    # Ensure flex contacts are active
     self.assertGreater(d.nacon.numpy()[0], 0)
 
     # Build assembled discrete Hessian and compare structural vs value-detected tile masks
@@ -5084,7 +5023,6 @@ class SolverSleepTest(parameterized.TestCase):
     ntiles = m.nv_pad // m.M_tile_size
     nwords = (ntiles + 63) // 64
     done = wp.zeros(nworld, dtype=bool)
-    efm_con = derivative.build_efm_con(m, d)
     permuted = solver._use_h_perm(m)
     wp.launch(
       solver._update_gradient_init_h_sparse(False, False, permuted, True),
@@ -5110,20 +5048,34 @@ class SolverSleepTest(parameterized.TestCase):
       inputs=[m.dof_treeid, m.M_colind, m.M_hinit_i, m.h_perm, d.qH, d.tree_awake, done],
       outputs=[ctx.h],
     )
+    # Synthetic rank-1 efm_con rows exercise _add_flexcon_metric_dense and
+    # _mark_h_tile_pattern_efm_con (including h_perm and con_stride > 1) across distinct tiles.
+    con_dof = wp.array(np.tile([[0, 3, m.nv - 7], [0, 0, 0]], (nworld, 1)), dtype=int)
+    con_val = wp.array(np.tile([[1.0, -0.5, 0.75], [0.0, 0.0, 0.0]], (nworld, 1)), dtype=float)
+    con_scale = wp.array(np.tile([10.0, 0.0], nworld), dtype=float)
+    con_nnz = wp.array(np.tile([3, 0], nworld), dtype=int)
+    con_worldid = wp.array(np.arange(nworld, dtype=np.int32), dtype=int)
+    con_count = wp.array([nworld], dtype=int)
+    efm_con = (con_dof, con_val, con_scale, None, con_nnz, 2, 3, con_worldid, con_count)
     solver._add_discrete_metric_h(m, d, ctx.h, done, efm_con=efm_con)
+    h_perm_np = m.h_perm.numpy()
+    p0 = int(h_perm_np[0]) if permuted else 0
+    p2 = int(h_perm_np[m.nv - 7]) if permuted else m.nv - 7
+    self.assertNotEqual(p0 // m.M_tile_size, p2 // m.M_tile_size)
+    np.testing.assert_allclose(ctx.h.numpy()[:, min(p0, p2), max(p0, p2)], 7.5, atol=1e-6)
 
     # Structural masks (h_tile_nz=None) vs value-detected masks (h_tile_nz allocated)
     s_row = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     s_col = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     s_diag = wp.zeros((nworld, ntiles), dtype=int)
     solver._symbolic_cholesky_sparse_tiles(
-      m, d, done, ctx.h, None, s_row, s_col, s_diag, permuted=permuted, efm_con=efm_con, include_efc=False
+      m, d, done, ctx.h, None, s_row, s_col, s_diag, efm_con=efm_con, permuted=permuted, include_efc=False
     )
     v_nz = wp.zeros((nworld, ntiles, ntiles), dtype=int)
     v_row = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     v_col = wp.zeros((nworld, ntiles, nwords), dtype=wp.uint64)
     v_diag = wp.zeros((nworld, ntiles), dtype=int)
-    solver._symbolic_cholesky_sparse_tiles(m, d, done, ctx.h, v_nz, v_row, v_col, v_diag, efm_con=efm_con, include_efc=False)
+    solver._symbolic_cholesky_sparse_tiles(m, d, done, ctx.h, v_nz, v_row, v_col, v_diag, include_efc=False)
     # Every nonzero tile found by value detection must be covered by structural masks
     s_col_np, v_col_np = s_col.numpy(), v_col.numpy()
     self.assertTrue(np.any(v_col_np != 0))
@@ -5211,7 +5163,7 @@ class SolverSleepTest(parameterized.TestCase):
           <geom type="plane" size="5 5 0.1"/>
           <flexcomp name="sheet" type="grid" count="14 14 1" spacing="0.05 0.05 0.05"
                     pos="0 0 0.2" dim="2" mass="0.5">
-            <contact selfcollide="none" passive="false"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
         </worldbody>
@@ -5295,11 +5247,8 @@ class SolverSleepTest(parameterized.TestCase):
       np.testing.assert_allclose(qacc[w], mjd.qacc, atol=_TOLERANCE, rtol=1e-3)
       np.testing.assert_allclose(qfrc[w], mjd.qfrc_constraint, atol=_TOLERANCE, rtol=1e-3)
 
-  @parameterized.product(
-    nworld=(1, 2),
-    passive=(False, True),
-  )
-  def test_newton_discrete_constrained_structural_multiblock(self, nworld, passive):
+  @parameterized.parameters(1, 2)
+  def test_newton_discrete_constrained_structural_multiblock(self, nworld):
     """Constrained DISCRETE Newton with structural tiles + efm_K and no-contact eff_solve_newton."""
     spheres = "".join(
       f'<body name="s{i}" pos="{0.6 + (i % 10) * 0.2:.2f} {(i // 10) * 0.2:.2f} {0.045 if i == 0 else 0.4}">'
@@ -5307,7 +5256,6 @@ class SolverSleepTest(parameterized.TestCase):
       f'conaffinity="{1 if i == 0 else 0}"/><site name="site{i}"/></body>'
       for i in range(46)
     )
-    passive_str = "true" if passive else "false"
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -5318,8 +5266,8 @@ class SolverSleepTest(parameterized.TestCase):
         <worldbody>
           <geom type="plane" size="5 5 0.1" solimp="0.9 0.95 0.001" solref="0.02 1"/>
           <flexcomp name="sheet" type="grid" count="9 9 1" spacing="0.05 0.05 0.05"
-                    pos="0 0 {0.015 if passive else 0.25}" dim="2" mass="0.5">
-            <contact selfcollide="none" passive="{passive_str}"/>
+                    pos="0 0 0.25" dim="2" mass="0.5">
+            <contact selfcollide="none"/>
             <elasticity young="1e4" poisson="0.3" thickness="0.005" elastic2d="stretch"/>
           </flexcomp>
           {spheres}
@@ -5337,7 +5285,7 @@ class SolverSleepTest(parameterized.TestCase):
     self.assertGreater(m.nv, types.CHOLESKY_LARGE_DIM)
     self.assertEqual(m.M_tile_size, types.TILE_SIZE_CHOLESKY_LARGE)
     self.assertTrue(m.M_tile_has_efmK)
-    # passive=False exercises the non-contact 2D flex branch of use_eff_solve_newton
+    # Exercises the non-contact 2D flex branch of use_eff_solve_newton
     self.assertTrue(solver.use_eff_solve_newton(m, d))
     ctx = solver.create_solver_context(m, d)
     self.assertIsNone(ctx.h_tile_nz)
@@ -5366,12 +5314,9 @@ class SolverSleepTest(parameterized.TestCase):
       np.testing.assert_allclose(qacc[w], mjd.qacc, atol=_TOLERANCE, rtol=1e-3)
       np.testing.assert_allclose(qfrc[w], mjd.qfrc_constraint, atol=_TOLERANCE, rtol=1e-3)
 
-    # Calling _update_gradient directly with ctx.efm_con=None hoists passive contact assembly
     ctx.done.zero_()
     ctx.efm_con = None
     solver._update_gradient(m, d, ctx)
-    if passive:
-      self.assertIsNotNone(ctx.efm_con)
     self.assertTrue(np.all(np.isfinite(ctx.search.numpy())))
 
   def test_newton_sparse_tiles_multiblock_incremental_skip(self):
@@ -5715,7 +5660,7 @@ class SolverSleepTest(parameterized.TestCase):
 
 # TODO(team): remove once mujoco >= 4.1.1 is required.
 _SKIP_PRIMALNOSLIP = absltest.skipIf(
-  not util_pkg.check_version("mujoco>=4.1.1.dev0"),
+  not util_pkg.check_version("mujoco>=4.1.1"),
   "Requires MuJoCo >= 4.1.1",
 )
 
@@ -6153,7 +6098,8 @@ class ProximalSolverTest(parameterized.TestCase):
     )
     mjm = mujoco.MjModel.from_xml_string(f"""
       <mujoco>
-        <option timestep="0.004" tolerance="1e-6" noslip_iterations="5" noslip_tolerance="1e-6" sleep_tolerance="0.1">
+        <option timestep="0.004" iterations="20" tolerance="1e-6"
+                noslip_iterations="5" noslip_tolerance="1e-6" sleep_tolerance="0.1">
           <flag sleep="enable" primalnoslip="enable"/>
         </option>
         <worldbody>
@@ -6193,6 +6139,7 @@ class ProximalSolverTest(parameterized.TestCase):
         mjd.xfrc_applied[1:, 0] = 1.4
       mjds.append(mjd)
 
+    nsteps = 30
     create_ctx = solver.create_solver_context
 
     def run(worlds, poison):
@@ -6217,23 +6164,24 @@ class ProximalSolverTest(parameterized.TestCase):
         with wp.ScopedCapture() as capture:
           mjw.step(m, d)
       reset()
-      for _ in range(60):
+      for _ in range(nsteps):
         wp.capture_launch(capture.graph)
       return d
 
-    d = run((0, 1), poison=False)
-    d_poison = run((0, 1), poison=True)
-    np.testing.assert_array_equal(d_poison.qpos.numpy(), d.qpos.numpy())
-    np.testing.assert_array_equal(d_poison.qacc.numpy(), d.qacc.numpy())
+    # Comparing the poisoned 2-world rollout bitwise against unpoisoned 1-world runs checks both
+    # NaN-poison safety of unwritten factor tiles and 2-world batch isolation.
+    d = run((0, 1), poison=True)
     for w in (0, 1):
       d1 = run((w,), poison=False)
       np.testing.assert_array_equal(d.qpos.numpy()[w], d1.qpos.numpy()[0])
+      np.testing.assert_array_equal(d.qacc.numpy()[w], d1.qacc.numpy()[0])
 
-    for _ in range(60):
+    for _ in range(nsteps):
       mujoco.mj_step(mjm, mjds[1])
     awake = d.tree_awake.numpy()
     self.assertEqual(int(awake[0].sum()), mjm.ntree)
     np.testing.assert_array_equal(awake[1], mjds[1].tree_awake)
+    self.assertGreater(int(d.nefc.numpy()[1]), 0)
     self.assertTrue(np.all(np.isfinite(d.qacc.numpy())))
     _assert_eq(d.qpos.numpy()[1], mjds[1].qpos, "sleep_large_nv.qpos", tol=1.5e-3)
 
@@ -6268,12 +6216,11 @@ class ProximalSolverTest(parameterized.TestCase):
     mjm.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     m = mjw.put_model(mjm)
     m.opt.deterministic = types.DeterminismType.ALL
-    d = mjw.make_data(mjm, nconmax=120, njmax=640)
-
-    # the boxes fall asleep; then wake the 2-dof tree with both frictionloss rows warmstarted at
-    # one linear side and pushed to the other, before any quadratic change refactorizes
-    for _ in range(25):
-      mjw.step(m, d)
+    # Settle the boxes to sleep in MuJoCo C; then wake the 2-dof tree with both frictionloss rows
+    # warmstarted at one linear side and pushed to the other before any quadratic refactorization.
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_step(mjm, mjd, 25)
+    d = mjw.put_data(mjm, mjd, nconmax=120, njmax=640)
     qpos = d.qpos.numpy().copy()
     tree_asleep = d.tree_asleep.numpy().copy()
     qvel = np.zeros_like(d.qvel.numpy())
@@ -7166,7 +7113,6 @@ class ProximalSolverTest(parameterized.TestCase):
 
   @staticmethod
   def _make_h_perm_xml(integrator: str, cone: str, sleep: bool = False, flex_mass: float = 0.5) -> str:
-    passive_attr = ' passive="true"' if integrator == "discrete" else ""
     sleep_flag = '<flag sleep="enable"/>' if sleep else ""
     rf_physics = '<elasticity young="1e4" poisson="0.3"/>' if sleep else '<edge equality="true"/>'
     sleeper = ""
@@ -7188,7 +7134,7 @@ class ProximalSolverTest(parameterized.TestCase):
               <flexcomp name="rf" type="box" count="4 3 3" spacing=".03 .03 .03"
                         pos="-.04 0 -.05" dim="3" mass="{flex_mass}">
                 {rf_physics}
-                <contact selfcollide="none"{passive_attr}/>
+                <contact selfcollide="none"/>
                 <pin id="0 1 2 3 4 5 6 7 8"/>
               </flexcomp>
             </body>
@@ -7198,7 +7144,7 @@ class ProximalSolverTest(parameterized.TestCase):
               <flexcomp name="lf" type="box" count="4 3 3" spacing=".03 .03 .03"
                         pos=".04 0 -.05" dim="3" mass="{flex_mass}">
                 <elasticity young="1e4" poisson="0.3" damping="0.01"/>
-                <contact selfcollide="none"{passive_attr}/>
+                <contact selfcollide="none"/>
                 <pin id="0 1 2 3 4 5 6 7 8"/>
               </flexcomp>
             </body>
@@ -7437,8 +7383,8 @@ class ProximalSolverTest(parameterized.TestCase):
     mujoco.mj_forward(mjm_ds, mjd_ds)
     self.assertGreater(mjd_ds.nefc, 0)
     m_ds_unperm = self._unpermuted_model(mjm_ds, m_ds)
-    d_sp = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
-    d_sn = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=512)
+    d_sp = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=1024)
+    d_sn = mjw.put_data(mjm_ds, mjd_ds, nconmax=512, njmax=1024)
     for d_cur in (d_sp, d_sn):
       mjw.fwd_position(m_ds, d_cur)
       mjw.fwd_velocity(m_ds, d_cur)
@@ -7579,6 +7525,1355 @@ class ProximalSolverTest(parameterized.TestCase):
           m, nv=solver._SPARSE_BLOCK_CHOLESKY_DIM + 1, has_2d_flex=has_2d_flex, M_tile_full=m_tile_full
         )
         self.assertEqual(solver.use_eff_solve_newton(m_case, dataclasses.replace(d, nworld=nworld)), expected)
+
+
+def _capstan_finger_xml(tensionref, mode, solver_, jacobian):
+  """Three-link finger with one tendon over three frictional sites."""
+  if mode == "actuator":
+    tendon = f'tensionref="{tensionref}"'
+    actuator = '<motor tendon="flex" gear="-1"/>'
+  else:
+    tendon = f'tensionref="{tensionref}" stiffness="200" damping="2" springlength="0.08"'
+    actuator = ""
+  return f"""
+    <mujoco>
+      <option solver="{solver_}" integrator="implicitfast" jacobian="{jacobian}" tolerance="1e-6">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <body pos="0 0 0.2">
+          <site name="s0" pos="-0.02 0 0"/>
+          <body>
+            <joint axis="0 1 0" damping="0.02"/>
+            <geom type="capsule" fromto="0 0 0 0.06 0 0" size="0.012" mass="0.05"/>
+            <site name="s1" pos="0.01 0 -0.014"/>
+            <site name="s2" pos="0.05 0 -0.014"/>
+            <body pos="0.06 0 0">
+              <joint axis="0 1 0" damping="0.02"/>
+              <geom type="capsule" fromto="0 0 0 0.05 0 0" size="0.01" mass="0.03"/>
+              <site name="s3" pos="0.025 0 -0.012"/>
+              <body pos="0.05 0 0">
+                <joint axis="0 1 0" damping="0.01"/>
+                <geom type="capsule" fromto="0 0 0 0.04 0 0" size="0.008" mass="0.015"/>
+                <site name="s4" pos="0.035 0 -0.01"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial name="flex" {tendon}>
+          <site site="s0"/>
+          <site site="s1" capstan="0.4"/>
+          <site site="s2" capstan="0.4"/>
+          <site site="s3" capstan="0.4"/>
+          <site site="s4"/>
+        </spatial>
+      </tendon>
+      <actuator>{actuator}</actuator>
+    </mujoco>
+  """
+
+
+def _capstan_forces(mjm, efc_type, efc_id, efc_force, nefc):
+  """Capstan friction forces per bend (zero for bends without a row)."""
+  f = np.zeros(mjm.ncap)
+  for i in range(nefc):
+    if efc_type[i] == types.ConstraintType.FRICTION_CAPSTAN:
+      f[efc_id[i]] = efc_force[i]
+  return f
+
+
+# TODO(team): remove version check once mujoco >= 4.1.1 is required
+@absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+class CapstanSolverTest(parameterized.TestCase):
+  """Capstan friction in the Newton and CG solvers, against MuJoCo."""
+
+  def _assert_forward(self, mjm, mjd, m, d, nworld, perturb):
+    """Forward in all worlds matches MuJoCo, world w > 0 perturbed by perturb(w, mjd)."""
+    qpos = np.tile(mjd.qpos, (nworld, 1))
+    qvel = np.tile(mjd.qvel, (nworld, 1))
+    ctrl = np.tile(mjd.ctrl, (nworld, 1))
+    mjds = []
+    for w in range(nworld):
+      mjdw = mujoco.MjData(mjm)
+      mjdw.qpos[:], mjdw.qvel[:], mjdw.ctrl[:] = qpos[w], qvel[w], ctrl[w]
+      perturb(w, mjdw)
+      qpos[w], qvel[w], ctrl[w] = mjdw.qpos, mjdw.qvel, mjdw.ctrl
+      mujoco.mj_forward(mjm, mjdw)
+      mjds.append(mjdw)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.ctrl.assign(ctrl)
+    d.qacc.fill_(wp.inf)
+    d.qacc_warmstart.zero_()
+    mjw.forward(m, d)
+
+    qacc = d.qacc.numpy()
+    efc_type, efc_id, efc_force, nefc = d.efc.type.numpy(), d.efc.id.numpy(), d.efc.force.numpy(), d.nefc.numpy()
+    for w in range(nworld):
+      mjdw = mjds[w]
+      f_mj = _capstan_forces(mjm, mjdw.efc_type, mjdw.efc_id, mjdw.efc_force, mjdw.nefc)
+      f_w = _capstan_forces(mjm, efc_type[w], efc_id[w], efc_force[w], nefc[w])
+      self.assertGreater(np.max(np.abs(f_mj)), 0.0)
+      np.testing.assert_allclose(f_w, f_mj, atol=_TOLERANCE * max(1.0, np.max(np.abs(f_mj))), err_msg=f"world {w}")
+      np.testing.assert_allclose(qacc[w], mjdw.qacc, atol=_TOLERANCE * max(1.0, np.max(np.abs(mjdw.qacc))))
+    if nworld > 1:
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.product(
+    solver_=("CG", "Newton"), jacobian=("dense", "sparse"), tensionref=("first", "last", "mean"), mode=("actuator", "elastic")
+  )
+  def test_capstan_finger(self, solver_, jacobian, tensionref, mode):
+    """Capstan friction on one tendon matches MuJoCo for every reference rule."""
+    mjm, mjd, m, d = test_data.fixture(xml=_capstan_finger_xml(tensionref, mode, solver_, jacobian), nworld=2)
+
+    def perturb(w, mjdw):
+      mjdw.qpos[:] = [0.2, 0.35, 0.25] if w == 0 else [0.3, 0.2, 0.4]
+      mjdw.qvel[:] = [0.8, -0.4, 0.6] if w == 0 else [-0.5, 0.3, 0.2]
+      if mjm.nu:
+        mjdw.ctrl[:] = 15.0 if w == 0 else 9.0
+
+    self._assert_forward(mjm, mjd, m, d, 2, perturb)
+
+  @parameterized.product(solver_=("CG", "Newton"), cone=("pyramidal", "elliptic"), jacobian=("dense", "sparse"))
+  def test_capstan_with_contacts(self, solver_, cone, jacobian):
+    """Two frictional tendons, scalar frictionloss, joint limits and contacts together."""
+    overrides = {
+      "opt.solver": solver_,
+      "opt.cone": cone,
+      "opt.jacobian": jacobian,
+      "opt.disableflags": int(types.DisableBit.WARMSTART),
+      "opt.deterministic": int(types.DeterminismType.ALL),
+    }
+    mjm, mjd, m, d = test_data.fixture("tendon/capstan_finger.xml", nworld=2, overrides=overrides)
+
+    def perturb(w, mjdw):
+      mjdw.qpos[:] = [0.65, 0.45, 0.3, 0.05] if w == 0 else [0.55, 0.5, 0.35, 0.0]
+      mjdw.qvel[:] = [0.3, -0.2, 0.4, 0.5] if w == 0 else [-0.2, 0.1, 0.3, -0.4]
+      mjdw.ctrl[:] = [12.0, 3.0] if w == 0 else [8.0, 5.0]
+
+    self._assert_forward(mjm, mjd, m, d, 2, perturb)
+
+  def test_capstan_elliptic_unaligned_njmax(self):
+    """Dense elliptic tiled JTDAJ stays in-bounds.
+
+    Checks njmax % TILE_SIZE_K != 0.
+    """
+    slide_x = '<joint type="slide" axis="1 0 0"/>'
+    balls = "\n".join(
+      f'<body pos="{0.5 * i} 0 0.049"><joint type="slide" axis="0 0 1"/>'
+      f"{slide_x if i == 0 else ''}"
+      f'<geom size="0.05" condim="3" mass="1"/></body>'
+      for i in range(5)
+    )
+    njmax = types.TILE_SIZE_JTDAJ_DENSE + 1
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" cone="elliptic" jacobian="dense" tolerance="1e-6">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" friction="0.5 0.005 0.0001"/>
+          {balls}
+          <site name="s0" pos="0 1 0.5"/>
+          <site name="p1" pos="0.2 1.15 0.5"/>
+          <site name="p2" pos="0.4 0.85 0.5"/>
+          <body pos="0.6 1 0.5">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size="0.02" mass="1" contype="0" conaffinity="0"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="200" springlength="0 0.4" tensionref="mean">
+            <site site="s0"/>
+            <site site="p1" capstan="0.4"/>
+            <site site="p2" capstan="0.4"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=2,
+      njmax=njmax,
+    )
+    mjd.qvel[1], mjd.qvel[-1] = 2.0, 0.5
+    mujoco.mj_forward(mjm, mjd)
+    self.assertEqual((mjd.nefc, d.efc.type.shape), (njmax, (2, njmax)))
+    self.assertGreater(d.njmax_pad, d.njmax)
+    mjd1 = mujoco.MjData(mjm)
+    mjd1.qvel[:] = mjd.qvel
+    mjd1.qvel[1] = -2.0
+    mujoco.mj_forward(mjm, mjd1)
+    d.qvel.assign(np.stack([mjd.qvel, mjd1.qvel]).astype(np.float32))
+
+    for arr in (d.nefc, d.efc.state):
+      arr.fill_(-1)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_array_equal(d.nefc.numpy(), njmax)
+    for w in range(2):
+      self.assertIn(types.ConstraintState.CONE, d.efc.state.numpy()[w, :njmax])
+    qacc_dense = d.qacc.numpy().copy()
+    for w, ref in enumerate((mjd, mjd1)):
+      np.testing.assert_allclose(qacc_dense[w], ref.qacc, atol=5e-3, rtol=5e-3)
+    self.assertFalse(np.allclose(qacc_dense[0], qacc_dense[1]))
+
+  def test_capstan_partial_njmax_overflow_forward(self):
+    """Straddling a capstan block across njmax rejects the whole block cleanly.
+
+    Checked on dense and sparse.
+    """
+    xml = """
+    <mujoco>
+      <worldbody>
+        <site name="s0"/>
+        <site name="p1" pos="0.2 0.2 0"/>
+        <site name="p2" pos="0.4 -0.2 0"/>
+        <site name="p3" pos="0.6 0.2 0"/>
+        <body pos="0.8 0 0">
+          <joint type="slide" axis="1 0 0" frictionloss="0.5"/>
+          <geom size="0.05" mass="1"/>
+          <site name="s1"/>
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial stiffness="100" springlength="0 0.5">
+          <site site="s0"/>
+          <site site="p1" capstan="0.4"/>
+          <site site="p2" capstan="0.4"/>
+          <site site="p3" capstan="0.4"/>
+          <site site="s1"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+    qpos = np.array([[0.0], [0.2]], dtype=np.float32)
+    qvel = np.array([[0.5], [-0.5]], dtype=np.float32)
+    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjm_ref = mujoco.MjModel.from_xml_string(xml.replace(' capstan="0.4"', ""))
+    mjds_ref = []
+    for w in range(2):
+      r = mujoco.MjData(mjm_ref)
+      r.qpos[:], r.qvel[:] = qpos[w], qvel[w]
+      mujoco.mj_forward(mjm_ref, r)
+      mjds_ref.append(r)
+
+    for jacobian in (mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE):
+      mjm.opt.jacobian = jacobian
+      m = mjw.put_model(mjm)
+      m.opt.warn_overflow = 0
+      d = mjw.make_data(mjm, nworld=2, njmax=3, njmax_nnz=20)
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      for arr, val in (
+        (d.efc.type, 99),
+        (d.efc.id, 99),
+        (d.efc.D, wp.inf),
+        (d.efc.pos, wp.inf),
+        (d.efc.margin, wp.inf),
+        (d.efc.vel, wp.inf),
+        (d.efc.aref, wp.inf),
+        (d.efc.frictionloss, 7.0),
+        (d.capblock_efcadr, 0),
+        (d.efc.J_rownnz if m.is_sparse else d.efc.J, 99 if m.is_sparse else wp.inf),
+      ):
+        arr.fill_(val)
+      d.capblock_beta.assign(np.full((2, m.ncapblock, 8), 9.0, dtype=np.float32))
+      mjw.forward(m, d)
+
+      np.testing.assert_array_equal(d.nefc.numpy(), 4)
+      np.testing.assert_array_equal(d.nf.numpy(), 4)
+      np.testing.assert_array_equal(d.capblock_efcadr.numpy(), -1)
+      np.testing.assert_array_equal(d.capblock_beta.numpy(), 0.0)
+      tail = slice(1, d.njmax)
+      np.testing.assert_array_equal(d.efc.type.numpy()[:, 0], types.ConstraintType.FRICTION_DOF)
+      np.testing.assert_array_equal(d.efc.type.numpy()[:, tail], -1)
+      np.testing.assert_array_equal(d.efc.id.numpy()[:, tail], -1)
+      for arr in (d.efc.D, d.efc.pos, d.efc.margin, d.efc.vel, d.efc.aref, d.efc.frictionloss):
+        np.testing.assert_array_equal(arr.numpy()[:, tail], 0.0)
+      if m.is_sparse:
+        self.assertTrue(np.all((d.overflow.numpy() & int(mjw.OverflowType.NJMAX_NNZ)) == 0))
+        np.testing.assert_array_equal(d.efc.J_rownnz.numpy()[:, tail], 0)
+        np.testing.assert_array_equal(d.efc.J_rowadr.numpy()[:, tail], d.njmax_nnz)
+      else:
+        np.testing.assert_array_equal(d.efc.J.numpy()[:, tail, : m.nv], 0.0)
+      qacc = d.qacc.numpy()
+      np.testing.assert_allclose(qacc, [r.qacc for r in mjds_ref], atol=1e-4, rtol=1e-4)
+      np.testing.assert_allclose(d.qfrc_constraint.numpy(), [r.qfrc_constraint for r in mjds_ref], atol=1e-4, rtol=1e-4)
+      self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.parameters("CG", "Newton")
+  def test_capstan_linesearch_light_scale(self, solver_):
+    """Light capstan mechanism converges without an absolute 1e-6 floor on linesearch gtol."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="{solver_}" iterations="100" tolerance="1e-8" ls_tolerance="0.01">
+          <flag warmstart="disable" island="disable"/>
+        </option>
+        <default>
+          <geom contype="0" conaffinity="0"/>
+          <site size="0.01"/>
+        </default>
+        <worldbody>
+          <site name="b0" pos="-0.2 0 0.5"/>
+          <site name="b1" pos="0.2 0 0.5"/>
+          <body pos="-0.5 0 0"><joint type="slide" axis="0 0 -1"/><geom size="0.01" mass="1e-6"/><site name="s0"/></body>
+          <body pos="0.5 0 0"><joint type="slide" axis="0 0 -1"/><geom size="0.01" mass="2e-6"/><site name="s1"/></body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="1e-3" springlength="0 1.4">
+            <site site="s0"/><site site="b0" capstan="0.4"/><site site="b1" capstan="0.4"/><site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    qpos0 = np.array([[0.05, 0.05], [0.02, 0.08]], dtype=np.float32)
+    qvel0 = np.array([[0.5, -0.1], [-0.3, 0.7]], dtype=np.float32)
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
+    d.qacc.fill_(wp.inf)
+    d.efc.force.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc, efc_force = d.qacc.numpy(), d.efc.force.numpy()
+    for w in range(2):
+      mjdw = mujoco.MjData(mjm)
+      mjdw.qpos[:], mjdw.qvel[:] = qpos0[w], qvel0[w]
+      mujoco.mj_forward(mjm, mjdw)
+      np.testing.assert_allclose(qacc[w], mjdw.qacc, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(efc_force[w, : mjdw.nefc], mjdw.efc_force, rtol=1e-4, atol=1e-9)
+    self.assertFalse(np.allclose(qacc[0], qacc[1]))
+    self.assertTrue(np.all(d.overflow.numpy() == 0))
+
+  @parameterized.parameters("CG", "Newton")
+  def test_capstan_rollout(self, solver_):
+    """Fifty steps with capstan friction track MuJoCo."""
+    mjm, _, m, d = test_data.fixture(xml=_capstan_finger_xml("mean", "actuator", solver_, "dense"), nworld=2)
+    states = (
+      ([0.2, 0.35, 0.25], [0.8, -0.4, 0.6], 15.0),
+      ([0.1, 0.2, 0.15], [-0.5, 0.6, -0.3], 8.0),
+    )
+    mjds = []
+    for qpos_w, qvel_w, ctrl_w in states:
+      mjdw = mujoco.MjData(mjm)
+      mjdw.qpos[:], mjdw.qvel[:], mjdw.ctrl[:] = qpos_w, qvel_w, ctrl_w
+      mjds.append(mjdw)
+    for field in ("qpos", "qvel", "ctrl"):
+      getattr(d, field).assign(np.stack([getattr(mjdw, field) for mjdw in mjds]).astype(np.float32))
+    for _ in range(50):
+      for mjdw in mjds:
+        mujoco.mj_step(mjm, mjdw)
+      mjw.step(m, d)
+    qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
+    for w, mjdw in enumerate(mjds):
+      np.testing.assert_allclose(qpos[w], mjdw.qpos, atol=_TOLERANCE, err_msg=f"qpos world {w}")
+      np.testing.assert_allclose(qvel[w], mjdw.qvel, atol=10 * _TOLERANCE, err_msg=f"qvel world {w}")
+    self.assertFalse(np.allclose(qpos[0], qpos[1]))
+    self.assertFalse(np.allclose(qvel[0], qvel[1]))
+
+  @parameterized.product(
+    solver_=("CG", "Newton"), tensionref=("first", "last", "mean"), integrator=("implicitfast", "discrete", "Euler")
+  )
+  def test_capstan_primalnoslip(self, solver_, tensionref, integrator):
+    """Primal NoSlip on a partially sliding capstan chain beside a sticking joint matches MuJoCo."""
+    xml = f"""
+    <mujoco>
+      <option solver="{solver_}" integrator="{integrator}" gravity="0 0 -10" tolerance="1e-8" iterations="500"
+              noslip_iterations="50" noslip_tolerance="0">
+        <flag primalnoslip="enable" island="disable"/>
+      </option>
+      <worldbody>
+        <body pos="-1 0 0">
+          <joint type="slide" axis="0 0 -1" damping="2"/>
+          <geom size="0.04" mass="0.5" contype="0" conaffinity="0"/>
+          <site name="s0"/>
+        </body>
+        <site name="p0" pos="-0.5 0 0.5"/>
+        <body>
+          <joint type="slide" axis="0 0 -1" damping="2"/>
+          <geom size="0.04" mass="4" contype="0" conaffinity="0"/>
+          <site name="s1"/>
+        </body>
+        <site name="p1" pos="0.5 0 0.5"/>
+        <body pos="1 0 0">
+          <joint type="slide" axis="0 0 -1" damping="2"/>
+          <geom size="0.04" mass="1.5" contype="0" conaffinity="0"/>
+          <site name="s2"/>
+        </body>
+        <body pos="0 3 0">
+          <joint type="slide" axis="0 0 1" frictionloss="20"/>
+          <geom size="0.04" mass="1" contype="0" conaffinity="0"/>
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial stiffness="400" springlength="2.76" tensionref="{tensionref}">
+          <site site="s0"/>
+          <site site="p0" capstan="0.05"/>
+          <site site="s1" capstan="0.9"/>
+          <site site="p1" capstan="0.9"/>
+          <site site="s2"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2)
+    mjm_soft = copy.deepcopy(mjm)
+    mjm_soft.opt.noslip_iterations = 0
+    states = []
+    for nstep in (40, 80):
+      mjd_soft = mujoco.MjData(mjm_soft)
+      for _ in range(nstep):
+        mujoco.mj_step(mjm_soft, mjd_soft)
+      mujoco.mj_forward(mjm_soft, mjd_soft)
+      states.append(mjd_soft)
+
+    def _set_state(w, dw):
+      dw.qpos[:] = states[w].qpos
+      dw.qvel[:] = states[w].qvel
+
+    self._assert_forward(mjm, mjd, m, d, 2, _set_state)
+    f_w = _capstan_forces(mjm, d.efc.type.numpy()[0], d.efc.id.numpy()[0], d.efc.force.numpy()[0], d.nefc.numpy()[0])
+    f_soft = _capstan_forces(mjm, states[0].efc_type, states[0].efc_id, states[0].efc_force, states[0].nefc)
+    self.assertGreater(np.max(np.abs(f_w - f_soft)), 4 * _TOLERANCE * max(1.0, np.max(np.abs(f_soft))))
+
+  def test_capstan_dual_noslip_raises(self):
+    """Direct dual noslip call on a capstan model raises NotImplementedError."""
+    _, _, m, d = test_data.fixture("tendon/capstan.xml")
+    with self.assertRaisesRegex(NotImplementedError, "dual noslip"):
+      solver.noslip(m, d)
+
+  @parameterized.parameters("CG", "Newton")
+  def test_capstan_linked_large_beta(self, solver_):
+    """High-capstan 5-bend chain (Sigma beta > 44) matches MuJoCo without overflow or NaN."""
+    chain = '<site name="tip" pos="0.2 0 0"/>'
+    for i in reversed(range(6)):
+      z = -0.03 if i % 2 else 0.03
+      chain = (
+        f'<body pos="0.2 0 0"><joint axis="0 1 0"/><geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02" mass="0.2"/>'
+        f'<site name="s{i}" pos="0 0 {z}"/>{chain}</body>'
+      )
+    bends = "".join(f'<site site="s{i}" capstan="12.0"/>' for i in range(1, 6))
+    xml = f"""
+    <mujoco>
+      <option solver="{solver_}" jacobian="dense" integrator="discrete"/>
+      <worldbody>{chain}</worldbody>
+      <tendon>
+        <spatial name="t" stiffness="200" springlength="0 0.5" tensionref="mean">
+          <site site="s0"/>{bends}<site site="tip"/>
+        </spatial>
+      </tendon>
+      <actuator><motor tendon="t"/></actuator>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2)
+
+    def perturb(w, dw):
+      dw.qpos[:] = [0.4, -0.5] * 3 if w == 0 else [-0.5, 0.4] * 3
+      dw.qvel[:] = [1.0, -1.0] * 3 if w == 0 else [-2.0, 1.5, -1.5, 2.0, -1.0, 1.0]
+      dw.ctrl[:] = 30.0 if w == 0 else -10.0
+
+    self._assert_forward(mjm, mjd, m, d, 2, perturb)
+
+  @parameterized.product(solver_=("CG", "Newton"), jacobian=("dense", "sparse"))
+  def test_capstan_discrete_warmstart_best(self, solver_, jacobian):
+    """Discrete warmstart selection counts capstan block costs and cuts solver iterations."""
+    overrides = {
+      "opt.solver": solver_,
+      "opt.integrator": "discrete",
+      "opt.jacobian": jacobian,
+      "opt.disableflags": int(types.DisableBit.CONTACT),
+    }
+    mjm, _, m, d = test_data.fixture("tendon/capstan_finger.xml", nworld=2, overrides=overrides)
+    mjm.wrap_capstan[mjm.wrap_capstan > 0] = 0.8
+    mjm.tendon_stiffness[:] = 0.0
+    mjm.tendon_damping[:] = 0.0
+    m = mjw.put_model(mjm)
+    d = mjw.make_data(mjm, nworld=2)
+    qpos = np.array([[0.2, 0.35, 0.25, 0.0], [0.3, 0.2, 0.4, 0.0]], dtype=np.float32)
+    qvel = np.array([[0.8, -0.4, 0.6, 0.0], [-0.5, 0.3, 0.2, 0.0]], dtype=np.float32)
+    ctrl = np.array([[15.0, 12.0], [9.0, 6.0]], dtype=np.float32)
+    mjds = []
+    for w in range(2):
+      mjdw = mujoco.MjData(mjm)
+      mjdw.qpos[:], mjdw.qvel[:], mjdw.ctrl[:] = qpos[w], qvel[w], ctrl[w]
+      mujoco.mj_forward(mjm, mjdw)
+      mjds.append(mjdw)
+    warmstarts = np.stack([mjds[0].qacc.astype(np.float32), mjds[1].qacc_smooth.astype(np.float32) + 50.0])
+
+    # iterations=0: world 0 keeps optimal warmstart; world 1 rejects bad warmstart for qacc_smooth.
+    mjm.opt.iterations = m.opt.iterations = 0
+    for w, mjdw in enumerate(mjds):
+      mjdw.qacc_warmstart[:] = warmstarts[w]
+      mujoco.mj_forward(mjm, mjdw)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    d.ctrl.assign(ctrl)
+    d.qacc_warmstart.assign(warmstarts)
+    d.qacc.fill_(wp.inf)
+    d.qfrc_constraint.fill_(wp.inf)
+    mjw.forward(m, d)
+    _assert_eq(d.qacc.numpy()[0], mjds[0].qacc, "qacc_kept_w0", tol=1e-4)
+    _assert_eq(d.qfrc_constraint.numpy()[0], mjds[0].qfrc_constraint, "qfrc_w0", tol=1e-3)
+    _assert_eq(d.qacc.numpy()[1], d.qacc_smooth.numpy()[1], "qacc_rejected_w1", tol=1e-5)
+    cap_f = _capstan_forces(mjm, mjds[0].efc_type, mjds[0].efc_id, mjds[0].efc_force, mjds[0].nefc)
+    self.assertGreater(np.max(np.abs(cap_f)), 0.0)
+
+    # iterations=30: optimal warmstart certifies in <=1 iteration, fewer than cold start or world 1.
+    mjm.opt.iterations = m.opt.iterations = 30
+    d.qacc_warmstart.zero_()
+    mjw.forward(m, d)
+    niter_cold = int(d.solver_niter.numpy()[0])
+    d.qacc_warmstart.assign(np.stack([d.qacc.numpy()[0], d.qacc_smooth.numpy()[1] + 50.0]))
+    mjw.forward(m, d)
+    niter = d.solver_niter.numpy()
+    self.assertLessEqual(int(niter[0]), 1)
+    self.assertLess(int(niter[0]), niter_cold)
+    self.assertLess(int(niter[0]), int(niter[1]))
+
+  @parameterized.parameters(("Newton", "elliptic", "dense"), ("CG", "elliptic", "sparse"))
+  def test_capstan_cone_poison_invariance(self, solver_, cone, jacobian):
+    """Poisoning cone_*/search before solve is bit-identical to unpoisoned on CONE capstan rows."""
+    overrides = {
+      "opt.solver": solver_,
+      "opt.cone": cone,
+      "opt.jacobian": jacobian,
+      "opt.disableflags": int(types.DisableBit.WARMSTART),
+      "opt.deterministic": int(types.DeterminismType.ALL),
+    }
+    mjm, _, _, _ = test_data.fixture("tendon/capstan_finger.xml", nworld=2, overrides=overrides)
+    mjm.wrap_capstan[mjm.wrap_capstan > 0] = [0.02, 5.0, 5.0, 0.02, 5.0, 5.0]
+    m = mjw.put_model(mjm)
+    qpos = np.array([[0.65, 0.45, 0.3, 0.05], [0.55, 0.5, 0.35, 0.0]], dtype=np.float32)
+    qvel = np.array([[0.3, -0.2, 0.4, 0.5], [-0.2, 0.1, 0.3, -0.4]], dtype=np.float32)
+    ctrl = np.array([[12.0, 3.0], [8.0, 5.0]], dtype=np.float32)
+
+    def run(poison):
+      d_run = mjw.make_data(mjm, nworld=2)
+      d_run.qpos.assign(qpos)
+      d_run.qvel.assign(qvel)
+      d_run.ctrl.assign(ctrl)
+      orig = solver.create_solver_context
+
+      def poisoned(*args, **kwargs):
+        ctx = orig(*args, **kwargs)
+        if poison is not None:
+          fval, ival = poison
+          ctx.search.fill_(fval)
+          if solver_ == "Newton" and cone == "elliptic" and jacobian == "dense":
+            self.assertIsNotNone(ctx.cone_coef)
+          if ctx.cone_coef is not None:
+            ctx.cone_coef.fill_(types.vec6(fval, fval, fval, fval, fval, fval))
+            ctx.cone_weight.fill_(fval)
+            ctx.cone_base.fill_(ival)
+        return ctx
+
+      with mock.patch.object(solver, "create_solver_context", poisoned):
+        mjw.forward(m, d_run)
+      return d_run
+
+    d_ref = run(None)
+    nefc, etype, estate = d_ref.nefc.numpy(), d_ref.efc.type.numpy(), d_ref.efc.state.numpy()
+    self.assertTrue(
+      any(
+        np.any(
+          estate[w, : nefc[w]][etype[w, : nefc[w]] == int(types.ConstraintType.FRICTION_CAPSTAN)]
+          == int(types.ConstraintState.CONE)
+        )
+        for w in range(2)
+      )
+    )
+    for poison in ((float("nan"), -999), (1.0e20, 999)):
+      d_p = run(poison)
+      for name in ("qacc", "qfrc_constraint"):
+        np.testing.assert_array_equal(getattr(d_p, name).numpy().view(np.uint32), getattr(d_ref, name).numpy().view(np.uint32))
+      np.testing.assert_array_equal(d_p.efc.force.numpy().view(np.uint32), d_ref.efc.force.numpy().view(np.uint32))
+      np.testing.assert_array_equal(d_p.efc.state.numpy(), estate)
+      np.testing.assert_array_equal(d_p.solver_niter.numpy(), d_ref.solver_niter.numpy())
+
+  def test_capstan_sparse_large_nv_and_put_data(self):
+    """Capstan CONE rows work on sparse nv>96 blocked Cholesky.
+
+    Covers full and padded put_data and jtdaj_adr exclusion.
+    """
+    pad = "".join(
+      f'<body pos="{0.05 * i} 0.3 0.5"><joint axis="0 1 0"/><geom size="0.01" mass="0.01" contype="0" conaffinity="0"/></body>'
+      for i in range(98)
+    )
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" integrator="Euler" jacobian="sparse" tolerance="1e-6"/>
+        <worldbody>
+          {pad}
+          <body pos="0 0 0.2">
+            <site name="f0" pos="-0.02 0 -0.015"/>
+            <body>
+              <joint axis="0 1 0" damping="0.02"/>
+              <geom type="capsule" fromto="0 0 0 0.06 0 0" size="0.01" mass="0.05" contype="0" conaffinity="0"/>
+              <site name="f1" pos="0.01 0 -0.015"/><site name="f2" pos="0.05 0 -0.015"/>
+              <body pos="0.06 0 0">
+                <joint axis="0 1 0" damping="0.02"/>
+                <geom type="capsule" fromto="0 0 0 0.05 0 0" size="0.009" mass="0.03" contype="0" conaffinity="0"/>
+                <site name="f3" pos="0.02 0 -0.012"/><site name="f4" pos="0.045 0 -0.012"/>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="flex" tensionref="first" stiffness="80" springlength="0.05">
+            <site site="f0"/><site site="f1" capstan="0.02"/><site site="f2" capstan="50"/>
+            <site site="f3" capstan="50"/><site site="f4"/>
+          </spatial>
+        </tendon>
+        <actuator><motor tendon="flex" gear="-1"/></actuator>
+      </mujoco>
+      """,
+      overrides={"opt.deterministic": int(types.DeterminismType.ALL)},
+      nworld=2,
+    )
+    d.qacc_warmstart.zero_()
+    mjd1 = mujoco.MjData(mjm)
+    mjd.qpos[-2:], mjd.qvel[-2:], mjd.ctrl[:] = [0.35, 0.25], [5.0, 0.0], [2.0]
+    mjd1.qpos[-2:], mjd1.qvel[-2:], mjd1.ctrl[:] = [0.25, 0.4], [-3.0, 2.0], [3.5]
+    mjds = (mjd, mjd1)
+    for ref in mjds:
+      mujoco.mj_forward(mjm, ref)
+    d.qpos.assign(np.stack([ref.qpos for ref in mjds]).astype(np.float32))
+    d.qvel.assign(np.stack([ref.qvel for ref in mjds]).astype(np.float32))
+    d.ctrl.assign(np.stack([ref.ctrl for ref in mjds]).astype(np.float32))
+    for arr in (d.nefc, d.efc.type, d.efc.state):
+      arr.fill_(-1)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    nefc = d.nefc.numpy()
+    etype = d.efc.type.numpy()
+    estate = d.efc.state.numpy()
+    qacc = d.qacc.numpy()
+    for w, ref in enumerate(mjds):
+      nw = int(nefc[w])
+      cap_states = estate[w, :nw][etype[w, :nw] == int(types.ConstraintType.FRICTION_CAPSTAN)]
+      self.assertIn(types.ConstraintState.CONE, cap_states)
+      np.testing.assert_allclose(qacc[w], ref.qacc, atol=_TOLERANCE * max(1.0, np.max(np.abs(ref.qacc))))
+    self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+    # put_data + sparse solve with partial block (omitted bend 0) at nv > 96.
+    mjm.wrap_capstan[1] = 0.0
+    mjd_p = mujoco.MjData(mjm)
+    mjd_p.qpos[-2:], mjd_p.qvel[-2:], mjd_p.ctrl[:] = [0.35, 0.25], [5.0, 0.0], [2.0]
+    mujoco.mj_forward(mjm, mjd_p)
+    d_p = mjw.put_data(mjm, mjd_p)
+    ten_nnz = int(mjm.ten_J_rownnz[0])
+    self.assertEqual(int(d_p.nefc.numpy()[0]), 2)
+    np.testing.assert_array_equal(d_p.efc.J_rownnz.numpy()[0, :2], [ten_nnz] * 2)
+    d_p.efc.force.zero_()
+    d_p.qacc.zero_()
+    mjw.solve(mjw.put_model(mjm), d_p)
+    np.testing.assert_allclose(d_p.qacc.numpy()[0], mjd_p.qacc, rtol=1e-3, atol=1e-3)
+
+    # put_data + sparse Newton solve excludes capstan rows from jtdaj_adr.
+    overrides = {
+      "opt.solver": "Newton",
+      "opt.cone": "elliptic",
+      "opt.integrator": "Euler",
+      "opt.jacobian": "sparse",
+      "opt.disableflags": int(types.DisableBit.WARMSTART),
+    }
+    mjm2, mjd2, _, _ = test_data.fixture("tendon/capstan_finger.xml", overrides=overrides)
+    mjm2.wrap_capstan[mjm2.wrap_capstan > 0] = [0.02, 5.0, 5.0, 0.02, 5.0, 5.0]
+    m2 = mjw.put_model(mjm2)
+    mjd2.qpos[:], mjd2.qvel[:], mjd2.ctrl[:] = [0.65, 0.45, 0.3, 0.05], [0.3, -0.2, 0.4, 0.5], [12.0, 3.0]
+    mujoco.mj_forward(mjm2, mjd2)
+    d2 = mjw.put_data(mjm2, mjd2)
+    adr = d2.efc.jtdaj_adr.numpy()[0, : int(d2.efc.jtdaj_nblock.numpy()[0])]
+    self.assertNotIn(types.ConstraintType.FRICTION_CAPSTAN, d2.efc.type.numpy()[0, adr])
+    mjw.solve(m2, d2)
+    nefc2 = int(d2.nefc.numpy()[0])
+    mask2 = d2.efc.type.numpy()[0, :nefc2] == int(types.ConstraintType.FRICTION_CAPSTAN)
+    self.assertIn(types.ConstraintState.CONE, d2.efc.state.numpy()[0, :nefc2][mask2])
+    np.testing.assert_allclose(d2.qacc.numpy()[0], mjd2.qacc, atol=_TOLERANCE * max(1.0, np.max(np.abs(mjd2.qacc))))
+
+  @parameterized.product(solver_=("CG", "Newton"), jacobian=("dense", "sparse"))
+  def test_capstan_hinged_sheave(self, solver_, jacobian):
+    """Hinged sheave, spinning helical drum, discrete rollout, and runtime wrap_capstan zeroing."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="{solver_}" jacobian="{jacobian}" integrator="discrete" gravity="0 0 -10"/>
+        <worldbody>
+          <body>
+            <joint name="sheave_j" axis="0 1 0" frictionloss="0.5"/>
+            <geom name="sheave" type="cylinder" size="0.15 0.3" euler="90 0 0" mass="0.5"/>
+          </body>
+          <site name="side_sh" pos="0 0 0.3"/>
+          <body pos="-0.2 0 -0.6">
+            <joint type="slide" axis="0 0 1"/><geom size="0.05" mass="1"/><site name="w_l" pos="0 0 0.1"/>
+          </body>
+          <body pos="0.2 0 -0.6">
+            <joint type="slide" axis="0 0 1"/><geom size="0.05" mass="3"/><site name="w_r" pos="0 0 0.1"/>
+          </body>
+          <body pos="1 0 0">
+            <joint name="drum_j" axis="0 1 0"/>
+            <geom name="drum" type="cylinder" size="0.15 0.4" euler="90 0 0" mass="0.4"/>
+          </body>
+          <site name="side_dr" pos="1 0 0.3"/>
+          <site name="d_l" pos="0.7 -0.2 -0.4"/>
+          <site name="d_r" pos="1.3 0.25 -0.4"/>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="1500" springlength="0 0.5" tensionref="mean">
+            <site site="w_l"/><geom geom="sheave" sidesite="side_sh" capstan="0.35"/><site site="w_r"/>
+          </spatial>
+          <spatial stiffness="1500" springlength="0 0.5" tensionref="first">
+            <site site="d_l"/><geom geom="drum" sidesite="side_dr" capstan="0.4"/><site site="d_r"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <motor joint="sheave_j"/>
+          <motor joint="drum_j"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+
+    def perturb(w, dw):
+      dw.qvel[:] = [3.0, 0.2, -0.2, 4.0] if w == 0 else [0.0, 0.5, -0.5, -2.0]
+      dw.ctrl[:] = [0.0, 1.5] if w == 0 else [-12.0, -2.0]
+
+    self._assert_forward(mjm, mjd, m, d, 2, perturb)
+
+    # 20-step discrete rollout across both worlds.
+    mjds = []
+    for w in range(2):
+      dw = mujoco.MjData(mjm)
+      perturb(w, dw)
+      mjds.append(dw)
+    for field in ("qpos", "qvel", "ctrl"):
+      getattr(d, field).assign(np.stack([getattr(dw, field) for dw in mjds]).astype(np.float32))
+    d.qacc_warmstart.zero_()
+    for _ in range(20):
+      for dw in mjds:
+        mujoco.mj_step(mjm, dw)
+      mjw.step(m, d)
+    qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
+    for w, dw in enumerate(mjds):
+      np.testing.assert_allclose(qpos[w], dw.qpos, atol=_TOLERANCE, err_msg=f"qpos world {w}")
+      np.testing.assert_allclose(qvel[w], dw.qvel, atol=10 * _TOLERANCE, err_msg=f"qvel world {w}")
+    self.assertFalse(np.allclose(qpos[0], qpos[1]))
+    self.assertFalse(np.allclose(qvel[0], qvel[1]))
+
+    # Runtime wrap_capstan = 0 disables geom friction cleanly.
+    m.wrap_capstan.zero_()
+    mjm.wrap_capstan[:] = 0.0
+    for dw in mjds:
+      mujoco.mj_forward(mjm, dw)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc = d.qacc.numpy()
+    for w, dw in enumerate(mjds):
+      np.testing.assert_allclose(qacc[w], dw.qacc, atol=_TOLERANCE, err_msg=f"qacc world {w}")
+    self.assertFalse(np.allclose(qacc[0], qacc[1]))
+
+  @parameterized.product(solver_=("CG", "Newton"), tensionref=("first", "mean"))
+  def test_capstan_wrapping_chain_liftoff(self, solver_, tensionref):
+    """3-idler wrapping chain with partial/full lift-off across worlds and dynamic crossing."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="{solver_}" jacobian="dense" gravity="0 0 -10"/>
+        <worldbody>
+          <site name="s0" pos="-0.8 0 -0.2"/>
+          <body pos="-0.3 0 0.05">
+            <joint type="slide" axis="0 0 1"/><geom name="i0" type="cylinder" size="0.1 0.3" euler="90 0 0"/>
+            <site name="side0" pos="0 0 0.2"/>
+          </body>
+          <body pos="0 0 0.15">
+            <joint type="slide" axis="0 0 1"/><geom name="i1" type="cylinder" size="0.1 0.3" euler="90 0 0"/>
+            <site name="side1" pos="0 0 0.2"/>
+          </body>
+          <body pos="0.3 0 0.05">
+            <joint type="slide" axis="0 0 1"/><geom name="i2" type="cylinder" size="0.1 0.3" euler="90 0 0"/>
+            <site name="side2" pos="0 0 0.2"/>
+          </body>
+          <body pos="0.8 0 -0.4">
+            <joint type="slide" axis="0 0 1"/><geom size="0.06" mass="2"/><site name="s1" pos="0 0 0.2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="1500" springlength="0 1.4" tensionref="{tensionref}">
+            <site site="s0"/>
+            <geom geom="i0" sidesite="side0" capstan="0.25"/>
+            <geom geom="i1" sidesite="side1" capstan="0.3"/>
+            <geom geom="i2" sidesite="side2" capstan="0.2"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=4,
+    )
+    qposes = ([0.05, 0.1, 0.05, -0.1], [0.15, -0.45, 0.15, -0.1], [-0.45, -0.45, 0.2, -0.1], [0.0, 0.02, 0.0, -0.15])
+
+    def perturb(w, dw):
+      dw.qpos[:] = qposes[w]
+      if w == 3:
+        dw.qvel[:] = [0.0, -2.5, 0.0, -0.5]
+
+    self._assert_forward(mjm, mjd, m, d, 4, perturb)
+    mjds = []
+    for w in range(4):
+      dw = mujoco.MjData(mjm)
+      perturb(w, dw)
+      mjds.append(dw)
+    d.qpos.assign(np.stack([dw.qpos for dw in mjds]).astype(np.float32))
+    d.qvel.assign(np.stack([dw.qvel for dw in mjds]).astype(np.float32))
+    d.qacc_warmstart.zero_()
+    for _ in range(25):
+      for dw in mjds:
+        mujoco.mj_step(mjm, dw)
+      mjw.step(m, d)
+    qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
+    for w, dw in enumerate(mjds):
+      np.testing.assert_allclose(qpos[w], dw.qpos, atol=_TOLERANCE, err_msg=f"qpos world {w}")
+      np.testing.assert_allclose(qvel[w], dw.qvel, atol=10 * _TOLERANCE, err_msg=f"qvel world {w}")
+    for i in range(4):
+      for j in range(i + 1, 4):
+        self.assertFalse(np.allclose(qpos[i], qpos[j]))
+
+  @parameterized.product(solver_=("CG", "Newton"), jacobian=("dense", "sparse"))
+  def test_capstan_slack_state(self, solver_, jacobian):
+    """Slack capstan blocks (c <= 0.0) report SATISFIED state in forward and inverse, matching C."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="{solver_}" jacobian="{jacobian}" gravity="0 0 0"/>
+        <worldbody>
+          <site name="s0" pos="-0.2 0 0.2"/>
+          <body pos="0 0 0.2">
+            <joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1"/><site name="p1" pos="0 0 0.1"/>
+          </body>
+          <body pos="0.2 0 0.2">
+            <joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1"/><site name="p2" pos="0 0 -0.1"/>
+          </body>
+          <site name="s1" pos="0.4 0 0.2"/>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="200" springlength="0 1.2" tensionref="mean">
+            <site site="s0"/><site site="p1" capstan="0.4"/><site site="p2" capstan="0.4"/><site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    qpos = np.array([[0.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    qvel = np.array([[0.5, -0.5], [0.5, -0.5]], dtype=np.float32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    for arr in (d.nefc, d.efc.type, d.efc.state):
+      arr.fill_(-1)
+    d.efc.force.fill_(wp.inf)
+    mjw.forward(m, d)
+    mjd0 = mujoco.MjData(mjm)
+    mjd0.qpos[:], mjd0.qvel[:] = qpos[0], qvel[0]
+    mujoco.mj_forward(mjm, mjd0)
+    self.assertLessEqual(float(mjd0.ten_tref[0]), 0.0)
+    mask_c = mjd0.efc_type[: mjd0.nefc] == int(types.ConstraintType.FRICTION_CAPSTAN)
+    np.testing.assert_array_equal(mjd0.efc_state[: mjd0.nefc][mask_c], int(types.ConstraintState.SATISFIED))
+
+    nefc, etype, estate = d.nefc.numpy(), d.efc.type.numpy(), d.efc.state.numpy()
+    m0 = etype[0, : nefc[0]] == int(types.ConstraintType.FRICTION_CAPSTAN)
+    m1 = etype[1, : nefc[1]] == int(types.ConstraintType.FRICTION_CAPSTAN)
+    self.assertEqual((int(m0.sum()), int(m1.sum())), (2, 2))
+    np.testing.assert_array_equal(estate[0, : nefc[0]][m0], int(types.ConstraintState.SATISFIED))
+    np.testing.assert_array_equal(d.efc.force.numpy()[0, : nefc[0]][m0], 0.0)
+    self.assertTrue(np.all(estate[1, : nefc[1]][m1] != int(types.ConstraintState.SATISFIED)))
+
+    for arr in (d.nefc, d.efc.type, d.efc.state):
+      arr.fill_(-1)
+    mjw.inverse(m, d)
+    n0 = int(d.nefc.numpy()[0])
+    mi = d.efc.type.numpy()[0, :n0] == int(types.ConstraintType.FRICTION_CAPSTAN)
+    np.testing.assert_array_equal(d.efc.state.numpy()[0, :n0][mi], int(types.ConstraintState.SATISFIED))
+
+  @parameterized.product(graph_conditional=(True, False), primalnoslip=(False, True))
+  def test_capstan_graph_capture(self, graph_conditional, primalnoslip):
+    """Captured capstan steps (and ls_iterations=0 forward) match eager and MuJoCo."""
+    flag_pns = "enable" if primalnoslip else "disable"
+    ns_iter = 2 if primalnoslip else 0
+    xml = f"""
+    <mujoco>
+      <option solver="Newton" integrator="implicitfast" tolerance="1e-6"
+              iterations="12" ls_iterations="6" noslip_iterations="{ns_iter}" noslip_tolerance="1e-6">
+        <flag primalnoslip="{flag_pns}" island="disable"/>
+      </option>
+      <default><geom contype="0" conaffinity="0"/><site size="0.01"/></default>
+      <worldbody>
+        <body pos="-0.5 0 0">
+          <joint type="slide" axis="0 0 -1" damping="1"/><geom size="0.04" mass="0.8"/><site name="s0"/>
+        </body>
+        <site name="p0" pos="-0.2 0 0.6"/>
+        <site name="p1" pos="0.2 0 0.6"/>
+        <body pos="0.5 0 0">
+          <joint type="slide" axis="0 0 -1" damping="1"/><geom size="0.04" mass="2.2"/><site name="s1"/>
+        </body>
+      </worldbody>
+      <tendon>
+        <spatial stiffness="400" damping="5" springlength="0 1.45" tensionref="mean">
+          <site site="s0"/><site site="p0" capstan="0.4"/><site site="p1" capstan="0.35"/><site site="s1"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+    qpos0 = np.array([[0.05, 0.05], [0.02, 0.12]], dtype=np.float32)
+    qvel0 = np.array([[0.4, -0.2], [-1.5, 2.5]], dtype=np.float32)
+    ov = {"opt.graph_conditional": graph_conditional}
+    mjm, _, m, d_cap = test_data.fixture(xml=xml, nworld=2, overrides=ov)
+    m.opt.warn_overflow &= ~int(types.OverflowType.LS_ITERATIONS | types.OverflowType.ITERATIONS)
+
+    def reset_state(d_target):
+      d_target.qpos.assign(qpos0)
+      d_target.qvel.assign(qvel0)
+      d_target.qacc_warmstart.zero_()
+
+    reset_state(d_cap)
+    mjw.step(m, d_cap)  # warm up before capture
+    reset_state(d_cap)
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d_cap)
+    reset_state(d_cap)
+    for _ in range(4):
+      wp.capture_launch(capture.graph)
+
+    _, _, _, d_eager = test_data.fixture(xml=xml, nworld=2, overrides=ov)
+    reset_state(d_eager)
+    for _ in range(4):
+      mjw.step(m, d_eager)
+    cap_qpos, cap_qvel = d_cap.qpos.numpy(), d_cap.qvel.numpy()
+    np.testing.assert_allclose(cap_qpos, d_eager.qpos.numpy(), atol=1e-6)
+    np.testing.assert_allclose(cap_qvel, d_eager.qvel.numpy(), atol=1e-5)
+    np.testing.assert_allclose(d_cap.qacc.numpy(), d_eager.qacc.numpy(), atol=1e-4)
+    for w in range(2):
+      mjdw = mujoco.MjData(mjm)
+      mjdw.qpos[:], mjdw.qvel[:] = qpos0[w], qvel0[w]
+      for _ in range(4):
+        mujoco.mj_step(mjm, mjdw)
+      np.testing.assert_allclose(cap_qpos[w], mjdw.qpos, atol=5e-4)
+      np.testing.assert_allclose(cap_qvel[w], mjdw.qvel, atol=5e-3)
+    self.assertFalse(np.allclose(cap_qpos[0], cap_qpos[1]))
+
+    if not primalnoslip:
+      m.opt.ls_iterations = 0
+      reset_state(d_cap)
+      mjw.forward(m, d_cap)
+      qacc_f = d_cap.qacc.numpy().copy()
+      self.assertTrue(np.all(np.isfinite(qacc_f)))
+      with wp.ScopedCapture() as cap_ls0:
+        mjw.forward(m, d_cap)
+      d_cap.qacc.zero_()
+      wp.capture_launch(cap_ls0.graph)
+      np.testing.assert_allclose(d_cap.qacc.numpy(), qacc_f, atol=1e-6)
+
+    # Nested capture forcing the inner capstan zoom loop off-table inside _solve.
+    mjmz, _, mz, dz_c = test_data.fixture(
+      xml=f"""<mujoco><option solver="Newton" gravity="0 0 0" tolerance="1e-6" iterations="1" ls_iterations="6"
+        ls_tolerance="1e-2" noslip_iterations="{ns_iter}" noslip_tolerance="1e-6">
+        <flag primalnoslip="{flag_pns}" island="disable"/></option>
+        <default><geom contype="0" conaffinity="0" size="0.05"/><site size="0.01"/></default>
+        <worldbody><site name="s0" pos="-0.3 0 -0.3"/><site name="s1" pos="0.3 0 -0.3"/>
+          <body pos="-0.1 0 0"><joint type="slide" axis="1 0 0"/><geom/><site name="p1"/></body>
+          <body pos="0.1 0 0"><joint type="slide" axis="1 0 0"/><geom/><site name="p2"/></body></worldbody>
+        <tendon><spatial stiffness="200" springlength="0 0.2" tensionref="mean" solreffriction="0.002 1"
+          solimpfriction="0.99 0.99 0.001"><site site="s0"/><site site="p1" capstan="0.02"/>
+          <site site="p2" capstan="3.0"/><site site="s1"/></spatial></tendon></mujoco>""",
+      nworld=2,
+      overrides=ov,
+    )
+    mz.opt.warn_overflow &= ~int(types.OverflowType.LS_ITERATIONS | types.OverflowType.ITERATIONS)
+
+    def prep_z(dt, ct):
+      for a in (dt.qpos, dt.qvel, dt.qacc_warmstart, ct.cap_ls_pts, ct.cap_ls_iter):
+        a.zero_()
+      dt.qfrc_applied.assign(np.array([[400.0, 15.0], [500.0, 20.0]], np.float32))
+      mjw.forward(mz, dt)
+      mjw.fwd_acceleration(mz, dt)
+      dt.ten_tref.assign(dt.ten_tref.numpy() * 5.0)
+      dt.qacc.fill_(wp.inf)
+      dt.efc.force.fill_(wp.inf)
+
+    dz_e = mjw.make_data(mjmz, nworld=2, nconmax=dz_c.naconmax // 2, njmax=dz_c.njmax)
+    cc, ce = solver.create_solver_context(mz, dz_c, True), solver.create_solver_context(mz, dz_e, True)
+    for dt, ct, mode in ((dz_c, cc, 0), (dz_c, cc, 1), (dz_c, cc, 2), (dz_e, ce, 0)):
+      prep_z(dt, ct)
+      if mode == 1:
+        with wp.ScopedCapture() as cap_s:
+          solver._solve(mz, dt, ct)
+      else:
+        wp.capture_launch(cap_s.graph) if mode == 2 else solver._solve(mz, dt, ct)
+    tn, ta, qc = cc.cap_tab_n.numpy(), cc.cap_tab_a.numpy(), dz_c.qacc.numpy()
+    self.assertTrue(all(tn[w, 0] >= 1 and 4.0 <= float(ta[w, 0, tn[w, 0]]) < 1e29 for w in range(2)))
+    self.assertTrue(np.all(cc.cap_ls_iter.numpy() > 0) and np.all(np.abs(cc.cap_ls_pts.numpy()[:, 1:, 0, 1]) > 0))
+    np.testing.assert_allclose(qc, dz_e.qacc.numpy(), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(dz_c.efc.force.numpy(), dz_e.efc.force.numpy(), rtol=1e-5, atol=1e-4)
+    self.assertFalse(np.allclose(qc[0], qc[1]))
+
+  def test_capstan_ls_bounds_clamp(self):
+    """Capstan linesearch kernels clamp nacon/capacity and elliptic addresses.
+
+    Uses true 1-element arrays for nacon/capacity.
+    """
+    z, fl, wa, ell = wp.zeros, wp.full, wp.array, types.ConeType.ELLIPTIC
+    fr, ar = [1.0, 1.0, 0.1, 0.1, 0.1], [0, 1, 2, -1, -1, -1]
+    f1, f2 = wa([fr], dtype=types.vec5), wa([fr, fr], dtype=types.vec5)
+    d1, d2, a1, a2 = wa([3], dtype=int), wa([3, 3], dtype=int), wa([ar], dtype=int), wa([ar, ar], dtype=int)
+    et = fl((1, 3), int(types.ConstraintType.CONTACT_ELLIPTIC), int)
+    ja, jv = wa([[-3.0, 0.5, 0.5]], float), wa([[1.0, 2.0, 0.0]], float)
+    seed = np.array([[[4.0, -4.0, 1.0], [-3.0, 1.0, 0.0], [0.0, 0.0, 1.0]]], np.float32)
+    z0, n3, tol, one = z(1, int), wa([3], int), wa([1e-6], float), wa([1.0], float)
+    efd, eff, tn, ta, tq = fl((1, 3), 2.0, float), z((1, 3), float), z((1, 1), int), z((1, 1, 2), float), z((1, 1, 2), wp.vec3)
+
+    def run_all(fric, dim, addr, eid, nacon, disc=False, rest=True, both_fused=False):
+      mid = [one, 0, z0, z0, n3, fric, addr, et, fl((1, 3), eid, int), efd, eff, 3, wa([nacon], int)]
+      qo, dp0, zf, zb = wa(seed.copy(), dtype=wp.vec3), fl(1, wp.inf, wp.vec3), z(1, float), z(1, bool)
+      in0 = [
+        1,
+        tol,
+        tol,
+        *mid[:5],
+        z((1, 1), float),
+        fric,
+        dim,
+        *mid[6:11],
+        z((1, 1), float),
+        3,
+        mid[12],
+        one,
+        ja,
+        fl((1, 1), 1.0, float),
+        one,
+        z((1, 1), float),
+        jv,
+        zb,
+        z((1, 1, 1), wp.vec3),
+      ]
+      out0 = [qo, zf, z(1, float), z((1, 4), float), z(1, bool), z(1, bool), z(1, int), z(1, wp.vec3), dp0, z(1, float)]
+      wp.launch_tiled(solver._capstan_ls_p0_kernel(ell, disc), dim=1, inputs=in0, outputs=out0, block_dim=32)
+      res = [qo.numpy(), dp0.numpy()[0]]
+      if rest:
+        ci, ai, li = z(1, bool), fl(1, wp.inf), fl(1, wp.inf, wp.vec3)
+        ini = [
+          *mid,
+          ja,
+          jv,
+          wa(seed.copy(), dtype=wp.vec3),
+          z((1, 1, 1), wp.vec3),
+          tn,
+          ta,
+          tq,
+          wa([[0.0, -1.0, 0.5]], wp.vec3),
+          tol,
+          wa([[0.0, -1.0, 1.0]], wp.vec3),
+        ]
+        outi = [ai, zf, fl((1, 4), 1.0, float), z(1, bool), ci, li, z(1, wp.vec3), z((1, 2), float)]
+        wp.launch_tiled(solver._capstan_ls_init_bracket_kernel(4, ell, disc), dim=1, inputs=ini, outputs=outi, block_dim=32)
+        c_i, a_i = bool(ci.numpy()[0]), float(ai.numpy()[0])
+        res.append((c_i, a_i if a_i != np.inf else float(li.numpy()[0, 0])))
+        for fused in (False, True) if both_fused else (False,):
+          cz, az, lz = z(1, bool), fl(1, wp.inf), wa([[0.0, -1.0, 1.0]], wp.vec3)
+          inz = [
+            *mid,
+            fl((1, 1), -1, int),
+            ja,
+            jv,
+            wa(seed.copy(), dtype=wp.vec3),
+            z((1, 3, 1), wp.vec3),
+            tn,
+            ta,
+            tq,
+            wa([[0.0, -0.5, 0.5]], wp.vec3),
+            tol,
+          ]
+          outz = [
+            az,
+            zf,
+            wa([[0.25, 0.75, 0.5, 0.0]], float),
+            z(1, bool),
+            cz,
+            lz,
+            wa([[0.5, 1.0, 1.0]], wp.vec3),
+            wa([[0.0, 2.0]], float),
+            z(1, int),
+            z(1, int),
+          ]
+          wp.launch_tiled(solver._capstan_ls_zoom_kernel(4, ell, disc, fused), dim=1, inputs=inz, outputs=outz, block_dim=32)
+          c_z, a_z = bool(cz.numpy()[0]), float(az.numpy()[0])
+          res.append((c_z, a_z if a_z != np.inf else float(lz.numpy()[0, 0])))
+      return res
+
+    for fric, dim, addr, eid, nacon, rest in (
+      (f2, d2, a2, 1, 1, True),
+      (f1, d1, a1, 0, 0, True),
+      (f1, d1, a1, 1, 5, True),
+      (f1, d1, a1, -1, 5, True),
+      (f1, d1, a1, 1 << 28, 5, True),
+      (f1, d2, a2, 1, 5, True),
+      (f2, d1, a2, 1, 5, False),
+      (f2, d2, a1, 1, 5, True),
+    ):
+      out = run_all(fric, dim, addr, eid, nacon, rest=rest, both_fused=True)
+      self.assertTrue(np.array_equal(out[0], seed) and np.all(out[1] == 0.0))
+      if rest:
+        self.assertEqual(out[2:], [(True, 1.0), (True, 0.5), (True, 0.5)])
+    for row in ([0, -1, -1, -1, -1, -1], [0, 1, -1, -1, -1, -1], [0, 1 << 28, 1 << 28, -1, -1, -1]):
+      for disc in (False, True):
+        q, d0, (_, ai), (_, az) = run_all(f1, d1, wa([row], int), 0, 1, disc=disc)
+        self.assertTrue(np.all(np.isfinite(q)) and np.all(np.isfinite(d0)) and np.isfinite(ai) and np.isfinite(az))
+    _, d0, (ci, _), (_, az) = run_all(f1, d1, a1, 0, 1)
+    self.assertTrue(float(np.linalg.norm(d0)) > 0.0 and not ci and abs(az - 0.5) > 1e-3)
+
+  def test_capstan_failure_fallback(self):
+    """Capstan failure fallback cases.
+
+    Covers warmstart njmax clamp, sig=-1 linesearch setup deferral, and Hessian column-solve failure
+    fallback.
+    """
+    _, _, m, d = test_data.fixture(
+      xml="""<mujoco><option solver="Newton" gravity="0 0 0"/><default><geom size="0.05"/></default>
+        <worldbody><site name="s0" pos="-0.2 0 0.2"/><site name="s1" pos="0.4 0 0.2"/>
+          <body pos="0 0 0.2"><joint type="slide" axis="1 0 0"/><geom/><site name="p1" pos="0 0 0.1"/></body>
+          <body pos="0.2 0 0.2"><joint type="slide" axis="1 0 0"/><geom/><site name="p2" pos="0 0 -0.1"/></body></worldbody>
+        <tendon><spatial stiffness="200" springlength="0 0.2" tensionref="mean"><site site="s0"/>
+          <site site="p1" capstan="0.4"/><site site="p2" capstan="0.4"/><site site="s1"/></spatial></tendon></mujoco>""",
+    )
+    mjw.fwd_position(m, d)
+    e0, mp = int(d.capblock_efcadr.numpy()[0, 0]), solver.capstan.MAX_CAP_PIECES
+    ja, jv = wp.full((1, d.njmax), 1.0, float), wp.full((1, d.njmax), -1.0, float)
+    done, alpha, tn = wp.zeros(1, bool), wp.zeros(1, float), wp.full((1, 1), 5, int)
+    ta, tq, ts = wp.zeros((1, 1, mp + 1), float), wp.zeros((1, 1, mp), wp.vec3), wp.zeros((1, 1, mp), int)
+    csig, ch, pts = wp.full((1, 1), -1, int), wp.full((1, 1, 8, 8), 99.0, float), wp.full((1, 3, 1), 99.0, wp.vec3)
+    blk = [d.capblock_efcadr, d.capblock_num, d.capblock_beta, d.capblock_weight]
+    d.ten_tref.assign(np.array([[10.0]], np.float32))
+    ws_in = [
+      m.capblock_tendonid,
+      wp.array([4], int),
+      d.ten_tref,
+      wp.full((1, 4), 1.0, float),
+      wp.array([[0]], int),
+      *blk[1:],
+      wp.full((1, 1), 10.0, float),
+      wp.zeros((1, 1), float),
+    ]
+    wp.launch(solver._warmstart_capstan_cost, (1, 1), ws_in, [pts])
+    np.testing.assert_array_equal(pts.numpy()[0, 0, 0], 0.0)
+    d.efc.force.fill_(1.0)
+    pts.fill_(99.0)
+    ls_in = [m.capblock_tendonid, d.ten_tref, d.efc.D, d.efc.force, *blk, ja, jv, done, csig]
+    wp.launch(solver._capstan_ls_setup_kernel, (1, 1), ls_in, [pts, tn, ta, tq, ts])
+    self.assertEqual((int(tn.numpy()[0, 0]), float(pts.numpy()[0, 0, 0, 2])), (0, 0.0))
+    self.assertAlmostEqual(float(pts.numpy()[0, 0, 0, 1]), 2.0, places=5)
+    d.capblock_beta.assign(np.array([[[10.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]], np.float32))
+    d.capblock_weight.assign(np.array([[[0.001, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]], np.float32))
+    d.ten_tref.assign(np.array([[1e6]], np.float32))
+    efd, jov = d.efc.D.numpy().copy(), np.zeros((1, d.njmax), np.float32)
+    efd[0, e0 : e0 + 2], jov[0, e0 : e0 + 2] = 1e36, [1e-30, -1e-30]
+    d.efc.D.assign(efd)
+    ja.assign(jov)
+    for newton, st, h_exp in ((False, types.ConstraintState.CONE, 99.0), (True, types.ConstraintState.LINEARNEG, 0.0)):
+      d.efc.force.fill_(wp.inf)
+      d.efc.state.fill_(-1)
+      ch.fill_(99.0)
+      csig.fill_(0)
+      ins = [m.capblock_tendonid, d.ten_tref, d.efc.D, *blk, ja, done, alpha, tn, ta, ts]
+      outs = [d.efc.force, d.efc.state, csig, ch if newton else None, None, None, None]
+      wp.launch(solver._update_constraint_capstan(newton), (1, 1), ins, outs)
+      self.assertEqual(int(csig.numpy()[0, 0]) if newton else (int(csig.numpy()[0, 0]) & 0xF), -1 if newton else 4)
+      np.testing.assert_array_equal(d.efc.state.numpy()[0, e0 : e0 + 2], int(st))
+      np.testing.assert_array_equal(ch.numpy()[0, 0, :2, :2], h_exp)
+    f_ov = d.efc.force.numpy()[0, e0 : e0 + 2]
+    self.assertTrue(np.all(np.isfinite(f_ov)) and float(f_ov[1]) > 0.9)
+
+  def test_capstan_eq_njmax_overflow(self):
+    """Forward stays finite when equality constraints overflow njmax in a capstan model."""
+    bodies = "".join(
+      f'<body><joint name="j{i}" type="slide" axis="1 0 0"/><geom size="0.05" mass="1" contype="0" conaffinity="0"/></body>'
+      for i in range(4)
+    )
+    eqs = "".join(f'<joint joint1="j{i}"/>' for i in range(4))
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <worldbody>
+          {bodies}
+          <site name="s0"/>
+          <site name="p" pos="0.3 0.2 0"/>
+          <body pos="0.6 0 0">
+            <joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1" contype="0" conaffinity="0"/><site name="s1"/>
+          </body>
+        </worldbody>
+        <equality>{eqs}</equality>
+        <tendon><spatial stiffness="50"><site site="s0"/><site site="p" capstan="0.4"/><site site="s1"/></spatial></tendon>
+      </mujoco>
+    """)
+    m = mjw.put_model(mjm)
+    d = mjw.make_data(mjm, nworld=2, njmax=3)
+    m.opt.warn_overflow = 0
+    d.qpos.assign(np.full((2, mjm.nq), 0.1, dtype=np.float32))
+    mjw.forward(m, d)
+    self.assertGreater(int(d.ne.numpy()[0]), d.njmax)
+    self.assertTrue(np.all(np.isfinite(d.qacc.numpy())))
+
+  @parameterized.product(solver_=("Newton", "CG"), jacobian=("dense", "sparse"))
+  def test_capstan_zero_slip_multibend(self, solver_, jacobian):
+    """Multi-bend tendon keeps cap_beta>0 on a zero-Jslip bend.
+
+    Matches C across q=0 and slip limits.
+    """
+    mu0, mu1 = 2.0 / (0.25 * np.pi), 0.5 / (0.5 * np.pi)
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="{solver_}" jacobian="{jacobian}" gravity="0 0 0" tolerance="1e-6" iterations="50" ls_iterations="20"/>
+        <worldbody>
+          <site name="s0" pos="0 1 0"/>
+          <site name="peg0"/>
+          <body pos="1 -1 0">
+            <joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1" contype="0" conaffinity="0"/><site name="peg1"/>
+          </body>
+          <site name="s1" pos="2 0 0"/>
+        </worldbody>
+        <tendon>
+          <spatial name="vpath" tensionref="first">
+            <site site="s0"/><site site="peg0" capstan="{mu0:.12g}"/><site site="peg1" capstan="{mu1:.12g}"/><site site="s1"/>
+          </spatial>
+          <spatial name="fixed_two_bend" tensionref="first" stiffness="10">
+            <site site="s0"/><site site="peg0" capstan="1"/><site site="s1" capstan="1"/><site site="s0"/>
+          </spatial>
+        </tendon>
+        <actuator><motor tendon="vpath" gear="-1"/></actuator>
+      </mujoco>
+      """,
+      nworld=3,
+    )
+    qpos = np.array([[0.0], [1e-4], [-1e-4]], dtype=np.float32)
+    d.qpos.assign(qpos)
+    d.ctrl.assign(np.full((3, 1), 100.0, dtype=np.float32))
+    for f_app in (100.0, 400.0, -400.0):
+      d.qfrc_applied.assign(np.full((3, 1), f_app, dtype=np.float32))
+      d.capblock_beta.fill_(wp.inf)
+      d.qfrc_constraint.fill_(wp.inf)
+      mjw.forward(m, d)
+      if f_app == 100.0:
+        beta = d.capblock_beta.numpy()
+        np.testing.assert_allclose(beta[:, 0, :2], np.tile([2.0, 0.5], (3, 1)), rtol=1e-3)
+        np.testing.assert_array_equal(beta[:, 1, :2], 0.0)
+      qfrc_c = d.qfrc_constraint.numpy()[:, 0]
+      for w in range(3):
+        mjdw = mujoco.MjData(mjm)
+        mjdw.qpos[0], mjdw.ctrl[0], mjdw.qfrc_applied[0] = qpos[w, 0], 100.0, f_app
+        mujoco.mj_forward(mjm, mjdw)
+        np.testing.assert_allclose(qfrc_c[w], mjdw.qfrc_constraint[0], rtol=1e-3, atol=1.0)
+
+  @parameterized.product(solver_=("Newton", "CG"), integrator=("discrete", "Euler"))
+  def test_capstan_mean_fast_slip(self, solver_, integrator):
+    """Fast-sliding cylinder under tensionref=mean keeps Euler-Eytelwein ratio accurate in f32."""
+    _, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" solver="{solver_}" iterations="100" gravity="0 0 0">
+          <flag warmstart="disable"/>
+        </option>
+        <worldbody>
+          <site name="a"/>
+          <body pos="0.08 0 0.5">
+            <joint axis="0 1 0"/>
+            <geom name="g1" type="cylinder" size="0.08 0.02" euler="90 0 0" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <site name="ss1" pos="0.08 0 0.65"/>
+          <body pos="0.58 0 0.5">
+            <joint axis="0 1 0"/>
+            <geom name="g2" type="cylinder" size="0.08 0.02" euler="90 0 0" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <site name="ss2" pos="0.58 0 0.65"/>
+          <site name="c" pos="0.66 0 0"/>
+        </worldbody>
+        <tendon>
+          <spatial
+            stiffness="2000" springlength="0 1.7013274122871834"
+            solreffriction="0.004 1" solimpfriction="0.9999 0.9999 0.001"
+          >
+            <site site="a"/><geom geom="g1" sidesite="ss1" capstan="0.5"/>
+            <geom geom="g2" sidesite="ss2" capstan="0.5"/><site site="c"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=3,
+    )
+    e1 = float(np.exp(float(mjd.cap_beta[1])))
+    cw2, cw1, cw0 = float(mjd.cap_weight[1]), float(mjd.cap_weight[0] - mjd.cap_weight[1]), float(1.0 - mjd.cap_weight[0])
+    slope_m = cw0 * (1.0 - 1.0 / e1) / (cw0 + cw1 + cw2 / e1)
+    qvs = np.array([100.0, 2000.0, 5000.0], dtype=np.float32)
+    d.qvel.assign(np.stack([slope_m * qvs, qvs], axis=1).astype(np.float32))
+    d.qacc_warmstart.zero_()
+    for arr in (d.efc.force, d.cap_weight, d.ten_tref):
+      arr.fill_(wp.inf)
+    mjw.forward(m, d)
+    efc_force, cap_weight, ten_tref = d.efc.force.numpy(), d.cap_weight.numpy(), d.ten_tref.numpy()
+    for w in range(3):
+      f0, f1 = float(efc_force[w, 0]), float(efc_force[w, 1])
+      t0 = float(ten_tref[w, 0]) - float(cap_weight[w, 0]) * f0 - float(cap_weight[w, 1]) * f1
+      t1, t2 = t0 + f0, t0 + f0 + f1
+      self.assertTrue(t0 > 0.0 and t1 > 0.0 and t2 > 0.0, msg=f"w={w} T={[t0, t1, t2]}")
+      self.assertAlmostEqual(t1 / t2, e1, delta=e1 * 1e-5, msg=f"w={w} qv2={qvs[w]}")
+
+  @parameterized.parameters("dense", "sparse")
+  def test_capstan_hessian_sleep_discrete(self, jacobian):
+    """Non-compact DISCRETE + SLEEP excludes sleeping DOFs from capstan Hessian scatter."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" integrator="discrete" jacobian="{jacobian}">
+          <flag sleep="enable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body pos="-1 0 0"><joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1"/><site name="s0"/></body>
+          <body pos="0 0.5 0"><joint type="slide" axis="1 0 0"/><geom size="0.05" mass="1"/><site name="s1"/></body>
+          <site name="s2" pos="1 0 0"/>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="500" springlength="0.1">
+            <site site="s0"/><site site="s1" capstan="0.4"/><site site="s2"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    d.qvel.assign(np.array([[1.0, 0.0], [1.0, 0.5]], dtype=np.float32))
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    d.ten_tref.assign(np.array([[200.0], [200.0]], dtype=np.float32))
+    d.tree_awake.assign(np.array([[1, 0], [1, 1]], dtype=np.int32))
+    ctx = solver.create_solver_context(m, d, inplace_cholesky=False)
+    ctx.done.zero_()
+    ctx.grad.assign(np.array([[1.0, 2.0] + [0.0] * (ctx.grad.shape[1] - 2)] * 2, dtype=np.float32))
+    states = (
+      (types.ConstraintState.CONE, types.ConstraintState.QUADRATIC) if jacobian == "sparse" else (types.ConstraintState.CONE,)
+    )
+    for st in states:
+      d.efc.state.fill_(int(st))
+      ctx.cap_H.fill_(50.0)
+      ctx.h.zero_()
+      solver._update_gradient(m, d, ctx, grad=False)
+      h = ctx.h.numpy()
+      self.assertAlmostEqual(float(h[0, 0, 1]), 0.0, places=6)
+      self.assertAlmostEqual(float(h[0, 1, 1]), 1.0, places=6)
+      self.assertGreater(abs(float(h[1, 0, 1])), 1e-3)
 
 
 if __name__ == "__main__":
