@@ -1485,6 +1485,53 @@ class IslandSolverTest(parameterized.TestCase):
       finite = np.isfinite(x0)
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-3 * np.abs(x0[finite]).max(), err_msg=name)
 
+  @parameterized.parameters((False, True), (True, True), (True, False))
+  def test_large_groups(self, capture, conditional):
+    """Groups of more than _LARGE_NV DOFs, factored over several blocks, solve as in their block."""
+    mjm, mjd, m, _ = _fixture()
+    qpos, qvel = _world_states(mjm, mjd)
+    m.opt.graph_conditional = conditional
+    rng = np.random.default_rng(0)
+    rhs = rng.standard_normal((4, mjm.nv))
+    results = []
+    factor_large = island_solver._factor_large
+    for large_nv in (50, 10**6):
+      calls = []
+      with (
+        mock.patch.object(island_solver, "_LARGE_NV", large_nv),
+        mock.patch.object(island_solver, "_factor_large", side_effect=lambda *a, **k: calls.append(1) or factor_large(*a, **k)),
+      ):
+        d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
+        d.qpos.assign(qpos)
+        d.qvel.assign(qvel)
+        d.qacc_warmstart.zero_()
+        for out in (d.qacc, d.qfrc_constraint):
+          out.fill_(wp.inf)
+        if capture:
+          with wp.ScopedCapture() as cap:
+            mjw.forward(m, d)
+          wp.capture_launch(cap.graph)
+        else:
+          mjw.forward(m, d)
+        result = [d.qacc.numpy().copy(), d.qfrc_constraint.numpy().copy(), d.solver_niter.numpy().copy()]
+        if not capture:
+          # the Hessian solve of another right-hand side (solve_hessian) takes the same path
+          ctx = solver.create_solver_context(m, d)
+          solver.init_context(m, d, ctx, grad=True)
+          grad = np.zeros(ctx.grad.shape)
+          grad[:, : mjm.nv] = rhs
+          ctx.grad.assign(grad)
+          ctx.search.fill_(wp.inf)
+          solver.solve_hessian(m, d, ctx)
+          result.append(ctx.search.numpy().copy())
+        # the 54 and 72 DOF stacks take the multi-block factorization only below their size
+        self.assertEqual(bool(calls), large_nv == 50)
+        results.append(result)
+    np.testing.assert_array_equal(results[0][2], results[1][2])
+    self.assertGreater(results[0][2].max(), 2)
+    for x0, x1 in zip(results[1], results[0]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-4 * np.abs(x0).max())
+
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_worlds(self, cone):
     """Worlds in different states solve as each does alone."""

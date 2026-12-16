@@ -7168,8 +7168,28 @@ def _unpermute_h_solution(
   res_out[worldid, orig] = sol_perm_in[worldid, h_perm[orig], 0]
 
 
+@wp.struct
+class PoolProblems:
+  """Problems factored in place in a per-world pool (the island solver's large groups).
+
+  Problem p's factor is the dense block of ntile[p] tiles per side from float base[p] of world[p]'s
+  pool, its vectors start at row vbase[p], and its sums go to entry unit[p].
+  """
+
+  world: wp.array[int]
+  base: wp.array[int]
+  ntile: wp.array[int]
+  vbase: wp.array[int]
+  unit: wp.array[int]
+
+
+@wp.func
+def _pool_view(a: wp.array2d[float], base: int, rows: int, cols: int) -> wp.array2d[float]:
+  return wp.array(ptr=a.ptr + wp.uint64(base) * wp.uint64(4), shape=(rows, cols), dtype=float)
+
+
 @cache_kernel
-def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_noflip: bool = False):
+def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_noflip: bool = False, pool: bool = False):
   """Factors the panel of tile column tk and the diagonal tile of column tk - 1.
 
   Left-looking: S_ij = H_ij - sum_{r>j} R_ir @ R_jr', read from the upper triangle only.
@@ -7177,10 +7197,13 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
   against; the other threadblocks share the rest of the panel. Every tile also applies its part of
   the forward substitution R y = b to rhs_work, which is all that worlds keeping their
   factorization (skip_unchanged) do.
+
+  pool: the problems of PoolProblems, factored in place (H is in the factor's place).
   """
   TILE_SIZE = tile_size
   SKIP_UNCHANGED = skip_unchanged
   SKIP_NOFLIP = skip_noflip
+  POOL = pool
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
   def kernel(
@@ -7195,6 +7218,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
     col_cnt_in: wp.array2d[int],
     quad_changed_count_in: wp.array[int],
     state_changed_count_in: wp.array[int],
+    pool_in: PoolProblems,
     # Out:
     ctx_hfactor_out: wp.array3d[float],
     rhs_work_out: wp.array3d[float],
@@ -7206,15 +7230,29 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
       if state_changed_count_in[worldid] == 0:
         return
     factor = True
-    src = ctx_h_in
     if wp.static(SKIP_UNCHANGED):
       if quad_changed_count_in[worldid] == 0:
         factor = False
-        src = ctx_hfactor_out
+    if wp.static(POOL):
+      ntiles = pool_in.ntile[worldid]
+      if tk > ntiles:
+        return
+      w = pool_in.world[worldid]
+      R = ntiles * wp.static(TILE_SIZE)
+      hfactor = _pool_view(ctx_hfactor_out[w], pool_in.base[worldid], R, R)
+      rhs_work = _pool_view(rhs_work_out[w], pool_in.vbase[worldid], R, 1)
+      src = hfactor
+    else:
+      ntiles = col_cnt_in.shape[1]
+      hfactor = ctx_hfactor_out[worldid]
+      rhs_work = rhs_work_out[worldid]
+      src = ctx_h_in[worldid]
+      if not factor:
+        src = hfactor
     # panel tiles of column tk other than (tk - 1, tk), which is last in the ascending list
     npanel = int(0)
     chained = False
-    if tk < col_cnt_in.shape[1]:
+    if tk < ntiles:
       npanel = col_cnt_in[worldid, tk]
       if npanel > 0:
         if col_list_in[worldid, tk, npanel - 1] == tk - 1:
@@ -7235,11 +7273,11 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
       return
     # Panel column, clamped for the first launch, which has none. Loaded on every path: with these
     # loads in the branches that use them, ipc_bag is 2% slower.
-    k = wp.min(tk, col_cnt_in.shape[1] - 1) * wp.static(TILE_SIZE)
+    k = wp.min(tk, ntiles - 1) * wp.static(TILE_SIZE)
     U_kk = wp.tile_load(
-      ctx_hfactor_out[worldid], shape=(TILE_SIZE, TILE_SIZE), offset=(k, k), storage="shared", bounds_check=False, aligned=True
+      hfactor, shape=(TILE_SIZE, TILE_SIZE), offset=(k, k), storage="shared", bounds_check=False, aligned=True
     )
-    y_k = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(k, 0), storage="shared", bounds_check=False)
+    y_k = wp.tile_load(rhs_work, shape=(TILE_SIZE, 1), offset=(k, 0), storage="shared", bounds_check=False)
     for task in range(first, stop, step):
       ti = tk - 1
       tj = tk
@@ -7256,9 +7294,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         ti = col_list_in[worldid, tk, task]
       i = ti * wp.static(TILE_SIZE)
       j = tj * wp.static(TILE_SIZE)
-      S_ij = wp.tile_load(
-        src[worldid], shape=(TILE_SIZE, TILE_SIZE), offset=(i, j), storage="shared", bounds_check=False, aligned=True
-      )
+      S_ij = wp.tile_load(src, shape=(TILE_SIZE, TILE_SIZE), offset=(i, j), storage="shared", bounds_check=False, aligned=True)
       if factor:
         for w in range(row_mask_in.shape[2]):
           mask = row_mask_in[worldid, ti, w] & row_mask_in[worldid, tj, w]
@@ -7268,7 +7304,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
             # The transposed operand sits in a tile one column wider: with an odd row stride the
             # threads of a warp read distinct shared-memory banks.
             R_jr = wp.tile_load(
-              ctx_hfactor_out[worldid],
+              hfactor,
               shape=(TILE_SIZE, TILE_SIZE),
               offset=(j, r),
               storage="register",
@@ -7282,7 +7318,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
               wp.tile_matmul(wp.tile_view(R_jr_wide, shape=(TILE_SIZE, TILE_SIZE), offset=(0, 0)), R_jr_t, S_ij, alpha=-1.0)
             else:
               R_ir = wp.tile_load(
-                ctx_hfactor_out[worldid],
+                hfactor,
                 shape=(TILE_SIZE, TILE_SIZE),
                 offset=(i, r),
                 storage="shared",
@@ -7290,7 +7326,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
                 aligned=True,
               )
               wp.tile_matmul(R_ir, R_jr_t, S_ij, alpha=-1.0)
-      y_i = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(i, 0), storage="shared", bounds_check=False)
+      y_i = wp.tile_load(rhs_work, shape=(TILE_SIZE, 1), offset=(i, 0), storage="shared", bounds_check=False)
       if ti == tj:
         if factor:
           wp.tile_cholesky_inplace(S_ij, fill_mode="upper")
@@ -7299,9 +7335,9 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         if factor:
           wp.tile_lower_solve_inplace(wp.tile_transpose(U_kk), wp.tile_transpose(S_ij))
         wp.tile_matmul(S_ij, y_k, y_i, alpha=-1.0)
-      wp.tile_store(rhs_work_out[worldid], y_i, offset=(i, 0), bounds_check=False)
+      wp.tile_store(rhs_work, y_i, offset=(i, 0), bounds_check=False)
       if factor:
-        wp.tile_store(ctx_hfactor_out[worldid], S_ij, offset=(i, j), bounds_check=False, aligned=True)
+        wp.tile_store(hfactor, S_ij, offset=(i, j), bounds_check=False, aligned=True)
 
   return kernel
 
@@ -7313,10 +7349,15 @@ def _cholesky_sparse_backward(
   vector_size: int,
   skip_noflip: bool = False,
   with_newton_decrement: bool = False,
+  pool: bool = False,
 ):
-  """Back substitution with factored sparse tiles (optionally computing Newton decrement)."""
+  """Back substitution with factored sparse tiles (optionally computing Newton decrement).
+
+  pool: the problems of PoolProblems (matrix_size, vector_size: the largest).
+  """
   SKIP_NOFLIP = skip_noflip
   WITH_NEWTON = with_newton_decrement
+  POOL = pool
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
   def kernel(
@@ -7329,6 +7370,7 @@ def _cholesky_sparse_backward(
     ctx_tile_is_diag_in: wp.array2d[int],
     state_changed_count_in: wp.array[int],
     ctx_hfactor_in: wp.array3d[float],
+    pool_in: PoolProblems,
     # Out:
     ctx_search_out: wp.array3d[float],
     ctx_search_dot_out: wp.array[float],
@@ -7340,21 +7382,37 @@ def _cholesky_sparse_backward(
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
         return
+    if wp.static(POOL):
+      w = pool_in.world[worldid]
+      size = pool_in.ntile[worldid] * wp.static(tile_size)
+      vbase = pool_in.vbase[worldid]
+      hfactor = _pool_view(ctx_hfactor_in[w], pool_in.base[worldid], size, size)
+      grad = _pool_view(ctx_grad_in[w], vbase, size, 1)
+      rhs_work = _pool_view(ctx_rhs_work_in[w], vbase, size, 1)
+      search = _pool_view(ctx_search_out[w], vbase, size, 1)
+      unit = pool_in.unit[worldid]
+    else:
+      size = matrix_size
+      hfactor = ctx_hfactor_in[worldid]
+      grad = ctx_grad_in[worldid]
+      rhs_work = ctx_rhs_work_in[worldid]
+      search = ctx_search_out[worldid]
+      unit = worldid
     sums = wp.static(
       create_blocked_cholesky_sparse_tiles_solve_func(tile_size, matrix_size, vector_size, with_newton_decrement, False)
     )(
-      ctx_hfactor_in[worldid],
-      ctx_grad_in[worldid],
-      ctx_rhs_work_in[worldid],
+      hfactor,
+      grad,
+      rhs_work,
       ctx_row_mask_in[worldid],
       ctx_col_mask_in[worldid],
       ctx_tile_is_diag_in[worldid],
-      matrix_size,
-      ctx_search_out[worldid],
+      size,
+      search,
     )
     if wp.static(WITH_NEWTON):
-      ctx_search_dot_out[worldid] = sums[0]
-      ctx_newton_decrement_out[worldid] = sums[1]
+      ctx_search_dot_out[unit] = sums[0]
+      ctx_newton_decrement_out[unit] = sums[1]
 
   return kernel
 
@@ -7379,24 +7437,35 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
   skip_noflip: bool = False,
   search_dot_out: Optional[wp.array[float]] = None,
   newton_decrement_out: Optional[wp.array[float]] = None,
+  pool: Optional[PoolProblems] = None,
+  pool_tile: int = 0,
 ):
-  """Left-looking multi-block 32x32 reverse sparse-tile Cholesky factorization and solve."""
+  """Left-looking multi-block 32x32 reverse sparse-tile Cholesky factorization and solve.
+
+  pool: the problems of PoolProblems instead of the worlds (done and the masks per problem; h is
+  hfactor, factored in place), with tiles of pool_tile.
+  """
   if quad_changed is None:
     quad_changed = d.nefc
   if state_changed is None:
     state_changed = quad_changed
-  ntiles = m.nv_pad // m.M_tile_size
-  col_k = _cholesky_sparse_column(m.M_tile_size, skip_unchanged, skip_noflip)
+  if pool is None:
+    tile_size, nproblem, ntiles, nv = m.M_tile_size, d.nworld, m.nv_pad // m.M_tile_size, m.nv
+    pool = PoolProblems()
+  else:
+    tile_size, nproblem, ntiles = pool_tile, done.shape[0], h_col_cnt.shape[1]
+    nv = ntiles * pool_tile
+  col_k = _cholesky_sparse_column(tile_size, skip_unchanged, skip_noflip, pool.world is not None)
   # Threadblocks that find no tile still cost a launch slot, so high nworld gets few per world.
-  max_groups = max(1, _CHOLESKY_MULTIBLOCK_THREADBLOCKS // d.nworld)
+  max_groups = max(1, _CHOLESKY_MULTIBLOCK_THREADBLOCKS // nproblem)
   for tk in range(ntiles, 0, -1):
     groups = 1 if tk == ntiles else min(tk, max_groups)
     # World is the last launch dimension so that threadblock 0 of every world is scheduled first:
     # its two tiles are the longest task of the launch.
     wp.launch_tiled(
       col_k,
-      dim=(groups, d.nworld),
-      inputs=[tk, groups, done, h, h_row_mask, h_tile_is_diag, h_col_list, h_col_cnt, quad_changed, state_changed],
+      dim=(groups, nproblem),
+      inputs=[tk, groups, done, h, h_row_mask, h_tile_is_diag, h_col_list, h_col_cnt, quad_changed, state_changed, pool],
       outputs=[hfactor, h_rhs_work],
       block_dim=128,
     )
@@ -7406,9 +7475,9 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
     search_dot_out = empty_f
     newton_decrement_out = empty_f
   wp.launch_tiled(
-    _cholesky_sparse_backward(m.M_tile_size, m.nv_pad, m.nv, skip_noflip, with_newton),
-    dim=d.nworld,
-    inputs=[done, rhs, h_rhs_work, h_row_mask, h_col_mask, h_tile_is_diag, state_changed, hfactor],
+    _cholesky_sparse_backward(tile_size, ntiles * tile_size, nv, skip_noflip, with_newton, pool.world is not None),
+    dim=nproblem,
+    inputs=[done, rhs, h_rhs_work, h_row_mask, h_col_mask, h_tile_is_diag, state_changed, hfactor, pool],
     outputs=[res_out, search_dot_out, newton_decrement_out],
     block_dim=128,
   )
