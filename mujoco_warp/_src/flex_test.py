@@ -6477,9 +6477,11 @@ class FlexContactParityTest(parameterized.TestCase):
       mjw.forward(m, d)
       self.assertEqual(int(d.nacon.numpy()[0]), 0)
 
-      # Enable collision bits at runtime without re-running put_model.
+      # Enable collision bits and static dispatch flags at runtime without re-running put_model.
       m.geom_contype.assign(np.ones(mjm.ngeom, dtype=np.int32))
       m.geom_conaffinity.assign(np.ones(mjm.ngeom, dtype=np.int32))
+      m.has_flex_geom_contact = True
+      m.has_flex_elem_geom_contact = True
       d.qacc.fill_(wp.inf)
       mjw.forward(m, d)
       self.assertEqual(int(d.nacon.numpy()[0]), ref_nacon)
@@ -6515,6 +6517,7 @@ class FlexContactParityTest(parameterized.TestCase):
     self.assertEqual(int(d_ff.nacon.numpy()[0]), 0)
     m_ff.flex_contype.assign(np.ones(m_ff.nflex, dtype=np.int32))
     m_ff.flex_conaffinity.assign(np.ones(m_ff.nflex, dtype=np.int32))
+    m_ff.has_flex_flex_contact = True
     d_ff.qacc.fill_(wp.inf)
     mjw.forward(m_ff, d_ff)
     self.assertEqual(int(d_ff.nacon.numpy()[0]), ref_ff_nacon)
@@ -6528,7 +6531,7 @@ class FlexContactParityTest(parameterized.TestCase):
         <worldbody>
           <geom type="plane" size="2 2 0.1"/>
           <flexcomp name="cube" type="grid" dim="3" count="8 8 2" spacing="0.04 0.04 0.04"
-                    pos="0 0 0.004" radius="0.01" mass="1.0">
+                    pos="0 0 0.004" radius="0.01" mass="1.0" dof="trilinear">
             <contact condim="3" selfcollide="none"/>
             <elasticity young="1e3"/>
           </flexcomp>

@@ -2275,7 +2275,8 @@ def _edge_clip(
   witness2 = mat43()
   dists = wp.vec4()
 
-  if nface1 < 3:
+  # nface1 == 0 denotes an unbounded plane face (only face1[0] is populated)
+  if nface1 != 0 and nface1 < 3:
     return 0, witness1, witness2, dists
 
   p0 = face2[0]

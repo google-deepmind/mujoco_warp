@@ -1879,9 +1879,10 @@ class Model:
     has_sdf_geom: whether the model contains SDF geoms
     has_flex_selfcollide: whether any flex has self-collision enabled
     has_flex_flex_collide: whether at least two flexes have dynamic BVHs
-    has_flex_geom_contact: whether any geom-flex pair can collide
-    has_flex_elem_geom_contact: whether any element-colliding geom-flex pair can collide
-    has_flex_flex_contact: whether any distinct flex-flex pair can collide
+    has_flex_geom_contact: whether any geom-flex pair can collide at put_model
+    has_flex_elem_geom_contact: whether any element-colliding geom-flex pair can collide at
+      put_model
+    has_flex_flex_contact: whether any distinct flex-flex pair can collide at put_model
     has_flex_rod_box: whether any 1D flex rod uses a box cross-section
     has_flex_snh: whether any flex uses 3D SNH elasticity
     has_non_simple_flex: whether any flex has non-simple vertex bodies
