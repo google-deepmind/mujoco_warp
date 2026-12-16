@@ -800,10 +800,11 @@ class CollisionTest(parameterized.TestCase):
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
     # Match the production pure BOX-BOX cache key to reuse the already-compiled kernel.
+    block_dim = types.BlockDim().convex_ccd
     warn_overflow = int(types.OverflowType.ALL)
-    kernel = collision_convex.ccd_kernel_builder(
-      35, 16, True, block_dim, warn_overflow, ((GeomType.BOX.value, GeomType.BOX.value, 0),), False
-    )
+    box = GeomType.BOX.value
+    pair_types = ((box, box, upper_trid_index(len(GeomType), box, box)),)
+    kernel = collision_convex.ccd_kernel_builder(35, 16, True, block_dim, warn_overflow, pair_types, False, False)
     collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
