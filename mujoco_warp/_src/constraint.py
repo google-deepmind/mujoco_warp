@@ -2260,8 +2260,32 @@ def _equality_flexstrain(is_sparse: bool, newton: bool, is_discrete: bool = Fals
   return kernel
 
 
+@wp.func
+def _creep_solparams(timestep: float, solref: wp.vec2, solimp: vec5) -> Tuple[wp.vec2, vec5]:
+  """Direct-format solref and flat solimp of an implicitfrictionloss row.
+
+  The row keeps the creep time (1 - d0) / (d0 * b), with b from the solref not clamped by refsafe,
+  and damps implicitly with b = 1 / h; it takes no implicit factor under the discrete integrator.
+  """
+  dmin = wp.clamp(solimp[0], types.MJ_MINIMP, types.MJ_MAXIMP)
+  dmax = wp.clamp(solimp[1], types.MJ_MINIMP, types.MJ_MAXIMP)
+  # impedance at zero violation, as in _contact_kbimp
+  imp = dmin
+  if dmin == dmax or solimp[2] <= types.MJ_MINVAL:
+    imp = 0.5 * (dmin + dmax)
+  b = float(0.0)
+  if solref[1] > 0.0:
+    b = 2.0 / wp.max(types.MJ_MINVAL, dmax * solref[0])
+  else:
+    b = -solref[1] / dmax
+  h = wp.max(types.MJ_MINVAL, timestep)
+  s = 1.0 / wp.max(types.MJ_MINVAL, h * b)
+  imp = wp.clamp(imp / (imp + s * (1.0 - imp)), types.MJ_MINIMP, types.MJ_MAXIMP)
+  return wp.vec2(0.0, -imp / h), vec5(imp, imp, solimp[2], solimp[3], solimp[4])
+
+
 @cache_kernel
-def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool = False):
+def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool = False, implicit_frictionloss: bool = False):
   # sparse Newton adds these rows to the Hessian diagonal directly, so they get no JTDAJ block
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
@@ -2381,18 +2405,21 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
     Jqvel = qvel_in[worldid, dofid]
 
     dof_invweight0_id = worldid % dof_invweight0.shape[0]
-    dof_solref_id = worldid % dof_solref.shape[0]
-    dof_solimp_id = worldid % dof_solimp.shape[0]
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    solref = dof_solref[worldid % dof_solref.shape[0], dofid]
+    solimp = dof_solimp[worldid % dof_solimp.shape[0], dofid]
+    if wp.static(implicit_frictionloss):
+      solref, solimp = _creep_solparams(timestep, solref, solimp)
     _efc_row(
       opt_disableflags,
       worldid,
-      opt_timestep[worldid % opt_timestep.shape[0]],
+      timestep,
       efcid,
       0.0,
       0.0,
       dof_invweight0[dof_invweight0_id, dofid],
-      dof_solref[dof_solref_id, dofid],
-      dof_solimp[dof_solimp_id, dofid],
+      solref,
+      solimp,
       0.0,
       Jqvel,
       dof_frictionloss[dof_frictionloss_id, dofid],
@@ -2414,7 +2441,9 @@ def _friction_dof(is_sparse: bool, is_discrete: bool = False, enable_sleep: bool
 
 
 @cache_kernel
-def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False):
+def _friction_tendon(
+  is_sparse: bool, newton: bool, is_discrete: bool = False, enable_sleep: bool = False, implicit_frictionloss: bool = False
+):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
@@ -2559,18 +2588,21 @@ def _friction_tendon(is_sparse: bool, newton: bool, is_discrete: bool = False, e
         efc_J_out[worldid, efcid, i] = 0.0
 
     tendon_invweight0_id = worldid % tendon_invweight0.shape[0]
-    tendon_solref_fri_id = worldid % tendon_solref_fri.shape[0]
-    tendon_solimp_fri_id = worldid % tendon_solimp_fri.shape[0]
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    solref = tendon_solref_fri[worldid % tendon_solref_fri.shape[0], tenid]
+    solimp = tendon_solimp_fri[worldid % tendon_solimp_fri.shape[0], tenid]
+    if wp.static(implicit_frictionloss):
+      solref, solimp = _creep_solparams(timestep, solref, solimp)
     _efc_row(
       opt_disableflags,
       worldid,
-      opt_timestep[worldid % opt_timestep.shape[0]],
+      timestep,
       efcid,
       0.0,
       0.0,
       tendon_invweight0[tendon_invweight0_id, tenid],
-      tendon_solref_fri[tendon_solref_fri_id, tenid],
-      tendon_solimp_fri[tendon_solimp_fri_id, tenid],
+      solref,
+      solimp,
       0.0,
       Jqvel,
       frictionloss,
@@ -6504,6 +6536,7 @@ def _make_rows(
   newton = m.opt.solver == types.SolverType.NEWTON
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+  implicit_frictionloss = bool(m.opt.enableflags & EnableBit.IMPLICITFRICTIONLOSS)
   # island order: the equality and friction rows' counts per island (MuJoCo's island_ne, island_nf)
   island_ne = d.island_ne if island_cursor is not None else None
   island_nf = d.island_nf if island_cursor is not None else None
@@ -6890,7 +6923,7 @@ def _make_rows(
 
     if contacts is not True and not (m.opt.disableflags & types.DisableBit.FRICTIONLOSS):
       wp.launch(
-        _friction_dof(m.is_sparse, is_discrete, enable_sleep),
+        _friction_dof(m.is_sparse, is_discrete and not implicit_frictionloss, enable_sleep, implicit_frictionloss),
         dim=(d.nworld, m.nv),
         inputs=[
           m.nv,
@@ -6932,7 +6965,7 @@ def _make_rows(
       )
 
       wp.launch(
-        _friction_tendon(m.is_sparse, newton, is_discrete, enable_sleep),
+        _friction_tendon(m.is_sparse, newton, is_discrete and not implicit_frictionloss, enable_sleep, implicit_frictionloss),
         dim=(d.nworld, m.ntendon),
         inputs=[
           m.nv,

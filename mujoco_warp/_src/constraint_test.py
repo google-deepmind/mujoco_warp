@@ -1883,6 +1883,70 @@ class ConstraintTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
+  @parameterized.product(
+    integrator=(mujoco.mjtIntegrator.mjINT_IMPLICITFAST, mujoco.mjtIntegrator.mjINT_DISCRETE), nworld=(1, 2)
+  )
+  def test_implicitfrictionloss(self, integrator, nworld):
+    """Implicitfrictionloss rows keep the creep time and damp with b = 1/h under each integrator."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="slide" type="slide" axis="1 0 0" frictionloss="1"/>
+            <geom size="0.1" mass="1"/>
+            <body>
+              <joint name="hinge" axis="0 1 0" frictionloss="1" solreffriction="0.002 1"/>
+              <geom size="0.1" pos="0.2 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed frictionloss="0.5" solreffriction="-1000 -50">
+            <joint joint="slide" coef="1"/>
+            <joint joint="hinge" coef="0.5"/>
+          </fixed>
+        </tendon>
+      </mujoco>
+      """,
+      qvel_noise=0.1,
+      overrides={"opt.integrator": integrator, "opt.enableflags": types.EnableBit.IMPLICITFRICTIONLOSS},
+      nworld=nworld,
+    )
+    if nworld == 2:
+      qvel = d.qvel.numpy()
+      qvel[1] = -2.0 * qvel[0]
+      d.qvel.assign(qvel)
+
+    d.efc.D.fill_(wp.inf)
+    d.efc.vel.fill_(wp.inf)
+    d.efc.aref.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    # creep time (1 - d0) / (d0 * b), b from the solref as given (hinge: below 2 * timestep)
+    h = mjm.opt.timestep
+    r0 = (1.0 - 0.9) / 0.9
+    creep = {
+      (types.ConstraintType.FRICTION_DOF, 0): r0 * 0.95 * 0.02 / 2.0,
+      (types.ConstraintType.FRICTION_DOF, 1): r0 * 0.95 * 0.002 / 2.0,
+      (types.ConstraintType.FRICTION_TENDON, 0): r0 * 0.95 / 50.0,
+    }
+    # constraint velocities from MuJoCo C, which builds the rows in the same order
+    vel = {(t, i): v for t, i, v in zip(mjd.efc_type, mjd.efc_id, mjd.efc_vel)}
+    efc_type, efc_id = d.efc.type.numpy(), d.efc.id.numpy()
+    efc_D, efc_aref = d.efc.D.numpy(), d.efc.aref.numpy()
+    nefc = d.nefc.numpy()
+    for w in range(nworld):
+      self.assertEqual(nefc[w], 3)
+      for i in range(3):
+        key = (efc_type[w, i], efc_id[w, i])
+        is_dof = key[0] == types.ConstraintType.FRICTION_DOF
+        invweight = mjm.dof_invweight0[key[1]] if is_dof else mjm.tendon_invweight0[key[1]]
+        _assert_eq(efc_D[w, i], h / (creep[key] * invweight), f"efc_D_{w}_{i}")
+        _assert_eq(efc_aref[w, i], -(1.0 - 3.0 * w) * vel[key] / h, f"efc_aref_{w}_{i}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(efc_aref[0, :3], efc_aref[1, :3]))
+
   @parameterized.parameters(1, 2)
   def test_regularize_constraint_ceiling(self, nworld):
     """Verifies that regularize_constraint clamps D within the impedance ceiling."""

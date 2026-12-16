@@ -1835,6 +1835,24 @@ class IOTest(parameterized.TestCase):
     self.assertTrue(m.opt.enableflags & types.EnableBit.PRIMALNOSLIP)
     self.assertEqual(m.opt.noslip_iterations, 1)
 
+  # TODO(team): remove once mujoco >= 4.2.0 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.0"),
+    "Requires MuJoCo >= 4.2.0",
+  )
+  def test_implicitfrictionloss_enableflag(self):
+    self.assertEqual(types.EnableBit.IMPLICITFRICTIONLOSS, mujoco.mjtEnableBit.mjENBL_IMPLICITFRICTIONLOSS)
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag implicitfrictionloss="enable"/>
+        </option>
+      </mujoco>
+      """
+    )
+    self.assertTrue(m.opt.enableflags & types.EnableBit.IMPLICITFRICTIONLOSS)
+
   def test_noslip_options(self):
     _, _, m, _ = test_data.fixture(
       xml="""
