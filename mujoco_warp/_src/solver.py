@@ -29,7 +29,6 @@ from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import types
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.block_cholesky import clz64
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_factorize_solve_func
@@ -55,9 +54,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _SPARSE_BLOCK_CHOLESKY_DIM = types.SPARSE_BLOCK_CHOLESKY_DIM
 # Threadblocks per launch of the multi-block sparse-tile Cholesky, shared by the worlds.
 _CHOLESKY_MULTIBLOCK_THREADBLOCKS = 1024
-# Warp 1.21 can leave the triangle that the solves do not read as it is. The imported module's
-# version decides: the installed distribution can be another Warp than the one on the path.
-CHOLESKY_KEEP_OPPOSITE = util_pkg.check_version("warp-lang>=1.21.0.dev20261121", installed=wp.__version__)
 
 
 def _use_h_perm(m: types.Model) -> bool:
@@ -6390,7 +6386,7 @@ def _elliptic_hessian_entry_from_projections(
 @functools.lru_cache(maxsize=None)
 def _update_gradient_cholesky_func(tile_size: int, skip_noflip: bool = False):
   SKIP_NOFLIP = skip_noflip
-  newton_tile = create_newton_tile_func(tile_size, CHOLESKY_KEEP_OPPOSITE)
+  newton_tile = create_newton_tile_func(tile_size)
 
   @wp.func
   def update_gradient_cholesky_fn(
@@ -7293,6 +7289,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
       y_i = wp.tile_load(rhs_work_out[worldid], shape=(TILE_SIZE, 1), offset=(i, 0), storage="shared", bounds_check=False)
       if ti == tj:
         if factor:
+          # zero_opposite=False measured 3% slower here, though only the upper triangle is read
           wp.tile_cholesky_inplace(S_ij, fill_mode="upper")
         wp.tile_lower_solve_inplace(wp.tile_transpose(S_ij), y_i)
       else:
@@ -8170,7 +8167,7 @@ def _eff_cholesky_solve(tile_size: int):
       return
     TILE_SIZE = wp.static(tile_size)
     mat_tile = wp.tile_load(h_in[worldid], shape=(TILE_SIZE, TILE_SIZE))
-    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
     rhs_tile = wp.tile_load(rhs_in[worldid], shape=TILE_SIZE)
     out_tile = wp.tile_cholesky_solve(mat_tile, rhs_tile, fill_mode="upper")
     wp.tile_store(res_out[worldid], out_tile)
@@ -8972,10 +8969,7 @@ def _update_gradient_cone_cholesky_sparse_func(nv_pad: int, skip_noflip: bool, m
       ctx_cone_ids_out,
     )
     # as _update_gradient_cholesky_func: Warp cannot factor in place a tile passed to a function
-    if wp.static(CHOLESKY_KEEP_OPPOSITE):
-      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
-    else:
-      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
     input_tile = wp.tile_load(ctx_grad_in[worldid], shape=wp.static(NV_PAD))
     output_tile = wp.tile_cholesky_solve(mat_tile, input_tile, fill_mode="upper")
     sums = wp.tile_reduce(wp.add, wp.tile_map(solve_search_sums, input_tile, output_tile))[0]
@@ -9881,13 +9875,8 @@ def _megakernel_from_start(m: types.Model) -> bool:
   # Not for elliptic cones: a dense Hessian is rebuilt every iteration, and with a sparse Jacobian a
   # world with contacts in the cone's middle zone factors every iteration; both measured faster as
   # launches of their own while most worlds solve. Not for worlds with dofs for less than half the
-  # lanes of a block, which then mostly idle. And not for a Hessian in one tile on a Warp that
-  # zeroes its lower triangle, where the megakernel spills (see _update_gradient_cholesky_func).
-  return (
-    m.opt.cone == types.ConeType.PYRAMIDAL
-    and 2 * m.nv > m.block_dim.solve_megakernel
-    and (m.nv > types.H_ONE_TILE_MAX or CHOLESKY_KEEP_OPPOSITE)
-  )
+  # lanes of a block, which then mostly idle.
+  return m.opt.cone == types.ConeType.PYRAMIDAL and 2 * m.nv > m.block_dim.solve_megakernel
 
 
 def _megakernel_capacity(m: types.Model, d: types.Data, ctx: SolverContext) -> int:

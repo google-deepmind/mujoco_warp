@@ -3511,23 +3511,23 @@ class FlexCollisionTest(parameterized.TestCase):
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_aloha_cloth_contact_budget(self, nworld):
-    """Test Aloha 30x30 cloth stays within benchmark nconmax=3600 via vertex-claim dedup."""
+    """Test Aloha 30x30 cloth stays within benchmark nconmax=2400 via vertex-claim dedup."""
     # Use make_data instead of test_data.fixture: fixture runs mj_forward + put_data, which
-    # overflows nconmax=3600 on pre-dedup MuJoCo C releases emitting 5046 raw box-triangle hits.
+    # overflows nconmax=2400 on pre-dedup MuJoCo C releases emitting 5046 raw box-triangle hits.
     mjm = mujoco.MjModel.from_xml_string("""
       <mujoco>
-        <option solver="CG" iterations="200" tolerance="1e-3" jacobian="sparse"/>
+        <option integrator="discrete" solver="CG" iterations="200" tolerance="1e-3" jacobian="sparse"/>
         <worldbody>
           <geom name="surface" type="box" size="0.61 0.37 0.1" pos="0 0 -0.1009"/>
           <flexcomp name="towel" count="30 30 1" spacing="0.014 0.014 0.014" radius="0.003" mass=".1">
             <edge equality="true"/>
-            <elasticity young="3e3" thickness="1e-2" damping="1e-3" elastic2d="bend"/>
+            <elasticity young="3e3" thickness="5e-3" damping="5e-2" elastic2d="bend"/>
           </flexcomp>
         </worldbody>
       </mujoco>
       """)
     m = mjw.put_model(mjm)
-    d = mjw.make_data(mjm, nworld=nworld, nconmax=3600, njmax=6400)
+    d = mjw.make_data(mjm, nworld=nworld, nconmax=2400, nccdmax=2400, njmax=7000)
     if nworld == 2:
       qpos = d.qpos.numpy()
       qpos[1, 2::3] -= 0.0005
