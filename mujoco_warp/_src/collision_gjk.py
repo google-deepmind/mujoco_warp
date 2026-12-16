@@ -20,6 +20,8 @@ import warp as wp
 
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import hillclimb_hull
+from mujoco_warp._src.collision_core import mesh_extrema_index
+from mujoco_warp._src.collision_core import mesh_outline_support
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import OverflowType
@@ -120,7 +122,7 @@ def _discrete_geoms(g1: int, g2: int) -> bool:
 
 
 @wp.func
-def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
+def _support(geom: Geom, geomtype: int, dir: wp.vec3, use_extrema: bool) -> SupportPoint:
   sp = SupportPoint()
   sp.cached_index = -1
   sp.vertex_index = -1
@@ -175,18 +177,36 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
           sp.point = vert
           sp.cached_index = geom.vertadr + i
       sp.vertex_index = sp.cached_index - geom.vertadr
+      if sp.cached_index >= 0:
+        sp.vertex_index = mesh_outline_support(geom, local_dir, sp.vertex_index)
+        sp.point = geom.vert[geom.vertadr + sp.vertex_index]
     else:
       numvert = geom.graph[geom.graphadr]
       vert_globalid = geom.graphadr + 2 + numvert
-      imax = wp.where(geom.index > -1, geom.index, 0)
-      max_dist = wp.dot(local_dir, geom.graphvert[geom.vertadr + imax])
+      if use_extrema:
+        # warm start: pick the better of cached vertex vs grid seed; cold start: grid seed
+        grid_idx = geom.extrema[geom.dataid, mesh_extrema_index(local_dir)]
+        imax = wp.where(geom.index >= 0, geom.index, grid_idx)
+        max_dist = wp.dot(local_dir, geom.graphvert[geom.vertadr + imax])
+        if grid_idx != imax:
+          seed_dist = wp.dot(local_dir, geom.graphvert[geom.vertadr + grid_idx])
+          if seed_dist > max_dist:
+            max_dist = seed_dist
+            imax = grid_idx
+      else:
+        imax = wp.where(geom.index > -1, geom.index, 0)
+        max_dist = wp.dot(local_dir, geom.graphvert[geom.vertadr + imax])
 
       # hillclimb until no change
       imax = hillclimb_hull(geom, local_dir, imax, max_dist)
 
       sp.cached_index = imax
-      sp.vertex_index = geom.graph[vert_globalid + imax]
-      sp.point = geom.graphvert[geom.vertadr + imax]
+      vertid = geom.graph[vert_globalid + imax]
+      sp.vertex_index = mesh_outline_support(geom, local_dir, vertid)
+      if sp.vertex_index == vertid:
+        sp.point = geom.graphvert[geom.vertadr + imax]
+      else:
+        sp.point = geom.vert[geom.vertadr + sp.vertex_index]
 
     sp.point = geom.rot @ sp.point + geom.pos
   elif geomtype == GeomType.HFIELD:
@@ -236,6 +256,11 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
 
 
 @wp.func
+def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
+  return _support(geom, geomtype, dir, True)
+
+
+@wp.func
 def _attach_face(pt: Polytope, idx: int, v1: int, v2: int, v3: int) -> float:
   # out of memory, returning 0 will force EPA to return early without contact
   if pt.nface == pt.face.shape[0]:
@@ -263,14 +288,22 @@ def _attach_face(pt: Polytope, idx: int, v1: int, v2: int, v3: int) -> float:
 
 @wp.func
 def _epa_support(
-  pt: Polytope, idx: int, geom1: Geom, geom2: Geom, geom1_type: int, geom2_type: int, dir: wp.vec3
+  # In:
+  pt: Polytope,
+  idx: int,
+  geom1: Geom,
+  geom2: Geom,
+  geom1_type: int,
+  geom2_type: int,
+  dir: wp.vec3,
+  use_extrema: bool,
 ) -> Tuple[int, int]:
-  sp = support(geom1, geom1_type, dir)
+  sp = _support(geom1, geom1_type, dir, use_extrema)
   pt.vert[2 * idx] = sp.point
   pt.vert_index[2 * idx] = sp.vertex_index
   index1 = sp.cached_index
 
-  sp = support(geom2, geom2_type, -dir)
+  sp = _support(geom2, geom2_type, -dir, use_extrema)
   pt.vert[2 * idx + 1] = sp.point
   pt.vert_index[2 * idx + 1] = sp.vertex_index
   index2 = sp.cached_index
@@ -639,6 +672,7 @@ def _gjk_support(
   simplex: mat43,
   n: int,
   is_discrete: bool,
+  use_extrema: bool,
 ) -> Tuple[SupportPoint, SupportPoint, wp.vec3]:
   """Returns the support points along -x_k, its direction tuned, and x_k along that direction."""
   dir_neg = x_k / x_norm
@@ -649,8 +683,8 @@ def _gjk_support(
     dir_neg = gjk_direction(x_k, x_norm, simplex, n)
     x_dir = x_norm * dir_neg
 
-  sp1 = support(geom1, geomtype1, -dir_neg)
-  sp2 = support(geom2, geomtype2, dir_neg)
+  sp1 = _support(geom1, geomtype1, -dir_neg, use_extrema)
+  sp2 = _support(geom2, geomtype2, dir_neg, use_extrema)
   return sp1, sp2, x_dir
 
 
@@ -667,6 +701,7 @@ def gjk(
   geomtype2: int,
   cutoff: float,
   is_discrete: bool,
+  use_extrema: bool,
 ) -> GJKResult:
   """Find distance within a tolerance between two geoms."""
   simplex = mat43()
@@ -699,7 +734,7 @@ def gjk(
 
     # compute the support point with direction tuning; the tests below read x_dir, x_k along the
     # direction searched in, since in float32 x_k's own direction can be off by more than the gap
-    sp1, sp2, x_dir = _gjk_support(geom1, geom2, geomtype1, geomtype2, x_k, xnorm, simplex, n, is_discrete)
+    sp1, sp2, x_dir = _gjk_support(geom1, geom2, geomtype1, geomtype2, x_k, xnorm, simplex, n, is_discrete, use_extrema)
     simplex1[n] = sp1.point
     geom1.index = sp1.cached_index
     simplex_index1[n] = sp1.vertex_index
@@ -781,8 +816,8 @@ def gjk(
 
   if xnorm > 0.0:
     dir = x_k / xnorm
-    sp1 = support(geom1, geomtype1, -dir)
-    sp2 = support(geom2, geomtype2, dir)
+    sp1 = _support(geom1, geomtype1, -dir, use_extrema)
+    sp2 = _support(geom2, geomtype2, dir, use_extrema)
     result.separated = wp.dot(x_k, sp1.point - sp2.point) > 0.0
 
   # if 3-simplex and not separated, then the origin is contained in the simplex
@@ -975,7 +1010,7 @@ def _add_edge(pt: Polytope, e1: int, e2: int) -> int:
 
 @wp.func
 def _epa_witness(
-  pt: Polytope, geom1: Geom, geom2: Geom, geomtype1: int, geomtype2: int, face_idx: int
+  pt: Polytope, geom1: Geom, geom2: Geom, geomtype1: int, geomtype2: int, face_idx: int, use_extrema: bool
 ) -> Tuple[wp.vec3, wp.vec3, float]:
   face = _get_face_verts(pt.face[face_idx])
   # compute affine coordinates for witness points on plane defined by face
@@ -1043,13 +1078,13 @@ def _epa_witness(
       margin = geom2.margin
       geom2.margin = 0.0
       geom2.size = wp.vec3(0.0, geom2.size[1], geom2.size[2])
-      sp = support(geom2, geomtype2, x2)
+      sp = _support(geom2, geomtype2, x2, use_extrema)
       x2 = sp.point - (0.5 * margin + radius) * n
       geom2.size[0] = radius
       geom2.margin = margin
     else:
       x2 = wp.normalize(x2)
-      sp = support(geom2, geomtype2, x2)
+      sp = _support(geom2, geomtype2, x2, use_extrema)
       x2 = sp.point
 
     coordinates2 = _tri_affine_coord(a, b, c, x2)
@@ -1087,6 +1122,7 @@ def _polytope2(
   geom2: Geom,
   geomtype1: int,
   geomtype2: int,
+  use_extrema: bool,
 ) -> Tuple[Polytope, GJKResult]:
   """Create polytope for EPA given a 1-simplex from GJK."""
   diff = simplex[1] - simplex[0]
@@ -1123,9 +1159,9 @@ def _polytope2(
   pt.vert_index[2] = simplex_index1[1]
   pt.vert_index[3] = simplex_index2[1]
 
-  _epa_support(pt, 2, geom1, geom2, geomtype1, geomtype2, d1 / wp.norm_l2(d1))
-  _epa_support(pt, 3, geom1, geom2, geomtype1, geomtype2, d2 / wp.norm_l2(d2))
-  _epa_support(pt, 4, geom1, geom2, geomtype1, geomtype2, d3 / wp.norm_l2(d3))
+  _epa_support(pt, 2, geom1, geom2, geomtype1, geomtype2, d1 / wp.norm_l2(d1), use_extrema)
+  _epa_support(pt, 3, geom1, geom2, geomtype1, geomtype2, d2 / wp.norm_l2(d2), use_extrema)
+  _epa_support(pt, 4, geom1, geom2, geomtype1, geomtype2, d3 / wp.norm_l2(d3), use_extrema)
 
   # build hexahedron
   if _attach_face(pt, 0, 0, 2, 3) < MIN_DIST2:
@@ -1181,6 +1217,7 @@ def _polytope3(
   geom2: Geom,
   geomtype1: int,
   geomtype2: int,
+  use_extrema: bool,
 ) -> Polytope:
   """Create polytope for EPA given a 2-simplex from GJK."""
   # set the polytope center
@@ -1208,8 +1245,8 @@ def _polytope3(
   pt.vert_index[4] = simplex_index1[2]
   pt.vert_index[5] = simplex_index2[2]
 
-  _epa_support(pt, 3, geom1, geom2, geomtype1, geomtype2, -n)
-  _epa_support(pt, 4, geom1, geom2, geomtype1, geomtype2, n)
+  _epa_support(pt, 3, geom1, geom2, geomtype1, geomtype2, -n, use_extrema)
+  _epa_support(pt, 4, geom1, geom2, geomtype1, geomtype2, n, use_extrema)
 
   v1 = simplex[0]
   v2 = simplex[1]
@@ -1384,6 +1421,7 @@ def _epa(
   geomtype2: int,
   is_discrete: bool,
   warn_overflow: bool,
+  use_extrema: bool,
   worldid: int,
   # Data out:
   overflow_out: wp.array[int],
@@ -1424,7 +1462,7 @@ def _epa(
     lower = wp.sqrt(lower2)
     wi = pt.nvert
     face_pr = pt.face_pr[idx]
-    i1, i2 = _epa_support(pt, wi, geom1, geom2, geomtype1, geomtype2, face_pr / lower)
+    i1, i2 = _epa_support(pt, wi, geom1, geom2, geomtype1, geomtype2, face_pr / lower, use_extrema)
     w = pt.vert[2 * wi] - pt.vert[2 * wi + 1]
     geom1.index = i1
     geom2.index = i2
@@ -1513,7 +1551,7 @@ def _epa(
 
   # return from valid face
   if idx > -1:
-    x1, x2, dist = _epa_witness(pt, geom1, geom2, geomtype1, geomtype2, idx)
+    x1, x2, dist = _epa_witness(pt, geom1, geom2, geomtype1, geomtype2, idx, use_extrema)
     return dist, x1, x2, idx
   return 0.0, wp.vec3(), wp.vec3(), -1
 
@@ -1533,33 +1571,43 @@ def _polygon_quad(polygon: wp.array[wp.vec3], npolygon: int) -> wp.vec4i:
   res = wp.vec4i(0, b, c, d)
   m = _area4(polygon[0], polygon[b], polygon[c], polygon[d])
   for a in range(npolygon):
-    while True:
-      m_next = _area4(polygon[a], polygon[b], polygon[c], polygon[(d + 1) % npolygon])
-      if m_next <= m:
-        break
-      m = m_next
-      d = (d + 1) % npolygon
-      res = wp.vec4i(a, b, c, d)
-      while True:
-        m_next = _area4(polygon[a], polygon[b], polygon[(c + 1) % npolygon], polygon[d])
-        if m_next <= m:
-          break
-        m = m_next
-        c = (c + 1) % npolygon
-        res = wp.vec4i(a, b, c, d)
-      while True:
-        m_next = _area4(polygon[a], polygon[(b + 1) % npolygon], polygon[c], polygon[d])
-        if m_next <= m:
-          break
-        m = m_next
-        b = (b + 1) % npolygon
-        res = wp.vec4i(a, b, c, d)
+    # keep a, b, c, d distinct and in cyclic order
     if b == a:
       b = (b + 1) % npolygon
       if c == b:
         c = (c + 1) % npolygon
         if d == c:
           d = (d + 1) % npolygon
+    while True:
+      d_next = (d + 1) % npolygon
+      if d_next == a:
+        break
+      m_next = _area4(polygon[a], polygon[b], polygon[c], polygon[d_next])
+      if m_next <= m:
+        break
+      m = m_next
+      d = d_next
+      res = wp.vec4i(a, b, c, d)
+      while True:
+        c_next = (c + 1) % npolygon
+        if c_next == d:
+          break
+        m_next = _area4(polygon[a], polygon[b], polygon[c_next], polygon[d])
+        if m_next <= m:
+          break
+        m = m_next
+        c = c_next
+        res = wp.vec4i(a, b, c, d)
+      while True:
+        b_next = (b + 1) % npolygon
+        if b_next == c:
+          break
+        m_next = _area4(polygon[a], polygon[b_next], polygon[c], polygon[d])
+        if m_next <= m:
+          break
+        m = m_next
+        b = b_next
+        res = wp.vec4i(a, b, c, d)
   return res
 
 
@@ -2592,31 +2640,56 @@ def multicontact_from_features(
   margin2 = wp.where(geomtype2 != GeomType.CAPSULE, 0.5 * geom2.margin, 0.0)
   margin = margin1 + margin2
 
-  # face1 is an edge or face2 is a plane; clip face1 against face2
-  if is_edge_contact_geom1 or geomtype2 == GeomType.PLANE:
+  flip = is_edge_contact_geom1 or geomtype2 == GeomType.PLANE
+  if flip:
+    # face1 is an edge or face2 is a plane; clip face1 against face2
     wit_dir = -n2[j]
     normal = wit_dir
-    nclipped, clipped1, clipped2, d = _polygon_clip(
-      plane_normal, plane_dist, face2, nface2, face1, nface1, n2[j], wit_dir, margin, polygon, clipped
-    )
-    # the faces were flipped in calling _polygon_clip so we need to flip them back
-    clipped_w1 = clipped2
-    clipped_w2 = clipped1
-  # face2 is an edge or face1 is a plane; clip face2 against face1
+    clip_face1 = face2
+    clip_nface1 = nface2
+    clip_face2 = face1
+    clip_nface2 = nface1
+    clip_n = n2[j]
   elif is_edge_contact_geom2 or geomtype1 == GeomType.PLANE:
+    # face2 is an edge or face1 is a plane; clip face2 against face1
     ind = wp.where(is_edge_contact_geom2, j, i)
     wit_dir = -n1[ind]
     normal = n1[ind]
-    nclipped, clipped_w1, clipped_w2, d = _polygon_clip(
-      plane_normal, plane_dist, face1, nface1, face2, nface2, n1[ind], wit_dir, margin, polygon, clipped
-    )
-  # face-face collision
+    clip_face1 = face1
+    clip_nface1 = nface1
+    clip_face2 = face2
+    clip_nface2 = nface2
+    clip_n = n1[ind]
   else:
+    # face-face collision
     wit_dir = n2[j]
     normal = -n2[j]
-    nclipped, clipped_w1, clipped_w2, d = _polygon_clip(
-      plane_normal, plane_dist, face1, nface1, face2, nface2, n1[i], wit_dir, margin, polygon, clipped
-    )
+    clip_face1 = face1
+    clip_nface1 = nface1
+    clip_face2 = face2
+    clip_nface2 = nface2
+    clip_n = n1[i]
+
+  nclipped, clipped1, clipped2, d = _polygon_clip(
+    plane_normal,
+    plane_dist,
+    clip_face1,
+    clip_nface1,
+    clip_face2,
+    clip_nface2,
+    clip_n,
+    wit_dir,
+    margin,
+    polygon,
+    clipped,
+  )
+  if flip:
+    # the faces were flipped in calling _polygon_clip so we need to flip them back
+    clipped_w1 = clipped2
+    clipped_w2 = clipped1
+  else:
+    clipped_w1 = clipped1
+    clipped_w2 = clipped2
 
   if nclipped < 1:
     return 1, witness1, witness2, dists
@@ -2691,7 +2764,15 @@ def multicontact(
 
 @wp.func
 def _inflate(
-  result: GJKResult, geom1: Geom, geom2: Geom, geomtype1: int, geomtype2: int, margin1: float, margin2: float
+  # In:
+  result: GJKResult,
+  geom1: Geom,
+  geom2: Geom,
+  geomtype1: int,
+  geomtype2: int,
+  margin1: float,
+  margin2: float,
+  use_extrema: bool,
 ) -> Tuple[float, wp.vec3, wp.vec3]:
   dist = result.dist
   x1 = result.x1
@@ -2707,7 +2788,7 @@ def _inflate(
 
     if is_side:
       n = wp.vec3(0.0, 0.0, 1.0)
-      sp = support(geom2, geomtype2, x2)
+      sp = _support(geom2, geomtype2, x2, use_extrema)
       x2 = sp.point - margin2 * n
 
       # height field prism vertices
@@ -2791,6 +2872,7 @@ def gjk_phase(
   geomtype2: int,
   x_1: wp.vec3,
   x_2: wp.vec3,
+  use_extrema: bool,
 ) -> Tuple[bool, float, int, wp.vec3, wp.vec3, GJKResult, Geom, Geom]:
   """Run GJK phase of CCD."""
   orig_margin1 = geom1.margin
@@ -2825,7 +2907,9 @@ def gjk_phase(
   if full_margin1 + full_margin2 > 0.0:
     is_discrete_shrunk = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
     cutoff += full_margin1 + full_margin2
-    result = gjk(tolerance, gjk_iterations, geom1, geom2, x_1, x_2, geomtype1, geomtype2, cutoff, is_discrete_shrunk)
+    result = gjk(
+      tolerance, gjk_iterations, geom1, geom2, x_1, x_2, geomtype1, geomtype2, cutoff, is_discrete_shrunk, use_extrema
+    )
     geom1.index = result.index1
     geom2.index = result.index2
 
@@ -2837,7 +2921,7 @@ def gjk_phase(
         geom2.margin = orig_margin2
         geom2.size = orig_size2
         return False, result.dist, 1, result.x1, result.x2, empty, geom1, geom2
-      dist, x1, x2 = _inflate(result, geom1, geom2, geomtype1, geomtype2, full_margin1, full_margin2)
+      dist, x1, x2 = _inflate(result, geom1, geom2, geomtype1, geomtype2, full_margin1, full_margin2, use_extrema)
       geom1.margin = orig_margin1
       geom1.size = orig_size1
       geom2.margin = orig_margin2
@@ -2852,7 +2936,7 @@ def gjk_phase(
     cutoff -= full_margin1 + full_margin2
 
   is_discrete = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
-  result = gjk(tolerance, gjk_iterations, geom1, geom2, x_1, x_2, geomtype1, geomtype2, cutoff, is_discrete)
+  result = gjk(tolerance, gjk_iterations, geom1, geom2, x_1, x_2, geomtype1, geomtype2, cutoff, is_discrete, use_extrema)
   geom1.index = result.index1
   geom2.index = result.index2
 
@@ -2880,6 +2964,7 @@ def epa_phase(
   face_norm2: wp.array[float],
   horizon: wp.array[int],
   warn_overflow: bool,
+  use_extrema: bool,
   worldid: int,
   # Data out:
   overflow_out: wp.array[int],
@@ -2908,6 +2993,7 @@ def epa_phase(
       geom2,
       geomtype1,
       geomtype2,
+      use_extrema,
     )
     if pt.status == -1:
       result.simplex = new_result.simplex
@@ -2947,6 +3033,7 @@ def epa_phase(
       geom2,
       geomtype1,
       geomtype2,
+      use_extrema,
     )
 
   # origin on boundary (objects are not considered penetrating)
@@ -2955,7 +3042,18 @@ def epa_phase(
 
   is_discrete = _discrete_geoms(geomtype1, geomtype2) and (geom1.margin == 0.0 and geom2.margin == 0.0)
   dist, x1, x2, idx = _epa(
-    tolerance, epa_iterations, pt, geom1, geom2, geomtype1, geomtype2, is_discrete, warn_overflow, worldid, overflow_out
+    tolerance,
+    epa_iterations,
+    pt,
+    geom1,
+    geom2,
+    geomtype1,
+    geomtype2,
+    is_discrete,
+    warn_overflow,
+    use_extrema,
+    worldid,
+    overflow_out,
   )
   if idx == -1:
     return FLOAT_MAX, 0, wp.vec3(), wp.vec3(), -1
@@ -2992,7 +3090,7 @@ def ccd(
 ) -> Tuple[float, int, wp.vec3, wp.vec3, int]:
   """General convex collision detection via GJK/EPA."""
   needs_epa, dist, ncontact, x1, x2, result, geom1, geom2 = gjk_phase(
-    tolerance, cutoff, gjk_iterations, geom1, geom2, geomtype1, geomtype2, x_1, x_2
+    tolerance, cutoff, gjk_iterations, geom1, geom2, geomtype1, geomtype2, x_1, x_2, True
   )
   if not needs_epa:
     idx = -1
@@ -3014,6 +3112,7 @@ def ccd(
     face_norm2,
     horizon,
     warn_overflow,
+    True,
     worldid,
     overflow_out,
   )

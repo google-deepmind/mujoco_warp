@@ -23,7 +23,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_continuous as cc
 from mujoco_warp._src import ipc
-from mujoco_warp._src import passive
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import OverflowType
 
@@ -530,7 +529,6 @@ class IpcTest(parameterized.TestCase):
             <geom size="0.02" mass="0.1"/>
             <flexcomp name="cloth" type="grid" count="2 2 1" spacing="0.04 0.04 1" radius="0.004" mass="0.05">
               <pin id="0"/>
-              <contact passive="true"/>
               <elasticity young="1e3"/>
             </flexcomp>
           </body>
@@ -538,9 +536,7 @@ class IpcTest(parameterized.TestCase):
       </mujoco>
       """
     )
-    self.assertTrue(passive.flex_passive_contact(m_hinge))
     m_hinge.opt.enableflags |= mjw.EnableBit.IPC
-    self.assertFalse(passive.flex_passive_contact(m_hinge))
     with self.assertRaisesRegex(ValueError, "IPC mode: flex has free vertices under a jointed body"):
       mjw.forward(m_hinge, d_hinge)
 
@@ -566,6 +562,50 @@ class IpcTest(parameterized.TestCase):
       ValueError, "IPC mode: flex is pinned to a body whose chain moves on a joint that is not a slide"
     ):
       mjw.forward(m_pin_hinge, d_pin_hinge)
+
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if util_pkg.check_version("mujoco>=4.1.1"):
+      # Interpolated 2D shell cages and flex adhesion are rejected at put_model and on toggle.
+      for xml, msg in (
+        (
+          """
+          <mujoco>
+            <option integrator="discrete"/>
+            <worldbody>
+              <flexcomp name="shell" type="ellipsoid" count="5 5 5" cellcount="2 2 2"
+                        spacing="0.04 0.04 0.04" dof="trilinear">
+                <elasticity young="1e4" poisson="0.3" elastic2d="both" thickness="0.01"/>
+                <contact selfcollide="auto"/>
+              </flexcomp>
+            </worldbody>
+          </mujoco>
+          """,
+          "IPC mode: interpolated 2D flexes are not supported",
+        ),
+        (
+          """
+          <mujoco>
+            <option integrator="discrete"/>
+            <worldbody>
+              <flexcomp name="tape" count="2 2 1" spacing="0.04 0.04 1" radius="0.004" mass="0.05">
+                <elasticity young="1e3"/>
+                <contact adhesion="100" gap="0.005"/>
+              </flexcomp>
+            </worldbody>
+          </mujoco>
+          """,
+          "IPC mode: flex adhesion is not supported",
+        ),
+      ):
+        mjm_u = mujoco.MjModel.from_xml_string(xml)
+        m_u = mjw.put_model(mjm_u)
+        d_u = mjw.make_data(mjm_u)
+        m_u.opt.enableflags |= mjw.EnableBit.IPC
+        with self.assertRaisesRegex(NotImplementedError, msg):
+          mjw.forward(m_u, d_u)
+        mjm_u.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_IPC
+        with self.assertRaisesRegex(NotImplementedError, msg):
+          mjw.put_model(mjm_u)
 
   @parameterized.parameters(1, 2)
   def test_native_rows_excluded_for_ipc_pairs(self, nworld):
@@ -1165,61 +1205,6 @@ class IpcTest(parameterized.TestCase):
       self.assertGreater(worst[w], -0.05)
     if nworld == 2:
       self.assertFalse(np.allclose(d.qpos.numpy()[0], d.qpos.numpy()[1]))
-
-  @parameterized.parameters(1, 2)
-  def test_flag_overrides_passive_contact(self, nworld):
-    """Verifies that flag ipc=enable overrides flex passive contact."""
-    _, _, m_true, d_true = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" solver="CG" iterations="400">
-          <flag ipc="enable"/>
-        </option>
-        <worldbody>
-          <flexcomp name="cloth" type="grid" count="5 5 1" spacing=".04 .04 1" radius=".004" mass=".1" pos="0 0 .2">
-            <contact passive="true"/>
-            <pin id="0 4 20 24"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-    )
-    _, _, m_false, d_false = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" solver="CG" iterations="400">
-          <flag ipc="enable"/>
-        </option>
-        <worldbody>
-          <flexcomp name="cloth" type="grid" count="5 5 1" spacing=".04 .04 1" radius=".004" mass=".1" pos="0 0 .2">
-            <contact passive="false"/>
-            <pin id="0 4 20 24"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-    )
-    self.assertFalse(passive.flex_passive_contact(m_true))
-    if nworld == 2:
-      qpos = d_true.qpos.numpy()
-      qpos[1] += 0.01
-      d_true.qpos.assign(qpos)
-      d_false.qpos.assign(qpos)
-
-    with wp.ScopedCapture() as cap_t:
-      mjw.step(m_true, d_true)
-    with wp.ScopedCapture() as cap_f:
-      mjw.step(m_false, d_false)
-    for _ in range(20):
-      wp.capture_launch(cap_t.graph)
-      wp.capture_launch(cap_f.graph)
-
-    self.assertFalse(np.isnan(d_true.qpos.numpy()).any())
-    np.testing.assert_allclose(d_true.qpos.numpy(), d_false.qpos.numpy(), atol=1e-6)
-    if nworld == 2:
-      self.assertFalse(np.allclose(d_true.qpos.numpy()[0], d_true.qpos.numpy()[1]))
 
   @parameterized.parameters(1, 2)
   def test_articulated_kinetic_in_flex_matches_tree(self, nworld):
@@ -2251,7 +2236,7 @@ class IpcTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     solver_name=("CG", "Newton"),
     nworld=(1, 2),
@@ -2304,7 +2289,7 @@ class IpcTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_ipc_friction_flex_flex_and_seed_lambda_parity(self, nworld):
     """Verifies flex-flex and flex-geom friction and seed_lambda partitioning match MuJoCo C."""
@@ -2358,7 +2343,7 @@ class IpcTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_ipc_friction_priority_mixing(self, nworld):
     """Verifies priority-based condim and friction mixing in IPC matches MuJoCo C."""
@@ -2395,10 +2380,10 @@ class IpcTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.flexvert_xpos.numpy()[0], d.flexvert_xpos.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_ipc_dynamic_toggle(self, nworld):
-    """Verifies toggling EnableBit.IPC switches cleanly between IPC and passive flex contact."""
+    """Verifies toggling EnableBit.IPC switches cleanly between IPC and standard flex contact."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -2408,7 +2393,7 @@ class IpcTest(parameterized.TestCase):
         <worldbody>
           <geom name="floor" type="plane" size="2 2 0.1"/>
           <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1" radius="0.004" mass="0.09" pos="0 0 0.0045">
-            <contact passive="true" selfcollide="none"/>
+            <contact selfcollide="none"/>
             <elasticity young="1e3" poisson="0.3" thickness="1e-3" elastic2d="both"/>
           </flexcomp>
         </worldbody>
@@ -2427,7 +2412,7 @@ class IpcTest(parameterized.TestCase):
       wp.capture_launch(capture_on.graph)
     np.testing.assert_allclose(d.flexvert_xpos.numpy()[0], mjd.flexvert_xpos, atol=2e-3)
 
-    # Toggle IPC off: passive flex contact takes over
+    # Toggle IPC off: standard flex contact takes over
     mjm.opt.enableflags &= ~int(mujoco.mjtEnableBit.mjENBL_IPC)
     m.opt.enableflags &= ~int(mjw.EnableBit.IPC)
     with wp.ScopedCapture() as capture_off:

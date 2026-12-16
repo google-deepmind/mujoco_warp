@@ -74,11 +74,20 @@ def _hfield_filter(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
   mesh_hulledge_vert: wp.array[vec12],
   mesh_hulledge_id: wp.array[wp.vec4i],
+  mesh_polynum: wp.array[int],
+  mesh_polyadr: wp.array[int],
+  mesh_polyvertadr: wp.array[int],
+  mesh_polyvertnum: wp.array[int],
+  mesh_polyvert: wp.array[int],
+  mesh_polymapadr: wp.array[int],
+  mesh_polymapnum: wp.array[int],
+  mesh_polymap: wp.array[int],
   hfield_size: wp.array[wp.vec4],
   mesh_graphvert: wp.array[wp.vec3],
   # Data in:
@@ -133,11 +142,20 @@ def _hfield_filter(
     mesh_vertnum,
     mesh_graphadr,
     mesh_hullvertadr,
+    mesh_extrema,
     mesh_vert,
     mesh_graph,
     mesh_hullblk,
     mesh_hulledge_vert,
     mesh_hulledge_id,
+    mesh_polynum,
+    mesh_polyadr,
+    mesh_polyvertadr,
+    mesh_polyvertnum,
+    mesh_polyvert,
+    mesh_polymapadr,
+    mesh_polymapnum,
+    mesh_polymap,
     mesh_graphvert,
     geom_xpos_in,
     geom_xquat_in,
@@ -204,6 +222,7 @@ def ccd_hfield_kernel_builder(
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
@@ -293,11 +312,20 @@ def ccd_hfield_kernel_builder(
       mesh_vertnum,
       mesh_graphadr,
       mesh_hullvertadr,
+      mesh_extrema,
       mesh_vert,
       mesh_graph,
       mesh_hullblk,
       mesh_hulledge_vert,
       mesh_hulledge_id,
+      mesh_polynum,
+      mesh_polyadr,
+      mesh_polyvertadr,
+      mesh_polyvertnum,
+      mesh_polyvert,
+      mesh_polymapadr,
+      mesh_polymapnum,
+      mesh_polymap,
       hfield_size,
       mesh_graphvert,
       geom_xpos_in,
@@ -353,6 +381,7 @@ def ccd_hfield_kernel_builder(
       mesh_vertnum,
       mesh_graphadr,
       mesh_hullvertadr,
+      mesh_extrema,
       mesh_vert,
       mesh_graph,
       mesh_hullblk,
@@ -801,6 +830,23 @@ def _ccd_mode(m: Model, d: Data, convex_types: tuple[tuple[int, int, int], ...])
   return use_packed, use_split
 
 
+def should_use_mesh_extrema(hullvert_p75: int, hullvert_max: int, is_cuda: bool, arch: int) -> bool:
+  """Returns whether to enable compile-time mesh_extrema seeding in CCD kernels.
+
+  Seeding reduces hill-climbing iterations across all hull sizes, but on CUDA sm < 100
+  it adds local-memory spill inside the register-capped CCD kernel (~200 B/thread for
+  MESH-MESH), regressing small-hull models. On sm >= 100 the local stack delta is zero
+  and seeding wins down to 16-vertex hulls; CPU has no register-spill penalty.
+  """
+  if hullvert_max <= 0:
+    return False
+  if not is_cuda:
+    return True
+  if arch >= 100:
+    return hullvert_max >= 16
+  return hullvert_p75 >= 32
+
+
 @cache_kernel
 def _ccd_overflow_reporter(warn: bool):
   """Build a CCD overflow reporter with compile-time warning elimination."""
@@ -952,6 +998,7 @@ def _ccd_contact_evaluator(
   use_multiccd: bool,
   nccd_counter_slot: int,
   warn_overflow: int,
+  enable_extrema: bool = True,
 ):
   """Build the contact evaluator for one convex geom type pair."""
   report_ccd_overflow = _ccd_overflow_reporter(bool(warn_overflow & OverflowType.CCD))
@@ -1046,6 +1093,7 @@ def _ccd_contact_evaluator(
       wp.static(geomtype2),
       geom1.pos,
       geom2.pos,
+      wp.static(bool(enable_extrema)),
     )
 
     row = int(-1)
@@ -1073,6 +1121,7 @@ def _ccd_contact_evaluator(
         epa_norm2_in[row],
         epa_horizon_in[row],
         wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
+        wp.static(bool(enable_extrema)),
         worldid,
         overflow_out,
       )
@@ -1193,12 +1242,22 @@ def ccd_kernel_builder(
   warn_overflow: int,
   pair_types: tuple[tuple[int, int, int], ...],
   packed: bool,
+  enable_extrema: bool = True,
 ):
   """Kernel builder for non-heightfield CCD collisions (no hfield args)."""
   assert packed or len(pair_types) == 1
   geomtype1, geomtype2, geomgeomid = pair_types[0]
   evaluators = tuple(
-    _ccd_contact_evaluator(g1, g2, gjk_iterations, epa_iterations, use_multiccd, 0 if packed else bucket, warn_overflow)
+    _ccd_contact_evaluator(
+      g1,
+      g2,
+      gjk_iterations,
+      epa_iterations,
+      use_multiccd,
+      0 if packed else bucket,
+      warn_overflow,
+      enable_extrema and (g1 == GeomType.MESH or g2 == GeomType.MESH),
+    )
     for g1, g2, bucket in pair_types
   )
 
@@ -1230,6 +1289,7 @@ def ccd_kernel_builder(
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
@@ -1355,6 +1415,7 @@ def ccd_kernel_builder(
             mesh_vertnum,
             mesh_graphadr,
             mesh_hullvertadr,
+            mesh_extrema,
             mesh_vert,
             mesh_graph,
             mesh_hullblk,
@@ -1455,6 +1516,7 @@ def _gjk_pair_evaluator(
   gjk_iterations: int,
   pair_multiccd: bool,
   warn_overflow: int,
+  enable_extrema: bool = True,
 ):
   """Build the Stage 1 GJK evaluator for one convex geom type pair."""
   report_ccd_overflow = _ccd_overflow_reporter(bool(warn_overflow & OverflowType.CCD))
@@ -1477,12 +1539,20 @@ def _gjk_pair_evaluator(
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
     mesh_hulledge_vert: wp.array[vec12],
     mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
     pair_dim: wp.array[int],
     pair_solref: wp.array2d[wp.vec2],
     pair_solreffriction: wp.array2d[wp.vec2],
@@ -1540,11 +1610,20 @@ def _gjk_pair_evaluator(
       mesh_vertnum,
       mesh_graphadr,
       mesh_hullvertadr,
+      mesh_extrema,
       mesh_vert,
       mesh_graph,
       mesh_hullblk,
       mesh_hulledge_vert,
       mesh_hulledge_id,
+      mesh_polynum,
+      mesh_polyadr,
+      mesh_polyvertadr,
+      mesh_polyvertnum,
+      mesh_polyvert,
+      mesh_polymapadr,
+      mesh_polymapnum,
+      mesh_polymap,
       mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
@@ -1559,11 +1638,20 @@ def _gjk_pair_evaluator(
       mesh_vertnum,
       mesh_graphadr,
       mesh_hullvertadr,
+      mesh_extrema,
       mesh_vert,
       mesh_graph,
       mesh_hullblk,
       mesh_hulledge_vert,
       mesh_hulledge_id,
+      mesh_polynum,
+      mesh_polyadr,
+      mesh_polyvertadr,
+      mesh_polyvertnum,
+      mesh_polyvert,
+      mesh_polymapadr,
+      mesh_polymapnum,
+      mesh_polymap,
       mesh_graphvert,
       geom_xpos_in,
       geom_xquat_in,
@@ -1593,6 +1681,7 @@ def _gjk_pair_evaluator(
       wp.static(geomtype2),
       geom1.pos,
       geom2.pos,
+      wp.static(bool(enable_extrema)),
     )
 
     needs_stage2 = needs_epa
@@ -1600,12 +1689,10 @@ def _gjk_pair_evaluator(
       if not needs_epa and (dist < gap or is_collision_sensor) and dist < 0.0 and gjk_result.dim > 0:
         has_poly = True
         if wp.static(geomtype1 == GeomType.MESH):
-          dataid1 = geom_dataid[worldid % geom_dataid.shape[0], geoms[0]]
-          if dataid1 < 0 or mesh_polyadr[dataid1] < 0:
+          if geom1.mesh_polyadr < 0:
             has_poly = False
         if wp.static(geomtype2 == GeomType.MESH):
-          dataid2 = geom_dataid[worldid % geom_dataid.shape[0], geoms[1]]
-          if dataid2 < 0 or mesh_polyadr[dataid2] < 0:
+          if geom2.mesh_polyadr < 0:
             has_poly = False
         if has_poly:
           needs_stage2 = True
@@ -1703,12 +1790,20 @@ def _gjk_kernel_builder(
   warn_overflow: int,
   pair_types: tuple[tuple[int, int, int], ...],
   packed: bool,
+  enable_extrema: bool = True,
 ):
   """Stage 1 kernel builder: GJK-only + shallow contact write + SoA queue compaction."""
   assert packed or len(pair_types) == 1
   geomtype1, geomtype2, geomgeomid = pair_types[0]
   evaluators = tuple(
-    _gjk_pair_evaluator(g1, g2, gjk_iterations, _pair_uses_multiccd(g1, g2, use_multiccd), warn_overflow)
+    _gjk_pair_evaluator(
+      g1,
+      g2,
+      gjk_iterations,
+      _pair_uses_multiccd(g1, g2, use_multiccd),
+      warn_overflow,
+      enable_extrema and (g1 == GeomType.MESH or g2 == GeomType.MESH),
+    )
     for g1, g2, _ in pair_types
   )
 
@@ -1739,12 +1834,20 @@ def _gjk_kernel_builder(
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
     mesh_hulledge_vert: wp.array[vec12],
     mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
     pair_dim: wp.array[int],
     pair_solref: wp.array2d[wp.vec2],
     pair_solreffriction: wp.array2d[wp.vec2],
@@ -1856,12 +1959,20 @@ def _gjk_kernel_builder(
             mesh_vertnum,
             mesh_graphadr,
             mesh_hullvertadr,
+            mesh_extrema,
             mesh_vert,
             mesh_graph,
             mesh_hullblk,
             mesh_hulledge_vert,
             mesh_hulledge_id,
+            mesh_polynum,
             mesh_polyadr,
+            mesh_polyvertadr,
+            mesh_polyvertnum,
+            mesh_polyvert,
+            mesh_polymapadr,
+            mesh_polymapnum,
+            mesh_polymap,
             pair_dim,
             pair_solref,
             pair_solreffriction,
@@ -1919,6 +2030,7 @@ def _epa_pair_evaluator(
   epa_iterations: int,
   pair_multiccd: bool,
   warn_overflow: int,
+  enable_extrema: bool = True,
 ):
   """Build the Stage 2 EPA + MultiCCD evaluator for one convex geom type pair."""
 
@@ -1942,6 +2054,7 @@ def _epa_pair_evaluator(
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
@@ -2062,6 +2175,7 @@ def _epa_pair_evaluator(
       mesh_vertnum,
       mesh_graphadr,
       mesh_hullvertadr,
+      mesh_extrema,
       mesh_vert,
       mesh_graph,
       mesh_hullblk,
@@ -2120,6 +2234,7 @@ def _epa_pair_evaluator(
         epa_norm2_in[slot],
         epa_horizon_in[slot],
         wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
+        wp.static(bool(enable_extrema)),
         worldid,
         overflow_out,
       )
@@ -2220,10 +2335,18 @@ def _epa_kernel_builder(
   block_dim: int,
   warn_overflow: int,
   pair_types: tuple[tuple[int, int, int], ...],
+  enable_extrema: bool = True,
 ):
   """Stage 2 kernel builder: Compacted EPA + MultiCCD with per-thread scratch reuse."""
   evaluators = tuple(
-    _epa_pair_evaluator(g1, g2, epa_iterations, _pair_uses_multiccd(g1, g2, use_multiccd), warn_overflow)
+    _epa_pair_evaluator(
+      g1,
+      g2,
+      epa_iterations,
+      _pair_uses_multiccd(g1, g2, use_multiccd),
+      warn_overflow,
+      enable_extrema and (g1 == GeomType.MESH or g2 == GeomType.MESH),
+    )
     for g1, g2, _ in pair_types
   )
 
@@ -2253,6 +2376,7 @@ def _epa_kernel_builder(
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
@@ -2366,6 +2490,7 @@ def _epa_kernel_builder(
             mesh_vertnum,
             mesh_graphadr,
             mesh_hullvertadr,
+            mesh_extrema,
             mesh_vert,
             mesh_graph,
             mesh_hullblk,
@@ -2715,6 +2840,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
           m.mesh_vertnum,
           m.mesh_graphadr,
           m.mesh_hullvertadr,
+          m.mesh_extrema,
           m.mesh_vert,
           m.mesh_graph,
           m.mesh_hullblk,
@@ -2783,12 +2909,15 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   if not convex_types:
     return
 
+  device = d.ncollision.device
+  use_extrema = should_use_mesh_extrema(m.mesh_hullvert_p75, m.mesh_hullvert_max, device.is_cuda, device.arch)
+
   if use_packed:
     # Zero on every call because ctx is reused across steps; bucket_offsets holds
     # per-bucket counts, then exclusive-scan write cursors, then final CSR offsets
     # after scatter advances each cursor to its end.
     ctx.bucket_offsets.zero_()
-    pack_block_dim = 1 if d.ncollision.device.is_cpu else _PACK_BLOCK_DIM
+    pack_block_dim = 1 if device.is_cpu else _PACK_BLOCK_DIM
     num_blocks = (d.naconmax + pack_block_dim - 1) // pack_block_dim
     assert all(0 <= bucket < 64 for _, _, bucket in convex_types)
     eligible = wp.uint64(sum(1 << bucket for _, _, bucket in convex_types))
@@ -2816,6 +2945,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
 
   if use_split:
     ctx.nepa.zero_()
+    split_use_extrema = use_extrema and any(g1 == GeomType.MESH or g2 == GeomType.MESH for g1, g2, _ in convex_types)
     gjk_k = _gjk_kernel_builder(
       m.opt.ccd_iterations,
       use_multiccd,
@@ -2823,8 +2953,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       int(m.opt.warn_overflow),
       convex_types,
       use_packed,
+      split_use_extrema,
     )
-    gjk_grid = ccd_grid_size(gjk_k, d.naconmax, d.ncollision.device)
+    gjk_grid = ccd_grid_size(gjk_k, d.naconmax, device)
     if use_packed:
       gjk_grid = ((gjk_grid + m.block_dim.convex_ccd - 1) // m.block_dim.convex_ccd) * m.block_dim.convex_ccd
     wp.launch(
@@ -2850,12 +2981,20 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         m.mesh_vertnum,
         m.mesh_graphadr,
         m.mesh_hullvertadr,
+        m.mesh_extrema,
         m.mesh_vert,
         m.mesh_graph,
         m.mesh_hullblk,
         m.mesh_hulledge_vert,
         m.mesh_hulledge_id,
+        m.mesh_polynum,
         m.mesh_polyadr,
+        m.mesh_polyvertadr,
+        m.mesh_polyvertnum,
+        m.mesh_polyvert,
+        m.mesh_polymapadr,
+        m.mesh_polymapnum,
+        m.mesh_polymap,
         m.pair_dim,
         m.pair_solref,
         m.pair_solreffriction,
@@ -2915,8 +3054,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       m.block_dim.convex_ccd,
       int(m.opt.warn_overflow),
       convex_types,
+      split_use_extrema,
     )
-    epa_grid = min(ccd_grid_size(epa_k, d.naccdmax, d.ncollision.device), ctx.epa_vert.shape[0])
+    epa_grid = min(ccd_grid_size(epa_k, d.naccdmax, device), ctx.epa_vert.shape[0])
     wp.launch(
       epa_k,
       dim=epa_grid,
@@ -2939,6 +3079,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         m.mesh_vertnum,
         m.mesh_graphadr,
         m.mesh_hullvertadr,
+        m.mesh_extrema,
         m.mesh_vert,
         m.mesh_graph,
         m.mesh_hullblk,
@@ -3024,6 +3165,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   # 1-stage fused path: single packed launch when use_packed, else direct per-pair-type launch
   launch_batches = (convex_types,) if use_packed else tuple((pt,) for pt in convex_types)
   for pair_types in launch_batches:
+    pair_has_mesh = any(g1 == GeomType.MESH or g2 == GeomType.MESH for g1, g2, _ in pair_types)
     ccd_k = ccd_kernel_builder(
       m.opt.ccd_iterations,
       epa_iterations,
@@ -3032,8 +3174,9 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
       int(m.opt.warn_overflow),
       pair_types,
       use_packed,
+      use_extrema and pair_has_mesh,
     )
-    ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
+    ccd_grid = ccd_grid_size(ccd_k, d.naconmax, device)
     if use_packed:
       ccd_grid = ((ccd_grid + m.block_dim.convex_ccd - 1) // m.block_dim.convex_ccd) * m.block_dim.convex_ccd
     if ctx.epa_vert.shape[0] < d.naccdmax:
@@ -3063,6 +3206,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         m.mesh_vertnum,
         m.mesh_graphadr,
         m.mesh_hullvertadr,
+        m.mesh_extrema,
         m.mesh_vert,
         m.mesh_graph,
         m.mesh_hullblk,
