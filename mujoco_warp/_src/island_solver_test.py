@@ -1606,11 +1606,12 @@ class IslandSolverTest(parameterized.TestCase):
     # the same solve up to the order of atomic sums
     np.testing.assert_allclose(results[0], results[1], rtol=1e-5, atol=1e-6)
 
-  @parameterized.parameters((53, False), (53, True), (54, False))
-  def test_max_nv(self, max_nv, sleep):
-    """Models of more than island.MAX_NV DOFs keep the world solver, sleeping or not."""
+  @parameterized.parameters((53, False, "elliptic"), (53, True, "elliptic"), (54, False, "elliptic"), (53, False, "pyramidal"))
+  def test_max_nv(self, max_nv, sleep, cone):
+    """Models of more than island.MAX_NV DOFs with elliptic cones keep the world solver."""
     self.enterContext(mock.patch.object(island, "MAX_NV", max_nv))
-    option = '<option jacobian="sparse"><flag sleep="enable"/></option>' if sleep else '<option jacobian="sparse"/>'
+    flag = '<flag sleep="enable"/>' if sleep else ""
+    option = f'<option jacobian="sparse" cone="{cone}">{flag}</option>'
     _, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -1624,7 +1625,7 @@ class IslandSolverTest(parameterized.TestCase):
       </mujoco>
       """
     )
-    islands = m.nv <= max_nv
+    islands = m.nv <= max_nv or cone == "pyramidal"
     self.assertEqual(island.island_rows(m), islands)
     # make_data and put_data allocate the island buffers only for models that take island rows
     self.assertEqual(d.island_groups.group_nv.shape[0] > 0, islands)
