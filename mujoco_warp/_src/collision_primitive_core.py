@@ -3838,16 +3838,16 @@ def _tri_closest_with_normal(
   v: wp.mat33,
   e: wp.mat33,
   e2: wp.vec3,
-  nu: wp.vec3,
+  nunit: wp.vec3,
   h: float,
 ) -> wp.vec3:
-  """Closest point on triangle v to x using validated unit normal nu and plane height h."""
-  xp = x - h * nu
+  """Closest point on triangle v to x using validated unit normal nunit and plane height h."""
+  xp = x - h * nunit
   inside = bool(True)
   best_d2 = float(0.0)
   best_pt = xp
   for k in range(3):
-    en = wp.cross(e[k], nu)
+    en = wp.cross(e[k], nunit)
     rel = xp - v[k]
     if wp.dot(en, rel) > 0.0:
       s = wp.clamp(wp.dot(e[k], rel) / e2[k], 0.0, 1.0)

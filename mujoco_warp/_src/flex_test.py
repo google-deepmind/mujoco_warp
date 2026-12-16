@@ -112,17 +112,17 @@ def _has_c_1d_elem_analytic() -> bool:
 @functools.cache
 def _has_c_tri_tri() -> bool:
   """Returns True when linked MuJoCo C uses analytic 2D triangle-triangle narrowphase."""
-  # Parallel edge over face: analytic returns the clipped midpoint y=0.025, whereas GJK/EPA
-  # returns an arbitrary endpoint or vertex on [0, 0.05].
+  # Parallel identical triangles: analytic returns the overlap centroid (1/30, 1/30),
+  # whereas GJK/EPA returns a vertex at (0, 0).
   mjm = mujoco.MjModel.from_xml_string("""
     <mujoco>
       <worldbody>
-        <flexcomp name="a" type="direct" dim="2" radius="0.004" mass="1"
-                  point="0 0 0  0.1 0 0  0.05 0.1 0" element="0 1 2">
+        <flexcomp name="a" type="direct" radius="0.01" mass="0.5"
+                  point="0 0 0  0.1 0 0  0 0.1 0" element="0 1 2">
           <contact selfcollide="none"/>
         </flexcomp>
-        <flexcomp name="b" type="direct" dim="2" radius="0.004" mass="1"
-                  point="0.05 -0.05 0.003  0.05 0.05 0.003  0.05 0 0.08" element="0 1 2">
+        <flexcomp name="b" type="direct" radius="0.01" mass="0.5"
+                  point="0 0 0.015  0.1 0 0.015  0 0.1 0.015" element="0 1 2">
           <contact selfcollide="none"/>
         </flexcomp>
       </worldbody>
@@ -130,7 +130,11 @@ def _has_c_tri_tri() -> bool:
   """)
   mjd = mujoco.MjData(mjm)
   _run_c_flex_collision(mjm, mjd)
-  has_analytic = mjd.ncon == 1 and abs(float(mjd.contact[0].pos[1]) - 0.025) < 1e-4
+  has_analytic = (
+    mjd.ncon == 1
+    and abs(float(mjd.contact[0].pos[0]) - 0.1 / 3.0) < 1e-4
+    and abs(float(mjd.contact[0].pos[1]) - 0.1 / 3.0) < 1e-4
+  )
   if util_pkg.check_version("mujoco>=4.2.0"):
     assert has_analytic, "Expected MuJoCo >= 4.2.0 to use analytic 2D triangle-triangle narrowphase"
   return has_analytic
@@ -5937,7 +5941,11 @@ class FlexContactParityTest(parameterized.TestCase):
     for w in range(nworld):
       w_contacts = self._get_sorted_contacts(d, d.nacon.numpy()[0], world_idx=w, is_warp=True)
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
-      self._assert_contact_parity(w_contacts, m_contacts)
+      # TODO(team): remove once mujoco >= 4.2.0 is required (older wheels use GJK/EPA for tri-tri).
+      if _has_c_tri_tri():
+        self._assert_contact_parity(w_contacts, m_contacts)
+      else:
+        np.testing.assert_allclose([c["dist"] for c in w_contacts], [c["dist"] for c in m_contacts], atol=1e-5)
 
   @parameterized.parameters(1, 2)
   def test_contact_flex_flex_tet(self, nworld):
@@ -6261,7 +6269,11 @@ class FlexContactParityTest(parameterized.TestCase):
     for w in range(nworld):
       w_contacts = self._get_sorted_contacts(d, d.nacon.numpy()[0], world_idx=w, is_warp=True)
       m_contacts = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
-      self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
+      # TODO(team): remove once mujoco >= 4.2.0 is required (older wheels use GJK/EPA for tri-tri).
+      if _has_c_tri_tri():
+        self._assert_contact_parity(w_contacts, m_contacts, atol=1e-4)
+      else:
+        np.testing.assert_allclose([c["dist"] for c in w_contacts], [c["dist"] for c in m_contacts], atol=1e-4)
 
   @parameterized.parameters(1, 2)
   def test_contact_cloth_pinned_to_geom_body_parity(self, nworld):

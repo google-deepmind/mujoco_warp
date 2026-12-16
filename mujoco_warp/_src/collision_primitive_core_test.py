@@ -2087,7 +2087,7 @@ def tri_closest_with_normal_kernel(
   v0: wp.vec3,
   v1: wp.vec3,
   v2: wp.vec3,
-  nu: wp.vec3,
+  nunit: wp.vec3,
   # Out:
   pts_out: wp.array[wp.vec3],
 ):
@@ -2102,8 +2102,8 @@ def tri_closest_with_normal_kernel(
   e[2] = v0 - v2
   e2 = wp.vec3(wp.dot(e[0], e[0]), wp.dot(e[1], e[1]), wp.dot(e[2], e[2]))
   x = queries[i]
-  h = wp.dot(x - v0, nu)
-  pts_out[i] = collision_primitive_core._tri_closest_with_normal(x, v, e, e2, nu, h)
+  h = wp.dot(x - v0, nunit)
+  pts_out[i] = collision_primitive_core._tri_closest_with_normal(x, v, e, e2, nunit, h)
 
 
 class TriangleTriangleTest(parameterized.TestCase):
