@@ -2158,11 +2158,12 @@ def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: t
   two warps. The dense kernels are launched only where the model's trees allow their groups.
   """
   kinds = []
-  # a group with dense rows is whole trees of at most dense_width DOFs in all
+  # a group with dense rows is whole trees of at most width DOFs in all
+  width = island.dense_width(m)
   if m.island_tree_nv_min <= _ONCHIP_SMALL_NV:
     kinds.append((_ONCHIP_SMALL_NV, False, 0))
-  if island.dense_width(m) > _ONCHIP_SMALL_NV:
-    kinds.append((_TILE, False, _ONCHIP_SMALL_NV))
+  if width > _ONCHIP_SMALL_NV:
+    kinds.append((width, False, _ONCHIP_SMALL_NV))
   kinds.append((_TILE, True, 0))
   if m.nv > _TILE:
     # (no group has more DOFs than the model)

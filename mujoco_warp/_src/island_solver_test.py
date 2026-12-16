@@ -1478,7 +1478,7 @@ class IslandSolverTest(parameterized.TestCase):
         small, tile, wide = island_solver._ONCHIP_SMALL_NV, island_solver._TILE, island_solver._ONE_TILE_NV
         self.assertEqual(
           [call.args[4:] for call in kind.call_args_list],
-          [(small, False, 0), (tile, False, small), (tile, True, 0), (wide, True, 0)],
+          [(small, False, 0), (island.dense_width(m), False, small), (tile, True, 0), (wide, True, 0)],
         )
       nefc = d.nefc.numpy()
       force, state = d.efc.force.numpy(), d.efc.state.numpy()
@@ -1522,7 +1522,7 @@ class IslandSolverTest(parameterized.TestCase):
 
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
   def test_onchip_groups_kernels(self):
-    """The dense kernels are launched only for group sizes that the model's trees allow."""
+    """The dense kernels are launched for, and sized by, the groups the model's trees allow."""
     boxes = "".join(f'<body pos="{i} 0 .05"><freejoint/><geom type="box" size=".05 .05 .05"/></body>' for i in range(9))
     hinges = "".join(
       f'<body pos=".1 0 0"><joint axis="0 {i % 2} {1 - i % 2}"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>'
@@ -1535,7 +1535,8 @@ class IslandSolverTest(parameterized.TestCase):
     small, tile, wide = island_solver._ONCHIP_SMALL_NV, island_solver._TILE, island_solver._ONE_TILE_NV
     for bodies, expected in (
       (boxes, [(small, False, 0), (tile, True, 0), (wide, True, 0)]),
-      (chains, [(tile, False, small), (tile, True, 0), (wide, True, 0)]),
+      # (sized by the chains' 20 DOFs)
+      (chains, [(20, False, small), (tile, True, 0), (wide, True, 0)]),
     ):
       _, _, m, d = test_data.fixture(
         xml=f'<mujoco><worldbody><geom type="plane" size="10 10 .1"/>{bodies}</worldbody></mujoco>',
