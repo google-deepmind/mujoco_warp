@@ -2291,16 +2291,33 @@ class SmoothTest(parameterized.TestCase):
   def test_factor_solve_i_sparse_store_factor(self, nworld):
     """Shared-memory sparse factor_solve_i matches CPU reference and respects store_factor."""
 
-    def chain(n):
-      return '<body pos="0 0 .05"><joint axis="0 1 0"/><geom size=".02"/>' * n + "</body>" * n
+    def chain(depth: int, indent: int) -> str:
+      lines = []
+      for i in range(depth):
+        pad = " " * (indent + 2 * i)
+        lines.append(f'{pad}<body pos="0 0 .05">')
+        lines.append(f'{pad}  <joint axis="0 1 0"/>')
+        lines.append(f'{pad}  <geom size=".02"/>')
+      for i in reversed(range(depth)):
+        lines.append(f"{' ' * (indent + 2 * i)}</body>")
+      return "\n".join(lines)
 
+    branches = "\n".join(chain(8, 12) for _ in range(9))
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option><flag contact="disable"/></option>
-        <default><joint armature="1"/></default>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint armature="1"/>
+        </default>
         <worldbody>
-          <body><freejoint/><geom size=".1"/>{chain(8) * 9}</body>
+          <body>
+            <freejoint/>
+            <geom size=".1"/>
+{branches}
+          </body>
         </worldbody>
       </mujoco>
       """,
@@ -2358,13 +2375,28 @@ class SmoothTest(parameterized.TestCase):
 
   def test_factor_solve_i_sparse_chain_fallback(self):
     """Thin sparse chains fall back to _factor_i_sparse + _solve_LD_sparse and match CPU."""
-    chain = '<body pos="0 0 .05"><joint axis="0 1 0"/><geom size=".02"/>' * 70 + "</body>" * 70
+    depth = 70
+    lines = []
+    for i in range(depth):
+      pad = " " * (10 + 2 * i)
+      lines.append(f'{pad}<body pos="0 0 .05">')
+      lines.append(f'{pad}  <joint axis="0 1 0"/>')
+      lines.append(f'{pad}  <geom size=".02"/>')
+    for i in reversed(range(depth)):
+      lines.append(f"{' ' * (10 + 2 * i)}</body>")
+    chain = "\n".join(lines)
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option><flag contact="disable"/></option>
-        <default><joint armature="1"/></default>
-        <worldbody>{chain}</worldbody>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint armature="1"/>
+        </default>
+        <worldbody>
+{chain}
+        </worldbody>
       </mujoco>
       """,
       qpos_noise=0.1,
