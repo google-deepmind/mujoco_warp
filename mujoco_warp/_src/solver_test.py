@@ -5403,8 +5403,9 @@ class SolverSleepTest(parameterized.TestCase):
     d.efc.force.fill_(wp.inf)
     solver.solve(m, d, ctx)
     np.testing.assert_array_equal(d.qacc.numpy(), qacc)
+    force_partial = d.efc.force.numpy()
     for w, n in enumerate(d.nefc.numpy()):
-      np.testing.assert_array_equal(d.efc.force.numpy()[w, :n], force[w, :n])
+      np.testing.assert_array_equal(force_partial[w, :n], force[w, :n])
     np.testing.assert_array_equal(d.solver_niter.numpy(), niter)
 
     # with no tile marked, every column keeps its factor and H is not read
