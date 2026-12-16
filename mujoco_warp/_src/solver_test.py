@@ -860,7 +860,7 @@ class SolverTest(parameterized.TestCase):
       self.assertLess(nr, nrv)
       self.assertLess(nrv, d.nefc.numpy().max())
     self.assertTrue(solver._megakernel_onchip(m, d))
-    self.assertEqual(solver._onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
+    self.assertEqual(solver.onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
     if cone == ConeType.ELLIPTIC:
       # contacts in the middle zone of their cone, which add rows to the Hessian: with the small

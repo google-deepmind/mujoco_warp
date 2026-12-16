@@ -17,9 +17,11 @@
 make_constraint writes an island's rows contiguously. Groups of up to island.dense_width(m) DOFs
 store their Jacobian as dense rows (group-local columns); other groups keep sparse rows. A group's
 DOFs are gathered into tile-aligned rows, and its inertia and Hessian are dense blocks of
-_TILE x _TILE tiles in a per-world pool, solved by a block of the group megakernels. Every island
-is solved with its own step size and convergence test, as MuJoCo's island solver does. Kernels run
-over the work that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
+_TILE x _TILE tiles in a per-world pool, solved by a block of the group megakernels. Where
+_onchip_groups allows, the groups of up to _ONE_TILE_NV DOFs are instead solved from the Jacobian
+by solver.solve_megakernel_onchip, in registers and shared memory. Every island is solved with
+its own step size and convergence test, as MuJoCo's island solver does. Kernels run over the work
+that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
 """
 
 import functools
@@ -50,6 +52,9 @@ from mujoco_warp._src.solver import jtdaj_upper_add
 from mujoco_warp._src.solver import jtdaj_upper_nblock
 from mujoco_warp._src.solver import linesearch_iterative_kernel_func
 from mujoco_warp._src.solver import newton_converged
+from mujoco_warp._src.solver import onchip_block_dim
+from mujoco_warp._src.solver import onchip_row_budget
+from mujoco_warp._src.solver import solve_megakernel_onchip
 from mujoco_warp._src.support import mul_m_indices
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.warp_util import cache_kernel
@@ -150,7 +155,11 @@ def _in_list_3(ntile: int, ndof: int) -> int:
 
 
 @cache_kernel
-def _group_layout(ntree: int, blocked_rows: int, chunk: int):
+def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: bool = False):
+  # onchip: the groups of up to _ONE_TILE_NV DOFs are solved on-chip, so a world without blocked
+  # groups skips H's assembly. In a world with one, their DOFs have no pool row (_dofs), and the
+  # assembly skips their entries.
+  ONCHIP = onchip
   # a chunk of trees or groups at a time in shared memory: larger models take more passes
   K = min(ntree, chunk)
   NCH = (ntree + K - 1) // K
@@ -321,7 +330,8 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int):
       nrow += wp.tile_sum(rows)[0]
       tile_sync()
     if lane == 0:
-      world_done_out[worldid] = False
+      # (the flag skips a world's rows in H's assembly)
+      world_done_out[worldid] = wp.static(ONCHIP) and n3 == 0
       # the row of the DOFs outside the groups (see _dofs)
       iqacc_out[worldid, iqacc_out.shape[1] - 1] = 0.0
       search_out[worldid, iqacc_out.shape[1] - 1, 0] = 0.0
@@ -378,13 +388,16 @@ def _row_dot(width: int):
 
 
 @cache_kernel
-def _init_rows(width: int, evaluate: bool):
+def _init_rows(width: int, evaluate: bool, skip_onchip: bool = False):
   """width: of the dense rows.
 
   evaluate: also the force and state of the row (pyramidal cones, whose rows are independent;
   _rows evaluates those of elliptic cones).
+  skip_onchip: not the rows of groups of up to _ONE_TILE_NV DOFs, which are solved on-chip from
+  the Jacobian.
   """
   EVALUATE = evaluate
+  SKIP_ONCHIP = skip_onchip
   ROW = constraint_row(False)
   row_dot = _row_dot(width)
 
@@ -408,6 +421,7 @@ def _init_rows(width: int, evaluate: bool):
     efc_frictionloss_in: wp.array2d[float],
     efc_island_in: wp.array2d[int],
     # In:
+    group_nv_in: wp.array2d[int],
     island_dense_in: wp.array2d[wp.vec4i],
     vbase_in: wp.array2d[int],
     dof2row_in: wp.array2d[int],
@@ -431,6 +445,9 @@ def _init_rows(width: int, evaluate: bool):
       # sleeping groups have no rows in the pool
       if done_in[worldid, islandid]:
         continue
+      if wp.static(SKIP_ONCHIP):
+        if not _blocked(group_nv_in[worldid, islandid]):
+          continue
       block = island_dense_in[worldid, islandid]
       # sparse rows find their DOFs' rows through dof2row
       vbase = int(0)
@@ -489,6 +506,7 @@ def _pool_seed(
   island_nv_in: wp.array2d[int],
   # In:
   nblock: int,
+  glist: int,
   group_count_in: wp.array[int],
   group_list_in: wp.array2d[int],
   row2dof_in: wp.array2d[int],
@@ -501,14 +519,16 @@ def _pool_seed(
 ):
   """Each group's block of M in the H pool, with quadratic DOF friction rows' D on the diagonal.
 
+  The groups of list glist: all of them, or the blocked ones where the others are solved on-chip.
+
   DOF friction rows have no JTDAJ block (as in _update_gradient_init_h_sparse).
   """
   bid, lane = wp.tid()
   nthread = wp.block_dim()
-  for e in range(bid, group_count_in[0], nblock):
-    worldid = group_list_in[0, e] // ntree
-    g = group_list_in[0, e] % ntree
-    # groups with dense rows: _dense_rows_h assembles H from M
+  for e in range(bid, group_count_in[glist], nblock):
+    worldid = group_list_in[glist, e] // ntree
+    g = group_list_in[glist, e] % ntree
+    # groups with dense rows: _dense_rows_h assembles H from M, unless they are solved on-chip
     if group_dense_in[worldid, g][0] > 0:
       continue
     n = island_nv_in[worldid, g]
@@ -1165,13 +1185,18 @@ def _dof_row(
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
   nrow: int,
+  in_pool: bool,
   # Out:
   row2dof_out: wp.array2d[int],
   dof2row_out: wp.array2d[int],
   dof_poolrow_out: wp.array2d[int],
   dof_local_out: wp.array2d[int],
 ) -> int:
-  """A DOF's aligned row (-1 outside the awake groups), pool row (first tile column) and index."""
+  """A DOF's aligned row (-1 outside the awake groups), pool row (first tile column) and index.
+
+  in_pool: the DOF's group has its H in the pool; else the pool row stays -1, and the sparse H
+  assembly skips the group's entries.
+  """
   row = int(-1)
   poolrow = int(-1)
   local = int(-1)
@@ -1180,7 +1205,8 @@ def _dof_row(
     if ntile > 0:
       local = map_dof2idof_in[worldid, dofid] - group_idofadr_in[worldid, g]
       row = vbase_in[worldid, g] + local
-      poolrow = _TILE * (tilebase_in[worldid, g] + (local // _TILE) * ntile) + local % _TILE
+      if in_pool:
+        poolrow = _TILE * (tilebase_in[worldid, g] + (local // _TILE) * ntile) + local % _TILE
       row2dof_out[worldid, row] = dofid
   # a row of a group can have nonzeros on a sleeping tree's DOFs, which are in no group: they map
   # to the last row, where the start point and the search stay zero
@@ -1204,9 +1230,11 @@ def _dofs(
   qacc0_in: wp.array2d[float],
   dof_group_in: wp.array2d[int],
   group_idofadr_in: wp.array2d[int],
+  group_nv_in: wp.array2d[int],
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
+  onchip: bool,
   # Data out:
   qacc_out: wp.array2d[float],
   qfrc_constraint_out: wp.array2d[float],
@@ -1226,6 +1254,10 @@ def _dofs(
   """
   worldid, dofid = wp.tid()
   g = dof_group_in[worldid, dofid]
+  # (groups solved on-chip have no H in the pool: only the blocked ones are left there)
+  in_pool = True
+  if onchip and g >= 0:
+    in_pool = _blocked(group_nv_in[worldid, g])
   row = _dof_row(
     map_dof2idof_in,
     worldid,
@@ -1236,6 +1268,7 @@ def _dofs(
     ntile_in,
     vbase_in,
     iqacc_out.shape[1],
+    in_pool,
     row2dof_out,
     dof2row_out,
     dof_poolrow_out,
@@ -1330,7 +1363,7 @@ def _nblock(d: types.Data, per_sm: int = 1) -> int:
   return max(1, min(ngroup_max, wp.get_device().sm_count * _BLOCKS_PER_SM * per_sm))
 
 
-def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool = False):
   """H = M (identity on padding) for the groups with sparse rows."""
   wp.launch_tiled(
     _pool_seed,
@@ -1352,6 +1385,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
       d.dof_frictionadr,
       g.group_nv,
       _nblock(d),
+      3 if onchip else 0,
       ctx.group_count,
       ctx.group_list,
       ctx.row2dof,
@@ -1365,10 +1399,11 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
   )
 
 
-def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool = False):
   """H = M + J'DJ over the quadratic rows at the start point.
 
   The megakernel adds the contacts in the cone's middle zone of an elliptic model when it factors.
+  onchip: only the blocked groups; the others are solved on-chip.
   """
 
   def sparse_h():
@@ -1434,9 +1469,10 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
       block_dim=_GROUP_BLOCK_DIM,
     )
 
-  _seed_pool(m, d, ctx, g)
+  _seed_pool(m, d, ctx, g, onchip)
   sparse_h()
-  dense_h()
+  if not onchip:
+    dense_h()
 
 
 def _launch_rows(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
@@ -1499,6 +1535,7 @@ def _megakernel(
   elliptic: bool,
   max_condim: int,
   rhs: bool = False,
+  blocked_only: bool = False,
 ):
   """A group's solve in one block, from the rows and H at the start point.
 
@@ -1510,8 +1547,10 @@ def _megakernel(
   elliptic: H holds the quadratic rows; the contacts in the cone's middle zone are added to what is
   factored (as solver._incremental_elliptic).
   rhs: only the first round's direction, for the gradient in grad_out (solve_hessian).
+  blocked_only: of the wide groups only the blocked ones; the others are solved on-chip.
   """
   WIDE = wide
+  BLOCKED_ONLY = blocked_only
   RHS = rhs
   STAGE = MEGAKERNEL_STAGE_ROWS
   # every lane stages an entry of a row: the tile assignments of a block are collective
@@ -1543,7 +1582,8 @@ def _megakernel(
   BLOCKED = blocked_rows > 0
   ITERATE = iterate
   if wide:
-    newton48 = _tile_newton(_ONE_TILE_NV, 2)
+    if not blocked_only:
+      newton48 = _tile_newton(_ONE_TILE_NV, 2)
     if BLOCKED:
       # elliptic cones: H and the cone contacts are in the factor's place
       factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(
@@ -1629,7 +1669,9 @@ def _megakernel(
     slot, lane = wp.tid()
     lanes = wp.block_dim()
     nunit = group_count_in[1]
-    if wp.static(WIDE):
+    if wp.static(BLOCKED_ONLY):
+      nunit = group_count_in[3]
+    elif wp.static(WIDE):
       nunit = group_count_in[2] + group_count_in[3]
     else:
       stage_rows = wp.tile_zeros(shape=(wp.static(STAGE), wp.static(STAGE_W)), dtype=float, storage="shared")
@@ -1642,7 +1684,9 @@ def _megakernel(
         # read again in the loop: a loop-invariant index keeps every array's row address in a
         # register across the iterations (see solver._solve_megakernel)
         u = int(0)
-        if wp.static(WIDE):
+        if wp.static(BLOCKED_ONLY):
+          u = group_list_in[3, p]
+        elif wp.static(WIDE):
           if p < group_count_in[2]:
             u = group_list_in[2, p]
           else:
@@ -1959,39 +2003,40 @@ def _megakernel(
               else:
                 sums = wp.static(full)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
             elif wp.static(BLOCKED):
-              if n <= _ONE_TILE_NV:
-                if wp.static(ELLIPTIC):
-                  sums = wp.static(cone48)(
-                    opt_impratio_invsqrt,
-                    contact_friction_in,
-                    contact_dim_in,
-                    contact_efc_address_in,
-                    efc_id_in,
-                    efc_J_rownnz_in,
-                    efc_J_rowadr_in,
-                    efc_J_colind_in,
-                    efc_J_in,
-                    efc_D_in,
-                    efc_state_out,
-                    dof2row_in,
-                    row_jaref_out,
-                    worldid,
-                    row0,
-                    nrow,
-                    block,
-                    vbase,
-                    n,
-                    lane,
-                    ncone,
-                    H_out[worldid],
-                    hrow0,
-                    grad_out[worldid],
-                    cone_rows_out,
-                    search_out[worldid],
-                  )
-                else:
-                  sums = wp.static(newton48)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
-              else:
+              if wp.static(not BLOCKED_ONLY):
+                if n <= _ONE_TILE_NV:
+                  if wp.static(ELLIPTIC):
+                    sums = wp.static(cone48)(
+                      opt_impratio_invsqrt,
+                      contact_friction_in,
+                      contact_dim_in,
+                      contact_efc_address_in,
+                      efc_id_in,
+                      efc_J_rownnz_in,
+                      efc_J_rowadr_in,
+                      efc_J_colind_in,
+                      efc_J_in,
+                      efc_D_in,
+                      efc_state_out,
+                      dof2row_in,
+                      row_jaref_out,
+                      worldid,
+                      row0,
+                      nrow,
+                      block,
+                      vbase,
+                      n,
+                      lane,
+                      ncone,
+                      H_out[worldid],
+                      hrow0,
+                      grad_out[worldid],
+                      cone_rows_out,
+                      search_out[worldid],
+                    )
+                  else:
+                    sums = wp.static(newton48)(H_out[worldid], hrow0, grad_out[worldid], vbase, search_out[worldid])
+              if n > _ONE_TILE_NV:
                 R = ntile * _TILE
                 # with the augmented row
                 size = (n + BS) // BS * BS
@@ -2131,8 +2176,116 @@ def _megakernel(
   return kernel
 
 
+def _onchip_groups(m: types.Model, d: types.Data) -> bool:
+  """Whether the groups of up to _ONE_TILE_NV DOFs are solved on-chip, as worlds are on the tier."""
+  return (
+    d.qacc.device.is_cuda
+    and m.opt.cone == types.ConeType.PYRAMIDAL
+    and m.opt.iterations > 0
+    # a row can hold the DOFs of sleeping trees, which are outside its group
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a
+    # contiguous efc.J
+    and d.efc.J.ptr is not None
+    and d.efc.J.ptr % 16 == 0
+    and d.efc.J.is_contiguous
+  )
+
+
+def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+  """Solves the groups of up to _ONE_TILE_NV DOFs from the start point on, a block each.
+
+  A kernel each for the groups with dense rows, for the groups of one tile with sparse rows, and
+  for the groups of more than a tile's DOFs, which take two warps.
+  """
+  # (no group with dense rows has more DOFs than their width: a narrower kernel has less padding)
+  kinds = [(island.dense_width(m), False), (_TILE, True)]
+  if m.nv > _TILE:
+    # (no group has more DOFs than the model)
+    kinds.append((min(m.nv, _ONE_TILE_NV), True))
+  for size, sparse in kinds:
+    _launch_onchip_kind(m, d, ctx, g, size, sparse)
+
+
+def _launch_onchip_kind(
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, size: int, sparse: bool
+):
+  flat = d.nworld * m.ntree
+  block_dim = onchip_block_dim(size)
+  size_pad = (size + 3) // 4 * 4
+  nr_shared, nr_values = onchip_row_budget(size_pad, block_dim, d.njmax)
+  wp.launch_tiled(
+    solve_megakernel_onchip(
+      size, size_pad, nr_shared, nr_values, sparse, False, m.opt.ls_iterations, int(m.opt.warn_overflow), True, False, True
+    ),
+    dim=_nblock(d),
+    inputs=[
+      size,
+      m.ntree,
+      m.opt.tolerance,
+      m.opt.ls_tolerance,
+      m.opt.iterations,
+      m.opt.impratio_invsqrt,
+      m.M_mulm_rowadr,
+      m.M_mulm_entry,
+      None,
+      None,
+      g.group_nefc.reshape(flat),
+      # the start point and the smooth force by the groups' dof rows (_dofs)
+      ctx.qacc,
+      d.M,
+      ctx.qfrc_smooth,
+      None,
+      # (contacts are read for elliptic cones only)
+      None,
+      None,
+      None,
+      d.efc.type,
+      None,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.aref,
+      d.efc.frictionloss,
+      d.njmax,
+      None,
+      ctx.group_count,
+      ctx.group_list,
+      _nblock(d),
+      g.group_dense.reshape(flat),
+      g.group_nv.reshape(flat),
+      g.group_iefcadr.reshape(flat),
+      ctx.vbase.reshape(flat),
+      ctx.row2dof,
+      ctx.dof2row,
+    ],
+    outputs=[
+      d.solver_niter,
+      # _scatter_back takes the solution, M qacc and J'force from the dof rows
+      ctx.qacc,
+      ctx.frc,
+      d.efc.force,
+      d.efc.state,
+      ctx.Ma,
+      d.overflow,
+      ctx.row_jaref,
+      ctx.row_jv,
+      None,
+    ],
+    block_dim=block_dim,
+  )
+
+
 def _launch_megakernel(
-  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, wide: bool, rhs: bool = False
+  m: types.Model,
+  d: types.Data,
+  ctx: types.IslandContext,
+  g: types.IslandGroups,
+  wide: bool,
+  rhs: bool = False,
+  blocked_only: bool = False,
 ):
   nrow = ctx.qacc.shape[1]
   flat = d.nworld * m.ntree
@@ -2152,6 +2305,7 @@ def _launch_megakernel(
       m.opt.cone == types.ConeType.ELLIPTIC,
       max(3, int(m.nmaxcondim)),
       rhs,
+      blocked_only,
     ),
     # persistent blocks: a block per possible group would mostly exit at once
     dim=_nblock(d),
@@ -2221,72 +2375,84 @@ def _launch_megakernel(
   )
 
 
-def _launch_megakernels(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False):
-  """Runs the groups to convergence, a block each: the wide ones beside those of one tile."""
+def _launch_megakernels(
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False, onchip: bool = False
+):
+  """Runs the groups to convergence, a block each: the wide ones beside those of one tile.
+
+  onchip: the groups of up to _ONE_TILE_NV DOFs in kernels with their state on-chip; the megakernel
+  is left with the blocked ones.
+  """
   stream = None
-  if m.nv > _TILE:
+  if m.nv > (_ONE_TILE_NV if onchip else _TILE):
     # a second stream while capturing
     stream = side_stream(d.qacc.device)
     with wp.ScopedStream(stream):
-      _launch_megakernel(m, d, ctx, g, True, rhs)
-  _launch_megakernel(m, d, ctx, g, False, rhs)
+      _launch_megakernel(m, d, ctx, g, True, rhs, onchip)
+  if onchip:
+    _launch_onchip(m, d, ctx, g)
+  else:
+    _launch_megakernel(m, d, ctx, g, False, rhs)
   if stream is not None:
     wp.wait_stream(stream)
 
 
-def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool):
   """Solve the awake groups, a block per group from the direction at the start point on.
 
   Elliptic cones as the world solver's incremental H (solver._incremental_elliptic): H holds the
   quadratic rows, and the contacts in the cone's middle zone are added to what is factored.
   """
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-  init_kernel = _init_rows(island.dense_width(m), not elliptic)
-  init_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, init_kernel)
-  wp.launch(
-    init_kernel,
-    dim=(d.nworld, init_lanes),
-    inputs=[
-      m.opt.impratio_invsqrt,
-      d.nefc,
-      d.contact.friction,
-      d.contact.dim,
-      d.contact.efc_address,
-      d.efc.type,
-      d.efc.id,
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.efc.D,
-      d.efc.aref,
-      d.efc.frictionloss,
-      g.efc_group,
-      g.group_dense,
-      ctx.vbase,
-      ctx.dof2row,
-      ctx.qacc,
-      ctx.done,
-      init_lanes,
-    ],
-    outputs=[
-      d.efc.force,
-      d.efc.state,
-      ctx.row_jaref,
-      ctx.row_quad,
-      None,
-      None,
-      None,
-    ],
-  )
-  if elliptic:
-    _launch_rows(m, d, ctx, g)
-  # without iterations only the forces at the start point are needed: no H and no direction
-  iterate = m.opt.iterations > 0
-  if iterate:
-    # H = M + J'DJ over the quadratic rows, in kernels over all rows and groups
-    _assemble_h(m, d, ctx, g)
-  _launch_megakernels(m, d, ctx, g)
+  # the groups solved on-chip start from the Jacobian: only blocked groups need the rows and H
+  if not onchip or m.nv > _ONE_TILE_NV:
+    init_kernel = _init_rows(island.dense_width(m), not elliptic, onchip)
+    init_lanes = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, init_kernel)
+    wp.launch(
+      init_kernel,
+      dim=(d.nworld, init_lanes),
+      inputs=[
+        m.opt.impratio_invsqrt,
+        d.nefc,
+        d.contact.friction,
+        d.contact.dim,
+        d.contact.efc_address,
+        d.efc.type,
+        d.efc.id,
+        d.efc.J_rownnz,
+        d.efc.J_rowadr,
+        d.efc.J_colind,
+        d.efc.J,
+        d.efc.D,
+        d.efc.aref,
+        d.efc.frictionloss,
+        g.efc_group,
+        g.group_nv,
+        g.group_dense,
+        ctx.vbase,
+        ctx.dof2row,
+        ctx.qacc,
+        ctx.done,
+        init_lanes,
+      ],
+      outputs=[
+        d.efc.force,
+        d.efc.state,
+        ctx.row_jaref,
+        ctx.row_quad,
+        None,
+        None,
+        None,
+      ],
+    )
+    if elliptic:
+      _launch_rows(m, d, ctx, g)
+    # without iterations only the forces at the start point are needed: no H and no direction
+    iterate = m.opt.iterations > 0
+    if iterate:
+      # H = M + J'DJ over the quadratic rows, in kernels over all rows and groups
+      _assemble_h(m, d, ctx, g, onchip)
+  _launch_megakernels(m, d, ctx, g, onchip=onchip)
 
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups, several per block (full occupancy; no tile operations)
@@ -2315,10 +2481,10 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   )
 
 
-def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool = False):
   """The awake groups' lists, pool tiles and rows, counted from a zeroed group_count."""
   wp.launch_tiled(
-    _group_layout(m.ntree, _blocked_rows(m.nv), island.SCAN_CHUNK),
+    _group_layout(m.ntree, _blocked_rows(m.nv), island.SCAN_CHUNK, onchip),
     dim=d.nworld,
     inputs=[
       m.tree_dofadr,
@@ -2370,7 +2536,8 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   wp.launch(_reset_counts, dim=d.nworld, outputs=[d.solver_niter, ctx.group_count])
   # islands are solved in groups (see island.MERGE_NV)
   g = island.group_buffers(m, d)
-  _layout(m, d, ctx, g)
+  onchip = _onchip_groups(m, d)
+  _layout(m, d, ctx, g, onchip)
   # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
   support.mul_m(m, d, d.efc.Ma, qacc0)
@@ -2387,9 +2554,11 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       qacc0,
       g.dof_group,
       g.group_idofadr,
+      g.group_nv,
       ctx.tilebase,
       ctx.ntile,
       ctx.vbase,
+      onchip,
     ],
     outputs=[
       d.qacc,
@@ -2405,7 +2574,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
     ],
   )
   # unconditional: entering a conditional body costs more than kernels without groups
-  _solve_groups(m, d, ctx, g)
+  _solve_groups(m, d, ctx, g, onchip)
 
   return ctx
 
@@ -2554,6 +2723,7 @@ def _hessian_dofs(
     ntile_in,
     vbase_in,
     igrad_out.shape[1],
+    True,
     row2dof_out,
     dof2row_out,
     dof_poolrow_out,

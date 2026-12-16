@@ -23,6 +23,7 @@ from mujoco_warp._src import support
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_flex
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_geom
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import flex_bvh_refit
 from mujoco_warp._src.collision_core import mix_friction
 from mujoco_warp._src.collision_core import mix_solimp
@@ -34,7 +35,6 @@ from mujoco_warp._src.math import orthogonals
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINMU
@@ -2218,6 +2218,7 @@ def _flex_narrowphase(
   has_1d_2d: bool = False,
   has_1d_3d: bool = False,
   has_flex_rod_box: bool = False,
+  has_2d_flex: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=grid_stride)
   def kernel(
@@ -2315,8 +2316,45 @@ def _flex_narrowphase(
     if flexid1 != flexid2:
       mix_margin = flex_margin[flexid1] + flex_margin[flexid2] + flex_gap[flexid1] + flex_gap[flexid2]
 
-    use_ccd = bool(True)
+    if wp.static(has_2d_flex):
+      if dim1 == 2 and dim2 == 2:
+        a0 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[0]]
+        a1 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[1]]
+        a2 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[2]]
+        b0 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[0]]
+        b1 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[1]]
+        b2 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[2]]
+        handled, tt_dist, tt_pos, tt_nrm = collision_primitive_core.triangle_triangle(
+          a0, a1, a2, radius1, b0, b1, b2, radius2, mix_margin
+        )
+        if handled:
+          if tt_dist < mix_margin:
+            _write_candidate(
+              max_candidates,
+              tt_dist,
+              tt_pos,
+              tt_nrm,
+              -2,
+              flexid1,
+              flexid2,
+              e1,
+              e2,
+              worldid,
+              wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+              overflow_out,
+              cand_dist_out,
+              cand_pos_out,
+              cand_nrm_out,
+              cand_geom_out,
+              cand_flex_out,
+              cand_elem_out,
+              cand_vert_out,
+              cand_worldid_out,
+              ncand_out,
+            )
+          return
 
+    use_ccd = bool(True)
     if dim1 == 1 and dim2 == 1:
       box1 = bool(False)
       box2 = bool(False)
@@ -3883,8 +3921,8 @@ def _classify_candidate(
     return True, f0, q0, f1, q1, nrm, eps, True
   fl0 = flex_pair[0]
   fl1 = flex_pair[1]
-  # 1D:{1D,2D,3D} use analytic colliders (degenerate flat-tet CCD fallbacks keep this path)
-  analytic = flex_dim[fl0] == 1 or flex_dim[fl1] == 1
+  # 1D:{1D,2D,3D} and 2D:2D use analytic colliders (degenerate CCD fallbacks keep this path)
+  analytic = (flex_dim[fl0] == 1 or flex_dim[fl1] == 1) or (flex_dim[fl0] == 2 and flex_dim[fl1] == 2)
   if not analytic:
     eps = wp.min(1e-2, 2.0 * wp.sqrt(opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]))
   f0, q0 = _classify_flex_feature(
@@ -4969,7 +5007,7 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
     epa_face=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int),
     epa_pr=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3),
     epa_norm2=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
-    epa_horizon=wp.empty(shape=(capacity, MJ_MAX_EPAHORIZON), dtype=int),
+    epa_horizon=wp.empty(shape=(capacity, epa_horizon_size(epa_iterations)), dtype=int),
     nccd=nccd,
     nthread=nthread,
   )
@@ -5464,7 +5502,9 @@ def _run_flex_narrowphase(
   has_1d_2d = bool(m.has_1d_flex and m.has_2d_flex)
   has_1d_3d = bool(m.has_1d_flex and m.has_3d_flex)
   wp.launch(
-    _flex_narrowphase(int(m.opt.warn_overflow), ws.nthread > 0, has_1d_2d, has_1d_3d, bool(m.has_flex_rod_box)),
+    _flex_narrowphase(
+      int(m.opt.warn_overflow), ws.nthread > 0, has_1d_2d, has_1d_3d, bool(m.has_flex_rod_box), bool(m.has_2d_flex)
+    ),
     dim=d.naconmax,
     max_blocks=max_blocks,
     block_dim=block_dim,
