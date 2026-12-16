@@ -2941,7 +2941,6 @@ class _Large:
   pool: solver.PoolProblems
   done: wp.array[bool]
   factor: wp.array[int]
-  tile_nz: wp.array3d[int]
   row_mask: wp.array3d[wp.uint64]
   col_mask: wp.array3d[wp.uint64]
   is_diag: wp.array2d[int]
@@ -2969,7 +2968,6 @@ def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
     pool=pool,
     done=wp.empty(n, dtype=bool),
     factor=wp.empty(n, dtype=int),
-    tile_nz=wp.empty((n, nt, nt), dtype=int),
     row_mask=wp.empty((n, nt, nwords), dtype=wp.uint64),
     col_mask=wp.empty((n, nt, nwords), dtype=wp.uint64),
     is_diag=wp.empty((n, nt), dtype=int),
@@ -3035,48 +3033,99 @@ def _large_round_end(
 
 
 @wp.kernel(module="unique", enable_backward=False)
-def _large_factor_in(
+def _large_mask_init(
   # In:
   pool_unit_in: wp.array[int],
-  pool_world_in: wp.array[int],
-  pool_base_in: wp.array[int],
   pool_ntile_in: wp.array[int],
-  tilebase_in: wp.array[int],
   factor_mode_in: wp.array[int],
-  H_in: wp.array3d[float],
   # Out:
   done_out: wp.array[bool],
   factor_out: wp.array[int],
-  tile_nz_out: wp.array3d[int],
-  U_out: wp.array3d[float],
+  col_mask_out: wp.array3d[wp.uint64],
+  tile_is_diag_out: wp.array2d[int],
 ):
-  """Which problems find a direction; H's upper tiles in the factor's place where they factorize.
+  """Which problems find a direction, and the empty tile masks of those that factorize.
 
-  Tiles count as nonzero by value, the diagonal ones always (no tile is solved as diagonal).
+  No tile of a group is solved as diagonal (tile_is_diag 1: see solver._symbolic_h_tile_transpose).
   """
-  p, ti, tj, lane = wp.tid()
+  p, tk = wp.tid()
   u = pool_unit_in[p]
   mode = int(0)
   if u >= 0:
     mode = factor_mode_in[u]
-  if ti == 0 and tj == 0 and lane == 0:
+  if tk == 0:
     done_out[p] = mode == 0
     factor_out[p] = int(mode == 2)
-  if mode != 2 or tj < ti:
+  if mode != 2:
     return
-  ntile = pool_ntile_in[p]
-  if tj >= ntile:
-    if lane == 0:
-      tile_nz_out[p, ti, tj] = 0
+  for w in range(col_mask_out.shape[2]):
+    col_mask_out[p, tk, w] = wp.uint64(0)
+  tile_is_diag_out[p, tk] = int(tk < pool_ntile_in[p])
+
+
+@wp.func
+def _mark_tiles(p: int, ta: int, tb: int, col_mask_out: wp.array3d[wp.uint64]):
+  """Tile (min, max) of H holds entries (as solver._mark_h_tile_pattern_efc)."""
+  if ta != tb:
+    lo = wp.min(ta, tb)
+    hi = wp.max(ta, tb)
+    w = lo // 64
+    wp.atomic_or(col_mask_out[p, hi], w, wp.uint64(1) << wp.uint64(lo - w * 64))
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_mark(
+  # Model:
+  dof_treeid: wp.array[int],
+  tree_dofadr: wp.array[int],
+  # Data in:
+  efc_J_rownnz_in: wp.array2d[int],
+  efc_J_rowadr_in: wp.array2d[int],
+  efc_J_colind_in: wp.array3d[int],
+  # In:
+  pool_unit_in: wp.array[int],
+  lanes: int,
+  factor_in: wp.array[int],
+  group_nefc_in: wp.array[int],
+  row2dof_in: wp.array2d[int],
+  dof2row_in: wp.array2d[int],
+  row_quad_in: wp.array2d[bool],
+  problems: IslandProblems,
+  # Out:
+  col_mask_out: wp.array3d[wp.uint64],
+):
+  """The tiles of H with entries of M (a tree's tiles) or of quadratic rows, where they factorize.
+
+  As solver._symbolic_cholesky_sparse_tiles's structural masks.
+  """
+  p, lane = wp.tid()
+  if factor_in[p] == 0:
     return
-  w = pool_world_in[p]
-  t = wp.tile_load(H_in[w], shape=(_TILE, _TILE), offset=(_TILE * (tilebase_in[u] + ti * ntile + tj), 0))
-  R = ntile * _TILE
-  U = wp.array(ptr=U_out[w].ptr + wp.uint64(pool_base_in[p]) * wp.uint64(4), shape=(R, R), dtype=float)
-  wp.tile_store(U, t, offset=(ti * _TILE, tj * _TILE))
-  nz = wp.tile_reduce(wp.add, wp.tile_map(wp.abs, t))[0]
-  if lane == 0:
-    tile_nz_out[p, ti, tj] = int(nz > 0.0 or ti == tj)
+  u = pool_unit_in[p]
+  worldid = u // problems.ntree
+  vbase = problems.dofadr[u]
+  for la in range(lane, problems.ndof[u], lanes):
+    dof = row2dof_in[worldid, vbase + la]
+    # a tree's DOFs are in order: its M block spans the tiles from its first DOF's
+    first = la - (dof - tree_dofadr[dof_treeid[dof]])
+    tb = la // _TILE
+    for ta in range(first // _TILE, tb):
+      _mark_tiles(p, ta, tb, col_mask_out)
+  row0 = problems.rowadr[u]
+  for r in range(lane, group_nefc_in[u], lanes):
+    row = row0 + r
+    if row_quad_in[worldid, row]:
+      rowadr = efc_J_rowadr_in[worldid, row]
+      nnz = efc_J_rownnz_in[worldid, row]
+      n = problems.ndof[u]
+      for i in range(nnz):
+        li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
+        # not the DOFs of a sleeping tree, which are outside the group
+        if li >= 0 and li < n:
+          for j in range(i):
+            lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
+            if lj >= 0 and lj < n:
+              _mark_tiles(p, li // _TILE, lj // _TILE, col_mask_out)
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -3106,14 +3155,33 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   Refactorized where H changed.
   """
   flat = d.nworld * m.ntree
-  n, nt = lg.tile_nz.shape[0], lg.tile_nz.shape[1]
+  n, nt = lg.col_cnt.shape[0], lg.col_cnt.shape[1]
   pool = lg.pool
-  wp.launch_tiled(
-    _large_factor_in,
-    dim=(n, nt, nt),
-    inputs=[pool.unit, pool.world, pool.base, pool.ntile, ctx.tilebase.reshape(flat), lg.factor_mode, ctx.H],
-    outputs=[lg.done, lg.factor, lg.tile_nz, ctx.U],
-    block_dim=_TILE,
+  wp.launch(
+    _large_mask_init,
+    dim=(n, nt),
+    inputs=[pool.unit, pool.ntile, lg.factor_mode],
+    outputs=[lg.done, lg.factor, lg.col_mask, lg.is_diag],
+  )
+  wp.launch(
+    _large_mark,
+    dim=(n, _large_lanes(d)),
+    inputs=[
+      m.dof_treeid,
+      m.tree_dofadr,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      pool.unit,
+      _large_lanes(d),
+      lg.factor,
+      g.group_nefc.reshape(flat),
+      ctx.row2dof,
+      ctx.dof2row,
+      ctx.row_quad,
+      _problems(m, d, ctx, g),
+    ],
+    outputs=[lg.col_mask],
   )
   wp.launch(
     _large_rhs,
@@ -3123,12 +3191,6 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   )
   # the symbolic factorization where they factorize (solver._symbolic_cholesky_sparse_tiles)
   done, factor = lg.done, lg.factor
-  wp.launch(
-    solver._symbolic_h_tile_init_from_nz(nt, True),
-    dim=(n, nt),
-    inputs=[done, lg.tile_nz, factor, factor],
-    outputs=[lg.col_mask, lg.is_diag],
-  )
   wp.launch(solver._symbolic_h_tile_cholesky(nt, True), dim=n, inputs=[done, factor, factor], outputs=[lg.col_mask])
   wp.launch(
     solver._symbolic_h_tile_transpose(nt, True, False, True),
@@ -3140,7 +3202,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     m,
     d,
     done,
-    ctx.U,
+    ctx.H,
     ctx.U,
     lg.row_mask,
     lg.col_mask,

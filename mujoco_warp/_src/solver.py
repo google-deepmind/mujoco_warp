@@ -7198,7 +7198,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
   the forward substitution R y = b to rhs_work, which is all that worlds keeping their
   factorization (skip_unchanged) do.
 
-  pool: the problems of PoolProblems, factored in place (H is in the factor's place).
+  pool: the problems of PoolProblems, with H's upper tiles as rows of the pool.
   """
   TILE_SIZE = tile_size
   SKIP_UNCHANGED = skip_unchanged
@@ -7241,7 +7241,10 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
       R = ntiles * wp.static(TILE_SIZE)
       hfactor = _pool_view(ctx_hfactor_out[w], pool_in.base[worldid], R, R)
       rhs_work = _pool_view(rhs_work_out[w], pool_in.vbase[worldid], R, 1)
-      src = hfactor
+      # H's upper tiles as rows of the pool: tile (ti, tj) from row (ti * ntiles + tj) * TILE_SIZE
+      src = _pool_view(ctx_h_in[w], pool_in.base[worldid], ntiles * ntiles * wp.static(TILE_SIZE), wp.static(TILE_SIZE))
+      if not factor:
+        src = hfactor
     else:
       ntiles = col_cnt_in.shape[1]
       hfactor = ctx_hfactor_out[worldid]
@@ -7294,7 +7297,13 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         ti = col_list_in[worldid, tk, task]
       i = ti * wp.static(TILE_SIZE)
       j = tj * wp.static(TILE_SIZE)
-      S_ij = wp.tile_load(src, shape=(TILE_SIZE, TILE_SIZE), offset=(i, j), storage="shared", bounds_check=False, aligned=True)
+      src_off = wp.vec2i(i, j)
+      if wp.static(POOL):
+        if factor:
+          src_off = wp.vec2i((ti * ntiles + tj) * wp.static(TILE_SIZE), 0)
+      S_ij = wp.tile_load(
+        src, shape=(TILE_SIZE, TILE_SIZE), offset=(src_off[0], src_off[1]), storage="shared", bounds_check=False, aligned=True
+      )
       if factor:
         for w in range(row_mask_in.shape[2]):
           mask = row_mask_in[worldid, ti, w] & row_mask_in[worldid, tj, w]
@@ -7442,8 +7451,8 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
 ):
   """Left-looking multi-block 32x32 reverse sparse-tile Cholesky factorization and solve.
 
-  pool: the problems of PoolProblems instead of the worlds (done and the masks per problem; h is
-  hfactor, factored in place), with tiles of pool_tile.
+  pool: the problems of PoolProblems instead of the worlds (done and the masks per problem; h the
+  pool of H's upper tiles, see _cholesky_sparse_column), with tiles of pool_tile.
   """
   if quad_changed is None:
     quad_changed = d.nefc
