@@ -32,7 +32,7 @@ FLEX_STIFFNESS_3D = 24  # flex_stiffness values per 3D element
 ROD_HINGE_SIZE = 10  # flex_bending values per 1D rod hinge record
 SHELL_BEND_SIZE = 6  # flex_bending upper-triangle M_T values per 2D triangle
 
-# maximum size (by number of edges) of an horizon in EPA algorithm
+# base horizon capacity in edges for up to 35 EPA iterations
 MJ_MAX_EPAHORIZON = 24
 # maximum average number of trianglarfaces EPA can insert at each iteration
 MJ_MAX_EPAFACES = 5
@@ -92,6 +92,9 @@ class BlockDim:
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
     energy_vel_kinetic: energy velocity kinetic block dimension (sensor)
+    kinematics_branch: kinematics branch block dimension (smooth)
+    cacc_branch: cacc branch block dimension (smooth)
+    comvel_branch: comvel branch block dimension (smooth)
     cholesky_factorize: block-dense Cholesky factorize block dimension (smooth)
     cholesky_factorize_solve: block-dense Cholesky factorize+solve block dimension (smooth)
     cholesky_solve: Cholesky solve block dimension (smooth)
@@ -140,6 +143,10 @@ class BlockDim:
   # sensor
   contact_sort: int = 64
   energy_vel_kinetic: int = 32
+  # smooth -- one thread walks a whole branch and nbranch is small, so small blocks reach more SMs
+  kinematics_branch: int = 32
+  cacc_branch: int = 32
+  comvel_branch: int = 32
   # smooth -- block tile-Cholesky widths
   cholesky_factorize: int = 32
   cholesky_factorize_solve: int = 32
@@ -1872,6 +1879,10 @@ class Model:
     has_sdf_geom: whether the model contains SDF geoms
     has_flex_selfcollide: whether any flex has self-collision enabled
     has_flex_flex_collide: whether at least two flexes have dynamic BVHs
+    has_flex_geom_contact: whether any geom-flex pair can collide at put_model
+    has_flex_elem_geom_contact: whether any element-colliding geom-flex pair can collide at
+      put_model
+    has_flex_flex_contact: whether any distinct flex-flex pair can collide at put_model
     has_flex_rod_box: whether any 1D flex rod uses a box cross-section
     has_flex_snh: whether any flex uses 3D SNH elasticity
     has_non_simple_flex: whether any flex has non-simple vertex bodies
@@ -1901,6 +1912,8 @@ class Model:
     has_1d_flex: whether the model contains 1D flexes
     has_2d_flex: whether the model contains 2D flexes
     has_3d_flex: whether the model contains 3D flexes
+    has_reducible_flex: whether the model contains rigid or interpolated flexes
+    has_reducible_flex_pair: whether a reducible flex-flex or self-collision pair can occur
     max_flex_dim: maximum flex dimension in the model
     mesh_hullvert_p75: 75th-percentile hull vertex count across hill-climb meshes
     mesh_hullvert_max: maximum hull vertex count across hill-climb meshes
@@ -1981,9 +1994,15 @@ class Model:
     sensor_e_kinetic: evaluate energy_vel
     sensor_tendonactfrc_adr: address for tendonactfrc sensor
     sensor_subtree_vel: evaluate subtree_vel
-    sensor_contact_pos_adr: addresses for position contact sensors (nsensor_contact_pos,)
-    sensor_contact_vel_adr: addresses for velocity contact sensors (nsensor_contact_vel,)
-    sensor_contact_acc_adr: addresses for acceleration contact sensors (nsensor_contact_acc,)
+    sensor_contact_pos_adr: addresses for position contact sensors,
+                            mindist and maxforce first (nsensor_contact_pos,)
+    sensor_contact_vel_adr: addresses for velocity contact sensors,
+                            mindist and maxforce first (nsensor_contact_vel,)
+    sensor_contact_acc_adr: addresses for acceleration contact sensors,
+                            mindist and maxforce first (nsensor_contact_acc,)
+    nsensor_contact_sort_pos: number of mindist and maxforce position contact sensors
+    nsensor_contact_sort_vel: number of mindist and maxforce velocity contact sensors
+    nsensor_contact_sort_acc: number of mindist and maxforce acceleration contact sensors
     sensor_rne_postconstraint: evaluate rne_postconstraint
     has_sensor_history: any sensor allocates a history buffer
     has_sensor_delay: any non-USER history sensor may have delay > 0
@@ -2555,6 +2574,9 @@ class Model:
   has_sdf_geom: bool
   has_flex_selfcollide: bool
   has_flex_flex_collide: bool
+  has_flex_geom_contact: bool
+  has_flex_elem_geom_contact: bool
+  has_flex_flex_contact: bool
   has_flex_rod_box: bool
   has_flex_snh: bool
   has_non_simple_flex: bool
@@ -2584,6 +2606,8 @@ class Model:
   has_1d_flex: bool
   has_2d_flex: bool
   has_3d_flex: bool
+  has_reducible_flex: bool
+  has_reducible_flex_pair: bool
   max_flex_dim: int
   mesh_hullvert_p75: int
   mesh_hullvert_max: int
@@ -2657,6 +2681,9 @@ class Model:
   sensor_contact_pos_adr: array("nsensor_contact_pos", int)
   sensor_contact_vel_adr: array("nsensor_contact_vel", int)
   sensor_contact_acc_adr: array("nsensor_contact_acc", int)
+  nsensor_contact_sort_pos: int
+  nsensor_contact_sort_vel: int
+  nsensor_contact_sort_acc: int
   sensor_rne_postconstraint: bool
   has_sensor_history: bool
   has_sensor_delay: bool

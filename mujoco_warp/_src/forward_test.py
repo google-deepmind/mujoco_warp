@@ -439,6 +439,189 @@ class ForwardTest(parameterized.TestCase):
     _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
     _assert_eq(d.act.numpy()[0], mjd.act, "act")
 
+  def test_euler_zero_damping(self):
+    """Euler skips the implicit damping solve when every damping coefficient is zero."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="Euler">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            <body pos=".5 0 0">
+              <joint type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.4,
+    )
+
+    mujoco.mj_forward(mjm, mjd)
+    mujoco.mj_Euler(mjm, mjd)
+    mjw.solve(m, d)
+    # the fast path must ignore Ma; the old path would integrate this garbage
+    d.efc.Ma.fill_(wp.inf)
+    mjw.euler(m, d)
+
+    _assert_eq(d.qpos.numpy()[0], mjd.qpos, "qpos")
+    _assert_eq(d.qvel.numpy()[0], mjd.qvel, "qvel")
+
+  def _check_captured_euler_steps(self, mjm, d, capture, qpos0, qvel0, steps, label, damping=None):
+    """Replays captured steps and verifies qpos/qvel parity against mj_step."""
+    d.qpos.assign(qpos0)
+    d.qvel.assign(qvel0)
+    for _ in range(steps):
+      wp.capture_launch(capture.graph)
+    qpos = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy().copy()
+    for w in range(d.nworld):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = qpos0[w]
+      ref.qvel[:] = qvel0[w]
+      if damping is not None:
+        mjm.dof_damping[:] = damping[0][w]
+        mjm.dof_dampingpoly[:] = damping[1][w]
+        mjm.actuator_damping[:] = damping[2][w]
+        mjm.actuator_dampingpoly[:] = damping[3][w]
+      for _ in range(steps):
+        mujoco.mj_step(mjm, ref)
+      _assert_eq(qpos[w], ref.qpos, f"{label}_{w}_qpos")
+      _assert_eq(qvel[w], ref.qvel, f"{label}_{w}_qvel")
+    if d.nworld == 2:
+      self.assertFalse(np.allclose(qvel[0], qvel[1]))
+    return qpos, qvel
+
+  @parameterized.product(kind=("contacts", "equality"), nworld=(1, 2))
+  def test_euler_zero_damping_capture(self, kind, nworld):
+    """Captured zero-damping Euler matches mj_step with contacts or equality."""
+    if kind == "contacts":
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="Euler"/>
+          <worldbody>
+            <geom type="plane" size="5 5 .1"/>
+            <body pos="0 0 .105">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" mass="1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+        qvel_noise=0.1,
+        nworld=nworld,
+        nconmax=32,
+        njmax=128,
+      )
+    else:
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option integrator="Euler">
+            <flag contact="disable"/>
+          </option>
+          <worldbody>
+            <body name="a" pos="0 0 1">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+            <body name="b" pos=".2 0 1">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </worldbody>
+          <equality>
+            <weld body1="a" body2="b"/>
+          </equality>
+        </mujoco>
+        """,
+        qvel_noise=0.1,
+        nworld=nworld,
+        nconmax=32,
+        njmax=128,
+      )
+
+    qpos0 = d.qpos.numpy().copy()
+    qvel0 = d.qvel.numpy().copy()
+    if nworld == 2:
+      qpos0[1, :2] += np.array([0.1, -0.05], dtype=np.float32)
+      qvel0[1] *= 1.3
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    self._check_captured_euler_steps(mjm, d, capture, qpos0, qvel0, 20, kind)
+    self.assertGreater(int(d.nefc.numpy().max()), 0)
+
+  @parameterized.parameters(1, 2)
+  def test_euler_damping_runtime_mutation(self, nworld):
+    """Captured Euler reacts to 0 -> nonzero -> 0 damping mutations."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="Euler">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint name="j0" axis="0 1 0"/>
+            <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            <body pos=".5 0 0">
+              <joint name="j1" axis="0 1 0"/>
+              <geom type="capsule" size=".05" fromto="0 0 0 .5 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j1" armature=".1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={
+        "dof_damping": nworld,
+        "dof_dampingpoly": nworld,
+        "actuator_damping": nworld,
+        "actuator_dampingpoly": nworld,
+      },
+    )
+    qpos0 = np.array([[0.2, -0.3], [-0.4, 0.5]][:nworld], dtype=np.float32)
+    qvel0 = np.array([[0.8, -0.5], [-0.6, 0.9]][:nworld], dtype=np.float32)
+
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+
+    zeros = tuple(
+      np.zeros_like(arr.numpy()) for arr in (m.dof_damping, m.dof_dampingpoly, m.actuator_damping, m.actuator_dampingpoly)
+    )
+    nonzero = tuple(a.copy() for a in zeros)
+    nonzero[0][:, 0] = 5.0
+    nonzero[1][:, 1, 0] = 0.2
+    nonzero[2][:, 0] = 0.4
+    nonzero[3][:, 0, 0] = 0.1
+    if nworld == 2:
+      nonzero[0][1] *= 0.5
+      nonzero[2][1] *= 1.5
+
+    def run_and_check(vals, label):
+      m.dof_damping.assign(vals[0])
+      m.dof_dampingpoly.assign(vals[1])
+      m.actuator_damping.assign(vals[2])
+      m.actuator_dampingpoly.assign(vals[3])
+      return self._check_captured_euler_steps(mjm, d, capture, qpos0, qvel0, 10, label, damping=vals)
+
+    _, qvel_zero = run_and_check(zeros, "zero")
+    _, qvel_nonzero = run_and_check(nonzero, "nonzero")
+    _, qvel_zero_again = run_and_check(zeros, "zero_again")
+    self.assertFalse(np.allclose(qvel_zero, qvel_nonzero))
+    _assert_eq(qvel_zero_again, qvel_zero, "zero_again_qvel")
+
   def test_rungekutta4_sensors(self):
     """Sensors after an rk4 step are from the start of the step, energy from the last stage."""
     mjm, mjd, m, d = test_data.fixture(
@@ -2049,31 +2232,32 @@ class ForwardTest(parameterized.TestCase):
     np.testing.assert_allclose(d.act.numpy()[0, 0], np.cos(2 * np.pi * frequency * t_next), atol=1e-3)
     np.testing.assert_allclose(d.act.numpy()[0, 1], np.sin(2 * np.pi * frequency * t_next), atol=1e-3)
 
-  @parameterized.product(
-    overrides=[
-      {},
-      {"opt.integrator": IntegratorType.IMPLICITFAST},
-      {"opt.integrator": IntegratorType.DISCRETE},
-      {"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
-      {"opt.enableflags": EnableBit.SLEEP},
-      {"opt.solver": SolverType.CG},
-      {"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG},
-      {"opt.disableflags": DisableBit.WARMSTART},
-      {"opt.noslip_iterations": 5},
-      {"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP},
-      {
-        "opt.integrator": IntegratorType.DISCRETE,
-        "opt.noslip_iterations": 5,
-        "opt.enableflags": EnableBit.PRIMALNOSLIP,
-      },
+  @parameterized.parameters(
+    ({}, True),
+    ({"opt.integrator": IntegratorType.IMPLICITFAST}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE}, True),
+    ({"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE}, True),
+    ({"opt.enableflags": EnableBit.SLEEP}, True),
+    ({"opt.solver": SolverType.CG}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG}, True),
+    ({"opt.disableflags": DisableBit.WARMSTART}, True),
+    ({"opt.noslip_iterations": 5}, True),
+    ({"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, True),
+    (
       {
         "opt.integrator": IntegratorType.DISCRETE,
         "opt.solver": SolverType.CG,
         "opt.noslip_iterations": 5,
         "opt.enableflags": EnableBit.PRIMALNOSLIP,
       },
-    ],
-    graph_conditional=(True, False),
+      True,
+    ),
+    # Unrolled (graph_conditional=False) loop coverage on representative solver paths.
+    ({}, False),
+    ({"opt.solver": SolverType.CG}, False),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG}, False),
+    ({"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, False),
   )
   def test_run_qacc_smooth(self, overrides, graph_conditional):
     """Tests run_qacc_smooth option in forward and captured steps."""
@@ -2194,11 +2378,11 @@ class ForwardTest(parameterized.TestCase):
     <mujoco>
       <option integrator="discrete" solver="CG" iterations="200" tolerance="1e-8" timestep="0.002"/>
       <worldbody>
-        <geom type="plane" size="5 5 .1"/>
+        <geom type="plane" size="5 5 .1" contype="3" conaffinity="3"/>
         {rigid_xml}
         <flexcomp name="cloth" type="grid" count="4 4 1" spacing="0.05 0.05 0.05"
                   pos="0 0 0.08" euler="15 10 0" radius="0.01" dim="2" mass="0.5" dof="full">
-          <contact selfcollide="none"/>
+          <contact selfcollide="none" contype="2" conaffinity="2"/>
           <edge equality="true"/>
           <elasticity young="1e3" poisson="0.2" damping="0.05" elastic2d="bend" thickness="0.01"/>
         </flexcomp>

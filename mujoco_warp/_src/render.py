@@ -866,7 +866,7 @@ def _make_cast_ray(
   return cast_ray
 
 
-def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
+def _make_compute_lighting(cast_ray_first_hit: wp.Function, enable_shadows: bool = True) -> wp.Function:
   """Build specialized compute_lighting."""
 
   @wp.func
@@ -886,7 +886,6 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
     geom_xquat_in: wp.array2d[wp.quat],
     flexvert_xpos_in: wp.array2d[wp.vec3],
     # In:
-    use_shadows: bool,
     bvh_id: wp.uint64,
     group_root: int,
     bvh_ngeom: int,
@@ -956,7 +955,7 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
 
     visible = 1.0
 
-    if use_shadows and lightcastshadow:
+    if wp.static(enable_shadows) and lightcastshadow:
       # Nudge the origin slightly along the surface normal to avoid
       # self-intersection when casting shadow rays
       shadow_origin = hitpoint + normal * 1.0e-4
@@ -1023,7 +1022,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   geom_ray_types = rc.geom_ray_types
   cast_ray = _make_cast_ray(geom_ray_types, False, rc.has_reframed_meshes, rc.optix)
   cast_ray_first_hit = _make_cast_ray(geom_ray_types, True, rc.has_reframed_meshes, rc.optix)
-  compute_lighting = _make_compute_lighting(cast_ray_first_hit)
+  compute_lighting = _make_compute_lighting(cast_ray_first_hit, rc.use_shadows)
+  compute_headlight = _make_compute_lighting(cast_ray_first_hit, False)
   sample_texture = _make_sample_texture(geom_ray_types)
   shade_splats = (
     _make_shade_splats(
@@ -1039,6 +1039,10 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   # Static parameters extracted for JAX FFI closure.
   rc_static = {f.name: getattr(rc, f.name) for f in dataclasses.fields(rc) if f.type in (int, wp.uint32, bool, float, wp.vec3)}
   rc_static["enable_specular_or_emission"] = rc.enable_specular or rc.enable_emission
+  rc_static["has_textures"] = bool(rc.use_textures and rc.textures.shape[0] > 0)
+  rc_static["has_mesh_or_sdf"] = bool({int(GeomType.MESH), int(GeomType.SDF)} & set(geom_ray_types))
+  rc_static["single_cam"] = rc.nrender == 1
+  rc_static["is_warp"] = rc.backend == "warp"
   bg = int(rc.background_color)
   rc_static["background_color_vec3"] = wp.vec3(
     float((bg >> 16) & 0xFF) / 255.0,
@@ -1115,7 +1119,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     nrender: int,
     total_rays: int,
     nsamples_in: int,
-    use_shadows: bool,
     bvh_ngeom: int,
     bvh_nflexgeom: int,
     cam_res: wp.array[wp.vec2i],
@@ -1159,23 +1162,30 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   ):
     worldid, rayid = wp.tid()
 
-    # Map global rayid -> (camid, rayid_local) using cumulative sizes
-    camid = int(-1)
-    rayid_local = int(-1)
-    accum = int(0)
-    for i in range(nrender):
-      num_i = cam_res[i][0] * cam_res[i][1]
-      if rayid < accum + num_i:
-        camid = i
-        rayid_local = rayid - accum
-        break
-      accum += num_i
-    if camid == -1 or rayid_local < 0:
-      return
+    if wp.static(rc_static["single_cam"]):
+      camid = int(0)
+      rayid_local = rayid
+      do_rgb = wp.static(rc_static["any_rgb"])
+      do_depth = wp.static(rc_static["any_depth"])
+      do_seg = wp.static(rc_static["any_seg"])
+    else:
+      # Map global rayid -> (camid, rayid_local) using cumulative sizes
+      camid = int(-1)
+      rayid_local = int(-1)
+      accum = int(0)
+      for i in range(nrender):
+        num_i = cam_res[i][0] * cam_res[i][1]
+        if rayid < accum + num_i:
+          camid = i
+          rayid_local = rayid - accum
+          break
+        accum += num_i
+      if camid == -1 or rayid_local < 0:
+        return
 
-    do_rgb = render_rgb[camid] if wp.static(rc_static["any_rgb"]) else False
-    do_depth = render_depth[camid] if wp.static(rc_static["any_depth"]) else False
-    do_seg = render_seg[camid] if wp.static(rc_static["any_seg"]) else False
+      do_rgb = render_rgb[camid] if wp.static(rc_static["any_rgb"]) else False
+      do_depth = render_depth[camid] if wp.static(rc_static["any_depth"]) else False
+      do_seg = render_seg[camid] if wp.static(rc_static["any_seg"]) else False
     if not do_rgb and not do_depth and not do_seg:
       return
 
@@ -1185,9 +1195,14 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     img_h = cam_res[camid][1]
     px, py, pixelid = tile_pixel(rayid_local, img_w, img_h, wp.static(tile_rows))
 
-    rgb_out_idx = rgb_adr[camid] + pixelid if do_rgb else 0
-    depth_out_idx = depth_adr[camid] + pixelid if do_depth else 0
-    seg_out_idx = seg_adr[camid] + pixelid if do_seg else 0
+    if wp.static(rc_static["single_cam"]):
+      rgb_out_idx = pixelid
+      depth_out_idx = pixelid
+      seg_out_idx = pixelid
+    else:
+      rgb_out_idx = rgb_adr[camid] + pixelid if do_rgb else 0
+      depth_out_idx = depth_adr[camid] + pixelid if do_depth else 0
+      seg_out_idx = seg_adr[camid] + pixelid if do_seg else 0
 
     # Loading the skybox before the trace speeds up the Warp BVH but slows OptiX, which keeps it
     # live across traversal.
@@ -1196,9 +1211,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       skybox_tex = textures[skybox_id]
       skybox_face_width_inv = 1.0 / float(skybox_face_width[worldid % skybox_face_width.shape[0]])
 
-    cam_mat_world = cam_xmat_in[worldid, mujoco_cam_id]
     cam_pos_world = cam_xpos_in[worldid, mujoco_cam_id]
-    world_bvh_root = group_root[worldid]
+    world_bvh_root = group_root[worldid] if wp.static(rc_static["is_warp"]) else int(0)
     color_accum = wp.vec3(0.0)
 
     if wp.static(not rc_static["use_precomputed_rays"] or rc_static["has_lens_distortion"]):
@@ -1288,24 +1302,27 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             rgb_out[worldid, rgb_out_idx] = wp.uint32(0xFF000000)
           continue
 
+      # Load cam_mat_world locally and keep only ray_cos live across ray traversal.
+      cam_mat_world = cam_xmat_in[worldid, mujoco_cam_id]
       ray_origin_world = cam_pos_world
       if wp.static(rc_static["has_orthographic_camera"]):
         ray_origin_world = ray_origin_world + cam_mat_world @ ray_offset_local_cam
       ray_dir_world = cam_mat_world @ ray_dir_local_cam
+      ray_cos = -ray_dir_local_cam[2]
 
       if wp.static(rc_static["has_lens_distortion"]):
         if is_fisheye:
           # Fisheye rays can exceed 90° from optical axis and miss the planar near plane.
           if wp.static(rc_static["zfar"] > 0.0):
-            if -ray_dir_local_cam[2] > 0.0:
-              max_cam_dist = wp.static(rc_static["zfar"]) / wp.max(-ray_dir_local_cam[2], 1e-6)
+            if ray_cos > 0.0:
+              max_cam_dist = wp.static(rc_static["zfar"]) / wp.max(ray_cos, 1e-6)
             else:
               max_cam_dist = float(MJ_MAXVAL)
           else:
             max_cam_dist = float(MJ_MAXVAL)
         else:
           # Start primary rays on the near plane.
-          inv_cos = 1.0 / wp.max(-ray_dir_local_cam[2], 1e-6)
+          inv_cos = 1.0 / wp.max(ray_cos, 1e-6)
           ray_origin_world = ray_origin_world + wp.static(rc_static["znear"]) * inv_cos * ray_dir_world
           if wp.static(rc_static["zfar"] > 0.0):
             max_cam_dist = wp.static(rc_static["zfar"] - rc_static["znear"]) * inv_cos
@@ -1313,7 +1330,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             max_cam_dist = float(MJ_MAXVAL)
       else:
         # Start primary rays on the near plane.
-        inv_cos = 1.0 / wp.max(-ray_dir_local_cam[2], 1e-6)
+        inv_cos = 1.0 / wp.max(ray_cos, 1e-6)
         ray_origin_world = ray_origin_world + wp.static(rc_static["znear"]) * inv_cos * ray_dir_world
 
         if wp.static(rc_static["zfar"] > 0.0):
@@ -1354,7 +1371,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         wp.static(rc_static["enable_backface_culling"]),
       )
       if wp.static(rc_static["zfar"] > 0.0):
-        if geom_id != -1 and (dist * -ray_dir_local_cam[2]) > wp.static(rc_static["zfar"]) - znear_cam:
+        if geom_id != -1 and (dist * ray_cos) > wp.static(rc_static["zfar"]) - znear_cam:
           geom_id = -1
 
       splat_color = wp.vec3(0.0)
@@ -1389,19 +1406,19 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             depth = 0.0
             if wp.static(has_splats):
               if splat_depth > 0.0:
-                depth = splat_depth * -ray_dir_local_cam[2] + znear_cam
+                depth = splat_depth * ray_cos + znear_cam
             depth_out[worldid, depth_out_idx] = depth
           else:
             # Planar depth: project distance onto the optical axis.
             # In camera-local coordinates, the optical axis is -Z. The Z-component of the
-            # normalized ray direction is negative, so -ray_dir_local_cam[2] gives cos(θ)
+            # normalized ray direction is negative, so ray_cos gives cos(θ)
             # between the ray and the optical axis. A fisheye camera can see rays at 90°
             # or more from the optical axis, whose planar depth is not positive.
             depth = dist
             if wp.static(has_splats):
               if splat_depth > 0.0:
                 depth = splat_depth
-            depth_out[worldid, depth_out_idx] = depth * -ray_dir_local_cam[2] + znear_cam
+            depth_out[worldid, depth_out_idx] = depth * ray_cos + znear_cam
 
       if wp.static(not rc_static["any_rgb"]):
         return
@@ -1440,7 +1457,12 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           rgb_out[worldid, rgb_out_idx] = wp.static(rc_static["background_color"])
         continue
 
-      if wp.static(rc_static["enable_vertex_normals"]) and geom_id >= 0 and mesh_id >= 0 and f >= 0:
+      if (
+        wp.static(rc_static["enable_vertex_normals"] and rc_static["has_mesh_or_sdf"])
+        and geom_id >= 0
+        and mesh_id >= 0
+        and f >= 0
+      ):
         gtype = geom_type[geom_id]
         if gtype == int(GeomType.MESH.value) or gtype == int(GeomType.SDF.value):
           mat = math.quat_to_mat(geom_xquat_in[worldid, geom_id])
@@ -1471,7 +1493,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
       base_color = wp.vec3(color[0], color[1], color[2])
 
-      if wp.static(rc_static["use_textures"]):
+      if wp.static(rc_static["has_textures"]):
         if mat_id >= 0:
           tex_id = mat_texid[worldid % mat_texid.shape[0], mat_id, 1]
           if tex_id >= 0:
@@ -1525,15 +1547,16 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
       view_dir = -ray_dir_world
 
-      light_cutoff_worldid = light_cutoff[worldid % light_cutoff.shape[0]]
-      light_type_worldid = light_type[worldid % light_type.shape[0]]
-      light_castshadow_worldid = light_castshadow[worldid % light_castshadow.shape[0]]
-      light_xpos_in_worldid = light_xpos_in[worldid]
-      light_xdir_in_worldid = light_xdir_in[worldid]
-      light_attenuation_worldid = light_attenuation[worldid % light_attenuation.shape[0]]
-      light_exponent_worldid = light_exponent[worldid % light_exponent.shape[0]]
-      light_diffuse_worldid = light_diffuse[worldid % light_diffuse.shape[0]]
-      light_specular_worldid = light_specular[worldid % light_specular.shape[0]]
+      if wp.static(M_NLIGHT > 0):
+        light_cutoff_worldid = light_cutoff[worldid % light_cutoff.shape[0]]
+        light_type_worldid = light_type[worldid % light_type.shape[0]]
+        light_castshadow_worldid = light_castshadow[worldid % light_castshadow.shape[0]]
+        light_xpos_in_worldid = light_xpos_in[worldid]
+        light_xdir_in_worldid = light_xdir_in[worldid]
+        light_attenuation_worldid = light_attenuation[worldid % light_attenuation.shape[0]]
+        light_exponent_worldid = light_exponent[worldid % light_exponent.shape[0]]
+        light_diffuse_worldid = light_diffuse[worldid % light_diffuse.shape[0]]
+        light_specular_worldid = light_specular[worldid % light_specular.shape[0]]
       # Apply Lighting for each light
       for light_index in range(wp.static(M_NLIGHT)):
         diff_rgb, spec_rgb = compute_lighting(
@@ -1549,7 +1572,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           geom_xpos_in,
           geom_xquat_in,
           flexvert_xpos_in,
-          use_shadows,
           bvh_id,
           world_bvh_root,
           bvh_ngeom,
@@ -1590,8 +1612,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       # Apply Headlight
       if wp.static(rc_static["headlight_active"]):
         cam_pos = ray_origin_world
-        cam_fwd = -cam_mat_world[:, 2]
-        hl_diff, hl_spec = compute_lighting(
+        cam_fwd = -cam_xmat_in[worldid, mujoco_cam_id][:, 2]
+        hl_diff, hl_spec = compute_headlight(
           geom_type,
           geom_dataid,
           geom_matid,
@@ -1604,7 +1626,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           geom_xpos_in,
           geom_xquat_in,
           flexvert_xpos_in,
-          use_shadows,
           bvh_id,
           world_bvh_root,
           bvh_ngeom,
@@ -1723,7 +1744,6 @@ def render(m: Model, d: Data, rc: RenderContext):
     rc.nrender,
     rc.total_rays,
     rc.samples_per_pixel * rc.samples_per_pixel,
-    rc.use_shadows,
     rc.bvh_ngeom,
     rc.bvh_nflexgeom,
     rc.cam_res,

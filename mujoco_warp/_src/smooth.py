@@ -722,6 +722,7 @@ def kinematics1(m: Model, d: Data):
   wp.launch(
     _kinematics_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.kinematics_branch,
     inputs=[
       m.qpos0,
       m.body_parentid,
@@ -1981,7 +1982,7 @@ def _tile_cholesky_factorize_block(tile: TileSet, enable_sleep: bool = False):
     block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
 
     L = wp.tile_reshape(block, (block_size, block_size))
-    wp.tile_cholesky_inplace(L, fill_mode="upper")
+    wp.tile_cholesky_inplace(L, fill_mode="upper", zero_opposite=False)
     wp.tile_store(L_out[worldid], wp.tile_reshape(L, (block_area,)), offset=(qLD_block_adr[start],))
 
   return kernel
@@ -2096,6 +2097,7 @@ def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False, enable_sleep: bo
   wp.launch(
     _cacc_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.cacc_branch,
     inputs=[
       m.body_parentid,
       m.body_dofnum,
@@ -3565,6 +3567,7 @@ def com_vel(m: Model, d: Data):
   wp.launch(
     _comvel_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.comvel_branch,
     inputs=[
       m.body_jntnum,
       m.body_jntadr,
@@ -4891,7 +4894,7 @@ def _tile_cholesky_factorize_solve_block(tile: TileSet, enable_sleep: bool = Fal
     block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
 
     L = wp.tile_reshape(block, (block_size, block_size))
-    wp.tile_cholesky_inplace(L, fill_mode="upper")
+    wp.tile_cholesky_inplace(L, fill_mode="upper", zero_opposite=False)
     if wp.static(store_factor):
       wp.tile_store(L_out[worldid], wp.tile_reshape(L, (block_area,)), offset=(qLD_block_adr[start],))
 
@@ -4997,7 +5000,7 @@ def _factor_solve_blocks(
       )
 
 
-def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
+def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True, x_scratch: Optional[wp.array] = None):
   """Factorizes and solves the inertia-like linear system.
 
   Compact blocks use reciprocal diagonals, full small blocks use scalar Cholesky, dense blocks use
@@ -5012,13 +5015,14 @@ def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
     x: Output array for the solution.
     y: Input right-hand side array.
     store_factor: Write the factor of dense blocks to L; scalar and sparse blocks always use L.
+    x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
   """
   if m.M_tiles:
     _factor_solve_blocks(m, d, M, L, D, x, y, store_factor)
   if L.shape[1] > m.qLD_block_total:
     L_ldl = L[:, m.qLD_block_total :]
     _factor_i_sparse(m, d, M, L_ldl, D)
-    _solve_LD_sparse(m, d, L_ldl, D, x, y)
+    _solve_LD_sparse(m, d, L_ldl, D, x, y, x_scratch=x_scratch)
 
 
 @cache_kernel
