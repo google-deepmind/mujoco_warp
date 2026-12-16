@@ -3421,6 +3421,8 @@ class SolverContext:
   # holds whether each diagonal tile has off-diagonal entries until the symbolic factorization
   h_tile_is_diag: Optional[wp.array2d[int]] = None
   h_rhs_work: Optional[wp.array3d[float]] = None
+  # tiles touched by rows changed since the last factorization (multi-block: and their columns)
+  h_dirty: Optional[wp.array2d[wp.uint64]] = None
   cap_H: Optional[wp.array4d[float]] = None
   cap_sigma: Optional[wp.array2d[int]] = None
   cap_tab_n: Optional[wp.array2d[int]] = None

@@ -5386,6 +5386,27 @@ class SolverSleepTest(parameterized.TestCase):
     np.testing.assert_array_equal(search_noflip[0], sentinel)
     np.testing.assert_allclose(search_noflip[1], np.linalg.solve(h_sym[1], -new_grad_nv[1]), atol=1e-3, rtol=1e-3)
 
+  @parameterized.parameters(20, 86)
+  def test_newton_partial_refactorization(self, nbox):
+    """Refactoring the columns that changed rows reach gives a full refactorization's result."""
+    # 120 DOFs factor in one block on 16 x 16 tiles, 516 in several blocks on 32 x 32 tiles
+    m, d = _megakernel_fixture("pyramidal", "sparse", nbox)
+    m.opt.deterministic = int(types.DeterminismType.ATOMICS)
+
+    solver.solve(m, d, dataclasses.replace(solver.create_solver_context(m, d), h_dirty=None))
+    qacc, force, niter = d.qacc.numpy(), d.efc.force.numpy(), d.solver_niter.numpy()
+    self.assertGreater(niter.min(), 2)
+
+    ctx = solver.create_solver_context(m, d)
+    self.assertIsNotNone(ctx.h_dirty)
+    d.qacc.fill_(wp.inf)
+    d.efc.force.fill_(wp.inf)
+    solver.solve(m, d, ctx)
+    np.testing.assert_array_equal(d.qacc.numpy(), qacc)
+    for w, n in enumerate(d.nefc.numpy()):
+      np.testing.assert_array_equal(d.efc.force.numpy()[w, :n], force[w, :n])
+    np.testing.assert_array_equal(d.solver_niter.numpy(), niter)
+
   def test_newton_sparse_tiles_multiblock_shared_threadblocks(self):
     """One threadblock taking a whole panel solves like one threadblock per tile."""
     bodies = self._free_spheres_xml(86, cols=10, spacing=0.25, low_ids=(0, 40))

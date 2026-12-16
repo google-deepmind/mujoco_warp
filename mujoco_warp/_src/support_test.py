@@ -973,6 +973,7 @@ class SupportTest(parameterized.TestCase):
         col_mask_in[worldid],
         tile_is_diag_in[worldid],
         nv_pad,
+        wp.uint64(0),
         hfactor_out[worldid],
         search_out[worldid],
       )
