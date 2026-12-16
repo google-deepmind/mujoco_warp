@@ -10541,11 +10541,6 @@ _ONCHIP_STAGE_ROWS = 4
 _ONCHIP_STAGE_BUFFERS = 2
 
 
-def onchip_jacobian_aligned(J: wp.array) -> bool:
-  """Whether J is contiguous storage on a 16-byte boundary (a Jacobian without rows has none)."""
-  return J.ptr is not None and J.ptr % 16 == 0 and J.is_contiguous
-
-
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   """Whether the megakernel of a model is the on-chip tier."""
   if not d.qacc.device.is_cuda or m.nv > types.H_ONE_TILE_MAX:
@@ -10554,9 +10549,9 @@ def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   # the megakernel there; sparse elliptic models keep the megakernel's incremental Hessian)
   if m.opt.cone == types.ConeType.ELLIPTIC and (m.is_sparse or m.nv > 32):
     return False
-  # the tier copies a dense Jacobian row 16 bytes at a time: every row must start on such a
-  # boundary
-  if not m.is_sparse and not (onchip_jacobian_aligned(d.efc.J) and d.efc.J.shape[2] % 4 == 0):
+  # the tier copies a dense Jacobian row 16 bytes at a time, which must be aligned
+  J = d.efc.J
+  if not m.is_sparse and (J.ptr % 16 != 0 or J.strides[1] % 16 != 0 or J.strides[2] != 4):
     return False
   return d.njmax <= _ONCHIP_ROW_FACTOR * _onchip_rows(m, d)[1]
 
@@ -11240,11 +11235,6 @@ def solve_megakernel_onchip(
         for j in range(wp.static(TS)):
           m0[j] = wp.tile_extract(sf, SJ + tid * wp.static(TSP) + j)
         diag = wp.tile_extract(sf, SJ + tid * wp.static(TSP) + tid)
-      elif wp.static(ISLAND):
-        # a dof past the group's: its unit row keeps the factorization's steps the same code
-        for j in range(wp.static(TS)):
-          if j == tid:
-            m0[j] = 1.0
       if tid < wp.static(TSP):
         fset(sf, VEC + tid, qacc)
       scale = 1.0 / wp.max(types.MJ_MINVAL, wp.tile_reduce(wp.add, wp.tile(diag))[0])

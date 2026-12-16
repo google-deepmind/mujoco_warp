@@ -52,7 +52,6 @@ from mujoco_warp._src.solver import jtdaj_upper_nblock
 from mujoco_warp._src.solver import linesearch_iterative_kernel_func
 from mujoco_warp._src.solver import newton_converged
 from mujoco_warp._src.solver import onchip_block_dim
-from mujoco_warp._src.solver import onchip_jacobian_aligned
 from mujoco_warp._src.solver import onchip_row_budget
 from mujoco_warp._src.solver import solve_megakernel_onchip
 from mujoco_warp._src.support import mul_m_indices
@@ -2139,8 +2138,11 @@ def _onchip_groups(m: types.Model, d: types.Data) -> bool:
     and m.opt.iterations > 0
     # a row can hold the DOFs of sleeping trees, which are outside its group
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
-    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within efc.J
-    and onchip_jacobian_aligned(d.efc.J)
+    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a
+    # contiguous efc.J
+    and d.efc.J.ptr is not None
+    and d.efc.J.ptr % 16 == 0
+    and d.efc.J.is_contiguous
   )
 
 
