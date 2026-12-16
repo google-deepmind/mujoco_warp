@@ -1582,7 +1582,6 @@ def _megakernel(
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     group_count_in: wp.array[int],
     group_list_in: wp.array2d[int],
@@ -1722,7 +1721,6 @@ def _megakernel(
             efc_D_in,
             efc_frictionloss_in,
             njmax_in,
-            nacon_in,
             u,
             lane,
             scale_in,
@@ -2314,7 +2312,6 @@ def _launch_megakernel(
       d.efc.D,
       d.efc.frictionloss,
       d.njmax,
-      d.nacon,
       ctx.group_count,
       ctx.group_list,
       _nblock(d),
