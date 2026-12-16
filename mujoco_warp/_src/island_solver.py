@@ -2914,7 +2914,7 @@ def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
     world_blocks=wp.empty((d.nworld, d.njmax) if elliptic else (0, 0), dtype=int),
     world_block_nrow=wp.empty((d.nworld, d.njmax) if elliptic else (0, 0), dtype=int),
     flip_rows=wp.empty((d.nworld, d.njmax), dtype=int),
-    factor_mode=wp.zeros(d.nworld * m.ntree, dtype=int),
+    factor_mode=wp.empty(d.nworld * m.ntree, dtype=int),
     round=wp.empty(1, dtype=int),
     active=wp.empty(1, dtype=int),
   )
@@ -2940,6 +2940,7 @@ def _large_init(
   pool_unit_out: wp.array[int],
   nhead_out: wp.array[int],
   flips_out: wp.array[wp.vec3i],
+  factor_mode_out: wp.array[int],
 ):
   """A problem of the factorization per large group: its factor is its block of the U pool."""
   p = wp.tid()
@@ -2953,6 +2954,7 @@ def _large_init(
     u = group_list_in[4, p]
   pool_unit_out[p] = u
   if u >= 0:
+    factor_mode_out[u] = 0
     pool_world_out[p] = u // ntree
     pool_base_out[p] = _TILE * _TILE * tilebase_in[u]
     pool_ntile_out[p] = ntile_in[u]
@@ -2990,6 +2992,7 @@ def _large_heads(
   efc_type_in: wp.array2d[int],
   efc_id_in: wp.array2d[int],
   # In:
+  round_in: wp.array[int],
   pool_unit_in: wp.array[int],
   lanes: int,
   group_nefc_in: wp.array[int],
@@ -2999,10 +3002,13 @@ def _large_heads(
   heads_out: wp.array2d[int],
   head_nrow_out: wp.array2d[int],
 ):
-  """A large group's rows that lead the rows with their columns (_head), listed in its rows."""
+  """A large group's rows that lead the rows with their columns (_head), listed in its rows.
+
+  In the first round (the rows are a step's).
+  """
   p, lane = wp.tid()
   u = pool_unit_in[p]
-  if u < 0:
+  if u < 0 or round_in[0] > 0:
     return
   worldid = u // problems.ntree
   row0 = problems.rowadr[u]
@@ -3997,6 +4003,22 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
   done = ctx.done.reshape(flat)
   wp.launch(_large_round_begin, dim=max(1, lg.world_nblock.shape[0]), outputs=[lg.active, lg.world_nblock])
   wp.launch(
+    _large_heads,
+    dim=(n, lanes),
+    inputs=[
+      d.contact.dim,
+      d.contact.efc_address,
+      d.efc.type,
+      d.efc.id,
+      lg.round,
+      unit,
+      lanes,
+      g.group_nefc.reshape(flat),
+      problems,
+    ],
+    outputs=[lg.nhead, lg.heads, lg.head_nrow],
+  )
+  wp.launch(
     _large_search(island.dense_width(m)),
     dim=(n, lanes),
     inputs=[
@@ -4200,23 +4222,7 @@ def _solve_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       ctx.ntile.reshape(flat),
       ctx.vbase.reshape(flat),
     ],
-    outputs=[lg.round, lg.active, pool.world, pool.base, pool.ntile, pool.vbase, pool.unit, lg.nhead, lg.flips],
-  )
-  lanes = _large_lanes(d)
-  wp.launch(
-    _large_heads,
-    dim=(pool.unit.shape[0], lanes),
-    inputs=[
-      d.contact.dim,
-      d.contact.efc_address,
-      d.efc.type,
-      d.efc.id,
-      pool.unit,
-      lanes,
-      g.group_nefc.reshape(flat),
-      _problems(m, d, ctx, g),
-    ],
-    outputs=[lg.nhead, lg.heads, lg.head_nrow],
+    outputs=[lg.round, lg.active, pool.world, pool.base, pool.ntile, pool.vbase, pool.unit, lg.nhead, lg.flips, lg.factor_mode],
   )
   if rhs:
     _large_round(m, d, ctx, g, lg, rhs)
