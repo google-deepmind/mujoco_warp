@@ -2181,10 +2181,10 @@ class DerivativeTest(parameterized.TestCase):
       <mujoco>
         <option solver="CG" integrator="discrete" timestep="0.005"/>
         <worldbody>
-          <geom type="plane" size="1 1 0.1"/>
+          <geom type="plane" size="1 1 0.1" contype="3" conaffinity="3"/>
           <site name="anchor" pos="0 0 0.2"/>
           <flexcomp name="string" type="grid" dim="2" count="3 3 1" spacing="0.05 0.05 1" pos="0 0 0.001" radius="0.005" mass="0.05">
-            <contact contype="1" conaffinity="1"/>
+            <contact selfcollide="none" contype="2" conaffinity="2"/>
             <elasticity young="1e4" poisson="0.2" thickness="1e-3" elastic2d="stretch"/>
           </flexcomp>
           <body pos="0.1 0 0.002">
@@ -2749,14 +2749,14 @@ class DerivativeTest(parameterized.TestCase):
       <mujoco>
         <option integrator="discrete" timestep="0.002"/>
         <worldbody>
-          <geom name="floor" type="plane" size="2 2 0.01"/>
+          <geom name="floor" type="plane" size="2 2 0.01" contype="3" conaffinity="3"/>
           <body name="dyn_obstacle" pos="0.2 0 0.02">
             <joint type="slide" axis="1 0 0"/>
             <geom type="box" size="0.1 0.1 0.02" mass="1.0"/>
           </body>
           <flexcomp name="f0" type="grid" count="2 2 1" spacing="0.06 0.06 0.06"
                     pos="0 0 0.005" euler="25 35 15" dim="2" radius="0.015" mass="0.4" dof="full">
-            <contact selfcollide="none"/>
+            <contact selfcollide="none" contype="2" conaffinity="2"/>
           </flexcomp>
         </worldbody>
       </mujoco>
@@ -3635,7 +3635,9 @@ class DerivativeTest(parameterized.TestCase):
     spec = mujoco.MjSpec.from_string(
       f"""
       <mujoco>
-        <option integrator="discrete" timestep="0.005" gravity="0 0 0"/>
+        <option integrator="discrete" timestep="0.005" gravity="0 0 0">
+          <flag contact="disable"/>
+        </option>
         <worldbody>
           <body name="v0"><inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
             <joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide" axis="0 0 1"/>
@@ -5111,14 +5113,14 @@ class DerivativeTest(parameterized.TestCase):
           <flexcomp name="cloth" type="grid" count="2 2 1" spacing="0.1 0.1 0.1" pos="-0.4 0 0.2"
                     dim="2" radius="0.01" mass="0.4">
             <pin id="0"/>
-            <contact selfcollide="none"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
             <elasticity young="2e4" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.02"/>
           </flexcomp>
           <body name="arm" pos="0 0 0.25">
             <joint type="ball" damping="0.1"/>
-            <geom size="0.03" mass="0.3"/>
+            <geom size="0.03" mass="0.3" contype="0" conaffinity="0"/>
             <body name="mount" pos="0.08 0 0">
-              <geom size="0.02" mass="0.1"/>
+              <geom size="0.02" mass="0.1" contype="0" conaffinity="0"/>
               <flexcomp name="cable" type="grid" count="5 1 1" spacing="0.06 0.06 0.06"
                         pos="0.02 0.01 -0.24" dim="1" radius="0.02" mass="0.5">
                 <pin id="0 1"/>
@@ -5220,7 +5222,7 @@ class DerivativeTest(parameterized.TestCase):
       <mujoco>
         <option integrator="discrete" iterations="300" tolerance="1e-10" ls_tolerance="1e-6"/>
         <worldbody>
-          <geom type="plane" size="2 2 0.05"/>
+          <geom type="plane" size="2 2 0.05" contype="6" conaffinity="6"/>
           <body name="finger_l" pos="-0.15 0 0.25">
             <joint axis="0 1 0" damping="0.1"/>
             <geom size="0.03" mass="0.3"/>
@@ -5229,7 +5231,7 @@ class DerivativeTest(parameterized.TestCase):
               <flexcomp name="vol_pad" type="grid" count="2 2 2" spacing="0.08 0.08 0.08"
                         pos="0 0 -0.14" dim="3" dof="trilinear" radius="0.015" mass="0.4">
                 <pin id="2 3 6 7"/>
-                <contact selfcollide="none"/>
+                <contact selfcollide="none" contype="2" conaffinity="2"/>
                 <elasticity young="3e4" poisson="0.3" damping="0.03"/>
               </flexcomp>
             </body>
@@ -5243,7 +5245,7 @@ class DerivativeTest(parameterized.TestCase):
                         spacing="0.04 0.04 0.04" pos="0 0 -0.1" dim="2" dof="trilinear"
                         radius="0.01" mass="0.3">
                 <pin id="0 1"/>
-                <contact selfcollide="none"/>
+                <contact selfcollide="none" contype="4" conaffinity="4"/>
                 <elasticity young="2e4" poisson="0.3" thickness="0.005" elastic2d="both" damping="0.02"/>
               </flexcomp>
             </body>
@@ -5592,11 +5594,11 @@ class DerivativeTest(parameterized.TestCase):
           <flag warmstart="disable"/>
         </option>
         <worldbody>
-          <geom name="floor" type="plane" size="2 2 0.1" condim="6"/>
+          <geom name="floor" type="plane" size="2 2 0.1" condim="6" contype="3" conaffinity="3"/>
           <flexcomp name="strip" type="grid" count="5 1 1" spacing="0.08 0.08 0.08" pos="0 0 0.012"
                     radius="0.006" dim="1" mass="0.1">
             <pin id="0 1"/>
-            <contact selfcollide="none"/>
+            <contact selfcollide="none" contype="2" conaffinity="2"/>
             <elasticity young="2e6" damping="0.02" section="box" sectionsize="0.02 0.006"/>
           </flexcomp>
           <body name="ball" pos="0.5 0 0.045">

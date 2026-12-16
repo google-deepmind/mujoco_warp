@@ -2,7 +2,7 @@
 
 ## Description
 
-Deformables sourced from [MuJoCo `model/flex`](https://github.com/google-deepmind/mujoco/tree/8b76151a21e003925626ffbe3b7d325a35246b50/model/flex) and [`model/plastic`](https://github.com/google-deepmind/mujoco/tree/8b76151a21e003925626ffbe3b7d325a35246b50/model/plastic), exercising 1D elastic rods, 2D cloth and shells, and 3D volumetric elastic and elasto-plastic soft bodies under the discrete integrator and [MuJoCo deformable objects](https://mujoco.readthedocs.io/en/stable/modeling.html#deformable-objects).
+Deformables sourced from [MuJoCo `model/flex`](https://github.com/google-deepmind/mujoco/tree/1e2ca7803a7ad023c42911334c91758f4cc58436/model/flex) and [`model/plastic`](https://github.com/google-deepmind/mujoco/tree/1e2ca7803a7ad023c42911334c91758f4cc58436/model/plastic), exercising 1D elastic rods, 2D cloth and shells, and 3D volumetric elastic and elasto-plastic soft bodies under the discrete integrator and [MuJoCo deformable objects](https://mujoco.readthedocs.io/en/stable/modeling.html#deformable-objects).
 
 ### flex_curved_rods
 
@@ -42,7 +42,7 @@ A cylinder-driven flexible dipper arm mechanism modeled as a 1D box-section rod 
 
 ### flex_drape
 
-Three stacked 13×13 2D cloths dropped over a sphere with passive flex self-collision, layer-to-layer contact, and sphere contact.
+Three stacked 13×13 2D cloths dropped over a sphere with flex self-collision, layer-to-layer contact, and sphere contact.
 
 | Property | Value |
 |----------|-------|
@@ -51,7 +51,7 @@ Three stacked 13×13 2D cloths dropped over a sphere with passive flex self-coll
 | Actuators | 0 |
 | Geoms | 2 |
 | Timestep | 0.002s |
-| Solver | Newton |
+| Solver | CG |
 | Friction | Pyramidal |
 | Integrator | Discrete |
 | Matrix Format | Sparse |
@@ -69,7 +69,7 @@ A 2D triangular cloth mesh with stretch and bending elasticity draped over a rig
 | Actuators | 0 |
 | Geoms | 21 |
 | Timestep | 0.005s |
-| Solver | Newton |
+| Solver | CG |
 | Friction | Pyramidal |
 | Integrator | Discrete |
 | Matrix Format | Sparse |
@@ -78,7 +78,7 @@ A 2D triangular cloth mesh with stretch and bending elasticity draped over a rig
 
 ### flex_bunny_shell
 
-A 2D trilinearly interpolated shell (`dof="trilinear"`, `elastic2d="bend"`, `equality="strain"`) embedded on a 4,968-triangle Stanford Bunny surface mesh, compressed by an overhead press plate (`bunny_shell.npz`) and released.
+A 2D trilinearly interpolated shell (`dof="trilinear"`, `elastic2d="both"`) embedded on a 4,968-triangle Stanford Bunny surface mesh, compressed by an overhead press plate (`bunny_shell.npz`) and released.
 
 | Property | Value |
 |----------|-------|
@@ -105,7 +105,7 @@ A 24×4×4 3D tetrahedral soft body (1,242 tetrahedra) dropping onto a hinged cy
 | Actuators | 1 |
 | Geoms | 2 |
 | Timestep | 0.001s |
-| Solver | Newton |
+| Solver | CG |
 | Friction | Pyramidal |
 | Integrator | Discrete |
 | Matrix Format | Sparse |
@@ -132,7 +132,7 @@ A parallel gripper with two pinned 3D trilinearly interpolated compliant pads (`
 
 ### flex_hollow_vs_solid
 
-Two grippers squeezing a pair of 3D trilinearly interpolated blocks (`hollow_vs_solid.npz`): a solid volume (`elastic2d="none"`) alongside a hollow bending shell (`elastic2d="bend"`), both with strain equality constraints and elliptic friction.
+Two grippers squeezing a pair of 3D trilinearly interpolated blocks (`hollow_vs_solid.npz`): a solid volume (`elastic2d="none"`, strain equality constraints) alongside a hollow shell (`elastic2d="both"`), both with elliptic friction.
 
 | Property | Value |
 |----------|-------|
@@ -204,9 +204,9 @@ Two 17×17 2D sheets (one elastic cloth, one elasto-plastic paper with 2D bendin
 
 ## Creation steps
 
-1. Each benchmark assembles the upstream [`model/flex`](https://github.com/google-deepmind/mujoco/tree/8b76151a21e003925626ffbe3b7d325a35246b50/model/flex) or [`model/plastic`](https://github.com/google-deepmind/mujoco/tree/8b76151a21e003925626ffbe3b7d325a35246b50/model/plastic) directory directly from the pinned [`google-deepmind/mujoco`](https://github.com/google-deepmind/mujoco) revision in `__init__.py` without duplicating MJCF or mesh assets in this repository.
+1. Each benchmark assembles the upstream [`model/flex`](https://github.com/google-deepmind/mujoco/tree/1e2ca7803a7ad023c42911334c91758f4cc58436/model/flex) or [`model/plastic`](https://github.com/google-deepmind/mujoco/tree/1e2ca7803a7ad023c42911334c91758f4cc58436/model/plastic) directory directly from the pinned [`google-deepmind/mujoco`](https://github.com/google-deepmind/mujoco) revision in `__init__.py` without duplicating MJCF or mesh assets in this repository.
 2. Passive scenes (`flex_curved_rods`, `flex_drape`, `flex_poncho`, `flex_floppy`, `flex_strain`, `flex_roller`, `flex_paper`) and the self-driving `flex_dipper` mechanism run with zero control input and their upstream XML options (with `opt.iterations=1000` on `flex_drape` and `opt.iterations=400` on `flex_paper`).
-3. Actuated manipulation scenes include open-loop control trajectories: `bunny_shell.npz` lowers and releases the overhead press plate, `gripper.npz` closes the compliant pads and lifts the rigid box, and `hollow_vs_solid.npz` repeatedly squeezes and releases both trilinear blocks.
+3. Actuated manipulation scenes include open-loop control trajectories: `bunny_shell.npz` lowers and releases the overhead press plate, `gripper.npz` closes the compliant pads and lifts the rigid box, and `hollow_vs_solid.npz` repeatedly squeezes and releases both trilinear blocks (with `opt.iterations=400`).
 
 ## License
 
