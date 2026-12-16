@@ -1476,7 +1476,7 @@ def _metric_solve(m: Model, d: Data, x: wp.array, rhs: wp.array, overflow_out: w
   unit = wp.empty_like(rhs)
   work = wp.empty_like(rhs)
   delta = wp.empty_like(rhs)
-  efm_con, flex_scratch = derivative.eff_mul_m_scratch(m, d)
+  flex_scratch = derivative.eff_mul_m_scratch(m, d)
   m_inner = dataclasses.replace(
     m,
     opt=dataclasses.replace(m.opt, warn_overflow=m.opt.warn_overflow & ~int(OverflowType.ITERATIONS)),
@@ -1484,13 +1484,13 @@ def _metric_solve(m: Model, d: Data, x: wp.array, rhs: wp.array, overflow_out: w
   rhs_norms = _normalized(rhs, unit, det_atomics)
   derivative.eff_solve(m_inner, d, x, unit)
   for _ in range(_SOLVE_REFINEMENTS):
-    derivative.eff_mul_m(m, d, work, x, efm_con=efm_con, flex_scratch=flex_scratch)
+    derivative.eff_mul_m(m, d, work, x, flex_scratch=flex_scratch)
     wp.launch(_residual, dim=rhs.shape, inputs=[unit], outputs=[work])
     res_norms = _normalized(work, work, det_atomics)
     derivative.eff_solve(m_inner, d, delta, work)
     wp.launch(_add_scaled, dim=rhs.shape, inputs=[delta, res_norms], outputs=[x])
   if overflow_out is not None:
-    derivative.eff_mul_m(m, d, work, x, efm_con=efm_con, flex_scratch=flex_scratch)
+    derivative.eff_mul_m(m, d, work, x, flex_scratch=flex_scratch)
     res_squares = wp.zeros(rhs.shape[0], dtype=float, device=rhs.device)
     scale_squares = wp.zeros(rhs.shape[0], dtype=float, device=rhs.device)
     wp.launch(
@@ -1674,7 +1674,7 @@ def _cg_constrained_solve(
   inertia_scale = wp.empty(nworld, dtype=float)
   zero_nv = wp.zeros((nworld, nv), dtype=float)
   zero_efc = wp.zeros((nworld, d_bwd.njmax), dtype=float)
-  efm_con, flex_scratch = derivative.eff_mul_m_scratch(m, d_bwd)
+  flex_scratch = derivative.eff_mul_m_scratch(m, d_bwd)
 
   solver.launch_inertia_scale(m, d_bwd.M, inertia_scale)
   tw_diag = wp.empty((nworld, nv), dtype=float) if m.nefmdof > 0 else None
@@ -1723,7 +1723,7 @@ def _cg_constrained_solve(
   rhs_norms = _normalized(rhs, unit, det_atomics)
   _cg_pass(unit, rhs_norms, x)
   for _ in range(_SOLVE_REFINEMENTS):
-    derivative.eff_mul_m(m, d_bwd, work, x, efm_con=efm_con, flex_scratch=flex_scratch)
+    derivative.eff_mul_m(m, d_bwd, work, x, flex_scratch=flex_scratch)
     wp.launch(
       _add_jtdj_mul(m.is_sparse, max_records, det_atomics),
       dim=(nworld, d_bwd.njmax),
@@ -1762,7 +1762,7 @@ def _newton_constrained_solve(
   rhs_norms = _normalized(rhs, unit, det_atomics)
 
   solver_ctx = solver.create_solver_context(m, d_bwd)
-  solver_ctx.efm_con, solver_ctx.flex_scratch = derivative.eff_mul_m_scratch(m, d_bwd)
+  solver_ctx.flex_scratch = derivative.eff_mul_m_scratch(m, d_bwd)
 
   zero_nv = wp.zeros((nworld, nv), dtype=float)
   zero_efc = wp.zeros((nworld, d_bwd.njmax), dtype=float)
@@ -1792,7 +1792,6 @@ _MODEL_REASON_SCALARS = (
   "nplastic",
   "nmocap",
   "has_non_simple_flex",
-  "has_flex_passive",
   "has_flex_edge_stiff_damp",
   "has_fluid",
   "flg_adhesion",
@@ -1802,7 +1801,6 @@ _MODEL_REASON_ARRAYS = (
   "flex_dim",
   "flex_interp",
   "flex_simple",
-  "flex_passive",
   "flex_edgestiffness",
   "flex_edgedamping",
   "flex_edgeequality",
@@ -2146,8 +2144,6 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
       reasons.append("interpolated flexes")
     if m.has_non_simple_flex or not np.all(host("flex_simple")):
       reasons.append("flex vertices on bodies that are not 3-slider bodies")
-    if m.has_flex_passive or np.any(host("flex_passive") != 0):
-      reasons.append("passive flex contact")
     if m.has_flex_edge_stiff_damp or np.any(host("flex_edgestiffness") != 0.0) or np.any(host("flex_edgedamping") != 0.0):
       reasons.append("flex edge stiffness or damping")
     flex_eq = host("flex_edgeequality")

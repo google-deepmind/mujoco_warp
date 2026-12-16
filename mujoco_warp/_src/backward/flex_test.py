@@ -695,7 +695,6 @@ class FlexDiffTest(parameterized.TestCase):
     dict(testcase_name="joint_friction", reason="joint friction loss", edits={"dof_frictionloss": 0.2}),
     dict(testcase_name="gravity_comp", reason="gravity compensation", edits={"body_gravcomp": 0.5}),
     dict(testcase_name="edge_damping", reason="flex edge stiffness or damping", edits={"flex_edgedamping": 1.0}),
-    dict(testcase_name="passive_contact", reason="passive flex contact", edits={"flex_passive": 1}),
     dict(testcase_name="plasticity", reason="flex plasticity", edits={"flex_plasticmode": 2}),
     dict(testcase_name="adhesion", reason="adhesion", edits={"flg_adhesion": True}),
     dict(testcase_name="surfacevel", reason="surface velocity", edits={"flg_surfacevel": True}),
