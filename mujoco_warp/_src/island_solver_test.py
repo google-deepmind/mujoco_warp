@@ -1492,10 +1492,10 @@ class IslandSolverTest(parameterized.TestCase):
           wp.capture_launch(capture.graph)
       # a kernel for the dense rows, as wide as the chain, and with pyramidal cones one each for
       # the sparse rows of a tile and of more
-      kinds = [(island.dense_width(m), False)]
+      launched = [(island.dense_width(m), False)]
       if not elliptic:
-        kinds += [(island_solver._TILE, True), (island_solver._ONE_TILE_NV, True)]
-      self.assertEqual([call.args[4:] for call in kind.call_args_list], kinds if onchip else [])
+        launched += [(island_solver._TILE, True), (island_solver._ONE_TILE_NV, True)]
+      self.assertEqual([call.args[4:] for call in kind.call_args_list], launched if onchip else [])
       nefc = d.nefc.numpy()
       force, state = d.efc.force.numpy(), d.efc.state.numpy()
       for w in range(4):
@@ -1503,7 +1503,7 @@ class IslandSolverTest(parameterized.TestCase):
         # (on-chip, a row's state is packed with its class)
         last = mujoco.mjtConstraintState.mjCNSTRSTATE_CONE if elliptic else mujoco.mjtConstraintState.mjCNSTRSTATE_LINEARPOS
         self.assertTrue(np.all((state[w, : nefc[w]] >= 0) & (state[w, : nefc[w]] <= int(last))))
-      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.Ma.numpy(), d.solver_niter.numpy()))
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.Ma.numpy(), d.solver_niter.numpy(), force, state))
     self.assertTrue(island_solver._onchip_groups(m, d))
     # groups of one tile and of 33 to 48 DOFs, and blocked ones, which stay on the megakernel; the
     # groups solved on-chip have rows of every class, some more rows than the budget, and with
@@ -1532,9 +1532,15 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertGreater(rows, nrv)
     self.assertGreater(results[1][3].max(), 2)
     np.testing.assert_array_equal(results[1][3], results[0][3])
-    # (not the rows' forces: the pyramids of a resting box share its load in more than one way)
     for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc.Ma"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+    # the rows' forces and states with elliptic cones only (the pyramids of a resting box share its
+    # load in more than one way), and sorted: the two runs order a world's contacts differently
+    if elliptic:
+      for w in range(4):
+        force0, force1 = np.sort(results[0][4][w, : nefc[w]]), np.sort(results[1][4][w, : nefc[w]])
+        np.testing.assert_allclose(force1, force0, rtol=1e-3, atol=1e-4 * np.abs(force0).max(), err_msg="efc.force")
+        np.testing.assert_array_equal(np.bincount(results[1][5][w, : nefc[w]]), np.bincount(results[0][5][w, : nefc[w]]))
 
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
   def test_onchip_groups_odd_size(self):
