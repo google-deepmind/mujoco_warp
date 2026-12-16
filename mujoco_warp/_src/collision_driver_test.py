@@ -1555,8 +1555,9 @@ class CollisionTest(parameterized.TestCase):
     """Tests that compile-time enable_extrema=False avoids local-memory spill in ccd_kernel."""
     dev = wp.get_device()
     block_dim = types.BlockDim().convex_ccd
-    pair_types = ((GeomType.MESH.value, GeomType.MESH.value, 0),)
+    geomgeomid = upper_trid_index(len(GeomType), GeomType.MESH.value, GeomType.MESH.value)
     warn_overflow = int(types.OverflowType.ALL)
+    pair_types = ((GeomType.MESH.value, GeomType.MESH.value, geomgeomid),)
     k_off = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, warn_overflow, pair_types, False, False)
     k_on = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, warn_overflow, pair_types, False, True)
     p_off = wp.get_cuda_kernel_properties(k_off, dev, block_dim=block_dim)
