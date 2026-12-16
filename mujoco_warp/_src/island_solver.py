@@ -2369,14 +2369,20 @@ def _launch_megakernels(
   megakernels are left with the others.
   """
   stream = None
-  if m.nv > (_ONE_TILE_NV if onchip == _ONCHIP_ALL else _TILE):
+  wide = m.nv > (_ONE_TILE_NV if onchip == _ONCHIP_ALL else _TILE)
+  if wide or onchip == _ONCHIP_DENSE:
     # a second stream while capturing
     stream = side_stream(d.qacc.device)
     with wp.ScopedStream(stream):
-      _launch_megakernel(m, d, ctx, g, True, rhs, onchip)
-  if onchip != _ONCHIP_ALL:
-    _launch_megakernel(m, d, ctx, g, False, rhs, onchip)
-  if onchip:
+      if wide:
+        _launch_megakernel(m, d, ctx, g, True, rhs, onchip)
+      if onchip == _ONCHIP_DENSE:
+        # beside the kernel of the dense groups: the few groups left to it take a block each as
+        # long as that kernel takes for all of its groups
+        _launch_megakernel(m, d, ctx, g, False, rhs, onchip)
+  if not onchip:
+    _launch_megakernel(m, d, ctx, g, False, rhs)
+  else:
     _launch_onchip(m, d, ctx, g, onchip)
   if stream is not None:
     wp.wait_stream(stream)
