@@ -3666,7 +3666,7 @@ def _large_flip(
 
 
 @cache_kernel
-def _large_jforce(rhs: bool):
+def _large_jforce(rhs: bool, block_dim: int):
   """The large groups' J'force, a block per group as the world solver's (_scatter_qfrc_blocks).
 
   The blocks are the rows that lead the rows with their columns (_large_heads).
@@ -3674,7 +3674,13 @@ def _large_jforce(rhs: bool):
   RHS = rhs
   scatter = solver._scatter_qfrc_blocks(True)
 
-  @wp.kernel(module="unique", enable_backward=False)
+  # as solver._update_constraint_init_qfrc_constraint_blocks: registers bound to fit block_dim
+  @wp.kernel(
+    module="unique",
+    enable_backward=False,
+    module_options={"block_dim": block_dim},
+    launch_bounds=block_dim if block_dim > 32 else None,
+  )
   def kernel(
     # Data in:
     efc_J_rownnz_in: wp.array2d[int],
@@ -3924,8 +3930,14 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
     ],
     outputs=[ctx.H],
   )
+  # a block per group, sized as the world solver's (solver._update_qfrc_constraint_blocks)
+  jforce_dim = 1
+  if d.qacc.device.is_cuda:
+    probe = _large_jforce(rhs, 32)
+    block_size, _ = wp.get_suggested_block_size(probe, d.qacc.device)
+    jforce_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, probe, num_waves=1)))
   wp.launch_tiled(
-    _large_jforce(rhs),
+    _large_jforce(rhs, jforce_dim),
     dim=n,
     inputs=[
       d.efc.J_rownnz,
@@ -3943,7 +3955,7 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       lg.flips,
       problems,
     ],
-    block_dim=lanes,
+    block_dim=jforce_dim,
   )
   wp.launch(
     _large_grad(rhs),
