@@ -2150,17 +2150,22 @@ def _onchip_groups(m: types.Model, d: types.Data) -> int:
   """Which groups are solved on-chip, as worlds are on the tier: 0 for none.
 
   Elliptic cones: the groups with dense rows, which have a tile's DOFs at most, as the tier takes
-  elliptic worlds of one warp with a dense Jacobian. With sleep also only those: a sparse row can
-  hold the DOFs of sleeping trees, which are outside its group.
+  elliptic worlds of one warp with a dense Jacobian.
   """
-  # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a contiguous
-  # efc.J
   J = d.efc.J
-  if not d.qacc.device.is_cuda or m.opt.iterations == 0 or J.ptr is None or J.ptr % 16 != 0 or not J.is_contiguous:
+  if (
+    not d.qacc.device.is_cuda
+    or m.opt.iterations == 0
+    # a sparse row can hold the DOFs of sleeping trees, which are outside its group
+    or m.opt.enableflags & types.EnableBit.SLEEP
+    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a
+    # contiguous efc.J
+    or J.ptr is None
+    or J.ptr % 16 != 0
+    or not J.is_contiguous
+  ):
     return 0
-  if m.opt.cone == types.ConeType.ELLIPTIC or m.opt.enableflags & types.EnableBit.SLEEP:
-    return _ONCHIP_DENSE
-  return _ONCHIP_ALL
+  return _ONCHIP_DENSE if m.opt.cone == types.ConeType.ELLIPTIC else _ONCHIP_ALL
 
 
 def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int):
