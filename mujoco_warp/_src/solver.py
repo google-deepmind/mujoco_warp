@@ -182,6 +182,8 @@ def create_solver_context(
     alloc_dirty = (
       alloc_sparse_tiles
       and alloc_incremental
+      # the dense H update marks no tiles
+      and m.is_sparse
       and ntiles <= 64
       and (alloc_multi_block or m.M_tile_size <= types.TILE_SIZE_JTDAJ_DENSE)
     )
@@ -7077,12 +7079,15 @@ def _prepare_h_rhs_work(
   skip_unchanged: bool = False,
   skip_noflip: bool = False,
   permuted: bool = False,
+  propagate: bool = False,
 ):
+  """propagate: also turns the marked tiles into the columns to factor again (h_dirty[:, 1])."""
   TILE_SIZE = tile_size
   NV = nv
   SKIP_UNCHANGED = skip_unchanged
   SKIP_NOFLIP = skip_noflip
   PERMUTED = permuted
+  PROPAGATE = propagate
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -7093,6 +7098,7 @@ def _prepare_h_rhs_work(
     ctx_grad_in: wp.array2d[float],
     ctx_h_in: wp.array3d[float],
     tile_is_diag_in: wp.array2d[int],
+    row_mask_in: wp.array3d[wp.uint64],
     quad_changed_count_in: wp.array[int],
     state_changed_count_in: wp.array[int],
     # Out:
@@ -7114,6 +7120,19 @@ def _prepare_h_rhs_work(
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
         return
+
+    if wp.static(PROPAGATE):
+      # a column changes with its own tiles or with a column it reads
+      if dof == 0 and quad_changed_count_in[worldid] > 0:
+        dirty = ctx_h_dirty_out[worldid, 0]
+        ntiles = row_mask_in.shape[1]
+        for tk_rev in range(ntiles):
+          tc = ntiles - 1 - tk_rev
+          bit = wp.uint64(1) << wp.uint64(tc)
+          if ((dirty & bit) | (dirty & row_mask_in[worldid, tc, 0])) != wp.uint64(0):
+            dirty = dirty | bit
+        ctx_h_dirty_out[worldid, 0] = wp.uint64(0)
+        ctx_h_dirty_out[worldid, 1] = dirty
 
     tk = dof // wp.static(TILE_SIZE)
     is_diag = tile_is_diag_in[worldid, tk] != 0
@@ -7194,30 +7213,6 @@ def _unpermute_h_solution(
   res_out[worldid, orig] = sol_perm_in[worldid, h_perm[orig], 0]
 
 
-@wp.kernel
-def _propagate_h_dirty(
-  # In:
-  ctx_done_in: wp.array[bool],
-  quad_changed_count_in: wp.array[int],
-  row_mask_in: wp.array3d[wp.uint64],
-  # Out:
-  ctx_h_dirty_out: wp.array2d[wp.uint64],
-):
-  """Columns to factor again (h_dirty[:, 1]) from the tiles marked since the last factorization."""
-  worldid = wp.tid()
-  if ctx_done_in[worldid] or quad_changed_count_in[worldid] == 0:
-    return
-  dirty = ctx_h_dirty_out[worldid, 0]
-  ntiles = row_mask_in.shape[1]
-  for tk_rev in range(ntiles):
-    tk = ntiles - 1 - tk_rev
-    bit = wp.uint64(1) << wp.uint64(tk)
-    if ((dirty & bit) | (dirty & row_mask_in[worldid, tk, 0])) != wp.uint64(0):
-      dirty = dirty | bit
-  ctx_h_dirty_out[worldid, 0] = wp.uint64(0)
-  ctx_h_dirty_out[worldid, 1] = dirty
-
-
 @cache_kernel
 def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_noflip: bool = False, partial: bool = False):
   """Factors the panel of tile column tk and the diagonal tile of column tk - 1.
@@ -7226,7 +7221,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
   Threadblock 0 takes R_(tk-1)tk and then U_(tk-1)(tk-1), which the next launch solves its panel
   against; the other threadblocks share the rest of the panel. Every tile also applies its part of
   the forward substitution R y = b to rhs_work, which is all that worlds keeping their
-  factorization (skip_unchanged) do.
+  factorization (skip_unchanged) do; with partial, so do the columns off the paths of changed rows.
   """
   TILE_SIZE = tile_size
   SKIP_UNCHANGED = skip_unchanged
@@ -7449,8 +7444,6 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
     state_changed = quad_changed
   ntiles = m.nv_pad // m.M_tile_size
   partial = skip_unchanged and h_dirty is not None
-  if partial:
-    wp.launch(_propagate_h_dirty, dim=d.nworld, inputs=[done, quad_changed, h_row_mask], outputs=[h_dirty])
   col_k = _cholesky_sparse_column(m.M_tile_size, skip_unchanged, skip_noflip, partial)
   # Threadblocks that find no tile still cost a launch slot, so high nworld gets few per world.
   max_groups = max(1, _CHOLESKY_MULTIBLOCK_THREADBLOCKS // d.nworld)
@@ -8015,10 +8008,12 @@ def _prepare_cholesky_sparse_tiles(
       include_efc,
       permuted,
     )
+  # the multi-block factorization reads the columns to factor again
+  propagate = skip_unchanged and h_dirty is not None and h_dirty.shape[1] == 2
   wp.launch(
-    _prepare_h_rhs_work(m.M_tile_size, m.nv, skip_unchanged, skip_noflip, permuted),
+    _prepare_h_rhs_work(m.M_tile_size, m.nv, skip_unchanged, skip_noflip, permuted, propagate),
     dim=(d.nworld, m.nv_pad),
-    inputs=[m.h_invperm, done, rhs, h, h_tile_is_diag, quad_changed, state_changed],
+    inputs=[m.h_invperm, done, rhs, h, h_tile_is_diag, h_row_mask, quad_changed, state_changed],
     outputs=[hfactor, h_rhs_work, h_dirty],
   )
 
