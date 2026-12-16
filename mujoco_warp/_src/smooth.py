@@ -1640,6 +1640,236 @@ def crb(m: Model, d: Data):
   )
 
 
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _com_crb_sync():
+  pass
+
+
+@cache_kernel
+def _com_pos_crb_fused(lanes: int, nblockitem: int):
+  """Fused com_pos (bodies >= 1) and crb per (world, tree-group) item."""
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    body_rootid: wp.array[int],
+    body_mass: wp.array2d[float],
+    body_subtreemass: wp.array2d[float],
+    body_inertia: wp.array2d[wp.vec3],
+    jnt_type: wp.array[int],
+    jnt_dofadr: wp.array[int],
+    jnt_bodyid: wp.array[int],
+    jnt_actuatorid: wp.array[int],
+    dof_bodyid: wp.array[int],
+    dof_jntid: wp.array[int],
+    dof_parentid: wp.array[int],
+    dof_armature: wp.array2d[float],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_armature: wp.array2d[float],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    body_subtreenum: wp.array[int],
+    com_pos_crb_groups: wp.array[wp.vec3i],
+    # Data in:
+    nworld: int,
+    xquat_in: wp.array2d[wp.quat],
+    xipos_in: wp.array2d[wp.vec3],
+    xiquat_in: wp.array2d[wp.quat],
+    xanchor_in: wp.array2d[wp.vec3],
+    xaxis_in: wp.array2d[wp.vec3],
+    # Data out:
+    subtree_com_out: wp.array2d[wp.vec3],
+    cdof_out: wp.array2d[wp.spatial_vector],
+    cinert_out: wp.array2d[vec10],
+    crb_out: wp.array2d[vec10],
+    M_out: wp.array2d[float],
+  ):
+    blockid, tid = wp.tid()
+    LANES = wp.static(lanes)
+    lane = tid % LANES
+    itemid = blockid * wp.static(nblockitem) + tid // LANES
+    ngroup = com_pos_crb_groups.shape[0] - 1
+    nitem = nworld * ngroup
+
+    worldid = int(0)
+    b0 = int(0)
+    b1 = int(0)
+    j0 = int(0)
+    j1 = int(0)
+    d0 = int(0)
+    d1 = int(0)
+    if itemid < nitem:
+      worldid = itemid // ngroup
+      groupid = itemid % ngroup
+      g0 = com_pos_crb_groups[groupid]
+      g1 = com_pos_crb_groups[groupid + 1]
+      b0, j0, d0 = g0[0], g0[1], g0[2]
+      b1, j1, d1 = g1[0], g1[1], g1[2]
+
+    mass_id = worldid % body_mass.shape[0]
+    subtreemass_id = worldid % body_subtreemass.shape[0]
+    inertia_id = worldid % body_inertia.shape[0]
+
+    # Subtree centers of mass for bodies in [b0, b1) (always >= 1).
+    for bodyid in range(b0 + lane, b1, LANES):
+      com = wp.vec3(0.0)
+      for j in range(bodyid, bodyid + body_subtreenum[bodyid]):
+        com += xipos_in[worldid, j] * body_mass[mass_id, j]
+      mass = body_subtreemass[subtreemass_id, bodyid]
+      if mass < MJ_MINVAL:
+        com = xipos_in[worldid, bodyid]
+      else:
+        com /= mass
+      subtree_com_out[worldid, bodyid] = com
+    _com_crb_sync()
+
+    # Body inertias in subtree CoM frame.
+    for bodyid in range(b0 + lane, b1, LANES):
+      mat = math.quat_to_mat(xiquat_in[worldid, bodyid])
+      inert = body_inertia[inertia_id, bodyid]
+      mass = body_mass[mass_id, bodyid]
+      dif = xipos_in[worldid, bodyid] - subtree_com_out[worldid, body_rootid[bodyid]]
+      cinert_out[worldid, bodyid] = inert_com(mass, inert, mat, dif)
+
+    # Joint motion subspaces (cdof) in subtree CoM frame.
+    for jntid in range(j0 + lane, j1, LANES):
+      bodyid = jnt_bodyid[jntid]
+      dofid = jnt_dofadr[jntid]
+      jnt_type_ = jnt_type[jntid]
+      xaxis = xaxis_in[worldid, jntid]
+      offset = subtree_com_out[worldid, body_rootid[bodyid]] - xanchor_in[worldid, jntid]
+      if jnt_type_ == JointType.HINGE:
+        cdof_out[worldid, dofid] = wp.spatial_vector(xaxis, wp.cross(xaxis, offset))
+      elif jnt_type_ == JointType.SLIDE:
+        cdof_out[worldid, dofid] = wp.spatial_vector(wp.vec3(0.0), xaxis)
+      elif jnt_type_ == JointType.FREE:
+        xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
+        cdof_out[worldid, dofid + 0] = wp.spatial_vector(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        cdof_out[worldid, dofid + 1] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        cdof_out[worldid, dofid + 2] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        cdof_out[worldid, dofid + 3] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
+        cdof_out[worldid, dofid + 4] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
+        cdof_out[worldid, dofid + 5] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
+      elif jnt_type_ == JointType.BALL:
+        xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
+        cdof_out[worldid, dofid + 0] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
+        cdof_out[worldid, dofid + 1] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
+        cdof_out[worldid, dofid + 2] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
+    _com_crb_sync()
+
+    # Composite rigid-body inertias.
+    for bodyid in range(b0 + lane, b1, LANES):
+      c = cinert_out[worldid, bodyid]
+      for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+        c += cinert_out[worldid, j]
+      crb_out[worldid, bodyid] = c
+    _com_crb_sync()
+
+    # Joint-space inertia matrix M (CSR lower triangle).
+    for dofid in range(d0 + lane, d1, LANES):
+      bodyid = dof_bodyid[dofid]
+      rowadr = M_rowadr[dofid]
+      madr_ij = rowadr + M_rownnz[dofid] - 1
+      cdof = cdof_out[worldid, dofid]
+      buf = math.inert_vec(crb_out[worldid, bodyid], cdof)
+      M_out[worldid, madr_ij] = util_misc.dof_armature_total(
+        jnt_actuatorid,
+        dof_jntid,
+        dof_armature,
+        actuator_trntype,
+        actuator_trnid,
+        actuator_armature,
+        actuator_gear,
+        worldid,
+        dofid,
+      ) + wp.dot(cdof, buf)
+      madr_ij -= 1
+      anc = dof_parentid[dofid]
+      while anc >= 0 and madr_ij >= rowadr:
+        M_out[worldid, madr_ij] = wp.dot(cdof_out[worldid, anc], buf)
+        madr_ij -= 1
+        anc = dof_parentid[anc]
+
+  return kernel
+
+
+def can_fuse_com_pos_crb(m: Model) -> bool:
+  """Whether com_pos and crb can run in the fused kernel."""
+  return not (m.opt.enableflags & EnableBit.SLEEP) and m.nbody > 1
+
+
+@event_scope
+def com_pos_crb(m: Model, d: Data):
+  """Computes com_pos and crb in a fused tree-group kernel when eligible."""
+  if can_fuse_com_pos_crb(m):
+    ngroup = m.com_pos_crb_groups.shape[0] - 1
+    nitem = d.nworld * ngroup
+    if d.M.device.is_cuda:
+      base_block = m.block_dim.com_pos_crb_fused
+      cap = 256 if nitem < 256 else base_block
+      lanes = 1
+      while lanes < cap and lanes < m.com_pos_crb_max_work:
+        lanes <<= 1
+      nblockitem = max(base_block // lanes, 1)
+    else:
+      lanes = 1
+      nblockitem = 1
+    wp.launch_tiled(
+      _com_pos_crb_fused(lanes, nblockitem),
+      dim=(nitem + nblockitem - 1) // nblockitem,
+      inputs=[
+        m.body_rootid,
+        m.body_mass,
+        m.body_subtreemass,
+        m.body_inertia,
+        m.jnt_type,
+        m.jnt_dofadr,
+        m.jnt_bodyid,
+        m.jnt_actuatorid,
+        m.dof_bodyid,
+        m.dof_jntid,
+        m.dof_parentid,
+        m.dof_armature,
+        m.actuator_trntype,
+        m.actuator_trnid,
+        m.actuator_armature,
+        m.actuator_gear,
+        m.M_rownnz,
+        m.M_rowadr,
+        m.body_subtreenum,
+        m.com_pos_crb_groups,
+        d.nworld,
+        d.xquat,
+        d.xipos,
+        d.xiquat,
+        d.xanchor,
+        d.xaxis,
+      ],
+      outputs=[d.subtree_com, d.cdof, d.cinert, d.crb, d.M],
+      block_dim=lanes * nblockitem,
+    )
+    if m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
+      wp.launch_tiled(
+        _subtree_com_world_tiled,
+        dim=d.nworld,
+        inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1]],
+        outputs=[d.subtree_com],
+        block_dim=WORLD_SUM_BLOCK,
+      )
+    else:
+      wp.launch(
+        _subtree_com_world,
+        dim=d.nworld,
+        inputs=[m.nbody, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.subtree_com],
+        outputs=[d.subtree_com],
+      )
+  else:
+    com_pos(m, d)
+    crb(m, d)
+
+
 @cache_kernel
 def _tendon_armature(nM: int, enable_sleep: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
