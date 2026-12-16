@@ -35,7 +35,6 @@ from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_fa
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_newton_tile_func
 from mujoco_warp._src.block_cholesky import solve_search_sums
-from mujoco_warp._src.solver import CHOLESKY_KEEP_OPPOSITE
 from mujoco_warp._src.solver import JTDAJ_THREADS_PER_GROUP
 from mujoco_warp._src.solver import MEGAKERNEL_STAGE_ROWS
 from mujoco_warp._src.solver import MEGAKERNEL_THREADS_PER_SM
@@ -876,7 +875,7 @@ def _scatter_back(
 
 def _tile_newton(n: int, ntile: int):
   """Newton direction of a group factored as one n x n tile, refactored every time."""
-  newton_tile = create_newton_tile_func(n, CHOLESKY_KEEP_OPPOSITE)
+  newton_tile = create_newton_tile_func(n)
 
   if ntile == 1:
     return newton_tile
@@ -899,11 +898,7 @@ def _tile_newton(n: int, ntile: int):
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(row0, 0)))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(row0 + _TILE, 0)), offset=(0, _TILE))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(row0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
-    if wp.static(CHOLESKY_KEEP_OPPOSITE):
-      # as create_newton_tile_func: the megakernel would hoist and spill the zeroing
-      wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
-    else:
-      wp.tile_cholesky_inplace(U, fill_mode="upper")
+    wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
     b = wp.tile_load(grad_in, shape=n, offset=vbase)
     x = wp.tile_cholesky_solve(U, b, fill_mode="upper")
     wp.tile_store(search_out, wp.tile_map(wp.neg, x), offset=vbase)
@@ -1099,10 +1094,7 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
         cone_rows_out,
         U,
       )
-    if wp.static(CHOLESKY_KEEP_OPPOSITE):
-      wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
-    else:
-      wp.tile_cholesky_inplace(U, fill_mode="upper")
+    wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
     b = wp.tile_load(grad_in, shape=n, offset=vbase)
     x = wp.tile_cholesky_solve(U, b, fill_mode="upper")
     wp.tile_store(search_out, wp.tile_map(wp.neg, x), offset=vbase)

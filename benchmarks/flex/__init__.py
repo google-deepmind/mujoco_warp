@@ -1,7 +1,7 @@
 ASSETS = [
   {
     "source": "https://github.com/google-deepmind/mujoco.git",
-    "ref": "8b76151a21e003925626ffbe3b7d325a35246b50",
+    "ref": "1e2ca7803a7ad023c42911334c91758f4cc58436",
   }
 ]
 
@@ -29,8 +29,8 @@ BENCHMARKS = [
     "nworld": 128,
     "nconmax": 4096,
     "nccdmax": 4096,
-    "njmax": 64,
-    # TODO(team): Remove once float32 eff_solve PCG converges within drape.xml's iterations=400.
+    "njmax": 4096,
+    # TODO(team): Remove once float32 solver converges within drape.xml's default iterations.
     "override": "opt.iterations=1000",
     "assets": [(ASSETS[0], "model/flex")],
   },
@@ -41,7 +41,7 @@ BENCHMARKS = [
     "nstep": 500,
     "nconmax": 2048,
     "nccdmax": 2048,
-    "njmax": 1024,
+    "njmax": 3072,
     "assets": [(ASSETS[0], "model/flex")],
   },
   {
@@ -80,6 +80,9 @@ BENCHMARKS = [
     "nconmax": 256,
     "nccdmax": 256,
     "njmax": 2048,
+    # TODO(team): Remove once float32 solver converges within hollow_vs_solid.xml's default
+    # iterations.
+    "override": "opt.iterations=400",
     "replay": "hollow_vs_solid.npz",
     "assets": [(ASSETS[0], "model/flex")],
   },
