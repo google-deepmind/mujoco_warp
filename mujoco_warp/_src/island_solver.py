@@ -1595,77 +1595,6 @@ def _update_rows():
   return update_rows
 
 
-@wp.func
-def _flip_rows(
-  # Data in:
-  efc_J_rownnz_in: wp.array2d[int],
-  efc_J_rowadr_in: wp.array2d[int],
-  efc_J_colind_in: wp.array3d[int],
-  efc_J_in: wp.array3d[float],
-  # In:
-  dof2row_in: wp.array2d[int],
-  row_w_in: wp.array2d[float],
-  worldid: int,
-  row0: int,
-  nrow: int,
-  vbase: int,
-  n: int,
-  tilebase: int,
-  ntile: int,
-  lane: int,
-  lanes: int,
-  # Out:
-  H_out: wp.array3d[float],
-):
-  """The rank-1 updates of H by a group's flipped sparse rows, a lane per row."""
-  for r in range(lane, nrow, lanes):
-    w = row_w_in[worldid, row0 + r]
-    if w != 0.0:
-      rowadr = efc_J_rowadr_in[worldid, row0 + r]
-      for i in range(efc_J_rownnz_in[worldid, row0 + r]):
-        wi = w * efc_J_in[worldid, 0, rowadr + i]
-        li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
-        # not the DOFs of a sleeping tree, which are outside the group
-        if wi != 0.0 and li >= 0 and li < n:
-          for j in range(i + 1):
-            h = wi * efc_J_in[worldid, 0, rowadr + j]
-            lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
-            if h != 0.0 and lj >= 0 and lj < n:
-              rc = _pool_rc(tilebase, ntile, li, lj)
-              # an entry of H belongs to other lanes in other rows, which run beside this
-              wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
-
-
-@wp.func
-def _force_rows(
-  # Data in:
-  efc_J_rownnz_in: wp.array2d[int],
-  efc_J_rowadr_in: wp.array2d[int],
-  efc_J_colind_in: wp.array3d[int],
-  efc_J_in: wp.array3d[float],
-  efc_force_in: wp.array2d[float],
-  # In:
-  dof2row_in: wp.array2d[int],
-  worldid: int,
-  row0: int,
-  nrow: int,
-  lane: int,
-  lanes: int,
-  # Out:
-  frc_out: wp.array2d[float],
-):
-  """J'force of a group's sparse rows into frc (zeroed by _group_layout and the linesearch)."""
-  for r in range(lane, nrow, lanes):
-    force = efc_force_in[worldid, row0 + r]
-    if force != 0.0:
-      rowadr = efc_J_rowadr_in[worldid, row0 + r]
-      for k in range(efc_J_rownnz_in[worldid, row0 + r]):
-        adr = rowadr + k
-        wp.atomic_add(
-          frc_out[worldid], dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]], efc_J_in[worldid, 0, adr] * force
-        )  # kernel_analyzer: ignore[atomic]
-
-
 @cache_kernel
 def _megakernel(
   width: int,
@@ -2005,24 +1934,23 @@ def _megakernel(
                   tile_sync()
                   nstage = 0
           elif flips[0] > 0:
-            _flip_rows(
-              efc_J_rownnz_in,
-              efc_J_rowadr_in,
-              efc_J_colind_in,
-              efc_J_in,
-              dof2row_in,
-              row_w_out,
-              worldid,
-              row0,
-              nrow,
-              vbase,
-              n,
-              tilebase,
-              ntile,
-              lane,
-              lanes,
-              H_out,
-            )
+            # a lane per flipped row: a scan of the rows by all lanes at once, few nonzeros a row
+            for r in range(lane, nrow, lanes):
+              w = row_w_out[worldid, row0 + r]
+              if w != 0.0:
+                rowadr = efc_J_rowadr_in[worldid, row0 + r]
+                for i in range(efc_J_rownnz_in[worldid, row0 + r]):
+                  wi = w * efc_J_in[worldid, 0, rowadr + i]
+                  li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
+                  # not the DOFs of a sleeping tree, which are outside the group
+                  if wi != 0.0 and li >= 0 and li < n:
+                    for j in range(i + 1):
+                      h = wi * efc_J_in[worldid, 0, rowadr + j]
+                      lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
+                      if h != 0.0 and lj >= 0 and lj < n:
+                        rc = _pool_rc(tilebase, ntile, li, lj)
+                        # an entry of H belongs to other lanes in other rows, which run beside this
+                        wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
             tile_sync()
 
         if wp.static(ELLIPTIC):
@@ -2041,20 +1969,17 @@ def _megakernel(
           if wp.static(not RHS):
             # J'force of sparse rows (zeroed by _group_layout and the linesearch)
             if not dense:
-              _force_rows(
-                efc_J_rownnz_in,
-                efc_J_rowadr_in,
-                efc_J_colind_in,
-                efc_J_in,
-                efc_force_out,
-                dof2row_in,
-                worldid,
-                row0,
-                nrow,
-                lane,
-                lanes,
-                problems.frc,
-              )
+              for r in range(lane, nrow, lanes):
+                force = efc_force_out[worldid, row0 + r]
+                if force != 0.0:
+                  rowadr = efc_J_rowadr_in[worldid, row0 + r]
+                  for k in range(efc_J_rownnz_in[worldid, row0 + r]):
+                    adr = rowadr + k
+                    wp.atomic_add(
+                      problems.frc[worldid],
+                      dof2row_in[worldid, efc_J_colind_in[worldid, 0, adr]],
+                      efc_J_in[worldid, 0, adr] * force,
+                    )  # kernel_analyzer: ignore[atomic]
               tile_sync()
             _group_gradient(
               efc_J_in,
@@ -4018,7 +3943,7 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       lg.flips,
       problems,
     ],
-    block_dim=min(lanes, 256),
+    block_dim=lanes,
   )
   wp.launch(
     _large_grad(rhs),

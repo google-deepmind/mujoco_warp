@@ -7476,8 +7476,9 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
     tile_size, nproblem, ntiles = pool_tile, done.shape[0], h_col_cnt.shape[1]
     nv = ntiles * pool_tile
   col_k = _cholesky_sparse_column(tile_size, skip_unchanged, skip_noflip, pool.world is not None)
-  # Threadblocks that find no tile still cost a launch slot, so high nworld gets few per world.
-  max_groups = max(1, _CHOLESKY_MULTIBLOCK_THREADBLOCKS // nproblem)
+  # Threadblocks that find no tile still cost a launch slot, so high nworld gets few per world (the
+  # pool's problems: about one per world).
+  max_groups = max(1, _CHOLESKY_MULTIBLOCK_THREADBLOCKS // d.nworld)
   for tk in range(ntiles, 0, -1):
     groups = 1 if tk == ntiles else min(tk, max_groups)
     # World is the last launch dimension so that threadblock 0 of every world is scheduled first:
