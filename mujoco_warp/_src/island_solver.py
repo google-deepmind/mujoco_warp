@@ -515,7 +515,6 @@ def _pool_seed(
   island_nv_in: wp.array2d[int],
   # In:
   nblock: int,
-  lst: int,
   group_count_in: wp.array[int],
   group_list_in: wp.array2d[int],
   row2dof_in: wp.array2d[int],
@@ -523,7 +522,6 @@ def _pool_seed(
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
   group_dense_in: wp.array2d[wp.vec4i],
-  factor_mode_in: wp.array[int],
   # Out:
   H_out: wp.array3d[float],
 ):
@@ -533,13 +531,9 @@ def _pool_seed(
   """
   bid, lane = wp.tid()
   nthread = wp.block_dim()
-  for e in range(bid, group_count_in[lst], nblock):
-    worldid = group_list_in[lst, e] // ntree
-    g = group_list_in[lst, e] % ntree
-    # given factor_mode: only the groups that factorize (2)
-    if factor_mode_in:
-      if factor_mode_in[group_list_in[lst, e]] != 2:
-        continue
+  for e in range(bid, group_count_in[0], nblock):
+    worldid = group_list_in[0, e] // ntree
+    g = group_list_in[0, e] % ntree
     # groups with dense rows: _dense_rows_h assembles H from M
     if group_dense_in[worldid, g][0] > 0:
       continue
@@ -1324,8 +1318,8 @@ def _nblock(d: types.Data, per_sm: int = 1) -> int:
   return max(1, min(ngroup_max, wp.get_device().sm_count * _BLOCKS_PER_SM * per_sm))
 
 
-def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lst: int = 0, factor_mode=None):
-  """H = M (identity on padding) for the groups with sparse rows (of list lst; that factorize)."""
+def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+  """H = M (identity on padding) for the groups with sparse rows."""
   wp.launch_tiled(
     _pool_seed,
     dim=_nblock(d),
@@ -1346,7 +1340,6 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
       d.dof_frictionadr,
       g.group_nv,
       _nblock(d),
-      lst,
       ctx.group_count,
       ctx.group_list,
       ctx.row2dof,
@@ -1354,7 +1347,6 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
       ctx.ntile,
       ctx.vbase,
       g.group_dense,
-      factor_mode,
     ],
     outputs=[ctx.H],
     block_dim=_GROUP_BLOCK_DIM,
@@ -2918,7 +2910,7 @@ def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
     nhead=wp.empty(n, dtype=int),
     heads=wp.empty((d.nworld, d.njmax), dtype=int),
     head_nrow=wp.empty((d.nworld, d.njmax), dtype=int),
-    world_nblock=wp.zeros(d.nworld if elliptic else 0, dtype=int),
+    world_nblock=wp.empty(d.nworld if elliptic else 0, dtype=int),
     world_blocks=wp.empty((d.nworld, d.njmax) if elliptic else (0, 0), dtype=int),
     world_block_nrow=wp.empty((d.nworld, d.njmax) if elliptic else (0, 0), dtype=int),
     flip_rows=wp.empty((d.nworld, d.njmax), dtype=int),
@@ -3006,15 +2998,8 @@ def _large_heads(
   nhead_out: wp.array[int],
   heads_out: wp.array2d[int],
   head_nrow_out: wp.array2d[int],
-  world_nblock_out: wp.array[int],
-  world_blocks_out: wp.array2d[int],
-  world_block_nrow_out: wp.array2d[int],
 ):
-  """A large group's rows that lead the rows with their columns (_head), listed in its rows.
-
-  With world_blocks (elliptic cones), also the world's list of them as JTDAJ blocks (DOF friction
-  rows are not: _pool_seed adds them).
-  """
+  """A large group's rows that lead the rows with their columns (_head), listed in its rows."""
   p, lane = wp.tid()
   u = pool_unit_in[p]
   if u < 0:
@@ -3044,19 +3029,19 @@ def _large_heads(
       heads_out[worldid, row0 + k] = row
       head_nrow_out[worldid, row0 + k] = n
       k += 1
-      if world_blocks_out:
-        if efc_type_in[worldid, row] != types.ConstraintType.FRICTION_DOF:
-          b = wp.atomic_add(world_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-          world_blocks_out[worldid, b] = row
-          world_block_nrow_out[worldid, b] = n
 
 
 @wp.kernel(module="unique", enable_backward=False)
 def _large_round_begin(
   # Out:
   active_out: wp.array[int],
+  world_nblock_out: wp.array[int],
 ):
-  active_out[0] = 0
+  worldid = wp.tid()
+  if worldid == 0:
+    active_out[0] = 0
+  if worldid < world_nblock_out.shape[0]:
+    world_nblock_out[worldid] = 0
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -3103,6 +3088,8 @@ def _large_mark(nwords: int):
   """The tiles of H with entries of M (a tree's tiles) or of quadratic rows, where they factorize.
 
   As solver._mark_h_tile_pattern_efc: a row's tiles collected in registers, an atomic per tile.
+  With world_blocks (elliptic cones: H is rebuilt), also the world's list of those rows' blocks
+  (DOF friction rows are not JTDAJ blocks: _large_seed adds them).
   """
   NWORDS = nwords
   tiles_t = wp.types.vector(length=nwords, dtype=wp.uint64)
@@ -3135,6 +3122,7 @@ def _large_mark(nwords: int):
     tree_dofadr: wp.array[int],
     tree_dofnum: wp.array[int],
     # Data in:
+    efc_type_in: wp.array2d[int],
     efc_J_rownnz_in: wp.array2d[int],
     efc_J_rowadr_in: wp.array2d[int],
     efc_J_colind_in: wp.array3d[int],
@@ -3151,6 +3139,9 @@ def _large_mark(nwords: int):
     problems: IslandProblems,
     # Out:
     col_mask_out: wp.array3d[wp.uint64],
+    world_nblock_out: wp.array[int],
+    world_blocks_out: wp.array2d[int],
+    world_block_nrow_out: wp.array2d[int],
   ):
     p, lane = wp.tid()
     if factor_in[p] == 0:
@@ -3177,6 +3168,11 @@ def _large_mark(nwords: int):
         state = efc_state_in[worldid, row + q]
         quad = quad or state == types.ConstraintState.QUADRATIC.value or state == types.ConstraintState.CONE.value
       if quad:
+        if world_blocks_out:
+          if efc_type_in[worldid, row] != types.ConstraintType.FRICTION_DOF:
+            b = wp.atomic_add(world_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+            world_blocks_out[worldid, b] = row
+            world_block_nrow_out[worldid, b] = head_nrow_in[worldid, row0 + h]
         rowadr = efc_J_rowadr_in[worldid, row]
         tiles = tiles_t()
         for i in range(efc_J_rownnz_in[worldid, row]):
@@ -3231,6 +3227,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
       m.dof_treeid,
       m.tree_dofadr,
       m.tree_dofnum,
+      d.efc.type,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
       d.efc.J_colind,
@@ -3245,8 +3242,10 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
       ctx.dof2row,
       _problems(m, d, ctx, g),
     ],
-    outputs=[lg.col_mask],
+    outputs=[lg.col_mask, lg.world_nblock, lg.world_blocks, lg.world_block_nrow],
   )
+  if m.opt.cone == types.ConeType.ELLIPTIC:
+    _rebuild_large_h(m, d, ctx, g, lg)
   wp.launch(
     _large_rhs,
     dim=(n, nt * _TILE),
@@ -3828,13 +3827,130 @@ def _large_lanes(d: types.Data) -> int:
   return max(32, min(1024, 1 << (max(lanes, 1).bit_length() - 1)))
 
 
-def _rebuild_large_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
-  """The large groups' H anew with the cone contacts' curvature (elliptic cones).
+@wp.kernel(module="unique", enable_backward=False)
+def _large_seed_zero(
+  # In:
+  pool_world_in: wp.array[int],
+  pool_base_in: wp.array[int],
+  pool_ntile_in: wp.array[int],
+  pool_unit_in: wp.array[int],
+  lanes: int,
+  factor_in: wp.array[int],
+  problems: IslandProblems,
+  # Out:
+  H_out: wp.array3d[float],
+):
+  """The upper tiles of the groups that factorize: zero, identity on the padding (as _pool_seed)."""
+  p, lane = wp.tid()
+  if factor_in[p] == 0:
+    return
+  w = pool_world_in[p]
+  ntile = pool_ntile_in[p]
+  n = problems.ndof[pool_unit_in[p]]
+  row0 = pool_base_in[p] // _TILE
+  for e in range(lane, ntile * ntile * _TILE * _TILE, lanes):
+    t = e // (_TILE * _TILE)
+    ti = t // ntile
+    tj = t % ntile
+    if ti <= tj:
+      r = (e // _TILE) % _TILE
+      c = e % _TILE
+      H_out[w, row0 + t * _TILE + r, c] = wp.where(ti == tj and r == c and ti * _TILE + r >= n, 1.0, 0.0)
 
-  As the world solver's H above solver._incremental_elliptic: M, then JTDACJ_sparse over the blocks.
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_seed_m(
+  # Model:
+  M_rownnz: wp.array[int],
+  M_rowadr: wp.array[int],
+  M_colind: wp.array[int],
+  M_hinit_i: wp.array[int],
+  # Data in:
+  nf_in: wp.array[int],
+  M_in: wp.array2d[float],
+  efc_J_rownnz_in: wp.array2d[int],
+  efc_D_in: wp.array2d[float],
+  efc_state_in: wp.array2d[int],
+  dof_frictionadr_in: wp.array2d[int],
+  # In:
+  pool_unit_in: wp.array[int],
+  lanes: int,
+  factor_in: wp.array[int],
+  row2dof_in: wp.array2d[int],
+  tilebase_in: wp.array[int],
+  ntile_in: wp.array[int],
+  problems: IslandProblems,
+  # Out:
+  H_out: wp.array3d[float],
+):
+  """M of the groups that factorize, a lane per DOF's row, with quadratic DOF friction rows' D.
+
+  As _pool_seed; a group's DOFs are whole trees in order.
   """
-  # the other groups' H takes the rows again too: it is seeded anew before they factorize
-  _seed_pool(m, d, ctx, g, 4, lg.factor_mode)
+  p, lane = wp.tid()
+  if factor_in[p] == 0:
+    return
+  u = pool_unit_in[p]
+  worldid = u // problems.ntree
+  vbase = problems.dofadr[u]
+  tilebase = tilebase_in[u]
+  ntile = ntile_in[u]
+  for la in range(lane, problems.ndof[u], lanes):
+    dof = row2dof_in[worldid, vbase + la]
+    base = la - dof
+    for ec in range(M_rowadr[dof], M_rowadr[dof] + M_rownnz[dof]):
+      rc = _pool_rc(tilebase, ntile, M_colind[ec] + base, M_hinit_i[ec] + base)
+      H_out[worldid, rc[0], rc[1]] = M_in[worldid, ec]
+    # dof_frictionadr is only written while a world has friction rows (see _pool_seed)
+    if nf_in[worldid] > 0:
+      efcid = dof_frictionadr_in[worldid, dof]
+      if efcid >= 0 and efcid < efc_J_rownnz_in.shape[1] and efc_J_rownnz_in[worldid, efcid] > 0:
+        if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
+          rc = _pool_rc(tilebase, ntile, la, la)
+          H_out[worldid, rc[0], rc[1]] += efc_D_in[worldid, efcid]
+
+
+def _rebuild_large_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
+  """The H of the large groups that factorize anew, with the cone contacts' curvature (elliptic).
+
+  As the world solver's H above solver._incremental_elliptic: M, then JTDACJ_sparse over the
+  blocks of the quadratic rows and cone contacts (listed by _large_mark).
+  """
+  flat = d.nworld * m.ntree
+  n = lg.pool.unit.shape[0]
+  lanes = _large_lanes(d)
+  problems = _problems(m, d, ctx, g)
+  pool = lg.pool
+  wp.launch(
+    _large_seed_zero,
+    dim=(n, lanes),
+    inputs=[pool.world, pool.base, pool.ntile, pool.unit, lanes, lg.factor, problems],
+    outputs=[ctx.H],
+  )
+  wp.launch(
+    _large_seed_m,
+    dim=(n, lanes),
+    inputs=[
+      m.M_rownnz,
+      m.M_rowadr,
+      m.M_colind,
+      m.M_hinit_i,
+      d.nf,
+      d.M,
+      d.efc.J_rownnz,
+      d.efc.D,
+      d.efc.state,
+      d.dof_frictionadr,
+      pool.unit,
+      lanes,
+      lg.factor,
+      ctx.row2dof,
+      ctx.tilebase.reshape(flat),
+      ctx.ntile.reshape(flat),
+      problems,
+    ],
+    outputs=[ctx.H],
+  )
   max_condim = max(3, int(m.nmaxcondim))
   threads = 1 if not d.qacc.device.is_cuda else JTDAJ_THREADS_PER_GROUP
   kernel = JTDACJ_sparse(types.ConeType.ELLIPTIC, max_condim, threads, _TILE)
@@ -3879,7 +3995,7 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
   grad = ctx.grad.reshape((d.nworld, nrow))
   search = ctx.search.reshape((d.nworld, nrow))
   done = ctx.done.reshape(flat)
-  wp.launch(_large_round_begin, dim=1, outputs=[lg.active])
+  wp.launch(_large_round_begin, dim=max(1, lg.world_nblock.shape[0]), outputs=[lg.active, lg.world_nblock])
   wp.launch(
     _large_search(island.dense_width(m)),
     dim=(n, lanes),
@@ -4042,8 +4158,6 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
     ],
     outputs=[grad, done, ctx.search_unchanged.reshape(flat), lg.factor_mode],
   )
-  if elliptic:
-    _rebuild_large_h(m, d, ctx, g, lg)
   _factor_large(m, d, ctx, g, lg)
   wp.launch_tiled(
     _large_test(int(m.opt.warn_overflow)),
@@ -4102,7 +4216,7 @@ def _solve_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       g.group_nefc.reshape(flat),
       _problems(m, d, ctx, g),
     ],
-    outputs=[lg.nhead, lg.heads, lg.head_nrow, lg.world_nblock, lg.world_blocks, lg.world_block_nrow],
+    outputs=[lg.nhead, lg.heads, lg.head_nrow],
   )
   if rhs:
     _large_round(m, d, ctx, g, lg, rhs)
