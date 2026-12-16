@@ -17,9 +17,11 @@
 make_constraint writes an island's rows contiguously. Groups of up to island.dense_width(m) DOFs
 store their Jacobian as dense rows (group-local columns); other groups keep sparse rows. A group's
 DOFs are gathered into tile-aligned rows, and its inertia and Hessian are dense blocks of
-_TILE x _TILE tiles in a per-world pool, solved by a block of the group megakernels. Every island
-is solved with its own step size and convergence test, as MuJoCo's island solver does. Kernels run
-over the work that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
+_TILE x _TILE tiles in a per-world pool, solved by a block of the group megakernels. Where
+_onchip_groups allows, the groups of up to _ONE_TILE_NV DOFs are instead solved from the Jacobian
+by solver.solve_megakernel_onchip, in registers and shared memory. Every island is solved with
+its own step size and convergence test, as MuJoCo's island solver does. Kernels run over the work
+that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
 """
 
 import functools
@@ -2380,14 +2382,13 @@ def _launch_megakernels(
     wp.wait_stream(stream)
 
 
-def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool):
   """Solve the awake groups, a block per group from the direction at the start point on.
 
   Elliptic cones as the world solver's incremental H (solver._incremental_elliptic): H holds the
   quadratic rows, and the contacts in the cone's middle zone are added to what is factored.
   """
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-  onchip = _onchip_groups(m, d)
   # the groups solved on-chip start from the Jacobian: only blocked groups need the rows and H
   if not onchip or m.nv > _ONE_TILE_NV:
     init_kernel = _init_rows(island.dense_width(m), not elliptic, onchip)
@@ -2520,7 +2521,8 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
   wp.launch(_reset_counts, dim=d.nworld, outputs=[d.solver_niter, ctx.group_count])
   # islands are solved in groups (see island.MERGE_NV)
   g = island.group_buffers(m, d)
-  _layout(m, d, ctx, g, _onchip_groups(m, d))
+  onchip = _onchip_groups(m, d)
+  _layout(m, d, ctx, g, onchip)
   # the start point (as the world solver: the warmstart, without it qacc_smooth) and M qacc there
   qacc0 = d.qacc_smooth if m.opt.disableflags & types.DisableBit.WARMSTART else d.qacc_warmstart
   support.mul_m(m, d, d.efc.Ma, qacc0)
@@ -2541,7 +2543,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.tilebase,
       ctx.ntile,
       ctx.vbase,
-      _onchip_groups(m, d),
+      onchip,
     ],
     outputs=[
       d.qacc,
@@ -2557,7 +2559,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
     ],
   )
   # unconditional: entering a conditional body costs more than kernels without groups
-  _solve_groups(m, d, ctx, g)
+  _solve_groups(m, d, ctx, g, onchip)
 
   return ctx
 

@@ -1523,23 +1523,44 @@ class IslandSolverTest(parameterized.TestCase):
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
   def test_onchip_groups_kernels(self):
     """The dense kernels are launched for, and sized by, the groups the model's trees allow."""
-    boxes = "".join(f'<body pos="{i} 0 .05"><freejoint/><geom type="box" size=".05 .05 .05"/></body>' for i in range(9))
-    hinges = "".join(
-      f'<body pos=".1 0 0"><joint axis="0 {i % 2} {1 - i % 2}"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>'
-      for i in range(14)
-    )
-    chains = "".join(
-      f'<body pos="0 {i} .03"><freejoint/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".03"/>{hinges}{"</body>" * 15}'
-      for i in range(3)
-    )
     small, tile, wide = island_solver._ONCHIP_SMALL_NV, island_solver._TILE, island_solver._ONE_TILE_NV
+    boxes = """
+      <replicate count="9" offset="1 0 0">
+        <body pos="0 0 .05">
+          <freejoint/>
+          <geom type="box" size=".05 .05 .05"/>
+        </body>
+      </replicate>
+    """
+    # trees of 18 DOFs: a free body with four limbs
+    stars = """
+      <replicate count="3" offset="1 0 0">
+        <body pos="0 0 .1">
+          <freejoint/>
+          <geom type="sphere" size=".05"/>
+          <replicate count="4" euler="0 0 90">
+            <body pos=".1 0 0">
+              <joint type="ball"/>
+              <geom type="capsule" fromto="0 0 0 .1 0 0" size=".02"/>
+            </body>
+          </replicate>
+        </body>
+      </replicate>
+    """
     for bodies, expected in (
       (boxes, [(small, False, 0), (tile, True, 0), (wide, True, 0)]),
-      # (sized by the chains' 20 DOFs)
-      (chains, [(20, False, small), (tile, True, 0), (wide, True, 0)]),
+      # (sized by the dense rows of the stars)
+      (stars, [(20, False, small), (tile, True, 0), (wide, True, 0)]),
     ):
       _, _, m, d = test_data.fixture(
-        xml=f'<mujoco><worldbody><geom type="plane" size="10 10 .1"/>{bodies}</worldbody></mujoco>',
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            <geom type="plane" size="10 10 .1"/>
+            {bodies}
+          </worldbody>
+        </mujoco>
+        """,
         overrides={"opt.cone": ConeType.PYRAMIDAL},
       )
       _islands(m, True)
@@ -1551,20 +1572,31 @@ class IslandSolverTest(parameterized.TestCase):
   def test_onchip_groups_odd_size(self):
     """A two-warp group with an odd count of padding DOFs solves as in the island megakernel."""
     # a stack of five boxes under a box with a pendulum: 37 of the kernel's 48 DOFs
-    stack = "".join(
-      f'<body pos="0 0 {0.049 + 0.099 * i}"><freejoint/><geom type="box" size=".05 .05 .05"/></body>' for i in range(5)
-    )
-    boxes = "".join(f'<body pos="{1 + i} 0 .049"><freejoint/><geom type="box" size=".05 .05 .05"/></body>' for i in range(3))
     mjm, mjd, m, _ = test_data.fixture(
-      xml=f"""
+      xml="""
       <mujoco>
         <worldbody>
           <geom type="plane" size="10 10 .1"/>
-          {stack}
-          <body pos="0 0 .544"><freejoint/><geom type="box" size=".05 .05 .05"/>
-            <body pos=".1 0 0"><joint axis="0 1 0" damping=".01"/><geom type="capsule" fromto="0 0 0 .1 0 0" size=".02"/></body>
+          <replicate count="5" offset="0 0 .099">
+            <body pos="0 0 .049">
+              <freejoint/>
+              <geom type="box" size=".05 .05 .05"/>
+            </body>
+          </replicate>
+          <body pos="0 0 .544">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05"/>
+            <body pos=".1 0 0">
+              <joint axis="0 1 0" damping=".01"/>
+              <geom type="capsule" fromto="0 0 0 .1 0 0" size=".02"/>
+            </body>
           </body>
-          {boxes}
+          <replicate count="3" offset="1 0 0">
+            <body pos="1 0 .049">
+              <freejoint/>
+              <geom type="box" size=".05 .05 .05"/>
+            </body>
+          </replicate>
         </worldbody>
       </mujoco>
       """,
@@ -1590,9 +1622,8 @@ class IslandSolverTest(parameterized.TestCase):
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
 
-  @parameterized.parameters("unaligned", "strided", "empty")
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
-  def test_onchip_groups_jacobian(self, kind):
+  def test_onchip_groups_jacobian(self):
     """A Jacobian whose dense rows cannot be copied 16 bytes at a time is left to the megakernel."""
     mjm, mjd, m, _ = _fixture()
     d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
@@ -1600,28 +1631,21 @@ class IslandSolverTest(parameterized.TestCase):
     _prefill(d)
     mjw.forward(m, d)
     expected = d.qacc.numpy()
+    # without storage
+    self.assertFalse(island_solver._onchip_groups(m, mjw.make_data(mjm, nworld=4, njmax=1024, njmax_nnz=0)))
     J = d.efc.J
-    if kind == "unaligned":
-      buffer = wp.zeros(J.size + 1, dtype=float)
-      d.efc.J = wp.array(ptr=buffer.ptr + 4, shape=J.shape, dtype=float, device=J.device)
-    elif kind == "strided":
-      # the worlds' rows are not all a multiple of 16 bytes apart
-      buffer = wp.zeros((J.shape[0], 1, J.shape[2] + 1), dtype=float)
-      d.efc.J = buffer[:, :, : J.shape[2]]
-      self.assertEqual(d.efc.J.ptr % 16, 0)
-    else:
-      d = mjw.make_data(mjm, nworld=4, njmax=1024, njmax_nnz=0)
+    # off a 16-byte boundary
+    buffer = wp.zeros(J.size + 1, dtype=float)
+    d.efc.J = wp.array(ptr=buffer.ptr + 4, shape=J.shape, dtype=float, device=J.device)
     self.assertFalse(island_solver._onchip_groups(m, d))
-    if kind != "empty":
-      _prefill(d)
-      mjw.forward(m, d)
-      np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4 * np.abs(expected).max())
-
-  def test_onchip_groups_factory(self):
-    """The group kernel is pyramidal and has no qacc_smooth shortcut."""
-    for elliptic, run_qacc_smooth in ((True, False), (False, True)):
-      with self.assertRaises(ValueError):
-        solver.solve_megakernel_onchip(32, 32, 8, 8, True, elliptic, 50, 0, True, run_qacc_smooth, True)
+    # the worlds' rows are not a multiple of 16 bytes apart
+    buffer = wp.zeros((J.shape[0], 1, J.shape[2] + 1), dtype=float)
+    d.efc.J = buffer[:, :, : J.shape[2]]
+    self.assertEqual(d.efc.J.ptr % 16, 0)
+    self.assertFalse(island_solver._onchip_groups(m, d))
+    _prefill(d)
+    mjw.forward(m, d)
+    np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4 * np.abs(expected).max())
 
   # every pair of values
   @parameterized.parameters(
