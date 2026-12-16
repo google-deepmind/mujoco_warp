@@ -29,7 +29,6 @@ from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import types
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.block_cholesky import clz64
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_factorize_solve_func
@@ -56,9 +55,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _SPARSE_BLOCK_CHOLESKY_DIM = types.SPARSE_BLOCK_CHOLESKY_DIM
 # Threadblocks per launch of the multi-block sparse-tile Cholesky, shared by the worlds.
 _CHOLESKY_MULTIBLOCK_THREADBLOCKS = 1024
-# Warp 1.21 can leave the triangle that the solves do not read as it is. The imported module's
-# version decides: the installed distribution can be another Warp than the one on the path.
-CHOLESKY_KEEP_OPPOSITE = util_pkg.check_version("warp-lang>=1.21.0.dev20261121", installed=wp.__version__)
 
 
 def _use_h_perm(m: types.Model) -> bool:
@@ -1558,7 +1554,6 @@ def linesearch_iterative_kernel_func(
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     worldid: int,
     tid: int,
@@ -1635,33 +1630,31 @@ def linesearch_iterative_kernel_func(
     if wp.static(IS_ELLIPTIC):
       # elliptic-only config values
       impratio_invsqrt = opt_impratio_invsqrt[dw % opt_impratio_invsqrt.shape[0]]
-      nacon = nacon_in[0]
 
       for efcid in range(ro + tid, nefc, wp.block_dim()):
         # Only compute and store quad for CONTACT_ELLIPTIC (needs inter-row data)
         if efc_type_in[rw, efcid] == types.ConstraintType.CONTACT_ELLIPTIC:
           conid = efc_id_in[rw, efcid]
-          if conid < nacon:
-            efcid0 = contact_efc_address_in[conid, 0]
-            if efcid == efcid0:
-              mu_scale = impratio_invsqrt
-              if wp.static(IS_DISCRETE):
-                efcid1 = contact_efc_address_in[conid, 1]
-                if efcid1 >= 0:
-                  mu_scale = elliptic_mu_scale(efc_D_in[rw, efcid], efc_D_in[rw, efcid1])
-              _prepare_elliptic_contact_quad(
-                contact_friction_in,
-                contact_dim_in,
-                contact_efc_address_in,
-                efc_D_in,
-                rw,
-                efcid,
-                conid,
-                mu_scale,
-                ctx_Jaref_in,
-                ctx_jv_in,
-                ctx_quad_out,
-              )
+          efcid0 = contact_efc_address_in[conid, 0]
+          if efcid == efcid0:
+            mu_scale = impratio_invsqrt
+            if wp.static(IS_DISCRETE):
+              efcid1 = contact_efc_address_in[conid, 1]
+              if efcid1 >= 0:
+                mu_scale = elliptic_mu_scale(efc_D_in[rw, efcid], efc_D_in[rw, efcid1])
+            _prepare_elliptic_contact_quad(
+              contact_friction_in,
+              contact_dim_in,
+              contact_efc_address_in,
+              efc_D_in,
+              rw,
+              efcid,
+              conid,
+              mu_scale,
+              ctx_Jaref_in,
+              ctx_jv_in,
+              ctx_quad_out,
+            )
 
       tile_sync()  # ensure all quads are written before reading
 
@@ -2171,7 +2164,6 @@ def _linesearch_iterative_kernel(
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     ctx_inertia_scale_in: wp.array[float],
     ctx_grad_scale_in: wp.array[float],
@@ -2221,7 +2213,6 @@ def _linesearch_iterative_kernel(
       efc_D_in,
       efc_frictionloss_in,
       njmax_in,
-      nacon_in,
       worldid,
       tid,
       ctx_inertia_scale_in,
@@ -2306,7 +2297,6 @@ def _linesearch_iterative(
       d.efc.D,
       d.efc.frictionloss,
       d.njmax,
-      d.nacon,
       ctx.inertia_scale,
       ctx.grad_scale,
       ctx.newton_decrement,
@@ -6391,7 +6381,7 @@ def _elliptic_hessian_entry_from_projections(
 @functools.lru_cache(maxsize=None)
 def _update_gradient_cholesky_func(tile_size: int, skip_noflip: bool = False):
   SKIP_NOFLIP = skip_noflip
-  newton_tile = create_newton_tile_func(tile_size, CHOLESKY_KEEP_OPPOSITE)
+  newton_tile = create_newton_tile_func(tile_size)
 
   @wp.func
   def update_gradient_cholesky_fn(
@@ -7298,6 +7288,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         if factor:
           S_copy = wp.tile_empty(shape=(TILE_SIZE, TILE_SIZE), dtype=float, storage="shared")
           wp.tile_assign(S_copy, S_ij)
+          # zero_opposite=False measured 3% slower here, though only the upper triangle is read
           wp.tile_cholesky_inplace(S_ij, fill_mode="upper")
           if is_deficient(S_ij):
             wp.tile_assign(S_ij, S_copy)
@@ -8180,7 +8171,7 @@ def _eff_cholesky_solve(tile_size: int):
       return
     TILE_SIZE = wp.static(tile_size)
     mat_tile = wp.tile_load(h_in[worldid], shape=(TILE_SIZE, TILE_SIZE))
-    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
     rhs_tile = wp.tile_load(rhs_in[worldid], shape=TILE_SIZE)
     out_tile = wp.tile_cholesky_solve(mat_tile, rhs_tile, fill_mode="upper")
     wp.tile_store(res_out[worldid], out_tile)
@@ -8921,7 +8912,7 @@ def _update_gradient_cone_cholesky_sparse_func(nv_pad: int, skip_noflip: bool, m
   NV_PAD = nv_pad
   SKIP_NOFLIP = skip_noflip
   add_cone_contacts = _add_cone_contacts_func(max_condim)
-  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(nv_pad, not CHOLESKY_KEEP_OPPOSITE)
+  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(nv_pad, zero_lower=False)
 
   @wp.func
   def update_gradient_cone_cholesky_sparse_fn(
@@ -8983,10 +8974,7 @@ def _update_gradient_cone_cholesky_sparse_func(nv_pad: int, skip_noflip: bool, m
       ctx_cone_ids_out,
     )
     # as _update_gradient_cholesky_func: Warp cannot factor in place a tile passed to a function
-    if wp.static(CHOLESKY_KEEP_OPPOSITE):
-      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
-    else:
-      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
     if is_deficient(mat_tile):
       # the same tile again, factored with MuJoCo's pivot floor (as create_newton_tile_func)
       wp.tile_assign(mat_tile, wp.tile_load(ctx_h_in[worldid], shape=(wp.static(NV_PAD), wp.static(NV_PAD))))
@@ -9915,13 +9903,8 @@ def _megakernel_from_start(m: types.Model) -> bool:
   # Not for elliptic cones: a dense Hessian is rebuilt every iteration, and with a sparse Jacobian a
   # world with contacts in the cone's middle zone factors every iteration; both measured faster as
   # launches of their own while most worlds solve. Not for worlds with dofs for less than half the
-  # lanes of a block, which then mostly idle. And not for a Hessian in one tile on a Warp that
-  # zeroes its lower triangle, where the megakernel spills (see _update_gradient_cholesky_func).
-  return (
-    m.opt.cone == types.ConeType.PYRAMIDAL
-    and 2 * m.nv > m.block_dim.solve_megakernel
-    and (m.nv > types.H_ONE_TILE_MAX or CHOLESKY_KEEP_OPPOSITE)
-  )
+  # lanes of a block, which then mostly idle.
+  return m.opt.cone == types.ConeType.PYRAMIDAL and 2 * m.nv > m.block_dim.solve_megakernel
 
 
 def _megakernel_capacity(m: types.Model, d: types.Data, ctx: SolverContext) -> int:
@@ -10075,7 +10058,6 @@ def _solve_megakernel(
     efc_frictionloss_in: wp.array2d[float],
     dof_frictionadr_in: wp.array2d[int],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     ctx_inertia_scale_in: wp.array[float],
     nlisted_in: wp.array[int],
@@ -10156,7 +10138,6 @@ def _solve_megakernel(
         efc_D_in,
         efc_frictionloss_in,
         njmax_in,
-        nacon_in,
         worldid,
         tid,
         ctx_inertia_scale_in,
@@ -11869,7 +11850,6 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
       d.efc.frictionloss,
       d.dof_frictionadr,
       d.njmax,
-      d.nacon,
       ctx.inertia_scale,
       nlisted,
       worlds,

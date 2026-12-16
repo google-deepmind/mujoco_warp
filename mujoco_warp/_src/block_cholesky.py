@@ -109,13 +109,13 @@ def create_cholesky_mindiag_funcs(tile_size: int, zero_lower: bool = True):
 
 
 @lru_cache(maxsize=None)
-def create_newton_tile_func(tile_size: int, keep_opposite: bool = False):
+def create_newton_tile_func(tile_size: int):
   """Newton direction from H factored as one tile: search = -H^-1 grad, and solve_search_sums.
 
   H is the tile at row row0 of h; grad and search are at offset (the store drops the entries past
-  search's end). keep_opposite: leave the factor's lower triangle as it is (Warp >= 1.21).
+  search's end).
   """
-  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(tile_size, not keep_opposite)
+  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(tile_size, zero_lower=False)
 
   @wp.func
   def newton_tile(
@@ -128,12 +128,7 @@ def create_newton_tile_func(tile_size: int, keep_opposite: bool = False):
     search_out: wp.array[float],
   ) -> wp.vec2:
     mat_tile = wp.tile_load(h, shape=(tile_size, tile_size), offset=(row0, 0))
-    if wp.static(keep_opposite):
-      # Zeroing the lower triangle costs an unrolled pass over the tile, which the megakernel
-      # would also hoist out of its iterations and spill.
-      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
-    else:
-      wp.tile_cholesky_inplace(mat_tile, fill_mode="upper")
+    wp.tile_cholesky_inplace(mat_tile, fill_mode="upper", zero_opposite=False)
     if is_deficient(mat_tile):
       wp.tile_assign(mat_tile, wp.tile_load(h, shape=(tile_size, tile_size), offset=(row0, 0)))
       factor_mindiag(mat_tile, -1)
@@ -197,7 +192,7 @@ def create_blocked_cholesky_factorize_solve_func(block_size: int, matrix_size_st
         y_block = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(j, 0))
         wp.tile_matmul(wp.tile_transpose(U_block), y_block, rhs_view, alpha=-1.0)
 
-      wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper")
+      wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper", zero_opposite=False)
       wp.tile_store(U, A_kk_tile, offset=(k, k), bounds_check=False, aligned=True)
 
       wp.tile_lower_solve_inplace(wp.tile_transpose(A_kk_tile), rhs_view)
@@ -297,7 +292,7 @@ def _create_blocked_cholesky_augmented_factorize_solve_func(
         )
         wp.tile_matmul(wp.tile_transpose(U_block), U_block, A_kk_tile, alpha=-1.0)
 
-      wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper")
+      wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper", zero_opposite=False)
       deficient_rows = wp.uint64(0)
       if is_deficient(A_kk_tile):
         # the same block again, from A, factored with MuJoCo's pivot floor
@@ -568,7 +563,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
 
         A_kk_copy = wp.tile_empty(shape=(block_size, block_size), dtype=float, storage="shared")
         wp.tile_assign(A_kk_copy, A_kk_tile)
-        wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper")
+        wp.tile_cholesky_inplace(A_kk_tile, fill_mode="upper", zero_opposite=False)
         deficient = wp.uint64(0)
         if is_deficient(A_kk_tile):
           wp.tile_assign(A_kk_tile, A_kk_copy)

@@ -232,15 +232,23 @@ class SortTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
+        <option integrator="discrete"/>
         <worldbody>
-          <flexcomp name="cloth0" type="grid" count="3 3 1" spacing=".1 .1 .1" radius=".02" mass=".5">
-            <edge damping=".1"/>
-            <contact margin=".01" selfcollide="none"/>
-          </flexcomp>
-          <flexcomp name="cloth1" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .01" radius=".02" mass=".5">
-            <edge damping=".1"/>
-            <contact margin=".01" selfcollide="none"/>
-          </flexcomp>
+          <body name="b0">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+            <flexcomp name="cloth0" type="grid" count="3 3 1" spacing=".1 .1 .1" radius=".02" mass=".5" rigid="true">
+              <contact margin=".01" selfcollide="none"/>
+            </flexcomp>
+          </body>
+          <body name="b1">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+            <flexcomp name="cloth1" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .01"
+                      radius=".02" mass=".5" rigid="true">
+              <contact margin=".01" selfcollide="none"/>
+            </flexcomp>
+          </body>
         </worldbody>
       </mujoco>
       """,
@@ -337,7 +345,7 @@ class SortTest(parameterized.TestCase):
     mjw.reset_data(m, d)
     if nworld == 2:
       qpos = d.qpos.numpy().copy()
-      qpos[1, 2::3] += 0.002
+      qpos[1, 2] += 0.002
       d.qpos.assign(qpos)
     init_qpos = d.qpos.numpy().copy()
     init_qvel = d.qvel.numpy().copy()
@@ -530,6 +538,9 @@ class SortTest(parameterized.TestCase):
             <geom size=".1"/>
           </body>
         </worldbody>
+        <contact>
+          <exclude body1="a" body2="b"/>
+        </contact>
         <equality>
           <connect body1="a" body2="b" anchor=".5 0 .09"/>
           <joint joint1="j1" joint2="j2"/>
@@ -1031,7 +1042,7 @@ class SortTest(parameterized.TestCase):
           <flag warmstart="disable"/>
         </option>
         <worldbody>
-          <geom type="plane" size="5 5 .1" condim="1"/>
+          <geom type="plane" size="5 5 .1" condim="1" contype="3" conaffinity="3"/>
           <body pos="-1 0 .095">
             <freejoint/>
             <geom size=".1" condim="1" priority="1" margin=".01" gap=".04"/>
@@ -1041,7 +1052,7 @@ class SortTest(parameterized.TestCase):
             <geom size=".1" condim="6" priority="1" friction=".5 .5 .5" margin=".01" gap=".04"/>
           </body>
           <flexcomp name="cloth" type="grid" count="2 2 1" spacing=".1 .1 .1" pos="0 0 .004" dim="2">
-            <contact condim="3" selfcollide="none"/>
+            <contact condim="3" contype="2" conaffinity="2" selfcollide="none"/>
           </flexcomp>
         </worldbody>
       </mujoco>
@@ -1136,14 +1147,14 @@ class SortTest(parameterized.TestCase):
       nworld=nworld,
       nconmax=16,
       njmax=64,
-      overrides={"opt.cone": cone},
+      overrides={"opt.cone": cone, "opt.jacobian": "sparse"},
     )
     m.opt.deterministic = deterministic
     qvel = np.full((nworld, m.nv), 0.03125, dtype=np.float32)
     if nworld == 2:
       qvel[1] = -0.0625
     d.qvel.assign(qvel)
-    mjw.forward(m, d)
+    mjw.fwd_position(m, d)
     count = int(d.nacon.numpy()[0])
     self.assertGreater(count, 0)
     self.assertTrue(np.all(d.contact.efc_address.numpy()[:count, 0] >= 0))

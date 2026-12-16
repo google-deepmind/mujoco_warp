@@ -23,6 +23,7 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import constraint
 from mujoco_warp._src import forward
 from mujoco_warp._src import island
 from mujoco_warp._src import sleep
@@ -587,7 +588,10 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
         with self.subTest(model=name, jacobian=int(jac)):
           mjm, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.jacobian": jac})
           self.assertGreater(mjd.ncon, 0)
-          _fwd_position(m, d)
+          # Reuse fixture-populated contacts to avoid compiling flex-geom narrowphase.
+          mjwarp.kinematics(m, d)
+          mjwarp.com_pos(m, d)
+          constraint.make_constraint_rows(m, d, False)
 
           d.nisland.fill_(-1)
           d.tree_island.fill_(-1)
@@ -984,9 +988,16 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       qpos[1, 2] = 2.0
       d.qpos.assign(qpos)
       mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      self.assertEqual(mjd1.ncon, 0)
+      # Keep only world 0's fixture-populated contacts (stored in [0, mjd.ncon)).
+      d.nacon.assign([mjd.ncon])
       mjds.append(mjd1)
 
-    _fwd_position(m, d)
+    mjwarp.kinematics(m, d)
+    mjwarp.com_pos(m, d)
+    mjwarp.flex(m, d)
+    constraint.make_constraint_rows(m, d, False)
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
     d.efc.island.fill_(-1)

@@ -36,7 +36,6 @@ from mujoco_warp._src.block_cholesky import create_blocked_cholesky_solve_newton
 from mujoco_warp._src.block_cholesky import create_cholesky_mindiag_funcs
 from mujoco_warp._src.block_cholesky import create_newton_tile_func
 from mujoco_warp._src.block_cholesky import solve_search_sums
-from mujoco_warp._src.solver import CHOLESKY_KEEP_OPPOSITE
 from mujoco_warp._src.solver import JTDAJ_THREADS_PER_GROUP
 from mujoco_warp._src.solver import MEGAKERNEL_STAGE_ROWS
 from mujoco_warp._src.solver import MEGAKERNEL_THREADS_PER_SM
@@ -877,14 +876,14 @@ def _scatter_back(
 
 def _tile_newton(n: int, ntile: int):
   """Newton direction of a group factored as one n x n tile, refactored every time."""
-  newton_tile = create_newton_tile_func(n, CHOLESKY_KEEP_OPPOSITE)
+  newton_tile = create_newton_tile_func(n)
 
   if ntile == 1:
     return newton_tile
 
   R = n - _TILE
   PAD = max(ntile * _TILE - n, 1)
-  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(n, not CHOLESKY_KEEP_OPPOSITE)
+  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(n, zero_lower=False)
 
   @wp.func
   def func(
@@ -901,11 +900,7 @@ def _tile_newton(n: int, ntile: int):
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(row0, 0)))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, R), offset=(row0 + _TILE, 0)), offset=(0, _TILE))
     wp.tile_assign(U, wp.tile_load(H_in, shape=(R, R), offset=(row0 + 3 * _TILE, 0)), offset=(_TILE, _TILE))
-    if wp.static(CHOLESKY_KEEP_OPPOSITE):
-      # as create_newton_tile_func: the megakernel would hoist and spill the zeroing
-      wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
-    else:
-      wp.tile_cholesky_inplace(U, fill_mode="upper")
+    wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
     if is_deficient(U):
       # as create_newton_tile_func
       wp.tile_assign(U, wp.tile_load(H_in, shape=(_TILE, _TILE), offset=(row0, 0)))
@@ -1039,7 +1034,7 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
   add_cone_contacts = _add_cone_contacts(max_condim, True)
   R = n - _TILE
   PAD = max(ntile * _TILE - n, 1)
-  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(n, not CHOLESKY_KEEP_OPPOSITE)
+  is_deficient, factor_mindiag, _, _, _ = create_cholesky_mindiag_funcs(n, zero_lower=False)
 
   @wp.func
   def func(
@@ -1108,10 +1103,7 @@ def _tile_newton_cone(n: int, ntile: int, max_condim: int):
         cone_rows_out,
         U,
       )
-    if wp.static(CHOLESKY_KEEP_OPPOSITE):
-      wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
-    else:
-      wp.tile_cholesky_inplace(U, fill_mode="upper")
+    wp.tile_cholesky_inplace(U, fill_mode="upper", zero_opposite=False)
     if is_deficient(U):
       # the same matrix again, factored with MuJoCo's pivot floor (as create_newton_tile_func)
       if wp.static(ntile == 1):
@@ -1592,7 +1584,6 @@ def _megakernel(
     efc_D_in: wp.array2d[float],
     efc_frictionloss_in: wp.array2d[float],
     njmax_in: int,
-    nacon_in: wp.array[int],
     # In:
     group_count_in: wp.array[int],
     group_list_in: wp.array2d[int],
@@ -1728,7 +1719,6 @@ def _megakernel(
             efc_D_in,
             efc_frictionloss_in,
             njmax_in,
-            nacon_in,
             u,
             lane,
             scale_in,
@@ -2186,7 +2176,6 @@ def _launch_megakernel(
       d.efc.D,
       d.efc.frictionloss,
       d.njmax,
-      d.nacon,
       ctx.group_count,
       ctx.group_list,
       _nblock(d),
