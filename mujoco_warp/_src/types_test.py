@@ -32,6 +32,7 @@ from mujoco_warp._src.io import put_model
 from mujoco_warp._src.types import Constraint
 from mujoco_warp._src.types import Contact
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import LaneSet
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import Option
 from mujoco_warp._src.types import OverflowType
@@ -82,7 +83,6 @@ class TypesTest(parameterized.TestCase):
   _OMITTED_MJOPTION_FIELDS = frozenset(
     {
       "jacobian",
-      "disableactuator",
       "impratio",  # Option stores impratio_invsqrt instead.
       "o_margin",
       "o_solref",
@@ -209,7 +209,6 @@ class TypesTest(parameterized.TestCase):
       "body_sameframe",
       "geom_sameframe",
       "site_sameframe",
-      "actuator_group",
       "flex_group",
       "jnt_group",
       "site_group",
@@ -279,7 +278,6 @@ class TypesTest(parameterized.TestCase):
       "nB",
       "tree_bodyadr",
       "ngravcomp",
-      "flg_gravcomp",
       # Actuator routing and sensor staging.
       "actuator_outadr",
       "actuator_outnum",
@@ -335,6 +333,7 @@ class TypesTest(parameterized.TestCase):
       "efm_BT_off",
       "efm_L_M_src",
       "efm_L_K_src",
+      "efm_L_comp_adr",
       "efm_tree_id",
       "efm_tree_off",
       "efm_dof2blk",
@@ -357,9 +356,13 @@ class TypesTest(parameterized.TestCase):
       "has_fluid",
       "has_sdf_geom",
       "has_flex_selfcollide",
+      "has_flex_flex_collide",
       "has_flex_geom_contact",
       "has_flex_elem_geom_contact",
       "has_flex_flex_contact",
+      "has_flex_elasticity",
+      "has_flex_2d_bending",
+      "has_flex_rod_box",
       "has_flex_snh",
       "has_flex_stiff",
       "flex_stiff_possible",
@@ -375,6 +378,7 @@ class TypesTest(parameterized.TestCase):
       "efm_prec_exact",
       "flex_interp_assemblable",
       "has_unsupported_flex_interp",
+      "max_flex_interp_npc",
       "has_ellipsoid_geom",
       "has_cylinder_geom",
       "has_plane_geom",
@@ -384,11 +388,22 @@ class TypesTest(parameterized.TestCase):
       "has_reducible_flex",
       "has_reducible_flex_pair",
       "max_flex_dim",
+      "ipc_flex_error",
+      "ipc_max_nge",
+      "ipc_max_ngv",
+      "ipc_max_pin_dofs",
+      "has_h_perm",
+      "has_sensor_delay",
+      "has_sensor_history",
+      "has_sensor_collision_interval",
       # Precomputed body, DOF, collision, equality, tendon, wrap, and actuator index tables.
       "body_tree",
       "body_subtreenum",
+      "body_subtree_treeid",
       "body_branches",
       "body_branch_start",
+      "kinematics_lanes",
+      "island_tree_nv",
       "mocap_bodyid",
       "body_fluid_ellipsoid",
       "body_is_free",
@@ -401,10 +416,14 @@ class TypesTest(parameterized.TestCase):
       "dof_subtreenum",
       "nxn_geom_pair",
       "nxn_geom_pair_filtered",
+      "nxn_geom_pair_body",
       "nxn_pairid",
       "nxn_pairid_filtered",
+      "nxn_treepair_adr",
+      "nxn_treepair_body",
       "geom_pair_type_count",
       "geom_plugin_index",
+      "mesh_graphvert",
       "eq_connect_adr",
       "eq_wld_adr",
       "eq_jnt_adr",
@@ -450,16 +469,30 @@ class TypesTest(parameterized.TestCase):
       "sensor_contact_pos_adr",
       "sensor_contact_vel_adr",
       "sensor_contact_acc_adr",
+      "nsensor_contact_sort_pos",
+      "nsensor_contact_sort_vel",
+      "nsensor_contact_sort_acc",
       "sensor_rne_postconstraint",
       "sensor_rangefinder_bodyid",
+      "sensor_delayed_stages",
+      "sensor_delayed_types",
+      "sensor_history_stages",
+      "sensor_maybe_plain_types",
+      "sensor_plain_stages",
+      "sensor_plain_types",
+      "sensor_user_stages",
       "weld_tactile_id",
       "taxel_vertadr",
       "taxel_sensorid",
       # Inertia matrix tiling and factorization schedules.
       "M_tiles",
+      "M_tile_size",
       "M_tile_colmask",
       "M_tile_full",
       "M_tile_offdiag",
+      "M_tile_has_efmK",
+      "h_perm",
+      "h_invperm",
       "qLD_block_total",
       "qLD_block_adr",
       "qLD_fused_level_adr",
@@ -479,7 +512,10 @@ class TypesTest(parameterized.TestCase):
       "M_mulm_entry",
       # Flex topology, strain, bending, face, and 1D rod precomputation tables.
       "flex_bvh_tree",
+      "flex_bvh_leaf",
       "flex_bvhflexid",
+      "flex_geom_id",
+      "flex_plane_id",
       "flex_elemflexid",
       "flex_edgeflexid",
       "flex_shellflexid",
@@ -618,8 +654,6 @@ class TypesTest(parameterized.TestCase):
       "bvh_active",
       "flexelem_aabb",
       "flexelem_krot",
-      "flexvert_lambda",
-      "flexvert_conage",
       # Orientation matrices (Data stores quaternions xquat, xiquat, geom_xquat, site_xquat).
       "xmat",
       "ximat",
@@ -639,25 +673,16 @@ class TypesTest(parameterized.TestCase):
       "dof_frictionadr",
       "dof_islandid",
       "efc_islandid",
-      # Condensed-DOF solver workspace.
-      "ncdof",
-      "dof_cdof",
-      "cdof_dof",
-      "cM",
-      "cJ",
-      "cMa",
-      "cqfrc_smooth",
-      "cqacc_smooth",
-      "cqacc_warmstart",
-      "cqacc",
-      "cqfrc_constraint",
+      "island_order",
+      "island_groups",
+      "nxn_awake_tp_count",
+      "nxn_awake_tp_id",
+      "nxn_awake_tp_prefix",
       # Batch dimensions, global counters, overflow status, and flex/rod scratch buffers.
       "nworld",
       "naconmax",
       "naccdmax",
       "njmax",
-      "nvmax",
-      "nvmax_pad",
       "njmax_pad",
       "njmax_nnz",
       "nacon",
@@ -791,6 +816,7 @@ class TypesTest(parameterized.TestCase):
       "actuator_historyadr",
       "sensor_history",
       "sensor_historyadr",
+      "tree_sleep_policy",
     }
   )
 
@@ -849,12 +875,12 @@ class TypesTest(parameterized.TestCase):
       "naconmax",
       "naccdmax",
       "njmax",
-      "nvmax",
-      "nvmax_pad",
       "njmax_pad",
       "njmax_nnz",
       "nacon",
       "ncollision",
+      "island_order",
+      "island_groups",
     }
   )
 
@@ -867,6 +893,17 @@ class TypesTest(parameterized.TestCase):
     self.assertEqual(tile_a, tile_b)
     self.assertEqual(hash(tile_a), hash(tile_b))
     self.assertNotEqual(tile_a, tile_c)
+
+  def test_laneset_structural_equality_and_hash(self):
+    def laneset(parentid):
+      lane = wp.array(np.array([[1, 0, 3, -1], [2, 1, 3, -1]]), dtype=wp.vec4i)
+      return LaneSet(lane, wp.array(np.array([[-1, parentid]]), dtype=int), 2)
+
+    lanes_a, lanes_b, lanes_c = laneset(0), laneset(0), laneset(-1)
+
+    self.assertEqual(lanes_a, lanes_b)
+    self.assertEqual(hash(lanes_a), hash(lanes_b))
+    self.assertNotEqual(lanes_a, lanes_c)
 
   @parameterized.parameters((mujoco.MjOption, Option), (mujoco.MjModel, Model), (mujoco.MjData, Data))
   def test_field_order(self, mj_class, mjw_class):
@@ -881,11 +918,10 @@ class TypesTest(parameterized.TestCase):
       mj_fields.insert(mj_fields.index("nbuffer") + 1, "opt")
       mj_fields.insert(mj_fields.index("nbuffer") + 2, "vis")
       mj_fields.insert(mj_fields.index("nbuffer") + 3, "stat")
-      # TODO(team): remove once mujoco >= 4.0.2 is required.
-      if "flex_cellempty" not in mj_fields:
-        mj_fields.insert(mj_fields.index("nflexshelldata") + 1, "nflexcell")
-        mj_fields.insert(mj_fields.index("flex_cellnum") + 1, "flex_celladr")
-        mj_fields.insert(mj_fields.index("flex_vertcell") + 1, "flex_cellempty")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
+      if "flexvert_weight0" not in mj_fields:
+        mj_fields.insert(mj_fields.index("flex_radius"), "flexvert_weight0")
+        mj_fields.insert(mj_fields.index("flex_radius"), "flexelem_weight0")
       # TODO(team): remove once mujoco >= 4.1.1 is required.
       if "mesh_hullvertadr" not in mj_fields:
         mj_fields.insert(mj_fields.index("nmeshgraph") + 1, "nmeshhullvert")
@@ -894,6 +930,7 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("mesh_graph") + 1, "mesh_hullblk")
         mj_fields.insert(mj_fields.index("mesh_hullblk") + 1, "mesh_hulledge_vert")
         mj_fields.insert(mj_fields.index("mesh_hulledge_vert") + 1, "mesh_hulledge_id")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
       if "flex_cagevertadr" not in mj_fields:
         mj_fields.insert(mj_fields.index("nflexcell") + 1, "nflexcagevert")
         mj_fields.insert(mj_fields.index("flex_celladr") + 1, "flex_cagevertadr")
@@ -909,12 +946,6 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("tendon_capnum") + 1, "tendon_slipadr")
         mj_fields.insert(mj_fields.index("wrap_prm") + 1, "wrap_capstan")
         mj_fields.insert(mj_fields.index("wrap_capstan") + 1, "cap_tendonid")
-    elif mjw_class is Option:
-      if "fricmix" not in mj_fields:
-        mj_fields.insert(mj_fields.index("sdf_iterations") + 1, "fricmix")
-      # TODO(team): remove once mujoco >= 4.0.2 is required.
-      if "solmix" not in mj_fields:
-        mj_fields.insert(mj_fields.index("fricmix") + 1, "solmix")
     elif mjw_class is Data:
       # TODO(team): remove this reordering after MjData._all_fields order is fixed
       # there's a bug in _all_fields where solver_niter is in the wrong place

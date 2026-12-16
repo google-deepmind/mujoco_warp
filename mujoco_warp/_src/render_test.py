@@ -29,7 +29,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import bvh
 from mujoco_warp._src import render_optix
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import vec6
 
 warp_optix = render_optix.get_wo()
@@ -118,6 +117,159 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_allclose(rc.depth_data.numpy()[0, 4], expected_depth, atol=1e-5)
     rgb = _unpack_rgb(rc.rgb_data.numpy())[0, 4]
     self.assertGreater(int(rgb[0]), int(rgb[1]) + 100)
+
+  @parameterized.parameters(
+    (0.01, 0.6, 1.0, True),
+    (0.01, 0.2, 1.5, True),
+    (0.01, 0.1, 1.9, True),
+    (0.4, 0.6, 1.0, False),
+  )
+  def test_configurable_splat_transmittance(
+    self,
+    min_transmittance: float,
+    depth_threshold: float,
+    expected_depth: float,
+    expect_rear_splat: bool,
+  ):
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera/>
+          <geom type="box" pos="0 0 -2" size="10 10 0.1" rgba="0 0 0 1"/>
+        </worldbody>
+      </mujoco>
+    """
+    )
+    splats = {
+      "splat_position": np.asarray([[0.0, 0.0, -1.0], [0.0, 0.0, -1.5]], dtype=np.float32),
+      "splat_rotation": np.asarray([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+      "splat_scale": np.asarray([[0.2, 0.2, 0.2], [0.2, 0.2, 0.2]], dtype=np.float32),
+      "splat_rgba": np.asarray([[1.0, 0.0, 0.0, 0.7], [0.0, 1.0, 0.0, 0.5]], dtype=np.float32),
+    }
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(3, 3),
+      render_rgb=True,
+      render_depth=True,
+      enable_specular=False,
+      splat_min_transmittance=np.float32(min_transmittance),
+      splat_depth_transmittance_threshold=np.float32(depth_threshold),
+      **splats,
+    )
+    rc.rgb_data.fill_(wp.uint32(0xFFFFFFFF))
+    rc.depth_data.fill_(wp.inf)
+    mjw.render(m, d, rc)
+
+    np.testing.assert_allclose(rc.depth_data.numpy()[0, 4], expected_depth, atol=1e-5)
+    rgb = _unpack_rgb(rc.rgb_data.numpy())[0, 4]
+    if expect_rear_splat:
+      self.assertGreater(int(rgb[1]), 30)
+    else:
+      self.assertEqual(int(rgb[1]), 0)
+
+  @parameterized.parameters((0.6, 1.0), (0.2, 1.5), (0.1, 1.9))
+  def test_splat_depth_only_transmittance(self, depth_threshold: float, expected_depth: float):
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera/>
+          <geom type="box" pos="0 0 -2" size="10 10 0.1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    splats = {
+      "splat_position": np.asarray([[0.0, 0.0, -1.0], [0.0, 0.0, -1.5]], dtype=np.float32),
+      "splat_rotation": np.asarray([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+      "splat_scale": np.asarray([[0.2, 0.2, 0.2], [0.2, 0.2, 0.2]], dtype=np.float32),
+      "splat_rgba": np.asarray([[1.0, 0.0, 0.0, 0.7], [0.0, 1.0, 0.0, 0.5]], dtype=np.float32),
+    }
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(3, 3),
+      render_rgb=False,
+      render_depth=True,
+      splat_depth_transmittance_threshold=depth_threshold,
+      **splats,
+    )
+    rc.depth_data.fill_(wp.inf)
+    mjw.render(m, d, rc)
+
+    np.testing.assert_allclose(rc.depth_data.numpy()[0, 4], expected_depth, atol=1e-5)
+
+  @parameterized.product(render_rgb=(False, True), nsplat=(2, 33), min_equals_depth=(False, True))
+  def test_splat_depth_threshold_equality(self, render_rgb: bool, nsplat: int, min_equals_depth: bool):
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera/>
+          <geom type="box" pos="0 0 -2" size="10 10 0.1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    positions = np.zeros((nsplat, 3), dtype=np.float32)
+    positions[:, 2] = np.linspace(-1.0, -1.5, nsplat)
+    # Each hit halves transmittance exactly. Equality must not stop depth-only
+    # traversal before the final hit, including across a 32-hit BVH pass, unless
+    # the minimum compositing transmittance has also been reached.
+    depth_threshold = 2.0 ** (1 - nsplat)
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(3, 3),
+      render_rgb=render_rgb,
+      render_depth=True,
+      splat_min_transmittance=depth_threshold if min_equals_depth else 2.0 ** (-nsplat - 1),
+      splat_depth_transmittance_threshold=depth_threshold,
+      splat_position=positions,
+      splat_rotation=np.tile(np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (nsplat, 1)),
+      splat_scale=np.full((nsplat, 3), 0.2, dtype=np.float32),
+      splat_rgba=np.tile(np.asarray([1.0, 0.0, 0.0, 0.5], dtype=np.float32), (nsplat, 1)),
+    )
+    rc.depth_data.fill_(wp.inf)
+    mjw.render(m, d, rc)
+
+    np.testing.assert_allclose(rc.depth_data.numpy()[0, 4], 1.9 if min_equals_depth else 1.5, atol=1e-5)
+
+  @parameterized.parameters((0.01, True), (0.4, False))
+  def test_splat_rgb_only_early_termination(self, min_transmittance: float, expect_rear_splat: bool):
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera/>
+          <geom type="box" pos="0 0 -2" size="10 10 0.1" rgba="0 0 0 1"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    splats = {
+      "splat_position": np.asarray([[0.0, 0.0, -1.0], [0.0, 0.0, -1.5]], dtype=np.float32),
+      "splat_rotation": np.asarray([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+      "splat_scale": np.asarray([[0.2, 0.2, 0.2], [0.2, 0.2, 0.2]], dtype=np.float32),
+      "splat_rgba": np.asarray([[1.0, 0.0, 0.0, 0.7], [0.0, 1.0, 0.0, 0.5]], dtype=np.float32),
+    }
+    rc = mjw.create_render_context(
+      mjm,
+      cam_res=(3, 3),
+      render_rgb=True,
+      render_depth=False,
+      enable_specular=False,
+      splat_min_transmittance=min_transmittance,
+      splat_depth_transmittance_threshold=0.6,
+      **splats,
+    )
+    rc.rgb_data.fill_(wp.uint32(0xFFFFFFFF))
+    mjw.render(m, d, rc)
+
+    rgb = _unpack_rgb(rc.rgb_data.numpy())[0, 4]
+    if expect_rear_splat:
+      self.assertGreater(int(rgb[1]), 30)
+    else:
+      self.assertEqual(int(rgb[1]), 0)
 
   def test_splat_is_occluded_by_geometry(self):
     xml = """
@@ -1104,8 +1256,6 @@ class RenderTest(parameterized.TestCase):
     mjw.render(m, d, rc)
     self.assertIs(rc._megakernel, kernel)
 
-  # TODO(team): remove once warp-lang >= 1.19 is required (Warp 1.18 wp.func leaks caller frame).
-  @absltest.skipIf(not util_pkg.check_version("warp-lang>=1.19"), "Requires warp-lang >= 1.19")
   @parameterized.product(backend=_BACKENDS)
   def test_render_context_freed_without_gc(self, backend: str):
     """RenderContext must be freed by refcounting once dropped (no kernel closure cycle)."""
@@ -2209,8 +2359,6 @@ class RenderTest(parameterized.TestCase):
     seg = outputs[0][2][0].reshape(height, width, 2)
     np.testing.assert_array_equal(seg[..., 0], ref_geomid.numpy()[0].reshape(height, width))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
   def test_lens_distortion_sees_behind_image_plane(self, use_precomputed_rays: bool):
     """A fisheye camera sees a target more than 90 degrees from its optical axis."""
@@ -2259,8 +2407,6 @@ class RenderTest(parameterized.TestCase):
     self.assertLess(depth[1, py, px], 0.0)
     _assert_eq(depth[1, py, px], hit * np.cos(theta_px), "depth")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_lens_distortion_pixels_without_ray(self):
     """Pixels that see no ray are black, with per-world lens distortion coefficients."""
     nworld = 2
@@ -2319,8 +2465,6 @@ class RenderTest(parameterized.TestCase):
       np.testing.assert_array_equal(depth[worldid][mask], 0.0)
       np.testing.assert_array_equal(rgb[worldid][mask], 0)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
   def test_lens_distortion_explicit_intrinsics(self, use_precomputed_rays: bool):
     """Fisheye camera honors explicit sensorsize, focalpixel, and principalpixel."""
@@ -2381,8 +2525,6 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(seg[py, px], [off_axis_id, int(mjw.ObjType.GEOM)])
     self.assertGreater(depth[py, px], 0.0)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
   def test_lens_distortion_supersampling_no_ray_mixed_rgb(self, use_precomputed_rays: bool):
     """Supersampling no-ray pixels in a non-RGB fisheye camera does not overwrite RGB output."""
@@ -2434,8 +2576,6 @@ class RenderTest(parameterized.TestCase):
     np.testing.assert_array_equal(rgb[1, 0, 0], [0, 0, 0])
     self.assertGreater(rgb[1, height // 2, width // 2, 0], 0)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(("precomputed_rays", True), ("dynamic_rays", False))
   def test_lens_distortion_zfar_clipping(self, use_precomputed_rays: bool):
     """Fisheye rays clip forward hits past zfar while keeping hits at >= 90 degrees."""

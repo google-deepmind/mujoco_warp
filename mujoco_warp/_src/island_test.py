@@ -23,9 +23,16 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import constraint
+from mujoco_warp._src import forward
 from mujoco_warp._src import island
 from mujoco_warp._src import sleep
 from mujoco_warp._src import types
+
+
+def _fwd_position(m, d):
+  """fwd_position with rows in world order, so that island() discovers the islands from them."""
+  forward.fwd_position_rows(m, d, True, False)
 
 
 class IslandDiscoveryTopologyTest(absltest.TestCase):
@@ -41,7 +48,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       xml=f"<mujoco><worldbody>{bodies}</worldbody><equality>{welds}</equality></mujoco>",
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -69,7 +76,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -94,7 +101,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -116,7 +123,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -137,7 +144,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -166,7 +173,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           """,
           nworld=2,
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -192,7 +199,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           nworld=2,
           overrides={"opt.jacobian": jac},
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -217,7 +224,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -241,7 +248,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     d.qpos.fill_(2.0)
     mjd.qpos[:] = 2.0
     mujoco.mj_forward(mjm, mjd)
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -404,6 +411,8 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       mjd.qpos[:] = q_arr
       mujoco.mj_forward(mjm, mjd)
       mjwarp.fwd_position(m, d)
+      # fwd_position skips island discovery when all trees are AUTO_NEVER.
+      island.island(m, d)
       if exp_nisland:
         island.compute_island_mapping(m, d)
       self.assertEqual(float(d.cap_beta.numpy()[0, 0]), 0.0)
@@ -451,6 +460,9 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     )
     mujoco.mj_forward(mjm2, mjd2)
     mjwarp.fwd_position(m2, d2)
+    # fwd_position skips island discovery when all trees are AUTO_NEVER.
+    island.island(m2, d2)
+    island.compute_island_mapping(m2, d2)
     self.assertEqual(float(d2.cap_beta.numpy()[0, 0]), 0.0)
     self.assertGreater(float(d2.cap_beta.numpy()[0, 1]), 0.0)
     self.assertEqual(int(d2.nisland.numpy()[0]), mjd2.nisland)
@@ -491,7 +503,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           """,
           nworld=2,
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -515,7 +527,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -579,7 +591,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           # Reuse fixture-populated contacts to avoid compiling flex-geom narrowphase.
           mjwarp.kinematics(m, d)
           mjwarp.com_pos(m, d)
-          mjwarp.make_constraint(m, d)
+          constraint.make_constraint_rows(m, d, False)
 
           d.nisland.fill_(-1)
           d.tree_island.fill_(-1)
@@ -640,7 +652,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     qpos[1, 2] = 1.0
     qpos[1, 9] = 1.0
     d.qpos.assign(qpos)
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -730,7 +742,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
         nworld=nworld,
       )
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
     tree_awake = np.zeros((nworld, 3), dtype=np.int32)
     tree_awake[0] = [0, 1, 1]
     if nworld == 2:
@@ -926,7 +938,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       mujoco.mj_forward(mjm, mjd1)
       mjds.append(mjd1)
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -985,7 +997,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     mjwarp.kinematics(m, d)
     mjwarp.com_pos(m, d)
     mjwarp.flex(m, d)
-    mjwarp.make_constraint(m, d)
+    constraint.make_constraint_rows(m, d, False)
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
     d.efc.island.fill_(-1)
@@ -1026,7 +1038,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     nefc = d.nefc.numpy()
     nefc[1] = 0
@@ -1054,7 +1066,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     with wp.ScopedCapture() as capture:
       island.island(m, d)
@@ -1086,7 +1098,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -1106,7 +1118,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
 
   def test_island_dsu_module_is_unique(self):
     """Ensure _island_dsu does not trigger shared module recompilation."""
-    self.assertNotEqual(island._island_dsu.module, island._finalize_dsu.module)
+    self.assertNotEqual(island._island_dsu(False).module, island._finalize_dsu(False).module)
 
 
 class IslandMappingTest(absltest.TestCase):
@@ -1128,7 +1140,7 @@ class IslandMappingTest(absltest.TestCase):
       nworld=4,
     )
     m.opt.disableflags &= ~types.DisableBit.ISLAND
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     # Poison all destination fields before computing mapping
     d.dof_island.fill_(-1)
@@ -1155,6 +1167,49 @@ class IslandMappingTest(absltest.TestCase):
       ("map_iefc2efc", d.map_iefc2efc.numpy()[:, : mjd.nefc], mjd.map_iefc2efc[: mjd.nefc]),
     ):
       np.testing.assert_array_equal(got, np.tile(want, (d.nworld, 1)), err_msg=name)
+
+  def test_skip_discovery_when_no_tree_can_sleep(self):
+    """Worlds where no awake tree can sleep skip island discovery while AUTO worlds still run."""
+    xml = """
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+          <body pos="1 0 0.09">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2)
+    # World 0: both trees AUTO (can sleep); World 1: both trees AUTO_NEVER (cannot sleep).
+    policy = np.array(
+      [
+        [int(mjwarp.SleepPolicy.AUTO), int(mjwarp.SleepPolicy.AUTO)],
+        [int(mjwarp.SleepPolicy.AUTO_NEVER), int(mjwarp.SleepPolicy.AUTO_NEVER)],
+      ],
+      dtype=np.int32,
+    )
+    m.tree_sleep_policy = wp.array(policy, dtype=int)
+
+    _fwd_position(m, d)
+    island.compute_island_mapping(m, d)
+
+    nisland = d.nisland.numpy()
+    self.assertEqual(int(nisland[0]), mjd.nisland)
+    self.assertEqual(int(nisland[1]), 0)
+    np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
+    np.testing.assert_array_equal(d.tree_island.numpy()[1], np.full(mjm.ntree, -1, dtype=np.int32))
+    np.testing.assert_array_equal(d.dof_island.numpy()[1], np.full(mjm.nv, -1, dtype=np.int32))
+    np.testing.assert_array_equal(d.map_dof2idof.numpy()[1], np.arange(mjm.nv, dtype=np.int32))
+    np.testing.assert_array_equal(d.map_idof2dof.numpy()[1], np.arange(mjm.nv, dtype=np.int32))
 
 
 if __name__ == "__main__":

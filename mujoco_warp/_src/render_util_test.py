@@ -26,7 +26,6 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import render_util
 from mujoco_warp._src import types
-from mujoco_warp._src import util_pkg
 
 
 def _assert_eq(a, b, name):
@@ -123,8 +122,6 @@ class RenderUtilTest(parameterized.TestCase):
       "orthographic offset should vary with pixel position",
     )
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(
     ("equidistant", 90.0, "0 0 0 0", False),
     ("barrel", 90.0, "-0.05 0.01 -0.002 0.0005", False),
@@ -177,8 +174,6 @@ class RenderUtilTest(parameterized.TestCase):
     np.testing.assert_allclose(radius * ray[:, 0] / ray_xy, x[valid], atol=1e-5, err_msg="x")
     np.testing.assert_allclose(radius * ray[:, 1] / ray_xy, y[valid], atol=1e-5, err_msg="y")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_lens_distortion_context(self):
     """The render context flags lens distortion for the active cameras only."""
     mjm = mujoco.MjModel.from_xml_string("""
@@ -427,6 +422,44 @@ class RenderUtilTest(parameterized.TestCase):
     rc = mjw.create_render_context(mjm, render_rgb=True, render_depth=True, use_textures=True)
     self.assertTrue(rc.use_textures, "use_textures")
     self.assertEqual(rc.textures.shape, (mjm.ntex,), "textures")
+
+  def test_splat_transmittance_configuration(self):
+    mjm, _, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <camera/>
+          <geom size="0.1"/>
+        </worldbody>
+      </mujoco>
+    """
+    )
+    rc = mjw.create_render_context(mjm)
+    self.assertEqual(rc.splat_min_transmittance, 0.005)
+    self.assertEqual(rc.splat_depth_transmittance_threshold, 0.1)
+
+    rc = mjw.create_render_context(
+      mjm,
+      splat_min_transmittance=np.float32(0.01),
+      splat_depth_transmittance_threshold=np.float32(0.25),
+    )
+    self.assertAlmostEqual(rc.splat_min_transmittance, 0.01)
+    self.assertAlmostEqual(rc.splat_depth_transmittance_threshold, 0.25)
+    self.assertIsInstance(rc.splat_min_transmittance, float)
+    self.assertIsInstance(rc.splat_depth_transmittance_threshold, float)
+
+    for parameter in ("splat_min_transmittance", "splat_depth_transmittance_threshold"):
+      for value in (-0.1, 0.0, 1.0, 1.1, np.nan, np.inf):
+        with self.subTest(parameter=parameter, value=value):
+          with self.assertRaisesRegex(ValueError, "strictly between 0 and 1"):
+            mjw.create_render_context(mjm, **{parameter: value})
+
+    with self.assertRaisesRegex(ValueError, "greater than or equal to"):
+      mjw.create_render_context(
+        mjm,
+        splat_min_transmittance=0.2,
+        splat_depth_transmittance_threshold=0.1,
+      )
 
   def test_texture_by_reference(self):
     """A by-reference texture uploads the same pixels as its eager compile."""

@@ -622,10 +622,6 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.M_tile_offdiag.numpy()[:3], [1, 1, 1])
     self.assertFalse(m.M_tile_full)  # tile 2 never couples to tile 0
 
-  @parameterized.parameters((15, 16), (16, 16), (31, 32), (32, 32), (33, 48), (47, 48), (48, 48), (49, 64), (63, 64), (64, 80))
-  def test_augmented_cholesky_nvmax_padding(self, nvmax, expected):
-    self.assertEqual(io._nvmax_pad(nvmax), expected)
-
   def test_default_njmax_nnz_includes_scalar_joint_limits(self):
     """Include slide and hinge limits in the sparse Jacobian capacity."""
     mjm = mujoco.MjModel.from_xml_string(
@@ -644,6 +640,32 @@ class IOTest(parameterized.TestCase):
     )
 
     self.assertEqual(io._default_njmax_nnz(mjm, nconmax=0, njmax=2), 2)
+
+  @parameterized.parameters("disable", "enable")
+  def test_dense_jacobian_nv_above_60(self, sleep):
+    """A dense Jacobian is rejected above 60 DOFs, with sleep as well."""
+    mjm = mujoco.MjModel.from_xml_string(f"""
+      <mujoco>
+        <option jacobian="dense"><flag sleep="{sleep}"/></option>
+        <worldbody>
+          <replicate count="11" offset="2 0 0">
+            <body pos="0 0 .08"><freejoint/><geom size=".1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+    """)
+    self.assertGreater(mjm.nv, 60)
+    with self.assertRaises(ValueError):
+      mjwarp.put_model(mjm)
+
+  # TODO(team): remove with the nvmax argument
+  def test_nvmax_deprecated(self):
+    """Nvmax is accepted and ignored with a deprecation warning."""
+    mjm = mujoco.MjModel.from_xml_string("<mujoco><worldbody><body><freejoint/><geom size='.1'/></body></worldbody></mujoco>")
+    with self.assertWarns(DeprecationWarning):
+      mjwarp.make_data(mjm, nvmax=4)
+    with self.assertWarns(DeprecationWarning):
+      mjwarp.put_data(mjm, mujoco.MjData(mjm), nvmax=4)
 
   def test_max_efc_J_rownnz(self):
     """Bound constraint rows by the widest contact, equality, friction or limit row."""
@@ -732,7 +754,7 @@ class IOTest(parameterized.TestCase):
 
   def test_make_put_data(self):
     """Tests that make_data and put_data are producing the same shapes for all arrays."""
-    mjm, _, _, d = test_data.fixture("pendula.xml", nvmax=None)
+    mjm, _, _, d = test_data.fixture("pendula.xml")
     md = mjwarp.make_data(mjm)
 
     # same number of fields
@@ -1764,8 +1786,6 @@ class IOTest(parameterized.TestCase):
         """
       )
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_spool_idler_chain(self):
     """A spool followed by an idler is a chain that starts at the drum."""
     _, _, m, _ = test_data.fixture(
@@ -1796,9 +1816,9 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.wrap_chain_adr.numpy(), [0])
     self.assertEqual(m.max_wrap_chain, 2)
 
-  # TODO(team): remove once mujoco >= 4.1.1 is required (4.1.1.dev* sorts below 4.1.1 in check_version).
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   def test_primalnoslip_enableflag(self):
@@ -1875,6 +1895,8 @@ class IOTest(parameterized.TestCase):
       "ntree_awake",
       "nbody_awake",
       "nv_awake",
+      "flexvert_lambda",
+      "flexvert_conage",
     ]
 
     mjm, mjd, m, d = test_data.fixture(xml)
@@ -3066,7 +3088,7 @@ class IOTest(parameterized.TestCase):
       mjwarp.put_model(mjm)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_flex_rod_hinge_map(self):
     """Verify put_model maps each 1D rod bending hinge to its flex and flex_bending address."""
     mjm, _, m, _ = test_data.fixture(
@@ -3094,7 +3116,7 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(m.flex_stiff_possible.numpy(), [True, False, True])
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_put_model_efm_chol_1d_rod_iterations_zero_and_mixed(self):
     """Verify _get_efm_data extracts lazy 1D rod effChol with iterations=0 and skips mixed 1D/2D."""
     _, _, m_rod, _ = test_data.fixture(
@@ -3203,8 +3225,6 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.parameters(
     ('<worldbody><camera name="c" projection="perspective" distortion="0.1"/></worldbody>', False),
     (
@@ -3217,7 +3237,7 @@ class IOTest(parameterized.TestCase):
     ),
   )
   def test_camera_lens_distortion_error(self, body_xml, set_fisheye):
-    """Verify unsupported perspective distortion or fisheye camera sensors raise NotImplementedError."""
+    """Verify unsupported perspective distortion or fisheye sensors raise NotImplementedError."""
     xml = f"<mujoco>{body_xml}</mujoco>"
     mjm = mujoco.MjModel.from_xml_string(xml)
     if set_fisheye:
@@ -3399,7 +3419,7 @@ class IOTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   def test_flex_interp_negative_success(self):
@@ -3576,8 +3596,283 @@ class IOTest(parameterized.TestCase):
     _assert_eq(result.moment_colind, mjd.moment_colind, "moment_colind")
     _assert_eq(result.actuator_moment, mjd.actuator_moment, "actuator_moment")
 
-  # TODO(team): remove once mujoco >= 4.0.2 is required (4.0.2.dev* sorts below 4.0.2 in check_version).
-  @absltest.skipIf(not hasattr(mujoco, "mjtFricMix"), "Requires MuJoCo with mjtFricMix.")
+  @parameterized.parameters(1, 2)
+  def test_plastic_io_and_reset(self, nworld):
+    """Tests tendon_tree*, plastic I/O roundtrip, reset_data, and reset_data_keyframe."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep="0.005"/>
+        <worldbody>
+          <site name="sw"/>
+          <body name="m0" mocap="true">
+            <site name="sm"/>
+          </body>
+          <body name="b0">
+            <joint name="j_slide" type="slide" axis="1 0 0" stiffness="20" springref="0.1" springyield="0.05"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b1" pos="0 1 0">
+            <joint name="j_hinge" stiffness="15" springref="-0.2" springyield="0.08"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b2" pos="0 2 0">
+            <joint name="j_ball" type="ball" stiffness="12" springyield="0.06"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <body name="b3" pos="0 3 0">
+            <joint name="j_slide2" type="slide" axis="1 0 0"/>
+            <geom size="0.1" mass="1" contype="0" conaffinity="0"/>
+          </body>
+          <flexcomp name="tet" type="direct" dim="3" mass="1"
+                    point="2 0 0  3 0 0  2 1 0  2 0 1" element="0 1 2 3">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+            <elasticity young="500" poisson="0.25" yield="0.04"/>
+            <pin id="0 1 2"/>
+          </flexcomp>
+        </worldbody>
+        <tendon>
+          <spatial name="t0" stiffness="20" springlength="0 0.05" springyield="0.02">
+            <site site="sw"/>
+            <site site="sm"/>
+          </spatial>
+          <fixed name="t1" stiffness="20" springlength="0.02 0.08" springyield="0.02">
+            <joint joint="j_slide" coef="1"/>
+          </fixed>
+          <fixed name="t2" stiffness="20" springlength="0.03 0.09" springyield="0.02">
+            <joint joint="j_slide" coef="1"/>
+            <joint joint="j_hinge" coef="1"/>
+          </fixed>
+          <fixed name="t3" stiffness="20" springlength="0.04 0.1" springyield="0.02">
+            <joint joint="j_slide" coef="1"/>
+            <joint joint="j_hinge" coef="1"/>
+            <joint joint="j_slide2" coef="0.5"/>
+          </fixed>
+        </tendon>
+        <keyframe>
+          <key qpos="0.25 -0.3 0.98 0.15 0.12 -0.05  0.1  0.1 -0.15 0.25"
+               plastic="0.2 -0.25 1 0 0 0  0 0.06  0.03 0.09  0.04 0.1  0.05 0.11  0.01 0.02 -0.01 0.0 0.01 -0.02"/>
+          <key qpos="0.0 0.0 1 0 0 0  0  0 0 0"/>
+        </keyframe>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    # Verify tendon_treenum and tendon_treeid match MuJoCo across 0/1/2/3-tree tendons.
+    np.testing.assert_array_equal(m.tendon_treenum.numpy(), [0, 1, 2, 3])
+    np.testing.assert_array_equal(m.tendon_treenum.numpy(), mjm.tendon_treenum)
+    np.testing.assert_array_equal(m.tendon_treeid.numpy(), mjm.tendon_treeid)
+
+    # make_data initializes plastic identically to MjData(mjm).
+    mjd_fresh = mujoco.MjData(mjm)
+    d_make = mjwarp.make_data(mjm, nworld=nworld)
+    p_make = d_make.plastic.numpy()
+    for w in range(nworld):
+      _assert_eq(p_make[w], mjd_fresh.plastic, f"make_data_plastic_w{w}")
+
+    # put_data and get_data_into roundtrip distinct per-world plastic states.
+    custom = np.zeros((nworld, mjm.nplastic), dtype=np.float32)
+    for w in range(nworld):
+      custom[w] = 0.05 * (w + 1) + 0.01 * np.arange(mjm.nplastic, dtype=np.float32)
+    d.plastic.assign(custom)
+    for w in range(nworld):
+      mjd_dst = mujoco.MjData(mjm)
+      mjd_dst.plastic[:] = np.inf
+      mjwarp.get_data_into(mjd_dst, mjm, d, world_id=w)
+      _assert_eq(mjd_dst.plastic, custom[w], f"get_data_into_plastic_w{w}")
+
+    # Full reset_data overwrites poisoned plastic with MuJoCo reset values.
+    d.plastic.fill_(wp.inf)
+    mujoco.mj_resetData(mjm, mjd)
+    mjwarp.reset_data(m, d)
+    p_reset = d.plastic.numpy()
+    for w in range(nworld):
+      _assert_eq(p_reset[w], mjd.plastic, f"reset_data_plastic_w{w}")
+
+    # Per-world reset mask resets only world 0 and leaves world 1 untouched.
+    if nworld == 2:
+      d.plastic.assign(custom)
+      mjwarp.reset_data(m, d, reset=wp.array([True, False], dtype=bool))
+      p_masked = d.plastic.numpy()
+      _assert_eq(p_masked[0], mjd.plastic, "reset_mask_w0")
+      _assert_eq(p_masked[1], custom[1], "reset_mask_w1_untouched")
+
+    # reset_data_keyframe handles explicit, default, and out-of-bounds keys.
+    for key in (0, 1):
+      d.plastic.fill_(wp.inf)
+      mujoco.mj_resetDataKeyframe(mjm, mjd, key)
+      mjwarp.reset_data_keyframe(m, d, key)
+      p_key = d.plastic.numpy()
+      for w in range(nworld):
+        _assert_eq(p_key[w], mjd.plastic, f"reset_keyframe_{key}_w{w}")
+
+    if nworld == 2:
+      d.plastic.assign(custom)
+      mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+      mjwarp.reset_data_keyframe(m, d, wp.array([0, -1], dtype=int))
+      p_key_arr = d.plastic.numpy()
+      _assert_eq(p_key_arr[0], mjd.plastic, "reset_keyframe_array_w0")
+      _assert_eq(p_key_arr[1], custom[1], "reset_keyframe_array_w1_untouched")
+
+      # Batched qpos_spring and tendon_lengthspring initialize distinct per-world plastic on reset.
+      m_batched = mjwarp.put_model(mjm, batch_sizes={"qpos_spring": 2, "tendon_lengthspring": 2})
+      qpos_spring = m_batched.qpos_spring.numpy().copy()
+      qpos_spring[1, 0] = 0.42
+      qpos_spring[1, 1] = -0.37
+      m_batched.qpos_spring.assign(qpos_spring)
+      ten_ls = m_batched.tendon_lengthspring.numpy().copy()
+      ten_ls[1, 1] = [0.15, 0.25]
+      m_batched.tendon_lengthspring.assign(ten_ls)
+
+      d_batched = mjwarp.make_data(mjm, nworld=2)
+      d_batched.plastic.fill_(wp.inf)
+      mjwarp.reset_data(m_batched, d_batched)
+      p_batched = d_batched.plastic.numpy()
+      _assert_eq(p_batched[0, 0], qpos_spring[0, 0], "batched_reset_jnt0_w0")
+      _assert_eq(p_batched[1, 0], 0.42, "batched_reset_jnt0_w1")
+      _assert_eq(p_batched[1, 1], -0.37, "batched_reset_jnt1_w1")
+      t1_adr = int(mjm.tendon_plasticadr[1])
+      _assert_eq(p_batched[1, t1_adr : t1_adr + 2], np.array([0.15, 0.25]), "batched_reset_ten1_w1")
+      self.assertFalse(np.allclose(p_batched[0], p_batched[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_speculative_enable_and_contact_roundtrip(self, nworld):
+    """Tests EnableBit.SPECULATIVE mapping and put_data/get_data_into contact round-trip."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.01" gravity="0 0 0">
+          <flag speculative="enable"/>
+        </option>
+        <worldbody>
+          <geom name="wall" type="box" size="1 1 0.02"/>
+          <body pos="-0.3 0 0.25">
+            <freejoint/>
+            <geom size="0.04"/>
+          </body>
+          <body pos="0.3 0 0.15">
+            <freejoint/>
+            <geom size="0.04" gap="0.20"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(bool(m.opt.enableflags & int(types.EnableBit.SPECULATIVE)))
+
+    # World 0: ball 0 approaches wall (speculative, dist > margin), ball 1 is in gap (exclude 1)
+    # World 1: ball 0 moves away (only ball 1 in-gap contact)
+    qvel = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel[0, 2] = -50.0
+    if nworld == 2:
+      qvel[1, 2] = 50.0
+    d.qvel.assign(qvel)
+    d.qacc.fill_(wp.inf)
+    d.nacon.zero_()
+    d.contact.dist.fill_(wp.inf)
+    d.contact.type.fill_(-1)
+    mjwarp.forward(m, d)
+
+    # Verify get_data_into sets exclude == 0 for speculative and exclude == 1 for in-gap contact
+    mjd_out = mujoco.MjData(mjm)
+    mjwarp.get_data_into(mjd_out, mjm, d)
+    self.assertEqual(mjd_out.ncon, 2)
+    excludes = {
+      tuple(sorted((int(mjd_out.contact[i].geom[0]), int(mjd_out.contact[i].geom[1])))): int(mjd_out.contact[i].exclude)
+      for i in range(mjd_out.ncon)
+    }
+    self.assertEqual(excludes[(0, 1)], 0)
+    self.assertEqual(excludes[(0, 2)], 1)
+
+    # Verify put_data preserves ContactType.SPECULATIVE from MjData and omits it for in-gap contacts
+    mjd.qvel[:] = qvel[0]
+    mujoco.mj_forward(mjm, mjd)
+    d_round = mjwarp.put_data(mjm, mjd, nworld=nworld)
+    nacon_r = int(d_round.nacon.numpy()[0])
+    self.assertEqual(nacon_r, 2 * nworld)
+    geoms_r = d_round.contact.geom.numpy()[:nacon_r]
+    types_r = d_round.contact.type.numpy()[:nacon_r]
+    worlds_r = d_round.contact.worldid.numpy()[:nacon_r]
+    for w in range(nworld):
+      w_types = {
+        tuple(sorted((int(geoms_r[i, 0]), int(geoms_r[i, 1])))): int(types_r[i])
+        for i in range(nacon_r)
+        if int(worlds_r[i]) == w
+      }
+      self.assertTrue(bool(w_types[(0, 1)] & int(types.ContactType.SPECULATIVE)))
+      self.assertFalse(bool(w_types[(0, 2)] & int(types.ContactType.SPECULATIVE)))
+
+    if nworld == 2:
+      # World 0 has 2 contacts (speculative + in-gap), world 1 has 1 contact (in-gap only)
+      nacon = int(d.nacon.numpy()[0])
+      worldids = d.contact.worldid.numpy()[:nacon]
+      self.assertEqual(int(np.sum(worldids == 0)), 2)
+      self.assertEqual(int(np.sum(worldids == 1)), 1)
+      self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_flexvert_lambda_io_sync(self, nworld):
+    """Test that get_data and reset_data_keyframe handle flexvert_lambda and flexvert_conage."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="cloth" type="grid" count="2 2 1" spacing=".1 .1 .1" radius=".01" dim="2" mass=".1">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+        <keyframe>
+          <key time="0"/>
+        </keyframe>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    test_lambda = np.array([[1.5 + w, 2.5 + w, 3.5 + w, 4.5 + w] for w in range(nworld)], dtype=np.float32)
+    test_conage = np.array([[-1 + w, 0 + w, 2 + w, 5 + w] for w in range(nworld)], dtype=np.int32)
+    d.flexvert_lambda.assign(test_lambda)
+    d.flexvert_conage.assign(test_conage)
+
+    for w in range(nworld):
+      mjd.flexvert_lambda.fill(np.inf)
+      mjd.flexvert_conage.fill(-1)
+      io.get_data_into(mjd, mjm, d, world_id=w)
+      np.testing.assert_allclose(mjd.flexvert_lambda, test_lambda[w], atol=1e-5)
+      np.testing.assert_array_equal(mjd.flexvert_conage, test_conage[w])
+
+    # Keyframe reset clears flexvert_lambda and flexvert_conage
+    mjwarp.reset_data_keyframe(m, d, 0)
+    np.testing.assert_array_equal(d.flexvert_lambda.numpy(), np.zeros_like(test_lambda))
+    np.testing.assert_array_equal(d.flexvert_conage.numpy(), np.zeros_like(test_conage))
+
+  def test_ipc_static_geom_feature_bounds(self):
+    """Test that put_model computes tight static-geom IPC corner/edge bounds."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
+        </asset>
+        <worldbody>
+          <geom type="box" size=".1 .1 .1"/>
+          <geom type="capsule" size=".05 .1"/>
+          <geom type="mesh" mesh="tet"/>
+          <geom type="box" size=".1 .1 .1" contype="0" conaffinity="0"/>
+          <body pos="0 0 1">
+            <freejoint/>
+            <geom type="mesh" mesh="tet"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    # Only static colliding geoms count: box (8, 12) + capsule (2, 1) + tet mesh (4, 12)
+    self.assertEqual(m.ipc_max_ngv, 8 + 2 + 4)
+    self.assertEqual(m.ipc_max_nge, 12 + 1 + 12)
+
   @parameterized.parameters(
     ("max", types.FricMix.MAX, "mjFRICMIX_MAX"),
     ("geometric", types.FricMix.GEOMETRIC, "mjFRICMIX_GEOMETRIC"),
@@ -3603,8 +3898,6 @@ class IOTest(parameterized.TestCase):
     io.override_model(m, {"opt.fricmix": "min"})
     self.assertEqual(m.opt.fricmix, types.FricMix.MIN)
 
-  # TODO(team): remove once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not hasattr(mujoco, "mjtSolMix"), "Requires MuJoCo with mjtSolMix.")
   @parameterized.parameters(
     ("average", types.SolMix.AVERAGE, "mjSOLMIX_AVERAGE"),
     ("series", types.SolMix.SERIES, "mjSOLMIX_SERIES"),
@@ -3629,6 +3922,109 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(m.opt.solmix, types.SolMix.SERIES)
     io.override_model(m, {"opt.solmix": "average"})
     self.assertEqual(m.opt.solmix, types.SolMix.AVERAGE)
+
+  def test_h_perm_rigid_last_and_gate(self):
+    """Tests static rigid-last RCM H permutation, pinned-vertex classification, and gate."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option cone="elliptic" integrator="discrete"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body name="hand" pos="0 0 .5">
+            <joint name="lift" type="slide"/>
+            <geom type="box" size=".1 .05 .02" mass="1"/>
+            <body name="right_gripper" pos=".1 0 -.1">
+              <joint name="right" type="slide" axis="-1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="rf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos="-.05 0 -.05" dim="3" mass=".5">
+                <edge equality="true"/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+            <body name="left_gripper" pos="-.1 0 -.1">
+              <joint name="left" type="slide" axis="1 0 0"/>
+              <geom type="box" size=".01 .05 .05" mass="1"/>
+              <flexcomp name="lf" type="box" count="4 3 3" spacing=".03 .03 .03"
+                        pos=".05 0 -.05" dim="3" mass=".5">
+                <edge equality="true"/>
+                <pin id="0 1 2 3 4 5 6 7 8"/>
+              </flexcomp>
+            </body>
+          </body>
+          <body name="box" pos="0 0 .06">
+            <freejoint/>
+            <geom type="box" size=".04 .04 .04" mass=".5"/>
+          </body>
+        </worldbody>
+        <equality>
+          <joint joint1="right" joint2="left"/>
+        </equality>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertTrue(m.has_h_perm)
+
+    h_perm = m.h_perm.numpy()
+    h_invperm = m.h_invperm.numpy()
+    arange = np.arange(m.nv, dtype=np.int32)
+    np.testing.assert_array_equal(h_perm[h_invperm], arange)
+    np.testing.assert_array_equal(h_invperm[h_perm], arange)
+
+    # Rigid DOFs (lift, right, left, and trailing freejoint box) must all precede flex vertex DOFs.
+    # Pinned flex vertices point to right_gripper/left_gripper (body_dofnum=1) and must stay rigid.
+    rigid_dofs = [
+      d for d in range(mjm.nv) if not (mjm.body_dofnum[mjm.dof_bodyid[d]] == 3 and mjm.body_jntnum[mjm.dof_bodyid[d]] == 3)
+    ]
+    flex_dofs = [d for d in range(mjm.nv) if d not in rigid_dofs]
+    self.assertEqual(len(rigid_dofs), 9)
+    self.assertTrue(np.all(h_perm[rigid_dofs] < len(rigid_dofs)))
+    self.assertTrue(np.all(h_perm[flex_dofs] >= len(rigid_dofs)))
+
+    # A regular strip flex already ordered along its length does not pass the 0.85 tile-GEMM gate.
+    _, _, m_strip, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="strip" type="grid" count="20 2 1" spacing=".05 .05 .05" dim="2" mass=".5">
+            <elasticity young="1e4" poisson="0.3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertGreater(m_strip.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_strip.has_h_perm)
+    np.testing.assert_array_equal(m_strip.h_perm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
+    np.testing.assert_array_equal(m_strip.h_invperm.numpy(), np.arange(m_strip.nv, dtype=np.int32))
+
+    # Non-flex model (nv > 96) stays identity.
+    link = '<body><joint axis="0 1 0"/><geom size=".1" contype="0" conaffinity="0"/>'
+    links = link * 36 + "</body>" * 36
+    _, _, m_rigid, _ = test_data.fixture(xml=f"<mujoco><worldbody>{links}{links}{links}</worldbody></mujoco>")
+    self.assertGreater(m_rigid.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_rigid.has_h_perm)
+    np.testing.assert_array_equal(m_rigid.h_perm.numpy(), np.arange(m_rigid.nv, dtype=np.int32))
+
+    # Small flex (nv <= 96) stays identity.
+    _, _, m_small, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete"/>
+        <worldbody>
+          <flexcomp name="f" type="box" count="3 3 3" spacing=".05 .05 .05" dim="3" mass=".5">
+            <edge equality="true"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertLessEqual(m_small.nv, types.SPARSE_BLOCK_CHOLESKY_DIM)
+    self.assertFalse(m_small.has_h_perm)
+    np.testing.assert_array_equal(m_small.h_perm.numpy(), np.arange(m_small.nv, dtype=np.int32))
 
   def test_put_model_pinned_trilinear_flex(self):
     """Tests that put_model/put_data do not collide remapped pinned flex nodes."""
@@ -3765,11 +4161,13 @@ class IOTest(parameterized.TestCase):
     """
     mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
     d.actuator_force.assign(np.array([[-10.0], [-7.0]], dtype=np.float32))
+    d.ten_tref.assign(np.array([[4.0], [9.0]], dtype=np.float32))
     d.capblock_efcadr.assign(np.array([[3], [5]], dtype=np.int32))
 
     # Partial reset clears world 0 (no leak into inverse ten_tref) while preserving world 1.
     mjwarp.reset_data(m, d, reset=wp.array([True, False], dtype=bool))
     np.testing.assert_array_equal(d.actuator_force.numpy(), [[0.0], [-7.0]])
+    np.testing.assert_array_equal(d.ten_tref.numpy(), [[0.0], [9.0]])
     np.testing.assert_array_equal(d.capblock_efcadr.numpy(), [[-1], [5]])
     mjd = mujoco.MjData(mjm)
     mujoco.mj_inverse(mjm, mjd)
@@ -3780,6 +4178,7 @@ class IOTest(parameterized.TestCase):
     # Full reset clears both worlds, including zero-input actuators (nu = 0 < nactuator = 1).
     mjwarp.reset_data(m, d)
     np.testing.assert_array_equal(d.actuator_force.numpy(), 0.0)
+    np.testing.assert_array_equal(d.ten_tref.numpy(), 0.0)
     np.testing.assert_array_equal(d.capblock_efcadr.numpy(), -1)
 
     _, _, m_u, d_u = test_data.fixture(
@@ -3793,8 +4192,8 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(d_u.actuator_force.numpy(), 0.0)
     np.testing.assert_array_equal(d_u.capblock_efcadr.numpy(), -1)
 
-  # TODO(team): remove version check once mujoco >= 4.1.1 is required
-  @parameterized.parameters("4.1.0", "4.1.1.dev800000000")
+  # TODO(team): remove version check once mujoco >= 4.2.0 is required
+  @parameterized.parameters("4.1.0", "4.2.0.dev1044170845")
   def test_capstan_absent_mujoco_4_1_0(self, version):
     """put_model, make_data, put_data and get_data_into work without capstan fields."""
     mjm = mujoco.MjModel.from_xml_string("""
@@ -3818,10 +4217,10 @@ class IOTest(parameterized.TestCase):
 
     check_version = util_pkg.check_version
 
-    def check_version_old(spec):
-      if spec.startswith("mujoco>="):
+    def check_version_old(spec, installed=None):
+      if installed is None and spec.startswith("mujoco>="):
         return util_pkg._parse_version(version) >= util_pkg._parse_version(spec[len("mujoco>=") :])
-      return check_version(spec)
+      return check_version(spec, installed=installed)
 
     def missing(self):
       raise AttributeError
@@ -3839,6 +4238,7 @@ class IOTest(parameterized.TestCase):
     capstan_data = ("ten_tref", "ten_Jslip", "cap_beta", "cap_weight")
     with contextlib.ExitStack() as stack:
       stack.enter_context(mock.patch.object(util_pkg, "check_version", check_version_old))
+      stack.enter_context(mock.patch.object(io, "_MUJOCO_4_1_1", check_version_old("mujoco>=4.1.1")))
       for cls, names in ((mujoco.MjModel, capstan_model), (mujoco.MjData, capstan_data)):
         for name in names:
           stack.enter_context(mock.patch.object(cls, name, property(missing), create=True))
@@ -3855,11 +4255,19 @@ class IOTest(parameterized.TestCase):
   # TODO(team): remove version check once mujoco >= 4.1.1 is required
   @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
   def test_capstan_not_implemented(self):
-    """Tests that put_model raises NotImplementedError for dual noslip with capstan friction."""
-    mjm, _, _, _ = test_data.fixture("tendon/capstan.xml")
+    """Tests that unsupported options with capstan friction raise NotImplementedError."""
+    mjm, _, m, d = test_data.fixture("tendon/capstan.xml")
     mjm.opt.noslip_iterations = 2
     with self.assertRaisesRegex(NotImplementedError, "noslip"):
       mjwarp.put_model(mjm)
+    mjm.opt.noslip_iterations = 0
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_IPC
+    with self.assertRaisesRegex(NotImplementedError, "IPC is not supported with capstan friction"):
+      mjwarp.put_model(mjm)
+    m.opt.integrator = mjwarp.IntegratorType.DISCRETE
+    m.opt.enableflags |= mjwarp.EnableBit.IPC
+    with self.assertRaisesRegex(NotImplementedError, "IPC is not supported with capstan friction"):
+      mjwarp.forward(m, d)
 
   # TODO(team): remove version check once mujoco >= 4.1.1 is required
   @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")

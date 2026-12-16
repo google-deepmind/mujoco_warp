@@ -1904,7 +1904,7 @@ class DerivativeTest(parameterized.TestCase):
       _assert_eq(mjw_out, mj_out, name)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_stiffness_and_solve(self, nworld):
     """Tests discrete flex stiffness assembly, velocity shift, and PCG solve."""
@@ -2313,8 +2313,6 @@ class DerivativeTest(parameterized.TestCase):
     expected_rhs = mjd.qfrc_smooth + mjd.efm_c + mjd.efm_ca
     _assert_eq(res_wp.numpy()[0], expected_rhs, "eff_mul_m")
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     nworld=(1, 2),
     disableflags=(
@@ -2467,8 +2465,6 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.isnan(ts), name)
       self.assertEqual(ts, np.float32(exp_ts), name)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     nworld=(1, 2),
     disableflags=(0, types.DisableBit.SPRING),
@@ -2704,7 +2700,7 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qacc_smooth.numpy()[0], d.qacc_smooth.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_interp_and_pinned(self, nworld):
     """Tests discrete integrator with pinned non-centered flex."""
@@ -2829,7 +2825,7 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_bend_only_and_rotated(self, nworld):
     """Tests 2D bending-only flex with assembled efm_K and rotated bodies."""
@@ -2850,14 +2846,22 @@ class DerivativeTest(parameterized.TestCase):
         </worldbody>
       </mujoco>
       """,
-      qpos_noise=0.005,
-      qvel_noise=0.1,
       nworld=nworld,
     )
+    # Deterministic non-zero initial state (distinct across worlds when nworld == 2)
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    qpos_idx = np.arange(mjm.nq, dtype=np.float32)
+    qvel_idx = np.arange(mjm.nv, dtype=np.float32)
+    qpos_np[0] += 0.005 * np.sin(0.7 * qpos_idx + 0.2)
+    qvel_np[0] = 0.1 * np.cos(0.5 * qvel_idx + 0.3)
     if nworld == 2:
-      qvel_np = d.qvel.numpy()
+      qpos_np[1] += 0.005 * np.cos(0.7 * qpos_idx + 0.4)
       qvel_np[1] = qvel_np[0] * 1.5 + 0.05
-      d.qvel = wp.array(qvel_np, dtype=float)
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    mjd.qpos[:] = qpos_np[0]
+    mjd.qvel[:] = qvel_np[0]
 
     self.assertGreater(m.nefmK, 0)
     self.assertGreater(m.nefmdof, 0)
@@ -2876,7 +2880,166 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_discrete_flex_bend_only_with_1d_rod(self, nworld):
+    """Tests discrete CG with a 2D bend-only cloth combined with an active 1D rod."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="CG" integrator="discrete" timestep="0.002"/>
+        <worldbody>
+          <flexcomp name="bend_cloth" type="grid" count="3 3 1" spacing="0.05 0.05 0.05"
+                    pos="0 0 0.4" dim="2" radius="0.005" mass="0.2" dof="full">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e3" poisson="0.2" damping="0.05" elastic2d="bend" thickness="0.02"/>
+          </flexcomp>
+          <flexcomp name="elastic_rod" type="grid" count="5 1 1" spacing="0.04 0.04 0.04"
+                    pos="0.5 0 0.4" dim="1" radius="0.006" mass="0.1">
+            <pin id="0"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5e5" poisson="0.3" damping="0.02"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    qpos_idx = np.arange(mjm.nq, dtype=np.float32)
+    qvel_idx = np.arange(mjm.nv, dtype=np.float32)
+    qpos_np[0] += 0.005 * np.sin(0.7 * qpos_idx + 0.2)
+    qvel_np[0] = 0.1 * np.cos(0.5 * qvel_idx + 0.3)
+    if nworld == 2:
+      qpos_np[1] += 0.005 * np.cos(0.7 * qpos_idx + 0.4)
+      qvel_np[1] = qvel_np[0] * 1.5 + 0.05
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    mjd.qpos[:] = qpos_np[0]
+    mjd.qvel[:] = qvel_np[0]
+
+    d.qHDiagInv.fill_(wp.inf)
+    d.efm_c.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d)
+
+    _assert_eq(d.qHDiagInv.numpy()[0], mjd.qHDiagInv, "qHDiagInv")
+    _assert_eq(d.efm_c.numpy()[0], mjd.efm_c, "efm_c")
+    _assert_eq(d.qacc_smooth.numpy()[0], mjd.qacc_smooth, "qacc_smooth")
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_discrete_flex_bend_only_shared_vertex_body(self, nworld):
+    """Tests discrete CG when two 2D bend-only flexes share a vertex body."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="CG" integrator="discrete" timestep="0.002"/>
+        <worldbody>
+          <body name="v0" pos="0 0 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v1" pos="0.1 0 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v2" pos="0 0.1 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v3" pos="0.1 0.1 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v4" pos="0 0.2 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="v5" pos="0.1 0.2 0.4">
+            <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="patch_a" dim="2" body="v0 v1 v2 v3" element="0 1 2 1 3 2">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e4" poisson="0.2" thickness="0.01" elastic2d="bend" damping="0.01"/>
+          </flex>
+          <flex name="patch_b" dim="2" body="v2 v3 v4 v5" element="0 1 2 1 3 2">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1e4" poisson="0.2" thickness="0.01" elastic2d="bend" damping="0.2"/>
+          </flex>
+        </deformable>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    qpos_np = d.qpos.numpy()
+    qvel_np = d.qvel.numpy()
+    qpos_idx = np.arange(mjm.nq, dtype=np.float32)
+    qvel_idx = np.arange(mjm.nv, dtype=np.float32)
+    qpos_np[0] += 0.005 * np.sin(0.7 * qpos_idx + 0.2)
+    qvel_np[0] = 0.1 * np.cos(0.5 * qvel_idx + 0.3)
+    if nworld == 2:
+      qpos_np[1] += 0.005 * np.cos(0.7 * qpos_idx + 0.4)
+      qvel_np[1] = qvel_np[0] * 1.5 + 0.05
+    d.qpos.assign(qpos_np)
+    d.qvel.assign(qvel_np)
+    mjd.qpos[:] = qpos_np[0]
+    mjd.qvel[:] = qvel_np[0]
+
+    d.efm_c.fill_(wp.inf)
+    d.qacc_smooth.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+
+    mujoco.mj_forward(mjm, mjd)
+    m.opt.run_qacc_smooth = True
+    mjw.forward(m, d)
+
+    _assert_eq(d.efm_c.numpy()[0], mjd.efm_c, "efm_c")
+    _assert_eq(d.qacc_smooth.numpy()[0], mjd.qacc_smooth, "qacc_smooth")
+    _assert_eq(d.qacc.numpy()[0], mjd.qacc, "qacc")
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
+
+    # Verify eff_mul_m is symmetric on the shared-vertex flexes
+    vec_a = np.sin(0.37 * np.arange(nworld * mjm.nv, dtype=np.float32) + 0.1).reshape(nworld, mjm.nv)
+    vec_b = np.cos(0.53 * np.arange(nworld * mjm.nv, dtype=np.float32) + 0.2).reshape(nworld, mjm.nv)
+    ma = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    mb = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+    derivative.eff_mul_m(m, d, ma, wp.array(vec_a, dtype=float))
+    derivative.eff_mul_m(m, d, mb, wp.array(vec_b, dtype=float))
+    ma_np = ma.numpy()
+    mb_np = mb.numpy()
+    for w in range(nworld):
+      _assert_eq(np.dot(vec_b[w], ma_np[w]), np.dot(vec_a[w], mb_np[w]), f"eff_mul_m_sym_world_{w}")
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_nonconvex_bend_stencil(self, nworld):
     """Tests that CR1 bending on sharp (>90 deg) non-manifold creases stays PSD and matches C."""
@@ -2927,7 +3090,8 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(efm_c[0], efm_c[1]))
 
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_discrete_flex_curved_shell_general_csr(self, nworld):
     """Tests curved-rest CR1 bending wrapping and general_csr assembly against C."""
@@ -3007,7 +3171,7 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.allclose(efm_c[0], efm_c[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     elastic2d=["bend", "both"],
     nworld=[1, 2],
@@ -4070,7 +4234,7 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qacc.numpy()[0], d.qacc.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     case=("hinge", "ball", "free", "reordered_slides", "moving_ancestor"),
     solver=("CG", "Newton"),
@@ -4185,7 +4349,7 @@ class DerivativeTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(nworld=(1, 2), iterations=(0, 1))
   def test_eff_solve_pcg_overflow(self, nworld, iterations):
     """Verifies eff_solve sets OverflowType.ITERATIONS only when PCG runs and does not converge."""
@@ -4932,6 +5096,8 @@ class DerivativeTest(parameterized.TestCase):
       _assert_eq(d_passive.efm_as.numpy()[0], mjd_passive.efm_as, "passive_efm_as")
       _assert_eq(d_passive.qacc_smooth.numpy()[0], mjd_passive.qacc_smooth, "passive_qacc_smooth")
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
     nworld=(1, 2),
@@ -5042,7 +5208,7 @@ class DerivativeTest(parameterized.TestCase):
 
   # TODO(team): remove version check once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   @parameterized.product(
@@ -5148,6 +5314,8 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.product(
     nworld=[1, 2],
     jacobian=[mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE],
@@ -5347,6 +5515,8 @@ class DerivativeTest(parameterized.TestCase):
           sleep_np[w, g_ball : g_ball + n_ball], pu_np[w, g_ball : g_ball + n_ball], rtol=1e-6, atol=1e-6
         )
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_eff_prec_fold_tree_blk_bn1_only(self, nworld):
     """1-DOF-only uncovered trees use the diagonal-only factor path cleanly."""
@@ -5466,6 +5636,8 @@ class DerivativeTest(parameterized.TestCase):
     derivative.eff_prec(m, d, out_base, rhs_wp, tw_diag=tw_diag)
     np.testing.assert_allclose(out_blk.numpy()[0, dof_tw], out_base.numpy()[0, dof_tw], rtol=1e-6, atol=1e-6)
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_eff_prec_fold_tree_blk_cg_matches_cpu_and_cuts_iters(self, nworld):
     """Discrete CG with uncovered tree blocks matches CPU and reduces solver iterations."""
@@ -5533,6 +5705,8 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc_blk[0], qacc_blk[1]))
 
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.parameters(1, 2)
   def test_eff_prec_tree_blk_fallback_and_boundaries(self, nworld):
     """Tests Cholesky-failure fallback to qHLD and EFM_TREE_BLK_MAX/CAP/mixed eligibility."""
@@ -5583,9 +5757,7 @@ class DerivativeTest(parameterized.TestCase):
     out_ok = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
     derivative.eff_prec(m, d, out_ok, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=blk_act)
     out_noblk = wp.full((nworld, mjm.nv), wp.nan, dtype=float)
-    derivative.eff_prec(
-      m, d, out_noblk, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=wp.zeros_like(blk_act)
-    )
+    derivative.eff_prec(m, d, out_noblk, rhs, tw_diag=tw_diag, tree_blk_val=blk_val, tree_blk_active=wp.zeros_like(blk_act))
 
     # Corrupt s0's diagonal in d.qH (without touching d.qHLD/qHDiagInv) so _eff_tree_blk_factor
     # fails Cholesky on s0 and sets tree_blk_active[w, bi_s0] = False while s1 stays active.
@@ -5681,9 +5853,92 @@ class DerivativeTest(parameterized.TestCase):
     self.assertEqual(m_b.efm_tree_row_off, 8 * (36 * 35 // 2))
     self.assertLess(m_b.efm_tree_row_off, m_b.nefm_tree_val - m_b.nefm_tree_blk)
 
+  @parameterized.product(has_actuator=(False, True), use_skip=(False, True))
+  def test_eff_pcg_fused_tiled_parity(self, has_actuator, use_skip):
+    """Fused per-world PCG kernel matches MuJoCo C with optional actuators and per-world skip."""
+    act_xml = '<actuator><position joint="box_z" kp="50"/></actuator>' if has_actuator else ""
+    xml = f"""
+    <mujoco>
+      <option integrator="discrete" solver="CG" timestep="0.005" tolerance="1e-10" iterations="200">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <body pos="0.3 0 0.2">
+          <joint name="box_z" type="slide" axis="0 0 1"/>
+          <geom size="0.05"/>
+        </body>
+        <flexcomp name="cube" type="grid" dim="3" count="2 2 2" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.2" radius="0.01" mass="0.5">
+          <elasticity young="1e3" damping="1e-2"/>
+        </flexcomp>
+      </worldbody>
+      {act_xml}
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.1)
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.5
+    d.qvel.assign(qvel_np)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    out = wp.full((2, m.nv), 7.0, dtype=float)
+    skip = wp.array([False, True], dtype=bool) if use_skip else None
+    derivative.eff_solve(m, d, out, skip=skip)
+    out_np = out.numpy()
+
+    mjd0 = mujoco.MjData(mjm)
+    mjd0.qpos[:] = d.qpos.numpy()[0]
+    mjd0.qvel[:] = qvel_np[0]
+    mujoco.mj_forward(mjm, mjd0)
+    np.testing.assert_allclose(out_np[0], mjd0.qacc_smooth, atol=1e-3, rtol=1e-2)
+    if use_skip:
+      np.testing.assert_array_equal(out_np[1], 7.0)
+    else:
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = d.qpos.numpy()[1]
+      mjd1.qvel[:] = qvel_np[1]
+      mujoco.mj_forward(mjm, mjd1)
+      np.testing.assert_allclose(out_np[1], mjd1.qacc_smooth, atol=1e-3, rtol=1e-2)
+      self.assertFalse(np.allclose(out_np[0], out_np[1]))
+
+  def test_multi_component_rod_cholesky_parity(self):
+    """Multi-component 1D rod Cholesky handles disjoint rods with distinct stiffness scales."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton" timestep="0.005" tolerance="1e-10">
+        <flag warmstart="disable"/>
+      </option>
+      <worldbody>
+        <flexcomp name="rod_soft" type="grid" dim="1" count="6 1 1" spacing="0.05 0.05 0.05"
+                  pos="0 0 0.2" radius="0.005" mass="0.2">
+          <elasticity young="1e4" damping="1e-2"/>
+        </flexcomp>
+        <flexcomp name="rod_stiff" type="grid" dim="1" count="6 1 1" spacing="0.05 0.05 0.05"
+                  pos="0 0.2 0.2" radius="0.005" mass="0.2">
+          <elasticity young="1e6" damping="1e-2"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2, qvel_noise=0.1)
+    self.assertEqual(m.efm_L_comp_adr.size - 1, 2)
+    qvel_np = d.qvel.numpy().copy()
+    qvel_np[1] *= 1.3
+    d.qvel.assign(qvel_np)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mujoco.mj_copyData(mjd_w, mjm, mjd)
+      mjd_w.qvel[:] = qvel_np[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(d.qacc_smooth.numpy()[w], mjd_w.qacc_smooth, atol=1e-3, rtol=1e-2)
+    self.assertFalse(np.allclose(d.qacc_smooth.numpy()[0], d.qacc_smooth.numpy()[1]))
+
   @parameterized.parameters(1, 2)
   def test_deriv_smooth_vel_cross_branch_excluded(self, nworld):
-    """Cross-branch tendon/actuator terms are excluded from qDeriv; single-chain & ground adhesion stay."""
+    """Cross-branch tendon/actuator terms stay out of qDeriv; single-chain & ground stay."""
     cases = [
       (
         "spatial_damping",

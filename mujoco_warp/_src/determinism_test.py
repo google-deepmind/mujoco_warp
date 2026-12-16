@@ -247,7 +247,7 @@ _TREE_CASES = (
       "smooth._tendon_armature",
       "smooth._tendon_bias",
       "smooth._transmission",
-      "solver._JTDACJ_sparse",
+      "solver.JTDACJ_sparse",
       "solver._mul_jac_vec_kernel",
       "solver._update_constraint_efc",
       "solver._update_constraint_init_qfrc_constraint_blocks",
@@ -328,7 +328,6 @@ _FLEX_CASES = (
       "passive._flex_hessian_mul_edge",
       "passive._flex_rod_mul",
       "passive._flex_scatter_kernel",
-      "solver._add_efmK_metric_dense",
     ),
   ),
 )
@@ -366,6 +365,29 @@ _DISCRETE_CG_FOLD_CASES = (
       "derivative._eff_fold_tree_blk_rod_twist",
       "derivative._eff_fold_tree_blk_tendon",
     ),
+  ),
+)
+
+_FLEX_IPC_CASES = (
+  dict(
+    testcase_name="cg",
+    overrides={"opt.solver": "CG"},
+    covers=(
+      "derivative._eff_fold_contact_rank1",
+      "derivative._eff_mul_add_contact",
+      "ipc._ipc_add_friction_force_kernel",
+      "ipc._ipc_eval_row_force_sparse_kernel",
+      "ipc._ipc_merge_claimed_kernel",
+      "ipc._ipc_seed_lambda_engage_kernel",
+      "ipc._ipc_seed_lambda_one_sided_wsum_kernel",
+      "ipc._ipc_seed_lambda_two_sided_kernel",
+      "ipc._ipc_update_lambda_kernel",
+    ),
+  ),
+  dict(
+    testcase_name="newton",
+    overrides={"opt.solver": "NEWTON"},
+    covers=("solver._add_flexcon_metric_dense",),
   ),
 )
 
@@ -588,7 +610,7 @@ class DeterminismTest(parameterized.TestCase):
       self.assertTrue(np.all(np.diff(colind[worldid, adr : adr + rownnz[worldid, actid]]) > 0))
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_CASES)
   def test_flex(self, overrides, covers):
     """1D, 2D, 3D and interpolated flexes with elasticity, energy and render normals."""
@@ -633,7 +655,7 @@ class DeterminismTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   @parameterized.named_parameters(*_FLEX_SHELL_CASES)
@@ -690,7 +712,7 @@ class DeterminismTest(parameterized.TestCase):
     self._check_scene(mjm, m, d, covers)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_FLEX_CONTACT_CASES)
   def test_flex_contact(self, overrides, covers):
     """Flex contacts with a plane and a free body."""
@@ -721,7 +743,7 @@ class DeterminismTest(parameterized.TestCase):
     self._check_scene(mjm, m, d, covers, replay=True)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1.dev0"), "Requires MuJoCo >= 4.1.1")
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_DISCRETE_CG_FOLD_CASES)
   def test_discrete_cg_fold(self, overrides, covers):
     """Discrete CG preconditioner folding with a rod, a limit, a tendon and actuators."""
@@ -734,6 +756,55 @@ class DeterminismTest(parameterized.TestCase):
         <worldbody>
           <flexcomp name="rod" type="grid" count="3 1 1" spacing=".1 .1 .1" dim="1" pos="0 .5 1" mass=".03">
             <elasticity young="1e3" damping="1e-2"/>
+          </flexcomp>
+          <body pos="1 0 1">
+            <joint name="hinge0" axis="0 1 0" damping=".1"/>
+            <geom type="capsule" size=".02" fromto="0 0 0 .2 0 0"/>
+            <body pos=".2 0 0">
+              <joint name="hinge1" axis="0 1 0" damping=".1" range=".1 1"/>
+              <geom type="capsule" size=".02" fromto="0 0 0 .2 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed name="fixed" stiffness="1" damping=".1">
+            <joint joint="hinge0" coef="1"/>
+            <joint joint="hinge1" coef="-1"/>
+          </fixed>
+        </tendon>
+        <actuator>
+          <position joint="hinge0" kp="10" kv="1"/>
+          <velocity tendon="fixed" kv="1"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides=overrides,
+      nworld=2,
+      qvel_noise=0.1,
+      ctrl_noise=0.5,
+    )
+    self._check_scene(mjm, m, d, covers, replay=True, tol=5e-2)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.named_parameters(*_FLEX_IPC_CASES)
+  def test_flex_ipc(self, overrides, covers):
+    """IPC 2D flex contacts with friction, self/flex-flex contact, limit, tendon, and actuators."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" jacobian="sparse">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom size=".2" friction=".8 .005 .0001"/>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09" radius=".005">
+            <contact condim="3" friction=".8 .005 .0001"/>
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
+          </flexcomp>
+          <flexcomp name="cloth2" type="grid" count="2 2 1" spacing=".1 .1 .1" pos="0 0 .201" mass=".04" radius=".005">
+            <contact condim="3" friction=".8 .005 .0001"/>
+            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
           </flexcomp>
           <body pos="1 0 1">
             <joint name="hinge0" axis="0 1 0" damping=".1"/>
@@ -883,8 +954,6 @@ class DeterminismTest(parameterized.TestCase):
     np.testing.assert_array_equal(ref["d.dof_awake_ind"][0, :24], range(24))
     np.testing.assert_array_equal(ref["d.dof_awake_ind"][1, :18], [*range(6), *range(12, 24)])
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.named_parameters(*_CHAIN_CASES)
   def test_chain(self, overrides, covers):
     """Spatial tendons wrapping chains of parallel cylinders on moving bodies, one after a spool."""
@@ -1312,6 +1381,7 @@ class DeterminismTest(parameterized.TestCase):
       *_FLEX_CASES,
       *_FLEX_SHELL_CASES,
       *_FLEX_CONTACT_CASES,
+      *_FLEX_IPC_CASES,
       *_DISCRETE_CG_FOLD_CASES,
       *_CONTACT_CASES,
       *_SLEEP_CASES,
@@ -1330,7 +1400,7 @@ class DeterminismTest(parameterized.TestCase):
 
     self.assertEqual(_RECORDS_ONLY_ARGS["passive._qfrc_adhesion"], ["nv"])
     self.assertEqual(_RECORDS_ONLY_ARGS["derivative._eff_flex_interp_mul"], ["nv"])
-    self.assertEqual(_RECORDS_ONLY_ARGS["solver._JTDACJ_sparse"], ["max_records"])
+    self.assertEqual(_RECORDS_ONLY_ARGS["solver.JTDACJ_sparse"], ["max_records"])
     self.assertEqual(_RECORDS_ONLY_ARGS["solver._mul_jac_vec_kernel"], [])
     self.assertEqual(_RECORDS_ONLY_ARGS["smooth._transmission"], [])
 

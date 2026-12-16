@@ -26,7 +26,6 @@ from absl.testing import parameterized
 from mujoco_warp import test_data
 from mujoco_warp import viewer
 
-
 _STATE_SYNC_XML = """
 <mujoco>
   <option timestep="0.01"/>
@@ -54,6 +53,7 @@ class ViewerTest(parameterized.TestCase):
   """Tests for Warp stepping state sync and option edits in mjwarp-viewer."""
 
   def test_warp_step_fn_skips_unchanged_copies_and_syncs_edits(self):
+    """Tests that unchanged viewer state skips copies while edits sync to Warp."""
     mjm, mjd, m, d = test_data.fixture(xml=_STATE_SYNC_XML)
     ref_mjm, ref_mjd, ref_m, ref_d = test_data.fixture(xml=_STATE_SYNC_XML)
     graph = viewer._compile_step(m, d)
@@ -135,6 +135,7 @@ class ViewerTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_warp_step_fn_handles_nworld_and_state_reload(self, nworld):
+    """Tests that viewer stepping handles batched worlds and full state reloads."""
     mjm, mjd, m, d = test_data.fixture(xml=_STATE_SYNC_XML, nworld=nworld)
     graph = viewer._compile_step(m, d)
     step_fn = viewer._make_warp_step_fn(mjm, m, d, graph=graph)
@@ -167,6 +168,7 @@ class ViewerTest(parameterized.TestCase):
       np.testing.assert_allclose(d.mocap_pos.numpy()[1, 0], [0.0, 0.0, 2.0], atol=1e-5)
 
   def test_warp_step_fn_recompiles_on_opt_array_edit(self):
+    """Tests that in-place edits to model option arrays trigger graph recompilation."""
     mjm, mjd, m, d = test_data.fixture(xml=_STATE_SYNC_XML)
     graph = viewer._compile_step(m, d)
     step_fn = viewer._make_warp_step_fn(mjm, m, d, graph=graph)

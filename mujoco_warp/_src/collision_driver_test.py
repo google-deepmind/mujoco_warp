@@ -34,6 +34,7 @@ from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
+from mujoco_warp._src.collision_driver import prepare_collision_context
 from mujoco_warp._src.collision_primitive import plane_convex
 from mujoco_warp._src.collision_sdf import VolumeData
 from mujoco_warp._src.collision_sdf import box_project
@@ -52,8 +53,7 @@ from mujoco_warp.test_data.collision_sdf.utils import register_sdf_plugins
 
 _TOLERANCE = 5e-5
 _UNIT_CUBE_VERTS = (
-  "-0.5 -0.5 -0.5  0.5 -0.5 -0.5  -0.5 0.5 -0.5  0.5 0.5 -0.5  "
-  "-0.5 -0.5 0.5  0.5 -0.5 0.5  -0.5 0.5 0.5  0.5 0.5 0.5"
+  "-0.5 -0.5 -0.5  0.5 -0.5 -0.5  -0.5 0.5 -0.5  0.5 0.5 -0.5  -0.5 -0.5 0.5  0.5 -0.5 0.5  -0.5 0.5 0.5  0.5 0.5 0.5"
 )
 
 
@@ -92,8 +92,6 @@ def volume_missing_octree_test(
   mesh_octadr: wp.array[int],
   plugin: wp.array[int],
   plugin_attr: wp.array[types.vec_pluginattr],
-  # In:
-  oob_volume: VolumeData,
   # Out:
   valid_out: wp.array[int],
   dist_out: wp.array[float],
@@ -117,6 +115,18 @@ def volume_missing_octree_test(
   valid_out[0] = 1 if volume_data.valid else 0
   dist_out[0] = sdf(types.GeomType.SDF, wp.vec3(0.0), attr, plugin_idx, volume_data, mesh_data)
   grad_out[0] = sdf_grad(types.GeomType.SDF, wp.vec3(0.0), attr, plugin_idx, volume_data, mesh_data)
+
+  # Construct oob_volume in-kernel; passing VolumeData as a kernel param with multiple
+  # sample_volume_sdf call sites triggers CUDA illegal memory access in NVRTC 12.9.
+  oob_volume = VolumeData()
+  oob_volume.center = wp.vec3(0.0)
+  oob_volume.half_size = wp.vec3(0.1)
+  oob_volume.oct_child = oct_child
+  oob_volume.oct_aabb = oct_aabb
+  oob_volume.oct_coeff = oct_coeff
+  oob_volume.root = 0
+  oob_volume.valid = True
+
   node, _ = find_oct(oob_volume.oct_child, oob_volume.oct_aabb, wp.vec3(0.0), grad=False, root=0)
   oob_node_out[0] = node
   oob_dist_out[0] = sample_volume_sdf(wp.vec3(0.0), oob_volume)
@@ -794,12 +804,63 @@ class CollisionTest(parameterized.TestCase):
     geomgeomid = upper_trid_index(len(GeomType), GeomType.BOX.value, GeomType.BOX.value)
     warn_overflow = int(types.OverflowType.ALL)
     kernel = collision_convex.ccd_kernel_builder(
-      GeomType.BOX.value, GeomType.BOX.value, 35, 16, True, geomgeomid, block_dim, warn_overflow, False
+      35, 16, True, block_dim, warn_overflow, ((GeomType.BOX.value, GeomType.BOX.value, geomgeomid),), False
     )
-    collision_convex._ccd_grid_size(kernel, 1, device)
+    collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
     self.assertIs(occupancy_module, launch_module)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "the CPU keeps a scratch row per candidate")
+  def test_ccd_scratch_row_per_thread(self):
+    """Threads that reuse their scratch row find the contacts of a row per candidate."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <replicate count="6" offset=".15 0 0" euler="0 0 10">
+            <body>
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+          <replicate count="6" offset=".205 0 0">
+            <body pos="0 1 0">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" margin=".01"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=128,
+      nconmax=64,
+    )
+    device = d.ncollision.device
+
+    qpos = d.qpos.numpy()
+    qpos[:, 2::7] += np.linspace(0.0, 0.05, d.nworld)[:, None]
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+
+    contact = []
+    for sm_count in (device.sm_count, 1):
+      with mock.patch.object(device, "sm_count", sm_count):
+        nrow = collision_convex._ccd_scratch_rows(m, d)
+        d.contact.pos.fill_(wp.inf)
+        d.contact.dist.fill_(wp.inf)
+        mjw.collision(m, d)
+      nacon = d.nacon.numpy()[0]
+      worldid, pos, dist = d.contact.worldid.numpy()[:nacon], d.contact.pos.numpy()[:nacon], d.contact.dist.numpy()[:nacon]
+      order = np.lexsort((*pos.T, worldid))
+      contact.append((worldid[order], pos[order], dist[order]))
+
+    # fewer rows than candidates, some penetrating and some within the margin
+    self.assertLess(nrow, d.ncollision.numpy()[0])
+    self.assertLess(contact[0][2].min(), 0.0)
+    self.assertGreater(contact[0][2].max(), 0.0)
+    for expected, actual in zip(*contact):
+      np.testing.assert_array_equal(actual, expected)
 
   def test_native_ccd_disable_does_not_mutate_global_table(self):
     initial_type = MJ_COLLISION_TABLE[(GeomType.BOX, GeomType.BOX)]
@@ -838,6 +899,10 @@ class CollisionTest(parameterized.TestCase):
 
     mujoco.mj_collision(mjm, mjd)
     mjw.collision(m, d)
+    self.assertGreater(d.nacon.numpy()[0], 0)
+    # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+    if not util_pkg.check_version("mujoco>=4.1.1"):
+      return
     for i in range(min(mjd.ncon, d.nacon.numpy()[0])):
       actual_dist = mjd.contact.dist[i]
       actual_pos = mjd.contact.pos[i]
@@ -855,11 +920,6 @@ class CollisionTest(parameterized.TestCase):
   @parameterized.parameters(_FIXTURES.keys())
   def test_collision(self, fixture):
     """Tests collisions with different geometries."""
-    # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-    if fixture in ("capsule_box_edge", "capsule_box_skewer_face", "capsule_box_skewer_edge") and not util_pkg.check_version(
-      "mujoco>=4.0.2.dev0"
-    ):
-      self.skipTest("Requires MuJoCo >= 4.0.2")
     mjm, mjd, m, d = test_data.fixture(xml=self._FIXTURES[fixture])
 
     mujoco.mj_collision(mjm, mjd)
@@ -1049,6 +1109,111 @@ class CollisionTest(parameterized.TestCase):
       np.testing.assert_allclose(contact_frame[rows], ref_frame, rtol=1e-5, atol=2e-6)
     if nworld == 2:
       self.assertFalse(np.allclose(contact_dist[worldid == 0], contact_dist[worldid == 1]))
+
+  @parameterized.named_parameters(
+    (
+      "sphere_sphere_coincident",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.1" euler="90 0 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.1" euler="0 90 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_sphere_coincident_parallel_axes",
+      """
+      <mujoco>
+        <worldbody>
+          <body euler="30 45 60">
+            <joint type="slide"/>
+            <geom size="0.1"/>
+          </body>
+          <body euler="30 0 0">
+            <body euler="0 45 60">
+              <joint type="slide"/>
+              <geom size="0.1"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_capsule_on_axis",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05" pos="0 0.1 0" euler="0 90 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="90 0 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "capsule_capsule_crossing_axes",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="0 90 0"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom size="0.05 0.3" type="capsule" euler="90 0 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+    (
+      "sphere_cylinder_side_on_axis",
+      """
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size="0.05" euler="90 0 0"/>
+          </body>
+          <body>
+            <geom size="0.1 0.3" type="cylinder" euler="0 90 0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    ),
+  )
+  def test_coincident_sphere_contacts(self, xml):
+    """Coincident sphere centers take the normal from the geom z-axes, as in MuJoCo C."""
+    mjm, mjd, m, d = test_data.fixture(xml=xml)
+    mujoco.mj_collision(mjm, mjd)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    self.assertEqual(mjd.ncon, 1)
+    self.assertEqual(d.nacon.numpy()[0], 1)
+    np.testing.assert_allclose(d.contact.dist.numpy()[0], mjd.contact.dist[0], atol=1e-5)
+    np.testing.assert_allclose(d.contact.pos.numpy()[0], mjd.contact.pos[0], atol=1e-5)
+    np.testing.assert_allclose(d.contact.frame.numpy()[0].flatten(), mjd.contact.frame[0], atol=1e-5)
 
   @parameterized.named_parameters((fixture, fixture) for fixture in _FIXTURES if fixture.startswith("mesh_plane"))
   def test_plane_mesh_contact_selection(self, fixture):
@@ -1393,12 +1558,9 @@ class CollisionTest(parameterized.TestCase):
     block_dim = types.BlockDim().convex_ccd
     geomgeomid = upper_trid_index(len(GeomType), GeomType.MESH.value, GeomType.MESH.value)
     warn_overflow = int(types.OverflowType.ALL)
-    k_off = collision_convex.ccd_kernel_builder(
-      GeomType.MESH.value, GeomType.MESH.value, 35, 35, True, geomgeomid, block_dim, warn_overflow, False
-    )
-    k_on = collision_convex.ccd_kernel_builder(
-      GeomType.MESH.value, GeomType.MESH.value, 35, 35, True, geomgeomid, block_dim, warn_overflow, True
-    )
+    pair_types = ((GeomType.MESH.value, GeomType.MESH.value, geomgeomid),)
+    k_off = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, warn_overflow, pair_types, False, False)
+    k_on = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, warn_overflow, pair_types, False, True)
     p_off = wp.get_cuda_kernel_properties(k_off, dev, block_dim=block_dim)
     p_on = wp.get_cuda_kernel_properties(k_on, dev, block_dim=block_dim)
     if dev.arch < 100:
@@ -2105,6 +2267,8 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(d.contact.pos.numpy()[order], mjd.contact.pos[mj_order], atol=1e-5)
     np.testing.assert_allclose(d.contact.frame.numpy()[order, 0], mjd.contact.frame[mj_order, :3], atol=1e-4)
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(
     ("box_mesh", 'type="box" size=".02 .015 .01"'),
     ("mesh_mesh", 'type="mesh" mesh="box"'),
@@ -2633,8 +2797,6 @@ class CollisionTest(parameterized.TestCase):
     _assert_eq(d.contact.includemargin.numpy()[0], mjd.contact.includemargin[0], "includemargin")
     _assert_eq(d.contact.dim.numpy()[0], mjd.contact.dim[0], "dim")
 
-  # TODO(team): remove once mujoco >= 4.0.2 is required (4.0.2.dev* sorts below 4.0.2 in check_version).
-  @absltest.skipIf(not hasattr(mujoco, "mjtFricMix"), "Requires MuJoCo with mjtFricMix.")
   @parameterized.parameters(
     ("max", (0.64, 0.64, 0.16, 0.09, 0.09)),
     ("geometric", (0.32, 0.32, 0.08, 0.03, 0.03)),
@@ -2938,7 +3100,7 @@ class CollisionTest(parameterized.TestCase):
       geom = d.contact.geom.numpy()[:nacon, 1]
       sdf = mjm.geom_type[geom] == GeomType.SDF
 
-      # a sphere on the plane: one contact; a cube in the plane: deduplicated contacts <= MJ_MAXCONPAIR
+      # a sphere on the plane gives one contact; a cube gives <= MJ_MAXCONPAIR deduplicated contacts
       self.assertEqual(nacon - sdf.sum(), nworld * (mjm.ngeom - 3))
       _, count = np.unique(np.stack([worldid[sdf], geom[sdf]], axis=1), axis=0, return_counts=True)
       self.assertEqual(len(count), nworld * 2)
@@ -3031,8 +3193,8 @@ class CollisionTest(parameterized.TestCase):
     mesh_ids = wp.array([1, 1, 2, 2], dtype=int)
     pts = wp.array(
       [
-        [0.6, 0.6, 0.6],       # outside cube corner (0.5, 0.5, 0.5)
-        [0.4, 0.4, 0.4],       # inside cube near corner
+        [0.6, 0.6, 0.6],  # outside cube corner (0.5, 0.5, 0.5)
+        [0.4, 0.4, 0.4],  # inside cube near corner
         p_sheet_hit.tolist(),  # directly above open-sheet triangle interior
         p_sheet_overhang.tolist(),  # overhanging past open boundary edge
       ],
@@ -3079,6 +3241,8 @@ class CollisionTest(parameterized.TestCase):
 
     self.assertEqual(ok[3], 0)
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_sdf_contact_pos_matches_mujoco(self):
     """SDF midpoint shift sign matches MuJoCo C (pos + n * dist / 2)."""
     mjm, mjd, m, d = test_data.fixture(
@@ -3307,9 +3471,9 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(np.min(dists[sensor_mask]), 0.3, atol=2e-2)
 
   def test_sdf_candidate_truncation_falls_back_to_seeds(self):
-    """When cand_cap truncates a pair in _sdf_select, _sdf_reduce_emit falls back to Phase 1 seeds."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml=f"""
+    """When cand_cap truncates a pair in _sdf_select, _sdf_reduce_emit falls back to seeds."""
+    mjm = mujoco.MjModel.from_xml_string(
+      f"""
         <mujoco>
           <option sdf_iterations="3"/>
           <asset>
@@ -3323,10 +3487,12 @@ class CollisionTest(parameterized.TestCase):
             </body>
           </worldbody>
         </mujoco>
-      """,
-      nworld=16,
-      nconmax=4,
+      """
     )
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_kinematics(mjm, mjd)
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=16, nconmax=4)
     d.nacon.zero_()
     d.contact.worldid.fill_(-1)
     mjw.collision(m, d)
@@ -3395,15 +3561,6 @@ class CollisionTest(parameterized.TestCase):
     plugin = wp.array([-1], dtype=int)
     plugin_attr = wp.zeros(1, dtype=types.vec_pluginattr)
 
-    oob_volume = VolumeData()
-    oob_volume.center = wp.vec3(0.0)
-    oob_volume.half_size = wp.vec3(0.1)
-    oob_volume.oct_child = oct_child
-    oob_volume.oct_aabb = oct_aabb
-    oob_volume.oct_coeff = oct_coeff
-    oob_volume.root = 0
-    oob_volume.valid = True
-
     valid_out = wp.full(1, -1, dtype=int)
     dist_out = wp.full(1, 99.0, dtype=float)
     grad_out = wp.array([[1.0, 2.0, 3.0]], dtype=wp.vec3)
@@ -3414,7 +3571,7 @@ class CollisionTest(parameterized.TestCase):
     wp.launch(
       volume_missing_octree_test,
       dim=1,
-      inputs=[oct_child, oct_aabb, oct_coeff, mesh_octadr, plugin, plugin_attr, oob_volume],
+      inputs=[oct_child, oct_aabb, oct_coeff, mesh_octadr, plugin, plugin_attr],
       outputs=[valid_out, dist_out, grad_out, oob_node_out, oob_dist_out, oob_grad_out],
     )
     self.assertEqual(valid_out.numpy()[0], 0)
@@ -4045,8 +4202,380 @@ class CollisionTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(belt_sv[0], belt_sv[1]))
 
-  # TODO(team): remove once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not hasattr(mujoco, "mjtSolMix"), "Requires MuJoCo with mjtSolMix.")
+  @staticmethod
+  def _ccd_xml(bodies: str, include_hull: bool = False, extra_assets: str = "", extra: str = "") -> str:
+    # Replicate 12 distant boxes so the model exceeds _PACK_MIN_CONVEX_PAIRS (64 pairs).
+    assets = extra_assets
+    if include_hull:
+      assets = (
+        '          <mesh name="pad" scale=".1 .1 .1" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>\n'
+        '          <mesh name="hull" scale=".2 .2 .2"\n'
+        '            vertex="-1 -1 -1  1 -1 -1  -1 1 -1  1 1 -1  -1 -1  1  1 -1  1  -1 1  1  1 1  1"/>'
+        + (f"\n{assets}" if assets else "")
+      )
+    asset_block = f"<asset>\n{assets}\n        </asset>" if assets else ""
+    return f"""
+      <mujoco>
+        <option>
+          <flag nativeccd="enable"/>
+        </option>
+        {asset_block}
+        <worldbody>
+          {bodies}
+          <replicate count="12" offset="0 -2 0">
+            <body pos="0 -20 0">
+              <joint type="slide"/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>
+        </worldbody>
+        {extra}
+      </mujoco>
+    """
+
+  @classmethod
+  def _packed_ccd_xml(cls) -> str:
+    # Exercises three convex CCD paths in one packed launch:
+    # - geom 0 (box) vs geom 1 (mesh): aligned penetrating EPA + multiccd
+    # - geom 2 (sphere) vs geom 1 (mesh): shallow non-EPA Stage 1 direct write
+    # - geom 0 (box) vs geom 3 (box): shallow within-margin non-EPA multiccd
+    return cls._ccd_xml(
+      """
+        <geom type="box" size=".2 .2 .2"/>
+        <body pos="-.38 0 0">
+          <freejoint/>
+          <geom type="mesh" mesh="hull"/>
+        </body>
+        <body pos="-.75 0 0">
+          <freejoint/>
+          <geom size=".2"/>
+        </body>
+        <body pos=".42 0 0">
+          <freejoint/>
+          <geom type="box" size=".2 .2 .2" margin=".05"/>
+        </body>
+      """,
+      include_hull=True,
+    )
+
+  @staticmethod
+  def _clear_contacts(d):
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    d.contact.worldid.fill_(-1)
+    d.overflow.zero_()
+
+  @staticmethod
+  def _sort_contacts(worldid, geom, dist, pos, normal):
+    if len(worldid) == 0:
+      return 0, worldid, geom, dist, pos, normal
+    order = np.lexsort(
+      (
+        np.round(dist, 4),
+        np.round(pos[:, 2], 4),
+        np.round(pos[:, 1], 4),
+        np.round(pos[:, 0], 4),
+        geom[:, 1],
+        geom[:, 0],
+        worldid,
+      )
+    )
+    return len(worldid), worldid[order], geom[order], dist[order], pos[order], normal[order]
+
+  @classmethod
+  def _read_sorted_contacts(cls, d):
+    nacon = int(d.nacon.numpy()[0])
+    worldid = d.contact.worldid.numpy()[:nacon].copy()
+    geom = d.contact.geom.numpy()[:nacon].copy()
+    dist = d.contact.dist.numpy()[:nacon].copy()
+    pos = d.contact.pos.numpy()[:nacon].copy()
+    normal = d.contact.frame.numpy()[:nacon, 0, :].copy()
+    return cls._sort_contacts(worldid, geom, dist, pos, normal)
+
+  @classmethod
+  def _run_warp_collision(cls, m, d, ctx, qpos=None):
+    if qpos is not None:
+      d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    cls._clear_contacts(d)
+    mjw.collision(m, d, ctx=ctx)
+    return cls._read_sorted_contacts(d)
+
+  def _assert_ccd_ctx(self, ctx, packed: bool, split: bool):
+    if packed:
+      self.assertIsNotNone(ctx.packed_candidate_indices)
+    else:
+      self.assertIsNone(ctx.packed_candidate_indices)
+    if split:
+      self.assertIsNotNone(ctx.nepa)
+    else:
+      self.assertIsNone(ctx.nepa)
+
+  def _assert_contacts_match_cpu(self, mjm, qpos_batch, contacts, rtol=1e-4, atol=1e-4, exclude_geom: int = -1):
+    mjd = mujoco.MjData(mjm)
+    worldids, geoms, dists, poss, normals = [], [], [], [], []
+    for w in range(qpos_batch.shape[0]):
+      mjd.qpos[:] = qpos_batch[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      for c in range(mjd.ncon):
+        con = mjd.contact[c]
+        if exclude_geom >= 0 and (con.geom[0] == exclude_geom or con.geom[1] == exclude_geom):
+          continue
+        worldids.append(w)
+        geoms.append((int(con.geom[0]), int(con.geom[1])))
+        dists.append(float(con.dist))
+        poss.append(con.pos.copy())
+        normals.append(con.frame[:3].copy())
+    if not worldids:
+      self.assertEqual(contacts[0], 0)
+      return
+    _, cpu_wid, cpu_geom, cpu_dist, cpu_pos, cpu_normal = self._sort_contacts(
+      np.asarray(worldids, dtype=int),
+      np.asarray(geoms, dtype=int),
+      np.asarray(dists, dtype=np.float32),
+      np.asarray(poss, dtype=np.float32),
+      np.asarray(normals, dtype=np.float32),
+    )
+    np.testing.assert_array_equal(contacts[1], cpu_wid)
+    np.testing.assert_array_equal(contacts[2], cpu_geom)
+    np.testing.assert_allclose(contacts[3], cpu_dist, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(contacts[4], cpu_pos, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(contacts[5], cpu_normal, rtol=rtol, atol=atol)
+
+  @parameterized.product(nworld=(1, 2), nconmax=(16, 128))
+  def test_bucketed_convex_ccd_context_reuse(self, nworld, nconmax):
+    """Bucketed 1-stage and 2-stage split convex CCD replay cleanly and match MuJoCo CPU."""
+    mjm, _, m, d = test_data.fixture(
+      xml=self._packed_ccd_xml(),
+      nworld=nworld,
+      nconmax=nconmax,
+    )
+    near_qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      near_qpos[1, 0] -= 0.01  # shift mesh slightly
+      near_qpos[1, 7] -= 0.01  # shift sphere slightly
+      near_qpos[1, 14] += 0.01  # shift margin box slightly
+    far_qpos = near_qpos.copy()
+    far_qpos[:, 1] += 10.0
+    far_qpos[:, 8] += 20.0
+    far_qpos[:, 15] += 30.0
+
+    ctx = prepare_collision_context(m, d)
+    is_split = nconmax == 128
+    self._assert_ccd_ctx(ctx, packed=True, split=is_split)
+
+    first = self._run_warp_collision(m, d, ctx, near_qpos)
+    self.assertGreater(first[0], 0)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    if is_split:
+      # box-mesh (EPA) + box-box (shallow multiccd) enqueue; sphere-mesh writes in Stage 1.
+      self.assertEqual(int(ctx.nepa.numpy()[0]), 2 * nworld)
+    for w in range(nworld):
+      pairs = {tuple(row) for row in first[2][first[1] == w]}
+      self.assertEqual(pairs, {(0, 1), (2, 1), (0, 3)})
+    if nworld == 2:
+      w0_dist = first[3][first[1] == 0]
+      w1_dist = first[3][first[1] == 1]
+      self.assertFalse(len(w0_dist) == len(w1_dist) and np.allclose(w0_dist, w1_dist))
+
+    self._assert_contacts_match_cpu(mjm, near_qpos, first)
+
+    far = self._run_warp_collision(m, d, ctx, far_qpos)
+    self.assertEqual(far[0], 0)
+    self.assertFalse(np.any(d.overflow.numpy()))
+
+    replayed = self._run_warp_collision(m, d, ctx, near_qpos)
+    self.assertEqual(replayed[0], first[0])
+    self.assertFalse(np.any(d.overflow.numpy()))
+    for idx in (1, 2):
+      np.testing.assert_array_equal(replayed[idx], first[idx])
+    for idx in (3, 4, 5):
+      np.testing.assert_allclose(replayed[idx], first[idx], rtol=1e-6, atol=1e-6)
+
+    # Graph capture replay
+    with wp.ScopedCapture() as capture:
+      mjw.kinematics(m, d)
+      mjw.collision(m, d, ctx=ctx)
+
+    d.qpos.assign(far_qpos)
+    self._clear_contacts(d)
+    wp.capture_launch(capture.graph)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+    self.assertFalse(np.any(d.overflow.numpy()))
+
+    d.qpos.assign(near_qpos)
+    self._clear_contacts(d)
+    wp.capture_launch(capture.graph)
+    captured = self._read_sorted_contacts(d)
+    self.assertEqual(captured[0], first[0])
+    self.assertFalse(np.any(d.overflow.numpy()))
+    for idx in (1, 2):
+      np.testing.assert_array_equal(captured[idx], first[idx])
+    for idx in (3, 4, 5):
+      np.testing.assert_allclose(captured[idx], first[idx], rtol=1e-6, atol=1e-6)
+
+  @parameterized.parameters((32, 2, False), (32, 0, False), (256, 2, True), (256, 0, True))
+  def test_convex_ccd_overflow(self, naconmax, naccdmax, is_split):
+    """Packed 1-stage and 2-stage split CCD report CCD overflow and preserve Stage 1 writes."""
+    mjm, mjd, m, _ = test_data.fixture(xml=self._packed_ccd_xml(), nworld=2)
+    m.opt.warn_overflow = 0
+    d = mjw.put_data(mjm, mjd, nworld=2, naconmax=naconmax, naccdmax=naccdmax)
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=is_split)
+    contacts = self._run_warp_collision(m, d, ctx)
+    self.assertTrue(np.any(d.overflow.numpy() & int(mjw.OverflowType.CCD)))
+    if naccdmax == 0:
+      # Stage 1 direct sphere-mesh contacts still write even when Stage 2 / EPA overflows.
+      self.assertEqual(contacts[0], 2)
+      for w in range(2):
+        pairs = {tuple(row) for row in contacts[2][contacts[1] == w]}
+        self.assertEqual(pairs, {(2, 1)})
+
+  @parameterized.parameters(1, 2)
+  def test_convex_ccd_unpacked_split(self, nworld):
+    """Single-type convex model with >= 64 pairs uses unpacked 2-stage split and matches CPU."""
+    mjm, _, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        """
+          <geom type="box" size=".2 .2 .2"/>
+          <body pos=".35 0 0">
+            <freejoint/>
+            <geom type="box" size=".2 .2 .2"/>
+          </body>
+        """
+      ),
+      nworld=nworld,
+      nconmax=128,
+    )
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      qpos[1, 0] += 0.02
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=False, split=True)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    self.assertGreater(contacts[0], 0)
+    if nworld == 2:
+      w0_dist = contacts[3][contacts[1] == 0]
+      w1_dist = contacts[3][contacts[1] == 1]
+      self.assertFalse(len(w0_dist) == len(w1_dist) and np.allclose(w0_dist, w1_dist))
+    self._assert_contacts_match_cpu(mjm, qpos, contacts)
+
+  @parameterized.parameters(16, 128)
+  def test_convex_ccd_multiblock_and_scratch_reuse(self, nconmax):
+    """Multi-block packed buckets and per-thread scratch row reuse match CPU."""
+    nworld = 70
+    mjm, _, m, d = test_data.fixture(xml=self._packed_ccd_xml(), nworld=nworld, nconmax=nconmax)
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    qpos[:, 0] -= np.linspace(0.0, 0.02, nworld, dtype=np.float32)
+    qpos[:, 7] -= np.linspace(0.0, 0.02, nworld, dtype=np.float32)
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=(nconmax == 128))
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    block_counts = np.diff(ctx.bucket_block_offsets.numpy())
+    self.assertGreaterEqual(int(block_counts.max()), 2)
+
+    self._assert_contacts_match_cpu(mjm, qpos, contacts)
+
+    device = d.ncollision.device
+    if device.is_cuda:
+      with (
+        mock.patch.object(device, "sm_count", 1),
+        mock.patch.object(collision_convex, "_CCD_OVERSUBSCRIBE_WAVES", 1),
+        mock.patch.object(collision_convex, "_CCD_MIN_BLOCKS", 1),
+      ):
+        ctx_small = prepare_collision_context(m, d)
+        self.assertEqual(ctx_small.epa_vert.shape[0], m.block_dim.convex_ccd)
+        reused = self._run_warp_collision(m, d, ctx_small)
+        self.assertFalse(np.any(d.overflow.numpy()))
+      self.assertEqual(reused[0], contacts[0])
+      for idx in (1, 2):
+        np.testing.assert_array_equal(reused[idx], contacts[idx])
+      for idx in (3, 4, 5):
+        np.testing.assert_allclose(reused[idx], contacts[idx], rtol=1e-6, atol=1e-6)
+
+  @parameterized.parameters(16, 128)
+  def test_convex_ccd_edge_cases(self, nconmax):
+    """Covers in-gap normals, distance sensors, heightfields, and polygon-less meshes."""
+    # Separated in-gap normals (w2 - w1), distance sensor, and heightfield with packed/split CCD.
+    mjm, mjd, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        """
+          <geom name="hf" type="hfield" hfield="hf" pos="0 0 -1"/>
+          <body pos="0 0 -.92">
+            <freejoint/>
+            <geom name="hf_sphere" size=".1"/>
+          </body>
+          <geom name="box0" type="box" size=".2 .2 .2"/>
+          <body pos="-.56 0 0" euler="0 30 35">
+            <freejoint/>
+            <geom name="mesh_gap" type="mesh" mesh="hull" gap=".1"/>
+          </body>
+          <body pos=".44 0 0">
+            <freejoint/>
+            <geom name="sphere_gap" size=".2" gap=".1"/>
+          </body>
+        """,
+        include_hull=True,
+        extra_assets='          <hfield name="hf" nrow="4" ncol="4" size="1 1 .1 .1"/>',
+        extra="""
+          <sensor>
+            <distance name="dist_bm" geom1="box0" geom2="mesh_gap" cutoff="1.0"/>
+          </sensor>
+        """,
+      ),
+      nworld=2,
+      nconmax=nconmax,
+    )
+    qpos = np.tile(mjm.qpos0, (2, 1)).astype(np.float32)
+    qpos[1, 7] -= 0.02  # mesh_gap slightly further in world 1
+    qpos[1, 14] += 0.02  # sphere_gap slightly further in world 1
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=(nconmax == 128))
+    d.sensordata.fill_(wp.inf)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    mjw.sensor_pos(m, d)
+    self.assertFalse(np.any(d.overflow.numpy()))
+
+    self.assertGreater(contacts[0], 0)
+    # Verify heightfield contacts are produced alongside packed/split convex CCD,
+    # and compare non-hfield in-gap convex contacts (including w2 - w1 normals) against CPU.
+    hf_mask = (contacts[2][:, 0] == 0) | (contacts[2][:, 1] == 0)
+    for w in range(2):
+      self.assertTrue(np.any(hf_mask & (contacts[1] == w)))
+    non_hf = ~hf_mask
+    convex_contacts = (int(np.sum(non_hf)), *(arr[non_hf] for arr in contacts[1:]))
+    self.assertGreater(convex_contacts[0], 0)
+    self.assertTrue(np.all(convex_contacts[3] > 0.0))
+    self._assert_contacts_match_cpu(mjm, qpos, convex_contacts, exclude_geom=0)
+
+    # Distance sensor parity
+    sensor_gpu = d.sensordata.numpy()
+    self.assertFalse(np.allclose(sensor_gpu[0], sensor_gpu[1]))
+    for w in range(2):
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_collision(mjm, mjd)
+      mujoco.mj_sensorPos(mjm, mjd)
+      np.testing.assert_allclose(sensor_gpu[w], mjd.sensordata, rtol=1e-4, atol=1e-4)
+
+    # Polygon-less meshes (mesh_polyadr < 0) fall back cleanly without multiccd.
+    _, _, m_nopoly, d_nopoly = test_data.fixture(xml=self._packed_ccd_xml(), nworld=2, nconmax=nconmax)
+    m_nopoly.mesh_polyadr.fill_(-1)
+    ctx_nopoly = prepare_collision_context(m_nopoly, d_nopoly)
+    self._assert_ccd_ctx(ctx_nopoly, packed=True, split=(nconmax == 128))
+    nopoly_contacts = self._run_warp_collision(m_nopoly, d_nopoly, ctx_nopoly)
+    self.assertFalse(np.any(d_nopoly.overflow.numpy()))
+    self.assertGreater(nopoly_contacts[0], 0)
+    for w in range(2):
+      pairs = {tuple(row) for row in nopoly_contacts[2][nopoly_contacts[1] == w]}
+      self.assertEqual(pairs, {(0, 1), (2, 1), (0, 3)})
+
   @parameterized.parameters("average", "series")
   def test_solmix(self, solmix):
     """Tests option.solmix across primitive, convex CCD, hfield, and SDF collision paths."""

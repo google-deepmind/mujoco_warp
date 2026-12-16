@@ -29,6 +29,7 @@ from mujoco_warp import ConeType
 from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import constraint
+from mujoco_warp._src import island
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 
@@ -194,6 +195,46 @@ class ConstraintTest(parameterized.TestCase):
 
   @parameterized.product(
     cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    condim=(3, 4, 6),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    with_flex=(False, True),
+  )
+  def test_contact_margin(self, cone, condim, jacobian, with_flex):
+    """Contact rows of geoms with a margin match MuJoCo C, including elliptic friction rows."""
+    # an unused flex makes m.nflex > 0, which dispatches _efc_contact_update_flex
+    flex = '<flexcomp name="unused" type="grid" count="2 2 2" spacing=".1 .1 .1" pos="0 0 5" dim="3"/>' if with_flex else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" margin=".02" gap=".005" condim="{condim}"/>
+          <body pos="0 0 .09">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1" margin=".03" condim="{condim}"/>
+          </body>
+          {flex}
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.1,
+      overrides={"opt.cone": cone, "opt.jacobian": jacobian},
+    )
+
+    self.assertGreater(mjd.ncon, 0)
+
+    # fill with sentinels to check that every asserted value is written by make_constraint
+    for arr in (d.nefc, d.efc.type, d.efc.id):
+      arr.fill_(-1)
+    for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos, d.efc.margin):
+      arr.fill_(wp.inf)
+
+    mjw.make_constraint(m, d)
+
+    _assert_eq(d.nefc.numpy()[0], mjd.nefc, "nefc")
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc", m.nv)
+
+  @parameterized.product(
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
     nworld=(1, 2),
     block_dim=(64, 128),
   )
@@ -350,6 +391,8 @@ class ConstraintTest(parameterized.TestCase):
       qvel_noise=0.1,
       overrides={"opt.cone": cone, "opt.jacobian": jacobian},
     )
+    # the rows in world order (islands disabled)
+    m.opt.disableflags |= int(DisableBit.ISLAND)
     qpos = np.tile(mjm.qpos0, (nworld, 1))
     qvel = d.qvel.numpy()
     if nworld == 2:
@@ -554,6 +597,8 @@ class ConstraintTest(parameterized.TestCase):
       mjm, mjd, m, d = test_data.fixture(
         "constraints.xml", keyframe=key, overrides={"opt.cone": cone, "opt.jacobian": jacobian}
       )
+      # the rows in world order (islands disabled)
+      m.opt.disableflags |= int(DisableBit.ISLAND)
       for arr in (d.ne, d.nefc, d.nf, d.nl, d.efc.type):
         arr.fill_(-1)
       for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos, d.efc.margin):
@@ -588,6 +633,8 @@ class ConstraintTest(parameterized.TestCase):
     overrides = {"opt.cone": cone, "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE, "opt.solver": mujoco.mjtSolver.mjSOL_NEWTON}
     for key in keys:
       mjm, _, m, d = test_data.fixture(xml, keyframe=key, overrides=overrides)
+      # the rows in world order (islands disabled)
+      m.opt.disableflags |= int(DisableBit.ISLAND)
       d.efc.jtdaj_nblock.fill_(-1)
       # Reuse fixture-populated contacts so flex models skip narrowphase JIT here.
       if mjm.nflex > 0:
@@ -1181,9 +1228,7 @@ class ConstraintTest(parameterized.TestCase):
   def test_flex_interpolated(self, cellcount, elastic2d):
     """Test collision and constraint generation for interpolated volume and shell flexes."""
     # TODO(team): remove once mujoco >= 4.1.1 is required.
-    if elastic2d != "none" and (
-      not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert")
-    ):
+    if elastic2d != "none" and not util_pkg.check_version("mujoco>=4.1.1"):
       self.skipTest("Requires MuJoCo >= 4.1.1")
     xml = f"""
       <mujoco>
@@ -1219,7 +1264,7 @@ class ConstraintTest(parameterized.TestCase):
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
-    not util_pkg.check_version("mujoco>=4.1.1.dev0") or not hasattr(mujoco.MjModel, "nflexcagevert"),
+    not util_pkg.check_version("mujoco>=4.1.1"),
     "Requires MuJoCo >= 4.1.1",
   )
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
@@ -1294,8 +1339,6 @@ class ConstraintTest(parameterized.TestCase):
     self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_interp_articulated_{cone}", m.nv)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_flex_interpolated_empty_cell(self):
     """Test contact Jacobians of interpolated flex vertices redirected from an empty cell."""
     # cell 1 (x in [0.5, 1]) only contains a 1% sliver and is pruned as empty, so the vertices at
@@ -1424,8 +1467,6 @@ class ConstraintTest(parameterized.TestCase):
     np.testing.assert_allclose(efc_d, expected_d, rtol=1e-5, atol=1e-5)
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_cage_near_cancel", m.nv)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   def test_flex_interp_negative_invweight_fallback(self):
     """Test invweight <= 0 squared fallback for extrapolated flex_interp == 1 vertices."""
     mjm, mjd, m, d = test_data.fixture(
@@ -1743,8 +1784,6 @@ class ConstraintTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.efc.aref.numpy()[0], d.efc.aref.numpy()[1]))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     nworld=(1, 2),
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
@@ -1977,8 +2016,12 @@ class ConstraintTest(parameterized.TestCase):
     if m.is_sparse:
       self.assertTrue(np.all((d.overflow.numpy() & int(mjw.OverflowType.NJMAX_NNZ)) == 0))
       self.assertTrue(np.all(d.efc.J_rownnz.numpy()[:, tail] == 0))
-      self.assertTrue(np.all(d.efc.jtdaj_nblock.numpy() == 1))
-      self.assertTrue(np.all(d.efc.jtdaj_nrow.numpy()[:, 0] == ndim))
+      if island.island_rows(m):
+        # sleep solves islands: the kept contact's rows are dense rows, which have no JTDAJ block
+        self.assertTrue(np.all(d.efc.jtdaj_nblock.numpy() == 0))
+      else:
+        self.assertTrue(np.all(d.efc.jtdaj_nblock.numpy() == 1))
+        self.assertTrue(np.all(d.efc.jtdaj_nrow.numpy()[:, 0] == ndim))
     else:
       self.assertTrue(np.all(d.efc.J.numpy()[:, tail, : m.nv] == 0.0))
 
