@@ -497,6 +497,72 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(data.qpos, [0.25])
     np.testing.assert_array_equal(data.qvel, [0.5])
 
+  def test_make_trajectory(self):
+    """Tests linear interpolation and adjacent keyframes in make_trajectory."""
+    model = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <option timestep="0.5"/>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide"/>
+            <joint name="j1" type="slide" axis="1 0 0"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+          <motor joint="j1"/>
+        </actuator>
+        <keyframe>
+          <key time="0.0" ctrl="0.0 1.0"/>
+          <key time="1.0" ctrl="1.0 3.0"/>
+          <key time="1.5" ctrl="2.0 5.0"/>
+          <key time="3.0" ctrl="5.0 -1.0"/>
+        </keyframe>
+      </mujoco>
+      """
+    )
+    expected = np.array(
+      [
+        [0.0, 1.0],
+        [0.5, 2.0],
+        [1.0, 3.0],
+        [2.0, 5.0],
+        [3.0, 3.0],
+        [4.0, 1.0],
+        [5.0, -1.0],
+      ],
+      dtype=np.float64,
+    )
+    np.testing.assert_allclose(io.make_trajectory(model, [0]), expected[:1])
+    np.testing.assert_allclose(io.make_trajectory(model, [0, 1]), expected[:3])
+    np.testing.assert_allclose(io.make_trajectory(model, [0, 1, 2, 3]), expected)
+
+  def test_make_trajectory_errors(self):
+    """Tests keyframe timestamp validation in make_trajectory."""
+    model = mujoco.MjModel.from_xml_string(
+      """
+      <mujoco>
+        <option timestep="0.5"/>
+        <worldbody><body><joint name="j" type="slide"/><geom size="0.1"/></body></worldbody>
+        <actuator><motor joint="j"/></actuator>
+        <keyframe>
+          <key time="0.0" ctrl="0.0"/>
+          <key time="1.0" ctrl="1.0"/>
+          <key time="0.5" ctrl="2.0"/>
+          <key time="1.0" ctrl="3.0"/>
+        </keyframe>
+      </mujoco>
+      """
+    )
+    with self.assertRaisesRegex(ValueError, "first keyframe must have time 0.0"):
+      io.make_trajectory(model, [1])
+    with self.assertRaisesRegex(ValueError, "keyframes must be in time order"):
+      io.make_trajectory(model, [0, 1, 2])
+    with self.assertRaisesRegex(ValueError, "keyframes must be in time order"):
+      io.make_trajectory(model, [0, 1, 3])
+
   @parameterized.parameters((23, 24), (47, 48), (48, 48), (49, 64), (63, 64), (64, 80), (79, 80), (80, 96))
   def test_augmented_cholesky_padding(self, nv, expected):
     """16-byte rows up to H_ONE_TILE_MAX, the blocked Cholesky's augmented tiles past it."""
