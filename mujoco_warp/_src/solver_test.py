@@ -478,21 +478,25 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(nsolving.numpy()[0], 0)
     self.assertEqual(overflow.numpy()[0], 0)
 
-  @parameterized.parameters("onchip", "per_phase", "island")
+  @parameterized.parameters("onchip", "megakernel", "per_phase", "island")
   def test_unchanged_search_stops_at_line_minimum(self, path):
     """A step that keeps every constraint state ends the solve at the line minimum.
 
     The first linesearch of these stiff loop closures ends a few ulps short of the Newton step. The
     remaining step along the unchanged search is rounding noise, not another iteration.
     """
-    if path == "onchip" and not wp.get_device().is_cuda:
-      self.skipTest("The on-chip tier needs CUDA")
+    if path in ("onchip", "megakernel") and not wp.get_device().is_cuda:
+      self.skipTest("The megakernels need CUDA")
     if path == "island":
       self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    elif path == "megakernel":
+      self.enterContext(mock.patch.object(solver, "_megakernel_onchip", return_value=False))
+    elif path == "per_phase":
+      self.enterContext(mock.patch.object(solver, "_megakernel_supported", return_value=False))
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option gravity="0 0 0" timestep="2e-4" integrator="implicitfast" ls_iterations="50"/>
+        <option gravity="0 0 0" timestep="2e-4" integrator="implicitfast"/>
         <worldbody>
           <replicate count="2" offset="0 0 1">
             <body pos="0.1 0 0">
@@ -522,8 +526,9 @@ class SolverTest(parameterized.TestCase):
       },
       nworld=2,
     )
-    if path == "onchip":
-      self.assertTrue(solver._megakernel_supported(m) and solver._megakernel_onchip(m, d))
+    if path in ("onchip", "megakernel"):
+      self.assertTrue(solver._megakernel_supported(m))
+      self.assertEqual(solver._megakernel_onchip(m, d), path == "onchip")
     self.assertEqual(island.island_rows(m), path == "island")
     # world 0 at a step of a four-bar linkage, world 1 at the same point without a warmstart
     qacc_warmstart = np.tile([13158.857, -21509.562, -66.121124], 2)
@@ -531,10 +536,7 @@ class SolverTest(parameterized.TestCase):
     d.qvel.assign(np.tile([2.631768, -4.3019075, -0.013223471], (2, 2)))
     d.qacc_warmstart.assign([qacc_warmstart, np.zeros(6)])
     d.qfrc_applied.assign(np.tile([365.14175, 0.0, 0.0], (2, 2)))
-    with contextlib.ExitStack() as stack:
-      if path == "per_phase":
-        stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
-      mjw.forward(m, d)
+    mjw.forward(m, d)
 
     np.testing.assert_array_equal(d.overflow.numpy() & types.OverflowType.LS_ITERATIONS, 0)
     self.assertEqual(d.solver_niter.numpy()[0], 1)

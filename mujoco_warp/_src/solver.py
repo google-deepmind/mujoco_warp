@@ -1526,8 +1526,8 @@ def linesearch_iterative_kernel_func(
   UPDATE_EFC = update_efc
   NEWTON = newton
   ISLAND = island
-  # whether a Newton step that keeps the constraint states rescales the gradient by the step left
-  RESCALE = newton and (incremental or island)
+  # whether a step that keeps the constraint states rescales the gradient by the step left
+  RESCALE = incremental or island
 
   # Select specialized helper functions based on cone type
   if IS_ELLIPTIC:
@@ -1918,7 +1918,7 @@ def linesearch_iterative_kernel_func(
         ls_converged = True
         alpha = lo_alpha_in
         improvement = -lo_in[0]
-        if wp.static(RESCALE):
+        if wp.static(RESCALE and NEWTON):
           remaining = _remaining_step(lo_in[1], p0[2], alpha_noise)
 
     # main iterative loop - skip if already converged
@@ -2079,7 +2079,7 @@ def linesearch_iterative_kernel_func(
           ls_converged = True
           break
 
-      if wp.static(RESCALE):
+      if wp.static(RESCALE and NEWTON):
         remaining = grad_scale - alpha
         if lo[0] < 0.0 or hi[0] < 0.0:
           # alpha is the better end of the final bracket
@@ -2123,6 +2123,10 @@ def linesearch_iterative_kernel_func(
       ctx_improvement_out[worldid] = improvement
       ctx_alpha_out[worldid] = alpha
       if wp.static(RESCALE):
+        if wp.static(not NEWTON):
+          # (a search whose slope is measured at alpha = 0, from a direction with the sleeping dofs
+          # zeroed: the Newton step's identity)
+          remaining = ctx_grad_scale_in[worldid] - alpha
         # (the island's problems.grad_scale: its gradient is grad_scale times the stored one while
         # the states hold)
         ctx_ls_remaining_out[worldid] = remaining
