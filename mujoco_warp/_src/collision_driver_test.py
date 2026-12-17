@@ -37,9 +37,10 @@ from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.collision_driver import prepare_collision_context
 from mujoco_warp._src.collision_primitive import plane_convex
 from mujoco_warp._src.collision_sdf import VolumeData
+from mujoco_warp._src.collision_sdf import _find_oct_leaf
+from mujoco_warp._src.collision_sdf import _oct_dist_grad_box
 from mujoco_warp._src.collision_sdf import box_project
 from mujoco_warp._src.collision_sdf import ellipsoid
-from mujoco_warp._src.collision_sdf import find_oct
 from mujoco_warp._src.collision_sdf import get_sdf_params
 from mujoco_warp._src.collision_sdf import grad_box
 from mujoco_warp._src.collision_sdf import grad_ellipsoid
@@ -97,6 +98,7 @@ def volume_missing_octree_test(
   dist_out: wp.array[float],
   grad_out: wp.array[wp.vec3],
   oob_node_out: wp.array[int],
+  neg_root_node_out: wp.array[int],
   oob_dist_out: wp.array[float],
   oob_grad_out: wp.array[wp.vec3],
 ):
@@ -127,10 +129,44 @@ def volume_missing_octree_test(
   oob_volume.root = 0
   oob_volume.valid = True
 
-  node, _ = find_oct(oob_volume.oct_child, oob_volume.oct_aabb, wp.vec3(0.0), grad=False, root=0)
-  oob_node_out[0] = node
+  oob_node_out[0] = _find_oct_leaf(oob_volume.oct_child, oob_volume.oct_aabb, wp.vec3(0.0), 0)
+  neg_root_node_out[0] = _find_oct_leaf(oob_volume.oct_child, oob_volume.oct_aabb, wp.vec3(0.0), -1)
   oob_dist_out[0] = sample_volume_sdf(wp.vec3(0.0), oob_volume)
   oob_grad_out[0] = sample_volume_grad(wp.vec3(0.0), oob_volume)
+
+
+@wp.kernel(enable_backward=False)
+def oct_dist_grad_box_test(
+  # Model:
+  oct_child: wp.array[types.vec8i],
+  oct_aabb: wp.array2d[wp.vec3],
+  oct_coeff: wp.array[types.vec8],
+  # In:
+  center: wp.vec3,
+  half_size: wp.vec3,
+  pts: wp.array[wp.vec3],
+  max_dists: wp.array[float],
+  # Out:
+  dist_out: wp.array[float],
+  grad_out: wp.array[wp.vec3],
+  ref_dist_out: wp.array[float],
+  ref_grad_out: wp.array[wp.vec3],
+):
+  i = wp.tid()
+  volume = VolumeData()
+  volume.center = center
+  volume.half_size = half_size
+  volume.oct_child = oct_child
+  volume.oct_aabb = oct_aabb
+  volume.oct_coeff = oct_coeff
+  volume.root = 0
+  volume.valid = True
+
+  d, g = _oct_dist_grad_box(oct_child, oct_aabb, oct_coeff, center, half_size, pts[i], 0, max_dists[i])
+  dist_out[i] = d
+  grad_out[i] = g
+  ref_dist_out[i] = sample_volume_sdf(pts[i], volume)
+  ref_grad_out[i] = sample_volume_grad(pts[i], volume)
 
 
 @wp.kernel(enable_backward=False)
@@ -3553,7 +3589,7 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(result.numpy()[0], expected, rtol=1e-6, atol=1e-6)
 
   def test_sdf_volume_missing_octree_and_invalid_node(self):
-    """Missing octree (mesh_octadr == -1) and OOB find_oct (-1) return zero safely."""
+    """Missing octree (mesh_octadr == -1) and invalid _find_oct_leaf (-1) return zero safely."""
     oct_child = wp.array([[-1] * 8], dtype=types.vec8i)
     oct_aabb = wp.array(np.array([[[10.0, 10.0, 10.0], [0.1, 0.1, 0.1]]]), dtype=wp.vec3)
     oct_coeff = wp.array([[42.0] * 8], dtype=types.vec8)
@@ -3565,6 +3601,7 @@ class CollisionTest(parameterized.TestCase):
     dist_out = wp.full(1, 99.0, dtype=float)
     grad_out = wp.array([[1.0, 2.0, 3.0]], dtype=wp.vec3)
     oob_node_out = wp.zeros(1, dtype=int)
+    neg_root_node_out = wp.zeros(1, dtype=int)
     oob_dist_out = wp.full(1, 99.0, dtype=float)
     oob_grad_out = wp.array([[1.0, 2.0, 3.0]], dtype=wp.vec3)
 
@@ -3572,14 +3609,110 @@ class CollisionTest(parameterized.TestCase):
       volume_missing_octree_test,
       dim=1,
       inputs=[oct_child, oct_aabb, oct_coeff, mesh_octadr, plugin, plugin_attr],
-      outputs=[valid_out, dist_out, grad_out, oob_node_out, oob_dist_out, oob_grad_out],
+      outputs=[valid_out, dist_out, grad_out, oob_node_out, neg_root_node_out, oob_dist_out, oob_grad_out],
     )
     self.assertEqual(valid_out.numpy()[0], 0)
     self.assertEqual(dist_out.numpy()[0], 0.0)
     np.testing.assert_array_equal(grad_out.numpy()[0], [0.0, 0.0, 0.0])
     self.assertEqual(oob_node_out.numpy()[0], -1)
+    self.assertEqual(neg_root_node_out.numpy()[0], -1)
     self.assertEqual(oob_dist_out.numpy()[0], 0.0)
     np.testing.assert_array_equal(oob_grad_out.numpy()[0], [0.0, 0.0, 0.0])
+
+  def test_sdf_oct_dist_grad_box(self):
+    """_oct_dist_grad_box matches trilinear interior/exterior values and respects max_dist."""
+    center = np.array([0.1, -0.2, 0.3], dtype=np.float32)
+    half_size = np.array([0.2, 0.3, 0.4], dtype=np.float32)
+    # Non-linear trilinear corner values so every term contributes to distance and gradient.
+    coeffs = np.array([-0.15, 0.25, 0.10, -0.05, 0.30, -0.20, 0.45, 0.60], dtype=np.float32)
+    oct_child = wp.array([[-1] * 8], dtype=types.vec8i)
+    oct_aabb = wp.array(np.array([[center, half_size]]), dtype=wp.vec3)
+    oct_coeff = wp.array([coeffs], dtype=types.vec8)
+
+    h_fd = np.float32(1e-4)
+    p_int = np.array([0.16, -0.11, 0.42], dtype=np.float32)
+    p_ext = np.array([0.55, 0.25, 0.90], dtype=np.float32)
+    pts = wp.array(
+      [
+        p_int,
+        p_ext,
+        p_int,
+        p_ext,
+        p_ext + np.array([h_fd, 0.0, 0.0], dtype=np.float32),
+        p_ext + np.array([0.0, h_fd, 0.0], dtype=np.float32),
+        p_ext + np.array([0.0, 0.0, h_fd], dtype=np.float32),
+      ],
+      dtype=wp.vec3,
+    )
+
+    # Analytic trilinear reference at p_int.
+    u = (p_int - (center - half_size)) / (2.0 * half_size)
+    v = 1.0 - u
+    expected_int_dist = float(
+      sum(
+        coeffs[j] * (u[0] if j & 1 else v[0]) * (u[1] if j & 2 else v[1]) * (u[2] if j & 4 else v[2])
+        for j in range(8)
+      )
+    )
+    expected_int_grad = np.array(
+      [
+        sum(
+          coeffs[j] * (1.0 if j & 1 else -1.0) * (u[1] if j & 2 else v[1]) * (u[2] if j & 4 else v[2])
+          for j in range(8)
+        )
+        / (2.0 * half_size[0]),
+        sum(
+          coeffs[j] * (u[0] if j & 1 else v[0]) * (1.0 if j & 2 else -1.0) * (u[2] if j & 4 else v[2])
+          for j in range(8)
+        )
+        / (2.0 * half_size[1]),
+        sum(
+          coeffs[j] * (u[0] if j & 1 else v[0]) * (u[1] if j & 2 else v[1]) * (1.0 if j & 4 else -1.0)
+          for j in range(8)
+        )
+        / (2.0 * half_size[2]),
+      ],
+      dtype=np.float32,
+    )
+
+    max_dists = wp.array(
+      [types.MJ_MAXVAL, types.MJ_MAXVAL, expected_int_dist - 0.1, -1.0, types.MJ_MAXVAL, types.MJ_MAXVAL, types.MJ_MAXVAL],
+      dtype=float,
+    )
+    dist_out = wp.full(7, wp.inf, dtype=float)
+    grad_out = wp.full(7, wp.vec3(9.0), dtype=wp.vec3)
+    ref_dist_out = wp.full(7, wp.inf, dtype=float)
+    ref_grad_out = wp.full(7, wp.vec3(9.0), dtype=wp.vec3)
+
+    wp.launch(
+      oct_dist_grad_box_test,
+      dim=7,
+      inputs=[oct_child, oct_aabb, oct_coeff, wp.vec3(*center), wp.vec3(*half_size), pts, max_dists],
+      outputs=[dist_out, grad_out, ref_dist_out, ref_grad_out],
+    )
+
+    dist_np = dist_out.numpy()
+    grad_np = grad_out.numpy()
+    ref_dist_np = ref_dist_out.numpy()
+    ref_grad_np = ref_grad_out.numpy()
+
+    # Interior: matches both analytic trilinear formula and sample_volume_sdf/grad.
+    np.testing.assert_allclose(dist_np[0], expected_int_dist, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(grad_np[0], expected_int_grad, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(dist_np[0], ref_dist_np[0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(grad_np[0], ref_grad_np[0], rtol=1e-6, atol=1e-6)
+
+    # Exterior: matches sample_volume_sdf/grad and finite differences of sample_volume_sdf.
+    np.testing.assert_allclose(dist_np[1], ref_dist_np[1], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(grad_np[1], ref_grad_np[1], rtol=1e-6, atol=1e-6)
+    expected_ext_grad = (ref_dist_np[4:7] - ref_dist_np[1]) / float(h_fd)
+    np.testing.assert_allclose(grad_np[1], expected_ext_grad, rtol=1e-5, atol=1e-5)
+
+    # dist > max_dist early exit: still returns distance, skips gradient (zeros).
+    np.testing.assert_allclose(dist_np[2], ref_dist_np[2], rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(grad_np[2], [0.0, 0.0, 0.0])
+    np.testing.assert_allclose(dist_np[3], ref_dist_np[3], rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(grad_np[3], [0.0, 0.0, 0.0])
 
   def test_sdf_primitive_singularities(self):
     """Ellipsoid origin and box surface/edge/corner SDF helpers match CPU MuJoCo."""
