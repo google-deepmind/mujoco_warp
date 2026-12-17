@@ -478,6 +478,62 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(nsolving.numpy()[0], 0)
     self.assertEqual(overflow.numpy()[0], 0)
 
+  @parameterized.parameters(True, False)
+  def test_unchanged_search_stops_at_line_minimum(self, onchip):
+    """A step that keeps every constraint state ends the solve at the line minimum.
+
+    The first linesearch of this stiff loop closure ends a few ulps short of the Newton step. The
+    remaining step along the unchanged search is rounding noise, not another iteration.
+    """
+    if onchip and not wp.get_device().is_cuda:
+      self.skipTest("The on-chip tier needs CUDA")
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep="2e-4" integrator="implicitfast" ls_iterations="50">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body pos="0.1 0 0">
+            <inertial pos="0 0 0" mass="0.32" diaginertia="8.53333e-05 0.00110933 0.00110933"/>
+            <joint pos="-0.1 0 0"/>
+            <body pos="0.25 0.2 0" quat="0.894427 0 0 0.447214">
+              <inertial pos="0 0 0" mass="0.8" diaginertia="0.000213333 0.0167733 0.0167733"/>
+              <joint pos="-0.25 0 0"/>
+              <body name="rocker" pos="0.09 -0.12 0" quat="0.316228 0 0 -0.948683">
+                <inertial pos="0 0 0" mass="0.64" diaginertia="0.000170667 0.00861867 0.00861867"/>
+                <joint pos="-0.2 0 0"/>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+        <equality>
+          <connect body1="world" body2="rocker" anchor="0.5 0 0" solref="0.001"/>
+        </equality>
+      </mujoco>
+      """,
+      overrides={"opt.run_qacc_smooth": False},
+    )
+    if onchip:
+      self.assertTrue(solver._megakernel_supported(m) and solver._megakernel_onchip(m, d))
+    d.qpos.assign([[5.2635360e-04, -8.6038146e-04, -2.6446942e-06]])
+    d.qvel.assign([[2.631768, -4.3019075, -0.013223471]])
+    d.qacc_warmstart.assign([[13158.857, -21509.562, -66.121124]])
+    d.qfrc_applied.assign([[365.14175, 0.0, 0.0]])
+    with contextlib.ExitStack() as stack:
+      if not onchip:
+        stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+      mjw.forward(m, d)
+
+    self.assertEqual(d.overflow.numpy()[0] & types.OverflowType.LS_ITERATIONS, 0)
+    self.assertEqual(d.solver_niter.numpy()[0], 1)
+    mjd.qpos[:] = d.qpos.numpy()[0]
+    mjd.qvel[:] = d.qvel.numpy()[0]
+    mjd.qacc_warmstart[:] = d.qacc_warmstart.numpy()[0]
+    mjd.qfrc_applied[:] = d.qfrc_applied.numpy()[0]
+    mujoco.mj_forward(mjm, mjd)
+    np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, atol=3e-3)
+
   def test_solve_done_iterations_overflow(self):
     """Newton records overflow when iteration limit reached without convergence."""
     solver_niter = wp.zeros(1, dtype=int)
@@ -1202,7 +1258,8 @@ class SolverTest(parameterized.TestCase):
     d.efc.Ma.fill_(3.0)
     d.qfrc_smooth.fill_(1.0)
     ctx.Jaref.assign(jaref)
-    ctx.alpha.assign(np.array([0.1, 0.5, 0.2, 0.3]))
+    # the step left to the line minimum, grad_scale - alpha for alphas 0.1, 0.5, 0.2, 0.3
+    ctx.ls_remaining.assign(np.array([np.inf, 1.5, 6.8, np.inf]))
     ctx.done.assign(np.array([False, False, True, False]))
     ctx.ls_exhausted.assign(np.array([False, False, False, True]))
     d.qfrc_constraint.fill_(9.0)
@@ -1243,7 +1300,7 @@ class SolverTest(parameterized.TestCase):
         d.njmax,
         ctx.Jaref,
         ctx.ls_exhausted,
-        ctx.alpha,
+        ctx.ls_remaining,
         ctx.done,
       ],
       outputs=[
