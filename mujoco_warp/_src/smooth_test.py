@@ -843,6 +843,124 @@ class SmoothTest(parameterized.TestCase):
 
     _assert_eq(d.cfrc_ext.numpy()[0], mjd.cfrc_ext, "cfrc_ext (contact)")
 
+  @parameterized.parameters(1, 2)
+  def test_rne_postconstraint_flex_contact(self, nworld):
+    """Tests rne_postconstraint skips flex-geom and excluded contacts."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1"/>
+          <body name="ball" pos="0 0 0.09">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+          <flexcomp name="cloth" count="2 2 1" pos="0 0 0.192">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <body name="gapped" pos="1 0 0.15">
+            <freejoint/>
+            <geom size="0.1" gap="0.1"/>
+          </body>
+          <body name="other" pos="-1 0 1">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    ball_id = mjm.body("ball").id
+    gapped_id = mjm.body("gapped").id
+    other_id = mjm.body("other").id
+    # Ensure the unrelated body owns the last geom so negative-index wrapping hits it.
+    self.assertEqual(mjm.geom_bodyid[-1], other_id)
+
+    con_geom = mjd.contact.geom[: mjd.ncon]
+    con_efc = mjd.contact.efc_address[: mjd.ncon]
+    flex_active = [i for i in range(mjd.ncon) if con_efc[i] >= 0 and con_geom[i, 0] >= 0 and con_geom[i, 1] < 0]
+    self.assertNotEmpty(flex_active)
+    flex_frc = np.zeros(6)
+    has_flex_force = False
+    for i in flex_active:
+      mujoco.mj_contactForce(mjm, mjd, i, flex_frc)
+      has_flex_force = has_flex_force or bool(np.any(flex_frc != 0.0))
+    self.assertTrue(has_flex_force)
+
+    # Poison excluded-contact frames to verify early exit before reading contact data.
+    nacon = int(d.nacon.numpy()[0])
+    excluded = np.flatnonzero(d.contact.efc_address.numpy()[:nacon, 0] < 0)
+    self.assertGreater(len(excluded), 0)
+    frame = d.contact.frame.numpy()
+    frame[excluded] = np.nan
+    d.contact.frame.assign(frame)
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd1)
+      mjd1.efc_force[: mjd1.nefc] *= 2.0
+      efc_force = d.efc.force.numpy()
+      efc_force[1] *= 2.0
+      d.efc.force.assign(efc_force)
+      mjds.append(mjd1)
+
+    for arr in (d.cacc, d.cfrc_int, d.cfrc_ext):
+      arr.fill_(wp.inf)
+
+    mjw.rne_postconstraint(m, d)
+
+    cacc = d.cacc.numpy()
+    cfrc_ext = d.cfrc_ext.numpy()
+    cfrc_int = d.cfrc_int.numpy()
+    for w, mjd_w in enumerate(mjds):
+      mujoco.mj_rnePostConstraint(mjm, mjd_w)
+      np.testing.assert_array_equal(cfrc_ext[w, other_id], 0.0)
+      np.testing.assert_array_equal(cfrc_ext[w, gapped_id], 0.0)
+      self.assertTrue(np.any(cfrc_ext[w, ball_id] != 0.0))
+      np.testing.assert_allclose(cacc[w], mjd_w.cacc, rtol=1e-5, atol=1e-5, err_msg=f"cacc world {w}")
+      np.testing.assert_allclose(cfrc_ext[w], mjd_w.cfrc_ext, rtol=1e-5, atol=1e-5, err_msg=f"cfrc_ext world {w}")
+      np.testing.assert_allclose(cfrc_int[w], mjd_w.cfrc_int, rtol=1e-5, atol=1e-5, err_msg=f"cfrc_int world {w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  def test_rne_postconstraint_flex_only_contact(self):
+    """Tests rne_postconstraint skips flex-flex contacts when ngeom is zero."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="a" count="2 2 1">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="b" count="2 2 1" pos="0 0 0.005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(mjm.ngeom, 0)
+    self.assertGreater(mjd.ncon, 0)
+    np.testing.assert_array_equal(mjd.contact.geom[: mjd.ncon], -1)
+    self.assertTrue(np.any(mjd.contact.efc_address[: mjd.ncon] >= 0))
+    self.assertTrue(np.any(mjd.efc_force[: mjd.nefc] != 0.0))
+
+    mujoco.mj_rnePostConstraint(mjm, mjd)
+
+    for arr in (d.cacc, d.cfrc_int, d.cfrc_ext):
+      arr.fill_(wp.inf)
+
+    mjw.rne_postconstraint(m, d)
+
+    np.testing.assert_allclose(d.cacc.numpy()[0], mjd.cacc, rtol=1e-5, atol=1e-5, err_msg="cacc")
+    np.testing.assert_allclose(d.cfrc_ext.numpy()[0], mjd.cfrc_ext, rtol=1e-5, atol=1e-5, err_msg="cfrc_ext")
+    np.testing.assert_allclose(d.cfrc_int.numpy()[0], mjd.cfrc_int, rtol=1e-5, atol=1e-5, err_msg="cfrc_int")
+
   @parameterized.parameters(
     (
       """
