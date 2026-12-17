@@ -513,6 +513,7 @@ def _pool_seed(
   island_nv_in: wp.array2d[int],
   # In:
   nblock: int,
+  large: int,
   group_count_in: wp.array[int],
   group_list_in: wp.array2d[int],
   row2dof_in: wp.array2d[int],
@@ -525,7 +526,8 @@ def _pool_seed(
 ):
   """Each group's block of M in the H pool, with quadratic DOF friction rows' D on the diagonal.
 
-  DOF friction rows have no JTDAJ block (as in _update_gradient_init_h_sparse).
+  DOF friction rows have no JTDAJ block (as in _update_gradient_init_h_sparse). Not the large
+  groups (more than large DOFs): wide kernels seed them (_large_seed_zero, _large_seed_m).
   """
   bid, lane = wp.tid()
   nthread = wp.block_dim()
@@ -537,6 +539,8 @@ def _pool_seed(
       continue
     n = island_nv_in[worldid, g]
     ntile = ntile_in[worldid, g]
+    if _list_class(ntile, n, large) == 4:
+      continue
     tilebase = tilebase_in[worldid, g]
     vbase = vbase_in[worldid, g]
     if ntile == 1:
@@ -1334,6 +1338,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
       d.dof_frictionadr,
       g.group_nv,
       _nblock(d),
+      _large_nv(m),
       ctx.group_count,
       ctx.group_list,
       ctx.row2dof,
@@ -1347,7 +1352,7 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
   )
 
 
-def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
+def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg=None):
   """H = M + J'DJ over the quadratic rows at the start point.
 
   The megakernel adds the contacts in the cone's middle zone of an elliptic model when it factors.
@@ -1417,6 +1422,9 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
     )
 
   _seed_pool(m, d, ctx, g)
+  # the large groups' H: pyramidal cones update it from here on, elliptic ones rebuild it
+  if lg is not None and m.opt.cone == types.ConeType.PYRAMIDAL:
+    _seed_large(m, d, ctx, g, lg)
   sparse_h()
   dense_h()
 
@@ -2273,7 +2281,9 @@ def _launch_megakernel(
   )
 
 
-def _launch_megakernels(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False):
+def _launch_megakernels(
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large | None", rhs: bool = False
+):
   """Runs the groups to convergence, a block each: the wide ones beside those of one tile.
 
   Groups of more than _LARGE_NV DOFs (list 4) are solved by rounds with a multi-block factorization.
@@ -2287,9 +2297,9 @@ def _launch_megakernels(m: types.Model, d: types.Data, ctx: types.IslandContext,
   _launch_megakernel(m, d, ctx, g, False, rhs)
   if stream is not None:
     wp.wait_stream(stream)
-  if _large_nv(m):
+  if lg is not None:
     # after the join: a graph conditional (capture_while) needs the capture without forked work
-    _solve_large(m, d, ctx, g, rhs)
+    _solve_large(m, d, ctx, g, lg, rhs)
 
 
 def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups):
@@ -2341,10 +2351,11 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     _launch_rows(m, d, ctx, g)
   # without iterations only the forces at the start point are needed: no H and no direction
   iterate = m.opt.iterations > 0
+  lg = _large_setup(m, d, ctx, g)
   if iterate:
     # H = M + J'DJ over the quadratic rows, in kernels over all rows and groups
-    _assemble_h(m, d, ctx, g)
-  _launch_megakernels(m, d, ctx, g)
+    _assemble_h(m, d, ctx, g, lg)
+  _launch_megakernels(m, d, ctx, g, lg)
 
   nrow = ctx.qacc.shape[1]
   # warp slots striding over the groups, several per block (full occupancy; no tile operations)
@@ -2772,8 +2783,9 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
     outputs=[ctx.row2dof, ctx.dof2row, ctx.dof_poolrow, ctx.dof_local, ctx.grad.reshape((d.nworld, nrow)), rhs],
   )
   wp.launch(_skip_done, dim=(d.nworld, m.ntree), inputs=[solver_ctx.done], outputs=[ctx.done, ctx.world_done])
-  _assemble_h(m, d, ctx, g)
-  _launch_megakernels(m, d, ctx, g, rhs=True)
+  lg = _large_setup(m, d, ctx, g)
+  _assemble_h(m, d, ctx, g, lg)
+  _launch_megakernels(m, d, ctx, g, lg, rhs=True)
   minv_grad = None
   if solve_m:
     minv_grad = wp.empty((d.nworld, m.nv), dtype=float)
@@ -2803,7 +2815,13 @@ def _large_nv(m: types.Model) -> int:
   world of more than types.H_ONE_TILE_MAX DOFs, pyramidal ones of more than _LARGE_NV, in a launch
   per phase.
   """
-  large = _ONE_TILE_NV if m.opt.cone == types.ConeType.ELLIPTIC else _LARGE_NV
+  if m.opt.cone == types.ConeType.ELLIPTIC:
+    large = _ONE_TILE_NV
+  elif m.opt.iterations > 0:
+    large = _LARGE_NV
+  else:
+    # without iterations, the megakernel finds no direction (pyramidal groups factor blocked)
+    return 0
   return large if m.nv > large else 0
 
 
@@ -2890,6 +2908,7 @@ def _large_init(
   nhead_out: wp.array[int],
   flips_out: wp.array[wp.vec3i],
   factor_mode_out: wp.array[int],
+  factor_out: wp.array[int],
 ):
   """A problem of the factorization per large group: its factor is its block of the U pool."""
   p = wp.tid()
@@ -2902,6 +2921,8 @@ def _large_init(
   if p < group_count_in[4]:
     u = group_list_in[4, p]
   pool_unit_out[p] = u
+  # all are seeded at the start (_seed_large)
+  factor_out[p] = int(u >= 0)
   if u >= 0:
     factor_mode_out[u] = 0
     pool_world_out[p] = u // ntree
@@ -3803,14 +3824,14 @@ def _large_seed_zero(
   ntile = pool_ntile_in[p]
   n = problems.ndof[pool_unit_in[p]]
   row0 = pool_base_in[p] // _TILE
-  for e in range(lane, ntile * ntile * _TILE * _TILE, lanes):
-    t = e // (_TILE * _TILE)
-    ti = t // ntile
-    tj = t % ntile
-    if ti <= tj:
-      r = (e // _TILE) % _TILE
-      c = e % _TILE
-      H_out[w, row0 + t * _TILE + r, c] = wp.where(ti == tj and r == c and ti * _TILE + r >= n, 1.0, 0.0)
+  # the upper tiles packed: tile k = tj * (tj + 1) / 2 + ti, ti <= tj
+  for e in range(lane, ntile * (ntile + 1) // 2 * _TILE * _TILE, lanes):
+    k = e // (_TILE * _TILE)
+    tj = _triangle_row(k)
+    ti = k - tj * (tj + 1) // 2
+    r = (e // _TILE) % _TILE
+    c = e % _TILE
+    H_out[w, row0 + (ti * ntile + tj) * _TILE + r, c] = wp.where(ti == tj and r == c and ti * _TILE + r >= n, 1.0, 0.0)
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -3865,12 +3886,8 @@ def _large_seed_m(
           H_out[worldid, rc[0], rc[1]] += efc_D_in[worldid, efcid]
 
 
-def _rebuild_large_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
-  """The H of the large groups that factorize anew, with the cone contacts' curvature (elliptic).
-
-  As the world solver's H above solver._incremental_elliptic: M, then JTDACJ_sparse over the
-  blocks of the quadratic rows and cone contacts (listed by _large_mark).
-  """
+def _seed_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
+  """H = M (identity on padding) for the large groups that factorize (at a step's start: all)."""
   flat = d.nworld * m.ntree
   n = lg.pool.unit.shape[0]
   lanes = _large_lanes(d)
@@ -3906,6 +3923,15 @@ def _rebuild_large_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g:
     ],
     outputs=[ctx.H],
   )
+
+
+def _rebuild_large_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
+  """The H of the large groups that factorize anew, with the cone contacts' curvature (elliptic).
+
+  As the world solver's H above solver._incremental_elliptic: M, then JTDACJ_sparse over the
+  blocks of the quadratic rows and cone contacts (listed by _large_mark).
+  """
+  _seed_large(m, d, ctx, g, lg)
   max_condim = max(3, int(m.nmaxcondim))
   threads = 1 if not d.qacc.device.is_cuda else JTDAJ_THREADS_PER_GROUP
   kernel = JTDACJ_sparse(types.ConeType.ELLIPTIC, max_condim, threads, _TILE)
@@ -4151,12 +4177,10 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
   wp.launch(_large_round_end, dim=1, outputs=[lg.round])
 
 
-def _solve_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False):
-  """The groups of list 4 by rounds, as the world solver's iterations.
-
-  A round is the world solver's iteration in a launch per phase, ending with the convergence test,
-  which counts the groups that take another.
-  """
+def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups) -> "_Large | None":
+  """The large groups' state and problems for a step, None for models without large groups."""
+  if not _large_nv(m):
+    return None
   flat = d.nworld * m.ntree
   lg = _create_large(m, d, ctx.qacc.shape[1])
   pool = lg.pool
@@ -4171,8 +4195,31 @@ def _solve_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       ctx.ntile.reshape(flat),
       ctx.vbase.reshape(flat),
     ],
-    outputs=[lg.round, lg.active, pool.world, pool.base, pool.ntile, pool.vbase, pool.unit, lg.nhead, lg.flips, lg.factor_mode],
+    outputs=[
+      lg.round,
+      lg.active,
+      pool.world,
+      pool.base,
+      pool.ntile,
+      pool.vbase,
+      pool.unit,
+      lg.nhead,
+      lg.flips,
+      lg.factor_mode,
+      lg.factor,
+    ],
   )
+  return lg
+
+
+def _solve_large(
+  m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large", rhs: bool = False
+):
+  """The groups of list 4 by rounds, as the world solver's iterations.
+
+  A round is the world solver's iteration in a launch per phase, ending with the convergence test,
+  which counts the groups that take another.
+  """
   if rhs:
     _large_round(m, d, ctx, g, lg, rhs)
   elif m.opt.graph_conditional:
