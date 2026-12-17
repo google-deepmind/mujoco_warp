@@ -1117,6 +1117,132 @@ class ConstraintTest(parameterized.TestCase):
       _assert_eq(d.efc.aref.numpy()[0, :n], mjd.efc_aref[:n], "aref")
 
   @parameterized.product(
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    nworld=(1, 2),
+  )
+  def test_equality_welded_body(self, jacobian, nworld):
+    """Connect and weld equalities on offset welded child bodies use each body's invweight0."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable" island="disable"/>
+        </option>
+        <worldbody>
+          <body name="parent1">
+            <freejoint/>
+            <geom size="0.2"/>
+            <body name="child1" pos="0.5 0.2 -0.1">
+              <geom size="0.05"/>
+              <site name="s1" pos="0.1 0 0"/>
+            </body>
+          </body>
+          <body name="parent2" pos="0.8 0 0">
+            <joint axis="0 1 0"/>
+            <geom size="0.2"/>
+            <body name="child2" pos="-0.3 0.2 -0.1">
+              <geom size="0.05"/>
+              <site name="s2" pos="0.1 0 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <equality>
+          <connect body1="child1" body2="child2" anchor="0.1 0 0"/>
+          <connect site1="s1" site2="s2"/>
+          <weld body1="child1" body2="child2" anchor="0.1 0 0"/>
+          <weld site1="s1" site2="s2"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.jacobian": jacobian},
+    )
+    self.assertEqual(m.is_sparse, jacobian == mujoco.mjtJacobian.mjJAC_SPARSE)
+
+    # confirm each welded child has a distinct translational invweight0 from its weld root
+    for name in ("child1", "child2"):
+      bid = mjm.body(name).id
+      weldid = mjm.body_weldid[bid]
+      self.assertNotEqual(bid, weldid)
+      self.assertFalse(np.isclose(mjm.body_invweight0[bid, 0], mjm.body_invweight0[weldid, 0], rtol=1e-2))
+
+    # assign deterministic velocities to exercise Jdotv, and offset world 1 to vary impedance
+    qpos = d.qpos.numpy()
+    qvel = d.qvel.numpy()
+    qvel[0] = [0.1, -0.2, 0.15, 0.3, -0.1, 0.25, 0.4]
+    if nworld == 2:
+      qpos[1, 0] += 0.05
+      qpos[1, 7] += 0.1
+      qvel[1] = -0.5 * qvel[0]
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    mjds = []
+    for w in range(nworld):
+      ref = mjd if w == 0 else mujoco.MjData(mjm)
+      ref.qpos[:] = qpos[w]
+      ref.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, ref)
+      mjds.append(ref)
+
+    mjw.fwd_kinematics(m, d)
+    mjw.com_vel(m, d)
+
+    for arr in (d.ne, d.nefc, d.efc.type, d.efc.id, d.efc.J_rownnz, d.efc.J_rowadr, d.efc.J_colind):
+      arr.fill_(-1)
+    for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos):
+      arr.fill_(wp.inf)
+
+    mjw.make_constraint(m, d)
+
+    ne = d.ne.numpy()
+    nefc_arr = d.nefc.numpy()
+    efc_type = d.efc.type.numpy()
+    efc_id = d.efc.id.numpy()
+    efc_d = d.efc.D.numpy()
+    efc_pos = d.efc.pos.numpy()
+    efc_vel = d.efc.vel.numpy()
+    efc_aref = d.efc.aref.numpy()
+    efc_j = d.efc.J.numpy()
+    efc_rownnz = d.efc.J_rownnz.numpy()
+    efc_rowadr = d.efc.J_rowadr.numpy()
+    efc_colind = d.efc.J_colind.numpy()
+
+    ordered_d = []
+    for w, ref in enumerate(mjds):
+      nefc = ref.nefc
+      self.assertEqual(nefc, 18)
+      self.assertEqual(ne[w], ref.ne)
+      self.assertEqual(nefc_arr[w], nefc)
+
+      # match each equality's contiguous block by id so atomic row allocation order does not matter
+      order = np.concatenate([np.flatnonzero(efc_id[w, :nefc] == eqid) for eqid in range(mjm.neq)])
+      self.assertLen(order, nefc)
+      np.testing.assert_array_equal(efc_id[w, order], ref.efc_id[:nefc])
+      np.testing.assert_array_equal(efc_type[w, order], ref.efc_type[:nefc])
+      np.testing.assert_allclose(efc_d[w, order], ref.efc_D[:nefc], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(efc_pos[w, order], ref.efc_pos[:nefc], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(efc_vel[w, order], ref.efc_vel[:nefc], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(efc_aref[w, order], ref.efc_aref[:nefc], rtol=1e-5, atol=1e-5)
+
+      if m.is_sparse:
+        dtype = ref.efc_J.dtype
+        actual_j = np.zeros((nefc, mjm.nv), dtype=dtype)
+        ref_j = np.zeros((nefc, mjm.nv), dtype=dtype)
+        mujoco.mju_sparse2dense(
+          actual_j, efc_j[w, 0].astype(dtype), efc_rownnz[w, :nefc], efc_rowadr[w, :nefc], efc_colind[w, 0]
+        )
+        mujoco.mju_sparse2dense(ref_j, ref.efc_J, ref.efc_J_rownnz, ref.efc_J_rowadr, ref.efc_J_colind)
+      else:
+        actual_j = efc_j[w, :nefc, : mjm.nv]
+        ref_j = ref.efc_J[: nefc * mjm.nv].reshape((nefc, mjm.nv))
+      np.testing.assert_allclose(actual_j[order], ref_j, rtol=1e-5, atol=1e-5)
+      ordered_d.append(efc_d[w, order])
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(ordered_d[0], ordered_d[1]))
+
+  @parameterized.product(
     cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
     nworld=(1, 2),
     overflow=(True, False),
