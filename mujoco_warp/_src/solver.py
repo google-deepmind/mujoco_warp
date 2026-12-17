@@ -2118,8 +2118,7 @@ def linesearch_iterative_kernel_func(
     if tid == 0:
       ctx_improvement_out[worldid] = improvement
       ctx_alpha_out[worldid] = alpha
-      if wp.static(not ISLAND):
-        ctx_ls_remaining_out[worldid] = remaining
+      ctx_ls_remaining_out[worldid] = remaining
       if wp.static(ISLAND):
         # an iteration; the change flags are read by now, for the island megakernel to set at the
         # new point; the gradient is grad_scale times the stored one while the states hold
@@ -2127,7 +2126,6 @@ def linesearch_iterative_kernel_func(
         problems.changed[worldid] = False
         # a step that is rounding noise counts as a change, as ls_exhausted for a world
         problems.state_changed[worldid] = wp.abs(alpha) < noise_floor
-        problems.grad_scale[worldid] = remaining
       if wp.static(INCREMENTAL and not ISLAND):
         ctx_ls_exhausted_out[worldid] = wp.abs(alpha) < noise_floor
       if not ls_converged:
