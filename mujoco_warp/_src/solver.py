@@ -10987,24 +10987,23 @@ def solve_megakernel_onchip(
         if row0 + c < row_end:
           nnz[c] = efc_J_rownnz_in[worldid, grow0 + row0 + c]
           adr[c] = efc_J_rowadr_in[worldid, grow0 + row0 + c] + tid
+      for c in range(wp.static(STAGE)):
+        if tid < nnz[c]:
+          col[c] = efc_J_colind_in[worldid, 0, adr[c]]
+      if wp.static(ISLAND):
+        for c in range(wp.static(STAGE)):
+          if col[c] >= 0:
+            col[c] = group_col(dof2row_in, worldid, dof0, ndof, col[c])
+      for c in range(wp.static(STAGE)):
+        if col[c] >= 0:
+          copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
       if wp.static(SLEEP):
         # (with the nonzeros on sleeping trees' dofs a row can have more entries than threads)
         for c in range(wp.static(STAGE)):
-          for e in range(tid, nnz[c], wp.static(BLOCK)):
-            colc = group_col(dof2row_in, worldid, dof0, ndof, efc_J_colind_in[worldid, 0, adr[c] - tid + e])
-            if colc >= 0:
-              copy_async(sf, dst + c * wp.static(TSP) + colc, efc_J_in, worldid, 0, adr[c] - tid + e)
-      else:
-        for c in range(wp.static(STAGE)):
-          if tid < nnz[c]:
-            col[c] = efc_J_colind_in[worldid, 0, adr[c]]
-        if wp.static(ISLAND):
-          for c in range(wp.static(STAGE)):
-            if col[c] >= 0:
-              col[c] = group_col(dof2row_in, worldid, dof0, ndof, col[c])
-        for c in range(wp.static(STAGE)):
-          if col[c] >= 0:
-            copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
+          for e in range(tid + wp.static(BLOCK), nnz[c], wp.static(BLOCK)):
+            more = group_col(dof2row_in, worldid, dof0, ndof, efc_J_colind_in[worldid, 0, adr[c] - tid + e])
+            if more >= 0:
+              copy_async(sf, dst + c * wp.static(TSP) + more, efc_J_in, worldid, 0, adr[c] - tid + e)
     else:
       request_rows(
         efc_J_rownnz_in,

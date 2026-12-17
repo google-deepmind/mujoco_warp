@@ -63,7 +63,10 @@ def _prefill(d):
 
 
 def _sleep_chains(equality: str) -> str:
-  """A sphere on a plane and three chains of 12, 15 and 15 DOFs in the air, tied by equality."""
+  """A sphere on a plane and three chains of 12, 15 and 21 DOFs in the air, tied by equality.
+
+  The last chain (q0 to b) is the one the tests put to sleep: a row lists its DOFs first.
+  """
   # (soft equalities: stiff ones leave the float32 solvers 1e-3 apart)
   return f"""
     <mujoco>
@@ -116,9 +119,17 @@ def _sleep_chains(equality: str) -> str:
             <body name="q2" pos=".2 0 0">
               <joint type="ball"/>
               <geom size=".05"/>
-              <body name="b" pos=".2 0 0">
+              <body name="q3" pos=".2 0 0">
                 <joint type="ball"/>
                 <geom size=".05"/>
+                <body name="q4" pos=".2 0 0">
+                  <joint type="ball"/>
+                  <geom size=".05"/>
+                  <body name="b" pos=".2 0 0">
+                    <joint type="ball"/>
+                    <geom size=".05"/>
+                  </body>
+                </body>
               </body>
             </body>
           </body>
@@ -1496,10 +1507,10 @@ class IslandSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
   @parameterized.parameters(
-    (True, None, False, ConeType.PYRAMIDAL, False),
+    (True, None, False, ConeType.PYRAMIDAL, True),
     (True, 4096, True, ConeType.PYRAMIDAL, False),
     (False, None, True, ConeType.PYRAMIDAL, False),
-    (False, 4096, False, ConeType.PYRAMIDAL, False),
+    (False, 4096, False, ConeType.PYRAMIDAL, True),
     (True, None, True, ConeType.ELLIPTIC, False),
     (True, 2048, False, ConeType.ELLIPTIC, True),
   )
@@ -1513,8 +1524,8 @@ class IslandSolverTest(parameterized.TestCase):
     global memory.
     one_block: one block solves every group of a kernel, one after the other, and the worlds'
     Jacobians start off a 16-byte boundary.
-    graph: the solve on-chip is a captured graph, in which the megakernels run beside the on-chip
-    kernels on a second stream.
+    graph: the solve on-chip is a captured graph, in which the megakernels and the on-chip
+    kernels run beside each other, a stream each.
     """
     elliptic = cone == ConeType.ELLIPTIC
     mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
@@ -1938,8 +1949,8 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_dense_rows_budget_sleep(self):
     """The dense rows' budget counts the sleeping trees' columns of the rows staying sparse."""
-    # the sphere's contact rows can be dense; the 27-DOF group of the first two chains, welded to
-    # the sleeping third one, is wider than the dense rows and has nonzeros on the third chain
+    # the sphere's contact rows can be dense; the 27-DOF group of the two awake chains, welded to
+    # the sleeping one, is wider than the dense rows and has nonzeros on the sleeping chain
     mjm = mujoco.MjModel.from_xml_string(
       _sleep_chains("""
           <weld body1="a1" body2="a2"/>
@@ -1972,16 +1983,17 @@ class IslandSolverTest(parameterized.TestCase):
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
   def test_onchip_groups_sleep_rows(self):
     """Rows with a sleeping tree's DOFs that are staged solve as on the megakernel."""
-    # the two awake chains have 39 rows, 33 of them with nonzeros on the sleeping third chain
+    # the two awake chains have 39 rows, 33 of them between their tips and the sleeping chain's: a
+    # row lists the sleeping chain's 21 DOFs first, so the last entries of the awake chain are past
+    # the block's 32 threads; at most 32 rows are held, the others pass through the staging buffers
     mjm = mujoco.MjModel.from_xml_string(
       _sleep_chains("""
           <weld body1="a1" body2="a2"/>
-          <weld body1="p0" body2="q0"/>
-          <weld body1="p1" body2="q1"/>
-          <weld body1="p2" body2="q2"/>
           <weld body1="a2" body2="b"/>
-          <connect body1="r0" body2="q0" anchor="0 0 0"/>
-          <connect body1="r1" body2="q1" anchor="0 0 0"/>
+          <weld body1="a2" body2="b"/>
+          <weld body1="a2" body2="b"/>
+          <weld body1="a2" body2="b"/>
+          <weld body1="a2" body2="b"/>
           <connect body1="a1" body2="b" anchor="0 0 0"/>
       """)
     )
@@ -2012,7 +2024,7 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertEqual(d.tree_awake.numpy()[0, 3], 0)
     self.assertEqual(int(g.group_nv.numpy()[0].max()), 27)
     self.assertGreater(int(g.group_nefc.numpy()[0].max()), nr)
-    self.assertGreater(int(d.efc.J_rownnz.numpy()[0, : d.nefc.numpy()[0]].max()), 27)
+    self.assertGreater(int(d.efc.J_rownnz.numpy()[0, : d.nefc.numpy()[0]].max()), island_solver._TILE)
     np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-4)
 
   def test_speculative_contacts(self):
