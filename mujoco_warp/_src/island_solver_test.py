@@ -1661,7 +1661,7 @@ class IslandSolverTest(parameterized.TestCase):
     """
     if not multiblock:
       # a block per group, as the world solver's for many worlds
-      self.enterContext(mock.patch.object(solver, "CHOLESKY_MULTIBLOCK_MAX_NWORLD", 0))
+      self.enterContext(mock.patch.object(solver, "_CHOLESKY_MULTIBLOCK_MAX_NWORLD", 0))
     elliptic = cone == ConeType.ELLIPTIC
     mjm, mjd, m, _ = _fixture(cone=cone)
     qpos, qvel = _world_states(mjm, mjd)

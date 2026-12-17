@@ -55,7 +55,7 @@ _SPARSE_BLOCK_CHOLESKY_DIM = types.SPARSE_BLOCK_CHOLESKY_DIM
 # Threadblocks per launch of the multi-block sparse-tile Cholesky, shared by the worlds.
 _CHOLESKY_MULTIBLOCK_THREADBLOCKS = 1024
 # more worlds take a threadblock each for the sparse-tile Cholesky
-CHOLESKY_MULTIBLOCK_MAX_NWORLD = 512
+_CHOLESKY_MULTIBLOCK_MAX_NWORLD = 512
 
 
 def _use_h_perm(m: types.Model) -> bool:
@@ -86,7 +86,7 @@ def _use_multiblock_cholesky(m: types.Model, d: types.Data) -> bool:
     m.nv > _SPARSE_BLOCK_CHOLESKY_DIM
     and not m.M_tile_full
     and m.M_tile_size == types.TILE_SIZE_CHOLESKY_LARGE
-    and d.nworld <= CHOLESKY_MULTIBLOCK_MAX_NWORLD
+    and d.nworld <= _CHOLESKY_MULTIBLOCK_MAX_NWORLD
   )
 
 

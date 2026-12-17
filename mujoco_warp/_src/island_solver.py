@@ -19,9 +19,11 @@ store their Jacobian as dense rows (group-local columns); other groups keep spar
 DOFs are gathered into tile-aligned rows, and its inertia and Hessian are dense blocks of
 _TILE x _TILE tiles in a per-world pool, solved by a block of the group megakernels. Where
 _onchip_groups allows, the groups of up to _ONE_TILE_NV DOFs are instead solved from the Jacobian
-by solver.solve_megakernel_onchip, in registers and shared memory. Every island is solved with
-its own step size and convergence test, as MuJoCo's island solver does. Kernels run over the work
-that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
+by solver.solve_megakernel_onchip, in registers and shared memory. The groups of more DOFs than
+the world solver's megakernel takes (_large_nv) are solved as the world solver solves a world: a
+launch per phase, its kernels taking the groups as problems (solver.PoolProblems). Every island is
+solved with its own step size and convergence test, as MuJoCo's island solver does. Kernels run
+over the work that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
 """
 
 import dataclasses
@@ -3407,7 +3409,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     outputs=[lg.row_mask, lg.is_diag, lg.col_list, lg.col_cnt],
   )
   # as the world solver: a block per problem for many worlds (solver._use_multiblock_cholesky)
-  if d.nworld > solver.CHOLESKY_MULTIBLOCK_MAX_NWORLD:
+  if d.nworld > solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD:
     if m.opt.cone == types.ConeType.ELLIPTIC:
       # factorized in every round, as the world solver's elliptic H
       kernel = solver._update_gradient_cholesky_blocked_sparse_tiles(_TILE, nt * _TILE, nt * _TILE, True, True)
