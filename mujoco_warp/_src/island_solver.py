@@ -2360,7 +2360,7 @@ def _launch_megakernels(
   """Runs the groups to convergence, a block each: the wide ones beside those of one tile.
 
   onchip: the groups it names (see _onchip_groups) in kernels with their state on-chip; the
-  megakernels are left with the others.
+  megakernels are left with the others, and with _ONCHIP_DENSE both run beside the on-chip kernel.
   """
   stream = None
   wide = m.nv > (_ONE_TILE_NV if onchip == _ONCHIP_ALL else _TILE)

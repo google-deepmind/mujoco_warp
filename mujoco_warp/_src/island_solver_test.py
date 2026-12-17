@@ -1641,7 +1641,11 @@ class IslandSolverTest(parameterized.TestCase):
         if not onchip:
           stack.enter_context(_megakernel_groups())
         _, nrv = solver.onchip_row_budget(island.dense_width(m), island_solver._TILE, d.njmax, True)
+        kind = stack.enter_context(
+          mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind)
+        )
         mjw.forward(m, d)
+      self.assertEqual([call.args[4:] for call in kind.call_args_list], [(island.dense_width(m), False)] if onchip else [])
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.solver_niter.numpy()))
     # groups past the first have contacts in the cone's middle zone among the rows not held
     nefc = d.nefc.numpy()[0]
