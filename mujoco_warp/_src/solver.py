@@ -10601,6 +10601,7 @@ def solve_megakernel_onchip(
   warmstart: bool,
   run_qacc_smooth: bool,
   groups: bool = False,
+  arch: int = 0,
 ):
   """The Newton solve of a world in one block, with its state on-chip.
 
@@ -10608,6 +10609,8 @@ def solve_megakernel_onchip(
   dense rows, or with sparse rows if is_sparse (nv is at most 32, or up to 48 for the groups of
   33 to 48 dofs). A group's dofs and rows are a range of the island solver's dof rows and of the
   world's rows, and the dofs past its own are padding.
+  arch: the device's compute capability (wp.Device.arch), which the bound of a world's kernel
+  of two warps depends on.
   """
   # (a group's rows are offset on the pyramidal paths only, and a group has rows)
   if groups and (elliptic or run_qacc_smooth):
@@ -10626,12 +10629,12 @@ def solve_megakernel_onchip(
   if nv <= _ONCHIP_BOUND_MAX_DOFS and not elliptic:
     threads_per_sm = 512
   elif nv > 32:
-    # two warps: 5 blocks per SM (unbounded, the compiler takes registers that leave room for 4)
-    threads_per_sm = 320
-    if groups:
-      # a group's kernel has the rows of the largest group, of up to 48 dofs: with 4 blocks per
-      # SM they stay in registers on sm_90 and older too
-      threads_per_sm = 256
+    # two warps: 4 blocks per SM, which keeps the kernel in registers
+    threads_per_sm = 256
+    if arch >= 100 and not groups:
+      # 5 blocks: sm_100 and newer fit a world's kernel into the registers that leaves, with
+      # little spilled (measured: 56 bytes per thread, 300 and more on sm_90 and older)
+      threads_per_sm = 320
   NR = nr_shared  # rows whose Jacobian row is held in shared memory
   NRV = nr_values  # rows whose values are, NR or more
   IS_SPARSE = is_sparse
@@ -12000,6 +12003,8 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       int(m.opt.warn_overflow),
       warmstart,
       run_qacc_smooth,
+      False,
+      d.qacc.device.arch,
     ),
     dim=d.nworld,
     inputs=[
