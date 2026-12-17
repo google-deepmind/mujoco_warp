@@ -3532,6 +3532,9 @@ class SolverTest(parameterized.TestCase):
     _world_solver(m)
     self.assertGreater(m.nv, types.H_ONE_TILE_MAX)
     self.assertTrue(solver._incremental_elliptic(m))
+    # deterministic atomics keep the rebuild
+    m_det = dataclasses.replace(m, opt=dataclasses.replace(m.opt, deterministic=types.DeterminismType.ATOMICS))
+    self.assertFalse(solver._incremental_elliptic(m_det))
 
     # world 0 slides (contacts in the cone's middle zone), world 1 rests, world 2 has boxes rising
     qvel = np.zeros((3, m.nv))
