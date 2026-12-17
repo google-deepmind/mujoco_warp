@@ -837,11 +837,9 @@ class CollisionTest(parameterized.TestCase):
 
     # Match the production pure BOX-BOX cache key to reuse the already-compiled kernel.
     block_dim = types.BlockDim().convex_ccd
-    geomgeomid = upper_trid_index(len(GeomType), GeomType.BOX.value, GeomType.BOX.value)
     warn_overflow = int(types.OverflowType.ALL)
-    kernel = collision_convex.ccd_kernel_builder(
-      35, 16, True, block_dim, warn_overflow, ((GeomType.BOX.value, GeomType.BOX.value, geomgeomid),), False
-    )
+    box = GeomType.BOX.value
+    kernel = collision_convex.ccd_kernel_builder(box, box, 35, 16, True, block_dim, warn_overflow, False, False)
     collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
@@ -1592,11 +1590,10 @@ class CollisionTest(parameterized.TestCase):
     """Tests that compile-time enable_extrema=False avoids local-memory spill in ccd_kernel."""
     dev = wp.get_device()
     block_dim = types.BlockDim().convex_ccd
-    geomgeomid = upper_trid_index(len(GeomType), GeomType.MESH.value, GeomType.MESH.value)
+    mesh = GeomType.MESH.value
     warn_overflow = int(types.OverflowType.ALL)
-    pair_types = ((GeomType.MESH.value, GeomType.MESH.value, geomgeomid),)
-    k_off = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, warn_overflow, pair_types, False, False)
-    k_on = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, warn_overflow, pair_types, False, True)
+    k_off = collision_convex.ccd_kernel_builder(mesh, mesh, 35, 35, True, block_dim, warn_overflow, False, False)
+    k_on = collision_convex.ccd_kernel_builder(mesh, mesh, 35, 35, True, block_dim, warn_overflow, False, True)
     p_off = wp.get_cuda_kernel_properties(k_off, dev, block_dim=block_dim)
     p_on = wp.get_cuda_kernel_properties(k_on, dev, block_dim=block_dim)
     if dev.arch < 100:
@@ -4412,7 +4409,7 @@ class CollisionTest(parameterized.TestCase):
 
   @classmethod
   def _packed_ccd_xml(cls) -> str:
-    # Exercises three convex CCD paths in one packed launch:
+    # Exercises three convex CCD paths in one packed pass:
     # - geom 0 (box) vs geom 1 (mesh): aligned penetrating EPA + multiccd
     # - geom 2 (sphere) vs geom 1 (mesh): shallow non-EPA Stage 1 direct write
     # - geom 0 (box) vs geom 3 (box): shallow within-margin non-EPA multiccd
@@ -4487,9 +4484,9 @@ class CollisionTest(parameterized.TestCase):
     else:
       self.assertIsNone(ctx.packed_candidate_indices)
     if split:
-      self.assertIsNotNone(ctx.nepa)
+      self.assertIsNotNone(ctx.epa_collisionid)
     else:
-      self.assertIsNone(ctx.nepa)
+      self.assertIsNone(ctx.epa_collisionid)
 
   def _assert_contacts_match_cpu(self, mjm, qpos_batch, contacts, rtol=1e-4, atol=1e-4, exclude_geom: int = -1):
     mjd = mujoco.MjData(mjm)
@@ -4550,7 +4547,11 @@ class CollisionTest(parameterized.TestCase):
     self.assertFalse(np.any(d.overflow.numpy()))
     if is_split:
       # box-mesh (EPA) + box-box (shallow multiccd) enqueue; sphere-mesh writes in Stage 1.
-      self.assertEqual(int(ctx.nepa.numpy()[0]), 2 * nworld)
+      nccd = ctx.nccd.numpy()
+      n = len(GeomType)
+      self.assertEqual(int(nccd[upper_trid_index(n, GeomType.BOX.value, GeomType.BOX.value)]), nworld)
+      self.assertEqual(int(nccd[upper_trid_index(n, GeomType.BOX.value, GeomType.MESH.value)]), nworld)
+      self.assertEqual(int(nccd.sum()), 2 * nworld)
     for w in range(nworld):
       pairs = {tuple(row) for row in first[2][first[1] == w]}
       self.assertEqual(pairs, {(0, 1), (2, 1), (0, 3)})
@@ -4595,14 +4596,19 @@ class CollisionTest(parameterized.TestCase):
     for idx in (3, 4, 5):
       np.testing.assert_allclose(captured[idx], first[idx], rtol=1e-6, atol=1e-6)
 
-  @parameterized.parameters((32, 2, False), (32, 0, False), (256, 2, True), (256, 0, True))
+  @parameterized.parameters((32, 2, False), (32, 1, False), (32, 0, False), (256, 2, True), (256, 1, True), (256, 0, True))
   def test_convex_ccd_overflow(self, naconmax, naccdmax, is_split):
-    """Packed 1-stage and 2-stage split CCD report CCD overflow and preserve Stage 1 writes."""
+    """Packed 1-stage and 2-stage CCD enforce per-pair-type naccdmax and keep Stage 1 writes."""
     mjm, mjd, m, _ = test_data.fixture(xml=self._packed_ccd_xml(), nworld=2)
     d = mjw.put_data(mjm, mjd, nworld=2, naconmax=naconmax, naccdmax=naccdmax)
     ctx = prepare_collision_context(m, d)
     self._assert_ccd_ctx(ctx, packed=True, split=is_split)
     contacts = self._run_warp_collision(m, d, ctx)
+    if naccdmax == 2:
+      # 4 total EPA/multiccd pairs (2 box-box + 2 box-mesh) fit in 2 slots per pair type.
+      self.assertFalse(np.any(d.overflow.numpy()))
+      self._assert_contacts_match_cpu(mjm, d.qpos.numpy(), contacts)
+      return
     self.assertTrue(np.any(d.overflow.numpy() & int(mjw.OverflowType.CCD)))
     if naccdmax == 0:
       # Stage 1 direct sphere-mesh contacts still write even when Stage 2 / EPA overflows.
@@ -4610,6 +4616,89 @@ class CollisionTest(parameterized.TestCase):
       for w in range(2):
         pairs = {tuple(row) for row in contacts[2][contacts[1] == w]}
         self.assertEqual(pairs, {(2, 1)})
+
+  def test_scatter_convex_pairs_bit_bounds(self):
+    """Bucket packing handles boundary uint64 bits (0 and 63) and ignores buckets >= 64."""
+    n = len(GeomType)
+    by_bucket = {upper_trid_index(n, i, j): (i, j) for i in range(n) for j in range(i, n)}
+    mid = upper_trid_index(n, GeomType.BOX.value, GeomType.MESH.value)
+    active = (0, mid, 63)
+    pattern = [0, mid, 63, 1, 64, 65]
+    # Exceed _PACK_BLOCK_DIM (256) with a partial trailing block to exercise cross-block atomics.
+    ncand = 600
+    cand_buckets = [pattern[i % len(pattern)] for i in range(ncand)]
+    candidates_np = np.array([by_bucket[b] for b in cand_buckets], dtype=np.int32)
+
+    device = wp.get_device()
+    block_dim = 1 if device.is_cpu else collision_convex._PACK_BLOCK_DIM
+    num_blocks = (ncand + block_dim - 1) // block_dim
+    eligible = wp.uint64(sum(1 << b for b in active))
+
+    geom_type = wp.array(np.arange(n, dtype=np.int32), dtype=int)
+    ncollision = wp.array(np.array([ncand], dtype=np.int32), dtype=int)
+    candidates = wp.array(candidates_np, dtype=wp.vec2i)
+    bucket_offsets = wp.zeros(collision_convex._PAIR_TYPE_COUNT + 1, dtype=int)
+    packed = wp.full(ncand, -1, dtype=int)
+
+    wp.launch_tiled(
+      collision_convex._count_convex_pairs,
+      dim=num_blocks,
+      inputs=[geom_type, ncollision, candidates, eligible],
+      outputs=[bucket_offsets],
+      block_dim=block_dim,
+    )
+    wp.launch(collision_convex._convex_bucket_offsets, dim=1, outputs=[bucket_offsets])
+    wp.launch_tiled(
+      collision_convex._scatter_convex_pairs,
+      dim=num_blocks,
+      inputs=[geom_type, ncollision, candidates, eligible],
+      outputs=[bucket_offsets, packed],
+      block_dim=block_dim,
+    )
+
+    offsets = bucket_offsets.numpy()
+    packed_np = packed.numpy()
+    for b in range(collision_convex._PAIR_TYPE_COUNT):
+      got = sorted(packed_np[offsets[b] : offsets[b + 1]].tolist())
+      expected = [i for i, cb in enumerate(cand_buckets) if b in active and cb == b]
+      self.assertEqual(got, expected)
+
+  @parameterized.parameters(16, 128)
+  def test_convex_ccd_many_pair_types(self, nconmax):
+    """Models with >3 active convex pair types use packed and 2-stage split CCD and match CPU."""
+    # Active convex CCD pair types: BOX-BOX, BOX-MESH, SPHERE-MESH, CAPSULE-MESH (4 > 3).
+    mjm, _, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        """
+          <geom type="box" size=".2 .2 .2"/>
+          <body pos="-.38 0 0">
+            <freejoint/>
+            <geom type="mesh" mesh="hull"/>
+          </body>
+          <body pos="-.75 0 0">
+            <freejoint/>
+            <geom size=".2"/>
+          </body>
+          <body pos="-.38 0 .35">
+            <freejoint/>
+            <geom type="capsule" size=".1 .1"/>
+          </body>
+          <body pos=".38 0 0">
+            <freejoint/>
+            <geom type="box" size=".2 .2 .2"/>
+          </body>
+        """,
+        include_hull=True,
+      ),
+      nworld=1,
+      nconmax=nconmax,
+    )
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=(nconmax == 128))
+    contacts = self._run_warp_collision(m, d, ctx)
+    self.assertFalse(np.any(d.overflow.numpy()))
+    self.assertEqual(int(np.count_nonzero(np.diff(ctx.bucket_offsets.numpy()))), 4)
+    self._assert_contacts_match_cpu(mjm, d.qpos.numpy(), contacts)
 
   @parameterized.parameters(1, 2)
   def test_convex_ccd_unpacked_split(self, nworld):
@@ -4644,7 +4733,7 @@ class CollisionTest(parameterized.TestCase):
   @parameterized.parameters(16, 128)
   def test_convex_ccd_multiblock_and_scratch_reuse(self, nconmax):
     """Multi-block packed buckets and per-thread scratch row reuse match CPU."""
-    nworld = 70
+    nworld = 90
     mjm, _, m, d = test_data.fixture(xml=self._packed_ccd_xml(), nworld=nworld, nconmax=nconmax)
     qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
     qpos[:, 0] -= np.linspace(0.0, 0.02, nworld, dtype=np.float32)
@@ -4653,8 +4742,9 @@ class CollisionTest(parameterized.TestCase):
     self._assert_ccd_ctx(ctx, packed=True, split=(nconmax == 128))
     contacts = self._run_warp_collision(m, d, ctx, qpos)
     self.assertFalse(np.any(d.overflow.numpy()))
-    block_counts = np.diff(ctx.bucket_block_offsets.numpy())
-    self.assertGreaterEqual(int(block_counts.max()), 2)
+    self.assertGreater(int(d.ncollision.numpy()[0]), collision_convex._PACK_BLOCK_DIM)
+    bucket_counts = np.diff(ctx.bucket_offsets.numpy())
+    self.assertGreater(int(bucket_counts.max()), m.block_dim.convex_ccd)
 
     self._assert_contacts_match_cpu(mjm, qpos, contacts)
 
