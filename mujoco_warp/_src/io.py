@@ -548,6 +548,9 @@ def _get_efm_data(
   mjm_tmp.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
   mjm_tmp.opt.noslip_iterations = 0
   mjm_tmp.opt.enableflags &= ~(int(mujoco.mjtEnableBit.mjENBL_SLEEP) | int(mujoco.mjtEnableBit.mjENBL_IPC))
+  # TODO(team): remove hasattr guard once mujoco >= 4.1.1 is required.
+  if hasattr(mjm_tmp, "flex_ipc") and mjm_tmp.nflex > 0:
+    mjm_tmp.flex_ipc[:] = 0
   mjm_tmp.opt.disableflags &= ~(
     int(mujoco.mjtDisableBit.mjDSBL_ISLAND) | int(mujoco.mjtDisableBit.mjDSBL_SPRING) | int(mujoco.mjtDisableBit.mjDSBL_DAMPER)
   )
@@ -1004,6 +1007,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     raise NotImplementedError("Contact sensor linvel and angvel not supported for models with flexes.")
 
   if mjm.nflex > 0:
+    # TODO(team): support per-flex IPC and remove hasattr guard once mujoco >= 4.1.1 is required.
+    if hasattr(mjm, "flex_ipc") and np.any(mjm.flex_ipc != 0):
+      raise NotImplementedError("IPC flex contact (flex_ipc) is not supported.")
     for fi in range(mjm.nflex):
       if abs(mjm.flex_interp[fi]) == 2:
         raise NotImplementedError("Quadratic flex interpolation (dof=quadratic) is not supported.")
@@ -1275,8 +1281,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     mjm.nflex > 0 and np.any((mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0))
   )
   m.has_flex_flex_collide = sum(1 for f in range(mjm.nflex) if mjm.flex_bvhadr[f] >= 0) >= 2
+  # Precompute flex contact compatibility to skip heavy JIT kernels when no pair can collide.
   if mjm.nflex > 0 and mjm.ngeom > 0:
+    flex_geom_compat = (
+      (mjm.geom_contype[:, None] & mjm.flex_conaffinity[None, :]) | (mjm.geom_conaffinity[:, None] & mjm.flex_contype[None, :])
+    ) != 0
+    m.has_flex_geom_contact = bool(np.any(flex_geom_compat))
     is_plane = mjm.geom_type == mujoco.mjtGeom.mjGEOM_PLANE
+    # Keep in sync with _flex_narrowphase_elem_detect and MJ_FLEX_COLLISION_TABLE (non-plane).
     is_elem_geom = np.isin(
       mjm.geom_type,
       (
@@ -1288,11 +1300,21 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
         mujoco.mjtGeom.mjGEOM_MESH,
       ),
     )
+    m.has_flex_elem_geom_contact = bool(np.any(flex_geom_compat[is_elem_geom]))
     m.flex_plane_id = np.nonzero(is_plane)[0].astype(np.int32)
     m.flex_geom_id = np.nonzero(is_elem_geom)[0].astype(np.int32)
   else:
+    m.has_flex_geom_contact = False
+    m.has_flex_elem_geom_contact = False
     m.flex_plane_id = np.zeros(0, dtype=np.int32)
     m.flex_geom_id = np.zeros(0, dtype=np.int32)
+  if mjm.nflex > 1:
+    flex_flex_compat = (
+      (mjm.flex_contype[:, None] & mjm.flex_conaffinity[None, :]) | (mjm.flex_conaffinity[:, None] & mjm.flex_contype[None, :])
+    ) != 0
+    m.has_flex_flex_contact = bool(np.any(np.triu(flex_flex_compat, k=1)))
+  else:
+    m.has_flex_flex_contact = False
   m.has_flex_elasticity = any(
     mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0 for f in range(mjm.nflex)
   )
@@ -1391,6 +1413,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_1d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 1))
   m.has_2d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 2))
   m.has_3d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 3))
+  flex_reducible = (mjm.flex_rigid != 0) | (mjm.flex_interp != 0) if mjm.nflex > 0 else np.zeros(0, dtype=bool)
+  m.has_reducible_flex = bool(np.any(flex_reducible))
+  m.has_reducible_flex_pair = bool(
+    np.sum(flex_reducible) >= 2
+    or np.any(
+      flex_reducible & (mjm.flex_rigid == 0) & (mjm.flex_selfcollide != 0) & ((mjm.flex_contype & mjm.flex_conaffinity) != 0)
+    )
+  )
   m.max_flex_dim = int(np.max(mjm.flex_dim)) if mjm.nflex > 0 else 0
   hull_verts = sorted(
     int(mjm.mesh_graph[mjm.mesh_graphadr[i]])
@@ -1976,6 +2006,27 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.qLD_fused_level_adr = level_adr
   m.qLD_fused_pair_adr = pair_adr
   m.qLD_fused_pairs = np.array(pairs, dtype=np.int32).reshape(-1, 2)
+  # All sparse trees share one compiled shared-memory kernel sized to (max_c, max_dof).
+  # If any sparse tree exceeds the budget or is a thin chain (mean DOFs per level below
+  # SMEM_LDL_MIN_MEAN_WIDTH), all sparse trees fall back to _factor_i_sparse + _solve_LD_sparse.
+  qLD_fused_max_c = 0
+  qLD_fused_max_dof = 0
+  if sparse_blocks and all(
+    int(pair_adr[level_adr[b] + 1] - pair_adr[level_adr[b]]) == 1
+    and int(m.dof_subtreenum[start]) == size
+    and size >= types.SMEM_LDL_MIN_MEAN_WIDTH * max(1, int(level_adr[b + 1] - level_adr[b] - 1))
+    for b, (start, size) in enumerate(sparse_blocks)
+  ):
+    for start, size in sparse_blocks:
+      last = start + size - 1
+      size_c = int(mjm.M_rowadr[last] + mjm.M_rownnz[last] - mjm.M_rowadr[start])
+      qLD_fused_max_c = max(qLD_fused_max_c, size_c)
+      qLD_fused_max_dof = max(qLD_fused_max_dof, int(size))
+  if qLD_fused_max_c + 2 * qLD_fused_max_dof > types.SMEM_LDL_MAX_FLOATS:
+    qLD_fused_max_c = 0
+    qLD_fused_max_dof = 0
+  m.qLD_fused_max_c = qLD_fused_max_c
+  m.qLD_fused_max_dof = qLD_fused_max_dof
   # Match block width to the average number of factor entries per dependency level.
   nlevel = max(1, len(pair_adr) - len(sparse_blocks))
   mean_width = max(1, (len(pairs) + nlevel - 1) // nlevel)
@@ -4479,14 +4530,9 @@ def get_data_into(
   result.contact.efc_address[:ncon] = contact_efc_address_ordered[:ncon]
 
   result.M[:] = d.M.numpy()[world_id]
-  _lay = m_block_layout(mjm)
-  if _lay["scalar_tiles"] or _lay["gather_tiles"]:
-    # Block factors do not use MuJoCo's LDL representation.
-    if not np.all(result.M == 0):
-      mujoco.mj_factorM(mjm, result)
-  else:
-    # Pure sparse: qLD is exactly MuJoCo's nC LDL factor.
-    result.qLD[:] = d.qLD.numpy()[world_id]
+  # d.qLD is packed for block layouts and not stored by factor_solve_i(store_factor=False).
+  if not np.all(result.M == 0):
+    mujoco.mj_factorM(mjm, result)
 
   if nefc > 0:
     if is_sparse(mjm):
