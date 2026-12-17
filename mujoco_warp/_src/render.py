@@ -598,8 +598,16 @@ def _make_cast_ray(
   """Build closest-hit or shadow-ray traversal specialized to the scene and backend."""
   ray_primitive = make_ray_primitive(geom_ray_types)
   # Extract scalar fields so cast_ray's closure does not retain OptixScene.
-  optix_extent, optix_grid, optix_planes, has_optix_flexes = (
-    (optix.extent, optix.grid, optix.planes, len(optix.flexes) > 0) if optix is not None else (0.0, 0, (), False)
+  optix_extent, optix_grid, optix_planes, has_optix_flexes, use_optix_world_bounds = (
+    (
+      optix.extent,
+      optix.grid,
+      optix.planes,
+      len(optix.flexes) > 0,
+      optix.world_bounds is not None and optix.world_bounds.size > 0,
+    )
+    if optix is not None
+    else (0.0, 0, (), False, False)
   )
   wo = render_optix.get_wo() if optix is not None else None
 
@@ -622,6 +630,7 @@ def _make_cast_ray(
     # In:
     bvh_id: wp.uint64,
     group_root: int,
+    world_bounds: wp.array[wp.vec3],
     worldid: int,
     bvh_ngeom: int,
     flex_bvh_ngeom: int,
@@ -648,12 +657,23 @@ def _make_cast_ray(
     geom_mesh_id = int(-1)
 
     if wp.static(wo is not None):
-      # Intersect the world's cell before traversing, including rays from cameras outside it.
-      intersects_cell, tmin, tmax = render_optix.cell_range(ray_origin_world, ray_dir_world, max_dist, wp.static(optix_extent))
-
-      origin = ray_origin_world + world_offset(worldid, wp.static(optix_grid), wp.static(3.0 * optix_extent))
+      # Intersect the world's bounded AABB (or cell) before traversing, including rays from
+      # cameras outside it.
+      if wp.static(use_optix_world_bounds):
+        intersects_cell, tmin, tmax = render_optix.aabb_range(
+          ray_origin_world,
+          ray_dir_world,
+          max_dist,
+          world_bounds[2 * worldid],
+          world_bounds[2 * worldid + 1],
+        )
+      else:
+        intersects_cell, tmin, tmax = render_optix.cell_range(
+          ray_origin_world, ray_dir_world, max_dist, wp.static(optix_extent)
+        )
 
       if intersects_cell:
+        origin = ray_origin_world + world_offset(worldid, wp.static(optix_grid), wp.static(3.0 * optix_extent))
         if wp.static(first_hit):
           # Shadow rays only test for an occluder, so they stop at the first hit and skip surface
           # data. Mesh shadows are two-sided, like the BVH any-hit cast.
@@ -888,6 +908,7 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function, enable_shadows: bool
     # In:
     bvh_id: wp.uint64,
     group_root: int,
+    world_bounds: wp.array[wp.vec3],
     bvh_ngeom: int,
     bvh_nflexgeom: int,
     enabled_geom_ids: wp.array[int],
@@ -979,6 +1000,7 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function, enable_shadows: bool
         flexvert_xpos_in,
         bvh_id,
         group_root,
+        world_bounds,
         worldid,
         bvh_ngeom,
         bvh_nflexgeom,
@@ -1133,6 +1155,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     render_seg: wp.array[bool],
     bvh_id: wp.uint64,
     group_root: wp.array[int],
+    world_bounds: wp.array[wp.vec3],
     flex_bvh_id: wp.array[wp.uint64],
     flex_group_root: wp.array2d[int],
     enabled_geom_ids: wp.array[int],
@@ -1353,6 +1376,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         flexvert_xpos_in,
         bvh_id,
         world_bvh_root,
+        world_bounds,
         worldid,
         bvh_ngeom,
         bvh_nflexgeom,
@@ -1574,6 +1598,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           flexvert_xpos_in,
           bvh_id,
           world_bvh_root,
+          world_bounds,
           bvh_ngeom,
           bvh_nflexgeom,
           enabled_geom_ids,
@@ -1628,6 +1653,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           flexvert_xpos_in,
           bvh_id,
           world_bvh_root,
+          world_bounds,
           bvh_ngeom,
           bvh_nflexgeom,
           enabled_geom_ids,
@@ -1758,6 +1784,7 @@ def render(m: Model, d: Data, rc: RenderContext):
     rc.render_seg,
     rc.bvh_id,
     rc.group_root,
+    rc.optix.world_bounds if rc.optix is not None else rc.lower,
     rc.flex_bvh_id,
     rc.flex_group_root,
     rc.enabled_geom_ids,
