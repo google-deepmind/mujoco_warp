@@ -1271,10 +1271,24 @@ def _linesearch_tolerances(
   return gtol_accept, noise_floor, at_minimum
 
 
+_FLOAT32_EPS = 1.1920929e-07
+
+
 @wp.func
 def _linesearch_accepts(pt: wp.vec3, gtol_accept: float) -> bool:
   """Whether a candidate ends the linesearch: its derivative is small and its cost improved."""
   return wp.abs(pt[1]) < gtol_accept and pt[0] < 0.0
+
+
+@wp.func
+def _slope_resolution(pt: wp.vec3, alpha: float, curvature: float) -> float:
+  """How far from zero the derivative at the float32 step closest to a minimum near alpha can be.
+
+  The spacing of float32 steps near alpha is at most eps * |alpha|, so that step lies within half
+  of it. The curvature is the smaller of the candidate's and the bracket's, as sampled at those
+  three points.
+  """
+  return 0.5 * wp.min(pt[2], curvature) * _FLOAT32_EPS * wp.abs(alpha)
 
 
 @wp.func
@@ -1312,10 +1326,14 @@ def _linesearch_bracket_step(
   whether the search is done. Inline in the on-chip tier, it makes the tier spill more registers
   when compiled for sm_90 and older.
   """
+  # The slope of the float32 step closest to the minimum is off zero by up to the slope resolution,
+  # and measured to within gtol_accept. A constraint that switches inside the bracket changes the
+  # curvature: take the smaller one.
+  curvature = wp.min(lo[2], hi[2])
   # accept the lowest-cost converged candidate regardless of the sign of its derivative
-  conv_lo = _linesearch_accepts(lo_next, gtol_accept)
-  conv_hi = _linesearch_accepts(hi_next, gtol_accept)
-  conv_mid = _linesearch_accepts(mid, gtol_accept)
+  conv_lo = _linesearch_accepts(lo_next, gtol_accept + _slope_resolution(lo_next, lo_next_alpha, curvature))
+  conv_hi = _linesearch_accepts(hi_next, gtol_accept + _slope_resolution(hi_next, hi_next_alpha, curvature))
+  conv_mid = _linesearch_accepts(mid, gtol_accept + _slope_resolution(mid, mid_alpha, curvature))
   converged = conv_lo or conv_hi or conv_mid
   swap_lo = False
   swap_hi = False
@@ -9734,7 +9752,7 @@ def _solve_done(warn_overflow: int, proximal: bool = False, record_iter_overflow
 # A world whose tolerance sits below that floor could never terminate on the
 # stale ray; rebuilding re-anchors the arithmetic at the current (much smaller)
 # gradient scale. The 8 is an allowance for the reduction depth of the sums.
-_ALPHA_NOISE_EPS = 8.0 * 1.1920929e-07  # 8 * float32 eps
+_ALPHA_NOISE_EPS = 8.0 * _FLOAT32_EPS
 
 
 def _incremental_elliptic(m: types.Model) -> bool:
@@ -14090,7 +14108,7 @@ def _qcqp5(Ain: types.mat55, bin: types.vec5, d: types.vec5, r: float):
 
 
 # rounding a new force to float32 moves the cost by ~eps * |force * gradient|
-_NOSLIP_NOISE_EPS = 8.0 * 1.1920929e-07  # 8 * float32 eps
+_NOSLIP_NOISE_EPS = 8.0 * _FLOAT32_EPS
 
 
 @wp.func
