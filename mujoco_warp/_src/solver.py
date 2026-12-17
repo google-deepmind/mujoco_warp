@@ -7986,7 +7986,8 @@ def _cholesky_factorize_solve(
 
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
-  quad_changed overrides which worlds count as changed (default: ctx.quad_changed_count).
+  quad_changed overrides which worlds count as changed (default: ctx.quad_changed_count when
+  skip_unchanged, else d.nefc).
   """
   if quad_changed is None:
     quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
@@ -9194,7 +9195,8 @@ def _newton_direction_elliptic(
     _newton_direction_elliptic_sparse(m, d, ctx, skip_noflip)
     return
   # the blocked factorizations read h and write hfactor: the cone contacts are added to h for the
-  # factorization and taken out again; a contact in the cone's middle zone counts as a state change
+  # factorization and taken out again (the rounding this leaves lasts until the next solve rebuilds
+  # h); a contact in the cone's middle zone counts as a state change
   refactor = ctx.state_changed_count if skip_unchanged else d.nefc
   _add_cone_contacts_h(m, d, ctx, refactor, skip_unchanged, 1.0)
   _cholesky_factorize_solve(m, d, ctx, skip_unchanged, skip_noflip, sym_stream, quad_changed=refactor)
