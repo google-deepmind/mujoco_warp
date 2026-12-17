@@ -1742,6 +1742,7 @@ def _megakernel(
             improvement_out,
             alpha_out,
             search_unchanged_out,
+            alpha_out,  # (the remaining step goes to problems.grad_scale)
           )
           tile_sync()
 

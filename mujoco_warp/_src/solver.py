@@ -2113,7 +2113,8 @@ def linesearch_iterative_kernel_func(
     if tid == 0:
       ctx_improvement_out[worldid] = improvement
       ctx_alpha_out[worldid] = alpha
-      ctx_ls_remaining_out[worldid] = remaining
+      if wp.static(not ISLAND):
+        ctx_ls_remaining_out[worldid] = remaining
       if wp.static(ISLAND):
         # an iteration; the change flags are read by now, for the island megakernel to set at the
         # new point; the gradient is grad_scale times the stored one while the states hold
