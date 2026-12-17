@@ -2516,6 +2516,55 @@ class IpcTest(parameterized.TestCase):
     np.testing.assert_array_equal(overflow.numpy(), [int(OverflowType.ITERATIONS), 0])
     self.assertEqual(int(ws_cond.numpy()[0]), 0)
 
+  @parameterized.parameters(1, 2)
+  def test_ipc_unstable_predictor_aborts_before_broadphase(self, nworld):
+    """Verifies bad predictors abort before broadphase and preserve BADQACC."""
+    boxes = "\n".join(
+      f'<geom name="obs_{i}" type="box" pos="0 0 {0.08 + 0.025 * i:.3f}" size="0.05 0.05 0.005"/>' for i in range(10)
+    )
+    xml = (
+      """
+      <mujoco>
+        <option timestep="0.01" gravity="0 0 0" integrator="discrete" solver="CG">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="sheet" type="grid" count="3 3 1" spacing="0.02 0.02 1"
+                    pos="0 0 0.05" radius="0.001" mass="0.02">
+            <elasticity young="1e5" poisson="0.2" damping="0"/>
+            <contact selfcollide="none"/>
+          </flexcomp>
+      """
+      + boxes
+      + """
+        </worldbody>
+      </mujoco>
+      """
+    )
+    _, _, m, d = test_data.fixture(xml=xml, nworld=nworld)
+    m.opt.warn_overflow = 0
+    qpos0 = d.qpos.numpy().copy()
+    qvel = d.qvel.numpy()
+    qvel[0, 2::3] = 9.95e9
+    d.qvel.assign(qvel)
+    qfrc = d.qfrc_applied.numpy()
+    qfrc[0, 2::3] = 1e8  # uniform force pushing wtil[0] > MJ_MAXVAL while qvel < MJ_MAXVAL
+    d.qfrc_applied.assign(qfrc)
+    lam = d.flexvert_lambda.numpy()
+    lam[0, :] = 1.0
+    d.flexvert_lambda.assign(lam)
+
+    mjw.step(m, d)
+
+    ov = d.overflow.numpy()
+    self.assertTrue(bool(int(ov[0]) & int(OverflowType.BADQACC)))
+    self.assertFalse(bool(int(ov[0]) & int(OverflowType.BROADPHASE)))
+    self.assertFalse(bool(int(ov[0]) & int(OverflowType.ITERATIONS)))
+    np.testing.assert_array_equal(d.qpos.numpy()[0], qpos0[0])
+    np.testing.assert_array_equal(d.flexvert_lambda.numpy()[0], 0.0)
+    if nworld == 2:
+      self.assertEqual(int(ov[1]), 0)
+
 
 if __name__ == "__main__":
   absltest.main()

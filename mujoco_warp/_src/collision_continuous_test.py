@@ -1288,6 +1288,56 @@ class ContinuousCollisionTest(parameterized.TestCase):
     if nworld == 2:
       self.assertEqual(int(ncand_np[1]), 0)
 
+  @parameterized.parameters(1, 2)
+  def test_swept_aabb_culls_perpendicular_static_geoms(self, nworld):
+    """Verifies directional swept-AABB pre-cull drops side geoms while keeping path obstacles."""
+    side_boxes = []
+    for i in range(6):
+      angle = i * np.pi / 3.0
+      x = 0.25 * np.cos(angle)
+      y = 0.25 * np.sin(angle)
+      side_boxes.append(f'<geom name="side_{i}" type="box" pos="{x:.4f} {y:.4f} 0.05" size="0.03 0.03 0.03"/>')
+    xml = (
+      """
+      <mujoco>
+        <option integrator="discrete" solver="CG" gravity="0 0 0">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="sheet" type="grid" count="3 3 1" spacing="0.02 0.02 1"
+                    pos="0 0 0.05" radius="0.001" mass="0.02">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <geom name="overhead" type="box" pos="0 0 0.50" size="0.05 0.05 0.02"/>
+      """
+      + "\n".join(side_boxes)
+      + """
+        </worldbody>
+      </mujoco>
+      """
+    )
+    _, _, m, d = test_data.fixture(xml=xml, nworld=nworld)
+    xfree = d.flexvert_xpos.numpy()
+    x = xfree.copy()
+    x[0, :, 2] += 0.5  # +Z sweep hits overhead (z=0.48), misses side boxes (r=0.25 in XY)
+    if nworld == 2:
+      x[1, :, 2] -= 0.5  # -Z sweep misses overhead and all side boxes
+
+    ws = ipc._get_ipc_workspace(m, d)
+    ws.world_done.zero_()
+    ws.xfree.assign(xfree)
+    ws.x.assign(x)
+    ipc._ipc_init_topology(m, d, ws)
+    cc.ipc_update_geom_features(m, d, ws)
+    cc.ipc_discover_candidates(m, d, ws, ws.xfree, ws.xfree, ws.x, 3.0 * ipc.IPC_GHAT, ipc.IPC_GHAT)
+
+    ncand0 = int(ws.ncand.numpy()[0])
+    self.assertGreater(ncand0, 0)
+    geoms0 = ws.cand_geom.numpy()[0, :ncand0]
+    self.assertTrue(np.all(geoms0 == 0), f"expected only overhead geom 0, got {np.unique(geoms0)}")
+    if nworld == 2:
+      self.assertEqual(int(ws.ncand.numpy()[1]), 0)
+
 
 if __name__ == "__main__":
   absltest.main()
