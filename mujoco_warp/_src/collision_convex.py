@@ -23,6 +23,7 @@ from mujoco_warp._src.collision_core import allocate_multiccd_scratch
 from mujoco_warp._src.collision_core import contact_margin_gap
 from mujoco_warp._src.collision_core import contact_material_params
 from mujoco_warp._src.collision_core import contact_params
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import make_gjk_geom
@@ -40,7 +41,6 @@ from mujoco_warp._src.math import make_frame
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import Data
@@ -809,6 +809,9 @@ _CCD_MIN_BLOCKS = 8
 _PACK_BLOCK_DIM = 256
 _PACK_MIN_CONVEX_PAIRS = 64
 _SPLIT_MIN_NCONMAX = 128
+# TODO(team): remove this cap once multi-type CCD kernels dispatch geom types at runtime
+# or per-bucket to avoid super-linear NVRTC compile times with many active pair types.
+_MAX_FUSED_PAIR_TYPES = 3
 _PAIR_TYPE_COUNT = len(GeomType) * (len(GeomType) + 1) // 2
 
 
@@ -825,8 +828,9 @@ def _pair_uses_multiccd(geomtype1: int, geomtype2: int, use_multiccd: bool) -> b
 def _ccd_mode(m: Model, d: Data, convex_types: tuple[tuple[int, int, int], ...]) -> Tuple[bool, bool]:
   """Returns (use_packed, use_split) for non-heightfield convex CCD."""
   total_pairs = sum(int(m.geom_pair_type_count[b]) for _, _, b in convex_types)
-  use_packed = len(convex_types) > 1 and total_pairs >= _PACK_MIN_CONVEX_PAIRS
-  use_split = total_pairs >= _PACK_MIN_CONVEX_PAIRS and (d.naconmax // max(1, d.nworld)) >= _SPLIT_MIN_NCONMAX
+  can_fuse = len(convex_types) <= _MAX_FUSED_PAIR_TYPES
+  use_packed = can_fuse and len(convex_types) > 1 and total_pairs >= _PACK_MIN_CONVEX_PAIRS
+  use_split = can_fuse and total_pairs >= _PACK_MIN_CONVEX_PAIRS and (d.naconmax // max(1, d.nworld)) >= _SPLIT_MIN_NCONMAX
   return use_packed, use_split
 
 
@@ -2755,7 +2759,7 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
   ctx.epa_face = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int)
   ctx.epa_pr = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3)
   ctx.epa_norm2 = wp.empty(shape=(nrow, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float)
-  ctx.epa_horizon = wp.empty(shape=(nrow, MJ_MAX_EPAHORIZON), dtype=int)
+  ctx.epa_horizon = wp.empty(shape=(nrow, epa_horizon_size(epa_iterations)), dtype=int)
   allocate_multiccd_scratch(ctx, nrow, npolygonmax, nmeshdegmax)
   convex_types = _active_convex_pair_types(m, collision_table)
   use_packed, use_split = _ccd_mode(m, d, convex_types)

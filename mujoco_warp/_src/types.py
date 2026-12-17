@@ -32,7 +32,7 @@ FLEX_STIFFNESS_3D = 24  # flex_stiffness values per 3D element
 ROD_HINGE_SIZE = 10  # flex_bending values per 1D rod hinge record
 SHELL_BEND_SIZE = 6  # flex_bending upper-triangle M_T values per 2D triangle
 
-# maximum size (by number of edges) of an horizon in EPA algorithm
+# base horizon capacity in edges for up to 35 EPA iterations
 MJ_MAX_EPAHORIZON = 24
 # maximum average number of trianglarfaces EPA can insert at each iteration
 MJ_MAX_EPAFACES = 5
