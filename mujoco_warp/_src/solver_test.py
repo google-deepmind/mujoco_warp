@@ -515,7 +515,11 @@ class SolverTest(parameterized.TestCase):
         </equality>
       </mujoco>
       """,
-      overrides={"opt.run_qacc_smooth": False},
+      overrides={
+        "opt.run_qacc_smooth": False,
+        # (the island solver takes sparse Jacobians only)
+        "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE if path == "island" else mujoco.mjtJacobian.mjJAC_DENSE,
+      },
       nworld=2,
     )
     if path == "onchip":
