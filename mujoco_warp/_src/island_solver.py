@@ -527,7 +527,7 @@ def _pool_seed(
   """Each group's block of M in the H pool, with quadratic DOF friction rows' D on the diagonal.
 
   DOF friction rows have no JTDAJ block (as in _update_gradient_init_h_sparse). Not the large
-  groups (more than large DOFs): wide kernels seed them (_large_seed_zero, _large_seed_m).
+  groups (more than large DOFs): _seed_large seeds them as the world solver does.
   """
   bid, lane = wp.tid()
   nthread = wp.block_dim()
@@ -2862,6 +2862,7 @@ def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
   pool.base = wp.empty(n, dtype=int)
   pool.ntile = wp.empty(n, dtype=int)
   pool.vbase = wp.empty(n, dtype=int)
+  pool.ndof = wp.empty(n, dtype=int)
   pool.unit = wp.empty(n, dtype=int)
   return _Large(
     pool=pool,
@@ -2897,6 +2898,7 @@ def _large_init(
   tilebase_in: wp.array[int],
   ntile_in: wp.array[int],
   vbase_in: wp.array[int],
+  group_nv_in: wp.array[int],
   # Out:
   round_out: wp.array[int],
   active_out: wp.array[int],
@@ -2904,11 +2906,12 @@ def _large_init(
   pool_base_out: wp.array[int],
   pool_ntile_out: wp.array[int],
   pool_vbase_out: wp.array[int],
+  pool_ndof_out: wp.array[int],
   pool_unit_out: wp.array[int],
   nhead_out: wp.array[int],
   flips_out: wp.array[wp.vec3i],
   factor_mode_out: wp.array[int],
-  factor_out: wp.array[int],
+  done_out: wp.array[bool],
 ):
   """A problem of the factorization per large group: its factor is its block of the U pool."""
   p = wp.tid()
@@ -2922,13 +2925,14 @@ def _large_init(
     u = group_list_in[4, p]
   pool_unit_out[p] = u
   # all are seeded at the start (_seed_large)
-  factor_out[p] = int(u >= 0)
+  done_out[p] = u < 0
   if u >= 0:
     factor_mode_out[u] = 0
     pool_world_out[p] = u // ntree
     pool_base_out[p] = _TILE * _TILE * tilebase_in[u]
     pool_ntile_out[p] = ntile_in[u]
     pool_vbase_out[p] = vbase_in[u]
+    pool_ndof_out[p] = group_nv_in[u]
 
 
 @wp.func
@@ -3239,10 +3243,19 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   )
   # as the world solver: a block per problem for many worlds (solver._use_multiblock_cholesky)
   if d.nworld > solver.CHOLESKY_MULTIBLOCK_MAX_NWORLD:
+    if m.opt.cone == types.ConeType.ELLIPTIC:
+      # factorized in every round, as the world solver's elliptic H
+      kernel = solver._update_gradient_cholesky_blocked_sparse_tiles(_TILE, nt * _TILE, nt * _TILE, True, True)
+      inputs = [done, ctx.grad, lg.rhs_work, ctx.H, lg.row_mask, lg.col_mask, lg.is_diag, pool, ctx.U]
+    else:
+      kernel = solver._update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
+        _TILE, nt * _TILE, nt * _TILE, False, True, True
+      )
+      inputs = [done, ctx.grad, lg.rhs_work, ctx.H, lg.row_mask, lg.col_mask, lg.is_diag, factor, factor, pool, ctx.U]
     wp.launch_tiled(
-      solver._update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(_TILE, nt * _TILE, nt * _TILE, False, True, True),
+      kernel,
       dim=n,
-      inputs=[done, ctx.grad, lg.rhs_work, ctx.H, lg.row_mask, lg.col_mask, lg.is_diag, factor, factor, pool, ctx.U],
+      inputs=inputs,
       outputs=[ctx.search, ctx.search_dot.reshape(flat), ctx.newton_decrement.reshape(flat)],
       block_dim=m.block_dim.update_gradient_cholesky_blocked,
     )
@@ -3803,123 +3816,26 @@ def _large_lanes(d: types.Data) -> int:
   return max(32, min(1024, 1 << (max(lanes, 1).bit_length() - 1)))
 
 
-@wp.kernel(module="unique", enable_backward=False)
-def _large_seed_zero(
-  # In:
-  pool_world_in: wp.array[int],
-  pool_base_in: wp.array[int],
-  pool_ntile_in: wp.array[int],
-  pool_unit_in: wp.array[int],
-  lanes: int,
-  factor_in: wp.array[int],
-  problems: IslandProblems,
-  # Out:
-  H_out: wp.array3d[float],
-):
-  """The upper tiles of the groups that factorize: zero, identity on the padding (as _pool_seed)."""
-  p, lane = wp.tid()
-  if factor_in[p] == 0:
-    return
-  w = pool_world_in[p]
-  ntile = pool_ntile_in[p]
-  n = problems.ndof[pool_unit_in[p]]
-  row0 = pool_base_in[p] // _TILE
-  # the upper tiles packed: tile k = tj * (tj + 1) / 2 + ti, ti <= tj
-  for e in range(lane, ntile * (ntile + 1) // 2 * _TILE * _TILE, lanes):
-    k = e // (_TILE * _TILE)
-    tj = _triangle_row(k)
-    ti = k - tj * (tj + 1) // 2
-    r = (e // _TILE) % _TILE
-    c = e % _TILE
-    H_out[w, row0 + (ti * ntile + tj) * _TILE + r, c] = wp.where(ti == tj and r == c and ti * _TILE + r >= n, 1.0, 0.0)
-
-
-@wp.kernel(module="unique", enable_backward=False)
-def _large_seed_m(
-  # Model:
-  M_rownnz: wp.array[int],
-  M_rowadr: wp.array[int],
-  M_colind: wp.array[int],
-  M_hinit_i: wp.array[int],
-  # Data in:
-  nf_in: wp.array[int],
-  M_in: wp.array2d[float],
-  efc_J_rownnz_in: wp.array2d[int],
-  efc_D_in: wp.array2d[float],
-  efc_state_in: wp.array2d[int],
-  dof_frictionadr_in: wp.array2d[int],
-  # In:
-  pool_unit_in: wp.array[int],
-  lanes: int,
-  factor_in: wp.array[int],
-  row2dof_in: wp.array2d[int],
-  tilebase_in: wp.array[int],
-  ntile_in: wp.array[int],
-  problems: IslandProblems,
-  # Out:
-  H_out: wp.array3d[float],
-):
-  """M of the groups that factorize, a lane per DOF's row, with quadratic DOF friction rows' D.
-
-  As _pool_seed; a group's DOFs are whole trees in order.
-  """
-  p, lane = wp.tid()
-  if factor_in[p] == 0:
-    return
-  u = pool_unit_in[p]
-  worldid = u // problems.ntree
-  vbase = problems.dofadr[u]
-  tilebase = tilebase_in[u]
-  ntile = ntile_in[u]
-  for la in range(lane, problems.ndof[u], lanes):
-    dof = row2dof_in[worldid, vbase + la]
-    base = la - dof
-    for ec in range(M_rowadr[dof], M_rowadr[dof] + M_rownnz[dof]):
-      rc = _pool_rc(tilebase, ntile, M_colind[ec] + base, M_hinit_i[ec] + base)
-      H_out[worldid, rc[0], rc[1]] = M_in[worldid, ec]
-    # dof_frictionadr is only written while a world has friction rows (see _pool_seed)
-    if nf_in[worldid] > 0:
-      efcid = dof_frictionadr_in[worldid, dof]
-      if efcid >= 0 and efcid < efc_J_rownnz_in.shape[1] and efc_J_rownnz_in[worldid, efcid] > 0:
-        if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
-          rc = _pool_rc(tilebase, ntile, la, la)
-          H_out[worldid, rc[0], rc[1]] += efc_D_in[worldid, efcid]
-
-
 def _seed_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
-  """H = M (identity on padding) for the large groups that factorize (at a step's start: all)."""
-  flat = d.nworld * m.ntree
-  n = lg.pool.unit.shape[0]
-  lanes = _large_lanes(d)
-  problems = _problems(m, d, ctx, g)
-  pool = lg.pool
+  """H = M (identity on padding) for the large groups not done: the world solver's initial H."""
+  nt = lg.col_cnt.shape[1]
   wp.launch(
-    _large_seed_zero,
-    dim=(n, lanes),
-    inputs=[pool.world, pool.base, pool.ntile, pool.unit, lanes, lg.factor, problems],
-    outputs=[ctx.H],
-  )
-  wp.launch(
-    _large_seed_m,
-    dim=(n, lanes),
+    solver._update_gradient_init_h_sparse(True, False, False, False, True),
+    dim=(lg.pool.unit.shape[0], nt * _TILE, solver._INIT_H_SECTOR),
     inputs=[
-      m.M_rownnz,
-      m.M_rowadr,
-      m.M_colind,
-      m.M_hinit_i,
+      m.nv,
+      m.dof_treeid,
+      m.M_elemid,
+      m.h_invperm,
       d.nf,
       d.M,
-      d.efc.J_rownnz,
+      d.tree_awake,
       d.efc.D,
       d.efc.state,
       d.dof_frictionadr,
-      pool.unit,
-      lanes,
-      lg.factor,
+      lg.done,
+      lg.pool,
       ctx.row2dof,
-      ctx.tilebase.reshape(flat),
-      ctx.ntile.reshape(flat),
-      problems,
     ],
     outputs=[ctx.H],
   )
@@ -4194,6 +4110,7 @@ def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       ctx.tilebase.reshape(flat),
       ctx.ntile.reshape(flat),
       ctx.vbase.reshape(flat),
+      g.group_nv.reshape(flat),
     ],
     outputs=[
       lg.round,
@@ -4202,11 +4119,12 @@ def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       pool.base,
       pool.ntile,
       pool.vbase,
+      pool.ndof,
       pool.unit,
       lg.nhead,
       lg.flips,
       lg.factor_mode,
-      lg.factor,
+      lg.done,
     ],
   )
   return lg

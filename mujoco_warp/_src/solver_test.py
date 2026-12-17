@@ -2094,6 +2094,8 @@ class SolverTest(parameterized.TestCase):
         d.efc.state,
         d.dof_frictionadr,
         ctx.done,
+        solver.PoolProblems(),
+        None,
       ],
       outputs=[ctx.h],
     )
@@ -5040,6 +5042,8 @@ class SolverSleepTest(parameterized.TestCase):
         d.efc.state,
         d.dof_frictionadr,
         done,
+        solver.PoolProblems(),
+        None,
       ],
       outputs=[ctx.h],
     )

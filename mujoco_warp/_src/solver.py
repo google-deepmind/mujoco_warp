@@ -5552,13 +5552,58 @@ def _is_dof_asleep(dof_treeid: wp.array[int], tree_awake_in: wp.array2d[int], wo
 
 @cache_kernel
 def _update_gradient_init_h_sparse(
-  has_friction: bool = True, enable_sleep: bool = False, permuted: bool = False, scatter_m: bool = False
+  has_friction: bool = True, enable_sleep: bool = False, permuted: bool = False, scatter_m: bool = False, pool: bool = False
 ):
-  """Initializes upper triangle of ctx.h; when scatter_m=True, CSR M is scattered afterwards."""
+  """Initializes upper triangle of ctx.h; when scatter_m=True, CSR M is scattered afterwards.
+
+  pool: the problems of PoolProblems instead of the worlds (H's upper tiles as rows of the pool, see
+  _cholesky_sparse_column), their DOFs mapped by row2dof.
+  """
   HAS_FRICTION = has_friction
   ENABLE_SLEEP = enable_sleep
   PERMUTED = permuted
   READ_M = not scatter_m
+  POOL = pool
+
+  @wp.func
+  def entry(
+    # Model:
+    M_elemid: wp.array2d[int],
+    # Data in:
+    nf_in: wp.array[int],
+    M_in: wp.array2d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    dof_frictionadr_in: wp.array2d[int],
+    # In:
+    worldid: int,
+    r: int,
+    c: int,
+    dof_r: int,
+    dof_c: int,
+    padded_row: bool,
+    padded: bool,
+  ) -> float:
+    """H's entry (r, c), r <= c, of DOFs (dof_r, dof_c) before the constraint rows."""
+    h = float(0.0)
+    if padded_row:
+      # identity on padded dofs keeps the factorization well conditioned
+      h = wp.where(r == c, 1.0, 0.0)
+    elif not padded:
+      if wp.static(READ_M):
+        # sparse M is stored in the lower triangle; a DOF order other than M's may flip the pair
+        elemid = M_elemid[wp.max(dof_r, dof_c), wp.min(dof_r, dof_c)]
+        if elemid >= 0:
+          h = M_in[worldid, elemid]
+      # a DOF friction row (J = e_dof) has no JTDAJ block: it adds D to the diagonal while
+      # quadratic
+      if wp.static(HAS_FRICTION):
+        if r == c and nf_in[worldid] > 0:
+          efcid = dof_frictionadr_in[worldid, dof_r]
+          if efcid >= 0:
+            if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
+              h += efc_D_in[worldid, efcid]
+    return h
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -5576,6 +5621,8 @@ def _update_gradient_init_h_sparse(
     dof_frictionadr_in: wp.array2d[int],
     # In:
     ctx_done_in: wp.array[bool],
+    pool_in: PoolProblems,
+    pool_row2dof_in: wp.array2d[int],
     # Out:
     ctx_h_out: wp.array3d[float],
   ):
@@ -5584,10 +5631,35 @@ def _update_gradient_init_h_sparse(
     if ctx_done_in[worldid]:
       return
 
+    sector = wp.static(_INIT_H_SECTOR)
+    if wp.static(POOL):
+      # row i of a problem: the rows of its tiles (ti, tj >= ti), whole sectors of 32 entries each
+      T = wp.static(types.TILE_SIZE_CHOLESKY_LARGE)
+      w = pool_in.world[worldid]
+      ntile = pool_in.ntile[worldid]
+      if i >= ntile * T:
+        return
+      ndof = pool_in.ndof[worldid]
+      vbase = pool_in.vbase[worldid]
+      row0 = pool_in.base[worldid] // T + (i // T) * ntile * T + i % T
+      padded_i = i >= ndof
+      dof_i = int(-1)
+      if not padded_i:
+        dof_i = pool_row2dof_in[w, vbase + i]
+      for c in range(i - i % sector + lane, ntile * T, sector):
+        h = float(0.0)
+        if c >= i:
+          padded = c >= ndof
+          dof_c = int(-1)
+          if not padded:
+            dof_c = pool_row2dof_in[w, vbase + c]
+          h = entry(M_elemid, nf_in, M_in, efc_D_in, efc_state_in, dof_frictionadr_in, w, i, c, dof_i, dof_c, padded_i, padded)
+        ctx_h_out[w, row0 + (c // T) * T, c % T] = h
+      return
+
     # write whole 32 B sectors of the world's n x n block: a partially written sector costs a DRAM
     # read once h is not in L2 (Cholesky reads the upper triangle only, nothing the zeros below it)
     n = ctx_h_out.shape[1]
-    sector = wp.static(_INIT_H_SECTOR)
     row_end = (i + 1) * n
 
     # a padded row only meets padded columns
@@ -5629,26 +5701,9 @@ def _update_gradient_init_h_sparse(
         if wp.static(ENABLE_SLEEP):
           if not padded and _is_dof_asleep(dof_treeid, tree_awake_in, worldid, dof_c):
             padded = True
-        if padded_row:
-          # identity on padded dofs keeps the factorization well conditioned
-          h = wp.where(r == c, 1.0, 0.0)
-        elif not padded:
-          if wp.static(READ_M):
-            # sparse M is stored in the lower triangle; permuted order may flip dof_r and dof_c
-            if wp.static(PERMUTED):
-              elemid = M_elemid[wp.max(dof_r, dof_c), wp.min(dof_r, dof_c)]
-            else:
-              elemid = M_elemid[dof_c, dof_r]
-            if elemid >= 0:
-              h = M_in[worldid, elemid]
-          # a DOF friction row (J = e_dof) has no JTDAJ block: it adds D to the diagonal while
-          # quadratic
-          if wp.static(HAS_FRICTION):
-            if r == c and nf_in[worldid] > 0:
-              efcid = dof_frictionadr_in[worldid, dof_r]
-              if efcid >= 0:
-                if efc_state_in[worldid, efcid] == types.ConstraintState.QUADRATIC.value:
-                  h += efc_D_in[worldid, efcid]
+        h = entry(
+          M_elemid, nf_in, M_in, efc_D_in, efc_state_in, dof_frictionadr_in, worldid, r, c, dof_r, dof_c, padded_row, padded
+        )
       ctx_h_out[worldid, r, c] = h
 
   return kernel
@@ -7184,13 +7239,14 @@ class PoolProblems:
   """Problems factored in place in a per-world pool (the island solver's large groups).
 
   Problem p's factor is the dense block of ntile[p] tiles per side from float base[p] of world[p]'s
-  pool, its vectors start at row vbase[p], and its sums go to entry unit[p].
+  pool, its ndof[p] DOFs and vectors start at row vbase[p], and its sums go to entry unit[p].
   """
 
   world: wp.array[int]
   base: wp.array[int]
   ntile: wp.array[int]
   vbase: wp.array[int]
+  ndof: wp.array[int]
   unit: wp.array[int]
 
 
@@ -7506,11 +7562,19 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
 
 @cache_kernel
 def _update_gradient_cholesky_blocked_sparse_tiles(
-  tile_size: int, matrix_size: int, vector_size: int, compute_sums: bool = True
+  tile_size: int, matrix_size: int, vector_size: int, compute_sums: bool = True, pool: bool = False
 ):
+  """Blocked sparse-tile Cholesky factorization and solve, a block per world.
+
+  pool: the problems of PoolProblems (matrix_size, vector_size: the largest), with H's upper tiles
+  as rows of the pool (see _cholesky_sparse_column).
+  """
   COMPUTE_SUMS = compute_sums
+  POOL = pool
+  if pool and not compute_sums:
+    raise ValueError("The pool's problems take the Newton sums.")
   factor_solve = (
-    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size)
+    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size, pool)
     if compute_sums
     else create_blocked_cholesky_sparse_tiles_factorize_solve_func(tile_size, matrix_size, vector_size)
   )
@@ -7530,6 +7594,7 @@ def _update_gradient_cholesky_blocked_sparse_tiles(
     ctx_row_mask_in: wp.array3d[wp.uint64],
     ctx_col_mask_in: wp.array3d[wp.uint64],
     ctx_tile_is_diag_in: wp.array2d[int],
+    pool_in: PoolProblems,
     ctx_hfactor: wp.array3d[float],
     # Out:
     ctx_search_out: wp.array3d[float],
@@ -7541,20 +7606,41 @@ def _update_gradient_cholesky_blocked_sparse_tiles(
     if ctx_done_in[worldid]:
       return
 
+    if wp.static(POOL):
+      w = pool_in.world[worldid]
+      ntiles = pool_in.ntile[worldid]
+      size = ntiles * wp.static(tile_size)
+      base = pool_in.base[worldid]
+      vbase = pool_in.vbase[worldid]
+      h = _pool_view(ctx_h_in[w], base, ntiles * size, wp.static(tile_size))
+      hfactor = _pool_view(ctx_hfactor[w], base, size, size)
+      grad = _pool_view(ctx_grad_in[w], vbase, size, 1)
+      rhs_work = _pool_view(ctx_rhs_work_in[w], vbase, size, 1)
+      search = _pool_view(ctx_search_out[w], vbase, size, 1)
+      unit = pool_in.unit[worldid]
+    else:
+      size = matrix_size
+      h = ctx_h_in[worldid]
+      hfactor = ctx_hfactor[worldid]
+      grad = ctx_grad_in[worldid]
+      rhs_work = ctx_rhs_work_in[worldid]
+      search = ctx_search_out[worldid]
+      unit = worldid
+
     sums = factor_solve(
-      ctx_h_in[worldid],
-      ctx_grad_in[worldid],
-      ctx_rhs_work_in[worldid],
+      h,
+      grad,
+      rhs_work,
       ctx_row_mask_in[worldid],
       ctx_col_mask_in[worldid],
       ctx_tile_is_diag_in[worldid],
-      matrix_size,
-      ctx_hfactor[worldid],
-      ctx_search_out[worldid],
+      size,
+      hfactor,
+      search,
     )
     if wp.static(COMPUTE_SUMS):
-      ctx_search_dot_out[worldid] = sums[0]
-      ctx_newton_decrement_out[worldid] = sums[1]
+      ctx_search_dot_out[unit] = sums[0]
+      ctx_newton_decrement_out[unit] = sums[1]
 
   return kernel
 
@@ -8256,6 +8342,7 @@ def _cholesky_factorize_solve(
           ctx.h_row_mask,
           ctx.h_col_mask,
           ctx.h_tile_is_diag,
+          PoolProblems(),
           ctx.hfactor,
         ],
         outputs=[
@@ -8530,6 +8617,8 @@ def eff_solve_newton(
       d.efc.state,
       d.dof_frictionadr,
       done,
+      PoolProblems(),
+      None,
     ],
     outputs=[h],
   )
@@ -9414,6 +9503,8 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
         d.efc.state,
         d.dof_frictionadr,
         ctx.done,
+        PoolProblems(),
+        None,
       ],
       outputs=[ctx.h],
     )
