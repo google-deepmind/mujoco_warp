@@ -1251,8 +1251,7 @@ def _linesearch_tolerances(
   """Tolerances of a linesearch from its sums at alpha = 0.
 
   Returns the slope below which a candidate is accepted, the step below which a root is
-  rounding noise, whether the start is already the line minimum, and the slope below which a
-  measured slope is rounding noise.
+  rounding noise, and whether the start is already the line minimum.
   """
   # The bracketing search reads derivative sums whose rounding noise is ~eps
   # times their gross magnitude, so roots below eps * |q1| / p0[2] (and never
@@ -1269,9 +1268,15 @@ def _linesearch_tolerances(
   gtol_accept = wp.max(gtol, _ALPHA_NOISE_EPS * q1_abs)
   noise_floor = _ALPHA_NOISE_EPS * wp.max(1.0, math.safe_div(q1_abs, p0[2]))
   # a slope at alpha = 0 below rounding noise means the start is already the line minimum
-  slope_noise = _ALPHA_NOISE_EPS * q1_abs
-  at_minimum = wp.abs(p0[1]) < slope_noise
-  return gtol_accept, noise_floor, at_minimum, slope_noise
+  at_minimum = wp.abs(p0[1]) < _ALPHA_NOISE_EPS * q1_abs
+  return gtol_accept, noise_floor, at_minimum
+
+
+@wp.func
+def _remaining_step(slope: float, curvature: float, noise_floor: float) -> float:
+  """The step left to the line minimum from the slope measured at a step, zero below rounding."""
+  remaining = -math.safe_div(slope, curvature)
+  return wp.where(wp.abs(remaining) < noise_floor, 0.0, remaining)
 
 
 @wp.func
@@ -1819,9 +1824,7 @@ def linesearch_iterative_kernel_func(
       p0 = wp.vec3(ctx_quad_gauss[0], ctx_quad_gauss[1], 2.0 * ctx_quad_gauss[2]) + rows
       rows_cost = rows[0]
       rows_hessian = rows[2]
-    gtol_accept, alpha_noise, ls_converged, slope_noise = _linesearch_tolerances(
-      p0, rows_cost, rows_hessian, ctx_quad_gauss[1], gtol
-    )
+    gtol_accept, alpha_noise, ls_converged = _linesearch_tolerances(p0, rows_cost, rows_hessian, ctx_quad_gauss[1], gtol)
 
     noise_floor = float(0.0)
     if wp.static(INCREMENTAL):
@@ -1829,8 +1832,9 @@ def linesearch_iterative_kernel_func(
 
     alpha = float(0.0)
     improvement = float(0.0)
-    # the measured slope at alpha
-    slope = float(0.0)
+    # the step left to the line minimum after alpha: grad_scale - alpha for the line the Newton
+    # decrement describes, else from the slope the search measured at alpha
+    remaining = grad_scale
 
     if wp.static(NEWTON):
       lo_in = _eval_pt(ctx_quad_gauss, lo_alpha_in) + lo_in_rows
@@ -1912,7 +1916,7 @@ def linesearch_iterative_kernel_func(
         ls_converged = True
         alpha = lo_alpha_in
         improvement = -lo_in[0]
-        slope = lo_in[1]
+        remaining = _remaining_step(lo_in[1], p0[2], alpha_noise)
 
     # main iterative loop - skip if already converged
     if not ls_converged:
@@ -2067,11 +2071,15 @@ def linesearch_iterative_kernel_func(
         best_delta = wp.where(lo_better, lo[0], hi[0])
         alpha = wp.where(improved, best_alpha, alpha)
         improvement = wp.where(improved, -best_delta, improvement)
-        slope = wp.where(improved, wp.where(lo_better, lo[1], hi[1]), slope)
 
         if ls_done:
           ls_converged = True
           break
+
+      remaining = grad_scale - alpha
+      if lo[0] < 0.0 or hi[0] < 0.0:
+        # alpha is the better end of the final bracket
+        remaining = _remaining_step(wp.where(lo[0] < hi[0], lo[1], hi[1]), p0[2], alpha_noise)
 
     # qacc and Ma update
     for dofid in range(dofadr + tid, dofend, wp.block_dim()):
@@ -2107,9 +2115,6 @@ def linesearch_iterative_kernel_func(
         efc_force_out[rw, efcid] = force
         efc_state_out[rw, efcid] = state
 
-    # the step left to the line minimum: as the Newton step's identity grad_scale - alpha, but from
-    # the slope measured at alpha, which is zero when the search ended at the minimum
-    remaining = -math.safe_div(wp.where(wp.abs(slope) < slope_noise, 0.0, slope), p0[2])
     if tid == 0:
       ctx_improvement_out[worldid] = improvement
       ctx_alpha_out[worldid] = alpha
@@ -2887,9 +2892,7 @@ def _capstan_ls_p0_kernel(cone_type: types.ConeType, is_discrete: bool):
     if tid == 0:
       p0 = wp.vec3(ctx_quad_gauss[0], ctx_quad_gauss[1], 2.0 * ctx_quad_gauss[2]) + rows
       p0_delta = wp.vec3(0.0, p0[1], p0[2])
-      gtol_accept, _noise_floor, ls_converged, _slope_noise = _linesearch_tolerances(
-        p0, rows[0], rows[2], ctx_quad_gauss[1], gtol
-      )
+      gtol_accept, _noise_floor, ls_converged = _linesearch_tolerances(p0, rows[0], rows[2], ctx_quad_gauss[1], gtol)
       lo_alpha_in = -math.safe_div(p0[1], p0[2])
 
       cap_ls_quad_gauss_out[worldid] = ctx_quad_gauss
@@ -11350,7 +11353,6 @@ def solve_megakernel_onchip(
       newton_decrement = float(0.0)
       alpha = float(0.0)
       improvement = float(0.0)
-      ls_remaining = float(0.0)
       ls_exhausted = int(0)
       first = int(1)
       niter = int(0)
@@ -11439,8 +11441,9 @@ def solve_megakernel_onchip(
 
         search_unchanged = nchanged == 0
         if search_unchanged:
+          # (alpha holds grad_scale less the step left, see the step below)
           grad_scale, grad_dot, newton_decrement = _rescale_unchanged_search(
-            grad_scale, ls_remaining, grad_dot, newton_decrement
+            grad_scale, grad_scale - alpha, grad_dot, newton_decrement
           )
         else:
           # ---- qfrc_constraint = J' force, and H = M + J' D J. A state change that leaves H as
@@ -11845,20 +11848,20 @@ def solve_megakernel_onchip(
         quad_gauss = wp.vec3(0.0, initial6_sum[0], initial6_sum[1])
         lo_in_rows = wp.vec3(initial6_sum[2], initial6_sum[3], initial6_sum[4])
         p0 = _linesearch_newton_p0(newton_decrement, grad_scale)
-        gtol_accept, noise_floor, ls_converged, slope_noise = _linesearch_tolerances(
+        gtol_accept, noise_floor, ls_converged = _linesearch_tolerances(
           p0, initial6_sum[5], p0[2] - 2.0 * quad_gauss[2], quad_gauss[1], gtol
         )
 
         alpha = 0.0
         improvement = 0.0
-        slope = float(0.0)
+        remaining = grad_scale
         lo_in = _eval_pt(quad_gauss, lo_alpha_in) + lo_in_rows
         if not ls_converged:
           if _linesearch_accepts(lo_in, gtol_accept):
             ls_converged = True
             alpha = lo_alpha_in
             improvement = -lo_in[0]
-            slope = lo_in[1]
+            remaining = _remaining_step(lo_in[1], p0[2], noise_floor)
 
         if not ls_converged:
           lo, lo_alpha, hi, hi_alpha = _linesearch_bracket_start(p0, lo_in, lo_alpha_in)
@@ -11941,13 +11944,13 @@ def solve_megakernel_onchip(
               mid_alpha,
               gtol_accept,
             )
-            if lo[0] < 0.0 or hi[0] < 0.0:
-              slope = wp.where(lo[0] < hi[0], lo[1], hi[1])
             if ls_done:
               ls_converged = True
               break
-        # the step left to the line minimum (see linesearch_iterative_kernel_func)
-        ls_remaining = -math.safe_div(wp.where(wp.abs(slope) < slope_noise, 0.0, slope), p0[2])
+          # (see linesearch_iterative_kernel_func)
+          remaining = grad_scale - alpha
+          if lo[0] < 0.0 or hi[0] < 0.0:
+            remaining = _remaining_step(wp.where(lo[0] < hi[0], lo[1], hi[1]), p0[2], noise_floor)
 
         if not ls_converged:
           if wp.static(bool(warn_overflow & OverflowType.LS_ITERATIONS)):
@@ -11975,6 +11978,9 @@ def solve_megakernel_onchip(
         ls_exhausted = 0
         if wp.abs(alpha) < noise_floor:
           ls_exhausted = 1
+        # alpha is read on only for the rescale of an unchanged search and the test for no step
+        if alpha != 0.0:
+          alpha = grad_scale - remaining
 
       # ---- outputs (qfrc_constraint as in _qfrc_constraint_from_grad)
       if own:
