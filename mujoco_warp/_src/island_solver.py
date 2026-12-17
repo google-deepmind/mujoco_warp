@@ -3096,6 +3096,9 @@ class _Large:
   factor_mode: wp.array[int]
   round: wp.array[int]
   active: wp.array[int]
+  # problems per tile count, and a problem's place among those of its count (_large_order)
+  ntile_count: wp.array[int]
+  ntile_slot: wp.array[int]
   # elliptic cones: dof_poolrow without the large groups' DOFs (H's assembly at the start point)
   start_poolrow: wp.array2d[int] | None = None
 
@@ -3134,7 +3137,26 @@ def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
     factor_mode=wp.empty(d.nworld * m.ntree, dtype=int),
     round=wp.empty(1, dtype=int),
     active=wp.empty(1, dtype=int),
+    ntile_count=wp.zeros(nt + 1, dtype=int),
+    ntile_slot=wp.empty(n, dtype=int),
   )
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _large_order(
+  # In:
+  group_count_in: wp.array[int],
+  group_list_in: wp.array2d[int],
+  ntile_in: wp.array[int],
+  # Out:
+  ntile_count_out: wp.array[int],
+  ntile_slot_out: wp.array[int],
+):
+  """Counts the large groups by their tiles, for _large_init's order."""
+  p = wp.tid()
+  if p < group_count_in[4]:
+    # the order among those of a count is the blocks', not the results'
+    ntile_slot_out[p] = wp.atomic_add(ntile_count_out, ntile_in[group_list_in[4, p]], 1)  # kernel_analyzer: ignore[atomic]
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -3148,6 +3170,8 @@ def _large_init(
   ntile_in: wp.array[int],
   vbase_in: wp.array[int],
   group_nv_in: wp.array[int],
+  ntile_count_in: wp.array[int],
+  ntile_slot_in: wp.array[int],
   # Out:
   round_out: wp.array[int],
   active_out: wp.array[int],
@@ -3162,26 +3186,35 @@ def _large_init(
   factor_mode_out: wp.array[int],
   done_out: wp.array[bool],
 ):
-  """A problem of the factorization per large group: its factor is its block of the U pool."""
+  """A problem of the factorization per large group: its factor is its block of the U pool.
+
+  The largest first: the factorization's blocks start in problem order, and a large problem
+  started last would be its tail.
+  """
   p = wp.tid()
+  count = group_count_in[4]
   nhead_out[p] = 0
   flips_out[p] = wp.vec3i(0)
   if p == 0:
     round_out[0] = 0
-    active_out[0] = group_count_in[4]
-  u = int(-1)
-  if p < group_count_in[4]:
-    u = group_list_in[4, p]
-  pool_unit_out[p] = u
+    active_out[0] = count
   # all are seeded at the start (_seed_large)
-  done_out[p] = u < 0
-  if u >= 0:
-    factor_mode_out[u] = 0
-    pool_world_out[p] = u // ntree
-    pool_base_out[p] = _TILE * _TILE * tilebase_in[u]
-    pool_ntile_out[p] = ntile_in[u]
-    pool_vbase_out[p] = vbase_in[u]
-    pool_ndof_out[p] = group_nv_in[u]
+  done_out[p] = p >= count
+  if p >= count:
+    pool_unit_out[p] = -1
+    return
+  u = group_list_in[4, p]
+  nt = ntile_in[u]
+  r = ntile_slot_in[p]
+  for t in range(nt + 1, ntile_count_in.shape[0]):
+    r += ntile_count_in[t]
+  pool_unit_out[r] = u
+  factor_mode_out[u] = 0
+  pool_world_out[r] = u // ntree
+  pool_base_out[r] = _TILE * _TILE * tilebase_in[u]
+  pool_ntile_out[r] = nt
+  pool_vbase_out[r] = vbase_in[u]
+  pool_ndof_out[r] = group_nv_in[u]
 
 
 @wp.func
@@ -4348,6 +4381,12 @@ def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
   lg = _create_large(m, d, ctx.qacc.shape[1])
   pool = lg.pool
   wp.launch(
+    _large_order,
+    dim=pool.unit.shape[0],
+    inputs=[ctx.group_count, ctx.group_list, ctx.ntile.reshape(flat)],
+    outputs=[lg.ntile_count, lg.ntile_slot],
+  )
+  wp.launch(
     _large_init,
     dim=pool.unit.shape[0],
     inputs=[
@@ -4358,6 +4397,8 @@ def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       ctx.ntile.reshape(flat),
       ctx.vbase.reshape(flat),
       g.group_nv.reshape(flat),
+      lg.ntile_count,
+      lg.ntile_slot,
     ],
     outputs=[
       lg.round,
