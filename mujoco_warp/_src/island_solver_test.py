@@ -2007,6 +2007,7 @@ class IslandSolverTest(parameterized.TestCase):
       d = mjw.put_data(mjm, mjd, njmax=64)
       mjw.make_constraint(m, d)
       d.qacc_warmstart.zero_()
+      _prefill(d)
       with contextlib.ExitStack() as stack:
         if not onchip:
           stack.enter_context(_megakernel_groups())
@@ -2021,10 +2022,15 @@ class IslandSolverTest(parameterized.TestCase):
       self.assertEqual(kind.called, onchip)
       results.append(d.qacc.numpy()[0])
     g = island.group_buffers(m, d)
+    group_nv = g.group_nv.numpy()[0]
+    group = int(np.argmax(group_nv))
+    row0 = int(g.group_iefcadr.numpy()[0, group])
+    nrow = int(g.group_nefc.numpy()[0, group])
     self.assertEqual(d.tree_awake.numpy()[0, 3], 0)
-    self.assertEqual(int(g.group_nv.numpy()[0].max()), 27)
-    self.assertGreater(int(g.group_nefc.numpy()[0].max()), nr)
-    self.assertGreater(int(d.efc.J_rownnz.numpy()[0, : d.nefc.numpy()[0]].max()), island_solver._TILE)
+    self.assertEqual(int(group_nv[group]), 27)
+    self.assertGreater(nrow, nr)
+    # a staged row has more entries than the block's threads
+    self.assertGreater(int(d.efc.J_rownnz.numpy()[0, row0 + nr : row0 + nrow].max()), island_solver._TILE)
     np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-4)
 
   def test_speculative_contacts(self):

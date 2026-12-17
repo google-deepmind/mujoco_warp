@@ -10615,6 +10615,8 @@ def solve_megakernel_onchip(
   # (a group has rows)
   if groups and run_qacc_smooth:
     raise ValueError("On-chip island groups require run_qacc_smooth=False.")
+  if sleep and not groups:
+    raise ValueError("On-chip sleep filtering requires groups=True.")
   ISLAND = groups
   SLEEP = sleep
   # the island solver's list of the groups: of up to 32 dofs, or of 33 to 48
