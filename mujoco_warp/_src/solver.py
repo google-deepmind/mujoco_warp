@@ -10629,11 +10629,12 @@ def solve_megakernel_onchip(
   if nv <= _ONCHIP_BOUND_MAX_DOFS and not elliptic:
     threads_per_sm = 512
   elif nv > 32:
-    # two warps: 4 blocks per SM, which keeps the kernel in registers
+    # two warps: 4 blocks per SM, which leaves a thread all 255 registers
     threads_per_sm = 256
     if arch >= 100 and not groups:
-      # 5 blocks: sm_100 and newer fit a world's kernel into the registers that leaves, with
-      # little spilled (measured: 56 bytes per thread, 300 and more on sm_90 and older)
+      # 5 blocks: sm_100 and newer fit a world's kernel into the registers that leaves with 56
+      # bytes per thread spilled (measured; sm_90 and older spill 300 and more, against 48 to
+      # 192 at 4 blocks)
       threads_per_sm = 320
   NR = nr_shared  # rows whose Jacobian row is held in shared memory
   NRV = nr_values  # rows whose values are, NR or more
@@ -12003,7 +12004,7 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       int(m.opt.warn_overflow),
       warmstart,
       run_qacc_smooth,
-      False,
+      False,  # groups
       d.qacc.device.arch,
     ),
     dim=d.nworld,
