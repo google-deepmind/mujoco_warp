@@ -2593,6 +2593,228 @@ class SensorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
+  def _assert_flex_sensor_parity(self, mjm, mjd, m, d, nworld):
+    """Compares POS and ACC sensor outputs against MuJoCo C across distinct worlds."""
+    expected = [mjd.sensordata.copy()]
+    if nworld == 2:
+      # Perturb world 1 contacts and forces directly to avoid compiling flex collision/solver.
+      mjd.contact.dist[: mjd.ncon] *= 0.5
+      mjd.efc_force[: mjd.nefc] *= 2.0
+      mujoco.mj_sensorPos(mjm, mjd)
+      mujoco.mj_sensorAcc(mjm, mjd)
+      expected.append(mjd.sensordata.copy())
+
+      worldids = d.contact.worldid.numpy()[: d.nacon.numpy()[0]]
+      contact_dist = d.contact.dist.numpy()
+      contact_dist[np.flatnonzero(worldids == 1)] = mjd.contact.dist[: mjd.ncon]
+      d.contact.dist.assign(contact_dist)
+
+      efc_force = d.efc.force.numpy()
+      efc_force[1, : mjd.nefc] = mjd.efc_force[: mjd.nefc]
+      d.efc.force.assign(efc_force)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    mjw.sensor_acc(m, d)
+    sensordata = d.sensordata.numpy()
+    np.testing.assert_allclose(sensordata, expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_flex_geom_touch_and_contact_sensors(self, nworld):
+    """Tests touch and contact sensors resolve flex-geom contact bodies."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 0.1"/>
+          <site name="floor_site" type="box" size="5 5 0.05"/>
+          <body name="interp0_parent" pos="0 -1 0.06">
+            <flexcomp name="interp0" dim="3" dof="trilinear" count="2 2 2" spacing="0.1 0.1 0.1" radius="0.02">
+              <contact selfcollide="none"/>
+            </flexcomp>
+          </body>
+          <body name="rope_parent">
+            <body name="r0" pos="-0.2 0 0.05">
+              <site name="r0_site" size="0.2"/>
+            </body>
+            <body name="r1" pos="0 0 0.05">
+              <site name="r1_site" size="0.2"/>
+            </body>
+            <body name="r2" pos="0.2 0 0.01">
+              <joint type="slide"/>
+              <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+              <site name="r2_site" size="0.25"/>
+              <site name="r2_below" size="0.01" pos="0 0 -0.05"/>
+              <site name="r2_above" size="0.01" pos="0 0 0.05"/>
+            </body>
+          </body>
+          <body pos="-0.1 0 0.08">
+            <joint type="slide"/>
+            <geom name="ball_static" size="0.02" mass="0.5"/>
+          </body>
+          <body pos="0.1 0 0.06">
+            <joint type="slide"/>
+            <geom name="ball_mixed" size="0.02" mass="0.5"/>
+          </body>
+          <body name="interp1_parent" pos="0 1 0.06">
+            <flexcomp name="interp1" dim="3" dof="trilinear" count="2 2 2" spacing="0.1 0.1 0.1" radius="0.02">
+              <pin id="0"/>
+              <contact selfcollide="none"/>
+            </flexcomp>
+          </body>
+          <body name="decoy">
+            <geom pos="10 0 1" size="0.05"/>
+            <site name="decoy_site" size="5"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="pad" dim="1" body="r0 r2" element="0 1">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+          </flex>
+          <flex name="rope" dim="1" radius="0.02" body="r0 r1 r2" element="0 1 1 2">
+            <contact selfcollide="none"/>
+          </flex>
+        </deformable>
+        <sensor>
+          <touch name="floor_touch" site="floor_site"/>
+          <touch name="r0_touch" site="r0_site"/>
+          <touch name="r1_touch" site="r1_site"/>
+          <touch name="r2_touch" site="r2_site"/>
+          <touch name="r2_below_touch" site="r2_below"/>
+          <touch name="r2_above_touch" site="r2_above"/>
+          <touch name="decoy_touch" site="decoy_site"/>
+          <contact name="r2_floor" body1="r2" geom2="floor" data="found dist pos normal tangent" reduce="mindist"/>
+          <contact name="r0_static_elem" body1="r0" geom2="ball_static" data="found force dist pos normal" reduce="mindist"/>
+          <contact name="r1_none" body1="r1"/>
+          <contact name="r2_mixed_elem" body1="r2" geom2="ball_mixed" data="found force dist pos normal" reduce="mindist"/>
+          <contact name="rope_subtree" subtree1="rope_parent" data="found force torque pos" reduce="netforce"/>
+          <contact name="interp0_node0" body1="interp0_0_0_0" data="found force" reduce="netforce"/>
+          <contact name="interp1_pinned" body1="interp1_parent"/>
+          <contact name="interp1_node1" body1="interp1_0_0_1" data="found force" reduce="netforce"/>
+          <contact name="interp1_subtree" subtree1="interp1_parent"/>
+          <contact name="decoy_contact" body1="decoy"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    # Confirm the last geom belongs to the decoy body and flex offsets are non-zero.
+    decoy_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "decoy")
+    self.assertEqual(int(mjm.geom_bodyid[-1]), decoy_id)
+    rope_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "rope")
+    interp0_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "interp0")
+    interp1_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "interp1")
+    self.assertGreater(int(mjm.flex_vertadr[rope_id]), 0)
+    self.assertGreater(int(mjm.flex_elemdataadr[rope_id]), 0)
+    self.assertGreater(int(mjm.flex_nodeadr[interp1_id]), 0)
+    self.assertGreaterEqual(int(mjm.body_treeid[mjm.flex_nodebodyid[mjm.flex_nodeadr[interp0_id]]]), 0)
+    self.assertLess(int(mjm.body_treeid[mjm.flex_nodebodyid[mjm.flex_nodeadr[interp1_id]]]), 0)
+
+    # Confirm vertex, all-static element, mixed element, and interpolated contacts are all present.
+    con_flex = mjd.contact.flex[: mjd.ncon, 1]
+    con_elem = mjd.contact.elem[: mjd.ncon, 1]
+    con_vert = mjd.contact.vert[: mjd.ncon, 1]
+    self.assertTrue(np.any((con_flex == rope_id) & (con_vert >= 0)))
+    self.assertTrue(np.any((con_flex == rope_id) & (con_elem == 0)))
+    self.assertTrue(np.any((con_flex == rope_id) & (con_elem == 1)))
+    self.assertTrue(np.any(con_flex == interp0_id))
+    self.assertTrue(np.any(con_flex == interp1_id))
+
+    for name in (
+      "floor_touch",
+      "r0_touch",
+      "r2_touch",
+      "r2_below_touch",
+      "r2_floor",
+      "r0_static_elem",
+      "r2_mixed_elem",
+      "rope_subtree",
+      "interp0_node0",
+      "interp1_node1",
+      "interp1_subtree",
+    ):
+      self.assertGreater(float(mjd.sensor(name).data[0]), 0.0, name)
+    for name in ("r1_touch", "r2_above_touch", "decoy_touch", "r1_none", "interp1_pinned", "decoy_contact"):
+      self.assertEqual(float(mjd.sensor(name).data[0]), 0.0, name)
+
+    self._assert_flex_sensor_parity(mjm, mjd, m, d, nworld)
+
+  @parameterized.parameters(1, 2)
+  def test_flex_flex_touch_and_contact_sensors(self, nworld):
+    """Tests touch and contact sensors on a flex-only model with no geoms."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="origin_site" size="0.1"/>
+          <body name="rope1_parent">
+            <body name="a0" pos="-0.1 0 0">
+              <site name="a0_site" size="0.2"/>
+            </body>
+            <body name="a1" pos="0.1 0 0">
+              <joint type="slide"/>
+              <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+              <site name="a1_site" size="0.2"/>
+            </body>
+          </body>
+          <body name="rope2_parent">
+            <body name="b0" pos="0 -0.1 0.03">
+              <joint type="slide"/>
+              <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+              <site name="b0_site" size="0.2"/>
+            </body>
+            <body name="b1" pos="0 0.1 0.03">
+              <joint type="slide"/>
+              <inertial pos="0 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+              <site name="b1_site" size="0.2"/>
+            </body>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="rope1" dim="1" radius="0.02" body="a0 a1" element="0 1">
+            <contact selfcollide="none"/>
+          </flex>
+          <flex name="rope2" dim="1" radius="0.02" body="b0 b1" element="0 1">
+            <contact selfcollide="none"/>
+          </flex>
+        </deformable>
+        <sensor>
+          <touch name="a0_touch" site="a0_site"/>
+          <touch name="a1_touch" site="a1_site"/>
+          <touch name="b0_touch" site="b0_site"/>
+          <touch name="b1_touch" site="b1_site"/>
+          <contact name="a1_b0" body1="a1" body2="b0" data="found force dist pos normal tangent" reduce="mindist"/>
+          <contact name="b0_a1" body1="b0" body2="a1" data="found dist pos normal tangent" reduce="mindist"/>
+          <contact name="subtrees" subtree1="rope1_parent" subtree2="rope2_parent" data="found force" reduce="netforce"/>
+          <contact name="in_site" site="origin_site" data="found dist" reduce="mindist"/>
+          <contact name="a0_none" body1="a0"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    self.assertEqual(mjm.ngeom, 0)
+    self.assertEqual(mjd.ncon, 1)
+    np.testing.assert_array_equal(mjd.contact.geom[: mjd.ncon], [[-1, -1]])
+    for name in ("a1_touch", "b0_touch", "a1_b0", "b0_a1", "subtrees", "in_site"):
+      self.assertGreater(float(mjd.sensor(name).data[0]), 0.0, name)
+    for name in ("a0_touch", "b1_touch", "a0_none"):
+      self.assertEqual(float(mjd.sensor(name).data[0]), 0.0, name)
+
+    self._assert_flex_sensor_parity(mjm, mjd, m, d, nworld)
+
+    # Confirm touch sensors ignore excluded contacts.
+    d.contact.efc_address.fill_(-1)
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_acc(m, d)
+    np.testing.assert_array_equal(d.sensordata.numpy()[:, :4], 0.0)
+
 
 if __name__ == "__main__":
   wp.init()
