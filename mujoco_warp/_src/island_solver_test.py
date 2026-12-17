@@ -1944,7 +1944,10 @@ class IslandSolverTest(parameterized.TestCase):
       d = mjw.put_data(mjm, mjd, njmax=64, njmax_nnz=njmax_nnz)
       mjw.make_constraint(m, d)
       d.qacc_warmstart.zero_()
-      mjw.solve(m, d)
+      with mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind) as kind:
+        mjw.solve(m, d)
+      # (on CUDA the awake groups are solved on-chip, without the sleeping tree's entries)
+      self.assertEqual(kind.called, islands and wp.get_device().is_cuda)
       self.assertEqual(d.overflow.numpy()[0] & int(mjw.OverflowType.NJMAX_NNZ), 0)
       results.append(d.qacc.numpy()[0])
       # exactly the nonzeros of the rows in world order
