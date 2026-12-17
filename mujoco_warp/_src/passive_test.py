@@ -1161,6 +1161,333 @@ class PassiveTest(parameterized.TestCase):
     self.assertGreater(nefc, 0)
     _assert_eq(d.efc.aref.numpy()[0, :nefc], mjd.efc_aref[:nefc], "efc_aref")
 
+  @parameterized.product(
+    nworld=(1, 2),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+  )
+  def test_adhesion_flex_stale_slot(self, nworld, cone):
+    """Verify flex contacts reusing an adhesive rigid contact slot clear stale adhesion."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <body pos="0 0 2">
+            <freejoint name="r1"/>
+            <geom size="0.1" adhesion="7"/>
+          </body>
+          <body pos="0 0 2.15">
+            <freejoint name="r2"/>
+            <geom size="0.1"/>
+          </body>
+          <body pos="0 0 0.5">
+            <freejoint name="probe"/>
+            <geom size="0.05"/>
+          </body>
+          <flexcomp name="f" type="direct" point="-0.1 -0.1 0  0.1 -0.1 0  0 0.1 0" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.cone": cone},
+    )
+
+    # First pass fills contact slots 0..nworld-1 with adhesive rigid-rigid contacts.
+    d.contact.adhesion.fill_(wp.inf)
+    d.qfrc_adhesion.fill_(wp.inf)
+    d.efc.aref.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, nworld)
+    np.testing.assert_array_equal(d.contact.adhesion.numpy()[:nacon], 7.0)
+    qfrc_step1 = d.qfrc_adhesion.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(qfrc_step1[w], mjd.qfrc_adhesion, rtol=1e-5, atol=1e-5)
+
+    # Separate the adhesive rigid pair and bring the non-adhesive probe onto the flex without
+    # clearing d.contact.adhesion, so the flex contacts reuse the previously adhesive slots.
+    r2_qadr = mjm.jnt_qposadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "r2")]
+    probe_qadr = mjm.jnt_qposadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "probe")]
+    qpos = d.qpos.numpy().copy()
+    mjds = []
+    for w in range(nworld):
+      qpos[w, r2_qadr + 2] = 5.0
+      qpos[w, probe_qadr : probe_qadr + 3] = [0.02 * w, -0.01, 0.05 - 0.002 * w]
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+    d.qpos.assign(qpos)
+
+    d.qfrc_adhesion.fill_(wp.inf)
+    d.efc.aref.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, nworld)
+    np.testing.assert_array_equal(d.contact.geom.numpy()[:nacon, 1], -1)
+    np.testing.assert_array_equal(d.contact.adhesion.numpy()[:nacon], 0.0)
+    np.testing.assert_array_equal(d.qfrc_adhesion.numpy(), 0.0)
+
+    nefc_all = d.nefc.numpy()
+    aref_all = d.efc.aref.numpy()
+    for w, mjd_w in enumerate(mjds):
+      self.assertEqual(int(nefc_all[w]), mjd_w.nefc)
+      self.assertGreater(mjd_w.nefc, 0)
+      np.testing.assert_allclose(aref_all[w, : mjd_w.nefc], mjd_w.efc_aref[: mjd_w.nefc], rtol=1e-4, atol=1e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(aref_all[0, : mjds[0].nefc], aref_all[1, : mjds[1].nefc]))
+
+  def test_adhesion_flex_flex_clears_stale(self):
+    """Verify flex-flex contacts overwrite stale adhesion with zero."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <geom size="0.05" pos="0 0 5" adhesion="9"/>
+          <flexcomp name="f1" type="direct" point="-0.1 -0.1 0  0.1 -0.1 0  0 0.1 0" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="f2" type="direct" point="-0.1 -0.1 0.005  0.1 -0.1 0.005  0 0.1 0.005" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    d.nacon.fill_(-1)
+    d.contact.adhesion.fill_(9.0)
+    d.qfrc_adhesion.fill_(wp.inf)
+    mjw.collision(m, d)
+    mjw.passive(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon, 0)
+    np.testing.assert_array_equal(d.contact.geom.numpy()[:nacon], -1)
+    np.testing.assert_array_equal(d.contact.adhesion.numpy()[:nacon], 0.0)
+    np.testing.assert_array_equal(d.qfrc_adhesion.numpy(), 0.0)
+
+  @parameterized.product(
+    case=((0, 0, False), (2, 1, False), (0, 1, False), (0, 0, True)),
+    nworld=(1, 2),
+  )
+  def test_adhesion_flex_geom(self, case, nworld):
+    """Verify geom-flex adhesion mixing, in-gap dim reduction, and equal-and-opposite forces."""
+    geom_prio, flex_prio, in_gap = case
+    geom_prio_attr = f' priority="{geom_prio}"' if geom_prio else ""
+    flex_prio_attr = f' priority="{flex_prio}"' if flex_prio else ""
+    gap_attr = ' gap="0.03"' if in_gap else ""
+    z0 = 0.07 if in_gap else 0.05
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <body pos="0.02 -0.01 {z0}">
+            <freejoint name="probe"/>
+            <geom size="0.05" adhesion="6"{geom_prio_attr}{gap_attr}/>
+          </body>
+          <flexcomp name="f0" type="direct" point="-0.1 -0.1 -2  0.1 -0.1 -2  0 0.1 -2" element="0 1 2">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="f1" type="direct" point="-0.1 -0.1 0  0.1 -0.1 0  0 0.1 0" element="0 1 2">
+            <contact selfcollide="none"{flex_prio_attr}/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    probe_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "probe")
+    probe_qadr = mjm.jnt_qposadr[probe_jnt]
+    probe_dadr = mjm.jnt_dofadr[probe_jnt]
+    f1_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "f1")
+    f1_vadr = mjm.flex_vertadr[f1_id]
+    self.assertGreater(f1_vadr, 0)
+
+    adhesions = [6.0, 9.0][:nworld]
+    if nworld == 2:
+      # Exercise batched geom_adhesion alongside distinct contact positions.
+      m.geom_adhesion = wp.array(np.array([[6.0], [9.0]], dtype=np.float32))
+    qpos = d.qpos.numpy().copy()
+    mjds = []
+    for w in range(nworld):
+      if w == 1:
+        qpos[w, probe_qadr : probe_qadr + 2] = [-0.02, -0.03]
+      mjm_w = copy.deepcopy(mjm)
+      mjm_w.geom_adhesion[0] = adhesions[w]
+      mjd_w = mujoco.MjData(mjm_w)
+      mjd_w.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm_w, mjd_w)
+      mjds.append(mjd_w)
+    d.qpos.assign(qpos)
+
+    d.nacon.fill_(-1)
+    d.contact.adhesion.fill_(wp.inf)
+    d.contact.dim.fill_(-1)
+    d.qfrc_adhesion.fill_(wp.inf)
+    d.qfrc_passive.fill_(wp.inf)
+    d.efc.aref.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, nworld)
+    con_worldid = d.contact.worldid.numpy()[:nacon]
+    con_adhesion = d.contact.adhesion.numpy()[:nacon]
+    con_dim = d.contact.dim.numpy()[:nacon]
+    qfrc_adh = d.qfrc_adhesion.numpy()
+    qfrc_pas = d.qfrc_passive.numpy()
+    nefc_all = d.nefc.numpy()
+    aref_all = d.efc.aref.numpy()
+
+    for w, mjd_w in enumerate(mjds):
+      idx = np.flatnonzero(con_worldid == w)
+      self.assertLen(idx, 1)
+      expected = adhesions[w] if geom_prio >= flex_prio else 0.0
+      self.assertEqual(con_adhesion[idx[0]], expected)
+      self.assertEqual(con_dim[idx[0]], 1 if (in_gap and expected > 0.0) else 3)
+      np.testing.assert_allclose(qfrc_adh[w], mjd_w.qfrc_adhesion, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(qfrc_pas[w], mjd_w.qfrc_passive, rtol=1e-5, atol=1e-5)
+      self.assertEqual(int(nefc_all[w]), mjd_w.nefc)
+      np.testing.assert_allclose(aref_all[w, : mjd_w.nefc], mjd_w.efc_aref[: mjd_w.nefc], rtol=1e-4, atol=1e-4)
+
+      # Verify Newton's 3rd law across the free probe and the three flex vertex bodies.
+      f_probe = qfrc_adh[w, probe_dadr : probe_dadr + 3]
+      f_flex = np.zeros(3)
+      for v in range(mjm.flex_vertnum[f1_id]):
+        vb = mjm.flex_vertbodyid[f1_vadr + v]
+        vd = mjm.body_dofadr[vb]
+        f_flex += qfrc_adh[w, vd : vd + 3]
+      np.testing.assert_allclose(f_probe + f_flex, 0.0, atol=1e-5)
+      if expected > 0.0:
+        self.assertGreater(np.linalg.norm(f_probe), 0.0)
+        self.assertGreater(np.linalg.norm(f_flex), 0.0)
+
+    if nworld == 2 and geom_prio >= flex_prio:
+      self.assertFalse(np.allclose(qfrc_adh[0], qfrc_adh[1]))
+
+  def test_adhesion_flex_plane_vert_and_shared_ancestor(self):
+    """Verify adhesion on plane-vertex and shared-ancestor geom-flex contacts."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0">
+          <flag filterparent="disable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="1 1 0.1" adhesion="4"/>
+          <flexcomp name="fv" type="direct" point="-0.1 -0.1 0.002  0.1 -0.1 0.05  0 0.1 0.05" element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <body name="root" pos="0 0 1">
+            <freejoint/>
+            <geom size="0.02" contype="0" conaffinity="0"/>
+            <body pos="0.02 -0.01 0.05">
+              <joint type="slide"/>
+              <geom size="0.05" adhesion="6"/>
+            </body>
+            <flexcomp name="fs" type="direct" point="-0.1 -0.1 0  0.1 -0.1 0  0 0.1 0" element="0 1 2">
+              <pin id="0"/>
+              <contact selfcollide="none"/>
+            </flexcomp>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    d.nacon.fill_(-1)
+    d.contact.adhesion.fill_(wp.inf)
+    d.qfrc_adhesion.fill_(wp.inf)
+    mjw.collision(m, d)
+    mjw.passive(m, d)
+
+    self.assertEqual(int(d.nacon.numpy()[0]), mjd.ncon)
+    self.assertEqual(mjd.ncon, 2)
+    qfrc_adh = d.qfrc_adhesion.numpy()[0]
+    np.testing.assert_allclose(qfrc_adh, mjd.qfrc_adhesion, rtol=1e-5, atol=1e-5)
+    self.assertGreater(np.linalg.norm(qfrc_adh), 0.0)
+    # Shared root freejoint DOFs must receive zero net internal adhesion force.
+    root_bid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "root")
+    root_dadr = mjm.body_dofadr[root_bid]
+    np.testing.assert_allclose(qfrc_adh[root_dadr : root_dadr + 6], 0.0, atol=1e-5)
+
+  def test_adhesion_flex_interp(self):
+    """Verify passive adhesion distributes equally and oppositely across interpolated flex nodes."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <body pos="0.015 -0.01 0.1">
+            <freejoint name="probe"/>
+            <geom size="0.05" adhesion="5"/>
+          </body>
+          <flexcomp name="f" count="3 3 3" spacing="0.05 0.05 0.05" dim="3" dof="trilinear">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    self.assertGreater(mjd.ncon, 0)
+    self.assertGreater(np.linalg.norm(mjd.qfrc_adhesion), 0.0)
+
+    d.nacon.fill_(-1)
+    d.contact.adhesion.fill_(wp.inf)
+    d.qfrc_adhesion.fill_(wp.inf)
+    mjw.collision(m, d)
+    mjw.passive(m, d)
+
+    self.assertEqual(int(d.nacon.numpy()[0]), mjd.ncon)
+    qfrc_adh = d.qfrc_adhesion.numpy()[0]
+    np.testing.assert_allclose(qfrc_adh, mjd.qfrc_adhesion, rtol=1e-5, atol=1e-5)
+    probe_dadr = mjm.jnt_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "probe")]
+    f_total = qfrc_adh[probe_dadr : probe_dadr + 3].copy()
+    for n in range(mjm.nflexnode):
+      nd = mjm.body_dofadr[mjm.flex_nodebodyid[n]]
+      f_total += qfrc_adh[nd : nd + 3]
+    np.testing.assert_allclose(f_total, 0.0, atol=1e-5)
+
+  def test_adhesion_flex_rod_box(self):
+    """Verify passive adhesion includes 1D box-section DER rod lever-arm and twist terms."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <body pos="0.035 0.012 0.03">
+            <freejoint/>
+            <geom size="0.025" adhesion="5"/>
+          </body>
+          <flexcomp name="strip" count="3 1 1" spacing="0.07 0.07 0.07" dim="1" mass="0.06">
+            <contact selfcollide="none"/>
+            <elasticity young="2e6" damping="0.02" section="box" sectionsize="0.018 0.008"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    self.assertGreater(mjd.ncon, 0)
+    twist_dofs = [
+      mjm.jnt_dofadr[j] for j in range(mjm.njnt) if "twist" in (mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_JOINT, j) or "")
+    ]
+    self.assertNotEmpty(twist_dofs)
+    self.assertGreater(np.max(np.abs(mjd.qfrc_adhesion[twist_dofs])), 0.0)
+
+    d.nacon.fill_(-1)
+    d.contact.adhesion.fill_(wp.inf)
+    d.qfrc_adhesion.fill_(wp.inf)
+    mjw.collision(m, d)
+    mjw.passive(m, d)
+
+    self.assertEqual(int(d.nacon.numpy()[0]), mjd.ncon)
+    np.testing.assert_allclose(d.qfrc_adhesion.numpy()[0], mjd.qfrc_adhesion, rtol=1e-5, atol=1e-5)
+
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "RK4", "implicit", "implicitfast", "discrete"))
   def test_spring_plastic(self, nworld, integrator):
     """Verify plastic springs for joints and tendons match MuJoCo across integrators and worlds."""

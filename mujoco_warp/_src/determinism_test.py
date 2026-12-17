@@ -351,7 +351,7 @@ _FLEX_SHELL_CASES = (
 )
 
 _FLEX_CONTACT_CASES = (
-  dict(testcase_name="sparse", overrides={"opt.jacobian": "SPARSE"}, covers=()),
+  dict(testcase_name="sparse", overrides={"opt.jacobian": "SPARSE"}, covers=("passive._qfrc_adhesion_flex",)),
   dict(testcase_name="dense", overrides={"opt.jacobian": "DENSE"}, covers=()),
 )
 
@@ -720,7 +720,7 @@ class DeterminismTest(parameterized.TestCase):
       xml="""
       <mujoco>
         <worldbody>
-          <geom type="plane" size="2 2 .1"/>
+          <geom type="plane" size="2 2 .1" adhesion="1"/>
           <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .01">
             <edge damping=".1"/>
             <elasticity young="3e3" poisson=".3" thickness="1e-2" damping="1e-3" elastic2d="both"/>
