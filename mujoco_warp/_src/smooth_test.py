@@ -768,6 +768,117 @@ class SmoothTest(parameterized.TestCase):
     mjw.rne(m, d)
     _assert_eq(d.qfrc_bias.numpy()[0], mjd.qfrc_bias, "qfrc_bias")
 
+  @parameterized.parameters(1, 2)
+  def test_rne_sleep_multi_tree_static_base(self, nworld):
+    """Tests rne skips sleeping descendants under a static body parenting multiple trees."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable" sleep="enable"/>
+        </option>
+        <worldbody>
+          <body name="base" pos="0.2 -0.1 0.5">
+            <geom size="0.05" mass="0.5"/>
+            <body name="link0" pos="0 0 0.2">
+              <joint axis="0 1 0"/>
+              <geom pos="0.15 0 0" size="0.05" mass="1.2"/>
+            </body>
+            <body name="sub_base" pos="0.4 0 0">
+              <geom size="0.05" mass="0.7"/>
+              <body name="link1" pos="0 0 0.2">
+                <joint axis="0 1 0"/>
+                <geom pos="0.2 0 0" size="0.05" mass="1.5"/>
+                <body name="link1_child" pos="0.2 0 0">
+                  <joint axis="1 0 0"/>
+                  <geom pos="0 0.1 0" size="0.04" mass="0.8"/>
+                </body>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    base = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "base")
+    link0 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "link0")
+    sub_base = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "sub_base")
+    link1 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "link1")
+    link1_child = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "link1_child")
+    subtree_treeid = m.body_subtree_treeid.numpy()
+    self.assertEqual(subtree_treeid[base], -1)
+    self.assertEqual(subtree_treeid[sub_base], 1)
+
+    # Populate pre-sleep static body cacc (-gravity) before putting trees to sleep.
+    mjw.rne(m, d)
+
+    # Sleep tree 1 in world 0 and tree 0 in world 1 with distinct awake states.
+    tree_awake = np.array([[1, 0], [0, 1]][:nworld], dtype=np.int32)
+    qpos = np.zeros((nworld, mjm.nq), dtype=np.float32)
+    qvel = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qpos[0, 0] = 0.3
+    qvel[0, 0] = 1.5
+    if nworld == 2:
+      qpos[1, 1:] = [-0.4, 0.5]
+      qvel[1, 1:] = [-1.2, 0.8]
+    d.tree_awake.assign(tree_awake)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+    mjw.com_vel(m, d)
+
+    scratch = wp.empty((nworld, m.nbody), dtype=wp.spatial_vector)
+
+    def _run_rne_with_nan_scratch():
+      d.cfrc_int.fill_(wp.inf)
+      d.qfrc_bias.fill_(wp.inf)
+      scratch.fill_(wp.nan)
+      mjw.rne(m, d, cfrc_int_in=scratch)
+
+    # Compute MuJoCo C reference via mj_rnePostConstraint with zero qacc and no external forces.
+    mjds = []
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mjd_ref.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_ref)
+      mjd_ref.qacc[:] = 0.0
+      mujoco.mj_rnePostConstraint(mjm, mjd_ref)
+      mjds.append(mjd_ref)
+
+    _run_rne_with_nan_scratch()
+    cfrc_int = d.cfrc_int.numpy()
+    qfrc_bias = d.qfrc_bias.numpy()
+    for w, mjd_ref in enumerate(mjds):
+      # mj_rne accumulates only awake and static bodies (body_awake_ind), omitting sleeping trees.
+      sleeping_root = link1 if tree_awake[w, 0] else link0
+      expected_base = mjd_ref.cfrc_int[base] - mjd_ref.cfrc_int[sleeping_root]
+      np.testing.assert_allclose(cfrc_int[w, base], expected_base, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(cfrc_int[w, 0], expected_base, rtol=1e-5, atol=1e-5)
+      awake_bodies = (link0,) if tree_awake[w, 0] else (sub_base, link1, link1_child)
+      skipped_bodies = (sub_base, link1, link1_child) if tree_awake[w, 0] else (link0,)
+      for b in awake_bodies:
+        np.testing.assert_allclose(cfrc_int[w, b], mjd_ref.cfrc_int[b], rtol=1e-5, atol=1e-5)
+      for b in skipped_bodies:
+        self.assertTrue(np.all(np.isinf(cfrc_int[w, b])))
+      awake_dofs = tree_awake[w, mjm.dof_treeid] == 1
+      np.testing.assert_allclose(qfrc_bias[w, awake_dofs], mjd_ref.qfrc_bias[awake_dofs], rtol=1e-5, atol=1e-5)
+      self.assertTrue(np.all(np.isinf(qfrc_bias[w, ~awake_dofs])))
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(cfrc_int[0, base], cfrc_int[1, base]))
+
+    # With all child trees asleep, only static bodies remain in the base subtree sum.
+    d.tree_awake.zero_()
+    _run_rne_with_nan_scratch()
+    cfrc_int_asleep = d.cfrc_int.numpy()
+    for w, mjd_ref in enumerate(mjds):
+      expected_static = mjd_ref.cfrc_int[base] - mjd_ref.cfrc_int[link0] - mjd_ref.cfrc_int[link1]
+      np.testing.assert_allclose(cfrc_int_asleep[w, base], expected_static, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(cfrc_int_asleep[w, 0], expected_static, rtol=1e-5, atol=1e-5)
+
   @parameterized.named_parameters(_tree_cases(("gravity", 0), ("nogravity", DisableBit.GRAVITY)))
   def test_rne_postconstraint(self, gravity, model):
     """Tests rne_postconstraint."""
