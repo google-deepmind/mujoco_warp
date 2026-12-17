@@ -520,6 +520,83 @@ class SmoothTest(parameterized.TestCase):
       if nworld == 2:
         self.assertFalse(np.allclose(xquat[0][body_awake], xquat[1][body_awake]))
 
+  @parameterized.parameters(False, True)
+  def test_kinematics_quat_normalization(self, use_lanes):
+    """Tests that kinematics snaps zero and sub-MJ_MINVAL quaternions to (1, 0, 0, 0)."""
+    # Batch degenerate, near-threshold, and unnormalized quaternions across worlds.
+    quats = (
+      (0.0, 0.0, 0.0, 0.0),
+      (0.0, 1e-20, 0.0, 0.0),
+      (0.0, 1e-16, 0.0, 0.0),
+      (1e-14, 0.0, 1e-14, 0.0),
+      (1.0, 2.0, -3.0, 4.0),
+    )
+    ctx = mock.patch.object(wp.config, "enable_cpu_blocks", True) if use_lanes else contextlib.nullcontext()
+    with ctx:
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <worldbody>
+            <body mocap="true">
+              <geom size="0.1"/>
+              <body pos="1 0 0">
+                <geom size="0.05"/>
+              </body>
+            </body>
+            <body pos="0 0 1">
+              <freejoint/>
+              <geom size="0.1"/>
+              <body pos="0.2 0 0">
+                <joint type="ball" pos="0.05 0 0"/>
+                <geom size="0.05"/>
+              </body>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+        nworld=len(quats),
+      )
+
+      qpos = d.qpos.numpy().copy()
+      mocap_quat = d.mocap_quat.numpy().copy()
+      qpos[:, 3:7] = quats
+      qpos[:, 7:11] = quats
+      mocap_quat[:, 0] = quats
+      d.qpos.assign(qpos)
+      d.mocap_quat.assign(mocap_quat)
+
+      # Skip constant worldbody frames initialized by make_data.
+      for arr in (d.xpos, d.xquat):
+        arr[:, 1:].fill_(wp.inf)
+      for arr in (d.xanchor, d.xaxis):
+        arr.fill_(wp.inf)
+
+      if use_lanes:
+        self.assertTrue(m.kinematics_lanes)
+        self.assertGreater(m.kinematics_lanes[0].ancestorid.shape[0], 0)
+        smooth._kinematics_lanes_launch(m, d)
+      else:
+        # Force the branch traversal on CUDA as well as CPU.
+        m.kinematics_lanes = ()
+        mjw.kinematics(m, d)
+
+      xpos, xquat, xanchor, xaxis = d.xpos.numpy(), d.xquat.numpy(), d.xanchor.numpy(), d.xaxis.numpy()
+      expected_identity = np.broadcast_to([1.0, 0.0, 0.0, 0.0], (mjm.nbody - 1, 4))
+      for w, quat in enumerate(quats):
+        if np.linalg.norm(quat) < types.MJ_MINVAL:
+          np.testing.assert_array_equal(xquat[w, 1:], expected_identity)
+        ref = mujoco.MjData(mjm)
+        ref.qpos[:] = qpos[w]
+        ref.mocap_quat[:] = mocap_quat[w]
+        mujoco.mj_kinematics(mjm, ref)
+        np.testing.assert_allclose(xpos[w], ref.xpos, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xquat[w], ref.xquat, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xanchor[w], ref.xanchor, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(xaxis[w], ref.xaxis, rtol=1e-5, atol=1e-5)
+
+      self.assertFalse(np.allclose(xquat[0], xquat[3]))
+      self.assertFalse(np.allclose(xquat[0], xquat[4]))
+
   @parameterized.named_parameters(_tree_cases())
   def test_com_pos(self, model):
     """Tests com_pos."""
@@ -1752,6 +1829,72 @@ class SmoothTest(parameterized.TestCase):
 
     if nworld == 2:
       self.assertFalse(np.allclose(d.actuator_length.numpy()[0], d.actuator_length.numpy()[1]))
+
+  def test_transmission_quat_normalization(self):
+    """Tests that free and ball transmissions normalize degenerate quaternions like MuJoCo."""
+    # Batch degenerate, near-threshold, and unnormalized quaternions across worlds.
+    quats = (
+      (0.0, 0.0, 0.0, 0.0),
+      (0.0, 1e-20, 0.0, 0.0),
+      (0.0, 1e-16, 0.0, 0.0),
+      (1e-14, 0.0, 1e-14, 0.0),
+      (1.0, 2.0, -3.0, 4.0),
+    )
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <freejoint name="free"/>
+            <geom size="0.1"/>
+          </body>
+          <body pos="1 0 0">
+            <joint name="ball" type="ball"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor jointinparent="free" gear="0 0 0 1 2 3"/>
+          <motor joint="ball" gear="1 2 3"/>
+          <motor jointinparent="ball" gear="1 2 3"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=len(quats),
+    )
+
+    qpos = d.qpos.numpy().copy()
+    qpos[:, 3:7] = quats
+    qpos[:, 7:11] = quats
+    d.qpos.assign(qpos)
+
+    for arr in (d.actuator_length, d.actuator_moment):
+      arr.fill_(wp.inf)
+    for arr in (d.moment_rownnz, d.moment_rowadr, d.moment_colind):
+      arr.fill_(-1)
+
+    mjw.transmission(m, d)
+
+    actuator_length = d.actuator_length.numpy()
+    actuator_moment_sparse = d.actuator_moment.numpy()
+    moment_rownnz = d.moment_rownnz.numpy()
+    moment_rowadr = d.moment_rowadr.numpy()
+    moment_colind = d.moment_colind.numpy()
+
+    for w in range(len(quats)):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = qpos[w]
+      mujoco.mj_transmission(mjm, ref)
+      np.testing.assert_allclose(actuator_length[w], ref.actuator_length, rtol=1e-5, atol=1e-5)
+
+      mj_moment = np.zeros((mjm.nu, mjm.nv), dtype=ref.actuator_moment.dtype)
+      mujoco.mju_sparse2dense(mj_moment, ref.actuator_moment, ref.moment_rownnz, ref.moment_rowadr, ref.moment_colind)
+      moment = np.zeros((mjm.nu, mjm.nv), dtype=ref.actuator_moment.dtype)
+      mujoco.mju_sparse2dense(moment, actuator_moment_sparse[w], moment_rownnz[w], moment_rowadr[w], moment_colind[w])
+      np.testing.assert_allclose(moment, mj_moment, rtol=1e-5, atol=1e-5)
+
+    self.assertFalse(np.allclose(actuator_length[0], actuator_length[3]))
+    self.assertFalse(np.allclose(actuator_length[0], actuator_length[4]))
 
   @parameterized.product(
     keyframe=list(range(4)), cone=list(ConeType), jacobian=[mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE]

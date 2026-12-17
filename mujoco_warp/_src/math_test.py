@@ -25,6 +25,7 @@ from mujoco_warp._src.math import eig3
 from mujoco_warp._src.math import free_bias_vel_blocks
 from mujoco_warp._src.math import lu_factor_6x6
 from mujoco_warp._src.math import lu_solve_6x6
+from mujoco_warp._src.math import normalize_quat
 from mujoco_warp._src.math import safe_sqrt
 from mujoco_warp._src.math import upper_tri_index
 from mujoco_warp._src.math import upper_trid_index
@@ -113,6 +114,53 @@ def _safe_sqrt(
   x = x_in[i]
   root = safe_sqrt(x)
   y_out[i] = wp.where(x > 0.0, root, x) if masked else root
+
+
+@wp.kernel(enable_backward=False)
+def _normalize_quat_kernel(
+  # In:
+  q_in: wp.array[wp.quat],
+  # Out:
+  q_out: wp.array[wp.quat],
+):
+  i = wp.tid()
+  q_out[i] = normalize_quat(q_in[i])
+
+
+class NormalizeQuatTest(absltest.TestCase):
+  """Tests for (w, x, y, z) quaternion normalization."""
+
+  def test_normalize_quat(self):
+    raw = np.array([1.0, 2.0, -3.0, 4.0], dtype=np.float32)
+    inputs = np.array(
+      [
+        [0.0, 0.0, 0.0, 0.0],
+        [0.0, 1e-17, 0.0, 0.0],
+        [0.0, 1e-16, 0.0, 0.0],
+        [0.0, 0.0, 1e-14, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        raw,
+      ],
+      dtype=np.float32,
+    )
+    expected = np.array(
+      [
+        [1.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        raw / np.linalg.norm(raw),
+      ],
+      dtype=np.float32,
+    )
+    q_in = wp.array(inputs, dtype=wp.quat)
+    q_out = wp.empty(len(inputs), dtype=wp.quat)
+    q_out.fill_(wp.inf)
+    wp.launch(_normalize_quat_kernel, dim=len(inputs), inputs=[q_in], outputs=[q_out])
+    actual = q_out.numpy()
+    np.testing.assert_array_equal(actual[:3], expected[:3])
+    np.testing.assert_allclose(actual[3:], expected[3:], rtol=1e-6, atol=1e-6)
 
 
 class SafeSqrtTest(parameterized.TestCase):
