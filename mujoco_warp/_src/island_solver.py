@@ -2143,17 +2143,9 @@ def _onchip_groups(m: types.Model, d: types.Data) -> int:
   elliptic worlds of one warp with a dense Jacobian.
   """
   J = d.efc.J
-  if (
-    not d.qacc.device.is_cuda
-    or m.opt.iterations == 0
-    # a sparse row can hold the DOFs of sleeping trees, which are outside its group
-    or m.opt.enableflags & types.EnableBit.SLEEP
-    # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a
-    # contiguous efc.J
-    or J.ptr is None
-    or J.ptr % 16 != 0
-    or not J.is_contiguous
-  ):
+  # the copies of dense rows are 16 bytes each: _island_world aligns the rows within a contiguous
+  # efc.J
+  if not d.qacc.device.is_cuda or m.opt.iterations == 0 or J.ptr is None or J.ptr % 16 != 0 or not J.is_contiguous:
     return 0
   return _ONCHIP_DENSE if m.opt.cone == types.ConeType.ELLIPTIC else _ONCHIP_ALL
 
@@ -2195,6 +2187,7 @@ def _launch_onchip_kind(
       True,
       False,
       True,
+      bool(m.opt.enableflags & types.EnableBit.SLEEP),
     ),
     dim=_nblock(d),
     inputs=[

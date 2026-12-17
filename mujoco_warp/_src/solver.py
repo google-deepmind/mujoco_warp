@@ -10601,6 +10601,7 @@ def solve_megakernel_onchip(
   warmstart: bool,
   run_qacc_smooth: bool,
   groups: bool = False,
+  sleep: bool = False,
 ):
   """The Newton solve of a world in one block, with its state on-chip.
 
@@ -10608,11 +10609,14 @@ def solve_megakernel_onchip(
   dense rows, or with sparse rows if is_sparse (nv is at most 32, or up to 48 for the groups of
   33 to 48 dofs). A group's dofs and rows are a range of the island solver's dof rows and of the
   world's rows, and the dofs past its own are padding.
+  sleep: a group's sparse rows can have nonzeros on the dofs of sleeping trees, which are outside
+  the group and rest.
   """
   # (a group has rows)
   if groups and run_qacc_smooth:
     raise ValueError("On-chip island groups require run_qacc_smooth=False.")
   ISLAND = groups
+  SLEEP = sleep
   # the island solver's list of the groups: of up to 32 dofs, or of 33 to 48
   LIST = 1 if nv <= 32 else 2
   TS = nv
@@ -10752,9 +10756,14 @@ def solve_megakernel_onchip(
       fallback_out[worldid, row0 + r] = v
 
   @wp.func
-  def group_col(dof2row_in: wp.array2d[int], worldid: int, dof0: int, dofid: int) -> int:
-    """A dof's place among a group's dofs (without sleeping trees a row has no other dofs)."""
-    return dof2row_in[worldid, dofid] - dof0
+  def group_col(dof2row_in: wp.array2d[int], worldid: int, dof0: int, ndof: int, dofid: int) -> int:
+    """A dof's place among a group's dofs; -1 for a sleeping tree's dof, which is in no group."""
+    col = dof2row_in[worldid, dofid] - dof0
+    if wp.static(SLEEP):
+      # (sleeping dofs map to the last dof row, past every group's)
+      if col >= ndof:
+        col = -1
+    return col
 
   # ---- elliptic cones: a contact's rows follow each other, and each reads the others
   @wp.func
@@ -10902,6 +10911,7 @@ def solve_megakernel_onchip(
     jstride: int,
     grow0: int,
     dof0: int,
+    ndof: int,
     dof2row_in: wp.array2d[int],
   ):
     """Starts the copies of Jacobian rows [row0, row0 + nrow) to shared memory at dst.
@@ -10926,9 +10936,9 @@ def solve_megakernel_onchip(
             if wp.static(ISLAND):
               for u in range(8):
                 if k0 + u < rownnz:
-                  cols[u] = group_col(dof2row_in, worldid, dof0, cols[u])
+                  cols[u] = group_col(dof2row_in, worldid, dof0, ndof, cols[u])
             for u in range(8):
-              if k0 + u < rownnz:
+              if k0 + u < rownnz and (wp.static(not SLEEP) or cols[u] >= 0):
                 copy_async(sf, dst + q * wp.static(TSP) + cols[u], efc_J_in, worldid, 0, rowadr + k0 + u)
     else:
       for e in range(tid, nrow * wp.static(TSP4), wp.static(BLOCK)):
@@ -10961,6 +10971,7 @@ def solve_megakernel_onchip(
     jstride: int,
     grow0: int,
     dof0: int,
+    ndof: int,
     dof2row_in: wp.array2d[int],
   ):
     """Starts the copies of a group of rows that passes through shared memory to its buffer."""
@@ -10976,16 +10987,24 @@ def solve_megakernel_onchip(
         if row0 + c < row_end:
           nnz[c] = efc_J_rownnz_in[worldid, grow0 + row0 + c]
           adr[c] = efc_J_rowadr_in[worldid, grow0 + row0 + c] + tid
-      for c in range(wp.static(STAGE)):
-        if tid < nnz[c]:
-          col[c] = efc_J_colind_in[worldid, 0, adr[c]]
-      if wp.static(ISLAND):
+      if wp.static(SLEEP):
+        # (with the nonzeros on sleeping trees' dofs a row can have more entries than threads)
+        for c in range(wp.static(STAGE)):
+          for e in range(tid, nnz[c], wp.static(BLOCK)):
+            colc = group_col(dof2row_in, worldid, dof0, ndof, efc_J_colind_in[worldid, 0, adr[c] - tid + e])
+            if colc >= 0:
+              copy_async(sf, dst + c * wp.static(TSP) + colc, efc_J_in, worldid, 0, adr[c] - tid + e)
+      else:
+        for c in range(wp.static(STAGE)):
+          if tid < nnz[c]:
+            col[c] = efc_J_colind_in[worldid, 0, adr[c]]
+        if wp.static(ISLAND):
+          for c in range(wp.static(STAGE)):
+            if col[c] >= 0:
+              col[c] = group_col(dof2row_in, worldid, dof0, ndof, col[c])
         for c in range(wp.static(STAGE)):
           if col[c] >= 0:
-            col[c] = group_col(dof2row_in, worldid, dof0, col[c])
-      for c in range(wp.static(STAGE)):
-        if col[c] >= 0:
-          copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
+            copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
     else:
       request_rows(
         efc_J_rownnz_in,
@@ -11003,6 +11022,7 @@ def solve_megakernel_onchip(
         jstride,
         grow0,
         dof0,
+        ndof,
         dof2row_in,
       )
 
@@ -11021,6 +11041,7 @@ def solve_megakernel_onchip(
     jstride: int,
     grow0: int,
     dof0: int,
+    ndof: int,
     dof2row_in: wp.array2d[int],
   ) -> float:
     """Jacobian row r times VEC, for a row that is not held in shared memory."""
@@ -11028,8 +11049,9 @@ def solve_megakernel_onchip(
     if wp.static(IS_SPARSE and ISLAND):
       rowadr = efc_J_rowadr_in[worldid, grow0 + r]
       for k in range(efc_J_rownnz_in[worldid, grow0 + r]):
-        col = group_col(dof2row_in, worldid, dof0, efc_J_colind_in[worldid, 0, rowadr + k])
-        acc += efc_J_in[worldid, 0, rowadr + k] * wp.tile_extract(sf, VEC + col)
+        col = group_col(dof2row_in, worldid, dof0, ndof, efc_J_colind_in[worldid, 0, rowadr + k])
+        if wp.static(not SLEEP) or col >= 0:
+          acc += efc_J_in[worldid, 0, rowadr + k] * wp.tile_extract(sf, VEC + col)
     elif wp.static(IS_SPARSE):
       rowadr = efc_J_rowadr_in[worldid, r]
       for k in range(efc_J_rownnz_in[worldid, r]):
@@ -11284,6 +11306,7 @@ def solve_megakernel_onchip(
         jstride,
         row0,
         dof0,
+        ndof,
         dof2row_in,
       )
       for q in range(wp.static(NRQ)):
@@ -11312,6 +11335,7 @@ def solve_megakernel_onchip(
               jstride,
               row0,
               dof0,
+              ndof,
               dof2row_in,
             )
           fset(sf, JAREF + r, dot - row_aref[q])
@@ -11320,7 +11344,19 @@ def solve_megakernel_onchip(
       for r in range(r_start, nefc, wp.static(BLOCK)):
         ctx_Jaref_out[worldid, row0 + r] = (
           row_dot_global(
-            efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r, jbase, jstride, row0, dof0, dof2row_in
+            efc_J_rownnz_in,
+            efc_J_rowadr_in,
+            efc_J_colind_in,
+            efc_J_in,
+            sf,
+            worldid,
+            r,
+            jbase,
+            jstride,
+            row0,
+            dof0,
+            ndof,
+            dof2row_in,
           )
           - efc_aref_in[worldid, row0 + r]
         )
@@ -11451,6 +11487,7 @@ def solve_megakernel_onchip(
               jstride,
               row0,
               dof0,
+              ndof,
               dof2row_in,
             )
             _copies_commit()
@@ -11493,6 +11530,7 @@ def solve_megakernel_onchip(
                   jstride,
                   row0,
                   dof0,
+                  ndof,
                   dof2row_in,
                 )
                 _copies_commit()
@@ -11559,6 +11597,7 @@ def solve_megakernel_onchip(
                     jstride,
                     row0,
                     dof0,
+                    ndof,
                     dof2row_in,
                   )
                   _copies_commit()
@@ -11717,6 +11756,7 @@ def solve_megakernel_onchip(
                   jstride,
                   row0,
                   dof0,
+                  ndof,
                   dof2row_in,
                 ),
                 ctx_jv_out,
