@@ -2767,13 +2767,15 @@ def _sdf_reduce_emit(
     )
 
 
-def _nsdf_max(m: Model, d: Data) -> int:
+def sdf_pair_count(pair_type_count: tuple[int, ...]) -> int:
+  """Returns the number of collidable SDF geom pairs per world (excluding height fields)."""
   ntypes = len(GeomType)
   sdf_type = GeomType.SDF.value
-  max_sdf_per_world = sum(
-    int(m.geom_pair_type_count[upper_trid_index(ntypes, t, sdf_type)]) for t in range(ntypes) if t != GeomType.HFIELD.value
-  )
-  return int(min(d.naconmax, d.nworld * max_sdf_per_world))
+  return sum(int(pair_type_count[upper_trid_index(ntypes, t, sdf_type)]) for t in range(ntypes) if t != GeomType.HFIELD.value)
+
+
+def _nsdf_max(m: Model, d: Data) -> int:
+  return int(min(d.naconmax, d.nworld * sdf_pair_count(m.geom_pair_type_count)))
 
 
 def _sdf_pool_sizes(m: Model, d: Data) -> Tuple[int, int, int]:

@@ -25,13 +25,16 @@ from mujoco_warp._src.collision_convex import convex_narrowphase
 from mujoco_warp._src.collision_convex import prepare_convex_context
 from mujoco_warp._src.collision_core import CollisionContext
 from mujoco_warp._src.collision_core import create_collision_context
+from mujoco_warp._src.collision_core import pair_uses_multiccd
 from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import sap_range
 from mujoco_warp._src.collision_core import speculative_enabled
 from mujoco_warp._src.collision_flex import flex_collision
+from mujoco_warp._src.collision_primitive import PRIMITIVE_COLLISIONS
 from mujoco_warp._src.collision_primitive import primitive_narrowphase
 from mujoco_warp._src.collision_sdf import prepare_sdf_context
 from mujoco_warp._src.collision_sdf import sdf_narrowphase
+from mujoco_warp._src.collision_sdf import sdf_pair_count
 from mujoco_warp._src.collision_speculative import geom_step_motion
 from mujoco_warp._src.collision_speculative import pair_min_size
 from mujoco_warp._src.collision_speculative import prepare_speculative_context
@@ -57,7 +60,6 @@ from mujoco_warp._src.types import SensorType
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import mat23
 from mujoco_warp._src.types import mat63
-from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec6
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
@@ -1621,57 +1623,6 @@ def _narrowphase(m: Model, d: Data, ctx: CollisionContext, incremental: bool = F
     speculative_narrowphase(m, d, ctx, incremental=incremental)
 
 
-# maximum number of contacts a primitive collider writes for a geom pair
-_PRIMITIVE_MAX_CONTACTS = {
-  (GeomType.PLANE, GeomType.SPHERE): 1,
-  (GeomType.PLANE, GeomType.CAPSULE): 2,
-  (GeomType.PLANE, GeomType.ELLIPSOID): 1,
-  (GeomType.PLANE, GeomType.CYLINDER): 4,
-  (GeomType.PLANE, GeomType.BOX): 8,
-  (GeomType.PLANE, GeomType.MESH): 4,
-  (GeomType.SPHERE, GeomType.SPHERE): 1,
-  (GeomType.SPHERE, GeomType.CAPSULE): 1,
-  (GeomType.SPHERE, GeomType.CYLINDER): 1,
-  (GeomType.SPHERE, GeomType.BOX): 1,
-  (GeomType.CAPSULE, GeomType.CAPSULE): 2,
-  (GeomType.CAPSULE, GeomType.BOX): 2,
-  (GeomType.BOX, GeomType.BOX): 8,
-}
-
-
-def _sensor_collision_counts(m: Model, convex_pairs: list[tuple[GeomType, GeomType]]) -> tuple[int, int, bool]:
-  """Returns the per-world contact and CCD capacity for the collision sensor pairs.
-
-  Also returns whether any collision sensor pair is handled by the SDF narrowphase.
-  """
-  _, primitive_pairs = _collision_table_pairs(m)
-  multiccd = not (m.opt.disableflags & DisableBit.MULTICCD)
-  ngeomtype = len(GeomType)
-  max_con, ccd_count, has_sdf = 0, 0, False
-  # geom types that a model geom can have (flex is not a geom type of collision sensor pairs)
-  model_geomtypes = [g for g in GeomType if g.value <= GeomType.SDF.value]
-  for g1 in model_geomtypes:
-    for g2 in model_geomtypes:
-      if g2 < g1:
-        continue
-      count = m.sensor_collision_pair_type_count[upper_trid_index(ngeomtype, g1.value, g2.value)]
-      if not count:
-        continue
-      if (g1, g2) in primitive_pairs:
-        max_con += count * _PRIMITIVE_MAX_CONTACTS[(g1, g2)]
-      elif (g1, g2) in convex_pairs:
-        ccd_count += count
-        # box-box always uses multiccd and the height field collider writes up to 4 contacts
-        # (a body-specified sensor can pair a height field), whatever DisableBit.MULTICCD says
-        multicontact = multiccd or g1 == GeomType.HFIELD or (g1, g2) == (GeomType.BOX, GeomType.BOX)
-        max_con += count * (4 if multicontact else 1)
-      elif GeomType.SDF in (g1, g2) and g1 != GeomType.HFIELD:
-        # the SDF narrowphase emits up to MJ_MAXCONPAIR contacts per pair and skips height fields
-        has_sdf = True
-        max_con += count * MJ_MAXCONPAIR
-  return max_con, ccd_count, has_sdf
-
-
 @cache_kernel
 def _sensor_collision_pairs(ngeom_dataid: int):
   @wp.kernel(module="unique", enable_backward=False)
@@ -1717,41 +1668,40 @@ def prepare_sensor_collision(m: Model, d: Data) -> Optional[tuple[Model, Data, C
   and a collision context for them, or None if no collision sensor pair can produce a result.
   Call it outside of `wp.capture_if`, then run `collision_sensor` on the returned values.
   """
-  if not m.nsensorcollision:
-    return None
-  convex_pairs, _ = _collision_table_pairs(m)
-  max_con, ccd_count, has_sensor_sdf = _sensor_collision_counts(m, convex_pairs)
+  convex_pairs, primitive_pairs = _collision_table_pairs(m)
+  multiccd = not (m.opt.disableflags & DisableBit.MULTICCD)
+
+  def _count(g1: GeomType, g2: GeomType) -> int:
+    return int(m.sensor_collision_pair_type_count[upper_trid_index(len(GeomType), g1.value, g2.value)])
+
+  max_con = sum(_count(g1, g2) * PRIMITIVE_COLLISIONS[(g1, g2)][1] for g1, g2 in primitive_pairs)
+  ccd_count = 0
+  for g1, g2 in convex_pairs:
+    count = _count(g1, g2)
+    ccd_count += count
+    # the height field collider writes up to 4 contacts; other convex pairs depend on multiccd
+    max_con += count * (4 if g1 == GeomType.HFIELD or pair_uses_multiccd(g1, g2, multiccd) else 1)
+  sdf_count = sdf_pair_count(m.sensor_collision_pair_type_count)
+  max_con += sdf_count * MJ_MAXCONPAIR
   if max_con == 0:
     return None
 
-  nsensor_con = int(d.nworld * max(max_con, m.nsensorcollision))
-  nsensor_ccd = int(min(nsensor_con, d.nworld * ccd_count))
+  # pairs no collider handles (e.g. plane-plane) still take a ctx.collision_pair entry each
+  nsensor_con = d.nworld * max(max_con, int(m.nsensorcollision))
+  nsensor_ccd = d.nworld * ccd_count
   m_sensor = dataclasses.replace(
     m,
     geom_pair_type_count=m.sensor_collision_pair_type_count,
-    has_sdf_geom=has_sensor_sdf,
+    has_sdf_geom=sdf_count > 0,
   )
   # efc_address has width 0 so write_contact_entry does not initialize constraint addresses
+  sizes = {"naconmax": nsensor_con, "nmaxpyramid": 0}
+  unused = ("flex", "elem", "vert", "surfacevel")
   sensor_contact = Contact(
-    dist=wp.empty(nsensor_con, dtype=float),
-    pos=wp.empty(nsensor_con, dtype=wp.vec3),
-    frame=wp.empty(nsensor_con, dtype=wp.mat33),
-    includemargin=wp.empty(nsensor_con, dtype=float),
-    friction=wp.empty(nsensor_con, dtype=vec5),
-    solref=wp.empty(nsensor_con, dtype=wp.vec2),
-    solreffriction=wp.empty(nsensor_con, dtype=wp.vec2),
-    solimp=wp.empty(nsensor_con, dtype=vec5),
-    dim=wp.empty(nsensor_con, dtype=int),
-    geom=wp.empty(nsensor_con, dtype=wp.vec2i),
-    flex=wp.empty(0, dtype=wp.vec2i),
-    elem=wp.empty(0, dtype=wp.vec2i),
-    vert=wp.empty(0, dtype=wp.vec2i),
-    efc_address=wp.empty((nsensor_con, 0), dtype=int),
-    worldid=wp.empty(nsensor_con, dtype=int),
-    type=wp.empty(nsensor_con, dtype=int),
-    geomcollisionid=wp.empty(nsensor_con, dtype=int),
-    adhesion=wp.empty(nsensor_con, dtype=float),
-    surfacevel=wp.empty(0, dtype=wp.vec3),
+    **{
+      f.name: wp.empty(0 if f.name in unused else tuple(sizes[s] for s in f.type.shape), dtype=f.type.dtype)
+      for f in dataclasses.fields(Contact)
+    }
   )
   d_sensor = dataclasses.replace(
     d,
@@ -1763,7 +1713,7 @@ def prepare_sensor_collision(m: Model, d: Data) -> Optional[tuple[Model, Data, C
   )
   ctx = create_collision_context(nsensor_con)
   prepare_convex_context(m_sensor, d_sensor, ctx, convex_pairs)
-  if has_sensor_sdf:
+  if sdf_count > 0:
     prepare_sdf_context(m_sensor, d_sensor, ctx)
   return m_sensor, d_sensor, ctx
 
@@ -1784,11 +1734,7 @@ def collision_sensor(m: Model, d: Data, ctx: CollisionContext):
     inputs=[m.geom_type, m.geom_dataid, m.sensor_collision_pair, d.naconmax],
     outputs=[d.ncollision, ctx.collision_pair, ctx.collision_pairid, ctx.collision_worldid],
   )
-  convex_pairs, primitive_pairs = _collision_table_pairs(m)
-  convex_narrowphase(m, d, ctx, convex_pairs)
-  primitive_narrowphase(m, d, ctx, primitive_pairs)
-  if m.has_sdf_geom:
-    sdf_narrowphase(m, d, ctx)
+  _narrowphase(m, d, ctx)
 
 
 @event_scope

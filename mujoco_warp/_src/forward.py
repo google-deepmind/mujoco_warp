@@ -3949,8 +3949,7 @@ def fwd_position_rows(m: Model, d: Data, factorize: bool, island_rows: bool):
   sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
 
   if m.opt.run_collision_detection:
-    # with contacts disabled there are no contacts to wake bodies, so the second pass is skipped
-    if sleep_enabled and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
+    if sleep_enabled:
       ctx = collision_driver.prepare_collision_context(m, d)
       # Contact callbacks may change geometry between passes; only the internal
       # callback-free path guarantees identical SAP projections.

@@ -28,6 +28,7 @@ from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import multiccd_scratch_dims
+from mujoco_warp._src.collision_core import pair_uses_multiccd
 from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_gjk import GJKResult
@@ -812,16 +813,6 @@ _SPLIT_MIN_NCONMAX = 128
 _PAIR_TYPE_COUNT = len(GeomType) * (len(GeomType) + 1) // 2
 
 
-def _pair_uses_multiccd(geomtype1: int, geomtype2: int, use_multiccd: bool) -> bool:
-  has_face1 = geomtype1 in (GeomType.BOX, GeomType.MESH, GeomType.CYLINDER)
-  has_face2 = geomtype2 in (GeomType.BOX, GeomType.MESH, GeomType.CYLINDER)
-  has_edge1 = geomtype1 == GeomType.CAPSULE
-  has_edge2 = geomtype2 == GeomType.CAPSULE
-  return (geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX) or (
-    use_multiccd and ((has_face1 and has_face2) or (has_edge1 and has_face2) or (has_face1 and has_edge2))
-  )
-
-
 def _ccd_mode(m: Model, d: Data, convex_types: tuple[tuple[int, int, int], ...]) -> Tuple[bool, bool]:
   """Returns (use_packed, use_split) for non-heightfield convex CCD."""
   total_pairs = sum(int(m.geom_pair_type_count[b]) for _, _, b in convex_types)
@@ -1141,7 +1132,7 @@ def _ccd_contact_evaluator(
     witness2[0] = w2
     dists[0] = dist
 
-    if wp.static(_pair_uses_multiccd(geomtype1, geomtype2, use_multiccd)):
+    if wp.static(pair_uses_multiccd(geomtype1, geomtype2, use_multiccd)):
       if not needs_epa and dist < 0.0 and gjk_result.dim > 0:
         ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
         if ccdid >= naccdmax_in:
@@ -1800,7 +1791,7 @@ def _gjk_kernel_builder(
       g1,
       g2,
       gjk_iterations,
-      _pair_uses_multiccd(g1, g2, use_multiccd),
+      pair_uses_multiccd(g1, g2, use_multiccd),
       warn_overflow,
       enable_extrema and (g1 == GeomType.MESH or g2 == GeomType.MESH),
     )
@@ -2343,7 +2334,7 @@ def _epa_kernel_builder(
       g1,
       g2,
       epa_iterations,
-      _pair_uses_multiccd(g1, g2, use_multiccd),
+      pair_uses_multiccd(g1, g2, use_multiccd),
       warn_overflow,
       enable_extrema and (g1 == GeomType.MESH or g2 == GeomType.MESH),
     )

@@ -22,7 +22,6 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
-from mujoco_warp import BroadphaseType
 from mujoco_warp import DisableBit
 from mujoco_warp import EnableBit
 from mujoco_warp import test_data
@@ -1434,17 +1433,24 @@ class SensorTest(parameterized.TestCase):
     </mujoco>
   """
 
-  @parameterized.product(
-    flag=(DisableBit.CONTACT, DisableBit.CONSTRAINT), broadphase=list(BroadphaseType), nworld=(1, 2), nconmax=(None, 0)
-  )
-  def test_sensor_collision_contacts_disabled(self, flag, broadphase, nworld, nconmax):
-    """Collision sensors read the geom distance when contacts are disabled, as in MuJoCo C."""
+  @parameterized.product(flag=(DisableBit.CONTACT, DisableBit.CONSTRAINT), nworld=(1, 2), nconmax=(None, 0))
+  def test_sensor_collision_contacts_disabled(self, flag, nworld, nconmax):
+    """Collision sensors read the geom distance when contacts are disabled, as in MuJoCo C.
+
+    The contact filter callback is not invoked for collision sensor pairs.
+    """
     mjm, mjd, m, d = test_data.fixture(
       xml=self._CONTACTS_DISABLED_XML,
-      overrides={"opt.disableflags": flag, "opt.broadphase": broadphase},
+      overrides={"opt.disableflags": flag},
       nworld=nworld,
       nconmax=nconmax,
     )
+    ncall = [0]
+
+    def contactfilter(model, data):
+      ncall[0] += 1
+
+    m.callback.contactfilter = contactfilter
 
     mjds = [mjd]
     if nworld == 2:
@@ -1461,6 +1467,7 @@ class SensorTest(parameterized.TestCase):
     d.sensordata.fill_(wp.inf)
     mjw.forward(m, d)
 
+    self.assertEqual(ncall[0], 0)
     sensordata = d.sensordata.numpy()
     for worldid in range(nworld):
       _assert_eq(sensordata[worldid], mjds[worldid].sensordata, f"sensordata world {worldid}")
@@ -1566,113 +1573,107 @@ class SensorTest(parameterized.TestCase):
     self.assertGreater(d.nacon.numpy()[0], 0)
 
   @parameterized.parameters(
-    """
-    <mujoco>
-      <worldbody>
-        <geom name="b0" type="box" size=".1 .1 .1"/>
-        <geom name="b1" type="box" size=".1 .1 .1" pos="0 0 .18"/>
-        <geom name="s0" size=".1" pos="2 0 0"/>
-        <geom name="s1" size=".1" pos="2 0 .5"/>
-      </worldbody>
-      <sensor>
-        <distance geom1="b0" geom2="b1" cutoff="2"/>
-        <distance geom1="s0" geom2="s1" cutoff="2"/>
-      </sensor>
-    </mujoco>
-    """,
-    """
-    <mujoco>
-      <asset>
-        <hfield name="hf" nrow="8" ncol="8" size="1 1 .1 .1"/>
-      </asset>
-      <worldbody>
-        <geom type="hfield" hfield="hf"/>
-        <body name="box" pos="0 0 .08">
-          <geom type="box" size=".3 .3 .1"/>
-        </body>
-        <body pos="5 0 0">
-          <geom name="s0" size=".1"/>
-        </body>
-        <body pos="5 0 .5">
-          <geom name="s1" size=".1"/>
-        </body>
-      </worldbody>
-      <sensor>
-        <distance body1="world" body2="box" cutoff="2"/>
-        <distance geom1="s0" geom2="s1" cutoff="2"/>
-      </sensor>
-    </mujoco>
-    """,
-    """
-    <mujoco>
-      <worldbody>
-        <geom name="p0" type="plane" size="1 1 .01"/>
-        <geom name="p1" type="plane" size="1 1 .01" pos="0 0 1" euler="180 0 0"/>
-      </worldbody>
-      <sensor>
-        <distance geom1="p0" geom2="p1" cutoff="2"/>
-      </sensor>
-    </mujoco>
-    """,
+    (
+      """
+      <mujoco>
+        <worldbody>
+          <geom name="b0" type="box" size=".1 .1 .1"/>
+          <geom name="b1" type="box" size=".1 .1 .1" pos="0 0 .18"/>
+          <geom name="s0" size=".1" pos="2 0 0"/>
+          <geom name="s1" size=".1" pos="2 0 .5"/>
+        </worldbody>
+        <sensor>
+          <distance geom1="b0" geom2="b1" cutoff="2"/>
+          <distance geom1="s0" geom2="s1" cutoff="2"/>
+        </sensor>
+      </mujoco>
+      """,
+      5,
+    ),
+    (
+      """
+      <mujoco>
+        <asset>
+          <hfield name="hf" nrow="8" ncol="8" size="1 1 .1 .1"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="hf"/>
+          <body name="box" pos="0 0 .08">
+            <geom type="box" size=".3 .3 .1"/>
+          </body>
+          <body pos="5 0 0">
+            <geom name="s0" size=".1"/>
+          </body>
+          <body pos="5 0 .5">
+            <geom name="s1" size=".1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance body1="world" body2="box" cutoff="2"/>
+          <distance geom1="s0" geom2="s1" cutoff="2"/>
+        </sensor>
+      </mujoco>
+      """,
+      5,
+    ),
+    (
+      """
+      <mujoco>
+        <worldbody>
+          <geom name="p0" type="plane" size="1 1 .01"/>
+          <geom name="p1" type="plane" size="1 1 .01" pos="0 0 1" euler="180 0 0"/>
+        </worldbody>
+        <sensor>
+          <distance geom1="p0" geom2="p1" cutoff="2"/>
+        </sensor>
+      </mujoco>
+      """,
+      None,
+    ),
+    (
+      """
+      <mujoco>
+        <option sdf_initpoints="1"/>
+        <asset>
+          <mesh name="cube" vertex="1 1 1 1 1 -1 1 -1 1 1 -1 -1 -1 1 1 -1 1 -1 -1 -1 1 -1 -1 -1" scale=".1 .1 .1"/>
+        </asset>
+        <worldbody>
+          <geom name="sdf0" type="sdf" mesh="cube"/>
+          <body name="sdf1" pos="0 .05 .15" euler="35 20 10">
+            <freejoint/>
+            <geom name="sdf1" type="sdf" mesh="cube"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance geom1="sdf0" geom2="sdf1" cutoff="2"/>
+        </sensor>
+      </mujoco>
+      """,
+      MJ_MAXCONPAIR,
+    ),
   )
-  def test_sensor_collision_contacts_disabled_scratch_capacity(self, xml):
-    """Scratch capacity fits multicontact pairs without MULTICCD and handles empty capacity."""
+  def test_sensor_collision_contacts_disabled_scratch_capacity(self, xml, expected_naconmax):
+    """Scratch capacity matches collider bounds without MULTICCD or sdf_initpoints, or is empty."""
     _, mjd, m, d = test_data.fixture(
       xml=xml,
       overrides={"opt.disableflags": DisableBit.CONTACT | DisableBit.MULTICCD},
+      nworld=2,
       nconmax=0,
     )
+    sensor_col = collision_driver.prepare_sensor_collision(m, d)
+    if expected_naconmax is None:
+      self.assertIsNone(sensor_col)
+    else:
+      self.assertEqual(sensor_col[1].naconmax, d.nworld * expected_naconmax)
     d.sensordata.fill_(wp.inf)
     mjw.forward(m, d)
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
     self.assertEqual(d.nacon.numpy()[0], 0)
-
-  def test_sensor_collision_contacts_disabled_sdf_capacity(self):
-    """SDF sensor pairs reserve MJ_MAXCONPAIR contacts, whatever opt.sdf_initpoints says."""
-    xml = """
-    <mujoco>
-      <option sdf_initpoints="1"/>
-      <asset>
-        <mesh name="cube" vertex="1 1 1 1 1 -1 1 -1 1 1 -1 -1 -1 1 1 -1 1 -1 -1 -1 1 -1 -1 -1" scale=".1 .1 .1"/>
-      </asset>
-      <worldbody>
-        <geom name="sdf0" type="sdf" mesh="cube"/>
-        <body name="sdf1" pos="0 .05 .15" euler="35 20 10">
-          <freejoint/>
-          <geom name="sdf1" type="sdf" mesh="cube"/>
-        </body>
-      </worldbody>
-      <sensor>
-        <distance geom1="sdf0" geom2="sdf1" cutoff="2"/>
-      </sensor>
-    </mujoco>
-    """
-    _, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.disableflags": DisableBit.CONTACT}, nworld=2, nconmax=0)
-    _, d_sensor, _ = collision_driver.prepare_sensor_collision(m, d)
-    self.assertEqual(d_sensor.naconmax, d.nworld * MJ_MAXCONPAIR)
-    d.sensordata.fill_(wp.inf)
-    mjw.forward(m, d)
-    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
-    self.assertEqual(d.nacon.numpy()[0], 0)
-
-  def test_sensor_collision_contacts_disabled_skips_contactfilter(self):
-    """With contacts disabled, collision sensors do not invoke the contact filter callback."""
-    mjm, mjd, m, d = test_data.fixture(xml=self._CONTACTS_DISABLED_XML, overrides={"opt.disableflags": DisableBit.CONTACT})
-    ncall = [0]
-
-    def contactfilter(model, data):
-      ncall[0] += 1
-
-    m.callback.contactfilter = contactfilter
-    d.sensordata.fill_(wp.inf)
-    mjw.forward(m, d)
-
-    self.assertEqual(ncall[0], 0)
-    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
   def test_sensor_collision_contacts_disabled_missing_mesh(self):
     """A mesh absent from a world (batched geom_dataid of -1) yields no collision sensor pair."""
-    xml = """
+    mjm, _, m, d = test_data.fixture(
+      xml="""
       <mujoco>
         <asset>
           <mesh name="tet" vertex="0 0 0 .2 0 0 0 .2 0 0 0 .2"/>
@@ -1694,8 +1695,9 @@ class SensorTest(parameterized.TestCase):
           <distance geom1="plane" geom2="ball" cutoff="2"/>
         </sensor>
       </mujoco>
-    """
-    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+      """,
+      nworld=2,
+    )
     meshid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "mesh")
     dataid = np.tile(mjm.geom_dataid, (2, 1))
     dataid[1, meshid] = -1

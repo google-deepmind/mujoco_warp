@@ -1023,6 +1023,17 @@ def epa_horizon_size(epa_iterations: int) -> int:
   return MJ_MAX_EPAHORIZON + max(epa_iterations - 35, 0)
 
 
+def pair_uses_multiccd(geomtype1: int, geomtype2: int, use_multiccd: bool) -> bool:
+  """Returns whether the convex collider writes multiple contacts for a pair of geom types."""
+  has_face1 = geomtype1 in (GeomType.BOX, GeomType.MESH, GeomType.CYLINDER)
+  has_face2 = geomtype2 in (GeomType.BOX, GeomType.MESH, GeomType.CYLINDER)
+  has_edge1 = geomtype1 == GeomType.CAPSULE
+  has_edge2 = geomtype2 == GeomType.CAPSULE
+  return (geomtype1 == GeomType.BOX and geomtype2 == GeomType.BOX) or (
+    use_multiccd and ((has_face1 and has_face2) or (has_edge1 and has_face2) or (has_face1 and has_edge2))
+  )
+
+
 def multiccd_scratch_dims(
   m: Model,
   convex_pairs: list[tuple[GeomType, GeomType]] | None = None,
@@ -1049,7 +1060,7 @@ def multiccd_scratch_dims(
       if m.geom_pair_type_count[upper_trid_index(ngeom_types, g1.value, g2.value)] == 0:
         continue
       has_plane = (g1 == GeomType.PLANE) or (g2 == GeomType.PLANE)
-      need_conv = (g1, g2) in convex_set and ((g1 == GeomType.BOX and g2 == GeomType.BOX) or use_multiccd)
+      need_conv = (g1, g2) in convex_set and pair_uses_multiccd(g1, g2, use_multiccd)
       need_spec = speculative and (has_plane or use_multiccd)
       if need_conv or need_spec:
         p1, d1 = geom_dims[g1]

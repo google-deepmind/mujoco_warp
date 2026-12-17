@@ -1609,7 +1609,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     # collide all pairs
     for geom1id in range(id1, id1 + n1):
       for geom2id in range(id2, id2 + n2):
-        pairid = math.upper_tri_index(mjm.ngeom, min(geom1id, geom2id), max(geom1id, geom2id))
+        g1, g2 = min(geom1id, geom2id), max(geom1id, geom2id)
+        pairid = math.upper_tri_index(mjm.ngeom, g1, g2)
 
         if pairid in pairids:
           sensor_collision_start_adr.append(nxn_pairid_collision[pairid])
@@ -1619,10 +1620,9 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
           sensor_collision_start_adr.append(npairids)
           pairids.append(pairid)
           # order the pair by geom type as the broadphase does, so normals match _sensor_pos's flip
-          g1, g2 = min(geom1id, geom2id), max(geom1id, geom2id)
           sensor_collision_pair.append((g2, g1) if mjm.geom_type[g1] > mjm.geom_type[g2] else (g1, g2))
 
-  m.nsensorcollision = (nxn_pairid_collision >= 0).sum()
+  m.nsensorcollision = len(sensor_collision_pair)
   m.sensor_collision_start_adr = np.array(sensor_collision_start_adr)
   m.sensor_collision_pair = np.array(sensor_collision_pair, dtype=np.int32).reshape(-1, 2)
   nxn_include = (nxn_pairid_contact > -2) | (nxn_pairid_collision >= 0)
@@ -1673,18 +1673,16 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     i, j = (j, i) if j < i else (i, j)
     return (i * (2 * len(types.GeomType) - i - 1)) // 2 + j
 
-  m.geom_pair_type_count = tuple(
-    np.bincount(
-      [geom_trid_index(mjm.geom_type[geom1[i]], mjm.geom_type[geom2[i]]) for i in np.arange(len(geom1)) if nxn_include[i]],
-      minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
+  def pair_type_count(pairs):
+    return tuple(
+      np.bincount(
+        [geom_trid_index(mjm.geom_type[g1], mjm.geom_type[g2]) for g1, g2 in pairs],
+        minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
+      )
     )
-  )
-  m.sensor_collision_pair_type_count = tuple(
-    np.bincount(
-      [geom_trid_index(mjm.geom_type[g1], mjm.geom_type[g2]) for g1, g2 in sensor_collision_pair],
-      minlength=len(types.GeomType) * (len(types.GeomType) + 1) // 2,
-    )
-  )
+
+  m.geom_pair_type_count = pair_type_count((geom1[i], geom2[i]) for i in np.arange(len(geom1)) if nxn_include[i])
+  m.sensor_collision_pair_type_count = pair_type_count(sensor_collision_pair)
 
   # hull vertices in convex graph order, so the support hill climb reads a neighbor by its graph id
   m.mesh_graphvert = np.zeros_like(mjm.mesh_vert)

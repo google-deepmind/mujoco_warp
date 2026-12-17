@@ -1292,14 +1292,14 @@ def _compute_sensor_pos(
     contacts_disabled = bool(m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT))
     sensor_col = collision_driver.prepare_sensor_collision(m, d) if contacts_disabled else None
     if sensor_col is not None:
-      m_col, d_col, ctx_col = sensor_col
+      d_col = sensor_col[1]
 
     def _run_collision():
       sensor_collision.fill_(0xFFFFFFFFFFFFFFFF)
-      if contacts_disabled:
-        if sensor_col is None:
-          return
-        collision_driver.collision_sensor(m_col, d_col, ctx_col)
+      if sensor_col is not None:
+        collision_driver.collision_sensor(*sensor_col)
+      elif contacts_disabled:
+        return
       wp.launch(
         _sensor_collision,
         dim=d_col.naconmax,
