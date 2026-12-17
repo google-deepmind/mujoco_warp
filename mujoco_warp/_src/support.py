@@ -2327,10 +2327,9 @@ def flex_elem_weights(
 
 
 @wp.func
-def _contact_side_body(
+def _flex_body(
   # Model:
   body_treeid: wp.array[int],
-  geom_bodyid: wp.array[int],
   flex_dim: wp.array[int],
   flex_interp: wp.array[int],
   flex_nodeadr: wp.array[int],
@@ -2340,24 +2339,12 @@ def _contact_side_body(
   flex_nodebodyid: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_elem: wp.array[int],
-  # Data in:
-  contact_geom_in: wp.array[wp.vec2i],
-  contact_flex_in: wp.array[wp.vec2i],
-  contact_elem_in: wp.array[wp.vec2i],
-  contact_vert_in: wp.array[wp.vec2i],
   # In:
-  conid: int,
-  side: int,
+  flexid: int,
+  elemid: int,
+  vertid: int,
 ) -> int:
-  """Returns the body of one side of a contact, resolving a flex side like mj_flexBody."""
-  geomid = contact_geom_in[conid][side]
-  if geomid >= 0:
-    return geom_bodyid[geomid]
-
-  # contact flex, elem and vert arrays are empty for models without flexes
-  if contact_flex_in.shape[0] == 0:
-    return -1
-  flexid = contact_flex_in[conid][side]
+  """Returns the body of a flex contact side, as mj_flexBody does in MuJoCo C."""
   if flexid < 0:
     return -1
 
@@ -2365,31 +2352,35 @@ def _contact_side_body(
     vertadr = flex_vertadr[flexid]
 
     # flex vertex contact
-    vertid = contact_vert_in[conid][side]
     if vertid >= 0:
       return flex_vertbodyid[vertadr + vertid]
 
     # flex element contact: first dynamic vertex body if any
-    elemid = contact_elem_in[conid][side]
     if elemid >= 0:
       dim = flex_dim[flexid]
       elemdataadr = flex_elemdataadr[flexid] + elemid * (dim + 1)
+      first_bodyid = int(-1)
       for j in range(dim + 1):
         bodyid = flex_vertbodyid[vertadr + flex_elem[elemdataadr + j]]
+        if j == 0:
+          first_bodyid = bodyid
         if body_treeid[bodyid] >= 0:
           return bodyid
-      return flex_vertbodyid[vertadr + flex_elem[elemdataadr]]
+      return first_bodyid
 
   # interpolated flex: first dynamic node body if any
   nodeadr = flex_nodeadr[flexid]
   nodenum = flex_nodenum[flexid]
   if nodenum == 0:
     return -1
+  first_bodyid = int(-1)
   for j in range(nodenum):
     bodyid = flex_nodebodyid[nodeadr + j]
+    if j == 0:
+      first_bodyid = bodyid
     if body_treeid[bodyid] >= 0:
       return bodyid
-  return flex_nodebodyid[nodeadr]
+  return first_bodyid
 
 
 @wp.func
@@ -2407,19 +2398,36 @@ def contact_bodies(
   flex_vertbodyid: wp.array[int],
   flex_elem: wp.array[int],
   # Data in:
-  contact_geom_in: wp.array[wp.vec2i],
   contact_flex_in: wp.array[wp.vec2i],
   contact_elem_in: wp.array[wp.vec2i],
   contact_vert_in: wp.array[wp.vec2i],
   # In:
+  geom: wp.vec2i,
   conid: int,
 ) -> wp.vec2i:
   """Returns the bodies of both sides of a contact, as contactBodyId does in MuJoCo C."""
-  body = wp.vec2i(-1, -1)
-  for side in range(2):
-    body[side] = _contact_side_body(
+  g0 = geom[0]
+  g1 = geom[1]
+  if g0 >= 0 and g1 >= 0:
+    return wp.vec2i(geom_bodyid[g0], geom_bodyid[g1])
+
+  b0 = int(-1)
+  b1 = int(-1)
+  if g0 >= 0:
+    b0 = geom_bodyid[g0]
+  if g1 >= 0:
+    b1 = geom_bodyid[g1]
+
+  # contact flex, elem and vert arrays are empty for models without flexes
+  if contact_flex_in.shape[0] == 0:
+    return wp.vec2i(b0, b1)
+
+  flex = contact_flex_in[conid]
+  elem = contact_elem_in[conid]
+  vert = contact_vert_in[conid]
+  if g0 < 0:
+    b0 = _flex_body(
       body_treeid,
-      geom_bodyid,
       flex_dim,
       flex_interp,
       flex_nodeadr,
@@ -2429,14 +2437,27 @@ def contact_bodies(
       flex_nodebodyid,
       flex_vertbodyid,
       flex_elem,
-      contact_geom_in,
-      contact_flex_in,
-      contact_elem_in,
-      contact_vert_in,
-      conid,
-      side,
+      flex[0],
+      elem[0],
+      vert[0],
     )
-  return body
+  if g1 < 0:
+    b1 = _flex_body(
+      body_treeid,
+      flex_dim,
+      flex_interp,
+      flex_nodeadr,
+      flex_nodenum,
+      flex_vertadr,
+      flex_elemdataadr,
+      flex_nodebodyid,
+      flex_vertbodyid,
+      flex_elem,
+      flex[1],
+      elem[1],
+      vert[1],
+    )
+  return wp.vec2i(b0, b1)
 
 
 @wp.func

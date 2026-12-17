@@ -1670,6 +1670,7 @@ class SensorTest(parameterized.TestCase):
           <geom type="plane" size="2 2 .1"/>
           <body name="table" pos="0 0 .1">
             <geom type="box" size=".3 .3 .1"/>
+            <site name="table" type="box" size=".31 .31 .11"/>
           </body>
           <flexcomp name="cloth" {flexcomp} radius=".01" mass=".1">
             <contact selfcollide="none"/>
@@ -1684,9 +1685,10 @@ class SensorTest(parameterized.TestCase):
         </worldbody>
         <sensor>
           <contact body1="last" data="found force"/>
-          <contact subtree1="table" data="found force"/>
+          <contact subtree1="table" reduce="netforce" data="found force"/>
           <contact body1="{flex_body}" data="found"/>
           <touch site="last"/>
+          <touch site="table"/>
           <force site="last"/>
         </sensor>
       </mujoco>
@@ -1700,6 +1702,117 @@ class SensorTest(parameterized.TestCase):
     mjw.sensor_vel(m, d)
     mjw.sensor_acc(m, d)
 
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
+  @parameterized.parameters("none", "first", "all")
+  def test_flex_vertex_contact_bodies(self, pinned):
+    """Tests contact and touch sensors on flex vertex bodies and pinned vertices."""
+    vertices = ""
+    qvel = []
+    for i, pos in enumerate(("0 0 .005", ".1 0 .005", "0 .1 .005")):
+      joints = ""
+      if not (pinned == "all" or (pinned == "first" and i == 0)):
+        joints = """
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+        """
+        qvel += [0.3 * (i + 1), -0.2, 0.1 * i]
+      vertices += f"""
+        <body name="v{i}" pos="{pos}">
+          {joints}
+          <inertial pos="0 0 0" mass=".1" diaginertia="1e-4 1e-4 1e-4"/>
+          <site name="v{i}" size=".05"/>
+        </body>
+      """
+    qvel += [0.4, -0.5, 0.2, 1.5, -2.0, 0.7]
+    qpos = " ".join(["0"] * (len(qvel) - 6) + [".03 .03 .062 1 0 0 0"])
+
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          {vertices}
+          <body name="ball" pos="0 0 0">
+            <freejoint/>
+            <geom type="sphere" size=".05"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="tri" dim="2" body="v0 v1 v2" element="0 1 2" radius=".01"/>
+        </deformable>
+        <sensor>
+          <contact body1="ball" reduce="mindist" data="found force linvel angvel"/>
+          <contact body1="v0" reduce="mindist" data="found force linvel angvel"/>
+          <contact body1="v1" reduce="netforce" data="found force"/>
+          <touch site="v0"/>
+          <touch site="v1"/>
+        </sensor>
+        <keyframe>
+          <key qpos="{qpos}" qvel="{" ".join(str(v) for v in qvel)}"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    self.assertTrue((mjd.contact.elem >= 0).any())
+    if pinned != "all":
+      self.assertTrue((mjd.contact.vert >= 0).any())
+      self.assertTrue(mjd.sensordata[-1] > 0.0)
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_pos(m, d)
+    mjw.sensor_vel(m, d)
+    mjw.sensor_acc(m, d)
+
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
+  def test_tactile_sensor_flex_body(self):
+    """Tests that a tactile geom on a flex vertex body reads the geoms its flex touches."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="sensor_mesh" builtin="sphere" params="0" scale=".02 .02 .02"/>
+        </asset>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body name="v0" pos="0 0 .005">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+            <geom name="sensor_geom" type="mesh" mesh="sensor_mesh" contype="2" conaffinity="2"/>
+          </body>
+          <body name="v1" pos=".1 0 .005">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+            <inertial pos="0 0 0" mass=".1" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="v2" pos="0 .1 .005">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+            <inertial pos="0 0 0" mass=".1" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="tri" dim="2" body="v0 v1 v2" element="0 1 2" radius=".01"/>
+        </deformable>
+        <sensor>
+          <tactile geom="sensor_geom" mesh="sensor_mesh"/>
+        </sensor>
+      </mujoco>
+      """
+    )
+
+    self.assertTrue((mjd.contact.geom < 0).any())
+    self.assertTrue(mjd.sensordata.any())
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_vel(m, d)
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
   @parameterized.parameters(1, 2)
