@@ -5623,7 +5623,7 @@ def _update_gradient_init_h_sparse(
 
     sector = wp.static(_INIT_H_SECTOR)
     if wp.static(POOL):
-      # row i of a problem: the rows of its tiles (ti, tj >= ti), whole sectors of 32 entries each
+      # row i of a problem: its rows in the tiles (ti, tj >= ti), _INIT_H_SECTOR entries at a time
       T = wp.static(types.TILE_SIZE_CHOLESKY_LARGE)
       w = pool_in.world[worldid]
       ntile = pool_in.ntile[worldid]

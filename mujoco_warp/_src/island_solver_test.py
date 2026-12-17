@@ -28,6 +28,7 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import DisableBit
+from mujoco_warp import EnableBit
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import io
@@ -62,8 +63,11 @@ def _prefill(d):
   d.solver_niter.fill_(-1)
 
 
-def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL):
-  """Islands of every kind: single boxes, stacks (every factorization), a weld, an arm, a chain."""
+def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL, sleep: bool = False):
+  """Islands of every kind: single boxes, stacks (every factorization), a weld, an arm, a chain.
+
+  sleep: with sleep enabled and the 12-box stack's top box asleep, its contact in the stack's rows.
+  """
   # the chain (18 DOFs) is a group wider than a tile; the arm's first hinge is past its limit
   mjm, mjd, m, _ = test_data.fixture(
     xml="""
@@ -105,8 +109,11 @@ def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMI
       <equality><weld body1="w0" body2="w1"/></equality>
     </mujoco>
     """,
-    overrides={"opt.cone": cone},
+    overrides={"opt.cone": cone, **({"opt.enableflags": int(EnableBit.SLEEP)} if sleep else {})},
   )
+  if sleep:
+    top = mjm.body_treeid[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "t11")]
+    mjd.tree_asleep[top] = top
   # the first single box slides (its contacts have a velocity); the second welded box spins (the
   # weld loads every DOF of the pair)
   mjd.qvel[20] = 1.0
@@ -1647,14 +1654,16 @@ class IslandSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-3 * np.abs(x0[finite]).max(), err_msg=name)
 
   @parameterized.parameters(
-    (False, True, True, ConeType.PYRAMIDAL),
-    (True, True, True, ConeType.PYRAMIDAL),
-    (True, False, True, ConeType.PYRAMIDAL),
-    (False, True, False, ConeType.PYRAMIDAL),
-    (False, True, True, ConeType.ELLIPTIC),
-    (True, True, False, ConeType.ELLIPTIC),
+    (False, True, True, ConeType.PYRAMIDAL, False),
+    (True, True, True, ConeType.PYRAMIDAL, False),
+    (True, False, True, ConeType.PYRAMIDAL, False),
+    (False, True, False, ConeType.PYRAMIDAL, False),
+    (False, True, True, ConeType.ELLIPTIC, False),
+    (True, True, False, ConeType.ELLIPTIC, False),
+    (False, True, True, ConeType.PYRAMIDAL, True),
+    (False, True, True, ConeType.ELLIPTIC, True),
   )
-  def test_large_groups(self, capture, conditional, multiblock, cone):
+  def test_large_groups(self, capture, conditional, multiblock, cone, sleep):
     """Large groups, solved as the world solver solves a world, solve as in their block.
 
     Elliptic groups of more than one tile are always large: they solve as the world solver does.
@@ -1663,7 +1672,7 @@ class IslandSolverTest(parameterized.TestCase):
       # a block per group, as the world solver's for many worlds
       self.enterContext(mock.patch.object(solver, "_CHOLESKY_MULTIBLOCK_MAX_NWORLD", 0))
     elliptic = cone == ConeType.ELLIPTIC
-    mjm, mjd, m, _ = _fixture(cone=cone)
+    mjm, mjd, m, _ = _fixture(cone=cone, sleep=sleep)
     qpos, qvel = _world_states(mjm, mjd)
     m.opt.graph_conditional = conditional
     rng = np.random.default_rng(0)

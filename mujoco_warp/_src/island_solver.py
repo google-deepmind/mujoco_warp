@@ -1971,23 +1971,22 @@ def _megakernel(
                   tile_sync()
                   nstage = 0
           elif flips[0] > 0:
-            # a lane per flipped row: a scan of the rows by all lanes at once, few nonzeros a row
-            for r in range(lane, nrow, lanes):
+            for r in range(nrow):
               w = row_w_out[worldid, row0 + r]
               if w != 0.0:
                 rowadr = efc_J_rowadr_in[worldid, row0 + r]
-                for i in range(efc_J_rownnz_in[worldid, row0 + r]):
-                  wi = w * efc_J_in[worldid, 0, rowadr + i]
+                rownnz = efc_J_rownnz_in[worldid, row0 + r]
+                for entry in range(lane, rownnz * (rownnz + 1) // 2, lanes):
+                  i = _triangle_row(entry)
+                  j = entry - i * (i + 1) // 2
+                  h = w * efc_J_in[worldid, 0, rowadr + i] * efc_J_in[worldid, 0, rowadr + j]
                   li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
+                  lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
                   # not the DOFs of a sleeping tree, which are outside the group
-                  if wi != 0.0 and li >= 0 and li < n:
-                    for j in range(i + 1):
-                      h = wi * efc_J_in[worldid, 0, rowadr + j]
-                      lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
-                      if h != 0.0 and lj >= 0 and lj < n:
-                        rc = _pool_rc(tilebase, ntile, li, lj)
-                        # an entry of H belongs to other lanes in other rows, which run beside this
-                        wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
+                  if h != 0.0 and li >= 0 and li < n and lj >= 0 and lj < n:
+                    rc = _pool_rc(tilebase, ntile, li, lj)
+                    # an entry of H belongs to other lanes in other rows, which run beside this
+                    wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
             tile_sync()
 
         if wp.static(ELLIPTIC):
@@ -3133,7 +3132,6 @@ def _large_heads(
   efc_type_in: wp.array2d[int],
   efc_id_in: wp.array2d[int],
   # In:
-  round_in: wp.array[int],
   pool_unit_in: wp.array[int],
   lanes: int,
   group_nefc_in: wp.array[int],
@@ -3143,13 +3141,10 @@ def _large_heads(
   heads_out: wp.array2d[int],
   head_nrow_out: wp.array2d[int],
 ):
-  """A large group's rows that lead the rows with their columns (_head), listed in its rows.
-
-  In the first round (the rows are a step's).
-  """
+  """A large group's rows that lead the rows with their columns (_head), listed in its rows."""
   p, lane = wp.tid()
   u = pool_unit_in[p]
-  if u < 0 or round_in[0] > 0:
+  if u < 0:
     return
   worldid = u // problems.ntree
   row0 = problems.rowadr[u]
@@ -3841,12 +3836,11 @@ def _large_flip(
 
 
 @cache_kernel
-def _large_jforce(rhs: bool, block_dim: int):
+def _large_jforce(block_dim: int):
   """The large groups' J'force, a block per group as the world solver's (_scatter_qfrc_blocks).
 
   The blocks are the rows that lead the rows with their columns (_large_heads).
   """
-  RHS = rhs
   scatter = solver._scatter_qfrc_blocks(True)
 
   # as solver._update_constraint_init_qfrc_constraint_blocks: registers bound to fit block_dim
@@ -3875,8 +3869,6 @@ def _large_jforce(rhs: bool, block_dim: int):
     problems: IslandProblems,
   ):
     p, lane = wp.tid()
-    if wp.static(RHS):
-      return
     u = _large_unit(pool_unit_in, done_in, p)
     if u < 0:
       return
@@ -4059,22 +4051,6 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
   done = ctx.done.reshape(flat)
   wp.launch(_large_round_begin, dim=max(1, lg.world_nblock.shape[0]), outputs=[lg.active, lg.world_nblock])
   wp.launch(
-    _large_heads,
-    dim=(n, lanes),
-    inputs=[
-      d.contact.dim,
-      d.contact.efc_address,
-      d.efc.type,
-      d.efc.id,
-      lg.round,
-      unit,
-      lanes,
-      g.group_nefc.reshape(flat),
-      problems,
-    ],
-    outputs=[lg.nhead, lg.heads, lg.head_nrow],
-  )
-  wp.launch(
     _large_search(island.dense_width(m)),
     dim=(n, lanes),
     inputs=[
@@ -4190,33 +4166,35 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       ],
       outputs=[ctx.H],
     )
-  # a block per group, sized as the world solver's (solver._update_qfrc_constraint_blocks)
-  jforce_dim = 1
-  if d.qacc.device.is_cuda:
-    probe = _large_jforce(rhs, 32)
-    block_size, _ = wp.get_suggested_block_size(probe, d.qacc.device)
-    jforce_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, probe, num_waves=1)))
-  wp.launch_tiled(
-    _large_jforce(rhs, jforce_dim),
-    dim=n,
-    inputs=[
-      d.efc.J_rownnz,
-      d.efc.J_rowadr,
-      d.efc.J_colind,
-      d.efc.J,
-      d.efc.force,
-      lg.round,
-      unit,
-      lg.nhead,
-      lg.heads,
-      lg.head_nrow,
-      ctx.dof2row,
-      done,
-      lg.flips,
-      problems,
-    ],
-    block_dim=jforce_dim,
-  )
+  # J'force: the gradient of solve_hessian is given
+  if not rhs:
+    # a block per group, sized as the world solver's (solver._update_qfrc_constraint_blocks)
+    jforce_dim = 1
+    if d.qacc.device.is_cuda:
+      probe = _large_jforce(32)
+      block_size, _ = wp.get_suggested_block_size(probe, d.qacc.device)
+      jforce_dim = max(1, min(block_size, efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, probe, num_waves=1)))
+    wp.launch_tiled(
+      _large_jforce(jforce_dim),
+      dim=n,
+      inputs=[
+        d.efc.J_rownnz,
+        d.efc.J_rowadr,
+        d.efc.J_colind,
+        d.efc.J,
+        d.efc.force,
+        lg.round,
+        unit,
+        lg.nhead,
+        lg.heads,
+        lg.head_nrow,
+        ctx.dof2row,
+        done,
+        lg.flips,
+        problems,
+      ],
+      block_dim=jforce_dim,
+    )
   wp.launch(
     _large_grad(rhs, m.opt.cone == types.ConeType.ELLIPTIC),
     dim=(n, lanes),
@@ -4302,6 +4280,22 @@ def _solve_large(
   A round is the world solver's iteration in a launch per phase, ending with the convergence test,
   which counts the groups that take another.
   """
+  lanes = _large_lanes(d)
+  wp.launch(
+    _large_heads,
+    dim=(lg.pool.unit.shape[0], lanes),
+    inputs=[
+      d.contact.dim,
+      d.contact.efc_address,
+      d.efc.type,
+      d.efc.id,
+      lg.pool.unit,
+      lanes,
+      g.group_nefc.reshape(d.nworld * m.ntree),
+      _problems(m, d, ctx, g),
+    ],
+    outputs=[lg.nhead, lg.heads, lg.head_nrow],
+  )
   if rhs:
     _large_round(m, d, ctx, g, lg, rhs)
   elif m.opt.graph_conditional:
