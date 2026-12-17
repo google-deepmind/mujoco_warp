@@ -481,7 +481,7 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertGreater(niter.max(), 1)
 
   def test_blocked_cone_leaves(self):
-    """A blocked group whose cone contact leaves the cone is factored again without it."""
+    """A large group whose cone contact leaves the cone is factored again without it."""
     # a body of 50 DOFs slides slowly on the plane; gravity lifts it off
     mjm, mjd, m, _ = test_data.fixture(
       xml="""
@@ -521,16 +521,6 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertGreater(ctx.niter.numpy()[0, group], 1)
     self.assertNotIn(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE, d.efc.state.numpy()[0, : d.nefc.numpy()[0]])
     np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-4, atol=1e-3)
-    # the factor is that of H, which never holds cone contacts
-    tile = island_solver._TILE
-    ntile, tilebase = ctx.ntile.numpy()[0, group], ctx.tilebase.numpy()[0, group]
-    size = ntile * tile
-    factor = np.triu(ctx.U.numpy()[0].reshape(-1)[tilebase * tile * tile :][: size * size].reshape(size, size)[:n, :n])
-    r, c = np.triu_indices(n)
-    hess = np.zeros((n, n))
-    hess[r, c] = ctx.H.numpy()[0, tile * (tilebase + (r // tile) * ntile + c // tile) + r % tile, c % tile]
-    hess = hess + np.triu(hess, 1).T
-    np.testing.assert_allclose(factor.T @ factor, hess, atol=1e-5 * np.abs(hess).max())
 
   def test_gradient_scale(self):
     """The stored gradient times grad_scale is the gradient at the final point.
@@ -1395,9 +1385,9 @@ class IslandSolverTest(parameterized.TestCase):
       ):
         mjw.forward(m, d)
       results.append((d.qacc.numpy(), d.qfrc_constraint.numpy()))
-    # groups of one tile, of one tile of up to 48 DOFs, and blocked ones
+    # groups of one tile, of one tile of up to 48 DOFs, and blocked ones (elliptic: large ones)
     group_count = contexts[-1].group_count.numpy()
-    self.assertTrue((group_count[1:4] > 0).all())
+    self.assertTrue((group_count[[1, 2, 4 if cone == ConeType.ELLIPTIC else 3]] > 0).all())
     self.assertGreater(d.solver_niter.numpy().max(), 2)
     if cone == ConeType.ELLIPTIC:
       # contacts in the cone's middle zone in groups of every kind: (dense rows, list)
@@ -1494,10 +1484,14 @@ class IslandSolverTest(parameterized.TestCase):
     (True, True, False, ConeType.ELLIPTIC),
   )
   def test_large_groups(self, capture, conditional, multiblock, cone):
-    """Large groups, solved as the world solver solves a world, solve as in their block."""
+    """Large groups, solved as the world solver solves a world, solve as in their block.
+
+    Elliptic groups of more than one tile are always large: they solve as the world solver does.
+    """
     if not multiblock:
       # a block per group, as the world solver's for many worlds
       self.enterContext(mock.patch.object(solver, "CHOLESKY_MULTIBLOCK_MAX_NWORLD", 0))
+    elliptic = cone == ConeType.ELLIPTIC
     mjm, mjd, m, _ = _fixture(cone=cone)
     qpos, qvel = _world_states(mjm, mjd)
     m.opt.graph_conditional = conditional
@@ -1505,12 +1499,21 @@ class IslandSolverTest(parameterized.TestCase):
     rhs = rng.standard_normal((4, mjm.nv))
     results = []
     factor_large = island_solver._factor_large
-    for large_nv in (50, 10**6):
+    for large in (True, False):
       calls = []
-      with (
-        mock.patch.object(island_solver, "_LARGE_NV", large_nv),
-        mock.patch.object(island_solver, "_factor_large", side_effect=lambda *a, **k: calls.append(1) or factor_large(*a, **k)),
-      ):
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(
+          mock.patch.object(
+            island_solver, "_factor_large", side_effect=lambda *a, **k: calls.append(1) or factor_large(*a, **k)
+          )
+        )
+        if large:
+          # the 54 and 72 DOF stacks are large (pyramidal: below their size)
+          stack.enter_context(mock.patch.object(island_solver, "_LARGE_NV", 50))
+        elif elliptic:
+          stack.enter_context(mock.patch.object(m.opt, "disableflags", m.opt.disableflags | int(mjw.DisableBit.ISLAND)))
+        else:
+          stack.enter_context(mock.patch.object(island_solver, "_large_nv", return_value=0))
         d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
         d.qpos.assign(qpos)
         d.qvel.assign(qvel)
@@ -1533,14 +1536,16 @@ class IslandSolverTest(parameterized.TestCase):
           ctx.grad.assign(grad)
           ctx.search.fill_(wp.inf)
           solver.solve_hessian(m, d, ctx)
-          result.append(ctx.search.numpy().copy())
-        # the 54 and 72 DOF stacks take the multi-block factorization only below their size
-        self.assertEqual(bool(calls), large_nv == 50)
+          result.append(ctx.search.numpy()[:, : mjm.nv].copy())
+        self.assertEqual(bool(calls), large)
         results.append(result)
-    np.testing.assert_array_equal(results[0][2], results[1][2])
     self.assertGreater(results[0][2].max(), 2)
-    for x0, x1 in zip(results[1], results[0]):
-      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-4 * np.abs(x0).max())
+    # the world solver's iterations are the slowest island's; its sums are in another order
+    tol = 1e-3 if elliptic else 1e-4
+    if not elliptic:
+      np.testing.assert_array_equal(results[0][2], results[1][2])
+    for x0, x1 in zip(results[1][:2] + results[1][3:], results[0][:2] + results[0][3:]):
+      np.testing.assert_allclose(x1, x0, rtol=tol, atol=tol * np.abs(x0).max())
 
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
   def test_worlds(self, cone):

@@ -67,8 +67,8 @@ _TILE = 32
 # groups up to this many DOFs (two pool tiles per side) are factored as one tile, larger ones
 # blocked, as the world solver factors its H
 _ONE_TILE_NV = types.H_ONE_TILE_MAX
-# groups of more DOFs are solved as the world solver solves a world of more DOFs: a launch per
-# phase, sparse tiles over several blocks
+# pyramidal groups of more DOFs are solved as the world solver solves a world of more DOFs: a launch
+# per phase, sparse tiles over several blocks (elliptic ones above _ONE_TILE_NV, see _large_nv)
 _LARGE_NV = types.SPARSE_BLOCK_CHOLESKY_DIM
 
 
@@ -85,8 +85,6 @@ _BLOCKS_PER_SM = 32
 # threads of a block of the group kernels (seed and dense rows' H), and of a megakernel block
 _GROUP_BLOCK_DIM = 64
 _MEGAKERNEL_BLOCK_DIM = 32
-# elliptic groups factored blocked refactor at every iteration with a cone contact
-_MEGAKERNEL_REFACTOR_BLOCK_DIM = 64
 
 
 @wp.func
@@ -941,8 +939,8 @@ def _tile_newton(n: int, ntile: int):
   return func
 
 
-def _add_cone_contacts(max_condim: int, tile: bool):
-  """Adds a group's contacts in the cone's middle zone to its H: a tile, else a dense array.
+def _add_cone_contacts(max_condim: int):
+  """Adds a group's contacts in the cone's middle zone to its H tile.
 
   As solver._add_cone_contacts_func, over a group's rows and DOFs.
   """
@@ -1042,19 +1040,15 @@ def _add_cone_contacts(max_condim: int, tile: bool):
             hval = hessian_entry(efc_J_in, terms, rowadr, worldid, br, bc, condim)
           else:
             has_entry = False
-        if wp.static(tile):
-          # every lane has an entry of its own
-          wp.tile_scatter_add(H_out, hrow, hcol, hval, has_entry, False)
-        elif has_entry and hval != 0.0:
-          # lanes are at different contacts
-          wp.atomic_add(H_out, hrow, hcol, hval)  # kernel_analyzer: ignore[atomic]
+        # every lane has an entry of its own
+        wp.tile_scatter_add(H_out, hrow, hcol, hval, has_entry, False)
 
   return func
 
 
 def _tile_newton_cone(n: int, ntile: int, max_condim: int):
   """_tile_newton for elliptic cones: the contacts in the cone's middle zone on top of H."""
-  add_cone_contacts = _add_cone_contacts(max_condim, True)
+  add_cone_contacts = _add_cone_contacts(max_condim)
   R = n - _TILE
   PAD = max(ntile * _TILE - n, 1)
 
@@ -1641,7 +1635,6 @@ def _megakernel(
   )
   if elliptic and wide:
     cone48 = _tile_newton_cone(_ONE_TILE_NV, 2, max_condim)
-    add_cone_contacts = _add_cone_contacts(max_condim, False)
   elif elliptic:
     full_cone = _tile_newton_cone(_TILE, 1, max_condim)
     half_cone = _tile_newton_cone(_TILE // 2, 1, max_condim)
@@ -1653,10 +1646,8 @@ def _megakernel(
   if wide:
     newton48 = _tile_newton(_ONE_TILE_NV, 2)
     if BLOCKED:
-      # elliptic cones: H and the cone contacts are in the factor's place
-      factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(
-        BS, blocked_rows, blocked_rows, 0 if elliptic else _TILE
-      )
+      # pyramidal cones (elliptic groups of more than one tile are large, see _large_nv)
+      factorize = create_blocked_cholesky_augmented_factorize_solve_newton_func(BS, blocked_rows, blocked_rows, _TILE)
       solve_only = create_blocked_cholesky_solve_newton_func(BS, blocked_rows, blocked_rows)
   else:
     full = _tile_newton(_TILE, 1)
@@ -1745,8 +1736,6 @@ def _megakernel(
       stage_sign = wp.tile_zeros(shape=(wp.static(STAGE),), dtype=float, storage="shared")
     # persistent blocks stride over the listed groups
     for p in range(slot, nunit, nblock):
-      # a blocked group's factor holds cone contacts (elliptic cones): the next one is made anew
-      factor_cone = bool(False)
       for _iter in range(opt_iterations + 1):
         # read again in the loop: a loop-invariant index keeps every array's row address in a
         # register across the iterations (see solver._solve_megakernel)
@@ -2110,50 +2099,7 @@ def _megakernel(
                 x = wp.array(
                   ptr=search_out[worldid].ptr + wp.uint64(vbase) * wp.uint64(4), shape=(wp.static(blocked_rows), 1), dtype=float
                 )
-                if wp.static(ELLIPTIC):
-                  # the factor holds the cone contacts of the point it was made at
-                  if problems.changed[u] or first or ncone > 0 or factor_cone:
-                    factor_cone = ncone > 0
-                    # H's upper tiles that cover size (the factorization reads no others)
-                    nt = (size + _TILE - 1) // _TILE
-                    for ti in range(nt):
-                      for tj in range(ti, nt):
-                        wp.tile_store(
-                          A,
-                          wp.tile_load(H_out[worldid], shape=(_TILE, _TILE), offset=(_TILE * (tilebase + ti * ntile + tj), 0)),
-                          offset=(ti * _TILE, tj * _TILE),
-                        )
-                    tile_sync()
-                    if ncone > 0:
-                      wp.static(add_cone_contacts)(
-                        opt_impratio_invsqrt,
-                        contact_friction_in,
-                        contact_dim_in,
-                        contact_efc_address_in,
-                        efc_id_in,
-                        efc_J_rownnz_in,
-                        efc_J_rowadr_in,
-                        efc_J_colind_in,
-                        efc_J_in,
-                        efc_D_in,
-                        efc_state_out,
-                        dof2row_in,
-                        row_jaref_out,
-                        worldid,
-                        row0,
-                        nrow,
-                        block,
-                        vbase,
-                        n,
-                        lane,
-                        cone_rows_out,
-                        A,
-                      )
-                      tile_sync()
-                    sums = wp.static(factorize)(A, b, size, A, x)
-                  else:
-                    sums = wp.static(solve_only)(A, b, size, x)
-                elif problems.changed[u] or first:
+                if problems.changed[u] or first:
                   H = wp.array(
                     ptr=H_out[worldid].ptr + wp.uint64(tilebase) * wp.uint64(_TILE * _TILE * 4),
                     shape=(ntile * ntile * _TILE, _TILE),
@@ -2244,15 +2190,14 @@ def _launch_megakernel(
   flat = d.nworld * m.ntree
   problems = _problems(m, d, ctx, g)
   block_dim = _MEGAKERNEL_BLOCK_DIM
-  if wide and m.opt.cone == types.ConeType.ELLIPTIC and m.nv > _ONE_TILE_NV:
-    block_dim = _MEGAKERNEL_REFACTOR_BLOCK_DIM
   wp.launch_tiled(
     _megakernel(
       island.dense_width(m),
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
       wide,
-      _blocked_rows(m.nv) if m.nv > _ONE_TILE_NV else 0,
+      # elliptic groups of more than one tile are large (_large_nv)
+      _blocked_rows(m.nv) if m.nv > _ONE_TILE_NV and m.opt.cone != types.ConeType.ELLIPTIC else 0,
       m.opt.iterations > 0 or rhs,
       block_dim,
       m.opt.cone == types.ConeType.ELLIPTIC,
@@ -2852,10 +2797,14 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
 
 
 def _large_nv(m: types.Model) -> int:
-  """_LARGE_NV where a group of more DOFs is possible (with iterations), else 0."""
-  if m.opt.iterations == 0 or m.nv <= _LARGE_NV:
-    return 0
-  return _LARGE_NV
+  """The DOFs above which a group is large where one is possible, else 0.
+
+  As the world solver's megakernel bound (solver._megakernel_supported): elliptic cones solve a
+  world of more than types.H_ONE_TILE_MAX DOFs, pyramidal ones of more than _LARGE_NV, in a launch
+  per phase.
+  """
+  large = _ONE_TILE_NV if m.opt.cone == types.ConeType.ELLIPTIC else _LARGE_NV
+  return large if m.nv > large else 0
 
 
 @dataclasses.dataclass
@@ -2886,8 +2835,8 @@ class _Large:
 
 def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
-  # a world has at most nv // (_LARGE_NV + 1) large groups
-  n = d.nworld * (m.nv // (_LARGE_NV + 1))
+  # a world has at most nv // (large + 1) large groups
+  n = d.nworld * (m.nv // (_large_nv(m) + 1))
   nt = _blocked_rows(m.nv) // _TILE
   nwords = (nt + 63) // 64
   pool = solver.PoolProblems()
