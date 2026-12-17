@@ -3350,6 +3350,82 @@ class WakeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qfrc_bias[0, 0], qfrc_bias[1, 0]))
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_camlight_sensor_sleep_state(self, nworld):
+    """Sensors on trackcom/targetbody/targetbodycom cameras follow target and subtree sleep."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <site name="ref" pos="0 0 1"/>
+          <camera name="world_trackcom" pos="0 -3 2" mode="trackcom"/>
+          <camera name="world_tgt_mover" pos="0 -3 2" mode="targetbody" target="mover"/>
+          <body name="base" pos="1 0 0">
+            <geom size=".1"/>
+            <camera name="base_trackcom" pos="0 -2 1" mode="trackcom"/>
+            <body name="mover">
+              <joint type="slide" axis="1 0 0"/>
+              <geom size=".1" mass="1"/>
+            </body>
+          </body>
+          <body name="idle_base" pos="-3 0 0">
+            <geom size=".1"/>
+            <camera name="idle_trackcom" pos="0 -2 1" mode="trackcom"/>
+            <body>
+              <joint type="slide" axis="1 0 0"/>
+              <geom size=".1" mass="1"/>
+            </body>
+          </body>
+          <body pos="0 3 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".1" mass="1"/>
+            <camera name="sleep_tgt_base" pos="0 -1 2" mode="targetbodycom" target="base"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <framepos name="cam_world_pos" objtype="camera" objname="world_trackcom" reftype="site" refname="ref"/>
+          <framepos name="cam_base_pos" objtype="camera" objname="base_trackcom" reftype="site" refname="ref"/>
+          <framezaxis name="cam_sleep_z" objtype="camera" objname="sleep_tgt_base" reftype="site" refname="ref"/>
+          <framezaxis name="cam_world_tgt_z" objtype="camera" objname="world_tgt_mover" reftype="site" refname="ref"/>
+          <framepos name="cam_idle_pos" objtype="camera" objname="idle_trackcom" reftype="site" refname="ref"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    mjd.tree_asleep[1] = 1
+    mjd.tree_asleep[2] = 2
+    d = mjwarp.put_data(mjm, mjd, nworld=nworld)
+
+    qpos = d.qpos.numpy().copy()
+    qpos[0, 0] = 1.5
+    if nworld == 2:
+      qpos[1, 0] = -2.0
+    d.qpos.assign(qpos)
+
+    mjwarp.kinematics(m, d)
+    mjwarp.com_pos(m, d)
+    mjwarp.camlight(m, d)
+    d.sensordata.fill_(wp.inf)
+    mjwarp.sensor_pos(m, d)
+
+    sensordata = d.sensordata.numpy()
+    nbody_awake = d.nbody_awake.numpy()
+    for w in range(nworld):
+      self.assertLess(nbody_awake[w], mjm.nbody)
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd_ref)
+      np.testing.assert_allclose(sensordata[w, :12], mjd_ref.sensordata[:12], rtol=1e-5, atol=1e-5)
+      self.assertTrue(np.all(np.isinf(sensordata[w, 12:15])))
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0, :12], sensordata[1, :12]))
+
 
 if __name__ == "__main__":
   absltest.main()
