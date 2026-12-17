@@ -1059,6 +1059,102 @@ def flex(m: Model, d: Data):
     )
 
 
+@wp.func
+def _subtree_com_body(
+  # Model:
+  body_mass: wp.array2d[float],
+  body_subtreemass: wp.array2d[float],
+  body_subtreenum: wp.array[int],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  # In:
+  worldid: int,
+  bodyid: int,
+) -> wp.vec3:
+  """Mass-weighted com of the subtree, the contiguous body range [b, b + body_subtreenum[b])."""
+  mass_id = worldid % body_mass.shape[0]
+  com = wp.vec3(0.0)
+  for j in range(bodyid, bodyid + body_subtreenum[bodyid]):
+    com += xipos_in[worldid, j] * body_mass[mass_id, j]
+
+  mass = body_subtreemass[worldid % body_subtreemass.shape[0], bodyid]
+  # massless subtree: use the body inertial frame, as in mj_comPos
+  if mass < MJ_MINVAL:
+    return xipos_in[worldid, bodyid]
+  return com / mass
+
+
+@wp.func
+def _cinert_body(
+  # Model:
+  body_rootid: wp.array[int],
+  body_mass: wp.array2d[float],
+  body_inertia: wp.array2d[wp.vec3],
+  # Data in:
+  xipos_in: wp.array2d[wp.vec3],
+  xiquat_in: wp.array2d[wp.quat],
+  subtree_com_in: wp.array2d[wp.vec3],
+  # In:
+  worldid: int,
+  bodyid: int,
+) -> vec10:
+  """Body inertia in the frame centered at the subtree com of its root."""
+  mat = math.quat_to_mat(xiquat_in[worldid, bodyid])
+  inert = body_inertia[worldid % body_inertia.shape[0], bodyid]
+  mass = body_mass[worldid % body_mass.shape[0], bodyid]
+  dif = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
+  return inert_com(mass, inert, mat, dif)
+
+
+@wp.func
+def _cdof_joint(
+  # Model:
+  body_rootid: wp.array[int],
+  jnt_type: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  jnt_bodyid: wp.array[int],
+  # Data in:
+  xquat_in: wp.array2d[wp.quat],
+  xanchor_in: wp.array2d[wp.vec3],
+  xaxis_in: wp.array2d[wp.vec3],
+  subtree_com_in: wp.array2d[wp.vec3],
+  # In:
+  worldid: int,
+  jntid: int,
+  # Data out:
+  cdof_out: wp.array2d[wp.spatial_vector],
+):
+  """Writes the motion subspaces of one joint's dofs in the subtree com frame."""
+  bodyid = jnt_bodyid[jntid]
+  dofid = jnt_dofadr[jntid]
+  jnt_type_ = jnt_type[jntid]
+  xaxis = xaxis_in[worldid, jntid]
+
+  # compute com-anchor vector
+  offset = subtree_com_in[worldid, body_rootid[bodyid]] - xanchor_in[worldid, jntid]
+
+  # xmat only in the free/ball branches: hinge-only models do not pay for it
+  if jnt_type_ == JointType.HINGE:
+    cdof_out[worldid, dofid] = wp.spatial_vector(xaxis, wp.cross(xaxis, offset))
+  elif jnt_type_ == JointType.SLIDE:
+    cdof_out[worldid, dofid] = wp.spatial_vector(wp.vec3(0.0), xaxis)
+  elif jnt_type_ == JointType.FREE:
+    xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
+    cdof_out[worldid, dofid + 0] = wp.spatial_vector(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    cdof_out[worldid, dofid + 1] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    cdof_out[worldid, dofid + 2] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    # I_3 rotation in child frame (assume no subsequent rotations)
+    cdof_out[worldid, dofid + 3] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
+    cdof_out[worldid, dofid + 4] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
+    cdof_out[worldid, dofid + 5] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
+  elif jnt_type_ == JointType.BALL:
+    xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
+    # I_3 rotation in child frame (assume no subsequent rotations)
+    cdof_out[worldid, dofid + 0] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
+    cdof_out[worldid, dofid + 1] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
+    cdof_out[worldid, dofid + 2] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
+
+
 @cache_kernel
 def _subtree_com(enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
@@ -1081,19 +1177,9 @@ def _subtree_com(enable_sleep: bool = False):
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
         return
-    mass_id = worldid % body_mass.shape[0]
-
-    com = wp.vec3(0.0)
-    for j in range(bodyid, bodyid + body_subtreenum[bodyid]):
-      com += xipos_in[worldid, j] * body_mass[mass_id, j]
-
-    mass = body_subtreemass[worldid % body_subtreemass.shape[0], bodyid]
-    # massless subtree: use the body inertial frame, as in mj_comPos
-    if mass < MJ_MINVAL:
-      com = xipos_in[worldid, bodyid]
-    else:
-      com /= mass
-    subtree_com_out[worldid, bodyid] = com
+    subtree_com_out[worldid, bodyid] = _subtree_com_body(
+      body_mass, body_subtreemass, body_subtreenum, xipos_in, worldid, bodyid
+    )
 
   return kernel
 
@@ -1214,11 +1300,9 @@ def _cinert(enable_sleep: bool = False):
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
         return
-    mat = math.quat_to_mat(xiquat_in[worldid, bodyid])
-    inert = body_inertia[worldid % body_inertia.shape[0], bodyid]
-    mass = body_mass[worldid % body_mass.shape[0], bodyid]
-    dif = xipos_in[worldid, bodyid] - subtree_com_in[worldid, body_rootid[bodyid]]
-    cinert_out[worldid, bodyid] = inert_com(mass, inert, mat, dif)
+    cinert_out[worldid, bodyid] = _cinert_body(
+      body_rootid, body_mass, body_inertia, xipos_in, xiquat_in, subtree_com_in, worldid, bodyid
+    )
 
   return kernel
 
@@ -1243,36 +1327,12 @@ def _cdof(enable_sleep: bool = False):
     cdof_out: wp.array2d[wp.spatial_vector],
   ):
     worldid, jntid = wp.tid()
-    bodyid = jnt_bodyid[jntid]
     if wp.static(enable_sleep):
-      if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
+      if _tree_asleep(tree_awake_in, worldid, body_treeid[jnt_bodyid[jntid]]):
         return
-    dofid = jnt_dofadr[jntid]
-    jnt_type_ = jnt_type[jntid]
-    xaxis = xaxis_in[worldid, jntid]
-    xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
-
-    # compute com-anchor vector
-    offset = subtree_com_in[worldid, body_rootid[bodyid]] - xanchor_in[worldid, jntid]
-
-    res = cdof_out[worldid]
-    if jnt_type_ == JointType.FREE:
-      res[dofid + 0] = wp.spatial_vector(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-      res[dofid + 1] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-      res[dofid + 2] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-      # I_3 rotation in child frame (assume no subsequent rotations)
-      res[dofid + 3] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
-      res[dofid + 4] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
-      res[dofid + 5] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
-    elif jnt_type_ == JointType.BALL:  # ball
-      # I_3 rotation in child frame (assume no subsequent rotations)
-      res[dofid + 0] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
-      res[dofid + 1] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
-      res[dofid + 2] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
-    elif jnt_type_ == JointType.SLIDE:
-      res[dofid] = wp.spatial_vector(wp.vec3(0.0), xaxis)
-    elif jnt_type_ == JointType.HINGE:  # hinge
-      res[dofid] = wp.spatial_vector(xaxis, wp.cross(xaxis, offset))
+    _cdof_joint(
+      body_rootid, jnt_type, jnt_dofadr, jnt_bodyid, xquat_in, xanchor_in, xaxis_in, subtree_com_in, worldid, jntid, cdof_out
+    )
 
   return kernel
 
@@ -1513,6 +1573,79 @@ def camlight(m: Model, d: Data):
   )
 
 
+@wp.func
+def _crb_body(
+  # Model:
+  body_subtreenum: wp.array[int],
+  # Data in:
+  cinert_in: wp.array2d[vec10],
+  # In:
+  worldid: int,
+  bodyid: int,
+) -> vec10:
+  """Sums cinert over the subtree, the contiguous body range [b, b + body_subtreenum[b])."""
+  crb = cinert_in[worldid, bodyid]
+  if bodyid != 0:  # crb does not accumulate into the world body
+    for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
+      crb += cinert_in[worldid, j]
+  return crb
+
+
+@wp.func
+def _M_row(
+  # Model:
+  jnt_actuatorid: wp.array[int],
+  dof_bodyid: wp.array[int],
+  dof_jntid: wp.array[int],
+  dof_parentid: wp.array[int],
+  dof_armature: wp.array2d[float],
+  actuator_trntype: wp.array[int],
+  actuator_trnid: wp.array[wp.vec2i],
+  actuator_armature: wp.array2d[float],
+  actuator_gear: wp.array2d[wp.spatial_vector],
+  M_rownnz: wp.array[int],
+  M_rowadr: wp.array[int],
+  # Data in:
+  cdof_in: wp.array2d[wp.spatial_vector],
+  crb_in: wp.array2d[vec10],
+  # In:
+  worldid: int,
+  dofid: int,
+  # Data out:
+  M_out: wp.array2d[float],
+):
+  """Writes one row of the sparse lower-triangular joint-space inertia matrix."""
+  bodyid = dof_bodyid[dofid]
+  rowadr = M_rowadr[dofid]
+  madr_ij = rowadr + M_rownnz[dofid] - 1
+
+  # precompute buf = crb_body_i * cdof_i
+  cdof = cdof_in[worldid, dofid]
+  buf = math.inert_vec(crb_in[worldid, bodyid], cdof)
+
+  # M(i,i): armature inertia plus the dof's own term
+  M_out[worldid, madr_ij] = util_misc.dof_armature_total(
+    jnt_actuatorid,
+    dof_jntid,
+    dof_armature,
+    actuator_trntype,
+    actuator_trnid,
+    actuator_armature,
+    actuator_gear,
+    worldid,
+    dofid,
+  ) + wp.dot(cdof, buf)
+
+  # sparse backward pass over the ancestors stored in this row; rows of simple dofs are
+  # diagonal-only, so stop at the row start instead of walking into the previous row
+  madr_ij -= 1
+  anc = dof_parentid[dofid]
+  while anc >= 0 and madr_ij >= rowadr:
+    M_out[worldid, madr_ij] = wp.dot(cdof_in[worldid, anc], buf)
+    madr_ij -= 1
+    anc = dof_parentid[anc]
+
+
 @cache_kernel
 def _crb_subtree(enable_sleep: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
@@ -1531,11 +1664,7 @@ def _crb_subtree(enable_sleep: bool = False):
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
         return
-    crb = cinert_in[worldid, bodyid]
-    if bodyid != 0:  # crb does not accumulate into the world body
-      for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
-        crb += cinert_in[worldid, j]
-    crb_out[worldid, bodyid] = crb
+    crb_out[worldid, bodyid] = _crb_body(body_subtreenum, cinert_in, worldid, bodyid)
 
   return kernel
 
@@ -1568,35 +1697,24 @@ def _M(enable_sleep: bool = False):
     if wp.static(enable_sleep):
       if _tree_asleep(tree_awake_in, worldid, dof_treeid[dofid]):
         return
-    bodyid = dof_bodyid[dofid]
-    rowadr = M_rowadr[dofid]
-    madr_ij = rowadr + M_rownnz[dofid] - 1
-
-    # precompute buf = crb_body_i * cdof_i
-    cdof = cdof_in[worldid, dofid]
-    buf = math.inert_vec(crb_in[worldid, bodyid], cdof)
-
-    # M(i,i): armature inertia plus the dof's own term
-    M_out[worldid, madr_ij] = util_misc.dof_armature_total(
+    _M_row(
       jnt_actuatorid,
+      dof_bodyid,
       dof_jntid,
+      dof_parentid,
       dof_armature,
       actuator_trntype,
       actuator_trnid,
       actuator_armature,
       actuator_gear,
+      M_rownnz,
+      M_rowadr,
+      cdof_in,
+      crb_in,
       worldid,
       dofid,
-    ) + wp.dot(cdof, buf)
-
-    # sparse backward pass over the ancestors stored in this row; rows of simple dofs are
-    # diagonal-only, so stop at the row start instead of walking into the previous row
-    madr_ij -= 1
-    dofid = dof_parentid[dofid]
-    while dofid >= 0 and madr_ij >= rowadr:
-      M_out[worldid, madr_ij] = wp.dot(cdof_in[worldid, dofid], buf)
-      madr_ij -= 1
-      dofid = dof_parentid[dofid]
+      M_out,
+    )
 
   return kernel
 
@@ -1673,12 +1791,12 @@ def _com_pos_crb_fused(lanes: int, nblockitem: int):
     body_subtreenum: wp.array[int],
     com_pos_crb_groups: wp.array[wp.vec3i],
     # Data in:
-    nworld: int,
     xquat_in: wp.array2d[wp.quat],
     xipos_in: wp.array2d[wp.vec3],
     xiquat_in: wp.array2d[wp.quat],
     xanchor_in: wp.array2d[wp.vec3],
     xaxis_in: wp.array2d[wp.vec3],
+    nworld_in: int,
     # Data out:
     subtree_com_out: wp.array2d[wp.vec3],
     cdof_out: wp.array2d[wp.spatial_vector],
@@ -1691,7 +1809,7 @@ def _com_pos_crb_fused(lanes: int, nblockitem: int):
     lane = tid % LANES
     itemid = blockid * wp.static(nblockitem) + tid // LANES
     ngroup = com_pos_crb_groups.shape[0] - 1
-    nitem = nworld * ngroup
+    nitem = nworld_in * ngroup
 
     worldid = int(0)
     b0 = int(0)
@@ -1708,89 +1826,49 @@ def _com_pos_crb_fused(lanes: int, nblockitem: int):
       b0, j0, d0 = g0[0], g0[1], g0[2]
       b1, j1, d1 = g1[0], g1[1], g1[2]
 
-    mass_id = worldid % body_mass.shape[0]
-    subtreemass_id = worldid % body_subtreemass.shape[0]
-    inertia_id = worldid % body_inertia.shape[0]
-
     # Subtree centers of mass for bodies in [b0, b1) (always >= 1).
     for bodyid in range(b0 + lane, b1, LANES):
-      com = wp.vec3(0.0)
-      for j in range(bodyid, bodyid + body_subtreenum[bodyid]):
-        com += xipos_in[worldid, j] * body_mass[mass_id, j]
-      mass = body_subtreemass[subtreemass_id, bodyid]
-      if mass < MJ_MINVAL:
-        com = xipos_in[worldid, bodyid]
-      else:
-        com /= mass
-      subtree_com_out[worldid, bodyid] = com
+      subtree_com_out[worldid, bodyid] = _subtree_com_body(
+        body_mass, body_subtreemass, body_subtreenum, xipos_in, worldid, bodyid
+      )
     _com_crb_sync()
 
-    # Body inertias in subtree CoM frame.
+    # Body inertias and joint motion subspaces in subtree CoM frame.
     for bodyid in range(b0 + lane, b1, LANES):
-      mat = math.quat_to_mat(xiquat_in[worldid, bodyid])
-      inert = body_inertia[inertia_id, bodyid]
-      mass = body_mass[mass_id, bodyid]
-      dif = xipos_in[worldid, bodyid] - subtree_com_out[worldid, body_rootid[bodyid]]
-      cinert_out[worldid, bodyid] = inert_com(mass, inert, mat, dif)
-
-    # Joint motion subspaces (cdof) in subtree CoM frame.
+      cinert_out[worldid, bodyid] = _cinert_body(
+        body_rootid, body_mass, body_inertia, xipos_in, xiquat_in, subtree_com_out, worldid, bodyid
+      )
     for jntid in range(j0 + lane, j1, LANES):
-      bodyid = jnt_bodyid[jntid]
-      dofid = jnt_dofadr[jntid]
-      jnt_type_ = jnt_type[jntid]
-      xaxis = xaxis_in[worldid, jntid]
-      offset = subtree_com_out[worldid, body_rootid[bodyid]] - xanchor_in[worldid, jntid]
-      if jnt_type_ == JointType.HINGE:
-        cdof_out[worldid, dofid] = wp.spatial_vector(xaxis, wp.cross(xaxis, offset))
-      elif jnt_type_ == JointType.SLIDE:
-        cdof_out[worldid, dofid] = wp.spatial_vector(wp.vec3(0.0), xaxis)
-      elif jnt_type_ == JointType.FREE:
-        xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
-        cdof_out[worldid, dofid + 0] = wp.spatial_vector(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-        cdof_out[worldid, dofid + 1] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-        cdof_out[worldid, dofid + 2] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-        cdof_out[worldid, dofid + 3] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
-        cdof_out[worldid, dofid + 4] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
-        cdof_out[worldid, dofid + 5] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
-      elif jnt_type_ == JointType.BALL:
-        xmat = wp.transpose(math.quat_to_mat(xquat_in[worldid, bodyid]))
-        cdof_out[worldid, dofid + 0] = wp.spatial_vector(xmat[0], wp.cross(xmat[0], offset))
-        cdof_out[worldid, dofid + 1] = wp.spatial_vector(xmat[1], wp.cross(xmat[1], offset))
-        cdof_out[worldid, dofid + 2] = wp.spatial_vector(xmat[2], wp.cross(xmat[2], offset))
+      _cdof_joint(
+        body_rootid, jnt_type, jnt_dofadr, jnt_bodyid, xquat_in, xanchor_in, xaxis_in, subtree_com_out, worldid, jntid, cdof_out
+      )
     _com_crb_sync()
 
     # Composite rigid-body inertias.
     for bodyid in range(b0 + lane, b1, LANES):
-      c = cinert_out[worldid, bodyid]
-      for j in range(bodyid + 1, bodyid + body_subtreenum[bodyid]):
-        c += cinert_out[worldid, j]
-      crb_out[worldid, bodyid] = c
+      crb_out[worldid, bodyid] = _crb_body(body_subtreenum, cinert_out, worldid, bodyid)
     _com_crb_sync()
 
     # Joint-space inertia matrix M (CSR lower triangle).
     for dofid in range(d0 + lane, d1, LANES):
-      bodyid = dof_bodyid[dofid]
-      rowadr = M_rowadr[dofid]
-      madr_ij = rowadr + M_rownnz[dofid] - 1
-      cdof = cdof_out[worldid, dofid]
-      buf = math.inert_vec(crb_out[worldid, bodyid], cdof)
-      M_out[worldid, madr_ij] = util_misc.dof_armature_total(
+      _M_row(
         jnt_actuatorid,
+        dof_bodyid,
         dof_jntid,
+        dof_parentid,
         dof_armature,
         actuator_trntype,
         actuator_trnid,
         actuator_armature,
         actuator_gear,
+        M_rownnz,
+        M_rowadr,
+        cdof_out,
+        crb_out,
         worldid,
         dofid,
-      ) + wp.dot(cdof, buf)
-      madr_ij -= 1
-      anc = dof_parentid[dofid]
-      while anc >= 0 and madr_ij >= rowadr:
-        M_out[worldid, madr_ij] = wp.dot(cdof_out[worldid, anc], buf)
-        madr_ij -= 1
-        anc = dof_parentid[anc]
+        M_out,
+      )
 
   return kernel
 
@@ -1840,12 +1918,12 @@ def com_pos_crb(m: Model, d: Data):
         m.M_rowadr,
         m.body_subtreenum,
         m.com_pos_crb_groups,
-        d.nworld,
         d.xquat,
         d.xipos,
         d.xiquat,
         d.xanchor,
         d.xaxis,
+        d.nworld,
       ],
       outputs=[d.subtree_com, d.cdof, d.cinert, d.crb, d.M],
       block_dim=lanes * nblockitem,

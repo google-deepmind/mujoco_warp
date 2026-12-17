@@ -2287,8 +2287,8 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(res[True][0], res[True][1]))
 
-  @parameterized.parameters(1, 2)
-  def test_com_pos_crb_fused(self, nworld):
+  @parameterized.parameters((1, 256), (2, 64))
+  def test_com_pos_crb_fused(self, nworld, block_dim):
     """Fused com_pos_crb matches separate com_pos + crb across joint types and batched masses."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
@@ -2324,6 +2324,8 @@ class SmoothTest(parameterized.TestCase):
       nworld=nworld,
       qpos_noise=0.2,
     )
+    # a 256-lane block holds two items, so the per-item index within a block is exercised
+    m.block_dim.com_pos_crb_fused = block_dim
     self.assertGreater(m.nbody, 64)
     self.assertGreater(m.com_pos_crb_groups.shape[0] - 1, 1)
     self.assertTrue(mjw._src.smooth.can_fuse_com_pos_crb(m))
