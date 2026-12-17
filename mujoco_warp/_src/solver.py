@@ -1526,6 +1526,8 @@ def linesearch_iterative_kernel_func(
   UPDATE_EFC = update_efc
   NEWTON = newton
   ISLAND = island
+  # whether a Newton step that keeps the constraint states rescales the gradient by the step left
+  RESCALE = newton and (incremental or island)
 
   # Select specialized helper functions based on cone type
   if IS_ELLIPTIC:
@@ -1916,7 +1918,8 @@ def linesearch_iterative_kernel_func(
         ls_converged = True
         alpha = lo_alpha_in
         improvement = -lo_in[0]
-        remaining = _remaining_step(lo_in[1], p0[2], alpha_noise)
+        if wp.static(RESCALE):
+          remaining = _remaining_step(lo_in[1], p0[2], alpha_noise)
 
     # main iterative loop - skip if already converged
     if not ls_converged:
@@ -2076,10 +2079,11 @@ def linesearch_iterative_kernel_func(
           ls_converged = True
           break
 
-      remaining = grad_scale - alpha
-      if lo[0] < 0.0 or hi[0] < 0.0:
-        # alpha is the better end of the final bracket
-        remaining = _remaining_step(wp.where(lo[0] < hi[0], lo[1], hi[1]), p0[2], alpha_noise)
+      if wp.static(RESCALE):
+        remaining = grad_scale - alpha
+        if lo[0] < 0.0 or hi[0] < 0.0:
+          # alpha is the better end of the final bracket
+          remaining = _remaining_step(wp.where(lo[0] < hi[0], lo[1], hi[1]), p0[2], alpha_noise)
 
     # qacc and Ma update
     for dofid in range(dofadr + tid, dofend, wp.block_dim()):
@@ -2118,10 +2122,13 @@ def linesearch_iterative_kernel_func(
     if tid == 0:
       ctx_improvement_out[worldid] = improvement
       ctx_alpha_out[worldid] = alpha
-      ctx_ls_remaining_out[worldid] = remaining
+      if wp.static(RESCALE):
+        # (the island's problems.grad_scale: its gradient is grad_scale times the stored one while
+        # the states hold)
+        ctx_ls_remaining_out[worldid] = remaining
       if wp.static(ISLAND):
         # an iteration; the change flags are read by now, for the island megakernel to set at the
-        # new point; the gradient is grad_scale times the stored one while the states hold
+        # new point
         problems.niter[worldid] += 1
         problems.changed[worldid] = False
         # a step that is rounding noise counts as a change, as ls_exhausted for a world
@@ -12030,8 +12037,9 @@ def solve_megakernel_onchip(
         ls_exhausted = 0
         if wp.abs(alpha) < noise_floor:
           ls_exhausted = 1
-        # alpha is read on only for the rescale of an unchanged search and the test for no step
-        if alpha != 0.0:
+        # alpha is read on only by the rescale of an unchanged search (an exhausted step rebuilds)
+        # and by the test for no step
+        if alpha != 0.0 and ls_exhausted == 0:
           alpha = grad_scale - remaining
 
       # ---- outputs (qfrc_constraint as in _qfrc_constraint_from_grad)

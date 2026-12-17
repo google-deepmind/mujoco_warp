@@ -478,58 +478,65 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(nsolving.numpy()[0], 0)
     self.assertEqual(overflow.numpy()[0], 0)
 
-  @parameterized.parameters(True, False)
-  def test_unchanged_search_stops_at_line_minimum(self, onchip):
+  @parameterized.parameters("onchip", "per_phase", "island")
+  def test_unchanged_search_stops_at_line_minimum(self, path):
     """A step that keeps every constraint state ends the solve at the line minimum.
 
-    The first linesearch of this stiff loop closure ends a few ulps short of the Newton step. The
+    The first linesearch of these stiff loop closures ends a few ulps short of the Newton step. The
     remaining step along the unchanged search is rounding noise, not another iteration.
     """
-    if onchip and not wp.get_device().is_cuda:
+    if path == "onchip" and not wp.get_device().is_cuda:
       self.skipTest("The on-chip tier needs CUDA")
+    if path == "island":
+      self.enterContext(mock.patch.object(island, "MIN_NV", 0))
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option gravity="0 0 0" timestep="2e-4" integrator="implicitfast" ls_iterations="50">
-          <flag contact="disable"/>
-        </option>
+        <option gravity="0 0 0" timestep="2e-4" integrator="implicitfast" ls_iterations="50"/>
         <worldbody>
-          <body pos="0.1 0 0">
-            <inertial pos="0 0 0" mass="0.32" diaginertia="8.53333e-05 0.00110933 0.00110933"/>
-            <joint pos="-0.1 0 0"/>
-            <body pos="0.25 0.2 0" quat="0.894427 0 0 0.447214">
-              <inertial pos="0 0 0" mass="0.8" diaginertia="0.000213333 0.0167733 0.0167733"/>
-              <joint pos="-0.25 0 0"/>
-              <body name="rocker" pos="0.09 -0.12 0" quat="0.316228 0 0 -0.948683">
-                <inertial pos="0 0 0" mass="0.64" diaginertia="0.000170667 0.00861867 0.00861867"/>
-                <joint pos="-0.2 0 0"/>
+          <replicate count="2" offset="0 0 1">
+            <body pos="0.1 0 0">
+              <inertial pos="0 0 0" mass="0.32" diaginertia="8.53333e-05 0.00110933 0.00110933"/>
+              <joint pos="-0.1 0 0"/>
+              <body pos="0.25 0.2 0" quat="0.894427 0 0 0.447214">
+                <inertial pos="0 0 0" mass="0.8" diaginertia="0.000213333 0.0167733 0.0167733"/>
+                <joint pos="-0.25 0 0"/>
+                <body name="rocker" pos="0.09 -0.12 0" quat="0.316228 0 0 -0.948683">
+                  <inertial pos="0 0 0" mass="0.64" diaginertia="0.000170667 0.00861867 0.00861867"/>
+                  <joint pos="-0.2 0 0"/>
+                </body>
               </body>
             </body>
-          </body>
+          </replicate>
         </worldbody>
         <equality>
-          <connect body1="world" body2="rocker" anchor="0.5 0 0" solref="0.001"/>
+          <connect body1="world" body2="rocker0" anchor="0.5 0 0" solref="0.001"/>
+          <connect body1="world" body2="rocker1" anchor="0.5 0 1" solref="0.001"/>
         </equality>
       </mujoco>
       """,
       overrides={"opt.run_qacc_smooth": False},
+      nworld=2,
     )
-    if onchip:
+    if path == "onchip":
       self.assertTrue(solver._megakernel_supported(m) and solver._megakernel_onchip(m, d))
-    d.qpos.assign([[5.2635360e-04, -8.6038146e-04, -2.6446942e-06]])
-    d.qvel.assign([[2.631768, -4.3019075, -0.013223471]])
-    d.qacc_warmstart.assign([[13158.857, -21509.562, -66.121124]])
-    d.qfrc_applied.assign([[365.14175, 0.0, 0.0]])
+    self.assertEqual(island.island_rows(m), path == "island")
+    # world 0 at a step of a four-bar linkage, world 1 at the same point without a warmstart
+    qacc_warmstart = np.tile([13158.857, -21509.562, -66.121124], 2)
+    d.qpos.assign(np.tile([5.2635360e-04, -8.6038146e-04, -2.6446942e-06], (2, 2)))
+    d.qvel.assign(np.tile([2.631768, -4.3019075, -0.013223471], (2, 2)))
+    d.qacc_warmstart.assign([qacc_warmstart, np.zeros(6)])
+    d.qfrc_applied.assign(np.tile([365.14175, 0.0, 0.0], (2, 2)))
     with contextlib.ExitStack() as stack:
-      if not onchip:
+      if path == "per_phase":
         stack.enter_context(mock.patch.object(solver, "_megakernel_supported", return_value=False))
       mjw.forward(m, d)
 
-    self.assertEqual(d.overflow.numpy()[0] & types.OverflowType.LS_ITERATIONS, 0)
+    np.testing.assert_array_equal(d.overflow.numpy() & types.OverflowType.LS_ITERATIONS, 0)
     self.assertEqual(d.solver_niter.numpy()[0], 1)
     mjd.qpos[:] = d.qpos.numpy()[0]
     mjd.qvel[:] = d.qvel.numpy()[0]
-    mjd.qacc_warmstart[:] = d.qacc_warmstart.numpy()[0]
+    mjd.qacc_warmstart[:] = qacc_warmstart
     mjd.qfrc_applied[:] = d.qfrc_applied.numpy()[0]
     mujoco.mj_forward(mjm, mjd)
     np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, atol=3e-3)
