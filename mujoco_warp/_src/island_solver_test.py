@@ -62,6 +62,75 @@ def _prefill(d):
   d.solver_niter.fill_(-1)
 
 
+def _sleep_chains(equality: str) -> str:
+  """A sphere on a plane and three chains of 12, 15 and 15 DOFs in the air, tied by equality."""
+  # (soft equalities: stiff ones leave the float32 solvers 1e-3 apart)
+  return f"""
+    <mujoco>
+      <option jacobian="sparse">
+        <flag sleep="enable"/>
+      </option>
+      <default>
+        <equality solimp=".01 .01 .001"/>
+      </default>
+      <worldbody>
+        <geom type="plane" size="10 10 .1"/>
+        <body pos="0 0 .049">
+          <freejoint/>
+          <geom size=".05"/>
+        </body>
+        <body name="r0" pos="0 2 3">
+          <freejoint/>
+          <geom size=".05"/>
+          <body name="r1" pos=".2 0 0">
+            <joint type="ball"/>
+            <geom size=".05"/>
+            <body name="a1" pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+            </body>
+          </body>
+        </body>
+        <body name="p0" pos="0 3 3">
+          <freejoint/>
+          <geom size=".05"/>
+          <body name="p1" pos=".2 0 0">
+            <joint type="ball"/>
+            <geom size=".05"/>
+            <body name="p2" pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+              <body name="a2" pos=".2 0 0">
+                <joint type="ball"/>
+                <geom size=".05"/>
+              </body>
+            </body>
+          </body>
+        </body>
+        <body name="q0" pos="0 4 3">
+          <freejoint/>
+          <geom size=".05"/>
+          <body name="q1" pos=".2 0 0">
+            <joint type="ball"/>
+            <geom size=".05"/>
+            <body name="q2" pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+              <body name="b" pos=".2 0 0">
+                <joint type="ball"/>
+                <geom size=".05"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </worldbody>
+      <equality>
+        {equality}
+      </equality>
+    </mujoco>
+  """
+
+
 def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL):
   """Islands of every kind: single boxes, stacks (every factorization), a weld, an arm, a chain."""
   # the chain (18 DOFs) is a group wider than a tile; the arm's first hinge is past its limit
@@ -1871,68 +1940,12 @@ class IslandSolverTest(parameterized.TestCase):
     """The dense rows' budget counts the sleeping trees' columns of the rows staying sparse."""
     # the sphere's contact rows can be dense; the 27-DOF group of the first two chains, welded to
     # the sleeping third one, is wider than the dense rows and has nonzeros on the third chain
-    mjm = mujoco.MjModel.from_xml_string("""
-      <mujoco>
-        <option jacobian="sparse">
-          <flag sleep="enable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="10 10 .1"/>
-          <body pos="0 0 .049">
-            <freejoint/>
-            <geom size=".05"/>
-          </body>
-          <body pos="0 2 3">
-            <freejoint/>
-            <geom size=".05"/>
-            <body pos=".2 0 0">
-              <joint type="ball"/>
-              <geom size=".05"/>
-              <body name="a1" pos=".2 0 0">
-                <joint type="ball"/>
-                <geom size=".05"/>
-              </body>
-            </body>
-          </body>
-          <body pos="0 3 3">
-            <freejoint/>
-            <geom size=".05"/>
-            <body pos=".2 0 0">
-              <joint type="ball"/>
-              <geom size=".05"/>
-              <body pos=".2 0 0">
-                <joint type="ball"/>
-                <geom size=".05"/>
-                <body name="a2" pos=".2 0 0">
-                  <joint type="ball"/>
-                  <geom size=".05"/>
-                </body>
-              </body>
-            </body>
-          </body>
-          <body pos="0 4 3">
-            <freejoint/>
-            <geom size=".05"/>
-            <body pos=".2 0 0">
-              <joint type="ball"/>
-              <geom size=".05"/>
-              <body pos=".2 0 0">
-                <joint type="ball"/>
-                <geom size=".05"/>
-                <body name="b" pos=".2 0 0">
-                  <joint type="ball"/>
-                  <geom size=".05"/>
-                </body>
-              </body>
-            </body>
-          </body>
-        </worldbody>
-        <equality>
+    mjm = mujoco.MjModel.from_xml_string(
+      _sleep_chains("""
           <weld body1="a1" body2="a2"/>
           <weld body1="a2" body2="b"/>
-        </equality>
-      </mujoco>
-    """)
+      """)
+    )
     results = []
     njmax_nnz = None
     for islands in (False, True):
@@ -1954,8 +1967,53 @@ class IslandSolverTest(parameterized.TestCase):
       njmax_nnz = int(d.efc.J_rownnz.numpy()[0, : d.nefc.numpy()[0]].sum())
     self.assertTrue(d.island_order)
     self.assertEqual(d.tree_awake.numpy()[0, 3], 0)
-    # (the welds are stiff: the two solvers are each about 1e-3 from MuJoCo here)
-    np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=3e-3)
+    np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-4)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups_sleep_rows(self):
+    """Rows with a sleeping tree's DOFs that are staged solve as on the megakernel."""
+    # the two awake chains have 39 rows, 33 of them with nonzeros on the sleeping third chain
+    mjm = mujoco.MjModel.from_xml_string(
+      _sleep_chains("""
+          <weld body1="a1" body2="a2"/>
+          <weld body1="p0" body2="q0"/>
+          <weld body1="p1" body2="q1"/>
+          <weld body1="p2" body2="q2"/>
+          <weld body1="a2" body2="b"/>
+          <connect body1="r0" body2="q0" anchor="0 0 0"/>
+          <connect body1="r1" body2="q1" anchor="0 0 0"/>
+          <connect body1="a1" body2="b" anchor="0 0 0"/>
+      """)
+    )
+    results = []
+    for onchip in (False, True):
+      mjd = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd)
+      mjd.tree_asleep[3] = 3
+      m = mjw.put_model(mjm)
+      _islands(m, True)
+      d = mjw.put_data(mjm, mjd, njmax=64)
+      mjw.make_constraint(m, d)
+      d.qacc_warmstart.zero_()
+      with contextlib.ExitStack() as stack:
+        if not onchip:
+          stack.enter_context(_megakernel_groups())
+        else:
+          # (a budget of a tile's rows: the others pass through the staging buffers)
+          stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", 2048))
+          nr, _ = solver.onchip_row_budget(island_solver._TILE, island_solver._TILE, d.njmax)
+        kind = stack.enter_context(
+          mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind)
+        )
+        mjw.solve(m, d)
+      self.assertEqual(kind.called, onchip)
+      results.append(d.qacc.numpy()[0])
+    g = island.group_buffers(m, d)
+    self.assertEqual(d.tree_awake.numpy()[0, 3], 0)
+    self.assertEqual(int(g.group_nv.numpy()[0].max()), 27)
+    self.assertGreater(int(g.group_nefc.numpy()[0].max()), nr)
+    self.assertGreater(int(d.efc.J_rownnz.numpy()[0, : d.nefc.numpy()[0]].max()), 27)
+    np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-4)
 
   def test_speculative_contacts(self):
     """Speculative contacts (before the bodies touch) are island rows, as in the world solver."""

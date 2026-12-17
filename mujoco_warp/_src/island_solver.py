@@ -18,8 +18,9 @@ make_constraint writes an island's rows contiguously. Groups of up to island.den
 store their Jacobian as dense rows (group-local columns); other groups keep sparse rows. A group's
 DOFs are gathered into tile-aligned rows, and its inertia and Hessian are dense blocks of
 _TILE x _TILE tiles in a per-world pool, solved by a block of the group megakernels. Where
-_onchip_groups allows, groups of up to _ONE_TILE_NV DOFs are instead solved from the Jacobian
-by solver.solve_megakernel_onchip, in registers and shared memory. Every island is solved with
+_onchip_groups allows, groups of up to _ONE_TILE_NV DOFs (with elliptic cones those with dense
+rows) are instead solved from the Jacobian by solver.solve_megakernel_onchip, in registers and
+shared memory. Every island is solved with
 its own step size and convergence test, as MuJoCo's island solver does. Kernels run over the work
 that exists: rows, DOFs, islands and the tile pairs of each island's Hessian.
 """
@@ -233,9 +234,10 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: int = 0):
           done = False
           alpha_out[worldid, g] = 0.0
           improvement_out[worldid, g] = 0.0
-          ntile = _ntile(group_nv_in[worldid, g])
+          ndof = group_nv_in[worldid, g]
+          ntile = _ntile(ndof)
           if wp.static(ONCHIP == _ONCHIP_ALL):
-            done = not _blocked(group_nv_in[worldid, g])
+            done = not _blocked(ndof)
           elif wp.static(ONCHIP == _ONCHIP_DENSE):
             done = group_dense_in[worldid, g][0] > 0
       done_out[worldid, g] = done
@@ -1213,7 +1215,8 @@ def _dofs(
   """
   worldid, dofid = wp.tid()
   g = dof_group_in[worldid, dofid]
-  # (groups solved on-chip have no H in the pool: only the blocked ones are left there)
+  # (where every group of up to _ONE_TILE_NV DOFs is solved on-chip, only the blocked ones have H in
+  # the pool)
   in_pool = True
   if onchip and g >= 0:
     in_pool = _blocked(group_nv_in[worldid, g])
@@ -2187,7 +2190,8 @@ def _launch_onchip_kind(
       True,
       False,
       True,
-      bool(m.opt.enableflags & types.EnableBit.SLEEP),
+      # (only sparse rows can hold a sleeping tree's DOFs)
+      sparse and bool(m.opt.enableflags & types.EnableBit.SLEEP),
     ),
     dim=_nblock(d),
     inputs=[
