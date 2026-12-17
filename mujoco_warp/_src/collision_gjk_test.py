@@ -29,7 +29,11 @@ from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import mesh_extrema_index
+from mujoco_warp._src.collision_gjk import Polytope
+from mujoco_warp._src.collision_gjk import _attach_face
+from mujoco_warp._src.collision_gjk import _epa_witness
 from mujoco_warp._src.collision_gjk import _polygon_quad
+from mujoco_warp._src.collision_gjk import _polytope3
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
 from mujoco_warp._src.collision_gjk import multicontact
@@ -38,8 +42,17 @@ from mujoco_warp._src.collision_gjk import support
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec12
+
+_SLAB_VERTS = (
+  "-0.3 -0.3 -0.02  -0.3 -0.3 0.02  -0.3 0.3 -0.02  -0.3 0.3 0.02  0.3 -0.3 -0.02  0.3 -0.3 0.02  0.3 0.3 -0.02  0.3 0.3 0.02"
+)
+_PLATE_VERTS = (
+  "-0.105 -0.148 -0.002  -0.105 -0.148 0.002  -0.105 0.148 -0.002  -0.105 0.148 0.002  "
+  "0.105 -0.148 -0.002  0.105 -0.148 0.002  0.105 0.148 -0.002  0.105 0.148 0.002"
+)
 
 
 @wp.kernel(enable_backward=False)
@@ -640,232 +653,316 @@ class GJKTest(parameterized.TestCase):
     self.assertAlmostEqual(-0.00025054812, dist)
 
   @parameterized.named_parameters(
-    # origin on a polytope3 face that is the Minkowski boundary
-    ("shallow", "-6.45435927e-10 -3.42421447e-09 0.499727875", -1.86500572e-06),
-    ("centered", "0 0 0.499717653", -1.20872023e-05),
-    # aligned but separated
-    ("separated", "0 0 0.49973074", 1e-06),
-  )
-  def test_box_box_aligned_faces(self, pos: str, dist_mujoco: float):
-    """Test box-box distance for face-aligned boxes near the symmetric pose."""
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-    <mujoco>
-      <worldbody>
-        <geom type="box" size="0.2 0.2 0.2" pos="0 0 0.19972974"/>
-        <geom type="box" size="0.1 0.1 0.1" pos="{pos}"/>
-      </worldbody>
-    </mujoco>
-    """
-    )
-    dist, _, _, _ = _geom_dist(m, d, 0, 1)
-    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
-
-  @parameterized.named_parameters(
-    # origin on a polytope3 face that is the Minkowski boundary
-    ("shallow", "-6.45435927e-10 -3.42421447e-09 0.221727878", -1.86179266e-06),
-    # origin on a polytope4 face that lies on the symmetry plane
-    ("deep", "-1.28526196e-07 -9.86971926e-08 0.221469492", -0.000260247928),
-    # aligned but separated
-    ("separated", "0 0 0.22173074", 1e-06),
-  )
-  def test_mesh_mesh_aligned_faces(self, pos: str, dist_mujoco: float):
-    """Test mesh-mesh distance for a face-aligned plate on a slab near the symmetric pose."""
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-    <mujoco>
-      <asset>
-        <mesh name="slab" vertex="-0.3 -0.3 -0.02  -0.3 -0.3 0.02  -0.3 0.3 -0.02  -0.3 0.3 0.02
-                                  0.3 -0.3 -0.02  0.3 -0.3 0.02  0.3 0.3 -0.02  0.3 0.3 0.02"/>
-        <mesh name="plate" vertex="-0.105 -0.148 -0.002  -0.105 -0.148 0.002  -0.105 0.148 -0.002  -0.105 0.148 0.002
-                                   0.105 -0.148 -0.002  0.105 -0.148 0.002  0.105 0.148 -0.002  0.105 0.148 0.002"/>
-      </asset>
-      <worldbody>
-        <geom type="mesh" mesh="slab" pos="0 0 0.19972974"/>
-        <geom type="mesh" mesh="plate" pos="{pos}"/>
-      </worldbody>
-    </mujoco>
-    """
-    )
-    dist, _, _, _ = _geom_dist(m, d, 0, 1)
-    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
-
-  @parameterized.parameters(
-    # support points in the plane of existing polytope faces: a horizon edge is collinear with them
-    ("0.19959889", -4.0111298e-04),
-    ("0.19997546", -2.4542980e-05),
-    ("0.19999649", -3.5129802e-06),
-  )
-  def test_mesh_mesh_aligned_cubes(self, z: str, dist_mujoco: float):
-    """Test mesh-mesh distance for two equal cubes stacked face-to-face near the symmetric pose."""
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-    <mujoco>
-      <asset>
-        <mesh name="cube" vertex="-0.1 -0.1 -0.1  -0.1 -0.1 0.1  -0.1 0.1 -0.1  -0.1 0.1 0.1
-                                  0.1 -0.1 -0.1  0.1 -0.1 0.1  0.1 0.1 -0.1  0.1 0.1 0.1"/>
-      </asset>
-      <worldbody>
-        <geom type="mesh" mesh="cube"/>
-        <geom type="mesh" mesh="cube" pos="1.6925151e-09 -4.3465320e-09 {z}"/>
-      </worldbody>
-    </mujoco>
-    """
-    )
-    dist, _, _, _ = _geom_dist(m, d, 0, 1)
-    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
-
-  @parameterized.named_parameters(
-    ("box_mesh_concentric", 'type="box" size="0.05 0.1 0.05"', "0", -0.15),
-    ("mesh_mesh_offset", 'type="mesh" mesh="cube"', "0.01", -0.19),
-  )
-  def test_aligned_faces_deep_overlap(self, geom1: str, x: str, dist_mujoco: float):
-    """Test distance for a geom deeply overlapping a mesh cube with faces parallel to its own."""
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-    <mujoco>
-      <asset>
-        <mesh name="cube" vertex="-0.1 -0.1 -0.1  -0.1 -0.1 0.1  -0.1 0.1 -0.1  -0.1 0.1 0.1
-                                  0.1 -0.1 -0.1  0.1 -0.1 0.1  0.1 0.1 -0.1  0.1 0.1 0.1"/>
-      </asset>
-      <worldbody>
-        <geom {geom1} pos="{x} 0 0"/>
-        <geom type="mesh" mesh="cube"/>
-      </worldbody>
-    </mujoco>
-    """
-    )
-    dist, _, _, _ = _geom_dist(m, d, 0, 1)
-    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-6)
-
-  @parameterized.parameters(
-    # float32 states from a resting stack: with faces stored as the origin's projection, EPA met a
-    # face without area and returned no contact
+    # box-box: origin on a polytope3 boundary face, centered, and separated
     (
+      "box_box_shallow",
+      'type="box" size="0.2 0.2 0.2" pos="0 0 0.19972974"',
+      'type="box" size="0.1 0.1 0.1" pos="-6.45435927e-10 -3.42421447e-09 0.499727875"',
+      -1.86500572e-06,
+    ),
+    (
+      "box_box_centered",
+      'type="box" size="0.2 0.2 0.2" pos="0 0 0.19972974"',
+      'type="box" size="0.1 0.1 0.1" pos="0 0 0.499717653"',
+      -1.20872023e-05,
+    ),
+    (
+      "box_box_separated",
+      'type="box" size="0.2 0.2 0.2" pos="0 0 0.19972974"',
+      'type="box" size="0.1 0.1 0.1" pos="0 0 0.49973074"',
+      1e-06,
+    ),
+    # slab-plate: origin on a polytope3 boundary face, polytope4 symmetry face, and separated
+    (
+      "slab_plate_shallow",
+      'type="mesh" mesh="slab" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="-6.45435927e-10 -3.42421447e-09 0.221727878"',
+      -1.86179266e-06,
+    ),
+    (
+      "slab_plate_deep",
+      'type="mesh" mesh="slab" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="-1.28526196e-07 -9.86971926e-08 0.221469492"',
+      -0.000260247928,
+    ),
+    (
+      "slab_plate_separated",
+      'type="mesh" mesh="slab" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="0 0 0.22173074"',
+      1e-06,
+    ),
+    # cube-cube: support points coplanar with existing faces produce collinear horizon edges
+    (
+      "cube_cube_401um",
+      'type="mesh" mesh="cube"',
+      'type="mesh" mesh="cube" pos="1.6925151e-09 -4.3465320e-09 0.19959889"',
+      -4.0111298e-04,
+    ),
+    (
+      "cube_cube_25um",
+      'type="mesh" mesh="cube"',
+      'type="mesh" mesh="cube" pos="1.6925151e-09 -4.3465320e-09 0.19997546"',
+      -2.4542980e-05,
+    ),
+    (
+      "cube_cube_4um",
+      'type="mesh" mesh="cube"',
+      'type="mesh" mesh="cube" pos="1.6925151e-09 -4.3465320e-09 0.19999649"',
+      -3.5129802e-06,
+    ),
+    # deep overlap with parallel faces: origin lies on a face of the starting polytope
+    ("box_mesh_concentric", 'type="box" size="0.05 0.1 0.05"', 'type="mesh" mesh="cube"', -0.15, 1e-6),
+    ("mesh_mesh_offset", 'type="mesh" mesh="cube" pos="0.01 0 0"', 'type="mesh" mesh="cube"', -0.19, 1e-6),
+    # plate-plate: origin on a polytope3 boundary face and on an interior polytope3 face
+    (
+      "plate_plate_shallow",
+      'type="mesh" mesh="plate" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="-6.45435927e-10 -3.42421447e-09 0.203727886"',
+      -1.85410925e-06,
+    ),
+    (
+      "plate_plate_settling",
+      'type="mesh" mesh="plate" pos="-7.09409598e-09 -7.94307109e-09 0.0417047702"'
+      ' quat="1 -6.70107241e-08 -5.41484781e-07 4.45444931e-10"',
+      'type="mesh" mesh="plate" pos="6.73466957e-07 4.36415291e-07 0.0452997684"'
+      ' quat="1 -0.000122971556 0.000191919724 4.92365402e-08"',
+      -0.000481798305,
+    ),
+  )
+  def test_aligned_faces(self, geom1: str, geom2: str, dist_mujoco: float, delta: float = 1e-7):
+    """Test EPA distance for face-aligned geoms near symmetric poses."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="slab" vertex="{_SLAB_VERTS}"/>
+          <mesh name="plate" vertex="{_PLATE_VERTS}"/>
+          <mesh name="cube" vertex="-0.1 -0.1 -0.1  -0.1 -0.1 0.1  -0.1 0.1 -0.1  -0.1 0.1 0.1
+                                    0.1 -0.1 -0.1  0.1 -0.1 0.1  0.1 0.1 -0.1  0.1 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <geom {geom1}/>
+          <geom {geom2}/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    dist, _, _, _ = _geom_dist(m, d, 0, 1)
+    self.assertAlmostEqual(dist_mujoco, dist, delta=delta)
+
+  @parameterized.named_parameters(
+    # float32 states from a resting box stack where projection-based EPA hit a zero-area face
+    (
+      "box_stack_0",
+      'type="box" size=".03 .03 .03"',
+      'type="box" size=".03 .03 .03"',
       "-2.25831076e-10 -1.02480147e-09 0.2081604 1 4.26945013e-09 -1.72631165e-09 7.01229352e-10",
       "-2.01800451e-10 -1.32858624e-09 0.267952204 1 5.57692825e-09 7.12038872e-10 7.14299496e-13",
       -0.000208196225,
     ),
     (
+      "box_stack_1",
+      'type="box" size=".03 .03 .03"',
+      'type="box" size=".03 .03 .03"',
       "1.57005236e-12 -8.7050249e-11 0.0295714885 1 1.37362999e-09 -3.78144668e-11 -2.04782163e-10",
       "-1.84593269e-12 -1.26631955e-10 0.0890075117 1 4.13070644e-09 1.09400844e-09 4.19990542e-10",
       -0.000563977033,
     ),
     (
+      "box_stack_2",
+      'type="box" size=".03 .03 .03"',
+      'type="box" size=".03 .03 .03"',
       "4.2566302e-12 -7.95343721e-11 0.0295709651 1 1.03990283e-09 -1.39840483e-12 -3.69331288e-10",
       "4.08418542e-11 -1.16461105e-10 0.0890058279 1 1.2569118e-09 5.74169379e-10 6.20747509e-10",
       -0.000565137248,
     ),
+    # bottom plate of a settling stack on a slab (step1592 has origin ~60 nm from a polytope4 face)
+    (
+      "slab_plate_step1591",
+      'type="mesh" mesh="slab"',
+      'type="mesh" mesh="plate"',
+      "0 0 0.02 1 0 0 0",
+      "3.88222654e-09 -1.31132314e-08 0.0417055264 1 -3.58717251e-08 4.17190726e-08 9.0391687e-08",
+      -0.000294492627,
+    ),
+    (
+      "slab_plate_step1592",
+      'type="mesh" mesh="slab"',
+      'type="mesh" mesh="plate"',
+      "0 0 0.02 1 0 0 0",
+      "3.54127727e-09 -1.33709159e-08 0.0417055823 1 -3.71346545e-08 3.55686609e-08 9.07106212e-08",
+      -0.000294435809,
+    ),
   )
-  def test_box_box_resting_stack(self, qpos1: str, qpos2: str, dist_mujoco: float):
-    """Test box-box distance for two nearly aligned boxes resting in a stack."""
+  def test_aligned_faces_settling(self, geom1: str, geom2: str, qpos1: str, qpos2: str, dist_mujoco: float):
+    """Test EPA distance for nearly aligned float32 poses from settling stacks."""
     _, _, m, d = test_data.fixture(
       xml=f"""
-    <mujoco>
-      <worldbody>
-        <body>
-          <freejoint/>
-          <geom type="box" size=".03 .03 .03"/>
-        </body>
-        <body>
-          <freejoint/>
-          <geom type="box" size=".03 .03 .03"/>
-        </body>
-      </worldbody>
-      <keyframe>
-        <key qpos="{qpos1} {qpos2}"/>
-      </keyframe>
-    </mujoco>
-    """,
+      <mujoco>
+        <asset>
+          <mesh name="slab" vertex="{_SLAB_VERTS}"/>
+          <mesh name="plate" vertex="{_PLATE_VERTS}"/>
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom {geom1}/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom {geom2}/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="{qpos1} {qpos2}"/>
+        </keyframe>
+      </mujoco>
+      """,
       keyframe=0,
     )
-    # the drop depends on the last bits of the poses: compute them as a MuJoCo Warp step does and
-    # move the origin to geom 0 as the convex narrowphase does
+    # compute float32 poses via kinematics and shift the origin to geom 0 as convex narrowphase does
     kinematics(m, d)
     xpos = d.geom_xpos.numpy()
     d.geom_xpos.assign(xpos - xpos[:, :1])
     dist, _, _, _ = _geom_dist(m, d, 0, 1)
     self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
 
-  @parameterized.named_parameters(
-    # origin on a polytope3 face that is the Minkowski boundary
-    (
-      "shallow",
-      ("0 0 0.19972974", "1 0 0 0"),
-      ("-6.45435927e-10 -3.42421447e-09 0.203727886", "1 0 0 0"),
-      -1.85410925e-06,
-    ),
-    # a settling stack of plates: origin on a polytope3 face inside the Minkowski difference
-    (
-      "settling",
-      ("-7.09409598e-09 -7.94307109e-09 0.0417047702", "1 -6.70107241e-08 -5.41484781e-07 4.45444931e-10"),
-      ("6.73466957e-07 4.36415291e-07 0.0452997684", "1 -0.000122971556 0.000191919724 4.92365402e-08"),
-      -0.000481798305,
-    ),
-  )
-  def test_mesh_mesh_aligned_plates(self, pose1: tuple[str, str], pose2: tuple[str, str], dist_mujoco: float):
-    """Test mesh-mesh distance for two thin plates stacked face-to-face near the symmetric pose."""
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-    <mujoco>
-      <asset>
-        <mesh name="plate" vertex="-0.105 -0.148 -0.002  -0.105 -0.148 0.002  -0.105 0.148 -0.002  -0.105 0.148 0.002
-                                   0.105 -0.148 -0.002  0.105 -0.148 0.002  0.105 0.148 -0.002  0.105 0.148 0.002"/>
-      </asset>
-      <worldbody>
-        <geom type="mesh" mesh="plate" pos="{pose1[0]}" quat="{pose1[1]}"/>
-        <geom type="mesh" mesh="plate" pos="{pose2[0]}" quat="{pose2[1]}"/>
-      </worldbody>
-    </mujoco>
-    """
-    )
-    dist, _, _, _ = _geom_dist(m, d, 0, 1)
-    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
+  @parameterized.parameters((False, 4), (True, 3))
+  def test_polytope3_coplanar_support(self, flip_winding: bool, expected_status: int):
+    """Reject a _polytope3 pole coplanar with, and outside, the starting triangle."""
 
-  @parameterized.named_parameters(
-    (
-      "step1591",
-      "3.88222654e-09 -1.31132314e-08 0.0417055264 1 -3.58717251e-08 4.17190726e-08 9.0391687e-08",
-      -0.000294492627,
-    ),
-    # origin within ~60 nm of a polytope4 face that lies on the symmetry plane
-    (
-      "step1592",
-      "3.54127727e-09 -1.33709159e-08 0.0417055823 1 -3.71346545e-08 3.55686609e-08 9.07106212e-08",
-      -0.000294435809,
-    ),
-  )
-  def test_mesh_mesh_settling_plate(self, qpos: str, dist_mujoco: float):
-    """Test mesh-mesh distance for the bottom plate of a settling stack on a slab."""
-    _, _, m, d = test_data.fixture(
-      xml=f"""
-    <mujoco>
-      <asset>
-        <mesh name="slab" vertex="-0.3 -0.3 -0.02  -0.3 -0.3 0.02  -0.3 0.3 -0.02  -0.3 0.3 0.02
-                                  0.3 -0.3 -0.02  0.3 -0.3 0.02  0.3 0.3 -0.02  0.3 0.3 0.02"/>
-        <mesh name="plate" vertex="-0.105 -0.148 -0.002  -0.105 -0.148 0.002  -0.105 0.148 -0.002  -0.105 0.148 0.002
-                                   0.105 -0.148 -0.002  0.105 -0.148 0.002  0.105 0.148 -0.002  0.105 0.148 0.002"/>
-      </asset>
-      <worldbody>
-        <body pos="0 0 0.02">
-          <geom type="mesh" mesh="slab"/>
-        </body>
-        <body>
-          <freejoint/>
-          <geom type="mesh" mesh="plate"/>
-        </body>
-      </worldbody>
-      <keyframe>
-        <key qpos="{qpos}"/>
-      </keyframe>
-    </mujoco>
-    """,
-      keyframe=0,
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      flip: int,
+      vert: wp.array[wp.vec3],
+      vert_index: wp.array[int],
+      face: wp.array[int],
+      face_normal: wp.array[wp.vec3],
+      face_dist: wp.array[float],
+      status_out: wp.array[int],
+    ):
+      # touching box (top face z = 0) and sphere (bottom point at origin)
+      geom1 = Geom()
+      geom1.pos = wp.vec3(0.0, 0.0, -0.1)
+      geom1.rot = wp.identity(n=3, dtype=float)
+      geom1.size = wp.vec3(0.1, 0.1, 0.1)
+
+      geom2 = Geom()
+      geom2.pos = wp.vec3(0.0, 0.0, 0.1)
+      geom2.rot = wp.identity(n=3, dtype=float)
+      geom2.size = wp.vec3(0.1, 0.0, 0.0)
+
+      # three corners of the z = 0 face; support along +z returns the fourth corner (0.1, 0.1, 0)
+      b = wp.vec3(0.1, -0.1, 0.0)
+      c = wp.vec3(-0.1, 0.1, 0.0)
+      simplex = mat43()
+      simplex[0] = wp.vec3(-0.1, -0.1, 0.0)
+      simplex[1] = wp.where(flip != 0, c, b)
+      simplex[2] = wp.where(flip != 0, b, c)
+
+      pt = Polytope()
+      pt.vert = vert
+      pt.vert_index = vert_index
+      pt.face = face
+      pt.face_normal = face_normal
+      pt.face_dist = face_dist
+
+      pt = _polytope3(
+        pt,
+        0.0,
+        simplex,
+        simplex,
+        mat43(),
+        wp.vec4i(0, 1, 2, 0),
+        wp.vec4i(0, 0, 0, 0),
+        geom1,
+        geom2,
+        GeomType.BOX,
+        GeomType.SPHERE,
+        False,
+      )
+      status_out[0] = pt.status
+
+    status_out = wp.full(1, -1, dtype=int)
+    wp.launch(
+      _kernel,
+      dim=1,
+      inputs=[
+        int(flip_winding),
+        wp.empty(10, dtype=wp.vec3),
+        wp.empty(10, dtype=int),
+        wp.empty(6, dtype=int),
+        wp.empty(6, dtype=wp.vec3),
+        wp.empty(6, dtype=float),
+      ],
+      outputs=[status_out],
     )
-    # the drop depends on the last bits of geom_xmat, so compute poses as a MuJoCo Warp step does
-    kinematics(m, d)
-    dist, _, _, _ = _geom_dist(m, d, 0, 1)
-    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
+    self.assertEqual(int(status_out.numpy()[0]), expected_status)
+
+  @parameterized.parameters(1e-6, 0.0, -1e-8)
+  def test_epa_witness_coplanar_origin(self, z_off: float):
+    """Select a coplanar neighbor containing the origin even when face_dist <= 0."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      vert: wp.array[wp.vec3],
+      vert_index: wp.array[int],
+      face: wp.array[int],
+      face_normal: wp.array[wp.vec3],
+      face_dist: wp.array[float],
+      x1_out: wp.array[wp.vec3],
+      x2_out: wp.array[wp.vec3],
+      dist_out: wp.array[float],
+    ):
+      pt = Polytope()
+      pt.vert = vert
+      pt.vert_index = vert_index
+      pt.face = face
+      pt.face_normal = face_normal
+      pt.face_dist = face_dist
+      pt.center = wp.vec3(0.0, 0.0, -0.5)
+      # face 0: sliver on z = z_off missing origin; face 1: back-facing; face 2: contains origin
+      _attach_face(pt, 0, 0, 1, 2)
+      _attach_face(pt, 1, 3, 4, 5)
+      _attach_face(pt, 2, 6, 7, 8)
+      pt.nface = 3
+      x1, x2, dist = _epa_witness(pt, Geom(), Geom(), GeomType.BOX, GeomType.BOX, 0, False)
+      x1_out[0] = x1
+      x2_out[0] = x2
+      dist_out[0] = dist
+
+    verts = np.array(
+      [
+        [-0.5, 0.5, z_off], [0.5, 0.0, 0.0],
+        [0.5, 0.5, z_off], [-0.5, 0.0, 0.0],
+        [0.0, 0.0001, z_off], [0.0, -0.5, 0.0],
+        [-0.5, -0.5, -1.0], [0.5, 0.5, 0.0],
+        [0.5, -0.5, -1.0], [-0.5, 0.5, 0.0],
+        [0.0, 0.5, -1.0], [0.0, -0.5, 0.0],
+        [-0.5, -0.5, z_off], [0.5, 0.5, 0.0],
+        [0.5, -0.5, z_off], [-0.5, 0.5, 0.0],
+        [0.0, 0.5, z_off], [0.0, -0.5, 0.0],
+      ],
+      dtype=np.float32,
+    )  # fmt: skip
+    x1_out = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    x2_out = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    dist_out = wp.full(1, wp.inf, dtype=float)
+    wp.launch(
+      _kernel,
+      dim=1,
+      inputs=[
+        wp.array(verts, dtype=wp.vec3),
+        wp.zeros(18, dtype=int),
+        wp.empty(3, dtype=int),
+        wp.empty(3, dtype=wp.vec3),
+        wp.empty(3, dtype=float),
+      ],
+      outputs=[x1_out, x2_out, dist_out],
+    )
+    self.assertAlmostEqual(float(dist_out.numpy()[0]), -z_off, delta=1e-7)
+    np.testing.assert_allclose(x1_out.numpy()[0], [0.0, 0.0, z_off], atol=1e-6)
+    np.testing.assert_allclose(x2_out.numpy()[0], [0.0, 0.0, 0.0], atol=1e-6)
 
   def test_box_edge(self):
     """Test box edge."""
