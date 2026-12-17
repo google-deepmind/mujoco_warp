@@ -753,13 +753,13 @@ class FlexTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
     # Scaling the metric and the Lame terms of every element (Young's modulus) stays isotropic:
-    dict(testcase_name="scaled_young", stiffness={(slice(None), slice(0, 23)): 1.3}),
+    dict(testcase_name="scaled_young", stiffness=((slice(None), slice(0, 23)), 1.3)),
     dict(testcase_name="uniform_length0", length0_scale=1.05),
-    dict(testcase_name="rigid_anisotropic", stiffness={(0, 1): 1.001}, rigid=True),
-    dict(testcase_name="anisotropic", stiffness={(0, 1): 1.001}, reason="anisotropic"),
-    dict(testcase_name="k23_mismatch", stiffness={(0, 23): 1.01}, reason=r"flex_stiffness\[\.\.\., 23\] volume factor"),
-    dict(testcase_name="nonfinite_stiffness", stiffness={(1, 1): np.nan}, reason="non-finite"),
-    dict(testcase_name="mixed_law", stiffness={(0, 21): 0.0}, reason="mixing default and stable Neo-Hookean"),
+    dict(testcase_name="rigid_anisotropic", stiffness=((0, 1), 1.001), rigid=True),
+    dict(testcase_name="anisotropic", stiffness=((0, 1), 1.001), reason="anisotropic"),
+    dict(testcase_name="k23_mismatch", stiffness=((0, 23), 1.01), reason=r"flex_stiffness\[\.\.\., 23\] volume factor"),
+    dict(testcase_name="nonfinite_stiffness", stiffness=((1, 1), np.nan), reason="non-finite"),
+    dict(testcase_name="mixed_law", stiffness=((0, 21), 0.0), reason="mixing default and stable Neo-Hookean"),
     dict(testcase_name="per_edge_length0", length0_spread=0.01, reason="flexedge_length0 is not a uniform scale"),
     dict(testcase_name="nonfinite_length0", length0_scale=np.nan, reason="non-finite"),
     dict(testcase_name="enabled_after_put_model", snh=False, reason=r"enabled after put_model \(m\.has_flex_snh is False\)"),
@@ -773,7 +773,8 @@ class FlexTest(parameterized.TestCase):
     self.assertEqual(m.has_flex_snh, snh)
     # A default-law model receives stable Neo-Hookean stiffness after put_model.
     values = m_snh.flex_stiffness.numpy().reshape(-1, FLEX_STIFFNESS_3D)
-    for index, factor in (stiffness or {}).items():
+    if stiffness is not None:
+      index, factor = stiffness
       values[index] *= factor
     m.flex_stiffness.assign(values.reshape(m.flex_stiffness.shape))
     length0 = m.flexedge_length0.numpy()
