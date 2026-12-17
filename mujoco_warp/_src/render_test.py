@@ -1757,6 +1757,161 @@ class RenderTest(parameterized.TestCase):
     self.assertGreater(np.count_nonzero(seg[..., 0] == 0), 10)
     self.assertGreater(np.count_nonzero(rgb > 40), 10)
 
+  @parameterized.product(backend=_BACKENDS, has_asset=(False, True))
+  def test_geom_without_dataid(self, backend: str, has_asset: bool):
+    """SDF and hfield geoms with geom_dataid == -1 are skipped instead of indexing at -1."""
+    if has_asset:
+      # Include an off-camera active hfield so its BVH/GAS is built and -1 wraparound would hit it.
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option>
+            <flag contact="disable"/>
+          </option>
+          <asset>
+            <mesh name="cube" vertex="-0.5 -0.5 -0.5  0.5 -0.5 -0.5  0.5 0.5 -0.5  -0.5 0.5 -0.5
+                                      -0.5 -0.5 0.5   0.5 -0.5 0.5   0.5 0.5 0.5   -0.5 0.5 0.5"/>
+            <hfield name="hf" nrow="2" ncol="2" size="0.5 0.5 0.2 0.1"/>
+          </asset>
+          <worldbody>
+            <light pos="0 0 3"/>
+            <camera pos="0 0 2"/>
+            <geom name="sdf" type="sdf" mesh="cube" rgba="1 0 0 1"/>
+            <geom name="hf" type="hfield" hfield="hf" pos="0.1 0.05 0" rgba="1 0 0 1"/>
+            <geom type="hfield" hfield="hf" pos="4 0 0"/>
+            <geom name="wall" type="plane" pos="0 0 -2" size="5 5 0.1" rgba="0 1 0 1"/>
+          </worldbody>
+        </mujoco>
+        """,
+      )
+    else:
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option>
+            <flag contact="disable"/>
+          </option>
+          <worldbody>
+            <light pos="0 0 3"/>
+            <camera pos="0 0 2"/>
+            <geom name="sdf" size="0.5" rgba="1 0 0 1"/>
+            <geom name="hf" size="0.5" pos="0.1 0.05 0" rgba="1 0 0 1"/>
+            <geom name="wall" type="plane" pos="0 0 -2" size="5 5 0.1" rgba="0 1 0 1"/>
+          </worldbody>
+        </mujoco>
+        """,
+      )
+
+    # MJCF requires backing assets, whereas runtime/binary models can set geom_dataid == -1.
+    sdf_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "sdf")
+    hf_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "hf")
+    wall_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "wall")
+    mjm.geom_type[sdf_id] = int(mujoco.mjtGeom.mjGEOM_SDF)
+    mjm.geom_type[hf_id] = int(mujoco.mjtGeom.mjGEOM_HFIELD)
+    mjm.geom_dataid[[sdf_id, hf_id]] = -1
+    m.geom_type.assign(mjm.geom_type)
+    m.geom_dataid.assign(mjm.geom_dataid[None])
+    self.assertEqual(mjm.nmesh, 1 if has_asset else 0)
+    self.assertEqual(mjm.nhfield, 1 if has_asset else 0)
+
+    # Odd resolution sends the center primary and shadow rays straight through (0, 0, 0).
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=1,
+      cam_res=(3, 3),
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_shadows=True,
+      shadow_light_fraction=0.0,
+      enable_specular=False,
+      backend=backend,
+    )
+    self.assertEqual(rc.backend, backend)
+    if has_asset:
+      self.assertNotEqual(int(rc.mesh_bvh_id.numpy()[0]), 0)
+      self.assertNotEqual(int(rc.hfield_bvh_id.numpy()[0]), 0)
+
+    mjw.refit_bvh(m, d, rc)
+    rc.rgb_data.fill_(wp.uint32(0xFFFFFFFF))
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(wp.vec2i(-2, -2))
+    mjw.render(m, d, rc)
+
+    rgb = _unpack_rgb(rc.rgb_data.numpy())
+    depth = rc.depth_data.numpy()
+    seg = rc.seg_data.numpy()
+    expected_seg = np.broadcast_to([wall_id, int(mjw.ObjType.GEOM)], (1, 9, 2))
+    np.testing.assert_array_equal(seg, expected_seg)
+    np.testing.assert_allclose(depth[0], 4.0, rtol=1e-5, atol=1e-5)
+    # Disabled geoms must neither render red nor shadow the green wall behind them.
+    np.testing.assert_array_equal(rgb[..., 0], 0)
+    self.assertGreater(rgb[0, 4, 1], 200)
+    self.assertGreaterEqual(rgb[0, 4, 1], rgb[0, 0, 1])
+
+  @parameterized.product(backend=_BACKENDS)
+  def test_batched_missing_dataid(self, backend: str):
+    """Clearing batched geom_dataid to -1 skips hits before and after refitting the BVH."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <asset>
+          <mesh name="cube" vertex="-0.5 -0.5 -0.5  0.5 -0.5 -0.5  0.5 0.5 -0.5  -0.5 0.5 -0.5
+                                    -0.5 -0.5 0.5   0.5 -0.5 0.5   0.5 0.5 0.5   -0.5 0.5 0.5"/>
+          <hfield name="hf" nrow="2" ncol="2" size="0.5 0.5 0.2 0.1"/>
+        </asset>
+        <worldbody>
+          <camera pos="0 0 2"/>
+          <camera pos="4.1 0.05 2"/>
+          <geom name="sdf" type="sdf" mesh="cube"/>
+          <geom name="hf" type="hfield" hfield="hf" pos="4 0 0"/>
+          <geom name="wall" type="plane" pos="0 0 -2" size="10 10 0.1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      batch_sizes={"geom_dataid": 2},
+    )
+    sdf_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "sdf")
+    hf_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "hf")
+    wall_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "wall")
+
+    # Build the BVH with both assets active so the first render hits stale geom_dataid == -1 slots.
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=2,
+      cam_res=(3, 3),
+      render_rgb=False,
+      render_depth=True,
+      render_seg=True,
+      backend=backend,
+    )
+    self.assertEqual(rc.backend, backend)
+
+    dataid = np.tile(mjm.geom_dataid, (2, 1))
+    dataid[0, [sdf_id, hf_id]] = -1
+    m.geom_dataid.assign(dataid)
+
+    depth_centers = rc.depth_adr.numpy() + 4
+    seg_centers = rc.seg_adr.numpy() + 4
+    geom_obj = int(mjw.ObjType.GEOM)
+    for refit in (False, True):
+      if refit:
+        mjw.refit_bvh(m, d, rc)
+      rc.depth_data.fill_(wp.inf)
+      rc.seg_data.fill_(wp.vec2i(-2, -2))
+      mjw.render(m, d, rc)
+
+      depth = rc.depth_data.numpy()
+      seg = rc.seg_data.numpy()
+      np.testing.assert_array_equal(seg[0, seg_centers], [[wall_id, geom_obj], [wall_id, geom_obj]])
+      np.testing.assert_array_equal(seg[1, seg_centers], [[sdf_id, geom_obj], [hf_id, geom_obj]])
+      np.testing.assert_allclose(depth[0, depth_centers], [4.0, 4.0], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(depth[1, depth_centers], [1.5, 2.0], rtol=1e-5, atol=1e-5)
+
   @parameterized.product(backend=_BACKENDS)
   def test_skybox_only_texture_materialization(self, backend: str):
     """When use_textures=False and render_skybox=True, only the skybox texture is uploaded."""
