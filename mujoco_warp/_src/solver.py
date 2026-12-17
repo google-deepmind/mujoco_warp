@@ -212,8 +212,8 @@ def create_solver_context(
     prev_Mgrad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
     h=h,
     hfactor=hfactor,
-    # an elliptic contact has three rows or more
-    cone_ids=wp.empty((nworld, njmax // 3), dtype=int) if elliptic_incremental else None,
+    # an elliptic contact has three rows or more; only the one-tile kernel lists them
+    cone_ids=wp.empty((nworld, njmax // 3 if nv <= types.H_ONE_TILE_MAX else 0), dtype=int) if elliptic_incremental else None,
     quad_changed_ids=wp.empty((nworld, njmax), dtype=int) if alloc_incremental else wp.empty((nworld, 0), dtype=int),
     quad_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
