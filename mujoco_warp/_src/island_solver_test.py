@@ -1152,6 +1152,28 @@ class IslandSolverTest(parameterized.TestCase):
     # a stiff chain: both solves stop at the tolerance
     np.testing.assert_allclose(qacc[1], qacc[0], rtol=1e-3, atol=1e-3 * np.abs(qacc[0]).max())
 
+  @parameterized.parameters(True, False)
+  def test_max_nv(self, conditional):
+    """Without conditional graph nodes, models of more than MAX_NV DOFs keep the world solver."""
+    self.enterContext(mock.patch.object(island, "MAX_NV", 48))
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <replicate count="9" offset="1 0 0">
+            <body pos="0 0 .099"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m.opt.graph_conditional = conditional
+    self.assertEqual(island.island_rows(m), conditional)
+    mjw.forward(m, d)
+    self.assertEqual(d.island_order, conditional)
+
   def test_put_data_rows(self):
     """put_data loads MuJoCo's rows, in type order: the world solver solves them."""
     self.enterContext(mock.patch.object(island, "MIN_NV", 0))
@@ -1660,6 +1682,7 @@ class IslandSolverTest(parameterized.TestCase):
     (False, True, False, ConeType.PYRAMIDAL, False),
     (False, True, True, ConeType.ELLIPTIC, False),
     (True, True, False, ConeType.ELLIPTIC, False),
+    (True, False, True, ConeType.ELLIPTIC, False),
     (False, True, True, ConeType.PYRAMIDAL, True),
     (False, True, True, ConeType.ELLIPTIC, True),
   )
@@ -1667,6 +1690,7 @@ class IslandSolverTest(parameterized.TestCase):
     """Large groups, solved as the world solver solves a world, solve as in their block.
 
     Elliptic groups of more than one tile are always large: they solve as the world solver does.
+    Without conditional graph nodes no group is large: the megakernel factors them blocked.
     """
     if not multiblock:
       # a block per group, as the world solver's for many worlds
@@ -1717,7 +1741,7 @@ class IslandSolverTest(parameterized.TestCase):
           ctx.search.fill_(wp.inf)
           solver.solve_hessian(m, d, ctx)
           result.append(ctx.search.numpy()[:, : mjm.nv].copy())
-        self.assertEqual(bool(calls), large)
+        self.assertEqual(bool(calls), large and conditional)
         results.append(result)
         m.opt.disableflags &= ~int(mjw.DisableBit.ISLAND)
     self.assertGreater(results[0][2].max(), 2)
