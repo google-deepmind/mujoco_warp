@@ -380,10 +380,10 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   matrix_size_static: int,
   with_newton_decrement: bool,
   vector_size_static: int,
-  pool_tile: bool = False,
+  pool: bool = False,
 ):
   WITH_NEWTON_DECREMENT = with_newton_decrement
-  POOL_TILE = pool_tile
+  POOL = pool
   block_size_pad = block_size + 1
   nwords_static = (matrix_size_static // block_size + 63) // 64
 
@@ -403,7 +403,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   ):
     """Reverse block Cholesky factorization and solve skipping zero and diagonal tiles.
 
-    pool_tile: A holds its upper tiles as rows, tile (i, j) at row (i * ntiles + j) * block_size.
+    pool: A holds its upper tiles as rows, tile (i, j) at row (i * ntiles + j) * block_size.
     """
     rhs_tile = wp.tile_load(
       rhs_work,
@@ -423,7 +423,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
         rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
 
         a_kk = wp.vec2i(k, k)
-        if wp.static(POOL_TILE):
+        if wp.static(POOL):
           a_kk = wp.vec2i((tk * ntiles + tk) * block_size, 0)
         A_kk_tile = wp.tile_load(
           A,
@@ -470,7 +470,7 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
             cmask = cmask & (cmask - wp.uint64(1))
             i = ti * block_size
             a_ik = wp.vec2i(i, k)
-            if wp.static(POOL_TILE):
+            if wp.static(POOL):
               a_ik = wp.vec2i((ti * ntiles + tk) * block_size, 0)
             A_ik_tile = wp.tile_load(
               A,
@@ -574,10 +574,10 @@ def create_blocked_cholesky_sparse_tiles_factorize_solve_func(
 
 
 def create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(
-  block_size: int, matrix_size_static: int, vector_size_static: int, pool_tile: bool = False
+  block_size: int, matrix_size_static: int, vector_size_static: int, pool: bool = False
 ):
   return _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
-    block_size, matrix_size_static, True, vector_size_static, pool_tile
+    block_size, matrix_size_static, True, vector_size_static, pool
   )
 
 

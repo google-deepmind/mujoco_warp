@@ -1691,7 +1691,7 @@ class IslandSolverTest(parameterized.TestCase):
           # the 54 and 72 DOF stacks are large (pyramidal: below their size)
           stack.enter_context(mock.patch.object(island_solver, "_LARGE_NV", 50))
         elif elliptic:
-          stack.enter_context(mock.patch.object(m.opt, "disableflags", m.opt.disableflags | int(mjw.DisableBit.ISLAND)))
+          m.opt.disableflags |= int(mjw.DisableBit.ISLAND)
         else:
           stack.enter_context(mock.patch.object(island_solver, "_large_nv", return_value=0))
         d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
@@ -1719,6 +1719,7 @@ class IslandSolverTest(parameterized.TestCase):
           result.append(ctx.search.numpy()[:, : mjm.nv].copy())
         self.assertEqual(bool(calls), large)
         results.append(result)
+        m.opt.disableflags &= ~int(mjw.DisableBit.ISLAND)
     self.assertGreater(results[0][2].max(), 2)
     # the world solver's iterations are the slowest island's; its sums are in another order
     tol = 1e-3 if elliptic else 1e-4

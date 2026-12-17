@@ -134,15 +134,28 @@ def _ntile(ndof: int, large: int) -> int:
   return wp.where(augmented, (ndof + _TILE) // _TILE, (ndof + _TILE - 1) // _TILE)
 
 
+def _megakernel_blocked_rows(m: types.Model) -> int:
+  """_blocked_rows of the groups the megakernel factors blocked: up to _large_nv DOFs, 0 for none.
+
+  Elliptic groups of more than one tile are large.
+  """
+  large = _large_nv(m)
+  if m.nv <= _ONE_TILE_NV or (large and m.opt.cone == types.ConeType.ELLIPTIC):
+    return 0
+  return _blocked_rows(min(m.nv, large) if large else m.nv)
+
+
 def _blocked_rows(nv: int) -> int:
   """Layout rows of a group factored blocked: the static size of the blocked Cholesky's vectors."""
   return (nv + _TILE) // _TILE * _TILE
 
 
 @wp.func
-def _group_rows(ntile: int, ndof: int, blocked_rows: int) -> int:
-  # groups factored blocked: the blocked Cholesky's static vector size
-  return wp.where(ntile > 0 and _blocked(ndof), blocked_rows, ntile * _TILE)
+def _group_rows(ntile: int, ndof: int, blocked_rows: int, large_rows: int, large: int) -> int:
+  # groups factored blocked: the blocked Cholesky's static vector size; large groups the world
+  # solver's (more than large DOFs, large 0: none)
+  rows = wp.where(ntile > 0 and _blocked(ndof), blocked_rows, ntile * _TILE)
+  return wp.where(large > 0 and ndof > large, large_rows, rows)
 
 
 @wp.func
@@ -169,7 +182,7 @@ def _in_lists_34(ntile: int, ndof: int, large: int) -> int:
 
 
 @cache_kernel
-def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: bool = False, large: int = 0):
+def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: bool = False, large: int = 0, large_rows: int = 0):
   # onchip: the groups of up to _ONE_TILE_NV DOFs are solved on-chip, so a world without blocked
   # groups skips H's assembly. In a world with one, their DOFs have no pool row (_dofs), and the
   # assembly skips their entries.
@@ -352,7 +365,14 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int, onchip: bool = Fals
       tilebase += wp.tile_sum(sizes)[0]
       # blocked_rows as a tile, not captured by a nested func: the kernel cache does not hash
       # captures of functions passed to tile_map
-      rows = wp.tile_map(_group_rows, tiles, nvs, wp.tile_full(K, wp.static(blocked_rows), dtype=int))
+      rows = wp.tile_map(
+        _group_rows,
+        tiles,
+        nvs,
+        wp.tile_full(K, wp.static(blocked_rows), dtype=int),
+        wp.tile_full(K, wp.static(large_rows), dtype=int),
+        wp.tile_full(K, wp.static(large), dtype=int),
+      )
       wp.tile_store(
         vbase_out[worldid], wp.tile_map(wp.add, wp.tile_scan_exclusive(rows), wp.tile_full(K, nrow, dtype=int)), offset=g0
       )
@@ -1390,6 +1410,8 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
   The megakernel adds the contacts in the cone's middle zone of an elliptic model when it factors.
   onchip: only the blocked groups; the others are solved on-chip.
   """
+  # elliptic cones: not the large groups, which rebuild their H (_rebuild_large_h)
+  poolrow = ctx.dof_poolrow if lg is None or lg.start_poolrow is None else lg.start_poolrow
 
   def sparse_h():
     # dense rows have no constraint groups
@@ -1414,7 +1436,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
         d.efc.J,
         d.efc.D,
         d.efc.state,
-        ctx.dof_poolrow,
+        poolrow,
         ctx.dof_local,
         ctx.row_jaref,
         ctx.world_done,
@@ -2352,8 +2374,7 @@ def _launch_megakernel(
       m.opt.ls_iterations,
       int(m.opt.warn_overflow),
       wide,
-      # elliptic groups of more than one tile are large (_large_nv)
-      _blocked_rows(m.nv) if m.nv > _ONE_TILE_NV and m.opt.cone != types.ConeType.ELLIPTIC else 0,
+      _megakernel_blocked_rows(m),
       m.opt.iterations > 0 or rhs,
       block_dim,
       m.opt.cone == types.ConeType.ELLIPTIC,
@@ -2549,7 +2570,7 @@ def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
 def _layout(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: bool = False):
   """The awake groups' lists, pool tiles and rows, counted from a zeroed group_count."""
   wp.launch_tiled(
-    _group_layout(m.ntree, _blocked_rows(m.nv), island.SCAN_CHUNK, onchip, _large_nv(m)),
+    _group_layout(m.ntree, _megakernel_blocked_rows(m), island.SCAN_CHUNK, onchip, _large_nv(m), _blocked_rows(m.nv)),
     dim=d.nworld,
     inputs=[
       m.tree_dofadr,
@@ -3015,6 +3036,8 @@ class _Large:
   factor_mode: wp.array[int]
   round: wp.array[int]
   active: wp.array[int]
+  # elliptic cones: dof_poolrow without the large groups' DOFs (H's assembly at the start point)
+  start_poolrow: wp.array2d[int] | None = None
 
 
 def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
@@ -3948,6 +3971,9 @@ def _large_grad(rhs: bool, elliptic: bool):
         # the multi-block factorization finds the direction (factorizing if H changed)
         # elliptic cones: H is rebuilt (_rebuild_large_h), as the world solver's of this size
         factor_mode_out[u] = wp.where(wp.static(ELLIPTIC) or problems.changed[u] or flips[0] > 0 or rnd == 0, 2, 1)
+        if opt_iterations == 0 and wp.static(not RHS):
+          # (elliptic cones) no direction is used
+          factor_mode_out[u] = 0
         problems.changed[u] = False
         problems.grad_scale[u] = 1.0
     if lane == 0:
@@ -4235,6 +4261,25 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
   wp.launch(_large_round_end, dim=1, outputs=[lg.round])
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _large_start_poolrow(
+  # In:
+  large: int,
+  dof_group_in: wp.array2d[int],
+  group_nv_in: wp.array2d[int],
+  dof_poolrow_in: wp.array2d[int],
+  # Out:
+  start_poolrow_out: wp.array2d[int],
+):
+  worldid, dofid = wp.tid()
+  g = dof_group_in[worldid, dofid]
+  row = dof_poolrow_in[worldid, dofid]
+  if g >= 0:
+    if group_nv_in[worldid, g] > large:
+      row = -1
+  start_poolrow_out[worldid, dofid] = row
+
+
 def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups) -> "_Large | None":
   """The large groups' state and problems for a step, None for models without large groups."""
   if not _large_nv(m):
@@ -4269,6 +4314,14 @@ def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       lg.done,
     ],
   )
+  if m.opt.cone == types.ConeType.ELLIPTIC:
+    lg.start_poolrow = wp.empty((d.nworld, m.nv), dtype=int)
+    wp.launch(
+      _large_start_poolrow,
+      dim=(d.nworld, m.nv),
+      inputs=[_large_nv(m), g.dof_group, g.group_nv, ctx.dof_poolrow],
+      outputs=[lg.start_poolrow],
+    )
   return lg
 
 
