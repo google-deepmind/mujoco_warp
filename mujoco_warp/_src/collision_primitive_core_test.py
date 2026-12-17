@@ -1791,6 +1791,100 @@ class CapsuleCapsuleTest(parameterized.TestCase):
     np.testing.assert_allclose(pos.numpy()[0], [[0.085, 0.0, -h], [0.085, 0.0, h]], atol=1e-5)
     np.testing.assert_allclose(normal.numpy()[0], [[nx, 0.0, 0.0], [nx, 0.0, 0.0]], atol=1e-5)
 
+  @parameterized.product(sign=[-1, 1], axis_sign=[-1, 1], swapped=[False, True])
+  def test_endpoint_at_large_offset(self, sign, axis_sign, swapped):
+    """A common translation preserves a small gap or overlap at a capsule tip."""
+    # All inputs are exact in float32. World endpoints round to 1024.25.
+    # Flipping axis_sign exercises both +1 (s_hi) and -1 (s_lo) endpoints.
+    d = sign * 2**-16
+    cap1 = (wp.vec3(1024.0, 0.0, 0.0), wp.vec3(axis_sign, 0.0, 0.0), 0.125, 0.25 - 2 * d)
+    cap2 = (wp.vec3(1024.5, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0), 0.125 + d, 0.25)
+    c1, c2 = (cap2, cap1) if swapped else (cap1, cap2)
+    nx = -1.0 if swapped else 1.0
+
+    dist = wp.zeros(1, dtype=wp.vec2)
+    pos = wp.zeros(1, dtype=mat23)
+    normal = wp.zeros(1, dtype=mat23)
+    wp.launch(capsule_capsule_kernel, dim=1, inputs=[*c1, *c2], outputs=[dist, pos, normal])
+
+    # Exact signed distance is 0.5 - (0.25 - 2*d) - 0.125 - (0.125 + d) = d.
+    np.testing.assert_allclose(dist.numpy()[0], [d, np.inf], atol=1e-6)
+    np.testing.assert_allclose(normal.numpy()[0, 0], [nx, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(pos.numpy()[0, 0], [1024.375, 0.0, 0.0], atol=1e-6, rtol=0)
+
+  @parameterized.parameters(False, True)
+  def test_parallel_large_offset(self, long_first):
+    """Tilted parallel capsules far from the origin preserve both contacts and world positions."""
+    # World-frame endpoints round ab and cd off-parallel past the sin^2 = 1e-8 threshold.
+    d = 2**-16
+    axis = wp.vec3(0.6, 0.8, 0.0)
+    long_cap = (wp.vec3(1024.0, 1024.0, 0.0), axis, 0.125, 0.5)
+    short_cap = (wp.vec3(1024.25, 1023.8125, 0.0), axis, 0.1875 + d, 0.25)
+    c1, c2 = (long_cap, short_cap) if long_first else (short_cap, long_cap)
+    n = [0.8, -0.6, 0.0] if long_first else [-0.8, 0.6, 0.0]
+
+    dist = wp.zeros(1, dtype=wp.vec2)
+    pos = wp.zeros(1, dtype=mat23)
+    normal = wp.zeros(1, dtype=mat23)
+    wp.launch(capsule_capsule_kernel, dim=1, inputs=[*c1, *c2], outputs=[dist, pos, normal])
+
+    np.testing.assert_allclose(dist.numpy()[0], [-d, -d], atol=1e-6)
+    np.testing.assert_allclose(pos.numpy()[0], [[1023.95, 1023.725, 0.0], [1024.25, 1024.125, 0.0]], atol=2e-4, rtol=0)
+    np.testing.assert_allclose(normal.numpy()[0], [n, n], atol=1e-6)
+
+
+@wp.kernel(enable_backward=False)
+def sphere_capsule_kernel(
+  # In:
+  sphere_pos: wp.vec3,
+  sphere_axis: wp.vec3,
+  sphere_radius: float,
+  capsule_pos: wp.vec3,
+  capsule_axis: wp.vec3,
+  capsule_radius: float,
+  capsule_half_length: float,
+  # Out:
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  dist, pos, normal = collision_primitive_core.sphere_capsule(
+    sphere_pos, sphere_axis, sphere_radius, capsule_pos, capsule_axis, capsule_radius, capsule_half_length
+  )
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+
+
+class SphereCapsuleTest(parameterized.TestCase):
+  """Tests for sphere_capsule collision."""
+
+  @parameterized.product(sign=[-1, 1], axis_sign=[-1, 1])
+  def test_endpoint_at_large_offset(self, sign, axis_sign):
+    """A common translation preserves a small gap or overlap at a capsule tip."""
+    d = sign * 2**-16
+    dist = wp.zeros(1, dtype=float)
+    pos = wp.zeros(1, dtype=wp.vec3)
+    normal = wp.zeros(1, dtype=wp.vec3)
+    wp.launch(
+      sphere_capsule_kernel,
+      dim=1,
+      inputs=[
+        wp.vec3(1024.5, 0.0, 0.0),
+        wp.vec3(0.0, 0.0, 1.0),
+        0.125 + d,
+        wp.vec3(1024.0, 0.0, 0.0),
+        wp.vec3(axis_sign, 0.0, 0.0),
+        0.125,
+        0.25 - 2 * d,
+      ],
+      outputs=[dist, pos, normal],
+    )
+
+    np.testing.assert_allclose(dist.numpy()[0], d, atol=1e-6)
+    np.testing.assert_allclose(normal.numpy()[0], [-1.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(pos.numpy()[0], [1024.375, 0.0, 0.0], atol=1e-6, rtol=0)
+
 
 @wp.kernel(enable_backward=False)
 def capsule_tetrahedron_kernel(
