@@ -46,16 +46,6 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_array_equal(cloned.qpos.numpy(), d.qpos.numpy())
     np.testing.assert_array_equal(cloned.qvel.numpy(), d.qvel.numpy())
 
-  @parameterized.product(dtype=(float, wp.spatial_vector), zero_src=(False, True))
-  def test_accum_cols(self, dtype, zero_src):
-    shape = (2, 3) if dtype is float else (2, 3, 6)
-    src_np = np.arange(1, 1 + np.prod(shape), dtype=np.float32).reshape(shape)
-    src = wp.array(src_np, dtype=dtype)
-    dst = wp.array(np.ones(shape, dtype=np.float32), dtype=dtype)
-    wp.launch(backward_io.accum_cols(dtype, zero_src), dim=(2, 3), outputs=[src, dst])
-    np.testing.assert_array_equal(dst.numpy(), 1.0 + src_np)
-    np.testing.assert_array_equal(src.numpy(), 0.0 * src_np if zero_src else src_np)
-
 
 if __name__ == "__main__":
   wp.init()

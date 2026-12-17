@@ -807,8 +807,7 @@ class SolverTest(parameterized.TestCase):
       self.assertEqual(solver._megakernel_block_dim(m, d), 2 * m.block_dim.solve_megakernel)
 
     self.assertTrue(solver._megakernel_supported(m))
-    one_tile_spills = m.nv <= types.H_ONE_TILE_MAX and not solver.CHOLESKY_KEEP_OPPOSITE
-    self.assertEqual(solver._megakernel_from_start(m), cone == ConeType.PYRAMIDAL and nbox > 2 and not one_tile_spills)
+    self.assertEqual(solver._megakernel_from_start(m), cone == ConeType.PYRAMIDAL and nbox > 2)
     results = []
     for megakernel in (False, True):
       for arr in (d.qacc, d.qfrc_constraint, d.efc.force):
@@ -861,7 +860,7 @@ class SolverTest(parameterized.TestCase):
       self.assertLess(nr, nrv)
       self.assertLess(nrv, d.nefc.numpy().max())
     self.assertTrue(solver._megakernel_onchip(m, d))
-    self.assertEqual(solver._onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
+    self.assertEqual(solver.onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
     if cone == ConeType.ELLIPTIC:
       # contacts in the middle zone of their cone, which add rows to the Hessian: with the small
@@ -6217,12 +6216,11 @@ class ProximalSolverTest(parameterized.TestCase):
     mjm.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     m = mjw.put_model(mjm)
     m.opt.deterministic = types.DeterminismType.ALL
-    d = mjw.make_data(mjm, nconmax=120, njmax=640)
-
-    # the boxes fall asleep; then wake the 2-dof tree with both frictionloss rows warmstarted at
-    # one linear side and pushed to the other, before any quadratic change refactorizes
-    for _ in range(25):
-      mjw.step(m, d)
+    # Settle the boxes to sleep in MuJoCo C; then wake the 2-dof tree with both frictionloss rows
+    # warmstarted at one linear side and pushed to the other before any quadratic refactorization.
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_step(mjm, mjd, 25)
+    d = mjw.put_data(mjm, mjd, nconmax=120, njmax=640)
     qpos = d.qpos.numpy().copy()
     tree_asleep = d.tree_asleep.numpy().copy()
     qvel = np.zeros_like(d.qvel.numpy())

@@ -81,6 +81,7 @@ from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src.backward import io as backward_io
+from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import MJ_MAXIMP
 from mujoco_warp._src.types import MJ_MINIMP
@@ -2576,7 +2577,7 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
 
   # Applied forces enter qfrc_smooth linearly; rooted 3-slider Jacobians do not depend on qpos.
   if d.qfrc_applied.grad is not None:
-    wp.launch(backward_io.accum_cols(float), dim=(nworld, nv), outputs=[lam, d.qfrc_applied.grad])
+    wp.launch(math_bwd.accum_cols(float), dim=(nworld, nv), outputs=[lam, d.qfrc_applied.grad])
   if d.xfrc_applied.grad is not None:
     wp.launch(
       _slide_xfrc_vjp,
@@ -2589,14 +2590,14 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
     and d_out.qfrc_applied.grad is not None
     and d.qfrc_applied.grad.ptr != d_out.qfrc_applied.grad.ptr
   ):
-    wp.launch(backward_io.accum_cols(float), dim=d.qfrc_applied.shape, outputs=[d_out.qfrc_applied.grad, d.qfrc_applied.grad])
+    wp.launch(math_bwd.accum_cols(float), dim=d.qfrc_applied.shape, outputs=[d_out.qfrc_applied.grad, d.qfrc_applied.grad])
   if (
     d.xfrc_applied.grad is not None
     and d_out.xfrc_applied.grad is not None
     and d.xfrc_applied.grad.ptr != d_out.xfrc_applied.grad.ptr
   ):
     wp.launch(
-      backward_io.accum_cols(wp.spatial_vector),
+      math_bwd.accum_cols(wp.spatial_vector),
       dim=d.xfrc_applied.shape,
       outputs=[d_out.xfrc_applied.grad, d.xfrc_applied.grad],
     )

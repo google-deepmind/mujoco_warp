@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name="mujoco-warp"
-version = "4.1.0"
+version = "4.2.0"
 # TODO(team): create a distribution list
 authors = [
     {name = "Newton Developers", email = "mujoco@deepmind.com"},
@@ -30,7 +30,7 @@ dependencies = [
     "etils[epath]",
     "mujoco-core>=4.1.0",
     "numpy",
-    "warp-lang>=1.15",
+    "warp-lang>=1.20",
 ]
 
 [[tool.uv.index]]
@@ -69,7 +69,7 @@ dev = [
     "pygls>=1.0.0,<2.0.0",
     "lsprotocol>=2023.0.1,<2024.0.0",
     "mujoco-warp[viewer]",
-    "warp-lang>=1.15",
+    "warp-lang>=1.20",
 ]
 # TODO(team): cpu and cuda JAX optional dependencies are temporary, remove after we land MJX:Warp
 cpu = [

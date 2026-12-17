@@ -38,6 +38,30 @@ from mujoco_warp._src import warp_util
 class _ScratchTape(wp.Tape):
   """Tape a wrapped forward runs on; wrapped functions it calls pass through as if untaped."""
 
+  def __init__(self, parent: wp.Tape):
+    super().__init__()
+    self.parent = parent
+
+
+@dataclasses.dataclass(frozen=True)
+class _Recorded:
+  """Custom backward recorded on a `wp.Tape` along with its `Data` arguments."""
+
+  name: str
+  data: tuple[types.Data, ...]
+  fn: Callable[[], None]
+
+  def __call__(self) -> None:
+    self.fn()
+
+
+def recorded_data(names: tuple[str, ...]) -> list[types.Data]:
+  """Returns `Data` arguments of earlier `names` calls on the active outer tape."""
+  tape = wp_context.runtime.tape if wp_context.runtime is not None else None
+  if not isinstance(tape, _ScratchTape):
+    return []
+  return [d for l in tape.parent.launches if isinstance(l, _Recorded) and l.name in names for d in l.data]
+
 
 def _call(tape: wp.Tape | None, fn: Callable, *args, verify_access: bool = True, **kwargs):
   """Calls `fn` with `tape` as the active Warp tape (`None` pauses recording)."""
@@ -265,7 +289,7 @@ def _wrap(fn: Callable) -> Callable:
 
     # The forward runs on a scratch tape, whose launches are checked before native rules append
     # them to `tape`; custom rules record their backward instead:
-    fwd_tape = _ScratchTape()
+    fwd_tape = _ScratchTape(tape)
     result = _call(fwd_tape, fn, *args, verify_access=rule.backward is None, **kwargs)
     launches = fwd_tape.launches
 
@@ -298,7 +322,7 @@ def _wrap(fn: Callable) -> Callable:
           raise RuntimeError(f"Gradients for '{name}' were disabled after recording.")
         _call(None, rule.backward, *backward_args, **backward_kwargs)
 
-      tape.record_func(backward=backward, arrays=arrays)
+      tape.record_func(backward=_Recorded(name, tuple(data), backward), arrays=arrays)
     return result
 
   return wrapper

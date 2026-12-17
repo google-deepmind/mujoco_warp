@@ -42,7 +42,6 @@ from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.types import CollisionType
 from mujoco_warp._src.types import OverflowType
 
-# Ignore optional d_out on step() so it remains benchmarkable.
 _FUNCS = {
   n: f
   for n, f in inspect.getmembers(mjw, inspect.isfunction)

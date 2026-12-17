@@ -793,16 +793,18 @@ class CollisionTest(parameterized.TestCase):
       prev_idx = idx
     self.assertTrue(in_order)
 
-  @parameterized.parameters(64, 128)
-  def test_ccd_grid_reuses_launch_module(self, block_dim):
+  def test_ccd_grid_reuses_launch_module(self):
     """The occupancy query and CCD launch must share one compiled module."""
     device = wp.get_device()
     if not device.is_cuda:
       self.skipTest("CUDA occupancy queries are not used on CPU")
 
-    kernel = collision_convex.ccd_kernel_builder(
-      35, 16, True, block_dim, 0, ((GeomType.BOX.value, GeomType.BOX.value, 0),), False
-    )
+    # Match the production pure BOX-BOX cache key to reuse the already-compiled kernel.
+    block_dim = types.BlockDim().convex_ccd
+    warn_overflow = int(types.OverflowType.ALL)
+    box = GeomType.BOX.value
+    pair_types = ((box, box, upper_trid_index(len(GeomType), box, box)),)
+    kernel = collision_convex.ccd_kernel_builder(35, 16, True, block_dim, warn_overflow, pair_types, False, False)
     collision_convex.ccd_grid_size(kernel, 1, device)
     occupancy_module = kernel.module.load(device)
     launch_module = kernel.module.load(device, block_dim=block_dim)
@@ -1553,9 +1555,11 @@ class CollisionTest(parameterized.TestCase):
     """Tests that compile-time enable_extrema=False avoids local-memory spill in ccd_kernel."""
     dev = wp.get_device()
     block_dim = types.BlockDim().convex_ccd
-    pair_types = ((GeomType.MESH.value, GeomType.MESH.value, 0),)
-    k_off = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, 0, pair_types, False, False)
-    k_on = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, 0, pair_types, False, True)
+    geomgeomid = upper_trid_index(len(GeomType), GeomType.MESH.value, GeomType.MESH.value)
+    warn_overflow = int(types.OverflowType.ALL)
+    pair_types = ((GeomType.MESH.value, GeomType.MESH.value, geomgeomid),)
+    k_off = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, warn_overflow, pair_types, False, False)
+    k_on = collision_convex.ccd_kernel_builder(35, 35, True, block_dim, warn_overflow, pair_types, False, True)
     p_off = wp.get_cuda_kernel_properties(k_off, dev, block_dim=block_dim)
     p_on = wp.get_cuda_kernel_properties(k_on, dev, block_dim=block_dim)
     if dev.arch < 100:
@@ -2262,6 +2266,8 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(d.contact.pos.numpy()[order], mjd.contact.pos[mj_order], atol=1e-5)
     np.testing.assert_allclose(d.contact.frame.numpy()[order, 0], mjd.contact.frame[mj_order, :3], atol=1e-4)
 
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(
     ("box_mesh", 'type="box" size=".02 .015 .01"'),
     ("mesh_mesh", 'type="mesh" mesh="box"'),
@@ -4339,6 +4345,39 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(contacts[4], cpu_pos, rtol=rtol, atol=atol)
     np.testing.assert_allclose(contacts[5], cpu_normal, rtol=rtol, atol=atol)
 
+  @parameterized.parameters(1, 2)
+  def test_ellipsoid_epa_horizon(self, nworld):
+    """EPA retains contacts when small ellipsoids require a larger horizon."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_iterations="128" ccd_tolerance="1e-10"/>
+        <worldbody>
+          <geom type="ellipsoid" size=".0011 .001 .0015"/>
+          <body pos=".0007 .0004 .0005">
+            <freejoint/>
+            <geom type="ellipsoid" size=".001 .00125 .0009" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      qpos[1, :3] = [0.0008, 0.0007, 0.0005]
+    expected = []
+    for q in qpos:
+      mjd.qpos[:] = q
+      mujoco.mj_forward(mjm, mjd)
+      self.assertEqual(mjd.ncon, 1)
+      expected.append(mjd.contact[0].dist)
+
+    contacts = self._run_warp_collision(m, d, prepare_collision_context(m, d), qpos)
+    self.assertFalse(np.any(d.overflow.numpy() & int(types.OverflowType.EPA_HORIZON)))
+    np.testing.assert_array_equal(contacts[1], np.arange(nworld))
+    np.testing.assert_allclose(contacts[3], expected, rtol=1e-5, atol=1e-8)
+
   @parameterized.product(nworld=(1, 2), nconmax=(16, 128))
   def test_bucketed_convex_ccd_context_reuse(self, nworld, nconmax):
     """Bucketed 1-stage and 2-stage split convex CCD replay cleanly and match MuJoCo CPU."""
@@ -4584,7 +4623,7 @@ class CollisionTest(parameterized.TestCase):
                         -0.1 0.1 0.1  -0.1 0.1 -0.1  -0.1 -0.1 0.1  -0.1 -0.1 -0.1"/>
         </asset>
         <worldbody>
-          <geom name="floor" type="plane" size="10 10 0.1"
+          <geom name="floor" type="plane" size="10 10 0.1" contype="9" conaffinity="9"
                 solref="0.02 1" solimp="0.9 0.95 0.0 0.5 2"/>
           <!-- primitive: standard + standard, d0 = 0 differentiability -->
           <body pos="0 0 0.09">
@@ -4618,26 +4657,26 @@ class CollisionTest(parameterized.TestCase):
           </body>
           <!-- convex CCD: ellipsoid-ellipsoid -->
           <body pos="0 2 0.5">
-            <geom name="ccd1" type="ellipsoid" size="0.12 0.1 0.08"
+            <geom name="ccd1" type="ellipsoid" size="0.12 0.1 0.08" contype="2" conaffinity="2"
                   solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
           </body>
           <body pos="0 2 0.64">
             <freejoint/>
-            <geom name="ccd2" type="ellipsoid" size="0.1 0.12 0.08"
+            <geom name="ccd2" type="ellipsoid" size="0.1 0.12 0.08" contype="2" conaffinity="2"
                   solref="0.005 0.6" solimp="0.0 0.8 0.009 0.4 2"/>
           </body>
           <!-- hfield CCD -->
-          <geom name="hf_geom" type="hfield" hfield="hf" pos="2 2 0.05"
+          <geom name="hf_geom" type="hfield" hfield="hf" pos="2 2 0.05" contype="4" conaffinity="4"
                 solref="0.02 1" solimp="0.9 0.95 0.001 0.5 2"/>
           <body pos="2 2 0.14">
             <freejoint/>
-            <geom name="hf_ball" type="sphere" size="0.1"
+            <geom name="hf_ball" type="sphere" size="0.1" contype="4" conaffinity="4"
                   solref="0.004 0.5" solimp="0.0 0.8 0.009 0.5 2"/>
           </body>
           <!-- SDF narrowphase -->
           <body pos="-2 2 0.09" euler="45 0 0">
             <freejoint/>
-            <geom name="sdf_cube" type="sdf" mesh="cube"
+            <geom name="sdf_cube" type="sdf" mesh="cube" contype="8" conaffinity="8"
                   solref="0.004 0.5" solimp="0.0 0.8 0.01 0.5 2"/>
           </body>
         </worldbody>

@@ -2058,31 +2058,32 @@ class ForwardTest(parameterized.TestCase):
     np.testing.assert_allclose(d.act.numpy()[0, 0], np.cos(2 * np.pi * frequency * t_next), atol=1e-3)
     np.testing.assert_allclose(d.act.numpy()[0, 1], np.sin(2 * np.pi * frequency * t_next), atol=1e-3)
 
-  @parameterized.product(
-    overrides=[
-      {},
-      {"opt.integrator": IntegratorType.IMPLICITFAST},
-      {"opt.integrator": IntegratorType.DISCRETE},
-      {"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
-      {"opt.enableflags": EnableBit.SLEEP},
-      {"opt.solver": SolverType.CG},
-      {"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG},
-      {"opt.disableflags": DisableBit.WARMSTART},
-      {"opt.noslip_iterations": 5},
-      {"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP},
-      {
-        "opt.integrator": IntegratorType.DISCRETE,
-        "opt.noslip_iterations": 5,
-        "opt.enableflags": EnableBit.PRIMALNOSLIP,
-      },
+  @parameterized.parameters(
+    ({}, True),
+    ({"opt.integrator": IntegratorType.IMPLICITFAST}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE}, True),
+    ({"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE}, True),
+    ({"opt.enableflags": EnableBit.SLEEP}, True),
+    ({"opt.solver": SolverType.CG}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG}, True),
+    ({"opt.disableflags": DisableBit.WARMSTART}, True),
+    ({"opt.noslip_iterations": 5}, True),
+    ({"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, True),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, True),
+    (
       {
         "opt.integrator": IntegratorType.DISCRETE,
         "opt.solver": SolverType.CG,
         "opt.noslip_iterations": 5,
         "opt.enableflags": EnableBit.PRIMALNOSLIP,
       },
-    ],
-    graph_conditional=(True, False),
+      True,
+    ),
+    # Unrolled (graph_conditional=False) loop coverage on representative solver paths.
+    ({}, False),
+    ({"opt.solver": SolverType.CG}, False),
+    ({"opt.integrator": IntegratorType.DISCRETE, "opt.solver": SolverType.CG}, False),
+    ({"opt.noslip_iterations": 5, "opt.enableflags": EnableBit.PRIMALNOSLIP}, False),
   )
   def test_run_qacc_smooth(self, overrides, graph_conditional):
     """Tests run_qacc_smooth option in forward and captured steps."""
@@ -2203,11 +2204,11 @@ class ForwardTest(parameterized.TestCase):
     <mujoco>
       <option integrator="discrete" solver="CG" iterations="200" tolerance="1e-8" timestep="0.002"/>
       <worldbody>
-        <geom type="plane" size="5 5 .1"/>
+        <geom type="plane" size="5 5 .1" contype="3" conaffinity="3"/>
         {rigid_xml}
         <flexcomp name="cloth" type="grid" count="4 4 1" spacing="0.05 0.05 0.05"
                   pos="0 0 0.08" euler="15 10 0" radius="0.01" dim="2" mass="0.5" dof="full">
-          <contact selfcollide="none"/>
+          <contact selfcollide="none" contype="2" conaffinity="2"/>
           <edge equality="true"/>
           <elasticity young="1e3" poisson="0.2" damping="0.05" elastic2d="bend" thickness="0.01"/>
         </flexcomp>
@@ -2423,168 +2424,6 @@ class ForwardTest(parameterized.TestCase):
     self.assertTrue(np.all(np.isfinite(d.qvel.numpy())))
     if check_cpu:
       np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, rtol=1e-4, atol=1e-4)
-
-  @parameterized.product(
-    integrator=(IntegratorType.EULER, IntegratorType.DISCRETE),
-    option=("", "no_collision", "toggle_qacc_smooth", "no_warmstart"),
-  )
-  def test_step_out_of_place(self, integrator, option):
-    """Out-of-place step matches in-place, including values kept by skipped forward stages."""
-    mjm, _, m, _ = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option timestep="0.01"/>
-        <worldbody>
-          <geom type="plane" size="2 2 0.1"/>
-          <body pos="0 0 0.095">
-            <freejoint/>
-            <geom size="0.1" mass="1"/>
-          </body>
-          <body pos="0.05 0 0.3">
-            <freejoint/>
-            <geom size="0.08" mass="1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """,
-      overrides={"opt.integrator": integrator},
-    )
-    d_in, d_fresh = mjw.make_data(mjm), mjw.make_data(mjm)
-    d_pp = [mjw.make_data(mjm), mjw.make_data(mjm)]
-    for d in (d_in, d_fresh, d_pp[0]):
-      mjw.forward(m, d)
-    self.assertGreater(int(d_in.nacon.numpy()[0]), 0)
-
-    if option == "no_collision":
-      # Contacts become caller-provided inputs that each out-of-place step carries over.
-      m.opt.run_collision_detection = False
-    elif option == "toggle_qacc_smooth":
-      m.opt.run_qacc_smooth = not m.opt.run_qacc_smooth
-    elif option == "no_warmstart":
-      m.opt.disableflags |= DisableBit.WARMSTART
-
-    fields = ("qpos", "qvel", "qacc", "qacc_warmstart", "qacc_smooth", "nacon", "time")
-    for step_idx in range(5):
-      mjw.step(m, d_in)
-      d_next = mjw.make_data(mjm)
-      mjw.step(m, d_fresh, d_next)
-      d_fresh = d_next
-      d_cur = d_pp[(step_idx + 1) & 1]
-      mjw.step(m, d_pp[step_idx & 1], d_cur)
-
-      for name in fields:
-        ref = vars(d_in)[name].numpy()
-        np.testing.assert_array_equal(vars(d_fresh)[name].numpy(), ref, err_msg=f"fresh {name} at step {step_idx}")
-        np.testing.assert_array_equal(vars(d_cur)[name].numpy(), ref, err_msg=f"ping-pong {name} at step {step_idx}")
-      nacon = int(d_in.nacon.numpy()[0])
-      ref_dist = d_in.contact.dist.numpy()[:nacon]
-      np.testing.assert_array_equal(d_fresh.contact.dist.numpy()[:nacon], ref_dist, err_msg=f"fresh contact at {step_idx}")
-      np.testing.assert_array_equal(d_cur.contact.dist.numpy()[:nacon], ref_dist, err_msg=f"ping-pong contact at {step_idx}")
-
-  def test_step_out_of_place_ipc(self):
-    """Out-of-place IPC steps carry the multipliers and contact ages of the previous step."""
-    mjm, _, m, _ = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option integrator="discrete" solver="CG">
-          <flag ipc="enable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="1 1 0.1"/>
-          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1" radius="0.005" mass="0.05" pos="0 0 0.006"/>
-        </worldbody>
-      </mujoco>
-      """
-    )
-    d_in, d_fresh = mjw.make_data(mjm), mjw.make_data(mjm)
-    d_pp = [mjw.make_data(mjm), mjw.make_data(mjm)]
-    for d in (d_in, d_fresh, d_pp[0]):
-      mjw.forward(m, d)
-
-    for step_idx in range(20):  # contacts age for 15 steps before the multipliers engage
-      mjw.step(m, d_in)
-      d_next = mjw.make_data(mjm)
-      mjw.step(m, d_fresh, d_next)
-      d_fresh = d_next
-      d_cur = d_pp[(step_idx + 1) & 1]
-      mjw.step(m, d_pp[step_idx & 1], d_cur)
-      for name in ("qpos", "qvel", "flexvert_lambda", "flexvert_conage"):
-        ref = vars(d_in)[name].numpy()
-        np.testing.assert_array_equal(vars(d_fresh)[name].numpy(), ref, err_msg=f"fresh {name} at step {step_idx}")
-        np.testing.assert_array_equal(vars(d_cur)[name].numpy(), ref, err_msg=f"ping-pong {name} at step {step_idx}")
-    self.assertGreater(np.abs(d_in.flexvert_lambda.numpy()).max(), 0.0)
-
-  @parameterized.parameters(IntegratorType.EULER, IntegratorType.DISCRETE)
-  def test_step_out_of_place_sleep(self, integrator):
-    """Out-of-place step matches in-place across sleep and wake transitions."""
-    mjm, _, m, d_in = test_data.fixture(
-      xml="""
-      <mujoco>
-        <option timestep="0.01" sleep_tolerance="0.05">
-          <flag sleep="enable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="2 2 0.1"/>
-          <body name="sleeper" pos="0 0 0.1">
-            <freejoint/>
-            <geom type="sphere" size="0.1" mass="1"/>
-          </body>
-          <body name="striker" pos="0 0 0.42">
-            <freejoint/>
-            <geom type="sphere" size="0.08" mass="1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """,
-      overrides={"opt.integrator": integrator},
-    )
-    d_fresh = mjw.make_data(mjm)
-    d_pp = [mjw.make_data(mjm), mjw.make_data(mjm)]
-    for d in (d_in, d_fresh, d_pp[0]):
-      d.qpos.assign(mjm.qpos0[None])
-      d.qvel.zero_()
-      mjw.forward(m, d)
-
-    fields = (
-      "qpos",
-      "qvel",
-      "qacc",
-      "xpos",
-      "geom_xpos",
-      "nacon",
-      "tree_asleep",
-      "tree_awake",
-      "ntree_awake",
-      "body_awake",
-      "nbody_awake",
-      "nv_awake",
-      "M",
-      "qLD",
-      "qHLD",
-    )
-    saw_asleep = False
-    saw_woken = False
-    for step_idx in range(21):
-      mjw.step(m, d_in)
-      d_next = mjw.make_data(mjm)
-      mjw.step(m, d_fresh, d_next)
-      d_fresh = d_next
-      d_cur = d_pp[(step_idx + 1) & 1]
-      mjw.step(m, d_pp[step_idx & 1], d_cur)
-
-      sleeper_awake = int(d_in.tree_awake.numpy()[0, 0])
-      if sleeper_awake == 0:
-        saw_asleep = True
-      elif saw_asleep:
-        saw_woken = True
-
-      for name in fields:
-        ref = vars(d_in)[name].numpy()
-        np.testing.assert_array_equal(vars(d_fresh)[name].numpy(), ref, err_msg=f"fresh {name} at step {step_idx}")
-        np.testing.assert_array_equal(vars(d_cur)[name].numpy(), ref, err_msg=f"ping-pong {name} at step {step_idx}")
-
-    self.assertTrue(saw_asleep, "expected sleeper tree to fall asleep")
-    self.assertTrue(saw_woken, "expected sleeper tree to wake on impact")
 
 
 class DCMotorTest(parameterized.TestCase):

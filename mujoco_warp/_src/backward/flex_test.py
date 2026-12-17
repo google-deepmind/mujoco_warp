@@ -680,7 +680,7 @@ class FlexDiffTest(parameterized.TestCase):
     ),
     dict(
       testcase_name="euler",
-      reason="supports only IntegratorType.DISCRETE with stock 3D flexes",
+      reason="deformable bodies",
       option='integrator="Euler"',
     ),
     dict(testcase_name="pgs", reason="solvers other than CG and NEWTON", edits={"opt.solver": int(mujoco.mjtSolver.mjSOL_PGS)}),
@@ -897,7 +897,7 @@ class FlexDiffTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_rigid_unaffected(self, nworld):
-    """Rigid Euler models match MuJoCo C untaped and reject taped differentiation cleanly."""
+    """Rigid Euler models match MuJoCo C untaped and use the rigid-body backward when taped."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -944,11 +944,24 @@ class FlexDiffTest(parameterized.TestCase):
       mujoco.mj_step(mjm, mjd_c)
       np.testing.assert_allclose(q_got[w], mjd_c.qpos, rtol=1e-4, atol=1e-4)
       np.testing.assert_allclose(v_got[w], mjd_c.qvel, rtol=1e-4, atol=1e-4)
-    with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, "IntegratorType.DISCRETE"):
-      mjw.step(m, d, d_out)
-    self.assertEmpty(tape.launches)
+    # The step rule routes on the integrator: Euler records the rigid-body backward.
+    d_tape = mjw.make_data(mjm, nworld=nworld)
+    with wp.Tape() as tape:
+      mjw.step(m, d, d_tape)
+    self.assertLen(tape.launches, 1)
+    d_tape.qpos.grad.fill_(1.0)
+    tape.backward()
+    grad = d.qpos.grad.numpy()
+    self.assertTrue(np.all(np.isfinite(grad)))
+    self.assertGreater(np.abs(grad).max(), 0.0)
     self.assertFalse(d.plastic.requires_grad)
     self.assertIsNone(d.plastic.grad)
+    # Flex parameter gradients exist only on the discrete flex path.
+    m.eq_solref.requires_grad = True
+    d_bad = mjw.make_data(mjm, nworld=nworld)
+    with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, "only with IntegratorType.DISCRETE"):
+      mjw.step(m, d, d_bad)
+    self.assertEmpty(tape.launches)
 
   @parameterized.parameters(("CG", "nan_qpos"), ("CG", "nan_rhs"), ("NEWTON", "nan_rhs"))
   def test_nonfinite_isolation(self, solver, mode):
@@ -1193,7 +1206,7 @@ class FlexDiffTest(parameterized.TestCase):
     # Eager re-check while flex_damping.requires_grad=True rejects post-step-1 edits and recovers.
     m_opt = mjw.put_model(mjm)
     m_opt.flex_damping.requires_grad = True
-    d_o, d_o_out = mjw.make_data(mjm), mjw.make_data(mjm)
+    d_o, d_o_out, d_o_next = mjw.make_data(mjm), mjw.make_data(mjm), mjw.make_data(mjm)
     with wp.Tape() as tape_o:
       mjw.step(m_opt, d_o, d_o_out)
       self.assertLen(tape_o.launches, 1)
@@ -1204,10 +1217,10 @@ class FlexDiffTest(parameterized.TestCase):
         with self.subTest(case=label):
           m_opt.flex_damping.assign(np.array([bad_val], dtype=np.float32))
           with self.assertRaisesRegex(NotImplementedError, reason):
-            mjw.step(m_opt, d_o, d_o_out)
+            mjw.step(m_opt, d_o, d_o_next)
           self.assertLen(tape_o.launches, 1)
       m_opt.flex_damping.assign(np.array([0.02], dtype=np.float32))
-      mjw.step(m_opt, d_o, d_o_out)
+      mjw.step(m_opt, d_o, d_o_next)  # the recorded step keeps d_o_out until backward
       self.assertLen(tape_o.launches, 2)
 
     # At flex_damping == 0: state grads match central C-FD; flex_damping.grad matches D_+.

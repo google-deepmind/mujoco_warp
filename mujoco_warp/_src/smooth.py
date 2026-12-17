@@ -1982,7 +1982,7 @@ def _tile_cholesky_factorize_block(tile: TileSet, enable_sleep: bool = False):
     block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
 
     L = wp.tile_reshape(block, (block_size, block_size))
-    wp.tile_cholesky_inplace(L, fill_mode="upper")
+    wp.tile_cholesky_inplace(L, fill_mode="upper", zero_opposite=False)
     wp.tile_store(L_out[worldid], wp.tile_reshape(L, (block_area,)), offset=(qLD_block_adr[start],))
 
   return kernel
@@ -4894,7 +4894,7 @@ def _tile_cholesky_factorize_solve_block(tile: TileSet, enable_sleep: bool = Fal
     block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
 
     L = wp.tile_reshape(block, (block_size, block_size))
-    wp.tile_cholesky_inplace(L, fill_mode="upper")
+    wp.tile_cholesky_inplace(L, fill_mode="upper", zero_opposite=False)
     if wp.static(store_factor):
       wp.tile_store(L_out[worldid], wp.tile_reshape(L, (block_area,)), offset=(qLD_block_adr[start],))
 

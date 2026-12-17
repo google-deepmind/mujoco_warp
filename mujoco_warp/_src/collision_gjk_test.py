@@ -24,6 +24,7 @@ from mujoco_warp import Model
 from mujoco_warp import test_data
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import mesh_extrema_index
@@ -35,7 +36,6 @@ from mujoco_warp._src.collision_gjk import multicontact_from_features
 from mujoco_warp._src.collision_gjk import support
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec12
@@ -265,7 +265,7 @@ def _geom_dist(
   epa_face = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=int)
   epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=wp.vec3)
   epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=float)
-  epa_horizon = wp.empty(MJ_MAX_EPAHORIZON if horizon_size is None else horizon_size, dtype=int)
+  epa_horizon = wp.empty(epa_horizon_size(m.opt.ccd_iterations) if horizon_size is None else horizon_size, dtype=int)
   if overflow_out is None:
     overflow_out = wp.zeros(1, dtype=int)
   multiccd_polygon = wp.empty(2 * npolygonmax, dtype=wp.vec3)
@@ -724,6 +724,77 @@ class GJKTest(parameterized.TestCase):
     self.assertEqual(ncon, expected_ncon)
     if expected_dist is not None:
       self.assertAlmostEqual(dist, expected_dist, places=5)
+
+  def test_capsule_mesh_ccd_edge(self):
+    """Test capsule edge alignment, deep EPA multiccd, ridge selection, and margin."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="boxmesh"
+            vertex="-1 -0.1 -0.1  1 -0.1 -0.1  1  0.1 -0.1 -1  0.1 -0.1
+                    -1 -0.1  0.1  1 -0.1  0.1  1  0.1  0.1 -1  0.1  0.1"/>
+          <mesh name="ridge"
+            vertex="-1 -1 -0.1  1 -1 -0.1  1  1 -0.1 -1  1 -0.1
+                    -1 -1  0.0  1 -1  0.0  1  1  0.0 -1  1  0.0
+                    -1  0  0.035 1  0  0.035"/>
+        </asset>
+        <worldbody>
+          <geom name="floor" type="mesh" mesh="boxmesh"/>
+          <geom name="ridge" type="mesh" mesh="ridge"/>
+          <geom name="cap_edge" type="capsule" pos="0 0.12 0.145" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_deep" type="capsule" pos="0 0 0.10" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_margin" type="capsule" pos="0 0 0.185" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_ridge_pos" type="capsule" pos="0 0 0.08" zaxis="0 1 -0.02" size="0.05 0.2"/>
+          <geom name="cap_ridge_neg" type="capsule" pos="0 0 0.08" zaxis="0 1 0.02" size="0.05 0.2"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    # capsule overhanging box edge at ~24 deg: _aligned_face_edge must reject
+    # both top and side faces and keep the true edge contact
+    dist, ncon, w1, w2, _ = _geom_dist(m, d, 0, 2, multiccd=True, return_all=True)
+    expected_norm = np.sqrt(0.02**2 + 0.045**2)
+    self.assertEqual(ncon, 1)
+    self.assertAlmostEqual(dist, expected_norm - 0.05, places=4)
+    normal = w1[0] - w2[0]
+    normal /= np.linalg.norm(normal)
+    np.testing.assert_allclose(normal, [0.0, 0.02 / expected_norm, 0.045 / expected_norm], atol=1e-3)
+
+    # capsule centerline penetrating top face (EPA path): _capsule_edge must
+    # center both contacts on the capsule axis with zero lateral offset (both geom orders)
+    for g1, g2, sign in ((0, 3, 1.0), (3, 0, -1.0)):
+      _, ncon, w1, w2, dists = _geom_dist(m, d, g1, g2, multiccd=True, return_all=True)
+      self.assertEqual(ncon, 2)
+      np.testing.assert_allclose(dists, -0.05, atol=1e-4)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(pos[:, 0], [-0.2, 0.2], atol=1e-4)
+      np.testing.assert_allclose(pos[:, 1], 0.0, atol=1e-4)
+      np.testing.assert_allclose(pos[:, 2], 0.075, atol=1e-4)
+      normal = w1 - w2
+      normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+      np.testing.assert_allclose(normal, [[0.0, 0.0, sign], [0.0, 0.0, sign]], atol=1e-4)
+
+    # capsule margin inflation in multicontact (shallow and deep penetration)
+    for gid, expected_dist, expected_z in ((4, -0.015, 0.1175), (3, -0.10, 0.075)):
+      _, ncon, w1, w2, dists = _geom_dist(m, d, 0, gid, multiccd=True, margin=0.05, return_all=True)
+      self.assertEqual(ncon, 2)
+      np.testing.assert_allclose(dists, expected_dist, atol=1e-4)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(pos[:, 0], [-0.2, 0.2], atol=1e-4)
+      np.testing.assert_allclose(pos[:, 1], 0.0, atol=1e-4)
+      np.testing.assert_allclose(pos[:, 2], expected_z, atol=1e-4)
+
+    # shallow ridge (~2 deg faces): both faces pass FACE_TOL, so _aligned_face_edge
+    # must select the better-aligned face for each offset sign
+    ridge_ny = 0.035 / np.sqrt(1.0 + 0.035**2)
+    for gid, sign in ((5, 1.0), (6, -1.0)):
+      _, ncon, w1, w2, _ = _geom_dist(m, d, 1, gid, multiccd=True, return_all=True)
+      self.assertEqual(ncon, 2)
+      normal = w1 - w2
+      normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+      np.testing.assert_allclose(normal[:, 1], sign * ridge_ny, atol=1e-3)
 
   def test_capsule_cylinder_ccd(self):
     """Test capsule-cylinder multiccd."""
@@ -1582,7 +1653,7 @@ class GJKTest(parameterized.TestCase):
     epa_face = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=int)
     epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=wp.vec3)
     epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=float)
-    epa_horizon = wp.empty(MJ_MAX_EPAHORIZON, dtype=int)
+    epa_horizon = wp.empty(epa_horizon_size(ccd_iterations), dtype=int)
 
     wp.launch(
       _test_kernel,
@@ -2186,6 +2257,93 @@ class GJKTest(parameterized.TestCase):
         ncon = int(ncon_out.numpy()[0])
         self.assertEqual(ncon, expected_ncon, f"pair=({g1}, {g2})")
         np.testing.assert_allclose(dists_out.numpy()[:ncon], expected_dist, atol=1e-5)
+
+  def test_edge_clip(self):
+    """Test _edge_clip handles 2-vertex segments without duplicate contacts."""
+    from mujoco_warp._src.collision_gjk import _edge_clip  # pylint: disable=g-import-not-at-top
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _clip_edge_kernel(
+      # In:
+      face1_in: wp.array[wp.vec3],
+      nface1_in: int,
+      face2_in: wp.array[wp.vec3],
+      n_in: wp.vec3,
+      dir_in: wp.vec3,
+      margin_in: float,
+      # Out:
+      ncon_out: wp.array[int],
+      w1_out: wp.array[wp.vec3],
+      dist_out: wp.array[float],
+    ):
+      ncon, w1, _, d = _edge_clip(face1_in, nface1_in, face2_in, n_in, dir_in, margin_in)
+      ncon_out[0] = ncon
+      for i in range(ncon):
+        w1_out[i] = w1[i]
+        dist_out[i] = d[i]
+
+    # Square face in XY plane (z = 0), CW winding for inward edge plane normals.
+    face1 = wp.array(
+      [
+        wp.vec3(-1.0, -1.0, 0.0),
+        wp.vec3(-1.0, 1.0, 0.0),
+        wp.vec3(1.0, 1.0, 0.0),
+        wp.vec3(1.0, -1.0, 0.0),
+      ],
+      dtype=wp.vec3,
+    )
+    ncon_arr = wp.empty(1, dtype=int)
+    w1_arr = wp.empty(4, dtype=wp.vec3)
+    dist_arr = wp.empty(4, dtype=float)
+    n = wp.vec3(0.0, 0.0, 1.0)
+    wdir = wp.vec3(0.0, 0.0, -1.0)
+
+    def _run(a, b, nface1=4):
+      face2 = wp.array([wp.vec3(*a), wp.vec3(*b)], dtype=wp.vec3)
+      ncon_arr.fill_(-1)
+      w1_arr.fill_(wp.vec3(wp.inf, wp.inf, wp.inf))
+      dist_arr.fill_(wp.inf)
+      wp.launch(
+        _clip_edge_kernel,
+        dim=1,
+        inputs=[face1, nface1, face2, n, wdir, 0.0],
+        outputs=[ncon_arr, w1_arr, dist_arr],
+      )
+      k = int(ncon_arr.numpy()[0])
+      return k, w1_arr.numpy()[:k], dist_arr.numpy()[:k]
+
+    # flat segment clipped across the square -> 2 distinct endpoints in C order
+    k, w1, d = _run((-2.0, 0.0, -0.01), (2.0, 0.0, -0.01))
+    self.assertEqual(k, 2)
+    np.testing.assert_allclose(w1[0], [-1.0, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(w1[1], [1.0, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(d, [-0.01, -0.01], atol=1e-5)
+
+    # tilted segment where only p0 <= margin -> 1 contact
+    k, w1, d = _run((-2.0, 0.0, -0.03), (0.0, 0.0, 0.01))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [-1.0, 0.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # tilted segment where only p1 <= margin -> 1 contact
+    k, w1, d = _run((0.0, 0.0, 0.01), (2.0, 0.0, -0.03))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [1.0, 0.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # diagonal segment tangent to a single corner (1, 1) -> collapsed to 1 contact
+    k, w1, d = _run((0.0, 2.0, -0.01), (2.0, 0.0, -0.01))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [1.0, 1.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # segment entirely outside the square -> 0 contacts
+    k, _, _ = _run((2.0, -1.0, -0.01), (2.0, 1.0, -0.01))
+    self.assertEqual(k, 0)
+
+    # degenerate clipping face (nface1 < 3) -> 0 contacts
+    k, _, _ = _run((-2.0, 0.0, -0.01), (2.0, 0.0, -0.01), nface1=2)
+    self.assertEqual(k, 0)
 
   # slab whose top and bottom center vertices (8, 9) are offset by 1e-5, so they are interior to the
   # merged top and bottom polygons; a dummy mesh before it gives non-zero mesh addresses
