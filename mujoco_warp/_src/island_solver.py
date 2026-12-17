@@ -119,9 +119,13 @@ def _blocked(ndof: int) -> bool:
 
 
 @wp.func
-def _ntile(ndof: int) -> int:
-  """Pool tiles per side; groups factored blocked have a row more (the augmented Cholesky's)."""
-  return wp.where(_blocked(ndof), (ndof + _TILE) // _TILE, (ndof + _TILE - 1) // _TILE)
+def _ntile(ndof: int, large: int) -> int:
+  """Pool tiles per side; groups factored blocked have a row more (the augmented Cholesky's).
+
+  Not large groups (more than large DOFs, large 0: none): they are factored as the world's H.
+  """
+  augmented = _blocked(ndof) and not (large > 0 and ndof > large)
+  return wp.where(augmented, (ndof + _TILE) // _TILE, (ndof + _TILE - 1) // _TILE)
 
 
 def _blocked_rows(nv: int) -> int:
@@ -227,7 +231,7 @@ def _group_layout(ntree: int, blocked_rows: int, chunk: int, large: int = 0):
           done = False
           alpha_out[worldid, g] = 0.0
           improvement_out[worldid, g] = 0.0
-          ntile = _ntile(group_nv_in[worldid, g])
+          ntile = _ntile(group_nv_in[worldid, g], wp.static(large))
       done_out[worldid, g] = done
       ntile_out[worldid, g] = ntile
     # a group's inertia trace, tree by tree (a group's DOFs are whole trees), a chunk of groups at a
