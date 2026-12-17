@@ -2768,6 +2768,50 @@ class CollisionTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(d.overflow.numpy()[1] & types.OverflowType.HFIELD)
 
+  def test_hfield_contact_filtering(self):
+    """Tests scale-consistent hfield contact filtering and duplicate rejection."""
+    # 5 mm grid cells on a flat 60x60 mm hfield:
+    # - 10x10x10 mm box covers 2x2 cells (area ~1e-4 m^2 < 1e-3) and needs 4 distinct contacts.
+    # - 10 mm sphere centered on a shared grid vertex touches 6 prisms at the same point.
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <hfield name="hfield" nrow="13" ncol="13" size=".03 .03 .01 .01"/>
+        </asset>
+        <worldbody>
+          <geom type="hfield" hfield="hfield"/>
+          <body pos=".015 0 .0049">
+            <freejoint/>
+            <geom name="box" type="box" size=".005 .005 .005"/>
+          </body>
+          <body pos="0 0 .0049">
+            <freejoint/>
+            <geom name="sphere" size=".005"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    d.contact.geom.fill_(wp.vec2i(-1, -1))
+    nacon, dist, pos, _ = _run_collision(m, d)
+    geom = d.contact.geom.numpy()[:nacon]
+    box_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "box")
+    sphere_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "sphere")
+
+    box_mask = geom[:, 1] == box_id
+    box_pos = pos[box_mask]
+    self.assertEqual(len(box_pos), 4)
+    self.assertTrue((dist[box_mask] < 0).all())
+    for i in range(4):
+      for j in range(i + 1, 4):
+        self.assertGreater(np.linalg.norm(box_pos[i] - box_pos[j]), 1e-3)
+
+    sphere_mask = geom[:, 1] == sphere_id
+    self.assertEqual(int(sphere_mask.sum()), 1)
+    self.assertLess(dist[sphere_mask][0], 0)
+
   def test_min_friction(self):
     with self.assertWarns(UserWarning):
       _, _, _, d = test_data.fixture(
