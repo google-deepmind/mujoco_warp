@@ -2073,7 +2073,9 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(set(mjd.contact.dim[: mjd.ncon]), set(condims))
 
     d = mjw.put_data(mjm, mjd)
-    ctx = solver.create_solver_context(m, d)
+    # the rebuild, not the incremental base
+    with mock.patch.object(solver, "_incremental_elliptic", return_value=False):
+      ctx = solver.create_solver_context(m, d)
     solver.init_context(m, d, ctx, grad=True)
     fused_h = ctx.h.numpy().copy()
 
@@ -3482,6 +3484,63 @@ class SolverTest(parameterized.TestCase):
       np.testing.assert_array_equal(niter_inc, niter_full)
       np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
 
+  @parameterized.parameters(12, 18)
+  def test_elliptic_incremental_blocked(self, nbox):
+    """Above one tile, the incremental elliptic base gives the rebuild's solve."""
+    # 12 boxes (72 dofs: dense blocks) or 18 (108 dofs: sparse tiles) with condim 3, 4 and 6; a
+    # tendon couples blocks
+    bodies = "".join(
+      f'<body pos="{(i % 6) * 0.3} {(i // 6) * 0.3} .095"><freejoint/>'
+      f'<geom type="box" size=".1 .1 .1" condim="{(3, 4, 6)[i % 3]}"/><site name="s{i}"/></body>'
+      for i in range(nbox)
+    )
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="elliptic" jacobian="sparse" iterations="50" tolerance="1e-10"/>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          {bodies}
+        </worldbody>
+        <tendon>
+          <spatial name="t"><site site="s1"/><site site="s{nbox - 2}"/></spatial>
+        </tendon>
+        <equality>
+          <tendon tendon1="t"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=3,
+    )
+    _world_solver(m)
+    self.assertGreater(m.nv, types.H_ONE_TILE_MAX)
+    self.assertTrue(solver._incremental_elliptic(m))
+
+    # world 0 slides (contacts in the cone's middle zone), world 1 rests, world 2 has boxes rising
+    qvel = np.zeros((3, m.nv))
+    qvel[0, 0::6] = 0.5
+    qvel[0, 1::6] = 0.2
+    qvel[2, 2:36:6] = 0.2
+    d.qvel.assign(qvel)
+    mjw.forward(m, d)
+    state = d.efc.state.numpy()
+    self.assertTrue(np.any(state[0] == types.ConstraintState.CONE))
+
+    def solve(incremental):
+      d.qacc_warmstart.zero_()
+      d.qacc.fill_(wp.inf)
+      with mock.patch.object(solver, "_incremental_elliptic", return_value=incremental):
+        ctx = solver.create_solver_context(m, d)
+        self.assertEqual(ctx.cone_ids is not None, incremental)
+        solver.solve(m, d, ctx=ctx)
+      return d.qacc.numpy(), d.solver_niter.numpy()
+
+    qacc_full, niter_full = solve(False)
+    qacc_inc, niter_inc = solve(True)
+    np.testing.assert_array_equal(niter_inc, niter_full)
+    np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
+    self.assertFalse(np.allclose(qacc_inc[0], qacc_inc[1]))
+
   def test_elliptic_incremental_stable_skip(self):
     """A sparse elliptic world with no contact in the cone's middle zone skips the factorization."""
     mjm, mjd, m, d = test_data.fixture(
@@ -4042,7 +4101,7 @@ class SolverTest(parameterized.TestCase):
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option cone="elliptic"/>
+        <option cone="elliptic" jacobian="dense"/>
         <worldbody>
           <replicate count="9" offset="0.2 0 0">
             <body>
@@ -4659,14 +4718,17 @@ class SolverSleepTest(parameterized.TestCase):
     (2, "pyramidal", "Euler"),
     (2, "elliptic", "Euler"),
     (2, "pyramidal", "discrete"),
+    (2, "elliptic", "discrete"),
   )
   def test_newton_sparse_tiles_blocked_cholesky(self, nworld, cone, integrator):
     """Verifies Newton blocked Cholesky with sparse-tile and diagonal-tile awareness (nv > 96)."""
     # the world solver's (islands disabled)
     # 20 free spheres (nv = 120, ntiles = 8): first 3 spheres in ground contact + equality
     # constraint, the others in free fall.
-    # Parameterized over pyramidal (incremental skip_unchanged path), elliptic (non-incremental
-    # inplace_cholesky path) and the discrete integrator (tile pattern scanned from H).
+    # Parameterized over pyramidal (incremental skip_unchanged path), elliptic (incremental base
+    # with the cone contacts factored in hfactor), elliptic with the discrete integrator
+    # (non-incremental inplace_cholesky path) and the discrete integrator (tile pattern scanned
+    # from H).
     # Spheres 13 (tiles 4 and 5) and 19 (tile 7) have an offset center of mass, so M couples their
     # DOFs. Spheres 5 and 6 (tiles 1 and 2) are within contact margin but apart, so their contact
     # rows stay inactive.
@@ -4724,7 +4786,7 @@ class SolverSleepTest(parameterized.TestCase):
     self.assertIsNotNone(ctx.h_col_mask)
     self.assertIsNotNone(ctx.h_tile_is_diag)
     self.assertIsNotNone(ctx.h_rhs_work)
-    if cone == "elliptic":
+    if cone == "elliptic" and integrator == "discrete":
       self.assertEqual(ctx.hfactor.ptr, ctx.h.ptr)
     else:
       self.assertNotEqual(ctx.hfactor.ptr, ctx.h.ptr)

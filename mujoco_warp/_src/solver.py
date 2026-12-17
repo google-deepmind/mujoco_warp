@@ -7980,14 +7980,17 @@ def _cholesky_factorize_solve(
   skip_unchanged: bool = False,
   skip_noflip: bool = False,
   sym_stream: Optional[wp.Stream] = None,
+  quad_changed: Optional[wp.array] = None,
 ):
   """Cholesky factorize ctx.h and form the Newton search direction.
 
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
+  quad_changed overrides which worlds count as changed (default: ctx.quad_changed_count).
   """
-  if _hold_sleeping(m):
+  if quad_changed is None:
     quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
+  if _hold_sleeping(m):
     state_changed = ctx.state_changed_count if skip_noflip else quad_changed
     wp.launch(
       _mask_sleeping_h(skip_unchanged, skip_noflip, _use_h_perm(m)),
@@ -8015,8 +8018,8 @@ def _cholesky_factorize_solve(
           ctx.done,
           ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)),
           ctx.h,
-          ctx.quad_changed_count,
-          ctx.state_changed_count if skip_noflip else ctx.quad_changed_count,
+          quad_changed,
+          ctx.state_changed_count if skip_noflip else quad_changed,
           ctx.hfactor,
         ],
         outputs=[
@@ -8040,7 +8043,6 @@ def _cholesky_factorize_solve(
       )
   else:
     permuted = _use_h_perm(m)
-    quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
     state_changed = ctx.state_changed_count if skip_noflip else quad_changed
     _prepare_cholesky_sparse_tiles(
       m,
@@ -8103,7 +8105,7 @@ def _cholesky_factorize_solve(
           ctx.h_row_mask,
           ctx.h_col_mask,
           ctx.h_tile_is_diag,
-          ctx.quad_changed_count,
+          quad_changed,
           state_changed,
           ctx.hfactor,
         ],
@@ -9067,6 +9069,146 @@ def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: Solver
   )
 
 
+@cache_kernel
+def _add_cone_contacts_sparse(
+  max_condim: int, skip_unchanged: bool, permuted: bool, max_records: int = 0, deterministic: bool = False
+):
+  """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J)."""
+  MAX_CONDIM = max_condim
+  SKIP_UNCHANGED = skip_unchanged
+  PERMUTED = permuted
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+  curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    h_perm: wp.array[int],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    efc_id_in: wp.array2d[int],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    # In:
+    ctx_Jaref_in: wp.array2d[float],
+    ctx_done_in: wp.array[bool],
+    refactor_count_in: wp.array[int],
+    groups_per_world: int,
+    scale: float,
+    # Out:
+    ctx_h_out: wp.array3d[float],
+  ):
+    worldid, slot, lane = wp.tid()
+    if ctx_done_in[worldid]:
+      return
+    if wp.static(SKIP_UNCHANGED):
+      if refactor_count_in[worldid] == 0:
+        return
+    lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
+    for blockid in range(slot, efc_jtdaj_nblock_in[worldid], groups_per_world):
+      head_row = efc_jtdaj_adr_in[worldid, blockid]
+      if efc_state_in[worldid, head_row] != types.ConstraintState.CONE.value:
+        continue
+      head_adr = efc_J_rowadr_in[worldid, head_row]
+      support = efc_J_rownnz_in[worldid, head_row]
+      conid = efc_id_in[worldid, head_row]
+      if wp.static(MAX_CONDIM == 3):
+        condim = int(3)
+      else:
+        condim = contact_dim_in[conid]
+      # the rows of a contact are stored one after the other over the same columns
+      rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
+      for dim in range(1, wp.static(MAX_CONDIM)):
+        rowadr[dim] = head_adr + dim * support
+      terms = curvature_terms(
+        opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], ctx_Jaref_in, worldid, head_row, condim
+      )
+      n_entries = support * (support + 1) // 2
+      for entry in range(lane, n_entries, lanes):
+        block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+        block_row = entry - block_col * (block_col + 1) // 2
+        dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
+        dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
+        if wp.static(PERMUTED):
+          dof_row = h_perm[dof_row]
+          dof_col = h_perm[dof_col]
+        hval = hessian_entry(efc_J_in, terms, rowadr, worldid, block_row, block_col, condim)
+        wp.atomic_add(ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval)
+
+  return kernel
+
+
+def _add_cone_contacts_h(
+  m: types.Model, d: types.Data, ctx: SolverContext, refactor: wp.array, skip_unchanged: bool, scale: float
+):
+  """Adds (scale 1) or removes (scale -1) the curvature of the cone contacts in ctx.h."""
+  permuted = _use_h_perm(m)
+  max_condim = max(3, int(m.nmaxcondim))
+  kernel = _add_cone_contacts_sparse(max_condim, skip_unchanged, permuted)
+  groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
+  if m.opt.deterministic & types.DeterminismType.ATOMICS:
+    support = m.max_efc_J_rownnz
+    entries_per_lane = ceil((support * (support + 1) // 2) / JTDAJ_THREADS_PER_GROUP)
+    max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
+    kernel = _add_cone_contacts_sparse(max_condim, skip_unchanged, permuted, max_records, True)
+  wp.launch(
+    kernel,
+    dim=(d.nworld, groups_per_world, JTDAJ_THREADS_PER_GROUP),
+    inputs=[
+      m.opt.impratio_invsqrt,
+      m.h_perm,
+      d.contact.friction,
+      d.contact.dim,
+      d.efc.id,
+      d.efc.jtdaj_adr,
+      d.efc.jtdaj_nblock,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.state,
+      ctx.Jaref,
+      ctx.done,
+      refactor,
+      groups_per_world,
+      scale,
+    ],
+    outputs=[ctx.h],
+  )
+
+
+def _newton_direction_elliptic(
+  m: types.Model,
+  d: types.Data,
+  ctx: SolverContext,
+  skip_unchanged: bool,
+  skip_noflip: bool,
+  sym_stream: Optional[wp.Stream] = None,
+):
+  """Newton direction from the incremental elliptic base Hessian plus the cone contacts."""
+  if m.nv <= types.H_ONE_TILE_MAX:
+    _newton_direction_elliptic_sparse(m, d, ctx, skip_noflip)
+    return
+  # the blocked factorizations read h and write hfactor: the cone contacts are added to h for the
+  # factorization and taken out again; a contact in the cone's middle zone counts as a state change
+  refactor = ctx.state_changed_count if skip_unchanged else d.nefc
+  _add_cone_contacts_h(m, d, ctx, refactor, skip_unchanged, 1.0)
+  _cholesky_factorize_solve(m, d, ctx, skip_unchanged, skip_noflip, sym_stream, quad_changed=refactor)
+  _add_cone_contacts_h(m, d, ctx, refactor, skip_unchanged, -1.0)
+
+
 def _update_mgrad_cg(m: types.Model, d: types.Data, ctx: SolverContext):
   """Computes Mgrad = M^-1 grad for CG (accounting for discrete effective metric)."""
   if m.opt.integrator == types.IntegratorType.DISCRETE:
@@ -9397,7 +9539,7 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
     )
 
   if ctx.cone_ids is not None:
-    _newton_direction_elliptic_sparse(m, d, ctx, False)
+    _newton_direction_elliptic(m, d, ctx, False, False, sym_stream=sym_stream)
   else:
     _cholesky_factorize_solve(m, d, ctx, sym_stream=sym_stream)
 
@@ -9491,7 +9633,7 @@ def _update_gradient_incremental(
     wp.wait_stream(h_stream)
 
   if ctx.cone_ids is not None:
-    _newton_direction_elliptic_sparse(m, d, ctx, stable_fast)
+    _newton_direction_elliptic(m, d, ctx, True, stable_fast)
   else:
     _cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=stable_fast)
   if _hold_sleeping(m):
@@ -9789,14 +9931,13 @@ def _incremental_elliptic(m: types.Model) -> bool:
   """Whether elliptic cones keep an incremental base Hessian, with the cone terms added on top.
 
   The base holds M and the quadratic rows, which change when a row changes state. The curvature of
-  a contact in the cone's middle zone changes with every iterate; it is added to the tile that is
-  factored.
+  a contact in the cone's middle zone changes with every iterate; it is added for the factorization
+  only.
   """
   return (
     m.opt.solver == types.SolverType.NEWTON
     and m.opt.cone == types.ConeType.ELLIPTIC
     and m.is_sparse
-    and m.nv <= types.H_ONE_TILE_MAX
     and m.opt.integrator != types.IntegratorType.DISCRETE
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and not _has_capstan(m)
