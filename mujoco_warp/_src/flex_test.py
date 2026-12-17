@@ -10998,6 +10998,35 @@ class FlexSDFCollisionTest(parameterized.TestCase):
     self._assert_sdf_parity(mjm, mjd, m, d, nworld)
     self.assertEqual(int(d.nacon.numpy()[0]), nworld * types.MJ_MAXCONPAIR)
 
+  def test_contact_coverage_grid_stride(self):
+    """Tests that a long patch is covered when the seed lane stride matches the grid rows."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="bar" scale=".7 .06 .05"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body euler=".5 .3 0">
+            <freejoint/>
+            <geom type="sdf" mesh="bar"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="33 33 1" spacing=".04 .04 .1" pos="0 0 .045" dim="2" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=types.MJ_MAXCONPAIR,
+      njmax=600,
+    )
+    self._assert_sdf_parity(mjm, mjd, m, d, 1)
+    x = d.contact.pos.numpy()[: int(d.nacon.numpy()[0]), 0]
+    # the bar spans x in [-0.7, 0.7]
+    self.assertLess(np.min(x), -0.55)
+    self.assertGreater(np.max(x), 0.55)
+
   @parameterized.parameters(1, 2)
   def test_contact_parity_margin_gap(self, nworld):
     """Tests that separated flex-SDF pairs within margin + gap emit positive-distance contacts."""

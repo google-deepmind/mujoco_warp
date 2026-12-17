@@ -4076,7 +4076,14 @@ def _flex_sdf_seed(
   worst = int(0)
   worst_dist = float(-MJ_MAXVAL)
 
-  for elem_idx in range(lane, nelem, _FLEX_SDF_SEED_LANES):
+  # a fixed stride can align with the rows of a regular grid and put a whole contact patch in
+  # a few lanes, so rotate each block by a hash when a lane has more elements than slots
+  nblock = (nelem + _FLEX_SDF_SEED_LANES - 1) // _FLEX_SDF_SEED_LANES
+  for block in range(nblock):
+    shift = int(wp.rand_init(block) % wp.uint32(_FLEX_SDF_SEED_LANES)) if nblock > _FLEX_SDF_LANE_CAP else 0
+    elem_idx = block * _FLEX_SDF_SEED_LANES + (lane + shift) % _FLEX_SDF_SEED_LANES
+    if elem_idx >= nelem:
+      continue
     if dim == 3 and flex_elemlayer[elemadr + elem_idx] >= activelayers:
       continue
 
