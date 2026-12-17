@@ -2158,8 +2158,8 @@ def _onchip_groups(m: types.Model, d: types.Data) -> int:
   return _ONCHIP_DENSE if m.opt.cone == types.ConeType.ELLIPTIC else _ONCHIP_ALL
 
 
-def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int):
-  """Solves the groups that onchip names from the start point on, a block each.
+def _onchip_kinds(m: types.Model, onchip: int) -> list[tuple[int, bool]]:
+  """The on-chip kernels of the groups that onchip names: their DOFs, and sparse rows or not.
 
   A kernel for the groups with dense rows; for _ONCHIP_ALL also one for the groups of one tile
   with sparse rows and one for the groups of more than a tile's DOFs, which take two warps.
@@ -2171,8 +2171,7 @@ def _launch_onchip(m: types.Model, d: types.Data, ctx: types.IslandContext, g: t
     if m.nv > _TILE:
       # (no group has more DOFs than the model)
       kinds.append((min(m.nv, _ONE_TILE_NV), True))
-  for size, sparse in kinds:
-    _launch_onchip_kind(m, d, ctx, g, size, sparse)
+  return kinds
 
 
 def _launch_onchip_kind(
@@ -2357,29 +2356,31 @@ def _launch_megakernel(
 def _launch_megakernels(
   m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, rhs: bool = False, onchip: int = 0
 ):
-  """Runs the groups to convergence, a block each: the wide ones beside those of one tile.
+  """Runs the groups to convergence, a block each, the kernels beside each other.
 
   onchip: the groups it names (see _onchip_groups) in kernels with their state on-chip; the
-  megakernels are left with the others, and with _ONCHIP_DENSE both run beside the on-chip kernel.
+  megakernels are left with the others.
+
+  A kernel takes as long as its slowest group, however few groups it has, and the kernels solve
+  different groups: while capturing, every kernel but the last is on a stream of its own.
   """
-  stream = None
-  wide = m.nv > (_ONE_TILE_NV if onchip == _ONCHIP_ALL else _TILE)
-  if wide or onchip == _ONCHIP_DENSE:
-    # a second stream while capturing
-    stream = side_stream(d.qacc.device)
-    with wp.ScopedStream(stream):
-      if wide:
-        _launch_megakernel(m, d, ctx, g, True, rhs, onchip == _ONCHIP_ALL)
-      if onchip == _ONCHIP_DENSE:
-        # beside the kernel of the dense groups: the few groups left to it take a block each as
-        # long as that kernel takes for all of its groups
-        _launch_megakernel(m, d, ctx, g, False, rhs)
-  if not onchip:
-    _launch_megakernel(m, d, ctx, g, False, rhs)
-  else:
-    _launch_onchip(m, d, ctx, g, onchip)
-  if stream is not None:
-    wp.wait_stream(stream)
+  launches = []
+  if m.nv > (_ONE_TILE_NV if onchip == _ONCHIP_ALL else _TILE):
+    launches.append(functools.partial(_launch_megakernel, m, d, ctx, g, True, rhs, onchip == _ONCHIP_ALL))
+  if onchip != _ONCHIP_ALL:
+    launches.append(functools.partial(_launch_megakernel, m, d, ctx, g, False, rhs))
+  if onchip:
+    for size, sparse in reversed(_onchip_kinds(m, onchip)):
+      launches.append(functools.partial(_launch_onchip_kind, m, d, ctx, g, size, sparse))
+  streams = []
+  for i, launch in enumerate(launches[:-1]):
+    streams.append(side_stream(d.qacc.device, i))
+    with wp.ScopedStream(streams[-1]):
+      launch()
+  launches[-1]()
+  for stream in streams:
+    if stream is not None:
+      wp.wait_stream(stream)
 
 
 def _solve_groups(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int):

@@ -1495,7 +1495,7 @@ class IslandSolverTest(parameterized.TestCase):
       launched = [(island.dense_width(m), False)]
       if not elliptic:
         launched += [(island_solver._TILE, True), (island_solver._ONE_TILE_NV, True)]
-      self.assertEqual([call.args[4:] for call in kind.call_args_list], launched if onchip else [])
+      self.assertCountEqual([call.args[4:] for call in kind.call_args_list], launched if onchip else [])
       nefc = d.nefc.numpy()
       force, state = d.efc.force.numpy(), d.efc.state.numpy()
       for w in range(4):
