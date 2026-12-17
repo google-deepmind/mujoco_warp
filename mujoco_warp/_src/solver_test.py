@@ -3484,26 +3484,43 @@ class SolverTest(parameterized.TestCase):
       np.testing.assert_array_equal(niter_inc, niter_full)
       np.testing.assert_allclose(qacc_inc, qacc_full, rtol=1e-4, atol=1e-4 * np.abs(qacc_full).max())
 
-  @parameterized.parameters(12, 18)
-  def test_elliptic_incremental_blocked(self, nbox):
+  @parameterized.parameters(4, 6)
+  def test_elliptic_incremental_blocked(self, count):
     """Above one tile, the incremental elliptic base gives the rebuild's solve."""
-    # 12 boxes (72 dofs: dense blocks) or 18 (108 dofs: sparse tiles) with condim 3, 4 and 6; a
-    # tendon couples blocks
-    bodies = "".join(
-      f'<body pos="{(i % 6) * 0.3} {(i // 6) * 0.3} .095"><freejoint/>'
-      f'<geom type="box" size=".1 .1 .1" condim="{(3, 4, 6)[i % 3]}"/><site name="s{i}"/></body>'
-      for i in range(nbox)
-    )
+    # rows of boxes with condim 3, 4 and 6: 72 dofs (dense blocks) or 108 (sparse tiles), and a
+    # tendon that couples the first row with the last
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option cone="elliptic" jacobian="sparse" iterations="50" tolerance="1e-10"/>
+        <option cone="elliptic" jacobian="sparse"/>
         <worldbody>
           <geom type="plane" size="10 10 .1"/>
-          {bodies}
+          <replicate count="{count}" offset=".3 0 0">
+            <body pos="0 0 .095">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+              <site name="a"/>
+            </body>
+          </replicate>
+          <replicate count="{count}" offset=".3 0 0">
+            <body pos="0 .3 .095">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" condim="4"/>
+            </body>
+          </replicate>
+          <replicate count="{count}" offset=".3 0 0">
+            <body pos="0 .6 .095">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1" condim="6"/>
+              <site name="b"/>
+            </body>
+          </replicate>
         </worldbody>
         <tendon>
-          <spatial name="t"><site site="s1"/><site site="s{nbox - 2}"/></spatial>
+          <spatial name="t">
+            <site site="a1"/>
+            <site site="b{count - 2}"/>
+          </spatial>
         </tendon>
         <equality>
           <tendon tendon1="t"/>
