@@ -61,13 +61,16 @@ def _oscillator_act_dot(
   # Data in:
   act_in: wp.array2d[float],
   ctrl_in: wp.array2d[float],
+  # In:
+  actadr: int,
+  ctrladr: int,
   # Data out:
   act_dot_out: wp.array2d[float],
 ):
   worldid = wp.tid()
-  frequency = wp.static(2.0 * wp.pi) * ctrl_in[worldid, 0]
-  act_dot_out[worldid, 0] = -act_in[worldid, 1] * frequency
-  act_dot_out[worldid, 1] = act_in[worldid, 0] * frequency
+  frequency = wp.static(2.0 * wp.pi) * ctrl_in[worldid, ctrladr]
+  act_dot_out[worldid, actadr] = -act_in[worldid, actadr + 1] * frequency
+  act_dot_out[worldid, actadr + 1] = act_in[worldid, actadr] * frequency
 
 
 class ForwardTest(parameterized.TestCase):
@@ -2015,48 +2018,213 @@ class ForwardTest(parameterized.TestCase):
     mjw.forward(m, d)
     self.assertEqual(d.ctrl.numpy()[0, 0], 5.0)
 
-  @parameterized.product(
-    frequency=(1.5, 0.5),
-    timestamp=(0.2, 0.4),
-  )
-  def test_act_dyn_callback(self, frequency, timestamp):
-    """Tests act_dyn_callback with a harmonic oscillator."""
+  # EULER, IMPLICIT, IMPLICITFAST, and DISCRETE share advance(); only RK4 has a distinct stage path.
+  @parameterized.product(integrator=(IntegratorType.EULER, IntegratorType.RK4), nworld=(1, 2))
+  def test_act_dyn_callback(self, integrator, nworld):
+    """Tests act_dyn callback integration and clamping with a harmonic oscillator."""
 
     def oscillator(m, d):
-      wp.launch(
-        _oscillator_act_dot,
-        dim=(d.nworld,),
-        inputs=[d.act, d.ctrl],
-        outputs=[d.act_dot],
-      )
+      for actadr, ctrladr in ((1, 1), (3, 2)):
+        wp.launch(
+          _oscillator_act_dot,
+          dim=(d.nworld,),
+          inputs=[d.act, d.ctrl, actadr, ctrladr],
+          outputs=[d.act_dot],
+        )
 
-    xml = f"""
-    <mujoco>
-      <option timestep="1e-4"/>
-      <worldbody>
-        <body>
-          <geom size="1"/>
-          <joint name="hinge"/>
-        </body>
-      </worldbody>
-      <actuator>
-        <general joint="hinge" dyntype="user" actdim="2"/>
-      </actuator>
-      <keyframe>
-        <key time="{timestamp}" ctrl="{frequency}" act="{np.cos(2 * np.pi * frequency * timestamp)} {np.sin(2 * np.pi * frequency * timestamp)}"/>
-      </keyframe>
-    </mujoco>
-    """
+    def mj_oscillator(mjm, mjd, actid):
+      adr = mjm.actuator_actadr[actid]
+      omega = 2.0 * np.pi * mjd.ctrl[mjm.actuator_ctrladr[actid]]
+      mjd.act_dot[adr] = -mjd.act[adr + 1] * omega
+      mjd.act_dot[adr + 1] = mjd.act[adr] * omega
+      return 0.0
 
-    mjm, _, m, d = test_data.fixture(xml=xml, keyframe=0)
+    c0 = np.cos(0.25 * np.pi)
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.01"/>
+        <worldbody>
+          <body>
+            <geom size="1"/>
+            <joint name="hinge"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <general joint="hinge" dyntype="integrator"/>
+          <general joint="hinge" dyntype="user" actdim="2"/>
+          <general joint="hinge" dyntype="user" actdim="2" actrange="-0.8 0.8"/>
+        </actuator>
+        <keyframe>
+          <key ctrl="0.2 1.5 1.5" act="0.1 {c0} {c0} {c0} {c0}"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.integrator": integrator},
+    )
     m.callback.act_dyn = oscillator
 
-    mjw.step(m, d)
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      ctrl = d.ctrl.numpy().copy()
+      act_init = d.act.numpy().copy()
+      ctrl[1] = [-0.3, 0.5, 0.5]
+      act_init[1] = [-0.2, -c0, -c0, -c0, -c0]
+      d.ctrl.assign(ctrl)
+      d.act.assign(act_init)
+      mjd1.ctrl[:] = ctrl[1]
+      mjd1.act[:] = act_init[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
 
-    # verify act after one step matches analytical solution at t + dt
-    t_next = timestamp + mjm.opt.timestep
-    np.testing.assert_allclose(d.act.numpy()[0, 0], np.cos(2 * np.pi * frequency * t_next), atol=1e-3)
-    np.testing.assert_allclose(d.act.numpy()[0, 1], np.sin(2 * np.pi * frequency * t_next), atol=1e-3)
+    act0 = d.act.numpy().copy()
+    d.act_dot.fill_(wp.inf)
+    d.actuator_force.fill_(wp.inf)
+
+    nstep = 8
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(nstep):
+      wp.capture_launch(capture.graph)
+
+    prev_cb = mujoco.get_mjcb_act_dyn()
+    mujoco.set_mjcb_act_dyn(mj_oscillator)
+    try:
+      for _ in range(nstep):
+        for w in range(nworld):
+          mujoco.mj_step(mjm, mjds[w])
+    finally:
+      mujoco.set_mjcb_act_dyn(prev_cb)
+
+    act = d.act.numpy()
+    act_dot = d.act_dot.numpy()
+    force = d.actuator_force.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(act[w], mjds[w].act, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(act_dot[w], mjds[w].act_dot, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(force[w], mjds[w].actuator_force, rtol=1e-5, atol=1e-5)
+      self.assertFalse(np.allclose(act[w, 1:3], act0[w, 1:3], atol=0.1))
+      self.assertFalse(np.allclose(act[w, 3:5], act0[w, 3:5], atol=0.1))
+
+    # confirm the unlimited actuator exceeds 0.8 while the limited one hits both actrange bounds
+    self.assertGreater(act[0, 2], 0.8)
+    np.testing.assert_allclose(act[0, 4], 0.8, atol=1e-6)
+    if integrator == IntegratorType.RK4:
+      # confirm fourth-order stage updates match the analytical oscillator
+      phase = 0.25 * np.pi + 2.0 * np.pi * 1.5 * nstep * mjm.opt.timestep
+      np.testing.assert_allclose(act[0, 1:3], [np.cos(phase), np.sin(phase)], atol=1e-5)
+
+    if nworld == 2:
+      np.testing.assert_allclose(act[1, 4], -0.8, atol=1e-6)
+      self.assertFalse(np.allclose(act[0], act[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_act_dyn_user_zero_and_actearly(self, nworld):
+    """Tests act_dot zeroing across all slots and actearly for DynType.USER."""
+    # Cover all four (actearly, actlimited) combinations alongside a leading integrator actuator.
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <geom size="1"/>
+            <joint name="hinge"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <general joint="hinge" dyntype="integrator"/>
+          <general joint="hinge" dyntype="user" actdim="3" gainprm="2"/>
+          <general joint="hinge" dyntype="user" actdim="3" gainprm="2" actearly="true"/>
+          <general joint="hinge" dyntype="user" gainprm="3" actrange="-0.4 0.4"/>
+          <general joint="hinge" dyntype="user" actdim="3" gainprm="2" actearly="true" actrange="-0.5 0.5"/>
+        </actuator>
+        <keyframe>
+          <key ctrl="0.5 1.0 0.7 -0.5 1.2" act="0.1 0.2 -0.3 0.8 0.1 -0.2 0.8 -0.6 0.3 -0.1 0.8"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      ctrl = d.ctrl.numpy().copy()
+      act_init = d.act.numpy().copy()
+      ctrl[1] = [-0.25, 0.5, -0.4, 1.0, -0.8]
+      act_init[1] = [-0.2, -0.4, 0.5, -0.9, -0.3, 0.4, -0.9, 0.6, -0.2, 0.3, -0.9]
+      d.ctrl.assign(ctrl)
+      d.act.assign(act_init)
+      mjd1.ctrl[:] = ctrl[1]
+      mjd1.act[:] = act_init[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    for arr in (d.act_dot, d.actuator_force, d.qfrc_actuator):
+      arr.fill_(wp.inf)
+    mjw.fwd_actuation(m, d)
+
+    act_dot = d.act_dot.numpy().copy()
+    force = d.actuator_force.numpy().copy()
+    qfrc = d.qfrc_actuator.numpy().copy()
+    for w in range(nworld):
+      mjds[w].act_dot[:] = np.inf
+      mujoco.mj_fwdActuation(mjm, mjds[w])
+      np.testing.assert_allclose(act_dot[w], mjds[w].act_dot, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(force[w], mjds[w].actuator_force, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(qfrc[w], mjds[w].qfrc_actuator, rtol=1e-5, atol=1e-5)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(force[0], force[1]))
+
+    # verify user act_dot slots are cleared before act_dyn and actearly forces include act_dot
+    def partial_oscillator(m, d):
+      for actadr, ctrladr in ((2, 1), (5, 2), (9, 4)):
+        wp.launch(
+          _oscillator_act_dot,
+          dim=(d.nworld,),
+          inputs=[d.act, d.ctrl, actadr, ctrladr],
+          outputs=[d.act_dot],
+        )
+
+    def mj_partial_oscillator(mjm, mjd, actid):
+      if actid in (1, 2, 4):
+        adr = mjm.actuator_actadr[actid] + 1
+        omega = 2.0 * np.pi * mjd.ctrl[mjm.actuator_ctrladr[actid]]
+        mjd.act_dot[adr] = -mjd.act[adr + 1] * omega
+        mjd.act_dot[adr + 1] = mjd.act[adr] * omega
+      return 0.0
+
+    for arr in (d.act_dot, d.actuator_force, d.qfrc_actuator):
+      arr.fill_(wp.inf)
+    m.callback.act_dyn = partial_oscillator
+    mjw.fwd_actuation(m, d)
+
+    act_dot = d.act_dot.numpy()
+    force_cb = d.actuator_force.numpy()
+    qfrc_cb = d.qfrc_actuator.numpy()
+    prev_cb = mujoco.get_mjcb_act_dyn()
+    mujoco.set_mjcb_act_dyn(mj_partial_oscillator)
+    try:
+      for w in range(nworld):
+        mjds[w].act_dot[:] = np.inf
+        mujoco.mj_fwdActuation(mjm, mjds[w])
+    finally:
+      mujoco.set_mjcb_act_dyn(prev_cb)
+
+    for w in range(nworld):
+      np.testing.assert_array_equal(act_dot[w, [1, 4, 7, 8]], 0.0)
+      np.testing.assert_allclose(act_dot[w], mjds[w].act_dot, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(force_cb[w], mjds[w].actuator_force, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(qfrc_cb[w], mjds[w].qfrc_actuator, rtol=1e-5, atol=1e-5)
+      # confirm the unlimited actearly actuator force reflects the non-zero callback act_dot
+      self.assertFalse(np.allclose(force_cb[w, 2], force[w, 2], atol=1e-3))
 
   @parameterized.parameters(
     ({}, True),
