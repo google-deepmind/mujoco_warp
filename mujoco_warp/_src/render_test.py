@@ -29,6 +29,7 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import bvh
 from mujoco_warp._src import render_optix
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import vec6
 
 warp_optix = render_optix.get_wo()
@@ -2670,6 +2671,61 @@ class RenderTest(parameterized.TestCase):
     if nworld == 2:
       # Wider sensor size widens the FOV, so the box occupies fewer pixels in world 1.
       self.assertGreater(np.count_nonzero(seg[0] == 0), np.count_nonzero(seg[1] == 0))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1.dev0"), "Requires MuJoCo >= 4.2.1")
+  def test_flex_dim0_sphere_render(self):
+    """dim=0 particle flexes render as spheres via create_render_context, refit_bvh, and render."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <light pos="0 -2 2" dir="0 1 -1"/>
+        <camera pos="0 -2 0" xyaxes="1 0 0 0 0 1" fovy="45"/>
+        <flexcomp name="pts" type="direct" dim="0" radius="0.2" mass="0.2"
+                  rgba="1 0 0 1" point="0 0 0   0.5 0 0">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = test_data.fixture(xml=xml, nworld=2)
+    qpos = d.qpos.numpy().copy()
+    qpos[1, 0] = -0.35  # shift world 1's first particle to the left
+    d.qpos.assign(qpos)
+    mjw.fwd_position(m, d)
+
+    width, height = 64, 64
+    rc = mjw.create_render_context(
+      mjm,
+      nworld=2,
+      cam_res=(width, height),
+      render_rgb=True,
+      render_depth=True,
+      enable_specular=False,
+    )
+    mjw.refit_bvh(m, d, rc)
+    mjw.render(m, d, rc)
+
+    rgb0 = _unpack_rgb(rc.rgb_data.numpy()[0]).reshape(height, width, 3)
+    rgb1 = _unpack_rgb(rc.rgb_data.numpy()[1]).reshape(height, width, 3)
+    depth0 = rc.depth_data.numpy()[0].reshape(height, width)
+
+    # Center pixel hits particle 0 at (0, 0, 0) from camera at (0, -2, 0): depth = 2.0 - 0.2 = 1.8.
+    cy, cx = height // 2, width // 2
+    self.assertGreater(int(rgb0[cy, cx, 0]), 100)
+    self.assertEqual(int(rgb0[cy, cx, 1]), 0)
+    self.assertEqual(int(rgb0[cy, cx, 2]), 0)
+    self.assertAlmostEqual(float(depth0[cy, cx]), 1.8, delta=2e-2)
+    self.assertFalse(np.allclose(rgb0, rgb1))
+
+    # Move world 0's first particle away from center and verify refit_bvh updates the render.
+    qpos[0, 2] = 0.6
+    d.qpos.assign(qpos)
+    mjw.fwd_position(m, d)
+    mjw.refit_bvh(m, d, rc)
+    mjw.render(m, d, rc)
+    depth0_moved = rc.depth_data.numpy()[0].reshape(height, width)
+    self.assertEqual(depth0_moved[cy, cx], 0.0)
 
 
 if __name__ == "__main__":

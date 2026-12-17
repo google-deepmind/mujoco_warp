@@ -10772,6 +10772,221 @@ class FlexRodBendingTest(parameterized.TestCase):
       self.assertGreater(np.linalg.norm(plastic[padr_l : padr_l + n_loop]), 0.1)
       self.assertGreater(np.linalg.norm(plastic[padr_l + n_loop : padr_l + 2 * n_loop]), 0.05)
 
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1.dev0"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_flex_dim0_geom_and_self_collision_parity(self, nworld):
+    """Test dim=0 particle flex collisions vs primitives, mesh, plane, and self-collision."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" solver="CG"/>
+      <asset>
+        <mesh name="wedge" vertex="0 0 0  0.1 0 0  0 0.1 0  0.1 0.1 0  0.05 0.05 0.08"/>
+      </asset>
+      <worldbody>
+        <geom name="floor" type="plane" size="2 2 0.1"/>
+        <geom name="sph" type="sphere" pos="0.0 0.0 0.025" size="0.03"/>
+        <geom name="cap" type="capsule" pos="0.12 0.0 0.025" size="0.02 0.03"/>
+        <geom name="cyl" type="cylinder" pos="-0.12 0.0 0.025" size="0.025 0.03"/>
+        <geom name="box" type="box" pos="0.0 0.12 0.025" size="0.03 0.03 0.03"/>
+        <geom name="ell" type="ellipsoid" pos="0.0 -0.12 0.025" size="0.035 0.025 0.02"/>
+        <geom name="msh" type="mesh" mesh="wedge" pos="0.08 0.08 0.0"/>
+        <flexcomp name="pts" type="direct" dim="0" radius="0.02" mass="0.5"
+                  point="0.0 0.0 0.068   0.12 0.0 0.085   -0.12 0.0 0.068
+                         0.0 0.12 0.068  0.008 -0.115 0.056   0.13 0.13 0.095
+                         0.30 0.0 0.015  0.33 0.0 0.015    0.36 0.0 0.015">
+          <contact selfcollide="auto"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=512, njmax=1024)
+
+    self.assertEqual(int(mjm.flex_dim[0]), 0)
+    self.assertEqual(int(mjm.nflexedge), 0)
+
+    def _sig_c(data):
+      sigs = []
+      for i in range(data.ncon):
+        c = data.contact[i]
+        sigs.append((
+          int(c.geom[0]),
+          int(c.flex[0]),
+          int(c.flex[1]),
+          int(c.elem[0]),
+          int(c.elem[1]),
+          int(c.vert[0]),
+          int(c.vert[1]),
+          float(c.dist),
+        ))
+      return sorted(sigs)
+
+    def _sig_w(data, w):
+      n = int(data.nacon.numpy()[0])
+      worldids = data.contact.worldid.numpy()[:n]
+      geom = data.contact.geom.numpy()[:n]
+      flex = data.contact.flex.numpy()[:n]
+      elem = data.contact.elem.numpy()[:n]
+      vert = data.contact.vert.numpy()[:n]
+      dist = data.contact.dist.numpy()[:n]
+      sigs = []
+      for i in range(n):
+        if worldids[i] == w:
+          sigs.append((
+            int(geom[i, 0]),
+            int(flex[i, 0]),
+            int(flex[i, 1]),
+            int(elem[i, 0]),
+            int(elem[i, 1]),
+            int(vert[i, 0]),
+            int(vert[i, 1]),
+            float(dist[i]),
+          ))
+      return sorted(sigs)
+
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, 2] -= 0.004  # perturb world 1 particle 0 depth on sphere
+      qpos[1, 3 * 6 + 0] += 0.003  # perturb world 1 self-collision spacing
+    d.qpos.assign(qpos)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    d.contact.flex.fill_(-1)
+    mjw.forward(m, d)
+
+    for w, mjd_w in enumerate(mjds):
+      sc = _sig_c(mjd_w)
+      sw = _sig_w(d, w)
+      self.assertGreaterEqual(len(sc), 9)
+      self.assertEqual(len(sw), len(sc))
+      for c_row, w_row in zip(sc, sw):
+        self.assertEqual(w_row[:7], c_row[:7])
+        self.assertAlmostEqual(w_row[7], c_row[7], delta=1e-4)
+
+    for _ in range(5):
+      for mjd_w in mjds:
+        mujoco.mj_step(mjm, mjd_w)
+      mjw.step(m, d)
+    qpos_w = d.qpos.numpy()
+    qvel_w = d.qvel.numpy()
+    for w, mjd_w in enumerate(mjds):
+      np.testing.assert_allclose(qpos_w[w], mjd_w.qpos, atol=2e-4, rtol=1e-3)
+      np.testing.assert_allclose(qvel_w[w], mjd_w.qvel, atol=2e-3, rtol=2e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qpos_w[0], qpos_w[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1.dev0"), "Requires MuJoCo >= 4.2.1")
+  def test_flex_dim0_uncapped_contacts(self):
+    """Test dim=0 particle clouds are not capped at MJ_MAXCONPAIR=50 by FPS."""
+    xml = """
+    <mujoco>
+      <worldbody>
+        <geom type="plane" size="2 2 0.1"/>
+        <flexcomp name="beads" type="grid" count="8 8 1" spacing="0.021 0.021 0.021"
+                  dim="0" radius="0.01" pos="0 0 0.009" mass="1">
+          <contact selfcollide="auto"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=1, nconmax=1024, njmax=4096)
+    # Compress grid slightly so adjacent beads overlap as well as touching the plane.
+    qpos = d.qpos.numpy().copy()
+    for v in range(mjm.nflexvert):
+      bp = mjm.body_pos[mjm.flex_vertbodyid[v]]
+      qpos[0, 3 * v + 0] = -0.1 * bp[0]
+      qpos[0, 3 * v + 1] = -0.1 * bp[1]
+    mjd.qpos[:] = qpos[0]
+    d.qpos.assign(qpos)
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d)
+    # 64 plane contacts + 112 grid-neighbor self contacts = 176 (> 50).
+    self.assertGreater(mjd.ncon, 150)
+    self.assertEqual(int(d.nacon.numpy()[0]), mjd.ncon)
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1.dev0"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_flex_dim0_cross_flex_parity(self, nworld):
+    """Test dim=0 colliding against dim=0, dim=1, dim=2, and dim=3 flexes."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 0"/>
+      <worldbody>
+        <flexcomp name="p0" type="direct" dim="0" radius="0.02" mass="0.4"
+                  point="0.0 0.0 0.0   0.3 0.0 0.025   0.6 0.0 0.025   0.9 0.0 0.085">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="p1" type="direct" dim="0" radius="0.02" mass="0.2"
+                  point="0.03 0.0 0.0   0.09 0.0 0.0">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="rod" type="direct" dim="1" radius="0.01" mass="0.1"
+                  point="0.25 0.0 0.0   0.35 0.0 0.0" element="0 1">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="tri" type="direct" dim="2" radius="0.01" mass="0.1"
+                  point="0.55 -0.05 0.0   0.65 -0.05 0.0   0.60 0.05 0.0" element="0 1 2">
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="tet" type="direct" dim="3" radius="0.01" mass="0.1"
+                  point="0.85 -0.05 0.0   0.95 -0.05 0.0   0.90 0.05 0.0   0.90 0.0 0.07"
+                  element="0 1 2 3">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, nconmax=256, njmax=512)
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, 0] += 0.005  # perturb world 1 particle 0 toward p1
+    d.qpos.assign(qpos)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.flex.fill_(-1)
+    mjw.forward(m, d)
+
+    n = int(d.nacon.numpy()[0])
+    worldids = d.contact.worldid.numpy()[:n]
+    flex = d.contact.flex.numpy()[:n]
+    dist = d.contact.dist.numpy()[:n]
+    w_dists = []
+    for w, mjd_w in enumerate(mjds):
+      c_pairs = sorted(
+        (int(mjd_w.contact[i].flex[0]), int(mjd_w.contact[i].flex[1]), float(mjd_w.contact[i].dist))
+        for i in range(mjd_w.ncon)
+      )
+      w_pairs = sorted((int(flex[i, 0]), int(flex[i, 1]), float(dist[i])) for i in range(n) if worldids[i] == w)
+      self.assertEqual(len(c_pairs), 4)
+      self.assertEqual(len(w_pairs), len(c_pairs))
+      for c_row, w_row in zip(c_pairs, w_pairs):
+        self.assertEqual(w_row[:2], c_row[:2])
+        self.assertAlmostEqual(w_row[2], c_row[2], delta=1e-4)
+      w_dists.append([r[2] for r in w_pairs])
+    if nworld == 2:
+      self.assertFalse(np.allclose(w_dists[0], w_dists[1]))
+
 
 if __name__ == "__main__":
   wp.init()
