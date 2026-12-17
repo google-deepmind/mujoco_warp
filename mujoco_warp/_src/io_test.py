@@ -2321,6 +2321,116 @@ class IOTest(parameterized.TestCase):
       """
       )
 
+  def test_sdf_plugin_shared_instance(self):
+    """Tests that SDF geoms sharing a plugin instance are deduplicated."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <extension>
+          <plugin plugin="mujoco.sdf.nut">
+            <instance name="unused">
+              <config key="radius" value="0.4"/>
+            </instance>
+          </plugin>
+          <plugin plugin="mujoco.sdf.torus">
+            <instance name="torus">
+              <config key="radius1" value="0.35"/>
+              <config key="radius2" value="0.15"/>
+            </instance>
+          </plugin>
+        </extension>
+        <asset>
+          <mesh name="torus">
+            <plugin instance="torus"/>
+          </mesh>
+        </asset>
+        <worldbody>
+          <geom type="sdf" mesh="torus">
+            <plugin instance="torus"/>
+          </geom>
+          <geom size="0.1" pos="0 2 0"/>
+          <geom type="sdf" mesh="torus" pos="1 0 0">
+            <plugin instance="torus"/>
+          </geom>
+          <geom type="sdf" mesh="torus" pos="2 0 0">
+            <plugin instance="torus"/>
+          </geom>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(mjm.nplugin, 2)
+    # Ensure the retained instance starts at a non-zero plugin_attradr offset.
+    self.assertGreater(mjm.plugin_attradr[1], 0)
+    self.assertEqual(m.nplugin, 1)
+    self.assertEqual(m.plugin.shape, (1,))
+    self.assertEqual(m.plugin_attr.shape, (1,))
+    np.testing.assert_array_equal(m.plugin.numpy(), [mjm.plugin[1]])
+    np.testing.assert_array_equal(m.geom_plugin_index.numpy(), [0, -1, 0, 0])
+    np.testing.assert_allclose(m.plugin_attr.numpy()[0, :2], [0.35, 0.15], rtol=1e-6, atol=1e-6)
+
+  def test_sdf_plugin_unused_instance(self):
+    """Tests that mesh-only and unreferenced plugin instances are excluded."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <extension>
+          <plugin plugin="mujoco.sdf.torus">
+            <instance name="torus"/>
+            <instance name="unused"/>
+          </plugin>
+        </extension>
+        <asset>
+          <mesh name="torus">
+            <plugin instance="torus"/>
+          </mesh>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="torus"/>
+          <geom size="0.1" pos="2 0 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    self.assertEqual(mjm.nplugin, 2)
+    self.assertEqual(m.nplugin, 0)
+    self.assertEqual(m.plugin.shape, (0,))
+    self.assertEqual(m.plugin_attr.shape, (0,))
+    np.testing.assert_array_equal(m.geom_plugin_index.numpy(), [-1, -1])
+
+  def test_sdf_plugin_unset_attr(self):
+    """Tests that unset plugin attributes preserve positional indices as 0.0."""
+    _, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <extension>
+          <plugin plugin="mujoco.sdf.gear">
+            <instance name="gear">
+              <config key="diameter" value="0.5"/>
+              <config key="thickness" value="0.25"/>
+            </instance>
+          </plugin>
+        </extension>
+        <asset>
+          <mesh name="gear">
+            <plugin instance="gear"/>
+          </mesh>
+        </asset>
+        <worldbody>
+          <geom type="sdf" mesh="gear">
+            <plugin instance="gear"/>
+          </geom>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    plugin_attr = m.plugin_attr.numpy()
+    np.testing.assert_allclose(plugin_attr[0, :5], [0.0, 0.5, 0.0, 0.25, 0.0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(plugin_attr[0, 5:], 0.0)
+
   def test_contact_sensor_maxmatch(self):
     _, _, m, _ = test_data.fixture(
       xml="""
