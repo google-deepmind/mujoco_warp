@@ -1597,6 +1597,64 @@ class IslandSolverTest(parameterized.TestCase):
       np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups_elliptic_rows(self):
+    """Elliptic groups past a world's first rows find the rows not held on-chip from their own."""
+    # a box is a group of four contacts of six rows; the first box has another friction than the
+    # rest and is at rest while they slide, so its rows are in other states
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <default>
+          <geom condim="6"/>
+        </default>
+        <worldbody>
+          <geom type="plane" size="10 10 .1" friction=".1"/>
+          <body pos="-1 0 .049">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05" friction=".3"/>
+          </body>
+          <replicate count="8" offset="1 0 0">
+            <body pos="0 0 .049">
+              <freejoint/>
+              <geom type="box" size=".05 .05 .05"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.cone": ConeType.ELLIPTIC},
+    )
+    _islands(m, True)
+    nworld = 2
+    qvel = np.zeros((nworld, mjm.nv))
+    for dof in (0, 1, 5):
+      qvel[:, 6 + dof :: 6] = np.random.default_rng(dof).standard_normal((nworld, 8))
+    results = []
+    for onchip in (False, True):
+      d = mjw.put_data(mjm, mjd, nworld=nworld, njmax=512)
+      d.qvel.assign(qvel)
+      d.qacc_warmstart.zero_()
+      _prefill(d)
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(island, "_MERGE", False))
+        stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", 1024))
+        if not onchip:
+          stack.enter_context(_megakernel_groups())
+        _, nrv = solver.onchip_row_budget(island.dense_width(m), island_solver._TILE, d.njmax, True)
+        mjw.forward(m, d)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.solver_niter.numpy()))
+    # groups past the first have contacts in the cone's middle zone among the rows not held
+    nefc = d.nefc.numpy()[0]
+    efc_group = island.group_buffers(m, d).efc_group.numpy()[0, :nefc]
+    first = np.array([np.argmax(efc_group == group) for group in efc_group])
+    past = (first > 0) & (np.arange(nefc) - first >= nrv)
+    self.assertIn(int(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE), d.efc.state.numpy()[0, :nefc][past])
+    self.assertGreater(results[1][2].max(), 2)
+    np.testing.assert_array_equal(results[1][2], results[0][2])
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
   def test_onchip_groups_jacobian(self):
     """A Jacobian whose dense rows cannot be copied 16 bytes at a time is left to the megakernel."""
     mjm, mjd, m, _ = _fixture()
