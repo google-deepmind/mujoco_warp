@@ -22,6 +22,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 import mujoco_warp as mjw
+from mujoco_warp import BroadphaseType
 from mujoco_warp import DisableBit
 from mujoco_warp import EnableBit
 from mujoco_warp import test_data
@@ -1445,6 +1446,94 @@ class SensorTest(parameterized.TestCase):
     sensordata = d.sensordata.numpy()
     for w in range(nworld):
       _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+  @parameterized.product(broadphase=list(BroadphaseType), nworld=(1, 2))
+  def test_sensor_collision_broadphase(self, broadphase, nworld):
+    """Tests same-type collision sensor orientation across broadphase modes."""
+    # Place higher-ID geoms at smaller SAP sweep-axis projections with overlapping intervals.
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="s0" size="0.1"/>
+          <geom name="p0" size="0.1" pos="0 2 0"/>
+          <body pos="-0.25 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom name="s1" size="0.1"/>
+          </body>
+          <body pos="-0.15 2 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom name="p1" size="0.1"/>
+          </body>
+          <body name="bc0" pos="0 4 0">
+            <geom name="c0" type="capsule" size="0.08 0.1"/>
+          </body>
+          <body name="bc1" pos="-0.25 4 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom name="c1" type="capsule" size="0.08 0.1" euler="90 0 0"/>
+          </body>
+          <body pos="0 6 0">
+            <geom name="box0" type="box" size="0.1 0.1 0.1"/>
+          </body>
+          <body pos="-0.35 6 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom name="box1" type="box" size="0.1 0.1 0.1" euler="10 25 35"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <distance geom1="s0" geom2="s1" cutoff="1"/>
+          <normal geom1="s0" geom2="s1" cutoff="1"/>
+          <normal geom1="s1" geom2="s0" cutoff="1"/>
+          <fromto geom1="s0" geom2="s1" cutoff="1"/>
+          <fromto geom1="s1" geom2="s0" cutoff="1"/>
+          <normal geom1="p0" geom2="p1" cutoff="1"/>
+          <normal geom1="p1" geom2="p0" cutoff="1"/>
+          <fromto geom1="p0" geom2="p1" cutoff="1"/>
+          <fromto geom1="p1" geom2="p0" cutoff="1"/>
+          <normal body1="bc0" body2="bc1" cutoff="1"/>
+          <normal body1="bc1" body2="bc0" cutoff="1"/>
+          <fromto body1="bc0" body2="bc1" cutoff="1"/>
+          <fromto body1="bc1" body2="bc0" cutoff="1"/>
+          <normal geom1="box0" geom2="box1" cutoff="1"/>
+          <normal geom1="box1" geom2="box0" cutoff="1"/>
+          <fromto geom1="box0" geom2="box1" cutoff="1"/>
+          <fromto geom1="box1" geom2="box0" cutoff="1"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=16,
+      overrides={"opt.broadphase": broadphase},
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      # Move s1 to +x to reverse SAP order and shift p1 deeper into penetration.
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy().copy()
+      qpos[1, 0] = 0.5
+      qpos[1, 1] = 0.03
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjw.kinematics(m, d)
+      mjds.append(mjd1)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    d.contact.geom.fill_(-1)
+    d.sensordata.fill_(wp.inf)
+    mjw.collision(m, d)
+    mjw.sensor_pos(m, d)
+
+    sensordata = d.sensordata.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(sensordata[w], mjds[w].sensordata, rtol=1e-5, atol=1e-5, err_msg=f"sensordata_world_{w}")
 
     if nworld == 2:
       self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
