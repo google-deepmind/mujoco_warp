@@ -3857,20 +3857,26 @@ class IOTest(parameterized.TestCase):
           <mesh name="tet" vertex="0 0 0  1 0 0  0 1 0  0 0 1"/>
         </asset>
         <worldbody>
+          <geom size=".05"/>
           <geom type="box" size=".1 .1 .1"/>
           <geom type="capsule" size=".05 .1"/>
           <geom type="mesh" mesh="tet"/>
+          <geom size=".05" contype="0" conaffinity="0"/>
           <geom type="box" size=".1 .1 .1" contype="0" conaffinity="0"/>
+          <body pos="1 0 0">
+            <geom size=".05"/>
+          </body>
           <body pos="0 0 1">
             <freejoint/>
+            <geom size=".05"/>
             <geom type="mesh" mesh="tet"/>
           </body>
         </worldbody>
       </mujoco>
       """,
     )
-    # Only static colliding geoms count: box (8, 12) + capsule (2, 1) + tet mesh (4, 12)
-    self.assertEqual(m.ipc_max_ngv, 8 + 2 + 4)
+    # Static colliding geoms: 2 spheres (2, 0) + box (8, 12) + capsule (2, 1) + tet mesh (4, 12)
+    self.assertEqual(m.ipc_max_ngv, 2 + 8 + 2 + 4)
     self.assertEqual(m.ipc_max_nge, 12 + 1 + 12)
 
   @parameterized.parameters(

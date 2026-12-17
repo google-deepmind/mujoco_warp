@@ -1544,6 +1544,62 @@ class IpcTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(fv_np[0], fv_np[1]))
 
+  def test_ipc_multiple_static_spheres(self):
+    """Verifies multiple static spheres do not overflow IPC corners or tunnel."""
+    # Place spheres inside cloth triangle interiors so only GEOM_CORNER_TRI prevents tunneling.
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.005" integrator="discrete" solver="CG" iterations="400">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom type="box" size="0.006 0.006 0.014" pos="-0.03 0.03 0.014" condim="1"/>
+          <geom size="0.008" pos="-0.035 -0.02 0.02" condim="1"/>
+          <geom size="0.008" pos="0.035 0.02 0.02" condim="1"/>
+          <flexcomp name="cloth" count="3 3 1" spacing="0.06 0.06 1" radius="0.004" mass="0.05" pos="0 0 0.035">
+            <edge equality="true"/>
+            <contact selfcollide="none" condim="1"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+
+    d.overflow.zero_()
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(20):
+      wp.capture_launch(capture.graph)
+      mujoco.mj_step(mjm, mjd)
+
+    # Refresh vertex positions at the committed final step endpoint.
+    d.flexvert_xpos.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mujoco.mj_kinematics(mjm, mjd)
+    mujoco.mj_flex(mjm, mjd)
+
+    f_elemadr = int(mjm.flex_elemdataadr[0])
+    f_elemnum = int(mjm.flex_elemnum[0])
+    flex_elem = mjm.flex_elem[f_elemadr : f_elemadr + 3 * f_elemnum].reshape(-1, 3)
+    spheres = (np.array([-0.035, -0.02, 0.02]), np.array([0.035, 0.02, 0.02]))
+
+    xv = d.flexvert_xpos.numpy()[0]
+    for p in spheres:
+      best_dist = 1e30
+      best_cp = np.zeros(3)
+      for tri in flex_elem:
+        dd, cp = _pt_tri_closest(p, xv[tri[0]], xv[tri[1]], xv[tri[2]])
+        if dd < best_dist:
+          best_dist = dd
+          best_cp = cp
+      self.assertGreater(best_cp[2], p[2])
+      self.assertGreater(best_dist, 0.008)
+    np.testing.assert_allclose(xv, mjd.flexvert_xpos, atol=2e-3)
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    self.assertEqual(m.ipc_max_ngv, 10)
+
   @parameterized.parameters(1, 2)
   def test_ipc_multi_cloth_stacking(self, nworld):
     """Verifies that multiple flex cloths falling on each other stack without interpenetrating."""
