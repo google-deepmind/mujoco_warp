@@ -378,6 +378,7 @@ Total converged worlds: {nconverged} / {d.nworld}""")
       "nefc_p95": np.percentile(nefc, 95),
       "solver_niter_mean": np.mean(solver_niter),
       "solver_niter_p95": np.percentile(solver_niter, 95),
+      "ls_overflow_worlds": int(np.count_nonzero(d.overflow.numpy() & int(OverflowType.LS_ITERATIONS.value))),
     }
     if _FORMAT.value == "short":
       for k, v in (metrics | _flatten_trace(trace)).items():

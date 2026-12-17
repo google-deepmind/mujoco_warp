@@ -207,7 +207,7 @@ def create_solver_context(
     grad_scale=wp.empty((nworld,), dtype=float),
     improvement=wp.empty((nworld,), dtype=float),
     ls_exhausted=wp.empty((nworld,), dtype=bool),
-    ls_remaining=wp.empty((nworld,), dtype=float),
+    ls_remaining=wp.empty((nworld,), dtype=float) if alloc_incremental else wp.empty((0,), dtype=float),
     search_unchanged=wp.empty((nworld,), dtype=bool),
     prev_grad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
     prev_Mgrad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
@@ -1526,8 +1526,6 @@ def linesearch_iterative_kernel_func(
   UPDATE_EFC = update_efc
   NEWTON = newton
   ISLAND = island
-  # whether a step that keeps the constraint states rescales the gradient by the step left
-  RESCALE = incremental or island
 
   # Select specialized helper functions based on cone type
   if IS_ELLIPTIC:
@@ -1918,7 +1916,7 @@ def linesearch_iterative_kernel_func(
         ls_converged = True
         alpha = lo_alpha_in
         improvement = -lo_in[0]
-        if wp.static(RESCALE and NEWTON):
+        if wp.static(INCREMENTAL and NEWTON):
           remaining = _remaining_step(lo_in[1], p0[2], alpha_noise)
 
     # main iterative loop - skip if already converged
@@ -2079,7 +2077,7 @@ def linesearch_iterative_kernel_func(
           ls_converged = True
           break
 
-      if wp.static(RESCALE and NEWTON):
+      if wp.static(INCREMENTAL and NEWTON):
         remaining = grad_scale - alpha
         if lo[0] < 0.0 or hi[0] < 0.0:
           # alpha is the better end of the final bracket
@@ -2122,7 +2120,7 @@ def linesearch_iterative_kernel_func(
     if tid == 0:
       ctx_improvement_out[worldid] = improvement
       ctx_alpha_out[worldid] = alpha
-      if wp.static(RESCALE):
+      if wp.static(INCREMENTAL):
         if wp.static(not NEWTON):
           # (a search whose slope is measured at alpha = 0, from a direction with the sleeping dofs
           # zeroed: the Newton step's identity)
