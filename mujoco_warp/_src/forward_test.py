@@ -1254,10 +1254,18 @@ class ForwardTest(parameterized.TestCase):
     return test_data.fixture(
       xml=f"""
       <mujoco>
-        <option integrator="implicit" density="1000" viscosity="1e-3" gravity="0 0 0">{flags}</option>
-        <default><geom fluidshape="{fluidshape}"/></default>
-        <worldbody>{body}</worldbody>
-        <keyframe><key qpos="{qpos}" qvel="{qvel}"/></keyframe>
+        <option integrator="implicit" density="1000" viscosity="1e-3" gravity="0 0 0">
+          <flag {flags}/>
+        </option>
+        <default>
+          <geom fluidshape="{fluidshape}"/>
+        </default>
+        <worldbody>
+          {body}
+        </worldbody>
+        <keyframe>
+          <key qpos="{qpos}" qvel="{qvel}"/>
+        </keyframe>
       </mujoco>
       """,
       keyframe=0,
@@ -1319,9 +1327,9 @@ class ForwardTest(parameterized.TestCase):
   @parameterized.product(
     fluidshape=("none", "ellipsoid"),
     flags=(
-      '<flag spring="disable"/>',
-      '<flag damper="disable"/>',
-      '<flag spring="disable" damper="disable"/>',
+      'spring="disable"',
+      'damper="disable"',
+      'spring="disable" damper="disable"',
     ),
   )
   def test_implicit_fluid_disableflags(self, fluidshape, flags):
@@ -1342,9 +1350,16 @@ class ForwardTest(parameterized.TestCase):
         <option integrator="implicit" density="1000" viscosity="1e-3" gravity="0 0 0">
           <flag contact="disable" sleep="enable"/>
         </option>
-        <default><geom fluidshape="{fluidshape}"/></default>
-        <worldbody>{body}{body}</worldbody>
-        <keyframe><key qvel="0 0 0 5 -7 40"/></keyframe>
+        <default>
+          <geom fluidshape="{fluidshape}"/>
+        </default>
+        <worldbody>
+          {body}
+          {body}
+        </worldbody>
+        <keyframe>
+          <key qvel="0 0 0 5 -7 40"/>
+        </keyframe>
       </mujoco>
       """,
       keyframe=0,
