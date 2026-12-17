@@ -3711,7 +3711,8 @@ class FlexCollisionTest(parameterized.TestCase):
 
       selected = [best_seed]
       seed_pos = cand_pos[best_seed]
-      min_dist = {c_idx: np.float32(np.linalg.norm(cand_pos[c_idx] - seed_pos)) for c_idx in group_cands}
+      # Use float32 sum-of-squares instead of np.linalg.norm (higher-precision BLAS dot).
+      min_dist = {c_idx: np.sqrt(((cand_pos[c_idx] - seed_pos) ** 2).sum()) for c_idx in group_cands}
 
       for _ in range(1, types.MJ_MAXCONPAIR):
         max_d = np.float32(-1e10)
@@ -3733,7 +3734,7 @@ class FlexCollisionTest(parameterized.TestCase):
         selected.append(best_cand)
         new_pos = cand_pos[best_cand]
         for c_idx in group_cands:
-          d_new = np.float32(np.linalg.norm(cand_pos[c_idx] - new_pos))
+          d_new = np.sqrt(((cand_pos[c_idx] - new_pos) ** 2).sum())
           if d_new < min_dist[c_idx]:
             min_dist[c_idx] = d_new
 
