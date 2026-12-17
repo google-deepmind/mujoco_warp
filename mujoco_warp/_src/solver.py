@@ -8669,9 +8669,14 @@ def JTDACJ_sparse(
   is_discrete: bool = False,
   permuted: bool = False,
   deterministic: bool = False,
+  cone_only: bool = False,
+  negate: bool = False,
 ):
   # pool: the tile size of the island tile pool H is stored in (0: a dense H per world)
+  # cone_only: only the contacts in the cone's middle zone, added (or with negate, taken out)
   POOL = pool
+  CONE_ONLY = cone_only
+  NEGATE = negate
   IS_DISCRETE = is_discrete
   ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
   MAX_CONDIM = max_condim
@@ -8754,6 +8759,9 @@ def JTDACJ_sparse(
           for term_id in range(1, 16):
             wp.tile_scatter_masked(cone_terms, term_id, local_terms[term_id], lane == 0)
 
+      if wp.static(CONE_ONLY):
+        if not is_cone:
+          n_entries = 0
       for entry in range(lane, n_entries, lanes):
         block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
         block_row = entry - block_col * (block_col + 1) // 2
@@ -8779,6 +8787,8 @@ def JTDACJ_sparse(
               j_row = efc_J_in[worldid, 0, member_adr + block_row]
               j_col = efc_J_in[worldid, 0, member_adr + block_col]
               hval += j_row * efc_D_in[worldid, member_row] * j_col
+        if wp.static(NEGATE):
+          hval = -hval
         if hval != 0.0:
           if wp.static(POOL):
             row_a = pool_row_in[worldid, dof_row]
@@ -9069,102 +9079,22 @@ def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: Solver
   )
 
 
-@cache_kernel
-def _add_cone_contacts_sparse(
-  max_condim: int, skip_unchanged: bool, permuted: bool, max_records: int = 0, deterministic: bool = False
-):
-  """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J)."""
-  MAX_CONDIM = max_condim
-  SKIP_UNCHANGED = skip_unchanged
-  PERMUTED = permuted
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-    module_options["deterministic_max_records"] = max_records
-  curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
-
-  @wp.kernel(module="unique", module_options=module_options)
-  def kernel(
-    # Model:
-    opt_impratio_invsqrt: wp.array[float],
-    h_perm: wp.array[int],
-    # Data in:
-    contact_friction_in: wp.array[types.vec5],
-    contact_dim_in: wp.array[int],
-    efc_id_in: wp.array2d[int],
-    efc_jtdaj_adr_in: wp.array2d[int],
-    efc_jtdaj_nblock_in: wp.array[int],
-    efc_J_rownnz_in: wp.array2d[int],
-    efc_J_rowadr_in: wp.array2d[int],
-    efc_J_colind_in: wp.array3d[int],
-    efc_J_in: wp.array3d[float],
-    efc_D_in: wp.array2d[float],
-    efc_state_in: wp.array2d[int],
-    # In:
-    ctx_Jaref_in: wp.array2d[float],
-    ctx_done_in: wp.array[bool],
-    refactor_count_in: wp.array[int],
-    groups_per_world: int,
-    scale: float,
-    # Out:
-    ctx_h_out: wp.array3d[float],
-  ):
-    worldid, slot, lane = wp.tid()
-    if ctx_done_in[worldid]:
-      return
-    if wp.static(SKIP_UNCHANGED):
-      if refactor_count_in[worldid] == 0:
-        return
-    lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
-    for blockid in range(slot, efc_jtdaj_nblock_in[worldid], groups_per_world):
-      head_row = efc_jtdaj_adr_in[worldid, blockid]
-      if efc_state_in[worldid, head_row] != types.ConstraintState.CONE.value:
-        continue
-      head_adr = efc_J_rowadr_in[worldid, head_row]
-      support = efc_J_rownnz_in[worldid, head_row]
-      conid = efc_id_in[worldid, head_row]
-      if wp.static(MAX_CONDIM == 3):
-        condim = int(3)
-      else:
-        condim = contact_dim_in[conid]
-      # the rows of a contact are stored one after the other over the same columns
-      rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
-      for dim in range(1, wp.static(MAX_CONDIM)):
-        rowadr[dim] = head_adr + dim * support
-      terms = curvature_terms(
-        opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], ctx_Jaref_in, worldid, head_row, condim
-      )
-      n_entries = support * (support + 1) // 2
-      for entry in range(lane, n_entries, lanes):
-        block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
-        block_row = entry - block_col * (block_col + 1) // 2
-        dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
-        dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
-        if wp.static(PERMUTED):
-          dof_row = h_perm[dof_row]
-          dof_col = h_perm[dof_col]
-        hval = hessian_entry(efc_J_in, terms, rowadr, worldid, block_row, block_col, condim)
-        wp.atomic_add(ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval)
-
-  return kernel
-
-
-def _add_cone_contacts_h(
-  m: types.Model, d: types.Data, ctx: SolverContext, refactor: wp.array, skip_unchanged: bool, scale: float
-):
-  """Adds (scale 1) or removes (scale -1) the curvature of the cone contacts in ctx.h."""
-  permuted = _use_h_perm(m)
+def _add_cone_contacts_h(m: types.Model, d: types.Data, ctx: SolverContext, negate: bool):
+  """Adds the curvature of the contacts in the cone's middle zone to ctx.h, or takes it out."""
   max_condim = max(3, int(m.nmaxcondim))
-  kernel = _add_cone_contacts_sparse(max_condim, skip_unchanged, permuted)
+  threads_per_group = 1 if wp.get_device().is_cpu else JTDAJ_THREADS_PER_GROUP
+  permuted = _use_h_perm(m)
+  kernel = JTDACJ_sparse(types.ConeType.ELLIPTIC, max_condim, threads_per_group, 0, 0, False, permuted, False, True, negate)
   groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
   if m.opt.deterministic & types.DeterminismType.ATOMICS:
     support = m.max_efc_J_rownnz
-    entries_per_lane = ceil((support * (support + 1) // 2) / JTDAJ_THREADS_PER_GROUP)
-    max_records = ceil(d.njmax / groups_per_world) * entries_per_lane
-    kernel = _add_cone_contacts_sparse(max_condim, skip_unchanged, permuted, max_records, True)
+    max_records = ceil(d.njmax / groups_per_world) * ceil((support * (support + 1) // 2) / threads_per_group)
+    kernel = JTDACJ_sparse(
+      types.ConeType.ELLIPTIC, max_condim, threads_per_group, 0, max_records, False, permuted, True, True, negate
+    )
   wp.launch(
     kernel,
-    dim=(d.nworld, groups_per_world, JTDAJ_THREADS_PER_GROUP),
+    dim=(d.nworld, groups_per_world, threads_per_group),
     inputs=[
       m.opt.impratio_invsqrt,
       m.h_perm,
@@ -9172,6 +9102,7 @@ def _add_cone_contacts_h(
       d.contact.dim,
       d.efc.id,
       d.efc.jtdaj_adr,
+      d.efc.jtdaj_nrow,
       d.efc.jtdaj_nblock,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
@@ -9179,13 +9110,14 @@ def _add_cone_contacts_h(
       d.efc.J,
       d.efc.D,
       d.efc.state,
+      None,
+      None,
       ctx.Jaref,
       ctx.done,
-      refactor,
       groups_per_world,
-      scale,
     ],
     outputs=[ctx.h],
+    block_dim=threads_per_group,
   )
 
 
@@ -9203,10 +9135,10 @@ def _newton_direction_elliptic(
     return
   # the blocked factorizations read h and write hfactor: the cone contacts are added to h for the
   # factorization and taken out again; a contact in the cone's middle zone counts as a state change
+  _add_cone_contacts_h(m, d, ctx, False)
   refactor = ctx.state_changed_count if skip_unchanged else d.nefc
-  _add_cone_contacts_h(m, d, ctx, refactor, skip_unchanged, 1.0)
   _cholesky_factorize_solve(m, d, ctx, skip_unchanged, skip_noflip, sym_stream, quad_changed=refactor)
-  _add_cone_contacts_h(m, d, ctx, refactor, skip_unchanged, -1.0)
+  _add_cone_contacts_h(m, d, ctx, True)
 
 
 def _update_mgrad_cg(m: types.Model, d: types.Data, ctx: SolverContext):
