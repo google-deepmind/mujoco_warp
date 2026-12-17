@@ -12,65 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Analytic backward for the discrete step of stock 3D flex elasticity.
+"""Analytic backward for the discrete step on stock 3D flexes and flex edge equalities.
 
-The discrete step with optional flex edge equalities (EqType.FLEX) solves, per world,
+The discrete step solves, per world,
 
-  A(q) a - b(q, v) - J(q)^T f(q, v, a) = 0,  v' = v + h a,  q' = q + h v'
+  A(q) * a - b(q, v) - J(q)' * f(q, v, a) = 0,  v+ = v + h * a,  q+ = q + h * v+
 
-with the effective metric A = M + h^2 K(q) + h max(0, d) D_f(q) and b = f_spring(q) + f_damper(q, v)
-+ qfrc_applied + J_body^T xfrc_applied + const - h K(q) v, where d is flex_damping, (K, D_f) are
-the cached stretch Hessian for 3D elements (passive.flex_hessian), and (J, f) are the regularized
-edge equality forces of constraint.make_constraint / regularize_constraint. The reverse solves the
-symmetric adjoint system H lam = adj_a in step_backward (using the forward's solver:
-matrix-free PCG/CG or Newton Cholesky) and accumulates
-adj_theta = lam^T (db/dtheta - dA/dtheta a + d(J^T f)/dtheta) in _accumulate_flex_vjp by
-differentiating one scalar per 3D element and per active edge equality. For 3D stretch, H is not
-the force Jacobian: the default law clamps the tension in H only, and 3D stable Neo-Hookean (SNH)
-elements project H to the PSD cone.
+with the effective metric A = M + h^2 * K(q) + h * max(0, d) * D(q), where d is flex_damping,
+K and D are the stretch Hessian of passive.flex_hessian, and J' * f are the regularized flex
+edge equality forces. backward/forward.py reverses the integrator and solves H * lam = adj_a;
+flex_backward then contracts lam with the parameter and state derivatives of b - A * a + J' * f
+by differentiating one scalar per element and per active edge equality.
 
-Only models whose every moving DOF belongs to a rooted 3-slider body are admitted, so the mass
-matrix, gravity and vertex/body translational Jacobians do not depend on qpos.
+Every moving DOF must belong to a rooted 3-slider body, so the mass matrix, gravity and vertex
+Jacobians do not depend on qpos.
 
-Limits:
-  - The 3D tension clamp, 3D PSD projection, and the max(0, flex_damping) clamp of the damping
-    metric (passive / derivative; the explicit damper force is applied for any kD != 0) make the
-    step map piecewise smooth. The reverse differentiates the exact branch the forward takes at the
-    evaluation point and returns a one-sided derivative on a boundary; specifically, at
-    flex_damping == 0, both the default law and SNH return the inward right-hand derivative D_+
-    for flex_damping while leaving state and non-damping parameter gradients at 0 unaffected.
-  - Negative and non-finite flex_damping entries are rejected when first recorded and on every
-    eager recorded step while flex_damping requires a gradient (not during CUDA graph capture or
-    replay); in-place edits with flex_damping.requires_grad=False are not re-checked.
-  - The position derivative of the SNH projection uses the analytic eigensystem of
-    passive.snh_project, which is exact only when the element metric is isotropic, flexedge_length0
-    is a uniform scale of the rest edge lengths implied by flex_vert0 and flex_size, and the volume
-    factor flex_stiffness[..., 23] equals 1 / det(rest0, rest1, rest2). Thus flexedge_length0 is
-    freely differentiable per edge on default-law flexes and EqType.FLEX equalities, and on SNH
-    flexes only along a uniform scale of the rest shape (per-edge edits make the projected Hessian
-    anisotropic and discontinuous at repeated singular values, including the rest state).
-    Anisotropic SNH metrics, non-uniform SNH rest lengths, mismatched k23 volume factors,
-    non-finite entries, flexes mixing the two laws, and SNH elements enabled after put_model are
-    rejected when first recorded, and on every eager recorded step while flex_stiffness requires a
-    gradient (on any model) or flexedge_length0 requires a gradient on an SNH model (not during
-    CUDA graph capture or replay). In-place edits outside those cases are not re-checked.
-  - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits,
-    gravity compensation, or opt.timestep written in place after the first recorded step are not
-    re-checked and give wrong gradients. Replace the array (or the Model) instead.
-  - Accuracy follows the forward: float32 and iterative solves (eff_solve / CG) stopped at their
-    respective tolerances, so gradients degrade with the stiffness to mass ratio like the step does.
-  - With opt.run_qacc_smooth=True (DISCRETE defaults to False) and SolverType.NEWTON, worlds with
-    no active equality rows (nefc == 0) solve the forward via iteration-capped PCG (eff_solve) while
-    the backward linear solve is direct Newton Cholesky (when d.njmax > 0). Gradients are then
-    accurate only once opt.iterations converges the forward (forward OverflowType.ITERATIONS
-    clear); with opt.run_qacc_smooth=False both forward and backward use direct Newton Cholesky.
-  - During CUDA graph capture diff skips step_supported, so a model captured cold without an eager
-    recorded step is not checked by the model, stiffness, or damping gate.
-  - Backward scratch buffers and solver workspaces are allocated inline on device.
+Notes:
+  - H is not the force Jacobian: the default law clamps the tension in H only, and stable
+    Neo-Hookean (SNH) elements project H to the PSD cone. The reverse differentiates the branch
+    the forward takes and returns a one-sided derivative on a boundary; at flex_damping == 0
+    that is the right-hand derivative.
+  - The SNH projection is differentiated through its analytic eigensystem, which requires an
+    isotropic element metric, flexedge_length0 equal to a uniform scale of the flex_vert0 /
+    flex_size rest edges, and flex_stiffness[..., 23] == 1 / det(rest0, rest1, rest2).
+    step_supported rejects other SNH models; flexedge_length0 is freely differentiable per edge
+    on default-law flexes and edge equalities.
+  - Accuracy follows the forward: float32 with iterative solves stopped at their tolerances.
+  - diff skips step_supported during CUDA graph capture.
 """
 
 import dataclasses
-import weakref
 
 import numpy as np
 import warp as wp
@@ -80,18 +51,15 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
-from mujoco_warp._src.backward import io as backward_io
-from mujoco_warp._src.backward import math as math_bwd
+from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import MJ_MAXIMP
-from mujoco_warp._src.types import MJ_MINIMP
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import EqType
-from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import OverflowType
@@ -101,6 +69,7 @@ from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import mat66
 from mujoco_warp._src.types import vec5
 from mujoco_warp._src.types import vec6
+from mujoco_warp._src.types import vec9
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
@@ -113,62 +82,21 @@ _SOLVE_REFINEMENTS = 1
 _PCG_CONV_TOL_FLOOR = 1.0e-4
 # Eigen-directions of an element Hessian: three stretch modes and three symmetric and skew pairs.
 _SNH_MODES = 9
-# Relative residual of the isotropic fit above which an SNH element metric is rejected. The qpos
-# gradient error measured against MuJoCo C is about 0.3 times the largest residual, on uniform
-# grids and on a sliver-heavy tetrahedral mesh alike. A compiled isotropic material is at 1e-8 on
-# a regular grid, but float32 storage of flex_stiffness and flex_vert0 alone reaches 4e-5 on
-# millimetre elements in a decimetre bounding box, so the tolerance sits above that.
+# Relative tolerances of the SNH gate, above the float32 noise of compiled flex_stiffness,
+# flex_vert0 and flexedge_length0: residual of the isotropic fit of the element metric, residual of
+# squared rest lengths against a uniform scale of the rest edges, and
+# |k23 * det(rest0, rest1, rest2) - 1|.
 _SNH_ISOTROPY_TOL = 1.0e-4
-# Relative residual of squared rest lengths l0^2 against a uniform scale c^2 * ||r_e||^2 of the
-# flex_vert0 / flex_size rest edges above which an SNH flex is rejected. Float32 compilation noise
-# is <= 3.5e-7 on ordinary meshes (<= 3.0e-5 even on a 0.1 mm tet in a 10 cm offset box), while
-# per-edge perturbation causes ~0.8x qpos gradient error per step (~2x over 20 steps). At 1e-4
-# (<= 5e-5 length error), ordinary and 1e-3-ratio offset meshes pass and admitted error stays near
-# float32 solver noise; only extreme offset slivers losing >3 digits in float32 flex_vert0
-# subtraction (where the forward's own rest edges already degrade) can exceed this tolerance.
 _SNH_LENGTH0_TOL = 1.0e-4
-# Relative mismatch |k23 * det(rest0, rest1, rest2) - 1| above which an SNH element is rejected.
-# Float32 compilation noise is <= 7.9e-7 on ordinary meshes (<= 8.1e-5 on a 0.1 mm tet in a 10 cm
-# offset box), while perturbing k23 causes ~4.5x Hessian mismatch (4.5e-2 at 1%). At 1e-4, ordinary
-# and 1e-3-ratio offset meshes pass while 1% k23 edits are 100x over threshold; extreme offset
-# slivers with >3 digits of float32 cancellation in flex_vert0 can exceed this tolerance.
 _SNH_VOLUME_TOL = 1.0e-4
 
-_PARAMETER_FIELDS = (
-  "flex_stiffness",
-  "flex_damping",
-  "flexedge_length0",
-  "eq_solref",
-  "eq_solimp",
-)
-_STEP_IN_FIELDS = ("qpos", "qvel")
-_STEP_OUT_FIELDS = ("qpos", "qvel", "qacc")
-_USER_FIELDS = ("qfrc_applied", "xfrc_applied")
-_KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
-
-STEP_IN_FIELDS = _STEP_IN_FIELDS + _USER_FIELDS
-STEP_OUT_FIELDS = _STEP_OUT_FIELDS + _USER_FIELDS + _KINEMATICS_OUT_FIELDS
-STEP_MODEL_FIELDS = _PARAMETER_FIELDS
-
-_vec6d = wp.types.vector(length=6, dtype=wp.float64)
-_vec9 = wp.types.vector(length=9, dtype=float)
-_mat66d = wp.types.matrix(shape=(6, 6), dtype=wp.float64)
-
-
-@wp.func
-def _rows4(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> mat43:
-  return mat43(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2])
-
-
-@wp.func
-def _rows6(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, e: wp.vec3, f: wp.vec3) -> mat63:
-  return mat63(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2], e[0], e[1], e[2], f[0], f[1], f[2])
+STEP_MODEL_FIELDS = ("flex_stiffness", "flex_damping", "flexedge_length0", "eq_solref", "eq_solimp")
 
 
 @wp.func
 def _edges(v: mat43) -> mat63:
   """Edge differences of per-vertex vectors, in passive.stretch_edge_endpoints(3) order."""
-  return _rows6(v[0] - v[1], v[1] - v[2], v[2] - v[0], v[2] - v[3], v[0] - v[3], v[1] - v[3])
+  return wp.matrix_from_rows(v[0] - v[1], v[1] - v[2], v[2] - v[0], v[2] - v[3], v[0] - v[3], v[1] - v[3])
 
 
 @wp.func
@@ -176,33 +104,6 @@ def _edge_dot(a: mat63, b: mat63) -> vec6:
   return vec6(
     wp.dot(a[0], b[0]), wp.dot(a[1], b[1]), wp.dot(a[2], b[2]), wp.dot(a[3], b[3]), wp.dot(a[4], b[4]), wp.dot(a[5], b[5])
   )
-
-
-@wp.func
-def _col_prod(r: mat63, i: int, j: int) -> vec6:
-  return vec6(r[0, i] * r[0, j], r[1, i] * r[1, j], r[2, i] * r[2, j], r[3, i] * r[3, j], r[4, i] * r[4, j], r[5, i] * r[5, j])
-
-
-@wp.func
-def _max0(v: vec6) -> vec6:
-  return vec6(wp.max(v[0], 0.0), wp.max(v[1], 0.0), wp.max(v[2], 0.0), wp.max(v[3], 0.0), wp.max(v[4], 0.0), wp.max(v[5], 0.0))
-
-
-@wp.func
-def _max_minval(v: vec6) -> vec6:
-  return vec6(
-    wp.max(v[0], MJ_MINVAL),
-    wp.max(v[1], MJ_MINVAL),
-    wp.max(v[2], MJ_MINVAL),
-    wp.max(v[3], MJ_MINVAL),
-    wp.max(v[4], MJ_MINVAL),
-    wp.max(v[5], MJ_MINVAL),
-  )
-
-
-@wp.func
-def _max0(v: wp.vec3) -> wp.vec3:
-  return wp.vec3(wp.max(v[0], 0.0), wp.max(v[1], 0.0), wp.max(v[2], 0.0))
 
 
 @wp.func
@@ -251,7 +152,7 @@ def _det3(a: wp.vec3, b: wp.vec3, c: wp.vec3) -> float:
 
 @wp.func
 def _snh_cubic_jvp(s: vec6, w: vec6, gamma: float) -> vec6:
-  """Derivative of passive.snh_cubic along w, the column action of passive._snh_cubic_metric."""
+  """Derivative of passive._snh_cubic along w, the column action of passive._snh_cubic_metric."""
   a = s[0]
   b = s[2]
   c = s[4]
@@ -283,7 +184,7 @@ def _snh_cubic_jvp(s: vec6, w: vec6, gamma: float) -> vec6:
 
 @wp.func
 def _snh_tension(metric: mat66, s: vec6, gamma: float) -> vec6:
-  return passive.snh_cubic(metric * s, s, gamma)
+  return passive._snh_cubic(metric * s, s, gamma)
 
 
 @wp.func
@@ -317,14 +218,6 @@ def _vol_d2(g: mat63, da: mat63, db: mat63) -> float:
 
 
 @wp.func
-def _snh_force_dot(metric: mat66, gamma: float, k22: float, k23: float, g: mat63, s: vec6, da: mat63) -> float:
-  """Contracts the SNH spring force of passive._flex_elasticity with vertex vectors."""
-  tension = _snh_tension(metric, s, gamma)
-  volume = k23 * _det3(-g[0], g[2], -g[4])
-  return -wp.dot(tension, _edge_dot(g, da)) - 2.0 * k22 * (volume - 1.0) * k23 * _vol_d1(g, da)
-
-
-@wp.func
 def _snh_energy_d2(metric: mat66, gamma: float, k22: float, k23: float, g: mat63, s: vec6, da: mat63, db: mat63) -> float:
   """Second directional derivative of the SNH energy, i.e. minus the spring force Jacobian."""
   tension = _snh_tension(metric, s, gamma)
@@ -346,9 +239,9 @@ def _snh_spectrum(
   r holds the rest edges in the frame of the right singular vectors.
   """
   tension = _snh_tension(metric, s, gamma)
-  sq0 = _col_prod(r, 0, 0)
-  sq1 = _col_prod(r, 1, 1)
-  sq2 = _col_prod(r, 2, 2)
+  sq0 = wp.cw_mul(r[:, 0], r[:, 0])
+  sq1 = wp.cw_mul(r[:, 1], r[:, 1])
+  sq2 = wp.cw_mul(r[:, 2], r[:, 2])
   prod0 = _snh_metric_mul(metric, s, gamma, sq0)
   prod1 = _snh_metric_mul(metric, s, gamma, sq1)
   prod2 = _snh_metric_mul(metric, s, gamma, sq2)
@@ -366,9 +259,9 @@ def _snh_spectrum(
   a12 = 2.0 * sigma[1] * sigma[2] * wp.dot(sq1, prod2) + volume_stiffness * cof[1] * cof[2] + pressure * sigma[0]
   stretch = wp.mat33(a00, a01, a02, a01, a11, a12, a02, a12, a22)
 
-  dir01 = _col_prod(r, 0, 1)
-  dir02 = _col_prod(r, 0, 2)
-  dir12 = _col_prod(r, 1, 2)
+  dir01 = wp.cw_mul(r[:, 0], r[:, 1])
+  dir02 = wp.cw_mul(r[:, 0], r[:, 2])
+  dir12 = wp.cw_mul(r[:, 1], r[:, 2])
   mat01 = wp.dot(dir01, _snh_metric_mul(metric, s, gamma, dir01))
   mat02 = wp.dot(dir02, _snh_metric_mul(metric, s, gamma, dir02))
   mat12 = wp.dot(dir12, _snh_metric_mul(metric, s, gamma, dir12))
@@ -399,7 +292,7 @@ def _snh_projected_form(stretch: wp.mat33, symmetric: wp.vec3, skew: wp.vec3, a:
   """Bilinear form of passive.snh_projected_block summed over an element.
 
   a and b are the two vertex fields mapped to deformation gradient increments and rotated to the
-  singular frame, U^T (sum_i a_i grad_i^T) V.
+  singular frame, U' * (sum_i a_i * grad_i') * V.
   """
   val = wp.dot(wp.vec3(a[0, 0], a[1, 1], a[2, 2]), stretch * wp.vec3(b[0, 0], b[1, 1], b[2, 2]))
   val += 0.5 * symmetric[0] * (a[0, 1] + a[1, 0]) * (b[0, 1] + b[1, 0])
@@ -432,9 +325,9 @@ def _clamp_gap(a: float, b: float) -> float:
 @wp.func
 def _psd_clamp(A: wp.mat33) -> wp.mat33:
   """PSD projection of the stretch block, as in passive.snh_project."""
-  if passive.snh_positive3(A):
+  if passive._snh_positive3(A):
     return A
-  eig, Q = passive.snh_eigen3(A)
+  eig, Q = passive._snh_eigen3(A)
   D = wp.mat33(wp.max(eig[0], 0.0), 0.0, 0.0, 0.0, wp.max(eig[1], 0.0), 0.0, 0.0, 0.0, wp.max(eig[2], 0.0))
   return Q * D * wp.transpose(Q)
 
@@ -443,10 +336,10 @@ def _psd_clamp(A: wp.mat33) -> wp.mat33:
 def _adj_psd_clamp(A: wp.mat33, ret_bar: wp.mat33):
   # Daleckii-Krein: the reverse of a spectral function scales the eigenbasis cotangent by divided
   # differences, which stay bounded at repeated eigenvalues.
-  if passive.snh_positive3(A):
+  if passive._snh_positive3(A):
     wp.adjoint[A] += ret_bar
     return
-  eig, Q = passive.snh_eigen3(A)
+  eig, Q = passive._snh_eigen3(A)
   M = wp.transpose(Q) * ret_bar * Q
   for i in range(3):
     for j in range(3):
@@ -456,7 +349,7 @@ def _adj_psd_clamp(A: wp.mat33, ret_bar: wp.mat33):
 
 @wp.func
 def _svd_frozen(F: wp.mat33) -> tuple[wp.mat33, wp.vec3, wp.mat33]:
-  U, sigma, V = passive.snh_svd(F)
+  U, sigma, V = passive._snh_svd(F)
   return U, sigma, V
 
 
@@ -468,7 +361,7 @@ def _adj_svd_frozen(F: wp.mat33, u_bar: wp.mat33, sigma_bar: wp.vec3, v_bar: wp.
 
 @wp.func
 def _eigen_frozen(A: wp.mat33) -> tuple[wp.vec3, wp.mat33]:
-  eig, Q = passive.snh_eigen3(A)
+  eig, Q = passive._snh_eigen3(A)
   return eig, Q
 
 
@@ -501,8 +394,8 @@ def _mode(Q: wp.mat33, m: int) -> wp.mat33:
 
 
 @wp.func
-def _mode_coefficients(Q: wp.mat33, a: wp.mat33) -> _vec9:
-  return _vec9(
+def _mode_coefficients(Q: wp.mat33, a: wp.mat33) -> vec9:
+  return vec9(
     wp.ddot(_mode(Q, 0), a),
     wp.ddot(_mode(Q, 1), a),
     wp.ddot(_mode(Q, 2), a),
@@ -540,7 +433,7 @@ def _adj_spectrum_frozen(
 
 
 @wp.func
-def _clamp_directions(Q: wp.mat33, eig: _vec9, alpha: _vec9, beta: _vec9, m: int, nmode: int) -> tuple[wp.mat33, wp.mat33]:
+def _clamp_directions(Q: wp.mat33, eig: vec9, alpha: vec9, beta: vec9, m: int, nmode: int) -> tuple[wp.mat33, wp.mat33]:
   """Frozen directions paired with clamped mode m in the Daleckii-Krein sum."""
   left = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
   right = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -555,7 +448,7 @@ def _clamp_directions(Q: wp.mat33, eig: _vec9, alpha: _vec9, beta: _vec9, m: int
 
 @wp.func_grad(_clamp_directions)
 def _adj_clamp_directions(
-  Q: wp.mat33, eig: _vec9, alpha: _vec9, beta: _vec9, m: int, nmode: int, left_bar: wp.mat33, right_bar: wp.mat33
+  Q: wp.mat33, eig: vec9, alpha: vec9, beta: vec9, m: int, nmode: int, left_bar: wp.mat33, right_bar: wp.mat33
 ):
   # Held fixed.
   wp.adjoint[Q] += wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -565,7 +458,7 @@ def _adj_clamp_directions(
 def _mode_edges(U: wp.mat33, direction: wp.mat33, r: mat63) -> mat63:
   """Edge differences of the vertex displacement that realises a singular-frame direction."""
   P = U * direction
-  return _rows6(P * r[0], P * r[1], P * r[2], P * r[3], P * r[4], P * r[5])
+  return wp.matrix_from_rows(P * r[0], P * r[1], P * r[2], P * r[3], P * r[4], P * r[5])
 
 
 @wp.func
@@ -580,9 +473,9 @@ def _snh_clamp_correction(
   U: wp.mat33,
   r: mat63,
   Q: wp.mat33,
-  eig: _vec9,
-  alpha: _vec9,
-  beta: _vec9,
+  eig: vec9,
+  alpha: vec9,
+  beta: vec9,
   nmode: int,
 ) -> float:
   """Part of the energy Hessian removed by the PSD projection, with frozen eigen-directions.
@@ -614,7 +507,7 @@ def _phi_default(
   damping: float,
   timestep: float,
 ) -> float:
-  """lam^T (b - A a) of one element for the default (metric) law.
+  """Contraction lam' * (b - A * a) of one element for the default (metric) law.
 
   g, dv, dlam and dacc are the edge differences of vertex positions, velocities, the adjoint
   solution and the acceleration; s is the squared-length elongation.
@@ -625,16 +518,16 @@ def _phi_default(
   # damper of passive._flex_elasticity: elongation rate d * ldot * (2 l - h * ldot) per edge.
   # Using damping >= 0 gives the inward right-hand derivative D_+ at flex_damping == 0 while
   # keeping stretch_rate == 0 (leaving state and non-damping gradients at 0 unaffected).
-  stretch_rate = vec6(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+  stretch_rate = vec6(0.0)
   if damping >= 0.0 and timestep > 0.0:
     rate = wp.cw_mul(_edge_dot(g, dv), rate_mask)
     lsq = _edge_dot(g, g)
-    stretch_rate = damping * (2.0 * rate - timestep * wp.cw_div(wp.cw_mul(rate, rate), _max_minval(lsq)))
+    stretch_rate = damping * (2.0 * rate - timestep * wp.cw_div(wp.cw_mul(rate, rate), wp.max(lsq, vec6(MJ_MINVAL))))
   phi = -wp.dot(tension + metric * stretch_rate, glam)
 
   # effective metric and velocity shift share the Hessian of passive.stretch_stiffness_block
   du = (timestep * timestep + timestep * damping) * dacc + timestep * dv
-  phi -= 2.0 * wp.dot(glam, metric * _edge_dot(g, du)) + wp.dot(_max0(tension), _edge_dot(dlam, du))
+  phi -= 2.0 * wp.dot(glam, metric * _edge_dot(g, du)) + wp.dot(wp.max(tension, vec6(0.0)), _edge_dot(dlam, du))
   return phi
 
 
@@ -665,7 +558,7 @@ def _phi_snh(
   timestep: float,
   nmode: int,
 ) -> float:
-  """lam^T (b - A a) of one stable Neo-Hookean element.
+  """Contraction lam' * (b - A * a) of one stable Neo-Hookean element.
 
   Arguments suffixed _c are copies held fixed by the reverse.
 
@@ -678,7 +571,9 @@ def _phi_snh(
   # spring force, live in position, rest length and stiffness
   g = _edges(x)
   s = _edge_dot(g, g) - len0sq
-  phi = _snh_force_dot(metric, gamma, k22, k23, g, s, dlam)
+  tension = _snh_tension(metric, s, gamma)
+  volume = k23 * _det3(-g[0], g[2], -g[4])
+  phi = -wp.dot(tension, _edge_dot(g, dlam)) - 2.0 * k22 * (volume - 1.0) * k23 * _vol_d1(g, dlam)
 
   # frozen singular frame of the deformation gradient
   g_c = _edges(x_c)
@@ -689,7 +584,7 @@ def _phi_snh(
   U, sigma_c, V = _svd_frozen(_grad_increment(g_c, grad0_c, grad1_c, grad2_c))
   UT = wp.transpose(U)
   VT = wp.transpose(V)
-  r = _edges(_rows4(wp.vec3(0.0, 0.0, 0.0), VT * rest0, VT * rest1, VT * rest2))
+  r = _edges(wp.matrix_from_rows(wp.vec3(0.0, 0.0, 0.0), VT * rest0, VT * rest1, VT * rest2))
 
   # projected Hessian form at the frozen position: effective metric, shift, and Rayleigh damper.
   # The deformation gradient is linear in k23, so the singular values scale and the frame is fixed.
@@ -703,7 +598,7 @@ def _phi_snh(
   stretch, symmetric, skew = _snh_spectrum(metric, gamma, k22, s_c, sigma_c * sigma_scale, r)
   lam_hat = UT * _grad_increment(dlam, grad0, grad1, grad2) * V
   u_hat = UT * _grad_increment(du, grad0, grad1, grad2) * V
-  phi -= _snh_projected_form(_psd_clamp(stretch), _max0(symmetric), _max0(skew), lam_hat, u_hat)
+  phi -= _snh_projected_form(_psd_clamp(stretch), wp.max(symmetric, wp.vec3(0.0)), wp.max(skew, wp.vec3(0.0)), lam_hat, u_hat)
 
   # position derivative of the same form: unprojected energy Hessian minus the clamped part
   damping_rayleigh_c = damping_c if timestep > 0.0 else 0.0
@@ -713,7 +608,7 @@ def _phi_snh(
   phi -= _snh_energy_d2(metric_c, gamma_c, k22_c, k23_c, g, s_pos, dlam, du_c)
   stretch_c, symmetric_c, skew_c = _spectrum_frozen(metric_c, gamma_c, k22_c, s_c_frozen, sigma_c, r)
   clamped = (
-    not passive.snh_positive3(stretch_c)
+    not passive._snh_positive3(stretch_c)
     or symmetric_c[0] < 0.0
     or symmetric_c[1] < 0.0
     or symmetric_c[2] < 0.0
@@ -723,7 +618,7 @@ def _phi_snh(
   )
   if clamped:
     eig3, Q = _eigen_frozen(stretch_c)
-    eig = _vec9(eig3[0], eig3[1], eig3[2], symmetric_c[0], symmetric_c[1], symmetric_c[2], skew_c[0], skew_c[1], skew_c[2])
+    eig = vec9(eig3[0], eig3[1], eig3[2], symmetric_c[0], symmetric_c[1], symmetric_c[2], skew_c[0], skew_c[1], skew_c[2])
     alpha = _mode_coefficients(Q, UT * _grad_increment(dlam, grad0_c, grad1_c, grad2_c) * V)
     beta = _mode_coefficients(Q, UT * _grad_increment(du_c, grad0_c, grad1_c, grad2_c) * V)
     phi += _snh_clamp_correction(metric_c, gamma_c, k22_c, k23_c, g, s_pos, U, r, Q, eig, alpha, beta, nmode)
@@ -749,33 +644,13 @@ def _elem_len0sq(
 
 
 @wp.func
-def _elem_rate_mask(
-  # Model:
-  flex_elemedge: wp.array[int],
-  flexedge_J_rownnz: wp.array[int],
-  # In:
-  edge_adr: int,
-  elemedge_adr: int,
-) -> vec6:
-  """One for edges whose velocity smooth._flex_edges computes, zero without an edge Jacobian."""
-  return vec6(
-    wp.where(flexedge_J_rownnz[edge_adr + flex_elemedge[elemedge_adr]] > 0, 1.0, 0.0),
-    wp.where(flexedge_J_rownnz[edge_adr + flex_elemedge[elemedge_adr + 1]] > 0, 1.0, 0.0),
-    wp.where(flexedge_J_rownnz[edge_adr + flex_elemedge[elemedge_adr + 2]] > 0, 1.0, 0.0),
-    wp.where(flexedge_J_rownnz[edge_adr + flex_elemedge[elemedge_adr + 3]] > 0, 1.0, 0.0),
-    wp.where(flexedge_J_rownnz[edge_adr + flex_elemedge[elemedge_adr + 4]] > 0, 1.0, 0.0),
-    wp.where(flexedge_J_rownnz[edge_adr + flex_elemedge[elemedge_adr + 5]] > 0, 1.0, 0.0),
-  )
-
-
-@wp.func
 def _elem_rows(
   # In:
   vec: wp.array2d[wp.vec3],
   worldid: int,
   verts: wp.vec4i,
 ) -> mat43:
-  return _rows4(vec[worldid, verts[0]], vec[worldid, verts[1]], vec[worldid, verts[2]], vec[worldid, verts[3]])
+  return wp.matrix_from_rows(vec[worldid, verts[0]], vec[worldid, verts[1]], vec[worldid, verts[2]], vec[worldid, verts[3]])
 
 
 # The element kernels are separate modules: a model compiles only the law it uses.
@@ -839,12 +714,18 @@ def _flex3d_phi_default(deterministic: bool = False):
     edge_adr = flex_edgeadr[f]
     elemedge_adr = flex_elemedgeadr[f] + local_elemid * 6
 
+    # smooth._flex_edges computes a velocity only for edges with an edge Jacobian.
+    rate_mask = vec6(0.0)
+    for i in range(6):
+      if flexedge_J_rownnz[edge_adr + flex_elemedge[elemedge_adr + i]] > 0:
+        rate_mask[i] = 1.0
+
     g = _edges(_elem_rows(vert_pos, worldid, verts))
     phi_out[worldid, elemid] = _phi_default(
       _metric6(flex_stiffness, stiffness_adr),
       g,
       _edge_dot(g, g) - _elem_len0sq(flex_elemedge, flexedge_length0, edge_adr, elemedge_adr),
-      _elem_rate_mask(flex_elemedge, flexedge_J_rownnz, edge_adr, elemedge_adr),
+      rate_mask,
       _edges(_elem_rows(vert_vel, worldid, verts)),
       _edges(_elem_rows(vert_lam, worldid, verts)),
       _edges(_elem_rows(vert_acc, worldid, verts)),
@@ -954,63 +835,6 @@ def _flex3d_phi_snh(deterministic: bool = False):
   return kernel
 
 
-@wp.func
-def _eq_kbimp(
-  # In:
-  solref: wp.vec2,
-  solimp: vec5,
-  pos_imp: float,
-) -> wp.vec3:
-  """Constraint (k, b, imp) matching constraint._contact_kbimp for discrete equality rows.
-
-  Evaluates the smooth interpolation at dmin == dmax (when width > MJ_MINVAL) rather than the
-  0.5 * (dmin + dmax) fast path so derivatives with respect to (dmin, dmax) match MuJoCo C, while
-  matching constraint._contact_kbimp's clamp to dmax when dmin > dmax and power > 1.
-  """
-  timeconst = solref[0]
-  dampratio = solref[1]
-  dmin = wp.clamp(solimp[0], MJ_MINIMP, MJ_MAXIMP)
-  dmax = wp.clamp(solimp[1], MJ_MINIMP, MJ_MAXIMP)
-  width_raw = solimp[2]
-  width = wp.max(MJ_MINVAL, width_raw)
-  mid = wp.clamp(solimp[3], MJ_MINIMP, MJ_MAXIMP)
-  power = wp.max(1.0, solimp[4])
-
-  dmax_sq = dmax * dmax
-  if solref[0] <= 0.0:
-    k = -solref[0] / wp.max(MJ_MINVAL, dmax_sq)
-  else:
-    k = 1.0 / wp.max(MJ_MINVAL, dmax_sq * timeconst * timeconst * dampratio * dampratio)
-  if solref[1] <= 0.0:
-    b = -solref[1] / wp.max(MJ_MINVAL, dmax)
-  else:
-    b = 2.0 / wp.max(MJ_MINVAL, dmax * timeconst)
-
-  imp_x = wp.abs(pos_imp) / width
-  if width_raw <= MJ_MINVAL:
-    imp = 0.5 * (dmin + dmax)
-  elif imp_x <= 0.0:
-    imp = dmin
-  elif imp_x >= 1.0:
-    imp = dmax
-  elif power == 1.0:
-    imp = dmin + imp_x * (dmax - dmin)
-  elif imp_x <= mid:
-    imp_y = (1.0 / wp.pow(mid, power - 1.0)) * wp.pow(imp_x, power)
-    if dmin > dmax:
-      imp = dmax
-    else:
-      imp = dmin + imp_y * (dmax - dmin)
-  else:
-    imp_y = 1.0 - (1.0 / wp.pow(1.0 - mid, power - 1.0)) * wp.pow(1.0 - imp_x, power)
-    if dmin > dmax:
-      imp = dmax
-    else:
-      imp = dmin + imp_y * (dmax - dmin)
-
-  return wp.vec3(k, b, imp)
-
-
 @cache_kernel
 def _flex_eq_phi(deterministic: bool = False):
   module_options = {"enable_backward": True}
@@ -1074,7 +898,7 @@ def _flex_eq_phi(deterministic: bool = False):
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
     solref = eq_solref[worldid % eq_solref.shape[0], eqid]
     solimp = eq_solimp[worldid % eq_solimp.shape[0], eqid]
-    kbimp = _eq_kbimp(solref, solimp, pos)
+    kbimp = constraint._contact_kbimp(0, timestep, solref, solimp, pos, True)
     k = kbimp[0]
     b = kbimp[1]
     imp = kbimp[2]
@@ -1090,174 +914,6 @@ def _flex_eq_phi(deterministic: bool = False):
     phi_out[worldid, eqflexid, edgeid] = -j_lam * D * (j_acc - aref)
 
   return kernel
-
-
-@wp.kernel(enable_backward=False)
-def _integrator_vjp(
-  # Model:
-  opt_timestep: wp.array[float],
-  # Data in:
-  qpos_in: wp.array2d[float],
-  qvel_in: wp.array2d[float],
-  qacc_in: wp.array2d[float],
-  # In:
-  adj_qpos_next: wp.array2d[float],
-  adj_qvel_next: wp.array2d[float],
-  adj_qacc_next: wp.array2d[float],
-  # Out:
-  adj_qvel_out: wp.array2d[float],
-  adj_qacc_out: wp.array2d[float],
-  nonfinite_out: wp.array[int],
-):
-  worldid, dofid = wp.tid()
-  timestep = opt_timestep[worldid % opt_timestep.shape[0]]
-  # v' = v + h a, q' = q + h v' for slide joints
-  qpos_bar = float(0.0)
-  if adj_qpos_next:
-    qpos_bar = adj_qpos_next[worldid, dofid]
-  qvel_bar = float(0.0)
-  if adj_qvel_next:
-    qvel_bar = adj_qvel_next[worldid, dofid]
-  qacc_bar = float(0.0)
-  if adj_qacc_next:
-    qacc_bar = adj_qacc_next[worldid, dofid]
-  vel_bar = qvel_bar + timestep * qpos_bar
-  a_bar = timestep * vel_bar + qacc_bar
-  adj_qvel_out[worldid, dofid] = vel_bar
-  adj_qacc_out[worldid, dofid] = a_bar
-  if not (
-    wp.isfinite(qpos_in[worldid, dofid])
-    and wp.isfinite(qvel_in[worldid, dofid])
-    and wp.isfinite(qacc_in[worldid, dofid])
-    and wp.isfinite(a_bar)
-  ):
-    wp.atomic_max(nonfinite_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
-
-
-@wp.kernel(enable_backward=False)
-def _write_input_adjoints(
-  # In:
-  adj_qpos_next: wp.array2d[float],
-  adj_qvel: wp.array2d[float],
-  res_qpos: wp.array2d[float],
-  res_qvel: wp.array2d[float],
-  nonfinite: wp.array[int],
-  # Out:
-  adj_qpos_out: wp.array2d[float],
-  adj_qvel_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  bad = nonfinite[worldid] != 0
-  if adj_qpos_out:
-    if bad:
-      adj_qpos_out[worldid, dofid] = wp.nan
-    else:
-      qpos_bar = res_qpos[worldid, dofid]
-      if adj_qpos_next:
-        qpos_bar += adj_qpos_next[worldid, dofid]
-      adj_qpos_out[worldid, dofid] += qpos_bar
-  if adj_qvel_out:
-    if bad:
-      adj_qvel_out[worldid, dofid] = wp.nan
-    else:
-      adj_qvel_out[worldid, dofid] += adj_qvel[worldid, dofid] + res_qvel[worldid, dofid]
-
-
-@wp.kernel(enable_backward=False)
-def _slide_kinematics_vjp(
-  # Model:
-  nsite: int,
-  jnt_qposadr: wp.array[int],
-  jnt_bodyid: wp.array[int],
-  site_bodyid: wp.array[int],
-  body_subtreenum: wp.array[int],
-  # Data in:
-  xaxis_in: wp.array2d[wp.vec3],
-  # In:
-  adj_xpos: wp.array2d[wp.vec3],
-  adj_site_xpos: wp.array2d[wp.vec3],
-  # Out:
-  res_qpos_out: wp.array2d[float],
-):
-  """Maps body and site position cotangents to slide-joint qpos cotangents."""
-  worldid, jntid = wp.tid()
-  bodyid = jnt_bodyid[jntid]
-  subtree_end = bodyid + body_subtreenum[bodyid]
-  force = wp.vec3(0.0)
-  if adj_xpos:
-    for child in range(bodyid, subtree_end):
-      force += adj_xpos[worldid, child]
-  if adj_site_xpos:
-    for siteid in range(nsite):
-      sb = site_bodyid[siteid]
-      if sb >= bodyid and sb < subtree_end:
-        force += adj_site_xpos[worldid, siteid]
-  res_qpos_out[worldid, jnt_qposadr[jntid]] += wp.dot(force, xaxis_in[worldid, jntid])
-
-
-@wp.kernel(enable_backward=False)
-def _slide_xfrc_vjp(
-  # Model:
-  body_weldid: wp.array[int],
-  body_dofnum: wp.array[int],
-  body_dofadr: wp.array[int],
-  # Data in:
-  cdof_in: wp.array2d[wp.spatial_vector],
-  # In:
-  lam: wp.array2d[float],
-  # Out:
-  adj_xfrc_applied_out: wp.array2d[wp.spatial_vector],
-):
-  """Maps solve cotangent lam to body xfrc_applied cotangents for rooted 3-slider bodies."""
-  worldid, bodyid = wp.tid()
-  weldid = body_weldid[bodyid]
-  dofnum = body_dofnum[weldid]
-  if dofnum == 0:
-    return
-  dofadr = body_dofadr[weldid]
-  force = wp.vec3(0.0)
-  for k in range(dofnum):
-    force += lam[worldid, dofadr + k] * wp.spatial_bottom(cdof_in[worldid, dofadr + k])
-  # xfrc_applied stores force followed by torque, unlike motion-space spatial vectors.
-  adj_xfrc_applied_out[worldid, bodyid] += wp.spatial_vector(force, wp.vec3(0.0))
-
-
-@wp.kernel(enable_backward=False)
-def _sanitize_bwd_state(
-  # Model:
-  qpos0: wp.array2d[float],
-  # Data in:
-  qacc_in: wp.array2d[float],
-  # In:
-  nonfinite: wp.array[int],
-  # Data out:
-  qpos_out: wp.array2d[float],
-  qvel_out: wp.array2d[float],
-  qacc_out: wp.array2d[float],
-  # Out:
-  rhs_out: wp.array2d[float],
-):
-  """Resets cloned state and adjoint rhs of non-finite worlds in place; else copies qacc."""
-  worldid, dofid = wp.tid()
-  if nonfinite[worldid] != 0:
-    qpos_out[worldid, dofid] = qpos0[worldid % qpos0.shape[0], dofid]
-    qvel_out[worldid, dofid] = 0.0
-    qacc_out[worldid, dofid] = 0.0
-    rhs_out[worldid, dofid] = 0.0
-  else:
-    qacc_out[worldid, dofid] = qacc_in[worldid, dofid]
-
-
-@wp.kernel(enable_backward=False)
-def _fill_nonfinite_nan(
-  # In:
-  nonfinite: wp.array[int],
-  # Out:
-  vec_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  if nonfinite[worldid] != 0:
-    vec_out[worldid, dofid] = wp.nan
 
 
 @wp.kernel(enable_backward=False)
@@ -1630,22 +1286,6 @@ def _div_scale(
   vec_out[worldid, dofid] = vec_out[worldid, dofid] / s if s > 0.0 else 0.0
 
 
-@wp.kernel(enable_backward=False)
-def _copy_scaled(
-  # In:
-  vec: wp.array2d[float],
-  norms: wp.array[float],
-  # Out:
-  vec_out: wp.array2d[float],
-):
-  worldid, dofid = wp.tid()
-  norm = norms[worldid]
-  if not wp.isfinite(norm):
-    vec_out[worldid, dofid] = wp.nan
-  else:
-    vec_out[worldid, dofid] = norm * vec[worldid, dofid]
-
-
 @event_scope
 def _cg_constrained_solve(
   m: Model,
@@ -1654,12 +1294,12 @@ def _cg_constrained_solve(
   rhs: wp.array,
   overflow_out: wp.array | None = None,
 ):
-  """Solves (A + J^T D J) x = rhs matrix-free via the forward's CG solver.
+  """Solves (A + J' * D * J) * x = rhs matrix-free via the forward's CG solver.
 
   The right-hand side is normalised per world and scaled so both the initial preconditioned energy
-  0.5 * isc * b^T P^{-1} b and gradient norm isc * |b| are at least 1, preventing early termination
-  on stiff constraints or small cotangents without modifying solver tolerances or iterations. One
-  iterative refinement pass on the true residual recovers full float32 accuracy.
+  0.5 * isc * b' * inv(P) * b and gradient norm isc * |b| are at least 1, preventing early
+  termination on stiff constraints or small cotangents without modifying solver tolerances or
+  iterations. One iterative refinement pass on the true residual recovers full float32 accuracy.
   """
   nworld, nv = rhs.shape
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
@@ -1694,7 +1334,7 @@ def _cg_constrained_solve(
   d_bwd.overflow.zero_()
 
   def _cg_pass(b_unit: wp.array, b_norms: wp.array, x_out: wp.array):
-    if m.nefmK > 0 or m.nflexrodhinge > 0:
+    if m.nefmK > 0:
       derivative.eff_prec(m, d_bwd, z, b_unit, x_scratch=solve_ld_scratch, tw_diag=tw_diag)
     else:
       smooth.solve_LD(m, d_bwd, d_bwd.qHLD, d_bwd.qHDiagInv, z, b_unit, x_scratch=solve_ld_scratch)
@@ -1749,862 +1389,372 @@ def _cg_constrained_solve(
   wp.launch(_scale, dim=rhs.shape, inputs=[rhs_norms], outputs=[x])
 
 
-@event_scope
-def _newton_constrained_solve(
-  m: Model,
-  d_bwd: Data,
-  x: wp.array,
-  rhs: wp.array,
-):
-  """Solves (A + J^T D J) x = rhs via the forward's Newton Hessian assembly and Cholesky."""
-  nworld, nv = rhs.shape
-  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  unit = wp.empty_like(rhs)
-  rhs_norms = _normalized(rhs, unit, det_atomics)
-
-  solver_ctx = solver.create_solver_context(m, d_bwd)
-  solver_ctx.flex_scratch = derivative.eff_mul_m_scratch(m, d_bwd)
-
-  zero_nv = wp.zeros((nworld, nv), dtype=float)
-  zero_efc = wp.zeros((nworld, d_bwd.njmax), dtype=float)
-  d_lin = dataclasses.replace(
-    d_bwd,
-    qfrc_smooth=unit,
-    efm_c=zero_nv,
-    efm_ca=zero_nv,
-    qacc=zero_nv,
-    qfrc_constraint=wp.zeros((nworld, nv), dtype=float),
-    efc=dataclasses.replace(d_bwd.efc, aref=zero_efc),
-  )
-  solver.init_context(m, d_lin, solver_ctx, grad=True)
-  wp.launch(_copy_scaled, dim=rhs.shape, inputs=[solver_ctx.search, rhs_norms], outputs=[x])
-
-
-# Single-source-of-truth field tuples for Model structure and SNH survey caches. Every Model
-# scalar and array read in _model_reasons / _stiffness_reasons / _stiffness_survey must appear
-# here so cache keys, per-array weakref validation, and gate reads cannot drift apart.
-_MODEL_REASON_SCALARS = (
-  "nflex",
-  "nv",
-  "neq",
-  "nu",
-  "na",
-  "ntendon",
-  "nplastic",
-  "nmocap",
-  "has_non_simple_flex",
-  "has_flex_edge_stiff_damp",
-  "has_fluid",
-  "flg_adhesion",
-  "flg_surfacevel",
-)
-_MODEL_REASON_ARRAYS = (
-  "flex_dim",
-  "flex_interp",
-  "flex_simple",
-  "flex_edgestiffness",
-  "flex_edgedamping",
-  "flex_edgeequality",
-  "flex_plasticadr",
-  "flex_plasticmode",
-  "jnt_type",
-  "body_dofnum",
-  "body_simple",
-  "dof_parentid",
-  "body_dofadr",
-  "eq_type",
-  "eq_flex_adr",
-  "eq_obj1id",
-  "flex_efcnum",
-  "flex_efcnnz",
-  "body_gravcomp",
-  "jnt_limited",
-  "jnt_stiffness",
-  "jnt_stiffnesspoly",
-  "dof_damping",
-  "dof_dampingpoly",
-  "dof_frictionloss",
-)
-_STIFFNESS_SURVEY_SCALARS = ("nflex", "nflexelem", "nflexstiffness", "has_flex_snh")
-_STIFFNESS_SURVEY_ARRAYS = (
-  "flex_stiffness",
-  "flexedge_length0",
-  "flex_dim",
-  "flex_edgeadr",
-  "flex_elemedgeadr",
-  "flex_elem",
-  "flex_elemedge",
-  "flex_vert0",
-  "flex_size",
-  "flex_stiffnessadr",
-  "flex_elemadr",
-  "flex_rigid",
-  "flex_elemflexid",
-  "flex_vertadr",
-  "flex_elemdataadr",
-)
-
-
-def _cache_key(m: Model, scalars: tuple[str, ...], arrays: tuple[str, ...]) -> tuple[int, ...]:
-  return (
-    *(int(vars(m)[name]) for name in scalars),
-    *(id(vars(m)[name]) for name in arrays),
-  )
-
-
-def _cache_refs(m: Model, arrays: tuple[str, ...], cache: dict, key: tuple[int, ...]) -> tuple[weakref.ReferenceType, ...]:
-  return tuple(weakref.ref(vars(m)[name], lambda _r, _c=cache, _k=key: _c.pop(_k, None)) for name in arrays)
-
-
-def _refs_match(m: Model, arrays: tuple[str, ...], refs: tuple[weakref.ReferenceType[wp.array], ...]) -> bool:
-  return all(ref() is vars(m)[name] for ref, name in zip(refs, arrays))
-
-
-@wp.kernel(module="unique", enable_backward=False)
-def _snh_stiffness_survey(
-  # Model:
-  flex_dim: wp.array[int],
-  flex_vertadr: wp.array[int],
-  flex_edgeadr: wp.array[int],
-  flex_elemadr: wp.array[int],
-  flex_elemdataadr: wp.array[int],
-  flex_stiffnessadr: wp.array[int],
-  flex_elemedgeadr: wp.array[int],
-  flex_elem: wp.array[int],
-  flex_elemedge: wp.array[int],
-  flex_vert0: wp.array[wp.vec3],
-  flexedge_length0: wp.array[float],
-  flex_size: wp.array[wp.vec3],
-  flex_stiffness: wp.array[float],
-  flex_rigid: wp.array[bool],
-  flex_elemflexid: wp.array[int],
-  # Out:
-  survey_out: wp.array2d[float],
-):
-  """Per-element SNH law mix, metric isotropy, rest-length scale, and k23 survey in float64."""
-  elemid = wp.tid()
-  f = flex_elemflexid[elemid]
-  if flex_dim[f] != 3 or flex_rigid[f]:
-    return
-  adr = flex_stiffnessadr[f]
-  # a zero first entry disables the whole flex
-  if adr < 0 or flex_stiffness[adr] == 0.0:
-    return
-  local_elemid = elemid - flex_elemadr[f]
-  k_adr = adr + local_elemid * wp.static(FLEX_STIFFNESS_3D)
-  if flex_stiffness[k_adr + 21] == 0.0:
-    if survey_out[0, f] == 0.0:
-      wp.atomic_max(survey_out, 0, f, 1.0)  # kernel_analyzer: ignore[atomic]
-    return
-  if survey_out[1, f] == 0.0:
-    wp.atomic_max(survey_out, 1, f, 1.0)  # kernel_analyzer: ignore[atomic]
-
-  # Unpack symmetric 6x6 edge metric in float64 and flag any non-finite SNH entry.
-  nonfinite = not (
-    wp.isfinite(flex_stiffness[k_adr + 21])
-    and wp.isfinite(flex_stiffness[k_adr + 22])
-    and wp.isfinite(flex_stiffness[k_adr + 23])
-  )
-  metric = _mat66d()
-  idx = int(0)
-  for i in range(6):
-    for j in range(i, 6):
-      val = wp.float64(flex_stiffness[k_adr + idx])
-      if not wp.isfinite(val):
-        nonfinite = True
-      metric[i, j] = val
-      metric[j, i] = val
-      idx += 1
-
-  # Rest-state vertex coordinates in float64: vert0 * (2 * size).
-  vadr = flex_vertadr[f]
-  eadr = flex_elemdataadr[f] + local_elemid * 4
-  s_f = flex_size[f]
-  sx = wp.float64(2.0) * wp.float64(s_f[0])
-  sy = wp.float64(2.0) * wp.float64(s_f[1])
-  sz = wp.float64(2.0) * wp.float64(s_f[2])
-
-  v0_raw = flex_vert0[vadr + flex_elem[eadr]]
-  v1_raw = flex_vert0[vadr + flex_elem[eadr + 1]]
-  v2_raw = flex_vert0[vadr + flex_elem[eadr + 2]]
-  v3_raw = flex_vert0[vadr + flex_elem[eadr + 3]]
-
-  r0 = wp.vec3d(wp.float64(v0_raw[0]) * sx, wp.float64(v0_raw[1]) * sy, wp.float64(v0_raw[2]) * sz)
-  r1 = wp.vec3d(wp.float64(v1_raw[0]) * sx, wp.float64(v1_raw[1]) * sy, wp.float64(v1_raw[2]) * sz)
-  r2 = wp.vec3d(wp.float64(v2_raw[0]) * sx, wp.float64(v2_raw[1]) * sy, wp.float64(v2_raw[2]) * sz)
-  r3 = wp.vec3d(wp.float64(v3_raw[0]) * sx, wp.float64(v3_raw[1]) * sy, wp.float64(v3_raw[2]) * sz)
-  for c in range(3):
-    if not (wp.isfinite(r0[c]) and wp.isfinite(r1[c]) and wp.isfinite(r2[c]) and wp.isfinite(r3[c])):
-      nonfinite = True
-
-  edge_adr = flex_edgeadr[f]
-  elemedge_adr = flex_elemedgeadr[f] + local_elemid * 6
-  l0_sq = _vec6d()
-  for e in range(6):
-    l0_val = wp.float64(flexedge_length0[edge_adr + flex_elemedge[elemedge_adr + e]])
-    if not wp.isfinite(l0_val):
-      nonfinite = True
-    l0_sq[e] = l0_val * l0_val
-
-  if nonfinite:
-    if survey_out[3, f] == 0.0:
-      wp.atomic_max(survey_out, 3, f, 1.0)  # kernel_analyzer: ignore[atomic]
-    return
-
-  # Elongation of edge e is 2 r_e^T E r_e, in passive.stretch_edge_endpoints(3) order.
-  strain = _mat66d()
-  r_sq = _vec6d()
-  num_c = wp.float64(0.0)
-  den_c = wp.float64(0.0)
-  norm_l0_sq = wp.float64(0.0)
-  for e in range(6):
-    if e == 0:
-      re = r0 - r1
-    elif e == 1:
-      re = r1 - r2
-    elif e == 2:
-      re = r2 - r0
-    elif e == 3:
-      re = r2 - r3
-    elif e == 4:
-      re = r0 - r3
-    else:
-      re = r1 - r3
-    rsq = wp.dot(re, re)
-    r_sq[e] = rsq
-    num_c += l0_sq[e] * rsq
-    den_c += rsq * rsq
-    norm_l0_sq += l0_sq[e] * l0_sq[e]
-    strain[e, 0] = wp.float64(2.0) * re[0] * re[0]
-    strain[e, 1] = wp.float64(2.0) * re[1] * re[1]
-    strain[e, 2] = wp.float64(2.0) * re[2] * re[2]
-    strain[e, 3] = wp.float64(4.0) * re[0] * re[1]
-    strain[e, 4] = wp.float64(4.0) * re[0] * re[2]
-    strain[e, 5] = wp.float64(4.0) * re[1] * re[2]
-
-  # Rest-length uniform-scale check: l0_e^2 = c^2 * ||r_e||^2 keeps elongation isotropic in F.
-  if norm_l0_sq == wp.float64(0.0):
-    len0_dev = wp.float64(0.0)
-  elif den_c <= wp.float64(MJ_MINVAL) * wp.float64(MJ_MINVAL):
-    len0_dev = wp.float64(1.0)
-  else:
-    c2 = num_c / den_c
-    diff_l0_sq = wp.float64(0.0)
-    for e in range(6):
-      d_e = l0_sq[e] - c2 * r_sq[e]
-      diff_l0_sq += d_e * d_e
-    len0_denom = wp.max(wp.sqrt(norm_l0_sq), wp.float64(MJ_MINVAL))
-    len0_dev = wp.sqrt(diff_l0_sq) / len0_denom
-
-  # Volume factor check: passive.snh_project requires k23 == 1 / det(rest0, rest1, rest2).
-  det_dm = wp.dot(r1 - r0, wp.cross(r2 - r0, r3 - r0))
-  k23_dev = wp.abs(wp.float64(flex_stiffness[k_adr + 23]) * det_dm - wp.float64(1.0))
-
-  # Quadratic part of an isotropic energy in Green strain (E00, E11, E22, E01, E02, E12):
-  # orthogonal projection of T = S^T M S onto span(B0, B1), where B0 = diag(1, 1, 1, 2, 2, 2)
-  # and B1 = outer([1, 1, 1, 0, 0, 0], [1, 1, 1, 0, 0, 0]). Gram [[15, 3], [3, 9]]^-1 =
-  # (1 / 42) [[3, -1], [-1, 5]].
-  tensor = wp.transpose(strain) * (metric * strain)
-  c0 = tensor[0, 0] + tensor[1, 1] + tensor[2, 2] + wp.float64(2.0) * (tensor[3, 3] + tensor[4, 4] + tensor[5, 5])
-  c1 = (
-    tensor[0, 0]
-    + tensor[0, 1]
-    + tensor[0, 2]
-    + tensor[1, 0]
-    + tensor[1, 1]
-    + tensor[1, 2]
-    + tensor[2, 0]
-    + tensor[2, 1]
-    + tensor[2, 2]
-  )
-  a0 = (wp.float64(3.0) * c0 - c1) / wp.float64(42.0)
-  a1 = (-c0 + wp.float64(5.0) * c1) / wp.float64(42.0)
-
-  norm_t_sq = wp.float64(0.0)
-  norm_diff_sq = wp.float64(0.0)
-  for a in range(6):
-    for b in range(6):
-      t_ab = tensor[a, b]
-      fit_ab = wp.float64(0.0)
-      if a == b:
-        fit_ab += a0 if a < 3 else wp.float64(2.0) * a0
-      if a < 3 and b < 3:
-        fit_ab += a1
-      diff_ab = t_ab - fit_ab
-      norm_t_sq += t_ab * t_ab
-      norm_diff_sq += diff_ab * diff_ab
-
-  denom = wp.max(wp.sqrt(norm_t_sq), wp.float64(MJ_MINVAL))
-  dev = wp.sqrt(norm_diff_sq) / denom
-  dev_f32 = float(dev)
-  len0_dev_f32 = float(len0_dev)
-  k23_dev_f32 = float(k23_dev)
-  if not (wp.isfinite(dev_f32) and wp.isfinite(len0_dev_f32) and wp.isfinite(k23_dev_f32)):
-    if survey_out[3, f] == 0.0:
-      wp.atomic_max(survey_out, 3, f, 1.0)  # kernel_analyzer: ignore[atomic]
-    return
-  if dev_f32 > survey_out[2, f]:
-    wp.atomic_max(survey_out, 2, f, dev_f32)  # kernel_analyzer: ignore[atomic]
-  if len0_dev_f32 > survey_out[4, f]:
-    wp.atomic_max(survey_out, 4, f, len0_dev_f32)  # kernel_analyzer: ignore[atomic]
-  if k23_dev_f32 > survey_out[5, f]:
-    wp.atomic_max(survey_out, 5, f, k23_dev_f32)  # kernel_analyzer: ignore[atomic]
-
-
-def _stiffness_survey(m: Model) -> tuple[bool, float, float, float, bool, bool]:
-  """Inspects SNH flex_stiffness and flexedge_length0 on device with a tiny per-flex readback.
-
-  Returns whether a flex mixes default and SNH elements, the largest finite relative deviation of
-  an SNH element metric from an isotropic material, the largest rest-length non-uniformity against
-  flex_vert0 / flex_size, the largest |k23 * det(Dm) - 1| volume-factor mismatch, whether any SNH
-  element has a non-finite metric, rest length, or rest geometry, and whether any element uses SNH.
-  """
-  if m.nflex == 0 or m.nflexelem == 0 or m.nflexstiffness == 0:
-    return False, 0.0, 0.0, 0.0, False, False
-  device = m.flex_stiffness.device
-  survey = wp.zeros((6, m.nflex), dtype=float, device=device)
-  wp.launch(
-    _snh_stiffness_survey,
-    dim=m.nflexelem,
-    inputs=[
-      m.flex_dim,
-      m.flex_vertadr,
-      m.flex_edgeadr,
-      m.flex_elemadr,
-      m.flex_elemdataadr,
-      m.flex_stiffnessadr,
-      m.flex_elemedgeadr,
-      m.flex_elem,
-      m.flex_elemedge,
-      m.flex_vert0,
-      m.flexedge_length0,
-      m.flex_size,
-      m.flex_stiffness,
-      m.flex_rigid,
-      m.flex_elemflexid,
-    ],
-    outputs=[survey],
-    device=device,
-    record_tape=False,
-  )
-  out = survey.numpy()
-  has_default = out[0] != 0.0
-  has_snh = out[1] != 0.0
+def _snh_reason(m: Model) -> str | None:
+  """Check in float64 that stable Neo-Hookean elements keep the form the backward assumes."""
+  if m.nflexelem == 0 or m.nflexstiffness == 0:
+    return None
+  flexid = m.flex_elemflexid.numpy()
+  local = np.arange(m.nflexelem) - m.flex_elemadr.numpy()[flexid]
+  adr = m.flex_stiffnessadr.numpy()[flexid]
+  stiffness = m.flex_stiffness.numpy().astype(np.float64)
+  # A zero first entry disables stretch stiffness for the whole flex.
+  enabled = (m.flex_dim.numpy()[flexid] == 3) & ~m.flex_rigid.numpy()[flexid] & (adr >= 0)
+  enabled &= stiffness[np.maximum(adr, 0)] != 0.0
+  k = stiffness[(adr + local * FLEX_STIFFNESS_3D)[enabled, None] + np.arange(FLEX_STIFFNESS_3D)]
+  snh = k[:, 21] != 0.0
+  has_snh = np.bincount(flexid[enabled][snh], minlength=m.nflex) > 0
+  has_default = np.bincount(flexid[enabled][~snh], minlength=m.nflex) > 0
   # The forward keys the Rayleigh damper on the first element but the forces on each element.
-  mixed = bool(np.any(has_default & has_snh))
-  pure_snh = has_snh & ~has_default
-  worst = float(out[2, pure_snh].max()) if np.any(pure_snh) else 0.0
-  nonfinite = bool(np.any(out[3, pure_snh] != 0.0)) if np.any(pure_snh) else False
-  worst_len0 = float(out[4, pure_snh].max()) if np.any(pure_snh) else 0.0
-  worst_k23 = float(out[5, pure_snh].max()) if np.any(pure_snh) else 0.0
-  return mixed, worst, worst_len0, worst_k23, nonfinite, bool(np.any(has_snh))
+  if np.any(has_snh & has_default):
+    return "flexes mixing default and stable Neo-Hookean elements"
+  if not np.any(snh):
+    return None
+  if not m.has_flex_snh:
+    return "stable Neo-Hookean elements enabled after put_model (m.has_flex_snh is False)"
 
+  k = k[snh]
+  flexid, local = flexid[enabled][snh], local[enabled][snh]
+  elem = m.flex_elem.numpy()[(m.flex_elemdataadr.numpy()[flexid] + 4 * local)[:, None] + np.arange(4)]
+  rest = m.flex_vert0.numpy()[m.flex_vertadr.numpy()[flexid, None] + elem].astype(np.float64)
+  rest *= 2.0 * m.flex_size.numpy()[flexid, None].astype(np.float64)
+  elemedge = m.flex_elemedge.numpy()[(m.flex_elemedgeadr.numpy()[flexid] + 6 * local)[:, None] + np.arange(6)]
+  len0sq = m.flexedge_length0.numpy()[m.flex_edgeadr.numpy()[flexid, None] + elemedge].astype(np.float64) ** 2
+  # Rest edges in passive.stretch_edge_endpoints(3) order.
+  r = rest[:, [0, 1, 2, 2, 0, 1]] - rest[:, [1, 2, 0, 3, 3, 3]]
+  rsq = np.sum(r * r, axis=-1)
+  with np.errstate(all="ignore"):
+    # Rest lengths must be a uniform scale of the rest edges: l0_e^2 = c^2 * |r_e|^2.
+    den = np.sum(rsq * rsq, axis=-1)
+    scale = np.sum(len0sq * rsq, axis=-1) / den
+    norm = np.linalg.norm(len0sq, axis=-1)
+    len0_dev = np.linalg.norm(len0sq - scale[:, None] * rsq, axis=-1) / np.maximum(norm, MJ_MINVAL)
+    len0_dev = np.where(norm == 0.0, 0.0, np.where(den <= MJ_MINVAL * MJ_MINVAL, 1.0, len0_dev))
+    # passive.snh_project requires k23 == 1 / det(rest0, rest1, rest2).
+    det = np.einsum("ni,ni->n", rest[:, 1] - rest[:, 0], np.cross(rest[:, 2] - rest[:, 0], rest[:, 3] - rest[:, 0]))
+    k23_dev = np.abs(k[:, 23] * det - 1.0)
+    # Elongation of edge e is 2 * r_e' * E * r_e in Green strain E = (E00, E11, E22, E01, E02, E12).
+    # Project T = S' * K * S onto span(B0, B1) with B0 = diag(1, 1, 1, 2, 2, 2) and B1 the
+    # all-ones 3x3 block; the Gram inverse is [[3, -1], [-1, 5]] / 42.
+    x, y, z = r[..., 0], r[..., 1], r[..., 2]
+    strain = np.stack([2.0 * x * x, 2.0 * y * y, 2.0 * z * z, 4.0 * x * y, 4.0 * x * z, 4.0 * y * z], axis=-1)
+    metric = np.zeros((k.shape[0], 6, 6))
+    rows, cols = np.triu_indices(6)
+    metric[:, rows, cols] = k[:, :21]
+    metric[:, cols, rows] = k[:, :21]
+    tensor = np.swapaxes(strain, 1, 2) @ metric @ strain
+    b0 = np.diag([1.0, 1.0, 1.0, 2.0, 2.0, 2.0])
+    b1 = np.zeros((6, 6))
+    b1[:3, :3] = 1.0
+    c0 = np.einsum("nij,ij->n", tensor, b0)
+    c1 = np.einsum("nij,ij->n", tensor, b1)
+    fit = ((3.0 * c0 - c1) / 42.0)[:, None, None] * b0 + ((5.0 * c1 - c0) / 42.0)[:, None, None] * b1
+    anisotropy = np.linalg.norm(tensor - fit, axis=(1, 2)) / np.maximum(np.linalg.norm(tensor, axis=(1, 2)), MJ_MINVAL)
 
-# Cache by all inspected scalar values and array identities (weakref-validated per array) so
-# dataclasses.replace(m) shallow copies hit without retaining models or their device buffers.
-_SUPPORTED_CACHE: dict[
-  tuple[int, ...],
-  tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...], int, int],
-] = {}
-_STIFFNESS_CACHE: dict[
-  tuple[int, ...],
-  tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...]],
-] = {}
-_ARRAY_GATE_CACHE: dict[tuple[str, int, int], tuple[weakref.ReferenceType, tuple[str, ...]]] = {}
-
-
-def _model_reasons(m: Model) -> tuple[list[str], int, int]:
-  """Inspects the fixed model structure and caches the verdict per array identity.
-
-  Array contents are read once per model: joint stiffness, damping, friction loss, limits or
-  gravity compensation edited in place after the first recorded step are not re-checked. Option
-  flags and flex_stiffness are checked in step_supported.
-
-  Returns (reasons, need_rows, need_nnz) where need_rows/need_nnz are the total flex edge equality
-  constraint rows and Jacobian nonzeros across all EqType.FLEX records.
-  """
-  key = _cache_key(m, _MODEL_REASON_SCALARS, _MODEL_REASON_ARRAYS)
-  cached = _SUPPORTED_CACHE.get(key)
-  if cached is not None and _refs_match(m, _MODEL_REASON_ARRAYS, cached[0]):
-    if not cached[1]:
-      return list(cached[1]), cached[2], cached[3]
-
-  def host(name: str) -> np.ndarray:
-    if name not in _MODEL_REASON_ARRAYS:
-      raise KeyError(f"Model array {name!r} is not in the cache key tuple")
-    return vars(m)[name].numpy()
-
-  reasons = []
-  if m.nflex == 0:
-    reasons.append("the discrete integrator without a flex")
-  else:
-    flex_dim = host("flex_dim")
-    if np.any(flex_dim != 3):
-      reasons.append("flexes with dimension other than 3 (1D rods and 2D shells)")
-    if np.any(host("flex_interp") != 0):
-      reasons.append("interpolated flexes")
-    if m.has_non_simple_flex or not np.all(host("flex_simple")):
-      reasons.append("flex vertices on bodies that are not 3-slider bodies")
-    if m.has_flex_edge_stiff_damp or np.any(host("flex_edgestiffness") != 0.0) or np.any(host("flex_edgedamping") != 0.0):
-      reasons.append("flex edge stiffness or damping")
-    flex_eq = host("flex_edgeequality")
-    if np.any((flex_eq != 0) & (flex_eq != 1)):
-      reasons.append("flex strain equality constraints")
-    if np.any(host("flex_plasticadr") >= 0) or np.any(host("flex_plasticmode") != 0):
-      reasons.append("flex plasticity")
-  if m.nv == 0:
-    reasons.append("models with zero degrees of freedom (nv == 0)")
-  if np.any(host("jnt_type") != JointType.SLIDE):
-    reasons.append("joints other than the slide joints of flex vertex bodies (rigid bodies)")
-  else:
-    dofnum = host("body_dofnum")
-    moving = dofnum > 0
-    simple = host("body_simple")[moving] == 2
-    rooted = host("dof_parentid")[host("body_dofadr")[moving]] == -1
-    if not (np.all(dofnum[moving] == 3) and np.all(simple) and np.all(rooted)):
-      reasons.append("moving bodies that are not free-standing 3-slider bodies")
-  if m.nu or m.na:
-    reasons.append("actuators")
-  if m.ntendon:
-    reasons.append("tendons")
-  if m.nmocap:
-    reasons.append("mocap bodies")
-  need_rows = 0
-  need_nnz = 0
-  if m.neq:
-    eq_type = host("eq_type")
-    if np.any(eq_type != int(EqType.FLEX)):
-      reasons.append("equality constraints other than flex edge equality")
-    elif m.eq_flex_adr.size:
-      flex_ids = host("eq_obj1id")[host("eq_flex_adr")]
-      need_rows = int(np.sum(host("flex_efcnum")[flex_ids]))
-      need_nnz = int(np.sum(host("flex_efcnnz")[flex_ids]))
-  if m.nplastic:
-    reasons.append("plasticity")
-  if m.has_fluid:
-    reasons.append("fluid forces")
-  if m.flg_adhesion:
-    reasons.append("adhesion")
-  if m.flg_surfacevel:
-    reasons.append("surface velocity")
-  if np.any(host("body_gravcomp") != 0.0):
-    reasons.append("gravity compensation")
-  if np.any(host("jnt_limited") != 0):
-    reasons.append("joint limits")
-  if np.any(host("jnt_stiffness") != 0.0) or np.any(host("jnt_stiffnesspoly") != 0.0):
-    reasons.append("joint stiffness")
-  if np.any(host("dof_damping") != 0.0) or np.any(host("dof_dampingpoly") != 0.0):
-    reasons.append("joint damping")
-  if np.any(host("dof_frictionloss") != 0.0):
-    reasons.append("joint friction loss")
-
-  refs = _cache_refs(m, _MODEL_REASON_ARRAYS, _SUPPORTED_CACHE, key)
-  _SUPPORTED_CACHE[key] = (refs, tuple(reasons), need_rows, need_nnz)
-  return reasons, need_rows, need_nnz
-
-
-def _stiffness_reasons(m: Model) -> list[str]:
-  """Checks SNH law mix, isotropy, rest-length uniformity, and k23 consistency.
-
-  The survey re-runs on every eager recorded step when flex_stiffness requires a gradient (on any
-  model, to catch SNH elements enabled after put_model) or when flexedge_length0 requires a
-  gradient on an SNH model, reading back six scalars per flex. Otherwise it runs once per array
-  identity.
-  """
-  key = _cache_key(m, _STIFFNESS_SURVEY_SCALARS, _STIFFNESS_SURVEY_ARRAYS)
-  cached = _STIFFNESS_CACHE.get(key)
-  if cached is not None and _refs_match(m, _STIFFNESS_SURVEY_ARRAYS, cached[0]):
-    cached_reasons = cached[1]
-    if not cached_reasons and not (m.flex_stiffness.requires_grad or (m.has_flex_snh and m.flexedge_length0.requires_grad)):
-      return []
-  reasons = []
-  mixed, anisotropy, len0_dev, k23_dev, nonfinite, has_snh = _stiffness_survey(m)
-  if mixed:
-    reasons.append("flexes mixing default and stable Neo-Hookean elements")
-  if has_snh and not m.has_flex_snh:
-    reasons.append("stable Neo-Hookean elements enabled after put_model (m.has_flex_snh is False)")
-  if nonfinite:
-    reasons.append("stable Neo-Hookean elements with a non-finite stiffness metric, rest lengths, or rest geometry")
-  if anisotropy > _SNH_ISOTROPY_TOL:
-    reasons.append(
-      f"stable Neo-Hookean elements with an anisotropic stiffness metric (relative deviation {anisotropy:.1e}); "
+  if not (np.all(np.isfinite(k)) and np.all(np.isfinite(anisotropy + len0_dev + k23_dev))):
+    return "stable Neo-Hookean elements with a non-finite stiffness metric, rest lengths, or rest geometry"
+  if anisotropy.max() > _SNH_ISOTROPY_TOL:
+    return (
+      f"stable Neo-Hookean elements with an anisotropic stiffness metric (relative deviation {anisotropy.max():.1e}); "
       "the analytic eigensystem of the projected Hessian is only differentiable for isotropic materials"
     )
-  if len0_dev > _SNH_LENGTH0_TOL:
-    reasons.append(
+  if len0_dev.max() > _SNH_LENGTH0_TOL:
+    return (
       "stable Neo-Hookean elements whose flexedge_length0 is not a uniform scale of the flex_vert0 rest edge "
-      f"lengths (relative deviation {len0_dev:.1e}); per-edge rest-length edits make the projected Hessian "
+      f"lengths (relative deviation {len0_dev.max():.1e}); per-edge rest-length edits make the projected Hessian "
       "anisotropic and discontinuous at repeated singular values"
     )
-  if k23_dev > _SNH_VOLUME_TOL:
-    reasons.append(
+  if k23_dev.max() > _SNH_VOLUME_TOL:
+    return (
       "stable Neo-Hookean elements whose flex_stiffness[..., 23] volume factor differs from 1 / det(rest0, "
-      f"rest1, rest2) (relative deviation {k23_dev:.1e}); k23 is tied to the rest shape in passive.snh_project"
+      f"rest1, rest2) (relative deviation {k23_dev.max():.1e}); k23 is tied to the rest shape in passive.snh_project"
     )
-  refs = _cache_refs(m, _STIFFNESS_SURVEY_ARRAYS, _STIFFNESS_CACHE, key)
-  _STIFFNESS_CACHE[key] = (refs, tuple(reasons))
-  return reasons
+  return None
 
 
-def _nonnegative_reasons(arr: wp.array, name: str, *, recheck_grad: bool = False) -> list[str]:
-  """Rejects non-finite or negative entries of arr, cached per array identity while accepted.
-
-  A rejected arr is re-read on every call, so an in-place fix is picked up. With recheck_grad,
-  arr is also re-read on every eager recorded step while it requires a gradient.
-  """
-  if arr.size == 0:
-    return []
-  key = (name, arr.size, id(arr))
-  cached = _ARRAY_GATE_CACHE.get(key)
-  if cached is not None and cached[0]() is arr and not cached[1] and not (recheck_grad and arr.requires_grad):
-    return []
-  values = arr.numpy()
-  finite = np.isfinite(values)
-  reasons = []
-  if not np.all(finite):
-    reasons.append(f"non-finite {name}")
-  if np.any(finite & (values < 0.0)):
-    reasons.append(f"negative {name}")
-  _ARRAY_GATE_CACHE[key] = (weakref.ref(arr, lambda _r, _k=key: _ARRAY_GATE_CACHE.pop(_k, None)), tuple(reasons))
-  return reasons
-
-
-def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
-  """Returns the reasons step() has no analytic backward for this model and data.
+def step_supported(m: Model, d: Data) -> tuple[str, ...]:
+  """Reject discrete steps outside stock 3D flexes on rooted 3-slider bodies.
 
   flexedge_length0 is freely differentiable per edge on default-law flexes and EqType.FLEX
-  equalities. On SNH flexes, flexedge_length0 (up to a uniform scale) and flex_stiffness[..., 23]
-  are tied to the flex_vert0 / flex_size rest shape and are checked on device.
+  equalities. On stable Neo-Hookean flexes, flexedge_length0 (up to a uniform scale) and
+  flex_stiffness[..., 23] are tied to the flex_vert0 / flex_size rest shape.
   """
-  if d_out is None or d_out is d:
-    return ("step() differentiation requires distinct input and output Data; in-place is unsupported",)
-  for name in ("nworld", "naconmax", "njmax"):
-    if vars(d)[name] != vars(d_out)[name]:
-      return (f"step() differentiation expected matching {name}",)
-  # The backward linearizes at the input state, so the step must not overwrite it.
-  for name in _STEP_IN_FIELDS:
-    a = vars(d)[name]
-    if a.size and any(
-      b.size and a.ptr < b.ptr + b.capacity and b.ptr < a.ptr + a.capacity
-      for b in (vars(d_out)[out] for out in _STEP_OUT_FIELDS)
-    ):
-      return (f"step() differentiation requires distinct state buffers; input {name} aliases output state",)
-  if m.opt.integrator != IntegratorType.DISCRETE:
-    return ("step() differentiation supports only IntegratorType.DISCRETE with stock 3D flexes",)
+  spring_damper = DisableBit.SPRING | DisableBit.DAMPER
+  checks = (
+    (m.nflex == 0, "the discrete integrator without a flex"),
+    (m.nv == 0, "models with zero degrees of freedom (nv == 0)"),
+    (m.opt.solver not in (SolverType.CG, SolverType.NEWTON), "solvers other than CG and NEWTON"),
+    (m.opt.iterations <= 0, "opt.iterations <= 0"),
+    (m.opt.noslip_iterations > 0, "noslip solver iterations"),
+    (m.opt.enableflags & EnableBit.SLEEP, "sleep"),
+    (m.opt.enableflags & EnableBit.IPC, "IPC"),
+    (m.opt.disableflags & spring_damper, "disabled springs or dampers"),
+    (not m.opt.run_collision_detection, "run_collision_detection=False"),
+    (m.nu or m.na, "actuators"),
+    (m.ntendon, "tendons"),
+    (m.nmocap, "mocap bodies"),
+    (m.has_fluid, "fluid forces"),
+    (m.flg_adhesion, "adhesion"),
+    (m.flg_surfacevel, "surface velocity"),
+    (m.callback.passive, "the passive callback"),
+  )
+  for unsupported_flag, reason in checks:
+    if unsupported_flag:
+      return (reason,)
 
-  reasons, need_rows, need_nnz = _model_reasons(m)
-  if not reasons:
-    reasons = _stiffness_reasons(m)
-    reasons.extend(_nonnegative_reasons(m.flex_damping, "flex_damping", recheck_grad=True))
-    reasons.extend(_nonnegative_reasons(m.opt.timestep, "opt.timestep"))
-  # Option flags can change between steps and are never cached.
-  if m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER):
-    reasons.append("disabled springs or dampers")
-  if m.opt.enableflags & EnableBit.SLEEP:
-    reasons.append("sleep")
-  if m.opt.enableflags & EnableBit.IPC:
-    reasons.append("IPC")
-  if m.opt.solver not in (SolverType.CG, SolverType.NEWTON):
-    reasons.append("solvers other than CG and NEWTON")
-  if m.opt.iterations <= 0:
-    reasons.append("opt.iterations <= 0")
-  if m.opt.noslip_iterations > 0:
-    reasons.append("noslip solver iterations")
-  for name in ("passive", "control", "act_dyn", "act_gain", "act_bias"):
-    if vars(m.callback)[name]:
-      reasons.append(f"the {name} callback")
-  datas = (("d", d), ("d_out", d_out))
-  if m.is_sparse and d.njmax_nnz != d_out.njmax_nnz:
-    reasons.append(f"mismatched sparse njmax_nnz between d ({d.njmax_nnz}) and d_out ({d_out.njmax_nnz})")
-  if not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
-    if any(data.njmax and data.naconmax for _, data in datas):
-      reasons.append("contacts (disable contacts or constraints; contact rows are not differentiated)")
-  eq_enabled = not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.EQUALITY))
-  if eq_enabled and need_rows:
-    for label, data in datas:
-      if data.njmax < need_rows:
-        reasons.append(f"{label}.njmax ({data.njmax}) smaller than flex equality rows ({need_rows})")
-      if m.is_sparse and data.njmax_nnz < need_nnz:
-        reasons.append(f"{label}.njmax_nnz ({data.njmax_nnz}) smaller than flex equality Jacobian nonzeros ({need_nnz})")
-  parameters = [
-    prefix + name
-    for prefix, obj in (("", m), ("opt.", m.opt))
-    for name, value in vars(obj).items()
-    if isinstance(value, wp.array) and value.size and value.requires_grad and prefix + name not in _PARAMETER_FIELDS
-  ]
-  if parameters:
-    reasons.append("parameter gradients for " + ", ".join(sorted(parameters)))
-  if reasons:
-    return ("step() with the discrete integrator supports only stock 3D flexes and not: " + "; ".join(reasons),)
+  flex_eq = m.flex_edgeequality.numpy()
+  dofnum = m.body_dofnum.numpy()
+  moving = dofnum > 0
+  rooted = m.dof_parentid.numpy()[m.body_dofadr.numpy()[moving]] == -1
+  checks = (
+    (np.any(m.flex_dim.numpy() != 3), "flexes with dimension other than 3 (1D rods and 2D shells)"),
+    (np.any(m.flex_interp.numpy() != 0), "interpolated flexes"),
+    (m.has_non_simple_flex or not np.all(m.flex_simple.numpy()), "flex vertices on bodies that are not 3-slider bodies"),
+    (
+      m.has_flex_edge_stiff_damp or np.any(m.flex_edgestiffness.numpy() != 0.0) or np.any(m.flex_edgedamping.numpy() != 0.0),
+      "flex edge stiffness or damping",
+    ),
+    (np.any((flex_eq != 0) & (flex_eq != 1)), "flex strain equality constraints"),
+    (np.any(m.flex_plasticadr.numpy() >= 0) or np.any(m.flex_plasticmode.numpy() != 0), "flex plasticity"),
+    (m.nplastic, "plasticity"),
+    (
+      np.any(m.jnt_type.numpy() != JointType.SLIDE),
+      "joints other than the slide joints of flex vertex bodies (rigid bodies)",
+    ),
+    (
+      not (np.all(dofnum[moving] == 3) and np.all(m.body_simple.numpy()[moving] == 2) and np.all(rooted)),
+      "moving bodies that are not free-standing 3-slider bodies",
+    ),
+    (np.any(m.eq_type.numpy() != EqType.FLEX), "equality constraints other than flex edge equality"),
+    (np.any(m.body_gravcomp.numpy() != 0.0), "gravity compensation"),
+    (np.any(m.jnt_limited.numpy() != 0), "joint limits"),
+    (np.any(m.jnt_stiffness.numpy() != 0.0) or np.any(m.jnt_stiffnesspoly.numpy() != 0.0), "joint stiffness"),
+    (np.any(m.dof_damping.numpy() != 0.0) or np.any(m.dof_dampingpoly.numpy() != 0.0), "joint damping"),
+    (np.any(m.dof_frictionloss.numpy() != 0.0), "joint friction loss"),
+    (
+      d.njmax and d.naconmax and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)),
+      "contacts (disable contacts or constraints; contact rows are not differentiated)",
+    ),
+  )
+  for unsupported_flag, reason in checks:
+    if unsupported_flag:
+      return (reason,)
+
+  if m.eq_flex_adr.size and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.EQUALITY)):
+    # copy_state_step requires d_out to match d, so the row capacity is checked on d alone.
+    flexid = m.eq_obj1id.numpy()[m.eq_flex_adr.numpy()]
+    rows = int(np.sum(m.flex_efcnum.numpy()[flexid]))
+    nnz = int(np.sum(m.flex_efcnnz.numpy()[flexid]))
+    if d.njmax < rows:
+      return (f"d.njmax ({d.njmax}) smaller than flex equality rows ({rows})",)
+    if m.is_sparse and d.njmax_nnz < nnz:
+      return (f"d.njmax_nnz ({d.njmax_nnz}) smaller than flex equality Jacobian nonzeros ({nnz})",)
+
+  reason = _snh_reason(m)
+  if reason:
+    return (reason,)
+  for name, values in (("flex_damping", m.flex_damping.numpy()), ("opt.timestep", m.opt.timestep.numpy())):
+    if not np.all(np.isfinite(values)):
+      return (f"non-finite {name}",)
+    if np.any(values < 0.0):
+      return (f"negative {name}",)
   return ()
 
 
 @event_scope
-def _accumulate_flex_vjp(
-  m: Model,
-  d_bwd: Data,
-  xvel: wp.array,
-  xlam: wp.array,
-  xacc: wp.array,
-  has_eq: bool,
-  adj_xpos: wp.array,
-  adj_xvel: wp.array,
-):
-  """Accumulates local flex-law and edge-equality residual VJPs into state/param grads."""
-  nworld = d_bwd.nworld
-  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  xpos = d_bwd.flexvert_xpos
-  damping_grad = m.flex_damping.grad if m.flex_damping.requires_grad else None
-  length0_grad = m.flexedge_length0.grad if m.flexedge_length0.requires_grad else None
+def solve_backward(m: Model, d_bwd: Data, hessian_rhs: wp.array, lam: wp.array, overflow_out: wp.array):
+  """Solve H * lam = hessian_rhs with the forward's CG solver or matrix-free PCG.
 
-  # Per-law guards avoid compiling unused module="unique" VJP kernels and cloning scratch buffers.
-  if m.nflexelem > 0 and m.nflexstiffness > 0:
-    stiffness_grad = m.flex_stiffness.grad if m.flex_stiffness.requires_grad else None
-    phi_elem = wp.zeros((nworld, m.nflexelem), dtype=float, requires_grad=True)
-    phi_elem.grad.fill_(1.0)
-    elem = [
-      (m.opt.timestep, None),
-      (m.flex_dim, None),
-      (m.flex_vertadr, None),
-      (m.flex_edgeadr, None),
-      (m.flex_elemadr, None),
-      (m.flex_elemdataadr, None),
-      (m.flex_stiffnessadr, None),
-      (m.flex_elemedgeadr, None),
-      (m.flex_elem, None),
-      (m.flex_elemedge, None),
-    ]
-    stretch_pairs = [
-      *elem,
-      (m.flexedge_length0, length0_grad),
-      (m.flex_stiffness, stiffness_grad),
-      (m.flex_damping, damping_grad),
-      (m.flex_rigid, None),
-      (m.flexedge_J_rownnz, None),
-      (m.flex_elemflexid, None),
-      (xpos, adj_xpos),
-      (xvel, adj_xvel),
-      (xlam, None),
-      (xacc, None),
-    ]
-    backward_io.launch_vjp(_flex3d_phi_default(det_atomics), (nworld, m.nflexelem), stretch_pairs, [phi_elem], [phi_elem.grad])
-    if m.has_flex_snh:
-      # Frozen copies must not alias an array whose gradient Warp would pick up implicitly.
-      stiffness_frozen = wp.clone(m.flex_stiffness, requires_grad=False) if m.flex_stiffness.requires_grad else m.flex_stiffness
-      damping_frozen = wp.clone(m.flex_damping, requires_grad=False) if m.flex_damping.requires_grad else m.flex_damping
-      length0_frozen = (
-        wp.clone(m.flexedge_length0, requires_grad=False) if m.flexedge_length0.requires_grad else m.flexedge_length0
-      )
-      snh_pairs = [
-        *elem,
-        (m.flex_vert0, None),
-        (m.flexedge_length0, length0_grad),
-        (m.flex_size, None),
-        (m.flex_stiffness, stiffness_grad),
-        (m.flex_damping, damping_grad),
-        (m.flex_rigid, None),
-        (m.flex_elemflexid, None),
-        (xpos, adj_xpos),
-        (xvel, adj_xvel),
-        (xpos, None),
-        (xvel, None),
-        (stiffness_frozen, None),
-        (damping_frozen, None),
-        (length0_frozen, None),
-        (xlam, None),
-        (xacc, None),
-        (_SNH_MODES, _SNH_MODES),
-      ]
-      backward_io.launch_vjp(_flex3d_phi_snh(det_atomics), (nworld, m.nflexelem), snh_pairs, [phi_elem], [phi_elem.grad])
+  H is the effective metric plus J' * D * J over the flex edge equality rows. An adjoint solve
+  that does not converge within opt.iterations sets OverflowType.ITERATIONS on overflow_out.
+  """
+  if smooth.skip_qacc_smooth(m, d_bwd):
+    # The forward skipped the metric factorization: rebuild it in scratch.
+    names = ("efm_ca", "efm_as", "qH", "qHLD", "qHDiagInv", "efm_L_val")
+    d_bwd = dataclasses.replace(d_bwd, **{name: wp.empty_like(vars(d_bwd)[name], requires_grad=False) for name in names})
+    derivative.eff_actuation(dataclasses.replace(m, opt=dataclasses.replace(m.opt, run_qacc_smooth=True)), d_bwd)
 
-  if has_eq:
-    solref_grad = m.eq_solref.grad if m.eq_solref.requires_grad else None
-    solimp_grad = m.eq_solimp.grad if m.eq_solimp.requires_grad else None
-    phi_eq = wp.zeros((nworld, m.eq_flex_adr.size, m.nflexedge), dtype=float, requires_grad=True)
-    phi_eq.grad.fill_(1.0)
-    eq_pairs = [
-      (m.opt.timestep, None),
-      (m.flex_vertadr, None),
-      (m.flex_edgeadr, None),
-      (m.flex_edgenum, None),
-      (m.flex_edge, None),
-      (m.flexedge_length0, length0_grad),
-      (m.flexedge_invweight0, None),
-      (m.eq_obj1id, None),
-      (m.eq_solref, solref_grad),
-      (m.eq_solimp, solimp_grad),
-      (m.eq_flex_adr, None),
-      (m.flexedge_efcadr, None),
-      (d_bwd.eq_active, None),
-      (xpos, adj_xpos),
-      (xvel, adj_xvel),
-      (xlam, None),
-      (xacc, None),
-    ]
-    backward_io.launch_vjp(
-      _flex_eq_phi(det_atomics), (nworld, m.eq_flex_adr.size, m.nflexedge), eq_pairs, [phi_eq], [phi_eq.grad]
-    )
+  # Solver outputs go to scratch so a repeated backward pass leaves d_out unchanged.
+  names = ("qfrc_constraint", "solver_niter", "overflow")
+  efc = dataclasses.replace(
+    d_bwd.efc, **{name: wp.empty_like(vars(d_bwd.efc)[name], requires_grad=False) for name in ("Ma", "force", "state")}
+  )
+  d_bwd = dataclasses.replace(d_bwd, efc=efc, **{name: wp.zeros_like(vars(d_bwd)[name], requires_grad=False) for name in names})
+  if _has_edge_equality(m, d_bwd):
+    _cg_constrained_solve(m, d_bwd, lam, hessian_rhs, overflow_out)
+  else:
+    _metric_solve(m, d_bwd, lam, hessian_rhs, overflow_out)
+
+
+def _has_edge_equality(m: Model, d: Data) -> bool:
+  return bool(m.eq_flex_adr.size and d.njmax and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.EQUALITY)))
 
 
 @event_scope
-def step_backward(m: Model, d: Data, d_out: Data | None = None):
-  """Maps d_out state gradients to d and to supported flex/equality parameters.
+def flex_backward(m: Model, d_bwd: Data, bc: BackwardContext):
+  """Contract flex elasticity and edge equality forces with the implicit multiplier.
 
-  Reads d.qpos, d.qvel, d.eq_active and d_out.qacc. Position-dependent quantities are recomputed
-  from d on inline scratch storage, so d_out may have been refreshed by fwd_kinematics since the
-  step. On SNH flexes, flexedge_length0 (up to a uniform scale) and flex_stiffness[..., 23] are
-  tied to the rest shape; flexedge_length0 is freely differentiable per edge on default-law flexes
-  and EqType.FLEX equalities.
-
-  Body and site poses of d_out are step outputs computed before integration, as for the other
-  integrators: their gradients map to d.qpos through the kinematics at d.qpos and are consumed.
-  Overwritten output gradients on d_out are zeroed after accumulation into d.
-
-  Iterative adjoint solves (matrix-free PCG and CG) OR ``OverflowType.ITERATIONS`` into
-  ``d_out.overflow`` (and may emit the overflow warning) if they do not converge within
-  ``m.opt.iterations``; the direct Newton Cholesky backward solve (``SolverType.NEWTON`` with
-  ``d.njmax > 0``) does not write ``d_out.overflow`` (though with
-  ``opt.run_qacc_smooth=True`` and ``nefc == 0``, the forward itself runs PCG and may set
-  ``d_out.overflow``).
-
-  Worlds with non-finite input state or output cotangents short-circuit the replay and adjoint
-  solve so healthy worlds keep finite state gradients (and finite per-world batched parameter
-  gradients), while shared Model parameter gradients follow sum-over-worlds semantics and become
-  NaN if any world is non-finite.
+  Accumulates the state derivative of lam' * g into bc.res_qpos and bc.res_qvel and the
+  gradients of flex_stiffness, flex_damping, flexedge_length0, eq_solref and eq_solimp.
   """
-  if d_out is None or d_out is d:
-    raise NotImplementedError("step() differentiation requires distinct input and output Data; in-place is unsupported")
-  nworld, nv = d.nworld, m.nv
-  has_eq = bool(m.eq_flex_adr.size and d.njmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.EQUALITY)))
-  use_newton = m.opt.solver == SolverType.NEWTON and d.njmax > 0
-
-  adj_qvel = wp.empty((nworld, nv), dtype=float)
-  adj_qacc = wp.empty((nworld, nv), dtype=float)
-  nonfinite = wp.zeros(nworld, dtype=int)
-  wp.launch(
-    _integrator_vjp,
-    dim=(nworld, nv),
-    inputs=[m.opt.timestep, d.qpos, d.qvel, d_out.qacc, d_out.qpos.grad, d_out.qvel.grad, d_out.qacc.grad],
-    outputs=[adj_qvel, adj_qacc, nonfinite],
-  )
-
-  # Short-circuit worlds with non-finite state/cotangent before replay and iterative solves so
-  # NaN states never burn full opt.iterations in PCG/CG, then restore NaN into lam for those worlds.
-  d_bwd = backward_io.clone_nograd(d)
-  wp.launch(
-    _sanitize_bwd_state,
-    dim=(nworld, nv),
-    inputs=[m.qpos0, d_out.qacc, nonfinite],
-    outputs=[d_bwd.qpos, d_bwd.qvel, d_bwd.qacc, adj_qacc],
-  )
-
-  # Replay the position stage of forward.forward; the metric factorisation may have been skipped.
-  smooth.kinematics(m, d_bwd)
-  smooth.com_pos(m, d_bwd)
-  smooth.flex(m, d_bwd)
-  smooth.crb(m, d_bwd)
-  if has_eq:
-    d_bwd.nacon.zero_()
-    constraint.make_constraint(m, d_bwd)
-  elif use_newton:
-    d_bwd.ne.zero_()
-    d_bwd.nf.zero_()
-    d_bwd.nl.zero_()
-    d_bwd.nefc.zero_()
-    d_bwd.nacon.zero_()
-    d_bwd.efc.jtdaj_nblock.zero_()
-  derivative.eff_build(m, d_bwd)
-  derivative.eff_shift(m, d_bwd)
-  derivative.eff_actuation(dataclasses.replace(m, opt=dataclasses.replace(m.opt, run_qacc_smooth=True)), d_bwd)
-  if has_eq:
-    constraint.regularize_constraint(m, d_bwd)
-
-  # Solve the symmetric adjoint system H lam = adj_qacc with the forward's solver:
-  lam = wp.empty((nworld, nv), dtype=float)
-  if use_newton:
-    _newton_constrained_solve(m, d_bwd, lam, adj_qacc)
-  elif has_eq:
-    _cg_constrained_solve(m, d_bwd, lam, adj_qacc, d_out.overflow)
-  else:
-    _metric_solve(m, d_bwd, lam, adj_qacc, d_out.overflow)
-  wp.launch(_fill_nonfinite_nan, dim=(nworld, nv), inputs=[nonfinite], outputs=[lam])
-
+  shape = (d_bwd.nworld, m.nflexvert)
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   # The stretch forces, Hessians, dampers and edge equalities act on world-frame vertices.
-  xlam = wp.empty((nworld, m.nflexvert), dtype=wp.vec3)
-  xacc = wp.empty((nworld, m.nflexvert), dtype=wp.vec3)
-  xvel = wp.empty((nworld, m.nflexvert), dtype=wp.vec3)
-  passive.flex_gather(m, d_bwd, xlam, lam)
+  xlam = wp.empty(shape, dtype=wp.vec3, requires_grad=False)
+  xacc = wp.empty(shape, dtype=wp.vec3, requires_grad=False)
+  xvel = wp.empty(shape, dtype=wp.vec3, requires_grad=False)
+  passive.flex_gather(m, d_bwd, xlam, bc.lam)
   passive.flex_gather(m, d_bwd, xacc, d_bwd.qacc)
   passive.flex_gather(m, d_bwd, xvel, d_bwd.qvel)
+  adj_xpos = wp.zeros(shape, dtype=wp.vec3, requires_grad=False)
+  adj_xvel = wp.zeros(shape, dtype=wp.vec3, requires_grad=False)
 
-  adj_xpos = wp.zeros((nworld, m.nflexvert), dtype=wp.vec3)
-  adj_xvel = wp.zeros((nworld, m.nflexvert), dtype=wp.vec3)
-  _accumulate_flex_vjp(m, d_bwd, xvel, xlam, xacc, has_eq, adj_xpos, adj_xvel)
-
-  res_qpos = wp.zeros((nworld, nv), dtype=float)
-  res_qvel = wp.zeros((nworld, nv), dtype=float)
-  passive.flex_scatter(m, d_bwd, res_qpos, adj_xpos)
-  passive.flex_scatter(m, d_bwd, res_qvel, adj_xvel)
-
-  adj_site_xpos = d_out.site_xpos.grad if m.nsite > 0 else None
-  if d_out.xpos.grad is not None or adj_site_xpos is not None:
+  # Per-law guards avoid compiling unused module="unique" kernels.
+  if m.nflexelem and m.nflexstiffness:
+    phi = wp.empty((d_bwd.nworld, m.nflexelem), dtype=float, requires_grad=False)
+    adj_phi = wp.ones_like(phi, requires_grad=False)
     wp.launch(
-      _slide_kinematics_vjp,
-      dim=(nworld, m.njnt),
+      _flex3d_phi_default(det_atomics),
+      dim=phi.shape,
       inputs=[
-        m.nsite,
-        m.jnt_qposadr,
-        m.jnt_bodyid,
-        m.site_bodyid,
-        m.body_subtreenum,
-        d_bwd.xaxis,
-        d_out.xpos.grad,
-        adj_site_xpos,
+        m.opt.timestep,
+        m.flex_dim,
+        m.flex_vertadr,
+        m.flex_edgeadr,
+        m.flex_elemadr,
+        m.flex_elemdataadr,
+        m.flex_stiffnessadr,
+        m.flex_elemedgeadr,
+        m.flex_elem,
+        m.flex_elemedge,
+        m.flexedge_length0,
+        m.flex_stiffness,
+        m.flex_damping,
+        m.flex_rigid,
+        m.flexedge_J_rownnz,
+        m.flex_elemflexid,
+        d_bwd.flexvert_xpos,
+        xvel,
+        xlam,
+        xacc,
       ],
-      outputs=[res_qpos],
+      outputs=[phi],
+      adj_inputs=[
+        *[None] * 10,
+        m.flexedge_length0.grad,
+        m.flex_stiffness.grad,
+        m.flex_damping.grad,
+        None,
+        None,
+        None,
+        adj_xpos,
+        adj_xvel,
+        None,
+        None,
+      ],
+      adj_outputs=[adj_phi],
+      adjoint=True,
     )
-  for name in _KINEMATICS_OUT_FIELDS:
-    arr = vars(d_out)[name]
-    if arr.size and arr.grad is not None:
-      arr.grad.zero_()
+    if m.has_flex_snh:
+      # The projection is differentiated at a frozen eigensystem; frozen inputs must not alias
+      # an array whose gradient Warp would pick up implicitly.
+      stiffness = wp.clone(m.flex_stiffness, requires_grad=False) if m.flex_stiffness.requires_grad else m.flex_stiffness
+      damping = wp.clone(m.flex_damping, requires_grad=False) if m.flex_damping.requires_grad else m.flex_damping
+      length0 = wp.clone(m.flexedge_length0, requires_grad=False) if m.flexedge_length0.requires_grad else m.flexedge_length0
+      wp.launch(
+        _flex3d_phi_snh(det_atomics),
+        dim=phi.shape,
+        inputs=[
+          m.opt.timestep,
+          m.flex_dim,
+          m.flex_vertadr,
+          m.flex_edgeadr,
+          m.flex_elemadr,
+          m.flex_elemdataadr,
+          m.flex_stiffnessadr,
+          m.flex_elemedgeadr,
+          m.flex_elem,
+          m.flex_elemedge,
+          m.flex_vert0,
+          m.flexedge_length0,
+          m.flex_size,
+          m.flex_stiffness,
+          m.flex_damping,
+          m.flex_rigid,
+          m.flex_elemflexid,
+          d_bwd.flexvert_xpos,
+          xvel,
+          d_bwd.flexvert_xpos,
+          xvel,
+          stiffness,
+          damping,
+          length0,
+          xlam,
+          xacc,
+          _SNH_MODES,
+        ],
+        outputs=[phi],
+        adj_inputs=[
+          *[None] * 10,
+          None,
+          m.flexedge_length0.grad,
+          None,
+          m.flex_stiffness.grad,
+          m.flex_damping.grad,
+          None,
+          None,
+          adj_xpos,
+          adj_xvel,
+          *[None] * 7,
+          _SNH_MODES,
+        ],
+        adj_outputs=[adj_phi],
+        adjoint=True,
+      )
 
-  wp.launch(
-    _write_input_adjoints,
-    dim=(nworld, nv),
-    inputs=[d_out.qpos.grad, adj_qvel, res_qpos, res_qvel, nonfinite],
-    outputs=[d.qpos.grad, d.qvel.grad],
-  )
-
-  # Applied forces enter qfrc_smooth linearly; rooted 3-slider Jacobians do not depend on qpos.
-  if d.qfrc_applied.grad is not None:
-    wp.launch(math_bwd.accum_cols(float), dim=(nworld, nv), outputs=[lam, d.qfrc_applied.grad])
-  if d.xfrc_applied.grad is not None:
+  if _has_edge_equality(m, d_bwd):
+    phi = wp.empty((d_bwd.nworld, m.eq_flex_adr.size, m.nflexedge), dtype=float, requires_grad=False)
     wp.launch(
-      _slide_xfrc_vjp,
-      dim=(nworld, m.nbody),
-      inputs=[m.body_weldid, m.body_dofnum, m.body_dofadr, d_bwd.cdof, lam],
-      outputs=[d.xfrc_applied.grad],
-    )
-  if (
-    d.qfrc_applied.grad is not None
-    and d_out.qfrc_applied.grad is not None
-    and d.qfrc_applied.grad.ptr != d_out.qfrc_applied.grad.ptr
-  ):
-    wp.launch(math_bwd.accum_cols(float), dim=d.qfrc_applied.shape, outputs=[d_out.qfrc_applied.grad, d.qfrc_applied.grad])
-  if (
-    d.xfrc_applied.grad is not None
-    and d_out.xfrc_applied.grad is not None
-    and d.xfrc_applied.grad.ptr != d_out.xfrc_applied.grad.ptr
-  ):
-    wp.launch(
-      math_bwd.accum_cols(wp.spatial_vector),
-      dim=d.xfrc_applied.shape,
-      outputs=[d_out.xfrc_applied.grad, d.xfrc_applied.grad],
+      _flex_eq_phi(det_atomics),
+      dim=phi.shape,
+      inputs=[
+        m.opt.timestep,
+        m.flex_vertadr,
+        m.flex_edgeadr,
+        m.flex_edgenum,
+        m.flex_edge,
+        m.flexedge_length0,
+        m.flexedge_invweight0,
+        m.eq_obj1id,
+        m.eq_solref,
+        m.eq_solimp,
+        m.eq_flex_adr,
+        m.flexedge_efcadr,
+        d_bwd.eq_active,
+        d_bwd.flexvert_xpos,
+        xvel,
+        xlam,
+        xacc,
+      ],
+      outputs=[phi],
+      adj_inputs=[
+        *[None] * 5,
+        m.flexedge_length0.grad,
+        None,
+        None,
+        m.eq_solref.grad,
+        m.eq_solimp.grad,
+        None,
+        None,
+        None,
+        adj_xpos,
+        adj_xvel,
+        None,
+        None,
+      ],
+      adj_outputs=[wp.ones_like(phi, requires_grad=False)],
+      adjoint=True,
     )
 
-  # Overwritten outputs and distinct user-input copies must be consumed after accumulation.
-  for name in _STEP_OUT_FIELDS + _USER_FIELDS:
-    output = vars(d_out)[name]
-    source = vars(d)[name]
-    if output.grad is not None and (source.grad is None or output.grad.ptr != source.grad.ptr):
-      output.grad.zero_()
+  # phi is -lam' * g, and _write_state subtracts the residual derivative.
+  passive.flex_scatter(m, d_bwd, bc.res_qpos, adj_xpos, scale=-1.0)
+  passive.flex_scatter(m, d_bwd, bc.res_qvel, adj_xvel, scale=-1.0)

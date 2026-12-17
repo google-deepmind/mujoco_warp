@@ -128,6 +128,9 @@ class ForwardTest(parameterized.TestCase):
     "mocap_grad",
     "solver",
     "tendon",
+    "skip_qacc_smooth",
+    "eq_solref",
+    "eq_solimp",
   )
   def test_unsupported_step(self, case):
     """Reject unsupported configurations before recording or updating state."""
@@ -135,6 +138,7 @@ class ForwardTest(parameterized.TestCase):
     tendon = '<tendon><fixed name="t"><joint joint="s" coef="1"/></fixed></tendon>' if case == "tendon" else ""
     free_body = '<body pos="1 0 1"><freejoint/><geom size=".1" mass="1"/></body>' if case == "implicitfast_free" else ""
     mocap_body = '<body mocap="true" pos="-1 0 1"><geom size=".1"/></body>' if case == "mocap_grad" else ""
+    equality = '<equality><joint joint1="s"/></equality>' if case in ("eq_solref", "eq_solimp") else ""
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -148,6 +152,7 @@ class ForwardTest(parameterized.TestCase):
           {mocap_body}
         </worldbody>
         {tendon}
+        {equality}
         <actuator>
           <motor joint="s" forcerange="-.5 .5"/>
         </actuator>
@@ -180,6 +185,13 @@ class ForwardTest(parameterized.TestCase):
       reason = "mocap_pos"
     elif case == "tendon":
       reason = "tendons"
+    elif case == "skip_qacc_smooth":
+      m.opt.run_qacc_smooth = False
+      reason = "run_qacc_smooth"
+    elif case in ("eq_solref", "eq_solimp"):
+      # The step rule declares these fields for discrete flex steps only.
+      vars(m)[case].requires_grad = True
+      reason = "only supported for discrete flex steps"
     else:
       m.opt.solver = mjw.SolverType.CG
       reason = "Newton"
@@ -188,7 +200,7 @@ class ForwardTest(parameterized.TestCase):
     with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, reason):
       mjw.step(m, d, out)
     self.assertEmpty(tape.launches)
-    if case not in ("model_param", "mocap_grad"):
+    if case not in ("model_param", "mocap_grad", "eq_solref", "eq_solimp"):
       self.assertIsNone(d.qpos.grad)
     np.testing.assert_array_equal(d.qpos.numpy(), initial)
 
@@ -591,8 +603,8 @@ class StateTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*out.sensordata.numpy()))
 
-  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast", "discrete"))
-  def test_step_out_of_place(self, nworld, integrator):
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast", "discrete"), run_qacc_smooth=(True, False))
+  def test_step_out_of_place(self, nworld, integrator, run_qacc_smooth):
     """Fresh and reused out-of-place outputs match in-place stepping and preserve inputs."""
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
@@ -614,7 +626,8 @@ class StateTest(parameterized.TestCase):
     qvel = np.array([[0.2, -0.1, -0.3, 0.1, 0.2, -0.1], [-0.3, 0.2, -0.1, -0.2, 0.1, 0.3]], np.float32)[:nworld]
     warmstart = np.array([[1, 2, -3, 4, -5, 6], [-2, 3, -4, 5, 6, -1]], np.float32)[:nworld]
     m.opt.warn_overflow &= ~OverflowType.ITERATIONS
-    m.opt.run_qacc_smooth = True
+    m.opt.run_qacc_smooth = run_qacc_smooth
+    self.assertEqual(smooth.skip_qacc_smooth(m, d), not run_qacc_smooth)
     current = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=4, njmax=8)
     target = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
     for state in (d, current):
@@ -657,47 +670,6 @@ class StateTest(parameterized.TestCase):
       current, target = target, current
     if nworld == 2:
       self.assertFalse(np.allclose(*d.qvel.numpy()))
-
-  @parameterized.product(nworld=(1, 2), integrator=("Euler", "discrete"))
-  def test_step_out_of_place_skip_qacc_smooth(self, nworld, integrator):
-    """Out-of-place steps that skip qacc_smooth (run_qacc_smooth=False) match in-place stepping."""
-    mjm, _, m, d = test_data.fixture(
-      xml=f"""
-      <mujoco>
-        <option integrator="{integrator}" iterations="50" tolerance="1e-10"/>
-        <worldbody>
-          <geom type="plane" size="2 2 .1"/>
-          <body pos="0 0 .09">
-            <freejoint/>
-            <geom size=".1" mass="1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """,
-      nworld=nworld,
-      nconmax=4,
-      njmax=8,
-    )
-    qvel = np.array([[0.2, -0.1, -0.3, 0.1, 0.2, -0.1], [-0.3, 0.2, -0.1, -0.2, 0.1, 0.3]], np.float32)[:nworld]
-    d.qvel.assign(qvel)
-    mjw.forward(m, d)
-    m.opt.run_qacc_smooth = False
-    self.assertTrue(smooth.skip_qacc_smooth(m, d))
-    current = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
-    target = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
-    mjw.step(m, d, current)
-    mjw.step(m, d)
-    fields = ("qpos", "qvel", "qacc", "qacc_warmstart", "qacc_smooth", "qLD", "qLDiagInv", "time")
-    for _ in range(3):
-      fresh = mjw.make_data(mjm, nworld=nworld, nconmax=4, njmax=8)
-      mjw.step(m, current, fresh)
-      mjw.step(m, current, target)
-      mjw.step(m, d)
-      for result in (fresh, target):
-        for name in (*fields, "nacon", "nefc"):
-          np.testing.assert_allclose(vars(result)[name].numpy(), vars(d)[name].numpy(), rtol=1e-5, atol=1e-5, err_msg=name)
-      current, target = target, current
-    self.assertGreater(d.nefc.numpy().max(), 0)
 
   @parameterized.parameters("ipc", "no_collision")
   def test_step_out_of_place_unsupported(self, mode):

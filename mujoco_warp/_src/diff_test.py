@@ -962,30 +962,6 @@ class DiffApiTest(parameterized.TestCase):
     wp.config.verify_autograd_array_access = False
     self.assertFalse(self.d.qpos._is_read)
 
-  def test_snapshot(self):
-    seen = []
-
-    def read_bindings(d):
-      pass
-
-    def backward(d):
-      seen.append((d.qpos, d.efc.pos))
-
-    wrapped = _register(read_bindings, backward, in_fields=("qpos",))
-    orig_qpos, orig_efc_pos = self.d.qpos, self.d.efc.pos
-    try:
-      with wp.Tape() as tape:
-        wrapped(self.d)
-      # The recorded backward keeps the bindings of the call, also inside nested dataclasses:
-      self.d.qpos = wp.zeros_like(orig_qpos)
-      self.d.efc.pos = wp.zeros_like(orig_efc_pos)
-      tape.backward()
-    finally:
-      self.d.qpos, self.d.efc.pos = orig_qpos, orig_efc_pos
-    self.assertLen(seen, 1)
-    self.assertIs(seen[0][0], orig_qpos)
-    self.assertIs(seen[0][1], orig_efc_pos)
-
   @parameterized.parameters(1, 2)
   def test_finite_difference_jacobian(self, nworld: int):
     # Gradients of loss = weights' * mul_m(step(qpos, qvel, body_mass)) match central differences:

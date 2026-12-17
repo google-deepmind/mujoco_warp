@@ -35,6 +35,7 @@ from mujoco_warp._src import solver
 from mujoco_warp._src import support
 from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
 from mujoco_warp._src.backward import constraint as constraint_bwd
+from mujoco_warp._src.backward import flex as flex_bwd
 from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
@@ -72,6 +73,14 @@ _REPLAY_POSE_FIELDS = (
   "subtree_com",
   "cinert",
   "cdof",
+)
+_REPLAY_FLEX_FIELDS = (
+  "flex_hessian_valid",
+  "flexnode_xpos",
+  "flexvert_xpos",
+  "flexedge_J",
+  "flexedge_length",
+  "flexedge_velocity",
 )
 
 KINEMATICS_IN_FIELDS = ("qpos",)
@@ -271,6 +280,8 @@ def copy_state_step(m: Model, d: Data, d_out: Data):
     fields += ["qacc_smooth", "qLD", "qLDiagInv"]
     if m.opt.integrator == IntegratorType.DISCRETE:
       fields += ["qHLD", "qHDiagInv"]
+      if m.efm_chol_active:
+        fields.append("efm_L_val")
   for name in fields:
     src, dst = vars(d)[name], vars(d_out)[name]
     if src.size and src is not dst:
@@ -288,9 +299,11 @@ def _accumulate_copies(d_in: Data, d_out: Data, fields: tuple[str, ...]):
 
 def _create_backward_context(m: Model, d: Data) -> BackwardContext:
   """Allocate inline cross-stage workspace for a single backward pass."""
-  solver_ctx = (
-    solver.create_solver_context(m, d) if d.njmax and m.nv and not (m.opt.disableflags & DisableBit.CONSTRAINT) else None
+  # The discrete Newton solve includes the effective metric even without constraint rows.
+  need_newton = m.opt.solver == SolverType.NEWTON and (
+    not (m.opt.disableflags & DisableBit.CONSTRAINT) or m.opt.integrator == IntegratorType.DISCRETE
   )
+  solver_ctx = solver.create_solver_context(m, d) if d.njmax and m.nv and need_newton else None
   return BackwardContext(
     adj_qpos=wp.zeros_like(d.qpos, requires_grad=False),
     adj_qvel=wp.zeros_like(d.qvel, requires_grad=False),
@@ -317,6 +330,11 @@ def _replay_kinematics(m: Model, d_bwd: Data) -> Data:
       wp.copy(vars(poses)[name], src)
   smooth.kinematics(m, poses)
   smooth.com_pos(m, poses)
+  if m.nflex:
+    poses = dataclasses.replace(
+      poses, **{name: wp.empty_like(vars(poses)[name], requires_grad=False) for name in _REPLAY_FLEX_FIELDS}
+    )
+    smooth.flex(m, poses)
   return poses
 
 
@@ -460,9 +478,12 @@ def kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
 
 def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
   """Reject features whose contribution to the residual is not yet differentiated."""
+  if d_out is None or d_out is d:
+    return ("pass a separate d_out for each recorded step",)
+  if m.opt.integrator == IntegratorType.DISCRETE:
+    return flex_bwd.step_supported(m, d)
   checks = (
     (m.nflex, "deformable bodies"),
-    (d_out is None or d_out is d, "pass a separate d_out for each recorded step"),
     (m.opt.solver != SolverType.NEWTON, "step supports only the Newton solver"),
     (m.opt.iterations <= 0, "step requires solver iterations > 0"),
     (m.opt.noslip_iterations > 0, "step does not support the noslip solver"),
@@ -488,6 +509,10 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
   for unsupported_flag, reason in checks:
     if unsupported_flag:
       return (reason,)
+  # The step rule lists these fields for the discrete flex path, so diff does not flag them here.
+  params = [name for name in flex_bwd.STEP_MODEL_FIELDS if vars(m)[name].size and vars(m)[name].requires_grad]
+  if params:
+    return (f"model parameter gradients ({', '.join(params)}) are only supported for discrete flex steps",)
 
   callbacks = []
   if not (m.opt.disableflags & DisableBit.ACTUATION):
@@ -621,13 +646,21 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
   uses_velocity_solve = Q is not None
 
   hessian_rhs = _advance_backward(m, d_out, d_bwd, bc, Q, qacc_step)
-  solver_bwd.solve_backward(m, d_bwd, hessian_rhs, bc, adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None)
+  is_discrete = m.opt.integrator == IntegratorType.DISCRETE
+  if is_discrete and bc.solver_ctx is None:
+    flex_bwd.solve_backward(m, d_bwd, hessian_rhs, bc.lam, d_out.overflow)
+  else:
+    solver_bwd.solve_backward(m, d_bwd, hessian_rhs, bc, adj_efc_Ma=bc.adj_efc_Ma if uses_velocity_solve else None)
 
   smooth_bwd.kinematics_backward(m, d, d_out, d_bwd)
   _accumulate_copies(d, d_out, ("ctrl", "qfrc_applied", "xfrc_applied"))
 
-  constraint_bwd.constraint_backward(m, d_bwd, bc)
-  smooth_bwd.smooth_backward(m, d, d_out, d_bwd, qacc_step, bc, uses_velocity_solve=uses_velocity_solve)
+  if is_discrete:
+    flex_bwd.flex_backward(m, d_bwd, bc)
+    smooth_bwd.applied_forces_backward(m, d, d_bwd, bc.lam)
+  else:
+    constraint_bwd.constraint_backward(m, d_bwd, bc)
+    smooth_bwd.smooth_backward(m, d, d_out, d_bwd, qacc_step, bc, uses_velocity_solve=uses_velocity_solve)
 
   # Consume output state gradients and propagate accumulated cotangents to input state.
   wp.launch(
