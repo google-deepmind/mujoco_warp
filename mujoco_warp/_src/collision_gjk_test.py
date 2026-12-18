@@ -21,6 +21,8 @@ from absl.testing import parameterized
 from mujoco_warp import Data
 from mujoco_warp import GeomType
 from mujoco_warp import Model
+from mujoco_warp import collision
+from mujoco_warp import kinematics
 from mujoco_warp import test_data
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
@@ -2515,6 +2517,195 @@ class GJKTest(parameterized.TestCase):
         idx = out.numpy()[0]
         self.assertEqual(len(set(idx.tolist())), 4, f"repeated index {idx} for npoly={npoly}")
         self.assertTrue(np.all((idx >= 0) & (idx < npoly)))
+
+  def test_uv_sphere_hillclimb_overlap(self):
+    """Test hillclimb_hull float32 tie-breaking on rotated 32x32 UV spheres."""
+    grid = 32
+    theta = np.linspace(0.0, np.pi, grid, dtype=np.float32)
+    phi = np.linspace(0.0, 2.0 * np.pi, grid, dtype=np.float32)
+    tt, pp = np.meshgrid(theta, phi, indexing="ij")
+    unit = np.stack(
+      [np.sin(tt) * np.cos(pp), np.sin(tt) * np.sin(pp), np.cos(tt)], axis=-1
+    ).reshape(-1, 3)
+    v2 = " ".join(f"{x:.8g}" for x in (2.0 * unit).ravel())
+    v1 = " ".join(f"{x:.8g}" for x in unit.ravel())
+
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option ccd_iterations="100"/>
+        <compiler inertiafromgeom="false"/>
+        <asset>
+          <mesh name="m2" vertex="{v2}"/>
+          <mesh name="m1" vertex="{v1}"/>
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <geom type="mesh" mesh="m2"/>
+          </body>
+          <body>
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+            <geom type="mesh" mesh="m1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    # both 32x32 UV sphere hulls must use the hillclimb graph
+    self.assertTrue(np.all(m.mesh_graphadr.numpy() >= 0))
+    self.assertTrue(np.all(m.mesh_hullvertadr.numpy() >= 0))
+
+    # 32x32 UV-sphere tessellation departs from ideal sphere radius by ~0.016
+    tess_tol = 0.025
+    base_qpos = d.qpos.numpy().copy()
+    for rz_deg, ry_deg, py in ((86.0, 52.0, -1.0), (64.0, 151.0, 1.0)):
+      with self.subTest(rz_deg=rz_deg, ry_deg=ry_deg, py=py):
+        rz, ry = np.deg2rad(rz_deg), np.deg2rad(ry_deg)
+        cz, sz = np.cos(0.5 * rz), np.sin(0.5 * rz)
+        cy, sy = np.cos(0.5 * ry), np.sin(0.5 * ry)
+        qpos = base_qpos.copy()
+        qpos[0, 1] = py
+        qpos[0, 3:7] = (cz * cy, -sz * sy, cz * sy, sz * cy)
+        d.qpos.assign(qpos)
+        kinematics(m, d)
+        d.nacon.fill_(-1)
+        d.contact.geom.fill_(-1)
+        d.contact.dist.fill_(wp.inf)
+        d.contact.frame.fill_(wp.inf)
+        collision(m, d)
+        ncon = int(d.nacon.numpy()[0])
+        self.assertGreaterEqual(ncon, 1)
+        geom = d.contact.geom.numpy()[0]
+        dist = float(d.contact.dist.numpy()[0])
+        normal_y = float(d.contact.frame.numpy()[0, 0, 1])
+        self.assertEqual(tuple(geom), (0, 1))
+        self.assertAlmostEqual(dist, -2.0, delta=tess_tol)
+        self.assertGreater(-py * normal_y, 0.99)
+
+  def test_hillclimb_rounding_tie_break(self):
+    """Test hillclimb_hull resolves float32 dot-product rounding ties via edge differences."""
+    nsides = 24
+    angles = np.linspace(0.0, 2.0 * np.pi, nsides, endpoint=False)
+    ring = np.stack([np.cos(angles), np.sin(angles)], axis=-1)
+    verts = np.vstack([
+      np.column_stack([ring, np.full(nsides, -1.0)]),
+      np.column_stack([ring, np.full(nsides, 1.0)]),
+    ])
+    vstr = " ".join(f"{x:.8g}" for x in verts.ravel())
+    # include a dummy hull ahead of prism to exercise non-zero vert/graph/hullvert addresses
+    _, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>
+          <mesh name="prism" vertex="{vstr}"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="prism"/>
+          {self._DUMMY_GEOM}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertGreater(int(m.mesh_vertadr.numpy()[1]), 0)
+    self.assertGreaterEqual(int(m.mesh_graphadr.numpy()[1]), 0)
+    self.assertGreaterEqual(int(m.mesh_hullvertadr.numpy()[1]), 0)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _support_kernel(
+      # Model:
+      mesh_vertadr: wp.array[int],
+      mesh_vertnum: wp.array[int],
+      mesh_graphadr: wp.array[int],
+      mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
+      mesh_vert: wp.array[wp.vec3],
+      mesh_graph: wp.array[int],
+      mesh_hullblk: wp.array[wp.vec2i],
+      mesh_hulledge_vert: wp.array[vec12],
+      mesh_hulledge_id: wp.array[wp.vec4i],
+      mesh_polynum: wp.array[int],
+      mesh_polyadr: wp.array[int],
+      mesh_polyvertadr: wp.array[int],
+      mesh_polyvertnum: wp.array[int],
+      mesh_polyvert: wp.array[int],
+      mesh_polymapadr: wp.array[int],
+      mesh_polymapnum: wp.array[int],
+      mesh_polymap: wp.array[int],
+      mesh_graphvert: wp.array[wp.vec3],
+      # In:
+      dirs: wp.array[wp.vec3],
+      # Out:
+      points_out: wp.array[wp.vec3],
+    ):
+      dirid = wp.tid()
+      geom = Geom()
+      geom.pos = wp.vec3(0.0)
+      geom.rot = wp.identity(n=3, dtype=float)
+      geom.dataid = 1
+      geom.vertadr = mesh_vertadr[1]
+      geom.vertnum = mesh_vertnum[1]
+      geom.extrema = mesh_extrema
+      geom.vert = mesh_vert
+      geom.graphadr = mesh_graphadr[1]
+      geom.graph = mesh_graph
+      geom.hullvertadr = mesh_hullvertadr[1]
+      geom.hullblk = mesh_hullblk
+      geom.hulledge_vert = mesh_hulledge_vert
+      geom.hulledge_id = mesh_hulledge_id
+      geom.mesh_polynum = mesh_polynum[1]
+      geom.mesh_polyadr = mesh_polyadr[1]
+      geom.mesh_polyvertadr = mesh_polyvertadr
+      geom.mesh_polyvertnum = mesh_polyvertnum
+      geom.mesh_polyvert = mesh_polyvert
+      geom.mesh_polymapadr = mesh_polymapadr
+      geom.mesh_polymapnum = mesh_polymapnum
+      geom.mesh_polymap = mesh_polymap
+      geom.graphvert = mesh_graphvert
+      geom.index = -1
+      points_out[dirid] = support(geom, GeomType.MESH, dirs[dirid]).point
+
+    tilt = 1e-8
+    dirs = wp.array(
+      [[tilt, 0.0, 1.0], [-tilt, 0.0, 1.0], [0.0, tilt, 1.0], [0.0, -tilt, 1.0]],
+      dtype=wp.vec3,
+    )
+    expected = np.array(
+      [[1.0, 0.0, 1.0], [-1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, -1.0, 1.0]],
+      dtype=np.float32,
+    )
+    points = wp.full(4, wp.vec3(wp.inf), dtype=wp.vec3)
+    wp.launch(
+      _support_kernel,
+      dim=4,
+      inputs=[
+        m.mesh_vertadr,
+        m.mesh_vertnum,
+        m.mesh_graphadr,
+        m.mesh_hullvertadr,
+        m.mesh_extrema,
+        m.mesh_vert,
+        m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
+        m.mesh_polynum,
+        m.mesh_polyadr,
+        m.mesh_polyvertadr,
+        m.mesh_polyvertnum,
+        m.mesh_polyvert,
+        m.mesh_polymapadr,
+        m.mesh_polymapnum,
+        m.mesh_polymap,
+        m.mesh_graphvert,
+        dirs,
+      ],
+      outputs=[points],
+    )
+    np.testing.assert_allclose(points.numpy(), expected, atol=1e-6)
 
 
 if __name__ == "__main__":
