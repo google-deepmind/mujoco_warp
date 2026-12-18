@@ -1791,6 +1791,24 @@ class CapsuleCapsuleTest(parameterized.TestCase):
     np.testing.assert_allclose(pos.numpy()[0], [[0.085, 0.0, -h], [0.085, 0.0, h]], atol=1e-5)
     np.testing.assert_allclose(normal.numpy()[0], [[nx, 0.0, 0.0], [nx, 0.0, 0.0]], atol=1e-5)
 
+  @parameterized.parameters(-1, 1)
+  def test_endpoint_at_large_offset(self, sign):
+    """A common translation preserves a small gap or overlap at a capsule tip."""
+    # All inputs are exact in float32. The world endpoint rounds to 1024.25.
+    d = sign * 2**-16
+    cap1 = (wp.vec3(1024.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), 0.125, 0.25 - 2 * d)
+    cap2 = (wp.vec3(1024.5, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0), 0.125 + d, 0.25)
+
+    dist = wp.zeros(1, dtype=wp.vec2)
+    pos = wp.zeros(1, dtype=mat23)
+    normal = wp.zeros(1, dtype=mat23)
+    wp.launch(capsule_capsule_kernel, dim=1, inputs=[*cap1, *cap2], outputs=[dist, pos, normal])
+
+    # The signed distance is 0.5 - (0.25 - 2*d) - 0.125 - (0.125 + d) = d.
+    np.testing.assert_allclose(dist.numpy()[0], [d, np.inf], atol=1e-6)
+    np.testing.assert_allclose(normal.numpy()[0, 0], [1.0, 0.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(pos.numpy()[0, 0], [1024.375, 0.0, 0.0], atol=1e-6, rtol=0)
+
 
 @wp.kernel(enable_backward=False)
 def capsule_tetrahedron_kernel(
