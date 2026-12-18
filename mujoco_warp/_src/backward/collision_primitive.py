@@ -377,8 +377,7 @@ def _primitive_replay(
   return dist, pos, math.make_frame(n)
 
 
-# Let the compiler propagate the static geom types through wp.grad into contact replay.
-@wp.func(inline=True)
+@wp.func
 def _primitive_contract(
   # In:
   pos0: wp.vec3,
