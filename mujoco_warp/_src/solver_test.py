@@ -7476,6 +7476,25 @@ class ProximalSolverTest(parameterized.TestCase):
       self.assertTrue(np.any(d_cur.tree_awake.numpy() == 0))
     self._assert_h_perm_solve_parity(m_ds, m_ds_unperm, d_sp, d_sn)
 
+  def test_newton_h_perm_elliptic_incremental(self):
+    """Permuted incremental elliptic solve above one tile matches unpermuted."""
+    xml = self._make_h_perm_xml("Euler", "elliptic")
+    mjm, mjd, m, _ = test_data.fixture(xml=xml)
+    self.assertTrue(m.has_h_perm)
+    self.assertGreater(m.nv, types.H_ONE_TILE_MAX)
+    self.assertTrue(solver._incremental_elliptic(m))
+    mjd.ctrl[:] = [0.05, 0.04]
+    # the box slides: its contacts are in the cone's middle zone
+    mjd.qvel[-6] = 0.5
+    for _ in range(3):
+      mujoco.mj_step(mjm, mjd)
+    mujoco.mj_forward(mjm, mjd)
+    m_unperm = self._unpermuted_model(mjm, m)
+    d_p = mjw.put_data(mjm, mjd)
+    d_n = mjw.put_data(mjm, mjd)
+    self._assert_h_perm_solve_parity(m, m_unperm, d_p, d_n, clear_warmstart=True)
+    self.assertTrue(np.any(d_p.efc.state.numpy() == types.ConstraintState.CONE))
+
   @parameterized.parameters(
     ("Euler", False, False),
     ("discrete", False, False),
