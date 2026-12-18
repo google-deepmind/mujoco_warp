@@ -1275,8 +1275,8 @@ def _collide_mesh_convex(
   epa_vert: wp.array[wp.vec3],
   epa_vert_index: wp.array[int],
   epa_face: wp.array[int],
-  epa_pr: wp.array[wp.vec3],
-  epa_norm2: wp.array[float],
+  epa_face_normal: wp.array[wp.vec3],
+  epa_face_dist: wp.array[float],
   epa_horizon: wp.array[int],
   tolerance: float,
   ccd_iterations: int,
@@ -1336,8 +1336,8 @@ def _collide_mesh_convex(
     epa_vert,
     epa_vert_index,
     epa_face,
-    epa_pr,
-    epa_norm2,
+    epa_face_normal,
+    epa_face_dist,
     epa_horizon,
     warn_overflow,
     worldid,
@@ -2218,6 +2218,7 @@ def _flex_narrowphase(
   has_1d_2d: bool = False,
   has_1d_3d: bool = False,
   has_flex_rod_box: bool = False,
+  has_2d_flex: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=grid_stride)
   def kernel(
@@ -2261,8 +2262,8 @@ def _flex_narrowphase(
     epa_vert_out: wp.array2d[wp.vec3],
     epa_vert_index_out: wp.array2d[int],
     epa_face_out: wp.array2d[int],
-    epa_pr_out: wp.array2d[wp.vec3],
-    epa_norm2_out: wp.array2d[float],
+    epa_face_normal_out: wp.array2d[wp.vec3],
+    epa_face_dist_out: wp.array2d[float],
     epa_horizon_out: wp.array2d[int],
     cand_dist_out: wp.array[float],
     cand_pos_out: wp.array[wp.vec3],
@@ -2315,8 +2316,45 @@ def _flex_narrowphase(
     if flexid1 != flexid2:
       mix_margin = flex_margin[flexid1] + flex_margin[flexid2] + flex_gap[flexid1] + flex_gap[flexid2]
 
-    use_ccd = bool(True)
+    if wp.static(has_2d_flex):
+      if dim1 == 2 and dim2 == 2:
+        a0 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[0]]
+        a1 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[1]]
+        a2 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[2]]
+        b0 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[0]]
+        b1 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[1]]
+        b2 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[2]]
+        handled, tt_dist, tt_pos, tt_nrm = collision_primitive_core.triangle_triangle(
+          a0, a1, a2, radius1, b0, b1, b2, radius2, mix_margin
+        )
+        if handled:
+          if tt_dist < mix_margin:
+            _write_candidate(
+              max_candidates,
+              tt_dist,
+              tt_pos,
+              tt_nrm,
+              -2,
+              flexid1,
+              flexid2,
+              e1,
+              e2,
+              worldid,
+              wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+              overflow_out,
+              cand_dist_out,
+              cand_pos_out,
+              cand_nrm_out,
+              cand_geom_out,
+              cand_flex_out,
+              cand_elem_out,
+              cand_vert_out,
+              cand_worldid_out,
+              ncand_out,
+            )
+          return
 
+    use_ccd = bool(True)
     if dim1 == 1 and dim2 == 1:
       box1 = bool(False)
       box2 = bool(False)
@@ -2831,8 +2869,8 @@ def _flex_narrowphase(
         epa_vert_out[slot],
         epa_vert_index_out[slot],
         epa_face_out[slot],
-        epa_pr_out[slot],
-        epa_norm2_out[slot],
+        epa_face_normal_out[slot],
+        epa_face_dist_out[slot],
         epa_horizon_out[slot],
         wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
         worldid,
@@ -3036,8 +3074,8 @@ def _flex_narrowphase_elem_detect(
     epa_vert: wp.array2d[wp.vec3],
     epa_vert_index: wp.array2d[int],
     epa_face: wp.array2d[int],
-    epa_pr: wp.array2d[wp.vec3],
-    epa_norm2: wp.array2d[float],
+    epa_face_normal: wp.array2d[wp.vec3],
+    epa_face_dist: wp.array2d[float],
     epa_horizon: wp.array2d[int],
     nccd: wp.array[int],
     ccd_iterations: int,
@@ -3408,8 +3446,8 @@ def _flex_narrowphase_elem_detect(
             epa_vert[row],
             epa_vert_index[row],
             epa_face[row],
-            epa_pr[row],
-            epa_norm2[row],
+            epa_face_normal[row],
+            epa_face_dist[row],
             epa_horizon[row],
             tolerance,
             ccd_iterations,
@@ -3619,8 +3657,8 @@ def _flex_narrowphase_elem_detect(
             epa_vert[row],
             epa_vert_index[row],
             epa_face[row],
-            epa_pr[row],
-            epa_norm2[row],
+            epa_face_normal[row],
+            epa_face_dist[row],
             epa_horizon[row],
             wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
             worldid,
@@ -3883,8 +3921,8 @@ def _classify_candidate(
     return True, f0, q0, f1, q1, nrm, eps, True
   fl0 = flex_pair[0]
   fl1 = flex_pair[1]
-  # 1D:{1D,2D,3D} use analytic colliders (degenerate flat-tet CCD fallbacks keep this path)
-  analytic = flex_dim[fl0] == 1 or flex_dim[fl1] == 1
+  # 1D:{1D,2D,3D} and 2D:2D use analytic colliders (degenerate CCD fallbacks keep this path)
+  analytic = (flex_dim[fl0] == 1 or flex_dim[fl1] == 1) or (flex_dim[fl0] == 2 and flex_dim[fl1] == 2)
   if not analytic:
     eps = wp.min(1e-2, 2.0 * wp.sqrt(opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]))
   f0, q0 = _classify_flex_feature(
@@ -4876,8 +4914,8 @@ class FlexWorkspace:
   epa_vert: wp.array
   epa_vert_index: wp.array
   epa_face: wp.array
-  epa_pr: wp.array
-  epa_norm2: wp.array
+  epa_face_normal: wp.array
+  epa_face_dist: wp.array
   epa_horizon: wp.array
 
   # Optional FPS & CCD buffers
@@ -4967,8 +5005,8 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
     epa_vert=wp.empty(shape=(capacity, 10 + 2 * epa_iterations), dtype=wp.vec3),
     epa_vert_index=wp.empty(shape=(capacity, 10 + 2 * epa_iterations), dtype=int),
     epa_face=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int),
-    epa_pr=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3),
-    epa_norm2=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
+    epa_face_normal=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3),
+    epa_face_dist=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
     epa_horizon=wp.empty(shape=(capacity, epa_horizon_size(epa_iterations)), dtype=int),
     nccd=nccd,
     nthread=nthread,
@@ -5387,8 +5425,8 @@ def _detect_elem_geom_candidates(
       ws.epa_vert,
       ws.epa_vert_index,
       ws.epa_face,
-      ws.epa_pr,
-      ws.epa_norm2,
+      ws.epa_face_normal,
+      ws.epa_face_dist,
       ws.epa_horizon,
       ws.nccd,
       epa_iterations,
@@ -5464,7 +5502,9 @@ def _run_flex_narrowphase(
   has_1d_2d = bool(m.has_1d_flex and m.has_2d_flex)
   has_1d_3d = bool(m.has_1d_flex and m.has_3d_flex)
   wp.launch(
-    _flex_narrowphase(int(m.opt.warn_overflow), ws.nthread > 0, has_1d_2d, has_1d_3d, bool(m.has_flex_rod_box)),
+    _flex_narrowphase(
+      int(m.opt.warn_overflow), ws.nthread > 0, has_1d_2d, has_1d_3d, bool(m.has_flex_rod_box), bool(m.has_2d_flex)
+    ),
     dim=d.naconmax,
     max_blocks=max_blocks,
     block_dim=block_dim,
@@ -5506,8 +5546,8 @@ def _run_flex_narrowphase(
       ws.epa_vert,
       ws.epa_vert_index,
       ws.epa_face,
-      ws.epa_pr,
-      ws.epa_norm2,
+      ws.epa_face_normal,
+      ws.epa_face_dist,
       ws.epa_horizon,
       ws.dist,
       ws.pos,

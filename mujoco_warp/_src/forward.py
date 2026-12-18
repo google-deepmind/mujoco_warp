@@ -4990,8 +4990,14 @@ def discrete(m: Model, d: Data):
 
 
 @event_scope
-def step(m: Model, d: Data):
+def step(m: Model, d: Data, d_out: Optional[Data] = None):
   """Advance simulation."""
+  if d_out is not None and d_out is not d:
+    from mujoco_warp._src.backward import forward as forward_bwd  # noqa: PLC0415
+
+    forward_bwd.copy_state_step(m, d, d_out)
+    d = d_out
+
   forward(m, d)
 
   if m.opt.integrator == IntegratorType.EULER:

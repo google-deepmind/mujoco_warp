@@ -31,6 +31,7 @@ from mujoco_warp import ConeType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import island
+from mujoco_warp._src import island_solver
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
@@ -478,6 +479,80 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(nsolving.numpy()[0], 0)
     self.assertEqual(overflow.numpy()[0], 0)
 
+  @parameterized.parameters("onchip", "megakernel", "per_phase", "island_onchip", "island_megakernel")
+  def test_unchanged_search_stops_at_line_minimum(self, path):
+    """A step that keeps every constraint state ends the solve at the line minimum.
+
+    The first linesearch of these stiff loop closures ends a few ulps short of the Newton step. The
+    remaining step along the unchanged search is rounding noise, not another iteration.
+    """
+    if path in ("onchip", "megakernel", "island_onchip") and not wp.get_device().is_cuda:
+      self.skipTest("The megakernels need CUDA")
+    is_island = path.startswith("island")
+    if is_island:
+      self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    if path == "island_megakernel":
+      self.enterContext(mock.patch.object(island_solver, "_onchip_groups", return_value=0))
+    elif path == "megakernel":
+      self.enterContext(mock.patch.object(solver, "_megakernel_onchip", return_value=False))
+    elif path == "per_phase":
+      self.enterContext(mock.patch.object(solver, "_megakernel_supported", return_value=False))
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep="2e-4" integrator="implicitfast"/>
+        <worldbody>
+          <replicate count="2" offset="0 0 1">
+            <body pos="0.1 0 0">
+              <inertial pos="0 0 0" mass="0.32" diaginertia="8.53333e-05 0.00110933 0.00110933"/>
+              <joint pos="-0.1 0 0"/>
+              <body pos="0.25 0.2 0" quat="0.894427 0 0 0.447214">
+                <inertial pos="0 0 0" mass="0.8" diaginertia="0.000213333 0.0167733 0.0167733"/>
+                <joint pos="-0.25 0 0"/>
+                <body name="rocker" pos="0.09 -0.12 0" quat="0.316228 0 0 -0.948683">
+                  <inertial pos="0 0 0" mass="0.64" diaginertia="0.000170667 0.00861867 0.00861867"/>
+                  <joint pos="-0.2 0 0"/>
+                </body>
+              </body>
+            </body>
+          </replicate>
+        </worldbody>
+        <equality>
+          <connect body1="world" body2="rocker0" anchor="0.5 0 0" solref="0.001"/>
+          <connect body1="world" body2="rocker1" anchor="0.5 0 1" solref="0.001"/>
+        </equality>
+      </mujoco>
+      """,
+      overrides={
+        "opt.run_qacc_smooth": False,
+        # (the island solver takes sparse Jacobians only)
+        "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE if is_island else mujoco.mjtJacobian.mjJAC_DENSE,
+      },
+      nworld=2,
+    )
+    if path in ("onchip", "megakernel"):
+      self.assertTrue(solver._megakernel_supported(m))
+      self.assertEqual(solver._megakernel_onchip(m, d), path == "onchip")
+    self.assertEqual(island.island_rows(m), is_island)
+    if is_island:
+      self.assertEqual(bool(island_solver._onchip_groups(m, d)), path == "island_onchip")
+    # world 0 at a step of a four-bar linkage, world 1 at the same point without a warmstart
+    qacc_warmstart = np.tile([13158.857, -21509.562, -66.121124], 2)
+    d.qpos.assign(np.tile([5.2635360e-04, -8.6038146e-04, -2.6446942e-06], (2, 2)))
+    d.qvel.assign(np.tile([2.631768, -4.3019075, -0.013223471], (2, 2)))
+    d.qacc_warmstart.assign([qacc_warmstart, np.zeros(6)])
+    d.qfrc_applied.assign(np.tile([365.14175, 0.0, 0.0], (2, 2)))
+    mjw.forward(m, d)
+
+    np.testing.assert_array_equal(d.overflow.numpy() & types.OverflowType.LS_ITERATIONS, 0)
+    self.assertEqual(d.solver_niter.numpy()[0], 1)
+    mjd.qpos[:] = d.qpos.numpy()[0]
+    mjd.qvel[:] = d.qvel.numpy()[0]
+    mjd.qacc_warmstart[:] = qacc_warmstart
+    mjd.qfrc_applied[:] = d.qfrc_applied.numpy()[0]
+    mujoco.mj_forward(mjm, mjd)
+    np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], mjd.qfrc_constraint, atol=3e-3)
+
   def test_solve_done_iterations_overflow(self):
     """Newton records overflow when iteration limit reached without convergence."""
     solver_niter = wp.zeros(1, dtype=int)
@@ -860,7 +935,7 @@ class SolverTest(parameterized.TestCase):
       self.assertLess(nr, nrv)
       self.assertLess(nrv, d.nefc.numpy().max())
     self.assertTrue(solver._megakernel_onchip(m, d))
-    self.assertEqual(solver._onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
+    self.assertEqual(solver.onchip_block_dim(m.nv), 32 if nbox == 3 else 64)
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d))
     if cone == ConeType.ELLIPTIC:
       # contacts in the middle zone of their cone, which add rows to the Hessian: with the small
@@ -1202,7 +1277,8 @@ class SolverTest(parameterized.TestCase):
     d.efc.Ma.fill_(3.0)
     d.qfrc_smooth.fill_(1.0)
     ctx.Jaref.assign(jaref)
-    ctx.alpha.assign(np.array([0.1, 0.5, 0.2, 0.3]))
+    # the step left to the line minimum, grad_scale - alpha for alphas 0.1, 0.5, 0.2, 0.3
+    ctx.ls_remaining.assign(np.array([np.inf, 1.5, 6.8, np.inf]))
     ctx.done.assign(np.array([False, False, True, False]))
     ctx.ls_exhausted.assign(np.array([False, False, False, True]))
     d.qfrc_constraint.fill_(9.0)
@@ -1243,7 +1319,7 @@ class SolverTest(parameterized.TestCase):
         d.njmax,
         ctx.Jaref,
         ctx.ls_exhausted,
-        ctx.alpha,
+        ctx.ls_remaining,
         ctx.done,
       ],
       outputs=[
