@@ -7553,19 +7553,11 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
 
 @cache_kernel
 def _update_gradient_cholesky_blocked_sparse_tiles(
-  tile_size: int, matrix_size: int, vector_size: int, compute_sums: bool = True, pool: bool = False
+  tile_size: int, matrix_size: int, vector_size: int, compute_sums: bool = True
 ):
-  """Blocked sparse-tile Cholesky factorization and solve, a block per world.
-
-  pool: the problems of PoolProblems (matrix_size, vector_size: the largest), with H's upper tiles
-  as rows of the pool (see _cholesky_sparse_column).
-  """
   COMPUTE_SUMS = compute_sums
-  POOL = pool
-  if pool and not compute_sums:
-    raise ValueError("The pool's problems take the Newton sums.")
   factor_solve = (
-    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size, pool)
+    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size)
     if compute_sums
     else create_blocked_cholesky_sparse_tiles_factorize_solve_func(tile_size, matrix_size, vector_size)
   )
@@ -7585,7 +7577,6 @@ def _update_gradient_cholesky_blocked_sparse_tiles(
     ctx_row_mask_in: wp.array3d[wp.uint64],
     ctx_col_mask_in: wp.array3d[wp.uint64],
     ctx_tile_is_diag_in: wp.array2d[int],
-    pool_in: PoolProblems,
     ctx_hfactor: wp.array3d[float],
     # Out:
     ctx_search_out: wp.array3d[float],
@@ -7597,41 +7588,20 @@ def _update_gradient_cholesky_blocked_sparse_tiles(
     if ctx_done_in[worldid]:
       return
 
-    if wp.static(POOL):
-      w = pool_in.world[worldid]
-      ntiles = pool_in.ntile[worldid]
-      size = ntiles * wp.static(tile_size)
-      base = pool_in.base[worldid]
-      vbase = pool_in.vbase[worldid]
-      h = _pool_view(ctx_h_in[w], base, ntiles * size, wp.static(tile_size))
-      hfactor = _pool_view(ctx_hfactor[w], base, size, size)
-      grad = _pool_view(ctx_grad_in[w], vbase, size, 1)
-      rhs_work = _pool_view(ctx_rhs_work_in[w], vbase, size, 1)
-      search = _pool_view(ctx_search_out[w], vbase, size, 1)
-      unit = pool_in.unit[worldid]
-    else:
-      size = matrix_size
-      h = ctx_h_in[worldid]
-      hfactor = ctx_hfactor[worldid]
-      grad = ctx_grad_in[worldid]
-      rhs_work = ctx_rhs_work_in[worldid]
-      search = ctx_search_out[worldid]
-      unit = worldid
-
     sums = factor_solve(
-      h,
-      grad,
-      rhs_work,
+      ctx_h_in[worldid],
+      ctx_grad_in[worldid],
+      ctx_rhs_work_in[worldid],
       ctx_row_mask_in[worldid],
       ctx_col_mask_in[worldid],
       ctx_tile_is_diag_in[worldid],
-      size,
-      hfactor,
-      search,
+      matrix_size,
+      ctx_hfactor[worldid],
+      ctx_search_out[worldid],
     )
     if wp.static(COMPUTE_SUMS):
-      ctx_search_dot_out[unit] = sums[0]
-      ctx_newton_decrement_out[unit] = sums[1]
+      ctx_search_dot_out[worldid] = sums[0]
+      ctx_newton_decrement_out[worldid] = sums[1]
 
   return kernel
 
@@ -8336,7 +8306,6 @@ def _cholesky_factorize_solve(
           ctx.h_row_mask,
           ctx.h_col_mask,
           ctx.h_tile_is_diag,
-          PoolProblems(),
           ctx.hfactor,
         ],
         outputs=[

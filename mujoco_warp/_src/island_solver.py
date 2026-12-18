@@ -1421,7 +1421,8 @@ def _seed_pool(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types
 def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, onchip: int = 0, lg=None):
   """H = M + J'DJ over the quadratic rows at the start point.
 
-  The megakernel adds the contacts in the cone's middle zone of an elliptic model when it factors.
+  The megakernels and _factor_large add the contacts in the cone's middle zone of an elliptic model
+  when they factor.
   onchip: not the groups solved on-chip (_ONCHIP_DENSE: those with dense rows; _ONCHIP_ALL: all but
   the blocked ones).
   """
@@ -3149,7 +3150,8 @@ def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
     row_mask=wp.empty((n, nt, nwords), dtype=wp.uint64),
     col_mask=wp.empty((n, nt, nwords), dtype=wp.uint64),
     is_diag=wp.empty((n, nt), dtype=int),
-    col_list=wp.empty((n, nt, nt), dtype=int),
+    # (the multi-block factorization's)
+    col_list=wp.empty((n, nt, nt) if d.nworld <= solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD else (0, 0, 0), dtype=int),
     col_cnt=wp.empty((n, nt), dtype=int),
     rhs_work=wp.empty((d.nworld, nrow, 1), dtype=float),
     flips=wp.empty(n, dtype=wp.vec3i),
@@ -3544,7 +3546,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   done, factor = lg.done, lg.factor
   wp.launch(solver._symbolic_h_tile_cholesky(nt, True), dim=n, inputs=[done, factor, factor], outputs=[lg.col_mask])
   wp.launch(
-    solver._symbolic_h_tile_transpose(nt, True, False, True),
+    solver._symbolic_h_tile_transpose(nt, True, False, d.nworld <= solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD),
     dim=(n, nt),
     inputs=[done, lg.col_mask, factor, factor],
     outputs=[lg.row_mask, lg.is_diag, lg.col_list, lg.col_cnt],
@@ -4453,8 +4455,6 @@ def _solve_large(
   )
   if rhs:
     _large_round(m, d, ctx, g, lg, rhs)
-  elif m.opt.graph_conditional:
-    wp.capture_while(lg.active, while_body=_large_round, m=m, d=d, ctx=ctx, g=g, lg=lg, rhs=rhs)
   else:
-    for _ in range(m.opt.iterations + 1):
-      _large_round(m, d, ctx, g, lg, rhs)
+    # (only with conditional graph nodes, see _large_nv)
+    wp.capture_while(lg.active, while_body=_large_round, m=m, d=d, ctx=ctx, g=g, lg=lg, rhs=rhs)

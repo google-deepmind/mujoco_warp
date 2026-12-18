@@ -1243,7 +1243,10 @@ class IslandSolverTest(parameterized.TestCase):
         <worldbody>
           <geom type="plane" size="10 10 .1"/>
           <replicate count="9" offset="1 0 0">
-            <body pos="0 0 .099"><freejoint/><geom type="box" size=".1 .1 .1"/></body>
+            <body pos="0 0 .099">
+              <freejoint/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
           </replicate>
         </worldbody>
       </mujoco>
@@ -1853,7 +1856,6 @@ class IslandSolverTest(parameterized.TestCase):
   @parameterized.parameters(
     (False, True, True, ConeType.PYRAMIDAL, False),
     (True, True, True, ConeType.PYRAMIDAL, False),
-    (True, False, True, ConeType.PYRAMIDAL, False),
     (False, True, False, ConeType.PYRAMIDAL, False),
     (False, True, True, ConeType.ELLIPTIC, False),
     (True, True, False, ConeType.ELLIPTIC, False),
