@@ -1748,6 +1748,46 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(d.contact.pos.numpy()[:nacon], mjd.contact.pos, atol=1e-7)
     np.testing.assert_allclose(d.contact.frame.numpy()[:nacon].reshape(-1, 9), mjd.contact.frame, atol=1e-4)
 
+  @parameterized.named_parameters(
+    ("depth_282um", "-.28017 -.2588 .17178", ".58981 -1.18876 -1.76979 .35587"),
+    ("depth_207um", "-.04782 -.00052 .15073", ".48931 .44861 -.92876 .69071"),
+  )
+  def test_cylinder_box_gjk_tuned_direction(self, pos, quat):
+    """Matches MuJoCo for a cylinder resting on a table-sized box, where GJK tunes its direction.
+
+    The Minkowski difference's vertices lie 0.9 m from the origin, so in float32 GJK's iterate, a
+    few um from the origin, points in a noisy direction. Along it the box returned a support point
+    GJK already had, GJK stalled, and the geoms were reported separated with no contact. GJK tuned
+    the direction only for box, mesh and height-field pairs and only below 0.1 mm.
+    """
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="box" size=".61 .37 .1"/>
+          <body pos="{pos}" quat="{quat}">
+            <freejoint/>
+            <geom type="cylinder" size=".04 .06"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.frame.fill_(wp.inf)
+    mjw.collision(m, d)
+
+    nacon = d.nacon.numpy()[0]
+    self.assertEqual(mjd.ncon, 1)
+    self.assertEqual(nacon, mjd.ncon)
+    np.testing.assert_allclose(d.contact.dist.numpy()[:nacon], mjd.contact.dist, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(d.contact.pos.numpy()[:nacon], mjd.contact.pos, rtol=1e-5, atol=1e-5)
+    # float32: the frame, from EPA faces 0.9 m from the origin, to 1e-4
+    np.testing.assert_allclose(d.contact.frame.numpy()[:nacon].reshape(-1, 9), mjd.contact.frame, atol=1e-4)
+
   _HFIELD_FIXTURES = {
     "hfield_box": """
         <mujoco>
