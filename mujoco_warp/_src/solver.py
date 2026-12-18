@@ -7986,8 +7986,8 @@ def _cholesky_factorize_solve(
 
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
-  quad_changed overrides which worlds count as changed (default: ctx.quad_changed_count when
-  skip_unchanged, else d.nefc).
+  quad_changed overrides which worlds count as changed on the blocked paths (default:
+  ctx.quad_changed_count when skip_unchanged, else d.nefc).
   """
   if quad_changed is None:
     quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
