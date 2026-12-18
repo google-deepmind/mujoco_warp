@@ -36,6 +36,12 @@ _DEFAULT_SPLAT_DEPTH_TRANSMITTANCE_THRESHOLD = 0.1
 # number of angle steps and of bisection iterations used to invert a lens distortion model
 _DISTORTION_NSTEP = 32
 _DISTORTION_NBISECT = 24
+# Brown-Conrady perspective distortion solver bounds and iteration limits
+_PERSPECTIVE_MAX_THETA = float(0.49 * np.pi)
+_PERSPECTIVE_MAX_R2 = float(np.tan(_PERSPECTIVE_MAX_THETA) ** 2)
+_RADTAN_NITER = 16
+_RADTAN_NBACKTRACK = 8
+_RADTAN_NCHECK = 8
 
 
 @wp.kernel
@@ -248,6 +254,239 @@ def compute_fisheye_ray(
     return wp.vec3(0.0, 0.0, 0.0)
   scale = wp.sin(theta) / radius
   return wp.vec3(scale * xd, scale * yd, -wp.cos(theta))
+
+
+@wp.func
+def _brown_conrady_radial_factors(
+  # In:
+  coef: vec8,
+  r2: float,
+) -> tuple[int, float, float]:
+  """Evaluate rational radial scale s(r^2) and 2 * ds/d(r^2) with NaN-safe pole guard."""
+  num = 1.0 + r2 * (coef[0] + r2 * (coef[1] + r2 * coef[4]))
+  den = 1.0 + r2 * (coef[5] + r2 * (coef[6] + r2 * coef[7]))
+  if not (den > 1e-6):
+    return int(0), 0.0, 0.0
+  inv_den = 1.0 / den
+  s = num * inv_den
+  dnum = coef[0] + r2 * (2.0 * coef[1] + 3.0 * r2 * coef[4])
+  dden = coef[5] + r2 * (2.0 * coef[6] + 3.0 * r2 * coef[7])
+  two_ds = 2.0 * (dnum - s * dden) * inv_den
+  if not (wp.isfinite(s) and wp.isfinite(two_ds)):
+    return int(0), 0.0, 0.0
+  return int(1), s, two_ds
+
+
+@wp.func
+def _brown_conrady_radial(
+  # In:
+  coef: vec8,
+  theta: float,
+) -> tuple[int, float]:
+  """Evaluate radial Brown-Conrady monotonicity flag and distorted radius at angle theta."""
+  r = wp.tan(theta)
+  r2 = r * r
+  rad_ok, s, two_ds = _brown_conrady_radial_factors(coef, r2)
+  # Radial derivative d(r * s)/dr = s + 2 * r^2 * ds/d(r^2).
+  dr = s + r2 * two_ds
+  rd = r * s
+  if rad_ok == 0 or not (s > 0.0 and dr > 0.0 and wp.isfinite(rd)):
+    return int(0), 0.0
+  return int(1), rd
+
+
+@wp.func
+def _brown_conrady_eval(
+  # In:
+  coef: vec8,
+  x: float,
+  y: float,
+) -> tuple[int, float, float, float, float, float, float]:
+  """Evaluate Brown-Conrady validity, forward map, symmetric Jacobian, and determinant."""
+  x2 = x * x
+  y2 = y * y
+  xy = x * y
+  r2 = x2 + y2
+
+  rad_ok, s, two_ds = _brown_conrady_radial_factors(coef, r2)
+  if rad_ok == 0:
+    return int(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+  p1 = coef[2]
+  p2 = coef[3]
+  fx = s * x + 2.0 * p1 * xy + p2 * (r2 + 2.0 * x2)
+  fy = s * y + p1 * (r2 + 2.0 * y2) + 2.0 * p2 * xy
+  j00 = s + x2 * two_ds + 2.0 * p1 * y + 6.0 * p2 * x
+  j01 = xy * two_ds + 2.0 * p1 * x + 2.0 * p2 * y
+  j11 = s + y2 * two_ds + 6.0 * p1 * y + 2.0 * p2 * x
+  det = j00 * j11 - j01 * j01
+  if not (j00 > 1e-6 and det > 1e-8 and wp.isfinite(fx) and wp.isfinite(fy)):
+    return int(0), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+  return int(1), fx, fy, j00, j01, j11, det
+
+
+@wp.func
+def compute_perspective_ray(
+  # In:
+  fovy: float,
+  sensorsize: wp.vec2,
+  intrinsic: wp.vec4,
+  distortion: vec8,
+  img_w: int,
+  img_h: int,
+  px: int,
+  py: int,
+) -> wp.vec3:
+  """Compute ray direction for a pixel of a perspective camera with Brown-Conrady distortion.
+
+  Coefficients follow OpenCV ordering ``[k1, k2, p1, p2, k3, k4, k5, k6]`` in
+  OpenCV y-down normalized image coordinates.
+
+  Returns:
+    Direction of the ray in camera space, or zero if no ray is imaged at the
+    pixel.
+  """
+  # The pinhole parameters map distorted normalized image coordinates (y-up) to pixels.
+  xd, yd = _compute_pinhole_xy(fovy, sensorsize, intrinsic, img_w, img_h, px, py)
+
+  has_radial = (
+    distortion[0] != 0.0
+    or distortion[1] != 0.0
+    or distortion[4] != 0.0
+    or distortion[5] != 0.0
+    or distortion[6] != 0.0
+    or distortion[7] != 0.0
+  )
+  has_tangential = distortion[2] != 0.0 or distortion[3] != 0.0
+  if not has_radial and not has_tangential:
+    return wp.normalize(wp.vec3(xd, yd, -1.0))
+
+  # Convert to OpenCV y-down normalized coordinates so p1/p2 match OpenCV conventions.
+  yd = -yd
+  rd = wp.sqrt(xd * xd + yd * yd)
+  # The optical axis is an exact fixed point of Brown-Conrady distortion.
+  if rd < MJ_MINVAL:
+    return wp.vec3(0.0, 0.0, -1.0)
+
+  if has_radial:
+    # Bracket and invert the monotonic radial branch starting at the optical axis.
+    step = wp.static(_PERSPECTIVE_MAX_THETA / float(_DISTORTION_NSTEP))
+    lo = float(0.0)
+    hi = float(0.0)
+    r_lo = float(0.0)
+    found = int(0)
+    for i in range(_DISTORTION_NSTEP):
+      hi = float(i + 1) * step
+      valid_hi, r_hi = _brown_conrady_radial(distortion, hi)
+      if valid_hi == 0 or not (r_hi > r_lo):
+        peak_hi = hi
+        hi = lo
+        r_peak = r_lo
+        for _ in range(_DISTORTION_NBISECT):
+          mid = 0.5 * (hi + peak_hi)
+          valid_mid, r_mid = _brown_conrady_radial(distortion, mid)
+          if valid_mid != 0 and r_mid > r_lo:
+            hi = mid
+            r_peak = r_mid
+          else:
+            peak_hi = mid
+        if r_peak >= rd:
+          found = 1
+        break
+      if r_hi >= rd:
+        found = 1
+        break
+      lo = hi
+      r_lo = r_hi
+
+    if found == 0:
+      if not has_tangential:
+        return wp.vec3(0.0, 0.0, 0.0)
+      r0 = 0.9 * wp.tan(hi)
+    else:
+      for _ in range(_DISTORTION_NBISECT):
+        mid = 0.5 * (lo + hi)
+        valid_mid, r_mid = _brown_conrady_radial(distortion, mid)
+        if valid_mid != 0 and r_mid < rd:
+          lo = mid
+        else:
+          hi = mid
+      theta = 0.5 * (lo + hi)
+      if not has_tangential:
+        scale = wp.sin(theta) / rd
+        return wp.vec3(scale * xd, -scale * yd, -wp.cos(theta))
+      r0 = wp.tan(theta)
+
+    inv_rd = 1.0 / rd
+    x = r0 * xd * inv_rd
+    y = r0 * yd * inv_rd
+  else:
+    x = xd
+    y = yd
+
+  # Safeguarded 2D Newton-Raphson staying strictly inside the SPD Jacobian region.
+  valid, fx, fy, j00, j01, j11, det = _brown_conrady_eval(distortion, x, y)
+  if valid == 0 or not (x * x + y * y <= _PERSPECTIVE_MAX_R2):
+    # Analytical state at the origin (0, 0): D(0, 0) = (0, 0), J(0, 0) = I.
+    x = float(0.0)
+    y = float(0.0)
+    fx = float(0.0)
+    fy = float(0.0)
+    j00 = float(1.0)
+    j01 = float(0.0)
+    j11 = float(1.0)
+    det = float(1.0)
+
+  ex = fx - xd
+  ey = fy - yd
+  err2 = ex * ex + ey * ey
+  tol_sq = 1e-12 * (1.0 + xd * xd + yd * yd)
+  for _ in range(_RADTAN_NITER):
+    if err2 <= tol_sq:
+      break
+    inv_det = 1.0 / det
+    dx = (j11 * ex - j01 * ey) * inv_det
+    dy = (-j01 * ex + j00 * ey) * inv_det
+
+    alpha = float(1.0)
+    accepted = int(0)
+    for _ in range(_RADTAN_NBACKTRACK):
+      nx = x - alpha * dx
+      ny = y - alpha * dy
+      if nx * nx + ny * ny <= _PERSPECTIVE_MAX_R2:
+        nvalid, nfx, nfy, nj00, nj01, nj11, ndet = _brown_conrady_eval(distortion, nx, ny)
+        if nvalid != 0:
+          nex = nfx - xd
+          ney = nfy - yd
+          nerr2 = nex * nex + ney * ney
+          if nerr2 < err2:
+            x = nx
+            y = ny
+            j00 = nj00
+            j01 = nj01
+            j11 = nj11
+            det = ndet
+            ex = nex
+            ey = ney
+            err2 = nerr2
+            accepted = 1
+            break
+      alpha *= 0.5
+    if accepted == 0:
+      break
+
+  if not (err2 <= 1e-8 * (1.0 + xd * xd + yd * yd)):
+    return wp.vec3(0.0, 0.0, 0.0)
+
+  # Verify connectivity along the ray from the origin to reject folded-over branches.
+  for k in range(1, _RADTAN_NCHECK):
+    t = float(k) * wp.static(1.0 / float(_RADTAN_NCHECK))
+    cvalid, _cfx, _cfy, _cj00, _cj01, _cj11, _cdet = _brown_conrady_eval(distortion, t * x, t * y)
+    if cvalid == 0:
+      return wp.vec3(0.0, 0.0, 0.0)
+
+  # Convert back from OpenCV y-down to MuJoCo camera-space y-up ray direction.
+  return wp.normalize(wp.vec3(x, -y, -1.0))
 
 
 @wp.func
@@ -480,6 +719,18 @@ def _build_rays(
       py * n + sy,
     )
     ray_offset = wp.vec3(0.0, 0.0, 0.0)
+  elif projection == ProjectionType.PERSPECTIVE:
+    ray_dir = compute_perspective_ray(
+      fovy,
+      sensorsize,
+      intrinsic,
+      distortion,
+      img_w * n,
+      img_h * n,
+      px * n + sx,
+      py * n + sy,
+    )
+    ray_offset = wp.vec3(0.0, 0.0, 0.0)
   else:
     ray_dir, ray_offset = compute_ray(
       projection,
@@ -556,7 +807,8 @@ def create_render_context(
     flex_render_smooth: Whether to render flex meshes smoothly.
     use_precomputed_rays: Use precomputed rays instead of computing during rendering.
                           When using domain randomization for camera intrinsics or lens
-                          distortion coefficients, set to False.
+                          distortion coefficients, set to False (for perspective cameras,
+                          initialize at least one active camera with non-zero distortion).
     render_skybox: Whether to shade missed rays with the MuJoCo skybox texture.
                    Requires the model to contain a texture with type `mjTEXTURE_SKYBOX`.
     shadow_light_fraction: Fraction of a light's direct contribution reaching an
@@ -891,12 +1143,6 @@ def create_render_context(
   if samples_per_pixel > 1 and ri == 0:
     raise ValueError("samples_per_pixel > 1 requires at least one camera with render_rgb=True.")
   nsamples = samples_per_pixel * samples_per_pixel
-  cam_projection = mjm.cam_projection
-  cam_distortion = mjm.cam_distortion
-
-  for cam_id in active_cam_indices:
-    if int(cam_projection[cam_id]) == int(ProjectionType.PERSPECTIVE) and np.any(cam_distortion[cam_id] != 0):
-      raise NotImplementedError(f"Camera {cam_id}: perspective lens distortion is not supported yet.")
 
   if use_precomputed_rays:
     ray = wp.zeros(int(total) * nsamples, dtype=wp.vec3)
@@ -924,7 +1170,7 @@ def create_render_context(
               float(mjm.cam_intrinsic[cam_id, 2]),
               float(mjm.cam_intrinsic[cam_id, 3]),
             ),
-            vec8(*[float(coef) for coef in cam_distortion[cam_id]]),
+            vec8(*[float(coef) for coef in mjm.cam_distortion[cam_id]]),
             znear,
             samples_per_pixel,
             sample % samples_per_pixel,
@@ -957,7 +1203,12 @@ def create_render_context(
   has_orthographic_camera = any(
     int(mjm.cam_projection[cam_id]) == int(ProjectionType.ORTHOGRAPHIC) for cam_id in active_cam_indices
   )
-  has_lens_distortion = any(int(mjm.cam_projection[cam_id]) == int(ProjectionType.FISHEYE) for cam_id in active_cam_indices)
+  has_fisheye_camera = any(int(mjm.cam_projection[cam_id]) == int(ProjectionType.FISHEYE) for cam_id in active_cam_indices)
+  has_perspective_distortion = any(
+    int(mjm.cam_projection[cam_id]) == int(ProjectionType.PERSPECTIVE) and bool(np.any(mjm.cam_distortion[cam_id] != 0))
+    for cam_id in active_cam_indices
+  )
+  has_lens_distortion = has_fisheye_camera or has_perspective_distortion
 
   rc = RenderContext(
     nrender=ncam,
@@ -1035,6 +1286,8 @@ def create_render_context(
     light_attenuation_is_default=light_attenuation_is_default,
     has_spot_lights=has_spot_lights,
     has_orthographic_camera=has_orthographic_camera,
+    has_fisheye_camera=has_fisheye_camera,
+    has_perspective_distortion=has_perspective_distortion,
     any_rgb=any(render_rgb),
     any_depth=any(render_depth),
     any_seg=any(render_seg),

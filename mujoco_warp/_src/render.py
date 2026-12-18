@@ -34,6 +34,7 @@ from mujoco_warp._src.ray import ray_plane
 from mujoco_warp._src.render_optix import world_offset
 from mujoco_warp._src.render_util import TILE_ROWS
 from mujoco_warp._src.render_util import compute_fisheye_ray
+from mujoco_warp._src.render_util import compute_perspective_ray
 from mujoco_warp._src.render_util import compute_ray
 from mujoco_warp._src.render_util import pack_rgba_to_uint32
 from mujoco_warp._src.render_util import tile_pixel
@@ -1215,10 +1216,10 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     world_bvh_root = group_root[worldid] if wp.static(rc_static["is_warp"]) else int(0)
     color_accum = wp.vec3(0.0)
 
-    if wp.static(not rc_static["use_precomputed_rays"] or rc_static["has_lens_distortion"]):
+    if wp.static(not rc_static["use_precomputed_rays"] or rc_static["has_fisheye_camera"]):
       cam_proj = cam_projection[mujoco_cam_id]
 
-    if wp.static(rc_static["has_lens_distortion"]):
+    if wp.static(rc_static["has_fisheye_camera"]):
       is_fisheye = cam_proj == ProjectionType.FISHEYE
       znear_cam = 0.0 if is_fisheye else wp.static(rc_static["znear"])
     else:
@@ -1248,7 +1249,10 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         else:
           sample_px = px
           sample_py = py
-        if wp.static(rc_static["has_lens_distortion"]):
+        ray_dir_local_cam = wp.vec3(0.0, 0.0, 0.0)
+        ray_offset_local_cam = wp.vec3(0.0, 0.0, 0.0)
+        ray_computed = False
+        if wp.static(rc_static["has_fisheye_camera"]):
           if is_fisheye:
             ray_dir_local_cam = compute_fisheye_ray(
               cam_fovy_val,
@@ -1260,20 +1264,21 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
               sample_px,
               sample_py,
             )
-            ray_offset_local_cam = wp.vec3(0.0, 0.0, 0.0)
-          else:
-            ray_dir_local_cam, ray_offset_local_cam = compute_ray(
-              cam_proj,
+            ray_computed = True
+        if wp.static(rc_static["has_perspective_distortion"]):
+          if not ray_computed and cam_proj == ProjectionType.PERSPECTIVE:
+            ray_dir_local_cam = compute_perspective_ray(
               cam_fovy_val,
               cam_sensor_val,
               cam_intr_val,
+              cam_dist_val,
               sample_w,
               sample_h,
               sample_px,
               sample_py,
-              wp.static(rc_static["znear"]),
             )
-        else:
+            ray_computed = True
+        if not ray_computed:
           ray_dir_local_cam, ray_offset_local_cam = compute_ray(
             cam_proj,
             cam_fovy_val,
@@ -1310,7 +1315,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       ray_dir_world = cam_mat_world @ ray_dir_local_cam
       ray_cos = -ray_dir_local_cam[2]
 
-      if wp.static(rc_static["has_lens_distortion"]):
+      if wp.static(rc_static["has_fisheye_camera"]):
         if is_fisheye:
           # Fisheye rays can exceed 90° from optical axis and miss the planar near plane.
           if wp.static(rc_static["zfar"] > 0.0):
@@ -1695,6 +1700,11 @@ def render(m: Model, d: Data, rc: RenderContext):
     d: The data on device.
     rc: The render context on device.
   """
+  if not rc.use_precomputed_rays and not rc.has_lens_distortion and m.cam_distortion.shape[0] > 1:
+    raise ValueError(
+      "Batched cam_distortion requires an active fisheye camera or non-zero initial perspective cam_distortion in the model."
+    )
+
   # Specialising the megakernel costs more than launching it, so keep it on the
   # context: the static configuration it closes over is fixed at creation.
   if rc._megakernel is None:
