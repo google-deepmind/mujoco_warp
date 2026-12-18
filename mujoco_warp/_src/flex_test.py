@@ -4542,6 +4542,429 @@ class FlexCollisionTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(res.numpy(), expected)
 
+  @parameterized.parameters(1, 2)
+  def test_sleeping_flex_contact_does_not_block_sleep(self, nworld):
+    """Sleeping flexes emit no contacts/rows and do not block other trees from sleeping."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sleep_tolerance="0.05">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 0.1"/>
+          <body name="static_obs" pos="0.075 0 0.055">
+            <geom name="static_geom" size="0.025"/>
+          </body>
+          <body name="mocap_obs" mocap="true" pos="-0.075 0 0.055">
+            <geom name="mocap_geom" size="0.025"/>
+          </body>
+          <flexcomp name="cube" dim="3" count="2 2 2" spacing="0.1 0.1 0.1"
+                    pos="0 0 0.055" radius="0.01" dof="trilinear">
+            <contact selfcollide="none"/>
+            <edge equality="strain"/>
+          </flexcomp>
+          <body name="slider" pos="2 0 1">
+            <joint name="slider_jnt" type="slide" axis="1 0 0" damping="10"/>
+            <geom size="0.05"/>
+          </body>
+          <body name="box" pos="2 2 0.1">
+            <freejoint name="box_jnt"/>
+            <geom name="box_geom" type="box" size="0.1 0.1 0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    floor_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    static_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "static_geom")
+    mocap_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "mocap_geom")
+    cube_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "cube")
+    cube_node0 = int(mjm.flex_nodebodyid[mjm.flex_nodeadr[cube_id]])
+    cube_dof = int(mjm.body_dofadr[cube_node0])
+    slider_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "slider_jnt")
+    slider_dof = int(mjm.jnt_dofadr[slider_jnt])
+    slider_tree = int(mjm.dof_treeid[slider_dof])
+    box_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "box_jnt")
+    box_dof = int(mjm.jnt_dofadr[box_jnt])
+    box_tree = int(mjm.dof_treeid[box_dof])
+
+    # Settle all trees to sleep in MuJoCo C.
+    for _ in range(1000):
+      mujoco.mj_step(mjm, mjd)
+      if mjd.ntree_awake == 0:
+        break
+    self.assertEqual(mjd.ntree_awake, 0)
+
+    # Confirm the settled flex touches the plane, static sphere, and mocap sphere when awake.
+    mjd_check = mujoco.MjData(mjm)
+    mujoco.mj_copyData(mjd_check, mjm, mjd)
+    mjd_check.qvel[cube_dof] = 0.2
+    mujoco.mj_forward(mjm, mjd_check)
+    awake_geoms = set(mjd_check.contact.geom[: mjd_check.ncon, 0].tolist())
+    self.assertContainsSubset({floor_id, static_id, mocap_id}, awake_geoms)
+
+    mujoco.mj_forward(mjm, mjd)
+    self.assertEqual(mjd.ncon, 0)
+    self.assertEqual(mjd.nefc, 0)
+
+    d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=128, njmax=512)
+    mjds = [mujoco.MjData(mjm) for _ in range(nworld)]
+    for mjd_w in mjds:
+      mujoco.mj_copyData(mjd_w, mjm, mjd)
+
+    # Wake only the unconstrained slider in world 0; also wake the flex in world 1.
+    qvel = d.qvel.numpy().copy()
+    qvel[0, slider_dof] = 1e-3
+    mjds[0].qvel[slider_dof] = 1e-3
+    if nworld == 2:
+      qvel[1, cube_dof] = 0.2
+      mjds[1].qvel[cube_dof] = 0.2
+    d.qvel.assign(qvel)
+
+    _reset_flex_contacts(d)
+    d.nefc.fill_(-1)
+    d.nisland.fill_(-1)
+    mjw.forward(m, d)
+    for mjd_w in mjds:
+      mujoco.mj_forward(mjm, mjd_w)
+
+    nacon = int(d.nacon.numpy()[0])
+    worldids = d.contact.worldid.numpy()[:nacon]
+    nefc = d.nefc.numpy()
+    nisland = d.nisland.numpy()
+    tree_awake = d.tree_awake.numpy()
+    self.assertEqual(int(np.sum(worldids == 0)), 0)
+    self.assertEqual(int(nefc[0]), 0)
+    self.assertEqual(int(nisland[0]), 0)
+    self.assertEqual(int(tree_awake[0, slider_tree]), 1)
+    np.testing.assert_array_equal(tree_awake[0], mjds[0].tree_awake)
+    if nworld == 2:
+      self.assertGreater(int(np.sum(worldids == 1)), 0)
+      self.assertEqual(int(np.sum(worldids == 1)), int(mjds[1].ncon))
+      self.assertEqual(int(nefc[1]), int(mjds[1].nefc))
+      np.testing.assert_array_equal(tree_awake[1], mjds[1].tree_awake)
+
+    # Unconstrained slider must transition to sleep despite the sleeping flex touching geoms.
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(1 + types.MJ_MINAWAKE):
+      wp.capture_launch(capture.graph)
+      for mjd_w in mjds:
+        mujoco.mj_step(mjm, mjd_w)
+    self.assertEqual(int(mjds[0].ntree_awake), 0)
+    self.assertEqual(int(d.ntree_awake.numpy()[0]), 0)
+
+    # Wake the separate resting rigid box in world 0: only box-floor contacts should be emitted.
+    qvel = d.qvel.numpy().copy()
+    qvel[0, box_dof] = 1e-3
+    d.qvel.assign(qvel)
+    mjds[0].qvel[box_dof] = 1e-3
+    _reset_flex_contacts(d)
+    d.nefc.fill_(-1)
+    mjw.forward(m, d)
+    mujoco.mj_forward(mjm, mjds[0])
+
+    nacon = int(d.nacon.numpy()[0])
+    w0_mask = d.contact.worldid.numpy()[:nacon] == 0
+    self.assertGreater(int(mjds[0].ncon), 0)
+    self.assertEqual(int(np.sum(w0_mask)), int(mjds[0].ncon))
+    self.assertTrue(np.all(d.contact.flex.numpy()[:nacon][w0_mask] == -1))
+    self.assertEqual(int(d.nefc.numpy()[0]), int(mjds[0].nefc))
+    self.assertEqual(int(d.tree_awake.numpy()[0, box_tree]), 1)
+
+    for _ in range(1 + types.MJ_MINAWAKE):
+      wp.capture_launch(capture.graph)
+      mujoco.mj_step(mjm, mjds[0])
+    self.assertEqual(int(mjds[0].ntree_awake), 0)
+    self.assertEqual(int(d.ntree_awake.numpy()[0]), 0)
+
+  @parameterized.product(nworld=(1, 2), graph_conditional=(False, True))
+  def test_sleeping_flex_wake_incremental_collision(self, nworld, graph_conditional):
+    """Waking a sleeping flex stack appends floor and flex-flex contacts without duplicates."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sleep_tolerance="0.05">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 0.1"/>
+          <flexcomp name="f1" dim="3" count="2 2 2" spacing="0.1 0.1 0.1"
+                    pos="0 0 0.055" radius="0.01" dof="trilinear">
+            <contact selfcollide="none"/>
+            <edge equality="strain"/>
+          </flexcomp>
+          <flexcomp name="f2" dim="3" count="2 2 2" spacing="0.1 0.1 0.1"
+                    pos="0 0 0.17" radius="0.01" dof="trilinear">
+            <contact selfcollide="none"/>
+            <edge equality="strain"/>
+          </flexcomp>
+          <body name="striker" pos="3 0 0.05">
+            <freejoint name="striker_jnt"/>
+            <geom name="striker_geom" size="0.05"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.graph_conditional": graph_conditional},
+    )
+    floor_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    striker_geom = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "striker_geom")
+    striker_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "striker_jnt")
+    striker_qadr = int(mjm.jnt_qposadr[striker_jnt])
+    striker_dadr = int(mjm.jnt_dofadr[striker_jnt])
+    f1_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "f1")
+    f2_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "f2")
+
+    for _ in range(1500):
+      mujoco.mj_step(mjm, mjd)
+      if mjd.ntree_awake == 0:
+        break
+    self.assertEqual(mjd.ntree_awake, 0)
+
+    f2_vadr = int(mjm.flex_vertadr[f2_id])
+    f2_vnum = int(mjm.flex_vertnum[f2_id])
+    f2_verts = mjd.flexvert_xpos[f2_vadr : f2_vadr + f2_vnum]
+    hit_pos = np.array([f2_verts[:, 0].mean(), f2_verts[:, 1].mean(), f2_verts[:, 2].max() + 0.04])
+
+    d = mjw.put_data(mjm, mjd, nworld=nworld, nconmax=256, njmax=1024)
+    sleep_fields = (
+      "qpos",
+      "qvel",
+      "tree_asleep",
+      "tree_awake",
+      "ntree_awake",
+      "body_awake",
+      "body_awake_ind",
+      "nbody_awake",
+      "dof_awake_ind",
+      "nv_awake",
+    )
+    d_vars = vars(d)
+    settled = {name: d_vars[name].numpy().copy() for name in sleep_fields}
+
+    # World 0 striker hits sleeping f2; world 1 striker is awake and far away.
+    mjd0 = mujoco.MjData(mjm)
+    mujoco.mj_copyData(mjd0, mjm, mjd)
+    mjd0.qpos[striker_qadr : striker_qadr + 3] = hit_pos
+    mjd0.qvel[striker_dadr + 2] = -0.1
+    mujoco.mj_forward(mjm, mjd0)
+
+    qpos = settled["qpos"].copy()
+    qvel = settled["qvel"].copy()
+    qpos[0, striker_qadr : striker_qadr + 3] = hit_pos
+    qvel[0, striker_dadr + 2] = -0.1
+    if nworld == 2:
+      qpos[1, striker_qadr : striker_qadr + 3] = [3.0, 0.0, 1.0]
+      qvel[1, striker_dadr] = 0.1
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    _reset_flex_contacts(d)
+    d.nefc.fill_(-1)
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d)
+    wp.capture_launch(capture.graph)
+
+    def _pair_counts(data, world):
+      n = int(data.nacon.numpy()[0])
+      w = data.contact.worldid.numpy()[:n]
+      g = data.contact.geom.numpy()[:n]
+      f = data.contact.flex.numpy()[:n]
+      counts = {}
+      for i in np.flatnonzero(w == world):
+        key = (int(g[i, 0]), int(g[i, 1]), int(f[i, 0]), int(f[i, 1]))
+        counts[key] = counts.get(key, 0) + 1
+      return counts
+
+    tree_awake = d.tree_awake.numpy()
+    np.testing.assert_array_equal(tree_awake[0], mjd0.tree_awake)
+    self.assertEqual(int(d.ntree_awake.numpy()[0]), mjm.ntree)
+
+    inc_counts = _pair_counts(d, 0)
+    inc_nefc0 = int(d.nefc.numpy()[0])
+    self.assertGreater(inc_counts.get((floor_id, -1, -1, f1_id), 0), 0)
+    self.assertGreater(inc_counts.get((striker_geom, -1, -1, f2_id), 0), 0)
+    self.assertGreater(inc_counts.get((-1, -1, f1_id, f2_id), 0), 0)
+
+    if nworld == 2:
+      self.assertEqual(_pair_counts(d, 1), {})
+      self.assertEqual(int(d.nefc.numpy()[1]), 0)
+      self.assertEqual(int(d.ntree_awake.numpy()[1]), 1)
+
+    # Re-running forward with f1 and f2 already awake must match pair counts (no duplicates).
+    _reset_flex_contacts(d)
+    d.nefc.fill_(-1)
+    mjw.forward(m, d)
+    self.assertEqual(_pair_counts(d, 0), inc_counts)
+    self.assertEqual(int(d.nefc.numpy()[0]), inc_nefc0)
+
+    # Replay the captured graph with all trees asleep (woke == 0) to verify zero contacts.
+    for name in sleep_fields:
+      d_vars[name].assign(settled[name])
+    _reset_flex_contacts(d)
+    d.nefc.fill_(-1)
+    wp.capture_launch(capture.graph)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+    np.testing.assert_array_equal(d.nefc.numpy(), np.zeros(nworld, dtype=np.int32))
+    np.testing.assert_array_equal(d.ntree_awake.numpy(), np.zeros(nworld, dtype=np.int32))
+
+  @parameterized.parameters(False, True)
+  def test_sleeping_flex_self_collision_and_wake(self, graph_conditional):
+    """Sleeping 2D vertex-based flex skips self-collision and restores it on wake under capture."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 0.1"/>
+          <flexcomp name="cloth" type="direct" radius="0.015"
+                    point="0 0 0.01  0 0.1 0.01  0.1 0 0.01  0.1 0.1 0.025  0 0 0.025  0 0.1 0.025"
+                    element="0 1 2  1 3 2  2 3 4  3 4 5">
+            <contact selfcollide="bvh"/>
+            <edge equality="true"/>
+          </flexcomp>
+          <body name="striker" pos="3 0 1">
+            <freejoint name="striker_jnt"/>
+            <geom name="striker_geom" size="0.04"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      overrides={"opt.graph_conditional": graph_conditional},
+    )
+    # Enable sleep after put_model (as in test_rod_sleep_and_island_parity) for vertex-based flex.
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_SLEEP
+    m.opt.enableflags |= types.EnableBit.SLEEP
+    mujoco.mj_resetData(mjm, mjd)
+    mujoco.mj_forward(mjm, mjd)
+
+    floor_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    striker_geom = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "striker_geom")
+    striker_jnt = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_JOINT, "striker_jnt")
+    striker_qadr = int(mjm.jnt_qposadr[striker_jnt])
+    cloth_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "cloth")
+    vadr = int(mjm.flex_vertadr[cloth_id])
+    vnum = int(mjm.flex_vertnum[cloth_id])
+    cloth_trees = sorted({int(mjm.body_treeid[mjm.flex_vertbodyid[vadr + i]]) for i in range(vnum)})
+
+    # Link all cloth vertex trees into a single sleeping island cycle; keep striker awake.
+    for idx, tree in enumerate(cloth_trees):
+      mjd.tree_asleep[tree] = cloth_trees[(idx + 1) % len(cloth_trees)]
+    d = mjw.put_data(mjm, mjd, nworld=2, nconmax=128, njmax=512)
+
+    # Move world 0 striker into contact with the top of the folded cloth; keep world 1 clear.
+    qpos = d.qpos.numpy().copy()
+    qpos[0, striker_qadr : striker_qadr + 3] = [0.0, 0.0, 0.06]
+    d.qpos.assign(qpos)
+
+    _reset_flex_contacts(d)
+    d.nefc.fill_(-1)
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d)
+    wp.capture_launch(capture.graph)
+
+    nacon = int(d.nacon.numpy()[0])
+    worldids = d.contact.worldid.numpy()[:nacon]
+    geoms = d.contact.geom.numpy()[:nacon]
+    flexes = d.contact.flex.numpy()[:nacon]
+    tree_awake = d.tree_awake.numpy()
+
+    self.assertTrue(np.all(tree_awake[0, cloth_trees] == 1))
+    self.assertTrue(np.all(tree_awake[1, cloth_trees] == 0))
+    self.assertEqual(int(np.sum(worldids == 1)), 0)
+    self.assertEqual(int(d.nefc.numpy()[1]), 0)
+
+    w0 = worldids == 0
+    inc_floor = int(np.sum(w0 & (geoms[:, 0] == floor_id) & (flexes[:, 1] == cloth_id)))
+    inc_striker = int(np.sum(w0 & (geoms[:, 0] == striker_geom) & (flexes[:, 1] == cloth_id)))
+    inc_self = int(np.sum(w0 & (flexes[:, 0] == cloth_id) & (flexes[:, 1] == cloth_id)))
+    self.assertGreater(inc_floor, 0)
+    self.assertGreater(inc_striker, 0)
+    self.assertGreater(inc_self, 0)
+
+    # Confirm incremental pass matches a full awake pass with no duplicate contacts.
+    _reset_flex_contacts(d)
+    mjw.forward(m, d)
+    nacon_ref = int(d.nacon.numpy()[0])
+    w0_ref = d.contact.worldid.numpy()[:nacon_ref] == 0
+    geoms_ref = d.contact.geom.numpy()[:nacon_ref]
+    flexes_ref = d.contact.flex.numpy()[:nacon_ref]
+    self.assertEqual(int(np.sum(w0_ref & (geoms_ref[:, 0] == floor_id) & (flexes_ref[:, 1] == cloth_id))), inc_floor)
+    self.assertEqual(int(np.sum(w0_ref & (geoms_ref[:, 0] == striker_geom) & (flexes_ref[:, 1] == cloth_id))), inc_striker)
+    self.assertEqual(int(np.sum(w0_ref & (flexes_ref[:, 0] == cloth_id) & (flexes_ref[:, 1] == cloth_id))), inc_self)
+
+  def test_sleeping_rod_twist_collision(self):
+    """Colliding rod with twist skips contacts when asleep and detects them when only a twist tree is awake."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <geom name="floor" type="plane" size="5 5 0.1"/>
+          <flexcomp name="rod" count="4 1 1" spacing="0.08 0.08 0.08" pos="0 0 0.005"
+                    radius="0.01" dim="1" mass="0.08">
+            <pin id="0 1"/>
+            <edge equality="true"/>
+            <contact selfcollide="none"/>
+            <elasticity young="5e5" damping="0.05"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+    )
+    # Enable sleep after put_model (as in test_rod_sleep_and_island_parity) for vertex-based flex.
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_SLEEP
+    m.opt.enableflags |= types.EnableBit.SLEEP
+    mujoco.mj_resetData(mjm, mjd)
+    mujoco.mj_forward(mjm, mjd)
+
+    rod_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_FLEX, "rod")
+    self.assertTrue(bool(m.flex_rod_has_twist.numpy()[rod_id]))
+    awake_ncon = int(mjd.ncon)
+    self.assertGreater(awake_ncon, 0)
+
+    vadr = int(mjm.flex_vertadr[rod_id])
+    vnum = int(mjm.flex_vertnum[rod_id])
+    vert_bodies = [int(mjm.flex_vertbodyid[vadr + i]) for i in range(vnum)]
+    vert_trees = sorted({int(mjm.body_treeid[b]) for b in vert_bodies if mjm.body_treeid[b] >= 0})
+    eadr = int(m.flex_rod_edgeadr.numpy()[rod_id])
+    enum = int(m.flex_rod_edgenum.numpy()[rod_id])
+    edge_jnts = m.flex_rodedge_jnt.numpy()[eadr : eadr + enum]
+    twist_trees = sorted({int(mjm.body_treeid[mjm.jnt_bodyid[j]]) for j in edge_jnts if j >= 0})
+    self.assertNotEmpty(vert_trees)
+    self.assertNotEmpty(twist_trees)
+    all_trees = sorted(set(vert_trees) | set(twist_trees))
+
+    # All vertex and twist trees asleep: rod-floor contacts must be skipped.
+    for idx, tree in enumerate(all_trees):
+      mjd.tree_asleep[tree] = all_trees[(idx + 1) % len(all_trees)]
+    d = mjw.put_data(mjm, mjd, nworld=1, nconmax=64, njmax=256)
+    _reset_flex_contacts(d)
+    mjw.forward(m, d)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+
+    # Only twist trees awake (all vertex trees still asleep): flex_rod_has_twist branch must emit contacts.
+    mjd.tree_asleep[:] = -1
+    for idx, tree in enumerate(vert_trees):
+      mjd.tree_asleep[tree] = vert_trees[(idx + 1) % len(vert_trees)]
+    d = mjw.put_data(mjm, mjd, nworld=1, nconmax=64, njmax=256)
+    body_awake = d.body_awake.numpy()[0]
+    for i in range(vnum):
+      b = int(mjm.flex_vertbodyid[vadr + i])
+      if mjm.body_treeid[b] >= 0:
+        self.assertEqual(int(body_awake[b]), int(types.SleepState.ASLEEP))
+    for j in edge_jnts:
+      if j >= 0:
+        self.assertEqual(int(body_awake[int(mjm.jnt_bodyid[j])]), int(types.SleepState.AWAKE))
+    _reset_flex_contacts(d)
+    mjw.collision(m, d)
+    self.assertEqual(int(d.nacon.numpy()[0]), awake_ncon)
+
 
 class FlexDynamicsTest(parameterized.TestCase):
   """Short integration tests (<= 10 steps) comparing trajectories with MuJoCo."""
