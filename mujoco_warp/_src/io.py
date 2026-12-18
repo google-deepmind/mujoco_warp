@@ -946,12 +946,6 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       names = [mj_type(v).name for v in field[missing]]
       raise NotImplementedError(f"{names} not supported.")
 
-  perspective_distorted = (mjm.cam_projection == mujoco.mjtProjection.mjPROJ_PERSPECTIVE) & (mjm.cam_distortion != 0).any(
-    axis=1
-  )
-  if perspective_distorted.any():
-    raise NotImplementedError("Perspective camera lens distortion is not supported.")
-
   for sid in range(mjm.nsensor):
     stype = mjm.sensor_type[sid]
     if stype == mujoco.mjtSensor.mjSENS_RANGEFINDER and mjm.sensor_objtype[sid] == mujoco.mjtObj.mjOBJ_CAMERA:

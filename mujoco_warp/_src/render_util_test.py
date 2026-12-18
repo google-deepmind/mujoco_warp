@@ -34,6 +34,24 @@ def _assert_eq(a, b, name):
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
 
 
+def _untiled_rays_and_grid(rc, width: int, height: int, fovy: float):
+  """Untile precomputed rays and return (ray, x, y) pixel centers in MuJoCo y-up coords."""
+  ray_tiled = rc.ray.numpy().astype(np.float64)
+  ray = np.zeros((height, width, 3), dtype=np.float64)
+  tile_rows = render_util.TILE_ROWS[rc.backend]
+  for rayid_local in range(width * height):
+    px, py, _ = render_util.tile_pixel(rayid_local, width, height, tile_rows)
+    ray[py, px] = ray_tiled[rayid_local]
+
+  half_height = np.tan(0.5 * np.deg2rad(fovy))
+  half_width = half_height * width / height
+  x, y = np.meshgrid(
+    half_width * (2.0 * (np.arange(width) + 0.5) / width - 1.0),
+    half_height * (1.0 - 2.0 * (np.arange(height) + 0.5) / height),
+  )
+  return ray, x, y
+
+
 # TODO: Add more cameras for testing projection and intrinsics
 _CAMERA_TEST_XML = """
 <mujoco>
@@ -135,20 +153,7 @@ class RenderUtilTest(parameterized.TestCase):
     mjm = mujoco.MjModel.from_xml_string(_LENS_DISTORTION_XML.format(fovy=fovy, coef=coef))
     rc = mjw.create_render_context(mjm, cam_res=(width, height))
     self.assertTrue(rc.has_lens_distortion)
-    ray_tiled = rc.ray.numpy().astype(np.float64)
-    ray = np.zeros((height, width, 3), dtype=np.float64)
-    tile_rows = render_util.TILE_ROWS[rc.backend]
-    for rayid_local in range(width * height):
-      px, py, _ = render_util.tile_pixel(rayid_local, width, height, tile_rows)
-      ray[py, px] = ray_tiled[rayid_local]
-
-    # normalized image coordinates of the pixel centers, with y up
-    half_height = np.tan(0.5 * np.deg2rad(fovy))
-    half_width = half_height * width / height
-    x, y = np.meshgrid(
-      half_width * (2.0 * (np.arange(width) + 0.5) / width - 1.0),
-      half_height * (1.0 - 2.0 * (np.arange(height) + 0.5) / height),
-    )
+    ray, x, y = _untiled_rays_and_grid(rc, width, height, fovy)
 
     def kannala_brandt_radius(theta):
       k = mjm.cam_distortion[0].astype(np.float64)
@@ -174,6 +179,92 @@ class RenderUtilTest(parameterized.TestCase):
     np.testing.assert_allclose(radius * ray[:, 0] / ray_xy, x[valid], atol=1e-5, err_msg="x")
     np.testing.assert_allclose(radius * ray[:, 1] / ray_xy, y[valid], atol=1e-5, err_msg="y")
 
+  @parameterized.named_parameters(
+    ("barrel", 90.0, "-0.25 0.05 0 0 0 0 0 0", False),
+    ("pincushion", 90.0, "0.3 0.05 0 0 0 0 0 0", False),
+    ("rational", 90.0, "0.4 -0.1 0 0 0.02 0.7 -0.05 0.01", False),
+    ("rational_pole", 90.0, "0.1 0 0 0 0 -1.0 0 0", False),
+    ("rational_pole_tangential", 90.0, "0.1 0 0.05 0 0 -1.0 0 0", False),
+    ("tangential", 90.0, "0 0 0.04 -0.03 0 0 0 0", False),
+    ("full_radtan8", 60.0, "-0.1 0.04 0.015 -0.01 0.005 0.2 0.03 0.002", False),
+    ("fold_over_radial", 90.0, "-0.5 0.08 0 0 0 0 0 0", True),
+    ("fold_over_tangential", 90.0, "0 0 0.25 0 0 0 0 0", True),
+    ("fold_over_full_radtan8", 90.0, "-0.2 0.04 0.015 -0.01 -0.005 0.3 -0.05 0.01", True),
+  )
+  def test_brown_conrady_rays(self, fovy: float, coef: str, fold_over: bool):
+    """Rays of a distorted perspective camera project to pixel centers under OpenCV radtan."""
+    width, height = 16, 12
+    mjm = mujoco.MjModel.from_xml_string(f"""
+    <mujoco>
+      <worldbody>
+        <camera xyaxes="1 0 0 0 0 1" fovy="{fovy}" distortion="{coef}"/>
+        <geom size="0.1" pos="0 2 0"/>
+      </worldbody>
+    </mujoco>
+    """)
+    rc = mjw.create_render_context(mjm, cam_res=(width, height))
+    self.assertTrue(rc.has_lens_distortion)
+    self.assertTrue(rc.has_perspective_distortion)
+    self.assertFalse(rc.has_fisheye_camera)
+    ray, x_mj, y_mj = _untiled_rays_and_grid(rc, width, height, fovy)
+
+    k1, k2, p1, p2, k3, k4, k5, k6 = mjm.cam_distortion[0].astype(np.float64)
+    valid = np.linalg.norm(ray, axis=-1) > 0.0
+    if p1 == 0.0 and p2 == 0.0:
+      # Exact analytical valid mask on the principal radial branch (eliminates false negatives).
+      r_grid = np.tan(np.linspace(0.0, 0.49 * np.pi, 100001))
+      r2_grid = r_grid * r_grid
+      num_grid = 1.0 + r2_grid * (k1 + r2_grid * (k2 + r2_grid * k3))
+      den_grid = 1.0 + r2_grid * (k4 + r2_grid * (k5 + r2_grid * k6))
+      rd_grid = np.where(den_grid > 1e-6, r_grid * num_grid / np.where(den_grid > 1e-6, den_grid, 1.0), 0.0)
+      stop = np.nonzero((den_grid[:-1] <= 1e-6) | (num_grid[:-1] <= 0.0) | (np.diff(rd_grid) <= 0.0))[0]
+      # A denominator pole shoots rd -> +inf before den hits zero, so no finite radius is cut off.
+      if stop.size > 0 and den_grid[stop[0] + 1] <= 1e-6 and num_grid[stop[0]] > 0.0:
+        radius_max = np.inf
+      else:
+        radius_max = rd_grid[stop[0]] if stop.size > 0 else rd_grid[-1]
+      expected_valid = np.hypot(x_mj, y_mj) < radius_max
+      np.testing.assert_array_equal(valid, expected_valid)
+    else:
+      # Near-axis pixels must always be valid even when outer pixels fold over.
+      self.assertTrue(np.all(valid[np.hypot(x_mj, y_mj) < 0.25]))
+    self.assertTrue(np.any(valid))
+    self.assertEqual(bool(np.all(valid)), not fold_over)
+    np.testing.assert_array_equal(ray[~valid], 0.0)
+
+    # Every valid perspective ray has unit length and points strictly into -z.
+    ray_valid = ray[valid]
+    np.testing.assert_allclose(np.linalg.norm(ray_valid, axis=-1), 1.0, atol=1e-6)
+    self.assertTrue(np.all(ray_valid[:, 2] < 0.0))
+
+    # Reproject valid rays through exact OpenCV y-down Brown-Conrady distortion.
+    xu = ray_valid[:, 0] / (-ray_valid[:, 2])
+    yu = -ray_valid[:, 1] / (-ray_valid[:, 2])
+    r2 = xu * xu + yu * yu
+    s = (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))) / (1.0 + r2 * (k4 + r2 * (k5 + r2 * k6)))
+    xd_cv = s * xu + 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu)
+    yd_cv = s * yu + p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu
+    np.testing.assert_allclose(xd_cv, x_mj[valid], atol=1e-5, err_msg="x")
+    np.testing.assert_allclose(-yd_cv, y_mj[valid], atol=1e-5, err_msg="y")
+
+    # Verify every valid ray lies on the principal non-folded branch from the origin.
+    for t in np.linspace(0.0, 1.0, 9)[1:]:
+      xt = t * xu
+      yt = t * yu
+      rt2 = xt * xt + yt * yt
+      num = 1.0 + rt2 * (k1 + rt2 * (k2 + rt2 * k3))
+      den = 1.0 + rt2 * (k4 + rt2 * (k5 + rt2 * k6))
+      st = num / den
+      dnum = k1 + rt2 * (2.0 * k2 + 3.0 * rt2 * k3)
+      dden = k4 + rt2 * (2.0 * k5 + 3.0 * rt2 * k6)
+      two_ds = 2.0 * (dnum - st * dden) / den
+      j00 = st + xt * xt * two_ds + 2.0 * p1 * yt + 6.0 * p2 * xt
+      j01 = xt * yt * two_ds + 2.0 * p1 * xt + 2.0 * p2 * yt
+      j11 = st + yt * yt * two_ds + 6.0 * p1 * yt + 2.0 * p2 * xt
+      self.assertTrue(np.all(den > 0.0))
+      self.assertTrue(np.all(j00 > 0.0))
+      self.assertTrue(np.all(j00 * j11 - j01 * j01 > 0.0))
+
   def test_lens_distortion_context(self):
     """The render context flags lens distortion for the active cameras only."""
     mjm = mujoco.MjModel.from_xml_string("""
@@ -181,19 +272,30 @@ class RenderUtilTest(parameterized.TestCase):
       <worldbody>
         <camera name="pinhole"/>
         <camera name="fisheye" projection="fisheye" distortion="0.1"/>
+        <camera name="radtan" distortion="-0.1 0.02"/>
         <geom type="sphere" size="0.1" pos="0 0 -1"/>
       </worldbody>
     </mujoco>
     """)
-    self.assertTrue(mjw.create_render_context(mjm, cam_res=(8, 8)).has_lens_distortion)
-    self.assertTrue(mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["fisheye"]).has_lens_distortion)
-    self.assertFalse(mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["pinhole"]).has_lens_distortion)
+    rc_all = mjw.create_render_context(mjm, cam_res=(8, 8))
+    self.assertTrue(rc_all.has_lens_distortion)
+    self.assertTrue(rc_all.has_fisheye_camera)
+    self.assertTrue(rc_all.has_perspective_distortion)
 
-    # perspective lens distortion is not implemented yet
-    mjm.cam_projection[1] = int(types.ProjectionType.PERSPECTIVE)
-    mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["pinhole"])
-    with self.assertRaisesRegex(NotImplementedError, "perspective lens distortion"):
-      mjw.create_render_context(mjm, cam_res=(8, 8))
+    rc_fisheye = mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["fisheye"])
+    self.assertTrue(rc_fisheye.has_lens_distortion)
+    self.assertTrue(rc_fisheye.has_fisheye_camera)
+    self.assertFalse(rc_fisheye.has_perspective_distortion)
+
+    rc_radtan = mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["radtan"])
+    self.assertTrue(rc_radtan.has_lens_distortion)
+    self.assertFalse(rc_radtan.has_fisheye_camera)
+    self.assertTrue(rc_radtan.has_perspective_distortion)
+
+    rc_pinhole = mjw.create_render_context(mjm, cam_res=(8, 8), cam_active=["pinhole"])
+    self.assertFalse(rc_pinhole.has_lens_distortion)
+    self.assertFalse(rc_pinhole.has_fisheye_camera)
+    self.assertFalse(rc_pinhole.has_perspective_distortion)
 
   def test_get_segmentation(self):
     """Tests that get_segmentation extracts MuJoCo-style typed IDs."""
