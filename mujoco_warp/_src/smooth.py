@@ -3585,6 +3585,16 @@ def com_vel(m: Model, d: Data):
   )
 
 
+@wp.func
+def _joint_moment_rowadr(
+  actuator_momentadr: wp.array[int], moment_nnz: wp.array[int], worldid: int, actid: int, nnz: int
+) -> int:
+  rowadr = actuator_momentadr[actid]
+  if rowadr < 0:
+    rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
+  return rowadr
+
+
 @cache_kernel
 def _transmission(deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -3644,7 +3654,7 @@ def _transmission(deterministic: bool = False):
       vadr = jnt_dofadr[jntid]
       if jnt_typ == JointType.FREE:
         moment_rownnz_out[worldid, actid] = 6
-        rowadr = actuator_momentadr[actid]
+        rowadr = _joint_moment_rowadr(actuator_momentadr, moment_nnz, worldid, actid, 6)
         moment_rowadr_out[worldid, actid] = rowadr
         moment_colind_out[worldid, rowadr + 0] = vadr + 0
         moment_colind_out[worldid, rowadr + 1] = vadr + 1
@@ -3682,7 +3692,7 @@ def _transmission(deterministic: bool = False):
 
         nnz = 3
         moment_rownnz_out[worldid, actid] = nnz
-        rowadr = actuator_momentadr[actid]
+        rowadr = _joint_moment_rowadr(actuator_momentadr, moment_nnz, worldid, actid, nnz)
         moment_rowadr_out[worldid, actid] = rowadr
 
         for i in range(3):
@@ -3694,7 +3704,7 @@ def _transmission(deterministic: bool = False):
 
         nnz = 1
         moment_rownnz_out[worldid, actid] = nnz
-        rowadr = actuator_momentadr[actid]
+        rowadr = _joint_moment_rowadr(actuator_momentadr, moment_nnz, worldid, actid, nnz)
         moment_rowadr_out[worldid, actid] = rowadr
         moment_colind_out[worldid, rowadr] = vadr
         actuator_moment_out[worldid, rowadr] = gear[0]

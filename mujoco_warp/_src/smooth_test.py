@@ -1470,10 +1470,10 @@ class SmoothTest(parameterized.TestCase):
           </body>
         </worldbody>
         <actuator>
-          {site_actuator}
           <motor joint="free" gear="1 2 3 4 5 6"/>
           <motor joint="hinge"/>
           <motor joint="ball" gear="1 2 3 0 0 0"/>
+          {site_actuator}
           <motor jointinparent="free" gear="1 2 3 4 5 6"/>
           <motor joint="slide"/>
           <motor jointinparent="ball" gear="1 2 3 0 0 0"/>
@@ -1495,22 +1495,18 @@ class SmoothTest(parameterized.TestCase):
 
     mj_actuator_moment = np.zeros((mjm.nu, mjm.nv))
     mujoco.mju_sparse2dense(mj_actuator_moment, mjd.actuator_moment, mjd.moment_rownnz, mjd.moment_rowadr, mjd.moment_colind)
+    moment = d.actuator_moment.numpy()
+    rownnz, rowadr, colind = d.moment_rownnz.numpy(), d.moment_rowadr.numpy(), d.moment_colind.numpy()
     nnz = mjd.moment_rownnz.sum()
     for w in range(d.nworld):
       if not site_actuator:
         # the same layout as MuJoCo
-        _assert_eq(d.moment_rownnz.numpy()[w], mjd.moment_rownnz, "moment_rownnz")
-        _assert_eq(d.moment_rowadr.numpy()[w], mjd.moment_rowadr, "moment_rowadr")
-        _assert_eq(d.moment_colind.numpy()[w, :nnz], mjd.moment_colind[:nnz], "moment_colind")
-        _assert_eq(d.actuator_moment.numpy()[w, :nnz], mjd.actuator_moment[:nnz], "actuator_moment")
+        _assert_eq(rownnz[w], mjd.moment_rownnz, "moment_rownnz")
+        _assert_eq(rowadr[w], mjd.moment_rowadr, "moment_rowadr")
+        _assert_eq(colind[w, :nnz], mjd.moment_colind[:nnz], "moment_colind")
+        _assert_eq(moment[w, :nnz], mjd.actuator_moment[:nnz], "actuator_moment")
       actuator_moment = np.zeros((mjm.nu, mjm.nv))
-      mujoco.mju_sparse2dense(
-        actuator_moment,
-        d.actuator_moment.numpy()[w],
-        d.moment_rownnz.numpy()[w],
-        d.moment_rowadr.numpy()[w],
-        d.moment_colind.numpy()[w],
-      )
+      mujoco.mju_sparse2dense(actuator_moment, moment[w], rownnz[w], rowadr[w], colind[w])
       _assert_eq(actuator_moment, mj_actuator_moment, "actuator_moment")
 
   @parameterized.parameters(1, 2)
