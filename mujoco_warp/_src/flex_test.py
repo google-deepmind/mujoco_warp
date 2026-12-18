@@ -8103,6 +8103,205 @@ class FlexContactParityTest(parameterized.TestCase):
       self.assertFalse(np.allclose(d.qfrc_constraint.numpy()[0], d.qfrc_constraint.numpy()[1]))
 
   @parameterized.parameters(1, 2)
+  def test_flex_2d_cylinder_cap_and_side_normal(self, nworld):
+    """Cylinder normal fix keeps cap normals and snaps only round-wall contacts."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="cap_cyl" type="cylinder" size="1.0 0.1"/>
+          <geom name="side_cyl" type="cylinder" size="1.0 0.1" pos="3 0 0"/>
+          <flexcomp name="cap_tri" type="direct" dim="2" radius="0.002" mass="1"
+                    point="0.69 0.67 0.08  0.695 0.665 0.085  0.695 0.675 0.085"
+                    element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="side_tri" type="direct" dim="2" radius="0.002" mass="1"
+                    point="3.594 0.792 0  3.606 0.808 0.01  3.606 0.808 -0.01"
+                    element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, 2:9:3] -= 0.003
+      qpos[1, 9::3] -= 0.001
+    d.qpos.assign(qpos)
+
+    _reset_flex_contacts(d)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, nworld * 2)
+    cap_gid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "cap_cyl")
+    side_gid = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "side_cyl")
+    w_contacts_all = []
+    for w in range(nworld):
+      wc = self._get_sorted_contacts(d, nacon, world_idx=w, is_warp=True)
+      self.assertEqual(len(wc), 2)
+      by_geom = {c["geom"][0]: c for c in wc}
+      cap_c = by_geom[cap_gid]
+      cap_pos = cap_c["pos"]
+      cap_r = float(np.hypot(cap_pos[0], cap_pos[1]))
+      dst_flat = abs(0.1 - abs(float(cap_pos[2])))
+      dst_round = abs(1.0 - cap_r)
+      self.assertLess(abs(float(cap_pos[2])), 0.95 * 0.1)
+      self.assertGreater(dst_flat, 0.25 * dst_round)
+      self.assertLess(dst_flat, dst_round)
+      np.testing.assert_allclose(cap_c["frame"][0], [0.0, 0.0, 1.0], atol=1e-4)
+
+      side_c = by_geom[side_gid]
+      side_dx = float(side_c["pos"][0]) - 3.0
+      side_dy = float(side_c["pos"][1])
+      side_r = float(np.hypot(side_dx, side_dy))
+      self.assertGreaterEqual(abs(0.1 - abs(float(side_c["pos"][2]))), 4.0 * abs(1.0 - side_r))
+      np.testing.assert_allclose(side_c["frame"][0], [side_dx / side_r, side_dy / side_r, 0.0], atol=1e-4)
+
+      # TODO(team): remove once mujoco >= 4.2.1 is required.
+      if util_pkg.check_version("mujoco>=4.2.1"):
+        _run_c_flex_collision(mjm, mjd, qpos[w])
+        mc = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+        self._assert_contact_parity(wc, mc, atol=1e-4, frame_atol=1e-3)
+      w_contacts_all.append(wc)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose([c["dist"] for c in w_contacts_all[0]], [c["dist"] for c in w_contacts_all[1]]))
+    else:
+      @wp.kernel(module="unique", enable_backward=False)
+      def _cyl_axis_kernel(
+        # In:
+        pos_in: wp.array[wp.vec3],
+        # Out:
+        normal_out: wp.array[wp.vec3],
+      ):
+        i = wp.tid()
+        # gsize=(1, 10): dst1=10 >= 4*dst2=4 so only the r < MJ_MINVAL guard preserves the input normal.
+        normal_out[i] = collision_flex._fix_cylinder_normal(
+          wp.vec3(0.0),
+          wp.identity(n=3, dtype=float),
+          wp.vec3(1.0, 10.0, 0.0),
+          pos_in[i],
+          wp.vec3(0.0, 0.0, 1.0),
+        )
+
+      pts = wp.array([[0.0, 0.0, 0.0], [1e-20, 0.0, 0.0]], dtype=wp.vec3)
+      out = wp.full(2, wp.vec3(wp.nan), dtype=wp.vec3)
+      wp.launch(_cyl_axis_kernel, dim=2, inputs=[pts], outputs=[out])
+      np.testing.assert_allclose(out.numpy(), [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], atol=1e-6)
+
+  @parameterized.parameters(1, 2)
+  def test_flex_2d_ellipsoid_outside_scale_invariance(self, nworld):
+    """Outside ellipsoid normal solver stays scale-invariant for small ellipsoids."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_tolerance="1e-10"/>
+        <worldbody>
+          <geom type="ellipsoid" size="1e-4 3e-5 3e-5" margin="5e-5"/>
+          <flexcomp name="fl" type="direct" dim="2" radius="5e-6" mass="1"
+                    point="8e-5 5e-5 0  8.5e-5 5.5e-5 -2e-6  8.5e-5 5.5e-5 2e-6"
+                    element="0 1 2">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, 1::3] += 2e-6
+    d.qpos.assign(qpos)
+
+    _reset_flex_contacts(d)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, nworld)
+    size = np.array([1e-4, 3e-5, 3e-5], dtype=np.float64)
+    w_contacts_all = []
+    for w in range(nworld):
+      wc = self._get_sorted_contacts(d, nacon, world_idx=w, is_warp=True)
+      self.assertEqual(len(wc), 1)
+      pos = wc[0]["pos"].astype(np.float64)
+      nrm = wc[0]["frame"][0].astype(np.float64)
+      self.assertGreater(float(np.sum((pos / size) ** 2)), 1.0)
+      sn = float(np.sqrt(np.sum((size * nrm) ** 2)))
+      q = (size**2) * nrm / sn
+      diff = pos - q
+      self.assertGreater(float(np.dot(diff, nrm)), 0.0)
+      sin_err = float(np.linalg.norm(np.cross(diff, nrm)) / np.linalg.norm(diff))
+      self.assertLess(sin_err, 1e-4)
+
+      # TODO(team): remove once mujoco >= 4.2.1 is required.
+      if util_pkg.check_version("mujoco>=4.2.1"):
+        _run_c_flex_collision(mjm, mjd, qpos[w])
+        mc = self._get_sorted_contacts(mjd, mjd.ncon, is_warp=False)
+        self._assert_contact_parity(wc, mc, atol=1e-7, frame_atol=1e-3)
+      w_contacts_all.append(wc)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(w_contacts_all[0][0]["dist"], w_contacts_all[1][0]["dist"]))
+
+  def test_fix_ellipsoid_normal_inside_and_anisotropic(self):
+    """_fix_ellipsoid_normal handles inside large-scale (1e8) and 1000:1 anisotropic ellipsoids."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _ell_kernel(
+      # In:
+      size_in: wp.array[wp.vec3],
+      pos_in: wp.array[wp.vec3],
+      nrm_in: wp.array[wp.vec3],
+      # Out:
+      normal_out: wp.array[wp.vec3],
+    ):
+      i = wp.tid()
+      normal_out[i] = collision_flex._fix_ellipsoid_normal(
+        wp.vec3(0.0), wp.identity(n=3, dtype=float), size_in[i], pos_in[i], nrm_in[i]
+      )
+
+    sizes = np.array(
+      [[1.0, 0.4, 0.3], [1e8, 0.4e8, 0.3e8], [1.0, 0.001, 0.001]],
+      dtype=np.float32,
+    )
+    poss = np.array(
+      [[0.6, 0.2, 0.1], [0.6e8, 0.2e8, 0.1e8], [0.99, 0.002, 0.0]],
+      dtype=np.float32,
+    )
+    init_n = np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    out = wp.full(3, wp.vec3(wp.nan), dtype=wp.vec3)
+    wp.launch(
+      _ell_kernel,
+      dim=3,
+      inputs=[wp.array(sizes, dtype=wp.vec3), wp.array(poss, dtype=wp.vec3), wp.array(init_n, dtype=wp.vec3)],
+      outputs=[out],
+    )
+    res = out.numpy().astype(np.float64)
+    self.assertTrue(np.all(np.isfinite(res)))
+    # Inside path (dst1 <= 1.0) is scale-invariant between S=1 and S=1e8 and matches KKT.
+    np.testing.assert_allclose(res[1], res[0], atol=1e-5)
+    for idx, outside, tol in ((0, False, 1e-4), (1, False, 1e-4), (2, True, 1e-3)):
+      sz = sizes[idx].astype(np.float64)
+      pos = poss[idx].astype(np.float64)
+      nrm = res[idx]
+      if outside:
+        self.assertGreater(float(np.sum((pos / sz) ** 2)), 1.0)
+      else:
+        self.assertLessEqual(float(np.sum((pos / sz) ** 2)), 1.0)
+      q = (sz**2) * nrm / float(np.sqrt(np.sum((sz * nrm) ** 2)))
+      diff = pos - q
+      self.assertGreater(float(np.dot(diff, nrm)) * (1.0 if outside else -1.0), 0.0)
+      self.assertLess(float(np.linalg.norm(np.cross(diff, nrm)) / np.linalg.norm(diff)), tol)
+
+  @parameterized.parameters(1, 2)
   def test_contact_mesh_cloth_and_tet_parity(self, nworld):
     """Test contact parity for off-center meshes colliding with 2D and 3D flexes."""
     mjm, mjd, m, d = test_data.fixture(
