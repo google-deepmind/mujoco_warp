@@ -12,20 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Analytic backward for the discrete step on stock 3D flexes and flex edge equalities.
+"""Analytic backward for the discrete step on stock 1D and 3D flexes and flex edge equalities.
 
 The discrete step solves, per world,
 
   A(q) * a - b(q, v) - J(q)' * f(q, v, a) = 0,  v+ = v + h * a,  q+ = q + h * v+
 
 with the effective metric A = M + h^2 * K(q) + h * max(0, d) * D(q), where d is flex_damping,
-K and D are the stretch Hessian of passive.flex_hessian, and J' * f are the regularized flex
-edge equality forces. backward/forward.py reverses the integrator and solves H * lam = adj_a;
-flex_backward then contracts lam with the parameter and state derivatives of b - A * a + J' * f
-by differentiating one scalar per element and per active edge equality.
+K and D are the stretch Hessian of passive.flex_hessian and the bending and twist weights of 1D
+rods, and J' * f are the regularized flex edge equality forces. backward/forward.py reverses the
+integrator and solves H * lam = adj_a; flex_backward then contracts lam with the parameter and
+state derivatives of b - A * a + J' * f by differentiating one scalar per element, per rod hinge
+(backward/flex_rod.py) and per active edge equality.
 
-Every moving DOF must belong to a rooted 3-slider body, so the mass matrix, gravity and vertex
-Jacobians do not depend on qpos.
+Every moving DOF must belong to a rooted 3-slider body or to the twist hinge body of a 1D rod, so
+the mass matrix, gravity and vertex Jacobians do not depend on qpos.
 
 Notes:
   - H is not the force Jacobian: the default law clamps the tension in H only, and stable
@@ -51,6 +52,7 @@ from mujoco_warp._src import derivative
 from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
+from mujoco_warp._src.backward import flex_rod
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import MJ_MAXIMP
@@ -90,7 +92,7 @@ _SNH_ISOTROPY_TOL = 1.0e-4
 _SNH_LENGTH0_TOL = 1.0e-4
 _SNH_VOLUME_TOL = 1.0e-4
 
-STEP_MODEL_FIELDS = ("flex_stiffness", "flex_damping", "flexedge_length0", "eq_solref", "eq_solimp")
+STEP_MODEL_FIELDS = ("flex_stiffness", "flex_bending", "flex_damping", "flexedge_length0", "eq_solref", "eq_solimp")
 
 
 @wp.func
@@ -1318,7 +1320,7 @@ def _cg_constrained_solve(
   flex_scratch = derivative.eff_mul_m_scratch(m, d_bwd)
 
   solver.launch_inertia_scale(m, d_bwd.M, inertia_scale)
-  tw_diag = wp.empty((nworld, nv), dtype=float) if m.nefmdof > 0 else None
+  tw_diag = wp.empty((nworld, nv), dtype=float) if m.nefmdof > 0 or m.nflexrodedge > 0 else None
   if tw_diag is not None:
     derivative.eff_prec_fold(m, d_bwd, tw_diag=tw_diag)
   solve_ld_scratch = (
@@ -1472,11 +1474,12 @@ def _snh_reason(m: Model) -> str | None:
 
 
 def step_supported(m: Model, d: Data) -> tuple[str, ...]:
-  """Reject discrete steps outside stock 3D flexes on rooted 3-slider bodies.
+  """Reject discrete steps outside stock 1D and 3D flexes on rooted 3-slider bodies.
 
   flexedge_length0 is freely differentiable per edge on default-law flexes and EqType.FLEX
   equalities. On stable Neo-Hookean flexes, flexedge_length0 (up to a uniform scale) and
-  flex_stiffness[..., 23] are tied to the flex_vert0 / flex_size rest shape.
+  flex_stiffness[..., 23] are tied to the flex_vert0 / flex_size rest shape. The index and switch
+  slots of flex_bending are tied to the rod topology.
   """
   spring_damper = DisableBit.SPRING | DisableBit.DAMPER
   checks = (
@@ -1502,12 +1505,18 @@ def step_supported(m: Model, d: Data) -> tuple[str, ...]:
     if unsupported_flag:
       return (reason,)
 
+  flex_dim = m.flex_dim.numpy()
   flex_eq = m.flex_edgeequality.numpy()
+  # The twist hinge of a 1D rod edge is the one joint allowed besides vertex slide joints.
+  twist = np.zeros(m.njnt, dtype=bool)
+  twist[flex_rod.twist_joints(m)] = True
+  twist_body = np.zeros(m.nbody, dtype=bool)
+  twist_body[m.jnt_bodyid.numpy()[twist]] = True
   dofnum = m.body_dofnum.numpy()
-  moving = dofnum > 0
+  moving = (dofnum > 0) & ~twist_body
   rooted = m.dof_parentid.numpy()[m.body_dofadr.numpy()[moving]] == -1
   checks = (
-    (np.any(m.flex_dim.numpy() != 3), "flexes with dimension other than 3 (1D rods and 2D shells)"),
+    (np.any((flex_dim != 1) & (flex_dim != 3)), "flexes with dimension other than 1 or 3 (2D shells)"),
     (np.any(m.flex_interp.numpy() != 0), "interpolated flexes"),
     (m.has_non_simple_flex or not np.all(m.flex_simple.numpy()), "flex vertices on bodies that are not 3-slider bodies"),
     (
@@ -1515,11 +1524,10 @@ def step_supported(m: Model, d: Data) -> tuple[str, ...]:
       "flex edge stiffness or damping",
     ),
     (np.any((flex_eq != 0) & (flex_eq != 1)), "flex strain equality constraints"),
-    (np.any(m.flex_plasticadr.numpy() >= 0) or np.any(m.flex_plasticmode.numpy() != 0), "flex plasticity"),
-    (m.nplastic, "plasticity"),
+    (np.any(m.flex_plasticmode.numpy() != 0), "flex plasticity"),
     (
-      np.any(m.jnt_type.numpy() != JointType.SLIDE),
-      "joints other than the slide joints of flex vertex bodies (rigid bodies)",
+      np.any(m.jnt_type.numpy()[~twist] != JointType.SLIDE),
+      "joints other than the slide joints of flex vertex bodies and the twist hinges of 1D rods (rigid bodies)",
     ),
     (
       not (np.all(dofnum[moving] == 3) and np.all(m.body_simple.numpy()[moving] == 2) and np.all(rooted)),
@@ -1550,7 +1558,7 @@ def step_supported(m: Model, d: Data) -> tuple[str, ...]:
     if m.is_sparse and d.njmax_nnz < nnz:
       return (f"d.njmax_nnz ({d.njmax_nnz}) smaller than flex equality Jacobian nonzeros ({nnz})",)
 
-  reason = _snh_reason(m)
+  reason = flex_rod.rod_reason(m) or _snh_reason(m)
   if reason:
     return (reason,)
   for name, values in (("flex_damping", m.flex_damping.numpy()), ("opt.timestep", m.opt.timestep.numpy())):
@@ -1591,11 +1599,13 @@ def _has_edge_equality(m: Model, d: Data) -> bool:
 
 
 @event_scope
-def flex_backward(m: Model, d_bwd: Data, bc: BackwardContext):
+def flex_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContext):
   """Contract flex elasticity and edge equality forces with the implicit multiplier.
 
-  Accumulates the state derivative of lam' * g into bc.res_qpos and bc.res_qvel and the
-  gradients of flex_stiffness, flex_damping, flexedge_length0, eq_solref and eq_solimp.
+  Accumulates the state derivative of lam' * g into bc.res_qpos and bc.res_qvel (its negative
+  into bc.adj_qpos and bc.adj_qvel for rod twist joints) and the gradients of flex_stiffness,
+  flex_bending, flex_damping, flexedge_length0, eq_solref and eq_solimp. On 1D rod chains it also
+  maps the d_out.plastic gradient to the input state.
   """
   shape = (d_bwd.nworld, m.nflexvert)
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
@@ -1711,6 +1721,9 @@ def flex_backward(m: Model, d_bwd: Data, bc: BackwardContext):
         adj_outputs=[adj_phi],
         adjoint=True,
       )
+
+  if m.nflexrodhinge:
+    flex_rod.rod_backward(m, d_out, d_bwd, bc, xvel, xlam, xacc, adj_xpos, adj_xvel)
 
   if _has_edge_equality(m, d_bwd):
     phi = wp.empty((d_bwd.nworld, m.eq_flex_adr.size, m.nflexedge), dtype=float, requires_grad=False)
