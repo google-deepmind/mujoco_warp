@@ -1938,6 +1938,8 @@ class Model:
     body_freeadr: body ids of free bodies                    (nbodyfree,)
     jnt_limited_slide_hinge_adr: limited/slide/hinge jntadr
     jnt_limited_ball_adr: limited/ball jntadr
+    body_simple_coupled_adr: simple bodies whose M block
+      would couple their dofs if the inertial frame moved      (nbody_simple_coupled,)
     body_isdofancestor: precomputed mask of which DOFs affect each body
     nxn_geom_pair: collision pair geom ids [-2, ngeom-1]
     nxn_geom_pair_filtered: valid collision pair geom ids
@@ -2634,6 +2636,7 @@ class Model:
   body_freeadr: array("nbodyfree", int)
   jnt_limited_slide_hinge_adr: array("njnt_limited_slide_hinge", int)
   jnt_limited_ball_adr: array("njnt_limited_ball", int)
+  body_simple_coupled_adr: array("nbody_simple_coupled", int)
   body_isdofancestor: array("nbody", "nv_pad", int)
   nxn_geom_pair: array("nnxn_geom_pair", wp.vec2i)
   nxn_geom_pair_filtered: array("nnxn_geom_pair_filtered", wp.vec2i)
