@@ -202,6 +202,90 @@ def box_project_test(
 
 
 @wp.kernel(enable_backward=False)
+def oct_query_test(
+  # Model:
+  oct_child: wp.array[types.vec8i],
+  oct_aabb: wp.array2d[wp.vec3],
+  oct_coeff: wp.array[types.vec8],
+  # In:
+  root: int,
+  check_node: bool,
+  pts: wp.array[wp.vec3],
+  # Out:
+  node_out: wp.array[int],
+  dist_out: wp.array[float],
+  grad_out: wp.array[wp.vec3],
+  vol_dist_out: wp.array[float],
+  vol_grad_out: wp.array[wp.vec3],
+):
+  tid = wp.tid()
+  p = pts[tid]
+  if check_node:
+    node_out[tid] = _find_oct_leaf(oct_child, oct_aabb, p, root)
+  else:
+    node_out[tid] = -1
+  dist_out[tid] = collision_sdf._oct_distance(oct_child, oct_aabb, oct_coeff, p, root)
+  _, grad = collision_sdf._oct_dist_grad(oct_child, oct_aabb, oct_coeff, p, root, types.MJ_MAXVAL)
+  grad_out[tid] = grad
+
+  # Construct VolumeData in-kernel to avoid the NVRTC 12.9 issue on struct array params.
+  volume = VolumeData()
+  volume.center = oct_aabb[root, 0]
+  volume.half_size = oct_aabb[root, 1]
+  volume.oct_child = oct_child
+  volume.oct_aabb = oct_aabb
+  volume.oct_coeff = oct_coeff
+  volume.root = root
+  volume.valid = True
+  vol_dist_out[tid] = sample_volume_sdf(p, volume)
+  vol_grad_out[tid] = sample_volume_grad(p, volume)
+
+
+def _query_depth1_octree(center, half_size, phi_fn, pts, check_node=False):
+  """Builds a depth-1 octree at root=1 (float64 split, float32 AABBs) and queries pts."""
+  c = np.asarray(center, dtype=np.float64)
+  h = np.asarray(half_size, dtype=np.float64)
+  lo = c - h
+  hi = c + h
+  mid = 0.5 * (lo + hi)
+
+  # Prepend a dummy node at index 0 so the tested octree exercises a non-zero root offset.
+  children = [[-1] * 8, list(range(1, 9))]
+  aabbs = [
+    [[1e4, 1e4, 1e4], [1.0, 1.0, 1.0]],
+    [0.5 * (lo + hi), 0.5 * (hi - lo)],
+  ]
+  root_corners = np.array([[hi[k] if (j & (1 << k)) else lo[k] for k in range(3)] for j in range(8)])
+  coeffs = [[999.0] * 8, phi_fn(root_corners)]
+
+  for s in range(8):
+    clo = np.array([mid[k] if (s & (1 << k)) else lo[k] for k in range(3)])
+    chi = np.array([hi[k] if (s & (1 << k)) else mid[k] for k in range(3)])
+    corners = np.array([[chi[k] if (j & (1 << k)) else clo[k] for k in range(3)] for j in range(8)])
+    children.append([-1] * 8)
+    aabbs.append([0.5 * (clo + chi), 0.5 * (chi - clo)])
+    coeffs.append(phi_fn(corners))
+
+  pts_arr = np.asarray(pts, dtype=np.float32)
+  n = len(pts_arr)
+  oct_child = wp.array(np.asarray(children, dtype=np.int32), dtype=types.vec8i)
+  oct_aabb = wp.array(np.asarray(aabbs, dtype=np.float32), dtype=wp.vec3)
+  oct_coeff = wp.array(np.asarray(coeffs, dtype=np.float32), dtype=types.vec8)
+  node_out = wp.full(n, -2, dtype=int)
+  dist_out = wp.full(n, wp.inf, dtype=float)
+  grad_out = wp.full(n, wp.vec3(wp.inf), dtype=wp.vec3)
+  vol_dist_out = wp.full(n, wp.inf, dtype=float)
+  vol_grad_out = wp.full(n, wp.vec3(wp.inf), dtype=wp.vec3)
+  wp.launch(
+    oct_query_test,
+    dim=n,
+    inputs=[oct_child, oct_aabb, oct_coeff, 1, check_node, wp.array(pts_arr, dtype=wp.vec3)],
+    outputs=[node_out, dist_out, grad_out, vol_dist_out, vol_grad_out],
+  )
+  return node_out.numpy(), dist_out.numpy(), grad_out.numpy(), vol_dist_out.numpy(), vol_grad_out.numpy()
+
+
+@wp.kernel(enable_backward=False)
 def mesh_closest_signed_point_test(
   # Model:
   bvh_child: wp.array[wp.vec2i],
@@ -3670,21 +3754,9 @@ class CollisionTest(parameterized.TestCase):
     oct_aabb = wp.array(np.array([[center, half_size]]), dtype=wp.vec3)
     oct_coeff = wp.array([coeffs], dtype=types.vec8)
 
-    h_fd = np.float32(1e-4)
     p_int = np.array([0.16, -0.11, 0.42], dtype=np.float32)
     p_ext = np.array([0.55, 0.25, 0.90], dtype=np.float32)
-    pts = wp.array(
-      [
-        p_int,
-        p_ext,
-        p_int,
-        p_ext,
-        p_ext + np.array([h_fd, 0.0, 0.0], dtype=np.float32),
-        p_ext + np.array([0.0, h_fd, 0.0], dtype=np.float32),
-        p_ext + np.array([0.0, 0.0, h_fd], dtype=np.float32),
-      ],
-      dtype=wp.vec3,
-    )
+    pts = wp.array([p_int, p_ext, p_int, p_ext], dtype=wp.vec3)
 
     # Analytic trilinear reference at p_int.
     u = (p_int - (center - half_size)) / (2.0 * half_size)
@@ -3717,17 +3789,17 @@ class CollisionTest(parameterized.TestCase):
     )
 
     max_dists = wp.array(
-      [types.MJ_MAXVAL, types.MJ_MAXVAL, expected_int_dist - 0.1, -1.0, types.MJ_MAXVAL, types.MJ_MAXVAL, types.MJ_MAXVAL],
+      [types.MJ_MAXVAL, types.MJ_MAXVAL, expected_int_dist - 0.1, -1.0],
       dtype=float,
     )
-    dist_out = wp.full(7, wp.inf, dtype=float)
-    grad_out = wp.full(7, wp.vec3(9.0), dtype=wp.vec3)
-    ref_dist_out = wp.full(7, wp.inf, dtype=float)
-    ref_grad_out = wp.full(7, wp.vec3(9.0), dtype=wp.vec3)
+    dist_out = wp.full(4, wp.inf, dtype=float)
+    grad_out = wp.full(4, wp.vec3(9.0), dtype=wp.vec3)
+    ref_dist_out = wp.full(4, wp.inf, dtype=float)
+    ref_grad_out = wp.full(4, wp.vec3(9.0), dtype=wp.vec3)
 
     wp.launch(
       oct_dist_grad_box_test,
-      dim=7,
+      dim=4,
       inputs=[oct_child, oct_aabb, oct_coeff, wp.vec3(*center), wp.vec3(*half_size), pts, max_dists],
       outputs=[dist_out, grad_out, ref_dist_out, ref_grad_out],
     )
@@ -3743,10 +3815,12 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(dist_np[0], ref_dist_np[0], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(grad_np[0], ref_grad_np[0], rtol=1e-6, atol=1e-6)
 
-    # Exterior: matches sample_volume_sdf/grad and finite differences of sample_volume_sdf.
+    # Exterior: matches sample_volume_sdf/grad and analytical exterior gradient.
     np.testing.assert_allclose(dist_np[1], ref_dist_np[1], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(grad_np[1], ref_grad_np[1], rtol=1e-6, atol=1e-6)
-    expected_ext_grad = (ref_dist_np[4:7] - ref_dist_np[1]) / float(h_fd)
+    r_ext = p_ext - center
+    q_ext = np.abs(r_ext) - half_size
+    expected_ext_grad = np.sign(r_ext) * q_ext / np.linalg.norm(q_ext)
     np.testing.assert_allclose(grad_np[1], expected_ext_grad, rtol=1e-5, atol=1e-5)
 
     # dist > max_dist early exit: still returns distance, skips gradient (zeros).
@@ -3831,6 +3905,148 @@ class CollisionTest(parameterized.TestCase):
     self.assertTrue(np.all(projected <= hi))
     np.testing.assert_array_equal(projected[-1], pts[-1])
     self.assertEqual(dists_out.numpy()[-1], 0.0)
+
+  @parameterized.product(axis=(0, 1, 2), sign=(-1.0, 1.0))
+  def test_sdf_octree_exterior_faces(self, axis, sign):
+    """Exterior queries just outside all six root AABB faces avoid bias and zero gradients."""
+    t1 = (axis + 1) % 3
+    t2 = (axis + 2) % 3
+    half = 1.0
+    coord = float(np.float32(sign * (half + 1e-5)))
+    pt = np.zeros((1, 3), dtype=np.float32)
+    pt[0, axis] = coord
+
+    def phi(p):
+      return np.abs(p[:, axis]) - half + 0.25 * p[:, t1] - 0.5 * p[:, t2]
+
+    _, dist, grad, vol_dist, vol_grad = _query_depth1_octree([0.0, 0.0, 0.0], [half, half, half], phi, pt)
+    expected_dist = (abs(coord) - half) - 1e-6
+    expected_grad = np.zeros(3, dtype=np.float32)
+    expected_grad[axis] = sign
+    expected_grad[t1] = 0.25
+    expected_grad[t2] = -0.5
+
+    self.assertGreater(dist[0], 0.0)
+    np.testing.assert_allclose(dist[0], expected_dist, rtol=1e-5, atol=5e-7)
+    np.testing.assert_allclose(vol_dist[0], expected_dist, rtol=1e-5, atol=5e-7)
+    np.testing.assert_allclose(grad[0], expected_grad, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(vol_grad[0], expected_grad, rtol=1e-5, atol=1e-5)
+
+  def test_sdf_octree_exterior_gradient_regions(self):
+    """Exterior octree gradient matches exact derivatives on oblique faces, edges, and corners."""
+
+    def phi(p):
+      return 0.5 * (np.abs(p[:, 0]) - 1.0) + 0.25 * p[:, 1] - 0.5 * p[:, 2]
+
+    pts = np.array(
+      [
+        [-1.0 - 1e-5, 0.2, -0.3],
+        [-1.3, 1.4, 0.2],
+        [-1.1, -1.2, 1.2],
+        [-1.1, 1.0, 0.2],
+        [-0.5, 0.2, -0.3],
+      ],
+      dtype=np.float32,
+    )
+    expected_grad = np.array(
+      [
+        [-1.0, 0.25, -0.5],
+        [-0.6, 0.8, -0.5],
+        [-1.0 / 3.0, -2.0 / 3.0, 2.0 / 3.0],
+        [-1.0, 0.25, -0.5],
+        [-0.5, 0.25, -0.5],
+      ],
+      dtype=np.float32,
+    )
+    _, dist, grad, vol_dist, vol_grad = _query_depth1_octree([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], phi, pts)
+    np.testing.assert_allclose(grad, expected_grad, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(vol_grad, expected_grad, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(vol_dist, dist, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(dist[-1], -0.05, rtol=1e-5, atol=1e-5)
+
+  @parameterized.parameters(2e-5, 4e-7)
+  def test_sdf_octree_thin_box(self, thin_half):
+    """Thin octrees project onto the queried side without overshooting to the opposite face."""
+    half_size = np.array([thin_half, 1.0, 1.0], dtype=np.float32)
+    delta = 1e-5
+    pts = np.array([[-thin_half - delta, 0.0, 0.0], [thin_half + delta, 0.0, 0.0]], dtype=np.float32)
+    eps = min(1e-6, 0.5 * float(half_size[0]))
+
+    dists_out = wp.full(2, wp.inf, dtype=float)
+    projected_out = wp.full(2, wp.vec3(wp.inf), dtype=wp.vec3)
+    wp.launch(
+      box_project_test,
+      dim=2,
+      inputs=[wp.vec3(0.0), wp.vec3(*half_size), wp.array(pts, dtype=wp.vec3)],
+      outputs=[dists_out, projected_out],
+    )
+    projected = projected_out.numpy()
+    expected_proj_x = float(half_size[0]) - eps
+    np.testing.assert_allclose(projected[:, 0], [-expected_proj_x, expected_proj_x], rtol=1e-5, atol=1e-10)
+
+    # Asymmetric field (0 on -x face, 1 on +x face) detects opposite-face sampling.
+    def phi(p):
+      return 0.5 * (p[:, 0] / thin_half) + 0.5
+
+    _, dist, grad, vol_dist, vol_grad = _query_depth1_octree([0.0, 0.0, 0.0], [thin_half, 1.0, 1.0], phi, pts)
+    frac = eps / (2.0 * float(half_size[0]))
+    expected_dist = np.array([delta + frac, delta + (1.0 - frac)], dtype=np.float32)
+    expected_grad = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    np.testing.assert_allclose(dist, expected_dist, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(vol_dist, expected_dist, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(grad, expected_grad, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(vol_grad, expected_grad, rtol=1e-5, atol=1e-5)
+
+  def test_sdf_octree_large_coordinates(self):
+    """find_oct tolerates float32 boundary rounding at large coordinates."""
+    center = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+    half = np.array([0.15, 0.15, 0.15], dtype=np.float64)
+    vmin = np.float32(100.0) - np.float32(0.15)
+    vmax = np.float32(100.0) + np.float32(0.15)
+
+    def phi(p):
+      return 2.0 + 0.5 * (p[:, 1] - 100.0)
+
+    # At center=100, half=0.15, child outer bounds round 1 float32 ULP (7.63e-6) inward of root.
+    boundary_pts = np.array([[vmin, 100.0, 100.0], [vmax, 100.0, 100.0]], dtype=np.float32)
+    nodes, b_dist, _, b_vol_dist, _ = _query_depth1_octree(center, half, phi, boundary_pts, check_node=True)
+    self.assertTrue(np.all(nodes >= 0), f"Expected valid leaf nodes, got {nodes}")
+    np.testing.assert_allclose(b_dist, [2.0, 2.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(b_vol_dist, [2.0, 2.0], rtol=1e-5, atol=1e-5)
+
+    ext_pts = np.array(
+      [
+        [99.0, 100.0, 100.0],
+        [101.0, 100.0, 100.0],
+        [np.float32(vmin - np.float32(1e-5)), 100.0, 100.0],
+        [np.float32(vmax + np.float32(1e-5)), 100.0, 100.0],
+      ],
+      dtype=np.float32,
+    )
+    _, dist, grad, vol_dist, vol_grad = _query_depth1_octree(center, half, phi, ext_pts)
+    expected_dist = np.array([2.85, 2.85, 2.0 + (vmin - ext_pts[2, 0]), 2.0 + (ext_pts[3, 0] - vmax)], dtype=np.float32)
+    expected_grad = np.array(
+      [[-1.0, 0.5, 0.0], [1.0, 0.5, 0.0], [-1.0, 0.5, 0.0], [1.0, 0.5, 0.0]],
+      dtype=np.float32,
+    )
+    np.testing.assert_allclose(dist, expected_dist, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(vol_dist, expected_dist, rtol=1e-5, atol=1e-5)
+    # Child cell width 0.15 at coordinate 100 carries ~ulp(100)/0.15 (~5e-5) rounding in inv_cell.
+    np.testing.assert_allclose(grad, expected_grad, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(vol_grad, expected_grad, rtol=1e-4, atol=1e-4)
+
+    # Point 1 float32 ULP (3.81e-6) outside fl(c - h) where box_project sees q=0 (interior):
+    # eps=1e-6 rounds p + eps back to p and rejects it, whereas eps=1e-5 accepts it.
+    root_lo = np.float32(16.12) - np.float32(80.0)
+    tol_pt = np.array([[np.nextafter(root_lo, np.float32(-np.inf)), 0.0, 0.0]], dtype=np.float32)
+    tol_nodes, tol_dist, tol_grad, tol_vol_dist, tol_vol_grad = _query_depth1_octree(
+      [16.12, 0.0, 0.0], [80.0, 1.0, 1.0], lambda p: 2.0 + 0.5 * p[:, 1], tol_pt, check_node=True
+    )
+    self.assertGreaterEqual(tol_nodes[0], 0)
+    np.testing.assert_allclose(tol_dist[0], 2.0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(tol_vol_dist[0], 2.0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(tol_grad[0], [0.0, 0.5, 0.0], rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(tol_vol_grad[0], [0.0, 0.5, 0.0], rtol=1e-5, atol=1e-5)
 
   @parameterized.parameters(1, 2)
   def test_sdf_disjoint_bounds_with_candidate_gap(self, nworld):
