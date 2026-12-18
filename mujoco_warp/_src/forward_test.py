@@ -35,6 +35,7 @@ from mujoco_warp import OverflowType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import derivative
+from mujoco_warp._src import forward
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import mat66
@@ -1212,6 +1213,182 @@ class ForwardTest(parameterized.TestCase):
     mjw.implicit(m, d)
 
     np.testing.assert_allclose(d.qvel.numpy()[0], mjd.qvel, atol=1e-3, rtol=1e-3, err_msg="qvel")
+
+  _IMPLICIT_FLUID_BODIES = {
+    # non-simple chain: every D entry is mapped from M
+    "hinge_chain": (
+      """
+      <body>
+        <joint/>
+        <geom type="box" size=".1 .02 .005" pos=".1 0 0" euler="20 0 0" mass="1"/>
+        <body pos=".2 0 0">
+          <joint axis="0 1 0"/>
+          <geom type="box" size=".1 .03 .005" pos=".1 0 0" euler="0 0 -15" mass="1"/>
+          <body pos=".2 0 0">
+            <joint axis="1 0 0"/>
+            <geom type="box" size=".1 .03 .005" pos=".1 0 0" euler="10 0 25" mass="1"/>
+          </body>
+        </body>
+      </body>
+      """,
+      "0.3 -0.4 0.2",
+      "2 -3 4",
+    ),
+    # simple body: M is diagonal, so the off-diagonal D entries have mapM2D == -1
+    "slides_hinge": (
+      """
+      <body>
+        <joint type="slide" axis="1 0 0"/>
+        <joint type="slide" axis="0 1 0"/>
+        <joint/>
+        <geom type="box" size=".1 .02 .005"/>
+      </body>
+      """,
+      "0.1 -0.2 0.3",
+      "0.5 -0.7 4",
+    ),
+  }
+
+  def _implicit_fluid_fixture(self, model, fluidshape, nworld=1, flags=""):
+    body, qpos, qvel = self._IMPLICIT_FLUID_BODIES[model]
+    return test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="implicit" density="1000" viscosity="1e-3" gravity="0 0 0">
+          <flag {flags}/>
+        </option>
+        <default>
+          <geom fluidshape="{fluidshape}"/>
+        </default>
+        <worldbody>
+          {body}
+        </worldbody>
+        <keyframe>
+          <key qpos="{qpos}" qvel="{qvel}"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+    )
+
+  @staticmethod
+  def _mj_implicit_qlu(mjm, mjd):
+    """Runs mj_implicit and returns MuJoCo's M - dt * qDeriv in D-structure."""
+    mujoco.mj_implicit(mjm, mjd)
+    m_in_d = np.where(mjm.mapM2D >= 0, mjd.M[np.maximum(mjm.mapM2D, 0)], 0.0)
+    return m_in_d - mjm.opt.timestep * mjd.qDeriv
+
+  @parameterized.product(model=("hinge_chain", "slides_hinge"), fluidshape=("none", "ellipsoid"), nworld=(1, 2))
+  def test_implicit_fluid_qlu(self, model, fluidshape, nworld):
+    """Tests the fluid derivatives in qLU against MuJoCo's full qDeriv."""
+    mjm, mjd, m, d = self._implicit_fluid_fixture(model, fluidshape, nworld=nworld)
+
+    # world 1 gets a different velocity, so its fluid derivative differs from world 0's
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      mujoco.mj_resetDataKeyframe(mjm, mjd1, 0)
+      mjd1.qvel[:] *= 1.5
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+      qvel = d.qvel.numpy()
+      qvel[1] = mjd1.qvel
+      d.qvel.assign(qvel)
+    mjw.forward(m, d)
+
+    expected = [self._mj_implicit_qlu(mjm, mjd_w) for mjd_w in mjds]
+
+    # isolate fluid derivative on CPU to verify the fixture exercises the fixed entries
+    mjd_nofluid = mujoco.MjData(mjm)
+    mjm.opt.density = mjm.opt.viscosity = 0.0
+    mujoco.mj_resetDataKeyframe(mjm, mjd_nofluid, 0)
+    mujoco.mj_forward(mjm, mjd_nofluid)
+    mujoco.mj_implicit(mjm, mjd_nofluid)
+    fluid_dt = mjm.opt.timestep * (mjd.qDeriv - mjd_nofluid.qDeriv)
+    if model == "slides_hinge":
+      self.assertGreater(np.abs(fluid_dt[mjm.mapM2D == -1]).max(), 1e-4)
+    if fluidshape == "ellipsoid":
+      fluid_dense = np.zeros((mjm.nv, mjm.nv))
+      mujoco.mju_sparse2dense(fluid_dense, fluid_dt, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)
+      self.assertGreater(np.abs(fluid_dense - fluid_dense.T).max(), 1e-3)
+
+    qLU = wp.full((nworld, m.nD), wp.inf, dtype=float)
+    forward.implicit_qlu(m, d, qLU=qLU)
+    qLU = qLU.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(qLU[w], expected[w], atol=1e-6, rtol=1e-5, err_msg=f"qLU, world {w}")
+
+    mjw.implicit(m, d)
+    qvel = d.qvel.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(qvel[w], mjds[w].qvel, atol=1e-5, rtol=1e-5, err_msg=f"qvel, world {w}")
+
+  @parameterized.product(
+    fluidshape=("none", "ellipsoid"),
+    flags=(
+      'spring="disable"',
+      'damper="disable"',
+      'spring="disable" damper="disable"',
+    ),
+  )
+  def test_implicit_fluid_disableflags(self, fluidshape, flags):
+    """MuJoCo skips the fluid derivatives only when spring and damper are both disabled."""
+    mjm, mjd, m, d = self._implicit_fluid_fixture("slides_hinge", fluidshape, flags=flags)
+    expected = self._mj_implicit_qlu(mjm, mjd)
+    qLU = wp.full((1, m.nD), wp.inf, dtype=float)
+    forward.implicit_qlu(m, d, qLU=qLU)
+    np.testing.assert_allclose(qLU.numpy()[0], expected, atol=1e-6, rtol=1e-5, err_msg="qLU")
+
+  @parameterized.parameters("none", "ellipsoid")
+  def test_implicit_fluid_sleep(self, fluidshape):
+    """The fluid derivatives skip the qLU entries of sleeping trees."""
+    body = self._IMPLICIT_FLUID_BODIES["slides_hinge"][0]
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="implicit" density="1000" viscosity="1e-3" gravity="0 0 0">
+          <flag contact="disable" sleep="enable"/>
+        </option>
+        <default>
+          <geom fluidshape="{fluidshape}"/>
+        </default>
+        <worldbody>
+          {body}
+          {body}
+        </worldbody>
+        <keyframe>
+          <key qvel="0 0 0 5 -7 40"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    # tree 0 is at rest with zero wind, so it falls asleep while tree 1 keeps moving
+    for _ in range(50):
+      mujoco.mj_step(mjm, mjd)
+      mjw.step(m, d)
+      if d.tree_awake.numpy()[0, 0] == 0:
+        break
+    tree_awake = d.tree_awake.numpy()[0]
+    self.assertEqual(tree_awake[0], 0)
+    self.assertEqual(tree_awake[1], 1)
+    np.testing.assert_array_equal(mjd.tree_awake, tree_awake)
+
+    wind = np.array([[3.0, -2.0, 1.0]])
+    mjm.opt.wind = wind[0]
+    m.opt.wind.assign(wind)
+    mujoco.mj_forward(mjm, mjd)
+    mjw.forward(m, d)
+    expected = self._mj_implicit_qlu(mjm, mjd)
+
+    qLU = wp.full((1, m.nD), -1.0, dtype=float)
+    forward.implicit_qlu(m, d, qLU=qLU)
+    qLU = qLU.numpy()[0]
+    tree0 = mjm.dof_treeid[m.qD_fullm_i.numpy()] == 0
+    np.testing.assert_array_equal(qLU[tree0], -1.0)
+    np.testing.assert_allclose(qLU[~tree0], expected[~tree0], atol=1e-5, rtol=1e-4, err_msg="qLU, tree 1")
 
   def test_implicit_coriolis_two_hinge(self):
     """Verify implicit integrator with non-planar multi-body Coriolis coupling tracks MuJoCo."""
