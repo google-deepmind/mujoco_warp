@@ -1769,6 +1769,40 @@ class SensorTest(parameterized.TestCase):
 
     _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
 
+  def test_flex_interp_contact_velocity(self):
+    """Tests contact sensor linvel and angvel on an interpolated flex."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="carrier">
+            <freejoint/>
+            <inertial pos="0 0 0" mass=".5" diaginertia=".1 .1 .1"/>
+            <flexcomp name="pad" count="3 3 3" spacing=".1 .1 .1" pos="0 0 .2" dim="3" dof="trilinear" radius=".01" mass=".2">
+              <contact selfcollide="none"/>
+              <pin id="0"/>
+            </flexcomp>
+          </body>
+          <body name="ball" pos=".03 .02 .355">
+            <freejoint/>
+            <geom size=".05"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <contact body1="ball" reduce="mindist" data="found linvel angvel"/>
+          <contact body1="ball" reduce="mindist" data="angvel"/>
+        </sensor>
+      </mujoco>
+      """,
+      qvel_noise=0.5,
+    )
+
+    self.assertTrue((mjd.contact.geom < 0).any())
+
+    d.sensordata.fill_(wp.inf)
+    mjw.sensor_vel(m, d)
+    _assert_eq(d.sensordata.numpy()[0], mjd.sensordata, "sensordata")
+
   def test_tactile_sensor_flex_body(self):
     """Tests that a tactile geom on a flex vertex body reads the geoms its flex touches."""
     _, mjd, m, d = test_data.fixture(

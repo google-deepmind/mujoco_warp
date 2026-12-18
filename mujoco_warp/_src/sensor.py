@@ -3299,7 +3299,7 @@ def _contact_side_vel(
 
 @cache_kernel
 def _sensor_contact(has_flex: bool):
-  @wp.kernel(module="unique")
+  @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
     opt_cone: int,

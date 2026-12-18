@@ -998,6 +998,12 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   if hasattr(mjm, "ncap") and mjm.ncap > 0:
     _check_capstan(mjm)
 
+  # TODO(team): contact sensor linvel and angvel for 1D flex rods with twist (mj_rodContactJac)
+  contact_dataspec = mjm.sensor_intprm[mjm.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT, 0]
+  if mjm.nflex and (contact_dataspec & ((1 << types.ConDataField.LINVEL) | (1 << types.ConDataField.ANGVEL))).any():
+    if any(_mjm_rod_has_twist(mjm, fi) for fi in range(mjm.nflex)):
+      raise NotImplementedError("Contact sensor linvel and angvel not supported for 1D flex rods with twist or box sections.")
+
   if mjm.nflex > 0:
     for fi in range(mjm.nflex):
       if abs(mjm.flex_interp[fi]) == 2:
