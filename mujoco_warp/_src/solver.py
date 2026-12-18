@@ -1271,10 +1271,24 @@ def _linesearch_tolerances(
   return gtol_accept, noise_floor, at_minimum
 
 
+_FLOAT32_EPS = 1.1920929e-07
+
+
 @wp.func
 def _linesearch_accepts(pt: wp.vec3, gtol_accept: float) -> bool:
   """Whether a candidate ends the linesearch: its derivative is small and its cost improved."""
   return wp.abs(pt[1]) < gtol_accept and pt[0] < 0.0
+
+
+@wp.func
+def _slope_resolution(pt: wp.vec3, alpha: float, curvature: float) -> float:
+  """How far from zero the derivative at the float32 step closest to a minimum near alpha can be.
+
+  The spacing of float32 steps near alpha is at most eps * |alpha|, so that step lies within half
+  of it. The curvature is the smaller of the candidate's and the bracket's, as sampled at those
+  three points.
+  """
+  return 0.5 * wp.min(pt[2], curvature) * _FLOAT32_EPS * wp.abs(alpha)
 
 
 @wp.func
@@ -1309,14 +1323,17 @@ def _linesearch_bracket_step(
   """One step of the bracketing linesearch from its three evaluated candidates.
 
   Returns the bracket (lo, lo_alpha, hi, hi_alpha), the best step so far and its improvement, and
-  whether the search is done. The linesearch kernel has the same step inline: calling this there
-  changes how its elliptic variant rounds. Inline in the on-chip tier, it makes the tier spill
-  more registers when compiled for sm_90 and older.
+  whether the search is done. Inline in the on-chip tier, it makes the tier spill more registers
+  when compiled for sm_90 and older.
   """
+  # The slope of the float32 step closest to the minimum is off zero by up to the slope resolution,
+  # and measured to within gtol_accept. A constraint that switches inside the bracket changes the
+  # curvature: take the smaller one.
+  curvature = wp.min(lo[2], hi[2])
   # accept the lowest-cost converged candidate regardless of the sign of its derivative
-  conv_lo = _linesearch_accepts(lo_next, gtol_accept)
-  conv_hi = _linesearch_accepts(hi_next, gtol_accept)
-  conv_mid = _linesearch_accepts(mid, gtol_accept)
+  conv_lo = _linesearch_accepts(lo_next, gtol_accept + _slope_resolution(lo_next, lo_next_alpha, curvature))
+  conv_hi = _linesearch_accepts(hi_next, gtol_accept + _slope_resolution(hi_next, hi_next_alpha, curvature))
+  conv_mid = _linesearch_accepts(mid, gtol_accept + _slope_resolution(mid, mid_alpha, curvature))
   converged = conv_lo or conv_hi or conv_mid
   swap_lo = False
   swap_hi = False
@@ -1997,68 +2014,21 @@ def linesearch_iterative_kernel_func(
         hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
         mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
 
-        # accept the lowest-cost converged candidate regardless of the sign of its derivative
-        conv_lo = wp.abs(lo_next[1]) < gtol_accept and lo_next[0] < 0.0
-        conv_hi = wp.abs(hi_next[1]) < gtol_accept and hi_next[0] < 0.0
-        conv_mid = wp.abs(mid[1]) < gtol_accept and mid[0] < 0.0
-        converged = conv_lo or conv_hi or conv_mid
-        swap_lo = False
-        swap_hi = False
-        if converged:
-          conv_pt = wp.vec3(types.MJ_MAXVAL, 0.0, 0.0)
-          conv_alpha = float(0.0)
-          if conv_lo and lo_next[0] < conv_pt[0]:
-            conv_pt = lo_next
-            conv_alpha = lo_next_alpha
-          if conv_hi and hi_next[0] < conv_pt[0]:
-            conv_pt = hi_next
-            conv_alpha = hi_next_alpha
-          if conv_mid and mid[0] < conv_pt[0]:
-            conv_pt = mid
-            conv_alpha = mid_alpha
-          lo = conv_pt
-          lo_alpha = conv_alpha
-          hi = conv_pt
-          hi_alpha = conv_alpha
-        else:
-          # bracket swapping
-          # swap lo:
-          swap_lo_lo_next = _in_bracket(lo, lo_next)
-          lo = wp.where(swap_lo_lo_next, lo_next, lo)
-          lo_alpha = wp.where(swap_lo_lo_next, lo_next_alpha, lo_alpha)
-          swap_lo_mid = _in_bracket(lo, mid)
-          lo = wp.where(swap_lo_mid, mid, lo)
-          lo_alpha = wp.where(swap_lo_mid, mid_alpha, lo_alpha)
-          swap_lo_hi_next = _in_bracket(lo, hi_next)
-          lo = wp.where(swap_lo_hi_next, hi_next, lo)
-          lo_alpha = wp.where(swap_lo_hi_next, hi_next_alpha, lo_alpha)
-          swap_lo = swap_lo_lo_next or swap_lo_mid or swap_lo_hi_next
-
-          # swap hi:
-          # also accept a Newton step that crosses the minimizer from an undershooting hi,
-          # turning the one-sided search into an opposite-sign bracket
-          swap_hi_hi_next = _in_bracket(hi, hi_next) or (hi[1] < 0.0 and hi_next[1] > 0.0)
-          hi = wp.where(swap_hi_hi_next, hi_next, hi)
-          hi_alpha = wp.where(swap_hi_hi_next, hi_next_alpha, hi_alpha)
-          swap_hi_mid = _in_bracket(hi, mid)
-          hi = wp.where(swap_hi_mid, mid, hi)
-          hi_alpha = wp.where(swap_hi_mid, mid_alpha, hi_alpha)
-          swap_hi_lo_next = _in_bracket(hi, lo_next)
-          hi = wp.where(swap_hi_lo_next, lo_next, hi)
-          hi_alpha = wp.where(swap_hi_lo_next, lo_next_alpha, hi_alpha)
-          swap_hi = swap_hi_hi_next or swap_hi_mid or swap_hi_lo_next
-
-        # check for convergence
-        ls_done = converged or (not swap_lo and not swap_hi)
-
-        # update alpha if improved
-        improved = lo[0] < 0.0 or hi[0] < 0.0
-        lo_better = lo[0] < hi[0]
-        best_alpha = wp.where(lo_better, lo_alpha, hi_alpha)
-        best_delta = wp.where(lo_better, lo[0], hi[0])
-        alpha = wp.where(improved, best_alpha, alpha)
-        improvement = wp.where(improved, -best_delta, improvement)
-
+        lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done = _linesearch_bracket_step(
+          lo,
+          lo_alpha,
+          hi,
+          hi_alpha,
+          alpha,
+          improvement,
+          lo_next,
+          lo_next_alpha,
+          hi_next,
+          hi_next_alpha,
+          mid,
+          mid_alpha,
+          gtol_accept,
+        )
         if ls_done:
           ls_converged = True
           break
@@ -9782,7 +9752,7 @@ def _solve_done(warn_overflow: int, proximal: bool = False, record_iter_overflow
 # A world whose tolerance sits below that floor could never terminate on the
 # stale ray; rebuilding re-anchors the arithmetic at the current (much smaller)
 # gradient scale. The 8 is an allowance for the reduction depth of the sums.
-_ALPHA_NOISE_EPS = 8.0 * 1.1920929e-07  # 8 * float32 eps
+_ALPHA_NOISE_EPS = 8.0 * _FLOAT32_EPS
 
 
 def _incremental_elliptic(m: types.Model) -> bool:
@@ -14138,7 +14108,7 @@ def _qcqp5(Ain: types.mat55, bin: types.vec5, d: types.vec5, r: float):
 
 
 # rounding a new force to float32 moves the cost by ~eps * |force * gradient|
-_NOSLIP_NOISE_EPS = 8.0 * 1.1920929e-07  # 8 * float32 eps
+_NOSLIP_NOISE_EPS = 8.0 * _FLOAT32_EPS
 
 
 @wp.func
