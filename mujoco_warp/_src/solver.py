@@ -9129,20 +9129,23 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
       terms = curvature_terms(
         opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], ctx_Jaref_in, worldid, head_row, condim
       )
+      if terms[12] == 0.0:
+        continue
       n_entries = support * (support + 1) // 2
       for entry in range(lane, n_entries, lanes):
         block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
         block_row = entry - block_col * (block_col + 1) // 2
-        dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
-        dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
-        if wp.static(PERMUTED):
-          dof_row = h_perm[dof_row]
-          dof_col = h_perm[dof_col]
         hval = hessian_entry(efc_J_in, terms, rowadr, worldid, block_row, block_col, condim)
-        # not launched with deterministic atomics (_incremental_elliptic)
-        wp.atomic_add(
-          ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval
-        )  # kernel_analyzer: ignore[atomic]
+        if hval != 0.0:
+          dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
+          dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
+          if wp.static(PERMUTED):
+            dof_row = h_perm[dof_row]
+            dof_col = h_perm[dof_col]
+          # not launched with deterministic atomics (_incremental_elliptic)
+          wp.atomic_add(
+            ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval
+          )  # kernel_analyzer: ignore[atomic]
 
   return kernel
 
