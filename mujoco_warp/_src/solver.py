@@ -8127,8 +8127,8 @@ def _cholesky_factorize_solve(
 
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
-  quad_changed overrides which worlds count as changed (default: ctx.quad_changed_count when
-  skip_unchanged, else d.nefc).
+  quad_changed overrides which worlds count as changed on the blocked paths (default:
+  ctx.quad_changed_count when skip_unchanged, else d.nefc).
   """
   if quad_changed is None:
     quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
@@ -9225,7 +9225,7 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
   POOL = pool
   curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
 
-  @wp.kernel(module="unique", enable_backward=False)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     opt_impratio_invsqrt: wp.array[float],
@@ -9264,46 +9264,49 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
       head_row = efc_jtdaj_adr_in[worldid, blockid]
       if efc_state_in[worldid, head_row] != types.ConstraintState.CONE.value:
         continue
-      head_adr = efc_J_rowadr_in[worldid, head_row]
-      support = efc_J_rownnz_in[worldid, head_row]
       conid = efc_id_in[worldid, head_row]
       if wp.static(MAX_CONDIM == 3):
         condim = int(3)
       else:
         condim = contact_dim_in[conid]
+      terms = curvature_terms(
+        opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], ctx_Jaref_in, worldid, head_row, condim
+      )
+      if terms[12] == 0.0:
+        continue
+      head_adr = efc_J_rowadr_in[worldid, head_row]
+      support = efc_J_rownnz_in[worldid, head_row]
       # the rows of a contact are stored one after the other over the same columns
       rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
       for dim in range(1, wp.static(MAX_CONDIM)):
         rowadr[dim] = head_adr + dim * support
-      terms = curvature_terms(
-        opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], ctx_Jaref_in, worldid, head_row, condim
-      )
       n_entries = support * (support + 1) // 2
       for entry in range(lane, n_entries, lanes):
         block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
         block_row = entry - block_col * (block_col + 1) // 2
-        dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
-        dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
         hval = hessian_entry(efc_J_in, terms, rowadr, worldid, block_row, block_col, condim)
-        if wp.static(POOL):
-          row_a = pool_row_in[worldid, dof_row]
-          row_b = pool_row_in[worldid, dof_col]
-          if row_a < 0 or row_b < 0:
+        if hval != 0.0:
+          dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
+          dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
+          if wp.static(POOL):
+            row_a = pool_row_in[worldid, dof_row]
+            row_b = pool_row_in[worldid, dof_col]
+            if row_a < 0 or row_b < 0:
+              continue
+            col_a = pool_col_in[worldid, dof_row]
+            col_b = pool_col_in[worldid, dof_col]
+            f = wp.where(col_a <= col_b, row_a + col_b, row_b + col_a)
+            wp.atomic_add(
+              ctx_h_out[worldid, f // ctx_h_out.shape[2]], f % ctx_h_out.shape[2], scale * hval
+            )  # kernel_analyzer: ignore[atomic]
             continue
-          col_a = pool_col_in[worldid, dof_row]
-          col_b = pool_col_in[worldid, dof_col]
-          f = wp.where(col_a <= col_b, row_a + col_b, row_b + col_a)
+          if wp.static(PERMUTED):
+            dof_row = h_perm[dof_row]
+            dof_col = h_perm[dof_col]
+          # not launched with deterministic atomics (_incremental_elliptic)
           wp.atomic_add(
-            ctx_h_out[worldid, f // ctx_h_out.shape[2]], f % ctx_h_out.shape[2], scale * hval
+            ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval
           )  # kernel_analyzer: ignore[atomic]
-          continue
-        if wp.static(PERMUTED):
-          dof_row = h_perm[dof_row]
-          dof_col = h_perm[dof_col]
-        # not launched with deterministic atomics (_incremental_elliptic)
-        wp.atomic_add(
-          ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval
-        )  # kernel_analyzer: ignore[atomic]
 
   return kernel
 
