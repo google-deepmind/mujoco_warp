@@ -379,7 +379,7 @@ class DisableBit(enum.IntFlag):
     REFSAFE:      integrator safety: make ref[0]>=2*timestep
     SENSOR:       sensors
     EULERDAMP:    implicit damping for Euler integration
-    NATIVECCD:    native convex collision detection (ignored in MJWarp)
+    NATIVECCD:    native convex collision detection (disable for analytic box-box contacts)
     ISLAND:       constraint islands
     MULTICCD:     disable multiple contacts with CCD
   """

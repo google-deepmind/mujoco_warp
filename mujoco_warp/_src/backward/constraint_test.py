@@ -357,12 +357,11 @@ class ConstraintTest(parameterized.TestCase):
   def test_box_contact_step(self, nworld, shape):
     """Differentiate through the retained box contacts of a tilted, moving body."""
     geom = '<geom type="box" size=".2 .15 .1"/>' if shape == "box" else '<geom type="capsule" size=".1 .2" euler="0 90 0"/>'
+    flag = '<flag nativeccd="disable"/>' if shape == "box" else ""
     mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
-        <option iterations="100" tolerance="1e-12">
-          <flag nativeccd="{"disable" if shape == "box" else "enable"}"/>
-        </option>
+        <option tolerance="1e-12">{flag}</option>
         <worldbody>
           <geom type="box" size=".5 .4 .1"/>
           <body pos=".03 0 .198" euler="0 3 0">
@@ -380,6 +379,34 @@ class ConstraintTest(parameterized.TestCase):
     d.qvel.assign(_values(d.qvel.shape, 0.1, 0.0))
     self._check_step_gradient(mjm, m, d, "qpos")
     self.assertGreater(np.linalg.norm(d.qpos.grad.numpy()), 0.0)
+
+  @parameterized.parameters(1, 2)
+  def test_capsule_box_subnormal_axis(self, nworld):
+    """A subnormal axis component must not overflow the secondary contact's adjoint."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option tolerance="1e-12"/>
+        <worldbody>
+          <geom type="box" size=".5 .25 .5"/>
+          <body pos="0 -.4 0" quat="1 -1e-20 0 1e-20">
+            <freejoint/>
+            <geom type="capsule" size=".2 .3" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=2,
+      njmax=8,
+    )
+    # The x component of the capsule axis is 2 * q[1] * q[3] when q[2] is zero.
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 6] *= -1
+      d.qpos.assign(qpos)
+    d.qvel.assign(_values(d.qvel.shape, 0.1))
+    self._check_step_gradient(mjm, m, d, "qpos")
 
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"), unsupported_collision=(False, True))
   def test_joint_equality(self, nworld, integrator, unsupported_collision):

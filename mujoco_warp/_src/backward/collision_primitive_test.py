@@ -26,7 +26,6 @@ from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
 from mujoco_warp._src.backward import collision_primitive as collision_primitive_bwd
 from mujoco_warp._src.backward import forward as forward_bwd
-from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import vec8i
 
 
@@ -101,15 +100,13 @@ def _box_box_recover_witness(
   pos_out: wp.array[wp.vec3],
   normal_out: wp.array[wp.vec3],
 ):
-  feature = collision_primitive_bwd._primitive_witness(
+  feature = collision_primitive_bwd._box_box_witness(
     positions_in[0],
     quaternions_in[0],
     positions_in[1],
     quaternions_in[1],
     sizes_in[0],
     sizes_in[1],
-    GeomType.BOX,
-    GeomType.BOX,
     reference_pos,
     reference_dist,
     margin,
@@ -134,12 +131,13 @@ def _box_box_recover_witness(
 def _capsule_box_miss_replay(
   # In:
   capsule_pos_in: wp.array[wp.vec3],
+  slot: int,
+  feature: wp.vec3i,
   # Out:
   dist_out: wp.array[float],
   pos_out: wp.array[wp.vec3],
   normal_out: wp.array[wp.vec3],
 ):
-  slot = wp.tid()
   dist, pos, normal = collision_primitive_bwd._capsule_box_from_witness(
     capsule_pos_in[0],
     wp.vec3(0.0, 0.0, 1.0),
@@ -149,11 +147,11 @@ def _capsule_box_miss_replay(
     wp.identity(n=3, dtype=float),
     wp.vec3(1.0),
     slot,
-    wp.vec3i(-4, 0, 0),
+    feature,
   )
-  dist_out[slot] = dist
-  pos_out[slot] = pos
-  normal_out[slot] = normal
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
 
 
 class CollisionPrimitiveTest(parameterized.TestCase):
@@ -234,6 +232,28 @@ class CollisionPrimitiveTest(parameterized.TestCase):
       self.assertTrue(np.isfinite(actual).all())
       np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=2e-4)
 
+  @parameterized.named_parameters(
+    ("parallel_edge", 1 | 64, np.eye(3)),
+    ("singular_face", 16 | 64, [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]),
+  )
+  def test_box_box_degenerate_replay(self, candidate, rotation):
+    """A fixed clipping boundary can become parallel or edge-on during replay."""
+    inputs = [
+      wp.array([[0, 0, 0], [0, 0, 0.19]], dtype=wp.vec3, requires_grad=True),
+      wp.array([np.eye(3), rotation], dtype=wp.mat33, requires_grad=True),
+      wp.full(2, 0.1, dtype=wp.vec3, requires_grad=True),
+    ]
+    candidates = wp.full(1, candidate, dtype=vec8i)
+    feature = wp.array([[2, 1, 4]], dtype=wp.vec3i)
+    outputs = [wp.full(1, wp.inf, dtype=dtype, requires_grad=True) for dtype in (float, wp.vec3, wp.vec3)]
+    with wp.Tape() as tape:
+      wp.launch(_box_box_boundary_replay, dim=1, inputs=[*inputs, candidates, feature], outputs=outputs)
+    tape.backward(grads={out: wp.ones_like(out, requires_grad=False) for out in outputs})
+    for out in outputs:
+      self.assertTrue(np.isfinite(out.numpy()).all())
+    for array in inputs:
+      self.assertTrue(np.isfinite(array.grad.numpy()).all())
+
   @parameterized.parameters(False, True)
   def test_box_box_witness_recovery(self, separated):
     """A rounded margin retains a witness; a real miss replays zero outputs."""
@@ -287,21 +307,25 @@ class CollisionPrimitiveTest(parameterized.TestCase):
       for actual, expected in zip(replay, forward):
         np.testing.assert_allclose(actual.numpy()[0], expected.numpy()[0], rtol=1e-5, atol=1e-5)
 
-  def test_capsule_box_missing_witness(self):
-    """The capsule-box miss sentinel has zero outputs and no pose derivative."""
-    position = wp.array([[2.0, 0.0, 0.0]], dtype=wp.vec3)
-    outputs = [wp.full(2, wp.inf, dtype=dtype) for dtype in (float, wp.vec3, wp.vec3)]
-    wp.launch(_capsule_box_miss_replay, dim=2, inputs=[position], outputs=outputs)
+  @parameterized.parameters((0, (-4, 0, 0)), (1, (-4, 0, 0)), (1, (0, 4, 0)))
+  def test_capsule_box_missing_witness(self, slot, feature):
+    """A missing primary witness or secondary contact has zero outputs and derivatives."""
+    # The +z axis points away from corner (-x, -y, +z). Changing either zero component
+    # to a positive value would make the secondary contact duplicate the primary one.
+    position = wp.array([[-1.05, -1.05, 1.55]], dtype=wp.vec3)
+    inputs = [position, slot, wp.vec3i(feature)]
+    outputs = [wp.full(1, wp.inf, dtype=dtype) for dtype in (float, wp.vec3, wp.vec3)]
+    wp.launch(_capsule_box_miss_replay, dim=1, inputs=inputs, outputs=outputs)
     for output in outputs:
       np.testing.assert_array_equal(output.numpy(), 0.0)
     gradient = wp.zeros_like(position)
     wp.launch(
       _capsule_box_miss_replay,
-      dim=2,
-      inputs=[position],
+      dim=1,
+      inputs=inputs,
       outputs=outputs,
       adjoint=True,
-      adj_inputs=[gradient],
+      adj_inputs=[gradient, None, None],
       adj_outputs=[wp.ones_like(output) for output in outputs],
     )
     np.testing.assert_array_equal(gradient.numpy(), 0.0)
@@ -335,7 +359,7 @@ class CollisionPrimitiveTest(parameterized.TestCase):
           mujoco.mj_forward(mjm, native)
           values.append(
             sum(
-              float(distances[world, addresses[cid]]) * contact.dist
+              (float(distances[world, addresses[cid]]) * contact.dist if addresses[cid] >= 0 else 0.0)
               + positions[cid] @ contact.pos
               + np.sum(frames[cid] * contact.frame.reshape(3, 3))
               for cid, contact in zip(ids, contacts())
@@ -358,13 +382,21 @@ class CollisionPrimitiveTest(parameterized.TestCase):
       ("sphere_box", "sphere", "box", ".56 .46 .67", "0 0 0", "0 0 0", "0 0 0", ".2 .2 .2", ".5 .4 .6"),
       ("capsule_capsule", "capsule", "capsule", "0 0 0", "0 .18 .1", "0 0 0", "0 90 0", ".1 .7 .1", ".1 .5 .1"),
       ("capsule_box", "capsule", "box", ".4 .2 .8", "0 0 0", "0 -40 0", "0 0 0", ".5 .8 .5", ".5 .4 .9"),
+      ("capsule_box_face", "capsule", "box", ".35 .05 .28", "0 0 0", "0 86 12", "0 0 0", ".15 .4 .15", ".5 .4 .2"),
+      ("capsule_box_corner", "capsule", "box", ".56 .46 .26", "0 0 0", "35 55 -40", "0 0 0", ".2 .4 .2", ".5 .4 .2"),
+      ("capsule_box_edge_end", "capsule", "box", ".72 .05 .28", "0 0 0", "0 85 15", "0 0 0", ".2 .2 .2", ".5 .4 .2"),
+      ("capsule_box_edge_side", "capsule", "box", "-.1 .3 .26", "0 0 0", "-87 45 0", "0 0 0", ".15 .8 .15", ".5 .4 .2"),
       ("box_box_face", "box", "box", "0 0 0", "-.28 .4 1.15", "0 0 0", "2 3 9", ".6 .6 .5", ".6 .4 .7"),
+      ("box_box_face_ref2", "box", "box", "-.28 .4 1.15", "0 0 0", "2 3 9", "0 0 0", ".6 .4 .7", ".6 .6 .5"),
       ("box_box_edge", "box", "box", "0 0 0", "0 0 1.6", "0 45 0", "44 0 90", ".5 .5 .5", ".6 .4 .7"),
+      ("box_box_edge_neg", "box", "box", "0 0 0", "0 0 -1.6", "0 45 0", "44 0 90", ".5 .5 .5", ".6 .4 .7"),
+      ("box_box_gap", "box", "box", "0 0 0", "0 0 .2", "0 0 0", "0 -10 0", ".5 .5 .1", ".2 .2 .1"),
     ),
   )
   def test_contact_geometry(self, nworld, case):
     """Primitive contact pose gradients match native finite differences."""
     name, first, second, pos0, pos1, euler0, euler1, size0, size1 = case
+    gap = 0.05 if name == "box_box_gap" else 0.0
     first_geom = f'<geom type="{first}" size="{size0}"/>'
     if first == "plane":
       first_geom = f'<geom type="plane" pos="{pos0}" euler="{euler0}" size="{size0}"/>'
@@ -381,7 +413,7 @@ class CollisionPrimitiveTest(parameterized.TestCase):
           {first_geom}
           <body pos="{pos1}" euler="{euler1}">
             <freejoint/>
-            <geom type="{second}" size="{size1}" mass="1"/>
+            <geom type="{second}" size="{size1}" mass="1" gap="{gap}"/>
           </body>
         </worldbody>
       </mujoco>
@@ -411,12 +443,19 @@ class CollisionPrimitiveTest(parameterized.TestCase):
     distances = np.zeros(d.efc.pos.shape, np.float32)
     worlds = d.contact.worldid.numpy()[:count]
     addresses = d.contact.efc_address.numpy()[:count, 0]
+    if gap:
+      # Slot 0 lies in the gap. Replaying with just the margin shifts active slots 1 and 2.
+      slots = d.contact.geomcollisionid.numpy()[:count]
+      for world in range(nworld):
+        np.testing.assert_array_equal(np.sort(slots[(worlds == world) & (addresses >= 0)]), [1, 2])
+    else:
+      self.assertTrue(np.all(addresses >= 0))
     for cid, world in enumerate(worlds):
-      self.assertGreaterEqual(addresses[cid], 0)
       scale = (world + 1) * (1 + 0.1 * cid)
       positions[cid] = scale * position_seed
       frames[cid] = scale * frame_seed
-      distances[world, addresses[cid]] = 0.7 * scale
+      if addresses[cid] >= 0:
+        distances[world, addresses[cid]] = 0.7 * scale
     bc.res_qpos.fill_(0.25)
     # Pose residuals must not write an unregistered model-parameter gradient.
     m.geom_size.requires_grad = True
