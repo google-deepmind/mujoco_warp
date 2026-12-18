@@ -563,6 +563,71 @@ class IpcTest(parameterized.TestCase):
     ):
       mjw.forward(m_pin_hinge, d_pin_hinge)
 
+    static_sdf_xml = """
+      <mujoco>
+        <option integrator="discrete"/>
+        <asset>
+          <mesh name="cube" vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <geom type="sdf" mesh="cube"/>
+          <flexcomp name="cloth" type="grid" count="2 2 1" spacing="0.1 0.1 0.1" pos="0 0 1.2" radius="0.005" dim="2"
+                    mass="0.1"/>
+        </worldbody>
+      </mujoco>
+    """
+    mjm_s = mujoco.MjModel.from_xml_string(static_sdf_xml)
+    m_s = mjw.put_model(mjm_s)
+    d_s = mjw.make_data(mjm_s)
+    m_s.opt.enableflags |= mjw.EnableBit.IPC
+    with self.assertRaisesRegex(NotImplementedError, "IPC mode: static SDF geoms are not supported"):
+      mjw.forward(m_s, d_s)
+    mjm_s.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_IPC
+    with self.assertRaisesRegex(NotImplementedError, "IPC mode: static SDF geoms are not supported"):
+      mjw.put_model(mjm_s)
+
+    # Dynamic SDF geoms (body_weldid != 0) and 3D flexes with static SDFs work under IPC.
+    for flex_xml in (
+      """
+      <mujoco>
+        <option integrator="discrete" solver="CG">
+          <flag ipc="enable"/>
+        </option>
+        <asset>
+          <mesh name="cube" scale="0.2 0.2 0.2"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="sdf" mesh="cube"/>
+          </body>
+          <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.1 0.1 0.1" pos="0 0 0.18" dim="2" radius="0.005"
+                    mass="0.1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      """
+      <mujoco>
+        <option integrator="discrete" solver="CG">
+          <flag ipc="enable"/>
+        </option>
+        <asset>
+          <mesh name="cube" scale="0.2 0.2 0.2"
+                vertex="1 1 1  1 1 -1  1 -1 1  1 -1 -1  -1 1 1  -1 1 -1  -1 -1 1  -1 -1 -1"/>
+        </asset>
+        <worldbody>
+          <geom type="sdf" mesh="cube"/>
+          <flexcomp name="block" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0 0 0.18" dim="3" radius="0.005"
+                    mass="0.1"/>
+        </worldbody>
+      </mujoco>
+      """,
+    ):
+      _, _, m_ok, d_ok = test_data.fixture(xml=flex_xml)
+      mjw.forward(m_ok, d_ok)
+      self.assertGreater(int(d_ok.nacon.numpy()[0]), 0)
+
     # TODO(team): remove once mujoco >= 4.1.1 is required.
     if util_pkg.check_version("mujoco>=4.1.1"):
       # Interpolated 2D shell cages and flex adhesion are rejected at put_model and on toggle.

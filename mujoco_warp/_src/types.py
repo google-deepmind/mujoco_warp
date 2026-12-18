@@ -357,6 +357,7 @@ IPC_FLEX_ERRORS = (
   "pin flexes to static bodies or to bodies on slide joints only",
   "IPC mode: interpolated 2D flexes are not supported",
   "IPC mode: flex adhesion is not supported",
+  "IPC mode: static SDF geoms are not supported",
 )
 
 
@@ -2103,6 +2104,7 @@ class Model:
     flex_rodedge_jnt: twist hinge joint id of each DER chain edge; -1 none  (nflexrodedge,)
     flex_elem_rodedge: (chain edge index, orientation sign) per flex elem   (nflexelem, 2)
     flex_vert_rodelem: incident local element index per flex vertex         (nflexvert,)
+    flex_sdf_pair: (SDF geom id, flex id) pairs that can collide            (nflex_sdf_pair, 2)
     ncapblock: number of tendons with frictional bends
     capblock_tendonid: tendon id of capstan block                           (ncapblock,)
   """
@@ -2784,6 +2786,7 @@ class Model:
   flex_rodedge_jnt: array("nflexrodedge", int)
   flex_elem_rodedge: array("nflexelem", wp.vec2i)
   flex_vert_rodelem: array("nflexvert", int)
+  flex_sdf_pair: array("nflex_sdf_pair", wp.vec2i)
   ncapblock: int
   capblock_tendonid: array("ncapblock", int)
 
