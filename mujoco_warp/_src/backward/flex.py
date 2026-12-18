@@ -1496,6 +1496,7 @@ def step_supported(m: Model, d: Data) -> tuple[str, ...]:
     (m.flg_adhesion, "adhesion"),
     (m.flg_surfacevel, "surface velocity"),
     (m.callback.passive, "the passive callback"),
+    (m.callback.control and not (m.opt.disableflags & DisableBit.ACTUATION), "the control callback"),
   )
   for unsupported_flag, reason in checks:
     if unsupported_flag:

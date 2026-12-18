@@ -661,6 +661,7 @@ class FlexTest(parameterized.TestCase):
     dict(testcase_name="adhesion", reason="adhesion", edits={"flg_adhesion": True}),
     dict(testcase_name="surfacevel", reason="surface velocity", edits={"flg_surfacevel": True}),
     dict(testcase_name="callback", reason="passive callback", edits={"callback.passive": lambda m, d: None}),
+    dict(testcase_name="control_callback", reason="control callback", edits={"callback.control": lambda m, d: None}),
     dict(
       testcase_name="strain_equality",
       reason="flex strain equality",

@@ -200,7 +200,7 @@ class ForwardTest(parameterized.TestCase):
     with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, reason):
       mjw.step(m, d, out)
     self.assertEmpty(tape.launches)
-    if case not in ("model_param", "mocap_grad", "eq_solref", "eq_solimp"):
+    if case not in ("model_param", "mocap_grad"):
       self.assertIsNone(d.qpos.grad)
     np.testing.assert_array_equal(d.qpos.numpy(), initial)
 
