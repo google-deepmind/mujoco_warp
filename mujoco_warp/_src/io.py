@@ -1838,6 +1838,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   m.actuator_trntype_body_adr = np.nonzero(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)[0]
 
+  # joint transmission rows in actuator order, before the rows assigned at run time
+  is_jnt = np.isin(mjm.actuator_trntype, (mujoco.mjtTrn.mjTRN_JOINT, mujoco.mjtTrn.mjTRN_JOINTINPARENT))
+  jnt_rownnz = np.array([6, 3, 1, 1])[mjm.jnt_type[mjm.actuator_trnid[is_jnt, 0]]]  # free, ball, slide, hinge
+  actuator_momentadr = np.full(is_jnt.size, -1, dtype=int)
+  actuator_momentadr[is_jnt] = np.cumsum(jnt_rownnz) - jnt_rownnz
+  m.actuator_momentadr = actuator_momentadr
+  m.nJmom_jnt = int(jnt_rownnz.sum())
+
   # sensor addresses
   is_contact = mjm.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT
   m.sensor_pos_adr = np.nonzero(

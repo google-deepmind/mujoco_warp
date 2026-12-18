@@ -3614,6 +3614,7 @@ def _transmission(deterministic: bool = False):
     actuator_cranklength: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
     body_isdofancestor: wp.array2d[int],
+    actuator_momentadr: wp.array[int],
     # Data in:
     qpos_in: wp.array2d[float],
     site_xpos_in: wp.array2d[wp.vec3],
@@ -3643,7 +3644,7 @@ def _transmission(deterministic: bool = False):
       vadr = jnt_dofadr[jntid]
       if jnt_typ == JointType.FREE:
         moment_rownnz_out[worldid, actid] = 6
-        rowadr = wp.atomic_add(moment_nnz, worldid, 6)
+        rowadr = actuator_momentadr[actid]
         moment_rowadr_out[worldid, actid] = rowadr
         moment_colind_out[worldid, rowadr + 0] = vadr + 0
         moment_colind_out[worldid, rowadr + 1] = vadr + 1
@@ -3681,7 +3682,7 @@ def _transmission(deterministic: bool = False):
 
         nnz = 3
         moment_rownnz_out[worldid, actid] = nnz
-        rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
+        rowadr = actuator_momentadr[actid]
         moment_rowadr_out[worldid, actid] = rowadr
 
         for i in range(3):
@@ -3693,7 +3694,7 @@ def _transmission(deterministic: bool = False):
 
         nnz = 1
         moment_rownnz_out[worldid, actid] = nnz
-        rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
+        rowadr = actuator_momentadr[actid]
         moment_rowadr_out[worldid, actid] = rowadr
         moment_colind_out[worldid, rowadr] = vadr
         actuator_moment_out[worldid, rowadr] = gear[0]
@@ -4224,7 +4225,7 @@ def transmission(m: Model, d: Data):
   and tendon transmissions.
   """
   # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
-  moment_nnz = wp.zeros((d.nworld,), dtype=int)
+  moment_nnz = wp.full((d.nworld,), m.nJmom_jnt, dtype=int)
 
   wp.launch(
     _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
@@ -4250,6 +4251,7 @@ def transmission(m: Model, d: Data):
       m.actuator_cranklength,
       m.actuator_gear,
       m.body_isdofancestor,
+      m.actuator_momentadr,
       d.qpos,
       d.site_xpos,
       d.site_xquat,
