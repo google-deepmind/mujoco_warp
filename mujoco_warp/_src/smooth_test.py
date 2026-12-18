@@ -1452,6 +1452,7 @@ class SmoothTest(parameterized.TestCase):
     """
     <motor site="s" refsite="r" gear="0 0 1 0 0 0"/>
     <general cranksite="s" slidersite="r" cranklength="0.1"/>
+    <adhesion body="free" ctrlrange="0 1"/>
     """,
   )
   def test_transmission_rows(self, site_actuators):
