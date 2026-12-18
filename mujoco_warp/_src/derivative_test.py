@@ -54,6 +54,36 @@ def _drag_dissipative_kernel(
 
 
 class DerivativeTest(parameterized.TestCase):
+  @parameterized.parameters(1, 2)
+  def test_retain_saturated_joint_actuator_derivatives(self, nworld):
+    """Opt in to velocity damping while clamping the forward actuator force."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".01" integrator="implicitfast" gravity="0 0 0"/>
+        <worldbody>
+          <body>
+            <joint name="j" type="slide" actuatorfrcrange="-1 1"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <velocity joint="j" kv="100"/>
+        </actuator>
+      </mujoco>
+      """,
+      overrides={"opt.retain_saturated_joint_actuator_derivatives": True},
+      nworld=nworld,
+    )
+    d.ctrl.assign(np.array([[2.0], [0.005]], dtype=np.float32)[:nworld])
+    d.qfrc_actuator.fill_(wp.inf)
+    mjw.step(m, d)
+
+    # M = 1, dt = 0.01 and dF/dv = -100 give M - dt * dF/dv = 2
+    # in both worlds. The first world's force saturates at 1.
+    _assert_eq(d.qfrc_actuator.numpy()[:, 0], [1.0, 0.5][:nworld], "clamped force")
+    _assert_eq(d.qvel.numpy()[:, 0], [0.005, 0.0025][:nworld], "implicit velocity")
+
   @parameterized.product(nworld=(1, 2), control=(-2.0, 0.2, 2.0), disable_clamp=(False, True))
   def test_smooth_vel_mapped_clamped_control(self, nworld, control, disable_clamp):
     """Affine velocity gains use their mapped control and its limits, matching C."""

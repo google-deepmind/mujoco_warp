@@ -392,7 +392,7 @@ def _is_single_chain_nz(
 
 
 @cache_kernel
-def _qderiv_actuator_passive_vel(disable_actuator: bool = False):
+def _qderiv_actuator_passive_vel(disable_actuator: bool = False, retain_saturated_joint_actuator_derivatives: bool = False):
   @wp.kernel(module="unique", module_options={"enable_backward": False})
   def kernel(
     # Model:
@@ -584,20 +584,20 @@ def _qderiv_actuator_passive_vel(disable_actuator: bool = False):
       vel_out[worldid, actid] = 0.0
       return
 
-    # skip if joint total actuator force is clamped by actfrcrange
-    # (keeping tendon/site actuator contributions on this dof is an approximation)
-    if _jnt_actfrc_clamped(
-      jnt_dofadr,
-      jnt_actfrclimited,
-      jnt_actfrcrange,
-      actuator_trntype,
-      actuator_trnid,
-      qfrc_actuator_in,
-      worldid,
-      actid,
-    ):
-      vel_out[worldid, actid] = 0.0
-      return
+    if wp.static(not retain_saturated_joint_actuator_derivatives):
+      # Keeping tendon/site actuator contributions on this DOF is an approximation.
+      if _jnt_actfrc_clamped(
+        jnt_dofadr,
+        jnt_actfrclimited,
+        jnt_actfrcrange,
+        actuator_trntype,
+        actuator_trnid,
+        qfrc_actuator_in,
+        worldid,
+        actid,
+      ):
+        vel_out[worldid, actid] = 0.0
+        return
 
     vel = float(bias)
     if actuator_dyntype[actid] != DynType.NONE:
@@ -2030,7 +2030,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
         ctrl = d.ctrl
       vel = wp.empty((d.nworld, m.nactuator), dtype=float)
       wp.launch(
-        _qderiv_actuator_passive_vel(bool(m.opt.disableactuator)),
+        _qderiv_actuator_passive_vel(bool(m.opt.disableactuator), m.opt.retain_saturated_joint_actuator_derivatives),
         dim=(d.nworld, m.nactuator),
         inputs=[
           m.opt.timestep,

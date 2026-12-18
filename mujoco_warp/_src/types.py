@@ -1222,6 +1222,9 @@ class Option:
       from qacc_warmstart and the step skips computing qacc_smooth (left stale) and unused
       factorizations; ignored with non-DISCRETE CG, disabled warmstart, dual noslip, IPC, or zero
       njmax or iterations
+    retain_saturated_joint_actuator_derivatives: keep implicit velocity derivatives when a
+      joint reaches its actuatorfrcrange limit, approximating damping across the saturation
+      boundary. Forward forces remain clamped. Defaults to False, matching MuJoCo.
     contact_sensor_maxmatch: max number of contacts considered by contact sensor matching criteria
                              contacts matched after this value is exceeded will be ignored
     warn_overflow: overflow warning bitmask (OverflowType)
@@ -1264,6 +1267,7 @@ class Option:
   contact_sensor_maxmatch: int
   warn_overflow: int
   deterministic: int
+  retain_saturated_joint_actuator_derivatives: bool = False
 
   @property
   def warn_overflow(self) -> int:
