@@ -3420,8 +3420,8 @@ class SolverContext:
   cone_coef: Optional[wp.array] = None
   cone_weight: Optional[wp.array] = None
   cone_base: Optional[wp.array] = None
-  # sparse elliptic Newton: first rows of the contacts in the cone's middle zone per world, where
-  # ctx.h is the incremental base Hessian without their curvature (None otherwise)
+  # sparse elliptic Newton where ctx.h is the incremental base Hessian without the curvature of the
+  # contacts in the cone's middle zone (None otherwise); up to one tile it lists their first rows
   cone_ids: Optional[wp.array] = None
   # only allocated when the sparse-tile pattern is detected from the values of H
   h_tile_nz: Optional[wp.array3d[int]] = None
