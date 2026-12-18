@@ -3624,12 +3624,240 @@ class CollisionTest(parameterized.TestCase):
     d.contact.type.fill_(0)
     mjw.collision(m, d)
     nacon = int(d.nacon.numpy()[0])
-    self.assertGreater(nacon, 0)
+    self.assertEqual(nacon, 1)
     ctypes = d.contact.type.numpy()[:nacon]
     dists = d.contact.dist.numpy()[:nacon]
-    sensor_mask = (ctypes & int(types.ContactType.SENSOR)) != 0
-    self.assertTrue(np.any(sensor_mask))
-    np.testing.assert_allclose(np.min(dists[sensor_mask]), 0.3, atol=2e-2)
+    self.assertEqual(int(ctypes[0]), int(types.ContactType.SENSOR))
+    np.testing.assert_allclose(dists[0], 0.3, atol=2e-2)
+
+  @parameterized.product(
+    geom0_attrs=('type="sdf" mesh="cube"', 'type="mesh" mesh="box"', 'size="0.5"'),
+    sdf_iterations=(0, 3),
+    nworld=(1, 2),
+  )
+  def test_sdf_collision_sensor_preserves_physics_contacts(self, geom0_attrs, sdf_iterations, nworld):
+    """Attaching a collision sensor leaves colliding SDF physics contacts unchanged."""
+    results = []
+    for with_sensor in (False, True):
+      sensor_xml = '<sensor><distance geom1="g0" geom2="g1" cutoff="5"/></sensor>' if with_sensor else ""
+      _, _, m, d = test_data.fixture(
+        xml=f"""
+          <mujoco>
+            <option sdf_iterations="{sdf_iterations}"/>
+            <asset>
+              <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+              <mesh name="box" vertex="{_UNIT_CUBE_VERTS}"/>
+            </asset>
+            <worldbody>
+              <geom name="g0" {geom0_attrs}/>
+              <body pos="0 0.3 1.08" euler="20 0 0">
+                <freejoint/>
+                <geom name="g1" type="sdf" mesh="cube"/>
+              </body>
+              <geom name="g2" pos="10 0 0" {geom0_attrs}/>
+              <body pos="10 0 1.3">
+                <freejoint/>
+                <geom name="g3" type="sdf" mesh="cube"/>
+              </body>
+            </worldbody>
+            {sensor_xml}
+          </mujoco>
+        """,
+        nworld=nworld,
+        nconmax=64,
+        overrides={
+          "opt.deterministic": types.DeterminismType.CONTACTS,
+          # Use sphere-only broadphase so separated g2/g3 reaches sdf_narrowphase.
+          "opt.broadphase_filter": types.BroadphaseFilter.SPHERE,
+        },
+      )
+      if nworld == 2:
+        # Separate world 1 to exercise colliding and fallback-sensor worlds in the same batch.
+        qpos = d.qpos.numpy().copy()
+        qpos[1, :7] = [0.0, 0.0, 1.3, 1.0, 0.0, 0.0, 0.0]
+        d.qpos.assign(qpos)
+        mjw.kinematics(m, d)
+
+      d.nacon.fill_(-1)
+      d.contact.dist.fill_(wp.inf)
+      d.contact.pos.fill_(wp.inf)
+      d.contact.frame.fill_(wp.inf)
+      d.contact.type.fill_(-1)
+      d.contact.worldid.fill_(-1)
+      mjw.collision(m, d)
+      # Both (g0, g1) and separated non-sensor (g2, g3) must reach narrowphase in every world.
+      self.assertEqual(int(d.ncollision.numpy()[0]), 2 * nworld)
+      nacon = int(d.nacon.numpy()[0])
+      sensordata = None
+      if with_sensor:
+        d.sensordata.fill_(wp.inf)
+        mjw.sensor_pos(m, d)
+        sensordata = d.sensordata.numpy().copy()
+      results.append(
+        (
+          d.contact.worldid.numpy()[:nacon].copy(),
+          d.contact.type.numpy()[:nacon].copy(),
+          d.contact.dist.numpy()[:nacon].copy(),
+          d.contact.pos.numpy()[:nacon].copy(),
+          d.contact.frame.numpy()[:nacon].copy(),
+          sensordata,
+        )
+      )
+
+    ref_w, ref_t, ref_d, ref_p, ref_f, _ = results[0]
+    sen_w, sen_t, sen_d, sen_p, sen_f, sensordata = results[1]
+    constraint_bit = int(types.ContactType.CONSTRAINT)
+    sensor_bit = int(types.ContactType.SENSOR)
+
+    # World 0 collides: physics contacts match identically with no extra sensor-only entries.
+    ref_w0 = ref_w == 0
+    sen_w0 = sen_w == 0
+    self.assertGreater(int(np.sum(ref_w0)), 0)
+    np.testing.assert_array_equal(ref_t[ref_w0], constraint_bit)
+    np.testing.assert_array_equal(sen_t[sen_w0], constraint_bit | sensor_bit)
+    np.testing.assert_array_equal(sen_d[sen_w0], ref_d[ref_w0])
+    np.testing.assert_array_equal(sen_p[sen_w0], ref_p[ref_w0])
+    np.testing.assert_array_equal(sen_f[sen_w0], ref_f[ref_w0])
+    np.testing.assert_allclose(sensordata[0, 0], np.min(ref_d[ref_w0]), atol=1e-6)
+
+    if nworld == 2:
+      # World 1 is separated by 0.3: emit zero physics contacts and a single sensor-only contact.
+      self.assertEqual(int(np.sum(ref_w == 1)), 0)
+      sen_w1 = np.flatnonzero(sen_w == 1)
+      self.assertLen(sen_w1, 1)
+      self.assertEqual(int(sen_t[sen_w1[0]]), sensor_bit)
+      np.testing.assert_allclose(sen_d[sen_w1[0]], 0.3, atol=2e-2)
+      np.testing.assert_allclose(sensordata[1, 0], sen_d[sen_w1[0]], atol=1e-6)
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+  @parameterized.product(sdf_iterations=(0, 3), nworld=(1, 2))
+  def test_sdf_collision_sensor_only_emits_single_contact(self, sdf_iterations, nworld):
+    """Sensor-only SDF pairs emit at most one ContactType.SENSOR entry per world."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <option sdf_iterations="{sdf_iterations}"/>
+          <asset>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom name="g0" type="sdf" mesh="cube" contype="0" conaffinity="0"/>
+            <body pos="0 0 1.3">
+              <freejoint/>
+              <geom name="g1" type="sdf" mesh="cube" contype="0" conaffinity="0"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <distance geom1="g0" geom2="g1" cutoff="5"/>
+          </sensor>
+        </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=64,
+    )
+    if nworld == 2:
+      # Penetrate in world 1 while remaining sensor-only.
+      qpos = d.qpos.numpy().copy()
+      qpos[1, 2] = 0.9
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.type.fill_(-1)
+    d.contact.worldid.fill_(-1)
+    d.sensordata.fill_(wp.inf)
+    mjw.collision(m, d)
+    mjw.sensor_pos(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, nworld)
+    wids = d.contact.worldid.numpy()[:nacon]
+    ctypes = d.contact.type.numpy()[:nacon]
+    dists = d.contact.dist.numpy()[:nacon]
+    sensordata = d.sensordata.numpy()
+    np.testing.assert_array_equal(ctypes, int(types.ContactType.SENSOR))
+    expected = (0.3, -0.1)
+    for w in range(nworld):
+      idx = np.flatnonzero(wids == w)
+      self.assertLen(idx, 1)
+      np.testing.assert_allclose(dists[idx[0]], expected[w], atol=2e-2)
+      np.testing.assert_allclose(sensordata[w, 0], dists[idx[0]], atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
+  def test_sdf_collision_sensor_obb_overlap_and_in_gap(self):
+    """Dual SDF pairs fall back on OBB-only overlap and honor pair margin and gap."""
+    # Sphere and SDF cube have overlapping AABBs but are separated by sqrt(0.32) - 0.5.
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+        <mujoco>
+          <asset>
+            <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+          </asset>
+          <worldbody>
+            <geom name="g0" size="0.5"/>
+            <body pos="0.9 0.9 0">
+              <freejoint/>
+              <geom name="g1" type="sdf" mesh="cube"/>
+            </body>
+          </worldbody>
+          <sensor>
+            <distance geom1="g0" geom2="g1" cutoff="5"/>
+          </sensor>
+        </mujoco>
+      """,
+      nconmax=64,
+    )
+    d.nacon.fill_(-1)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.type.fill_(-1)
+    mjw.collision(m, d)
+    nacon = int(d.nacon.numpy()[0])
+    self.assertEqual(nacon, 1)
+    self.assertEqual(int(d.contact.type.numpy()[0]), int(types.ContactType.SENSOR))
+    np.testing.assert_allclose(d.contact.dist.numpy()[0], np.sqrt(0.32) - 0.5, atol=2e-2)
+
+    # Explicit pair margin + gap = 0.08 covers the 0.039 separation, skipping sensor fallback.
+    in_gap = []
+    for with_sensor in (False, True):
+      sensor_xml = '<sensor><distance geom1="g0" geom2="g1" cutoff="5"/></sensor>' if with_sensor else ""
+      _, _, mg, dg = test_data.fixture(
+        xml=f"""
+          <mujoco>
+            <asset>
+              <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}"/>
+            </asset>
+            <worldbody>
+              <geom name="g0" type="sdf" mesh="cube"/>
+              <body pos="0 0.3 1.18" euler="20 0 0">
+                <freejoint/>
+                <geom name="g1" type="sdf" mesh="cube"/>
+              </body>
+            </worldbody>
+            <contact>
+              <pair geom1="g0" geom2="g1" margin="0.02" gap="0.06"/>
+            </contact>
+            {sensor_xml}
+          </mujoco>
+        """,
+        nconmax=64,
+        overrides={"opt.deterministic": types.DeterminismType.CONTACTS},
+      )
+      dg.nacon.fill_(-1)
+      dg.contact.dist.fill_(wp.inf)
+      dg.contact.type.fill_(-1)
+      mjw.collision(mg, dg)
+      n = int(dg.nacon.numpy()[0])
+      in_gap.append((dg.contact.type.numpy()[:n].copy(), dg.contact.dist.numpy()[:n].copy()))
+
+    ref_t, ref_d = in_gap[0]
+    sen_t, sen_d = in_gap[1]
+    self.assertGreater(len(ref_d), 0)
+    self.assertTrue(np.all((ref_d > 0.02) & (ref_d < 0.08)))
+    np.testing.assert_array_equal(ref_t, int(types.ContactType.CONSTRAINT))
+    np.testing.assert_array_equal(sen_t, int(types.ContactType.CONSTRAINT) | int(types.ContactType.SENSOR))
+    np.testing.assert_array_equal(sen_d, ref_d)
 
   def test_sdf_candidate_truncation_falls_back_to_seeds(self):
     """When cand_cap truncates a pair in _sdf_select, _sdf_reduce_emit falls back to seeds."""
