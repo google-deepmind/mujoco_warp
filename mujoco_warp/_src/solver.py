@@ -1309,10 +1309,10 @@ def _linesearch_bracket_step(
 ):
   """One step of the bracketing linesearch from its three evaluated candidates.
 
-  Returns the bracket (lo, lo_alpha, hi, hi_alpha), the best step so far and its improvement, and
-  whether the search is done. The linesearch kernel has the same step inline: calling this there
-  changes how its elliptic variant rounds. Inline in the on-chip tier, it makes the tier spill
-  more registers when compiled for sm_90 and older.
+  Returns the bracket (lo, lo_alpha, hi, hi_alpha), the best step so far and its improvement,
+  whether the search is done, and whether it accepted a candidate. The linesearch kernel has the
+  same step inline: calling this there changes how its elliptic variant rounds. Inline in the
+  on-chip tier, it makes the tier spill more registers when compiled for sm_90 and older.
   """
   # accept the lowest-cost converged candidate regardless of the sign of its derivative
   conv_lo = _linesearch_accepts(lo_next, gtol_accept)
@@ -1375,7 +1375,7 @@ def _linesearch_bracket_step(
   best_delta = wp.where(lo_better, lo[0], hi[0])
   alpha = wp.where(improved, best_alpha, alpha)
   improvement = wp.where(improved, -best_delta, improvement)
-  return lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done
+  return lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done, converged
 
 
 @wp.func
@@ -2065,8 +2065,7 @@ def linesearch_iterative_kernel_func(
 
         if ls_done:
           ls_converged = True
-          # (an accepted candidate becomes both ends of the bracket)
-          accepted = lo_alpha == hi_alpha
+          accepted = converged
           break
 
     # qacc and Ma update
@@ -3241,7 +3240,7 @@ def _capstan_ls_zoom_kernel(ls_iterations: int, cone_type: types.ConeType, is_di
       hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
       mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
 
-      lo, lo_alpha, hi, hi_alpha, _alpha, _improvement, ls_done = _linesearch_bracket_step(
+      lo, lo_alpha, hi, hi_alpha, _alpha, _improvement, ls_done, _accepted = _linesearch_bracket_step(
         lo, lo_alpha, hi, hi_alpha, 0.0, 0.0, lo_next, lo_next_alpha, hi_next, hi_next_alpha, mid, mid_alpha, gtol_accept
       )
 
@@ -11900,6 +11899,7 @@ def solve_megakernel_onchip(
         if not ls_converged:
           if _linesearch_accepts(lo_in, gtol_accept):
             ls_converged = True
+            # (grad_scale, as alpha after any accepted step below)
             alpha = lo_alpha_in
             improvement = -lo_in[0]
 
@@ -11971,7 +11971,7 @@ def solve_megakernel_onchip(
             hi_next = gauss_hi + result[:, 1]
             mid = gauss_mid + result[:, 2]
 
-            lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done = _linesearch_bracket_step(
+            lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done, accepted = _linesearch_bracket_step(
               lo,
               lo_alpha,
               hi,
@@ -11988,8 +11988,6 @@ def solve_megakernel_onchip(
             )
             if ls_done:
               ls_converged = True
-              # (an accepted candidate becomes both ends of the bracket)
-              accepted = lo_alpha == hi_alpha
               break
 
         if not ls_converged:
