@@ -53,6 +53,16 @@ def _drag_dissipative_kernel(
   out[i] = derivative._drag_dissipative(deriv[i])
 
 
+@wp.kernel(enable_backward=False)
+def _const_act_dot_kernel(
+  # Out:
+  act_dot_out: wp.array2d[float],
+):
+  worldid = wp.tid()
+  act_dot_out[worldid, 0] = 2.0
+  act_dot_out[worldid, 1] = 2.0
+
+
 class DerivativeTest(parameterized.TestCase):
   @parameterized.product(nworld=(1, 2), control=(-2.0, 0.2, 2.0), disable_clamp=(False, True))
   def test_smooth_vel_mapped_clamped_control(self, nworld, control, disable_clamp):
@@ -653,6 +663,57 @@ class DerivativeTest(parameterized.TestCase):
     )
     _assert_eq(mjw_out[0, 0], 0.0, "actearly=true: M - dt*gain_vel*next_act = 1 - 1*1 = 0")
     _assert_eq(mjw_out[1, 1], 1.0, "actearly=false: M - dt*gain_vel*current_act = 1 - 1*0 = 1")
+
+  @parameterized.parameters(types.IntegratorType.IMPLICIT, types.IntegratorType.IMPLICITFAST)
+  def test_actearly_derivative_user(self, integrator):
+    """DynType.USER with actearly uses next_act in implicit derivatives."""
+
+    def act_dyn(m, d):
+      wp.launch(_const_act_dot_kernel, dim=(d.nworld,), outputs=[d.act_dot])
+
+    def mj_act_dyn(mjm, mjd, actid):
+      return 2.0
+
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.1"/>
+        <worldbody>
+          <body>
+            <joint name="early" type="slide"/>
+            <geom size="0.1"/>
+          </body>
+          <body pos="1 0 0">
+            <joint name="late" type="slide"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <general joint="early" dyntype="user" gaintype="affine" gainprm="1 0 -2" actearly="true"/>
+          <general joint="late" dyntype="user" gaintype="affine" gainprm="1 0 -2" actearly="false"/>
+        </actuator>
+        <keyframe>
+          <key qvel="0.5 0.5" act="0.1 0.1"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      overrides={"opt.integrator": integrator},
+    )
+    m.callback.act_dyn = act_dyn
+
+    mjw.step(m, d)
+
+    prev_cb = mujoco.get_mjcb_act_dyn()
+    mujoco.set_mjcb_act_dyn(mj_act_dyn)
+    try:
+      mujoco.mj_step(mjm, mjd)
+    finally:
+      mujoco.set_mjcb_act_dyn(prev_cb)
+
+    qvel = d.qvel.numpy()[0]
+    _assert_eq(qvel, mjd.qvel, "qvel")
+    self.assertNotAlmostEqual(qvel[0], qvel[1], places=3)
 
   def test_deriv_smooth_vel_delay_history(self):
     """deriv_smooth_vel matches C with actuator delay/history (nhistory > 0)."""

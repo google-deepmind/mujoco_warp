@@ -2018,7 +2018,8 @@ class ForwardTest(parameterized.TestCase):
     mjw.forward(m, d)
     self.assertEqual(d.ctrl.numpy()[0, 0], 5.0)
 
-  # EULER, IMPLICIT, IMPLICITFAST, and DISCRETE share advance(); only RK4 has a distinct stage path.
+  # EULER, IMPLICIT, IMPLICITFAST, and DISCRETE share advance(); only RK4 has a distinct stage path
+  # (IMPLICIT/IMPLICITFAST actearly derivatives are tested in derivative_test.py).
   @parameterized.product(integrator=(IntegratorType.EULER, IntegratorType.RK4), nworld=(1, 2))
   def test_act_dyn_callback(self, integrator, nworld):
     """Tests act_dyn callback integration and clamping with a harmonic oscillator."""
@@ -2225,6 +2226,33 @@ class ForwardTest(parameterized.TestCase):
       np.testing.assert_allclose(qfrc_cb[w], mjds[w].qfrc_actuator, rtol=1e-5, atol=1e-5)
       # confirm the unlimited actearly actuator force reflects the non-zero callback act_dot
       self.assertFalse(np.allclose(force_cb[w, 2], force[w, 2], atol=1e-3))
+
+  def test_act_dyn_callback_skipped_when_na_zero(self):
+    """Tests that act_dyn callback is not invoked when the model has no activation states."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <geom size="1"/>
+            <joint name="hinge"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="hinge"/>
+        </actuator>
+      </mujoco>
+      """
+    )
+    called = False
+
+    def act_dyn(m, d):
+      nonlocal called
+      called = True
+
+    m.callback.act_dyn = act_dyn
+    mjw.fwd_actuation(m, d)
+    self.assertFalse(called)
 
   @parameterized.parameters(
     ({}, True),
