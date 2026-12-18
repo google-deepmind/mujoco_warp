@@ -903,6 +903,7 @@ def _emit_ccd_contacts(
   origin: wp.vec3,
   margin: float,
   gap: float,
+  ccd_margin: float,
   geoms: wp.vec2i,
   pairid: wp.vec2i,
   worldid: int,
@@ -957,7 +958,7 @@ def _emit_ccd_contacts(
     write_contact(
       naconmax_in,
       i,
-      dists[i] + margin,
+      dists[i] + ccd_margin,
       0.5 * (witness1[i] + witness2[i]) + origin,
       frame,
       margin,
@@ -1075,14 +1076,14 @@ def _ccd_contact_evaluator(
     nacon_out: wp.array[int],
     overflow_out: wp.array[int],
   ):
-    geom1.margin = margin
-    geom2.margin = margin
-    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+    # as in MuJoCo C (mjc_Convex), run CCD on geoms inflated by (margin + gap) / 2 each, keep
+    # negative CCD distances and add margin + gap back; distance sensors use no margin
     is_collision_sensor = pairid[1] >= 0
-    if is_collision_sensor:
-      cutoff = 1.0e32
-    else:
-      cutoff = gap
+    ccd_margin = wp.where(pairid[0] == -2, 0.0, margin + gap)
+    geom1.margin = ccd_margin
+    geom2.margin = ccd_margin
+    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+    cutoff = wp.where(is_collision_sensor, 1.0e32, 0.0)
     # Shift origin to geom1 position for translation invariance with numerical precision.
     origin = geom1.pos
     geom1.pos = wp.vec3(0.0)
@@ -1130,14 +1131,11 @@ def _ccd_contact_evaluator(
         overflow_out,
       )
 
-    if dist >= gap and not is_collision_sensor:
+    if dist >= 0.0 and not is_collision_sensor:
       return
 
-    # CCD operates on margin-inflated shapes (support() inflates each geom by
-    # 0.5 * margin).  The returned dist is therefore relative to the inflated
-    # geometry.  Correct back to the true surface-to-surface distance so that
-    # the constraint pipeline (pos = dist - includemargin) works consistently
-    # with the primitive narrowphase, which reports un-inflated distances.
+    # dist is relative to the inflated geoms; _emit_ccd_contacts adds ccd_margin back to report
+    # the true surface-to-surface distance, as the primitive narrowphase does
     witness1 = mat43()
     witness2 = mat43()
     dists = wp.vec4()
@@ -1213,6 +1211,7 @@ def _ccd_contact_evaluator(
       origin,
       margin,
       gap,
+      ccd_margin,
       geoms,
       pairid,
       worldid,
@@ -1663,14 +1662,14 @@ def _gjk_pair_evaluator(
       geoms[1],
       worldid,
     )
-    geom1.margin = margin
-    geom2.margin = margin
-    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+    # as in MuJoCo C (mjc_Convex), run CCD on geoms inflated by (margin + gap) / 2 each, keep
+    # negative CCD distances and add margin + gap back; distance sensors use no margin
     is_collision_sensor = pairid[1] >= 0
-    if is_collision_sensor:
-      cutoff = 1.0e32
-    else:
-      cutoff = gap
+    ccd_margin = wp.where(pairid[0] == -2, 0.0, margin + gap)
+    geom1.margin = ccd_margin
+    geom2.margin = ccd_margin
+    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+    cutoff = wp.where(is_collision_sensor, 1.0e32, 0.0)
 
     origin = geom1.pos
     geom1.pos = wp.vec3(0.0)
@@ -1690,7 +1689,7 @@ def _gjk_pair_evaluator(
 
     needs_stage2 = needs_epa
     if wp.static(pair_multiccd):
-      if not needs_epa and (dist < gap or is_collision_sensor) and dist < 0.0 and gjk_result.dim > 0:
+      if not needs_epa and dist < 0.0 and gjk_result.dim > 0:
         has_poly = True
         if wp.static(geomtype1 == GeomType.MESH):
           if geom1.mesh_polyadr < 0:
@@ -1720,7 +1719,7 @@ def _gjk_pair_evaluator(
         epa_simplex_index2_out[qid] = gjk_result.simplex_index2
       return
 
-    if dist >= gap and not is_collision_sensor:
+    if dist >= 0.0 and not is_collision_sensor:
       return
 
     condim, friction, solref, solreffriction, solimp, adhesion = contact_material_params(
@@ -1751,7 +1750,7 @@ def _gjk_pair_evaluator(
     write_contact(
       naconmax_in,
       0,
-      dist + margin,
+      dist + ccd_margin,
       0.5 * (w1 + w2) + origin,
       frame,
       margin,
@@ -2171,6 +2170,7 @@ def _epa_pair_evaluator(
     )
     tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
     is_collision_sensor = pairid[1] >= 0
+    ccd_margin = wp.where(pairid[0] == -2, 0.0, margin + gap)
 
     geom1, geom2 = geom_collision_pair_from_types(
       geom_dataid,
@@ -2202,8 +2202,8 @@ def _epa_pair_evaluator(
       geoms,
       worldid,
     )
-    geom1.margin = margin
-    geom2.margin = margin
+    geom1.margin = ccd_margin
+    geom2.margin = ccd_margin
     geom1.index = gjk_result.index1
     geom2.index = gjk_result.index2
     origin = geom1.pos
@@ -2243,7 +2243,7 @@ def _epa_pair_evaluator(
         overflow_out,
       )
 
-    if (dist >= gap and not is_collision_sensor) or ncollision == 0:
+    if (dist >= 0.0 and not is_collision_sensor) or ncollision == 0:
       return
 
     witness1 = mat43()
@@ -2308,6 +2308,7 @@ def _epa_pair_evaluator(
       origin,
       margin,
       gap,
+      ccd_margin,
       geoms,
       pairid,
       worldid,

@@ -1943,6 +1943,110 @@ class CollisionTest(parameterized.TestCase):
       np.testing.assert_allclose(frame[j][:3], mjd.contact.frame[i][:3], atol=1e-6)
       np.testing.assert_allclose(includemargin[j], mjd.contact.includemargin[i], atol=1e-6)
 
+  def _negative_margin_fixture(self, geom1, geom2, z, euler, margin, gap, split, sensor=False):
+    # geom2 sits above geom1; split adds distant boxes so the 2-stage split CCD evaluators run
+    filler = ""
+    if split:
+      filler = """
+          <replicate count="12" offset="0 -2 0">
+            <body pos="0 -20 0">
+              <joint type="slide"/>
+              <geom type="box" size=".1 .1 .1"/>
+            </body>
+          </replicate>"""
+    sensor_xml = '<sensor><distance geom1="geom1" geom2="geom2" cutoff="1"/></sensor>' if sensor else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="box" vertex="-.02 -.02 -.01 .02 -.02 -.01 -.02 .02 -.01 .02 .02 -.01
+                                   -.02 -.02 .01 .02 -.02 .01 -.02 .02 .01 .02 .02 .01"/>
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom name="geom1" {geom1}/>
+          </body>
+          <body pos=".001 .002 {z}" euler="{euler}">
+            <freejoint/>
+            <geom name="geom2" {geom2}/>
+          </body>{filler}
+        </worldbody>
+        <contact>
+          <pair geom1="geom1" geom2="geom2" margin="{margin}" gap="{gap}"/>
+        </contact>
+        {sensor_xml}
+      </mujoco>
+      """,
+      nconmax=128 if split else None,
+    )
+    self.assertEqual(prepare_collision_context(m, d).nepa is not None, split)
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.inf)
+    d.contact.includemargin.fill_(wp.inf)
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+    return mjm, mjd, d
+
+  def _assert_negative_margin_contacts(self, mjd, d):
+    nacon = int(d.nacon.numpy()[0])
+    is_constraint = (d.contact.type.numpy()[:nacon] & types.ContactType.CONSTRAINT) != 0
+    dist = d.contact.dist.numpy()[:nacon][is_constraint]
+    pos = d.contact.pos.numpy()[:nacon][is_constraint]
+    normal = d.contact.frame.numpy()[:nacon, 0][is_constraint]
+    includemargin = d.contact.includemargin.numpy()[:nacon][is_constraint]
+    self.assertLen(dist, mjd.ncon)
+    for j in range(len(dist)):
+      match = np.isclose(mjd.contact.dist, dist[j], atol=5e-5) & np.all(np.isclose(mjd.contact.pos, pos[j], atol=1e-4), axis=1)
+      self.assertTrue(match.any(), f"MJWarp contact {j} (dist {dist[j]}, pos {pos[j]}) not found in MuJoCo contacts")
+      i = int(np.nonzero(match)[0][0])
+      np.testing.assert_allclose(normal[j], mjd.contact.frame[i][:3], atol=1e-2)
+      np.testing.assert_allclose(includemargin[j], mjd.contact.includemargin[i], atol=1e-6)
+
+  @parameterized.product(
+    round_geom=['type="sphere" size=".01"', 'type="capsule" size=".01 .02" euler="0 90 0"'],
+    geom=[
+      'type="ellipsoid" size=".02 .015 .01"',
+      'type="cylinder" size=".02 .01"',
+      'type="mesh" mesh="box"',
+    ],
+    case=[
+      (0.0155, "3 15 10", -0.004, 0.0),  # shallow, gjk_phase single-contact path
+      (0.022, "3 15 10", -0.012, 0.015),  # margin <= -radius, gap band (margin + gap >= 0)
+      (0.007, "3 15 10", -0.004, 0.0),  # deep penetration (EPA path)
+      (0.005, "3 15 10", -0.012, 0.0),  # deep penetration with margin <= -radius
+      (0.021, "0 2 0", -0.010, 0.015),  # gap-band multiccd with margin == -radius, margin + gap > 0
+    ],
+    split=[False, True],
+  )
+  def test_negative_margin_round_convex(self, round_geom, geom, case, split):
+    """Sphere or capsule vs convex contacts match MuJoCo C under negative margins."""
+    z, euler, margin, gap = case
+    _, mjd, d = self._negative_margin_fixture(geom, round_geom, z, euler, margin, gap, split)
+    self.assertGreater(mjd.ncon, 0)
+    self._assert_negative_margin_contacts(mjd, d)
+
+  @parameterized.product(
+    pair=[
+      ('type="ellipsoid" size=".02 .015 .01"', 'type="ellipsoid" size=".012 .01 .008"'),
+      ('type="cylinder" size=".02 .01"', 'type="box" size=".01 .012 .008"'),
+    ],
+    case=[
+      (0.0165, "3 15 10"),  # shallow, active
+      (0.0185, "3 15 10"),  # gap band
+      (0.0115, "3 15 10"),  # deep penetration (EPA path)
+      (0.0175, "0 2 0"),  # gap band, multiccd for cylinder-box
+      (0.03, "3 15 10"),  # separated, distance sensor only
+    ],
+    split=[False, True],
+  )
+  def test_negative_margin_nonround_convex(self, pair, case, split):
+    """Non-round convex contacts and distance sensors match MuJoCo C under margin < 0, margin + gap >= 0."""
+    z, euler = case
+    _, mjd, d = self._negative_margin_fixture(*pair, z, euler, -0.004, 0.006, split, sensor=True)
+    self._assert_negative_margin_contacts(mjd, d)
+    np.testing.assert_allclose(d.sensordata.numpy()[0], mjd.sensordata, atol=5e-5)
+
   @parameterized.product(nworld=(1, 2), case=("single", "multiple", "unaligned"))
   def test_clipped_contact_distance(self, nworld, case):
     """A single clipped witness must use its own distance, just like multiple witnesses."""
