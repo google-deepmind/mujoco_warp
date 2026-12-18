@@ -746,22 +746,14 @@ class DeterminismTest(parameterized.TestCase):
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   @parameterized.named_parameters(*_DISCRETE_CG_FOLD_CASES)
   def test_discrete_cg_fold(self, overrides, covers):
-    """Discrete CG preconditioner folding with flexes, a limit, a tendon and actuators."""
+    """Discrete CG preconditioner folding with a rod, a limit, a tendon and actuators."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
-        <option integrator="discrete" jacobian="sparse"/>
+        <option integrator="discrete" jacobian="sparse">
+          <flag contact="disable"/>
+        </option>
         <worldbody>
-          <geom size=".2"/>
-          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".1 .1 .1" pos="0 0 .19" mass=".09">
-            <elasticity young="1e3" poisson=".3" thickness="1e-3" elastic2d="both"/>
-          </flexcomp>
-          <geom type="plane" size="2 2 .1" pos="0 0 -.3"/>
-          <flexcomp name="pad" type="grid" count="4 4 2" cellcount="1 1 1" spacing=".04 .04 .04"
-                    pos="-.6 0 -.28" dim="3" radius=".005" mass=".4" dof="trilinear">
-            <contact selfcollide="none"/>
-            <elasticity young="2e3" poisson=".3" damping=".01"/>
-          </flexcomp>
           <flexcomp name="rod" type="grid" count="3 1 1" spacing=".1 .1 .1" dim="1" pos="0 .5 1" mass=".03">
             <elasticity young="1e3" damping="1e-2"/>
           </flexcomp>

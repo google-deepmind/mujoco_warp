@@ -34,6 +34,7 @@ from mujoco_warp._src import io
 from mujoco_warp._src import island
 from mujoco_warp._src import island_solver
 from mujoco_warp._src import solver
+from mujoco_warp._src import types
 
 
 def _holding(islands: bool):
@@ -49,11 +50,96 @@ def _islands(m, on: bool):
     m.opt.disableflags |= int(DisableBit.ISLAND)
 
 
+def _megakernel_groups():
+  """Every group on the island megakernel: groups solved on-chip leave no state in the context."""
+  return mock.patch.object(island_solver, "_onchip_groups", return_value=0)
+
+
 def _prefill(d):
   """The solve's outputs prefilled: every entry must be written."""
   for out in (d.qacc, d.qfrc_constraint, d.efc.Ma):
     out.fill_(wp.inf)
   d.solver_niter.fill_(-1)
+
+
+def _sleep_chains(equality: str) -> str:
+  """A sphere on a plane and three chains of 12, 15 and 21 DOFs in the air, tied by equality.
+
+  The last chain (q0 to b) is the one the tests put to sleep: a row lists its DOFs first.
+  """
+  # (soft equalities: stiff ones leave the float32 solvers 1e-3 apart)
+  return f"""
+    <mujoco>
+      <option jacobian="sparse">
+        <flag sleep="enable"/>
+      </option>
+      <default>
+        <equality solimp=".01 .01 .001"/>
+      </default>
+      <worldbody>
+        <geom type="plane" size="10 10 .1"/>
+        <body pos="0 0 .049">
+          <freejoint/>
+          <geom size=".05"/>
+        </body>
+        <body name="r0" pos="0 2 3">
+          <freejoint/>
+          <geom size=".05"/>
+          <body name="r1" pos=".2 0 0">
+            <joint type="ball"/>
+            <geom size=".05"/>
+            <body name="a1" pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+            </body>
+          </body>
+        </body>
+        <body name="p0" pos="0 3 3">
+          <freejoint/>
+          <geom size=".05"/>
+          <body name="p1" pos=".2 0 0">
+            <joint type="ball"/>
+            <geom size=".05"/>
+            <body name="p2" pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+              <body name="a2" pos=".2 0 0">
+                <joint type="ball"/>
+                <geom size=".05"/>
+              </body>
+            </body>
+          </body>
+        </body>
+        <body name="q0" pos="0 4 3">
+          <freejoint/>
+          <geom size=".05"/>
+          <body name="q1" pos=".2 0 0">
+            <joint type="ball"/>
+            <geom size=".05"/>
+            <body name="q2" pos=".2 0 0">
+              <joint type="ball"/>
+              <geom size=".05"/>
+              <body name="q3" pos=".2 0 0">
+                <joint type="ball"/>
+                <geom size=".05"/>
+                <body name="q4" pos=".2 0 0">
+                  <joint type="ball"/>
+                  <geom size=".05"/>
+                  <body name="b" pos=".2 0 0">
+                    <joint type="ball"/>
+                    <geom size=".05"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </worldbody>
+      <equality>
+        {equality}
+      </equality>
+    </mujoco>
+  """
 
 
 def _fixture(dense: bool = True, merge: bool = True, cone: int = ConeType.PYRAMIDAL):
@@ -384,7 +470,8 @@ class IslandSolverTest(parameterized.TestCase):
 
   def _check_hessian(self, dense, merge, cone):
     mjm, mjd, m, d = _fixture(dense, merge, cone)
-    ctx = island_solver.solve(m, d)
+    with _megakernel_groups():
+      ctx = island_solver.solve(m, d)
 
     M = np.zeros((mjm.nv, mjm.nv))
     mujoco.mj_fullM(mjm, mjd, M)
@@ -539,7 +626,8 @@ class IslandSolverTest(parameterized.TestCase):
     the world solver's stable-state fast path; the welded pair has only equality rows.
     """
     _, _, m, d = _fixture()
-    ctx = island_solver.solve(m, d)
+    with _megakernel_groups():
+      ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
     nisland = g.ngroup.numpy()[0]
     grad_true = ctx.Ma.numpy()[0] - ctx.qfrc_smooth.numpy()[0] - ctx.frc.numpy()[0]
@@ -557,7 +645,8 @@ class IslandSolverTest(parameterized.TestCase):
   def test_islands_converge_independently(self):
     """Islands stop at their own iteration; the world reports the slowest."""
     _, _, m, d = _fixture(merge=False)
-    ctx = island_solver.solve(m, d)
+    with _megakernel_groups():
+      ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
     niter = ctx.niter.numpy()[0, : g.ngroup.numpy()[0]]
     self.assertLess(niter.min(), niter.max())
@@ -1417,6 +1506,263 @@ class IslandSolverTest(parameterized.TestCase):
     for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-4 * np.abs(x0).max(), err_msg=name)
 
+  @parameterized.parameters(
+    (True, None, False, ConeType.PYRAMIDAL, True),
+    (True, 4096, True, ConeType.PYRAMIDAL, False),
+    (False, None, True, ConeType.PYRAMIDAL, False),
+    (False, 4096, False, ConeType.PYRAMIDAL, True),
+    (True, None, True, ConeType.ELLIPTIC, False),
+    (True, 2048, False, ConeType.ELLIPTIC, True),
+  )
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups(self, dense, shared_bytes, one_block, cone, graph):
+    """Groups solved on-chip solve as in the island megakernel.
+
+    Pyramidal cones: the groups of up to 48 DOFs; elliptic cones: those with dense rows.
+    dense: single trees have dense rows; else every group has sparse rows.
+    shared_bytes: a budget with which groups have rows whose Jacobian rows and values stay in
+    global memory.
+    one_block: one block solves every group of a kernel, one after the other, and the worlds'
+    Jacobians start off a 16-byte boundary.
+    graph: the solve on-chip is a captured graph, in which the megakernels and the on-chip
+    kernels run beside each other, a stream each.
+    """
+    elliptic = cone == ConeType.ELLIPTIC
+    mjm, mjd, m, _ = _fixture(dense=dense, cone=cone)
+    qpos, qvel = _world_states(mjm, mjd)
+    njmax_nnz = mjw.put_data(mjm, mjd, nworld=4, njmax=1024).njmax_nnz
+    if one_block:
+      njmax_nnz += 3 - njmax_nnz % 4
+    results = []
+    for onchip in (False, True):
+      d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024, njmax_nnz=njmax_nnz)
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      d.qacc_warmstart.zero_()
+
+      def prefill(d=d):
+        for out in (d.qacc, d.qfrc_constraint, d.efc.Ma, d.efc.force):
+          out.fill_(wp.inf)
+        d.solver_niter.fill_(-1)
+        d.efc.state.fill_(-1)
+
+      prefill()
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(island, "_DENSE", dense))
+        if not onchip:
+          stack.enter_context(_megakernel_groups())
+        else:
+          if shared_bytes is not None:
+            stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", shared_bytes))
+            # (of the kernel with the fewest rows: the widest)
+            size = island.dense_width(m) if elliptic else island_solver._TILE
+            _, nrv = solver.onchip_row_budget(size, island_solver._TILE, d.njmax, elliptic)
+          if one_block:
+            stack.enter_context(mock.patch.object(island_solver, "_nblock", lambda d, per_sm=1: 1))
+        kind = stack.enter_context(
+          mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind)
+        )
+        mjw.forward(m, d)
+        if graph and onchip:
+          # (the first pass has loaded the kernels)
+          prefill()
+          kind.reset_mock()
+          with wp.ScopedCapture() as capture:
+            mjw.forward(m, d)
+          wp.capture_launch(capture.graph)
+      # a kernel for the dense rows, as wide as the chain, and with pyramidal cones one each for
+      # the sparse rows of a tile and of more
+      launched = [(island.dense_width(m), False)]
+      if not elliptic:
+        launched += [(island_solver._TILE, True), (island_solver._ONE_TILE_NV, True)]
+      self.assertCountEqual([call.args[4:] for call in kind.call_args_list], launched if onchip else [])
+      nefc = d.nefc.numpy()
+      force, state = d.efc.force.numpy(), d.efc.state.numpy()
+      for w in range(4):
+        self.assertTrue(np.isfinite(force[w, : nefc[w]]).all())
+        # (on-chip, a row's state is packed with its class)
+        last = mujoco.mjtConstraintState.mjCNSTRSTATE_CONE if elliptic else mujoco.mjtConstraintState.mjCNSTRSTATE_LINEARPOS
+        self.assertTrue(np.all((state[w, : nefc[w]] >= 0) & (state[w, : nefc[w]] <= int(last))))
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.efc.Ma.numpy(), d.solver_niter.numpy(), force, state))
+    self.assertTrue(island_solver._onchip_groups(m, d))
+    # groups of one tile and of 33 to 48 DOFs, and blocked ones, which stay on the megakernel; the
+    # groups solved on-chip have rows of every class, some more rows than the budget, and with
+    # elliptic cones contacts in the cone's middle zone
+    g = island.group_buffers(m, d)
+    width, group_nv, group_nefc = g.group_dense.numpy()[:, :, 0], g.group_nv.numpy(), g.group_nefc.numpy()
+    efc_group, efc_type, efc_state = g.efc_group.numpy(), d.efc.type.numpy(), d.efc.state.numpy()
+    classes, states, kinds, rows = set(), set(), set(), 0
+    for w in range(4):
+      for r in range(nefc[w]):
+        group = efc_group[w, r]
+        nv = group_nv[w, group]
+        kinds.add((bool(width[w, group] > 0), 1 + int(nv > island_solver._TILE) + int(nv > island_solver._ONE_TILE_NV)))
+        if width[w, group] > 0 if elliptic else nv <= island_solver._ONE_TILE_NV:
+          classes.add(int(efc_type[w, r]))
+          states.add(int(efc_state[w, r]))
+          rows = max(rows, group_nefc[w, group])
+    self.assertEqual(kinds, {(dense, 1), (False, 2), (False, 3)})
+    self.assertIn(int(types.ConstraintType.EQUALITY), classes)
+    self.assertIn(int(types.ConstraintType.FRICTION_DOF), classes)
+    self.assertIn(int(types.ConstraintType.LIMIT_JOINT), classes)
+    if elliptic:
+      self.assertIn(int(types.ConstraintType.CONTACT_ELLIPTIC), classes)
+      self.assertIn(int(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE), states)
+    if shared_bytes is not None:
+      self.assertGreater(rows, nrv)
+    self.assertGreater(results[1][3].max(), 2)
+    np.testing.assert_array_equal(results[1][3], results[0][3])
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint", "efc.Ma"), results[0], results[1]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+    # the rows' forces and states with elliptic cones only (the pyramids of a resting box share its
+    # load in more than one way), and sorted: the two runs order a world's contacts differently
+    if elliptic:
+      for w in range(4):
+        force0, force1 = np.sort(results[0][4][w, : nefc[w]]), np.sort(results[1][4][w, : nefc[w]])
+        np.testing.assert_allclose(force1, force0, rtol=1e-3, atol=1e-4 * np.abs(force0).max(), err_msg="efc.force")
+        np.testing.assert_array_equal(np.bincount(results[1][5][w, : nefc[w]]), np.bincount(results[0][5][w, : nefc[w]]))
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups_odd_size(self):
+    """A two-warp group with an odd count of padding DOFs solves as in the island megakernel."""
+    # a stack of five boxes under a box with a pendulum: 37 of the kernel's 48 DOFs
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <replicate count="5" offset="0 0 .099">
+            <body pos="0 0 .049">
+              <freejoint/>
+              <geom type="box" size=".05 .05 .05"/>
+            </body>
+          </replicate>
+          <body pos="0 0 .544">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05"/>
+            <body pos=".1 0 0">
+              <joint axis="0 1 0" damping=".01"/>
+              <geom type="capsule" fromto="0 0 0 .1 0 0" size=".02"/>
+            </body>
+          </body>
+          <replicate count="3" offset="1 0 0">
+            <body pos="1 0 .049">
+              <freejoint/>
+              <geom type="box" size=".05 .05 .05"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.cone": ConeType.PYRAMIDAL},
+    )
+    _islands(m, True)
+    nworld = 8
+    qvel = np.tile(mjd.qvel, (nworld, 1)) + 0.5 * np.random.default_rng(0).standard_normal((nworld, mjm.nv))
+    results = []
+    for onchip in (False, True):
+      d = mjw.put_data(mjm, mjd, nworld=nworld, njmax=512)
+      d.qvel.assign(qvel)
+      d.qacc_warmstart.zero_()
+      _prefill(d)
+      with contextlib.ExitStack() as stack:
+        if not onchip:
+          stack.enter_context(_megakernel_groups())
+        mjw.forward(m, d)
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.solver_niter.numpy()))
+    self.assertEqual(int(island.group_buffers(m, d).group_nv.numpy().max()), 37)
+    self.assertGreater(results[1][2].max(), 2)
+    np.testing.assert_array_equal(results[1][2], results[0][2])
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups_elliptic_rows(self):
+    """Elliptic groups past a world's first rows find the rows not held on-chip from their own."""
+    # a box is a group of four contacts of six rows; the first box has another friction than the
+    # rest and is at rest while they slide, so its rows are in other states
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <default>
+          <geom condim="6"/>
+        </default>
+        <worldbody>
+          <geom type="plane" size="10 10 .1" friction=".1"/>
+          <body pos="-1 0 .049">
+            <freejoint/>
+            <geom type="box" size=".05 .05 .05" friction=".3"/>
+          </body>
+          <replicate count="8" offset="1 0 0">
+            <body pos="0 0 .049">
+              <freejoint/>
+              <geom type="box" size=".05 .05 .05"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.cone": ConeType.ELLIPTIC},
+    )
+    _islands(m, True)
+    nworld = 2
+    qvel = np.zeros((nworld, mjm.nv))
+    for dof in (0, 1, 5):
+      qvel[:, 6 + dof :: 6] = np.random.default_rng(dof).standard_normal((nworld, 8))
+    results = []
+    for onchip in (False, True):
+      d = mjw.put_data(mjm, mjd, nworld=nworld, njmax=512)
+      d.qvel.assign(qvel)
+      d.qacc_warmstart.zero_()
+      _prefill(d)
+      with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(island, "_MERGE", False))
+        stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", 1024))
+        if not onchip:
+          stack.enter_context(_megakernel_groups())
+        _, nrv = solver.onchip_row_budget(island.dense_width(m), island_solver._TILE, d.njmax, True)
+        kind = stack.enter_context(
+          mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind)
+        )
+        mjw.forward(m, d)
+      self.assertEqual([call.args[4:] for call in kind.call_args_list], [(island.dense_width(m), False)] if onchip else [])
+      results.append((d.qacc.numpy(), d.qfrc_constraint.numpy(), d.solver_niter.numpy()))
+    # groups past the first have contacts in the cone's middle zone among the rows not held
+    nefc = d.nefc.numpy()[0]
+    efc_group = island.group_buffers(m, d).efc_group.numpy()[0, :nefc]
+    first = np.array([np.argmax(efc_group == group) for group in efc_group])
+    past = (first > 0) & (np.arange(nefc) - first >= nrv)
+    self.assertIn(int(mujoco.mjtConstraintState.mjCNSTRSTATE_CONE), d.efc.state.numpy()[0, :nefc][past])
+    self.assertGreater(results[1][2].max(), 2)
+    np.testing.assert_array_equal(results[1][2], results[0][2])
+    for name, x0, x1 in zip(("qacc", "qfrc_constraint"), results[0], results[1]):
+      np.testing.assert_allclose(x1, x0, rtol=1e-4, atol=1e-5 * np.abs(x0).max(), err_msg=name)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups_jacobian(self):
+    """A Jacobian whose dense rows cannot be copied 16 bytes at a time is left to the megakernel."""
+    mjm, mjd, m, _ = _fixture()
+    d = mjw.put_data(mjm, mjd, nworld=4, njmax=1024)
+    self.assertTrue(island_solver._onchip_groups(m, d))
+    _prefill(d)
+    mjw.forward(m, d)
+    expected = d.qacc.numpy()
+    # without storage
+    self.assertFalse(island_solver._onchip_groups(m, mjw.make_data(mjm, nworld=4, njmax=1024, njmax_nnz=0)))
+    J = d.efc.J
+    # off a 16-byte boundary
+    buffer = wp.zeros(J.size + 1, dtype=float)
+    d.efc.J = wp.array(ptr=buffer.ptr + 4, shape=J.shape, dtype=float, device=J.device)
+    self.assertFalse(island_solver._onchip_groups(m, d))
+    # the worlds' rows are not a multiple of 16 bytes apart
+    buffer = wp.zeros((J.shape[0], 1, J.shape[2] + 1), dtype=float)
+    d.efc.J = buffer[:, :, : J.shape[2]]
+    self.assertEqual(d.efc.J.ptr % 16, 0)
+    self.assertFalse(island_solver._onchip_groups(m, d))
+    _prefill(d)
+    mjw.forward(m, d)
+    np.testing.assert_allclose(d.qacc.numpy(), expected, rtol=1e-4, atol=1e-4 * np.abs(expected).max())
+
   # every pair of values
   @parameterized.parameters(
     (False, ConeType.PYRAMIDAL, False, False),
@@ -1603,70 +1949,14 @@ class IslandSolverTest(parameterized.TestCase):
 
   def test_dense_rows_budget_sleep(self):
     """The dense rows' budget counts the sleeping trees' columns of the rows staying sparse."""
-    # the sphere's contact rows can be dense; the 27-DOF group of the first two chains, welded to
-    # the sleeping third one, is wider than the dense rows and has nonzeros on the third chain
-    mjm = mujoco.MjModel.from_xml_string("""
-      <mujoco>
-        <option jacobian="sparse">
-          <flag sleep="enable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="10 10 .1"/>
-          <body pos="0 0 .049">
-            <freejoint/>
-            <geom size=".05"/>
-          </body>
-          <body pos="0 2 3">
-            <freejoint/>
-            <geom size=".05"/>
-            <body pos=".2 0 0">
-              <joint type="ball"/>
-              <geom size=".05"/>
-              <body name="a1" pos=".2 0 0">
-                <joint type="ball"/>
-                <geom size=".05"/>
-              </body>
-            </body>
-          </body>
-          <body pos="0 3 3">
-            <freejoint/>
-            <geom size=".05"/>
-            <body pos=".2 0 0">
-              <joint type="ball"/>
-              <geom size=".05"/>
-              <body pos=".2 0 0">
-                <joint type="ball"/>
-                <geom size=".05"/>
-                <body name="a2" pos=".2 0 0">
-                  <joint type="ball"/>
-                  <geom size=".05"/>
-                </body>
-              </body>
-            </body>
-          </body>
-          <body pos="0 4 3">
-            <freejoint/>
-            <geom size=".05"/>
-            <body pos=".2 0 0">
-              <joint type="ball"/>
-              <geom size=".05"/>
-              <body pos=".2 0 0">
-                <joint type="ball"/>
-                <geom size=".05"/>
-                <body name="b" pos=".2 0 0">
-                  <joint type="ball"/>
-                  <geom size=".05"/>
-                </body>
-              </body>
-            </body>
-          </body>
-        </worldbody>
-        <equality>
+    # the sphere's contact rows can be dense; the 27-DOF group of the two awake chains, welded to
+    # the sleeping one, is wider than the dense rows and has nonzeros on the sleeping chain
+    mjm = mujoco.MjModel.from_xml_string(
+      _sleep_chains("""
           <weld body1="a1" body2="a2"/>
           <weld body1="a2" body2="b"/>
-        </equality>
-      </mujoco>
-    """)
+      """)
+    )
     results = []
     njmax_nnz = None
     for islands in (False, True):
@@ -1678,13 +1968,69 @@ class IslandSolverTest(parameterized.TestCase):
       d = mjw.put_data(mjm, mjd, njmax=64, njmax_nnz=njmax_nnz)
       mjw.make_constraint(m, d)
       d.qacc_warmstart.zero_()
-      mjw.solve(m, d)
+      with mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind) as kind:
+        mjw.solve(m, d)
+      # (on CUDA the awake groups are solved on-chip, without the sleeping tree's entries)
+      self.assertEqual(kind.called, islands and wp.get_device().is_cuda)
       self.assertEqual(d.overflow.numpy()[0] & int(mjw.OverflowType.NJMAX_NNZ), 0)
       results.append(d.qacc.numpy()[0])
       # exactly the nonzeros of the rows in world order
       njmax_nnz = int(d.efc.J_rownnz.numpy()[0, : d.nefc.numpy()[0]].sum())
     self.assertTrue(d.island_order)
     self.assertEqual(d.tree_awake.numpy()[0, 3], 0)
+    np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-4)
+
+  @absltest.skipIf(not wp.get_device().is_cuda, "On-chip groups need CUDA")
+  def test_onchip_groups_sleep_rows(self):
+    """Rows with a sleeping tree's DOFs that are staged solve as on the megakernel."""
+    # the two awake chains have 39 rows, 33 of them between their tips and the sleeping chain's: a
+    # row lists the sleeping chain's 21 DOFs first, so the last entries of the awake chain are past
+    # the block's 32 threads; at most 32 rows are held, the others pass through the staging buffers
+    mjm = mujoco.MjModel.from_xml_string(
+      _sleep_chains("""
+          <weld body1="a1" body2="a2"/>
+          <weld body1="a2" body2="b"/>
+          <weld body1="a2" body2="b"/>
+          <weld body1="a2" body2="b"/>
+          <weld body1="a2" body2="b"/>
+          <weld body1="a2" body2="b"/>
+          <connect body1="a1" body2="b" anchor="0 0 0"/>
+      """)
+    )
+    results = []
+    for onchip in (False, True):
+      mjd = mujoco.MjData(mjm)
+      mujoco.mj_forward(mjm, mjd)
+      mjd.tree_asleep[3] = 3
+      m = mjw.put_model(mjm)
+      _islands(m, True)
+      d = mjw.put_data(mjm, mjd, njmax=64)
+      mjw.make_constraint(m, d)
+      d.qacc_warmstart.zero_()
+      _prefill(d)
+      with contextlib.ExitStack() as stack:
+        if not onchip:
+          stack.enter_context(_megakernel_groups())
+        else:
+          # (a budget of a tile's rows: the others pass through the staging buffers)
+          stack.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", 2048))
+          nr, _ = solver.onchip_row_budget(island_solver._TILE, island_solver._TILE, d.njmax)
+        kind = stack.enter_context(
+          mock.patch.object(island_solver, "_launch_onchip_kind", wraps=island_solver._launch_onchip_kind)
+        )
+        mjw.solve(m, d)
+      self.assertEqual(kind.called, onchip)
+      results.append(d.qacc.numpy()[0])
+    g = island.group_buffers(m, d)
+    group_nv = g.group_nv.numpy()[0]
+    group = int(np.argmax(group_nv))
+    row0 = int(g.group_iefcadr.numpy()[0, group])
+    nrow = int(g.group_nefc.numpy()[0, group])
+    self.assertEqual(d.tree_awake.numpy()[0, 3], 0)
+    self.assertEqual(int(group_nv[group]), 27)
+    self.assertGreater(nrow, nr)
+    # a staged row has more entries than the block's threads
+    self.assertGreater(int(d.efc.J_rownnz.numpy()[0, row0 + nr : row0 + nrow].max()), island_solver._TILE)
     np.testing.assert_allclose(results[1], results[0], rtol=1e-4, atol=1e-4)
 
   def test_speculative_contacts(self):

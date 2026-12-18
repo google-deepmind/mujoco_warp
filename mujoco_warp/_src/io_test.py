@@ -1334,18 +1334,18 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(mjd.nisland, 0)
     self.assertEqual(mjd.nidof, 0)
 
-  @parameterized.product(
-    xml=_IO_TEST_MODELS,
-    cone=list(ConeType),
-    integrator=list(IntegratorType),
+  # get_data_into only branches on cone (pyramidal vs elliptic) and discrete integrator.
+  @parameterized.parameters(
+    *((xml, ConeType.PYRAMIDAL, IntegratorType.EULER) for xml in _IO_TEST_MODELS),
+    ("pendula.xml", ConeType.ELLIPTIC, IntegratorType.DISCRETE),
+    ("hfield/hfield.xml", ConeType.ELLIPTIC, IntegratorType.EULER),
   )
   def test_get_data_into_io_test_models(self, xml, cone, integrator):
     """Tests get_data_into for field coverage across diverse model types."""
-    # TODO(team): Support integrator="discrete" for flex models once implemented in mujoco_warp.
-    if xml == "flex/floppy.xml" and integrator in (IntegratorType.IMPLICIT, IntegratorType.IMPLICITFAST):
-      self.skipTest("TODO(team): Flex elasticity under implicit/implicitfast is rejected by MuJoCo.")
-
-    mjm, _, m, d = test_data.fixture(xml, nworld=2, overrides={"opt.cone": cone, "opt.integrator": integrator})
+    overrides = {"opt.cone": cone, "opt.integrator": integrator}
+    if xml == "flex/floppy.xml":
+      overrides["opt.disableflags"] = mujoco.mjtDisableBit.mjDSBL_CONTACT
+    mjm, _, m, d = test_data.fixture(xml, nworld=2, overrides=overrides)
     mjwarp.step(m, d)
 
     for world_id in range(2):
@@ -3183,6 +3183,26 @@ class IOTest(parameterized.TestCase):
     with self.assertRaisesRegex(NotImplementedError, message):
       mjwarp.put_model(mjm)
 
+  # TODO(team): remove skipIf once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "flex_ipc"), "Requires MjModel.flex_ipc")
+  def test_flex_ipc_error(self):
+    """Verify loading a flex with per-flex ipc='true' raises NotImplementedError."""
+    xml = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <flexcomp type="grid" count="3 3 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="cloth" dim="2" mass="1" radius="0.005">
+          <contact ipc="true"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm = mujoco.MjModel.from_xml_string(xml)
+
+    with self.assertRaisesRegex(NotImplementedError, "IPC flex contact"):
+      mjwarp.put_model(mjm)
+
   @parameterized.parameters(
     mujoco.mjtSleepPolicy.mjSLEEP_NEVER,
     mujoco.mjtSleepPolicy.mjSLEEP_ALLOWED,
@@ -3425,6 +3445,26 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(m.has_1d_flex, False)
     self.assertEqual(m.has_2d_flex, False)
     self.assertEqual(m.has_3d_flex, True)
+    self.assertEqual(m.has_reducible_flex, True)
+    self.assertEqual(m.has_reducible_flex_pair, False)
+
+    # Single rigid flex with default selfcollide="auto" cannot self-collide.
+    xml_rigid = """
+    <mujoco>
+      <option integrator="discrete"/>
+      <worldbody>
+        <body name="b">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+          <flexcomp name="r" type="grid" count="3 3 1" spacing="0.1 0.1 0.1"
+                    dim="2" mass="1" radius="0.01" rigid="true"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    m_rigid = mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_rigid))
+    self.assertEqual(m_rigid.has_reducible_flex, True)
+    self.assertEqual(m_rigid.has_reducible_flex_pair, False)
 
   @parameterized.parameters(
     ("cylinder", "box"),

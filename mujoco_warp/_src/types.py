@@ -32,7 +32,7 @@ FLEX_STIFFNESS_3D = 24  # flex_stiffness values per 3D element
 ROD_HINGE_SIZE = 10  # flex_bending values per 1D rod hinge record
 SHELL_BEND_SIZE = 6  # flex_bending upper-triangle M_T values per 2D triangle
 
-# maximum size (by number of edges) of an horizon in EPA algorithm
+# base horizon capacity in edges for up to 35 EPA iterations
 MJ_MAX_EPAHORIZON = 24
 # maximum average number of trianglarfaces EPA can insert at each iteration
 MJ_MAX_EPAFACES = 5
@@ -53,6 +53,12 @@ M_BLOCK_DENSE_MAX = 64
 
 # max M block size where scalar Cholesky beats dense tile-Cholesky
 M_BLOCK_SCALAR_MAX = 6
+
+# max float32 shared-memory entries (32 KB) for fused sparse L^T D L factor+solve
+SMEM_LDL_MAX_FLOATS = 8192
+
+# min mean DOFs per tree level for shared-memory sparse LDL (thin chains fall back)
+SMEM_LDL_MIN_MEAN_WIDTH = 2.5
 
 # qLD_block_adr sentinels for factorless block layouts
 Q_LD_BLOCK_COMPACT = -2
@@ -92,6 +98,9 @@ class BlockDim:
     ray: ray block dimension (ray)
     contact_sort: contact sort block dimension (sensor)
     energy_vel_kinetic: energy velocity kinetic block dimension (sensor)
+    kinematics_branch: kinematics branch block dimension (smooth)
+    cacc_branch: cacc branch block dimension (smooth)
+    comvel_branch: comvel branch block dimension (smooth)
     cholesky_factorize: block-dense Cholesky factorize block dimension (smooth)
     cholesky_factorize_solve: block-dense Cholesky factorize+solve block dimension (smooth)
     cholesky_solve: Cholesky solve block dimension (smooth)
@@ -140,6 +149,10 @@ class BlockDim:
   # sensor
   contact_sort: int = 64
   energy_vel_kinetic: int = 32
+  # smooth -- one thread walks a whole branch and nbranch is small, so small blocks reach more SMs
+  kinematics_branch: int = 32
+  cacc_branch: int = 32
+  comvel_branch: int = 32
   # smooth -- block tile-Cholesky widths
   cholesky_factorize: int = 32
   cholesky_factorize_solve: int = 32
@@ -1872,6 +1885,10 @@ class Model:
     has_sdf_geom: whether the model contains SDF geoms
     has_flex_selfcollide: whether any flex has self-collision enabled
     has_flex_flex_collide: whether at least two flexes have dynamic BVHs
+    has_flex_geom_contact: whether any geom-flex pair can collide at put_model
+    has_flex_elem_geom_contact: whether any element-colliding geom-flex pair can collide at
+      put_model
+    has_flex_flex_contact: whether any distinct flex-flex pair can collide at put_model
     has_flex_rod_box: whether any 1D flex rod uses a box cross-section
     has_flex_snh: whether any flex uses 3D SNH elasticity
     has_non_simple_flex: whether any flex has non-simple vertex bodies
@@ -1901,6 +1918,8 @@ class Model:
     has_1d_flex: whether the model contains 1D flexes
     has_2d_flex: whether the model contains 2D flexes
     has_3d_flex: whether the model contains 3D flexes
+    has_reducible_flex: whether the model contains rigid or interpolated flexes
+    has_reducible_flex_pair: whether a reducible flex-flex or self-collision pair can occur
     max_flex_dim: maximum flex dimension in the model
     mesh_hullvert_p75: 75th-percentile hull vertex count across hill-climb meshes
     mesh_hullvert_max: maximum hull vertex count across hill-climb meshes
@@ -2009,6 +2028,8 @@ class Model:
     qLD_fused_level_adr: offsets of each sparse tree's level pointers
     qLD_fused_pair_adr: offsets of factor entries grouped by tree and depth
     qLD_fused_pairs: factor entries as (dof, row offset)
+    qLD_fused_max_c: largest sparse tree CSR entry count (0 if ineligible for shared-memory LDL)
+    qLD_fused_max_dof: largest sparse tree DOF count (0 if ineligible for shared-memory LDL)
     M_tiles: scalar and tiled block-factorization groups
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
@@ -2561,6 +2582,9 @@ class Model:
   has_sdf_geom: bool
   has_flex_selfcollide: bool
   has_flex_flex_collide: bool
+  has_flex_geom_contact: bool
+  has_flex_elem_geom_contact: bool
+  has_flex_flex_contact: bool
   has_flex_rod_box: bool
   has_flex_snh: bool
   has_non_simple_flex: bool
@@ -2590,6 +2614,8 @@ class Model:
   has_1d_flex: bool
   has_2d_flex: bool
   has_3d_flex: bool
+  has_reducible_flex: bool
+  has_reducible_flex_pair: bool
   max_flex_dim: int
   mesh_hullvert_p75: int
   mesh_hullvert_max: int
@@ -2685,6 +2711,8 @@ class Model:
   qLD_fused_level_adr: array("nqLD_fused_level_adr", int)
   qLD_fused_pair_adr: array("nqLD_fused_pair_adr", int)
   qLD_fused_pairs: array("nqLD_fused_pairs", wp.vec2i)
+  qLD_fused_max_c: int
+  qLD_fused_max_dof: int
   M_tiles: tuple[TileSet, ...]
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)

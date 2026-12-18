@@ -2325,6 +2325,129 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(res[True][0], res[True][1]))
 
+  @parameterized.parameters(1, 2)
+  def test_factor_solve_i_sparse_store_factor(self, nworld):
+    """Shared-memory sparse factor_solve_i matches CPU reference and respects store_factor."""
+
+    def chain(depth: int, indent: int) -> str:
+      lines = []
+      for i in range(depth):
+        pad = " " * (indent + 2 * i)
+        lines.append(f'{pad}<body pos="0 0 .05">')
+        lines.append(f'{pad}  <joint axis="0 1 0"/>')
+        lines.append(f'{pad}  <geom size=".02"/>')
+      for i in reversed(range(depth)):
+        lines.append(f"{' ' * (indent + 2 * i)}</body>")
+      return "\n".join(lines)
+
+    branches = "\n".join(chain(8, 12) for _ in range(9))
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint armature="1"/>
+        </default>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size=".1"/>
+{branches}
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      qpos_noise=0.1,
+    )
+    self.assertGreater(m.qLD_fused_max_c, 0)
+    self.assertGreater(m.qLD_fused_max_dof, types.M_BLOCK_DENSE_MAX)
+
+    rhs = np.linspace(-1.0, 1.0, mjm.nv, dtype=np.float32) * np.arange(1, nworld + 1, dtype=np.float32)[:, None]
+    matrices, expected_x, expected_ld, expected_dinv = [], [], [], []
+    for world in range(nworld):
+      if world:
+        mujoco.mj_integratePos(mjm, mjd.qpos, np.ones(mjm.nv), 0.2)
+        mujoco.mj_forward(mjm, mjd)
+      matrices.append(mjd.M.copy())
+      sol = np.empty((1, mjm.nv))
+      mujoco.mj_solveM(mjm, mjd, sol, rhs[world : world + 1])
+      expected_x.append(sol[0])
+      expected_ld.append(mjd.qLD.copy())
+      expected_dinv.append(mjd.qLDiagInv.copy())
+    d.M.assign(np.asarray(matrices, dtype=np.float32))
+    vec = wp.array(rhs, dtype=float)
+
+    res = {}
+    for store_factor in (True, False):
+      L = wp.full(d.qLD.shape, wp.inf, dtype=float)
+      D = wp.full(d.qLDiagInv.shape, wp.inf, dtype=float)
+      x = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+      mjw._src.smooth.factor_solve_i(m, d, d.M, L, D, x, vec, store_factor=store_factor)
+      sparse_l = L.numpy()[:, m.qLD_block_total :]
+      if store_factor:
+        _assert_eq(sparse_l, np.asarray(expected_ld), "qLD")
+        _assert_eq(D.numpy(), np.asarray(expected_dinv), "qLDiagInv")
+      else:
+        self.assertTrue(np.isinf(sparse_l).all())
+        self.assertTrue(np.isinf(D.numpy()).all())
+      res[store_factor] = x.numpy()
+    _assert_eq(res[True], np.asarray(expected_x), "M \\ y (store_factor=True)")
+    np.testing.assert_array_equal(res[True], res[False])
+    if nworld == 2:
+      self.assertFalse(np.allclose(res[True][0], res[True][1]))
+
+    # Verify forward() + get_data_into() round-trips qLD/qLDiagInv after store_factor=False.
+    mjd_ref = mujoco.MjData(mjm)
+    mjd_ref.qpos[:] = mjd.qpos
+    mujoco.mj_integratePos(mjm, mjd_ref.qpos, np.ones(mjm.nv), 0.15)
+    mujoco.mj_forward(mjm, mjd_ref)
+    d.qpos.assign(np.broadcast_to(mjd_ref.qpos.astype(np.float32), (nworld, mjm.nq)))
+    mjw.forward(m, d)
+    mjd_out = mujoco.MjData(mjm)
+    mjw.get_data_into(mjd_out, mjm, d)
+    _assert_eq(mjd_out.qLD, mjd_ref.qLD, "get_data_into qLD")
+    _assert_eq(mjd_out.qLDiagInv, mjd_ref.qLDiagInv, "get_data_into qLDiagInv")
+
+  def test_factor_solve_i_sparse_chain_fallback(self):
+    """Thin sparse chains fall back to _factor_i_sparse + _solve_LD_sparse and match CPU."""
+    depth = 70
+    lines = []
+    for i in range(depth):
+      pad = " " * (10 + 2 * i)
+      lines.append(f'{pad}<body pos="0 0 .05">')
+      lines.append(f'{pad}  <joint axis="0 1 0"/>')
+      lines.append(f'{pad}  <geom size=".02"/>')
+    for i in reversed(range(depth)):
+      lines.append(f"{' ' * (10 + 2 * i)}</body>")
+    chain = "\n".join(lines)
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint armature="1"/>
+        </default>
+        <worldbody>
+{chain}
+        </worldbody>
+      </mujoco>
+      """,
+      qpos_noise=0.1,
+    )
+    self.assertEqual(m.qLD_fused_max_c, 0)
+    self.assertEqual(m.qLD_fused_max_dof, 0)
+    rhs = np.linspace(-1.0, 1.0, mjm.nv, dtype=np.float32)[None, :]
+    expected = np.empty((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, rhs)
+    x = wp.full((1, mjm.nv), wp.inf, dtype=float)
+    mjw._src.smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, x, wp.array(rhs, dtype=float))
+    _assert_eq(x.numpy(), expected, "M \\ y (chain fallback)")
+
   def test_factor_solve_i_coupled_small_block(self):
     """A full small block handles coupling introduced outside rigid-body inertia."""
     mjm, _, m, d = test_data.fixture(
@@ -4291,6 +4414,12 @@ class SmoothTest(parameterized.TestCase):
       _assert_eq(cfrc_ext[w], ref.cfrc_ext, f"cfrc_ext_w{w}")
       _assert_eq(cfrc_int[w], ref.cfrc_int, f"cfrc_int_w{w}")
     self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  def test_branch_kernels_do_not_recompile_shared_module(self):
+    """Their block_dim differs from the rest of smooth.py, so each must have its own module."""
+    for factory in (smooth._kinematics_branch, smooth._comvel_branch, smooth._cacc_branch):
+      for enable_sleep in (False, True):
+        self.assertNotEqual(factory(enable_sleep).module, smooth._subtree_com_world.module)
 
 
 def _capstan_geom_models():

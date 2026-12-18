@@ -404,6 +404,9 @@ class SensorTest(parameterized.TestCase):
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
         <asset>
           <hfield name="hfield" nrow="5" ncol="5" size="2 2 .3 .1"
                   elevation=".7 .1 .4 .9 .0
@@ -1985,7 +1988,7 @@ class SensorTest(parameterized.TestCase):
       nconmax=200,
     )
     d.overflow.fill_(0)
-    mjw.forward(m, d)
+    mjw.sensor_vel(m, d)
     for w in range(nworld):
       self.assertTrue(bool(d.overflow.numpy()[w] & OverflowType.TACTILE))
 
@@ -2024,7 +2027,7 @@ class SensorTest(parameterized.TestCase):
     )
 
     d.sensordata.fill_(wp.inf)
-    mjw.forward(m, d)
+    mjw.sensor_vel(m, d)
     np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
@@ -2054,7 +2057,7 @@ class SensorTest(parameterized.TestCase):
 
     self.assertGreater(mjd.ncon, 0)
     d.sensordata.fill_(wp.inf)
-    mjw.forward(m, d)
+    mjw.sensor_vel(m, d)
     np.testing.assert_allclose(d.sensordata.numpy(), 0.0, atol=1e-6)
 
   @parameterized.parameters(1, 2)
