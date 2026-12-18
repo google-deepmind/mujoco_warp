@@ -1421,6 +1421,369 @@ class RenderTest(parameterized.TestCase):
         rc = mjw.create_render_context(mjm, backend="optix")
     self.assertEqual(rc.backend, "warp")
 
+  @parameterized.product(nworld=(1, 2), override_center=(False, True))
+  @absltest.skipIf("optix" not in _BACKENDS, "warp-optix is not installed")
+  def test_optix_off_origin_scene(self, nworld: int, override_center: bool):
+    """OptiX renders and ray-casts scenes centered far from the origin."""
+    center_attr = 'center="0 0 0" ' if override_center else ""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <statistic {center_attr}extent="1"/>
+        <visual>
+          <headlight active="0"/>
+        </visual>
+        <asset>
+          <mesh name="tet" vertex="0 0 0 0.4 0 0 0 0.4 0 0 0 0.4"/>
+          <hfield name="hf" nrow="2" ncol="2" elevation="0 1 1 0" size="0.3 0.3 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <light pos="50 0 3" directional="true" diffuse="1 1 1"/>
+          <camera pos="50.1 -2.5 0.6" xyaxes="1 0 0 0 0.25 1"/>
+          <geom name="floor" type="plane" pos="50 0 -0.5" size="2 2 0.1" rgba="0.8 0.8 0.8 1"/>
+          <geom name="hf" type="hfield" hfield="hf" pos="49.5 0 -0.3" rgba="0 0 1 1"/>
+          <body pos="50 0 0">
+            <freejoint/>
+            <geom name="ball" size="0.25" rgba="1 0 0 1"/>
+            <geom name="tet" type="mesh" mesh="tet" pos="0.35 0 -0.1" rgba="0 1 0 1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    if not override_center:
+      self.assertGreater(float(mjm.stat.center[0]), 40.0)
+
+    kwargs = dict(nworld=nworld, cam_res=(32, 32), render_rgb=True, render_depth=True, render_seg=True, use_shadows=True)
+    rc = mjw.create_render_context(mjm, backend="optix", **kwargs)
+    self.assertEqual(rc.backend, "optix")
+    rc_warp = mjw.create_render_context(mjm, **kwargs)
+
+    # Render directly after create_render_context to check initial cell placement.
+    outputs = []
+    for ctx in (rc_warp, rc):
+      ctx.rgb_data.fill_(wp.uint32(0xDEADBEEF))
+      ctx.depth_data.fill_(wp.inf)
+      ctx.seg_data.fill_(wp.vec2i(-99, -99))
+      mjw.render(m, d, ctx)
+      outputs.append((_unpack_rgb(ctx.rgb_data.numpy()), ctx.depth_data.numpy().copy(), ctx.seg_data.numpy().copy()))
+    (rgb_warp, depth_warp, seg_warp), (rgb, depth, seg) = outputs
+
+    hf_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "hf")
+    ball_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ball")
+    tet_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "tet")
+    for gid in (hf_id, ball_id, tet_id):
+      self.assertGreater(np.count_nonzero(seg[..., 0] == gid), 0)
+    np.testing.assert_array_equal(seg, seg_warp)
+    np.testing.assert_allclose(depth, depth_warp, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(rgb.astype(int), rgb_warp.astype(int), atol=1)
+
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] += 0.2
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+      for ctx in (rc_warp, rc):
+        mjw.refit_bvh(m, d, ctx)
+        ctx.seg_data.fill_(wp.vec2i(-99, -99))
+        ctx.depth_data.fill_(wp.inf)
+        mjw.render(m, d, ctx)
+      seg_after = rc.seg_data.numpy()
+      np.testing.assert_array_equal(seg_after, rc_warp.seg_data.numpy())
+      np.testing.assert_allclose(rc.depth_data.numpy(), rc_warp.depth_data.numpy(), rtol=1e-4, atol=1e-4)
+      self.assertFalse(np.array_equal(seg_after[0], seg_after[1]))
+
+    # Check rays() hits the off-origin sphere, mesh, and heightfield identically to Warp BVH.
+    pnt = wp.array(np.tile([[[50.0, -2.5, 0.0], [50.45, -2.5, 0.0], [49.4, 0.05, 1.0]]], (nworld, 1, 1)), dtype=wp.vec3)
+    vec = wp.array(np.tile([[[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]], (nworld, 1, 1)), dtype=wp.vec3)
+    ray_outputs = []
+    for ctx in (rc_warp, rc):
+      dist = wp.full((nworld, 3), wp.inf, dtype=float)
+      geomid = wp.full((nworld, 3), -99, dtype=int)
+      normal = wp.full((nworld, 3), wp.vec3(wp.inf), dtype=wp.vec3)
+      mjw.rays(m, d, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(3, -1, dtype=int), dist, geomid, normal, rc=ctx)
+      ray_outputs.append((dist.numpy(), geomid.numpy(), normal.numpy()))
+    (dist_warp, geomid_warp, normal_warp), (dist, geomid, normal) = ray_outputs
+    np.testing.assert_array_equal(geomid[0], [ball_id, tet_id, hf_id])
+    np.testing.assert_array_equal(geomid, geomid_warp)
+    np.testing.assert_allclose(dist, dist_warp, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(normal, normal_warp, rtol=1e-3, atol=1e-3)
+
+    if nworld == 2 and not override_center:
+      self.assertEqual(float(rc.optix.cell_extent.numpy()[0]), rc.optix.extent)
+
+  @parameterized.parameters((1, 50.0), (8, 0.0), (8, 50.0))
+  @absltest.skipIf("optix" not in _BACKENDS, "warp-optix is not installed")
+  def test_optix_dynamic_world_isolation(self, nworld: int, origin_x: float):
+    """Dynamic geoms moving past 2 * extent stay visible in their own world without bleeding."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <statistic extent="1"/>
+        <visual>
+          <headlight active="0"/>
+        </visual>
+        <asset>
+          <mesh name="cube"
+                vertex="-0.15 -0.15 -0.15  0.15 -0.15 -0.15  0.15 0.15 -0.15  -0.15 0.15 -0.15
+                        -0.15 -0.15  0.15  0.15 -0.15  0.15  0.15 0.15  0.15  -0.15 0.15  0.15"/>
+        </asset>
+        <worldbody>
+          <light pos="{origin_x} 0 3" directional="true" diffuse="1 1 1"/>
+          <camera name="home" pos="{origin_x} -2.5 0.3" xyaxes="1 0 0 0 0.15 1"/>
+          <geom name="floor" type="plane" pos="{origin_x} 0 -0.5" size="30 30 0.1" rgba="0.8 0.8 0.8 1"/>
+          <body name="mover" pos="{origin_x} 0 0">
+            <freejoint/>
+            <camera name="follow" pos="0.12 -2.5 0" xyaxes="1 0 0 0 0 1"/>
+            <geom name="ball" size="0.3" rgba="1 0 0 1"/>
+            <geom name="cube" type="mesh" mesh="cube" pos="0.5 0 0" rgba="0 1 0 1"/>
+            <geom name="cap" type="capsule" pos="-0.45 0 0" size="0.08 0.15" rgba="0 0 1 1"/>
+            <geom name="cyl" type="cylinder" pos="0 0.6 0" size="0.08 0.12" rgba="1 1 0 1"/>
+            <geom name="ell" type="ellipsoid" pos="-0.45 0.6 0" size="0.12 0.08 0.06" rgba="0 1 1 1"/>
+            <geom name="box" type="box" pos="0.5 0.6 0" size="0.08 0.08 0.08" rgba="1 0 1 1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    cam_w, cam_h = 32, 32
+    kwargs = dict(
+      nworld=nworld,
+      cam_res=[(cam_w, cam_h), (cam_w, cam_h)],
+      render_rgb=True,
+      render_depth=True,
+      render_seg=True,
+      use_shadows=True,
+    )
+    rc = mjw.create_render_context(mjm, backend="optix", **kwargs)
+    self.assertEqual(rc.backend, "optix")
+    rc_warp = mjw.create_render_context(mjm, **kwargs)
+
+    # Shift by one full initial grid spacing (3 * extent > 2 * extent) into neighbor cells.
+    shift = 3.0 * rc.optix.extent
+    qpos0 = d.qpos.numpy().copy()
+    qpos = qpos0.copy()
+    qpos[0, :3] += [shift, -0.8, 0.0]
+    if nworld == 8:
+      qpos[2, :3] += [0.0, -shift, 0.0]
+      qpos[4, :3] += [0.0, 0.0, -shift + 1.0]
+      qpos[7, :3] += [-shift, -shift, -shift]
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    mjw.camlight(m, d)
+
+    outputs = []
+    for ctx in (rc_warp, rc):
+      mjw.refit_bvh(m, d, ctx)
+      ctx.rgb_data.fill_(wp.uint32(0xDEADBEEF))
+      ctx.depth_data.fill_(wp.inf)
+      ctx.seg_data.fill_(wp.vec2i(-99, -99))
+      mjw.render(m, d, ctx)
+      outputs.append((_unpack_rgb(ctx.rgb_data.numpy()), ctx.depth_data.numpy().copy(), ctx.seg_data.numpy().copy()))
+    (rgb_warp, depth_warp, seg_warp), (rgb, depth, seg) = outputs
+
+    ball_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ball")
+    cube_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "cube")
+    floor_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    seg_cams = seg.reshape(nworld, 2, cam_h * cam_w, 2)[..., 0]
+
+    # World 0's home camera sees no foreign mover, while its follow camera sees its own mover.
+    self.assertTrue(np.all(np.isin(seg_cams[0, 0], (-1, floor_id))))
+    self.assertGreater(np.count_nonzero(seg_cams[0, 1] == ball_id), 0)
+    self.assertGreater(np.count_nonzero(seg_cams[0, 1] == cube_id), 0)
+    if nworld == 8:
+      self.assertGreater(np.count_nonzero(seg_cams[1, 0] == ball_id), 0)
+      self.assertFalse(np.array_equal(seg_cams[0, 0], seg_cams[1, 0]))
+    np.testing.assert_array_equal(seg, seg_warp)
+    np.testing.assert_allclose(depth, depth_warp, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(rgb.astype(int), rgb_warp.astype(int), atol=1)
+
+    # Check rays() across both the home position and world 0's shifted position.
+    pnt = wp.array(
+      np.tile(
+        [[[origin_x, -2.5, 0.0], [origin_x + shift, -2.5, 0.0], [origin_x + shift + 0.5, -2.5, 0.0]]],
+        (nworld, 1, 1),
+      ),
+      dtype=wp.vec3,
+    )
+    vec = wp.array(np.tile([[[0.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]], (nworld, 1, 1)), dtype=wp.vec3)
+    ray_outputs = []
+    for ctx in (rc_warp, rc):
+      dist = wp.full((nworld, 3), wp.inf, dtype=float)
+      geomid = wp.full((nworld, 3), -99, dtype=int)
+      normal = wp.full((nworld, 3), wp.vec3(wp.inf), dtype=wp.vec3)
+      mjw.rays(m, d, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(3, -1, dtype=int), dist, geomid, normal, rc=ctx)
+      ray_outputs.append((dist.numpy(), geomid.numpy(), normal.numpy()))
+    (dist_warp, geomid_warp, normal_warp), (dist, geomid, normal) = ray_outputs
+    np.testing.assert_array_equal(geomid[0], [-1, ball_id, cube_id])
+    np.testing.assert_array_equal(geomid, geomid_warp)
+    np.testing.assert_allclose(dist, dist_warp, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(normal, normal_warp, rtol=1e-3, atol=1e-3)
+
+    # Returning all worlds to qpos0 shrinks the cell extent back to the base extent.
+    if nworld == 8:
+      d.qpos.assign(qpos0)
+      mjw.kinematics(m, d)
+      mjw.camlight(m, d)
+      for ctx in (rc_warp, rc):
+        mjw.refit_bvh(m, d, ctx)
+        ctx.seg_data.fill_(wp.vec2i(-99, -99))
+        mjw.render(m, d, ctx)
+      self.assertEqual(float(rc.optix.cell_extent.numpy()[0]), rc.optix.extent)
+      np.testing.assert_array_equal(rc.seg_data.numpy(), rc_warp.seg_data.numpy())
+
+      # Fully transparent geoms are invisible and must not expand the shared cell extent.
+      geom_rgba = m.geom_rgba.numpy()
+      geom_rgba[:, floor_id + 1 :, 3] = 0.0
+      m.geom_rgba.assign(geom_rgba)
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+      mjw.refit_bvh(m, d, rc)
+      self.assertEqual(float(rc.optix.cell_extent.numpy()[0]), rc.optix.extent)
+
+  @absltest.skipIf("optix" not in _BACKENDS, "warp-optix is not installed")
+  def test_optix_flex_off_origin_and_drift(self):
+    """OptiX centers flexes on stat.center and isolates flexes drifting past 2 * extent."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <statistic extent="1"/>
+        <worldbody>
+          <camera name="home" pos="50 0 2"/>
+          <camera name="shifted" pos="62 0 2"/>
+          <flexcomp name="cloth" count="3 3 1" spacing="0.2 0.2 0.2" pos="50 0 0.5" rgba="0 1 0 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    cam_w, cam_h = 32, 32
+    kwargs = dict(nworld=2, cam_res=[(cam_w, cam_h), (cam_w, cam_h)], render_rgb=False, render_depth=True, render_seg=True)
+    rc = mjw.create_render_context(mjm, backend="optix", **kwargs)
+    self.assertEqual(rc.backend, "optix")
+    rc_warp = mjw.create_render_context(mjm, **kwargs)
+
+    # Shift world 0's cloth by 3 * extent (12) and slightly up, above world 1's old cell.
+    self.assertEqual(float(rc.optix.cell_extent.numpy()[0]), rc.optix.extent)
+    shift = 3.0 * rc.optix.extent
+    self.assertEqual(shift, 12.0)
+    flexvert_xpos = d.flexvert_xpos.numpy()
+    flexvert_xpos[0] += [shift, 0.0, 0.2]
+    d.flexvert_xpos.assign(flexvert_xpos)
+
+    outputs = []
+    for ctx in (rc_warp, rc):
+      mjw.refit_bvh(m, d, ctx)
+      ctx.depth_data.fill_(wp.inf)
+      ctx.seg_data.fill_(wp.vec2i(-99, -99))
+      mjw.render(m, d, ctx)
+      outputs.append((ctx.depth_data.numpy().copy(), ctx.seg_data.numpy().copy()))
+    (depth_warp, seg_warp), (depth, seg) = outputs
+
+    seg_cams = seg.reshape(2, 2, cam_h * cam_w, 2)[..., 1]
+    self.assertEqual(np.count_nonzero(seg_cams[0, 0] == int(mjw.ObjType.FLEX)), 0)
+    self.assertGreater(np.count_nonzero(seg_cams[0, 1] == int(mjw.ObjType.FLEX)), 0)
+    self.assertGreater(np.count_nonzero(seg_cams[1, 0] == int(mjw.ObjType.FLEX)), 0)
+    self.assertEqual(np.count_nonzero(seg_cams[1, 1] == int(mjw.ObjType.FLEX)), 0)
+    np.testing.assert_array_equal(seg, seg_warp)
+    np.testing.assert_allclose(depth, depth_warp, rtol=1e-4, atol=1e-4)
+
+  @absltest.skipIf("optix" not in _BACKENDS, "warp-optix is not installed")
+  def test_optix_nonfinite_and_overflow_extent_ignored(self):
+    """Partial-NaN and float32-overflowing poses, sizes, and flex vertices do not expand or corrupt cells."""
+    # nworld=9 uses an odd grid (3x3x3) so center-plane worlds have zero grid offset (0.0 * inf -> NaN if extent overflows).
+    nworld = 9
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <statistic extent="1"/>
+        <worldbody>
+          <camera pos="0 0 3"/>
+          <geom name="ball" size="0.25" pos="-0.5 0 0" rgba="1 0 0 1"/>
+          <geom name="ell" type="ellipsoid" size="0.25 0.15 0.1" pos="0.5 0 0" rgba="0 0 1 1"/>
+          <flexcomp name="cloth" count="3 3 1" spacing="0.2 0.2 0.2" pos="0 0 0.5" rgba="0 1 0 1"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"geom_size": nworld},
+    )
+    rc = mjw.create_render_context(
+      mjm, nworld=nworld, cam_res=(16, 16), render_rgb=False, render_depth=True, render_seg=True, backend="optix"
+    )
+    self.assertEqual(rc.backend, "optix")
+    self.assertEqual(rc.optix.grid, 3)
+
+    ball_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ball")
+    ell_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "ell")
+    geom_xpos0 = d.geom_xpos.numpy().copy()
+    geom_size0 = m.geom_size.numpy().copy()
+    flexvert_xpos0 = d.flexvert_xpos.numpy().copy()
+    center_world = 4  # (1, 1, 1) in the 3x3x3 grid
+
+    # Partial NaN in geom pose must not slip past fmax and expand cell_extent.
+    geom_xpos = geom_xpos0.copy()
+    geom_xpos[0, ball_id] = [1e6, np.nan, 0.0]
+    d.geom_xpos.assign(geom_xpos)
+    mjw.refit_bvh(m, d, rc)
+    self.assertEqual(float(rc.optix.cell_extent.numpy()[0]), rc.optix.extent)
+    d.geom_xpos.assign(geom_xpos0)
+
+    # Partial NaN in ellipsoid size must not slip past fmax and expand cell_extent.
+    geom_size = geom_size0.copy()
+    geom_size[0, ell_id] = [1e6, np.nan, 0.1]
+    m.geom_size.assign(geom_size)
+    mjw.refit_bvh(m, d, rc)
+    self.assertEqual(float(rc.optix.cell_extent.numpy()[0]), rc.optix.extent)
+    m.geom_size.assign(geom_size0)
+
+    # Finite geom pose above FLT_MAX / (3 * grid) must not overflow 3 * cell_extent or corrupt center-plane worlds.
+    geom_xpos = geom_xpos0.copy()
+    geom_xpos[0, ball_id] = [2e38, 0.0, 0.0]
+    d.geom_xpos.assign(geom_xpos)
+    mjw.refit_bvh(m, d, rc)
+    self.assertEqual(float(rc.optix.cell_extent.numpy()[0]), rc.optix.extent)
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(wp.vec2i(-99, -99))
+    mjw.render(m, d, rc)
+    center_seg = rc.seg_data.numpy()[center_world]
+    center_depth = rc.depth_data.numpy()[center_world]
+    self.assertTrue(np.all(np.isfinite(center_depth)))
+    self.assertGreater(np.count_nonzero(center_seg[..., 0] == ball_id), 0)
+    self.assertGreater(np.count_nonzero(center_seg[..., 0] == ell_id), 0)
+    d.geom_xpos.assign(geom_xpos0)
+
+    # Partial NaN and overflowing finite flex vertices must not expand cell_extent.
+    for bad_vert in ([1e6, np.nan, 0.0], [2e38, 0.0, 0.0]):
+      flexvert_xpos = flexvert_xpos0.copy()
+      flexvert_xpos[0, 0] = bad_vert
+      d.flexvert_xpos.assign(flexvert_xpos)
+      mjw.refit_bvh(m, d, rc)
+      self.assertEqual(float(rc.optix.cell_extent.numpy()[0]), rc.optix.extent)
+    d.flexvert_xpos.assign(flexvert_xpos0)
+    mjw.refit_bvh(m, d, rc)
+    rc.depth_data.fill_(wp.inf)
+    rc.seg_data.fill_(wp.vec2i(-99, -99))
+    mjw.render(m, d, rc)
+    center_seg = rc.seg_data.numpy()[center_world]
+    center_depth = rc.depth_data.numpy()[center_world]
+    self.assertTrue(np.all(np.isfinite(center_depth)))
+    self.assertGreater(np.count_nonzero(center_seg[..., 1] == int(mjw.ObjType.FLEX)), 0)
+
   @parameterized.product(backend=_BACKENDS)
   def test_supersampling_validation(self, backend: str):
     mjm, _, _, _ = test_data.fixture(
