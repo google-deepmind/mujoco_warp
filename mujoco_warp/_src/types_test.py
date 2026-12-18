@@ -303,7 +303,6 @@ class TypesTest(parameterized.TestCase):
       "light_softness",
       "light_texid",
       # CPU-only AL-IPC flex contact parameters.
-      "flex_adhesion",
       "flex_adhesionside",
       "flex_ipc",
     }
@@ -769,6 +768,7 @@ class TypesTest(parameterized.TestCase):
   _UNBATCHED_MJMODEL_FLOAT_FIELDS = frozenset(
     {
       "bvh_aabb",
+      "flex_adhesion",
       "flex_bending",
       "flex_damping",
       "flex_edgedamping",
@@ -919,6 +919,9 @@ class TypesTest(parameterized.TestCase):
       mj_fields.insert(mj_fields.index("nbuffer") + 1, "opt")
       mj_fields.insert(mj_fields.index("nbuffer") + 2, "vis")
       mj_fields.insert(mj_fields.index("nbuffer") + 3, "stat")
+      # TODO(team): remove once mujoco >= 4.1.1 is required.
+      if "flex_adhesion" not in mj_fields:
+        mj_fields.insert(mj_fields.index("flex_activelayers") + 1, "flex_adhesion")
       # TODO(team): remove once mujoco >= 4.1.1 is required.
       if "flexvert_weight0" not in mj_fields:
         mj_fields.insert(mj_fields.index("flex_radius"), "flexvert_weight0")

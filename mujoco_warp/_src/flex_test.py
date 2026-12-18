@@ -11411,6 +11411,217 @@ class FlexRodBendingTest(parameterized.TestCase):
       self.assertFalse(np.allclose(w_dists[0], w_dists[1]))
 
 
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters((1, ConeType.PYRAMIDAL), (2, ConeType.ELLIPTIC))
+  def test_flex_dim0_adhesion_parity(self, nworld, cone):
+    """Test dim=0 contact adhesion parity vs MuJoCo C across self, cross-flex, and geom contacts."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" solver="CG"/>
+        <worldbody>
+          <!-- Sticky plane for vert-only geom-flex contact (equal priority sum) -->
+          <geom name="floor" type="plane" size="10 10 0.1" adhesion="0.1" priority="1"/>
+          <!-- Higher-priority non-stick sphere overrides flex adhesion to 0 -->
+          <geom name="g_ns" type="sphere" size="0.05" pos="1 0 0.05" adhesion="0" priority="3"/>
+
+          <!-- Multi-particle dim=0 probes: v0 plane in-gap, v1 g_ns, v2 c_b, v3 tri -->
+          <flexcomp name="p0" type="direct" dim="0" radius="0.02" mass="0.2"
+                    point="0 0 0.023  1 0.065 0.05  5 0 0.5  6.01 0.02 0.522">
+            <contact selfcollide="none" adhesion="150" gap="0.006" priority="1"/>
+          </flexcomp>
+
+          <!-- Cross-flex dim=0 with different radius (v1 distant to avoid flex_rigid) -->
+          <flexcomp name="c_b" type="direct" dim="0" radius="0.03" mass="0.1"
+                    point="5.042 0 0.5  5.3 0 0.5">
+            <contact selfcollide="none" adhesion="200" priority="1"/>
+          </flexcomp>
+
+          <!-- Adhesive dim=0 self-collision: (0,1) penetrating (dim=3), (2,3) in-gap (dim=1), (4,5) beyond 2*gap -->
+          <flexcomp name="wet_self" type="direct" dim="0" radius="0.02" mass="0.12"
+                    point="2 0 0.5     2.035 0 0.5
+                           2.5 0 0.5   2.544 0 0.5
+                           3.0 0 0.5   3.056 0 0.5">
+            <contact selfcollide="auto" condim="3" gap="0.005" adhesion="250"/>
+          </flexcomp>
+
+          <!-- Dry dim=0 with margin > 0 and gap > 0: (0,1) active within 2*margin, (2,3) excluded in-gap, (4,5) beyond -->
+          <flexcomp name="dry_self" type="direct" dim="0" radius="0.02" mass="0.12"
+                    point="4 0 0.5     4.042 0 0.5
+                           4.5 0 0.5   4.548 0 0.5
+                           4.8 0 0.5   4.856 0 0.5">
+            <contact selfcollide="auto" condim="3" margin="0.002" gap="0.005" adhesion="0"/>
+          </flexcomp>
+
+          <!-- Non-IPC dim=2: only dim=0 contributes; force distributes to triangle vertices -->
+          <flexcomp name="tri" type="direct" dim="2" radius="0.01" mass="0.15"
+                    point="6 -0.1 0.5  6.1 0.1 0.5  5.9 0.1 0.5" element="0 1 2">
+            <contact adhesion="999"/>
+            <edge equality="true"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=256,
+      njmax=1024,
+      overrides={"opt.cone": cone},
+    )
+    self.assertTrue(m.flg_adhesion)
+
+    qpos = d.qpos.numpy().copy()
+    if nworld == 2:
+      qpos[1, 2] -= 0.002  # vary p0[0] plane gap depth in world 1
+      qpos[1, 18 + 6 + 0] += 0.002  # vary wet_self in-gap distance
+    d.qpos.assign(qpos)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    _reset_flex_contacts(d)
+    d.contact.flex.fill_(-1)
+    d.contact.dim.fill_(-1)
+    d.contact.includemargin.fill_(wp.inf)
+    d.contact.adhesion.fill_(wp.inf)
+    d.qfrc_adhesion.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    n = int(d.nacon.numpy()[0])
+    wids = d.contact.worldid.numpy()[:n]
+    geom = d.contact.geom.numpy()[:n]
+    flex = d.contact.flex.numpy()[:n]
+    elem = d.contact.elem.numpy()[:n]
+    vert = d.contact.vert.numpy()[:n]
+    dim = d.contact.dim.numpy()[:n]
+    dist = d.contact.dist.numpy()[:n]
+    includemargin = d.contact.includemargin.numpy()[:n]
+    adh = d.contact.adhesion.numpy()[:n]
+
+    cids = wp.array(np.arange(n, dtype=np.int32), dtype=int)
+    w_forces = wp.empty(n, dtype=wp.spatial_vector)
+    w_forces.fill_(wp.spatial_vector(wp.inf, wp.inf, wp.inf, wp.inf, wp.inf, wp.inf))
+    mjw.contact_force(m, d, cids, False, w_forces)
+    w_forces_np = w_forces.numpy()
+
+    def _norm_key(g0, f0, f1, e0, e1, v1):
+      if f0 >= 0 and f0 == f1 and e0 > e1:
+        e0, e1 = e1, e0
+      return (int(g0), int(f0), int(f1), int(e0), int(e1), int(v1))
+
+    def _key_c(c):
+      return _norm_key(c.geom[0], c.flex[0], c.flex[1], c.elem[0], c.elem[1], c.vert[1])
+
+    def _key_w(i):
+      return _norm_key(geom[i, 0], flex[i, 0], flex[i, 1], elem[i, 0], elem[i, 1], vert[i, 1])
+
+    for w, mjd_w in enumerate(mjds):
+      c_map = {_key_c(mjd_w.contact[i]): i for i in range(mjd_w.ncon)}
+      w_map = {_key_w(i): i for i in range(n) if wids[i] == w}
+      self.assertEqual(set(w_map.keys()), set(c_map.keys()))
+      self.assertEqual(len(c_map), 8)
+      for key, ci in c_map.items():
+        wi = w_map[key]
+        cc = mjd_w.contact[ci]
+        self.assertEqual(int(dim[wi]), int(cc.dim), key)
+        self.assertAlmostEqual(float(dist[wi]), float(cc.dist), delta=1e-4, msg=key)
+        self.assertAlmostEqual(float(includemargin[wi]), float(cc.includemargin), delta=1e-6, msg=key)
+        self.assertAlmostEqual(float(adh[wi]), float(cc.adhesion), delta=1e-5, msg=key)
+        cf = np.zeros(6, dtype=float)
+        mujoco.mj_contactForce(mjm, mjd_w, ci, cf)
+        np.testing.assert_allclose(w_forces_np[wi], cf, atol=2e-3, rtol=2e-3, err_msg=str(key))
+
+    qacc_np = d.qacc.numpy()
+    np.testing.assert_allclose(d.qfrc_adhesion.numpy(), np.stack([md.qfrc_adhesion for md in mjds]), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(qacc_np, np.stack([md.qacc for md in mjds]), atol=5e-2, rtol=2e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc_np[0], qacc_np[1]))
+
+    for _ in range(5):
+      for mjd_w in mjds:
+        mujoco.mj_step(mjm, mjd_w)
+      mjw.step(m, d)
+    np.testing.assert_allclose(d.qpos.numpy(), np.stack([md.qpos for md in mjds]), atol=2e-4, rtol=1e-3)
+    np.testing.assert_allclose(d.qvel.numpy(), np.stack([md.qvel for md in mjds]), atol=2e-3, rtol=2e-3)
+
+    # Verify DeterminismType.ATOMICS on mixed flex model.
+    m.opt.determinism = int(types.DeterminismType.ATOMICS)
+    d.qpos.assign(qpos)
+    d.qvel.zero_()
+    mjw.forward(m, d)
+    ref_qfrc = d.qfrc_adhesion.numpy().copy()
+    d.qfrc_adhesion.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_array_equal(d.qfrc_adhesion.numpy(), ref_qfrc)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  def test_flex_dim0_adhesion_only_and_disable_contact(self):
+    """Test pure dim=0 adhesion fast path, ATOMICS determinism, and DisableBit.CONTACT."""
+    _, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.002" gravity="0 0 -9.81"/>
+        <worldbody>
+          <flexcomp name="pts" type="direct" dim="0" radius="0.02" mass="0.04"
+                    point="0 0 0  0 0 -0.044">
+            <pin id="0"/>
+            <contact selfcollide="auto" gap="0.005" adhesion="200"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=64,
+      njmax=128,
+    )
+    m.opt.determinism = int(types.DeterminismType.ATOMICS)
+    d.qfrc_adhesion.fill_(wp.inf)
+    mjw.forward(m, d)
+    expected = 2.0 * 200.0 * np.pi * 0.02 * 0.02
+    np.testing.assert_allclose(d.qfrc_adhesion.numpy()[0], [0.0, 0.0, expected], atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(d.qfrc_adhesion.numpy()[0], mjd.qfrc_adhesion, atol=1e-4, rtol=1e-4)
+
+    m.opt.disableflags |= int(DisableBit.CONTACT)
+    mjw.forward(m, d)
+    np.testing.assert_array_equal(d.qfrc_adhesion.numpy()[0], np.zeros(3, dtype=np.float32))
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  def test_flex_dim0_adhesion_interp_parity(self):
+    """Test dim=0 contact adhesion force distribution onto an interpolated trilinear 3D flex."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.002" gravity="0 0 -9.81"/>
+        <worldbody>
+          <flexcomp name="block" type="grid" count="2 2 2" spacing="0.1 0.1 0.1"
+                    dim="3" dof="trilinear" cellcount="1 1 1" radius="0.01" mass="0.5"
+                    pos="0 0 0">
+            <elasticity young="1e4" poisson="0.2"/>
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="pts" type="direct" dim="0" radius="0.02" mass="0.04"
+                    point="0.01 -0.02 0.072  0.5 0.5 0.5">
+            <contact selfcollide="none" adhesion="300"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=64,
+      njmax=256,
+    )
+    self.assertGreater(m.nflexnode, 0)
+    self.assertGreater(mjd.ncon, 0)
+    d.qfrc_adhesion.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_allclose(d.qfrc_adhesion.numpy()[0], mjd.qfrc_adhesion, atol=1e-4, rtol=1e-4)
+
+
 if __name__ == "__main__":
   wp.init()
   absltest.main()
