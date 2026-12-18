@@ -40,11 +40,6 @@ MINVAL2 = 1e-30
 MAXVAL = 1e15
 MAXVAL2 = 1e30
 
-# polytope minimal interior distance to origin
-MIN_DIST2 = 1e-10
-MIN_DIST3 = 1e-10
-MIN_DIST4 = 1e-17
-
 # minimal tolerance for EPA
 MIN_EPATOL = 1e-7
 
@@ -98,8 +93,8 @@ class Polytope:
   # 10 bits per each vertex index, while the last significant bits are for
   # invalid and deleted face
   face: wp.array[int]
-  face_pr: wp.array[wp.vec3]
-  face_norm2: wp.array[float]
+  face_normal: wp.array[wp.vec3]
+  face_dist: wp.array[float]
   nface: int
 
   # edges that make up the horizon when adding new vertices to polytope
@@ -261,29 +256,23 @@ def support(geom: Geom, geomtype: int, dir: wp.vec3) -> SupportPoint:
 
 
 @wp.func
-def _attach_face(pt: Polytope, idx: int, v1: int, v2: int, v3: int) -> float:
-  # out of memory, returning 0 will force EPA to return early without contact
-  if pt.nface == pt.face.shape[0]:
-    return 0.0
-
-  # compute witness point v
+def _attach_face(pt: Polytope, idx: int, v1: int, v2: int, v3: int) -> bool:
+  """Attach a face by its outward unit plane; return False if the face has no area."""
+  # Unlike MuJoCo C (origin projection and signed squared distance), store the outward unit normal
+  # and signed distance so normals stay well-defined when the origin lies on a face in float32.
   p1 = pt.vert[2 * v1] - pt.vert[2 * v1 + 1]
   p2 = pt.vert[2 * v2] - pt.vert[2 * v2 + 1]
   p3 = pt.vert[2 * v3] - pt.vert[2 * v3 + 1]
-  r, ret = _project_origin_plane(p3, p2, p1)
-  if ret:
-    return 0.0
+  n = wp.cross(p2 - p1, p3 - p1)
+  norm = wp.norm_l2(n)
+  if norm < MINVAL:
+    return False
+  n = wp.where(wp.dot(n, p1 - pt.center) < 0.0, -n, n) / norm
 
-  # ensure projection points outward from the polytope
-  if wp.dot(r, p1 - pt.center) < 0.0:
-    r = -r
-
-  face = v1 + (v2 << 10) + (v3 << 20)
-  pt.face[idx] = face
-  pt.face_pr[idx] = r
-
-  pt.face_norm2[idx] = wp.dot(r, r)
-  return pt.face_norm2[idx]
+  pt.face[idx] = v1 + (v2 << 10) + (v3 << 20)
+  pt.face_normal[idx] = n
+  pt.face_dist[idx] = wp.dot(n, p1)
+  return True
 
 
 @wp.func
@@ -908,45 +897,6 @@ def _tri_point_intersect(v1: wp.vec3, v2: wp.vec3, v3: wp.vec3, p: wp.vec3) -> b
 
 
 @wp.func
-def _replace_simplex3(pt: Polytope, v1: int, v2: int, v3: int) -> GJKResult:
-  result = GJKResult()
-
-  # reset GJK simplex
-  simplex1 = mat43()
-  simplex1[0] = pt.vert[2 * v1]
-  simplex1[1] = pt.vert[2 * v2]
-  simplex1[2] = pt.vert[2 * v3]
-
-  simplex2 = mat43()
-  simplex2[0] = pt.vert[2 * v1 + 1]
-  simplex2[1] = pt.vert[2 * v2 + 1]
-  simplex2[2] = pt.vert[2 * v3 + 1]
-
-  simplex = mat43()
-  simplex[0] = simplex1[0] - simplex2[0]
-  simplex[1] = simplex1[1] - simplex2[1]
-  simplex[2] = simplex1[2] - simplex2[2]
-
-  simplex_index1 = wp.vec4i()
-  simplex_index1[0] = pt.vert_index[2 * v1]
-  simplex_index1[1] = pt.vert_index[2 * v2]
-  simplex_index1[2] = pt.vert_index[2 * v3]
-
-  simplex_index2 = wp.vec4i()
-  simplex_index2[0] = pt.vert_index[2 * v1 + 1]
-  simplex_index2[1] = pt.vert_index[2 * v2 + 1]
-  simplex_index2[2] = pt.vert_index[2 * v3 + 1]
-
-  result.simplex = simplex
-  result.simplex1 = simplex1
-  result.simplex2 = simplex2
-  result.simplex_index1 = simplex_index1
-  result.simplex_index2 = simplex_index2
-
-  return result
-
-
-@wp.func
 def _rotmat(axis: wp.vec3) -> wp.mat33:
   n = wp.norm_l2(axis)
   u1 = axis[0] / n
@@ -1018,8 +968,9 @@ def _epa_witness(
   v2 = pt.vert[2 * face[1]] - pt.vert[2 * face[1] + 1]
   v3 = pt.vert[2 * face[2]] - pt.vert[2 * face[2] + 1]
 
-  n = pt.face_pr[face_idx]
-  coordinates = _tri_affine_coord(v1, v2, v3, n)
+  n = pt.face_normal[face_idx]
+  dist = pt.face_dist[face_idx]
+  coordinates = _tri_affine_coord(v1, v2, v3, dist * n)
 
   # coplanar faces tie for closest, so the selected face may not contain the witness; extrapolating
   # outside it is inaccurate and unbounded for sliver faces, so use the face the ray along n exits
@@ -1028,17 +979,16 @@ def _epa_witness(
       if i == face_idx:
         continue
       fi = pt.face[i]
-      if _is_face_deleted(fi):
+      # skip deleted faces and faces not facing +n (also works when the origin lies on the face)
+      if _is_face_deleted(fi) or wp.dot(pt.face_normal[i], n) <= 0.0:
         continue
       face_i = _get_face_verts(fi)
       u1 = pt.vert[2 * face_i[0]] - pt.vert[2 * face_i[0] + 1]
       u2 = pt.vert[2 * face_i[1]] - pt.vert[2 * face_i[1] + 1]
       u3 = pt.vert[2 * face_i[2]] - pt.vert[2 * face_i[2] + 1]
-      u2_x_u3 = wp.cross(u2, u3)
-      c = wp.vec3(wp.dot(u2_x_u3, n), wp.dot(wp.cross(u3, u1), n), wp.dot(wp.cross(u1, u2), n))
+      c = wp.vec3(wp.dot(wp.cross(u2, u3), n), wp.dot(wp.cross(u3, u1), n), wp.dot(wp.cross(u1, u2), n))
       s = c[0] + c[1] + c[2]
-      # skip faces parallel to n or hit behind the origin
-      if not _same_sign(wp.dot(u1, u2_x_u3), s):
+      if wp.abs(s) < MINVAL:
         continue
       coord_i = c / s
       if wp.min(coord_i) >= -EPA_WITNESS_TOL:
@@ -1106,7 +1056,7 @@ def _epa_witness(
   x1[1] = v1[1] * l1 + v2[1] * l2 + v3[1] * l3
   x1[2] = v1[2] * l1 + v2[2] * l2 + v3[2] * l3
 
-  return x1, x2, -wp.sqrt(pt.face_norm2[face_idx])
+  return x1, x2, -dist
 
 
 @wp.func
@@ -1123,12 +1073,9 @@ def _polytope2(
   geomtype1: int,
   geomtype2: int,
   use_extrema: bool,
-) -> Tuple[Polytope, GJKResult]:
+) -> Polytope:
   """Create polytope for EPA given a 1-simplex from GJK."""
   diff = simplex[1] - simplex[0]
-
-  # set the polytope center
-  pt.center = 0.5 * (simplex[0] + simplex[1])
 
   # find component with smallest magnitude (so cross product is largest)
   value = FLOAT_MAX
@@ -1162,45 +1109,35 @@ def _polytope2(
   _epa_support(pt, 2, geom1, geom2, geomtype1, geomtype2, d1 / wp.norm_l2(d1), use_extrema)
   _epa_support(pt, 3, geom1, geom2, geomtype1, geomtype2, d2 / wp.norm_l2(d2), use_extrema)
   _epa_support(pt, 4, geom1, geom2, geomtype1, geomtype2, d3 / wp.norm_l2(d3), use_extrema)
-
-  # build hexahedron
-  if _attach_face(pt, 0, 0, 2, 3) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 2, 3)
-
-  if _attach_face(pt, 1, 0, 4, 2) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 4, 2)
-
-  if _attach_face(pt, 2, 0, 3, 4) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 3, 4)
-
-  if _attach_face(pt, 3, 1, 3, 2) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 3, 2)
-
-  if _attach_face(pt, 4, 1, 2, 4) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 2, 4)
-
-  if _attach_face(pt, 5, 1, 4, 3) < MIN_DIST2:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 1, 4, 3)
-
-  # check hexahedron is convex
   v2 = pt.vert[4] - pt.vert[5]
   v3 = pt.vert[6] - pt.vert[7]
   v4 = pt.vert[8] - pt.vert[9]
+
+  # check hexahedron is convex before attaching faces
   if not _ray_triangle(simplex[0], simplex[1], v2, v3, v4):
     pt.status = 1
-    return pt, GJKResult()
+    return pt
+
+  # the vertices' mean is inside the hexahedron, while the segment's midpoint can lie on a face
+  pt.center = 0.2 * (simplex[0] + simplex[1] + v2 + v3 + v4)
+
+  # build hexahedron; reject if any face has no area
+  if not (
+    _attach_face(pt, 0, 0, 2, 3)
+    and _attach_face(pt, 1, 0, 4, 2)
+    and _attach_face(pt, 2, 0, 3, 4)
+    and _attach_face(pt, 3, 1, 3, 2)
+    and _attach_face(pt, 4, 1, 2, 4)
+    and _attach_face(pt, 5, 1, 4, 3)
+  ):
+    pt.status = 1
+    return pt
 
   # set polytope counts
   pt.nvert = 5
   pt.nface = 6
   pt.status = 0
-  return pt, GJKResult()
+  return pt
 
 
 @wp.func
@@ -1254,13 +1191,12 @@ def _polytope3(
   v4 = pt.vert[6] - pt.vert[7]
   v5 = pt.vert[8] - pt.vert[9]
 
-  # check that v4 is not contained in the 2-simplex
-  if _tri_point_intersect(v1, v2, v3, v4):
+  # check that v4 (-n pole) and v5 (+n pole) are not inside or coplanar with the 2-simplex
+  if wp.dot(n, v1 - v4) < MIN_EPATOL or _tri_point_intersect(v1, v2, v3, v4):
     pt.status = 3
     return pt
 
-  # check that v5 is not contained in the 2-simplex
-  if _tri_point_intersect(v1, v2, v3, v5):
+  if wp.dot(n, v5 - v1) < MIN_EPATOL or _tri_point_intersect(v1, v2, v3, v5):
     pt.status = 4
     return pt
 
@@ -1271,22 +1207,22 @@ def _polytope3(
     return pt
 
   # create hexahedron for EPA
-  if _attach_face(pt, 0, 4, 0, 1) < MIN_DIST3:
+  if not _attach_face(pt, 0, 4, 0, 1):
     pt.status = 6
     return pt
-  if _attach_face(pt, 1, 4, 2, 0) < MIN_DIST3:
+  if not _attach_face(pt, 1, 4, 2, 0):
     pt.status = 7
     return pt
-  if _attach_face(pt, 2, 4, 1, 2) < MIN_DIST3:
+  if not _attach_face(pt, 2, 4, 1, 2):
     pt.status = 8
     return pt
-  if _attach_face(pt, 3, 3, 1, 0) < MIN_DIST3:
+  if not _attach_face(pt, 3, 3, 1, 0):
     pt.status = 9
     return pt
-  if _attach_face(pt, 4, 3, 0, 2) < MIN_DIST3:
+  if not _attach_face(pt, 4, 3, 0, 2):
     pt.status = 10
     return pt
-  if _attach_face(pt, 5, 3, 2, 1) < MIN_DIST3:
+  if not _attach_face(pt, 5, 3, 2, 1):
     pt.status = 11
     return pt
 
@@ -1306,7 +1242,7 @@ def _polytope4(
   simplex2: mat43,
   simplex_index1: wp.vec4i,
   simplex_index2: wp.vec4i,
-) -> Tuple[Polytope, GJKResult]:
+) -> Polytope:
   """Create polytope for EPA given a 3-simplex from GJK."""
   # set the polytope center
   pt.center = 0.25 * (simplex[0] + simplex[1] + simplex[2] + simplex[3])
@@ -1329,54 +1265,21 @@ def _polytope4(
   pt.vert_index[6] = simplex_index1[3]
   pt.vert_index[7] = simplex_index2[3]
 
-  dist = wp.vec4()
-  idx = int(0)
-
-  # if the origin is on a face, replace the 3-simplex with a 2-simplex
-  dist[0] = _attach_face(pt, 0, 0, 1, 2)
-  if dist[0] < MIN_DIST4:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 1, 2)
-
-  dist[1] = _attach_face(pt, 1, 0, 3, 1)
-  if dist[1] < MIN_DIST4:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 3, 1)
-  idx = wp.where(dist[0] < dist[1], 0, 1)
-
-  dist[2] = _attach_face(pt, 2, 0, 2, 3)
-  if dist[2] < MIN_DIST4:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 0, 2, 3)
-  idx = wp.where(dist[2] < dist[idx], 2, idx)
-
-  dist[3] = _attach_face(pt, 3, 3, 2, 1)
-  if dist[3] < MIN_DIST4:
-    pt.status = -1
-    return pt, _replace_simplex3(pt, 3, 2, 1)
-  idx = wp.where(dist[3] < dist[idx], 3, idx)
-
-  if not _test_tetra(simplex[0], simplex[1], simplex[2], simplex[3]):
-    if dist[idx] > MINVAL:
-      pt.status = 12
-      return pt, GJKResult()
-
-    # fallback to closest face
-    pt.status = -1
-    if idx == 0:
-      return pt, _replace_simplex3(pt, 0, 1, 2)
-    elif idx == 1:
-      return pt, _replace_simplex3(pt, 0, 3, 1)
-    elif idx == 2:
-      return pt, _replace_simplex3(pt, 0, 2, 3)
-    else:
-      return pt, _replace_simplex3(pt, 3, 2, 1)
+  # build tetrahedron; reject if any face has no area
+  if not (
+    _attach_face(pt, 0, 0, 1, 2)
+    and _attach_face(pt, 1, 0, 3, 1)
+    and _attach_face(pt, 2, 0, 2, 3)
+    and _attach_face(pt, 3, 3, 2, 1)
+  ):
+    pt.status = 12
+    return pt
 
   # set polytope counts
   pt.nvert = 4
   pt.nface = 4
   pt.status = 0
-  return pt, GJKResult()
+  return pt
 
 
 @wp.func
@@ -1428,7 +1331,6 @@ def _epa(
 ) -> Tuple[float, wp.vec3, wp.vec3, int]:
   """Recover penetration data from two geoms in contact given an initial polytope."""
   upper = FLOAT_MAX
-  upper2 = FLOAT_MAX
   idx = int(-1)
   pidx = int(-1)
   epsilon = wp.where(is_discrete, MIN_EPATOL, tolerance)
@@ -1441,38 +1343,33 @@ def _epa(
   for _ in range(epa_iterations):
     pidx = idx
     idx = int(-1)
-    lower2 = float(FLOAT_MAX)
+    lower = float(FLOAT_MAX)
 
-    # find the face closest to the origin (lower bound for penetration depth)
+    # find the face closest to the origin (lower bound for penetration depth); the origin may lie on
+    # or, by rounding, slightly outside a face, which only makes its distance zero or negative
     for i in range(pt.nface):
-      if not _is_invalid_face(pt.face[i]) and pt.face_norm2[i] < lower2:
-        idx = i
-        lower2 = pt.face_norm2[i]
+      if not _is_invalid_face(pt.face[i]):
+        face_dist = pt.face_dist[i]
+        if face_dist < lower:
+          idx = i
+          lower = face_dist
 
     # face not valid, return previous face
-    if lower2 > upper2 or idx < 0:
+    if lower > upper or idx < 0:
       idx = pidx
       break
 
-    # check if lower bound is 0
-    if lower2 <= 0.0:
-      break
-
     # compute support point w from the closest face's normal
-    lower = wp.sqrt(lower2)
     wi = pt.nvert
-    face_pr = pt.face_pr[idx]
-    i1, i2 = _epa_support(pt, wi, geom1, geom2, geomtype1, geomtype2, face_pr / lower, use_extrema)
+    face_normal = pt.face_normal[idx]
+    i1, i2 = _epa_support(pt, wi, geom1, geom2, geomtype1, geomtype2, face_normal, use_extrema)
     w = pt.vert[2 * wi] - pt.vert[2 * wi + 1]
     geom1.index = i1
     geom2.index = i2
     pt.nvert += 1
 
-    # upper bound for kth iteration (dot product before normalizing for better precision)
-    upper_k = wp.dot(face_pr, w) / lower
-    if upper_k < upper:
-      upper = upper_k
-      upper2 = upper * upper
+    # upper bound for kth iteration
+    upper = wp.min(upper, wp.dot(face_normal, w))
 
     if upper - lower < epsilon:
       break
@@ -1509,7 +1406,7 @@ def _epa(
       if _is_face_deleted(pt.face[i]):
         continue
 
-      if wp.dot(pt.face_pr[i], w) - pt.face_norm2[i] > 1e-10:
+      if wp.dot(pt.face_normal[i], w) > pt.face_dist[i]:
         nvalid = wp.where(_is_invalid_face(pt.face[i]), nvalid, nvalid - 1)
         pt.face[i] = _delete_face(pt.face[i])
         face = _get_face_verts(pt.face[i])
@@ -1527,20 +1424,25 @@ def _epa(
           idx = -1
           break
 
+    # allow small numerical slack below lower (matching MuJoCo C) so rounding does not drop faces
+    lower_min = lower - MIN_EPATOL * (1.0 + lower)
+
     # insert w as new vertex and attach faces along the horizon
     for i in range(pt.nhorizon):
-      edge = _get_edge(pt.horizon[i])
-      dist2 = _attach_face(pt, pt.nface, wi, edge[0], edge[1])
-      if dist2 == 0.0:
+      if pt.nface == pt.face.shape[0]:
         idx = -1
         break
+      edge = _get_edge(pt.horizon[i])
+      # skip zero-area faces created when rounding marks a coplanar face visible
+      if not _attach_face(pt, pt.nface, wi, edge[0], edge[1]):
+        continue
 
-      pt.nface += 1
-
-      if dist2 >= lower2 and dist2 <= upper2:
+      face_dist = pt.face_dist[pt.nface]
+      if face_dist <= upper and (lower < 0.0 or face_dist >= lower_min):
         nvalid += 1
       else:
-        pt.face[pt.nface - 1] = _invalidate_face(pt.face[pt.nface - 1])
+        pt.face[pt.nface] = _invalidate_face(pt.face[pt.nface])
+      pt.nface += 1
 
     # no face candidates left
     if nvalid == 0 or idx == -1:
@@ -3045,8 +2947,8 @@ def epa_phase(
   vert: wp.array[wp.vec3],
   vert_index: wp.array[int],
   face: wp.array[int],
-  face_pr: wp.array[wp.vec3],
-  face_norm2: wp.array[float],
+  face_normal: wp.array[wp.vec3],
+  face_dist: wp.array[float],
   horizon: wp.array[int],
   warn_overflow: bool,
   use_extrema: bool,
@@ -3062,12 +2964,12 @@ def epa_phase(
   pt.vert = vert
   pt.vert_index = vert_index
   pt.face = face
-  pt.face_pr = face_pr
-  pt.face_norm2 = face_norm2
+  pt.face_normal = face_normal
+  pt.face_dist = face_dist
   pt.horizon = horizon
 
   if result.dim == 2:
-    pt, new_result = _polytope2(
+    pt = _polytope2(
       pt,
       result.simplex,
       result.simplex1,
@@ -3080,15 +2982,8 @@ def epa_phase(
       geomtype2,
       use_extrema,
     )
-    if pt.status == -1:
-      result.simplex = new_result.simplex
-      result.simplex1 = new_result.simplex1
-      result.simplex2 = new_result.simplex2
-      result.simplex_index1 = new_result.simplex_index1
-      result.simplex_index2 = new_result.simplex_index2
-      result.dim = 3
   elif result.dim == 4:
-    pt, new_result = _polytope4(
+    pt = _polytope4(
       pt,
       result.simplex,
       result.simplex1,
@@ -3096,16 +2991,7 @@ def epa_phase(
       result.simplex_index1,
       result.simplex_index2,
     )
-    if pt.status == -1:
-      result.simplex = new_result.simplex
-      result.simplex1 = new_result.simplex1
-      result.simplex2 = new_result.simplex2
-      result.simplex_index1 = new_result.simplex_index1
-      result.simplex_index2 = new_result.simplex_index2
-      result.dim = 3
-
-  # polytope2 and polytope4 may need to fallback here
-  if result.dim == 3:
+  elif result.dim == 3:
     pt = _polytope3(
       pt,
       result.dist,
@@ -3121,7 +3007,7 @@ def epa_phase(
       use_extrema,
     )
 
-  # origin on boundary (objects are not considered penetrating)
+  # failed to build a valid starting polytope, so there is no depth to recover
   if pt.status:
     return result.dist, 1, result.x1, result.x2, -1
 
@@ -3143,7 +3029,8 @@ def epa_phase(
   if idx == -1:
     return FLOAT_MAX, 0, wp.vec3(), wp.vec3(), -1
 
-  if not supports_multiccd(geomtype1, geomtype2):
+  # multicontact expects penetrating witnesses (x2 - x1 pointing from geom2 to geom1)
+  if dist >= 0.0 or not supports_multiccd(geomtype1, geomtype2):
     idx = -1
 
   return dist, 1, x1, x2, idx
@@ -3165,8 +3052,8 @@ def ccd(
   vert: wp.array[wp.vec3],
   vert_index: wp.array[int],
   face: wp.array[int],
-  face_pr: wp.array[wp.vec3],
-  face_norm2: wp.array[float],
+  face_normal: wp.array[wp.vec3],
+  face_dist: wp.array[float],
   horizon: wp.array[int],
   warn_overflow: bool,
   worldid: int,
@@ -3193,8 +3080,8 @@ def ccd(
     vert,
     vert_index,
     face,
-    face_pr,
-    face_norm2,
+    face_normal,
+    face_dist,
     horizon,
     warn_overflow,
     True,

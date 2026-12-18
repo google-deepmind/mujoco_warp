@@ -1941,6 +1941,8 @@ def _megakernel(
             improvement_out,
             alpha_out,
             search_unchanged_out,
+            # the gradient is grad_scale times the stored one while the states hold
+            problems.grad_scale,
           )
           tile_sync()
 
@@ -3832,6 +3834,8 @@ def _large_linesearch(ls_iterations: int, warn_overflow: int, cone: int):
       improvement_out,
       alpha_out,
       search_unchanged_out,
+      # the gradient is grad_scale times the stored one while the states hold
+      problems.grad_scale,
     )
 
   return kernel
