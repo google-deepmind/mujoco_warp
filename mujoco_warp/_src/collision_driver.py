@@ -1639,7 +1639,8 @@ def collision(
   The results are used to populate the `d.contact` array, and the total number of contacts
   is stored in `d.nacon`.  If `d.nacon` is larger than `d.naconmax` then an overflow has
   occurred and the remaining contacts will be skipped.  If this happens, raise the `nconmax`
-  parameter in `io.make_data` or `io.put_data`.
+  parameter in `io.make_data` or `io.put_data`.  The peak `naccdmax`-scale CCD buffer demand is
+  stored in `d.nccd` for sizing `nccdmax` or `naccdmax` (`1` for speculative multicontact).
 
   This function will do nothing except zero out arrays if collision detection is disabled
   via `m.opt.disableflags` or if `d.nacon` is 0.
@@ -1661,6 +1662,7 @@ def collision(
 
   if d.naconmax == 0 or m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT):
     d.nacon.zero_()
+    d.nccd.zero_()
     return
 
   ctx_created = ctx is None
@@ -1677,6 +1679,7 @@ def collision(
   else:
     d.ncollision.zero_()
     d.nacon.zero_()
+    d.nccd.zero_()
     d_col = d
     if m.nflex > 0:
       d.contact.flex.fill_(wp.vec2i(-1, -1))

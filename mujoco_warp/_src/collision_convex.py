@@ -28,6 +28,7 @@ from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import geom_collision_pair_from_types
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import multiccd_scratch_dims
+from mujoco_warp._src.collision_core import reduce_max_nccd
 from mujoco_warp._src.collision_core import sap_binary_search
 from mujoco_warp._src.collision_core import write_contact
 from mujoco_warp._src.collision_gjk import GJKResult
@@ -267,7 +268,7 @@ def ccd_hfield_kernel_builder(
     epa_face_normal_in: wp.array2d[wp.vec3],
     epa_face_dist_in: wp.array2d[float],
     epa_horizon_in: wp.array2d[int],
-    nccd_in: wp.array[int],
+    ccd_count_in: wp.array[int],
     # Data out:
     contact_dist_out: wp.array[float],
     contact_pos_out: wp.array[wp.vec3],
@@ -337,7 +338,7 @@ def ccd_hfield_kernel_builder(
     if no_hf_collision:
       return
 
-    ccdid = wp.atomic_add(nccd_in, wp.static(geomgeomid), 1)  # kernel_analyzer: ignore[atomic]
+    ccdid = wp.atomic_add(ccd_count_in, wp.static(geomgeomid), 1)  # kernel_analyzer: ignore[atomic]
     if ccdid >= naccdmax_in:
       if wp.static(bool(warn_overflow & OverflowType.CCD)):
         wp.printf(
@@ -1051,7 +1052,7 @@ def _ccd_contact_evaluator(
     geom2: Geom,
     geoms: wp.vec2i,
     worldid: int,
-    nccd_in: wp.array[int],
+    ccd_count_in: wp.array[int],
     margin: float,
     gap: float,
     pairid: wp.vec2i,
@@ -1104,7 +1105,7 @@ def _ccd_contact_evaluator(
     multiccd_idx = int(-1)
 
     if needs_epa:
-      ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
+      ccdid = wp.atomic_add(ccd_count_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
       if ccdid >= naccdmax_in:
         report_ccd_overflow(naccdmax_in, worldid, overflow_out)
         return
@@ -1147,7 +1148,7 @@ def _ccd_contact_evaluator(
 
     if wp.static(_pair_uses_multiccd(geomtype1, geomtype2, use_multiccd)):
       if not needs_epa and dist < 0.0 and gjk_result.dim > 0:
-        ccdid = wp.atomic_add(nccd_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
+        ccdid = wp.atomic_add(ccd_count_in, wp.static(nccd_counter_slot), 1)  # kernel_analyzer: ignore[atomic]
         if ccdid >= naccdmax_in:
           report_ccd_overflow(naccdmax_in, worldid, overflow_out)
           return
@@ -1346,7 +1347,7 @@ def ccd_kernel_builder(
     multiccd_endvert_in: wp.array2d[wp.vec3],
     multiccd_face1_in: wp.array2d[wp.vec3],
     multiccd_face2_in: wp.array2d[wp.vec3],
-    nccd_in: wp.array[int],
+    ccd_count_in: wp.array[int],
     packed_candidate_indices_in: wp.array[int],
     bucket_offsets_in: wp.array[int],
     bucket_block_offsets_in: wp.array[int],
@@ -1483,7 +1484,7 @@ def ccd_kernel_builder(
             geom2,
             geoms,
             worldid,
-            nccd_in,
+            ccd_count_in,
             margin,
             gap,
             pairid,
@@ -2816,11 +2817,13 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
     ctx.nccd.zero_()
 
   # Launch heightfield collision kernels (no multiccd args, 74 args total)
+  has_hfield = False
   for geom_pair in collision_table:
     g1 = geom_pair[0].value
     g2 = geom_pair[1].value
     count, geomgeomid = _pair_count(m, g1, g2)
     if (g1 == GeomType.HFIELD or g2 == GeomType.HFIELD) and count:
+      has_hfield = True
       wp.launch(
         ccd_hfield_kernel_builder(g1, g2, m.opt.ccd_iterations, epa_iterations, geomgeomid, int(m.opt.warn_overflow)),
         dim=d.naconmax,
@@ -2910,6 +2913,8 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         ],
       )
 
+  if has_hfield and (not convex_types or use_split):
+    wp.launch(reduce_max_nccd, dim=1, inputs=[ctx.nccd], outputs=[d.nccd])
   if not convex_types:
     return
 
@@ -3164,6 +3169,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         d.overflow,
       ],
     )
+    wp.launch(reduce_max_nccd, dim=1, inputs=[ctx.nepa], outputs=[d.nccd])
     return
 
   # 1-stage fused path: single packed launch when use_packed, else direct per-pair-type launch
@@ -3287,3 +3293,4 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         d.overflow,
       ],
     )
+  wp.launch(reduce_max_nccd, dim=1, inputs=[ctx.nccd], outputs=[d.nccd])

@@ -925,6 +925,12 @@ class ContinuousCollisionTest(parameterized.TestCase):
       self.assertEqual(int(ws.ncand.numpy()[1]), 0)
       self.assertEqual(int(d.overflow.numpy()[1]), 0)
 
+  def test_record_ipc_nccd_saturation(self):
+    """Verifies _record_ipc_nccd saturates scaled counts at int32 max."""
+    nccd = wp.zeros(1, dtype=int)
+    wp.launch(cc._record_ipc_nccd, dim=1, inputs=[wp.array([1073741824, 0], dtype=int)], outputs=[nccd])
+    self.assertEqual(int(nccd.numpy()[0]), 2147483647)
+
   @parameterized.parameters(1, 2)
   def test_multi_instance_mesh_features_and_overflow(self, nworld):
     """Verifies per-geom-instance mesh feature capacity and overflow reporting."""

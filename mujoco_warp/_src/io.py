@@ -4727,6 +4727,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     flexvert_lambda_out: wp.array2d[float],
     flexvert_conage_out: wp.array2d[int],
     nacon_out: wp.array[int],
+    nccd_out: wp.array[int],
     overflow_out: wp.array[int],
   ):
     worldid = wp.tid()
@@ -4738,6 +4739,15 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
     solver_niter_out[worldid] = 0
     if worldid == 0:
       nacon_out[0] = 0
+      # Zero shared nccd only when all worlds reset (including all-True masks and full keyframes).
+      all_reset = bool(True)
+      if wp.static(reset is not None):
+        for w in range(1, nworld_in):
+          if not reset_in[w]:
+            all_reset = False
+            break
+      if all_reset:
+        nccd_out[0] = 0
     ne_out[worldid] = 0
     nf_out[worldid] = 0
     nl_out[worldid] = 0
@@ -5091,6 +5101,7 @@ def reset_data(m: types.Model, d: types.Data, reset: Optional[wp.array] = None):
       d.flexvert_lambda,
       d.flexvert_conage,
       d.nacon,
+      d.nccd,
       d.overflow,
     ],
   )

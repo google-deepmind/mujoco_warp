@@ -70,6 +70,7 @@ _SPEC_NFAST = 0
 _SPEC_ANY_HIT = 1
 _SPEC_NACON_START = 2
 _SPEC_NACON_DISCRETE = 3
+_SPEC_USED_CCD = 4
 
 # Per-pair state values in CollisionContext.spec_pair_state
 _PAIR_PENDING = 0
@@ -92,7 +93,7 @@ def prepare_speculative_context(
   ctx.spec_pair_table = wp.full(table_size, -1, dtype=int)
   ctx.spec_fast_cid = wp.empty(d.naconmax, dtype=int)
   ctx.spec_pair_state = wp.empty(d.naconmax, dtype=int)
-  ctx.spec_state = wp.zeros(4, dtype=int)
+  ctx.spec_state = wp.zeros(5, dtype=int)
 
   # Ensure multicontact scratch arrays cover both discrete convex and speculative pair types
   npolygonmax, nmeshdegmax = multiccd_scratch_dims(m, convex_pairs, speculative=True)
@@ -717,6 +718,7 @@ def _init_speculative_pass(
   spec_state_out[_SPEC_NFAST] = 0
   spec_state_out[_SPEC_ANY_HIT] = 0
   spec_state_out[_SPEC_NACON_DISCRETE] = wp.min(nacon_in[0], naconmax_in)
+  spec_state_out[_SPEC_USED_CCD] = 0
   if reset_start_in != 0:
     spec_state_out[_SPEC_NACON_START] = 0
 
@@ -1122,6 +1124,8 @@ def _speculative_narrowphase(
         if supports_multiccd(type1, type2):
           do_multiccd = True if wp.static(use_multiccd) else ((type1 == GeomType.PLANE) or (type2 == GeomType.PLANE))
           if do_multiccd and multiccd_polygon_in.shape[1] > 0 and multiccd_n1_in.shape[1] > 0:
+            # Record multicontact CCD scratch demand (per-thread row reuse needs naccdmax >= 1)
+            spec_state_out[_SPEC_USED_CCD] = 1
             # Reuse one L2-hot scratch row per thread across grid-stride iterations
             nccd_slot = wp.tid()
             if nccd_slot < naccdmax_in:
@@ -1380,13 +1384,18 @@ def _clear_replaced_gap_contacts(
 def _clear_spec_pair_table(
   # In:
   spec_state_in: wp.array[int],
+  # Data out:
+  nccd_out: wp.array[int],
   # Out:
   spec_pair_table_out: wp.array[int],
 ):
-  """Reset open-addressed fast pair table entries to -1 when fast pairs were inserted."""
+  """Reset fast pair table entries and fold speculative CCD usage into nccd."""
   if spec_state_in[_SPEC_NFAST] == 0:
     return
-  spec_pair_table_out[wp.tid()] = -1
+  tid = wp.tid()
+  if tid == 0 and spec_state_in[_SPEC_USED_CCD] != 0:
+    nccd_out[0] = wp.max(nccd_out[0], 1)
+  spec_pair_table_out[tid] = -1
 
 
 @event_scope
@@ -1610,5 +1619,5 @@ def speculative_narrowphase(m: Model, d: Data, ctx: CollisionContext, incrementa
     _clear_spec_pair_table,
     dim=ctx.spec_pair_table.shape[0],
     inputs=[ctx.spec_state],
-    outputs=[ctx.spec_pair_table],
+    outputs=[d.nccd, ctx.spec_pair_table],
   )

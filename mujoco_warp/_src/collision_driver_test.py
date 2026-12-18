@@ -30,6 +30,7 @@ from mujoco_warp import GeomType
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_convex
 from mujoco_warp._src import collision_sdf
+from mujoco_warp._src import sleep
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
@@ -890,6 +891,402 @@ class CollisionTest(parameterized.TestCase):
     d.nacon.fill_(-1)
     mjw.collision(m, d)
     self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
+
+  @staticmethod
+  def _run_nccd(m, d, fn=mjw.collision, capture: bool = False, **kwargs) -> int:
+    # Use a large positive sentinel so max-reductions cannot mask a missing zero_().
+    d.nccd.fill_(2**30)
+    if capture:
+      with wp.ScopedCapture() as cap:
+        fn(m, d, **kwargs)
+      wp.capture_launch(cap.graph)
+    else:
+      fn(m, d, **kwargs)
+    return int(d.nccd.numpy()[0])
+
+  def test_nccd_init_and_reset(self):
+    """Tests d.nccd shape and zeroing on init, resets, disabled collision, and zero capacity."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom size="0.1"/>
+        </worldbody>
+        <keyframe>
+          <key/>
+        </keyframe>
+      </mujoco>
+      """
+    )
+    d_put = mjw.put_data(mjm, mjd, nworld=2)
+    for data in (d, mjw.make_data(mjm, nworld=2), d_put):
+      self.assertEqual(data.nccd.shape, (1,))
+      self.assertEqual(int(data.nccd.numpy()[0]), 0)
+
+    # Zero contact capacity and run_collision_detection=False both zero d.nccd.
+    self.assertEqual(self._run_nccd(m, mjw.make_data(mjm, naconmax=0)), 0)
+    m.opt.run_collision_detection = False
+    self.assertEqual(self._run_nccd(m, d, fn=mjw.forward), 0)
+
+    # Partial resets preserve shared d.nccd; full resets (None, all-True, full keyframe) zero it.
+    for mask, expected in ((None, 0), ([True, False], 2**30), ([False, True], 2**30), ([True, True], 0)):
+      reset = None if mask is None else wp.array(mask, dtype=bool)
+      self.assertEqual(self._run_nccd(m, d_put, fn=mjw.reset_data, reset=reset), expected)
+    self.assertEqual(self._run_nccd(m, d_put, fn=mjw.reset_data_keyframe, key=0), 0)
+
+  @parameterized.parameters(1, 2)
+  def test_nccd_rigid_pairs(self, nworld):
+    """Tests d.nccd peak across rigid/hfield pairs, NATIVECCD disable, and CCD overflow."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="tet" vertex="0 0 0 1 0 0 0 1 0 0 0 1"/>
+          <hfield name="hf" nrow="2" ncol="2" size="1 1 0.5 0.1"/>
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <body pos="0 0 0.8">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <body pos="0 0 -0.8">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <body pos="5 0 0">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <body pos="5 0 0.2">
+            <freejoint/>
+            <geom type="mesh" mesh="tet"/>
+          </body>
+          <geom type="hfield" hfield="hf" pos="10 0 0"/>
+          <body pos="10 0 0.05">
+            <freejoint/>
+            <geom size="0.2"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    if nworld == 2:
+      # Move second box away in world 1: box-box=3, box-mesh=2, hfield-sphere=2.
+      qpos = d.qpos.numpy()
+      qpos[1, 9] = 10.0
+      d.qpos.assign(qpos)
+      mjw.kinematics(m, d)
+
+    # Box-box dominates (2 for nworld=1, 3 for nworld=2).
+    self.assertEqual(self._run_nccd(m, d), 2 if nworld == 1 else 3)
+
+    # Disabling NATIVECCD switches box-box to primitive, dropping peak to box-mesh/hfield (nworld).
+    m.opt.disableflags |= DisableBit.NATIVECCD
+    self.assertEqual(self._run_nccd(m, d), nworld)
+    m.opt.disableflags &= ~DisableBit.NATIVECCD
+
+    # Overflowing naccdmax=1 still records full uncapped peak and flags OverflowType.CCD.
+    m.opt.warn_overflow &= ~mjw.OverflowType.CCD
+    d_ovf = mjw.make_data(mjm, nworld=nworld, naccdmax=1)
+    mjw.kinematics(m, d_ovf)
+    self.assertEqual(self._run_nccd(m, d_ovf), 2 * nworld)
+    self.assertTrue(np.any(d_ovf.overflow.numpy() & mjw.OverflowType.CCD))
+
+  def test_nccd_hfield_and_split(self):
+    """Tests d.nccd for mixed hfield and 2-stage split convex CCD."""
+    _, _, m, d = test_data.fixture(
+      xml=self._ccd_xml(
+        """
+          <geom type="box" size=".2 .2 .2"/>
+          <body pos="-.38 0 0">
+            <freejoint/>
+            <geom type="mesh" mesh="hull"/>
+          </body>
+          <body pos=".42 0 0">
+            <freejoint/>
+            <geom type="box" size=".2 .2 .2" margin=".05"/>
+          </body>
+          <geom type="hfield" hfield="hf" pos="10 0 0"/>
+          <body pos="9.6 0 .05">
+            <freejoint/>
+            <geom size=".15"/>
+          </body>
+          <body pos="10 0 .05">
+            <freejoint/>
+            <geom size=".15"/>
+          </body>
+          <body pos="10.4 0 .05">
+            <freejoint/>
+            <geom size=".15"/>
+          </body>
+        """,
+        include_hull=True,
+        extra_assets='          <hfield name="hf" nrow="2" ncol="2" size="1 1 .5 .1"/>',
+      ),
+      nconmax=128,
+    )
+    ctx = prepare_collision_context(m, d)
+    self._assert_ccd_ctx(ctx, packed=True, split=True)
+
+    # Hfield-sphere=3 dominates 2-stage split (box-mesh + box-box = 2).
+    self.assertEqual(self._run_nccd(m, d, ctx=ctx), 3)
+
+    # Move spheres off hfield so 2-stage split count (2) dominates.
+    qpos = d.qpos.numpy()
+    qpos[0, [16, 23, 30]] = 5.0
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    self.assertEqual(self._run_nccd(m, d, ctx=ctx), 2)
+
+    # Toggling NATIVECCD on the reused ctx flips split off and leaves only box-mesh (1).
+    m.opt.disableflags |= DisableBit.NATIVECCD
+    self.assertEqual(self._run_nccd(m, d, ctx=ctx), 1)
+
+  def test_nccd_speculative(self):
+    """Tests speculative multicontact updates to d.nccd."""
+    # Box-plane multicontact needs naccdmax >= 1; sphere-plane hits must not bump d.nccd.
+    mjm, _, m_sp, d_sp = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep="0.02">
+          <flag speculative="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.55">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1"/>
+          </body>
+          <body pos="2 0 0.55">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    qvel_sphere = d_sp.qvel.numpy()
+    qvel_sphere[0, 8] = -30.0
+    d_sp.qvel.assign(qvel_sphere)
+    self.assertEqual(self._run_nccd(m_sp, d_sp, fn=mjw.step), 0)
+    self.assertGreater(int(d_sp.nacon.numpy()[0]), 0)
+
+    # Exercise speculative nccd update under CUDA graph capture.
+    d_sp_box = mjw.make_data(mjm, nconmax=16)
+    qvel_box = d_sp_box.qvel.numpy().copy()
+    qvel_box[0, 2] = -30.0
+    d_sp_box.qvel.assign(qvel_box)
+    self.assertEqual(self._run_nccd(m_sp, d_sp_box, fn=mjw.step, capture=True), 1)
+
+    # Plane multicontact still runs and flags overflow at naccdmax=0 when MULTICCD is disabled.
+    m_sp.opt.disableflags |= DisableBit.MULTICCD
+    m_sp.opt.warn_overflow &= ~mjw.OverflowType.CCD
+    d_sp0 = mjw.make_data(mjm, nconmax=16, naccdmax=0)
+    d_sp0.qvel.assign(qvel_box)
+    self.assertEqual(self._run_nccd(m_sp, d_sp0, fn=mjw.step), 1)
+    self.assertTrue(np.any(d_sp0.overflow.numpy() & mjw.OverflowType.CCD))
+
+  @parameterized.product(graph_conditional=(True, False), asleep_trees=((1, 2, 3), (0, 1)))
+  def test_nccd_sleep(self, graph_conditional, asleep_trees):
+    """Tests d.nccd preserves max(pass1, pass2) for both pass1 < pass2 and pass1 > pass2."""
+    # (1, 2, 3) asleep gives pass counts 1 then 2; (0, 1) asleep gives 2 then 1.
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body pos="0 0 0.8">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <body pos="0.8 0 -0.8">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <body pos="-0.8 0 -0.8">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    m.opt.graph_conditional = graph_conditional
+    tree_asleep = d.tree_asleep.numpy()
+    for t in asleep_trees:
+      tree_asleep[0, t] = t
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    nccd_val = self._run_nccd(m, d, fn=mjw.forward, capture=graph_conditional)
+    self.assertEqual(d.tree_awake.numpy()[0, 1], 1)
+    self.assertEqual(nccd_val, 2)
+
+  @parameterized.named_parameters(
+    (
+      "flex_flex",
+      """
+      <mujoco>
+        <worldbody>
+          <flexcomp name="f1" dim="3" count="2 2 2" spacing="0.15 0.15 0.15" pos="0 0 0.05" radius="0.05">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="f2" dim="3" count="2 2 2" spacing="0.15 0.15 0.15" pos="0 0 0.08" radius="0.05">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      True,
+    ),
+    (
+      # Collinear triangle 0 1 2 hits the 2D-2D CCD fallback; non-degenerate pairs are analytic.
+      "flex_self",
+      """
+      <mujoco>
+        <worldbody>
+          <flexcomp name="f_self" type="direct"
+                    point="0 0 0  0.1 0 0.02  0.05 0 0.01  -0.05 -0.05 -0.004  0.1 -0.05 -0.004  0.05 0.05 -0.004"
+                    element="0 1 2  3 4 5"/>
+        </worldbody>
+      </mujoco>
+      """,
+      True,
+    ),
+    (
+      "flex_2d_analytic",
+      """
+      <mujoco>
+        <worldbody>
+          <flexcomp name="f1" count="3 3 1" spacing="0.15 0.15 0.15" pos="0 0 0.05" radius="0.05">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <flexcomp name="f2" count="3 3 1" spacing="0.15 0.15 0.15" pos="0 0 0.08" radius="0.05">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      False,
+    ),
+    (
+      "flex_geom",
+      """
+      <mujoco>
+        <worldbody>
+          <geom type="ellipsoid" size="0.3 0.3 0.2" pos="0.2 0.2 -0.1"/>
+          <flexcomp name="f_ell" count="3 3 1" spacing="0.15 0.15 0.15" pos="0.2 0.2 0.05" radius="0.05">
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      True,
+    ),
+  )
+  def test_nccd_flex(self, xml, expect_ccd):
+    """Tests exact d.nccd and overflow for flex-flex, flex-self, analytic 2D flex, and flex-geom."""
+    mjm, _, m, d = test_data.fixture(xml=xml)
+    nccd_full = self._run_nccd(m, d)
+    if expect_ccd:
+      self.assertGreater(nccd_full, 0)
+    else:
+      self.assertEqual(nccd_full, 0)
+      self.assertGreater(int(d.nacon.numpy()[0]), 0)
+
+    m.opt.warn_overflow &= ~mjw.OverflowType.CCD
+    d_ovf = mjw.make_data(mjm, naccdmax=0)
+    mjw.kinematics(m, d_ovf)
+    mjw.flex(m, d_ovf)
+    self.assertEqual(self._run_nccd(m, d_ovf), nccd_full)
+    self.assertEqual(bool(np.any(d_ovf.overflow.numpy() & mjw.OverflowType.CCD)), expect_ccd)
+
+  @parameterized.named_parameters(
+    ("stage0_peak", 2, 10.0, 1),
+    ("mid_stage_peak", 8, -30.0, 2),
+    ("stage3_peak", 8, -5.0, 2),
+  )
+  def test_nccd_rk4(self, vel_dof, vel_val, expected_nccd):
+    """Tests that RK4 step() preserves peak d.nccd across stage 0 and stages 1-3."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="RK4" timestep="0.1" gravity="0 0 0"/>
+        <worldbody>
+          <geom type="box" size="0.5 0.5 0.5"/>
+          <body pos="0 0 0.99">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <geom type="box" size="0.5 0.5 0.5" pos="5 0 0"/>
+          <body pos="5 0 1.4">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    qvel = d.qvel.numpy()
+    qvel[0, vel_dof] = vel_val
+    d.qvel.assign(qvel)
+    self.assertEqual(self._run_nccd(m, d, fn=mjw.step), expected_nccd)
+
+  @parameterized.parameters((1, False), (2, True))
+  def test_nccd_ipc(self, nworld, selfcollide):
+    """Tests IPC candidate peak tracking, overflow, and mixed rigid+IPC preservation."""
+    contact_tag = "" if selfcollide else '<contact selfcollide="none"/>'
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="discrete" solver="CG">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <geom type="box" size="0.5 0.5 0.5" pos="5 0 0.5"/>
+          <body pos="5 0 1.3">
+            <freejoint/>
+            <geom type="box" size="0.5 0.5 0.5"/>
+          </body>
+          <flexcomp name="cloth" count="3 3 1" spacing="0.05 0.05 1" mass="0.05" pos="0 0 0.006">
+            {contact_tag}
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 9::3] += 0.5
+      d.qpos.assign(qpos)
+    d_ovf = mjw.make_data(mjm, nworld=nworld, nconmax=16, naccdmax=nworld)
+    wp.copy(d_ovf.qpos, d.qpos)
+
+    # All 9 cloth vertices in world 0 are plane candidates; peak is scaled by nworld (not summed).
+    self.assertEqual(self._run_nccd(m, d, fn=mjw.step), 9 * nworld)
+
+    # Lifting cloth away preserves rigid box-box count (nworld).
+    qpos = d.qpos.numpy()
+    qpos[:, 9::3] += 0.5
+    d.qpos.assign(qpos)
+    self.assertEqual(self._run_nccd(m, d, fn=mjw.step), nworld)
+
+    # Overflowing IPC candidate buffer (max_cand = 1) still records full scaled count.
+    m.opt.warn_overflow &= ~mjw.OverflowType.BROADPHASE
+    self.assertGreaterEqual(self._run_nccd(m, d_ovf, fn=mjw.step), 9 * nworld)
+    self.assertTrue(np.any(d_ovf.overflow.numpy() & mjw.OverflowType.BROADPHASE))
 
   @parameterized.parameters(_SDF_SDF.keys())
   def test_sdf_collision(self, fixture):
@@ -2616,9 +3013,11 @@ class CollisionTest(parameterized.TestCase):
     )
 
     mujoco.mj_collision(mjm, mjd)
-    mjw.collision(m, d)
+    nccd = self._run_nccd(m, d)
 
     self.assertEqual(d.nacon.numpy()[0], mjd.ncon)
+    if constraint or contact:
+      self.assertEqual(nccd, 0)
 
   def test_hfield_maxconpair(self):
     _XML = """
@@ -2641,7 +3040,7 @@ class CollisionTest(parameterized.TestCase):
 
     _, _, m, d = test_data.fixture(xml=_XML, keyframe=0)
 
-    mjw.collision(m, d)
+    self.assertEqual(self._run_nccd(m, d), 1)
 
     np.testing.assert_equal(d.nacon.numpy()[0], 4)
     self.assertTrue(d.overflow.numpy()[0] & types.OverflowType.HFIELD)
@@ -4260,6 +4659,7 @@ class CollisionTest(parameterized.TestCase):
   @staticmethod
   def _clear_contacts(d):
     d.nacon.fill_(-1)
+    d.nccd.fill_(2**30)
     d.contact.dist.fill_(wp.inf)
     d.contact.pos.fill_(wp.inf)
     d.contact.frame.fill_(wp.inf)
@@ -4403,6 +4803,7 @@ class CollisionTest(parameterized.TestCase):
     first = self._run_warp_collision(m, d, ctx, near_qpos)
     self.assertGreater(first[0], 0)
     self.assertFalse(np.any(d.overflow.numpy()))
+    self.assertEqual(int(d.nccd.numpy()[0]), 2 * nworld)
     if is_split:
       # box-mesh (EPA) + box-box (shallow multiccd) enqueue; sphere-mesh writes in Stage 1.
       self.assertEqual(int(ctx.nepa.numpy()[0]), 2 * nworld)
@@ -4418,10 +4819,12 @@ class CollisionTest(parameterized.TestCase):
 
     far = self._run_warp_collision(m, d, ctx, far_qpos)
     self.assertEqual(far[0], 0)
+    self.assertEqual(int(d.nccd.numpy()[0]), 0)
     self.assertFalse(np.any(d.overflow.numpy()))
 
     replayed = self._run_warp_collision(m, d, ctx, near_qpos)
     self.assertEqual(replayed[0], first[0])
+    self.assertEqual(int(d.nccd.numpy()[0]), 2 * nworld)
     self.assertFalse(np.any(d.overflow.numpy()))
     for idx in (1, 2):
       np.testing.assert_array_equal(replayed[idx], first[idx])
@@ -4437,6 +4840,7 @@ class CollisionTest(parameterized.TestCase):
     self._clear_contacts(d)
     wp.capture_launch(capture.graph)
     self.assertEqual(int(d.nacon.numpy()[0]), 0)
+    self.assertEqual(int(d.nccd.numpy()[0]), 0)
     self.assertFalse(np.any(d.overflow.numpy()))
 
     d.qpos.assign(near_qpos)
@@ -4444,6 +4848,7 @@ class CollisionTest(parameterized.TestCase):
     wp.capture_launch(capture.graph)
     captured = self._read_sorted_contacts(d)
     self.assertEqual(captured[0], first[0])
+    self.assertEqual(int(d.nccd.numpy()[0]), 2 * nworld)
     self.assertFalse(np.any(d.overflow.numpy()))
     for idx in (1, 2):
       np.testing.assert_array_equal(captured[idx], first[idx])
@@ -4460,6 +4865,7 @@ class CollisionTest(parameterized.TestCase):
     self._assert_ccd_ctx(ctx, packed=True, split=is_split)
     contacts = self._run_warp_collision(m, d, ctx)
     self.assertTrue(np.any(d.overflow.numpy() & int(mjw.OverflowType.CCD)))
+    self.assertEqual(int(d.nccd.numpy()[0]), 4)
     if naccdmax == 0:
       # Stage 1 direct sphere-mesh contacts still write even when Stage 2 / EPA overflows.
       self.assertEqual(contacts[0], 2)
@@ -4490,6 +4896,7 @@ class CollisionTest(parameterized.TestCase):
     self._assert_ccd_ctx(ctx, packed=False, split=True)
     contacts = self._run_warp_collision(m, d, ctx, qpos)
     self.assertFalse(np.any(d.overflow.numpy()))
+    self.assertEqual(int(d.nccd.numpy()[0]), nworld)
     self.assertGreater(contacts[0], 0)
     if nworld == 2:
       w0_dist = contacts[3][contacts[1] == 0]

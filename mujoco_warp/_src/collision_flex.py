@@ -28,6 +28,7 @@ from mujoco_warp._src.collision_core import flex_bvh_refit
 from mujoco_warp._src.collision_core import mix_friction
 from mujoco_warp._src.collision_core import mix_solimp
 from mujoco_warp._src.collision_core import mix_solref
+from mujoco_warp._src.collision_core import reduce_max_nccd
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import support as gjk_support
 from mujoco_warp._src.math import make_frame
@@ -2274,6 +2275,7 @@ def _flex_narrowphase(
     cand_vert_out: wp.array[wp.vec2i],
     cand_worldid_out: wp.array[int],
     ncand_out: wp.array[int],
+    ccd_count_out: wp.array[int],
   ):
     """Process broadphase-identified flex pairs through narrowphase."""
     pairid = wp.tid()
@@ -2800,7 +2802,8 @@ def _flex_narrowphase(
           use_ccd = False
 
     if use_ccd:
-      if pairid >= naccdmax_in:
+      ccdid = wp.atomic_add(ccd_count_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+      if ccdid >= naccdmax_in:
         if wp.static(bool(warn_overflow & OverflowType.CCD)):
           wp.printf(
             "CCD overflow in flex narrowphase - please increase naccdmax beyond %u\n"
@@ -2811,7 +2814,7 @@ def _flex_narrowphase(
         return
 
       # GJK/EPA narrowphase; the thread's workspace (8 slots) and EPA rows, _flex_threads
-      slot = pairid
+      slot = ccdid
       if wp.static(grid_stride):
         slot = pairid % nthread_in
       offset1 = slot * 8
@@ -3077,7 +3080,7 @@ def _flex_narrowphase_elem_detect(
     epa_face_normal: wp.array2d[wp.vec3],
     epa_face_dist: wp.array2d[float],
     epa_horizon: wp.array2d[int],
-    nccd: wp.array[int],
+    ccd_count: wp.array[int],
     ccd_iterations: int,
     max_candidates: int,
     nthread_in: int,
@@ -3388,7 +3391,7 @@ def _flex_narrowphase_elem_detect(
           if wp.length(centroid - geom_pos) > r_geom + r_elem + margin + elem_radius:
             continue
 
-          ccdid = wp.atomic_add(nccd, 0, 1)  # kernel_analyzer: ignore[atomic]
+          ccdid = wp.atomic_add(ccd_count, 0, 1)  # kernel_analyzer: ignore[atomic]
           if ccdid >= naccdmax_in:
             if wp.static(bool(warn_overflow & OverflowType.CCD)):
               wp.printf(
@@ -3612,7 +3615,7 @@ def _flex_narrowphase_elem_detect(
           )
 
       if not handled:
-        ccdid = wp.atomic_add(nccd, 0, 1)  # kernel_analyzer: ignore[atomic]
+        ccdid = wp.atomic_add(ccd_count, 0, 1)  # kernel_analyzer: ignore[atomic]
         if ccdid >= naccdmax_in:
           if wp.static(bool(warn_overflow & OverflowType.CCD)):
             wp.printf(
@@ -4958,7 +4961,7 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
   # a row per thread of the kernels running EPA, if they have fewer threads than candidates
   nthread = _flex_threads(d) if has_epa and _flex_threads(d) < d.naccdmax else 0
   capacity = nthread or (d.naccdmax if has_epa else 1)
-  nccd = wp.zeros(1, dtype=int) if needs_nccd else None
+  nccd = wp.zeros(1, dtype=int) if has_epa else None
 
   # only 1D box rods need per-element rod box buffers
   rod_shape = (d.nworld, m.nflexelem) if ((has_elem_geom or has_bvh_collide) and m.has_flex_rod_box) else (1, 1)
@@ -5501,6 +5504,8 @@ def _run_flex_narrowphase(
   block_dim, max_blocks = _flex_grid(ws.nthread) if ws.nthread else (None, 0)
   has_1d_2d = bool(m.has_1d_flex and m.has_2d_flex)
   has_1d_3d = bool(m.has_1d_flex and m.has_3d_flex)
+  if m.has_2d_flex or m.has_3d_flex:
+    ws.nccd.zero_()
   wp.launch(
     _flex_narrowphase(
       int(m.opt.warn_overflow), ws.nthread > 0, has_1d_2d, has_1d_3d, bool(m.has_flex_rod_box), bool(m.has_2d_flex)
@@ -5558,8 +5563,11 @@ def _run_flex_narrowphase(
       ws.vert,
       ws.worldid,
       ws.ncand,
+      ws.nccd,
     ],
   )
+  if m.has_2d_flex or m.has_3d_flex:
+    wp.launch(reduce_max_nccd, dim=1, inputs=[ws.nccd], outputs=[d.nccd])
 
 
 def _flex_geom_collision(
@@ -5602,6 +5610,8 @@ def _flex_geom_collision(
 
     # 1D cable, 2D cloth, and 3D softbody element collisions (elements vs rigid geoms)
     _detect_elem_geom_candidates(m, d, ws, claim_mask, vert_claim_key, vert_claim_win, cand_claim_slot)
+    if ws.nccd is not None:
+      wp.launch(reduce_max_nccd, dim=1, inputs=[ws.nccd], outputs=[d.nccd])
 
   # Contact writing pass
   _filter_and_write_contacts(
