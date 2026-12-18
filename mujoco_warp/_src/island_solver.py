@@ -1751,6 +1751,8 @@ def _megakernel(
             improvement_out,
             alpha_out,
             search_unchanged_out,
+            # the gradient is grad_scale times the stored one while the states hold
+            problems.grad_scale,
           )
           tile_sync()
 
