@@ -2968,7 +2968,7 @@ def _capstan_ls_init_bracket_kernel(ls_iterations: int, cone_type: types.ConeTyp
     if tid == 0:
       lo_in = _eval_pt(cap_ls_quad_gauss_in[worldid], lo_alpha_in) + lo_in_sum
       gtol_accept = cap_ls_gtol_in[worldid]
-      if wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0:
+      if _linesearch_accepts(lo_in, gtol_accept):
         cap_ls_done_out[worldid] = True
         cap_ls_converged_out[worldid] = True
         ctx_alpha_out[worldid] = lo_alpha_in
