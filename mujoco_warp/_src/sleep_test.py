@@ -3426,6 +3426,375 @@ class WakeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(sensordata[0, :12], sensordata[1, :12]))
 
+  @parameterized.parameters(1, 2)
+  def test_metric_flex_partial_sleep_discrete(self, nworld):
+    """Verify partially-awake metric-coupled flexes wake as a unit under DISCRETE."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" sleep_tolerance="0.05">
+          <flag sleep="enable" gravity="disable" contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="cloth" count="2 2 1" spacing=".05 .05 .05"
+                    radius=".01" dim="2" mass=".2">
+            <elasticity young="1e3" poisson="0.2" damping="0.2" elastic2d="both" thickness="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertEqual(m.neq, 0)
+    self.assertTrue(m.has_flex_stiff)
+    self.assertTrue(bool(m.flex_eff_possible.numpy()[0]))
+
+    # All-awake and all-asleep fast paths leave woke == 0.
+    woke = wp.zeros(1, dtype=int)
+    sleep.wake(m, d, woke=woke)
+    self.assertEqual(int(woke.numpy()[0]), 0)
+    sleep.wake_equality(m, d, woke=woke)
+    self.assertEqual(int(woke.numpy()[0]), 0)
+
+    all_asleep = np.tile(np.arange(mjm.ntree, dtype=np.int32), (nworld, 1))
+    d.tree_asleep.assign(all_asleep)
+    sleep.update_sleep(m, d)
+    woke.zero_()
+    sleep.wake(m, d, woke=woke)
+    self.assertEqual(int(woke.numpy()[0]), 0)
+    sleep.wake_equality(m, d, woke=woke)
+    self.assertEqual(int(woke.numpy()[0]), 0)
+
+    # Part 1: sleep.wake wakes all sleeping trees of a partially-awake metric flex.
+    # World 0: tree 0 awake, trees 1..3 in separate sleeping self-cycles.
+    # World 1 (when nworld == 2): all 4 trees asleep (must remain asleep).
+    tree_asleep = all_asleep.copy()
+    tree_asleep[0, 0] = -10
+    d.tree_asleep.assign(tree_asleep)
+    sleep.update_sleep(m, d)
+    expected_before = [1, 0] if nworld == 2 else [1]
+    np.testing.assert_array_equal(d.ntree_awake.numpy(), expected_before)
+
+    woke.zero_()
+    sleep.wake(m, d, woke=woke)
+    sleep.update_sleep(m, d)
+    self.assertEqual(int(woke.numpy()[0]), 1)
+    tree_awake = d.tree_awake.numpy()
+    np.testing.assert_array_equal(tree_awake[0], 1)
+    np.testing.assert_array_equal(d.tree_asleep.numpy()[0], -10)
+    if nworld == 2:
+      np.testing.assert_array_equal(tree_awake[1], 0)
+      self.assertFalse(np.array_equal(tree_awake[0], tree_awake[1]))
+
+    # Part 2: sleep.wake_equality with m.neq == 0 wakes remaining trees of a
+    # partially-awake metric flex even when tree_awake[0, 0] is still stale (0).
+    d.tree_asleep.assign(all_asleep)
+    sleep.update_sleep(m, d)
+    np.testing.assert_array_equal(d.tree_awake.numpy()[0], 0)
+    tree_asleep_stale = all_asleep.copy()
+    tree_asleep_stale[0, 0] = -12
+    d.tree_asleep.assign(tree_asleep_stale)
+
+    woke.zero_()
+    sleep.wake_equality(m, d, woke=woke)
+    sleep.update_sleep(m, d)
+    self.assertEqual(int(woke.numpy()[0]), 1)
+    tree_awake_eq = d.tree_awake.numpy()
+    np.testing.assert_array_equal(tree_awake_eq[0], 1)
+    np.testing.assert_array_equal(d.tree_asleep.numpy()[0], -12)
+    if nworld == 2:
+      np.testing.assert_array_equal(tree_awake_eq[1], 0)
+      self.assertFalse(np.array_equal(tree_awake_eq[0], tree_awake_eq[1]))
+
+    # Part 3: multi-flex (nflex == 2) collision-triggered wake through fwd_position with m.neq == 0.
+    # f0 spans (b0, b1, b2) and f1 spans (b1, b3, b4) with non-zero flex_vertadr[1] == 3.
+    # Striker hits b3 in f1 (world 0 only), so pass 1 wakes f1 (including shared b1) and pass 2 wakes f0.
+    mjm2, _, m2, d2 = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" sleep_tolerance="0.05">
+          <flag sleep="enable" gravity="disable"/>
+        </option>
+        <worldbody>
+          <body name="b0" pos="-.05 .05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="b1">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="b2" pos="-.05 -.05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="b3" pos=".05 .05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="b4" pos=".05 -.05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="striker" pos=".05 .05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".02" mass=".05"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="f0" dim="2" radius=".01" body="b0 b1 b2"
+                vertex="0 0 0  0 0 0  0 0 0" element="0 1 2">
+            <elasticity young="1e3" poisson="0.2" damping="0.2" elastic2d="both" thickness="0.01"/>
+          </flex>
+          <flex name="f1" dim="2" radius=".01" body="b1 b3 b4"
+                vertex="0 0 0  0 0 0  0 0 0" element="0 1 2">
+            <elasticity young="1e3" poisson="0.2" damping="0.2" elastic2d="both" thickness="0.01"/>
+          </flex>
+        </deformable>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertEqual(m2.neq, 0)
+    self.assertEqual(m2.nflex, 2)
+    self.assertGreater(int(m2.flex_vertadr.numpy()[1]), 0)
+    np.testing.assert_array_equal(m2.flex_eff_possible.numpy(), [True, True])
+
+    qpos2 = d2.qpos.numpy().copy()
+    if nworld == 2:
+      qpos2[1, -1] = 0.5  # move striker away from f1 in world 1 so no collision occurs
+    d2.qpos.assign(qpos2)
+
+    # Put all 5 flex vertex trees (0..4) into separate sleeping self-cycles; striker (tree 5) stays awake.
+    tree_asleep2 = d2.tree_asleep.numpy().copy()
+    for t in range(5):
+      tree_asleep2[:, t] = t
+    d2.tree_asleep.assign(tree_asleep2)
+    sleep.update_sleep(m2, d2)
+    np.testing.assert_array_equal(d2.ntree_awake.numpy(), 1)
+
+    mjwarp.fwd_position(m2, d2)
+    tree_awake2 = d2.tree_awake.numpy()
+    np.testing.assert_array_equal(tree_awake2[0], 1)
+    self.assertEqual(int(d2.ntree_awake.numpy()[0]), mjm2.ntree)
+    if nworld == 2:
+      np.testing.assert_array_equal(tree_awake2[1, :5], 0)
+      self.assertEqual(int(d2.ntree_awake.numpy()[1]), 1)
+      self.assertFalse(np.array_equal(tree_awake2[0], tree_awake2[1]))
+
+    # TODO(team): remove once mujoco >= 4.2.1 is required.
+    if util_pkg.check_version("mujoco>=4.2.1"):
+      for w in range(nworld):
+        mjd_ref = mujoco.MjData(mjm2)
+        mjd_ref.qpos[:] = qpos2[w]
+        mujoco.mj_forward(mjm2, mjd_ref)
+        mjd_ref.tree_asleep[:5] = np.arange(5)
+        mjd_ref.tree_awake[:5] = 0
+        # Trigger mj_updateSleep via mj_kinematics by waking only the striker (tree 5).
+        mjd_ref.tree_asleep[5] = 5
+        mujoco.mj_kinematics(mjm2, mjd_ref)
+        self.assertEqual(mjd_ref.ntree_awake, 1)
+        mujoco.mj_fwdPosition(mjm2, mjd_ref)
+        np.testing.assert_array_equal(tree_awake2[w], mjd_ref.tree_awake)
+
+    # Part 4: non-metric flex (flex_eff_possible == False) stays partially asleep under DISCRETE
+    # even when a metric flex is also present (so _wake_metric_flex launches on device).
+    mjm3, _, m3, d3 = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete">
+          <flag sleep="enable" gravity="disable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body name="a0" pos="-.05 .05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="a1">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="a2" pos="-.05 -.05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="p0" pos=".5 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="p1" pos=".55 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="f_met" dim="2" radius=".01" body="a0 a1 a2"
+                vertex="0 0 0  0 0 0  0 0 0" element="0 1 2">
+            <elasticity young="1e3" poisson="0.2" damping="0.2" elastic2d="both" thickness="0.01"/>
+          </flex>
+          <flex name="f_nonmet" dim="0" radius=".01" body="p0 p1"
+                vertex="0 0 0  0 0 0" element="0 1"/>
+        </deformable>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m3.has_flex_stiff)
+    np.testing.assert_array_equal(m3.flex_eff_possible.numpy(), [True, False])
+    m3.tree_sleep_policy.fill_(int(types.SleepPolicy.AUTO_ALLOWED))
+    tree_asleep3 = np.tile(np.arange(mjm3.ntree, dtype=np.int32), (nworld, 1))
+    tree_asleep3[0, 3] = -10  # p0 awake, p1 asleep; f_met (0..2) all asleep
+    d3.tree_asleep.assign(tree_asleep3)
+    sleep.update_sleep(m3, d3)
+    woke.zero_()
+    sleep.wake(m3, d3, woke=woke)
+    sleep.wake_equality(m3, d3, woke=woke)
+    sleep.update_sleep(m3, d3)
+    self.assertEqual(int(woke.numpy()[0]), 0)
+    np.testing.assert_array_equal(d3.tree_awake.numpy()[0], [0, 0, 0, 1, 0])
+
+    # Part 5: coexisting equality (m.neq > 0) and tendon wakes complete the metric flex as a unit.
+    mjm4, _, m4, d4 = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete">
+          <flag sleep="enable" gravity="disable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body name="b0" pos="-.05 .05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+            <site name="s0"/>
+          </body>
+          <body name="b1">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="b2" pos="-.05 -.05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+          <body name="driver" pos="-.05 .05 0">
+            <joint type="slide" axis="1 0 0"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+            <site name="sd"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="f0" dim="2" radius=".01" body="b0 b1 b2"
+                vertex="0 0 0  0 0 0  0 0 0" element="0 1 2">
+            <elasticity young="1e3" poisson="0.2" damping="0.2" elastic2d="both" thickness="0.01"/>
+          </flex>
+        </deformable>
+        <equality>
+          <connect body1="driver" body2="b0" anchor="0 0 0"/>
+        </equality>
+        <tendon>
+          <spatial name="ten" frictionloss="1">
+            <site site="s0"/><site site="sd"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertEqual(m4.neq, 1)
+    self.assertTrue(m4.has_flex_stiff)
+
+    # World 0: flex trees 0..2 in separate self-cycles, driver (tree 3) awake.
+    # World 1: all 4 trees asleep in one unified sleep cycle [1, 2, 3, 0] (must stay asleep).
+    tree_asleep4 = np.tile(np.arange(mjm4.ntree, dtype=np.int32), (nworld, 1))
+    tree_asleep4[0, 3] = -10
+    if nworld == 2:
+      tree_asleep4[1] = [1, 2, 3, 0]
+    d4.tree_asleep.assign(tree_asleep4)
+    sleep.update_sleep(m4, d4)
+    woke.zero_()
+    sleep.wake_equality(m4, d4, woke=woke)
+    sleep.update_sleep(m4, d4)
+    self.assertEqual(int(woke.numpy()[0]), 1)
+    np.testing.assert_array_equal(d4.tree_awake.numpy()[0], 1)
+    if nworld == 2:
+      np.testing.assert_array_equal(d4.tree_awake.numpy()[1], 0)
+
+    # Same setup via sleep.wake_tendon directly (without calling wake_equality).
+    d4.tree_asleep.assign(tree_asleep4)
+    sleep.update_sleep(m4, d4)
+    woke.zero_()
+    sleep.wake_tendon(m4, d4, woke=woke)
+    sleep.update_sleep(m4, d4)
+    self.assertEqual(int(woke.numpy()[0]), 1)
+    np.testing.assert_array_equal(d4.tree_awake.numpy()[0], 1)
+    if nworld == 2:
+      np.testing.assert_array_equal(d4.tree_awake.numpy()[1], 0)
+
+    # Part 6: active EqType.FLEXSTRAIN equality on a non-elastic flex (m.has_flex_stiff == False)
+    # woken transitively by CONNECT under DISCRETE, exercising the eq_active_in loop in _wake_metric_flex.
+    mjm5, _, m5, d5 = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete">
+          <flag sleep="enable" gravity="disable" contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="f_strain" type="box" count="2 2 2" cellcount="1 1 1"
+                    spacing=".05 .05 .05" dim="3" dof="trilinear" radius=".005">
+            <contact selfcollide="none"/>
+          </flexcomp>
+          <body name="driver" pos="-.025 -.025 -.025">
+            <joint type="slide" axis="1 0 0"/>
+            <inertial pos="0 0 0" mass=".05" diaginertia="1e-4 1e-4 1e-4"/>
+          </body>
+        </worldbody>
+        <equality>
+          <flexstrain flex="f_strain" cell="0 0 0"/>
+          <connect body1="driver" body2="f_strain_0_0_0" anchor="0 0 0"/>
+        </equality>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertFalse(m5.has_flex_stiff)
+    self.assertEqual(m5.neq, 2)
+    self.assertEqual(mjm5.ntree, 9)
+    # World 0: all 8 flex node trees in separate sleeping self-cycles, driver (tree 8) awake.
+    # World 1: all 9 trees asleep in one unified sleep cycle (must stay asleep).
+    tree_asleep5 = np.tile(np.arange(mjm5.ntree, dtype=np.int32), (nworld, 1))
+    tree_asleep5[0, 8] = -10
+    if nworld == 2:
+      tree_asleep5[1] = np.roll(np.arange(mjm5.ntree, dtype=np.int32), -1)
+    d5.tree_asleep.assign(tree_asleep5)
+    sleep.update_sleep(m5, d5)
+    woke.zero_()
+    sleep.wake_equality(m5, d5, woke=woke)
+    sleep.update_sleep(m5, d5)
+    self.assertEqual(int(woke.numpy()[0]), 1)
+    np.testing.assert_array_equal(d5.tree_awake.numpy()[0], 1)
+    if nworld == 2:
+      np.testing.assert_array_equal(d5.tree_awake.numpy()[1], 0)
+
 
 if __name__ == "__main__":
   absltest.main()
