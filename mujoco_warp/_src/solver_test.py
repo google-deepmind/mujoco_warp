@@ -31,6 +31,7 @@ from mujoco_warp import ConeType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import island
+from mujoco_warp._src import island_solver
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
@@ -478,17 +479,20 @@ class SolverTest(parameterized.TestCase):
     self.assertEqual(nsolving.numpy()[0], 0)
     self.assertEqual(overflow.numpy()[0], 0)
 
-  @parameterized.parameters("onchip", "megakernel", "per_phase", "island")
+  @parameterized.parameters("onchip", "megakernel", "per_phase", "island_onchip", "island_megakernel")
   def test_unchanged_search_stops_at_line_minimum(self, path):
     """A step that keeps every constraint state ends the solve at the line minimum.
 
     The first linesearch of these stiff loop closures ends a few ulps short of the Newton step. The
     remaining step along the unchanged search is rounding noise, not another iteration.
     """
-    if path in ("onchip", "megakernel") and not wp.get_device().is_cuda:
+    if path in ("onchip", "megakernel", "island_onchip") and not wp.get_device().is_cuda:
       self.skipTest("The megakernels need CUDA")
-    if path == "island":
+    is_island = path.startswith("island")
+    if is_island:
       self.enterContext(mock.patch.object(island, "MIN_NV", 0))
+    if path == "island_megakernel":
+      self.enterContext(mock.patch.object(island_solver, "_onchip_groups", return_value=0))
     elif path == "megakernel":
       self.enterContext(mock.patch.object(solver, "_megakernel_onchip", return_value=False))
     elif path == "per_phase":
@@ -522,14 +526,16 @@ class SolverTest(parameterized.TestCase):
       overrides={
         "opt.run_qacc_smooth": False,
         # (the island solver takes sparse Jacobians only)
-        "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE if path == "island" else mujoco.mjtJacobian.mjJAC_DENSE,
+        "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE if is_island else mujoco.mjtJacobian.mjJAC_DENSE,
       },
       nworld=2,
     )
     if path in ("onchip", "megakernel"):
       self.assertTrue(solver._megakernel_supported(m))
       self.assertEqual(solver._megakernel_onchip(m, d), path == "onchip")
-    self.assertEqual(island.island_rows(m), path == "island")
+    self.assertEqual(island.island_rows(m), is_island)
+    if is_island:
+      self.assertEqual(bool(island_solver._onchip_groups(m, d)), path == "island_onchip")
     # world 0 at a step of a four-bar linkage, world 1 at the same point without a warmstart
     qacc_warmstart = np.tile([13158.857, -21509.562, -66.121124], 2)
     d.qpos.assign(np.tile([5.2635360e-04, -8.6038146e-04, -2.6446942e-06], (2, 2)))
