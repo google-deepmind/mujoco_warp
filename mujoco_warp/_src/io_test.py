@@ -1847,15 +1847,16 @@ class IOTest(parameterized.TestCase):
     np.testing.assert_allclose(m.opt.noslip_tolerance.numpy(), [1e-3])
 
   @parameterized.parameters("linvel", "angvel")
-  def test_contact_sensor_vel_flex_unsupported(self, data):
-    """Contact sensor linvel or angvel with flex raises NotImplementedError."""
+  def test_contact_sensor_vel_flex_rod_twist_unsupported(self, data):
+    """Contact sensor linvel or angvel with a twisting 1D flex rod raises NotImplementedError."""
     with self.assertRaises(NotImplementedError):
       test_data.fixture(
         xml=f"""
         <mujoco>
           <worldbody>
-            <geom type="plane" size="1 1 1"/>
-            <flexcomp name="rope" type="grid" count="3 1 1" spacing=".1 .1 .1" pos="0 0 .5" dim="1" radius=".01"/>
+            <flexcomp name="rod" count="3 1 1" spacing=".1 .1 .1" dim="1" radius=".01">
+              <elasticity young="1e3"/>
+            </flexcomp>
           </worldbody>
           <sensor>
             <contact data="{data}"/>
