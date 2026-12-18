@@ -1914,6 +1914,8 @@ class IOTest(parameterized.TestCase):
       attr = getattr(d.contact, arr)
       if attr.dtype == float:
         attr.fill_(wp.nan)
+      elif arr in ("flex", "elem", "vert", "efc_address"):
+        attr.fill_(1)
       else:
         attr.fill_(-1)
 
@@ -1934,7 +1936,7 @@ class IOTest(parameterized.TestCase):
     _assert_eq(d.nacon.numpy(), 0, "nacon")
 
     for arr in d.contact.__dataclass_fields__:
-      if arr == "efc_address":
+      if arr in ("flex", "elem", "vert", "efc_address"):
         _assert_eq(getattr(d.contact, arr).numpy(), -1, arr)
       else:
         _assert_eq(getattr(d.contact, arr).numpy(), 0.0, arr)
@@ -2021,6 +2023,178 @@ class IOTest(parameterized.TestCase):
 
     _assert_eq(d.qvel.numpy()[0], 0.0, "qvel[0]")
     _assert_eq(d.qvel.numpy()[1], 2.0, "qvel[1]")
+
+  @parameterized.parameters(0, 1)
+  def test_reset_data_partial_contacts(self, reset_world):
+    """Tests that partial reset preserves other worlds' contacts without zombie slots."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 -0.1">
+            <geom size="0.1"/>
+          </body>
+          <body pos="0 0 0.08">
+            <joint type="slide"/>
+            <geom size="0.1"/>
+            <site name="touch" size="0.15"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="touch"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    keep_world = 1 - reset_world
+
+    # Give each world a distinct penetration depth before stepping into contact.
+    d.qpos.assign(np.array([[0.0], [-0.03]], dtype=np.float32))
+    mjwarp.step(m, d)
+
+    d.cfrc_ext.fill_(wp.inf)
+    mjwarp.rne_postconstraint(m, d)
+    cfrc_ext_before = d.cfrc_ext.numpy().copy()
+    sensordata_before = d.sensordata.numpy().copy()
+
+    nacon_before = int(d.nacon.numpy()[0])
+    worldid_before = d.contact.worldid.numpy()[:nacon_before].copy()
+    reset_slots = worldid_before == reset_world
+    keep_slots = worldid_before == keep_world
+    self.assertEqual(int(reset_slots.sum()), 1)
+    self.assertEqual(int(keep_slots.sum()), 1)
+    self.assertGreater(sensordata_before[keep_world, 0], 0.0)
+    self.assertFalse(np.allclose(sensordata_before[0], sensordata_before[1]))
+
+    keep_mjd_before = mujoco.MjData(mjm)
+    mjwarp.get_data_into(keep_mjd_before, mjm, d, world_id=keep_world)
+    self.assertEqual(keep_mjd_before.ncon, 1)
+
+    mjwarp.reset_data(m, d, reset=wp.array([reset_world == 0, reset_world == 1], dtype=bool))
+
+    # Shared nacon stays intact; only the reset world's slots become inactive (-1).
+    self.assertEqual(int(d.nacon.numpy()[0]), nacon_before)
+    worldid_after = d.contact.worldid.numpy()[:nacon_before]
+    np.testing.assert_array_equal(worldid_after[reset_slots], -1)
+    np.testing.assert_array_equal(worldid_after[keep_slots], keep_world)
+    np.testing.assert_array_equal(d.contact.type.numpy()[:nacon_before][reset_slots], 0)
+    np.testing.assert_array_equal(d.contact.efc_address.numpy()[:nacon_before][reset_slots], -1)
+    self.assertEqual(int((worldid_after == reset_world).sum()), 0)
+    self.assertEqual(int((worldid_after == keep_world).sum()), int(keep_slots.sum()))
+
+    reset_mjd = mujoco.MjData(mjm)
+    mjwarp.get_data_into(reset_mjd, mjm, d, world_id=reset_world)
+    self.assertEqual(reset_mjd.ncon, 0)
+    self.assertEqual(reset_mjd.nefc, 0)
+
+    keep_mjd = mujoco.MjData(mjm)
+    mjwarp.get_data_into(keep_mjd, mjm, d, world_id=keep_world)
+    self.assertEqual(keep_mjd.ncon, keep_mjd_before.ncon)
+    np.testing.assert_array_equal(keep_mjd.contact.dist, keep_mjd_before.contact.dist)
+    np.testing.assert_array_equal(keep_mjd.contact.pos, keep_mjd_before.contact.pos)
+    np.testing.assert_array_equal(keep_mjd.contact.geom, keep_mjd_before.contact.geom)
+    np.testing.assert_array_equal(keep_mjd.efc_force, keep_mjd_before.efc_force)
+
+    # Downstream contact consumers ignore inactive slots and keep the other world intact.
+    d.sensordata.fill_(wp.inf)
+    mjwarp.sensor_acc(m, d)
+    sensordata_after = d.sensordata.numpy()
+    np.testing.assert_array_equal(sensordata_after[reset_world], 0.0)
+    np.testing.assert_allclose(sensordata_after[keep_world], sensordata_before[keep_world], rtol=1e-5, atol=1e-5)
+
+    d.cfrc_ext.fill_(wp.inf)
+    mjwarp.rne_postconstraint(m, d)
+    cfrc_ext_after = d.cfrc_ext.numpy()
+    np.testing.assert_array_equal(cfrc_ext_after[reset_world], 0.0)
+    np.testing.assert_allclose(cfrc_ext_after[keep_world], cfrc_ext_before[keep_world], rtol=1e-5, atol=1e-5)
+
+    # Resetting the remaining world leaves already-inactive slots at -1; full reset zeroes nacon.
+    mjwarp.reset_data(m, d, reset=wp.array([keep_world == 0, keep_world == 1], dtype=bool))
+    self.assertEqual(int(d.nacon.numpy()[0]), nacon_before)
+    np.testing.assert_array_equal(d.contact.worldid.numpy()[:nacon_before], -1)
+    np.testing.assert_array_equal(d.contact.type.numpy()[:nacon_before], 0)
+
+    mjwarp.reset_data(m, d)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+    np.testing.assert_array_equal(d.contact.worldid.numpy()[:nacon_before], 0)
+
+  @parameterized.parameters(0, 1)
+  def test_reset_data_partial_contacts_flex(self, reset_world):
+    """Tests that partial reset restores flex contact sentinels for the reset world only."""
+    _, _, m, d = test_data.fixture("flex/floppy.xml", nworld=2)
+    keep_world = 1 - reset_world
+    self.assertGreaterEqual(d.naconmax, 2)
+
+    d.nacon.assign(np.array([2], dtype=np.int32))
+    worldid = np.zeros(d.naconmax, dtype=np.int32)
+    worldid[:2] = [0, 1]
+    d.contact.worldid.assign(worldid)
+    ctype = np.zeros(d.naconmax, dtype=np.int32)
+    ctype[:2] = int(types.ContactType.CONSTRAINT)
+    d.contact.type.assign(ctype)
+    flex_fields = (
+      (d.contact.flex, [[0, 1], [2, 3]]),
+      (d.contact.elem, [[4, 5], [6, 7]]),
+      (d.contact.vert, [[8, 9], [10, 11]]),
+    )
+    for field, vals in flex_fields:
+      arr = np.zeros((d.naconmax, 2), dtype=np.int32)
+      arr[:2] = vals
+      field.assign(arr)
+
+    mjwarp.reset_data(m, d, reset=wp.array([reset_world == 0, reset_world == 1], dtype=bool))
+
+    self.assertEqual(int(d.nacon.numpy()[0]), 2)
+    worldid_after = d.contact.worldid.numpy()[:2]
+    self.assertEqual(worldid_after[reset_world], -1)
+    self.assertEqual(worldid_after[keep_world], keep_world)
+    type_after = d.contact.type.numpy()[:2]
+    self.assertEqual(type_after[reset_world], 0)
+    self.assertEqual(type_after[keep_world], int(types.ContactType.CONSTRAINT))
+    for field, vals in flex_fields:
+      arr_after = field.numpy()[:2]
+      np.testing.assert_array_equal(arr_after[reset_world], [-1, -1])
+      np.testing.assert_array_equal(arr_after[keep_world], vals[keep_world])
+
+  @parameterized.parameters(0, 1)
+  def test_reset_data_partial_contacts_surfacevel(self, reset_world):
+    """Tests that incremental collision with surfacevel skips masked-reset contact slots."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 0.01" condim="4" surfacevel="0.4 -0.2 0 0 0 1.2"/>
+          <body pos="0 0 0.08">
+            <joint type="slide"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    keep_world = 1 - reset_world
+    self.assertTrue(m.flg_surfacevel)
+
+    mjwarp.forward(m, d)
+    nacon_before = int(d.nacon.numpy()[0])
+    worldid_before = d.contact.worldid.numpy()[:nacon_before].copy()
+    reset_slots = worldid_before == reset_world
+    keep_slots = worldid_before == keep_world
+    surfacevel_before = d.contact.surfacevel.numpy()[:nacon_before].copy()
+    self.assertTrue(np.any(surfacevel_before[keep_slots] != 0.0))
+
+    mjwarp.reset_data(m, d, reset=wp.array([reset_world == 0, reset_world == 1], dtype=bool))
+    d.contact.surfacevel.fill_(wp.inf)
+    mjwarp.collision(m, d, awake_prev=wp.clone(d.body_awake))
+
+    surfacevel_after = d.contact.surfacevel.numpy()[:nacon_before]
+    np.testing.assert_array_equal(surfacevel_after[reset_slots], 0.0)
+    np.testing.assert_allclose(surfacevel_after[keep_slots], surfacevel_before[keep_slots], rtol=1e-5, atol=1e-5)
 
   def test_reset_data_reset_invalid(self):
     """Tests that reset_data validates the reset argument."""
@@ -2278,6 +2452,58 @@ class IOTest(parameterized.TestCase):
       d.qpos.fill_(0.0)
       mjwarp.reset_data_keyframe(m, d, key)
       _assert_eq(d.qpos.numpy()[0], 0.5, "qpos")
+
+  @parameterized.parameters(0, np.int32(0))
+  def test_reset_data_keyframe_island_order(self, key):
+    """Tests that scalar reset_data_keyframe clears island_order and nacon."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="2 2 0.1"/>
+          <body pos="0 0 0.08">
+            <joint type="slide"/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="-0.01"/>
+        </keyframe>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+
+    mjwarp.forward(m, d)
+    self.assertTrue(d.island_order)
+    self.assertTrue((d.island_groups.ngroup.numpy() > 0).all())
+    self.assertGreater(int(d.nacon.numpy()[0]), 0)
+
+    # Scalar keyframe reset resets all worlds and clears island_order and nacon.
+    mjwarp.reset_data_keyframe(m, d, key)
+    self.assertFalse(d.island_order)
+    np.testing.assert_array_equal(d.island_groups.ngroup.numpy(), 0)
+    self.assertEqual(int(d.nacon.numpy()[0]), 0)
+    np.testing.assert_allclose(d.qpos.numpy(), np.full((2, 1), -0.01), rtol=1e-5, atol=1e-5)
+
+    # Partial keyframe reset preserves island_order, nacon, and the untouched world's groups.
+    mjwarp.forward(m, d)
+    self.assertTrue(d.island_order)
+    self.assertTrue((d.island_groups.ngroup.numpy() > 0).all())
+    nacon_before = int(d.nacon.numpy()[0])
+    self.assertGreater(nacon_before, 0)
+
+    mjwarp.reset_data_keyframe(m, d, wp.array([0, -1], dtype=int))
+    self.assertTrue(d.island_order)
+    np.testing.assert_array_equal(d.island_groups.ngroup.numpy() > 0, [False, True])
+    self.assertEqual(int(d.nacon.numpy()[0]), nacon_before)
+    worldid_after = d.contact.worldid.numpy()[:nacon_before]
+    self.assertNotIn(0, worldid_after)
+    self.assertIn(1, worldid_after)
+    self.assertIn(-1, worldid_after)
 
   def test_sdf(self):
     """Tests that an SDF can be loaded."""
