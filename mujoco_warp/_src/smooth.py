@@ -3586,12 +3586,8 @@ def com_vel(m: Model, d: Data):
 
 
 @cache_kernel
-def _transmission(deterministic: bool = False):
-  module_options = {"enable_backward": False}
-  if deterministic:
-    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
-
-  @wp.kernel(module="unique", module_options=module_options)
+def _transmission():
+  @wp.kernel(module="unique", module_options={"enable_backward": False})
   def kernel(
     # Model:
     nv: int,
@@ -3614,6 +3610,7 @@ def _transmission(deterministic: bool = False):
     actuator_cranklength: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
     body_isdofancestor: wp.array2d[int],
+    actuator_momentadr: wp.array[int],
     # Data in:
     qpos_in: wp.array2d[float],
     site_xpos_in: wp.array2d[wp.vec3],
@@ -3622,8 +3619,6 @@ def _transmission(deterministic: bool = False):
     cdof_in: wp.array2d[wp.spatial_vector],
     ten_J_in: wp.array2d[float],
     ten_length_in: wp.array2d[float],
-    # In:
-    moment_nnz: wp.array[int],
     # Data out:
     actuator_length_out: wp.array2d[float],
     moment_rownnz_out: wp.array2d[int],
@@ -3643,7 +3638,7 @@ def _transmission(deterministic: bool = False):
       vadr = jnt_dofadr[jntid]
       if jnt_typ == JointType.FREE:
         moment_rownnz_out[worldid, actid] = 6
-        rowadr = wp.atomic_add(moment_nnz, worldid, 6)
+        rowadr = actuator_momentadr[actid]
         moment_rowadr_out[worldid, actid] = rowadr
         moment_colind_out[worldid, rowadr + 0] = vadr + 0
         moment_colind_out[worldid, rowadr + 1] = vadr + 1
@@ -3681,7 +3676,7 @@ def _transmission(deterministic: bool = False):
 
         nnz = 3
         moment_rownnz_out[worldid, actid] = nnz
-        rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
+        rowadr = actuator_momentadr[actid]
         moment_rowadr_out[worldid, actid] = rowadr
 
         for i in range(3):
@@ -3693,7 +3688,7 @@ def _transmission(deterministic: bool = False):
 
         nnz = 1
         moment_rownnz_out[worldid, actid] = nnz
-        rowadr = wp.atomic_add(moment_nnz, worldid, nnz)
+        rowadr = actuator_momentadr[actid]
         moment_rowadr_out[worldid, actid] = rowadr
         moment_colind_out[worldid, rowadr] = vadr
         actuator_moment_out[worldid, rowadr] = gear[0]
@@ -3758,7 +3753,7 @@ def _transmission(deterministic: bool = False):
           da2 = dof_parentid[da2]
 
       moment_rownnz_out[worldid, actid] = ndof
-      rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
+      rowadr = actuator_momentadr[actid]
       moment_rowadr_out[worldid, actid] = rowadr
 
       # traverse dofs
@@ -3818,7 +3813,7 @@ def _transmission(deterministic: bool = False):
       rownnz_ten = ten_J_rownnz[tenid]
       rowadr_ten = ten_J_rowadr[tenid]
 
-      rowadr_mom = wp.atomic_add(moment_nnz, worldid, rownnz_ten)
+      rowadr_mom = actuator_momentadr[actid]
       moment_rownnz_out[worldid, actid] = rownnz_ten
       moment_rowadr_out[worldid, actid] = rowadr_mom
 
@@ -3832,7 +3827,7 @@ def _transmission(deterministic: bool = False):
       actuator_length_out[worldid, actid] = 0.0
 
       # initialize moment
-      rowadr = wp.atomic_add(moment_nnz, worldid, nv)
+      rowadr = actuator_momentadr[actid]
       moment_rownnz_out[worldid, actid] = nv
       moment_rowadr_out[worldid, actid] = rowadr
       for i in range(nv):
@@ -3870,7 +3865,7 @@ def _transmission(deterministic: bool = False):
           da = dof_parentid[da]
 
         moment_rownnz_out[worldid, actid] = ndof
-        rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
+        rowadr = actuator_momentadr[actid]
         moment_rowadr_out[worldid, actid] = rowadr
         actuator_length_out[worldid, actid] = 0.0
 
@@ -3972,7 +3967,7 @@ def _transmission(deterministic: bool = False):
             da2 = dof_parentid[da2]
 
         moment_rownnz_out[worldid, actid] = ndof
-        rowadr = wp.atomic_add(moment_nnz, worldid, ndof)
+        rowadr = actuator_momentadr[actid]
         moment_rowadr_out[worldid, actid] = rowadr
 
         # traverse dofs
@@ -4223,11 +4218,9 @@ def transmission(m: Model, d: Data):
   Updates the actuator length and moments for all actuators in the model, including joint
   and tendon transmissions.
   """
-  # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
-  moment_nnz = wp.zeros((d.nworld,), dtype=int)
-
+  # TODO(team): investigate pre-computing moment_rownnz, moment_colind
   wp.launch(
-    _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+    _transmission(),
     dim=(d.nworld, m.nactuator),
     inputs=[
       m.nv,
@@ -4250,6 +4243,7 @@ def transmission(m: Model, d: Data):
       m.actuator_cranklength,
       m.actuator_gear,
       m.body_isdofancestor,
+      m.actuator_momentadr,
       d.qpos,
       d.site_xpos,
       d.site_xquat,
@@ -4257,7 +4251,6 @@ def transmission(m: Model, d: Data):
       d.cdof,
       d.ten_J,
       d.ten_length,
-      moment_nnz,
     ],
     outputs=[d.actuator_length, d.moment_rownnz, d.moment_rowadr, d.moment_colind, d.actuator_moment],
   )

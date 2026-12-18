@@ -1447,6 +1447,78 @@ class SmoothTest(parameterized.TestCase):
     _assert_eq(d.actuator_length.numpy()[0], mjd.actuator_length, "actuator_length")
     _assert_eq(actuator_moment, mj_actuator_moment, "actuator_moment")
 
+  @parameterized.parameters(
+    "",
+    """
+    <motor site="s" refsite="r" gear="0 0 1 0 0 0"/>
+    <general cranksite="s" slidersite="r" cranklength="0.1"/>
+    <adhesion body="free" ctrlrange="0 1"/>
+    """,
+  )
+  def test_transmission_rows(self, site_actuators):
+    """Tests that actuator_moment rows are in actuator order."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <body name="free">
+            <freejoint name="free"/>
+            <geom size="0.1"/>
+            <site name="s"/>
+            <body pos="0.3 0 0">
+              <joint name="ball" type="ball"/>
+              <geom size="0.1"/>
+              <body pos="0.3 0 0">
+                <joint name="slide" type="slide"/>
+                <joint name="hinge"/>
+                <geom size="0.1"/>
+                <site name="r"/>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="free" gear="1 2 3 4 5 6"/>
+          <motor joint="hinge"/>
+          <motor joint="ball" gear="1 2 3 0 0 0"/>
+          {site_actuators}
+          <motor jointinparent="free" gear="1 2 3 4 5 6"/>
+          <motor joint="slide"/>
+          <motor jointinparent="ball" gear="1 2 3 0 0 0"/>
+        </actuator>
+        <keyframe>
+          <key qpos="0.1 0.2 0.3 0.9 0.1 0.2 0.3 0.8 0.2 0.3 0.4 0.5 0.6"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=2,
+    )
+
+    d.actuator_moment.fill_(wp.inf)
+    for arr in (d.moment_rownnz, d.moment_rowadr, d.moment_colind):
+      arr.fill_(-1)
+
+    mjw.transmission(m, d)
+
+    mj_actuator_moment = np.zeros((mjm.nu, mjm.nv))
+    mujoco.mju_sparse2dense(mj_actuator_moment, mjd.actuator_moment, mjd.moment_rownnz, mjd.moment_rowadr, mjd.moment_colind)
+    moment = d.actuator_moment.numpy()
+    rownnz, rowadr, colind = d.moment_rownnz.numpy(), d.moment_rowadr.numpy(), d.moment_colind.numpy()
+    nnz = mjd.moment_rownnz.sum()
+    for w in range(d.nworld):
+      # rows in actuator order
+      _assert_eq(rowadr[w], np.cumsum(rownnz[w]) - rownnz[w], "moment_rowadr")
+      if not site_actuators:
+        # the same layout as MuJoCo
+        _assert_eq(rownnz[w], mjd.moment_rownnz, "moment_rownnz")
+        _assert_eq(rowadr[w], mjd.moment_rowadr, "moment_rowadr")
+        _assert_eq(colind[w, :nnz], mjd.moment_colind[:nnz], "moment_colind")
+        _assert_eq(moment[w, :nnz], mjd.actuator_moment[:nnz], "actuator_moment")
+      actuator_moment = np.zeros((mjm.nu, mjm.nv))
+      mujoco.mju_sparse2dense(actuator_moment, moment[w], rownnz[w], rowadr[w], colind[w])
+      _assert_eq(actuator_moment, mj_actuator_moment, "actuator_moment")
+
   @parameterized.parameters(1, 2)
   def test_transmission_refsite_quat(self, nworld):
     """Tests refsite rotational transmission with non-identity body and site quaternions."""
