@@ -9115,22 +9115,22 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
       head_row = efc_jtdaj_adr_in[worldid, blockid]
       if efc_state_in[worldid, head_row] != types.ConstraintState.CONE.value:
         continue
-      head_adr = efc_J_rowadr_in[worldid, head_row]
-      support = efc_J_rownnz_in[worldid, head_row]
       conid = efc_id_in[worldid, head_row]
       if wp.static(MAX_CONDIM == 3):
         condim = int(3)
       else:
         condim = contact_dim_in[conid]
-      # the rows of a contact are stored one after the other over the same columns
-      rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
-      for dim in range(1, wp.static(MAX_CONDIM)):
-        rowadr[dim] = head_adr + dim * support
       terms = curvature_terms(
         opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], ctx_Jaref_in, worldid, head_row, condim
       )
       if terms[12] == 0.0:
         continue
+      head_adr = efc_J_rowadr_in[worldid, head_row]
+      support = efc_J_rownnz_in[worldid, head_row]
+      # the rows of a contact are stored one after the other over the same columns
+      rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
+      for dim in range(1, wp.static(MAX_CONDIM)):
+        rowadr[dim] = head_adr + dim * support
       n_entries = support * (support + 1) // 2
       for entry in range(lane, n_entries, lanes):
         block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
