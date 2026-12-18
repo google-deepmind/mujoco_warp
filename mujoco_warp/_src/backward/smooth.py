@@ -1235,6 +1235,29 @@ def _actuation_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_ste
   )
 
 
+def applied_forces_backward(m: Model, d_in: Data, d_bwd: Data, lam: wp.array):
+  """Contract applied generalized and Cartesian forces with the implicit multiplier."""
+  if d_in.qfrc_applied.requires_grad:
+    wp.launch(math_bwd.accum_cols(float), dim=(d_bwd.nworld, m.nv), inputs=[lam], outputs=[d_in.qfrc_applied.grad])
+  if d_in.xfrc_applied.requires_grad:
+    wp.launch(
+      _xfrc_applied_vjp,
+      dim=(d_bwd.nworld, m.nbody),
+      inputs=[
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.dof_parentid,
+        d_bwd.xipos,
+        d_bwd.subtree_com,
+        d_bwd.cdof,
+        lam,
+      ],
+      outputs=[d_in.xfrc_applied.grad],
+    )
+
+
 def smooth_backward(
   m: Model, d_in: Data, d_out: Data, d_bwd: Data, qacc_step: wp.array, bc: BackwardContext, *, uses_velocity_solve: bool
 ):
@@ -1278,25 +1301,7 @@ def smooth_backward(
   _actuation_backward(m, d_in, d_out, d_bwd, qacc_step, bc)
 
   # Applied generalized and Cartesian forces.
-  if d_in.qfrc_applied.requires_grad:
-    wp.launch(math_bwd.accum_cols(float), dim=(d_bwd.nworld, m.nv), inputs=[bc.lam], outputs=[d_in.qfrc_applied.grad])
-  if d_in.xfrc_applied.requires_grad:
-    wp.launch(
-      _xfrc_applied_vjp,
-      dim=(d_bwd.nworld, m.nbody),
-      inputs=[
-        m.body_rootid,
-        m.body_weldid,
-        m.body_dofnum,
-        m.body_dofadr,
-        m.dof_parentid,
-        d_bwd.xipos,
-        d_bwd.subtree_com,
-        d_bwd.cdof,
-        bc.lam,
-      ],
-      outputs=[d_in.xfrc_applied.grad],
-    )
+  applied_forces_backward(m, d_in, d_bwd, bc.lam)
 
   # Inverse dynamics and velocity kinematics.
   _rne_backward(m, d_bwd, bc, uses_velocity_solve=uses_velocity_solve)

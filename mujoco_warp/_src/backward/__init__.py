@@ -15,6 +15,7 @@
 """Analytic backward passes for MuJoCo Warp."""
 
 from mujoco_warp._src import diff
+from mujoco_warp._src.backward import flex as flex_bwd
 from mujoco_warp._src.backward import forward as forward_bwd
 
 
@@ -33,5 +34,6 @@ def register(namespace: dict[str, object]) -> None:
     forward_bwd.step_backward,
     in_fields=forward_bwd.STEP_IN_FIELDS,
     out_fields=forward_bwd.STEP_OUT_FIELDS,
+    model_fields=flex_bwd.STEP_MODEL_FIELDS,
     supported=forward_bwd.step_supported,
   )

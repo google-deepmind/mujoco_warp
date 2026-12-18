@@ -129,7 +129,7 @@ MuJoCo Warp supports the same features as MuJoCo with the following exceptions:
 - **Actuator / Sensors**: `PLUGIN` types and sites in collision sensors (`distance`, `normal`, `fromto`) not yet supported
 - **Flex**: experimental — not all features are implemented or optimized yet
 
-Experimental [differentiability via Warp](https://nvidia.github.io/warp/stable/user_guide/differentiability.html) is available for `mjw.step` (passing a separate `d_out` per step) and `mjw.fwd_kinematics` on a subset of rigid-body features. See [#500](https://github.com/google-deepmind/mujoco_warp/issues/500) for progress.
+Experimental [differentiability via Warp](https://nvidia.github.io/warp/stable/user_guide/differentiability.html) is available for `mjw.step` (passing a separate `d_out` per step) and `mjw.fwd_kinematics` on a subset of features. See [#500](https://github.com/google-deepmind/mujoco_warp/issues/500) for progress.
 
 # Batch Rendering
 
