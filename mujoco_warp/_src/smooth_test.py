@@ -1447,8 +1447,8 @@ class SmoothTest(parameterized.TestCase):
     _assert_eq(d.actuator_length.numpy()[0], mjd.actuator_length, "actuator_length")
     _assert_eq(actuator_moment, mj_actuator_moment, "actuator_moment")
 
-  @parameterized.parameters("", '<motor site="s" gear="0 0 1 0 0 0"/>')
-  def test_transmission_joint_rows(self, site_actuator):
+  @parameterized.parameters(("", "NONE"), ('<motor site="s" gear="0 0 1 0 0 0"/>', "ATOMICS"))
+  def test_transmission_joint_rows(self, site_actuator, deterministic):
     """Tests the actuator_moment layout of joint transmissions."""
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
@@ -1484,6 +1484,7 @@ class SmoothTest(parameterized.TestCase):
       </mujoco>
       """,
       keyframe=0,
+      overrides={"opt.deterministic": deterministic},
       nworld=2,
     )
 
@@ -1499,6 +1500,8 @@ class SmoothTest(parameterized.TestCase):
     rownnz, rowadr, colind = d.moment_rownnz.numpy(), d.moment_rowadr.numpy(), d.moment_colind.numpy()
     nnz = mjd.moment_rownnz.sum()
     for w in range(d.nworld):
+      # rows in actuator order
+      _assert_eq(rowadr[w], np.cumsum(rownnz[w]) - rownnz[w], "moment_rowadr")
       if not site_actuator:
         # the same layout as MuJoCo
         _assert_eq(rownnz[w], mjd.moment_rownnz, "moment_rownnz")
