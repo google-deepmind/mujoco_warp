@@ -956,6 +956,107 @@ class RayTest(parameterized.TestCase):
       np.testing.assert_array_equal(geomid_mo[1, : nray // 2], -99)
       np.testing.assert_array_equal(normal_mo[1, : nray // 2], 9.0)
 
+  @parameterized.parameters(1, 2)
+  def test_rays_bvh_with_flex(self, nworld):
+    """Tests that BVH rays skip flex leaves and preserve per-world geom indexing."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <geom size="0.1" pos="0 -1.5 0.5" group="3"/>
+          <geom type="plane" size="4 4 0.1"/>
+          <geom type="box" size="0.2 0.2 0.2" pos="-1.5 0 0.5"/>
+          <body pos="0 0 1">
+            <joint type="slide"/>
+            <geom size="0.3"/>
+          </body>
+          <flexcomp name="cloth" count="3 3 1" spacing="0.2 0.2 0.2" pos="1.5 0 0.8"/>
+          <flexcomp name="rod" dim="1" count="2 1 1" spacing="0.2 0.2 0.2" pos="0 1.5 0.8"/>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qpos[1, 0] = 0.4
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_kinematics(mjm, mjd1)
+      mjds.append(mjd1)
+      mjw.kinematics(m, d)
+
+    rc = mjw.create_render_context(mjm, nworld=nworld)
+    self.assertEqual(rc.bvh_ngeom, 3)
+    self.assertEqual(rc.bvh_nflexgeom, 2)
+    mjw.refit_bvh(m, d, rc)
+
+    # Cast at sphere, box, plane through cloth, plane through rod, and upward through cloth.
+    pnt_np = np.array(
+      [
+        [0.0, 0.0, 2.5],
+        [-1.5, 0.0, 2.5],
+        [1.5, 0.0, 2.5],
+        [0.0, 1.5, 2.5],
+        [1.5, 0.0, 0.5],
+      ],
+      dtype=np.float32,
+    )
+    vec_np = np.array(
+      [
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, 1.0],
+      ],
+      dtype=np.float32,
+    )
+    nray = pnt_np.shape[0]
+    pnt = wp.array(pnt_np[None, :, :], dtype=wp.vec3)
+    vec = wp.array(vec_np[None, :, :], dtype=wp.vec3)
+    bodyexclude = wp.full(nray, -1, dtype=int)
+    geomgroup = vec6(-1, -1, -1, -1, -1, -1)
+
+    dist = wp.full((nworld, nray), wp.inf, dtype=float)
+    geomid = wp.full((nworld, nray), -99, dtype=int)
+    normal = wp.full((nworld, nray), wp.vec3(wp.inf, wp.inf, wp.inf), dtype=wp.vec3)
+    mjw.rays(m, d, pnt, vec, geomgroup, True, bodyexclude, dist, geomid, normal, rc=rc)
+
+    dist_np = dist.numpy()
+    geomid_np = geomid.numpy()
+    normal_np = normal.numpy()
+    mj_geomid = np.zeros(1, dtype=np.int32)
+    mj_normal = np.zeros(3, dtype=np.float64)
+    for w in range(nworld):
+      for r in range(nray):
+        mj_dist = mujoco.mj_ray(mjm, mjds[w], pnt_np[r], vec_np[r], None, 1, -1, mj_geomid, mj_normal)
+        self.assertEqual(geomid_np[w, r], mj_geomid[0], f"geomid w={w} r={r}")
+        np.testing.assert_allclose(dist_np[w, r], mj_dist, rtol=1e-5, atol=1e-5, err_msg=f"dist w={w} r={r}")
+        np.testing.assert_allclose(normal_np[w, r], mj_normal, rtol=1e-5, atol=1e-5, err_msg=f"normal w={w} r={r}")
+
+    np.testing.assert_array_equal(geomid_np[0], [3, 2, 1, 1, -1])
+    if nworld == 2:
+      self.assertFalse(np.allclose(dist_np[0], dist_np[1]))
+
+    # A context with only flex leaves (bvh_ngeom == 0) must return misses for every ray.
+    rc_flex_only = mjw.create_render_context(mjm, nworld=nworld, enabled_geom_groups=[5])
+    self.assertEqual(rc_flex_only.bvh_ngeom, 0)
+    self.assertEqual(rc_flex_only.bvh_nflexgeom, 2)
+    dist.fill_(wp.inf)
+    geomid.fill_(-99)
+    normal.fill_(wp.vec3(wp.inf, wp.inf, wp.inf))
+    mjw.rays(m, d, pnt, vec, geomgroup, True, bodyexclude, dist, geomid, normal, rc=rc_flex_only)
+    np.testing.assert_array_equal(geomid.numpy(), -1)
+    np.testing.assert_array_equal(dist.numpy(), -1.0)
+    np.testing.assert_array_equal(normal.numpy(), 0.0)
+
   def test_ray_module_is_unique(self):
     """Ensure _ray does not share a module with _ray_bvh."""
     self.assertNotEqual(mjw._src.ray._ray.module, mjw._src.ray._ray_bvh.module)
