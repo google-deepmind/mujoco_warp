@@ -2367,6 +2367,79 @@ class SensorTest(parameterized.TestCase):
       self.assertLess(sensordata[1, 2], 300.0)
       self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
 
+  @parameterized.product(nworld=(1, 2), cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC))
+  def test_touch_sensor_adhesion(self, nworld, cone):
+    """Tests touch sensor subtracts contact adhesion before thresholding normal force."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <geom type="plane" size="5 5 0.1" pos="0 0 1" euler="180 0 0"/>
+          <body pos="0 0 0.095">
+            <freejoint/>
+            <geom size="0.1" adhesion="20"/>
+            <site name="compress" size="0.15"/>
+          </body>
+          <body pos="1 0 0.899">
+            <freejoint/>
+            <geom size="0.1" gap="0.05" adhesion="80"/>
+            <site name="gap" size="0.15"/>
+          </body>
+          <body pos="2 0 0.901">
+            <freejoint/>
+            <geom size="0.1" adhesion="80"/>
+            <site name="tension" size="0.15"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <touch site="compress"/>
+          <touch site="gap"/>
+          <touch site="tension"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      overrides={"opt.cone": cone},
+    )
+
+    # Confirm compressive, in-gap, and touching-tension contacts all have positive solver force.
+    self.assertEqual(mjd.ncon, 3)
+    con_by_geom = {int(mjd.contact.geom[i, 1]): i for i in range(mjd.ncon)}
+    self.assertLess(mjd.contact.dist[con_by_geom[2]], 0.0)
+    self.assertGreater(mjd.contact.dist[con_by_geom[3]], 0.0)
+    self.assertLess(mjd.contact.dist[con_by_geom[4]], 0.0)
+    for i in range(mjd.ncon):
+      adr = int(mjd.contact.efc_address[i])
+      self.assertGreaterEqual(adr, 0)
+      dim = int(mjd.contact.dim[i])
+      ndim = max(1, 2 * (dim - 1)) if cone == ConeType.PYRAMIDAL else 1
+      self.assertGreater(float(np.sum(mjd.efc_force[adr : adr + ndim])), 0.0)
+    self.assertGreater(mjd.sensordata[0], 0.0)
+    np.testing.assert_array_equal(mjd.sensordata[1:], 0.0)
+
+    mjds = [mjd]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2] = 0.09
+      d.qpos.assign(qpos)
+      mjd1 = mujoco.MjData(mjm)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      mjds.append(mjd1)
+
+    d.contact.adhesion.fill_(wp.inf)
+    d.sensordata.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    sensordata = d.sensordata.numpy()
+    for w in range(nworld):
+      _assert_eq(sensordata[w], mjds[w].sensordata, f"sensordata_world_{w}")
+      np.testing.assert_array_equal(sensordata[w, 1:], 0.0)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(sensordata[0], sensordata[1]))
+
   @parameterized.product(
     nworld=(1, 2),
     case=(
