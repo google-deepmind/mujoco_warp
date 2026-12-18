@@ -4346,6 +4346,50 @@ class CollisionTest(parameterized.TestCase):
     np.testing.assert_allclose(contacts[5], cpu_normal, rtol=rtol, atol=atol)
 
   @parameterized.parameters(1, 2)
+  def test_capsule_ellipsoid_coplanar_simplex(self, nworld):
+    """A coplanar GJK simplex containing the origin must reach EPA at zero margin."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_iterations="128" ccd_tolerance="1e-10"/>
+        <worldbody>
+          <geom name="capsule" type="capsule" size=".007 .008"/>
+          <body pos=".00599 0 0">
+            <freejoint/>
+            <geom name="ellipsoid" type="ellipsoid" size=".006 .007 .008" mass="1"/>
+          </body>
+        </worldbody>
+        <contact><pair geom1="capsule" geom2="ellipsoid"/></contact>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    qpos = np.tile(mjm.qpos0, (nworld, 1)).astype(np.float32)
+    if nworld == 2:
+      qpos[1, 0] = 0.00555
+    expected = []
+    for q in qpos:
+      mjd.qpos[:] = q
+      mujoco.mj_forward(mjm, mjd)
+      self.assertEqual(mjd.ncon, 1)
+      expected.append(mjd.contact[0].dist)
+
+    if nworld == 2:
+      self.assertNotEqual(expected[0], expected[1])
+    ctx = prepare_collision_context(m, d)
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    np.testing.assert_array_equal(contacts[1], np.arange(nworld))
+    np.testing.assert_allclose(contacts[3], expected, rtol=1e-5, atol=1e-6)
+
+    # Keep existing contacts from the reduced capsule query.
+    qpos[:, 0] = [0.005722, 0.00553][:nworld]
+    contacts = self._run_warp_collision(m, d, ctx, qpos)
+    np.testing.assert_array_equal(contacts[1], np.arange(nworld))
+
+    qpos[:, 0] = [0.013001, 0.01301][:nworld]
+    self.assertEqual(self._run_warp_collision(m, d, ctx, qpos)[1].size, 0)
+
+  @parameterized.parameters(1, 2)
   def test_ellipsoid_epa_horizon(self, nworld):
     """EPA retains contacts when small ellipsoids require a larger horizon."""
     mjm, mjd, m, d = test_data.fixture(

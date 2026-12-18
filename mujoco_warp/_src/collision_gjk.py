@@ -2927,6 +2927,13 @@ def gjk_phase(
   geom1.index = result.index1
   geom2.index = result.index2
 
+  # A retained triangle contains the projection of the origin. In a coordinate plane the
+  # projection is exactly zero, even if the float32 barycentric reconstruction has a residual.
+  if result.dim == 3 and not result.separated and result.dist > tolerance:
+    extent = wp.abs(result.simplex[0]) + wp.abs(result.simplex[1]) + wp.abs(result.simplex[2])
+    if extent[0] == 0.0 or extent[1] == 0.0 or extent[2] == 0.0:
+      result.dist = 0.0
+
   # no penetration depth to recover
   if result.dist > tolerance or result.dim < 2 or result.separated:
     return False, result.dist, 1, result.x1, result.x2, empty, geom1, geom2
