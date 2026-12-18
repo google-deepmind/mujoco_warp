@@ -3340,15 +3340,7 @@ def _large_heads(
     return
   worldid = u // problems.ntree
   row0 = problems.rowadr[u]
-  nrow = group_nefc_in[u]
-  count = int(0)
-  for r in range(lane, nrow, lanes):
-    if _head(contact_efc_address_in, efc_type_in, efc_id_in, worldid, row0 + r) > -2:
-      count += 1
-  if count == 0:
-    return
-  k = wp.atomic_add(nhead_out, p, count)  # kernel_analyzer: ignore[atomic]
-  for r in range(lane, nrow, lanes):
+  for r in range(lane, group_nefc_in[u], lanes):
     row = row0 + r
     conid = _head(contact_efc_address_in, efc_type_in, efc_id_in, worldid, row)
     if conid > -2:
@@ -3360,9 +3352,9 @@ def _large_heads(
         # a contact that overflows njmax keeps only its leading rows
         while n < nmax and contact_efc_address_in[conid, n] >= 0:
           n += 1
+      k = wp.atomic_add(nhead_out, p, 1)  # kernel_analyzer: ignore[atomic]
       heads_out[worldid, row0 + k] = row
       head_nrow_out[worldid, row0 + k] = n
-      k += 1
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -3525,10 +3517,9 @@ def _large_mark(nwords: int, tile: int):
 @wp.kernel(module="unique", enable_backward=False)
 def _large_rhs(
   # In:
-  pool_unit_in: wp.array[int],
   pool_world_in: wp.array[int],
   pool_vbase_in: wp.array[int],
-  group_nv_in: wp.array[int],
+  pool_ndof_in: wp.array[int],
   done_in: wp.array[bool],
   grad_in: wp.array3d[float],
   # Out:
@@ -3540,7 +3531,7 @@ def _large_rhs(
     return
   w = pool_world_in[p]
   row = pool_vbase_in[p] + r
-  rhs_work_out[w, row, 0] = wp.where(r < group_nv_in[pool_unit_in[p]], grad_in[w, row, 0], 0.0)
+  rhs_work_out[w, row, 0] = wp.where(r < pool_ndof_in[p], grad_in[w, row, 0], 0.0)
 
 
 def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: _Large):
@@ -3558,7 +3549,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     outputs=[lg.done, lg.factor, lg.col_mask, lg.is_diag, lg.factor_cone],
   )
   wp.launch(
-    _large_mark(lg.col_mask.shape[2], _large_tile(m, d)),
+    _large_mark(lg.col_mask.shape[2], T),
     dim=(n, _large_lanes(d)),
     inputs=[
       m.dof_treeid,
@@ -3587,7 +3578,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   wp.launch(
     _large_rhs,
     dim=(n, nt * T),
-    inputs=[pool.unit, pool.world, pool.vbase, g.group_nv.reshape(flat), lg.done, ctx.grad],
+    inputs=[pool.world, pool.vbase, pool.ndof, lg.done, ctx.grad],
     outputs=[lg.rhs_work],
   )
   # the symbolic factorization where they factorize (solver._symbolic_cholesky_sparse_tiles)
@@ -3989,8 +3980,7 @@ def _large_flip(
   round_in: wp.array[int],
   pool_unit_in: wp.array[int],
   lanes: int,
-  pool_base_in: wp.array[int],
-  pool_ntile_in: wp.array[int],
+  pool: solver.PoolProblems,
   large_tile: int,
   dof2row_in: wp.array2d[int],
   done_in: wp.array[bool],
@@ -4013,8 +4003,8 @@ def _large_flip(
   row0 = problems.rowadr[u]
   vbase = problems.dofadr[u]
   n = problems.ndof[u]
-  base = pool_base_in[p]
-  ntile = pool_ntile_in[p]
+  base = pool.base[p]
+  ntile = pool.ntile[p]
   T = large_tile
   W = H_out.shape[2]
   for k in range(lane // 32, flips_in[p][0], lanes // 32):
@@ -4360,8 +4350,7 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       lg.round,
       unit,
       lanes,
-      lg.pool.base,
-      lg.pool.ntile,
+      lg.pool,
       _large_tile(m, d),
       ctx.dof2row,
       done,
