@@ -5507,18 +5507,18 @@ def _is_dof_asleep(dof_treeid: wp.array[int], tree_awake_in: wp.array2d[int], wo
 
 @cache_kernel
 def _update_gradient_init_h_sparse(
-  has_friction: bool = True, enable_sleep: bool = False, permuted: bool = False, scatter_m: bool = False, pool: int = 0
+  has_friction: bool = True, enable_sleep: bool = False, permuted: bool = False, scatter_m: bool = False, pool_tile: int = 0
 ):
   """Initializes upper triangle of ctx.h; when scatter_m=True, CSR M is scattered afterwards.
 
-  pool: the tile size of the problems of PoolProblems instead of the worlds (H's upper tiles as rows
-  of the pool, see _cholesky_sparse_column), their DOFs mapped by row2dof.
+  pool_tile: the tile size of the problems of PoolProblems instead of the worlds (H's upper tiles as
+  rows of the pool, see _cholesky_sparse_column), their DOFs mapped by row2dof.
   """
   HAS_FRICTION = has_friction
   ENABLE_SLEEP = enable_sleep
   PERMUTED = permuted
   READ_M = not scatter_m
-  POOL = pool
+  POOL = pool_tile
 
   @wp.func
   def entry(
@@ -7259,12 +7259,12 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
       ntiles = pool_in.ntile[worldid]
       if tk > ntiles:
         return
-      w = pool_in.world[worldid]
+      pw = pool_in.world[worldid]
       R = ntiles * wp.static(TILE_SIZE)
-      hfactor = _pool_view(ctx_hfactor_out[w], pool_in.base[worldid], R, R)
-      rhs_work = _pool_view(rhs_work_out[w], pool_in.vbase[worldid], R, 1)
+      hfactor = _pool_view(ctx_hfactor_out[pw], pool_in.base[worldid], R, R)
+      rhs_work = _pool_view(rhs_work_out[pw], pool_in.vbase[worldid], R, 1)
       # H's upper tiles as rows of the pool: tile (ti, tj) from row (ti * ntiles + tj) * TILE_SIZE
-      src = _pool_view(ctx_h_in[w], pool_in.base[worldid], ntiles * ntiles * wp.static(TILE_SIZE), wp.static(TILE_SIZE))
+      src = _pool_view(ctx_h_in[pw], pool_in.base[worldid], ntiles * ntiles * wp.static(TILE_SIZE), wp.static(TILE_SIZE))
       if not factor:
         src = hfactor
     else:
