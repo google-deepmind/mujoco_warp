@@ -1993,6 +1993,10 @@ class Model:
     rangefinder_sensor_adr: map sensor id to starting rangefinder ray id (nsensor,)
     sensor_collision_start_adr: address for sensor's first
                                 item in collision
+    sensor_collision_pair: geom pairs of collision sensors, ordered by
+                           geom type as in narrowphase (nsensorcollision, 2)
+    sensor_collision_pair_type_count: count of each geom pair type in
+                                      sensor_collision_pair
     collision_sensor_adr: map sensor id to collision id      (nsensor,)
     sensor_touch_adr: addresses for touch sensors
     sensor_limitfrc_adr: address for limit force sensors
@@ -2679,6 +2683,8 @@ class Model:
   sensor_rangefinder_adr: array("nrangefinder", int)
   rangefinder_sensor_adr: array("nsensor", int)
   sensor_collision_start_adr: array("nsensor_collision_start_adr", int)
+  sensor_collision_pair: array("nsensorcollision", wp.vec2i)
+  sensor_collision_pair_type_count: tuple[int, ...]
   collision_sensor_adr: array("nsensor", int)
   sensor_touch_adr: array("nsensor_touch", int)
   sensor_limitfrc_adr: array("nsensor_limitfrc", int)
