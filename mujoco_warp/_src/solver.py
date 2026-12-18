@@ -5556,12 +5556,12 @@ def _is_dof_asleep(dof_treeid: wp.array[int], tree_awake_in: wp.array2d[int], wo
 
 @cache_kernel
 def _update_gradient_init_h_sparse(
-  has_friction: bool = True, enable_sleep: bool = False, permuted: bool = False, scatter_m: bool = False, pool: bool = False
+  has_friction: bool = True, enable_sleep: bool = False, permuted: bool = False, scatter_m: bool = False, pool: int = 0
 ):
   """Initializes upper triangle of ctx.h; when scatter_m=True, CSR M is scattered afterwards.
 
-  pool: the problems of PoolProblems instead of the worlds (H's upper tiles as rows of the pool, see
-  _cholesky_sparse_column), their DOFs mapped by row2dof.
+  pool: the tile size of the problems of PoolProblems instead of the worlds (H's upper tiles as rows
+  of the pool, see _cholesky_sparse_column), their DOFs mapped by row2dof.
   """
   HAS_FRICTION = has_friction
   ENABLE_SLEEP = enable_sleep
@@ -5638,7 +5638,7 @@ def _update_gradient_init_h_sparse(
     sector = wp.static(_INIT_H_SECTOR)
     if wp.static(POOL):
       # row i of a problem: its rows in the tiles (ti, tj >= ti), _INIT_H_SECTOR entries at a time
-      T = wp.static(types.TILE_SIZE_CHOLESKY_LARGE)
+      T = wp.static(POOL)
       w = pool_in.world[worldid]
       ntile = pool_in.ntile[worldid]
       if i >= ntile * T:
@@ -8858,13 +8858,14 @@ def JTDACJ_sparse(
   cone_type: types.ConeType,
   max_condim: int,
   block_dim: int = types.BlockDim.update_gradient_JTDAJ_sparse,
-  pool: int = 0,
+  pool: bool = False,
   max_records: int = 0,
   is_discrete: bool = False,
   permuted: bool = False,
   deterministic: bool = False,
 ):
-  # pool: the tile size of the island tile pool H is stored in (0: a dense H per world)
+  # pool: H is the island tile pool, entry (a, b), a <= b, at float pool_row[a] + pool_col[b]
+  # (see island_solver._dof_row); else a dense H per world
   POOL = pool
   IS_DISCRETE = is_discrete
   ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -8897,7 +8898,7 @@ def JTDACJ_sparse(
     efc_state_in: wp.array2d[int],
     # In:
     pool_row_in: wp.array2d[int],
-    ctx_h_dof_local_in: wp.array2d[int],
+    pool_col_in: wp.array2d[int],
     ctx_Jaref_in: wp.array2d[float],
     ctx_done_in: wp.array[bool],
     groups_per_world: int,
@@ -8979,13 +8980,11 @@ def JTDACJ_sparse(
             row_b = pool_row_in[worldid, dof_col]
             if row_a < 0 or row_b < 0:
               continue
-            la = ctx_h_dof_local_in[worldid, dof_row]
-            lb = ctx_h_dof_local_in[worldid, dof_col]
-            # entry (la, lb) of the group's block in the tile pool, in its upper triangle
-            if la <= lb:
-              wp.atomic_add(h_out[worldid, row_a + wp.static(POOL) * (lb // wp.static(POOL))], lb % wp.static(POOL), hval)
-            else:
-              wp.atomic_add(h_out[worldid, row_b + wp.static(POOL) * (la // wp.static(POOL))], la % wp.static(POOL), hval)
+            col_a = pool_col_in[worldid, dof_row]
+            col_b = pool_col_in[worldid, dof_col]
+            # the entry in the group's upper triangle (the columns grow with the DOFs)
+            f = wp.where(col_a <= col_b, row_a + col_b, row_b + col_a)
+            wp.atomic_add(h_out[worldid, f // h_out.shape[2]], f % h_out.shape[2], hval)
             continue
           if wp.static(PERMUTED):
             dof_row = h_perm[dof_row]
@@ -9264,7 +9263,7 @@ def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: Solver
 
 
 @cache_kernel
-def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: bool, pool: int = 0):
+def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: bool, pool: bool = False):
   """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J).
 
   pool: as JTDACJ_sparse's.
@@ -9294,7 +9293,7 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
     efc_state_in: wp.array2d[int],
     # In:
     pool_row_in: wp.array2d[int],
-    ctx_h_dof_local_in: wp.array2d[int],
+    pool_col_in: wp.array2d[int],
     ctx_Jaref_in: wp.array2d[float],
     ctx_done_in: wp.array[bool],
     refactor_count_in: wp.array[int],
@@ -9340,17 +9339,12 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
           row_b = pool_row_in[worldid, dof_col]
           if row_a < 0 or row_b < 0:
             continue
-          la = ctx_h_dof_local_in[worldid, dof_row]
-          lb = ctx_h_dof_local_in[worldid, dof_col]
-          # entry (la, lb) of the group's block in the tile pool, in its upper triangle
-          if la <= lb:
-            wp.atomic_add(
-              ctx_h_out[worldid, row_a + wp.static(POOL) * (lb // wp.static(POOL))], lb % wp.static(POOL), scale * hval
-            )  # kernel_analyzer: ignore[atomic]
-          else:
-            wp.atomic_add(
-              ctx_h_out[worldid, row_b + wp.static(POOL) * (la // wp.static(POOL))], la % wp.static(POOL), scale * hval
-            )  # kernel_analyzer: ignore[atomic]
+          col_a = pool_col_in[worldid, dof_row]
+          col_b = pool_col_in[worldid, dof_col]
+          f = wp.where(col_a <= col_b, row_a + col_b, row_b + col_a)
+          wp.atomic_add(
+            ctx_h_out[worldid, f // ctx_h_out.shape[2]], f % ctx_h_out.shape[2], scale * hval
+          )  # kernel_analyzer: ignore[atomic]
           continue
         if wp.static(PERMUTED):
           dof_row = h_perm[dof_row]

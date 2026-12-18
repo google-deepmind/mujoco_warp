@@ -1201,35 +1201,46 @@ def _dof_row(
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
+  group_nv_in: wp.array2d[int],
+  large: int,
+  large_tile: int,
   nrow: int,
   in_pool: bool,
   # Out:
   row2dof_out: wp.array2d[int],
   dof2row_out: wp.array2d[int],
   dof_poolrow_out: wp.array2d[int],
-  dof_local_out: wp.array2d[int],
+  dof_poolcol_out: wp.array2d[int],
 ) -> int:
-  """A DOF's aligned row (-1 outside the awake groups), pool row (first tile column) and index.
+  """A DOF's aligned row (-1 outside the awake groups) and its parts of H's entries in the pool.
 
+  H's entry (a, b), a <= b, of a group is pool float poolrow[a] + poolcol[b]: tiles of _TILE, those
+  of large groups (more than large DOFs) of large_tile, as the world solver's (m.M_tile_size).
   in_pool: the DOF's group has its H in the pool; else the pool row stays -1, and the sparse H
   assembly skips the group's entries.
   """
   row = int(-1)
   poolrow = int(-1)
-  local = int(-1)
+  col = int(-1)
   if g >= 0:
     ntile = ntile_in[worldid, g]
     if ntile > 0:
       local = map_dof2idof_in[worldid, dofid] - group_idofadr_in[worldid, g]
       row = vbase_in[worldid, g] + local
+      T = _TILE
+      ndof = group_nv_in[worldid, g]
+      if large > 0 and ndof > large:
+        T = large_tile
+        ntile = (ndof + T - 1) // T
+      col = T * T * (local // T) + local % T
       if in_pool:
-        poolrow = _TILE * (tilebase_in[worldid, g] + (local // _TILE) * ntile) + local % _TILE
+        poolrow = _TILE * _TILE * tilebase_in[worldid, g] + T * T * (local // T) * ntile + T * (local % T)
       row2dof_out[worldid, row] = dofid
   # a row of a group can have nonzeros on a sleeping tree's DOFs, which are in no group: they map
   # to the last row, where the start point and the search stay zero
   dof2row_out[worldid, dofid] = wp.where(row >= 0, row, nrow - 1)
   dof_poolrow_out[worldid, dofid] = poolrow
-  dof_local_out[worldid, dofid] = local
+  dof_poolcol_out[worldid, dofid] = col
   return row
 
 
@@ -1251,6 +1262,8 @@ def _dofs(
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
+  large: int,
+  large_tile: int,
   onchip: bool,
   # Data out:
   qacc_out: wp.array2d[float],
@@ -1260,7 +1273,7 @@ def _dofs(
   row2dof_out: wp.array2d[int],
   dof2row_out: wp.array2d[int],
   dof_poolrow_out: wp.array2d[int],
-  dof_local_out: wp.array2d[int],
+  dof_poolcol_out: wp.array2d[int],
   iqacc_out: wp.array2d[float],
   iqfrc_smooth_out: wp.array2d[float],
   iMa_out: wp.array2d[float],
@@ -1285,12 +1298,15 @@ def _dofs(
     tilebase_in,
     ntile_in,
     vbase_in,
+    group_nv_in,
+    large,
+    large_tile,
     iqacc_out.shape[1],
     in_pool,
     row2dof_out,
     dof2row_out,
     dof_poolrow_out,
-    dof_local_out,
+    dof_poolcol_out,
   )
   if row >= 0:
     iqacc_out[worldid, row] = qacc0_in[worldid, dofid]
@@ -1324,7 +1340,7 @@ def _create_context(
     row2dof=wp.empty((nworld, nrow), dtype=int),
     dof2row=wp.empty((nworld, nv), dtype=int),
     dof_poolrow=wp.empty((nworld, nv), dtype=int),
-    dof_local=wp.empty((nworld, nv), dtype=int),
+    dof_poolcol=wp.empty((nworld, nv), dtype=int),
     qacc=wp.empty((nworld, nrow), dtype=float),
     Ma=wp.empty((nworld, nrow), dtype=float),
     qfrc_smooth=wp.empty((nworld, nrow), dtype=float),
@@ -1430,7 +1446,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
   def sparse_h():
     # dense rows have no constraint groups
     block_dim = m.block_dim.update_gradient_JTDAJ_sparse
-    kernel = JTDACJ_sparse(types.ConeType.PYRAMIDAL, 3, block_dim, _TILE)
+    kernel = JTDACJ_sparse(types.ConeType.PYRAMIDAL, 3, block_dim, True)
     groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
     wp.launch(
       kernel,
@@ -1451,7 +1467,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
         d.efc.D,
         d.efc.state,
         ctx.dof_poolrow,
-        ctx.dof_local,
+        ctx.dof_poolcol,
         ctx.row_jaref,
         ctx.world_done,
         groups_per_world,
@@ -2731,6 +2747,8 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.tilebase,
       ctx.ntile,
       ctx.vbase,
+      _large_nv(m),
+      _large_tile(m),
       onchip == _ONCHIP_ALL,
     ],
     outputs=[
@@ -2740,7 +2758,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.row2dof,
       ctx.dof2row,
       ctx.dof_poolrow,
-      ctx.dof_local,
+      ctx.dof_poolcol,
       ctx.qacc,
       ctx.qfrc_smooth,
       ctx.Ma,
@@ -2875,12 +2893,15 @@ def _hessian_dofs(
   tilebase_in: wp.array2d[int],
   ntile_in: wp.array2d[int],
   vbase_in: wp.array2d[int],
+  group_nv_in: wp.array2d[int],
+  large: int,
+  large_tile: int,
   grad_in: wp.array2d[float],
   # Out:
   row2dof_out: wp.array2d[int],
   dof2row_out: wp.array2d[int],
   dof_poolrow_out: wp.array2d[int],
-  dof_local_out: wp.array2d[int],
+  dof_poolcol_out: wp.array2d[int],
   igrad_out: wp.array2d[float],
   rhs_out: wp.array2d[float],
 ):
@@ -2895,12 +2916,15 @@ def _hessian_dofs(
     tilebase_in,
     ntile_in,
     vbase_in,
+    group_nv_in,
+    large,
+    large_tile,
     igrad_out.shape[1],
     True,
     row2dof_out,
     dof2row_out,
     dof_poolrow_out,
-    dof_local_out,
+    dof_poolcol_out,
   )
   grad = grad_in[worldid, dofid]
   if row >= 0:
@@ -2935,7 +2959,7 @@ def _hessian_search(
   # In:
   done_in: wp.array[bool],
   dof2row_in: wp.array2d[int],
-  dof_local_in: wp.array2d[int],
+  dof_poolcol_in: wp.array2d[int],
   isearch_in: wp.array2d[float],
   grad_in: wp.array2d[float],
   minv_grad_in: wp.array2d[float],
@@ -2946,7 +2970,7 @@ def _hessian_search(
   worldid, dofid = wp.tid()
   if done_in[worldid]:
     return
-  if dof_local_in[worldid, dofid] >= 0:
+  if dof_poolcol_in[worldid, dofid] >= 0:
     search_out[worldid, dofid] = isearch_in[worldid, dof2row_in[worldid, dofid]]
     return
   if tree_awake_in:
@@ -3053,8 +3077,19 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
   wp.launch(
     _hessian_dofs,
     dim=(d.nworld, m.nv),
-    inputs=[d.map_dof2idof, g.dof_group, g.group_idofadr, ctx.tilebase, ctx.ntile, ctx.vbase, solver_ctx.grad],
-    outputs=[ctx.row2dof, ctx.dof2row, ctx.dof_poolrow, ctx.dof_local, ctx.grad.reshape((d.nworld, nrow)), rhs],
+    inputs=[
+      d.map_dof2idof,
+      g.dof_group,
+      g.group_idofadr,
+      ctx.tilebase,
+      ctx.ntile,
+      ctx.vbase,
+      g.group_nv,
+      _large_nv(m),
+      _large_tile(m),
+      solver_ctx.grad,
+    ],
+    outputs=[ctx.row2dof, ctx.dof2row, ctx.dof_poolrow, ctx.dof_poolcol, ctx.grad.reshape((d.nworld, nrow)), rhs],
   )
   wp.launch(_skip_done, dim=(d.nworld, m.ntree), inputs=[solver_ctx.done], outputs=[ctx.done, ctx.world_done])
   lg = _large_setup(m, d, ctx, g)
@@ -3073,13 +3108,18 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
       d.tree_awake if m.opt.enableflags & types.EnableBit.SLEEP else None,
       solver_ctx.done,
       ctx.dof2row,
-      ctx.dof_local,
+      ctx.dof_poolcol,
       ctx.search.reshape((d.nworld, nrow)),
       solver_ctx.grad,
       minv_grad,
     ],
     outputs=[solver_ctx.search],
   )
+
+
+def _large_tile(m: types.Model) -> int:
+  """The tile size of the large groups' H: the world solver's (16 up to CHOLESKY_LARGE_DIM DOFs)."""
+  return m.M_tile_size
 
 
 def _large_nv(m: types.Model) -> int:
@@ -3136,7 +3176,7 @@ def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
   # a world has at most nv // (large + 1) large groups
   n = d.nworld * (m.nv // (_large_nv(m) + 1))
-  nt = _blocked_rows(m.nv) // _TILE
+  nt = (m.nv + _large_tile(m) - 1) // _large_tile(m)
   nwords = (nt + 63) // 64
   pool = solver.PoolProblems()
   pool.world = wp.empty(n, dtype=int)
@@ -3202,6 +3242,7 @@ def _large_init(
   group_nv_in: wp.array[int],
   ntile_count_in: wp.array[int],
   ntile_slot_in: wp.array[int],
+  large_tile: int,
   # Out:
   round_out: wp.array[int],
   active_out: wp.array[int],
@@ -3242,7 +3283,7 @@ def _large_init(
   factor_mode_out[u] = 0
   pool_world_out[r] = u // ntree
   pool_base_out[r] = _TILE * _TILE * tilebase_in[u]
-  pool_ntile_out[r] = nt
+  pool_ntile_out[r] = (group_nv_in[u] + large_tile - 1) // large_tile
   pool_vbase_out[r] = vbase_in[u]
   pool_ndof_out[r] = group_nv_in[u]
 
@@ -3375,7 +3416,7 @@ def _large_mask_init(
 
 
 @cache_kernel
-def _large_mark(nwords: int):
+def _large_mark(nwords: int, tile: int):
   """The tiles of H with entries of M, quadratic rows or cone contacts, where they factorize.
 
   As solver._mark_h_tile_pattern_efc: a row's tiles collected in registers, an atomic per tile.
@@ -3447,7 +3488,7 @@ def _large_mark(nwords: int):
       # a tree's first DOF: its M block spans its DOFs' tiles
       if dof == tree_dofadr[tree]:
         tiles = tiles_t()
-        for t in range(la // _TILE, (la + tree_dofnum[tree] - 1) // _TILE + 1):
+        for t in range(la // wp.static(tile), (la + tree_dofnum[tree] - 1) // wp.static(tile) + 1):
           tiles = add(tiles, t)
         mark(p, tiles, col_mask_out)
     row0 = problems.rowadr[u]
@@ -3470,7 +3511,7 @@ def _large_mark(nwords: int):
           li = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + i]] - vbase
           # not the DOFs of a sleeping tree, which are outside the group
           if li >= 0 and li < n:
-            tiles = add(tiles, li // _TILE)
+            tiles = add(tiles, li // wp.static(tile))
         mark(p, tiles, col_mask_out)
 
   return kernel
@@ -3503,7 +3544,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   Refactorized where H changed.
   """
   flat = d.nworld * m.ntree
-  n, nt = lg.col_cnt.shape[0], lg.col_cnt.shape[1]
+  n, nt, T = lg.col_cnt.shape[0], lg.col_cnt.shape[1], _large_tile(m)
   pool = lg.pool
   wp.launch(
     _large_mask_init,
@@ -3512,7 +3553,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     outputs=[lg.done, lg.factor, lg.col_mask, lg.is_diag, lg.factor_cone],
   )
   wp.launch(
-    _large_mark(lg.col_mask.shape[2]),
+    _large_mark(lg.col_mask.shape[2], _large_tile(m)),
     dim=(n, _large_lanes(d)),
     inputs=[
       m.dof_treeid,
@@ -3540,7 +3581,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     _large_cone_contacts(m, d, ctx, lg, 1.0)
   wp.launch(
     _large_rhs,
-    dim=(n, nt * _TILE),
+    dim=(n, nt * T),
     inputs=[pool.unit, pool.world, pool.vbase, g.group_nv.reshape(flat), lg.done, ctx.grad],
     outputs=[lg.rhs_work],
   )
@@ -3556,7 +3597,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   # as the world solver: a block per problem for many worlds (solver._use_multiblock_cholesky)
   if d.nworld > solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD:
     wp.launch_tiled(
-      solver._update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(_TILE, nt * _TILE, nt * _TILE, False, True, True),
+      solver._update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(T, nt * T, nt * T, False, True, True),
       dim=n,
       inputs=[done, ctx.grad, lg.rhs_work, ctx.H, lg.row_mask, lg.col_mask, lg.is_diag, factor, factor, pool, ctx.U],
       outputs=[ctx.search, ctx.search_dot.reshape(flat), ctx.newton_decrement.reshape(flat)],
@@ -3584,7 +3625,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
       ctx.search_dot.reshape(flat),
       ctx.newton_decrement.reshape(flat),
       pool,
-      _TILE,
+      T,
     )
   if elliptic:
     _large_cone_contacts(m, d, ctx, lg, -1.0)
@@ -3943,8 +3984,9 @@ def _large_flip(
   round_in: wp.array[int],
   pool_unit_in: wp.array[int],
   lanes: int,
-  tilebase_in: wp.array[int],
-  ntile_in: wp.array[int],
+  pool_base_in: wp.array[int],
+  pool_ntile_in: wp.array[int],
+  large_tile: int,
   dof2row_in: wp.array2d[int],
   done_in: wp.array[bool],
   row_w_in: wp.array2d[float],
@@ -3966,8 +4008,10 @@ def _large_flip(
   row0 = problems.rowadr[u]
   vbase = problems.dofadr[u]
   n = problems.ndof[u]
-  tilebase = tilebase_in[u]
-  ntile = ntile_in[u]
+  base = pool_base_in[p]
+  ntile = pool_ntile_in[p]
+  T = large_tile
+  W = H_out.shape[2]
   for k in range(lane // 32, flips_in[p][0], lanes // 32):
     row = flip_rows_in[worldid, row0 + k]
     w = row_w_in[worldid, row]
@@ -3981,8 +4025,11 @@ def _large_flip(
       lj = dof2row_in[worldid, efc_J_colind_in[worldid, 0, rowadr + j]] - vbase
       # not the DOFs of a sleeping tree, which are outside the group
       if h != 0.0 and li >= 0 and li < n and lj >= 0 and lj < n:
-        rc = _pool_rc(tilebase, ntile, li, lj)
-        wp.atomic_add(H_out[worldid, rc[0]], rc[1], h)  # kernel_analyzer: ignore[atomic]
+        a = wp.min(li, lj)
+        b = wp.max(li, lj)
+        # the pool's float of the entry (see _dof_row)
+        f = base + T * T * ((a // T) * ntile + b // T) + T * (a % T) + b % T
+        wp.atomic_add(H_out[worldid, f // W], f % W, h)  # kernel_analyzer: ignore[atomic]
 
 
 @cache_kernel
@@ -4133,10 +4180,10 @@ def _large_lanes(d: types.Data) -> int:
 
 def _seed_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
   """H = M (identity on padding) for the large groups not done: the world solver's initial H."""
-  nt = lg.col_cnt.shape[1]
+  nt, T = lg.col_cnt.shape[1], _large_tile(m)
   wp.launch(
-    solver._update_gradient_init_h_sparse(True, False, False, False, True),
-    dim=(lg.pool.unit.shape[0], nt * _TILE, solver._INIT_H_SECTOR),
+    solver._update_gradient_init_h_sparse(True, False, False, False, T),
+    dim=(lg.pool.unit.shape[0], nt * T, solver._INIT_H_SECTOR),
     inputs=[
       m.nv,
       m.dof_treeid,
@@ -4152,7 +4199,8 @@ def _seed_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
       lg.pool,
       ctx.row2dof,
     ],
-    outputs=[ctx.H],
+    # the pool as rows of T (the problems' H starts at a float of base)
+    outputs=[ctx.H.reshape((d.nworld, -1, T))],
   )
 
 
@@ -4161,7 +4209,7 @@ def _large_cone_contacts(m: types.Model, d: types.Data, ctx: types.IslandContext
 
   As solver._newton_direction_elliptic, over the contacts _large_mark lists.
   """
-  kernel = solver._add_cone_contacts_sparse(max(3, int(m.nmaxcondim)), False, False, _TILE)
+  kernel = solver._add_cone_contacts_sparse(max(3, int(m.nmaxcondim)), False, False, True)
   groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
   wp.launch(
     kernel,
@@ -4181,7 +4229,7 @@ def _large_cone_contacts(m: types.Model, d: types.Data, ctx: types.IslandContext
       d.efc.D,
       d.efc.state,
       ctx.dof_poolrow,
-      ctx.dof_local,
+      ctx.dof_poolcol,
       ctx.row_jaref,
       ctx.world_done,
       None,
@@ -4307,8 +4355,9 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       lg.round,
       unit,
       lanes,
-      ctx.tilebase.reshape(flat),
-      ctx.ntile.reshape(flat),
+      lg.pool.base,
+      lg.pool.ntile,
+      _large_tile(m),
       ctx.dof2row,
       done,
       ctx.row_w,
@@ -4414,6 +4463,7 @@ def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       g.group_nv.reshape(flat),
       lg.ntile_count,
       lg.ntile_slot,
+      _large_tile(m),
     ],
     outputs=[
       lg.round,

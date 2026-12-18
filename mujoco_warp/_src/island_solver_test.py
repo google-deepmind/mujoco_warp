@@ -51,6 +51,25 @@ def _islands(m, on: bool):
     m.opt.disableflags |= int(DisableBit.ISLAND)
 
 
+def _pool_block(m, ctx, w, i, n, pool):
+  """Group i's n x n block of a pool (H or U) and its tile size: as island_solver._dof_row."""
+  tile, ntile = island_solver._TILE, ctx.ntile.numpy()[w, i]
+  large = island_solver._large_nv(m)
+  if large and n > large:
+    tile = island_solver._large_tile(m)
+    ntile = (n + tile - 1) // tile
+  return pool[w].reshape(-1)[ctx.tilebase.numpy()[w, i] * island_solver._TILE**2 :], tile, ntile
+
+
+def _pool_h(m, ctx, w, i, n):
+  """Group i's symmetric H from its upper tiles in the pool."""
+  flat, tile, ntile = _pool_block(m, ctx, w, i, n, ctx.H.numpy())
+  r, c = np.triu_indices(n)
+  hess = np.zeros((n, n))
+  hess[r, c] = flat[tile * tile * ((r // tile) * ntile + c // tile) + tile * (r % tile) + c % tile]
+  return hess + np.triu(hess, 1).T
+
+
 def _megakernel_groups():
   """Every group on the island megakernel: groups solved on-chip leave no state in the context."""
   return mock.patch.object(island_solver, "_onchip_groups", return_value=0)
@@ -484,7 +503,7 @@ class IslandSolverTest(parameterized.TestCase):
     mujoco.mj_fullM(mjm, mjd, M)
     J = _dense_J(d)
     D = d.efc.D.numpy()[0]
-    H, row2dof = ctx.H.numpy()[0], ctx.row2dof.numpy()[0]
+    row2dof = ctx.row2dof.numpy()[0]
     row_quad = ctx.row_quad.numpy()[0]
     iefc2efc = d.map_iefc2efc.numpy()[0]
     g = island.group_buffers(m, d)
@@ -496,7 +515,7 @@ class IslandSolverTest(parameterized.TestCase):
     for i in range(g.ngroup.numpy()[0]):
       # groups with dense rows (single trees) and sparse ones alike: a block of the pool
       ndense += width[i] > 0
-      c, tilebase, vbase = ctx.ntile.numpy()[0, i], ctx.tilebase.numpy()[0, i], ctx.vbase.numpy()[0, i]
+      c, vbase = ctx.ntile.numpy()[0, i], ctx.vbase.numpy()[0, i]
       ntiles.append(c)
       dofs = row2dof[vbase : vbase + island_nv[i]]
       rows = range(island_iefcadr[i], island_iefcadr[i] + island_nefc[i])
@@ -507,11 +526,7 @@ class IslandSolverTest(parameterized.TestCase):
         if row_quad[r]:
           Jr = J[iefc2efc[r], dofs]
           Hi += D[iefc2efc[r]] * np.outer(Jr, Jr)
-      for a in range(len(dofs)):
-        for b in range(a, len(dofs)):
-          T = island_solver._TILE
-          entry = H[T * (tilebase + (a // T) * c + b // T) + a % T, b % T]
-          np.testing.assert_allclose(entry, Hi[a, b], rtol=1e-4, atol=1e-4, err_msg=f"group {i} ({a}, {b})")
+      np.testing.assert_allclose(_pool_h(m, ctx, 0, i, len(dofs)), Hi, rtol=1e-4, atol=1e-4, err_msg=f"group {i}")
     # a block over one tile per side
     self.assertGreater(max(ntiles), 1)
     # H holds the rows that are quadratic at the end
@@ -553,7 +568,7 @@ class IslandSolverTest(parameterized.TestCase):
     _prefill(d)
     ctx = island_solver.solve(m, d)
     g = island.group_buffers(m, d)
-    H, U, niter = ctx.H.numpy(), ctx.U.numpy(), ctx.niter.numpy()
+    U, niter = ctx.U.numpy(), ctx.niter.numpy()
     nblocked = 0
     for w in range(d.nworld):
       for i in range(g.ngroup.numpy()[w]):
@@ -562,14 +577,10 @@ class IslandSolverTest(parameterized.TestCase):
           continue
         nblocked += 1
         # U packs the group's factor row-major; H keeps its upper tiles in the pool
-        tile = island_solver._TILE
-        ntile, tilebase = ctx.ntile.numpy()[w, i], ctx.tilebase.numpy()[w, i]
+        flat, tile, ntile = _pool_block(m, ctx, w, i, n, U)
         size = ntile * tile
-        factor = np.triu(U[w].reshape(-1)[tilebase * tile * tile :][: size * size].reshape(size, size)[:n, :n])
-        r, c = np.triu_indices(n)
-        hess = np.zeros((n, n))
-        hess[r, c] = H[w, tile * (tilebase + (r // tile) * ntile + c // tile) + r % tile, c % tile]
-        hess = hess + np.triu(hess, 1).T
+        factor = np.triu(flat[: size * size].reshape(size, size)[:n, :n])
+        hess = _pool_h(m, ctx, w, i, n)
         np.testing.assert_allclose(factor.T @ factor, hess, atol=1e-5 * np.abs(hess).max(), err_msg=f"world {w}")
     self.assertGreater(nblocked, 0)
     self.assertGreater(niter.max(), 1)

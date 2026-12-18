@@ -2961,7 +2961,7 @@ class IslandContext:
   row2dof: array("nworld", "*", int)
   dof2row: array("nworld", "*", int)
   dof_poolrow: array("nworld", "*", int)
-  dof_local: array("nworld", "*", int)
+  dof_poolcol: array("nworld", "*", int)
   # DOFs in tile-aligned island rows (padding is zero)
   qacc: array("nworld", "*", float)
   Ma: array("nworld", "*", float)
