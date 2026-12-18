@@ -9281,11 +9281,15 @@ def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: Solver
 
 
 @cache_kernel
-def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: bool):
-  """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J)."""
+def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: bool, pool: int = 0):
+  """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J).
+
+  pool: as JTDACJ_sparse's.
+  """
   MAX_CONDIM = max_condim
   SKIP_UNCHANGED = skip_unchanged
   PERMUTED = permuted
+  POOL = pool
   curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
 
   @wp.kernel(module="unique", enable_backward=False)
@@ -9306,6 +9310,8 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
     efc_D_in: wp.array2d[float],
     efc_state_in: wp.array2d[int],
     # In:
+    pool_row_in: wp.array2d[int],
+    ctx_h_dof_local_in: wp.array2d[int],
     ctx_Jaref_in: wp.array2d[float],
     ctx_done_in: wp.array[bool],
     refactor_count_in: wp.array[int],
@@ -9345,10 +9351,27 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
         block_row = entry - block_col * (block_col + 1) // 2
         dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
         dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
+        hval = hessian_entry(efc_J_in, terms, rowadr, worldid, block_row, block_col, condim)
+        if wp.static(POOL):
+          row_a = pool_row_in[worldid, dof_row]
+          row_b = pool_row_in[worldid, dof_col]
+          if row_a < 0 or row_b < 0:
+            continue
+          la = ctx_h_dof_local_in[worldid, dof_row]
+          lb = ctx_h_dof_local_in[worldid, dof_col]
+          # entry (la, lb) of the group's block in the tile pool, in its upper triangle
+          if la <= lb:
+            wp.atomic_add(
+              ctx_h_out[worldid, row_a + wp.static(POOL) * (lb // wp.static(POOL))], lb % wp.static(POOL), scale * hval
+            )  # kernel_analyzer: ignore[atomic]
+          else:
+            wp.atomic_add(
+              ctx_h_out[worldid, row_b + wp.static(POOL) * (la // wp.static(POOL))], la % wp.static(POOL), scale * hval
+            )  # kernel_analyzer: ignore[atomic]
+          continue
         if wp.static(PERMUTED):
           dof_row = h_perm[dof_row]
           dof_col = h_perm[dof_col]
-        hval = hessian_entry(efc_J_in, terms, rowadr, worldid, block_row, block_col, condim)
         # not launched with deterministic atomics (_incremental_elliptic)
         wp.atomic_add(
           ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval
@@ -9382,6 +9405,8 @@ def _add_cone_contacts_h(
       d.efc.J,
       d.efc.D,
       d.efc.state,
+      None,
+      None,
       ctx.Jaref,
       ctx.done,
       refactor,
