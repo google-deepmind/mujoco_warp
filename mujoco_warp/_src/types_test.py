@@ -345,7 +345,6 @@ class TypesTest(parameterized.TestCase):
       "nbranch",
       "nv_pad",
       "nacttrnbody",
-      "nJmom_jnt",
       "nsensorcollision",
       "nsensortaxel",
       "ntactileweld",

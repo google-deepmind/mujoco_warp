@@ -1979,9 +1979,7 @@ class Model:
     wrap_pulley_adr: pulley wrap address; -1: none           (nwrap,)
     actuator_trntype_body_adr: addresses for actuators
                                with body transmission
-    actuator_momentadr: address in actuator_moment of the rows of joint transmissions
-                        ahead of all other transmissions; -1: none
-    nJmom_jnt: number of non-zeros in those rows
+    actuator_momentadr: address of the actuator's row in actuator_moment
     sensor_pos_adr: addresses for position sensors
     sensor_limitpos_adr: address for limit position sensors
     sensor_vel_adr: addresses for velocity sensors
@@ -2672,7 +2670,6 @@ class Model:
   wrap_pulley_adr: array("nwrap", int)
   actuator_trntype_body_adr: array("nacttrnbody", int)
   actuator_momentadr: array("nactuator", int)
-  nJmom_jnt: int
   sensor_pos_adr: array("nsensor_pos", int)
   sensor_limitpos_adr: array("nsensor_limitpos", int)
   sensor_vel_adr: array("nsensor_vel", int)

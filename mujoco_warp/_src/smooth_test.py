@@ -1447,9 +1447,15 @@ class SmoothTest(parameterized.TestCase):
     _assert_eq(d.actuator_length.numpy()[0], mjd.actuator_length, "actuator_length")
     _assert_eq(actuator_moment, mj_actuator_moment, "actuator_moment")
 
-  @parameterized.parameters(("", "NONE"), ('<motor site="s" gear="0 0 1 0 0 0"/>', "ATOMICS"))
-  def test_transmission_joint_rows(self, site_actuator, deterministic):
-    """Tests the actuator_moment layout of joint transmissions."""
+  @parameterized.parameters(
+    "",
+    """
+    <motor site="s" refsite="r" gear="0 0 1 0 0 0"/>
+    <general cranksite="s" slidersite="r" cranklength="0.1"/>
+    """,
+  )
+  def test_transmission_rows(self, site_actuators):
+    """Tests that actuator_moment rows are in actuator order."""
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
@@ -1465,6 +1471,7 @@ class SmoothTest(parameterized.TestCase):
                 <joint name="slide" type="slide"/>
                 <joint name="hinge"/>
                 <geom size="0.1"/>
+                <site name="r"/>
               </body>
             </body>
           </body>
@@ -1473,7 +1480,7 @@ class SmoothTest(parameterized.TestCase):
           <motor joint="free" gear="1 2 3 4 5 6"/>
           <motor joint="hinge"/>
           <motor joint="ball" gear="1 2 3 0 0 0"/>
-          {site_actuator}
+          {site_actuators}
           <motor jointinparent="free" gear="1 2 3 4 5 6"/>
           <motor joint="slide"/>
           <motor jointinparent="ball" gear="1 2 3 0 0 0"/>
@@ -1484,7 +1491,6 @@ class SmoothTest(parameterized.TestCase):
       </mujoco>
       """,
       keyframe=0,
-      overrides={"opt.deterministic": deterministic},
       nworld=2,
     )
 
@@ -1502,7 +1508,7 @@ class SmoothTest(parameterized.TestCase):
     for w in range(d.nworld):
       # rows in actuator order
       _assert_eq(rowadr[w], np.cumsum(rownnz[w]) - rownnz[w], "moment_rowadr")
-      if not site_actuator:
+      if not site_actuators:
         # the same layout as MuJoCo
         _assert_eq(rownnz[w], mjd.moment_rownnz, "moment_rownnz")
         _assert_eq(rowadr[w], mjd.moment_rowadr, "moment_rowadr")
