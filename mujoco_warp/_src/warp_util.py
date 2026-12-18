@@ -38,7 +38,7 @@ return v;
 """
 )
 def warp_shuffle(v: float, src: int) -> float:
-  """Value of v in lane src of the warp; every lane of the warp must call it."""
+  """Value of v in lane src of the warp, which every lane must call; v itself on the CPU."""
 
 
 def is_array_spec(typ) -> bool:

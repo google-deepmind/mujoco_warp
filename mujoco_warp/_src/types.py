@@ -124,7 +124,7 @@ class BlockDim:
     solve_megakernel: Newton iteration loop per world block dimension (solver)
     warmstart_cost: discrete warmstart cost comparison block dimension (solver)
     contact_jac_sparse: sparse contact Jacobian block dimension (constraint)
-    contact_jac_dense: dense contact Jacobian block dimension, a warp per contact (constraint)
+    contact_jac_dense: dense contact Jacobian block dimension, a multiple of 32 (constraint)
     eff_pcg: effective-metric PCG block dimension (derivative)
     discrete_free_gyro: discrete free-body gyroscopic solve block dimension (forward)
     ipc_merit: IPC merit function reduction block dimension (ipc)

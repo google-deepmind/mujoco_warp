@@ -414,6 +414,7 @@ def _reject_contact_efc(
   efc_id_out: wp.array2d[int],
   efc_J_rownnz_out: wp.array2d[int],
   efc_J_rowadr_out: wp.array2d[int],
+  efc_J_out: wp.array3d[float],
   efc_D_out: wp.array2d[float],
   efc_aref_out: wp.array2d[float],
 ):
@@ -425,6 +426,10 @@ def _reject_contact_efc(
       efc_J_rownnz_out[worldid, efcid] = 0
       # place empty rows at the end of CSR storage so row ranges stay non-overlapping
       efc_J_rowadr_out[worldid, efcid] = njmax_nnz_in
+    else:
+      # the dense Jacobian kernels write the rows of contacts only
+      for dof in range(efc_J_out.shape[2]):
+        efc_J_out[worldid, efcid, dof] = 0.0
     efc_D_out[worldid, efcid] = 0.0
     efc_aref_out[worldid, efcid] = 0.0
     efc_type_out[worldid, efcid] = -1
@@ -3647,15 +3652,10 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
         efc_id_out,
         efc_J_rownnz_out,
         efc_J_rowadr_out,
+        efc_J_out,
         efc_D_out,
         efc_aref_out,
       )
-      if wp.static(not IS_SPARSE):
-        if not island_cursor_out:
-          # the dense Jacobian kernel writes the rows of contacts only
-          for efcid in range(base_efcid, wp.min(base_efcid + ndim, njmax_in)):
-            for dof in range(efc_J_out.shape[2]):
-              efc_J_out[worldid, efcid, dof] = 0.0
       return
 
     for dim in range(ndim):
@@ -4144,14 +4144,10 @@ def _efc_contact_init_flex(
         efc_id_out,
         efc_J_rownnz_out,
         efc_J_rowadr_out,
+        efc_J_out,
         efc_D_out,
         efc_aref_out,
       )
-      if wp.static(not IS_SPARSE):
-        # Clear rejected dense Jacobian rows so tiled Hessian products see zeros.
-        for efcid in range(base_efcid, wp.min(base_efcid + ndim, njmax_in)):
-          for dof in range(efc_J_out.shape[2]):
-            efc_J_out[worldid, efcid, dof] = 0.0
       return
 
     for dim in range(ndim):
@@ -5323,7 +5319,7 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
       for efcid in range(efcid_start, efcid_end):
         conid = efc_id_in[worldid, efcid]
         if conid < 0:
-          # rejected contact: _efc_contact_init clears its rows outside island groups
+          # rejected contact: _reject_contact_efc clears its rows outside island groups
           if wp.static(ISLAND):
             stride = dense_stride(dense[0])
             adr = dense[1] + (efcid - dense[3]) * stride
@@ -5420,6 +5416,12 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
         wp.tile_store(efc_Jqvel_out[worldid], Jqvel_sum, offset=efcid)
 
   return kernel
+
+
+def _contact_jac_dense_ncontact(d: types.Data) -> int:
+  """Contacts per pass of the warp-per-contact Jacobian kernel."""
+  # 64 warps per SM: a grid sized for every contact leaves most warps idle and costs more
+  return max(min(d.naconmax, 64 * d.nacon.device.sm_count), 1)
 
 
 @cache_kernel
@@ -7616,8 +7618,7 @@ def _make_rows(
             block_dim=m.block_dim.contact_jac_tiled,
           )
         elif d.nacon.device.is_cuda and m.nv_pad <= 32:
-          # about one wave of warps: idle warps of a larger grid cost more than the loop saves
-          ncontact_dense = max(min(d.naconmax, 64 * d.nacon.device.sm_count), 1)
+          ncontact_dense = _contact_jac_dense_ncontact(d)
           wp.launch(
             _efc_contact_jac_dense_warp(m.opt.cone, nmaxdim),
             dim=32 * ncontact_dense,
