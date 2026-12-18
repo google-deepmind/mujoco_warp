@@ -9078,7 +9078,7 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
   PERMUTED = permuted
   curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
 
-  @wp.kernel(module="unique", enable_backward=False)
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
     # Model:
     opt_impratio_invsqrt: wp.array[float],
