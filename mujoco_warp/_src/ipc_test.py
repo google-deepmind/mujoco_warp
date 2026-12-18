@@ -23,6 +23,7 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import collision_continuous as cc
 from mujoco_warp._src import ipc
+from mujoco_warp._src import smooth
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import OverflowType
 
@@ -2564,6 +2565,68 @@ class IpcTest(parameterized.TestCase):
     np.testing.assert_array_equal(d.flexvert_lambda.numpy()[0], 0.0)
     if nworld == 2:
       self.assertEqual(int(ov[1]), 0)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.product(solver_name=("CG", "Newton"), nworld=(1, 2))
+  def test_ipc_deferred_friction_smooth_matches_eager(self, solver_name, nworld):
+    """Verifies deferred post-friction smooth solve matches eager under sliding and liftoff."""
+    xml = f"""
+      <mujoco>
+        <option timestep="0.002" integrator="discrete" solver="{solver_name}" iterations="1000"
+                tolerance="1e-6" gravity="5 0 -9.81">
+          <flag ipc="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 .1" friction="0.6" condim="3"/>
+          <flexcomp name="cloth" type="grid" dim="2" count="3 3 1"
+                    spacing=".04 .04 1" radius=".004" mass=".09" pos="0 0 .001">
+            <elasticity young="1e4" damping="0.01" thickness="0.005"/>
+            <contact selfcollide="none" friction="0.6" condim="3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """
+    _, _, m_def, d_def = test_data.fixture(xml=xml, nworld=nworld, overrides={"opt.run_qacc_smooth": False})
+    _, _, m_eag, d_eag = test_data.fixture(xml=xml, nworld=nworld, overrides={"opt.run_qacc_smooth": True})
+    self.assertFalse(smooth.skip_qacc_smooth(m_def, d_def))
+    self.assertTrue(smooth.skip_qacc_smooth(m_def, d_def, allow_ipc=True))
+    self.assertFalse(smooth.skip_qacc_smooth(m_eag, d_eag, allow_ipc=True))
+
+    if nworld == 2:
+      # Keep world 1 in free fall (fric_world_skip=True, nefc=0) alongside sliding world 0.
+      qpos = d_def.qpos.numpy()
+      qpos[1, 2::3] += 1.0
+      d_def.qpos.assign(qpos)
+      d_eag.qpos.assign(qpos)
+
+    with wp.ScopedCapture() as cap_def:
+      mjw.step(m_def, d_def)
+    with wp.ScopedCapture() as cap_eag:
+      mjw.step(m_eag, d_eag)
+    for _ in range(25):
+      wp.capture_launch(cap_def.graph)
+      wp.capture_launch(cap_eag.graph)
+
+    np.testing.assert_array_equal(d_def.overflow.numpy(), 0)
+    self.assertGreater(float(d_def.flexvert_lambda.numpy()[0].max()), 0.0)
+    np.testing.assert_allclose(d_def.qpos.numpy(), d_eag.qpos.numpy(), atol=1e-4)
+    np.testing.assert_allclose(d_def.qvel.numpy(), d_eag.qvel.numpy(), atol=2e-2)
+    np.testing.assert_allclose(d_def.qacc_smooth.numpy(), d_eag.qacc_smooth.numpy(), rtol=1e-4, atol=1e-3)
+    np.testing.assert_allclose(d_def.efm_c.numpy(), 0.0, atol=1e-6)
+
+    # Sudden upward liftoff while seeded flexvert_lambda > 0 exercises nefc == 0 with friction
+    # inside the captured CUDA graph (the main reason for per-world qacc_smooth_valid).
+    m_def.opt.gravity.fill_(wp.vec3(5.0, 0.0, 1e4))
+    m_eag.opt.gravity.fill_(wp.vec3(5.0, 0.0, 1e4))
+    wp.capture_launch(cap_def.graph)
+    wp.capture_launch(cap_eag.graph)
+    np.testing.assert_array_equal(d_def.overflow.numpy(), 0)
+    self.assertEqual(int(d_def.nefc.numpy()[0]), 0)
+    np.testing.assert_allclose(d_def.qpos.numpy(), d_eag.qpos.numpy(), atol=1e-4)
+    np.testing.assert_allclose(d_def.qvel.numpy(), d_eag.qvel.numpy(), atol=5e-2)
+    np.testing.assert_allclose(d_def.qacc_smooth.numpy(), d_eag.qacc_smooth.numpy(), rtol=1e-4, atol=1e-3)
+    self.assertLess(float(d_def.qfrc_constraint.numpy()[0, 0::3].sum()), -0.01)
 
 
 if __name__ == "__main__":
