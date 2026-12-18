@@ -7616,9 +7616,11 @@ def _make_rows(
             block_dim=m.block_dim.contact_jac_tiled,
           )
         elif d.nacon.device.is_cuda and m.nv_pad <= 32:
+          # about one wave of warps: idle warps of a larger grid cost more than the loop saves
+          ncontact_dense = max(min(d.naconmax, 64 * d.nacon.device.sm_count), 1)
           wp.launch(
             _efc_contact_jac_dense_warp(m.opt.cone, nmaxdim),
-            dim=32 * ncontact_stride,
+            dim=32 * ncontact_dense,
             inputs=[
               m.nv,
               m.body_rootid,
@@ -7636,7 +7638,7 @@ def _make_rows(
               contact_frame_2d,
               contact_friction_2d,
               d.contact.worldid,
-              ncontact_stride,
+              ncontact_dense,
             ],
             outputs=[
               d.efc.J,
