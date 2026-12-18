@@ -5420,8 +5420,9 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
 
 def _contact_jac_dense_ncontact(d: types.Data) -> int:
   """Contacts per pass of the warp-per-contact Jacobian kernel."""
-  # 64 warps per SM: a grid sized for every contact leaves most warps idle and costs more
-  return max(min(d.naconmax, 64 * d.nacon.device.sm_count), 1)
+  # one wave of 32 warps per SM: a grid sized for every contact leaves most warps idle, and 64
+  # warps per SM, more than an SM holds, made humanoid slower on an L40
+  return max(min(d.naconmax, 32 * d.nacon.device.sm_count), 1)
 
 
 @cache_kernel
