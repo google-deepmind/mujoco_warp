@@ -1109,6 +1109,47 @@ class SleepTest(parameterized.TestCase):
     for w in range(nworld):
       self.assertEqual(d.tree_awake.numpy()[w, 0], 1, f"Tree in world {w} with AUTO_NEVER policy should remain awake")
 
+  @parameterized.parameters(1, 2)
+  def test_sleep_policy_user_never_allowed(self, nworld):
+    """Verify that the user sleep policies never and allowed match MuJoCo."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option sleep_tolerance="0.01">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <body name="never" pos="0 0 0.1" sleep="never">
+            <joint type="hinge" axis="0 0 1"/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+          <body name="allowed" pos="1 0 0.1" sleep="allowed">
+            <joint name="hinge" type="hinge" axis="0 0 1" damping="10"/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="hinge"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    policy = m.tree_sleep_policy.numpy()[0]
+    self.assertEqual(policy[0], int(types.SleepPolicy.NEVER))
+    self.assertEqual(policy[1], int(types.SleepPolicy.ALLOWED))
+
+    for _ in range(30):
+      mujoco.mj_step(mjm, mjd)
+      mjwarp.step(m, d)
+
+    # the allowed tree has an actuator, so the compiler alone would never let it sleep
+    np.testing.assert_array_equal(mjd.tree_asleep >= 0, [False, True])
+    for w in range(nworld):
+      np.testing.assert_array_equal(d.tree_asleep.numpy()[w] >= 0, mjd.tree_asleep >= 0)
+
   def test_sleep_multi_world_decoupled(self):
     """Verify that sleeping states and cycles are decoupled and independent.
 

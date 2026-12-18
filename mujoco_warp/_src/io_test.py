@@ -3202,12 +3202,7 @@ class IOTest(parameterized.TestCase):
     with self.assertRaisesRegex(NotImplementedError, "IPC flex contact"):
       mjwarp.put_model(mjm)
 
-  @parameterized.parameters(
-    mujoco.mjtSleepPolicy.mjSLEEP_NEVER,
-    mujoco.mjtSleepPolicy.mjSLEEP_ALLOWED,
-    mujoco.mjtSleepPolicy.mjSLEEP_INIT,
-  )
-  def test_tree_sleep_policy_error(self, policy):
+  def test_tree_sleep_policy_error(self):
     """Verify loading a model with an unsupported sleep policy raises NotImplementedError."""
     xml = """
     <mujoco>
@@ -3220,7 +3215,7 @@ class IOTest(parameterized.TestCase):
     </mujoco>
     """
     mjm, _, _, _ = test_data.fixture(xml=xml)
-    mjm.tree_sleep_policy[0] = policy
+    mjm.tree_sleep_policy[0] = mujoco.mjtSleepPolicy.mjSLEEP_INIT
 
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
