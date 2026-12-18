@@ -2748,7 +2748,7 @@ def solve(m: types.Model, d: types.Data) -> types.IslandContext:
       ctx.ntile,
       ctx.vbase,
       _large_nv(m),
-      _large_tile(m),
+      _large_tile(m, d),
       onchip == _ONCHIP_ALL,
     ],
     outputs=[
@@ -3086,7 +3086,7 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
       ctx.vbase,
       g.group_nv,
       _large_nv(m),
-      _large_tile(m),
+      _large_tile(m, d),
       solver_ctx.grad,
     ],
     outputs=[ctx.row2dof, ctx.dof2row, ctx.dof_poolrow, ctx.dof_poolcol, ctx.grad.reshape((d.nworld, nrow)), rhs],
@@ -3117,9 +3117,14 @@ def solve_hessian(m: types.Model, d: types.Data, solver_ctx: types.SolverContext
   )
 
 
-def _large_tile(m: types.Model) -> int:
-  """The tile size of the large groups' H: the world solver's (16 up to CHOLESKY_LARGE_DIM DOFs)."""
-  return m.M_tile_size
+def _large_tile(m: types.Model, d: types.Data) -> int:
+  """The tile size of the large groups' H.
+
+  A block per group: the world solver's (16 up to types.CHOLESKY_LARGE_DIM DOFs), which keeps three
+  times as many blocks resident. The multi-block factorization launches once per tile column:
+  tiles of 32 halve the launches.
+  """
+  return m.M_tile_size if d.nworld > solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD else _TILE
 
 
 def _large_nv(m: types.Model) -> int:
@@ -3176,7 +3181,7 @@ def _create_large(m: types.Model, d: types.Data, nrow: int) -> _Large:
   elliptic = m.opt.cone == types.ConeType.ELLIPTIC
   # a world has at most nv // (large + 1) large groups
   n = d.nworld * (m.nv // (_large_nv(m) + 1))
-  nt = (m.nv + _large_tile(m) - 1) // _large_tile(m)
+  nt = (m.nv + _large_tile(m, d) - 1) // _large_tile(m, d)
   nwords = (nt + 63) // 64
   pool = solver.PoolProblems()
   pool.world = wp.empty(n, dtype=int)
@@ -3544,7 +3549,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
   Refactorized where H changed.
   """
   flat = d.nworld * m.ntree
-  n, nt, T = lg.col_cnt.shape[0], lg.col_cnt.shape[1], _large_tile(m)
+  n, nt, T = lg.col_cnt.shape[0], lg.col_cnt.shape[1], _large_tile(m, d)
   pool = lg.pool
   wp.launch(
     _large_mask_init,
@@ -3553,7 +3558,7 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     outputs=[lg.done, lg.factor, lg.col_mask, lg.is_diag, lg.factor_cone],
   )
   wp.launch(
-    _large_mark(lg.col_mask.shape[2], _large_tile(m)),
+    _large_mark(lg.col_mask.shape[2], _large_tile(m, d)),
     dim=(n, _large_lanes(d)),
     inputs=[
       m.dof_treeid,
@@ -4180,7 +4185,7 @@ def _large_lanes(d: types.Data) -> int:
 
 def _seed_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
   """H = M (identity on padding) for the large groups not done: the world solver's initial H."""
-  nt, T = lg.col_cnt.shape[1], _large_tile(m)
+  nt, T = lg.col_cnt.shape[1], _large_tile(m, d)
   wp.launch(
     solver._update_gradient_init_h_sparse(True, False, False, False, T),
     dim=(lg.pool.unit.shape[0], nt * T, solver._INIT_H_SECTOR),
@@ -4357,7 +4362,7 @@ def _large_round(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       lanes,
       lg.pool.base,
       lg.pool.ntile,
-      _large_tile(m),
+      _large_tile(m, d),
       ctx.dof2row,
       done,
       ctx.row_w,
@@ -4463,7 +4468,7 @@ def _large_setup(m: types.Model, d: types.Data, ctx: types.IslandContext, g: typ
       g.group_nv.reshape(flat),
       lg.ntile_count,
       lg.ntile_slot,
-      _large_tile(m),
+      _large_tile(m, d),
     ],
     outputs=[
       lg.round,

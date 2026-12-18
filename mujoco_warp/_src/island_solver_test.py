@@ -51,19 +51,19 @@ def _islands(m, on: bool):
     m.opt.disableflags |= int(DisableBit.ISLAND)
 
 
-def _pool_block(m, ctx, w, i, n, pool):
+def _pool_block(m, d, ctx, w, i, n, pool):
   """Group i's n x n block of a pool (H or U) and its tile size: as island_solver._dof_row."""
   tile, ntile = island_solver._TILE, ctx.ntile.numpy()[w, i]
   large = island_solver._large_nv(m)
   if large and n > large:
-    tile = island_solver._large_tile(m)
+    tile = island_solver._large_tile(m, d)
     ntile = (n + tile - 1) // tile
   return pool[w].reshape(-1)[ctx.tilebase.numpy()[w, i] * island_solver._TILE**2 :], tile, ntile
 
 
-def _pool_h(m, ctx, w, i, n):
+def _pool_h(m, d, ctx, w, i, n):
   """Group i's symmetric H from its upper tiles in the pool."""
-  flat, tile, ntile = _pool_block(m, ctx, w, i, n, ctx.H.numpy())
+  flat, tile, ntile = _pool_block(m, d, ctx, w, i, n, ctx.H.numpy())
   r, c = np.triu_indices(n)
   hess = np.zeros((n, n))
   hess[r, c] = flat[tile * tile * ((r // tile) * ntile + c // tile) + tile * (r % tile) + c % tile]
@@ -526,7 +526,7 @@ class IslandSolverTest(parameterized.TestCase):
         if row_quad[r]:
           Jr = J[iefc2efc[r], dofs]
           Hi += D[iefc2efc[r]] * np.outer(Jr, Jr)
-      np.testing.assert_allclose(_pool_h(m, ctx, 0, i, len(dofs)), Hi, rtol=1e-4, atol=1e-4, err_msg=f"group {i}")
+      np.testing.assert_allclose(_pool_h(m, d, ctx, 0, i, len(dofs)), Hi, rtol=1e-4, atol=1e-4, err_msg=f"group {i}")
     # a block over one tile per side
     self.assertGreater(max(ntiles), 1)
     # H holds the rows that are quadratic at the end
@@ -577,10 +577,10 @@ class IslandSolverTest(parameterized.TestCase):
           continue
         nblocked += 1
         # U packs the group's factor row-major; H keeps its upper tiles in the pool
-        flat, tile, ntile = _pool_block(m, ctx, w, i, n, U)
+        flat, tile, ntile = _pool_block(m, d, ctx, w, i, n, U)
         size = ntile * tile
         factor = np.triu(flat[: size * size].reshape(size, size)[:n, :n])
-        hess = _pool_h(m, ctx, w, i, n)
+        hess = _pool_h(m, d, ctx, w, i, n)
         np.testing.assert_allclose(factor.T @ factor, hess, atol=1e-5 * np.abs(hess).max(), err_msg=f"world {w}")
     self.assertGreater(nblocked, 0)
     self.assertGreater(niter.max(), 1)
