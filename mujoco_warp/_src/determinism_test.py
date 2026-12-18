@@ -246,7 +246,6 @@ _TREE_CASES = (
       "smooth._spatial_site_tendon",
       "smooth._tendon_armature",
       "smooth._tendon_bias",
-      "smooth._transmission",
       "solver.JTDACJ_sparse",
       "solver._mul_jac_vec_kernel",
       "solver._update_constraint_efc",
@@ -1402,11 +1401,11 @@ class DeterminismTest(parameterized.TestCase):
     self.assertEqual(_RECORDS_ONLY_ARGS["derivative._eff_flex_interp_mul"], ["nv"])
     self.assertEqual(_RECORDS_ONLY_ARGS["solver.JTDACJ_sparse"], ["max_records"])
     self.assertEqual(_RECORDS_ONLY_ARGS["solver._mul_jac_vec_kernel"], [])
-    self.assertEqual(_RECORDS_ONLY_ARGS["smooth._transmission"], [])
+    self.assertEqual(_RECORDS_ONLY_ARGS["smooth._cfrc_ext_equality"], [])
 
     # kernel cache keys are (*args, module, name)
-    _DET_FACTORIES["smooth._transmission"](False)
-    self.assertIn((hash(False), "mujoco_warp._src.smooth", "_transmission"), warp_util._KERNEL_CACHE)
+    _DET_FACTORIES["smooth._cfrc_ext_equality"](False)
+    self.assertIn((hash(False), "mujoco_warp._src.smooth", "_cfrc_ext_equality"), warp_util._KERNEL_CACHE)
 
 
 if __name__ == "__main__":

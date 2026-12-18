@@ -903,17 +903,6 @@ def _capblock_data(
   return efcadr, blk_num, beta, weight
 
 
-def _chain_dofs(mjm: mujoco.MjModel, bodyid: int) -> set[int]:
-  """Returns the dofs that move a body."""
-  dofs = set()
-  weldid = mjm.body_weldid[bodyid]
-  da = mjm.body_dofadr[weldid] + mjm.body_dofnum[weldid] - 1 if weldid > 0 else -1
-  while da >= 0:
-    dofs.add(da)
-    da = mjm.dof_parentid[da]
-  return dofs
-
-
 def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
   """Creates a model on device.
 
@@ -1850,22 +1839,22 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.actuator_trntype_body_adr = np.nonzero(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)[0]
 
   # actuator_moment rows in actuator order, as MuJoCo; their sizes depend only on the model
+  isdofancestor = body_isdofancestor[:, : mjm.nv].astype(bool)
   moment_rownnz = np.zeros(mjm.actuator_trntype.size, dtype=int)
-  for i, (trntype, trnid) in enumerate(zip(mjm.actuator_trntype.tolist(), mjm.actuator_trnid.tolist())):
+  for i, (trntype, (id0, id1)) in enumerate(zip(mjm.actuator_trntype.tolist(), mjm.actuator_trnid.tolist())):
     if trntype in (mujoco.mjtTrn.mjTRN_JOINT, mujoco.mjtTrn.mjTRN_JOINTINPARENT):
-      moment_rownnz[i] = (6, 3, 1, 1)[mjm.jnt_type[trnid[0]]]  # free, ball, slide, hinge
+      moment_rownnz[i] = (6, 3, 1, 1)[mjm.jnt_type[id0]]  # free, ball, slide, hinge
     elif trntype == mujoco.mjtTrn.mjTRN_TENDON:
-      moment_rownnz[i] = mjm.ten_J_rownnz[trnid[0]]
+      moment_rownnz[i] = mjm.ten_J_rownnz[id0]
     elif trntype == mujoco.mjtTrn.mjTRN_BODY:
       moment_rownnz[i] = mjm.nv
-    elif trntype == mujoco.mjtTrn.mjTRN_SLIDERCRANK:
-      dofs = _chain_dofs(mjm, mjm.site_bodyid[trnid[0]]) | _chain_dofs(mjm, mjm.site_bodyid[trnid[1]])
-      moment_rownnz[i] = len(dofs)
-    elif trnid[1] >= 0:  # site with a reference site: the dofs they don't share
-      dofs = _chain_dofs(mjm, mjm.site_bodyid[trnid[0]]) ^ _chain_dofs(mjm, mjm.site_bodyid[trnid[1]])
-      moment_rownnz[i] = len(dofs)
-    else:  # site
-      moment_rownnz[i] = len(_chain_dofs(mjm, mjm.site_bodyid[trnid[0]]))
+    else:
+      dofs = isdofancestor[mjm.site_bodyid[id0]]
+      if trntype == mujoco.mjtTrn.mjTRN_SLIDERCRANK:
+        dofs = dofs | isdofancestor[mjm.site_bodyid[id1]]
+      elif id1 >= 0:  # site with a reference site: the dofs they don't share
+        dofs = dofs ^ isdofancestor[mjm.site_bodyid[id1]]
+      moment_rownnz[i] = dofs.sum()
   m.actuator_momentadr = np.cumsum(moment_rownnz) - moment_rownnz
 
   # sensor addresses
