@@ -10813,6 +10813,7 @@ def solve_megakernel_onchip(
   warmstart: bool,
   run_qacc_smooth: bool,
   groups: bool = False,
+  sleep: bool = False,
 ):
   """The Newton solve of a world in one block, with its state on-chip.
 
@@ -10820,11 +10821,16 @@ def solve_megakernel_onchip(
   dense rows, or with sparse rows if is_sparse (nv is at most 32, or up to 48 for the groups of
   33 to 48 dofs). A group's dofs and rows are a range of the island solver's dof rows and of the
   world's rows, and the dofs past its own are padding.
+  sleep: a group's sparse rows can have nonzeros on the dofs of sleeping trees, which are outside
+  the group and rest.
   """
-  # (a group's rows are offset on the pyramidal paths only, and a group has rows)
-  if groups and (elliptic or run_qacc_smooth):
-    raise ValueError("On-chip island groups require pyramidal cones and run_qacc_smooth=False.")
+  # (a group has rows)
+  if groups and run_qacc_smooth:
+    raise ValueError("On-chip island groups require run_qacc_smooth=False.")
+  if sleep and not groups:
+    raise ValueError("On-chip sleep filtering requires groups=True.")
   ISLAND = groups
+  SLEEP = sleep
   # the island solver's list of the groups: of up to 32 dofs, or of 33 to 48
   LIST = 1 if nv <= 32 else 2
   TS = nv
@@ -10964,9 +10970,14 @@ def solve_megakernel_onchip(
       fallback_out[worldid, row0 + r] = v
 
   @wp.func
-  def group_col(dof2row_in: wp.array2d[int], worldid: int, dof0: int, dofid: int) -> int:
-    """A dof's place among a group's dofs (without sleeping trees a row has no other dofs)."""
-    return dof2row_in[worldid, dofid] - dof0
+  def group_col(dof2row_in: wp.array2d[int], worldid: int, dof0: int, ndof: int, dofid: int) -> int:
+    """A dof's place among a group's dofs; -1 for a sleeping tree's dof, which is in no group."""
+    col = dof2row_in[worldid, dofid] - dof0
+    if wp.static(SLEEP):
+      # (sleeping dofs map to the last dof row, past every group's)
+      if col >= ndof:
+        col = -1
+    return col
 
   # ---- elliptic cones: a contact's rows follow each other, and each reads the others
   @wp.func
@@ -10979,13 +10990,14 @@ def solve_megakernel_onchip(
     nacon_in: wp.array[int],
     # In:
     worldid: int,
+    row0: int,
     r: int,
   ) -> int:
-    """The contact of a row as first row | rows << 16, or -1."""
-    if efc_type_in[worldid, r] == CONTACT_ELLIPTIC:
-      conid = efc_id_in[worldid, r]
+    """The contact of a row as first row | rows << 16, or -1 (rows from the problem's first)."""
+    if efc_type_in[worldid, row0 + r] == CONTACT_ELLIPTIC:
+      conid = efc_id_in[worldid, row0 + r]
       if conid >= 0 and conid < wp.min(nacon_in[0], contact_dim_in.shape[0]):
-        return contact_efc_address_in[conid, 0] | (contact_dim_in[conid] << 16)
+        return (contact_efc_address_in[conid, 0] - row0) | (contact_dim_in[conid] << 16)
     return -1
 
   @wp.func
@@ -10997,11 +11009,12 @@ def solve_megakernel_onchip(
     efc_id_in: wp.array2d[int],
     # In:
     worldid: int,
+    row0: int,
     r: int,
     r0: int,
   ) -> float:
     """Friction coefficient of row r of the contact that starts at row r0: mu for the first."""
-    friction = contact_friction_in[efc_id_in[worldid, r]]
+    friction = contact_friction_in[efc_id_in[worldid, row0 + r]]
     if r == r0:
       return friction[0] * opt_impratio_invsqrt[worldid % opt_impratio_invsqrt.shape[0]]
     return friction[r - r0 - 1]
@@ -11017,11 +11030,12 @@ def solve_megakernel_onchip(
     # In:
     si: TI,
     worldid: int,
+    row0: int,
     r: int,
   ) -> int:
     if r < wp.static(NRV):
       return wp.tile_extract(si, INFO + r)
-    return contact_global(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, worldid, r)
+    return contact_global(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, worldid, row0, r)
 
   @wp.func
   def friction_get(
@@ -11033,26 +11047,28 @@ def solve_megakernel_onchip(
     # In:
     sf: TF,
     worldid: int,
+    row0: int,
     r: int,
     r0: int,
   ) -> float:
     if r < wp.static(NRV):
       return wp.tile_extract(sf, FR + r)
-    return friction_global(opt_impratio_invsqrt, contact_friction_in, efc_id_in, worldid, r, r0)
+    return friction_global(opt_impratio_invsqrt, contact_friction_in, efc_id_in, worldid, row0, r, r0)
 
   @wp.func
-  def quad_get(sf: TF, ctx_quad: wp.array2d[wp.vec3], worldid: int, r: int) -> wp.vec3:
+  def quad_get(sf: TF, ctx_quad: wp.array2d[wp.vec3], worldid: int, row0: int, r: int) -> wp.vec3:
     if r < wp.static(NRV):
       return wp.vec3(
         wp.tile_extract(sf, QUAD + 3 * r), wp.tile_extract(sf, QUAD + 3 * r + 1), wp.tile_extract(sf, QUAD + 3 * r + 2)
       )
-    return ctx_quad[worldid, r]
+    return ctx_quad[worldid, row0 + r]
 
   @wp.func
   def quad_set(
     # In:
     sf: TF,
     worldid: int,
+    row0: int,
     r: int,
     v: wp.vec3,
     # Out:
@@ -11063,7 +11079,7 @@ def solve_megakernel_onchip(
       fset(sf, QUAD + 3 * r + 1, v[1])
       fset(sf, QUAD + 3 * r + 2, v[2])
     else:
-      ctx_quad_out[worldid, r] = v
+      ctx_quad_out[worldid, row0 + r] = v
 
   # (a function: read in place, the kernel spills more when compiled for sm_90 and older)
   @wp.func
@@ -11073,11 +11089,15 @@ def solve_megakernel_onchip(
     # In:
     si: TI,
     worldid: int,
+    row0: int,
     r: int,
   ) -> int:
     if r < wp.static(NRV):
+      if wp.static(ISLAND):
+        # (a group's rows have their class above the state)
+        return wp.tile_extract(si, r) & 15
       return wp.tile_extract(si, r)
-    return efc_state_in[worldid, r]
+    return efc_state_in[worldid, row0 + r]
 
   # The Jacobian is read here and in row_dot_global only: everything else takes its rows from
   # shared memory, where they are dense.
@@ -11105,6 +11125,7 @@ def solve_megakernel_onchip(
     jstride: int,
     grow0: int,
     dof0: int,
+    ndof: int,
     dof2row_in: wp.array2d[int],
   ):
     """Starts the copies of Jacobian rows [row0, row0 + nrow) to shared memory at dst.
@@ -11129,9 +11150,9 @@ def solve_megakernel_onchip(
             if wp.static(ISLAND):
               for u in range(8):
                 if k0 + u < rownnz:
-                  cols[u] = group_col(dof2row_in, worldid, dof0, cols[u])
+                  cols[u] = group_col(dof2row_in, worldid, dof0, ndof, cols[u])
             for u in range(8):
-              if k0 + u < rownnz:
+              if k0 + u < rownnz and (wp.static(not SLEEP) or cols[u] >= 0):
                 copy_async(sf, dst + q * wp.static(TSP) + cols[u], efc_J_in, worldid, 0, rowadr + k0 + u)
     else:
       for e in range(tid, nrow * wp.static(TSP4), wp.static(BLOCK)):
@@ -11164,6 +11185,7 @@ def solve_megakernel_onchip(
     jstride: int,
     grow0: int,
     dof0: int,
+    ndof: int,
     dof2row_in: wp.array2d[int],
   ):
     """Starts the copies of a group of rows that passes through shared memory to its buffer."""
@@ -11185,10 +11207,17 @@ def solve_megakernel_onchip(
       if wp.static(ISLAND):
         for c in range(wp.static(STAGE)):
           if col[c] >= 0:
-            col[c] = group_col(dof2row_in, worldid, dof0, col[c])
+            col[c] = group_col(dof2row_in, worldid, dof0, ndof, col[c])
       for c in range(wp.static(STAGE)):
         if col[c] >= 0:
           copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
+      if wp.static(SLEEP):
+        # (with the nonzeros on sleeping trees' dofs a row can have more entries than threads)
+        for c in range(wp.static(STAGE)):
+          for e in range(tid + wp.static(BLOCK), nnz[c], wp.static(BLOCK)):
+            more = group_col(dof2row_in, worldid, dof0, ndof, efc_J_colind_in[worldid, 0, adr[c] - tid + e])
+            if more >= 0:
+              copy_async(sf, dst + c * wp.static(TSP) + more, efc_J_in, worldid, 0, adr[c] - tid + e)
     else:
       request_rows(
         efc_J_rownnz_in,
@@ -11206,6 +11235,7 @@ def solve_megakernel_onchip(
         jstride,
         grow0,
         dof0,
+        ndof,
         dof2row_in,
       )
 
@@ -11224,6 +11254,7 @@ def solve_megakernel_onchip(
     jstride: int,
     grow0: int,
     dof0: int,
+    ndof: int,
     dof2row_in: wp.array2d[int],
   ) -> float:
     """Jacobian row r times VEC, for a row that is not held in shared memory."""
@@ -11231,8 +11262,9 @@ def solve_megakernel_onchip(
     if wp.static(IS_SPARSE and ISLAND):
       rowadr = efc_J_rowadr_in[worldid, grow0 + r]
       for k in range(efc_J_rownnz_in[worldid, grow0 + r]):
-        col = group_col(dof2row_in, worldid, dof0, efc_J_colind_in[worldid, 0, rowadr + k])
-        acc += efc_J_in[worldid, 0, rowadr + k] * wp.tile_extract(sf, VEC + col)
+        col = group_col(dof2row_in, worldid, dof0, ndof, efc_J_colind_in[worldid, 0, rowadr + k])
+        if wp.static(not SLEEP) or col >= 0:
+          acc += efc_J_in[worldid, 0, rowadr + k] * wp.tile_extract(sf, VEC + col)
     elif wp.static(IS_SPARSE):
       rowadr = efc_J_rowadr_in[worldid, r]
       for k in range(efc_J_rownnz_in[worldid, r]):
@@ -11408,11 +11440,11 @@ def solve_megakernel_onchip(
           row_d[q] = efc_D_in[worldid, row0 + r]
           row_aref[q] = efc_aref_in[worldid, row0 + r]
           if wp.static(ELLIPTIC):
-            info = contact_global(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, worldid, r)
+            info = contact_global(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, worldid, row0, r)
             iset(si, INFO + r, info)
             if info >= 0:
               r0 = info & 0xFFFF
-              fset(sf, FR + r, friction_global(opt_impratio_invsqrt, contact_friction_in, efc_id_in, worldid, r, r0))
+              fset(sf, FR + r, friction_global(opt_impratio_invsqrt, contact_friction_in, efc_id_in, worldid, row0, r, r0))
       qacc = float(0.0)
       qsm = float(0.0)
       m0 = vects(0.0)
@@ -11487,6 +11519,7 @@ def solve_megakernel_onchip(
         jstride,
         row0,
         dof0,
+        ndof,
         dof2row_in,
       )
       for q in range(wp.static(NRQ)):
@@ -11515,6 +11548,7 @@ def solve_megakernel_onchip(
               jstride,
               row0,
               dof0,
+              ndof,
               dof2row_in,
             )
           fset(sf, JAREF + r, dot - row_aref[q])
@@ -11523,7 +11557,19 @@ def solve_megakernel_onchip(
       for r in range(r_start, nefc, wp.static(BLOCK)):
         ctx_Jaref_out[worldid, row0 + r] = (
           row_dot_global(
-            efc_J_rownnz_in, efc_J_rowadr_in, efc_J_colind_in, efc_J_in, sf, worldid, r, jbase, jstride, row0, dof0, dof2row_in
+            efc_J_rownnz_in,
+            efc_J_rowadr_in,
+            efc_J_colind_in,
+            efc_J_in,
+            sf,
+            worldid,
+            r,
+            jbase,
+            jstride,
+            row0,
+            dof0,
+            ndof,
+            dof2row_in,
           )
           - efc_aref_in[worldid, row0 + r]
         )
@@ -11571,14 +11617,14 @@ def solve_megakernel_onchip(
           ufrictionj = float(0.0)
           TT = float(0.0)
           if wp.static(ELLIPTIC):
-            info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+            info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, row0, r)
             if info >= 0:
               r0 = info & 0xFFFF
               jaref0 = row_get(sf, JAREF, ctx_Jaref_out, worldid, row0, r0)
               D0 = row_get(sf, DROW, efc_D_in, worldid, row0, r0)
-              mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r0, r0)
+              mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, row0, r0, r0)
               for j in range(1, info >> 16):
-                frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r0 + j, r0)
+                frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, row0, r0 + j, r0)
                 uj = row_get(sf, JAREF, ctx_Jaref_out, worldid, row0, r0 + j) * frictionj
                 TT += uj * uj
                 if r == r0 + j:
@@ -11654,6 +11700,7 @@ def solve_megakernel_onchip(
               jstride,
               row0,
               dof0,
+              ndof,
               dof2row_in,
             )
             _copies_commit()
@@ -11696,6 +11743,7 @@ def solve_megakernel_onchip(
                   jstride,
                   row0,
                   dof0,
+                  ndof,
                   dof2row_in,
                 )
                 _copies_commit()
@@ -11719,24 +11767,26 @@ def solve_megakernel_onchip(
                 dim = int(1)
                 found = int(0)
                 while rc < nefc and found == 0:
-                  info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, rc)
+                  info = contact_get(
+                    contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, row0, rc
+                  )
                   dim = 1
                   if info >= 0:
                     dim = info >> 16
-                    if state_get(efc_state_out, si, worldid, rc) == CONE:
+                    if state_get(efc_state_out, si, worldid, row0, rc) == CONE:
                       found = 1
                   if found == 0:
                     rc += dim
                 if found == 0:
                   break
-                cone_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, rc, rc)
+                cone_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, row0, rc, rc)
                 cone_D0 = row_get(sf, DROW, efc_D_in, worldid, row0, rc)
                 cone_jaref0 = row_get(sf, JAREF, ctx_Jaref_out, worldid, row0, rc)
                 cone_u = types.vec6(0.0)
                 cone_friction = types.vec5(0.0)
                 cone_tt = float(0.0)
                 for j in range(1, dim):
-                  frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, rc + j, rc)
+                  frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, row0, rc + j, rc)
                   uj = row_get(sf, JAREF, ctx_Jaref_out, worldid, row0, rc + j) * frictionj
                   cone_friction[j - 1] = frictionj
                   cone_u[j] = uj
@@ -11760,6 +11810,7 @@ def solve_megakernel_onchip(
                     jstride,
                     row0,
                     dof0,
+                    ndof,
                     dof2row_in,
                   )
                   _copies_commit()
@@ -11918,6 +11969,7 @@ def solve_megakernel_onchip(
                   jstride,
                   row0,
                   dof0,
+                  ndof,
                   dof2row_in,
                 ),
                 ctx_jv_out,
@@ -11930,7 +11982,7 @@ def solve_megakernel_onchip(
           # below take their rows from ne on. In every round: Jaref has stepped also where the
           # search direction is kept.
           for r in range(ne + tid, nefc, wp.static(BLOCK)):
-            info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+            info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, row0, r)
             if info >= 0 and r == (info & 0xFFFF):
               jaref_n = row_get(sf, JAREF, ctx_Jaref_out, worldid, row0, r)
               jv_n = row_get(sf, JV, ctx_jv_out, worldid, row0, r)
@@ -11948,7 +12000,7 @@ def solve_megakernel_onchip(
                 dj = row_get(sf, DROW, efc_D_in, worldid, row0, r + j)
                 quad += wp.vec3(0.5 * jarefj * dj * jarefj, jvj * dj * jarefj, 0.5 * jvj * dj * jvj)
                 # rescale to make the primal cone circular
-                frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r + j, r)
+                frictionj = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, row0, r + j, r)
                 uj = jarefj * frictionj
                 vj = jvj * frictionj
                 for k in range(j - 1):
@@ -11966,11 +12018,11 @@ def solve_megakernel_onchip(
                 v_norm = wp.sqrt(vv)
                 u_par = uv / v_norm
                 u_perp_sq = det / vv
-              mu_n = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
+              mu_n = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, row0, r, r)
               mu2 = mu_n * mu_n
-              quad_set(sf, worldid, r, quad, ctx_quad_out)
-              quad_set(sf, worldid, r + 1, wp.vec3(jaref_n * mu_n, jv_n * mu_n, u_perp_sq), ctx_quad_out)
-              quad_set(sf, worldid, r + 2, wp.vec3(u_par, v_norm, math.safe_div(D_n, mu2 * (1.0 + mu2))), ctx_quad_out)
+              quad_set(sf, worldid, row0, r, quad, ctx_quad_out)
+              quad_set(sf, worldid, row0, r + 1, wp.vec3(jaref_n * mu_n, jv_n * mu_n, u_perp_sq), ctx_quad_out)
+              quad_set(sf, worldid, row0, r + 2, wp.vec3(u_par, v_norm, math.safe_div(D_n, mu2 * (1.0 + mu2))), ctx_quad_out)
 
         gtol = tolerance * ls_tolerance * wp.sqrt(search_dot) / scale
         local_gauss = wp.vec2(search * (ma - qsm), 0.5 * search * mv)
@@ -12001,14 +12053,14 @@ def solve_megakernel_onchip(
             row_nf = wp.where(row_cls == 2, 1, 0)
           info = int(-1)
           if wp.static(ELLIPTIC):
-            info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+            info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, row0, r)
             if info >= 0:
               # a contact is evaluated as a whole at its first row
               if r == (info & 0xFFFF):
-                ls_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
-                ls_q0 = quad_get(sf, ctx_quad_out, worldid, r)
-                ls_q1 = quad_get(sf, ctx_quad_out, worldid, r + 1)
-                ls_q2 = quad_get(sf, ctx_quad_out, worldid, r + 2)
+                ls_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, row0, r, r)
+                ls_q0 = quad_get(sf, ctx_quad_out, worldid, row0, r)
+                ls_q1 = quad_get(sf, ctx_quad_out, worldid, row0, r + 1)
+                ls_q2 = quad_get(sf, ctx_quad_out, worldid, row0, r + 2)
                 cost0, T0, rr0, state0 = _eval_elliptic_reference(ls_mu, ls_q0, ls_q1, ls_q2)
                 local_lo_in += _vec4(
                   _eval_elliptic_shifted(ls_mu, ls_q0, ls_q1, ls_q2, lo_alpha_in, cost0, T0, rr0, state0), cost0
@@ -12066,13 +12118,15 @@ def solve_megakernel_onchip(
                 row_nf = wp.where(row_cls == 2, 1, 0)
               info = int(-1)
               if wp.static(ELLIPTIC):
-                info = contact_get(contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, r)
+                info = contact_get(
+                  contact_dim_in, contact_efc_address_in, efc_type_in, efc_id_in, nacon_in, si, worldid, row0, r
+                )
                 if info >= 0:
                   if r == (info & 0xFFFF):
-                    ls_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, r, r)
-                    ls_q0 = quad_get(sf, ctx_quad_out, worldid, r)
-                    ls_q1 = quad_get(sf, ctx_quad_out, worldid, r + 1)
-                    ls_q2 = quad_get(sf, ctx_quad_out, worldid, r + 2)
+                    ls_mu = friction_get(opt_impratio_invsqrt, contact_friction_in, efc_id_in, sf, worldid, row0, r, r)
+                    ls_q0 = quad_get(sf, ctx_quad_out, worldid, row0, r)
+                    ls_q1 = quad_get(sf, ctx_quad_out, worldid, row0, r + 1)
+                    ls_q2 = quad_get(sf, ctx_quad_out, worldid, row0, r + 2)
                     cost0, T0, rr0, state0 = _eval_elliptic_reference(ls_mu, ls_q0, ls_q1, ls_q2)
                     # one candidate at a time: three at once hold three sets of the cone's terms
                     alphas = wp.vec3(lo_next_alpha, hi_next_alpha, mid_alpha)
