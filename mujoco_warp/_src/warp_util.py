@@ -28,6 +28,19 @@ def tile_sync():
   """Barrier for the threads of a block."""
 
 
+@wp.func_native(
+  snippet="""
+#if defined(__CUDA_ARCH__)
+return __shfl_sync(0xffffffff, v, src);
+#else
+return v;
+#endif
+"""
+)
+def warp_shuffle(v: float, src: int) -> float:
+  """Value of v in lane src of the warp, which every lane must call; v itself on the CPU."""
+
+
 def is_array_spec(typ) -> bool:
   """Check if a type annotation is an array spec (wp.array instance or bracket annotation)."""
   return isinstance(typ, wp.array) or type(typ).__name__ == "_ArrayAnnotation"

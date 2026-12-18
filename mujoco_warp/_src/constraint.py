@@ -55,6 +55,7 @@ from mujoco_warp._src.warp_util import efc_threads_per_world
 from mujoco_warp._src.warp_util import event_scope
 from mujoco_warp._src.warp_util import side_stream
 from mujoco_warp._src.warp_util import tile_sync
+from mujoco_warp._src.warp_util import warp_shuffle
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -413,6 +414,7 @@ def _reject_contact_efc(
   efc_id_out: wp.array2d[int],
   efc_J_rownnz_out: wp.array2d[int],
   efc_J_rowadr_out: wp.array2d[int],
+  efc_J_out: wp.array3d[float],
   efc_D_out: wp.array2d[float],
   efc_aref_out: wp.array2d[float],
 ):
@@ -424,6 +426,10 @@ def _reject_contact_efc(
       efc_J_rownnz_out[worldid, efcid] = 0
       # place empty rows at the end of CSR storage so row ranges stay non-overlapping
       efc_J_rowadr_out[worldid, efcid] = njmax_nnz_in
+    else:
+      # the dense Jacobian kernels write the rows of contacts only
+      for dof in range(efc_J_out.shape[2]):
+        efc_J_out[worldid, efcid, dof] = 0.0
     efc_D_out[worldid, efcid] = 0.0
     efc_aref_out[worldid, efcid] = 0.0
     efc_type_out[worldid, efcid] = -1
@@ -3574,6 +3580,7 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
     efc_jtdaj_nblock_out: wp.array[int],
     efc_J_rownnz_out: wp.array2d[int],
     efc_J_rowadr_out: wp.array2d[int],
+    efc_J_out: wp.array3d[float],
     efc_D_out: wp.array2d[float],
     efc_aref_out: wp.array2d[float],
     efc_Jqvel_out: wp.array2d[float],
@@ -3645,6 +3652,7 @@ def _efc_contact_init(cone_type: types.ConeType, is_sparse: bool, newton: bool, 
         efc_id_out,
         efc_J_rownnz_out,
         efc_J_rowadr_out,
+        efc_J_out,
         efc_D_out,
         efc_aref_out,
       )
@@ -4136,14 +4144,10 @@ def _efc_contact_init_flex(
         efc_id_out,
         efc_J_rownnz_out,
         efc_J_rowadr_out,
+        efc_J_out,
         efc_D_out,
         efc_aref_out,
       )
-      if wp.static(not IS_SPARSE):
-        # Clear rejected dense Jacobian rows so tiled Hessian products see zeros.
-        for efcid in range(base_efcid, wp.min(base_efcid + ndim, njmax_in)):
-          for dof in range(efc_J_out.shape[2]):
-            efc_J_out[worldid, efcid, dof] = 0.0
       return
 
     for dim in range(ndim):
@@ -5315,14 +5319,12 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
       for efcid in range(efcid_start, efcid_end):
         conid = efc_id_in[worldid, efcid]
         if conid < 0:
-          zeros = wp.tile_zeros(shape=TILE_SIZE, dtype=float)
+          # rejected contact: _reject_contact_efc clears its rows outside island groups
           if wp.static(ISLAND):
             stride = dense_stride(dense[0])
             adr = dense[1] + (efcid - dense[3]) * stride
             row = wp.array(ptr=efc_J_out[worldid, 0].ptr + wp.uint64(adr) * wp.uint64(4), shape=(stride,), dtype=float)
-            wp.tile_store(row, zeros, bounds_check=True)
-          else:
-            wp.tile_store(efc_J_out[worldid, efcid], zeros, bounds_check=True)
+            wp.tile_store(row, wp.tile_zeros(shape=TILE_SIZE, dtype=float), bounds_check=True)
           continue
 
         # Recompute per-contact data only when contact changes
@@ -5412,6 +5414,109 @@ def _efc_contact_jac_dense(tile_size: int, cone_type: types.ConeType, nmaxcondim
         Jqvel_tile = wp.tile_map(wp.mul, J_tile, qvel_tile)
         Jqvel_sum = wp.tile_reduce(wp.add, Jqvel_tile)
         wp.tile_store(efc_Jqvel_out[worldid], Jqvel_sum, offset=efcid)
+
+  return kernel
+
+
+def _contact_jac_dense_ncontact(d: types.Data) -> int:
+  """Contacts per pass of the warp-per-contact Jacobian kernel."""
+  # one wave of 32 warps per SM: a grid sized for every contact leaves most warps idle, and 64
+  # warps per SM, more than an SM holds, made humanoid slower on an L40
+  return max(min(d.naconmax, 32 * d.nacon.device.sm_count), 1)
+
+
+@cache_kernel
+def _efc_contact_jac_dense_warp(cone_type: types.ConeType, nmaxdim: int):
+  IS_ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
+
+  # A warp per contact and a lane per DOF (nv_pad <= 32): a lane computes its column of the
+  # contact's rows, so a row's store is coalesced, and J * qvel is summed across the warp.
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    nv: int,
+    body_rootid: wp.array[int],
+    geom_bodyid: wp.array[int],
+    body_isdofancestor: wp.array2d[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    contact_efc_address_in: wp.array2d[int],
+    naconmax_in: int,
+    nacon_in: wp.array[int],
+    # In:
+    condim_in: wp.array[int],
+    geom_in: wp.array[wp.vec2i],
+    pos_in: wp.array[wp.vec3],
+    frame_in: wp.array2d[wp.vec3],
+    friction_in: wp.array2d[float],
+    worldid_in: wp.array[int],
+    ncontact_per_pass: int,
+    # Data out:
+    efc_J_out: wp.array3d[float],
+    efc_Jqvel_out: wp.array2d[float],
+  ):
+    tid = wp.tid()
+    lane = tid % 32
+
+    for conid in range(tid / 32, wp.min(nacon_in[0], naconmax_in), ncontact_per_pass):
+      if contact_efc_address_in[conid, 0] < 0:
+        continue
+
+      worldid = worldid_in[conid]
+      if wp.static(not IS_ELLIPTIC):
+        condim = condim_in[conid]
+
+      jacp_dif = wp.vec3(0.0)
+      jacr_dif = wp.vec3(0.0)
+      qvel = float(0.0)
+      if lane < nv:
+        geom = geom_in[conid]
+        body1 = geom_bodyid[geom[0]]
+        body2 = geom_bodyid[geom[1]]
+        con_pos = pos_in[conid]
+        cdof = cdof_in[worldid, lane]
+        affects1 = body_isdofancestor[body1, lane]
+        affects2 = body_isdofancestor[body2, lane]
+        offset1 = con_pos - subtree_com_in[worldid, body_rootid[body1]]
+        offset2 = con_pos - subtree_com_in[worldid, body_rootid[body2]]
+        jacp_dif = support._compute_jacp(cdof, offset2, affects2) - support._compute_jacp(cdof, offset1, affects1)
+        jacr_dif = support._compute_jacr(cdof, affects2) - support._compute_jacr(cdof, affects1)
+        qvel = qvel_in[worldid, lane]
+
+      for dimid in range(nmaxdim):
+        efcid = contact_efc_address_in[conid, dimid]
+        if efcid < 0:
+          continue
+
+        if wp.static(IS_ELLIPTIC):
+          if dimid < 3:
+            J = wp.dot(jacp_dif, frame_in[conid, dimid])
+          else:
+            J = wp.dot(jacr_dif, frame_in[conid, dimid - 3])
+        else:
+          J = wp.dot(jacp_dif, frame_in[conid, 0])
+          if condim > 1:
+            dimid2 = dimid / 2 + 1
+            if dimid2 < 3:
+              Ji = wp.dot(jacp_dif, frame_in[conid, dimid2])
+            else:
+              Ji = wp.dot(jacr_dif, frame_in[conid, dimid2 - 3])
+            frii = friction_in[conid, dimid2 - 1]
+            if dimid % 2 == 0:
+              J += Ji * frii
+            else:
+              J -= Ji * frii
+
+        if lane < efc_J_out.shape[2]:
+          efc_J_out[worldid, efcid, lane] = J
+
+        Jqvel = J * qvel
+        for i in range(5):
+          Jqvel += warp_shuffle(Jqvel, lane ^ (16 >> i))
+        if lane == 0:
+          efc_Jqvel_out[worldid, efcid] = Jqvel
 
   return kernel
 
@@ -7298,6 +7403,7 @@ def _make_rows(
             d.efc.jtdaj_nblock,
             d.efc.J_rownnz,
             d.efc.J_rowadr,
+            d.efc.J,
             d.efc.D,
             d.efc.aref,
             d.efc.Jqvel,
@@ -7511,6 +7617,36 @@ def _make_rows(
               d.efc.Jqvel,
             ],
             block_dim=m.block_dim.contact_jac_tiled,
+          )
+        elif d.nacon.device.is_cuda and m.nv_pad <= 32:
+          ncontact_dense = _contact_jac_dense_ncontact(d)
+          wp.launch(
+            _efc_contact_jac_dense_warp(m.opt.cone, nmaxdim),
+            dim=32 * ncontact_dense,
+            inputs=[
+              m.nv,
+              m.body_rootid,
+              m.geom_bodyid,
+              m.body_isdofancestor,
+              d.qvel,
+              d.subtree_com,
+              d.cdof,
+              d.contact.efc_address,
+              d.naconmax,
+              d.nacon,
+              d.contact.dim,
+              d.contact.geom,
+              d.contact.pos,
+              contact_frame_2d,
+              contact_friction_2d,
+              d.contact.worldid,
+              ncontact_dense,
+            ],
+            outputs=[
+              d.efc.J,
+              d.efc.Jqvel,
+            ],
+            block_dim=m.block_dim.contact_jac_dense,
           )
         else:
           wp.launch_tiled(
