@@ -2065,7 +2065,8 @@ def linesearch_iterative_kernel_func(
 
         if ls_done:
           ls_converged = True
-          accepted = converged
+          # (an accepted candidate becomes both ends of the bracket)
+          accepted = lo_alpha == hi_alpha
           break
 
     # qacc and Ma update
@@ -11987,8 +11988,8 @@ def solve_megakernel_onchip(
             )
             if ls_done:
               ls_converged = True
-              # (a candidate it accepts becomes both ends of the bracket)
-              accepted = _linesearch_accepts(lo, gtol_accept)
+              # (an accepted candidate becomes both ends of the bracket)
+              accepted = lo_alpha == hi_alpha
               break
 
         if not ls_converged:
