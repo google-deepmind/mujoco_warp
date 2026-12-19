@@ -34,6 +34,7 @@ from mujoco_warp._src import collision_core
 from mujoco_warp._src import collision_flex
 from mujoco_warp._src import derivative
 from mujoco_warp._src import io
+from mujoco_warp._src import passive
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 
@@ -11609,6 +11610,795 @@ class FlexRodBendingTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(w_dists[0], w_dists[1]))
 
+  @staticmethod
+  def _visc_fixture(xml, viscosities, nworld=1, overrides=None):
+    spec = mujoco.MjSpec.from_string(xml)
+    for i, v in enumerate(viscosities):
+      spec.flexes[i].viscosity = v
+    mjm = spec.compile()
+    if overrides:
+      test_data.override_model(mjm, overrides)
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.qacc_warmstart = mjd.qacc
+    m = mjw.put_model(mjm)
+    if overrides:
+      test_data.override_model(m, overrides)
+    d = mjw.put_data(mjm, mjd, nworld=nworld)
+    return mjm, mjd, m, d
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.1"),
+    "Requires MuJoCo >= 4.2.1",
+  )
+  @parameterized.parameters((1, 0.5), (2, 0.5), (2, 100.0))
+  def test_flex_dim0_viscosity_parity(self, nworld, viscosity):
+    """Test dim=0 SPH viscosity parity with MuJoCo C in unclipped and clipped regimes."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 0" integrator="implicitfast"/>
+      <worldbody>
+        <flexcomp name="blob" type="grid" count="3 3 2" spacing="0.022 0.022 0.022"
+                  dim="0" radius="0.01" mass="0.36" pos="0 0 0.1">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = self._visc_fixture(xml, [viscosity], nworld=nworld)
+    self.assertTrue(m.has_flex_viscosity)
+    np.testing.assert_allclose(m.flex_viscosity.numpy(), mjm.flex_viscosity, atol=1e-6)
+
+    rng = np.random.default_rng(42)
+    qpos = d.qpos.numpy().copy()
+    qvel = np.zeros_like(d.qvel.numpy())
+    base_vel = rng.uniform(-0.8, 0.8, size=mjm.nv).astype(np.float32)
+    for w in range(nworld):
+      qvel[w] = base_vel
+    if nworld == 2:
+      qpos[1] += rng.uniform(-0.003, 0.003, size=mjm.nq).astype(np.float32)
+      qvel[1] += rng.uniform(-0.4, 0.4, size=mjm.nv).astype(np.float32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mjd_w.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    d.qfrc_damper.fill_(wp.inf)
+    d.qfrc_passive.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qfrc_damper_w = d.qfrc_damper.numpy()
+    qfrc_passive_w = d.qfrc_passive.numpy()
+    for w, mjd_w in enumerate(mjds):
+      self.assertGreater(np.linalg.norm(mjd_w.qfrc_damper), 1e-2)
+      np.testing.assert_allclose(
+        qfrc_damper_w[w],
+        mjd_w.qfrc_damper,
+        rtol=1e-4,
+        atol=1e-4,
+        err_msg=f"qfrc_damper mismatch (w={w})",
+      )
+      np.testing.assert_allclose(
+        qfrc_passive_w[w],
+        mjd_w.qfrc_passive,
+        rtol=1e-4,
+        atol=1e-4,
+        err_msg=f"qfrc_passive mismatch (w={w})",
+      )
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_damper_w[0], qfrc_damper_w[1]))
+
+    # Verify CUDA-graph capture and multi-step rollout parity.
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    for _ in range(10):
+      for mjd_w in mjds:
+        mujoco.mj_step(mjm, mjd_w)
+      wp.capture_launch(capture.graph)
+
+    qpos_w = d.qpos.numpy()
+    qvel_w = d.qvel.numpy()
+    for w, mjd_w in enumerate(mjds):
+      np.testing.assert_allclose(
+        qpos_w[w],
+        mjd_w.qpos,
+        rtol=1e-4,
+        atol=1e-4,
+        err_msg=f"qpos mismatch (w={w})",
+      )
+      np.testing.assert_allclose(
+        qvel_w[w],
+        mjd_w.qvel,
+        rtol=1e-3,
+        atol=1e-3,
+        err_msg=f"qvel mismatch (w={w})",
+      )
+    if nworld == 2:
+      self.assertFalse(np.allclose(qpos_w[0], qpos_w[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.1"),
+    "Requires MuJoCo >= 4.2.1",
+  )
+  @parameterized.parameters(1, 2)
+  def test_flex_dim0_viscosity_pinned_and_moving_body_parity(self, nworld):
+    """Test dim=0 SPH viscosity with world-pinned and moving-body-pinned vertices."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 0"/>
+      <worldbody>
+        <body name="dyn_w0" pos="0 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="dyn_w1" pos="0.02 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="wall" pos="0.5 0 0">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="hinge" axis="0 1 0"/>
+          <inertial pos="0 0 0" mass="1.0" diaginertia="1e-2 1e-2 1e-2"/>
+        </body>
+        <body name="dyn_m0" pos="0.5 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="dyn_m1" pos="0.52 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+      </worldbody>
+      <deformable>
+        <flex name="world_pin" dim="0" radius="0.01"
+              body="world world dyn_w0 dyn_w1"
+              vertex="0 0 0  0.02 0 0  0 0 0  0 0 0"
+              element="0 1 2 3">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flex>
+        <flex name="moving_pin" dim="0" radius="0.01"
+              body="wall wall dyn_m0 dyn_m1"
+              vertex="0 0 0  0.02 0 0  0 0 0  0 0 0"
+              element="0 1 2 3">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flex>
+      </deformable>
+    </mujoco>
+    """
+    mjm, mjd, m, d = self._visc_fixture(xml, [0.8, 0.8], nworld=nworld)
+    self.assertTrue(m.has_flex_viscosity)
+
+    qvel = np.zeros_like(d.qvel.numpy())
+    qvel[:, 0] = 1.0  # dyn_w0 vx
+    qvel[:, 3] = 0.7  # dyn_w1 vx
+    qvel[:, 6] = -0.3  # wall slide vx
+    qvel[:, 7] = 0.5  # wall hinge omega_y
+    qvel[:, 8] = 1.2  # dyn_m0 vx
+    qvel[:, 11] = 0.9  # dyn_m1 vx
+    if nworld == 2:
+      qvel[1] *= 1.5
+      qvel[1, 7] = -0.8
+    d.qvel.assign(qvel)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    d.qfrc_damper.fill_(wp.inf)
+    d.qfrc_passive.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qfrc_damper_w = d.qfrc_damper.numpy()
+    qfrc_passive_w = d.qfrc_passive.numpy()
+    for w, mjd_w in enumerate(mjds):
+      # World-pinned particles drag dyn_w0/dyn_w1; moving wall experiences reaction force & torque.
+      self.assertLess(mjd_w.qfrc_damper[0], -1e-3)
+      self.assertGreater(abs(mjd_w.qfrc_damper[6]), 1e-3)
+      self.assertGreater(abs(mjd_w.qfrc_damper[7]), 1e-5)
+      np.testing.assert_allclose(qfrc_damper_w[w], mjd_w.qfrc_damper, rtol=1e-4, atol=1e-5)
+      np.testing.assert_allclose(qfrc_passive_w[w], mjd_w.qfrc_passive, rtol=1e-4, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_damper_w[0], qfrc_damper_w[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.1"),
+    "Requires MuJoCo >= 4.2.1",
+  )
+  def test_flex_dim0_viscosity_disable_damper(self):
+    """Test DisableBit.DAMPER suppresses dim=0 SPH viscosity forces."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 0">
+        <flag damper="disable"/>
+      </option>
+      <worldbody>
+        <flexcomp name="blob" type="grid" count="2 2 2" spacing="0.022 0.022 0.022"
+                  dim="0" radius="0.01" mass="0.16" pos="0 0 0.1">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = self._visc_fixture(xml, [2.0], nworld=1)
+    qvel = np.linspace(-1.0, 1.0, mjm.nv, dtype=np.float32)
+    mjd.qvel[:] = qvel
+    d.qvel.assign(qvel[None, :])
+    mujoco.mj_forward(mjm, mjd)
+    d.qfrc_damper.fill_(wp.inf)
+    mjw.forward(m, d)
+    np.testing.assert_array_equal(mjd.qfrc_damper, np.zeros_like(mjd.qfrc_damper))
+    np.testing.assert_array_equal(d.qfrc_damper.numpy()[0], np.zeros_like(mjd.qfrc_damper))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.1"),
+    "Requires MuJoCo >= 4.2.1",
+  )
+  @parameterized.parameters(1, 2)
+  def test_flex_dim0_viscosity_spatial_hash_multiflex_offset_parity(self, nworld):
+    """Test O(N) spatial hash viscosity with multiple flexes and large world offset."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 0" integrator="implicitfast"/>
+      <worldbody>
+        <flexcomp name="large_offset" type="grid" count="5 5 4" spacing="0.022 0.022 0.022"
+                  dim="0" radius="0.01" mass="2.0" pos="100 -50 25">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="second_visc" type="grid" count="3 3 2" spacing="0.015 0.015 0.015"
+                  dim="0" radius="0.007" mass="0.36" pos="100 -50 25">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="dry" type="grid" count="2 2 2" spacing="0.022 0.022 0.022"
+                  dim="0" radius="0.01" mass="0.16" pos="100 -50 25">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = self._visc_fixture(xml, [1.2, 3.0], nworld=nworld)
+    self.assertTrue(m.has_flex_viscosity)
+
+    rng = np.random.default_rng(7)
+    qpos = d.qpos.numpy().copy()
+    qvel = rng.uniform(-1.0, 1.0, size=(nworld, mjm.nv)).astype(np.float32)
+    if nworld == 2:
+      qpos[1] += rng.uniform(-0.004, 0.004, size=mjm.nq).astype(np.float32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qpos[:] = qpos[w]
+      mjd_w.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    d.qfrc_damper.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qfrc_damper_w = d.qfrc_damper.numpy()
+    for w, mjd_w in enumerate(mjds):
+      self.assertGreater(np.linalg.norm(mjd_w.qfrc_damper), 1.0)
+      # Dry flex (last 8*3 = 24 DOFs) must receive zero viscous force even though overlapping.
+      np.testing.assert_array_equal(mjd_w.qfrc_damper[-24:], np.zeros(24))
+      np.testing.assert_array_equal(qfrc_damper_w[w, -24:], np.zeros(24))
+      # At |x| = 100 m, float32 ULP (~1.2e-5 m) is ~0.05% of particle spacing (0.022 m).
+      np.testing.assert_allclose(qfrc_damper_w[w], mjd_w.qfrc_damper, rtol=3e-3, atol=5e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_damper_w[0], qfrc_damper_w[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.1"),
+    "Requires MuJoCo >= 4.2.1",
+  )
+  @parameterized.parameters(1, 2)
+  def test_flex_dim0_viscosity_mocap_and_welded_child_parity(self, nworld):
+    """Test dim=0 SPH viscosity parity with mocap and massless welded-child bodies."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 0"/>
+      <worldbody>
+        <body name="mc" mocap="true" pos="0 0 0">
+          <inertial pos="0 0 0" mass="5.0" diaginertia="1e-2 1e-2 1e-2"/>
+        </body>
+        <body name="dyn_mc0" pos="0 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="dyn_mc1" pos="0.02 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="wall" pos="0.5 0 0">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="hinge" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="1.0" diaginertia="1e-2 1e-2 1e-2"/>
+          <body name="wall_child" pos="0 0 0"/>
+        </body>
+        <body name="dyn_ch0" pos="0.5 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="dyn_ch1" pos="0.52 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+      </worldbody>
+      <deformable>
+        <flex name="mocap_fluid" dim="0" radius="0.01"
+              body="mc mc dyn_mc0 dyn_mc1"
+              vertex="0 0 0  0.02 0 0  0 0 0  0 0 0"
+              element="0 1 2 3">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flex>
+        <flex name="welded_child_fluid" dim="0" radius="0.01"
+              body="wall_child wall_child dyn_ch0 dyn_ch1"
+              vertex="0 0.01 0  0.02 -0.01 0  0 0 0  0 0 0"
+              element="0 1 2 3">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flex>
+      </deformable>
+    </mujoco>
+    """
+    mjm, mjd, m, d = self._visc_fixture(xml, [0.8, 0.8], nworld=nworld)
+
+    mc_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "mc")
+    wall_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "wall")
+    child_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "wall_child")
+    self.assertEqual(mjm.body_weldid[mc_id], mc_id)
+    self.assertEqual(mjm.body_dofnum[mc_id], 0)
+    self.assertEqual(mjm.body_mass[child_id], 0.0)
+    self.assertEqual(mjm.body_weldid[child_id], wall_id)
+
+    qvel = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel[0] = np.array([1.2, 0.0, 0.0, 1.2, 0.0, 0.0, 0.1, -0.2, 1.5, 0.2, 0.0, 1.1, -0.3, 0.0], dtype=np.float32)
+    if nworld == 2:
+      qvel[1] = -0.7 * qvel[0]
+    d.qvel.assign(qvel)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    d.qfrc_damper.fill_(wp.inf)
+    d.qfrc_passive.fill_(wp.inf)
+    mjw.forward(m, d)
+
+    qfrc_damper_w = d.qfrc_damper.numpy()
+    qfrc_passive_w = d.qfrc_passive.numpy()
+    for w, mjd_w in enumerate(mjds):
+      # Mocap-pinned particles drag dyn_mc0; welded child transmits reaction force & torque to wall.
+      self.assertGreater(abs(mjd_w.qfrc_damper[0]), 1e-3)
+      self.assertGreater(abs(mjd_w.qfrc_damper[6]), 1e-3)
+      self.assertGreater(abs(mjd_w.qfrc_damper[7]), 1e-5)
+      np.testing.assert_allclose(qfrc_damper_w[w], mjd_w.qfrc_damper, rtol=1e-4, atol=1e-5)
+      np.testing.assert_allclose(qfrc_passive_w[w], mjd_w.qfrc_passive, rtol=1e-4, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_damper_w[0], qfrc_damper_w[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.1"),
+    "Requires MuJoCo >= 4.2.1",
+  )
+  @parameterized.product(nworld=(1, 2), solver=("CG", "Newton"))
+  def test_flex_dim0_viscosity_discrete_parity(self, nworld, solver):
+    """Implicit discrete SPH viscosity matches MuJoCo C across CG, Newton, and inverse dynamics."""
+    xml = f"""
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 -9.81" integrator="discrete"
+              solver="{solver}" tolerance="1e-10" iterations="300"/>
+      <worldbody>
+        <geom type="plane" size="1 1 0.1"/>
+        <body name="arm" pos="0 0 0.01">
+          <joint name="hinge" type="hinge" axis="0 0 1"/>
+          <inertial pos="0.01 0 0" mass="0.02" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="p1" pos="0.02 0 0.01">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="p2" pos="0.01 0.02 0.01">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+      </worldbody>
+      <deformable>
+        <flex name="f" dim="0" radius="0.01" body="world arm p1 p2"
+              vertex="0 0 0.01  0.01 0 0.01  0.02 0 0.01  0.01 0.02 0.01"
+              element="0 1 2 3"/>
+      </deformable>
+    </mujoco>
+    """
+    mjm, _, m, d = self._visc_fixture(xml, [50.0], nworld=nworld)
+
+    qvel = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel[0] = np.array([2.5, 1.2, -0.8, 0.5, -1.5, 0.9, -0.4], dtype=np.float32)
+    if nworld == 2:
+      qvel[1] = np.array([-1.5, -0.6, 1.1, -0.3, 0.7, -1.2, 0.6], dtype=np.float32)
+    d.qvel.assign(qvel)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    d.qfrc_damper.fill_(wp.inf)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    qfrc_damper_w = d.qfrc_damper.numpy()
+    qacc_w = d.qacc.numpy()
+    for w, mjd_w in enumerate(mjds):
+      np.testing.assert_allclose(qfrc_damper_w[w], mjd_w.qfrc_damper, rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(qacc_w[w], mjd_w.qacc, rtol=1e-3, atol=1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_damper_w[0], qfrc_damper_w[1]))
+      self.assertFalse(np.allclose(qacc_w[0], qacc_w[1]))
+
+    # Verify discrete inverse dynamics parity as well.
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_INVDISCRETE
+    m.opt.enableflags |= int(mjw.EnableBit.INVDISCRETE)
+    qacc_inv = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qacc_inv[0] = np.array([1.0, -0.5, 0.2, 0.3, -0.4, 0.1, -0.8], dtype=np.float32)
+    if nworld == 2:
+      qacc_inv[1] = np.array([-0.6, 0.9, -0.5, -0.4, 0.2, -0.7, 0.7], dtype=np.float32)
+    d.qacc.assign(qacc_inv)
+    d.qfrc_inverse.fill_(wp.inf)
+    mjw.inverse(m, d)
+    qfrc_inv_w = d.qfrc_inverse.numpy()
+    for w, mjd_w in enumerate(mjds):
+      mjd_w.qacc[:] = qacc_inv[w]
+      mujoco.mj_inverse(mjm, mjd_w)
+      np.testing.assert_allclose(qfrc_inv_w[w], mjd_w.qfrc_inverse, rtol=1e-3, atol=1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_inv_w[0], qfrc_inv_w[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.1"),
+    "Requires MuJoCo >= 4.2.1",
+  )
+  @parameterized.parameters(1, 2)
+  def test_flex_dim0_viscosity_discrete_free_joint_parity(self, nworld):
+    """Contact-free free-joint bodies coupled by dim=0 SPH viscosity skip decoupled free-gyro."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 0" integrator="discrete"
+              solver="CG" tolerance="1e-10" iterations="300"/>
+      <worldbody>
+        <body name="p0" pos="0 0 0">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 2e-5 3e-5"/>
+        </body>
+        <body name="p1" pos="0.02 0 0">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 2e-5 3e-5"/>
+        </body>
+      </worldbody>
+      <deformable>
+        <flex name="f" dim="0" radius="0.01" body="p0 p1"
+              vertex="0 0 0  0.02 0 0" element="0 1"/>
+      </deformable>
+    </mujoco>
+    """
+    mjm, _, m, d = self._visc_fixture(xml, [50.0], nworld=nworld)
+
+    qvel = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qvel[0] = np.array([1.2, -0.5, 0.3, 0.8, -0.4, 0.2, -0.9, 0.4, -0.2, -0.3, 0.6, -0.5], dtype=np.float32)
+    if nworld == 2:
+      qvel[1] = np.array([-0.7, 0.8, -0.4, -0.5, 0.3, -0.6, 0.5, -0.7, 0.6, 0.4, -0.2, 0.9], dtype=np.float32)
+    d.qvel.assign(qvel)
+
+    mjds = []
+    for w in range(nworld):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      mjds.append(mjd_w)
+
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc_w = d.qacc.numpy()
+    for w, mjd_w in enumerate(mjds):
+      np.testing.assert_allclose(qacc_w[w], mjd_w.qacc, rtol=1e-3, atol=1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qacc_w[0], qacc_w[1]))
+
+    mjm.opt.enableflags |= mujoco.mjtEnableBit.mjENBL_INVDISCRETE
+    m.opt.enableflags |= int(mjw.EnableBit.INVDISCRETE)
+    qacc_inv = np.zeros((nworld, mjm.nv), dtype=np.float32)
+    qacc_inv[0] = np.array([1.0, -0.5, 0.2, 0.3, -0.4, 0.1, -0.8, 0.6, -0.3, -0.2, 0.5, -0.1], dtype=np.float32)
+    if nworld == 2:
+      qacc_inv[1] = np.array([-0.6, 0.9, -0.5, -0.4, 0.2, -0.7, 0.7, -0.3, 0.4, 0.5, -0.6, 0.8], dtype=np.float32)
+    d.qacc.assign(qacc_inv)
+    d.qfrc_inverse.fill_(wp.inf)
+    mjw.inverse(m, d)
+    qfrc_inv_w = d.qfrc_inverse.numpy()
+    for w, mjd_w in enumerate(mjds):
+      mjd_w.qacc[:] = qacc_inv[w]
+      mujoco.mj_inverse(mjm, mjd_w)
+      np.testing.assert_allclose(qfrc_inv_w[w], mjd_w.qfrc_inverse, rtol=1e-3, atol=1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(qfrc_inv_w[0], qfrc_inv_w[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.2.1"),
+    "Requires MuJoCo >= 4.2.1",
+  )
+  def test_flex_dim0_viscosity_discrete_newton_deterministic_atomics(self):
+    """Row-parallel deterministic metric H matches non-deterministic Newton and handles large clouds."""
+    # 1. Articulated shared-ancestor chain + unpinned particles with DeterminismType.ATOMICS.
+    xml_chain = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 -9.81" integrator="discrete"
+              solver="Newton" tolerance="1e-10" iterations="100"/>
+      <worldbody>
+        <geom type="plane" size="1 1 0.1"/>
+        <body name="link1" pos="0 0 0.02">
+          <joint name="j1" type="hinge" axis="0 0 1"/>
+          <inertial pos="0.005 0 0" mass="0.02" diaginertia="1e-5 1e-5 1e-5"/>
+          <body name="link2" pos="0.01 0 0">
+            <joint name="j2" type="hinge" axis="0 1 0"/>
+            <inertial pos="0.005 0 0" mass="0.02" diaginertia="1e-5 1e-5 1e-5"/>
+          </body>
+        </body>
+        <body name="p0" pos="0.02 0 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+        <body name="p1" pos="0.01 0.018 0.02">
+          <joint type="slide" axis="1 0 0"/>
+          <joint type="slide" axis="0 1 0"/>
+          <joint type="slide" axis="0 0 1"/>
+          <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+        </body>
+      </worldbody>
+      <deformable>
+        <flex name="f" dim="0" radius="0.01" body="world link1 link2 p0 p1"
+              vertex="0 0 0.02  0.005 0 0.02  0.012 0 0.02  0.02 0 0.02  0.01 0.018 0.02"
+              element="0 1 2 3 4"/>
+      </deformable>
+    </mujoco>
+    """
+    mjm, _, m, d = self._visc_fixture(xml_chain, [50.0], nworld=2)
+    qvel = np.array(
+      [
+        [1.5, -1.1, 0.8, -0.6, 0.4, -0.9, 0.7, -0.3],
+        [-0.8, 0.9, -0.5, 0.7, -0.3, 0.6, -0.4, 0.5],
+      ],
+      dtype=np.float32,
+    )
+    d.qvel.assign(qvel)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc_nondet = d.qacc.numpy().copy()
+
+    m.opt.deterministic = int(types.DeterminismType.ATOMICS)
+    d.qacc.fill_(wp.inf)
+    mjw.forward(m, d)
+    qacc_det = d.qacc.numpy().copy()
+    np.testing.assert_allclose(qacc_det, qacc_nondet, rtol=1e-5, atol=1e-5)
+
+    for w in range(2):
+      mjd_w = mujoco.MjData(mjm)
+      mjd_w.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, mjd_w)
+      np.testing.assert_allclose(qacc_det[w], mjd_w.qacc, rtol=1e-3, atol=1e-3)
+
+    # 2. Large particle count (512 vertices, nv=1536) where an O(nflexvert * nv^2)
+    # scatter bound would exceed Warp's 2^31-1 deterministic scatter capacity.
+    xml_large = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 -9.81" integrator="discrete"
+              solver="Newton" tolerance="1e-6" iterations="20"/>
+      <worldbody>
+        <flexcomp name="cloud" type="grid" dim="0" count="8 8 8"
+                  spacing="0.022 0.022 0.022" radius="0.01" mass="0.5"
+                  pos="0 0 0.2">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm_l, _, m_l, d_l = self._visc_fixture(xml_large, [10.0], nworld=1)
+    self.assertEqual(m_l.nflexvert, 512)
+    self.assertEqual(m_l.nv, 1536)
+    rng = np.random.default_rng(0)
+    d_l.qvel.assign(rng.normal(scale=0.2, size=(1, mjm_l.nv)).astype(np.float32))
+    m_l.opt.deterministic = int(types.DeterminismType.ATOMICS)
+    d_l.qacc.fill_(wp.inf)
+    mjw.forward(m_l, d_l)
+    qacc_l_det = d_l.qacc.numpy().copy()
+    self.assertTrue(np.all(np.isfinite(qacc_l_det)))
+
+    # Verify row-parallel CSR metric H (+ qH diagonal) matches mul_add action on a random vector.
+    visc_state = passive.flex_visc_build_state(m_l, d_l)
+    h_mat = wp.zeros((1, m_l.nv, m_l.nv), dtype=float, device=d_l.qacc.device)
+    done = wp.zeros(1, dtype=bool, device=d_l.qacc.device)
+    passive.flex_visc_add_metric_h(m_l, d_l, h_mat, done, visc_state=visc_state)
+    qh_visc = wp.zeros((1, m_l.nC), dtype=float, device=d_l.qacc.device)
+    passive.flex_visc_add_qH_diag(m_l, d_l, qh_visc, visc_state=visc_state)
+    diag_idx = mjm_l.M_rowadr + mjm_l.M_rownnz - 1
+    h_np = h_mat.numpy()[0]
+    h_full = h_np + h_np.T + np.diag(qh_visc.numpy()[0, diag_idx])
+    vec_np = rng.normal(scale=1.0, size=(1, m_l.nv)).astype(np.float32)
+    vec_wp = wp.array(vec_np, dtype=float, device=d_l.qacc.device)
+    res_wp = wp.zeros((1, m_l.nv), dtype=float, device=d_l.qacc.device)
+    passive.flex_visc_mul_add(m_l, d_l, res_wp, vec_wp, visc_state=visc_state)
+    res_np = res_wp.numpy()[0]
+    self.assertTrue(np.all(np.isfinite(h_full)))
+    self.assertGreater(float(np.abs(res_np).max()), 0.0)
+    np.testing.assert_allclose(h_full @ vec_np[0], res_np, rtol=1e-4, atol=1e-5)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_flex_dim0_viscosity_islands(self, nworld):
+    """Test viscous dim=0 clusters stay separate under implicitfast and merge under discrete."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast"/>
+      <worldbody>
+        <geom name="floor" type="plane" size="5 5 0.1"/>
+        <flexcomp name="fluid" type="direct" dim="0" radius="0.01" mass="0.04"
+                  point="0 0 0.008  0.02 0 0.008  2 0 0.008  2.02 0 0.008">
+          <contact selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = self._visc_fixture(xml, [1.0], nworld=nworld)
+    mjd_list = [mujoco.MjData(mjm) for _ in range(nworld)]
+    if nworld == 2:
+      # Lift first particle off the floor in world 1 so worlds have distinct contact counts.
+      qpos = d.qpos.numpy()
+      qpos[1, 2] += 0.5
+      d.qpos.assign(qpos)
+      mjd_list[1].qpos[2] += 0.5
+
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjd_list[w])
+    mjw.forward(m, d)
+    d.nisland.fill_(-1)
+    mjw.island(m, d)
+    nisland_w = d.nisland.numpy()
+    for w in range(nworld):
+      self.assertGreater(mjd_list[w].nisland, 1)
+      self.assertEqual(int(nisland_w[w]), mjd_list[w].nisland)
+    if nworld == 2:
+      self.assertNotEqual(int(nisland_w[0]), int(nisland_w[1]))
+
+    mjm.opt.integrator = mujoco.mjtIntegrator.mjINT_DISCRETE
+    m.opt.integrator = mjw.IntegratorType.DISCRETE
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjd_list[w])
+    mjw.forward(m, d)
+    d.nisland.fill_(-1)
+    mjw.island(m, d)
+    nisland_w = d.nisland.numpy()
+    for w in range(nworld):
+      self.assertEqual(mjd_list[w].nisland, 1)
+      self.assertEqual(int(nisland_w[w]), 1)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.parameters(1, 2)
+  def test_flex_dim0_viscosity_discrete_ipc_multistep(self, nworld):
+    """Test in-place visc_state refresh across multi-step discrete IPC (including njmax=0)."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" gravity="0 0 -9.81" integrator="discrete"
+              solver="Newton" tolerance="1e-6" iterations="50">
+        <flag ipc="enable"/>
+      </option>
+      <worldbody>
+        <geom name="floor" type="plane" size="5 5 0.1"/>
+        <flexcomp name="cloth" type="grid" dim="2" count="2 2 1"
+                  spacing="0.05 0.05 0.05" radius="0.005" mass="0.04"
+                  pos="0 0 0.008">
+          <elasticity young="1e3" poisson="0.2" thickness="0.002"/>
+          <contact selfcollide="none"/>
+        </flexcomp>
+        <flexcomp name="particles" type="direct" dim="0" radius="0.01" mass="0.02"
+                  point="1.0 0.0 0.2  1.028 0.0 0.2">
+          <contact contype="0" conaffinity="0" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, _, m, d = self._visc_fixture(xml, [0.0, 80.0], nworld=nworld)
+    # Move the two particles toward each other from outside h=0.025 into interaction range.
+    p0_dof = int(mjm.body_dofadr[mjm.flex_vertbodyid[mjm.flex_vertadr[1]]])
+    p1_dof = int(mjm.body_dofadr[mjm.flex_vertbodyid[mjm.flex_vertadr[1] + 1]])
+    qvel_init = np.zeros((nworld, mjm.nv), dtype=np.float64)
+    qvel_init[0, p0_dof] = 1.0
+    qvel_init[0, p1_dof] = -1.0
+    if nworld == 2:
+      qvel_init[1, p0_dof] = 1.5
+      qvel_init[1, p1_dof] = -0.5
+    mjd_list = [mujoco.MjData(mjm) for _ in range(nworld)]
+    for w in range(nworld):
+      mjd_list[w].qvel[:] = qvel_init[w]
+    d.qvel.assign(qvel_init.astype(np.float32))
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2:12:3] += 0.003
+      d.qpos.assign(qpos)
+      mjd_list[1].qpos[2:12:3] += 0.003
+
+    for _ in range(6):
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjd_list[w])
+      mjw.step(m, d)
+
+    for w in range(nworld):
+      np.testing.assert_allclose(d.qpos.numpy()[w], mjd_list[w].qpos, rtol=1e-3, atol=1e-3)
+      np.testing.assert_allclose(d.qvel.numpy()[w], mjd_list[w].qvel, rtol=2e-3, atol=2e-3)
+    # Confirm viscosity actually slowed the approaching particles once inside h.
+    self.assertLess(abs(float(d.qvel.numpy()[0, p0_dof])), 0.95)
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qvel.numpy()[0], d.qvel.numpy()[1]))
+
+    # Also verify njmax=0 IPC path refreshes visc_state in-place without entering _solve.
+    xml_nf = xml.replace('<geom name="floor" type="plane" size="5 5 0.1"/>', "")
+    mjm_nf, mjd_nf0, m_nf, _ = self._visc_fixture(xml_nf, [0.0, 80.0], nworld=nworld)
+    mjd_nf_list = [mujoco.MjData(mjm_nf) for _ in range(nworld)]
+    for w in range(nworld):
+      mjd_nf_list[w].qvel[:] = qvel_init[w]
+    d_nf = mjw.put_data(mjm_nf, mjd_nf0, nworld=nworld, njmax=0)
+    d_nf.qvel.assign(qvel_init.astype(np.float32))
+    for _ in range(6):
+      for w in range(nworld):
+        mujoco.mj_step(mjm_nf, mjd_nf_list[w])
+      mjw.step(m_nf, d_nf)
+    for w in range(nworld):
+      np.testing.assert_allclose(d_nf.qpos.numpy()[w], mjd_nf_list[w].qpos, rtol=1e-3, atol=1e-3)
+      np.testing.assert_allclose(d_nf.qvel.numpy()[w], mjd_nf_list[w].qvel, rtol=2e-3, atol=2e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(d_nf.qvel.numpy()[0], d_nf.qvel.numpy()[1]))
 
   # TODO(team): remove once mujoco >= 4.2.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")

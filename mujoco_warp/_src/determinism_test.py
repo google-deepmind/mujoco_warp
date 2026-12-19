@@ -418,6 +418,20 @@ _CAPSTAN_CASES = (
   dict(testcase_name="newton_sparse", overrides={"opt.jacobian": 1}, covers=("solver._update_gradient_capstan_hessian",)),
 )
 
+_FLEX_VISC_CASES = (
+  dict(testcase_name="euler", overrides={}, covers=("passive._flex_visc_force",)),
+  dict(
+    testcase_name="discrete_cg",
+    overrides={"opt.integrator": int(mujoco.mjtIntegrator.mjINT_DISCRETE), "opt.solver": int(mujoco.mjtSolver.mjSOL_CG)},
+    covers=("passive._flex_visc_force", "passive._flex_visc_add_qH_diag"),
+  ),
+  dict(
+    testcase_name="discrete_newton",
+    overrides={"opt.integrator": int(mujoco.mjtIntegrator.mjINT_DISCRETE), "opt.solver": int(mujoco.mjtSolver.mjSOL_NEWTON)},
+    covers=("passive._flex_visc_force", "passive._flex_visc_add_qH_diag"),
+  ),
+)
+
 
 class DeterminismTest(parameterized.TestCase):
   def _assert_default_path_keys(self):
@@ -652,6 +666,68 @@ class DeterminismTest(parameterized.TestCase):
         _bitwise_diff(_snapshot(_flatten(rc.flex_group_root, "root")), _snapshot(_flatten(rc1.flex_group_root, "root"))), []
       )
     self._check_scene(mjm, m, d, covers, extra=lambda m, d: bvh.refit_bvh(m, d, rc), rc=rc)
+
+  # TODO(team): remove once mujoco >= 4.2.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.2.1"), "Requires MuJoCo >= 4.2.1")
+  @parameterized.named_parameters(*_FLEX_VISC_CASES)
+  def test_flex_viscosity(self, overrides, covers):
+    """0D viscous particles with free grains and moving-body-pinned vertices."""
+    xml = """
+      <mujoco>
+        <option timestep="0.002" gravity="0 0 0">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="blob" type="grid" count="3 3 2" spacing="0.022 0.022 0.022"
+                    dim="0" radius="0.01" mass="0.36" pos="0 0 0.1">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+          </flexcomp>
+          <body name="wall" pos="0.5 0 0">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1.0" diaginertia="1e-2 1e-2 1e-2"/>
+          </body>
+          <body name="wall2" pos="0.5 0.02 0">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1.0" diaginertia="1e-2 1e-2 1e-2"/>
+          </body>
+          <body name="dyn0" pos="0.5 0 0.02">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+            <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+          </body>
+          <body name="dyn1" pos="0.52 0 0.02">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide" axis="0 0 1"/>
+            <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="wall_fluid" dim="0" radius="0.01"
+                body="wall wall wall2 wall2 dyn0 dyn1"
+                vertex="0 0 0  0.02 0 0  0 0 0  0.02 0 0  0 0 0  0 0 0"
+                element="0 1 2 3 4 5">
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+          </flex>
+        </deformable>
+      </mujoco>
+    """
+    rng = np.random.default_rng(42)
+    spec = mujoco.MjSpec.from_string(xml)
+    spec.flexes[0].viscosity = 2.0
+    spec.flexes[1].viscosity = 1.5
+    mjm = spec.compile()
+    test_data.override_model(mjm, overrides)
+    mjd = mujoco.MjData(mjm)
+    mjd.qvel[:] = rng.uniform(-0.5, 0.5, mjm.nv)
+    mujoco.mj_step(mjm, mjd, 10)
+    mujoco.mj_forward(mjm, mjd)
+    mjd.qacc_warmstart = mjd.qacc
+    m = mjw.put_model(mjm)
+    test_data.override_model(m, overrides)
+    d = mjw.put_data(mjm, mjd, nworld=2)
+    self._check_scene(mjm, m, d, covers)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(
@@ -1387,6 +1463,7 @@ class DeterminismTest(parameterized.TestCase):
       *_SLEEP_CASES,
       *_CHAIN_CASES,
       *_CAPSTAN_CASES,
+      *_FLEX_VISC_CASES,
     ):
       covers.update(case["covers"])
     self.assertSetEqual(covers, set(_DET_FACTORIES))

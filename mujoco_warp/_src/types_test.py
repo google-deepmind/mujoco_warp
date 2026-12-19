@@ -363,6 +363,7 @@ class TypesTest(parameterized.TestCase):
       "has_flex_rod_box",
       "has_flex_snh",
       "has_flex_stiff",
+      "has_flex_viscosity",
       "flex_stiff_possible",
       "has_non_simple_flex",
       "has_flex_edge_stiff_damp",
@@ -550,6 +551,11 @@ class TypesTest(parameterized.TestCase):
       "flex_rodedge_jnt",
       "flex_elem_rodedge",
       "flex_vert_rodelem",
+      "nflexviscdof",
+      "nflexviscdofvert",
+      "flex_visc_dof_vertadr",
+      "flex_visc_dof_vertnum",
+      "flex_visc_dof_vert",
       "mesh_hullvert_max",
       "mesh_hullvert_p75",
       "nflexcageedge",
@@ -598,6 +604,7 @@ class TypesTest(parameterized.TestCase):
       "nefmK",
       "nefmcon",
       "nefmconK",
+      "nefmvisc",
       "nefmT",
       "nefmA",
       "nefmdof",
@@ -612,6 +619,8 @@ class TypesTest(parameterized.TestCase):
       "efm_conK",
       "efm_con_ind",
       "efm_con_val",
+      "efm_visc_ind",
+      "efm_visc_val",
       "efm_dofid",
       "efm_sdiag",
       "efm_tid",
@@ -787,6 +796,7 @@ class TypesTest(parameterized.TestCase):
       "flex_vert",
       "flex_vert0",
       "flex_vertweight",
+      "flex_viscosity",
       "flex_yield",
       "flexedge_invweight0",
       "flexedge_length0",
@@ -951,6 +961,8 @@ class TypesTest(parameterized.TestCase):
         mj_fields.insert(mj_fields.index("tendon_capnum") + 1, "tendon_slipadr")
         mj_fields.insert(mj_fields.index("wrap_prm") + 1, "wrap_capstan")
         mj_fields.insert(mj_fields.index("wrap_capstan") + 1, "cap_tendonid")
+      if "flex_viscosity" not in mj_fields:
+        mj_fields.insert(mj_fields.index("flex_damping") + 1, "flex_viscosity")
     elif mjw_class is Data:
       # TODO(team): remove this reordering after MjData._all_fields order is fixed
       # there's a bug in _all_fields where solver_niter is in the wrong place
