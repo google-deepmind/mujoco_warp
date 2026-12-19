@@ -2628,6 +2628,229 @@ class IpcTest(parameterized.TestCase):
     np.testing.assert_allclose(d_def.qacc_smooth.numpy(), d_eag.qacc_smooth.numpy(), rtol=1e-4, atol=1e-3)
     self.assertLess(float(d_def.qfrc_constraint.numpy()[0, 0::3].sum()), -0.01)
 
+  # TODO(team): remove skipIf once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_per_flex_ipc_matches_global_and_c(self, nworld):
+    """Verifies per-flex <contact ipc='true'/> matches global EnableBit.IPC and MuJoCo C."""
+    xml_per_flex = """
+    <mujoco>
+      <option timestep="0.004" integrator="discrete" solver="CG" iterations="400"/>
+      <worldbody>
+        <geom name="floor" type="plane" size="2 2 0.1"/>
+        <geom name="pedestal" type="box" pos="0 0 0.005" size="0.03 0.03 0.005"/>
+        <flexcomp name="cloth" type="grid" count="3 3 1" spacing="0.05 0.05 1"
+                  radius="0.004" mass="0.09" pos="0 0 0.018">
+          <contact ipc="true" selfcollide="none"/>
+          <elasticity young="1e3" poisson="0.3" thickness="1e-3" elastic2d="both"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    xml_global = xml_per_flex.replace(
+      '<option timestep="0.004" integrator="discrete" solver="CG" iterations="400"/>',
+      '<option timestep="0.004" integrator="discrete" solver="CG" iterations="400"><flag ipc="enable"/></option>',
+    ).replace('ipc="true" ', "")
+
+    mjm, mjd, m, d = test_data.fixture(xml=xml_per_flex, nworld=nworld)
+    _, _, m_glob, d_glob = test_data.fixture(xml=xml_global, nworld=nworld)
+    self.assertTrue(m.has_flex_ipc)
+    self.assertFalse(m.has_non_ipc_2d_flex)
+    self.assertTrue(ipc.is_ipc(m))
+    self.assertTrue(ipc.ipc_skip_constraint(m))
+
+    mjd_list = [mujoco.MjData(mjm) for _ in range(nworld)]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2::3] += 0.006
+      d.qpos.assign(qpos)
+      d_glob.qpos.assign(qpos)
+      mjd_list[1].qpos[2::3] += 0.006
+
+    with wp.ScopedCapture() as cap_pf:
+      mjw.step(m, d)
+    with wp.ScopedCapture() as cap_gl:
+      mjw.step(m_glob, d_glob)
+
+    for _ in range(8):
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjd_list[w])
+      wp.capture_launch(cap_pf.graph)
+      wp.capture_launch(cap_gl.graph)
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    flexvert_xpos = d.flexvert_xpos.numpy()
+    qvel = d.qvel.numpy()
+    np.testing.assert_allclose(d.qpos.numpy(), d_glob.qpos.numpy(), atol=1e-5)
+    np.testing.assert_allclose(qvel, d_glob.qvel.numpy(), atol=1e-4)
+    for w in range(nworld):
+      np.testing.assert_allclose(flexvert_xpos[w], mjd_list[w].flexvert_xpos, atol=2e-3)
+      np.testing.assert_allclose(qvel[w], mjd_list[w].qvel, atol=5e-2)
+    if nworld == 2:
+      self.assertFalse(np.allclose(flexvert_xpos[0], flexvert_xpos[1]))
+
+  # TODO(team): remove skipIf once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_per_flex_ipc_mixed_2d_parity(self, nworld):
+    """Verifies mixed ipc='true' and ipc='false' 2D flexes match MuJoCo C in one scene."""
+    xml = """
+    <mujoco>
+      <option timestep="0.002" integrator="discrete" solver="Newton" iterations="100" tolerance="1e-6"/>
+      <worldbody>
+        <geom name="floor" type="plane" size="2 2 0.1"/>
+        <flexcomp name="cloth_ipc" type="grid" count="2 2 1" spacing="0.06 0.06 1"
+                  radius="0.005" mass="0.04" pos="0 0 0.007">
+          <contact ipc="true" selfcollide="none"/>
+          <elasticity young="1e3" poisson="0.2" thickness="2e-3" elastic2d="both"/>
+        </flexcomp>
+        <flexcomp name="cloth_efc" type="grid" count="2 2 1" spacing="0.06 0.06 1"
+                  radius="0.005" mass="0.04" pos="0.03 0 0.015">
+          <contact ipc="false" selfcollide="none"/>
+          <elasticity young="1e3" poisson="0.2" thickness="2e-3" elastic2d="both"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld)
+    self.assertTrue(m.has_flex_ipc)
+    self.assertTrue(m.has_non_ipc_2d_flex)
+    np.testing.assert_array_equal(m.flex_ipc.numpy(), [True, False])
+
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2::3] += 0.004
+      d.qpos.assign(qpos)
+
+    # Check contact ownership after forward(): lower both flexes into floor penetration so
+    # (cloth_ipc, floor) is within native plane distance and must be suppressed by
+    # ipc_owns_flex_geom, while (cloth_efc, floor) and (cloth_ipc, cloth_efc) are emitted.
+    qpos_chk = d.qpos.numpy()
+    v1_q0 = int(mjm.body_dofadr[mjm.flex_vertbodyid[mjm.flex_vertadr[1]]])
+    qpos_chk[:, 2:v1_q0:3] -= 0.004  # cloth_ipc z: 0.007 -> 0.003 (< radius 0.005)
+    qpos_chk[:, v1_q0 + 2 :: 3] -= 0.011  # cloth_efc z: 0.015 -> 0.004 (< radius 0.005)
+    d.qpos.assign(qpos_chk)
+    d.nacon.fill_(-1)
+    mjw.forward(m, d)
+    nacon = int(d.nacon.numpy()[0])
+    c_geom = d.contact.geom.numpy()[:nacon]
+    c_flex = d.contact.flex.numpy()[:nacon]
+    c_wid = d.contact.worldid.numpy()[:nacon]
+    efc_floor = 0
+    cross_flex = 0
+    for ci in range(nacon):
+      if c_wid[ci] != 0:
+        continue
+      self.assertFalse(c_geom[ci, 0] == 0 and c_flex[ci, 1] == 0)
+      if c_geom[ci, 0] == 0 and c_flex[ci, 1] == 1:
+        efc_floor += 1
+      elif c_flex[ci, 0] >= 0 and c_flex[ci, 1] >= 0 and (c_flex[ci, 0] == 1 or c_flex[ci, 1] == 1):
+        cross_flex += 1
+    self.assertGreater(efc_floor, 0)
+    self.assertGreater(cross_flex, 0)
+
+    # Reset and run multi-step parity against MuJoCo C (world 0 and world 1).
+    _, _, m, d = test_data.fixture(xml=xml, nworld=nworld)
+    mjd_list = [mujoco.MjData(mjm) for _ in range(nworld)]
+    if nworld == 2:
+      qpos = d.qpos.numpy()
+      qpos[1, 2::3] += 0.004
+      d.qpos.assign(qpos)
+      mjd_list[1].qpos[2::3] += 0.004
+    for _ in range(10):
+      for w in range(nworld):
+        mujoco.mj_step(mjm, mjd_list[w])
+      mjw.step(m, d)
+
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    efc_v0 = int(mjm.flex_vertadr[1])
+    efc_v1 = efc_v0 + int(mjm.flex_vertnum[1])
+    flexvert_xpos = d.flexvert_xpos.numpy()
+    qvel = d.qvel.numpy()
+    flexvert_conage = d.flexvert_conage.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(flexvert_xpos[w], mjd_list[w].flexvert_xpos, atol=2e-3)
+      np.testing.assert_allclose(qvel[w], mjd_list[w].qvel, atol=5e-2)
+      np.testing.assert_array_equal(flexvert_conage[w], mjd_list[w].flexvert_conage)
+      np.testing.assert_array_equal(flexvert_conage[w, efc_v0:efc_v1], 0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(flexvert_xpos[0], flexvert_xpos[1]))
+
+    # Verify native flex BVH broadphase skips IPC-owned self (folded overlap) and IPC-IPC pairs
+    # in mixed 2D scenes.
+    if nworld == 1:
+      xml_bvh = """
+      <mujoco>
+        <option timestep="0.002" integrator="discrete" solver="Newton"/>
+        <worldbody>
+          <flexcomp name="ipc_a" type="grid" count="3 3 1" spacing="0.05 0.05 1"
+                    radius="0.005" mass="0.09" pos="0 0 0.2">
+            <contact ipc="true" selfcollide="bvh"/>
+          </flexcomp>
+          <flexcomp name="ipc_b" type="grid" count="2 2 1" spacing="0.05 0.05 1"
+                    radius="0.005" mass="0.04" pos="0.01 0.01 0.205">
+            <contact ipc="true" selfcollide="bvh"/>
+          </flexcomp>
+          <flexcomp name="efc_far" type="grid" count="2 2 1" spacing="0.05 0.05 1"
+                    radius="0.005" mass="0.04" pos="2 0 0.2">
+            <contact ipc="false" selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+      mjm_bvh, _, m_bvh, d_bvh = test_data.fixture(xml=xml_bvh, nworld=1)
+      # Fold column 2 of ipc_a back over column 0 so non-adjacent triangles overlap for is_self.
+      qpos_bvh = d_bvh.qpos.numpy()
+      for row in range(3):
+        v_col0 = int(mjm_bvh.flex_vertadr[0]) + row * 3
+        v_col2 = v_col0 + 2
+        q0 = int(mjm_bvh.body_dofadr[mjm_bvh.flex_vertbodyid[v_col0]])
+        q2 = int(mjm_bvh.body_dofadr[mjm_bvh.flex_vertbodyid[v_col2]])
+        qpos_bvh[0, q2 : q2 + 3] = qpos_bvh[0, q0 : q0 + 3] + np.array([0.0, 0.0, 0.002], dtype=np.float32)
+      d_bvh.qpos.assign(qpos_bvh)
+      d_bvh.ncollision.fill_(-1)
+      d_bvh.nacon.fill_(-1)
+      mjw.kinematics(m_bvh, d_bvh)
+      mjw.collision(m_bvh, d_bvh)
+      self.assertEqual(int(d_bvh.ncollision.numpy()[0]), 0)
+      self.assertEqual(int(d_bvh.nacon.numpy()[0]), 0)
+
+  # TODO(team): remove skipIf once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_per_flex_ipc_validation(self):
+    """Verifies runtime option checks for flex_ipc (discrete, solver, sleep, inverse)."""
+    xml = """
+    <mujoco>
+      <option timestep="0.004" integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <flexcomp name="cloth" type="grid" count="2 2 1" spacing="0.05 0.05 1"
+                  radius="0.004" mass="0.04" pos="0 0 0.1">
+          <contact ipc="true" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    _, _, m, d = test_data.fixture(xml=xml)
+
+    m.opt.integrator = mjw.IntegratorType.EULER
+    with self.assertRaisesRegex(ValueError, "integrator='discrete'"):
+      mjw.forward(m, d)
+    m.opt.integrator = mjw.IntegratorType.DISCRETE
+
+    m.opt.solver = int(mujoco.mjtSolver.mjSOL_PGS)
+    with self.assertRaisesRegex(ValueError, "solver='Newton' or 'CG'"):
+      mjw.forward(m, d)
+    m.opt.solver = mjw.SolverType.NEWTON
+
+    m.opt.enableflags |= int(mjw.EnableBit.SLEEP)
+    with self.assertRaisesRegex(ValueError, "sleep"):
+      mjw.forward(m, d)
+    m.opt.enableflags &= ~int(mjw.EnableBit.SLEEP)
+
+    m.opt.enableflags |= int(mjw.EnableBit.INVDISCRETE)
+    with self.assertRaisesRegex(ValueError, "discrete inverse dynamics"):
+      mjw.inverse(m, d)
+
 
 if __name__ == "__main__":
   absltest.main()

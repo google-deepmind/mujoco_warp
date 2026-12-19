@@ -304,7 +304,6 @@ class TypesTest(parameterized.TestCase):
       "light_texid",
       # CPU-only AL-IPC flex contact parameters.
       "flex_adhesionside",
-      "flex_ipc",
     }
   )
 
@@ -384,6 +383,8 @@ class TypesTest(parameterized.TestCase):
       "has_0d_flex",
       "has_1d_flex",
       "has_2d_flex",
+      "has_flex_ipc",
+      "has_non_ipc_2d_flex",
       "has_3d_flex",
       "has_reducible_flex",
       "has_reducible_flex_pair",

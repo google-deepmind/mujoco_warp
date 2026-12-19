@@ -3519,10 +3519,10 @@ class IOTest(parameterized.TestCase):
       mjwarp.put_model(mjm)
 
   # TODO(team): remove skipIf once mujoco >= 4.1.1 is required.
-  @absltest.skipIf(not hasattr(mujoco.MjModel, "flex_ipc"), "Requires MjModel.flex_ipc")
-  def test_flex_ipc_error(self):
-    """Verify loading a flex with per-flex ipc='true' raises NotImplementedError."""
-    xml = """
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_flex_ipc(self):
+    """Verify per-flex ipc='true' loads for 2D flexes and rejects unsupported flex types."""
+    xml_2d = """
     <mujoco>
       <option integrator="discrete" solver="Newton"/>
       <worldbody>
@@ -3533,10 +3533,130 @@ class IOTest(parameterized.TestCase):
       </worldbody>
     </mujoco>
     """
-    mjm = mujoco.MjModel.from_xml_string(xml)
+    mjm = mujoco.MjModel.from_xml_string(xml_2d)
+    m = mjwarp.put_model(mjm)
+    self.assertTrue(m.has_flex_ipc)
+    self.assertFalse(m.has_non_ipc_2d_flex)
+    np.testing.assert_array_equal(m.flex_ipc.numpy(), [True])
 
-    with self.assertRaisesRegex(NotImplementedError, "IPC flex contact"):
-      mjwarp.put_model(mjm)
+    # Unsupported 1D flex with per-flex ipc="true" raises NotImplementedError.
+    xml_1d = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <flexcomp type="grid" count="4 1 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="rod" dim="1" mass="0.2" radius="0.005">
+          <contact ipc="true"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    with self.assertRaisesRegex(NotImplementedError, "per-flex ipc is only supported for 2D flexes"):
+      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_1d))
+
+    # Unsupported adhesive 2D flex with per-flex ipc="true" raises NotImplementedError.
+    xml_adh = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <flexcomp type="grid" count="3 3 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="cloth" dim="2" mass="1" radius="0.005">
+          <contact ipc="true" adhesion="10"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    with self.assertRaisesRegex(NotImplementedError, "flex adhesion is not supported"):
+      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_adh))
+
+    # Mixed 2D flexes: valid ipc="true" alongside adhesive ipc="false" loads cleanly, while
+    # toggling global EnableBit.IPC later still rejects the adhesive 2D flex.
+    xml_mixed = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <flexcomp type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="cloth_ipc" dim="2" mass="0.4" radius="0.005">
+          <contact ipc="true"/>
+        </flexcomp>
+        <flexcomp type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                  pos="1 0 0.5" name="cloth_efc" dim="2" mass="0.4" radius="0.005">
+          <contact ipc="false" adhesion="10"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm_mix = mujoco.MjModel.from_xml_string(xml_mixed)
+    m_mix = mjwarp.put_model(mjm_mix)
+    self.assertTrue(m_mix.has_flex_ipc)
+    self.assertTrue(m_mix.has_non_ipc_2d_flex)
+    np.testing.assert_array_equal(m_mix.flex_ipc.numpy(), [True, False])
+    self.assertEqual(m_mix.ipc_flex_error, 4)
+
+    d_mix = mjwarp.make_data(mjm_mix)
+    m_mix.opt.enableflags |= int(mjwarp.EnableBit.IPC)
+    with self.assertRaisesRegex(NotImplementedError, "flex adhesion is not supported"):
+      mjwarp.forward(m_mix, d_mix)
+
+    # Unsupported 3D, interpolated 2D, and capstan models with per-flex ipc="true" raise.
+    xml_3d = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <flexcomp type="box" count="2 2 2" cellcount="1 1 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="vol" dim="3" dof="trilinear" mass="1" radius="0.005">
+          <contact ipc="true" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    with self.assertRaisesRegex(NotImplementedError, "per-flex ipc is only supported for 2D flexes"):
+      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_3d))
+
+    xml_interp = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <flexcomp type="box" count="3 3 3" cellcount="1 1 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="shell" dim="2" dof="trilinear" mass="1" radius="0.005">
+          <contact ipc="true" selfcollide="none"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    with self.assertRaisesRegex(NotImplementedError, "interpolated 2D flexes are not supported"):
+      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_interp))
+
+    xml_capstan = """
+    <mujoco>
+      <option integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <site name="s0" pos="0 0 0"/>
+        <site name="peg" pos="0.3 0.2 0"/>
+        <body pos="0.6 0 0">
+          <joint name="j0" type="slide" axis="1 0 0"/>
+          <geom size="0.05" mass="1"/>
+          <site name="s1"/>
+        </body>
+        <flexcomp type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                  pos="0 0 0.5" name="cloth" dim="2" mass="0.4" radius="0.005">
+          <contact ipc="true"/>
+        </flexcomp>
+      </worldbody>
+      <tendon>
+        <spatial name="rope">
+          <site site="s0"/>
+          <site site="peg" capstan="0.4"/>
+          <site site="s1"/>
+        </spatial>
+      </tendon>
+      <actuator>
+        <motor tendon="rope"/>
+      </actuator>
+    </mujoco>
+    """
+    with self.assertRaisesRegex(NotImplementedError, "IPC is not supported with capstan friction"):
+      mjwarp.put_model(mujoco.MjModel.from_xml_string(xml_capstan))
 
   @parameterized.parameters(
     mujoco.mjtSleepPolicy.mjSLEEP_NEVER,
