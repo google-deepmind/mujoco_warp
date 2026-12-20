@@ -99,6 +99,70 @@ class FlexAdjointTest(parameterized.TestCase):
       self.assertFalse(np.allclose(*out.qacc.numpy()))
       self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
 
+  @parameterized.product(nworld=(1, 2), elastic2d=("none", "both"))
+  def test_interpolated_flex(self, nworld, elastic2d):
+    """Check volume cells and shell cages against a native force and vertex loss."""
+    if elastic2d == "both" and not hasattr(mujoco.MjModel, "nflexcagevert"):
+      self.skipTest("Shell cages require MuJoCo 4.1.1 or newer.")
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".001"><flag contact="disable"/></option>
+        <worldbody>
+          <flexcomp name="grid" type="grid" count="4 2 4" spacing=".15 .2 .15" dim="3"
+                    cellcount="1 1 1" radius=".001" mass="5" dof="trilinear">
+            <elasticity young="100" poisson=".3" damping=".01" elastic2d="{elastic2d}" thickness=".04"/>
+            <contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    rng = np.random.default_rng(19)
+    d.qpos.assign(rng.normal(0.0, 0.006, d.qpos.shape).astype(np.float32))
+    d.qvel.assign(rng.normal(0.0, 0.1, d.qvel.shape).astype(np.float32))
+    qpos, qvel = d.qpos.numpy().astype(float), d.qvel.numpy().astype(float)
+    seed = rng.normal(size=qvel.shape).astype(np.float32)
+    vertices = rng.normal(size=(nworld, m.nflexvert, 3)).astype(np.float32)
+    m.flex_damping.requires_grad = True
+    out.qacc.fill_(wp.inf)
+    out.flexvert_xpos.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qacc: wp.array(seed), out.flexvert_xpos: wp.array(vertices, dtype=wp.vec3)})
+
+    data = mujoco.MjData(mjm)
+
+    def cost(w, pos, vel):
+      mujoco.mj_resetData(mjm, data)
+      data.qpos[:], data.qvel[:] = pos, vel
+      mujoco.mj_forward(mjm, data)
+      return data.qacc @ seed[w] + np.sum(data.flexvert_xpos * vertices[w])
+
+    h = 1e-6
+    for w in range(nworld):
+      pos, vel = qpos[w], qvel[w]
+      cost(w, pos, vel)
+      np.testing.assert_allclose(out.qacc.numpy()[w], data.qacc, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(out.flexvert_xpos.numpy()[w], data.flexvert_xpos, rtol=1e-5, atol=1e-5)
+      dp, dv = rng.normal(size=(2, m.nv))
+      expected = (cost(w, pos + h * dp, vel + h * dv) - cost(w, pos - h * dp, vel - h * dv)) / (2 * h)
+      actual = d.qpos.grad.numpy()[w] @ dp + d.qvel.grad.numpy()[w] @ dv
+      np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    damping = mjm.flex_damping[0]
+    values = []
+    for sign in (1, -1):
+      mjm.flex_damping[0] = damping + sign * h
+      values.append(sum(cost(w, qpos[w], qvel[w]) for w in range(nworld)))
+    np.testing.assert_allclose(m.flex_damping.grad.numpy()[0], (values[0] - values[1]) / (2 * h), rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qacc.numpy()))
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
 
 if __name__ == "__main__":
   wp.init()

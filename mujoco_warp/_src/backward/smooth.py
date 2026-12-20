@@ -1002,6 +1002,7 @@ def _rne_vjp_fused(
     body_mass: wp.array2d[float],
     body_inertia: wp.array2d[wp.vec3],
     body_gravcomp: wp.array2d[float],
+    flg_gravcomp: wp.array[int],
     # Data in:
     qpos_in: wp.array2d[float],
     qvel_in: wp.array2d[float],
@@ -1121,7 +1122,7 @@ def _rne_vjp_fused(
       gravity = wp.vec3()
       if opt_gravity:
         gravity = opt_gravity[worldid % opt_gravity.shape[0]]
-        if body_gravcomp:
+        if body_gravcomp and flg_gravcomp[0] != 0:
           gravity *= 1.0 - body_gravcomp[worldid % body_gravcomp.shape[0], link]
       ca = acc - wp.spatial_vector(wp.vec3(), gravity)
       if wp.static(compact):
@@ -1273,6 +1274,7 @@ def _rne_backward_fused(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext, 
       m.body_mass,
       m.body_inertia,
       m.body_gravcomp if passive else None,
+      m.flg_gravcomp,
       d_bwd.qpos,
       d_bwd.qvel,
       d_bwd.xfrc_applied,
@@ -1357,6 +1359,7 @@ def _rne_vjp(nbody: int, with_mass: bool, store_body_grads: bool, deterministic:
     body_inertia: wp.array2d[wp.vec3],
     body_gravcomp: wp.array2d[float],
     dof_bodyid: wp.array[int],
+    flg_gravcomp: wp.array[int],
     body_subtreenum: wp.array[int],
     # Data in:
     qvel_in: wp.array2d[float],
@@ -1460,7 +1463,7 @@ def _rne_vjp(nbody: int, with_mass: bool, store_body_grads: bool, deterministic:
             ancestor = body_parentid[ancestor]
           if gravity_enabled:
             gravity = opt_gravity[worldid % opt_gravity.shape[0]]
-            if body_gravcomp:
+            if body_gravcomp and flg_gravcomp[0] != 0:
               gravity *= 1.0 - body_gravcomp[worldid % body_gravcomp.shape[0], bodyid]
             ca -= wp.spatial_vector(0.0, 0.0, 0.0, gravity[0], gravity[1], gravity[2])
           ci = cinert_in[worldid, bodyid]
@@ -1551,6 +1554,7 @@ def _rne_backward(m: Model, d: Data, bc: BackwardContext, *, uses_velocity_solve
       m.body_inertia,
       m.body_gravcomp if passive else None,
       m.dof_bodyid,
+      m.flg_gravcomp,
       m.body_subtreenum,
       d.qvel,
       d.qacc,

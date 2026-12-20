@@ -37,13 +37,13 @@ from mujoco_warp._src.collision_convex import _hfield_shared_tangents
 from mujoco_warp._src.collision_convex import _hfield_subgrid
 from mujoco_warp._src.collision_convex import _HfieldContacts
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_driver import MJ_COLLISION_TABLE
 from mujoco_warp._src.collision_gjk import _get_face_verts
 from mujoco_warp._src.math import make_frame
 from mujoco_warp._src.math import upper_trid_index
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import CollisionType
@@ -256,8 +256,8 @@ def _convex_witness(geomtype0: int, geomtype1: int, multiccd: bool = False):
     epa_vert_in: wp.array2d[wp.vec3],
     epa_vert_index_in: wp.array2d[int],
     epa_face_in: wp.array2d[int],
-    epa_pr_in: wp.array2d[wp.vec3],
-    epa_norm2_in: wp.array2d[float],
+    epa_face_normal_in: wp.array2d[wp.vec3],
+    epa_face_dist_in: wp.array2d[float],
     epa_horizon_in: wp.array2d[int],
     probe_count_in: wp.array[int],
     gjk_iterations: int,
@@ -320,6 +320,7 @@ def _convex_witness(geomtype0: int, geomtype1: int, multiccd: bool = False):
       wp.static(geomtype1),
       geom0.pos,
       geom1.pos,
+      False,
     )
     points0 = result.simplex1
     points1 = result.simplex2
@@ -343,9 +344,10 @@ def _convex_witness(geomtype0: int, geomtype1: int, multiccd: bool = False):
         epa_vert_in[rowid],
         epa_vert_index_in[rowid],
         epa_face_in[rowid],
-        epa_pr_in[rowid],
-        epa_norm2_in[rowid],
+        epa_face_normal_in[rowid],
+        epa_face_dist_in[rowid],
         epa_horizon_in[rowid],
+        False,
         False,
         worldid,
         overflow_out,
@@ -441,8 +443,8 @@ def convex_contact_witness(m: Model, d: Data, ctx: CollisionBackwardContext, geo
       ctx.epa_vert,
       ctx.epa_vert_index,
       ctx.epa_face,
-      ctx.epa_pr,
-      ctx.epa_norm2,
+      ctx.epa_face_normal,
+      ctx.epa_face_dist,
       ctx.epa_horizon,
       ctx.probe_count,
       ctx.gjk_iterations,
@@ -553,9 +555,9 @@ def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = No
     epa_vert=wp.empty(shape=(nprobe, 10 + 2 * epa_iterations), dtype=wp.vec3),
     epa_vert_index=wp.empty(shape=(nprobe, 10 + 2 * epa_iterations), dtype=int),
     epa_face=wp.empty(shape=(nprobe, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int),
-    epa_pr=wp.empty(shape=(nprobe, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3),
-    epa_norm2=wp.empty(shape=(nprobe, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
-    epa_horizon=wp.empty(shape=(nprobe, MJ_MAX_EPAHORIZON), dtype=int),
+    epa_face_normal=wp.empty(shape=(nprobe, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3),
+    epa_face_dist=wp.empty(shape=(nprobe, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
+    epa_horizon=wp.empty(shape=(nprobe, epa_horizon_size(epa_iterations)), dtype=int),
     probe_count=wp.zeros(1, dtype=int),
     overflow=wp.zeros(d.nworld, dtype=int),
     gjk_iterations=gjk_iterations,
@@ -634,6 +636,7 @@ def _hfield_witness(geomtype: int):
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
@@ -672,8 +675,8 @@ def _hfield_witness(geomtype: int):
     epa_vert_in: wp.array2d[wp.vec3],
     epa_vert_index_in: wp.array2d[int],
     epa_face_in: wp.array2d[int],
-    epa_pr_in: wp.array2d[wp.vec3],
-    epa_norm2_in: wp.array2d[float],
+    epa_face_normal_in: wp.array2d[wp.vec3],
+    epa_face_dist_in: wp.array2d[float],
     epa_horizon_in: wp.array2d[int],
     probe_count_in: wp.array[int],
     gjk_iterations: int,
@@ -743,11 +746,20 @@ def _hfield_witness(geomtype: int):
       mesh_vertnum,
       mesh_graphadr,
       mesh_hullvertadr,
+      mesh_extrema,
       mesh_vert,
       mesh_graph,
       mesh_hullblk,
       mesh_hulledge_vert,
       mesh_hulledge_id,
+      mesh_polynum,
+      mesh_polyadr,
+      mesh_polyvertadr,
+      mesh_polyvertnum,
+      mesh_polyvert,
+      mesh_polymapadr,
+      mesh_polymapnum,
+      mesh_polymap,
       hfield_size,
       mesh_graphvert,
       geom_xpos_in,
@@ -769,6 +781,7 @@ def _hfield_witness(geomtype: int):
       mesh_vertnum,
       mesh_graphadr,
       mesh_hullvertadr,
+      mesh_extrema,
       mesh_vert,
       mesh_graph,
       mesh_hullblk,
@@ -835,8 +848,8 @@ def _hfield_witness(geomtype: int):
     epa_vert = epa_vert_in[rowid]
     epa_vert_index = epa_vert_index_in[rowid]
     epa_face = epa_face_in[rowid]
-    epa_pr = epa_pr_in[rowid]
-    epa_norm2 = epa_norm2_in[rowid]
+    epa_face_normal = epa_face_normal_in[rowid]
+    epa_face_dist = epa_face_dist_in[rowid]
     epa_horizon = epa_horizon_in[rowid]
 
     radius = geom_rbound[worldid % geom_rbound.shape[0], g2]
@@ -892,8 +905,8 @@ def _hfield_witness(geomtype: int):
             epa_vert,
             epa_vert_index,
             epa_face,
-            epa_pr,
-            epa_norm2,
+            epa_face_normal,
+            epa_face_dist,
             epa_horizon,
             False,
             worldid,
@@ -945,8 +958,8 @@ def _hfield_witness(geomtype: int):
         epa_vert,
         epa_vert_index,
         epa_face,
-        epa_pr,
-        epa_norm2,
+        epa_face_normal,
+        epa_face_dist,
         epa_horizon,
         False,
         worldid,
@@ -994,8 +1007,8 @@ def _hfield_witness(geomtype: int):
       epa_vert,
       epa_vert_index,
       epa_face,
-      epa_pr,
-      epa_norm2,
+      epa_face_normal,
+      epa_face_dist,
       epa_horizon,
       worldid,
       overflow_out,
@@ -1032,7 +1045,7 @@ def _hfield_witness(geomtype: int):
       reference = result.x2 - result.x1
     elif tag == collision_gjk_bwd.TAG_EPA and witness_idx >= 0:
       face_vertices = _get_face_verts(epa_face[witness_idx])
-      reference = epa_pr[closest_idx]
+      reference = epa_face_normal[closest_idx]
     else:
       return
 
@@ -1452,6 +1465,7 @@ def hfield_contact_witness(m: Model, d: Data, ctx: CollisionBackwardContext, geo
       m.mesh_vertnum,
       m.mesh_graphadr,
       m.mesh_hullvertadr,
+      m.mesh_extrema,
       m.mesh_vert,
       m.mesh_graph,
       m.mesh_hullblk,
@@ -1488,8 +1502,8 @@ def hfield_contact_witness(m: Model, d: Data, ctx: CollisionBackwardContext, geo
       ctx.epa_vert,
       ctx.epa_vert_index,
       ctx.epa_face,
-      ctx.epa_pr,
-      ctx.epa_norm2,
+      ctx.epa_face_normal,
+      ctx.epa_face_dist,
       ctx.epa_horizon,
       ctx.probe_count,
       ctx.gjk_iterations,

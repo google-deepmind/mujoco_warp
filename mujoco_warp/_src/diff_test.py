@@ -451,7 +451,7 @@ class DiffApiTest(parameterized.TestCase):
 
   @parameterized.parameters("step", "fwd_kinematics")
   def test_builtin_backward(self, name):
-    """Wrapping a function again preserves its decorated backward and leaves other rules alone."""
+    """Wrapping a function again preserves its registered backward and leaves other rules alone."""
     fn = getattr(mjw, name).__wrapped__
     rule = _API_RULES[name]
     self.assertIs(rule.backward, getattr(backward, f"{name}_backward"))

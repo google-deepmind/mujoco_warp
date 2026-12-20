@@ -925,6 +925,6 @@ def solve_backward(
     wp.launch(
       _add_unconstrained,
       dim=d_bwd.qvel.shape,
-      inputs=[d_bwd.nefc if d_bwd.njmax else None, adj_efc_Ma],
+      inputs=[d_bwd.nefc if solver_ctx is not None else None, adj_efc_Ma],
       outputs=[bc.lam],
     )

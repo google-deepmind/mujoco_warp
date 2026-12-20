@@ -179,8 +179,6 @@ class BackwardFields:
     "flexedge_J",
     "flexedge_length",
     "flexedge_velocity",
-    "face_xpos",
-    "face_quat",
     "flex_hessian_valid",
   )
 
@@ -267,9 +265,9 @@ class CollisionBackwardContext:
     epa_vert: vertices in EPA polytope                              (nprobe, nepavert, 3)
     epa_vert_index: vertex indices in EPA polytope                  (nprobe, nepavert)
     epa_face: faces of polytope represented by three indices        (nprobe, nepaface)
-    epa_pr: projection of origin on polytope faces                  (nprobe, nepaface, 3)
-    epa_norm2: epa_pr * epa_pr                                      (nprobe, nepaface)
-    epa_horizon: index pair (i j) of edges on horizon               (nprobe, MJ_MAX_EPAHORIZON)
+    epa_face_normal: outward unit normals of polytope faces        (nprobe, nepaface, 3)
+    epa_face_dist: signed distances to polytope faces              (nprobe, nepaface)
+    epa_horizon: index pair (i j) of edges on horizon               (nprobe, horizon size)
     probe_count: number of claimed scratch rows                     (1,)
     overflow: overflow bitmask (OverflowType)                       (nworld,)
     gjk_iterations: GJK iteration limit, from opt.ccd_iterations
@@ -299,8 +297,8 @@ class CollisionBackwardContext:
   epa_vert: wp.array2d[wp.vec3]
   epa_vert_index: wp.array2d[int]
   epa_face: wp.array2d[int]
-  epa_pr: wp.array2d[wp.vec3]
-  epa_norm2: wp.array2d[float]
+  epa_face_normal: wp.array2d[wp.vec3]
+  epa_face_dist: wp.array2d[float]
   epa_horizon: wp.array2d[int]
   probe_count: wp.array[int]
   overflow: wp.array[int]
@@ -421,8 +419,6 @@ class BackwardContext:
     flexedge_J: replayed flex edge Jacobian                     (nworld, nJfe)
     flexedge_length: replayed flex edge length                  (nworld, nflexedge)
     flexedge_velocity: replayed flex edge velocity              (nworld, nflexedge)
-    face_xpos: replayed flex face positions                     (nworld, nflexface, 9, 3)
-    face_quat: replayed flex face orientations                  (nworld, nflexface, 4)
     flex_hessian_valid: validity of the replayed flex Hessian   (nworld, nflex)
     res_ten_length: tendon length residual derivative           (nworld, ntendon)
     res_ten_J: tendon Jacobian residual derivative              (nworld, nJten)
@@ -500,8 +496,6 @@ class BackwardContext:
   flexedge_J: array("nworld", "nJfe", float) = None
   flexedge_length: array("nworld", "nflexedge", float) = None
   flexedge_velocity: array("nworld", "nflexedge", float) = None
-  face_xpos: array("nworld", "nflexface", 9, wp.vec3) = None
-  face_quat: array("nworld", "nflexface", wp.quat) = None
   flex_hessian_valid: array("nworld", "nflex", bool) = None
   res_ten_length: array("nworld", "ntendon", float) = None
   res_ten_J: array("nworld", "nJten", float) = None

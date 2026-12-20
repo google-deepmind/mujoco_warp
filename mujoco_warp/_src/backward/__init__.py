@@ -12,11 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Backward adjoints for Differentiable MuJoCo Warp."""
+"""Analytic backward passes for MuJoCo Warp."""
 
-# These imports register the backward rules for the public API.
+import functools
+
+from mujoco_warp._src import diff
+from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward.forward import fwd_kinematics_backward as fwd_kinematics_backward
 from mujoco_warp._src.backward.forward import step_backward as step_backward
-
-# Helpers used by the forward pass in _src.
 from mujoco_warp._src.backward.io import copy_state_step as copy_state_step
+from mujoco_warp._src.types import IntegratorType
+
+
+def register(namespace: dict[str, object]) -> None:
+  """Wraps public API functions and registers analytic backward rules."""
+  diff.differentiable(namespace)
+  diff.register_adjoint(
+    "fwd_kinematics",
+    fwd_kinematics_backward,
+    in_fields=forward_bwd.FWDKINEMATICS_IN_FIELDS,
+    out_fields=forward_bwd.FWDKINEMATICS_OUT_FIELDS,
+    model_fields=forward_bwd.FWDKINEMATICS_MODEL_FIELDS,
+    supported=forward_bwd.kinematics_supported,
+    record=forward_bwd.record_kinematics,
+  )
+  diff.register_adjoint(
+    "step",
+    step_backward,
+    in_fields=forward_bwd.STEP_IN_FIELDS,
+    out_fields=forward_bwd.STEP_OUT_FIELDS,
+    model_fields=forward_bwd.STEP_MODEL_FIELDS,
+    supported=forward_bwd.step_supported,
+    record=forward_bwd.record_step,
+  )
+  # An untaped integrator replay refreshes the forward values saved for step.
+  diff.register_adjoint("euler", record=functools.partial(forward_bwd.record_integrator, IntegratorType.EULER))
+  diff.register_adjoint("implicit", record=functools.partial(forward_bwd.record_integrator, IntegratorType.IMPLICITFAST))

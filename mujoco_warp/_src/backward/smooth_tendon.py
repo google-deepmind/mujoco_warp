@@ -234,7 +234,7 @@ def _spatial_vjp(wrapped: bool):
     wrap_objid: wp.array[int],
     wrap_prm: wp.array2d[float],
     body_subtreenum: wp.array[int],
-    wrap_pulley_scale: wp.array[float],
+    wrap_pulley_adr: wp.array[int],
     # Data in:
     xipos_in: wp.array2d[wp.vec3],
     xiquat_in: wp.array2d[wp.quat],
@@ -258,7 +258,10 @@ def _spatial_vjp(wrapped: bool):
     tendon = tendon_adr[element]
     start = ten_J_rowadr[tendon]
     count = ten_J_rownnz[tendon]
-    scale = wrap_pulley_scale[adr]
+    pulley = wrap_pulley_adr[adr]
+    scale = float(1.0)
+    if pulley >= 0:
+      scale = math.safe_div(1.0, wrap_prm[worldid % wrap_prm.shape[0], pulley])
     site0 = wrap_objid[adr - 1] if wp.static(wrapped) else wrap_objid[adr]
     site1 = wrap_objid[adr + 1]
     body0 = site_bodyid[site0]
@@ -437,7 +440,7 @@ def kinematics_vjp(
         m.wrap_objid,
         m.wrap_prm,
         m.body_subtreenum,
-        m.wrap_pulley_scale,
+        m.wrap_pulley_adr,
         d.xipos,
         d.xiquat,
         d.geom_xpos,

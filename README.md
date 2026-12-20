@@ -125,13 +125,13 @@ If you prefer the [JAX](https://github.com/jax-ml/jax) ecosystem, you can use MJ
 MuJoCo Warp supports the same features as MuJoCo with the following exceptions:
 
 - **Integrator**: `IMPLICITFAST` midpoint integrator feature is not supported
-- **Solver**: `PGS` not yet supported (dual `noslip` post-pass not supported with `discrete` integrator; opt-in `primalnoslip` works with `Newton` and `CG` across all integrators)
+- **Solver**: `PGS` not yet supported (dual `noslip` post-pass not supported with `discrete` integrator or with capstan friction; opt-in `primalnoslip` works with `Newton` and `CG` across all integrators)
 - **Actuator / Sensors**: `PLUGIN` types and sites in collision sensors (`distance`, `normal`, `fromto`) not yet supported
 - **Flex**: experimental — not all features are implemented or optimized yet
 
 # Differentiability
 
-Use a [Warp tape](https://nvidia.github.io/warp/user_guide/differentiability.html) to differentiate `mjw.step` and `mjw.fwd_kinematics`. For example, seed the final velocity with its own value to differentiate half its squared norm with respect to the initial state and control.
+Use a [Warp tape](https://nvidia.github.io/warp/stable/user_guide/differentiability.html) to differentiate `mjw.step` and `mjw.fwd_kinematics`. For example, seed the final velocity with its own value to differentiate half its squared norm with respect to the initial state and control.
 
 ```python
 m = mjw.put_model(mjm)
@@ -149,7 +149,7 @@ Pass a separate `Data` output for each recorded step and preserve its contents u
 
 To differentiate a contact solver parameter, enable its gradient before recording, for example `m.geom_solref.requires_grad = True`. After `tape.backward`, read `m.geom_solref.grad`. Contacts use `geom_solref` and `geom_solimp` according to geom priority and the solver mixing rule. Explicit contact pairs use `pair_solref` and `pair_solimp` instead. A nonzero `pair_solreffriction` overrides the elliptic friction reference and stays fixed during differentiation.
 
-Step gradients support rigid bodies, selected flex and tendon models, and muscle actuators. Use the Newton solver, Euler or implicitfast integration, and pyramidal or elliptic friction cones. Disable sleeping. The derivative assumes a converged solution and holds contact features and constraint branches fixed. If Newton or line search stops early, the gradient at the recorded acceleration can differ from the derivative of those finite iterations.
+[Experimental step gradients](https://github.com/google-deepmind/mujoco_warp/issues/500) support rigid bodies, selected flex and tendon models, and muscle actuators. Capstan friction is supported in the forward pass only. Use the Newton solver, Euler or implicitfast integration, and pyramidal or elliptic friction cones. Disable sleeping. The derivative assumes a converged solution and holds contact features and constraint branches fixed. If Newton or line search stops early, the gradient at the recorded acceleration can differ from the derivative of those finite iterations.
 
 # Batch Rendering
 

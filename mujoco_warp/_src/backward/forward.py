@@ -19,7 +19,6 @@ derivatives to compute analytic gradients. For the stationarity residual r(qacc,
 reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^T * lam.
 """
 
-import functools
 import weakref
 
 import numpy as np
@@ -72,8 +71,7 @@ from mujoco_warp._src.warp_util import side_stream
 wp.set_module_options({"enable_backward": True})
 
 # Differentiable fields registered with diff.py.
-# Flex edge velocities also read qvel.
-FWDKINEMATICS_IN_FIELDS = ("qpos", "qvel", "mocap_pos", "mocap_quat")
+FWDKINEMATICS_IN_FIELDS = ("qpos", "mocap_pos", "mocap_quat")
 FWDKINEMATICS_OUT_FIELDS = BackwardFields.POSE
 FWDKINEMATICS_MODEL_FIELDS = ("body_mass", "body_inertia", "body_ipos", "body_iquat")
 
@@ -449,7 +447,7 @@ def _integration_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContex
         m.M_hinit_i,
         m.M_mulm_rowadr,
         m.M_mulm_entry,
-        d_bwd.nefc if d_bwd.njmax else None,
+        d_bwd.nefc if bc.solver_ctx is not None else None,
         d_bwd.qpos,
         d_bwd.qvel,
         d_bwd.qacc,
@@ -515,7 +513,7 @@ def _integration_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContex
         inputs=[m.jnt_type, m.jnt_qposadr, m.jnt_dofadr, d_bwd.qpos, bc.adj_dof],
         outputs=[bc.adj_qpos],
       )
-    if d_bwd.njmax:
+    if bc.solver_ctx is not None:
       support.mul_m(m, d_bwd, bc.adj_qacc, bc.adj_efc_Ma)
 
     hessian_rhs = bc.adj_qacc
@@ -533,7 +531,7 @@ def _integration_backward(m: Model, d_out: Data, d_bwd: Data, bc: BackwardContex
   wp.launch(
     _acceleration_seed,
     dim=(nworld, nv),
-    inputs=[d_bwd.nefc if d_bwd.njmax else None, integration.Q is not None],
+    inputs=[d_bwd.nefc if bc.solver_ctx is not None else None, integration.Q is not None],
     outputs=[d_out.qacc.grad, hessian_rhs],
   )
   return hessian_rhs
@@ -563,6 +561,8 @@ def _model_info(m: Model) -> ModelInfo:
   ):
     reasons.append("non-identity actuator/control mapping (requires one control per actuator in actuator order)")
   if m.ntendon:
+    if m.ncap:
+      reasons.append("capstan friction")
     wrapping = m.wrap_type.numpy()
     if np.any(wrapping == WrapType.SPOOL):
       reasons.append("spool tendon wrapping")
@@ -630,7 +630,7 @@ def _model_info(m: Model) -> ModelInfo:
   if reasons:
     raise NotImplementedError("unsupported model features: " + ", ".join(reasons))
 
-  reference = weakref.ref(m, lambda _: _MODEL_CACHE.pop(key, None))
+  reference = weakref.ref(m, lambda _, cache=_MODEL_CACHE: cache.pop(key, None))
   body_dofmask = None
   if m.is_sparse and 0 < m.nv <= solver_bwd.MAX_TILED_NV:
     # Put the last DOF in the low bit to match the sparse Jacobian's column order.
@@ -666,6 +666,8 @@ def _assert_step_supported(m: Model):
     raise NotImplementedError("step does not support the noslip solver")
   if m.opt.enableflags & EnableBit.SLEEP:
     raise NotImplementedError("step does not support sleep")
+  if m.opt.enableflags & EnableBit.IPC:
+    raise NotImplementedError("step does not support IPC")
   if m.opt.enableflags & EnableBit.PRIMALNOSLIP:
     raise NotImplementedError("step does not support primal noslip")
   if m.nactuator and m.opt.disableactuator:
@@ -696,13 +698,13 @@ def _assert_step_supported(m: Model):
       raise NotImplementedError(f"step does not support the {name} callback")
 
 
-def _kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
+def kinematics_supported(m: Model, d: Data) -> tuple[str, ...]:
   if m.opt.enableflags & EnableBit.SLEEP:
     return ("sleep",)
   return ()
 
 
-def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
+def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
   """Reject features whose contribution to the residual is not yet differentiated."""
   if d_out is None or d_out is d:
     return ("pass a separate d_out for each recorded step",)
@@ -714,7 +716,7 @@ def _step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, 
         return ("speculative contacts",)
       if m.callback.contactfilter:
         return ("contactfilter callback",)
-      collision_primitive_bwd.assert_collision_supported(m)
+      return collision_primitive_bwd.unsupported_collisions(m)
   except NotImplementedError as error:
     return (str(error),)
   return ()
@@ -830,18 +832,12 @@ def _step_callbacks(step: SavedStep):
   return callbacks
 
 
-def _record_integrator(integrator: IntegratorType, _tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
+def record_integrator(integrator: IntegratorType, _tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
   """Refresh a step's integration arrays when replay uses the saved qacc and efc.Ma."""
   if m.opt.integrator != integrator or (m.opt.enableflags & EnableBit.SLEEP):
     return None
   steps = io_bwd.step_replays(m, d)
   return diff.Recording(steps, _step_callbacks) if steps else None
-
-
-# Checkpoint replay calls the integrator outside the tape to refresh values saved by step.
-# Pass record= directly. The decorator would treat the callback as the backward function.
-diff.register_adjoint("euler", record=functools.partial(_record_integrator, IntegratorType.EULER))
-diff.register_adjoint("implicit", record=functools.partial(_record_integrator, IntegratorType.IMPLICITFAST))
 
 
 @wp.kernel(enable_backward=False)
@@ -872,7 +868,7 @@ def _save_step_outputs(step: SavedStep):
     integration.Q = diagonal
 
 
-def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = None) -> diff.Recording | None:
+def record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = None) -> diff.Recording | None:
   """Save a new step or refresh the steps that share these buffers."""
   if tape is None:
     steps = io_bwd.step_replays(m, d_out, d_in=d)
@@ -880,33 +876,26 @@ def _record_step(tape: wp.Tape | None, m: Model, d: Data, d_out: Data | None = N
       return None
   else:
     if wp.get_device().is_capturing:
-      reasons = _step_supported(m, d, d_out)
+      reasons = step_supported(m, d, d_out)
       if reasons:
         raise NotImplementedError(", ".join(reasons))
     steps = (io_bwd.save_step_inputs(tape, m, d, d_out, _model_info(m), STEP_MODEL_FIELDS),)
   return diff.Recording(steps, _step_callbacks, _save_step_outputs)
 
 
-def _record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
+def record_kinematics(tape: wp.Tape | None, m: Model, d: Data) -> diff.Recording | None:
   """Save the configuration and poses needed by the kinematics adjoint."""
   if tape is None:
     return None
   if wp.get_device().is_capturing:
-    reasons = _kinematics_supported(m, d)
+    reasons = kinematics_supported(m, d)
     if reasons:
       raise NotImplementedError(", ".join(reasons))
   fk = io_bwd.save_kinematics_inputs(tape, m, d)
-  return diff.Recording((fk,), save_outputs=io_bwd.save_kinematics_outputs)
+  # Flex edge velocities read qvel, but the registered pose outputs do not depend on it.
+  return diff.Recording((fk,), save_outputs=io_bwd.save_kinematics_outputs, auxiliary_inputs=(d.qvel,) if m.nflex else ())
 
 
-@diff.register_adjoint(
-  "fwd_kinematics",
-  in_fields=FWDKINEMATICS_IN_FIELDS,
-  out_fields=FWDKINEMATICS_OUT_FIELDS,
-  model_fields=FWDKINEMATICS_MODEL_FIELDS,
-  supported=_kinematics_supported,
-  record=_record_kinematics,
-)
 @event_scope
 def fwd_kinematics_backward(fk: SavedFwdKinematics):
   """Project body, site, tendon and flex output gradients at the recorded configuration."""
@@ -972,14 +961,6 @@ def _replay_dynamics(step: SavedStep) -> Data:
   return d
 
 
-@diff.register_adjoint(
-  "step",
-  in_fields=STEP_IN_FIELDS,
-  out_fields=STEP_OUT_FIELDS,
-  model_fields=STEP_MODEL_FIELDS,
-  supported=_step_supported,
-  record=_record_step,
-)
 @event_scope
 def step_backward(step: SavedStep):
   """Differentiate the step at its recorded solution without replaying Newton iterations.

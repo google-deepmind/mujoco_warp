@@ -204,11 +204,13 @@ def _prepare_features(rigid: bool):
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
     mesh_hulledge_vert: wp.array[vec12],
     mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
     mesh_polyvertadr: wp.array[int],
@@ -251,8 +253,8 @@ def _prepare_features(rigid: bool):
     epa_vert_out: wp.array2d[wp.vec3],
     epa_vert_index_out: wp.array2d[int],
     epa_face_out: wp.array2d[int],
-    epa_pr_out: wp.array2d[wp.vec3],
-    epa_norm2_out: wp.array2d[float],
+    epa_face_normal_out: wp.array2d[wp.vec3],
+    epa_face_dist_out: wp.array2d[float],
     epa_horizon_out: wp.array2d[int],
   ):
     cid = wp.tid()
@@ -290,6 +292,8 @@ def _prepare_features(rigid: bool):
       g0.index = -1
       if kind0 == GeomType.MESH:
         mesh = geom_dataid[world % geom_dataid.shape[0], geom[0]]
+        g0.dataid = mesh
+        g0.extrema = mesh_extrema
         g0.vertadr = mesh_vertadr[mesh]
         g0.vertnum = mesh_vertnum[mesh]
         g0.graphadr = mesh_graphadr[mesh]
@@ -300,6 +304,7 @@ def _prepare_features(rigid: bool):
         g0.graphvert = mesh_graphvert
         g0.vert = mesh_vert
         g0.graph = mesh_graph
+        g0.mesh_polynum = mesh_polynum[mesh]
         g0.mesh_polyadr = mesh_polyadr[mesh]
         g0.mesh_polyvertnum = mesh_polyvertnum
         g0.mesh_polynormal = mesh_polynormal
@@ -348,8 +353,8 @@ def _prepare_features(rigid: bool):
       epa_vert_out[cid],
       epa_vert_index_out[cid],
       epa_face_out[cid],
-      epa_pr_out[cid],
-      epa_norm2_out[cid],
+      epa_face_normal_out[cid],
+      epa_face_dist_out[cid],
       epa_horizon_out[cid],
       world,
       overflow_out,
@@ -447,11 +452,13 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
         m.mesh_vertnum,
         m.mesh_graphadr,
         m.mesh_hullvertadr,
+        m.mesh_extrema,
         m.mesh_vert,
         m.mesh_graph,
         m.mesh_hullblk,
         m.mesh_hulledge_vert,
         m.mesh_hulledge_id,
+        m.mesh_polynum,
         m.mesh_polyadr,
         m.mesh_polynormal,
         m.mesh_polyvertadr,
@@ -492,8 +499,8 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
         ctx.epa_vert,
         ctx.epa_vert_index,
         ctx.epa_face,
-        ctx.epa_pr,
-        ctx.epa_norm2,
+        ctx.epa_face_normal,
+        ctx.epa_face_dist,
         ctx.epa_horizon,
       ],
     )
@@ -682,6 +689,8 @@ def _primitive_geometry(
   reference_normal: wp.vec3,
   reference_dist: float,
   nbr_mask: int,
+  edge_own: int,
+  nbr_active: int,
   neighbors: wp.mat33,
 ) -> tuple[float, wp.vec3, wp.vec3]:
   rotation = math.quat_to_mat(quat)
@@ -713,6 +722,8 @@ def _primitive_geometry(
       radius,
       margin,
       nbr_mask,
+      edge_own,
+      nbr_active,
       neighbors[0],
       neighbors[1],
       neighbors[2],
@@ -736,6 +747,7 @@ def _primitive_geometry(
 def _geometry_contract(
   # Model:
   geom_type: wp.array[int],
+  geom_bodyid: wp.array[int],
   geom_dataid: wp.array2d[int],
   geom_size: wp.array2d[wp.vec3],
   flex_dim: wp.array[int],
@@ -743,6 +755,7 @@ def _geometry_contract(
   flex_edgeadr: wp.array[int],
   flex_elemdataadr: wp.array[int],
   flex_elemedgeadr: wp.array[int],
+  flex_vertbodyid: wp.array[int],
   flex_edgeflap: wp.array[wp.vec2i],
   flex_elem: wp.array[int],
   flex_elemedge: wp.array[int],
@@ -832,20 +845,32 @@ def _geometry_contract(
         face = convex_feature[cid][3]
         normal = wp.sign(float(face)) * wp.normalize(rotation * mesh_polynormal[wp.abs(face) - 1])
     else:
-      nbr_mask, neighbors = int(0), wp.mat33()
+      nbr_mask, edge_own, nbr_active = int(0), int(0), int(0)
+      neighbors = wp.mat33()
       if dim == 2 and (kind == GeomType.CAPSULE or kind == GeomType.BOX):
         flexid = flex[1]
-        ee_adr = flex_elemedgeadr[flexid]
-        if ee_adr >= 0 and flex_elemedge.shape[0] > 0 and flex_edgeflap.shape[0] > 0:
-          vertadr = flex_vertadr[flexid]
-          indices = element_indices(flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flexid, elem[1], -1)
-          for k in range(3):
-            flap = flex_edgeflap[flex_edgeadr[flexid] + flex_elemedge[ee_adr + elem[1] * 3 + k]]
-            if flap[0] >= 0 and flap[1] >= 0:
-              vertex = indices[k] - vertadr
-              opposite = flap[1] if flap[0] == vertex else flap[0]
-              neighbors[k] = flexvert_xpos_in[world, vertadr + opposite]
-              nbr_mask = nbr_mask | (1 << k)
+        vertadr = flex_vertadr[flexid]
+        indices = element_indices(flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flexid, elem[1], -1)
+        body = geom_bodyid[geom[0]]
+        nbr_mask, edge_own, nbr_active, nbr0, nbr1, nbr2 = collision_flex._tri_neighbors(
+          flex_edgeadr,
+          flex_elemedgeadr,
+          flex_vertbodyid,
+          flex_edgeflap,
+          flex_elemedge,
+          flexvert_xpos_in,
+          world,
+          flexid,
+          elem[1],
+          vertadr,
+          indices[0] - vertadr,
+          indices[1] - vertadr,
+          indices[2] - vertadr,
+          kind == GeomType.BOX,
+          body,
+          body,
+        )
+        neighbors = wp.matrix_from_rows(nbr0, nbr1, nbr2)
       distance, point, normal = _primitive_geometry(
         kind,
         geom_xpos_in[world, geom[0]],
@@ -859,6 +884,8 @@ def _geometry_contract(
         contact_frame_in[cid][0],
         contact_dist_in[cid],
         nbr_mask,
+        edge_own,
+        nbr_active,
         neighbors,
       )
   else:
@@ -892,6 +919,7 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
     (value, radius_bar if value is m.flex_radius else None)
     for value in (
       m.geom_type,
+      m.geom_bodyid,
       m.geom_dataid,
       m.geom_size,
       m.flex_dim,
@@ -899,6 +927,7 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
       m.flex_edgeadr,
       m.flex_elemdataadr,
       m.flex_elemedgeadr,
+      m.flex_vertbodyid,
       m.flex_edgeflap,
       m.flex_elem,
       m.flex_elemedge,

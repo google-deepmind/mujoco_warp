@@ -44,6 +44,7 @@ from mujoco_warp._src.types import ConstraintState
 from mujoco_warp._src.types import ConstraintType
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
+from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EqType
 from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
@@ -1622,7 +1623,6 @@ def _flex_interpolation_vjp(
   coord: wp.vec3,
   cells: wp.vec3i,
   node_start: int,
-  shell: bool,
   bodies: support.vec_interp_body,
   seed: support.vec_interp_weight,
 ) -> wp.vec3:
@@ -1648,20 +1648,12 @@ def _flex_interpolation_vjp(
   for corner in range(8):
     if support.eval_basis_trilinear(local, corner) != 0.0:
       gi, gj, gk = ci + (corner >> 2), cj + ((corner >> 1) & 1), ck + (corner & 1)
-      interior = shell and gi > 0 and gi < cells[0] and gj > 0 and gj < cells[1] and gk > 0 and gk < cells[2]
-      ix, iy, iz = wp.vec3i(0, cells[0], gi), wp.vec3i(0, cells[1], gj), wp.vec3i(0, cells[2], gk)
-      sx, sy, sz = float(gi) / float(cells[0]), float(gj) / float(cells[1]), float(gk) / float(cells[2])
-      wx, wy, wz = wp.vec3(1.0 - sx, sx, -1.0), wp.vec3(1.0 - sy, sy, -1.0), wp.vec3(1.0 - sz, sz, -1.0)
-      start, corner_bar = int(0) if interior else int(2), float(0.0)
-      for a in range(start, 3):
-        for b in range(start, 3):
-          for c in range(start, 3):
-            if not (interior and a == 2 and b == 2 and c == 2):
-              node = node_start + (ix[a] * (cells[1] + 1) + iy[b]) * (cells[2] + 1) + iz[c]
-              body = flex_nodebodyid[node]
-              for k in range(wp.static(support.MAX_INTERP_BODIES)):
-                if bodies[k] == body:
-                  corner_bar += seed[k] * (wx[a] * wy[b] * wz[c] if interior else 1.0)
+      node = node_start + (gi * (cells[1] + 1) + gj) * (cells[2] + 1) + gk
+      body = flex_nodebodyid[node]
+      corner_bar = float(0.0)
+      for k in range(wp.static(support.MAX_INTERP_BODIES)):
+        if bodies[k] == body:
+          corner_bar += seed[k]
       bits = wp.vec3i(corner >> 2, (corner >> 1) & 1, corner & 1)
       phi = wp.vec3(support._phi(local[0], bits[0]), support._phi(local[1], bits[1]), support._phi(local[2], bits[2]))
       for axis in range(3):
@@ -1803,12 +1795,15 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
     flex_interp: wp.array[int],
     flex_cellnum: wp.array[wp.vec3i],
     flex_celladr: wp.array[int],
+    flex_cagevertadr: wp.array[int],
     flex_nodeadr: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_elemdataadr: wp.array[int],
     flex_nodebodyid: wp.array[int],
     flex_vertbodyid: wp.array[int],
     flex_cellempty: wp.array[bool],
+    flex_vertnode: wp.array[wp.vec4i],
+    flex_vertweight: wp.array[wp.vec4],
     flex_elem: wp.array[int],
     flex_vert0: wp.array[wp.vec3],
     # Data in:
@@ -1907,11 +1902,14 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
             flex_interp,
             flex_cellnum,
             flex_celladr,
+            flex_cagevertadr,
             flex_nodeadr,
             flex_vertadr,
             flex_elemdataadr,
             flex_nodebodyid,
             flex_cellempty,
+            flex_vertnode,
+            flex_vertweight,
             flex_elem,
             flex_vert0,
             flexvert_xpos_in,
@@ -1940,19 +1938,24 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
                   weights[side, k] = top_weights[j]
     # Gather spatial motions at the contact point, including each participant's weight.
     velocity, acceleration, z = wp.spatial_vector(), wp.spatial_vector(), wp.spatial_vector()
-    invweight = float(0.0)
+    invweight, invweight_sq = float(0.0), float(0.0)
     weight_world = world % body_invweight0.shape[0]
     for side in range(2):
       sign = -1.0 if side == 0 else 1.0
+      order = flex_interp[flex[side]] if geom[side] < 0 else 0
       for k in range(wp.static(count)):
         body = bodies[side, k]
         if body >= 0:
           weight = weights[side, k]
           impedance_weight = weight
           if wp.static(interpolated):
-            if geom[side] < 0 and flex_interp[flex[side]] != 0:
+            if order != 0:
               impedance_weight = full_weights[side, k]
-          invweight += impedance_weight * body_invweight0[weight_world, body][0]
+          # Match _flex_interp_invweight for signed shape functions and extrapolation.
+          iw = body_invweight0[weight_world, body][0]
+          squared = impedance_weight * impedance_weight
+          invweight += iw * (squared if order < 0 or order >= 2 else impedance_weight)
+          invweight_sq += iw * squared
           weld = body_weldid[body]
           start = body_dofadr[weld]
           simple = body_simple[weld] == 2
@@ -1969,6 +1972,9 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
               dof = dof - 1 if dof > start else -1
             else:
               dof = dof_parentid[dof]
+    use_squared = invweight <= 0.0
+    if use_squared:
+      invweight = invweight_sq
     frame, friction = contact_frame_in[cid], contact_friction_in[cid]
     # Differentiate both factors of -lambda.T J.T force at the saved solver solution.
     jacobian_grad = wp.grad(_contact_jacobian_contract)(frame, friction, z, force_ref, dim, elliptic)
@@ -2004,6 +2010,7 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
     point_bar = wp.vec3()
     for side in range(2):
       sign = -1.0 if side == 0 else 1.0
+      order = flex_interp[flex[side]] if geom[side] < 0 else 0
       weight_bar = weight_vector()
       for k in range(wp.static(count)):
         body = bodies[side, k]
@@ -2048,7 +2055,14 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
             weight_bar[k] = (weight_bar[k] - contraction) / selected if weights[side, k] != 0.0 else 0.0
       for k in range(wp.static(count)):
         if bodies[side, k] >= 0:
-          weight_bar[k] += invweight_bar * body_invweight0[weight_world, bodies[side, k]][0]
+          iw_bar = invweight_bar * body_invweight0[weight_world, bodies[side, k]][0]
+          if use_squared or order < 0 or order >= 2:
+            impedance_weight = weights[side, k]
+            if wp.static(interpolated):
+              if order != 0:
+                impedance_weight = full_weights[side, k]
+            iw_bar *= 2.0 * impedance_weight
+          weight_bar[k] += iw_bar
       if geom[side] < 0 and vert[side] < 0:
         ids = collision_flex_bwd.element_indices(
           flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flex[side], elem[side], vert[side]
@@ -2057,23 +2071,44 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
         element_bar = wp.vec4(weight_bar[0], weight_bar[1], weight_bar[2], weight_bar[3])
         if wp.static(interpolated):
           f = flex[side]
-          if flex_interp[f] != 0:
+          if flex_interp[f] < 0:
+            # Undo the blend of the element's vertex weights with the fixed cage binding.
+            element_bar = wp.vec4()
+            for i in range(4):
+              if ids[i] >= 0:
+                cv = flex_cagevertadr[f] + ids[i] - flex_vertadr[f]
+                nodes = flex_vertnode[cv]
+                binding = flex_vertweight[cv]
+                for j in range(4):
+                  if binding[j] != 0.0:
+                    body = flex_nodebodyid[flex_nodeadr[f] + nodes[j]]
+                    for k in range(wp.static(count)):
+                      if bodies[side, k] == body:
+                        element_bar[i] += binding[j] * weight_bar[k]
+          elif flex_interp[f] > 0:
             bary = collision_flex_bwd.element_weights(points, point, flex_dim[f])
             coord = wp.vec3()
+            lo = flex_vert0[ids[0]]
+            hi = lo
             for k in range(4):
               if ids[k] >= 0:
-                coord += bary[k] * flex_vert0[ids[k]]
+                ref = flex_vert0[ids[k]]
+                coord += bary[k] * ref
+                lo = wp.min(lo, ref)
+                hi = wp.max(hi, ref)
             coord_bar = _flex_interpolation_vjp(
               flex_nodebodyid,
               flex_cellempty,
               flex_celladr[f],
-              coord,
+              wp.min(wp.max(coord, lo), hi),
               flex_cellnum[f],
               flex_nodeadr[f],
-              flex_interp[f] < 0,
               bodies[side],
               weight_bar,
             )
+            for axis in range(3):
+              if coord[axis] < lo[axis] or coord[axis] > hi[axis]:
+                coord_bar[axis] = 0.0
             for k in range(4):
               element_bar[k] = wp.dot(coord_bar, flex_vert0[ids[k]]) if ids[k] >= 0 else 0.0
         points_bar, weight_point_bar, _seed_bar, _dim_bar = wp.grad(_flex_weights_contract)(
@@ -2112,12 +2147,15 @@ def _flex_contact_backward(m: Model, d: Data, bc: BackwardContext):
       m.flex_interp,
       m.flex_cellnum,
       m.flex_celladr,
+      m.flex_cagevertadr,
       m.flex_nodeadr,
       m.flex_vertadr,
       m.flex_elemdataadr,
       m.flex_nodebodyid,
       m.flex_vertbodyid,
       m.flex_cellempty,
+      m.flex_vertnode,
+      m.flex_vertweight,
       m.flex_elem,
       m.flex_vert0,
       d.qvel,
@@ -2297,6 +2335,6 @@ def constraint_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool
   """Contract constraint forces with the implicit multiplier at the recorded acceleration."""
   if bc.solver_ctx is None:
     return
-  if d.naconmax:
+  if d.naconmax and not (m.opt.disableflags & DisableBit.CONTACT):
     _contact_backward(m, d, bc, compact=compact)
   _noncontact_backward(m, d, bc)

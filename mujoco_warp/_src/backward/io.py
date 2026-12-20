@@ -258,12 +258,13 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
     if m.body_freeadr.size:
       bc.adj_dof = _empty(d.qvel)
   # Without constraint rows the adjoint uses the forward mass solver.
-  if not tiled_advance or not d.njmax:
+  constrained = d.njmax and m.nv and not (m.opt.disableflags & DisableBit.CONSTRAINT)
+  if not tiled_advance or not constrained:
     bc.qLD = _empty(d.qLD)
     bc.qLDiagInv = _empty(d.qLDiagInv)
   bc.res_qpos = _empty(d.qpos)
   bc.res_qvel = _empty(d.qvel)
-  if d.njmax and m.nv:
+  if constrained:
     if solver_bwd.use_tiled_solve(m, d):
       # Tiled solves keep H and the factor on chip. Reuse just the
       # forward row workspace, without allocating dense per-world matrices.
@@ -274,7 +275,7 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
       bc.lam = bc.solver_ctx.search
     bc.efc_force = _empty(d.efc.force)
     bc.efc_state = _empty(d.efc.state)
-    if d.naconmax and not constraint_bwd.use_contact_projection(m, d):
+    if d.naconmax and not (m.opt.disableflags & DisableBit.CONTACT) and not constraint_bwd.use_contact_projection(m, d):
       bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
       bc.adj_contact_pos = _empty(d.contact.pos)
       bc.adj_contact_frame = _empty(d.contact.frame)
@@ -470,7 +471,9 @@ def compact_fields(m: Model, info: ModelInfo) -> tuple[set[str], tuple[str, ...]
   return fields, BackwardFields.CONSTRAINT_SAVED, BackwardFields.CONTACT_SAVED
 
 
-def _shared_workspace(m: Model, d: Data, d_out: Data, context: BackwardContext, previous: list[SavedStep]) -> frozenset[str]:
+def _shared_workspace(
+  m: Model, d: Data, d_out: Data, context: BackwardContext, previous: list[SavedStep | SavedFwdKinematics]
+) -> frozenset[str]:
   """Identify reused intermediates before this step overwrites any of them."""
   if not previous:
     return frozenset()
@@ -495,6 +498,11 @@ def _shared_workspace(m: Model, d: Data, d_out: Data, context: BackwardContext, 
   protected = set()
   shared = {}
   for step in previous:
+    if isinstance(step, SavedFwdKinematics):
+      # A step already protects the states of its subsequent pose refreshes.
+      if step.previous_step is None:
+        protected.update(buf for buf in _step_buffers(step.d_out) if buf[0] < end and buf[1] > start)
+      continue
     buffers = itertools.chain(step.in_buffers, step.out_buffers)
     protected.update(buf for buf in buffers if buf[0] < end and buf[1] > start)
     if step.context is context:
@@ -529,7 +537,7 @@ def save_step_inputs(
   previous = [state for _, state in diff.recorded_states(tape) if isinstance(state, (SavedStep, SavedFwdKinematics))]
   context = _get_context(m, d, info, (state.context for state in previous))
   _validate_step_output(d, d_out)
-  shared_fields = _shared_workspace(m, d, d_out, context, [s for s in previous if isinstance(s, SavedStep)])
+  shared_fields = _shared_workspace(m, d, d_out, context, previous)
 
   # The scratch layout depends on the parameters requested at record time.
   parameters = (vars(m)[name] for name in model_fields)

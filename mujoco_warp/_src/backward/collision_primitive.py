@@ -81,23 +81,24 @@ _UNSUPPORTED_PAIRS = {
 }
 
 
-def assert_collision_supported(m: Model):
-  """Rejects possible contact pairs without a complete pose VJP."""
+def unsupported_collisions(m: Model) -> tuple[str, ...]:
+  """Returns reasons if the model contains collision pairs without a complete pose VJP."""
   if m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT):
-    return
+    return ()
   unsupported = [name for index, name in _UNSUPPORTED_PAIRS.items() if m.geom_pair_type_count[index]]
   if unsupported:
-    raise NotImplementedError("contact pose gradients are not implemented for: " + ", ".join(unsupported))
+    return ("contact pose gradients are not implemented for: " + ", ".join(unsupported),)
   box_pair = math.upper_trid_index(len(GeomType), GeomType.BOX.value, GeomType.BOX.value)
   if m.geom_pair_type_count[box_pair] and not (m.opt.disableflags & DisableBit.NATIVECCD):
-    raise NotImplementedError("box-box contact gradients require nativeccd disabled; convex box-box replay is not supported")
+    return ("box-box contact gradients require nativeccd disabled; convex box-box replay is not supported",)
   if not (m.opt.disableflags & DisableBit.MULTICCD):
     for first, second in (
       (GeomType.CYLINDER, GeomType.CYLINDER),
       (GeomType.CYLINDER, GeomType.BOX),
     ):
       if m.geom_pair_type_count[math.upper_trid_index(len(GeomType), first.value, second.value)]:
-        raise NotImplementedError(f"{first.name.lower()}-{second.name.lower()} contact gradients require multiccd disabled")
+        return (f"{first.name.lower()}-{second.name.lower()} contact gradients require multiccd disabled",)
+  return ()
 
 
 @wp.func

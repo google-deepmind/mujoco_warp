@@ -14,17 +14,16 @@
 """Flex collision detection (geom vs flex triangles)."""
 
 import dataclasses
-import math
 
 import warp as wp
 
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import sort
 from mujoco_warp._src import support
-from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_flex
 from mujoco_warp._src.collision_continuous import ipc_owns_flex_geom
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import flex_bvh_refit
 from mujoco_warp._src.collision_core import mix_friction
 from mujoco_warp._src.collision_core import mix_solimp
@@ -36,7 +35,6 @@ from mujoco_warp._src.math import orthogonals
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.math import safe_div
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import MJ_MAXCONPAIR
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINMU
@@ -46,7 +44,6 @@ from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
-from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat23
@@ -64,21 +61,30 @@ ENABLE_SAT_PREFILTER: bool = True
 _FLEX_BVH_STACK_SIZE: int = 32
 _FLEX_BVH_QUERY_THREADS: int = 1 << 16
 _FLEX_BVH_MAX_SPLIT_DEPTH: int = 4
-_FLEX_CONTACT_DEDUP_TOLERANCE: float = 1e-3
+_FEAT_VERT: int = 0
+_FEAT_BOXROD: int = 1
+_FEAT_EDGE: int = 2
+_FEAT_FACE: int = 3
+_FEAT_INTERIOR: int = 4
+# matches MuJoCo C mjUSESINGLE tolerances (double uses 1e-10 / 1e-9, so near-vertex
+# witnesses may classify as VERT in float32 vs EDGE in double)
+_ANALYTIC_FLEX_DEDUP_EPS: float = 1e-5
+_MIN_FLEX_DEDUP_POS_TOL: float = 1e-5
+_FLEX_DEDUP_NORMAL_COS: float = 0.99
+# non-analytic vertex caps tolerate slightly larger GJK/EPA tangent wobble at sharp collider apices
+_FLEX_DEDUP_VERT_NORMAL_COS: float = 0.9
+_INF_VERT: int = 2147483647
 
 _vec_bvh_stack = wp.types.vector(length=_FLEX_BVH_STACK_SIZE, dtype=int)
-# TODO(team): remove version check once warp-lang >= 1.19 is required.
-_CAPTURE_IF_SORT_SUPPORTED = util_pkg.check_version("warp-lang>=1.19", installed=wp.__version__)
 
 
-def _can_capture_if(m: Model, cond: wp.array, requires_sort: bool = False) -> bool:
+def _can_capture_if(m: Model, cond: wp.array) -> bool:
   """Whether wp.capture_if should emit a CUDA conditional graph node (skipping eager host syncs)."""
   return (
     bool(m.opt.graph_conditional)
     and cond.device.is_cuda
     # Mirror wp.capture_if's lookup to avoid its eager readback on external/forked captures.
     and cond.device.captures.get(cond.device.stream) is not None
-    and (not requires_sort or _CAPTURE_IF_SORT_SUPPORTED)
   )
 
 
@@ -413,9 +419,9 @@ def _write_candidate(
   cand_vert_out: wp.array[wp.vec2i],
   cand_worldid_out: wp.array[int],
   ncand_out: wp.array[int],
-):
+) -> int:
   if dist >= MJ_MAXVAL:
-    return
+    return -1
 
   candid = wp.atomic_add(ncand_out, 0, 1)  # kernel_analyzer: ignore[atomic]
   if candid >= max_candidates:
@@ -426,7 +432,7 @@ def _write_candidate(
         max_candidates,
       )
     wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.NARROWPHASE))
-    return
+    return -1
 
   cand_dist_out[candid] = dist
   cand_pos_out[candid] = pos
@@ -447,6 +453,134 @@ def _write_candidate(
     cand_elem_out[candid] = wp.vec2i(-1, elemid)
     cand_vert_out[candid] = wp.vec2i(vertid, -1)
   cand_worldid_out[candid] = worldid
+  return candid
+
+
+@wp.func
+def _hash_mix_u64(h: wp.uint64, x: int) -> wp.uint64:
+  """Mixes a 32-bit integer into a 64-bit hash state."""
+  return h ^ (wp.uint64(wp.uint32(x)) + wp.uint64(0x9E3779B97F4A7C15) + (h << wp.uint64(6)) + (h >> wp.uint64(2)))
+
+
+@wp.func
+def _match_tri_vertex(
+  # In:
+  q: wp.vec3,
+  t1: wp.vec3,
+  t2: wp.vec3,
+  t3: wp.vec3,
+  lv0: int,
+  lv1: int,
+  lv2: int,
+  tol_sq: float,
+) -> wp.vec3i:
+  """Returns (matched local vert, opposite vert a, opposite vert b), or (-1, -1, -1)."""
+  if wp.length_sq(q - t1) <= tol_sq:
+    return wp.vec3i(lv0, lv1, lv2)
+  if wp.length_sq(q - t2) <= tol_sq:
+    return wp.vec3i(lv1, lv0, lv2)
+  if wp.length_sq(q - t3) <= tol_sq:
+    return wp.vec3i(lv2, lv0, lv1)
+  return wp.vec3i(-1, -1, -1)
+
+
+@wp.func
+def _write_claimed_tri_candidate(
+  # In:
+  max_candidates: int,
+  dist: float,
+  pos: wp.vec3,
+  nrm: wp.vec3,
+  geomid: int,
+  flexid: int,
+  elemid: int,
+  worldid: int,
+  gvertid: int,
+  mode_face: int,
+  u0: int,
+  u1: int,
+  claim_mask: int,
+  warn_overflow: bool,
+  # Data out:
+  overflow_out: wp.array[int],
+  # Out:
+  claim_key_out: wp.array[wp.uint64],
+  claim_win_out: wp.array[wp.uint64],
+  cand_claim_slot_out: wp.array[int],
+  cand_dist_out: wp.array[float],
+  cand_pos_out: wp.array[wp.vec3],
+  cand_nrm_out: wp.array[wp.vec3],
+  cand_geom_out: wp.array[wp.vec2i],
+  cand_flex_out: wp.array[wp.vec2i],
+  cand_elem_out: wp.array[wp.vec2i],
+  cand_vert_out: wp.array[wp.vec2i],
+  cand_worldid_out: wp.array[int],
+  ncand_out: wp.array[int],
+):
+  """Deduplicates identical 2D triangle vertex hits via an atomic claim table before write."""
+  if dist >= MJ_MAXVAL:
+    return
+
+  slot = int(-1)
+  if (
+    claim_mask > 0
+    and gvertid >= 0
+    and worldid < (1 << 18)
+    and geomid < (1 << 18)
+    and gvertid < (1 << 24)
+    and u0 < (1 << 21)
+    and u1 < (1 << 21)
+    and elemid < (1 << 21)
+  ):
+    # pack (worldid:18 | geomid:18 | gvertid:24 | mode_face:3) into 63 bits
+    key = (
+      (wp.uint64(worldid) << wp.uint64(45))
+      | (wp.uint64(geomid) << wp.uint64(27))
+      | (wp.uint64(gvertid) << wp.uint64(3))
+      | wp.uint64(mode_face)
+    )
+    lo = wp.min(u0, u1)
+    hi = wp.max(u0, u1)
+    # order-invariant canonical code keyed by sorted opposite vertex ids above local element id
+    win_code = (wp.uint64(lo) << wp.uint64(42)) | (wp.uint64(hi) << wp.uint64(21)) | wp.uint64(elemid)
+    h = _hash_mix_u64(_hash_mix_u64(wp.uint64(0), int(key & wp.uint64(0xFFFFFFFF))), int(key >> wp.uint64(32)))
+    base = int(h & wp.uint64(claim_mask))
+    empty = ~wp.uint64(0)
+    for p in range(4):
+      cand_slot = (base + p) & claim_mask
+      prev = wp.atomic_cas(claim_key_out, cand_slot, empty, key)  # kernel_analyzer: ignore[atomic]
+      if prev == empty or prev == key:
+        wp.atomic_min(claim_win_out, cand_slot, win_code)  # kernel_analyzer: ignore[atomic]
+        if prev == key:
+          return
+        slot = cand_slot
+        break
+
+  candid = _write_candidate(
+    max_candidates,
+    dist,
+    pos,
+    nrm,
+    geomid,
+    -1,
+    flexid,
+    elemid,
+    -1,
+    worldid,
+    warn_overflow,
+    overflow_out,
+    cand_dist_out,
+    cand_pos_out,
+    cand_nrm_out,
+    cand_geom_out,
+    cand_flex_out,
+    cand_elem_out,
+    cand_vert_out,
+    cand_worldid_out,
+    ncand_out,
+  )
+  if slot >= 0 and candid >= 0:
+    cand_claim_slot_out[candid] = slot
 
 
 @wp.func
@@ -675,6 +809,54 @@ def _collide_geom_box_rod_detect(
 
 
 @wp.func
+def _canonical_capsule_tri_vertex(
+  # In:
+  pos: wp.vec3,
+  cap_axis: wp.vec3,
+  cap_radius: float,
+  cap_half_len: float,
+  t1: wp.vec3,
+  t2: wp.vec3,
+  t3: wp.vec3,
+  vert_adr: int,
+  lv0: int,
+  lv1: int,
+  lv2: int,
+  tri_radius: float,
+  margin: float,
+  dist: float,
+  cpos: wp.vec3,
+  nrm: wp.vec3,
+) -> tuple[float, wp.vec3, wp.vec3, int, int, int]:
+  """Canonicalizes a sphere or capsule single-vertex triangle hit for order-invariant claims."""
+  if dist < MJ_MAXVAL:
+    tri_scale_sq = wp.max(wp.length_sq(t2 - t1), wp.max(wp.length_sq(t3 - t2), wp.length_sq(t1 - t3)))
+    vert_tol_sq = wp.max(1e-10 * tri_scale_sq, 1e-12)
+    vert_tol = wp.sqrt(vert_tol_sq)
+    clear_eps = wp.max(1e-5, 10.0 * vert_tol)
+    if dist > -(cap_radius + tri_radius) + clear_eps:
+      q = cpos + nrm * (tri_radius + 0.5 * dist)
+      mv = _match_tri_vertex(q, t1, t2, t3, lv0, lv1, lv2, vert_tol_sq)
+      if mv[0] >= 0:
+        t_v = t1 if mv[0] == lv0 else (t2 if mv[0] == lv1 else t3)
+        # defer triangle-dependent regime-2 exits and secondary endpoints to full sorted dedup
+        center = pos
+        if cap_half_len > 0.0:
+          center = pos + cap_axis * wp.clamp(wp.dot(t_v - pos, cap_axis), -cap_half_len, cap_half_len)
+        dist_v, pos_v, nrm_v = collision_primitive_core.sphere_sphere(
+          center, cap_radius, t_v, tri_radius, wp.vec3(0.0), wp.vec3(0.0)
+        )
+        if (
+          dist_v <= margin
+          and dist_v > -(cap_radius + tri_radius) + clear_eps
+          and wp.dot(nrm, nrm_v) > 0.9999
+          and wp.abs(dist - dist_v) <= vert_tol
+        ):
+          return dist_v, pos_v, nrm_v, vert_adr + mv[0], mv[1], mv[2]
+  return dist, cpos, nrm, -1, 0, 0
+
+
+@wp.func
 def _collide_geom_triangle_detect(
   # In:
   max_candidates: int,
@@ -686,6 +868,8 @@ def _collide_geom_triangle_detect(
   t2: wp.vec3,
   t3: wp.vec3,
   nbr_mask: int,
+  edge_own: int,
+  nbr_active: int,
   nbr0: wp.vec3,
   nbr1: wp.vec3,
   nbr2: wp.vec3,
@@ -695,11 +879,19 @@ def _collide_geom_triangle_detect(
   flexid: int,
   elemid: int,
   vertex_id: int,
+  vert_adr: int,
+  lv0: int,
+  lv1: int,
+  lv2: int,
   worldid: int,
+  claim_mask: int,
   warn_overflow: bool,
   # Data out:
   overflow_out: wp.array[int],
   # Out:
+  claim_key_out: wp.array[wp.uint64],
+  claim_win_out: wp.array[wp.uint64],
+  cand_claim_slot_out: wp.array[int],
   cand_dist_out: wp.array[float],
   cand_pos_out: wp.array[wp.vec3],
   cand_nrm_out: wp.array[wp.vec3],
@@ -713,19 +905,43 @@ def _collide_geom_triangle_detect(
   if gtype == int(GeomType.SPHERE):
     sphere_radius = size_val[0]
     dist, contact_pos, nrm = collision_primitive_core.sphere_triangle(pos, sphere_radius, t1, t2, t3, tri_radius, margin)
-    _write_candidate(
+    dist, contact_pos, nrm, gvertid, u0, u1 = _canonical_capsule_tri_vertex(
+      pos,
+      wp.vec3(0.0, 0.0, 0.0),
+      sphere_radius,
+      0.0,
+      t1,
+      t2,
+      t3,
+      vert_adr,
+      lv0,
+      lv1,
+      lv2,
+      tri_radius,
+      margin,
+      dist,
+      contact_pos,
+      nrm,
+    )
+    _write_claimed_tri_candidate(
       max_candidates,
       dist,
       contact_pos,
       nrm,
       geomid,
-      -1,
       flexid,
       elemid,
-      vertex_id,
       worldid,
+      gvertid,
+      0,
+      u0,
+      u1,
+      claim_mask,
       warn_overflow,
       overflow_out,
+      claim_key_out,
+      claim_win_out,
+      cand_claim_slot_out,
       cand_dist_out,
       cand_pos_out,
       cand_nrm_out,
@@ -741,24 +957,62 @@ def _collide_geom_triangle_detect(
   if gtype == int(GeomType.CAPSULE):
     cap_radius = size_val[0]
     cap_half_len = size_val[1]
-    cap_axis = wp.vec3(rot[0, 2], rot[1, 2], rot[2, 2])
+    cap_axis = rot[:, 2]
     ncon, cap_dists, cap_poss, cap_nrms = collision_primitive_core.capsule_triangle(
-      pos, cap_axis, cap_radius, cap_half_len, t1, t2, t3, tri_radius, margin, nbr_mask, nbr0, nbr1, nbr2
+      pos,
+      cap_axis,
+      cap_radius,
+      cap_half_len,
+      t1,
+      t2,
+      t3,
+      tri_radius,
+      margin,
+      nbr_mask,
+      edge_own,
+      nbr_active,
+      nbr0,
+      nbr1,
+      nbr2,
     )
     for i in range(ncon):
-      _write_candidate(
-        max_candidates,
+      c_dist, c_pos, c_nrm, gvertid, u0, u1 = _canonical_capsule_tri_vertex(
+        pos,
+        cap_axis,
+        cap_radius,
+        cap_half_len,
+        t1,
+        t2,
+        t3,
+        vert_adr,
+        lv0,
+        lv1,
+        lv2,
+        tri_radius,
+        margin,
         cap_dists[i],
         cap_poss[i],
         cap_nrms[i],
+      )
+      _write_claimed_tri_candidate(
+        max_candidates,
+        c_dist,
+        c_pos,
+        c_nrm,
         geomid,
-        -1,
         flexid,
         elemid,
-        vertex_id,
         worldid,
+        gvertid,
+        0,
+        u0,
+        u1,
+        claim_mask,
         warn_overflow,
         overflow_out,
+        claim_key_out,
+        claim_win_out,
+        cand_claim_slot_out,
         cand_dist_out,
         cand_pos_out,
         cand_nrm_out,
@@ -785,20 +1039,67 @@ def _collide_geom_triangle_detect(
       ncon, r2_d, r2_p, r2_n = collision_primitive_core.box_triangle_regime2(
         v0, v1, v2, t1, t2, t3, pos, rot, size_val, tri_radius, margin, touch, best_gap, best_axis, best_kind, best_idx
       )
+      # key discrete box face exit normals into slots 1..6 so differing exit axes never merge
+      mode_face = int(0)
+      face_ax = int(0)
+      face_sign = float(0.0)
+      face_nrm = wp.vec3(0.0, 0.0, 0.0)
+      for ax in range(3):
+        proj = wp.dot(r2_n, rot[:, ax])
+        if wp.abs(proj) > 0.99999:
+          face_ax = ax
+          face_sign = 1.0 if proj > 0.0 else -1.0
+          face_nrm = face_sign * rot[:, ax]
+          mode_face = 1 + 2 * ax + (1 if proj > 0.0 else 0)
+          break
+      vert_tol_sq = 0.0
+      vert_tol = 0.0
+      if mode_face > 0 and ncon > 0:
+        tri_scale_sq = wp.max(wp.length_sq(t2 - t1), wp.max(wp.length_sq(t3 - t2), wp.length_sq(t1 - t3)))
+        vert_tol_sq = wp.max(1e-10 * tri_scale_sq, 1e-12)
+        vert_tol = wp.sqrt(vert_tol_sq)
       for i in range(ncon):
-        _write_candidate(
+        c_dist = r2_d[i]
+        c_pos = r2_p[i]
+        c_nrm = r2_n
+        gvertid = -1
+        u0 = 0
+        u1 = 0
+        if mode_face > 0 and c_dist < MJ_MAXVAL:
+          q = c_pos + c_nrm * (tri_radius + 0.5 * c_dist)
+          mv = _match_tri_vertex(q, t1, t2, t3, lv0, lv1, lv2, vert_tol_sq)
+          if mv[0] >= 0:
+            t_v = t1 if mv[0] == lv0 else (t2 if mv[0] == lv1 else t3)
+            v_v = v0 if mv[0] == lv0 else (v1 if mv[0] == lv1 else v2)
+            # project matched vertex directly onto the discrete face axis for bit-identical claims
+            dist_v = face_sign * v_v[face_ax] - size_val[face_ax] - tri_radius
+            pos_v = t_v - face_nrm * (tri_radius + 0.5 * dist_v)
+            if dist_v <= margin and wp.abs(c_dist - dist_v) <= vert_tol:
+              c_dist = dist_v
+              c_pos = pos_v
+              c_nrm = face_nrm
+              gvertid = vert_adr + mv[0]
+              u0 = mv[1]
+              u1 = mv[2]
+        _write_claimed_tri_candidate(
           max_candidates,
-          r2_d[i],
-          r2_p[i],
-          r2_n,
+          c_dist,
+          c_pos,
+          c_nrm,
           geomid,
-          -1,
           flexid,
           elemid,
-          vertex_id,
           worldid,
+          gvertid,
+          mode_face,
+          u0,
+          u1,
+          claim_mask,
           warn_overflow,
           overflow_out,
+          claim_key_out,
+          claim_win_out,
+          cand_claim_slot_out,
           cand_dist_out,
           cand_pos_out,
           cand_nrm_out,
@@ -811,25 +1112,35 @@ def _collide_geom_triangle_detect(
         )
       return
 
+    # regime-1 vertex hits depend solely on the matched vertex t_i and are already order-invariant
     rbound = tri_radius + margin
     vi = int(0)
     while vi < 3:
       v_i = v0 if vi == 0 else (v1 if vi == 1 else v2)
       t_i = t1 if vi == 0 else (t2 if vi == 1 else t3)
+      lv_i = lv0 if vi == 0 else (lv1 if vi == 1 else lv2)
+      u0 = lv1 if vi == 0 else lv0
+      u1 = lv2 if vi < 2 else lv1
       d_v, p_v, n_v = collision_primitive_core.box_triangle_vertex(v_i, t_i, rot, size_val, tri_radius, rbound)
-      _write_candidate(
+      _write_claimed_tri_candidate(
         max_candidates,
         d_v,
         p_v,
         n_v,
         geomid,
-        -1,
         flexid,
         elemid,
-        vertex_id,
         worldid,
+        vert_adr + lv_i,
+        0,
+        u0,
+        u1,
+        claim_mask,
         warn_overflow,
         overflow_out,
+        claim_key_out,
+        claim_win_out,
+        cand_claim_slot_out,
         cand_dist_out,
         cand_pos_out,
         cand_nrm_out,
@@ -964,11 +1275,13 @@ def _collide_mesh_convex(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
   mesh_hulledge_vert: wp.array[vec12],
   mesh_hulledge_id: wp.array[wp.vec4i],
+  mesh_polynum: wp.array[int],
   mesh_polyadr: wp.array[int],
   mesh_polynormal: wp.array[wp.vec3],
   mesh_polyvertadr: wp.array[int],
@@ -997,8 +1310,8 @@ def _collide_mesh_convex(
   epa_vert: wp.array[wp.vec3],
   epa_vert_index: wp.array[int],
   epa_face: wp.array[int],
-  epa_pr: wp.array[wp.vec3],
-  epa_norm2: wp.array[float],
+  epa_face_normal: wp.array[wp.vec3],
+  epa_face_dist: wp.array[float],
   epa_horizon: wp.array[int],
   tolerance: float,
   ccd_iterations: int,
@@ -1023,10 +1336,12 @@ def _collide_mesh_convex(
   geom1.size = geom_size_val
   geom1.margin = 0.0
   geom1.index = -1
+  geom1.dataid = did
   geom1.vertadr = wp.where(did >= 0, mesh_vertadr[did], -1)
   geom1.vertnum = wp.where(did >= 0, mesh_vertnum[did], -1)
   geom1.graphadr = wp.where(did >= 0, mesh_graphadr[did], -1)
   geom1.hullvertadr = wp.where(did >= 0, mesh_hullvertadr[did], -1)
+  geom1.extrema = mesh_extrema
   geom1.vert = mesh_vert
   geom1.graph = mesh_graph
   geom1.mesh_polyadr = wp.where(did >= 0, mesh_polyadr[did], -1)
@@ -1041,6 +1356,14 @@ def _collide_mesh_convex(
   geom1.hullblk = mesh_hullblk
   geom1.hulledge_vert = mesh_hulledge_vert
   geom1.hulledge_id = mesh_hulledge_id
+  geom1.mesh_polynum = wp.where(did >= 0, mesh_polynum[did], -1)
+  geom1.mesh_polyadr = wp.where(did >= 0, mesh_polyadr[did], -1)
+  geom1.mesh_polyvertadr = mesh_polyvertadr
+  geom1.mesh_polyvertnum = mesh_polyvertnum
+  geom1.mesh_polyvert = mesh_polyvert
+  geom1.mesh_polymapadr = mesh_polymapadr
+  geom1.mesh_polymapnum = mesh_polymapnum
+  geom1.mesh_polymap = mesh_polymap
 
   dist, ncontact, w1, w2, _ = ccd(
     tolerance,
@@ -1056,8 +1379,8 @@ def _collide_mesh_convex(
     epa_vert,
     epa_vert_index,
     epa_face,
-    epa_pr,
-    epa_norm2,
+    epa_face_normal,
+    epa_face_dist,
     epa_horizon,
     warn_overflow,
     worldid,
@@ -1197,27 +1520,6 @@ def _fix_ellipsoid_normal(
     )
   )
   return grot @ nrm
-
-
-@wp.func
-def _is_passive_flex_cand(
-  # Model:
-  opt_integrator: int,
-  flex_passive: wp.array[int],
-  flex_dim: wp.array[int],
-  flex_rigid: wp.array[bool],
-  # In:
-  cand_flex: wp.array[wp.vec2i],
-  cid: int,
-) -> bool:
-  if opt_integrator != int(IntegratorType.DISCRETE):
-    return False
-  flex_pair = cand_flex[cid]
-  f0 = flex_pair[0]
-  f1 = flex_pair[1]
-  return (f0 >= 0 and not flex_rigid[f0] and flex_passive[f0] != 0 and flex_dim[f0] >= 2) or (
-    f1 >= 0 and not flex_rigid[f1] and flex_passive[f1] != 0 and flex_dim[f1] >= 2
-  )
 
 
 @cache_kernel
@@ -1468,14 +1770,36 @@ def _flex_plane_narrowphase(warn_overflow: int, enable_ipc: bool = False, has_fl
 @wp.func
 def _exclude_self_collision(
   # Model:
+  flex_interp: wp.array[int],
+  flex_cagevertadr: wp.array[int],
   flex_vertbodyid: wp.array[int],
+  flex_vertnode: wp.array[wp.vec4i],
   # In:
+  flexid: int,
   v1: wp.vec4i,
   n1: int,
   v2: wp.vec4i,
   n2: int,
   vert_adr: int,
 ) -> bool:
+  if flex_interp[flexid] < 0:
+    # shell cage mode: exclude pairs sharing a vertex or any primary cage triangle node
+    cvadr = flex_cagevertadr[flexid]
+    for i in range(n1):
+      idx1 = v1[i]
+      if idx1 >= 0:
+        vn1 = flex_vertnode[cvadr + idx1]
+        for j in range(n2):
+          idx2 = v2[j]
+          if idx1 == idx2:
+            return True
+          if idx2 >= 0:
+            vn2 = flex_vertnode[cvadr + idx2]
+            for a in range(3):
+              na = vn1[a]
+              if na == vn2[0] or na == vn2[1] or na == vn2[2]:
+                return True
+    return False
   for i in range(n1):
     idx1 = v1[i]
     if idx1 >= 0:
@@ -1594,10 +1918,13 @@ def _flex_bvh_query(is_self: bool, warn_overflow: int, enable_sat: bool, split_d
     flex_gap: wp.array[float],
     flex_selfcollide: wp.array[int],
     flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_cagevertadr: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_elemadr: wp.array[int],
     flex_elemdataadr: wp.array[int],
     flex_vertbodyid: wp.array[int],
+    flex_vertnode: wp.array[wp.vec4i],
     flex_elem: wp.array[int],
     flex_radius: wp.array[float],
     flex_bvhadr: wp.array[int],
@@ -1753,7 +2080,18 @@ def _flex_bvh_query(is_self: bool, warn_overflow: int, enable_sat: bool, split_d
         elem2 = elem_adr2 + e2
         v2_indices = _get_element_vertices(flex_elem, dim2, elem_data_adr2 + e2 * (dim2 + 1))
         if wp.static(is_self):
-          if _exclude_self_collision(flex_vertbodyid, v1_indices, dim1 + 1, v2_indices, dim1 + 1, vert_adr1):
+          if _exclude_self_collision(
+            flex_interp,
+            flex_cagevertadr,
+            flex_vertbodyid,
+            flex_vertnode,
+            flexid1,
+            v1_indices,
+            dim1 + 1,
+            v2_indices,
+            dim1 + 1,
+            vert_adr1,
+          ):
             continue
         else:
           shared_body = bool(False)
@@ -1800,48 +2138,118 @@ def _flex_bvh_query(is_self: bool, warn_overflow: int, enable_sat: bool, split_d
   return kernel
 
 
+@wp.func
+def _capsule_from_verts(
+  # In:
+  p0: wp.vec3,
+  p1: wp.vec3,
+) -> tuple[wp.vec3, wp.vec3, float]:
+  """Computes capsule midpoint, unit axis along p1 - p0, and half-length."""
+  seg = p1 - p0
+  seg_len = wp.length(seg)
+  axis = wp.vec3(0.0, 0.0, 1.0)
+  if seg_len > MJ_MINVAL:
+    axis = seg / seg_len
+  return 0.5 * (p0 + p1), axis, 0.5 * seg_len
+
+
+@wp.func
+def _tri_neighbors(
+  # Model:
+  flex_edgeadr: wp.array[int],
+  flex_elemedgeadr: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_edgeflap: wp.array[wp.vec2i],
+  flex_elemedge: wp.array[int],
+  # Data in:
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  # In:
+  worldid: int,
+  flexid: int,
+  elemid: int,
+  vert_adr: int,
+  v0: int,
+  v1: int,
+  v2: int,
+  is_box: bool,
+  skip_body1: int,
+  skip_body2: int,
+) -> tuple[int, int, int, wp.vec3, wp.vec3, wp.vec3]:
+  """Populates adjacent triangle neighbor masks and opposite vertex positions."""
+  nbr_mask = int(0)
+  edge_own = int(0)
+  nbr_active = int(0)
+  nbr0 = wp.vec3(0.0, 0.0, 0.0)
+  nbr1 = wp.vec3(0.0, 0.0, 0.0)
+  nbr2 = wp.vec3(0.0, 0.0, 0.0)
+  ee_adr = flex_elemedgeadr[flexid]
+  if ee_adr >= 0 and flex_elemedge.shape[0] > 0 and flex_edgeflap.shape[0] > 0:
+    eadr = flex_edgeadr[flexid]
+    ee_base = ee_adr + elemid * 3
+    for k in range(3):
+      flap = flex_edgeflap[eadr + flex_elemedge[ee_base + k]]
+      if flap[0] >= 0 and flap[1] >= 0:
+        vk = v0 if k == 0 else (v1 if k == 1 else v2)
+        is_first = flap[0] == vk
+        vnbr = flap[1] if is_first else flap[0]
+        nbr_mask = nbr_mask | (1 << k)
+        load_nbr = is_box
+        if not is_box:
+          bv = flex_vertbodyid[vert_adr + vnbr]
+          if bv < 0 or (bv != skip_body1 and bv != skip_body2):
+            nbr_active = nbr_active | (1 << k)
+            if is_first:
+              edge_own = edge_own | (1 << k)
+              load_nbr = True
+        if load_nbr:
+          nbr_pos = flexvert_xpos_in[worldid, vert_adr + vnbr]
+          if k == 0:
+            nbr0 = nbr_pos
+          elif k == 1:
+            nbr1 = nbr_pos
+          else:
+            nbr2 = nbr_pos
+  return nbr_mask, edge_own, nbr_active, nbr0, nbr1, nbr2
+
+
 @cache_kernel
-def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
+def _flex_narrowphase(
+  warn_overflow: int,
+  grid_stride: bool = False,
+  has_1d_2d: bool = False,
+  has_1d_3d: bool = False,
+  has_flex_rod_box: bool = False,
+  has_2d_flex: bool = False,
+):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=grid_stride)
   def kernel(
     # Model:
     opt_ccd_tolerance: wp.array[float],
-    qpos0: wp.array2d[float],
-    jnt_qposadr: wp.array[int],
     flex_margin: wp.array[float],
     flex_gap: wp.array[float],
     flex_activelayers: wp.array[int],
     flex_dim: wp.array[int],
     flex_vertadr: wp.array[int],
+    flex_edgeadr: wp.array[int],
     flex_elemadr: wp.array[int],
-    flex_elemnum: wp.array[int],
     flex_elemdataadr: wp.array[int],
-    flex_plasticadr: wp.array[int],
+    flex_elemedgeadr: wp.array[int],
     flex_vertbodyid: wp.array[int],
+    flex_edgeflap: wp.array[wp.vec2i],
     flex_elem: wp.array[int],
+    flex_elemedge: wp.array[int],
     flex_elemlayer: wp.array[int],
     flex_radius: wp.array[float],
     flex_elemflexid: wp.array[int],
-    flex_rod_is_box: wp.array[bool],
-    flex_rod_root_clamped: wp.array[bool],
-    flex_rod_tail_clamped: wp.array[bool],
-    flex_rod_box_size: wp.array[wp.vec2],
-    flex_rod_edgeadr: wp.array[int],
-    flex_rod_edgenum: wp.array[int],
-    flex_rodedge_vert: wp.array[wp.vec2i],
-    flex_rodedge_jnt: wp.array[int],
-    flex_elem_rodedge: wp.array[wp.vec2i],
     # Data in:
-    qpos_in: wp.array2d[float],
-    plastic_in: wp.array2d[float],
-    xquat_in: wp.array2d[wp.quat],
     flexvert_xpos_in: wp.array2d[wp.vec3],
     naccdmax_in: int,
     ncollision_in: wp.array[int],
-    flex_rod_frame0_loc_in: wp.array3d[wp.vec3],
-    flex_rod_frame0_ref_in: wp.array3d[wp.vec3],
-    flex_rod_tail_loc_in: wp.array3d[wp.vec3],
     # In:
+    rod_box: wp.array2d[bool],
+    rod_box_pos: wp.array2d[wp.vec3],
+    rod_box_mat: wp.array2d[wp.mat33],
+    rod_box_size: wp.array2d[wp.vec3],
     max_candidates: int,
     gjk_iterations: int,
     epa_iterations: int,
@@ -1855,8 +2263,8 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
     epa_vert_out: wp.array2d[wp.vec3],
     epa_vert_index_out: wp.array2d[int],
     epa_face_out: wp.array2d[int],
-    epa_pr_out: wp.array2d[wp.vec3],
-    epa_norm2_out: wp.array2d[float],
+    epa_face_normal_out: wp.array2d[wp.vec3],
+    epa_face_dist_out: wp.array2d[float],
     epa_horizon_out: wp.array2d[int],
     cand_dist_out: wp.array[float],
     cand_pos_out: wp.array[wp.vec3],
@@ -1905,80 +2313,62 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
     v1_indices = _get_element_vertices(flex_elem, dim1, elem_data_idx1)
     v2_indices = _get_element_vertices(flex_elem, dim2, elem_data_idx2)
 
-    # the thread's workspace (8 slots) and EPA rows, _flex_threads
-    slot = pairid
-    if wp.static(grid_stride):
-      slot = pairid % nthread_in
-    offset1 = slot * 8
-    for idx in range(dim1 + 1):
-      workspace_verts_out[offset1 + idx] = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[idx]]
-
     mix_margin = 0.0
     if flexid1 != flexid2:
       mix_margin = flex_margin[flexid1] + flex_margin[flexid2] + flex_gap[flexid1] + flex_gap[flexid2]
 
+    if wp.static(has_2d_flex):
+      if dim1 == 2 and dim2 == 2:
+        a0 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[0]]
+        a1 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[1]]
+        a2 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[2]]
+        b0 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[0]]
+        b1 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[1]]
+        b2 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[2]]
+        handled, tt_dist, tt_pos, tt_nrm = collision_primitive_core.triangle_triangle(
+          a0, a1, a2, radius1, b0, b1, b2, radius2, mix_margin
+        )
+        if handled:
+          if tt_dist < mix_margin:
+            _write_candidate(
+              max_candidates,
+              tt_dist,
+              tt_pos,
+              tt_nrm,
+              -2,
+              flexid1,
+              flexid2,
+              e1,
+              e2,
+              worldid,
+              wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+              overflow_out,
+              cand_dist_out,
+              cand_pos_out,
+              cand_nrm_out,
+              cand_geom_out,
+              cand_flex_out,
+              cand_elem_out,
+              cand_vert_out,
+              cand_worldid_out,
+              ncand_out,
+            )
+          return
+
+    use_ccd = bool(True)
     if dim1 == 1 and dim2 == 1:
-      box1, bpos1, bmat1, bsize1 = support.rod_box_elem(
-        qpos0,
-        jnt_qposadr,
-        flex_vertadr,
-        flex_elemadr,
-        flex_elemnum,
-        flex_elemdataadr,
-        flex_plasticadr,
-        flex_vertbodyid,
-        flex_elem,
-        flex_rod_is_box,
-        flex_rod_root_clamped,
-        flex_rod_tail_clamped,
-        flex_rod_box_size,
-        flex_rod_edgeadr,
-        flex_rod_edgenum,
-        flex_rodedge_vert,
-        flex_rodedge_jnt,
-        flex_elem_rodedge,
-        qpos_in,
-        plastic_in,
-        xquat_in,
-        flexvert_xpos_in,
-        flex_rod_frame0_loc_in,
-        flex_rod_frame0_ref_in,
-        flex_rod_tail_loc_in,
-        worldid,
-        flexid1,
-        e1,
-      )
-      box2, bpos2, bmat2, bsize2 = support.rod_box_elem(
-        qpos0,
-        jnt_qposadr,
-        flex_vertadr,
-        flex_elemadr,
-        flex_elemnum,
-        flex_elemdataadr,
-        flex_plasticadr,
-        flex_vertbodyid,
-        flex_elem,
-        flex_rod_is_box,
-        flex_rod_root_clamped,
-        flex_rod_tail_clamped,
-        flex_rod_box_size,
-        flex_rod_edgeadr,
-        flex_rod_edgenum,
-        flex_rodedge_vert,
-        flex_rodedge_jnt,
-        flex_elem_rodedge,
-        qpos_in,
-        plastic_in,
-        xquat_in,
-        flexvert_xpos_in,
-        flex_rod_frame0_loc_in,
-        flex_rod_frame0_ref_in,
-        flex_rod_tail_loc_in,
-        worldid,
-        flexid2,
-        e2,
-      )
+      box1 = bool(False)
+      box2 = bool(False)
+      if wp.static(has_flex_rod_box):
+        box1 = rod_box[worldid, elem1_global]
+        box2 = rod_box[worldid, elem2_global]
       if box1 and box2:
+        bpos1 = rod_box_pos[worldid, elem1_global]
+        bmat1 = rod_box_mat[worldid, elem1_global]
+        bsize1 = rod_box_size[worldid, elem1_global]
+        bpos2 = rod_box_pos[worldid, elem2_global]
+        bmat2 = rod_box_mat[worldid, elem2_global]
+        bsize2 = rod_box_size[worldid, elem2_global]
         ncon_bb, bb_dists, bb_poss, bb_nrm = collision_primitive_core.box_box(
           bpos1, bmat1, bsize1, bpos2, bmat2, bsize2, mix_margin
         )
@@ -2010,49 +2400,55 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
             )
         return
 
-      p0 = workspace_verts_out[offset1]
-      p1 = workspace_verts_out[offset1 + 1]
-      cap1_pos = 0.5 * (p0 + p1)
-      cap1_axis = wp.normalize(p1 - p0)
-      cap1_half_len = 0.5 * wp.length(p1 - p0)
-
-      p2_0 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[0]]
-      p2_1 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[1]]
-      cap2_pos = 0.5 * (p2_0 + p2_1)
-      cap2_axis = wp.normalize(p2_1 - p2_0)
-      cap2_half_len = 0.5 * wp.length(p2_1 - p2_0)
-
       if box1:
+        bpos1 = rod_box_pos[worldid, elem1_global]
+        bmat1 = rod_box_mat[worldid, elem1_global]
+        bsize1 = rod_box_size[worldid, elem1_global]
+        p2_0 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[0]]
+        p2_1 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[1]]
+        cap2_mid, cap2_axis, cap2_half = _capsule_from_verts(p2_0, p2_1)
         contact_dist, contact_pos, box_nrms = collision_primitive_core.capsule_box(
-          cap2_pos,
+          cap2_mid,
           cap2_axis,
           radius2,
-          cap2_half_len,
+          cap2_half,
           bpos1,
           bmat1,
           bsize1,
         )
         contact_normal = -box_nrms
       elif box2:
+        bpos2 = rod_box_pos[worldid, elem2_global]
+        bmat2 = rod_box_mat[worldid, elem2_global]
+        bsize2 = rod_box_size[worldid, elem2_global]
+        p1_0 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[0]]
+        p1_1 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[1]]
+        cap1_mid, cap1_axis, cap1_half = _capsule_from_verts(p1_0, p1_1)
         contact_dist, contact_pos, contact_normal = collision_primitive_core.capsule_box(
-          cap1_pos,
+          cap1_mid,
           cap1_axis,
           radius1,
-          cap1_half_len,
+          cap1_half,
           bpos2,
           bmat2,
           bsize2,
         )
       else:
+        p1_0 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[0]]
+        p1_1 = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[1]]
+        cap1_mid, cap1_axis, cap1_half = _capsule_from_verts(p1_0, p1_1)
+        p2_0 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[0]]
+        p2_1 = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[1]]
+        cap2_mid, cap2_axis, cap2_half = _capsule_from_verts(p2_0, p2_1)
         contact_dist, contact_pos, contact_normal = collision_primitive_core.capsule_capsule(
-          cap1_pos,
+          cap1_mid,
           cap1_axis,
           radius1,
-          cap1_half_len,
-          cap2_pos,
+          cap1_half,
+          cap2_mid,
           cap2_axis,
           radius2,
-          cap2_half_len,
+          cap2_half,
         )
 
       for c in range(2):
@@ -2081,7 +2477,330 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
             cand_worldid_out,
             ncand_out,
           )
-    else:
+      use_ccd = False
+
+    if wp.static(has_1d_2d):
+      if (dim1 == 1 and dim2 == 2) or (dim1 == 2 and dim2 == 1):
+        flip = dim1 == 2
+        nrm_sign = -1.0 if flip else 1.0
+        rod_elem_global = elem2_global if flip else elem1_global
+        rod_vert_adr = vert_adr2 if flip else vert_adr1
+        rod_radius = radius2 if flip else radius1
+        rod_v0 = v2_indices[0] if flip else v1_indices[0]
+        rod_v1 = v2_indices[1] if flip else v1_indices[1]
+
+        tri_flexid = flexid1 if flip else flexid2
+        tri_elem = e1 if flip else e2
+        tri_vert_adr = vert_adr1 if flip else vert_adr2
+        tri_radius = radius1 if flip else radius2
+        tv0 = v1_indices[0] if flip else v2_indices[0]
+        tv1 = v1_indices[1] if flip else v2_indices[1]
+        tv2 = v1_indices[2] if flip else v2_indices[2]
+        t1 = flexvert_xpos_in[worldid, tri_vert_adr + tv0]
+        t2 = flexvert_xpos_in[worldid, tri_vert_adr + tv1]
+        t3 = flexvert_xpos_in[worldid, tri_vert_adr + tv2]
+
+        ok_box = bool(False)
+        if wp.static(has_flex_rod_box):
+          ok_box = rod_box[worldid, rod_elem_global]
+        rod_b0 = int(-1)
+        rod_b1 = int(-1)
+        if not ok_box and flex_elemedgeadr[tri_flexid] >= 0:
+          rod_b0 = flex_vertbodyid[rod_vert_adr + rod_v0]
+          rod_b1 = flex_vertbodyid[rod_vert_adr + rod_v1]
+        nbr_mask, edge_own, nbr_active, nbr0, nbr1, nbr2 = _tri_neighbors(
+          flex_edgeadr,
+          flex_elemedgeadr,
+          flex_vertbodyid,
+          flex_edgeflap,
+          flex_elemedge,
+          flexvert_xpos_in,
+          worldid,
+          tri_flexid,
+          tri_elem,
+          tri_vert_adr,
+          tv0,
+          tv1,
+          tv2,
+          ok_box,
+          rod_b0,
+          rod_b1,
+        )
+
+        if ok_box:
+          bpos = rod_box_pos[worldid, rod_elem_global]
+          bmat = rod_box_mat[worldid, rod_elem_global]
+          bsize = rod_box_size[worldid, rod_elem_global]
+          box_rotT = wp.transpose(bmat)
+          v0 = box_rotT @ (t1 - bpos)
+          v1 = box_rotT @ (t2 - bpos)
+          v2 = box_rotT @ (t3 - bpos)
+          separated, regime2, valid_tri, plane_straddles, touch, best_gap, best_axis, best_kind, best_idx = (
+            collision_primitive_core.box_triangle_sat(v0, v1, v2, bsize, tri_radius, mix_margin, nbr_mask)
+          )
+          if not separated:
+            if regime2:
+              ncon_r2, r2_d, r2_p, r2_n = collision_primitive_core.box_triangle_regime2(
+                v0,
+                v1,
+                v2,
+                t1,
+                t2,
+                t3,
+                bpos,
+                bmat,
+                bsize,
+                tri_radius,
+                mix_margin,
+                touch,
+                best_gap,
+                best_axis,
+                best_kind,
+                best_idx,
+              )
+              for ci in range(ncon_r2):
+                _write_candidate(
+                  max_candidates,
+                  r2_d[ci],
+                  r2_p[ci],
+                  nrm_sign * r2_n,
+                  -2,
+                  flexid1,
+                  flexid2,
+                  e1,
+                  e2,
+                  worldid,
+                  wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+                  overflow_out,
+                  cand_dist_out,
+                  cand_pos_out,
+                  cand_nrm_out,
+                  cand_geom_out,
+                  cand_flex_out,
+                  cand_elem_out,
+                  cand_vert_out,
+                  cand_worldid_out,
+                  ncand_out,
+                )
+            else:
+              rbound = tri_radius + mix_margin
+              vi = int(0)
+              while vi < 3:
+                v_i = v0 if vi == 0 else (v1 if vi == 1 else v2)
+                t_i = t1 if vi == 0 else (t2 if vi == 1 else t3)
+                d_v, p_v, n_v = collision_primitive_core.box_triangle_vertex(v_i, t_i, bmat, bsize, tri_radius, rbound)
+                _write_candidate(
+                  max_candidates,
+                  d_v,
+                  p_v,
+                  nrm_sign * n_v,
+                  -2,
+                  flexid1,
+                  flexid2,
+                  e1,
+                  e2,
+                  worldid,
+                  wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+                  overflow_out,
+                  cand_dist_out,
+                  cand_pos_out,
+                  cand_nrm_out,
+                  cand_geom_out,
+                  cand_flex_out,
+                  cand_elem_out,
+                  cand_vert_out,
+                  cand_worldid_out,
+                  ncand_out,
+                )
+                vi += 1
+
+              ci = int(0)
+              while ci < 8:
+                d_c, p_c, n_c = collision_primitive_core.box_triangle_corner(
+                  ci, bpos, bmat, bsize, v0, v1, v2, tri_radius, rbound
+                )
+                _write_candidate(
+                  max_candidates,
+                  d_c,
+                  p_c,
+                  nrm_sign * n_c,
+                  -2,
+                  flexid1,
+                  flexid2,
+                  e1,
+                  e2,
+                  worldid,
+                  wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+                  overflow_out,
+                  cand_dist_out,
+                  cand_pos_out,
+                  cand_nrm_out,
+                  cand_geom_out,
+                  cand_flex_out,
+                  cand_elem_out,
+                  cand_vert_out,
+                  cand_worldid_out,
+                  ncand_out,
+                )
+                ci += 1
+
+              ak = int(0)
+              while ak < 9:
+                a_ax = ak // 3
+                k_edge = ak % 3
+                ak += 1
+                has_nbr = (nbr_mask & (1 << k_edge)) != 0
+                nbr_k = nbr0 if k_edge == 0 else (nbr1 if k_edge == 1 else nbr2)
+                n_e, ed, ep, en = collision_primitive_core.box_triangle_edge_pair(
+                  a_ax,
+                  k_edge,
+                  bpos,
+                  bmat,
+                  box_rotT,
+                  bsize,
+                  v0,
+                  v1,
+                  v2,
+                  tri_radius,
+                  rbound,
+                  touch,
+                  valid_tri,
+                  plane_straddles,
+                  has_nbr,
+                  nbr_k,
+                )
+                for e_idx in range(n_e):
+                  _write_candidate(
+                    max_candidates,
+                    ed[e_idx],
+                    ep[e_idx],
+                    nrm_sign * en[e_idx],
+                    -2,
+                    flexid1,
+                    flexid2,
+                    e1,
+                    e2,
+                    worldid,
+                    wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+                    overflow_out,
+                    cand_dist_out,
+                    cand_pos_out,
+                    cand_nrm_out,
+                    cand_geom_out,
+                    cand_flex_out,
+                    cand_elem_out,
+                    cand_vert_out,
+                    cand_worldid_out,
+                    ncand_out,
+                  )
+        else:
+          pa = flexvert_xpos_in[worldid, rod_vert_adr + rod_v0]
+          pb = flexvert_xpos_in[worldid, rod_vert_adr + rod_v1]
+          cap_mid, cap_axis, cap_half = _capsule_from_verts(pb, pa)
+          ncon_ct, cap_dists, cap_poss, cap_nrms = collision_primitive_core.capsule_triangle(
+            cap_mid,
+            cap_axis,
+            rod_radius,
+            cap_half,
+            t1,
+            t2,
+            t3,
+            tri_radius,
+            mix_margin,
+            nbr_mask,
+            edge_own,
+            nbr_active,
+            nbr0,
+            nbr1,
+            nbr2,
+          )
+          for ci in range(ncon_ct):
+            _write_candidate(
+              max_candidates,
+              cap_dists[ci],
+              cap_poss[ci],
+              nrm_sign * cap_nrms[ci],
+              -2,
+              flexid1,
+              flexid2,
+              e1,
+              e2,
+              worldid,
+              wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+              overflow_out,
+              cand_dist_out,
+              cand_pos_out,
+              cand_nrm_out,
+              cand_geom_out,
+              cand_flex_out,
+              cand_elem_out,
+              cand_vert_out,
+              cand_worldid_out,
+              ncand_out,
+            )
+        use_ccd = False
+
+    if wp.static(has_1d_3d):
+      if (dim1 == 1 and dim2 == 3) or (dim1 == 3 and dim2 == 1):
+        flip = dim1 == 3
+        nrm_sign = -1.0 if flip else 1.0
+        rod_elem_global = elem2_global if flip else elem1_global
+        rod_vert_adr = vert_adr2 if flip else vert_adr1
+        rod_radius = radius2 if flip else radius1
+        rod_v0 = v2_indices[0] if flip else v1_indices[0]
+        rod_v1 = v2_indices[1] if flip else v1_indices[1]
+
+        tet_vert_adr = vert_adr1 if flip else vert_adr2
+        tet_radius = radius1 if flip else radius2
+        q0 = flexvert_xpos_in[worldid, tet_vert_adr + (v1_indices[0] if flip else v2_indices[0])]
+        q1 = flexvert_xpos_in[worldid, tet_vert_adr + (v1_indices[1] if flip else v2_indices[1])]
+        q2 = flexvert_xpos_in[worldid, tet_vert_adr + (v1_indices[2] if flip else v2_indices[2])]
+        q3 = flexvert_xpos_in[worldid, tet_vert_adr + (v1_indices[3] if flip else v2_indices[3])]
+
+        ok_box = bool(False)
+        if wp.static(has_flex_rod_box):
+          ok_box = rod_box[worldid, rod_elem_global]
+        if ok_box:
+          bpos = rod_box_pos[worldid, rod_elem_global]
+          bmat = rod_box_mat[worldid, rod_elem_global]
+          bsize = rod_box_size[worldid, rod_elem_global]
+          valid, cdist, cpos, cnrm = collision_primitive_core.box_tetrahedron(
+            bpos, bmat, bsize, q0, q1, q2, q3, tet_radius, mix_margin
+          )
+        else:
+          pa = flexvert_xpos_in[worldid, rod_vert_adr + rod_v0]
+          pb = flexvert_xpos_in[worldid, rod_vert_adr + rod_v1]
+          valid, cdist, cpos, cnrm = collision_primitive_core.capsule_tetrahedron(
+            pa, pb, rod_radius, q0, q1, q2, q3, tet_radius
+          )
+        if valid:
+          if cdist < mix_margin:
+            _write_candidate(
+              max_candidates,
+              cdist,
+              cpos,
+              nrm_sign * cnrm,
+              -2,
+              flexid1,
+              flexid2,
+              e1,
+              e2,
+              worldid,
+              wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+              overflow_out,
+              cand_dist_out,
+              cand_pos_out,
+              cand_nrm_out,
+              cand_geom_out,
+              cand_flex_out,
+              cand_elem_out,
+              cand_vert_out,
+              cand_worldid_out,
+              ncand_out,
+            )
+          use_ccd = False
+
+    if use_ccd:
       if pairid >= naccdmax_in:
         if wp.static(bool(warn_overflow & OverflowType.CCD)):
           wp.printf(
@@ -2092,7 +2811,13 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
         wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.CCD))
         return
 
-      # GJK/EPA narrowphase
+      # GJK/EPA narrowphase; the thread's workspace (8 slots) and EPA rows, _flex_threads
+      slot = pairid
+      if wp.static(grid_stride):
+        slot = pairid % nthread_in
+      offset1 = slot * 8
+      for idx in range(dim1 + 1):
+        workspace_verts_out[offset1 + idx] = flexvert_xpos_in[worldid, vert_adr1 + v1_indices[idx]]
       offset2 = slot * 8 + 4
       for idx in range(dim2 + 1):
         workspace_verts_out[offset2 + idx] = flexvert_xpos_in[worldid, vert_adr2 + v2_indices[idx]]
@@ -2145,8 +2870,8 @@ def _flex_narrowphase(warn_overflow: int, grid_stride: bool = False):
         epa_vert_out[slot],
         epa_vert_index_out[slot],
         epa_face_out[slot],
-        epa_pr_out[slot],
-        epa_norm2_out[slot],
+        epa_face_normal_out[slot],
+        epa_face_dist_out[slot],
         epa_horizon_out[slot],
         wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
         worldid,
@@ -2221,10 +2946,11 @@ def _flex_rod_box(
   rod_box_mat_out: wp.array2d[wp.mat33],
   rod_box_size_out: wp.array2d[wp.vec3],
 ):
-  """Computes the box of each 1D element for _flex_narrowphase_elem_detect.
+  """Computes the box of each 1D element for _flex_narrowphase_elem_detect and _flex_narrowphase.
 
-  A separate kernel keeps the arguments of _flex_narrowphase_elem_detect under 4 KB: a larger kernel
-  crashes when launched inside a CUDA graph capture on CUDA 12.4.
+  Launched once per step in flex_collision so both flex-geom and flex-flex narrowphase (and
+  contact feature classification) share the precomputed frames while keeping kernel arguments
+  under 4 KB (larger kernels crash inside CUDA graph capture on CUDA 12.4).
   """
   worldid, elemid = wp.tid()
 
@@ -2272,8 +2998,6 @@ def _flex_rod_box(
 @cache_kernel
 def _flex_narrowphase_elem_detect(
   warn_overflow: int,
-  has_cylinder_geom: bool,
-  has_ellipsoid_geom: bool,
   has_mesh_geom: bool,
   has_1d_flex: bool,
   has_2d_flex: bool,
@@ -2318,11 +3042,13 @@ def _flex_narrowphase_elem_detect(
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
     mesh_hulledge_vert: wp.array[vec12],
     mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polynum: wp.array[int],
     mesh_polyadr: wp.array[int],
     mesh_polynormal: wp.array[wp.vec3],
     mesh_polyvertadr: wp.array[int],
@@ -2349,16 +3075,20 @@ def _flex_narrowphase_elem_detect(
     epa_vert: wp.array2d[wp.vec3],
     epa_vert_index: wp.array2d[int],
     epa_face: wp.array2d[int],
-    epa_pr: wp.array2d[wp.vec3],
-    epa_norm2: wp.array2d[float],
+    epa_face_normal: wp.array2d[wp.vec3],
+    epa_face_dist: wp.array2d[float],
     epa_horizon: wp.array2d[int],
     nccd: wp.array[int],
     ccd_iterations: int,
     max_candidates: int,
     nthread_in: int,
+    claim_mask: int,
     # Data out:
     overflow_out: wp.array[int],
     # Out:
+    claim_key_out: wp.array[wp.uint64],
+    claim_win_out: wp.array[wp.uint64],
+    cand_claim_slot_out: wp.array[int],
     cand_dist_out: wp.array[float],
     cand_pos_out: wp.array[wp.vec3],
     cand_nrm_out: wp.array[wp.vec3],
@@ -2584,13 +3314,45 @@ def _flex_narrowphase_elem_detect(
       if _flex_element_aabb_filter(geom_box_min, geom_box_max, elem_min, elem_max):
         continue
 
-      # sphere/capsule : tetrahedron, analytic (falls back to ccd for degenerate tetrahedra)
       if wp.static(has_3d_flex):
+        # sphere/capsule : tetrahedron, analytic (falls back to ccd for degenerate tetrahedra)
         if f_dim == 3 and (gtype == int(GeomType.SPHERE) or gtype == int(GeomType.CAPSULE)):
           cap_len = wp.where(gtype == int(GeomType.CAPSULE), geom_size_val[1], 0.0)
           cap_axis_g = geom_rot[:, 2]
           valid, cdist, cpos, cnrm = collision_primitive_core.capsule_tetrahedron(
             geom_pos - cap_len * cap_axis_g, geom_pos + cap_len * cap_axis_g, geom_size_val[0], p0, p1, p2, p3, elem_radius
+          )
+          if valid:
+            if cdist < margin:
+              _write_candidate(
+                max_candidates,
+                cdist,
+                cpos,
+                cnrm,
+                geomid,
+                -1,
+                flexid,
+                local_elemid,
+                -1,
+                worldid,
+                wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
+                overflow_out,
+                cand_dist_out,
+                cand_pos_out,
+                cand_nrm_out,
+                cand_geom_out,
+                cand_flex_out,
+                cand_elem_out,
+                cand_vert_out,
+                cand_worldid_out,
+                ncand_out,
+              )
+            continue
+
+        # box : tetrahedron, analytic (falls back to ccd for degenerate tetrahedra)
+        if f_dim == 3 and gtype == int(GeomType.BOX):
+          valid, cdist, cpos, cnrm = collision_primitive_core.box_tetrahedron(
+            geom_pos, geom_rot, geom_size_val, p0, p1, p2, p3, elem_radius, margin
           )
           if valid:
             if cdist < margin:
@@ -2651,11 +3413,13 @@ def _flex_narrowphase_elem_detect(
             mesh_vertnum,
             mesh_graphadr,
             mesh_hullvertadr,
+            mesh_extrema,
             mesh_vert,
             mesh_graph,
             mesh_hullblk,
             mesh_hulledge_vert,
             mesh_hulledge_id,
+            mesh_polynum,
             mesh_polyadr,
             mesh_polynormal,
             mesh_polyvertadr,
@@ -2683,8 +3447,8 @@ def _flex_narrowphase_elem_detect(
             epa_vert[row],
             epa_vert_index[row],
             epa_face[row],
-            epa_pr[row],
-            epa_norm2[row],
+            epa_face_normal[row],
+            epa_face_dist[row],
             epa_horizon[row],
             tolerance,
             ccd_iterations,
@@ -2780,27 +3544,30 @@ def _flex_narrowphase_elem_detect(
           handled = True
           # neighbour triangles, loaded per geom that needs them rather than carried across geoms
           nbr_mask = int(0)
+          edge_own = int(0)
+          nbr_active = int(0)
           nbr0 = wp.vec3(0.0, 0.0, 0.0)
           nbr1 = wp.vec3(0.0, 0.0, 0.0)
           nbr2 = wp.vec3(0.0, 0.0, 0.0)
           if gtype == int(GeomType.CAPSULE) or gtype == int(GeomType.BOX):
-            ee_adr = flex_elemedgeadr[flexid]
-            if ee_adr >= 0 and flex_elemedge.shape[0] > 0 and flex_edgeflap.shape[0] > 0:
-              eadr = flex_edgeadr[flexid]
-              ee_base = ee_adr + local_elemid * 3
-              for k in range(3):
-                flap = flex_edgeflap[eadr + flex_elemedge[ee_base + k]]
-                if flap[0] >= 0 and flap[1] >= 0:
-                  vk = v0 if k == 0 else (v1 if k == 1 else v2)
-                  vnbr = flap[1] if flap[0] == vk else flap[0]
-                  nbr_pos = flexvert_xpos_in[worldid, vert_adr + vnbr]
-                  nbr_mask = nbr_mask | (1 << k)
-                  if k == 0:
-                    nbr0 = nbr_pos
-                  elif k == 1:
-                    nbr1 = nbr_pos
-                  else:
-                    nbr2 = nbr_pos
+            nbr_mask, edge_own, nbr_active, nbr0, nbr1, nbr2 = _tri_neighbors(
+              flex_edgeadr,
+              flex_elemedgeadr,
+              flex_vertbodyid,
+              flex_edgeflap,
+              flex_elemedge,
+              flexvert_xpos_in,
+              worldid,
+              flexid,
+              local_elemid,
+              vert_adr,
+              v0,
+              v1,
+              v2,
+              gtype == int(GeomType.BOX),
+              b,
+              b,
+            )
 
           _collide_geom_triangle_detect(
             max_candidates,
@@ -2812,6 +3579,8 @@ def _flex_narrowphase_elem_detect(
             t2,
             t3,
             nbr_mask,
+            edge_own,
+            nbr_active,
             nbr0,
             nbr1,
             nbr2,
@@ -2821,9 +3590,17 @@ def _flex_narrowphase_elem_detect(
             flexid,
             local_elemid,
             -1,
+            vert_adr,
+            v0,
+            v1,
+            v2,
             worldid,
+            claim_mask,
             wp.static(bool(warn_overflow & OverflowType.NARROWPHASE)),
             overflow_out,
+            claim_key_out,
+            claim_win_out,
+            cand_claim_slot_out,
             cand_dist_out,
             cand_pos_out,
             cand_nrm_out,
@@ -2863,9 +3640,7 @@ def _flex_narrowphase_elem_detect(
         if wp.length(centroid - geom_pos) <= r_geom + r_elem + margin + elem_radius + 0.04:
           # cylinder/ellipsoid : triangle sees the triangle swept by the flex radius, as MuJoCo C's
           # support does (deep penetrations of the bare triangle give in-plane escape directions)
-          swept = False
-          if wp.static(bool(has_cylinder_geom or has_ellipsoid_geom)):
-            swept = f_dim == 2 and (gtype == int(GeomType.CYLINDER) or gtype == int(GeomType.ELLIPSOID))
+          swept = f_dim == 2 and (gtype == int(GeomType.CYLINDER) or gtype == int(GeomType.ELLIPSOID))
           if swept:
             geom2.margin = 2.0 * elem_radius
           ccd_cutoff = (margin + elem_radius) if (f_dim == 2 and not swept) else margin
@@ -2883,8 +3658,8 @@ def _flex_narrowphase_elem_detect(
             epa_vert[row],
             epa_vert_index[row],
             epa_face[row],
-            epa_pr[row],
-            epa_norm2[row],
+            epa_face_normal[row],
+            epa_face_dist[row],
             epa_horizon[row],
             wp.static(bool(warn_overflow & OverflowType.EPA_HORIZON)),
             worldid,
@@ -2901,16 +3676,9 @@ def _flex_narrowphase_elem_detect(
               normal = wp.normalize(centroid - geom_pos)
 
             contact_pos = 0.5 * (w1 + w2)
-            if f_dim == 2:
-              if swept:
-                if wp.static(bool(has_cylinder_geom)):
-                  if gtype == int(GeomType.CYLINDER):
-                    normal = _fix_cylinder_normal(geom_pos, geom_rot, geom_size_val, contact_pos, normal)
-                if wp.static(bool(has_ellipsoid_geom)):
-                  if gtype == int(GeomType.ELLIPSOID):
-                    normal = _fix_ellipsoid_normal(geom_pos, geom_rot, geom_size_val, contact_pos, normal)
-              else:
-                contact_pos -= 0.5 * elem_radius * normal
+            # curved-geom normal fixing runs in _write_filtered_contacts after dedup
+            if f_dim == 2 and not swept:
+              contact_pos -= 0.5 * elem_radius * normal
 
             _write_candidate(
               max_candidates,
@@ -2939,242 +3707,554 @@ def _flex_narrowphase_elem_detect(
   return kernel
 
 
-@wp.kernel
-def _compute_filter_key(
+@wp.struct
+class _FlexFeat:
+  kind: int
+  v: wp.vec4i  # sorted local vertex ids of active feature (all element verts if INTERIOR)
+  sv: wp.vec4i  # sorted local vertex ids of full element for order-invariant tie-breaks
+  length: float
+
+
+@wp.func
+def _sort_vec4i(a: int, b: int, c: int, d: int) -> wp.vec4i:
+  """Sorts four vertex indices (_INF_VERT unused) ascending and maps unused lanes to -1."""
+  a, b = wp.min(a, b), wp.max(a, b)
+  c, d = wp.min(c, d), wp.max(c, d)
+  a, c = wp.min(a, c), wp.max(a, c)
+  b, d = wp.min(b, d), wp.max(b, d)
+  b, c = wp.min(b, c), wp.max(b, c)
+  return wp.vec4i(
+    -1 if a == _INF_VERT else a,
+    -1 if b == _INF_VERT else b,
+    -1 if c == _INF_VERT else c,
+    -1 if d == _INF_VERT else d,
+  )
+
+
+@wp.func
+def _cmp_vec4i(a: wp.vec4i, b: wp.vec4i) -> int:
+  """Lexicographic comparison of two vec4i values (-1, 0, or 1)."""
+  for k in range(4):
+    if a[k] != b[k]:
+      return -1 if a[k] < b[k] else 1
+  return 0
+
+
+@wp.func
+def _cmp_feat(a: _FlexFeat, b: _FlexFeat) -> int:
+  """Lexicographic comparison of canonical topological flex features."""
+  if a.kind != b.kind:
+    return -1 if a.kind < b.kind else 1
+  return _cmp_vec4i(a.v, b.v)
+
+
+@wp.func
+def _hash_feat(h: wp.uint64, feat: _FlexFeat) -> wp.uint64:
+  """Mixes a canonical topological feature into a 64-bit hash state."""
+  h = _hash_mix_u64(h, feat.kind)
+  for k in range(4):
+    h = _hash_mix_u64(h, feat.v[k])
+  return h
+
+
+@wp.func
+def _feat_pos_match(a: _FlexFeat, qa: wp.vec3, b: _FlexFeat, qb: wp.vec3, eps: float) -> bool:
+  """Returns True if witnesses match within scaled tolerance for non-vertex features."""
+  if a.kind == _FEAT_VERT or a.kind == _FEAT_INTERIOR:
+    return True
+  tol = wp.max(eps * wp.max(a.length, b.length), _MIN_FLEX_DEDUP_POS_TOL)
+  return wp.length_sq(qa - qb) <= tol * tol
+
+
+@wp.func
+def _classify_flex_feature(
   # Model:
-  ngeom: int,
-  nflex: int,
+  flex_dim: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_elem: wp.array[int],
+  flex_radius: wp.array[float],
+  flex_rod_is_box: wp.array[bool],
+  flex_rod_box_size: wp.array[wp.vec2],
+  # Data in:
+  flexvert_xpos_in: wp.array2d[wp.vec3],
   # In:
-  ncand: wp.array[int],
-  cand_geom: wp.array[wp.vec2i],
-  cand_flex: wp.array[wp.vec2i],
-  cand_pos: wp.array[wp.vec3],
-  cand_worldid: wp.array[int],
-  # Out:
-  key_out: wp.array[wp.int64],
-  val_out: wp.array[int],
-):
-  """Compute sort key for candidate grouping.
+  rod_box: wp.array2d[bool],
+  worldid: int,
+  flex_id: int,
+  elem_id: int,
+  analytic: bool,
+  sign: float,
+  dist: float,
+  pos: wp.vec3,
+  nrm: wp.vec3,
+  eps: float,
+) -> tuple[_FlexFeat, wp.vec3]:
+  """Reconstructs and classifies a flex witness point into its canonical topological feature."""
+  dim = flex_dim[flex_id]
+  # check per-element rod_box (set by _flex_rod_box in flex_collision) so capsules keep flex_radius
+  is_boxrod = False
+  if analytic and dim == 1 and flex_rod_is_box[flex_id]:
+    is_boxrod = rod_box[worldid, flex_elemadr[flex_id] + elem_id]
+  r = 0.0 if is_boxrod else flex_radius[flex_id]
+  q = pos + nrm * (sign * (r + 0.5 * dist))
 
-  Groups candidates by (worldid, flex_id, geom_id) in high bits and spatial projection in low bits.
-  """
-  i = wp.tid()
-  if i >= ncand[0]:
-    key_out[i] = wp.int64(9223372036854775807)  # (largest int64 value): sort unused entries to end
-    val_out[i] = i
-    return
+  nvert = dim + 1
+  vertadr = flex_vertadr[flex_id]
+  edata = flex_elemdataadr[flex_id] + elem_id * nvert
+  w = support.flex_elem_weights(
+    flex_dim, flex_vertadr, flex_elemdataadr, flex_elem, flexvert_xpos_in, flex_id, elem_id, q, worldid
+  )
+  s0 = flex_elem[edata]
+  s1 = flex_elem[edata + 1] if nvert > 1 else _INF_VERT
+  s2 = flex_elem[edata + 2] if nvert > 2 else _INF_VERT
+  s3 = flex_elem[edata + 3] if nvert > 3 else _INF_VERT
+  sv = _sort_vec4i(s0, s1, s2, s3)
 
-  worldid = cand_worldid[i]
-  flex_id = cand_flex[i][1]
-  geom_id = cand_geom[i][0]
-  flex1 = cand_flex[i][0]
+  b0 = w[0] > eps
+  b1 = nvert > 1 and w[1] > eps
+  b2 = nvert > 2 and w[2] > eps
+  b3 = nvert > 3 and w[3] > eps
+  cnt = int(b0) + int(b1) + int(b2) + int(b3)
+  av = _sort_vec4i(
+    s0 if b0 else _INF_VERT,
+    s1 if b1 else _INF_VERT,
+    s2 if b2 else _INF_VERT,
+    s3 if b3 else _INF_VERT,
+  )
+
+  out = _FlexFeat()
+  out.sv = sv
+  out.v = av
+  out.length = 0.0
+  if cnt == 1:
+    if is_boxrod:
+      out.kind = _FEAT_BOXROD
+      seg = wp.length(flexvert_xpos_in[worldid, vertadr + sv[0]] - flexvert_xpos_in[worldid, vertadr + sv[1]])
+      out.length = wp.max(seg, 2.0 * flex_rod_box_size[flex_id][0])
+    else:
+      out.kind = _FEAT_VERT
+  elif cnt == 2 and dim >= 2:
+    out.kind = _FEAT_EDGE
+    out.length = wp.length(flexvert_xpos_in[worldid, vertadr + av[0]] - flexvert_xpos_in[worldid, vertadr + av[1]])
+  elif cnt == 3 and dim == 3:
+    out.kind = _FEAT_FACE
+    p0 = flexvert_xpos_in[worldid, vertadr + av[0]]
+    p1 = flexvert_xpos_in[worldid, vertadr + av[1]]
+    p2 = flexvert_xpos_in[worldid, vertadr + av[2]]
+    out.length = wp.max(wp.length(p0 - p1), wp.max(wp.length(p1 - p2), wp.length(p2 - p0)))
+  else:
+    out.kind = _FEAT_INTERIOR
+    out.v = sv
+  return out, q
+
+
+@wp.func
+def _classify_candidate(
+  # Model:
+  opt_ccd_tolerance: wp.array[float],
+  geom_type: wp.array[int],
+  flex_dim: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_elem: wp.array[int],
+  flex_radius: wp.array[float],
+  flex_rod_is_box: wp.array[bool],
+  flex_rod_box_size: wp.array[wp.vec2],
+  # Data in:
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  # In:
+  rod_box: wp.array2d[bool],
+  worldid: int,
+  geom_id: int,
+  flex_pair: wp.vec2i,
+  elem_pair: wp.vec2i,
+  vert_pair: wp.vec2i,
+  dist: float,
+  pos: wp.vec3,
+  nrm: wp.vec3,
+) -> tuple[bool, _FlexFeat, wp.vec3, _FlexFeat, wp.vec3, wp.vec3, float, bool]:
+  """Classifies a narrowphase candidate into canonical flex feature descriptor(s)."""
+  f0 = _FlexFeat()
+  f1 = _FlexFeat()
+  f0.kind = _FEAT_INTERIOR
+  f1.kind = _FEAT_INTERIOR
+  q0 = wp.vec3(0.0, 0.0, 0.0)
+  q1 = wp.vec3(0.0, 0.0, 0.0)
+  eps = _ANALYTIC_FLEX_DEDUP_EPS
 
   if geom_id >= 0:
-    group = geom_id * nflex + flex_id
-  else:
-    f1 = wp.min(flex1, flex_id)
-    f2 = wp.max(flex1, flex_id)
-    group = ngeom * nflex + f1 * nflex + f2
+    if vert_pair[1] >= 0 or elem_pair[1] < 0:
+      return True, f0, q0, f1, q1, nrm, eps, True
+    fl0 = flex_pair[1]
+    gtype = geom_type[geom_id]
+    analytic = flex_dim[fl0] <= 2 and (
+      gtype == int(GeomType.SPHERE) or gtype == int(GeomType.CAPSULE) or gtype == int(GeomType.BOX)
+    )
+    if not analytic:
+      eps = wp.min(1e-2, 2.0 * wp.sqrt(opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]))
+    f0, q0 = _classify_flex_feature(
+      flex_dim,
+      flex_vertadr,
+      flex_elemadr,
+      flex_elemdataadr,
+      flex_elem,
+      flex_radius,
+      flex_rod_is_box,
+      flex_rod_box_size,
+      flexvert_xpos_in,
+      rod_box,
+      worldid,
+      fl0,
+      elem_pair[1],
+      analytic,
+      1.0,
+      dist,
+      pos,
+      nrm,
+      eps,
+    )
+    return f0.kind == _FEAT_INTERIOR, f0, q0, f1, q1, nrm, eps, analytic
 
-  group_id = worldid * (ngeom * nflex + nflex * nflex) + group
-  is_self = int(flex1 == flex_id) if geom_id < 0 else 0
-
-  group_key = (wp.int64(group_id) << wp.int64(1)) | wp.int64(is_self)
-
-  # Spatial projection key: project position onto diagonal vector u = (1, 1, 1) / sqrt(3).
-  # Clamped monotonic 1D integer mapping with 1 um resolution.
-  p = cand_pos[i]
-  s = (p[0] + p[1] + p[2]) * wp.static(1.0 / math.sqrt(3.0))
-  spatial_key = wp.clamp(wp.int64(s * 1000000.0) + wp.int64(100000000), wp.int64(0), wp.int64(2147483647))
-
-  key_out[i] = (group_key << wp.int64(32)) | spatial_key
-  val_out[i] = i
-
-
-@wp.func
-def _compare_candidate(
-  # In:
-  dist_i: float,
-  dist_j: float,
-  cand_idx_i: int,
-  cand_idx_j: int,
-) -> bool:
-  """Returns True if candidate i is dominated by (and should yield to) candidate j."""
-  if dist_j < dist_i:
-    return True
-  if dist_j == dist_i and cand_idx_j < cand_idx_i:
-    return True
-  return False
-
-
-@wp.func
-def _compare_candidate_canonical(
-  # In:
-  dist_i: float,
-  dist_j: float,
-  pos_i: wp.vec3,
-  pos_j: wp.vec3,
-  cand_idx_i: int,
-  cand_idx_j: int,
-  cand_nrm: wp.array[wp.vec3],
-  cand_flex: wp.array[wp.vec2i],
-  cand_elem: wp.array[wp.vec2i],
-  cand_vert: wp.array[wp.vec2i],
-) -> bool:
-  """Returns True if candidate i is dominated by j, breaking ties by candidate content."""
-  dist_key_i = sort.float_key(wp.cast(dist_i, wp.uint32))
-  dist_key_j = sort.float_key(wp.cast(dist_j, wp.uint32))
-  if dist_key_j != dist_key_i:
-    return dist_key_j < dist_key_i
-  # Break exact distance ties canonically by candidate content before raw atomic index.
-  c = _cmp_vec2i(cand_flex[cand_idx_j], cand_flex[cand_idx_i])
-  if c != 0:
-    return c < 0
-  c = _cmp_vec2i(cand_elem[cand_idx_j], cand_elem[cand_idx_i])
-  if c != 0:
-    return c < 0
-  c = _cmp_vec2i(cand_vert[cand_idx_j], cand_vert[cand_idx_i])
-  if c != 0:
-    return c < 0
-  c = _cmp_vec3f(pos_j, pos_i)
-  if c != 0:
-    return c < 0
-  c = _cmp_vec3f(cand_nrm[cand_idx_j], cand_nrm[cand_idx_i])
-  if c != 0:
-    return c < 0
-  return cand_idx_j < cand_idx_i
+  if elem_pair[0] < 0 or elem_pair[1] < 0 or vert_pair[0] >= 0 or vert_pair[1] >= 0:
+    return True, f0, q0, f1, q1, nrm, eps, True
+  fl0 = flex_pair[0]
+  fl1 = flex_pair[1]
+  # 1D:{1D,2D,3D} and 2D:2D use analytic colliders (degenerate CCD fallbacks keep this path)
+  analytic = (flex_dim[fl0] == 1 or flex_dim[fl1] == 1) or (flex_dim[fl0] == 2 and flex_dim[fl1] == 2)
+  if not analytic:
+    eps = wp.min(1e-2, 2.0 * wp.sqrt(opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]))
+  f0, q0 = _classify_flex_feature(
+    flex_dim,
+    flex_vertadr,
+    flex_elemadr,
+    flex_elemdataadr,
+    flex_elem,
+    flex_radius,
+    flex_rod_is_box,
+    flex_rod_box_size,
+    flexvert_xpos_in,
+    rod_box,
+    worldid,
+    fl0,
+    elem_pair[0],
+    analytic,
+    -1.0,
+    dist,
+    pos,
+    nrm,
+    eps,
+  )
+  f1, q1 = _classify_flex_feature(
+    flex_dim,
+    flex_vertadr,
+    flex_elemadr,
+    flex_elemdataadr,
+    flex_elem,
+    flex_radius,
+    flex_rod_is_box,
+    flex_rod_box_size,
+    flexvert_xpos_in,
+    rod_box,
+    worldid,
+    fl1,
+    elem_pair[1],
+    analytic,
+    1.0,
+    dist,
+    pos,
+    nrm,
+    eps,
+  )
+  if f0.kind == _FEAT_INTERIOR and f1.kind == _FEAT_INTERIOR:
+    return True, f0, q0, f1, q1, nrm, eps, analytic
+  if fl1 < fl0 or (fl0 == fl1 and _cmp_feat(f1, f0) < 0):
+    return False, f1, q1, f0, q0, -nrm, eps, analytic
+  return False, f0, q0, f1, q1, nrm, eps, analytic
 
 
-# Note: MuJoCo Warp uses proximity deduplication (1 mm threshold) only for 1D and 2D
-# flex-geom collisions and ContactType.PASSIVE flex pairs. Non-passive 3D flex-geom,
-# flex self-collision, and flex-flex collisions apply proximity deduplication before
-# Farthest Point Sampling (FPS) limited to MJ_MAXCONPAIR.
-# TODO(thowell): Figure out an FPS version that utilizes a configurable mj_maxconpair.
 @cache_kernel
-def _filter_flex_candidates_sorted(has_passive_flex: bool, canonical_ties: bool, enable_ipc: bool = False):
+def _compute_filter_key(has_vert_claim: bool):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
-    opt_integrator: int,
-    flex_passive: wp.array[int],
+    ngeom: int,
+    nflex: int,
+    opt_ccd_tolerance: wp.array[float],
+    geom_type: wp.array[int],
     flex_dim: wp.array[int],
-    flex_rigid: wp.array[bool],
+    flex_vertadr: wp.array[int],
+    flex_elemadr: wp.array[int],
+    flex_elemdataadr: wp.array[int],
+    flex_elem: wp.array[int],
+    flex_radius: wp.array[float],
+    flex_rod_is_box: wp.array[bool],
+    flex_rod_box_size: wp.array[wp.vec2],
+    # Data in:
+    flexvert_xpos_in: wp.array2d[wp.vec3],
     # In:
+    rod_box: wp.array2d[bool],
     ncand: wp.array[int],
-    epsilon: float,
-    sort_key: wp.array[wp.int64],
-    sort_val: wp.array[int],
     cand_dist: wp.array[float],
     cand_pos: wp.array[wp.vec3],
     cand_nrm: wp.array[wp.vec3],
+    cand_geom: wp.array[wp.vec2i],
     cand_flex: wp.array[wp.vec2i],
     cand_elem: wp.array[wp.vec2i],
     cand_vert: wp.array[wp.vec2i],
+    cand_worldid: wp.array[int],
+    vert_claim_win: wp.array[wp.uint64],
+    cand_claim_slot: wp.array[int],
     # Out:
-    cand_active_out: wp.array[int],
+    cand_elem_out: wp.array[wp.vec2i],
+    key_out: wp.array[wp.int64],
+    val_out: wp.array[int],
   ):
-    """Filter duplicate candidates using sorted order.
-
-    After sorting by group key, candidates in the same group are contiguous.
-    Each candidate only compares with neighbors sharing the same key, reducing
-    complexity from O(n^2) to O(n * k) where k is the average group size.
-    """
-    si = wp.tid()
-    ncand_limit = wp.min(ncand[0], cand_active_out.shape[0])
-    if si >= ncand_limit:
-      if si < cand_active_out.shape[0]:
-        cand_active_out[sort_val[si]] = 0
+    """Computes sort keys packing (worldid, group, is_self) above the canonical feature hash."""
+    i = wp.tid()
+    if i >= ncand[0]:
+      key_out[i] = wp.int64(9223372036854775807)  # sort unused entries to end
+      val_out[i] = i
       return
 
-    i = sort_val[si]
-    my_key = sort_key[si]
-    my_group = my_key >> wp.int64(32)
-    my_spatial = my_key & wp.int64(0x7FFFFFFF)
-    eps_key = wp.int64(wp.ceil(epsilon * 1000000.0)) + wp.int64(1)
-    pos_i = cand_pos[i]
-    dist_i = cand_dist[i]
-    eps2 = epsilon * epsilon
-    is_passive = opt_integrator == int(IntegratorType.DISCRETE) and wp.static(enable_ipc)
-    elem_i = wp.vec2i(-1, -1)
-    vert_i = wp.vec2i(-1, -1)
-    if wp.static(has_passive_flex):
-      is_passive = is_passive or _is_passive_flex_cand(
-        opt_integrator,
-        flex_passive,
-        flex_dim,
-        flex_rigid,
-        cand_flex,
-        i,
-      )
-    if is_passive:
-      elem_i = cand_elem[i]
-      vert_i = cand_vert[i]
+    elem_pair = cand_elem[i]
+    if wp.static(has_vert_claim):
+      slot = cand_claim_slot[i]
+      if slot >= 0:
+        elem_pair = wp.vec2i(-1, int(vert_claim_win[slot] & wp.uint64(0x1FFFFF)))
+        cand_elem_out[i] = elem_pair
 
-    keep = int(1)
-    # Compare with same-key neighbors (backward)
-    j = si - 1
-    while j >= 0:
-      key_j = sort_key[j]
-      if (key_j >> wp.int64(32)) != my_group:
-        break
-      spatial_j = key_j & wp.int64(0x7FFFFFFF)
-      if my_spatial - spatial_j >= eps_key:
-        break
+    worldid = cand_worldid[i]
+    flex_pair = cand_flex[i]
+    geom_id = cand_geom[i][0]
+    if geom_id >= 0:
+      group = geom_id * nflex + flex_pair[1]
+    else:
+      group = ngeom * nflex + wp.min(flex_pair[0], flex_pair[1]) * nflex + wp.max(flex_pair[0], flex_pair[1])
 
-      oj = sort_val[j]
-      if not is_passive or (cand_elem[oj] == elem_i and cand_vert[oj] == vert_i):
-        pos_j = cand_pos[oj]
-        diff = pos_i - pos_j
-        if wp.dot(diff, diff) < eps2:
-          if wp.static(canonical_ties):
-            if _compare_candidate_canonical(
-              dist_i, cand_dist[oj], pos_i, pos_j, i, oj, cand_nrm, cand_flex, cand_elem, cand_vert
-            ):
-              keep = 0
-              break
-          elif _compare_candidate(dist_i, cand_dist[oj], i, oj):
-            keep = 0
-            break
-      j -= 1
+    group_id = wp.int64(worldid) * wp.int64(ngeom * nflex + nflex * nflex) + wp.int64(group)
+    is_self = int(flex_pair[0] == flex_pair[1]) if geom_id < 0 else 0
+    group_key = (group_id << wp.int64(1)) | wp.int64(is_self)
 
-    # Compare with same-key neighbors (forward)
-    if keep == 1:
-      j = si + 1
-      while j < ncand_limit:
-        key_j = sort_key[j]
-        if (key_j >> wp.int64(32)) != my_group:
-          break
-        spatial_j = key_j & wp.int64(0x7FFFFFFF)
-        if spatial_j - my_spatial >= eps_key:
-          break
+    is_interior, f0, _q0, f1, _q1, _cmp_n, _eps, _analytic = _classify_candidate(
+      opt_ccd_tolerance,
+      geom_type,
+      flex_dim,
+      flex_vertadr,
+      flex_elemadr,
+      flex_elemdataadr,
+      flex_elem,
+      flex_radius,
+      flex_rod_is_box,
+      flex_rod_box_size,
+      flexvert_xpos_in,
+      rod_box,
+      worldid,
+      geom_id,
+      flex_pair,
+      elem_pair,
+      cand_vert[i],
+      cand_dist[i],
+      cand_pos[i],
+      cand_nrm[i],
+    )
+    if is_interior:
+      low = wp.int64(0x80000000)
+    else:
+      h = _hash_feat(wp.uint64(0), f0)
+      if geom_id < 0:
+        h = _hash_feat(h, f1)
+      low = wp.int64((h ^ (h >> wp.uint64(31))) & wp.uint64(0x7FFFFFFF))
 
-        oj = sort_val[j]
-        if not is_passive or (cand_elem[oj] == elem_i and cand_vert[oj] == vert_i):
-          pos_j = cand_pos[oj]
-          diff = pos_i - pos_j
-          if wp.dot(diff, diff) < eps2:
-            if wp.static(canonical_ties):
-              if _compare_candidate_canonical(
-                dist_i, cand_dist[oj], pos_i, pos_j, i, oj, cand_nrm, cand_flex, cand_elem, cand_vert
-              ):
-                keep = 0
-                break
-            elif _compare_candidate(dist_i, cand_dist[oj], i, oj):
-              keep = 0
-              break
-        j += 1
-
-    cand_active_out[i] = keep
+    key_out[i] = (group_key << wp.int64(32)) | low
+    val_out[i] = i
 
   return kernel
 
 
+@wp.kernel
+def _filter_flex_candidates_sorted(
+  # Model:
+  opt_ccd_tolerance: wp.array[float],
+  geom_type: wp.array[int],
+  geom_size: wp.array2d[wp.vec3],
+  flex_dim: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_elemadr: wp.array[int],
+  flex_elemdataadr: wp.array[int],
+  flex_elem: wp.array[int],
+  flex_radius: wp.array[float],
+  flex_rod_is_box: wp.array[bool],
+  flex_rod_box_size: wp.array[wp.vec2],
+  # Data in:
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  # In:
+  rod_box: wp.array2d[bool],
+  ncand: wp.array[int],
+  sort_key: wp.array[wp.int64],
+  sort_val: wp.array[int],
+  cand_dist: wp.array[float],
+  cand_pos: wp.array[wp.vec3],
+  cand_nrm: wp.array[wp.vec3],
+  cand_geom: wp.array[wp.vec2i],
+  cand_flex: wp.array[wp.vec2i],
+  cand_elem: wp.array[wp.vec2i],
+  cand_vert: wp.array[wp.vec2i],
+  cand_worldid: wp.array[int],
+  # Out:
+  cand_active_out: wp.array[int],
+):
+  """Deduplicates equivalent shared-feature contacts across equal sort-key runs."""
+  si = wp.tid()
+  ncand_limit = wp.min(ncand[0], cand_active_out.shape[0])
+  if si >= ncand_limit:
+    if si < cand_active_out.shape[0]:
+      cand_active_out[sort_val[si]] = 0
+    return
+
+  i = sort_val[si]
+  my_key = sort_key[si]
+  # interior contacts, plane vertex contacts, and singleton buckets need no comparison
+  if (my_key & wp.int64(0x80000000)) != wp.int64(0):
+    cand_active_out[i] = 1
+    return
+  has_prev = si > 0 and sort_key[si - 1] == my_key
+  has_next = si + 1 < ncand_limit and sort_key[si + 1] == my_key
+  if not has_prev and not has_next:
+    cand_active_out[i] = 1
+    return
+
+  worldid = cand_worldid[i]
+  geom_id = cand_geom[i][0]
+  is_elem_elem = geom_id < 0
+  flex_i = cand_flex[i]
+  elem_i = cand_elem[i]
+  dist_i = cand_dist[i]
+  pos_i = cand_pos[i]
+  _is_int_i, f0_i, q0_i, f1_i, q1_i, nrm_i, eps, analytic_i = _classify_candidate(
+    opt_ccd_tolerance,
+    geom_type,
+    flex_dim,
+    flex_vertadr,
+    flex_elemadr,
+    flex_elemdataadr,
+    flex_elem,
+    flex_radius,
+    flex_rod_is_box,
+    flex_rod_box_size,
+    flexvert_xpos_in,
+    rod_box,
+    worldid,
+    geom_id,
+    flex_i,
+    elem_i,
+    cand_vert[i],
+    dist_i,
+    pos_i,
+    cand_nrm[i],
+  )
+
+  # find contiguous equal-key run [run_start, run_end)
+  run_start = si
+  while run_start > 0 and sort_key[run_start - 1] == my_key:
+    run_start -= 1
+  run_end = si + 1
+  while run_end < ncand_limit and sort_key[run_end] == my_key:
+    run_end += 1
+
+  # sphere/capsule normals are arbitrary when the centerline coincides with the flex element
+  sphere_cap = False
+  degen_dist = 0.0
+  if not is_elem_elem:
+    fl0 = flex_i[1]
+    gtype = geom_type[geom_id]
+    if (
+      analytic_i
+      and (gtype == int(GeomType.SPHERE) or gtype == int(GeomType.CAPSULE))
+      and not (flex_dim[fl0] == 1 and flex_rod_is_box[fl0])
+    ):
+      sphere_cap = True
+      degen_dist = _MIN_FLEX_DEDUP_POS_TOL - geom_size[worldid % geom_size.shape[0], geom_id][0] - flex_radius[fl0]
+
+  ki = sort.float_key(wp.cast(dist_i, wp.uint32))
+  # require aligned normals (n_a' * n_b above threshold; wider only on non-analytic vertices)
+  pure_vert = f0_i.kind == _FEAT_VERT and (not is_elem_elem or f1_i.kind == _FEAT_VERT)
+  min_cos = _FLEX_DEDUP_VERT_NORMAL_COS if (pure_vert and not analytic_i) else _FLEX_DEDUP_NORMAL_COS
+  # single-pass all-pairs dominance is order-invariant (matches C); a dominated entry can still
+  # suppress a third neighbor outside the survivor's equivalence cone
+  keep = int(1)
+  for j in range(run_start, run_end):
+    if j == si:
+      continue
+    oj = sort_val[j]
+    flex_j = cand_flex[oj]
+    elem_j = cand_elem[oj]
+    if not is_elem_elem:
+      if elem_j[1] == elem_i[1]:
+        continue
+    elif (flex_j == flex_i and elem_j == elem_i) or (
+      flex_j[0] == flex_i[1] and flex_j[1] == flex_i[0] and elem_j[0] == elem_i[1] and elem_j[1] == elem_i[0]
+    ):
+      continue
+    dist_j = cand_dist[oj]
+    kj = sort.float_key(wp.cast(dist_j, wp.uint32))
+    if kj > ki:
+      continue
+    pos_j = cand_pos[oj]
+    _is_int_j, f0_j, q0_j, f1_j, q1_j, nrm_j, _eps_j, _analytic_j = _classify_candidate(
+      opt_ccd_tolerance,
+      geom_type,
+      flex_dim,
+      flex_vertadr,
+      flex_elemadr,
+      flex_elemdataadr,
+      flex_elem,
+      flex_radius,
+      flex_rod_is_box,
+      flex_rod_box_size,
+      flexvert_xpos_in,
+      rod_box,
+      worldid,
+      geom_id,
+      flex_j,
+      elem_j,
+      cand_vert[oj],
+      dist_j,
+      pos_j,
+      cand_nrm[oj],
+    )
+    if _cmp_feat(f0_i, f0_j) != 0 or (is_elem_elem and _cmp_feat(f1_i, f1_j) != 0):
+      continue
+    if not (sphere_cap and dist_j <= degen_dist and dist_i <= degen_dist) and wp.dot(nrm_i, nrm_j) <= min_cos:
+      continue
+    if not _feat_pos_match(f0_i, q0_i, f0_j, q0_j, eps) or (is_elem_elem and not _feat_pos_match(f1_i, q1_i, f1_j, q1_j, eps)):
+      continue
+    cmp = -1 if kj < ki else _cmp_vec4i(f0_j.sv, f0_i.sv)
+    if cmp == 0 and is_elem_elem:
+      cmp = _cmp_vec4i(f1_j.sv, f1_i.sv)
+    if cmp == 0:
+      cmp = _cmp_vec3f(pos_j, pos_i)
+    if cmp == 0:
+      cmp = _cmp_vec3f(nrm_j, nrm_i)
+    if cmp < 0 or (cmp == 0 and oj < i):
+      keep = 0
+      break
+
+  cand_active_out[i] = keep
+
+
 @cache_kernel
-def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_ipc: bool = False):
+def _write_filtered_contacts(
+  warn_overflow: int,
+  enable_ipc: bool,
+  has_cylinder_geom: bool,
+  has_ellipsoid_geom: bool,
+):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
-    opt_integrator: int,
     opt_fricmix: int,
     opt_solmix: int,
     body_weldid: wp.array[int],
@@ -3185,6 +4265,7 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
     geom_priority: wp.array[int],
     geom_solref: wp.array2d[wp.vec2],
     geom_solimp: wp.array2d[vec5],
+    geom_size: wp.array2d[wp.vec3],
     geom_friction: wp.array2d[wp.vec3],
     geom_margin: wp.array2d[float],
     geom_gap: wp.array2d[float],
@@ -3195,10 +4276,10 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
     flex_friction: wp.array[wp.vec3],
     flex_margin: wp.array[float],
     flex_gap: wp.array[float],
-    flex_passive: wp.array[int],
     flex_dim: wp.array[int],
-    flex_rigid: wp.array[bool],
     # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
     naconmax_in: int,
     # In:
     ncand: wp.array[int],
@@ -3329,7 +4410,21 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
 
     contact_dist_out[id_] = cand_dist[i]
     contact_pos_out[id_] = cand_pos[i]
-    contact_frame_out[id_] = make_frame(cand_nrm[i])
+    nrm = cand_nrm[i]
+    if wp.static(has_cylinder_geom or has_ellipsoid_geom):
+      if geomid >= 0 and flex_dim[cand_flex[i][1]] == 2:
+        gtype = geom_type[geomid]
+        if (wp.static(has_cylinder_geom) and gtype == int(GeomType.CYLINDER)) or (
+          wp.static(has_ellipsoid_geom) and gtype == int(GeomType.ELLIPSOID)
+        ):
+          gpos = geom_xpos_in[worldid, geomid]
+          grot = quat_to_mat(geom_xquat_in[worldid, geomid])
+          gsize = geom_size[worldid % geom_size.shape[0], geomid]
+          if wp.static(has_cylinder_geom) and gtype == int(GeomType.CYLINDER):
+            nrm = _fix_cylinder_normal(gpos, grot, gsize, cand_pos[i], nrm)
+          elif wp.static(has_ellipsoid_geom):
+            nrm = _fix_ellipsoid_normal(gpos, grot, gsize, cand_pos[i], nrm)
+    contact_frame_out[id_] = make_frame(nrm)
     contact_includemargin_out[id_] = margin
     contact_friction_out[id_] = friction
     contact_solref_out[id_] = solref
@@ -3345,17 +4440,7 @@ def _write_filtered_contacts(warn_overflow: int, has_passive_flex: bool, enable_
     # this contact's dims, and the Jacobian kernels skip -1 entries)
     for k in range(contact_efc_address_out.shape[1]):
       contact_efc_address_out[id_, k] = -1
-    is_passive = False
-    if wp.static(has_passive_flex):
-      is_passive = (cand_dist[i] < margin) and _is_passive_flex_cand(
-        opt_integrator,
-        flex_passive,
-        flex_dim,
-        flex_rigid,
-        cand_flex,
-        i,
-      )
-    contact_type_out[id_] = int(ContactType.PASSIVE) if is_passive else int(ContactType.CONSTRAINT)
+    contact_type_out[id_] = int(ContactType.CONSTRAINT)
     contact_geomcollisionid_out[id_] = 0
 
   return kernel
@@ -3440,11 +4525,16 @@ def _tie_break_fps_canonical(
   curr_idx: int,
   sel_idx: int,
   cand_pos: wp.array[wp.vec3],
+  cand_nrm: wp.array[wp.vec3],
+  cand_flex: wp.array[wp.vec2i],
   cand_elem: wp.array[wp.vec2i],
   cand_vert: wp.array[wp.vec2i],
 ) -> bool:
   if sel_idx < 0:
     return True
+  c = _cmp_vec2i(cand_flex[curr_idx], cand_flex[sel_idx])
+  if c != 0:
+    return c < 0
   c = _cmp_vec2i(cand_elem[curr_idx], cand_elem[sel_idx])
   if c != 0:
     return c < 0
@@ -3452,6 +4542,9 @@ def _tie_break_fps_canonical(
   if c != 0:
     return c < 0
   c = _cmp_vec3f(cand_pos[curr_idx], cand_pos[sel_idx])
+  if c != 0:
+    return c < 0
+  c = _cmp_vec3f(cand_nrm[curr_idx], cand_nrm[sel_idx])
   if c != 0:
     return c < 0
   return curr_idx < sel_idx
@@ -3473,9 +4566,11 @@ class _FpsPick:
 class _FpsPickCanonical:
   dist: float
   cidx: int
+  flex: wp.vec2i
   elem: wp.vec2i
   vert: wp.vec2i
   pos: wp.vec3
+  nrm: wp.vec3
 
 
 @wp.func
@@ -3495,6 +4590,8 @@ def _fps_pick_canonical(
   dist: float,
   cidx: int,
   cand_pos: wp.array[wp.vec3],
+  cand_nrm: wp.array[wp.vec3],
+  cand_flex: wp.array[wp.vec2i],
   cand_elem: wp.array[wp.vec2i],
   cand_vert: wp.array[wp.vec2i],
 ) -> _FpsPickCanonical:
@@ -3502,9 +4599,11 @@ def _fps_pick_canonical(
   pick.dist = dist
   pick.cidx = cidx
   if cidx >= 0:
+    pick.flex = cand_flex[cidx]
     pick.elem = cand_elem[cidx]
     pick.vert = cand_vert[cidx]
     pick.pos = cand_pos[cidx]
+    pick.nrm = cand_nrm[cidx]
   return pick
 
 
@@ -3551,6 +4650,9 @@ def _fps_pick_max_canonical(a: _FpsPickCanonical, b: _FpsPickCanonical) -> _FpsP
     return a
   if b.dist > a.dist:
     return b
+  c = _cmp_vec2i(a.flex, b.flex)
+  if c != 0:
+    return a if c < 0 else b
   c = _cmp_vec2i(a.elem, b.elem)
   if c != 0:
     return a if c < 0 else b
@@ -3560,17 +4662,30 @@ def _fps_pick_max_canonical(a: _FpsPickCanonical, b: _FpsPickCanonical) -> _FpsP
   c = _cmp_vec3f(a.pos, b.pos)
   if c != 0:
     return a if c < 0 else b
+  c = _cmp_vec3f(a.nrm, b.nrm)
+  if c != 0:
+    return a if c < 0 else b
   return a if a.cidx < b.cidx else b
 
 
+@wp.func
+def _flex_reducible(
+  # Model:
+  flex_interp: wp.array[int],
+  flex_rigid: wp.array[bool],
+  # In:
+  f: int,
+) -> bool:
+  """Returns whether flex f has few DOFs (rigid or interpolated), matching C flexReducible."""
+  return flex_rigid[f] or flex_interp[f] != 0
+
+
 @cache_kernel
-def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
+def _parallel_fps(canonical_ties: bool):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
-    opt_integrator: int,
-    flex_passive: wp.array[int],
-    flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
     flex_rigid: wp.array[bool],
     # In:
     flex_group_bounds_in: wp.array[wp.vec2i],
@@ -3580,6 +4695,7 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
     sort_val: wp.array[int],
     cand_dist: wp.array[float],
     cand_pos: wp.array[wp.vec3],
+    cand_nrm: wp.array[wp.vec3],
     cand_geom: wp.array[wp.vec2i],
     cand_flex: wp.array[wp.vec2i],
     cand_elem: wp.array[wp.vec2i],
@@ -3602,19 +4718,16 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
     g_start = bounds[0]
     g_end = bounds[1]
 
-    # skip FPS capping for 1D/2D flex-geom groups and passive flex groups
+    # skip FPS capping unless the flex (or both flexes for flex-flex) is reducible
+    # (matches C flexReducible)
     first_cand = sort_val[g_start]
-    if cand_geom[first_cand][0] >= 0 and flex_dim[cand_flex[first_cand][1]] < 3:
-      return
-    if wp.static(has_passive_flex):
-      if _is_passive_flex_cand(
-        opt_integrator,
-        flex_passive,
-        flex_dim,
-        flex_rigid,
-        cand_flex,
-        first_cand,
-      ):
+    f1 = cand_flex[first_cand][1]
+    if cand_geom[first_cand][0] >= 0:
+      if not _flex_reducible(flex_interp, flex_rigid, f1):
+        return
+    else:
+      f0 = cand_flex[first_cand][0]
+      if not (_flex_reducible(flex_interp, flex_rigid, f0) and _flex_reducible(flex_interp, flex_rigid, f1)):
         return
 
     nthread = wp.block_dim()
@@ -3645,7 +4758,7 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
             seed = c_idx
           elif d_val == min_d:
             if wp.static(canonical_ties):
-              if _tie_break_fps_canonical(c_idx, seed, cand_pos, cand_elem, cand_vert):
+              if _tie_break_fps_canonical(c_idx, seed, cand_pos, cand_nrm, cand_flex, cand_elem, cand_vert):
                 seed = c_idx
             elif _tie_break_fps(c_idx, seed, cand_elem, cand_vert):
               seed = c_idx
@@ -3662,7 +4775,7 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
           seed = c_idx
         elif d_val == min_d:
           if wp.static(canonical_ties):
-            if _tie_break_fps_canonical(c_idx, seed, cand_pos, cand_elem, cand_vert):
+            if _tie_break_fps_canonical(c_idx, seed, cand_pos, cand_nrm, cand_flex, cand_elem, cand_vert):
               seed = c_idx
           elif _tie_break_fps(c_idx, seed, cand_elem, cand_vert):
             seed = c_idx
@@ -3674,7 +4787,7 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
     if wp.static(canonical_ties):
       sel = wp.tile_reduce(
         _fps_pick_max_canonical,
-        wp.tile(_fps_pick_canonical(-min_d, seed, cand_pos, cand_elem, cand_vert)),
+        wp.tile(_fps_pick_canonical(-min_d, seed, cand_pos, cand_nrm, cand_flex, cand_elem, cand_vert)),
       )[0].cidx
     else:
       sel = wp.tile_reduce(_fps_pick_max, wp.tile(_fps_pick(-min_d, seed, cand_elem, cand_vert)))[0].cidx
@@ -3697,7 +4810,7 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
               best = c_idx
             elif md == max_d:
               if wp.static(canonical_ties):
-                if _tie_break_fps_canonical(c_idx, best, cand_pos, cand_elem, cand_vert):
+                if _tie_break_fps_canonical(c_idx, best, cand_pos, cand_nrm, cand_flex, cand_elem, cand_vert):
                   best = c_idx
               elif _tie_break_fps(c_idx, best, cand_elem, cand_vert):
                 best = c_idx
@@ -3719,7 +4832,7 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
                 best = c_idx
               elif md == max_d:
                 if wp.static(canonical_ties):
-                  if _tie_break_fps_canonical(c_idx, best, cand_pos, cand_elem, cand_vert):
+                  if _tie_break_fps_canonical(c_idx, best, cand_pos, cand_nrm, cand_flex, cand_elem, cand_vert):
                     best = c_idx
                 elif _tie_break_fps(c_idx, best, cand_elem, cand_vert):
                   best = c_idx
@@ -3727,7 +4840,7 @@ def _parallel_fps(has_passive_flex: bool, canonical_ties: bool):
       if wp.static(canonical_ties):
         pick = wp.tile_reduce(
           _fps_pick_max_canonical,
-          wp.tile(_fps_pick_canonical(max_d, best, cand_pos, cand_elem, cand_vert)),
+          wp.tile(_fps_pick_canonical(max_d, best, cand_pos, cand_nrm, cand_flex, cand_elem, cand_vert)),
         )[0]
       else:
         pick = wp.tile_reduce(_fps_pick_max, wp.tile(_fps_pick(max_d, best, cand_elem, cand_vert)))[0]
@@ -3802,8 +4915,8 @@ class FlexWorkspace:
   epa_vert: wp.array
   epa_vert_index: wp.array
   epa_face: wp.array
-  epa_pr: wp.array
-  epa_norm2: wp.array
+  epa_face_normal: wp.array
+  epa_face_dist: wp.array
   epa_horizon: wp.array
 
   # Optional FPS & CCD buffers
@@ -3837,8 +4950,8 @@ def _flex_grid(nthread: int) -> tuple[int, int]:
 
 def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
   epa_iterations = m.opt.ccd_iterations
-  has_elem_geom = m.flex_geom_id.size > 0
-  has_bvh_collide = m.has_flex_selfcollide or m.has_flex_flex_collide
+  has_elem_geom = m.flex_geom_id.size > 0 and m.has_flex_elem_geom_contact
+  has_bvh_collide = m.has_flex_selfcollide or (m.has_flex_flex_collide and m.has_flex_flex_contact)
   # cylinder : triangle uses the general convex collider (MuJoCo C mjc_ConvexElem)
   cylinder_elem = m.has_cylinder_geom and m.has_2d_flex
   needs_nccd = has_elem_geom and (m.nmesh > 0 or m.has_ellipsoid_geom or cylinder_elem or m.has_1d_flex or m.has_3d_flex)
@@ -3849,10 +4962,10 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
   nccd = wp.zeros(1, dtype=int) if needs_nccd else None
 
   # only 1D box rods need per-element rod box buffers
-  rod_shape = (d.nworld, m.nflexelem) if (has_elem_geom and m.has_flex_rod_box) else (1, 1)
+  rod_shape = (d.nworld, m.nflexelem) if ((has_elem_geom or has_bvh_collide) and m.has_flex_rod_box) else (1, 1)
 
-  has_geom_fps = m.has_3d_flex and (m.flex_plane_id.size > 0 or has_elem_geom)
-  has_sap_fps = has_bvh_collide
+  has_geom_fps = m.has_reducible_flex and m.has_flex_geom_contact
+  has_sap_fps = m.has_reducible_flex_pair
   has_fps = has_geom_fps or has_sap_fps
   if has_fps:
     nmax_geom_groups = d.nworld * m.ngeom * m.nflex if has_geom_fps else 0
@@ -3886,30 +4999,28 @@ def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
     flex_group_bounds=flex_group_bounds,
     flex_fps_min_dist=flex_fps_min_dist,
     flex_num_groups=flex_num_groups,
-    rod_box=wp.empty(rod_shape, dtype=bool),
+    rod_box=wp.zeros(rod_shape, dtype=bool),
     rod_box_pos=wp.empty(rod_shape, dtype=wp.vec3),
     rod_box_mat=wp.empty(rod_shape, dtype=wp.mat33),
     rod_box_size=wp.empty(rod_shape, dtype=wp.vec3),
     epa_vert=wp.empty(shape=(capacity, 10 + 2 * epa_iterations), dtype=wp.vec3),
     epa_vert_index=wp.empty(shape=(capacity, 10 + 2 * epa_iterations), dtype=int),
     epa_face=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=int),
-    epa_pr=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3),
-    epa_norm2=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
-    epa_horizon=wp.empty(shape=(capacity, MJ_MAX_EPAHORIZON), dtype=int),
+    epa_face_normal=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=wp.vec3),
+    epa_face_dist=wp.empty(shape=(capacity, 6 + MJ_MAX_EPAFACES * epa_iterations), dtype=float),
+    epa_horizon=wp.empty(shape=(capacity, epa_horizon_size(epa_iterations)), dtype=int),
     nccd=nccd,
     nthread=nthread,
   )
 
 
-def _run_filter_flex_fps(m: Model, ws: FlexWorkspace, has_passive_flex: bool, canonical_ties: bool):
+def _run_filter_flex_fps(m: Model, ws: FlexWorkspace, canonical_ties: bool):
   """Applies Far Point Sampling to limit contact points per group to MJ_MAXCONPAIR in parallel."""
   wp.launch_tiled(
-    _parallel_fps(has_passive_flex, canonical_ties),
+    _parallel_fps(canonical_ties),
     dim=ws.flex_group_bounds.shape[0],
     inputs=[
-      m.opt.integrator,
-      m.flex_passive,
-      m.flex_dim,
+      m.flex_interp,
       m.flex_rigid,
       ws.flex_group_bounds,
       ws.flex_num_groups,
@@ -3918,6 +5029,7 @@ def _run_filter_flex_fps(m: Model, ws: FlexWorkspace, has_passive_flex: bool, ca
       ws.filter_val,
       ws.dist,
       ws.pos,
+      ws.nrm,
       ws.geom,
       ws.flex,
       ws.elem,
@@ -3935,22 +5047,44 @@ def _filter_and_write_contacts_body(
   m: Model,
   d: Data,
   ws: FlexWorkspace,
-  enable_fps: bool = False,
+  enable_fps: bool,
+  has_vert_claim: bool,
+  claim_win: wp.array,
+  claim_slot: wp.array,
 ):
   """Deduplicates candidates, optionally applies FPS filtering, and writes contacts to d.contact."""
   wp.launch(
-    _compute_filter_key,
+    _compute_filter_key(has_vert_claim),
     dim=d.naconmax,
     inputs=[
       m.ngeom,
       m.nflex,
+      m.opt.ccd_tolerance,
+      m.geom_type,
+      m.flex_dim,
+      m.flex_vertadr,
+      m.flex_elemadr,
+      m.flex_elemdataadr,
+      m.flex_elem,
+      m.flex_radius,
+      m.flex_rod_is_box,
+      m.flex_rod_box_size,
+      d.flexvert_xpos,
+      ws.rod_box,
       ws.ncand,
+      ws.dist,
+      ws.pos,
+      ws.nrm,
       ws.geom,
       ws.flex,
-      ws.pos,
+      ws.elem,
+      ws.vert,
       ws.worldid,
+      claim_win,
+      claim_slot,
     ],
     outputs=[
+      ws.elem,
       ws.filter_key,
       ws.filter_val,
     ],
@@ -3959,26 +5093,35 @@ def _filter_and_write_contacts_body(
   wp.utils.radix_sort_pairs(ws.filter_key, ws.filter_val, d.naconmax)
 
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
-  has_passive_flex = bool(m.opt.integrator == IntegratorType.DISCRETE and m.has_flex_passive and not enable_ipc)
   canonical_ties = bool(m.opt.deterministic & DeterminismType.CONTACTS)
   wp.launch(
-    _filter_flex_candidates_sorted(has_passive_flex, canonical_ties, enable_ipc),
+    _filter_flex_candidates_sorted,
     dim=d.naconmax,
     inputs=[
-      m.opt.integrator,
-      m.flex_passive,
+      m.opt.ccd_tolerance,
+      m.geom_type,
+      m.geom_size,
       m.flex_dim,
-      m.flex_rigid,
+      m.flex_vertadr,
+      m.flex_elemadr,
+      m.flex_elemdataadr,
+      m.flex_elem,
+      m.flex_radius,
+      m.flex_rod_is_box,
+      m.flex_rod_box_size,
+      d.flexvert_xpos,
+      ws.rod_box,
       ws.ncand,
-      _FLEX_CONTACT_DEDUP_TOLERANCE,
       ws.filter_key,
       ws.filter_val,
       ws.dist,
       ws.pos,
       ws.nrm,
+      ws.geom,
       ws.flex,
       ws.elem,
       ws.vert,
+      ws.worldid,
     ],
     outputs=[ws.cand_active],
   )
@@ -4006,17 +5149,15 @@ def _filter_and_write_contacts_body(
         on_true=_run_filter_flex_fps,
         m=m,
         ws=ws,
-        has_passive_flex=has_passive_flex,
         canonical_ties=canonical_ties,
       )
     else:
-      _run_filter_flex_fps(m, ws, has_passive_flex, canonical_ties)
+      _run_filter_flex_fps(m, ws, canonical_ties)
 
   wp.launch(
-    _write_filtered_contacts(int(m.opt.warn_overflow), has_passive_flex, enable_ipc),
+    _write_filtered_contacts(int(m.opt.warn_overflow), enable_ipc, bool(m.has_cylinder_geom), bool(m.has_ellipsoid_geom)),
     dim=d.naconmax,
     inputs=[
-      m.opt.integrator,
       m.opt.fricmix,
       m.opt.solmix,
       m.body_weldid,
@@ -4027,6 +5168,7 @@ def _filter_and_write_contacts_body(
       m.geom_priority,
       m.geom_solref,
       m.geom_solimp,
+      m.geom_size,
       m.geom_friction,
       m.geom_margin,
       m.geom_gap,
@@ -4037,9 +5179,9 @@ def _filter_and_write_contacts_body(
       m.flex_friction,
       m.flex_margin,
       m.flex_gap,
-      m.flex_passive,
       m.flex_dim,
-      m.flex_rigid,
+      d.geom_xpos,
+      d.geom_xquat,
       d.naconmax,
       ws.ncand,
       ws.dist,
@@ -4081,12 +5223,35 @@ def _filter_and_write_contacts(
   d: Data,
   ws: FlexWorkspace,
   enable_fps: bool = False,
+  has_vert_claim: bool = False,
+  vert_claim_win: wp.array | None = None,
+  cand_claim_slot: wp.array | None = None,
 ):
   """Deduplicates candidates, optionally applies FPS filtering, and writes contacts to d.contact."""
-  if _can_capture_if(m, ws.ncand, requires_sort=True):
-    wp.capture_if(ws.ncand, on_true=_filter_and_write_contacts_body, m=m, d=d, ws=ws, enable_fps=enable_fps)
+  claim_win = vert_claim_win if vert_claim_win is not None else wp.empty(1, dtype=wp.uint64)
+  claim_slot = cand_claim_slot if cand_claim_slot is not None else wp.empty(1, dtype=int)
+  if _can_capture_if(m, ws.ncand):
+    wp.capture_if(
+      ws.ncand,
+      on_true=_filter_and_write_contacts_body,
+      m=m,
+      d=d,
+      ws=ws,
+      enable_fps=enable_fps,
+      has_vert_claim=has_vert_claim,
+      claim_win=claim_win,
+      claim_slot=claim_slot,
+    )
   else:
-    _filter_and_write_contacts_body(m, d, ws, enable_fps=enable_fps)
+    _filter_and_write_contacts_body(
+      m,
+      d,
+      ws,
+      enable_fps=enable_fps,
+      has_vert_claim=has_vert_claim,
+      claim_win=claim_win,
+      claim_slot=claim_slot,
+    )
 
 
 def _detect_plane_flex_candidates(
@@ -4170,54 +5335,21 @@ def _detect_elem_geom_candidates(
   m: Model,
   d: Data,
   ws: FlexWorkspace,
+  claim_mask: int,
+  vert_claim_key: wp.array,
+  vert_claim_win: wp.array,
+  cand_claim_slot: wp.array,
 ):
   """Detect candidates between 1D/2D/3D flex elements and geoms."""
   if m.flex_geom_id.size == 0:
     return
   epa_iterations = m.opt.ccd_iterations
-  if m.has_flex_rod_box:
-    wp.launch(
-      _flex_rod_box,
-      dim=(d.nworld, m.nflexelem),
-      inputs=[
-        m.qpos0,
-        m.jnt_qposadr,
-        m.flex_dim,
-        m.flex_vertadr,
-        m.flex_elemadr,
-        m.flex_elemnum,
-        m.flex_elemdataadr,
-        m.flex_plasticadr,
-        m.flex_vertbodyid,
-        m.flex_elem,
-        m.flex_elemflexid,
-        m.flex_rod_is_box,
-        m.flex_rod_root_clamped,
-        m.flex_rod_tail_clamped,
-        m.flex_rod_box_size,
-        m.flex_rod_edgeadr,
-        m.flex_rod_edgenum,
-        m.flex_rodedge_vert,
-        m.flex_rodedge_jnt,
-        m.flex_elem_rodedge,
-        d.qpos,
-        d.plastic,
-        d.xquat,
-        d.flexvert_xpos,
-        d.flex_rod_frame0_loc,
-        d.flex_rod_frame0_ref,
-        d.flex_rod_tail_loc,
-      ],
-      outputs=[ws.rod_box, ws.rod_box_pos, ws.rod_box_mat, ws.rod_box_size],
-    )
 
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
   block_dim, max_blocks = _flex_grid(ws.nthread) if ws.nthread else (None, 0)
   wp.launch(
     _flex_narrowphase_elem_detect(
       int(m.opt.warn_overflow),
-      bool(m.has_cylinder_geom),
-      bool(m.has_ellipsoid_geom),
       m.nmesh > 0,
       bool(m.has_1d_flex),
       bool(m.has_2d_flex),
@@ -4263,11 +5395,13 @@ def _detect_elem_geom_candidates(
       m.mesh_vertnum,
       m.mesh_graphadr,
       m.mesh_hullvertadr,
+      m.mesh_extrema,
       m.mesh_vert,
       m.mesh_graph,
       m.mesh_hullblk,
       m.mesh_hulledge_vert,
       m.mesh_hulledge_id,
+      m.mesh_polynum,
       m.mesh_polyadr,
       m.mesh_polynormal,
       m.mesh_polyvertadr,
@@ -4292,16 +5426,20 @@ def _detect_elem_geom_candidates(
       ws.epa_vert,
       ws.epa_vert_index,
       ws.epa_face,
-      ws.epa_pr,
-      ws.epa_norm2,
+      ws.epa_face_normal,
+      ws.epa_face_dist,
       ws.epa_horizon,
       ws.nccd,
       epa_iterations,
       d.naconmax,
       ws.nthread or 1,
+      claim_mask,
     ],
     outputs=[
       d.overflow,
+      vert_claim_key,
+      vert_claim_win,
+      cand_claim_slot,
       ws.dist,
       ws.pos,
       ws.nrm,
@@ -4362,47 +5500,40 @@ def _run_flex_narrowphase(
   epa_iterations = m.opt.ccd_iterations
   nthread = ws.nthread or d.naconmax
   block_dim, max_blocks = _flex_grid(ws.nthread) if ws.nthread else (None, 0)
+  has_1d_2d = bool(m.has_1d_flex and m.has_2d_flex)
+  has_1d_3d = bool(m.has_1d_flex and m.has_3d_flex)
   wp.launch(
-    _flex_narrowphase(int(m.opt.warn_overflow), ws.nthread > 0),
+    _flex_narrowphase(
+      int(m.opt.warn_overflow), ws.nthread > 0, has_1d_2d, has_1d_3d, bool(m.has_flex_rod_box), bool(m.has_2d_flex)
+    ),
     dim=d.naconmax,
     max_blocks=max_blocks,
     block_dim=block_dim,
     inputs=[
       m.opt.ccd_tolerance,
-      m.qpos0,
-      m.jnt_qposadr,
       m.flex_margin,
       m.flex_gap,
       m.flex_activelayers,
       m.flex_dim,
       m.flex_vertadr,
+      m.flex_edgeadr,
       m.flex_elemadr,
-      m.flex_elemnum,
       m.flex_elemdataadr,
-      m.flex_plasticadr,
+      m.flex_elemedgeadr,
       m.flex_vertbodyid,
+      m.flex_edgeflap,
       m.flex_elem,
+      m.flex_elemedge,
       m.flex_elemlayer,
       m.flex_radius,
       m.flex_elemflexid,
-      m.flex_rod_is_box,
-      m.flex_rod_root_clamped,
-      m.flex_rod_tail_clamped,
-      m.flex_rod_box_size,
-      m.flex_rod_edgeadr,
-      m.flex_rod_edgenum,
-      m.flex_rodedge_vert,
-      m.flex_rodedge_jnt,
-      m.flex_elem_rodedge,
-      d.qpos,
-      d.plastic,
-      d.xquat,
       d.flexvert_xpos,
       d.naccdmax,
       d.ncollision,
-      d.flex_rod_frame0_loc,
-      d.flex_rod_frame0_ref,
-      d.flex_rod_tail_loc,
+      ws.rod_box,
+      ws.rod_box_pos,
+      ws.rod_box_mat,
+      ws.rod_box_size,
       d.naconmax,
       m.opt.ccd_iterations,
       epa_iterations,
@@ -4416,8 +5547,8 @@ def _run_flex_narrowphase(
       ws.epa_vert,
       ws.epa_vert_index,
       ws.epa_face,
-      ws.epa_pr,
-      ws.epa_norm2,
+      ws.epa_face_normal,
+      ws.epa_face_dist,
       ws.epa_horizon,
       ws.dist,
       ws.pos,
@@ -4448,11 +5579,41 @@ def _flex_geom_collision(
   # Plane collisions (flex vertices vs infinite planes)
   _detect_plane_flex_candidates(m, d, ws)
 
-  # 1D cable, 2D cloth, and 3D softbody element collisions (elements vs rigid geoms)
-  _detect_elem_geom_candidates(m, d, ws)
+  # Allocate transient 2D vertex-claim hash table inline to avoid overflowing ws before sorting.
+  use_vert_claim = bool(
+    m.has_flex_elem_geom_contact
+    and m.has_2d_flex
+    and m.flex_geom_id.size > 0
+    and not (m.flex_geom_id.size == 1 and (m.has_cylinder_geom or m.has_ellipsoid_geom))
+  )
+  vert_claim_win = None
+  cand_claim_slot = None
+  if m.has_flex_elem_geom_contact and m.flex_geom_id.size > 0:
+    if use_vert_claim:
+      claim_size = 1 << max(4, (2 * max(1, d.naconmax) - 1).bit_length())
+      claim_mask = claim_size - 1
+      vert_claim_key = wp.full(claim_size, 0xFFFFFFFFFFFFFFFF, dtype=wp.uint64)
+      vert_claim_win = wp.full(claim_size, 0xFFFFFFFFFFFFFFFF, dtype=wp.uint64)
+      cand_claim_slot = wp.full(d.naconmax, -1, dtype=int)
+    else:
+      claim_mask = 0
+      vert_claim_key = wp.empty(1, dtype=wp.uint64)
+      vert_claim_win = wp.empty(1, dtype=wp.uint64)
+      cand_claim_slot = wp.empty(1, dtype=int)
+
+    # 1D cable, 2D cloth, and 3D softbody element collisions (elements vs rigid geoms)
+    _detect_elem_geom_candidates(m, d, ws, claim_mask, vert_claim_key, vert_claim_win, cand_claim_slot)
 
   # Contact writing pass
-  _filter_and_write_contacts(m, d, ws, enable_fps=m.has_3d_flex)
+  _filter_and_write_contacts(
+    m,
+    d,
+    ws,
+    enable_fps=m.has_reducible_flex,
+    has_vert_claim=use_vert_claim,
+    vert_claim_win=vert_claim_win,
+    cand_claim_slot=cand_claim_slot,
+  )
 
 
 def _flex_bvh_collision(
@@ -4467,7 +5628,7 @@ def _flex_bvh_collision(
   """Detect and write flex self or flex-flex collision contacts (broadphase and narrowphase)."""
   if is_self and not m.has_flex_selfcollide:
     return
-  if not is_self and not m.has_flex_flex_collide:
+  if not is_self and not (m.has_flex_flex_collide and m.has_flex_flex_contact):
     return
   if bool(m.opt.enableflags & EnableBit.IPC) and not (m.has_1d_flex or m.has_3d_flex):
     return
@@ -4501,10 +5662,13 @@ def _flex_bvh_collision(
       m.flex_gap,
       m.flex_selfcollide,
       m.flex_dim,
+      m.flex_interp,
+      m.flex_cagevertadr,
       m.flex_vertadr,
       m.flex_elemadr,
       m.flex_elemdataadr,
       m.flex_vertbodyid,
+      m.flex_vertnode,
       m.flex_elem,
       m.flex_radius,
       m.flex_bvhadr,
@@ -4540,7 +5704,7 @@ def _flex_bvh_collision(
   else:
     _run_flex_narrowphase(m, d, ctx, ws, workspace_verts)
 
-  _filter_and_write_contacts(m, d, ws, enable_fps=True)
+  _filter_and_write_contacts(m, d, ws, enable_fps=m.has_reducible_flex_pair)
 
 
 @event_scope
@@ -4555,15 +5719,63 @@ def flex_collision(m: Model, d: Data, ctx, enable_sat: bool | None = None):
   # Update dynamic flex object bounding boxes
   flex_broadphase_aabb(m, d)
 
+  if not (m.has_flex_geom_contact or m.has_flex_selfcollide or m.has_flex_flex_contact):
+    return
+
   ws = _allocate_flex_workspace(m, d)
 
-  # Flex-Geom Collision (Primitive and CCD)
-  _flex_geom_collision(m, d, ws)
+  if m.has_flex_rod_box and (
+    (m.flex_geom_id.size > 0 and m.has_flex_elem_geom_contact)
+    or m.has_flex_selfcollide
+    or (m.has_flex_flex_collide and m.has_flex_flex_contact)
+  ):
+    wp.launch(
+      _flex_rod_box,
+      dim=(d.nworld, m.nflexelem),
+      inputs=[
+        m.qpos0,
+        m.jnt_qposadr,
+        m.flex_dim,
+        m.flex_vertadr,
+        m.flex_elemadr,
+        m.flex_elemnum,
+        m.flex_elemdataadr,
+        m.flex_plasticadr,
+        m.flex_vertbodyid,
+        m.flex_elem,
+        m.flex_elemflexid,
+        m.flex_rod_is_box,
+        m.flex_rod_root_clamped,
+        m.flex_rod_tail_clamped,
+        m.flex_rod_box_size,
+        m.flex_rod_edgeadr,
+        m.flex_rod_edgenum,
+        m.flex_rodedge_vert,
+        m.flex_rodedge_jnt,
+        m.flex_elem_rodedge,
+        d.qpos,
+        d.plastic,
+        d.xquat,
+        d.flexvert_xpos,
+        d.flex_rod_frame0_loc,
+        d.flex_rod_frame0_ref,
+        d.flex_rod_tail_loc,
+      ],
+      outputs=[ws.rod_box, ws.rod_box_pos, ws.rod_box_mat, ws.rod_box_size],
+    )
+
+  # Flex-geom collision (primitive and CCD)
+  if m.has_flex_geom_contact:
+    _flex_geom_collision(m, d, ws)
 
   # Refit the flex BVHs once for self and flex-flex collision
   enable_ipc = bool(m.opt.enableflags & EnableBit.IPC)
   has_non_ipc_flex = not enable_ipc or m.has_1d_flex or m.has_3d_flex
-  if m.nbvhdynamic == 0 or not (m.has_flex_selfcollide or m.has_flex_flex_collide) or not has_non_ipc_flex:
+  if (
+    m.nbvhdynamic == 0
+    or not (m.has_flex_selfcollide or (m.has_flex_flex_collide and m.has_flex_flex_contact))
+    or not has_non_ipc_flex
+  ):
     return
   bvh_bounds = _flex_bvh_update(m, d)
 

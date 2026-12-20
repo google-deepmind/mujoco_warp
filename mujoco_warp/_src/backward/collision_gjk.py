@@ -61,8 +61,8 @@ def ccd_probe(
   vert: wp.array[wp.vec3],
   vert_index: wp.array[int],
   face: wp.array[int],
-  face_pr: wp.array[wp.vec3],
-  face_norm2: wp.array[float],
+  face_normal: wp.array[wp.vec3],
+  face_dist: wp.array[float],
   horizon: wp.array[int],
   worldid: int,
   # Data out:
@@ -70,7 +70,7 @@ def ccd_probe(
 ):
   """Recover the forward simplex or EPA face without recording the iterative search."""
   needs_epa, dist, ncontact, x1, x2, result, geom1, geom2 = collision_gjk.gjk_phase(
-    tolerance, cutoff, gjk_iterations, geom1, geom2, geomtype1, geomtype2, x_1, x_2
+    tolerance, cutoff, gjk_iterations, geom1, geom2, geomtype1, geomtype2, x_1, x_2, True
   )
   if not needs_epa:
     tag = wp.where(result.dim > 0, TAG_GJK_FEATURE, TAG_NONE)
@@ -86,10 +86,11 @@ def ccd_probe(
     vert,
     vert_index,
     face,
-    face_pr,
-    face_norm2,
+    face_normal,
+    face_dist,
     horizon,
     False,
+    True,
     worldid,
     overflow_out,
   )

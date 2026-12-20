@@ -162,6 +162,44 @@ def _capsule_box_miss_replay(
 class CollisionAdjointTest(parameterized.TestCase):
   """Contact distance, position and frame gradients match native geometry."""
 
+  def _check_contact_qpos_fd(self, mjm, d, actual, qpos, worlds, addresses, positions, frames, distances, msg=""):
+    """Compare analytical contact pose qpos gradients against central FD of mj_forward."""
+    for world in range(d.nworld):
+      native = mujoco.MjData(mjm)
+      native.qpos[:] = qpos[world]
+      mujoco.mj_forward(mjm, native)
+      ids = np.flatnonzero(worlds == world)
+      points = d.contact.pos.numpy()[ids]
+
+      def contacts():
+        self.assertEqual(native.ncon, len(ids), msg=msg)
+        order = np.argmin(np.linalg.norm(points[:, None] - native.contact.pos[None], axis=-1), axis=1)
+        self.assertLen(set(order), len(ids))
+        return [native.contact[index] for index in order]
+
+      for cid, contact in zip(ids, contacts()):
+        np.testing.assert_allclose(d.contact.pos.numpy()[cid], contact.pos, rtol=1e-5, atol=1e-5, err_msg=msg)
+        np.testing.assert_allclose(d.contact.dist.numpy()[cid], contact.dist, rtol=1e-5, atol=1e-5, err_msg=msg)
+        np.testing.assert_allclose(d.contact.frame.numpy()[cid], contact.frame.reshape(3, 3), rtol=1e-5, atol=1e-5, err_msg=msg)
+      for direction in np.eye(mjm.nv):
+        values, positions_fd = [], []
+        for sign in (-1, 1):
+          position = qpos[world].astype(float)
+          mujoco.mj_integratePos(mjm, position, direction, sign * 1e-6)
+          positions_fd.append(position)
+          native.qpos[:] = position
+          mujoco.mj_forward(mjm, native)
+          values.append(
+            sum(
+              float(distances[world, addresses[cid]]) * contact.dist
+              + positions[cid] @ contact.pos
+              + np.sum(frames[cid] * contact.frame.reshape(3, 3))
+              for cid, contact in zip(ids, contacts())
+            )
+          )
+        tangent = (positions_fd[1] - positions_fd[0]) / 2e-6
+        np.testing.assert_allclose(actual[world] @ tangent, (values[1] - values[0]) / 2e-6, rtol=2e-4, atol=2e-5, err_msg=msg)
+
   def setUp(self):
     super().setUp()
     saved_rules = diff.RULES.copy()
@@ -399,43 +437,7 @@ class CollisionAdjointTest(parameterized.TestCase):
     bc.adj_efc_pos = wp.array(distances)
     collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
     actual = bc.res_qpos.numpy() - 0.25
-    for world in range(nworld):
-      native = mujoco.MjData(mjm)
-      native.qpos[:] = qpos[world]
-      mujoco.mj_forward(mjm, native)
-      ids = np.flatnonzero(worlds == world)
-      points = d.contact.pos.numpy()[ids]
-
-      def contacts():
-        self.assertEqual(native.ncon, len(ids), msg=name)
-        order = np.argmin(np.linalg.norm(points[:, None] - native.contact.pos[None], axis=-1), axis=1)
-        self.assertLen(set(order), len(ids))
-        return [native.contact[index] for index in order]
-
-      for cid, contact in zip(ids, contacts()):
-        np.testing.assert_allclose(d.contact.pos.numpy()[cid], contact.pos, rtol=1e-5, atol=1e-5, err_msg=name)
-        np.testing.assert_allclose(d.contact.dist.numpy()[cid], contact.dist, rtol=1e-5, atol=1e-5, err_msg=name)
-        np.testing.assert_allclose(
-          d.contact.frame.numpy()[cid], contact.frame.reshape(3, 3), rtol=1e-5, atol=1e-5, err_msg=name
-        )
-      for direction in np.eye(mjm.nv):
-        values, positions_fd = [], []
-        for sign in (-1, 1):
-          position = qpos[world].astype(float)
-          mujoco.mj_integratePos(mjm, position, direction, sign * 1e-6)
-          positions_fd.append(position)
-          native.qpos[:] = position
-          mujoco.mj_forward(mjm, native)
-          values.append(
-            sum(
-              float(distances[world, addresses[cid]]) * contact.dist
-              + positions[cid] @ contact.pos
-              + np.sum(frames[cid] * contact.frame.reshape(3, 3))
-              for cid, contact in zip(ids, contacts())
-            )
-          )
-        tangent = (positions_fd[1] - positions_fd[0]) / 2e-6
-        np.testing.assert_allclose(actual[world] @ tangent, (values[1] - values[0]) / 2e-6, rtol=2e-4, atol=2e-5, err_msg=name)
+    self._check_contact_qpos_fd(mjm, d, actual, qpos, worlds, addresses, positions, frames, distances, msg=name)
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
     np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
@@ -443,6 +445,60 @@ class CollisionAdjointTest(parameterized.TestCase):
     with self.assertRaisesRegex(NotImplementedError, "geom_size"), wp.Tape():
       mjw.step(m, d, out)
     np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
+
+  def test_multi_pair_contact_geometry(self):
+    """Models with multiple primitive pair types compile and match finite differences."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton" iterations="100" tolerance="1e-12"><flag nativeccd="disable"/></option>
+        <default>
+          <geom condim="1"/>
+        </default>
+        <worldbody>
+          <geom type="plane" size="5 5 .1"/>
+          <body pos="-.6 0 .18">
+            <freejoint/>
+            <geom type="sphere" size=".2" mass="1"/>
+          </body>
+          <body pos=".05 0 .14" euler="8 -6 12">
+            <freejoint/>
+            <geom type="box" size=".16 .14 .15" mass="1"/>
+          </body>
+          <body pos=".7 0 .13" euler="75 10 15">
+            <freejoint/>
+            <geom type="capsule" size=".12 .22" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=16,
+      njmax=32,
+    )
+    d.contact.dist.fill_(wp.inf)
+    d.contact.pos.fill_(wp.vec3(wp.inf))
+    d.contact.frame.fill_(wp.mat33(wp.inf))
+    mjw.forward(m, d)
+    count = int(d.nacon.numpy()[0])
+    self.assertGreaterEqual(count, 3)
+    bc = io_bwd.create_context(m, d)
+    io_bwd.reset(m, bc)
+    worlds = d.contact.worldid.numpy()[:count]
+    addresses = d.contact.efc_address.numpy()[:count, 0]
+    pos_seed = np.zeros(d.contact.pos.shape + (3,), np.float32)
+    frame_seed = np.zeros(d.contact.frame.shape + (3, 3), np.float32)
+    dist_seed = np.zeros(d.efc.pos.shape, np.float32)
+    pos_seed[:count] = np.linspace(-0.2, 0.3, 3 * count, dtype=np.float32).reshape(count, 3)
+    frame_seed[:count] = np.linspace(0.1, -0.25, 9 * count, dtype=np.float32).reshape(count, 3, 3)
+    for cid in range(count):
+      dist_seed[0, addresses[cid]] = 0.5 + 0.1 * cid
+    bc.adj_cdof.zero_()
+    bc.adj_subtree_com.zero_()
+    bc.adj_contact_pos = wp.array(pos_seed, dtype=wp.vec3)
+    bc.adj_contact_frame = wp.array(frame_seed, dtype=wp.mat33)
+    bc.adj_efc_pos = wp.array(dist_seed)
+    collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
+    self._check_contact_qpos_fd(mjm, d, bc.res_qpos.numpy(), d.qpos.numpy(), worlds, addresses, pos_seed, frame_seed, dist_seed)
 
   @parameterized.parameters("unsupported_pair", "nativeccd")
   def test_collision_support(self, case):

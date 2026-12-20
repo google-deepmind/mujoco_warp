@@ -49,11 +49,13 @@ class Recording:
     states: values to populate during the call
     kernel_callbacks: map each required kernel to a callback for its first launch
     save_outputs: finish populating each value after the forward succeeds
+    auxiliary_inputs: arrays read only to compute outputs outside the backward rule
   """
 
   states: Sequence[object]
   kernel_callbacks: Callable[[Any], dict[wp.Kernel, Callable]] | None = None
   save_outputs: Callable[[Any], None] | None = None
+  auxiliary_inputs: tuple[wp.array, ...] = ()
 
 
 class _ScratchTape(wp.Tape):
@@ -462,6 +464,9 @@ def _wrap(fn: Callable) -> Callable:
     if rule.record is not None and (recording is None or len(recording.states) != 1):
       raise ValueError(f"Recording '{name}' on a tape requires exactly one saved value.")
 
+    if foreign and recording is not None and recording.auxiliary_inputs:
+      foreign = [(label, a) for label, a in foreign if a not in recording.auxiliary_inputs]
+
     for arr in promote:
       if not arr.requires_grad:
         arr.requires_grad = True
@@ -516,6 +521,3 @@ def differentiable(namespace: dict[str, object]) -> None:
   for name, obj in list(namespace.items()):
     if inspect.isfunction(obj) and not name.startswith("_"):
       namespace[name] = _wrap(obj)
-
-  # Import the decorated backward functions after their public signatures are known.
-  from mujoco_warp._src import backward  # noqa: F401, PLC0415

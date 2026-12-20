@@ -28,6 +28,7 @@ import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
 from mujoco_warp._src import forward
+from mujoco_warp._src import island
 from mujoco_warp._src import smooth
 from mujoco_warp._src.backward import forward as forward_bwd
 from mujoco_warp._src.backward.types import BackwardFields
@@ -147,6 +148,52 @@ class ForwardTest(parameterized.TestCase):
     np.testing.assert_array_equal(integration.qacc_step.numpy(), expected.numpy())
     if nworld == 2:
       self.assertFalse(np.allclose(*expected.numpy()))
+
+  @parameterized.parameters(1, 2)
+  def test_euler_zero_damping_replay(self, nworld):
+    """A taped Euler step keeps the correct matrix when a replay skips the damping solve."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".05" integrator="Euler"/>
+        <worldbody><body><joint type="slide"/><geom size=".1" mass="1"/></body></worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"dof_damping": nworld},
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    velocity = np.array([[0.6], [-0.3]], np.float32)[:nworld]
+    d.qvel.assign(velocity)
+    d.qfrc_applied.fill_(2.0)
+    m.dof_damping.requires_grad = True
+    out.qvel.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    seed = wp.ones_like(out.qvel)
+
+    def replay():
+      mjw.step(m, d, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    replay()
+    with wp.ScopedCapture() as capture:
+      replay()
+    for scale in (0.0, 1.0, 0.0):
+      damping = scale * np.array([[3.0], [1.5]], np.float32)[:nworld]
+      m.dof_damping.assign(damping)
+      wp.capture_launch(capture.graph)
+      dt = mjm.opt.timestep
+      gain = 1.0 / (1.0 + dt * damping)
+      expected = (velocity + dt * 2.0) * gain
+      np.testing.assert_allclose(out.qvel.numpy(), expected, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(d.qvel.grad.numpy(), gain, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(m.dof_damping.grad.numpy(), -dt * gain * expected, rtol=1e-5, atol=1e-5)
+      if nworld == 2:
+        self.assertFalse(np.allclose(*out.qvel.numpy()))
 
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
   def test_compact_diagonal(self, nworld, integrator):
@@ -515,7 +562,7 @@ class ForwardTest(parameterized.TestCase):
       called.append((model, data))
 
     # Install the callback after fixed model metadata has been cached.
-    self.assertEmpty(forward_bwd._step_supported(m, d, out))
+    self.assertEmpty(forward_bwd.step_supported(m, d, out))
     m.callback.contactfilter = contactfilter
     if case == "active":
       with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, "contactfilter"):
@@ -590,6 +637,49 @@ class ForwardTest(parameterized.TestCase):
       native.qvel[:], native.ctrl[:] = d.qvel.numpy()[0], d.ctrl.numpy()[0]
       mujoco.mj_step(mjm, native)
       np.testing.assert_allclose(out.qvel.numpy()[0], native.qvel, rtol=1e-5, atol=1e-5)
+
+  @parameterized.parameters(1, 2)
+  def test_fwd_kinematics(self, nworld):
+    """Standalone fwd_kinematics promotes only kinematics fields and matches mj_jacSite."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint axis="0 0 1"/>
+            <geom size=".1"/>
+            <body pos=".3 0 0">
+              <joint axis="0 1 0"/>
+              <geom size=".05"/>
+              <site pos=".2 .1 .3"/>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    q = np.array([[0.4, -0.6], [-0.3, 0.7]], dtype=np.float32)[:nworld]
+    d.qpos.assign(q)
+    d.site_xpos.fill_(wp.vec3(wp.inf))
+    with wp.Tape() as tape:
+      mjw.fwd_kinematics(m, d)
+    for a in (d.qvel, d.qfrc_applied, d.xfrc_applied):
+      self.assertIsNone(a.grad)
+    seed = np.array([[0.6, -0.4, 0.3], [0.2, 0.1, -0.7]], dtype=np.float32)[:nworld]
+    tape.backward(grads={d.site_xpos: wp.array(seed[:, None], dtype=wp.vec3)})
+    actual = d.qpos.grad.numpy()
+    for w in range(nworld):
+      mjd.qpos[:] = q[w]
+      mujoco.mj_forward(mjm, mjd)
+      jac = np.zeros((3, m.nv))
+      mujoco.mj_jacSite(mjm, mjd, jac, None, 0)
+      np.testing.assert_allclose(actual[w], seed[w] @ jac, rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*actual))
+    np.testing.assert_array_equal(d.site_xpos.grad.numpy(), 0)
 
   def test_public_api(self):
     self.assertIs(mjw.step.__wrapped__, forward.step)
@@ -735,6 +825,130 @@ class ForwardTest(parameterized.TestCase):
 
 
 class StateTest(parameterized.TestCase):
+  def test_empty_model(self):
+    """Empty (nv=0, nq=0, ngeom=0) models differentiate without error."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody/>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=2, nconmax=0, njmax=0)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward()
+
+  def test_sparse_islands(self):
+    """Sparse island-ordered models with mixed constrained and free worlds match FD."""
+    nv = island.MIN_NV + 2
+    nconmax, njmax = nv * 2, nv * 6
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".01" jacobian="sparse"/>
+        <worldbody>
+          <geom type="plane" size="20 20 .1"/>
+          <replicate count="{nv}" offset=".3 0 0">
+            <body pos="0 0 .095">
+              <joint type="slide" damping=".2"/>
+              <geom size=".1"/>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=nconmax,
+      njmax=njmax,
+    )
+    qpos = np.zeros((2, m.nq), dtype=np.float32)
+    qpos[1] = 1.0  # world 1 is above the plane (nefc == 0)
+    d.qpos.assign(qpos)
+    d.qvel.fill_(-0.2)
+    out = mjw.make_data(mjm, nworld=2, nconmax=nconmax, njmax=njmax)
+    out.qvel.fill_(wp.inf)
+    out.nefc.fill_(-1)
+    seed = np.linspace(-0.5, 0.7, m.nv, dtype=np.float32)[None] * np.array([[1.0], [-1.5]], dtype=np.float32)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    self.assertTrue(m.is_sparse)
+    self.assertTrue(out.island_order)
+    self.assertGreater(int(out.nefc.numpy()[0]), 0)
+    self.assertEqual(int(out.nefc.numpy()[1]), 0)
+    for w in range(2):
+      for dof in (0, nv // 2, nv - 1):
+        vals = []
+        for sign in (-1, 1):
+          mujoco.mj_resetData(mjm, mjd)
+          mjd.qpos[:], mjd.qvel[:] = qpos[w], -0.2
+          mjd.qpos[dof] += sign * 1e-6
+          mujoco.mj_step(mjm, mjd)
+          vals.append(seed[w] @ mjd.qvel)
+        np.testing.assert_allclose(d.qpos.grad.numpy()[w, dof], (vals[1] - vals[0]) / 2e-6, rtol=2e-4, atol=2e-4)
+
+  @parameterized.parameters("contact", "constraint", "gravity")
+  def test_disable_flags(self, mode):
+    """Step backward respects disabled contacts, constraints, and gravity."""
+    flag = {
+      "contact": mjw.DisableBit.CONTACT,
+      "constraint": mjw.DisableBit.CONSTRAINT,
+      "gravity": mjw.DisableBit.GRAVITY,
+    }[mode]
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".01"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .1"/>
+          <body pos="0 0 .09">
+            <joint type="slide" limited="true" range="-.05 .1" stiffness="2" damping=".3"/>
+            <geom size=".1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=4,
+      njmax=8,
+    )
+    m.opt.disableflags |= int(flag)
+    mjm.opt.disableflags = int(m.opt.disableflags)
+    d.qpos.assign(np.array([[-0.06], [0.02]], dtype=np.float32))
+    d.qvel.assign(np.array([[-0.2], [0.3]], dtype=np.float32))
+    out = mjw.make_data(mjm, nworld=2, nconmax=4, njmax=8)
+    out.qvel.fill_(wp.inf)
+    seed = np.array([[1.0], [-0.5]], dtype=np.float32)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    _, step = next(diff.recorded_states(tape))
+    if mode == "constraint":
+      self.assertIsNone(step.context.solver_ctx)
+    if mode in ("contact", "constraint"):
+      self.assertIsNone(step.context.adj_contact_pos)
+      self.assertIsNone(step.context.collision_ctx)
+    self.assertFalse(np.allclose(*out.qvel.numpy()))
+    self.assertFalse(np.allclose(*d.qvel.grad.numpy()))
+    qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
+    for w in range(2):
+      for is_vel, actual in ((False, d.qpos.grad.numpy()[w, 0]), (True, d.qvel.grad.numpy()[w, 0])):
+        vals = []
+        for sign in (-1, 1):
+          mujoco.mj_resetData(mjm, mjd)
+          mjd.qpos[0], mjd.qvel[0] = qpos[w, 0], qvel[w, 0]
+          if is_vel:
+            mjd.qvel[0] += sign * 1e-6
+          else:
+            mjd.qpos[0] += sign * 1e-6
+          mujoco.mj_step(mjm, mjd)
+          vals.append(seed[w, 0] * mjd.qvel[0])
+        np.testing.assert_allclose(actual, (vals[1] - vals[0]) / 2e-6, rtol=1e-4, atol=1e-4)
+
   @parameterized.parameters(1, 2)
   def test_step_out_of_place_disabled_sensors(self, nworld):
     """Disabled sensors retain the input measurement while history still advances."""
@@ -1112,6 +1326,76 @@ class StateTest(parameterized.TestCase):
     np.testing.assert_allclose(d.qpos.grad.numpy(), seed, atol=1e-6)
     if nworld == 2:
       self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+  def test_cross_step_buffer_reuse(self):
+    """Reject reusing or overlapping earlier recorded states on the same tape."""
+    mjm, _, m, d0 = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".01"/>
+        <worldbody>
+          <body>
+            <joint name="j" axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 .2 0 0" size=".02"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=2,
+      nconmax=0,
+      njmax=0,
+    )
+    d1, d2, d3 = [mjw.make_data(mjm, nworld=2, nconmax=0, njmax=0) for _ in range(3)]
+    storage = wp.full((4, 1), 0.3, dtype=float)
+    d0.qpos = storage[2:4]
+    d0.qvel.fill_(0.2)
+    initial_qpos = d0.qpos.numpy().copy()
+
+    # A failed step does not protect its buffers on the same tape.
+    with wp.Tape() as tape:
+      with self.assertRaisesRegex(NotImplementedError, "separate d_out"):
+        mjw.step(m, d0)
+      self.assertEmpty(tape.launches)
+
+      mjw.step(m, d0, d1)
+      d1_qpos = d1.qpos.numpy().copy()
+      # Ping-pong, output reuse, strided overlap, and overwriting an earlier ctrl all fail.
+      for src, dst in (
+        (d1, d0),
+        (d2, d1),
+        (d1, dataclasses.replace(d2, qpos=storage[::2])),
+        (d1, dataclasses.replace(d2, ctrl=d0.ctrl)),
+      ):
+        with self.assertRaisesRegex(ValueError, "preserve earlier states"):
+          mjw.step(m, src, dst)
+      self.assertLen(tape.launches, 1)
+      np.testing.assert_array_equal(d0.qpos.numpy(), initial_qpos)
+      np.testing.assert_array_equal(d1.qpos.numpy(), d1_qpos)
+
+      # Distinct output succeeds; aliasing an earlier intermediate buffer fails.
+      mjw.step(m, d1, d2)
+      with self.assertRaisesRegex(ValueError, "preserve earlier states"):
+        mjw.step(m, d2, dataclasses.replace(d3, cvel=d1.cvel))
+      self.assertLen(tape.launches, 2)
+
+    # Resetting the tape allows reusing the same buffers, and a held ctrl may be shared.
+    tape.reset()
+    held = dataclasses.replace(d2, ctrl=d0.ctrl)
+    mid = dataclasses.replace(d1, ctrl=d0.ctrl)
+    with tape:
+      mjw.step(m, d0, mid)
+      mjw.fwd_kinematics(m, mid)
+      mjw.step(m, mid, held)
+    self.assertLen(tape.launches, 3)
+
+    # Overwriting a state recorded by an earlier fwd_kinematics also fails.
+    with wp.Tape():
+      mjw.fwd_kinematics(m, d0)
+      with self.assertRaisesRegex(ValueError, "preserve earlier states"):
+        mjw.step(m, d1, d0)
 
   @parameterized.parameters(1, 2)
   def test_shared_input(self, nworld):

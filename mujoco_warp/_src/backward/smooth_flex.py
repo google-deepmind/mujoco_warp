@@ -55,8 +55,6 @@ def model_reasons(m: Model) -> tuple[str, ...]:
     reasons.append("flex dimensions other than 2 and 3")
   if m.has_flex_snh:
     reasons.append("stable Neo-Hookean elasticity (requires the discrete integrator)")
-  if m.has_flex_passive:
-    reasons.append("passive flex contact (requires the discrete integrator)")
   return tuple(reasons)
 
 
@@ -386,6 +384,57 @@ def _bend_edge(
   return projection, strain + damping * rate
 
 
+@wp.func
+def _triangle_product(matrix: wp.array[float], offset: int, projection: wp.vec3, strain: wp.vec3) -> float:
+  """Contract a symmetric triangle stiffness matrix stored by its upper triangle."""
+  a, b, c = matrix[offset], matrix[offset + 1], matrix[offset + 2]
+  d, e, g = matrix[offset + 3], matrix[offset + 4], matrix[offset + 5]
+  return wp.dot(projection, wp.mat33(a, b, c, b, d, e, c, e, g) * strain)
+
+
+@wp.func
+def _bend_triangle(
+  # Model:
+  flex_edge: wp.array[wp.vec2i],
+  flex_edgeflap: wp.array[wp.vec2i],
+  flex_bending: wp.array[float],
+  # In:
+  w: int,
+  vertadr: int,
+  edgeadr: int,
+  vertices: wp.vec3i,
+  edges: wp.vec3i,
+  base: int,
+  offset: int,
+  spring: bool,
+  damping: float,
+  vert_pos: wp.array2d[wp.vec3],
+  xvel: wp.array2d[wp.vec3],
+  xlam: wp.array2d[wp.vec3],
+) -> float:
+  """Both mesh and cage triangles use CR1 bending with one rest angle per edge."""
+  projection, strain = wp.vec3(), wp.vec3()
+  for k in range(3):
+    edge = edges[k]
+    value, delta = _bend_edge(
+      w,
+      vertadr,
+      flex_edge[edgeadr + edge],
+      flex_edgeflap[edgeadr + edge],
+      vertices[k],
+      flex_bending[base + edge],
+      spring,
+      damping,
+      vert_pos,
+      xvel,
+      xlam,
+    )
+    projection[k] = value
+    strain[k] = delta
+
+  return _triangle_product(flex_bending, offset, projection, strain)
+
+
 @wp.kernel
 def _bend_contract(
   # Model:
@@ -427,30 +476,111 @@ def _bend_contract(
   elemadr = flex_elemdataadr[f] + 3 * local
   eedgeadr = flex_elemedgeadr[f] + 3 * local
   edgeadr, vertadr = flex_edgeadr[f], flex_vertadr[f]
-  projection, strain = wp.vec3(), wp.vec3()
-  for k in range(3):
-    edge = flex_elemedge[eedgeadr + k]
-    value, delta = _bend_edge(
-      w,
-      vertadr,
-      flex_edge[edgeadr + edge],
-      flex_edgeflap[edgeadr + edge],
-      flex_elem[elemadr + k],
-      flex_bending[base + edge],
+  vertices = wp.vec3i(flex_elem[elemadr], flex_elem[elemadr + 1], flex_elem[elemadr + 2])
+  edges = wp.vec3i(flex_elemedge[eedgeadr], flex_elemedge[eedgeadr + 1], flex_elemedge[eedgeadr + 2])
+  offset = base + flex_edgenum[f] + wp.static(SHELL_BEND_SIZE) * local
+  phi_out[w, elemid] = _bend_triangle(
+    flex_edge,
+    flex_edgeflap,
+    flex_bending,
+    w,
+    vertadr,
+    edgeadr,
+    vertices,
+    edges,
+    base,
+    offset,
+    spring,
+    damping,
+    vert_pos,
+    xvel,
+    xlam,
+  )
+
+
+@wp.kernel
+def _cage_contract(
+  # Model:
+  opt_timestep: wp.array[float],
+  opt_disableflags: int,
+  flex_nodeadr: wp.array[int],
+  flex_stiffnessadr: wp.array[int],
+  flex_bendingadr: wp.array[int],
+  flex_nodebodyid: wp.array[int],
+  flex_stiffness: wp.array[float],
+  flex_bending: wp.array[float],
+  flex_damping: wp.array[float],
+  flex_edgeequality: wp.array[int],
+  flex_rigid: wp.array[bool],
+  flex_cageelemadr: wp.array[int],
+  flex_cageedgeadr: wp.array[int],
+  flex_cageedgenum: wp.array[int],
+  flex_cageelem: wp.array[wp.vec3i],
+  flex_cageelemedge: wp.array[wp.vec3i],
+  flex_cageedge: wp.array[wp.vec2i],
+  flex_cageedgeflap: wp.array[wp.vec2i],
+  flex_cageedgelen0: wp.array[float],
+  flex_cageelemflexid: wp.array[int],
+  # In:
+  positions: wp.array2d[wp.vec3],
+  velocities: wp.array2d[wp.vec3],
+  adjoints: wp.array2d[wp.vec3],
+  # Out:
+  phi_out: wp.array2d[float],
+):
+  """Contract shell stretching and bending on the coarse mesh used by the forward pass."""
+  world, triangle = wp.tid()
+  f = flex_cageelemflexid[triangle]
+  if f < 0 or flex_rigid[f]:
+    return
+  local = triangle - flex_cageelemadr[f]
+  vertices, edges = flex_cageelem[triangle], flex_cageelemedge[triangle]
+  nodeadr, edgeadr = flex_nodeadr[f], flex_cageedgeadr[f]
+  spring = not (opt_disableflags & DisableBit.SPRING)
+  damping = flex_damping[f] if not (opt_disableflags & DisableBit.DAMPER) else 0.0
+  value = float(0.0)
+  base = flex_stiffnessadr[f]
+  if base >= 0 and flex_edgeequality[f] != 3 and flex_nodebodyid[nodeadr + vertices[0]] >= 0:
+    offset = base + 21 * local
+    if flex_stiffness[offset] != 0.0:
+      dt = opt_timestep[world % opt_timestep.shape[0]]
+      endpoints = passive.stretch_edge_endpoints(2)
+      strain, projection = wp.vec3(), wp.vec3()
+      for k in range(3):
+        i, j = nodeadr + vertices[endpoints[k, 0]], nodeadr + vertices[endpoints[k, 1]]
+        delta = positions[world, i] - positions[world, j]
+        length = wp.length(delta)
+        extension = float(0.0)
+        if spring:
+          reference = flex_cageedgelen0[edgeadr + edges[k]]
+          extension = length * length - reference * reference
+        if dt > 0.0 and length > MJ_MINVAL:
+          dl = dt * wp.dot(delta, velocities[world, i] - velocities[world, j]) / length
+          extension += dl * (2.0 * length - dl) * (damping / dt)
+        strain[k] = extension
+        projection[k] = wp.dot(delta, adjoints[world, i] - adjoints[world, j])
+      value = _triangle_product(flex_stiffness, offset, projection, strain)
+  bend = flex_bendingadr[f]
+  if bend >= 0:
+    bend_offset = bend + flex_cageedgenum[f] + wp.static(SHELL_BEND_SIZE) * local
+    value += _bend_triangle(
+      flex_cageedge,
+      flex_cageedgeflap,
+      flex_bending,
+      world,
+      nodeadr,
+      edgeadr,
+      vertices,
+      edges,
+      bend,
+      bend_offset,
       spring,
       damping,
-      vert_pos,
-      xvel,
-      xlam,
+      positions,
+      velocities,
+      adjoints,
     )
-    projection[k] = value
-    strain[k] = delta
-
-  # CR1 shells store rest angles per edge followed by a symmetric matrix per triangle.
-  offset = base + flex_edgenum[f] + wp.static(SHELL_BEND_SIZE) * local
-  a, b, c = flex_bending[offset], flex_bending[offset + 1], flex_bending[offset + 2]
-  d, e, g = flex_bending[offset + 3], flex_bending[offset + 4], flex_bending[offset + 5]
-  phi_out[w, elemid] = wp.dot(projection, wp.mat33(a, b, c, b, d, e, c, e, g) * strain)
+  phi_out[world, triangle] = value
 
 
 @wp.kernel
@@ -550,8 +680,12 @@ def _interp_vertices_vjp(
   # Model:
   flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
+  flex_cagevertadr: wp.array[int],
   flex_nodeadr: wp.array[int],
+  flex_vertadr: wp.array[int],
   flex_vertcell: wp.array[int],
+  flex_vertnode: wp.array[wp.vec4i],
+  flex_vertweight: wp.array[wp.vec4],
   flex_vert0: wp.array[wp.vec3],
   flex_vertflexid: wp.array[int],
   # In:
@@ -563,6 +697,16 @@ def _interp_vertices_vjp(
   f = flex_vertflexid[vertex]
   order = flex_interp[f]
   if order == 0:
+    return
+  seed = vertex_bar[world, vertex]
+  if order < 0:
+    # Shell vertices have four fixed barycentric weights on the coarse cage.
+    cv = flex_cagevertadr[f] + vertex - flex_vertadr[f]
+    nodes, weights = flex_vertnode[cv], flex_vertweight[cv]
+    for i in range(4):
+      if weights[i] != 0.0:
+        node = flex_nodeadr[f] + nodes[i]
+        wp.atomic_add(node_bar_out, world, node, weights[i] * seed)  # kernel_analyzer: ignore[atomic]
     return
   cells = flex_cellnum[f]
   coord = wp.cw_mul(flex_vert0[vertex], wp.vec3(float(cells[0]), float(cells[1]), float(cells[2])))
@@ -579,30 +723,31 @@ def _interp_vertices_vjp(
     wp.clamp(coord[1] - float(cj), low, high),
     wp.clamp(coord[2] - float(ck), low, high),
   )
-  seed = vertex_bar[world, vertex]
   for corner in range(8):
     basis = support.eval_basis_trilinear(local, corner)
     if basis != 0.0:
       gi, gj, gk = ci + (corner >> 2), cj + ((corner >> 1) & 1), ck + (corner & 1)
-      interior = order < 0 and gi > 0 and gi < cells[0] and gj > 0 and gj < cells[1] and gk > 0 and gk < cells[2]
-      ix, iy, iz = wp.vec3i(0, cells[0], gi), wp.vec3i(0, cells[1], gj), wp.vec3i(0, cells[2], gk)
-      sx, sy, sz = float(gi) / float(cells[0]), float(gj) / float(cells[1]), float(gk) / float(cells[2])
-      wx, wy, wz = wp.vec3(1.0 - sx, sx, -1.0), wp.vec3(1.0 - sy, sy, -1.0), wp.vec3(1.0 - sz, sz, -1.0)
-      start = 0 if interior else 2
-      for a in range(start, 3):
-        for b in range(start, 3):
-          for c in range(start, 3):
-            if not (interior and a == 2 and b == 2 and c == 2):
-              weight = basis * wx[a] * wy[b] * wz[c] if interior else basis
-              node = flex_nodeadr[f] + (ix[a] * (cells[1] + 1) + iy[b]) * (cells[2] + 1) + iz[c]
-              wp.atomic_add(node_bar_out, world, node, weight * seed)  # kernel_analyzer: ignore[atomic]
+      node = flex_nodeadr[f] + (gi * (cells[1] + 1) + gj) * (cells[2] + 1) + gk
+      wp.atomic_add(node_bar_out, world, node, basis * seed)  # kernel_analyzer: ignore[atomic]
 
 
 def _interpolate_vertex_gradients(m, d, vertex_bar, node_bar):
   wp.launch(
     _interp_vertices_vjp,
     dim=(d.nworld, m.nflexvert),
-    inputs=[m.flex_interp, m.flex_cellnum, m.flex_nodeadr, m.flex_vertcell, m.flex_vert0, m.flex_vertflexid, vertex_bar],
+    inputs=[
+      m.flex_interp,
+      m.flex_cellnum,
+      m.flex_cagevertadr,
+      m.flex_nodeadr,
+      m.flex_vertadr,
+      m.flex_vertcell,
+      m.flex_vertnode,
+      m.flex_vertweight,
+      m.flex_vert0,
+      m.flex_vertflexid,
+      vertex_bar,
+    ],
     outputs=[node_bar],
   )
 
@@ -628,112 +773,67 @@ def _polar_quat_grad(deformation: wp.mat33, seed: wp.quat):
 
 
 @wp.func
-def _cell_nodes(
-  order: int, cells: wp.vec3i, start: int, face_start: int, faces: wp.array2d[int], ci: int, cj: int, ck: int
-) -> _vec8i:
+def _cell_nodes(cells: wp.vec3i, start: int, ci: int, cj: int, ck: int) -> _vec8i:
   ids = _vec8i(-1)
   for i in range(8):
-    if order > 0:
-      ids[i] = start + ((ci + (i >> 2)) * (cells[1] + 1) + cj + ((i >> 1) & 1)) * (cells[2] + 1) + ck + (i & 1)
-    elif i < 4:
-      ids[i] = faces[face_start + ci, i]
+    ids[i] = start + ((ci + (i >> 2)) * (cells[1] + 1) + cj + ((i >> 1) & 1)) * (cells[2] + 1) + ck + (i & 1)
   return ids
 
 
 @wp.func
-def _cell_quat(
-  reference: wp.array[wp.vec3], positions: wp.array2d[wp.vec3], world: int, ids: _vec8i, normal_axis: int
-) -> wp.quat:
+def _cell_quat(reference: wp.array[wp.vec3], positions: wp.array2d[wp.vec3], world: int, ids: _vec8i) -> wp.quat:
   deformation = wp.mat33()
-  if normal_axis < 0:
-    for i in range(8):
-      grad = 0.25 * wp.vec3(float(2 * (i >> 2) - 1), float(2 * ((i >> 1) & 1) - 1), float(2 * (i & 1) - 1))
-      deformation += wp.outer(positions[world, ids[i]], grad)
-    extent = reference[ids[7]] - reference[ids[0]]
-    inverse_extent = wp.vec3(
-      1.0 / extent[0] if extent[0] > MJ_MINVAL else 1.0,
-      1.0 / extent[1] if extent[1] > MJ_MINVAL else 1.0,
-      1.0 / extent[2] if extent[2] > MJ_MINVAL else 1.0,
-    )
-    deformation = deformation * wp.diag(inverse_extent)
-  else:
-    tangent0, tangent1 = wp.vec3(), wp.vec3()
-    for i in range(4):
-      tangent0 += positions[world, ids[i]] * (float(i >> 1) - 0.5)
-      tangent1 += positions[world, ids[i]] * (float(i & 1) - 0.5)
-    extent = reference[ids[3]] - reference[ids[0]]
-    axis0, axis1 = (normal_axis + 1) % 3, (normal_axis + 2) % 3
-    if extent[axis0] > MJ_MINVAL:
-      tangent0 /= extent[axis0]
-    if extent[axis1] > MJ_MINVAL:
-      tangent1 /= extent[axis1]
-    normal = wp.cross(tangent0, tangent1)
-    if normal_axis == 0:
-      deformation = wp.matrix_from_cols(normal, tangent0, tangent1)
-    elif normal_axis == 1:
-      deformation = wp.matrix_from_cols(tangent1, normal, tangent0)
-    else:
-      deformation = wp.matrix_from_cols(tangent0, tangent1, normal)
-  return _polar_quat(deformation)
+  for i in range(8):
+    grad = 0.25 * wp.vec3(float(2 * (i >> 2) - 1), float(2 * ((i >> 1) & 1) - 1), float(2 * (i & 1) - 1))
+    deformation += wp.outer(positions[world, ids[i]], grad)
+  extent = reference[ids[7]] - reference[ids[0]]
+  inverse_extent = wp.vec3(
+    1.0 / extent[0] if extent[0] > MJ_MINVAL else 1.0,
+    1.0 / extent[1] if extent[1] > MJ_MINVAL else 1.0,
+    1.0 / extent[2] if extent[2] > MJ_MINVAL else 1.0,
+  )
+  return _polar_quat(deformation * wp.diag(inverse_extent))
 
 
 @wp.kernel
 def _interp_rotations(
   # Model:
-  flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_nodeadr: wp.array[int],
   flex_node0: wp.array[wp.vec3],
   eq_obj1id: wp.array[int],
   eq_data: wp.array2d[vec12],
   eq_flexstrain_adr: wp.array[int],
-  flex_faceadr: wp.array[int],
   flex_cell_map: wp.array[wp.vec4i],
-  flex_face_map: wp.array[wp.vec2i],
-  flex_face: wp.array2d[int],
   # Data in:
   flexnode_xpos_in: wp.array2d[wp.vec3],
   # Out:
   rotations_out: wp.array2d[wp.quat],
 ):
   world, index = wp.tid()
-  nc, ne = flex_cell_map.shape[0], eq_flexstrain_adr.shape[0]
+  nc = flex_cell_map.shape[0]
   if index < nc:
     cell = flex_cell_map[index]
     f, ci, cj, ck = cell[0], cell[1], cell[2], cell[3]
-  elif index < nc + ne:
+  else:
     eq = eq_flexstrain_adr[index - nc]
     data = eq_data[world % eq_data.shape[0], eq]
     f, ci, cj, ck = int(eq_obj1id[eq]), int(data[0]), int(data[1]), int(data[2])
-    if flex_interp[f] < 0:
-      # The forward strain constraint reads face_quat[ci], with a global face index.
-      face = flex_face_map[ci]
-      f, ci = face[0], face[1]
-  else:
-    face = flex_face_map[index - nc - ne]
-    f, ci, cj, ck = face[0], face[1], int(0), int(0)
-  cells, order = flex_cellnum[f], flex_interp[f]
-  ids = _cell_nodes(order, cells, flex_nodeadr[f], flex_faceadr[f], flex_face, ci, cj, ck)
-  axis = int(-1)
-  if order < 0:
-    axis, _fixed, _q0, _q1, _ny, _nz = support.get_face_metadata(cells[0], cells[1], cells[2], ci, 1)
-  rotations_out[world, index] = _cell_quat(flex_node0, flexnode_xpos_in, world, ids, axis)
+  ids = _cell_nodes(flex_cellnum[f], flex_nodeadr[f], ci, cj, ck)
+  rotations_out[world, index] = _cell_quat(flex_node0, flexnode_xpos_in, world, ids)
 
 
 @wp.kernel
 def _interp_elasticity_contract(
   # Model:
   opt_disableflags: int,
-  flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_nodeadr: wp.array[int],
   flex_stiffnessadr: wp.array[int],
   flex_node0: wp.array[wp.vec3],
   flex_stiffness: wp.array[float],
   flex_damping: wp.array[float],
-  flex_faceadr: wp.array[int],
   flex_cell_map: wp.array[wp.vec4i],
-  flex_face: wp.array2d[int],
   # In:
   positions: wp.array2d[wp.vec3],
   velocities: wp.array2d[wp.vec3],
@@ -745,15 +845,12 @@ def _interp_elasticity_contract(
   world, cellid, i = wp.tid()
   cell = flex_cell_map[cellid]
   f, ci, cj, ck = cell[0], cell[1], cell[2], cell[3]
-  order, cells = flex_interp[f], flex_cellnum[f]
-  count = 4 if order < 0 else 8
-  if i >= count:
+  cells = flex_cellnum[f]
+  cell_index = (ci * cells[1] + cj) * cells[2] + ck
+  base = flex_stiffnessadr[f] + cell_index * 24 * 24
+  if flex_stiffnessadr[f] < 0 or flex_stiffness[base] == 0.0:
     return
-  cell_index = ci if order < 0 else (ci * cells[1] + cj) * cells[2] + ck
-  base = flex_stiffnessadr[f] + cell_index * (3 * count) * (3 * count)
-  if flex_stiffnessadr[f] < 0 or (order > 0 and flex_stiffness[base] == 0.0):
-    return
-  ids = _cell_nodes(order, cells, flex_nodeadr[f], flex_faceadr[f], flex_face, ci, cj, ck)
+  ids = _cell_nodes(cells, flex_nodeadr[f], ci, cj, ck)
   rotation = rotations[world, cellid]
   inverse = wp.quat_inverse(rotation)
   lam = wp.quat_rotate(inverse, adjoints[world, ids[i]])
@@ -761,15 +858,14 @@ def _interp_elasticity_contract(
   damper = not (opt_disableflags & DisableBit.DAMPER)
   value = float(0.0)
   for j in range(8):
-    if j < count:
-      motion = wp.vec3()
-      if spring:
-        motion = wp.quat_rotate(inverse, positions[world, ids[j]]) - flex_node0[ids[j]]
-      if damper:
-        motion += flex_damping[f] * wp.quat_rotate(inverse, velocities[world, ids[j]])
-      for row in range(3):
-        for col in range(3):
-          value += lam[row] * flex_stiffness[base + (3 * i + row) * (3 * count) + 3 * j + col] * motion[col]
+    motion = wp.vec3()
+    if spring:
+      motion = wp.quat_rotate(inverse, positions[world, ids[j]]) - flex_node0[ids[j]]
+    if damper:
+      motion += flex_damping[f] * wp.quat_rotate(inverse, velocities[world, ids[j]])
+    for row in range(3):
+      for col in range(3):
+        value += lam[row] * flex_stiffness[base + (3 * i + row) * 24 + 3 * j + col] * motion[col]
   # Interpolated stiffness stores the signed force matrix used by the forward.
   phi_out[world, cellid, i] = -value
 
@@ -780,7 +876,6 @@ def _interp_strain_contract(
   opt_timestep: wp.array[float],
   opt_disableflags: int,
   body_invweight0: wp.array2d[wp.vec2],
-  flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
   flex_nodeadr: wp.array[int],
   flex_stiffnessadr: wp.array[int],
@@ -792,8 +887,6 @@ def _interp_strain_contract(
   eq_solimp: wp.array2d[vec5],
   eq_data: wp.array2d[vec12],
   eq_flexstrain_adr: wp.array[int],
-  flex_faceadr: wp.array[int],
-  flex_face: wp.array2d[int],
   # Data in:
   eq_active_in: wp.array2d[bool],
   # In:
@@ -813,26 +906,24 @@ def _interp_strain_contract(
   f = eq_obj1id[eq]
   data = eq_data[world % eq_data.shape[0], eq]
   ci, cj, ck = int(data[0]), int(data[1]), int(data[2])
-  order, cells = flex_interp[f], flex_cellnum[f]
-  count = 4 if order < 0 else 8
-  cell = ci if order < 0 else (ci * cells[1] + cj) * cells[2] + ck
-  base = flex_stiffnessadr[f] + cell * (3 * count) * (3 * count)
+  cells = flex_cellnum[f]
+  cell = (ci * cells[1] + cj) * cells[2] + ck
+  base = flex_stiffnessadr[f] + cell * 24 * 24
   if mode >= int(flex_stiffness[base]):
     return
-  ids = _cell_nodes(order, cells, flex_nodeadr[f], flex_faceadr[f], flex_face, ci, cj, ck)
+  ids = _cell_nodes(cells, flex_nodeadr[f], ci, cj, ck)
   rotation = rotations[world, rotation_offset + equality]
   inverse = wp.quat_inverse(rotation)
   position, velocity, acceleration, z, invweight = float(0.0), float(0.0), float(0.0), float(0.0), float(0.0)
   for i in range(8):
-    if i < count:
-      start = base + 1 + mode * (3 * count) + 3 * i
-      eig = wp.vec3(flex_stiffness[start], flex_stiffness[start + 1], flex_stiffness[start + 2])
-      direction = wp.quat_rotate(rotation, eig)
-      position += wp.dot(eig, wp.quat_rotate(inverse, positions[world, ids[i]]) - flex_node0[ids[i]])
-      velocity += wp.dot(direction, velocities[world, ids[i]])
-      acceleration += wp.dot(direction, accelerations[world, ids[i]])
-      z += wp.dot(direction, adjoints[world, ids[i]])
-      invweight += body_invweight0[world % body_invweight0.shape[0], flex_nodebodyid[ids[i]]][0] / float(count)
+    start = base + 1 + mode * 24 + 3 * i
+    eig = wp.vec3(flex_stiffness[start], flex_stiffness[start + 1], flex_stiffness[start + 2])
+    direction = wp.quat_rotate(rotation, eig)
+    position += wp.dot(eig, wp.quat_rotate(inverse, positions[world, ids[i]]) - flex_node0[ids[i]])
+    velocity += wp.dot(direction, velocities[world, ids[i]])
+    acceleration += wp.dot(direction, accelerations[world, ids[i]])
+    z += wp.dot(direction, adjoints[world, ids[i]])
+    invweight += body_invweight0[world % body_invweight0.shape[0], flex_nodebodyid[ids[i]]][0] / 8.0
   kbi = constraint._contact_kbimp(
     opt_disableflags,
     opt_timestep[world % opt_timestep.shape[0]],
@@ -845,88 +936,19 @@ def _interp_strain_contract(
   phi_out[world, equality, mode] = z * D * (acceleration + kbi[0] * kbi[2] * position + kbi[1] * velocity)
 
 
-@wp.kernel
-def _interp_bending_contract(
-  # Model:
-  opt_disableflags: int,
-  flex_bendingadr: wp.array[int],
-  flex_bending: wp.array[float],
-  flex_faceadr: wp.array[int],
-  flex_bend_interp_map: wp.array[wp.vec2i],
-  flex_face: wp.array2d[int],
-  # In:
-  rotation_offset: int,
-  positions: wp.array2d[wp.vec3],
-  velocities: wp.array2d[wp.vec3],
-  adjoints: wp.array2d[wp.vec3],
-  rotations: wp.array2d[wp.quat],
-  # Out:
-  phi_out: wp.array2d[float],
-):
-  world, edge = wp.tid()
-  if opt_disableflags & DisableBit.SPRING:
-    return
-  mapping = flex_bend_interp_map[edge]
-  base = flex_bendingadr[mapping[0]] + 1 + 10 * mapping[1]
-  stiffness = flex_bending[base + 6]
-  if stiffness <= 0.0:
-    return
-  fa = flex_faceadr[mapping[0]] + int(flex_bending[base])
-  fb = flex_faceadr[mapping[0]] + int(flex_bending[base + 1])
-  qa, qb = wp.quat(rotations[world, rotation_offset + fa]), wp.quat(rotations[world, rotation_offset + fb])
-  if wp.dot(qa, qb) < 0.0:
-    qb = -qb
-  average = wp.normalize(qa + qb)
-  ca = wp.vec2(flex_bending[base + 2], flex_bending[base + 3])
-  cb = wp.vec2(flex_bending[base + 4], flex_bending[base + 5])
-  a0, a1, b0, b1 = wp.vec3(), wp.vec3(), wp.vec3(), wp.vec3()
-  for i in range(4):
-    a = positions[world, flex_face[fa, i]]
-    b = positions[world, flex_face[fb, i]]
-    u, v = i >> 1, i & 1
-    a0 += a * support.dphi2D(ca[0], u, ca[1], v, 1, 0)
-    a1 += a * support.dphi2D(ca[0], u, ca[1], v, 1, 1)
-    b0 += b * support.dphi2D(cb[0], u, cb[1], v, 1, 0)
-    b1 += b * support.dphi2D(cb[0], u, cb[1], v, 1, 1)
-  na, la = math.normalize_with_norm(wp.cross(a0, a1))
-  nb, lb = math.normalize_with_norm(wp.cross(b0, b1))
-  if la < MJ_MINVAL or lb < MJ_MINVAL:
-    return
-  reference = wp.vec3(flex_bending[base + 7], flex_bending[base + 8], flex_bending[base + 9])
-  residual = na - nb - wp.quat_rotate(average, reference)
-  wa = (residual - na * wp.dot(na, residual)) / la
-  wb = (residual - nb * wp.dot(nb, residual)) / lb
-  value = float(0.0)
-  for i in range(4):
-    u, v = i >> 1, i & 1
-    force_a = wp.cross(wa, a1) * support.dphi2D(ca[0], u, ca[1], v, 1, 0) - wp.cross(wa, a0) * support.dphi2D(
-      ca[0], u, ca[1], v, 1, 1
-    )
-    force_b = wp.cross(wb, b1) * support.dphi2D(cb[0], u, cb[1], v, 1, 0) - wp.cross(wb, b0) * support.dphi2D(
-      cb[0], u, cb[1], v, 1, 1
-    )
-    value -= stiffness * wp.dot(force_a, adjoints[world, flex_face[fa, i]])
-    value += stiffness * wp.dot(force_b, adjoints[world, flex_face[fb, i]])
-  phi_out[world, edge] = value
-
-
 def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, velocity_bar, acceleration_bar, adjoint_bar):
   """Accumulates node and material cotangents, including the rotation of every cell."""
-  nc, ne, nf = m.flex_cell_map.size, m.eq_flexstrain_adr.size, m.flex_face_map.size
-  rotations = wp.empty((d.nworld, nc + ne + nf), dtype=wp.quat)
+  nc, ne = m.flex_cell_map.size, m.eq_flexstrain_adr.size
+  rotations = wp.empty((d.nworld, nc + ne), dtype=wp.quat)
   rotation_bar = wp.zeros_like(rotations)
   rotation_names = (
-    "flex_interp",
     "flex_cellnum",
     "flex_nodeadr",
     "flex_node0",
     "eq_obj1id",
     "eq_data",
     "eq_flexstrain_adr",
-    "flex_faceadr",
     "flex_cell_map",
-    "flex_face_map",
-    "flex_face",
   )
   rotation_inputs = [getattr(m, name) for name in rotation_names] + [d.flexnode_xpos]
   wp.launch(_interp_rotations, dim=rotations.shape, inputs=rotation_inputs, outputs=[rotations])
@@ -940,32 +962,50 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
     pairs += list(extra) + [(d.flexnode_xpos, position_bar), (velocity, velocity_bar), (adjoint, adjoint_bar)]
     if with_acceleration:
       pairs.append((acceleration, acceleration_bar))
-    pairs.append((rotations, rotation_bar))
+    if kernel is not _cage_contract:
+      pairs.append((rotations, rotation_bar))
     phi = wp.empty(dim, dtype=float)
     util_bwd.launch_vjp(kernel, dim, pairs, [phi], [wp.full(dim, -1.0)])
 
+  launch(
+    _cage_contract,
+    (d.nworld, m.nflexcageelem),
+    (
+      "opt.timestep",
+      "opt.disableflags",
+      "flex_nodeadr",
+      "flex_stiffnessadr",
+      "flex_bendingadr",
+      "flex_nodebodyid",
+      "flex_stiffness",
+      "flex_bending",
+      "flex_damping",
+      "flex_edgeequality",
+      "flex_rigid",
+      "flex_cageelemadr",
+      "flex_cageedgeadr",
+      "flex_cageedgenum",
+      "flex_cageelem",
+      "flex_cageelemedge",
+      "flex_cageedge",
+      "flex_cageedgeflap",
+      "flex_cageedgelen0",
+      "flex_cageelemflexid",
+    ),
+  )
   launch(
     _interp_elasticity_contract,
     (d.nworld, nc, 8),
     (
       "opt.disableflags",
-      "flex_interp",
       "flex_cellnum",
       "flex_nodeadr",
       "flex_stiffnessadr",
       "flex_node0",
       "flex_stiffness",
       "flex_damping",
-      "flex_faceadr",
       "flex_cell_map",
-      "flex_face",
     ),
-  )
-  launch(
-    _interp_bending_contract,
-    (d.nworld, m.nflexbend_interp),
-    ("opt.disableflags", "flex_bendingadr", "flex_bending", "flex_faceadr", "flex_bend_interp_map", "flex_face"),
-    ((nc + ne, None),),
   )
   if not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.EQUALITY)):
     launch(
@@ -975,7 +1015,6 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
         "opt.timestep",
         "opt.disableflags",
         "body_invweight0",
-        "flex_interp",
         "flex_cellnum",
         "flex_nodeadr",
         "flex_stiffnessadr",
@@ -987,8 +1026,6 @@ def _interp_backward(m, d, velocity, acceleration, adjoint, position_bar, veloci
         "eq_solimp",
         "eq_data",
         "eq_flexstrain_adr",
-        "flex_faceadr",
-        "flex_face",
       ),
       ((d.eq_active, None), (nc, None)),
       with_acceleration=True,

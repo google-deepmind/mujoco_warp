@@ -21,10 +21,19 @@ from absl.testing import parameterized
 from mujoco_warp import Data
 from mujoco_warp import GeomType
 from mujoco_warp import Model
+from mujoco_warp import kinematics
 from mujoco_warp import test_data
+from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
+from mujoco_warp._src.collision_core import mesh_extrema_index
+from mujoco_warp._src.collision_gjk import Polytope
+from mujoco_warp._src.collision_gjk import _attach_face
+from mujoco_warp._src.collision_gjk import _epa_witness
+from mujoco_warp._src.collision_gjk import _polygon_quad
+from mujoco_warp._src.collision_gjk import _polytope3
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
 from mujoco_warp._src.collision_gjk import multicontact
@@ -32,10 +41,18 @@ from mujoco_warp._src.collision_gjk import multicontact_from_features
 from mujoco_warp._src.collision_gjk import support
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec12
+
+_SLAB_VERTS = (
+  "-0.3 -0.3 -0.02  -0.3 -0.3 0.02  -0.3 0.3 -0.02  -0.3 0.3 0.02  0.3 -0.3 -0.02  0.3 -0.3 0.02  0.3 0.3 -0.02  0.3 0.3 0.02"
+)
+_PLATE_VERTS = (
+  "-0.105 -0.148 -0.002  -0.105 -0.148 0.002  -0.105 0.148 -0.002  -0.105 0.148 0.002  "
+  "0.105 -0.148 -0.002  0.105 -0.148 0.002  0.105 0.148 -0.002  0.105 0.148 0.002"
+)
 
 
 @wp.kernel(enable_backward=False)
@@ -78,8 +95,8 @@ def _ccd_kernel(
   vert: wp.array[wp.vec3],
   vert_index: wp.array[int],
   face: wp.array[int],
-  face_pr: wp.array[wp.vec3],
-  face_norm2: wp.array[float],
+  face_normal: wp.array[wp.vec3],
+  face_dist: wp.array[float],
   horizon: wp.array[int],
   polygon: wp.array[wp.vec3],
   clipped: wp.array[wp.vec3],
@@ -187,8 +204,8 @@ def _ccd_kernel(
     vert,
     vert_index,
     face,
-    face_pr,
-    face_norm2,
+    face_normal,
+    face_dist,
     horizon,
     warn_overflow,
     worldid,
@@ -260,9 +277,9 @@ def _geom_dist(
   epa_vert = wp.empty(10 + 2 * m.opt.ccd_iterations, dtype=wp.vec3)
   epa_vert_index = wp.empty(10 + 2 * m.opt.ccd_iterations, dtype=int)
   epa_face = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=int)
-  epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=wp.vec3)
-  epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=float)
-  epa_horizon = wp.empty(MJ_MAX_EPAHORIZON if horizon_size is None else horizon_size, dtype=int)
+  epa_face_normal = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=wp.vec3)
+  epa_face_dist = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=float)
+  epa_horizon = wp.empty(epa_horizon_size(m.opt.ccd_iterations) if horizon_size is None else horizon_size, dtype=int)
   if overflow_out is None:
     overflow_out = wp.zeros(1, dtype=int)
   multiccd_polygon = wp.empty(2 * npolygonmax, dtype=wp.vec3)
@@ -323,8 +340,8 @@ def _geom_dist(
       epa_vert,
       epa_vert_index,
       epa_face,
-      epa_pr,
-      epa_norm2,
+      epa_face_normal,
+      epa_face_dist,
       epa_horizon,
       multiccd_polygon,
       multiccd_clipped,
@@ -635,6 +652,322 @@ class GJKTest(parameterized.TestCase):
     self.assertEqual(4, ncon)
     self.assertAlmostEqual(-0.00025054812, dist)
 
+  @parameterized.named_parameters(
+    # box-box: origin on a polytope3 boundary face, centered, and separated
+    (
+      "box_box_shallow",
+      'type="box" size="0.2 0.2 0.2" pos="0 0 0.19972974"',
+      'type="box" size="0.1 0.1 0.1" pos="-6.45435927e-10 -3.42421447e-09 0.499727875"',
+      -1.86500572e-06,
+    ),
+    (
+      "box_box_centered",
+      'type="box" size="0.2 0.2 0.2" pos="0 0 0.19972974"',
+      'type="box" size="0.1 0.1 0.1" pos="0 0 0.499717653"',
+      -1.20872023e-05,
+    ),
+    (
+      "box_box_separated",
+      'type="box" size="0.2 0.2 0.2" pos="0 0 0.19972974"',
+      'type="box" size="0.1 0.1 0.1" pos="0 0 0.49973074"',
+      1e-06,
+    ),
+    # slab-plate: origin on a polytope3 boundary face, polytope4 symmetry face, and separated
+    (
+      "slab_plate_shallow",
+      'type="mesh" mesh="slab" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="-6.45435927e-10 -3.42421447e-09 0.221727878"',
+      -1.86179266e-06,
+    ),
+    (
+      "slab_plate_deep",
+      'type="mesh" mesh="slab" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="-1.28526196e-07 -9.86971926e-08 0.221469492"',
+      -0.000260247928,
+    ),
+    (
+      "slab_plate_separated",
+      'type="mesh" mesh="slab" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="0 0 0.22173074"',
+      1e-06,
+    ),
+    # cube-cube: support points coplanar with existing faces produce collinear horizon edges
+    (
+      "cube_cube_401um",
+      'type="mesh" mesh="cube"',
+      'type="mesh" mesh="cube" pos="1.6925151e-09 -4.3465320e-09 0.19959889"',
+      -4.0111298e-04,
+    ),
+    (
+      "cube_cube_25um",
+      'type="mesh" mesh="cube"',
+      'type="mesh" mesh="cube" pos="1.6925151e-09 -4.3465320e-09 0.19997546"',
+      -2.4542980e-05,
+    ),
+    (
+      "cube_cube_4um",
+      'type="mesh" mesh="cube"',
+      'type="mesh" mesh="cube" pos="1.6925151e-09 -4.3465320e-09 0.19999649"',
+      -3.5129802e-06,
+    ),
+    # deep overlap with parallel faces: origin lies on a face of the starting polytope
+    ("box_mesh_concentric", 'type="box" size="0.05 0.1 0.05"', 'type="mesh" mesh="cube"', -0.15, 1e-6),
+    ("mesh_mesh_offset", 'type="mesh" mesh="cube" pos="0.01 0 0"', 'type="mesh" mesh="cube"', -0.19, 1e-6),
+    # plate-plate: origin on a polytope3 boundary face and on an interior polytope3 face
+    (
+      "plate_plate_shallow",
+      'type="mesh" mesh="plate" pos="0 0 0.19972974"',
+      'type="mesh" mesh="plate" pos="-6.45435927e-10 -3.42421447e-09 0.203727886"',
+      -1.85410925e-06,
+    ),
+    (
+      "plate_plate_settling",
+      'type="mesh" mesh="plate" pos="-7.09409598e-09 -7.94307109e-09 0.0417047702"'
+      ' quat="1 -6.70107241e-08 -5.41484781e-07 4.45444931e-10"',
+      'type="mesh" mesh="plate" pos="6.73466957e-07 4.36415291e-07 0.0452997684"'
+      ' quat="1 -0.000122971556 0.000191919724 4.92365402e-08"',
+      -0.000481798305,
+    ),
+  )
+  def test_aligned_faces(self, geom1: str, geom2: str, dist_mujoco: float, delta: float = 1e-7):
+    """Test EPA distance for face-aligned geoms near symmetric poses."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="slab" vertex="{_SLAB_VERTS}"/>
+          <mesh name="plate" vertex="{_PLATE_VERTS}"/>
+          <mesh name="cube" vertex="-0.1 -0.1 -0.1  -0.1 -0.1 0.1  -0.1 0.1 -0.1  -0.1 0.1 0.1
+                                    0.1 -0.1 -0.1  0.1 -0.1 0.1  0.1 0.1 -0.1  0.1 0.1 0.1"/>
+        </asset>
+        <worldbody>
+          <geom {geom1}/>
+          <geom {geom2}/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    dist, _, _, _ = _geom_dist(m, d, 0, 1)
+    self.assertAlmostEqual(dist_mujoco, dist, delta=delta)
+
+  @parameterized.named_parameters(
+    # float32 states from a resting box stack where projection-based EPA hit a zero-area face
+    (
+      "box_stack_0",
+      'type="box" size=".03 .03 .03"',
+      'type="box" size=".03 .03 .03"',
+      "-2.25831076e-10 -1.02480147e-09 0.2081604 1 4.26945013e-09 -1.72631165e-09 7.01229352e-10",
+      "-2.01800451e-10 -1.32858624e-09 0.267952204 1 5.57692825e-09 7.12038872e-10 7.14299496e-13",
+      -0.000208196225,
+    ),
+    (
+      "box_stack_1",
+      'type="box" size=".03 .03 .03"',
+      'type="box" size=".03 .03 .03"',
+      "1.57005236e-12 -8.7050249e-11 0.0295714885 1 1.37362999e-09 -3.78144668e-11 -2.04782163e-10",
+      "-1.84593269e-12 -1.26631955e-10 0.0890075117 1 4.13070644e-09 1.09400844e-09 4.19990542e-10",
+      -0.000563977033,
+    ),
+    (
+      "box_stack_2",
+      'type="box" size=".03 .03 .03"',
+      'type="box" size=".03 .03 .03"',
+      "4.2566302e-12 -7.95343721e-11 0.0295709651 1 1.03990283e-09 -1.39840483e-12 -3.69331288e-10",
+      "4.08418542e-11 -1.16461105e-10 0.0890058279 1 1.2569118e-09 5.74169379e-10 6.20747509e-10",
+      -0.000565137248,
+    ),
+    # bottom plate of a settling stack on a slab (step1592 has origin ~60 nm from a polytope4 face)
+    (
+      "slab_plate_step1591",
+      'type="mesh" mesh="slab"',
+      'type="mesh" mesh="plate"',
+      "0 0 0.02 1 0 0 0",
+      "3.88222654e-09 -1.31132314e-08 0.0417055264 1 -3.58717251e-08 4.17190726e-08 9.0391687e-08",
+      -0.000294492627,
+    ),
+    (
+      "slab_plate_step1592",
+      'type="mesh" mesh="slab"',
+      'type="mesh" mesh="plate"',
+      "0 0 0.02 1 0 0 0",
+      "3.54127727e-09 -1.33709159e-08 0.0417055823 1 -3.71346545e-08 3.55686609e-08 9.07106212e-08",
+      -0.000294435809,
+    ),
+  )
+  def test_aligned_faces_settling(self, geom1: str, geom2: str, qpos1: str, qpos2: str, dist_mujoco: float):
+    """Test EPA distance for nearly aligned float32 poses from settling stacks."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="slab" vertex="{_SLAB_VERTS}"/>
+          <mesh name="plate" vertex="{_PLATE_VERTS}"/>
+        </asset>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom {geom1}/>
+          </body>
+          <body>
+            <freejoint/>
+            <geom {geom2}/>
+          </body>
+        </worldbody>
+        <keyframe>
+          <key qpos="{qpos1} {qpos2}"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+    # compute float32 poses via kinematics and shift the origin to geom 0 as convex narrowphase does
+    kinematics(m, d)
+    xpos = d.geom_xpos.numpy()
+    d.geom_xpos.assign(xpos - xpos[:, :1])
+    dist, _, _, _ = _geom_dist(m, d, 0, 1)
+    self.assertAlmostEqual(dist_mujoco, dist, delta=1e-7)
+
+  @parameterized.parameters((False, 4), (True, 3))
+  def test_polytope3_coplanar_support(self, flip_winding: bool, expected_status: int):
+    """Reject a _polytope3 pole coplanar with, and outside, the starting triangle."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      flip: int,
+      vert: wp.array[wp.vec3],
+      vert_index: wp.array[int],
+      face: wp.array[int],
+      face_normal: wp.array[wp.vec3],
+      face_dist: wp.array[float],
+      status_out: wp.array[int],
+    ):
+      # touching box (top face z = 0) and sphere (bottom point at origin)
+      geom1 = Geom()
+      geom1.pos = wp.vec3(0.0, 0.0, -0.1)
+      geom1.rot = wp.identity(n=3, dtype=float)
+      geom1.size = wp.vec3(0.1, 0.1, 0.1)
+
+      geom2 = Geom()
+      geom2.pos = wp.vec3(0.0, 0.0, 0.1)
+      geom2.rot = wp.identity(n=3, dtype=float)
+      geom2.size = wp.vec3(0.1, 0.0, 0.0)
+
+      # three corners of the z = 0 face; support along +z returns the fourth corner (0.1, 0.1, 0)
+      b = wp.vec3(0.1, -0.1, 0.0)
+      c = wp.vec3(-0.1, 0.1, 0.0)
+      simplex = mat43()
+      simplex[0] = wp.vec3(-0.1, -0.1, 0.0)
+      simplex[1] = wp.where(flip != 0, c, b)
+      simplex[2] = wp.where(flip != 0, b, c)
+
+      pt = Polytope()
+      pt.vert = vert
+      pt.vert_index = vert_index
+      pt.face = face
+      pt.face_normal = face_normal
+      pt.face_dist = face_dist
+
+      pt = _polytope3(
+        pt,
+        0.0,
+        simplex,
+        simplex,
+        mat43(),
+        wp.vec4i(0, 1, 2, 0),
+        wp.vec4i(0, 0, 0, 0),
+        geom1,
+        geom2,
+        GeomType.BOX,
+        GeomType.SPHERE,
+        False,
+      )
+      status_out[0] = pt.status
+
+    status_out = wp.full(1, -1, dtype=int)
+    wp.launch(
+      _kernel,
+      dim=1,
+      inputs=[
+        int(flip_winding),
+        wp.empty(10, dtype=wp.vec3),
+        wp.empty(10, dtype=int),
+        wp.empty(6, dtype=int),
+        wp.empty(6, dtype=wp.vec3),
+        wp.empty(6, dtype=float),
+      ],
+      outputs=[status_out],
+    )
+    self.assertEqual(int(status_out.numpy()[0]), expected_status)
+
+  @parameterized.parameters(1e-6, 0.0, -1e-8)
+  def test_epa_witness_coplanar_origin(self, z_off: float):
+    """Select a coplanar neighbor containing the origin even when face_dist <= 0."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      vert: wp.array[wp.vec3],
+      vert_index: wp.array[int],
+      face: wp.array[int],
+      face_normal: wp.array[wp.vec3],
+      face_dist: wp.array[float],
+      x1_out: wp.array[wp.vec3],
+      x2_out: wp.array[wp.vec3],
+      dist_out: wp.array[float],
+      witness_out: wp.array[int],
+    ):
+      pt = Polytope()
+      pt.vert = vert
+      pt.vert_index = vert_index
+      pt.face = face
+      pt.face_normal = face_normal
+      pt.face_dist = face_dist
+      pt.center = wp.vec3(0.0, 0.0, -0.5)
+      # face 0: sliver on z = z_off missing origin; face 1: back-facing; face 2: contains origin
+      _attach_face(pt, 0, 0, 1, 2)
+      _attach_face(pt, 1, 3, 4, 5)
+      _attach_face(pt, 2, 6, 7, 8)
+      pt.nface = 3
+      x1, x2, dist, witness = _epa_witness(pt, 0)
+      witness_out[0] = witness
+      x1_out[0] = x1
+      x2_out[0] = x2
+      dist_out[0] = dist
+
+    verts = np.array(
+      [
+        [-0.5, 0.5, z_off], [0.5, 0.0, 0.0],
+        [0.5, 0.5, z_off], [-0.5, 0.0, 0.0],
+        [0.0, 0.0001, z_off], [0.0, -0.5, 0.0],
+        [-0.5, -0.5, -1.0], [0.5, 0.5, 0.0],
+        [0.5, -0.5, -1.0], [-0.5, 0.5, 0.0],
+        [0.0, 0.5, -1.0], [0.0, -0.5, 0.0],
+        [-0.5, -0.5, z_off], [0.5, 0.5, 0.0],
+        [0.5, -0.5, z_off], [-0.5, 0.5, 0.0],
+        [0.0, 0.5, z_off], [0.0, -0.5, 0.0],
+      ],
+      dtype=np.float32,
+    )  # fmt: skip
+    x1_out = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    x2_out = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    dist_out = wp.full(1, wp.inf, dtype=float)
+    witness_out = wp.full(1, -1, dtype=int)
+    wp.launch(
+      _kernel,
+      dim=1,
+      inputs=[
+        wp.array(verts, dtype=wp.vec3),
+        wp.zeros(18, dtype=int),
+        wp.empty(3, dtype=int),
+        wp.empty(3, dtype=wp.vec3),
+        wp.empty(3, dtype=float),
+      ],
+      outputs=[x1_out, x2_out, dist_out, witness_out],
+    )
+    self.assertEqual(int(witness_out.numpy()[0]), 2)
+    self.assertAlmostEqual(float(dist_out.numpy()[0]), -z_off, delta=1e-7)
+    np.testing.assert_allclose(x1_out.numpy()[0], [0.0, 0.0, z_off], atol=1e-6)
+    np.testing.assert_allclose(x2_out.numpy()[0], [0.0, 0.0, 0.0], atol=1e-6)
+
   def test_box_edge(self):
     """Test box edge."""
     _, _, m, d = test_data.fixture(
@@ -721,6 +1054,77 @@ class GJKTest(parameterized.TestCase):
     self.assertEqual(ncon, expected_ncon)
     if expected_dist is not None:
       self.assertAlmostEqual(dist, expected_dist, places=5)
+
+  def test_capsule_mesh_ccd_edge(self):
+    """Test capsule edge alignment, deep EPA multiccd, ridge selection, and margin."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="boxmesh"
+            vertex="-1 -0.1 -0.1  1 -0.1 -0.1  1  0.1 -0.1 -1  0.1 -0.1
+                    -1 -0.1  0.1  1 -0.1  0.1  1  0.1  0.1 -1  0.1  0.1"/>
+          <mesh name="ridge"
+            vertex="-1 -1 -0.1  1 -1 -0.1  1  1 -0.1 -1  1 -0.1
+                    -1 -1  0.0  1 -1  0.0  1  1  0.0 -1  1  0.0
+                    -1  0  0.035 1  0  0.035"/>
+        </asset>
+        <worldbody>
+          <geom name="floor" type="mesh" mesh="boxmesh"/>
+          <geom name="ridge" type="mesh" mesh="ridge"/>
+          <geom name="cap_edge" type="capsule" pos="0 0.12 0.145" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_deep" type="capsule" pos="0 0 0.10" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_margin" type="capsule" pos="0 0 0.185" zaxis="1 0 0" size="0.05 0.2"/>
+          <geom name="cap_ridge_pos" type="capsule" pos="0 0 0.08" zaxis="0 1 -0.02" size="0.05 0.2"/>
+          <geom name="cap_ridge_neg" type="capsule" pos="0 0 0.08" zaxis="0 1 0.02" size="0.05 0.2"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+
+    # capsule overhanging box edge at ~24 deg: _aligned_face_edge must reject
+    # both top and side faces and keep the true edge contact
+    dist, ncon, w1, w2, _ = _geom_dist(m, d, 0, 2, multiccd=True, return_all=True)
+    expected_norm = np.sqrt(0.02**2 + 0.045**2)
+    self.assertEqual(ncon, 1)
+    self.assertAlmostEqual(dist, expected_norm - 0.05, places=4)
+    normal = w1[0] - w2[0]
+    normal /= np.linalg.norm(normal)
+    np.testing.assert_allclose(normal, [0.0, 0.02 / expected_norm, 0.045 / expected_norm], atol=1e-3)
+
+    # capsule centerline penetrating top face (EPA path): _capsule_edge must
+    # center both contacts on the capsule axis with zero lateral offset (both geom orders)
+    for g1, g2, sign in ((0, 3, 1.0), (3, 0, -1.0)):
+      _, ncon, w1, w2, dists = _geom_dist(m, d, g1, g2, multiccd=True, return_all=True)
+      self.assertEqual(ncon, 2)
+      np.testing.assert_allclose(dists, -0.05, atol=1e-4)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(pos[:, 0], [-0.2, 0.2], atol=1e-4)
+      np.testing.assert_allclose(pos[:, 1], 0.0, atol=1e-4)
+      np.testing.assert_allclose(pos[:, 2], 0.075, atol=1e-4)
+      normal = w1 - w2
+      normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+      np.testing.assert_allclose(normal, [[0.0, 0.0, sign], [0.0, 0.0, sign]], atol=1e-4)
+
+    # capsule margin inflation in multicontact (shallow and deep penetration)
+    for gid, expected_dist, expected_z in ((4, -0.015, 0.1175), (3, -0.10, 0.075)):
+      _, ncon, w1, w2, dists = _geom_dist(m, d, 0, gid, multiccd=True, margin=0.05, return_all=True)
+      self.assertEqual(ncon, 2)
+      np.testing.assert_allclose(dists, expected_dist, atol=1e-4)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(pos[:, 0], [-0.2, 0.2], atol=1e-4)
+      np.testing.assert_allclose(pos[:, 1], 0.0, atol=1e-4)
+      np.testing.assert_allclose(pos[:, 2], expected_z, atol=1e-4)
+
+    # shallow ridge (~2 deg faces): both faces pass FACE_TOL, so _aligned_face_edge
+    # must select the better-aligned face for each offset sign
+    ridge_ny = 0.035 / np.sqrt(1.0 + 0.035**2)
+    for gid, sign in ((5, 1.0), (6, -1.0)):
+      _, ncon, w1, w2, _ = _geom_dist(m, d, 1, gid, multiccd=True, return_all=True)
+      self.assertEqual(ncon, 2)
+      normal = w1 - w2
+      normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+      np.testing.assert_allclose(normal[:, 1], sign * ridge_ny, atol=1e-3)
 
   def test_capsule_cylinder_ccd(self):
     """Test capsule-cylinder multiccd."""
@@ -1353,6 +1757,7 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
@@ -1366,8 +1771,10 @@ class GJKTest(parameterized.TestCase):
       geom = Geom()
       geom.pos = wp.vec3(0.0)
       geom.rot = wp.identity(n=3, dtype=float)
+      geom.dataid = 1
       geom.vertadr = mesh_vertadr[1]
       geom.vertnum = mesh_vertnum[1]
+      geom.extrema = mesh_extrema
       geom.vert = mesh_vert
       geom.graphadr = mesh_graphadr[1]
       geom.hullvertadr = mesh_hullvertadr[1]
@@ -1390,6 +1797,7 @@ class GJKTest(parameterized.TestCase):
         m.mesh_vertnum,
         m.mesh_graphadr,
         m.mesh_hullvertadr,
+        m.mesh_extrema,
         m.mesh_vert,
         m.mesh_graph,
         m.mesh_hullblk,
@@ -1400,6 +1808,29 @@ class GJKTest(parameterized.TestCase):
       outputs=[vertex_index],
     )
     np.testing.assert_array_equal(vertex_index.numpy(), np.tile(np.arange(nvert)[:, None], (1, nvert + 1)))
+
+  def test_mesh_extrema_index(self):
+    """Tests 3x3x3 direction grid quantization at interior and boundary values."""
+    vals = np.array([-0.5, -0.4, 0.0, 0.4, 0.5], dtype=np.float32)
+    dirs = np.array([(x, y, z) for x in vals for y in vals for z in vals], dtype=np.float32)
+    expected = np.array(
+      [
+        (int(x > 0.4) - int(x < -0.4) + 1) * 9 + (int(y > 0.4) - int(y < -0.4) + 1) * 3 + (int(z > 0.4) - int(z < -0.4) + 1)
+        for x, y, z in dirs
+      ],
+      dtype=np.int32,
+    )
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _index_kernel(dirs: wp.array[wp.vec3], idx_out: wp.array[int]):
+      i = wp.tid()
+      idx_out[i] = mesh_extrema_index(dirs[i])
+
+    out = wp.full(len(dirs), -1, dtype=int)
+    wp.launch(_index_kernel, dim=len(dirs), inputs=[wp.array(dirs, dtype=wp.vec3)], outputs=[out])
+    actual = out.numpy()
+    np.testing.assert_array_equal(actual, expected)
+    self.assertEqual(set(actual.tolist()), set(range(27)))
 
   def test_flex_support_margin_inflation(self):
     """Test support function inflation by margin for flex simplex elements."""
@@ -1501,8 +1932,8 @@ class GJKTest(parameterized.TestCase):
       epa_vert: wp.array[wp.vec3],
       epa_vert_index: wp.array[int],
       epa_face: wp.array[int],
-      epa_pr: wp.array[wp.vec3],
-      epa_norm2: wp.array[float],
+      epa_face_normal: wp.array[wp.vec3],
+      epa_face_dist: wp.array[float],
       epa_horizon: wp.array[int],
       overflow: wp.array[int],
       out_dist: wp.array[float],
@@ -1535,8 +1966,8 @@ class GJKTest(parameterized.TestCase):
         epa_vert,
         epa_vert_index,
         epa_face,
-        epa_pr,
-        epa_norm2,
+        epa_face_normal,
+        epa_face_dist,
         epa_horizon,
         False,
         0,
@@ -1550,9 +1981,9 @@ class GJKTest(parameterized.TestCase):
     epa_vert = wp.empty(4 + 2 * ccd_iterations, dtype=wp.vec3)
     epa_vert_index = wp.empty(4 + 2 * ccd_iterations, dtype=int)
     epa_face = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=int)
-    epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=wp.vec3)
-    epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=float)
-    epa_horizon = wp.empty(MJ_MAX_EPAHORIZON, dtype=int)
+    epa_face_normal = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=wp.vec3)
+    epa_face_dist = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=float)
+    epa_horizon = wp.empty(epa_horizon_size(ccd_iterations), dtype=int)
 
     wp.launch(
       _test_kernel,
@@ -1564,8 +1995,8 @@ class GJKTest(parameterized.TestCase):
         epa_vert,
         epa_vert_index,
         epa_face,
-        epa_pr,
-        epa_norm2,
+        epa_face_normal,
+        epa_face_dist,
         epa_horizon,
         overflow,
       ],
@@ -1722,11 +2153,20 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
       mesh_hulledge_vert: wp.array[vec12],
       mesh_hulledge_id: wp.array[wp.vec4i],
+      mesh_polynum: wp.array[int],
+      mesh_polyadr: wp.array[int],
+      mesh_polyvertadr: wp.array[int],
+      mesh_polyvertnum: wp.array[int],
+      mesh_polyvert: wp.array[int],
+      mesh_polymapadr: wp.array[int],
+      mesh_polymapnum: wp.array[int],
+      mesh_polymap: wp.array[int],
       mesh_graphvert: wp.array[wp.vec3],
       # Data in:
       geom_xpos_in: wp.array2d[wp.vec3],
@@ -1754,11 +2194,20 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
         mesh_hulledge_vert,
         mesh_hulledge_id,
+        mesh_polynum,
+        mesh_polyadr,
+        mesh_polyvertadr,
+        mesh_polyvertnum,
+        mesh_polyvert,
+        mesh_polymapadr,
+        mesh_polymapnum,
+        mesh_polymap,
         mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
@@ -1773,11 +2222,20 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
         mesh_hulledge_vert,
         mesh_hulledge_id,
+        mesh_polynum,
+        mesh_polyadr,
+        mesh_polyvertadr,
+        mesh_polyvertnum,
+        mesh_polyvert,
+        mesh_polymapadr,
+        mesh_polymapnum,
+        mesh_polymap,
         mesh_graphvert,
         geom_xpos_in,
         geom_xquat_in,
@@ -1786,7 +2244,7 @@ class GJKTest(parameterized.TestCase):
         0,
       )
 
-      res = gjk(tolerance, 50, geom1, geom2, x1_init, x2_init, type1, type2, cutoff, is_discrete)
+      res = gjk(tolerance, 50, geom1, geom2, x1_init, x2_init, type1, type2, cutoff, is_discrete, True)
       dist_out[0] = res.dist
       dim_out[0] = res.dim
       x1_out[0] = res.x1
@@ -1842,11 +2300,20 @@ class GJKTest(parameterized.TestCase):
           m.mesh_vertnum,
           m.mesh_graphadr,
           m.mesh_hullvertadr,
+          m.mesh_extrema,
           m.mesh_vert,
           m.mesh_graph,
           m.mesh_hullblk,
           m.mesh_hulledge_vert,
           m.mesh_hulledge_id,
+          m.mesh_polynum,
+          m.mesh_polyadr,
+          m.mesh_polyvertadr,
+          m.mesh_polyvertnum,
+          m.mesh_polyvert,
+          m.mesh_polymapadr,
+          m.mesh_polymapnum,
+          m.mesh_polymap,
           m.mesh_graphvert,
           d.geom_xpos,
           d.geom_xquat,
@@ -1903,6 +2370,7 @@ class GJKTest(parameterized.TestCase):
       mesh_vertnum: wp.array[int],
       mesh_graphadr: wp.array[int],
       mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
       mesh_vert: wp.array[wp.vec3],
       mesh_graph: wp.array[int],
       mesh_hullblk: wp.array[wp.vec2i],
@@ -1952,6 +2420,7 @@ class GJKTest(parameterized.TestCase):
         mesh_vertnum,
         mesh_graphadr,
         mesh_hullvertadr,
+        mesh_extrema,
         mesh_vert,
         mesh_graph,
         mesh_hullblk,
@@ -2080,6 +2549,7 @@ class GJKTest(parameterized.TestCase):
             m.mesh_vertnum,
             m.mesh_graphadr,
             m.mesh_hullvertadr,
+            m.mesh_extrema,
             m.mesh_vert,
             m.mesh_graph,
             m.mesh_hullblk,
@@ -2117,6 +2587,264 @@ class GJKTest(parameterized.TestCase):
         ncon = int(ncon_out.numpy()[0])
         self.assertEqual(ncon, expected_ncon, f"pair=({g1}, {g2})")
         np.testing.assert_allclose(dists_out.numpy()[:ncon], expected_dist, atol=1e-5)
+
+  def test_edge_clip(self):
+    """Test _edge_clip handles 2-vertex segments without duplicate contacts."""
+    from mujoco_warp._src.collision_gjk import _edge_clip  # pylint: disable=g-import-not-at-top
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _clip_edge_kernel(
+      # In:
+      face1_in: wp.array[wp.vec3],
+      nface1_in: int,
+      face2_in: wp.array[wp.vec3],
+      n_in: wp.vec3,
+      dir_in: wp.vec3,
+      margin_in: float,
+      # Out:
+      ncon_out: wp.array[int],
+      w1_out: wp.array[wp.vec3],
+      dist_out: wp.array[float],
+    ):
+      ncon, w1, _, d = _edge_clip(face1_in, nface1_in, face2_in, n_in, dir_in, margin_in)
+      ncon_out[0] = ncon
+      for i in range(ncon):
+        w1_out[i] = w1[i]
+        dist_out[i] = d[i]
+
+    # Square face in XY plane (z = 0), CW winding for inward edge plane normals.
+    face1 = wp.array(
+      [
+        wp.vec3(-1.0, -1.0, 0.0),
+        wp.vec3(-1.0, 1.0, 0.0),
+        wp.vec3(1.0, 1.0, 0.0),
+        wp.vec3(1.0, -1.0, 0.0),
+      ],
+      dtype=wp.vec3,
+    )
+    ncon_arr = wp.empty(1, dtype=int)
+    w1_arr = wp.empty(4, dtype=wp.vec3)
+    dist_arr = wp.empty(4, dtype=float)
+    n = wp.vec3(0.0, 0.0, 1.0)
+    wdir = wp.vec3(0.0, 0.0, -1.0)
+
+    def _run(a, b, nface1=4):
+      face2 = wp.array([wp.vec3(*a), wp.vec3(*b)], dtype=wp.vec3)
+      ncon_arr.fill_(-1)
+      w1_arr.fill_(wp.vec3(wp.inf, wp.inf, wp.inf))
+      dist_arr.fill_(wp.inf)
+      wp.launch(
+        _clip_edge_kernel,
+        dim=1,
+        inputs=[face1, nface1, face2, n, wdir, 0.0],
+        outputs=[ncon_arr, w1_arr, dist_arr],
+      )
+      k = int(ncon_arr.numpy()[0])
+      return k, w1_arr.numpy()[:k], dist_arr.numpy()[:k]
+
+    # flat segment clipped across the square -> 2 distinct endpoints in C order
+    k, w1, d = _run((-2.0, 0.0, -0.01), (2.0, 0.0, -0.01))
+    self.assertEqual(k, 2)
+    np.testing.assert_allclose(w1[0], [-1.0, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(w1[1], [1.0, 0.0, 0.0], atol=1e-5)
+    np.testing.assert_allclose(d, [-0.01, -0.01], atol=1e-5)
+
+    # tilted segment where only p0 <= margin -> 1 contact
+    k, w1, d = _run((-2.0, 0.0, -0.03), (0.0, 0.0, 0.01))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [-1.0, 0.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # tilted segment where only p1 <= margin -> 1 contact
+    k, w1, d = _run((0.0, 0.0, 0.01), (2.0, 0.0, -0.03))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [1.0, 0.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # diagonal segment tangent to a single corner (1, 1) -> collapsed to 1 contact
+    k, w1, d = _run((0.0, 2.0, -0.01), (2.0, 0.0, -0.01))
+    self.assertEqual(k, 1)
+    np.testing.assert_allclose(w1[0], [1.0, 1.0, 0.0], atol=1e-5)
+    self.assertAlmostEqual(d[0], -0.01, places=5)
+
+    # segment entirely outside the square -> 0 contacts
+    k, _, _ = _run((2.0, -1.0, -0.01), (2.0, 1.0, -0.01))
+    self.assertEqual(k, 0)
+
+    # degenerate clipping face (nface1 < 3) -> 0 contacts
+    k, _, _ = _run((-2.0, 0.0, -0.01), (2.0, 0.0, -0.01), nface1=2)
+    self.assertEqual(k, 0)
+
+  # slab whose top and bottom center vertices (8, 9) are offset by 1e-5, so they are interior to the
+  # merged top and bottom polygons; a dummy mesh before it gives non-zero mesh addresses
+  _DOMED_SLAB = """
+    <mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>
+    <mesh name="domed" vertex="-0.1 -0.1 0  0.1 -0.1 0  0.1 0.1 0  -0.1 0.1 0
+                               -0.1 -0.1 0.04  0.1 -0.1 0.04  0.1 0.1 0.04  -0.1 0.1 0.04
+                               0 0 -0.00001  0 0 0.04001"/>
+  """
+  _DUMMY_GEOM = '<geom type="mesh" mesh="dummy" pos="0 0 2" contype="0" conaffinity="0"/>'
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_mesh_support_interior_vertex(self):
+    """Test mesh support replaces vertices interior to merged polygons with the polygon outline."""
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>{self._DOMED_SLAB}</asset>
+        <worldbody>
+          <geom type="mesh" mesh="domed"/>
+          {self._DUMMY_GEOM}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    vertadr = mjm.mesh_vertadr[1]
+    self.assertGreater(vertadr, 0)
+    self.assertGreater(mjm.mesh_graphadr[1], 0)
+    self.assertEqual(mjm.mesh_polymapnum[vertadr + 8], 1)
+    self.assertEqual(mjm.mesh_polymapnum[vertadr + 9], 1)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _support_kernel(
+      # Model:
+      mesh_vertadr: wp.array[int],
+      mesh_vertnum: wp.array[int],
+      mesh_graphadr: wp.array[int],
+      mesh_hullvertadr: wp.array[int],
+      mesh_extrema: wp.array2d[int],
+      mesh_vert: wp.array[wp.vec3],
+      mesh_graph: wp.array[int],
+      mesh_hullblk: wp.array[wp.vec2i],
+      mesh_hulledge_vert: wp.array[vec12],
+      mesh_hulledge_id: wp.array[wp.vec4i],
+      mesh_polynum: wp.array[int],
+      mesh_polyadr: wp.array[int],
+      mesh_polyvertadr: wp.array[int],
+      mesh_polyvertnum: wp.array[int],
+      mesh_polyvert: wp.array[int],
+      mesh_polymapadr: wp.array[int],
+      mesh_polymapnum: wp.array[int],
+      mesh_polymap: wp.array[int],
+      mesh_graphvert: wp.array[wp.vec3],
+      # In:
+      dirs: wp.array[wp.vec3],
+      # Out:
+      vertex_index_out: wp.array2d[int],
+    ):
+      dirid, exhaustive = wp.tid()
+      geom = Geom()
+      geom.pos = wp.vec3(0.0)
+      geom.rot = wp.identity(n=3, dtype=float)
+      geom.dataid = 1
+      geom.vertadr = mesh_vertadr[1]
+      geom.vertnum = mesh_vertnum[1]
+      geom.extrema = mesh_extrema
+      geom.vert = mesh_vert
+      geom.graphadr = wp.where(exhaustive == 1, -1, mesh_graphadr[1])
+      geom.graph = mesh_graph
+      geom.hullvertadr = mesh_hullvertadr[1]
+      geom.hullblk = mesh_hullblk
+      geom.hulledge_vert = mesh_hulledge_vert
+      geom.hulledge_id = mesh_hulledge_id
+      geom.mesh_polynum = mesh_polynum[1]
+      geom.mesh_polyadr = mesh_polyadr[1]
+      geom.mesh_polyvertadr = mesh_polyvertadr
+      geom.mesh_polyvertnum = mesh_polyvertnum
+      geom.mesh_polyvert = mesh_polyvert
+      geom.mesh_polymapadr = mesh_polymapadr
+      geom.mesh_polymapnum = mesh_polymapnum
+      geom.mesh_polymap = mesh_polymap
+      geom.graphvert = mesh_graphvert
+      geom.index = -1
+      sp = support(geom, GeomType.MESH, dirs[dirid])
+      vertex_index_out[dirid, exhaustive] = sp.vertex_index
+
+    # bottom and top directions in the mesh (inertial) frame
+    down = mjm.mesh_vert[vertadr + 8] - mjm.mesh_vert[vertadr + 9]
+    down /= np.linalg.norm(down)
+    dirs = wp.array([down, -down], dtype=wp.vec3)
+    vertex_index = wp.empty((2, 2), dtype=int)
+    wp.launch(
+      _support_kernel,
+      dim=vertex_index.shape,
+      inputs=[
+        m.mesh_vertadr,
+        m.mesh_vertnum,
+        m.mesh_graphadr,
+        m.mesh_hullvertadr,
+        m.mesh_extrema,
+        m.mesh_vert,
+        m.mesh_graph,
+        m.mesh_hullblk,
+        m.mesh_hulledge_vert,
+        m.mesh_hulledge_id,
+        m.mesh_polynum,
+        m.mesh_polyadr,
+        m.mesh_polyvertadr,
+        m.mesh_polyvertnum,
+        m.mesh_polyvert,
+        m.mesh_polymapadr,
+        m.mesh_polymapnum,
+        m.mesh_polymap,
+        m.mesh_graphvert,
+        dirs,
+      ],
+      outputs=[vertex_index],
+    )
+    # bottom and top corners, never the interior center vertices
+    vertex_index = vertex_index.numpy()
+    self.assertTrue(np.isin(vertex_index[0], [0, 1, 2, 3]).all())
+    self.assertTrue(np.isin(vertex_index[1], [4, 5, 6, 7]).all())
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  @parameterized.parameters((-0.0001, 4), (0.000005, 0))
+  def test_domed_mesh_box_multiccd(self, height: float, expected_ncon: int):
+    """Test multiccd for a mesh on a box with merged polygons that have interior vertices."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>{self._DOMED_SLAB}</asset>
+        <worldbody>
+          <geom type="box" size="1 1 0.1" pos="0 0 -0.1"/>
+          <geom type="mesh" mesh="domed" pos="0 0 {height}"/>
+          {self._DUMMY_GEOM}
+        </worldbody>
+      </mujoco>
+      """
+    )
+    dist, ncon, w1, w2, _ = _geom_dist(m, d, 0, 1, multiccd=True, return_all=True)
+    if expected_ncon:
+      # the bottom corners penetrate, not the interior center vertex
+      self.assertEqual(ncon, expected_ncon)
+      self.assertAlmostEqual(dist, height, places=6)
+      pos = 0.5 * (w1 + w2)
+      np.testing.assert_allclose(np.abs(pos[:, :2]), 0.1, atol=1e-5)
+    else:
+      # the interior center vertex penetrates while the corners do not: the polygon is flat
+      self.assertAlmostEqual(dist, height, places=6)
+
+  def test_polygon_quad_distinct_indices(self):
+    """_polygon_quad always returns four distinct indices."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(poly: wp.array[wp.vec3], npoly: int, out: wp.array[wp.vec4i]):
+      out[0] = _polygon_quad(poly, npoly)
+
+    rng = np.random.default_rng(2026)
+    out = wp.zeros(1, dtype=wp.vec4i)
+    for npoly in (5, 6, 7, 8):
+      for _ in range(50):
+        angles = np.sort(rng.uniform(0.0, 2.0 * np.pi, size=npoly))
+        sx, sy = rng.uniform(0.1, 2.0, size=2)
+        verts = np.stack([sx * np.cos(angles), sy * np.sin(angles), np.zeros(npoly)], axis=1).astype(np.float32)
+        poly_wp = wp.array(verts, dtype=wp.vec3)
+        wp.launch(_kernel, dim=1, inputs=[poly_wp, npoly], outputs=[out])
+        idx = out.numpy()[0]
+        self.assertEqual(len(set(idx.tolist())), 4, f"repeated index {idx} for npoly={npoly}")
+        self.assertTrue(np.all((idx >= 0) & (idx < npoly)))
 
 
 if __name__ == "__main__":

@@ -1035,15 +1035,15 @@ class InertialParameterTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*actual[0]))
 
-  @parameterized.parameters(1, 2)
-  def test_gravcomp_update(self, nworld):
-    """The position gradient uses the current passive gravity compensation in each world."""
+  @parameterized.product(nworld=(1, 2), base_gravcomp=(1, 0))
+  def test_gravcomp_update(self, nworld, base_gravcomp):
+    """Gravity compensation updates take effect only when flg_gravcomp is set."""
     mjm, mjd, m, d = test_data.fixture(
-      xml="""
+      xml=f"""
       <mujoco>
         <option timestep=".01"/>
         <worldbody>
-          <body gravcomp="1">
+          <body gravcomp="{base_gravcomp}">
             <joint axis="0 1 0"/>
             <geom type="capsule" fromto="0 0 0 .2 0 0" size=".02" mass="1"/>
           </body>
@@ -1086,7 +1086,7 @@ class InertialParameterTest(parameterized.TestCase):
       return mjd.qvel[0]
 
     for w in range(nworld):
-      mjm.body_gravcomp[:] = comp[w]
+      mjm.body_gravcomp[:] = comp[w] if base_gravcomp else 0.0
       q = float(qpos[w, 0])
       expected = (velocity(q + 1e-6) - velocity(q - 1e-6)) / 2e-6
       np.testing.assert_allclose(out.qvel.numpy()[w, 0], velocity(q), atol=1e-5, rtol=1e-5)

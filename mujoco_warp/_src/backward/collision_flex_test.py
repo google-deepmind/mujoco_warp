@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for flex contact adjoints."""
 
+import mujoco
 import numpy as np
 import warp as wp
 from absl.testing import absltest
@@ -24,6 +25,81 @@ from mujoco_warp import test_data
 
 
 class FlexContactTest(parameterized.TestCase):
+  @parameterized.product(nworld=(1, 2), jacobian=("dense", "sparse"), elastic2d=("both", "none"))
+  def test_interpolated_contact(self, nworld, jacobian, elastic2d):
+    """The contact Jacobian and impedance use distinct weights for interpolated flexes."""
+    if elastic2d == "both" and not hasattr(mujoco.MjModel, "nflexcagevert"):
+      self.skipTest("Shell cages require MuJoCo 4.1.1 or newer.")
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option solver="Newton" tolerance="1e-10" iterations="80" jacobian="{jacobian}" cone="elliptic"
+                gravity="0 0 0" timestep=".002"/>
+        <worldbody>
+          <body pos=".006 .002 .053">
+            <joint type="slide" axis="0 0 1"/>
+            <geom type="sphere" size=".009" mass="1" condim="1"/>
+          </body>
+          <flexcomp name="grid" type="grid" count="4 2 4" spacing=".03 .06 .03" dim="3"
+                    cellcount="1 1 1" radius=".001" mass="5" dof="trilinear">
+            <elasticity young="100" poisson=".3" damping=".01" elastic2d="{elastic2d}" thickness=".01"/>
+            <contact condim="1" selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=16,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=8, njmax=16)
+    rng = np.random.default_rng(10)
+    qpos = rng.normal(0, 0.0003, d.qpos.shape).astype(np.float32)
+    qvel = rng.normal(0, 0.02, d.qvel.shape).astype(np.float32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(qvel)
+    out.qvel.fill_(wp.inf)
+    out.nefc.fill_(-1)
+    seed = rng.normal(size=d.qvel.shape).astype(np.float32)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    rows = out.nefc.numpy().copy()
+    self.assertTrue(np.all(rows > 0))
+    self.assertFalse(out.overflow.numpy().any())
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.qvel.numpy()))
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+    # The dense forward retains only four bodies in its Jacobian. Compare its
+    # derivative with that exact map, and use the native solver for sparse rows.
+    for name, initial in (("qpos", qpos), ("qvel", qvel)):
+      direction = rng.normal(size=initial.shape)
+      actual = np.sum(getattr(d, name).grad.numpy() * direction, axis=1)
+      if m.is_sparse:
+        data = mujoco.MjData(mjm)
+        for w in range(nworld):
+          values = []
+          for sign in (-1, 1):
+            mujoco.mj_resetData(mjm, data)
+            data.qpos[:], data.qvel[:] = qpos[w], qvel[w]
+            getattr(data, name)[:] += sign * 1e-7 * direction[w]
+            mujoco.mj_step(mjm, data)
+            self.assertEqual(data.nefc, rows[w])
+            values.append(data.qvel @ seed[w])
+          np.testing.assert_allclose(actual[w], (values[1] - values[0]) / 2e-7, rtol=1e-5, atol=1e-5)
+      else:
+        h = 1e-5 if name == "qpos" else 1e-3
+        values = []
+        for sign in (-1, 1):
+          d.qpos.assign(qpos)
+          d.qvel.assign(qvel)
+          getattr(d, name).assign((initial + sign * h * direction).astype(np.float32))
+          mjw.step(m, d, out)
+          np.testing.assert_array_equal(out.nefc.numpy(), rows)
+          values.append(np.sum(seed * out.qvel.numpy().astype(float), axis=1))
+        np.testing.assert_allclose(actual, (values[1] - values[0]) / (2 * h), rtol=2e-3, atol=2e-4)
+
   @parameterized.parameters("box", "mesh")
   def test_flex_contact_replay(self, floor):
     """Flex replay differentiates the contacts selected by the Warp forward step."""

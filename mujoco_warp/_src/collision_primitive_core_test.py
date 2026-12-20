@@ -229,6 +229,101 @@ class SphereTriangleTest(parameterized.TestCase):
     np.testing.assert_allclose(dist, -0.02, atol=1e-6)
     np.testing.assert_allclose(normal, [0.0, -1.0, 0.0], atol=1e-6)
 
+  def test_tri_weights_collapsed(self):
+    """Collapsed, nearly-collinear, and needle triangles project onto the longest edge."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _kernel(
+      # In:
+      p: wp.array[wp.vec3],
+      a: wp.array[wp.vec3],
+      b: wp.array[wp.vec3],
+      c: wp.array[wp.vec3],
+      # Out:
+      w_out: wp.array[wp.vec3],
+    ):
+      i = wp.tid()
+      w_out[i] = collision_primitive_core.tri_weights(p[i], a[i], b[i], c[i])
+
+    def _seg_dist(q, v0, v1):
+      d = v1 - v0
+      den = np.sum(d * d, axis=1)
+      t = np.where(den > 0, np.clip(np.sum((q - v0) * d, axis=1) / np.where(den > 0, den, 1.0), 0.0, 1.0), 0.0)
+      return np.linalg.norm(q - (v0 + t[:, None] * d), axis=1)
+
+    def _run_batch(p, a, b, c, atol):
+      # cast to float32 so exact reference matches Warp's float32 inputs
+      p32, a32, b32, c32 = (x.astype(np.float32) for x in (p, a, b, c))
+      m = len(p32)
+      w_out = wp.zeros(m, dtype=wp.vec3)
+      wp.launch(
+        _kernel,
+        dim=m,
+        inputs=[
+          wp.array(p32, dtype=wp.vec3),
+          wp.array(a32, dtype=wp.vec3),
+          wp.array(b32, dtype=wp.vec3),
+          wp.array(c32, dtype=wp.vec3),
+        ],
+        outputs=[w_out],
+      )
+      w = w_out.numpy()
+      np.testing.assert_allclose(w.sum(axis=1), 1.0, atol=1e-6)
+      self.assertTrue(np.all(w >= -1e-6))
+      closest = w[:, 0:1] * a32 + w[:, 1:2] * b32 + w[:, 2:3] * c32
+      got_dist = np.linalg.norm(p32 - closest, axis=1)
+      exact_dist = np.minimum(_seg_dist(p32, a32, b32), np.minimum(_seg_dist(p32, a32, c32), _seg_dist(p32, b32, c32)))
+      np.testing.assert_allclose(got_dist, exact_dist, atol=atol)
+
+    rng = np.random.default_rng(12345)
+    n = 300
+
+    # Exact collinear batch (C between A and B, C beyond B, C before A).
+    a = 0.3 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))
+    b = a + 0.4 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))
+    s = np.concatenate(
+      [
+        0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+        1.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+        -0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=n),
+      ]
+    )
+    c = a + s[:, None] * (b - a)
+    u = 0.5 + 0.7 * rng.uniform(-1.0, 1.0, size=3 * n)
+    p = a + u[:, None] * (b - a) + 0.09 * rng.uniform(-1.0, 1.0, size=(3 * n, 3))
+    _run_batch(p, a, b, c, atol=1e-5)
+
+    # Nearly-collinear batch (h/L = 5e-4, just above _BOXBOX_PAREPS=1e-7).
+    a2 = 0.3 * rng.uniform(-1.0, 1.0, size=(n, 3))
+    ab2 = 0.4 * rng.uniform(-1.0, 1.0, size=(n, 3))
+    ab2_len = np.linalg.norm(ab2, axis=1, keepdims=True)
+    ab2 = np.where(ab2_len < 0.05, np.array([0.3, 0.0, 0.0]), ab2)
+    ab2_len = np.linalg.norm(ab2, axis=1, keepdims=True)
+    b2 = a2 + ab2
+    axis = np.where(np.abs(ab2[:, :1]) <= np.abs(ab2[:, 1:2]), np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))
+    perp = np.cross(ab2, axis)
+    perp /= np.linalg.norm(perp, axis=1, keepdims=True)
+    s2 = 0.5 + 0.45 * rng.uniform(-1.0, 1.0, size=(n, 1))
+    c2 = a2 + s2 * ab2 + 5e-4 * ab2_len * perp
+    u2 = 0.5 + 0.7 * rng.uniform(-1.0, 1.0, size=(n, 1))
+    p2 = a2 + u2 * ab2 + 0.09 * rng.uniform(-1.0, 1.0, size=(n, 3))
+    _run_batch(p2, a2, b2, c2, atol=1e-3)
+
+    # Short-edge needle batch (|AC| = 1e-7 and 1e-4 at 45 deg, so sin^2(angle A) = 0.5)
+    # plus an all-coincident degenerate triangle exercising safe_div(dot1, ab2).
+    u_dir = ab2 / ab2_len
+    a3 = np.zeros((n, 3))
+    b3 = u_dir
+    c3 = 1e-7 * (u_dir + perp)
+    p3 = u2 * u_dir + 0.09 * rng.uniform(-1.0, 1.0, size=(n, 3))
+    _run_batch(p3, a3, b3, c3, atol=1e-5)
+
+    c4 = a2 + 1e-4 * ab2 + 1e-4 * ab2_len * perp
+    _run_batch(p2, a2, b2, c4, atol=2e-4)
+
+    z = np.zeros((1, 3))
+    _run_batch(np.array([[0.2, -0.3, 0.4]]), z, z, z, atol=1e-5)
+
 
 @wp.kernel(enable_backward=False)
 def box_triangle_kernel(
@@ -774,6 +869,8 @@ def capsule_triangle_kernel(
   tri_radius: float,
   margin: float,
   nbr_mask: int,
+  edge_own: int,
+  nbr_active: int,
   nbr0: wp.vec3,
   nbr1: wp.vec3,
   nbr2: wp.vec3,
@@ -794,6 +891,8 @@ def capsule_triangle_kernel(
     tri_radius,
     margin,
     nbr_mask,
+    edge_own,
+    nbr_active,
     nbr0,
     nbr1,
     nbr2,
@@ -802,6 +901,21 @@ def capsule_triangle_kernel(
   dist_out[0] = dist
   pos_out[0] = pos
   normal_out[0] = normal
+
+
+@wp.kernel(enable_backward=False)
+def seg_touches_triangle_kernel(
+  # In:
+  a: wp.vec3,
+  b: wp.vec3,
+  c: wp.vec3,
+  e: wp.vec3,
+  v: wp.vec3,
+  edge_dst: float,
+  # Out:
+  out: wp.array[int],
+):
+  out[0] = int(collision_primitive_core._seg_touches_triangle(a, b, b - a, c, e, v, edge_dst))
 
 
 class CapsuleTriangleTest(parameterized.TestCase):
@@ -822,6 +936,8 @@ class CapsuleTriangleTest(parameterized.TestCase):
     nbr0: np.ndarray | None = None,
     nbr1: np.ndarray | None = None,
     nbr2: np.ndarray | None = None,
+    edge_own: int = 7,
+    nbr_active: int | None = None,
   ):
     """Helper to run the capsule_triangle kernel and return active contacts."""
     ncon = wp.zeros(1, dtype=int)
@@ -830,6 +946,7 @@ class CapsuleTriangleTest(parameterized.TestCase):
     normal = wp.zeros(1, dtype=mat83)
 
     z = np.zeros(3)
+    active = nbr_mask if nbr_active is None else nbr_active
     wp.launch(
       capsule_triangle_kernel,
       dim=1,
@@ -844,6 +961,8 @@ class CapsuleTriangleTest(parameterized.TestCase):
         tri_radius,
         margin,
         nbr_mask,
+        edge_own,
+        active,
         wp.vec3(z if nbr0 is None else nbr0),
         wp.vec3(z if nbr1 is None else nbr1),
         wp.vec3(z if nbr2 is None else nbr2),
@@ -1103,6 +1222,162 @@ class CapsuleTriangleTest(parameterized.TestCase):
     self.assertTrue(np.all(np.isfinite(pos)))
     self.assertTrue(np.all(np.isfinite(normal)))
     np.testing.assert_allclose(dist[0], -0.02, atol=1e-6)
+
+  @parameterized.named_parameters(
+    dict(
+      testcase_name="owner_ridge",
+      pos=(0.0, 0.5, 0.03),
+      ab=(1.0, 0.0, 0.0),
+      t3=(-1.0, 0.5, -0.5),
+      nbr2=(1.0, 0.5, -0.5),
+      expected_ncon=1,
+      expected_dist=-0.02,
+      expected_normal=(0.0, 0.0, -1.0),
+    ),
+    dict(
+      testcase_name="non_owner_ridge",
+      pos=(0.0, 0.5, 0.03),
+      ab=(1.0, 0.0, 0.0),
+      t3=(-1.0, 0.5, -0.5),
+      nbr2=(1.0, 0.5, -0.5),
+      edge_own=0,
+      expected_ncon=0,
+    ),
+    dict(
+      testcase_name="piercing_flat",
+      pos=(0.02, 0.5, 0.4),
+      ab=(0.0, 0.0, 1.0),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(1.0, 0.5, 0.0),
+      expected_ncon=0,
+    ),
+    dict(
+      testcase_name="inactive_non_owner",
+      pos=(0.0, 0.5, 0.03),
+      ab=(1.0, 0.0, 0.0),
+      t3=(-1.0, 0.5, -0.5),
+      nbr2=(1.0, 0.5, -0.5),
+      edge_own=0,
+      nbr_active=0,
+      expected_ncon=1,
+      expected_dist=-0.02,
+    ),
+    dict(
+      testcase_name="concave_fold",
+      pos=(0.0, 0.25, 0.03),
+      ab=(3.0, 0.0, 0.0),
+      t3=(-1.0, 0.5, 0.03),
+      nbr2=(1.0, 0.5, 0.03),
+      interior_only=True,
+      expected_ncon=1,
+      expected_dist=-0.02,
+      expected_normal=(0.0, 0.0, -1.0),
+    ),
+    dict(
+      testcase_name="folded_pierce",
+      pos=(0.02, 0.5, 0.4),
+      ab=(0.0, 0.0, 1.0),
+      t3=(-0.1, 0.5, 1.0),
+      nbr2=(1.0, 0.5, 0.0),
+      expected_ncon=0,
+    ),
+    dict(
+      testcase_name="pinned_non_owner",
+      pos=(0.02, 0.5, 0.4),
+      ab=(0.0, 0.0, 1.0),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(1.0, 0.5, 0.0),
+      nbr_active=0,
+      expected_ncon=1,
+      expected_dist=-0.03,
+      expected_normal=(-1.0, 0.0, 0.0),
+    ),
+    dict(
+      testcase_name="endpoint_on_plane_active",
+      pos=(0.0, 0.5, 0.04),
+      ab=(-0.4, 0.0, 0.08),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(1.0, 0.5, 0.0),
+      expected_ncon=0,
+    ),
+    dict(
+      testcase_name="endpoint_on_plane_inactive",
+      pos=(0.0, 0.5, 0.04),
+      ab=(-0.4, 0.0, 0.08),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(1.0, 0.5, 0.0),
+      nbr_active=0,
+      expected_ncon=1,
+    ),
+    dict(
+      testcase_name="degenerate_neighbor",
+      pos=(0.02, 0.5, 0.4),
+      ab=(0.0, 0.0, 1.0),
+      t3=(-1.0, 0.5, 0.0),
+      nbr2=(0.0, 0.5, 0.0),
+      expected_ncon=1,
+      expected_dist=-0.03,
+      expected_normal=(-1.0, 0.0, 0.0),
+    ),
+  )
+  def test_capsule_interior_edge_ownership_and_piercing(
+    self,
+    pos,
+    ab,
+    t3,
+    nbr2,
+    expected_ncon,
+    edge_own=0b100,
+    nbr_active=0b100,
+    interior_only=False,
+    expected_dist=None,
+    expected_normal=None,
+  ):
+    """Interior edge emitted only by owner, skipped when shaft touches active neighbor."""
+    ab_arr = np.asarray(ab, dtype=float)
+    length = float(np.linalg.norm(ab_arr))
+    dist, cpos, normal = self._run_capsule_triangle(
+      np.asarray(pos),
+      ab_arr / length,
+      0.05,
+      0.5 * length,
+      np.array([0.0, 0.0, 0.0]),
+      np.array([0.0, 1.0, 0.0]),
+      np.asarray(t3),
+      0.0,
+      margin=0.0,
+      nbr_mask=0b100,
+      nbr2=np.asarray(nbr2),
+      edge_own=edge_own,
+      nbr_active=nbr_active,
+    )
+    if interior_only:
+      idx = [i for i in range(len(dist)) if abs(cpos[i][0]) < 0.1]
+      dist, normal = dist[idx], normal[idx]
+    self.assertEqual(len(dist), expected_ncon)
+    if expected_dist is not None:
+      np.testing.assert_allclose(dist[0], expected_dist, atol=1e-6)
+    if expected_normal is not None:
+      np.testing.assert_allclose(normal[0], expected_normal, atol=1e-6)
+
+  @parameterized.parameters((0.5, 1), (1.5, 0))
+  def test_seg_touches_triangle_coplanar(self, x, expected):
+    """Coplanar crossing with endpoints outside T1 exercises _segment_weights branch."""
+    touch_out = wp.full(1, -1, dtype=int)
+    wp.launch(
+      seg_touches_triangle_kernel,
+      dim=1,
+      inputs=[
+        wp.vec3(x, -0.5, 0.0),
+        wp.vec3(x, 1.5, 0.0),
+        wp.vec3(0.0, 0.0, 0.0),
+        wp.vec3(0.0, 1.0, 0.0),
+        wp.vec3(1.0, 0.5, 0.0),
+        x,
+      ],
+      outputs=[touch_out],
+    )
+    self.assertEqual(touch_out.numpy()[0], expected)
 
 
 @wp.kernel(enable_backward=False)
@@ -1713,6 +1988,486 @@ class CapsuleTetrahedronTest(parameterized.TestCase):
     # the closest point on the tetrahedron is on the plane through the origin normal to the contact
     # normal, and the contact is at half the depth from it
     np.testing.assert_allclose(np.dot(pos.numpy()[0], expected_normal), 0.5 * (radius - separation), atol=1e-6)
+
+
+@wp.kernel(enable_backward=False)
+def box_tetrahedron_kernel(
+  # In:
+  box_pos: wp.vec3,
+  box_rot: wp.mat33,
+  box_size: wp.vec3,
+  v0: wp.vec3,
+  v1: wp.vec3,
+  v2: wp.vec3,
+  v3: wp.vec3,
+  tet_radius: float,
+  margin: float,
+  # Out:
+  valid_out: wp.array[bool],
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  valid, dist, pos, normal = collision_primitive_core.box_tetrahedron(
+    box_pos, box_rot, box_size, v0, v1, v2, v3, tet_radius, margin
+  )
+  valid_out[0] = valid
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+
+
+class BoxTetrahedronTest(parameterized.TestCase):
+  """Tests for box_tetrahedron collision with the unit tetrahedron."""
+
+  _SQRT1_3 = np.sqrt(1.0 / 3.0)
+
+  @parameterized.named_parameters(
+    # box face pressing into bottom tet face z = 0 by 0.02
+    ("box_face_penetrating", [0.25, 0.25, -0.08], [0.1, 0.1, 0.1], 0.0, -0.02, [0.0, 0.0, 1.0]),
+    # box corner (-0.1,-0.1,-0.1) poking into diagonal face x + y + z = 1
+    ("box_corner_tet_face", [0.4, 0.4, 0.45], [0.1, 0.1, 0.1], 0.0, -0.05 * _SQRT1_3, [-_SQRT1_3] * 3),
+    # separated tet vertex (0,0,0) within tet_radius of box corner (0.1,0.1,0.1)
+    ("separated_kkt_vertex", [-0.11, -0.11, -0.11], [0.1, 0.1, 0.1], 0.03, np.sqrt(3.0) * 0.01 - 0.03, [_SQRT1_3] * 3),
+    # box flat face separated by 0.01 below bottom tet face z = 0, within tet_radius = 0.02
+    ("separated_parallel_face", [0.25, 0.25, -0.11], [0.1, 0.1, 0.1], 0.02, -0.01, [0.0, 0.0, 1.0]),
+  )
+  def test_box_tetrahedron(self, box_pos, box_size, tet_radius, expected_dist, expected_normal):
+    valid = wp.zeros(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    tet = [wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0), wp.vec3(0.0, 0.0, 1.0)]
+    wp.launch(
+      box_tetrahedron_kernel,
+      dim=1,
+      inputs=[wp.vec3(box_pos), wp.mat33(np.eye(3)), wp.vec3(box_size), *tet, tet_radius, 0.05],
+      outputs=[valid, dist, pos, normal],
+    )
+    self.assertTrue(valid.numpy()[0])
+    np.testing.assert_allclose(dist.numpy()[0], expected_dist, atol=1e-5)
+    np.testing.assert_allclose(normal.numpy()[0], expected_normal, atol=1e-5)
+
+  def test_degenerate_tetrahedron(self):
+    valid = wp.ones(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    tet = [wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.3, 0.0, -0.1), wp.vec3(0.0, 0.3, -0.2), wp.vec3(0.3, 0.3, -0.3)]
+    wp.launch(
+      box_tetrahedron_kernel,
+      dim=1,
+      inputs=[wp.vec3(0.15, 0.15, -0.15), wp.mat33(np.eye(3)), wp.vec3(0.1, 0.1, 0.1), *tet, 0.0, 0.01],
+      outputs=[valid, dist, pos, normal],
+    )
+    self.assertFalse(valid.numpy()[0])
+    np.testing.assert_allclose(dist.numpy()[0], collision_primitive_core.MJ_MAXVAL, atol=1e-6)
+
+
+@wp.kernel(enable_backward=False)
+def triangle_triangle_kernel(
+  # In:
+  a0: wp.vec3,
+  a1: wp.vec3,
+  a2: wp.vec3,
+  r1: float,
+  b0: wp.vec3,
+  b1: wp.vec3,
+  b2: wp.vec3,
+  r2: float,
+  margin: float,
+  # Out:
+  valid_out: wp.array[bool],
+  dist_out: wp.array[float],
+  pos_out: wp.array[wp.vec3],
+  normal_out: wp.array[wp.vec3],
+):
+  valid, dist, pos, normal = collision_primitive_core.triangle_triangle(a0, a1, a2, r1, b0, b1, b2, r2, margin)
+  valid_out[0] = valid
+  dist_out[0] = dist
+  pos_out[0] = pos
+  normal_out[0] = normal
+
+
+@wp.kernel
+def tri_closest_with_normal_kernel(
+  # In:
+  queries: wp.array[wp.vec3],
+  v0: wp.vec3,
+  v1: wp.vec3,
+  v2: wp.vec3,
+  nunit: wp.vec3,
+  # Out:
+  pts_out: wp.array[wp.vec3],
+):
+  i = wp.tid()
+  v = wp.mat33()
+  v[0] = v0
+  v[1] = v1
+  v[2] = v2
+  e = wp.mat33()
+  e[0] = v1 - v0
+  e[1] = v2 - v1
+  e[2] = v0 - v2
+  e2 = wp.vec3(wp.dot(e[0], e[0]), wp.dot(e[1], e[1]), wp.dot(e[2], e[2]))
+  x = queries[i]
+  h = wp.dot(x - v0, nunit)
+  pts_out[i] = collision_primitive_core._tri_closest_with_normal(x, v, e, e2, nunit, h)
+
+
+class TriangleTriangleTest(parameterized.TestCase):
+  """Tests for analytic triangle_triangle narrowphase."""
+
+  def _run_tri_tri(self, a, r1, b, r2, margin=0.0):
+    valid = wp.zeros(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    wp.launch(
+      triangle_triangle_kernel,
+      dim=1,
+      inputs=[
+        wp.vec3(a[0]),
+        wp.vec3(a[1]),
+        wp.vec3(a[2]),
+        float(r1),
+        wp.vec3(b[0]),
+        wp.vec3(b[1]),
+        wp.vec3(b[2]),
+        float(r2),
+        float(margin),
+      ],
+      outputs=[valid, dist, pos, normal],
+    )
+    return bool(valid.numpy()[0]), float(dist.numpy()[0]), pos.numpy()[0], normal.numpy()[0]
+
+  @staticmethod
+  def _dist_point_tri(pt, tri):
+    a, b, c = [np.asarray(v, dtype=np.float64) for v in tri]
+    p = np.asarray(pt, dtype=np.float64)
+    ab, ac, ap = b - a, c - a, p - a
+    d1, d2 = np.dot(ab, ap), np.dot(ac, ap)
+    if d1 <= 0.0 and d2 <= 0.0:
+      return float(np.linalg.norm(p - a))
+    bp = p - b
+    d3, d4 = np.dot(ab, bp), np.dot(ac, bp)
+    if d3 >= 0.0 and d4 <= d3:
+      return float(np.linalg.norm(p - b))
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+      v = d1 / (d1 - d3)
+      return float(np.linalg.norm(p - (a + v * ab)))
+    cp = p - c
+    d5, d6 = np.dot(ab, cp), np.dot(ac, cp)
+    if d6 >= 0.0 and d5 <= d6:
+      return float(np.linalg.norm(p - c))
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+      w = d2 / (d2 - d6)
+      return float(np.linalg.norm(p - (a + w * ac)))
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+      w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+      return float(np.linalg.norm(p - (b + w * (c - b))))
+    denom = 1.0 / (va + vb + vc)
+    v = vb * denom
+    w = vc * denom
+    return float(np.linalg.norm(p - (a + ab * v + ac * w)))
+
+  def _assert_witness_and_mtv(self, a, r1, b, r2, dist, pos, nrm, tol=5e-4):
+    np.testing.assert_allclose(np.linalg.norm(nrm), 1.0, atol=1e-4)
+    p1 = pos - (r1 + 0.5 * dist) * nrm
+    p2 = pos + (r2 + 0.5 * dist) * nrm
+    self.assertLessEqual(self._dist_point_tri(p1, a), tol)
+    self.assertLessEqual(self._dist_point_tri(p2, b), tol)
+    max_t1 = max(float(np.dot(v, nrm)) for v in a)
+    min_t2 = min(float(np.dot(v, nrm)) for v in b)
+    np.testing.assert_allclose(min_t2 - max_t1, dist + r1 + r2, atol=tol)
+
+  @parameterized.named_parameters(
+    (
+      "vertex_face_separated",
+      [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+      0.003,
+      [[0.25, 0.25, 0.004], [0.25, 0.75, 0.5], [0.75, 0.25, 0.5]],
+      0.005,
+      0.0,
+      -0.004,
+      [0.25, 0.25, 0.001],
+      [0.0, 0.0, 1.0],
+    ),
+    (
+      "vertex_face_penetrating",
+      [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+      0.003,
+      [[0.25, 0.25, -0.02], [0.25, 0.75, 0.5], [0.75, 0.25, 0.5]],
+      0.005,
+      0.0,
+      -0.028,
+      [0.25, 0.25, -0.011],
+      [0.0, 0.0, 1.0],
+    ),
+    (
+      "skew_edge_edge",
+      [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+      0.004,
+      [[0.0, -1.0, 0.003], [0.0, 1.0, 0.003], [0.0, 0.0, 1.003]],
+      0.004,
+      0.0,
+      -0.005,
+      [0.0, 0.0, 0.0015],
+      [0.0, 0.0, 1.0],
+    ),
+    (
+      "coplanar_separated",
+      [[-0.1, 0.0, 0.0], [0.0, 0.0, 0.0], [-0.05, 0.1, 0.0]],
+      0.004,
+      [[0.003, -0.05, 0.0], [0.003, 0.05, 0.0], [0.1, 0.0, 0.0]],
+      0.004,
+      0.0,
+      -0.005,
+      [0.0015, 0.0, 0.0],
+      [1.0, 0.0, 0.0],
+    ),
+    (
+      "parallel_stacked_centroid",
+      [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.1, 0.0]],
+      0.005,
+      [[0.0, 0.0, 0.008], [0.1, 0.0, 0.008], [0.1, 0.1, 0.008]],
+      0.005,
+      0.0,
+      -0.002,
+      [2.0 / 30.0, 1.0 / 30.0, 0.004],
+      [0.0, 0.0, 1.0],
+    ),
+    # Canonical T2 face normal winning (best_kind == 1): a0 < b0 avoids swap,
+    # and T1 pokes into horizontal T2.
+    (
+      "t2_face_normal_penetrating",
+      [[0.9, 0.25, 0.5], [1.25, 0.25, -0.02], [1.25, 0.75, 0.5]],
+      0.005,
+      [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+      0.003,
+      0.0,
+      -0.028,
+      [1.25, 0.25, -0.011],
+      [0.0, 0.0, -1.0],
+    ),
+    # Regime 2 intersecting edge-edge cross axis (best_kind == 2).
+    (
+      "edge_edge_penetrating",
+      [[-1.0, 0.0, 0.01], [1.0, 0.0, 0.01], [0.0, 0.0, -1.0]],
+      0.004,
+      [[0.0, -1.0, -0.01], [0.0, 1.0, -0.01], [0.0, 0.0, 1.0]],
+      0.004,
+      0.0,
+      -0.028,
+      [0.0, 0.0, 0.0],
+      [0.0, 0.0, 1.0],
+    ),
+    # Parallel edge over face (ntie == 2, exercises _clip_seg_tri_prism).
+    (
+      "parallel_edge_segment_clip",
+      [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+      0.005,
+      [[-0.2, 0.2, 0.004], [1.2, 0.2, 0.004], [0.2, 0.2, 0.5]],
+      0.005,
+      0.0,
+      -0.006,
+      [0.4, 0.2, 0.002],
+      [0.0, 0.0, 1.0],
+    ),
+    # Coplanar intersecting overlap (Regime 2 ntie == 3, exercises _clip_tri_tri_prism).
+    (
+      "coplanar_intersecting_overlap",
+      [[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0]],
+      0.004,
+      [[0.05, 0.05, 0.0], [0.15, 0.05, 0.0], [0.05, 0.15, 0.0]],
+      0.004,
+      0.0,
+      -0.008,
+      [0.05 + 0.1 / 3.0, 0.05 + 0.1 / 3.0, 0.0],
+      [0.0, 0.0, 1.0],
+    ),
+  )
+  def test_triangle_triangle(self, a, r1, b, r2, margin, expected_dist, expected_pos, expected_normal):
+    valid, dist, pos, normal = self._run_tri_tri(a, r1, b, r2, margin)
+    self.assertTrue(valid)
+    np.testing.assert_allclose(dist, expected_dist, atol=1e-5)
+    np.testing.assert_allclose(pos, expected_pos, atol=1e-5)
+    np.testing.assert_allclose(normal, expected_normal, atol=1e-5)
+    self._assert_witness_and_mtv(a, r1, b, r2, dist, pos, normal, tol=1e-4)
+
+    # Bit-exact antisymmetry under T1 <-> T2 swap.
+    valid_s, dist_s, pos_s, normal_s = self._run_tri_tri(b, r2, a, r1, margin)
+    self.assertTrue(valid_s)
+    self.assertEqual(dist, dist_s)
+    np.testing.assert_array_equal(pos, pos_s)
+    np.testing.assert_array_equal(normal, -normal_s)
+
+  def test_rotated_edge_cases_and_invariants(self):
+    """Covers rotated SO(3) poses, misses, near-touch, edgebias, clips, and extreme scales."""
+    rot = _rot(0, 37.0) @ _rot(1, 53.0) @ _rot(2, 71.0)
+    off = np.array([0.37, -0.61, 1.19])
+
+    def xf(pts, r=rot, o=off):
+      return (np.asarray(pts) @ r.T + o).tolist()
+
+    # Miss with margin=0 and hit with margin>0.
+    a_sep = xf([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    b_sep = xf([[0.25, 0.25, 0.015], [0.25, 0.75, 0.5], [0.75, 0.25, 0.5]])
+    v0, d0, _, _ = self._run_tri_tri(a_sep, 0.005, b_sep, 0.005, margin=0.0)
+    self.assertTrue(v0)
+    self.assertGreaterEqual(d0, 0.0)
+    v1, d1, p1, n1 = self._run_tri_tri(a_sep, 0.005, b_sep, 0.005, margin=0.01)
+    self.assertTrue(v1)
+    np.testing.assert_allclose(d1, 0.005, atol=1e-4)
+    self._assert_witness_and_mtv(a_sep, 0.005, b_sep, 0.005, d1, p1, n1)
+
+    # Rotated orthogonal skew edges near z ~ touch (no Regime-2 stale best_gap).
+    for z in (2e-7, 9e-7, 1e-6, 1.5e-6, 5e-6):
+      a = xf([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, -0.5]])
+      b = xf([[0.0, -0.5, z], [0.0, 0.5, z], [0.0, 0.0, 0.5]])
+      ok, dist, pos, nrm = self._run_tri_tri(a, 0.005, b, 0.005)
+      self.assertTrue(ok)
+      np.testing.assert_allclose(dist, z - 0.01, atol=1e-4)
+      self.assertGreater(float(np.dot(nrm, rot[:, 2])), 0.999)
+      self._assert_witness_and_mtv(a, 0.005, b, 0.005, dist, pos, nrm)
+
+    # Rotated coplanar inner-in-outer and 6-gon Star-of-David overlap.
+    outer = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    inner = [[0.2, 0.2, 0.0], [0.3, 0.2, 0.0], [0.2, 0.3, 0.0]]
+    inner_cen = np.array([0.7 / 3.0, 0.7 / 3.0, 0.0])
+    for i in range(10):
+      ri = _rot(0, 29.0 * i + 7.0) @ _rot(1, 47.0 * i + 13.0) @ _rot(2, 83.0 * i + 3.0)
+      a, b = xf(outer, ri, off), xf(inner, ri, off)
+      ok, dist, pos, nrm = self._run_tri_tri(a, 0.005, b, 0.005)
+      self.assertTrue(ok)
+      np.testing.assert_allclose(dist, -0.01, atol=1e-4)
+      np.testing.assert_allclose(pos, ri @ inner_cen + off, atol=1e-4)
+
+    s3 = np.sqrt(3.0)
+    up = [[0.0, 1.0, 0.0], [-0.5 * s3, -0.5, 0.0], [0.5 * s3, -0.5, 0.0]]
+    dn = [[0.0, -1.0, 0.0], [0.5 * s3, 0.5, 0.0], [-0.5 * s3, 0.5, 0.0]]
+    ok, dist, pos, nrm = self._run_tri_tri(xf(up), 0.005, xf(dn), 0.005)
+    self.assertTrue(ok)
+    np.testing.assert_allclose(pos, off, atol=1e-4)
+
+    # Edgebias-band tilted incident edge stays inside T1.
+    a_eb = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    for dz in (1e-5, 5e-5, 2e-4):
+      b_eb = [[-0.5, 0.3, -0.1], [0.3, 0.3, -0.1 + dz], [0.3, 0.3, 1.0]]
+      ok, dist, pos, nrm = self._run_tri_tri(a_eb, 0.005, b_eb, 0.005)
+      self.assertTrue(ok)
+      self.assertGreaterEqual(pos[0], -1e-3)
+      self._assert_witness_and_mtv(a_eb, 0.005, b_eb, 0.005, dist, pos, nrm, tol=1e-3)
+
+    # Small-angle skew EE (Binet-Cauchy + r=0 reversed-e2 & disjoint).
+    th = 3e-3
+    ct, st = np.cos(th), np.sin(th)
+    a_sk = xf([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, -0.5]])
+    b_sk = xf([[0.1 - 0.5 * ct, -0.5 * st, 1e-5], [0.1 + 0.5 * ct, 0.5 * st, 1e-5], [0.1, 0.0, 0.5]])
+    ok, dist, pos, nrm = self._run_tri_tri(a_sk, 0.005, b_sk, 0.005)
+    self.assertTrue(ok)
+    self.assertGreater(float(np.dot(nrm, rot[:, 2])), 0.999)
+
+    th_r0 = 2e-4
+    c0, s0 = np.cos(th_r0), np.sin(th_r0)
+    a_r0 = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 0.0, -0.5]]
+    b_r0_sep = [[0.5 - 0.5 * c0, -0.5 * s0, 1e-5], [0.5 + 0.5 * c0, 0.5 * s0, 1e-5], [0.5, 0.0, 0.5]]
+    b_r0_hit = [[0.5 + 0.5 * c0, 0.5 * s0, -1e-5], [0.5 - 0.5 * c0, -0.5 * s0, -1e-5], [0.5, 0.0, 0.5]]
+    ok_s, d_s, _, _ = self._run_tri_tri(a_r0, 0.0, b_r0_sep, 0.0)
+    self.assertTrue(ok_s)
+    self.assertGreaterEqual(d_s, 0.0)
+    ok_h, d_h, _, _ = self._run_tri_tri(a_r0, 0.0, b_r0_hit, 0.0)
+    self.assertTrue(ok_h)
+    self.assertLess(d_h, 0.0)
+
+    # Rotated grazing V-on-E on a 20 m edge at g = 0 stays at midpoint.
+    a_gr = xf([[0.0, 0.0, 0.0], [-0.5, -0.5, -1.0], [0.5, -0.5, -1.0]])
+    b_gr = xf([[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    ok, dist, pos, nrm = self._run_tri_tri(a_gr, 0.005, b_gr, 0.005)
+    self.assertTrue(ok)
+    self.assertLess(float(np.linalg.norm(pos - off)), 5e-3)
+
+    # Rotated segment lying on T1's edge + extreme float32 scales (1e-7, 1e7).
+    for scale in (1e-7, 1.0, 1e7):
+      a_sc = xf(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]) * scale, rot, off * scale)
+      b_sc = xf(np.array([[0.2, 0.2, 0.004], [0.2, 0.6, 0.5], [0.6, 0.2, 0.5]]) * scale, rot, off * scale)
+      ok, dist, _, _ = self._run_tri_tri(a_sc, 0.005 * scale, b_sc, 0.005 * scale)
+      self.assertTrue(ok)
+      np.testing.assert_allclose(dist, -0.006 * scale, rtol=1e-3, atol=1e-6 * scale)
+
+    a_eo = xf([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    b_eo = xf([[-0.2, 0.0, 0.004], [1.2, 0.0, 0.004], [0.5, 0.0, 1.0]])
+    ok, dist, pos, _ = self._run_tri_tri(a_eo, 0.005, b_eo, 0.005)
+    self.assertTrue(ok)
+    np.testing.assert_allclose(pos, rot @ np.array([0.5, 0.0, 0.002]) + off, atol=1e-3)
+
+    # Cyclic needle permutation invariance & NaN fallback.
+    needle = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1e-3, 0.0]]
+    b_nd = [[0.5, 0.0005, 0.004], [0.5, 0.5, 0.5], [0.9, 0.0005, 0.5]]
+    ok_ref, d_ref, p_ref, n_ref = self._run_tri_tri(needle, 0.005, b_nd, 0.005)
+    self.assertTrue(ok_ref)
+    for perm in ((1, 2, 0), (2, 0, 1), (0, 2, 1)):
+      ok_p, d_p, p_p, n_p = self._run_tri_tri([needle[k] for k in perm], 0.005, b_nd, 0.005)
+      self.assertEqual(ok_p, ok_ref)
+      np.testing.assert_allclose(d_p, d_ref, atol=1e-5)
+      np.testing.assert_allclose(p_p, p_ref, atol=1e-5)
+      np.testing.assert_allclose(n_p, n_ref, atol=1e-5)
+    # Needle with n^2/lmax^4 = 1e-6 in (1e-7, 1e-5] (tri_weights collapses to longest edge):
+    # verify _tri_closest_with_normal projects interior queries onto the face + edge/vertex.
+    h = 1e-3
+    q_pts = wp.array(
+      [
+        wp.vec3(0.2, 0.4 * h, 0.2 * h),  # face interior
+        wp.vec3(0.2, 1.5 * h, 0.2 * h),  # outside hypotenuse
+        wp.vec3(-0.1, -0.1, 0.2 * h),  # outside vertex 0
+      ],
+      dtype=wp.vec3,
+    )
+    pts_out = wp.full(3, wp.vec3(wp.inf), dtype=wp.vec3)
+    wp.launch(
+      tri_closest_with_normal_kernel,
+      dim=3,
+      inputs=[q_pts, wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, h, 0.0), wp.vec3(0.0, 0.0, 1.0)],
+      outputs=[pts_out],
+    )
+    pts_np = pts_out.numpy()
+    np.testing.assert_allclose(pts_np[0], [0.2, 0.4 * h, 0.0], atol=1e-7)
+    np.testing.assert_allclose(pts_np[1], [0.2, 0.8 * h, 0.0], atol=1e-5)
+    np.testing.assert_allclose(pts_np[2], [0.0, 0.0, 0.0], atol=1e-7)
+    # Separated needle in Regime 1 (bypassing faceSupportWitness into _tri_tri_closest_pair).
+    b_nd_sep = [[0.2, 0.4 * h, 0.2 * h], [0.2, 0.4 * h + 0.1, -0.01], [0.3, 0.4 * h + 0.1, -0.01]]
+    ok_ns, d_ns, p_ns, n_ns = self._run_tri_tri(needle, 0.1 * h, b_nd_sep, 0.1 * h, margin=0.1 * h)
+    self.assertTrue(ok_ns)
+    self._assert_witness_and_mtv(needle, 0.1 * h, b_nd_sep, 0.1 * h, d_ns, p_ns, n_ns, tol=1e-5)
+    ok_nan, _, _, _ = self._run_tri_tri([[np.nan, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], 0.005, b_nd, 0.005)
+    self.assertFalse(ok_nan)
+
+  def test_degenerate_triangle(self):
+    valid = wp.ones(1, dtype=bool)
+    dist = wp.full(1, wp.inf, dtype=float)
+    pos = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    normal = wp.full(1, wp.vec3(wp.inf), dtype=wp.vec3)
+    wp.launch(
+      triangle_triangle_kernel,
+      dim=1,
+      inputs=[
+        wp.vec3(0.0, 0.0, 0.0),
+        wp.vec3(0.1, 0.0, 0.0),
+        wp.vec3(0.05, 0.0, 0.0),
+        0.005,
+        wp.vec3(0.0, -0.05, 0.004),
+        wp.vec3(0.1, -0.05, 0.004),
+        wp.vec3(0.05, 0.05, 0.004),
+        0.005,
+        0.0,
+      ],
+      outputs=[valid, dist, pos, normal],
+    )
+    self.assertFalse(valid.numpy()[0])
+    np.testing.assert_allclose(dist.numpy()[0], collision_primitive_core.MJ_MAXVAL, atol=1e-6)
 
 
 if __name__ == "__main__":

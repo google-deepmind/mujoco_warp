@@ -42,11 +42,14 @@ from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import SolverType
+from mujoco_warp._src.types import TendonRef
 from mujoco_warp._src.types import TendonType
 from mujoco_warp._src.types import TileSet
 from mujoco_warp._src.types import TrnType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.types import vec5
+from mujoco_warp._src.types import vec8
+from mujoco_warp._src.types import vec9
 from mujoco_warp._src.types import vec10
 from mujoco_warp._src.types import vec12
 from mujoco_warp._src.warp_util import cache_kernel
@@ -455,9 +458,13 @@ def _flex_vertices(
   # Model:
   flex_interp: wp.array[int],
   flex_cellnum: wp.array[wp.vec3i],
+  flex_cagevertadr: wp.array[int],
   flex_nodeadr: wp.array[int],
+  flex_vertadr: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_vertcell: wp.array[int],
+  flex_vertnode: wp.array[wp.vec4i],
+  flex_vertweight: wp.array[wp.vec4],
   flex_vert: wp.array[wp.vec3],
   flex_vert0: wp.array[wp.vec3],
   flex_centered: wp.array[bool],
@@ -473,8 +480,20 @@ def _flex_vertices(
   f = flex_vertflexid[vertid]
 
   order = flex_interp[f]
-  if order != 0:
-    # Interpolated flex: vertex position = weighted sum of node positions
+  if order < 0:
+    # Shell cage mode: 4-node linear barycentric binding onto coarse cage nodes
+    cv = flex_cagevertadr[f] + (vertid - flex_vertadr[f])
+    vn = flex_vertnode[cv]
+    vw = flex_vertweight[cv]
+    nstart = flex_nodeadr[f]
+    result = wp.vec3(0.0, 0.0, 0.0)
+    for k in range(4):
+      w = vw[k]
+      if w != 0.0:
+        result += w * flexnode_xpos_in[worldid, nstart + vn[k]]
+    flexvert_xpos_out[worldid, vertid] = result
+  elif order > 0:
+    # Volumetric interpolated flex: vertex position = trilinear sum of cell node positions
     coord = flex_vert0[vertid]
     cn = flex_cellnum[f]
     cx = cn[0]
@@ -509,59 +528,23 @@ def _flex_vertices(
     nz_g = cz + 1
     nstart = flex_nodeadr[f]
 
-    if order > 0:
-      # Direct 8-corner trilinear interpolation without TFI inner loops.
-      wx0 = 1.0 - local_x
-      wy0 = 1.0 - local_y
-      wz0 = 1.0 - local_z
-      base = nstart + (ci * ny_g + cj) * nz_g + ck
-      sy = nz_g
-      sx = ny_g * nz_g
-      result = (
-        (wx0 * wy0 * wz0) * flexnode_xpos_in[worldid, base]
-        + (wx0 * wy0 * local_z) * flexnode_xpos_in[worldid, base + 1]
-        + (wx0 * local_y * wz0) * flexnode_xpos_in[worldid, base + sy]
-        + (wx0 * local_y * local_z) * flexnode_xpos_in[worldid, base + sy + 1]
-        + (local_x * wy0 * wz0) * flexnode_xpos_in[worldid, base + sx]
-        + (local_x * wy0 * local_z) * flexnode_xpos_in[worldid, base + sx + 1]
-        + (local_x * local_y * wz0) * flexnode_xpos_in[worldid, base + sx + sy]
-        + (local_x * local_y * local_z) * flexnode_xpos_in[worldid, base + sx + sy + 1]
-      )
-    else:
-      local = wp.vec3(local_x, local_y, local_z)
-      result = wp.vec3(0.0, 0.0, 0.0)
-      two = int(2)
-      three = int(3)
-      for li in range(two):
-        for lj in range(two):
-          for lk in range(two):
-            w = support.eval_basis_trilinear(local, li * 4 + lj * 2 + lk)
-            if w != 0.0:
-              gi = ci + li
-              gj = cj + lj
-              gk = ck + lk
-              is_int = gi > 0 and gi < cx and gj > 0 and gj < cy and gk > 0 and gk < cz
-              if is_int:
-                idx_x = wp.vec3i(0, cx, gi)
-                idx_y = wp.vec3i(0, cy, gj)
-                idx_z = wp.vec3i(0, cz, gk)
-                s = float(gi) / float(cx)
-                t = float(gj) / float(cy)
-                u = float(gk) / float(cz)
-                wx = wp.vec3(1.0 - s, s, -1.0)
-                wy = wp.vec3(1.0 - t, t, -1.0)
-                wz = wp.vec3(1.0 - u, u, -1.0)
-                for a in range(three):
-                  for b in range(three):
-                    for c in range(three):
-                      if a == 2 and b == 2 and c == 2:
-                        continue
-                      w_tfi = w * wx[a] * wy[b] * wz[c]
-                      node_idx = (idx_x[a] * ny_g + idx_y[b]) * nz_g + idx_z[c]
-                      result += w_tfi * flexnode_xpos_in[worldid, nstart + node_idx]
-              else:
-                node_idx = (gi * ny_g + gj) * nz_g + gk
-                result += w * flexnode_xpos_in[worldid, nstart + node_idx]
+    # Direct 8-corner trilinear interpolation.
+    wx0 = 1.0 - local_x
+    wy0 = 1.0 - local_y
+    wz0 = 1.0 - local_z
+    base = nstart + (ci * ny_g + cj) * nz_g + ck
+    sy = nz_g
+    sx = ny_g * nz_g
+    result = (
+      (wx0 * wy0 * wz0) * flexnode_xpos_in[worldid, base]
+      + (wx0 * wy0 * local_z) * flexnode_xpos_in[worldid, base + 1]
+      + (wx0 * local_y * wz0) * flexnode_xpos_in[worldid, base + sy]
+      + (wx0 * local_y * local_z) * flexnode_xpos_in[worldid, base + sy + 1]
+      + (local_x * wy0 * wz0) * flexnode_xpos_in[worldid, base + sx]
+      + (local_x * wy0 * local_z) * flexnode_xpos_in[worldid, base + sx + 1]
+      + (local_x * local_y * wz0) * flexnode_xpos_in[worldid, base + sx + sy]
+      + (local_x * local_y * local_z) * flexnode_xpos_in[worldid, base + sx + sy + 1]
+    )
 
     flexvert_xpos_out[worldid, vertid] = result
   else:
@@ -754,6 +737,7 @@ def kinematics1(m: Model, d: Data):
   wp.launch(
     _kinematics_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.kinematics_branch,
     inputs=[
       m.qpos0,
       m.body_parentid,
@@ -820,117 +804,6 @@ def kinematics(m: Model, d: Data):
   """Computes forward kinematics for bodies, inertial frames, geoms, and sites."""
   kinematics1(m, d)
   kinematics2(m, d)
-
-
-@wp.kernel
-def _flex_face_kinematics(
-  # Model:
-  flex_interp: wp.array[int],
-  flex_cellnum: wp.array[wp.vec3i],
-  flex_node0: wp.array[wp.vec3],
-  flex_face_map: wp.array[wp.vec2i],
-  flex_face: wp.array2d[int],
-  # Data in:
-  flexnode_xpos_in: wp.array2d[wp.vec3],
-  # Data out:
-  face_xpos_out: wp.array3d[wp.vec3],
-  face_quat_out: wp.array2d[wp.quat],
-):
-  worldid, face_id = wp.tid()
-
-  mapping = flex_face_map[face_id]
-  f = mapping[0]
-  face_elem_idx = mapping[1]
-
-  order = flex_interp[f]
-  order_abs = -order
-  cellnum = flex_cellnum[f]
-  cx = cellnum[0]
-  cy = cellnum[1]
-  cz = cellnum[2]
-  t1 = wp.vec3(0.0)
-  t2 = wp.vec3(0.0)
-  gidx0 = int(-1)
-  gidx1 = int(-1)
-  for local_idx in range(9):
-    gidx = flex_face[face_id, local_idx]
-    if gidx != -1:
-      if local_idx == 0:
-        gidx0 = gidx
-      gidx1 = gidx
-      node_pos = flexnode_xpos_in[worldid, gidx]
-
-      face_xpos_out[worldid, face_id, local_idx] = node_pos
-
-      l0 = local_idx // (order_abs + 1)
-      l1 = local_idx % (order_abs + 1)
-
-      dphi0 = float(l0 - 1) if order_abs == 2 else (-1.0 + 2.0 * float(l0))
-      dphi1 = float(l1 - 1) if order_abs == 2 else (-1.0 + 2.0 * float(l1))
-      phi0 = wp.where(l0 == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-      phi1 = wp.where(l1 == 1, 1.0, 0.0) if order_abs == 2 else 0.5
-
-      grad0 = dphi0 * phi1
-      grad1 = phi0 * dphi1
-
-      t1 += node_pos * grad0
-      t2 += node_pos * grad1
-    else:
-      face_xpos_out[worldid, face_id, local_idx] = wp.vec3(0.0)
-
-  normal_axis, _, _, _, _, _ = support.get_face_metadata(cx, cy, cz, face_elem_idx, order_abs)
-  axis0 = (normal_axis + 1) % 3
-  axis1 = (normal_axis + 2) % 3
-  if gidx0 != -1 and gidx1 != -1:
-    dref = flex_node0[gidx1] - flex_node0[gidx0]
-    d0 = dref[axis0]
-    d1 = dref[axis1]
-    if d0 > MJ_MINVAL:
-      t1 = t1 / d0
-    if d1 > MJ_MINVAL:
-      t2 = t2 / d1
-
-  normal = wp.cross(t1, t2)
-
-  F = wp.mat33(0.0)
-  if normal_axis == 0:
-    F = wp.mat33(
-      normal[0],
-      t1[0],
-      t2[0],
-      normal[1],
-      t1[1],
-      t2[1],
-      normal[2],
-      t1[2],
-      t2[2],
-    )
-  elif normal_axis == 1:
-    F = wp.mat33(
-      t2[0],
-      normal[0],
-      t1[0],
-      t2[1],
-      normal[1],
-      t1[1],
-      t2[2],
-      normal[2],
-      t1[2],
-    )
-  else:
-    F = wp.mat33(
-      t1[0],
-      t2[0],
-      normal[0],
-      t1[1],
-      t2[1],
-      normal[1],
-      t1[2],
-      t2[2],
-      normal[2],
-    )
-
-  face_quat_out[worldid, face_id] = support.mat33_to_quat_polar(F)
 
 
 @wp.func
@@ -1127,9 +1000,13 @@ def flex(m: Model, d: Data):
     inputs=[
       m.flex_interp,
       m.flex_cellnum,
+      m.flex_cagevertadr,
       m.flex_nodeadr,
+      m.flex_vertadr,
       m.flex_vertbodyid,
       m.flex_vertcell,
+      m.flex_vertnode,
+      m.flex_vertweight,
       m.flex_vert,
       m.flex_vert0,
       m.flex_centered,
@@ -1165,23 +1042,6 @@ def flex(m: Model, d: Data):
       d.flexedge_J,
       d.flexedge_length,
       d.flexedge_velocity,
-    ],
-  )
-
-  wp.launch(
-    _flex_face_kinematics,
-    dim=(d.nworld, m.nflexface),
-    inputs=[
-      m.flex_interp,
-      m.flex_cellnum,
-      m.flex_node0,
-      m.flex_face_map,
-      m.flex_face,
-      d.flexnode_xpos,
-    ],
-    outputs=[
-      d.face_xpos,
-      d.face_quat,
     ],
   )
 
@@ -1936,13 +1796,14 @@ def copy_M_awake(m: Model, d: Data, M_out: wp.array2d[float], M_in: Optional[wp.
   )
 
 
+@wp.func_native(snippet="WP_TILE_SYNC();")
+def _syncthreads():
+  pass
+
+
 @cache_kernel
 def _factor_LD_sparse_fused(enable_sleep: bool = False):
   """Gather descendant contributions; requires contiguous subtrees and full ancestor-chain rows."""
-
-  @wp.func_native(snippet="WP_TILE_SYNC();")
-  def _syncthreads():
-    pass
 
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
@@ -2138,7 +1999,7 @@ def _tile_cholesky_factorize_block(tile: TileSet, enable_sleep: bool = False):
     block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
 
     L = wp.tile_reshape(block, (block_size, block_size))
-    wp.tile_cholesky_inplace(L, fill_mode="upper")
+    wp.tile_cholesky_inplace(L, fill_mode="upper", zero_opposite=False)
     wp.tile_store(L_out[worldid], wp.tile_reshape(L, (block_area,)), offset=(qLD_block_adr[start],))
 
   return kernel
@@ -2249,11 +2110,11 @@ def _cacc_branch(enable_sleep: bool = False):
   return kernel
 
 
-def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False):
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+def _rne_cacc_forward(m: Model, d: Data, flg_acc: bool = False, enable_sleep: bool = False):
   wp.launch(
     _cacc_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.cacc_branch,
     inputs=[
       m.body_parentid,
       m.body_dofnum,
@@ -2380,9 +2241,8 @@ def _cfrc_world_tiled(
     cfrc_int_out[worldid, 0] = frc
 
 
-def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array] = None):
+def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional[wp.array] = None, enable_sleep: bool = False):
   """Computes cfrc_int: each body's force plus the forces of its subtree."""
-  enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   cfrc_body = cfrc_body if cfrc_body is not None else wp.empty((d.nworld, m.nbody), dtype=wp.spatial_vector)
   wp.launch(
     _cfrc(enable_sleep),
@@ -2443,8 +2303,8 @@ def rne(m: Model, d: Data, flg_acc: bool = False, cfrc_int_in: Optional[wp.array
   """
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   _rne_cacc_world(m, d)
-  _rne_cacc_forward(m, d, flg_acc=flg_acc)
-  _rne_cfrc(m, d, cfrc_body=cfrc_int_in)
+  _rne_cacc_forward(m, d, flg_acc=flg_acc, enable_sleep=enable_sleep)
+  _rne_cfrc(m, d, cfrc_body=cfrc_int_in, enable_sleep=enable_sleep)
   wp.launch(
     _qfrc_bias(enable_sleep),
     dim=[d.nworld, m.nv],
@@ -2682,7 +2542,7 @@ def _cfrc_ext_contact(deterministic: bool = False):
 
 
 @cache_kernel
-def _cfrc_ext_tendon_constraint(deterministic: bool = False):
+def _cfrc_ext_tendon_constraint(capstan: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2705,6 +2565,7 @@ def _cfrc_ext_tendon_constraint(deterministic: bool = False):
     efc_force_in: wp.array2d[float],
     # Out:
     ten_frc_out: wp.array2d[float],
+    cap_f_out: wp.array2d[float],
   ):
     worldid, efcid = wp.tid()
     if efcid >= nefc_in[worldid]:
@@ -2715,6 +2576,11 @@ def _cfrc_ext_tendon_constraint(deterministic: bool = False):
       return
 
     efc_type = efc_type_in[worldid, efcid]
+
+    if wp.static(capstan):
+      if efc_type == ConstraintType.FRICTION_CAPSTAN:
+        cap_f_out[worldid, efc_id_in[worldid, efcid]] = efc_force
+        return
 
     if efc_type == ConstraintType.EQUALITY:
       eqid = efc_id_in[worldid, efcid]
@@ -2779,8 +2645,33 @@ def _cfrc_ext_tendon_actuator(deterministic: bool = False):
   return kernel
 
 
+@wp.func
+def _capstan_group_force(
+  # Data in:
+  cap_weight_in: wp.array2d[float],
+  # In:
+  cap_f_in: wp.array2d[float],
+  worldid: int,
+  base: float,
+  capadr: int,
+  capnum: int,
+  grp: int,
+) -> float:
+  """Computes tendon force in group grp without shifting through segment 0."""
+  for b in range(grp):
+    coeff = cap_weight_in[worldid, capadr + b] - 1.0
+    if coeff != 0.0:
+      base += coeff * cap_f_in[worldid, capadr + b]
+  for k in range(capnum - grp):
+    b = capnum - 1 - k
+    weight = cap_weight_in[worldid, capadr + b]
+    if weight != 0.0:
+      base += weight * cap_f_in[worldid, capadr + b]
+  return base
+
+
 @cache_kernel
-def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
+def _cfrc_ext_spatial_tendon(nwrap: int, enable_sleep: bool = False, capstan: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2789,6 +2680,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    ntree: int,
     body_parentid: wp.array[int],
     body_rootid: wp.array[int],
     body_dofnum: wp.array[int],
@@ -2801,8 +2693,12 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     tendon_type: wp.array[int],
     tendon_adr: wp.array[int],
     tendon_num: wp.array[int],
+    tendon_capadr: wp.array[int],
+    tendon_capnum: wp.array[int],
     tendon_actuatorid: wp.array[int],
     tendon_plasticadr: wp.array[int],
+    tendon_treenum: wp.array[int],
+    tendon_treeid: wp.array[wp.vec2i],
     ten_J_rownnz: wp.array[int],
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
@@ -2815,6 +2711,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     wrap_type: wp.array[int],
     wrap_objid: wp.array[int],
     wrap_prm: wp.array2d[float],
+    wrap_capstan: wp.array2d[float],
     actuator_trntype: wp.array[int],
     actuator_trnid: wp.array[wp.vec2i],
     actuator_damping: wp.array2d[float],
@@ -2822,6 +2719,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     actuator_armature: wp.array2d[float],
     actuator_gear: wp.array2d[wp.spatial_vector],
     # Data in:
+    ntree_awake_in: wp.array[int],
     qvel_in: wp.array2d[float],
     plastic_in: wp.array2d[float],
     qacc_in: wp.array2d[float],
@@ -2834,6 +2732,8 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     ten_length_in: wp.array2d[float],
     wrap_obj_in: wp.array2d[wp.vec2i],
     wrap_xpos_in: wp.array2d[wp.spatial_vector],
+    cap_weight_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
     ten_velocity_in: wp.array2d[float],
     cvel_in: wp.array2d[wp.spatial_vector],
     cdof_dot_in: wp.array2d[wp.spatial_vector],
@@ -2841,6 +2741,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     dsbl_spring: bool,
     dsbl_damper: bool,
     ten_frc_in: wp.array2d[float],
+    cap_f_in: wp.array2d[float],
     # Data out:
     cfrc_ext_out: wp.array2d[wp.spatial_vector],
   ):
@@ -2850,49 +2751,44 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     if tendon_type[tenid] == TendonType.FIXED:
       return
 
+    # Match MuJoCo C mj_rnePostConstraint: skip sleeping spatial tendons (no active path).
+    if wp.static(enable_sleep):
+      if ntree_awake_in[worldid] < ntree:
+        treenum = tendon_treenum[tenid]
+        if treenum == 1:
+          if _tree_asleep(tree_awake_in, worldid, tendon_treeid[tenid][0]):
+            return
+        elif treenum == 2:
+          tid = tendon_treeid[tenid]
+          if _tree_asleep(tree_awake_in, worldid, tid[0]) and _tree_asleep(tree_awake_in, worldid, tid[1]):
+            return
+
     frc = ten_frc_in[worldid, tenid]
 
     # ten_frc += spring and damper
-    stiffness = tendon_stiffness[worldid % tendon_stiffness.shape[0], tenid]
-    spoly = tendon_stiffnesspoly[worldid % tendon_stiffnesspoly.shape[0], tenid]
-    damping, dpoly = util_misc.tendon_damping_total(
+    frc = util_misc.tendon_spring_damper(
       tendon_actuatorid,
+      tendon_plasticadr,
+      tendon_stiffness,
+      tendon_stiffnesspoly,
       tendon_damping,
       tendon_dampingpoly,
+      tendon_lengthspring,
       actuator_trntype,
       actuator_trnid,
       actuator_damping,
       actuator_dampingpoly,
       actuator_gear,
+      plastic_in,
+      ten_length_in,
+      ten_velocity_in,
       worldid,
       tenid,
+      TendonType.SPATIAL,
+      dsbl_spring,
+      dsbl_damper,
+      frc,
     )
-    length = ten_length_in[worldid, tenid]
-    v = ten_velocity_in[worldid, tenid]
-    padr = tendon_plasticadr[tenid]
-    if padr >= 0:
-      lower = plastic_in[worldid, padr + 0]
-      upper = plastic_in[worldid, padr + 1]
-    else:
-      lengthspring = tendon_lengthspring[worldid % tendon_lengthspring.shape[0], tenid]
-      lower = lengthspring[0]
-      upper = lengthspring[1]
-
-    # cable: pull-only spring-damper (direct -T avoids -S + (S - T) cancellation)
-    is_cable, frc_cable, _, _, _, _ = util_misc.tendon_cable(
-      TendonType.SPATIAL, lower, upper, length, v, stiffness, spoly, damping, dpoly, dsbl_spring, dsbl_damper
-    )
-    if is_cable:
-      frc += frc_cable
-    else:
-      if not dsbl_spring:
-        if stiffness != 0.0 or spoly[0] != 0.0 or spoly[1] != 0.0:
-          x = wp.where(length > upper, length - upper, wp.where(length < lower, length - lower, 0.0))
-          frc += -x * util_misc._poly_force(stiffness, spoly, x, 0)
-
-      if not dsbl_damper:
-        if damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0:
-          frc += -v * util_misc._poly_force(damping, dpoly, v, 1)
 
     # ten_frc -= armature * tendon acceleration: reaction of the armature inertia
     armature = util_misc.tendon_armature_total(
@@ -2934,7 +2830,17 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
         acc += ten_J_in[worldid, sparseid] * qacc_in[worldid, ten_J_colind[sparseid]]
       frc -= armature * acc
 
-    if frc == 0.0:
+    # capstan friction: compute group 0 force directly without shifting through segment 0
+    base_frc = frc
+    capadr = int(0)
+    capnum = int(0)
+    if wp.static(capstan):
+      capadr = tendon_capadr[tenid]
+      capnum = tendon_capnum[tenid]
+      if capnum > 0:
+        frc = _capstan_group_force(cap_weight_in, cap_f_in, worldid, base_frc, capadr, capnum, 0)
+
+    if base_frc == 0.0 and capnum == 0:
       return
 
     adr = tendon_adr[tenid]
@@ -2945,6 +2851,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
     prevbody = int(-1)
     prevpnt = wp.vec3(0.0)
     prevcom = wp.vec3(0.0)
+    grp = int(0)
 
     for j_offset in range(num):
       j = adr + j_offset
@@ -2953,7 +2860,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
 
       # pulley: divides the force in the next branch, skip its marker in the path
       if wtype == WrapType.PULLEY:
-        scaled_frc = frc / wrap_prm[worldid % wrap_prm.shape[0], j]
+        scaled_frc = math.safe_div(frc, wrap_prm[worldid % wrap_prm.shape[0], j])
         prevbody = -1
         p += 1
         continue
@@ -2979,7 +2886,7 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
 
         wrap_pos = wrap_xpos_in[worldid, p // 2]
         pnt = wp.where(p % 2 == 0, wp.spatial_top(wrap_pos), wp.spatial_bottom(wrap_pos))
-        if prevbody >= 0 and body != prevbody:
+        if prevbody >= 0 and body != prevbody and scaled_frc != 0.0:
           diff = pnt - prevpnt
           vec, norm = math.normalize_with_norm(diff)
           if norm > 0.0:
@@ -2997,6 +2904,13 @@ def _cfrc_ext_spatial_tendon(nwrap: int, deterministic: bool = False):
         prevcom = com
         p += 1
 
+      # step the force across a frictional bend (site or wrapping geom)
+      if wp.static(capstan):
+        if grp < capnum and wtype != WrapType.SPOOL and j_offset > 0 and j_offset < num - 1:
+          if wrap_capstan[worldid % wrap_capstan.shape[0], j] > 0.0:
+            grp += 1
+            scaled_frc = _capstan_group_force(cap_weight_in, cap_f_in, worldid, base_frc, capadr, capnum, grp)
+
   return kernel
 
 
@@ -3006,6 +2920,7 @@ def rne_postconstraint(
   d: Data,
   ten_frc: Optional[wp.array] = None,
   cfrc_body: Optional[wp.array] = None,
+  cap_f: Optional[wp.array] = None,
 ):
   """Computes the recursive Newton-Euler algorithm after constraints are applied.
 
@@ -3075,9 +2990,13 @@ def rne_postconstraint(
       ten_frc = wp.zeros((d.nworld, m.ntendon), dtype=float)
     else:
       ten_frc.zero_()
+    if cap_f is None:
+      cap_f = wp.zeros((d.nworld, m.ncap), dtype=float) if m.ncap else wp.empty((d.nworld, 0), dtype=float)
+    elif m.ncap:
+      cap_f.zero_()
 
     wp.launch(
-      _cfrc_ext_tendon_constraint(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+      _cfrc_ext_tendon_constraint(bool(m.ncap), bool(m.opt.deterministic & DeterminismType.ATOMICS)),
       dim=(d.nworld, d.njmax),
       inputs=[
         m.eq_type,
@@ -3093,7 +3012,7 @@ def rne_postconstraint(
         d.efc.id,
         d.efc.force,
       ],
-      outputs=[ten_frc],
+      outputs=[ten_frc, cap_f],
     )
 
     wp.launch(
@@ -3113,9 +3032,12 @@ def rne_postconstraint(
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     wp.launch(
-      _cfrc_ext_spatial_tendon(m.nwrap if det_atomics else 0, det_atomics),
+      _cfrc_ext_spatial_tendon(
+        m.nwrap if det_atomics else 0, bool(m.opt.enableflags & EnableBit.SLEEP), bool(m.ncap), det_atomics
+      ),
       dim=(d.nworld, m.ntendon),
       inputs=[
+        m.ntree,
         m.body_parentid,
         m.body_rootid,
         m.body_dofnum,
@@ -3128,8 +3050,12 @@ def rne_postconstraint(
         m.tendon_type,
         m.tendon_adr,
         m.tendon_num,
+        m.tendon_capadr,
+        m.tendon_capnum,
         m.tendon_actuatorid,
         m.tendon_plasticadr,
+        m.tendon_treenum,
+        m.tendon_treeid,
         m.ten_J_rownnz,
         m.ten_J_rowadr,
         m.ten_J_colind,
@@ -3142,12 +3068,14 @@ def rne_postconstraint(
         m.wrap_type,
         m.wrap_objid,
         m.wrap_prm,
+        m.wrap_capstan,
         m.actuator_trntype,
         m.actuator_trnid,
         m.actuator_damping,
         m.actuator_dampingpoly,
         m.actuator_armature,
         m.actuator_gear,
+        d.ntree_awake,
         d.qvel,
         d.plastic,
         d.qacc,
@@ -3160,12 +3088,15 @@ def rne_postconstraint(
         d.ten_length,
         d.wrap_obj,
         d.wrap_xpos,
+        d.cap_weight,
+        d.tree_awake,
         d.ten_velocity,
         d.cvel,
         d.cdof_dot,
         dsbl_spring,
         dsbl_damper,
         ten_frc,
+        cap_f,
       ],
       outputs=[d.cfrc_ext],
     )
@@ -3653,6 +3584,7 @@ def com_vel(m: Model, d: Data):
   wp.launch(
     _comvel_branch(enable_sleep),
     dim=(d.nworld, m.nbranch),
+    block_dim=m.block_dim.comvel_branch,
     inputs=[
       m.body_jntnum,
       m.body_jntadr,
@@ -4979,7 +4911,7 @@ def _tile_cholesky_factorize_solve_block(tile: TileSet, enable_sleep: bool = Fal
     block = wp.tile_load_indexed(M_in[worldid], idx, shape=(block_area,), storage="shared")
 
     L = wp.tile_reshape(block, (block_size, block_size))
-    wp.tile_cholesky_inplace(L, fill_mode="upper")
+    wp.tile_cholesky_inplace(L, fill_mode="upper", zero_opposite=False)
     if wp.static(store_factor):
       wp.tile_store(L_out[worldid], wp.tile_reshape(L, (block_area,)), offset=(qLD_block_adr[start],))
 
@@ -5085,7 +5017,194 @@ def _factor_solve_blocks(
       )
 
 
-def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
+@wp.func_native(snippet="tile.data.ptr[idx] = val;")
+def _smem_set(tile: wp.tile[float], idx: int, val: float):
+  pass
+
+
+@cache_kernel
+def _factor_solve_LD_sparse_smem(max_c: int, max_dof: int, store_factor: bool = True, enable_sleep: bool = False):
+  """Fused sparse L^T D L factorization + atomic-free gather solve in shared memory."""
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    dof_treeid: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
+    dof_subtreenum: wp.array[int],
+    qLD_fused_level_adr: wp.array[int],
+    qLD_fused_pair_adr: wp.array[int],
+    qLD_fused_pairs: wp.array[wp.vec2i],
+    # Data in:
+    M_in: wp.array2d[float],
+    tree_awake_in: wp.array2d[int],
+    # In:
+    y_in: wp.array2d[float],
+    # Out:
+    L_out: wp.array2d[float],
+    D_out: wp.array2d[float],
+    x_out: wp.array2d[float],
+  ):
+    worldid, blockid, tid = wp.tid()
+    MAX_C = wp.static(max_c)
+    MAX_DOF = wp.static(max_dof)
+    BD = wp.block_dim()
+
+    level_beg = qLD_fused_level_adr[blockid]
+    level_end = qLD_fused_level_adr[blockid + 1] - 1
+    dof_beg = qLD_fused_pairs[qLD_fused_pair_adr[level_beg]][0]
+    size_dof = dof_subtreenum[dof_beg]
+    if wp.static(enable_sleep):
+      if _tree_asleep(tree_awake_in, worldid, dof_treeid[dof_beg]):
+        for i in range(tid, size_dof, BD):
+          x_out[worldid, dof_beg + i] = 0.0
+        return
+
+    c_beg = M_rowadr[dof_beg]
+    last_dof = dof_beg + size_dof - 1
+    size_c = M_rowadr[last_dof] + M_rownnz[last_dof] - c_beg
+
+    sh_L = wp.tile_empty(shape=(MAX_C,), dtype=float, storage="shared")
+    sh_x = wp.tile_empty(shape=(MAX_DOF,), dtype=float, storage="shared")
+    sh_D = wp.tile_empty(shape=(MAX_DOF,), dtype=float, storage="shared")
+
+    for c in range(tid, size_c, BD):
+      _smem_set(sh_L, c, M_in[worldid, c_beg + c])
+    for i in range(tid, size_dof, BD):
+      _smem_set(sh_x, i, y_in[worldid, dof_beg + i])
+    _syncthreads()
+
+    # Phase 1: Sparse L^T D L factorization in shared memory (R = D*L until normalization).
+    for adr in range(level_end - 1, level_beg - 1, -1):
+      level = adr - level_beg
+      pair_beg = qLD_fused_pair_adr[adr]
+      npair = qLD_fused_pair_adr[adr + 1] - pair_beg
+      if npair <= 6:
+        for p in range(npair):
+          pair = qLD_fused_pairs[pair_beg + p]
+          row, entry = pair[0], pair[1]
+          rowadr_loc = M_rowadr[row] - c_beg
+          end = row + dof_subtreenum[row]
+          partial = float(0.0)
+          for k in range(row + 1 + tid, end, BD):
+            kadr_loc = M_rowadr[k] - c_beg
+            partial -= (
+              wp.tile_extract(sh_L, kadr_loc + level)
+              * wp.tile_extract(sh_D, k - dof_beg)
+              * wp.tile_extract(sh_L, kadr_loc + entry)
+            )
+          total = wp.tile_sum(wp.tile(partial))[0]
+          if tid == 0:
+            val = wp.tile_extract(sh_L, rowadr_loc + entry) + total
+            _smem_set(sh_L, rowadr_loc + entry, val)
+            if entry == level:
+              _smem_set(sh_D, row - dof_beg, 1.0 / val)
+      else:
+        for p in range(tid, npair, BD):
+          pair = qLD_fused_pairs[pair_beg + p]
+          row, entry = pair[0], pair[1]
+          rowadr_loc = M_rowadr[row] - c_beg
+          val = wp.tile_extract(sh_L, rowadr_loc + entry)
+          end = row + dof_subtreenum[row]
+          for k in range(row + 1, end):
+            kadr_loc = M_rowadr[k] - c_beg
+            val -= (
+              wp.tile_extract(sh_L, kadr_loc + level)
+              * wp.tile_extract(sh_D, k - dof_beg)
+              * wp.tile_extract(sh_L, kadr_loc + entry)
+            )
+          _smem_set(sh_L, rowadr_loc + entry, val)
+          if entry == level:
+            _smem_set(sh_D, row - dof_beg, 1.0 / val)
+      _syncthreads()
+
+    # Normalize off-diagonals: L[row, entry] = R[row, entry] * Dinv[row].
+    for i in range(tid, size_dof, BD):
+      row = dof_beg + i
+      radr_loc = M_rowadr[row] - c_beg
+      rnnz = M_rownnz[row] - 1
+      dinv = wp.tile_extract(sh_D, i)
+      for c in range(rnnz):
+        _smem_set(sh_L, radr_loc + c, wp.tile_extract(sh_L, radr_loc + c) * dinv)
+    _syncthreads()
+
+    if wp.static(store_factor):
+      for c in range(tid, size_c, BD):
+        L_out[worldid, c_beg + c] = wp.tile_extract(sh_L, c)
+      for i in range(tid, size_dof, BD):
+        D_out[worldid, dof_beg + i] = wp.tile_extract(sh_D, i)
+
+    # Phase 2: Atomic-free gather forward substitution (interior levels, leaves -> root).
+    # Each dof at depth `level` contributes `level + 1` consecutive pairs, so stride is `level + 1`.
+    for adr in range(level_end - 2, level_beg - 1, -1):
+      level = adr - level_beg
+      stride = level + 1
+      pair_beg = qLD_fused_pair_adr[adr]
+      nd = (qLD_fused_pair_adr[adr + 1] - pair_beg) // stride
+      use_coop = int(0)
+      if nd <= 6:
+        for d_i in range(nd):
+          if dof_subtreenum[qLD_fused_pairs[pair_beg + d_i * stride][0]] >= BD:
+            use_coop = int(1)
+      if use_coop != 0:
+        for d_i in range(nd):
+          row = qLD_fused_pairs[pair_beg + d_i * stride][0]
+          sub = dof_subtreenum[row]
+          if sub >= BD:
+            end_sub = row + sub
+            partial = float(0.0)
+            for k in range(row + 1 + tid, end_sub, BD):
+              partial -= wp.tile_extract(sh_L, M_rowadr[k] - c_beg + level) * wp.tile_extract(sh_x, k - dof_beg)
+            total = wp.tile_sum(wp.tile(partial))[0]
+            if tid == 0:
+              _smem_set(sh_x, row - dof_beg, wp.tile_extract(sh_x, row - dof_beg) + total)
+          elif sub > 1 and tid == 0:
+            end_sub = row + sub
+            acc = wp.tile_extract(sh_x, row - dof_beg)
+            for k in range(row + 1, end_sub):
+              acc -= wp.tile_extract(sh_L, M_rowadr[k] - c_beg + level) * wp.tile_extract(sh_x, k - dof_beg)
+            _smem_set(sh_x, row - dof_beg, acc)
+      else:
+        for d_i in range(tid, nd, BD):
+          row = qLD_fused_pairs[pair_beg + d_i * stride][0]
+          end_sub = row + dof_subtreenum[row]
+          acc = wp.tile_extract(sh_x, row - dof_beg)
+          for k in range(row + 1, end_sub):
+            acc -= wp.tile_extract(sh_L, M_rowadr[k] - c_beg + level) * wp.tile_extract(sh_x, k - dof_beg)
+          _smem_set(sh_x, row - dof_beg, acc)
+      _syncthreads()
+
+    # Phase 3: Diagonal multiply D^{-1}.
+    for i in range(tid, size_dof, BD):
+      _smem_set(sh_x, i, wp.tile_extract(sh_x, i) * wp.tile_extract(sh_D, i))
+    _syncthreads()
+
+    # Phase 4: Atomic-free gather backward substitution (root -> leaves).
+    for adr in range(level_beg + 1, level_end):
+      level = adr - level_beg
+      stride = level + 1
+      pair_beg = qLD_fused_pair_adr[adr]
+      nd = (qLD_fused_pair_adr[adr + 1] - pair_beg) // stride
+      for d_i in range(tid, nd, BD):
+        row = qLD_fused_pairs[pair_beg + d_i * stride][0]
+        radr = M_rowadr[row]
+        radr_loc = radr - c_beg
+        rnnz = M_rownnz[row] - 1
+        acc = wp.tile_extract(sh_x, row - dof_beg)
+        for c in range(rnnz):
+          acc -= wp.tile_extract(sh_L, radr_loc + c) * wp.tile_extract(sh_x, M_colind[radr + c] - dof_beg)
+        _smem_set(sh_x, row - dof_beg, acc)
+      _syncthreads()
+
+    for i in range(tid, size_dof, BD):
+      x_out[worldid, dof_beg + i] = wp.tile_extract(sh_x, i)
+
+  return kernel
+
+
+def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True, x_scratch: Optional[wp.array] = None):
   """Factorizes and solves the inertia-like linear system.
 
   Compact blocks use reciprocal diagonals, full small blocks use scalar Cholesky, dense blocks use
@@ -5099,14 +5218,40 @@ def factor_solve_i(m, d, M, L, D, x, y, store_factor: bool = True):
     D: Output reciprocal diagonal for compact and sparse blocks.
     x: Output array for the solution.
     y: Input right-hand side array.
-    store_factor: Write the factor of dense blocks to L; scalar and sparse blocks always use L.
+    store_factor: Write the factor of dense and shared-memory sparse blocks to L, and the
+      reciprocal diagonal of the latter to D.
+    x_scratch: Preallocated scratch array for deterministic sparse backsubstitution.
   """
   if m.M_tiles:
     _factor_solve_blocks(m, d, M, L, D, x, y, store_factor)
   if L.shape[1] > m.qLD_block_total:
     L_ldl = L[:, m.qLD_block_total :]
-    _factor_i_sparse(m, d, M, L_ldl, D)
-    _solve_LD_sparse(m, d, L_ldl, D, x, y)
+    if m.qLD_fused_max_c > 0:
+      enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
+      block_dim = m.block_dim.factor_LD_sparse_fused if L.device.is_cuda else 1
+      nblocks = m.qLD_fused_level_adr.size - 1
+      wp.launch_tiled(
+        _factor_solve_LD_sparse_smem(m.qLD_fused_max_c, m.qLD_fused_max_dof, store_factor, enable_sleep),
+        dim=(d.nworld, nblocks),
+        inputs=[
+          m.dof_treeid,
+          m.M_rownnz,
+          m.M_rowadr,
+          m.M_colind,
+          m.dof_subtreenum,
+          m.qLD_fused_level_adr,
+          m.qLD_fused_pair_adr,
+          m.qLD_fused_pairs,
+          M,
+          d.tree_awake,
+          y,
+        ],
+        outputs=[L_ldl, D, x],
+        block_dim=block_dim,
+      )
+    else:
+      _factor_i_sparse(m, d, M, L_ldl, D)
+      _solve_LD_sparse(m, d, L_ldl, D, x, y, x_scratch=x_scratch)
 
 
 @cache_kernel
@@ -5487,6 +5632,94 @@ def _accumulate_jac_chain(
     bid = body_parentid[bid]
 
 
+@wp.func
+def _capstan_jac_chain(
+  # Model:
+  body_parentid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  ten_J_colind: wp.array[int],
+  # Data in:
+  cdof_in: wp.array2d[wp.spatial_vector],
+  # In:
+  offset: wp.vec3,
+  vec: wp.vec3,
+  bodyid: int,
+  stop_bodyid: int,
+  rowadr: int,
+  rownnz: int,
+  scale: float,
+  worldid: int,
+  slipadr: int,
+  nrow: int,
+  grp: int,
+  wtail: vec8,
+  # Data out:
+  ten_Jslip_out: wp.array2d[float],
+):
+  """Adds the Jacobian of a segment in tension group grp to the slip rows.
+
+  Walks the body chain from bodyid up to stop_bodyid (exclusive):
+  J_slip[b] = W_tail[b]*sum_{g<=b} Jgrp[g] - (1 - W_tail[b])*sum_{g>b} Jgrp[g].
+  """
+  ptr = rownnz - 1
+  bid = bodyid
+  while bid > 0 and bid != stop_bodyid:
+    bdofadr = body_dofadr[bid]
+    bdofnum = body_dofnum[bid]
+    for k_rev in range(bdofnum):
+      dof = bdofadr + bdofnum - 1 - k_rev
+      while ptr >= 0:
+        if ten_J_colind[rowadr + ptr] <= dof:
+          break
+        ptr -= 1
+      if ptr >= 0 and ten_J_colind[rowadr + ptr] == dof:
+        cdof = cdof_in[worldid, dof]
+        jacp = wp.spatial_bottom(cdof) + wp.cross(wp.spatial_top(cdof), offset)
+        J = wp.dot(jacp, vec) * scale
+        if J != 0.0:
+          for b in range(nrow):
+            coef = wp.where(b < grp, wtail[b] - 1.0, wtail[b])
+            if coef != 0.0:
+              ten_Jslip_out[worldid, slipadr + b * rownnz + ptr] += coef * J
+    bid = body_parentid[bid]
+
+
+@wp.func
+def _capstan_path_point(
+  # Model:
+  geom_bodyid: wp.array[int],
+  site_bodyid: wp.array[int],
+  # Data in:
+  wrap_obj_in: wp.array2d[wp.vec2i],
+  # In:
+  worldid: int,
+  wtype: int,
+  objid: int,
+  p: int,
+  pend: int,
+) -> Tuple[int, int]:
+  """Number of path points of a wrap object (site: 1, geom: 2 if wrapped, else 0) and its body."""
+  if wtype == WrapType.SITE:
+    return 1, site_bodyid[objid]
+  if p < pend and wrap_obj_in[worldid, p // 2][p % 2] == objid:
+    return 2, geom_bodyid[objid]
+  return 0, geom_bodyid[objid]
+
+
+@wp.func
+def _capstan_point(
+  # Data in:
+  wrap_xpos_in: wp.array2d[wp.spatial_vector],
+  # In:
+  worldid: int,
+  p: int,
+) -> wp.vec3:
+  """Point p of the tendon paths."""
+  wrap_pos = wrap_xpos_in[worldid, p // 2]
+  return wp.where(p % 2 == 0, wp.spatial_top(wrap_pos), wp.spatial_bottom(wrap_pos))
+
+
 @cache_kernel
 def _spatial_site_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -5506,10 +5739,11 @@ def _spatial_site_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     ten_J_rowadr: wp.array[int],
     ten_J_colind: wp.array[int],
     wrap_objid: wp.array[int],
+    wrap_prm: wp.array2d[float],
     tendon_site_pair_adr: wp.array[int],
     wrap_site_pair_adr: wp.array[int],
     wrap_site_pair_lca: wp.array[int],
-    wrap_pulley_scale: wp.array[float],
+    wrap_pulley_adr: wp.array[int],
     # Data in:
     site_xpos_in: wp.array2d[wp.vec3],
     subtree_com_in: wp.array2d[wp.vec3],
@@ -5525,7 +5759,10 @@ def _spatial_site_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     tenid = tendon_site_pair_adr[elementid]
 
     # pulley scaling
-    pulley_scale = wrap_pulley_scale[site_pair_adr]
+    pulley_scale = float(1.0)
+    padr = wrap_pulley_adr[site_pair_adr]
+    if padr >= 0:
+      pulley_scale = math.safe_div(1.0, wrap_prm[worldid % wrap_prm.shape[0], padr])
 
     id0 = wrap_objid[site_pair_adr + 0]
     id1 = wrap_objid[site_pair_adr + 1]
@@ -5586,7 +5823,7 @@ def _spatial_site_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
 
 
 @cache_kernel
-def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
+def _spatial_geom_tendon(max_ten_J_rownnz: int, has_capstan: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -5615,7 +5852,7 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     tendon_geom_adr: wp.array[int],
     wrap_geom_adr: wp.array[int],
     wrap_geom_lca: wp.array[wp.vec3i],
-    wrap_pulley_scale: wp.array[float],
+    wrap_pulley_adr: wp.array[int],
     # Data in:
     qpos_in: wp.array2d[float],
     xaxis_in: wp.array2d[wp.vec3],
@@ -5629,6 +5866,7 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     ten_length_out: wp.array2d[float],
     # Out:
     wrap_geom_xpos_out: wp.array2d[wp.spatial_vector],
+    wrap_geom_arc_out: wp.array2d[wp.vec2],
   ):
     worldid, elementid = wp.tid()
     wrap_adr = wrap_geom_adr[elementid]
@@ -5642,9 +5880,13 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
       return
 
     tenid = tendon_geom_adr[elementid]
+    wrap_prm_id = worldid % wrap_prm.shape[0]
 
     # pulley scaling
-    pulley_scale = wrap_pulley_scale[wrap_adr]
+    pulley_scale = float(1.0)
+    padr = wrap_pulley_adr[wrap_adr]
+    if padr >= 0:
+      pulley_scale = math.safe_div(1.0, wrap_prm[wrap_prm_id, padr])
 
     # site-geom-site
     wrap_objid_site0 = wrap_objid[wrap_adr - 1]
@@ -5667,8 +5909,9 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
     bodyid_site1 = site_bodyid[wrap_objid_site1]
     lca = wrap_geom_lca[elementid]
 
-    wrapprm = wrap_prm[worldid % wrap_prm.shape[0], wrap_adr]
+    wrapprm = wrap_prm[wrap_prm_id, wrap_adr]
 
+    geom_theta = float(-1.0)
     if geom_type == WrapType.SPOOL:
       # the hinge of the spool is the last joint of the cylinder's body
       jntid = body_jntadr[bodyid_geom] + body_jntnum[bodyid_geom] - 1
@@ -5692,12 +5935,14 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
         side = wp.vec3(MJ_MAXVAL)
 
       # compute geom wrap length and connect points (if wrap occurs)
-      length_geomgeom, geom_pnt0, geom_pnt1 = util_misc.wrap(
+      length_geomgeom, geom_pnt0, geom_pnt1, geom_theta = util_misc.wrap_geom(
         site_pnt0, site_pnt1, geom_xpos, geom_xmat, geomsize, geom_type, side
       )
 
-    # store geom points
+    # store geom points (and arc length + turning angle for capstan tendons)
     wrap_geom_xpos_out[worldid, elementid] = wp.spatial_vector(geom_pnt0, geom_pnt1)
+    if wp.static(has_capstan):
+      wrap_geom_arc_out[worldid, elementid] = wp.vec2(length_geomgeom, geom_theta)
 
     rownnz = ten_J_rownnz[tenid]
     rowadr = ten_J_rowadr[tenid]
@@ -5858,7 +6103,12 @@ def _spatial_geom_tendon(max_ten_J_rownnz: int, deterministic: bool = False):
 
 
 @cache_kernel
-def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, deterministic: bool = False):
+def _spatial_chain_tendon(
+  max_ten_J_rownnz: int,
+  max_wrap_chain: int,
+  has_capstan: bool = False,
+  deterministic: bool = False,
+):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -5888,7 +6138,7 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
     wrap_geom_adr: wp.array[int],
     wrap_chain_adr: wp.array[int],
     max_wrap_chain: int,
-    wrap_pulley_scale: wp.array[float],
+    wrap_pulley_adr: wp.array[int],
     # Data in:
     qpos_in: wp.array2d[float],
     xaxis_in: wp.array2d[wp.vec3],
@@ -5911,6 +6161,8 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
     arg_out: wp.array3d[int],
     path_out: wp.array3d[wp.vec2i],
     wrap_geom_xpos_out: wp.array2d[wp.spatial_vector],
+    wrap_geom_arc_out: wp.array2d[wp.vec2],
+    wrap_chain_dir_out: wp.array2d[wp.vec3],
   ):
     worldid, chainid = wp.tid()
     elementid = wrap_chain_adr[chainid]
@@ -5918,7 +6170,11 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
     tenid = tendon_geom_adr[elementid]
 
     # pulley scaling
-    pulley_scale = wrap_pulley_scale[adr]
+    wrap_prm_id = worldid % wrap_prm.shape[0]
+    pulley_scale = float(1.0)
+    padr = wrap_pulley_adr[adr]
+    if padr >= 0:
+      pulley_scale = math.safe_div(1.0, wrap_prm[wrap_prm_id, padr])
 
     # spool: the drum precedes the idlers
     spool = wrap_type[adr] == WrapType.SPOOL
@@ -5939,11 +6195,11 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
     site_pnt0 = site_xpos_in[worldid, site0]
     site_pnt1 = site_xpos_in[worldid, site1]
 
-    # map to the frame of the first cylinder, or of the drum of a spool, whose xy plane contains all
-    # circles
+    # map to an axis-only frame of the first cylinder, or of the drum of a spool, whose xy plane
+    # contains all circles (independent of spin about the cylinder axis)
     geomid0 = wrap_objid[adr]
     xpos = geom_xpos_in[worldid, geomid0]
-    xmat = math.quat_to_mat(geom_xquat_in[worldid, geomid0])
+    xmat = util_misc.axis_frame(math.quat_to_mat(geom_xquat_in[worldid, geomid0])[:, 2])
     xmatT = wp.transpose(xmat)
     p0 = xmatT @ (site_pnt0 - xpos)
     p1 = xmatT @ (site_pnt1 - xpos)
@@ -5963,7 +6219,7 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
       circle[k] = wp.vec3(loc[0], loc[1], radius)
 
       # sidesite projected onto the circle
-      sideid = int(wp.round(wrap_prm[worldid % wrap_prm.shape[0], adr + nspool + k]))
+      sideid = int(wp.round(wrap_prm[wrap_prm_id, adr + nspool + k]))
       side = xmatT @ (site_xpos_in[worldid, sideid] - xpos)
       dif = wp.vec2(side[0], side[1]) - center
       nrm = wp.length(dif)
@@ -5976,6 +6232,8 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
     # no wrap points unless the path touches the geom
     for k in range(ngeom):
       wrap_geom_xpos_out[worldid, elementid + k] = wp.spatial_vector(wp.vec3(MJ_MAXVAL), wp.vec3(MJ_MAXVAL))
+      if wp.static(has_capstan):
+        wrap_geom_arc_out[worldid, elementid + k] = wp.vec2(-1.0, -1.0)
 
     pre = pre_out[worldid, chainid]
     orient = orient_out[worldid, chainid]
@@ -5990,6 +6248,7 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
     # positive in the direction of the winding angle; otherwise it is paid out and starts at the
     # anchor
     wound = bool(False)
+    o0 = int(0)
     r0 = float(0.0)
     chain_end = end
     dentry = wp.vec2(0.0)
@@ -6054,7 +6313,7 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
     # planar wrap from the anchor point, unless wound on a drum; a paid out spool keeps the polyline
     # from the center of the drum, so that the sides of the idlers do not change at payout
     if not wound:
-      npath = util_misc.wrap_chain(end, n, circle, poly, 0.0, 0, pre, orient, node, tan_scratch, best, arg, path)
+      npath = util_misc.wrap_chain(end, n, circle, poly, 0.0, o0, pre, orient, node, tan_scratch, best, arg, path)
 
     # unroll the axial coordinate: linear in cumulative planar length
     slope = float(0.0)
@@ -6089,6 +6348,8 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
       cum += arc0
       exit0 = xmat @ wp.vec3(dexit[0], dexit[1], p0[2] + slope * cum) + xpos
       wrap_geom_xpos_out[worldid, elementid] = wp.spatial_vector(entry0, exit0)
+      if wp.static(has_capstan):
+        wrap_geom_arc_out[worldid, elementid] = wp.vec2(arc0 * helix, -1.0)
       vec0, seglen0 = math.normalize_with_norm(entry0 - site_pnt0)
       length += seglen0 + arc0 * helix
       if body0 != drumbody and seglen0 >= MJ_MINVAL:
@@ -6146,6 +6407,8 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
         pnt0 = xmat @ wp.vec3(tan[0], tan[1], p0[2] + slope * cum) + xpos
         body0 = geom_bodyid[wrap_objid[adr + nspool + kgeom]]
         wrap_geom_xpos_out[worldid, elementid + nspool + kgeom] = wp.spatial_vector(entry, pnt0)
+        if wp.static(has_capstan):
+          wrap_geom_arc_out[worldid, elementid + nspool + kgeom] = wp.vec2(arc * helix, wp.abs(alpha) / helix)
         length += arc * helix
 
       # straight piece, ending at the entry point of the next idler or at the last site
@@ -6166,6 +6429,8 @@ def _spatial_chain_tendon(max_ten_J_rownnz: int, max_wrap_chain: int, determinis
         if seglen < MJ_MINVAL:
           vec, _ = math.normalize_with_norm(wp.vec3(u[0], u[1], slope))
           vec = xmat @ vec
+          if wp.static(has_capstan):
+            wrap_chain_dir_out[worldid, adr + wp.where(knext < n, nspool + knext, ngeom)] = vec
         ancestor = _body_lca(body_parentid, body0, body1)
         if body0 != ancestor:
           offset0 = pnt0 - subtree_com_in[worldid, body_rootid[body0]]
@@ -6407,6 +6672,259 @@ def _spatial_tendon_wrap(
       wrapcount += 1
 
 
+@wp.kernel
+def _capstan_tendon(
+  # Model:
+  body_parentid: wp.array[int],
+  body_rootid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  geom_bodyid: wp.array[int],
+  site_bodyid: wp.array[int],
+  tendon_tensionref: wp.array[int],
+  tendon_adr: wp.array[int],
+  tendon_num: wp.array[int],
+  tendon_capadr: wp.array[int],
+  tendon_capnum: wp.array[int],
+  tendon_slipadr: wp.array[int],
+  ten_J_rownnz: wp.array[int],
+  ten_J_rowadr: wp.array[int],
+  ten_J_colind: wp.array[int],
+  wrap_type: wp.array[int],
+  wrap_objid: wp.array[int],
+  wrap_capstan: wp.array2d[float],
+  tendon_geom_wrapadr: wp.array[int],
+  capblock_tendonid: wp.array[int],
+  # Data in:
+  subtree_com_in: wp.array2d[wp.vec3],
+  cdof_in: wp.array2d[wp.spatial_vector],
+  ten_wrapadr_in: wp.array2d[int],
+  ten_wrapnum_in: wp.array2d[int],
+  wrap_obj_in: wp.array2d[wp.vec2i],
+  wrap_xpos_in: wp.array2d[wp.spatial_vector],
+  # In:
+  wrap_geom_arc_in: wp.array2d[wp.vec2],
+  wrap_chain_dir_in: wp.array2d[wp.vec3],
+  # Data out:
+  ten_Jslip_out: wp.array2d[float],
+  cap_beta_out: wp.array2d[float],
+  cap_weight_out: wp.array2d[float],
+):
+  """Bend angles, tail weights and slip Jacobians of a frictional tendon, along its path points."""
+  worldid, blockid = wp.tid()
+  tenid = capblock_tendonid[blockid]
+  adr = tendon_adr[tenid]
+  num = tendon_num[tenid]
+  capnum = tendon_capnum[tenid]
+  ref = tendon_tensionref[tenid]
+  pbeg = ten_wrapadr_in[worldid, tenid]
+  pend = pbeg + ten_wrapnum_in[worldid, tenid]
+  wrap_capstan_id = worldid % wrap_capstan.shape[0]
+
+  # bend angles from adjacent segment directions or wrapped geom geometry, and group lengths
+  beta = vec8(0.0)
+  grplen = vec9(0.0)
+  grp = int(0)
+  nlift = int(0)
+  p = pbeg
+  wrapgeomid = tendon_geom_wrapadr[tenid]
+  prevpnt = wp.vec3(0.0)
+  has_prev = bool(False)
+  segdir = wp.vec3(0.0)
+  seglen = float(0.0)
+  has_segdir = bool(False)
+  bend = int(-1)
+  bend_mu = float(0.0)
+  bend_theta = float(-1.0)
+  bend_dir0 = wp.vec3(0.0)
+  bend_has0 = bool(False)
+  for j in range(num):
+    wtype = wrap_type[adr + j]
+    objid = wrap_objid[adr + j]
+    npnt, body = _capstan_path_point(geom_bodyid, site_bodyid, wrap_obj_in, worldid, wtype, objid, p, pend)
+
+    is_geom = wtype == WrapType.SPHERE or wtype == WrapType.CYLINDER or wtype == WrapType.SPOOL
+    geom_arc = wp.vec2(0.0, -1.0)
+    if is_geom:
+      geom_arc = wrap_geom_arc_in[worldid, wrapgeomid]
+      wrapgeomid += 1
+    arclen = geom_arc[0]
+
+    mu = wrap_capstan[wrap_capstan_id, adr + j]
+    geom_bend = (wtype == WrapType.SPHERE or wtype == WrapType.CYLINDER) and mu > 0.0 and j > 0 and j < num - 1
+    if is_geom and npnt == 0 and geom_bend and grp + nlift < capnum:
+      nlift += 1
+
+    for k in range(npnt):
+      pnt = _capstan_point(wrap_xpos_in, worldid, p)
+      p += 1
+      if k == 0:
+        if has_prev:
+          segdir, seglen = math.normalize_with_norm(pnt - prevpnt)
+          has_segdir = seglen >= MJ_MINVAL
+          grplen[grp] += seglen
+
+          # resolve the previous bend once its outgoing straight segment is known
+          if bend >= 0:
+            if bend_theta >= 0.0:
+              beta[bend] = bend_mu * bend_theta
+            elif bend_has0 and has_segdir:
+              beta[bend] = bend_mu * 2.0 * wp.atan2(wp.length(segdir - bend_dir0), wp.length(segdir + bend_dir0))
+            bend = -1
+
+          # advance past any lifted-off frictional geoms spanned by this segment
+          if nlift > 0:
+            grp = wp.min(grp + nlift, capnum)
+            nlift = 0
+
+        # entry of an active frictional geom: split arc 50/50 and start a new tension group
+        if geom_bend and grp < capnum:
+          grplen[grp] += 0.5 * arclen
+          bend = grp
+          bend_mu = mu
+          bend_theta = geom_arc[1]
+          bend_dir0 = segdir
+          bend_has0 = has_segdir
+          grp += 1
+      else:
+        # exit of an active geom (k == 1): add arc (or second half if frictional; skip spool drum)
+        grplen[grp] += wp.where(geom_bend, 0.5 * arclen, wp.where(wtype == WrapType.SPOOL, 0.0, arclen))
+
+      prevpnt = pnt
+      has_prev = True
+
+    # interior frictional site: starts a new tension group
+    if wtype == WrapType.SITE and j > 0 and j < num - 1 and grp < capnum:
+      if mu > 0.0:
+        bend = grp
+        bend_mu = mu
+        bend_theta = -1.0
+        bend_dir0 = segdir
+        bend_has0 = has_segdir
+        grp += 1
+
+  # group weights of the tension reference
+  ngrp = capnum + 1
+  wgrp = vec9(0.0)
+  if ref == TendonRef.FIRST:
+    wgrp[0] = 1.0
+  elif ref == TendonRef.LAST:
+    wgrp[capnum] = 1.0
+  else:
+    ltot = float(0.0)
+    for g in range(ngrp):
+      ltot += grplen[g]
+    inv_ltot = math.safe_div(1.0, ltot)
+    inv_ngrp = 1.0 / float(ngrp)
+    for g in range(ngrp):
+      wgrp[g] = wp.where(ltot > MJ_MINVAL, grplen[g] * inv_ltot, inv_ngrp)
+
+  # tail weights
+  rownnz = ten_J_rownnz[tenid]
+  rowadr = ten_J_rowadr[tenid]
+  slipadr = tendon_slipadr[tenid]
+  capadr = tendon_capadr[tenid]
+  wtail = vec8(0.0)
+  wsum = float(0.0)
+  for i in range(capnum):
+    b = capnum - 1 - i
+    wsum += wgrp[b + 1]
+    wtail[b] = wsum
+    cap_weight_out[worldid, capadr + b] = wsum
+    cap_beta_out[worldid, capadr + b] = beta[b]
+    for k in range(rownnz):
+      ten_Jslip_out[worldid, slipadr + b * rownnz + k] = 0.0
+
+  if rownnz == 0:
+    return
+
+  # slip Jacobians J_slip[b] = W_tail[b]*J - sum_{g>b} Jgrp[g], from the segments of each group, so
+  # that a bend with zero head or tail Jacobian gets an exactly zero row, as in mj_tendon
+  grp = int(0)
+  nlift = int(0)
+  p = pbeg
+  prevbody = int(-1)
+  for j in range(num):
+    wtype = wrap_type[adr + j]
+    objid = wrap_objid[adr + j]
+    npnt, body = _capstan_path_point(geom_bodyid, site_bodyid, wrap_obj_in, worldid, wtype, objid, p, pend)
+    mu = wrap_capstan[wrap_capstan_id, adr + j]
+    geom_bend = (wtype == WrapType.SPHERE or wtype == WrapType.CYLINDER) and mu > 0.0 and j > 0 and j < num - 1
+    if npnt == 0 and geom_bend and grp + nlift < capnum:
+      nlift += 1
+    for k in range(npnt):
+      pnt = _capstan_point(wrap_xpos_in, worldid, p)
+      p += 1
+      if k == 0:
+        if prevbody >= 0 and body != prevbody:
+          vec, seglen = math.normalize_with_norm(pnt - prevpnt)
+          if seglen < MJ_MINVAL:
+            if wtype == WrapType.SPOOL:
+              vec = wp.vec3(0.0)
+            else:
+              vec = wp.vec3(1.0, 0.0, 0.0)
+              if wrap_chain_dir_in.shape[1] > 0:
+                cdir = wrap_chain_dir_in[worldid, adr + j]
+                if wp.dot(cdir, cdir) > 0.0:
+                  vec = cdir
+          ancestor = _body_lca(body_parentid, prevbody, body)
+          if prevbody != ancestor:
+            offset0 = prevpnt - subtree_com_in[worldid, body_rootid[prevbody]]
+            _capstan_jac_chain(
+              body_parentid,
+              body_dofnum,
+              body_dofadr,
+              ten_J_colind,
+              cdof_in,
+              offset0,
+              vec,
+              prevbody,
+              ancestor,
+              rowadr,
+              rownnz,
+              -1.0,
+              worldid,
+              slipadr,
+              capnum,
+              grp,
+              wtail,
+              ten_Jslip_out,
+            )
+          if body != ancestor:
+            offset1 = pnt - subtree_com_in[worldid, body_rootid[body]]
+            _capstan_jac_chain(
+              body_parentid,
+              body_dofnum,
+              body_dofadr,
+              ten_J_colind,
+              cdof_in,
+              offset1,
+              vec,
+              body,
+              ancestor,
+              rowadr,
+              rownnz,
+              1.0,
+              worldid,
+              slipadr,
+              capnum,
+              grp,
+              wtail,
+              ten_Jslip_out,
+            )
+        if nlift > 0:
+          grp = wp.min(grp + nlift, capnum)
+          nlift = 0
+        if geom_bend and grp < capnum:
+          grp += 1
+      prevpnt = pnt
+      prevbody = body
+
+    if wtype == WrapType.SITE and j > 0 and j < num - 1 and grp < capnum:
+      if mu > 0.0:
+        grp += 1
+
+
 @event_scope
 def tendon(m: Model, d: Data):
   """Computes tendon lengths and moments.
@@ -6420,8 +6938,12 @@ def tendon(m: Model, d: Data):
   d.ten_length.zero_()
   d.ten_J.zero_()
 
-  # Cartesian 3D points for geom wrap points
+  # Cartesian 3D points (and wrap arc length / chain turning angle for capstan tendons)
+  has_capstan = bool(m.ncap)
+  nchain = m.wrap_chain_adr.size
   wrap_geom_xpos = wp.empty((d.nworld, m.nwrap), dtype=wp.spatial_vector)
+  wrap_geom_arc = wp.empty((d.nworld, m.nwrap), dtype=wp.vec2) if has_capstan else wp.empty((0, 0), dtype=wp.vec2)
+  wrap_chain_dir = wp.zeros((d.nworld, m.nwrap), dtype=wp.vec3) if has_capstan and nchain else wp.empty((0, 0), dtype=wp.vec3)
 
   # process joint tendons
   wp.launch(
@@ -6460,10 +6982,11 @@ def tendon(m: Model, d: Data):
       m.ten_J_rowadr,
       m.ten_J_colind,
       m.wrap_objid,
+      m.wrap_prm,
       m.tendon_site_pair_adr,
       m.wrap_site_pair_adr,
       m.wrap_site_pair_lca,
-      m.wrap_pulley_scale,
+      m.wrap_pulley_adr,
       d.site_xpos,
       d.subtree_com,
       d.cdof,
@@ -6473,7 +6996,7 @@ def tendon(m: Model, d: Data):
 
   # process spatial geom tendons
   wp.launch(
-    _spatial_geom_tendon(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
+    _spatial_geom_tendon(m.max_ten_J_rownnz if det_atomics else 0, has_capstan, det_atomics),
     dim=(d.nworld, m.wrap_geom_adr.size),
     inputs=[
       m.qpos0,
@@ -6496,7 +7019,7 @@ def tendon(m: Model, d: Data):
       m.tendon_geom_adr,
       m.wrap_geom_adr,
       m.wrap_geom_lca,
-      m.wrap_pulley_scale,
+      m.wrap_pulley_adr,
       d.qpos,
       d.xaxis,
       d.geom_xpos,
@@ -6505,18 +7028,17 @@ def tendon(m: Model, d: Data):
       d.subtree_com,
       d.cdof,
     ],
-    outputs=[d.ten_J, d.ten_length, wrap_geom_xpos],
+    outputs=[d.ten_J, d.ten_length, wrap_geom_xpos, wrap_geom_arc],
     block_dim=m.block_dim.spatial_geom_tendon,
   )
 
   # process spatial tendon chains of geoms, with scratch for the planar wrap
-  nchain = m.wrap_chain_adr.size
   if nchain:
     nmax = m.max_wrap_chain
     nnode = 2 * nmax + 2
     scratch_shape = (d.nworld, nchain)
     wp.launch(
-      _spatial_chain_tendon(m.max_ten_J_rownnz if det_atomics else 0, nmax if det_atomics else 0, det_atomics),
+      _spatial_chain_tendon(m.max_ten_J_rownnz if det_atomics else 0, nmax if det_atomics else 0, has_capstan, det_atomics),
       dim=scratch_shape,
       inputs=[
         m.qpos0,
@@ -6540,7 +7062,7 @@ def tendon(m: Model, d: Data):
         m.wrap_geom_adr,
         m.wrap_chain_adr,
         m.max_wrap_chain,
-        m.wrap_pulley_scale,
+        m.wrap_pulley_adr,
         d.qpos,
         d.xaxis,
         d.geom_xpos,
@@ -6562,6 +7084,8 @@ def tendon(m: Model, d: Data):
         wp.empty(scratch_shape + (nnode * nnode,), dtype=int),
         wp.empty(scratch_shape + (nmax + 2,), dtype=wp.vec2i),
         wrap_geom_xpos,
+        wrap_geom_arc,
+        wrap_chain_dir,
       ],
     )
 
@@ -6591,4 +7115,42 @@ def tendon(m: Model, d: Data):
       ],
       outputs=[d.wrap_obj, d.wrap_xpos],
       block_dim=m.block_dim.spatial_tendon_wrap,
+    )
+
+  # capstan friction: bend angles, tail weights and slip Jacobians of frictional tendons
+  if m.ncap:
+    wp.launch(
+      _capstan_tendon,
+      dim=(d.nworld, m.ncapblock),
+      inputs=[
+        m.body_parentid,
+        m.body_rootid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.geom_bodyid,
+        m.site_bodyid,
+        m.tendon_tensionref,
+        m.tendon_adr,
+        m.tendon_num,
+        m.tendon_capadr,
+        m.tendon_capnum,
+        m.tendon_slipadr,
+        m.ten_J_rownnz,
+        m.ten_J_rowadr,
+        m.ten_J_colind,
+        m.wrap_type,
+        m.wrap_objid,
+        m.wrap_capstan,
+        m.tendon_geom_wrapadr,
+        m.capblock_tendonid,
+        d.subtree_com,
+        d.cdof,
+        d.ten_wrapadr,
+        d.ten_wrapnum,
+        d.wrap_obj,
+        d.wrap_xpos,
+        wrap_geom_arc,
+        wrap_chain_dir,
+      ],
+      outputs=[d.ten_Jslip, d.cap_beta, d.cap_weight],
     )

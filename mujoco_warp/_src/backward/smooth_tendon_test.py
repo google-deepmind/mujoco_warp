@@ -188,6 +188,79 @@ class TendonTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
 
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "Capstan friction requires MuJoCo 4.1.1 or newer.")
+  def test_capstan_unsupported(self):
+    """A taped step must not silently omit the frictional bends of a capstan tendon."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="anchor" pos="-1 0 0"/>
+          <site name="peg" pos="0 0 1"/>
+          <body pos="1 0 0">
+            <joint type="slide"/>
+            <geom size=".05"/>
+            <site name="end"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="5">
+            <site site="anchor"/><site site="peg" capstan=".3"/><site site="end"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """
+    )
+    out = mjw.make_data(mjm, naconmax=d.naconmax, njmax=d.njmax)
+    out.qpos.fill_(wp.inf)
+    with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, "capstan friction"):
+      mjw.step(m, d, out)
+    self.assertEmpty(tape.launches)
+    np.testing.assert_array_equal(out.qpos.numpy(), wp.inf)
+
+  @parameterized.parameters(1, 2)
+  def test_pulley_gradient(self, nworld):
+    """A batched pulley divisor scales the length gradient of its branch."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="origin"/>
+          <body pos=".5 .2 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="end"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="origin"/><site site="end"/>
+            <pulley divisor="2"/>
+            <site site="origin"/><site site="end"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"wrap_prm": nworld},
+    )
+    prm = m.wrap_prm.numpy().copy()
+    prm[:, 2] = [2, 4][:nworld]
+    m.wrap_prm.assign(prm)
+    d.qpos.assign(np.array([[0.1], [-0.2]], dtype=np.float32)[:nworld])
+    d.ten_length.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.fwd_kinematics(m, d)
+    tape.backward(grads={d.ten_length: wp.ones_like(d.ten_length)})
+    for w in range(nworld):
+      mjm.wrap_prm[:] = prm[w]
+      mjd.qpos[:] = d.qpos.numpy()[w]
+      mujoco.mj_forward(mjm, mjd)
+      np.testing.assert_allclose(d.ten_length.numpy()[w], mjd.ten_length, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(d.qpos.grad.numpy()[w], mjd.ten_J.ravel(), rtol=1e-5, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
 
 if __name__ == "__main__":
   wp.init()
