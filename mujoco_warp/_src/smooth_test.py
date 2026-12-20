@@ -16,6 +16,7 @@
 """Tests for smooth dynamics functions."""
 
 import contextlib
+import copy
 from unittest import mock
 
 import mujoco
@@ -31,6 +32,7 @@ from mujoco_warp import test_data
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
 from mujoco_warp._src import types
+from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp smooth calculations - mostly
 # due to float precision
@@ -194,6 +196,45 @@ def _sidesite_wrap_xml(geomtype: str) -> str:
       </tendon>
     </mujoco>
   """
+
+
+def _assert_tendon_parity(mjm, m, d, qpos):
+  """Sets qpos per world, runs MJWarp and MuJoCo tendons, asserts parity, returns MjDatas."""
+  d.qpos.assign(qpos)
+  mjw.kinematics(m, d)
+  mjw.com_pos(m, d)
+
+  for arr in (d.ten_length, d.ten_J, d.wrap_xpos):
+    arr.fill_(wp.inf)
+  for arr in (d.wrap_obj, d.ten_wrapnum, d.ten_wrapadr):
+    arr.fill_(-1)
+
+  mjw.tendon(m, d)
+
+  ten_length = d.ten_length.numpy()
+  ten_J = d.ten_J.numpy()
+  wrap_xpos = d.wrap_xpos.numpy()
+  wrap_obj = d.wrap_obj.numpy()
+  ten_wrapnum = d.ten_wrapnum.numpy()
+  ten_wrapadr = d.ten_wrapadr.numpy()
+
+  mjds = []
+  for w in range(qpos.shape[0]):
+    mjd = mujoco.MjData(mjm)
+    mjd.qpos[:] = qpos[w]
+    mujoco.mj_kinematics(mjm, mjd)
+    mujoco.mj_comPos(mjm, mjd)
+    mujoco.mj_tendon(mjm, mjd)
+    mjds.append(mjd)
+
+    np.testing.assert_array_equal(ten_wrapnum[w], mjd.ten_wrapnum, f"ten_wrapnum (world {w})")
+    np.testing.assert_array_equal(ten_wrapadr[w], mjd.ten_wrapadr, f"ten_wrapadr (world {w})")
+    np.testing.assert_array_equal(wrap_obj[w], mjd.wrap_obj, f"wrap_obj (world {w})")
+    _assert_eq(ten_length[w], mjd.ten_length, f"ten_length (world {w})")
+    _assert_eq(ten_J[w], mjd.ten_J, f"ten_J (world {w})")
+    _assert_eq(wrap_xpos[w], mjd.wrap_xpos, f"wrap_xpos (world {w})")
+
+  return mjds
 
 
 class SmoothTest(parameterized.TestCase):
@@ -379,6 +420,105 @@ class SmoothTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(xquat[0], xquat[1]))
       self.assertFalse(np.allclose(site_xpos[0], site_xpos[1]))
+
+  @parameterized.parameters(1, 2)
+  def test_kinematics_lanes(self, nworld):
+    """Tests kinematics with lanes; on the CPU, lanes only cooperate with blocks enabled."""
+    with mock.patch.object(wp.config, "enable_cpu_blocks", True):
+      mjm, _, m, d = test_data.fixture(
+        xml="""
+        <mujoco>
+          <option>
+            <flag sleep="enable"/>
+          </option>
+          <worldbody>
+            <body mocap="true" pos=".1 .2 .3">
+              <body pos=".1 0 0">
+                <joint axis="0 1 0"/>
+                <geom size=".05"/>
+              </body>
+            </body>
+            <body pos="0 0 1">
+              <freejoint/>
+              <geom size=".1"/>
+              <body pos=".2 0 0" euler="10 20 30">
+                <joint type="slide" axis="1 0 0"/>
+                <joint pos=".01 .02 .03" axis="0 1 0"/>
+                <joint/>
+                <geom size=".05" pos=".1 0 0"/>
+                <body pos="0 .2 0">
+                  <joint type="ball" pos=".03 0 0"/>
+                  <geom size=".05"/>
+                </body>
+                <body pos="0 -.2 0">
+                  <geom size=".05"/>
+                  <replicate count="260" offset="0 0 .01">
+                    <body pos=".1 0 0">
+                      <joint axis="1 0 0"/>
+                      <geom size=".01"/>
+                    </body>
+                  </replicate>
+                </body>
+              </body>
+            </body>
+            <replicate count="16" offset="0 .1 0">
+              <body>
+                <joint type="slide"/>
+                <joint/>
+                <geom size=".01"/>
+              </body>
+            </replicate>
+            <body pos="1 0 1">
+              <freejoint/>
+              <geom size=".1"/>
+            </body>
+          </worldbody>
+        </mujoco>
+        """,
+        nworld=nworld,
+      )
+      # the 260 replicated bodies overflow a chunk of lanes, which then overflows its parent's chunk
+      self.assertLen(m.kinematics_lanes, 3)
+      # the root bodies need two groups, which share a thread block and are padded
+      lanes = m.kinematics_lanes[0]
+      self.assertEqual(lanes.lane.shape[0], 2 * lanes.group)
+      self.assertTrue((lanes.lane.numpy()[:, 0] == -1).any())
+
+      rng = np.random.default_rng(0)
+      qpos = (mjm.qpos0 + 0.3 * rng.standard_normal((nworld, mjm.nq))).astype(np.float32)
+      d.qpos.assign(qpos)
+      # a mocap quat is normalized before the bodies below it use it
+      mocap_quat = np.tile(np.array([[1.4, 0.2, -0.6, 0.8]], dtype=np.float32), (nworld, 1, 1))
+      d.mocap_quat.assign(mocap_quat)
+
+      # the last tree is asleep and keeps its frames
+      tree_awake = np.ones((nworld, mjm.ntree), dtype=np.int32)
+      tree_awake[:, -1] = 0
+      d.tree_awake.assign(tree_awake)
+      body_awake = mjm.body_treeid != mjm.ntree - 1
+      jnt_awake = body_awake[mjm.jnt_bodyid]
+
+      for arr in (d.xpos, d.xquat):
+        arr[:, 1:].fill_(wp.inf)
+      for arr in (d.xanchor, d.xaxis):
+        arr.fill_(wp.inf)
+
+      smooth._kinematics_lanes_launch(m, d)
+
+      xpos, xquat, xanchor, xaxis = d.xpos.numpy(), d.xquat.numpy(), d.xanchor.numpy(), d.xaxis.numpy()
+      for world in range(nworld):
+        ref = mujoco.MjData(mjm)
+        ref.qpos[:] = qpos[world]
+        ref.mocap_quat[:] = mocap_quat[world]
+        mujoco.mj_kinematics(mjm, ref)
+        for arr, expected in ((xpos, ref.xpos), (xquat, ref.xquat)):
+          np.testing.assert_allclose(arr[world][body_awake], expected[body_awake], rtol=1e-5, atol=1e-5)
+          self.assertTrue(np.isinf(arr[world][~body_awake]).all())
+        for arr, expected in ((xanchor, ref.xanchor), (xaxis, ref.xaxis)):
+          np.testing.assert_allclose(arr[world][jnt_awake], expected[jnt_awake], rtol=1e-5, atol=1e-5)
+          self.assertTrue(np.isinf(arr[world][~jnt_awake]).all())
+      if nworld == 2:
+        self.assertFalse(np.allclose(xquat[0][body_awake], xquat[1][body_awake]))
 
   @parameterized.named_parameters(_tree_cases())
   def test_com_pos(self, model):
@@ -1647,6 +1787,445 @@ class SmoothTest(parameterized.TestCase):
     tendon = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, "fullwrap")
     self.assertGreater(d.ten_length.numpy()[0, tendon], 2 * np.pi - 1e-3)
 
+  @parameterized.product(nworld=(1, 2), floating=(False, True))
+  def test_tendon_spool_idler(self, nworld, floating):
+    """Tests a spool followed by two idlers: wound, paid out, reversed, with idlers lifted off."""
+    # floating: the housing of the drum and the idlers is on a free joint, and the anchor is off the
+    # plane of the idlers, so the path is a helix
+    housing = '<freejoint name="housing"/>' if floating else ""
+    anchor = ".02 .01 .06" if floating else "0 0 .04"
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <body name="housing" pos=".1 .2 .3">
+            {housing}
+            <geom type="box" size=".05 .02 .05" pos="0 .1 0"/>
+            <body name="drum">
+              <joint name="drum" axis="0 1 0"/>
+              <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+              <site name="anchor" pos="{anchor}"/>
+            </body>
+            <body name="idler1" pos=".15 0 .08">
+              <joint name="idler1" type="slide" axis="0 0 1"/>
+              <geom name="idler1" type="cylinder" size=".02 .02" zaxis="0 1 0"/>
+              <site name="side1" pos="0 0 .03"/>
+            </body>
+            <geom name="idler2" type="cylinder" size=".025 .02" pos=".3 0 .12" zaxis="0 1 0"/>
+            <site name="side2" pos=".33 0 .15"/>
+          </body>
+          <body name="load" pos=".55 .2 .2">
+            <joint name="x" type="slide" axis="1 0 0"/>
+            <joint name="y" type="slide" axis="0 1 0"/>
+            <joint name="z" type="slide"/>
+            <geom size=".02"/>
+            <site name="load"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="anchor"/>
+            <geom geom="drum" turns="2"/>
+            <geom geom="idler1" sidesite="side1"/>
+            <geom geom="idler2" sidesite="side2"/>
+            <site site="load"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+
+    # drum angle, idler slide and load position: wound with both, one and no idlers touched, an
+    # axial offset, paid out with both, the second and no idler touched, wound the other way
+    poses = np.array(
+      [
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.3],
+        [0.0, 0.0, -0.2, 0.0, 0.8],
+        [0.0, 0.0, 0.1, 0.05, -0.1],
+        [-12.3, 0.0, 0.0, 0.0, 0.0],
+        [-12.4, -0.01, 0.05, 0.03, 0.0],
+        [-12.4, 0.01, 0.0, 0.0, 0.6],
+        [-15.0, 0.0, 0.0, 0.0, 0.0],
+        [-16.0, 0.0, 0.0, 0.0, 0.6],
+      ]
+    )
+    qpos = np.tile(mjm.qpos0, (len(poses), 1))
+    qpos[:, [mjm.joint(name).qposadr[0] for name in ("drum", "idler1", "x", "y", "z")]] = poses
+    if floating:
+      quat = np.zeros(4)
+      mujoco.mju_axisAngle2Quat(quat, np.array([0.3, 0.5, 0.8]) / np.linalg.norm([0.3, 0.5, 0.8]), 0.7)
+      qpos[:, 0] += 0.05
+      qpos[:, 3:7] = quat
+
+    # each regime is hit: drum wound in both senses or paid out, each idler touched or lifted off
+    drum, idler1, idler2 = (mjm.geom(name).id for name in ("drum", "idler1", "idler2"))
+    rowadr, rownnz = mjm.ten_J_rowadr[0], mjm.ten_J_rownnz[0]
+    dofadr = list(mjm.ten_J_colind[rowadr : rowadr + rownnz]).index(mjm.joint("drum").dofadr[0])
+    seen = set()
+    for i in range(len(poses)):
+      mjds = _assert_tendon_parity(mjm, m, d, qpos[[(i + w) % len(poses) for w in range(nworld)]])
+      for mjd in mjds:
+        obj = mjd.wrap_obj[mjd.ten_wrapadr[0] : mjd.ten_wrapadr[0] + mjd.ten_wrapnum[0]]
+        moment = np.sign(mjd.ten_J[rowadr + dofadr]) if drum in obj else 0
+        seen.add((moment, idler1 in obj, idler2 in obj))
+      if nworld == 2:
+        self.assertFalse(np.allclose(d.ten_length.numpy()[0], d.ten_length.numpy()[1]))
+
+    regimes = {(1, True, True), (1, False, False), (0, True, True), (0, False, True), (0, False, False), (-1, True, True)}
+    self.assertEqual(regimes - seen, set())
+
+  def test_tendon_spool_inside_drum(self):
+    """Tests spool+idler when end site enters the drum cylinder: skip only if no idler wraps."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="drum">
+            <joint name="drum" axis="0 0 1"/>
+            <geom name="drum" type="cylinder" size=".1 .05"/>
+            <site name="anchor" pos=".1 0 0"/>
+          </body>
+          <geom name="idler" type="cylinder" pos=".3 .2 0" size=".05 .05"/>
+          <site name="side" pos=".3 .28 0"/>
+          <body name="end" pos=".5 0 0">
+            <joint name="sx" type="slide" axis="1 0 0"/>
+            <joint name="sy" type="slide" axis="0 1 0"/>
+            <joint name="sz" type="slide"/>
+            <geom size=".01" contype="0" conaffinity="0"/>
+            <site name="end"/>
+          </body>
+
+          <body pos="0 2 0">
+            <body name="drum2">
+              <joint name="drum2" axis="0 0 1"/>
+              <geom name="drum2" type="cylinder" size=".1 .05"/>
+              <site name="anchor2" pos=".1 0 0"/>
+            </body>
+            <geom name="idler1" type="cylinder" pos=".25 .12 0" size=".04 .05"/>
+            <site name="side1" pos=".30 .20 0"/>
+            <geom name="idler2" type="cylinder" pos=".25 -.12 0" size=".04 .05"/>
+            <site name="side2" pos=".30 -.20 0"/>
+            <body name="end2" pos=".04 0 .1">
+              <joint name="sx2" type="slide" axis="1 0 0"/>
+              <joint name="sy2" type="slide" axis="0 1 0"/>
+              <joint name="sz2" type="slide"/>
+              <geom size=".01" contype="0" conaffinity="0"/>
+              <site name="end2"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="rope">
+            <site site="anchor"/>
+            <geom geom="drum" turns="2"/>
+            <geom geom="idler" sidesite="side"/>
+            <site site="end"/>
+          </spatial>
+          <spatial name="direct">
+            <site site="anchor"/>
+            <geom geom="drum" turns="2"/>
+            <site site="end"/>
+          </spatial>
+          <spatial name="u_turn">
+            <site site="anchor2"/>
+            <geom geom="drum2" turns="2"/>
+            <geom geom="idler1" sidesite="side1"/>
+            <geom geom="idler2" sidesite="side2"/>
+            <site site="end2"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=7,
+    )
+
+    qpos = np.zeros((7, mjm.nq))
+    # idler touched outside, lifted outside, inside (planar, off-axis, rotated, helical, on-axis)
+    qpos[:, :4] = [
+      [0.0, 0.00, 0.00, 0.0],
+      [0.0, -0.35, 0.00, 0.0],
+      [0.0, -0.45, 0.00, 0.0],
+      [0.0, -0.47, 0.04, 0.0],
+      [0.7, -0.45, 0.02, 0.0],
+      [0.0, -0.45, 0.00, 0.2],
+      [0.0, -0.50, 0.00, 0.0],
+    ]
+    mjds = _assert_tendon_parity(mjm, m, d, qpos)
+
+    expected = [6, 4, 2, 2, 2, 2, 2]
+    for w, (mjd, exp_num) in enumerate(zip(mjds, expected)):
+      self.assertEqual(mjd.ten_wrapnum[0], exp_num, f"world {w}")
+      if exp_num < 6:
+        self.assertAlmostEqual(mjd.ten_length[0], mjd.ten_length[1], places=5)
+      self.assertEqual(mjd.ten_wrapnum[2], 8, f"world {w}")
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_tendon_spool_collinear_sidesite(self):
+    """Tests spool + idler parity and spin invariance with a collinear side site."""
+
+    def _spool_idler_fixture(nworld, *, body_pos, axis, drum_size, orient, anc, idler_pos, idler_size, side, eye, turns):
+      return test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            <body name="shaft" pos="{body_pos}">
+              <joint axis="{axis}"/>
+              <geom name="drum" type="cylinder" size="{drum_size}" {orient}/>
+              <site name="anc" pos="{anc}"/>
+            </body>
+            <geom name="idler" type="cylinder" pos="{idler_pos}" size="{idler_size}" {orient}/>
+            <site name="side" pos="{side}"/>
+            <site name="eye" pos="{eye}"/>
+          </worldbody>
+          <tendon>
+            <spatial>
+              <site site="anc"/>
+              <geom geom="drum" turns="{turns}"/>
+              <geom geom="idler" sidesite="side"/>
+              <site site="eye"/>
+            </spatial>
+          </tendon>
+        </mujoco>""",
+        nworld=nworld,
+      )
+
+    planar = dict(
+      body_pos="-.25 0 .50",
+      axis="0 -1 0",
+      drum_size=".08 .02",
+      anc="0 0 .08",
+      idler_pos=".25 0 .50",
+      idler_size=".08 .02",
+      side=".42 0 .50",
+      eye="0 0 .42",
+    )
+    tilted = dict(
+      body_pos="1.5 -0.8 0.6",
+      axis="1 1 1",
+      drum_size=".10 .05",
+      orient='zaxis="1 1 1"',
+      anc="-.1 .1 0",
+      idler_pos="1.85 -1.15 0.6",
+      idler_size=".08 .05",
+      side="2.00 -1.30 0.6",
+      eye="1.58 -0.72 0.44",
+    )
+    cases = (
+      # planar collinear (side_z = .50): tie broken by winding sense o0
+      (planar | dict(orient='zaxis="0 1 0"', turns=20), 6),
+      (planar | dict(orient='zaxis="0 -1 0"', turns=20), 6),
+      (planar | dict(orient='zaxis="0 1 0"', turns=-20), 4),
+      (planar | dict(orient='zaxis="0 -1 0"', turns=-20), 4),
+      # planar outside tie-break tolerance opposing o0: geometric offset wins
+      (planar | dict(orient='zaxis="0 1 0"', side=".42 0 .499", turns=20), 4),
+      (planar | dict(orient='zaxis="0 -1 0"', side=".42 0 .499", turns=20), 4),
+      (planar | dict(orient='zaxis="0 1 0"', side=".42 0 .501", turns=-20), 6),
+      (planar | dict(orient='zaxis="0 -1 0"', side=".42 0 .501", turns=-20), 6),
+      # helical offset along cylinder axis (y = 0.1), euler="90 0 0"
+      (
+        dict(
+          body_pos="0 0 0",
+          axis="0 1 0",
+          drum_size=".10 .05",
+          orient='euler="90 0 0"',
+          anc="-.15 0 0",
+          idler_pos=".50 .10 0",
+          idler_size=".08 .05",
+          side=".62 .10 0",
+          eye="0 0 -.15",
+          turns=5,
+        ),
+        4,
+      ),
+      # tilted axis (1, 1, 1) with far-from-origin offset
+      (tilted | dict(turns=5), 4),
+      (tilted | dict(turns=-5), 6),
+    )
+    angles = np.linspace(0.0, 2.0 * np.pi, 32, endpoint=False)[:, None]
+    for cfg, exp_wn in cases:
+      mjm, _, m, d = _spool_idler_fixture(len(angles), **cfg)
+      mjds = _assert_tendon_parity(mjm, m, d, angles)
+      self.assertEqual([w.ten_wrapnum[0] for w in mjds], [exp_wn] * len(angles))
+
+    # payout continuity through darc = 0 (skip exact q=0 boundary)
+    q_pay = np.linspace(0.2, -0.6, 16)[:, None]
+    mjm, _, m, d = _spool_idler_fixture(len(q_pay), **(planar | dict(orient='zaxis="0 1 0"', turns=0.25)))
+    mjds = _assert_tendon_parity(mjm, m, d, q_pay)
+    wns = [w.ten_wrapnum[0] for w in mjds]
+    self.assertIn(6, wns)
+    self.assertIn(4, wns)
+    np.testing.assert_array_less(np.abs(np.diff(d.ten_length.numpy()[:, 0])), 0.02)
+
+    # axis-frame reference seam at |z_y| = 0.5
+    q_seam = np.array([[0.49], [0.5235], [0.5237], [0.56], [-0.5237]])
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="rig">
+            <joint name="tilt" type="hinge" axis="1 0 0"/>
+            <geom name="c1" type="cylinder" pos="0 0 0" size=".08 .04"/>
+            <geom name="c2" type="cylinder" pos=".5 0 0" size=".05 .04"/>
+            <site name="s0" pos="-.2 -.1 -.05"/>
+            <site name="ss1" pos="0 .15 0"/>
+            <site name="ss2" pos=".5 .12 0"/>
+            <site name="s1" pos=".7 -.1 .05"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="s0"/>
+            <geom geom="c1" sidesite="ss1"/>
+            <geom geom="c2" sidesite="ss2"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>""",
+      nworld=len(q_seam),
+    )
+    _assert_tendon_parity(mjm, m, d, q_seam)
+    lens = d.ten_length.numpy()[:, 0]
+    np.testing.assert_allclose(lens, lens[0], atol=1e-5)
+
+  def test_tendon_spool(self):
+    """Tests tendons wound around spools: many turns in both directions and through payout."""
+    # drum1 has the hinge pointing against the cylinder axis and off its center, the anchor of rope2
+    # is outside its cylinder, rope3 is wound on drum0 the other way, ordinary wraps are in between
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom name="post" type="cylinder" size=".03 .1" pos=".6 1 .1" zaxis="0 1 0"/>
+          <site name="side" pos=".6 1 .3"/>
+          <site name="end" pos=".9 1 .1"/>
+          <site name="fixed" pos="-.3 0 -.1"/>
+          <body name="drum0">
+            <joint axis="0 1 0"/>
+            <geom name="drum0" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+            <site name="anchor0" pos="0 0 .04"/>
+            <site name="anchor3" pos="0 .01 -.04"/>
+          </body>
+          <body name="drum1" pos="0 1 0">
+            <joint axis="0 -1 0"/>
+            <geom name="drum1" type="cylinder" size=".04 .03" pos=".01 0 .005" zaxis="0 1 0"/>
+            <site name="anchor1" pos=".01 0 .045"/>
+          </body>
+          <body name="drum2" pos="0 2 0">
+            <joint axis="0 1 0"/>
+            <geom name="drum2" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+            <site name="anchor2" pos=".02 .01 .06"/>
+          </body>
+          <body pos=".3 0 .1">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="slide"/>
+            <geom size=".02"/>
+            <site name="load0"/>
+          </body>
+          <body pos=".3 1 .1">
+            <joint type="slide" axis="1 0 0"/>
+            <joint type="slide"/>
+            <geom size=".02"/>
+            <site name="load1"/>
+          </body>
+          <body pos=".3 2 .1">
+            <joint type="slide" axis="0 1 0"/>
+            <geom size=".02"/>
+            <site name="load2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="rope0">
+            <site site="anchor0"/>
+            <geom geom="drum0" turns="0"/>
+            <site site="load0"/>
+          </spatial>
+          <spatial name="wrap">
+            <site site="load1"/>
+            <geom geom="post" sidesite="side"/>
+            <site site="end"/>
+          </spatial>
+          <spatial name="rope1">
+            <site site="anchor1"/>
+            <geom geom="drum1" turns="2"/>
+            <site site="load1"/>
+            <geom geom="post" sidesite="side"/>
+            <site site="end"/>
+          </spatial>
+          <spatial name="rope2">
+            <site site="anchor2"/>
+            <geom geom="drum2" turns="-3"/>
+            <site site="load2"/>
+          </spatial>
+          <spatial name="rope3">
+            <site site="anchor3"/>
+            <geom geom="drum0" turns="-1.5"/>
+            <site site="fixed"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=9,
+    )
+
+    # the three drum angles, and the positions of the loads
+    qpos = np.array(
+      [
+        [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 3.0, -4.0, 0.05, 0.02, -0.03, 0.04, 0.02, 0.03],
+        [2.2, -5.0, 6.0, -0.04, -0.03, 0.05, -0.05, 0.04, -0.02],
+        [5.0, -13.8, 19.8, 0.03, 0.01, 0.02, 0.02, -0.03, 0.01],
+        [-5.0, -20.0, 26.0, -0.02, 0.03, -0.04, 0.03, 0.05, -0.03],
+        [30.0, 25.0, -25.0, 0.05, -0.02, 0.04, -0.04, -0.02, 0.02],
+        [-30.0, -30.0, 35.0, 0.01, 0.04, -0.01, 0.05, 0.01, -0.01],
+        [12.0, 8.0, 15.0, -0.05, -0.01, 0.03, -0.02, 0.03, 0.03],
+        [7.5, 1.0, 3.0, 0.02, 0.02, -0.05, 0.01, -0.05, -0.02],
+      ]
+    )
+    d.qpos.assign(qpos)
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+
+    for arr in (d.ten_length, d.ten_J, d.wrap_xpos):
+      arr.fill_(wp.inf)
+    for arr in (d.wrap_obj, d.ten_wrapnum, d.ten_wrapadr):
+      arr.fill_(-1)
+
+    mjw.tendon(m, d)
+
+    ten_length = d.ten_length.numpy()
+    ten_J = d.ten_J.numpy()
+    wrap_xpos = d.wrap_xpos.numpy()
+    wrap_obj = d.wrap_obj.numpy()
+    ten_wrapnum = d.ten_wrapnum.numpy()
+    ten_wrapadr = d.ten_wrapadr.numpy()
+
+    for w in range(qpos.shape[0]):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[:] = qpos[w]
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_comPos(mjm, mjd)
+      mujoco.mj_tendon(mjm, mjd)
+      _assert_eq(ten_length[w], mjd.ten_length, f"ten_length (world {w})")
+      _assert_eq(ten_J[w], mjd.ten_J, f"ten_J (world {w})")
+      _assert_eq(wrap_xpos[w], mjd.wrap_xpos, f"wrap_xpos (world {w})")
+      _assert_eq(wrap_obj[w], mjd.wrap_obj, f"wrap_obj (world {w})")
+      _assert_eq(ten_wrapnum[w], mjd.ten_wrapnum, f"ten_wrapnum (world {w})")
+      _assert_eq(ten_wrapadr[w], mjd.ten_wrapadr, f"ten_wrapadr (world {w})")
+
+    # every spool is wound in some worlds and paid out in others; a wound spool adds two points
+    for name, straight in (("rope0", 2), ("rope1", 5), ("rope2", 2), ("rope3", 2)):
+      num = ten_wrapnum[:, mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, name)]
+      self.assertGreater(np.sum(num == straight), 0, name)
+      self.assertGreater(np.sum(num == straight + 2), 2, name)
+
+    # more than 4 turns in either direction
+    self.assertGreater(ten_length[5, 0], 4 * 2 * np.pi * 0.04)
+    self.assertGreater(ten_length[6, 0], 4 * 2 * np.pi * 0.04)
+
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_factor_solve_i(self, jacobian):
     mjm, mjd, m, d = test_data.fixture(
@@ -1707,6 +2286,129 @@ class SmoothTest(parameterized.TestCase):
     np.testing.assert_array_equal(res[True], res[False])
     if nworld == 2:
       self.assertFalse(np.allclose(res[True][0], res[True][1]))
+
+  @parameterized.parameters(1, 2)
+  def test_factor_solve_i_sparse_store_factor(self, nworld):
+    """Shared-memory sparse factor_solve_i matches CPU reference and respects store_factor."""
+
+    def chain(depth: int, indent: int) -> str:
+      lines = []
+      for i in range(depth):
+        pad = " " * (indent + 2 * i)
+        lines.append(f'{pad}<body pos="0 0 .05">')
+        lines.append(f'{pad}  <joint axis="0 1 0"/>')
+        lines.append(f'{pad}  <geom size=".02"/>')
+      for i in reversed(range(depth)):
+        lines.append(f"{' ' * (indent + 2 * i)}</body>")
+      return "\n".join(lines)
+
+    branches = "\n".join(chain(8, 12) for _ in range(9))
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint armature="1"/>
+        </default>
+        <worldbody>
+          <body>
+            <freejoint/>
+            <geom size=".1"/>
+{branches}
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      qpos_noise=0.1,
+    )
+    self.assertGreater(m.qLD_fused_max_c, 0)
+    self.assertGreater(m.qLD_fused_max_dof, types.M_BLOCK_DENSE_MAX)
+
+    rhs = np.linspace(-1.0, 1.0, mjm.nv, dtype=np.float32) * np.arange(1, nworld + 1, dtype=np.float32)[:, None]
+    matrices, expected_x, expected_ld, expected_dinv = [], [], [], []
+    for world in range(nworld):
+      if world:
+        mujoco.mj_integratePos(mjm, mjd.qpos, np.ones(mjm.nv), 0.2)
+        mujoco.mj_forward(mjm, mjd)
+      matrices.append(mjd.M.copy())
+      sol = np.empty((1, mjm.nv))
+      mujoco.mj_solveM(mjm, mjd, sol, rhs[world : world + 1])
+      expected_x.append(sol[0])
+      expected_ld.append(mjd.qLD.copy())
+      expected_dinv.append(mjd.qLDiagInv.copy())
+    d.M.assign(np.asarray(matrices, dtype=np.float32))
+    vec = wp.array(rhs, dtype=float)
+
+    res = {}
+    for store_factor in (True, False):
+      L = wp.full(d.qLD.shape, wp.inf, dtype=float)
+      D = wp.full(d.qLDiagInv.shape, wp.inf, dtype=float)
+      x = wp.full((nworld, mjm.nv), wp.inf, dtype=float)
+      mjw._src.smooth.factor_solve_i(m, d, d.M, L, D, x, vec, store_factor=store_factor)
+      sparse_l = L.numpy()[:, m.qLD_block_total :]
+      if store_factor:
+        _assert_eq(sparse_l, np.asarray(expected_ld), "qLD")
+        _assert_eq(D.numpy(), np.asarray(expected_dinv), "qLDiagInv")
+      else:
+        self.assertTrue(np.isinf(sparse_l).all())
+        self.assertTrue(np.isinf(D.numpy()).all())
+      res[store_factor] = x.numpy()
+    _assert_eq(res[True], np.asarray(expected_x), "M \\ y (store_factor=True)")
+    np.testing.assert_array_equal(res[True], res[False])
+    if nworld == 2:
+      self.assertFalse(np.allclose(res[True][0], res[True][1]))
+
+    # Verify forward() + get_data_into() round-trips qLD/qLDiagInv after store_factor=False.
+    mjd_ref = mujoco.MjData(mjm)
+    mjd_ref.qpos[:] = mjd.qpos
+    mujoco.mj_integratePos(mjm, mjd_ref.qpos, np.ones(mjm.nv), 0.15)
+    mujoco.mj_forward(mjm, mjd_ref)
+    d.qpos.assign(np.broadcast_to(mjd_ref.qpos.astype(np.float32), (nworld, mjm.nq)))
+    mjw.forward(m, d)
+    mjd_out = mujoco.MjData(mjm)
+    mjw.get_data_into(mjd_out, mjm, d)
+    _assert_eq(mjd_out.qLD, mjd_ref.qLD, "get_data_into qLD")
+    _assert_eq(mjd_out.qLDiagInv, mjd_ref.qLDiagInv, "get_data_into qLDiagInv")
+
+  def test_factor_solve_i_sparse_chain_fallback(self):
+    """Thin sparse chains fall back to _factor_i_sparse + _solve_LD_sparse and match CPU."""
+    depth = 70
+    lines = []
+    for i in range(depth):
+      pad = " " * (10 + 2 * i)
+      lines.append(f'{pad}<body pos="0 0 .05">')
+      lines.append(f'{pad}  <joint axis="0 1 0"/>')
+      lines.append(f'{pad}  <geom size=".02"/>')
+    for i in reversed(range(depth)):
+      lines.append(f"{' ' * (10 + 2 * i)}</body>")
+    chain = "\n".join(lines)
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag contact="disable"/>
+        </option>
+        <default>
+          <joint armature="1"/>
+        </default>
+        <worldbody>
+{chain}
+        </worldbody>
+      </mujoco>
+      """,
+      qpos_noise=0.1,
+    )
+    self.assertEqual(m.qLD_fused_max_c, 0)
+    self.assertEqual(m.qLD_fused_max_dof, 0)
+    rhs = np.linspace(-1.0, 1.0, mjm.nv, dtype=np.float32)[None, :]
+    expected = np.empty((1, mjm.nv))
+    mujoco.mj_solveM(mjm, mjd, expected, rhs)
+    x = wp.full((1, mjm.nv), wp.inf, dtype=float)
+    mjw._src.smooth.factor_solve_i(m, d, d.M, d.qLD, d.qLDiagInv, x, wp.array(rhs, dtype=float))
+    _assert_eq(x.numpy(), expected, "M \\ y (chain fallback)")
 
   def test_factor_solve_i_coupled_small_block(self):
     """A full small block handles coupling introduced outside rigid-body inertia."""
@@ -2089,6 +2791,207 @@ class SmoothTest(parameterized.TestCase):
     expected_res = np.linalg.solve(A_sparse, vec.numpy()[0])
     _assert_eq(res.numpy()[0], expected_res, "qLU \\ 1 (sparse)")
 
+  @parameterized.named_parameters(
+    (
+      "lift_pinch_moving",
+      """
+      <mujoco>
+        <worldbody>
+          <site name="p0" pos="-1 .3 0"/>
+          <geom name="cyl1" type="cylinder" size=".2 .05"/>
+          <site name="s1" pos="0 -1 0"/>
+          <body pos="1 0 0">
+            <joint name="lift_slide" type="slide" axis="0 1 0"/>
+            <geom name="cyl2" type="cylinder" size=".2 .05"/>
+            <site name="s2" pos="0 -1 0"/>
+          </body>
+          <site name="p1" pos="2 .3 0"/>
+
+          <body name="pinch" pos="0 5 0">
+            <site name="pinch_p0" pos="-1 0 0"/>
+            <geom name="pinch_cyl1" type="cylinder" size=".2 .05"/>
+            <site name="pinch_s1" pos="0 -1 0"/>
+            <body pos=".3 .05 0">
+              <joint name="pinch_slide" type="slide" axis="1 0 0"/>
+              <geom name="pinch_cyl2" type="cylinder" size=".15 .05"/>
+              <site name="pinch_s2" pos="0 1 0"/>
+              <site name="pinch_p1" pos="1 0 .1"/>
+            </body>
+          </body>
+
+          <body name="moving" pos="0 10 0">
+            <site name="a" pos="-.8 .3 -.1"/>
+            <body>
+              <joint name="h1"/>
+              <geom name="c1" type="cylinder" pos=".1 0 0" size=".15 .1"/>
+              <site name="side1" pos=".1 -.5 0"/>
+              <body pos=".6 0 0">
+                <joint name="slide2" type="slide" axis="0 1 0"/>
+                <geom name="c2" type="cylinder" size=".1 .1"/>
+                <site name="side2" pos="0 .5 0"/>
+              </body>
+            </body>
+            <body pos="1.2 0 0">
+              <joint name="slide3" type="slide" axis="1 0 0"/>
+              <joint name="h3"/>
+              <geom name="c3" type="cylinder" pos=".1 0 0" size=".12 .1"/>
+              <site name="side3" pos=".1 -.5 0"/>
+              <site name="b" pos=".7 .2 .2"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="p0"/>
+            <geom geom="cyl1" sidesite="s1"/>
+            <site site="p1"/>
+          </spatial>
+          <spatial>
+            <site site="p0"/>
+            <geom geom="cyl1" sidesite="s1"/>
+            <geom geom="cyl2" sidesite="s2"/>
+            <site site="p1"/>
+          </spatial>
+          <spatial>
+            <site site="pinch_p0"/>
+            <geom geom="pinch_cyl1" sidesite="pinch_s1"/>
+            <geom geom="pinch_cyl2" sidesite="pinch_s2"/>
+            <site site="pinch_p1"/>
+          </spatial>
+          <spatial>
+            <site site="a"/>
+            <site site="side1"/>
+          </spatial>
+          <spatial>
+            <site site="a"/>
+            <geom geom="c1" sidesite="side1"/>
+            <geom geom="c2" sidesite="side2"/>
+            <geom geom="c3" sidesite="side3"/>
+            <site site="b"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      np.array([[-0.3, 0.0, 0.2, -0.05, 0.1, -0.3], [0.5, 0.02, -0.3, 0.1, -0.1, 0.4]]),
+      None,
+    ),
+    (
+      "idlers",
+      """
+      <mujoco>
+        <worldbody>
+          <site name="p0" pos=".2 .05 0"/>
+          <geom name="idler1" type="cylinder" pos="1 0 0" size=".15 .05"/>
+          <site name="s1" pos="1 1 0"/>
+          <body name="link2" pos="1 0 0">
+            <joint name="elbow"/>
+            <geom name="idler2" type="cylinder" pos=".45 0 0" size=".15 .05"/>
+            <site name="s2" pos=".45 1 0"/>
+            <site name="p1" pos=".9 -.1 0"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="p0"/>
+            <geom geom="idler1" sidesite="s1"/>
+            <geom geom="idler2" sidesite="s2"/>
+            <site site="p1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      np.deg2rad(np.array([-80, -60, -30, 0, 5, 10, 30, 50, 65, 70, 80]))[:, None],
+      None,
+    ),
+    (
+      "out_of_order",
+      """
+      <mujoco>
+        <option>
+          <flag gravity="disable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body name="frame" pos="0.131747 0.533146 0.264571" quat="-0.770477 0.247464 -0.222424 -0.543740">
+            <freejoint name="root"/>
+            <geom type="sphere" size=".01" mass="1"/>
+            <body name="b0" pos="0.512794 -0.112931 0">
+              <joint name="x0" type="slide" axis="1 0 0"/>
+              <joint name="y0" type="slide" axis="0 1 0"/>
+              <geom name="g0" type="cylinder" size="0.063056 .05" mass=".1"/>
+              <site name="side0" pos="0.089217 -0.072144 0"/>
+            </body>
+            <body name="b1" pos="0.939215 -0.189728 0">
+              <joint name="x1" type="slide" axis="1 0 0"/>
+              <joint name="y1" type="slide" axis="0 1 0"/>
+              <geom name="g1" type="cylinder" size="0.075788 .05" mass=".1"/>
+              <site name="side1" pos="-0.073000 0.104690 0"/>
+            </body>
+            <body name="ob" pos="-0.612987 -0.097088 0">
+              <joint name="ox" type="slide" axis="1 0 0"/>
+              <joint name="oy" type="slide" axis="0 1 0"/>
+              <geom type="sphere" size=".01" mass=".1"/>
+              <site name="origin"/>
+            </body>
+            <body name="ib" pos="1.267398 -0.005036 0">
+              <joint name="ix" type="slide" axis="1 0 0"/>
+              <joint name="iy" type="slide" axis="0 1 0"/>
+              <geom type="sphere" size=".01" mass=".1"/>
+              <site name="insertion"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t">
+            <site site="origin"/>
+            <geom geom="g0" sidesite="side0"/>
+            <geom geom="g1" sidesite="side1"/>
+            <site site="insertion"/>
+          </spatial>
+        </tendon>
+        <keyframe>
+          <key
+            qpos="0.864391 0.371005 -0.759842 0.024081 0.525930 -0.383882 0.758585 0.364836
+                  0.285669 -0.326605 0.400209 0.300055 0.509420 0.111499 0.010231"
+          />
+        </keyframe>
+      </mujoco>
+      """,
+      None,
+      0,
+    ),
+  )
+  def test_tendon_chain(self, xml, qpos, keyframe):
+    """Tests wrapping chains: lift-off, pinch, moving bodies, idlers, and out-of-order cases."""
+    nworld = 1 if qpos is None else qpos.shape[0]
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=nworld, keyframe=keyframe)
+    mjds = _assert_tendon_parity(mjm, m, d, mjd.qpos[None] if qpos is None else qpos)
+
+    if self._testMethodName.endswith("_lift_pinch_moving"):
+      # lift_chain: touched in world 0, lifted off in world 1
+      self.assertEqual([mjd.ten_wrapnum[1] for mjd in mjds], [6, 4])
+      self.assertFalse(np.allclose(d.ten_length.numpy()[0, 1], d.ten_length.numpy()[1, 1]))
+
+      # pinch_chain: both cylinders touched, pinched segment has zero length
+      for w_mjd in mjds:
+        self.assertEqual(w_mjd.ten_wrapnum[2], 6)
+        adr = w_mjd.ten_wrapadr[2]
+        wrap_xpos = w_mjd.wrap_xpos.reshape(-1, 3)
+        np.testing.assert_allclose(wrap_xpos[adr + 2], wrap_xpos[adr + 3])
+      self.assertFalse(np.allclose(d.ten_J.numpy()[0, 2], d.ten_J.numpy()[1, 2]))
+
+      # moving_chain: all three cylinders touched, states differ across worlds
+      for w_mjd in mjds:
+        self.assertEqual(w_mjd.ten_wrapnum[4], 8)
+      self.assertFalse(np.allclose(d.ten_length.numpy()[0, 4], d.ten_length.numpy()[1, 4]))
+      self.assertFalse(np.allclose(d.ten_J.numpy()[0, 4], d.ten_J.numpy()[1, 4]))
+    elif self._testMethodName.endswith("_idlers"):
+      # both idlers touched, then idler1 lifted off (~7.5 deg), then idler2 (~57 deg)
+      self.assertEqual([w_mjd.ten_wrapnum[0] for w_mjd in mjds], [6, 6, 6, 6, 6, 4, 4, 4, 2, 2, 2])
+      angles = np.rad2deg(qpos[:, 0])
+      ten_length = d.ten_length.numpy()[:, 0]
+      for angle, length in ((-60, 1.93175905828621), (0, 1.77467942560672), (30, 1.67365293528029), (70, 1.42274653093137)):
+        np.testing.assert_allclose(ten_length[np.argmin(np.abs(angles - angle))], length, atol=1e-5)
+
   @parameterized.parameters(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE)
   def test_tendon_armature(self, jacobian):
     mjm, mjd, m, d = test_data.fixture("tendon/armature.xml", keyframe=0, overrides={"opt.jacobian": jacobian})
@@ -2107,6 +3010,56 @@ class SmoothTest(parameterized.TestCase):
     mjw._src.smooth.rne(m, d)
     mjw._src.smooth.tendon_bias(m, d, d.qfrc_bias)
     _assert_eq(d.qfrc_bias.numpy()[0], mjd.qfrc_bias, "qfrc_bias")
+
+  def test_tendon_dot_zero_length_segment(self):
+    """Tests tendon_bias matches MuJoCo sparse when a spatial segment has zero length."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <site name="s0" pos="0.1 0.2 1.0"/>
+          <body name="c1" pos="0 0 0.5">
+            <joint name="h1"/>
+            <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.02" mass="0.3" contype="0" conaffinity="0"/>
+            <site name="s1" pos="0.25 0.125 0"/>
+            <body name="c2" pos="0.5 0 0">
+              <joint name="h2" axis="0 1 1"/>
+              <geom type="capsule" fromto="0 0 0 -0.25 0 0" size="0.02" mass="0.3" contype="0" conaffinity="0"/>
+              <site name="s2" pos="-0.25 0.125 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t" armature="5">
+            <site site="s0"/>
+            <site site="s1"/>
+            <site site="s2"/>
+          </spatial>
+          <spatial name="t_rev" armature="5">
+            <site site="s2"/>
+            <site site="s1"/>
+            <site site="s0"/>
+          </spatial>
+        </tendon>
+        <keyframe>
+          <key qpos="0.3 0" qvel="0.7 -0.5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+    )
+
+    for h2 in (0.0, 1e-3, -1e-3, 0.4):
+      if h2 != 0.0:
+        mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+        mjd.qpos[1] = h2
+        mujoco.mj_forward(mjm, mjd)
+        d = mjw.put_data(mjm, mjd)
+      d.qfrc_bias.fill_(wp.inf)
+      mjw._src.smooth.rne(m, d)
+      mjw._src.smooth.tendon_bias(m, d, d.qfrc_bias)
+      _assert_eq(d.qfrc_bias.numpy()[0], mjd.qfrc_bias, f"qfrc_bias (h2={h2})")
 
   @parameterized.product(jacobian=(mujoco.mjtJacobian.mjJAC_SPARSE, mujoco.mjtJacobian.mjJAC_DENSE), nworld=(1, 2))
   def test_actuator_armature(self, jacobian, nworld):
@@ -2289,6 +3242,98 @@ class SmoothTest(parameterized.TestCase):
       self.assertFalse(np.array_equal(ten_wrapadr[0], ten_wrapadr[1]))
 
   @parameterized.parameters(1, 2)
+  def test_spatial_tendon_shared_ancestors(self, nworld):
+    """Tests tendon Jacobians with shared ancestor dofs; catches walks that stop early."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="base" pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1"/>
+            <body name="upper">
+              <joint type="hinge" axis="0 1 0"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.03"/>
+              <site name="s_upper" pos="0.05 0 0"/>
+              <body name="lower" pos="0 0 -0.3">
+                <joint type="hinge" axis="1 0 0"/>
+                <geom name="wrap_cylinder" type="cylinder" size="0.08 0.05" zaxis="0 1 0"/>
+                <site name="side" pos="0.15 0 0"/>
+                <body name="hand" pos="0 0 -0.3">
+                  <joint type="ball"/>
+                  <geom size="0.03"/>
+                  <site name="s_hand" pos="0.05 0 0"/>
+                </body>
+              </body>
+            </body>
+            <body name="other" pos="0.2 0 0">
+              <joint type="hinge" axis="0 0 1"/>
+              <geom name="wrap_far" size="0.01" pos="0 0.5 0"/>
+              <site name="s_other" pos="0 0.1 0"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial>
+            <site site="s_upper"/>
+            <site site="s_hand"/>
+          </spatial>
+          <spatial>
+            <site site="s_hand"/>
+            <site site="s_other"/>
+          </spatial>
+          <spatial>
+            <site site="s_upper"/>
+            <geom geom="wrap_cylinder" sidesite="side"/>
+            <site site="s_hand"/>
+          </spatial>
+          <spatial>
+            <site site="s_upper"/>
+            <geom geom="wrap_far"/>
+            <site site="s_hand"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      qpos_noise=0.3,
+      nworld=nworld,
+    )
+
+    # the third tendon wraps its cylinder and the fourth misses its sphere
+    self.assertGreater(mjd.ten_wrapnum[2], 2)
+    self.assertEqual(mjd.ten_wrapnum[3], 2)
+
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      # move the base and bend the elbow so world 1's Jacobians differ from world 0's
+      qpos[1, 3:7] = np.array([0.9, 0.3, -0.2, 0.25]) / np.linalg.norm([0.9, 0.3, -0.2, 0.25])
+      qpos[1, 8] += 0.4
+      d.qpos.assign(qpos)
+      mjd1.qpos[:] = qpos[1]
+      mujoco.mj_kinematics(mjm, mjd1)
+      mujoco.mj_comPos(mjm, mjd1)
+      mujoco.mj_tendon(mjm, mjd1)
+      mjds.append(mjd1)
+      mjw.kinematics(m, d)
+      mjw.com_pos(m, d)
+
+    d.ten_length.fill_(wp.inf)
+    d.ten_J.fill_(wp.inf)
+
+    mjw.tendon(m, d)
+
+    ten_length = d.ten_length.numpy()
+    ten_J = d.ten_J.numpy()
+    for w in range(nworld):
+      _assert_eq(ten_length[w], mjds[w].ten_length, f"ten_length_world_{w}")
+      _assert_eq(ten_J[w], mjds[w].ten_J, f"ten_J_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_J[0], ten_J[1]))
+
+  @parameterized.parameters(1, 2)
   def test_tendon_armature_runtime_update(self, nworld):
     """Tests runtime updates to tendon_armature and actuator_armature inside a captured graph."""
     mjm, mjd, m, d = test_data.fixture(
@@ -2465,6 +3510,1161 @@ class SmoothTest(parameterized.TestCase):
       _assert_eq(cfrc_ext[w], mjds[w].cfrc_ext, f"cfrc_ext_world_{w}")
     if nworld == 2:
       self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  @parameterized.product(
+    nworld=(1, 2),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+  )
+  def test_transmission_body_moment_njmax_overflow(self, nworld, cone):
+    """Tests body adhesion transmission when a contact overflows njmax."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body name="b1" pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1" pos="-0.1 0 0"/>
+            <geom size="0.1" pos="0.1 0 0"/>
+          </body>
+        </worldbody>
+        <actuator>
+          <adhesion name="adhere" body="b1" ctrlrange="0 1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=5,
+      overrides={"opt.cone": cone},
+    )
+
+    qpos = d.qpos.numpy()
+    qpos[:, 2] = 0.05
+    if nworld == 2:
+      qpos[1, 2] = 0.04
+      qpos[1, 4] = 0.1
+    d.qpos.assign(qpos)
+
+    d.actuator_length.fill_(wp.inf)
+    d.actuator_moment.fill_(wp.inf)
+    mjw.fwd_position(m, d)
+
+    moment = d.actuator_moment.numpy()
+    moment_rownnz = d.moment_rownnz.numpy()
+    moment_rowadr = d.moment_rowadr.numpy()
+    moment_colind = d.moment_colind.numpy()
+    self.assertTrue(np.all(np.isfinite(moment)))
+
+    # Compare against MuJoCo C where the same contact has efc_address == -1.
+    efc_addr = d.contact.efc_address.numpy()[: 2 * nworld, 0]
+    worldids = d.contact.worldid.numpy()[: 2 * nworld]
+    geoms = d.contact.geom.numpy()[: 2 * nworld]
+    dense_moments = []
+    for w in range(nworld):
+      mjd_ref = mujoco.MjData(mjm)
+      mjd_ref.qpos[:] = qpos[w]
+      mujoco.mj_fwdPosition(mjm, mjd_ref)
+      dropped = geoms[(worldids == w) & (efc_addr < 0)]
+      self.assertEqual(len(dropped), 1)
+      for ci in range(mjd_ref.ncon):
+        if np.array_equal(mjd_ref.contact.geom[ci], dropped[0]):
+          mjd_ref.contact.efc_address[ci] = -1
+      mujoco.mj_transmission(mjm, mjd_ref)
+      ref_dense = np.zeros((mjm.nu, mjm.nv))
+      wp_dense = np.zeros((mjm.nu, mjm.nv))
+      mujoco.mju_sparse2dense(
+        ref_dense, mjd_ref.actuator_moment, mjd_ref.moment_rownnz, mjd_ref.moment_rowadr, mjd_ref.moment_colind
+      )
+      mujoco.mju_sparse2dense(wp_dense, moment[w], moment_rownnz[w], moment_rowadr[w], moment_colind[w])
+      _assert_eq(wp_dense, ref_dense, f"actuator_moment_world_{w}")
+      dense_moments.append(wp_dense)
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(dense_moments[0], dense_moments[1]))
+
+  @parameterized.product(nworld=(1, 2), disableflags=(0, DisableBit.SPRING, DisableBit.DAMPER))
+  def test_rne_postconstraint_tendon_cable(self, nworld, disableflags):
+    """Tests rne_postconstraint spring-damper forces of cables, incl. actuator damping only."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <site name="a0"/>
+          <site name="a1" pos="0 1 0"/>
+          <site name="a2" pos="0 2 0"/>
+          <body pos="1 0 0">
+            <joint type="slide" axis="1 0 0" stiffness="10" springyield="0.05"/>
+            <geom size=".05"/>
+            <site name="s0"/>
+          </body>
+          <body pos="1 1 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="s1"/>
+          </body>
+          <body pos="1 2 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05"/>
+            <site name="s2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="100" damping="20" springlength="0 .9" springyield="0.05">
+            <site site="a0"/>
+            <site site="s0"/>
+          </spatial>
+          <spatial name="actuated" stiffness="50" springlength="0 .9">
+            <site site="a1"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial name="damper_only" springlength="0 .9">
+            <site site="a2"/>
+            <site site="s2"/>
+          </spatial>
+          <spatial stiffness="30" damping="4" springlength=".1 .9">
+            <site site="a2"/>
+            <site site="s2"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <general tendon="actuated" damping="5"/>
+          <general tendon="damper_only" damping="3"/>
+        </actuator>
+        <keyframe>
+          <key qpos=".02 .05 .1" qvel="-1 2 .5"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      overrides={"opt.disableflags": disableflags},
+    )
+
+    padr = mjm.tendon_plasticadr[0]
+    self.assertGreater(padr, 0)
+    plastic = np.tile(mjd.plastic, (nworld, 1))
+    plastic[:, 0] = 0.2
+    plastic[0, padr + 1] = 0.94
+    mjd.plastic[:] = plastic[0]
+    mjds = [mjd]
+    if nworld == 2:
+      mjd1 = mujoco.MjData(mjm)
+      qpos = d.qpos.numpy()
+      qvel = d.qvel.numpy()
+      qpos[1] = [0.3, -0.2, 0.2]
+      qvel[1] = [0.4, -3.0, -1.0]
+      plastic[1, padr + 1] = 1.05
+      d.qpos.assign(qpos)
+      d.qvel.assign(qvel)
+      mjd1.qpos[:] = qpos[1]
+      mjd1.qvel[:] = qvel[1]
+      mjd1.plastic[:] = plastic[1]
+      mjds.append(mjd1)
+    d.plastic.assign(plastic)
+
+    mjw.forward(m, d)
+    d.cfrc_ext.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+
+    cfrc_ext = d.cfrc_ext.numpy()
+    for w in range(nworld):
+      mujoco.mj_forward(mjm, mjds[w])
+      mujoco.mj_rnePostConstraint(mjm, mjds[w])
+      _assert_eq(cfrc_ext[w], mjds[w].cfrc_ext, f"cfrc_ext_world_{w}")
+    if nworld == 2:
+      self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  def test_solve_ld_diag_sleeping_dofs(self):
+    """smooth.solve_LD_diag zeros sleeping DOFs and matches diagonal solve on awake DOFs."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <body pos="0 0 0.5">
+            <joint type="slide" axis="0 0 1"/>
+            <geom size="0.1" mass="2.0"/>
+          </body>
+          <body pos="0.5 0 0.5">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size="0.1" mass="4.0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    self.assertEqual(d.qLD.shape[1], 0)
+    mjw.forward(m, d)
+
+    # Sleep tree 0 in world 0 and tree 1 in world 1; keep the other tree awake.
+    d.tree_awake.assign(np.array([[0, 1], [1, 0]], dtype=np.int32))
+    y = wp.array(np.array([[3.0, -5.0], [7.0, 11.0]], dtype=np.float32))
+    x = wp.full((2, m.nv), wp.inf, dtype=float)
+    smooth.solve_LD(m, d, d.qLD, d.qLDiagInv, x, y)
+
+    x_np = x.numpy()
+    expected = d.qLDiagInv.numpy() * y.numpy()
+    self.assertEqual(x_np[0, 0], 0.0)
+    np.testing.assert_allclose(x_np[0, 1], expected[0, 1], atol=1e-6)
+    np.testing.assert_allclose(x_np[1, 0], expected[1, 0], atol=1e-6)
+    self.assertEqual(x_np[1, 1], 0.0)
+
+  @parameterized.parameters(1, 2)
+  def test_spatial_tendon_pulley_wrap_prm(self, nworld):
+    """Tests batched wrap_prm scaling for spatial site, geom, and chain tendons with pulleys."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <site name="sw0"/>
+          <site name="sw1" pos="0.5 0.2 0"/>
+          <site name="sw2" pos="0.25 0.2 0"/>
+          <geom name="sph" size="0.08" pos="0.15 0.02 0.04"/>
+          <geom name="cyl" type="cylinder" size="0.08 0.3" pos="0.5 0 0.1"/>
+          <geom name="cyl2" type="cylinder" size="0.08 0.3" pos="0.25 0 0.1"/>
+          <body pos="0.3 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size="0.05"/>
+            <site name="s0" pos="0 0 0.1"/>
+            <body pos="0.4 0 0">
+              <joint axis="0 1 0"/>
+              <geom size="0.05"/>
+              <site name="s1" pos="0 0 0.2"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t_site">
+            <site site="sw0"/>
+            <site site="s0"/>
+            <pulley divisor="2"/>
+            <site site="sw0"/>
+            <site site="s1"/>
+            <pulley divisor="3"/>
+            <site site="s0"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial name="t_geom">
+            <site site="sw0"/>
+            <geom geom="sph"/>
+            <site site="s0"/>
+            <pulley divisor="2.5"/>
+            <site site="sw0"/>
+            <geom geom="cyl" sidesite="sw1"/>
+            <site site="s1"/>
+          </spatial>
+          <spatial name="t_chain">
+            <site site="sw0"/>
+            <site site="s0"/>
+            <pulley divisor="1.5"/>
+            <site site="sw0"/>
+            <geom geom="cyl2" sidesite="sw2"/>
+            <geom geom="cyl" sidesite="sw1"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+        <keyframe>
+          <key qpos="0.2 0.4" qvel="0.5 -0.3"/>
+        </keyframe>
+      </mujoco>
+      """,
+      keyframe=0,
+      nworld=nworld,
+      batch_sizes={"wrap_prm": nworld, "tendon_length0": nworld, "tendon_invweight0": nworld},
+    )
+    self.assertGreater(m.wrap_chain_adr.shape[0], 0)
+
+    # Scale pulley divisors in world 1 while leaving sidesite index entries unchanged.
+    wrap_prm = np.tile(mjm.wrap_prm, (nworld, 1))
+    pulley_mask = mjm.wrap_type == mujoco.mjtWrap.mjWRAP_PULLEY
+    if nworld == 2:
+      wrap_prm[1, pulley_mask] *= 1.5
+    m.wrap_prm.assign(wrap_prm)
+
+    d.ten_length.fill_(wp.inf)
+    d.ten_J.fill_(wp.inf)
+    mjw.tendon(m, d)
+    ten_length = d.ten_length.numpy()
+    ten_J = d.ten_J.numpy()
+
+    m.tendon_length0.fill_(wp.inf)
+    m.tendon_invweight0.fill_(wp.inf)
+    mjw.set_const(m, d)
+    tendon_length0 = m.tendon_length0.numpy()
+    tendon_invweight0 = m.tendon_invweight0.numpy()
+
+    for w in range(nworld):
+      mjm.wrap_prm[:] = wrap_prm[w]
+      mujoco.mj_resetDataKeyframe(mjm, mjd, 0)
+      mujoco.mj_kinematics(mjm, mjd)
+      mujoco.mj_comPos(mjm, mjd)
+      mujoco.mj_tendon(mjm, mjd)
+      _assert_eq(ten_length[w], mjd.ten_length, f"ten_length_world_{w}")
+      _assert_eq(ten_J[w], mjd.ten_J, f"ten_J_world_{w}")
+      mujoco.mj_setConst(mjm, mjd)
+      _assert_eq(tendon_length0[w], mjm.tendon_length0, f"tendon_length0_world_{w}")
+      _assert_eq(tendon_invweight0[w], mjm.tendon_invweight0, f"tendon_invweight0_world_{w}")
+
+    if nworld == 2:
+      self.assertTrue(np.all(np.abs(ten_length[0] - ten_length[1]) > 0))
+      self.assertTrue(np.all(np.any(np.abs(ten_J[0] - ten_J[1]) > 0, axis=-1)))
+      self.assertTrue(np.all(np.abs(tendon_length0[0] - tendon_length0[1]) > 0))
+      self.assertTrue(np.all(np.abs(tendon_invweight0[0] - tendon_invweight0[1]) > 0))
+
+  @parameterized.named_parameters(
+    ("all_asleep", False, None),
+    ("partial_sleep", True, None),
+    ("spatial_tendon", True, "one_tree"),
+    ("spatial_tendon_two_tree", True, "two_tree"),
+  )
+  def test_rne_postconstraint_sleep(self, with_awake, tendon_mode):
+    """Tests rne_postconstraint parity with MuJoCo C for sleeping trees and spatial tendons."""
+    extra_bodies = ""
+    if tendon_mode == "two_tree":
+      extra_bodies += """
+          <body name="b_sleep2" pos="0 1 0.1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            <site name="s_sleep2"/>
+          </body>
+      """
+    if with_awake:
+      extra_bodies += """
+          <body name="b_awake" pos="2 0 1.5">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            <site name="s_awake"/>
+          </body>
+      """
+    tendon_xml = ""
+    if tendon_mode == "one_tree":
+      tendon_xml = """
+        <tendon>
+          <spatial stiffness="10" springlength="0.5">
+            <site site="sw"/>
+            <site site="s_sleep"/>
+          </spatial>
+          <spatial stiffness="10" springlength="0.5">
+            <site site="sw_awake"/>
+            <site site="s_awake"/>
+          </spatial>
+        </tendon>
+      """
+    elif tendon_mode == "two_tree":
+      tendon_xml = """
+        <tendon>
+          <spatial springlength="0.5">
+            <site site="s_sleep"/>
+            <site site="s_sleep2"/>
+          </spatial>
+          <spatial springlength="0.5">
+            <site site="s_sleep"/>
+            <site site="s_awake"/>
+          </spatial>
+        </tendon>
+      """
+    mjm, mjd, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.0078125" sleep_tolerance="0.05">
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <site name="sw" pos="0 0 1"/>
+          <site name="sw_awake" pos="2 0 2.5"/>
+          <geom type="plane" size="5 5 0.01"/>
+          <body name="b_sleep" pos="0 0 0.1">
+            <freejoint/>
+            <geom type="box" size="0.1 0.1 0.1" mass="1"/>
+            <site name="s_sleep"/>
+          </body>
+          {extra_bodies}
+        </worldbody>
+        {tendon_xml}
+      </mujoco>
+      """
+    )
+    for _ in range(40):
+      mujoco.mj_step(mjm, mjd)
+
+    expected_awake = [0] + ([0] if tendon_mode == "two_tree" else []) + ([1] if with_awake else [])
+    np.testing.assert_array_equal(mjd.tree_awake, expected_awake)
+    mjd.xfrc_applied[1] = [0.1, -0.2, 0.3, 0.4, -0.5, 0.6]
+    if tendon_mode == "two_tree":
+      np.testing.assert_array_equal(mjm.tendon_treenum, [2, 2])
+      # Enable stiffness only after sleeping since stiff 2-tree tendons disable auto-sleep.
+      mjm.tendon_stiffness[:] = 10.0
+      m = mjw.put_model(mjm)
+
+    # Build an awake sibling world at the same kinematics to test per-world sleep indexing.
+    mjd_awake = copy.copy(mjd)
+    mjd_awake.tree_asleep[:] = -1
+    mjd_awake.tree_awake[:] = 1
+    mjd_awake.ntree_awake = mjm.ntree
+    if tendon_mode is not None:
+      mujoco.mj_tendon(mjm, mjd_awake)
+
+    # Run reference before put_data, since mj_kinematics can wake sleeping trees on mjd.
+    mujoco.mj_rnePostConstraint(mjm, mjd)
+    mujoco.mj_rnePostConstraint(mjm, mjd_awake)
+    d = mjw.put_data(mjm, mjd, nworld=2)
+    d_awake = mjw.put_data(mjm, mjd_awake)
+    d.ntree_awake[1:2].assign([mjm.ntree])
+    wp.copy(d.tree_awake[1], d_awake.tree_awake[0])
+    if tendon_mode is not None:
+      for dst, src in (
+        (d.ten_wrapadr, d_awake.ten_wrapadr),
+        (d.ten_wrapnum, d_awake.ten_wrapnum),
+        (d.ten_J, d_awake.ten_J),
+        (d.ten_length, d_awake.ten_length),
+        (d.wrap_obj, d_awake.wrap_obj),
+        (d.wrap_xpos, d_awake.wrap_xpos),
+      ):
+        wp.copy(dst[1], src[0])
+
+    # Poison outputs to ensure sleeping bodies are recomputed rather than left stale.
+    for arr in (d.cacc, d.cfrc_ext, d.cfrc_int):
+      arr.fill_(wp.inf)
+
+    mjw.rne_postconstraint(m, d)
+
+    cacc = d.cacc.numpy()
+    cfrc_ext = d.cfrc_ext.numpy()
+    cfrc_int = d.cfrc_int.numpy()
+    for w, ref in enumerate((mjd, mjd_awake)):
+      _assert_eq(cacc[w], ref.cacc, f"cacc_w{w}")
+      _assert_eq(cfrc_ext[w], ref.cfrc_ext, f"cfrc_ext_w{w}")
+      _assert_eq(cfrc_int[w], ref.cfrc_int, f"cfrc_int_w{w}")
+    if tendon_mode is not None:
+      self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_capstan_tendon(self, nworld):
+    """Tests bend angles, tail weights and slip Jacobians of frictional tendons."""
+    mjm, mjds, m, d = _capstan_fixture(nworld)
+
+    for arr in (d.ten_J, d.ten_Jslip, d.cap_beta, d.cap_weight):
+      arr.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+    mjw.tendon(m, d)
+
+    ten_J = d.ten_J.numpy()
+    ten_Jslip = d.ten_Jslip.numpy()
+    cap_beta = d.cap_beta.numpy()
+    cap_weight = d.cap_weight.numpy()
+    for w, mjd in enumerate(mjds):
+      _assert_eq(ten_J[w], mjd.ten_J, f"ten_J (world {w})")
+      _assert_eq(ten_Jslip[w], mjd.ten_Jslip, f"ten_Jslip (world {w})")
+      _assert_eq(cap_beta[w], mjd.cap_beta, f"cap_beta (world {w})")
+      _assert_eq(cap_weight[w], mjd.cap_weight, f"cap_weight (world {w})")
+
+      # zero-slip bend: exactly zero slip Jacobian, as in MuJoCo
+      t = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, "zero_slip")
+      slip = ten_Jslip[w, mjm.tendon_slipadr[t] : mjm.tendon_slipadr[t] + mjm.ten_J_rownnz[t]]
+      self.assertGreater(slip.size, 0)
+      np.testing.assert_array_equal(slip, 0.0)
+
+    # all reference rules, a geom wrap, zero and nonzero bend angles are exercised
+    self.assertEqual(set(mjm.tendon_tensionref[mjm.tendon_capnum > 0]), {0, 1, 2})
+    self.assertTrue((mjds[0].cap_beta == 0).any())
+    self.assertTrue((mjds[0].cap_beta > 0).any())
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_Jslip[0], ten_Jslip[1]))
+      self.assertFalse(np.allclose(cap_beta[0], cap_beta[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_tendon_lca_cancellation(self):
+    """Tests that common-ancestor DOFs cancel exactly to zero in _capstan_jac_chain."""
+    cases = (
+      ("hinge", "1000 1 0", "0 0 0", "<joint/>", "1000 0 0", "1000 0.3 0", np.array([0.3])),
+      (
+        "free",
+        "10000 0 0",
+        "10000 0 0",
+        "<freejoint/>",
+        "0 0 0",
+        "0.3 0.2 0",
+        np.array([10000.0, 5000.0, 2000.0, 0.9, 0.2, -0.3, 0.24]),
+      ),
+    )
+    for label, anchor, root, jnt, pa, pb, qpos in cases:
+      mjm, mjd, m, d = test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            <site name="anchor" pos="{anchor}"/>
+            <body pos="{root}">
+              {jnt}
+              <geom size="0.05" mass="1"/>
+              <body pos="{pa}"><geom size="0.05" mass="1"/><site name="s0" pos="-0.2 0.1 0"/></body>
+              <body pos="{pb}"><geom size="0.05" mass="1"/><site name="peg" pos="0.1 -0.1 0.05"/></body>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="100" springlength="0 0.1" tensionref="last">
+              <site site="s0"/><site site="peg" capstan="0.4"/><site site="anchor"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+      )
+      q = qpos.copy()
+      if label == "free":
+        q[3:7] /= np.linalg.norm(q[3:7])
+      mjd.qpos[:] = q
+      mujoco.mj_forward(mjm, mjd)
+      d.qpos.assign(q.astype(np.float32)[None])
+      d.ten_Jslip.fill_(wp.inf)
+      d.capblock_beta.fill_(wp.inf)
+      mjw.fwd_position(m, d)
+      self.assertGreater(mjm.ten_J_rownnz[0], 0, label)
+      np.testing.assert_array_equal(mjd.ten_Jslip, 0.0, err_msg=label)
+      np.testing.assert_array_equal(d.ten_Jslip.numpy()[0], 0.0, err_msg=label)
+      self.assertEqual(d.capblock_beta.numpy()[0, 0, 0], 0.0, label)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_spool_mean_excludes_turns(self):
+    """Tests that tensionref='mean' excludes spool drum turns across Warp and C."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <default><geom contype="0" conaffinity="0"/></default>
+        <worldbody>
+          <body><joint/><geom name="drum1" type="cylinder" size="0.1 0.5"/><site name="a1" pos="0 -0.1 0"/></body>
+          <site name="p1" pos="0.4 -0.1 0"/><site name="e1" pos="0.7 0.2 0"/>
+          <body pos="0 1.5 0"><joint/><geom name="drum2" type="cylinder" size="0.1 0.5"/><site name="a2" pos="0 -0.1 0"/></body>
+          <geom name="idl2" type="cylinder" pos="0.4 1.5 0" size="0.1 0.5"/><site name="sd2" pos="0.4 1.3 0"/>
+          <site name="p2" pos="0.7 1.7 0"/><site name="e2" pos="1.0 2.0 0"/>
+          <body pos="0 3.0 0"><joint/><geom name="drum3" type="cylinder" size="0.1 0.5"/><site name="a3" pos="0 -0.1 0"/></body>
+          <body pos="0.5 3.0 0"><joint/><geom name="idl3" type="cylinder" size="0.1 0.5"/></body>
+          <site name="sd3" pos="0.5 2.8 0"/><site name="e3" pos="0.7 3.2 0"/>
+          <body><joint/><geom name="drumz" type="cylinder" size="0.5 0.2"/><site name="az" pos="0.5 0 0"/></body>
+          <site name="bz" pos="0.5 0 0"/><site name="cz" pos="0.5 0 0"/>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="100" tensionref="mean">
+            <site site="a1"/><geom geom="drum1" turns="1"/><site site="p1" capstan="0.3"/><site site="e1"/>
+          </spatial>
+          <spatial stiffness="100" tensionref="mean">
+            <site site="a1"/><geom geom="drum1" turns="20"/><site site="p1" capstan="0.3"/><site site="e1"/>
+          </spatial>
+          <spatial stiffness="100" tensionref="mean">
+            <site site="a2"/><geom geom="drum2" turns="1"/><geom geom="idl2" sidesite="sd2"/>
+            <site site="p2" capstan="0.3"/><site site="e2"/>
+          </spatial>
+          <spatial stiffness="100" tensionref="mean">
+            <site site="a2"/><geom geom="drum2" turns="20"/><geom geom="idl2" sidesite="sd2"/>
+            <site site="p2" capstan="0.3"/><site site="e2"/>
+          </spatial>
+          <spatial stiffness="100" tensionref="mean">
+            <site site="a3"/><geom geom="drum3" turns="1"/><geom geom="idl3" sidesite="sd3" capstan="0.3"/>
+            <site site="e3"/>
+          </spatial>
+          <spatial stiffness="100" tensionref="mean">
+            <site site="a3"/><geom geom="drum3" turns="20"/><geom geom="idl3" sidesite="sd3" capstan="0.3"/>
+            <site site="e3"/>
+          </spatial>
+          <spatial stiffness="100" tensionref="mean">
+            <site site="az"/><geom geom="drumz" turns="2"/><site site="bz" capstan="0.3"/><site site="cz"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    for arr in (d.ten_length, d.cap_weight, d.cap_beta, d.ten_Jslip):
+      arr.fill_(wp.inf)
+    mjw.fwd_position(m, d)
+    _assert_eq(d.ten_length.numpy()[0], mjd.ten_length, "ten_length")
+    _assert_eq(d.cap_weight.numpy()[0], mjd.cap_weight, "cap_weight")
+    _assert_eq(d.cap_beta.numpy()[0], mjd.cap_beta, "cap_beta")
+    _assert_eq(d.ten_Jslip.numpy()[0, :8], mjd.ten_Jslip[:8], "ten_Jslip")
+    cw = d.cap_weight.numpy()[0]
+    for a, b in ((0, 1), (2, 3), (4, 5)):
+      self.assertAlmostEqual(float(cw[a]), float(cw[b]), places=5)
+
+    # Continuity through payout (wound -> unwound at turns=1 -> 0).
+    q = np.zeros((2, mjm.nq), dtype=np.float32)
+    q[0, :3] = -(1.0 - 1e-3) * 2.0 * np.pi
+    q[1, :3] = -(1.0 + 1e-3) * 2.0 * np.pi
+    d.qpos.assign(q)
+    mjw.fwd_position(m, d)
+    cw_pay = d.cap_weight.numpy()
+    for b in (0, 2, 4):
+      self.assertAlmostEqual(float(cw_pay[0, b]), float(cw_pay[1, b]), delta=2e-3)
+
+  def _assert_capstan_rne(self, mjm, mjds, m, d, seed, include_tendon_fri=False, prefix=""):
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    rng = np.random.default_rng(seed)
+    efc_type, efc_id, nefc = d.efc.type.numpy(), d.efc.id.numpy(), d.nefc.numpy()
+    cap_beta_w = d.cap_beta.numpy()
+    efc_force = np.zeros((len(mjds), d.njmax))
+    for w, mjd in enumerate(mjds):
+      fcap = rng.uniform(-2.0, 2.0, mjm.ncap)
+      ften = rng.uniform(-0.1, 0.1, mjm.ntendon) if include_tendon_fri else None
+      is_cap_c = mjd.efc_type[: mjd.nefc] == types.ConstraintType.FRICTION_CAPSTAN
+      is_cap_w = efc_type[w, : nefc[w]] == types.ConstraintType.FRICTION_CAPSTAN
+      present_c = set(mjd.efc_id[: mjd.nefc][is_cap_c].tolist())
+      present_w = set(efc_id[w, : nefc[w]][is_cap_w].tolist())
+      # skip bends where C keeps f64 rounding noise (e.g. 5.55e-17) that rounds to 0 in f32
+      for cid in present_c - present_w:
+        self.assertLessEqual(mjd.cap_beta[cid], 1e-12)
+        self.assertEqual(float(cap_beta_w[w, cid]), 0.0)
+      self.assertEqual(present_w - present_c, set())
+      present = np.zeros(mjm.ncap, dtype=bool)
+      for cid in present_c & present_w:
+        present[cid] = True
+      fcap[~present] = 0.0
+      for r in range(mjd.nefc):
+        tp, idx = mjd.efc_type[r], mjd.efc_id[r]
+        mjd.efc_force[r] = (
+          fcap[idx]
+          if tp == types.ConstraintType.FRICTION_CAPSTAN
+          else (ften[idx] if include_tendon_fri and tp == types.ConstraintType.FRICTION_TENDON else 0.0)
+        )
+      for r in range(nefc[w]):
+        tp, idx = efc_type[w, r], efc_id[w, r]
+        if tp == types.ConstraintType.FRICTION_CAPSTAN:
+          efc_force[w, r] = fcap[idx]
+        elif include_tendon_fri and tp == types.ConstraintType.FRICTION_TENDON:
+          efc_force[w, r] = ften[idx]
+      mujoco.mj_rnePostConstraint(mjm, mjd)
+    d.efc.force.assign(efc_force.astype(np.float32))
+    d.qacc.assign(np.stack([mjd.qacc for mjd in mjds]).astype(np.float32))
+    for arr in (d.cacc, d.cfrc_int, d.cfrc_ext):
+      arr.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+    cacc, cfrc_int, cfrc_ext = d.cacc.numpy(), d.cfrc_int.numpy(), d.cfrc_ext.numpy()
+    for w, mjd in enumerate(mjds):
+      _assert_eq(cacc[w], mjd.cacc, f"{prefix}cacc (world {w})")
+      _assert_eq(cfrc_int[w], mjd.cfrc_int, f"{prefix}cfrc_int (world {w})")
+      _assert_eq(cfrc_ext[w], mjd.cfrc_ext, f"{prefix}cfrc_ext (world {w})")
+    return cfrc_ext
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_capstan_rne_postconstraint(self, nworld):
+    """Tests cfrc_ext with given capstan and tendon friction row forces."""
+    mjm, mjds, m, d = _capstan_fixture(nworld)
+    cfrc_ext = self._assert_capstan_rne(mjm, mjds, m, d, seed=1, include_tendon_fri=True)
+    if nworld == 2:
+      self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(
+    (16.0, "", "0.2 0.2 0", "0 1 0", "0.3", "", 1e11, 4),
+    (9.0, '<site name="p1" pos="0.2 0.2 0"/>', "0.4 0.2 0", "1 0 0", "0.5", '<site site="p1" capstan="{mu:.17g}"/>', 1e12, 3),
+  )
+  def test_capstan_rne_postconstraint_no_cancellation(self, beta, p1_site, b_pos, axis, slen, p1_ref, qfrc, comp):
+    """Tests cfrc_ext on tensionref='last' downstream segment without cancellation."""
+    mu = beta / (0.5 * np.pi)
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0"/>
+        <worldbody>
+          <body><joint type="slide" axis="-1 0 0"/><geom size="0.02" mass="1"/><site name="s0"/></body>
+          <site name="p0" pos="0.2 0 0"/>
+          {p1_site}
+          <body pos="{b_pos}"><joint type="slide" axis="{axis}"/><geom size="0.02" mass="1"/><site name="s1"/></body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="1000" springlength="{slen}" tensionref="last">
+            <site site="s0"/><site site="p0" capstan="{mu:.17g}"/>{p1_ref.format(mu=mu)}<site site="s1"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+    )
+    d.qfrc_applied.assign(np.array([[qfrc, 0.0]], dtype=np.float32))
+    d.qacc_warmstart.zero_()
+    mjw.forward(m, d)
+    d.cfrc_ext.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+    self.assertAlmostEqual(float(d.cfrc_ext.numpy()[0, 2, comp]), -100.0, delta=1e-3)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_geom_tendon(self):
+    """Tests geom/chain capstan bend angles, tail weights, and slip Jacobians against MuJoCo."""
+    for label, xml, qposes, post_fn in _capstan_geom_models():
+      mjm = mujoco.MjModel.from_xml_string(xml)
+      if post_fn is not None:
+        post_fn(mjm)
+      m = mjw.put_model(mjm)
+      d = mjw.make_data(mjm, nworld=len(qposes))
+      mjds = []
+      for qp in qposes:
+        mjd = mujoco.MjData(mjm)
+        mjd.qpos[:] = qp
+        mujoco.mj_forward(mjm, mjd)
+        mjds.append(mjd)
+      d.qpos.assign(np.stack([mjd.qpos for mjd in mjds]).astype(np.float32))
+      for arr in (d.ten_length, d.ten_J, d.ten_Jslip, d.cap_beta, d.cap_weight):
+        arr.fill_(wp.inf)
+      mjw.kinematics(m, d)
+      mjw.com_pos(m, d)
+      mjw.tendon(m, d)
+
+      ten_length, ten_J, ten_Jslip = d.ten_length.numpy(), d.ten_J.numpy(), d.ten_Jslip.numpy()
+      cap_beta, cap_weight = d.cap_beta.numpy(), d.cap_weight.numpy()
+      for w, mjd in enumerate(mjds):
+        _assert_eq(ten_length[w], mjd.ten_length, f"{label}: ten_length (world {w})")
+        _assert_eq(ten_J[w], mjd.ten_J, f"{label}: ten_J (world {w})")
+        _assert_eq(ten_Jslip[w], mjd.ten_Jslip, f"{label}: ten_Jslip (world {w})")
+        _assert_eq(cap_beta[w], mjd.cap_beta, f"{label}: cap_beta (world {w})")
+        _assert_eq(cap_weight[w], mjd.cap_weight, f"{label}: cap_weight (world {w})")
+      if label == "cyl_helical_planar":
+        self.assertTrue((cap_beta == 0).any() and (cap_beta > 0).any())
+      elif label in ("tilted_idler", "degenerate_segment"):
+        self.assertTrue((mjds[0].cap_beta > 0.0).all(), label)
+      elif label == "path_reversal_mean":
+        np.testing.assert_allclose(1.0 - cap_weight[:, 2::-1], cap_weight[:, 3:], atol=1e-5)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(1, 2)
+  def test_capstan_geom_rne_postconstraint(self, nworld):
+    """Tests cfrc_ext wrench transfer across wrapped geoms, idlers, spools, and floating sheaves."""
+    for label, xml, qposes, post_fn in _capstan_geom_models():
+      mjm = mujoco.MjModel.from_xml_string(xml)
+      if post_fn is not None:
+        post_fn(mjm)
+      m = mjw.put_model(mjm)
+      d = mjw.make_data(mjm, nworld=nworld)
+      mjds = []
+      for w in range(nworld):
+        mjd = mujoco.MjData(mjm)
+        mjd.qpos[:] = qposes[w % len(qposes)]
+        mujoco.mj_forward(mjm, mjd)
+        mjds.append(mjd)
+      d.qpos.assign(np.stack([mjd.qpos for mjd in mjds]).astype(np.float32))
+      cfrc_ext = self._assert_capstan_rne(mjm, mjds, m, d, seed=7, prefix=f"{label}: ")
+      if nworld == 2:
+        self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]), label)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_helical_cylinder_near_surface(self):
+    """Tests helical cylinder cap_beta parity vs C.
+
+    Covers on-surface, rotated, and steep-pitch wraps.
+    """
+    r = 0.2
+    cases = (
+      ("origin_hi", "0 0 0", "0 0 0", 0.73, 1.0, 0.0, 1e-5),
+      ("planar", "0 0 0", "0 0 0", 0.73, 0.0, 0.0, 1e-5),
+      ("steep_60", "0 0 0", "0 0 0", 0.73, 60.0, 0.0, 1e-5),
+      ("band_1e-7", "0 0 0", "0 0 0", 0.73, 1.0, 1e-7 * r, 5e-4),
+      ("rot_far_surf", "9.51 2.41 4.12", "51 87 129", 0.0, 1.0, 1e-5 * r, 1e-3),
+    )
+    for label, pos, eul, z0, dz, off_r, rel_tol in cases:
+      ro = r + off_r
+      _, mjd, m, d = test_data.fixture(
+        xml=f"""
+        <mujoco>
+          <worldbody>
+            <body pos="{pos}" euler="{eul}">
+              <geom name="cyl" type="cylinder" size="{r} 100"/>
+              <site name="side" pos="{1.75 * r} 0 {z0}"/>
+              <site name="s0" pos="0 {ro:.17g} {z0}"/>
+              <site name="s1" pos="0 {-ro:.17g} {z0 + dz:.17g}"/>
+            </body>
+          </worldbody>
+          <tendon>
+            <spatial stiffness="1000" springlength="0 0.5">
+              <site site="s0"/><geom geom="cyl" sidesite="side" capstan="0.4"/><site site="s1"/>
+            </spatial>
+          </tendon>
+        </mujoco>
+        """,
+      )
+      d.cap_beta.fill_(wp.inf)
+      mjw.kinematics(m, d)
+      mjw.com_pos(m, d)
+      mjw.tendon(m, d)
+      ref = float(mjd.cap_beta[0])
+      self.assertGreater(ref, 0.0, label)
+      self.assertLess(abs(float(d.cap_beta.numpy()[0, 0]) - ref) / ref, rel_tol, label)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_rne_postconstraint_sleep(self):
+    """rne_postconstraint matches C for mixed-sleep capstan spatial tendons.
+
+    Covers a capstan spatial tendon asleep in one world and awake in another.
+    """
+    mjm, mjd, _, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" sleep_tolerance="0.05">
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <site name="sw" pos="0 0 1"/>
+          <site name="peg" pos="0.5 0 1"/>
+          <body pos="1 0 0">
+            <joint type="slide" axis="1 0 0" damping="10"/><geom size="0.1" mass="1"/><site name="s_sleep"/>
+          </body>
+          <body pos="3 0 0"><joint type="slide" axis="1 0 0"/><geom size="0.1" mass="1"/></body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="10" springlength="0.5">
+            <site site="sw"/><site site="peg" capstan="0.4"/><site site="s_sleep"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """
+    )
+    mjd_awake = copy.copy(mjd)
+    mjd_awake.qvel[0] = 0.2
+    mujoco.mj_forward(mjm, mjd_awake)
+    self.assertEqual(mjd_awake.efc_type[0], mujoco.mjtConstraint.mjCNSTR_FRICTION_CAPSTAN)
+    self.assertGreater(abs(float(mjd_awake.efc_force[0])), 1e-2)
+    mujoco.mj_rnePostConstraint(mjm, mjd_awake)
+
+    mjd.tree_asleep[:] = [0, -1]
+    mjd.tree_awake[:] = [0, 1]
+    mjd.ntree_awake = 1
+    mjd.qvel[1] = 1.0
+    mjd.nefc = 0
+    mujoco.mj_rnePostConstraint(mjm, mjd)
+
+    m = mjw.put_model(mjm)
+    d = mjw.put_data(mjm, mjd, nworld=2, njmax=4)
+    d_awake = mjw.put_data(mjm, mjd_awake, njmax=4)
+    d.ntree_awake[1:2].assign([mjm.ntree])
+    d.nefc[1:2].assign([mjd_awake.nefc])
+    for name in (
+      "tree_awake",
+      "qvel",
+      "qacc",
+      "ten_wrapadr",
+      "ten_wrapnum",
+      "ten_J",
+      "ten_length",
+      "ten_velocity",
+      "wrap_obj",
+      "wrap_xpos",
+      "cap_weight",
+      "cvel",
+      "cdof_dot",
+    ):
+      wp.copy(getattr(d, name)[1], getattr(d_awake, name)[0])
+    for name in ("type", "id", "force"):
+      wp.copy(getattr(d.efc, name)[1], getattr(d_awake.efc, name)[0])
+
+    for arr in (d.cacc, d.cfrc_ext, d.cfrc_int):
+      arr.fill_(wp.inf)
+    mjw.rne_postconstraint(m, d)
+    cacc, cfrc_ext, cfrc_int = d.cacc.numpy(), d.cfrc_ext.numpy(), d.cfrc_int.numpy()
+    for w, ref in enumerate((mjd, mjd_awake)):
+      _assert_eq(cacc[w], ref.cacc, f"cacc_w{w}")
+      _assert_eq(cfrc_ext[w], ref.cfrc_ext, f"cfrc_ext_w{w}")
+      _assert_eq(cfrc_int[w], ref.cfrc_int, f"cfrc_int_w{w}")
+    self.assertFalse(np.allclose(cfrc_ext[0], cfrc_ext[1]))
+
+  def test_branch_kernels_do_not_recompile_shared_module(self):
+    """Their block_dim differs from the rest of smooth.py, so each must have its own module."""
+    for factory in (smooth._kinematics_branch, smooth._comvel_branch, smooth._cacc_branch):
+      for enable_sleep in (False, True):
+        self.assertNotEqual(factory(enable_sleep).module, smooth._subtree_com_world.module)
+
+
+def _capstan_geom_models():
+  """Geom/chain capstan test models.
+
+  Covers planar/helical cylinders, spheres, inside wrap, spools, and reversal.
+  """
+  models = []
+
+  # Planar and helical cylinders across pi/4..3pi/2, lift-off, and grazing wrap
+  cyl_xml = """
+  <mujoco>
+    <worldbody>
+      <body pos="0 0 0">
+        <joint name="c0" type="free"/>
+        <geom name="cyl" type="cylinder" size="0.2 0.5" euler="90 0 0"/>
+      </body>
+      <body pos="0 0 0">
+        <joint name="b1" type="free"/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
+        <site name="s1" pos="0 0 0"/>
+      </body>
+      <site name="s0" pos="-0.6 0 -0.3"/>
+      <site name="s_arc_l" pos="-0.5 0 0"/>
+      <site name="s_arc_r" pos="0 0 0.5"/>
+    </worldbody>
+    <tendon>
+      <spatial name="cyl_helical" stiffness="100" tensionref="mean">
+        <site site="s0"/>
+        <geom geom="cyl" capstan="0.35"/>
+        <site site="s1"/>
+      </spatial>
+      <spatial name="cyl_planar" stiffness="100" tensionref="first">
+        <site site="s_arc_l"/>
+        <geom geom="cyl" capstan="0.25"/>
+        <site site="s_arc_r"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  """
+  q_cyl = [
+    np.array([0, 0, 0, 1, 0, 0, 0, 0.6, 0.25, -0.25, 1, 0, 0, 0]),  # helical wrap
+    np.array([0, 0, 0, 1, 0, 0, 0, 0.6, 0.0, 0.85, 1, 0, 0, 0]),  # lift-off above cylinder
+    np.array([0.1, -0.1, 0.05, 0.99, 0.05, 0.1, -0.05, 0.3, 0.4, -0.5, 1, 0, 0, 0]),  # large arc > pi/2
+    np.array([0, 0, 0, 1, 0, 0, 0, 0.2, 0.0, 0.2, 1, 0, 0, 0]),  # near grazing
+  ]
+  models.append(("cyl_helical_planar", cyl_xml, q_cyl, None))
+
+  # 6-DOF sphere (exterior + inside wrap when straight chord passes near sphere center / sidesite)
+  sph_xml = """
+  <mujoco>
+    <worldbody>
+      <body pos="0 0 0">
+        <joint type="free"/>
+        <geom name="sph" type="sphere" size="0.25"/>
+      </body>
+      <body pos="0 0 0">
+        <joint type="free"/>
+        <geom name="inside_cyl" type="cylinder" size="0.15 0.4" euler="90 0 0"/>
+      </body>
+      <site name="a0" pos="-0.6 0 -0.1"/>
+      <site name="a1" pos="0.6 0 0.2"/>
+      <site name="a_side" pos="0 0 0.5"/>
+      <site name="b0" pos="-0.5 0 0.1"/>
+      <site name="b1" pos="0.5 0 -0.1"/>
+      <site name="b_side" pos="0 0 0.5"/>
+    </worldbody>
+    <tendon>
+      <spatial name="sph_wrap" stiffness="100" tensionref="mean">
+        <site site="a0"/>
+        <geom geom="sph" sidesite="a_side" capstan="0.4"/>
+        <site site="a1"/>
+      </spatial>
+      <spatial name="inside_wrap" stiffness="100" tensionref="last">
+        <site site="b0"/>
+        <geom geom="inside_cyl" sidesite="b_side" capstan="0.3"/>
+        <site site="b1"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  """
+  q_sph = [
+    np.array([0, 0.15, 0.2, 1, 0, 0, 0, 0, 0, 0.3, 1, 0, 0, 0]),  # exterior sphere + inside wrap cyl
+    np.array([0, 0, 0.35, 1, 0, 0, 0, 0, 0, -0.35, 1, 0, 0, 0]),  # inside wrap sphere + exterior cyl
+  ]
+  models.append(("sphere_and_inside_wrap", sph_xml, q_sph, None))
+
+  # Spool + 2 moving frictional idlers + frictional site with tensionref="mean"
+  # (planar slide+hinge chain)
+  spool_chain_xml = """
+  <mujoco>
+    <worldbody>
+      <body name="sheave_base" pos="0 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <joint name="j_spool" type="hinge" axis="0 1 0"/>
+        <geom name="spool" type="cylinder" size="0.12 0.3" euler="90 0 0"/>
+        <site name="p0" pos="-0.2 0 -0.1"/>
+      </body>
+      <body pos="0.4 0 0.2">
+        <joint name="j_i0" type="slide" axis="0 0 1"/>
+        <geom name="i0" type="cylinder" size="0.1 0.3" euler="90 0 0"/>
+        <site name="side_i0" pos="0 0 0.2"/>
+      </body>
+      <body pos="0.8 0 -0.2">
+        <joint name="j_i1" type="hinge" axis="0 1 0"/>
+        <geom name="i1" type="cylinder" size="0.12 0.3" euler="90 0 0"/>
+        <site name="side_i1" pos="0 0 -0.2"/>
+        <site name="fs" pos="0.2 0 -0.3"/>
+      </body>
+      <site name="p1" pos="1.3 0 -0.7"/>
+    </worldbody>
+    <tendon>
+      <spatial name="spool_idlers_mean" stiffness="100" tensionref="mean">
+        <site site="p0"/>
+        <geom geom="spool" turns="1.5"/>
+        <geom geom="i0" sidesite="side_i0" capstan="0.25"/>
+        <geom geom="i1" sidesite="side_i1" capstan="0.35"/>
+        <site site="fs" capstan="0.2"/>
+        <site site="p1"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  """
+  q_sc = [
+    np.array([0.05, 0.2, 0.05, 0.2]),
+    np.array([-0.05, -0.3, -0.35, -0.15]),  # idler lift-off
+  ]
+  models.append(("spool_2idlers_site_mean", spool_chain_xml, q_sc, None))
+
+  # 3b. Floating-base LCA-trimmed single-geom sheave
+  lca_xml = """
+  <mujoco>
+    <worldbody>
+      <body name="base" pos="0 0 0">
+        <joint type="free"/>
+        <geom size="0.05" mass="1"/>
+        <site name="la" pos="-0.5 0 -0.3"/>
+        <body pos="0 0 0.1">
+          <joint type="hinge" axis="0 1 0"/>
+          <geom name="sheave" type="cylinder" size="0.12 0.3" euler="90 0 0"/>
+          <site name="ls" pos="0 0 0.25"/>
+        </body>
+        <body pos="0.5 0 -0.3">
+          <joint type="slide" axis="0 0 1"/>
+          <geom size="0.05" mass="1"/>
+          <site name="lb" pos="0 0 0"/>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial name="lca_sheave" stiffness="100" tensionref="mean">
+        <site site="la"/>
+        <geom geom="sheave" sidesite="ls" capstan="0.3"/>
+        <site site="lb"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  """
+  q_lca = [
+    np.array([0.1, -0.05, 0.02, 0.99, 0.04, 0.07, -0.04, 0.3, -0.05]),
+    np.array([-0.1, 0.04, -0.03, 0.99, -0.05, 0.03, 0.06, -0.2, 0.1]),
+  ]
+  models.append(("floating_base_lca_sheave", lca_xml, q_lca, None))
+
+  # Path reversal symmetry (tensionref="mean") on a 2-idler + sphere + site path
+  rev_xml = """
+  <mujoco>
+    <worldbody>
+      <site name="e0" pos="-0.7 0 -0.3"/>
+      <body pos="-0.2 0 0.2">
+        <joint type="hinge" axis="0 1 0"/>
+        <geom name="g0" type="cylinder" size="0.1 0.3" euler="90 0 0"/>
+        <site name="side_g0" pos="0 0 0.2"/>
+      </body>
+      <site name="sm" pos="0.2 0 -0.25"/>
+      <body pos="0.5 0 0.15">
+        <joint type="slide" axis="0 0 1"/>
+        <geom name="g1" type="sphere" size="0.12"/>
+        <site name="side_g1" pos="0 0 0.2"/>
+      </body>
+      <site name="e1" pos="1.0 0 -0.35"/>
+    </worldbody>
+    <tendon>
+      <spatial name="fwd" stiffness="100" tensionref="mean">
+        <site site="e0"/>
+        <geom geom="g0" sidesite="side_g0" capstan="0.3"/>
+        <site site="sm" capstan="0.2"/>
+        <geom geom="g1" sidesite="side_g1" capstan="0.25"/>
+        <site site="e1"/>
+      </spatial>
+      <spatial name="rev" stiffness="100" tensionref="mean">
+        <site site="e1"/>
+        <geom geom="g1" sidesite="side_g1" capstan="0.25"/>
+        <site site="sm" capstan="0.2"/>
+        <geom geom="g0" sidesite="side_g0" capstan="0.3"/>
+        <site site="e0"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  """
+  models.append(("path_reversal_mean", rev_xml, [np.array([0.2, 0.05]), np.array([-0.3, -0.1])], None))
+
+  # Downstream cylinder idler tilted -45 deg around z at runtime
+  tilt_xml = """
+  <mujoco>
+    <worldbody>
+      <site name="s0" pos="-0.6 -0.15 -0.25"/>
+      <body pos="-0.2 0 0.15">
+        <geom name="c0" type="cylinder" size="0.1 0.3" euler="90 0 0"/><site name="side0" pos="0 0 0.25"/>
+      </body>
+      <body pos="0.2 0 0.15">
+        <joint type="slide" axis="0 0 1"/>
+        <geom name="c1" type="cylinder" size="0.1 0.3" euler="90 0 0"/><site name="side1" pos="0 0 0.25"/>
+      </body>
+      <body pos="0.6 0.25 -0.25"><joint type="slide" axis="0 0 1"/><geom size="0.05" mass="1"/><site name="s1"/></body>
+    </worldbody>
+    <tendon>
+      <spatial stiffness="100" tensionref="mean">
+        <site site="s0"/><geom geom="c0" sidesite="side0" capstan="0.3"/>
+        <geom geom="c1" sidesite="side1" capstan="0.4"/><site site="s1"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  """
+
+  def _tilt_c1(mjm):
+    c1 = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "c1")
+    ang = -0.25 * np.pi
+    q_out = np.zeros(4)
+    mujoco.mju_mulQuat(q_out, np.array([np.cos(0.5 * ang), 0.0, 0.0, np.sin(0.5 * ang)]), mjm.geom_quat[c1])
+    mjm.geom_quat[c1] = q_out
+
+  models.append(("tilted_idler", tilt_xml, [np.array([0.0, 0.0]), np.array([0.05, -0.1])], _tilt_c1))
+
+  # Pinched cylinders (seglen == 0): helical, planar, and spool-fed
+  pbodies, ptendons = [], []
+  for p, z, y0, y1, tref, c0, c1, spool in (
+    ("p", 0.0, -0.15, 0.15, "mean", 0.3, 0.4, False),
+    ("q", -0.8, 0.0, 0.0, "first", 0.3, 0.4, False),
+    ("s", 0.8, 0.0, 0.1, "last", 0.25, 0.35, True),
+  ):
+    if spool:
+      pbodies.append(
+        f'<body pos="-0.45 0 {z}"><joint axis="0 1 0"/><geom name="sd" type="cylinder" size="0.1 0.3" euler="90 0 0"/>'
+        f'<site name="{p}0" pos="-0.2 0 -0.1"/></body>'
+      )
+      sp = '<geom geom="sd" turns="1.5"/>'
+    else:
+      pbodies.append(f'<site name="{p}0" pos="-0.6 {y0} {z}"/>')
+      sp = ""
+    pbodies.append(
+      f'<body pos="-0.08 0 {z}"><joint type="slide" axis="0 0 1"/>'
+      f'<geom name="{p}c0" type="cylinder" size="0.15 0.3" euler="90 0 0"/><site name="{p}s0" pos="0 0 0.25"/></body>'
+      f'<body pos="0.08 0 {z}"><joint type="slide" axis="0 0 1"/>'
+      f'<geom name="{p}c1" type="cylinder" size="0.15 0.3" euler="90 0 0"/><site name="{p}s1" pos="0 0 -0.25"/></body>'
+      f'<site name="{p}1" pos="0.6 {y1} {z}"/>'
+    )
+    ptendons.append(
+      f'<spatial stiffness="100" tensionref="{tref}"><site site="{p}0"/>{sp}'
+      f'<geom geom="{p}c0" sidesite="{p}s0" capstan="{c0}"/>'
+      f'<geom geom="{p}c1" sidesite="{p}s1" capstan="{c1}"/><site site="{p}1"/></spatial>'
+    )
+  pinch_xml = f"<mujoco><worldbody>{''.join(pbodies)}</worldbody><tendon>{''.join(ptendons)}</tendon></mujoco>"
+  models.append(("degenerate_segment", pinch_xml, [np.zeros(7), np.array([0.04, -0.04, 0.03, -0.03, 0.2, 0.04, -0.04])], None))
+  return models
+
+
+def _capstan_fixture(nworld, overrides=()):
+  """Capstan friction model with distinct states per world, and the MuJoCo forward of each world."""
+  mjm, _, m, d = test_data.fixture("tendon/capstan.xml", nworld=nworld, overrides=overrides)
+  rng = np.random.default_rng(0)
+  mjds = []
+  for _ in range(nworld):
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_integratePos(mjm, mjd.qpos, rng.uniform(-0.3, 0.3, mjm.nv), 1.0)
+    mjd.qvel = rng.uniform(-1.0, 1.0, mjm.nv)
+    mjd.ctrl = rng.uniform(-5.0, 1.0, mjm.nu)
+    mujoco.mj_forward(mjm, mjd)
+    mjds.append(mjd)
+  d.qpos.assign(np.stack([mjd.qpos for mjd in mjds]).astype(np.float32))
+  d.qvel.assign(np.stack([mjd.qvel for mjd in mjds]).astype(np.float32))
+  d.ctrl.assign(np.stack([mjd.ctrl for mjd in mjds]).astype(np.float32))
+  return mjm, mjds, m, d
 
 
 if __name__ == "__main__":

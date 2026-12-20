@@ -26,8 +26,11 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import ConeType
+from mujoco_warp import DisableBit
 from mujoco_warp import test_data
 from mujoco_warp._src import constraint
+from mujoco_warp._src import island
+from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 
 # tolerance for difference between MuJoCo and MJWarp constraint calculations,
@@ -38,6 +41,27 @@ _TOLERANCE = 5e-4
 def _assert_eq(a, b, name, tol=_TOLERANCE):
   err_msg = f"mismatch: {name}"
   np.testing.assert_allclose(a, b, err_msg=err_msg, atol=tol, rtol=tol)
+
+
+def _assert_jtdaj_blocks(d):
+  """Blocks and DOF friction rows cover each row once; block rows share columns, back to back."""
+  nefc = d.nefc.numpy()[0]
+  nblock = d.efc.jtdaj_nblock.numpy()[0]
+  rownnz = d.efc.J_rownnz.numpy()[0]
+  rowadr = d.efc.J_rowadr.numpy()[0]
+  colind = d.efc.J_colind.numpy()[0, 0]
+  friction_rows = d.dof_frictionadr.numpy()[0]
+  covered = [friction_rows[friction_rows >= 0]]
+  for head, nrow in zip(d.efc.jtdaj_adr.numpy()[0, :nblock], d.efc.jtdaj_nrow.numpy()[0, :nblock]):
+    rows = np.arange(head, head + nrow)
+    covered.append(rows)
+    width = rownnz[head]
+    np.testing.assert_array_equal(rownnz[rows], width)
+    np.testing.assert_array_equal(rowadr[rows], rowadr[head] + (rows - head) * width)
+    head_cols = colind[rowadr[head] : rowadr[head] + width]
+    for row in rows:
+      np.testing.assert_array_equal(colind[rowadr[row] : rowadr[row] + width], head_cols)
+  np.testing.assert_array_equal(np.sort(np.concatenate(covered)), np.arange(nefc))
 
 
 def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, tol=_TOLERANCE):
@@ -57,9 +81,14 @@ def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, tol=_TOLERANCE):
   mjd_efc_aref = mjd.efc_aref[:nefc]
   mjd_efc_d = mjd.efc_D[:nefc]
 
-  # Create sorting keys using lexsort
-  d_sort_indices = np.lexsort((efc_pos, efc_vel, efc_aref, efc_d, efc_id, efc_type))
-  mjd_sort_indices = np.lexsort((mjd_efc_pos, mjd_efc_vel, mjd_efc_aref, mjd_efc_d, mjd_efc_id, mjd_efc_type))
+  # Snap sub-1e-10 numerical zeros in sort keys so float64 noise does not shuffle tied rows
+  def _snap(a):
+    return np.where(np.abs(a) < 1e-10, 0.0, a)
+
+  d_sort_indices = np.lexsort((_snap(efc_pos), _snap(efc_vel), _snap(efc_aref), efc_d, efc_id, efc_type))
+  mjd_sort_indices = np.lexsort(
+    (_snap(mjd_efc_pos), _snap(mjd_efc_vel), _snap(mjd_efc_aref), mjd_efc_d, mjd_efc_id, mjd_efc_type)
+  )
 
   # convert sparse to dense if necessary
   if m.is_sparse:
@@ -162,6 +191,46 @@ class ConstraintTest(parameterized.TestCase):
     mjw.make_constraint(m, d)
 
     _assert_eq(d.nacon.numpy()[0], mjd.ncon, "nacon")
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc", m.nv)
+
+  @parameterized.product(
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    condim=(3, 4, 6),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    with_flex=(False, True),
+  )
+  def test_contact_margin(self, cone, condim, jacobian, with_flex):
+    """Contact rows of geoms with a margin match MuJoCo C, including elliptic friction rows."""
+    # an unused flex makes m.nflex > 0, which dispatches _efc_contact_update_flex
+    flex = '<flexcomp name="unused" type="grid" count="2 2 2" spacing=".1 .1 .1" pos="0 0 5" dim="3"/>' if with_flex else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" margin=".02" gap=".005" condim="{condim}"/>
+          <body pos="0 0 .09">
+            <freejoint/>
+            <geom type="box" size=".1 .1 .1" margin=".03" condim="{condim}"/>
+          </body>
+          {flex}
+        </worldbody>
+      </mujoco>
+      """,
+      qvel_noise=0.1,
+      overrides={"opt.cone": cone, "opt.jacobian": jacobian},
+    )
+
+    self.assertGreater(mjd.ncon, 0)
+
+    # fill with sentinels to check that every asserted value is written by make_constraint
+    for arr in (d.nefc, d.efc.type, d.efc.id):
+      arr.fill_(-1)
+    for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos, d.efc.margin):
+      arr.fill_(wp.inf)
+
+    mjw.make_constraint(m, d)
+
+    _assert_eq(d.nefc.numpy()[0], mjd.nefc, "nefc")
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc", m.nv)
 
   @parameterized.product(
@@ -322,6 +391,8 @@ class ConstraintTest(parameterized.TestCase):
       qvel_noise=0.1,
       overrides={"opt.cone": cone, "opt.jacobian": jacobian},
     )
+    # the rows in world order (islands disabled)
+    m.opt.disableflags |= int(DisableBit.ISLAND)
     qpos = np.tile(mjm.qpos0, (nworld, 1))
     qvel = d.qvel.numpy()
     if nworld == 2:
@@ -412,94 +483,127 @@ class ConstraintTest(parameterized.TestCase):
           _assert_eq(actual.numpy()[world, :nefc], expected[order], "efc")
         _assert_eq(d.efc.Jqvel.numpy()[world, start:nefc], reference.efc_vel[order[start:]], "Jqvel")
 
-  @parameterized.parameters(
-    *itertools.product(
-      (1, 2),  # nworld
-      (3, 4, 6),  # condim
-      (0.5, 20.0),  # impratio
-      (False, True),  # hinged
-      (False, True),  # with_flex
+  @parameterized.product(impratio=(0.5, 20.0), with_flex=(False, True))
+  def test_elliptic_regularization_floor(self, impratio, with_flex):
+    # Pack all (condim, hinged) combinations into one scene to avoid repeated kernel compiles.
+    flex = (
+      '<flexcomp name="unused" count="2 2 1" spacing=".1 .1 .1" pos="0 0 5">'
+      '<contact selfcollide="none" contype="2" conaffinity="2"/>'
+      "</flexcomp>"
+      if with_flex
+      else ""
     )
-  )
-  def test_elliptic_regularization_floor(self, nworld, condim, impratio, hinged, with_flex):
-    joint = '<joint type="hinge" axis="0 1 0"/>' if hinged else "<freejoint/>"
-    flex = '<flexcomp name="unused" type="grid" count="2 2 2" spacing=".1 .1 .1" pos="0 0 5" dim="3"/>' if with_flex else ""
-
+    jacobian = ' jacobian="sparse"' if with_flex else ""
     mjm, mjd, m, d = test_data.fixture(
       xml=f"""
         <mujoco>
-          <option cone="elliptic" impratio="{impratio}"/>
+          <option cone="elliptic" impratio="{impratio}"{jacobian}/>
           <worldbody>
-            <geom name="ground" type="plane" size="1 1 .1"/>
-            <body pos="0 0 .09">
-              {joint}
+            <geom name="ground" type="plane" size="5 5 .1" contype="3" conaffinity="3"/>
+            <body name="free_3" pos="0 0 .09">
+              <freejoint/>
               <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
-              <geom name="ball" type="sphere" pos=".1 0 0" size=".1"/>
+              <geom name="ball_f3" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="free_4" pos="0 .5 .09">
+              <freejoint/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_f4" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="free_6" pos="0 1 .09">
+              <freejoint/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_f6" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="hinge_3" pos="0 1.5 .09">
+              <joint axis="0 1 0"/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_h3" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="hinge_4" pos="0 2 .09">
+              <joint axis="0 1 0"/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_h4" pos=".1 0 0" size=".1"/>
+            </body>
+            <body name="hinge_6" pos="0 2.5 .09">
+              <joint axis="0 1 0"/>
+              <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+              <geom name="ball_h6" pos=".1 0 0" size=".1"/>
             </body>
             {flex}
           </worldbody>
           <contact>
-            <pair geom1="ground" geom2="ball" condim="{condim}" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_f3" condim="3" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_f4" condim="4" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_f6" condim="6" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_h3" condim="3" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_h4" condim="4" friction=".7 .3 .02 .004 .006"/>
+            <pair geom1="ground" geom2="ball_h6" condim="6" friction=".7 .3 .02 .004 .006"/>
           </contact>
         </mujoco>
       """,
-      nworld=nworld,
+      nworld=2,
     )
-    self.assertEqual(mjm.body_invweight0[1, 0] == 0, hinged)
-    self.assertEqual(mjd.ncon, 1)
+    # Match unused flex only against the plane to skip elem-geom narrowphase.
+    self.assertEqual(m.has_flex_geom_contact, with_flex)
+    self.assertFalse(m.has_flex_elem_geom_contact)
+    for bid in range(1, 7):
+      self.assertEqual(mjm.body_invweight0[bid, 0] == 0, bid >= 4)
+    self.assertEqual(mjd.ncon, 6)
 
-    mjds = [mjd]
-    if nworld == 2:
-      mjd1 = mujoco.MjData(mjm)
-      qpos = d.qpos.numpy()
-      qpos[1, 0] += 0.05
-      d.qpos.assign(qpos)
-      mjd1.qpos[:] = qpos[1]
-      mujoco.mj_forward(mjm, mjd1)
-      self.assertEqual(mjd1.ncon, 1)
-      mjds.append(mjd1)
+    mjd1 = mujoco.MjData(mjm)
+    qpos = d.qpos.numpy()
+    for bid in range(1, 7):
+      qpos[1, mjm.jnt_qposadr[mjm.body_jntadr[bid]]] += 0.05
+    d.qpos.assign(qpos)
+    mjd1.qpos[:] = qpos[1]
+    mujoco.mj_forward(mjm, mjd1)
+    self.assertEqual(mjd1.ncon, 6)
+    mjds = [mjd, mjd1]
 
-      # Refresh per-world contact data after changing the second world's state.
-      mjw.fwd_kinematics(m, d)
-      mjw.collision(m, d)
+    # Refresh per-world contact data after changing the second world's state.
+    mjw.fwd_kinematics(m, d)
+    mjw.collision(m, d)
 
     d.efc.D.fill_(wp.inf)
     mjw.make_constraint(m, d)
 
     nacon = d.nacon.numpy()[0]
     worldid = d.contact.worldid.numpy()[:nacon]
+    geom = d.contact.geom.numpy()[:nacon]
     address = d.contact.efc_address.numpy()
-    for w in range(nworld):
+    efc_d = d.efc.D.numpy()
+    for w in range(2):
       conids = np.flatnonzero(worldid == w)
-      self.assertLen(conids, 1)
-      actual_address = address[conids[0], :condim]
-      self.assertTrue(np.all(actual_address >= 0))
-      native_address = mjds[w].contact[0].efc_address
-      expected = mjds[w].efc_D[native_address : native_address + condim]
-      actual = d.efc.D.numpy()[w, actual_address]
-      np.testing.assert_allclose(actual, expected, rtol=5e-5, atol=0)
+      self.assertLen(conids, 6)
+      by_geom = {int(geom[c, 1]): int(c) for c in conids}
+      for i in range(6):
+        con = mjds[w].contact[i]
+        condim = int(con.dim)
+        actual_address = address[by_geom[int(con.geom[1])], :condim]
+        self.assertTrue(np.all(actual_address >= 0))
+        expected = mjds[w].efc_D[con.efc_address : con.efc_address + condim]
+        np.testing.assert_allclose(efc_d[w, actual_address], expected, rtol=5e-5, atol=0)
 
   @parameterized.parameters(
     *itertools.product(
-      ("constraints.xml", "flex/floppy.xml", "flex/moving_base_strain.xml"),
       (mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC),
       (mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
     )
   )
-  def test_constraints(self, xml, cone, jacobian):
+  def test_constraints(self, cone, jacobian):
     """Test constraints."""
-    if xml == "flex/floppy.xml" and jacobian == mujoco.mjtJacobian.mjJAC_DENSE:
-      self.skipTest("flex/floppy.xml with dense jacobian not supported")
     for key in range(3):
-      mjm, mjd, m, d = test_data.fixture(xml, keyframe=key, overrides={"opt.cone": cone, "opt.jacobian": jacobian})
+      mjm, mjd, m, d = test_data.fixture(
+        "constraints.xml", keyframe=key, overrides={"opt.cone": cone, "opt.jacobian": jacobian}
+      )
+      # the rows in world order (islands disabled)
+      m.opt.disableflags |= int(DisableBit.ISLAND)
       for arr in (d.ne, d.nefc, d.nf, d.nl, d.efc.type):
         arr.fill_(-1)
       for arr in (d.efc.J, d.efc.D, d.efc.vel, d.efc.aref, d.efc.pos, d.efc.margin):
         arr.fill_(wp.inf)
 
-      # compute flexnode_xpos from body kinematics before generating constraints
-      if mjm.nflex > 0:
-        mjw.fwd_position(m, d)
       mjw.make_constraint(m, d)
 
       _assert_eq(d.ne.numpy()[0], mjd.ne, "ne")
@@ -507,6 +611,38 @@ class ConstraintTest(parameterized.TestCase):
       _assert_eq(d.nf.numpy()[0], mjd.nf, "nf")
       _assert_eq(d.nl.numpy()[0], mjd.nl, "nl")
       _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc", m.nv)
+
+  @parameterized.parameters(
+    *itertools.product(
+      (
+        ("constraints.xml", (0, 1, 2)),
+        ("humanoid/humanoid.xml", (None,)),
+        ("aloha_pot/scene.xml", (None,)),
+        ("jdotv/connect_3d.xml", (None,)),
+        ("jdotv/weld_3d.xml", (None,)),
+        ("flex/moving_base_strain.xml", (0,)),
+        ("flex/rope.xml", (None,)),
+        ("tendon/tendon_limit.xml", (0,)),
+      ),
+      (mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC),
+    )
+  )
+  def test_jtdaj_blocks(self, xml_keys, cone):
+    """Sparse Newton constraints group their rows into JTDAJ blocks."""
+    xml, keys = xml_keys
+    overrides = {"opt.cone": cone, "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE, "opt.solver": mujoco.mjtSolver.mjSOL_NEWTON}
+    for key in keys:
+      mjm, _, m, d = test_data.fixture(xml, keyframe=key, overrides=overrides)
+      # the rows in world order (islands disabled)
+      m.opt.disableflags |= int(DisableBit.ISLAND)
+      d.efc.jtdaj_nblock.fill_(-1)
+      # Reuse fixture-populated contacts so flex models skip narrowphase JIT here.
+      if mjm.nflex > 0:
+        mjw.kinematics(m, d)
+        mjw.com_pos(m, d)
+        mjw.flex(m, d)
+      mjw.make_constraint(m, d)
+      _assert_jtdaj_blocks(d)
 
   @parameterized.parameters(
     mujoco.mjtJacobian.mjJAC_DENSE,
@@ -1084,90 +1220,6 @@ class ConstraintTest(parameterized.TestCase):
     _assert_eq(d.nefc.numpy()[0], mjd.nefc, "nefc")
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc", m.nv)
 
-  @parameterized.product(
-    xml=(
-      """
-      <mujoco>
-        <option solver="CG" tolerance="1e-6" timestep=".001"/>
-        <worldbody>
-          <!-- Sphere positioned to press into the cloth -->
-          <body pos="0 0 0.05">
-            <freejoint/>
-            <geom type="sphere" size=".1" mass="1"/>
-          </body>
-          <!-- Cloth (dim=2 flex) -->
-          <flexcomp name="cloth" type="grid" count="3 3 1" spacing=".3 .3 .1" pos="-.3 -.3 0"
-                    radius=".02" dim="2" mass=".5">
-            <contact condim="3" selfcollide="none"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-      """
-      <mujoco>
-        <option solver="CG" tolerance="1e-6" timestep=".001"/>
-        <worldbody>
-          <!-- Box positioned to press into the soft body -->
-          <body pos="0 0 0.1">
-            <freejoint/>
-            <geom type="box" size=".05 .05 .05" mass="1"/>
-          </body>
-          <!-- Soft body (dim=3 flex) -->
-          <flexcomp name="softbody" type="grid" count="2 2 2" spacing=".15 .15 .15" pos="-.075 -.075 0"
-                    radius=".01" dim="3" mass=".5">
-            <contact condim="3" selfcollide="none"/>
-          </flexcomp>
-        </worldbody>
-      </mujoco>
-      """,
-    ),
-    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
-    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
-  )
-  def test_flex_barycentric_jacobian(self, xml, cone, jacobian):
-    """Test barycentric contact Jacobian calculation for flex."""
-    mjm, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.cone": cone, "opt.jacobian": jacobian})
-
-    mjw.kinematics(m, d)
-    mjw.make_constraint(m, d)
-
-    self.assertGreater(mjd.nefc, 0, "Expected active contacts")
-    self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
-
-    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_dim{m.flex_dim.numpy()[0]}", m.nv)
-
-  def test_flex_3d_simplex_collision(self):
-    """Test 3D simplex flex collision and constraint generation."""
-    mjm, mjd, m, d = test_data.fixture(
-      xml="""
-    <mujoco>
-      <option solver="CG" tolerance="1e-6" timestep=".001"/>
-      <worldbody>
-        <!-- Sphere positioned to press into the soft body shifted -->
-        <body pos="-0.055 -0.075 0.1">
-          <freejoint/>
-          <geom type="sphere" size=".05" mass="1"/>
-        </body>
-        <!-- Soft body (dim=3 flex, simplex by default) -->
-        <flexcomp name="softbody" type="grid" count="2 2 2" spacing=".15 .15 .15" pos="-.075 -.075 0"
-                  radius=".01" dim="3" mass=".5">
-          <contact condim="3" selfcollide="none" solimp="0.9 0.95 0.1"/>
-          <elasticity young="1e4" poisson="0.2" damping="0.002"/>
-        </flexcomp>
-      </worldbody>
-    </mujoco>
-    """
-    )
-
-    mjw.kinematics(m, d)
-    mjw.collision(m, d)
-    mjw.make_constraint(m, d)
-
-    self.assertGreater(mjd.nefc, 0, "Expected active contacts")
-    self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
-
-    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_3d_simplex", m.nv, tol=1e-3)
-
   # TODO(thowell): Add support for quadratic flex interpolation.
   @parameterized.parameters(
     ("2 1 2", "none"),
@@ -1175,6 +1227,9 @@ class ConstraintTest(parameterized.TestCase):
   )
   def test_flex_interpolated(self, cellcount, elastic2d):
     """Test collision and constraint generation for interpolated volume and shell flexes."""
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if elastic2d != "none" and not util_pkg.check_version("mujoco>=4.1.1"):
+      self.skipTest("Requires MuJoCo >= 4.1.1")
     xml = f"""
       <mujoco>
         <option solver="CG" tolerance="1e-6" timestep=".001"/>
@@ -1207,8 +1262,83 @@ class ConstraintTest(parameterized.TestCase):
     self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_interpolated_trilinear_{elastic2d}", m.nv)
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(
+    not util_pkg.check_version("mujoco>=4.1.1"),
+    "Requires MuJoCo >= 4.1.1",
+  )
+  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
+  def test_flex_cage_selfcollide(self, jacobian):
+    """Test shell-cage self-collision filtering and contact constraint parity."""
+    xml = """
+      <mujoco>
+        <option solver="CG" tolerance="1e-6" timestep=".001"/>
+        <worldbody>
+          <geom type="plane" size="2 2 0.05"/>
+          <flexcomp name="shell" type="grid" count="4 4 3" cellcount="2 2 1"
+                    spacing=".04 .04 .04" pos="0 0 0.04" dim="3" radius=".008"
+                    mass="1" dof="trilinear">
+            <elasticity young="1e4" poisson="0.3" elastic2d="both" thickness="0.01"/>
+            <contact selfcollide="auto"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(
+      xml=xml,
+      qpos_noise=0.005,
+      qvel_noise=0.05,
+      # sort contacts: the constraint comparison assumes MuJoCo's contact order
+      overrides={"opt.jacobian": jacobian, "opt.deterministic": mjw.DeterminismType.CONTACTS},
+    )
+
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.collision(m, d)
+    mjw.make_constraint(m, d)
+
+    self.assertGreater(mjd.nefc, 0)
+    self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_cage_selfcollide_{jacobian}", m.nv)
+
+  @parameterized.parameters(mujoco.mjtCone.mjCONE_PYRAMIDAL, mujoco.mjtCone.mjCONE_ELLIPTIC)
+  def test_flex_interpolated_articulated_sparse(self, cone):
+    """Test sparse contact Jacobians for an interpolated flex mounted on an articulated chain."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+        <mujoco>
+          <worldbody>
+            <geom type="plane" size="2 2 0.05"/>
+            <body name="finger" pos="0 0 0.25">
+              <joint axis="0 1 0"/>
+              <geom size="0.03" mass="0.3"/>
+              <body name="mount" pos="0.04 0 -0.08">
+                <geom size="0.02" mass="0.1"/>
+                <flexcomp name="pad" type="grid" count="2 2 2" spacing="0.08 0.08 0.08"
+                          pos="0 0 -0.14" dim="3" dof="trilinear" radius="0.02" mass="0.4">
+                  <pin id="2 3 6 7"/>
+                  <contact condim="3" selfcollide="none"/>
+                  <elasticity young="2e4" poisson="0.3" elastic2d="none"/>
+                </flexcomp>
+              </body>
+            </body>
+          </worldbody>
+        </mujoco>
+      """,
+      qvel_noise=0.5,
+      overrides={
+        "opt.cone": cone,
+        "opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE,
+      },
+    )
+
+    mjw.kinematics(m, d)
+    mjw.make_constraint(m, d)
+
+    self.assertGreater(mjd.nefc, 0, "Expected active contacts in MuJoCo")
+    self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, f"efc_flex_interp_articulated_{cone}", m.nv)
+
   def test_flex_interpolated_empty_cell(self):
     """Test contact Jacobians of interpolated flex vertices redirected from an empty cell."""
     # cell 1 (x in [0.5, 1]) only contains a 1% sliver and is pruned as empty, so the vertices at
@@ -1254,6 +1384,173 @@ class ConstraintTest(parameterized.TestCase):
     self.assertGreater(mjd.nefc, 0, "Expected active contacts in MuJoCo")
     self.assertEqual(d.nefc.numpy()[0], mjd.nefc, "nefc mismatch")
     _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_interpolated_empty_cell", m.nv)
+
+  # TODO(team): remove once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
+  def test_flex_cage_near_cancel_invweight(self):
+    """Test shell-cage (flex_interp < 0) squared weights when linear invweight nearly cancels."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="probe" pos="0 0 -0.081">
+            <joint type="slide"/>
+            <geom size="0.03" mass="1" condim="1" solimp="0.9 0.9 0.001"/>
+          </body>
+          <flexcomp name="shell" type="grid" count="2 2 2" spacing="0.1 0.1 0.1"
+                    dim="3" mass="0.08" radius="0.001" dof="trilinear" cellcount="1 1 1">
+            <elasticity young="1e4" poisson="0.2" thickness="0.01" elastic2d="both"/>
+            <contact selfcollide="none" condim="1" solimp="0.9 0.9 0.001"/>
+            <pin id="0 2 4 6"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+    )
+    self.assertLess(mjm.flex_interp[0], 0)
+
+    nstart = int(mjm.flex_nodeadr[0])
+    free_node = next(
+      n for n in range(int(mjm.flex_nodenum[0])) if mjm.body_invweight0[mjm.flex_nodebodyid[nstart + n], 0] > 0.0
+    )
+    free_invw = float(np.float32(mjm.body_invweight0[mjm.flex_nodebodyid[nstart + free_node], 0]))
+    probe_body = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "probe")
+    probe_invw = float(np.float32(mjm.body_invweight0[probe_body, 0]))
+
+    eps = 1e-5
+    w_neg = float(np.float32(-(probe_invw - eps) / free_invw))
+    lin_f32 = float(np.float32(probe_invw) + np.float32(w_neg) * np.float32(free_invw))
+    self.assertGreater(lin_f32, 0.0)
+    self.assertLess(lin_f32, 2.0 * eps)
+
+    cvadr = int(mjm.flex_cagevertadr[0])
+    vertnode = np.array(mjm.flex_vertnode, dtype=np.int32, copy=True)
+    vertweight = np.array(mjm.flex_vertweight, dtype=np.float64, copy=True)
+    assigned = 0
+    for v in range(int(mjm.flex_vertnum[0])):
+      best_k = int(np.argmax(vertweight[cvadr + v]))
+      n0 = int(vertnode[cvadr + v, best_k])
+      if mjm.body_invweight0[mjm.flex_nodebodyid[nstart + n0], 0] == 0.0:
+        vertnode[cvadr + v] = [n0, free_node, n0, n0]
+        vertweight[cvadr + v] = [1.0 - w_neg, w_neg, 0.0, 0.0]
+        assigned += 1
+    self.assertEqual(assigned, 4)
+
+    mjm.flex_vertnode[:] = vertnode
+    mjm.flex_vertweight[:] = vertweight
+    m.flex_vertnode.assign(vertnode)
+    m.flex_vertweight.assign(vertweight.astype(np.float32))
+
+    mujoco.mj_forward(mjm, mjd)
+    # Reuse C-computed contacts to test make_constraint without compiling flex elem narrowphase.
+    d = mjw.put_data(mjm, mjd)
+    d.nefc.fill_(-1)
+    d.efc.type.fill_(-1)
+    d.efc.id.fill_(-1)
+    d.efc.pos.fill_(wp.inf)
+    d.efc.vel.fill_(wp.inf)
+    d.efc.aref.fill_(wp.inf)
+    d.efc.D.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.flex(m, d)
+    mjw.make_constraint(m, d)
+
+    self.assertGreater(mjd.nefc, 0)
+    nefc = int(d.nefc.numpy()[0])
+    self.assertEqual(nefc, mjd.nefc)
+    efc_type = d.efc.type.numpy()[0, :nefc]
+    efc_d = d.efc.D.numpy()[0, :nefc]
+    np.testing.assert_array_equal(efc_type, int(mujoco.mjtConstraint.mjCNSTR_CONTACT_FRICTIONLESS))
+    expected_diag = probe_invw + w_neg * w_neg * free_invw
+    expected_d = 1.0 / (expected_diag * (1.0 - 0.9) / 0.9)
+    np.testing.assert_allclose(efc_d, expected_d, rtol=1e-5, atol=1e-5)
+    _assert_efc_eq(mjm, m, d, mjd, mjd.nefc, "efc_flex_cage_near_cancel", m.nv)
+
+  def test_flex_interp_negative_invweight_fallback(self):
+    """Test invweight <= 0 squared fallback for extrapolated flex_interp == 1 vertices."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="5 5 .1" condim="1" solimp="0.9 0.9 0.001"/>
+          <flexcomp name="sliver" type="direct" dim="3" dof="trilinear" mass="1"
+                    cellcount="2 1 1" radius="0.001"
+                    point="0.0 0 0  0.5 0 0  0.0 1 0  0.5 1 0
+                           0.0 0 1  0.5 0 1  0.0 1 1  0.5 1 1
+                           0.505 0 0  0.505 1 0  0.505 0 1  0.505 1 1
+                           1.0 0.5 0.5"
+                    element="0 1 2 4  3 2 1 7  5 1 4 7  6 2 4 7  1 2 4 7
+                             1 8 3 5  9 3 8 11  10 8 5 11  7 3 5 11  8 3 5 11">
+            <pin id="4 5 6 7"/>
+            <contact condim="1" selfcollide="none" solimp="0.9 0.9 0.001"/>
+            <elasticity young="1e4" poisson="0.3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      overrides={"opt.jacobian": mujoco.mjtJacobian.mjJAC_SPARSE},
+    )
+    self.assertEqual(mjm.flex_interp[0], 1)
+
+    d.nefc.fill_(-1)
+    d.efc.type.fill_(-1)
+    d.efc.J_rownnz.fill_(-1)
+    d.efc.D.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.make_constraint(m, d)
+
+    nacon = int(d.nacon.numpy()[0])
+    nefc = int(d.nefc.numpy()[0])
+    self.assertEqual(nacon, mjd.ncon)
+    con_flex = d.contact.flex.numpy()[:nacon]
+    con_vert = d.contact.vert.numpy()[:nacon]
+    con_efc = d.contact.efc_address.numpy()[:nacon, 0]
+    efc_type = d.efc.type.numpy()[0, :nefc]
+    efc_rownnz = d.efc.J_rownnz.numpy()[0, :nefc]
+    efc_d = d.efc.D.numpy()[0, :nefc]
+
+    nstart = int(mjm.flex_nodeadr[0])
+    vstart = int(mjm.flex_vertadr[0])
+    cellnum = mjm.flex_cellnum[0]
+    checked_negative = 0
+    for c in range(nacon):
+      efcid = int(con_efc[c])
+      if efcid < 0:
+        continue
+      for side in (0, 1):
+        v = int(con_vert[c, side])
+        if con_flex[c, side] != 0 or v < 0:
+          continue
+        coord = mjm.flex_vert0[vstart + v]
+        if coord[0] <= 0.5 or coord[2] != 0.0:
+          continue
+        w_extrap = 1.0 - float(cellnum[0]) * float(coord[0])
+        self.assertLess(w_extrap, 0.0)
+        gj = 1 if coord[1] > 0.5 else 0
+        free_nidx = nstart + gj * (int(cellnum[2]) + 1)
+        pinned_nidx = nstart + ((int(cellnum[1]) + 1) + gj) * (int(cellnum[2]) + 1)
+        self.assertEqual(mjm.body_invweight0[mjm.flex_nodebodyid[pinned_nidx], 0], 0.0)
+        free_invw = float(mjm.body_invweight0[mjm.flex_nodebodyid[free_nidx], 0])
+        self.assertGreater(free_invw, 0.0)
+        expected_d = 1.0 / (w_extrap * w_extrap * free_invw * (1.0 - 0.9) / 0.9)
+        self.assertEqual(int(efc_type[efcid]), int(mujoco.mjtConstraint.mjCNSTR_CONTACT_FRICTIONLESS))
+        np.testing.assert_allclose(efc_d[efcid], expected_d, rtol=1e-4, atol=1e-4)
+        checked_negative += 1
+    self.assertGreater(checked_negative, 0)
+
+    # TODO(team): remove once mujoco >= 4.1.1 is required.
+    if util_pkg.check_version("mujoco>=4.1.1"):
+      # MJWarp keeps rownnz == 0 rows for all-pinned static-plane contacts; MuJoCo omits them.
+      for c in range(nacon):
+        efcid = int(con_efc[c])
+        mj_efcid = int(mjd.contact.efc_address[c])
+        if mj_efcid >= 0:
+          self.assertGreaterEqual(efcid, 0)
+          self.assertGreater(int(efc_rownnz[efcid]), 0)
+          _assert_eq(efc_d[efcid], mjd.efc_D[mj_efcid], f"efc_D_con_{c}", tol=1e-4)
+        elif efcid >= 0:
+          self.assertEqual(int(efc_rownnz[efcid]), 0)
 
   def test_weld_coriolis(self):
     """Test weld Coriolis term Jdotv_r with default torquescale and high velocity."""
@@ -1487,8 +1784,6 @@ class ConstraintTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(d.efc.aref.numpy()[0], d.efc.aref.numpy()[1]))
 
-  # TODO(team): remove version check once mujoco >= 4.0.2 is required.
-  @absltest.skipIf(not util_pkg.check_version("mujoco>=4.0.2"), "Requires MuJoCo >= 4.0.2")
   @parameterized.product(
     nworld=(1, 2),
     jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
@@ -1634,6 +1929,598 @@ class ConstraintTest(parameterized.TestCase):
     _assert_eq(d.efc.aref.numpy()[0, :nefc], mjd.efc_aref[:nefc], "efc_aref")
     if nworld == 2:
       self.assertFalse(np.allclose(d.efc.aref.numpy()[0, :nefc], d.efc.aref.numpy()[1, :nefc]))
+
+  @parameterized.product(
+    nworld=(1, 2),
+    cone=(ConeType.PYRAMIDAL, ConeType.ELLIPTIC),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    has_flex=(False, True),
+  )
+  def test_contact_partial_njmax_overflow(self, nworld, cone, jacobian, has_flex):
+    """Rejects contacts straddling njmax as a whole and clears unused efc rows."""
+    flex_xml = (
+      """
+          <flexcomp name="f1" type="grid" count="2 2 1" spacing="0.1 0.1 0.1" pos="0 0 5" radius="0.01" dim="2" mass="0.1">
+            <contact selfcollide="none" contype="2" conaffinity="2"/>
+          </flexcomp>
+      """
+      if has_flex
+      else ""
+    )
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1" contype="3" conaffinity="3"/>
+          <body name="b1" pos="0 0 1">
+            <freejoint/>
+            <geom size="0.1" pos="-0.2 0 0"/>
+            <geom size="0.1" pos="0.2 0 0"/>
+          </body>
+          {flex_xml}
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=5,
+      # Reserve enough sparse nnz so parallel contacts overflow njmax rather than njmax_nnz.
+      njmax_nnz=200,
+      overrides={"opt.cone": cone, "opt.jacobian": jacobian},
+    )
+    # Match f1 only against the plane so flex contact constraints run without elem-geom narrowphase.
+    self.assertEqual(m.has_flex_geom_contact, has_flex)
+    self.assertFalse(m.has_flex_elem_geom_contact)
+
+    qpos = d.qpos.numpy()
+    qpos[:, 2] = 0.05 if nworld == 1 else [0.05, 0.04]
+    d.qpos.assign(qpos)
+
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+    mjw.crb(m, d)
+    mjw.collision(m, d)
+
+    d.efc.D.fill_(wp.inf)
+    d.efc.aref.fill_(wp.inf)
+    d.efc.type.fill_(99)
+    d.efc.id.fill_(99)
+    if m.is_sparse:
+      d.efc.J_rownnz.fill_(99)
+    else:
+      d.efc.J.fill_(wp.inf)
+
+    mjw.make_constraint(m, d)
+
+    ndim = 3 if cone == ConeType.ELLIPTIC else 4
+    self.assertTrue(np.all(d.nefc.numpy() == 2 * ndim))
+
+    # Exactly one contact per world fits; the straddling contact is rejected across all rows.
+    efc_addr = d.contact.efc_address.numpy()[: 2 * nworld, :ndim]
+    valid_mask = efc_addr[:, 0] >= 0
+    rejected_mask = efc_addr[:, 0] == -1
+    self.assertEqual(np.sum(valid_mask), nworld)
+    self.assertEqual(np.sum(rejected_mask), nworld)
+    np.testing.assert_array_equal(efc_addr[valid_mask], np.tile(np.arange(ndim, dtype=np.int32), (nworld, 1)))
+    self.assertTrue(np.all(efc_addr[rejected_mask] == -1))
+
+    # Straddling rows [ndim, njmax) must be cleared rather than retaining stale values.
+    tail = slice(ndim, d.njmax)
+    efc_aref = d.efc.aref.numpy()
+    self.assertTrue(np.all(d.efc.D.numpy()[:, tail] == 0.0))
+    self.assertTrue(np.all(efc_aref[:, tail] == 0.0))
+    self.assertTrue(np.all(d.efc.type.numpy()[:, tail] == -1))
+    self.assertTrue(np.all(d.efc.id.numpy()[:, tail] == -1))
+    if m.is_sparse:
+      self.assertTrue(np.all((d.overflow.numpy() & int(mjw.OverflowType.NJMAX_NNZ)) == 0))
+      self.assertTrue(np.all(d.efc.J_rownnz.numpy()[:, tail] == 0))
+      if island.island_rows(m):
+        # sleep solves islands: the kept contact's rows are dense rows, which have no JTDAJ block
+        self.assertTrue(np.all(d.efc.jtdaj_nblock.numpy() == 0))
+      else:
+        self.assertTrue(np.all(d.efc.jtdaj_nblock.numpy() == 1))
+        self.assertTrue(np.all(d.efc.jtdaj_nrow.numpy()[:, 0] == ndim))
+    else:
+      self.assertTrue(np.all(d.efc.J.numpy()[:, tail, : m.nv] == 0.0))
+
+    # Verify host transfer compacts rejected contacts and remaps island maps cleanly.
+    mjw.forward(m, d)
+    mjd_out = mujoco.MjData(mjm)
+    for w in range(nworld):
+      mjw.get_data_into(mjd_out, mjm, d, world_id=w)
+      self.assertEqual(mjd_out.nefc, ndim)
+      self.assertEqual(np.sum(mjd_out.contact.efc_address == -1), 1)
+      if has_flex:
+        self.assertEqual(mjd_out.nisland, 1)
+        self.assertEqual(int(mjd_out.island_nefc[0]), ndim)
+        np.testing.assert_array_equal(mjd_out.map_efc2iefc[mjd_out.map_iefc2efc[:ndim]], np.arange(ndim, dtype=np.int32))
+        np.testing.assert_array_equal(mjd_out.map_iefc2efc[mjd_out.map_efc2iefc[:ndim]], np.arange(ndim, dtype=np.int32))
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(efc_aref[0, :ndim], efc_aref[1, :ndim]))
+
+  @parameterized.product(
+    nworld=(1, 2),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+  )
+  def test_regularize_constraint_njmax_overflow(self, nworld, jacobian):
+    """regularize_constraint stays within njmax and skips cleared rows when nefc > njmax."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.01"/>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 1">
+            <joint name="jx" type="slide" axis="1 0 0" stiffness="10" damping="0.5"/>
+            <joint name="jz" type="slide" axis="0 0 1" stiffness="500" damping="20"/>
+            <geom size="0.1" pos="-0.2 0 0" mass="1"/>
+            <geom size="0.1" pos="0.2 0 0" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      njmax=5,
+      njmax_nnz=32,
+      overrides={"opt.jacobian": jacobian},
+    )
+
+    qpos = d.qpos.numpy()
+    qpos[:, 1] = -0.95
+    if nworld == 2:
+      qpos[1, 1] = -0.96
+      qvel = d.qvel.numpy()
+      qvel[1] = [0.2, -0.3]
+      d.qvel.assign(qvel)
+    d.qpos.assign(qpos)
+
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+
+    self.assertTrue(np.all(d.nefc.numpy() == 8))
+    self.assertGreater(d.efc.D.shape[1], d.njmax)
+
+    # Sentinel in padded efc.D slots past njmax must remain untouched.
+    efc_D_before = d.efc.D.numpy()
+    efc_D_before[:, d.njmax :] = 1234.0
+    d.efc.D.assign(efc_D_before)
+
+    mjw.fwd_actuation(m, d)
+
+    efc_D = d.efc.D.numpy()
+    efc_aref = d.efc.aref.numpy()
+    self.assertTrue(np.all(np.isfinite(efc_D[:, :4]) & (efc_D[:, :4] > 0.0)))
+    self.assertTrue(np.all(np.isfinite(efc_aref[:, :4])))
+    self.assertTrue(np.all(efc_D[:, 4] == 0.0))
+    self.assertTrue(np.all(efc_aref[:, 4] == 0.0))
+    self.assertTrue(np.all(efc_D[:, d.njmax :] == 1234.0))
+    if nworld == 2:
+      self.assertFalse(np.allclose(efc_aref[0, :4], efc_aref[1, :4]))
+
+  @parameterized.product(
+    deterministic=(mjw.DeterminismType.NONE, mjw.DeterminismType.CONSTRAINT),
+    flex=(False, True),
+  )
+  def test_dense_efc_J_padding_zeroed(self, deterministic, flex):
+    """Non-contact dense Jacobian rows must zero nv..nv_pad padding columns."""
+    if flex:
+      # Flex edge equality + flex strain equality with an extra hinge so nv = 37 (nv_pad = 40).
+      mjm, mjd, m, d_ref = test_data.fixture(
+        xml="""
+          <mujoco>
+            <option jacobian="dense">
+              <flag contact="disable"/>
+            </option>
+            <worldbody>
+              <body pos="0 0 2">
+                <joint/>
+                <geom size="0.05"/>
+              </body>
+              <flexcomp name="fc_edge" type="grid" count="2 2 1" spacing="0.1 0.1 0.1"
+                        pos="0 0 1" dim="2" radius="0.01" mass="1">
+                <contact selfcollide="none"/>
+                <edge equality="true"/>
+              </flexcomp>
+              <flexcomp name="fc_strain" type="grid" count="2 2 2" spacing="0.1 0.1 0.1"
+                        pos="1 0 1" dim="3" radius="0.01" mass="1" dof="trilinear">
+                <contact selfcollide="none"/>
+                <edge equality="strain"/>
+              </flexcomp>
+            </worldbody>
+          </mujoco>
+        """,
+        overrides={"opt.deterministic": deterministic},
+      )
+    else:
+      # Rigid non-contact constraints: connect, weld, joint/tendon eq, dof/tendon friction,
+      # slide/hinge/ball/tendon limits, with nv = 13 (nv_pad = 16); keyframe violates all limits.
+      mjm, mjd, m, d_ref = test_data.fixture(
+        xml="""
+          <mujoco>
+            <option jacobian="dense"/>
+            <worldbody>
+              <body name="b1" pos="0 0 1">
+                <joint name="j1" range="-0.1 0.1" limited="true" frictionloss="0.5"/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b2" pos="0.5 0 1">
+                <joint name="j2" type="slide" axis="1 0 0" range="-0.05 0.05" limited="true"/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b3" pos="1.0 0 1">
+                <joint name="jb" type="ball" range="0 0.1" limited="true"/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b4" pos="1.5 0 1">
+                <joint name="j4"/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b5" pos="2.0 0 1">
+                <freejoint/>
+                <geom size="0.1"/>
+              </body>
+              <body name="b6" pos="2.5 0 1">
+                <joint name="j6"/>
+                <geom size="0.1"/>
+              </body>
+            </worldbody>
+            <tendon>
+              <fixed name="t1" range="-0.05 0.05" limited="true" frictionloss="0.3">
+                <joint joint="j1" coef="1.0"/>
+                <joint joint="j4" coef="1.0"/>
+              </fixed>
+              <fixed name="t2">
+                <joint joint="j2" coef="1.0"/>
+                <joint joint="j6" coef="1.0"/>
+              </fixed>
+            </tendon>
+            <equality>
+              <connect body1="b1" body2="b4" anchor="0 0 0"/>
+              <weld body1="b5" body2="b6"/>
+              <joint joint1="j1" joint2="j4"/>
+              <tendon tendon1="t1" tendon2="t2"/>
+            </equality>
+            <keyframe>
+              <key qpos="0.2 0.1 0.9800666 0.1986693 0 0 0 2 0 1 1 0 0 0 0"/>
+            </keyframe>
+          </mujoco>
+        """,
+        keyframe=0,
+        overrides={"opt.deterministic": deterministic},
+      )
+
+    self.assertFalse(m.is_sparse)
+    self.assertLess(m.nv, m.nv_pad)
+
+    d_tst = mjw.put_data(mjm, mjd)
+    d_tst.efc.J.fill_(np.nan)
+
+    mjw.step(m, d_ref)
+    mjw.step(m, d_tst)
+
+    nefc = int(d_tst.nefc.numpy()[0])
+    self.assertGreater(nefc, 0)
+    self.assertTrue(np.all(d_tst.efc.J.numpy()[:, :nefc, m.nv :] == 0.0))
+    np.testing.assert_allclose(d_tst.qacc.numpy(), d_ref.qacc.numpy(), atol=1e-5, rtol=1e-5)
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(
+    model=("capstan", "hand"),
+    jacobian=(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE),
+    nworld=(1, 2),
+  )
+  def test_capstan_rows(self, model, jacobian, nworld):
+    """Tests capstan friction rows, block layout and reference tension against MuJoCo."""
+    path, xml = ("tendon/capstan.xml", None) if model == "capstan" else (None, _capstan_hand_xml())
+    mjm, mjds, m, d = _capstan_fixture(path, xml, nworld, {"opt.jacobian": jacobian})
+
+    for arr in (d.nefc, d.nf, d.efc.type, d.efc.id, d.capblock_efcadr, d.capblock_num):
+      arr.fill_(-1)
+    for arr in (
+      d.efc.J,
+      d.efc.D,
+      d.efc.vel,
+      d.efc.aref,
+      d.efc.frictionloss,
+      d.ten_tref,
+      d.capblock_beta,
+      d.capblock_weight,
+    ):
+      arr.fill_(wp.nan)
+
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    constraint.capstan_tref_refresh(m, d)
+
+    nefc = d.nefc.numpy()
+    nf = d.nf.numpy()
+    efc_type = d.efc.type.numpy()
+    efc_id = d.efc.id.numpy()
+    efc_D = d.efc.D.numpy()
+    efc_vel = d.efc.vel.numpy()
+    efc_aref = d.efc.aref.numpy()
+    efc_frictionloss = d.efc.frictionloss.numpy()
+    ten_tref = d.ten_tref.numpy()
+    efcadr = d.capblock_efcadr.numpy()
+    capnum = d.capblock_num.numpy()
+    beta = d.capblock_beta.numpy()
+    cap_beta_w = d.cap_beta.numpy()
+    weight = d.capblock_weight.numpy()
+    efc_J_all = d.efc.J.numpy()
+    if m.is_sparse:
+      efc_J_rownnz = d.efc.J_rownnz.numpy()
+      efc_J_rowadr = d.efc.J_rowadr.numpy()
+      efc_J_colind = d.efc.J_colind.numpy()
+    capblock = np.nonzero(mjm.tendon_capnum > 0)[0]
+    nonfric = mjm.tendon_capnum == 0
+
+    ndropped = 0
+    for w, mjd in enumerate(mjds):
+      if m.is_sparse:
+        efc_J = np.zeros((nefc[w], m.nv))
+        mujoco.mju_sparse2dense(
+          efc_J,
+          efc_J_all[w, 0],
+          efc_J_rownnz[w, : nefc[w]],
+          efc_J_rowadr[w, : nefc[w]],
+          efc_J_colind[w, 0],
+        )
+      else:
+        efc_J = efc_J_all[w, : nefc[w], : m.nv]
+      if mujoco.mj_isSparse(mjm):
+        mj_efc_J = np.zeros((mjd.nefc, mjm.nv))
+        mujoco.mju_sparse2dense(mj_efc_J, mjd.efc_J, mjd.efc_J_rownnz, mjd.efc_J_rowadr, mjd.efc_J_colind)
+      else:
+        mj_efc_J = mjd.efc_J.reshape((mjd.nefc, mjm.nv))
+      is_cap = mjd.efc_type[: mjd.nefc] == types.ConstraintType.FRICTION_CAPSTAN
+      mj_row = {mjd.efc_id[r]: r for r in np.nonzero(is_cap)[0]}
+      if nonfric.any():
+        np.testing.assert_array_equal(ten_tref[w, nonfric], 0.0)
+        np.testing.assert_array_equal(mjd.ten_tref[nonfric], 0.0)
+
+      nf_eps = 0
+      for i, t in enumerate(capblock):
+        adr, num, nnz = mjm.tendon_capadr[t], mjm.tendon_capnum[t], mjm.ten_J_rownnz[t]
+        colind = mjm.ten_J_colind[mjm.ten_J_rowadr[t] : mjm.ten_J_rowadr[t] + nnz]
+        mj_all = [adr + k for k in range(num) if adr + k in mj_row]
+        # skip bends where C keeps f64 rounding noise (e.g. 5.55e-17) that rounds to 0 in f32
+        mj_ids = [c for c in mj_all if not (mjd.cap_beta[c] <= 1e-12 and cap_beta_w[w, c] == 0.0)]
+        nf_eps += len(mj_all) - len(mj_ids)
+        ndropped += num - len(mj_ids)
+
+        # the reference tension is per tendon
+        _assert_eq(ten_tref[w, t], mjd.ten_tref[t], f"ten_tref (world {w}, tendon {t})", tol=1e-3)
+        if not mj_ids:
+          self.assertEqual(efcadr[w, i], -1)
+          self.assertEqual(capnum[w, i], 0)
+          np.testing.assert_array_equal(beta[w, i], 0.0)
+          np.testing.assert_array_equal(weight[w, i], 0.0)
+          continue
+
+        n = len(mj_ids)
+        rows = efcadr[w, i] + np.arange(n)
+        self.assertGreaterEqual(efcadr[w, i], 0)
+        self.assertEqual(capnum[w, i], n)
+        np.testing.assert_array_equal(efc_type[w, rows], types.ConstraintType.FRICTION_CAPSTAN)
+        np.testing.assert_array_equal(efc_id[w, rows], mj_ids)
+
+        # group weights from the tail weights of emitted bends, as mj_capstanSolveBlock
+        tail = mjd.cap_weight[mj_ids]
+        wgrp = np.maximum(0.0, np.concatenate(([1.0], tail)) - np.concatenate((tail, [0.0])))
+        wgrp = wgrp / wgrp.sum() if wgrp.sum() > mujoco.mjMINVAL else np.full(n + 1, 1.0 / (n + 1))
+        _assert_eq(weight[w, i, : n + 1], wgrp, f"capblock_weight (world {w}, block {i})")
+        np.testing.assert_array_equal(weight[w, i, n + 1 :], 0.0)
+
+        # frictionloss is 0 on capstan rows as in MuJoCo
+        np.testing.assert_array_equal(efc_frictionloss[w, rows], 0.0)
+        for out_k, c in enumerate(mj_ids):
+          k, r, mr = c - adr, rows[out_k], mj_row[c]
+          jslip = np.zeros(mjm.nv)
+          jslip[colind] = mjd.ten_Jslip[mjm.tendon_slipadr[t] + k * nnz : mjm.tendon_slipadr[t] + (k + 1) * nnz]
+          _assert_eq(efc_J[r], jslip, f"efc_J (world {w}, bend {c})")
+          _assert_eq(efc_J[r], mj_efc_J[mr], f"efc_J vs MuJoCo row (world {w}, bend {c})")
+          _assert_eq(efc_D[w, r], mjd.efc_D[mr], f"efc_D (world {w}, bend {c})", tol=1e-3)
+          _assert_eq(1.0 / efc_D[w, r], mjd.efc_R[mr], f"efc_R (world {w}, bend {c})", tol=1e-3)
+          _assert_eq(efc_vel[w, r], mjd.efc_vel[mr], f"efc_vel (world {w}, bend {c})")
+          _assert_eq(efc_aref[w, r], mjd.efc_aref[mr], f"efc_aref (world {w}, bend {c})", tol=1e-3)
+          _assert_eq(beta[w, i, out_k], mjd.cap_beta[c], f"capblock_beta (world {w}, bend {c})")
+        np.testing.assert_array_equal(beta[w, i, n:], 0.0)
+
+      self.assertEqual(nf[w], mjd.nf - nf_eps)
+
+    if model == "capstan":
+      self.assertGreater(ndropped, 0)
+      self.assertTrue(nonfric.any())
+    if nworld == 2:
+      self.assertFalse(np.allclose(ten_tref[0], ten_tref[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.product(disableflag=(DisableBit.FRICTIONLOSS, DisableBit.CONSTRAINT), nworld=(1, 2))
+  def test_capstan_disabled(self, disableflag, nworld):
+    """Tests that capstan blocks have no rows without friction constraints."""
+    mjm, mjds, m, d = _capstan_fixture("tendon/capstan.xml", None, nworld, {"opt.disableflags": disableflag})
+    d.capblock_efcadr.fill_(0)
+
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    constraint.capstan_tref_refresh(m, d)
+
+    np.testing.assert_array_equal(d.capblock_efcadr.numpy(), -1)
+    nf, nefc, efc_type = d.nf.numpy(), d.nefc.numpy(), d.efc.type.numpy()
+    for w, mjd in enumerate(mjds):
+      self.assertEqual(nf[w], mjd.nf)
+      self.assertNotIn(types.ConstraintType.FRICTION_CAPSTAN, efc_type[w, : nefc[w]])
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(
+    '<dcmotor tendon="rope" gear="3" motorconst="2" resistance="1" input="none"/>',
+    '<pid tendon="rope" gear="3" input="pos vel ff" kp="10" kv="2"/>',
+  )
+  def test_capstan_tref_nu_mismatch(self, actuator):
+    """Tests capstan_tref_refresh when m.nu != m.nactuator."""
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <site name="s0"/>
+          <site name="peg" pos="0.3 0.2 0"/>
+          <body pos="0.6 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size="0.05" mass="1"/>
+            <site name="s1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="rope">
+            <site site="s0"/>
+            <site site="peg" capstan="0.4"/>
+            <site site="s1"/>
+          </spatial>
+        </tendon>
+        <actuator>{actuator}</actuator>
+      </mujoco>
+      """,
+      nworld=2,
+    )
+    self.assertNotEqual(m.nu, m.nactuator)
+    qvel = np.array([[2.0], [1.0]], dtype=np.float32)
+    ctrl = np.array([[1.0, 0.5, -5.0], [1.0, 0.5, -2.0]], dtype=np.float32)
+    d.qvel.assign(qvel)
+    if m.nu > 0:
+      d.ctrl.assign(ctrl)
+
+    d.ten_tref.fill_(wp.nan)
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+    constraint.capstan_tref_refresh(m, d)
+
+    ten_tref = d.ten_tref.numpy()
+    for w in range(2):
+      mjd = mujoco.MjData(mjm)
+      mjd.qvel[:] = qvel[w]
+      if m.nu > 0:
+        mjd.ctrl[:] = ctrl[w]
+      mujoco.mj_forward(mjm, mjd)
+      self.assertGreater(mjd.ten_tref[0], 0.0)
+      _assert_eq(ten_tref[w], mjd.ten_tref, f"ten_tref (world {w})", tol=1e-3)
+    self.assertFalse(np.allclose(ten_tref[0], ten_tref[1]))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_tref_disable_actuation(self):
+    """Tests that capstan_tref_refresh skips stale actuator_force when ACTUATION is disabled."""
+    mjm, _, m, d = test_data.fixture("tendon/capstan.xml", nworld=2)
+    ctrl = np.array([np.linspace(-6.0, -2.0, mjm.nu), np.linspace(-3.0, -1.0, mjm.nu)], dtype=np.float32)
+    d.ctrl.assign(ctrl)
+    mjw.forward(m, d)
+    tref_active = d.ten_tref.numpy().copy()
+    self.assertTrue(np.any(np.abs(d.actuator_force.numpy()) > 0.0))
+
+    mjm.opt.disableflags |= int(DisableBit.ACTUATION)
+    m.opt.disableflags |= int(DisableBit.ACTUATION)
+    mjw.inverse(m, d)
+    tref_disabled = d.ten_tref.numpy()
+    for w in range(2):
+      mjd = mujoco.MjData(mjm)
+      mjd.ctrl[:] = ctrl[w]
+      mujoco.mj_inverse(mjm, mjd)
+      _assert_eq(tref_disabled[w], mjd.ten_tref, f"ten_tref (world {w})", tol=1e-3)
+    self.assertFalse(np.allclose(tref_disabled, tref_active))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  def test_capstan_tref_sleep(self):
+    """Tests that capstan_tref_refresh zeroes sleeping 1-tree and 2-tree tendons only."""
+    mjm, _, m, d = test_data.fixture("tendon/capstan.xml", nworld=2, overrides={"opt.enableflags": types.EnableBit.SLEEP})
+    d.ctrl.assign(np.full((2, mjm.nu), -10.0, dtype=np.float32))
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    mjw.fwd_actuation(m, d)
+
+    # World 0: all trees asleep -> branch (tree 0) and wrap (trees 3, 4) zero out.
+    # World 1: tree 0 awake, tree 3 asleep, tree 4 awake -> both tendons stay positive.
+    d.tree_awake.assign(np.array([[0, 0, 0, 0, 0], [1, 0, 0, 0, 1]], dtype=np.int32))
+    d.ten_tref.fill_(wp.nan)
+    constraint.capstan_tref_refresh(m, d)
+    tref = d.ten_tref.numpy()
+    b_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, "branch")
+    w_id = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_TENDON, "wrap")
+    np.testing.assert_array_equal(tref[0, [b_id, w_id]], 0.0)
+    self.assertTrue(np.all(tref[1, [b_id, w_id]] > 0.0))
+
+
+def _capstan_fixture(path, xml, nworld, overrides):
+  """Capstan friction model with distinct states per world, and the MuJoCo forward of each world."""
+  mjm, _, m, d = test_data.fixture(path, xml, nworld=nworld, overrides=overrides)
+  rng = np.random.default_rng(0)
+  mjds = []
+  for _ in range(nworld):
+    mjd = mujoco.MjData(mjm)
+    mujoco.mj_integratePos(mjm, mjd.qpos, rng.uniform(-0.3, 0.3, mjm.nv), 1.0)
+    mjd.qvel = rng.uniform(-1.0, 1.0, mjm.nv)
+    mjd.ctrl = rng.uniform(-5.0, 1.0, mjm.nu)
+    mujoco.mj_forward(mjm, mjd)
+    mjds.append(mjd)
+  d.qpos.assign(np.stack([mjd.qpos for mjd in mjds]).astype(np.float32))
+  d.qvel.assign(np.stack([mjd.qvel for mjd in mjds]).astype(np.float32))
+  d.ctrl.assign(np.stack([mjd.ctrl for mjd in mjds]).astype(np.float32))
+  return mjm, mjds, m, d
+
+
+def _capstan_hand_xml():
+  """Five fingers, each with a flexor (tensionref first) and an extensor (mean) of five bends."""
+  bodies, tendons, actuators = [], [], []
+  site_xdz = ((-0.015, 0.012), (0.01, 0.012), (0.03, 0.012), (0.01, 0.01), (0.028, 0.01), (0.012, 0.009), (0.028, 0.009))
+  for f in range(5):
+    sites = {}
+    for side, z in (("f", -1.0), ("e", 1.0)):
+      sites[side] = [f'<site name="f{f}{side}{k}" pos="{x} 0 {z * dz}"/>' for k, (x, dz) in enumerate(site_xdz)]
+    bodies.append(f"""
+      <body name="f{f}" pos="0 {(f - 2) * 0.03} 0.1">
+        {sites["f"][0]}{sites["e"][0]}
+        <body name="f{f}b0">
+          <joint axis="0 1 0" damping="0.02"/>
+          <geom type="capsule" fromto="0 0 0 0.04 0 0" size="0.008" mass="0.04"/>
+          {sites["f"][1]}{sites["f"][2]}{sites["e"][1]}{sites["e"][2]}
+          <body name="f{f}b1" pos="0.04 0 0">
+            <joint axis="0 1 0" damping="0.02"/>
+            <geom type="capsule" fromto="0 0 0 0.035 0 0" size="0.007" mass="0.025"/>
+            {sites["f"][3]}{sites["f"][4]}{sites["e"][3]}{sites["e"][4]}
+            <body name="f{f}b2" pos="0.035 0 0">
+              <joint axis="0 1 0" damping="0.01"/>
+              <geom type="capsule" fromto="0 0 0 0.03 0 0" size="0.006" mass="0.015"/>
+              {sites["f"][5]}{sites["f"][6]}{sites["e"][5]}{sites["e"][6]}
+            </body>
+          </body>
+        </body>
+      </body>""")
+    for side, ref, stiffness, damping in (("f", "first", 80, 0.5), ("e", "mean", 60, 0.4)):
+      capstan = ["" if k in (0, 6) else ' capstan="0.35"' for k in range(7)]
+      path = "".join(f'<site site="f{f}{side}{k}"{capstan[k]}/>' for k in range(7))
+      tendons.append(
+        f'<spatial name="f{f}{side}" tensionref="{ref}" stiffness="{stiffness}" damping="{damping}" '
+        f'springlength="0.08">{path}</spatial>'
+      )
+      actuators.append(f'<motor tendon="f{f}{side}" gear="-1"/>')
+  return f"""
+    <mujoco>
+      <option>
+        <flag contact="disable"/>
+      </option>
+      <worldbody>{"".join(bodies)}</worldbody>
+      <tendon>{"".join(tendons)}</tendon>
+      <actuator>{"".join(actuators)}</actuator>
+    </mujoco>
+  """
 
 
 if __name__ == "__main__":

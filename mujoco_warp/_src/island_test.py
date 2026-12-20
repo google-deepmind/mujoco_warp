@@ -23,8 +23,16 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
 from mujoco_warp import test_data
+from mujoco_warp._src import constraint
+from mujoco_warp._src import forward
 from mujoco_warp._src import island
+from mujoco_warp._src import sleep
 from mujoco_warp._src import types
+
+
+def _fwd_position(m, d):
+  """fwd_position with rows in world order, so that island() discovers the islands from them."""
+  forward.fwd_position_rows(m, d, True, False)
 
 
 class IslandDiscoveryTopologyTest(absltest.TestCase):
@@ -40,7 +48,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       xml=f"<mujoco><worldbody>{bodies}</worldbody><equality>{welds}</equality></mujoco>",
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -68,7 +76,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -93,7 +101,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -115,7 +123,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -136,7 +144,7 @@ class IslandDiscoveryTopologyTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -165,7 +173,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           """,
           nworld=2,
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -191,7 +199,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           nworld=2,
           overrides={"opt.jacobian": jac},
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -216,7 +224,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -240,7 +248,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     d.qpos.fill_(2.0)
     mjd.qpos[:] = 2.0
     mujoco.mj_forward(mjm, mjd)
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -248,6 +256,236 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
 
     np.testing.assert_array_equal(d.nisland.numpy(), np.full(d.nworld, mjd.nisland, dtype=np.int32))
     np.testing.assert_array_equal(d.tree_island.numpy(), np.tile(mjd.tree_island[: mjm.ntree], (d.nworld, 1)))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
+  def test_capstan_friction_islands(self, jacobian):
+    """Multi-tree capstan tendon unions awake trees.
+
+    Maps zero-slip rows and updates island_nf/map_efc2iefc.
+    """
+
+    def make_xml(second_bend=False):
+      s3 = '<site name="s3" pos=".1 0 .1"/>' if second_bend else ""
+      extra_body = (
+        "" if second_bend else '<body pos="1 0 0"><joint axis="0 1 0" frictionloss=".5"/><geom size=".05" mass=".2"/></body>'
+      )
+      bends = '<site site="s2" capstan="0.4"/><site site="s3"/>' if second_bend else '<site site="s2"/>'
+      return f"""
+      <mujoco>
+        <option>
+          <flag sleep="enable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint axis="0 1 0"/>
+            <geom size=".05" mass=".2"/>
+            <site name="s0" pos="0 0 .1"/>
+          </body>
+          <site name="s1" pos=".2 0 0"/>
+          <body pos=".4 0 0">
+            <joint axis="0 1 0" range="-.1 .1"/>
+            <geom size=".05" mass=".2"/>
+            <site name="s2" pos="0 0 .1"/>
+            {s3}
+          </body>
+          {extra_body}
+        </worldbody>
+        <tendon>
+          <spatial tensionref="first" stiffness="50" springlength="0 .1">
+            <site site="s0"/>
+            <site site="s1" capstan="0.4"/>
+            {bends}
+          </spatial>
+        </tendon>
+      </mujoco>
+      """
+
+    def run_islands(m, d):
+      for arr in (d.nisland, d.tree_island, d.efc.island):
+        arr.fill_(-1)
+      island.island(m, d)
+      island.compute_island_mapping(m, d)
+
+    # Under tensionref="first", bend 0's slip row is zero on tree 0 (j0) and nonzero on tree 1 (j1),
+    # yet both trees union into island 0; tree 2 stays in island 1.
+    mjm, mjd, m, d = test_data.fixture(xml=make_xml(False), nworld=1, overrides={"opt.jacobian": jacobian})
+    qpos = np.array([0.0, 0.5, 0.0], dtype=np.float32)
+    d.qpos.assign(qpos[None])
+    mjd.qpos[:] = qpos
+    mujoco.mj_forward(mjm, mjd)
+    mjwarp.fwd_position(m, d)
+    run_islands(m, d)
+
+    self.assertEqual(float(d.ten_Jslip.numpy()[0, 0]), 0.0)
+    self.assertNotEqual(float(d.ten_Jslip.numpy()[0, 1]), 0.0)
+    nefc = int(d.nefc.numpy()[0])
+    self.assertEqual((nefc, int(d.nisland.numpy()[0])), (mjd.nefc, 2))
+    np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
+    np.testing.assert_array_equal(d.dof_island.numpy()[0], mjd.dof_island[: mjm.nv])
+    np.testing.assert_array_equal(d.island_ne.numpy()[0, :2], mjd.island_ne[:2])
+    np.testing.assert_array_equal(d.island_nf.numpy()[0, :2], mjd.island_nf[:2])
+    np.testing.assert_array_equal(d.island_nefc.numpy()[0, :2], mjd.island_nefc[:2])
+    np.testing.assert_array_equal(d.efc.island.numpy()[0, :nefc], mjd.efc_island[:nefc])
+
+    cap_rows = np.nonzero(d.efc.type.numpy()[0, :nefc] == int(types.ConstraintType.FRICTION_CAPSTAN))[0]
+    self.assertEqual(cap_rows.size, 1)
+    isl = int(d.efc.island.numpy()[0, cap_rows[0]])
+    fadr = int(d.island_iefcadr.numpy()[0, isl] + d.island_ne.numpy()[0, isl])
+    oadr = fadr + int(d.island_nf.numpy()[0, isl])
+    map_e2i = d.map_efc2iefc.numpy()[0, :nefc]
+    self.assertTrue(fadr <= int(map_e2i[cap_rows[0]]) < oadr)
+    np.testing.assert_array_equal(d.map_iefc2efc.numpy()[0, :nefc][map_e2i], np.arange(nefc, dtype=np.int32))
+    np.testing.assert_array_equal(map_e2i, mjd.map_efc2iefc[:nefc])
+
+    # Retained zero-slip bend (s2->s3 on same body): world 0 all awake, world 1 all asleep,
+    # world 2 mixed.
+    mjm2, _, m2, d2 = test_data.fixture(xml=make_xml(True), nworld=3, overrides={"opt.jacobian": jacobian})
+    m2.tree_sleep_policy.fill_(int(types.SleepPolicy.AUTO_ALLOWED))
+    d2.qpos.assign(np.array([[0.0, 0.5], [0.0, 0.0], [0.0, 0.5]], dtype=np.float32))
+    d2.tree_asleep.assign(np.array([[sleep.K_AWAKE_VAL, sleep.K_AWAKE_VAL], [0, 0], [0, sleep.K_AWAKE_VAL]], dtype=np.int32))
+    sleep.update_sleep(m2, d2)
+    mjwarp.kinematics(m2, d2)
+    mjwarp.com_pos(m2, d2)
+    mjwarp.tendon(m2, d2)
+    mjwarp.make_constraint(m2, d2)
+    run_islands(m2, d2)
+
+    nnz = int(mjm2.ten_J_rownnz[0])
+    self.assertTrue(np.all(d2.ten_Jslip.numpy()[0, nnz : 2 * nnz] == 0.0))
+    nefc2 = d2.nefc.numpy()
+    efc_isl2 = d2.efc.island.numpy()
+    np.testing.assert_array_equal(d2.nisland.numpy(), [1, 0, 1])
+    np.testing.assert_array_equal(d2.tree_island.numpy(), [[0, 0], [-1, -1], [-1, 0]])
+    for w in (0, 2):
+      n = int(nefc2[w])
+      self.assertEqual((int(d2.island_nf.numpy()[w, 0]), int(d2.island_nefc.numpy()[w, 0])), (2, n))
+      np.testing.assert_array_equal(efc_isl2[w, :n], 0)
+    np.testing.assert_array_equal(efc_isl2[1, : int(nefc2[1])], -1)
+    cap0 = np.nonzero(d2.efc.type.numpy()[0, : int(nefc2[0])] == int(types.ConstraintType.FRICTION_CAPSTAN))[0]
+    self.assertEqual(set(d2.map_efc2iefc.numpy()[0, cap0].tolist()), {0, 1})
+    if jacobian == mujoco.mjtJacobian.mjJAC_DENSE:
+      self.assertTrue(np.all(d2.efc.J.numpy()[0, int(cap0[1]), : mjm2.nv] == 0.0))
+
+  # TODO(team): remove version check once mujoco >= 4.1.1 is required.
+  @absltest.skipIf(not hasattr(mujoco.MjModel, "ncap"), "capstan friction requires mujoco>=4.1.1")
+  @parameterized.parameters(mujoco.mjtJacobian.mjJAC_DENSE, mujoco.mjtJacobian.mjJAC_SPARSE)
+  def test_capstan_inactive_bend_no_merge(self, jacobian):
+    """Inactive capstan rows (cap_beta == 0 or zero ten_Jslip) do not merge trees."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0" limited="true" range="-.1 .1"/>
+            <geom size=".05" mass=".2"/>
+            <site name="s0"/>
+          </body>
+          <site name="s1" pos=".5 0 0"/>
+          <body pos="1 0 0">
+            <joint type="slide" axis="1 0 0" limited="true" range="-.1 .1"/>
+            <geom size=".05" mass=".2"/>
+            <site name="s2"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial tensionref="first" stiffness="50" springlength="0 .1">
+            <site site="s0"/>
+            <site site="s1" capstan="0.4"/>
+            <site site="s2"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=1,
+      overrides={"opt.jacobian": jacobian},
+    )
+    # Neither joint hits limit -> no island; both hit limits -> two separate islands.
+    for q, exp_nisland in (([0.0, 0.0], 0), ([0.2, 0.2], 2)):
+      q_arr = np.array(q, dtype=np.float32)
+      d.qpos.assign(q_arr[None])
+      mjd.qpos[:] = q_arr
+      mujoco.mj_forward(mjm, mjd)
+      mjwarp.fwd_position(m, d)
+      # fwd_position skips island discovery when all trees are AUTO_NEVER.
+      island.island(m, d)
+      if exp_nisland:
+        island.compute_island_mapping(m, d)
+      self.assertEqual(float(d.cap_beta.numpy()[0, 0]), 0.0)
+      self.assertEqual((int(d.nisland.numpy()[0]), mjd.nisland), (exp_nisland, exp_nisland))
+      np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
+    np.testing.assert_array_equal(d.island_nf.numpy()[0, :2], mjd.island_nf[:2])
+    np.testing.assert_array_equal(d.island_nefc.numpy()[0, :2], mjd.island_nefc[:2])
+    cap_row = np.nonzero(d.efc.type.numpy()[0, : int(d.nefc.numpy()[0])] == int(types.ConstraintType.FRICTION_CAPSTAN))[0]
+    self.assertEqual(cap_row.size, 0)
+
+    # Bend 0 inactive (straight), bend 1 active (90 deg) -> merges;
+    # both C and Warp omit bend 0 (island_nf == 1).
+    mjm2, mjd2, m2, d2 = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable" contact="disable"/>
+        </option>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05" mass=".2"/>
+            <site name="s0"/>
+          </body>
+          <site name="s1" pos=".2 0 0"/>
+          <site name="s2" pos=".4 0 0"/>
+          <body pos=".4 0 .2">
+            <joint type="slide" axis="0 0 1"/>
+            <geom size=".05" mass=".2"/>
+            <site name="s3"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial tensionref="first" stiffness="50" springlength="0 .1">
+            <site site="s0"/>
+            <site site="s1" capstan="0.4"/>
+            <site site="s2" capstan="0.4"/>
+            <site site="s3"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=1,
+      overrides={"opt.jacobian": jacobian},
+    )
+    mujoco.mj_forward(mjm2, mjd2)
+    mjwarp.fwd_position(m2, d2)
+    # fwd_position skips island discovery when all trees are AUTO_NEVER.
+    island.island(m2, d2)
+    island.compute_island_mapping(m2, d2)
+    self.assertEqual(float(d2.cap_beta.numpy()[0, 0]), 0.0)
+    self.assertGreater(float(d2.cap_beta.numpy()[0, 1]), 0.0)
+    self.assertEqual(int(d2.nisland.numpy()[0]), mjd2.nisland)
+    np.testing.assert_array_equal(d2.tree_island.numpy()[0], mjd2.tree_island[: mjm2.ntree])
+    self.assertEqual((int(mjd2.island_nf[0]), int(d2.island_nf.numpy()[0, 0])), (1, 1))
+    self.assertEqual(int(d2.capblock_num.numpy()[0, 0]), 1)
+    self.assertEqual(int(d2.efc.island.numpy()[0, 0]), int(mjd2.efc_island[0]))
+
+    # Positive cap_beta with zero ten_Jslip -> still inactive, does not merge trees.
+    mjd.cap_beta[0] = 0.5
+    mjd.ten_Jslip[:] = 0.0
+    mujoco.mj_makeConstraint(mjm, mjd)
+    mujoco.mj_island(mjm, mjd)
+    d.cap_beta.assign(np.array([[0.5]], dtype=np.float32))
+    d.ten_Jslip.zero_()
+    d.nisland.fill_(-1)
+    d.tree_island.fill_(-1)
+    island.island(m, d)
+    island.compute_island_mapping(m, d)
+    self.assertEqual(int(d.nisland.numpy()[0]), mjd.nisland)
+    np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
+    np.testing.assert_array_equal(d.island_nf.numpy()[0, :2], mjd.island_nf[:2])
+    np.testing.assert_array_equal(d.island_nefc.numpy()[0, :2], mjd.island_nefc[:2])
 
   def test_contacts_pyramidal_and_elliptic(self):
     """Colliding geoms activate both trees under pyramidal and elliptic cones."""
@@ -265,7 +503,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           """,
           nworld=2,
         )
-        mjwarp.fwd_position(m, d)
+        _fwd_position(m, d)
 
         d.nisland.fill_(-1)
         d.tree_island.fill_(-1)
@@ -289,7 +527,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -350,7 +588,10 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
         with self.subTest(model=name, jacobian=int(jac)):
           mjm, mjd, m, d = test_data.fixture(xml=xml, overrides={"opt.jacobian": jac})
           self.assertGreater(mjd.ncon, 0)
-          mjwarp.fwd_position(m, d)
+          # Reuse fixture-populated contacts to avoid compiling flex-geom narrowphase.
+          mjwarp.kinematics(m, d)
+          mjwarp.com_pos(m, d)
+          constraint.make_constraint_rows(m, d, False)
 
           d.nisland.fill_(-1)
           d.tree_island.fill_(-1)
@@ -411,7 +652,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
     qpos[1, 2] = 1.0
     qpos[1, 9] = 1.0
     d.qpos.assign(qpos)
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -501,7 +742,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
         nworld=nworld,
       )
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
     tree_awake = np.zeros((nworld, 3), dtype=np.int32)
     tree_awake[0] = [0, 1, 1]
     if nworld == 2:
@@ -697,7 +938,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       mujoco.mj_forward(mjm, mjd1)
       mjds.append(mjd1)
 
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -714,8 +955,8 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       self.assertFalse(np.array_equal(d.nisland.numpy()[0], d.nisland.numpy()[1]))
 
   @parameterized.parameters(1, 2)
-  def test_discrete_flex_and_passive_contact_islands(self, nworld):
-    """Tests multi-tree flex and passive flex contact island unioning under discrete integrator."""
+  def test_discrete_flex_islands(self, nworld):
+    """Tests multi-tree flex island unioning under discrete integrator."""
     mjm, mjd, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -730,7 +971,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
           </body>
           <flexcomp name="cloth" count="2 2 1" spacing="0.06 0.06 0.06" pos="-0.03 -0.03 0.17"
                     radius="0.02" mass="0.2">
-            <contact selfcollide="none" passive="true" contype="2" conaffinity="2"/>
+            <contact selfcollide="none" contype="2" conaffinity="2"/>
             <elasticity young="500" poisson="0.3" thickness="0.01" elastic2d="stretch" damping="0.01"/>
           </flexcomp>
         </worldbody>
@@ -747,9 +988,16 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
       qpos[1, 2] = 2.0
       d.qpos.assign(qpos)
       mjd1.qpos[:] = qpos[1]
+      mujoco.mj_forward(mjm, mjd1)
+      self.assertEqual(mjd1.ncon, 0)
+      # Keep only world 0's fixture-populated contacts (stored in [0, mjd.ncon)).
+      d.nacon.assign([mjd.ncon])
       mjds.append(mjd1)
 
-    mjwarp.fwd_position(m, d)
+    mjwarp.kinematics(m, d)
+    mjwarp.com_pos(m, d)
+    mjwarp.flex(m, d)
+    constraint.make_constraint_rows(m, d, False)
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
     d.efc.island.fill_(-1)
@@ -758,7 +1006,7 @@ class IslandDiscoveryConstraintsTest(parameterized.TestCase):
 
     nisland = d.nisland.numpy()
     tree_island = d.tree_island.numpy()
-    # World 0: floor EFC + box-cloth passive contact merge all 5 trees into 1 island
+    # World 0: floor EFC + box-cloth contact merge all 5 trees into 1 island
     self.assertEqual(int(nisland[0]), 1)
     np.testing.assert_array_equal(tree_island[0], np.zeros(mjm.ntree, dtype=np.int32))
     if nworld == 2:
@@ -790,7 +1038,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     nefc = d.nefc.numpy()
     nefc[1] = 0
@@ -818,7 +1066,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     with wp.ScopedCapture() as capture:
       island.island(m, d)
@@ -850,7 +1098,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
       """,
       nworld=2,
     )
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     d.nisland.fill_(-1)
     d.tree_island.fill_(-1)
@@ -870,7 +1118,7 @@ class IslandDiscoveryExecutionTest(absltest.TestCase):
 
   def test_island_dsu_module_is_unique(self):
     """Ensure _island_dsu does not trigger shared module recompilation."""
-    self.assertNotEqual(island._island_dsu.module, island._finalize_dsu.module)
+    self.assertNotEqual(island._island_dsu(False).module, island._finalize_dsu(False).module)
 
 
 class IslandMappingTest(absltest.TestCase):
@@ -892,7 +1140,7 @@ class IslandMappingTest(absltest.TestCase):
       nworld=4,
     )
     m.opt.disableflags &= ~types.DisableBit.ISLAND
-    mjwarp.fwd_position(m, d)
+    _fwd_position(m, d)
 
     # Poison all destination fields before computing mapping
     d.dof_island.fill_(-1)
@@ -919,6 +1167,49 @@ class IslandMappingTest(absltest.TestCase):
       ("map_iefc2efc", d.map_iefc2efc.numpy()[:, : mjd.nefc], mjd.map_iefc2efc[: mjd.nefc]),
     ):
       np.testing.assert_array_equal(got, np.tile(want, (d.nworld, 1)), err_msg=name)
+
+  def test_skip_discovery_when_no_tree_can_sleep(self):
+    """Worlds where no awake tree can sleep skip island discovery while AUTO worlds still run."""
+    xml = """
+      <mujoco>
+        <option>
+          <flag sleep="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="5 5 0.1"/>
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+          <body pos="1 0 0.09">
+            <freejoint/>
+            <geom size="0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+    """
+    mjm, mjd, m, d = test_data.fixture(xml=xml, nworld=2)
+    # World 0: both trees AUTO (can sleep); World 1: both trees AUTO_NEVER (cannot sleep).
+    policy = np.array(
+      [
+        [int(mjwarp.SleepPolicy.AUTO), int(mjwarp.SleepPolicy.AUTO)],
+        [int(mjwarp.SleepPolicy.AUTO_NEVER), int(mjwarp.SleepPolicy.AUTO_NEVER)],
+      ],
+      dtype=np.int32,
+    )
+    m.tree_sleep_policy = wp.array(policy, dtype=int)
+
+    _fwd_position(m, d)
+    island.compute_island_mapping(m, d)
+
+    nisland = d.nisland.numpy()
+    self.assertEqual(int(nisland[0]), mjd.nisland)
+    self.assertEqual(int(nisland[1]), 0)
+    np.testing.assert_array_equal(d.tree_island.numpy()[0], mjd.tree_island[: mjm.ntree])
+    np.testing.assert_array_equal(d.tree_island.numpy()[1], np.full(mjm.ntree, -1, dtype=np.int32))
+    np.testing.assert_array_equal(d.dof_island.numpy()[1], np.full(mjm.nv, -1, dtype=np.int32))
+    np.testing.assert_array_equal(d.map_dof2idof.numpy()[1], np.arange(mjm.nv, dtype=np.int32))
+    np.testing.assert_array_equal(d.map_idof2dof.numpy()[1], np.arange(mjm.nv, dtype=np.int32))
 
 
 if __name__ == "__main__":

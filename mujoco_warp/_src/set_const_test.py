@@ -55,7 +55,8 @@ def _setconst_output_fields(*groups: str, pure_only: bool = False) -> frozenset[
   return frozenset(
     name
     for name, access in mujoco.MjModel._setconst_fields.items()
-    if any(access[i] == mujoco.mjSC_OUT if pure_only else (access[i] & mujoco.mjSC_OUT) for i in indices)
+    if name != "tree_sleep_policy"
+    and any(access[i] == mujoco.mjSC_OUT if pure_only else (access[i] & mujoco.mjSC_OUT) for i in indices)
     and _is_batched_model_field(name)
   )
 
@@ -97,6 +98,102 @@ class SetConstTest(parameterized.TestCase):
     _assert_eq(m.dof_invweight0.numpy()[0], mjm.dof_invweight0, "dof_invweight0")
     _assert_eq(m.tendon_invweight0.numpy()[0], mjm.tendon_invweight0, "tendon_invweight0")
     _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
+
+  def test_set_const_spool(self):
+    """Test set_const refreshes the winding constant of a spool after its anchor moves."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+    <mujoco>
+      <worldbody>
+        <body name="drum">
+          <joint axis="0 1 0"/>
+          <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+          <site name="anchor" pos="0 0 .04"/>
+        </body>
+        <site name="load" pos=".3 0 -.2"/>
+      </worldbody>
+      <tendon>
+        <spatial>
+          <site site="anchor"/>
+          <geom geom="drum" turns="3"/>
+          <site site="load"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+    )
+
+    # rotate the anchor about the axis of the drum
+    angle = 0.4
+    pos = [0.04 * np.sin(angle), 0, 0.04 * np.cos(angle)]
+    anchor = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_SITE, "anchor")
+    mjm.site_pos[anchor] = pos
+    site_pos = m.site_pos.numpy()
+    site_pos[0, anchor] = pos
+    m.site_pos.assign(site_pos)
+    wrap_prm = mjm.wrap_prm.copy()
+
+    mujoco.mj_setConst(mjm, mjd)
+    mjwarp.set_const(m, d)
+
+    self.assertNotAlmostEqual(mjm.wrap_prm[1], wrap_prm[1])
+    _assert_eq(m.wrap_prm.numpy()[0], mjm.wrap_prm, "wrap_prm")
+    _assert_eq(m.tendon_length0.numpy()[0], mjm.tendon_length0, "tendon_length0")
+
+  @parameterized.product(nworld=(1, 2), idler=(False, True))
+  def test_set_const_spool_batched(self, nworld, idler):
+    """Test set_const sets the winding constant of a spool in each world, from its anchor.
+
+    With an idler after the drum, the winding is measured to the center of the idler.
+    """
+    idler_geom = '<geom geom="idler" sidesite="side"/>' if idler else ""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+    <mujoco>
+      <worldbody>
+        <body name="drum">
+          <joint axis="0 1 0"/>
+          <geom name="drum" type="cylinder" size=".04 .03" zaxis="0 1 0"/>
+          <site name="anchor" pos="0 0 .04"/>
+        </body>
+        <geom name="idler" type="cylinder" size=".02 .02" pos=".15 0 .08" zaxis="0 1 0"/>
+        <site name="side" pos=".15 0 .11"/>
+        <site name="load" pos=".3 0 -.2"/>
+      </worldbody>
+      <tendon>
+        <spatial>
+          <site site="anchor"/>
+          <geom geom="drum" turns="3"/>
+          {idler_geom}
+          <site site="load"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """,
+      nworld=nworld,
+      batch_sizes={"site_pos": nworld, "wrap_prm": nworld, "tendon_length0": nworld},
+    )
+
+    # rotate the anchor about the axis of the drum, by a different angle in each world
+    anchor = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_SITE, "anchor")
+    angles = np.array([0.4, -1.1])[:nworld]
+    site_pos = m.site_pos.numpy()
+    for w in range(nworld):
+      site_pos[w, anchor] = [0.04 * np.sin(angles[w]), 0, 0.04 * np.cos(angles[w])]
+    m.site_pos.assign(site_pos)
+    mjwarp.set_const(m, d)
+
+    wrap_prm = m.wrap_prm.numpy()
+    tendon_length0 = m.tendon_length0.numpy()
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.site_pos[anchor] = site_pos[w, anchor]
+      mujoco.mj_setConst(mjm_w, mjd)
+      _assert_eq(wrap_prm[w], mjm_w.wrap_prm, f"wrap_prm_world_{w}")
+      _assert_eq(tendon_length0[w], mjm_w.tendon_length0, f"tendon_length0_world_{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(wrap_prm[0], wrap_prm[1]))
 
   def test_set_const_body_mass_modification(self):
     """Test set_const recomputes fields after body_mass modification."""
@@ -1083,6 +1180,108 @@ class SetConstTest(parameterized.TestCase):
     lr_np = m.actuator_lengthrange.numpy()
     np.testing.assert_allclose(lr_np[0, 0], mjm.jnt_range[0] * 2.0, rtol=1e-5, atol=1e-5)
 
+  @parameterized.parameters((1, False), (2, False), (2, True))
+  def test_set_length_range_keeps_unlimited(self, nworld, batched):
+    """Test set_length_range copies limited ranges and keeps all other ranges."""
+    batch_sizes = {"actuator_lengthrange": nworld, "jnt_range": nworld} if batched else None
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body pos="0 0 1">
+            <joint name="j0" type="hinge" axis="0 1 0" limited="true" range="-45 45"/>
+            <geom type="capsule" size="0.05" fromto="0 0 0 0 0 -0.5" mass="1"/>
+            <site name="s1" pos="0.05 0 -0.4"/>
+            <body pos="0 0 -0.5">
+              <joint name="j1" type="hinge" axis="0 1 0"/>
+              <geom type="capsule" size="0.05" fromto="0 0 0 0 0 -0.5" mass="1"/>
+              <site name="s2" pos="0.05 0 -0.3"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="t">
+            <site site="s1"/>
+            <site site="s2"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <muscle tendon="t"/>
+          <motor joint="j0" gear="2"/>
+          <motor joint="j1"/>
+          <motor site="s1"/>
+        </actuator>
+      </mujoco>
+      """,
+      ctrl_noise=0.5,
+      nworld=nworld,
+      batch_sizes=batch_sizes,
+    )
+    self.assertLess(mjm.actuator_lengthrange[0, 0], mjm.actuator_lengthrange[0, 1])
+
+    jnt_range = m.jnt_range.numpy()
+    if batched:
+      jnt_range[1, 0] *= 0.5
+      m.jnt_range.assign(jnt_range)
+
+    # sentinel ranges for the unlimited joint and site actuators
+    lr_init = m.actuator_lengthrange.numpy()
+    lr_init[:, 2:] = np.array([[0.2, 0.8], [0.3, 0.9]])
+    m.actuator_lengthrange.assign(lr_init)
+
+    set_length_range(m, d)
+
+    lr_np = m.actuator_lengthrange.numpy()
+    self.assertEqual(lr_np.shape[0], nworld if batched else 1)
+    for w in range(lr_np.shape[0]):
+      np.testing.assert_allclose(lr_np[w, 0], mjm.actuator_lengthrange[0], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(lr_np[w, 1], jnt_range[w, 0] * 2.0, rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(lr_np[w, 2:], lr_init[w, 2:], rtol=1e-5, atol=1e-5)
+    if batched:
+      self.assertFalse(np.allclose(lr_np[0, 1], lr_np[1, 1]))
+
+    # the muscle force still matches mj_forward
+    mujoco.mj_forward(mjm, mjd)
+    d.actuator_force.fill_(wp.inf)
+    mjwarp.forward(m, d)
+    actuator_force = d.actuator_force.numpy()
+    for w in range(nworld):
+      np.testing.assert_allclose(actuator_force[w], mjd.actuator_force, rtol=1e-4, atol=1e-4)
+
+  def test_set_length_range_index(self):
+    """Test set_length_range with an index updates only that actuator."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint name="j0" type="slide" limited="true" range="-1 1"/>
+            <geom size="0.1"/>
+            <body pos="0 0 -0.3">
+              <joint name="j1" type="slide" limited="true" range="-2 3"/>
+              <geom size="0.1"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0" gear="2"/>
+          <motor joint="j1" gear="-1"/>
+        </actuator>
+      </mujoco>
+      """
+    )
+
+    m.actuator_lengthrange.fill_(wp.inf)
+    set_length_range(m, d, index=1)
+
+    lr_np = m.actuator_lengthrange.numpy()
+    np.testing.assert_array_equal(lr_np[0, 0], [np.inf, np.inf])
+    np.testing.assert_allclose(lr_np[0, 1], [-3.0, 2.0], rtol=1e-5, atol=1e-5)
+
+    for bad_index in (-2, 2):
+      with self.assertRaises(ValueError):
+        set_length_range(m, d, index=bad_index)
+
   @parameterized.parameters(1, 2)
   def test_set_const_geom_bound(self, nworld):
     """Test geom bounds follow geom_size and hfield_size as in mj_setConst."""
@@ -1183,7 +1382,7 @@ class SetConstTest(parameterized.TestCase):
         <light pos="0.0 0.0 2.0" dir="0.1 -0.2 -1"/>
         <body name="body1" pos="1 2 3">
           <joint name="j1" axis="0 1 0"/>
-          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0"/>
+          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" fluidshape="ellipsoid"/>
           <geom name="wrap_cyl" type="cylinder" pos="0.25 0.02 0" size="0.08 0.1"/>
           <site name="s1" pos="0.1 0 0"/>
           <site name="sidesite" pos="0.25 0.15 0"/>
@@ -1226,6 +1425,7 @@ class SetConstTest(parameterized.TestCase):
       mjm_w = copy.copy(mjm)
       mjm_w.body_mass[1:] *= 1.5 + w
       mjm_w.geom_size[1:] *= 1.2 - 0.4 * w
+      mjm_w.geom_fluid[:, 6:] = 0.0
       mjm_w.hfield_size[:] *= 1.5
       mjm_w.qpos0[:] = [0.25 - 0.65 * w, -0.35 + 0.55 * w]
       mjm_w.body_quat[1] = [1.0, 0.0, 0.0, 0.0] if w == 0 else [0.96, 0.28, 0.0, 0.0]
@@ -1242,6 +1442,7 @@ class SetConstTest(parameterized.TestCase):
     for f in (
       "body_mass",
       "geom_size",
+      "geom_fluid",
       "qpos0",
       "body_quat",
       "body_pos",
@@ -1279,7 +1480,8 @@ class SetConstTest(parameterized.TestCase):
         for w in range(nworld):
           mjm_val = getattr(mjms[w], f)
           _assert_eq(m_val[w].reshape(mjm_val.shape), mjm_val, f"{group_name}:{f}_w{w}")
-        if nworld == 2:
+        # wrap_prm only changes for spools, which this model does not have
+        if nworld == 2 and f != "wrap_prm":
           self.assertFalse(np.allclose(m_val[0], m_val[1]), f"{group_name}:{f} should differ across worlds")
 
       for f in sorted(poisoned_other_outputs):
@@ -1299,7 +1501,7 @@ class SetConstTest(parameterized.TestCase):
         <light pos="0.0 0.0 2.0" dir="0.1 -0.2 -1"/>
         <body name="body1" pos="1 2 3">
           <joint name="j1" axis="0 1 0"/>
-          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0"/>
+          <geom type="capsule" size="0.05" fromto="0 0 0 0.5 0 0" fluidshape="ellipsoid"/>
           <geom name="wrap_cyl" type="cylinder" pos="0.25 0.02 0" size="0.08 0.1"/>
           <site name="s1" pos="0.1 0 0"/>
           <site name="sidesite" pos="0.25 0.15 0"/>
@@ -1506,6 +1708,138 @@ class SetConstTest(parameterized.TestCase):
         _assert_eq(m_val[w].reshape(mjm_val.shape), mjm_val, f"{f}_w{w}")
       if nworld == 2:
         self.assertFalse(np.allclose(m_val[0], m_val[1]), f"{f} should differ across worlds")
+
+  @parameterized.parameters(1, 2)
+  def test_set_const_gravcomp_graph_capture(self, nworld):
+    """Test toggling body_gravcomp via set_const(FIXED) stays compatible with CUDA graph capture."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 -9.81">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <body pos="0 0 1" gravcomp="0">
+            <joint name="j0" type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size="0.1" pos="0.3 0 0" mass="2"/>
+            <body pos="0.5 0 0" gravcomp="0">
+              <joint name="j1" type="hinge" axis="0 1 0" actuatorgravcomp="true"/>
+              <geom type="sphere" size="0.1" pos="0.2 0 0" mass="1.5"/>
+            </body>
+          </body>
+        </worldbody>
+        <actuator>
+          <motor joint="j0"/>
+          <motor joint="j1"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"body_gravcomp": nworld},
+    )
+
+    qpos_np = np.array([[0.3, -0.4], [-0.2, 0.5]][:nworld], dtype=np.float32)
+    d.qpos.assign(qpos_np)
+
+    # Warmup and capture forward() while body_gravcomp is all zero (flg_gravcomp == 0)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
+    mjwarp.forward(m, d)
+    with wp.ScopedCapture() as capture:
+      mjwarp.forward(m, d)
+
+    # Replay with all-zero gravcomp
+    wp.capture_launch(capture.graph)
+    for field in ("qfrc_gravcomp", "qfrc_passive", "qfrc_actuator"):
+      np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
+
+    # Enable body_gravcomp with distinct per-world values and update via set_const(FIXED)
+    gc_on = np.array([[0.0, 1.0, 1.5], [0.0, 0.0, 2.0]][:nworld], dtype=np.float32)
+    m.body_gravcomp.assign(gc_on)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 1)
+
+    # Replay same captured graph with non-zero gravcomp
+    wp.capture_launch(capture.graph)
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.body_gravcomp[:] = gc_on[w]
+      mjd_w = mujoco.MjData(mjm_w)
+      mujoco.mj_setConst(mjm_w, mjd_w)
+      mjd_w.qpos[:] = qpos_np[w]
+      mujoco.mj_forward(mjm_w, mjd_w)
+      _assert_eq(d.qfrc_gravcomp.numpy()[w], mjd_w.qfrc_gravcomp, f"qfrc_gravcomp_on_w{w}")
+      _assert_eq(d.qfrc_passive.numpy()[w], mjd_w.qfrc_passive, f"qfrc_passive_on_w{w}")
+      _assert_eq(d.qfrc_actuator.numpy()[w], mjd_w.qfrc_actuator, f"qfrc_actuator_on_w{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(d.qfrc_gravcomp.numpy()[0], d.qfrc_gravcomp.numpy()[1]))
+      self.assertFalse(np.allclose(d.qfrc_passive.numpy()[0], d.qfrc_passive.numpy()[1]))
+      self.assertFalse(np.allclose(d.qfrc_actuator.numpy()[0], d.qfrc_actuator.numpy()[1]))
+
+    # Clear non-world body_gravcomp (leaving world body 0 non-zero) and update via set_const(FIXED)
+    gc_world_only = np.zeros((nworld, mjm.nbody), dtype=np.float32)
+    gc_world_only[:, 0] = 1.0
+    m.body_gravcomp.assign(gc_world_only)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.FIXED, restore=False)
+    self.assertEqual(m.flg_gravcomp.numpy()[0], 0)
+
+    # Replay same captured graph with zero gravcomp forces and no stale data
+    wp.capture_launch(capture.graph)
+    for field in ("qfrc_gravcomp", "qfrc_passive", "qfrc_actuator"):
+      np.testing.assert_allclose(getattr(d, field).numpy(), 0.0, atol=1e-6)
+
+  @parameterized.parameters(1, 2)
+  def test_dof_length_flex(self, nworld):
+    """Tests rotational dof_length for bodies pinned to non-interpolated and interpolated flexes."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body name="pin_vert" pos="0 0 0.5">
+            <freejoint/>
+            <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+            <flexcomp name="rope" type="grid" count="2 1 1" spacing="0.6 0.6 0.6" pos="-0.3 0 0" dim="1" mass="1">
+              <pin id="0"/>
+            </flexcomp>
+          </body>
+          <body name="pin_node" pos="1 0 0.5">
+            <freejoint/>
+            <inertial pos="0.1 0.1 0.1" mass="1" diaginertia="0.01 0.01 0.01"/>
+            <flexcomp name="cube" type="grid" count="2 2 2" spacing="0.2 0.2 0.2" dim="3" mass="1" dof="trilinear">
+              <contact selfcollide="none"/>
+              <pin id="0"/>
+            </flexcomp>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"body_pos": nworld, "dof_length": nworld},
+    )
+
+    # Displace the corner node body per world so node distance dominates xipos-to-anchor distance.
+    body_pos = np.tile(mjm.body_pos, (nworld, 1, 1))
+    for w in range(nworld):
+      body_pos[w, mjm.flex_nodebodyid[-1], 0] = 0.4 + 0.3 * w
+    m.body_pos.assign(body_pos)
+
+    m.dof_length.fill_(wp.inf)
+    mjwarp.set_const(m, d, groups=mjwarp.SetConstGroup.KIN0)
+    dof_length = m.dof_length.numpy()
+
+    vert_dof = mjm.body_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "pin_vert")]
+    node_dof = mjm.body_dofadr[mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_BODY, "pin_node")]
+    np.testing.assert_allclose(dof_length[:, vert_dof + 3 : vert_dof + 6], 0.6, rtol=1e-5)
+    self.assertTrue(np.all(dof_length[:, node_dof + 3 : node_dof + 6] > 0.4))
+
+    for w in range(nworld):
+      mjm_w = copy.copy(mjm)
+      mjm_w.body_pos[:] = body_pos[w]
+      mujoco.mj_setConst(mjm_w, mujoco.MjData(mjm_w))
+      _assert_eq(dof_length[w], mjm_w.dof_length, f"dof_length_w{w}")
+
+    if nworld == 2:
+      self.assertFalse(np.allclose(dof_length[0], dof_length[1]))
 
 
 if __name__ == "__main__":

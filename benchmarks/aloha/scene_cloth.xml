@@ -3,7 +3,7 @@
   <size memory="640M"/>
 
   <include file="aloha.xml"/>
-  <option solver="CG" iterations="200" tolerance="1e-3" jacobian="sparse" cone="pyramidal"/>
+  <option integrator="discrete" solver="CG" iterations="200" tolerance="1e-3" jacobian="sparse" cone="pyramidal"/>
 
   <statistic center="0 -0.1 0.2" extent="0.6" meansize="0.05"/>
 
@@ -96,7 +96,7 @@
               radius="0.003" dim="2" material="cloth_mat" pos="0 0 0" mass=".1">
       <edge equality="true" solimp="0.9 0.95 0.001" solref="0.02 1"/>
       <contact selfcollide="auto" condim="3"/>
-      <elasticity young="3e3" poisson="0" thickness="1e-2" damping="1e-3" elastic2d="bend"/>
+      <elasticity young="3e3" poisson="0" thickness="5e-3" damping="5e-2" elastic2d="bend"/>
     </flexcomp>
   </worldbody>
 </mujoco>

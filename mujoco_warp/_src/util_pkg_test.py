@@ -82,6 +82,12 @@ class CheckVersionTest(parameterized.TestCase):
     with mock.patch("importlib.metadata.version", return_value=installed_version):
       self.assertEqual(util_pkg.check_version(spec), expected)
 
+  def test_check_version_given(self):
+    """A given version takes the place of the installed distribution's."""
+    with mock.patch("importlib.metadata.version", return_value="1.0.0"):
+      self.assertTrue(util_pkg.check_version("pkg>=2.0.0.dev5", installed="2.0.0.dev7"))
+      self.assertFalse(util_pkg.check_version("pkg>=2.0.0.dev5", installed="2.0.0.dev0"))
+
   @parameterized.parameters(
     "numpy",  # no operator
     ">=1.0.0",  # no package name

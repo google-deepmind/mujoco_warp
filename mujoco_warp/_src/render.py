@@ -33,6 +33,7 @@ from mujoco_warp._src.ray import ray_mesh_with_bvh_anyhit
 from mujoco_warp._src.ray import ray_plane
 from mujoco_warp._src.render_optix import world_offset
 from mujoco_warp._src.render_util import TILE_ROWS
+from mujoco_warp._src.render_util import compute_fisheye_ray
 from mujoco_warp._src.render_util import compute_ray
 from mujoco_warp._src.render_util import pack_rgba_to_uint32
 from mujoco_warp._src.render_util import tile_pixel
@@ -42,17 +43,15 @@ from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import ObjType
 from mujoco_warp._src.types import OptixScene
+from mujoco_warp._src.types import ProjectionType
 from mujoco_warp._src.types import RenderContext
+from mujoco_warp._src.types import vec8
 from mujoco_warp._src.warp_util import event_scope
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 # Limit each BVH traversal pass so splat compositing uses bounded local storage.
 _MAX_SPLAT_HITS = 32
-# Stop compositing once remaining light cannot affect an 8-bit output pixel.
-_MIN_SPLAT_TRANSMITTANCE = 0.005
-# Record splat surface depth once accumulated opacity exceeds 90%.
-_SPLAT_DEPTH_TRANSMITTANCE = 0.1
 # Cull splats whose alpha contribution rounds to zero in the 8-bit framebuffer.
 _MIN_SPLAT_ALPHA = 1.0 / 255.0
 
@@ -86,78 +85,96 @@ def ray_splat(
   return distance, alpha
 
 
-@wp.func
-def shade_splats(
-  # In:
-  splat_position: wp.array[wp.vec3],
-  splat_rotation: wp.array[wp.quat],
-  splat_scale: wp.array[wp.vec3],
-  splat_rgba: wp.array[wp.vec4],
-  bvh_id: wp.uint64,
-  group_root: int,
-  ray_origin: wp.vec3,
-  ray_direction: wp.vec3,
-  max_distance: float,
-) -> tuple[wp.vec3, float, float]:
-  min_distance = float(0.0)
-  transmittance = float(1.0)
-  color = wp.vec3(0.0)
-  depth = float(-1.0)
+def _make_shade_splats(
+  min_transmittance: float,
+  depth_transmittance_threshold: float,
+  any_rgb: bool,
+  any_depth: bool,
+) -> wp.Function:
+  @wp.func
+  def shade_splats(
+    # In:
+    splat_position: wp.array[wp.vec3],
+    splat_rotation: wp.array[wp.quat],
+    splat_scale: wp.array[wp.vec3],
+    splat_rgba: wp.array[wp.vec4],
+    bvh_id: wp.uint64,
+    group_root: int,
+    ray_origin: wp.vec3,
+    ray_direction: wp.vec3,
+    max_distance: float,
+  ) -> tuple[wp.vec3, float, float]:
+    min_distance = float(0.0)
+    transmittance = float(1.0)
+    color = wp.vec3(0.0)
+    depth = float(-1.0)
+    done = bool(False)
 
-  hit_distances = wp.vector(MJ_MAXVAL, length=_MAX_SPLAT_HITS, dtype=float)
-  hit_indices = wp.vector(-1, length=_MAX_SPLAT_HITS, dtype=int)
-  hit_alphas = wp.vector(0.0, length=_MAX_SPLAT_HITS, dtype=float)
+    hit_distances = wp.vector(MJ_MAXVAL, length=_MAX_SPLAT_HITS, dtype=float)
+    hit_indices = wp.vector(-1, length=_MAX_SPLAT_HITS, dtype=int)
+    hit_alphas = wp.vector(0.0, length=_MAX_SPLAT_HITS, dtype=float)
 
-  while transmittance > wp.static(_MIN_SPLAT_TRANSMITTANCE):
-    num_hits = int(0)
-    for i in range(wp.static(_MAX_SPLAT_HITS)):
-      hit_distances[i] = max_distance
-      hit_indices[i] = -1
-      hit_alphas[i] = 0.0
+    while not done:
+      num_hits = int(0)
+      for i in range(wp.static(_MAX_SPLAT_HITS)):
+        hit_distances[i] = max_distance
+        hit_indices[i] = -1
+        hit_alphas[i] = 0.0
 
-    index = int(0)
-    query = wp.bvh_query_ray(bvh_id, ray_origin, ray_direction, group_root)
-    while wp.bvh_query_next(query, index, hit_distances[_MAX_SPLAT_HITS - 1]):
-      distance, alpha = ray_splat(
-        splat_position[index],
-        splat_rotation[index],
-        splat_scale[index],
-        splat_rgba[index][3],
-        ray_origin,
-        ray_direction,
-        min_distance,
-        max_distance,
-      )
-      if distance > 0.0:
-        if num_hits < wp.static(_MAX_SPLAT_HITS):
-          num_hits += 1
-        for i in range(num_hits):
-          if distance < hit_distances[i]:
-            for j in range(num_hits - 1, i, -1):
-              hit_distances[j] = hit_distances[j - 1]
-              hit_indices[j] = hit_indices[j - 1]
-              hit_alphas[j] = hit_alphas[j - 1]
-            hit_distances[i] = distance
-            hit_indices[i] = index
-            hit_alphas[i] = alpha
-            break
+      index = int(0)
+      query = wp.bvh_query_ray(bvh_id, ray_origin, ray_direction, group_root)
+      while wp.bvh_query_next(query, index, hit_distances[_MAX_SPLAT_HITS - 1]):
+        distance, alpha = ray_splat(
+          splat_position[index],
+          splat_rotation[index],
+          splat_scale[index],
+          splat_rgba[index][3],
+          ray_origin,
+          ray_direction,
+          min_distance,
+          max_distance,
+        )
+        if distance > 0.0:
+          if num_hits < wp.static(_MAX_SPLAT_HITS):
+            num_hits += 1
+          for i in range(num_hits):
+            if distance < hit_distances[i]:
+              for j in range(num_hits - 1, i, -1):
+                hit_distances[j] = hit_distances[j - 1]
+                hit_indices[j] = hit_indices[j - 1]
+                hit_alphas[j] = hit_alphas[j - 1]
+              hit_distances[i] = distance
+              hit_indices[i] = index
+              hit_alphas[i] = alpha
+              break
 
-    if num_hits == 0:
-      break
+      if num_hits == 0:
+        break
 
-    for i in range(num_hits):
-      index = hit_indices[i]
-      alpha = hit_alphas[i]
-      color += wp.vec3(splat_rgba[index][0], splat_rgba[index][1], splat_rgba[index][2]) * alpha * transmittance
-      transmittance *= 1.0 - alpha
-      if depth < 0.0 and transmittance < wp.static(_SPLAT_DEPTH_TRANSMITTANCE):
-        depth = hit_distances[i]
+      for i in range(num_hits):
+        index = hit_indices[i]
+        alpha = hit_alphas[i]
+        if wp.static(any_rgb):
+          rgba = splat_rgba[index]
+          color += wp.vec3(rgba[0], rgba[1], rgba[2]) * alpha * transmittance
+        transmittance *= 1.0 - alpha
+        if wp.static(any_depth):
+          if depth < 0.0 and transmittance < wp.static(depth_transmittance_threshold):
+            depth = hit_distances[i]
+        done = transmittance <= wp.static(min_transmittance)
+        if wp.static(not any_rgb):
+          # Match the strict depth test, including equality at a BVH pass boundary.
+          done = done or transmittance < wp.static(depth_transmittance_threshold)
+        if done:
+          break
 
-    if num_hits < wp.static(_MAX_SPLAT_HITS):
-      break
-    min_distance = hit_distances[_MAX_SPLAT_HITS - 1] + 1.0e-6
+      if num_hits < wp.static(_MAX_SPLAT_HITS):
+        break
+      min_distance = hit_distances[_MAX_SPLAT_HITS - 1] + 1.0e-6
 
-  return color, transmittance, depth
+    return color, transmittance, depth
+
+  return shade_splats
 
 
 # Default value for mat_shininess in MuJoCo is 0.5
@@ -580,6 +597,10 @@ def _make_cast_ray(
 ) -> wp.Function:
   """Build closest-hit or shadow-ray traversal specialized to the scene and backend."""
   ray_primitive = make_ray_primitive(geom_ray_types)
+  # Extract scalar fields so cast_ray's closure does not retain OptixScene.
+  optix_extent, optix_grid, optix_planes, has_optix_flexes = (
+    (optix.extent, optix.grid, optix.planes, len(optix.flexes) > 0) if optix is not None else (0.0, 0, (), False)
+  )
   wo = render_optix.get_wo() if optix is not None else None
 
   @wp.func
@@ -626,23 +647,11 @@ def _make_cast_ray(
     face_idx = int(-1)
     geom_mesh_id = int(-1)
 
-    if wp.static(optix is not None):
+    if wp.static(wo is not None):
       # Intersect the world's cell before traversing, including rays from cameras outside it.
-      tmin = float(0.0)
-      tmax = max_dist
-      intersects_cell = True
-      for axis in range(3):
-        if ray_dir_world[axis] != 0.0:
-          a = (-wp.static(optix.extent) - ray_origin_world[axis]) / ray_dir_world[axis]
-          b = (wp.static(optix.extent) - ray_origin_world[axis]) / ray_dir_world[axis]
-          tmin = wp.max(tmin, wp.min(a, b))
-          tmax = wp.min(tmax, wp.max(a, b))
-        elif wp.abs(ray_origin_world[axis]) > wp.static(optix.extent):
-          intersects_cell = False
-      intersects_cell = intersects_cell and tmax >= tmin
-      tmax = wp.max(0.0, tmax)
+      intersects_cell, tmin, tmax = render_optix.cell_range(ray_origin_world, ray_dir_world, max_dist, wp.static(optix_extent))
 
-      origin = ray_origin_world + world_offset(worldid, wp.static(optix.grid), wp.static(3.0 * optix.extent))
+      origin = ray_origin_world + world_offset(worldid, wp.static(optix_grid), wp.static(3.0 * optix_extent))
 
       if intersects_cell:
         if wp.static(first_hit):
@@ -660,33 +669,43 @@ def _make_cast_ray(
             dist = query.t
             # Custom normals use three attributes; the query holds the first two.
             is_triangle = False
-            if wp.static(any(t in geom_ray_types for t in (GeomType.MESH, GeomType.SDF, GeomType.HFIELD))):
-              gtype = geom_type[geom_id]
-              is_triangle = gtype == GeomType.MESH or gtype == GeomType.SDF or gtype == GeomType.HFIELD
-              if is_triangle:
+            if wp.static(has_optix_flexes):
+              # Flex instances follow every world's geoms; their faces are in world space.
+              flexid = int(query.instance_id) - geom_xpos_in.shape[0] * geom_type.shape[0]
+              if flexid >= 0:
+                is_triangle = True
+                geom_id = -2
+                geom_mesh_id = flexid
                 face_idx = int(query.primitive_index)
-                dataid = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
-                mesh = wp.uint64(0)
-                mat = math.quat_to_mat(geom_xquat_in[worldid, geom_id])
-                if wp.static(int(GeomType.HFIELD) in geom_ray_types):
-                  if gtype == GeomType.HFIELD:
-                    mesh = hfield_bvh_id[dataid]
-                if wp.static(int(GeomType.MESH) in geom_ray_types or int(GeomType.SDF) in geom_ray_types):
-                  if gtype != GeomType.HFIELD:
-                    mesh = mesh_bvh_id[dataid]
-                    geom_mesh_id = dataid
-                    if wp.static(has_reframed_meshes):
-                      mat = mat @ mesh_bvh_rot[dataid]
-                normal = wp.normalize(mat @ wp.mesh_eval_face_normal(mesh, face_idx))
-                bary_u = 1.0 - query.u - query.v
-                bary_v = query.u
+                normal = wp.mesh_eval_face_normal(flex_bvh_id[flexid], face_idx)
+            if wp.static(any(t in geom_ray_types for t in (GeomType.MESH, GeomType.SDF, GeomType.HFIELD))):
+              if geom_id >= 0:
+                gtype = geom_type[geom_id]
+                is_triangle = gtype == GeomType.MESH or gtype == GeomType.SDF or gtype == GeomType.HFIELD
+                if is_triangle:
+                  face_idx = int(query.primitive_index)
+                  dataid = geom_dataid[worldid % geom_dataid.shape[0], geom_id]
+                  mesh = wp.uint64(0)
+                  mat = math.quat_to_mat(geom_xquat_in[worldid, geom_id])
+                  if wp.static(int(GeomType.HFIELD) in geom_ray_types):
+                    if gtype == GeomType.HFIELD:
+                      mesh = hfield_bvh_id[dataid]
+                  if wp.static(int(GeomType.MESH) in geom_ray_types or int(GeomType.SDF) in geom_ray_types):
+                    if gtype != GeomType.HFIELD:
+                      mesh = mesh_bvh_id[dataid]
+                      geom_mesh_id = dataid
+                      if wp.static(has_reframed_meshes):
+                        mat = mat @ mesh_bvh_rot[dataid]
+                  normal = wp.normalize(mat @ wp.mesh_eval_face_normal(mesh, face_idx))
+                  bary_u = 1.0 - query.u - query.v
+                  bary_v = query.u
             if not is_triangle:
               normal = wp.vec3(query.u, query.v, wp.optix_uint32_as_float(wp.optix_hit_object_get_attribute(2)))
 
       # Planes are unbounded, so they cannot live in a world cell; intersect them directly.
       # ray_plane only reports front-face hits, so planes need no separate backface cull.
-      for i in range(wp.static(len(optix.planes))):
-        gi = wp.static(optix.planes[i])
+      for i in range(wp.static(len(optix_planes))):
+        gi = wp.static(optix_planes[i])
         rgba, _ = geom_color(geom_matid, geom_rgba, mat_rgba, worldid, gi)
         if rgba[3] != 0.0:
           d, n = ray_plane(
@@ -847,7 +866,7 @@ def _make_cast_ray(
   return cast_ray
 
 
-def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
+def _make_compute_lighting(cast_ray_first_hit: wp.Function, enable_shadows: bool = True) -> wp.Function:
   """Build specialized compute_lighting."""
 
   @wp.func
@@ -867,7 +886,6 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
     geom_xquat_in: wp.array2d[wp.quat],
     flexvert_xpos_in: wp.array2d[wp.vec3],
     # In:
-    use_shadows: bool,
     bvh_id: wp.uint64,
     group_root: int,
     bvh_ngeom: int,
@@ -937,7 +955,7 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
 
     visible = 1.0
 
-    if use_shadows and lightcastshadow:
+    if wp.static(enable_shadows) and lightcastshadow:
       # Nudge the origin slightly along the surface normal to avoid
       # self-intersection when casting shadow rays
       shadow_origin = hitpoint + normal * 1.0e-4
@@ -997,19 +1015,34 @@ def _make_compute_lighting(cast_ray_first_hit: wp.Function) -> wp.Function:
 
 def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   """Construct the specialised megakernel for this context."""
-  has_splats = rc.splat_count > 0
+  has_splats = rc.splat_count > 0 and (rc.any_rgb or rc.any_depth)
 
   # Specialize the ray-cast helpers to the geom types present in the scene so the
   # compiler eliminates intersection branches for absent types.
   geom_ray_types = rc.geom_ray_types
   cast_ray = _make_cast_ray(geom_ray_types, False, rc.has_reframed_meshes, rc.optix)
   cast_ray_first_hit = _make_cast_ray(geom_ray_types, True, rc.has_reframed_meshes, rc.optix)
-  compute_lighting = _make_compute_lighting(cast_ray_first_hit)
+  compute_lighting = _make_compute_lighting(cast_ray_first_hit, rc.use_shadows)
+  compute_headlight = _make_compute_lighting(cast_ray_first_hit, False)
   sample_texture = _make_sample_texture(geom_ray_types)
+  shade_splats = (
+    _make_shade_splats(
+      rc.splat_min_transmittance,
+      rc.splat_depth_transmittance_threshold,
+      rc.any_rgb,
+      rc.any_depth,
+    )
+    if has_splats
+    else None
+  )
 
   # Static parameters extracted for JAX FFI closure.
   rc_static = {f.name: getattr(rc, f.name) for f in dataclasses.fields(rc) if f.type in (int, wp.uint32, bool, float, wp.vec3)}
   rc_static["enable_specular_or_emission"] = rc.enable_specular or rc.enable_emission
+  rc_static["has_textures"] = bool(rc.use_textures and rc.textures.shape[0] > 0)
+  rc_static["has_mesh_or_sdf"] = bool({int(GeomType.MESH), int(GeomType.SDF)} & set(geom_ray_types))
+  rc_static["single_cam"] = rc.nrender == 1
+  rc_static["is_warp"] = rc.backend == "warp"
   bg = int(rc.background_color)
   rc_static["background_color_vec3"] = wp.vec3(
     float((bg >> 16) & 0xFF) / 255.0,
@@ -1020,16 +1053,25 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   nsamples = rc.samples_per_pixel * rc.samples_per_pixel
   hoist_skybox = rc.any_rgb and rc.render_skybox and rc.backend == "warp"
   n_aa = rc.samples_per_pixel
-  has_mesh_bvh = bool({int(GeomType.MESH), int(GeomType.SDF), int(GeomType.HFIELD), int(GeomType.FLEX)} & set(geom_ray_types))
-  # OptiX caps registers in its pipeline instead.
-  cap_registers = block_dim > 0 and nsamples == 1 and not has_mesh_bvh and not has_splats and not rc.use_shadows and nlight <= 2
+  # Hoist tile_rows before defining _render_megakernel so its closure does not retain rc.
+  tile_rows = TILE_ROWS[rc.backend]
+  has_nested_bvh = has_splats or bool(
+    {int(GeomType.MESH), int(GeomType.SDF), int(GeomType.HFIELD), int(GeomType.FLEX)} & set(geom_ray_types)
+  )
+  # Cap Warp megakernel registers via launch_bounds to raise SM occupancy (OptiX caps registers
+  # in its pipeline instead). Nested BVH kernels (mesh/hfield/flex/splat) target 640 threads/SM
+  # (96 regs/thread); primitive-only kernels target 768 threads/SM (80 regs/thread).
+  launch_bounds = None
+  if rc.backend == "warp" and block_dim > 0:
+    target_threads = 640 if has_nested_bvh else 768
+    launch_bounds = (block_dim, max(1, target_threads // block_dim))
 
   @wp.kernel(
     module="unique",
     enable_backward=False,
     grid_stride=False,
     module_options={"fast_math": rc.use_fast_math, "max_unroll": 6},
-    launch_bounds=(block_dim, max(1, 640 // block_dim)) if cap_registers else None,
+    launch_bounds=launch_bounds,
   )
   def _render_megakernel(
     # Model:
@@ -1040,8 +1082,9 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     geom_rgba: wp.array2d[wp.vec4],
     cam_projection: wp.array[int],
     cam_fovy: wp.array2d[float],
-    cam_sensorsize: wp.array[wp.vec2],
+    cam_sensorsize: wp.array2d[wp.vec2],
     cam_intrinsic: wp.array2d[wp.vec4],
+    cam_distortion: wp.array2d[vec8],
     light_type: wp.array2d[int],
     light_castshadow: wp.array2d[bool],
     light_active: wp.array2d[bool],
@@ -1076,7 +1119,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     nrender: int,
     total_rays: int,
     nsamples_in: int,
-    use_shadows: bool,
     bvh_ngeom: int,
     bvh_nflexgeom: int,
     cam_res: wp.array[wp.vec2i],
@@ -1120,23 +1162,30 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
   ):
     worldid, rayid = wp.tid()
 
-    # Map global rayid -> (camid, rayid_local) using cumulative sizes
-    camid = int(-1)
-    rayid_local = int(-1)
-    accum = int(0)
-    for i in range(nrender):
-      num_i = cam_res[i][0] * cam_res[i][1]
-      if rayid < accum + num_i:
-        camid = i
-        rayid_local = rayid - accum
-        break
-      accum += num_i
-    if camid == -1 or rayid_local < 0:
-      return
+    if wp.static(rc_static["single_cam"]):
+      camid = int(0)
+      rayid_local = rayid
+      do_rgb = wp.static(rc_static["any_rgb"])
+      do_depth = wp.static(rc_static["any_depth"])
+      do_seg = wp.static(rc_static["any_seg"])
+    else:
+      # Map global rayid -> (camid, rayid_local) using cumulative sizes
+      camid = int(-1)
+      rayid_local = int(-1)
+      accum = int(0)
+      for i in range(nrender):
+        num_i = cam_res[i][0] * cam_res[i][1]
+        if rayid < accum + num_i:
+          camid = i
+          rayid_local = rayid - accum
+          break
+        accum += num_i
+      if camid == -1 or rayid_local < 0:
+        return
 
-    do_rgb = render_rgb[camid] if wp.static(rc_static["any_rgb"]) else False
-    do_depth = render_depth[camid]
-    do_seg = render_seg[camid] if wp.static(rc_static["any_seg"]) else False
+      do_rgb = render_rgb[camid] if wp.static(rc_static["any_rgb"]) else False
+      do_depth = render_depth[camid] if wp.static(rc_static["any_depth"]) else False
+      do_seg = render_seg[camid] if wp.static(rc_static["any_seg"]) else False
     if not do_rgb and not do_depth and not do_seg:
       return
 
@@ -1144,11 +1193,16 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
     mujoco_cam_id = cam_id_map[camid]
     img_w = cam_res[camid][0]
     img_h = cam_res[camid][1]
-    px, py, pixelid = tile_pixel(rayid_local, img_w, img_h, wp.static(TILE_ROWS[rc.backend]))
+    px, py, pixelid = tile_pixel(rayid_local, img_w, img_h, wp.static(tile_rows))
 
-    rgb_out_idx = rgb_adr[camid] + pixelid if do_rgb else 0
-    depth_out_idx = depth_adr[camid] + pixelid if do_depth else 0
-    seg_out_idx = seg_adr[camid] + pixelid if do_seg else 0
+    if wp.static(rc_static["single_cam"]):
+      rgb_out_idx = pixelid
+      depth_out_idx = pixelid
+      seg_out_idx = pixelid
+    else:
+      rgb_out_idx = rgb_adr[camid] + pixelid if do_rgb else 0
+      depth_out_idx = depth_adr[camid] + pixelid if do_depth else 0
+      seg_out_idx = seg_adr[camid] + pixelid if do_seg else 0
 
     # Loading the skybox before the trace speeds up the Warp BVH but slows OptiX, which keeps it
     # live across traversal.
@@ -1157,16 +1211,25 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       skybox_tex = textures[skybox_id]
       skybox_face_width_inv = 1.0 / float(skybox_face_width[worldid % skybox_face_width.shape[0]])
 
-    cam_mat_world = cam_xmat_in[worldid, mujoco_cam_id]
     cam_pos_world = cam_xpos_in[worldid, mujoco_cam_id]
-    world_bvh_root = group_root[worldid]
+    world_bvh_root = group_root[worldid] if wp.static(rc_static["is_warp"]) else int(0)
     color_accum = wp.vec3(0.0)
 
-    if wp.static(not rc_static["use_precomputed_rays"]):
+    if wp.static(not rc_static["use_precomputed_rays"] or rc_static["has_lens_distortion"]):
       cam_proj = cam_projection[mujoco_cam_id]
+
+    if wp.static(rc_static["has_lens_distortion"]):
+      is_fisheye = cam_proj == ProjectionType.FISHEYE
+      znear_cam = 0.0 if is_fisheye else wp.static(rc_static["znear"])
+    else:
+      znear_cam = wp.static(rc_static["znear"])
+
+    if wp.static(not rc_static["use_precomputed_rays"]):
       cam_fovy_val = cam_fovy[worldid % cam_fovy.shape[0], mujoco_cam_id]
-      cam_sensor_val = cam_sensorsize[mujoco_cam_id]
+      cam_sensor_val = cam_sensorsize[worldid % cam_sensorsize.shape[0], mujoco_cam_id]
       cam_intr_val = cam_intrinsic[worldid % cam_intrinsic.shape[0], mujoco_cam_id]
+      if wp.static(rc_static["has_lens_distortion"]):
+        cam_dist_val = cam_distortion[worldid % cam_distortion.shape[0], mujoco_cam_id]
       sample_w = img_w * wp.static(n_aa) if wp.static(nsamples > 1) else img_w
       sample_h = img_h * wp.static(n_aa) if wp.static(nsamples > 1) else img_h
 
@@ -1185,31 +1248,95 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         else:
           sample_px = px
           sample_py = py
-        ray_dir_local_cam, ray_offset_local_cam = compute_ray(
-          cam_proj,
-          cam_fovy_val,
-          cam_sensor_val,
-          cam_intr_val,
-          sample_w,
-          sample_h,
-          sample_px,
-          sample_py,
-          wp.static(rc_static["znear"]),
-        )
+        if wp.static(rc_static["has_lens_distortion"]):
+          if is_fisheye:
+            ray_dir_local_cam = compute_fisheye_ray(
+              cam_fovy_val,
+              cam_sensor_val,
+              cam_intr_val,
+              cam_dist_val,
+              sample_w,
+              sample_h,
+              sample_px,
+              sample_py,
+            )
+            ray_offset_local_cam = wp.vec3(0.0, 0.0, 0.0)
+          else:
+            ray_dir_local_cam, ray_offset_local_cam = compute_ray(
+              cam_proj,
+              cam_fovy_val,
+              cam_sensor_val,
+              cam_intr_val,
+              sample_w,
+              sample_h,
+              sample_px,
+              sample_py,
+              wp.static(rc_static["znear"]),
+            )
+        else:
+          ray_dir_local_cam, ray_offset_local_cam = compute_ray(
+            cam_proj,
+            cam_fovy_val,
+            cam_sensor_val,
+            cam_intr_val,
+            sample_w,
+            sample_h,
+            sample_px,
+            sample_py,
+            wp.static(rc_static["znear"]),
+          )
 
+      if wp.static(rc_static["has_lens_distortion"]):
+        # A pixel of a camera with lens distortion that sees no ray is black.
+        if wp.length_sq(ray_dir_local_cam) == 0.0:
+          if sample == 0:
+            if do_seg:
+              seg_out[worldid, seg_out_idx] = wp.vec2i(-1, -1)
+            if do_depth:
+              depth_out[worldid, depth_out_idx] = 0.0
+          if wp.static(not rc_static["any_rgb"]):
+            return
+          if not do_rgb:
+            return
+          if wp.static(nsamples == 1):
+            rgb_out[worldid, rgb_out_idx] = wp.uint32(0xFF000000)
+          continue
+
+      # Load cam_mat_world locally and keep only ray_cos live across ray traversal.
+      cam_mat_world = cam_xmat_in[worldid, mujoco_cam_id]
       ray_origin_world = cam_pos_world
       if wp.static(rc_static["has_orthographic_camera"]):
         ray_origin_world = ray_origin_world + cam_mat_world @ ray_offset_local_cam
       ray_dir_world = cam_mat_world @ ray_dir_local_cam
+      ray_cos = -ray_dir_local_cam[2]
 
-      # Start primary rays on the near plane.
-      inv_cos = 1.0 / wp.max(-ray_dir_local_cam[2], 1e-6)
-      ray_origin_world = ray_origin_world + wp.static(rc_static["znear"]) * inv_cos * ray_dir_world
-
-      if wp.static(rc_static["zfar"] > 0.0):
-        max_cam_dist = wp.static(rc_static["zfar"] - rc_static["znear"]) * inv_cos
+      if wp.static(rc_static["has_lens_distortion"]):
+        if is_fisheye:
+          # Fisheye rays can exceed 90° from optical axis and miss the planar near plane.
+          if wp.static(rc_static["zfar"] > 0.0):
+            if ray_cos > 0.0:
+              max_cam_dist = wp.static(rc_static["zfar"]) / wp.max(ray_cos, 1e-6)
+            else:
+              max_cam_dist = float(MJ_MAXVAL)
+          else:
+            max_cam_dist = float(MJ_MAXVAL)
+        else:
+          # Start primary rays on the near plane.
+          inv_cos = 1.0 / wp.max(ray_cos, 1e-6)
+          ray_origin_world = ray_origin_world + wp.static(rc_static["znear"]) * inv_cos * ray_dir_world
+          if wp.static(rc_static["zfar"] > 0.0):
+            max_cam_dist = wp.static(rc_static["zfar"] - rc_static["znear"]) * inv_cos
+          else:
+            max_cam_dist = float(MJ_MAXVAL)
       else:
-        max_cam_dist = float(MJ_MAXVAL)
+        # Start primary rays on the near plane.
+        inv_cos = 1.0 / wp.max(ray_cos, 1e-6)
+        ray_origin_world = ray_origin_world + wp.static(rc_static["znear"]) * inv_cos * ray_dir_world
+
+        if wp.static(rc_static["zfar"] > 0.0):
+          max_cam_dist = wp.static(rc_static["zfar"] - rc_static["znear"]) * inv_cos
+        else:
+          max_cam_dist = float(MJ_MAXVAL)
 
       geom_id, dist, normal, u, v, f, mesh_id = cast_ray(
         geom_type,
@@ -1244,7 +1371,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
         wp.static(rc_static["enable_backface_culling"]),
       )
       if wp.static(rc_static["zfar"] > 0.0):
-        if geom_id != -1 and (dist * -ray_dir_local_cam[2]) > wp.static(rc_static["zfar"] - rc_static["znear"]):
+        if geom_id != -1 and (dist * ray_cos) > wp.static(rc_static["zfar"]) - znear_cam:
           geom_id = -1
 
       splat_color = wp.vec3(0.0)
@@ -1279,18 +1406,19 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
             depth = 0.0
             if wp.static(has_splats):
               if splat_depth > 0.0:
-                depth = splat_depth * -ray_dir_local_cam[2] + wp.static(rc_static["znear"])
+                depth = splat_depth * ray_cos + znear_cam
             depth_out[worldid, depth_out_idx] = depth
           else:
-            # Planar depth: project distance from the near plane onto the optical axis.
+            # Planar depth: project distance onto the optical axis.
             # In camera-local coordinates, the optical axis is -Z. The Z-component of the
-            # normalized ray direction is negative, so -ray_dir_local_cam[2] gives cos(θ)
-            # between the ray and the optical axis.
+            # normalized ray direction is negative, so ray_cos gives cos(θ)
+            # between the ray and the optical axis. A fisheye camera can see rays at 90°
+            # or more from the optical axis, whose planar depth is not positive.
             depth = dist
             if wp.static(has_splats):
               if splat_depth > 0.0:
                 depth = splat_depth
-            depth_out[worldid, depth_out_idx] = depth * -ray_dir_local_cam[2] + wp.static(rc_static["znear"])
+            depth_out[worldid, depth_out_idx] = depth * ray_cos + znear_cam
 
       if wp.static(not rc_static["any_rgb"]):
         return
@@ -1329,7 +1457,12 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           rgb_out[worldid, rgb_out_idx] = wp.static(rc_static["background_color"])
         continue
 
-      if wp.static(rc_static["enable_vertex_normals"]) and geom_id >= 0 and mesh_id >= 0 and f >= 0:
+      if (
+        wp.static(rc_static["enable_vertex_normals"] and rc_static["has_mesh_or_sdf"])
+        and geom_id >= 0
+        and mesh_id >= 0
+        and f >= 0
+      ):
         gtype = geom_type[geom_id]
         if gtype == int(GeomType.MESH.value) or gtype == int(GeomType.SDF.value):
           mat = math.quat_to_mat(geom_xquat_in[worldid, geom_id])
@@ -1360,7 +1493,7 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
       base_color = wp.vec3(color[0], color[1], color[2])
 
-      if wp.static(rc_static["use_textures"]):
+      if wp.static(rc_static["has_textures"]):
         if mat_id >= 0:
           tex_id = mat_texid[worldid % mat_texid.shape[0], mat_id, 1]
           if tex_id >= 0:
@@ -1414,15 +1547,16 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
 
       view_dir = -ray_dir_world
 
-      light_cutoff_worldid = light_cutoff[worldid % light_cutoff.shape[0]]
-      light_type_worldid = light_type[worldid % light_type.shape[0]]
-      light_castshadow_worldid = light_castshadow[worldid % light_castshadow.shape[0]]
-      light_xpos_in_worldid = light_xpos_in[worldid]
-      light_xdir_in_worldid = light_xdir_in[worldid]
-      light_attenuation_worldid = light_attenuation[worldid % light_attenuation.shape[0]]
-      light_exponent_worldid = light_exponent[worldid % light_exponent.shape[0]]
-      light_diffuse_worldid = light_diffuse[worldid % light_diffuse.shape[0]]
-      light_specular_worldid = light_specular[worldid % light_specular.shape[0]]
+      if wp.static(M_NLIGHT > 0):
+        light_cutoff_worldid = light_cutoff[worldid % light_cutoff.shape[0]]
+        light_type_worldid = light_type[worldid % light_type.shape[0]]
+        light_castshadow_worldid = light_castshadow[worldid % light_castshadow.shape[0]]
+        light_xpos_in_worldid = light_xpos_in[worldid]
+        light_xdir_in_worldid = light_xdir_in[worldid]
+        light_attenuation_worldid = light_attenuation[worldid % light_attenuation.shape[0]]
+        light_exponent_worldid = light_exponent[worldid % light_exponent.shape[0]]
+        light_diffuse_worldid = light_diffuse[worldid % light_diffuse.shape[0]]
+        light_specular_worldid = light_specular[worldid % light_specular.shape[0]]
       # Apply Lighting for each light
       for light_index in range(wp.static(M_NLIGHT)):
         diff_rgb, spec_rgb = compute_lighting(
@@ -1438,7 +1572,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           geom_xpos_in,
           geom_xquat_in,
           flexvert_xpos_in,
-          use_shadows,
           bvh_id,
           world_bvh_root,
           bvh_ngeom,
@@ -1479,8 +1612,8 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
       # Apply Headlight
       if wp.static(rc_static["headlight_active"]):
         cam_pos = ray_origin_world
-        cam_fwd = -cam_mat_world[:, 2]
-        hl_diff, hl_spec = compute_lighting(
+        cam_fwd = -cam_xmat_in[worldid, mujoco_cam_id][:, 2]
+        hl_diff, hl_spec = compute_headlight(
           geom_type,
           geom_dataid,
           geom_matid,
@@ -1493,7 +1626,6 @@ def _build_megakernel(nlight: int, rc: RenderContext, block_dim: int = 0):
           geom_xpos_in,
           geom_xquat_in,
           flexvert_xpos_in,
-          use_shadows,
           bvh_id,
           world_bvh_root,
           bvh_ngeom,
@@ -1579,6 +1711,7 @@ def render(m: Model, d: Data, rc: RenderContext):
     m.cam_fovy,
     m.cam_sensorsize,
     m.cam_intrinsic,
+    m.cam_distortion,
     m.light_type,
     m.light_castshadow,
     m.light_active,
@@ -1611,7 +1744,6 @@ def render(m: Model, d: Data, rc: RenderContext):
     rc.nrender,
     rc.total_rays,
     rc.samples_per_pixel * rc.samples_per_pixel,
-    rc.use_shadows,
     rc.bvh_ngeom,
     rc.bvh_nflexgeom,
     rc.cam_res,
