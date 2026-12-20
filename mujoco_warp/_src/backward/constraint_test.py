@@ -591,9 +591,74 @@ class ConstraintAdjointTest(parameterized.TestCase):
     if case == "friction_stick":
       qvel *= 0.001
     d.qvel.assign(qvel)
+    self._check_constraint_parameters(mjm, m, d, fields, contact)
+
+  @parameterized.product(nworld=(1, 2), cone=("elliptic", "pyramidal"), solmix=("average", "series"))
+  def test_contact_solver_parameters(self, nworld, cone, solmix):
+    """Check mixed, higher-priority and explicit-pair solver parameters in the same step."""
+    batches = {"geom_solref": nworld, "geom_solimp": 1, "pair_solref": 1, "pair_solimp": nworld}
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".002" solver="Newton" cone="{cone}" solmix="{solmix}" iterations="100" tolerance="1e-12"/>
+        <default><geom size=".2" mass="1" solref=".034 1" solimp=".69 .91 .06 .43 2.3"/></default>
+        <worldbody>
+          <geom name="floor" type="plane" size="3 3 .1" solref=".028 1.2" solimp=".67 .89 .04 .37 2.1"/>
+          <body pos="0 0 .19"><freejoint/><geom/></body>
+          <body pos="1 0 .19"><freejoint/><geom solref="-900 -30" solimp=".67 .89 .05 .4 2.2"/></body>
+          <body pos="2 0 .19"><freejoint/><geom priority="1"/></body>
+          <body pos="-1 0 .19"><freejoint/><geom name="ball"/></body>
+          <body pos="-2 0 .18"><freejoint/><geom name="override"/></body>
+        </worldbody>
+        <contact>
+          <pair geom1="floor" geom2="ball" solref=".031 1.1" solimp=".68 .9 .05 .4 2.2"/>
+          <pair geom1="floor" geom2="override" solref=".024 .85" solimp=".7 .9 .04 .4 2.5" solreffriction=".035 1"/>
+        </contact>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=5,
+      njmax=20,
+      batch_sizes=batches,
+    )
+    qvel = np.tile(np.array([0.08, -0.04, -0.1, 0.04, 0.05, 0.02], dtype=np.float32), (nworld, 5))
+    qvel[1:] *= 1.4
+    d.qvel.assign(qvel)
+    self._check_constraint_parameters(mjm, m, d, batches, contact=True)
+
+  @parameterized.parameters(1, 2)
+  def test_geom_flex_solver_parameters(self, nworld):
+    """A geom's solver parameters also contribute when the other side is a flex."""
+    batches = {"geom_solref": 1, "geom_solimp": nworld}
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="Newton" cone="elliptic" solmix="series" iterations="100" tolerance="1e-12"/>
+        <worldbody>
+          <geom type="plane" size="2 2 .01" solref=".03 1" solimp=".7 .9 .03 .45 2"/>
+          <flexcomp name="sheet" type="grid" count="2 2 1" spacing=".1 .1 .1" pos="0 0 .005" radius=".015" dim="2" mass=".2">
+            <contact selfcollide="none" solref=".022 1.2" solimp=".7 .9 .04 .48 2.2"/>
+            <elasticity young="100" poisson=".3" damping=".01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=12,
+      njmax=48,
+      batch_sizes=batches,
+    )
+    qvel = np.tile(np.array([0.02, -0.03, -0.1], dtype=np.float32), (nworld, 4))
+    qvel[1:] *= 1.2
+    d.qvel.assign(qvel)
+    self._check_constraint_parameters(mjm, m, d, batches, contact=True)
+
+  def _check_constraint_parameters(self, mjm, m, d, fields, contact):
+    nworld = d.nworld
+    qpos, qvel = d.qpos.numpy(), d.qvel.numpy()
     for name in fields:
       field = vars(m)[name]
-      if model_worlds == 2:
+      if field.shape[0] == 2:
         values = field.numpy()
         values[1] *= 1.03
         field.assign(values)
@@ -609,12 +674,14 @@ class ConstraintAdjointTest(parameterized.TestCase):
     parameters = {name: vars(m)[name].numpy().astype(float) for name in fields}
 
     next_qvel = out.qvel.numpy()
+    if nworld == 2:
+      self.assertFalse(np.allclose(*next_qvel))
 
     def reference(check_forward=False):
       loss = 0.0
       for world in range(nworld):
         for name in fields:
-          getattr(mjm, name)[:] = parameters[name][world % model_worlds]
+          getattr(mjm, name)[:] = parameters[name][world % parameters[name].shape[0]]
         native = mujoco.MjData(mjm)
         native.qpos[:], native.qvel[:] = qpos[world], qvel[world]
         mujoco.mj_step(mjm, native)

@@ -14,6 +14,8 @@
 # ==============================================================================
 """Adjoints for contact and noncontact constraint residuals."""
 
+from typing import Any
+
 import warp as wp
 
 from mujoco_warp._src import collision_core
@@ -881,6 +883,47 @@ def _contact_jacobian_contract(
 
 
 @wp.func
+def _mix_solver_contract(a: wp.vec2, b: wp.vec2, solmix: int, seed: wp.vec2):
+  return wp.dot(collision_core.mix_solref(a, b, solmix), seed)
+
+
+@wp.func
+def _mix_solver_contract(a: vec5, b: vec5, solmix: int, seed: vec5):
+  return wp.dot(collision_core.mix_solimp(a, b, solmix), seed)
+
+
+@wp.func
+def _contact_solver_vjp(
+  # Model:
+  opt_solmix: int,
+  geom_priority: wp.array[int],
+  # In:
+  geom_param: wp.array2d[Any],
+  pairid: int,
+  geom: wp.vec2i,
+  worldid: int,
+  param_bar: Any,
+  # Out:
+  geom_grad_out: wp.array2d[Any],
+  pair_grad_out: wp.array2d[Any],
+):
+  """Accumulate the negative residual derivative for a contact's solref or solimp."""
+  if pairid >= 0:
+    if pair_grad_out:
+      wp.atomic_sub(pair_grad_out, worldid % pair_grad_out.shape[0], pairid, param_bar)
+  elif geom_grad_out:
+    w = worldid % geom_param.shape[0]
+    g0, g1 = geom[0], geom[1]
+    p0, p1 = geom_priority[g0], geom_priority[g1]
+    if p0 == p1:
+      grads = wp.grad(_mix_solver_contract)(geom_param[w, g0], geom_param[w, g1], opt_solmix, param_bar)
+      wp.atomic_sub(geom_grad_out, w, g0, grads[0])
+      wp.atomic_sub(geom_grad_out, w, g1, grads[1])
+    else:
+      wp.atomic_sub(geom_grad_out, w, g0 if p0 > p1 else g1, param_bar)
+
+
+@wp.func
 def _contact_material_vjp(
   # Model:
   geom_priority: wp.array[int],
@@ -1164,6 +1207,7 @@ def _contact_pose(
 @cache_kernel
 def _contact_residual(
   cone_type: int,
+  solver_grad: bool,
   geom_friction_grad: bool,
   pair_friction_grad: bool,
   project: bool,
@@ -1257,6 +1301,10 @@ def _contact_residual(
     res_contact_pos_out: wp.array[wp.vec3],
     res_contact_frame_out: wp.array[wp.mat33],
     res_efc_pos_out: wp.array2d[float],
+    geom_solref_grad_out: wp.array2d[wp.vec2],
+    geom_solimp_grad_out: wp.array2d[vec5],
+    pair_solref_grad_out: wp.array2d[wp.vec2],
+    pair_solimp_grad_out: wp.array2d[vec5],
     geom_friction_grad_out: wp.array2d[wp.vec3],
     pair_friction_grad_out: wp.array2d[vec5],
   ):
@@ -1358,7 +1406,7 @@ def _contact_residual(
     # _efc_row stores the normal position with its margin added back.
     margin = contact_includemargin_in[contactid]
     pos = (contact_dist_in[contactid] - margin) + margin
-    if wp.static(compact or geom_friction_grad or pair_friction_grad):
+    if wp.static(compact or solver_grad or geom_friction_grad or pair_friction_grad):
       pair = nxn_pairid[math.upper_tri_index(ngeom, wp.min(geom[0], geom[1]), wp.max(geom[0], geom[1]))][0]
     if wp.static(compact):
       # The Hessian uses the recorded dimension and friction directly. Only
@@ -1412,6 +1460,15 @@ def _contact_residual(
     if wp.static(not project):
       res_contact_frame_out[contactid] = frame_bar
       res_efc_pos_out[worldid, first_row] = dist_bar
+    if wp.static(solver_grad):
+      # The force law already uses solref for friction when the pair has no override.
+      solref_bar, solimp_bar = force_derivatives[8], force_derivatives[10]
+      _contact_solver_vjp(
+        opt_solmix, geom_priority, geom_solref, pair, geom, worldid, solref_bar, geom_solref_grad_out, pair_solref_grad_out
+      )
+      _contact_solver_vjp(
+        opt_solmix, geom_priority, geom_solimp, pair, geom, worldid, solimp_bar, geom_solimp_grad_out, pair_solimp_grad_out
+      )
     if wp.static(geom_friction_grad or pair_friction_grad):
       _contact_material_vjp(
         geom_priority,
@@ -2033,7 +2090,7 @@ def _flex_contact_residual(interpolated: bool, sparse: bool):
 
 def _flex_contact_backward(m: Model, d: Data, bc: BackwardContext):
   """Accumulates flex-contact residual cotangents at the recorded solver solution."""
-  material_fields = ("geom_friction", *BackwardFields.FLEX_MATERIAL)
+  material_fields = ("geom_solref", "geom_solimp", "geom_friction", *BackwardFields.FLEX_MATERIAL)
   material_grad = any(getattr(m, name).requires_grad for name in material_fields)
   material_bars = [wp.zeros(d.naconmax, dtype=dtype) if material_grad else None for dtype in (vec5, wp.vec2, vec5, float)]
   wp.launch(
@@ -2131,9 +2188,11 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool =
   # Only a single moving tree can use the same COM for both sides of every contact.
   single_free_base = project and m.ntree == 1 and bc.model_info is not None and bc.model_info.free_then_scalar
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  solver_grads = [vars(m)[name].grad for name in BackwardFields.CONTACT_SOLVER]
   wp.launch(
     _contact_residual(
       int(m.opt.cone),
+      any(grad is not None for grad in solver_grads),
       m.geom_friction.requires_grad,
       m.pair_friction.requires_grad,
       project,
@@ -2217,6 +2276,7 @@ def _contact_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool =
       bc.adj_contact_pos,
       bc.adj_contact_frame,
       bc.adj_efc_pos,
+      *solver_grads,
       m.geom_friction.grad,
       m.pair_friction.grad,
     ],

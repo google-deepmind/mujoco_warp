@@ -97,6 +97,7 @@ STEP_MODEL_FIELDS = (
   "tendon_solimp_fri",
   "tendon_frictionloss",
   *BackwardFields.CONSTRAINT_ROW,
+  *BackwardFields.CONTACT_SOLVER,
   "geom_friction",
   "pair_friction",
   *BackwardFields.FLEX_SMOOTH,

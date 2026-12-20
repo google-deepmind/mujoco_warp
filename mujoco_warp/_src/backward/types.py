@@ -227,7 +227,8 @@ class BackwardFields:
     "nxn_awake_tp_prefix",
   )
 
-  # Differentiable Model fields in the argument order of the noncontact residual kernel.
+  # Differentiable Model fields in the argument order of the constraint residual kernels.
+  CONTACT_SOLVER = ("geom_solref", "geom_solimp", "pair_solref", "pair_solimp")
   CONSTRAINT_ROW = (
     "jnt_solref",
     "jnt_solimp",

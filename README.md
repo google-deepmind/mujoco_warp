@@ -147,6 +147,8 @@ ctrl_grad = data[0].ctrl.grad
 
 Pass a separate `Data` output for each recorded step and preserve its contents until backward. For a loss on the final body or site poses, call `mjw.fwd_kinematics(m, data[-1])` inside the tape after the last step.
 
+To differentiate a contact solver parameter, enable its gradient before recording, for example `m.geom_solref.requires_grad = True`. After `tape.backward`, read `m.geom_solref.grad`. Contacts use `geom_solref` and `geom_solimp` according to geom priority and the solver mixing rule. Explicit contact pairs use `pair_solref` and `pair_solimp` instead. A nonzero `pair_solreffriction` overrides the elliptic friction reference and stays fixed during differentiation.
+
 Step gradients support rigid bodies, selected flex and tendon models, and muscle actuators. Use the Newton solver, Euler or implicitfast integration, and pyramidal or elliptic friction cones. Disable sleeping. The derivative assumes a converged solution and holds contact features and constraint branches fixed. If Newton or line search stops early, the gradient at the recorded acceleration can differ from the derivative of those finite iterations.
 
 # Batch Rendering

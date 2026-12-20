@@ -571,6 +571,19 @@ def mix_friction(
 
 
 @wp.func
+def _harmonic_mean(a: float, b: float) -> float:
+  """Mix positive solver parameters in series, returning zero if either is nonpositive."""
+  if a > 0.0 and b > 0.0:
+    # At equality min and max both differentiate through the same argument.
+    # A single ordering decision keeps one half of the derivative on each input.
+    lo, hi = a, b
+    if a > b:
+      lo, hi = b, a
+    return lo / (0.5 * (1.0 + lo / hi))
+  return 0.0
+
+
+@wp.func
 def mix_solref(
   # In:
   solref1: wp.vec2,
@@ -595,12 +608,7 @@ def mix_solref(
       if k1_zero or k2_zero:
         b = float(0.0)
         if k1_zero and k2_zero:
-          b1 = -r11
-          b2 = -r21
-          if b1 > 0.0 and b2 > 0.0:
-            lo = wp.min(b1, b2)
-            hi = wp.max(b1, b2)
-            b = lo / (0.5 * (1.0 + lo / hi))
+          b = _harmonic_mean(-r11, -r21)
         elif k1_zero:
           b = -r11
         else:
@@ -654,21 +662,9 @@ def mix_solimp(
 ) -> vec5:
   """Mix contact solver impedance parameters according to solmix rule."""
   if solmix == int(SolMix.SERIES.value):
-    d0 = float(0.0)
-    if solimp1[0] > 0.0 and solimp2[0] > 0.0:
-      lo0 = wp.min(solimp1[0], solimp2[0])
-      hi0 = wp.max(solimp1[0], solimp2[0])
-      d0 = lo0 / (0.5 * (1.0 + lo0 / hi0))
-
-    dw = float(0.0)
-    if solimp1[1] > 0.0 and solimp2[1] > 0.0:
-      lo1 = wp.min(solimp1[1], solimp2[1])
-      hi1 = wp.max(solimp1[1], solimp2[1])
-      dw = lo1 / (0.5 * (1.0 + lo1 / hi1))
-
     return vec5(
-      d0,
-      dw,
+      _harmonic_mean(solimp1[0], solimp2[0]),
+      _harmonic_mean(solimp1[1], solimp2[1]),
       0.5 * (solimp1[2] + solimp2[2]),
       0.5 * (solimp1[3] + solimp2[3]),
       0.5 * (solimp1[4] + solimp2[4]),
