@@ -40,6 +40,7 @@ from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import smooth_tendon as smooth_tendon_bwd
 from mujoco_warp._src.backward import solver as solver_bwd
 from mujoco_warp._src.backward import util as util_bwd
+from mujoco_warp._src.backward.io import copy_state_step as copy_state_step
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import BackwardFields
 from mujoco_warp._src.backward.types import ModelInfo
