@@ -393,9 +393,6 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   nwords_static = (matrix_size_static // block_size + 63) // 64
   if partial and (nwords_static != 1 or block_size > PARTIAL_TILE_MAX):
     raise ValueError("partial refactorization needs at most 64 tiles of at most 16 x 16")
-  # Warp keeps a branch under wp.static in a runtime condition, with its shared tiles: without
-  # partial, the kept-column tiles are the smallest an aligned load takes.
-  kept_size = block_size if partial else 4
 
   @wp.func
   def blocked_cholesky_sparse_tiles_factorize_solve_func(
@@ -432,33 +429,33 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
     # block-upper-triangular with diagonal blocks R_{tk,tk} = U_{tk,tk}^T and
     # off-diagonal blocks R_{ti,tk} = S_{ti,tk} U_{tk,tk}^{-1} (ti < tk).
     for tk in range(ntiles - 1, -1, -1):
-      refactor = True
       if wp.static(PARTIAL):
         # a column changes with its own column of A or with a column it reads
         bit = wp.uint64(1) << wp.uint64(tk)
         refactor = ((dirty_mask & bit) | (dirty_mask & row_mask[tk, 0])) != wp.uint64(0)
         if refactor:
           dirty_mask = dirty_mask | bit
-      # a kept column only substitutes, through tiles of its own: through those of a refactored
-      # column, with runtime branches around the products, it gained little
-      kept = tile_is_diag[tk] == 0 and not refactor
-      if wp.static(PARTIAL) and kept:
-        kept_k = tk * block_size
-        kept_view = wp.tile_view(rhs_tile, shape=(kept_size, 1), offset=(kept_k, 0))
-        kept_mask = row_mask[tk, 0]
-        while kept_mask != wp.uint64(0):
-          kept_j = ctz64(kept_mask) * block_size
-          kept_mask = kept_mask & (kept_mask - wp.uint64(1))
-          kept_R_kj = wp.tile_load(
-            U_out, shape=(kept_size, kept_size), offset=(kept_k, kept_j), storage="shared", bounds_check=False, aligned=True
+        elif tile_is_diag[tk] == 0:
+          # a kept column only substitutes, through tiles of its own
+          kept_k = tk * block_size
+          kept_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(kept_k, 0))
+          kept_mask = row_mask[tk, 0]
+          while kept_mask != wp.uint64(0):
+            kept_j = ctz64(kept_mask) * block_size
+            kept_mask = kept_mask & (kept_mask - wp.uint64(1))
+            kept_R_kj = wp.tile_load(
+              U_out, shape=(block_size, block_size), offset=(kept_k, kept_j), storage="shared", bounds_check=False, aligned=True
+            )
+            kept_y = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(kept_j, 0))
+            wp.tile_matmul(kept_R_kj, kept_y, kept_view, alpha=-1.0)
+          kept_U_kk = wp.tile_load(
+            U_out, shape=(block_size, block_size), offset=(kept_k, kept_k), storage="shared", bounds_check=False, aligned=True
           )
-          kept_y = wp.tile_view(rhs_tile, shape=(kept_size, 1), offset=(kept_j, 0))
-          wp.tile_matmul(kept_R_kj, kept_y, kept_view, alpha=-1.0)
-        kept_U_kk = wp.tile_load(
-          U_out, shape=(kept_size, kept_size), offset=(kept_k, kept_k), storage="shared", bounds_check=False, aligned=True
-        )
-        wp.tile_lower_solve_inplace(wp.tile_transpose(kept_U_kk), kept_view)
-      elif tile_is_diag[tk] == 0:
+          wp.tile_lower_solve_inplace(wp.tile_transpose(kept_U_kk), kept_view)
+          continue
+        else:
+          continue
+      if tile_is_diag[tk] == 0:
         k = tk * block_size
         rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
 
