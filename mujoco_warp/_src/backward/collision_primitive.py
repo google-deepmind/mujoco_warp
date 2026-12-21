@@ -491,7 +491,6 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
     contact_frame_in: wp.array[wp.mat33],
     contact_includemargin_in: wp.array[float],
     contact_geom_in: wp.array[wp.vec2i],
-    contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     contact_geomcollisionid_in: wp.array[int],
     nacon_in: wp.array[int],
@@ -510,8 +509,7 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
     hf_closest_feature: wp.array[wp.vec4i],
     adj_contact_pos: wp.array[wp.vec3],
     adj_contact_frame: wp.array[wp.mat33],
-    res_efc_pos: wp.array2d[float],
-    distance_bar: wp.array[float],
+    adj_contact_dist: wp.array[float],
     # Out:
     adj_geom_xpos_out: wp.array2d[wp.vec3],
     adj_geom_xquat_out: wp.array2d[wp.quat],
@@ -523,13 +521,7 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
     worldid = contact_worldid_in[cid]
     pos_bar = adj_contact_pos[cid] if adj_contact_pos else wp.vec3()
     frame_bar = adj_contact_frame[cid] if adj_contact_frame else wp.mat33()
-    efc = contact_efc_address_in[cid, 0]
-    dist_bar = float(0.0)
-    if efc >= 0:
-      dist_bar = res_efc_pos[worldid, efc]
-    # A sensor can see a contact in the gap with no constraint row.
-    if distance_bar:
-      dist_bar -= distance_bar[cid]
+    dist_bar = adj_contact_dist[cid]
     if dist_bar == 0.0 and pos_bar == wp.vec3() and frame_bar == wp.mat33():
       return
     g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
@@ -647,7 +639,7 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
 
 
 @event_scope
-def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext, distance_bar: wp.array | None = None):
+def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
   """Project geometry gradients from contact points, frames and distances onto qpos."""
   # Mirror forward dispatch, including its primitive box-box override.
   collision_table = MJ_COLLISION_TABLE
@@ -684,7 +676,6 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext, distance_bar: wp.ar
       d.contact.frame,
       d.contact.includemargin,
       d.contact.geom,
-      d.contact.efc_address,
       d.contact.worldid,
       d.contact.geomcollisionid,
       d.nacon,
@@ -702,8 +693,7 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext, distance_bar: wp.ar
       ctx.closest_feature if ctx else None,
       bc.adj_contact_pos,
       bc.adj_contact_frame,
-      bc.adj_efc_pos,
-      distance_bar,
+      bc.adj_contact_dist,
     ],
     outputs=[bc.res_geom_xpos, bc.res_geom_xquat, d.contact.includemargin.grad],
   )

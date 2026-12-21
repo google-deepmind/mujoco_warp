@@ -355,7 +355,6 @@ class SensorWorkspace:
   momentum: wp.array | None = None
   com: wp.array | None = None
   force: wp.array | None = None
-  distance: wp.array | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -453,7 +452,7 @@ class BackwardContext:
     smooth_children: child sums for the com_vel adjoint         (nworld, nbody, 6)
     adj_contact_pos: contact point cotangent                    (naconmax, 3)
     adj_contact_frame: contact frame cotangent                  (naconmax, 3, 3)
-    adj_efc_pos: constraint position cotangent                  (nworld, njmax)
+    adj_contact_dist: contact distance cotangent                (naconmax,)
     adj_cinert: spatial inertia cotangent from RNE              (nworld, nbody, 10)
     adj_cfrc_body: cotangent of the RNE force on each body      (nworld, nbody, 6)
     ten_length: replayed tendon length                          (nworld, ntendon)
@@ -528,7 +527,7 @@ class BackwardContext:
   smooth_children: array("nworld", "nbody", wp.spatial_vector) = None
   adj_contact_pos: array("naconmax", wp.vec3) = None
   adj_contact_frame: array("naconmax", wp.mat33) = None
-  adj_efc_pos: array("nworld", "njmax", float) = None
+  adj_contact_dist: array("naconmax", float) = None
 
   # Optional body cotangents are local to a world, even for shared parameters.
   adj_cinert: array("nworld", "nbody", vec10) = None

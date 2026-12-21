@@ -407,7 +407,7 @@ class ConstraintAdjointTest(parameterized.TestCase):
     for height, velocity in ((0.0, -0.2), (0.0, 2.0), (0.1, 0.0), (0.0, -0.2)):
       d.qpos.assign(np.array([[height], [0.1 - height]], np.float32)[:nworld])
       d.qvel.assign(np.array([[velocity], [-0.1]], np.float32)[:nworld])
-      for buf in (bc.adj_contact_pos, bc.adj_contact_frame, bc.adj_efc_pos):
+      for buf in (bc.adj_contact_pos, bc.adj_contact_frame, bc.adj_contact_dist):
         buf.fill_(wp.nan)
       if wp.get_device().is_cuda:
         wp.capture_launch(capture.graph)
@@ -415,11 +415,11 @@ class ConstraintAdjointTest(parameterized.TestCase):
         run()
       count = out.nacon.numpy()[0]
       self.assertEqual(count, int(height == 0.0) if nworld == 1 else 1)
-      for buf in (bc.adj_contact_pos, bc.adj_contact_frame):
+      for buf in (bc.adj_contact_pos, bc.adj_contact_frame, bc.adj_contact_dist):
         self.assertTrue(np.isfinite(buf.numpy()[:count]).all())
         self.assertTrue(np.isnan(buf.numpy()[count:]).all())
       if velocity > 0:
-        self.assertEqual(bc.adj_efc_pos.numpy()[0, out.contact.efc_address.numpy()[0, 0]], 0.0)
+        self.assertEqual(bc.adj_contact_dist.numpy()[0], 0.0)
       self.assertTrue(np.isfinite(d.qpos.grad.numpy()).all())
       self.assertTrue(np.isfinite(d.qvel.grad.numpy()).all())
       if nworld == 2:

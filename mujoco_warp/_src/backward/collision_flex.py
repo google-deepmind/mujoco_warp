@@ -231,14 +231,13 @@ def _prepare_features(rigid: bool):
     contact_flex_in: wp.array[wp.vec2i],
     contact_elem_in: wp.array[wp.vec2i],
     contact_vert_in: wp.array[wp.vec2i],
-    contact_efc_address_in: wp.array2d[int],
     contact_worldid_in: wp.array[int],
     nacon_in: wp.array[int],
     # In:
     iterations: int,
     pos_bar: wp.array[wp.vec3],
     frame_bar: wp.array[wp.mat33],
-    distance_bar: wp.array2d[float],
+    distance_bar: wp.array[float],
     # Data out:
     overflow_out: wp.array[int],
     # Out:
@@ -263,11 +262,10 @@ def _prepare_features(rigid: bool):
     if cid >= nacon_in[0]:
       return
     geom = contact_geom_in[cid]
-    row = contact_efc_address_in[cid, 0]
-    if geom[1] >= 0 or row < 0 or (geom[0] >= 0) != wp.static(rigid):
+    if geom[1] >= 0 or (geom[0] >= 0) != wp.static(rigid):
       return
     world = contact_worldid_in[cid]
-    if not _has_geometry_adjoint(pos_bar[cid], frame_bar[cid], distance_bar[world, row]):
+    if not _has_geometry_adjoint(pos_bar[cid], frame_bar[cid], distance_bar[cid]):
       return
     flex, elem, vert = contact_flex_in[cid], contact_elem_in[cid], contact_vert_in[cid]
     dim1 = 0 if vert[1] >= 0 else flex_dim[flex[1]]
@@ -478,13 +476,12 @@ def prepare_features(m: Model, d: Data, bc: BackwardContext):
         d.contact.flex,
         d.contact.elem,
         d.contact.vert,
-        d.contact.efc_address,
         d.contact.worldid,
         d.nacon,
         m.opt.ccd_iterations,
         bc.adj_contact_pos,
         bc.adj_contact_frame,
-        bc.adj_efc_pos,
+        bc.adj_contact_dist,
       ],
       outputs=[
         ctx.overflow,
@@ -775,7 +772,6 @@ def _geometry_contract(
   contact_flex_in: wp.array[wp.vec2i],
   contact_elem_in: wp.array[wp.vec2i],
   contact_vert_in: wp.array[wp.vec2i],
-  contact_efc_address_in: wp.array2d[int],
   contact_worldid_in: wp.array[int],
   nacon_in: wp.array[int],
   # In:
@@ -788,7 +784,7 @@ def _geometry_contract(
   self_valid: wp.array[bool],
   pos_bar: wp.array[wp.vec3],
   frame_bar: wp.array[wp.mat33],
-  distance_bar: wp.array2d[float],
+  distance_bar: wp.array[float],
   # Out:
   phi_out: wp.array[float],
 ):
@@ -798,11 +794,8 @@ def _geometry_contract(
   geom, flex = contact_geom_in[cid], contact_flex_in[cid]
   if geom[0] >= 0 and geom[1] >= 0:
     return
-  row = contact_efc_address_in[cid, 0]
-  if row < 0:
-    return
   world = contact_worldid_in[cid]
-  position_seed, frame_seed, distance_seed = pos_bar[cid], frame_bar[cid], distance_bar[world, row]
+  position_seed, frame_seed, distance_seed = pos_bar[cid], frame_bar[cid], distance_bar[cid]
   if not _has_geometry_adjoint(position_seed, frame_seed, distance_seed):
     return
   elem, vert = contact_elem_in[cid], contact_vert_in[cid]
@@ -949,7 +942,6 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
     (d.contact.flex, None),
     (d.contact.elem, None),
     (d.contact.vert, None),
-    (d.contact.efc_address, None),
     (d.contact.worldid, None),
     (d.nacon, None),
     (ctx.normal if ctx else None, None),
@@ -961,7 +953,7 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
     (ctx.flex_valid if ctx else None, None),
     (bc.adj_contact_pos, None),
     (bc.adj_contact_frame, None),
-    (bc.adj_efc_pos, None),
+    (bc.adj_contact_dist, None),
   ]
   phi = wp.empty(d.naconmax, dtype=float)
   util_bwd.launch_vjp(_geometry_contract, d.naconmax, pairs, [phi], [wp.ones_like(phi)])

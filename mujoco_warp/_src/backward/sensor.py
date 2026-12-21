@@ -376,7 +376,7 @@ def _contact_sensor_vjp(maxmatch: int, deterministic: bool = False):
     res_com_out: wp.array2d[wp.vec3],
     res_contact_pos_out: wp.array[wp.vec3],
     res_contact_frame_out: wp.array[wp.mat33],
-    distance_bar_out: wp.array[float],
+    res_contact_dist_out: wp.array[float],
     force_bar_out: wp.array[wp.spatial_vector],
   ):
     """Scatter to the exact contacts chosen by the corresponding forward sensor stage."""
@@ -485,7 +485,7 @@ def _contact_sensor_vjp(maxmatch: int, deterministic: bool = False):
           t_bar = _signed(_seed(seed, w, adr), direction)
           adr += 3
         if dist:
-          wp.atomic_add(distance_bar_out, cid, seed[w, adr])
+          wp.atomic_sub(res_contact_dist_out, cid, seed[w, adr])
           adr += 1
         if pos:
           point_bar = _seed(seed, w, adr)
@@ -529,7 +529,7 @@ def _contact_sensor_vjp(maxmatch: int, deterministic: bool = False):
 def contact_backward(step: SavedStep, d: Data, scratch: SensorWorkspace):
   """Reuse one set of contact cotangents across the tape, not one per sensor or stage."""
   m, bc = step.m, step.context
-  scratch.distance.zero_()
+  bc.adj_contact_dist.zero_()
   if scratch.force is not None:
     scratch.force.zero_()
   bc.adj_contact_pos.zero_()
@@ -561,5 +561,5 @@ def contact_backward(step: SavedStep, d: Data, scratch: SensorWorkspace):
         matches,
         step.d_out.sensordata.grad,
       ],
-      outputs=[scratch.velocity, scratch.com, bc.adj_contact_pos, bc.adj_contact_frame, scratch.distance, scratch.force],
+      outputs=[scratch.velocity, scratch.com, bc.adj_contact_pos, bc.adj_contact_frame, bc.adj_contact_dist, scratch.force],
     )

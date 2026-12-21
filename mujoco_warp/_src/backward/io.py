@@ -298,7 +298,7 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
     bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
     bc.adj_contact_pos = _empty(d.contact.pos)
     bc.adj_contact_frame = _empty(d.contact.frame)
-    bc.adj_efc_pos = _empty(d.efc.pos)
+    bc.adj_contact_dist = _empty(d.contact.dist)
 
   motion = sensors is not None and sensors.motion
   fused = not motion and smooth_bwd.use_fused_rne(m, bc.model_info)
@@ -319,10 +319,8 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
       bc.sensors.acceleration = _empty(d.cacc)
       bc.sensors.momentum = _empty(d.subtree_com)
       bc.sensors.com = _empty(d.subtree_com)
-    if contacts:
-      bc.sensors.distance = _empty(d.contact.dist)
-      if sensors.force:
-        bc.sensors.force = wp.empty(d.naconmax, dtype=wp.spatial_vector)
+    if contacts and sensors.force:
+      bc.sensors.force = wp.empty(d.naconmax, dtype=wp.spatial_vector)
 
 
 def prepare_kinematics(m: Model, d: Data, bc: BackwardContext):

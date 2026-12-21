@@ -390,6 +390,56 @@ class SensorTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
 
+  @parameterized.product(nworld=(1, 2), case=(("pyramidal", 1, True), ("pyramidal", 3, False), ("elliptic", 3, False)))
+  def test_flex_contact_sensor(self, nworld, case):
+    """A force sensor seeds the flex solve. A distance sensor also sees contacts in the gap."""
+    cone, condim, gap = case
+    njmax = 0 if gap else 24
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option cone="{cone}" gravity="0 0 0" timestep=".001" iterations="80" tolerance="1e-12"/>
+        <worldbody>
+          <geom type="plane" size="1 1 .1" gap=".01" condim="{condim}"/>
+          <flexcomp name="sheet" type="grid" count="2 2 1" dim="2" mass="1"
+                    spacing=".2 .2 .2" pos=".02 .03 {0.025 if gap else 0.015}" radius=".02">
+            <contact selfcollide="none" condim="{condim}"/>
+            <elasticity young="1000" poisson=".3" damping=".1"/>
+          </flexcomp>
+        </worldbody>
+        <sensor>
+          <contact data="dist pos" reduce="mindist"/>
+          <contact data="force" reduce="netforce"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=njmax,
+    )
+    q = np.zeros(d.qpos.shape, np.float32)
+    q[0, 2] = -0.002
+    if nworld == 2:
+      q[1, 5] = -0.003
+      q[1, 8] = 0.006
+    d.qpos.assign(q)
+    d.qvel.assign(np.tile(np.array([[0.05, 0.01, -0.002], [-0.04, 0.02, 0.003]], np.float32)[:nworld], (1, 4)))
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=8, njmax=njmax)
+    out.sensordata.requires_grad = True
+    out.sensordata.fill_(wp.inf)
+    seed = np.array([[1.0, 0.3, 0.2, -0.5, 0.1, 0.2, 0.3], [-0.7, 0.0, 0.1, 0.4, 0.3, -0.1, 0.2]], np.float32)[:nworld]
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.sensordata: wp.array(seed)})
+    self.assertFalse(out.overflow.numpy().any())
+    self.assertGreater(out.nacon.numpy()[0], 0)
+    rows = 0 if gap else (3 if cone == "elliptic" else 4)
+    np.testing.assert_array_equal(out.nefc.numpy(), np.array([4, 3])[:nworld] * rows)
+    _check_sensor_derivatives(self, mjm, d, out, seed, np.zeros_like(q), rtol=2e-3, atol=1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*out.sensordata.numpy()))
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
   @parameterized.product(nworld=(1, 2), cone=("pyramidal", "elliptic"), gap=(False, True))
   def test_contact_sensor(self, nworld, cone, gap):
     """Forward match IDs include both orderings and contacts without a constraint."""

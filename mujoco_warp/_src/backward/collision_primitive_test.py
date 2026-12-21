@@ -162,7 +162,7 @@ def _capsule_box_miss_replay(
 class CollisionAdjointTest(parameterized.TestCase):
   """Contact distance, position and frame gradients match native geometry."""
 
-  def _check_contact_qpos_fd(self, mjm, d, actual, qpos, worlds, addresses, positions, frames, distances, msg=""):
+  def _check_contact_qpos_fd(self, mjm, d, actual, qpos, worlds, positions, frames, distances, msg=""):
     """Compare analytical contact pose qpos gradients against central FD of mj_forward."""
     for world in range(d.nworld):
       native = mujoco.MjData(mjm)
@@ -191,7 +191,7 @@ class CollisionAdjointTest(parameterized.TestCase):
           mujoco.mj_forward(mjm, native)
           values.append(
             sum(
-              float(distances[world, addresses[cid]]) * contact.dist
+              float(distances[cid]) * contact.dist
               + positions[cid] @ contact.pos
               + np.sum(frames[cid] * contact.frame.reshape(3, 3))
               for cid, contact in zip(ids, contacts())
@@ -415,15 +415,13 @@ class CollisionAdjointTest(parameterized.TestCase):
     frame_seed = np.linspace(-0.2, 0.3, 9, dtype=np.float32).reshape(3, 3)
     positions = np.zeros(d.contact.pos.shape + (3,), np.float32)
     frames = np.zeros(d.contact.frame.shape + (3, 3), np.float32)
-    distances = np.zeros(d.efc.pos.shape, np.float32)
+    distances = np.zeros(d.contact.dist.shape, np.float32)
     worlds = d.contact.worldid.numpy()[:count]
-    addresses = d.contact.efc_address.numpy()[:count, 0]
     for cid, world in enumerate(worlds):
-      self.assertGreaterEqual(addresses[cid], 0)
       scale = (world + 1) * (1 + 0.1 * cid)
       positions[cid] = scale * position_seed
       frames[cid] = scale * frame_seed
-      distances[world, addresses[cid]] = 0.7 * scale
+      distances[cid] = 0.7 * scale
     bc.res_qpos.fill_(0.25)
     # Pose residuals must not write an unregistered model-parameter gradient.
     m.geom_size.requires_grad = True
@@ -434,10 +432,10 @@ class CollisionAdjointTest(parameterized.TestCase):
     bc.kinematic_res_dof.fill_(wp.inf)
     bc.adj_contact_pos = wp.array(positions, dtype=wp.vec3)
     bc.adj_contact_frame = wp.array(frames, dtype=wp.mat33)
-    bc.adj_efc_pos = wp.array(distances)
+    bc.adj_contact_dist = wp.array(distances)
     collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
     actual = bc.res_qpos.numpy() - 0.25
-    self._check_contact_qpos_fd(mjm, d, actual, qpos, worlds, addresses, positions, frames, distances, msg=name)
+    self._check_contact_qpos_fd(mjm, d, actual, qpos, worlds, positions, frames, distances, msg=name)
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
     np.testing.assert_array_equal(m.geom_size.grad.numpy(), 0.25)
@@ -484,21 +482,20 @@ class CollisionAdjointTest(parameterized.TestCase):
     bc = io_bwd.create_context(m, d)
     io_bwd.reset(m, bc)
     worlds = d.contact.worldid.numpy()[:count]
-    addresses = d.contact.efc_address.numpy()[:count, 0]
     pos_seed = np.zeros(d.contact.pos.shape + (3,), np.float32)
     frame_seed = np.zeros(d.contact.frame.shape + (3, 3), np.float32)
-    dist_seed = np.zeros(d.efc.pos.shape, np.float32)
+    dist_seed = np.zeros(d.contact.dist.shape, np.float32)
     pos_seed[:count] = np.linspace(-0.2, 0.3, 3 * count, dtype=np.float32).reshape(count, 3)
     frame_seed[:count] = np.linspace(0.1, -0.25, 9 * count, dtype=np.float32).reshape(count, 3, 3)
     for cid in range(count):
-      dist_seed[0, addresses[cid]] = 0.5 + 0.1 * cid
+      dist_seed[cid] = 0.5 + 0.1 * cid
     bc.adj_cdof.zero_()
     bc.adj_subtree_com.zero_()
     bc.adj_contact_pos = wp.array(pos_seed, dtype=wp.vec3)
     bc.adj_contact_frame = wp.array(frame_seed, dtype=wp.mat33)
-    bc.adj_efc_pos = wp.array(dist_seed)
+    bc.adj_contact_dist = wp.array(dist_seed)
     collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
-    self._check_contact_qpos_fd(mjm, d, bc.res_qpos.numpy(), d.qpos.numpy(), worlds, addresses, pos_seed, frame_seed, dist_seed)
+    self._check_contact_qpos_fd(mjm, d, bc.res_qpos.numpy(), d.qpos.numpy(), worlds, pos_seed, frame_seed, dist_seed)
 
   @parameterized.parameters(1, 2)
   def test_convex_mesh_clipping(self, nworld):
@@ -546,17 +543,16 @@ class CollisionAdjointTest(parameterized.TestCase):
     rng = np.random.default_rng(78)
     pos = rng.normal(size=(*d.contact.pos.shape, 3)).astype(np.float32)
     frame = rng.normal(size=(*d.contact.frame.shape, 3, 3)).astype(np.float32)
-    dist = rng.normal(size=d.efc.pos.shape).astype(np.float32)
+    dist = rng.normal(size=d.contact.dist.shape).astype(np.float32)
     bc.adj_contact_pos = wp.array(pos, dtype=wp.vec3)
     bc.adj_contact_frame = wp.array(frame, dtype=wp.mat33)
-    bc.adj_efc_pos = wp.array(dist)
+    bc.adj_contact_dist = wp.array(dist)
     bc.res_qpos.zero_()
     bc.adj_cdof.zero_()
     bc.adj_subtree_com.zero_()
     collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
     worlds = d.contact.worldid.numpy()[:count]
-    addresses = d.contact.efc_address.numpy()[:count, 0]
-    self._check_contact_qpos_fd(mjm, d, bc.res_qpos.numpy(), qpos, worlds, addresses, pos, frame, dist)
+    self._check_contact_qpos_fd(mjm, d, bc.res_qpos.numpy(), qpos, worlds, pos, frame, dist)
     if nworld == 2:
       self.assertFalse(np.allclose(*bc.res_qpos.numpy()))
 
