@@ -36,7 +36,6 @@ from mujoco_warp._src.backward import smooth_flex as smooth_flex_bwd
 from mujoco_warp._src.backward import util as util_bwd
 from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.backward.types import BackwardFields
-from mujoco_warp._src.backward.types import SensorWorkspace
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINMU
 from mujoco_warp._src.types import MJ_MINVAL
@@ -2301,12 +2300,13 @@ def _contact_backward(
   bc: BackwardContext,
   *,
   compact: bool = False,
-  sensors: SensorWorkspace | None = None,
+  sensors: bool = False,
   qacc_grad: wp.array | None = None,
 ):
   """Accumulate contact derivatives directly or through the geometry pose gradients."""
   pre_solve = qacc_grad is not None
-  project = sensors is None and use_contact_projection(m, d)
+  project = not sensors and use_contact_projection(m, d)
+  force_bar = bc.adj_contact_force if sensors else None
   if not project and not pre_solve:
     bc.adj_subtree_com.zero_()
     bc.adj_cdof.zero_()
@@ -2328,8 +2328,8 @@ def _contact_backward(
       m.nq if det_atomics else 0,
       det_atomics,
       compact,
-      sensors is not None,
-      sensors is not None and sensors.force is not None,
+      sensors,
+      force_bar is not None,
       pre_solve,
     ),
     dim=d.naconmax,
@@ -2396,7 +2396,7 @@ def _contact_backward(
       d.efc.state,
       d.nacon,
       bc.lam,
-      sensors.force if sensors else None,
+      force_bar,
     ],
     outputs=[
       bc.res_qpos if project else None,
@@ -2414,7 +2414,7 @@ def _contact_backward(
   )
 
   if m.nflex:
-    _flex_contact_backward(m, d, bc, sensors.force if sensors else None, qacc_grad)
+    _flex_contact_backward(m, d, bc, force_bar, qacc_grad)
   if not project and not pre_solve:
     _contact_geometry_backward(m, d, bc)
 
@@ -2429,18 +2429,16 @@ def _contact_geometry_backward(m: Model, d: Data, bc: BackwardContext):
     smooth_flex_bwd.scatter_vertex_gradients(m, d, bc, bc.res_flexvert_xpos, bc.res_qpos, mocap_scale=-1.0)
 
 
-def contact_acceleration_backward(m: Model, d: Data, bc: BackwardContext, sensors: SensorWorkspace, qacc_grad: wp.array):
+def contact_acceleration_backward(m: Model, d: Data, bc: BackwardContext, qacc_grad: wp.array):
   """Use recorded forces and active sets before the Hessian workspace is populated."""
-  if bc.solver_ctx is not None and sensors.force is not None:
-    _contact_backward(m, d, bc, sensors=sensors, qacc_grad=qacc_grad)
+  if bc.solver_ctx is not None and bc.adj_contact_force is not None:
+    _contact_backward(m, d, bc, sensors=True, qacc_grad=qacc_grad)
 
 
-def constraint_backward(
-  m: Model, d: Data, bc: BackwardContext, *, compact: bool = False, sensors: SensorWorkspace | None = None
-):
+def constraint_backward(m: Model, d: Data, bc: BackwardContext, *, compact: bool = False, sensors: bool = False):
   """Contract constraint forces with the implicit multiplier at the recorded acceleration."""
   if bc.solver_ctx is None:
-    if sensors is not None:
+    if sensors:
       bc.adj_cdof.zero_()
       bc.adj_subtree_com.zero_()
       _contact_geometry_backward(m, d, bc)

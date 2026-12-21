@@ -1038,28 +1038,15 @@ def step_backward(step: SavedStep):
   elif step.replay_poses:
     # Forward ran on d_out. Its fixed geom poses survive the kinematics refresh.
     d_bwd = io_bwd.replay_kinematics(m, d_out, d_bwd, bc)
-  motion = bc.sensors if sensors is not None and sensors.motion else None
-  contacts = bc.sensors if sensors is not None and step.matches and bc.adj_contact_pos is not None else None
+  motion = sensors is not None and sensors.motion
+  contacts = sensors is not None and bool(step.matches) and bc.adj_contact_pos is not None
   if sensors is not None:
-    if motion is not None:
-      motion.velocity.zero_()
-      motion.acceleration.zero_()
-      motion.momentum.zero_()
-      motion.com.zero_()
-    if contacts is not None:
-      measured = d_bwd
-      if d_bwd.contact is not step.d_bwd.contact:
-        measured = dataclasses.replace(d_bwd, contact=step.d_bwd.contact)
-      sensor_bwd.contact_backward(step, measured, contacts)
-      constraint_bwd.contact_acceleration_backward(m, measured, bc, contacts, d_out.qacc.grad)
-    if sensors.ncontact < m.nsensor:
-      sensor_bwd.motion_backward(step, d_bwd, bc.sensors)
-    d_out.sensordata.grad.zero_()
+    sensor_bwd.sensor_backward(step, d_bwd, contacts=contacts)
   d_bwd = io_bwd.solver_data(d_bwd, bc)
   uses_velocity_solve = integration.Q is not None
   stream = None
   # Tendon and flex residuals share scratch with their force derivatives.
-  if bc.solver_ctx is not None and motion is None and not (m.ntendon or m.nflex) and smooth_bwd.use_fused_rne(m, bc.model_info):
+  if bc.solver_ctx is not None and not motion and not (m.ntendon or m.nflex) and smooth_bwd.use_fused_rne(m, bc.model_info):
     stream = side_stream(d_in.qpos.device)
 
   # Expand noncontact rows alongside integration. Both must finish before the Hessian solve.

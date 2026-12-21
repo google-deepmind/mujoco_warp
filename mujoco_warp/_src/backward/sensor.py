@@ -16,18 +16,20 @@
 """Sensor pullbacks for a recorded step, with the forward reduction and solver branches fixed.
 
 Set `d_out.sensordata.requires_grad = True` before recording a step that feeds a sensor loss.
-State-only tapes skip the sensor workspace and keep the fused dynamics kernels.
+State-only tapes skip sensor gradients and keep the fused dynamics kernels.
 """
+
+import dataclasses
 
 import warp as wp
 
 from mujoco_warp._src import math
 from mujoco_warp._src import sensor
 from mujoco_warp._src import support
+from mujoco_warp._src.backward import constraint as constraint_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.backward.types import SensorInfo
-from mujoco_warp._src.backward.types import SensorWorkspace
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ConDataField
 from mujoco_warp._src.types import Data
@@ -190,7 +192,6 @@ def _motion_vjp(nv: int, deterministic: bool = False):
     vel_bar_out: wp.array2d[wp.spatial_vector],
     acc_bar_out: wp.array2d[wp.spatial_vector],
     momentum_bar_out: wp.array2d[wp.vec3],
-    res_com_out: wp.array2d[wp.vec3],
     body_iquat_grad_out: wp.array2d[wp.quat],
   ):
     w, s = wp.tid()
@@ -269,16 +270,15 @@ def _motion_vjp(nv: int, deterministic: bool = False):
     offset_bar += wp.cross(linear_bar, omega)
     wp.atomic_add(vel_bar_out, w, body, wp.spatial_vector(omega_bar, linear_bar))
     wp.atomic_add(site_xpos_grad_out, w, obj, offset_bar)
-    wp.atomic_add(res_com_out, w, root, offset_bar)
     torque = wp.cross(world_bar, measurement)
     wp.atomic_add(xquat_grad_out, w, body, smooth_bwd.mocap_quat_vjp(xquat_in[w, body], torque))
 
   return kernel
 
 
-def motion_backward(step: SavedStep, d: Data, scratch: SensorWorkspace):
+def _motion_backward(step: SavedStep, d: Data):
   """Accumulate direct sensor seeds before integration consumes the qacc gradient."""
-  m, d_in, out = step.m, step.d_in, step.d_out
+  m, d_in, out, bc = step.m, step.d_in, step.d_out, step.context
   wp.launch(
     _motion_vjp(m.nv, bool(m.opt.deterministic & DeterminismType.ATOMICS)),
     dim=(d.nworld, m.nsensor),
@@ -318,10 +318,9 @@ def motion_backward(step: SavedStep, d: Data, scratch: SensorWorkspace):
       out.qacc.grad,
       out.xquat.grad,
       out.site_xpos.grad,
-      scratch.velocity,
-      scratch.acceleration,
-      scratch.momentum,
-      scratch.com,
+      bc.adj_cvel,
+      bc.adj_cacc,
+      bc.adj_subtree_angmom,
       m.body_iquat.grad,
     ],
   )
@@ -373,7 +372,6 @@ def _contact_sensor_vjp(maxmatch: int, deterministic: bool = False):
     seed: wp.array2d[float],
     # Out:
     vel_bar_out: wp.array2d[wp.spatial_vector],
-    res_com_out: wp.array2d[wp.vec3],
     res_contact_pos_out: wp.array[wp.vec3],
     res_contact_frame_out: wp.array[wp.mat33],
     res_contact_dist_out: wp.array[float],
@@ -516,7 +514,6 @@ def _contact_sensor_vjp(maxmatch: int, deterministic: bool = False):
             wp.atomic_add(vel_bar_out, w, body, wp.spatial_vector(dw, dl))
             arm_bar = wp.cross(dl, omega)
             point_bar += arm_bar
-            wp.atomic_add(res_com_out, w, root, arm_bar)
       if net or force or torque:
         wp.atomic_add(force_bar_out, cid, wp.spatial_vector(f_bar, t_bar))
       # Geometry is accumulated in the residual buffers, subtracted at final writeback.
@@ -526,12 +523,12 @@ def _contact_sensor_vjp(maxmatch: int, deterministic: bool = False):
   return kernel
 
 
-def contact_backward(step: SavedStep, d: Data, scratch: SensorWorkspace):
-  """Reuse one set of contact cotangents across the tape, not one per sensor or stage."""
+def _contact_backward(step: SavedStep, d: Data):
+  """Accumulate all sensor stages into the recorded contacts."""
   m, bc = step.m, step.context
   bc.adj_contact_dist.zero_()
-  if scratch.force is not None:
-    scratch.force.zero_()
+  if bc.adj_contact_force is not None:
+    bc.adj_contact_force.zero_()
   bc.adj_contact_pos.zero_()
   bc.adj_contact_frame.zero_()
   for ids, counts, matches in step.matches:
@@ -561,5 +558,25 @@ def contact_backward(step: SavedStep, d: Data, scratch: SensorWorkspace):
         matches,
         step.d_out.sensordata.grad,
       ],
-      outputs=[scratch.velocity, scratch.com, bc.adj_contact_pos, bc.adj_contact_frame, bc.adj_contact_dist, scratch.force],
+      outputs=[bc.adj_cvel, bc.adj_contact_pos, bc.adj_contact_frame, bc.adj_contact_dist, bc.adj_contact_force],
     )
+
+
+def sensor_backward(step: SavedStep, d: Data, *, contacts: bool):
+  """Accumulate sensor gradients before integration consumes the acceleration seed."""
+  bc = step.context
+  info = bc.model_info.sensors
+  if info.motion:
+    bc.adj_cvel.zero_()
+    if bc.adj_cacc is not None:
+      bc.adj_cacc.zero_()
+    if bc.adj_subtree_angmom is not None:
+      bc.adj_subtree_angmom.zero_()
+  if contacts:
+    # The signed matches refer to the recorded row addresses, even after replay.
+    measured = d if d.contact is step.d_bwd.contact else dataclasses.replace(d, contact=step.d_bwd.contact)
+    _contact_backward(step, measured)
+    constraint_bwd.contact_acceleration_backward(step.m, measured, bc, step.d_out.qacc.grad)
+  if info.ncontact < step.m.nsensor:
+    _motion_backward(step, d)
+  step.d_out.sensordata.grad.zero_()

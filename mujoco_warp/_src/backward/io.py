@@ -37,7 +37,6 @@ from mujoco_warp._src.backward.types import SavedFwdKinematics
 from mujoco_warp._src.backward.types import SavedIntegration
 from mujoco_warp._src.backward.types import SavedStep
 from mujoco_warp._src.backward.types import SensorInfo
-from mujoco_warp._src.backward.types import SensorWorkspace
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
@@ -292,7 +291,7 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
   """Allocate scratch once, including any sensor fields first needed by an earlier step."""
   if bc.lam is None:
     _prepare_dynamics(m, d, bc, tiled_advance)
-  elif sensors is None or bc.sensors is not None:
+  elif sensors is None:
     return
 
   # Direct CUDA projection bypasses contact cotangents. A sensor can also
@@ -317,15 +316,12 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
     bc.adj_cvel = _empty(d.cvel)
     bc.smooth_children = _empty(d.cvel) if m.nbody > smooth.WORLD_SUM_BLOCK else None
 
-  if sensors is not None:
-    bc.sensors = SensorWorkspace()
-    if motion:
-      bc.sensors.velocity = _empty(d.cvel)
-      bc.sensors.acceleration = _empty(d.cacc)
-      bc.sensors.momentum = _empty(d.subtree_com)
-      bc.sensors.com = _empty(d.subtree_com)
-    if contacts and sensors.force:
-      bc.sensors.force = wp.empty(d.naconmax, dtype=wp.spatial_vector)
+  if motion and m.sensor_rne_postconstraint and bc.adj_cacc is None:
+    bc.adj_cacc = _empty(d.cacc)
+  if motion and m.sensor_subtree_vel and bc.adj_subtree_angmom is None:
+    bc.adj_subtree_angmom = _empty(d.subtree_angmom)
+  if contacts and sensors.force and bc.adj_contact_pos is not None and bc.adj_contact_force is None:
+    bc.adj_contact_force = wp.empty(d.naconmax, dtype=wp.spatial_vector)
 
 
 def prepare_kinematics(m: Model, d: Data, bc: BackwardContext):

@@ -180,7 +180,9 @@ class SensorTest(parameterized.TestCase):
       mjw.step(m, d, out)
     tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
     step = next(diff.recorded_states(tape))[1]
-    self.assertIsNone(step.context.sensors)
+    self.assertIsNone(step.context.adj_cacc)
+    self.assertIsNone(step.context.adj_subtree_angmom)
+    self.assertIsNone(step.context.adj_contact_force)
     self.assertIsNone(out.sensordata.grad)
     np.testing.assert_allclose(d.qvel.grad.numpy(), 1.0, atol=1e-6)
 
@@ -548,8 +550,12 @@ class SensorTest(parameterized.TestCase):
     with wp.Tape() as tape:
       mjw.step(m, d, out)
     step = next(diff.recorded_states(tape))[1]
-    self.assertIsNone(step.context.sensors)
+    self.assertIsNone(step.context.adj_cacc)
+    self.assertIsNone(step.context.adj_subtree_angmom)
     tape.backward(grads={out.sensordata: wp.array(seed), out.qvel: wp.array(vseed)})
+    self.assertIsNotNone(step.context.adj_cacc)
+    self.assertIsNotNone(step.context.adj_subtree_angmom)
+    self.assertIsNone(step.context.adj_contact_force)
     np.testing.assert_array_equal(out.sensordata.grad.numpy(), 0.0)
     _check_sensor_derivatives(self, mjm, d, out, seed, vseed)
     if nworld == 2:

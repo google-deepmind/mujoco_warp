@@ -346,17 +346,6 @@ class SensorInfo:
   unsupported: tuple[str, ...] = ()
 
 
-@dataclasses.dataclass
-class SensorWorkspace:
-  """Only allocated on a backward pass with a sensordata gradient."""
-
-  velocity: wp.array | None = None
-  acceleration: wp.array | None = None
-  momentum: wp.array | None = None
-  com: wp.array | None = None
-  force: wp.array | None = None
-
-
 @dataclasses.dataclass(frozen=True)
 class ModelInfo:
   """Model indices shared by backward passes.
@@ -425,7 +414,6 @@ class BackwardContext:
     efc_state: constraint state at the recorded acceleration    (nworld, njmax_pad)
     res_qpos: position derivative of the contracted residual    (nworld, nq)
     res_qvel: velocity derivative of the contracted residual    (nworld, nv)
-    sensors: shared scratch for direct sensor contributions
     xpos: replayed body position                                (nworld, nbody, 3)
     xquat: replayed body orientation                            (nworld, nbody, 4)
     xanchor: replayed joint anchor                              (nworld, njnt, 3)
@@ -442,6 +430,8 @@ class BackwardContext:
     adj_cdof: motion axis cotangent                             (nworld, nv, 6)
     adj_cdof_dot: motion axis time derivative cotangent         (nworld, nv, 6)
     adj_cvel: body velocity cotangent                           (nworld, nbody, 6)
+    adj_cacc: body acceleration cotangent                       (nworld, nbody, 6)
+    adj_subtree_angmom: subtree angular momentum cotangent       (nworld, nbody, 3)
     adj_subtree_com: subtree center of mass cotangent           (nworld, nbody, 3)
     adj_xipos: body center of mass cotangent                    (nworld, nbody, 3)
     adj_xiquat: body inertia orientation cotangent              (nworld, nbody, 4)
@@ -453,6 +443,7 @@ class BackwardContext:
     adj_contact_pos: contact point cotangent                    (naconmax, 3)
     adj_contact_frame: contact frame cotangent                  (naconmax, 3, 3)
     adj_contact_dist: contact distance cotangent                (naconmax,)
+    adj_contact_force: contact wrench cotangent                 (naconmax, 6)
     adj_cinert: spatial inertia cotangent from RNE              (nworld, nbody, 10)
     adj_cfrc_body: cotangent of the RNE force on each body      (nworld, nbody, 6)
     ten_length: replayed tendon length                          (nworld, ntendon)
@@ -500,7 +491,6 @@ class BackwardContext:
   efc_state: array("nworld", "njmax_pad", int) = None
   res_qpos: array("nworld", "nq", float) = None
   res_qvel: array("nworld", "nv", float) = None
-  sensors: SensorWorkspace | None = None
 
   # Only needed when a later call overwrites the step's pose outputs.
   xpos: array("nworld", "nbody", wp.vec3) = None
@@ -521,6 +511,8 @@ class BackwardContext:
   adj_cdof: array("nworld", "nv", wp.spatial_vector) = None
   adj_cdof_dot: array("nworld", "nv", wp.spatial_vector) = None
   adj_cvel: array("nworld", "nbody", wp.spatial_vector) = None
+  adj_cacc: array("nworld", "nbody", wp.spatial_vector) = None
+  adj_subtree_angmom: array("nworld", "nbody", wp.vec3) = None
   adj_subtree_com: array("nworld", "nbody", wp.vec3) = None
   adj_xipos: array("nworld", "nbody", wp.vec3) = None
   adj_xiquat: array("nworld", "nbody", wp.quat) = None
@@ -532,6 +524,7 @@ class BackwardContext:
   adj_contact_pos: array("naconmax", wp.vec3) = None
   adj_contact_frame: array("naconmax", wp.mat33) = None
   adj_contact_dist: array("naconmax", float) = None
+  adj_contact_force: array("naconmax", wp.spatial_vector) = None
 
   # Optional body cotangents are local to a world, even for shared parameters.
   adj_cinert: array("nworld", "nbody", vec10) = None
