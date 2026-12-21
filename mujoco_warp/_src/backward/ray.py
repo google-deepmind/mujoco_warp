@@ -21,6 +21,7 @@ import warp as wp
 
 from mujoco_warp._src import diff
 from mujoco_warp._src import math
+from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import GeomType
@@ -198,6 +199,8 @@ def record_rays(
   for i, out in enumerate(outputs):
     if any(diff.overlaps(out, a) for a in (*inputs, *outputs[:i]) if a is not None):
       raise ValueError("Taped ray queries require outputs distinct from each other and the inputs")
+  if io_bwd.overlaps_retained(tape, outputs):
+    raise ValueError("rays must preserve earlier states on the tape")
   query = _Query(m.geom_type, m.geom_size, d.geom_xpos, d.geom_xquat, pnt, vec, dist, geomid, normal, mask, mask_id)
   query.deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   return diff.Recording((query,), save_outputs=_save, array_outputs=(dist, normal))

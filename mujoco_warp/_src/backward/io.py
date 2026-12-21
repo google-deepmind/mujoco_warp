@@ -170,6 +170,23 @@ def _step_overlap(d: Data, d_out: Data, protected) -> str | None:
   return None
 
 
+def overlaps_retained(tape: wp.Tape, outputs: tuple[wp.array, ...]) -> bool:
+  """Whether standalone outputs would overwrite a recorded step or pose."""
+  writes = [(*diff.array_bounds(a), a) for a in outputs if a.size]
+  for _, state in diff.recorded_states(tape):
+    if isinstance(state, SavedStep):
+      buffers = itertools.chain(state.in_buffers, state.out_buffers)
+    elif isinstance(state, SavedFwdKinematics):
+      buffers = _step_buffers(state.d_bwd)
+    else:
+      continue
+    for lo, hi, _, saved in buffers:
+      for start, end, out in writes:
+        if lo < end and start < hi and diff.overlaps(saved, out):
+          return True
+  return False
+
+
 def _validate_step_output(d: Data, d_out: Data):
   """Check the output layout and storage before copying or recording a step."""
   for name in ("nworld", "naconmax", "naccdmax", "njmax", "njmax_nnz"):

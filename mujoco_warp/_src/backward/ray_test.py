@@ -166,6 +166,50 @@ class RayTest(parameterized.TestCase):
     np.testing.assert_array_equal(pos.grad.numpy()[:, 0, 0], 1.0)
     np.testing.assert_allclose(vec.grad.numpy()[:, 0, 0], expected, atol=1e-6)
 
+  @parameterized.parameters(1, 2)
+  def test_retained_step(self, nworld):
+    """A ray output can share an allocation with a retained step if its elements are disjoint."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option timestep=".01" gravity="0 0 0"/>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="1 0 0" stiffness="10"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    positions = np.array([[0.2], [-0.1]], np.float32)[:nworld]
+    storage = wp.full((2 * nworld, 1), wp.inf, dtype=float)
+    d.qpos, dist = storage[::2], storage[1::2]
+    d.qpos.assign(positions)
+    d.qvel.fill_(0.1)
+    m.jnt_stiffness.requires_grad = True
+    pnt = wp.array([[[2.0, 0.0, 0.0]]], dtype=wp.vec3)
+    vec = wp.array([[[-1.0, 0.0, 0.0]]], dtype=wp.vec3)
+    ids = wp.full(dist.shape, -1, dtype=int)
+    normal = wp.full(dist.shape, wp.vec3(wp.inf), dtype=wp.vec3)
+    args = (m, out, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(1, -1, dtype=int))
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+      for alias in (storage[::2], d.qvel, out.qacc):
+        with self.assertRaisesRegex(ValueError, "preserve earlier states"):
+          mjw.rays(*args, alias, ids, normal)
+      self.assertLen(tape.launches, 1)
+      np.testing.assert_array_equal(ids.numpy(), -1)
+      mjw.rays(*args, dist, ids, normal)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    np.testing.assert_array_equal(d.qpos.numpy(), positions)
+    np.testing.assert_allclose(dist.numpy(), 1.9 - positions, atol=1e-5)
+    np.testing.assert_allclose(m.jnt_stiffness.grad.numpy(), -0.01 * positions.sum(), atol=1e-6)
+
   def test_mask_and_misses(self):
     """Masked outputs pass their adjoints through, while misses replace the outputs."""
     _, _, m, d = test_data.fixture(xml='<mujoco><worldbody><geom type="sphere" size="1"/></worldbody></mujoco>', nworld=2)
