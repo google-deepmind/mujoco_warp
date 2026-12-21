@@ -4833,8 +4833,10 @@ def _update_gradient_h_incremental(
 
 
 @functools.lru_cache(maxsize=None)
-def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
+def _update_gradient_h_incremental_sparse_func(permuted: bool = False, pool: bool = False):
+  """pool: H is the island tile pool (see _pool_add)."""
   PERMUTED = permuted
+  POOL = pool
 
   @wp.func
   def update_gradient_h_incremental_sparse_fn(
@@ -4854,6 +4856,8 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
     quad_changed_ids_in: wp.array2d[int],
     quad_changed_count_in: wp.array[int],
     slots_per_world: int,
+    pool_row_in: wp.array2d[int],
+    pool_col_in: wp.array2d[int],
     # Out:
     ctx_h_out: wp.array3d[float],
   ):
@@ -4886,6 +4890,9 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
         if h != 0.0:
           colindi = efc_J_colind_in[worldid, 0, rowadr + ii]
           colindj = efc_J_colind_in[worldid, 0, rowadr + jj]
+          if wp.static(POOL):
+            _pool_add(worldid, pool_row_in, pool_col_in, colindi, colindj, h, ctx_h_out)
+            continue
           if wp.static(PERMUTED):
             colindi = h_perm[colindi]
             colindj = h_perm[colindj]
@@ -4898,12 +4905,14 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
 
 
 @cache_kernel
-def _update_gradient_h_incremental_sparse(max_records: int = 0, permuted: bool = False, deterministic: bool = False):
+def _update_gradient_h_incremental_sparse(
+  max_records: int = 0, permuted: bool = False, deterministic: bool = False, pool: bool = False
+):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
     module_options["deterministic_max_records"] = max_records
-  update_gradient_h_incremental_sparse_fn = _update_gradient_h_incremental_sparse_func(permuted)
+  update_gradient_h_incremental_sparse_fn = _update_gradient_h_incremental_sparse_func(permuted, pool)
 
   @wp.kernel(module="unique", module_options=module_options, grid_stride=False)
   def kernel(
@@ -4920,6 +4929,8 @@ def _update_gradient_h_incremental_sparse(max_records: int = 0, permuted: bool =
     quad_changed_ids_in: wp.array2d[int],
     quad_changed_count_in: wp.array[int],
     slots_per_world: int,
+    pool_row_in: wp.array2d[int],
+    pool_col_in: wp.array2d[int],
     # Out:
     ctx_h_out: wp.array3d[float],
   ):
@@ -4938,6 +4949,8 @@ def _update_gradient_h_incremental_sparse(max_records: int = 0, permuted: bool =
       quad_changed_ids_in,
       quad_changed_count_in,
       slots_per_world,
+      pool_row_in,
+      pool_col_in,
       ctx_h_out,
     )
 
@@ -7210,6 +7223,34 @@ def _pool_view(a: wp.array2d[float], base: int, rows: int, cols: int) -> wp.arra
   return wp.array(ptr=a.ptr + wp.uint64(base) * wp.uint64(4), shape=(rows, cols), dtype=float)
 
 
+@wp.func
+def _pool_add(
+  # In:
+  worldid: int,
+  pool_row_in: wp.array2d[int],
+  pool_col_in: wp.array2d[int],
+  a: int,
+  b: int,
+  h: float,
+  # Out:
+  h_out: wp.array3d[float],
+):
+  """Adds h to H's entry of DOFs (a, b) in the island tile pool.
+
+  The entry of the upper triangle is float pool_row + pool_col (see island_solver._dof_row); DOFs
+  outside the pool's groups have pool_row -1.
+  """
+  row_a = pool_row_in[worldid, a]
+  row_b = pool_row_in[worldid, b]
+  if row_a < 0 or row_b < 0:
+    return
+  col_a = pool_col_in[worldid, a]
+  col_b = pool_col_in[worldid, b]
+  # the columns grow with the DOFs
+  f = wp.where(col_a <= col_b, row_a + col_b, row_b + col_a)
+  wp.atomic_add(h_out[worldid, f // h_out.shape[2]], f % h_out.shape[2], h)  # kernel_analyzer: ignore[atomic]
+
+
 @cache_kernel
 def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_noflip: bool = False, pool: bool = False):
   """Factors the panel of tile column tk and the diagonal tile of column tk - 1.
@@ -8815,8 +8856,7 @@ def JTDACJ_sparse(
   permuted: bool = False,
   deterministic: bool = False,
 ):
-  # pool: H is the island tile pool, entry (a, b), a <= b, at float pool_row[a] + pool_col[b]
-  # (see island_solver._dof_row); else a dense H per world
+  # pool: H is the island tile pool (see _pool_add); else a dense H per world
   POOL = pool
   IS_DISCRETE = is_discrete
   ELLIPTIC = cone_type == types.ConeType.ELLIPTIC
@@ -8927,15 +8967,7 @@ def JTDACJ_sparse(
               hval += j_row * efc_D_in[worldid, member_row] * j_col
         if hval != 0.0:
           if wp.static(POOL):
-            row_a = pool_row_in[worldid, dof_row]
-            row_b = pool_row_in[worldid, dof_col]
-            if row_a < 0 or row_b < 0:
-              continue
-            col_a = pool_col_in[worldid, dof_row]
-            col_b = pool_col_in[worldid, dof_col]
-            # the entry in the group's upper triangle (the columns grow with the DOFs)
-            f = wp.where(col_a <= col_b, row_a + col_b, row_b + col_a)
-            wp.atomic_add(h_out[worldid, f // h_out.shape[2]], f % h_out.shape[2], hval)
+            _pool_add(worldid, pool_row_in, pool_col_in, dof_row, dof_col, hval, h_out)
             continue
           if wp.static(PERMUTED):
             dof_row = h_perm[dof_row]
@@ -9217,7 +9249,7 @@ def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: Solver
 def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: bool, pool: bool = False):
   """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J).
 
-  pool: as JTDACJ_sparse's.
+  pool: H is the island tile pool (see _pool_add).
   """
   MAX_CONDIM = max_condim
   SKIP_UNCHANGED = skip_unchanged
@@ -9289,16 +9321,7 @@ def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: b
           dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
           dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
           if wp.static(POOL):
-            row_a = pool_row_in[worldid, dof_row]
-            row_b = pool_row_in[worldid, dof_col]
-            if row_a < 0 or row_b < 0:
-              continue
-            col_a = pool_col_in[worldid, dof_row]
-            col_b = pool_col_in[worldid, dof_col]
-            f = wp.where(col_a <= col_b, row_a + col_b, row_b + col_a)
-            wp.atomic_add(
-              ctx_h_out[worldid, f // ctx_h_out.shape[2]], f % ctx_h_out.shape[2], scale * hval
-            )  # kernel_analyzer: ignore[atomic]
+            _pool_add(worldid, pool_row_in, pool_col_in, dof_row, dof_col, scale * hval, ctx_h_out)
             continue
           if wp.static(PERMUTED):
             dof_row = h_perm[dof_row]
@@ -9732,6 +9755,8 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
         ctx.quad_changed_ids,
         ctx.quad_changed_count,
         slots,
+        None,
+        None,
       ],
       outputs=[ctx.h],
     )
@@ -10594,6 +10619,9 @@ def _solve_megakernel(
             quad_changed_ids_out,
             quad_changed_count_out,
             groups,
+            # (no pool)
+            quad_changed_ids_out,
+            quad_changed_ids_out,
             ctx_h_out,
           )
       else:
