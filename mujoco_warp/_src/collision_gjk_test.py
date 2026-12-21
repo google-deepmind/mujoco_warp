@@ -33,6 +33,7 @@ from mujoco_warp._src.collision_gjk import FLOAT_MAX
 from mujoco_warp._src.collision_gjk import _polygon_quad
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
+from mujoco_warp._src.collision_gjk import gjk_phase
 from mujoco_warp._src.collision_gjk import multicontact
 from mujoco_warp._src.collision_gjk import multicontact_from_features
 from mujoco_warp._src.collision_gjk import support
@@ -2962,6 +2963,52 @@ class GJKTest(parameterized.TestCase):
         np.testing.assert_array_equal(shuf_n, ref_n[perm])
         np.testing.assert_array_equal(shuf_x1, ref_x1[perm])
         np.testing.assert_array_equal(shuf_x2, ref_x2[perm])
+
+  def test_gjk_zero_iterations_returns_float_max(self):
+    """gjk and gjk_phase return FLOAT_MAX with zero contacts when gjk_iterations <= 0."""
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def _zero_iter_kernel(
+      # In:
+      niter: int,
+      # Out:
+      dist_out: wp.array[float],
+      dim_out: wp.array[int],
+      needs_epa_out: wp.array[int],
+      ncon_out: wp.array[int],
+    ):
+      g1 = Geom()
+      g1.pos = wp.vec3(0.0)
+      g1.rot = wp.identity(n=3, dtype=float)
+      g1.size = wp.vec3(1.0)
+      g1.index = -1
+      g2 = Geom()
+      g2.pos = wp.vec3(0.5, 0.0, 0.0)
+      g2.rot = wp.identity(n=3, dtype=float)
+      g2.size = wp.vec3(1.0)
+      g2.index = -1
+      res = gjk(1e-6, niter, g1, g2, g1.pos, g2.pos, GeomType.SPHERE, GeomType.SPHERE, 0.0, False, True)
+      needs_epa, dist, ncon, _x1, _x2, _r, _g1, _g2 = gjk_phase(
+        1e-6, 0.0, niter, g1, g2, GeomType.SPHERE, GeomType.SPHERE, g1.pos, g2.pos, True
+      )
+      dist_out[0] = res.dist
+      dist_out[1] = dist
+      dim_out[0] = res.dim
+      needs_epa_out[0] = int(needs_epa)
+      ncon_out[0] = ncon
+
+    for niter in (0, -1):
+      dist_out = wp.zeros(2, dtype=float)
+      dim_out = wp.full(1, -1, dtype=int)
+      needs_epa_out = wp.full(1, -1, dtype=int)
+      ncon_out = wp.full(1, -1, dtype=int)
+      wp.launch(_zero_iter_kernel, dim=1, inputs=[niter], outputs=[dist_out, dim_out, needs_epa_out, ncon_out])
+      dist = dist_out.numpy()
+      self.assertEqual(dist[0], np.float32(FLOAT_MAX))
+      self.assertEqual(dist[1], np.float32(FLOAT_MAX))
+      self.assertEqual(int(dim_out.numpy()[0]), 0)
+      self.assertEqual(int(needs_epa_out.numpy()[0]), 0)
+      self.assertEqual(int(ncon_out.numpy()[0]), 0)
 
 
 if __name__ == "__main__":

@@ -5386,6 +5386,143 @@ class CollisionTest(parameterized.TestCase):
       np.testing.assert_allclose(c_solref[mjw_idx[0]], mjd.contact.solref[mj_idx[0]], rtol=1e-5, atol=1e-5)
       np.testing.assert_allclose(c_solimp[mjw_idx[0]], mjd.contact.solimp[mj_idx[0]], rtol=1e-5, atol=1e-5)
 
+  def test_reused_collision_context_reallocates(self):
+    """Tests reused CollisionContext reallocates when MULTICCD or ccd_iterations grow."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option ccd_iterations="10">
+          <flag multiccd="disable"/>
+        </option>
+        <worldbody>
+          <geom type="box" size="1 1 0.1" pos="0 0 -0.1"/>
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom type="cylinder" size="0.2 0.1"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    ctx = prepare_collision_context(m, d)
+    self.assertEqual(ctx.multiccd_face1.shape[1], 0)
+    self.assertEqual(ctx.epa_vert.shape[1], 10 + 2 * 10)
+
+    # Unchanged dimensions reuse the existing scratch buffer without reallocation.
+    prev_epa_vert = ctx.epa_vert
+    d.nacon.fill_(-1)
+    mjw.collision(m, d, ctx=ctx)
+    self.assertIs(ctx.epa_vert, prev_epa_vert)
+    self.assertEqual(int(d.nacon.numpy()[0]), 1)
+
+    # Enabling MULTICCD reallocates multiccd scratch and emits 4 contacts.
+    m.opt.disableflags &= ~int(DisableBit.MULTICCD)
+    d.nacon.fill_(-1)
+    mjw.collision(m, d, ctx=ctx)
+    self.assertGreaterEqual(ctx.multiccd_face1.shape[1], 16)
+    self.assertGreaterEqual(ctx.multiccd_idx1.shape[1], 3)
+    self.assertEqual(int(d.nacon.numpy()[0]), 4)
+
+    # Raising ccd_iterations reallocates EPA scratch to accommodate the larger budget.
+    m.opt.ccd_iterations = 50
+    d.nacon.fill_(-1)
+    mjw.collision(m, d, ctx=ctx)
+    self.assertGreaterEqual(ctx.epa_vert.shape[1], 10 + 2 * 50)
+    self.assertGreaterEqual(ctx.epa_face.shape[1], 6 + types.MJ_MAX_EPAFACES * 50)
+    self.assertEqual(int(d.nacon.numpy()[0]), 4)
+
+    # Out-of-range ccd_iterations clamp to [0, 1000] instead of going negative or over-allocating.
+    m.opt.ccd_iterations = -5
+    ctx_neg = prepare_collision_context(m, d)
+    self.assertEqual(ctx_neg.epa_vert.shape[1], 10)
+    self.assertEqual(ctx_neg.epa_face.shape[1], 6)
+    m.opt.ccd_iterations = 100000
+    ctx_big = prepare_collision_context(m, d)
+    self.assertEqual(ctx_big.epa_vert.shape[1], 10 + 2 * 1000)
+    self.assertEqual(ctx_big.epa_face.shape[1], 6 + types.MJ_MAX_EPAFACES * 1000)
+
+  @parameterized.parameters((False, 0, 0), (True, 2, 2))
+  def test_reused_speculative_context_reallocates_multiccd(self, with_plane, init_poly, init_deg):
+    """Tests reused speculative CollisionContext grows multiccd scratch when MULTICCD is enabled."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep="0.01">
+          <flag speculative="enable" multiccd="disable"/>
+        </option>
+        <worldbody>
+          {'<geom type="plane" size="5 5 0.1" pos="0 0 -10"/>' if with_plane else ""}
+          <geom type="box" size="1 1 0.1" pos="0 0 -0.1" contype="2" conaffinity="2"/>
+          <body pos="0 0 0.2">
+            <freejoint/>
+            <geom type="capsule" fromto="-0.2 0 0 0.2 0 0" size="0.05" contype="3" conaffinity="3"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    d.qvel.assign(np.array([[0.0, 0.0, -30.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    ctx = prepare_collision_context(m, d)
+    self.assertIsNone(ctx.epa_vert)
+    self.assertEqual(ctx.multiccd_face1.shape[1], init_poly)
+    self.assertEqual(ctx.multiccd_n1.shape[1], init_deg)
+
+    # With MULTICCD disabled, speculative capsule-box emits 1 contact and keeps existing scratch.
+    prev_face1 = ctx.multiccd_face1
+    d.nacon.fill_(-1)
+    mjw.collision(m, d, ctx=ctx)
+    self.assertIs(ctx.multiccd_face1, prev_face1)
+    self.assertEqual(int(d.nacon.numpy()[0]), 1)
+
+    # Enabling MULTICCD grows scratch from init_poly/init_deg to cover capsule-box (4, 3).
+    m.opt.disableflags &= ~int(DisableBit.MULTICCD)
+    d.nacon.fill_(-1)
+    mjw.collision(m, d, ctx=ctx)
+    self.assertGreaterEqual(ctx.multiccd_face1.shape[1], 4)
+    self.assertGreaterEqual(ctx.multiccd_n1.shape[1], 3)
+    self.assertEqual(int(d.nacon.numpy()[0]), 2)
+
+    # Subsequent calls at the same dims do not reallocate.
+    grown_face1 = ctx.multiccd_face1
+    d.nacon.fill_(-1)
+    mjw.collision(m, d, ctx=ctx)
+    self.assertIs(ctx.multiccd_face1, grown_face1)
+    self.assertEqual(int(d.nacon.numpy()[0]), 2)
+
+  def test_mesh_zero_polynum_skips_multiccd(self):
+    """Tests mesh with mesh_polynum == 0 and positive mesh_polyadr skips multicontact."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          <mesh name="pad" vertex="{_UNIT_CUBE_VERTS}" scale="0.1 0.1 0.1"/>
+          <mesh name="cube" vertex="{_UNIT_CUBE_VERTS}" scale="0.2 0.2 0.2"/>
+        </asset>
+        <worldbody>
+          <geom type="mesh" mesh="pad" pos="10 0 0" contype="0" conaffinity="0"/>
+          <geom type="box" size="1 1 0.1" pos="0 0 -0.1"/>
+          <body pos="0 0 0.09">
+            <freejoint/>
+            <geom type="mesh" mesh="cube"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertGreater(int(m.mesh_polyadr.numpy()[1]), 0)
+    self.assertGreater(int(m.mesh_polynum.numpy()[1]), 0)
+    d.nacon.fill_(-1)
+    mjw.collision(m, d)
+    self.assertEqual(int(d.nacon.numpy()[0]), 4)
+
+    # Zero polygon count while keeping mesh_polyadr > 0 skips multicontact.
+    polynum = m.mesh_polynum.numpy()
+    polynum[1] = 0
+    m.mesh_polynum.assign(polynum)
+    d.nacon.fill_(-1)
+    mjw.collision(m, d)
+    self.assertEqual(int(d.nacon.numpy()[0]), 1)
+
 
 # box-box primitive collider parity with MuJoCo's mjc_BoxBox
 
