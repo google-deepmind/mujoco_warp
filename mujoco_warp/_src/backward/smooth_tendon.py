@@ -695,18 +695,26 @@ def _passive_contract(
   damping: float,
   dpoly: wp.vec2,
   spring: wp.vec2,
+  kind: int,
   flags: int,
   force_bar: float,
   slope_bar: float,
 ):
-  force, slope = float(0.0), float(0.0)
-  if not (flags & DisableBit.SPRING):
+  dsbl_spring = bool(flags & DisableBit.SPRING)
+  dsbl_damper = bool(flags & DisableBit.DAMPER)
+  cable, force, elastic, _, _, dTdv = util_misc.tendon_cable(
+    kind, spring[0], spring[1], length, velocity, stiffness, spoly, damping, dpoly, dsbl_spring, dsbl_damper
+  )
+  if not cable and not dsbl_spring:
     displacement = length - wp.clamp(length, spring[0], spring[1])
     force -= displacement * util_misc._poly_force(stiffness, spoly, displacement, 0)
-  if not (flags & DisableBit.DAMPER):
+  # For a taut cable dT/dD = 1 at D = 0. The forward skips the damper
+  # there, but its zero coefficients can still receive gradients.
+  undamped_taut = elastic < 0.0 and damping == 0.0 and dpoly == wp.vec2()
+  if not dsbl_damper and (not cable or undamped_taut):
     force -= velocity * util_misc._poly_force(damping, dpoly, velocity, 1)
-    slope = -util_misc._poly_force_deriv(damping, dpoly, velocity, 1)
-  return force_bar * force + slope_bar * slope
+    dTdv = util_misc._poly_force_deriv(damping, dpoly, velocity, 1)
+  return force_bar * force - slope_bar * dTdv
 
 
 @wp.kernel(enable_backward=False)
@@ -825,6 +833,7 @@ def _passive_vjp(
     damping_grad,
     dpoly_grad,
     spring_grad,
+    _kind,
     _flags,
     force,
     force_velocity,
@@ -836,6 +845,7 @@ def _passive_vjp(
     damping,
     dpoly,
     tendon_lengthspring[w % tendon_lengthspring.shape[0], tendon],
+    tendon_type[tendon],
     opt_disableflags,
     force_bar,
     slope_bar,

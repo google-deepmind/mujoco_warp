@@ -28,6 +28,70 @@ from mujoco_warp._src.backward.types import BackwardFields
 
 
 class TendonTest(parameterized.TestCase):
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
+  def test_cable(self, nworld, integrator):
+    """Check both tension branches, slack, and the damping derivative at zero."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option timestep=".01" gravity="0 0 0" integrator="{integrator}"/>
+        <worldbody>
+          <site name="a"/>
+          <body pos=".3 0 0">
+            <joint type="slide" axis="1 0 0"/>
+            <geom size=".05" mass="1"/>
+            <site name="b"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial stiffness="10" damping="5" springlength="0 .5" armature=".2">
+            <site site="a"/>
+            <site site="b"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"tendon_damping": nworld, "tendon_stiffness": nworld, "tendon_lengthspring": nworld},
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    for param in (m.tendon_damping, m.tendon_stiffness, m.tendon_lengthspring):
+      param.requires_grad = True
+
+    def evaluate(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[0], mjd.qvel[0], mjm.tendon_damping[0], mjm.tendon_stiffness[0], mjm.tendon_lengthspring[0, 1] = x
+      mujoco.mj_step(mjm, mjd)
+      return mjd.qvel[0]
+
+    for q, v, damping in ((0.0, 0.4, 5.0), (0.25, 0.4, 5.0), (0.25, -0.4, 5.0), (0.25, 0.4, 0.0)):
+      x = np.array([[q, v, damping, 10.0, 0.5], [0.28, -0.15, 1.5, 10.0, 0.5]], np.float32)[:nworld]
+      for i, field in enumerate((d.qpos, d.qvel, m.tendon_damping)):
+        field.assign(x[:, i : i + 1].copy())
+      out.qvel.fill_(wp.inf)
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+      velocity = out.qvel.numpy()
+      gradients = np.column_stack(
+        [
+          d.qpos.grad.numpy(),
+          d.qvel.grad.numpy(),
+          m.tendon_damping.grad.numpy(),
+          m.tendon_stiffness.grad.numpy(),
+          m.tendon_lengthspring.grad.numpy()[:, 0, 1],
+        ]
+      )
+      for w, state in enumerate(x.astype(float)):
+        np.testing.assert_allclose(velocity[w, 0], evaluate(state), atol=1e-6)
+        expected = [(evaluate(state + h) - evaluate(state - h)) / 2e-6 for h in 1e-6 * np.eye(5)]
+        np.testing.assert_allclose(gradients[w], expected, rtol=2e-4, atol=2e-6)
+      if nworld == 2:
+        self.assertFalse(np.allclose(*velocity))
+
   @parameterized.parameters("spool", "multi-geom")
   def test_unsupported_wrap(self, kind):
     """Step and direct kinematics reject unsupported tendon paths before writing."""
