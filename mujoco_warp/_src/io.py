@@ -1533,6 +1533,34 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.body_branch_start = np.array(body_branch_start, dtype=int)
   m.kinematics_lanes = _kinematics_lanes(mjm)
 
+  # Pack consecutive top-level trees into groups of >= 64 bodies or DOFs for fused com_pos + crb.
+  crb_groups = [(1, 0, 0)]
+  crb_max_work = 0
+  b_cur = 1
+  j_cur = 0
+  d_cur = 0
+  gb = 0
+  gj = 0
+  gd = 0
+  while b_cur < mjm.nbody:
+    nb_tree = int(m.body_subtreenum[b_cur])
+    nj_tree = int(np.sum(mjm.body_jntnum[b_cur : b_cur + nb_tree]))
+    nd_tree = int(np.sum(mjm.body_dofnum[b_cur : b_cur + nb_tree]))
+    b_cur += nb_tree
+    j_cur += nj_tree
+    d_cur += nd_tree
+    gb += nb_tree
+    gj += nj_tree
+    gd += nd_tree
+    if gb >= 64 or gd >= 64 or b_cur >= mjm.nbody:
+      crb_groups.append((b_cur, j_cur, d_cur))
+      crb_max_work = max(crb_max_work, gb, gj, gd)
+      gb = 0
+      gj = 0
+      gd = 0
+  m.com_pos_crb_groups = np.array(crb_groups, dtype=np.int32)
+  m.com_pos_crb_max_work = crb_max_work
+
   m.mocap_bodyid = np.arange(mjm.nbody)[mjm.body_mocapid >= 0]
   m.mocap_bodyid = m.mocap_bodyid[mjm.body_mocapid[mjm.body_mocapid >= 0].argsort()]
   m.body_fluid_ellipsoid = np.zeros(mjm.nbody, dtype=bool)
@@ -2590,6 +2618,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     {
       "nbody_branches": len(m.body_branches),
       "nbranch_start": len(m.body_branch_start),
+      "ncrb_groups": len(m.com_pos_crb_groups),
       "nbodyfree": sum(body_is_free),
       "nbody_fluid_ellipsoid": len(m.body_fluid_ellipsoid_adr),
       "nbody_fluid_box": len(m.body_fluid_box_adr),
