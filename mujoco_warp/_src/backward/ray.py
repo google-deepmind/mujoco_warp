@@ -15,14 +15,13 @@
 
 """Adjoints for ray queries on the recorded surface."""
 
-import dataclasses
-
 import warp as wp
 
 from mujoco_warp._src import diff
 from mujoco_warp._src import math
 from mujoco_warp._src.backward import io as io_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
+from mujoco_warp._src.backward.types import SavedRay
 from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.warp_util import cache_kernel
@@ -38,23 +37,6 @@ class _Hit:
   direction: wp.vec3
   offset: wp.vec3
   rotation: wp.quat
-
-
-@dataclasses.dataclass
-class _Query:
-  geom_type: wp.array
-  geom_size: wp.array
-  geom_xpos: wp.array
-  geom_xquat: wp.array
-  pnt: wp.array
-  vec: wp.array
-  dist: wp.array | None = None
-  geomid: wp.array | None = None
-  normal: wp.array | None = None
-  mask: wp.array | None = None
-  mask_id: wp.array | None = None
-  hits: wp.array | None = None
-  deterministic: bool = False
 
 
 @wp.kernel
@@ -163,7 +145,7 @@ def _rays_vjp(deterministic: bool = False):
   return kernel
 
 
-def _save(q: _Query):
+def _save(q: SavedRay):
   q.hits = wp.empty(q.dist.shape, dtype=_Hit)
   wp.launch(
     _save_hits,
@@ -173,7 +155,7 @@ def _save(q: _Query):
   )
 
 
-def _save_returned(q: _Query, result):
+def _save_returned(q: SavedRay, result):
   q.dist, q.geomid, q.normal = result
   _save(q)
   return q.dist, q.normal
@@ -182,7 +164,7 @@ def _save_returned(q: _Query, result):
 def record_ray(tape, m, d, pnt, vec, geomgroup=None, flg_static=True, bodyexclude=-1, rc=None):
   if tape is None:
     return None
-  query = _Query(m.geom_type, m.geom_size, d.geom_xpos, d.geom_xquat, pnt, vec)
+  query = SavedRay(m.geom_type, m.geom_size, d.geom_xpos, d.geom_xquat, pnt, vec)
   query.deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   return diff.Recording((query,), save_result=_save_returned)
 
@@ -201,12 +183,12 @@ def record_rays(
       raise ValueError("Taped ray queries require outputs distinct from each other and the inputs")
   if io_bwd.overlaps_retained(tape, outputs):
     raise ValueError("rays must preserve earlier states on the tape")
-  query = _Query(m.geom_type, m.geom_size, d.geom_xpos, d.geom_xquat, pnt, vec, dist, geomid, normal, mask, mask_id)
+  query = SavedRay(m.geom_type, m.geom_size, d.geom_xpos, d.geom_xquat, pnt, vec, dist, geomid, normal, mask, mask_id)
   query.deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   return diff.Recording((query,), save_outputs=_save, array_outputs=outputs)
 
 
-def rays_backward(q: _Query):
+def rays_backward(q: SavedRay):
   wp.launch(
     _rays_vjp(q.deterministic),
     dim=q.hits.shape,

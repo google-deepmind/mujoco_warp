@@ -36,6 +36,7 @@ from mujoco_warp._src.backward.types import CollisionBackwardContext
 from mujoco_warp._src.backward.types import ModelInfo
 from mujoco_warp._src.backward.types import SavedFwdKinematics
 from mujoco_warp._src.backward.types import SavedIntegration
+from mujoco_warp._src.backward.types import SavedRay
 from mujoco_warp._src.backward.types import SavedStep
 
 
@@ -47,7 +48,7 @@ def _step_contexts(tape: wp.Tape) -> list[BackwardContext]:
 
 class ContextTest(parameterized.TestCase):
   @parameterized.parameters(
-    ModelInfo, CollisionBackwardContext, BackwardContext, SavedIntegration, SavedStep, SavedFwdKinematics
+    ModelInfo, CollisionBackwardContext, BackwardContext, SavedIntegration, SavedRay, SavedStep, SavedFwdKinematics
   )
   def test_docstring_order(self, mjw_class):
     """Tests that docstring attribute order matches class attribute order."""
@@ -666,6 +667,30 @@ class ContextTest(parameterized.TestCase):
       mjw.fwd_kinematics(m, other)
     np.testing.assert_array_equal(out.qacc.numpy(), 0.0)
     np.testing.assert_allclose(other.ten_J.numpy(), 0.6, atol=1e-6)
+
+  def test_retained_model_views(self):
+    """Check the original parameter binding after the caller replaces it."""
+    mjm, m, d, _ = self._tendon_slider(1)
+    out, pose, other = [mjw.make_data(mjm, nconmax=0, njmax=0) for _ in range(3)]
+    m.jnt_stiffness.fill_(10.0)
+    held = m.jnt_stiffness[:, :1]
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+      m.jnt_stiffness = wp.zeros_like(m.jnt_stiffness)
+      mjw.fwd_kinematics(m, pose)
+      with self.assertRaisesRegex(ValueError, "preserve earlier states"):
+        mjw.fwd_kinematics(m, dataclasses.replace(other, ten_J=held))
+      with self.assertRaisesRegex(ValueError, "distinct qacc"):
+        mjw.step(m, out, dataclasses.replace(other, qacc=held))
+    self.assertLen(tape.launches, 2)
+    self.assertIsNone(held.grad)
+    np.testing.assert_array_equal(held.numpy(), 10.0)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+    np.testing.assert_allclose(d.qpos.grad.numpy(), -mjm.opt.timestep * 10.0 / mjm.body_mass[1], atol=1e-6)
+    tape.reset()
+    with tape:
+      mjw.fwd_kinematics(m, dataclasses.replace(other, ten_J=held))
+    np.testing.assert_allclose(held.numpy(), 0.6, atol=1e-6)
 
   @parameterized.parameters(1, 2)
   def test_shared_tendon_poses(self, nworld):

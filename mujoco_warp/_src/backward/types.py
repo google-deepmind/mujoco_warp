@@ -581,6 +581,41 @@ class SavedIntegration:
   free_block: array("nworld", "nbodyfree", mat66) = None
 
 
+@dataclasses.dataclass
+class SavedRay:
+  """Ray bindings and surface hits retained by a taped query.
+
+  Attributes:
+    geom_type: shape used by the normal derivative
+    geom_size: dimensions of each shape
+    geom_xpos: geom positions at the query
+    geom_xquat: geom orientations at the query
+    pnt: ray origins
+    vec: ray directions
+    dist: hit distances
+    geomid: hit geom IDs
+    normal: surface normals at the hits
+    mask: active rays or groups
+    mask_id: group index per ray
+    hits: hit data saved before the next query overwrites the outputs
+    deterministic: use reproducible reductions for shared rays and poses
+  """
+
+  geom_type: wp.array
+  geom_size: wp.array
+  geom_xpos: wp.array
+  geom_xquat: wp.array
+  pnt: wp.array
+  vec: wp.array
+  dist: wp.array | None = None
+  geomid: wp.array | None = None
+  normal: wp.array | None = None
+  mask: wp.array | None = None
+  mask_id: wp.array | None = None
+  hits: wp.array | None = None
+  deterministic: bool = False
+
+
 # eq=False lets replay distinguish step calls that share the same arrays.
 @dataclasses.dataclass(eq=False)
 class SavedStep:
@@ -599,6 +634,7 @@ class SavedStep:
     sensors: sensor derivatives requested when the step was recorded
     in_buffers: input array bindings and byte ranges used to match a replayed step
     out_buffers: output array bindings and byte ranges used to match a step or integrator
+    model_buffers: model arrays retained through this call, shared until a binding changes
     poses_used: whether to propagate gradients from the step's pose outputs
     replay_poses: whether a later kinematics call overwrote the step's poses
     shared_fields: intermediate arrays shared with other steps and rebuilt on demand
@@ -614,8 +650,9 @@ class SavedStep:
   integration: SavedIntegration
   inactive: tuple[wp.array, ...]
   sensors: SensorInfo | None
-  in_buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
+  in_buffers: tuple[tuple[int, int, str, wp.array], ...]
   out_buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
+  model_buffers: dict[wp.array, tuple[int, int, str, wp.array]]
 
   poses_used: bool = True
   replay_poses: bool = False
@@ -641,6 +678,7 @@ class SavedFwdKinematics:
     m: model and parameter bindings at the time of the call
     d_out: Data that receives the pose outputs and their gradients
     context: shared scratch for tendon and flex derivatives
+    model_buffers: model arrays retained through this call, shared until a binding changes
     d_bwd: Data with the configuration and poses used by the kinematics adjoint
     previous_step: step whose pose outputs this call overwrites, if any
     adjacent: whether the step immediately precedes this call on the tape
@@ -649,6 +687,7 @@ class SavedFwdKinematics:
   m: Model
   d_out: Data
   context: BackwardContext
+  model_buffers: dict[wp.array, tuple[int, int, str, wp.array]]
   d_bwd: Data | None = None
   previous_step: SavedStep | None = None
   adjacent: bool = False

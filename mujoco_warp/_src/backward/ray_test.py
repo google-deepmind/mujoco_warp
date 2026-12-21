@@ -224,6 +224,26 @@ class RayTest(parameterized.TestCase):
     np.testing.assert_allclose(dist.numpy(), 1.9 - positions, atol=1e-5)
     np.testing.assert_allclose(m.jnt_stiffness.grad.numpy(), -0.01 * positions.sum(), atol=1e-6)
 
+  def test_retained_shape(self):
+    """A query on a second model must preserve the first hit's surface curvature."""
+    _, _, m, d = test_data.fixture(xml='<mujoco><worldbody><geom size=".4"/></worldbody></mujoco>')
+    _, _, other, data = test_data.fixture(xml='<mujoco><worldbody><geom size=".2"/></worldbody></mujoco>')
+    pnt = wp.array([[[2.0, 0.0, 0.0]]], dtype=wp.vec3)
+    vec = wp.array([[[-1.0, 0.0, 0.0]]], dtype=wp.vec3)
+    dist = wp.full((1, 1), wp.inf, dtype=float)
+    ids = wp.full((1, 1), -1, dtype=int)
+    args = (other, data, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(1, -1, dtype=int), dist)
+    with wp.Tape() as tape:
+      _, _, normal = mjw.ray(m, d, pnt, vec)
+      with self.assertRaisesRegex(ValueError, "preserve earlier states"):
+        mjw.rays(*args, ids, m.geom_size[:, :1])
+      with self.assertRaisesRegex(ValueError, "preserve earlier states"):
+        mjw.rays(*args, m.geom_type.reshape((1, 1)), wp.empty_like(normal))
+    self.assertLen(tape.launches, 1)
+    np.testing.assert_array_equal(dist.numpy(), wp.inf)
+    tape.backward(grads={normal: wp.array([[[0.0, 1.0, 0.0]]], dtype=wp.vec3)})
+    np.testing.assert_allclose(pnt.grad.numpy(), [[[0.0, 2.5, 0.0]]], atol=1e-6)
+
   def test_mask_and_misses(self):
     """Masked outputs pass their adjoints through, while misses replace the outputs."""
     _, _, m, d = test_data.fixture(xml='<mujoco><worldbody><geom type="sphere" size="1"/></worldbody></mujoco>', nworld=2)

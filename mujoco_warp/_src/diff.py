@@ -27,6 +27,7 @@ import dataclasses
 import functools
 import inspect
 import itertools
+import operator
 from typing import Any, Callable, Iterator, Sequence
 
 import warp as wp
@@ -302,6 +303,9 @@ def _fields(cls: type, prefix: str = "") -> tuple[str, ...]:
 
 
 _FIELDS: dict[type, tuple[str, ...]] = {cls: _fields(cls) for cls in (types.Model, types.Data, types.RenderContext)}
+# Resolve the dotted paths once for both gradient checks and retained model storage.
+_ARRAYS = {cls: operator.attrgetter(*paths) for cls, paths in _FIELDS.items()}
+model_arrays = _ARRAYS[types.Model]
 
 
 def get(obj: object, path: str) -> object:
@@ -462,8 +466,7 @@ def _wrap(fn: Callable) -> Callable:
     foreign = []
     for cls, cs in objs.items():
       for c in cs:
-        for path in _FIELDS[cls]:
-          arr = get(c, path)
+        for path, arr in zip(_FIELDS[cls], _ARRAYS[cls](c), strict=True):
           if not isinstance(arr, wp.array) or not arr.requires_grad or (id(arr) in allowed and _is_float(arr)):
             continue
           label = f"{cls.__name__} field '{path}'"
