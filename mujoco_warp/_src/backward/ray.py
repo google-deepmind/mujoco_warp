@@ -191,8 +191,9 @@ def record_rays(
 ):
   if tape is None:
     return None
-  # _save_hits reads the ray and hit pose after the forward has written all three outputs.
-  inputs = (pnt, vec, d.geom_xpos, d.geom_xquat, bodyexclude, mask, mask_id)
+  # Hit recording reads the ray and pose after the forward writes its outputs.
+  # The normal derivative also reads the shape and dimensions in backward.
+  inputs = (pnt, vec, m.geom_type, m.geom_size, d.geom_xpos, d.geom_xquat, bodyexclude, mask, mask_id)
   outputs = (dist, geomid, normal)
   for i, out in enumerate(outputs):
     if any(diff.overlaps(out, a) for a in (*inputs, *outputs[:i]) if a is not None):

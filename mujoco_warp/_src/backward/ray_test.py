@@ -134,26 +134,37 @@ class RayTest(parameterized.TestCase):
 
   @parameterized.parameters(1, 2)
   def test_overlapping_outputs(self, nworld):
-    """The normal cannot overwrite a direction needed by the recorded hit."""
-    _, _, m, d = test_data.fixture(xml='<mujoco><worldbody><geom size="1"/></worldbody></mujoco>', nworld=nworld)
+    """The outputs cannot overwrite the ray, hit pose or surface parameters."""
+    _, _, m, d = test_data.fixture(
+      xml='<mujoco><worldbody><geom size=".4"/></worldbody></mujoco>',
+      nworld=nworld,
+      batch_sizes={"geom_size": nworld},
+    )
     pos = wp.array([[[2.0, 0.0, 0.0]], [[3.0, 0.0, 0.0]]][:nworld], dtype=wp.vec3)
     storage = wp.full((nworld, 2), wp.vec3(-1.0, 0.0, 0.0), dtype=wp.vec3)
     vec = storage[:, :1]
     dist = wp.full((nworld, 1), wp.inf, dtype=float)
     ids = wp.full((nworld, 1), -1, dtype=int)
-    args = (m, d, pos, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(1, -1, dtype=int), dist, ids)
+    args = (m, d, pos, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(1, -1, dtype=int), dist)
+    normal = storage[:, 1:]
+    sizes = m.geom_size.numpy().copy()
     with wp.Tape() as tape:
-      for alias in (pos, vec, storage[:, :1]):
+      for alias in (pos, vec, storage[:, :1], d.geom_xpos, m.geom_size[:, :1]):
         with self.assertRaisesRegex(ValueError, "distinct"):
-          mjw.rays(*args, alias)
+          mjw.rays(*args, ids, alias)
+      if nworld == 1:
+        with self.assertRaisesRegex(ValueError, "distinct"):
+          mjw.rays(*args, m.geom_type.reshape((1, 1)), normal)
       self.assertEmpty(tape.launches)
       np.testing.assert_array_equal(dist.numpy(), wp.inf)
-      mjw.rays(*args, storage[:, 1:])
+      np.testing.assert_array_equal(m.geom_size.numpy(), sizes)
+      mjw.rays(*args, ids, normal)
     tape.backward(grads={dist: wp.ones_like(dist)})
     np.testing.assert_array_equal(ids.numpy(), 0)
-    np.testing.assert_allclose(dist.numpy()[:, 0], np.arange(1, nworld + 1), atol=1e-6)
+    expected = np.arange(2, nworld + 2) - 0.4
+    np.testing.assert_allclose(dist.numpy()[:, 0], expected, atol=1e-6)
     np.testing.assert_array_equal(pos.grad.numpy()[:, 0, 0], 1.0)
-    np.testing.assert_allclose(vec.grad.numpy()[:, 0, 0], np.arange(1, nworld + 1), atol=1e-6)
+    np.testing.assert_allclose(vec.grad.numpy()[:, 0, 0], expected, atol=1e-6)
 
   def test_mask_and_misses(self):
     """Masked outputs pass their adjoints through, while misses replace the outputs."""
