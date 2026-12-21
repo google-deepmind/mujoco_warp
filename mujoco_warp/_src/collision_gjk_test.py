@@ -24,6 +24,7 @@ from mujoco_warp import Model
 from mujoco_warp import test_data
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.collision_core import epa_horizon_size
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import mesh_extrema_index
@@ -35,7 +36,6 @@ from mujoco_warp._src.collision_gjk import multicontact_from_features
 from mujoco_warp._src.collision_gjk import support
 from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
-from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec12
@@ -265,7 +265,7 @@ def _geom_dist(
   epa_face = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=int)
   epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=wp.vec3)
   epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=float)
-  epa_horizon = wp.empty(MJ_MAX_EPAHORIZON if horizon_size is None else horizon_size, dtype=int)
+  epa_horizon = wp.empty(epa_horizon_size(m.opt.ccd_iterations) if horizon_size is None else horizon_size, dtype=int)
   if overflow_out is None:
     overflow_out = wp.zeros(1, dtype=int)
   multiccd_polygon = wp.empty(2 * npolygonmax, dtype=wp.vec3)
@@ -1653,7 +1653,7 @@ class GJKTest(parameterized.TestCase):
     epa_face = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=int)
     epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=wp.vec3)
     epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * ccd_iterations, dtype=float)
-    epa_horizon = wp.empty(MJ_MAX_EPAHORIZON, dtype=int)
+    epa_horizon = wp.empty(epa_horizon_size(ccd_iterations), dtype=int)
 
     wp.launch(
       _test_kernel,

@@ -32,7 +32,7 @@ FLEX_STIFFNESS_3D = 24  # flex_stiffness values per 3D element
 ROD_HINGE_SIZE = 10  # flex_bending values per 1D rod hinge record
 SHELL_BEND_SIZE = 6  # flex_bending upper-triangle M_T values per 2D triangle
 
-# maximum size (by number of edges) of an horizon in EPA algorithm
+# base horizon capacity in edges for up to 35 EPA iterations
 MJ_MAX_EPAHORIZON = 24
 # maximum average number of trianglarfaces EPA can insert at each iteration
 MJ_MAX_EPAFACES = 5
@@ -53,6 +53,12 @@ M_BLOCK_DENSE_MAX = 64
 
 # max M block size where scalar Cholesky beats dense tile-Cholesky
 M_BLOCK_SCALAR_MAX = 6
+
+# max float32 shared-memory entries (32 KB) for fused sparse L^T D L factor+solve
+SMEM_LDL_MAX_FLOATS = 8192
+
+# min mean DOFs per tree level for shared-memory sparse LDL (thin chains fall back)
+SMEM_LDL_MIN_MEAN_WIDTH = 2.5
 
 # qLD_block_adr sentinels for factorless block layouts
 Q_LD_BLOCK_COMPACT = -2
@@ -2022,6 +2028,8 @@ class Model:
     qLD_fused_level_adr: offsets of each sparse tree's level pointers
     qLD_fused_pair_adr: offsets of factor entries grouped by tree and depth
     qLD_fused_pairs: factor entries as (dof, row offset)
+    qLD_fused_max_c: largest sparse tree CSR entry count (0 if ineligible for shared-memory LDL)
+    qLD_fused_max_dof: largest sparse tree DOF count (0 if ineligible for shared-memory LDL)
     M_tiles: scalar and tiled block-factorization groups
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
@@ -2703,6 +2711,8 @@ class Model:
   qLD_fused_level_adr: array("nqLD_fused_level_adr", int)
   qLD_fused_pair_adr: array("nqLD_fused_pair_adr", int)
   qLD_fused_pairs: array("nqLD_fused_pairs", wp.vec2i)
+  qLD_fused_max_c: int
+  qLD_fused_max_dof: int
   M_tiles: tuple[TileSet, ...]
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
@@ -3409,8 +3419,8 @@ class SolverContext:
   cone_coef: Optional[wp.array] = None
   cone_weight: Optional[wp.array] = None
   cone_base: Optional[wp.array] = None
-  # sparse elliptic Newton: first rows of the contacts in the cone's middle zone per world, where
-  # ctx.h is the incremental base Hessian without their curvature (None otherwise)
+  # sparse elliptic Newton where ctx.h is the incremental base Hessian without the curvature of the
+  # contacts in the cone's middle zone (None otherwise); up to one tile it lists their first rows
   cone_ids: Optional[wp.array] = None
   # only allocated when the sparse-tile pattern is detected from the values of H
   h_tile_nz: Optional[wp.array3d[int]] = None
