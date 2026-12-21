@@ -191,6 +191,12 @@ def record_rays(
 ):
   if tape is None:
     return None
+  # _save_hits reads the ray and hit pose after the forward has written all three outputs.
+  inputs = (pnt, vec, d.geom_xpos, d.geom_xquat, bodyexclude, mask, mask_id)
+  outputs = (dist, geomid, normal)
+  for i, out in enumerate(outputs):
+    if any(diff.overlaps(out, a) for a in (*inputs, *outputs[:i]) if a is not None):
+      raise ValueError("Taped ray queries require outputs distinct from each other and the inputs")
   query = _Query(m.geom_type, m.geom_size, d.geom_xpos, d.geom_xquat, pnt, vec, dist, geomid, normal, mask, mask_id)
   query.deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   return diff.Recording((query,), save_outputs=_save, array_outputs=(dist, normal))
