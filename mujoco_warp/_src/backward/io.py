@@ -171,8 +171,9 @@ def _step_overlap(d: Data, d_out: Data, protected) -> str | None:
 
 
 def overlaps_retained(tape: wp.Tape, outputs: tuple[wp.array, ...]) -> bool:
-  """Whether standalone outputs would overwrite a recorded step or pose."""
+  """Whether standalone outputs would overwrite retained data or model inputs."""
   writes = [(*diff.array_bounds(a), a) for a in outputs if a.size]
+  checked = set()
   for _, state in diff.recorded_states(tape):
     if isinstance(state, SavedStep):
       buffers = itertools.chain(state.in_buffers, state.out_buffers)
@@ -183,6 +184,15 @@ def overlaps_retained(tape: wp.Tape, outputs: tuple[wp.array, ...]) -> bool:
     for lo, hi, _, saved in buffers:
       for start, end, out in writes:
         if lo < end and start < hi and diff.overlaps(saved, out):
+          return True
+    # Snapshots can share a model while retaining different parameter bindings.
+    m = state.m
+    for obj in (m, m.opt, *m.kinematics_lanes, *m.M_tiles):
+      for a in vars(obj).values():
+        if not isinstance(a, wp.array) or not a.size or a in checked:
+          continue
+        checked.add(a)
+        if any(diff.overlaps(a, out) for _, _, out in writes):
           return True
   return False
 

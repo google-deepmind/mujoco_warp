@@ -208,11 +208,16 @@ class RayTest(parameterized.TestCase):
     args = (m, out, pnt, vec, vec6(-1, -1, -1, -1, -1, -1), True, wp.full(1, -1, dtype=int))
     with wp.Tape() as tape:
       mjw.step(m, d, out)
-      for alias in (storage[::2], d.qvel, out.qacc):
+      aliases = [storage[::2], d.qvel, out.qacc]
+      if nworld == 1:
+        aliases.extend((m.jnt_stiffness[:, :1], m.opt.timestep.reshape((1, 1))))
+      for alias in aliases:
         with self.assertRaisesRegex(ValueError, "preserve earlier states"):
           mjw.rays(*args, alias, ids, normal)
       self.assertLen(tape.launches, 1)
       np.testing.assert_array_equal(ids.numpy(), -1)
+      np.testing.assert_array_equal(m.jnt_stiffness.numpy(), 10.0)
+      np.testing.assert_array_equal(m.opt.timestep.numpy(), np.float32(0.01))
       mjw.rays(*args, dist, ids, normal)
     tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
     np.testing.assert_array_equal(d.qpos.numpy(), positions)
