@@ -10633,8 +10633,8 @@ def solve_megakernel_onchip(
   NTC = (NT + 3) // 4 * 4
   # the tail's triangle: in every thread, or spread (entry e is thread e's)
   SPREAD = NT > _ONCHIP_TAIL_COPIES
-  if NT * (NT + 1) // 2 > 32 or TS > 64:
-    raise ValueError("A tail's triangle has an entry per thread at most, a row a nonzero per thread and one more.")
+  if NT * (NT + 1) // 2 > 32:
+    raise ValueError("A tail's triangle has an entry per thread at most.")
   # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
   threads_per_sm = 0
   # (not elliptic: its kernel spills at that bound on compilers for older architectures)
@@ -11022,7 +11022,7 @@ def solve_megakernel_onchip(
         if col[c] >= 0:
           copy_async(sf, dst + c * wp.static(TSP) + col[c], efc_J_in, worldid, 0, adr[c])
       if wp.static(TAIL):
-        # (one warp: a row can have more nonzeros than threads, two per thread at most)
+        # (one warp: a row can have more nonzeros than threads, as many as dofs, under 64)
         for c in range(wp.static(STAGE)):
           if tid + 32 < nnz[c]:
             more = efc_J_colind_in[worldid, 0, adr[c] + 32]
@@ -11794,7 +11794,7 @@ def solve_megakernel_onchip(
               tile_sync()
           grad = ma - qsm - (qfrc4[0] + qfrc4[1] + qfrc4[2] + qfrc4[3])
           if wp.static(TAIL):
-            grad2 = wp.where(own2, ma2 - qsm2 - qfrc2, 0.0)
+            grad2 = ma2 - qsm2 - qfrc2
           if wp.static(TAIL):
             grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad + grad2 * grad2))[0]
           else:

@@ -979,23 +979,66 @@ class SolverTest(parameterized.TestCase):
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   def test_megakernel_onchip_tail(self):
     """A chain of 39 dofs in one warp: a spread tail, rows with more nonzeros than threads."""
-    spec = mujoco.MjSpec()
-    spec.worldbody.add_geom(type=mujoco.mjtGeom.mjGEOM_PLANE, size=[10, 10, 0.1])
-    body = spec.worldbody.add_body(pos=[0, 0, 0.025])
-    body.add_freejoint()
-    for i in range(33):
-      body.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.03, 0], fromto=[0, 0, 0, 0.1, 0, 0])
-      body = body.add_body(pos=[0.1, 0, 0])
-      body.add_joint(axis=[0, i % 2, 1 - i % 2], range=[-30, 30])
-    body.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.03, 0], fromto=[0, 0, 0, 0.1, 0, 0])
-    # (converged: at the default tolerance rounding moves this chain's solution by 1e-3)
     _, _, m, d = test_data.fixture(
-      xml=spec.to_xml(),
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <body pos="0 0 .025">
+            <freejoint/>
+            <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+            <body pos=".2 0 0">
+              <joint type="ball"/>
+              <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+              <body pos=".2 0 0">
+                <joint type="ball"/>
+                <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                <body pos=".2 0 0">
+                  <joint type="ball"/>
+                  <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                  <body pos=".2 0 0">
+                    <joint type="ball"/>
+                    <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                    <body pos=".2 0 0">
+                      <joint type="ball"/>
+                      <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                      <body pos=".2 0 0">
+                        <joint type="ball"/>
+                        <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                        <body pos=".2 0 0">
+                          <joint type="ball"/>
+                          <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                          <body pos=".2 0 0">
+                            <joint type="ball"/>
+                            <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                            <body pos=".2 0 0">
+                              <joint type="ball"/>
+                              <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                              <body pos=".2 0 0">
+                                <joint type="ball"/>
+                                <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                                <body pos=".2 0 0">
+                                  <joint type="ball"/>
+                                  <geom type="capsule" size=".03" fromto="0 0 0 .2 0 0"/>
+                                </body>
+                              </body>
+                            </body>
+                          </body>
+                        </body>
+                      </body>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
       qvel_noise=0.05,
       nworld=4,
-      nconmax=96,
-      njmax=384,
-      overrides=["opt.tolerance=1e-12", "opt.iterations=60", "opt.ls_iterations=60"],
+      nconmax=48,
+      njmax=192,
     )
     # rows past the 32 held in shared memory pass through it
     self.enter_context(mock.patch.object(solver, "_ONCHIP_SHARED_BYTES", 4096))
@@ -1008,7 +1051,8 @@ class SolverTest(parameterized.TestCase):
     nr = solver._onchip_rows(m, d)[0]
     nnz, nefc = d.efc.J_rownnz.numpy(), d.nefc.numpy()
     self.assertTrue(any((nnz[w, nr : nefc[w]] > 32).any() for w in range(d.nworld)))
-    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d, tol=1e-3), tol=1e-3)
+    # (rounding moves this chain's contact forces by 3e-5 in a block of two warps too)
+    self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d, tol=1e-4), tol=1e-4)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   @parameterized.parameters(ConeType.PYRAMIDAL, ConeType.ELLIPTIC)
