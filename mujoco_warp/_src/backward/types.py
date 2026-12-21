@@ -469,6 +469,10 @@ class BackwardContext:
     flex_hessian_valid: validity of the replayed flex Hessian   (nworld, nflex)
     res_ten_length: tendon length residual derivative           (nworld, ntendon)
     res_ten_J: tendon Jacobian residual derivative              (nworld, nJten)
+    has_armature: spatial tendon armature graph predicate       (1,)
+    armature_cost: contracted tendon inertia and bias           (nworld, ntendon)
+    armature_seed: adjoint of the armature contraction         (nworld, ntendon)
+    adj_site_xpos: site cotangents from the tendon bias         (nworld, nsite, 3)
     res_flexvert_xpos: flex vertex contact residual derivative  (nworld, nflexvert, 3)
     collision_ctx: convex and flex contact feature recovery workspace
     layout: model and array layout used to identify compatible steps
@@ -547,6 +551,10 @@ class BackwardContext:
   flex_hessian_valid: array("nworld", "nflex", bool) = None
   res_ten_length: array("nworld", "ntendon", float) = None
   res_ten_J: array("nworld", "nJten", float) = None
+  has_armature: array(1, int) = None
+  armature_cost: array("nworld", "ntendon", float) = None
+  armature_seed: array("nworld", "ntendon", float) = None
+  adj_site_xpos: array("nworld", "nsite", wp.vec3) = None
   res_flexvert_xpos: array("nworld", "nflexvert", wp.vec3) = None
   collision_ctx: CollisionBackwardContext | None = None
 

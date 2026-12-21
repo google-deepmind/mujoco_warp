@@ -247,6 +247,11 @@ def _prepare_dynamics(m: Model, d: Data, bc: BackwardContext, tiled_advance: boo
   bc.adj_qpos = _empty(d.qpos)
   if m.nflex:
     bc.res_flexvert_xpos = _empty(d.flexvert_xpos)
+  if m.wrap_site_adr.size:
+    bc.has_armature = wp.empty(1, dtype=int)
+    bc.armature_cost = _empty(d.ten_length)
+    bc.armature_seed = _empty(d.ten_length)
+    bc.adj_site_xpos = _empty(d.site_xpos)
   bc.adj_qvel = _empty(d.qvel)
   bc.adj_qacc = _empty(d.qacc)
   bc.adj_efc_Ma = _empty(d.qvel)
@@ -307,7 +312,7 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
   if (bc.adj_contact_pos is not None or not fused) and bc.res_geom_xpos is None:
     bc.res_geom_xpos = _empty(d.geom_xpos)
     bc.res_geom_xquat = _empty(d.geom_xquat)
-  if not fused and bc.adj_cvel is None:
+  if (not fused or m.wrap_site_adr.size) and bc.adj_cvel is None:
     bc.adj_cdof_dot = _empty(d.cdof_dot)
     bc.adj_cvel = _empty(d.cvel)
     bc.smooth_children = _empty(d.cvel) if m.nbody > smooth.WORLD_SUM_BLOCK else None
@@ -485,7 +490,7 @@ def compact_fields(m: Model, info: ModelInfo) -> tuple[set[str], tuple[str, ...]
     fields.update(BackwardFields.TENDON_SCRATCH)
     fields.update(("geom_xpos", "geom_xquat", "ten_velocity"))
   fused = smooth_bwd.use_fused_rne(m, info)
-  if not fused:
+  if not fused or m.wrap_site_pair_adr.size:
     fields.add("cdof_dot")
   if not fused or any(a.requires_grad for a in smooth_bwd.inertial_parameters(m)):
     fields.update(("xipos", "xiquat", "cinert"))

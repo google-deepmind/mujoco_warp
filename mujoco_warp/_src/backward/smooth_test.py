@@ -307,7 +307,7 @@ class SmoothAdjointTest(parameterized.TestCase):
     bc.res_qvel.fill_(0.25)
     bc.adj_cvel.assign(cvel_bar)
     bc.adj_cdof_dot.assign(dot_bar)
-    smooth_bwd._com_vel_backward(m, d, bc)
+    smooth_bwd.com_vel_backward(m, d, bc)
     result = bc.res_qvel.numpy()
     for world in range(nworld):
       native = mujoco.MjData(mjm)

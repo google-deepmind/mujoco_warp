@@ -575,13 +575,8 @@ def _model_info(m: Model) -> ModelInfo:
     if m.ncap:
       reasons.append("capstan friction")
     reasons.extend(_unsupported_wraps(m))
-    if np.any(m.tendon_armature.numpy() != 0.0):
-      reasons.append("tendon armature")
     if np.any(m.tendon_actfrclimited.numpy()):
       reasons.append("aggregate tendon actuator force limits")
-    tendon_actuators = m.actuator_trntype.numpy() == TrnType.TENDON
-    if np.any(m.actuator_armature.numpy()[:, tendon_actuators] != 0.0):
-      reasons.append("tendon actuator armature")
   if m.nplastic:
     reasons.append("plastic joint state")
   if m.has_fluid:
@@ -975,7 +970,8 @@ def _replay_dynamics(step: SavedStep) -> Data:
   # and row construction. Connect and weld constraints would also read cvel.
   mass = "M" in shared or (step.integration.free_block is not None and "crb" in shared)
   velocity = "cvel" in shared or (
-    "cdof_dot" in shared and (step.d_out.sensordata.requires_grad or not smooth_bwd.use_fused_rne(m, bc.model_info))
+    "cdof_dot" in shared
+    and (m.wrap_site_pair_adr.size or step.d_out.sensordata.requires_grad or not smooth_bwd.use_fused_rne(m, bc.model_info))
   )
   stream = side_stream(d.qpos.device) if (mass or velocity) and not forward.needs_eq_com_vel(m) else None
   with wp.ScopedStream(stream):
@@ -1107,8 +1103,7 @@ def step_backward(step: SavedStep):
   if stream is not None:
     wp.wait_stream(stream)
   if m.ntendon:
-    smooth_tendon_bwd.forces_backward(m, d_bwd, integration.qacc_step, bc)
-    smooth_tendon_bwd.kinematics_backward(m, d_bwd, bc)
+    smooth_tendon_bwd.tendon_backward(m, d_bwd, integration.qacc_step, bc)
   if m.nflex:
     smooth_flex_bwd.flex_backward(m, d_bwd, bc)
   _write_inputs(m, d_in, d_out, bc)

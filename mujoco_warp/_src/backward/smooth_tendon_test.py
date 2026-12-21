@@ -117,6 +117,94 @@ class TendonTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(*actual))
 
+  @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
+  def test_spatial_armature_update(self, nworld, integrator):
+    """Tendon and geared actuator inertia can change after recording and graph capture."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="{integrator}" timestep=".013" gravity="0 0 -.4"/>
+        <worldbody>
+          <site name="anchor" pos="0 1 0"/>
+          <body pos=".1 .1 0">
+            <joint axis="0 0 1" damping=".12" armature=".1"/>
+            <geom size=".04" mass="1"/>
+            <body pos=".15 .45 .35">
+              <joint axis="1 0 0" damping=".13" armature=".15"/>
+              <geom size=".05" mass=".7"/>
+              <site name="tip" pos=".1 .15 -.02"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <spatial name="cable" damping=".7" armature=".1">
+            <site site="anchor"/>
+            <site site="tip"/>
+          </spatial>
+        </tendon>
+        <actuator>
+          <motor tendon="cable" gear=".5" armature=".8"/>
+        </actuator>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"tendon_armature": nworld, "actuator_armature": nworld},
+    )
+    state = np.array([[0.5, -0.17, 0.45, -0.81], [-0.1, 0.3, -0.25, 0.35]], np.float32)[:nworld]
+    d.qpos.assign(state[:, :2].copy())
+    d.qvel.assign(state[:, 2:].copy())
+    d.ctrl.fill_(0.23)
+    a, b, out = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(3)]
+    if integrator == "implicitfast":
+      out = dataclasses.replace(a, **{name: getattr(out, name) for name in BackwardFields.STEP_SAVED})
+    seed = wp.ones_like(out.qvel)
+
+    def run():
+      with wp.Tape() as tape:
+        mjw.step(m, d, a)
+        mjw.step(m, a, b)
+        mjw.step(m, b, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    m.tendon_armature.zero_()
+    m.actuator_armature.zero_()
+    run()
+    if d.qpos.device.is_cuda:
+      with wp.ScopedCapture() as capture:
+        run()
+    for armature, actuator in ((3.0, 0.0), (0.0, 0.8), (0.0, 0.0)):
+      values = np.array([[armature, actuator], [0.0, 0.0]], np.float32)[:nworld]
+      m.tendon_armature.assign(values[:, :1].copy())
+      m.actuator_armature.assign(values[:, 1:].copy())
+      mjw.set_const(m, d)
+      out.qvel.fill_(wp.inf)
+      if d.qpos.device.is_cuda:
+        wp.capture_launch(capture.graph)
+      else:
+        run()
+      actual = np.column_stack([d.qpos.grad.numpy(), d.qvel.grad.numpy()])
+      velocity = out.qvel.numpy()
+      for w in range(nworld):
+        mjm.tendon_armature[0], mjm.actuator_armature[0] = values[w]
+        mujoco.mj_setConst(mjm, mjd)
+
+        def evaluate(x):
+          mujoco.mj_resetData(mjm, mjd)
+          mjd.qpos[:], mjd.qvel[:] = np.split(x, 2)
+          mjd.ctrl[0] = 0.23
+          mujoco.mj_step(mjm, mjd, nstep=3)
+          return mjd.qvel.copy()
+
+        x = state[w].astype(float)
+        np.testing.assert_allclose(velocity[w], evaluate(x), rtol=1e-5, atol=1e-5)
+        expected = [(evaluate(x + h).sum() - evaluate(x - h).sum()) / 2e-6 for h in np.eye(4) * 1e-6]
+        np.testing.assert_allclose(actual[w], expected, rtol=2e-4, atol=2e-5)
+      if nworld == 2:
+        self.assertFalse(np.allclose(*actual))
+
   @parameterized.product(nworld=(1, 2), steps=(1, 4))
   def test_free_body_tendon_implicit(self, nworld, steps):
     """Full free-body integration blocks retain passive and actuator tendon couplings."""

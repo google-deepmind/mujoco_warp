@@ -1655,7 +1655,7 @@ def _rne_backward(m: Model, d: Data, bc: BackwardContext, *, uses_velocity_solve
       bc.adj_cfrc_body,
     ],
   )
-  _com_vel_backward(m, d, bc)
+  com_vel_backward(m, d, bc)
   _xfrc_kinematics_backward(m, d, bc, store_com=store_com)
   # A change of spatial origin shifts both cdof and the inertias. Their contributions
   # cancel in the force-motion pairing, including the mass term and applied wrenches.
@@ -1813,7 +1813,7 @@ def _comvel_vjp(nbody: int):
   return kernel
 
 
-def _com_vel_backward(m: Model, d: Data, bc: BackwardContext):
+def com_vel_backward(m: Model, d: Data, bc: BackwardContext):
   """Adds the com-velocity reverse to res_qvel and its cdof cotangent to the workspace."""
   if m.nbody > smooth.WORLD_SUM_BLOCK:
     wp.launch(
