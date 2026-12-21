@@ -417,6 +417,7 @@ class EnableBit(enum.IntFlag):
     SPECULATIVE: speculative contact detection
     IPC: IPC flex contact mode of the discrete integrator
     PRIMALNOSLIP: primal NoSlip solver for Newton and CG
+    IMPLICITFRICTIONLOSS: frictionloss as an implicit damper with the same creep
   """
 
   ENERGY = mujoco.mjtEnableBit.mjENBL_ENERGY
@@ -426,6 +427,8 @@ class EnableBit(enum.IntFlag):
   IPC = mujoco.mjtEnableBit.mjENBL_IPC
   # TODO(team): use mujoco.mjtEnableBit.mjENBL_PRIMALNOSLIP when mujoco>=4.1.1 is required
   PRIMALNOSLIP = 1 << 8
+  # TODO(team): use mujoco.mjtEnableBit.mjENBL_IMPLICITFRICTIONLOSS when mujoco>=4.2.0 is required
+  IMPLICITFRICTIONLOSS = 1 << 9
   # unsupported: OVERRIDE, FWDINV, ISLAND, DIAGEXACT
 
 
