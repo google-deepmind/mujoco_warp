@@ -3416,7 +3416,8 @@ def _large_mask_init(
 def _large_mark(nwords: int, tile: int):
   """The tiles of H with entries of M, quadratic rows or cone contacts, where they factorize.
 
-  As solver._mark_h_tile_pattern_efc: a row's tiles collected in registers, an atomic per tile.
+  As solver._mark_h_tile_pattern_efc: a row's tiles collected in registers, an atomic per tile;
+  M's rows give its tiles, as the world solver's M_tile_colmask.
   With world_blocks (elliptic cones), also the world's list of the cone contacts, whose curvature
   is added for the factorization (solver._newton_direction_elliptic), and which problems hold one.
   """
@@ -3447,9 +3448,11 @@ def _large_mark(nwords: int, tile: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
-    dof_treeid: wp.array[int],
-    tree_dofadr: wp.array[int],
-    tree_dofnum: wp.array[int],
+    nv: int,
+    dof_parentid: wp.array[int],
+    M_rownnz: wp.array[int],
+    M_rowadr: wp.array[int],
+    M_colind: wp.array[int],
     # Data in:
     efc_type_in: wp.array2d[int],
     efc_J_rownnz_in: wp.array2d[int],
@@ -3480,14 +3483,17 @@ def _large_mark(nwords: int, tile: int):
     vbase = problems.dofadr[u]
     n = problems.ndof[u]
     for la in range(lane, n, lanes):
+      # M's rows of the leaf DOFs, their ancestors, cover M (a group's trees are whole and in
+      # order, see _mul_m_rows; a DOF's first child follows it)
       dof = row2dof_in[worldid, vbase + la]
-      tree = dof_treeid[dof]
-      # a tree's first DOF: its M block spans its DOFs' tiles
-      if dof == tree_dofadr[tree]:
-        tiles = tiles_t()
-        for t in range(la // wp.static(tile), (la + tree_dofnum[tree] - 1) // wp.static(tile) + 1):
-          tiles = add(tiles, t)
-        mark(p, tiles, col_mask_out)
+      if dof + 1 < nv:
+        if dof_parentid[dof + 1] == dof:
+          continue
+      adr = M_rowadr[dof]
+      tiles = tiles_t()
+      for k in range(adr, adr + M_rownnz[dof]):
+        tiles = add(tiles, (la - dof + M_colind[k]) // wp.static(tile))
+      mark(p, tiles, col_mask_out)
     row0 = problems.rowadr[u]
     for h in range(lane, nhead_in[p], lanes):
       row = heads_in[worldid, row0 + h]
@@ -3552,9 +3558,11 @@ def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: ty
     _large_mark(lg.col_mask.shape[2], T),
     dim=(n, _large_lanes(d)),
     inputs=[
-      m.dof_treeid,
-      m.tree_dofadr,
-      m.tree_dofnum,
+      m.nv,
+      m.dof_parentid,
+      m.M_rownnz,
+      m.M_rowadr,
+      m.M_colind,
       d.efc.type,
       d.efc.J_rownnz,
       d.efc.J_rowadr,
