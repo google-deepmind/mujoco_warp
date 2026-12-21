@@ -315,7 +315,8 @@ def prepare(m: Model, d: Data, bc: BackwardContext, *, tiled_advance: bool = Fal
   # observe geometry with no active constraint row, so it needs these buffers.
   contacts = sensors is not None and sensors.ncontact > 0
   staged = bc.solver_ctx is not None and not constraint_bwd.use_contact_projection(m, d)
-  if d.naconmax and not (m.opt.disableflags & DisableBit.CONTACT) and (contacts or staged) and bc.adj_contact_pos is None:
+  enabled = d.naconmax and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT))
+  if enabled and (contacts or staged) and bc.adj_contact_pos is None:
     bc.collision_ctx = collision_convex_bwd.create_collision_backward_context(m, d)
     bc.adj_contact_pos = _empty(d.contact.pos)
     bc.adj_contact_frame = _empty(d.contact.frame)

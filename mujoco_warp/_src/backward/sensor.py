@@ -89,7 +89,9 @@ def check_supported(m: Model, info: SensorInfo):
 def record_contacts(step: SavedStep, callbacks: dict):
   """Keep the exact signed, sorted IDs. Matching again can change which contact won."""
   m = step.m
-  if step.sensors is None or not step.sensors.ncontact or (m.opt.disableflags & DisableBit.CONTACT):
+  if step.sensors is None or not step.sensors.ncontact:
+    return
+  if not step.d_out.naconmax or (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
     return
   stages = sum(a.size > 0 for a in (m.sensor_contact_pos_adr, m.sensor_contact_vel_adr, m.sensor_contact_acc_adr))
   step.matches.clear()

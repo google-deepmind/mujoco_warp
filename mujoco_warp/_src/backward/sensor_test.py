@@ -31,7 +31,10 @@ from mujoco_warp._src.backward.types import BackwardFields
 
 def _check_sensor_derivatives(test, mjm, d, out, seed, velocity_seed, rtol=2e-4, atol=2e-5):
   """Check joint tangents, velocities, controls and applied forces in native double precision."""
-  qpos, qvel, ctrl, force = [getattr(d, k).numpy().astype(float) for k in ("qpos", "qvel", "ctrl", "qfrc_applied")]
+  fields = ("qpos", "qvel", "ctrl", "qfrc_applied")
+  qpos, qvel, ctrl, force = [getattr(d, k).numpy().astype(float) for k in fields]
+  gradients = {k: getattr(d, k).grad.numpy() for k in fields if getattr(d, k).size}
+  measured = out.sensordata.numpy()
   mjd = mujoco.MjData(mjm)
   for w in range(d.nworld):
 
@@ -47,11 +50,11 @@ def _check_sensor_derivatives(test, mjm, d, out, seed, velocity_seed, rtol=2e-4,
 
     zeros = [np.zeros(n) for n in (mjm.nv, mjm.nv, mjm.nu, mjm.nv)]
     loss(*zeros)
-    np.testing.assert_allclose(out.sensordata.numpy()[w], mjd.sensordata, rtol=rtol, atol=atol)
-    for i, k in enumerate(("qpos", "qvel", "ctrl", "qfrc_applied")):
+    np.testing.assert_allclose(measured[w], mjd.sensordata, rtol=rtol, atol=atol)
+    for i, k in enumerate(fields):
       if not len(zeros[i]):
         continue
-      grad = getattr(d, k).grad.numpy()[w]
+      grad = gradients[k][w]
       eps = 1e-6
       for direction in np.eye(len(zeros[i])):
         delta = zeros.copy()
@@ -200,6 +203,44 @@ class SensorTest(parameterized.TestCase):
     tape.zero()
     with self.assertRaisesRegex(RuntimeError, "sensordata gradients before recording"):
       tape.backward(grads={out.sensordata: wp.ones_like(out.sensordata)})
+
+  @parameterized.parameters((mjw.DisableBit.CONSTRAINT, 4), (mjw.DisableBit.CONTACT, 4), (0, 0))
+  def test_contact_disabled(self, flag, nconmax):
+    """Disabled collisions need no sensor matches, force seeds or geometry scratch."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="box" size=".2 .2 .1"/>
+          <body pos="0 0 .21">
+            <joint type="slide"/>
+            <geom type="box" size=".1 .1 .1"/>
+          </body>
+        </worldbody>
+        <sensor>
+          <contact data="dist"/>
+          <contact data="force"/>
+        </sensor>
+      </mujoco>
+      """,
+      nconmax=nconmax,
+      njmax=16,
+    )
+    m.opt.disableflags |= flag
+    d.qpos.fill_(-0.02)
+    out = mjw.make_data(mjm, nconmax=nconmax, njmax=16)
+    out.sensordata.requires_grad = True
+    out.sensordata.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.sensordata: wp.ones_like(out.sensordata)})
+    _, step = next(diff.recorded_states(tape))
+    self.assertEmpty(step.matches)
+    self.assertIsNone(step.context.adj_contact_force)
+    self.assertIsNone(step.context.adj_contact_pos)
+    self.assertIsNone(step.context.collision_ctx)
+    np.testing.assert_array_equal(out.sensordata.numpy(), 0.0)
+    np.testing.assert_array_equal(d.qpos.grad.numpy(), 0.0)
 
   @parameterized.parameters(1, 2)
   def test_replay_reselects_contact(self, nworld):
