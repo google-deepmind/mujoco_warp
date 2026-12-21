@@ -1344,20 +1344,13 @@ def _collide_mesh_convex(
   geom1.extrema = mesh_extrema
   geom1.vert = mesh_vert
   geom1.graph = mesh_graph
-  geom1.mesh_polyadr = wp.where(did >= 0, mesh_polyadr[did], -1)
-  geom1.mesh_polyvertnum = mesh_polyvertnum
-  geom1.mesh_polynormal = mesh_polynormal
-  geom1.mesh_polyvertadr = mesh_polyvertadr
-  geom1.mesh_polyvert = mesh_polyvert
-  geom1.mesh_polymapadr = mesh_polymapadr
-  geom1.mesh_polymapnum = mesh_polymapnum
-  geom1.mesh_polymap = mesh_polymap
   geom1.graphvert = mesh_graphvert
   geom1.hullblk = mesh_hullblk
   geom1.hulledge_vert = mesh_hulledge_vert
   geom1.hulledge_id = mesh_hulledge_id
   geom1.mesh_polynum = wp.where(did >= 0, mesh_polynum[did], -1)
   geom1.mesh_polyadr = wp.where(did >= 0, mesh_polyadr[did], -1)
+  geom1.mesh_polynormal = mesh_polynormal
   geom1.mesh_polyvertadr = mesh_polyvertadr
   geom1.mesh_polyvertnum = mesh_polyvertnum
   geom1.mesh_polyvert = mesh_polyvert
