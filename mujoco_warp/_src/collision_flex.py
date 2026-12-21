@@ -4948,21 +4948,26 @@ def _flex_grid(nthread: int) -> tuple[int, int]:
   return block_dim, nthread // block_dim
 
 
-def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
-  epa_iterations = m.opt.ccd_iterations
+def ccd_requirements(m: Model) -> tuple[bool, bool]:
+  """Whether flex collisions need a geom CCD queue and EPA scratch, respectively."""
   has_elem_geom = m.flex_geom_id.size > 0 and m.has_flex_elem_geom_contact
   has_bvh_collide = m.has_flex_selfcollide or (m.has_flex_flex_collide and m.has_flex_flex_contact)
   # cylinder : triangle uses the general convex collider (MuJoCo C mjc_ConvexElem)
   cylinder_elem = m.has_cylinder_geom and m.has_2d_flex
   needs_nccd = has_elem_geom and (m.nmesh > 0 or m.has_ellipsoid_geom or cylinder_elem or m.has_1d_flex or m.has_3d_flex)
-  has_epa = needs_nccd or has_bvh_collide
+  return needs_nccd, needs_nccd or has_bvh_collide
+
+
+def _allocate_flex_workspace(m: Model, d: Data) -> FlexWorkspace:
+  epa_iterations = m.opt.ccd_iterations
+  needs_nccd, has_epa = ccd_requirements(m)
   # a row per thread of the kernels running EPA, if they have fewer threads than candidates
   nthread = _flex_threads(d) if has_epa and _flex_threads(d) < d.naccdmax else 0
   capacity = nthread or (d.naccdmax if has_epa else 1)
   nccd = wp.zeros(1, dtype=int) if needs_nccd else None
 
   # only 1D box rods need per-element rod box buffers
-  rod_shape = (d.nworld, m.nflexelem) if ((has_elem_geom or has_bvh_collide) and m.has_flex_rod_box) else (1, 1)
+  rod_shape = (d.nworld, m.nflexelem) if has_epa and m.has_flex_rod_box else (1, 1)
 
   has_geom_fps = m.has_reducible_flex and m.has_flex_geom_contact
   has_sap_fps = m.has_reducible_flex_pair

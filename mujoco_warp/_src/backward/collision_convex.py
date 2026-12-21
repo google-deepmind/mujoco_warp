@@ -18,6 +18,7 @@ import warp as wp
 
 from mujoco_warp._src import collision_convex
 from mujoco_warp._src import collision_core
+from mujoco_warp._src import collision_flex
 from mujoco_warp._src import collision_gjk
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
@@ -691,9 +692,7 @@ def convex_pairs(m: Model) -> tuple:
 def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = None) -> CollisionBackwardContext | None:
   """Creates shared feature-recovery scratch for convex rigid and flex contacts."""
   pairs = convex_pairs(m)
-  needs_flex_probe = bool(
-    m.nflex and (m.has_3d_flex or m.has_flex_selfcollide or m.nflex > 1 or m.nmesh or m.has_ellipsoid_geom)
-  )
+  needs_flex_probe = m.nflex > 0 and collision_flex.ccd_requirements(m)[1]
   if not pairs and not needs_flex_probe:
     return None
   naconmax = d.contact.pos.shape[0]

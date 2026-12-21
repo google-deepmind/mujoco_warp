@@ -25,6 +25,74 @@ from mujoco_warp import test_data
 
 
 class FlexContactTest(parameterized.TestCase):
+  @parameterized.product(
+    nworld=(1, 2),
+    case=(("sphere", ".05", -0.05), ("capsule", ".05 .05", -0.1), ("box", "1 1 .05", -0.05), ("cylinder", ".04 .05", -0.05)),
+  )
+  def test_sheet_distance(self, nworld, case):
+    """Replay the measured triangle with both gaps or a cylinder's CCD witness."""
+    geom, size, z = case
+    ccd = geom == "cylinder"
+    njmax = 16 if ccd else 0
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".001" ccd_tolerance="1e-10"/>
+        <worldbody>
+          <geom type="{geom}" size="{size}" pos=".01 .03 {z}" gap=".0025" condim="1"/>
+          <flexcomp name="sheet" type="grid" count="2 2 1" dim="2" mass="1"
+                    spacing=".2 .2 .2" pos=".02 .03 {0.015 if ccd else 0.025}" radius=".02">
+            <contact selfcollide="none" condim="1" gap=".002"/>
+            <elasticity young="1000" poisson=".3" damping=".1"/>
+          </flexcomp>
+        </worldbody>
+        <sensor>
+          <contact data="dist" reduce="mindist"/>
+        </sensor>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=16,
+      njmax=njmax,
+      batch_sizes={"geom_gap": nworld},
+    )
+    q = np.zeros(d.qpos.shape, np.float32)
+    q[:, 2] = -0.002
+    if nworld == 2:
+      q[1, 2::3] += 0.002
+    gaps = np.array([[0.0025], [0.005]], np.float32)[:nworld]
+    m.geom_gap.assign(gaps)
+    m.flex_radius.requires_grad = True
+    d.qpos.assign(q)
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=16, njmax=njmax)
+    out.sensordata.requires_grad = True
+    out.sensordata.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    tape.backward(grads={out.sensordata: wp.ones_like(out.sensordata)})
+    self.assertFalse(out.overflow.numpy().any())
+    self.assertTrue(np.all((out.nefc.numpy() > 0) == ccd))
+    measured = out.sensordata.numpy()[:, 0]
+    translation = d.qpos.grad.numpy()[:, 2::3].sum(axis=1)
+    for world in range(nworld):
+      mjm.geom_gap[:] = gaps[world]
+      mujoco.mj_setConst(mjm, mjd)
+
+      def distance(h):
+        mujoco.mj_resetData(mjm, mjd)
+        mjd.qpos[:] = q[world]
+        mjd.qpos[2::3] += h
+        mujoco.mj_step(mjm, mjd)
+        self.assertGreater(mjd.ncon, 0)
+        return mjd.sensordata[0]
+
+      np.testing.assert_allclose(measured[world], distance(0.0), atol=1e-5)
+      expected = (distance(1e-5) - distance(-1e-5)) / 2e-5
+      np.testing.assert_allclose(translation[world], expected, atol=2e-4)
+    np.testing.assert_allclose(m.flex_radius.grad.numpy(), -nworld, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*measured))
+
   @parameterized.product(nworld=(1, 2), jacobian=("dense", "sparse"), elastic2d=("both", "none"))
   def test_interpolated_contact(self, nworld, jacobian, elastic2d):
     """The contact Jacobian and impedance use distinct weights for interpolated flexes."""

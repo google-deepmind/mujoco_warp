@@ -747,6 +747,8 @@ def _geometry_contract(
   geom_bodyid: wp.array[int],
   geom_dataid: wp.array2d[int],
   geom_size: wp.array2d[wp.vec3],
+  geom_gap: wp.array2d[float],
+  flex_gap: wp.array[float],
   flex_dim: wp.array[int],
   flex_vertadr: wp.array[int],
   flex_edgeadr: wp.array[int],
@@ -864,6 +866,8 @@ def _geometry_contract(
           body,
         )
         neighbors = wp.matrix_from_rows(nbr0, nbr1, nbr2)
+      # Detection includes both gaps, even when this contact has no constraint row.
+      gap = geom_gap[world % geom_gap.shape[0], geom[0]] + flex_gap[flex[1]]
       distance, point, normal = _primitive_geometry(
         kind,
         geom_xpos_in[world, geom[0]],
@@ -872,7 +876,7 @@ def _geometry_contract(
         b,
         dim,
         radius1,
-        contact_includemargin_in[cid],
+        contact_includemargin_in[cid] + gap,
         contact_pos_in[cid],
         contact_frame_in[cid][0],
         contact_dist_in[cid],
@@ -915,6 +919,8 @@ def geometry(m: Model, d: Data, bc: BackwardContext):
       m.geom_bodyid,
       m.geom_dataid,
       m.geom_size,
+      m.geom_gap,
+      m.flex_gap,
       m.flex_dim,
       m.flex_vertadr,
       m.flex_edgeadr,
