@@ -10505,7 +10505,7 @@ _ONCHIP_ROW_FACTOR = 4
 _ONCHIP_BOUND_MAX_DOFS = 10
 # Dofs past 32 that one warp solves as a world's tail (see solve_megakernel_onchip). A block of
 # two warps runs every pass over the dofs in both warps. Measured crossover on walkers of 33 to
-# 48 dofs: 39 dofs on workstation GPUs; one warp wins up to 48 on data center GPUs.
+# 48 dofs: 39 dofs on workstation GPUs, 42 to 48 on data center GPUs.
 _ONCHIP_TAIL_MAX = 7
 # Rows past the shared budget pass through shared memory in groups of this many, in two buffers
 # in turn: a group is requested while the group before it is used.
@@ -10604,8 +10604,9 @@ def solve_megakernel_onchip(
   of two warps depends on.
   tail: a world's dofs past 32 that one warp solves with them (_onchip_tail).
   """
-  if tail and (groups or elliptic or nv != 32 + tail):
-    raise ValueError("A tail is for a world of more than 32 dofs with pyramidal cones.")
+  # (a row then has a nonzero per thread and one more at most, see request_stage)
+  if tail and (groups or elliptic or nv != 32 + tail or nv > 64):
+    raise ValueError("A tail is for a world of 33 to 64 dofs with pyramidal cones.")
   # (a group has rows)
   if groups and run_qacc_smooth:
     raise ValueError("On-chip island groups require run_qacc_smooth=False.")
@@ -10627,8 +10628,6 @@ def solve_megakernel_onchip(
   TAIL = NT > 0
   HW = TS - NT  # entries of a thread's rotating row
   NTC = (NT + 3) // 4 * 4
-  if TS > 64:
-    raise ValueError("A row has a nonzero per thread and one more at most.")
   # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
   threads_per_sm = 0
   # (not elliptic: its kernel spills at that bound on compilers for older architectures)
@@ -11314,10 +11313,19 @@ def solve_megakernel_onchip(
             qacc2 = qacc_smooth_in[worldid, dof2]
           qsm2 = qfrc_smooth_in[worldid, dof2]
           m_end2 = M_mulm_rowadr[dof2 + 1]
-          for k in range(M_mulm_rowadr[dof2], m_end2):
-            col, madr = support.mul_m_indices(M_mulm_entry[k])
-            fset(sf, MT + tid * wp.static(TSP) + col, M_in[worldid, madr])
-          diag += wp.tile_extract(sf, MT + tid * wp.static(TSP) + dof2)
+          for k0 in range(M_mulm_rowadr[dof2], m_end2, wp.static(MB)):
+            cols = vecmi(0)
+            vals = vecm(0.0)
+            for u in range(wp.static(MB)):
+              if k0 + u < m_end2:
+                col, madr = support.mul_m_indices(M_mulm_entry[k0 + u])
+                cols[u] = col
+                vals[u] = M_in[worldid, madr]
+            for u in range(wp.static(MB)):
+              if k0 + u < m_end2:
+                fset(sf, MT + tid * wp.static(TSP) + cols[u], vals[u])
+                if cols[u] == dof2:
+                  diag += vals[u]
         if 32 + tid < wp.static(TSP):
           fset(sf, VEC + 32 + tid, qacc2)
       scale = 1.0 / wp.max(types.MJ_MINVAL, wp.tile_reduce(wp.add, wp.tile(diag))[0])
