@@ -10627,7 +10627,6 @@ def solve_megakernel_onchip(
   TAIL = NT > 0
   HW = TS - NT  # entries of a thread's rotating row
   NTC = (NT + 3) // 4 * 4
-  # the tail's triangle: in every thread, or spread (entry e is thread e's)
   if TS > 64:
     raise ValueError("A row has a nonzero per thread and one more at most.")
   # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
@@ -11327,7 +11326,6 @@ def solve_megakernel_onchip(
       ma2 = float(0.0)
       if wp.static(TAIL):
         ma2 = mul_m_tail(sf, tid)
-      # the tail triangle's entries (t, u) of the thread, -1 past the triangle
 
       if wp.static(RUN_QACC_SMOOTH):
         if nefc == 0:
