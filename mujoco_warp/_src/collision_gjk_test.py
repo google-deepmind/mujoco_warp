@@ -29,18 +29,93 @@ from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_core import geom_collision_pair
 from mujoco_warp._src.collision_core import make_gjk_geom
 from mujoco_warp._src.collision_core import mesh_extrema_index
+from mujoco_warp._src.collision_gjk import FLOAT_MAX
 from mujoco_warp._src.collision_gjk import _polygon_quad
 from mujoco_warp._src.collision_gjk import ccd
 from mujoco_warp._src.collision_gjk import gjk
 from mujoco_warp._src.collision_gjk import multicontact
 from mujoco_warp._src.collision_gjk import multicontact_from_features
 from mujoco_warp._src.collision_gjk import support
-from mujoco_warp._src.math import quat_to_mat
 from mujoco_warp._src.types import MJ_MAX_EPAFACES
 from mujoco_warp._src.types import MJ_MAX_EPAHORIZON
 from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec12
+
+
+@wp.kernel(enable_backward=False)
+def _mesh_support_kernel(
+  # Model:
+  geom_dataid: wp.array2d[int],
+  geom_size: wp.array2d[wp.vec3],
+  mesh_vertadr: wp.array[int],
+  mesh_vertnum: wp.array[int],
+  mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
+  mesh_vert: wp.array[wp.vec3],
+  mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
+  mesh_polynum: wp.array[int],
+  mesh_polyadr: wp.array[int],
+  mesh_polyvertadr: wp.array[int],
+  mesh_polyvertnum: wp.array[int],
+  mesh_polyvert: wp.array[int],
+  mesh_polymapadr: wp.array[int],
+  mesh_polymapnum: wp.array[int],
+  mesh_polymap: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
+  # Data in:
+  geom_xpos_in: wp.array2d[wp.vec3],
+  geom_xquat_in: wp.array2d[wp.quat],
+  # In:
+  geom_id: int,
+  use_graph: bool,
+  dirs: wp.array[wp.vec3],
+  # Out:
+  point_out: wp.array[wp.vec3],
+  vertex_index_out: wp.array[int],
+):
+  tid = wp.tid()
+  geom = make_gjk_geom(
+    geom_dataid,
+    geom_size,
+    mesh_vertadr,
+    mesh_vertnum,
+    mesh_graphadr,
+    mesh_hullvertadr,
+    mesh_extrema,
+    mesh_vert,
+    mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
+    mesh_polynum,
+    mesh_polyadr,
+    mesh_polyvertadr,
+    mesh_polyvertnum,
+    mesh_polyvert,
+    mesh_polymapadr,
+    mesh_polymapnum,
+    mesh_polymap,
+    mesh_graphvert,
+    geom_xpos_in,
+    geom_xquat_in,
+    int(GeomType.MESH.value),
+    geom_id,
+    0,
+  )
+  # evaluate support in the mesh's inertial frame
+  geom.pos = wp.vec3(0.0)
+  geom.rot = wp.identity(n=3, dtype=float)
+  if not use_graph:
+    geom.graphadr = -1
+    geom.hullvertadr = -1
+  sp = support(geom, int(GeomType.MESH.value), dirs[tid])
+  point_out[tid] = sp.point
+  vertex_index_out[tid] = sp.vertex_index
 
 
 @wp.kernel(enable_backward=False)
@@ -51,7 +126,14 @@ def _ccd_kernel(
   geom_size: wp.array2d[wp.vec3],
   mesh_vertadr: wp.array[int],
   mesh_vertnum: wp.array[int],
+  mesh_graphadr: wp.array[int],
+  mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
+  mesh_graph: wp.array[int],
+  mesh_hullblk: wp.array[wp.vec2i],
+  mesh_hulledge_vert: wp.array[vec12],
+  mesh_hulledge_id: wp.array[wp.vec4i],
   mesh_polynum: wp.array[int],
   mesh_polyadr: wp.array[int],
   mesh_polynormal: wp.array[wp.vec3],
@@ -61,12 +143,12 @@ def _ccd_kernel(
   mesh_polymapadr: wp.array[int],
   mesh_polymapnum: wp.array[int],
   mesh_polymap: wp.array[int],
+  mesh_graphvert: wp.array[wp.vec3],
   # Data in:
   geom_xpos_in: wp.array2d[wp.vec3],
   geom_xquat_in: wp.array2d[wp.quat],
   # In:
-  gid1: int,
-  gid2: int,
+  pair_in: wp.array[wp.vec2i],
   use_pos1: bool,
   pos1: wp.vec3,
   use_mat1: bool,
@@ -76,16 +158,18 @@ def _ccd_kernel(
   use_mat2: bool,
   mat2: wp.mat33,
   margin: float,
+  cutoff: float,
+  use_graph: bool,
   multiccd: bool,
   warn_overflow: bool,
   iterations: int,
   tolerance: wp.array[float],
-  vert: wp.array[wp.vec3],
-  vert_index: wp.array[int],
-  face: wp.array[int],
-  face_pr: wp.array[wp.vec3],
-  face_norm2: wp.array[float],
-  horizon: wp.array[int],
+  vert: wp.array2d[wp.vec3],
+  vert_index: wp.array2d[int],
+  face: wp.array2d[int],
+  face_pr: wp.array2d[wp.vec3],
+  face_norm2: wp.array2d[float],
+  horizon: wp.array2d[int],
   polygon: wp.array[wp.vec3],
   clipped: wp.array[wp.vec3],
   pnormal: wp.array[wp.vec3],
@@ -103,74 +187,63 @@ def _ccd_kernel(
   # Out:
   dist_out: wp.array[float],
   ncon_out: wp.array[int],
-  pos_out: wp.array[wp.vec3],
   w1_out: wp.array[wp.vec3],
   w2_out: wp.array[wp.vec3],
   dists_out: wp.array[float],
 ):
-  worldid = wp.tid()
+  tid = wp.tid()
+  pair = pair_in[tid]
+  geomtype1 = geom_type[pair[0]]
+  geomtype2 = geom_type[pair[1]]
 
-  geom1 = Geom()
-  geom1.index = -1
-  geomtype1 = geom_type[gid1]
+  geom1, geom2 = geom_collision_pair(
+    geom_type,
+    geom_dataid,
+    geom_size,
+    mesh_vertadr,
+    mesh_vertnum,
+    mesh_graphadr,
+    mesh_hullvertadr,
+    mesh_extrema,
+    mesh_vert,
+    mesh_graph,
+    mesh_hullblk,
+    mesh_hulledge_vert,
+    mesh_hulledge_id,
+    mesh_polynum,
+    mesh_polyadr,
+    mesh_polynormal,
+    mesh_polyvertadr,
+    mesh_polyvertnum,
+    mesh_polyvert,
+    mesh_polymapadr,
+    mesh_polymapnum,
+    mesh_polymap,
+    mesh_graphvert,
+    geom_xpos_in,
+    geom_xquat_in,
+    pair,
+    0,
+  )
   if use_pos1:
     geom1.pos = pos1
-  else:
-    geom1.pos = geom_xpos_in[worldid, gid1]
   if use_mat1:
     geom1.rot = mat1
-  else:
-    geom1.rot = quat_to_mat(geom_xquat_in[worldid, gid1])
-  geom1.size = geom_size[worldid % geom_size.shape[0], gid1]
+    geom1.normal = mat1[:, 2]
   geom1.margin = margin
-  geom1.graphadr = -1
-  geom1.mesh_polyadr = -1
+  if not use_graph:
+    geom1.graphadr = -1
+    geom1.hullvertadr = -1
 
-  dataid1 = geom_dataid[0, gid1]  # kernel_analyzer: off
-  if dataid1 >= 0 and geom_type[gid1] == GeomType.MESH:
-    geom1.vertadr = mesh_vertadr[dataid1]
-    geom1.vertnum = mesh_vertnum[dataid1]
-    geom1.mesh_polynum = mesh_polynum[dataid1]
-    geom1.mesh_polyadr = mesh_polyadr[dataid1]
-    geom1.vert = mesh_vert
-    geom1.mesh_polynormal = mesh_polynormal
-    geom1.mesh_polyvertadr = mesh_polyvertadr
-    geom1.mesh_polyvertnum = mesh_polyvertnum
-    geom1.mesh_polyvert = mesh_polyvert
-    geom1.mesh_polymapadr = mesh_polymapadr
-    geom1.mesh_polymapnum = mesh_polymapnum
-    geom1.mesh_polymap = mesh_polymap
-
-  geom2 = Geom()
-  geom2.index = -1
-  geomtype2 = geom_type[gid2]
   if use_pos2:
     geom2.pos = pos2
-  else:
-    geom2.pos = geom_xpos_in[worldid, gid2]
   if use_mat2:
     geom2.rot = mat2
-  else:
-    geom2.rot = quat_to_mat(geom_xquat_in[worldid, gid2])
-  geom2.size = geom_size[worldid % geom_size.shape[0], gid2]
+    geom2.normal = mat2[:, 2]
   geom2.margin = margin
-  geom2.graphadr = -1
-  geom2.mesh_polyadr = -1
-
-  dataid2 = geom_dataid[0, gid2]  # kernel_analyzer: off
-  if dataid2 >= 0 and geom_type[gid2] == GeomType.MESH:
-    geom2.vertadr = mesh_vertadr[dataid2]
-    geom2.vertnum = mesh_vertnum[dataid2]
-    geom2.mesh_polynum = mesh_polynum[dataid2]
-    geom2.mesh_polyadr = mesh_polyadr[dataid2]
-    geom2.vert = mesh_vert
-    geom2.mesh_polynormal = mesh_polynormal
-    geom2.mesh_polyvertadr = mesh_polyvertadr
-    geom2.mesh_polyvertnum = mesh_polyvertnum
-    geom2.mesh_polyvert = mesh_polyvert
-    geom2.mesh_polymapadr = mesh_polymapadr
-    geom2.mesh_polymapnum = mesh_polymapnum
-    geom2.mesh_polymap = mesh_polymap
+  if not use_graph:
+    geom2.graphadr = -1
+    geom2.hullvertadr = -1
 
   (
     dist,
@@ -180,7 +253,7 @@ def _ccd_kernel(
     idx,
   ) = ccd(
     tolerance[0],
-    1.0e30,
+    cutoff,
     iterations,
     iterations,
     geom1,
@@ -189,14 +262,14 @@ def _ccd_kernel(
     geomtype2,
     geom1.pos,
     geom2.pos,
-    vert,
-    vert_index,
-    face,
-    face_pr,
-    face_norm2,
-    horizon,
+    vert[tid],
+    vert_index[tid],
+    face[tid],
+    face_pr[tid],
+    face_norm2[tid],
+    horizon[tid],
     warn_overflow,
-    worldid,
+    0,
     overflow_out,
   )
 
@@ -214,8 +287,8 @@ def _ccd_kernel(
       endvert,
       face1,
       face2,
-      vert_index,
-      face[idx],
+      vert_index[tid],
+      face[tid, idx],
       x1,
       x2,
       dist,
@@ -224,22 +297,199 @@ def _ccd_kernel(
       geomtype1,
       geomtype2,
     )
-    dist_out[0] = dist
-    ncon_out[0] = ncon
-    pos_out[0] = witness1[0]
-    pos_out[1] = witness2[0]
+    dist_out[tid] = dist
+    ncon_out[tid] = ncon
+    # _launch_ccd enforces npairs == 1 for multiccd, so tid == 0
     for i in range(ncon):
       w1_out[i] = witness1[i]
       w2_out[i] = witness2[i]
       dists_out[i] = dists[i]
   else:
-    dist_out[0] = dist
-    ncon_out[0] = ncon
-    pos_out[0] = x1
-    pos_out[1] = x2
-    w1_out[0] = x1
-    w2_out[0] = x2
-    dists_out[0] = dist
+    dist_out[tid] = dist
+    ncon_out[tid] = ncon
+    w1_out[tid] = x1
+    w2_out[tid] = x2
+    dists_out[tid] = dist
+
+
+def _mesh_model_inputs(m: Model, include_polynormal: bool = False) -> list:
+  return [
+    m.mesh_vertadr,
+    m.mesh_vertnum,
+    m.mesh_graphadr,
+    m.mesh_hullvertadr,
+    m.mesh_extrema,
+    m.mesh_vert,
+    m.mesh_graph,
+    m.mesh_hullblk,
+    m.mesh_hulledge_vert,
+    m.mesh_hulledge_id,
+    m.mesh_polynum,
+    m.mesh_polyadr,
+    *([m.mesh_polynormal] if include_polynormal else []),
+    m.mesh_polyvertadr,
+    m.mesh_polyvertnum,
+    m.mesh_polyvert,
+    m.mesh_polymapadr,
+    m.mesh_polymapnum,
+    m.mesh_polymap,
+    m.mesh_graphvert,
+  ]
+
+
+def _epa_buffers(niter: int, npairs: int = 1, horizon_size: int | None = None):
+  nvert = 10 + 2 * niter
+  nface = 6 + MJ_MAX_EPAFACES * niter
+  hor = MJ_MAX_EPAHORIZON if horizon_size is None else horizon_size
+  return (
+    wp.empty((npairs, nvert), dtype=wp.vec3),
+    wp.empty((npairs, nvert), dtype=int),
+    wp.empty((npairs, nface), dtype=int),
+    wp.empty((npairs, nface), dtype=wp.vec3),
+    wp.empty((npairs, nface), dtype=float),
+    wp.empty((npairs, hor), dtype=int),
+  )
+
+
+def _multiccd_buffers(npolygonmax: int, nmeshdegmax: int):
+  return (
+    wp.empty(2 * npolygonmax, dtype=wp.vec3),  # polygon
+    wp.empty(2 * npolygonmax, dtype=wp.vec3),  # clipped
+    wp.empty(npolygonmax, dtype=wp.vec3),  # pnormal
+    wp.empty(npolygonmax, dtype=float),  # pdist
+    wp.empty(nmeshdegmax, dtype=int),  # idx1
+    wp.empty(nmeshdegmax, dtype=int),  # idx2
+    wp.empty(nmeshdegmax, dtype=wp.vec3),  # n1
+    wp.empty(nmeshdegmax, dtype=wp.vec3),  # n2
+    wp.empty(nmeshdegmax, dtype=wp.vec3),  # edge
+    wp.empty(nmeshdegmax, dtype=wp.vec3),  # endvert
+    wp.empty(npolygonmax, dtype=wp.vec3),  # face1
+    wp.empty(npolygonmax, dtype=wp.vec3),  # face2
+  )
+
+
+def _eval_mesh_support(
+  m: Model,
+  d: Data,
+  geom_id: int,
+  dirs_np: np.ndarray,
+  use_graph: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+  n = len(dirs_np)
+  dirs_wp = wp.array(dirs_np.astype(np.float32), dtype=wp.vec3)
+  point_out = wp.full(n, wp.vec3(wp.inf), dtype=wp.vec3)
+  vertex_index_out = wp.full(n, -1, dtype=int)
+  wp.launch(
+    _mesh_support_kernel,
+    dim=n,
+    inputs=[
+      m.geom_dataid,
+      m.geom_size,
+      *_mesh_model_inputs(m),
+      d.geom_xpos,
+      d.geom_xquat,
+      geom_id,
+      bool(use_graph),
+      dirs_wp,
+    ],
+    outputs=[point_out, vertex_index_out],
+  )
+  return point_out.numpy(), vertex_index_out.numpy()
+
+
+def _fibonacci_sphere(n: int, radii: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> np.ndarray:
+  golden = np.pi * (3.0 - np.sqrt(5.0))
+  idx = np.arange(n, dtype=np.float64)
+  z = 1.0 - 2.0 * (idx + 0.5) / n
+  rho = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+  phi = golden * idx
+  return np.stack([radii[0] * rho * np.cos(phi), radii[1] * rho * np.sin(phi), radii[2] * z], axis=1)
+
+
+def _launch_ccd(
+  m: Model,
+  d: Data,
+  pairs: list[tuple[int, int]],
+  multiccd: bool = False,
+  margin: float = 0.0,
+  pos1: wp.vec3 | None = None,
+  pos2: wp.vec3 | None = None,
+  mat1: wp.mat33 | None = None,
+  mat2: wp.mat33 | None = None,
+  horizon_size: int | None = None,
+  warn_overflow: bool = True,
+  overflow_out: wp.array | None = None,
+  cutoff: float = FLOAT_MAX,
+  use_graph: bool = False,
+):
+  npairs = len(pairs)
+  # we run multiccd on static scenes so these need to be initialized
+  if multiccd:
+    if npairs != 1:
+      raise ValueError(f"multiccd requires a single pair, got {npairs}")
+    gtypes = m.geom_type.numpy()
+    has_cylinder = GeomType.CYLINDER in (gtypes[pairs[0][0]], gtypes[pairs[0][1]])
+    npolygonmax = 16 if has_cylinder else 10
+    nmeshdegmax = 10
+  else:
+    npolygonmax = 0
+    nmeshdegmax = 0
+  epa_vert, epa_vert_index, epa_face, epa_pr, epa_norm2, epa_horizon = _epa_buffers(
+    m.opt.ccd_iterations, npairs, horizon_size
+  )
+  if overflow_out is None:
+    overflow_out = wp.zeros(1, dtype=int)
+  pair_wp = wp.array([wp.vec2i(a, b) for a, b in pairs], dtype=wp.vec2i)
+  nout = 4 if multiccd else npairs
+  dist_out = wp.full(npairs, wp.inf, dtype=float)
+  ncon_out = wp.full(npairs, -1, dtype=int)
+  w1_out = wp.full(nout, wp.vec3(wp.inf), dtype=wp.vec3)
+  w2_out = wp.full(nout, wp.vec3(wp.inf), dtype=wp.vec3)
+  dists_out = wp.full(nout, wp.inf, dtype=float)
+  wp.launch(
+    _ccd_kernel,
+    dim=npairs,
+    inputs=[
+      m.geom_type,
+      m.geom_dataid,
+      m.geom_size,
+      *_mesh_model_inputs(m, include_polynormal=True),
+      d.geom_xpos,
+      d.geom_xquat,
+      pair_wp,
+      pos1 is not None,
+      wp.vec3(0.0) if pos1 is None else pos1,
+      mat1 is not None,
+      wp.mat33(0.0) if mat1 is None else mat1,
+      pos2 is not None,
+      wp.vec3(0.0) if pos2 is None else pos2,
+      mat2 is not None,
+      wp.mat33(0.0) if mat2 is None else mat2,
+      float(margin),
+      float(cutoff),
+      bool(use_graph),
+      bool(multiccd),
+      bool(warn_overflow),
+      m.opt.ccd_iterations,
+      m.opt.ccd_tolerance,
+      epa_vert,
+      epa_vert_index,
+      epa_face,
+      epa_pr,
+      epa_norm2,
+      epa_horizon,
+      *_multiccd_buffers(npolygonmax, nmeshdegmax),
+    ],
+    outputs=[overflow_out, dist_out, ncon_out, w1_out, w2_out, dists_out],
+  )
+  return (
+    dist_out.numpy(),
+    ncon_out.numpy(),
+    w1_out.numpy(),
+    w2_out.numpy(),
+    dists_out.numpy(),
+    int(overflow_out.numpy()[0]),
+  )
 
 
 def _geom_dist(
@@ -257,107 +507,29 @@ def _geom_dist(
   warn_overflow: bool = True,
   overflow_out: wp.array | None = None,
   return_all: bool = False,
+  cutoff: float = FLOAT_MAX,
+  use_graph: bool = False,
 ):
-  # we run multiccd on static scenes so these need to be initialized
-  has_cylinder = GeomType.CYLINDER in (m.geom_type.numpy()[gid1], m.geom_type.numpy()[gid2])
-  npolygonmax = (16 if has_cylinder else 10) if multiccd else 0
-  nmeshdegmax = 10 if multiccd else 0
-  epa_vert = wp.empty(10 + 2 * m.opt.ccd_iterations, dtype=wp.vec3)
-  epa_vert_index = wp.empty(10 + 2 * m.opt.ccd_iterations, dtype=int)
-  epa_face = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=int)
-  epa_pr = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=wp.vec3)
-  epa_norm2 = wp.empty(6 + MJ_MAX_EPAFACES * m.opt.ccd_iterations, dtype=float)
-  epa_horizon = wp.empty(MJ_MAX_EPAHORIZON if horizon_size is None else horizon_size, dtype=int)
-  if overflow_out is None:
-    overflow_out = wp.zeros(1, dtype=int)
-  multiccd_polygon = wp.empty(2 * npolygonmax, dtype=wp.vec3)
-  multiccd_clipped = wp.empty(2 * npolygonmax, dtype=wp.vec3)
-  multiccd_pnormal = wp.empty(npolygonmax, dtype=wp.vec3)
-  multiccd_pdist = wp.empty(npolygonmax, dtype=float)
-  multiccd_idx1 = wp.empty(nmeshdegmax, dtype=int)
-  multiccd_idx2 = wp.empty(nmeshdegmax, dtype=int)
-  multiccd_n1 = wp.empty(nmeshdegmax, dtype=wp.vec3)
-  multiccd_n2 = wp.empty(nmeshdegmax, dtype=wp.vec3)
-  multiccd_edge = wp.empty(nmeshdegmax, dtype=wp.vec3)
-  multiccd_endvert = wp.empty(nmeshdegmax, dtype=wp.vec3)
-  multiccd_face1 = wp.empty(npolygonmax, dtype=wp.vec3)
-  multiccd_face2 = wp.empty(npolygonmax, dtype=wp.vec3)
-
-  dist_out = wp.full(1, wp.inf, dtype=float)
-  ncon_out = wp.full(1, -1, dtype=int)
-  pos_out = wp.full(2, wp.vec3(wp.inf), dtype=wp.vec3)
-  w1_out = wp.full(4, wp.vec3(wp.inf), dtype=wp.vec3)
-  w2_out = wp.full(4, wp.vec3(wp.inf), dtype=wp.vec3)
-  dists_out = wp.full(4, wp.inf, dtype=float)
-  wp.launch(
-    _ccd_kernel,
-    dim=1,
-    inputs=[
-      m.geom_type,
-      m.geom_dataid,
-      m.geom_size,
-      m.mesh_vertadr,
-      m.mesh_vertnum,
-      m.mesh_vert,
-      m.mesh_polynum,
-      m.mesh_polyadr,
-      m.mesh_polynormal,
-      m.mesh_polyvertadr,
-      m.mesh_polyvertnum,
-      m.mesh_polyvert,
-      m.mesh_polymapadr,
-      m.mesh_polymapnum,
-      m.mesh_polymap,
-      d.geom_xpos,
-      d.geom_xquat,
-      gid1,
-      gid2,
-      pos1 is not None,
-      wp.vec3(0.0) if pos1 is None else pos1,
-      mat1 is not None,
-      wp.mat33(0.0) if mat1 is None else mat1,
-      pos2 is not None,
-      wp.vec3(0.0) if pos2 is None else pos2,
-      mat2 is not None,
-      wp.mat33(0.0) if mat2 is None else mat2,
-      float(margin),
-      bool(multiccd),
-      bool(warn_overflow),
-      m.opt.ccd_iterations,
-      m.opt.ccd_tolerance,
-      epa_vert,
-      epa_vert_index,
-      epa_face,
-      epa_pr,
-      epa_norm2,
-      epa_horizon,
-      multiccd_polygon,
-      multiccd_clipped,
-      multiccd_pnormal,
-      multiccd_pdist,
-      multiccd_idx1,
-      multiccd_idx2,
-      multiccd_n1,
-      multiccd_n2,
-      multiccd_edge,
-      multiccd_endvert,
-      multiccd_face1,
-      multiccd_face2,
-    ],
-    outputs=[
-      overflow_out,
-      dist_out,
-      ncon_out,
-      pos_out,
-      w1_out,
-      w2_out,
-      dists_out,
-    ],
+  dist_np, ncon_np, w1_np, w2_np, dists_np, _ = _launch_ccd(
+    m,
+    d,
+    [(gid1, gid2)],
+    multiccd=multiccd,
+    margin=margin,
+    pos1=pos1,
+    pos2=pos2,
+    mat1=mat1,
+    mat2=mat2,
+    horizon_size=horizon_size,
+    warn_overflow=warn_overflow,
+    overflow_out=overflow_out,
+    cutoff=cutoff,
+    use_graph=use_graph,
   )
   if return_all:
-    ncon = int(ncon_out.numpy()[0])
-    return dist_out.numpy()[0], ncon, w1_out.numpy()[:ncon], w2_out.numpy()[:ncon], dists_out.numpy()[:ncon]
-  return dist_out.numpy()[0], ncon_out.numpy()[0], pos_out.numpy()[0], pos_out.numpy()[1]
+    ncon = int(ncon_np[0])
+    return dist_np[0], ncon, w1_np[:ncon], w2_np[:ncon], dists_np[:ncon]
+  return dist_np[0], ncon_np[0], w1_np[0], w2_np[0]
 
 
 class GJKTest(parameterized.TestCase):
@@ -2347,10 +2519,12 @@ class GJKTest(parameterized.TestCase):
     k, _, _ = _run((-2.0, 0.0, -0.01), (2.0, 0.0, -0.01), nface1=2)
     self.assertEqual(k, 0)
 
+  # dummy mesh and geom keep tested meshes at non-zero mesh addresses
+  _DUMMY_MESH = '<mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>'
   # slab whose top and bottom center vertices (8, 9) are offset by 1e-5, so they are interior to the
-  # merged top and bottom polygons; a dummy mesh before it gives non-zero mesh addresses
-  _DOMED_SLAB = """
-    <mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>
+  # merged top and bottom polygons
+  _DOMED_SLAB = f"""
+    {_DUMMY_MESH}
     <mesh name="domed" vertex="-0.1 -0.1 0  0.1 -0.1 0  0.1 0.1 0  -0.1 0.1 0
                                -0.1 -0.1 0.04  0.1 -0.1 0.04  0.1 0.1 0.04  -0.1 0.1 0.04
                                0 0 -0.00001  0 0 0.04001"/>
@@ -2361,7 +2535,7 @@ class GJKTest(parameterized.TestCase):
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_mesh_support_interior_vertex(self):
     """Test mesh support replaces vertices interior to merged polygons with the polygon outline."""
-    mjm, _, m, _ = test_data.fixture(
+    mjm, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
         <asset>{self._DOMED_SLAB}</asset>
@@ -2378,97 +2552,16 @@ class GJKTest(parameterized.TestCase):
     self.assertEqual(mjm.mesh_polymapnum[vertadr + 8], 1)
     self.assertEqual(mjm.mesh_polymapnum[vertadr + 9], 1)
 
-    @wp.kernel(module="unique", enable_backward=False)
-    def _support_kernel(
-      # Model:
-      mesh_vertadr: wp.array[int],
-      mesh_vertnum: wp.array[int],
-      mesh_graphadr: wp.array[int],
-      mesh_hullvertadr: wp.array[int],
-      mesh_extrema: wp.array2d[int],
-      mesh_vert: wp.array[wp.vec3],
-      mesh_graph: wp.array[int],
-      mesh_hullblk: wp.array[wp.vec2i],
-      mesh_hulledge_vert: wp.array[vec12],
-      mesh_hulledge_id: wp.array[wp.vec4i],
-      mesh_polynum: wp.array[int],
-      mesh_polyadr: wp.array[int],
-      mesh_polyvertadr: wp.array[int],
-      mesh_polyvertnum: wp.array[int],
-      mesh_polyvert: wp.array[int],
-      mesh_polymapadr: wp.array[int],
-      mesh_polymapnum: wp.array[int],
-      mesh_polymap: wp.array[int],
-      mesh_graphvert: wp.array[wp.vec3],
-      # In:
-      dirs: wp.array[wp.vec3],
-      # Out:
-      vertex_index_out: wp.array2d[int],
-    ):
-      dirid, exhaustive = wp.tid()
-      geom = Geom()
-      geom.pos = wp.vec3(0.0)
-      geom.rot = wp.identity(n=3, dtype=float)
-      geom.dataid = 1
-      geom.vertadr = mesh_vertadr[1]
-      geom.vertnum = mesh_vertnum[1]
-      geom.extrema = mesh_extrema
-      geom.vert = mesh_vert
-      geom.graphadr = wp.where(exhaustive == 1, -1, mesh_graphadr[1])
-      geom.graph = mesh_graph
-      geom.hullvertadr = mesh_hullvertadr[1]
-      geom.hullblk = mesh_hullblk
-      geom.hulledge_vert = mesh_hulledge_vert
-      geom.hulledge_id = mesh_hulledge_id
-      geom.mesh_polynum = mesh_polynum[1]
-      geom.mesh_polyadr = mesh_polyadr[1]
-      geom.mesh_polyvertadr = mesh_polyvertadr
-      geom.mesh_polyvertnum = mesh_polyvertnum
-      geom.mesh_polyvert = mesh_polyvert
-      geom.mesh_polymapadr = mesh_polymapadr
-      geom.mesh_polymapnum = mesh_polymapnum
-      geom.mesh_polymap = mesh_polymap
-      geom.graphvert = mesh_graphvert
-      geom.index = -1
-      sp = support(geom, GeomType.MESH, dirs[dirid])
-      vertex_index_out[dirid, exhaustive] = sp.vertex_index
-
     # bottom and top directions in the mesh (inertial) frame
     down = mjm.mesh_vert[vertadr + 8] - mjm.mesh_vert[vertadr + 9]
     down /= np.linalg.norm(down)
-    dirs = wp.array([down, -down], dtype=wp.vec3)
-    vertex_index = wp.empty((2, 2), dtype=int)
-    wp.launch(
-      _support_kernel,
-      dim=vertex_index.shape,
-      inputs=[
-        m.mesh_vertadr,
-        m.mesh_vertnum,
-        m.mesh_graphadr,
-        m.mesh_hullvertadr,
-        m.mesh_extrema,
-        m.mesh_vert,
-        m.mesh_graph,
-        m.mesh_hullblk,
-        m.mesh_hulledge_vert,
-        m.mesh_hulledge_id,
-        m.mesh_polynum,
-        m.mesh_polyadr,
-        m.mesh_polyvertadr,
-        m.mesh_polyvertnum,
-        m.mesh_polyvert,
-        m.mesh_polymapadr,
-        m.mesh_polymapnum,
-        m.mesh_polymap,
-        m.mesh_graphvert,
-        dirs,
-      ],
-      outputs=[vertex_index],
-    )
+    dirs = np.stack([down, -down], axis=0)
     # bottom and top corners, never the interior center vertices
-    vertex_index = vertex_index.numpy()
-    self.assertTrue(np.isin(vertex_index[0], [0, 1, 2, 3]).all())
-    self.assertTrue(np.isin(vertex_index[1], [4, 5, 6, 7]).all())
+    for use_graph in (True, False):
+      with self.subTest(use_graph=use_graph):
+        _, vertex_index = _eval_mesh_support(m, d, 0, dirs, use_graph=use_graph)
+        self.assertIn(int(vertex_index[0]), (0, 1, 2, 3))
+        self.assertIn(int(vertex_index[1]), (4, 5, 6, 7))
 
   # TODO(team): remove version check once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
@@ -2596,11 +2689,11 @@ class GJKTest(parameterized.TestCase):
     ])
     vstr = " ".join(f"{x:.8g}" for x in verts.ravel())
     # include a dummy hull ahead of prism to exercise non-zero vert/graph/hullvert addresses
-    _, _, m, _ = test_data.fixture(
+    _, _, m, d = test_data.fixture(
       xml=f"""
       <mujoco>
         <asset>
-          <mesh name="dummy" vertex="0 0 0  0.01 0 0  0 0.01 0  0 0 0.01"/>
+          {self._DUMMY_MESH}
           <mesh name="prism" vertex="{vstr}"/>
         </asset>
         <worldbody>
@@ -2614,98 +2707,261 @@ class GJKTest(parameterized.TestCase):
     self.assertGreaterEqual(int(m.mesh_graphadr.numpy()[1]), 0)
     self.assertGreaterEqual(int(m.mesh_hullvertadr.numpy()[1]), 0)
 
-    @wp.kernel(module="unique", enable_backward=False)
-    def _support_kernel(
-      # Model:
-      mesh_vertadr: wp.array[int],
-      mesh_vertnum: wp.array[int],
-      mesh_graphadr: wp.array[int],
-      mesh_hullvertadr: wp.array[int],
-      mesh_extrema: wp.array2d[int],
-      mesh_vert: wp.array[wp.vec3],
-      mesh_graph: wp.array[int],
-      mesh_hullblk: wp.array[wp.vec2i],
-      mesh_hulledge_vert: wp.array[vec12],
-      mesh_hulledge_id: wp.array[wp.vec4i],
-      mesh_polynum: wp.array[int],
-      mesh_polyadr: wp.array[int],
-      mesh_polyvertadr: wp.array[int],
-      mesh_polyvertnum: wp.array[int],
-      mesh_polyvert: wp.array[int],
-      mesh_polymapadr: wp.array[int],
-      mesh_polymapnum: wp.array[int],
-      mesh_polymap: wp.array[int],
-      mesh_graphvert: wp.array[wp.vec3],
-      # In:
-      dirs: wp.array[wp.vec3],
-      # Out:
-      points_out: wp.array[wp.vec3],
-    ):
-      dirid = wp.tid()
-      geom = Geom()
-      geom.pos = wp.vec3(0.0)
-      geom.rot = wp.identity(n=3, dtype=float)
-      geom.dataid = 1
-      geom.vertadr = mesh_vertadr[1]
-      geom.vertnum = mesh_vertnum[1]
-      geom.extrema = mesh_extrema
-      geom.vert = mesh_vert
-      geom.graphadr = mesh_graphadr[1]
-      geom.graph = mesh_graph
-      geom.hullvertadr = mesh_hullvertadr[1]
-      geom.hullblk = mesh_hullblk
-      geom.hulledge_vert = mesh_hulledge_vert
-      geom.hulledge_id = mesh_hulledge_id
-      geom.mesh_polynum = mesh_polynum[1]
-      geom.mesh_polyadr = mesh_polyadr[1]
-      geom.mesh_polyvertadr = mesh_polyvertadr
-      geom.mesh_polyvertnum = mesh_polyvertnum
-      geom.mesh_polyvert = mesh_polyvert
-      geom.mesh_polymapadr = mesh_polymapadr
-      geom.mesh_polymapnum = mesh_polymapnum
-      geom.mesh_polymap = mesh_polymap
-      geom.graphvert = mesh_graphvert
-      geom.index = -1
-      points_out[dirid] = support(geom, GeomType.MESH, dirs[dirid]).point
-
     tilt = 1e-8
-    dirs = wp.array(
+    dirs = np.array(
       [[tilt, 0.0, 1.0], [-tilt, 0.0, 1.0], [0.0, tilt, 1.0], [0.0, -tilt, 1.0]],
-      dtype=wp.vec3,
+      dtype=np.float32,
     )
     expected = np.array(
       [[1.0, 0.0, 1.0], [-1.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, -1.0, 1.0]],
       dtype=np.float32,
     )
-    points = wp.full(4, wp.vec3(wp.inf), dtype=wp.vec3)
-    wp.launch(
-      _support_kernel,
-      dim=4,
-      inputs=[
-        m.mesh_vertadr,
-        m.mesh_vertnum,
-        m.mesh_graphadr,
-        m.mesh_hullvertadr,
-        m.mesh_extrema,
-        m.mesh_vert,
-        m.mesh_graph,
-        m.mesh_hullblk,
-        m.mesh_hulledge_vert,
-        m.mesh_hulledge_id,
-        m.mesh_polynum,
-        m.mesh_polyadr,
-        m.mesh_polyvertadr,
-        m.mesh_polyvertnum,
-        m.mesh_polyvert,
-        m.mesh_polymapadr,
-        m.mesh_polymapnum,
-        m.mesh_polymap,
-        m.mesh_graphvert,
-        dirs,
-      ],
-      outputs=[points],
+    points, _ = _eval_mesh_support(m, d, 0, dirs, use_graph=True)
+    np.testing.assert_allclose(points, expected, atol=1e-6)
+
+  def test_ccd_hillclimb_graph(self):
+    """Test CCD with hillclimb_hull graph enabled matches exhaustive mesh support."""
+    pts = _fibonacci_sphere(24, (0.25, 0.18, 0.20))
+    verts_str = " ".join(f"{x:.6f} {y:.6f} {z:.6f}" for x, y, z in pts)
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          {self._DUMMY_MESH}
+          <mesh name="hull" vertex="{verts_str}"/>
+        </asset>
+        <worldbody>
+          {self._DUMMY_GEOM}
+          <geom name="h1" type="mesh" mesh="hull"/>
+          <body pos="0.35 0 0" euler="25 35 15">
+            <freejoint/>
+            <geom name="h2" type="mesh" mesh="hull"/>
+          </body>
+          <geom name="h3" type="mesh" mesh="hull" pos="0.75 0 0"/>
+          <geom name="bx" type="box" size="0.15 0.15 0.15" pos="0 0 0.30"/>
+        </worldbody>
+      </mujoco>
+      """
     )
-    np.testing.assert_allclose(points.numpy(), expected, atol=1e-6)
+    self.assertGreater(mjm.mesh_vertadr[1], 0)
+    self.assertGreaterEqual(mjm.mesh_graphadr[1], 0)
+    self.assertGreaterEqual(int(m.mesh_hullvertadr.numpy()[1]), 0)
+
+    h1 = mjm.geom("h1").id
+    h2 = mjm.geom("h2").id
+    h3 = mjm.geom("h3").id
+    bx = mjm.geom("bx").id
+    # penetrating mesh-mesh, separated mesh-mesh, and penetrating mesh-box
+    for name, g1, g2 in (("h1_h2", h1, h2), ("h1_h3", h1, h3), ("h1_bx", h1, bx)):
+      with self.subTest(pair=name):
+        d_exh, n_exh, x1_exh, x2_exh = _geom_dist(m, d, g1, g2, use_graph=False)
+        d_hc, n_hc, x1_hc, x2_hc = _geom_dist(m, d, g1, g2, use_graph=True)
+        self.assertEqual(n_hc, n_exh)
+        self.assertAlmostEqual(d_hc, d_exh, places=5)
+        np.testing.assert_allclose(x1_hc, x1_exh, atol=1e-5)
+        np.testing.assert_allclose(x2_hc, x2_exh, atol=1e-5)
+
+    h1_h2_dist = [c.dist for c in mjd.contact if {c.geom1, c.geom2} == {h1, h2}]
+    self.assertNotEmpty(h1_h2_dist)
+    _, _, _, _, dists_hc = _geom_dist(m, d, h1, h2, multiccd=True, use_graph=True, return_all=True)
+    self.assertAlmostEqual(float(dists_hc.min()), min(h1_h2_dist), places=4)
+
+  def test_mesh_support_exactness(self):
+    """Hillclimb mesh support matches brute-force dot product over 2048 Fibonacci directions."""
+    pts = _fibonacci_sphere(42, (0.30, 0.22, 0.16))
+    verts_str = " ".join(f"{x:.6f} {y:.6f} {z:.6f}" for x, y, z in pts)
+    mjm, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <asset>
+          {self._DUMMY_MESH}
+          <mesh name="hull" vertex="{verts_str}"/>
+        </asset>
+        <worldbody>
+          {self._DUMMY_GEOM}
+          <geom name="hull" type="mesh" mesh="hull"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    vadr = int(mjm.mesh_vertadr[1])
+    vnum = int(mjm.mesh_vertnum[1])
+    self.assertGreater(vadr, 0)
+    self.assertGreaterEqual(mjm.mesh_graphadr[1], 0)
+    self.assertGreaterEqual(int(m.mesh_hullvertadr.numpy()[1]), 0)
+    mesh_verts = np.asarray(mjm.mesh_vert[vadr : vadr + vnum], dtype=np.float32)
+
+    dirs_np = _fibonacci_sphere(2048).astype(np.float32)
+    pts_out, _ = _eval_mesh_support(m, d, mjm.geom("hull").id, dirs_np, use_graph=True)
+    got_dots = np.sum(pts_out * dirs_np, axis=1)
+    ref_dots = np.max(dirs_np @ mesh_verts.T, axis=1)
+    np.testing.assert_allclose(got_dots, ref_dots, atol=1e-5, rtol=0.0)
+
+  def test_ccd_cutoff(self):
+    """Test finite CCD distance cutoffs prune separated pairs beyond cutoff."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <geom type="box" size="0.2 0.2 0.2"/>
+          <geom type="box" size="0.2 0.2 0.2" pos="0.65 0 0"/>
+          <geom type="box" size="0.2 0.2 0.2" pos="0.30 0 0"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    exact_d = 0.25
+    for scale in (0.0, 0.5, 2.0, None):
+      with self.subTest(scale=scale):
+        cutoff = FLOAT_MAX if scale is None else exact_d * scale
+        dist, _, _, _ = _geom_dist(m, d, 0, 1, cutoff=cutoff)
+        if scale is not None and scale < 1.0:
+          self.assertEqual(dist, FLOAT_MAX)
+        else:
+          self.assertAlmostEqual(dist, exact_d, places=5)
+
+        # penetrating pair always resolves even at cutoff=0.0
+        dist_hit, ncon_hit, _, _ = _geom_dist(m, d, 0, 2, cutoff=cutoff)
+        self.assertEqual(ncon_hit, 1)
+        self.assertAlmostEqual(dist_hit, -0.1, places=5)
+
+  @parameterized.named_parameters(
+    ("ellipsoid_ellipsoid", 'type="ellipsoid" size="0.25 0.15 0.2"', 'type="ellipsoid" size="0.2 0.25 0.18"', 0.45),
+    ("ellipsoid_box", 'type="ellipsoid" size="0.25 0.15 0.2"', 'type="box" size="0.2 0.2 0.2"', 0.45),
+    ("ellipsoid_capsule", 'type="ellipsoid" size="0.25 0.15 0.2"', 'type="capsule" size="0.15 0.2"', 0.40),
+    ("ellipsoid_cylinder", 'type="ellipsoid" size="0.25 0.15 0.2"', 'type="cylinder" size="0.15 0.2"', 0.40),
+    ("ellipsoid_mesh", 'type="ellipsoid" size="0.25 0.15 0.2"', 'type="mesh" mesh="cube"', 0.45),
+    ("cylinder_mesh", 'type="cylinder" size="0.25 0.2"', 'type="mesh" mesh="cube"', 0.45),
+  )
+  def test_geom_pair_ccd_smoke(self, g1_attr: str, g2_attr: str, touch_x: float):
+    """Smoke tests for separated and penetrating CCD across ellipsoid and mesh pairs."""
+    for shift in (-0.05, 0.15):
+      with self.subTest(shift=shift):
+        _, mjd, m, d = test_data.fixture(
+          xml=f"""
+          <mujoco>
+            <asset>
+              <mesh name="cube" scale="0.2 0.2 0.2"
+                vertex="-1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1
+                        -1 -1  1  1 -1  1  1 1  1  -1 1  1"/>
+            </asset>
+            <worldbody>
+              <geom {g1_attr}/>
+              <body pos="{touch_x + shift} 0 0">
+                <freejoint/>
+                <geom {g2_attr}/>
+              </body>
+            </worldbody>
+          </mujoco>
+          """
+        )
+        dist, _, x1, x2 = _geom_dist(m, d, 0, 1)
+        # float32 EPA on ellipsoid-ellipsoid has a ~5.3e-5 residual at shift=-0.05
+        self.assertAlmostEqual(dist, shift, places=3)
+        diff = x1 - x2 if shift < 0 else x2 - x1
+        diff_len = float(np.linalg.norm(diff))
+        self.assertGreater(diff_len, 0.0)
+        self.assertAlmostEqual(diff_len, abs(dist), places=4)
+        self.assertGreater(float(diff[0] / diff_len), 0.99)
+        if shift < 0:
+          self.assertGreater(mjd.ncon, 0)
+          self.assertAlmostEqual(dist, mjd.contact.dist.min(), places=3)
+
+  @parameterized.named_parameters(
+    (
+      "cap_cap",
+      'size="0.5 0.2"',
+      'size="0.4 0.2" pos="0 0 0.35"',
+      4,
+      -0.05,
+      (0.0, 0.0, 1.0),
+    ),
+    (
+      "cap_side",
+      'size="0.5 0.2"',
+      'size="0.15 0.3" pos="0 0 0.32" euler="90 0 0"',
+      2,
+      -0.03,
+      (0.0, 0.0, 1.0),
+    ),
+    (
+      "side_side",
+      'size="0.2 0.3"',
+      'size="0.2 0.3" pos="0.36 0 0"',
+      1,
+      -0.04,
+      (1.0, 0.0, 0.0),
+    ),
+  )
+  def test_cylinder_cylinder_multiccd(
+    self,
+    g1_attr: str,
+    g2_attr: str,
+    expected_ncon: int,
+    expected_dist: float,
+    expected_normal: tuple[float, float, float],
+  ):
+    """Test cylinder-cylinder multicontact across face-face, edge-face, and side-side poses."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <geom type="cylinder" {g1_attr}/>
+          <geom type="cylinder" {g2_attr}/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    dist, ncon, w1, w2, dists = _geom_dist(m, d, 0, 1, multiccd=True, return_all=True)
+    self.assertEqual(ncon, expected_ncon)
+    self.assertAlmostEqual(dist, expected_dist, places=4)
+    np.testing.assert_allclose(dists, expected_dist, atol=1e-4)
+    normals = (w1 - w2) / np.linalg.norm(w1 - w2, axis=-1, keepdims=True)
+    # curved side-side walls keep a ~1.3e-3 lateral angle residual in float32 EPA
+    np.testing.assert_allclose(normals, np.tile(expected_normal, (expected_ncon, 1)), atol=1e-2)
+
+  def test_batch_pair_permutation_determinism(self):
+    """Shuffling contact-pair order in a batched CCD launch produces bit-identical results."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <asset>
+          <mesh name="cube" scale="0.18 0.14 0.20"
+            vertex="-1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1
+                    -1 -1  1  1 -1  1  1 1  1  -1 1  1"/>
+        </asset>
+        <worldbody>
+          <geom type="box" size="0.2 0.2 0.2"/>
+          <geom type="box" size="0.15 0.18 0.12" pos="0.28 0.04 -0.03" euler="15 20 5"/>
+          <geom type="cylinder" size="0.14 0.22" pos="-0.22 0.05 0.02" euler="10 -25 0"/>
+          <geom type="ellipsoid" size="0.22 0.16 0.18" pos="0.05 0.27 0.04" euler="30 10 -15"/>
+          <geom type="capsule" size="0.10 0.20" pos="-0.04 -0.25 0.01" euler="45 0 20"/>
+          <geom type="mesh" mesh="cube" pos="0.02 -0.03 0.29" euler="12 -18 22"/>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    # verify per-pair scratch rows remain isolated across threads regardless of pair ordering
+    pairs = [(i, j) for i in range(m.ngeom) for j in range(i + 1, m.ngeom)]
+    ref_d, ref_n, ref_x1, ref_x2, _, ref_ovf = _launch_ccd(m, d, pairs)
+    self.assertEqual(ref_ovf, 0)
+    self.assertTrue(np.all(np.isfinite(ref_d)))
+    self.assertTrue(np.all(np.isfinite(ref_x1)))
+    self.assertTrue(np.all(np.isfinite(ref_x2)))
+    self.assertTrue(np.all(ref_n >= 0))
+    self.assertTrue(np.any(ref_d < 0))
+    self.assertTrue(np.any(ref_d > 0))
+
+    rng = np.random.default_rng(2026)
+    for k in range(3):
+      with self.subTest(perm=k):
+        perm = rng.permutation(len(pairs))
+        shuf_d, shuf_n, shuf_x1, shuf_x2, _, shuf_ovf = _launch_ccd(m, d, [pairs[i] for i in perm])
+        self.assertEqual(shuf_ovf, 0)
+        np.testing.assert_array_equal(shuf_d, ref_d[perm])
+        np.testing.assert_array_equal(shuf_n, ref_n[perm])
+        np.testing.assert_array_equal(shuf_x1, ref_x1[perm])
+        np.testing.assert_array_equal(shuf_x2, ref_x2[perm])
 
 
 if __name__ == "__main__":
