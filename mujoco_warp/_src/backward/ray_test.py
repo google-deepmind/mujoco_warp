@@ -1,0 +1,165 @@
+# Copyright 2026 The Newton Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+"""Tests for fixed-hit ray derivatives."""
+
+import mujoco
+import numpy as np
+import warp as wp
+from absl.testing import absltest
+from absl.testing import parameterized
+
+import mujoco_warp as mjw
+from mujoco_warp import test_data
+from mujoco_warp._src.types import vec6
+
+
+@wp.kernel(enable_backward=True)
+def _distance_loss(
+  # In:
+  distance: wp.array2d[float],
+  # Out:
+  loss_out: wp.array[float],
+):
+  w = wp.tid()
+  t = distance[w, 0]
+  loss_out[w] = 0.5 * t * t
+
+
+class RayTest(parameterized.TestCase):
+  @parameterized.product(
+    nworld=(1, 2),
+    case=(("sphere", ".4"), ("capsule", ".4 .32"), ("cylinder", ".4 .32"), ("ellipsoid", ".4 .35 .5"), ("box", ".4 .35 .5")),
+  )
+  def test_rigid_hit(self, nworld, case):
+    """Origin, direction and pose gradients include the changing surface normal."""
+    shape, size = case
+    mjm, mjd, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint type="slide" axis="0 1 0"/>
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="{shape}" size="{size}" pos=".07 .03 .04"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    q = np.array([[0.02, 0.1], [-0.05, 0.2]], np.float32)[:nworld]
+    p = np.array([1.3, 0.15, 0.1])
+    v = np.array([-1.0, 0.02, 0.03])
+    if nworld == 2:
+      m.opt.deterministic = mjw.DeterminismType.ALL
+    nbar = np.array([[0.5, 0.7, -0.3], [-0.2, 0.4, 0.5]])[:nworld]
+    tbar = np.array([0.8, -0.35])[:nworld]
+    d.qpos.assign(q)
+    pnt = wp.array(p.reshape(1, 1, 3), dtype=wp.vec3)
+    vec = wp.array(v.reshape(1, 1, 3), dtype=wp.vec3)
+    with wp.Tape() as tape:
+      mjw.fwd_kinematics(m, d)
+      dist, ids, normal = mjw.ray(m, d, pnt, vec)
+    np.testing.assert_array_equal(ids.numpy(), 0)
+    tape.backward(grads={dist: wp.array(tbar[:, None], dtype=float), normal: wp.array(nbar[:, None, :], dtype=wp.vec3)})
+
+    def loss(x):
+      total = 0.0
+      for i in range(nworld):
+        mjd.qpos[:] = x[6 + 2 * i : 8 + 2 * i]
+        mujoco.mj_forward(mjm, mjd)
+        hit = np.zeros(1, np.int32)
+        n = np.zeros(3)
+        t = mujoco.mj_ray(mjm, mjd, x[:3], x[3:6], None, True, -1, hit, n)
+        self.assertEqual(hit[0], 0)
+        total += tbar[i] * t + nbar[i] @ n
+      return total
+
+    x = np.concatenate([p, v, q.flatten()])
+    eps = 1e-6
+    expected = np.array([(loss(x + h) - loss(x - h)) / (2 * eps) for h in eps * np.eye(len(x))])
+    actual = np.concatenate([a.grad.numpy().flatten() for a in (pnt, vec, d.qpos)])
+    np.testing.assert_allclose(actual, expected, rtol=3e-4, atol=2e-5)
+    np.testing.assert_array_equal(dist.grad.numpy(), 0.0)
+    np.testing.assert_array_equal(normal.grad.numpy(), 0.0)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
+  @parameterized.parameters(1, 2)
+  def test_reused_outputs(self, nworld):
+    """A later miss must preserve the first hit and the native loss kernel's input."""
+    _, _, m, d = test_data.fixture(xml='<mujoco><worldbody><geom size="1"/></worldbody></mujoco>', nworld=nworld)
+    pos = wp.array([[[2.0, 0.0, 0.0]], [[3.0, 0.0, 0.0]]][:nworld], dtype=wp.vec3)
+    direction = wp.array([[[-1.0, 0.0, 0.0]]] * nworld, dtype=wp.vec3)
+    reverse = wp.array([[[1.0, 0.0, 0.0]]] * nworld, dtype=wp.vec3)
+    dist = wp.full((nworld, 1), wp.inf, dtype=float)
+    ids = wp.full((nworld, 1), -1, dtype=int)
+    normal = wp.full((nworld, 1), wp.vec3(wp.inf), dtype=wp.vec3)
+    loss = wp.full(nworld, wp.inf, dtype=float, requires_grad=True)
+    seed = wp.ones(nworld, dtype=float)
+    groups = vec6(-1, -1, -1, -1, -1, -1)
+    exclude = wp.full(1, -1, dtype=int)
+
+    def evaluate():
+      with wp.Tape() as tape:
+        mjw.rays(m, d, pos, direction, groups, True, exclude, dist, ids, normal)
+        wp.launch(_distance_loss, dim=nworld, inputs=[dist], outputs=[loss])
+        mjw.rays(m, d, pos, reverse, groups, True, exclude, dist, ids, normal)
+      tape.zero()
+      tape.backward(grads={loss: seed})
+
+    evaluate()
+    with wp.ScopedCapture() as capture:
+      evaluate()
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(dist.numpy(), -1.0)
+    np.testing.assert_allclose(pos.grad.numpy()[:, 0, 0], np.arange(1, nworld + 1), rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(reverse.grad.numpy(), 0.0)
+
+  def test_mask_and_misses(self):
+    """Masked outputs pass their adjoints through, while misses replace the outputs."""
+    _, _, m, d = test_data.fixture(xml='<mujoco><worldbody><geom type="sphere" size="1"/></worldbody></mujoco>', nworld=2)
+    pnt = wp.array([[[2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [2.0, 1.0, 0.0]]], dtype=wp.vec3)
+    vec = wp.array([[[-1.0, 0.0, 0.0]] * 3], dtype=wp.vec3)
+    dist = wp.full((2, 3), wp.inf, dtype=float)
+    normal = wp.zeros((2, 3), dtype=wp.vec3)
+    ids = wp.full((2, 3), -1, dtype=int)
+    mask = wp.array([[True, True], [False, True]], dtype=bool)
+    with wp.Tape() as tape:
+      mjw.rays(
+        m,
+        d,
+        pnt,
+        vec,
+        vec6(-1, -1, -1, -1, -1, -1),
+        True,
+        wp.full(3, -1, dtype=int),
+        dist,
+        ids,
+        normal,
+        mask=mask,
+        mask_id=wp.array([0, 1, 1], dtype=int),
+      )
+    tape.backward(grads={dist: wp.ones_like(dist), normal: wp.ones_like(normal)})
+    np.testing.assert_array_equal(dist.grad.numpy(), [[0, 0, 0], [1, 0, 0]])
+    np.testing.assert_array_equal(normal.grad.numpy()[1, 0], 1.0)
+    np.testing.assert_allclose(pnt.grad.numpy()[0, 0], [1.0, 1.0, 1.0], atol=1e-6)
+    np.testing.assert_array_equal(pnt.grad.numpy()[0, 1:], 0.0)
+
+
+if __name__ == "__main__":
+  wp.init()
+  absltest.main()

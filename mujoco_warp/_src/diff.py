@@ -51,6 +51,8 @@ class Recording:
     save_outputs: finish populating each value after the forward succeeds
     auxiliary_inputs: arrays read only to compute outputs outside the backward rule
     optional_kernels: kernels that a conditional forward may skip
+    save_result: bind arrays returned by the call and select the differentiable outputs
+    array_outputs: caller-provided arrays overwritten by the call
   """
 
   states: Sequence[object]
@@ -58,6 +60,8 @@ class Recording:
   save_outputs: Callable[[Any], None] | None = None
   auxiliary_inputs: tuple[wp.array, ...] = ()
   optional_kernels: tuple[wp.Kernel, ...] = ()
+  save_result: Callable[[Any, Any], Sequence[wp.array]] | None = None
+  array_outputs: tuple[wp.array, ...] = ()
 
 
 class _ScratchTape(wp.Tape):
@@ -336,6 +340,7 @@ class AdjointRule:
       returns reasons differentiation is not supported
     record: optional callback to save forward values. When provided, `backward` receives the
       saved value in place of the forward arguments.
+    optional_out_fields: additional Data outputs differentiated only when gradients are enabled
   """
 
   backward: Callable[..., None] | None = None
@@ -346,6 +351,7 @@ class AdjointRule:
   array_args: tuple[str, ...] = ()
   supported: Callable[..., Sequence[str] | str | None] | None = None
   record: Callable[..., Recording | None] | None = None
+  optional_out_fields: tuple[str, ...] = ()
 
 
 RULES: dict[str, AdjointRule | None] = {}  # wrapped function name -> rule
@@ -363,6 +369,7 @@ def register_adjoint(
   array_args: Sequence[str] = (),
   supported: Callable[..., Sequence[str] | str | None] | None = None,
   record: Callable[..., Recording | None] | None = None,
+  optional_out_fields: Sequence[str] = (),
 ) -> Callable:
   """Registers the `AdjointRule` for API function `fn` (a function or its name).
 
@@ -381,6 +388,7 @@ def register_adjoint(
   for seq, valid, label in (
     (in_fields, _FIELDS[types.Data], "Data fields"),
     (out_fields, _FIELDS[types.Data], "Data fields"),
+    (optional_out_fields, _FIELDS[types.Data], "Data fields"),
     (model_fields, _FIELDS[types.Model], "Model fields"),
     (render_fields, _FIELDS[types.RenderContext], "RenderContext fields"),
     (array_args, _PARAMS[name], "array_args"),
@@ -390,7 +398,9 @@ def register_adjoint(
 
   def register(bwd: Callable[..., None] | None) -> Callable[..., None] | None:
     fields = (in_fields, out_fields, model_fields, render_fields, array_args)
-    RULES[name] = AdjointRule(bwd, *map(tuple, fields), supported=supported, record=record)
+    RULES[name] = AdjointRule(
+      bwd, *map(tuple, fields), supported=supported, record=record, optional_out_fields=tuple(optional_out_fields)
+    )
     return bwd
 
   # A direct call installs the rule now. As a decorator, register fills in the backward below.
@@ -432,7 +442,8 @@ def _wrap(fn: Callable) -> Callable:
     roles = ((data[:1], rule.in_fields), (data[-1:], rule.out_fields), (rc, rule.render_fields))
     auto = [*(get(c, p) for cs, fs in roles for c in cs for p in fs), *(bound.get(k) for k in rule.array_args)]
     promote = [a for a in auto if isinstance(a, wp.array) and a.size > 0 and _is_float(a)]
-    tracked = [*(get(c, p) for c in m for p in rule.model_fields), *auto]
+    extra = [get(c, p) for c in data[-1:] for p in rule.optional_out_fields]
+    tracked = [*(get(c, p) for c in m for p in rule.model_fields), *auto, *extra]
     allowed = {id(a) for a in tracked}
 
     # Standalone arrays with (or about to get) gradients must be float `array_args`:
@@ -479,10 +490,19 @@ def _wrap(fn: Callable) -> Callable:
     # The forward runs on a scratch tape, whose launches are checked before native rules append
     # them to `tape`; custom rules record their backward instead:
     outputs = tuple(a for c in data[-1:] for p in rule.out_fields if isinstance(a := get(c, p), wp.array) and a.size)
+    outputs += tuple(a for a in extra if a.size and a.requires_grad)
     if recording is not None:
+      outputs += recording.array_outputs
       _call(None, _save_native_reads, tape, outputs)
     fwd_tape = _ScratchTape(recording, foreign)
     result = _call(fwd_tape, fn, *args, verify_access=rule.backward is None, **kwargs)
+    if recording is not None and recording.save_result:
+      returned = tuple(_call(None, recording.save_result, recording.states[0], result))
+      for a in returned:
+        if a.size and not a.requires_grad:
+          a.requires_grad = True
+      tracked.extend(returned)
+      outputs += returned
     launches = fwd_tape.launches
 
     # Reading a foreign field would drop its gradient, and writing it would send this call's output

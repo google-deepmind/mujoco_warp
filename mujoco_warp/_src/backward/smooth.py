@@ -211,9 +211,55 @@ def _kinematics_vjp(nbody: int):
   return kernel
 
 
+@cache_kernel
+def _geom_pose_vjp(deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = 1
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    geom_bodyid: wp.array[int],
+    geom_pos: wp.array2d[wp.vec3],
+    geom_quat: wp.array2d[wp.quat],
+    # Data in:
+    xquat_in: wp.array2d[wp.quat],
+    # Out:
+    xpos_grad_out: wp.array2d[wp.vec3],
+    xquat_grad_out: wp.array2d[wp.quat],
+    geom_xpos_grad_out: wp.array2d[wp.vec3],
+    geom_xquat_grad_out: wp.array2d[wp.quat],
+  ):
+    w, g = wp.tid()
+    body = geom_bodyid[g]
+    rotation = xquat_in[w, body]
+    torque = wp.vec3()
+    if geom_xpos_grad_out:
+      force = geom_xpos_grad_out[w, g]
+      geom_xpos_grad_out[w, g] = wp.vec3()
+      wp.atomic_add(xpos_grad_out, w, body, force)
+      torque = wp.cross(math.rot_vec_quat(geom_pos[w % geom_pos.shape[0], g], rotation), force)
+    if geom_xquat_grad_out:
+      q = math.mul_quat(rotation, geom_quat[w % geom_quat.shape[0], g])
+      torque += math_bwd.adj_quat_rotation(q, geom_xquat_grad_out[w, g])
+      geom_xquat_grad_out[w, g] = wp.quat()
+    wp.atomic_add(xquat_grad_out, w, body, mocap_quat_vjp(rotation, torque))
+
+  return kernel
+
+
 @event_scope
 def kinematics_backward(m: Model, d_in: Data, d_out: Data, d_bwd: Data):
   """Maps kinematic output gradients to qpos and mocap inputs."""
+  if d_out.geom_xpos.grad is not None or d_out.geom_xquat.grad is not None:
+    wp.launch(
+      _geom_pose_vjp(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
+      dim=d_out.geom_xpos.shape,
+      inputs=[m.geom_bodyid, m.geom_pos, m.geom_quat, d_bwd.xquat],
+      outputs=[d_out.xpos.grad, d_out.xquat.grad, d_out.geom_xpos.grad, d_out.geom_xquat.grad],
+    )
   mocap_grad = d_in.mocap_pos.grad is not None or d_in.mocap_quat.grad is not None
   ninput = m.njnt + (m.nmocap if mocap_grad else 0)
   block_dim = util_bwd.body_tile_size(m.nbody, smooth.WORLD_SUM_CHUNK)
