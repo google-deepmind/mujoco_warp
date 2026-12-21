@@ -615,8 +615,10 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
       if feature[2] < 0:
         return
       local0, local1 = wp.mat33(), wp.mat33()
-      if convex_vertices.shape[0] > 0:
+      # Clipping stores both faces. Otherwise only a mesh writes local vertices.
+      if type0 == GeomType.MESH or feature[2] > 0:
         local0 = convex_vertices[cid, 0]
+      if type1 == GeomType.MESH or feature[2] > 0:
         local1 = convex_vertices[cid, 1]
       grads = wp.grad(collision_convex_bwd.convex_contract)(
         p0,

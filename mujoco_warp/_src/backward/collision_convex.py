@@ -605,8 +605,9 @@ def _convex_witness(geomtype0: int, geomtype1: int, multiccd: bool = False, extr
         distance, 0.5 * (p0 + p1), make_frame(n), reference_dist, reference_point, normal, tolerance, scale
       ):
         continue
-      if wp.static(geomtype0 == GeomType.MESH or geomtype1 == GeomType.MESH or clip_pair):
+      if wp.static(geomtype0 == GeomType.MESH):
         vertices_out[cid, 0] = local0
+      if wp.static(geomtype1 == GeomType.MESH):
         vertices_out[cid, 1] = local1
       normal_out[cid] = refined
       feature_out[cid] = feature
