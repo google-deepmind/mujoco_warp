@@ -28,6 +28,73 @@ from mujoco_warp._src.backward.types import BackwardFields
 
 
 class TendonTest(parameterized.TestCase):
+  @parameterized.parameters(1, 2, 5)
+  def test_parameter_batches(self, nworld):
+    """Sum partial batches into existing gradients without mixing parameter layouts."""
+    batch = min(2, nworld)
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option gravity="0 0 0" timestep=".01"/>
+        <worldbody>
+          <body>
+            <joint name="slider" type="slide"/>
+            <geom size=".1" mass="1"/>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed stiffness="3" damping=".2" springlength="0 .1">
+            <joint joint="slider" coef="1"/>
+          </fixed>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      batch_sizes={"tendon_stiffness": batch, "tendon_damping": nworld},
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    m.opt.deterministic = mjw.DeterminismType.ATOMICS
+    stiffness = np.arange(batch, dtype=np.float32) + 3.0
+    damping = np.linspace(0.2, 1.0, nworld, dtype=np.float32)
+    qpos = np.linspace(0.3, 0.7, nworld, dtype=np.float32)
+    d.qpos.assign(qpos[:, None])
+    d.qvel.fill_(0.5)
+    m.tendon_stiffness.assign(stiffness[:, None])
+    m.tendon_damping.assign(damping[:, None])
+    params = (m.tendon_stiffness, m.tendon_damping, m.tendon_lengthspring)
+    for param in params:
+      param.requires_grad = True
+    out.qvel.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    for param in params:
+      param.grad.fill_(0.25)
+    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+
+    def evaluate(x, position):
+      mujoco.mj_resetData(mjm, mjd)
+      mjm.tendon_stiffness[0], mjm.tendon_damping[0], mjm.tendon_lengthspring[0, 1] = x
+      mjd.qpos[0], mjd.qvel[0] = position, 0.5
+      mujoco.mj_step(mjm, mjd)
+      return mjd.qvel[0]
+
+    velocity = out.qvel.numpy()
+    actual = [param.grad.numpy() for param in params]
+    dk, db, dr = (np.full(g.shape, 0.25) for g in actual)
+    for w in range(nworld):
+      x = np.array([stiffness[w % batch], damping[w], 0.1])
+      np.testing.assert_allclose(velocity[w, 0], evaluate(x, qpos[w]), atol=1e-6)
+      grad = [(evaluate(x + h, qpos[w]) - evaluate(x - h, qpos[w])) / 2e-6 for h in 1e-6 * np.eye(3)]
+      dk[w % batch, 0] += grad[0]
+      db[w, 0] += grad[1]
+      dr[0, 0, 1] += grad[2]
+    for g, expected in zip(actual, (dk, db, dr), strict=True):
+      np.testing.assert_allclose(g, expected, rtol=1e-5, atol=1e-6)
+    if nworld > 1:
+      self.assertFalse(np.allclose(velocity[0], velocity[1]))
+
   def test_deterministic_atomics(self):
     """Shared joint, site and broadcast parameter gradients repeat across graph launches."""
     if not wp.get_device().is_cuda:
