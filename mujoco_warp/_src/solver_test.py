@@ -978,7 +978,7 @@ class SolverTest(parameterized.TestCase):
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
   def test_megakernel_onchip_tail(self):
-    """A chain of 39 dofs in one warp: a spread tail, rows with more nonzeros than threads."""
+    """A chain of 39 dofs in one warp: a long tail, rows with more nonzeros than threads."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
