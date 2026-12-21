@@ -7472,7 +7472,7 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
   pool: Optional[PoolProblems] = None,
   pool_tile: int = 0,
 ):
-  """Left-looking multi-block 32x32 reverse sparse-tile Cholesky factorization and solve.
+  """Left-looking multi-block reverse sparse-tile Cholesky factorization and solve.
 
   pool: the problems of PoolProblems instead of the worlds (done and the masks per problem; h the
   pool of H's upper tiles, see _cholesky_sparse_column), with tiles of pool_tile.

@@ -1228,10 +1228,11 @@ def _dof_row(
       local = map_dof2idof_in[worldid, dofid] - group_idofadr_in[worldid, g]
       row = vbase_in[worldid, g] + local
       T = _TILE
-      ndof = group_nv_in[worldid, g]
-      if large > 0 and ndof > large:
-        T = large_tile
-        ntile = (ndof + T - 1) // T
+      if large > 0:
+        ndof = group_nv_in[worldid, g]
+        if ndof > large:
+          T = large_tile
+          ntile = (ndof + T - 1) // T
       col = T * T * (local // T) + local % T
       if in_pool:
         poolrow = _TILE * _TILE * tilebase_in[worldid, g] + T * T * (local // T) * ntile + T * (local % T)
@@ -1509,7 +1510,7 @@ def _assemble_h(m: types.Model, d: types.Data, ctx: types.IslandContext, g: type
   _seed_pool(m, d, ctx, g, onchip)
   # the large groups' H, updated from here on
   if lg is not None:
-    _seed_large(m, d, ctx, g, lg)
+    _seed_large(m, d, ctx, lg)
   sparse_h()
   if not onchip:
     dense_h()
@@ -3281,6 +3282,7 @@ def _large_init(
     return
   u = group_list_in[4, p]
   nt = ntile_in[u]
+  ndof = group_nv_in[u]
   r = ntile_slot_in[p]
   for t in range(nt + 1, ntile_count_in.shape[0]):
     r += ntile_count_in[t]
@@ -3288,26 +3290,26 @@ def _large_init(
   factor_mode_out[u] = 0
   pool_world_out[r] = u // ntree
   pool_base_out[r] = _TILE * _TILE * tilebase_in[u]
-  pool_ntile_out[r] = (group_nv_in[u] + large_tile - 1) // large_tile
+  pool_ntile_out[r] = (ndof + large_tile - 1) // large_tile
   pool_vbase_out[r] = vbase_in[u]
-  pool_ndof_out[r] = group_nv_in[u]
+  pool_ndof_out[r] = ndof
 
 
 @wp.func
 def _head(
   # Data in:
   contact_efc_address_in: wp.array2d[int],
-  efc_type_in: wp.array2d[int],
   efc_id_in: wp.array2d[int],
   # In:
   worldid: int,
   row: int,
+  tp: int,
 ) -> int:
   """The contact of a contact's first row, -1 for other rows, -2 for a contact's others.
 
-  A contact's rows have its first row's columns: its first leads them (a JTDAJ block).
+  tp: the row's type. A contact's rows have its first row's columns: its first leads them (a JTDAJ
+  block).
   """
-  tp = efc_type_in[worldid, row]
   if tp == types.ConstraintType.CONTACT_PYRAMIDAL or tp == types.ConstraintType.CONTACT_ELLIPTIC:
     conid = efc_id_in[worldid, row]
     if contact_efc_address_in[conid, 0] == row:
@@ -3342,12 +3344,13 @@ def _large_heads(
   row0 = problems.rowadr[u]
   for r in range(lane, group_nefc_in[u], lanes):
     row = row0 + r
-    conid = _head(contact_efc_address_in, efc_type_in, efc_id_in, worldid, row)
+    tp = efc_type_in[worldid, row]
+    conid = _head(contact_efc_address_in, efc_id_in, worldid, row, tp)
     if conid > -2:
       n = int(1)
       if conid >= 0:
         nmax = contact_dim_in[conid]
-        if efc_type_in[worldid, row] == types.ConstraintType.CONTACT_PYRAMIDAL:
+        if tp == types.ConstraintType.CONTACT_PYRAMIDAL:
           nmax = 2 * (nmax - 1)
         # a contact that overflows njmax keeps only its leading rows
         while n < nmax and contact_efc_address_in[conid, n] >= 0:
@@ -3499,12 +3502,16 @@ def _large_mark(nwords: int, tile: int):
       row = heads_in[worldid, row0 + h]
       # rows in H: quadratic ones and cone contacts (whose rows follow the first, as solver's)
       quad = bool(False)
+      cone = bool(False)
       for q in range(head_nrow_in[worldid, row0 + h]):
         state = efc_state_in[worldid, row + q]
+        if q == 0:
+          # a cone contact's rows share its first row's state
+          cone = state == types.ConstraintState.CONE.value
         quad = quad or state == types.ConstraintState.QUADRATIC.value or state == types.ConstraintState.CONE.value
       if quad:
         if world_blocks_out:
-          if efc_state_in[worldid, row] == types.ConstraintState.CONE.value:
+          if cone:
             b = wp.atomic_add(world_nblock_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
             world_blocks_out[worldid, b] = row
             factor_cone_out[p] = True
@@ -3541,9 +3548,10 @@ def _large_rhs(
 
 
 def _factor_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: _Large):
-  """The large groups' directions: the world solver's multi-block sparse-tile Cholesky, in U.
+  """The large groups' directions: the world solver's sparse-tile Cholesky, in U.
 
-  Refactorized where H changed.
+  A block per group above solver._CHOLESKY_MULTIBLOCK_MAX_NWORLD worlds, else over several blocks;
+  refactorized where H changed.
   """
   flat = d.nworld * m.ntree
   n, nt, T = lg.col_cnt.shape[0], lg.col_cnt.shape[1], _large_tile(m, d)
@@ -4181,7 +4189,7 @@ def _large_lanes(d: types.Data) -> int:
   return max(32, min(1024, 1 << (max(lanes, 1).bit_length() - 1)))
 
 
-def _seed_large(m: types.Model, d: types.Data, ctx: types.IslandContext, g: types.IslandGroups, lg: "_Large"):
+def _seed_large(m: types.Model, d: types.Data, ctx: types.IslandContext, lg: "_Large"):
   """H = M (identity on padding) for the large groups not done: the world solver's initial H."""
   nt, T = lg.col_cnt.shape[1], _large_tile(m, d)
   wp.launch(

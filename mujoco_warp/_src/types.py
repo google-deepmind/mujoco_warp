@@ -3006,7 +3006,8 @@ class IslandContext:
   # the search direction is unchanged: the group is done or stable (as the world solver's)
   search_unchanged: array("nworld", "*", bool)
   grad_scale: array("nworld", "*", float)
-  # compacted lists of (world * ntree + group), see _group_layout
+  # compacted lists of (world * ntree + group), see _group_layout: 0 all, 1 and 2 one tile, 3
+  # blocked, 4 large (solved as the world solver solves a world)
   group_count: array(5, int)
   group_list: array(5, "*", int)
   # all False: the initial J'DJ of every world

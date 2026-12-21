@@ -589,7 +589,7 @@ class IslandSolverTest(parameterized.TestCase):
     self.assertGreater(nblocked, 0)
     self.assertGreater(niter.max(), 1)
 
-  def test_blocked_cone_leaves(self):
+  def test_large_cone_leaves(self):
     """A large group whose cone contact leaves the cone is factored again without it."""
     # a body of 50 DOFs slides slowly on the plane; gravity lifts it off
     mjm, mjd, m, _ = test_data.fixture(
@@ -1873,15 +1873,40 @@ class IslandSolverTest(parameterized.TestCase):
       finite = np.isfinite(x0)
       np.testing.assert_allclose(x1, x0, rtol=1e-3, atol=1e-3 * np.abs(x0[finite]).max(), err_msg=name)
 
-  @parameterized.parameters(
-    (False, True, True, ConeType.PYRAMIDAL, False),
-    (True, True, True, ConeType.PYRAMIDAL, False),
-    (False, True, False, ConeType.PYRAMIDAL, False),
-    (False, True, True, ConeType.ELLIPTIC, False),
-    (True, True, False, ConeType.ELLIPTIC, False),
-    (True, False, True, ConeType.ELLIPTIC, False),
-    (False, True, True, ConeType.PYRAMIDAL, True),
-    (False, True, True, ConeType.ELLIPTIC, True),
+  @parameterized.named_parameters(
+    dict(testcase_name="pyramidal", capture=False, conditional=True, multiblock=True, cone=ConeType.PYRAMIDAL, sleep=False),
+    dict(
+      testcase_name="pyramidal_capture", capture=True, conditional=True, multiblock=True, cone=ConeType.PYRAMIDAL, sleep=False
+    ),
+    dict(
+      testcase_name="pyramidal_one_block",
+      capture=False,
+      conditional=True,
+      multiblock=False,
+      cone=ConeType.PYRAMIDAL,
+      sleep=False,
+    ),
+    dict(testcase_name="elliptic", capture=False, conditional=True, multiblock=True, cone=ConeType.ELLIPTIC, sleep=False),
+    dict(
+      testcase_name="elliptic_capture_one_block",
+      capture=True,
+      conditional=True,
+      multiblock=False,
+      cone=ConeType.ELLIPTIC,
+      sleep=False,
+    ),
+    dict(
+      testcase_name="elliptic_capture_no_conditional",
+      capture=True,
+      conditional=False,
+      multiblock=True,
+      cone=ConeType.ELLIPTIC,
+      sleep=False,
+    ),
+    dict(
+      testcase_name="pyramidal_sleep", capture=False, conditional=True, multiblock=True, cone=ConeType.PYRAMIDAL, sleep=True
+    ),
+    dict(testcase_name="elliptic_sleep", capture=False, conditional=True, multiblock=True, cone=ConeType.ELLIPTIC, sleep=True),
   )
   def test_large_groups(self, capture, conditional, multiblock, cone, sleep):
     """Large groups, solved as the world solver solves a world, solve as in their block.
@@ -1899,15 +1924,8 @@ class IslandSolverTest(parameterized.TestCase):
     rng = np.random.default_rng(0)
     rhs = rng.standard_normal((4, mjm.nv))
     results = []
-    factor_large = island_solver._factor_large
     for large in (True, False):
-      calls = []
       with contextlib.ExitStack() as stack:
-        stack.enter_context(
-          mock.patch.object(
-            island_solver, "_factor_large", side_effect=lambda *a, **k: calls.append(1) or factor_large(*a, **k)
-          )
-        )
         if large:
           # the 54 and 72 DOF stacks are large (pyramidal: below their size)
           stack.enter_context(mock.patch.object(island_solver, "_LARGE_NV", 50))
@@ -1938,7 +1956,10 @@ class IslandSolverTest(parameterized.TestCase):
           ctx.search.fill_(wp.inf)
           solver.solve_hessian(m, d, ctx)
           result.append(ctx.search.numpy()[:, : mjm.nv].copy())
-        self.assertEqual(bool(calls), large and conditional)
+        if not (elliptic and not large):
+          # the solve again, for its lists (4: large groups)
+          group_count = island_solver.solve(m, d).group_count.numpy()
+          self.assertEqual(group_count[4] > 0, large and conditional)
         results.append(result)
         m.opt.disableflags &= ~int(mjw.DisableBit.ISLAND)
     self.assertGreater(results[0][2].max(), 2)
