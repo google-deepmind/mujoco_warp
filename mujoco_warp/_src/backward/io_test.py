@@ -614,6 +614,60 @@ class ContextTest(parameterized.TestCase):
     return mjm, m, d, qpos
 
   @parameterized.parameters(1, 2)
+  def test_partial_kinematics_refresh(self, nworld):
+    """A refresh can overwrite part of each of two recorded steps."""
+    mjm, m, d, qpos = self._tendon_slider(nworld)
+    mjm.tendon_stiffness[0] = 10.0
+    m.tendon_stiffness.fill_(10.0)
+    mjw.set_const(m, d)
+    a, b, other = [mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0) for _ in range(3)]
+    d.qvel.fill_(1.0)
+    other.qpos.fill_(1.2)
+    other.site_xpos = a.site_xpos
+    other.ten_J = b.ten_J
+    a.ten_length.fill_(wp.inf)
+    b.qvel.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, a)
+      mjw.step(m, a, b)
+      mjw.fwd_kinematics(m, other)
+    tape.backward(grads={a.ten_length: wp.ones_like(a.ten_length), b.qvel: wp.ones_like(b.qvel)})
+
+    def evaluate(x):
+      native = mujoco.MjData(mjm)
+      native.qpos[0] = x
+      native.qvel[0] = 1.0
+      mujoco.mj_step(mjm, native)
+      length = native.ten_length[0]
+      mujoco.mj_step(mjm, native)
+      return length + native.qvel[0]
+
+    loss = a.ten_length.numpy() + b.qvel.numpy()
+    grad = d.qpos.grad.numpy()
+    for w, x in enumerate(qpos[:, 0].astype(float)):
+      np.testing.assert_allclose(loss[w, 0], evaluate(x), atol=1e-6)
+      expected = (evaluate(x + 1e-6) - evaluate(x - 1e-6)) / 2e-6
+      np.testing.assert_allclose(grad[w, 0], expected, rtol=1e-5, atol=1e-6)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*grad))
+
+  def test_kinematics_overlap(self):
+    """A pose must not overwrite another field retained by a step, even through a view."""
+    mjm, m, d, _ = self._tendon_slider(2)
+    out, other = [mjw.make_data(mjm, nworld=2, nconmax=0, njmax=0) for _ in range(2)]
+    storage = wp.full((4, 1), wp.inf)
+    out.qacc, other.ten_J = storage[::2], storage[1::2]
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+      with self.assertRaisesRegex(ValueError, "preserve earlier states"):
+        mjw.fwd_kinematics(m, dataclasses.replace(other, ten_J=storage[:2]))
+      self.assertLen(tape.launches, 1)
+      self.assertIsNone(other.qpos.grad)
+      mjw.fwd_kinematics(m, other)
+    np.testing.assert_array_equal(out.qacc.numpy(), 0.0)
+    np.testing.assert_allclose(other.ten_J.numpy(), 0.6, atol=1e-6)
+
+  @parameterized.parameters(1, 2)
   def test_shared_tendon_poses(self, nworld):
     """A later step can reuse tendon and site buffers while retaining the joint frames."""
     mjm, m, d, qpos = self._tendon_slider(nworld)

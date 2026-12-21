@@ -154,9 +154,8 @@ def _step_buffers(d: Data, *, source: Data | None = None):
       yield (*diff.array_bounds(array), name, array)
 
 
-def _step_overlap(d: Data, d_out: Data, protected) -> str | None:
-  """Return the first step output that overlaps a protected array or another output."""
-  writes = _step_buffers(d_out, source=d)
+def _overlapping_output(writes, protected) -> str | None:
+  """Return the first output that overlaps a protected array or another output."""
   reads = ((lo, hi, "", array) for lo, hi, _, array in protected)
   active = []
   for lo, hi, name, array in sorted(itertools.chain(writes, reads), key=lambda x: x[0]):
@@ -206,7 +205,7 @@ def _validate_step_output(d: Data, d_out: Data):
     src, dst = vars(d)[name], vars(d_out)[name]
     if dst.device != src.device or dst.shape != src.shape or dst.dtype != src.dtype:
       raise ValueError(f"step requires matching {name} arrays")
-  overlap = _step_overlap(d, d_out, _step_buffers(d))
+  overlap = _overlapping_output(_step_buffers(d_out, source=d), _step_buffers(d))
   if overlap in ("M", "J", "contact.dist"):
     raise ValueError("step requires distinct dynamics and contact buffers")
   if overlap:
@@ -409,13 +408,18 @@ def _copy_retained_poses(
       geom_xquat_out[worldid, geomid] = geom_xquat_in[worldid, geomid]
 
 
-def kinematics_data(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> Data:
-  """Redirect pose writes to scratch so replay preserves inputs to other taped kernels."""
+def _kinematics_fields(m: Model) -> tuple[str, ...]:
   fields = BackwardFields.KINEMATICS_SCRATCH
   if m.ntendon:
     fields += BackwardFields.TENDON_SCRATCH
   if m.nflex:
     fields += BackwardFields.FLEX_SCRATCH
+  return fields
+
+
+def kinematics_data(m: Model, d_in: Data, d_bwd: Data, bc: BackwardContext) -> Data:
+  """Redirect pose writes to scratch so replay preserves inputs to other taped kernels."""
+  fields = _kinematics_fields(m)
   if bc.xpos is None:
     for name in fields:
       setattr(bc, name, _empty(getattr(d_in, name)))
@@ -568,7 +572,7 @@ def _shared_workspace(
           shared[step] = common
   for common in shared.values():
     protected.difference_update(common)
-  if _step_overlap(d, d_out, protected):
+  if _overlapping_output(_step_buffers(d_out, source=d), protected):
     raise ValueError("step must preserve earlier states on the tape")
 
   # A second backward pass must also reconstruct the last user of each workspace.
@@ -677,18 +681,33 @@ def save_kinematics_inputs(tape: wp.Tape, m: Model, d: Data) -> SavedFwdKinemati
   previous = (s.context for _, s in diff.recorded_states(tape) if isinstance(s, (SavedFwdKinematics, SavedStep)))
   bc = _get_context(m, d, None, previous)
   fk = SavedFwdKinematics(m=diff.snapshot(m), d_out=diff.snapshot(d), context=bc)
+  fields = _kinematics_fields(m) + ("cam_xpos", "cam_xmat", "light_xpos", "light_xdir")
+  outputs = {name: a for name in fields if (a := vars(d)[name]).size}
+  partial = []
   for index, state in diff.recorded_states(tape):
-    if not isinstance(state, (SavedFwdKinematics, SavedStep)):
+    if isinstance(state, SavedFwdKinematics):
+      if state.d_bwd is state.d_out and any(diff.overlaps(vars(state.d_out)[name], a) for name, a in outputs.items()):
+        _save_poses(state)
       continue
-    if not any(diff.overlaps(vars(state.d_out)[name], vars(d)[name]) for name in BackwardFields.KINEMATICS_SAVED):
+    if not isinstance(state, SavedStep):
       continue
-    if isinstance(state, SavedStep):
+    saved = vars(state.d_out)
+    if all(saved[name] is a for name, a in outputs.items()):
+      # A complete in-place refresh can borrow this step's pose buffers.
       fk.previous_step = state
       fk.adjacent = index == len(tape.launches) - 1
       break
-    # A second refresh can have a different qpos binding with the same pose storage.
-    if state.d_bwd is state.d_out:
-      _save_poses(state)
+    # Only identical fields can be reconstructed. A shifted view can clobber
+    # a retained state or a fixed pose that kinematics never writes.
+    buffers = itertools.chain(state.in_buffers, state.out_buffers)
+    protected = (buf for buf in buffers if outputs.get(buf[2]) is not buf[3])
+    writes = ((*diff.array_bounds(a), name, a) for name, a in outputs.items())
+    if _overlapping_output(writes, protected):
+      raise ValueError("fwd_kinematics must preserve earlier states on the tape")
+    if any(saved[name] is a for name, a in outputs.items()):
+      partial.append(state)
+  for step in partial:
+    step.replay_poses = True
   return fk
 
 
