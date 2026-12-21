@@ -10484,8 +10484,9 @@ def _copies_wait(): ...
 
 # The on-chip tier of the megakernel: worlds of at most a Hessian tile of dofs. A block solves a
 # world from the warmstart to the result, with thread t owning dof t: its entries of the vectors
-# and its rows of M and of the Hessian's factor stay in registers, and the Jacobian rows and the
-# row values in shared memory. Rows past the shared budget stay in global memory and pass
+# and its rows of M and of the Hessian's factor stay in registers (in one warp with a tail, see
+# _ONCHIP_TAIL_MAX, the tail's rows of M in shared memory), and the Jacobian rows and the row
+# values in shared memory. Rows past the shared budget stay in global memory and pass
 # through a few shared rows when they are needed.
 # Shared memory of a one-warp block [bytes]; a two-warp block gets one and a half times that. It
 # sets the rows held on-chip and, with the registers, the blocks per SM.
@@ -10592,7 +10593,6 @@ def solve_megakernel_onchip(
   sleep: bool = False,
   arch: int = 0,
   tail: int = 0,
-  tail_spread: bool = False,
 ):
   """The Newton solve of a world in one block, with its state on-chip.
 
@@ -10604,11 +10604,10 @@ def solve_megakernel_onchip(
   the group and rest.
   arch: the device's compute capability (wp.Device.arch), which the bound of a world's kernel
   of two warps depends on.
-  tail: a world's dofs past 32 that one warp solves with them (_onchip_tail); tail_spread: their
-  triangle of the Hessian is spread over the threads rather than in every thread.
+  tail: a world's dofs past 32 that one warp solves with them (_onchip_tail).
   """
-  if tail and groups:
-    raise ValueError("On-chip island groups have no tail.")
+  if tail and (groups or elliptic or nv != 32 + tail):
+    raise ValueError("A tail is for a world of more than 32 dofs with pyramidal cones.")
   # (a group has rows)
   if groups and run_qacc_smooth:
     raise ValueError("On-chip island groups require run_qacc_smooth=False.")
@@ -10628,10 +10627,10 @@ def solve_megakernel_onchip(
   NT = tail
   TAIL = NT > 0
   HW = TS - NT  # entries of a thread's rotating row
-  NTB = max(NT * (NT + 1) // 2, 1)
+  NTB = max(NT * (NT + 1) // 2, 1)  # (vectors have an entry at least)
   NTC = (NT + 3) // 4 * 4
   # the tail's triangle: in every thread, or spread (entry e is thread e % 32's, TBS per thread)
-  SPREAD = tail_spread
+  SPREAD = NT > _ONCHIP_TAIL_COPIES
   TBS = (NTB + 31) // 32
   # threads that must fit an SM, which bounds the kernel's registers; 0: no bound
   threads_per_sm = 0
@@ -10678,7 +10677,7 @@ def solve_megakernel_onchip(
   TCOL = MT + NT * TSP
   # the tail's triangle and right-hand side after the first 32 steps, which every thread reads
   TTRI = TCOL + 2 * NTC
-  TRHS = TTRI + (NTB + 3) // 4 * 4
+  TRHS = TTRI + (NT * (NT + 1) // 2 + 3) // 4 * 4
   NF = TRHS + NTC
   # shared ints: the state of a row; elliptic cones: its contact as first row | rows << 16, -1
   # for a row of none
@@ -11342,7 +11341,9 @@ def solve_megakernel_onchip(
       scale = 1.0 / wp.max(types.MJ_MINVAL, wp.tile_reduce(wp.add, wp.tile(diag))[0])
       tile_sync()
       ma = mul_m(sf, m0)
-      ma2 = mul_m_tail(sf, tid)
+      ma2 = float(0.0)
+      if wp.static(TAIL):
+        ma2 = mul_m_tail(sf, tid)
       # the tail triangle's entries (t, u) of the thread, -1 past the triangle
       tbt = vecsi2(-1)
       tbu = vecsi2(0)
@@ -11797,7 +11798,10 @@ def solve_megakernel_onchip(
           grad = ma - qsm - (qfrc4[0] + qfrc4[1] + qfrc4[2] + qfrc4[3])
           if wp.static(TAIL):
             grad2 = wp.where(own2, ma2 - qsm2 - qfrc2, 0.0)
-          grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad + grad2 * grad2))[0]
+          if wp.static(TAIL):
+            grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad + grad2 * grad2))[0]
+          else:
+            grad_dot = wp.tile_reduce(wp.add, wp.tile(grad * grad))[0]
           grad_scale = 1.0
 
           # ---- H = L D L' by right-looking elimination of thread-owned rows, with the forward
@@ -11922,7 +11926,10 @@ def solve_megakernel_onchip(
             xk = broadcast(sf, tid, wp.static(HW) + kk, k, (y - bacc) * dinv)
             x = wp.where(tid == k, xk, x)
             bacc += hm[k] * xk
-          sums = wp.tile_reduce(wp.add, wp.tile(wp.vec2(x * x + x2 * x2, grad * x + grad2 * x2), preserve_type=True))[0]
+          xx = wp.vec2(x * x, grad * x)
+          if wp.static(TAIL):
+            xx += wp.vec2(x2 * x2, grad2 * x2)
+          sums = wp.tile_reduce(wp.add, wp.tile(xx, preserve_type=True))[0]
           search = -x
           search2 = -x2
           search_dot = sums[0]
@@ -11954,7 +11961,8 @@ def solve_megakernel_onchip(
               fset(sf, VEC + 32 + tid, search2)
           tile_sync()
           mv = mul_m(sf, m0)
-          mv2 = mul_m_tail(sf, tid)
+          if wp.static(TAIL):
+            mv2 = mul_m_tail(sf, tid)
           for r in range(tid, nefc, wp.static(BLOCK)):
             if r < wp.static(NR):
               fset(sf, JV + r, row_dot(sf, SJ + r * wp.static(TSP)))
@@ -12206,8 +12214,9 @@ def solve_megakernel_onchip(
         # ---- step
         qacc += alpha * search
         ma += alpha * mv
-        qacc2 += alpha * search2
-        ma2 += alpha * mv2
+        if wp.static(TAIL):
+          qacc2 += alpha * search2
+          ma2 += alpha * mv2
         for r in range(tid, nefc, wp.static(BLOCK)):
           row_set(
             sf,
@@ -12294,7 +12303,6 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       False,  # sleep
       d.qacc.device.arch,
       tail,
-      tail > _ONCHIP_TAIL_COPIES,
     ),
     dim=d.nworld,
     inputs=[

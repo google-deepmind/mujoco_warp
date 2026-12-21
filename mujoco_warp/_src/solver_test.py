@@ -1006,8 +1006,8 @@ class SolverTest(parameterized.TestCase):
     self.assertTrue(solver._megakernel_onchip(m, d))
     self.assertEqual(solver._onchip_tail(m, d), 8)
     nr = solver._onchip_rows(m, d)[0]
-    nnz = d.efc.J_rownnz.numpy()
-    self.assertTrue(any((nnz[w, nr : d.nefc.numpy()[w]] > 32).any() for w in range(d.nworld)))
+    nnz, nefc = d.efc.J_rownnz.numpy(), d.nefc.numpy()
+    self.assertTrue(any((nnz[w, nr : nefc[w]] > 32).any() for w in range(d.nworld)))
     self._assert_same_solve(d, *self._solve_per_phase_and_onchip(m, d, tol=1e-3), tol=1e-3)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "The on-chip tier needs CUDA")
