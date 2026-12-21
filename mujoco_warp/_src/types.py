@@ -104,6 +104,7 @@ class BlockDim:
     cholesky_factorize: block-dense Cholesky factorize block dimension (smooth)
     cholesky_factorize_solve: block-dense Cholesky factorize+solve block dimension (smooth)
     cholesky_solve: Cholesky solve block dimension (smooth)
+    com_pos_crb_fused: fused com_pos and crb block dimension (smooth)
     small_cholesky: scalar small-block Cholesky block dimension (smooth)
     factor_LD_sparse_fused: sparse LDL factorization block dimension (smooth)
     kinematics_lanes: most kinematics lanes of a block that holds several groups (smooth)
@@ -157,6 +158,7 @@ class BlockDim:
   cholesky_factorize: int = 32
   cholesky_factorize_solve: int = 32
   cholesky_solve: int = 64
+  com_pos_crb_fused: int = 64
   small_cholesky: int = 64
   factor_LD_sparse_fused: int = 64
   kinematics_lanes: int = 64
@@ -1930,6 +1932,8 @@ class Model:
     body_branches: flattened body ids for all branches
     body_branch_start: start index in body_branches for each branch   (nbranch + 1,)
     kinematics_lanes: lanes of each kinematics launch; empty selects the branch traversal
+    com_pos_crb_groups: (body, jnt, dof) start offsets of packed tree groups (ncrb_groups + 1,)
+    com_pos_crb_max_work: maximum of (bodies, joints, dofs) across packed tree groups
     mocap_bodyid: id of body for mocap                       (nmocap,)
     body_fluid_ellipsoid: does body use ellipsoid fluid      (nbody,)
     body_is_free: is body root of a free rigid subtree       (nbody,)
@@ -2626,6 +2630,8 @@ class Model:
   body_branches: array("nbody_branches", int)
   body_branch_start: array("nbranch_start", int)
   kinematics_lanes: tuple[LaneSet, ...]
+  com_pos_crb_groups: array("ncrb_groups", wp.vec3i)
+  com_pos_crb_max_work: int
   mocap_bodyid: array("nmocap", int)
   body_fluid_ellipsoid: array("nbody", bool)
   body_is_free: array("nbody", bool)
@@ -3397,6 +3403,7 @@ class SolverContext:
   state_changed_count: wp.array[int]
   improvement: wp.array[float]
   ls_exhausted: wp.array[bool]
+  ls_remaining: wp.array[float]
   search_unchanged: wp.array[bool]
   prev_grad: wp.array2d[float]
   prev_Mgrad: wp.array2d[float]

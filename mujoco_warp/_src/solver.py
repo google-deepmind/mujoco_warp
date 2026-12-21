@@ -207,6 +207,7 @@ def create_solver_context(
     grad_scale=wp.empty((nworld,), dtype=float),
     improvement=wp.empty((nworld,), dtype=float),
     ls_exhausted=wp.empty((nworld,), dtype=bool),
+    ls_remaining=wp.empty((nworld,), dtype=float) if alloc_incremental else wp.empty((0,), dtype=float),
     search_unchanged=wp.empty((nworld,), dtype=bool),
     prev_grad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
     prev_Mgrad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
@@ -1322,9 +1323,9 @@ def _linesearch_bracket_step(
 ):
   """One step of the bracketing linesearch from its three evaluated candidates.
 
-  Returns the bracket (lo, lo_alpha, hi, hi_alpha), the best step so far and its improvement, and
-  whether the search is done. Inline in the on-chip tier, it makes the tier spill more registers
-  when compiled for sm_90 and older.
+  Returns the bracket (lo, lo_alpha, hi, hi_alpha), the best step so far and its improvement,
+  whether the search is done, and whether it accepted a candidate. Inline in the on-chip tier, it
+  makes the tier spill more registers when compiled for sm_90 and older.
   """
   # The slope of the float32 step closest to the minimum is off zero by up to the slope resolution,
   # and measured to within gtol_accept. A constraint that switches inside the bracket changes the
@@ -1391,7 +1392,7 @@ def _linesearch_bracket_step(
   best_delta = wp.where(lo_better, lo[0], hi[0])
   alpha = wp.where(improved, best_alpha, alpha)
   improvement = wp.where(improved, -best_delta, improvement)
-  return lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done
+  return lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done, converged
 
 
 @wp.func
@@ -1598,6 +1599,7 @@ def linesearch_iterative_kernel_func(
     ctx_improvement_out: wp.array[float],
     ctx_alpha_out: wp.array[float],
     ctx_ls_exhausted_out: wp.array[bool],
+    ctx_ls_remaining_out: wp.array[float],
   ):
     if ctx_done_in[worldid]:
       return
@@ -1840,6 +1842,7 @@ def linesearch_iterative_kernel_func(
 
     alpha = float(0.0)
     improvement = float(0.0)
+    accepted = bool(False)
 
     if wp.static(NEWTON):
       lo_in = _eval_pt(ctx_quad_gauss, lo_alpha_in) + lo_in_rows
@@ -1921,6 +1924,7 @@ def linesearch_iterative_kernel_func(
         ls_converged = True
         alpha = lo_alpha_in
         improvement = -lo_in[0]
+        accepted = True
 
     # main iterative loop - skip if already converged
     if not ls_converged:
@@ -2014,7 +2018,7 @@ def linesearch_iterative_kernel_func(
         hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
         mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
 
-        lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done = _linesearch_bracket_step(
+        lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done, accepted = _linesearch_bracket_step(
           lo,
           lo_alpha,
           hi,
@@ -2070,14 +2074,16 @@ def linesearch_iterative_kernel_func(
     if tid == 0:
       ctx_improvement_out[worldid] = improvement
       ctx_alpha_out[worldid] = alpha
+      if wp.static(INCREMENTAL):
+        # (for the island, problems.grad_scale)
+        ctx_ls_remaining_out[worldid] = wp.where(accepted, 0.0, ctx_grad_scale_in[worldid] - alpha)
       if wp.static(ISLAND):
         # an iteration; the change flags are read by now, for the island megakernel to set at the
-        # new point; the gradient is grad_scale times the stored one while the states hold
+        # new point
         problems.niter[worldid] += 1
         problems.changed[worldid] = False
         # a step that is rounding noise counts as a change, as ls_exhausted for a world
         problems.state_changed[worldid] = wp.abs(alpha) < noise_floor
-        problems.grad_scale[worldid] -= alpha
       if wp.static(INCREMENTAL and not ISLAND):
         ctx_ls_exhausted_out[worldid] = wp.abs(alpha) < noise_floor
       if not ls_converged:
@@ -2159,6 +2165,7 @@ def _linesearch_iterative_kernel(
     ctx_improvement_out: wp.array[float],
     ctx_alpha_out: wp.array[float],
     ctx_ls_exhausted_out: wp.array[bool],
+    ctx_ls_remaining_out: wp.array[float],
   ):
     worldid, tid = wp.tid()
     linesearch_iterative_kernel_fn(
@@ -2207,6 +2214,7 @@ def _linesearch_iterative_kernel(
       ctx_improvement_out,
       ctx_alpha_out,
       ctx_ls_exhausted_out,
+      ctx_ls_remaining_out,
     )
 
   return kernel
@@ -2291,6 +2299,7 @@ def _linesearch_iterative(
       ctx.improvement,
       ctx.alpha,
       ctx.ls_exhausted,
+      ctx.ls_remaining,
     ],
     block_dim=m.block_dim.linesearch_iterative,
   )
@@ -2986,7 +2995,7 @@ def _capstan_ls_init_bracket_kernel(ls_iterations: int, cone_type: types.ConeTyp
     if tid == 0:
       lo_in = _eval_pt(cap_ls_quad_gauss_in[worldid], lo_alpha_in) + lo_in_sum
       gtol_accept = cap_ls_gtol_in[worldid]
-      if wp.abs(lo_in[1]) < gtol_accept and lo_in[0] < 0.0:
+      if _linesearch_accepts(lo_in, gtol_accept):
         cap_ls_done_out[worldid] = True
         cap_ls_converged_out[worldid] = True
         ctx_alpha_out[worldid] = lo_alpha_in
@@ -3200,7 +3209,7 @@ def _capstan_ls_zoom_kernel(ls_iterations: int, cone_type: types.ConeType, is_di
       hi_next = gauss_hi + wp.vec3(result[0, 1], result[1, 1], result[2, 1])
       mid = gauss_mid + wp.vec3(result[0, 2], result[1, 2], result[2, 2])
 
-      lo, lo_alpha, hi, hi_alpha, _alpha, _improvement, ls_done = _linesearch_bracket_step(
+      lo, lo_alpha, hi, hi_alpha, _alpha, _improvement, ls_done, _accepted = _linesearch_bracket_step(
         lo, lo_alpha, hi, hi_alpha, 0.0, 0.0, lo_next, lo_next_alpha, hi_next, hi_next_alpha, mid, mid_alpha, gtol_accept
       )
 
@@ -4416,7 +4425,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool =
     tid: int,
     ctx_Jaref_in: wp.array2d[float],
     ctx_ls_exhausted_in: wp.array[bool],
-    ctx_alpha_in: wp.array[float],
+    ctx_ls_remaining_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Data out:
     qfrc_constraint_out: wp.array2d[float],
@@ -4502,7 +4511,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled_func(nv: int, elliptic: bool =
     if changed_sum == 0:
       if tid == 0:
         sigma = ctx_grad_scale_out[worldid]
-        new_sigma = sigma - ctx_alpha_in[worldid]
+        new_sigma = ctx_ls_remaining_in[worldid]
         ratio = float(0.0)
         if sigma != 0.0:
           ratio = new_sigma / sigma
@@ -4584,7 +4593,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int, elliptic: bool = Fals
     # In:
     ctx_Jaref_in: wp.array2d[float],
     ctx_ls_exhausted_in: wp.array[bool],
-    ctx_alpha_in: wp.array[float],
+    ctx_ls_remaining_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Data out:
     qfrc_constraint_out: wp.array2d[float],
@@ -4628,7 +4637,7 @@ def _update_constraint_qfrc_gradient_sparse_tiled(nv: int, elliptic: bool = Fals
       tid,
       ctx_Jaref_in,
       ctx_ls_exhausted_in,
-      ctx_alpha_in,
+      ctx_ls_remaining_in,
       ctx_done_in,
       qfrc_constraint_out,
       efc_force_out,
@@ -5265,14 +5274,15 @@ def _update_qfrc_constraint(
 
 
 @wp.func
-def _rescale_unchanged_search(grad_scale: float, alpha: float, grad_dot: float, newton_decrement: float):
+def _rescale_unchanged_search(grad_scale: float, remaining: float, grad_dot: float, newton_decrement: float):
   """The gradient scale, its square and the Newton decrement after a step along an unchanged search.
 
-  The gradient stays stale at its last rebuilt value g. The true gradient is grad_scale * g,
-  and a linesearch step alpha along the (equally stale) search direction changes it to
-  (grad_scale - alpha) * g.
+  The gradient stays stale at its last rebuilt value g. The true gradient is grad_scale * g, and
+  a step alpha along the (equally stale) search direction changes it to (grad_scale - alpha) * g.
+  A multiple of g has a slope along the search, so a step the linesearch accepts as the line
+  minimum leaves none: remaining is zero then, else grad_scale - alpha.
   """
-  new_scale = grad_scale - alpha
+  new_scale = remaining
   ratio = float(0.0)
   if grad_scale != 0.0:
     ratio = new_scale / grad_scale
@@ -5289,7 +5299,7 @@ def _update_gradient_zero_grad_dot_func(stable_fast: bool):
     # In:
     worldid: int,
     state_changed_count_in: wp.array[int],
-    ctx_alpha_in: wp.array[float],
+    ctx_ls_remaining_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Out:
     ctx_grad_dot_out: wp.array[float],
@@ -5309,7 +5319,10 @@ def _update_gradient_zero_grad_dot_func(stable_fast: bool):
     if wp.static(STABLE_FAST):
       if state_changed_count_in[worldid] == 0:
         grad_scale, grad_dot, newton_decrement = _rescale_unchanged_search(
-          ctx_grad_scale_out[worldid], ctx_alpha_in[worldid], ctx_grad_dot_out[worldid], ctx_newton_decrement_out[worldid]
+          ctx_grad_scale_out[worldid],
+          ctx_ls_remaining_in[worldid],
+          ctx_grad_dot_out[worldid],
+          ctx_newton_decrement_out[worldid],
         )
         ctx_grad_dot_out[worldid] = grad_dot
         ctx_newton_decrement_out[worldid] = newton_decrement
@@ -5331,7 +5344,7 @@ def _update_gradient_zero_grad_dot(stable_fast: bool):
   def kernel(
     # In:
     state_changed_count_in: wp.array[int],
-    ctx_alpha_in: wp.array[float],
+    ctx_ls_remaining_in: wp.array[float],
     ctx_done_in: wp.array[bool],
     # Out:
     ctx_grad_dot_out: wp.array[float],
@@ -5343,7 +5356,7 @@ def _update_gradient_zero_grad_dot(stable_fast: bool):
     update_gradient_zero_grad_dot_fn(
       worldid,
       state_changed_count_in,
-      ctx_alpha_in,
+      ctx_ls_remaining_in,
       ctx_done_in,
       ctx_grad_dot_out,
       ctx_newton_decrement_out,
@@ -9174,7 +9187,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, grad: bo
     wp.launch(
       _update_gradient_zero_grad_dot(False),
       dim=d.nworld,
-      inputs=[d.nefc, ctx.alpha, ctx.done],
+      inputs=[d.nefc, ctx.ls_remaining, ctx.done],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
     mask_sleep = _hold_sleeping(m)
@@ -9442,7 +9455,7 @@ def _update_gradient_incremental(
     wp.launch(
       _update_gradient_zero_grad_dot(stable_fast),
       dim=d.nworld,
-      inputs=[changed, ctx.alpha, ctx.done],
+      inputs=[changed, ctx.ls_remaining, ctx.done],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
 
@@ -10017,6 +10030,7 @@ def _solve_megakernel(
     ctx_improvement_out: wp.array[float],
     ctx_alpha_out: wp.array[float],
     ctx_ls_exhausted_out: wp.array[bool],
+    ctx_ls_remaining_out: wp.array[float],
     ctx_grad_out: wp.array2d[float],
     ctx_grad_dot_out: wp.array[float],
     ctx_grad_scale_out: wp.array[float],
@@ -10099,6 +10113,7 @@ def _solve_megakernel(
         ctx_improvement_out,
         ctx_alpha_out,
         ctx_ls_exhausted_out,
+        ctx_ls_remaining_out,
       )
       tile_sync()
 
@@ -10152,7 +10167,7 @@ def _solve_megakernel(
           zero_grad_dot_full(
             worldid,
             nefc_in,
-            ctx_alpha_out,
+            ctx_ls_remaining_out,
             ctx_done_out,
             ctx_grad_dot_out,
             ctx_newton_decrement_out,
@@ -10224,7 +10239,7 @@ def _solve_megakernel(
           tid,
           ctx_Jaref_out,
           ctx_ls_exhausted_out,
-          ctx_alpha_out,
+          ctx_ls_remaining_out,
           ctx_done_out,
           qfrc_constraint_out,
           efc_force_out,
@@ -10341,7 +10356,7 @@ def _solve_megakernel(
           zero_grad_dot(
             worldid,
             state_changed_count_out,
-            ctx_alpha_out,
+            ctx_ls_remaining_out,
             ctx_done_out,
             ctx_grad_dot_out,
             ctx_newton_decrement_out,
@@ -10572,6 +10587,7 @@ def solve_megakernel_onchip(
   run_qacc_smooth: bool,
   groups: bool = False,
   sleep: bool = False,
+  arch: int = 0,
 ):
   """The Newton solve of a world in one block, with its state on-chip.
 
@@ -10581,6 +10597,8 @@ def solve_megakernel_onchip(
   world's rows, and the dofs past its own are padding.
   sleep: a group's sparse rows can have nonzeros on the dofs of sleeping trees, which are outside
   the group and rest.
+  arch: the device's compute capability (wp.Device.arch), which the bound of a world's kernel
+  of two warps depends on.
   """
   # (a group has rows)
   if groups and run_qacc_smooth:
@@ -10602,12 +10620,13 @@ def solve_megakernel_onchip(
   if nv <= _ONCHIP_BOUND_MAX_DOFS and not elliptic:
     threads_per_sm = 512
   elif nv > 32:
-    # two warps: 5 blocks per SM (unbounded, the compiler takes registers that leave room for 4)
-    threads_per_sm = 320
-    if groups:
-      # a group's kernel has the rows of the largest group, of up to 48 dofs: with 4 blocks per
-      # SM they stay in registers on sm_90 and older too
-      threads_per_sm = 256
+    # two warps: 4 blocks per SM, which leaves a thread all 255 registers
+    threads_per_sm = 256
+    if arch >= 100 and not groups:
+      # 5 blocks: sm_100 and newer fit a world's kernel into the registers that leaves with 56
+      # bytes per thread spilled (measured; sm_90 and older spill 300 and more, against 48 to
+      # 192 at 4 blocks)
+      threads_per_sm = 320
   NR = nr_shared  # rows whose Jacobian row is held in shared memory
   NRV = nr_values  # rows whose values are, NR or more
   IS_SPARSE = is_sparse
@@ -11429,7 +11448,10 @@ def solve_megakernel_onchip(
 
         search_unchanged = nchanged == 0
         if search_unchanged:
-          grad_scale, grad_dot, newton_decrement = _rescale_unchanged_search(grad_scale, alpha, grad_dot, newton_decrement)
+          # (alpha is grad_scale after an accepted step, see the step below)
+          grad_scale, grad_dot, newton_decrement = _rescale_unchanged_search(
+            grad_scale, grad_scale - alpha, grad_dot, newton_decrement
+          )
         else:
           # ---- qfrc_constraint = J' force, and H = M + J' D J. A state change that leaves H as
           # it was (a friction row between its linear states, an exhausted linesearch) is rare, so
@@ -11845,10 +11867,12 @@ def solve_megakernel_onchip(
 
         alpha = 0.0
         improvement = 0.0
+        accepted = bool(False)
         lo_in = _eval_pt(quad_gauss, lo_alpha_in) + lo_in_rows
         if not ls_converged:
           if _linesearch_accepts(lo_in, gtol_accept):
             ls_converged = True
+            # (grad_scale, as alpha after any accepted step below)
             alpha = lo_alpha_in
             improvement = -lo_in[0]
 
@@ -11920,7 +11944,7 @@ def solve_megakernel_onchip(
             hi_next = gauss_hi + result[:, 1]
             mid = gauss_mid + result[:, 2]
 
-            lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done = _linesearch_bracket_step(
+            lo, lo_alpha, hi, hi_alpha, alpha, improvement, ls_done, accepted = _linesearch_bracket_step(
               lo,
               lo_alpha,
               hi,
@@ -11965,6 +11989,10 @@ def solve_megakernel_onchip(
         ls_exhausted = 0
         if wp.abs(alpha) < noise_floor:
           ls_exhausted = 1
+        # alpha is read on only by the rescale of an unchanged search (an exhausted step rebuilds)
+        # and by the test for no step
+        if accepted:
+          alpha = grad_scale
 
       # ---- outputs (qfrc_constraint as in _qfrc_constraint_from_grad)
       if own:
@@ -12024,6 +12052,9 @@ def _solve_onchip(m: types.Model, d: types.Data, ctx: SolverContext | None):
       int(m.opt.warn_overflow),
       warmstart,
       run_qacc_smooth,
+      False,  # groups
+      False,  # sleep
+      d.qacc.device.arch,
     ),
     dim=d.nworld,
     inputs=[
@@ -12168,6 +12199,7 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
       ctx.improvement,
       ctx.alpha,
       ctx.ls_exhausted,
+      ctx.ls_remaining,
       ctx.grad,
       ctx.grad_dot,
       ctx.grad_scale,
@@ -12246,7 +12278,7 @@ def _solver_iteration(
         d.njmax,
         ctx.Jaref,
         ctx.ls_exhausted,
-        ctx.alpha,
+        ctx.ls_remaining,
         ctx.done,
       ],
       outputs=[
@@ -13288,7 +13320,7 @@ def _prox_outer_pass(
     wp.launch(
       _update_gradient_zero_grad_dot(False),
       dim=d.nworld,
-      inputs=[d.nefc, ctx.alpha, pctx.skip_mask],
+      inputs=[d.nefc, ctx.ls_remaining, pctx.skip_mask],
       outputs=[ctx.grad_dot, ctx.newton_decrement, ctx.grad_scale, ctx.search_unchanged],
     )
     wp.launch(
