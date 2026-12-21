@@ -969,9 +969,9 @@ def _replay_dynamics(step: SavedStep) -> Data:
   # Inertia and velocity depend on the poses, independently of contact detection
   # and row construction. Connect and weld constraints would also read cvel.
   mass = "M" in shared or (step.integration.free_block is not None and "crb" in shared)
+  motion = step.sensors is not None and step.sensors.motion
   velocity = "cvel" in shared or (
-    "cdof_dot" in shared
-    and (m.wrap_site_pair_adr.size or step.d_out.sensordata.requires_grad or not smooth_bwd.use_fused_rne(m, bc.model_info))
+    "cdof_dot" in shared and (m.wrap_site_pair_adr.size or motion or not smooth_bwd.use_fused_rne(m, bc.model_info))
   )
   stream = side_stream(d.qpos.device) if (mass or velocity) and not forward.needs_eq_com_vel(m) else None
   with wp.ScopedStream(stream):
@@ -1023,9 +1023,9 @@ def step_backward(step: SavedStep):
   m, bc = step.m, step.context
   d_in, d_out, d_bwd = step.d_in, step.d_out, step.d_bwd
   integration = step.integration
-  sensors = bc.model_info.sensors if m.nsensor and d_out.sensordata.grad is not None else None
-  if sensors is not None:
-    sensor_bwd.check_supported(m, sensors)
+  sensors = step.sensors
+  if sensors is None and m.nsensor and d_out.sensordata.grad is not None:
+    raise RuntimeError("Enable sensordata gradients before recording step.")
   io_bwd.prepare(m, d_bwd, bc, tiled_advance=_can_tile_advance(m, d_bwd, integration), sensors=sensors)
 
   compact = step.compact

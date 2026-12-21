@@ -89,11 +89,9 @@ def check_supported(m: Model, info: SensorInfo):
 def record_contacts(step: SavedStep, callbacks: dict):
   """Keep the exact signed, sorted IDs. Matching again can change which contact won."""
   m = step.m
-  if not m.nsensor or m.has_sensor_history or (m.opt.disableflags & (DisableBit.SENSOR | DisableBit.CONTACT)):
+  if step.sensors is None or not step.sensors.ncontact or (m.opt.disableflags & DisableBit.CONTACT):
     return
   stages = sum(a.size > 0 for a in (m.sensor_contact_pos_adr, m.sensor_contact_vel_adr, m.sensor_contact_acc_adr))
-  if not stages:
-    return
   step.matches.clear()
 
   def save(args):
@@ -565,7 +563,7 @@ def _contact_backward(step: SavedStep, d: Data):
 def sensor_backward(step: SavedStep, d: Data, *, contacts: bool):
   """Accumulate sensor gradients before integration consumes the acceleration seed."""
   bc = step.context
-  info = bc.model_info.sensors
+  info = step.sensors
   if info.motion:
     bc.adj_cvel.zero_()
     if bc.adj_cacc is not None:

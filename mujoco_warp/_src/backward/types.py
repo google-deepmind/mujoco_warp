@@ -594,6 +594,7 @@ class SavedStep:
     context: backward workspace shared by compatible steps
     integration: arrays used by the velocity update
     inactive: model parameters with gradients disabled when the step was recorded
+    sensors: sensor derivatives requested when the step was recorded
     in_buffers: input array bindings and byte ranges used to match a replayed step
     out_buffers: output array bindings and byte ranges used to match a step or integrator
     poses_used: whether to propagate gradients from the step's pose outputs
@@ -610,6 +611,7 @@ class SavedStep:
   context: BackwardContext
   integration: SavedIntegration
   inactive: tuple[wp.array, ...]
+  sensors: SensorInfo | None
   in_buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
   out_buffers: tuple[tuple[int, int, str, wp.array], ...] = dataclasses.field(init=False)
 

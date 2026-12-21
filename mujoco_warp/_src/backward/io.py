@@ -555,7 +555,7 @@ def _shared_workspace(
 
 def _save_sensor_inputs(step: SavedStep):
   """Keep sensor values that a later step would overwrite before the pullback."""
-  if not step.d_out.sensordata.requires_grad or not step.shared_fields:
+  if step.sensors is None or not step.shared_fields:
     return
   d, out, shared = step.d_bwd, step.d_out, step.shared_fields
   if "sensordata" in shared and d.sensordata is out.sensordata:
@@ -564,7 +564,7 @@ def _save_sensor_inputs(step: SavedStep):
     d.cacc = wp.clone(out.cacc, requires_grad=False)
   if not step.matches:
     return
-  if step.context.model_info.sensors.force and d.efc is out.efc and not shared.isdisjoint(("force", "state")):
+  if step.sensors.force and d.efc is out.efc and not shared.isdisjoint(("force", "state")):
     d.efc = dataclasses.replace(out.efc, force=wp.clone(out.efc.force), state=wp.clone(out.efc.state))
   if d.contact is out.contact and ("nacon" in shared or any(k.startswith("contact.") for k in shared)):
     # The recorded match list addresses this exact contact ordering. Repeating
@@ -592,6 +592,7 @@ def save_step_inputs(
     context=context,
     integration=SavedIntegration(qacc_step=d_out.qacc),
     inactive=tuple(a for a in parameters if not a.requires_grad),
+    sensors=info.sensors if m.nsensor and d_out.sensordata.requires_grad else None,
     shared_fields=shared_fields,
   )
 

@@ -160,31 +160,46 @@ class SensorTest(parameterized.TestCase):
             np.testing.assert_allclose(derivative, (losses[1] - losses[0]) / 2e-5, rtol=2e-4, atol=2e-5, err_msg=name)
 
   def test_state_only(self):
-    """A state-only tape on a sensor model needs no sensor cotangents."""
+    """A state-only tape skips sensor gradients and contact matches."""
     mjm, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
         <worldbody>
-          <body><joint type="slide"/><geom size=".1"/><site name="imu"/></body>
+          <geom type="plane" size="1 1 .01" gap=".01"/>
+          <body pos="0 0 .105">
+            <joint type="slide"/>
+            <geom size=".1"/>
+            <site name="imu"/>
+          </body>
         </worldbody>
-        <sensor><accelerometer site="imu"/><gyro site="imu"/></sensor>
+        <sensor>
+          <accelerometer site="imu"/>
+          <gyro site="imu"/>
+          <contact data="dist" reduce="mindist"/>
+        </sensor>
       </mujoco>
       """,
-      nconmax=0,
+      nconmax=1,
       njmax=0,
     )
     d.qvel.fill_(0.3)
-    out = mjw.make_data(mjm, nconmax=0, njmax=0)
+    out = mjw.make_data(mjm, nconmax=1, njmax=0)
     out.qvel.fill_(wp.inf)
+    out.sensordata.fill_(wp.inf)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
     tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
     step = next(diff.recorded_states(tape))[1]
+    np.testing.assert_allclose(out.sensordata.numpy()[0, -1], 0.005, atol=1e-6)
+    self.assertEmpty(step.matches)
     self.assertIsNone(step.context.adj_cacc)
     self.assertIsNone(step.context.adj_subtree_angmom)
     self.assertIsNone(step.context.adj_contact_force)
     self.assertIsNone(out.sensordata.grad)
     np.testing.assert_allclose(d.qvel.grad.numpy(), 1.0, atol=1e-6)
+    tape.zero()
+    with self.assertRaisesRegex(RuntimeError, "sensordata gradients before recording"):
+      tape.backward(grads={out.sensordata: wp.ones_like(out.sensordata)})
 
   @parameterized.parameters(1, 2)
   def test_replay_reselects_contact(self, nworld):
@@ -276,6 +291,10 @@ class SensorTest(parameterized.TestCase):
         mjw.step(m, d, a)
         mjw.step(m, a, b)
         mjw.step(m, b, c)
+      last, middle, first = (s for _, s in diff.recorded_states(tape))
+      self.assertNotEmpty(first.matches)
+      self.assertEmpty(middle.matches)
+      self.assertEmpty(last.matches)
       grads = {a.sensordata: wp.array(seed), c.qvel: wp.ones_like(c.qvel)}
 
       def backward():
