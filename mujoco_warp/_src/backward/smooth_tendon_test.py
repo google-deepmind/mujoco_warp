@@ -28,6 +28,100 @@ from mujoco_warp._src.backward.types import BackwardFields
 
 
 class TendonTest(parameterized.TestCase):
+  def test_deterministic_atomics(self):
+    """Shared joint, site and broadcast parameter gradients repeat across graph launches."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("Requires concurrent floating-point atomics.")
+    nworld = 1024
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="implicitfast"/>
+        <worldbody>
+          <site name="anchor" pos=".3 .4 0"/>
+          <site name="end" pos="-.2 .5 .1"/>
+          <body>
+            <joint name="hinge" axis="1 0 0" armature=".1"/>
+            <geom size=".1" mass="1"/>
+            <body pos=".1 .4 .2">
+              <joint armature=".15"/>
+              <geom size=".05" mass=".7"/>
+              <site name="tip" pos=".3 .1 .05"/>
+            </body>
+          </body>
+        </worldbody>
+        <tendon>
+          <fixed stiffness="3" damping=".1">
+            <joint joint="hinge" coef="1"/>
+          </fixed>
+          <fixed stiffness="5" damping=".2">
+            <joint joint="hinge" coef="-.5"/>
+          </fixed>
+          <spatial stiffness="7" damping=".4" armature=".1">
+            <site site="anchor"/>
+            <site site="tip"/>
+            <site site="end"/>
+          </spatial>
+          <spatial stiffness="2" damping=".1" armature=".05">
+            <site site="anchor"/>
+            <site site="tip"/>
+          </spatial>
+          <spatial stiffness="1" damping=".3" armature=".02">
+            <site site="end"/>
+            <site site="tip"/>
+          </spatial>
+        </tendon>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    out = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0)
+    m.opt.deterministic = mjw.DeterminismType.ALL
+    params = (m.tendon_stiffness, m.tendon_damping, m.tendon_stiffnesspoly, m.tendon_dampingpoly, m.tendon_lengthspring)
+    for param in params:
+      param.requires_grad = True
+    rng = np.random.default_rng(42)
+    qpos = rng.uniform(-0.4, 0.4, d.qpos.shape).astype(np.float32)
+    d.qpos.assign(qpos)
+    d.qvel.assign(rng.normal(size=d.qvel.shape).astype(np.float32))
+    seed = wp.array(rng.normal(size=d.qvel.shape).astype(np.float32))
+
+    def run():
+      with wp.Tape() as tape:
+        mjw.step(m, d, out)
+      tape.zero()
+      tape.backward(grads={out.qvel: seed})
+
+    run()
+    with wp.ScopedCapture() as capture:
+      run()
+    arrays = (out.qvel, d.qpos.grad, d.qvel.grad, *(p.grad for p in params))
+    wp.capture_launch(capture.graph)
+    expected = [a.numpy().copy() for a in arrays]
+    for value in expected:
+      self.assertTrue(np.isfinite(value).all())
+      self.assertGreater(np.linalg.norm(value), 0.0)
+    velocity, bar = d.qvel.numpy()[0], seed.numpy()[0]
+
+    def loss(x):
+      mujoco.mj_resetData(mjm, mjd)
+      mjd.qpos[:] = x
+      mjd.qvel[:] = velocity
+      mujoco.mj_step(mjm, mjd)
+      return mjd.qvel @ bar
+
+    q = qpos[0].astype(float)
+    grad = [(loss(q + h) - loss(q - h)) / 2e-6 for h in 1e-6 * np.eye(m.nq)]
+    np.testing.assert_allclose(expected[1][0], grad, rtol=1e-4, atol=1e-6)
+    for _ in range(3):
+      for a in arrays:
+        a.fill_(wp.inf)
+      wp.capture_launch(capture.graph)
+      for a, value in zip(arrays, expected):
+        np.testing.assert_array_equal(a.numpy(), value)
+
   @parameterized.product(nworld=(1, 2), integrator=("Euler", "implicitfast"))
   def test_cable(self, nworld, integrator):
     """Check both tension branches, slack, and the damping derivative at zero."""

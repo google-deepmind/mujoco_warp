@@ -27,6 +27,7 @@ from mujoco_warp._src.backward.types import BackwardContext
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Data
+from mujoco_warp._src.types import DeterminismType
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import IntegratorType
 from mujoco_warp._src.types import Model
@@ -34,7 +35,6 @@ from mujoco_warp._src.types import TendonType
 from mujoco_warp._src.types import WrapType
 from mujoco_warp._src.warp_util import cache_kernel
 
-# Tendon gradients from multiple paths accumulate with unordered atomics.
 wp.set_module_options({"enable_backward": True})
 
 
@@ -197,32 +197,46 @@ def _point_vjp(
   wp.atomic_add(adj_quat_out, worldid, body, smooth_bwd.mocap_quat_vjp(xiquat_in[worldid, body], moment))
 
 
-@wp.kernel(enable_backward=False)
-def _fixed_vjp(
-  # Model:
-  jnt_qposadr: wp.array[int],
-  wrap_objid: wp.array[int],
-  wrap_prm: wp.array2d[float],
-  tendon_jnt_adr: wp.array[int],
-  wrap_jnt_adr: wp.array[int],
-  # In:
-  length_bar: wp.array2d[float],
-  # Out:
-  res_qpos_out: wp.array2d[float],
-):
-  worldid, element = wp.tid()
-  wrap = wrap_jnt_adr[element]
-  wp.atomic_add(
-    res_qpos_out,
-    worldid,
-    jnt_qposadr[wrap_objid[wrap]],
-    wrap_prm[worldid % wrap_prm.shape[0], wrap] * length_bar[worldid, tendon_jnt_adr[element]],
-  )  # kernel_analyzer: ignore[atomic]
+@cache_kernel
+def _fixed_vjp(deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    jnt_qposadr: wp.array[int],
+    wrap_objid: wp.array[int],
+    wrap_prm: wp.array2d[float],
+    tendon_jnt_adr: wp.array[int],
+    wrap_jnt_adr: wp.array[int],
+    # In:
+    length_bar: wp.array2d[float],
+    # Out:
+    res_qpos_out: wp.array2d[float],
+  ):
+    worldid, element = wp.tid()
+    wrap = wrap_jnt_adr[element]
+    wp.atomic_add(
+      res_qpos_out,
+      worldid,
+      jnt_qposadr[wrap_objid[wrap]],
+      wrap_prm[worldid % wrap_prm.shape[0], wrap] * length_bar[worldid, tendon_jnt_adr[element]],
+    )
+
+  return kernel
 
 
 @cache_kernel
-def _spatial_vjp(wrapped: bool):
-  @wp.kernel(module="unique", enable_backward=False)
+def _spatial_vjp(wrapped: bool, max_ten_J_rownnz: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    # A wrapped path can visit two segments and up to four attachment points.
+    module_options["deterministic_max_records"] = (2 if wrapped else 1) * max(2, max_ten_J_rownnz)
+
+  @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
     body_rootid: wp.array[int],
@@ -305,7 +319,7 @@ def _spatial_vjp(wrapped: bool):
         scale,
         adj_com_out,
         adj_cdof_out,
-      )  # kernel_analyzer: ignore[atomic]
+      )
     else:
       bodyg = geom_bodyid[geom]
       # At external tangencies the total length is stationary with respect to
@@ -332,7 +346,7 @@ def _spatial_vjp(wrapped: bool):
         scale,
         adj_com_out,
         adj_cdof_out,
-      )  # kernel_analyzer: ignore[atomic]
+      )
       gc1, gb = _segment_vjp(
         body_rootid,
         dof_bodyid,
@@ -352,7 +366,7 @@ def _spatial_vjp(wrapped: bool):
         scale,
         adj_com_out,
         adj_cdof_out,
-      )  # kernel_analyzer: ignore[atomic]
+      )
       grads = wp.grad(_wrap_contract)(a, b, pos, quat, radius, wrap_type[adr], side, scale * point_seed, gc0, gc1)
       ga += grads[0]
       gb += grads[1]
@@ -375,17 +389,11 @@ def _spatial_vjp(wrapped: bool):
         torque,
         adj_pos_out,
         adj_quat_out,
-      )  # kernel_analyzer: ignore[atomic]
+      )
       if sideid >= 0:
-        _point_vjp(
-          xipos_in, xiquat_in, worldid, site_bodyid[sideid], side, grads[6], wp.vec3(), adj_pos_out, adj_quat_out
-        )  # kernel_analyzer: ignore[atomic]
-    _point_vjp(
-      xipos_in, xiquat_in, worldid, body0, a, ga, wp.vec3(), adj_pos_out, adj_quat_out
-    )  # kernel_analyzer: ignore[atomic]
-    _point_vjp(
-      xipos_in, xiquat_in, worldid, body1, b, gb, wp.vec3(), adj_pos_out, adj_quat_out
-    )  # kernel_analyzer: ignore[atomic]
+        _point_vjp(xipos_in, xiquat_in, worldid, site_bodyid[sideid], side, grads[6], wp.vec3(), adj_pos_out, adj_quat_out)
+    _point_vjp(xipos_in, xiquat_in, worldid, body0, a, ga, wp.vec3(), adj_pos_out, adj_quat_out)
+    _point_vjp(xipos_in, xiquat_in, worldid, body1, b, gb, wp.vec3(), adj_pos_out, adj_quat_out)
 
   return kernel
 
@@ -452,88 +460,96 @@ def _armature_contract(
   lam: wp.array2d[float],
   y: wp.array2d[float],
   delta: wp.array2d[float],
+  stride: int,
   # Out:
   phi_out: wp.array2d[float],
 ):
   """Contract the spatial tendon's inertia and bias with the step adjoint."""
-  w, t = wp.tid()
-  if tendon_type[t] == TendonType.FIXED:
-    return
-  armature = util_misc.tendon_armature_total(
-    tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, w, t
-  )
-  if armature == 0.0:
-    return
-  start = ten_J_rowadr[t]
-  end = start + ten_J_rownnz[t]
-  # Contract lam.T dM qacc - y.T dM (qacc - qacc_step) on the stored mass layout.
-  mass = float(0.0)
-  for k in range(start, end):
-    i = ten_J_colind[k]
-    ji = ten_J_in[w, k]
-    for l in range(start, end):
-      j = ten_J_colind[l]
-      if M_elemid[wp.max(i, j), wp.min(i, j)] >= 0:
-        mass += ji * ten_J_in[w, l] * (lam[w, i] * qacc_in[w, j] - y[w, i] * delta[w, j])
-
-  # Like smooth._tendon_dot, stop at the first wrap. Traverse the sparse row
-  # directly so Warp can reverse the chain without replaying a mutable cursor.
-  first = tendon_adr[t]
-  last = first + tendon_num[t]
-  geom = tendon_geom_wrapadr[t]
-  if geom < wrap_geom_adr.shape[0]:
-    last = wp.min(last, wrap_geom_adr[geom])
-  jlam = _tendon_projection(ten_J_colind, ten_J_in, w, start, end, lam)
-  bias = float(0.0)
-  for adr in range(first, last - 1):
-    if wrap_type[adr] != WrapType.SITE or wrap_type[adr + 1] != WrapType.SITE:
+  w, lane = wp.tid()
+  for t in range(lane, tendon_type.shape[0], stride):
+    if tendon_type[t] == TendonType.FIXED:
       continue
-    s0, s1 = wrap_objid[adr], wrap_objid[adr + 1]
-    b0, b1 = site_bodyid[s0], site_bodyid[s1]
-    if b0 == b1:
+    armature = util_misc.tendon_armature_total(
+      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, w, t
+    )
+    if armature == 0.0:
       continue
-    a, b = site_xpos_in[w, s0], site_xpos_in[w, s1]
-    r0 = a - subtree_com_in[w, body_rootid[b0]]
-    r1 = b - subtree_com_in[w, body_rootid[b1]]
-    v0, v1 = cvel_in[w, b0], cvel_in[w, b1]
-    va, vb, direction, rate = smooth.tendon_segment_motion(b - a, r0, r1, v0, v1)
-    pulley = wrap_pulley_adr[adr]
-    scale = float(1.0)
-    if pulley >= 0:
-      scale = math.safe_div(1.0, wrap_prm[w % wrap_prm.shape[0], pulley])
+    start = ten_J_rowadr[t]
+    end = start + ten_J_rownnz[t]
+    # Contract lam.T dM qacc - y.T dM (qacc - qacc_step) on the stored mass layout.
+    mass = float(0.0)
     for k in range(start, end):
       i = ten_J_colind[k]
-      side = body_isdofancestor[b1, i] - body_isdofancestor[b0, i]
-      if side:
-        r, v = wp.where(side > 0, r1, r0), wp.where(side > 0, vb, va)
-        Jdot = smooth.tendon_jac_dot(
-          jnt_type, jnt_dofadr, dof_jntid, cdof_in, cvel_in, cdof_dot_in, w, dof_bodyid[i], i, r, v, direction, rate
-        )
-        bias += jlam * float(side) * scale * qvel_in[w, i] * Jdot
-  phi_out[w, t] = armature * (mass + bias)
+      ji = ten_J_in[w, k]
+      for l in range(start, end):
+        j = ten_J_colind[l]
+        if M_elemid[wp.max(i, j), wp.min(i, j)] >= 0:
+          mass += ji * ten_J_in[w, l] * (lam[w, i] * qacc_in[w, j] - y[w, i] * delta[w, j])
+
+    # Like smooth._tendon_dot, stop at the first wrap. Traverse the sparse row
+    # directly so Warp can reverse the chain without replaying a mutable cursor.
+    first = tendon_adr[t]
+    last = first + tendon_num[t]
+    geom = tendon_geom_wrapadr[t]
+    if geom < wrap_geom_adr.shape[0]:
+      last = wp.min(last, wrap_geom_adr[geom])
+    jlam = _tendon_projection(ten_J_colind, ten_J_in, w, start, end, lam)
+    bias = float(0.0)
+    for adr in range(first, last - 1):
+      if wrap_type[adr] != WrapType.SITE or wrap_type[adr + 1] != WrapType.SITE:
+        continue
+      s0, s1 = wrap_objid[adr], wrap_objid[adr + 1]
+      b0, b1 = site_bodyid[s0], site_bodyid[s1]
+      if b0 == b1:
+        continue
+      a, b = site_xpos_in[w, s0], site_xpos_in[w, s1]
+      r0 = a - subtree_com_in[w, body_rootid[b0]]
+      r1 = b - subtree_com_in[w, body_rootid[b1]]
+      v0, v1 = cvel_in[w, b0], cvel_in[w, b1]
+      va, vb, direction, rate = smooth.tendon_segment_motion(b - a, r0, r1, v0, v1)
+      pulley = wrap_pulley_adr[adr]
+      scale = float(1.0)
+      if pulley >= 0:
+        scale = math.safe_div(1.0, wrap_prm[w % wrap_prm.shape[0], pulley])
+      for k in range(start, end):
+        i = ten_J_colind[k]
+        side = body_isdofancestor[b1, i] - body_isdofancestor[b0, i]
+        if side:
+          r, v = wp.where(side > 0, r1, r0), wp.where(side > 0, vb, va)
+          Jdot = smooth.tendon_jac_dot(
+            jnt_type, jnt_dofadr, dof_jntid, cdof_in, cvel_in, cdof_dot_in, w, dof_bodyid[i], i, r, v, direction, rate
+          )
+          bias += jlam * float(side) * scale * qvel_in[w, i] * Jdot
+    phi_out[w, t] = armature * (mass + bias)
 
 
-@wp.kernel(enable_backward=False)
-def _armature_sites(
-  # Model:
-  site_bodyid: wp.array[int],
-  # Data in:
-  xipos_in: wp.array2d[wp.vec3],
-  xiquat_in: wp.array2d[wp.quat],
-  site_xpos_in: wp.array2d[wp.vec3],
-  # In:
-  site_bar: wp.array2d[wp.vec3],
-  # Out:
-  adj_pos_out: wp.array2d[wp.vec3],
-  adj_quat_out: wp.array2d[wp.quat],
-):
-  w, site = wp.tid()
-  bar = site_bar[w, site]
-  if bar == wp.vec3():
-    return
-  _point_vjp(
-    xipos_in, xiquat_in, w, site_bodyid[site], site_xpos_in[w, site], bar, wp.vec3(), adj_pos_out, adj_quat_out
-  )  # kernel_analyzer: ignore[atomic]
+@cache_kernel
+def _armature_sites(deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    site_bodyid: wp.array[int],
+    # Data in:
+    xipos_in: wp.array2d[wp.vec3],
+    xiquat_in: wp.array2d[wp.quat],
+    site_xpos_in: wp.array2d[wp.vec3],
+    # In:
+    site_bar: wp.array2d[wp.vec3],
+    # Out:
+    adj_pos_out: wp.array2d[wp.vec3],
+    adj_quat_out: wp.array2d[wp.quat],
+  ):
+    w, site = wp.tid()
+    bar = site_bar[w, site]
+    if bar == wp.vec3():
+      return
+    _point_vjp(xipos_in, xiquat_in, w, site_bodyid[site], site_xpos_in[w, site], bar, wp.vec3(), adj_pos_out, adj_quat_out)
+
+  return kernel
 
 
 def _armature_backward(m: Model, d: Data, bc: BackwardContext):
@@ -541,6 +557,10 @@ def _armature_backward(m: Model, d: Data, bc: BackwardContext):
   bc.adj_cdof_dot.zero_()
   bc.adj_site_xpos.zero_()
   bc.armature_seed.fill_(1.0)
+  # Warp's generated reverse scatters into shared site and DOF gradients.
+  # Give each world one writer when the reduction order must be fixed.
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
+  stride = 1 if det_atomics else m.ntendon
   pairs = [
     (field, None)
     for field in (
@@ -584,11 +604,12 @@ def _armature_backward(m: Model, d: Data, bc: BackwardContext):
     (bc.lam, None),
     (bc.adj_efc_Ma, None),
     (bc.qacc_delta, None),
+    (stride, None),
   ]
 
-  util_bwd.launch_vjp(_armature_contract, d.ten_length.shape, pairs, [bc.armature_cost], [bc.armature_seed])
+  util_bwd.launch_vjp(_armature_contract, (d.nworld, stride), pairs, [bc.armature_cost], [bc.armature_seed])
   wp.launch(
-    _armature_sites,
+    _armature_sites(det_atomics),
     dim=d.site_xpos.shape,
     inputs=[m.site_bodyid, d.xipos, d.xiquat, d.site_xpos, bc.adj_site_xpos],
     outputs=[bc.adj_xipos, bc.adj_xiquat],
@@ -614,8 +635,9 @@ def kinematics_vjp(
   if jacobian_bar is None:
     jacobian_bar = bc.res_ten_J
     jacobian_bar.zero_()
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
-    _fixed_vjp,
+    _fixed_vjp(det_atomics),
     (d.nworld, m.wrap_jnt_adr.size),
     inputs=[
       m.jnt_qposadr,
@@ -640,7 +662,7 @@ def kinematics_vjp(
     (True, m.tendon_geom_adr, m.wrap_geom_adr),
   ):
     wp.launch(
-      _spatial_vjp(wrapped),
+      _spatial_vjp(wrapped, m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
       (d.nworld, wrap_adr.size),
       inputs=[
         m.body_rootid,
@@ -706,168 +728,177 @@ def _passive_contract(
   return force_bar * force - slope_bar * dTdv
 
 
-@wp.kernel(enable_backward=False)
-def _passive_vjp(
-  # Model:
-  opt_timestep: wp.array[float],
-  opt_disableflags: int,
-  dof_bodyid: wp.array[int],
-  dof_parentid: wp.array[int],
-  tendon_type: wp.array[int],
-  tendon_actuatorid: wp.array[int],
-  ten_J_rownnz: wp.array[int],
-  ten_J_rowadr: wp.array[int],
-  ten_J_colind: wp.array[int],
-  tendon_stiffness: wp.array2d[float],
-  tendon_stiffnesspoly: wp.array2d[wp.vec2],
-  tendon_damping: wp.array2d[float],
-  tendon_dampingpoly: wp.array2d[wp.vec2],
-  tendon_armature: wp.array2d[float],
-  tendon_lengthspring: wp.array2d[wp.vec2],
-  actuator_trntype: wp.array[int],
-  actuator_trnid: wp.array[wp.vec2i],
-  actuator_damping: wp.array2d[float],
-  actuator_dampingpoly: wp.array2d[wp.vec2],
-  actuator_armature: wp.array2d[float],
-  actuator_gear: wp.array2d[wp.spatial_vector],
-  body_is_free: wp.array[bool],
-  M_elemid: wp.array2d[int],
-  # Data in:
-  qvel_in: wp.array2d[float],
-  ten_J_in: wp.array2d[float],
-  ten_length_in: wp.array2d[float],
-  ten_velocity_in: wp.array2d[float],
-  # In:
-  lam: wp.array2d[float],
-  acceleration: wp.array2d[float],
-  y: wp.array2d[float],
-  implicitfast: bool,
-  # Out:
-  res_length_out: wp.array2d[float],
-  res_J_out: wp.array2d[float],
-  adj_qvel_out: wp.array2d[float],
-  stiffness_grad_out: wp.array2d[float],
-  spoly_grad_out: wp.array2d[wp.vec2],
-  damping_grad_out: wp.array2d[float],
-  dpoly_grad_out: wp.array2d[wp.vec2],
-  spring_grad_out: wp.array2d[wp.vec2],
-  has_armature_out: wp.array[int],
-):
-  w, tendon = wp.tid()
-  if has_armature_out and tendon_type[tendon] == TendonType.SPATIAL:
-    armature = util_misc.tendon_armature_total(
-      tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, w, tendon
+@cache_kernel
+def _passive_vjp(max_ten_J_rownnz: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_ten_J_rownnz
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableflags: int,
+    dof_bodyid: wp.array[int],
+    dof_parentid: wp.array[int],
+    tendon_type: wp.array[int],
+    tendon_actuatorid: wp.array[int],
+    ten_J_rownnz: wp.array[int],
+    ten_J_rowadr: wp.array[int],
+    ten_J_colind: wp.array[int],
+    tendon_stiffness: wp.array2d[float],
+    tendon_stiffnesspoly: wp.array2d[wp.vec2],
+    tendon_damping: wp.array2d[float],
+    tendon_dampingpoly: wp.array2d[wp.vec2],
+    tendon_armature: wp.array2d[float],
+    tendon_lengthspring: wp.array2d[wp.vec2],
+    actuator_trntype: wp.array[int],
+    actuator_trnid: wp.array[wp.vec2i],
+    actuator_damping: wp.array2d[float],
+    actuator_dampingpoly: wp.array2d[wp.vec2],
+    actuator_armature: wp.array2d[float],
+    actuator_gear: wp.array2d[wp.spatial_vector],
+    body_is_free: wp.array[bool],
+    M_elemid: wp.array2d[int],
+    # Data in:
+    qvel_in: wp.array2d[float],
+    ten_J_in: wp.array2d[float],
+    ten_length_in: wp.array2d[float],
+    ten_velocity_in: wp.array2d[float],
+    # In:
+    lam: wp.array2d[float],
+    acceleration: wp.array2d[float],
+    y: wp.array2d[float],
+    implicitfast: bool,
+    # Out:
+    res_length_out: wp.array2d[float],
+    res_J_out: wp.array2d[float],
+    adj_qvel_out: wp.array2d[float],
+    stiffness_grad_out: wp.array2d[float],
+    spoly_grad_out: wp.array2d[wp.vec2],
+    damping_grad_out: wp.array2d[float],
+    dpoly_grad_out: wp.array2d[wp.vec2],
+    spring_grad_out: wp.array2d[wp.vec2],
+    has_armature_out: wp.array[int],
+  ):
+    w, tendon = wp.tid()
+    if has_armature_out and tendon_type[tendon] == TendonType.SPATIAL:
+      armature = util_misc.tendon_armature_total(
+        tendon_actuatorid, tendon_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear, w, tendon
+      )
+      if armature != 0.0:
+        has_armature_out[0] = 1
+    stiffness = tendon_stiffness[w % tendon_stiffness.shape[0], tendon]
+    spoly = tendon_stiffnesspoly[w % tendon_stiffnesspoly.shape[0], tendon]
+    damping, dpoly = util_misc.tendon_damping_total(
+      tendon_actuatorid,
+      tendon_damping,
+      tendon_dampingpoly,
+      actuator_trntype,
+      actuator_trnid,
+      actuator_damping,
+      actuator_dampingpoly,
+      actuator_gear,
+      w,
+      tendon,
     )
-    if armature != 0.0:
-      has_armature_out[0] = 1
-  stiffness = tendon_stiffness[w % tendon_stiffness.shape[0], tendon]
-  spoly = tendon_stiffnesspoly[w % tendon_stiffnesspoly.shape[0], tendon]
-  damping, dpoly = util_misc.tendon_damping_total(
-    tendon_actuatorid,
-    tendon_damping,
-    tendon_dampingpoly,
-    actuator_trntype,
-    actuator_trnid,
-    actuator_damping,
-    actuator_dampingpoly,
-    actuator_gear,
-    w,
-    tendon,
-  )
-  spring_active = stiffness != 0.0 or spoly[0] != 0.0 or spoly[1] != 0.0
-  damper_active = damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0
-  # Zero coefficients can still have nonzero parameter derivatives. Skip a force only
-  # when both its value and every requested parameter derivative are absent.
-  if stiffness_grad_out or spoly_grad_out or spring_grad_out:
-    spring_active = True
-  if damping_grad_out or dpoly_grad_out:
-    damper_active = True
-  spring_active = spring_active and not (opt_disableflags & DisableBit.SPRING)
-  damper_active = damper_active and not (opt_disableflags & DisableBit.DAMPER)
-  if not (spring_active or damper_active):
-    return
-  start = ten_J_rowadr[tendon]
-  count = ten_J_rownnz[tendon]
-  dt = opt_timestep[w % opt_timestep.shape[0]]
-  matrix_active = implicitfast and damper_active
-  # Sorted columns all on one ancestor chain form a complete mass-matrix block:
-  # y^T (J^T J) a = (J y) (J a). Branched tendons retain the masked contraction.
-  last_dof = ten_J_colind[start + count - 1] if count else 0
-  complete_chain = bool(True)
-  moment_y, moment_acceleration = float(0.0), float(0.0)
-  force_bar, slope_bar = float(0.0), float(0.0)
-  for k in range(start, start + count):
-    i = ten_J_colind[k]
-    Ji = ten_J_in[w, k]
-    force_bar += Ji * lam[w, i]
-    if matrix_active:
-      complete_chain = complete_chain and util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
-      moment_y += Ji * y[w, i]
-      moment_acceleration += Ji * acceleration[w, i]
-  if matrix_active and not complete_chain:
-    matrix_active = derivative.is_single_chain(dof_parentid, ten_J_colind, start, count)
-  if matrix_active and complete_chain:
-    slope_bar = dt * moment_y * moment_acceleration
-  elif matrix_active:
-    # The forward solve includes full tendon couplings within standalone free-body blocks.
+    spring_active = stiffness != 0.0 or spoly[0] != 0.0 or spoly[1] != 0.0
+    damper_active = damping != 0.0 or dpoly[0] != 0.0 or dpoly[1] != 0.0
+    # Zero coefficients can still have nonzero parameter derivatives. Skip a force only
+    # when both its value and every requested parameter derivative are absent.
+    if stiffness_grad_out or spoly_grad_out or spring_grad_out:
+      spring_active = True
+    if damping_grad_out or dpoly_grad_out:
+      damper_active = True
+    spring_active = spring_active and not (opt_disableflags & DisableBit.SPRING)
+    damper_active = damper_active and not (opt_disableflags & DisableBit.DAMPER)
+    if not (spring_active or damper_active):
+      return
+    start = ten_J_rowadr[tendon]
+    count = ten_J_rownnz[tendon]
+    dt = opt_timestep[w % opt_timestep.shape[0]]
+    matrix_active = implicitfast and damper_active
+    # Sorted columns all on one ancestor chain form a complete mass-matrix block:
+    # y^T (J^T J) a = (J y) (J a). Branched tendons retain the masked contraction.
+    last_dof = ten_J_colind[start + count - 1] if count else 0
+    complete_chain = bool(True)
+    moment_y, moment_acceleration = float(0.0), float(0.0)
+    force_bar, slope_bar = float(0.0), float(0.0)
     for k in range(start, start + count):
       i = ten_J_colind[k]
-      weighted_moment = dt * y[w, i] * ten_J_in[w, k]
-      for l in range(start, start + count):
-        j = ten_J_colind[l]
-        if util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
-          slope_bar += weighted_moment * ten_J_in[w, l] * acceleration[w, j]
-  (
-    length_grad,
-    velocity_grad,
-    stiffness_grad,
-    spoly_grad,
-    damping_grad,
-    dpoly_grad,
-    spring_grad,
-    _kind,
-    _flags,
-    force,
-    force_velocity,
-  ) = wp.grad(_passive_contract)(
-    ten_length_in[w, tendon],
-    ten_velocity_in[w, tendon],
-    stiffness,
-    spoly,
-    damping,
-    dpoly,
-    tendon_lengthspring[w % tendon_lengthspring.shape[0], tendon],
-    tendon_type[tendon],
-    opt_disableflags,
-    force_bar,
-    slope_bar,
-  )
-  res_length_out[w, tendon] -= length_grad
-  matrix_scale = dt * force_velocity
-  for k in range(start, start + count):
-    i = ten_J_colind[k]
-    Ji = ten_J_in[w, k]
-    moment_bar = force * lam[w, i] + velocity_grad * qvel_in[w, i]
+      Ji = ten_J_in[w, k]
+      force_bar += Ji * lam[w, i]
+      if matrix_active:
+        complete_chain = complete_chain and util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, last_dof, i)
+        moment_y += Ji * y[w, i]
+        moment_acceleration += Ji * acceleration[w, i]
+    if matrix_active and not complete_chain:
+      matrix_active = derivative.is_single_chain(dof_parentid, ten_J_colind, start, count)
     if matrix_active and complete_chain:
-      moment_bar += matrix_scale * (y[w, i] * moment_acceleration + acceleration[w, i] * moment_y)
+      slope_bar = dt * moment_y * moment_acceleration
     elif matrix_active:
-      y_i, acceleration_i = y[w, i], acceleration[w, i]
-      for l in range(start, start + count):
-        j = ten_J_colind[l]
-        if util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
-          moment_bar += matrix_scale * ten_J_in[w, l] * (y_i * acceleration[w, j] + y[w, j] * acceleration_i)
-    res_J_out[w, k] -= moment_bar
-    wp.atomic_add(adj_qvel_out, w, i, velocity_grad * Ji)  # kernel_analyzer: ignore[atomic]
-  if stiffness_grad_out:
-    wp.atomic_add(stiffness_grad_out, w % tendon_stiffness.shape[0], tendon, stiffness_grad)  # kernel_analyzer: ignore[atomic]
-  if spoly_grad_out:
-    wp.atomic_add(spoly_grad_out, w % tendon_stiffnesspoly.shape[0], tendon, spoly_grad)  # kernel_analyzer: ignore[atomic]
-  if damping_grad_out:
-    wp.atomic_add(damping_grad_out, w % tendon_damping.shape[0], tendon, damping_grad)  # kernel_analyzer: ignore[atomic]
-  if dpoly_grad_out:
-    wp.atomic_add(dpoly_grad_out, w % tendon_dampingpoly.shape[0], tendon, dpoly_grad)  # kernel_analyzer: ignore[atomic]
-  if spring_grad_out:
-    wp.atomic_add(spring_grad_out, w % tendon_lengthspring.shape[0], tendon, spring_grad)  # kernel_analyzer: ignore[atomic]
+      # The forward solve includes full tendon couplings within standalone free-body blocks.
+      for k in range(start, start + count):
+        i = ten_J_colind[k]
+        weighted_moment = dt * y[w, i] * ten_J_in[w, k]
+        for l in range(start, start + count):
+          j = ten_J_colind[l]
+          if util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
+            slope_bar += weighted_moment * ten_J_in[w, l] * acceleration[w, j]
+    (
+      length_grad,
+      velocity_grad,
+      stiffness_grad,
+      spoly_grad,
+      damping_grad,
+      dpoly_grad,
+      spring_grad,
+      _kind,
+      _flags,
+      force,
+      force_velocity,
+    ) = wp.grad(_passive_contract)(
+      ten_length_in[w, tendon],
+      ten_velocity_in[w, tendon],
+      stiffness,
+      spoly,
+      damping,
+      dpoly,
+      tendon_lengthspring[w % tendon_lengthspring.shape[0], tendon],
+      tendon_type[tendon],
+      opt_disableflags,
+      force_bar,
+      slope_bar,
+    )
+    res_length_out[w, tendon] -= length_grad
+    matrix_scale = dt * force_velocity
+    for k in range(start, start + count):
+      i = ten_J_colind[k]
+      Ji = ten_J_in[w, k]
+      moment_bar = force * lam[w, i] + velocity_grad * qvel_in[w, i]
+      if matrix_active and complete_chain:
+        moment_bar += matrix_scale * (y[w, i] * moment_acceleration + acceleration[w, i] * moment_y)
+      elif matrix_active:
+        y_i, acceleration_i = y[w, i], acceleration[w, i]
+        for l in range(start, start + count):
+          j = ten_J_colind[l]
+          if util_bwd.implicit_pair(dof_bodyid, body_is_free, M_elemid, i, j):
+            moment_bar += matrix_scale * ten_J_in[w, l] * (y_i * acceleration[w, j] + y[w, j] * acceleration_i)
+      res_J_out[w, k] -= moment_bar
+      wp.atomic_add(adj_qvel_out, w, i, velocity_grad * Ji)
+    if stiffness_grad_out:
+      wp.atomic_add(stiffness_grad_out, w % tendon_stiffness.shape[0], tendon, stiffness_grad)
+    if spoly_grad_out:
+      wp.atomic_add(spoly_grad_out, w % tendon_stiffnesspoly.shape[0], tendon, spoly_grad)
+    if damping_grad_out:
+      wp.atomic_add(damping_grad_out, w % tendon_damping.shape[0], tendon, damping_grad)
+    if dpoly_grad_out:
+      wp.atomic_add(dpoly_grad_out, w % tendon_dampingpoly.shape[0], tendon, dpoly_grad)
+    if spring_grad_out:
+      wp.atomic_add(spring_grad_out, w % tendon_lengthspring.shape[0], tendon, spring_grad)
+
+  return kernel
 
 
 def tendon_backward(m: Model, d: Data, qacc_step: wp.array, bc: BackwardContext):
@@ -878,8 +909,9 @@ def tendon_backward(m: Model, d: Data, qacc_step: wp.array, bc: BackwardContext)
   has_armature = bc.has_armature if m.opt.graph_conditional and d.qpos.device.is_capturing else None
   if has_armature is not None:
     has_armature.zero_()
+  det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
-    _passive_vjp,
+    _passive_vjp(m.max_ten_J_rownnz if det_atomics else 0, det_atomics),
     (d.nworld, m.ntendon),
     inputs=[
       m.opt.timestep,
