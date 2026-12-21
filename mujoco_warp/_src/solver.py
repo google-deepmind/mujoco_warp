@@ -10482,7 +10482,7 @@ asm volatile("cp.async.wait_group 0;\\n" ::: "memory");
 def _copies_wait(): ...
 
 
-# The on-chip tier of the megakernel: worlds of at most a Hessian tile of dofs. A block solves a
+# The on-chip tier of the megakernel: worlds of at most _ONCHIP_MAX_NV dofs. A block solves a
 # world from the warmstart to the result, with thread t owning dof t: its entries of the vectors
 # and its rows of M and of the Hessian's factor stay in registers, and the Jacobian rows and the
 # row values in shared memory. Rows past the shared budget stay in global memory and pass
@@ -10507,7 +10507,7 @@ _ONCHIP_BOUND_MAX_DOFS = 10
 _ONCHIP_STAGE_ROWS = 4
 _ONCHIP_STAGE_BUFFERS = 2
 # The largest model the tier takes (measured: models of 49 to 51 DOFs gain on most GPUs; of 54 to
-# 60 DOFs only on workstation GPUs, of 66 on none).
+# 60 DOFs only on workstation GPUs, of 66 on none). At most 63: nv_pad must fit a block.
 _ONCHIP_MAX_NV = 52
 
 
@@ -10607,7 +10607,7 @@ def solve_megakernel_onchip(
   elif nv > 32:
     # two warps: 4 blocks per SM, which leaves a thread all 255 registers
     threads_per_sm = 256
-    if arch >= 100 and not groups and nv <= types.H_ONE_TILE_MAX:
+    if arch >= 100 and not groups and nv <= 48:
       # 5 blocks: sm_100 and newer fit a world's kernel into the registers that leaves with 56
       # bytes per thread spilled (measured; sm_90 and older spill 300 and more, against 48 to
       # 192 at 4 blocks; above 48 dofs 4 blocks are faster on sm_100 and newer too)
