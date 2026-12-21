@@ -19,6 +19,7 @@ from typing import Tuple
 import warp as wp
 
 from mujoco_warp._src import collision_gjk
+from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
 from mujoco_warp._src.collision_core import Geom
 from mujoco_warp._src.collision_gjk import MINVAL
@@ -38,6 +39,83 @@ TAG_EPA = wp.constant(3)
 
 # Added to the cylinder cap index when an axial contact normal leaves its rim azimuth undetermined.
 CYLINDER_AXIAL_CAP = wp.constant(2)
+
+
+@wp.func
+def _segment(geom: Geom, kind: int, feature: int) -> Tuple[wp.vec3, wp.vec3]:
+  """Finite axial generator, box edge or mesh edge of an active support feature."""
+  if (kind == GeomType.CYLINDER or kind == GeomType.CAPSULE) and feature == 0:
+    half = geom.size[1] * geom.rot[:, 2]
+    return geom.pos - half, geom.pos + half
+  if kind == GeomType.BOX:
+    center, extent = wp.vec3(), wp.vec3()
+    free = int(0)
+    for i in range(3):
+      code = (feature >> (2 * i)) & 3
+      if code == 0:
+        extent[i] = geom.size[i]
+        free += 1
+      else:
+        center[i] = geom.size[i] if code == 1 else -geom.size[i]
+    if free == 1:
+      return geom.pos + geom.rot @ (center - extent), geom.pos + geom.rot @ (center + extent)
+  if kind == GeomType.MESH:
+    # Mesh support vertices have been deduplicated, repeating the last vertex.
+    if geom.polyvert[1] == geom.polyvert[2]:
+      return geom.polyvert[0], geom.polyvert[1]
+  return geom.pos, geom.pos
+
+
+@wp.func
+def _segment_ends(geom0: Geom, geom1: Geom, kind0: int, kind1: int, feature: wp.vec4i) -> wp.vec3i:
+  """Freeze endpoint decisions before differentiating the active support planes."""
+  a, b = _segment(geom0, kind0, feature[0])
+  c, d = _segment(geom1, kind1, feature[1])
+  u, v = b - a, d - c
+  scale = wp.length_sq(u) * wp.length_sq(v)
+  if scale == 0.0:
+    return wp.vec3i()
+  count, st, other = collision_primitive_core._segment_weights(a, b, c, d)
+  end0 = int(st[0] >= 1.0) - int(st[0] <= 0.0)
+  end1 = int(st[1] >= 1.0) - int(st[1] <= 0.0)
+  # An interior line solve amplifies angular errors by 1/sin²(theta).
+  # Endpoint solutions remain well-defined even at very small angles.
+  ambiguous = count == 2 and not (st == other)
+  unstable = end0 == 0 and end1 == 0 and wp.length_sq(wp.cross(u, v)) < 1.0e-3 * scale
+  return wp.vec3i(end0, end1, int(ambiguous or unstable))
+
+
+@wp.func
+def _end_feature(kind: int, feature: int, end: int) -> int:
+  if not end:
+    return feature
+  if kind == GeomType.BOX:
+    for i in range(3):
+      if ((feature >> (2 * i)) & 3) == 0:
+        return feature | (wp.where(end > 0, 1, 2) << (2 * i))
+  return end
+
+
+@wp.func
+def _mesh_vertices(geom: Geom, indices: wp.vec4i, dim: int) -> wp.mat33:
+  """Keep only the distinct local vertices of the retained GJK simplex or EPA face."""
+  n, ids = collision_gjk._dedup_feature_indices(indices[0], indices[wp.min(dim - 1, 1)], indices[wp.min(dim - 1, 2)])
+  a = geom.vert[geom.vertadr + ids[0]]
+  b = geom.vert[geom.vertadr + ids[1]]
+  c = geom.vert[geom.vertadr + ids[2]] if n == 3 else b
+  return wp.matrix_from_rows(a, b, c)
+
+
+@wp.func
+def _mesh_feature(geom: Geom, vertices: wp.mat33, end: int) -> Geom:
+  """Express a vertex, edge or face in the same affine coordinates as a terrain simplex."""
+  a = geom.pos + geom.rot @ vertices[0]
+  b = geom.pos + geom.rot @ vertices[1]
+  c = geom.pos + geom.rot @ vertices[2]
+  if end != 0:
+    p = a if end < 0 else b
+    return collision_gjk._prism_feature(wp.matrix_from_rows(p, p, p))
+  return collision_gjk._prism_feature(wp.matrix_from_rows(a, b, c))
 
 
 @wp.func

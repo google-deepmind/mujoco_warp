@@ -2842,12 +2842,8 @@ def _geom_edge_normals(
 
 
 @wp.func
-def multicontact_from_features(
+def _multicontact_faces(
   # In:
-  polygon: wp.array[wp.vec3],
-  clipped: wp.array[wp.vec3],
-  plane_normal: wp.array[wp.vec3],
-  plane_dist: wp.array[float],
   idx1: wp.array[int],
   idx2: wp.array[int],
   n1: wp.array[wp.vec3],
@@ -2862,31 +2858,19 @@ def multicontact_from_features(
   feature_index2: wp.vec3i,
   x1: wp.vec3,
   x2: wp.vec3,
-  dist: float,
   geom1: Geom,
   geom2: Geom,
   geomtype1: int,
   geomtype2: int,
   speculative: bool,
-) -> Tuple[int, mat43, mat43, wp.vec4]:
-  """Recover clipped contacts from precomputed GJK/EPA feature indices.
-
-  Returns clipped witnesses and their margin-inflated distances, or the original
-  GJK/EPA witness and distance as one fallback contact.
-  """
-  witness1 = mat43()
-  witness2 = mat43()
-  dists = wp.vec4()
-  witness1[0] = x1
-  witness2[0] = x2
-  dists[0] = dist
-
+) -> Tuple[int, int, int, wp.vec3, wp.vec3, wp.vec3]:
+  """Select the clipping faces, orientation and witness direction for one GJK/EPA feature pair."""
   if (geomtype1 != GeomType.PLANE and nface1_in < 1) or (geomtype2 != GeomType.PLANE and nface2_in < 1):
-    return 1, witness1, witness2, dists
+    return -1, -1, 0, wp.vec3(), wp.vec3(), wp.vec3()
   if geomtype1 == GeomType.MESH and geom1.mesh_polynum <= 0:
-    return 1, witness1, witness2, dists
+    return -1, -1, 0, wp.vec3(), wp.vec3(), wp.vec3()
   if geomtype2 == GeomType.MESH and geom2.mesh_polynum <= 0:
-    return 1, witness1, witness2, dists
+    return -1, -1, 0, wp.vec3(), wp.vec3(), wp.vec3()
 
   nface1 = wp.where(geomtype1 == GeomType.PLANE, 3, nface1_in)
   nface2 = wp.where(geomtype2 == GeomType.PLANE, 3, nface2_in)
@@ -2942,7 +2926,7 @@ def multicontact_from_features(
 
     # no multi-contact
     if not nres:
-      return 1, witness1, witness2, dists
+      return -1, -1, 0, wp.vec3(), wp.vec3(), wp.vec3()
 
   i = res[0]
   j = res[1]
@@ -2952,7 +2936,7 @@ def multicontact_from_features(
     if geomtype1 == GeomType.CYLINDER:
       nface1 = _cylinder_edge(geom1.rot, geom1.pos, geom1.size, n2[j], face1)
       if nface1 == 0:
-        return 1, witness1, witness2, dists
+        return -1, -1, 0, wp.vec3(), wp.vec3(), wp.vec3()
     elif geomtype1 == GeomType.CAPSULE:
       nface1 = _capsule_edge(geom1.rot, geom1.pos, geom1.size, n2[j], face1)
     else:
@@ -2966,7 +2950,7 @@ def multicontact_from_features(
     if geomtype2 == GeomType.CYLINDER:
       nface2 = _cylinder_edge(geom2.rot, geom2.pos, geom2.size, n1[j], face2)
       if nface2 == 0:
-        return 1, witness1, witness2, dists
+        return -1, -1, 0, wp.vec3(), wp.vec3(), wp.vec3()
     elif geomtype2 == GeomType.CAPSULE:
       nface2 = _capsule_edge(geom2.rot, geom2.pos, geom2.size, n1[j], face2)
     else:
@@ -2974,40 +2958,106 @@ def multicontact_from_features(
   else:
     nface2 = _geom_face(geom2, geomtype2, idx2[j], face2)
 
-  # remaining uninflated margins
-  margin1 = 0.5 * geom1.margin
-  margin2 = 0.5 * geom2.margin
-  margin = margin1 + margin2
-
   flip = is_edge_contact_geom1 or geomtype2 == GeomType.PLANE
   if flip:
     # face1 is an edge or face2 is a plane; clip face1 against face2
     wit_dir = -n2[j]
     normal = wit_dir
-    clip_face1 = face2
-    clip_nface1 = nface2
-    clip_face2 = face1
-    clip_nface2 = nface1
     clip_n = n2[j]
   elif is_edge_contact_geom2 or geomtype1 == GeomType.PLANE:
     # face2 is an edge or face1 is a plane; clip face2 against face1
     ind = wp.where(is_edge_contact_geom2, j, i)
     wit_dir = -n1[ind]
     normal = n1[ind]
-    clip_face1 = face1
-    clip_nface1 = nface1
-    clip_face2 = face2
-    clip_nface2 = nface2
     clip_n = n1[ind]
   else:
     # face-face collision
     wit_dir = n2[j]
     normal = -n2[j]
+    clip_n = n1[i]
+
+  return nface1, nface2, int(flip), normal, clip_n, wit_dir
+
+
+@wp.func
+def multicontact_from_features(
+  # In:
+  polygon: wp.array[wp.vec3],
+  clipped: wp.array[wp.vec3],
+  plane_normal: wp.array[wp.vec3],
+  plane_dist: wp.array[float],
+  idx1: wp.array[int],
+  idx2: wp.array[int],
+  n1: wp.array[wp.vec3],
+  n2: wp.array[wp.vec3],
+  edge: wp.array[wp.vec3],
+  endvert: wp.array[wp.vec3],
+  face1: wp.array[wp.vec3],
+  face2: wp.array[wp.vec3],
+  nface1_in: int,
+  feature_index1: wp.vec3i,
+  nface2_in: int,
+  feature_index2: wp.vec3i,
+  x1: wp.vec3,
+  x2: wp.vec3,
+  dist: float,
+  geom1: Geom,
+  geom2: Geom,
+  geomtype1: int,
+  geomtype2: int,
+  speculative: bool,
+) -> Tuple[int, mat43, mat43, wp.vec4]:
+  """Recover clipped contacts from precomputed GJK/EPA feature indices.
+
+  Returns clipped witnesses and their margin-inflated distances, or the original
+  GJK/EPA witness and distance as one fallback contact.
+  """
+  witness1 = mat43()
+  witness2 = mat43()
+  dists = wp.vec4()
+  witness1[0] = x1
+  witness2[0] = x2
+  dists[0] = dist
+
+  nface1, nface2, flip, normal, clip_n, wit_dir = _multicontact_faces(
+    idx1,
+    idx2,
+    n1,
+    n2,
+    edge,
+    endvert,
+    face1,
+    face2,
+    nface1_in,
+    feature_index1,
+    nface2_in,
+    feature_index2,
+    x1,
+    x2,
+    geom1,
+    geom2,
+    geomtype1,
+    geomtype2,
+    speculative,
+  )
+  if nface1 < 0:
+    return 1, witness1, witness2, dists
+
+  # remaining uninflated margins
+  margin1 = 0.5 * geom1.margin
+  margin2 = 0.5 * geom2.margin
+  margin = margin1 + margin2
+
+  if flip:
+    clip_face1 = face2
+    clip_nface1 = nface2
+    clip_face2 = face1
+    clip_nface2 = nface1
+  else:
     clip_face1 = face1
     clip_nface1 = nface1
     clip_face2 = face2
     clip_nface2 = nface2
-    clip_n = n1[i]
 
   if clip_nface2 == 2:
     nclipped, clipped1, clipped2, d = _edge_clip(

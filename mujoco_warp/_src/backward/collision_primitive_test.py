@@ -500,24 +500,65 @@ class CollisionAdjointTest(parameterized.TestCase):
     collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
     self._check_contact_qpos_fd(mjm, d, bc.res_qpos.numpy(), d.qpos.numpy(), worlds, addresses, pos_seed, frame_seed, dist_seed)
 
-  @parameterized.parameters("unsupported_pair", "nativeccd")
-  def test_collision_support(self, case):
-    first = '<geom type="capsule" size=".1 .2"/>' if case == "unsupported_pair" else '<geom type="box" size=".1 .2 .3"/>'
-    second = '<geom type="mesh" mesh="tetrahedron"/>' if case == "unsupported_pair" else '<geom type="box" size=".1 .2 .3"/>'
+  @parameterized.parameters(1, 2)
+  def test_convex_mesh_clipping(self, nworld):
+    """Project a clipped cylinder and capsule against a moving convex mesh."""
     mjm, _, m, d = test_data.fixture(
-      xml=f"""
+      xml="""
       <mujoco>
-        <asset><mesh name="tetrahedron" vertex="0 0 0 .2 0 0 0 .2 0 0 0 .2"/></asset>
-        <worldbody>{first}<body pos="0 0 .3"><freejoint/>{second}</body></worldbody>
+        <option ccd_tolerance="1e-9" iterations="80">
+          <flag multiccd="enable"/>
+        </option>
+        <asset>
+          <mesh name="block" vertex="-.32 -.25 -.1 .32 -.25 -.1 .32 .25 -.1 -.32 .25 -.1
+                                     -.32 -.25 .1 .32 -.25 .1 .32 .25 .1 -.32 .25 .1"/>
+        </asset>
+        <default><geom condim="1" mass="1"/></default>
+        <worldbody>
+          <body><freejoint/><geom type="mesh" mesh="block"/></body>
+          <body pos=".17 .123 .143">
+            <freejoint/>
+            <geom type="capsule" zaxis="1 0 0" size=".05 .2"/>
+          </body>
+          <body pos="-.19 -.13 .141">
+            <freejoint/>
+            <geom type="cylinder" zaxis="1 0 0" size=".05 .2"/>
+          </body>
+        </worldbody>
       </mujoco>
       """,
+      nworld=nworld,
       nconmax=8,
-      njmax=32,
+      njmax=16,
     )
-    out = mjw.make_data(mjm, nconmax=8, njmax=32)
-    message = "capsule-mesh" if case == "unsupported_pair" else "nativeccd disabled"
-    with self.assertRaisesRegex(NotImplementedError, message), wp.Tape():
-      mjw.step(m, d, out)
+    qpos = d.qpos.numpy()
+    if nworld == 2:
+      qpos[1, 7] += 0.018
+      qpos[1, 15] -= 0.03
+    d.qpos.assign(qpos)
+    d.contact.pos.fill_(wp.vec3(wp.inf))
+    d.contact.dist.fill_(wp.inf)
+    d.contact.frame.fill_(wp.mat33(wp.inf))
+    mjw.forward(m, d)
+    count = int(d.nacon.numpy()[0])
+    self.assertEqual(count, nworld * 4)
+    bc = io_bwd.create_context(m, d)
+    rng = np.random.default_rng(78)
+    pos = rng.normal(size=(*d.contact.pos.shape, 3)).astype(np.float32)
+    frame = rng.normal(size=(*d.contact.frame.shape, 3, 3)).astype(np.float32)
+    dist = rng.normal(size=d.efc.pos.shape).astype(np.float32)
+    bc.adj_contact_pos = wp.array(pos, dtype=wp.vec3)
+    bc.adj_contact_frame = wp.array(frame, dtype=wp.mat33)
+    bc.adj_efc_pos = wp.array(dist)
+    bc.res_qpos.zero_()
+    bc.adj_cdof.zero_()
+    bc.adj_subtree_com.zero_()
+    collision_primitive_bwd.contact_qpos_vjp(m, d, bc)
+    worlds = d.contact.worldid.numpy()[:count]
+    addresses = d.contact.efc_address.numpy()[:count, 0]
+    self._check_contact_qpos_fd(mjm, d, bc.res_qpos.numpy(), qpos, worlds, addresses, pos, frame, dist)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*bc.res_qpos.numpy()))
 
 
 if __name__ == "__main__":

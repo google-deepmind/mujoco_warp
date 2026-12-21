@@ -16,10 +16,13 @@
 
 import warp as wp
 
+from mujoco_warp._src import collision_convex
+from mujoco_warp._src import collision_core
 from mujoco_warp._src import collision_gjk
 from mujoco_warp._src import collision_primitive_core
 from mujoco_warp._src import math
 from mujoco_warp._src.backward import collision_gjk as collision_gjk_bwd
+from mujoco_warp._src.backward.types import ClipWorkspace
 from mujoco_warp._src.backward.types import CollisionBackwardContext
 from mujoco_warp._src.collision_convex import _HFIELD_CLIP
 from mujoco_warp._src.collision_convex import _HFIELD_EDGE
@@ -51,7 +54,6 @@ from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
-from mujoco_warp._src.types import OverflowType
 from mujoco_warp._src.types import mat43
 from mujoco_warp._src.types import mat63
 from mujoco_warp._src.types import vec12
@@ -104,354 +106,182 @@ def _smooth_witness_normal(geom: Geom, geomtype: int, point: wp.vec3) -> wp.vec3
 
 
 @wp.func
-def _capsule_cap_geometry(
-  # In:
-  capsule: Geom,
-  cylinder: Geom,
-  witness: wp.vec3,
-  cap: int,
-  source: int,
-  margin: float,
-) -> tuple[float, wp.vec3, wp.mat33]:
-  """Replays one retained endpoint or edge intersection of a clipped capsule generator."""
-  axis = capsule.rot[:, 2]
-  center = witness - axis * wp.dot(witness - capsule.pos, axis)
-  start = center - capsule.size[1] * axis
-  end = center + capsule.size[1] * axis
-  normal = cylinder.rot[:, 2] * (1.0 if cap == 0 else -1.0)
-  point = start
-  if source == -2:
-    point = end
-  elif source >= 0:
-    a = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, source)
-    b = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, (source + 1) % 16)
-    offset, plane = collision_gjk._plane_normal(a, b, normal)
-    parameter = wp.clamp(collision_gjk._plane_intersect(plane, offset, start, end), 0.0, 1.0)
-    point = start + parameter * (end - start)
-  origin = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, 0)
-  cylinder_point, capsule_point, distance = collision_gjk._witness_on_face(point, origin, normal, -normal)
-  # The capsule witness already includes its half-margin. The forward clip then inflates
-  # the cylinder and restores the full margin to the reported surface distance.
-  cylinder_point += 0.5 * margin * normal
-  return distance + 0.5 * margin, 0.5 * (capsule_point + cylinder_point), make_frame(-normal)
+def _closest_boundary(face: wp.array[wp.vec3], count: int, target: wp.vec3) -> tuple[int, int, float]:
+  """Find the edge containing a clipped point and the nearest endpoint."""
+  edge, vertex = int(0), int(0)
+  best, nearest = float(MJ_MAXVAL), float(MJ_MAXVAL)
+  for i in range(count):
+    a, b = face[i], face[(i + 1) % count]
+    _point, distance = math.closest_segment_point_and_dist(a, b, target)
+    if distance < best:
+      edge, best = i, distance
+    distance = wp.length_sq(a - target)
+    if distance < nearest:
+      vertex, nearest = i, distance
+  return edge, vertex, nearest
 
 
 @wp.func
-def _capsule_cap_feature(
+def _clip_feature(
   # In:
-  capsule: Geom,
-  cylinder: Geom,
-  witness0: wp.vec3,
-  witness1: wp.vec3,
-  cap: int,
-  point_ref: wp.vec3,
-  margin: float,
-) -> wp.vec2i:
-  """Clips the capsule generator against the forward cap polygon and retains provenance."""
-  axis = capsule.rot[:, 2]
-  normal = cylinder.rot[:, 2] * (1.0 if cap == 0 else -1.0)
-  if wp.dot(normal, witness1 - witness0) <= collision_gjk.MINVAL or wp.abs(wp.dot(axis, normal)) >= collision_gjk.EDGE_TOL:
-    return wp.vec2i(0, 0)
-  center = witness0 - axis * wp.dot(witness0 - capsule.pos, axis)
-  start, end = center - capsule.size[1] * axis, center + capsule.size[1] * axis
-  lower, upper = float(0.0), float(1.0)
-  lower_source, upper_source = int(-1), int(-2)
-  for edge in range(16):
-    a = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, edge)
-    b = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, (edge + 1) % 16)
-    offset, plane = collision_gjk._plane_normal(a, b, normal)
-    first, second = collision_gjk._halfspace(a, plane, start), collision_gjk._halfspace(a, plane, end)
-    if not first and not second:
-      return wp.vec2i(0, 0)
-    if first != second:
-      t = collision_gjk._plane_intersect(plane, offset, start, end)
-      if t > -collision_gjk.INTERSECT_TOL and t < 1.0 + collision_gjk.INTERSECT_TOL:
-        t = wp.clamp(t, 0.0, 1.0)
-        if not first and t > lower:
-          lower, lower_source = t, edge
-        if not second and t < upper:
-          upper, upper_source = t, edge
-      elif first:
-        upper, upper_source = float(0.0), int(-1)
-      else:
-        lower, lower_source = float(1.0), int(-2)
-  if lower > upper:
-    return wp.vec2i(0, 0)
-  origin = collision_gjk._cylinder_face_vertex(cylinder.rot, cylinder.pos, cylinder.size, cap, 0)
-  source = int(0)
-  best = float(MJ_MAXVAL)
-  found = bool(False)
-  for side in range(2):
-    candidate = lower_source if side == 0 else upper_source
-    point = start + (lower if side == 0 else upper) * (end - start)
-    if wp.dot(point - origin, normal) > 0.5 * margin:
-      continue
-    _dist, position, _frame = _capsule_cap_geometry(capsule, cylinder, witness0, cap, candidate, margin)
-    error = wp.length_sq(position - point_ref)
-    if error < best:
-      best, source, found = error, candidate, True
-  return wp.vec2i(cap + 1, source) if found else wp.vec2i(0, 0)
-
-
-@wp.func
-def capsule_cylinder_contract(
-  # In:
-  pos0: wp.vec3,
-  quat0: wp.quat,
-  pos1: wp.vec3,
-  quat1: wp.quat,
-  size0: wp.vec3,
-  size1: wp.vec3,
-  reference: wp.vec3,
-  feature: wp.vec4i,
-  margin: float,
-  pos_bar: wp.vec3,
-  dist_bar: float,
-  frame_bar: wp.mat33,
-):
-  capsule, cylinder = Geom(), Geom()
-  capsule.pos = wp.vec3()
-  capsule.rot = math.quat_to_mat(quat0)
-  capsule.size = size0
-  cylinder.pos = pos1 - pos0
-  cylinder.rot = math.quat_to_mat(quat1)
-  cylinder.size = size1
-  if wp.abs(feature[1]) == 2:
-    # Axial witness coordinates cancel in the generator projection. Obtain its radial offset
-    # directly from the cap normal instead of differentiating the underdetermined line/plane solve.
-    normal = -0.5 * float(feature[1]) * cylinder.rot[:, 2]
-    point0 = (size0[0] + 0.5 * margin) * normal
+  workspace: ClipWorkspace,
+  row: int,
+  slot: int,
+  epa_index: wp.array[int],
+  epa_face: int,
+  point0: wp.vec3,
+  point1: wp.vec3,
+  geom0: Geom,
+  geom1: Geom,
+  kind0: int,
+  kind1: int,
+) -> tuple[wp.vec4i, wp.mat33, wp.mat33]:
+  """Recover the selected polygon vertex or intersection from the forward clipping planes."""
+  face = collision_gjk._get_face_verts(epa_face)
+  n0, ids0 = collision_gjk._feature_dim(face, epa_index, 0)
+  n1, ids1 = collision_gjk._feature_dim(face, epa_index, 1)
+  face0 = workspace.multiccd_face1[row]
+  face1 = workspace.multiccd_face2[row]
+  count0, count1, flip, _normal, n, dir = collision_gjk._multicontact_faces(
+    workspace.multiccd_idx1[row],
+    workspace.multiccd_idx2[row],
+    workspace.multiccd_n1[row],
+    workspace.multiccd_n2[row],
+    workspace.multiccd_edge[row],
+    workspace.multiccd_endvert[row],
+    face0,
+    face1,
+    n0,
+    ids0,
+    n1,
+    ids1,
+    point0,
+    point1,
+    geom0,
+    geom1,
+    kind0,
+    kind1,
+    False,
+  )
+  if count0 < 0:
+    return wp.vec4i(), wp.mat33(), wp.mat33()
+  if flip:
+    ref, inc = geom1, geom0
+    f0, f1 = face1, face0
+    nr, ni = count1, count0
+    incident_type = kind0
   else:
-    _distance, point0, _point1, normal = collision_gjk._contact_geometry(
-      capsule, cylinder, GeomType.CAPSULE.value, GeomType.CYLINDER.value, feature, reference
+    ref, inc = geom0, geom1
+    f0, f1 = face0, face1
+    nr, ni = count0, count1
+    incident_type = kind1
+  margin = 0.5 * (geom0.margin + geom1.margin)
+  if ni == 2:
+    count, w0, _w1, dist = collision_gjk._edge_clip(f0, nr, f1, n, dir, margin)
+  else:
+    count, w0, _w1, dist = collision_gjk._polygon_clip(
+      workspace.multiccd_pnormal[row],
+      workspace.multiccd_pdist[row],
+      f0,
+      nr,
+      f1,
+      ni,
+      n,
+      dir,
+      margin,
+      workspace.multiccd_polygon[row],
+      workspace.multiccd_clipped[row],
     )
-    point0 += 0.5 * margin * normal
-  distance, position, frame = _capsule_cap_geometry(capsule, cylinder, point0, feature[2] - 1, feature[3], margin)
-  return wp.dot(pos0 + position, pos_bar) + distance * dist_bar + wp.ddot(frame, frame_bar)
+  if count == 0:
+    return wp.vec4i(), wp.mat33(), wp.mat33()
+  if slot < 0 or slot >= count or wp.abs(wp.dot(n, dir)) < 1.0e-6:
+    return wp.vec4i(0, 0, -1, 0), wp.mat33(), wp.mat33()
+
+  # Undo _witness_on_face's normal projection to identify the incident vertex.
+  projected = w0[slot]
+  v = projected - n * (dist[slot] / wp.dot(n, dir))
+  e0, k0, err0 = _closest_boundary(f0, nr, projected)
+  e1, k1, err1 = _closest_boundary(f1, ni, v)
+  tol2 = 1.0e-11 * wp.max(1.0e-6, wp.max(wp.length_sq(f0[0]), wp.length_sq(v)))
+  mode = int(2)
+  if err1 <= tol2:
+    mode = 1
+    e1 = k1
+  elif ni > 2 and err0 <= tol2:
+    mode = 3
+    e0 = k0
+
+  # Keep points and directions in their own body frames. A round generator
+  # also moves with the other body's face normal, so retain its endpoint sign.
+  rot0, rot1 = wp.transpose(ref.rot), wp.transpose(inc.rot)
+  local0 = wp.matrix_from_rows(rot0 @ (f0[e0] - ref.pos), rot0 @ (f0[(e0 + 1) % nr] - ref.pos), rot0 @ n)
+  local1 = wp.matrix_from_rows(rot1 @ (f1[e1] - inc.pos), rot1 @ (f1[(e1 + 1) % ni] - inc.pos), rot1 @ dir)
+  generator = int(0)
+  if ni == 2 and (incident_type == GeomType.CYLINDER or incident_type == GeomType.CAPSULE):
+    generator = wp.where(e1 == 0, -1, 1)
+  return wp.vec4i(flip, generator, mode, int(ni == 2)), local0, local1
 
 
-@cache_kernel
-def _convex_witness(geomtype0: int, geomtype1: int, multiccd: bool = False):
-  """Recover support features and refine the forward contact normal."""
-  smooth_pair = _smooth_convex_pair(geomtype0, geomtype1)
-  capsule_cap = multiccd and geomtype0 == GeomType.CAPSULE and geomtype1 == GeomType.CYLINDER
+@wp.func
+def _clip_geometry(
+  # In:
+  ref: Geom,
+  inc: Geom,
+  kind: int,
+  feature: wp.vec4i,
+  local0: wp.mat33,
+  local1: wp.mat33,
+) -> tuple[float, wp.vec3, wp.mat33]:
+  """Differentiate the retained clipping construction, keeping the contributing edges fixed."""
+  n = ref.rot @ local0[2]
+  direction = -n if feature[3] else inc.rot @ local1[2]
+  a = ref.pos + ref.rot @ local0[0]
+  p = inc.pos + inc.rot @ local1[0]
+  q = inc.pos + inc.rot @ local1[1]
+  if feature[1] != 0:
+    axis = inc.rot[:, 2]
+    radial = n
+    if kind == GeomType.CYLINDER:
+      radial = wp.normalize(n - axis * wp.dot(axis, n))
+    center = inc.pos - inc.size[0] * radial
+    extent = float(feature[1]) * inc.size[1] * axis
+    p, q = center + extent, center - extent
 
-  @wp.kernel(module="unique", enable_backward=False)
-  def kernel(
-    # Model:
-    opt_ccd_tolerance: wp.array[float],
-    geom_type: wp.array[int],
-    geom_size: wp.array2d[wp.vec3],
-    # Data in:
-    geom_xpos_in: wp.array2d[wp.vec3],
-    geom_xquat_in: wp.array2d[wp.quat],
-    contact_dist_in: wp.array[float],
-    contact_pos_in: wp.array[wp.vec3],
-    contact_frame_in: wp.array[wp.mat33],
-    contact_includemargin_in: wp.array[float],
-    contact_geom_in: wp.array[wp.vec2i],
-    contact_worldid_in: wp.array[int],
-    nacon_in: wp.array[int],
-    # In:
-    epa_vert_in: wp.array2d[wp.vec3],
-    epa_vert_index_in: wp.array2d[int],
-    epa_face_in: wp.array2d[int],
-    epa_face_normal_in: wp.array2d[wp.vec3],
-    epa_face_dist_in: wp.array2d[float],
-    epa_horizon_in: wp.array2d[int],
-    probe_count_in: wp.array[int],
-    gjk_iterations: int,
-    epa_iterations: int,
-    # Data out:
-    overflow_out: wp.array[int],
-    # Out:
-    normal_out: wp.array[wp.vec3],
-    feature_out: wp.array[wp.vec4i],
-  ):
-    cid = wp.tid()
-    if cid >= nacon_in[0]:
-      return
-    g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
-    if g0 < 0 or g1 < 0:
-      return
-    if geom_type[g0] != wp.static(geomtype0) or geom_type[g1] != wp.static(geomtype1):
-      return
-    feature_out[cid] = wp.vec4i(0, 0, -1, 0)
-    worldid = contact_worldid_in[cid]
-    gw = worldid % geom_size.shape[0]
-    margin = contact_includemargin_in[cid]
-    geom0, geom1 = Geom(), Geom()
-    # Match forward CCD's translated origin to preserve its support selection.
-    geom0.pos = wp.vec3()
-    geom0.rot = math.quat_to_mat(geom_xquat_in[worldid, g0])
-    geom0.size = geom_size[gw, g0]
-    geom0.margin = margin
-    geom1.pos = geom_xpos_in[worldid, g1] - geom_xpos_in[worldid, g0]
-    geom1.rot = math.quat_to_mat(geom_xquat_in[worldid, g1])
-    geom1.size = geom_size[gw, g1]
-    geom1.margin = margin
-    normal = contact_frame_in[cid][0]
-    if wp.length_sq(normal) == 0.0:
-      # At exact tangency the forward witnesses coincide. A smooth surface still
-      # determines the signed-distance normal at their common point.
-      point = contact_pos_in[cid] - geom_xpos_in[worldid, g0]
-      normal = _smooth_witness_normal(geom0, wp.static(geomtype0), point)
-      if wp.length_sq(normal) == 0.0:
-        normal = -_smooth_witness_normal(geom1, wp.static(geomtype1), point)
-      if wp.length_sq(normal) == 0.0:
-        return
-    if wp.static(smooth_pair):
-      # Smooth support maps need no GJK/EPA feature search.
-      feature = wp.vec4i()
-      normal_out[cid] = collision_gjk._refine_normal(
-        geom0, geom1, wp.static(geomtype0), wp.static(geomtype1), feature, normal, gjk_iterations
-      )
-      feature_out[cid] = feature
-      return
-    # A retained contact already passed the cutoff, so no gap lookup is needed.
-    tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
-    needs_epa, dist, count, point0, point1, result, geom0, geom1 = collision_gjk.gjk_phase(
-      tolerance,
-      collision_gjk.FLOAT_MAX,
-      gjk_iterations,
-      geom0,
-      geom1,
-      wp.static(geomtype0),
-      wp.static(geomtype1),
-      geom0.pos,
-      geom1.pos,
-      False,
-    )
-    points0 = result.simplex1
-    points1 = result.simplex2
-    indices0 = result.simplex_index1
-    indices1 = result.simplex_index2
-    dim = int(result.dim)
-    rowid, closest_idx = int(-1), int(-1)
-    if needs_epa:
-      rowid = wp.atomic_add(probe_count_in, 0, 1)  # kernel_analyzer: ignore[atomic]
-      if rowid >= epa_vert_in.shape[0]:
-        wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
-        return
-      dist, count, point0, point1, closest_idx, witness_idx = collision_gjk.epa_phase(
-        tolerance,
-        epa_iterations,
-        result,
-        geom0,
-        geom1,
-        wp.static(geomtype0),
-        wp.static(geomtype1),
-        epa_vert_in[rowid],
-        epa_vert_index_in[rowid],
-        epa_face_in[rowid],
-        epa_face_normal_in[rowid],
-        epa_face_dist_in[rowid],
-        epa_horizon_in[rowid],
-        False,
-        False,
-        worldid,
-        overflow_out,
-      )
-      if witness_idx < 0:
-        return
-      vertices = _get_face_verts(epa_face_in[rowid, witness_idx])
-      points0, points1 = mat43(), mat43()
-      indices0, indices1 = wp.vec4i(), wp.vec4i()
-      dim = 3
-      for i in range(3):
-        vertex = 2 * vertices[i]
-        points0[i] = epa_vert_in[rowid, vertex]
-        points1[i] = epa_vert_in[rowid, vertex + 1]
-        indices0[i] = epa_vert_index_in[rowid, vertex]
-        indices1[i] = epa_vert_index_in[rowid, vertex + 1]
-      tolerance = wp.max(tolerance, collision_gjk.MIN_EPATOL)
-    elif wp.static(capsule_cap):
-      if dist < 0.0 and result.dim > 0:
-        rowid = wp.atomic_add(probe_count_in, 0, 1)  # kernel_analyzer: ignore[atomic]
-        if rowid >= epa_vert_in.shape[0]:
-          wp.atomic_or(overflow_out, worldid, OverflowType.CCD)
-          return
-        closest_idx = collision_gjk._gjk_simplex_to_epa(
-          result, epa_vert_in[rowid], epa_vert_index_in[rowid], epa_face_in[rowid]
-        )
-    if count == 0 or dim == 0:
-      return
-    feature = wp.vec4i(
-      collision_gjk._simplex_feature(geom0, wp.static(geomtype0), points0, indices0, dim),
-      collision_gjk._simplex_feature(geom1, wp.static(geomtype1), points1, indices1, dim),
-      0,
-      0,
-    )
-    reference_dist = contact_dist_in[cid]
-    reference_point = contact_pos_in[cid] - geom_xpos_in[worldid, g0]
-    if wp.static(capsule_cap):
-      direction = point0 - point1 if dist <= 0.0 else point1 - point0
-      if wp.length_sq(direction) > 0.0:
-        normal = wp.normalize(direction)
-      reference_dist = dist + margin
-      reference_point = 0.5 * (point0 + point1)
-    feature = collision_gjk._cap_features(
-      geom0,
-      geom1,
-      wp.static(geomtype0),
-      wp.static(geomtype1),
-      feature,
-      normal,
-      reference_dist,
-      reference_point,
-      wp.max(tolerance, collision_gjk.MIN_EPATOL),
-    )
-    normal_out[cid] = collision_gjk._refine_normal(
-      geom0, geom1, wp.static(geomtype0), wp.static(geomtype1), feature, normal, gjk_iterations
-    )
-    if wp.static(capsule_cap):
-      if closest_idx >= 0:
-        cap_dim, cap_index = collision_gjk._feature_dim(
-          _get_face_verts(epa_face_in[rowid, closest_idx]), epa_vert_index_in[rowid], 1
-        )
-        if cap_dim == 1:
-          clip = _capsule_cap_feature(
-            geom0, geom1, point0, point1, cap_index[0], contact_pos_in[cid] - geom_xpos_in[worldid, g0], margin
-          )
-          feature[2] = clip[0]
-          feature[3] = clip[1]
-    feature_out[cid] = feature
-
-  return kernel
+  v = p
+  if feature[2] == 2:
+    # The incident edge crosses a side plane of the reference polygon.
+    b = ref.pos + ref.rot @ local0[1]
+    plane = wp.cross(b - a, n)
+    denom = wp.dot(plane, q - p)
+    if wp.abs(denom) <= 1.0e-10:
+      return MJ_MAXVAL, wp.vec3(), wp.mat33()
+    v = p + wp.dot(a - p, plane) / denom * (q - p)
+  elif feature[2] == 3:
+    # Two reference edges meet inside the incident face.
+    v = a + n * (wp.dot(p - a, direction) / wp.dot(n, direction))
+  w0, w1, distance = collision_gjk._witness_on_face(v, a, n, direction)
+  normal = direction if feature[0] else -direction
+  return distance, 0.5 * (w0 + w1), make_frame(normal)
 
 
-def convex_contact_witness(m: Model, d: Data, ctx: CollisionBackwardContext, geomtype0: int, geomtype1: int):
-  """Recover one convex pair's active features in reusable backward scratch."""
-  if not _smooth_convex_pair(geomtype0, geomtype1):
-    ctx.probe_count.zero_()
-  wp.launch(
-    _convex_witness(geomtype0, geomtype1, not bool(m.opt.disableflags & DisableBit.MULTICCD)),
-    dim=d.contact.pos.shape[0],
-    inputs=[
-      m.opt.ccd_tolerance,
-      m.geom_type,
-      m.geom_size,
-      d.geom_xpos,
-      d.geom_xquat,
-      d.contact.dist,
-      d.contact.pos,
-      d.contact.frame,
-      d.contact.includemargin,
-      d.contact.geom,
-      d.contact.worldid,
-      d.nacon,
-      ctx.epa_vert,
-      ctx.epa_vert_index,
-      ctx.epa_face,
-      ctx.epa_face_normal,
-      ctx.epa_face_dist,
-      ctx.epa_horizon,
-      ctx.probe_count,
-      ctx.gjk_iterations,
-      ctx.epa_iterations,
-    ],
-    outputs=[ctx.overflow, ctx.normal, ctx.contact_feature],
-    block_dim=m.block_dim.convex_ccd,
+@wp.func
+def _valid_contact(
+  # In:
+  dist: float,
+  pos: wp.vec3,
+  frame: wp.mat33,
+  recorded_dist: float,
+  recorded_pos: wp.vec3,
+  normal: wp.vec3,
+  tolerance: float,
+  scale: float,
+) -> bool:
+  """Require agreement with the recorded contact at CCD precision before taking a VJP."""
+  eps = wp.max(8.0 * tolerance, 2.0e-6 * scale)
+  return (
+    wp.abs(dist - recorded_dist) <= eps
+    and wp.length_sq(pos - recorded_pos) <= eps * wp.max(scale, eps)
+    and wp.dot(frame[0], normal) > 0.99
   )
 
 
@@ -464,11 +294,23 @@ def _convex_replay(
   geomtype1: int,
   reference: wp.vec3,
   feature: wp.vec4i,
+  local0: wp.mat33,
+  local1: wp.mat33,
 ) -> tuple[float, wp.vec3, wp.mat33]:
-  """Assemble a single convex contact from shared support-feature derivatives."""
-  dist, point0, point1, normal = collision_gjk._contact_geometry(geom0, geom1, geomtype0, geomtype1, feature, reference)
-  # As in forward convex_narrowphase, contact assembly follows GJK/EPA witnesses.
-  # Capsule/cylinder clipping has a separate replay; other multicontact pairs remain gated.
+  """Replay one retained contact without differentiating search or feature selection."""
+  if feature[2] > 0:
+    if feature[0]:
+      return _clip_geometry(geom1, geom0, geomtype0, feature, local0, local1)
+    return _clip_geometry(geom0, geom1, geomtype1, feature, local0, local1)
+  query0, query1 = geom0, geom1
+  kind0, kind1 = geomtype0, geomtype1
+  if geomtype0 == GeomType.MESH:
+    query0 = collision_gjk_bwd._mesh_feature(geom0, local0, feature[0])
+    kind0 = GeomType.HFIELD.value
+  if geomtype1 == GeomType.MESH:
+    query1 = collision_gjk_bwd._mesh_feature(geom1, local1, feature[1])
+    kind1 = GeomType.HFIELD.value
+  dist, point0, point1, normal = collision_gjk._contact_geometry(query0, query1, kind0, kind1, feature, reference)
   return dist, 0.5 * (point0 + point1), make_frame(normal)
 
 
@@ -483,14 +325,15 @@ def convex_contract(
   size1: wp.vec3,
   type0: int,
   type1: int,
-  slot: int,
+  local0: wp.mat33,
+  local1: wp.mat33,
   normal: wp.vec3,
   feature: wp.vec4i,
   pos_bar: wp.vec3,
   dist_bar: float,
   frame_bar: wp.mat33,
 ):
-  """Convex contact contraction with the driver's common contact-slot interface."""
+  """Contract the contact geometry with its position, distance and frame seeds."""
   geom0, geom1 = Geom(), Geom()
   # Use forward CCD's translated origin for the contact geometry as well as its search.
   geom0.pos = wp.vec3()
@@ -499,8 +342,337 @@ def convex_contract(
   geom1.pos = pos1 - pos0
   geom1.rot = math.quat_to_mat(quat1)
   geom1.size = size1
-  dist, pos, frame = _convex_replay(geom0, geom1, type0, type1, normal, feature)
+  dist, pos, frame = _convex_replay(geom0, geom1, type0, type1, normal, feature, local0, local1)
   return wp.dot(pos + pos0, pos_bar) + dist * dist_bar + wp.ddot(frame, frame_bar)
+
+
+@cache_kernel
+def _convex_witness(geomtype0: int, geomtype1: int, multiccd: bool = False, extrema: bool = False):
+  """Recover support features and refine the forward contact normal."""
+  smooth_pair = _smooth_convex_pair(geomtype0, geomtype1)
+  clip_pair = collision_convex._pair_uses_multiccd(geomtype0, geomtype1, multiccd)
+
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # Model:
+    opt_ccd_tolerance: wp.array[float],
+    geom_type: wp.array[int],
+    geom_dataid: wp.array2d[int],
+    geom_size: wp.array2d[wp.vec3],
+    mesh_vertadr: wp.array[int],
+    mesh_vertnum: wp.array[int],
+    mesh_graphadr: wp.array[int],
+    mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
+    mesh_vert: wp.array[wp.vec3],
+    mesh_graph: wp.array[int],
+    mesh_hullblk: wp.array[wp.vec2i],
+    mesh_hulledge_vert: wp.array[vec12],
+    mesh_hulledge_id: wp.array[wp.vec4i],
+    mesh_polynum: wp.array[int],
+    mesh_polyadr: wp.array[int],
+    mesh_polynormal: wp.array[wp.vec3],
+    mesh_polyvertadr: wp.array[int],
+    mesh_polyvertnum: wp.array[int],
+    mesh_polyvert: wp.array[int],
+    mesh_polymapadr: wp.array[int],
+    mesh_polymapnum: wp.array[int],
+    mesh_polymap: wp.array[int],
+    mesh_graphvert: wp.array[wp.vec3],
+    # Data in:
+    geom_xpos_in: wp.array2d[wp.vec3],
+    geom_xquat_in: wp.array2d[wp.quat],
+    contact_dist_in: wp.array[float],
+    contact_pos_in: wp.array[wp.vec3],
+    contact_frame_in: wp.array[wp.mat33],
+    contact_includemargin_in: wp.array[float],
+    contact_geom_in: wp.array[wp.vec2i],
+    contact_worldid_in: wp.array[int],
+    contact_geomcollisionid_in: wp.array[int],
+    nacon_in: wp.array[int],
+    # In:
+    epa_vert_in: wp.array2d[wp.vec3],
+    epa_vert_index_in: wp.array2d[int],
+    epa_face_in: wp.array2d[int],
+    epa_face_normal_in: wp.array2d[wp.vec3],
+    epa_face_dist_in: wp.array2d[float],
+    epa_horizon_in: wp.array2d[int],
+    clip: ClipWorkspace,
+    workers: int,
+    gjk_iterations: int,
+    epa_iterations: int,
+    # Data out:
+    overflow_out: wp.array[int],
+    # Out:
+    normal_out: wp.array[wp.vec3],
+    feature_out: wp.array[wp.vec4i],
+    vertices_out: wp.array2d[wp.mat33],
+  ):
+    thread = wp.tid()
+    # A thread owns its EPA and clipping scratch for the entire grid-stride loop.
+    for cid in range(thread, wp.min(nacon_in[0], contact_pos_in.shape[0]), workers):
+      g0, g1 = contact_geom_in[cid][0], contact_geom_in[cid][1]
+      if g0 < 0 or g1 < 0:
+        continue
+      if geom_type[g0] != wp.static(geomtype0) or geom_type[g1] != wp.static(geomtype1):
+        continue
+      feature_out[cid] = wp.vec4i(0, 0, -1, 0)
+      worldid = contact_worldid_in[cid]
+      margin = contact_includemargin_in[cid]
+      geom0, geom1 = collision_core.geom_collision_pair_from_types(
+        geom_dataid,
+        geom_size,
+        mesh_vertadr,
+        mesh_vertnum,
+        mesh_graphadr,
+        mesh_hullvertadr,
+        mesh_extrema,
+        mesh_vert,
+        mesh_graph,
+        mesh_hullblk,
+        mesh_hulledge_vert,
+        mesh_hulledge_id,
+        mesh_polynum,
+        mesh_polyadr,
+        mesh_polynormal,
+        mesh_polyvertadr,
+        mesh_polyvertnum,
+        mesh_polyvert,
+        mesh_polymapadr,
+        mesh_polymapnum,
+        mesh_polymap,
+        mesh_graphvert,
+        geom_xpos_in,
+        geom_xquat_in,
+        wp.static(geomtype0),
+        wp.static(geomtype1),
+        contact_geom_in[cid],
+        worldid,
+      )
+      geom0.margin = margin
+      geom1.margin = margin
+      geom1.pos = geom1.pos - geom0.pos
+      geom0.pos = wp.vec3()
+      normal = contact_frame_in[cid][0]
+      if wp.length_sq(normal) == 0.0:
+        # At exact tangency the forward witnesses coincide. A smooth surface still
+        # determines the signed-distance normal at their common point.
+        point = contact_pos_in[cid] - geom_xpos_in[worldid, g0]
+        normal = _smooth_witness_normal(geom0, wp.static(geomtype0), point)
+        if wp.length_sq(normal) == 0.0:
+          normal = -_smooth_witness_normal(geom1, wp.static(geomtype1), point)
+        if wp.length_sq(normal) == 0.0:
+          continue
+      if wp.static(smooth_pair):
+        # Smooth support maps need no GJK/EPA feature search.
+        feature = wp.vec4i()
+        normal_out[cid] = collision_gjk._refine_normal(
+          geom0, geom1, wp.static(geomtype0), wp.static(geomtype1), feature, normal, gjk_iterations
+        )
+        feature_out[cid] = feature
+        continue
+      # A retained contact already passed the cutoff, so no gap lookup is needed.
+      tolerance = opt_ccd_tolerance[worldid % opt_ccd_tolerance.shape[0]]
+      needs_epa, dist, count, point0, point1, result, geom0, geom1 = collision_gjk.gjk_phase(
+        tolerance,
+        collision_gjk.FLOAT_MAX,
+        gjk_iterations,
+        geom0,
+        geom1,
+        wp.static(geomtype0),
+        wp.static(geomtype1),
+        geom0.pos,
+        geom1.pos,
+        wp.static(extrema),
+      )
+      points0 = result.simplex1
+      points1 = result.simplex2
+      indices0 = result.simplex_index1
+      indices1 = result.simplex_index2
+      dim = int(result.dim)
+      rowid, closest_idx = int(-1), int(-1)
+      if needs_epa:
+        rowid = thread
+        dist, count, point0, point1, closest_idx, witness_idx = collision_gjk.epa_phase(
+          tolerance,
+          epa_iterations,
+          result,
+          geom0,
+          geom1,
+          wp.static(geomtype0),
+          wp.static(geomtype1),
+          epa_vert_in[rowid],
+          epa_vert_index_in[rowid],
+          epa_face_in[rowid],
+          epa_face_normal_in[rowid],
+          epa_face_dist_in[rowid],
+          epa_horizon_in[rowid],
+          False,
+          wp.static(extrema),
+          worldid,
+          overflow_out,
+        )
+        if witness_idx < 0:
+          continue
+        vertices = _get_face_verts(epa_face_in[rowid, witness_idx])
+        points0, points1 = mat43(), mat43()
+        indices0, indices1 = wp.vec4i(), wp.vec4i()
+        dim = 3
+        for i in range(3):
+          vertex = 2 * vertices[i]
+          points0[i] = epa_vert_in[rowid, vertex]
+          points1[i] = epa_vert_in[rowid, vertex + 1]
+          indices0[i] = epa_vert_index_in[rowid, vertex]
+          indices1[i] = epa_vert_index_in[rowid, vertex + 1]
+        tolerance = wp.max(tolerance, collision_gjk.MIN_EPATOL)
+      elif wp.static(clip_pair):
+        if dist < 0.0 and result.dim > 0:
+          rowid = thread
+          closest_idx = collision_gjk._gjk_simplex_to_epa(
+            result, epa_vert_in[rowid], epa_vert_index_in[rowid], epa_face_in[rowid]
+          )
+      if count == 0 or dim == 0:
+        continue
+      reference_dist = contact_dist_in[cid]
+      reference_point = contact_pos_in[cid] - geom_xpos_in[worldid, g0]
+      scale = wp.max(wp.length(geom1.pos), wp.length(geom0.size) + wp.length(geom1.size))
+      local0, local1 = wp.mat33(), wp.mat33()
+      if wp.static(clip_pair):
+        if dist < 0.0 and closest_idx >= 0:
+          clip_id, local0, local1 = _clip_feature(
+            clip,
+            rowid,
+            contact_geomcollisionid_in[cid],
+            epa_vert_index_in[rowid],
+            epa_face_in[rowid, closest_idx],
+            point0,
+            point1,
+            geom0,
+            geom1,
+            wp.static(geomtype0),
+            wp.static(geomtype1),
+          )
+          if clip_id[2] != 0:
+            if clip_id[2] > 0:
+              dc, pc, fc = _convex_replay(
+                geom0, geom1, wp.static(geomtype0), wp.static(geomtype1), normal, clip_id, local0, local1
+              )
+              if _valid_contact(dc, pc, fc, reference_dist, reference_point, normal, tolerance, scale):
+                vertices_out[cid, 0] = local0
+                vertices_out[cid, 1] = local1
+                normal_out[cid] = normal
+                feature_out[cid] = clip_id
+            continue
+
+      feature = wp.vec4i(
+        collision_gjk._simplex_feature(geom0, wp.static(geomtype0), points0, indices0, dim),
+        collision_gjk._simplex_feature(geom1, wp.static(geomtype1), points1, indices1, dim),
+        0,
+        0,
+      )
+      query0, query1 = geom0, geom1
+      if wp.static(geomtype0 == GeomType.MESH):
+        local0 = collision_gjk_bwd._mesh_vertices(geom0, indices0, dim)
+        query0 = collision_gjk_bwd._mesh_feature(geom0, local0, 0)
+      if wp.static(geomtype1 == GeomType.MESH):
+        local1 = collision_gjk_bwd._mesh_vertices(geom1, indices1, dim)
+        query1 = collision_gjk_bwd._mesh_feature(geom1, local1, 0)
+      ends = collision_gjk_bwd._segment_ends(query0, query1, wp.static(geomtype0), wp.static(geomtype1), feature)
+      if ends[2] != 0:
+        continue
+      feature[0] = collision_gjk_bwd._end_feature(wp.static(geomtype0), feature[0], ends[0])
+      feature[1] = collision_gjk_bwd._end_feature(wp.static(geomtype1), feature[1], ends[1])
+      if wp.static(geomtype0 == GeomType.MESH):
+        query0 = collision_gjk_bwd._mesh_feature(geom0, local0, ends[0])
+      if wp.static(geomtype1 == GeomType.MESH):
+        query1 = collision_gjk_bwd._mesh_feature(geom1, local1, ends[1])
+      kind0 = wp.static(GeomType.HFIELD.value if geomtype0 == GeomType.MESH else geomtype0)
+      kind1 = wp.static(GeomType.HFIELD.value if geomtype1 == GeomType.MESH else geomtype1)
+      feature = collision_gjk._cap_features(
+        query0,
+        query1,
+        kind0,
+        kind1,
+        feature,
+        normal,
+        reference_dist,
+        reference_point,
+        wp.max(tolerance, collision_gjk.MIN_EPATOL),
+      )
+      refined = collision_gjk._refine_normal(query0, query1, kind0, kind1, feature, normal, gjk_iterations)
+      distance, p0, p1, n = collision_gjk._contact_geometry(query0, query1, kind0, kind1, feature, refined)
+      if not _valid_contact(
+        distance, 0.5 * (p0 + p1), make_frame(n), reference_dist, reference_point, normal, tolerance, scale
+      ):
+        continue
+      if wp.static(geomtype0 == GeomType.MESH or geomtype1 == GeomType.MESH or clip_pair):
+        vertices_out[cid, 0] = local0
+        vertices_out[cid, 1] = local1
+      normal_out[cid] = refined
+      feature_out[cid] = feature
+
+  return kernel
+
+
+def convex_contact_witness(m: Model, d: Data, ctx: CollisionBackwardContext, geomtype0: int, geomtype1: int):
+  """Recover one convex pair's active features in reusable backward scratch."""
+  device = d.qpos.device
+  extrema = geomtype1 == GeomType.MESH and collision_convex.should_use_mesh_extrema(
+    m.mesh_hullvert_p75, m.mesh_hullvert_max, device.is_cuda, device.arch
+  )
+  workers = d.naconmax if _smooth_convex_pair(geomtype0, geomtype1) else ctx.epa_vert.shape[0]
+  wp.launch(
+    _convex_witness(geomtype0, geomtype1, not bool(m.opt.disableflags & DisableBit.MULTICCD), extrema),
+    dim=workers,
+    inputs=[
+      m.opt.ccd_tolerance,
+      m.geom_type,
+      m.geom_dataid,
+      m.geom_size,
+      m.mesh_vertadr,
+      m.mesh_vertnum,
+      m.mesh_graphadr,
+      m.mesh_hullvertadr,
+      m.mesh_extrema,
+      m.mesh_vert,
+      m.mesh_graph,
+      m.mesh_hullblk,
+      m.mesh_hulledge_vert,
+      m.mesh_hulledge_id,
+      m.mesh_polynum,
+      m.mesh_polyadr,
+      m.mesh_polynormal,
+      m.mesh_polyvertadr,
+      m.mesh_polyvertnum,
+      m.mesh_polyvert,
+      m.mesh_polymapadr,
+      m.mesh_polymapnum,
+      m.mesh_polymap,
+      m.mesh_graphvert,
+      d.geom_xpos,
+      d.geom_xquat,
+      d.contact.dist,
+      d.contact.pos,
+      d.contact.frame,
+      d.contact.includemargin,
+      d.contact.geom,
+      d.contact.worldid,
+      d.contact.geomcollisionid,
+      d.nacon,
+      ctx.epa_vert,
+      ctx.epa_vert_index,
+      ctx.epa_face,
+      ctx.epa_face_normal,
+      ctx.epa_face_dist,
+      ctx.epa_horizon,
+      ctx.clip,
+      workers,
+      ctx.gjk_iterations,
+      ctx.epa_iterations,
+    ],
+    outputs=[ctx.overflow, ctx.normal, ctx.contact_feature, ctx.vertices],
+    block_dim=m.block_dim.convex_ccd,
+  )
 
 
 def convex_pairs(m: Model) -> tuple:
@@ -531,18 +703,24 @@ def create_collision_backward_context(m: Model, d: Data, nprobe: int | None = No
   gjk_iterations = int(m.opt.ccd_iterations)
   epa_iterations = int(m.opt.ccd_iterations)
   if nprobe is None:
-    maxconpair = 4 if nhfield else 1
-    nprobe = min(naconmax, max(maxconpair * d.naccdmax, 1)) if nhfield or needs_convex_probe else 0
-    if (GeomType.CAPSULE, GeomType.CYLINDER) in pairs and not (m.opt.disableflags & DisableBit.MULTICCD):
-      nprobe = naconmax  # Each retained clipped point recovers the pair's feature independently.
-    nprobe = max(nprobe, nflex)
+    rows = collision_convex._ccd_scratch_rows(m, d)
+    if nhfield:
+      rows *= 4
+    nprobe = max(nflex, min(naconmax, max(1, rows))) if needs_convex_probe or nhfield or nflex else 0
   if nprobe < nflex:
     raise ValueError("flex feature recovery requires naconmax scratch rows")
-  if needs_convex_probe and nprobe < min(naconmax, d.naccdmax):
-    raise ValueError("convex feature recovery requires at least min(naconmax, naccdmax) scratch rows")
+  if needs_convex_probe and naconmax and nprobe < 1:
+    raise ValueError("convex feature recovery requires at least one scratch row")
+  clip = ClipWorkspace()
+  npoly, ndeg = collision_core.multiccd_scratch_dims(m, pairs)
+  if npoly:
+    collision_core.allocate_multiccd_scratch(clip, nprobe, npoly, ndeg)
+  nvertices = nconvex if npoly or any(b == GeomType.MESH for _, b in pairs) else 0
   return CollisionBackwardContext(
     normal=wp.empty(nconvex, dtype=wp.vec3),
     contact_feature=wp.empty(nconvex, dtype=wp.vec4i),
+    vertices=wp.empty((nvertices, 2), dtype=wp.mat33),
+    clip=clip,
     case=wp.zeros(nhfield, dtype=int),
     prism=wp.zeros(nhfield, dtype=wp.mat33),
     top=wp.zeros(nhfield, dtype=wp.mat33),

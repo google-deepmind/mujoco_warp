@@ -56,22 +56,22 @@ _SUPPORTED_PAIRS = {
   (GeomType.SPHERE, GeomType.ELLIPSOID),
   (GeomType.SPHERE, GeomType.CYLINDER),
   (GeomType.SPHERE, GeomType.BOX),
-  # (GeomType.SPHERE, GeomType.MESH),
+  (GeomType.SPHERE, GeomType.MESH),
   (GeomType.CAPSULE, GeomType.CAPSULE),
   (GeomType.CAPSULE, GeomType.ELLIPSOID),
   (GeomType.CAPSULE, GeomType.CYLINDER),
   (GeomType.CAPSULE, GeomType.BOX),
-  # (GeomType.CAPSULE, GeomType.MESH),
+  (GeomType.CAPSULE, GeomType.MESH),
   (GeomType.ELLIPSOID, GeomType.ELLIPSOID),
   (GeomType.ELLIPSOID, GeomType.CYLINDER),
   (GeomType.ELLIPSOID, GeomType.BOX),
-  # (GeomType.ELLIPSOID, GeomType.MESH),
+  (GeomType.ELLIPSOID, GeomType.MESH),
   (GeomType.CYLINDER, GeomType.CYLINDER),
   (GeomType.CYLINDER, GeomType.BOX),
-  # (GeomType.CYLINDER, GeomType.MESH),
+  (GeomType.CYLINDER, GeomType.MESH),
   (GeomType.BOX, GeomType.BOX),
-  # (GeomType.BOX, GeomType.MESH),
-  # (GeomType.MESH, GeomType.MESH),
+  (GeomType.BOX, GeomType.MESH),
+  (GeomType.MESH, GeomType.MESH),
 }
 _UNSUPPORTED_PAIRS = {
   math.upper_trid_index(len(GeomType), first.value, second.value): f"{first.name.lower()}-{second.name.lower()}"
@@ -88,16 +88,6 @@ def unsupported_collisions(m: Model) -> tuple[str, ...]:
   unsupported = [name for index, name in _UNSUPPORTED_PAIRS.items() if m.geom_pair_type_count[index]]
   if unsupported:
     return ("contact pose gradients are not implemented for: " + ", ".join(unsupported),)
-  box_pair = math.upper_trid_index(len(GeomType), GeomType.BOX.value, GeomType.BOX.value)
-  if m.geom_pair_type_count[box_pair] and not (m.opt.disableflags & DisableBit.NATIVECCD):
-    return ("box-box contact gradients require nativeccd disabled; convex box-box replay is not supported",)
-  if not (m.opt.disableflags & DisableBit.MULTICCD):
-    for first, second in (
-      (GeomType.CYLINDER, GeomType.CYLINDER),
-      (GeomType.CYLINDER, GeomType.BOX),
-    ):
-      if m.geom_pair_type_count[math.upper_trid_index(len(GeomType), first.value, second.value)]:
-        return (f"{first.name.lower()}-{second.name.lower()} contact gradients require multiccd disabled",)
   return ()
 
 
@@ -477,12 +467,8 @@ def primitive_vjp(
 def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
   """Gather contact cotangents and differentiate the model's collision paths in one launch."""
   hfield_types = tuple(pair[1] for pair, _ in collision_types if pair[0] == GeomType.HFIELD)
-  pairs = tuple(pair for pair, _ in collision_types if pair[0] != GeomType.HFIELD)
-  kinds = tuple(kind for pair, kind in collision_types if pair[0] != GeomType.HFIELD)
-  contracts = tuple(
-    collision_convex_bwd.convex_contract if kind == CollisionType.CONVEX else _primitive_contract for kind in kinds
-  )
-
+  pairs = tuple(pair for pair, kind in collision_types if kind == CollisionType.PRIMITIVE)
+  convex = any(kind == CollisionType.CONVEX and pair[0] != GeomType.HFIELD for pair, kind in collision_types)
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -512,6 +498,7 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
     # In:
     convex_normal: wp.array[wp.vec3],
     convex_feature: wp.array[wp.vec4i],
+    convex_vertices: wp.array2d[wp.mat33],
     hf_case: wp.array[int],
     hf_prism: wp.array[wp.mat33],
     hf_top: wp.array[wp.mat33],
@@ -583,69 +570,72 @@ def _narrowphase_vjp(collision_types: tuple, deterministic: bool = False):
             dp0, dq0, dgeom1, dq1, _dtype, _dreplay, _dpbar, _ddbar, _dfbar, _doffset = wp.grad(
               collision_convex_bwd.hfield_contract
             )(p0, q0, geom1, q1, wp.static(hfield_types[i]), replay, pos_bar, dist_bar, frame_bar, offset)
-            wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)  # kernel_analyzer: ignore[atomic]
-            wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
-            wp.atomic_add(adj_geom_xpos_out, worldid, g1, dgeom1.pos)  # kernel_analyzer: ignore[atomic]
-            wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)  # kernel_analyzer: ignore[atomic]
+            wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)
+            wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)
+            wp.atomic_add(adj_geom_xpos_out, worldid, g1, dgeom1.pos)
+            wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)
             if adj_contact_includemargin_out:
               adj_contact_includemargin_out[cid] += dgeom1.margin
         return
 
     for i in range(wp.static(len(pairs))):
       if type0 == wp.static(pairs[i][0]) and type1 == wp.static(pairs[i][1]):
-        reference = wp.vec3()
-        feature = wp.vec4i()
-        if wp.static(kinds[i] == CollisionType.CONVEX):
-          reference = convex_normal[cid]
-          feature = convex_feature[cid]
-          if feature[2] < 0:
-            return
-        else:
-          reference, feature = _primitive_witness(
-            p0,
-            q0,
-            p1,
-            q1,
-            s0,
-            s1,
-            wp.static(pairs[i][0]),
-            wp.static(pairs[i][1]),
-            contact_pos_in[cid],
-            contact_dist_in[cid],
-            contact_frame_in[cid],
-            contact_includemargin_in[cid],
-          )
-        if wp.static(pairs[i] == (GeomType.CAPSULE.value, GeomType.CYLINDER.value)) and feature[2] > 0:
-          dp0, dq0, dp1, dq1, _ds0, _ds1, _dreference, _dfeature, dmargin, _dpbar, _ddbar, _dfbar = wp.grad(
-            collision_convex_bwd.capsule_cylinder_contract
-          )(p0, q0, p1, q1, s0, s1, reference, feature, contact_includemargin_in[cid], pos_bar, dist_bar, frame_bar)
-          if adj_contact_includemargin_out:
-            adj_contact_includemargin_out[cid] += dmargin
-        else:
-          # Unpack because Warp gives each contract's wp.grad result a distinct tuple type.
-          dp0, dq0, dp1, dq1, _ds0, _ds1, _dt0, _dt1, _dslot, _dreference, _dfeature, _dpbar, _ddbar, _dfbar = wp.grad(
-            wp.static(contracts[i])
-          )(
-            p0,
-            q0,
-            p1,
-            q1,
-            s0,
-            s1,
-            wp.static(pairs[i][0]),
-            wp.static(pairs[i][1]),
-            contact_geomcollisionid_in[cid],
-            reference,
-            feature,
-            pos_bar,
-            dist_bar,
-            frame_bar,
-          )
-        wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)  # kernel_analyzer: ignore[atomic]
-        wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)  # kernel_analyzer: ignore[atomic]
-        wp.atomic_add(adj_geom_xpos_out, worldid, g1, dp1)  # kernel_analyzer: ignore[atomic]
-        wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)  # kernel_analyzer: ignore[atomic]
+        dp0, dq0, dp1, dq1 = primitive_vjp(
+          p0,
+          q0,
+          p1,
+          q1,
+          s0,
+          s1,
+          wp.static(pairs[i][0]),
+          wp.static(pairs[i][1]),
+          contact_geomcollisionid_in[cid],
+          contact_pos_in[cid],
+          contact_dist_in[cid],
+          contact_frame_in[cid],
+          contact_includemargin_in[cid],
+          pos_bar,
+          dist_bar,
+          frame_bar,
+        )
+        wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)
+        wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)
+        wp.atomic_add(adj_geom_xpos_out, worldid, g1, dp1)
+        wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)
         return
+
+    # All remaining rigid contacts use the same differentiable convex replay.
+    # Emit one contraction even on hands with many distinct mesh pair types.
+    if wp.static(convex):
+      feature = convex_feature[cid]
+      if feature[2] < 0:
+        return
+      local0, local1 = wp.mat33(), wp.mat33()
+      if convex_vertices.shape[0] > 0:
+        local0 = convex_vertices[cid, 0]
+        local1 = convex_vertices[cid, 1]
+      grads = wp.grad(collision_convex_bwd.convex_contract)(
+        p0,
+        q0,
+        p1,
+        q1,
+        s0,
+        s1,
+        type0,
+        type1,
+        local0,
+        local1,
+        convex_normal[cid],
+        feature,
+        pos_bar,
+        dist_bar,
+        frame_bar,
+      )
+      dp0, dq0, dp1, dq1 = grads[0], grads[1], grads[2], grads[3]
+      wp.atomic_add(adj_geom_xpos_out, worldid, g0, dp0)
+      wp.atomic_add(adj_geom_xquat_out, worldid, g0, dq0)
+      wp.atomic_add(adj_geom_xpos_out, worldid, g1, dp1)
+      wp.atomic_add(adj_geom_xquat_out, worldid, g1, dq1)
 
   return kernel
 
@@ -694,6 +684,7 @@ def contact_qpos_vjp(m: Model, d: Data, bc: BackwardContext):
       d.nacon,
       ctx.normal if ctx else None,
       ctx.contact_feature if ctx else None,
+      ctx.vertices if ctx else None,
       ctx.case if ctx else None,
       ctx.prism if ctx else None,
       ctx.top if ctx else None,

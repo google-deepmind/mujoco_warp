@@ -238,6 +238,24 @@ class BackwardFields:
   )
 
 
+@wp.struct
+class ClipWorkspace:
+  """Scratch for one multicontact feature query per probe thread."""
+
+  multiccd_polygon: wp.array2d[wp.vec3]
+  multiccd_clipped: wp.array2d[wp.vec3]
+  multiccd_pnormal: wp.array2d[wp.vec3]
+  multiccd_pdist: wp.array2d[float]
+  multiccd_idx1: wp.array2d[int]
+  multiccd_idx2: wp.array2d[int]
+  multiccd_n1: wp.array2d[wp.vec3]
+  multiccd_n2: wp.array2d[wp.vec3]
+  multiccd_edge: wp.array2d[wp.vec3]
+  multiccd_endvert: wp.array2d[wp.vec3]
+  multiccd_face1: wp.array2d[wp.vec3]
+  multiccd_face2: wp.array2d[wp.vec3]
+
+
 @dataclasses.dataclass
 class CollisionBackwardContext:
   """Reusable collision feature-recovery and replay workspace.
@@ -252,7 +270,9 @@ class CollisionBackwardContext:
   Attributes:
     normal: refined normal of a non-heightfield convex contact       (naconmax, 3)
     contact_feature: support features; [2] < 0 marks probe failure    (naconmax, 4)
-                     capsule/cylinder clips use [2]=cap+1 and [3]=endpoint (-1/-2) or edge (0–15)
+                     [2] > 0 selects a clipped vertex, edge intersection, or projected vertex
+    vertices: local support or clip coordinates, two triples per convex contact
+    clip: multicontact face and polygon scratch
     case: packed replay tag, GJK dimension, and sign bits           (naconmax,)
     prism: heightfield simplex points or frozen witnesses, as rows  (naconmax, 3, 3)
     top: top vertices of the contact's heightfield prism, as rows   (naconmax, 3, 3)
@@ -283,6 +303,8 @@ class CollisionBackwardContext:
   # Non-heightfield convex contact features.
   normal: wp.array[wp.vec3]
   contact_feature: wp.array[wp.vec4i]
+  vertices: wp.array2d[wp.mat33]
+  clip: ClipWorkspace
   # Heightfield replay features.
   case: wp.array[int]
   prism: wp.array[wp.mat33]

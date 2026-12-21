@@ -23,6 +23,43 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import diff
+from mujoco_warp._src.backward import collision_convex as convex_bwd
+from mujoco_warp._src.backward import collision_gjk as gjk_bwd
+from mujoco_warp._src.collision_core import Geom
+from mujoco_warp._src.types import GeomType
+
+
+@wp.kernel(enable_backward=False)
+def _segment_witness(
+  # In:
+  intercept: wp.array[float],
+  slope: wp.array[float],
+  # Out:
+  ends_out: wp.array[wp.vec3i],
+  point_out: wp.array[wp.vec3],
+  valid_out: wp.array[bool],
+):
+  i = wp.tid()
+  cylinder = Geom()
+  cylinder.rot = wp.identity(n=3, dtype=float)
+  cylinder.size = wp.vec3(0.02, 0.05, 0.0)
+  mesh = Geom()
+  mesh.rot = wp.identity(n=3, dtype=float)
+  a = wp.vec3(intercept[i] - 0.1 * slope[i], 0.021, -0.1)
+  b = wp.vec3(intercept[i] + 0.1 * slope[i], 0.021, 0.1)
+  vertices = wp.matrix_from_rows(a, b, b)
+  edge = gjk_bwd._mesh_feature(mesh, vertices, 0)
+  feature = wp.vec4i()
+  ends = gjk_bwd._segment_ends(cylinder, edge, GeomType.CYLINDER.value, GeomType.MESH.value, feature)
+  ends_out[i] = ends
+  feature[0] = gjk_bwd._end_feature(GeomType.CYLINDER.value, feature[0], ends[0])
+  feature[1] = gjk_bwd._end_feature(GeomType.MESH.value, feature[1], ends[1])
+  normal = wp.vec3(0.0, 1.0, 0.0)
+  dist, point, frame = convex_bwd._convex_replay(
+    cylinder, mesh, GeomType.CYLINDER.value, GeomType.MESH.value, normal, feature, wp.mat33(), vertices
+  )
+  point_out[i] = point
+  valid_out[i] = convex_bwd._valid_contact(dist, point, frame, dist, point + wp.vec3(0.0, 0.0, 10.16), normal, 1.0e-6, 0.1)
 
 
 def _velocity_loss_grad(mjm, d, seed, nstep, eps):
@@ -42,6 +79,92 @@ def _velocity_loss_grad(mjm, d, seed, nstep, eps):
 
 
 class ConvexContactTest(parameterized.TestCase):
+  def test_finite_segment_witness(self):
+    """An infinite-line solution 10.16 m away must clamp to a cylinder rim."""
+    ends = wp.empty(4, dtype=wp.vec3i)
+    point = wp.full(4, wp.vec3(wp.inf), dtype=wp.vec3)
+    valid = wp.full(4, True, dtype=bool)
+    wp.launch(
+      _segment_witness,
+      dim=4,
+      inputs=[wp.array([0.01016, -0.01016, 0.0, 0.0], dtype=float), wp.array([0.001, 0.001, 0.001, 0.1], dtype=float)],
+      outputs=[ends, point, valid],
+    )
+    np.testing.assert_array_equal(ends.numpy(), [[-1, 0, 0], [1, 0, 0], [0, 0, 1], [0, 0, 0]])
+    np.testing.assert_array_less(np.abs(point.numpy()[:2, 2]), 0.051)
+    np.testing.assert_array_equal(valid.numpy(), False)
+
+  @parameterized.product(
+    nworld=(1, 2),
+    case=(
+      ("sphere", "disable", 1),
+      ("ellipsoid", "disable", 1),
+      ("capsule", "enable", 2),
+      ("cylinder", "enable", 2),
+      ("box", "enable", 4),
+      ("mesh", "enable", 4),
+      ("boxbox", "enable", 4),
+    ),
+  )
+  def test_convex_contacts(self, nworld, case):
+    """Hold the active face or generator fixed across a normal translation."""
+    kind, multiccd, ncontact = case
+    floor = 'type="mesh" mesh="floor"' if kind != "boxbox" else 'type="box" size=".32 .25 .1"'
+    shape = {
+      "sphere": 'type="sphere" size=".05"',
+      "ellipsoid": 'type="ellipsoid" size=".06 .04 .05"',
+      "capsule": 'type="capsule" zaxis="1 0 0" size=".05 .2"',
+      "cylinder": 'type="cylinder" zaxis="1 0 0" size=".05 .2"',
+      "box": 'type="box" size=".12 .08 .05"',
+      "boxbox": 'type="box" size=".12 .08 .05"',
+      "mesh": 'type="mesh" mesh="block"',
+    }[kind]
+    mjm, _, m, _ = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option gravity="0 0 0" iterations="60" tolerance="1e-10" ccd_tolerance="1e-9">
+          <flag multiccd="{multiccd}"/>
+        </option>
+        <asset>
+          <mesh name="floor" vertex="-.32 -.25 -.1 .32 -.25 -.1 .32 .25 -.1 -.32 .25 -.1
+                                      -.32 -.25 .1 .32 -.25 .1 .32 .25 .1 -.32 .25 .1"/>
+          <mesh name="block" vertex="-.12 -.08 -.05 .12 -.08 -.05 .12 .08 -.05 -.12 .08 -.05
+                                      -.12 -.08 .05 .12 -.08 .05 .12 .08 .05 -.12 .08 .05"/>
+        </asset>
+        <worldbody>
+          <geom {floor} condim="1"/>
+          <body pos=".17 .018 .143">
+            <joint type="slide" axis="0 0 1"/>
+            <geom {shape} condim="1" mass=".7"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=8,
+      njmax=16,
+    )
+    # One pair can produce four contacts. Reuse one EPA workspace row per world.
+    d, out = [mjw.make_data(mjm, nworld=nworld, nconmax=8, nccdmax=1, njmax=16) for _ in range(2)]
+    d.qpos.assign(np.array([[0.001], [-0.002]], np.float32)[:nworld])
+    d.qvel.assign(np.array([[-0.12], [0.03]], np.float32)[:nworld])
+    seed = np.array([[0.7], [-0.45]], np.float32)[:nworld]
+    out.qvel.fill_(wp.inf)
+    with wp.Tape() as tape:
+      mjw.step(m, d, out)
+    step = next(diff.recorded_states(tape))[1]
+    tape.backward(grads={out.qvel: wp.array(seed)})
+    self.assertEqual(out.nacon.numpy()[0], ncontact * nworld)
+    ctx = step.context.collision_ctx
+    self.assertTrue(
+      np.all(ctx.contact_feature.numpy()[: nworld * ncontact, 2] >= 0), ctx.contact_feature.numpy()[: nworld * ncontact]
+    )
+    np.testing.assert_array_equal(ctx.overflow.numpy(), 0)
+    expected = _velocity_loss_grad(mjm, d, seed, nstep=1, eps=1e-5)
+    np.testing.assert_allclose(d.qpos.grad.numpy(), expected, rtol=4e-3, atol=3e-4)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.qpos.grad.numpy()))
+
   @parameterized.product(nworld=(1, 2), terrain=(False, True), cone=("pyramidal", "elliptic"))
   def test_contact_replay(self, nworld, terrain, cone):
     """Reuse the contact workspace across steps and compare the result to the forward derivative."""
