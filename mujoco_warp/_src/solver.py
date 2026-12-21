@@ -29,6 +29,7 @@ from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import support
 from mujoco_warp._src import types
+from mujoco_warp._src.block_cholesky import PARTIAL_TILE_MAX
 from mujoco_warp._src.block_cholesky import clz64
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_augmented_factorize_solve_newton_func
 from mujoco_warp._src.block_cholesky import create_blocked_cholesky_factorize_solve_func
@@ -177,6 +178,17 @@ def create_solver_context(
     h_col_cnt = wp.empty((nworld, ntiles), dtype=int) if alloc_multi_block else None
     h_tile_is_diag = wp.empty((nworld, ntiles), dtype=int) if alloc_sparse_tiles else None
     h_rhs_work = wp.empty((nworld, nv_pad, 1), dtype=float) if alloc_sparse_tiles else None
+    # later factorizations redo only the columns that the rows changed since reach; the single-block
+    # path takes them on tiles of up to 16 x 16, the multi-block path propagated up front
+    alloc_dirty = (
+      alloc_sparse_tiles
+      and alloc_incremental
+      # the dense H update marks no tiles
+      and m.is_sparse
+      and ntiles <= 64
+      and (alloc_multi_block or m.M_tile_size <= PARTIAL_TILE_MAX)
+    )
+    h_dirty = wp.empty((nworld, 2 if alloc_multi_block else 1), dtype=wp.uint64) if alloc_dirty else None
   else:
     hfactor = wp.empty((nworld, 0, 0), dtype=float)
     h_tile_nz = None
@@ -186,6 +198,7 @@ def create_solver_context(
     h_col_cnt = None
     h_tile_is_diag = None
     h_rhs_work = None
+    h_dirty = None
 
   alloc_cap_ls = _has_capstan(m)
   alloc_cap_h = alloc_h and alloc_cap_ls
@@ -213,8 +226,8 @@ def create_solver_context(
     prev_Mgrad=wp.empty((nworld, nv), dtype=float) if alloc_mgrad else wp.empty((nworld, 0), dtype=float),
     h=h,
     hfactor=hfactor,
-    # an elliptic contact has three rows or more
-    cone_ids=wp.empty((nworld, njmax // 3), dtype=int) if elliptic_incremental else None,
+    # an elliptic contact has three rows or more; only the one-tile kernel lists them
+    cone_ids=wp.empty((nworld, njmax // 3 if nv <= types.H_ONE_TILE_MAX else 0), dtype=int) if elliptic_incremental else None,
     quad_changed_ids=wp.empty((nworld, njmax), dtype=int) if alloc_incremental else wp.empty((nworld, 0), dtype=int),
     quad_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
     state_changed_count=wp.empty((nworld,), dtype=int) if alloc_incremental else wp.empty((0,), dtype=int),
@@ -229,6 +242,7 @@ def create_solver_context(
     h_col_cnt=h_col_cnt,
     h_tile_is_diag=h_tile_is_diag,
     h_rhs_work=h_rhs_work,
+    h_dirty=h_dirty,
     inertia_scale=wp.empty((nworld,), dtype=float),
     cone_coef=wp.empty((nworld, njmax), dtype=types.vec6) if alloc_cone_rows else None,
     # tile-loaded in whole chunks, like efc.D
@@ -4887,7 +4901,12 @@ def _update_gradient_h_incremental_sparse_func(permuted: bool = False):
 
 
 @cache_kernel
-def _update_gradient_h_incremental_sparse(max_records: int = 0, permuted: bool = False, deterministic: bool = False):
+def _update_gradient_h_incremental_sparse(
+  max_records: int = 0, permuted: bool = False, mark_tile: int = 0, deterministic: bool = False
+):
+  """mark_tile: marks the factorization tiles of this size that the changed rows touch (0: none)."""
+  MARK_TILE = mark_tile
+  PERMUTED = permuted
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -4911,8 +4930,22 @@ def _update_gradient_h_incremental_sparse(max_records: int = 0, permuted: bool =
     slots_per_world: int,
     # Out:
     ctx_h_out: wp.array3d[float],
+    ctx_h_dirty_out: wp.array2d[wp.uint64],
   ):
     worldid, slot, lane = wp.tid()
+    if wp.static(MARK_TILE > 0):
+      # a second pass over the rows: marking in the update's loop over entries measured slower
+      tiles = wp.uint64(0)
+      for change_idx in range(slot, quad_changed_count_in[worldid], slots_per_world):
+        efcid = quad_changed_ids_in[worldid, change_idx]
+        rowadr = efc_J_rowadr_in[worldid, efcid]
+        for i in range(lane, efc_J_rownnz_in[worldid, efcid], wp.static(JTDAJ_THREADS_PER_GROUP)):
+          col = efc_J_colind_in[worldid, 0, rowadr + i]
+          if wp.static(PERMUTED):
+            col = h_perm[col]
+          tiles = tiles | (wp.uint64(1) << wp.uint64(col // wp.static(MARK_TILE)))
+      if tiles != wp.uint64(0):
+        wp.atomic_or(ctx_h_dirty_out, worldid, 0, tiles)  # kernel_analyzer: ignore[atomic]
     update_gradient_h_incremental_sparse_fn(
       h_perm,
       efc_J_rownnz_in,
@@ -7013,12 +7046,15 @@ def _prepare_h_rhs_work(
   skip_unchanged: bool = False,
   skip_noflip: bool = False,
   permuted: bool = False,
+  propagate: bool = False,
 ):
+  """propagate: also turns the marked tiles into the columns to factor again (h_dirty[:, 1])."""
   TILE_SIZE = tile_size
   NV = nv
   SKIP_UNCHANGED = skip_unchanged
   SKIP_NOFLIP = skip_noflip
   PERMUTED = permuted
+  PROPAGATE = propagate
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def kernel(
@@ -7029,13 +7065,21 @@ def _prepare_h_rhs_work(
     ctx_grad_in: wp.array2d[float],
     ctx_h_in: wp.array3d[float],
     tile_is_diag_in: wp.array2d[int],
+    row_mask_in: wp.array3d[wp.uint64],
     quad_changed_count_in: wp.array[int],
     state_changed_count_in: wp.array[int],
     # Out:
     ctx_hfactor_out: wp.array3d[float],
     rhs_work_out: wp.array3d[float],
+    ctx_h_dirty_out: wp.array2d[wp.uint64],
   ):
     worldid, dof = wp.tid()
+
+    # a full factorization starts the marks of the rows that change after it
+    if wp.static(not SKIP_UNCHANGED):
+      if ctx_h_dirty_out and dof == 0:
+        for i in range(ctx_h_dirty_out.shape[1]):
+          ctx_h_dirty_out[worldid, i] = wp.uint64(0)
 
     if ctx_done_in[worldid]:
       return
@@ -7043,6 +7087,19 @@ def _prepare_h_rhs_work(
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
         return
+
+    if wp.static(PROPAGATE):
+      # a column changes with its own tiles or with a column it reads
+      if dof == 0 and quad_changed_count_in[worldid] > 0:
+        dirty = ctx_h_dirty_out[worldid, 0]
+        ntiles = row_mask_in.shape[1]
+        for tk_rev in range(ntiles):
+          tc = ntiles - 1 - tk_rev
+          bit = wp.uint64(1) << wp.uint64(tc)
+          if ((dirty & bit) | (dirty & row_mask_in[worldid, tc, 0])) != wp.uint64(0):
+            dirty = dirty | bit
+        ctx_h_dirty_out[worldid, 0] = wp.uint64(0)
+        ctx_h_dirty_out[worldid, 1] = dirty
 
     tk = dof // wp.static(TILE_SIZE)
     is_diag = tile_is_diag_in[worldid, tk] != 0
@@ -7124,18 +7181,19 @@ def _unpermute_h_solution(
 
 
 @cache_kernel
-def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_noflip: bool = False):
+def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_noflip: bool = False, partial: bool = False):
   """Factors the panel of tile column tk and the diagonal tile of column tk - 1.
 
   Left-looking: S_ij = H_ij - sum_{r>j} R_ir @ R_jr', read from the upper triangle only.
   Threadblock 0 takes R_(tk-1)tk and then U_(tk-1)(tk-1), which the next launch solves its panel
   against; the other threadblocks share the rest of the panel. Every tile also applies its part of
   the forward substitution R y = b to rhs_work, which is all that worlds keeping their
-  factorization (skip_unchanged) do.
+  factorization (skip_unchanged) do; with partial, so do the columns off the paths of changed rows.
   """
   TILE_SIZE = tile_size
   SKIP_UNCHANGED = skip_unchanged
   SKIP_NOFLIP = skip_noflip
+  PARTIAL = partial
 
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False, module_options={"enable_mathdx_gemm": False})
   def kernel(
@@ -7150,6 +7208,7 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
     col_cnt_in: wp.array2d[int],
     quad_changed_count_in: wp.array[int],
     state_changed_count_in: wp.array[int],
+    ctx_h_dirty_in: wp.array2d[wp.uint64],
     # Out:
     ctx_hfactor_out: wp.array3d[float],
     rhs_work_out: wp.array3d[float],
@@ -7160,12 +7219,14 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
     if wp.static(SKIP_NOFLIP):
       if state_changed_count_in[worldid] == 0:
         return
-    factor = True
-    src = ctx_h_in
+    refactor = True
     if wp.static(SKIP_UNCHANGED):
       if quad_changed_count_in[worldid] == 0:
-        factor = False
-        src = ctx_hfactor_out
+        refactor = False
+    dirty = wp.uint64(0)
+    if wp.static(PARTIAL):
+      if refactor:
+        dirty = ctx_h_dirty_in[worldid, 1]
     # panel tiles of column tk other than (tk - 1, tk), which is last in the ascending list
     npanel = int(0)
     chained = False
@@ -7211,6 +7272,13 @@ def _cholesky_sparse_column(tile_size: int, skip_unchanged: bool = False, skip_n
         ti = col_list_in[worldid, tk, task]
       i = ti * wp.static(TILE_SIZE)
       j = tj * wp.static(TILE_SIZE)
+      # a column off the paths of changed rows keeps its factor
+      factor = refactor
+      if wp.static(PARTIAL):
+        factor = refactor and (dirty & (wp.uint64(1) << wp.uint64(tj))) != wp.uint64(0)
+      src = ctx_h_in
+      if not factor:
+        src = ctx_hfactor_out
       S_ij = wp.tile_load(
         src[worldid], shape=(TILE_SIZE, TILE_SIZE), offset=(i, j), storage="shared", bounds_check=False, aligned=True
       )
@@ -7335,6 +7403,7 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
   skip_noflip: bool = False,
   search_dot_out: Optional[wp.array[float]] = None,
   newton_decrement_out: Optional[wp.array[float]] = None,
+  h_dirty: Optional[wp.array2d[wp.uint64]] = None,
 ):
   """Left-looking multi-block 32x32 reverse sparse-tile Cholesky factorization and solve."""
   if quad_changed is None:
@@ -7342,7 +7411,8 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
   if state_changed is None:
     state_changed = quad_changed
   ntiles = m.nv_pad // m.M_tile_size
-  col_k = _cholesky_sparse_column(m.M_tile_size, skip_unchanged, skip_noflip)
+  partial = skip_unchanged and h_dirty is not None
+  col_k = _cholesky_sparse_column(m.M_tile_size, skip_unchanged, skip_noflip, partial)
   # Threadblocks that find no tile still cost a launch slot, so high nworld gets few per world.
   max_groups = max(1, _CHOLESKY_MULTIBLOCK_THREADBLOCKS // d.nworld)
   for tk in range(ntiles, 0, -1):
@@ -7352,7 +7422,7 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
     wp.launch_tiled(
       col_k,
       dim=(groups, d.nworld),
-      inputs=[tk, groups, done, h, h_row_mask, h_tile_is_diag, h_col_list, h_col_cnt, quad_changed, state_changed],
+      inputs=[tk, groups, done, h, h_row_mask, h_tile_is_diag, h_col_list, h_col_cnt, quad_changed, state_changed, h_dirty],
       outputs=[hfactor, h_rhs_work],
       block_dim=128,
     )
@@ -7415,6 +7485,7 @@ def _update_gradient_cholesky_blocked_sparse_tiles(
       ctx_col_mask_in[worldid],
       ctx_tile_is_diag_in[worldid],
       matrix_size,
+      wp.uint64(0),
       ctx_hfactor[worldid],
       ctx_search_out[worldid],
     )
@@ -7432,14 +7503,16 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
   vector_size: int,
   skip_noflip: bool = False,
   compute_sums: bool = True,
+  partial: bool = False,
 ):
   """Blocked sparse-tile Cholesky that skips factorization when no constraints changed."""
   SKIP_NOFLIP = skip_noflip
   COMPUTE_SUMS = compute_sums
+  PARTIAL = partial
   factor_solve = (
-    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size)
+    create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(tile_size, matrix_size, vector_size, partial)
     if compute_sums
-    else create_blocked_cholesky_sparse_tiles_factorize_solve_func(tile_size, matrix_size, vector_size)
+    else create_blocked_cholesky_sparse_tiles_factorize_solve_func(tile_size, matrix_size, vector_size, partial)
   )
   solve_only = (
     create_blocked_cholesky_sparse_tiles_solve_newton_func(tile_size, matrix_size, vector_size)
@@ -7466,6 +7539,7 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
     state_changed_count_in: wp.array[int],
     ctx_hfactor: wp.array3d[float],
     # Out:
+    ctx_h_dirty_out: wp.array2d[wp.uint64],
     ctx_search_out: wp.array3d[float],
     ctx_search_dot_out: wp.array[float],
     ctx_newton_decrement_out: wp.array[float],
@@ -7480,6 +7554,9 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
         return
 
     if quad_changed_count_in[worldid] > 0:
+      dirty = wp.uint64(0)
+      if wp.static(PARTIAL):
+        dirty = ctx_h_dirty_out[worldid, 0]
       sums = factor_solve(
         ctx_h_in[worldid],
         ctx_grad_in[worldid],
@@ -7488,9 +7565,13 @@ def _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
         ctx_col_mask_in[worldid],
         ctx_tile_is_diag_in[worldid],
         matrix_size,
+        dirty,
         ctx_hfactor[worldid],
         ctx_search_out[worldid],
       )
+      if wp.static(PARTIAL):
+        # every thread read the mask before the factorization's first barrier
+        ctx_h_dirty_out[worldid, 0] = wp.uint64(0)
     else:
       sums = solve_only(
         ctx_hfactor[worldid],
@@ -7866,6 +7947,7 @@ def _prepare_cholesky_sparse_tiles(
   efm_con: Optional[tuple] = None,
   include_efc: bool = True,
   sym_stream: Optional[wp.Stream] = None,
+  h_dirty: Optional[wp.array2d[wp.uint64]] = None,
 ):
   """Computes h tile sparsity, runs symbolic tile Cholesky, and fills hfactor and h_rhs_work."""
   if quad_changed is None:
@@ -7894,11 +7976,13 @@ def _prepare_cholesky_sparse_tiles(
       include_efc,
       permuted,
     )
+  # the multi-block factorization reads the columns to factor again
+  propagate = skip_unchanged and h_dirty is not None and h_col_list is not None
   wp.launch(
-    _prepare_h_rhs_work(m.M_tile_size, m.nv, skip_unchanged, skip_noflip, permuted),
+    _prepare_h_rhs_work(m.M_tile_size, m.nv, skip_unchanged, skip_noflip, permuted, propagate),
     dim=(d.nworld, m.nv_pad),
-    inputs=[m.h_invperm, done, rhs, h, h_tile_is_diag, quad_changed, state_changed],
-    outputs=[hfactor, h_rhs_work],
+    inputs=[m.h_invperm, done, rhs, h, h_tile_is_diag, h_row_mask, quad_changed, state_changed],
+    outputs=[hfactor, h_rhs_work, h_dirty],
   )
 
 
@@ -7945,14 +8029,18 @@ def _cholesky_factorize_solve(
   skip_unchanged: bool = False,
   skip_noflip: bool = False,
   sym_stream: Optional[wp.Stream] = None,
+  quad_changed: Optional[wp.array] = None,
 ):
   """Cholesky factorize ctx.h and form the Newton search direction.
 
   If skip_unchanged is True (blocked path only), worlds where no constraints
   changed reuse the cached factorization in hfactor instead of refactorizing.
+  quad_changed overrides which worlds count as changed on the blocked paths (default:
+  ctx.quad_changed_count when skip_unchanged, else d.nefc).
   """
-  if _hold_sleeping(m):
+  if quad_changed is None:
     quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
+  if _hold_sleeping(m):
     state_changed = ctx.state_changed_count if skip_noflip else quad_changed
     wp.launch(
       _mask_sleeping_h(skip_unchanged, skip_noflip, _use_h_perm(m)),
@@ -7980,8 +8068,8 @@ def _cholesky_factorize_solve(
           ctx.done,
           ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)),
           ctx.h,
-          ctx.quad_changed_count,
-          ctx.state_changed_count if skip_noflip else ctx.quad_changed_count,
+          quad_changed,
+          ctx.state_changed_count if skip_noflip else quad_changed,
           ctx.hfactor,
         ],
         outputs=[
@@ -8005,7 +8093,6 @@ def _cholesky_factorize_solve(
       )
   else:
     permuted = _use_h_perm(m)
-    quad_changed = ctx.quad_changed_count if skip_unchanged else d.nefc
     state_changed = ctx.state_changed_count if skip_noflip else quad_changed
     _prepare_cholesky_sparse_tiles(
       m,
@@ -8028,6 +8115,7 @@ def _cholesky_factorize_solve(
       ctx.h_col_cnt,
       efm_con=ctx.efm_con,
       sym_stream=sym_stream,
+      h_dirty=ctx.h_dirty,
     )
     sol_out = ctx.h_rhs_work if permuted else ctx.search.reshape(shape=(d.nworld, m.nv, 1))
     if ctx.h_col_list is not None:
@@ -8053,12 +8141,15 @@ def _cholesky_factorize_solve(
         skip_noflip,
         None if permuted else ctx.search_dot,
         None if permuted else ctx.newton_decrement,
+        ctx.h_dirty,
       )
     elif skip_unchanged:
       if ctx.hfactor.ptr == ctx.h.ptr:
         raise ValueError("skip_unchanged requires separate h and hfactor buffers")
       wp.launch_tiled(
-        _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(m.M_tile_size, m.nv_pad, m.nv, skip_noflip, not permuted),
+        _update_gradient_cholesky_blocked_sparse_tiles_skip_unchanged(
+          m.M_tile_size, m.nv_pad, m.nv, skip_noflip, not permuted, ctx.h_dirty is not None
+        ),
         dim=d.nworld,
         inputs=[
           ctx.done,
@@ -8068,11 +8159,12 @@ def _cholesky_factorize_solve(
           ctx.h_row_mask,
           ctx.h_col_mask,
           ctx.h_tile_is_diag,
-          ctx.quad_changed_count,
+          quad_changed,
           state_changed,
           ctx.hfactor,
         ],
         outputs=[
+          ctx.h_dirty,
           sol_out,
           ctx.search_dot,
           ctx.newton_decrement,
@@ -8166,6 +8258,7 @@ def _eff_cholesky_blocked_sparse_tiles(tile_size: int, matrix_size: int, vector_
       col_mask_in[worldid],
       tile_is_diag_in[worldid],
       matrix_size,
+      wp.uint64(0),
       hfactor_out[worldid],
       res_out[worldid],
     )
@@ -9032,6 +9125,163 @@ def _newton_direction_elliptic_sparse(m: types.Model, d: types.Data, ctx: Solver
   )
 
 
+@cache_kernel
+def _add_cone_contacts_sparse(max_condim: int, skip_unchanged: bool, permuted: bool, mark_tile: int = 0):
+  """Adds scale times the curvature of the contacts in the cone's middle zone to H (sparse J).
+
+  mark_tile: marks the factorization tiles of this size that these contacts touch (0: none).
+  """
+  MAX_CONDIM = max_condim
+  SKIP_UNCHANGED = skip_unchanged
+  PERMUTED = permuted
+  MARK_TILE = mark_tile
+  curvature_terms, hessian_entry = elliptic_curvature_funcs(max_condim, False)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    h_perm: wp.array[int],
+    # Data in:
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    efc_id_in: wp.array2d[int],
+    efc_jtdaj_adr_in: wp.array2d[int],
+    efc_jtdaj_nblock_in: wp.array[int],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_D_in: wp.array2d[float],
+    efc_state_in: wp.array2d[int],
+    # In:
+    ctx_Jaref_in: wp.array2d[float],
+    ctx_done_in: wp.array[bool],
+    refactor_count_in: wp.array[int],
+    groups_per_world: int,
+    scale: float,
+    # Out:
+    ctx_h_out: wp.array3d[float],
+    ctx_h_dirty_out: wp.array2d[wp.uint64],
+  ):
+    worldid, slot, lane = wp.tid()
+    if ctx_done_in[worldid]:
+      return
+    if wp.static(SKIP_UNCHANGED):
+      if refactor_count_in[worldid] == 0:
+        return
+    lanes = wp.static(JTDAJ_THREADS_PER_GROUP)
+    tiles = wp.uint64(0)
+    for blockid in range(slot, efc_jtdaj_nblock_in[worldid], groups_per_world):
+      head_row = efc_jtdaj_adr_in[worldid, blockid]
+      if efc_state_in[worldid, head_row] != types.ConstraintState.CONE.value:
+        continue
+      head_adr = efc_J_rowadr_in[worldid, head_row]
+      support = efc_J_rownnz_in[worldid, head_row]
+      if wp.static(MARK_TILE > 0):
+        # the contact's whole support, as the tile pattern takes it, also when its curvature is zero
+        for i in range(lane, support, lanes):
+          col = efc_J_colind_in[worldid, 0, head_adr + i]
+          if wp.static(PERMUTED):
+            col = h_perm[col]
+          tiles = tiles | (wp.uint64(1) << wp.uint64(col // wp.static(MARK_TILE)))
+      conid = efc_id_in[worldid, head_row]
+      if wp.static(MAX_CONDIM == 3):
+        condim = int(3)
+      else:
+        condim = contact_dim_in[conid]
+      terms = curvature_terms(
+        opt_impratio_invsqrt, efc_D_in, contact_friction_in[conid], ctx_Jaref_in, worldid, head_row, condim
+      )
+      if terms[12] == 0.0:
+        continue
+      # the rows of a contact are stored one after the other over the same columns
+      rowadr = types.vec6i(head_adr, head_adr, head_adr, head_adr, head_adr, head_adr)
+      for dim in range(1, wp.static(MAX_CONDIM)):
+        rowadr[dim] = head_adr + dim * support
+      n_entries = support * (support + 1) // 2
+      for entry in range(lane, n_entries, lanes):
+        block_col = int((wp.sqrt(float(8 * entry + 1)) - 1.0) * 0.5)
+        block_row = entry - block_col * (block_col + 1) // 2
+        hval = hessian_entry(efc_J_in, terms, rowadr, worldid, block_row, block_col, condim)
+        if hval != 0.0:
+          dof_row = efc_J_colind_in[worldid, 0, head_adr + block_row]
+          dof_col = efc_J_colind_in[worldid, 0, head_adr + block_col]
+          if wp.static(PERMUTED):
+            dof_row = h_perm[dof_row]
+            dof_col = h_perm[dof_col]
+          # not launched with deterministic atomics (_incremental_elliptic)
+          wp.atomic_add(
+            ctx_h_out[worldid, wp.min(dof_row, dof_col)], wp.max(dof_row, dof_col), scale * hval
+          )  # kernel_analyzer: ignore[atomic]
+    if wp.static(MARK_TILE > 0):
+      if tiles != wp.uint64(0):
+        wp.atomic_or(ctx_h_dirty_out, worldid, 0, tiles)  # kernel_analyzer: ignore[atomic]
+
+  return kernel
+
+
+def _add_cone_contacts_h(
+  m: types.Model, d: types.Data, ctx: SolverContext, refactor: wp.array, skip_unchanged: bool, scale: float
+):
+  """Adds (scale 1) or removes (scale -1) the curvature of the cone contacts in ctx.h.
+
+  Both mark the contacts' tiles for partial refactorization: taking them out marks what the next
+  factorization must redo.
+  """
+  permuted = _use_h_perm(m)
+  max_condim = max(3, int(m.nmaxcondim))
+  mark_tile = m.M_tile_size if ctx.h_dirty is not None else 0
+  kernel = _add_cone_contacts_sparse(max_condim, skip_unchanged, permuted, mark_tile)
+  groups_per_world = jtdaj_groups_per_world(d.nworld, d.njmax, kernel)
+  wp.launch(
+    kernel,
+    dim=(d.nworld, groups_per_world, JTDAJ_THREADS_PER_GROUP),
+    inputs=[
+      m.opt.impratio_invsqrt,
+      m.h_perm,
+      d.contact.friction,
+      d.contact.dim,
+      d.efc.id,
+      d.efc.jtdaj_adr,
+      d.efc.jtdaj_nblock,
+      d.efc.J_rownnz,
+      d.efc.J_rowadr,
+      d.efc.J_colind,
+      d.efc.J,
+      d.efc.D,
+      d.efc.state,
+      ctx.Jaref,
+      ctx.done,
+      refactor,
+      groups_per_world,
+      scale,
+    ],
+    outputs=[ctx.h, ctx.h_dirty],
+  )
+
+
+def _newton_direction_elliptic(
+  m: types.Model,
+  d: types.Data,
+  ctx: SolverContext,
+  skip_unchanged: bool,
+  skip_noflip: bool,
+  sym_stream: Optional[wp.Stream] = None,
+):
+  """Newton direction from the incremental elliptic base Hessian plus the cone contacts."""
+  if m.nv <= types.H_ONE_TILE_MAX:
+    _newton_direction_elliptic_sparse(m, d, ctx, skip_noflip)
+    return
+  # the blocked factorizations read h and write hfactor: the cone contacts are added to h for the
+  # factorization and taken out again (the rounding this leaves lasts until the next solve rebuilds
+  # h); a contact in the cone's middle zone counts as a state change
+  refactor = ctx.state_changed_count if skip_unchanged else d.nefc
+  _add_cone_contacts_h(m, d, ctx, refactor, skip_unchanged, 1.0)
+  _cholesky_factorize_solve(m, d, ctx, skip_unchanged, skip_noflip, sym_stream, quad_changed=refactor)
+  _add_cone_contacts_h(m, d, ctx, refactor, skip_unchanged, -1.0)
+
+
 def _update_mgrad_cg(m: types.Model, d: types.Data, ctx: SolverContext):
   """Computes Mgrad = M^-1 grad for CG (accounting for discrete effective metric)."""
   if m.opt.integrator == types.IntegratorType.DISCRETE:
@@ -9362,7 +9612,7 @@ def solve_hessian(m: types.Model, d: types.Data, ctx: SolverContext):
     )
 
   if ctx.cone_ids is not None:
-    _newton_direction_elliptic_sparse(m, d, ctx, False)
+    _newton_direction_elliptic(m, d, ctx, False, False, sym_stream=sym_stream)
   else:
     _cholesky_factorize_solve(m, d, ctx, sym_stream=sym_stream)
 
@@ -9372,13 +9622,14 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
   if m.is_sparse:
     permuted = _use_h_perm(m)
-    inc_kernel = _update_gradient_h_incremental_sparse(0, permuted, False)
+    mark_tile = m.M_tile_size if ctx.h_dirty is not None else 0
+    inc_kernel = _update_gradient_h_incremental_sparse(0, permuted, mark_tile, False)
     slots = jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
     if det_atomics:
       support = m.max_efc_J_rownnz
       entries_per_lane = ceil((support * (support + 1) // 2) / JTDAJ_THREADS_PER_GROUP)
       max_records = ceil(ctx.quad_changed_ids.shape[1] / slots) * entries_per_lane
-      inc_kernel = _update_gradient_h_incremental_sparse(max_records, permuted, True)
+      inc_kernel = _update_gradient_h_incremental_sparse(max_records, permuted, mark_tile, True)
     wp.launch(
       inc_kernel,
       dim=(d.nworld, slots, JTDAJ_THREADS_PER_GROUP),
@@ -9394,7 +9645,7 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
         ctx.quad_changed_count,
         slots,
       ],
-      outputs=[ctx.h],
+      outputs=[ctx.h, ctx.h_dirty],
     )
   else:
     # two groups per world keep busy iterations at large nworld as fast as one thread per element
@@ -9456,7 +9707,7 @@ def _update_gradient_incremental(
     wp.wait_stream(h_stream)
 
   if ctx.cone_ids is not None:
-    _newton_direction_elliptic_sparse(m, d, ctx, stable_fast)
+    _newton_direction_elliptic(m, d, ctx, True, stable_fast)
   else:
     _cholesky_factorize_solve(m, d, ctx, skip_unchanged=True, skip_noflip=stable_fast)
   if _hold_sleeping(m):
@@ -9754,14 +10005,15 @@ def _incremental_elliptic(m: types.Model) -> bool:
   """Whether elliptic cones keep an incremental base Hessian, with the cone terms added on top.
 
   The base holds M and the quadratic rows, which change when a row changes state. The curvature of
-  a contact in the cone's middle zone changes with every iterate; it is added to the tile that is
-  factored.
+  a contact in the cone's middle zone changes with every iterate; it is added for the factorization
+  only.
   """
   return (
     m.opt.solver == types.SolverType.NEWTON
     and m.opt.cone == types.ConeType.ELLIPTIC
     and m.is_sparse
-    and m.nv <= types.H_ONE_TILE_MAX
+    # the blocked incremental path is not run-to-run reproducible with deterministic atomics
+    and (m.nv <= types.H_ONE_TILE_MAX or not (m.opt.deterministic & types.DeterminismType.ATOMICS))
     and m.opt.integrator != types.IntegratorType.DISCRETE
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and not _has_capstan(m)

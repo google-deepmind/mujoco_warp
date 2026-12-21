@@ -3426,8 +3426,8 @@ class SolverContext:
   cone_coef: Optional[wp.array] = None
   cone_weight: Optional[wp.array] = None
   cone_base: Optional[wp.array] = None
-  # sparse elliptic Newton: first rows of the contacts in the cone's middle zone per world, where
-  # ctx.h is the incremental base Hessian without their curvature (None otherwise)
+  # sparse elliptic Newton where ctx.h is the incremental base Hessian without the curvature of the
+  # contacts in the cone's middle zone (None otherwise); up to one tile it lists their first rows
   cone_ids: Optional[wp.array] = None
   # only allocated when the sparse-tile pattern is detected from the values of H
   h_tile_nz: Optional[wp.array3d[int]] = None
@@ -3438,6 +3438,8 @@ class SolverContext:
   # holds whether each diagonal tile has off-diagonal entries until the symbolic factorization
   h_tile_is_diag: Optional[wp.array2d[int]] = None
   h_rhs_work: Optional[wp.array3d[float]] = None
+  # tiles touched by rows changed since the last factorization (multi-block: and their columns)
+  h_dirty: Optional[wp.array2d[wp.uint64]] = None
   cap_H: Optional[wp.array4d[float]] = None
   cap_sigma: Optional[wp.array2d[int]] = None
   cap_tab_n: Optional[wp.array2d[int]] = None

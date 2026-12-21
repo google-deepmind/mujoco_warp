@@ -374,16 +374,25 @@ def clz64(x: wp.uint64) -> int: ...
 def _tile_sync(): ...
 
 
+# The largest tiles the single-block factorization refactors partially on: with larger ones the kept
+# columns' own tiles cost more resident blocks than they save.
+PARTIAL_TILE_MAX = 16
+
+
 @lru_cache(maxsize=None)
 def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
   block_size: int,
   matrix_size_static: int,
   with_newton_decrement: bool,
   vector_size_static: int,
+  partial: bool = False,
 ):
   WITH_NEWTON_DECREMENT = with_newton_decrement
+  PARTIAL = partial
   block_size_pad = block_size + 1
   nwords_static = (matrix_size_static // block_size + 63) // 64
+  if partial and (nwords_static != 1 or block_size > PARTIAL_TILE_MAX):
+    raise ValueError("partial refactorization needs at most 64 tiles of at most 16 x 16")
 
   @wp.func
   def blocked_cholesky_sparse_tiles_factorize_solve_func(
@@ -395,11 +404,17 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
     col_mask: wp.array2d[wp.uint64],
     tile_is_diag: wp.array[int],
     matrix_size: int,
+    dirty_in: wp.uint64,
     # Out:
     U_out: wp.array2d[float],
     result_out: wp.array2d[float],
   ):
-    """Reverse block Cholesky factorization and solve skipping zero and diagonal tiles."""
+    """Reverse block Cholesky factorization and solve skipping zero and diagonal tiles.
+
+    With partial, U_out holds the factor of the previous call and dirty_in the tiles whose columns
+    of A changed since: only columns on their elimination paths are factored again, the others
+    take part in the forward substitution.
+    """
     rhs_tile = wp.tile_load(
       rhs_work,
       shape=(matrix_size_static, 1),
@@ -408,11 +423,38 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
       bounds_check=False,
     )
     ntiles = matrix_size // block_size
+    dirty_mask = dirty_in
 
     # Reverse elimination (tk = ntiles - 1 down to 0): factor A = R R^T where R is
     # block-upper-triangular with diagonal blocks R_{tk,tk} = U_{tk,tk}^T and
     # off-diagonal blocks R_{ti,tk} = S_{ti,tk} U_{tk,tk}^{-1} (ti < tk).
     for tk in range(ntiles - 1, -1, -1):
+      if wp.static(PARTIAL):
+        # a column changes with its own column of A or with a column it reads
+        bit = wp.uint64(1) << wp.uint64(tk)
+        refactor = ((dirty_mask & bit) | (dirty_mask & row_mask[tk, 0])) != wp.uint64(0)
+        if refactor:
+          dirty_mask = dirty_mask | bit
+        elif tile_is_diag[tk] == 0:
+          # a kept column only substitutes, through tiles of its own
+          kept_k = tk * block_size
+          kept_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(kept_k, 0))
+          kept_mask = row_mask[tk, 0]
+          while kept_mask != wp.uint64(0):
+            kept_j = ctz64(kept_mask) * block_size
+            kept_mask = kept_mask & (kept_mask - wp.uint64(1))
+            kept_R_kj = wp.tile_load(
+              U_out, shape=(block_size, block_size), offset=(kept_k, kept_j), storage="shared", bounds_check=False, aligned=True
+            )
+            kept_y = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(kept_j, 0))
+            wp.tile_matmul(kept_R_kj, kept_y, kept_view, alpha=-1.0)
+          kept_U_kk = wp.tile_load(
+            U_out, shape=(block_size, block_size), offset=(kept_k, kept_k), storage="shared", bounds_check=False, aligned=True
+          )
+          wp.tile_lower_solve_inplace(wp.tile_transpose(kept_U_kk), kept_view)
+          continue
+        else:
+          continue
       if tile_is_diag[tk] == 0:
         k = tk * block_size
         rhs_view = wp.tile_view(rhs_tile, shape=(block_size, 1), offset=(k, 0))
@@ -557,15 +599,19 @@ def _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
 
 
 def create_blocked_cholesky_sparse_tiles_factorize_solve_func(
-  block_size: int, matrix_size_static: int, vector_size_static: int
+  block_size: int, matrix_size_static: int, vector_size_static: int, partial: bool = False
 ):
-  return _create_blocked_cholesky_sparse_tiles_factorize_solve_func(block_size, matrix_size_static, False, vector_size_static)
+  return _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
+    block_size, matrix_size_static, False, vector_size_static, partial
+  )
 
 
 def create_blocked_cholesky_sparse_tiles_factorize_solve_newton_func(
-  block_size: int, matrix_size_static: int, vector_size_static: int
+  block_size: int, matrix_size_static: int, vector_size_static: int, partial: bool = False
 ):
-  return _create_blocked_cholesky_sparse_tiles_factorize_solve_func(block_size, matrix_size_static, True, vector_size_static)
+  return _create_blocked_cholesky_sparse_tiles_factorize_solve_func(
+    block_size, matrix_size_static, True, vector_size_static, partial
+  )
 
 
 @lru_cache(maxsize=None)

@@ -935,8 +935,8 @@ class SupportTest(parameterized.TestCase):
     wp.launch(
       mjwarp._src.solver._prepare_h_rhs_work(tile_size, nv, False, False),
       dim=(nworld, nv_pad),
-      inputs=[h_invperm, done, grad, h, tile_is_diag, nefc, nefc],
-      outputs=[hfactor, rhs_work],
+      inputs=[h_invperm, done, grad, h, tile_is_diag, row_mask, nefc, nefc],
+      outputs=[hfactor, rhs_work, None],
     )
 
     if ntiles == 66:
@@ -973,6 +973,7 @@ class SupportTest(parameterized.TestCase):
         col_mask_in[worldid],
         tile_is_diag_in[worldid],
         nv_pad,
+        wp.uint64(0),
         hfactor_out[worldid],
         search_out[worldid],
       )
@@ -1037,8 +1038,8 @@ class SupportTest(parameterized.TestCase):
     wp.launch(
       mjwarp._src.solver._prepare_h_rhs_work(tile_size, nv, True, False),
       dim=(nworld, nv_pad),
-      inputs=[h_invperm, done, grad2, h, tile_is_diag, zero_changed, nefc],
-      outputs=[hfactor, rhs_work],
+      inputs=[h_invperm, done, grad2, h, tile_is_diag, row_mask, zero_changed, nefc],
+      outputs=[hfactor, rhs_work, None],
     )
     search_solve = wp.zeros((nworld, nv), dtype=float)
     sums_solve = wp.zeros(nworld, dtype=wp.vec2)
