@@ -447,6 +447,7 @@ class TypesTest(parameterized.TestCase):
       "max_wrap_chain",
       "wrap_pulley_adr",
       "actuator_trntype_body_adr",
+      "actuator_momentadr",
       # Precomputed sensor and tactile dispatch tables.
       "sensor_pos_adr",
       "sensor_limitpos_adr",

@@ -1866,6 +1866,25 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
 
   m.actuator_trntype_body_adr = np.nonzero(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)[0]
 
+  # actuator_moment rows in actuator order, as MuJoCo; their sizes depend only on the model
+  isdofancestor = body_isdofancestor[:, : mjm.nv].astype(bool)
+  moment_rownnz = np.zeros(mjm.actuator_trntype.size, dtype=int)
+  for i, (trntype, (id0, id1)) in enumerate(zip(mjm.actuator_trntype.tolist(), mjm.actuator_trnid.tolist())):
+    if trntype in (mujoco.mjtTrn.mjTRN_JOINT, mujoco.mjtTrn.mjTRN_JOINTINPARENT):
+      moment_rownnz[i] = (6, 3, 1, 1)[mjm.jnt_type[id0]]  # free, ball, slide, hinge
+    elif trntype == mujoco.mjtTrn.mjTRN_TENDON:
+      moment_rownnz[i] = mjm.ten_J_rownnz[id0]
+    elif trntype == mujoco.mjtTrn.mjTRN_BODY:
+      moment_rownnz[i] = mjm.nv
+    else:
+      dofs = isdofancestor[mjm.site_bodyid[id0]]
+      if trntype == mujoco.mjtTrn.mjTRN_SLIDERCRANK:
+        dofs = dofs | isdofancestor[mjm.site_bodyid[id1]]
+      elif id1 >= 0:  # site with a reference site: the dofs they don't share
+        dofs = dofs ^ isdofancestor[mjm.site_bodyid[id1]]
+      moment_rownnz[i] = dofs.sum()
+  m.actuator_momentadr = np.cumsum(moment_rownnz) - moment_rownnz
+
   # sensor addresses
   is_contact = mjm.sensor_type == mujoco.mjtSensor.mjSENS_CONTACT
   m.sensor_pos_adr = np.nonzero(
