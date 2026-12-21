@@ -10506,11 +10506,14 @@ _ONCHIP_BOUND_MAX_DOFS = 10
 # in turn: a group is requested while the group before it is used.
 _ONCHIP_STAGE_ROWS = 4
 _ONCHIP_STAGE_BUFFERS = 2
+# The largest model the tier takes, in a block of two warps: above it the megakernel is faster
+# (measured: models of 49 to 60 DOFs gain, of 66 lose).
+_ONCHIP_MAX_NV = 64
 
 
 def _megakernel_onchip(m: types.Model, d: types.Data) -> bool:
   """Whether the megakernel of a model is the on-chip tier."""
-  if not d.qacc.device.is_cuda or m.nv > types.H_ONE_TILE_MAX:
+  if not d.qacc.device.is_cuda or m.nv > _ONCHIP_MAX_NV:
     return False
   # elliptic cones: one warp and a dense Jacobian (measured: a block of two warps does not beat
   # the megakernel there; sparse elliptic models keep the megakernel's incremental Hessian)
@@ -10604,10 +10607,10 @@ def solve_megakernel_onchip(
   elif nv > 32:
     # two warps: 4 blocks per SM, which leaves a thread all 255 registers
     threads_per_sm = 256
-    if arch >= 100 and not groups:
+    if arch >= 100 and not groups and nv <= types.H_ONE_TILE_MAX:
       # 5 blocks: sm_100 and newer fit a world's kernel into the registers that leaves with 56
       # bytes per thread spilled (measured; sm_90 and older spill 300 and more, against 48 to
-      # 192 at 4 blocks)
+      # 192 at 4 blocks; above 48 dofs 4 blocks are faster on sm_100 and newer too)
       threads_per_sm = 320
   NR = nr_shared  # rows whose Jacobian row is held in shared memory
   NRV = nr_values  # rows whose values are, NR or more
