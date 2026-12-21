@@ -18,6 +18,7 @@ import warp as wp
 
 from mujoco_warp._src import derivative
 from mujoco_warp._src import math
+from mujoco_warp._src import smooth
 from mujoco_warp._src import util_misc
 from mujoco_warp._src.backward import math as math_bwd
 from mujoco_warp._src.backward import smooth as smooth_bwd
@@ -28,7 +29,6 @@ from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import IntegratorType
-from mujoco_warp._src.types import JointType
 from mujoco_warp._src.types import Model
 from mujoco_warp._src.types import TendonType
 from mujoco_warp._src.types import WrapType
@@ -496,15 +496,7 @@ def _armature_contract(
     r0 = a - subtree_com_in[w, body_rootid[b0]]
     r1 = b - subtree_com_in[w, body_rootid[b1]]
     v0, v1 = cvel_in[w, b0], cvel_in[w, b1]
-    va = wp.spatial_bottom(v0) + wp.cross(wp.spatial_top(v0), r0)
-    vb = wp.spatial_bottom(v1) + wp.cross(wp.spatial_top(v1), r1)
-    direction, length = math.normalize_with_norm(b - a)
-    rate = wp.vec3()
-    if length > MJ_MINVAL:
-      relative = vb - va
-      rate = (relative - direction * wp.dot(direction, relative)) / length
-    elif length < MJ_MINVAL:
-      direction = wp.vec3(1.0, 0.0, 0.0)
+    va, vb, direction, rate = smooth.tendon_segment_motion(b - a, r0, r1, v0, v1)
     pulley = wrap_pulley_adr[adr]
     scale = float(1.0)
     if pulley >= 0:
@@ -513,15 +505,11 @@ def _armature_contract(
       i = ten_J_colind[k]
       side = body_isdofancestor[b1, i] - body_isdofancestor[b0, i]
       if side:
-        axis = cdof_in[w, i]
-        joint = dof_jntid[i]
-        derivative = cdof_dot_in[w, i]
-        if jnt_type[joint] == JointType.BALL or (jnt_type[joint] == JointType.FREE and i >= jnt_dofadr[joint] + 3):
-          derivative = math.motion_cross(cvel_in[w, dof_bodyid[i]], axis)
         r, v = wp.where(side > 0, r1, r0), wp.where(side > 0, vb, va)
-        column = wp.spatial_bottom(axis) + wp.cross(wp.spatial_top(axis), r)
-        change = wp.spatial_bottom(derivative) + wp.cross(wp.spatial_top(derivative), r) + wp.cross(wp.spatial_top(axis), v)
-        bias += jlam * float(side) * scale * qvel_in[w, i] * (wp.dot(direction, change) + wp.dot(rate, column))
+        Jdot = smooth.tendon_jac_dot(
+          jnt_type, jnt_dofadr, dof_jntid, cdof_in, cvel_in, cdof_dot_in, w, dof_bodyid[i], i, r, v, direction, rate
+        )
+        bias += jlam * float(side) * scale * qvel_in[w, i] * Jdot
   phi_out[w, t] = armature * (mass + bias)
 
 

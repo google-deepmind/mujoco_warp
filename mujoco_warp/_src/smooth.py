@@ -3102,6 +3102,61 @@ def rne_postconstraint(
 
 
 @wp.func
+def tendon_segment_motion(
+  # In:
+  delta: wp.vec3,
+  offset0: wp.vec3,
+  offset1: wp.vec3,
+  cvel0: wp.spatial_vector,
+  cvel1: wp.spatial_vector,
+) -> Tuple[wp.vec3, wp.vec3, wp.vec3, wp.vec3]:
+  """Return endpoint velocities, unit direction and its time derivative."""
+  v0 = wp.spatial_bottom(cvel0) - wp.cross(offset0, wp.spatial_top(cvel0))
+  v1 = wp.spatial_bottom(cvel1) - wp.cross(offset1, wp.spatial_top(cvel1))
+  direction, length = math.normalize_with_norm(delta)
+  rate = wp.vec3()
+  if length > MJ_MINVAL:
+    relative = v1 - v0
+    rate = (relative - direction * wp.dot(direction, relative)) / length
+  elif length < MJ_MINVAL:
+    direction = wp.vec3(1.0, 0.0, 0.0)
+  return v0, v1, direction, rate
+
+
+@wp.func
+def tendon_jac_dot(
+  # Model:
+  jnt_type: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  dof_jntid: wp.array[int],
+  # Data in:
+  cdof_in: wp.array2d[wp.spatial_vector],
+  cvel_in: wp.array2d[wp.spatial_vector],
+  cdof_dot_in: wp.array2d[wp.spatial_vector],
+  # In:
+  worldid: int,
+  bodyid: int,
+  dofid: int,
+  offset: wp.vec3,
+  velocity: wp.vec3,
+  direction: wp.vec3,
+  rate: wp.vec3,
+) -> float:
+  """Time derivative of one tendon moment arm at a segment endpoint."""
+  axis = cdof_in[worldid, dofid]
+  joint = dof_jntid[dofid]
+  kind = jnt_type[joint]
+  if kind == JointType.BALL or (kind == JointType.FREE and dofid >= jnt_dofadr[joint] + 3):
+    derivative = math.motion_cross(cvel_in[worldid, bodyid], axis)
+  else:
+    derivative = cdof_dot_in[worldid, dofid]
+  angular = wp.spatial_top(axis)
+  column = wp.spatial_bottom(axis) + wp.cross(angular, offset)
+  change = wp.spatial_bottom(derivative) + wp.cross(wp.spatial_top(derivative), offset) + wp.cross(angular, velocity)
+  return wp.dot(direction, change) + wp.dot(rate, column)
+
+
+@wp.func
 def _accumulate_jac_dot_chain(
   # Model:
   body_parentid: wp.array[int],
@@ -3145,25 +3200,10 @@ def _accumulate_jac_dot_chain(
           break
         ptr -= 1
       if ptr >= 0 and ten_J_colind[sparseid] == dof:
-        cdof = cdof_in[worldid, dof]
-        cdof_ang = wp.spatial_top(cdof)
-        cdof_lin = wp.spatial_bottom(cdof)
-        cdof_dot = cdof_dot_in[worldid, dof]
-
-        # quaternion override: use cvel of DOF's body (which is bid)
-        dofjntid = dof_jntid[dof]
-        jnttype = jnt_type[dofjntid]
-        jntdofadr = jnt_dofadr[dofjntid]
-        if (jnttype == JointType.BALL) or ((jnttype == JointType.FREE) and dof >= jntdofadr + 3):
-          cdof_dot = math.motion_cross(cvel_in[worldid, bid], cdof)
-
-        # jacp_dot (from jac_dot_dof) and jacp (from jac_dof)
-        jacp_dot = wp.spatial_bottom(cdof_dot) + wp.cross(wp.spatial_top(cdof_dot), offset) + wp.cross(cdof_ang, pvel_lin)
-        jacp = cdof_lin + wp.cross(cdof_ang, offset)
-
-        # combined: dot(jacdot, dpnt) + dot(jac, dvel)
-        Jdot = (wp.dot(jacp_dot, dpnt) + wp.dot(jacp, dvel)) * scale
-        dot += Jdot * qvel_in[worldid, dof]
+        Jdot = tendon_jac_dot(
+          jnt_type, jnt_dofadr, dof_jntid, cdof_in, cvel_in, cdof_dot_in, worldid, bid, dof, offset, pvel_lin, dpnt, dvel
+        )
+        dot += Jdot * scale * qvel_in[worldid, dof]
     bid = body_parentid[bid]
   return dot
 
@@ -3249,23 +3289,11 @@ def _tendon_dot(
       wpnt0 = site_xpos_in[worldid, id0]
       cvel0 = cvel_in[worldid, wbody0]
       offset0 = wpnt0 - subtree_com_in[worldid, body_rootid[wbody0]]
-      pvel_lin0 = wp.spatial_bottom(cvel0) - wp.cross(offset0, wp.spatial_top(cvel0))
 
       wpnt1 = site_xpos_in[worldid, id1]
       cvel1 = cvel_in[worldid, wbody1]
       offset1 = wpnt1 - subtree_com_in[worldid, body_rootid[wbody1]]
-      pvel_lin1 = wp.spatial_bottom(cvel1) - wp.cross(offset1, wp.spatial_top(cvel1))
-
-      # dpnt = 3D position difference, normalize; dvel = d / dt (dpnt)
-      dpnt, norm = math.normalize_with_norm(wpnt1 - wpnt0)
-      if norm < MJ_MINVAL:
-        dpnt = wp.vec3(1.0, 0.0, 0.0)
-      dvel = pvel_lin1 - pvel_lin0
-      dvel += dpnt * (-wp.dot(dpnt, dvel))
-      if norm > MJ_MINVAL:
-        dvel /= norm
-      else:
-        dvel = wp.vec3(0.0)
+      pvel_lin0, pvel_lin1, dpnt, dvel = tendon_segment_motion(wpnt1 - wpnt0, offset0, offset1, cvel0, cvel1)
 
       # lowest common ancestor body (shared ancestor dofs cancel in J and Jdot)
       ancestor = _body_lca(body_parentid, wbody0, wbody1)
