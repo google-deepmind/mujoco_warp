@@ -938,22 +938,28 @@ def _passive_vjp(deterministic: bool = False):
   return kernel
 
 
-@wp.kernel(module="unique", enable_backward=False)
-def _sum_worlds(
-  # In:
-  values: wp.array2d[Any],
-  # Out:
-  grad_out: wp.array2d[Any],
-):
+@cache_kernel
+def _sum_worlds(dtype: type):
   """Reduce worlds sharing a parameter row in a fixed order."""
-  batch, tendon, lane = wp.tid()
-  size = grad_out.shape[0]
-  total = values.dtype(0.0)
-  for w in range(batch + lane * size, values.shape[0], wp.block_dim() * size):
-    total += values[w, tendon]
-  summed = wp.tile_sum(wp.tile(total, preserve_type=True))[0]
-  if lane == 0:
-    grad_out[batch, tendon] = grad_out[batch, tendon] + summed
+
+  # TODO(team): Use one kernel when Warp fixes CPU replay of mixed scalar and vec2 sums.
+  @wp.kernel(module="unique", enable_backward=False)
+  def kernel(
+    # In:
+    values: wp.array2d[dtype],
+    # Out:
+    grad_out: wp.array2d[dtype],
+  ):
+    batch, tendon, lane = wp.tid()
+    size = grad_out.shape[0]
+    total = dtype(0.0)
+    for w in range(batch + lane * size, values.shape[0], wp.block_dim() * size):
+      total += values[w, tendon]
+    summed = wp.tile_sum(wp.tile(total, preserve_type=True))[0]
+    if lane == 0:
+      grad_out[batch, tendon] = grad_out[batch, tendon] + summed
+
+  return kernel
 
 
 def tendon_backward(m: Model, d: Data, qacc_step: wp.array, bc: BackwardContext):
@@ -1025,5 +1031,5 @@ def tendon_backward(m: Model, d: Data, qacc_step: wp.array, bc: BackwardContext)
   if det_atomics:
     for grad, partial in zip(grads, outputs, strict=True):
       if grad is not partial:
-        wp.launch_tiled(_sum_worlds, dim=grad.shape, inputs=[partial], outputs=[grad], block_dim=128)
+        wp.launch_tiled(_sum_worlds(grad.dtype), dim=grad.shape, inputs=[partial], outputs=[grad], block_dim=128)
   kinematics_vjp(m, d, bc.res_ten_length, bc.res_ten_J, bc.res_qpos, bc, step=True, has_armature=has_armature)

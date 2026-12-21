@@ -69,9 +69,20 @@ class TendonTest(parameterized.TestCase):
     out.qvel.fill_(wp.inf)
     with wp.Tape() as tape:
       mjw.step(m, d, out)
+    seed = wp.ones_like(out.qvel)
+
+    def reverse():
+      tape.zero()
+      for param in params:
+        param.grad.fill_(0.25)
+      tape.backward(grads={out.qvel: seed})
+
+    reverse()
+    with wp.ScopedCapture() as capture:
+      reverse()
     for param in params:
-      param.grad.fill_(0.25)
-    tape.backward(grads={out.qvel: wp.ones_like(out.qvel)})
+      param.grad.fill_(wp.inf)
+    wp.capture_launch(capture.graph)
 
     def evaluate(x, position):
       mujoco.mj_resetData(mjm, mjd)
