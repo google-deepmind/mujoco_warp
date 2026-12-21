@@ -203,7 +203,7 @@ def record_rays(
     raise ValueError("rays must preserve earlier states on the tape")
   query = _Query(m.geom_type, m.geom_size, d.geom_xpos, d.geom_xquat, pnt, vec, dist, geomid, normal, mask, mask_id)
   query.deterministic = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  return diff.Recording((query,), save_outputs=_save, array_outputs=(dist, normal))
+  return diff.Recording((query,), save_outputs=_save, array_outputs=outputs)
 
 
 def rays_backward(q: _Query):

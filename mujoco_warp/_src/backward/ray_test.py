@@ -30,12 +30,16 @@ from mujoco_warp._src.types import vec6
 def _distance_loss(
   # In:
   distance: wp.array2d[float],
+  geomid: wp.array2d[int],
   # Out:
   loss_out: wp.array[float],
 ):
   w = wp.tid()
   t = distance[w, 0]
-  loss_out[w] = 0.5 * t * t
+  if geomid[w, 0] >= 0:
+    loss_out[w] = 0.5 * t * t
+  else:
+    loss_out[w] = 0.0
 
 
 class RayTest(parameterized.TestCase):
@@ -116,7 +120,7 @@ class RayTest(parameterized.TestCase):
     def evaluate():
       with wp.Tape() as tape:
         mjw.rays(m, d, pos, direction, groups, True, exclude, dist, ids, normal)
-        wp.launch(_distance_loss, dim=nworld, inputs=[dist], outputs=[loss])
+        wp.launch(_distance_loss, dim=nworld, inputs=[dist, ids], outputs=[loss])
         mjw.rays(m, d, pos, reverse, groups, True, exclude, dist, ids, normal)
       tape.zero()
       tape.backward(grads={loss: seed})
@@ -125,11 +129,16 @@ class RayTest(parameterized.TestCase):
     with wp.ScopedCapture() as capture:
       evaluate()
     dist.fill_(wp.inf)
+    ids.fill_(-2)
+    loss.fill_(wp.inf)
     pos.grad.fill_(wp.inf)
     reverse.grad.fill_(wp.inf)
     wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(ids.numpy(), -1)
     np.testing.assert_array_equal(dist.numpy(), -1.0)
-    np.testing.assert_allclose(pos.grad.numpy()[:, 0, 0], np.arange(1, nworld + 1), rtol=1e-5, atol=1e-5)
+    expected = np.arange(1, nworld + 1)
+    np.testing.assert_allclose(loss.numpy(), 0.5 * expected**2, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(pos.grad.numpy()[:, 0, 0], expected, rtol=1e-5, atol=1e-5)
     np.testing.assert_array_equal(reverse.grad.numpy(), 0.0)
 
   @parameterized.parameters(1, 2)
